@@ -988,6 +988,188 @@
       (r/err-p (s/smt-parse lim "(set-logic QF_LRA)(declare-const x Real)(assert (= x 01))"))
       (r/err-p (s/smt-parse lim "(set-logic QF_UF)(declare-const p Bool)(assert (= 1 1))")))))
 
+;; Helper adding n consecutive short constants to exercise pair rem countdown and checkpoint rollover.
+(def- euf-add-consts ((u e/Euf) (i i64) (stop i64)) -> (r/Result e/Euf str)
+  (if (fx>= i stop) (r/Ok u)
+    (match (e/euf-const u (cat "c" (str i)))
+      ((r/Err why) (r/Err why))
+      ((r/Ok u1) (euf-add-consts u1 (fx+ i 1) stop)))))
+
+;; Verifies 100% immutable value persistence and independent branching on compact pair and checkpoint EUF & LRA snapshots.
+(def- smt-pair-persistence-branching-ok? () -> bool
+  (and
+    ;; EUF branching: euf-const, euf-app, euf-post-eq called twice on identical compact pair & checkpoint states + dup euf-last.
+    (match (e/euf-new 64)
+      ((r/Ok u0)
+       (match (euf-add-consts u0 10 46)
+         ((r/Ok u36)
+          (and (= (e/euf-count u36) 36) (= (e/euf-last u36) 35)
+            ;; Call euf-const twice on the SAME u36 snapshot (distinct fresh constants).
+            (match (e/euf-const u36 "z1")
+              ((r/Ok b1)
+               (match (e/euf-const u36 "z2")
+                 ((r/Ok b2)
+                  (and (= (e/euf-count b1) 37) (= (e/euf-count b2) 37)
+                    ;; Duplicate hit on b1 must preserve euf-last == 0 even after euf-post-eq!
+                    (match (e/euf-const b1 "c10")
+                      ((r/Ok b1dup)
+                       (and (= (e/euf-count b1dup) 37) (= (e/euf-last b1dup) 0)
+                         (match (e/euf-post-eq b1dup 0 1 11)
+                           ((r/Ok b1eq) (and (= (e/euf-count b1eq) 37) (= (e/euf-last b1eq) 0)))
+                           (_ nil))))
+                      (_ nil))
+                    ;; Re-interning "z1" on b2 must create a NEW term (id 37), NOT collide with b1's "z1"!
+                    (match (e/euf-const b2 "z1")
+                      ((r/Ok b2z1) (and (= (e/euf-count b2z1) 38) (= (e/euf-last b2z1) 37)))
+                      (_ nil))))
+                 (_ nil)))
+              (_ nil))
+            ;; Call euf-app and euf-post-eq twice on the SAME snapshot -> independent SAT vs UNSAT outcomes!
+            (match (e/euf-app u36 "f" '(0 1 2))
+              ((r/Ok a1)
+               (match (e/euf-app a1 "f" '(3 4 5))
+                 ((r/Ok a2)
+                  (match (e/euf-post-eq a2 0 3 1)
+                    ((r/Ok e1)
+                     (match (e/euf-post-eq e1 1 4 2)
+                       ((r/Ok e2)
+                        ;; Branch A: post 2 = 5 and neq f(0,1,2) != f(3,4,5) -> UNSAT!
+                        ;; Branch B (from SAME e2): post 2 = 6 and neq f(0,1,2) != f(3,4,5) -> SAT!
+                        (match (e/euf-post-eq e2 2 5 3)
+                          ((r/Ok br-a1)
+                           (match (e/euf-post-eq e2 2 6 4)
+                             ((r/Ok br-b1)
+                              (match (e/euf-post-neq br-a1 36 37 -9)
+                                ((r/Ok br-a2)
+                                 (match (e/euf-post-neq br-b1 36 37 -9)
+                                   ((r/Ok br-b2)
+                                    (and
+                                      (match (e/euf-check br-a2) ((r/Ok (e/EufConflict _)) t) (_ nil))
+                                      (match (e/euf-check br-b2) ((r/Ok (e/EufModel _)) t) (_ nil))))
+                                   (_ nil)))
+                                (_ nil)))
+                             (_ nil)))
+                          (_ nil)))
+                       (_ nil)))
+                    (_ nil)))
+                 (_ nil)))
+              (_ nil))))
+         (_ nil)))
+      (_ nil))
+    ;; LRA branching: lra-add-bound called twice on identical compact 24 B pair Lra -> independent SAT vs UNSAT + general row.
+    (match (l/lra-new 12 24)
+      ((r/Ok p0)
+       (match (lra-diff-edge p0 0 1 5 nil 1)
+         ((r/Ok p1)
+          (match (lra-diff-edge p1 1 2 5 nil 2)
+            ((r/Ok p2)
+             ;; Branch A (compact diff): x0 - x2 < -10 (i.e. x2 - x0 > 10, contradicts x2 - x0 <= 10!) -> UNSAT!
+             ;; Branch B (compact diff from SAME p2): x0 - x2 <= 0 -> SAT!
+             ;; Branch C (general 3-term LraFull from SAME p2): x0 + x1 + x2 <= 3 -> SAT!
+             (match (lra-diff-edge p2 2 0 -10 t 3)
+               ((r/Ok br-a)
+                (match (lra-diff-edge p2 2 0 0 nil 4)
+                  ((r/Ok br-b)
+                   (match (l/lra-add-bound p2
+                            (list (l/make-coeff 0 (q/rat-one)) (l/make-coeff 1 (q/rat-one)) (l/make-coeff 2 (q/rat-one)))
+                            (q/rat-from-int 3) nil 5)
+                     ((r/Ok br-c)
+                      (and
+                        (match (l/lra-check br-a 1000) ((r/Ok (l/LraConflict _)) t) (_ nil))
+                        (match (l/lra-check br-b 1000) ((r/Ok (l/LraModel _)) t) (_ nil))
+                        (match (l/lra-check br-c 1000) ((r/Ok (l/LraModel _)) t) (_ nil))))
+                     (_ nil)))
+                  (_ nil)))
+               (_ nil)))
+            (_ nil)))
+         (_ nil)))
+      (_ nil))))
+
+;; Runs body k levels deep inside nested with-arena scopes (tests 64-level nesting limit safety!).
+(def- nested-arena-check ((depth i64) (p s/SmtProgram) (m (vec s/SmtValue)) (u e/Euf) (lp l/Lra)) -> bool
+  (if (fx<= depth 0)
+    (and (s/smt-verify-model p m)
+      (match (e/euf-check u) ((r/Ok (e/EufModel _)) t) (_ nil))
+      (match (l/lra-check lp 100) ((r/Ok (l/LraModel _)) t) (_ nil)))
+    (with-arena (nested-arena-check (fx- depth 1) p m u lp))))
+
+;; Builds a 4095-term EUF snapshot inside capacity 4096 using strictly monotonic 3-byte ASCII names (4095->4096->4097 boundary).
+(def- euf-fill-4095 ((u e/Euf) (i i64)) -> (r/Result e/Euf str)
+  (if (fx>= i 4095) (r/Ok u)
+    (let* ((al "0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ^_abcdefghijklmnopqrs")
+           (a (fxshr i 6)) (b (fxand i 63))
+           (nm (cat "k" (sub al a (fx+ a 1)) (sub al b (fx+ b 1)))))
+      (match (e/euf-const u nm) ((r/Err why) (r/Err why)) ((r/Ok u1) (euf-fill-4095 u1 (fx+ i 1)))))))
+
+;; Verifies (euf-new 4096) boundary, invalid Rat(1,0)/Rat(1,-2) rejection, and 64-deep with-arena nesting safety.
+(def- smt-boundary-rat-arena-ok? () -> bool
+  (and
+    ;; 1. (euf-new 4096) at 4095 -> 4096 + 4097th rejected across euf-const, euf-app, and post-eq -> euf-const.
+    (match (e/euf-new 4096)
+      ((r/Ok u0)
+       (match (euf-fill-4095 u0 0)
+         ((r/Ok u4095)
+          (and (= (e/euf-count u4095) 4095)
+            ;; 1a: euf-const 4095 -> 4096 -> 4097 Err
+            (match (e/euf-const u4095 "~~~")
+              ((r/Ok u4096c)
+               (and (= (e/euf-count u4096c) 4096) (= (e/euf-last u4096c) 4095)
+                 (match (e/euf-const u4096c "~~~~") ((r/Err msg) (equal msg "EUF: term limit")) (_ nil))))
+              (_ nil))
+            ;; 1b: euf-app 4095 -> 4096 -> 4097 Err
+            (match (e/euf-app u4095 "g" '(0 1 2))
+              ((r/Ok u4096a)
+               (and (= (e/euf-count u4096a) 4096) (= (e/euf-last u4096a) 4095)
+                 (match (e/euf-app u4096a "g" '(3 4 5)) ((r/Err msg) (equal msg "EUF: term limit")) (_ nil))))
+              (_ nil))
+            ;; 1c: post-eq -> euf-const 4095 -> 4096 -> 4097 Err
+            (match (e/euf-post-eq u4095 0 1 7)
+              ((r/Ok u4095eq)
+               (match (e/euf-const u4095eq "~~~")
+                 ((r/Ok u4096ec)
+                  (and (= (e/euf-count u4096ec) 4096) (= (e/euf-last u4096ec) 4095)
+                    (match (e/euf-const u4096ec "~~~~") ((r/Err msg) (equal msg "EUF: term limit")) (_ nil))))
+                 (_ nil)))
+              (_ nil))))
+         (_ nil)))
+      (_ nil))
+    ;; 2. cast-rat Rat(1, 0) & Rat(1, -2) rejected with "LRA: invalid bound".
+    (match (l/lra-new 4 8)
+      ((r/Ok lp0)
+       (let ((ts (list (l/make-coeff 0 (q/rat-from-int -1)) (l/make-coeff 1 (q/rat-one))))
+             (r-zero-den (cast-rat (vec (quote __struct_rational/rat) 1 0)))
+             (r-neg-den (cast-rat (vec (quote __struct_rational/rat) 1 -2))))
+         (and
+           (match (l/lra-add-bound lp0 ts r-zero-den nil 1) ((r/Err msg) (equal msg "LRA: invalid bound")) (_ nil))
+           (match (l/lra-add-bound lp0 ts r-neg-den nil 2) ((r/Err msg) (equal msg "LRA: invalid bound")) (_ nil)))))
+      (_ nil))
+    ;; 3. smt-verify-model, euf-check, and lra-check succeed inside 64 nested with-arena scopes!
+    (let ((lim (s/smt-default-limits)))
+      (match (s/smt-parse lim "(set-logic QF_UFLRA)(declare-const p Bool)(declare-const x Real)(declare-fun f (Real) Real)(assert (= x (ite p 2 4)))(assert (= (f x) 5))")
+        ((r/Ok p)
+         (match (s/smt-solve p)
+           ((r/Ok (s/SmtSat m))
+            (match (e/euf-new 32)
+              ((r/Ok u0)
+               (match (euf-add-consts u0 0 20)
+                 ((r/Ok u20)
+                  (match (e/euf-app u20 "f" '(0 1 2))
+                    ((r/Ok u21)
+                     (match (e/euf-post-neq u21 0 1 -1)
+                       ((r/Ok u22)
+                        (match (l/lra-new 6 12)
+                          ((r/Ok lp0)
+                           (match (lra-diff-edge lp0 0 1 3 nil 1)
+                             ((r/Ok lp1) (nested-arena-check 64 p m u22 lp1))
+                             (_ nil)))
+                          (_ nil)))
+                       (_ nil)))
+                    (_ nil)))
+                 (_ nil)))
+              (_ nil)))
+           (_ nil)))
+        (_ nil)))))
+
 ;; Runs only the 50,000-input malformed corpus and cutoff checks so PEAK_LIVE measures corpus heap without pre-corpus fixtures.
 (def fuzz-main () -> str
   (let ((res (fuzz 50000 719)))
@@ -1001,6 +1183,6 @@
         (lra-mask-guards-ok?) (smt-verify-unreduced-rat-ok?) (smt-parse-depth-cap-ok?)
         (lra-diff-fastpath-fallback-ok?) (euf-fastpath-and-fallback-ok?)
         (euf-deep-binary-proof-chain-ok?) (euf-oldest-first-minimal-core-ok?)
-        (smt-fastpath-fused-cs-ok?))
+        (smt-fastpath-fused-cs-ok?) (smt-pair-persistence-branching-ok?) (smt-boundary-rat-arena-ok?))
     (fuzz-main)
     "SMT_EDGE_FAIL limits"))
