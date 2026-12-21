@@ -242,41 +242,44 @@
 (def- magic-u32-elem-p ((v i64)) -> bool
   (or (magic-4b-p v) (fx= v 1179403647)))
 
-;; True when 32-bit or 64-bit integer element (lo32, hi32) matches ELF, CUDA fatbin, or Mach-O magic in either half.
-(def- magic-u64-elem-p ((lo i64) (hi i64) (w i64)) -> bool
-  (or (and (fx>= w 4) (magic-u32-elem-p lo))
-      (and (fx= w 8) (magic-u32-elem-p hi))))
+;; True when 64-bit integer element (lo32, hi32) matches APTXZ1 (\x7fAPTXZ1\n) magic in LE or BE.
+(def- magic-aptxz-u64-p ((lo i64) (hi i64) (w i64)) -> bool
+  (and (fx= w 8) (or (and (fx= lo 1414545791) (fx= hi 171006552)) (and (fx= hi 2134986836) (fx= lo 1482305802)))))
 
-;; Advances rolling 8-byte window (w-hi, w-lo, blen) by one decoded byte (0..255) or resets on -1.
-(def- step-byte-magic ((bv i64) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
+;; True when 32-bit or 64-bit integer element (lo32, hi32) matches ELF, CUDA fatbin, Mach-O, or APTXZ1 magic.
+(def- magic-u64-elem-p ((lo i64) (hi i64) (w i64)) -> bool
+  (or (and (fx>= w 4) (magic-u32-elem-p lo)) (and (fx= w 8) (magic-u32-elem-p hi)) (magic-aptxz-u64-p lo hi w)))
+
+;; Advances rolling 8-byte window (w-hi, w-lo, blen) by one byte (0..255); when bi-p is true also checks BE BigInt magic.
+(def- step-byte-magic ((bv i64) (w-hi i64) (w-lo i64) (blen i64) (mag bool) (bi-p bool))
   -> (values i64 i64 i64 bool)
   (if (and (fx>= bv 0) (fx<= bv 255))
     (let* ((nhi (fxand (fx+ (fxshl w-hi 8) (fxshr w-lo 24)) 4294967295))
            (nlo (fxand (fx+ (fxshl w-lo 8) bv) 4294967295))
            (nbl (if (fx< blen 8) (fx+ blen 1) 8))
            (hit (or mag
-                    (and (fx>= nbl 4) (magic-4b-p nlo))
-                    (and (fx>= nbl 8) (fx= nhi 2134986836) (fx= nlo 1482305802)))))
+                    (and (fx>= nbl 4) (or (magic-4b-p nlo) (and bi-p (fx= nlo 1179403647))))
+                    (and (fx>= nbl 8)
+                         (or (and (fx= nhi 2134986836) (fx= nlo 1482305802))
+                             (and bi-p (fx= nhi 171006552) (fx= nlo 1414545791)))))))
       (values nhi nlo nbl hit))
     (values 0 0 0 mag)))
+
+;; Feeds rem little-endian bytes of 32-bit integer v into the rolling 8-byte binary-magic window.
+(def- step-nbytes ((v i64) (rem i64) (w-hi i64) (w-lo i64) (blen i64) (mag bool) (bi-p bool))
+  -> (values i64 i64 i64 bool)
+  (if (fx<= rem 0)
+    (values w-hi w-lo blen mag)
+    (bind (nhi nlo nbl nm) (step-byte-magic (fxand v 255) w-hi w-lo blen mag bi-p)
+      (step-nbytes (fxshr v 8) (fx- rem 1) nhi nlo nbl nm bi-p))))
 
 ;; Feeds 1, 2, 4, or 8 little-endian bytes of (lo32, hi32) into the rolling 8-byte binary-magic window.
 (def- step-int-bytes ((lo i64) (hi i64) (w i64) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
   -> (values i64 i64 i64 bool)
-  (bind (h1 l1 b1 m1) (step-byte-magic (fxand lo 255) w-hi w-lo blen mag)
-    (if (fx<= w 1)
-      (values h1 l1 b1 m1)
-      (bind (h2 l2 b2 m2) (step-byte-magic (fxand (fxshr lo 8) 255) h1 l1 b1 m1)
-        (if (fx<= w 2)
-          (values h2 l2 b2 m2)
-          (bind (h3 l3 b3 m3) (step-byte-magic (fxand (fxshr lo 16) 255) h2 l2 b2 m2)
-            (bind (h4 l4 b4 m4) (step-byte-magic (fxand (fxshr lo 24) 255) h3 l3 b3 m3)
-              (if (fx<= w 4)
-                (values h4 l4 b4 m4)
-                (bind (h5 l5 b5 m5) (step-byte-magic (fxand hi 255) h4 l4 b4 m4)
-                  (bind (h6 l6 b6 m6) (step-byte-magic (fxand (fxshr hi 8) 255) h5 l5 b5 m5)
-                    (bind (h7 l7 b7 m7) (step-byte-magic (fxand (fxshr hi 16) 255) h6 l6 b6 m6)
-                      (step-byte-magic (fxand (fxshr hi 24) 255) h7 l7 b7 m7))))))))))))
+  (if (fx<= w 4)
+    (step-nbytes lo w w-hi w-lo blen mag nil)
+    (bind (h1 l1 b1 m1) (step-nbytes lo 4 w-hi w-lo blen mag nil)
+      (step-nbytes hi 4 h1 l1 b1 m1 nil))))
 
 ;; Converts ASCII hex digit byte to 0..15, or -1 if non-hex.
 (def- hex-val ((b i64)) -> i64
@@ -335,20 +338,15 @@
 ;; char-literal / width-weighted 64-bit integer array runs.
 ;; ===========================================================================
 
-;; True when ASCII byte is a PTX identifier character [A-Za-z0-9_$].
-(def- ptx-ident-p ((b i64)) -> bool
-  (or (and (fx>= b 65) (fx<= b 90))
-      (and (fx>= b 97) (fx<= b 122))
-      (and (fx>= b 48) (fx<= b 57))
-      (fx= b 95)
-      (fx= b 36)))
+;; True when ASCII byte is a decimal digit [0-9].
+(def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 
-;; True when ASCII byte is a C identifier character [A-Za-z0-9_].
-(def- c-ident-p ((b i64)) -> bool
-  (or (and (fx>= b 65) (fx<= b 90))
-      (and (fx>= b 97) (fx<= b 122))
-      (and (fx>= b 48) (fx<= b 57))
-      (fx= b 95)))
+;; True when ASCII byte can begin a C/C++/PTX identifier [A-Za-z_$].
+(def- c-ident-start-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36)))
+
+;; True when ASCII byte is a C/C++/PTX identifier character [A-Za-z0-9_$].
+(def- c-ident-p ((b i64)) -> bool (or (c-ident-start-p b) (digit-p b)))
 
 ;; True when a decoded literal contains PTX directives or instruction mnemonics.
 (def- ptx-opcode-p ((lit str)) -> bool
@@ -438,27 +436,98 @@
                (t j))))
           (t j))))))
 
-;; Decodes a C11 `\xHH...` hexadecimal escape sequence, returning (values byte next-index).
-(def- read-hex-esc ((src str) (i i64) (n i64) (acc i64) (cnt i64)) -> (values i64 i64)
+;; Returns bitmask for C11/C++11 character/string code-unit width cw in {1, 2, 4}.
+(def- char-width-mask ((cw i64)) -> i64
+  (cond ((fx<= cw 1) 255) ((fx= cw 2) 65535) (t 4294967295)))
+
+;; Reads rem UTF-8 continuation bytes (10xxxxxx), optionally skipping C line splices.
+(def- read-utf8-cont ((src str) (i i64) (n i64) (sp bool) (rem i64) (acc i64)) -> (values bool i64 i64)
+  (if (fx<= rem 0)
+    (values t acc i)
+    (let ((j (if sp (skip-splice src i n) i)))
+      (if (and (fx< j n) (fx= (fxand (byte src j) 192) 128))
+        (read-utf8-cont src (fx+ j 1) n sp (fx- rem 1) (fx+ (fxshl acc 6) (fxand (byte src j) 63)))
+        (values nil 0 i)))))
+
+;; Decodes one UTF-8 scalar value at index j (falling back to single byte on invalid UTF-8).
+(def- read-utf8-cp ((src str) (j i64) (n i64) (sp bool)) -> (values i64 i64)
+  (let ((b0 (byte src j)))
+    (cond
+      ((fx< b0 128) (values b0 (fx+ j 1)))
+      ((and (fx>= b0 194) (fx<= b0 244))
+       (bind (rem mask) (cond ((fx< b0 224) (values 1 31)) ((fx< b0 240) (values 2 15)) (t (values 3 7)))
+         (bind (ok cp nxt) (read-utf8-cont src (fx+ j 1) n sp rem (fxand b0 mask))
+           (if ok (values cp nxt) (values b0 (fx+ j 1))))))
+      (t (values b0 (fx+ j 1))))))
+
+;; Appends UTF-8 continuation bytes of cp starting at bit shift sh down to 0.
+(def- push-utf8-cont! ((sb !strbuf) (cp i64) (sh i64)) -> !strbuf
+  (if (fx< sh 0)
+    sb
+    (push-utf8-cont! (strbuf-push-byte! sb (fxor 128 (fxand (fxshr cp sh) 63))) cp (fx- sh 6))))
+
+;; Appends Unicode code point cp as UTF-8 bytes to sb.
+(def- push-utf8-cp! ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048) (push-utf8-cont! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) cp 0))
+    ((fx< cp 65536) (push-utf8-cont! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))) cp 6))
+    (t (push-utf8-cont! (strbuf-push-byte! sb (fxor 240 (fxand (fxshr cp 18) 7))) cp 12))))
+
+;; Appends rem little-endian bytes of v to wb.
+(def- push-le-bytes! ((wb !strbuf) (v i64) (rem i64)) -> !strbuf
+  (if (fx<= rem 0) wb (push-le-bytes! (strbuf-push-byte! wb (fxand v 255)) (fxshr v 8) (fx- rem 1))))
+
+;; Appends Unicode code point cp as UTF-16 LE (cw=2, with surrogates) or UTF-32 LE (cw=4) to wb.
+(def- push-wide-cp! ((wb !strbuf) (cp i64) (cw i64)) -> !strbuf
+  (if (and (fx= cw 2) (fx> cp 65535))
+    (let ((u (fx- cp 65536)))
+      (push-le-bytes! (push-le-bytes! wb (fx+ 55296 (fxshr u 10)) 2) (fx+ 56320 (fxand u 1023)) 2))
+    (push-le-bytes! wb cp cw)))
+
+;; Transcodes raw UTF-8 string piece into wide LE code units (cw in {2, 4}) appended to wb.
+(def- push-raw-wide! ((piece str) (i i64) (n i64) (cw i64) (wb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    wb
+    (bind (cp nxt) (read-utf8-cp piece i n nil)
+      (push-raw-wide! piece nxt n cw (push-wide-cp! wb cp cw)))))
+
+;; Converts ASCII digit byte b in base radix (2, 8, 10, 16) to 0..radix-1, or -1 if invalid.
+(def- radix-digit-val ((b i64) (radix i64)) -> i64
+  (let ((v (hex-val b))) (if (and (fx>= v 0) (fx< v radix)) v -1)))
+
+;; Decodes a C11 `\xHH...` hexadecimal escape sequence masked to mask, returning (values val next-index).
+(def- read-hex-esc ((src str) (i i64) (n i64) (acc i64) (cnt i64) (mask i64)) -> (values i64 i64)
   (let ((j (skip-splice src i n)))
     (if (fx>= j n)
       (values acc j)
       (let ((hv (hex-val (byte src j))))
         (if (fx>= hv 0)
-          (read-hex-esc src (fx+ j 1) n (fxand (fx+ (fxshl acc 4) hv) 255) (fx+ cnt 1))
+          (read-hex-esc src (fx+ j 1) n (fxand (fx+ (fxshl acc 4) hv) mask) (fx+ cnt 1) mask)
           (values (if (fx> cnt 0) acc 120) j))))))
 
-;; Decodes up to rem remaining octal digits of a C11 `\NNN` escape, returning (values byte next-index).
-(def- read-oct-esc ((src str) (i i64) (n i64) (acc i64) (rem i64)) -> (values i64 i64)
+;; Reads up to rem base-radix escape digits (respecting line splices); returns (values val rem-left next-idx).
+(def- read-esc-digits ((src str) (i i64) (n i64) (radix i64) (acc i64) (rem i64)) -> (values i64 i64 i64)
   (if (fx<= rem 0)
-    (values (fxand acc 255) i)
+    (values acc 0 i)
     (let ((j (skip-splice src i n)))
       (if (fx>= j n)
-        (values (fxand acc 255) j)
-        (let ((b (byte src j)))
-          (if (and (fx>= b 48) (fx<= b 55))
-            (read-oct-esc src (fx+ j 1) n (fx+ (fxshl acc 3) (fx- b 48)) (fx- rem 1))
-            (values (fxand acc 255) j)))))))
+        (values acc rem j)
+        (let ((dv (radix-digit-val (byte src j) radix)))
+          (if (fx>= dv 0)
+            (read-esc-digits src (fx+ j 1) n radix (fx+ (fx* acc radix) dv) (fx- rem 1))
+            (values acc rem j)))))))
+
+;; Decodes C/C++ escape starting at byte index k (after '\'); returns (values ok ucn-p val next-i).
+(def- read-c-esc ((src str) (k i64) (n i64) (mask i64)) -> (values bool bool i64 i64)
+  (let ((c (byte src k)))
+    (cond
+      ((fx= c 120) (bind (v np) (read-hex-esc src (fx+ k 1) n 0 0 mask) (values t nil v np)))
+      ((or (fx= c 117) (fx= c 85))
+       (bind (v r np) (read-esc-digits src (fx+ k 1) n 16 0 (if (fx= c 117) 4 8)) (values (fx= r 0) t v np)))
+      ((and (fx>= c 48) (fx<= c 55))
+       (bind (v _r np) (read-esc-digits src (fx+ k 1) n 8 (fx- c 48) 2) (values t nil (fxand v mask) np)))
+      (t (values t nil (case c (110 10) (114 13) (116 9) (97 7) (98 8) (102 12) (118 11) (else c)) (fx+ k 1))))))
 
 ;; Scans C++ raw-string delimiter after R" up to '(', returning index of '(' or -1 if invalid.
 (def- scan-raw-delim ((src str) (i i64) (n i64) (cnt i64)) -> i64
@@ -468,41 +537,37 @@
     ((or (ws-p (byte src i)) (fx= (byte src i) 41) (fx= (byte src i) 92)) -1)
     (t (scan-raw-delim src (fx+ i 1) n (fx+ cnt 1)))))
 
-;; Detects C11/C++11 string literal prefix at j (after skip-c-ws-comments); returns (values mode body-start).
-;; mode: 0 = not a string, 1 = quoted string body after '"', 2 = C++ raw string after R".
-(def- next-c-str-start ((src str) (j i64) (n i64)) -> (values i64 i64)
+;; Scans optional C11/C++11 encoding prefix (L/U/u/u8) at j0; returns (values cw next-idx) with cw in {0, 1, 2, 4}.
+(def- scan-c-enc-pfx ((src str) (j0 i64) (n i64)) -> (values i64 i64)
+  (let ((b (byte src j0)))
+    (if (or (fx= b 76) (fx= b 85) (fx= b 117))
+      (let ((j1 (skip-splice src (fx+ j0 1) n)))
+        (if (and (fx= b 117) (fx< j1 n) (fx= (byte src j1) 56))
+          (values 1 (skip-splice src (fx+ j1 1) n))
+          (values (if (fx= b 117) 2 4) j1)))
+      (values 0 j0))))
+
+;; Detects C11/C++11 string literal prefix at j; returns (values mode cw body-start) with mode 0/1/2, cw 0/1/2/4.
+(def- next-c-str-start ((src str) (j i64) (n i64)) -> (values i64 i64 i64)
   (let ((j0 (skip-splice src j n)))
     (if (fx>= j0 n)
-      (values 0 j0)
-      (let ((b (byte src j0)))
+      (values 0 0 j0)
+      (bind (cw p) (scan-c-enc-pfx src j0 n)
         (cond
-          ((fx= b 34) (values 1 (fx+ j0 1)))
-          ((fx= b 82)
-           (let ((j1 (skip-splice src (fx+ j0 1) n)))
-             (if (and (fx< j1 n) (fx= (byte src j1) 34)) (values 2 (fx+ j1 1)) (values 0 j0))))
-          ((or (fx= b 76) (fx= b 85) (fx= b 117))
-           (let ((j1 (skip-splice src (fx+ j0 1) n)))
-             (if (fx>= j1 n)
-               (values 0 j0)
-               (let ((b1 (byte src j1)))
-                 (cond
-                   ((fx= b1 34) (values 1 (fx+ j1 1)))
-                   ((fx= b1 82)
-                    (let ((j2 (skip-splice src (fx+ j1 1) n)))
-                      (if (and (fx< j2 n) (fx= (byte src j2) 34)) (values 2 (fx+ j2 1)) (values 0 j0))))
-                   ((and (fx= b 117) (fx= b1 56))
-                    (let ((j2 (skip-splice src (fx+ j1 1) n)))
-                      (if (fx>= j2 n)
-                        (values 0 j0)
-                        (let ((b2 (byte src j2)))
-                          (cond
-                            ((fx= b2 34) (values 1 (fx+ j2 1)))
-                            ((fx= b2 82)
-                             (let ((j3 (skip-splice src (fx+ j2 1) n)))
-                               (if (and (fx< j3 n) (fx= (byte src j3) 34)) (values 2 (fx+ j3 1)) (values 0 j0))))
-                            (t (values 0 j0)))))))
-                   (t (values 0 j0)))))))
-          (t (values 0 j0)))))))
+          ((fx>= p n) (values 0 0 j0))
+          ((fx= (byte src p) 34) (values 1 cw (fx+ p 1)))
+          ((fx= (byte src p) 82)
+           (let ((q (skip-splice src (fx+ p 1) n)))
+             (if (and (fx< q n) (fx= (byte src q) 34)) (values 2 cw (fx+ q 1)) (values 0 0 j0))))
+          (t (values 0 0 j0)))))))
+
+;; Detects C11/C++11 character literal prefix at j; returns (values quote-idx cw) or (values -1 1).
+(def- next-c-char-start ((src str) (j i64) (n i64)) -> (values i64 i64)
+  (let ((j0 (skip-splice src j n)))
+    (if (fx>= j0 n)
+      (values -1 1)
+      (bind (cw p) (scan-c-enc-pfx src j0 n)
+        (if (and (fx< p n) (fx= (byte src p) 39)) (values p (if (fx> cw 0) cw 1)) (values -1 1))))))
 
 ;; Scans one C++ raw string literal R"delim(...)delim" starting after R", returning (values next-idx body-str).
 (def- read-raw-c-str ((src str) (i i64) (n i64)) -> (values i64 str)
@@ -512,50 +577,55 @@
       (let* ((term (cat ")" (sub src i lp) "\""))
              (body (fx+ lp 1))
              (end (string-find src term body)))
-        (if (fx< end 0)
-          (values n (sub src body n))
-          (values (fx+ end (len term)) (sub src body end)))))))
+        (if (fx< end 0) (values n (sub src body n)) (values (fx+ end (len term)) (sub src body end)))))))
 
-;; Decodes a C11/C++11 string literal (mode 1 = quoted, mode 2 = raw) and concatenates adjacent literals (Phase 6).
-(def- decode-adj-c-str ((src str) (i i64) (n i64) (mode i64) (sb !strbuf)) -> (values i64 str)
-  (if (fx= mode 2)
-    (bind (end1 piece) (read-raw-c-str src i n)
-      (let ((after (skip-c-ws-comments src end1 n)))
-        (bind (m nxt) (next-c-str-start src after n)
-          (if (fx> m 0)
-            (decode-adj-c-str src nxt n m (strbuf-push-str! sb piece))
-            (values after (strbuf-to-str (strbuf-push-str! sb piece)))))))
-    (let ((j (skip-splice src i n)))
-      (cond
-        ((fx>= j n) (values n (strbuf-to-str sb)))
-        ((fx= (byte src j) 34)
-         (let ((after (skip-c-ws-comments src (fx+ j 1) n)))
-           (bind (m nxt) (next-c-str-start src after n)
-             (if (fx> m 0)
-               (decode-adj-c-str src nxt n m sb)
-               (values after (strbuf-to-str sb))))))
-        ((fx= (byte src j) 10) (values j (strbuf-to-str sb)))
-        ((fx= (byte src j) 92)
-         (let ((k (skip-splice src (fx+ j 1) n)))
-           (if (fx>= k n)
-             (values n (strbuf-to-str sb))
-             (let ((c (byte src k)))
-               (cond
-                 ((fx= c 110) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 10)))
-                 ((fx= c 116) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 9)))
-                 ((fx= c 114) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 13)))
-                 ((fx= c 97) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 7)))
-                 ((fx= c 98) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 8)))
-                 ((fx= c 102) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 12)))
-                 ((fx= c 118) (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb 11)))
-                 ((fx= c 120)
-                  (bind (hv nxt) (read-hex-esc src (fx+ k 1) n 0 0)
-                    (decode-adj-c-str src nxt n 1 (strbuf-push-byte! sb hv))))
-                 ((and (fx>= c 48) (fx<= c 55))
-                  (bind (ov nxt) (read-oct-esc src (fx+ k 1) n (fx- c 48) 2)
-                    (decode-adj-c-str src nxt n 1 (strbuf-push-byte! sb ov))))
-                 (t (decode-adj-c-str src (fx+ k 1) n 1 (strbuf-push-byte! sb c))))))))
-        (t (decode-adj-c-str src (fx+ j 1) n 1 (strbuf-push-byte! sb (byte src j))))))))
+;; Decodes a C11/C++11 string literal (mode 0=next-adj, 1=quoted, 2=raw) at width cw; upgrade-cw > 1 triggers wide re-decode.
+(def- decode-adj-c-str ((src str) (i i64) (n i64) (mode i64) (cw i64) (sb !strbuf) (wb !strbuf))
+  -> (values i64 i64 str str)
+  (cond
+    ((fx= mode 0)
+     (let ((after (skip-c-ws-comments src i n)))
+       (bind (m ncw nxt) (next-c-str-start src after n)
+         (cond
+           ((fx= m 0) (values after 0 (strbuf-to-str sb) (strbuf-to-str wb)))
+           ((and (fx<= cw 1) (fx> ncw 1)) (values after ncw "" ""))
+           (t (decode-adj-c-str src nxt n m cw sb wb))))))
+    ((fx= mode 2)
+     (bind (end1 piece) (read-raw-c-str src i n)
+       (decode-adj-c-str src end1 n 0 cw (strbuf-push-str! sb piece)
+                         (if (fx> cw 1) (push-raw-wide! piece 0 (len piece) cw wb) wb))))
+    (t
+     (let ((j (skip-splice src i n)))
+       (cond
+         ((fx>= j n) (values n 0 (strbuf-to-str sb) (strbuf-to-str wb)))
+         ((fx= (byte src j) 34) (decode-adj-c-str src (fx+ j 1) n 0 cw sb wb))
+         ((fx= (byte src j) 10) (values j 0 (strbuf-to-str sb) (strbuf-to-str wb)))
+         ((fx= (byte src j) 92)
+          (let ((k (skip-splice src (fx+ j 1) n)))
+            (if (fx>= k n)
+              (values n 0 (strbuf-to-str sb) (strbuf-to-str wb))
+              (bind (ok ucn v nxt) (read-c-esc src k n (char-width-mask cw))
+                (cond
+                  ((not ok) (decode-adj-c-str src nxt n 1 cw sb wb))
+                  (ucn
+                   (decode-adj-c-str src nxt n 1 cw (push-utf8-cp! sb v)
+                                     (if (fx> cw 1) (push-wide-cp! wb v cw) wb)))
+                  (t
+                   (decode-adj-c-str src nxt n 1 cw (strbuf-push-byte! sb (fxand v 255))
+                                     (if (fx> cw 1) (push-le-bytes! wb v cw) wb))))))))
+         ((fx> cw 1)
+          (bind (cp nxt) (read-utf8-cp src j n t)
+            (decode-adj-c-str src nxt n 1 cw (push-utf8-cp! sb cp) (push-wide-cp! wb cp cw))))
+         (t (decode-adj-c-str src (fx+ j 1) n 1 cw (strbuf-push-byte! sb (byte src j)) wb)))))))
+
+;; Decodes a concatenated C/C++ string chain, restarting once if a narrow piece precedes a wide literal.
+(def- decode-c-str-chain ((src str) (i i64) (n i64) (mode i64) (cw i64)) -> (values i64 i64 str str)
+  (let ((ew (if (fx> cw 1) cw 1)))
+    (bind (end upg lit wlit) (decode-adj-c-str src i n mode ew (strbuf-new 64) (strbuf-new 0))
+      (if (fx> upg 1)
+        (bind (end2 _u lit2 wlit2) (decode-adj-c-str src i n mode upg (strbuf-new 64) (strbuf-new 64))
+          (values end2 upg lit2 wlit2))
+        (values end ew lit wlit)))))
 
 ;; Advances past horizontal whitespace (space or tab) inside a decoded PTX literal.
 (def- skip-hws ((lit str) (j i64) (n i64)) -> i64
@@ -574,7 +644,7 @@
   (let ((k (string-find lit ".version" pos)))
     (if (fx< k 0)
       nil
-      (let* ((ok-prev (or (fx= k 0) (not (ptx-ident-p (byte lit (fx- k 1))))))
+      (let* ((ok-prev (or (fx= k 0) (not (c-ident-p (byte lit (fx- k 1))))))
              (p0 (fx+ k 8)))
         (if (and ok-prev (fx< p0 n) (or (fx= (byte lit p0) 32) (fx= (byte lit p0) 9)))
           (let ((d (skip-hws lit p0 n)))
@@ -589,7 +659,7 @@
   (let ((k (string-find lit ".entry" pos)))
     (if (fx< k 0)
       acc
-      (let* ((ok-prev (or (fx= k 0) (not (ptx-ident-p (byte lit (fx- k 1))))))
+      (let* ((ok-prev (or (fx= k 0) (not (c-ident-p (byte lit (fx- k 1))))))
              (p0 (fx+ k 6)))
         (if (and ok-prev (fx< p0 n) (ws-p (byte lit p0)))
           (let ((d (skip-any-ws lit p0 n)))
@@ -598,12 +668,8 @@
               (count-ptx-entries-loop lit p0 n (fx+ acc 1))))
           (count-ptx-entries-loop lit p0 n acc))))))
 
-;; True when ASCII byte is a decimal digit [0-9].
-(def- digit-p ((b i64)) -> bool
-  (and (fx>= b 48) (fx<= b 57)))
-
-;; Advances past remaining characters of a non-integer numeric token (e.g., floats like 1.5e-3f).
-(def- skip-non-int-num ((src str) (i i64) (n i64)) -> i64
+;; Advances past remaining characters of a non-integer numeric token (e.g., floats like 1.5e-3f or 1.0'5).
+(def- skip-non-int-num ((src str) (i i64) (n i64) (sep i64)) -> i64
   (let ((j (skip-splice src i n)))
     (if (fx>= j n)
       n
@@ -612,107 +678,64 @@
           ((or (fx= b 101) (fx= b 69) (fx= b 112) (fx= b 80))
            (let ((k (skip-splice src (fx+ j 1) n)))
              (if (and (fx< k n) (or (fx= (byte src k) 43) (fx= (byte src k) 45)))
-               (skip-non-int-num src (fx+ k 1) n)
-               (skip-non-int-num src k n))))
+               (skip-non-int-num src (fx+ k 1) n sep)
+               (skip-non-int-num src k n sep))))
+          ((fx= b sep)
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (if (and (fx< k n) (c-ident-p (byte src k)))
+               (skip-non-int-num src (fx+ k 1) n sep)
+               j)))
           ((or (c-ident-p b) (fx= b 46))
-           (skip-non-int-num src (fx+ j 1) n))
+           (skip-non-int-num src (fx+ j 1) n sep))
           (t j))))))
 
-;; Decodes one C character literal starting at opening quote index i (respecting line splices and escapes).
-;; Returns (values ok byte-val next-index).
-(def- parse-c-char-lit ((src str) (i i64) (n i64)) -> (values bool i64 i64)
-  (let ((j (skip-splice src (fx+ i 1) n)))
-    (cond
-      ((or (fx>= j n) (fx= (byte src j) 39) (fx= (byte src j) 10))
-       (values nil 0 (skip-c-char src (fx+ i 1) n)))
-      ((fx= (byte src j) 92)
-       (let ((k (skip-splice src (fx+ j 1) n)))
-         (if (fx>= k n)
-           (values nil 0 n)
-           (let ((c (byte src k)))
-             (bind (bv nxt)
-               (cond
-                 ((fx= c 110) (values 10 (fx+ k 1)))
-                 ((fx= c 114) (values 13 (fx+ k 1)))
-                 ((fx= c 116) (values 9 (fx+ k 1)))
-                 ((fx= c 97) (values 7 (fx+ k 1)))
-                 ((fx= c 98) (values 8 (fx+ k 1)))
-                 ((fx= c 102) (values 12 (fx+ k 1)))
-                 ((fx= c 118) (values 11 (fx+ k 1)))
-                 ((fx= c 120) (read-hex-esc src (fx+ k 1) n 0 0))
-                 ((and (fx>= c 48) (fx<= c 55)) (read-oct-esc src (fx+ k 1) n (fx- c 48) 2))
-                 (t (values c (fx+ k 1))))
-               (let ((q (skip-splice src nxt n)))
-                 (if (and (fx< q n) (fx= (byte src q) 39))
-                   (values t bv (fx+ q 1))
-                   (values nil 0 (skip-c-char src nxt n)))))))))
-      (t
-       (let* ((bv (byte src j))
-              (q (skip-splice src (fx+ j 1) n)))
-         (if (and (fx< q n) (fx= (byte src q) 39))
-           (values t bv (fx+ q 1))
-           (values nil 0 (skip-c-char src (fx+ j 1) n))))))))
+;; Decodes one C/C++ character literal starting at quote index i at code-unit width cw (1, 2, or 4 B).
+(def- parse-c-char-lit ((src str) (i i64) (n i64) (cw i64)) -> (values bool i64 i64)
+  (let ((j (skip-splice src (fx+ i 1) n))
+        (mask (char-width-mask cw)))
+    (if (or (fx>= j n) (fx= (byte src j) 39) (fx= (byte src j) 10))
+      (values nil 0 (skip-c-char src (fx+ i 1) n))
+      (bind (eok bv nxt)
+        (if (fx= (byte src j) 92)
+          (let ((k (skip-splice src (fx+ j 1) n)))
+            (if (fx>= k n)
+              (values nil 0 n)
+              (bind (ok _u v np) (read-c-esc src k n mask) (values ok v np))))
+          (bind (v np) (if (fx> cw 1) (read-utf8-cp src j n t) (values (byte src j) (fx+ j 1)))
+            (values t v np)))
+        (let ((q (if eok (skip-splice src nxt n) n)))
+          (if (and eok (fx< q n) (fx= (byte src q) 39))
+            (values t (fxand bv mask) (fx+ q 1))
+            (values nil 0 (skip-c-char src nxt n))))))))
 
-;; Reads hexadecimal digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
-(def- read-c-hex-int ((src str) (i i64) (n i64) (lo i64) (hi i64) (cnt i64)) -> (values i64 i64 i64 i64)
+;; Reads base-radix digits of a C/C++ integer literal (with optional separator sep) into unsigned (lo32, hi32).
+(def- read-c-radix-int ((src str) (i i64) (n i64) (radix i64) (sep i64)
+                        (lo i64) (hi i64) (cnt i64)) -> (values i64 i64 i64 i64)
   (let ((j (skip-splice src i n)))
     (if (fx>= j n)
       (values lo hi cnt j)
-      (let ((hv (hex-val (byte src j))))
-        (if (fx>= hv 0)
-          (let ((nhi (fxand (fx+ (fxshl hi 4) (fxshr lo 28)) 4294967295))
-                (nlo (fxand (fx+ (fxshl lo 4) hv) 4294967295)))
-            (read-c-hex-int src (fx+ j 1) n nlo nhi (fx+ cnt 1)))
-          (values lo hi cnt j))))))
+      (let* ((b (byte src j))
+             (dv (radix-digit-val b radix)))
+        (cond
+          ((fx>= dv 0)
+           (let* ((tlo (fx+ (fx* lo radix) dv))
+                  (nlo (fxand tlo 4294967295))
+                  (nhi (fxand (fx+ (fx* hi radix) (fxshr tlo 32)) 4294967295)))
+             (read-c-radix-int src (fx+ j 1) n radix sep nlo nhi (fx+ cnt 1))))
+          ((and (fx= b sep) (fx> cnt 0))
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (if (and (fx< k n) (fx>= (radix-digit-val (byte src k) radix) 0))
+               (read-c-radix-int src k n radix sep lo hi cnt)
+               (values lo hi cnt j))))
+          (t (values lo hi cnt j)))))))
 
-;; Reads binary digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
-(def- read-c-bin-int ((src str) (i i64) (n i64) (lo i64) (hi i64) (cnt i64)) -> (values i64 i64 i64 i64)
-  (let ((j (skip-splice src i n)))
-    (if (fx>= j n)
-      (values lo hi cnt j)
-      (let ((b (byte src j)))
-        (if (or (fx= b 48) (fx= b 49))
-          (let ((nhi (fxand (fx+ (fxshl hi 1) (fxshr lo 31)) 4294967295))
-                (nlo (fxand (fx+ (fxshl lo 1) (fx- b 48)) 4294967295)))
-            (read-c-bin-int src (fx+ j 1) n nlo nhi (fx+ cnt 1)))
-          (values lo hi cnt j))))))
-
-;; Reads octal digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
-(def- read-c-oct-int ((src str) (i i64) (n i64) (lo i64) (hi i64) (cnt i64)) -> (values i64 i64 i64 i64)
-  (let ((j (skip-splice src i n)))
-    (if (fx>= j n)
-      (values lo hi cnt j)
-      (let ((b (byte src j)))
-        (if (and (fx>= b 48) (fx<= b 55))
-          (let ((nhi (fxand (fx+ (fxshl hi 3) (fxshr lo 29)) 4294967295))
-                (nlo (fxand (fx+ (fxshl lo 3) (fx- b 48)) 4294967295)))
-            (read-c-oct-int src (fx+ j 1) n nlo nhi (fx+ cnt 1)))
-          (values lo hi cnt j))))))
-
-;; Reads decimal digits of a C integer literal into unsigned (lo32, hi32) fixnums without 61-bit overflow.
-(def- read-c-dec-int ((src str) (i i64) (n i64) (lo i64) (hi i64)) -> (values i64 i64 i64)
-  (let ((j (skip-splice src i n)))
-    (if (fx>= j n)
-      (values lo hi j)
-      (let ((b (byte src j)))
-        (if (digit-p b)
-          (let* ((tlo (fx+ (fx* lo 10) (fx- b 48)))
-                 (nlo (fxand tlo 4294967295))
-                 (nhi (fxand (fx+ (fx* hi 10) (fxshr tlo 32)) 4294967295)))
-            (read-c-dec-int src (fx+ j 1) n nlo nhi))
-          (values lo hi j))))))
-
-;; Returns minimum implied byte width (1, 2, 4, or 8) from hexadecimal digit count.
-(def- hex-min-width ((cnt i64)) -> i64
-  (cond ((fx> cnt 8) 8) ((fx> cnt 4) 4) ((fx> cnt 2) 2) (t 1)))
-
-;; Returns minimum implied byte width (1, 2, 4, or 8) from binary digit count.
-(def- bin-min-width ((cnt i64)) -> i64
-  (cond ((fx> cnt 32) 8) ((fx> cnt 16) 4) ((fx> cnt 8) 2) (t 1)))
-
-;; Returns minimum implied byte width (1, 2, 4, or 8) from octal digit count after leading '0'.
-(def- oct-min-width ((cnt i64)) -> i64
-  (cond ((fx> cnt 11) 8) ((fx> cnt 6) 4) ((fx> cnt 3) 2) (t 1)))
+;; Returns minimum implied byte width (1, 2, 4, or 8) from hex/bin/oct digit count.
+(def- radix-min-width ((radix i64) (cnt i64)) -> i64
+  (cond
+    ((fx= radix 16) (cond ((fx> cnt 8) 8) ((fx> cnt 4) 4) ((fx> cnt 2) 2) (t 1)))
+    ((fx= radix 2) (cond ((fx> cnt 32) 8) ((fx> cnt 16) 4) ((fx> cnt 8) 2) (t 1)))
+    ((fx= radix 8) (cond ((fx> cnt 12) 8) ((fx> cnt 7) 4) ((fx> cnt 4) 2) (t 1)))
+    (t 1)))
 
 ;; Skips optional C integer suffix (u/U/l/L combinations up to ULL/LLU) respecting line splices.
 (def- skip-c-int-suffix ((src str) (i i64) (n i64) (u-cnt i64) (l-cnt i64)) -> i64
@@ -721,100 +744,131 @@
       n
       (let ((b (byte src j)))
         (cond
-          ((and (fx= u-cnt 0) (or (fx= b 117) (fx= b 85)))
-           (skip-c-int-suffix src (fx+ j 1) n 1 l-cnt))
-          ((and (fx< l-cnt 2) (or (fx= b 108) (fx= b 76)))
-           (skip-c-int-suffix src (fx+ j 1) n u-cnt (fx+ l-cnt 1)))
+          ((and (fx= u-cnt 0) (or (fx= b 117) (fx= b 85))) (skip-c-int-suffix src (fx+ j 1) n 1 l-cnt))
+          ((and (fx< l-cnt 2) (or (fx= b 108) (fx= b 76))) (skip-c-int-suffix src (fx+ j 1) n u-cnt (fx+ l-cnt 1)))
           (t j))))))
 
 ;; Validates C integer suffix and computes 64-bit (lo32, hi32) and byte width in {1, 2, 4, 8}.
-(def- finish-c-int ((src str) (k i64) (n i64) (lo i64) (hi i64) (min-w i64) (neg bool)) -> (values bool i64 i64 i64 i64)
+(def- finish-c-int ((src str) (k i64) (n i64) (lo i64) (hi i64) (min-w i64) (neg bool) (sep i64))
+  -> (values bool i64 i64 i64 i64)
   (let ((end (skip-c-int-suffix src k n 0 0)))
     (cond
-      ((and (fx< end n) (or (fx= (byte src end) 46) (c-ident-p (byte src end))))
-       (values nil 0 0 1 (skip-non-int-num src end n)))
+      ((and (fx< end n)
+            (or (fx= (byte src end) 46) (c-ident-p (byte src end))
+                (and (fx= (byte src end) sep)
+                     (let ((k1 (skip-splice src (fx+ end 1) n))) (and (fx< k1 n) (c-ident-p (byte src k1)))))))
+       (values nil 0 0 1 (skip-non-int-num src end n sep)))
       (neg
        (if (and (fx= hi 0) (fx= lo 0))
          (values t 0 0 min-w end)
-         (let* ((vw (cond
-                      ((and (fx= hi 0) (fx<= lo 128)) 1)
-                      ((and (fx= hi 0) (fx<= lo 32768)) 2)
-                      ((and (fx= hi 0) (fx<= lo 2147483648)) 4)
-                      (t 8)))
-                (inv-lo (fxand (fxxor lo 4294967295) 4294967295))
-                (inv-hi (fxand (fxxor hi 4294967295) 4294967295))
-                (tlo (fx+ inv-lo 1))
-                (flo (fxand tlo 4294967295))
-                (fhi (fxand (fx+ inv-hi (fxshr tlo 32)) 4294967295))
-                (w (if (fx> min-w vw) min-w vw)))
-           (values t flo fhi w end))))
+         (let* ((vw (cond ((fx> hi 0) 8) ((fx<= lo 128) 1) ((fx<= lo 32768) 2) ((fx<= lo 2147483648) 4) (t 8)))
+                (tlo (fx+ (fxxor lo 4294967295) 1))
+                (fhi (fxand (fx+ (fxxor hi 4294967295) (fxshr tlo 32)) 4294967295)))
+           (values t (fxand tlo 4294967295) fhi (if (fx> min-w vw) min-w vw) end))))
       (t
-       (let* ((vw (cond
-                    ((fx> hi 0) 8)
-                    ((fx> lo 65535) 4)
-                    ((fx> lo 255) 2)
-                    (t 1)))
-              (w (if (fx> min-w vw) min-w vw)))
-         (values t lo hi w end))))))
+       (let ((vw (cond ((fx> hi 0) 8) ((fx> lo 65535) 4) ((fx> lo 255) 2) (t 1))))
+         (values t lo hi (if (fx> min-w vw) min-w vw) end))))))
 
-;; Parses one C integer literal (hex/bin/oct/dec with optional suffix) into (values ok lo32 hi32 w next-i).
-(def- parse-c-int ((src str) (i i64) (n i64) (neg bool)) -> (values bool i64 i64 i64 i64)
+;; Parses one C/C++ integer literal (hex/bin/oct/dec with optional suffix) into (values ok lo32 hi32 w next-i).
+(def- parse-c-int ((src str) (i i64) (n i64) (neg bool) (sep i64)) -> (values bool i64 i64 i64 i64)
   (let ((b (byte src i)))
-    (if (fx= b 48)
-      (let ((j1 (skip-splice src (fx+ i 1) n)))
+    (bind (rad st lo0 c0)
+      (if (fx= b 48)
+        (let ((j1 (skip-splice src (fx+ i 1) n)))
+          (cond
+            ((and (fx< j1 n) (or (fx= (byte src j1) 120) (fx= (byte src j1) 88))) (values 16 (fx+ j1 1) 0 0))
+            ((and (fx< j1 n) (or (fx= (byte src j1) 98) (fx= (byte src j1) 66))) (values 2 (fx+ j1 1) 0 0))
+            (t (values 8 j1 0 1))))
+        (values 10 (fx+ i 1) (fx- b 48) 1))
+      (bind (lo hi cnt nxt) (read-c-radix-int src st n rad sep lo0 0 c0)
+        (if (fx> cnt 0)
+          (finish-c-int src nxt n lo hi (radix-min-width rad cnt) neg sep)
+          (values nil 0 0 1 (skip-non-int-num src nxt n sep)))))))
+
+;; Advances past a C/C++ identifier respecting line splices.
+(def- skip-c-ident ((src str) (i i64) (n i64)) -> i64
+  (let ((j (skip-splice src i n)))
+    (if (and (fx< j n) (c-ident-p (byte src j))) (skip-c-ident src (fx+ j 1) n) j)))
+
+;; Matches a C/C++ type cast body `[::] <ident> (:: | <ident> | *)* [&[&]] ')'` starting after '('.
+(def- skip-c-cast-paren ((src str) (i i64) (n i64) (seen-id bool)) -> (values bool i64)
+  (let ((j (skip-c-ws-comments src i n)))
+    (if (fx>= j n)
+      (values nil n)
+      (let ((b (byte src j)))
         (cond
-          ((and (fx< j1 n) (or (fx= (byte src j1) 120) (fx= (byte src j1) 88)))
-           (bind (lo hi cnt nxt) (read-c-hex-int src (fx+ j1 1) n 0 0 0)
-             (if (fx> cnt 0)
-               (finish-c-int src nxt n lo hi (hex-min-width cnt) neg)
-               (values nil 0 0 1 (skip-non-int-num src nxt n)))))
-          ((and (fx< j1 n) (or (fx= (byte src j1) 98) (fx= (byte src j1) 66)))
-           (bind (lo hi cnt nxt) (read-c-bin-int src (fx+ j1 1) n 0 0 0)
-             (if (fx> cnt 0)
-               (finish-c-int src nxt n lo hi (bin-min-width cnt) neg)
-               (values nil 0 0 1 (skip-non-int-num src nxt n)))))
+          ((fx= b 41) (if seen-id (values t (fx+ j 1)) (values nil j)))
+          ((and seen-id (fx= b 42)) (skip-c-cast-paren src (fx+ j 1) n t))
+          ((and seen-id (fx= b 38))
+           (let* ((k1 (skip-c-ws-comments src (fx+ j 1) n))
+                  (k2 (if (and (fx< k1 n) (fx= (byte src k1) 38)) (skip-c-ws-comments src (fx+ k1 1) n) k1)))
+             (if (and (fx< k2 n) (fx= (byte src k2) 41)) (values t (fx+ k2 1)) (values nil j))))
+          ((fx= b 58)
+           (let ((k (skip-splice src (fx+ j 1) n)))
+             (if (and (fx< k n) (fx= (byte src k) 58)) (skip-c-cast-paren src (fx+ k 1) n seen-id) (values nil j))))
+          ((c-ident-start-p b)
+           (bind (cq _cw) (if seen-id (values -1 1) (next-c-char-start src j n))
+             (if (fx>= cq 0) (values nil j) (skip-c-cast-paren src (skip-c-ident src (fx+ j 1) n) n t))))
+          (t (values nil j)))))))
+
+;; Matches rem closing ')' tokens separated by whitespace/comments, returning (values ok next-pos).
+(def- skip-c-close-parens ((src str) (i i64) (n i64) (rem i64)) -> (values bool i64)
+  (if (fx<= rem 0)
+    (values t i)
+    (let ((rp (skip-c-ws-comments src i n)))
+      (if (and (fx< rp n) (fx= (byte src rp) 41)) (skip-c-close-parens src (fx+ rp 1) n (fx- rem 1)) (values nil rp)))))
+
+;; Iteratively unwraps arbitrary-depth C/C++ casts, parens, and unary +/- before an int or char literal.
+(def- parse-c-arr-elem ((src str) (pos i64) (n i64) (sep i64) (neg bool) (open-p i64))
+  -> (values bool i64 i64 i64 i64 i64)
+  (let ((j (skip-c-ws-comments src pos n)))
+    (if (fx>= j n)
+      (values nil 0 0 1 1 j)
+      (let ((b (byte src j)))
+        (cond
+          ((fx= b 40)
+           (let ((inner0 (skip-c-ws-comments src (fx+ j 1) n)))
+             (bind (cast-ok after-cast) (skip-c-cast-paren src inner0 n nil)
+               (cond
+                 (cast-ok (parse-c-arr-elem src after-cast n sep neg open-p))
+                 ((fx= after-cast inner0) (parse-c-arr-elem src inner0 n sep neg (fx+ open-p 1)))
+                 (t (values nil 0 0 1 1 inner0))))))
+          ((fx= b 43) (parse-c-arr-elem src (fx+ j 1) n sep neg open-p))
+          ((fx= b 45) (parse-c-arr-elem src (fx+ j 1) n sep (not neg) open-p))
           (t
-           (bind (lo hi cnt nxt) (read-c-oct-int src j1 n 0 0 0)
-             (finish-c-int src nxt n lo hi (oct-min-width cnt) neg)))))
-      (bind (lo hi nxt) (read-c-dec-int src (fx+ i 1) n (fx- b 48) 0)
-        (finish-c-int src nxt n lo hi 1 neg)))))
+           (bind (ok lo hi sw ew nxt)
+             (if (digit-p b)
+               (bind (iok ilo ihi iew inxt) (parse-c-int src j n neg sep) (values iok ilo ihi iew iew inxt))
+               (bind (cq cw) (next-c-char-start src j n)
+                 (if (fx< cq 0)
+                   (values nil 0 0 1 1 j)
+                   (bind (cok bv cnxt) (parse-c-char-lit src cq n cw)
+                     (let* ((val (if neg (fxand (fx- 0 bv) (char-width-mask cw)) bv))
+                            (csw (cond ((fx> val 65535) 4) ((fx> val 255) 2) (t 1))))
+                       (values cok val 0 csw cw cnxt))))))
+             (if ok
+               (bind (pok end) (skip-c-close-parens src nxt n open-p)
+                 (if pok (values t lo hi sw ew end) (values nil 0 0 1 1 end)))
+               (values nil 0 0 1 1 nxt)))))))))
 
 ;; Continues scanning a comma-separated C integer/char literal run; returns (values next-pos count max-w bad-mag).
-(def- scan-c-int-run-loop ((src str) (pos i64) (n i64) (cnt i64) (max-w i64)
-                           (w-hi i64) (w-lo i64) (blen i64) (mag bool) (u32-mag bool))
+(def- scan-c-int-run-loop ((src str) (pos i64) (n i64) (sep i64) (cnt i64) (max-w i64)
+                           (w-hi i64) (w-lo i64) (blen i64) (mag bool) (s1-mag bool))
   -> (values i64 i64 i64 bool)
-  (let ((p1 (skip-c-ws-comments src pos n)))
+  (let ((p1 (skip-c-ws-comments src pos n))
+        (done-m (or s1-mag (and (fx>= cnt 2) mag))))
     (if (and (fx< p1 n) (fx= (byte src p1) 44))
       (let ((p2 (skip-c-ws-comments src (fx+ p1 1) n)))
         (if (fx>= p2 n)
-          (values p2 cnt max-w (and (fx>= cnt 2) (or mag u32-mag)))
-          (let ((b2 (byte src p2)))
-            (cond
-              ((digit-p b2)
-               (bind (ok lo hi ew nxt) (parse-c-int src p2 n nil)
-                 (if ok
-                   (bind (nhi nlo nbl nmag) (step-int-bytes lo hi ew w-hi w-lo blen mag)
-                     (scan-c-int-run-loop src nxt n (fx+ cnt 1) (if (fx> ew max-w) ew max-w)
-                                          nhi nlo nbl nmag (or u32-mag (magic-u64-elem-p lo hi ew))))
-                   (values nxt cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
-              ((fx= b2 45)
-               (let ((p3 (skip-c-ws-comments src (fx+ p2 1) n)))
-                 (if (and (fx< p3 n) (digit-p (byte src p3)))
-                   (bind (ok lo hi ew nxt) (parse-c-int src p3 n t)
-                     (if ok
-                       (bind (nhi nlo nbl nmag) (step-int-bytes lo hi ew w-hi w-lo blen mag)
-                         (scan-c-int-run-loop src nxt n (fx+ cnt 1) (if (fx> ew max-w) ew max-w)
-                                              nhi nlo nbl nmag (or u32-mag (magic-u64-elem-p lo hi ew))))
-                       (values nxt cnt max-w (and (fx>= cnt 2) (or mag u32-mag)))))
-                   (values p3 cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
-              ((fx= b2 39)
-               (bind (ok bv nxt) (parse-c-char-lit src p2 n)
-                 (if ok
-                   (bind (nhi nlo nbl nmag) (step-byte-magic bv w-hi w-lo blen mag)
-                     (scan-c-int-run-loop src nxt n (fx+ cnt 1) max-w nhi nlo nbl nmag u32-mag))
-                   (values nxt cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
-              (t (values p2 cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))))
-      (values p1 cnt max-w (and (fx>= cnt 2) (or mag u32-mag))))))
+          (values p2 cnt max-w done-m)
+          (bind (ok lo hi sw ew nxt) (parse-c-arr-elem src p2 n sep nil 0)
+            (if ok
+              (bind (nhi nlo nbl nmag) (step-int-bytes lo hi sw w-hi w-lo blen mag)
+                (scan-c-int-run-loop src nxt n sep (fx+ cnt 1) (if (fx> ew max-w) ew max-w)
+                                     nhi nlo nbl (or nmag (magic-u64-elem-p lo hi ew))
+                                     (or s1-mag (magic-aptxz-u64-p lo hi ew))))
+              (values nxt cnt max-w done-m)))))
+      (values p1 cnt max-w done-m))))
 
 ;; Updates encoded-byte and magic accumulators after completing one C numeric/char literal run.
 (def- finish-c-run ((end-p i64) (cnt i64) (max-w i64) (rmag bool)
@@ -825,56 +879,39 @@
          (nme (if (and big (fx> bytes max-enc)) bytes max-enc)))
     (values end-p nenc nme (or bad-mag rmag))))
 
-;; Scans a comma-separated C integer run starting at digit index j; updates enc-b, max-enc, bad-mag.
-(def- scan-c-int-run ((src str) (j i64) (n i64) (neg bool)
-                      (enc-b i64) (max-enc i64) (bad-mag bool)) -> (values i64 i64 i64 bool)
-  (bind (ok lo hi ew nxt) (parse-c-int src j n neg)
+;; Scans a comma-separated C integer/char/cast/paren run starting at j; updates enc-b, max-enc, bad-mag.
+(def- scan-c-elem-run ((src str) (j i64) (n i64) (sep i64) (allow-const bool)
+                       (enc-b i64) (max-enc i64) (bad-mag bool)) -> (values i64 i64 i64 bool)
+  (bind (ok lo hi sw ew nxt) (parse-c-arr-elem src j n sep nil 0)
     (if (not ok)
-      (values nxt enc-b max-enc bad-mag)
-      (bind (nhi nlo nbl nmag) (step-int-bytes lo hi ew 0 0 0 nil)
-        (bind (end-p cnt max-w rmag)
-          (scan-c-int-run-loop src nxt n 1 ew nhi nlo nbl nmag (magic-u64-elem-p lo hi ew))
-          (finish-c-run end-p cnt max-w rmag enc-b max-enc bad-mag))))))
-
-;; Scans a comma-separated C character-literal run starting at quote index j; updates enc-b, max-enc, bad-mag.
-(def- scan-c-char-run ((src str) (j i64) (n i64) (enc-b i64) (max-enc i64) (bad-mag bool))
-  -> (values i64 i64 i64 bool)
-  (bind (ok bv nxt) (parse-c-char-lit src j n)
-    (if (not ok)
-      (values nxt enc-b max-enc bad-mag)
-      (bind (nhi nlo nbl nmag) (step-byte-magic bv 0 0 0 nil)
-        (bind (end-p cnt max-w rmag)
-          (scan-c-int-run-loop src nxt n 1 1 nhi nlo nbl nmag nil)
-          (finish-c-run end-p cnt max-w rmag enc-b max-enc bad-mag))))))
+      (values (if (fx> nxt j) nxt (fx+ j 1)) enc-b max-enc bad-mag)
+      (bind (nhi nlo nbl nmag) (step-int-bytes lo hi sw 0 0 0 nil)
+        (let ((s1 (and (not allow-const) (magic-aptxz-u64-p lo hi ew))))
+          (bind (end-p cnt max-w rmag)
+            (scan-c-int-run-loop src nxt n sep 1 ew nhi nlo nbl (or nmag (magic-u64-elem-p lo hi ew)) s1)
+            (finish-c-run end-p cnt max-w rmag enc-b max-enc bad-mag)))))))
 
 ;; True when decoded literal is the exact 8-byte RT_PTXZ_MAGIC constant in ext/ml/rt_ptx_codec.h.
 (def- ptx-codec-magic-const-p ((allow-const bool) (lit str)) -> bool
-  (and allow-const
-       (fx= (len lit) 8)
-       (fx= (byte lit 0) 127)
-       (fx= (byte lit 1) 65)
-       (magic-7f-at-p lit 0 8)))
+  (and allow-const (fx= (len lit) 8) (fx= (byte lit 0) 127) (fx= (byte lit 1) 65) (magic-7f-at-p lit 0 8)))
 
-;; Updates scanner accumulators for one decoded concatenated C literal.
-(def- accum-c-lit ((lit str) (allow-const bool) (acc-b i64) (has-ptx bool) (ents i64) (enc-b i64)
-                   (max-enc i64) (bad-mag bool))
+;; Updates scanner accumulators for one decoded concatenated C/C++ literal.
+(def- accum-c-lit ((lit str) (wlit str) (cw i64) (allow-const bool) (acc-b i64) (has-ptx bool)
+                   (ents i64) (enc-b i64) (max-enc i64) (bad-mag bool))
   -> (values i64 bool i64 i64 i64 bool)
   (let* ((n (len lit))
          (le (count-ptx-entries-loop lit 0 n 0))
          (hdr-ptx (or (fx> le 0) (has-ptx-version-loop lit 0 n)))
          (is-ptx (or hdr-ptx (ptx-opcode-p lit)))
-         (eb (if is-ptx 0 (smuggled-enc-bytes lit)))
-         (bmag (or bad-mag (and (not (ptx-codec-magic-const-p allow-const lit))
-                                (has-binary-magic-p lit)))))
-    (values (if is-ptx (fx+ acc-b n) acc-b)
-            (or has-ptx hdr-ptx)
-            (fx+ ents le)
-            (fx+ enc-b eb)
-            (if (fx> eb max-enc) eb max-enc)
-            bmag)))
+         (eb (if is-ptx 0 (fx* (smuggled-enc-bytes lit) cw)))
+         (bmag (or bad-mag
+                   (and (not (and (fx= cw 1) (ptx-codec-magic-const-p allow-const lit)))
+                        (has-binary-magic-p (if (fx> cw 1) wlit lit))))))
+    (values (if is-ptx (fx+ acc-b n) acc-b) (or has-ptx hdr-ptx) (fx+ ents le)
+            (fx+ enc-b eb) (if (fx> eb max-enc) eb max-enc) bmag)))
 
 ;; Scans C-family source for comments, literals, char/int array runs, and PTX; returns #(has-ptx ptx-bytes ents enc-b max-enc bad-mag).
-(def- scan-c-ptx-loop ((src str) (i i64) (n i64) (prev-id bool) (allow-const bool)
+(def- scan-c-ptx-loop ((src str) (i i64) (n i64) (sep i64) (prev-id bool) (allow-const bool)
                        (acc-b i64) (has-ptx bool) (ents i64) (enc-b i64)
                        (max-enc i64) (bad-mag bool)) -> (vec any)
   (let ((j (skip-splice src i n)))
@@ -886,44 +923,42 @@
            (let ((k (skip-splice src (fx+ j 1) n)))
              (cond
                ((and (fx< k n) (fx= (byte src k) 47))
-                (scan-c-ptx-loop src (skip-line-comment src (fx+ k 1) n) n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))
+                (scan-c-ptx-loop src (skip-line-comment src (fx+ k 1) n) n sep nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))
                ((and (fx< k n) (fx= (byte src k) 42))
-                (scan-c-ptx-loop src (skip-block-comment src (fx+ k 1) n) n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))
-               (t (scan-c-ptx-loop src k n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag)))))
-          ((fx= b 39)
-           (bind (nxt nenc nme nbm) (scan-c-char-run src j n enc-b max-enc bad-mag)
-             (scan-c-ptx-loop src nxt n nil allow-const acc-b has-ptx ents nenc nme nbm)))
-          ((fx= b 34)
-           (bind (nxt lit) (decode-adj-c-str src (fx+ j 1) n 1 (strbuf-new 64))
-             (bind (nb nh ne nenc nme nbm) (accum-c-lit lit allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
-               (scan-c-ptx-loop src nxt n nil allow-const nb nh ne nenc nme nbm))))
-          ((and (not prev-id) (or (fx= b 82) (fx= b 76) (fx= b 85) (fx= b 117)))
-           (bind (m nxt) (next-c-str-start src j n)
+                (scan-c-ptx-loop src (skip-block-comment src (fx+ k 1) n) n sep nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))
+               (t (scan-c-ptx-loop src k n sep nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag)))))
+          ((or (fx= b 34) (and (not prev-id) (or (fx= b 82) (fx= b 76) (fx= b 85) (fx= b 117))))
+           (bind (m cw0 nxt) (next-c-str-start src j n)
              (if (fx> m 0)
-               (bind (nxt2 lit) (decode-adj-c-str src nxt n m (strbuf-new 64))
-                 (bind (nb nh ne nenc nme nbm) (accum-c-lit lit allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
-                   (scan-c-ptx-loop src nxt2 n nil allow-const nb nh ne nenc nme nbm)))
-               (scan-c-ptx-loop src (fx+ j 1) n t allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))
-          ((and (not prev-id) (digit-p b))
-           (bind (nxt nenc nme nbm) (scan-c-int-run src j n nil enc-b max-enc bad-mag)
-             (scan-c-ptx-loop src nxt n nil allow-const acc-b has-ptx ents nenc nme nbm)))
-          ((and (not prev-id) (fx= b 45))
-           (let ((k (skip-splice src (fx+ j 1) n)))
-             (if (and (fx< k n) (digit-p (byte src k)))
-               (bind (nxt nenc nme nbm) (scan-c-int-run src k n t enc-b max-enc bad-mag)
-                 (scan-c-ptx-loop src nxt n nil allow-const acc-b has-ptx ents nenc nme nbm))
-               (scan-c-ptx-loop src k n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))
+               (bind (nxt2 cw lit wlit) (decode-c-str-chain src nxt n m cw0)
+                 (bind (nb nh ne nenc nme nbm) (accum-c-lit lit wlit cw allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
+                   (scan-c-ptx-loop src nxt2 n sep nil allow-const nb nh ne nenc nme nbm)))
+               (bind (cq _cw) (next-c-char-start src j n)
+                 (if (fx>= cq 0)
+                   (bind (nxt2 nenc nme nbm) (scan-c-elem-run src j n sep allow-const enc-b max-enc bad-mag)
+                     (scan-c-ptx-loop src nxt2 n sep nil allow-const acc-b has-ptx ents nenc nme nbm))
+                   (scan-c-ptx-loop src (fx+ j 1) n sep t allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))))
+          ((or (fx= b 39) (and (not prev-id) (or (digit-p b) (fx= b 45) (fx= b 40))))
+           (bind (nxt nenc nme nbm) (scan-c-elem-run src j n sep allow-const enc-b max-enc bad-mag)
+             (scan-c-ptx-loop src nxt n sep nil allow-const acc-b has-ptx ents nenc nme nbm)))
           ((fx= b 46)
            (let ((k (skip-splice src (fx+ j 1) n)))
              (if (and (fx< k n) (digit-p (byte src k)))
-               (scan-c-ptx-loop src (skip-non-int-num src k n) n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
-               (scan-c-ptx-loop src k n nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))
+               (scan-c-ptx-loop src (skip-non-int-num src k n sep) n sep nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag)
+               (scan-c-ptx-loop src k n sep nil allow-const acc-b has-ptx ents enc-b max-enc bad-mag))))
           (t
-           (scan-c-ptx-loop src (fx+ j 1) n (c-ident-p b) allow-const acc-b has-ptx ents enc-b max-enc bad-mag)))))))
+           (scan-c-ptx-loop src (fx+ j 1) n sep (c-ident-p b) allow-const acc-b has-ptx ents enc-b max-enc bad-mag)))))))
 
-;; Scans C-family source for embedded PTX, encoded payloads, byte arrays, and binary magic.
+;; Returns maximum of two fixnums.
+(def- max-fx ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Scans C-family source in both C++14/C23 (sep=39) and C11/C17 (sep=-1) modes and merges detections.
 (def- scan-c-ptx ((src str) (allow-const bool)) -> (vec any)
-  (scan-c-ptx-loop src 0 (len src) nil allow-const 0 nil 0 0 0 nil))
+  (let* ((n (len src))
+         (a (scan-c-ptx-loop src 0 n 39 nil allow-const 0 nil 0 0 0 nil))
+         (b (scan-c-ptx-loop src 0 n -1 nil allow-const 0 nil 0 0 0 nil)))
+    (vec (or (at a 0) (at b 0)) (max-fx (at a 1) (at b 1)) (max-fx (at a 2) (at b 2))
+         (max-fx (at a 3) (at b 3)) (max-fx (at a 4) (at b 4)) (or (at a 5) (at b 5)))))
 
 ;; ===========================================================================
 ;; Alien One-Reader (try-parse-lisp) AST anti-smuggling & PTX scanner (O(N))
@@ -961,58 +996,126 @@
           (hi (mod (/ el 4294967296) 4294967296)))
       (values lo hi 8))))
 
-;; True when list head symbol names an Alien collection constructor or quote form.
+;; True when Alien integer falls outside signed 64-bit and unsigned 64-bit range (> 8 bytes).
+(def- wide-bigint-p ((el any)) -> bool
+  (and (not (fixnump el)) (or (> el 18446744073709551615) (< el -9223372036854775808))))
+
+;; Builds descending divide-and-conquer split table (#(d -d/2 nb) ...) for nb = 8..2048 bytes.
+(def- build-bi-splits ((d any) (nb i64) (acc (list (vec any)))) -> (list (vec any))
+  (let ((entry (vec d (- 0 (/ d 2)) nb)))
+    (if (fx>= nb 2048) (cons entry acc) (build-bi-splits (* d d) (fx* nb 2) (cons entry acc)))))
+
+;; Builds wide BigInt scan config #(2^32768 -2^32768 splits) once per audit run.
+(def- make-bi-cfg () -> (vec any)
+  (let* ((splits (build-bi-splits (* 4294967296 4294967296) 8 nil))
+         (p16384 (at (car splits) 0)) (p32768 (* p16384 p16384)))
+    (vec p32768 (- 0 p32768) splits)))
+
+;; Streams exact minimal two's-complement bytes (1..8) of a leaf integer (-2^63 <= x < 2^64) through step-byte-magic.
+(def- scan-bi-tail ((x any) (neg bool) (acc i64) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
+  -> (values i64 i64 i64 i64 bool)
+  (let ((bv (mod x 256)) (nx (/ x 256)) (nacc (fx+ acc 1)))
+    (bind (nhi nlo nbl nm) (step-byte-magic bv w-hi w-lo blen mag t)
+      (if (if neg (and (= nx -1) (fx>= bv 128)) (= nx 0))
+        (values nacc nhi nlo nbl nm)
+        (scan-bi-tail nx neg nacc nhi nlo nbl nm)))))
+
+;; Streams exact fixed nb-byte (8..2048) non-negative BigInt chunk in divide-and-conquer order through step-nbytes.
+(def- scan-bi-fixed ((x any) (splits (list (vec any))) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
+  -> (values i64 i64 i64 bool)
+  (cond
+    ((= x 0) (values 0 0 0 mag))
+    ((null splits)
+     (bind (h1 l1 b1 m1) (step-nbytes (mod x 4294967296) 4 w-hi w-lo blen mag t)
+       (step-nbytes (/ x 4294967296) 4 h1 l1 b1 m1 t)))
+    (t
+     (let ((d (at (car splits) 0)) (rst (cdr splits)))
+       (bind (h1 l1 b1 m1) (scan-bi-fixed (mod x d) rst w-hi w-lo blen mag)
+         (scan-bi-fixed (/ x d) rst h1 l1 b1 m1))))))
+
+;; Streams variable-width BigInt (-2^32767 <= x < 2^32768) in divide-and-conquer order; returns exact bytes + magic state.
+(def- scan-bi-var ((x any) (neg bool) (splits (list (vec any))) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
+  -> (values i64 i64 i64 i64 bool)
+  (if (null splits)
+    (scan-bi-tail x neg 0 w-hi w-lo blen mag)
+    (let* ((sp (car splits)) (d (at sp 0)) (rst (cdr splits)))
+      (if (not (if neg (< x (at sp 1)) (>= x d)))
+        (scan-bi-var x neg rst w-hi w-lo blen mag)
+        (bind (h1 l1 b1 m1) (scan-bi-fixed (mod x d) rst w-hi w-lo blen mag)
+          (bind (hb h2 l2 b2 m2) (scan-bi-var (/ x d) neg rst h1 l1 b1 m1)
+            (values (fx+ (at sp 2) hb) h2 l2 b2 m2)))))))
+
+;; Scans one >64-bit BigInt: O(1) early exit when |x| >= 2^32768 (> 4096 B), else divide-and-conquer LE+BE magic scan.
+(def- scan-wide-bigint ((x any) (bi-cfg (vec any)) (w-hi i64) (w-lo i64) (blen i64) (mag bool))
+  -> (values i64 i64 i64 i64 bool)
+  (if (or (>= x (at bi-cfg 0)) (<= x (at bi-cfg 1)))
+    (values 4097 w-hi w-lo blen mag)
+    (scan-bi-var x (< x 0) (at bi-cfg 2) w-hi w-lo blen mag)))
+
+;; True when list head symbol names an Alien collection, byte-packer, vector setter, or quote form.
 (def- coll-head-sym-p ((x any)) -> bool
   (and (symbolp x)
-       (or (eq x 'vec) (eq x 'list) (eq x 'u8-vec) (eq x 'i64-vec)
-           (eq x 'f32-vec) (eq x 'f64-vec) (eq x 'quote))))
+       (or (eq x 'vec) (eq x 'list) (eq x 'u8-vec) (eq x 'i32-vec) (eq x 'i64-vec) (eq x 'f32-vec)
+           (eq x 'f64-vec) (eq x 'quote) (eq x 'bytes-u32) (eq x 'bytes-u64) (eq x 'bytes-patch-u32)
+           (eq x 'mut-bytes-set-u32!) (eq x 'mut-bytes-set-i64!) (eq x 'u8-vec-set-u32)
+           (eq x 'u8-vec-set-u56) (eq x 'u8-vec-set-u64) (eq x 'i32-vec-set) (eq x 'i64-vec-set))))
 
-;; Flushes a consecutive run of Alien integers into width-weighted byte and binary-magic accumulators.
-(def- flush-aln-int-run ((run i64) (max-w i64) (rmag bool) (u32-mag bool) (coll-p bool)
-                         (enc-b i64) (max-enc i64) (bad-mag bool)) -> (values i64 i64 bool)
-  (let* ((bytes (fx* run max-w))
-         (big (or (fx>= run 32) (fx>= bytes 128)))
-         (neb (if big (fx+ enc-b bytes) enc-b))
-         (nme (if (and big (fx> bytes max-enc)) bytes max-enc))
-         (nmag (or bad-mag (and (or coll-p (fx>= run 2)) (or rmag u32-mag)))))
-    (values neb nme nmag)))
+;; Flushes a consecutive run of Alien integers (including >64-bit wide BigInts) into byte/magic accumulators.
+(def- flush-aln-int-run ((run i64) (max-w i64) (wide-b i64) (rmag bool) (wide-mag bool)
+                         (coll-p bool) (enc-b i64) (max-enc i64) (bad-mag bool)) -> (values i64 i64 bool)
+  (let* ((bytes (fx+ (fx* run max-w) wide-b))
+         (big (or (fx>= run 32) (fx>= bytes 128))))
+    (values (if big (fx+ enc-b bytes) enc-b)
+            (if (and big (fx> bytes max-enc)) bytes max-enc)
+            (or bad-mag wide-mag (and (or coll-p (fx>= run 2)) rmag)))))
 
-;; Walks a vector AST node in one linear pass, detecting width-weighted numeric runs and binary magic.
-(def- walk-vec-elems ((v any) (i i64) (n i64) (run i64) (max-w i64) (w-hi i64) (w-lo i64) (blen i64)
-                      (rmag bool) (u32-mag bool) (stk (list any)) (enc-b i64) (max-enc i64) (bad-mag bool))
+;; Advances Alien integer-run accumulators by one integer element (fixnum, 64-bit, or >64-bit wide BigInt).
+(def- step-aln-int ((el any) (bi-cfg (vec any)) (run i64) (max-w i64) (wide-b i64)
+                    (w-hi i64) (w-lo i64) (blen i64) (rmag bool) (wide-mag bool))
+  -> (values i64 i64 i64 i64 i64 i64 bool bool)
+  (if (wide-bigint-p el)
+    (bind (bw nhi nlo nbl nrmag) (scan-wide-bigint el bi-cfg w-hi w-lo blen rmag)
+      (values run max-w (fx+ wide-b bw) nhi nlo nbl nrmag (or wide-mag nrmag)))
+    (bind (lo hi ew) (aln-int-parts el)
+      (bind (nhi nlo nbl nrmag) (step-int-bytes lo hi ew w-hi w-lo blen rmag)
+        (values (fx+ run 1) (if (fx> ew max-w) ew max-w) wide-b nhi nlo nbl
+                (or nrmag (magic-u64-elem-p lo hi ew))
+                (or wide-mag (magic-aptxz-u64-p lo hi ew)))))))
+
+;; Walks a vector AST node in one linear pass, detecting width-weighted numeric runs, >64-bit BigInts, and binary magic.
+(def- walk-vec-elems ((v any) (i i64) (n i64) (bi-cfg (vec any)) (run i64) (max-w i64) (wide-b i64)
+                      (w-hi i64) (w-lo i64) (blen i64) (rmag bool)
+                      (stk (list any)) (enc-b i64) (max-enc i64) (bad-mag bool))
   -> (values (list any) i64 i64 bool)
   (if (fx>= i n)
-    (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag t enc-b max-enc bad-mag)
+    (bind (eb me bm) (flush-aln-int-run run max-w wide-b rmag nil t enc-b max-enc bad-mag)
       (values stk eb me bm))
     (let ((el (at v i)))
       (if (integerp el)
-        (bind (lo hi ew) (aln-int-parts el)
-          (bind (nhi nlo nbl nrmag) (step-int-bytes lo hi ew w-hi w-lo blen rmag)
-            (walk-vec-elems v (fx+ i 1) n (fx+ run 1) (if (fx> ew max-w) ew max-w)
-                            nhi nlo nbl nrmag (or u32-mag (magic-u64-elem-p lo hi ew))
-                            stk enc-b max-enc bad-mag)))
-        (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag t enc-b max-enc bad-mag)
-          (walk-vec-elems v (fx+ i 1) n 0 1 0 0 0 nil nil (cons el stk) eb me bm))))))
+        (bind (nr nmw nwb nhi nlo nbl nrm _wm)
+          (step-aln-int el bi-cfg run max-w wide-b w-hi w-lo blen rmag nil)
+          (walk-vec-elems v (fx+ i 1) n bi-cfg nr nmw nwb nhi nlo nbl nrm stk enc-b max-enc bad-mag))
+        (bind (eb me bm) (flush-aln-int-run run max-w wide-b rmag nil t enc-b max-enc bad-mag)
+          (walk-vec-elems v (fx+ i 1) n bi-cfg 0 1 0 0 0 0 nil (cons el stk) eb me bm))))))
 
-;; Walks a list spine in one linear pass, detecting width-weighted numeric runs and binary magic.
-(def- walk-list-spine ((p any) (coll-p bool) (run i64) (max-w i64) (w-hi i64) (w-lo i64) (blen i64)
-                       (rmag bool) (u32-mag bool) (stk (list any)) (enc-b i64) (max-enc i64) (bad-mag bool))
+;; Walks a list spine in one linear pass, detecting width-weighted numeric runs, >64-bit BigInts, and binary magic.
+(def- walk-list-spine ((p any) (bi-cfg (vec any)) (coll-p bool) (run i64) (max-w i64) (wide-b i64)
+                       (w-hi i64) (w-lo i64) (blen i64) (rmag bool) (wide-mag bool)
+                       (stk (list any)) (enc-b i64) (max-enc i64) (bad-mag bool))
   -> (values (list any) i64 i64 bool)
   (if (pairp p)
     (let ((hd (car p)))
       (if (integerp hd)
-        (bind (lo hi ew) (aln-int-parts hd)
-          (bind (nhi nlo nbl nrmag) (step-int-bytes lo hi ew w-hi w-lo blen rmag)
-            (walk-list-spine (cdr p) coll-p (fx+ run 1) (if (fx> ew max-w) ew max-w)
-                             nhi nlo nbl nrmag (or u32-mag (magic-u64-elem-p lo hi ew))
-                             stk enc-b max-enc bad-mag)))
-        (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag coll-p enc-b max-enc bad-mag)
-          (walk-list-spine (cdr p) coll-p 0 1 0 0 0 nil nil (cons hd stk) eb me bm))))
-    (bind (eb me bm) (flush-aln-int-run run max-w rmag u32-mag coll-p enc-b max-enc bad-mag)
+        (bind (nr nmw nwb nhi nlo nbl nrm nwm)
+          (step-aln-int hd bi-cfg run max-w wide-b w-hi w-lo blen rmag wide-mag)
+          (walk-list-spine (cdr p) bi-cfg coll-p nr nmw nwb nhi nlo nbl nrm nwm stk enc-b max-enc bad-mag))
+        (bind (eb me bm) (flush-aln-int-run run max-w wide-b rmag wide-mag coll-p enc-b max-enc bad-mag)
+          (walk-list-spine (cdr p) bi-cfg coll-p 0 1 0 0 0 0 nil nil (cons hd stk) eb me bm))))
+    (bind (eb me bm) (flush-aln-int-run run max-w wide-b rmag wide-mag coll-p enc-b max-enc bad-mag)
       (values (if (null p) stk (cons p stk)) eb me bm))))
 
 ;; Iteratively walks parsed Alien AST with explicit stack; returns #(max-lit ptx-b enc-b max-enc bad-magic).
-(def- walk-aln-ast ((stk (list any)) (max-lit i64) (ptx-b i64)
+(def- walk-aln-ast ((stk (list any)) (bi-cfg (vec any)) (max-lit i64) (ptx-b i64)
                     (enc-b i64) (max-enc i64) (bad-mag bool)) -> (vec any)
   (if (null stk)
     (vec max-lit ptx-b enc-b max-enc bad-mag)
@@ -1026,20 +1129,30 @@
                 (nenc (fx+ enc-b eb))
                 (nme (if (fx> eb max-enc) eb max-enc))
                 (nmag (or bad-mag (has-binary-magic-p x))))
-           (walk-aln-ast rest nmax nptx nenc nme nmag)))
+           (walk-aln-ast rest bi-cfg nmax nptx nenc nme nmag)))
+        ((integerp x)
+         (if (wide-bigint-p x)
+           (bind (bw _h _l _b nrmag) (scan-wide-bigint x bi-cfg 0 0 0 nil)
+             (let ((big (fx>= bw 128)))
+               (walk-aln-ast rest bi-cfg max-lit ptx-b
+                             (if big (fx+ enc-b bw) enc-b)
+                             (if (and big (fx> bw max-enc)) bw max-enc)
+                             (or bad-mag nrmag))))
+           (bind (lo hi ew) (aln-int-parts x)
+             (walk-aln-ast rest bi-cfg max-lit ptx-b enc-b max-enc (or bad-mag (magic-aptxz-u64-p lo hi ew))))))
         ((pairp x)
-         (bind (nstk neb nme nbm) (walk-list-spine x (coll-head-sym-p (car x)) 0 1 0 0 0 nil nil rest enc-b max-enc bad-mag)
-           (walk-aln-ast nstk max-lit ptx-b neb nme nbm)))
+         (bind (nstk neb nme nbm) (walk-list-spine x bi-cfg (coll-head-sym-p (car x)) 0 1 0 0 0 0 nil nil rest enc-b max-enc bad-mag)
+           (walk-aln-ast nstk bi-cfg max-lit ptx-b neb nme nbm)))
         ((vecp x)
-         (bind (nstk neb nme nbm) (walk-vec-elems x 0 (len x) 0 1 0 0 0 nil nil rest enc-b max-enc bad-mag)
-           (walk-aln-ast nstk max-lit ptx-b neb nme nbm)))
-        (t (walk-aln-ast rest max-lit ptx-b enc-b max-enc bad-mag))))))
+         (bind (nstk neb nme nbm) (walk-vec-elems x 0 (len x) bi-cfg 0 1 0 0 0 0 nil rest enc-b max-enc bad-mag)
+           (walk-aln-ast nstk bi-cfg max-lit ptx-b neb nme nbm)))
+        (t (walk-aln-ast rest bi-cfg max-lit ptx-b enc-b max-enc bad-mag))))))
 
 ;; Parses Alien source with try-parse-lisp and walks its AST; returns (cons 'ok vec) or (cons 'err msg).
-(def- audit-aln-source ((raw str) (rel str)) -> (pair sym any)
+(def- audit-aln-source ((raw str) (rel str) (bi-cfg (vec any))) -> (pair sym any)
   (let ((pr (try-parse-lisp (strip-shebang raw))))
     (if (and (vecp pr) (eq (at pr 0) 'ok))
-      (cons 'ok (walk-aln-ast (at pr 1) 0 0 0 0 nil))
+      (cons 'ok (walk-aln-ast (at pr 1) bi-cfg 0 0 0 0 nil))
       (cons 'err (cat "[PURE-GPU-PARSE] " rel ": " (str (at pr 1)))))))
 
 ;; ===========================================================================
@@ -1134,7 +1247,7 @@
     (let ((path (nth 1 toks))
           (max-b (parse-nonneg-int (nth 2 toks))))
       (cond
-        ((or (not (valid-manifest-rel-p path)) (not (s/ends-with path ".aln")))
+        ((or (not (valid-manifest-rel-p path)) (not (aln-file-p path)))
          (cons (cat "manifest line " (str lno) ": invalid aln-ptx-entry path " path) aem))
         ((fx< max-b 0)
          (cons (cat "manifest line " (str lno) ": invalid aln-ptx-entry bytes") aem))
@@ -1416,31 +1529,29 @@
       (equal rel "ext/ml/alien_recsys_e2e.c")
       (and (s/starts-with rel "ext/ml/test_rt_") (s/ends-with rel ".c"))))
 
-;; True when rel is any C-family source or header recursively under ext/ml/**.
+;; True when lowercased path lo ends with any suffix in exts.
+(def- has-ext-p ((lo str) (exts (list str))) -> bool
+  (if (null exts) nil (or (s/ends-with lo (car exts)) (has-ext-p lo (cdr exts)))))
+
+;; True when rel is any C-family source or header recursively under ext/ml/** (case-insensitive).
 (def- ml-c-family-p ((rel str)) -> bool
-  (and (s/starts-with rel "ext/ml/")
-       (or (s/ends-with rel ".h")
-           (s/ends-with rel ".c")
-           (s/ends-with rel ".cc")
-           (s/ends-with rel ".cpp")
-           (s/ends-with rel ".inc")
-           (s/ends-with rel ".m")
-           (s/ends-with rel ".mm")
-           (s/ends-with rel ".cu")
-           (s/ends-with rel ".cuh"))))
+  (let ((lo (string-downcase rel)))
+    (and (s/starts-with lo "ext/ml/")
+         (has-ext-p lo (list ".h" ".hh" ".hpp" ".hxx" ".inl" ".inc" ".c" ".cc" ".cpp" ".cxx" ".m" ".mm" ".cu" ".cuh")))))
 
-;; True when rel is a CUDA .cu or .cuh source file.
+;; True when rel is a CUDA .cu or .cuh source file (case-insensitive).
 (def- cu-file-p ((rel str)) -> bool
-  (or (s/ends-with rel ".cu") (s/ends-with rel ".cuh")))
+  (has-ext-p (string-downcase rel) (list ".cu" ".cuh")))
 
-;; True when rel ends with a banned raw PTX or binary blob suffix under ext/ml/.
+;; True when rel ends with a banned raw PTX or binary blob suffix under ext/ml/ (case-insensitive).
 (def- banned-blob-p ((rel str)) -> bool
-  (or (s/ends-with rel ".ptx")
-      (s/ends-with rel ".cubin")
-      (s/ends-with rel ".fatbin")
-      (s/ends-with rel ".o")
-      (s/ends-with rel ".so")
-      (s/ends-with rel ".a")))
+  (has-ext-p (string-downcase rel) (list ".ptx" ".cubin" ".fatbin" ".o" ".so" ".a")))
+
+;; True when rel is a Python source file (case-insensitive).
+(def- py-file-p ((rel str)) -> bool (s/ends-with (string-downcase rel) ".py"))
+
+;; True when rel is an Alien source file (case-insensitive).
+(def- aln-file-p ((rel str)) -> bool (s/ends-with (string-downcase rel) ".aln"))
 
 ;; True when C-family file should count non-PTX encoded literals toward the aggregate smuggling cap.
 (def- count-c-enc-p ((rel str)) -> bool
@@ -1489,14 +1600,14 @@
 
 ;; Audits one Alien file under ext/ml/ via try-parse-lisp AST inspection.
 ;; Returns (values aln-ptx-b aln-ptx-f seen-aln enc-b errs).
-(def- audit-one-aln-file ((rel str) (src str) (aem any) (aln-b i64) (aln-f i64)
+(def- audit-one-aln-file ((rel str) (src str) (aem any) (bi-cfg (vec any)) (aln-b i64) (aln-f i64)
                           (seen-aln any) (enc-b i64) (errs (list str)))
   -> (values i64 i64 any i64 (list str))
   (let* ((loc (count-lines src))
          (e0 (if (and (s/starts-with rel "ext/ml/kernels/") (fx> loc 2000))
                (cons (cat "[PURE-GPU-NO-PTX-DUMP] " rel " exceeds 2000 LOC cap (" (str loc) ")") errs)
                errs))
-         (ar (audit-aln-source src rel)))
+         (ar (audit-aln-source src rel bi-cfg)))
     (if (not (eq (car ar) 'ok))
       (values aln-b aln-f seen-aln enc-b (cons (cdr ar) e0))
       (let* ((v (cdr ar))
@@ -1535,7 +1646,7 @@
 
 ;; Audits all regular files under ext/ml/ fail-closed; returns
 ;; #(cu-f cu-l ml-py ptx-n aln-b aln-f enc-b seen seen-aln errs).
-(def- audit-ml-files ((root str) (files (list str)) (em any) (aem any)
+(def- audit-ml-files ((root str) (files (list str)) (em any) (aem any) (bi-cfg (vec any))
                       (cu-f i64) (cu-l i64) (ml-py i64) (ptx-n i64)
                       (aln-b i64) (aln-f i64) (enc-b i64)
                       (seen any) (seen-aln any) (errs (list str)))
@@ -1547,10 +1658,10 @@
            (e0 (if (banned-blob-p rel)
                  (cons (cat "[PURE-GPU-NO-PTX-DUMP] banned raw PTX/binary blob: " rel) errs)
                  errs))
-           (ml-py1 (if (s/ends-with rel ".py") (fx+ ml-py 1) ml-py))
+           (ml-py1 (if (py-file-p rel) (fx+ ml-py 1) ml-py))
            (rd (safe-read-reg-file ap rel)))
       (if (not (eq (car rd) 'ok))
-        (audit-ml-files root (cdr files) em aem cu-f cu-l ml-py1 ptx-n aln-b aln-f enc-b seen seen-aln
+        (audit-ml-files root (cdr files) em aem bi-cfg cu-f cu-l ml-py1 ptx-n aln-b aln-f enc-b seen seen-aln
                         (cons (cdr rd) e0))
         (let* ((src (cdr rd))
                (e1 (if (has-binary-magic-p src)
@@ -1560,16 +1671,16 @@
                (cu-f1 (if is-cu (fx+ cu-f 1) cu-f))
                (cu-l1 (if is-cu (fx+ cu-l (count-lines src)) cu-l)))
           (cond
-            ((s/ends-with rel ".aln")
+            ((aln-file-p rel)
              (bind (nab naf nsa nenc e2)
-               (audit-one-aln-file rel src aem aln-b aln-f seen-aln enc-b e1)
-               (audit-ml-files root (cdr files) em aem cu-f1 cu-l1 ml-py1 ptx-n nab naf nenc seen nsa e2)))
+               (audit-one-aln-file rel src aem bi-cfg aln-b aln-f seen-aln enc-b e1)
+               (audit-ml-files root (cdr files) em aem bi-cfg cu-f1 cu-l1 ml-py1 ptx-n nab naf nenc seen nsa e2)))
             ((ml-c-family-p rel)
              (bind (npn ns nenc e2)
                (audit-one-c-file rel src em ptx-n seen enc-b e1)
-               (audit-ml-files root (cdr files) em aem cu-f1 cu-l1 ml-py1 npn aln-b aln-f nenc ns seen-aln e2)))
+               (audit-ml-files root (cdr files) em aem bi-cfg cu-f1 cu-l1 ml-py1 npn aln-b aln-f nenc ns seen-aln e2)))
             (t
-             (audit-ml-files root (cdr files) em aem cu-f1 cu-l1 ml-py1 ptx-n aln-b aln-f enc-b seen seen-aln e1))))))))
+             (audit-ml-files root (cdr files) em aem bi-cfg cu-f1 cu-l1 ml-py1 ptx-n aln-b aln-f enc-b seen seen-aln e1))))))))
 
 ;; Checks that every manifest ptx-entry matched a live PTX-bearing C-family file.
 (def- check-manifest-sync ((ks (list str)) (seen any) (errs (list str))) -> (list str)
@@ -1591,11 +1702,11 @@
                                  (cons (cat "[PURE-GPU-MANIFEST-SYNC] stale aln-ptx-entry (missing or PTX retired): " k) errs))
         (check-aln-manifest-sync (cdr ks) seen-aln errs)))))
 
-;; Counts .py files in a list of relative paths.
+;; Counts .py files in a list of relative paths (case-insensitive).
 (def- count-py ((files (list str)) (acc i64)) -> i64
   (cond
     ((null files) acc)
-    ((s/ends-with (car files) ".py") (count-py (cdr files) (fx+ acc 1)))
+    ((py-file-p (car files)) (count-py (cdr files) (fx+ acc 1)))
     (t (count-py (cdr files) acc))))
 
 ;; Checks public C-ABI header LOC caps fail-closed via safe-lstat + reg-stat-p + safe-read-reg-file.
@@ -1654,32 +1765,32 @@
 
 ;; Collects manifest lines and budgets across sorted ext/ml/ files; fails closed on I/O or parse errors.
 ;; Returns #(cu-f cu-l ml-py aln-b aln-f ptx-lines aln-lines errs).
-(def- collect-manifest-entries ((root str) (files (list str)) (cu-f i64) (cu-l i64) (ml-py i64)
+(def- collect-manifest-entries ((root str) (files (list str)) (bi-cfg (vec any)) (cu-f i64) (cu-l i64) (ml-py i64)
                                 (aln-b i64) (aln-f i64) (ptx-acc (list str)) (aln-acc (list str))
                                 (errs (list str))) -> (vec any) (!fs-ro !try)
   (if (null files)
     (vec cu-f cu-l ml-py aln-b aln-f (reverse ptx-acc) (reverse aln-acc) (reverse errs))
     (let* ((rel (car files))
            (ap (sh/path-join root rel))
-           (ml-py1 (if (s/ends-with rel ".py") (fx+ ml-py 1) ml-py))
+           (ml-py1 (if (py-file-p rel) (fx+ ml-py 1) ml-py))
            (rd (safe-read-reg-file ap rel)))
       (if (not (eq (car rd) 'ok))
-        (collect-manifest-entries root (cdr files) cu-f cu-l ml-py1 aln-b aln-f ptx-acc aln-acc (cons (cdr rd) errs))
+        (collect-manifest-entries root (cdr files) bi-cfg cu-f cu-l ml-py1 aln-b aln-f ptx-acc aln-acc (cons (cdr rd) errs))
         (let* ((src (cdr rd))
                (is-cu (cu-file-p rel))
                (cu-f1 (if is-cu (fx+ cu-f 1) cu-f))
                (cu-l1 (if is-cu (fx+ cu-l (count-lines src)) cu-l)))
           (cond
-            ((s/ends-with rel ".aln")
-             (let ((ar (audit-aln-source src rel)))
+            ((aln-file-p rel)
+             (let ((ar (audit-aln-source src rel bi-cfg)))
                (if (not (eq (car ar) 'ok))
-                 (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc
+                 (collect-manifest-entries root (cdr files) bi-cfg cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc
                                            (cons (cdr ar) errs))
                  (let* ((pb (at (cdr ar) 1))
                         (na (if (fx> pb 16384)
                               (cons (cat "(aln-ptx-entry \"" rel "\" " (str pb) ")") aln-acc)
                               aln-acc)))
-                   (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1
+                   (collect-manifest-entries root (cdr files) bi-cfg cu-f1 cu-l1 ml-py1
                                              (fx+ aln-b pb) (if (fx> pb 0) (fx+ aln-f 1) aln-f)
                                              ptx-acc na errs)))))
             ((and (ml-c-family-p rel) (not (excluded-nonprod-c-p rel)))
@@ -1688,11 +1799,11 @@
                  (let* ((cw (classify-ptx-file rel src))
                         (line (cat "(ptx-entry \"" rel "\" \"" (car cw) "\" "
                                    (str (at pr 1)) " " (str (at pr 2)) " \"" (cdr cw) "\")")))
-                   (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f
+                   (collect-manifest-entries root (cdr files) bi-cfg cu-f1 cu-l1 ml-py1 aln-b aln-f
                                              (cons line ptx-acc) aln-acc errs))
-                 (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc errs))))
+                 (collect-manifest-entries root (cdr files) bi-cfg cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc errs))))
             (t
-             (collect-manifest-entries root (cdr files) cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc errs))))))))
+             (collect-manifest-entries root (cdr files) bi-cfg cu-f1 cu-l1 ml-py1 aln-b aln-f ptx-acc aln-acc errs))))))))
 
 ;; Prints a fresh deterministic ptx_retirement_manifest.sexp for root to stdout.
 (def- emit-manifest ((root str)) -> i64 (!io !fs-ro !exec !try)
@@ -1704,7 +1815,7 @@
              (werrs (append (cdr ml-walk) (cdr tl-walk))))
         (if (not (null werrs))
           (progn (print-errs (s/sort-strings werrs)) 1)
-          (let* ((cr (collect-manifest-entries root (s/sort-strings (car ml-walk)) 0 0 0 0 0 nil nil nil))
+          (let* ((cr (collect-manifest-entries root (s/sort-strings (car ml-walk)) (make-bi-cfg) 0 0 0 0 0 nil nil nil))
                  (cerrs (at cr 7)))
             (if (not (null cerrs))
               (progn (print-errs (s/sort-strings cerrs)) 1)
@@ -1808,7 +1919,7 @@
                            (t nil)))
                      (ml-walk (walk-subdir root "ext/ml"))
                      (tl-walk (walk-subdir root "tools"))
-                     (ar (audit-ml-files root (car ml-walk) (at mp 8) (at mp 9)
+                     (ar (audit-ml-files root (car ml-walk) (at mp 8) (at mp 9) (make-bi-cfg)
                                          0 0 0 0 0 0 0 (map) (map) nil))
                      (tl-py (count-py (car tl-walk) 0))
                      (e0 (append be (append (cdr ml-walk) (append (cdr tl-walk) (at ar 9)))))
