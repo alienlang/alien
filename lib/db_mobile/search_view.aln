@@ -279,8 +279,8 @@
       0.0
       (let* ((k1 (sn/BM25-K1))
              (b (sn/BM25-B))
-             (tff (f64 tf))
-             (dlf (f64 dl))
+             (tff (f64 (fx+ tf 0)))
+             (dlf (f64 (fx+ dl 0)))
              (num (f64* (f64* w-idf tff) (f64+ k1 1.0)))
              (den (f64+ tff (f64* k1 (f64+ (f64- 1.0 b) (f64/ (f64* b dlf) avg)))))
              (sc (f64/ num den)))

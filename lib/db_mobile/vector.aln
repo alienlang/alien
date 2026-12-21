@@ -1298,7 +1298,7 @@
       (let ((pk (car pks)))
         (if (has seen pk)
           (rrf-add-list (cdr pks) (fx+ pos 1) rank rrf-k seen acc)
-          (let ((add (f64/ 1.0 (f64+ rrf-k (f64 rank))))
+          (let ((add (f64/ 1.0 (f64+ rrf-k (f64 (fx+ rank 0)))))
                 (old (get-or acc pk 0.0)))
             (rrf-add-list (cdr pks) (fx+ pos 1) (fx+ rank 1) rrf-k (put seen pk t) (put acc pk (f64+ old add))))))))
 

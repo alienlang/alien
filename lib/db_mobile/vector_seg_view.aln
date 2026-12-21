@@ -1091,10 +1091,10 @@
     (let ((cap (fxshr (f64-vec-len cand) 1))
           (s2 (fxshl sz 1)))
       (if (fx< sz cap)
-        (minheap-sift-up view (f64-vec-set (f64-vec-set cand s2 dist) (fx+ s2 1) (f64 u)) sz)
+        (minheap-sift-up view (f64-vec-set (f64-vec-set cand s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) sz)
         (let* ((nlen (fx* (f64-vec-len cand) 2))
                ((c0 !f64-vec) (grow-f64-loop cand 0 s2 (f64-vec-make nlen 0.0))))
-          (minheap-sift-up view (f64-vec-set (f64-vec-set c0 s2 dist) (fx+ s2 1) (f64 u)) sz)))))
+          (minheap-sift-up view (f64-vec-set (f64-vec-set c0 s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) sz)))))
 
   ;; Pop root slot from single-vector candidate min-heap `cand` of length `sz` (`sz >= 1`).
   (def- minheap-pop ((view VectorSegView) (cand !f64-vec) (sz i64)) -> !f64-vec
@@ -1161,12 +1161,12 @@
     (cond
       ((fx< rsz ef)
        (let ((s2 (fxshl rsz 1)))
-         (maxheap-sift-up view (f64-vec-set (f64-vec-set rvec s2 dist) (fx+ s2 1) (f64 u)) rsz)))
+         (maxheap-sift-up view (f64-vec-set (f64-vec-set rvec s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) rsz)))
       ((let ((d0 (f64-vec-ref rvec 0)))
          (or (f64< dist d0)
              (and (f64= dist d0)
                   (fx< (read-node-pk-unchecked view u) (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec 1)))))))
-       (maxheap-sift-down view (f64-vec-set (f64-vec-set rvec 0 dist) 1 (f64 u)) 0 rsz))
+       (maxheap-sift-down view (f64-vec-set (f64-vec-set rvec 0 dist) 1 (f64 (fx+ u 0))) 0 rsz))
       (t rvec)))
 
   ;; Extract `(pk . dist)` pairs from result max-heap `rvec[0..rsz)` into a list (tail-rec).
