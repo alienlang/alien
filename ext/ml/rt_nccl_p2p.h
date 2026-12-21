@@ -346,27 +346,11 @@ static bool rt_nccl_wait(RtState *st, RtDistGroup *pg, const char *what,
 static RtDistGroup *rt_p2p_group(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return NULL;
-    if (!pg->is_nccl) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "P2P/all-to-all/split require a nccl process group (pg %d is tcp)", pg_id);
-        return NULL;
-    }
-    if (!pg->nccl_comm) {
-        strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
-        snprintf(errbuf, errsz, "process group %d has no live NCCL communicator", pg_id);
-        return NULL;
-    }
+    if (!pg->is_nccl) { rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "P2P/all-to-all/split require a nccl process group (pg %d is tcp)", pg_id); return NULL; }
+    if (!pg->nccl_comm) { rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "process group %d has no live NCCL communicator", pg_id); return NULL; }
     rt_nccl_p2p_resolve(st);
-    if (!g_nccl_p2p.p2p_ok) {
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "NCCL library lacks ncclSend/ncclRecv/ncclGroupStart/ncclGroupEnd");
-        return NULL;
-    }
-    if (st && st->is_cuda && st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL P2P is not allowed during CUDA graph capture");
-        return NULL;
-    }
+    if (!g_nccl_p2p.p2p_ok) { rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "NCCL library lacks ncclSend/ncclRecv/ncclGroupStart/ncclGroupEnd"); return NULL; }
+    if (st && st->is_cuda && st->cu.is_capturing) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL P2P is not allowed during CUDA graph capture"); return NULL; }
     return pg;
 }
 
@@ -389,9 +373,7 @@ static int rt_p2p_scratch(RtState *st, RtDtype dt, int64_t numel, const void *in
                 : st->cu.cuMemcpyHtoD_v2(s->dev_ptr + init_off, init, init_bytes);
             if (cr != CUDA_SUCCESS) {
                 rt_free_slot_idx(st, slot);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 failed for NCCL scratch");
-                return -1;
+                rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuMemcpyHtoD_v2 failed for NCCL scratch"); return -1;
             }
         } else {
             memcpy((uint8_t *)s->host_ptr + init_off, init, init_bytes);
@@ -2686,9 +2668,7 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         uint64_t in_h = 0;
         if (ntoks != 7 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq) ||
             !rt_parse_int(toks[5], &peer) || !rt_parse_u64(toks[6], &in_h) || peer < 0) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_SEND expects pg seq peer in_h");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_SEND expects pg seq peer in_h"); return -1;
         }
         if (!rt_nccl_sendrecv(st, pg_id, peer, in_h, -1, DT_F32, 0, &out_h, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "0");
@@ -2701,9 +2681,7 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         if (ntoks != 8 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq) ||
             !rt_parse_int(toks[5], &peer) || !rt_parse_dtype(toks[6], &dt) ||
             !rt_parse_i64(toks[7], &numel) || peer < 0) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_RECV expects pg seq peer dtype numel");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_RECV expects pg seq peer dtype numel"); return -1;
         }
         if (!rt_nccl_sendrecv(st, pg_id, -1, 0, peer, dt, numel, &out_h, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "%" PRIu64, out_h);
@@ -2718,9 +2696,7 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
             !rt_parse_int(toks[5], &sp) || !rt_parse_u64(toks[6], &in_h) ||
             !rt_parse_int(toks[7], &rp) || !rt_parse_dtype(toks[8], &dt) ||
             !rt_parse_i64(toks[9], &numel)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_SENDRECV expects pg seq send_peer in_h recv_peer dtype numel");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_SENDRECV expects pg seq send_peer in_h recv_peer dtype numel"); return -1;
         }
         if (!rt_nccl_sendrecv(st, pg_id, sp, in_h, rp, dt, numel, &out_h, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "%" PRIu64, out_h);
@@ -2730,9 +2706,7 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         uint64_t in_h = 0, dst_h = 0;
         if ((ntoks != 6 && ntoks != 7) || !rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq) ||
             !rt_parse_u64(toks[5], &in_h) || (ntoks == 7 && (!rt_parse_u64(toks[6], &dst_h) || dst_h == 0))) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_ALLTOALL expects pg seq in_h [dst_h]");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_ALLTOALL expects pg seq in_h [dst_h]"); return -1;
         }
         if (!rt_nccl_alltoall(st, pg_id, seq, in_h, dst_h, &out_h, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "%" PRIu64, out_h);
@@ -2742,9 +2716,7 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         int new_id = 0, color = 0, key = 0, sub_rank = -1, sub_world = 0;
         if (ntoks != 7 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &new_id) ||
             !rt_parse_int(toks[5], &color) || !rt_parse_int(toks[6], &key)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_SPLIT expects parent_pg new_pg color key");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_SPLIT expects parent_pg new_pg color key"); return -1;
         }
         if (!rt_nccl_split(st, pg_id, new_id, color, key, &sub_rank, &sub_world, errcode, errbuf, errsz)) {
             return -1;
@@ -2756,23 +2728,13 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         uint64_t max_b = 0;
         if ((ntoks != 4 && ntoks != 5) || !rt_parse_int(toks[3], &pg_id) ||
             (ntoks == 5 && !rt_parse_u64(toks[4], &max_b))) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_P2P_AR_INIT expects pg [max_bytes]");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_P2P_AR_INIT expects pg [max_bytes]"); return -1;
         }
         return rt_p2p_ar_init(st, pg_id, (size_t)max_b, payload, payload_sz, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "DIST_P2P_AR_INFO") == 0) {
-        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_P2P_AR_INFO expects pg");
-            return -1;
-        }
-        if (!rt_dist_group_live(pg_id)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_P2P_AR_INFO expects pg"); return -1; }
+        if (!rt_dist_group_live(pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id); return -1; }
         const RtDistGroup *pg = &g_dist_groups[pg_id];
         uint32_t tmo_hit = g_nccl_p2p.ctrl_host[pg_id] ? __atomic_load_n(&g_nccl_p2p.ctrl_host[pg_id][1], __ATOMIC_ACQUIRE) : 0u;
         uint32_t stale_hit = g_nccl_p2p.ctrl_host[pg_id] ? __atomic_load_n(&g_nccl_p2p.ctrl_host[pg_id][2], __ATOMIC_ACQUIRE) : 0u;
@@ -2785,19 +2747,13 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         uint64_t in_h = 0, dst_h = 0;
         if (ntoks != 7 || !rt_parse_int(toks[3], &pg_id) ||
             !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &dst_h)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_P2P_ALLREDUCE expects pg in_h out_h op");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_P2P_ALLREDUCE expects pg in_h out_h op"); return -1;
         }
         return rt_p2p_allreduce_stream(st, pg_id, in_h, dst_h, toks[6], payload, payload_sz,
                                        errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "DIST_P2P_AR_FREE") == 0) {
-        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_P2P_AR_FREE expects pg");
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_P2P_AR_FREE expects pg"); return -1; }
         if (dist_reject_capture(st, errcode, errbuf, errsz)) return -1;
         RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
         if (!pg) return -1;
@@ -2809,22 +2765,14 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
     }
     if (strcmp(verb, "DIST_FAULT") == 0) {
         int kind = RT_DIST_FAULT_NONE, frank = -1;
-        if (ntoks != 4 || !rt_dist_fault_parse(toks[3], &kind, &frank)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_FAULT expects valid fault spec");
-            return -1;
-        }
+        if (ntoks != 4 || !rt_dist_fault_parse(toks[3], &kind, &frank)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_FAULT expects valid fault spec"); return -1; }
         g_dist_fault.armed_kind = kind;
         g_dist_fault.armed_rank = frank;
         snprintf(payload, payload_sz, "armed=%s", toks[3]);
         return 1;
     }
     if (strcmp(verb, "DIST_COMM_STREAM_INIT") == 0) {
-        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_COMM_STREAM_INIT expects pg");
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_COMM_STREAM_INIT expects pg"); return -1; }
         if (dist_reject_capture(st, errcode, errbuf, errsz)) return -1;
         RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
         if (!pg) return -1;
@@ -2843,16 +2791,10 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         int ev_slot = 0;
         if ((ntoks < 6 || ntoks > 8) || !rt_parse_int(toks[3], &pg_id) ||
             !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &dst_h)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC expects pg in_h out_h [wire_prec] [ev_slot]");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_ALLTOALL_ASYNC expects pg in_h out_h [wire_prec] [ev_slot]"); return -1;
         }
         if (ntoks >= 7 && !rt_nccl_comm_parse_wire_prec(toks[6], &wire_bf16, errcode, errbuf, errsz)) return -1;
-        if (ntoks == 8 && !rt_parse_int(toks[7], &ev_slot)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_ALLTOALL_ASYNC invalid ev_slot");
-            return -1;
-        }
+        if (ntoks == 8 && !rt_parse_int(toks[7], &ev_slot)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_ALLTOALL_ASYNC invalid ev_slot"); return -1; }
         if (!rt_nccl_comm_alltoall_async(st, pg_id, in_h, dst_h, wire_bf16, ev_slot, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "0");
         return 1;
@@ -2863,16 +2805,10 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         int ev_slot = 0;
         if ((ntoks < 7 || ntoks > 9) || !rt_parse_int(toks[3], &pg_id) ||
             !rt_parse_u64(toks[5], &in_h) || !rt_parse_u64(toks[6], &dst_h)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_ALLREDUCE_ASYNC expects pg op in_h out_h [wire_prec] [ev_slot]");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_ALLREDUCE_ASYNC expects pg op in_h out_h [wire_prec] [ev_slot]"); return -1;
         }
         if (ntoks >= 8 && !rt_nccl_comm_parse_wire_prec(toks[7], &wire_bf16, errcode, errbuf, errsz)) return -1;
-        if (ntoks == 9 && !rt_parse_int(toks[8], &ev_slot)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_ALLREDUCE_ASYNC invalid ev_slot");
-            return -1;
-        }
+        if (ntoks == 9 && !rt_parse_int(toks[8], &ev_slot)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_ALLREDUCE_ASYNC invalid ev_slot"); return -1; }
         if (!rt_nccl_comm_allreduce_async(st, pg_id, toks[4], in_h, dst_h, wire_bf16, ev_slot,
                                           errcode, errbuf, errsz)) {
             return -1;
@@ -2884,35 +2820,21 @@ RT_NOINLINE static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, c
         int ev_slot = 0;
         if ((ntoks != 4 && ntoks != 5) || !rt_parse_int(toks[3], &pg_id) ||
             (ntoks == 5 && !rt_parse_int(toks[4], &ev_slot))) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_COMM_WAIT expects pg [ev_slot]");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_COMM_WAIT expects pg [ev_slot]"); return -1;
         }
         if (!rt_nccl_comm_wait(st, pg_id, ev_slot, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "0");
         return 1;
     }
     if (strcmp(verb, "DIST_COMM_SYNC") == 0) {
-        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_COMM_SYNC expects pg");
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_COMM_SYNC expects pg"); return -1; }
         if (!rt_nccl_comm_sync(st, pg_id, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "0");
         return 1;
     }
     if (strcmp(verb, "DIST_PG_INFO") == 0) {
-        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_PG_INFO expects pg");
-            return -1;
-        }
-        if (!rt_dist_group_live(pg_id)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_PG_INFO expects pg"); return -1; }
+        if (!rt_dist_group_live(pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id); return -1; }
         const RtDistGroup *pg = &g_dist_groups[pg_id];
         rt_nccl_p2p_resolve(st);
         int live = 0;

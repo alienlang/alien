@@ -9006,38 +9006,20 @@ static inline void rt_fp4_lt_shutdown(void *vst) {
 }
 
 static inline bool rt_fp4_lt_ensure_ptx(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "FP4 Blackwell kernels require a physical CUDA device");
-        return false;
-    }
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "FP4 Blackwell kernels require a physical CUDA device");
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     if (fs && fs->mod) return true;
-    if (fs && fs->ptx_failed) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4 PTX module is unavailable (an earlier load failed)");
-        return false;
-    }
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "call FP4_LT_PREPARE before CUDA Graph capture");
-        return false;
-    }
+    if (fs && fs->ptx_failed) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4 PTX module is unavailable (an earlier load failed)");
+    if (st->cu.is_capturing) return rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "call FP4_LT_PREPARE before CUDA Graph capture");
     int maj = 0, min_cc = 0;
     if (!st->cu.cuDeviceGetAttribute ||
         st->cu.cuDeviceGetAttribute(&maj, 75, st->cu.dev) != CUDA_SUCCESS || maj < 8) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "FP4 kernels require sm_80 or newer");
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "FP4 kernels require sm_80 or newer");
     }
     (void)st->cu.cuDeviceGetAttribute(&min_cc, 76, st->cu.dev);
     if (!fs) {
         fs = (RtFp4LtState *)calloc(1, sizeof(*fs));
-        if (!fs) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "FP4 state host OOM");
-            return false;
-        }
+        if (!fs) return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "FP4 state host OOM");
         st->fp4_lt_state = fs;
         st->fp4_lt_teardown = rt_fp4_lt_shutdown;
     }
@@ -9047,9 +9029,7 @@ static inline bool rt_fp4_lt_ensure_ptx(RtState *st, char *errcode, char *errbuf
     CUresult cr = st->cu.cuModuleLoadDataEx(&mod, RT_FP4_BLACKWELL_PTX, 0, NULL, NULL);
     if (cr != CUDA_SUCCESS || !mod) {
         fs->ptx_failed = true;
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4 PTX load failed: %d", (int)cr);
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4 PTX load failed: %d", (int)cr);
     }
     if (st->cu.cuModuleGetFunction(&fs->fn_gemv_m1_fast, mod, "alien_nvfp4_gemv_m1_fast") != CUDA_SUCCESS ||
         st->cu.cuModuleGetFunction(&fs->fn_swizzle_e4m3, mod, "alien_fp4_swizzle_e4m3") != CUDA_SUCCESS ||
@@ -9062,9 +9042,7 @@ static inline bool rt_fp4_lt_ensure_ptx(RtState *st, char *errcode, char *errbuf
         st->cu.cuModuleGetFunction(&fs->fn_res_rmsnorm_quant_nvfp4, mod, "alien_fp4_res_rmsnorm_quant_nvfp4") != CUDA_SUCCESS) {
         (void)st->cu.cuModuleUnload(mod);
         fs->ptx_failed = true;
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4 PTX kernel lookup failed");
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4 PTX kernel lookup failed");
     }
     fs->mod = mod;
     return true;
@@ -9074,20 +9052,12 @@ static inline bool rt_fp4_lt_ensure_init(RtState *st, char *errcode, char *errbu
     if (!rt_fp4_lt_ensure_ptx(st, errcode, errbuf, errsz)) return false;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     if (fs->initialized) return true;
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "call FP4_LT_PREPARE before CUDA Graph capture");
-        return false;
-    }
+    if (st->cu.is_capturing) return rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "call FP4_LT_PREPARE before CUDA Graph capture");
     if (!st->cublaslt) {
         char eb[256] = {0};
         (void)rt_cublaslt_init(st, eb, sizeof(eb));
     }
-    if (!st->cublaslt || !st->cublaslt->handle) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM requires libcublasLt (CUDA 12.8+)");
-        return false;
-    }
+    if (!st->cublaslt || !st->cublaslt->handle) return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "FP4_LT_GEMM requires libcublasLt (CUDA 12.8+)");
     struct RtCublasLt *lt = st->cublaslt;
     typedef size_t (*FnLtVer)(void);
     FnLtVer fn_ver = (FnLtVer)dlsym(lt->lib, "cublasLtGetVersion");
@@ -9112,11 +9082,7 @@ static inline bool rt_fp4_lt_ensure_init(RtState *st, char *errcode, char *errbu
                 (void)st->cu.cuMemFree_v2(we);
             }
         }
-        if (chosen == 0) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "FP4 workspace alloc failed");
-            return false;
-        }
+        if (chosen == 0) return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "FP4 workspace alloc failed");
         fs->ws_cap_bytes = chosen;
     } else if (fs->ws_cap_bytes == 0) {
         fs->ws_cap_bytes = RT_FP4_LT_WORKSPACE_BYTES;
@@ -9128,18 +9094,14 @@ static inline bool rt_fp4_lt_ensure_init(RtState *st, char *errcode, char *errbu
         if (lt->pref_create(&fs->pref) != CUBLAS_STATUS_SUCCESS ||
             lt->pref_set(fs->pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &ws_max, sizeof(ws_max)) != CUBLAS_STATUS_SUCCESS) {
             if (fs->pref) { lt->pref_destroy(fs->pref); fs->pref = NULL; }
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "FP4 cuBLASLt preference creation failed");
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4 cuBLASLt preference creation failed");
         }
     }
     if (!fs->no_ws_pref) {
         if (lt->pref_create(&fs->no_ws_pref) != CUBLAS_STATUS_SUCCESS ||
             lt->pref_set(fs->no_ws_pref, RT_LT_PREF_MAX_WORKSPACE_BYTES, &ws_zero, sizeof(ws_zero)) != CUBLAS_STATUS_SUCCESS) {
             if (fs->no_ws_pref) { lt->pref_destroy(fs->no_ws_pref); fs->no_ws_pref = NULL; }
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "FP4 cuBLASLt no-workspace preference creation failed");
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4 cuBLASLt no-workspace preference creation failed");
         }
     }
     if (fs->has_hw_fp4 && st->cu.cuEventCreate && st->cu.cuEventElapsedTime) {
@@ -9162,9 +9124,7 @@ static bool rt_fp4_rmsnorm_wide_bf16(RtState *st, CUdeviceptr px, CUdeviceptr pr
                                         0u, st->cu.stream, params, NULL);
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "alien_rmsnorm_wide_bf16 launch failed: %d", (int)cr);
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "alien_rmsnorm_wide_bf16 launch failed: %d", (int)cr);
     }
     st->cuda_launches++;
     return true;
@@ -9189,9 +9149,7 @@ static inline int rt_fp4_try_gemv_m1_fast(RtState *st, CUdeviceptr px, CUdevicep
     CUresult cr = st->cu.cuLaunchKernel(fs->fn_gemv_m1_fast, gx, 1u, 1u, 128u, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "alien_nvfp4_gemv_m1_fast launch failed: %d", (int)cr);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "alien_nvfp4_gemv_m1_fast launch failed: %d", (int)cr); return -1;
     }
     st->cuda_launches++;
     return 1;
@@ -9488,11 +9446,7 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
     /* mode a b sa sb c|0 d M N K alpha beta */
     bool is_nv = strcmp(a[0], "nvfp4") == 0;
     bool is_mx = strcmp(a[0], "mxfp4") == 0;
-    if (!is_nv && !is_mx) {
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM mode must be nvfp4 or mxfp4");
-        return -1;
-    }
+    if (!is_nv && !is_mx) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "FP4_LT_GEMM mode must be nvfp4 or mxfp4"); return -1; }
     uint64_t ha = 0, hb = 0, hsa = 0, hsb = 0, hc = 0, hd = 0;
     int M = 0, N = 0, K = 0;
     double al_d = 1.0, be_d = 0.0;
@@ -9502,9 +9456,7 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
         !rt_parse_f64_str(a[10], &al_d) || !rt_parse_f64_str(a[11], &be_d) ||
         !isfinite(al_d) || !isfinite(be_d) || !isfinite((float)al_d) || !isfinite((float)be_d) ||
         M < 1 || M > INT_MAX - 15 || N < 16 || K < 32 || (N & 15) != 0 || (K & 31) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: bad args/dims (need M>=1, N%%16==0, K%%32==0, finite f32 alpha/beta)");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_LT_GEMM: bad args/dims (need M>=1, N%%16==0, K%%32==0, finite f32 alpha/beta)"); return -1;
     }
     /* H3: Support M >= 1 on Blackwell tcgen05 via zero-copy M_exec = ceil16(M) when caller allocates
      * ceil16(M) rows for A/D(/C); FP4 E2M1 has no NaN/Inf patterns and SFA rows >= M are zero-padded. */
@@ -9518,17 +9470,11 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
         __builtin_mul_overflow((uint64_t)M_exec, (uint64_t)N, &d_need) ||
         __builtin_mul_overflow(pad_m, pad_k16, &sfa_need) ||
         __builtin_mul_overflow(pad_n, pad_k16, &sfb_need)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: shape overflow");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_LT_GEMM: shape overflow"); return -1;
     }
     if (!rt_fp4_lt_ensure_init(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
-    if (!fs->has_hw_fp4) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM requires Blackwell (sm_100+) and cuBLASLt >= 12.8");
-        return -1;
-    }
+    if (!fs->has_hw_fp4) { rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "FP4_LT_GEMM requires Blackwell (sm_100+) and cuBLASLt >= 12.8"); return -1; }
     RtSlot *sa = rt_lookup_handle(st, ha), *sb = rt_lookup_handle(st, hb);
     RtSlot *sfa = rt_lookup_handle(st, hsa), *sfb = rt_lookup_handle(st, hsb);
     RtSlot *sd = rt_lookup_handle(st, hd);
@@ -9537,15 +9483,9 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
         !sa->is_cuda || !sb->is_cuda || !sfa->is_cuda || !sfb->is_cuda || !sd->is_cuda || (sc && !sc->is_cuda) ||
         sa->dtype != DT_U8 || sb->dtype != DT_U8 || sfa->dtype != DT_U8 || sfb->dtype != DT_U8 ||
         (sd->dtype != DT_BF16 && sd->dtype != DT_F32) || (sc && sc->dtype != sd->dtype)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: bad slot handles or dtypes");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_LT_GEMM: bad slot handles or dtypes"); return -1;
     }
-    if (be_d != 0.0 && !sc) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: beta != 0 requires non-zero C handle");
-        return -1;
-    }
+    if (be_d != 0.0 && !sc) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_LT_GEMM: beta != 0 requires non-zero C handle"); return -1; }
     if ((uint64_t)sa->numel < a_need || (uint64_t)sb->numel < b_need ||
         (uint64_t)sfa->numel < sfa_need || (uint64_t)sfb->numel < sfb_need ||
         (uint64_t)sd->numel < d_need || (sc && (uint64_t)sc->numel < d_need) ||
@@ -9555,9 +9495,7 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
         rt_fp4_slot_overlap(sd, sa) || rt_fp4_slot_overlap(sd, sb) ||
         rt_fp4_slot_overlap(sd, sfa) || rt_fp4_slot_overlap(sd, sfb) ||
         (sc && sc != sd && rt_fp4_slot_overlap(sd, sc))) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: slot size (need ceil16(M) rows), alignment or alias violation");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_LT_GEMM: slot size (need ceil16(M) rows), alignment or alias violation"); return -1;
     }
     int scale_mode = RT_FP4_LT_SCALE_VEC16_UE4M3;
     int d_cu_dt = (sd->dtype == DT_BF16) ? (int)CUDA_R_16BF : (int)CUDA_R_32F;
@@ -9566,20 +9504,14 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
     CUdeviceptr pc_ptr = sc ? sc->dev_ptr : sd->dev_ptr;
     RtFp4LtEntry *e = rt_fp4_lt_lookup_or_prepare(st, fs, &key, sa->dev_ptr, sb->dev_ptr,
                                                   sfa->dev_ptr, sfb->dev_ptr, alpha);
-    if (!e || !e->valid) {
-        strcpy(errcode, st->cu.is_capturing ? "ERR_CAPTURE" : "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: no cuBLASLt FP4 heuristic for %dx%dx%d", M_exec, N, K);
-        return -1;
-    }
+    if (!e || !e->valid) { rt_op_errf(errcode, errbuf, errsz, st->cu.is_capturing ? "ERR_CAPTURE" : "ERR_UNSUPPORTED", "FP4_LT_GEMM: no cuBLASLt FP4 heuristic for %dx%dx%d", M_exec, N, K); return -1; }
     struct RtCublasLt *lt = st->cublaslt;
     const void *p_sb = (const void *)(uintptr_t)sfb->dev_ptr;
     const void *p_sa = (const void *)(uintptr_t)sfa->dev_ptr;
     if (lt->op_set(e->op, (RtLtOpAttr)RT_FP4_DESC_A_SCALE_POINTER, &p_sb, sizeof(p_sb)) != CUBLAS_STATUS_SUCCESS ||
         lt->op_set(e->op, (RtLtOpAttr)RT_FP4_DESC_B_SCALE_POINTER, &p_sa, sizeof(p_sa)) != CUBLAS_STATUS_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM: failed binding scale pointers");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4_LT_GEMM: failed binding scale pointers"); return -1;
     }
     const RtLtAlgo *algo = st->deterministic ? &e->det_algo : &e->algo;
     size_t ws_bytes = st->deterministic ? e->det_ws_bytes : e->ws_bytes;
@@ -9590,9 +9522,7 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
             else if (e->has_no_ws) { algo = &e->no_ws_algo; ws_bytes = 0; }
             else {
                 rt_cgraph_mark_failed(st);
-                strcpy(errcode, "ERR_CAPTURE");
-                snprintf(errbuf, errsz, "FP4_LT_GEMM: no capture workspace");
-                return -1;
+                rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "FP4_LT_GEMM: no capture workspace"); return -1;
             }
         } else {
             ws = (void *)(uintptr_t)fs->ws_eager;
@@ -9604,9 +9534,7 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
                                    algo, ws, ws_bytes, st->cu.stream);
     if (cs != CUBLAS_STATUS_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4_LT_GEMM cublasLtMatmul failed: status=%d", (int)cs);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4_LT_GEMM cublasLtMatmul failed: status=%d", (int)cs); return -1;
     }
     st->cublas_calls++;
     return 1;
@@ -9622,9 +9550,7 @@ static inline int rt_fp4_swizzle_sf_verb(RtState *st, char **a, int narg, char *
         !rt_parse_int(a[3], &rows) || !rt_parse_int(a[4], &K) ||
         (narg == 6 && !rt_parse_int(a[5], &exp_shift)) ||
         rows < 1 || K < 32 || (K & 31) != 0 || exp_shift < -127 || exp_shift > 127) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_SWIZZLE_SF expects mode sf_in sf_out rows K [exp_shift in -127..127]");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_SWIZZLE_SF expects mode sf_in sf_out rows K [exp_shift in -127..127]"); return -1;
     }
     uint64_t cols_nv64 = (uint64_t)(K >> 4);
     uint64_t in_cols64 = is_nv ? cols_nv64 : (uint64_t)(K >> 5);
@@ -9635,9 +9561,7 @@ static inline int rt_fp4_swizzle_sf_verb(RtState *st, char **a, int narg, char *
         __builtin_mul_overflow((uint64_t)rows, in_cols64, &in_need) ||
         __builtin_mul_overflow(pad_r64, pad_c64, &out_need) ||
         out_need > UINT64_MAX - 255ULL || ((out_need + 255ULL) / 256ULL) > 0x7fffffffULL) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_SWIZZLE_SF: shape/grid overflow");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_SWIZZLE_SF: shape/grid overflow"); return -1;
     }
     if (!rt_fp4_lt_ensure_ptx(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
@@ -9647,9 +9571,7 @@ static inline int rt_fp4_swizzle_sf_verb(RtState *st, char **a, int narg, char *
     uint32_t pad_c = (uint32_t)pad_c64;
     if (!si || !so || !si->is_cuda || !so->is_cuda || si->dtype != DT_U8 || so->dtype != DT_U8 ||
         (uint64_t)si->numel < in_need || (uint64_t)so->numel < out_need || rt_fp4_slot_overlap(si, so)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_SWIZZLE_SF: bad slot dtype, size or alias");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_SWIZZLE_SF: bad slot dtype, size or alias"); return -1;
     }
     CUdeviceptr pi = si->dev_ptr, po = so->dev_ptr;
     uint32_t ur = (uint32_t)rows;
@@ -9664,9 +9586,7 @@ static inline int rt_fp4_swizzle_sf_verb(RtState *st, char **a, int narg, char *
     }
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4_SWIZZLE_SF launch failed: %d", (int)cr);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4_SWIZZLE_SF launch failed: %d", (int)cr); return -1;
     }
     st->cuda_launches++;
     return 1;
@@ -9679,9 +9599,7 @@ static inline int rt_fp4_quant_nvfp4_verb(RtState *st, char **a, char *errcode, 
     if (!rt_parse_u64(a[0], &hx) || !rt_parse_u64(a[1], &hq) || !rt_parse_u64(a[2], &hsf) ||
         !rt_parse_u64(a[3], &hs2) || !rt_parse_int(a[4], &M) || !rt_parse_int(a[5], &K) ||
         M < 1 || K < 32 || (K & 31) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_QUANT_NVFP4 expects x q sf_swiz s2|0 M K (M>=1, K%%32==0)");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_QUANT_NVFP4 expects x q sf_swiz s2|0 M K (M>=1, K%%32==0)"); return -1;
     }
     uint64_t pad_m64 = ((uint64_t)M + 127ULL) & ~127ULL;
     uint64_t pad_c64 = (((uint64_t)(K >> 4)) + 3ULL) & ~3ULL;
@@ -9691,9 +9609,7 @@ static inline int rt_fp4_quant_nvfp4_verb(RtState *st, char **a, char *errcode, 
         __builtin_mul_overflow((uint64_t)M, (uint64_t)(K >> 1), &q_need) ||
         __builtin_mul_overflow(pad_m64, pad_c64, &sf_need) ||
         sf_need > UINT64_MAX - 255ULL || ((sf_need + 255ULL) / 256ULL) > 0x7fffffffULL) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_QUANT_NVFP4: shape/grid overflow");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_QUANT_NVFP4: shape/grid overflow"); return -1;
     }
     if (!rt_fp4_lt_ensure_ptx(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
@@ -9709,9 +9625,7 @@ static inline int rt_fp4_quant_nvfp4_verb(RtState *st, char **a, char *errcode, 
         (ss2 && ((uint64_t)ss2->dev_ptr & 3ULL)) || ((uint64_t)ssf->dev_ptr & 15ULL) ||
         rt_fp4_slot_overlap(sq, sx) || rt_fp4_slot_overlap(ssf, sx) || rt_fp4_slot_overlap(sq, ssf) ||
         (ss2 && (rt_fp4_slot_overlap(sq, ss2) || rt_fp4_slot_overlap(ssf, ss2)))) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_QUANT_NVFP4: bad slot dtype, size, align or alias");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_QUANT_NVFP4: bad slot dtype, size, align or alias"); return -1;
     }
     CUdeviceptr px = sx->dev_ptr, pq = sq->dev_ptr, psf = ssf->dev_ptr, ps2 = ss2 ? ss2->dev_ptr : 0;
     uint32_t um = (uint32_t)M, uk = (uint32_t)K;
@@ -9730,9 +9644,7 @@ static inline int rt_fp4_quant_nvfp4_verb(RtState *st, char **a, char *errcode, 
     }
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4_QUANT_NVFP4 launch failed: %d", (int)cr);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4_QUANT_NVFP4 launch failed: %d", (int)cr); return -1;
     }
     st->cuda_launches++;
     return 1;
@@ -9745,9 +9657,7 @@ static inline int rt_fp4_swiglu_quant_verb(RtState *st, char **a, char *errcode,
     if (!rt_parse_u64(a[0], &hff) || !rt_parse_u64(a[1], &hq) || !rt_parse_u64(a[2], &hsf) ||
         !rt_parse_int(a[3], &M) || !rt_parse_int(a[4], &F) ||
         M < 1 || F < 32 || (F & 31) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_SWIGLU_QUANT_NVFP4 expects ff q sf_swiz M F (M>=1, F%%32==0)");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_SWIGLU_QUANT_NVFP4 expects ff q sf_swiz M F (M>=1, F%%32==0)"); return -1;
     }
     uint64_t pad_m64 = ((uint64_t)M + 127ULL) & ~127ULL;
     uint64_t pad_c64 = (((uint64_t)(F >> 4)) + 3ULL) & ~3ULL;
@@ -9758,9 +9668,7 @@ static inline int rt_fp4_swiglu_quant_verb(RtState *st, char **a, char *errcode,
         __builtin_mul_overflow((uint64_t)M, (uint64_t)(F >> 1), &q_need) ||
         __builtin_mul_overflow(pad_m64, pad_c64, &sf_need) ||
         sf_need > UINT64_MAX - 255ULL || ((sf_need + 255ULL) / 256ULL) > 0x7fffffffULL) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_SWIGLU_QUANT_NVFP4: shape/grid overflow");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_SWIGLU_QUANT_NVFP4: shape/grid overflow"); return -1;
     }
     if (!rt_fp4_lt_ensure_ptx(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
@@ -9772,9 +9680,7 @@ static inline int rt_fp4_swiglu_quant_verb(RtState *st, char **a, char *errcode,
         (uint64_t)sff->numel < ff_need || (uint64_t)sq->numel < q_need || (uint64_t)ssf->numel < sf_need ||
         ((uint64_t)sff->dev_ptr & 15ULL) || ((uint64_t)sq->dev_ptr & 7ULL) || ((uint64_t)ssf->dev_ptr & 15ULL) ||
         rt_fp4_slot_overlap(sq, sff) || rt_fp4_slot_overlap(ssf, sff) || rt_fp4_slot_overlap(sq, ssf)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_SWIGLU_QUANT_NVFP4: bad slot dtype, size, align or alias");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_SWIGLU_QUANT_NVFP4: bad slot dtype, size, align or alias"); return -1;
     }
     CUdeviceptr pff = sff->dev_ptr, pq = sq->dev_ptr, psf = ssf->dev_ptr;
     uint32_t um = (uint32_t)M, uf = (uint32_t)F;
@@ -9793,9 +9699,7 @@ static inline int rt_fp4_swiglu_quant_verb(RtState *st, char **a, char *errcode,
     }
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4_SWIGLU_QUANT_NVFP4 launch failed: %d", (int)cr);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4_SWIGLU_QUANT_NVFP4 launch failed: %d", (int)cr); return -1;
     }
     st->cuda_launches++;
     return 1;
@@ -9811,9 +9715,7 @@ static inline int rt_fp4_res_rmsnorm_quant_verb(RtState *st, char **a, char *err
         !rt_parse_int(a[6], &M) || !rt_parse_int(a[7], &D) || !rt_parse_f64_str(a[8], &eps_d) ||
         !isfinite(eps_d) || !isfinite((float)eps_d) || eps_d < 0.0 ||
         M < 1 || D < 32 || D > 65536 || (D & 31) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 expects x r|0 w|0 xs|0 q sf_swiz M D eps");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 expects x r|0 w|0 xs|0 q sf_swiz M D eps"); return -1;
     }
     uint64_t pad_m64 = ((uint64_t)M + 127ULL) & ~127ULL;
     uint64_t cols64 = (uint64_t)(D >> 4);
@@ -9823,9 +9725,7 @@ static inline int rt_fp4_res_rmsnorm_quant_verb(RtState *st, char **a, char *err
         __builtin_mul_overflow((uint64_t)M, (uint64_t)D, &x_need) ||
         __builtin_mul_overflow((uint64_t)M, (uint64_t)(D >> 1), &q_need) ||
         __builtin_mul_overflow(pad_m64, pad_c64, &sf_need)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4: shape/grid overflow");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4: shape/grid overflow"); return -1;
     }
     if (!rt_fp4_lt_ensure_ptx(st, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
@@ -9855,9 +9755,7 @@ static inline int rt_fp4_res_rmsnorm_quant_verb(RtState *st, char **a, char *err
                  (sr && sxs->dev_ptr != sr->dev_ptr && rt_fp4_slot_overlap(sxs, sr)))) ||
         (sw && (rt_fp4_slot_overlap(sq, sw) || rt_fp4_slot_overlap(ssf, sw) ||
                 (sxs && rt_fp4_slot_overlap(sxs, sw))))) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4: bad slot dtype, size, align or alias");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4: bad slot dtype, size, align or alias"); return -1;
     }
     CUdeviceptr px = sx->dev_ptr, pr = sr ? sr->dev_ptr : 0, pw = sw ? sw->dev_ptr : 0;
     CUdeviceptr pxs = sxs ? sxs->dev_ptr : 0, pq = sq->dev_ptr, psf = ssf->dev_ptr;
@@ -9883,9 +9781,7 @@ static inline int rt_fp4_res_rmsnorm_quant_verb(RtState *st, char **a, char *err
                                         0u, st->cu.stream, params, NULL);
     if (cr != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 launch failed: %d", (int)cr);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 launch failed: %d", (int)cr); return -1;
     }
     st->cuda_launches++;
     return 1;

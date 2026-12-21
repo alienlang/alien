@@ -994,11 +994,7 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
     if (strncmp(verb, "DYN_EMB_", 8) != 0) return 0;
 
     if (strcmp(verb, "DYN_EMB_CREATE") == 0) {
-        if (ntoks != 9) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DYN_EMB_CREATE expects 6 args: <max_rows> <dim> <dtype> <evict_policy> <init_scale> <seed>");
-            return -1;
-        }
+        if (ntoks != 9) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DYN_EMB_CREATE expects 6 args: <max_rows> <dim> <dtype> <evict_policy> <init_scale> <seed>"); return -1; }
         int64_t max_rows = 0, dim = 0;
         RtDtype dt;
         int policy = -1;
@@ -1008,16 +1004,12 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
             !rt_parse_dtype(toks[5], &dt) ||
             !rt_parse_scalar_val(DT_F64, toks[7], &scale_a) ||
             !rt_parse_u64(toks[8], &seed)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "bad DYN_EMB_CREATE args");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "bad DYN_EMB_CREATE args"); return -1;
         }
         if (strcmp(toks[6], "lru") == 0) policy = RT_DYN_EVICT_LRU;
         else if (strcmp(toks[6], "lfu") == 0) policy = RT_DYN_EVICT_LFU;
         else {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "DYN_EMB_CREATE evict_policy must be lru or lfu");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "DYN_EMB_CREATE evict_policy must be lru or lfu"); return -1;
         }
         uint64_t h = 0;
         if (!rt_op_dyn_emb_create(st, max_rows, dim, dt, policy, scale_a.val.f64, seed,
@@ -1029,27 +1021,17 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
     }
 
     if (strcmp(verb, "DYN_EMB_LOOKUP") == 0) {
-        if (ntoks != 8) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DYN_EMB_LOOKUP expects 5 args: <h> <ids_h> <offsets_h> <mode> <insert_missing>");
-            return -1;
-        }
+        if (ntoks != 8) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DYN_EMB_LOOKUP expects 5 args: <h> <ids_h> <offsets_h> <mode> <insert_missing>"); return -1; }
         uint64_t h = 0, ids_h = 0, offs_h = 0;
         int64_t mode = 0, ins = 0;
         if (!rt_parse_u64(toks[3], &h) || !rt_parse_u64(toks[4], &ids_h) ||
             !rt_parse_u64(toks[5], &offs_h) || !rt_parse_i64(toks[6], &mode) ||
             !rt_parse_i64(toks[7], &ins) ||
             (mode != 0 && mode != 1) || (ins != 0 && ins != 1)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "bad DYN_EMB_LOOKUP args");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "bad DYN_EMB_LOOKUP args"); return -1;
         }
         RtDynEmb *e = rt_dyn_emb_lookup(h);
-        if (!e) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale DYN_EMB handle");
-            return -1;
-        }
+        if (!e) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale DYN_EMB handle"); return -1; }
         uint64_t out_h = 0;
         if (!rt_op_dyn_emb_lookup(st, e, rt_lookup_handle(st, ids_h), rt_lookup_handle(st, offs_h),
                                   (int)mode, ins != 0, &out_h, errcode, errbuf, errsz)) {
@@ -1060,11 +1042,7 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
     }
 
     if (strcmp(verb, "DYN_EMB_BWD_ADAGRAD") == 0) {
-        if (ntoks != 11) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DYN_EMB_BWD_ADAGRAD expects 8 args: <h> <dout_h> <ids_h> <offsets_h> <lr> <eps> <wd> <mode>");
-            return -1;
-        }
+        if (ntoks != 11) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DYN_EMB_BWD_ADAGRAD expects 8 args: <h> <dout_h> <ids_h> <offsets_h> <lr> <eps> <wd> <mode>"); return -1; }
         uint64_t h = 0, dout_h = 0, ids_h = 0, offs_h = 0;
         AlienArg lr_a, eps_a, wd_a;
         int64_t mode = 0;
@@ -1074,16 +1052,10 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
             !rt_parse_scalar_val(DT_F64, toks[8], &eps_a) ||
             !rt_parse_scalar_val(DT_F64, toks[9], &wd_a) ||
             !rt_parse_i64(toks[10], &mode) || (mode != 0 && mode != 1)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "bad DYN_EMB_BWD_ADAGRAD args");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "bad DYN_EMB_BWD_ADAGRAD args"); return -1;
         }
         RtDynEmb *e = rt_dyn_emb_lookup(h);
-        if (!e) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale DYN_EMB handle");
-            return -1;
-        }
+        if (!e) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale DYN_EMB handle"); return -1; }
         int64_t n_act = 0;
         if (!rt_op_dyn_emb_bwd_adagrad(st, e, rt_lookup_handle(st, dout_h),
                                        rt_lookup_handle(st, ids_h), rt_lookup_handle(st, offs_h),
@@ -1097,17 +1069,9 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
 
     if (strcmp(verb, "DYN_EMB_STATS") == 0) {
         uint64_t h = 0;
-        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DYN_EMB_STATS expects 1 handle");
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DYN_EMB_STATS expects 1 handle"); return -1; }
         RtDynEmb *e = rt_dyn_emb_lookup(h);
-        if (!e) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale DYN_EMB handle");
-            return -1;
-        }
+        if (!e) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale DYN_EMB handle"); return -1; }
         snprintf(payload, payload_sz,
                  "size=%" PRId64 " cap=%" PRId64 " hits=%" PRIu64 " misses=%" PRIu64
                  " inserts=%" PRIu64 " evictions=%" PRIu64,
@@ -1117,17 +1081,9 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
 
     if (strcmp(verb, "DYN_EMB_EXPORT") == 0) {
         uint64_t h = 0;
-        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DYN_EMB_EXPORT expects 1 handle");
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DYN_EMB_EXPORT expects 1 handle"); return -1; }
         RtDynEmb *e = rt_dyn_emb_lookup(h);
-        if (!e) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale DYN_EMB handle");
-            return -1;
-        }
+        if (!e) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale DYN_EMB handle"); return -1; }
         uint64_t keys_h = 0, w_h = 0;
         if (!rt_op_dyn_emb_export(st, e, &keys_h, &w_h, errcode, errbuf, errsz)) {
             return -1;
@@ -1140,16 +1096,10 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
         uint64_t h = 0, keys_h = 0, w_h = 0;
         if (ntoks != 6 || !rt_parse_u64(toks[3], &h) ||
             !rt_parse_u64(toks[4], &keys_h) || !rt_parse_u64(toks[5], &w_h)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DYN_EMB_IMPORT expects 3 args: <h> <keys_h> <weights_h>");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DYN_EMB_IMPORT expects 3 args: <h> <keys_h> <weights_h>"); return -1;
         }
         RtDynEmb *e = rt_dyn_emb_lookup(h);
-        if (!e) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale DYN_EMB handle");
-            return -1;
-        }
+        if (!e) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale DYN_EMB handle"); return -1; }
         int64_t n_imp = 0;
         if (!rt_op_dyn_emb_import(st, e, rt_lookup_handle(st, keys_h), rt_lookup_handle(st, w_h),
                                   &n_imp, errcode, errbuf, errsz)) {
@@ -1161,23 +1111,13 @@ RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, ch
 
     if (strcmp(verb, "DYN_EMB_FREE") == 0) {
         uint64_t h = 0;
-        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DYN_EMB_FREE expects 1 handle");
-            return -1;
-        }
-        if (!rt_dyn_emb_try_free(st, h)) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale DYN_EMB handle");
-            return -1;
-        }
+        if (ntoks != 4 || !rt_parse_u64(toks[3], &h)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DYN_EMB_FREE expects 1 handle"); return -1; }
+        if (!rt_dyn_emb_try_free(st, h)) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale DYN_EMB handle"); return -1; }
         payload[0] = '\0';
         return 1;
     }
 
-    strcpy(errcode, "ERR_PARSE");
-    snprintf(errbuf, errsz, "unknown DYN_EMB verb");
-    return -1;
+    rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "unknown DYN_EMB verb"); return -1;
 }
 
 #endif /* ALIEN_ML_RT_DYN_EMB_H */

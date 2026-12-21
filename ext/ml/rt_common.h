@@ -23,6 +23,7 @@
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -3241,6 +3242,22 @@ static const char ALIEN_KERNEL_PROLOGUE[] =
 "    uint64_t res = (ux >> s) | ((x < 0) ? (~0ull << (64u - s)) : 0ull);\n"
 "    return (int64_t)res;\n"
 "}\n\n";
+
+/* Shared -Wformat-checked error-reporting helper across runtime headers (exact strcpy + vsnprintf + return false). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 5, 6)))
+#endif
+static inline bool rt_op_errf(char *errcode, char *errbuf, size_t errsz,
+                              const char *code, const char *fmt, ...) {
+    if (errcode && code) strcpy(errcode, code);
+    if (errbuf && errsz > 0) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(errbuf, errsz, fmt, ap);
+        va_end(ap);
+    }
+    return false;
+}
 
 #endif /* ALIEN_ML_RT_COMMON_H */
 

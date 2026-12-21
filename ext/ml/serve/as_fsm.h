@@ -26,7 +26,6 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
-#include <queue>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -76,6 +75,10 @@ int64_t as_fsm_compact_dfa(const uint8_t* raw_trans, int64_t tbytes, const uint8
 int64_t as_fsm_compact_tok_next(uint8_t* h_next, int64_t hbytes, const uint8_t* meta_remap, int64_t mbytes);
 int64_t as_fsm_build_tok_mask(const uint8_t* c_next, int64_t nbytes, uint8_t* c_mask, int64_t mbytes, int64_t v_cnt, int64_t mw);
 int64_t as_fsm_replay(const uint8_t* h_next, int64_t hbytes, const uint8_t* toks, int64_t tbytes, const uint8_t* meta, int64_t mbytes);
+int64_t as_fsm_hash_u64s(const uint8_t* buf, int64_t nbytes);
+int64_t as_fsm_eps_closure(const uint8_t* csr, int64_t cbytes, uint8_t* bs, int64_t bbytes, uint8_t* meta_stk, int64_t mbytes);
+int64_t as_fsm_step_bytes(const uint8_t* csr, int64_t cbytes, const uint8_t* cur_bs, int64_t bbytes, uint8_t* out_buf, int64_t obytes);
+int64_t as_fsm_prune_tok_live(const uint8_t* h_next, int64_t hbytes, uint8_t* work, int64_t wbytes, uint8_t* out_mr, int64_t mbytes);
 #ifdef __cplusplus
 }
 #endif
@@ -899,97 +902,78 @@ struct NfaBuilder {
         return false;
     }
 
-    /* Subset Construction (NFA -> DFA) + Backward Live-State Pruning (fail-closed on work/state cap) */
+    /* Subset Construction (NFA -> DFA) + Backward Live-State Pruning via freestanding Typed Alien-S CSR leaves. */
     bool build_dfa(int32_t nfa_start, int32_t nfa_accept, ByteDfa& out) {
         if (aborted) return false;
         int32_t N = (int32_t)adj.size();
         if (N <= 0 || N > AS_FSM_MAX_NFA_STATES) return false;
         int32_t words = (N + 63) >> 6;
         using BitSet = std::vector<uint64_t>;
-        size_t work = 0;
 
-        auto eps_closure = [&](BitSet bs, bool& ok) -> BitSet {
-            std::vector<int32_t> stk;
-            for (int32_t w = 0; w < words; ++w) {
-                uint64_t m = bs[w];
-                while (m) {
-                    int b = __builtin_ctzll(m);
-                    stk.push_back((w << 6) + b);
-                    m &= m - 1;
-                }
+        /* Flatten adjacency into flat epsilon CSR and byte-edge CSR (+ eps_deg[N]) once (O(N + E)). */
+        uint32_t eps_cnt = 0, sym_cnt = 0;
+        for (int32_t u = 0; u < N; ++u)
+            for (const auto& e : adj[u]) { if (e.sym < 0) ++eps_cnt; else ++sym_cnt; }
+        std::vector<uint32_t> eps_csr((size_t)N + 3u + eps_cnt), sym_csr((size_t)N * 2u + 3u + sym_cnt);
+        eps_csr[0] = (uint32_t)N; eps_csr[1] = eps_cnt;
+        sym_csr[0] = (uint32_t)N; sym_csr[1] = sym_cnt;
+        uint32_t ep = 0, sp = 0;
+        for (int32_t u = 0; u < N; ++u) {
+            uint32_t ep0 = ep;
+            eps_csr[2u + (size_t)u] = ep; sym_csr[2u + (size_t)u] = sp;
+            for (const auto& e : adj[u]) {
+                if (e.sym < 0) eps_csr[(size_t)N + 3u + ep++] = (uint32_t)e.to;
+                else sym_csr[(size_t)N * 2u + 3u + sp++] = (((uint32_t)(uint8_t)e.sym) << 24) | ((uint32_t)e.to & 0xFFFFFFu);
             }
-            while (!stk.empty()) {
-                if (++work > AS_FSM_MAX_DFA_WORK) { ok = false; return bs; }
-                int32_t u = stk.back(); stk.pop_back();
-                for (const auto& e : adj[u]) {
-                    if (e.sym == -1) {
-                        int32_t w = e.to >> 6, bit = e.to & 63;
-                        if (!(bs[w] & (1ULL << bit))) {
-                            bs[w] |= (1ULL << bit);
-                            stk.push_back(e.to);
-                        }
-                    }
-                }
-            }
-            return bs;
+            sym_csr[(size_t)N + 3u + (size_t)u] = ep - ep0;
+        }
+        eps_csr[2u + (size_t)N] = ep; sym_csr[2u + (size_t)N] = sp;
+
+        std::vector<uint8_t> eps_ms(16u + (size_t)N * 4u, 0u);
+        std::vector<uint8_t> step_buf(528u + 256u * (size_t)words * 8u, 0u);
+        uint64_t work = 0, max_work = AS_FSM_MAX_DFA_WORK;
+        auto eps_close = [&](BitSet& bs) -> bool {
+            memcpy(eps_ms.data(), &work, 8u); memcpy(eps_ms.data() + 8u, &max_work, 8u);
+            int64_t r = as_fsm_eps_closure(reinterpret_cast<const uint8_t*>(eps_csr.data()),
+                                           (int64_t)(eps_csr.size() * 4u),
+                                           reinterpret_cast<uint8_t*>(bs.data()), (int64_t)(bs.size() * 8u),
+                                           eps_ms.data(), (int64_t)eps_ms.size());
+            memcpy(&work, eps_ms.data(), 8u);
+            return r != 0;
         };
-
         struct BsHash {
             size_t operator()(const BitSet& b) const {
-                uint64_t h = 1469598103934665603ULL;
-                for (uint64_t x : b) { h ^= x; h *= 1099511628211ULL; }
-                return (size_t)h;
+                return (size_t)as_fsm_hash_u64s(reinterpret_cast<const uint8_t*>(b.data()), (int64_t)(b.size() * 8u));
             }
         };
 
-        bool ok = true;
-        BitSet init(words, 0);
+        BitSet init((size_t)words, 0u);
         init[nfa_start >> 6] |= (1ULL << (nfa_start & 63));
-        init = eps_closure(std::move(init), ok);
-        if (!ok) return false;
+        if (!eps_close(init)) return false;
 
         std::unordered_map<BitSet, int32_t, BsHash> state_id;
         std::vector<BitSet> states;
-        std::vector<int16_t> raw_trans;
+        std::vector<int16_t> raw_trans(256, (int16_t)-1);
         std::vector<uint8_t> raw_acc;
-
         state_id[init] = 0;
-        states.push_back(init);
-        raw_trans.assign(256, (int16_t)-1);
-        raw_acc.push_back((init[nfa_accept >> 6] & (1ULL << (nfa_accept & 63))) ? 1 : 0);
-
-        std::vector<BitSet> next_by_byte(256);
-        std::vector<uint8_t> byte_active(256);
-        std::vector<uint8_t> active_bytes;
+        states.push_back(std::move(init));
+        raw_acc.push_back((states[0][nfa_accept >> 6] & (1ULL << (nfa_accept & 63))) ? 1 : 0);
 
         for (size_t si = 0; si < states.size(); ++si) {
             if (states.size() > AS_FSM_MAX_STATES || work > AS_FSM_MAX_DFA_WORK) return false;
-            active_bytes.clear();
-            const BitSet& cur = states[si];
-            for (int32_t w = 0; w < words; ++w) {
-                uint64_t m = cur[w];
-                while (m) {
-                    int b = __builtin_ctzll(m);
-                    int32_t u = (w << 6) + b;
-                    m &= m - 1;
-                    for (const auto& e : adj[u]) {
-                        if (++work > AS_FSM_MAX_DFA_WORK) return false;
-                        if (e.sym >= 0) {
-                            uint8_t c = (uint8_t)e.sym;
-                            if (!byte_active[c]) {
-                                byte_active[c] = 1;
-                                active_bytes.push_back(c);
-                                next_by_byte[c].assign(words, 0);
-                            }
-                            next_by_byte[c][e.to >> 6] |= (1ULL << (e.to & 63));
-                        }
-                    }
-                }
-            }
-            for (uint8_t c : active_bytes) {
-                byte_active[c] = 0;
-                BitSet nxt = eps_closure(std::move(next_by_byte[c]), ok);
-                if (!ok) return false;
+            memcpy(step_buf.data(), &work, 8u); memcpy(step_buf.data() + 8u, &max_work, 8u);
+            int64_t n_act = as_fsm_step_bytes(reinterpret_cast<const uint8_t*>(sym_csr.data()),
+                                              (int64_t)(sym_csr.size() * 4u),
+                                              reinterpret_cast<const uint8_t*>(states[si].data()),
+                                              (int64_t)(states[si].size() * 8u),
+                                              step_buf.data(), (int64_t)step_buf.size());
+            memcpy(&work, step_buf.data(), 8u);
+            if (n_act < 0) return false;
+            for (int64_t ai = 0; ai < n_act; ++ai) {
+                uint8_t c = step_buf[272u + (size_t)ai];
+                BitSet nxt((size_t)words, 0u);
+                memcpy(nxt.data(), step_buf.data() + 528u + (size_t)c * (size_t)words * 8u, (size_t)words * 8u);
+                if (!eps_close(nxt)) return false;
                 auto it = state_id.find(nxt);
                 int32_t nid;
                 if (it == state_id.end()) {
@@ -997,12 +981,12 @@ struct NfaBuilder {
                     if (nid >= AS_FSM_MAX_STATES) return false;
                     state_id[nxt] = nid;
                     raw_acc.push_back((nxt[nfa_accept >> 6] & (1ULL << (nfa_accept & 63))) ? 1 : 0);
-                    raw_trans.resize((size_t)(nid + 1) * 256, (int16_t)-1);
+                    raw_trans.resize((size_t)(nid + 1) * 256u, (int16_t)-1);
                     states.push_back(std::move(nxt));
                 } else {
                     nid = it->second;
                 }
-                raw_trans[si * 256 + c] = (int16_t)nid;
+                raw_trans[si * 256u + c] = (int16_t)nid;
             }
         }
 
@@ -1324,46 +1308,26 @@ struct FsmManager {
             }
             if (worker_err.load(std::memory_order_relaxed)) return -8;
 
-            /* Token-level backward liveness pruning with deduplicated tok_rev (O(S^2) RAM, <= 1 MiB) */
-            std::vector<uint8_t> tok_live(S, 0);
-            std::vector<std::vector<int32_t>> tok_rev(S);
-            std::queue<int32_t> q;
-            for (int32_t s = 0; s < S; ++s) {
-                const int16_t* nrow = h_next.data() + (size_t)s * V;
-                bool can_done = false;
-                for (int32_t t = 0; t < V; ++t) {
-                    int16_t ns = nrow[t];
-                    if (ns == AS_FSM_STATE_DONE) can_done = true;
-                    else if (ns >= 0 && ns < S) {
-                        if (tok_rev[ns].empty() || tok_rev[ns].back() != s) {
-                            tok_rev[ns].push_back(s);
-                        }
-                    }
-                }
-                if (can_done) { tok_live[s] = 1; q.push(s); }
-            }
-            while (!q.empty()) {
-                int32_t u = q.front(); q.pop();
-                for (int32_t p : tok_rev[u]) {
-                    if (!tok_live[p]) { tok_live[p] = 1; q.push(p); }
-                }
-            }
-            if (!tok_live[dfa.start_state]) {
+            /* Token-level backward liveness pruning (O(S + S*V) sparse CSR / dense bitset), compaction, and bitmask build. */
+            std::vector<uint8_t> mr(12u + (size_t)S * 2u, 0xFFu);
+            uint32_t hdr2[2] = {(uint32_t)S, (uint32_t)V};
+            memcpy(mr.data(), hdr2, 8u);
+            size_t tl_work_sz = (V <= S)
+                ? (((size_t)S * 3u + 1u) * 4u + (((size_t)S + 3u) & ~(size_t)3u) + (size_t)S * (size_t)V * 2u)
+                : ((size_t)S * (size_t)((S + 63) >> 6) * 8u + (size_t)S * 5u);
+            std::vector<uint8_t> tl_work(tl_work_sz, 0u);
+            int32_t live_S = (int32_t)as_fsm_prune_tok_live(
+                reinterpret_cast<const uint8_t*>(h_next.data()), (int64_t)(h_next.size() * sizeof(int16_t)),
+                tl_work.data(), (int64_t)tl_work.size(), mr.data(), (int64_t)mr.size());
+            int16_t live_start_16 = AS_FSM_STATE_DEAD;
+            if (live_S > 0 && dfa.start_state >= 0 && dfa.start_state < S)
+                memcpy(&live_start_16, mr.data() + 12u + (size_t)dfa.start_state * 2u, 2u);
+            int32_t live_start = live_start_16;
+            if (live_S <= 0 || live_start < 0) {
                 std::lock_guard<std::mutex> lk(mu);
                 record_neg_locked(cache_key);
                 return -5;
             }
-            /* Compact h_next IN-PLACE and build c_mask directly via freestanding Typed Alien-S leaves (zero temp copy). */
-            std::vector<uint8_t> mr(12u + (size_t)S * 2u, 0xFFu);
-            int32_t live_S = 0;
-            for (int32_t s = 0; s < S; ++s) {
-                if (tok_live[s]) { int16_t v = (int16_t)(live_S++); memcpy(mr.data() + 12u + (size_t)s * 2u, &v, 2u); }
-            }
-            uint32_t hdr3[3] = {(uint32_t)S, (uint32_t)V, (uint32_t)live_S};
-            memcpy(mr.data(), hdr3, 12u);
-            int16_t live_start_16 = AS_FSM_STATE_DEAD;
-            memcpy(&live_start_16, mr.data() + 12u + (size_t)dfa.start_state * 2u, 2u);
-            int32_t live_start = live_start_16;
             if (!as_fsm_compact_tok_next(reinterpret_cast<uint8_t*>(h_next.data()),
                                          (int64_t)(h_next.size() * sizeof(int16_t)),
                                          mr.data(), (int64_t)mr.size())) return -8;

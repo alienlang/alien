@@ -1,5 +1,7 @@
 ;;; ext/ml/kernels/vulkan_spirv_leaves.aln -- Freestanding Typed Alien-S SPIR-V 1.0 structural
-;;; and semantic verifier leaves for ext/ml/rt_vulkan_spirv.h.
+;;; and semantic verifier leaves plus Vulkan runtime host-validation leaves
+;;; (spv_as_vk_{elems,type_rank,embed_ids_ok,divides_p,sdpa_shape,last3d,copy3d_check})
+;;; for ext/ml/rt_vulkan_spirv.h and ext/ml/rt_vulkan_ops.c.
 ;;;
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (zero undefined symbols,
@@ -261,4 +263,145 @@
           (set! id (+ id 1)))
         (if (> n_pc 1) (return (shl 36 32)))
         (return 0)))
+
+    ;; Overflow-checked element-count product bounded by RT_VULKAN_MAX_ELEMS (2^31 - 1), or -1.
+    (def spv_as_vk_elems ((a i64) (b i64)) -> i64
+      (if (or (= a 0) (= b 0)) (return 0))
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (or (> a 2147483647) (> b 2147483647)) (return -1))
+      (let ((p i64 (* a b)))
+        (if (> p 2147483647) (return -1))
+        (return p)))
+
+    ;; Ranks Vulkan VkPhysicalDeviceType: discrete(2) > integrated(1) > virtual(3) > cpu(4) > other.
+    (def spv_as_vk_type_rank ((dt i64)) -> i64
+      (if (= dt 2) (return 5))
+      (if (= dt 1) (return 4))
+      (if (= dt 3) (return 3))
+      (if (= dt 4) (return 2))
+      (return 1))
+
+    ;; Validates T little-endian token IDs (kind: 0=U32, 1=I32, 2=I64) are all in [0, vocab).
+    ;; Returns 1 if valid, 0 otherwise.
+    (def spv_as_vk_embed_ids_ok ((ids (slice u8)) (t_cnt i64) (vocab i64) (kind i64)) -> i64
+      (if (< t_cnt 0) (return 0))
+      (if (= t_cnt 0) (return 1))
+      (if (or (< vocab 0) (> vocab 4294967295)) (return 0))
+      (let ((n i64 (len ids)) (idx i64 0))
+        (if (< n 0) (return 0))
+        (if (= kind 2)
+          (let ()
+            (if (> t_cnt (shr n 3)) (return 0))
+            (while (< idx t_cnt)
+              (let ((v i64 (load-u64 ids (shl idx 3))))
+                (if (or (< v 0) (>= v vocab)) (return 0)))
+              (set! idx (+ idx 1)))
+            (return 1)))
+        (if (> t_cnt (shr n 2)) (return 0))
+        (if (= kind 1)
+          (let ()
+            (while (< idx t_cnt)
+              (let ((v i64 (load-u32 ids (shl idx 2))))
+                (if (or (>= v 2147483648) (>= v vocab)) (return 0)))
+              (set! idx (+ idx 1)))
+            (return 1)))
+        (while (< idx t_cnt)
+          (if (>= (load-u32 ids (shl idx 2)) vocab) (return 0))
+          (set! idx (+ idx 1)))
+        (return 1)))
+
+    ;; Total trap-free check: returns 1 iff positive u32 h is an exact multiple of positive u32 d.
+    (def spv_as_vk_divides_p ((h i64) (d i64)) -> i64
+      (if (or (<= d 0) (< h 0)) (return 0))
+      (if (= h 0) (return 1))
+      (if (< h d) (return 0))
+      (let ((r i64 h) (sh i64 (- (clz d) (clz h))))
+        (while (>= sh 0)
+          (let ((dv i64 (shl d sh)))
+            (if (>= r dv) (set! r (- r dv))))
+          (set! sh (- sh 1)))
+        (return (if (= r 0) 1 0))))
+
+    ;; Validates 4-D GQA SDPA dims packed as 7 u32s [B,H,H_kv,Sq,Sk,Sk_cap,D] in args (28 B),
+    ;; writing 3 u64s [rows,qe,kve] to out (24 B). Returns 0, -2 (INVALID_ARG), or -7 (OVERFLOW).
+    (def spv_as_vk_sdpa_shape ((args (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len args) 28) (< (len out) 24)) (return -2))
+      (let ((b i64 (load-u32 args 0))
+            (h i64 (load-u32 args 4))
+            (hkv i64 (load-u32 args 8))
+            (sq i64 (load-u32 args 12))
+            (sk i64 (load-u32 args 16))
+            (sk_cap i64 (load-u32 args 20))
+            (d i64 (load-u32 args 24)))
+        (if (or (= hkv 0) (or (= (call-leaf spv_as_vk_divides_p h hkv) 0) (> sk sk_cap))) (return -2))
+        (let ((bh i64 (call-leaf spv_as_vk_elems b h)))
+          (if (< bh 0) (return -7))
+          (let ((rows i64 (call-leaf spv_as_vk_elems bh sq)))
+            (if (< rows 0) (return -7))
+            (let ((qe i64 (call-leaf spv_as_vk_elems rows d)))
+              (if (< qe 0) (return -7))
+              (let ((bkv i64 (call-leaf spv_as_vk_elems b hkv)))
+                (if (< bkv 0) (return -7))
+                (let ((kvr i64 (call-leaf spv_as_vk_elems bkv sk_cap)))
+                  (if (< kvr 0) (return -7))
+                  (let ((kve i64 (call-leaf spv_as_vk_elems kvr d)))
+                    (if (< kve 0) (return -7))
+                    (put-u64! out 0 rows)
+                    (put-u64! out 8 qe)
+                    (put-u64! out 16 kve)
+                    (return 0)))))))))
+
+    ;; Helper: computes last accessed 3-D element index off + (n0-1)*s0 + (n1-1)*s1 + (n2-1)
+    ;; for positive n0,n1,n2 <= 2^31-1 and unsigned 64-bit off/s0/s1. Returns index or -1 on overflow.
+    (def spv_as_vk_last3d ((n0 i64) (n1 i64) (n2 i64) (off i64) (s0 i64) (s1 i64)) -> i64
+      (if (or (< off 0) (> off 2147483647)) (return -1))
+      (let ((a i64 0) (b i64 0))
+        (if (> n0 1)
+          (let ()
+            (if (or (< s0 0) (> s0 2147483647)) (return -1))
+            (set! a (* (- n0 1) s0))
+            (if (> a 2147483647) (return -1))))
+        (if (> n1 1)
+          (let ()
+            (if (or (< s1 0) (> s1 2147483647)) (return -1))
+            (set! b (* (- n1 1) s1))
+            (if (> b 2147483647) (return -1))))
+        (let ((last i64 (+ (+ (+ off a) b) (- n2 1))))
+          (if (> last 2147483647) (return -1))
+          (return last))))
+
+    ;; Validates a 3-D strided copy packed as 11 u64s in params (88 B):
+    ;;   [n0, n1, n2, src_off, src_s0, src_s1, dst_off, dst_s0, dst_s1, src_elems, dst_elems]
+    ;; Writes out_total (1 u64, 8 B) and returns 0, -2 (INVALID_ARG), or -7 (OVERFLOW).
+    (def spv_as_vk_copy3d_check ((params (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len params) 88) (< (len out) 8)) (return -2))
+      (let ((n0 i64 (load-u64 params 0))
+            (n1 i64 (load-u64 params 8))
+            (n2 i64 (load-u64 params 16)))
+        (if (or (= n0 0) (or (= n1 0) (= n2 0)))
+          (let () (put-u64! out 0 0) (return 0)))
+        (let ((n12 i64 (call-leaf spv_as_vk_elems n1 n2)))
+          (if (< n12 0) (return -7))
+          (let ((total i64 (call-leaf spv_as_vk_elems n0 n12)))
+            (if (< total 0) (return -7))
+            (let ((soff i64 (load-u64 params 24))
+                  (ss0 i64 (load-u64 params 32))
+                  (ss1 i64 (load-u64 params 40))
+                  (doff i64 (load-u64 params 48))
+                  (ds0 i64 (load-u64 params 56))
+                  (ds1 i64 (load-u64 params 64))
+                  (se i64 (load-u64 params 72))
+                  (de i64 (load-u64 params 80)))
+              (let ((slast i64 (call-leaf spv_as_vk_last3d n0 n1 n2 soff ss0 ss1)))
+                (if (< slast 0) (return -7))
+                (if (and (>= se 0) (>= slast se)) (return -2))
+                (let ((dlast i64 (call-leaf spv_as_vk_last3d n0 n1 n2 doff ds0 ds1)))
+                  (if (< dlast 0) (return -7))
+                  (if (and (>= de 0) (>= dlast de)) (return -2))
+                  (if (and (> n1 1) (< ds1 n2)) (return -2))
+                  (if (> n0 1)
+                    (let ((plane i64 (+ (if (> n1 1) (* (- n1 1) ds1) 0) n2)))
+                      (if (< ds0 plane) (return -2))))
+                  (put-u64! out 0 total)
+                  (return 0))))))))
   ))

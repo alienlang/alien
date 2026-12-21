@@ -75,8 +75,8 @@
       nil)
     ok))
 
-;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and test_rt_swish_ln.
-(def- build-c-artifacts! ((cc str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and Pure-Alien m16_swish_ln_cabi_test.
+(def- build-c-artifacts! ((cc str) (alien-bin str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
   (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
          (env-lib (if (stringp raw-lib) raw-lib ""))
          (reuse-lib (and (fx> (len env-lib) 0)
@@ -85,7 +85,7 @@
          (_mk (if reuse-lib nil (sh/exec-cmd (list "mkdir" "-p" lib-dir) "")))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join tmp "mock_libcuda.so"))
-         (test-bin (sh/path-join tmp "test_rt_swish_ln"))
+         (test-bin (sh/path-join tmp "m16_swish_ln_cabi_test"))
          (ok1 (if reuse-lib
                 t
                 (run-step! "build libalien_ml_rt.so"
@@ -100,13 +100,12 @@
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
                          nil nil))
-         (ok3 (run-step! "build test_rt_swish_ln"
-                         (append (list cc "-O2")
-                                 (append (c-flags)
-                                         (append (list "-Iext/ml" "ext/ml/test_rt_swish_ln.c"
-                                                       "-L" lib-dir "-lalien_ml_rt"
-                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
-                                                 (c-libs))))
+         (ok3 (run-step! "build Pure-Alien m16_swish_ln_cabi_test"
+                         (list alien-bin "-O2" "--lib-dir" "lib"
+                               "--file" "tests/ml/m16_swish_ln_cabi_test.aln"
+                               "--link-exe" test-bin
+                               "--link-lib" "alien_ml_rt"
+                               "--link-dir" lib-dir)
                          nil nil)))
     (cons (and ok1 ok2 ok3) (list lib-dir mock-cu test-bin))))
 
@@ -1353,14 +1352,14 @@
                                            "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
                                      (list (cons "TMPDIR" canon-tmp)) nil))
                   (_pin (if ok-ptx (ptx-nr-guard-pin! ptx-dir) nil))
-                  (built (if ok-ptx (build-c-artifacts! cc tmp ptx-dir) (cons nil (list "" "" ""))))
+                  (built (if ok-ptx (build-c-artifacts! cc alien-bin tmp ptx-dir) (cons nil (list "" "" ""))))
                   (ok-build (car built))
                   (paths (cdr built))
                   (lib-dir (at paths 0))
                   (mock-cu (at paths 1))
                   (test-bin (at paths 2))
                   (ok-c (and ok-build
-                             (run-step! "run test_rt_swish_ln (CPU + Mock CUDA/capture)"
+                             (run-step! "run Pure-Alien m16_swish_ln_cabi_test (CPU + Mock CUDA/capture)"
                                         (list test-bin mock-cu)
                                         (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
                                         t)))
