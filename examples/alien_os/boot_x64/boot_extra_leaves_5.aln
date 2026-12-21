@@ -449,7 +449,10 @@
          (if (= op 9) (return (call-leaf ud_aln_rx_alias_ok b1 b2)))
          (if (= op 10) (return (call-leaf ud_aln_pt_op b1 b2 b3)))
          (if (= op 11) (return (call-leaf ud_aln_tbl_op b1 b2 b3)))
-         (if (= op 12) (return (call-leaf ud_aln_proc_op b1 b2 (bit-or 3 (shl (load-u64 b2 32) 8)))))
+         (if (= op 12)
+           (if (< (len b2) 40) (return -1)
+             (return (call-leaf ud_aln_proc_op b1 b2
+                       (bit-or 3 (shl (load-u64 b2 32) 8))))))
          (return -1)))
 
     ;; Combined Ring-3 syscall perform + state-save helper (meta = pid | (op << 8) | (phase << 16) | (bad_ret << 24)):
@@ -457,7 +460,7 @@
     ;; phase=0: runs ud_aln_perform; if act==0 and should yield/stop, saves regs and returns 10 (else 0).
     ;; phase=1: increments moves on SYS_MOVE_PAGE success, checks yield/stop, saves regs if needed, returns 1 or 0.
     '(def ud5_syscall_step ((procs (slice u8 mut)) (regs (slice u8 mut)) (meta i64)) -> i64
-       (if (or (< (len procs) 1920) (< (len regs) 128)) (return 1))
+       (if (or (< (len procs) 1920) (< (len regs) 128) (u>= (bit-and meta 255) 4)) (return 1))
        (let* ((pid i64 (bit-and meta 255))
               (op i64 (bit-and (shr meta 8) 255))
               (ph i64 (bit-and (shr meta 16) 255))
