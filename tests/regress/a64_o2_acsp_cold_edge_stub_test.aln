@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Regression: AArch64 -O2 [A-CSP] must accept a cold range (such as `rt_w1d_vec_writable`
+;; slow path in a `ptw-wrap` wrapper) ending in `(b lbl)` to a shared edge-copy stub
+;; `(lbl) (mov-rr ...)` immediately preceding a direct AIR successor block with block params.
+
+;; Store error code and position into `mem` (modeled after `bench/awfy/aln/Json.aln`).
+(def- set-err ((mem !u8-vec) (code i64) (pos i64)) -> !u8-vec
+  (if (fx< code 0)
+    (set-err mem 0 pos)
+    (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 mem 112 0) 120 code) 124 pos)))
+
+;; Classify parse error using `!u8-vec` `ptw-wrap` with shared edge-copy rejoin to `entry`.
+(def- classify-err ((mem !u8-vec) (pos i64) (st i64)) -> !u8-vec
+  (cond
+    ((fx= st 0) (set-err mem 2 pos))
+    ((fx= st 1) (set-err mem 3 pos))
+    (t
+     (let ((fsp (u8-vec-u32-at mem 20)))
+       (cond
+         ((fx= fsp 0) (set-err mem 7 pos))
+         ((fx= (u8-vec-u32-at mem (fx+ (u8-vec-u32-at mem 92) (fxshl (fx- fsp 1) 4))) 1)
+          (set-err mem 5 pos))
+         (t (set-err mem 6 pos)))))))
+
+;; Call `classify-err` with bounded `pos` and constant `st = 2` so PWF outlines `ptw-wrap`.
+(def run-err ((mem !u8-vec) (pos i64) (flag i64)) -> !u8-vec
+  (let ((p (fxand pos 65535)))
+    (cond
+      ((fx= flag 0) (classify-err mem p 2))
+      ((fx= flag 1) (classify-err mem (fx+ p 1) 2))
+      (t (classify-err mem (fx+ p 2) 2)))))
+
+;; Entry point returning 0 on exact match.
+(def main () -> i64
+  (let* (((m0 !u8-vec) (u8-vec-make 256 0))
+         ((m1 !u8-vec) (u8-vec-set-u32 m0 20 1))
+         ((m2 !u8-vec) (u8-vec-set-u32 m1 92 128))
+         ((m3 !u8-vec) (u8-vec-set-u32 m2 128 1))
+         ((m4 !u8-vec) (run-err m3 42 0)))
+    (if (and (fx= (u8-vec-u32-at m4 120) 5) (fx= (u8-vec-u32-at m4 124) 42))
+      0
+      1)))
