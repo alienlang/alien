@@ -1,0 +1,227 @@
+;;; lib/ml_mobile/open_native.aln -- Freestanding Typed Alien-S parsers and Step 4 admission-fit
+;;; validator retired from ext/ml_mobile/ampk_open.c (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.3-7.4).
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir
+;;; --visibility hidden into two code-only (.text) objects with 0 UND, 0 relocations, 0 GC, 0 libc,
+;;; 0 data/rodata/bss, 0 OOB traps, and 0 FP/SIMD instructions across all 7 native targets:
+;;;   - open_native_fits.o (xa-mlm-open-fits-src): portable Step 4 admission fit predicate
+;;;     (`ampk_open_ledger_fits`, ~220 B AArch64 / ~208 B x86-64). Apple -dead_strip shipping builds
+;;;     retain only this archive member (`ampk_test_find_cgroup2_mount_fd` is hidden internal).
+;;;   - open_native_proc.o (xa-mlm-open-proc-src): Linux /proc parsers and mountinfo test hook
+;;;     (`ampk_open_parse_u64`, `ampk_open_parse_meminfo`, `ampk_open_find_cg0`,
+;;;     `ampk_open_build_cg_dir`, `ampk_open_parse_cg2_mount`).
+
+;; Returns the freestanding Typed Alien-S module for portable Step 4 admission arithmetic.
+(def xa-mlm-open-fits-src ()
+  '(
+    ;; Matches ext/ml_mobile/ampk.h ampk_budget_info (88 bytes; total@0, cgroup@24, margin@32).
+    (struct-layout BudgetInfo
+      (total_bytes u64) (r1 u64) (r2 u64) (cgroup_bytes u64) (margin_bytes u64)
+      (r5 u64) (r6 u64) (r7 u64) (r8 u64) (r9 u64) (r10 u64))
+
+    ;; Matches ext/ml_mobile/ampk_open.c open_fit_state (48 bytes).
+    (struct-layout FitState
+      (ceil_b u64) (opt_margin u64) (reserved u64) (reserved_cg u64) (avail u64) (cg_head u64))
+
+    ;; Evaluates Section 7.3 Step 4 admission fit for candidate bi against ledger state st.
+    ;; flags bit 0 = check host available memory, bit 1 = check cgroup v2 headroom.
+    ;; Returns 0=fits, 1=exceeds memory ceiling, 2=insufficient host avail, 3=insufficient cgroup headroom.
+    (def ampk_open_ledger_fits ((bi (slice u8)) (st (slice u8)) (flags i64)) -> i64
+      (if (or (< (len bi) 40) (< (len st) 48)) (return 2))
+      (let* ((tot i64 (field-get BudgetInfo total_bytes bi 0))
+             (ceil i64 (field-get FitState ceil_b st 0)))
+        (if (and (!= ceil 0) (u> tot ceil)) (return 1))
+        (if (= (bit-and flags 1) 0) (return 0))
+        (let* ((res i64 (field-get FitState reserved st 0))
+               (mrg i64 (field-get BudgetInfo margin_bytes bi 0))
+               (avail i64 (field-get FitState avail st 0))
+               (s1 i64 (+ res tot)))
+          (if (or (u< s1 res) (u< avail mrg) (u> s1 (- avail mrg))) (return 2))
+          (if (= (bit-and flags 2) 0) (return 0))
+          (let* ((cgb i64 (field-get BudgetInfo cgroup_bytes bi 0))
+                 (rcg i64 (field-get FitState reserved_cg st 0))
+                 (cgh i64 (field-get FitState cg_head st 0))
+                 (optm i64 (field-get FitState opt_margin st 0))
+                 ;; Exact floor(cgb / 20) over all uint64_t via umulh(cgb, ceil(2^68 / 20)) >> 4.
+                 (q20 i64 (shr (umulh cgb -3689348814741910323) 4))
+                 (m0 i64 (if (u< q20 33554432) 33554432 q20))
+                 (m1 i64 (if (u> optm m0) optm m0))
+                 (sc1 i64 (+ rcg cgb)))
+            (if (or (u< sc1 rcg) (u< cgh m1) (u> sc1 (- cgh m1))) (return 3))
+            (return 0)))))))
+
+;; Returns the freestanding Typed Alien-S leaves for unsigned decimal, /proc/meminfo, and /proc/self/cgroup.
+(def- xa-mlm-open-proc-mem-src ()
+  '(
+    ;; Parses an unsigned base-10 integer starting at src[pos..n) into out[0..8).
+    ;; Skips leading ASCII space/tab and stops at the first non-digit (including NUL).
+    ;; mode=0 writes v; mode!=0 checks v <= UINT64_MAX/1024 BEFORE storing v<<10 so *out is never clobbered.
+    ;; Returns 1 on success, 0 on syntax error or overflow.
+    (def ampk_open_parse_u64 ((src (slice u8)) (pos i64) (mode i64) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len src)))
+        (if (or (< pos 0) (< (len out) 8)) (return 0))
+        (let ((i i64 pos) (v i64 0) (any i64 0))
+          (while (< i n)
+            (let ((c i64 (at src i)))
+              (if (and (!= c 32) (!= c 9)) (break))
+              (set! i (+ i 1))))
+          (while (< i n)
+            (let ((d i64 (- (at src i) 48)))
+              (if (u> d 9) (break))
+              (if (or (u> v 1844674407370955161)
+                      (and (= v 1844674407370955161) (> d 5)))
+                (return 0))
+              (set! v (+ (* v 10) d))
+              (set! any 1)
+              (set! i (+ i 1))))
+          (if (= any 0) (return 0))
+          (if (!= mode 0)
+            (let ()
+              (if (u> v 18014398509481983) (return 0))
+              (set! v (shl v 10))))
+          (put-u64! out 0 v)
+          (return 1))))
+
+    ;; Scans /proc/meminfo buffer src[0..n) for "MemAvailable:" and writes kb*1024 to out[0..8).
+    ;; Short-circuits on first byte mismatch/NUL so no read ever crosses NUL even if n overstates length.
+    ;; Returns 1 on success, 0 otherwise.
+    (def ampk_open_parse_meminfo ((src (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len src)) (p i64 0))
+        (if (> n 1073741824) (return 0))
+        (while (< p n)
+          (let ((c0 i64 (at src p)))
+            (if (= c0 0) (return 0))
+            (if (and (= c0 77) (<= (+ p 13) n))
+              ;; Little-endian packed ASCII for "MemAvail" (8 B) then "able:" (5 B).
+              (let ((q i64 p) (e i64 (+ p 13)) (pat i64 7811882189182559565))
+                (while (and (< q e) (< q n))
+                  (if (= (- q p) 8) (set! pat 250809705057))
+                  (if (!= (at src q) (bit-and pat 255)) (break))
+                  (set! pat (shr pat 8))
+                  (set! q (+ q 1)))
+                (if (= q e) (return (call-leaf ampk_open_parse_u64 src e 1 out)))))
+            (while (< p n)
+              (let ((c i64 (at src p)))
+                (if (= c 0) (return 0))
+                (set! p (+ p 1))
+                (if (= c 10) (break))))))
+        (return 0)))
+
+    ;; Scans /proc/self/cgroup buffer cg[0..n) for a line starting with "0::".
+    ;; Returns byte offset immediately after "0::" on match, or -1 if absent.
+    (def ampk_open_find_cg0 ((cg (slice u8))) -> i64
+      (let ((n i64 (len cg)) (p i64 0))
+        (if (> n 1073741824) (return -1))
+        (while (< p n)
+          (let ((c0 i64 (at cg p)))
+            (if (= c0 0) (return -1))
+            (if (and (= c0 48) (<= (+ p 3) n)
+                     (= (at cg (+ p 1)) 58) (= (at cg (+ p 2)) 58))
+              (return (+ p 3)))
+            (while (< p n)
+              (let ((c i64 (at cg p)))
+                (if (= c 0) (return -1))
+                (set! p (+ p 1))
+                (if (= c 10) (break))))))
+        (return -1)))))
+
+;; Returns the freestanding Typed Alien-S leaves for cgroup v2 directory join and /proc/self/mountinfo.
+(def- xa-mlm-open-proc-cg-src ()
+  '(
+    ;; Resolves relative cgroup v2 path rel[0..n) (starting right after "0::") against mount dir/mr
+    ;; and appends into dir[0..dcap). Bounds dir scan strictly within [0..dcap).
+    ;; Returns joined cur_len >= 0, -1 on mount-root mismatch, or -2 on truncation/unterminated dir.
+    (def ampk_open_build_cg_dir ((rel (slice u8)) (dir (slice u8 mut)) (mr (slice u8))) -> i64
+      (let ((n i64 (len rel)) (dcap i64 (len dir)) (mrn i64 (len mr)))
+        (if (or (<= dcap 0) (> n 1073741824) (> dcap 1073741824) (> mrn 1073741824)) (return -2))
+        (let ((dlen i64 0))
+          (while (< dlen dcap)
+            (if (= (at dir dlen) 0) (break))
+            (set! dlen (+ dlen 1)))
+          (if (>= dlen dcap) (return -2))
+          (let ((mrlen i64 0))
+            (while (< mrlen mrn)
+              (if (= (at mr mrlen) 0) (break))
+              (set! mrlen (+ mrlen 1)))
+            (if (and (> mrlen 1) (<= mrlen mrn))
+              (if (= (at mr (- mrlen 1)) 47) (set! mrlen (- mrlen 1))))
+            (let ((re i64 0))
+              (while (< re n)
+                (let ((c i64 (at rel re)))
+                  (if (or (= c 0) (= c 10) (= c 13)) (break))
+                  (set! re (+ re 1))))
+              (let ((rp i64 0) (rl i64 re))
+                (if (> mrlen 1)
+                  (let ((k i64 0))
+                    (if (or (< re mrlen) (> mrlen mrn) (> mrlen n)) (return -1))
+                    (while (and (< k mrlen) (< k n) (< k mrn))
+                      (if (!= (at rel k) (at mr k)) (return -1))
+                      (set! k (+ k 1)))
+                    (if (and (< mrlen re) (< mrlen n) (!= (at rel mrlen) 47)) (return -1))
+                    (set! rp mrlen)
+                    (set! rl (- re mrlen))))
+                (if (or (< rp 0) (< rl 0) (> (+ rp rl) n) (>= (+ (+ dlen rl) 32) dcap)) (return -2))
+                (let ((rend i64 (+ rp rl)))
+                  (if (and (> rl 0) (> rend 0) (<= rend n))
+                    (if (= (at rel (- rend 1)) 47) (set! rend (- rend 1))))
+                  (let ((s i64 rp) (d i64 dlen))
+                    (while (and (< s rend) (< s n) (< d dcap))
+                      (put! dir d (at rel s))
+                      (set! s (+ s 1))
+                      (set! d (+ d 1)))
+                    (if (< d dcap) (put! dir d 0))
+                    (return d)))))))))
+
+    ;; Parses one /proc/self/mountinfo line[0..n) for a cgroup2 entry, writing field 4 (mount root)
+    ;; to root[0..rcap) and field 5 (mount point, trimming 1 trailing '/') to mnt[0..mcap).
+    ;; Stops at the first " - " separator or NUL, short-circuiting byte-by-byte so no read crosses NUL
+    ;; even when n overstates a NUL-terminated buffer. Returns 1 on match, 0 otherwise.
+    (def ampk_open_parse_cg2_mount ((line (slice u8)) (mnt (slice u8 mut)) (root (slice u8 mut))) -> i64
+      (let ((n i64 (len line)) (mcap i64 (len mnt)) (rcap i64 (len root)))
+        (if (or (<= mcap 0) (<= rcap 0) (< n 0) (> n 4294967295)) (return 0))
+        (let ((sep i64 -1) (i i64 0))
+          (while (<= (+ i 11) n)
+            (let ((c i64 (at line i)))
+              (if (= c 0) (break))
+              (if (and (= c 32) (= (at line (+ i 1)) 45) (= (at line (+ i 2)) 32))
+                (let () (set! sep i) (break)))
+              (set! i (+ i 1))))
+          (if (or (< sep 0) (> (+ sep 11) n)) (return 0))
+          ;; Little-endian packed ASCII for "cgroup2 " (8 B).
+          (let ((q i64 (+ sep 3)) (qe i64 (+ sep 11)) (pat i64 2320040407732479843))
+            (while (and (< q qe) (< q n))
+              (if (!= (at line q) (bit-and pat 255)) (return 0))
+              (set! pat (shr pat 8))
+              (set! q (+ q 1))))
+          (let ((p i64 0) (f i64 0) (f3 i64 0) (e3 i64 0) (f4 i64 0) (e4 i64 0))
+            (while (< f 5)
+              (if (>= p sep) (return 0))
+              (let ((s i64 p))
+                (while (and (< p sep) (< p n) (!= (at line p) 32)) (set! p (+ p 1)))
+                (if (= f 3) (let () (set! f3 s) (set! e3 p)))
+                (if (= f 4) (let () (set! f4 s) (set! e4 p)))
+                (while (and (< p sep) (< p n) (= (at line p) 32)) (set! p (+ p 1)))
+                (set! f (+ f 1))))
+            (let ((rl i64 (- e3 f3)) (ml i64 (- e4 f4)))
+              (if (or (<= rl 0) (>= rl rcap) (< f3 0) (> e3 n)
+                      (<= ml 0) (>= (+ ml 32) mcap) (< f4 0) (> e4 n))
+                (return 0))
+              (let ((s i64 f3) (d i64 0))
+                (while (and (< s e3) (< s n) (< d rcap))
+                  (put! root d (at line s))
+                  (set! s (+ s 1))
+                  (set! d (+ d 1)))
+                (if (< d rcap) (put! root d 0)))
+              (if (and (> ml 1) (> e4 0) (<= e4 n))
+                (if (= (at line (- e4 1)) 47) (set! e4 (- e4 1))))
+              (let ((s i64 f4) (d i64 0))
+                (while (and (< s e4) (< s n) (< d mcap))
+                  (put! mnt d (at line s))
+                  (set! s (+ s 1))
+                  (set! d (+ d 1)))
+                (if (< d mcap) (put! mnt d 0)))
+              (return 1))))))))
+
+;; Returns the combined freestanding Typed Alien-S module for Linux /proc parsers and the mountinfo test hook.
+(def xa-mlm-open-proc-src ()
+  (append (xa-mlm-open-proc-mem-src) (xa-mlm-open-proc-cg-src)))

@@ -204,20 +204,30 @@
     (t (keep-bench-pure (cdr paths)))))
 
 ;; Strictly compile each module as a library object (--caps none for pure modules; --caps fs,fs-ro for
-;; lib/ml_mobile/gguf_pack_io.aln per Section 4.3; --caps ffi for lib/ml_mobile/rt.aln per Section 7.10).
+;; lib/ml_mobile/gguf_pack_io.aln per Section 4.3; --caps ffi for lib/ml_mobile/rt.aln per Section 7.10;
+;; freestanding Typed Alien-S --strict-unpriv --verify-ir for lib/ml_mobile/open_native.aln).
 (def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
   (if (null mods)
     fails
     (let* ((m (car mods))
+           (is-fs (equal m "lib/ml_mobile/open_native.aln"))
            (caps (cond
+                   (is-fs "strict-unpriv")
                    ((equal m "lib/ml_mobile/rt.aln") "ffi")
                    ((or (equal m "lib/ml_mobile/pack_io_common.aln")
                         (equal m "lib/ml_mobile/gguf_pack_io.aln")
                         (equal m "lib/ml_mobile/whisper_pack_io.aln")) "fs,fs-ro")
                    (t "none")))
            (out (cat dir (cat "/" (cat (sh/basename m) ".o"))))
-           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps "--file" m "--lib"
-                                 "--out-obj" out) "")))
+           (r (if is-fs
+                (let ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                             "--src" m "--quoted-def" "xa-mlm-open-fits-src"
+                                             "--visibility" "hidden" "--out" (cat dir "/open_native_fits.o")) "")))
+                  (if (not (fx= (at r1 0) 0)) r1
+                    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                       "--src" m "--quoted-def" "xa-mlm-open-proc-src"
+                                       "--visibility" "hidden" "--out" (cat dir "/open_native_proc.o")) "")))
+                (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps "--file" m "--lib" "--out-obj" out) ""))))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] strict build (" (cat caps (cat ") " m)))) (pure-loop (cdr mods) dir fails))
         (progn (print-err (cat "[FAIL] strict build " (cat m (cat ": " (at r 2))))) (pure-loop (cdr mods) dir (fx+ fails 1)))))))
