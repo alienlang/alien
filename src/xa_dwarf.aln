@@ -2081,8 +2081,10 @@
 ;; of `xa-dwarf-elf-from-capture`; the result is the finished ELF as one byte string.
 (def xa-compile-air-m4b-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs !try)
   (let* ((on-p (xa-on-cli-raw-path))
+         (pgo (xa-cli-pgo-load-checked (eq o2 t) (and (null prof) (null trace-fn)) 'verify-first))
          (hd (xa-air-prep-cmod-head-otel forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil (xa-cli-otel-p)))
          (mod1c0 (xa-cmod-upd (at hd 0) :dbg (xa-dws-ctx (nth 1 dbg))))
-         (mod1c (if (null on-p) mod1c0 (xa-on-cmod-enable mod1c0)))
+         (mod1c1 (if (not (xa-pgo-active-p pgo)) mod1c0 (xa-cmod-set-pgo mod1c0 (xa-pgo-with-funs pgo (xa-cmod-xcmfuns mod1c0)))))
+         (mod1c (if (null on-p) mod1c1 (xa-on-cmod-enable mod1c1)))
          (res (xa-air-m4b-elf-from-prep mod1c (at hd 1) o2 prof)))
     (xa-on-finish-dbg-cap on-p forms (xa-on-cli-origins-path) res dbg nil (xa-on-opt-str o2) "x86-64-linux" "m4b")))

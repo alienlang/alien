@@ -999,7 +999,7 @@
                     (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
                     (mod-data (xa-air-mod-data hmod))
                     (data-map (xa-air-build-data-map-loop mod-data (map)))
-                    (rlmod (xa-air-opt-compile-hmod-cw-on nil hmod nil nil on-p))
+                    (rlmod (xa-air-opt-compile-hmod-cw-on-pgo nil hmod nil nil on-p (xa-cmod-pgo cmod0)))
                     (lmod (xa-on-v rlmod on-p))
                     (lfuncs (xa-air-mod-funcs lmod))
                     (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
@@ -1016,25 +1016,34 @@
       (let ((pass-res (xa-acr-audit-and-rewrite-mod lmod cmod0b (xa-air-rt-collect-bclo-refs lmod cmod0b) preempt-p)))
         (list top-fn fn-lbl-map cmod0b (nth 2 res-pr) (nth 0 pass-res) (nth 1 pass-res) (nth 2 pass-res))))))
 
-;; ACR front half with optional inline opt-notes (`on-p`).
-(def xa-acr-front-on (forms o2-p preempt-p jit-msg on-p) (!jit !io !try)
+;; ACR front half shared by x86-64 and AArch64 pipelines with optional inline opt-notes (`on-p`) and PGO sidecar (`pgo`).
+(def xa-acr-front-pgo-on (forms o2-p preempt-p jit-msg on-p pgo) (!jit !io !try)
   (let* ((shk (not (xa-cli-no-shake-p)))
-         (cmod00 (xa-air-prep-cmod-opts forms "all" shk nil t o2-p nil nil t))
+         (cmod00 (xa-air-prep-cmod-opts-pgo forms "all" shk nil t o2-p nil nil t pgo))
          (cmod0a (if preempt-p (xa-cmod-with-acr-preempt cmod00) cmod00))
          (cmod0 (if on-p (xa-on-cmod-enable cmod0a) cmod0a))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
-         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0)))))
+         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0))
+                     (not (xa-pgo-active-p (xa-cmod-pgo cmod0))))))
     (if (not par-p)
       (xa-acr-fr-seq cmod0 top-fn fn-lbl-map0 nil preempt-p jit-msg)
       (let ((r (xa-try (lambda () (xa-acr-fr-fast cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)))))
         (if (eq (at r 0) 'ok) (at r 1) (xa-acr-fr-seq cmod0 top-fn fn-lbl-map0 t preempt-p jit-msg))))))
 
-;; ACR front half shared by the x86-64 and AArch64 pipelines (wrapper over `xa-acr-front-on`).
+;; ACR front half with optional inline opt-notes (`on-p`).
+(def xa-acr-front-on (forms o2-p preempt-p jit-msg on-p) (!jit !io !try)
+  (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg on-p nil))
+
+;; ACR front half with optional PGO sidecar (`pgo`) and opt-notes disabled.
+(def xa-acr-front-pgo (forms o2-p preempt-p jit-msg pgo) (!jit !io !try)
+  (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg nil pgo))
+
+;; Stock ACR front half rejecting `--pgo-profile` and delegating to `xa-acr-front-pgo-on` with `pgo = nil`.
 (def xa-acr-front (forms o2-p preempt-p jit-msg) (!jit !io !try)
-  (xa-acr-front-on forms o2-p preempt-p jit-msg nil))
+  (progn (xa-cli-pgo-reject-if-present) (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg nil nil)))
 
 ;;; ============================================================================
 ;;; 5. Post-RA x86-64 Machine CFG Preemption Verifier

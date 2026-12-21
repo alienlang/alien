@@ -2264,19 +2264,20 @@
   (and (fx> (vec-len bind) 13) (not (null (at bind 13))) (has (at bind 13) (cons bid idx))))
 
 ;; Defer non-entry `cold` blocks after hot blocks to improve I-cache locality and keep branches short.
-(def xa-be-a64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
-  (if (null ord)
-    (xa-append-fast (reverse hot-acc) (reverse cold-acc))
-    (let* ((bid (car ord))
-           (blk (xa-air-v-blk-at blks bid))
+(def xa-be-a64-partition-cold-pair (ord blks bjoin-m hot-acc cold-acc)
+  (if (null ord) (cons (reverse hot-acc) (reverse cold-acc))
+    (let* ((bid (car ord)) (blk (xa-air-v-blk-at blks bid))
            (top (xa-air-inst-op (xa-air-blk-term blk)))
            (cold-p (and (not (fx= bid 0))
                         (or (and (pairp (xa-air-blk-attrs blk)) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
                             (eq top 'trap) (equal top "trap") (eq top 'unreachable) (equal top "unreachable")
                             (and (not (null bjoin-m)) (has bjoin-m (xa-air-blk-name blk)))))))
-      (if cold-p
-        (xa-be-a64-partition-cold-order-ex (cdr ord) blks bjoin-m hot-acc (cons bid cold-acc))
-        (xa-be-a64-partition-cold-order-ex (cdr ord) blks bjoin-m (cons bid hot-acc) cold-acc)))))
+      (if cold-p (xa-be-a64-partition-cold-pair (cdr ord) blks bjoin-m hot-acc (cons bid cold-acc))
+        (xa-be-a64-partition-cold-pair (cdr ord) blks bjoin-m (cons bid hot-acc) cold-acc)))))
+;; Return hot-first block order with deferred cold blocks appended via `xa-be-a64-partition-cold-pair`.
+(def xa-be-a64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
+  (let ((pr (xa-be-a64-partition-cold-pair ord blks bjoin-m hot-acc cold-acc)))
+    (xa-append-fast (car pr) (cdr pr))))
 
 ;;; ============================================================================
 ;;; 7. Post-Emission Sanity Checker (xa-be-a64-check-ir-opts)

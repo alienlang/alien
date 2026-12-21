@@ -347,72 +347,57 @@
                (r3 (xa-be-wasm-emit-insts im 0 (xa-air-v-ninsts im) mid (put fx "cur-bi" mid) (cdr r2) (xa-obj-wasm-if 64 (car r2))))
                (r4 (xa-be-wasm-scfg-emit-mid-term (xa-air-blk-term bm) mid join (put fx "cur-bi" mid) (cdr r3) (car r3))))
           (cons (xa-obj-wasm-end (car r4)) (cdr r4)))))))
-
 ;; Find largest loop header `h < t` with `t <= lend[h]`, or `-1` if `t` belongs to root scope.
 (def- xa-be-wasm-scfg-owner (t0 hs lend best)
   (if (null hs) best
     (let* ((h (car hs)) (e (get lend h)))
       (xa-be-wasm-scfg-owner t0 (cdr hs) lend (if (and (fx< h t0) (fx<= t0 e) (fx> h best)) h best)))))
-
 ;; Insert integer `x` into descending-sorted list `xs`.
 (def- xa-be-wasm-scfg-ins-desc (x xs acc)
   (cond ((null xs) (xa-obj-wasm-bs acc (list x)))
         ((fx> x (car xs)) (xa-obj-wasm-bs acc (cons x xs)))
         (t (xa-be-wasm-scfg-ins-desc x (cdr xs) (cons (car xs) acc)))))
-
 ;; Group forward target blocks `ts` into `scope-targets[owner]`, sorted descending (largest opened outermost).
 (def- xa-be-wasm-scfg-scope-tgts (ts hs lend m)
   (if (null ts) m
     (let* ((t0 (car ts)) (ow (xa-be-wasm-scfg-owner t0 hs lend -1)) (cur (let ((c (get m ow))) (if (null c) nil c))))
       (xa-be-wasm-scfg-scope-tgts (cdr ts) hs lend (put m ow (xa-be-wasm-scfg-ins-desc t0 cur nil))))))
-
 ;; Mark all non-cold blocks inside any loop `[h, lend[h]]` into `m`.
 (def- xa-be-wasm-scfg-in-loop-range (i e blks1 m)
   (if (fx> i e) m
     (xa-be-wasm-scfg-in-loop-range (fx+ i 1) e blks1
       (if (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks1 i)) "cold") m (put m i t)))))
-
 ;; Build set of non-cold loop blocks across all loop headers `hs`.
 (def- xa-be-wasm-scfg-in-loops (hs lend blks1 m)
   (if (null hs) m (xa-be-wasm-scfg-in-loops (cdr hs) lend blks1 (xa-be-wasm-scfg-in-loop-range (car hs) (get lend (car hs)) blks1 m))))
-
-;; Plan reducible structured CFG for `blks`: returns `(list blks1 lend need-lbl scope-tgts in-loop-blks)` or `nil`.
-(def xa-be-wasm-scfg-plan (blks nb has-hnd)
-  (if (or has-hnd (fx<= nb 0))
-    nil
-    (let* ((bidx0 (xa-be-wasm-bidx-loop blks 0 nb (map)))
-           (succs0 (xa-be-wasm-scfg-succs blks 0 nb bidx0 (map)))
-           (dr (xa-be-wasm-scfg-dfs (list (cons 'enter 0)) succs0 (map) (map) nil nil))
-           (rpo (nth 0 dr))
-           (nr (xa-list-len rpo))
-           (rpos (xa-be-leaf-iv-rpo-pos rpo 0 (map)))
-           (rg (xa-be-wasm-scfg-rgraph rpo 0 rpos succs0 (map) (map)))
-           (idom (xa-be-wasm-scfg-idom-fix nr (cdr rg) (put (map) 0 0))))
-      (if (not (xa-be-wasm-scfg-red-p (nth 2 dr) rpos idom))
-        nil
+;; Plan reducible structured CFG with optional PGO banded persistent skew min-heap Kahn ordering (retrying stock on cert fail).
+(def xa-be-wasm-scfg-plan-pgo (blks nb has-hnd cand-pgo)
+  (if (or has-hnd (fx<= nb 0)) nil
+    (let* ((bidx0 (xa-be-wasm-bidx-loop blks 0 nb (map))) (succs0 (xa-be-wasm-scfg-succs blks 0 nb bidx0 (map)))
+           (dr (xa-be-wasm-scfg-dfs (list (cons 'enter 0)) succs0 (map) (map) nil nil)) (rpo (nth 0 dr)) (nr (xa-list-len rpo))
+           (rpo-vec (xa-air-list-to-vec rpo)) (rpos (xa-be-leaf-iv-rpo-pos rpo 0 (map)))
+           (rg (xa-be-wasm-scfg-rgraph rpo 0 rpos succs0 (map) (map))) (idom (xa-be-wasm-scfg-idom-fix nr (cdr rg) (put (map) 0 0))))
+      (if (not (xa-be-wasm-scfg-red-p (nth 2 dr) rpos idom)) nil
         (let* ((sp (xa-be-wasm-scfg-split-edges 0 nr (car rg) idom (map) (map) nil))
-               (loops (xa-be-wasm-scfg-build-loops (nth 2 sp) (cdr rg) (map)))
-               (hs (map-keys loops))
-               (parents (xa-be-wasm-scfg-parents 0 nr hs loops (map)))
-               (cold (xa-be-wasm-scfg-cold-map rpo 0 blks (map)))
-               (kr (xa-be-wasm-scfg-kahn (list -1) (put (map) -1 (list 0)) (nth 1 sp) (nth 0 sp)
-                     loops parents cold 0 nil (map) (map)))
+               (loops (xa-be-wasm-scfg-build-loops (nth 2 sp) (cdr rg) (map))) (hs (map-keys loops))
+               (parents (xa-be-wasm-scfg-parents 0 nr hs loops (map))) (cold (xa-be-wasm-scfg-cold-map rpo 0 blks (map)))
+               (kr (if (null cand-pgo)
+                     (xa-be-wasm-scfg-kahn (list -1) (put (map) -1 (list 0)) (nth 1 sp) (nth 0 sp) loops parents cold 0 nil (map) (map))
+                     (xa-pgo-wasm-scfg-kahn (list -1) (put (map) -1 (vec (vec 0 1 0 0 0) nil nil)) (nth 1 sp) (nth 0 sp) loops parents cold 0 nil (map) (map) cand-pgo rpo-vec)))
                (ord (nth 0 kr)))
           (if (not (and (fx= (xa-list-len ord) nr) (pairp ord) (fx= (car ord) 0)))
-            nil
-            (let* ((blks1 (xa-be-wasm-scfg-reorder-blks ord (xa-air-list-to-vec rpo) blks nil))
-                   (lend (xa-be-wasm-scfg-remap-loops hs (nth 1 kr) (nth 2 kr) (map)))
-                   (bidx1 (xa-be-wasm-bidx-loop blks1 0 nr (map)))
-                   (succs1 (xa-be-wasm-scfg-succs blks1 0 nr bidx1 (map)))
-                   (lhs (map-keys lend)))
-              (if (and (xa-be-wasm-scfg-cert-edges 0 nr succs1 lend)
-                       (xa-be-wasm-scfg-cert-loops lhs lhs lend))
-                (let* ((ilp (xa-be-wasm-scfg-inlif-plan blks1 bidx1 succs1 lend nr))
-                       (nlbl (xa-be-wasm-scfg-need-lbls blks1 succs1 (car ilp) 0 nr (map)))
-                       (stgts (xa-be-wasm-scfg-scope-tgts (map-keys nlbl) lhs lend (map)))
-                       (ilb (xa-be-wasm-scfg-in-loops lhs lend blks1 (map))))
-                  (list blks1 lend nlbl stgts ilb (car ilp) (cdr ilp)))
-                nil))))))))
+            (if (null cand-pgo) nil (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))
+            (let* ((blks1 (xa-be-wasm-scfg-reorder-blks ord rpo-vec blks nil)) (lend (xa-be-wasm-scfg-remap-loops hs (nth 1 kr) (nth 2 kr) (map)))
+                   (bidx1 (xa-be-wasm-bidx-loop blks1 0 nr (map))) (succs1 (xa-be-wasm-scfg-succs blks1 0 nr bidx1 (map))) (lhs (map-keys lend)))
+              (cond
+                ((and (xa-be-wasm-scfg-cert-edges 0 nr succs1 lend) (xa-be-wasm-scfg-cert-loops lhs lhs lend))
+                 (let* ((ilp (xa-be-wasm-scfg-inlif-plan blks1 bidx1 succs1 lend nr)) (nlbl (xa-be-wasm-scfg-need-lbls blks1 succs1 (car ilp) 0 nr (map)))
+                        (stgts (xa-be-wasm-scfg-scope-tgts (map-keys nlbl) lhs lend (map))) (ilb (xa-be-wasm-scfg-in-loops lhs lend blks1 (map))))
+                   (list blks1 lend nlbl stgts ilb (car ilp) (cdr ilp))))
+                ((null cand-pgo) nil)
+                (t (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))))))))))
+;; Stock entry point delegating to `xa-be-wasm-scfg-plan-pgo` with `cand-pgo = nil`.
+(def xa-be-wasm-scfg-plan (blks nb has-hnd) (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))
 
 ;; Look up Wasm branch depth of `(cons kind target)` on label stack `lstack`, adding nesting offset `d`.
 (def xa-be-wasm-scfg-depth (kind target d lstack)
@@ -1466,11 +1451,19 @@
 
 ;; Emit extended Mode-2 non-trapping boolean guard (`i32` 1 = safe fast loop, 0 = slow fallback) for `gh2`.
 (def- xa-be-wasm-gh2-emit-guard (hlst meta fx mc acc)
-  (let* ((up-p (eq (nth 0 meta) 'up)) (shl3-p (nth 1 meta)) (aux-hlst (nth 3 meta))
-         (iv-op (list 'var (nth 4 meta))) (lim-op (nth 5 meta)) (step (nth 6 meta)) (incl-p (nth 7 meta))
+  (let* ((up-p (eq (nth 0 meta) 'up))
+         (shl3-p (nth 1 meta))
+         (aux-hlst (nth 3 meta))
+         (iv-op (list 'var (nth 4 meta)))
+         (lim-op (nth 5 meta))
+         (step (nth 6 meta))
+         (incl-p (nth 7 meta))
          (is-imm (eq (xa-air-v-op-tag lim-op) 'imm-i))
-         (smag (if (numberp step) (if (< step 0) (- 0 step) step) 0)) (pow2-p (xa-be-wasm-lh-step-ok-p smag))
-         (ta (get fx "ta")) (tb (get fx "tb")) (tc (get fx "tc"))
+         (smag (if (numberp step) (if (< step 0) (- 0 step) step) 0))
+         (pow2-p (xa-be-wasm-lh-step-ok-p smag))
+         (ta (get fx "ta"))
+         (tb (get fx "tb"))
+         (tc (get fx "tc"))
          (r0 (xa-be-wasm-op iv-op 126 nil fx mc acc))
          (r1 (xa-be-wasm-op lim-op 126 nil fx (cdr r0) (if shl3-p (xa-obj-wasm-op 134 (xa-obj-wasm-i64-const 3 (car r0))) (car r0))))
          (a1 (xa-obj-wasm-op (xa-be-wasm-cmp-op up-p incl-p) (car r1)))
