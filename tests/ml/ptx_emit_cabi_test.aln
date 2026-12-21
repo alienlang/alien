@@ -503,6 +503,57 @@
                  (fx= bad-rhs -2)
                  (fx= bad-st -2)))))
 
+;; Verifies O(L) .reg bank/scalar overlap, digit banks, malformed .reg, and 32-bit imms.
+(def- test-o2-reg-and-imm-soundness () -> bool !io
+  (let* ((hdr ".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n")
+         (ok-dig-bank (cat hdr "    .reg .s32 %r1<4>;\n"
+                           "    dp4a.s32.s32 %r10, %r11, %r12, %r13;\n    ret;\n}\n"))
+         (bad-bs-ovl (cat hdr "    .reg .s32 %r1<4>;\n    .reg .f32 %r10;\n    ret;\n}\n"))
+         (bad-sb-ovl (cat hdr "    .reg .f32 %r10;\n    .reg .s32 %r1<4>;\n    ret;\n}\n"))
+         (bad-sb-idx (cat hdr "    .reg .f32 %r12;\n    .reg .s32 %r1<4>;\n    ret;\n}\n"))
+         (bad-bb-fwd (cat hdr "    .reg .s32 %r<20>;\n    .reg .f32 %r1<4>;\n    ret;\n}\n"))
+         (bad-bb-rev (cat hdr "    .reg .f32 %r1<4>;\n    .reg .s32 %r<20>;\n    ret;\n}\n"))
+         (ok-bb-disj (cat hdr "    .reg .s32 %r<10>;\n    .reg .f32 %r1<4>;\n    ret;\n}\n"))
+         (ok-bb-drev (cat hdr "    .reg .f32 %r1<4>;\n    .reg .s32 %r<10>;\n    ret;\n}\n"))
+         (bad-lz-use (cat hdr "    .reg .s32 %r<4>;\n"
+                          "    dp4a.s32.s32 %r01, %r1, %r2, %r3;\n    ret;\n}\n"))
+         (ok-lz-fwd (cat hdr "    .reg .s32 %r<4>;\n    .reg .f32 %r01;\n    ret;\n}\n"))
+         (ok-lz-rev (cat hdr "    .reg .f32 %r01;\n    .reg .s32 %r<4>;\n    ret;\n}\n"))
+         (ok-lz-bnk (cat hdr "    .reg .s32 %r<100>;\n    .reg .f32 %r0<4>;\n    ret;\n}\n"))
+         (bad-reg-ns (cat hdr "    .reg .s32 %r0\n    ret;\n}\n"))
+         (bad-reg-nd (cat hdr "    .reg s32 %r0;\n    ret;\n}\n"))
+         (bad-reg-ty (cat hdr "    .reg .bogus %r0;\n    ret;\n}\n"))
+         (bad-imm-hi (cat hdr "    bar.warp.sync 0x100000000;\n    ret;\n}\n"))
+         (bad-imm-bg (cat hdr "    bar.warp.sync 999999999999999999999999999999;\n"
+                          "    ret;\n}\n"))
+         (bad-imm-lo (cat hdr "    .reg .s32 %r<4>;\n"
+                          "    dp4a.s32.s32 %r0, %r1, %r2, -0x80000001;\n    ret;\n}\n"))
+         (ok-imm-min (cat hdr "    .reg .s32 %r<4>;\n"
+                          "    dp4a.s32.s32 %r0, %r1, %r2, -0x80000000;\n    ret;\n}\n")))
+    (check! "O2 handles digit-suffix .reg banks and rejects all bank/scalar overlaps"
+            (and (eq (car (o2/verify-lowered-ptx-isa ok-dig-bank)) 'ok)
+                 (equal (cg/verify-cabi-ptx ok-dig-bank) '(ok . 1))
+                 (eq (car (o2/verify-lowered-ptx-isa bad-bs-ovl)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-sb-ovl)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-sb-idx)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-bb-fwd)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-bb-rev)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-bb-disj)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-bb-drev)) 'ok)))
+    (check! "O2 enforces canonical decimal bank indices (no leading-zero aliasing)"
+            (and (eq (car (o2/verify-lowered-ptx-isa bad-lz-use)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-lz-fwd)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-lz-rev)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-lz-bnk)) 'ok)))
+    (check! "O2 rejects malformed .reg lines and out-of-range 32-bit immediates"
+            (and (eq (car (o2/verify-lowered-ptx-isa bad-reg-ns)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-nd)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-ty)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-hi)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-bg)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-lo)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-imm-min)) 'ok)))))
+
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
 (def xa-cli-main () -> i64 !io
   (test-shadowing)
@@ -512,6 +563,7 @@
   (test-w3b-ops)
   (test-w3b-neg-and-ieee)
   (test-w3b-r3-guards)
+  (test-o2-reg-and-imm-soundness)
   (test-logf-ieee-regression)
   (test-gelu-overflow-safety)
   (test-negative-validation)
