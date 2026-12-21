@@ -799,9 +799,70 @@
 ;; Section 6: tools/bootstrap/stage0_vm.c --bootstrap-entry / ALIEN_BOOTSTRAP_ENTRY
 ;; ============================================================================
 
+;; True when running on a Linux x86-64 host able to execute Stage-1/2 x86-64 ELF binaries directly.
+(def- linux-x86-64-host-p () -> bool !exec
+  (let ((rs (run (list "uname" "-s")))
+        (rm (run (list "uname" "-m"))))
+    (and (fx= (at rs 0) 0) (fx= (at rm 0) 0)
+         (equal (s/rstrip-nl (at rs 1)) "Linux")
+         (equal (s/rstrip-nl (at rm 1)) "x86_64"))))
+
+;; Verify `stage0_vm --bootstrap` passes `-- --compiler-host` through Stage-0 (`sys-argv`), Stage-1 (`argv2`),
+;; and Stage-2 (`argv3`) to match `Makefile` `compiler-stages` byte-for-byte on Linux x86-64 hosts, while
+;; unconditionally checking runner-mode `sys-argv` isolation and `--gc-stress` multi-arg `cli-args` rooting.
+(def- check-stage0-compiler-host-parity (ctx vm dummy fail) (!io !fs !fs-ro !exec)
+  (let* ((riso (run (list vm dummy "(sys-argv)")))
+         (f0 (chk (and (not (fx= (at riso 0) 0)) (s/contains (at riso 2) "Unbound symbol: sys-argv"))
+                  "stage0_vm runner mode keeps sys-argv unbound outside --bootstrap" (both riso) fail))
+         (rgc (run (list vm "--gc-stress" dummy "(cli-args)" "--" "alpha" "beta" "gamma")))
+         (f0b (chk (and (fx= (at rgc 0) 0) (equal (s/rstrip-nl (at rgc 1)) "(\"alpha\" \"beta\" \"gamma\")"))
+                   "stage0_vm --gc-stress preserves multi-arg cli-args list rooting" (both rgc) f0)))
+    (if (not (linux-x86-64-host-p))
+      (skip "stage0_vm --bootstrap -- --compiler-host ELF parity" "Linux x86-64 host" f0b)
+      (let* ((dsrc (wpath ctx "s0_dmn.aln"))
+             (wsrc (wpath ctx "s0_wrap.aln"))
+             (nhost (wpath ctx "s0_nat_host.elf"))
+             (nno (wpath ctx "s0_nat_nohost.elf"))
+             (sout (wpath ctx "s0_bs_out.elf"))
+             (_wd (write-file dsrc
+                    (cat "(def xa-daemon-prefix () \"u\")\n"
+                         "(def xa-daemon-compile (x) x)\n"
+                         "(def xa-jit-compile (x) x)\n"
+                         "(def xa-bs-daemon-test (forms) (!io !fs-ro)\n"
+                         "  (let* ((av (sys-argv)) (tail (cdr av)))\n"
+                         "    (if (not (and (fx>= (len tail) 8)\n"
+                         "                  (equal (nth 0 tail) \"--call\")\n"
+                         "                  (equal (nth 1 tail) \"xa-bs-daemon-test\")\n"
+                         "                  (equal (nth 2 tail) \"--aln-file-arg\")\n"
+                         "                  (equal (nth 4 tail) \"--out-elf\")\n"
+                         "                  (equal (nth 6 tail) \"--\")\n"
+                         "                  (equal (nth 7 tail) \"--compiler-host\")))\n"
+                         "      (error (cat \"BAD_NATIVE_ARGV: \" (format-sexp tail)))\n"
+                         "      (let ((raw (read-file (car av))))\n"
+                         "        (cons (len raw) (list raw))))))\n")))
+             (rno (run (list (ctx-comp ctx) "--call" "xa-compile-air-m4b-elf-packed"
+                             "--aln-file-arg" dsrc "--out-elf" nno)))
+             (rhost (run (list (ctx-comp ctx) "--call" "xa-compile-air-m4b-elf-packed"
+                               "--aln-file-arg" dsrc "--out-elf" nhost "--" "--compiler-host")))
+             (f1 (chk (and (fx= (at rno 0) 0) (fx= (at rhost 0) 0)
+                           (not (equal (read-file nhost) (read-file nno))))
+                      "daemon fixture differs under -- --compiler-host (positive control)"
+                      (cat (both rno) (both rhost)) f0b))
+             (_ww (write-file wsrc
+                    (cat (read-file (sh/path-join (ctx-repo ctx) "src/xa_compiler_all.aln"))
+                         "\n(def xa-bs-daemon-test (forms)\n"
+                         "  (if (not (equal (sys-argv) (list \"stage0_vm\" \"--\" \"--compiler-host\")))\n"
+                         "    (error (cat \"BAD_S0_ARGV: \" (format-sexp (sys-argv))))\n"
+                         "    (xa-compile-air-m4b-elf-packed (xa-obj-read-forms-loop (list "
+                         (format-sexp dsrc) ") nil))))\n")))
+             (rbs (run (list vm "--bootstrap-entry" "xa-bs-daemon-test" "--bootstrap" wsrc sout))))
+        (chk (and (fx= (at rbs 0) 0) (equal (read-file sout) (read-file nhost)))
+             "stage0_vm --bootstrap passes -- --compiler-host across Stage-0/1/2 and matches Makefile ELF byte-for-byte"
+             (both rbs) f1)))))
+
 ;; Run section 6 when a C compiler is available: warning-free C11 build, --self-test, entry-flag handling, and the
 ;; compiler's sandboxed defmacro expander running inside the VM (the path every cold bootstrap takes).
-(def- section-stage0 (ctx fail) (!io !fs !exec)
+(def- section-stage0 (ctx fail) (!io !fs !fs-ro !exec)
   (if (null (ctx-cc ctx))
     (skip "tools/bootstrap/stage0_vm.c --bootstrap-entry checks" "cc" fail)
     (let* ((vm (wpath ctx "stage0_vm"))
@@ -826,10 +887,11 @@
                (rout (run (list vm "--bootstrap-entry" "foo" dummy "(dummy)")))
                (f6 (chk (fx= (at rout 0) 2) "stage0_vm rejects --bootstrap-entry outside --bootstrap" (both rout) f5))
                (rmac (run (list vm (sh/path-join (ctx-repo ctx) "src/xa_compiler_all.aln")
-                                "(xa-expand-user-macros '((defmacro m (x) (list '+ x 1)) (def main () (m 2))))"))))
-          ;; the cold bootstrap expands the compiler's own defmacros through this sandbox path in the Stage-0 VM
-          (chk (and (fx= (at rmac 0) 0) (s/contains (at rmac 1) "((def main nil (+ 2 1)))"))
-               "stage0_vm runs the compiler's sandboxed defmacro expander (Stage-0 caps string)" (both rmac) f6))))))
+                                "(xa-expand-user-macros '((defmacro m (x) (list '+ x 1)) (def main () (m 2))))")))
+               ;; the cold bootstrap expands the compiler's own defmacros through this sandbox path in the Stage-0 VM
+               (f7 (chk (and (fx= (at rmac 0) 0) (s/contains (at rmac 1) "((def main nil (+ 2 1)))"))
+                        "stage0_vm runs the compiler's sandboxed defmacro expander (Stage-0 caps string)" (both rmac) f6)))
+          (check-stage0-compiler-host-parity ctx vm dummy f7))))))
 
 ;; ============================================================================
 ;; Section 7: warm AF_UNIX compile daemon with `--fast`
