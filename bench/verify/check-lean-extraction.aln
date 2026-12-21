@@ -483,12 +483,25 @@
     (rv-entry "os-net-browser-tab" "OsNetBrowserTabExtracted" "bench/verify/os/OsNetBrowserTabExtracted.lean"
       (list "lib/browser/net_tab_access.aln") (list "bench/verify/os/OsNetBrowserTabSafety.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-net-hardening" "OsNetHardeningExtracted" "bench/verify/os_net_extract/OsNetHardeningExtracted.lean"
+      (list "lib/os_net_quic_reasm.aln" "lib/os_net_h2.aln" "lib/os_net_tcp_srv.aln"
+            "lib/os_net_tcp_srv_access.aln")
+      (list "bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl" "OsNetWlExtracted" "bench/verify/os/OsNetWlExtracted.lean"
       (list "lib/os_net_wl_access.aln")
       (list "bench/verify/os/OsNetWlSafety.lean" "bench/verify/os/AlienOsWlCert.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-net-wl-sm" "OsNetWlSmExtracted" "bench/verify/os_net_extract/OsNetWlSmExtracted.lean"
+      (list "lib/os_net_wl_abi.aln" "lib/os_net_wpan.aln")
+      (list "bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-v4" "OsNetWlV4Extracted" "bench/verify/os/OsNetWlV4Extracted.lean"
       (list "lib/os_net_wl_v4_access.aln") (list "bench/verify/os/OsNetWlV4Safety.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-net-wl-v4-sm" "OsNetWlV4SmExtracted" "bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean"
+      (list "lib/os_net_wl_abi_v4.aln" "lib/os_net_ble_v4.aln" "lib/os_net_wl_failover.aln")
+      (list "bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-net-wl-v4-comp" "OsNetWlV4CompExtracted" "bench/verify/os/OsNetWlV4CompExtracted.lean"
       (list "lib/os_whole_wl_v4_access.aln") (list "bench/verify/os/OsNetWlV4CompSafety.lean")

@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract weak-memory SMP concurrency operational semantics (ARMv8 release/acquire and x86-64 TSO) with zero concrete implementation constants.
 /-
 ConcurrentSmpProofs.lean -- weak-memory SMP proofs for the AlienOS microkernel (Init-only Lean 4.36.0, `0 sorry`,
 no `native_decide` / `bv_decide`, no custom axioms; `#print axioms` audited by

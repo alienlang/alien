@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsWholeSystemSafetyV2: universal Lean 4.36.0 theorems W5-V2 bridges and W7..W9 of the Whole-OS Composed
   Proven Access V2 layer (AOSW2), proved directly over the mechanically extracted 7-subsystem composition

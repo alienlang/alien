@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetTlsNativeSafety: universal Lean 4 safety theorems TL1..TL8 for the zero-import
   AlienNet v3 scalar native TLS 1.3 decision kernel

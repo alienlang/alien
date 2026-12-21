@@ -1049,7 +1049,7 @@
 ;; string literal or other decoy) can stand in for a weakened witness or statement obligation, and weakening a
 ;; theorem in both OsDevAccessSafety.lean and OsDevAccessObligations.lean together still fails. Regenerating the
 ;; file updates this pin.
-(def- obl-file-pin () -> str "248aa48739fc18134ba92164e142c6b891831fa2c7c0a25c992a6a83bfaf33b3")
+(def- obl-file-pin () -> str "72f4518ac5d532ee4448710921be1a938a112afaef71f03c1a129112dc181975")
 
 ;; The fenced Appendix D source of the design document, or "" when absent.
 (def- appendix-d-source ((doc str)) -> str

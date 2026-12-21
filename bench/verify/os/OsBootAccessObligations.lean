@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsBootAccessObligations: independent elaborated statement-type obligations for the AlienOS boot, package
   and keystore safety theorems B0..B22 of OsBootAccessSafety, all 161 Appendix D witnesses and the 10

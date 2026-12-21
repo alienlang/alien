@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract zero-copy ownership page-transfer theorems (T4) proved over pinned AlienOSModel (zero concrete constants of its own; refined by extracted UnifiedRefinementProofs.lean).
 /-
   MovePageProofs.lean -- Machine-Checked Proofs for T4: Zero-Copy Ownership Exclusivity
   (`!T` Page Transfer & MOVED Tombstones) (Init-only Lean 4)

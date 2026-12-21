@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract physical-frame bitmap allocator theorems (T5) proved over pinned AlienOSModel (zero concrete constants of its own; refined by extracted S1RefinementProofs.lean).
 /-
   FrameProofs.lean -- Machine-Checked Proofs for T5: Physical Frame Bitmap Allocator (Init-only Lean 4)
 

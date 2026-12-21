@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsVaultObligations: obligation theorem exports (Obl_V1..Obl_V14 + Obl_LockDag) plus
   60 executable accept/reject witnesses proved `by decide` directly over OsVaultExtracted

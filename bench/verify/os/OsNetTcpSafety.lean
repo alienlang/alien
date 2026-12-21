@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetTcpSafety: universal Lean 4 safety theorems NT1..NT8 (including NT4-Active, NT4-Tombstone,
   and NT4-Total) for the zero-import AlienNet v2 native client TCP scalar decision kernel

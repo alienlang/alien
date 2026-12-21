@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiMediaSmSafety: universal Lean 4.36.0 safety and multi-step inductive trace theorems for the
   AlienOS Desktop Shell Section 8.1-8.5 Media Session, Indicator-Before-Capture,
