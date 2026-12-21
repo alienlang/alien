@@ -752,11 +752,7 @@ static bool rt_fx_ensure_buffers(RtState *st, int W, char *errcode, char *errbuf
             p = malloc(hb);
             g_fx.hbuf_pinned = false;
         }
-        if (!p) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "schedule exchange header staging allocation failed");
-            return false;
-        }
+        if (!p) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "schedule exchange header staging allocation failed");
         g_fx.hbuf = (uint8_t *)p;
     }
     int blocks = (W + 1 > RT_FX_MIN_BLOCKS) ? W + 1 : RT_FX_MIN_BLOCKS;
@@ -772,11 +768,7 @@ static bool rt_fx_ensure_buffers(RtState *st, int W, char *errcode, char *errbuf
         g_fx.dbuf_bytes = 0;
     }
     CUdeviceptr d = 0;
-    if (st->cu.cuMemAlloc_v2(&d, need) != CUDA_SUCCESS || !d) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "schedule exchange device blocks (%zu B) allocation failed", need);
-        return false;
-    }
+    if (st->cu.cuMemAlloc_v2(&d, need) != CUDA_SUCCESS || !d) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "schedule exchange device blocks (%zu B) allocation failed", need);
     g_fx.dbuf = d;
     g_fx.dbuf_bytes = need;
     return true;
@@ -1140,9 +1132,7 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
     if (!ok) {
         rt_nccl_abort_comm(pg);
         if (!st->poisoned && rt_cuda_sync(st) != CUDA_SUCCESS) st->poisoned = true;
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
-        snprintf(errbuf, errsz, "schedule exchange post-op launch failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA", "schedule exchange post-op launch failed");
     }
     if (!rt_nccl_wait(st, pg, "NCCL schedule exchange", errcode, errbuf, errsz)) return false;
     if (inl) g_fx.n_inline++;
@@ -1167,21 +1157,13 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
     for (int j = 0; j < W; ++j) {
         if (all[j].trust_n != pg->fx_trust_n || all[j].trust_hash != pg->fx_trust_hash) {
             rt_dist_abort_group_consistent(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "trusted fast-path schedule diverged: rank %d ran %u trusted collectives (hash %016" PRIx64
-                     ") vs %u (%016" PRIx64 ") here since the last verified exchange", j, all[j].trust_n,
-                     all[j].trust_hash, pg->fx_trust_n, pg->fx_trust_hash);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "trusted fast-path schedule diverged: rank %d ran %u trusted collectives (hash %016" PRIx64 ") vs %u (%016" PRIx64 ") here since the last verified exchange", j, all[j].trust_n, all[j].trust_hash, pg->fx_trust_n, pg->fx_trust_hash);
         }
     }
     for (int j = 0; j < W; ++j) {
         if (all[j].audit_n != pg->fx_audit_n || all[j].audit_hash != pg->fx_audit_hash) {
             rt_dist_abort_group_consistent(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "async collective schedule diverged: rank %d enqueued %u async collectives (hash %016"
-                     PRIx64 ") vs %u (%016" PRIx64 ") here since the last verified exchange on group %d", j,
-                     all[j].audit_n, all[j].audit_hash, pg->fx_audit_n, pg->fx_audit_hash, pg->pg_id);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "async collective schedule diverged: rank %d enqueued %u async collectives (hash %016" PRIx64 ") vs %u (%016" PRIx64 ") here since the last verified exchange on group %d", j, all[j].audit_n, all[j].audit_hash, pg->fx_audit_n, pg->fx_audit_hash, pg->pg_id);
         }
     }
     /* Negotiated limits (identical on every rank: same records). */
@@ -1242,12 +1224,7 @@ static bool rt_fx_exchange(RtState *st, RtDistGroup *pg, const DistPreflight *lo
             p->meta2 != local->meta2 || p->meta3 != local->meta3 || p->meta1 < 0 ||
             (check_meta1 && p->meta1 != local->meta1) || (!per_rank_counts && all[j].flags != hs->flags)) {
             rt_dist_abort_group_consistent(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64
-                     ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ", dtype=%d vs %d, arg=%d vs %d)", j,
-                     local->seq_num, p->seq_num, local->op_code, p->op_code, local->meta1, p->meta1, local->meta2,
-                     p->meta2, local->meta3, p->meta3);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ", dtype=%d vs %d, arg=%d vs %d)", j, local->seq_num, p->seq_num, local->op_code, p->op_code, local->meta1, p->meta1, local->meta2, p->meta2, local->meta3, p->meta3);
         }
         size_t b = rt_fx_pf_bytes(p);
         if (b > max_b) max_b = b;
@@ -1410,26 +1387,17 @@ static inline uint64_t rt_fx_layout_hash(uint64_t h, int64_t v) {
 static bool rt_fx_lane_resources(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (g_fx.adbuf && g_fx.vd_host) return true;
     rt_fx_init_syms(st);
-    if (!rt_fx_load_module(st) || !g_fx.fn_audit || !g_fx.fn_stage) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "async schedule-audit kernels unavailable (PTX module load failed)");
-        return false;
-    }
+    if (!rt_fx_load_module(st) || !g_fx.fn_audit || !g_fx.fn_stage) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "async schedule-audit kernels unavailable (PTX module load failed)");
     if (!g_fx.vd_host) {
         void *p = NULL;
         CUdeviceptr dp = 0;
         size_t vb = sizeof(RtFxVerdict) * RT_MAX_DIST_GROUPS;
         if (!g_fx.cuMemHostAlloc || !g_fx.cuMemHostGetDevicePointer || !g_fx.cuMemFreeHost ||
-            g_fx.cuMemHostAlloc(&p, vb, 0x01u | 0x02u) != CUDA_SUCCESS || !p) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "async schedule-audit verdict (mapped pinned) allocation failed");
-            return false;
-        }
+            g_fx.cuMemHostAlloc(&p, vb, 0x01u | 0x02u) != CUDA_SUCCESS || !p)
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "async schedule-audit verdict (mapped pinned) allocation failed");
         if (g_fx.cuMemHostGetDevicePointer(&dp, p, 0) != CUDA_SUCCESS || !dp) {
             (void)g_fx.cuMemFreeHost(p);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "async schedule-audit verdict cannot be device-mapped");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "async schedule-audit verdict cannot be device-mapped");
         }
         memset(p, 0, vb);
         g_fx.vd_host = (RtFxVerdict *)p;
@@ -1438,11 +1406,7 @@ static bool rt_fx_lane_resources(RtState *st, char *errcode, char *errbuf, size_
     if (!g_fx.adbuf) {
         size_t need = (size_t)RT_MAX_DIST_GROUPS * (RT_DIST_MAX_WORLD + 1) * RT_FX_HDR;
         CUdeviceptr d = 0;
-        if (st->cu.cuMemAlloc_v2(&d, need) != CUDA_SUCCESS || !d) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "async schedule-audit device blocks (%zu B) allocation failed", need);
-            return false;
-        }
+        if (st->cu.cuMemAlloc_v2(&d, need) != CUDA_SUCCESS || !d) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "async schedule-audit device blocks (%zu B) allocation failed", need);
         g_fx.adbuf = d;
     }
     return true;
@@ -1490,9 +1454,7 @@ static bool rt_fx_lane_audit(RtState *st, RtDistGroup *pg, CUstream lane, char *
     ok = ok && st->cu.cuLaunchKernel(g_fx.fn_audit, 1u, 1u, 1u, 256u, 1u, 1u, 0, lane, ap, NULL) == CUDA_SUCCESS;
     if (!ok) {
         rt_dist_abort_group(pg);
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "async schedule lane audit launch failed on group %d", pg->pg_id);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "async schedule lane audit launch failed on group %d", pg->pg_id);
     }
     st->cuda_launches += 2;
     pg->fx_lane_k++;

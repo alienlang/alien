@@ -62,234 +62,31 @@ static inline int rt_ptxz_is_packed(const void *img) {
     return img != NULL && memcmp(img, RT_PTXZ_MAGIC, 8) == 0;
 }
 
+/* Freestanding Typed Alien-S leaves (ext/ml/rt_ptx_codec_leaves.aln -> ext/ml/build/rt_ptx_codec_leaves.o). */
+extern int64_t ptxz_as_crc32(const unsigned char *data, int64_t data_len, unsigned char *tab, int64_t tab_len);
+extern int64_t ptxz_lz_decode(const unsigned char *src, int64_t src_len, unsigned char *out, int64_t out_len,
+                              unsigned char *probs, int64_t probs_len);
+
 /* zlib CRC-32 (polynomial 0xEDB88320) of n bytes; the 1 KiB table lives on the stack, so this is reentrant. */
 static inline uint32_t rt_ptxz_crc32(const unsigned char *p, size_t n) {
     uint32_t tab[256];
-    for (uint32_t i = 0; i < 256u; ++i) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; ++k) c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        tab[i] = c;
-    }
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) crc = tab[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFu;
+    static const unsigned char z = 0;
+    return (uint32_t)ptxz_as_crc32(p ? p : &z, (int64_t)n, (unsigned char *)tab, (int64_t)sizeof(tab));
 }
 
-/* ---------------------------------------------------------------------------------------------------------------
- * Minimal bounded LZMA (LZMA-Alone) decoder after the public-domain LZMA specification decoder.
- * ------------------------------------------------------------------------------------------------------------- */
-
-#define RT_LZ_NSTATES 12
-#define RT_LZ_POS_MAX 16 /* pb <= 4 */
-
-typedef struct {
-    const unsigned char *in;
-    const unsigned char *end;
-    uint32_t range;
-    uint32_t code;
-    int err;
-} rt_lz_rc;
-
-typedef struct {
-    uint16_t choice, choice2;
-    uint16_t low[RT_LZ_POS_MAX][8], mid[RT_LZ_POS_MAX][8], high[256];
-} rt_lz_len;
-
-typedef struct {
-    uint16_t is_match[RT_LZ_NSTATES][RT_LZ_POS_MAX], is_rep[RT_LZ_NSTATES], is_rep_g0[RT_LZ_NSTATES];
-    uint16_t is_rep_g1[RT_LZ_NSTATES], is_rep_g2[RT_LZ_NSTATES], is_rep0_long[RT_LZ_NSTATES][RT_LZ_POS_MAX];
-    uint16_t pos_slot[4][64], pos_special[115], align[16];
-    rt_lz_len len, rep_len;
-} rt_lz_probs;
-
-static inline void rt_lz_fill(uint16_t *p, size_t n) {
-    for (size_t i = 0; i < n; ++i) p[i] = 1024;
-}
-
-static inline void rt_lz_normalize(rt_lz_rc *rc) {
-    if (rc->range < (1u << 24)) {
-        rc->range <<= 8;
-        if (rc->in >= rc->end) {
-            rc->err = 1;
-            rc->code <<= 8;
-        } else {
-            rc->code = (rc->code << 8) | *rc->in++;
-        }
-    }
-}
-
-static inline unsigned rt_lz_bit(rt_lz_rc *rc, uint16_t *p) {
-    uint32_t bound = (rc->range >> 11) * (uint32_t)*p;
-    unsigned b;
-    if (rc->code < bound) {
-        rc->range = bound;
-        *p = (uint16_t)(*p + ((2048u - *p) >> 5));
-        b = 0;
-    } else {
-        rc->range -= bound;
-        rc->code -= bound;
-        *p = (uint16_t)(*p - (*p >> 5));
-        b = 1;
-    }
-    rt_lz_normalize(rc);
-    return b;
-}
-
-static inline uint32_t rt_lz_direct(rt_lz_rc *rc, unsigned n) {
-    uint32_t r = 0;
-    while (n--) {
-        rc->range >>= 1;
-        uint32_t b = rc->code >= rc->range ? 1u : 0u;
-        if (b) rc->code -= rc->range;
-        r = (r << 1) | b;
-        rt_lz_normalize(rc);
-    }
-    return r;
-}
-
-static inline unsigned rt_lz_tree(rt_lz_rc *rc, uint16_t *probs, unsigned nbits) {
-    unsigned m = 1;
-    for (unsigned i = 0; i < nbits; ++i) m = (m << 1) + rt_lz_bit(rc, &probs[m]);
-    return m - (1u << nbits);
-}
-
-static inline unsigned rt_lz_tree_rev(rt_lz_rc *rc, uint16_t *probs, unsigned nbits) {
-    unsigned m = 1, sym = 0;
-    for (unsigned i = 0; i < nbits; ++i) {
-        unsigned b = rt_lz_bit(rc, &probs[m]);
-        m = (m << 1) + b;
-        sym |= b << i;
-    }
-    return sym;
-}
-
-static inline unsigned rt_lz_len_decode(rt_lz_rc *rc, rt_lz_len *l, unsigned pos_state) {
-    if (rt_lz_bit(rc, &l->choice) == 0) return rt_lz_tree(rc, l->low[pos_state], 3);
-    if (rt_lz_bit(rc, &l->choice2) == 0) return 8u + rt_lz_tree(rc, l->mid[pos_state], 3);
-    return 16u + rt_lz_tree(rc, l->high, 8);
-}
-
-static inline uint32_t rt_lz_dist_decode(rt_lz_rc *rc, rt_lz_probs *pr, unsigned len) {
-    unsigned len_state = len < 3u ? len : 3u;
-    unsigned slot = rt_lz_tree(rc, pr->pos_slot[len_state], 6);
-    if (slot < 4u) return slot;
-    unsigned ndirect = (slot >> 1) - 1u;
-    uint32_t dist = (2u | (slot & 1u)) << ndirect;
-    if (slot < 14u) return dist + rt_lz_tree_rev(rc, pr->pos_special + dist - slot, ndirect);
-    dist += rt_lz_direct(rc, ndirect - 4u) << 4;
-    return dist + rt_lz_tree_rev(rc, pr->align, 4);
-}
-
-/* Literal decode (plain, or matched against match_byte while state >= 7). */
-static inline unsigned rt_lz_literal(rt_lz_rc *rc, uint16_t *probs, int matched, unsigned match_byte) {
-    unsigned sym = 1;
-    if (matched) {
-        do {
-            unsigned mbit = (match_byte >> 7) & 1u;
-            match_byte <<= 1;
-            unsigned b = rt_lz_bit(rc, &probs[((1u + mbit) << 8) + sym]);
-            sym = (sym << 1) | b;
-            if (mbit != b) break;
-        } while (sym < 0x100u);
-    }
-    while (sym < 0x100u) sym = (sym << 1) | rt_lz_bit(rc, &probs[sym]);
-    return sym - 0x100u;
-}
-
-/* Decodes an LZMA-Alone stream src[0, n) into exactly out_len bytes of out. Returns RT_PTXZ_OK or an error. */
+/* Decodes an LZMA-Alone stream src[0, n) into exactly out_len bytes of out via Typed Alien-S ptxz_lz_decode.
+ * Enforces strict fail-closed termination (rc.code == 0 and rc.pos == n on all streams; no trailing bytes or
+ * superfluous EOS markers on known-size headers). */
 static inline int rt_lz_decode(const unsigned char *src, size_t n, unsigned char *out, size_t out_len) {
-    if (n < 13u + 5u || src[0] >= 225u) return RT_PTXZ_EFORMAT;
+    if (!src || !out || n < 18u || src[0] >= 225u) return RT_PTXZ_EFORMAT;
     unsigned d = src[0], lc = d % 9u, lp = (d / 9u) % 5u, pb = d / 45u;
     if (lc + lp > 4u || pb > 4u) return RT_PTXZ_EFORMAT;
-    uint32_t size_lo = rt_ptxz_rd32(src + 5), size_hi = rt_ptxz_rd32(src + 9);
-    int size_known = !(size_lo == 0xFFFFFFFFu && size_hi == 0xFFFFFFFFu);
-    if (size_known && (size_hi != 0u || (size_t)size_lo != out_len)) return RT_PTXZ_EFORMAT;
-    size_t nlit = (size_t)0x300u << (lc + lp);
-    rt_lz_probs *pr = (rt_lz_probs *)malloc(sizeof(rt_lz_probs));
-    uint16_t *lit = (uint16_t *)malloc(nlit * sizeof(uint16_t));
-    if (!pr || !lit) {
-        free(pr);
-        free(lit);
-        return RT_PTXZ_ENOMEM;
-    }
-    rt_lz_fill((uint16_t *)pr, sizeof(rt_lz_probs) / sizeof(uint16_t));
-    rt_lz_fill(lit, nlit);
-    rt_lz_rc rc = {src + 13, src + n, 0xFFFFFFFFu, 0u, 0};
-    int rcz = 0;
-    if (rc.end - rc.in < 5 || *rc.in++ != 0) rcz = 1;
-    for (int i = 0; i < 4 && !rcz; ++i) rc.code = (rc.code << 8) | *rc.in++;
-    int status = rcz || rc.code == rc.range ? RT_PTXZ_ECORRUPT : RT_PTXZ_OK;
-    size_t pos = 0;
-    uint32_t rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
-    unsigned state = 0, pb_mask = (1u << pb) - 1u, lp_mask = (1u << lp) - 1u;
-    int done = 0;
-    while (status == RT_PTXZ_OK && !done && !rc.err) {
-        if (size_known && pos == out_len) {
-            done = 1;
-            break;
-        }
-        unsigned ps = (unsigned)pos & pb_mask;
-        if (rt_lz_bit(&rc, &pr->is_match[state][ps]) == 0) {
-            if (pos >= out_len) { status = RT_PTXZ_ECORRUPT; break; }
-            unsigned prev = pos ? out[pos - 1] : 0u;
-            uint16_t *probs = lit + 0x300u * ((((unsigned)pos & lp_mask) << lc) + (prev >> (8u - lc)));
-            int matched = state >= 7u;
-            if (matched && (size_t)rep0 >= pos) { status = RT_PTXZ_ECORRUPT; break; }
-            out[pos] = (unsigned char)rt_lz_literal(&rc, probs, matched, matched ? out[pos - rep0 - 1u] : 0u);
-            ++pos;
-            state = state < 4u ? 0u : (state < 10u ? state - 3u : state - 6u);
-            continue;
-        }
-        unsigned len;
-        if (rt_lz_bit(&rc, &pr->is_rep[state]) != 0) {
-            if (pos == 0) { status = RT_PTXZ_ECORRUPT; break; }
-            if (rt_lz_bit(&rc, &pr->is_rep_g0[state]) == 0) {
-                if (rt_lz_bit(&rc, &pr->is_rep0_long[state][ps]) == 0) {
-                    if (pos >= out_len || (size_t)rep0 >= pos) { status = RT_PTXZ_ECORRUPT; break; }
-                    state = state < 7u ? 9u : 11u;
-                    out[pos] = out[pos - rep0 - 1u];
-                    ++pos;
-                    continue;
-                }
-            } else {
-                uint32_t dist;
-                if (rt_lz_bit(&rc, &pr->is_rep_g1[state]) == 0) {
-                    dist = rep1;
-                } else {
-                    if (rt_lz_bit(&rc, &pr->is_rep_g2[state]) == 0) {
-                        dist = rep2;
-                    } else {
-                        dist = rep3;
-                        rep3 = rep2;
-                    }
-                    rep2 = rep1;
-                }
-                rep1 = rep0;
-                rep0 = dist;
-            }
-            len = rt_lz_len_decode(&rc, &pr->rep_len, ps);
-            state = state < 7u ? 8u : 11u;
-        } else {
-            rep3 = rep2;
-            rep2 = rep1;
-            rep1 = rep0;
-            len = rt_lz_len_decode(&rc, &pr->len, ps);
-            state = state < 7u ? 7u : 10u;
-            rep0 = rt_lz_dist_decode(&rc, pr, len);
-            if (rep0 == 0xFFFFFFFFu) {
-                done = 1; /* end marker */
-                break;
-            }
-        }
-        size_t copy = (size_t)len + 2u;
-        if ((size_t)rep0 >= pos || copy > out_len - pos) { status = RT_PTXZ_ECORRUPT; break; }
-        for (size_t i = 0; i < copy; ++i, ++pos) out[pos] = out[pos - rep0 - 1u];
-    }
-    if (status == RT_PTXZ_OK && (rc.err || !done || pos != out_len)) status = RT_PTXZ_ECORRUPT;
-    if (status == RT_PTXZ_OK && !size_known && rc.code != 0u) status = RT_PTXZ_ECORRUPT;
-    free(pr);
-    free(lit);
-    return status;
+    size_t scratch_bytes = 24u + (1847u + ((size_t)0x300u << (lc + lp))) * sizeof(uint16_t);
+    unsigned char *scratch = (unsigned char *)malloc(scratch_bytes);
+    if (!scratch) return RT_PTXZ_ENOMEM;
+    int rc = (int)ptxz_lz_decode(src, (int64_t)n, out, (int64_t)out_len, scratch, (int64_t)scratch_bytes);
+    free(scratch);
+    return rc;
 }
 
 /* Total byte length (header + payload) a packed blob declares, or 0 when its header is invalid. */

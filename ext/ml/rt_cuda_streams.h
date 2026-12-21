@@ -321,15 +321,9 @@ static bool rt_streams_create_raw(RtState *st, RtCudaStreamsState *ss, int prio,
             r = st->cu.cuStreamCreate(&s, 0);
         }
     } else {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "cuStreamCreate not available");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "cuStreamCreate not available");
     }
-    if (r != CUDA_SUCCESS || !s) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "stream creation failed: %d", r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS || !s) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "stream creation failed: %d", r);
     *out_stream = s;
     return true;
 }
@@ -405,9 +399,7 @@ static bool rt_streams_resolve(RtState *st, RtCudaStreamsState *ss, int sid,
         *out_stream = ss->streams[sid];
         return true;
     }
-    strcpy(errcode, "ERR_INVALID_ARG");
-    snprintf(errbuf, errsz, "invalid stream id: %d", sid);
-    return false;
+    return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid stream id: %d", sid);
 }
 
 static bool rt_streams_sync_handle(RtState *st, CUstream s, char *errcode, char *errbuf, size_t errsz) {
@@ -1038,11 +1030,7 @@ static bool rt_streams_ensure_bucket_ptx(RtState *st, RtCudaStreamsState *ss,
     if (ss->bucket_mod) return true;
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_STREAMS_BUCKET_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !mod) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "failed to load bucket pack/unpack PTX module: %d", r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS || !mod) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "failed to load bucket pack/unpack PTX module: %d", r);
     bool ok = true;
     ok = ok && (st->cu.cuModuleGetFunction(&ss->fn_pack_u64,   mod, "alien_bucket_pack_u64")   == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&ss->fn_unpack_u64, mod, "alien_bucket_unpack_u64") == CUDA_SUCCESS);
@@ -1054,9 +1042,7 @@ static bool rt_streams_ensure_bucket_ptx(RtState *st, RtCudaStreamsState *ss,
     ok = ok && (st->cu.cuModuleGetFunction(&ss->fn_unpack_u8,  mod, "alien_bucket_unpack_u8")  == CUDA_SUCCESS);
     if (!ok) {
         (void)st->cu.cuModuleUnload(mod);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "failed to resolve bucket pack/unpack PTX entrypoints");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "failed to resolve bucket pack/unpack PTX entrypoints");
     }
     ss->bucket_mod = mod;
     return true;
@@ -1076,19 +1062,13 @@ static bool rt_streams_ensure_meta_ring(RtState *st, RtCudaStreamsState *ss,
             is_pinned = true;
         } else {
             hp = malloc(slot_bytes);
-            if (!hp) {
-                strcpy(errcode, "ERR_OOM");
-                snprintf(errbuf, errsz, "failed to alloc bucket host metadata");
-                return false;
-            }
+            if (!hp) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "failed to alloc bucket host metadata");
         }
         CUdeviceptr dp = 0;
         if (st->cu.cuMemAlloc_v2(&dp, slot_bytes) != CUDA_SUCCESS || !dp) {
             if (is_pinned && ss->cuMemFreeHost) (void)ss->cuMemFreeHost(hp);
             else free(hp);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "failed to alloc bucket device metadata");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "failed to alloc bucket device metadata");
         }
         CUevent ev = NULL;
         if (st->cu.cuEventCreate(&ev, 0x2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
@@ -1096,9 +1076,7 @@ static bool rt_streams_ensure_meta_ring(RtState *st, RtCudaStreamsState *ss,
                 (void)st->cu.cuMemFree_v2(dp);
                 if (is_pinned && ss->cuMemFreeHost) (void)ss->cuMemFreeHost(hp);
                 else free(hp);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "failed to create bucket ring event");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "failed to create bucket ring event");
             }
         }
         ss->pinned_meta[i] = hp;
@@ -1125,11 +1103,7 @@ static bool rt_streams_ensure_flat_buf(RtState *st, RtCudaStreamsState *ss, size
     size_t alloc_sz = rt_cuda_align_alloc(need_bytes);
     CUdeviceptr dp = 0;
     CUresult r = st->cu.cuMemAlloc_v2(&dp, alloc_sz);
-    if (r != CUDA_SUCCESS || !dp) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "failed to alloc %zu bytes for NCCL bucket staging buffer (err=%d)", alloc_sz, r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS || !dp) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "failed to alloc %zu bytes for NCCL bucket staging buffer (err=%d)", alloc_sz, r);
     ss->flat_buf = dp;
     ss->flat_cap_bytes = alloc_sz;
     return true;
@@ -1145,19 +1119,13 @@ static bool rt_streams_parse_nccl_op(const char *s, ncclRedOp_t *out, char *errc
     if (strcmp(s, "max") == 0)  { *out = ncclMax;  return true; }
     if (strcmp(s, "min") == 0)  { *out = ncclMin;  return true; }
     if (strcmp(s, "prod") == 0) { *out = ncclProd; return true; }
-    strcpy(errcode, "ERR_INVALID_ARG");
-    snprintf(errbuf, errsz, "unsupported async NCCL op: %s", s);
-    return false;
+    return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported async NCCL op: %s", s);
 }
 
 static bool rt_streams_check_event_opt(const RtCudaStreamsState *ss, int eid, const char *label,
                                        char *errcode, char *errbuf, size_t errsz) {
     if (eid == 0) return true;
-    if (eid < 1 || eid >= RT_MAX_EVENTS || !ss->event_used[eid] || !ss->events[eid]) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid %s event id: %d", label, eid);
-        return false;
-    }
+    if (eid < 1 || eid >= RT_MAX_EVENTS || !ss->event_used[eid] || !ss->events[eid]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid %s event id: %d", label, eid);
     return true;
 }
 
@@ -1166,16 +1134,10 @@ static bool rt_streams_wait_event_on(RtState *st, RtCudaStreamsState *ss, CUstre
     if (wait_eid == 0) return true;
     if (!ss->cuStreamWaitEvent) {
         if (st->cu.is_mock) return true;
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "cuStreamWaitEvent not available");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "cuStreamWaitEvent not available");
     }
     CUresult r = ss->cuStreamWaitEvent(stream, ss->events[wait_eid], 0u);
-    if (r != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "cuStreamWaitEvent failed: %d", r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuStreamWaitEvent failed: %d", r);
     return true;
 }
 
@@ -1183,11 +1145,7 @@ static bool rt_streams_record_event_on(RtState *st, RtCudaStreamsState *ss, CUst
                                        char *errcode, char *errbuf, size_t errsz) {
     if (done_eid == 0) return true;
     CUresult r = st->cu.cuEventRecord(ss->events[done_eid], stream);
-    if (r != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "cuEventRecord failed: %d", r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuEventRecord failed: %d", r);
     ss->event_recorded[done_eid] = true;
     return true;
 }
@@ -1205,72 +1163,36 @@ static bool rt_streams_nccl_async_op(RtState *st, int kind, int pg_id,
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "async NCCL requires an active nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "async NCCL requires an active nccl process group");
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
         return false;
     }
     RtSlot *in = rt_lookup_handle(st, in_h);
     RtSlot *out = rt_lookup_handle(st, out_h);
-    if (!in || !out) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale handle in async NCCL collective");
-        return false;
-    }
-    if (!in->is_cuda || !out->is_cuda) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "async NCCL requires CUDA slots");
-        return false;
-    }
-    if (in->dtype != out->dtype) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "async NCCL input/output dtype mismatch");
-        return false;
-    }
+    if (!in || !out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in async NCCL collective");
+    if (!in->is_cuda || !out->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "async NCCL requires CUDA slots");
+    if (in->dtype != out->dtype) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "async NCCL input/output dtype mismatch");
     ncclDataType_t ndt = ncclFloat32;
-    if (!rt_dtype_to_nccl(in->dtype, &ndt)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported NCCL dtype");
-        return false;
-    }
+    if (!rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
 
     ncclRedOp_t nop = ncclSum;
     size_t count = 0;
     int W = pg->world_size;
     if (kind == 1) { /* ALLREDUCE */
         if (!rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
-        if (in->numel != out->numel) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_ALLREDUCE_ASYNC numel mismatch");
-            return false;
-        }
+        if (in->numel != out->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_ASYNC numel mismatch");
         count = (size_t)in->numel;
     } else if (kind == 2) { /* ALLGATHER */
         int64_t expected_out = 0;
-        if (__builtin_mul_overflow(in->numel, (int64_t)W, &expected_out) || out->numel != expected_out) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_ALLGATHER_ASYNC requires out.numel == in.numel * world_size");
-            return false;
-        }
+        if (__builtin_mul_overflow(in->numel, (int64_t)W, &expected_out) || out->numel != expected_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLGATHER_ASYNC requires out.numel == in.numel * world_size");
         count = (size_t)in->numel;
     } else if (kind == 3) { /* REDUCESCATTER */
         if (!rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
-        if (W <= 0 || (in->numel % (int64_t)W) != 0 || out->numel != (in->numel / (int64_t)W)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_REDUCESCATTER_ASYNC requires in.numel divisible by world_size and out.numel == in.numel / world_size");
-            return false;
-        }
+        if (W <= 0 || (in->numel % (int64_t)W) != 0 || out->numel != (in->numel / (int64_t)W)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_REDUCESCATTER_ASYNC requires in.numel divisible by world_size and out.numel == in.numel / world_size");
         count = (size_t)out->numel;
     } else if (kind == 4) { /* BROADCAST */
-        if (root < 0 || root >= W || in->numel != out->numel) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_BROADCAST_ASYNC invalid root or numel mismatch");
-            return false;
-        }
+        if (root < 0 || root >= W || in->numel != out->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_BROADCAST_ASYNC invalid root or numel mismatch");
         count = (size_t)in->numel;
     } else {
         strcpy(errcode, "ERR_INVALID_ARG");
@@ -1317,55 +1239,27 @@ static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id,
     if (!rt_streams_ensure(st, errcode, errbuf, errsz)) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "capture collective requires an active nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "capture collective requires an active nccl process group");
     RtSlot *in = rt_lookup_handle(st, in_h);
     RtSlot *out = rt_lookup_handle(st, out_h);
-    if (!in || !out) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale handle in capture collective");
-        return false;
-    }
-    if (!in->is_cuda || !out->is_cuda || in->dtype != out->dtype) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "capture collective requires matching CUDA slots");
-        return false;
-    }
+    if (!in || !out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in capture collective");
+    if (!in->is_cuda || !out->is_cuda || in->dtype != out->dtype) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "capture collective requires matching CUDA slots");
     ncclDataType_t ndt = ncclFloat32;
-    if (!rt_dtype_to_nccl(in->dtype, &ndt)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported NCCL dtype in capture collective");
-        return false;
-    }
+    if (!rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype in capture collective");
     ncclRedOp_t nop = ncclSum;
     size_t count = 0;
     int W = pg->world_size;
     if (kind == 1) {
         if (!rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
-        if (in->numel != out->numel) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_ALLREDUCE_CAPTURE numel mismatch");
-            return false;
-        }
+        if (in->numel != out->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_CAPTURE numel mismatch");
         count = (size_t)in->numel;
     } else if (kind == 2) {
         int64_t expected_out = 0;
-        if (__builtin_mul_overflow(in->numel, (int64_t)W, &expected_out) || out->numel != expected_out) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_ALLGATHER_CAPTURE requires out.numel == in.numel * world_size");
-            return false;
-        }
+        if (__builtin_mul_overflow(in->numel, (int64_t)W, &expected_out) || out->numel != expected_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLGATHER_CAPTURE requires out.numel == in.numel * world_size");
         count = (size_t)in->numel;
     } else if (kind == 3) {
         if (!rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
-        if (W <= 0 || (in->numel % (int64_t)W) != 0 || out->numel != (in->numel / (int64_t)W)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_REDUCESCATTER_CAPTURE requires divisible numel and out.numel == in.numel / world_size");
-            return false;
-        }
+        if (W <= 0 || (in->numel % (int64_t)W) != 0 || out->numel != (in->numel / (int64_t)W)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_REDUCESCATTER_CAPTURE requires divisible numel and out.numel == in.numel / world_size");
         count = (size_t)out->numel;
     } else {
         strcpy(errcode, "ERR_INVALID_ARG");
@@ -1398,9 +1292,7 @@ static bool rt_streams_nccl_capture_op(RtState *st, int kind, int pg_id,
     else nr = g_nccl.ncclReduceScatter(sb, rb, count, ndt, nop, pg->nccl_comm, stream);
     if (nr != ncclSuccess) {
         if (!st->cu.is_capturing) rt_nccl_abort_comm(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "capture NCCL op %d failed: %d", kind, (int)nr);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "capture NCCL op %d failed: %d", kind, (int)nr);
     }
     snprintf(payload, payload_sz, "nccl");
     return true;
@@ -1416,68 +1308,32 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
     if (!rt_streams_ensure(st, errcode, errbuf, errsz)) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires an active nccl process group");
-        return false;
-    }
-    if (rows == 0ull || cols < 8ull || (cols & 7ull) != 0ull || !isfinite(eps) || eps < 0.0f) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires rows>=1, cols>=8 (mult of 8), finite eps>=0");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires an active nccl process group");
+    if (rows == 0ull || cols < 8ull || (cols & 7ull) != 0ull || !isfinite(eps) || eps < 0.0f) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires rows>=1, cols>=8 (mult of 8), finite eps>=0");
     uint64_t need_n = 0ull;
-    if (__builtin_mul_overflow(rows, cols, &need_n) || need_n > (uint64_t)INT64_MAX) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE shape overflow");
-        return false;
-    }
+    if (__builtin_mul_overflow(rows, cols, &need_n) || need_n > (uint64_t)INT64_MAX) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE shape overflow");
     RtSlot *in = rt_lookup_handle(st, in_h);
     RtSlot *res = (res_h != 0ull) ? rt_lookup_handle(st, res_h) : NULL;
     RtSlot *w = rt_lookup_handle(st, w_h);
     RtSlot *out = rt_lookup_handle(st, out_h);
-    if (!in || !w || !out || (res_h != 0ull && !res)) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale handle in NCCL_ALLREDUCE_RMSNORM_CAPTURE");
-        return false;
-    }
+    if (!in || !w || !out || (res_h != 0ull && !res)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in NCCL_ALLREDUCE_RMSNORM_CAPTURE");
     if (!in->is_cuda || !w->is_cuda || !out->is_cuda || (res && !res->is_cuda) ||
-        in->dtype != DT_BF16 || w->dtype != DT_BF16 || out->dtype != DT_BF16 || (res && res->dtype != DT_BF16)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires BF16 CUDA slots");
-        return false;
-    }
+        in->dtype != DT_BF16 || w->dtype != DT_BF16 || out->dtype != DT_BF16 || (res && res->dtype != DT_BF16))
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires BF16 CUDA slots");
     if ((uint64_t)in->numel != need_n || (uint64_t)out->numel != need_n || (uint64_t)w->numel != cols ||
-        (res && (uint64_t)res->numel != need_n)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE tensor numel mismatch");
-        return false;
-    }
+        (res && (uint64_t)res->numel != need_n))
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE tensor numel mismatch");
     CUdeviceptr align_m = in->dev_ptr | w->dev_ptr | out->dev_ptr | (res ? res->dev_ptr : 0u);
-    if ((align_m & 15u) != 0u) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires 16-byte aligned CUDA slots");
-        return false;
-    }
+    if ((align_m & 15u) != 0u) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE requires 16-byte aligned CUDA slots");
     /* Reject weight vs out overlap AND shifted/partial overlap of in or res vs out up front before BOTH
      * fused and fallback paths (exact in == out and exact res == out remain supported on fused). */
-    if (w->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < w->dev_ptr + w->nbytes) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot alias weight and out");
-        return false;
-    }
+    if (w->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < w->dev_ptr + w->nbytes) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot alias weight and out");
     if (in->dev_ptr != out->dev_ptr &&
-        in->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < in->dev_ptr + in->nbytes) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot partially overlap in and out");
-        return false;
-    }
+        in->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < in->dev_ptr + in->nbytes)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot partially overlap in and out");
     if (res && res->dev_ptr != out->dev_ptr &&
-        res->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < res->dev_ptr + res->nbytes) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot partially overlap residual and out");
-        return false;
-    }
+        res->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < res->dev_ptr + res->nbytes)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE cannot partially overlap residual and out");
     CUstream stream = st->cu.stream;
     int rc = rt_dma_cap_ar_rmsnorm(st, pg, in, res, w, out, rows, cols, eps, stream, errcode, errbuf, errsz);
     if (rc < 0) return false;
@@ -1487,26 +1343,15 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
     }
     /* Fail-closed fallback: validate res vs out overlap and ensure per-RtState RMSNorm module BEFORE
      * enqueuing AllReduce so capture/peer streams never diverge on failure. */
-    if (res && res->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < res->dev_ptr + res->nbytes) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback cannot alias residual and out");
-        return false;
-    }
-    if (!rt_dma_rmsnorm_group_ready(st, pg)) {
-        strcpy(errcode, "ERR_NO_CUDA");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm module unavailable on one or more ranks (pre-warm before capture)");
-        return false;
-    }
+    if (res && res->dev_ptr < out->dev_ptr + out->nbytes && out->dev_ptr < res->dev_ptr + res->nbytes) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback cannot alias residual and out");
+    if (!rt_dma_rmsnorm_group_ready(st, pg)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm module unavailable on one or more ranks (pre-warm before capture)");
     char ar_path[32];
     if (!rt_streams_nccl_capture_op(st, 1, pg_id, in_h, out_h, "sum", ar_path, sizeof(ar_path), errcode, errbuf, errsz)) {
         return false;
     }
     if (!rt_dma_cap_launch_rmsnorm_fb(st, pg_id, ar_path, out->dev_ptr, res ? res->dev_ptr : 0u, w->dev_ptr, out->dev_ptr,
-                                      rows, cols, eps, stream)) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm launch failed");
-        return false;
-    }
+                                      rows, cols, eps, stream))
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "NCCL_ALLREDUCE_RMSNORM_CAPTURE fallback RMSNorm launch failed");
     snprintf(payload, payload_sz, "fallback_%s", ar_path);
     return true;
 }
@@ -1518,65 +1363,35 @@ static bool rt_streams_nccl_ar_rmsnorm_capture(RtState *st, int pg_id,
 /* Bucket verbs carry 1..RT_MAX_BUCKET_TENSORS handles; ERR_INVALID_ARG otherwise. */
 static bool rt_streams_bucket_count_ok(int n, char *errcode, char *errbuf, size_t errsz) {
     if (n >= 1 && n <= RT_MAX_BUCKET_TENSORS) return true;
-    strcpy(errcode, "ERR_INVALID_ARG");
-    snprintf(errbuf, errsz, "bucket tensor count %d out of range 1..%d", n, RT_MAX_BUCKET_TENSORS);
-    return false;
+    return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bucket tensor count %d out of range 1..%d", n, RT_MAX_BUCKET_TENSORS);
 }
 
 static bool rt_streams_parse_handle_list(char **toks, int ntoks, int start_idx, int n, bool csv_single,
                                          uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_streams_bucket_count_ok(n, errcode, errbuf, errsz)) return false;
     if (csv_single) {
-        if (start_idx >= ntoks) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "missing bucket handle CSV");
-            return false;
-        }
+        if (start_idx >= ntoks) return rt_dist_errf(errcode, errbuf, errsz, "ERR_PARSE", "missing bucket handle CSV");
         const char *p = toks[start_idx];
         int count = 0;
         while (*p && count < n) {
             const char *comma = strchr(p, ',');
             char buf[32];
             size_t len = comma ? (size_t)(comma - p) : strlen(p);
-            if (len == 0 || len >= sizeof(buf)) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "bad handle in bucket CSV");
-                return false;
-            }
+            if (len == 0 || len >= sizeof(buf)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_PARSE", "bad handle in bucket CSV");
             memcpy(buf, p, len);
             buf[len] = '\0';
-            if (!rt_parse_u64(buf, &out_h[count])) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "bad handle integer in bucket CSV");
-                return false;
-            }
+            if (!rt_parse_u64(buf, &out_h[count])) return rt_dist_errf(errcode, errbuf, errsz, "ERR_PARSE", "bad handle integer in bucket CSV");
             count++;
             if (!comma) break;
             p = comma + 1;
-            if (!*p) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "trailing comma in bucket CSV");
-                return false;
-            }
+            if (!*p) return rt_dist_errf(errcode, errbuf, errsz, "ERR_PARSE", "trailing comma in bucket CSV");
         }
-        if (count != n) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "bucket handle CSV count mismatch (got %d, expected %d)", count, n);
-            return false;
-        }
+        if (count != n) return rt_dist_errf(errcode, errbuf, errsz, "ERR_PARSE", "bucket handle CSV count mismatch (got %d, expected %d)", count, n);
         return true;
     }
-    if (start_idx + n > ntoks) {
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "too few handles for bucket count %d", n);
-        return false;
-    }
+    if (start_idx + n > ntoks) return rt_dist_errf(errcode, errbuf, errsz, "ERR_PARSE", "too few handles for bucket count %d", n);
     for (int i = 0; i < n; ++i) {
-        if (!rt_parse_u64(toks[start_idx + i], &out_h[i])) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "bad handle token at bucket index %d", i);
-            return false;
-        }
+        if (!rt_parse_u64(toks[start_idx + i], &out_h[i])) return rt_dist_errf(errcode, errbuf, errsz, "ERR_PARSE", "bad handle token at bucket index %d", i);
     }
     return true;
 }
@@ -1589,22 +1404,14 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "bucket allreduce requires an active nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bucket allreduce requires an active nccl process group");
     ncclRedOp_t nop = ncclSum;
     if (!rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
         return false;
     }
-    if (n < 1 || n > RT_MAX_BUCKET_TENSORS) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "bucket tensor count out of range");
-        return false;
-    }
+    if (n < 1 || n > RT_MAX_BUCKET_TENSORS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bucket tensor count out of range");
 
     RtSlot *src_ne[RT_MAX_BUCKET_TENSORS];
     RtSlot *dst_ne[RT_MAX_BUCKET_TENSORS];
@@ -1619,44 +1426,23 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
     for (int i = 0; i < n; ++i) {
         RtSlot *s_in = rt_lookup_handle(st, in_hs[i]);
         RtSlot *s_out = rt_lookup_handle(st, out_hs[i]);
-        if (!s_in || !s_out) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale handle at bucket index %d", i);
-            return false;
-        }
-        if (!s_in->is_cuda || !s_out->is_cuda) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "bucket allreduce requires CUDA slots");
-            return false;
-        }
-        if (s_in->dtype != s_out->dtype || s_in->numel != s_out->numel) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "bucket src/dst mismatch at index %d", i);
-            return false;
-        }
+        if (!s_in || !s_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle at bucket index %d", i);
+        if (!s_in->is_cuda || !s_out->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bucket allreduce requires CUDA slots");
+        if (s_in->dtype != s_out->dtype || s_in->numel != s_out->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bucket src/dst mismatch at index %d", i);
         if (!dt_set) {
             bucket_dt = s_in->dtype;
             dt_set = true;
         } else if (s_in->dtype != bucket_dt) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "all tensors in a bucket must have identical dtype");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all tensors in a bucket must have identical dtype");
         }
         if (s_in->numel == 0) continue;
         /* Prevent write-write races during parallel unpack */
         for (int j = 0; j < m; ++j) {
-            if (dst_ne[j]->dev_ptr == s_out->dev_ptr) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "duplicate output buffer in bucket at index %d", i);
-                return false;
-            }
+            if (dst_ne[j]->dev_ptr == s_out->dev_ptr) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "duplicate output buffer in bucket at index %d", i);
         }
         if (__builtin_add_overflow(total_numel, (size_t)s_in->numel, &total_numel) ||
-            __builtin_add_overflow(total_bytes, s_in->nbytes, &total_bytes)) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "bucket total size overflow");
-            return false;
-        }
+            __builtin_add_overflow(total_bytes, s_in->nbytes, &total_bytes))
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "bucket total size overflow");
         if (s_in->dev_ptr != s_out->dev_ptr) all_inplace = false;
         align_mask |= s_in->nbytes | (size_t)s_in->dev_ptr | (size_t)s_out->dev_ptr;
         src_ne[m] = s_in;
@@ -1665,11 +1451,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
     }
 
     ncclDataType_t ndt = ncclFloat32;
-    if (!rt_dtype_to_nccl(bucket_dt, &ndt)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported NCCL dtype for bucket allreduce");
-        return false;
-    }
+    if (!rt_dtype_to_nccl(bucket_dt, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype for bucket allreduce");
 
     if (!rt_streams_ensure_comm(st, ss, errcode, errbuf, errsz)) return false;
     if (!rt_streams_wait_event_on(st, ss, ss->comm_stream, wait_eid, errcode, errbuf, errsz)) return false;
@@ -1697,11 +1479,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
         if (!rt_streams_ensure_bucket_ptx(st, ss, errcode, errbuf, errsz)) return false;
         if (!rt_streams_ensure_meta_ring(st, ss, errcode, errbuf, errsz)) return false;
         if (ss->meta_needs_drain) {
-            if (!rt_streams_wait_comm(st, false)) {
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");
-                snprintf(errbuf, errsz, "cannot drain unfenced bucket metadata upload");
-                return false;
-            }
+            if (!rt_streams_wait_comm(st, false)) return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT", "cannot drain unfenced bucket metadata upload");
             ss->meta_needs_drain = false;
         }
 
@@ -1711,9 +1489,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
             CUresult sr = st->cu.cuEventSynchronize(ss->meta_ev[ridx]);
             if (sr != CUDA_SUCCESS) {
                 st->poisoned = true;
-                strcpy(errcode, "ERR_SESSION_POISONED");
-                snprintf(errbuf, errsz, "bucket ring event sync failed: %d", sr);
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "bucket ring event sync failed: %d", sr);
             }
             ss->meta_in_flight[ridx] = false;
         }
@@ -1767,18 +1543,12 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
         bool async_meta = ss->meta_is_pinned[ridx] && st->cu.cuMemcpyHtoDAsync_v2;
         if (!async_meta && !rt_streams_wait_comm(st, false)) {
             /* The legacy-stream copy would race earlier comm-stream metadata reads. */
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");
-            snprintf(errbuf, errsz, "cannot drain comm stream before bucket metadata HtoD");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT", "cannot drain comm stream before bucket metadata HtoD");
         }
         CUresult hr = async_meta
             ? st->cu.cuMemcpyHtoDAsync_v2(ss->dev_meta[ridx], mhost, meta_bytes, ss->comm_stream)
             : st->cu.cuMemcpyHtoD_v2(ss->dev_meta[ridx], mhost, meta_bytes);
-        if (hr != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "bucket metadata HtoD failed: %d", hr);
-            return false;
-        }
+        if (hr != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "bucket metadata HtoD failed: %d", hr);
         if (async_meta) {
             /* Protect the host source even if pack/NCCL/unpack fails later. Device metadata
              * is only accessed on comm_stream, so its reuse is already stream ordered. */
@@ -1786,9 +1556,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
             if (er != CUDA_SUCCESS) {
                 /* A timeout leaves the copy queued. Do not reuse ring storage until it drains. */
                 ss->meta_needs_drain = !rt_streams_wait_comm(st, false);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA");
-                snprintf(errbuf, errsz, "bucket metadata event record failed: %d", er);
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA", "bucket metadata event record failed: %d", er);
             }
             ss->meta_in_flight[ridx] = true;
         } else {
@@ -1796,9 +1564,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
             CUresult sr = st->cu.cuStreamSynchronize(NULL);
             if (sr != CUDA_SUCCESS) {
                 st->poisoned = true;
-                strcpy(errcode, "ERR_SESSION_POISONED");
-                snprintf(errbuf, errsz, "bucket metadata HtoD sync failed: %d", sr);
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "bucket metadata HtoD sync failed: %d", sr);
             }
             st->cuda_syncs++;
         }
@@ -1810,11 +1576,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
         void *pack_params[5] = { &flat_p, &dev_src_ptrs, &dev_offs, &m32, &total_words };
         CUresult lr = st->cu.cuLaunchKernel(fn_pack, gx, 1u, 1u, 256u, 1u, 1u, 0,
                                             ss->comm_stream, pack_params, NULL);
-        if (lr != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "bucket pack PTX launch failed: %d", lr);
-            return false;
-        }
+        if (lr != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "bucket pack PTX launch failed: %d", lr);
         st->cuda_launches++;
 
         void *flat_ptr = (void *)(uintptr_t)ss->flat_buf;
@@ -1826,11 +1588,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
         void *unpack_params[5] = { &flat_p, &dev_dst_ptrs, &dev_offs, &m32, &total_words };
         lr = st->cu.cuLaunchKernel(fn_unpack, gx, 1u, 1u, 256u, 1u, 1u, 0,
                                    ss->comm_stream, unpack_params, NULL);
-        if (lr != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "bucket unpack PTX launch failed: %d", lr);
-            return false;
-        }
+        if (lr != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "bucket unpack PTX launch failed: %d", lr);
         st->cuda_launches++;
     } else {
         /* Mock CUDA fallback using async/sync D2D scatter/gather */
@@ -1839,11 +1597,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
             CUresult r = st->cu.cuMemcpyDtoDAsync_v2
                 ? st->cu.cuMemcpyDtoDAsync_v2(ss->flat_buf + (CUdeviceptr)off, src_ne[i]->dev_ptr, src_ne[i]->nbytes, ss->comm_stream)
                 : (st->cu.cuMemcpyDtoD_v2 ? st->cu.cuMemcpyDtoD_v2(ss->flat_buf + (CUdeviceptr)off, src_ne[i]->dev_ptr, src_ne[i]->nbytes) : CUDA_SUCCESS);
-            if (r != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "mock bucket pack D2D failed: %d", r);
-                return false;
-            }
+            if (r != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "mock bucket pack D2D failed: %d", r);
             off += src_ne[i]->nbytes;
         }
         void *flat_ptr = (void *)(uintptr_t)ss->flat_buf;
@@ -1856,11 +1610,7 @@ static bool rt_streams_bucket_allreduce_async(RtState *st, int pg_id, const char
             CUresult r = st->cu.cuMemcpyDtoDAsync_v2
                 ? st->cu.cuMemcpyDtoDAsync_v2(dst_ne[i]->dev_ptr, ss->flat_buf + (CUdeviceptr)off, dst_ne[i]->nbytes, ss->comm_stream)
                 : (st->cu.cuMemcpyDtoD_v2 ? st->cu.cuMemcpyDtoD_v2(dst_ne[i]->dev_ptr, ss->flat_buf + (CUdeviceptr)off, dst_ne[i]->nbytes) : CUDA_SUCCESS);
-            if (r != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "mock bucket unpack D2D failed: %d", r);
-                return false;
-            }
+            if (r != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "mock bucket unpack D2D failed: %d", r);
             off += dst_ne[i]->nbytes;
         }
     }
@@ -1878,11 +1628,7 @@ static bool rt_streams_bucket_fsdp_async(RtState *st, int kind, int pg_id, const
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "bucket FSDP collective requires an active nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bucket FSDP collective requires an active nccl process group");
     ncclRedOp_t nop = ncclSum;
     if (kind == 3 && !rt_streams_parse_nccl_op(op_str, &nop, errcode, errbuf, errsz)) return false;
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
@@ -1901,46 +1647,22 @@ static bool rt_streams_bucket_fsdp_async(RtState *st, int kind, int pg_id, const
     for (int i = 0; i < n; ++i) {
         RtSlot *s_in = rt_lookup_handle(st, in_hs[i]);
         RtSlot *s_out = rt_lookup_handle(st, out_hs[i]);
-        if (!s_in || !s_out) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale handle at FSDP bucket index %d", i);
-            return false;
-        }
-        if (!s_in->is_cuda || !s_out->is_cuda || s_in->dtype != s_out->dtype) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "FSDP bucket requires matching CUDA slots at index %d", i);
-            return false;
-        }
+        if (!s_in || !s_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle at FSDP bucket index %d", i);
+        if (!s_in->is_cuda || !s_out->is_cuda || s_in->dtype != s_out->dtype) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP bucket requires matching CUDA slots at index %d", i);
         ncclDataType_t ndt = ncclFloat32;
-        if (!rt_dtype_to_nccl(s_in->dtype, &ndt)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "unsupported NCCL dtype in FSDP bucket at index %d", i);
-            return false;
-        }
+        if (!rt_dtype_to_nccl(s_in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype in FSDP bucket at index %d", i);
         size_t cnt = 0;
         if (kind == 2) {
             int64_t expected_out = 0;
-            if (__builtin_mul_overflow(s_in->numel, (int64_t)W, &expected_out) || s_out->numel != expected_out) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "FSDP bucket AllGather out.numel != in.numel * W at index %d", i);
-                return false;
-            }
+            if (__builtin_mul_overflow(s_in->numel, (int64_t)W, &expected_out) || s_out->numel != expected_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP bucket AllGather out.numel != in.numel * W at index %d", i);
             cnt = (size_t)s_in->numel;
         } else {
-            if (W <= 0 || (s_in->numel % (int64_t)W) != 0 || s_out->numel != (s_in->numel / (int64_t)W)) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "FSDP bucket ReduceScatter size mismatch at index %d", i);
-                return false;
-            }
+            if (W <= 0 || (s_in->numel % (int64_t)W) != 0 || s_out->numel != (s_in->numel / (int64_t)W)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP bucket ReduceScatter size mismatch at index %d", i);
             cnt = (size_t)s_out->numel;
         }
         if (cnt == 0) continue;
         for (int j = 0; j < m; ++j) {
-            if (dst_ne[j]->dev_ptr == s_out->dev_ptr) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "duplicate output buffer in FSDP bucket at index %d", i);
-                return false;
-            }
+            if (dst_ne[j]->dev_ptr == s_out->dev_ptr) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "duplicate output buffer in FSDP bucket at index %d", i);
         }
         src_ne[m] = s_in;
         dst_ne[m] = s_out;
@@ -1973,9 +1695,7 @@ static bool rt_streams_bucket_fsdp_async(RtState *st, int kind, int pg_id, const
     }
     if (nr != ncclSuccess) {
         rt_nccl_abort_comm(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "grouped FSDP async NCCL op %d failed: %d", kind, (int)nr);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "grouped FSDP async NCCL op %d failed: %d", kind, (int)nr);
     }
     return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, errcode, errbuf, errsz);
 }
@@ -2718,11 +2438,7 @@ static inline bool rt_dg_drain_active(void) { return false; }
 
 static bool rt_streams_ensure_lane(RtState *st, RtCudaStreamsState *ss, int pg_id,
                                    char *errcode, char *errbuf, size_t errsz) {
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid pg_id %d for comm lane", pg_id);
-        return false;
-    }
+    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid pg_id %d for comm lane", pg_id);
     if (ss->lanes[pg_id].stream) return true;
     if (!rt_streams_ensure_comm(st, ss, errcode, errbuf, errsz)) return false;
     CUstream s = NULL;
@@ -2765,20 +2481,12 @@ static bool rt_streams_wait_bounded(RtState *st, RtCudaStreamsState *ss, CUstrea
     (void)ss; (void)what;
     if (ev && st->cu.cuEventSynchronize) {
         CUresult r = st->cu.cuEventSynchronize(ev);
-        if (r != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuEventSynchronize failed: %d", r);
-            return false;
-        }
+        if (r != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuEventSynchronize failed: %d", r);
         return true;
     }
     if (s && st->cu.cuStreamSynchronize) {
         CUresult r = st->cu.cuStreamSynchronize(s);
-        if (r != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuStreamSynchronize failed: %d", r);
-            return false;
-        }
+        if (r != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuStreamSynchronize failed: %d", r);
         return true;
     }
     if (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS && ss && ss->lanes[pg_id].stream && st->cu.cuStreamSynchronize) {
@@ -2809,11 +2517,7 @@ static bool rt_streams_lane_allreduce_range(RtState *st, int pg_id, CUdeviceptr 
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded || !g_nccl.ncclAllReduce) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "lane allreduce requires an active nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded || !g_nccl.ncclAllReduce) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "lane allreduce requires an active nccl process group");
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
     if (!rt_streams_ensure_lane(st, ss, pg_id, errcode, errbuf, errsz)) return false;
@@ -2866,9 +2570,7 @@ static bool rt_streams_lane_allreduce_range(RtState *st, int pg_id, CUdeviceptr 
         ncclResult_t nr = g_nccl.ncclAllReduce(p, p, count, ndt, nop, pg->nccl_comm, lane_s);
         if (nr != ncclSuccess) {
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "ncclAllReduce (lane range) failed: %d", (int)nr);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "ncclAllReduce (lane range) failed: %d", (int)nr);
         }
     }
     if (join_compute) {
@@ -2891,48 +2593,26 @@ static bool rt_streams_lane_allreduce_range(RtState *st, int pg_id, CUdeviceptr 
 static inline bool rt_nccl_alltoall_async_unused(RtState *st, int pg_id, uint64_t in_h, uint64_t out_h,
                                    int wait_eid, int done_eid,
                                    char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLTOALL_ASYNC is not allowed during CUDA Graph capture");
-        return false;
-    }
+    if (st->cu.is_capturing) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLTOALL_ASYNC is not allowed during CUDA Graph capture");
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
-    if (!pg || !pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLTOALL_ASYNC requires an active nccl process group");
-        return false;
-    }
+    if (!pg || !pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLTOALL_ASYNC requires an active nccl process group");
     rt_nccl_p2p_resolve(st);
     if (!g_nccl_p2p.ncclGroupStart || !g_nccl_p2p.ncclGroupEnd ||
-        !g_nccl_p2p.ncclSend || !g_nccl_p2p.ncclRecv) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "NCCL P2P symbols unavailable for NCCL_ALLTOALL_ASYNC");
-        return false;
-    }
+        !g_nccl_p2p.ncclSend || !g_nccl_p2p.ncclRecv)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "NCCL P2P symbols unavailable for NCCL_ALLTOALL_ASYNC");
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
     RtSlot *out = rt_lookup_handle(st, out_h);
-    if (!in || !out) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale handle in NCCL_ALLTOALL_ASYNC");
-        return false;
-    }
+    if (!in || !out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in NCCL_ALLTOALL_ASYNC");
     ncclDataType_t ndt = ncclFloat32;
     if (!in->is_cuda || !out->is_cuda || in == out ||
-        in->dtype != out->dtype || in->numel != out->numel || !rt_dtype_to_nccl(in->dtype, &ndt)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLTOALL_ASYNC requires distinct matching CUDA slots");
-        return false;
-    }
+        in->dtype != out->dtype || in->numel != out->numel || !rt_dtype_to_nccl(in->dtype, &ndt))
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLTOALL_ASYNC requires distinct matching CUDA slots");
     int W = pg->world_size;
-    if (W <= 0 || (in->numel % (int64_t)W) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_ALLTOALL_ASYNC requires numel divisible by world_size");
-        return false;
-    }
+    if (W <= 0 || (in->numel % (int64_t)W) != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_ALLTOALL_ASYNC requires numel divisible by world_size");
     if (!rt_streams_ensure_lane(st, ss, pg_id, errcode, errbuf, errsz)) return false;
     CUstream cstream = ss->lanes[pg_id].stream;
     if (!rt_streams_wait_event_on(st, ss, cstream, wait_eid, errcode, errbuf, errsz)) return false;
@@ -2952,9 +2632,7 @@ static inline bool rt_nccl_alltoall_async_unused(RtState *st, int pg_id, uint64_
         else (void)g_nccl_p2p.ncclGroupEnd();
         if (nr != ncclSuccess) {
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "NCCL_ALLTOALL_ASYNC failed: %d", (int)nr);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "NCCL_ALLTOALL_ASYNC failed: %d", (int)nr);
         }
     }
     return rt_streams_record_done_on_lane(st, ss, pg_id, done_eid, errcode, errbuf, errsz);

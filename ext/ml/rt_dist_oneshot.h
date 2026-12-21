@@ -652,18 +652,14 @@ static bool rt_os_allgather(RtState *st, RtDistGroup *pg, const void *rec, char 
         /* Peers block in this all-gather: abort like a failed exchange staging copy. */
         rt_nccl_abort_comm(pg);
         rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "one-shot setup staging copy failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "one-shot setup staging copy failed");
     }
     rt_nccl_mark_launch(st);
     if (g_nccl.ncclAllGather((const void *)(uintptr_t)scratch, (void *)(uintptr_t)(scratch + RT_OS_REC),
                              RT_OS_REC, ncclUint8, pg->nccl_comm, s) != ncclSuccess) {
         rt_nccl_abort_comm(pg);
         rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "one-shot setup all-gather failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "one-shot setup all-gather failed");
     }
     if (st->cu.cuMemcpyDtoHAsync_v2(h + RT_OS_HCTL_RECV, scratch + RT_OS_REC, (size_t)RT_OS_REC * (size_t)pg->world_size,
                                     s) != CUDA_SUCCESS) {

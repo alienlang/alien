@@ -943,8 +943,10 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
           xcrun -sdk macosx metal --version
+          build/alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir build --only metal-msl
           xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
-            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -I. -Iext/ml \
+            -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_MSL \
+            -I. -Iext/ml -Ibuild \
             tests/ml/fixtures/m13_neon_parity_driver.c ext/ml/rt_metal_ops.m \
             -framework Metal -framework Foundation -lm -o build/m13-metal-live
           build/m13-metal-live | tee m13-macos.txt
@@ -955,9 +957,11 @@ jobs:
           #include "ext/ml/rt_metal_ops.h"
           int main(void) { return fputs(rt_metal_msl_source(), stdout) == EOF; }
           EOF
-          xcrun -sdk macosx clang -I. build/m13-emit-msl.c -o build/m13-emit-msl
+          xcrun -sdk macosx clang -DALIEN_ML_HAVE_GENERATED_MSL -I. -Ibuild build/m13-emit-msl.c -o build/m13-emit-msl
           build/m13-emit-msl > build/m13-kernels.metal
+          test -s build/m13-kernels.metal
           xcrun -sdk macosx metal -c build/m13-kernels.metal -o build/m13-kernels.air
+          xcrun -sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror -DALIEN_ML_NO_GEN_MSL=1 -I. -Iext/ml -c ext/ml/rt_metal_ops.m -o build/rt_metal_ops_nomsl.o
           if ! grep -F '[PASS] Live Apple Metal GPU probe' m13-macos.txt; then
             echo '[SKIP] Live Apple Metal GPU parity: Metal device not available; offline MSL compile passed'
           fi
