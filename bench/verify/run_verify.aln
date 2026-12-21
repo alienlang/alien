@@ -3675,6 +3675,12 @@
     (vec "UriCheckedExtracted" 'extracted "bench/verify/uri_checked/UriCheckedExtracted.lean"
          "lib/uri_checked.aln"
          "@manifest:bench/verify/uri_checked/uri_roots.txt")
+    (vec "PemCheckedExtracted" 'extracted "bench/verify/pem_checked/PemCheckedExtracted.lean"
+         "lib/pem_checked.aln"
+         "@manifest:bench/verify/pem_checked/pem_roots.txt")
+    (vec "X509CheckedExtracted" 'extracted "bench/verify/x509_checked/X509CheckedExtracted.lean"
+         "lib/x509_checked.aln"
+         "@manifest:bench/verify/x509_checked/x509_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11031,6 +11037,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict uri_checked Init-only allowlist")))
          ((null (member "UriCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import UriCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "PemCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "PemCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict pem_checked Init-only allowlist")))
+         ((null (member "PemCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import PemCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "X509CheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "X509CheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict x509_checked Init-only allowlist")))
+         ((null (member "X509CheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import X509CheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
