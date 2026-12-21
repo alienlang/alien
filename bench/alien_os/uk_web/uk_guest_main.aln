@@ -1,0 +1,157 @@
+;;; Entry point and event loop of the pure Typed Alien-S web unikernel. Every vCPU enters `uk_main` in 64-bit
+;;; Ring 0 with its per-vCPU region (rdi/rsi), the shared KV region (rdx/rcx) and its virtio-mmio page (r8/r9):
+;;; vCPU 0 builds the KV store and publishes it with a release store, every vCPU brings up its own virtio-net
+;;; device, then polls its RX used ring, dispatching frames to ARP/IPv4/TCP/HTTP, publishing replies in one
+;;; batch per poll, running TCP timers every 10 ms, and (halt mode) re-enabling RX notifications and halting
+;;; when idle.
+
+;; Frame dispatch, RX polling, idle halt and the entry leaf.
+(def uk-main-src () -> list
+  '(;; One received frame at q[rb+12, rb+12+n): unicast-to-us or broadcast, then ARP or IPv4/TCP.
+    (def frame_rx ((q (slice u8 mut)) (s (slice u8)) (rb i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (cnt! q K-S-RX)
+      (if (< n 14) (progn (cnt! q K-S-DETH) (return 0)))
+      (let ((dst i64 (bit-or (load-u32 q (+ rb 12)) (shl (load-u16 q (+ rb 16)) 32)))
+            (ty i64 (load-u16 q (+ rb 24))))
+        (if (and (!= dst (load-u64 q K-H-MAC)) (!= dst 281474976710655))
+          (progn (cnt! q K-S-DETH) (return 0)))
+        (if (= ty 1544) (return (call-leaf arp_rx q rb n)))
+        (if (and (= ty 8) (!= dst 281474976710655))
+          (let ((x i64 (call-leaf ip_rx q rb n)))
+            (if (> x 0) (return (call-leaf tcp_rx q s rb x)))
+            (return 0)))
+        (cnt! q K-S-DETH)
+        (return 0)))
+
+    ;; Drains the whole observed used-ring snapshot (at most K-Q buffers, each one the driver posted), then
+    ;; reposts them all, publishes and kicks once: a buffer is owned by the driver from its completion until the
+    ;; repost, so a duplicate id anywhere in one snapshot traps. Returns the count.
+    (def rx_poll ((q (slice u8 mut)) (s (slice u8)) (mmio (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let* ((used i64 (load-u16 q (+ K-RXU 2)))
+             (last i64 (load-u64 q K-H-RXLAST))
+             (avail i64 (call-leaf used_delta q used last))
+             (n i64 0)
+             (t0 i64 (x64-rdtsc)))
+        (fence-acq)
+        (while (< n avail)
+          (let* ((e i64 (+ (+ K-RXU 4) (shl (bit-and last K-QM) 3)))
+                 (id i64 (load-u32 q e))
+                 (ln i64 (load-u32 q (+ e 4))))
+            (if (>= id K-Q) (return (at q -1)))
+            (call-leaf own_flip q K-RXPOST id 1)
+            (if (and (>= ln 26) (<= ln K-BUF))
+              (call-leaf frame_rx q s (+ K-RXB (shl id K-BUFSH)) (- ln 12))
+              (cnt! q K-S-DETH))
+            (put-u16! q (+ K-RXSTAGE (shl n 1)) id)
+            (set! last (bit-and (+ last 1) 65535))
+            (set! n (+ n 1))))
+        (put-u64! q K-H-RXLAST last)
+        (let ((k i64 0)
+              (av i64 (load-u64 q K-H-RXAV)))
+          (while (< k n)
+            (let ((id i64 (load-u16 q (+ K-RXSTAGE (shl k 1)))))
+              (call-leaf own_flip q K-RXPOST id 0)
+              (put-u16! q (+ (+ K-RXA 4) (shl (bit-and av K-QM) 1)) id)
+              (set! av (bit-and (+ av 1) 65535)))
+            (set! k (+ k 1)))
+          (put-u64! q K-H-RXAV av)
+          (put-u64! q K-H-RXPUB (+ (load-u64 q K-H-RXPUB) n)))
+        (if (> n 0)
+          (progn
+            (call-leaf ring_flush q mmio)
+            (cnt! q K-S-BATCH)
+            (cnt+! q K-S-CYCBUSY (- (x64-rdtsc) t0))))
+        (return n)))
+
+    ;; Halt-mode idle: re-enable RX used-buffer notifications (and TX completions while output is blocked on a
+    ;; full TX ring), re-check both rings, then HLT until vhost signals (the VMM wakes the vCPU from the call
+    ;; eventfds or a 2 ms timer tick).
+    (def idle_halt ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((txblk i64 (load-u64 q K-H-TXBLK)))
+        (put-u16! q K-RXA 0)
+        (if (!= txblk 0) (put-u16! q K-TXA 0))
+        (fence-seq)
+        (if (and (= (load-u16 q (+ K-RXU 2)) (load-u64 q K-H-RXLAST))
+                 (or (= txblk 0) (= (load-u16 q (+ K-TXU 2)) (load-u64 q K-H-TXLAST))))
+          (progn (cnt! q K-S-HALT) (x64-hlt)))
+        (put-u16! q K-RXA 1)
+        (put-u16! q K-TXA 1)
+        (return 0)))
+
+    ;; Per-vCPU state initialization: timer tick, ISN key, port, free connection stack and empty hash buckets.
+    (def uk_state_init ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (!= (load-u64 q K-BP-MAGIC) K-MAGIC) (<= (load-u64 q K-BP-TSCKHZ) 0)) (return -1))
+      (put-u64! q K-H-TICK (load-u64 q K-BP-TSCKHZ))
+      (put-u64! q K-H-ISN (load-u64 q K-BP-SEED))
+      (put-u64! q K-H-PORTBE (call-leaf bswap16 (bit-and (load-u64 q K-BP-PORT) 65535)))
+      (let ((i i64 0))
+        (while (< i K-NCONN)
+          (put-u16! q (+ K-CFREES (shl i 1)) (- (- K-NCONN 1) i))
+          (set! i (+ i 1))))
+      (put-u64! q K-H-CFREE K-NCONN)
+      (let ((j i64 0))
+        (while (< j 2048)
+          (put-u64! q (+ K-HASH j) 0)
+          (set! j (+ j 8))))
+      (return 0))
+
+    ;; Optional exit-cost calibration: mean TSC cycles of 64 QueueNotify writes the kernel absorbs (ioeventfd,
+    ;; value 127) and of 64 writes that exit to the VMM (value 126, no ioeventfd match).
+    (def uk_calibrate ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (or (< (len q) K-QLEN) (< (len mmio) 512)) (return (at q -1)))
+      (let ((i i64 0)
+            (t0 i64 (x64-rdtsc)))
+        (while (< i 64)
+          (mmio-put-u32! mmio K-M-NOTIFY 127)
+          (set! i (+ i 1)))
+        (let ((t1 i64 (x64-rdtsc)))
+          (set! i 0)
+          (while (< i 64)
+            (mmio-put-u32! mmio K-M-NOTIFY 126)
+            (set! i (+ i 1)))
+          (put-u64! q K-CAL-K (shr (- t1 t0) 6))
+          (put-u64! q K-CAL-U (shr (- (x64-rdtsc) t1) 6))
+          (return 0))))
+
+    ;; Entry: initialize, build or await the KV store, bring up virtio-net, report ready, then serve forever.
+    (def uk_main ((q (slice u8 mut)) (s (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (or (< (len q) K-QLEN) (< (len s) K-SLEN) (< (len mmio) 512)) (return (at q -1)))
+      (let ((vcpu i64 (bit-and (load-u64 q K-BP-VCPU) 255)))
+        (if (!= (call-leaf uk_state_init q) 0)
+          (progn (x64-out32! K-EVPORT (+ K-EV-FATAL vcpu)) (x64-hlt) (return 0)))
+        (if (= vcpu 0)
+          (progn (call-leaf kv_init s) (atomic-store-rel-u64! s K-SH-READY 1))
+          (while (= (atomic-load-acq-u64 s K-SH-READY) 0)
+            (fence-acq)))
+        (if (!= (call-leaf vnet_init mmio q) 0)
+          (progn (x64-out32! K-EVPORT (+ K-EV-FATAL vcpu)) (x64-hlt) (return 0)))
+        ;; Barrier: every vCPU's device (and so every TAP queue) is live before any vCPU reports ready.
+        (atomic-xadd-u64! s K-SH-UP 1)
+        (while (< (atomic-load-acq-u64 s K-SH-UP) (load-u64 q K-BP-NCPU))
+          (fence-acq))
+        (if (= vcpu 0) (progn (call-leaf arp_announce q) (call-leaf ring_flush q mmio)))
+        (if (= (load-u64 q K-BP-CAL) 1) (call-leaf uk_calibrate q mmio))
+        (x64-out32! K-EVPORT (+ K-EV-READY vcpu))
+        (let ((halt i64 (load-u64 q K-BP-MODE))
+              (start i64 (x64-rdtsc)))
+          (put-u64! q K-H-TMR start)
+          (while (= 1 1)
+            (let ((now i64 (x64-rdtsc)))
+              (put-u64! q K-H-NOW now)
+              (put-u64! q K-S-CYCTOT (- now start))
+              (if (> (- now (load-u64 q K-H-TMR)) (* 10 (load-u64 q K-H-TICK)))
+                (progn
+                  (put-u64! q K-H-TMR now)
+                  (if (> (call-leaf tcp_timers q) 0) (call-leaf ring_flush q mmio))))
+              (if (and (!= (load-u64 q K-H-TXBLK) 0) (> (call-leaf tcp_resume q) 0))
+                (call-leaf ring_flush q mmio))
+              (if (= (call-leaf rx_poll q s mmio) 0)
+                (progn
+                  (cnt! q K-S-POLL)
+                  (if (= halt 1) (call-leaf idle_halt q))))))))
+      (return 0))))

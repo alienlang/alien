@@ -241,21 +241,24 @@ static void *worker_fn(void *arg) {
     return NULL;
 }
 
+/* Usage: bench_web_c <http|alnr> [port] [workers]; workers (1..64) defaults to 4. */
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "alnr") == 0) g_mode_alnr = 1;
     if (argc > 2) g_port = atoi(argv[2]);
+    int nw = argc > 3 ? atoi(argv[3]) : 4;
+    if (nw < 1 || nw > 64) { fprintf(stderr, "workers must be 1..64\n"); return 2; }
     for (int i = 0; i < 10000; i++) {
         g_kv[i] = malloc(32);
         snprintf(g_kv[i], 32, "val-%d-tier%d", i, i & 7);
     }
-    int lfds[4];
+    int lfds[64];
     int bound = g_port;
-    for (int i = 0; i < 4; i++) lfds[i] = make_listener(i == 0 ? g_port : bound, &bound);
+    for (int i = 0; i < nw; i++) lfds[i] = make_listener(i == 0 ? g_port : bound, &bound);
     if (g_mode_alnr) printf("READY %d 1 1\n", bound);
     else printf("READY %d\n", bound);
     fflush(stdout);
-    pthread_t th[3];
-    for (int i = 0; i < 3; i++) pthread_create(&th[i], NULL, worker_fn, &lfds[i + 1]);
+    pthread_t th[64];
+    for (int i = 1; i < nw; i++) pthread_create(&th[i], NULL, worker_fn, &lfds[i]);
     worker_fn(&lfds[0]);
     return 0;
 }
