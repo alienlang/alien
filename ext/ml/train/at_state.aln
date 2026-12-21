@@ -1,0 +1,475 @@
+;;; ext/ml/train/at_state.aln -- AtEngine struct layout, slab accessors, kernel launch & 64-slot FFI handle registry.
+;;;
+;;; Uses h100_cu_reg_buf() (8 KiB static BSS in shared h100_cu_driver.c, +0 C LOC) for the 64-slot
+;;; generation-checked refcounted FFI handle registry (64 B header + 64 * 96 B = 6,208 B <= 8,192 B).
+;;; All registry locks mask pthread cancellation BEFORE locking and restore strictly AFTER unlocking.
+
+(module at_state
+  (import at_cuda_ffi :as cu)
+  (export
+    ENG_BYTES ENG_CFG ENG_PLAN ENG_SUB ENG_MO ENG_PL ENG_CL ENG_IL
+    ENG_SLAB ENG_LT_H ENG_LT_WS ENG_LT_WSB ENG_LT_DET
+    ENG_S_H2D ENG_S_COMP ENG_EV_H2D0 ENG_EV_H2D1 ENG_EV_SF0 ENG_EV_SF1
+    ENG_EV_OD0 ENG_EV_OD1 ENG_EV_T0 ENG_EV_T1
+    ENG_PIN_IN0 ENG_PIN_IN1 ENG_PIN_OUT0 ENG_PIN_OUT1 ENG_PIN_OSC0 ENG_PIN_OSC1
+    ENG_G_STEP0 ENG_G_STEP1 ENG_G_MF0 ENG_G_MF1 ENG_G_MN0 ENG_G_MN1 ENG_G_OPT0 ENG_G_OPT1
+    ENG_GRAPHS_CAP ENG_SM_ARCH ENG_SM_COUNT ENG_USE_FA3
+    ENG_POISONED ENG_PEND_PROBE ENG_PROBE_SLOT ENG_PROBE_VT ENG_WIN_CTR ENG_BUSY
+    ENG_MOD1 ENG_MOD2 ENG_MOD3 ENG_MOD4 ENG_HAS_PRIM ENG_CTX
+    ENG_RADIX_A ENG_RADIX_B ENG_RADIX_CNT
+    ENG_BASE_TABS ENG_BASE_NTAB ENG_BASE_LEL ENG_LORA_TABS ENG_LORA_NTAB ENG_LORA_LEL
+    ENG_LAST_MET ENG_VRAM_ST ENG_STATE_MU
+    ENG_KARG ENG_SCR ENG_LT_HEUR_SCR ENG_BF16_CACHE ENG_FP8_CACHE
+    ENG_MET_SCR ENG_TIMING_SCR ENG_CTX_SCR
+    BF16_CACHE_SLOTS BF16_SLOT_SZ FP8_CACHE_SLOTS FP8_SLOT_SZ
+    at-cfg-i32 at-cfg-f32 at-cfg-u64 at-cfg-u64-int at-plan-u64 at-mo-u64 at-pl-u64 at-cl-u64 at-il-u64
+    at-w-model-bf16 at-w-train-bf16 at-w-master-f32 at-grad-f32 at-adam-m-f32 at-adam-v-f32
+    at-lw-ptr at-hw-ptr at-persist-ptr at-ckpt-layer-base at-in-slot-base at-out-slot-ptr
+    at-opt-sc-ptr at-optim-state-ptr
+    at-w-fp8-layer at-w-fp8-t-layer at-fp8-w-inv-scale at-fp8-w-amax
+    at-fp8-scratch-amax at-fp8-scratch-inv-scale at-fp8-work-buf
+    at-karg-u64 at-karg-u32 at-karg-f32 at-klaunch
+    at-destroy-graphs at-poison-and-drain at-with-eng-ctx at-eng-ctx-enter at-eng-ctx-leave
+    at-try-busy-enter at-busy-leave at-eng-is-poisoned at-eng-get-pend-probe
+    at-eng-set-pend-probe at-eng-can-acquire-window
+    at-set-last-metrics at-get-last-metrics
+    REG_SLOT_SZ SLOT_ENG SLOT_GEN SLOT_RC SLOT_CLOSING SLOT_COMMIT SLOT_LEASE
+    SLOT_WIN_IDS SLOT_WIN_TGTS SLOT_WIN_LPO SLOT_WIN_ADV SLOT_WIN_TOKS
+    at-encode-handle at-decode-handle at-reg-insert at-reg-acquire at-reg-release
+    at-reg-slot-ptr at-slot-gen-val at-reg-claim-destroy at-reg-next-lease)
+
+  ;; ============================================================================
+  ;; AtEngine struct byte layout (flat calloc'd buffer, 8-byte aligned throughout)
+  ;; ============================================================================
+  (def ENG_CFG () -> i64 0) ;; AtConfig (176 B: 0..175)
+  (def ENG_PLAN () -> i64 176) ;; AtArenaPlan (1136 B: 176..1311)
+  (def ENG_SUB () -> i64 1312) ;; AtSublayoutsBundle (672 B: 1312..1983)
+  (def ENG_MO () -> i64 1312) ;; AtModelOffsets (312 B)
+  (def ENG_PL () -> i64 1624) ;; AtPersistLayout (128 B)
+  (def ENG_CL () -> i64 1752) ;; AtCkptLayerLayout (144 B)
+  (def ENG_IL () -> i64 1896) ;; AtInputSlotLayout (56 B)
+
+  (def ENG_SLAB () -> i64 1984)
+  (def ENG_LT_H () -> i64 1992)
+  (def ENG_LT_WS () -> i64 2000)
+  (def ENG_LT_WSB () -> i64 2008)
+  (def ENG_LT_DET () -> i64 2016)
+  (def ENG_S_H2D () -> i64 2024)
+  (def ENG_S_COMP () -> i64 2032)
+  (def ENG_EV_H2D0 () -> i64 2040)
+  (def ENG_EV_H2D1 () -> i64 2048)
+  (def ENG_EV_SF0 () -> i64 2056)
+  (def ENG_EV_SF1 () -> i64 2064)
+  (def ENG_EV_OD0 () -> i64 2072)
+  (def ENG_EV_OD1 () -> i64 2080)
+  (def ENG_EV_T0 () -> i64 2088)
+  (def ENG_EV_T1 () -> i64 2096)
+  (def ENG_PIN_IN0 () -> i64 2104)
+  (def ENG_PIN_IN1 () -> i64 2112)
+  (def ENG_PIN_OUT0 () -> i64 2120)
+  (def ENG_PIN_OUT1 () -> i64 2128)
+  (def ENG_PIN_OSC0 () -> i64 2136)
+  (def ENG_PIN_OSC1 () -> i64 2144)
+  (def ENG_G_STEP0 () -> i64 2152)
+  (def ENG_G_STEP1 () -> i64 2160)
+  (def ENG_G_MF0 () -> i64 2168)
+  (def ENG_G_MF1 () -> i64 2176)
+  (def ENG_G_MN0 () -> i64 2184)
+  (def ENG_G_MN1 () -> i64 2192)
+  (def ENG_G_OPT0 () -> i64 2200)
+  (def ENG_G_OPT1 () -> i64 2208)
+  (def ENG_GRAPHS_CAP () -> i64 2216)
+  (def ENG_SM_ARCH () -> i64 2224)
+  (def ENG_SM_COUNT () -> i64 2232)
+  (def ENG_USE_FA3 () -> i64 2240)
+  (def ENG_POISONED () -> i64 2248)
+  (def ENG_PEND_PROBE () -> i64 2256)
+  (def ENG_PROBE_SLOT () -> i64 2264)
+  (def ENG_PROBE_VT () -> i64 2272)
+  (def ENG_WIN_CTR () -> i64 2280)
+  (def ENG_BUSY () -> i64 2288)
+  (def ENG_MOD1 () -> i64 2296)
+  (def ENG_MOD2 () -> i64 2304)
+  (def ENG_MOD3 () -> i64 2312)
+  (def ENG_MOD4 () -> i64 2320)
+  (def ENG_HAS_PRIM () -> i64 2328)
+  (def ENG_CTX () -> i64 2336)
+  (def ENG_RADIX_A () -> i64 2344)
+  (def ENG_RADIX_B () -> i64 2352)
+  (def ENG_RADIX_CNT () -> i64 2360)
+  (def ENG_BASE_TABS () -> i64 2368)
+  (def ENG_BASE_NTAB () -> i64 2376)
+  (def ENG_BASE_LEL () -> i64 2384)
+  (def ENG_LORA_TABS () -> i64 2392)
+  (def ENG_LORA_NTAB () -> i64 2400)
+  (def ENG_LORA_LEL () -> i64 2408)
+  (def ENG_LAST_MET () -> i64 2416) ;; AtStepMetrics (104 B: 2416..2519)
+  (def ENG_VRAM_ST () -> i64 2528) ;; AtVramStats (80 B: 2528..2607)
+  (def ENG_STATE_MU () -> i64 2608) ;; pthread_mutex_t (64 B: 2608..2671)
+  (def ENG_KARG () -> i64 2672) ;; 32*8 B vals + 32*8 B ptrs = 512 B (2672..3183)
+  (def ENG_SCR () -> i64 3184) ;; 256 B scratch (3184..3439)
+  (def ENG_LT_HEUR_SCR () -> i64 3440) ;; 16 * 120 B = 1920 B (3440..5359)
+
+  ;; Open-addressed O(1) cuBLASLt plan caches (zero heap alloc during capture)
+  (def BF16_CACHE_SLOTS () -> i64 512)
+  (def BF16_SLOT_SZ () -> i64 160) ;; 8 valid + 32 key + 40 descs + 64 algo + 8 has_algo + 8 pad
+  (def ENG_BF16_CACHE () -> i64 5360) ;; 512 * 160 = 81920 B (5360..87279)
+
+  ;; FP8 TN cache sized to 4096 slots (<= 52% load factor even at max valid num_layers=256).
+  (def FP8_CACHE_SLOTS () -> i64 4096)
+  (def FP8_SLOT_SZ () -> i64 168) ;; 8 valid + 40 key + 40 descs + 64 algo + 8 has_algo + 8 pad
+  (def ENG_FP8_CACHE () -> i64 87280) ;; 4096 * 168 = 688128 B (87280..775407)
+  (def ENG_MET_SCR () -> i64 775408) ;; 128 B preallocated AtStepMetrics scratch (zero step heap alloc)
+  (def ENG_TIMING_SCR () -> i64 775536) ;; 32 B preallocated clock_gettime / event timing scratch
+  (def ENG_CTX_SCR () -> i64 775568) ;; 16 B preallocated cuCtxPopCurrent scratch (OOM-infallible)
+  (def ENG_BYTES () -> i64 775600)
+
+  ;; Typed field readers
+  (def at-cfg-i32 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i32 eng (fx+ (ENG_CFG) off)))
+  (def at-cfg-f32 ((eng int) (off i64)) -> f64 !ffi (ffi-read-f32 eng (fx+ (ENG_CFG) off)))
+  (def at-cfg-u64 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i64 eng (fx+ (ENG_CFG) off)))
+  (def at-cfg-u64-int ((eng int) (off i64)) -> int !ffi (ffi-read-u64 eng (fx+ (ENG_CFG) off)))
+  (def at-plan-u64 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i64 eng (fx+ (ENG_PLAN) off)))
+  (def at-mo-u64 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i64 eng (fx+ (ENG_MO) off)))
+  (def at-pl-u64 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i64 eng (fx+ (ENG_PL) off)))
+  (def at-cl-u64 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i64 eng (fx+ (ENG_CL) off)))
+  (def at-il-u64 ((eng int) (off i64)) -> i64 !ffi (ffi-read-i64 eng (fx+ (ENG_IL) off)))
+
+  ;; Slab device pointer accessors (exact AtArenaPlan offsets)
+  (def at-w-model-bf16 ((eng int)) -> int !ffi
+    (let ((slab (ffi-read-u64 eng (ENG_SLAB))))
+      (+ slab (if (fx= (at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)) (at-plan-u64 eng 56) (at-plan-u64 eng 40)))))
+  (def at-w-train-bf16 ((eng int)) -> int !ffi (+ (ffi-read-u64 eng (ENG_SLAB)) (at-plan-u64 eng 56)))
+  (def at-w-master-f32 ((eng int)) -> int !ffi (+ (ffi-read-u64 eng (ENG_SLAB)) (at-plan-u64 eng 72)))
+  (def at-grad-f32 ((eng int)) -> int !ffi (+ (ffi-read-u64 eng (ENG_SLAB)) (at-plan-u64 eng 88)))
+  (def at-adam-m-f32 ((eng int)) -> int !ffi (+ (ffi-read-u64 eng (ENG_SLAB)) (at-plan-u64 eng 104)))
+  (def at-adam-v-f32 ((eng int)) -> int !ffi (+ (ffi-read-u64 eng (ENG_SLAB)) (at-plan-u64 eng 120)))
+
+  (def at-lw-ptr ((eng int) (idx i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB))
+       (fx+ (at-plan-u64 eng 232) (at-plan-u64 eng (fx+ 248 (fx* idx 24))))))
+
+  (def at-hw-ptr ((eng int) (idx i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB))
+       (fx+ (at-plan-u64 eng 232) (at-plan-u64 eng (fx+ 1016 (fx* idx 24))))))
+
+  (def at-persist-ptr ((eng int) (sub-off i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 152) sub-off)))
+
+  (def at-ckpt-layer-base ((eng int) (l i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 136) (fx* l (at-cl-u64 eng 136)))))
+
+  (def at-in-slot-base ((eng int) (s i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (if (fx= s 0) (at-plan-u64 eng 168) (at-plan-u64 eng 184))))
+
+  (def at-out-slot-ptr ((eng int) (s i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (if (fx= s 0) (at-plan-u64 eng 200) (at-plan-u64 eng 216))))
+
+  (def at-opt-sc-ptr ((eng int) (os i64)) -> int !ffi
+    (at-persist-ptr eng (if (fx= os 0) (at-pl-u64 eng 88) (at-pl-u64 eng 96))))
+
+  (def at-optim-state-ptr ((eng int)) -> int !ffi
+    (at-persist-ptr eng (at-pl-u64 eng 104)))
+
+  ;; Hopper FP8 slab accessors (plan: off_w_fp8=1064, off_w_fp8_t=1080, off_fp8_scales=1096, off_fp8_work=1112)
+  (def at-w-fp8-layer ((eng int) (l i64) (proj-off i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1064) (fx+ (fx* l (at-mo-u64 eng 296)) proj-off))))
+
+  (def at-w-fp8-t-layer ((eng int) (l i64) (proj-off i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1080) (fx+ (fx* l (at-mo-u64 eng 296)) proj-off))))
+
+  (def at-fp8-w-inv-scale ((eng int) (l i64) (pidx i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1096) (fx* (fx+ (fx* l 4) pidx) 4))))
+
+  (def at-fp8-w-amax ((eng int) (li i64) (pidx i64)) -> int !ffi
+    (let ((nL (at-cfg-i32 eng 16)))
+      (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1096) (fx* (fx+ (fx* nL 4) (fx+ (fx* li 4) pidx)) 4)))))
+
+  (def at-fp8-scratch-amax ((eng int) (slot i64)) -> int !ffi
+    (let ((L (at-cfg-i32 eng 16)))
+      (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1096) (fx* (fx+ (fx* L 8) slot) 4)))))
+
+  (def at-fp8-scratch-inv-scale ((eng int) (slot i64)) -> int !ffi
+    (let ((L (at-cfg-i32 eng 16)))
+      (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1096) (fx* (fx+ (fx+ (fx* L 8) 32) slot) 4)))))
+
+  (def at-fp8-work-buf ((eng int) (idx i64)) -> int !ffi
+    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1112) (fx* idx (at-mo-u64 eng 304)))))
+
+  ;; Zero-alloc kernel argument packing into ENG_KARG (32 vals at +0, 32 ptrs at +256)
+  (def at-karg-u64 ((eng int) (i i64) (v int)) -> i64 !ffi
+    (let ((vp (+ eng (fx+ (ENG_KARG) (fx* i 8))))
+          (pp (+ eng (fx+ (fx+ (ENG_KARG) 256) (fx* i 8)))))
+      (ffi-write-u64 vp 0 v) (ffi-write-u64 pp 0 vp) 0))
+
+  (def at-karg-u32 ((eng int) (i i64) (v i64)) -> i64 !ffi
+    (let ((vp (+ eng (fx+ (ENG_KARG) (fx* i 8))))
+          (pp (+ eng (fx+ (fx+ (ENG_KARG) 256) (fx* i 8)))))
+      (ffi-write-i32 vp 0 v) (ffi-write-u64 pp 0 vp) 0))
+
+  (def at-karg-f32 ((eng int) (i i64) (v f64)) -> i64 !ffi
+    (let ((vp (+ eng (fx+ (ENG_KARG) (fx* i 8))))
+          (pp (+ eng (fx+ (fx+ (ENG_KARG) 256) (fx* i 8)))))
+      (ffi-write-f32 vp 0 v) (ffi-write-u64 pp 0 vp) 0))
+
+  (def at-klaunch ((eng int) (mod-tok i64) (fn str) (gx i64) (gy i64) (gz i64)
+                   (bx i64) (by i64) (bz i64) (sm i64) (st int)) -> i64 !ffi
+    (cu/at-drv-launch mod-tok fn gx gy gz bx by bz sm st (+ eng (fx+ (ENG_KARG) 256))))
+
+  ;; Graph destruction retaining unresolved handles if cuGraphExecDestroy fails.
+  (def- del-ge-slot ((eng int) (off i64)) -> i64 !ffi
+    (let ((ge (ffi-read-u64 eng off)))
+      (if (= ge 0) 0
+        (let ((r (cu/cu-graph-exec-del ge)))
+          (if (fx= r 0) (ffi-write-u64 eng off 0)) r))))
+
+  (def at-destroy-graphs ((eng int)) -> i64 !ffi
+    (let* ((e0 (del-ge-slot eng (ENG_G_STEP0)))
+           (e1 (del-ge-slot eng (ENG_G_STEP1)))
+           (e2 (del-ge-slot eng (ENG_G_MF0)))
+           (e3 (del-ge-slot eng (ENG_G_MF1)))
+           (e4 (del-ge-slot eng (ENG_G_MN0)))
+           (e5 (del-ge-slot eng (ENG_G_MN1)))
+           (e6 (del-ge-slot eng (ENG_G_OPT0)))
+           (e7 (del-ge-slot eng (ENG_G_OPT1))))
+      (ffi-write-i32 eng (ENG_GRAPHS_CAP) 0)
+      (cond ((not (fx= e0 0)) e0) ((not (fx= e1 0)) e1) ((not (fx= e2 0)) e2) ((not (fx= e3 0)) e3)
+            ((not (fx= e4 0)) e4) ((not (fx= e5 0)) e5) ((not (fx= e6 0)) e6) (t e7))))
+
+  ;; Marks engine poisoned and drains streams (synchronized via state_mu).
+  (def at-poison-and-drain ((eng int)) -> i64 !ffi
+    (let ((mu (+ eng (ENG_STATE_MU))))
+      (cu/c-mu-lock mu) (ffi-write-i32 eng (ENG_POISONED) 1) (cu/c-mu-unlock mu))
+    (cu/cu-stream-sync (ffi-read-u64 eng (ENG_S_H2D)))
+    (cu/cu-stream-sync (ffi-read-u64 eng (ENG_S_COMP))) 0)
+
+  ;; Allocation-free CUDA context enter/leave helpers (no closure allocation on hot paths).
+  ;; Returns 1 if ctx was pushed, 0 if ctx == 0 (no push needed), or AT_ERR_CUDA on push failure.
+  (def at-eng-ctx-enter ((eng int)) -> i64 !ffi
+    (let ((ctx (ffi-read-u64 eng (ENG_CTX))))
+      (cond
+        ((= ctx 0) 0)
+        ((fx= (cu/cu-ctx-push ctx) 0) 1)
+        (t (cu/AT_ERR_CUDA)))))
+
+  (def at-eng-ctx-leave ((eng int) (pushed i64) (rc i64)) -> i64 !ffi
+    (if (fx= pushed 0) rc
+      (let ((po (cu/cu-ctx-pop-at (+ eng (ENG_CTX_SCR)))))
+        (if (and (fx= rc 0) (not (fx= po 0))) (cu/AT_ERR_CUDA) rc))))
+
+  ;; Scoped CUDA context bind/restore preserving caller context (zero-alloc OOM-infallible pop).
+  (def at-with-eng-ctx ((eng int) (body (fn () i64 !ffi))) -> i64 !ffi
+    (let ((p (at-eng-ctx-enter eng)))
+      (if (fx< p 0) p (at-eng-ctx-leave eng p (body)))))
+
+  ;; Thread-safe state guards under ENG_STATE_MU (lock order: at-reg-mu -> ENG_STATE_MU, acyclic).
+  (def at-try-busy-enter ((eng int)) -> bool !ffi
+    (let* ((mu (+ eng (ENG_STATE_MU)))
+           (_ (cu/c-mu-lock mu))
+           (cur (ffi-read-i32 eng (ENG_BUSY)))
+           (ok (fx= cur 0)))
+      (if ok (ffi-write-i32 eng (ENG_BUSY) 1))
+      (cu/c-mu-unlock mu) ok))
+
+  (def at-busy-leave ((eng int)) -> i64 !ffi
+    (let ((mu (+ eng (ENG_STATE_MU))))
+      (cu/c-mu-lock mu) (ffi-write-i32 eng (ENG_BUSY) 0) (cu/c-mu-unlock mu) 0))
+
+  (def at-eng-is-poisoned ((eng int)) -> bool !ffi
+    (let* ((mu (+ eng (ENG_STATE_MU)))
+           (_ (cu/c-mu-lock mu))
+           (v (ffi-read-i32 eng (ENG_POISONED))))
+      (cu/c-mu-unlock mu) (not (fx= v 0))))
+
+  (def at-eng-get-pend-probe ((eng int)) -> i64 !ffi
+    (let* ((mu (+ eng (ENG_STATE_MU)))
+           (_ (cu/c-mu-lock mu))
+           (v (ffi-read-i32 eng (ENG_PEND_PROBE))))
+      (cu/c-mu-unlock mu) v))
+
+  (def at-eng-set-pend-probe ((eng int) (v i64)) -> i64 !ffi
+    (let ((mu (+ eng (ENG_STATE_MU))))
+      (cu/c-mu-lock mu) (ffi-write-i32 eng (ENG_PEND_PROBE) v) (cu/c-mu-unlock mu) 0))
+
+  (def at-eng-can-acquire-window ((eng int)) -> bool !ffi
+    (let* ((mu (+ eng (ENG_STATE_MU)))
+           (_ (cu/c-mu-lock mu))
+           (ok (and (fx= (ffi-read-i32 eng (ENG_BUSY)) 0)
+                    (fx= (ffi-read-i32 eng (ENG_POISONED)) 0)
+                    (fx= (ffi-read-i32 eng (ENG_PEND_PROBE)) 0))))
+      (cu/c-mu-unlock mu) ok))
+
+  (def at-set-last-metrics ((eng int) (src int)) -> i64 !ffi
+    (let ((mu (+ eng (ENG_STATE_MU))))
+      (cu/c-mu-lock mu) (cu/c-memcpy (+ eng (ENG_LAST_MET)) src 104) (cu/c-mu-unlock mu) 0))
+
+  (def at-get-last-metrics ((eng int) (dst int)) -> i64 !ffi
+    (let ((mu (+ eng (ENG_STATE_MU))))
+      (cu/c-mu-lock mu) (cu/c-memcpy dst (+ eng (ENG_LAST_MET)) 104) (cu/c-mu-unlock mu) 0))
+
+  ;; ============================================================================
+  ;; 64-slot FFI handle registry in shared h100_cu_reg_buf() (8 KiB static BSS)
+  ;; Total footprint: 64 + 64 * 96 = 6,208 B <= 8,192 B (1,984 B headroom).
+  ;; Layout:
+  ;;   0..7:     i64 next_lease_token (starts at 0 -> treated as 1)
+  ;;   64..6207: 64 slots x 96 B each (8-byte aligned; used fields 0..71):
+  ;;     +0:  u64 eng
+  ;;     +8:  i32 gen (0 -> treated as 1)
+  ;;     +12: i32 refcount
+  ;;     +16: i32 closing
+  ;;     +20: i32 lease_committing
+  ;;     +24: i64 active_lease_token
+  ;;     +32: u64 host_win_ids
+  ;;     +40: u64 host_win_targets
+  ;;     +48: u64 host_win_lp_old
+  ;;     +56: u64 host_win_adv
+  ;;     +64: i64 window_tokens
+  ;; ============================================================================
+  (def REG_SLOTS_OFF () -> i64 64)
+  (def REG_SLOT_SZ () -> i64 96)
+  (def SLOT_ENG () -> i64 0)
+  (def SLOT_GEN () -> i64 8)
+  (def SLOT_RC () -> i64 12)
+  (def SLOT_CLOSING () -> i64 16)
+  (def SLOT_COMMIT () -> i64 20)
+  (def SLOT_LEASE () -> i64 24)
+  (def SLOT_WIN_IDS () -> i64 32)
+  (def SLOT_WIN_TGTS () -> i64 40)
+  (def SLOT_WIN_LPO () -> i64 48)
+  (def SLOT_WIN_ADV () -> i64 56)
+  (def SLOT_WIN_TOKS () -> i64 64)
+
+  (def at-reg-slot-ptr ((idx i64)) -> int !ffi
+    (+ (cu/at-reg-buf) (fx+ (REG_SLOTS_OFF) (fx* idx (REG_SLOT_SZ)))))
+
+  (def at-slot-gen-val ((sl int)) -> i64 !ffi
+    (let ((g (fxand (ffi-read-i32 sl (SLOT_GEN)) 4294967295))) (if (fx= g 0) 1 g)))
+
+  (def at-encode-handle ((idx i64) (gen i64)) -> i64
+    (fxor (fxshl (fxand gen 4294967295) 16) (fxand idx 65535)))
+
+  ;; Returns (vec ok idx gen) matching at_ffi_decode_handle exactly.
+  (def at-decode-handle ((h i64)) -> (vec i64)
+    (cond
+      ((fx<= h 0) (vec 0 0 0))
+      ((not (fx= (fxshr h 48) 0)) (vec 0 0 0))
+      (t
+       (let ((idx (fxand h 65535)) (gen (fxand (fxshr h 16) 4294967295)))
+         (if (or (fx< idx 0) (fx>= idx (cu/AT_FFI_MAX_HANDLES)) (fx= gen 0))
+           (vec 0 0 0)
+           (vec 1 idx gen))))))
+
+  (def- find-free-slot ((i i64)) -> i64 !ffi
+    (if (fx>= i (cu/AT_FFI_MAX_HANDLES)) -1
+      (let ((sl (at-reg-slot-ptr i)))
+        (if (and (= (ffi-read-u64 sl (SLOT_ENG)) 0)
+                 (fx= (ffi-read-i32 sl (SLOT_RC)) 0)
+                 (fx= (ffi-read-i32 sl (SLOT_CLOSING)) 0))
+          i
+          (find-free-slot (fx+ i 1))))))
+
+  ;; Inserts (eng, staging ptrs, win_toks) into first free slot; returns positive handle or AT_ERR_HANDLE.
+  (def at-reg-insert ((eng int) (ids int) (tgts int) (lpo int) (adv int) (wtoks i64)) -> i64 !ffi
+    (let ((old-c (cu/c-cancel-off)) (mu (cu/at-reg-mu)))
+      (cu/c-mu-lock mu)
+      (let* ((idx (find-free-slot 0))
+             (h (if (fx< idx 0) (cu/AT_ERR_HANDLE)
+                  (let* ((sl (at-reg-slot-ptr idx))
+                         (g (at-slot-gen-val sl)))
+                    (ffi-write-i32 sl (SLOT_GEN) g)
+                    (ffi-write-u64 sl (SLOT_ENG) eng)
+                    (ffi-write-i32 sl (SLOT_RC) 0)
+                    (ffi-write-i32 sl (SLOT_CLOSING) 0)
+                    (ffi-write-i32 sl (SLOT_COMMIT) 0)
+                    (ffi-write-i64 sl (SLOT_LEASE) 0)
+                    (ffi-write-u64 sl (SLOT_WIN_IDS) ids)
+                    (ffi-write-u64 sl (SLOT_WIN_TGTS) tgts)
+                    (ffi-write-u64 sl (SLOT_WIN_LPO) lpo)
+                    (ffi-write-u64 sl (SLOT_WIN_ADV) adv)
+                    (ffi-write-i64 sl (SLOT_WIN_TOKS) wtoks)
+                    (at-encode-handle idx g)))))
+        (cu/c-mu-unlock mu)
+        (cu/c-cancel-on old-c) h)))
+
+  ;; Masks cancellation BEFORE locking reg mutex and increments slot refcount.
+  ;; Returns (vec ok slot-ptr old-cancel); on miss, restores cancel after unlock.
+  (def at-reg-acquire ((h i64)) -> (vec int) !ffi
+    (let ((dec (at-decode-handle h)))
+      (if (fx= (at dec 0) 0) (vec 0 0 0)
+        (let ((idx (at dec 1)) (wg (at dec 2)) (old-c (cu/c-cancel-off)) (mu (cu/at-reg-mu)))
+          (cu/c-mu-lock mu)
+          (let* ((sl (at-reg-slot-ptr idx))
+                 (eng (ffi-read-u64 sl (SLOT_ENG)))
+                 (gen (at-slot-gen-val sl))
+                 (cl (ffi-read-i32 sl (SLOT_CLOSING)))
+                 (ok (and (not (= eng 0)) (fx= gen wg) (fx= cl 0))))
+            (if ok
+              (progn
+                (ffi-write-i32 sl (SLOT_RC) (fx+ (ffi-read-i32 sl (SLOT_RC)) 1))
+                (cu/c-mu-unlock mu)
+                (vec 1 sl old-c))
+              (progn
+                (cu/c-mu-unlock mu)
+                (cu/c-cancel-on old-c)
+                (vec 0 0 0))))))))
+
+  (def at-reg-release ((sl int) (old-c i64)) -> i64 !ffi
+    (let ((mu (cu/at-reg-mu)) (cv (cu/at-reg-cv)))
+      (cu/c-mu-lock mu)
+      (let ((nr (fx- (ffi-read-i32 sl (SLOT_RC)) 1)))
+        (ffi-write-i32 sl (SLOT_RC) nr)
+        (if (and (fx= nr 0) (not (fx= (ffi-read-i32 sl (SLOT_CLOSING)) 0)))
+          (cu/c-cv-broadcast cv)))
+      (cu/c-mu-unlock mu)
+      (cu/c-cancel-on old-c) 0))
+
+  ;; Claims slot for destroy: rejects BUSY if lease active/committing, drains refcount == 0, retires slot.
+  ;; Returns (vec status eng ids tgts lpo adv old-c) where status=0 on claim, else AT_ERR_HANDLE / AT_ERR_BUSY.
+  (def- wait-rc-zero ((sl int) (mu int) (cv int)) -> i64 !ffi
+    (if (fx= (ffi-read-i32 sl (SLOT_RC)) 0) 0
+      (progn (cu/c-cv-wait cv mu) (wait-rc-zero sl mu cv))))
+
+  (def at-reg-claim-destroy ((h i64)) -> (vec int) !ffi
+    (let ((dec (at-decode-handle h)))
+      (if (fx= (at dec 0) 0) (vec (cu/AT_ERR_HANDLE) 0 0 0 0 0 0)
+        (let ((idx (at dec 1)) (wg (at dec 2)) (old-c (cu/c-cancel-off))
+              (mu (cu/at-reg-mu)) (cv (cu/at-reg-cv)))
+          (cu/c-mu-lock mu)
+          (let* ((sl (at-reg-slot-ptr idx))
+                 (eng (ffi-read-u64 sl (SLOT_ENG)))
+                 (gen (at-slot-gen-val sl))
+                 (cl (ffi-read-i32 sl (SLOT_CLOSING))))
+            (cond
+              ((or (= eng 0) (not (fx= gen wg)) (not (fx= cl 0)))
+               (cu/c-mu-unlock mu) (cu/c-cancel-on old-c) (vec (cu/AT_ERR_HANDLE) 0 0 0 0 0 0))
+              ((or (not (fx= (ffi-read-i64 sl (SLOT_LEASE)) 0))
+                   (not (fx= (ffi-read-i32 sl (SLOT_COMMIT)) 0)))
+               (cu/c-mu-unlock mu) (cu/c-cancel-on old-c) (vec (cu/AT_ERR_BUSY) 0 0 0 0 0 0))
+              (t
+               (ffi-write-i32 sl (SLOT_CLOSING) 1)
+               (wait-rc-zero sl mu cv)
+               (let* ((ids (ffi-read-u64 sl (SLOT_WIN_IDS)))
+                      (tgts (ffi-read-u64 sl (SLOT_WIN_TGTS)))
+                      (lpo (ffi-read-u64 sl (SLOT_WIN_LPO)))
+                      (adv (ffi-read-u64 sl (SLOT_WIN_ADV)))
+                      (ng0 (fxand (fx+ gen 1) 4294967295))
+                      (ng (if (fx= ng0 0) 1 ng0)))
+                 (ffi-write-u64 sl (SLOT_ENG) 0)
+                 (ffi-write-u64 sl (SLOT_WIN_IDS) 0)
+                 (ffi-write-u64 sl (SLOT_WIN_TGTS) 0)
+                 (ffi-write-u64 sl (SLOT_WIN_LPO) 0)
+                 (ffi-write-u64 sl (SLOT_WIN_ADV) 0)
+                 (ffi-write-i64 sl (SLOT_WIN_TOKS) 0)
+                 (ffi-write-i32 sl (SLOT_COMMIT) 0)
+                 (ffi-write-i32 sl (SLOT_GEN) ng)
+                 (ffi-write-i32 sl (SLOT_CLOSING) 0)
+                 (cu/c-mu-unlock mu)
+                 (vec 0 eng ids tgts lpo adv old-c)))))))))
+
+  ;; Generates next positive lease token strictly within 2^59 domain (caller holds reg mutex).
+  (def at-reg-next-lease () -> i64 !ffi
+    (let* ((buf (cu/at-reg-buf))
+           (cur (ffi-read-i64 buf 0))
+           (tok (if (fx<= cur 0) 1 cur))
+           (nxt (if (fx< tok 576460752303423480) (fx+ tok 1) 1)))
+      (ffi-write-i64 buf 0 nxt) tok)))

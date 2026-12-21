@@ -1,8 +1,8 @@
 #ifndef ALIEN_TRAIN_GUARDS_H
 #define ALIEN_TRAIN_GUARDS_H
 
-/* Shared C11 / C++17 / CUDA production guards included directly by at_flash_attn.cuh,
- * at_engine_ffi.cuh, at_engine.cu, and host whitebox tests (zero hand-copied mirrors). */
+/* Reference C11 guard helpers for host whitebox verification, mirroring the
+ * Pure-Alien host engine (ext/ml/train/at_*.aln) and PTX emitters (lib/train_ptx_*.aln). */
 
 #include <math.h>
 #include <stdint.h>

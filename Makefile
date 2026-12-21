@@ -1062,7 +1062,8 @@ test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	$(MAKE) -C ext/ml test-bmm-ex; \
 	$(MAKE) -C ext/ml test-pinned-async-lt; \
-	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" test-pure-aln
+	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" test-pure-aln; \
+	build/alien-run --lib-dir lib tests/ml/m37_train_cuda_pure_aln_test.aln
 
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
 ptx-check: build/alien-run

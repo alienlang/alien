@@ -1,5 +1,5 @@
 /- AlienTrain-GPU LoRA Freezing & GRPO Soundness Proofs (Init-only Lean 4, 0 sorry).
-   Mirrors `ext/ml/train/train_lora_grpo.aln` and `ext/ml/train/at_kernels.cuh`.
+   Mirrors `ext/ml/train/train_lora_grpo.aln` and `lib/train_ptx_loss_opt.aln`.
 
    Proved (0 sorry, 0 custom axioms):
    1. LoRA base-weight freezing invariant (`lora_base_frozen`, `lora_base_zero_grad_slot`,
