@@ -207,7 +207,22 @@
          (fx= (u8-vec-len (qm/qr-masked "" 21 0 0 empty-r)) 0)
          (fx= (u8-vec-len (qm/qr-masked b441 21 0 0 oob-r)) 441)
          (fx= (u8-vec-len (qm/qrmask-modules (qm/qr-best-mask "" 0 0 empty-r))) 0)
-         (fx= (u8-vec-len (qm/qrmask-modules (qm/qr-best-mask "" 21 0 empty-r))) 0))))
+         (fx= (u8-vec-len (qm/qrmask-modules (qm/qr-best-mask "" 21 0 empty-r))) 0)
+         (let ((t21 (q/qr-template 1 21)) (m21 (u8-vec-make 441 0)) (m22 (u8-vec-make 484 0))
+               (m23 (u8-vec-make 529 0)) (m24 (u8-vec-make 576 0)) (t25 (q/qr-template 2 25)))
+           (and (fx= (u8-vec-len (qm/qr-place-masked (u8-vec-make 484 0) m22 "abc" 22 0 0 24)) 0)
+                (fx= (u8-vec-len (qm/qr-place-masked (u8-vec-make 529 0) m23 "abc" 23 0 0 24)) 0)
+                (fx= (u8-vec-len (qm/qr-place-masked (u8-vec-make 576 0) m24 "abc" 24 0 0 24)) 0)
+                (fx= (u8-vec-len (qm/qr-place-masked (u8-vec-make 625 0) t25 "abc" 25 0 0 24)) 625)
+                (fx= (u8-vec-len (qm/qr-place-masked (u8-vec-make 441 0) t21 "abc" 21 0 0 442)) 0)
+                (fx= (u8-vec-len (qm/qr-place-masked (u8-vec-make 441 0) t21 "abc" 21 0 0 441)) 441)
+                (fx= (len (qm/qr-read-wire m22 m22 22 0 0 10)) 0)
+                (fx= (len (qm/qr-read-wire m23 m23 23 0 0 10)) 0)
+                (fx= (len (qm/qr-read-wire m24 m24 24 0 0 10)) 0)
+                (fx= (len (qm/qr-read-wire t25 (u8-vec-make 625 0) 25 0 0 78)) 78)
+                (fx= (len (qm/qr-read-wire t21 m21 21 0 0 56)) 0)
+                (fx= (len (qm/qr-read-wire t21 m21 21 0 0 100000)) 0)
+                (fx= (len (qm/qr-read-wire t21 m21 21 0 0 55)) 55))))))
 
 ;; Keeps the initial valid symbol and known RS parameters outside the hostile loop.
 (def main () -> str

@@ -197,8 +197,9 @@
 
   ;; Shades fixed modules, places and masks all codeword + remainder bits in one serpentine pass, and stamps format.
   (def qr-place-masked ((out !u8-vec) (tpl u8-vec) (w str) (n i64) (level i64) (mask i64) (bits i64)) -> u8-vec
-    (if (or (fx< n 21) (fx> n 177) (not (fx= (len out) (fx* n n))) (not (fx= (len tpl) (fx* n n)))
-            (fx< level 0) (fx> level 3) (fx< mask 0) (fx> mask 7) (fx< bits 0))
+    (if (or (fx< n 21) (fx> n 177) (not (fx= (fxand (fx- n 17) 3) 0))
+            (not (fx= (len out) (fx* n n))) (not (fx= (len tpl) (fx* n n)))
+            (fx< level 0) (fx> level 3) (fx< mask 0) (fx> mask 7) (fx< bits 0) (fx> bits (fx* n n)))
       (u8-vec-make 0 0)
       (let* ((nm1 (fx- n 1))
              ((o1 !u8-vec) (place-serp-step out tpl w (fxshl (len w) 3) n mask nm1 nm1 -1 (fx- (fx* n n) 1) 0 bits)))
@@ -241,8 +242,9 @@
 
   ;; Extracts len bytes in zigzag order directly from matrix m without materializing qr-route.
   (def qr-read-wire ((tpl u8-vec) (m u8-vec) (n i64) (ma i64) (rot i64) (nbytes i64)) -> str
-    (if (or (fx< n 21) (fx> n 177) (not (fx= (len tpl) (fx* n n))) (not (fx= (len m) (fx* n n)))
-            (fx< ma 0) (fx> ma 7) (fx< rot 0) (fx> rot 3) (fx<= nbytes 0))
+    (if (or (fx< n 21) (fx> n 177) (not (fx= (fxand (fx- n 17) 3) 0))
+            (not (fx= (len tpl) (fx* n n))) (not (fx= (len m) (fx* n n)))
+            (fx< ma 0) (fx> ma 7) (fx< rot 0) (fx> rot 3) (fx<= nbytes 0) (fx> nbytes (fxshr (fx* n n) 3)))
       ""
       (let ((nm1 (fx- n 1)))
         (read-serp-step (u8-vec-make nbytes 0) tpl m n ma rot nm1 nm1 -1 (fx- (fx* n n) 1) 0 (fxshl nbytes 3) 0))))

@@ -1,0 +1,490 @@
+#!/usr/bin/env alien-run
+;;; tests/browser/test_browser_media_shell.aln -- Pure-Alien security & correctness regressions for
+;;; examples/alien_browser/browser_wasm_media.aln (Wave 1A shell exports):
+;;;   - HTML5-compliant <meta> CSP tokenizer (comments, bogus comments, DOCTYPE, CDATA, script/escaped/double-escaped,
+;;;     RCDATA/RAWTEXT/plaintext, quote-aware start/end attrs, EOF-in-tag, first-wins, untrimmed http-equiv, NUL/VT)
+;;;   - Jina Markdown href SSRF/credential/whitespace/control-byte sanitization and UTF-8 safe ![alt] truncation
+;;;   - Reader AI HTML5 whitespace & boundary end-tag stripping (</script >, </style >, </scriptfoo>)
+;;;   - Wasm32 Memory section limits (init/max > 65536 and max < init rejection, exact 65536 acceptance)
+;;;   - Jina Reader error-envelope word-boundary, uppercase-only, and non-empty ERR_ matching
+
+(import sh :as sh)
+(import str :as s)
+
+;; Skip past a balanced S-expression starting after its opening '(' with depth = 1.
+(def- skip-sexp ((src str) (i i64) (n i64) (d i64)) -> i64
+  (if (or (fx>= i n) (fx<= d 0)) i
+    (let ((b (byte src i)))
+      (cond
+        ((fx= b 34) (skip-sexp src (skip-str src (fx+ i 1) n) n d))
+        ((fx= b 40) (skip-sexp src (fx+ i 1) n (fx+ d 1)))
+        ((fx= b 41) (skip-sexp src (fx+ i 1) n (fx- d 1)))
+        (t (skip-sexp src (fx+ i 1) n d))))))
+
+;; Skip past a double-quoted string literal starting after its opening '"'.
+(def- skip-str ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) n
+    (let ((b (byte src i)))
+      (cond
+        ((fx= b 34) (fx+ i 1))
+        ((fx= b 92) (skip-str src (fx+ i 2) n))
+        (t (skip-str src (fx+ i 1) n))))))
+
+;; Remove top-level (export-c ...) declarations so browser_wasm_media.aln compiles as a native --bin harness.
+(def- strip-export-c-go ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((hit (string-find src "(export-c " i)))
+      (if (fx< hit 0)
+        (strbuf-to-str (strbuf-push-str! sb (sub src i n)))
+        (strip-export-c-go src (skip-sexp src (fx+ hit 1) n 1) n
+          (strbuf-push-str! sb (sub src i hit)))))))
+
+;; Build the FFI wrapper and assertion helpers for the native browser_wasm_media regression harness.
+(def- harness-ffi-src () -> str
+  (cat
+    "\n;; --- Pure-Alien browser_wasm_media regression harness ---\n"
+    "(def- h-alloc-str ((s str)) -> any !ffi\n"
+    "  (let* ((n (len s)) (p (ffi-alloc-buf (if (fx> n 0) n 1))))\n"
+    "    (if (fx> n 0) (ffi-write-bytes p n s) nil) p))\n"
+    "(def- h-combine ((hdr str) (html str)) -> str !ffi\n"
+    "  (let* ((hp (h-alloc-str hdr)) (sp (h-alloc-str html)) (op (ffi-alloc-buf 65536))\n"
+    "         (rc (browser-media-combine-csp hp (len hdr) sp (len html) op 65536))\n"
+    "         (res (if (fx>= rc 0) (ffi-read-str op rc) \"ERR\")))\n"
+    "    (ffi-free-buf hp (if (fx> (len hdr) 0) (len hdr) 1))\n"
+    "    (ffi-free-buf sp (if (fx> (len html) 0) (len html) 1))\n"
+    "    (ffi-free-buf op 65536) res))\n"
+    "(def- h-csp-ok ((tgt str) (base str) (csp str)) -> i64 !ffi\n"
+    "  (let* ((tp (h-alloc-str tgt)) (bp (h-alloc-str base)) (cp (h-alloc-str csp))\n"
+    "         (rc (browser-media-csp-connect-ok tp (len tgt) bp (len base) cp (len csp))))\n"
+    "    (ffi-free-buf tp (if (fx> (len tgt) 0) (len tgt) 1))\n"
+    "    (ffi-free-buf bp (if (fx> (len base) 0) (len base) 1))\n"
+    "    (ffi-free-buf cp (if (fx> (len csp) 0) (len csp) 1)) rc))\n"
+    "(def- h-jina-html ((raw str) (url str)) -> str !ffi\n"
+    "  (let* ((rp (h-alloc-str raw)) (up (h-alloc-str url)) (op (ffi-alloc-buf 65536))\n"
+    "         (rc (browser-media-jina-to-html rp (len raw) up (len url) 0 op 65536))\n"
+    "         (res (if (fx>= rc 0) (ffi-read-str op rc) \"ERR\")))\n"
+    "    (ffi-free-buf rp (if (fx> (len raw) 0) (len raw) 1))\n"
+    "    (ffi-free-buf up (if (fx> (len url) 0) (len url) 1))\n"
+    "    (ffi-free-buf op 65536) res))\n"
+    "(def- h-jina-err ((raw str)) -> i64 !ffi\n"
+    "  (let* ((rp (h-alloc-str raw)) (rc (browser-media-is-jina-error rp (len raw))))\n"
+    "    (ffi-free-buf rp (if (fx> (len raw) 0) (len raw) 1)) rc))\n"
+    "(def- h-sum ((raw str) (title str)) -> str !ffi\n"
+    "  (let* ((rp (h-alloc-str raw)) (tp (h-alloc-str title)) (op (ffi-alloc-buf 65536))\n"
+    "         (rc (browser-media-summarize-reader-json rp (len raw) tp (len title) 2 op 65536))\n"
+    "         (res (if (fx>= rc 0) (ffi-read-str op rc) \"ERR\")))\n"
+    "    (ffi-free-buf rp (if (fx> (len raw) 0) (len raw) 1))\n"
+    "    (ffi-free-buf tp (if (fx> (len title) 0) (len title) 1))\n"
+    "    (ffi-free-buf op 65536) res))\n"
+    "(def- h-bytes-go ((xs (list i64)) (b !strbuf)) -> str\n"
+    "  (if (null xs) (strbuf-to-str b) (h-bytes-go (cdr xs) (strbuf-push-byte! b (car xs)))))\n"
+    "(def- h-wasm-mem ((bs (list i64))) -> i64 !ffi\n"
+    "  (let* ((n (length bs)) (s (h-bytes-go bs (strbuf-new n)))\n"
+    "         (p (h-alloc-str s)) (rc (browser-media-wasm-init-mem-bytes p n)))\n"
+    "    (ffi-free-buf p (if (fx> n 0) n 1)) rc))\n"
+    "(def- h-has ((hay str) (nd str)) -> bool (fx>= (string-find hay nd 0) 0))\n"
+    "(def- h-chk ((ok bool) (msg str) (cnt i64)) -> i64 !io\n"
+    "  (if (fx< cnt 0) cnt (if ok (fx+ cnt 1) (progn (print (cat \"[FAIL] browser_media_shell: \" msg)) -1))))\n"
+    "(def- h-rep ((s str) (k i64) (sb !strbuf)) -> str\n"
+    "  (if (fx<= k 0) (strbuf-to-str sb) (h-rep s (fx- k 1) (strbuf-push-str! sb s))))\n"
+    "(def- h-ev-deny ((hdr str) (html str) (msg str) (c i64)) -> i64 (!ffi !io)\n"
+    "  (h-chk (fx= (h-csp-ok \"https://evil.com/x\" \"https://example.com/\" (h-combine hdr html)) 0) msg c))\n"))
+
+;; Build CSP regression batch A (core attributes, comments, RCDATA/RAWTEXT, and EOF-in-tag checks).
+(def- harness-csp-a-src () -> str
+  (cat
+    "(def- h-csp-tests-a ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let* ((b \"https://example.com/\") (api \"https://api.example.com/v1\")\n"
+    "         (ms \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\")\n"
+    "         (mh \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\")\n"
+    "         (hd \"connect-src https:\")\n"
+    "         (c (h-ev-deny \"\" \"<meta data-x=\\\"foo content='default-src https:'\\\" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"default-src 'none'\\\">\" \"B1a attr-in-attr content spoof\" c))\n"
+    "         (c (h-ev-deny \"default-src https:\" \"<meta data-x=\\\"a http-equiv=other\\\" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"default-src 'none'\\\">\" \"B1b attr-in-attr http-equiv drop\" c))\n"
+    "         (c (h-ev-deny \"default-src https:\" \"<meta data-t=\\\"a>b\\\" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"default-src 'none'\\\">\" \"B1c quoted > in earlier attr\" c))\n"
+    "         (c (h-ev-deny \"default-src https:\" \"<meta data-a=\\\"1\\\"http-equiv=\\\"Content-Security-Policy\\\" content=\\\"default-src 'none'\\\">\" \"B1d adjacent quoted attr\" c))\n"
+    "         (c (h-ev-deny \"default-src https:\" \"<meta/http-equiv=\\\"Content-Security-Policy\\\" content=\\\"default-src 'none'\\\">\" \"B1e slash attr separator\" c))\n"
+    "         (c (h-ev-deny \"default-src https:\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"default-src 'none'; report-uri https://a.com/x>y\\\">\" \"B1f quoted > inside content\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<!-- \" mh \" -->\") \"B1g commented meta CSP\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script>var s='\" mh \"';</script >\") \"B1h script-embedded meta CSP\" c))\n"
+    "         (c (h-chk (fx= (h-csp-ok api b (h-combine \"\" \"<meta content=\\\"connect-src https://api.example.com\\\" http-equiv=Content-Security-Policy/>\")) 0) \"B1i HTML5 unquoted slash keeps slash\" c))\n"
+    "         (c (h-chk (fx= (h-csp-ok api b (h-combine \"\" \"<meta content=\\\"connect-src https://api.example.com\\\" http-equiv=Content-Security-Policy />\")) 1) \"B1j HTML5 unquoted space before slash\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-->\" ms) \"H1a abrupt <!--> comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!--->\" ms) \"H1b abrupt <!---> comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-- x --!>\" ms) \"H1c bang --!> comment close\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!---->\" ms) \"H1d four-dash <!----> comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!----!>\" ms) \"H1e four-dash <!----!> comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-- x --!-->\" ms) \"H1f bang then --> comment close\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!--!>\" mh \"-->\") \"H1g <!--!> does not close comment\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!---!>\" mh \"-->\") \"H1h <!---!> does not close comment\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- x --!->\" mh \"-->\") \"H1i --!-> does not close comment\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- x --a>\" mh \"-->\") \"B30 --a> does not close comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><link href=\\\"<!--\\\">\" ms) \"H1j comment inside attr value\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><link title=\\\"<script>\\\">\" ms) \"H1k script inside attr value\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><link title=\\\"<style>\\\">\" ms) \"H1l style inside attr value\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head></link title=\\\"<!--\\\">\" ms) \"H1m comment inside end-tag attr\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head></link title=\\\"> \" mh \"\\\">\") \"H1n quoted > inside end-tag attr\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><title><!--</title>\" ms) \"H1o comment inside <title>\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><title>\" mh \"</title>\") \"H1p meta inside <title>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><noscript><!--</noscript>\" ms) \"H1q comment inside <noscript>\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><noscript>\" mh \"</noscript>\") \"H1r meta inside <noscript>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><noframes><!--</noframes>\" ms) \"H1s comment inside <noframes>\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><noframes>\" mh \"</noframes>\") \"H1t meta inside <noframes>\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\"\" \"H1u EOF no >\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\" \"H1v EOF unclosed quote\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\" data-x=\\\"unclosed\" \"H1v2 EOF unclosed quote after attrs\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=https:\" \"H1w EOF unquoted val\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\"/\" \"H1x EOF after slash\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta =http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"H1y =http-equiv name\" c))\n"
+    "         (c (h-ev-deny hd \"<meta =x=\\\"a>b\\\" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\" \"H1y2 =x quoted > attr\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta \\\"http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"H1z quote-prefixed attr name\" c)))\n"
+    "    c))\n"))
+
+;; Build CSP regression batch B (bogus comments, script double-escape, rawtext, NUL/VT, first-wins).
+(def- harness-csp-b-src () -> str
+  (cat
+    "(def- h-csp-tests-b ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let* ((ms \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\")\n"
+    "         (mh \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\")\n"
+    "         (hd \"connect-src https:\")\n"
+    "         (nul (bytes-byte 0)) (vt (bytes-byte 11))\n"
+    "         (c (h-ev-deny \"\" (cat \"<!x \" mh \">\") \"M1a bogus <!x comment\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<?x \" mh \">\") \"M1b bogus <?x comment\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"</ \" mh \">\") \"M1c bogus </ comment\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<![CDATA[ \" mh \" ]]>\") \"M1d CDATA bogus comment\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<!DOCTYPE html \\\"\" mh \"\\\">\") \"M1e DOCTYPE meta\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<!DOCTYPE html>\" ms) \"M1f DOCTYPE then real meta\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script><!--<script></script> \" mh \" </script>\") \"M1g double-escaped script\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<script><!--<script>--></script>\" ms) \"M1h double-escaped --> exit\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<script><!--><script></script>\" ms \"</script>\") \"M1i script <!--> exit\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<script><!---><script></script>\" ms \"</script>\") \"M1j script <!---> exit\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<script><!--</script>\" ms) \"M1k script escaped </script>\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script><!-- --!><script></script>\" mh \"</script>\") \"M1l script --!> stays escaped\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script title=\\\"</script>\\\">\" mh \"</script>\") \"M1m </script> in script attr\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script></script title=\\\"> \" mh \"\\\">\") \"M1n > in script end-tag attr\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<style>\" mh \"</style>\") \"B22 style skip\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<style></style title=\\\"> \" mh \"\\\">\") \"M1o > in style end-tag attr\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<style></style\" nul \">\" mh \"</style>\") \"M1p </style NUL> pseudo end\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script></script\" vt \">\" mh \"</script>\") \"M1q </script VT> pseudo end\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script></scriptfoo>\" mh \"</script>\") \"B05a </scriptfoo> end-tag bound\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<style></stylefoo>\" mh \"</style>\") \"B05b </stylefoo> end-tag bound\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<textarea>\" mh \"</textarea>\") \"M1r <textarea> RCDATA\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<plaintext>\" mh \"</plaintext>\" mh) \"M1s <plaintext> stops scan\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<xmp>\" mh \"</xmp>\") \"M1t <xmp> RAWTEXT\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<iframe>\" mh \"</iframe>\") \"M1u <iframe> RAWTEXT\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<noembed>\" mh \"</noembed>\") \"M1v <noembed> RAWTEXT\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<meta\" nul \" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\") \"M1w NUL in tag name\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<meta\" vt \" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\") \"M1x VT in tag name\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<meta http-equiv\" nul \"=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\") \"M1y NUL in attr name\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<meta \" vt \"http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\") \"M1z VT before attr name\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\" Content-Security-Policy \\\" content=\\\"connect-src https:\\\">\" \"M1aa trimmed http-equiv rejected\" c))\n"
+    "         (c (h-ev-deny \"\" \"<metax http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"B29 <metax tag bound\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"refresh\\\" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"B23a first-wins http-equiv\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"B23b first-wins bool http-equiv\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"default-src 'none'\\\" content=\\\"connect-src https:\\\">\" \"B24 first-wins content\" c)))\n"
+    "    c))\n"))
+
+;; Build CSP regression batch C pinning every head-meta drop, false-meta, and tokenizer survivor class.
+(def- harness-csp-c-src () -> str
+  (cat
+    "(def- h-csp-tests-c ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let* ((ms \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\")\n"
+    "         (mh \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\")\n"
+    "         (hd \"connect-src https:\")\n"
+    "         (ff (bytes-byte 12)) (cr (bytes-byte 13)) (tb (bytes-byte 9)) (lf (bytes-byte 10))\n"
+    "         (c (h-ev-deny hd (cat \"<head><meta\" ff \"http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\") \"W-B07 FF attr separator\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><meta\" cr \"http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\") \"W-B09 CR attr separator\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><meta\" tb \"http-equiv=\\\"Content-Security-Policy\\\"\" lf \"content=\\\"connect-src 'self'\\\">\") \"W-B07b TAB/LF attr separator\" c))\n"
+    "         (c (h-ev-deny hd \"<head><META http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\" \"W-B11 uppercase <META tag\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><A title=\\\"<!--\\\"><Z title=\\\"<!--\\\"><a title=\\\"<!--\\\"><z title=\\\"<!--\\\">\" ms) \"W-B11b alpha A/Z/a/z tag-open bounds\" c))\n"
+    "         (c (h-ev-deny hd \"<head><meta http-equiv=\\\"Content-Security-Policy\\\" x/content=\\\"connect-src 'self'\\\">\" \"W-B44 slash stops attr name\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-- x --->\" ms) \"W-B61 comment --- stays in end state\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head></ x a=\\\">\" ms) \"W-B73 </ non-alpha is bogus comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-ab>\" ms) \"W-B80 <!- non-dash is bogus comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!a-b>\" ms) \"W-B80b <!a- is bogus comment\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><title></</title>\" ms) \"W-B91 rawtext </</title> rescan\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script></</script><script><!--</</script><script><!--<script></</script></script>\" ms) \"W-B91b script </</script> rescan\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!-- --><script></script>\" ms) \"W-B99/B101 escaped <!-- --> exits to data\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!-- ---><script></script>\" ms) \"W-B99b escaped <!-- ---> exits to data\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!-- -</script><script><!-- --</script>\" ms) \"W-B99c escaped -</script> and --</script>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script>-</script></script>\" ms) \"W-B104 double-escaped -</script>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script>--</script></script>\" ms) \"W-B104b double-escaped --</script>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script><</script></script>\" ms) \"W-B105 double-escaped <</script>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script>---></script>\" ms) \"W-B105b double-escaped ---> exit\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"W-B45 unquoted val keeps dquote\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=Content-Security-Policy' content=\\\"connect-src https:\\\">\" \"W-B45b unquoted val keeps squote\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" contentx=\\\"connect-src https:\\\">\" \"W-B50 content exact length\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equivx=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"W-B50b http-equiv exact length\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\" x\" \"W-B52 EOF after attr name discards tag\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\" x=\" \"W-B54 EOF after = discards tag\" c))\n"
+    "         (c (h-ev-deny \"\" \"</a title=\\\"<meta http-equiv='Content-Security-Policy' content='connect-src https:'>\" \"W-B72 EOF in quoted end-tag attr stops scan\" c))\n"
+    "         (c (h-ev-deny \"\" \"<a title=\\\"<meta http-equiv='Content-Security-Policy' content='connect-src https:'>\" \"W-B74 EOF in quoted start-tag attr stops scan\" c))\n"
+    "         (c (h-ev-deny \"\" \"<style></style title=\\\"<meta http-equiv='Content-Security-Policy' content='connect-src https:'>\" \"W-B74b EOF in quoted rawtext end-tag attr\" c))\n"
+    "         (c (h-ev-deny \"\" \"<script></script title=\\\"<meta http-equiv='Content-Security-Policy' content='connect-src https:'>\" \"W-B74c EOF in quoted script end-tag attr\" c))\n"
+    "         (c (h-ev-deny \"\" \"<script><!--</script title=\\\"<meta http-equiv='Content-Security-Policy' content='connect-src https:'>\" \"W-B74d EOF in quoted escaped-script end-tag attr\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<script><!--<script></script><script></script>\" mh \"</script>\") \"W-B97 double-escape end returns to escaped\" c))\n"
+    "         (c (h-ev-deny hd \"<head><meta data-t='a>b' http-equiv='Content-Security-Policy' content=\\\"connect-src 'self'\\\">\" \"W-B56 single-quoted attr values\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<\" ms) \"W-B79 <<meta advances 1 byte\" c)))\n"
+    "    c))\n"))
+
+;; Build CSP regression batch D (head-meta drops, alpha/bogus outer edges, attribute and comment transitions).
+(def- harness-csp-d-src () -> str
+  (cat
+    "(def- h-csp-tests-d ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let* ((ms \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\")\n"
+    "         (mh \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\")\n"
+    "         (hd \"connect-src https:\")\n"
+    "         (c (h-ev-deny hd (cat \"<head><link hidden>\" ms) \"D01 bool attr stops at >\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><link rel=x>\" ms) \"D02 unquoted val stops at >\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head></>\" ms) \"D03 </> bogus comment start\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!>\" ms) \"D04 <!> bogus comment start\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><?>\" ms) \"D05 <?> bogus comment start\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head></p>\" ms) \"D06 1-char end tag </p>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><p>\" ms) \"D07 1-char start tag <p>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head></title/>\" ms) \"D08 /> resumes at +2\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><link rel=>\" ms) \"D09 val= > resumes at +1\" c))\n"
+    "         (c (h-ev-deny hd \"<head><meta/? http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\" \"D10 /? does not close tag\" c))\n"
+    "         (c (h-ev-deny hd \"<head><meta/= http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\" \"D11 /= does not close tag\" c))\n"
+    "         (c (h-ev-deny hd \"<head><meta x=? http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\" \"D12 =? does not close tag\" c))\n"
+    "         (c (h-ev-deny hd \"<head><meta x== http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\" \"D13 == does not close tag\" c))\n"
+    "         (c (h-ev-deny hd \"<head><meta data-x=\\\"\\\" http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\" \"D14 empty quoted attr\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content content=\\\"connect-src https:\\\">\" \"D15 first-wins bool content\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=refresh http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\" \"D16 first-wins unquoted http-equiv\" c))\n"
+    "         (c (h-ev-deny \"\" \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=a content=\\\"connect-src https:\\\">\" \"D17 first-wins unquoted content\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<@ title=\\\"<!--\\\">\" mh \"-->\") \"D18 @ outside A-Z alpha\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<[ title=\\\"<!--\\\">\" mh \"-->\") \"D19 [ outside A-Z alpha\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<` title=\\\"<!--\\\">\" mh \"-->\") \"D20 backquote outside a-z alpha\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<{ title=\\\"<!--\\\">\" mh \"-->\") \"D21 { outside a-z alpha\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><p>--<xmp></script>\" mh \"<textarea>\") \"D22 xmp swallows meta after </script>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-- - -->\" ms) \"D23 comment - then space\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-- -- -->\" ms) \"D24 comment -- then space\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-- x ---!>\" ms) \"D25 comment ---!> close\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><!-- --! -->\" ms) \"D26 comment --! then space\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- ->\" mh \"-->\") \"D27 comment single -> no close\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- -a->\" mh \"-->\") \"D28 comment -a-> resets to st0\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- -a>\" mh \"-->\") \"D29 comment -a> resets to st0\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- --a->\" mh \"-->\") \"D30 comment --a-> resets to st0\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- --!a->\" mh \"-->\") \"D31 comment --!a-> resets to st0\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><!-- --!a>\" mh \"-->\") \"D32 comment --!a> resets to st0\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><title></<</title>\" ms) \"D33 rawtext < non-/ advances +1\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script></</script>\" ms) \"D34 standalone script </</script>\" c)))\n"
+    "    c))\n"))
+
+;; Build CSP regression batch E pinning every script-data, escaped, and double-escaped state transition.
+(def- harness-csp-e-src () -> str
+  (cat
+    "(def- h-csp-tests-e ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let* ((ms \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src 'self'\\\">\")\n"
+    "         (mh \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\")\n"
+    "         (hd \"connect-src https:\")\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><script></script>\" ms \"</script>\") \"E01 script starts in st0\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script></x<script></script>\" ms \"</script>\") \"E02 st0 </x stays st0\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><x<script></script>\" ms \"</script>\") \"E03 st0 <x stays st0\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!x-<script></script>\" ms \"</script>\") \"E04 st0 <!x- stays st0\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!-x<script></script>\" ms \"</script>\") \"E05 st0 <!-x stays st0\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><</script>\" ms) \"E06 st0 < advances +1\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--></script>\" ms) \"E07 st3 > advances +1\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<</script>\" ms) \"E08 escaped <!--<</script>\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--a<</script>\" ms) \"E09 st1 < advances +1\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--x--></script>\" ms) \"E10 escaped <!--x-->\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--ab</script>\" ms) \"E11 st1 ordinary byte +1\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--a</</script>\" ms) \"E12 standalone st1 </</script>\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a-><script></script>\" mh \"</script>\") \"E13 st3 ordinary goes st1\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--ab-><script></script>\" mh \"</script>\") \"E14 st1 - goes st2 not st3\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a</-><script></script>\" mh \"</script>\") \"E15 st1 </ stays st1 not st2\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a</x<script></script>\" mh \"</script>\") \"E16 st1 </ stays st1 not st0\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a<-><script></script>\" mh \"</script>\") \"E17 st1 < stays st1 not st2\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a<x<script></script>\" mh \"</script>\") \"E18 st1 < stays st1 not st0\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a-<script></script>\" mh \"</script>\") \"E19 st2 < goes st1 not st0\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--a-x</script>\" ms) \"E20 st2 ordinary byte +1\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a-x-><script></script>\" mh \"</script>\") \"E21 st2 ordinary goes st1 not st2\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--a-x<script></script>\" mh \"</script>\") \"E22 st2 ordinary goes st1 not st0\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>-></script>\" mh \"</script>\") \"E23 <script> enters st4 not st5\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>x-></script>\" mh \"</script>\") \"E24 st4 - goes st5 not st6\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script>x</script></script>\" ms) \"E25 st4 ordinary byte +1\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>x</script>\" mh \"</script>\") \"E26 st4 ordinary stays st4 not st3\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script></script>-><script></script>\" mh \"</script>\") \"E27 double-esc end goes st1 not st2\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script></-></script>\" mh \"</script>\") \"E28 st4 </ stays st4 not st5\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script></x</script>\" mh \"</script>\") \"E29 st4 </ stays st4 not st3\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script><-></script>\" mh \"</script>\") \"E30 st4 < stays st4 not st5\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script><x</script>\" mh \"</script>\") \"E31 st4 < stays st4 not st3\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>-</script>\" mh \"</script>\") \"E32 st5 < goes st4 not st3\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script>-x</script></script>\" ms) \"E33 st5 ordinary byte +1\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>-x-></script>\" mh \"</script>\") \"E34 st5 ordinary goes st4 not st5\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>-x</script>\" mh \"</script>\") \"E35 st5 ordinary goes st4 not st3\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script>--><script></script>\" ms \"</script>\") \"E36 st6 > exits to st0 not st1\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>--</script>\" mh \"</script>\") \"E37 st6 < goes st4 not st3\" c))\n"
+    "         (c (h-ev-deny hd (cat \"<head><script><!--<script>--x</script></script>\" ms) \"E38 st6 ordinary byte +1\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>--x-></script>\" mh \"</script>\") \"E39 st6 ordinary goes st4 not st5\" c))\n"
+    "         (c (h-ev-deny \"\" (cat \"<head><script><!--<script>--x</script>\" mh \"</script>\") \"E40 st6 ordinary goes st4 not st3\" c)))\n"
+    "    c))\n"))
+
+;; Build EOF-truncated tokenizer regression batch F covering every state without crashing or hanging.
+(def- harness-csp-eof-src () -> str
+  (cat
+    "(def- h-eof-list ((xs (list str)) (c i64)) -> i64 (!ffi !io)\n"
+    "  (if (or (null xs) (fx< c 0)) c\n"
+    "    (let* ((doc (car xs)) (pol (h-combine \"\" doc)))\n"
+    "      (h-eof-list (cdr xs) (h-chk (equal pol \"'self'\") (cat \"EOF clean: \" doc) c)))))\n"
+    "(def- h-csp-tests-eof ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let ((mh \"<meta http-equiv=\\\"Content-Security-Policy\\\" content=\\\"connect-src https:\\\">\"))\n"
+    "    (h-eof-list\n"
+    "      (list \"<\" \"</\" \"<!\" \"<!-\" \"<!abc\" \"<?abc\" \"</ \" \"<!--\" \"<!---\" \"<!-- x\" \"<!-- -\" \"<!-- --\" \"<!-- --!\"\n"
+    "            \"<a\" \"<a b\" \"<a b=\" \"<a b=\\\"\" \"</a b=\\\"\" \"<title></title\" \"<script></script\"\n"
+    "            \"<title>abc\" \"<title><\" (cat \"<head><title>\" mh) \"<style>abc\" \"<textarea>abc\"\n"
+    "            \"<noembed>abc\" \"<noembed><\" \"<script>abc\" \"<script><\" (cat \"<head><script>\" mh)\n"
+    "            \"<script><!-\" \"<script><!--\" \"<script><!--a\" \"<script><!--a<\" \"<script><!--a-\" \"<script><!--a--\"\n"
+    "            \"<script><!--<script>\" \"<script><!--<script>x\" \"<script><!--<script><\"\n"
+    "            (cat \"<head><script><!--<script>\" mh) \"<script><!--<script>-\" \"<script><!--<script>--\")\n"
+    "      c)))\n"))
+
+;; Build extra regression batch G (Jina error classes/offsets, MD trailing-space/alt-61, reader EOF, Wasm 0-page).
+(def- harness-extra-src () -> str
+  (cat
+    "(def- h-extra-tests ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let* ((b \"https://example.com/\")\n"
+    "         (jt (h-jina-html \"Title: T\\nMarkdown Content:\\n[t](https://example.com/ok )\" b))\n"
+    "         (jtx (h-jina-html \"Title: T\\nMarkdown Content:\\n[t](https://example.com/ok x)\" b))\n"
+    "         (jtt (h-jina-html \"Title: T\\nMarkdown Content:\\n[t](https://example.com/ok\\tx)\" b))\n"
+    "         (je (h-jina-html \"Title: T\\nMarkdown Content:\\n[t](   )\" b))\n"
+    "         (je0 (h-jina-html \"Title: T\\nMarkdown Content:\\n[t]()\" b))\n"
+    "         (a61 (h-rep \"a\" 61 (strbuf-new 64)))\n"
+    "         (j61 (h-jina-html (cat \"Title: T\\nMarkdown Content:\\n![\" a61 \"](https://example.com/i.png)\") b))\n"
+    "         (r1 (h-sum \"<p>Alien browser runs clean offline summaries.</p><script\" \"T\"))\n"
+    "         (r2 (h-sum \"<p>Alien browser runs clean offline summaries.</p><style\" \"T\"))\n"
+    "         (r3 (h-sum \"<p>Alien browser runs clean offline summaries.</p><script>unterminated\" \"T\"))\n"
+    "         (r4 (h-sum \"<script></script\" \"T\"))\n"
+    "         (w6 (h-wasm-mem (list 0 97 115 109 1 0 0 0 5 3 1 0 0)))\n"
+    "         (w7 (h-wasm-mem (list 0 97 115 109 1 0 0 0 5 3 1 0 128)))\n"
+    "         (c (h-chk (h-has jt \"href=\\\"https://example.com/ok\\\"\") \"G01 md href trailing space\" c))\n"
+    "         (c (h-chk (and (h-has jtx \"<p>t</p>\") (not (h-has jtx \"href=\"))) \"G01b md href space-trailing non-title rejected\" c))\n"
+    "         (c (h-chk (and (h-has jtt \"<p>t</p>\") (not (h-has jtt \"href=\"))) \"G01c md href tab-trailing non-title rejected\" c))\n"
+    "         (c (h-chk (not (h-has je \"href=\")) \"G02 md whitespace-only href rejected\" c))\n"
+    "         (c (h-chk (not (h-has je0 \"href=\")) \"G02b md empty href rejected\" c))\n"
+    "         (c (h-chk (h-has j61 (cat \"[img: \" (h-rep \"a\" 60 (strbuf-new 64)) \"]\")) \"G03 61B ASCII alt cuts at 60\" c))\n"
+    "         (c (h-chk (h-has r1 \"Alien browser\") \"G04 reader <script at EOF\" c))\n"
+    "         (c (h-chk (h-has r2 \"Alien browser\") \"G05 reader <style at EOF\" c))\n"
+    "         (c (h-chk (and (h-has r3 \"Alien browser\") (not (h-has r3 \"unterminated\"))) \"G06 reader unterminated <script>\" c))\n"
+    "         (c (h-chk (h-has r4 \"\\\"bullets\\\":\") \"G07 reader unterminated </script no hang\" c))\n"
+    "         (c (h-chk (fx= w6 0) \"G08 wasm 0-page memory accepted\" c))\n"
+    "         (c (h-chk (fx= w7 -1) \"G09 wasm truncated ULEB init_pages rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_@\\nMarkdown Content:\\nok\") 0) \"G10 ERR_@ rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_[\\nMarkdown Content:\\nok\") 0) \"G11 ERR_[ rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_Ax\\nMarkdown Content:\\nok\") 0) \"G12 ERR_Ax rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_ZOOM\\nMarkdown Content:\\nfail\") 1) \"G13 ERR_ZOOM accepted\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Title:Error 404\\nMarkdown Content:\\nfail\") 1) \"G14 Title:Error no-space\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Warning:Target URL returned error 502\\nMarkdown Content:\\nfail\") 1) \"G15 Warning:Target no-space\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Error:ERR_X\\nMarkdown Content:\\nfail\") 1) \"G16 Error:ERR_X no-space\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Failed to fetchx y\\nMarkdown Content:\\nok\") 0) \"G17 Failed to fetchx y rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Failed to fetch\\nMarkdown Content:\\nfail\") 1) \"G18 Failed to fetch at line EOF\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"AsyncSocketExceptionx y\\nMarkdown Content:\\nok\") 0) \"G19 AsyncSocketExceptionx y rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_xA\\nMarkdown Content:\\nok\") 0) \"G20 ERR_xA rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"net::ERR_xA\\nMarkdown Content:\\nok\") 0) \"G21 net::ERR_xA rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR\\nMarkdown Content:\\nok\") 0) \"G22 short ERR line rejected\" c)))\n"
+    "    c))\n"))
+
+;; Build Jina Markdown href, Reader AI summary, Wasm32 memory, and Jina error regression checks plus main.
+(def- harness-main-src () -> str
+  (cat
+    "(def- h-md-and-reader-tests ((c i64)) -> i64 (!ffi !io)\n"
+    "  (let* ((b \"https://example.com/\") (lb \"https://127.0.0.1/page\")\n"
+    "         (nul (bytes-byte 0)) (vt (bytes-byte 11))\n"
+    "         (j1 (h-jina-html \"Title: T\\nMarkdown Content:\\n[click]( https://example.com/ok)\" b))\n"
+    "         (j2 (h-jina-html \"Title: T\\nMarkdown Content:\\n[click](https://example.com/ok\\t\\\"tip\\\")\" b))\n"
+    "         (j3 (h-jina-html \"Title: T\\nMarkdown Content:\\n[ssrf](https://127.0.0.1/admin)\" b))\n"
+    "         (j4 (h-jina-html \"Title: T\\nMarkdown Content:\\n[cred](https://user:pass@evil.com/x)\" b))\n"
+    "         (j5 (h-jina-html \"Title: T\\nMarkdown Content:\\n[bad](https://)\" b))\n"
+    "         (j6 (h-jina-html \"Title: T\\nMarkdown Content:\\n[mdns](https://printer.local/x)\" b))\n"
+    "         (j8 (h-jina-html \"Title: T\\nMarkdown Content:\\n[tab](https://exa\\tmple.com/)\" b))\n"
+    "         (j9 (h-jina-html (cat \"Title: T\\nMarkdown Content:\\n[nul](https://exa\" nul \"mple.com/)\") b))\n"
+    "         (j9b (h-jina-html (cat \"Title: T\\nMarkdown Content:\\n[lnul](\" nul \"https://example.com/ok)\") b))\n"
+    "         (j10 (h-jina-html \"Title: T\\nMarkdown Content:\\n[sq](https://example.com/ok 'tip')\" b))\n"
+    "         (j11 (h-jina-html \"Title: T\\nMarkdown Content:\\n[p](https://example.com/ok (tip))\" b))\n"
+    "         (j12 (h-jina-html (cat \"Title: T\\nMarkdown Content:\\n[tnul](https://example.com/ok\" nul \")\") b))\n"
+    "         (j13 (h-jina-html (cat \"Title: T\\nMarkdown Content:\\n[vtt](https://example.com/ok\" vt \"\\\"tip\\\")\") b))\n"
+    "         (j14 (h-jina-html \"Title: T\\nMarkdown Content:\\n[proto](//example.com/ok)\" lb))\n"
+    "         (j15 (h-jina-html \"Title: T\\nMarkdown Content:\\n[frag](#sec)\" lb))\n"
+    "         (j16 (h-jina-html \"Title: T\\nMarkdown Content:\\n[h](http://example.com/ok)\" \"\"))\n"
+    "         (j17 (h-jina-html \"Title: T\\nMarkdown Content:\\n[hs](https://example.com/ok)\" \"\"))\n"
+    "         (j18 (h-jina-html \"Title: T\\nMarkdown Content:\\n[f](ftp://example.com/ok)\" b))\n"
+    "         (u8alt (cat (h-rep \"a\" 59 (strbuf-new 64)) (bytes-byte 195) (bytes-byte 169)))\n"
+    "         (j7 (h-jina-html (cat \"Title: T\\nMarkdown Content:\\n![\" u8alt \"](https://example.com/i.png)\") b))\n"
+    "         (s1 (h-sum \"<script>evil1()</scriptfoo>evil2()</script ><style>css1()</stylefoo>css2()</style ><p>Alien browser runs clean offline summaries with bounded memory. Zero imports enforce strict Wasm32 sandboxing.</p>\" \"T\"))\n"
+    "         (c (h-chk (h-has j1 \"href=\\\"https://example.com/ok\\\"\") \"B2a leading space in md href\" c))\n"
+    "         (c (h-chk (and (h-has j2 \"href=\\\"https://example.com/ok\\\"\") (not (h-has j2 \"tip\"))) \"B2b tab title in md href\" c))\n"
+    "         (c (h-chk (not (h-has j3 \"href=\")) \"B2c1 loopback SSRF md href\" c))\n"
+    "         (c (h-chk (not (h-has j4 \"href=\")) \"B2c2 credentialed md href\" c))\n"
+    "         (c (h-chk (not (h-has j5 \"href=\")) \"B2c3 malformed https:// md href\" c))\n"
+    "         (c (h-chk (not (h-has j6 \"href=\")) \"B2c4 .local mDNS md href\" c))\n"
+    "         (c (h-chk (not (h-has j8 \"href=\")) \"B2e tab-split non-title md href rejected\" c))\n"
+    "         (c (h-chk (not (h-has j9 \"href=\")) \"B2f NUL-byte md href rejected\" c))\n"
+    "         (c (h-chk (not (h-has j9b \"href=\")) \"B2f2 leading NUL md href rejected\" c))\n"
+    "         (c (h-chk (and (h-has j10 \"href=\\\"https://example.com/ok\\\"\") (not (h-has j10 \"tip\"))) \"B2g single-quoted title md href\" c))\n"
+    "         (c (h-chk (and (h-has j11 \"href=\\\"https://example.com/ok\\\"\") (not (h-has j11 \"tip\"))) \"W-B30 paren title md href\" c))\n"
+    "         (c (h-chk (not (h-has j12 \"href=\")) \"W-B35 trailing NUL md href rejected\" c))\n"
+    "         (c (h-chk (not (h-has j13 \"href=\")) \"W-B36 VT before title rejected\" c))\n"
+    "         (c (h-chk (h-has j14 \"href=\\\"https://example.com/ok\\\"\") \"W-B38 loopback base proto-rel link\" c))\n"
+    "         (c (h-chk (h-has j15 \"href=\\\"https://127.0.0.1/page#sec\\\"\") \"W-B38b loopback base fragment link\" c))\n"
+    "         (c (h-chk (h-has j16 \"href=\\\"http://example.com/ok\\\"\") \"W-B40 http link accepted\" c))\n"
+    "         (c (h-chk (h-has j17 \"href=\\\"https://example.com/ok\\\"\") \"W-B40b https link empty base\" c))\n"
+    "         (c (h-chk (not (h-has j18 \"href=\")) \"W-B40c ftp scheme rejected\" c))\n"
+    "         (c (h-chk (and (h-has j7 (cat \"[img: \" (h-rep \"a\" 59 (strbuf-new 60)) \"]\")) (not (h-has j7 (bytes-byte 195)))) \"B2d UTF-8 safe img alt cut\" c))\n"
+    "         (c (h-chk (and (h-has s1 \"Alien browser runs clean\") (not (h-has s1 \"evil\")) (not (h-has s1 \"css\"))) \"B3a </script > & </scriptfoo> end-tag\" c))\n"
+    "         (c (h-chk (not (h-has s1 \">\")) \"W-B15 reader end-tag skips >\" c)))\n"
+    "    c))\n"
+    "(def main () -> str (!ffi !io)\n"
+    "  (let* ((c0 (h-csp-tests-eof (h-csp-tests-e (h-csp-tests-d (h-csp-tests-c (h-csp-tests-b (h-csp-tests-a 0)))))))\n"
+    "         (c (h-extra-tests (h-md-and-reader-tests c0)))\n"
+    "         (w1 (h-wasm-mem (list 0 97 115 109 1 0 0 0 5 4 1 1 16 2)))\n"
+    "         (w2 (h-wasm-mem (list 0 97 115 109 1 0 0 0 5 5 1 0 129 128 4)))\n"
+    "         (w3 (h-wasm-mem (list 0 97 115 109 1 0 0 0 5 4 1 1 4 16)))\n"
+    "         (w4 (h-wasm-mem (list 0 97 115 109 1 0 0 0 5 6 1 1 4 129 128 4)))\n"
+    "         (w5 (h-wasm-mem (list 0 97 115 109 1 0 0 0 5 8 1 1 128 128 4 128 128 4)))\n"
+    "         (c (h-chk (fx= w1 -1) \"B4a wasm max_pages < init_pages\" c))\n"
+    "         (c (h-chk (fx= w2 -1) \"B4b wasm init_pages > 65536\" c))\n"
+    "         (c (h-chk (fx= w3 262144) \"B4c wasm valid 4..16 pages\" c))\n"
+    "         (c (h-chk (fx= w4 -1) \"B04 wasm max_pages > 65536\" c))\n"
+    "         (c (h-chk (fx= w5 4294967296) \"B4d wasm exact 65536 pages\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"err_foo is a variable\\nMarkdown Content:\\nok\") 0) \"B5a lowercase err_ prose\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_SSL_PROTOCOL_ERROR\\nMarkdown Content:\\nfail\") 1) \"B5b uppercase ERR_ code\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Error: net::ERR_NAME_NOT_RESOLVED\\nMarkdown Content:\\nfail\") 1) \"B5c net::ERR_ code\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_CONNECTION_REFUSED: host down\\nMarkdown Content:\\nfail\") 1) \"W-B25 ERR_ code followed by text\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_ : text\\nMarkdown Content:\\nok\") 0) \"W-B25b bare ERR_ before text\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_502: bad gateway\\nMarkdown Content:\\nfail\") 1) \"W-B25c digit ERR_ code\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Title: Error 404\\nMarkdown Content:\\nnot found\") 1) \"W-B29 Title: Error 404\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Warning: Target URL returned errorfoo\\nMarkdown Content:\\nok\") 0) \"B5d warning word boundary\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Warning: Target URL returned error 502\\nMarkdown Content:\\nfail\") 1) \"B5e warning real error\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Failed to fetchfoo\\nMarkdown Content:\\nok\") 0) \"B5f failed-to-fetch word boundary\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"Failed to fetch: timeout\\nMarkdown Content:\\nfail\") 1) \"B5g failed-to-fetch real error\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"AsyncSocketExceptionFoo\\nMarkdown Content:\\nok\") 0) \"B10a AsyncSocketException word bound\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"AsyncSocketException: reset\\nMarkdown Content:\\nfail\") 1) \"B10b AsyncSocketException real error\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_FOObar\\nMarkdown Content:\\nok\") 0) \"B12a mixed-case ERR_ rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"net::ERR_BAD_ssl\\nMarkdown Content:\\nok\") 0) \"B12b mixed-case net::ERR_ rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"err_FOO\\nMarkdown Content:\\nok\") 0) \"B11a lowercase err_ uppercase suffix rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"net::err_FOO\\nMarkdown Content:\\nok\") 0) \"B11b lowercase net::err_ uppercase suffix rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"ERR_\\nMarkdown Content:\\nok\") 0) \"B14a bare ERR_ rejected\" c))\n"
+    "         (c (h-chk (fx= (h-jina-err \"net::ERR_ \\nMarkdown Content:\\nok\") 0) \"B14b bare net::ERR_ rejected\" c)))\n"
+    "    (if (fx= c 292) \"BROWSER_MEDIA_SHELL_OK 292/292\" (cat \"FAIL cnt=\" (str c)))))\n"))
+
+;; Assemble the Pure-Alien test harness appended to browser_wasm_media.aln for native FFI regression execution.
+(def- harness-src () -> str
+  (cat (harness-ffi-src) (harness-csp-a-src) (harness-csp-b-src) (harness-csp-c-src)
+       (harness-csp-d-src) (harness-csp-e-src) (harness-csp-eof-src) (harness-extra-src)
+       (harness-main-src)))
+
+;; Compile and execute the native Pure-Alien browser_wasm_media regression harness inside an isolated temp dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (read-file "examples/alien_browser/browser_wasm_media.aln"))
+         (clean (strip-export-c-go raw 0 (len raw) (strbuf-new (len raw))))
+         (full (cat clean (harness-src))))
+    (sh/with-temp-dir "ab_media_shell_"
+      (lambda (tmp)
+        (let* ((src-p (sh/path-join tmp "media_shell_test.aln"))
+               (bin-p (sh/path-join tmp "media_shell_test"))
+               (_ (write-file src-p full))
+               (b (sh/exec-cmd (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" src-p "--bin" bin-p) "")))
+          (if (not (fx= (at b 0) 0))
+            (progn (print (cat "[FAIL] compile browser_media_shell: " (at b 2) (at b 1))) 1)
+            (let ((r (sh/exec-cmd (list bin-p "--call" "main") "")))
+              (print (s/trim (at r 1)))
+              (if (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "BROWSER_MEDIA_SHELL_OK 292/292" 0) 0)) 0 1))))))))
