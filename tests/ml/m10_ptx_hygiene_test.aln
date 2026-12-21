@@ -9,8 +9,8 @@
 ;;;      extracted by one self-contained C11 translation unit per header, so their PTX is audited too.
 ;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 13 pure foundational ML modules,
 ;;;      plus a `--strict-types` external caller of ml.featprep dense fitting.
-;;;   4. `-Wall -Wextra -Werror` builds and CPU self-tests of the standalone ALDW streaming, Shampoo,
-;;;      RecSys e2e and jagged BMM/attention C ABI harnesses (live CUDA parts run only with a GPU).
+;;;   4. `-Wall -Wextra -Werror` builds and CPU self-tests of the Pure-Alien ALDW streaming FFI suite
+;;;      and standalone Shampoo, RecSys e2e and jagged BMM/attention C ABI harnesses (live CUDA parts run only with a GPU).
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ptx_hygiene_test.aln --run main
 
@@ -757,11 +757,10 @@
 ;; Gate 4: CPU self-tests of the standalone ext/ml C ABIs whose PTX Gate 2 extracts standalone
 ;; ---------------------------------------------------------------------------
 
-;; Return the (label source run-arg) C harnesses of the standalone ALDW streaming, Shampoo, RecSys e2e
+;; Return the (label source run-arg) C harnesses of the standalone Shampoo, RecSys e2e
 ;; and jagged BMM/attention ABIs. No other suite runs them; each skips its live CUDA part without a GPU.
 (def- standalone-c-harnesses () -> (list (list str))
-  (list (list "dw_stream" "ext/ml/test_rt_dw_stream.c" "")
-        (list "shampoo" "ext/ml/test_rt_cuda_shampoo.c" "")
+  (list (list "shampoo" "ext/ml/test_rt_cuda_shampoo.c" "")
         (list "recsys_e2e" "ext/ml/alien_recsys_e2e.c" "--self-test-cpu")
         (list "jagged_bmm_attn" "ext/ml/test_rt_cuda_jagged_bmm_attn.c" "")
         (list "jagged_rpc" "ext/ml/test_rt_ffi_jagged.c" "")
@@ -831,7 +830,18 @@
                                                         "--only" "jagged-bmm-attn") "")))
                             (if (not (fx= (at gen 0) 0))
                               (error (cat "EMIT PTX FAIL: " (at gen 2)))
-                              (run-c-harnesses cc td ptx-dir (standalone-c-harnesses) 0))))))
+                              (let* ((cnt (run-c-harnesses cc td ptx-dir (standalone-c-harnesses) 0))
+                                     (dw (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                                            "tests/ml/m15_dw_stream_ffi_test.aln") ""))
+                                     (dw-out (s/trim-right (at dw 1))))
+                                (if (fx> (len dw-out) 0) (print dw-out) nil)
+                                (cond
+                                  ((and (fx= (at dw 0) 0) (s/contains dw-out "M15_DW_STREAM_FFI_OK"))
+                                   (fx+ cnt 1))
+                                  ((and (fx= (at dw 0) 0) (s/contains dw-out "[SKIP] m15_dw_stream_ffi_test:"))
+                                   cnt)
+                                  (t
+                                   (error (cat "DW STREAM FFI FAIL: " dw-out "\n" (at dw 2)))))))))))
              (_rm (sh/rm-rf td)))
         (if (eq (at r 0) 'ok)
           (progn
