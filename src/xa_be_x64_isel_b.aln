@@ -2221,10 +2221,8 @@
 ;; Whether a vector lane element type is floating point.
 (def- xa-be-x64-v-float-p (ety) (or (equal ety "f64") (equal ety "f32")))
 
-;; Register-resident 32/64-byte `v.fma` (dst = a*b + c) as `vfmadd231` accumulating into the addend's register: the RA
-;; ties dst to c, otherwise c is first copied into a distinct dst. The 231 form keeps the operand order of the
-;; reference kernels (and of their NaN-payload selection). When the RA gives dst a dying multiplicand's register
-;; instead (c stays live), `vfmadd213` computes the same single-rounding a*b + c in place.
+;; Lower 32/64-byte `v.fma` (`dst = a*b + c`) preserving exact `(a, b, c)` NaN-payload priority with zero copies on tied inputs:
+;; `vfmadd231` when `dx==cx`, `vfmadd132` (`dx, cx, bx`) when `dx==ax`, `vfmadd213` (`dx, ax, cx`) when `dx==bx`, else `mov+231`.
 (def- xa-be-x64-v-fast-fma (args d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
@@ -2232,6 +2230,7 @@
          (opc (cond ((fx= tb 64) (cond ((equal ety "f64") 303) ((equal ety "f32") 317) (t nil)))
                     ((fx= tb 32) (cond ((equal ety "f64") 110) ((equal ety "f32") 125) (t nil)))
                     (t nil)))
+         (opc132 (cond ((fx= tb 64) (if (equal ety "f64") 408 409)) ((equal ety "f64") 406) (t 407)))
          (opc213 (cond ((fx= tb 64) (if (equal ety "f64") 304 318)) ((equal ety "f64") 175) (t 176)))
          (mov-op (if (fx= tb 64) 295 164))
          (dx (xa-be-x64-op-xmm-id d0-xloc))
@@ -2241,8 +2240,9 @@
     (cond
       ((or (null opc) (fx< dx 0) (fx< ax 0) (fx< bx 0) (fx< cx 0)) nil)
       ((fx= dx cx) (xa-be-x64-emit (list opc dx ax bx) st))
-      ;; vfmadd213 d, y1, y2: d = y1*d + y2
-      ((fx= dx ax) (xa-be-x64-emit (list opc213 dx bx cx) st))
+      ;; vfmadd132 d, c, b: d = d*b + c (strict a, b, c NaN order)
+      ((fx= dx ax) (xa-be-x64-emit (list opc132 dx cx bx) st))
+      ;; vfmadd213 d, a, c: d = a*d + c (strict a, b, c NaN order)
       ((fx= dx bx) (xa-be-x64-emit (list opc213 dx ax cx) st))
       (t (->> st (xa-be-x64-emit (list mov-op dx cx)) (xa-be-x64-emit (list opc dx ax bx)))))))
 

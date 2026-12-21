@@ -1,0 +1,298 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Note: `eval` is omitted because `bytes-to-f32-vec`/`bytes-from-tvec` (needed to inject raw 0x7f800001 sNaN bytes
+;; and inspect raw stored output bytes) are compiled-runtime-only; valid `alien-test --only 23` modes are
+;; `o1,o2,gc64k,eval,a64,noa64,notc`, while automated Wasm32 `-O1`/`-O2` Node/Bun WASI execution parity is verified by
+;; `tests/multi_target/wasm32_simd_2x128_test.aln` (`check-w4d-wasm`) alongside `xa-air-opt-lvf-w4d-ok-p`.
+;; Wave-4D cross-target regression test for xa-lvf:
+;;   1. Loop-invariant f32-vec-ref broadcasts (`aabb4-buf!`: 24 invariant reads from b4[off..off+23], 4 bitmasks,
+;;      coalesced [off+0, off+23] bounds check, zero runtime exactness checks, zero %ymm loop spills),
+;;   2. Invariant-load aliasing (`b4 == dst` must safely fall back to scalar) and OOB boundary safety
+;;      (`n == 0` with OOB `off` must not trap; `n > 0` with OOB `off + 23 >= len` must trap bounds),
+;;   3. Exact-width 1-step straight-line vectorization (`0..8`, non-zero start `4..12`) vs non-collapse (`len 7`, `len 9`),
+;;   4. Post-LVF straight-line SIMD helper inlining into outer scalar loops (`bvh8-inline-walk!`: 0 calls,
+;;      paired inline `_vz4` vzeroupper per straight-line vector block, 0 hot %ymm spills;
+;;      `bvh8-walk-ext!`: paired inline `_vz4` vzeroupper keeping YMM clean before real external calls).
+
+;; Branch-form IEEE-754 f64 min returning `b` when either operand is NaN (matching vector `v.min`).
+(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+;; Branch-form IEEE-754 f64 max returning `b` when either operand is NaN (matching vector `v.max`).
+(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+;; Feature 1: 10-param loop reading 24 loop-invariant f32-vec-ref values from b4[off..off+23], returning 4 bitmasks.
+(def aabb4-buf! ((i i64) (hi i64) (pk &f32-vec) (b4 &f32-vec) (off i64) (out !i64-vec)
+                 (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> !i64-vec
+  (if (fx>= i hi)
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 m0) 1 m1) 2 m2) 3 m3)
+    (let* ((ox (f32-vec-ref pk i)) (oy (f32-vec-ref pk (fx+ i 64))) (oz (f32-vec-ref pk (fx+ i 128)))
+           (ix (f32-vec-ref pk (fx+ i 192))) (iy (f32-vec-ref pk (fx+ i 256))) (iz (f32-vec-ref pk (fx+ i 320)))
+           (tm (f32-vec-ref pk (fx+ i 384))) (bit (fxshl 1 i))
+           (x0a (f32-fma (f32-vec-ref b4 off) ix ox)) (x0b (f32-fma (f32-vec-ref b4 (fx+ off 1)) ix ox))
+           (y0a (f32-fma (f32-vec-ref b4 (fx+ off 2)) iy oy)) (y0b (f32-fma (f32-vec-ref b4 (fx+ off 3)) iy oy))
+           (z0a (f32-fma (f32-vec-ref b4 (fx+ off 4)) iz oz)) (z0b (f32-fma (f32-vec-ref b4 (fx+ off 5)) iz oz))
+           (t0n (fmax (fmax (fmax (fmin x0a x0b) (fmin y0a y0b)) (fmin z0a z0b)) 0.0))
+           (t0f (fmin (fmin (fmin (fmax x0a x0b) (fmax y0a y0b)) (fmax z0a z0b)) tm))
+           (x1a (f32-fma (f32-vec-ref b4 (fx+ off 6)) ix ox)) (x1b (f32-fma (f32-vec-ref b4 (fx+ off 7)) ix ox))
+           (y1a (f32-fma (f32-vec-ref b4 (fx+ off 8)) iy oy)) (y1b (f32-fma (f32-vec-ref b4 (fx+ off 9)) iy oy))
+           (z1a (f32-fma (f32-vec-ref b4 (fx+ off 10)) iz oz)) (z1b (f32-fma (f32-vec-ref b4 (fx+ off 11)) iz oz))
+           (t1n (fmax (fmax (fmax (fmin x1a x1b) (fmin y1a y1b)) (fmin z1a z1b)) 0.0))
+           (t1f (fmin (fmin (fmin (fmax x1a x1b) (fmax y1a y1b)) (fmax z1a z1b)) tm))
+           (x2a (f32-fma (f32-vec-ref b4 (fx+ off 12)) ix ox)) (x2b (f32-fma (f32-vec-ref b4 (fx+ off 13)) ix ox))
+           (y2a (f32-fma (f32-vec-ref b4 (fx+ off 14)) iy oy)) (y2b (f32-fma (f32-vec-ref b4 (fx+ off 15)) iy oy))
+           (z2a (f32-fma (f32-vec-ref b4 (fx+ off 16)) iz oz)) (z2b (f32-fma (f32-vec-ref b4 (fx+ off 17)) iz oz))
+           (t2n (fmax (fmax (fmax (fmin x2a x2b) (fmin y2a y2b)) (fmin z2a z2b)) 0.0))
+           (t2f (fmin (fmin (fmin (fmax x2a x2b) (fmax y2a y2b)) (fmax z2a z2b)) tm))
+           (x3a (f32-fma (f32-vec-ref b4 (fx+ off 18)) ix ox)) (x3b (f32-fma (f32-vec-ref b4 (fx+ off 19)) ix ox))
+           (y3a (f32-fma (f32-vec-ref b4 (fx+ off 20)) iy oy)) (y3b (f32-fma (f32-vec-ref b4 (fx+ off 21)) iy oy))
+           (z3a (f32-fma (f32-vec-ref b4 (fx+ off 22)) iz oz)) (z3b (f32-fma (f32-vec-ref b4 (fx+ off 23)) iz oz))
+           (t3n (fmax (fmax (fmax (fmin x3a x3b) (fmin y3a y3b)) (fmin z3a z3b)) 0.0))
+           (t3f (fmin (fmin (fmin (fmax x3a x3b) (fmax y3a y3b)) (fmax z3a z3b)) tm)))
+      (aabb4-buf! (fx+ i 1) hi pk b4 off out
+        (if (f64< t0n t0f) (fxor m0 bit) m0) (if (f64< t1n t1f) (fxor m1 bit) m1)
+        (if (f64< t2n t2f) (fxor m2 bit) m2) (if (f64< t3n t3f) (fxor m3 bit) m3)))))
+
+;; Aliasing edge-case kernel: reads b4[off..off+1] and writes dst[i].
+;; Disjoint `b4 != dst` vectorizes; aliased `b4 == dst` safely falls back to scalar via D2 pointer disjointness.
+(def alias-inv-st! ((i i64) (hi i64) (src &f32-vec) (b4 &f32-vec) (off i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i hi) dst
+    (let ((v (f32-fma (f32-vec-ref src i) (f32-vec-ref b4 off) (f32-vec-ref b4 (fx+ off 1)))))
+      (alias-inv-st! (fx+ i 1) hi src b4 off (f32-vec-set dst i v)))))
+
+;; Runtime self-alias test using non-unique f32-vec (`b4` and `dst` point to the exact same buffer!).
+(def alias-same-buf! ((i i64) (hi i64) (b4 f32-vec) (off i64) (dst f32-vec)) -> f32-vec
+  (if (fx>= i hi) dst
+    (let ((v (f32-fma (f32-vec-ref dst i) (f32-vec-ref b4 off) (f32-vec-ref b4 (fx+ off 1)))))
+      (alias-same-buf! (fx+ i 1) hi b4 off (f32-vec-set dst i v)))))
+
+;; Feature 2a: exact-8 helper returning 8-bit hit mask.
+(def- bvh8-aabb8-mask ((i i64) (base i64) (boxes &f32-vec)
+                       (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (tm f64) (m i64)) -> i64
+  (if (fx>= i 8) m
+    (let* ((k (fx+ base i))
+           (xa (f32-fma (f32-vec-ref boxes k) ix ox))
+           (xb (f32-fma (f32-vec-ref boxes (fx+ k 8)) ix ox))
+           (ya (f32-fma (f32-vec-ref boxes (fx+ k 16)) iy oy))
+           (yb (f32-fma (f32-vec-ref boxes (fx+ k 24)) iy oy))
+           (za (f32-fma (f32-vec-ref boxes (fx+ k 32)) iz oz))
+           (zb (f32-fma (f32-vec-ref boxes (fx+ k 40)) iz oz))
+           (tn (fmax (fmax (fmax (fmin xa xb) (fmin ya yb)) (fmin za zb)) 0.0))
+           (tf (fmin (fmin (fmin (fmax xa xb) (fmax ya yb)) (fmax za zb)) tm)))
+      (bvh8-aabb8-mask (fx+ i 1) base boxes ox oy oz ix iy iz tm
+                       (if (f64< tn tf) (fxor m (fxshl 1 i)) m)))))
+
+;; Feature 2b: exact-8 helper storing t0[0..7] and 8-bit hit mask at slot 8.
+(def- bvh8-aabb8-st! ((i i64) (base i64) (boxes &f32-vec) (t0 !f32-vec) (m i64)
+                      (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (tm f64)) -> !f32-vec
+  (if (fx>= i 8) (f32-vec-set t0 8 (f32-bits->f64 m))
+    (let* ((k (fx+ base i))
+           (xa (f32-fma (f32-vec-ref boxes k) ix ox))
+           (xb (f32-fma (f32-vec-ref boxes (fx+ k 8)) ix ox))
+           (ya (f32-fma (f32-vec-ref boxes (fx+ k 16)) iy oy))
+           (yb (f32-fma (f32-vec-ref boxes (fx+ k 24)) iy oy))
+           (za (f32-fma (f32-vec-ref boxes (fx+ k 32)) iz oz))
+           (zb (f32-fma (f32-vec-ref boxes (fx+ k 40)) iz oz))
+           (tn (fmax (fmax (fmax (fmin xa xb) (fmin ya yb)) (fmin za zb)) 0.0))
+           (tf (fmin (fmin (fmin (fmax xa xb) (fmax ya yb)) (fmax za zb)) tm)))
+      (bvh8-aabb8-st! (fx+ i 1) base boxes (f32-vec-set t0 i tn)
+                      (if (f64< tn tf) (fxor m (fxshl 1 i)) m) ox oy oz ix iy iz tm))))
+
+;; Feature 2 outer traversal loop: inlines BOTH bvh8-aabb8-mask and bvh8-aabb8-st! (0 calls, paired inline _vz4 vzeroupper).
+(def bvh8-inline-walk! ((step i64) (steps i64) (boxes &f32-vec) (t0 !f32-vec)
+                        (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (tm f64) (acc i64)) -> i64
+  (if (fx>= step steps) (fx+ acc (fx+ (f64->f32-bits (f32-vec-ref t0 8)) (f64->f32-bits (f32-vec-ref t0 3))))
+    (let* ((m1 (bvh8-aabb8-mask 0 (fx* step 48) boxes ox oy oz ix iy iz tm 0))
+           ((t1 !f32-vec) (bvh8-aabb8-st! 0 (fx* step 48) boxes t0 0 ox oy oz ix iy iz tm)))
+      (bvh8-inline-walk! (fx+ step 1) steps boxes t1 ox oy oz ix iy iz tm (fx+ (fx* acc 7) m1)))))
+
+;; Strictly tail-recursive accumulator loop for `ext-mix` computing the exact bitwise-OR + step-count mix.
+(def- ext-mix-lp ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) (fx+ x acc) (ext-mix-lp (fxor x k) (fx- k 1) (fx+ acc 1))))
+
+;; Non-inlined external call verifying clean YMM state via inline `_vz4` vzeroupper before external calls.
+(def ext-mix ((x i64) (k i64)) -> i64 (ext-mix-lp x k 0))
+
+;; Outer BVH8 loop pairing inlined `bvh8-aabb8-mask` with an external non-inlined `ext-mix` call.
+(def bvh8-walk-ext! ((step i64) (steps i64) (boxes &f32-vec)
+                     (ox f64) (oy f64) (oz f64) (ix f64) (iy f64) (iz f64) (tm f64) (acc i64)) -> i64
+  (if (fx>= step steps) acc
+    (let* ((m1 (bvh8-aabb8-mask 0 (fx* step 48) boxes ox oy oz ix iy iz tm 0))
+           (m2 (ext-mix m1 3)))
+      (bvh8-walk-ext! (fx+ step 1) steps boxes ox oy oz ix iy iz tm (fx+ (fx* acc 5) m2)))))
+
+;; Constant-trip edge cases: non-zero start 4..12 (exact 8 Case A), wrapping 0-trip bounds (must reject), len 7, len 9.
+(def- exact-4-12-lp ((i i64) (a &f32-vec) (k f64) (m i64)) -> i64
+  (if (fx>= i 12) m
+    (exact-4-12-lp (fx+ i 1) a k (if (f64> (f32-vec-ref a i) k) (fxor m (fxshl 1 (fx- i 4))) m))))
+
+;; Entry wrapper for Case-A constant-trip `4..12` exact-8 loop.
+(def exact-4-12 ((a &f32-vec) (k f64)) -> i64 (exact-4-12-lp 4 a k 0))
+
+;; Wrapping 0-trip loop (`b0 = 2^60 - 8`, `lim = -2^60`) that must be rejected by `xa-lvf-exact1-p`.
+(def- wrap0-lp ((i i64) (a &f32-vec) (m i64)) -> i64
+  (if (fx>= i -1152921504606846976) m
+    (wrap0-lp (fx+ i 1) a (if (f64> (f32-vec-ref a i) 0.0) (fxor m 1) m))))
+
+;; Negative-limit 0-trip loop (`b0 = 1000`, `lim = -1000`) that must stay 0-trip on all targets.
+(def- wrap1-lp ((i i64) (a &f32-vec) (m i64)) -> i64
+  (if (fx>= i -1000) m
+    (wrap1-lp (fx+ i 1) a (if (f64> (f32-vec-ref a i) 0.0) (fxor m 1) m))))
+
+;; Entry wrapper exercising both 0-trip wrapping/negative-limit guards.
+(def wrap-zero-trip ((a &f32-vec)) -> i64
+  (fx+ (wrap0-lp 1152921504606846968 a 77) (wrap1-lp 1000 a 11)))
+
+;; Loop-invariant f32-vec-ref sNaN/qNaN select parity (`f32-vec-ref` widens & quiets raw 0x7f800001 sNaN identically to scalar).
+(def snan-inv-sel! ((i i64) (n i64) (src &f32-vec) (b4 &f32-vec) (off i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let ((x (f32-vec-ref src i)) (k (f32-vec-ref b4 off)))
+      (snan-inv-sel! (fx+ i 1) n src b4 off (f32-vec-set dst i (if (f64> x 0.0) k x))))))
+
+;; Invariant raw sNaN (`b4[off] = 0x7f800001`) vs qNaN addend (`src[i] = 0x7fc00002`) FMA parity against scalar `FMADD`.
+(def snan-inv-fma! ((i i64) (n i64) (src &f32-vec) (b4 &f32-vec) (off i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let ((v (f32-fma (f32-vec-ref b4 off) 1.0 (f32-vec-ref src i))))
+      (snan-inv-fma! (fx+ i 1) n src b4 off (f32-vec-set dst i v)))))
+
+;; First-multiplicand raw sNaN (`src[i] = 0x7f800001`) vs invariant qNaN addend (`b4[off] = 0x7fc00002`):
+;; AArch64 NEON `FMLA` must quiet `a` so addend `c` (`0x7fc00002`) wins bit-for-bit with scalar `FMADD`.
+(def snan-inv-fma-a! ((i i64) (n i64) (src &f32-vec) (b4 &f32-vec) (off i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let ((v (f32-fma (f32-vec-ref src i) 2.0 (f32-vec-ref b4 off))))
+      (snan-inv-fma-a! (fx+ i 1) n src b4 off (f32-vec-set dst i v)))))
+
+;; Differential two-qNaN FMA test exercising both `dx==ax` (`vfmadd132ps`) and `dx==bx` (`vfmadd213ps`) with live invariant `c`.
+(def qnan2-inv-fma! ((i i64) (n i64) (sa &f32-vec) (sb &f32-vec) (b4 &f32-vec) (off i64) (d1 !f32-vec) (d2 !f32-vec)) -> (pair f32-vec f32-vec)
+  (if (fx>= i n) (cons d1 d2)
+    (let* ((va (f32-vec-ref sa i)) (vb (f32-vec-ref sb i))
+           (ia (f32-vec-ref b4 off)) (ib (f32-vec-ref b4 (fx+ off 1))) (ic (f32-vec-ref b4 (fx+ off 2)))
+           (r1 (f32-fma va ib ic)) (r2 (f32-fma ia vb ic)))
+      (qnan2-inv-fma! (fx+ i 1) n sa sb b4 off (f32-vec-set d1 i r1) (f32-vec-set d2 i r2)))))
+
+;; Return 1 iff every raw 32-bit word of `v[i..n)` equals `want`, else 0.
+(def all-raw-eq ((v f32-vec) (want i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) 1)
+    ((fx= (bytes-u32-at (bytes-from-tvec v i 1) 0) want)
+     (all-raw-eq v want (fx+ i 1) n))
+    (t 0)))
+
+;; Constant-trip 7-element loop (below 8-lane exact width; must execute scalar).
+(def- len7-loop ((i i64) (a &f32-vec) (k f64) (m i64)) -> i64
+  (if (fx>= i 7) m
+    (len7-loop (fx+ i 1) a k (if (f64> (f32-vec-ref a i) k) (fxor m (fxshl 1 i)) m))))
+
+;; Constant-trip 9-element loop (above 8-lane exact width; exercises 8-lane vector + 1-lane scalar tail).
+(def- len9-loop ((i i64) (a &f32-vec) (k f64) (m i64)) -> i64
+  (if (fx>= i 9) m
+    (len9-loop (fx+ i 1) a k (if (f64> (f32-vec-ref a i) k) (fxor m (fxshl 1 i)) m))))
+
+;; Fill `v[i..n)` with linear ramp `base + i * step`.
+(def fill-f32 ((v !f32-vec) (i i64) (n i64) (base f64) (step f64)) -> !f32-vec
+  (if (fx>= i n) v (fill-f32 (f32-vec-set v i (f64+ base (f64* (f64 i) step))) (fx+ i 1) n base step)))
+
+;; Hash `f64->f32-bits` of `v[i..hi)` for deterministic cross-target checksum comparison.
+(def hash-f32-bits ((v &f32-vec) (i i64) (hi i64) (acc i64)) -> i64
+  (if (fx>= i hi) acc
+    (hash-f32-bits v (fx+ i 1) hi (fxand (fx+ (fx* acc 131) (f64->f32-bits (f32-vec-ref v i))) 1152921504606846975))))
+
+;; Hash raw stored 32-bit patterns directly from f32-vec bytes (never widening via f32-vec-ref).
+(def hash-f32-raw ((v f32-vec) (i i64) (hi i64) (acc i64)) -> i64
+  (if (fx>= i hi) acc
+    (hash-f32-raw v (fx+ i 1) hi
+      (fxand (fx+ (fx* acc 131) (bytes-u32-at (bytes-from-tvec v i 1) 0)) 1152921504606846975))))
+
+;; Populate 7-SOA ray packet `pk` (`ox/oy/oz/ix/iy/iz/tm`) for `aabb4-buf!`.
+(def fill-pk ((v !f32-vec) (i i64)) -> !f32-vec
+  (if (fx>= i 64) v
+    (let ((f (f64 i)))
+      (fill-pk
+        (f32-vec-set
+          (f32-vec-set (f32-vec-set (f32-vec-set
+            (f32-vec-set (f32-vec-set (f32-vec-set v i (f64- -0.25 (f64* f 0.08)))
+              (fx+ i 64) (f64- -0.5 (f64* f 0.05))) (fx+ i 128) (f64- -0.1 (f64* f 0.04)))
+            (fx+ i 192) 1.0) (fx+ i 256) 1.0) (fx+ i 320) 1.0)
+          (fx+ i 384) (f64+ 1.5 (f64* f 0.15)))
+        (fx+ i 1)))))
+
+;; Populate 4-child AABB bounds (`b4[off..off+23]`) for `aabb4-buf!`.
+(def fill-b4 ((v !f32-vec) (off i64)) -> !f32-vec
+  (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set
+    (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set
+      (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set
+        (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set
+          v off 0.5) (fx+ off 1) 3.0) (fx+ off 2) 0.5) (fx+ off 3) 4.0) (fx+ off 4) 0.25) (fx+ off 5) 3.5)
+        (fx+ off 6) 1.5) (fx+ off 7) 4.5) (fx+ off 8) 1.0) (fx+ off 9) 5.0) (fx+ off 10) 0.5) (fx+ off 11) 4.0)
+      (fx+ off 12) 2.5) (fx+ off 13) 6.0) (fx+ off 14) 1.5) (fx+ off 15) 6.5) (fx+ off 16) 1.0) (fx+ off 17) 5.5)
+    (fx+ off 18) 3.5) (fx+ off 19) 7.5) (fx+ off 20) 2.0) (fx+ off 21) 8.0) (fx+ off 22) 1.5) (fx+ off 23) 7.0))
+
+;; Populate 8-step SOA BVH8 box table for `bvh8-inline-walk!` and `bvh8-walk-ext!`.
+(def fill-boxes ((v !f32-vec) (s i64) (j i64)) -> !f32-vec
+  (cond
+    ((fx>= s 8) v)
+    ((fx>= j 8) (fill-boxes v (fx+ s 1) 0))
+    (t
+     (let* ((b (fx+ (fx* s 48) j)) (lo (f64+ (f64* (f64 j) 0.4) (f64* (f64 s) 0.25)))
+            (hi (f64+ lo (if (fx= (fxand (fx+ s j) 1) 0) 2.0 -0.5))))
+       (fill-boxes
+         (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set v b lo) (fx+ b 8) hi)
+           (fx+ b 16) 0.5) (fx+ b 24) 4.0) (fx+ b 32) 0.5) (fx+ b 40) 4.0)
+         s (fx+ j 1))))))
+
+;; Non-negative step count helper keeping `steps` opaque to constant folding in `main`.
+(def dyn-steps ((x i64)) -> i64 (if (fx< x 0) 0 x))
+
+;; Run all Wave-4D parity checks and format a deterministic digest for cross-target comparison.
+(def main () -> str !try
+  (let* ((pk (fill-pk (f32-vec-make 512 0.0) 0))
+         (b4 (fill-b4 (f32-vec-make 64 0.0) 4))
+         (o0 (aabb4-buf! 0 0 pk b4 50 (i64-vec-make 4 0) 0 0 0 0))
+         (o7 (aabb4-buf! 0 7 pk b4 4 (i64-vec-make 4 0) 0 0 0 0))
+         (o8 (aabb4-buf! 0 8 pk b4 4 (i64-vec-make 4 0) 0 0 0 0))
+         (o19 (aabb4-buf! 0 19 pk b4 4 (i64-vec-make 4 0) 0 0 0 0))
+         (o32 (aabb4-buf! 0 32 pk b4 4 (i64-vec-make 4 0) 0 0 0 0))
+         (oob-err (let ((r (xa-try (lambda () (aabb4-buf! 0 16 pk b4 50 (i64-vec-make 4 0) 0 0 0 0)))))
+                    (if (and (vecp r) (eq (vec-ref r 0) 'err)) 1 0)))
+         (al-src (fill-f32 (f32-vec-make 24 0.0) 0 24 1.0 0.25))
+         (al-b4 (fill-f32 (f32-vec-make 24 0.0) 0 24 2.0 0.5))
+         (al-disj (alias-inv-st! 0 19 al-src al-b4 2 (f32-vec-make 24 0.0)))
+         (al-same0 (fill-f32 (f32-vec-make 24 0.0) 0 24 1.0 0.25))
+         (al-same (alias-same-buf! 0 19 al-same0 0 al-same0))
+         (boxes (fill-boxes (f32-vec-make 512 0.0) 0 0))
+         (steps (dyn-steps 6))
+         (w1 (bvh8-inline-walk! 0 steps boxes (f32-vec-make 16 0.0) -0.25 -0.25 -0.25 1.0 1.0 1.0 3.0 0))
+         (w2 (bvh8-walk-ext! 0 steps boxes -0.25 -0.25 -0.25 1.0 1.0 1.0 3.0 0))
+         (wt-err (let ((r (xa-try (lambda () (bvh8-inline-walk! 0 (dyn-steps 14) boxes (f32-vec-make 16 0.0) -0.25 -0.25 -0.25 1.0 1.0 1.0 3.0 0)))))
+                   (if (and (vecp r) (eq (vec-ref r 0) 'err)) 1 0)))
+         (arr (fill-f32 (f32-vec-make 16 0.0) 0 16 -2.0 0.5))
+         (sn-b4 (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make 8 2139095041) 0 8) 0 8))
+         (sn-src (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make 16 2139095041) 0 16) 0 16))
+         (qn-b4 (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make 8 2143289346) 0 8) 0 8))
+         (qn-src (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make 16 2143289346) 0 16) 0 16))
+         (sn-in-w (bytes-u32-at (bytes-from-tvec sn-b4 2 1) 0))
+         (sn-out (snan-inv-sel! 0 16 arr sn-b4 2 (f32-vec-make 16 0.0)))
+         (sn-w8 (bytes-u32-at (bytes-from-tvec sn-out 8 1) 0))
+         (sf-out (snan-inv-fma! 0 16 qn-src sn-b4 2 (f32-vec-make 16 0.0)))
+         (sf-ref (snan-inv-fma! 0 1 qn-src sn-b4 2 (f32-vec-make 1 0.0)))
+         (sf-ok (all-raw-eq sf-out (bytes-u32-at (bytes-from-tvec sf-ref 0 1) 0) 0 16))
+         (sfa-out (snan-inv-fma-a! 0 16 sn-src qn-b4 2 (f32-vec-make 16 0.0)))
+         (sfa-ref (snan-inv-fma-a! 0 1 sn-src qn-b4 2 (f32-vec-make 1 0.0)))
+         (sfa-ok (all-raw-eq sfa-out (bytes-u32-at (bytes-from-tvec sfa-ref 0 1) 0) 0 16))
+         (q2-b4 (bytes-to-f32-vec (bytes-from-tvec (i32-vec-set (i32-vec-set (i32-vec-make 8 1065353216) 2 2143289345) 3 2143289346) 0 8) 0 8))
+         (q2-sa (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make 16 2143289345) 0 16) 0 16))
+         (q2-sb (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make 16 2143289346) 0 16) 0 16))
+         (q2-out (qnan2-inv-fma! 0 16 q2-sa q2-sb q2-b4 2 (f32-vec-make 16 0.0) (f32-vec-make 16 0.0)))
+         (q2-ref (qnan2-inv-fma! 0 1 q2-sa q2-sb q2-b4 2 (f32-vec-make 1 0.0) (f32-vec-make 1 0.0)))
+         (q2-ok1 (all-raw-eq (car q2-out) (bytes-u32-at (bytes-from-tvec (car q2-ref) 0 1) 0) 0 16))
+         (q2-ok2 (all-raw-eq (cdr q2-out) (bytes-u32-at (bytes-from-tvec (cdr q2-ref) 0 1) 0) 0 16))
+         (e412 (exact-4-12 arr 0.25))
+         (w0t (wrap-zero-trip arr))
+         (l7 (len7-loop 0 arr 0.25 0))
+         (l9 (len9-loop 0 arr 0.25 0)))
+    (cat "b0=" (str (i64-vec-ref o0 0)) "," (str oob-err)
+         " b7=" (str (i64-vec-ref o7 0)) "," (str (i64-vec-ref o7 1)) "," (str (i64-vec-ref o7 2)) "," (str (i64-vec-ref o7 3))
+         " b8=" (str (i64-vec-ref o8 0)) "," (str (i64-vec-ref o8 1)) "," (str (i64-vec-ref o8 2)) "," (str (i64-vec-ref o8 3))
+         " b19=" (str (i64-vec-ref o19 0)) "," (str (i64-vec-ref o19 1)) "," (str (i64-vec-ref o19 2)) "," (str (i64-vec-ref o19 3))
+         " b32=" (str (i64-vec-ref o32 0)) "," (str (i64-vec-ref o32 1)) "," (str (i64-vec-ref o32 2)) "," (str (i64-vec-ref o32 3))
+         " al=" (str (hash-f32-bits al-disj 0 19 0)) "," (str (hash-f32-bits al-same 0 19 0))
+         " w1=" (str w1) " w2=" (str w2) " wt=" (str wt-err)
+         " sn=" (str sn-in-w) "," (str sn-w8) "," (str (hash-f32-raw sn-out 0 16 0)) "," (str sf-ok) "," (str sfa-ok) "," (str q2-ok1) "," (str q2-ok2)
+         " e412=" (str e412) " w0=" (str w0t) " l7=" (str l7) " l9=" (str l9))))

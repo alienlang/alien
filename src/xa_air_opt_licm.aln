@@ -119,9 +119,7 @@
   (cond ((null facts) nil) ((equal (car facts) "fix") t) ((equal (car facts) (list "tag" 0)) t)
     ((equal (car facts) (list "tag" 7)) t) (t (xa-air-opt-licm-nonptr-facts-p (cdr facts)))))
 ;; Fresh name `base` + `sfx` + n (n >= 0) not present in valtbl or the `taken` map.
-(def xa-air-opt-licm-fresh (base sfx (n i64) valtbl taken)
-  (let ((cand (cat base (cat sfx (number-to-string n))))) (if (or (has valtbl cand) (has taken cand))
-      (xa-air-opt-licm-fresh base sfx (fx+ n 1) valtbl taken) cand)))
+(def xa-air-opt-licm-fresh (base sfx (n i64) valtbl taken) (cdr (xa-air-opt-licm-fresh-k base sfx n valtbl taken)))
 ;; Fresh block name `pfx` + n not present in the block-name index.
 (def xa-air-opt-licm-fresh-blk (pfx (n i64) blkidx)
   (let ((cand (cat pfx (number-to-string n)))) (if (has blkidx cand)
