@@ -1,6 +1,6 @@
-;;; tests/ml_mobile/rt_metal_host.aln -- Metal host Tests 6-9 (forced STEP/sample command-buffer
+;;; tests/ml_mobile/rt_metal_host.aln -- Metal host Tests 6-11 (forced STEP/sample command-buffer
 ;;; errors, exact vs prefix matching & cross-profile validation, policy/Step 9 device binding,
-;;; non-text speech Metal options) and native FFI test entrypoint.
+;;; non-text speech Metal options, white-box plan/init guards) and native FFI test entrypoint.
 ;;; Usage: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>
 
 (import rt_ffi_common :as fc)
@@ -461,7 +461,247 @@
       (fc/xfree st) (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
       (if ok3 0 (ma/fail-msg "t9 vad metal options")))))
 
-;; Run all 9 Metal host suites sequentially, short-circuiting on first failure.
+;; Verify a clean TENSORS copy is eligible, then patch only tensor ti (asserting dtype want-dt) to K > 2^20.
+(def- check-one-tensor-k ((fake int) (tcopy int) (tptr int) (tsz i64) (ti i64) (want-dt i64)
+                          (gen int) (rej int)) -> bool (!ffi)
+  (ffi-memcpy tcopy tptr tsz)
+  (ma/wb-model-set fake 1 0 tcopy)
+  (let* ((nt (ffi-read-u32 tcopy 0))
+         (off (fx+ 16 (fx* 64 ti)))
+         (dt (if (fx< ti nt) (ffi-read-u16 tcopy (fx+ off 4)) -1))
+         (_ (ffi-write-i32 rej 0 99))
+         (clean-ok (and (fx< ti nt) (fx= dt want-dt)
+                        (fx= (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej) 1)
+                        (fx= (ffi-read-u32 rej 0) (ma/k-rej-ok)))))
+    (if (not clean-ok)
+      nil
+      (progn
+        (ffi-write-i32 tcopy (fx+ off 16) 1048608)
+        (ffi-write-i32 rej 0 99)
+        (and (fx= (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej) 0)
+             (fx= (ffi-read-u32 rej 0) (ma/k-rej-red-len)))))))
+
+;; Check head_dim cap/mod-16 eligibility across explicit (head_dim . expect-not-red-len) cases with sentinel rej.
+(def- check-hd-cases ((m int) (msz i64) (fake int) (mptr int) (mcopy int) (gen int) (rej int)
+                      (cases (list (pair i64 bool)))) -> bool (!ffi)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (hd (car c))
+           (expect-ok (cdr c)))
+      (ffi-memcpy mcopy mptr 512)
+      (ffi-write-i32 mcopy 60 hd)
+      (ffi-memcpy fake m msz)
+      (ma/wb-model-set fake 3 0 mcopy)
+      (ffi-write-i32 rej 0 99)
+      (let* ((ok (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej))
+             (r (ffi-read-u32 rej 0))
+             (pass (if expect-ok
+                     (and (not (fx= r 99)) (not (fx= r (ma/k-rej-red-len))))
+                     (and (fx= ok 0) (fx= r (ma/k-rej-red-len))))))
+        (if pass (check-hd-cases m msz fake mptr mcopy gen rej (cdr cases)) nil)))))
+
+;; Run isolated Q4_0 MATMUL (ti=2), Q8_0 MATMUL (ti=3), and Q8_0 LOGITS (ti=14) K > 2^20 rejection checks.
+(def- check-k-limit-dtypes ((fake int) (tptr int) (tsz i64) (gen int) (rej int)) -> bool (!ffi)
+  (let ((tcopy (fc/xalloc tsz)))
+    (if (= tcopy 0)
+      nil
+      (let* ((ok-q4-mm (check-one-tensor-k fake tcopy tptr tsz 2 2 gen rej))
+             (ok-q8-mm (and ok-q4-mm (check-one-tensor-k fake tcopy tptr tsz 3 8 gen rej)))
+             (ok-q8-lg (and ok-q8-mm (check-one-tensor-k fake tcopy tptr tsz 14 8 gen rej))))
+        (ma/wb-model-set fake 1 0 tptr)
+        (fc/xfree tcopy)
+        ok-q8-lg))))
+
+;; Run op0 AMPK_OP_LOGIT_RULES white-box check verifying exact op0 opcode == AMPK_OP_EMBED before patching.
+(def- check-op0-unsup ((fake int) (pptr int) (psz i64) (gen int) (rej int)) -> bool (!ffi)
+  (let ((pcopy (fc/xalloc psz)))
+    (if (= pcopy 0)
+      nil
+      (let* ((_ (ffi-memcpy pcopy pptr psz))
+             (op0 (fx+ 16 (fx+ (fx* 16 (ffi-read-u32 pcopy 0)) (fx* 32 (ffi-read-u32 pcopy 8)))))
+             (orig-op (ffi-read-u16 pcopy op0))
+             (_ (ffi-write-u16 pcopy op0 22))
+             (_ (ma/wb-model-set fake 2 0 pcopy))
+             (_ (ffi-write-i32 rej 0 99))
+             (ok (and (fx= orig-op 1)
+                      (fx= (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej) 0)
+                      (fx= (ffi-read-u32 rej 0) (ma/k-rej-unsup-op)))))
+        (ma/wb-model-set fake 2 0 pptr)
+        (fc/xfree pcopy)
+        ok))))
+
+;; Run white-box ampk_metal_plan_eligible checks mutating eff_ctx, Q4_0/Q8_0 K, op0, kind, head_dim, and Q8_0 KV.
+(def- run-direct-plan-mut-checks ((m int) (msz i64) (gen int) (rej int)) -> bool (!ffi)
+  (let ((fake (fc/xalloc msz))
+        (op (fc/xalloc 8))
+        (os (fc/xalloc 8))
+        (mcopy (fc/xalloc 512)))
+    (if (or (= fake 0) (= op 0) (= os 0) (= mcopy 0))
+      (progn (fc/xfree mcopy) (fc/xfree os) (fc/xfree op) (fc/xfree fake) nil)
+      (progn
+        (ffi-memcpy fake m msz)
+        (let* ((orig-ctx (ma/wb-model-get m 0))
+               (_ (ma/wb-model-set fake 0 1048577 (ffi-null-ptr)))
+               (_ (ffi-write-i32 rej 0 99))
+               (ok1 (and (fx= (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej) 0)
+                         (fx= (ffi-read-u32 rej 0) (ma/k-rej-red-len))))
+               (_ (ma/wb-model-set fake 0 orig-ctx (ffi-null-ptr)))
+               (ok2 (and ok1 (fx= (ma/wb-sec-info m 1 op os) 1)
+                         (check-k-limit-dtypes fake (ffi-read-ptr op 0) (ffi-read-i64 os 0) gen rej)))
+               (ok3 (and ok2 (fx= (ma/wb-sec-info m 2 op os) 1)
+                         (check-op0-unsup fake (ffi-read-ptr op 0) (ffi-read-i64 os 0) gen rej)))
+               (got-m (and ok3 (fx= (ma/wb-sec-info m 0 op os) 1)))
+               (mptr (if got-m (ffi-read-ptr op 0) 0))
+               (ok4 (if got-m
+                      (progn
+                        (ffi-memcpy mcopy mptr 512)
+                        (ffi-write-i32 mcopy 0 3)
+                        (ffi-memcpy fake m msz)
+                        (ma/wb-model-set fake 3 0 mcopy)
+                        (ffi-write-i32 rej 0 99)
+                        (and (fx= (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej) 0)
+                             (fx= (ffi-read-u32 rej 0) (ma/k-rej-not-text))))
+                      nil))
+               (hd-cases (list (cons 512 nil) (cons 256 t) (cons 257 nil)
+                               (cons 0 nil) (cons 24 nil) (cons 40 nil)))
+               (ok5 (and ok4 (check-hd-cases m msz fake mptr mcopy gen rej hd-cases)))
+               (ok6 (if ok5
+                      (progn
+                        (ffi-memcpy mcopy mptr 512)
+                        (ffi-write-i32 mcopy 76 8)
+                        (ffi-write-i32 mcopy 60 48)
+                        (ffi-memcpy fake m msz)
+                        (ma/wb-model-set fake 3 0 mcopy)
+                        (ffi-write-i32 rej 0 99)
+                        (and (fx= (ma/metal-plan-eligible fake gen (ffi-null-ptr) rej) 0)
+                             (fx= (ffi-read-u32 rej 0) (ma/k-rej-red-len))))
+                      nil)))
+          (fc/xfree mcopy) (fc/xfree os) (fc/xfree op) (fc/xfree fake)
+          ok6)))))
+
+;; Test 10: Direct white-box ampk_metal_plan_eligible checks mutating an in-memory ampk_model copy.
+(def- test-direct-plan-mut ((q-path str) (cbox int)) -> i64 (!io !ffi)
+  (ma/reset-all-hooks cbox)
+  (let ((opts (fc/xalloc 64)) (out-m (fc/xalloc 8)) (err (fc/xalloc 16))
+        (gen (fc/xalloc 48)) (rej (fc/xalloc 4)))
+    (if (or (= opts 0) (= out-m 0) (= err 0) (= gen 0) (= rej 0))
+      (progn (fc/xfree rej) (fc/xfree gen) (fc/xfree err) (fc/xfree out-m) (fc/xfree opts)
+             (ma/fail-msg "t10 direct plan-mut alloc"))
+      (progn
+        (ma/write-open-opts-mtl opts (ma/k-w-copy) 1 (ma/k-be-cpu) 268435456 1 (ma/k-pol-any))
+        (ma/write-generous-env gen 0)
+        (let* ((rc (ma/open-path q-path opts out-m err))
+               (m (ffi-read-ptr out-m 0))
+               (ok (and (fx= rc (ma/k-ok)) (not (= m 0))
+                        (run-direct-plan-mut-checks m (ma/wb-model-size) gen rej)))
+               (_ (fc/close-if-open out-m))
+               (ok-all (and ok (ma/check-ledger-eq 0 0))))
+          (fc/xfree rej) (fc/xfree gen) (fc/xfree err) (fc/xfree out-m) (fc/xfree opts)
+          (if ok-all 0 (ma/fail-msg "t10 direct plan-mut")))))))
+
+;; Invoke ampk_metal_init with pre-seeded sentinels on obj-c and fallback_reason, verify sentinel write,
+;; release any leaked Metal context on unexpected success, and assert exact rc, obj-c, and fallback_reason.
+(def- check-neg-metal-init ((fake int) (qe int) (obj-c int) (err int) (seed-obj i64)
+                            (want-rc i64) (want-obj i64) (want-fb i64)) -> bool (!ffi)
+  (ffi-write-i32 obj-c 0 seed-obj)
+  (ma/wb-model-set fake 5 99 (ffi-null-ptr))
+  (let* ((seeded (= (ma/wb-model-get fake 2) 99))
+         (rc (if seeded (ma/metal-init fake qe obj-c err) -1))
+         (got-obj (ffi-read-i32 obj-c 0))
+         (got-fb (ma/wb-model-get fake 2)))
+    (ma/metal-close fake)
+    (and seeded (fx= rc want-rc) (fx= got-obj want-obj) (= got-fb want-fb))))
+
+;; Run per-span maxBufferLength, zero-size span, and zero-size slab checks against a checked TENSORS copy.
+(def- check-span-and-slab-init ((m int) (fake int) (qe int) (obj-c int) (err int) (tptr int) (tsz i64)) -> bool (!ffi)
+  (let ((tcopy (fc/xalloc tsz)))
+    (if (= tcopy 0)
+      nil
+      (let* ((_ (ffi-memcpy tcopy tptr tsz))
+             (sp0 (fx+ 16 (fx* 64 (ffi-read-u32 tcopy 0))))
+             (r5 (ma/wb-model-get m 1))
+             (big-sp (+ r5 65536))
+             (_ (ffi-write-u64 tcopy (fx+ sp0 8) big-sp))
+             (_ (ma/wb-model-set fake 1 0 tcopy))
+             (_ (ma/set-max-buf-hook r5))
+             (a (check-neg-metal-init fake qe obj-c err 0 (ma/k-err-unsup) 1 (ma/k-rej-max-buf)))
+             (_ (ma/set-max-buf-hook 0))
+             (_ (ffi-write-u64 tcopy (fx+ sp0 8) 0))
+             (b (and a (check-neg-metal-init fake qe obj-c err 0 (ma/k-err-unsup) 1 (ma/k-rej-max-buf))))
+             (_ (ma/wb-model-set fake 1 0 tptr))
+             (_ (ma/wb-model-set fake 4 0 (ffi-null-ptr)))
+             (c (and b (check-neg-metal-init fake qe obj-c err 0 (ma/k-err-unsup) 1 (ma/k-rej-max-buf)))))
+        (ma/set-max-buf-hook 0)
+        (ma/metal-close fake)
+        (fc/xfree tcopy)
+        c))))
+
+;; Run white-box ampk_metal_init checks: bad/null compile tag, UINT64_MAX allowance overflow,
+;; per-span maxBufferLength, zero-size span, and zero-size slab.
+(def- run-direct-init-checks ((m int) (msz i64) (qe int) (err int) (sp (vec int))) -> bool (!ffi)
+  (let ((fake (fc/xalloc msz))
+        (bad (fc/xalloc 120))
+        (ov (fc/xalloc 120))
+        (obj-c (fc/xalloc 4))
+        (fp (ma/make-fp-box))
+        (op (fc/xalloc 8))
+        (os (fc/xalloc 8)))
+    (if (or (= fake 0) (= bad 0) (= ov 0) (= obj-c 0) (= fp 0) (= op 0) (= os 0))
+      (progn (fc/xfree os) (fc/xfree op) (fc/xfree fp) (fc/xfree obj-c)
+             (fc/xfree ov) (fc/xfree bad) (fc/xfree fake) nil)
+      (progn
+        (ffi-memcpy fake m msz)
+        (ffi-memcpy bad qe 120)
+        (ffi-write-ptr bad 32 (ma/sp-get sp 9))
+        (let* ((ok1 (check-neg-metal-init fake bad obj-c err 7 (ma/k-err-unsup) 0 (ma/k-rej-msl-hash)))
+               (_ (ffi-write-ptr bad 32 (ffi-null-ptr)))
+               (ok2 (and ok1 (check-neg-metal-init fake bad obj-c err 7 (ma/k-err-unsup) 0 (ma/k-rej-bad-profile))))
+               (_ (ma/write-fp-box fp 104857600 104857600 104857600 3))
+               (_ (ma/set-fp-hook fp))
+               (_ (ffi-memcpy ov qe 120))
+               ;; Write UINT64_MAX (0xFFFFFFFFFFFFFFFF) as two u32 halves and verify exact 64-bit bytes.
+               (_ (ffi-write-i32 ov 40 -1))
+               (_ (ffi-write-i32 ov 44 -1))
+               (u64-exact (and (fx= (ffi-read-u32 ov 40) 4294967295)
+                               (fx= (ffi-read-u32 ov 44) 4294967295)))
+               (ok3 (and ok2 u64-exact
+                         (check-neg-metal-init fake ov obj-c err 0 (ma/k-err-memory) 1 (ma/k-rej-footprint))))
+               (_ (ma/set-footprint-hook (ffi-null-ptr) (ffi-null-ptr)))
+               (ok4 (and ok3 (fx= (ma/wb-sec-info m 1 op os) 1)
+                         (check-span-and-slab-init m fake qe obj-c err (ffi-read-ptr op 0) (ffi-read-i64 os 0)))))
+          (ma/set-max-buf-hook 0)
+          (ma/set-footprint-hook (ffi-null-ptr) (ffi-null-ptr))
+          (ma/metal-close fake)
+          (fc/xfree os) (fc/xfree op) (fc/xfree fp) (fc/xfree obj-c)
+          (fc/xfree ov) (fc/xfree bad) (fc/xfree fake)
+          ok4)))))
+
+;; Test 11: Direct white-box ampk_metal_init tag, allowance overflow, per-span maxBufferLength, and zero-size guards.
+(def- test-direct-init-and-span-maxbuf ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !ffi)
+  (if (not (fx= (ma/wb-has-msl) 1))
+    (progn (print "[SKIP] rt_metal_host: t11 direct init/span-maxbuf skipped (no MSL source)") 0)
+    (progn
+      (ma/reset-all-hooks cbox)
+      (let ((oe (fc/xalloc 192)) (opts (fc/xalloc 64)) (out-m (fc/xalloc 8)) (err (fc/xalloc 16)))
+        (if (or (= oe 0) (= opts 0) (= out-m 0) (= err 0))
+          (progn (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
+                 (ma/fail-msg "t11 direct init/span-maxbuf alloc"))
+          (progn
+            (ma/write-override-env oe sp 16777216)
+            (ma/set-env-hook oe)
+            (ma/write-open-opts-mtl opts (ma/k-w-copy) 2 (ma/k-be-cpu) 268435456 1 (ma/k-pol-any))
+            (let* ((rc (ma/open-path q-path opts out-m err))
+                   (m (ffi-read-ptr out-m 0))
+                   (ok (and (fx= rc (ma/k-ok)) (not (= m 0))
+                            (run-direct-init-checks m (ma/wb-model-size) (ffi-ptr-add oe 56) err sp)))
+                   (_ (fc/close-if-open out-m))
+                   (_ (ma/reset-all-hooks cbox))
+                   (ok-all (and ok (ma/check-ledger-eq 0 0))))
+              (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
+              (if ok-all 0 (ma/fail-msg "t11 direct init/span-maxbuf")))))))))
+
+;; Run all 11 Metal host suites sequentially, short-circuiting on first failure.
 (def- run-all-suites ((qp str) (f16p str) (f32p str) (vadp str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
   (let* ((f1 (mt/test-prefix-qualification qp sp cbox))
          (f2 (if (fx= f1 0) (mt/test-budget-and-step4 qp sp cbox) f1))
@@ -471,8 +711,10 @@
          (f6 (if (fx= f5 0) (test-cmd-err-step-and-sample qp sp cbox) f5))
          (f7 (if (fx= f6 0) (test-model-matching-and-cross qp sp cbox) f6))
          (f8 (if (fx= f7 0) (test-policy-and-step9 qp sp cbox) f7))
-         (f9 (if (fx= f8 0) (test-speech-metal-options vadp sp cbox) f8)))
-    f9))
+         (f9 (if (fx= f8 0) (test-speech-metal-options vadp sp cbox) f8))
+         (f10 (if (fx= f9 0) (test-direct-plan-mut qp cbox) f9))
+         (f11 (if (fx= f10 0) (test-direct-init-and-span-maxbuf qp sp cbox) f10)))
+    f11))
 
 ;; CLI entry point: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>.
 (def xa-cli-main () -> i64 (!io !fs-ro !ffi)
@@ -481,13 +723,16 @@
       (progn (print-err "usage: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>") 2)
       (let* ((sp (ma/make-str-pool))
              (cbox (ma/make-create-box))
-             (rc (run-all-suites (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) sp cbox)))
+             (rc (run-all-suites (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) sp cbox))
+             (has-msl (fx= (ma/wb-has-msl) 1)))
         (ma/reset-all-hooks cbox)
         (ma/set-create-cb (ffi-null-ptr) (ffi-null-ptr))
         (fc/xfree cbox)
         (ma/free-str-pool sp)
         (if (fx= rc 0)
           (progn
-            (print "[PASS] rt_metal_host: all 9 Step 4/9/10 qualification, profile policy, cross-profile, device-binding, speech-non-text, 9-term envelope, maxBufferLength, footprint & cmd-err suites passed")
+            (print (if has-msl
+                     "[PASS] rt_metal_host: all 11 Step 4/9/10 qualification, profile policy, cross-profile, device-binding, speech-non-text, 9-term envelope, maxBufferLength, footprint, cmd-err & white-box plan/init suites passed"
+                     "[PASS] rt_metal_host: 10 suites passed (t11 skipped: no MSL source)"))
             0)
           1)))))
