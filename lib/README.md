@@ -2636,13 +2636,15 @@ Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numeri
 - AMPK container & plan validators (5): [`ml_mobile.ampk_defs`](ml_mobile/ampk_defs.aln), [`ml_mobile.ampk_format`](ml_mobile/ampk_format.aln), [`ml_mobile.ampk_check`](ml_mobile/ampk_check.aln), [`ml_mobile.ampk_plan_check`](ml_mobile/ampk_plan_check.aln), [`ml_mobile.ampk_plan_ops_check`](ml_mobile/ampk_plan_ops_check.aln).
 - Streaming GGUF/ggml/safetensors packers & planner (9): [`ml_mobile.pack_io_common`](ml_mobile/pack_io_common.aln) (shared streaming XXH64 and bounded `fd-pread`/`fd-pwrite`/atomic-rename I/O helpers), [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer, plus the file-backed `.safetensors` vision entry point for checkpoints above the 64 MiB `read-file` limit), [`ml_mobile.ggml_stream`](ml_mobile/ggml_stream.aln) (streaming whisper.cpp ggml reader/writer), [`ml_mobile.packer_speech`](ml_mobile/packer_speech.aln) (Whisper + Silero VAD v5 ggml-to-AMPK packer), [`ml_mobile.whisper_pack_io`](ml_mobile/whisper_pack_io.aln) (standalone opt-in bounded-memory tiled `fd-pread`/`fd-pwrite` Whisper file packer for > 64 MiB checkpoints and tensors, tiny through large-v3-turbo), [`ml_mobile.safetensors_stream`](ml_mobile/safetensors_stream.aln) (strict streaming `.safetensors` reader/writer, exact F16/BF16 widening and the GGUF reference Q8_0 quantizer), [`ml_mobile.packer_vision`](ml_mobile/packer_vision.aln) (SigLIP base patch16 224 + CLIP ViT-B/32 `.safetensors`-to-AMPK packer).
 - Extracted Lean 4 contract sources (3): [`ml_mobile.verify_quant`](ml_mobile/verify_quant.aln), [`ml_mobile.verify_layout`](ml_mobile/verify_layout.aln), [`ml_mobile.verify_plan`](ml_mobile/verify_plan.aln).
-- Native FFI bindings & freestanding Typed Alien-S leaves (3): [`ml_mobile.rt`](ml_mobile/rt.aln)
+- Native FFI bindings & freestanding Typed Alien-S leaves (5): [`ml_mobile.rt`](ml_mobile/rt.aln)
   (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`),
   [`ml_mobile.open_native`](ml_mobile/open_native.aln) (freestanding Typed Alien-S `--strict-unpriv` Step 4
   admission fit and Linux `/proc` parsers linked into `libampk.a` as `open_native_fits.o` + `open_native_proc.o`),
-  and [`ml_mobile.metal_native`](ml_mobile/metal_native.aln) (freestanding Typed Alien-S `--strict-unpriv` Metal
-  qualification matchers, FTZ/entry validators, Step 4 lookup/budget arithmetic, Step 9 plan scan & 9-term
-  envelope validator, and shared Apple/host buffer-limit checks linked into `libampk.a` as `metal_meta_native.o`).
+  [`ml_mobile.metal_native`](ml_mobile/metal_native.aln) (`metal_meta_native.o`),
+  [`ml_mobile_host_native`](ml_mobile_host_native.aln) (`host_e3_native.o`: pure-integer f32->f64 widening, unified
+  hex codec, handle-table ABA, sysfs path formatting, `cpu_set_t` extraction, and O(n) big-core tier selection),
+  and [`ml_mobile_metal_native`](ml_mobile_metal_native.aln) (`metal_e3_native.o` portable strcmp/stats/footprint/argmax
+  and `metal_apple_e3_native.o` Apple probe verifiers, view resolvers, 14-opcode STEP decoder, and logits builder).
 
 Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer/speech/vision suites, build audits, and Lean 4 verification gate.
 

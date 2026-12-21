@@ -671,7 +671,8 @@
 
 ;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S open/metal leaves, sorted.
 (def- expected-members () -> (list str)
-  (s/sort-strings (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o")
+  (s/sort-strings (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
+                                "metal_e3_native.o" "host_e3_native.o")
                           (member-names (units)))))
 
 ;; Each unit's object name (ampk_x.c -> ampk_x.o).
@@ -1654,7 +1655,8 @@
              1))))
 
 ;; Compile freestanding AArch64 units (-fPIC), link 5 stripped shared libraries with ld.lld, and gate sizes.
-;; Freestanding Alien-S leaves (open_native + metal_meta_native) are charged strictly to core (never kso).
+;; All 5 portable freestanding Alien-S leaves (open_native_{fits,proc} + metal_{meta,e3}_native + host_e3_native)
+;; are charged strictly to core (never kso).
 (def- footprint-a64 ((cl str) (lld str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((fdir (cat dir "/fp_fs"))
          (_mk (sh/mkdir-p fdir))

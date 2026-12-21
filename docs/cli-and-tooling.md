@@ -86,8 +86,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](ALIEN-ML-MOBILE-DESIGN.md)'s executor archive
   (`build/ml_mobile/libampk.a`, the `full` profile: C11 text + speech + vision units sharing `ampk_ops_full_attn.c`,
   with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
-  `open_native_fits.o` and `open_native_proc.o` from [`lib/ml_mobile/open_native.aln`](../lib/ml_mobile/open_native.aln)
-  and `metal_meta_native.o` from [`lib/ml_mobile/metal_native.aln`](../lib/ml_mobile/metal_native.aln) via
+  `open_native_fits.o` and `open_native_proc.o` ([`lib/ml_mobile/open_native.aln`](../lib/ml_mobile/open_native.aln)),
+  `metal_meta_native.o` ([`lib/ml_mobile/metal_native.aln`](../lib/ml_mobile/metal_native.aln)), `metal_e3_native.o`
+  ([`lib/ml_mobile_metal_native.aln`](../lib/ml_mobile_metal_native.aln)), and `host_e3_native.o`
+  ([`lib/ml_mobile_host_native.aln`](../lib/ml_mobile_host_native.aln)) via
   [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`, backed by
   `build/alien` + `build/alien-ir-verify --strict-unpriv`) with contraction/fast-math off and no LTO. AArch64 hosts pin
   baseline ARMv8-A for every unit and `-march=armv8.2-a+dotprod` for DotProd (`-mcpu=generic` on Apple).
