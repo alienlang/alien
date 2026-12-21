@@ -732,7 +732,7 @@ Each wave is its own branch, passes the gates of Section 10.3 and gets its own a
     4. `gap-i8mm-smmla-tile`: Layout-2 `2x8 x 8x2` signed int8 tile storing all 4 distinct `i32` output lanes (needing `v.smmla` / ARMv8.6 `+i8mm`).
     5. `gap-wasm-relaxed-u4s8-dot`: unsigned 4-bit x signed 8-bit dot (needing Wasm32 `i32x4.relaxed_dot_i8x16_i7x16_add_s`).
     6. `gap-runtime-dispatch-q8`: AArch64 runtime `AT_HWCAP` (`HWCAP_ASIMDDP` / `HWCAP2_I8MM`) multi-versioned feature dispatch.
-  - Wasm32 runtime gap also filed in [`docs/internals.md`](internals.md#correctness--parity-open): unpacking an affine `!i32-vec` exceeding the 64 KiB nursery/arena threshold (`nb >= 500`) inside `with-arena` spills into old-space where `rt_w1d_vec_writable` returns `0`, triggering copy-on-write cloning (~16x native memory growth, trapping at `nb = 50,000`); `w7_lib_entry.aln` enforces a target-safe `max-nb-i32 = 480` guard (`K = 15,360`) verified with zero linear memory growth under Node and Bun.
+  - Wasm32 runtime gap (resolved; see [`docs/internals.md`](internals.md#correctness--parity-open)): `rt_w1d_vec_writable` on Wasm32 now allows in-place affine scalar packed-vector writes in `[old-start, old-bump)` under `with-arena`, eliminating copy-on-write cloning past 64 KiB; `w7_lib_entry.aln` retains its `max-nb-i32 = 480` guard (`K = 15,360`) pending separate `ml_mobile` re-validation.
 
 ## 13. Ownership, Integration Allowlist and Gates
 

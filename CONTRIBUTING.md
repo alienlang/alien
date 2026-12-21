@@ -22,9 +22,16 @@ licensing remain licensed under the MIT License ([`LICENSE-MIT`](LICENSE-MIT))
 pending explicit contributor confirmation to also license them under
 Apache-2.0:
 
-- Reuben Dunn (`@Reubend`): PR `#1` (commit `54ee4d09de`)
-- Mouhamadou Tidiane El Bachir Diop (`@diopisemou`): PRs `#6`, `#8`, `#9`
-  (commits `5c087c4193`, `31d0b79545`, `f61364a0af`)
+- Reuben Dunn (`@Reubend`): PR `#1` (commit `54ee4d09de`; files: `docs/ML.md`,
+  `ext/ml/{alien_ml_rt.c,alien_ml_rt_lib.c,rt_ann_ops.h,rt_common.h,rt_cublaslt.h,rt_cuda_async_ckpt.h,rt_cuda_deepseek_mla.h,rt_cuda_graph.h,rt_cuda_plan_ops.h,rt_cuda_streams.h,rt_hybrid_tbe.h,rt_path_guard.h,rt_plan.h,rt_qdecode.h,rt_safetensors.h,rt_tbe_ops.h,test_rt_bmm_ex.c}`,
+  `lib/fft.aln`, `lib/ml/{cuda_cublaslt.aln,exec_wire.aln,ops.aln}`,
+  `tests/fft_test.aln`, `tests/ml/{m19_lt_acc_and_ffi_safetensors_test.aln,m2b_tensor_ops_test.aln,run_ml_tests.aln}`)
+- Mouhamadou Tidiane El Bachir Diop (`@diopisemou`):
+  - PR `#6` (commit `5c087c4193`; file: `tests/run_alienfs_extensions_test.aln`)
+  - PR `#8` (commit `31d0b79545`; files: `docs/ALIEN-MOBILE-MEDIA-W6-ADDENDUM.md`,
+    `src/{xa_be_a64_prog_b.aln,xa_be_x64_api_b.aln,xa_comp_mod_b.aln,xa_compiler_all.aln}`,
+    `tools/self_test/xa_st_phases18plus.aln`)
+  - PR `#9` (commit `f61364a0af`; files: `lib/csv.aln`, `tests/csv_test.aln`)
 
 ### Third-Party Notices
 
@@ -37,8 +44,17 @@ their original permissive licenses and attribution notices, including:
 - [`lib/audio_rt/THIRD_PARTY_NOTICES.md`](lib/audio_rt/THIRD_PARTY_NOTICES.md) (WebRTC, RNNoise, PFFFT/FFTPACK, Opus)
 - [`lib/sketch_bias.aln`](lib/sketch_bias.aln) (Google ZetaSketch, Apache-2.0)
 - [`lib/brotli_dict.aln`](lib/brotli_dict.aln) and [`lib/brotli_xform.aln`](lib/brotli_xform.aln) (RFC 7932 / Brotli, MIT)
+- [`lib/pdf_afm.aln`](lib/pdf_afm.aln) (Adobe Core 14 AFM glyph metrics, Adobe Systems, Inc. permissive AFM ReadMe notice)
+- [`lib/FDLIBM-NOTICE.txt`](lib/FDLIBM-NOTICE.txt) (FDLIBM argument reductions and minimax coefficients across 34 `lib/*.aln` math/science modules, Sun Microsystems, Inc. 1993 permissive notice)
 - [`tests/data/unicode/LICENSE`](tests/data/unicode/LICENSE) (Unicode License v3)
 - [`tests/data/image/LICENSE`](tests/data/image/LICENSE) (PngSuite)
+
+### Clean-Room Architectural Acknowledgements
+
+Modules written from scratch in Alien with zero verbatim third-party code,
+inspired by published open-source designs:
+
+- [`lib/codec_emit.aln`](lib/codec_emit.aln), [`lib/f32_math.aln`](lib/f32_math.aln), [`lib/swiss_map.aln`](lib/swiss_map.aln), and `lib/*_checked.aln` (clean-room designs inspired by `anthropics/rattle`)
 
 ## Open-Source Scope
 
