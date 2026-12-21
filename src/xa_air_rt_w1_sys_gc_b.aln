@@ -748,7 +748,7 @@
                     (or (u<= (- c0 48) 9) (== c0 45) (== c0 43) (== c0 46))
                     (!= (call "rt_w1s_pl_is_fl" ap alen) 0))
              (let ((sub val (call "rt_w1s_str_slice_copy" src beg j)))
-               (set! item (call-rt "rt_b_f64" sub))
+               (set! item (call "rt_f64_parse_str" sub))
                (set! have_item 1)))
           (if (== have_item 0)
             (progn

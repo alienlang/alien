@@ -2971,3 +2971,16 @@
                                    (pairp al-a64) (equal (car (car al-a64)) '(align16-pad))
                                    (equal al-o1 uir) (equal al-os uir) (equal al-sa uir))
         "h3-lib-o2-strict-align16-only"))))
+
+;; Parse an AIR-H module from `in-path`, run `xa-air-opt-h-mod` + `xa-air-verify-mod`, and write the optimized AIR to `out-path`.
+(def xa-air-opt-h-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
+  (let ((pr (xa-air-parse-str (read-file in-path))))
+    (if (xa-air-err-p pr)
+      (error (cat "parse-err: " (str (cdr pr))))
+      (let ((or1 (xa-air-opt-h-mod (cdr pr))))
+        (if (xa-air-err-p or1)
+          (error (cat "opt-err: " (str (cdr or1))))
+          (let* ((m1 (cdr or1)) (v1 (xa-air-verify-mod m1)))
+            (if (null (car v1))
+              (error (cat "verify-err: " (str (nth 1 v1))))
+              (progn (write-file out-path (xa-air-print-mod m1)) "OK"))))))))

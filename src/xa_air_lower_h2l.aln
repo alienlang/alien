@@ -834,12 +834,6 @@
 ;; Test whether `op` can possibly have runtime kind `target`, avoiding dead tagged loads on conflicting `(kind ...)` facts.
 (def xa-air-h2l-op-may-be-kind-p (op kind-map valtbl blocks target)
   (xa-air-h2l-kind-may-be-p (xa-air-h2l-op-known-kind op kind-map valtbl blocks) target))
-;; True for `at` on a receiver proven to be an i32/u8 vector or a string: every element or byte code it returns is a
-;; fixnum (any other outcome traps), so arithmetic and index uses of the result need no tag test.
-(def- xa-air-h2l-at-fix-p (rtn args kind-map)
-  (and (equal rtn "rt_b_at") (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
-       (let ((k (xa-sb-get-val (xa-air-v-op-arg1 (nth 1 args)) kind-map)))
-         (or (equal k "i32-vec") (equal k "u8-vec") (equal k "string") (equal k "str")))))
 ;; Infer the static runtime kind produced by an AIR-H instruction from its facts, opcode, constant
 ;; payload, or runtime callee.
 (def- xa-air-h2l-inst-kind (op args facts kind-map data-map)
@@ -894,12 +888,17 @@
               (48 "f64") (49 "map") (50 "symbol") (51 "string") (52 "vec")
               (53 "i64-vec") (54 "f64-vec") (55 "i32-vec") (56 "f32-vec") (57 "u8-vec")
               (97 "ext-bytes") (98 "mut-bytes") (99 "fix") (100 "int") (101 "number") (else "future")))
-           ((and (equal rtn "rt_b_at") (fx= (xa-list-len args) 3)
-                 (or (xa-air-h2l-op-is-kind-p (nth 1 args) kind-map "f64-vec")
-                     (xa-air-h2l-op-is-kind-p (nth 1 args) kind-map "f32-vec")))
-            "f64")
+           ((equal rtn "rt_b_at")
+            (if (and (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+              (let ((rk (xa-sb-get-val (xa-air-v-op-arg1 (nth 1 args)) kind-map)))
+                (cond
+                  ((or (equal rk "f64-vec") (equal rk "f32-vec")) "f64")
+                  ((equal rk "i64-vec") "int")
+                  ((or (equal rk "i32-vec") (equal rk "u8-vec") (equal rk "string") (equal rk "str")) "fix")
+                  (t nil)))
+              nil))
            ((xa-word-ntt-rt-p rtn) "i64-vec")
-           ((or (xa-word-rt-fix-p rtn) (xa-air-h2l-at-fix-p rtn args kind-map)) "fix")
+           ((xa-word-rt-fix-p rtn) "fix")
            (t (xa-word-rt-kind rtn)))))
       (t nil))))
 ;; True when an `h.refine` re-proves a heap kind contradicting the static kind its input already carries, so
