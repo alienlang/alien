@@ -315,13 +315,18 @@ Both `kvm_boot` and the standalone harness validate the private RAM checkpoint a
   - Selective pre-banner to banner: **203.5 µs** median.
   - Selective ready reset to `ps`: **221.2 µs** median.
   - Full-wipe PVH reset: **761.5 µs** to banner, **869.4 µs** to `ps`.
-- **Current local verification (AMD EPYC Genoa nested KVM, CPUs `16,17`, 31 runs, 37/37 standalone and 96/96 integrated SHA-256 witnesses PASS, 0 leaks):**
-  - Standalone `warm_kvm_bench` ready reset: **13.5–14.3 µs**
-  - Standalone `warm_kvm_bench` pre-banner to banner: **102.0–103.3 µs**
-  - Standalone `warm_kvm_bench` ready reset to `ps`: **134.1–136.1 µs** (vs `linux_posix_spawn` **190.3 µs**)
-  - Integrated `kvm_boot` ready reset: **52.6–53.1 µs**
-  - Integrated `kvm_boot` pre-banner to banner / ready reset to `ps`: **170.4–174.8 µs** / **189.0 µs**
-  - These local runs leave committed `boot_results.json` and [`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json) untouched; the E2E suite checks samples, metadata, and witnesses rather than host-dependent thresholds.
+- **Committed standalone `warm_kvm_bench` JSON capture ([`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json), AMD EPYC Genoa nested KVM, CPUs `[24, 25]`, 31 runs, 37/37 SHA-256 RAM+vCPU+54 MSRs+disk witness rounds PASS, 0 leaks, `pvh-packed-com1`, shared busy host):**
+  - Selective ready reset: **17.5 us** median (`31.0 us` p95; **10.4x** `linux_posix_spawn` `180.9 us`, **52.4x** `linux_unshare_user_mnt_pid` `916.3 us`; up from `8.98 us` prior baseline while end-to-end boot/banner/`ps` medians dropped `6-44%`, including `14-44%` on selective pre-banner/ready paths).
+  - Selective pre-banner to banner: **154.1 us** median (`234.8 us` p95, `8` I/O exits; **1.17x** `linux_posix_spawn`).
+  - Selective ready reset to `ps`: **222.9 us** median (`264.9 us` p95, `12` I/O exits; pre-banner to `ps` **299.8 us**).
+  - Full-wipe PVH reset: **697.3 us** to banner, **807.1 us** to `ps`; cold KVM boot: **2.94 ms** to banner.
+- **Earlier local verification (AMD EPYC Genoa nested KVM, CPUs `16,17`, 31 runs, 37/37 standalone and 96/96 integrated SHA-256 witnesses PASS, 0 leaks):**
+  - Standalone `warm_kvm_bench` ready reset: **13.5-14.3 us**
+  - Standalone `warm_kvm_bench` pre-banner to banner: **102.0-103.3 us**
+  - Standalone `warm_kvm_bench` ready reset to `ps`: **134.1-136.1 us** (vs `linux_posix_spawn` **190.3 us**)
+  - Integrated `kvm_boot` ready reset: **52.6-53.1 us**
+  - Integrated `kvm_boot` pre-banner to banner / ready reset to `ps`: **170.4-174.8 us** / **189.0 us**
+  - Note: local `make test-os-boot` runs leave committed `boot_results.json` and [`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json) untouched; the E2E suite checks samples, metadata, and witnesses rather than host-dependent thresholds.
 
 ### Ring-3 syscall and moved-page workloads (`--bench-user`)
 
