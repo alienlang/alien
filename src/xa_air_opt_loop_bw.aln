@@ -2897,17 +2897,17 @@
              (ub-m (xa-air-r3sb-use-blks blocks 0 nb 0 (map)))
              (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map)))))
         (xa-air-r3ci-scan fn blocks 0 nb bi vt preds-m inst-tgts ub-m frefs)))))
-
 (def- xa-air-r3ci-scan (fn (blocks vec) (b i64) (nb i64) bi vt preds-m inst-tgts ub-m frefs)
   (if (fx>= b nb) fn
     (let ((r (xa-air-r3ci-try-blk fn blocks b nb bi vt preds-m inst-tgts ub-m frefs)))
       (if (not (null r)) r (xa-air-r3ci-scan fn blocks (fx+ b 1) nb bi vt preds-m inst-tgts ub-m frefs)))))
-
-;; Collect entry parameters whose facts prove an immutable length word (`+3` packed-vec, `+6` string).
+;; Collect entry `val` params with immutable length facts (`+3` pvec, `+6` string).
 (def- xa-air-ho-ep-map (ps m)
   (if (null ps) m
     (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
-           (off (cond ((xa-air-opt-licm-pvec-kind-p fs) 3) ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
+           (off (cond ((not (equal (str (xa-air-v-param-type p)) "val")) 0)
+                      ((xa-air-opt-licm-pvec-kind-p fs) 3)
+                      ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
       (xa-air-ho-ep-map (cdr ps) (if (fx> off 0) (put m (xa-air-v-param-name p) off) m)))))
 ;; Return base param name when `ins` is a matching immutable `(l.load i64 v (i ep-m[v]))`, else nil.
 (def- xa-air-ho-match (ins ep-m)
