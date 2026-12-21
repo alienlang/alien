@@ -245,7 +245,8 @@
 ;; Shift of f by an unknown count: a right shift keeps a non-negative word within [0, f's bound]; else unknown.
 (def- xa-air-opt-kb-shift-var (opstr f)
   (if (and (not (equal opstr "l.shl")) (not (null (nth 3 f))) (>= (nth 3 f) 0))
-    (xa-air-opt-kb-mk nil 0 -1 0 (xa-air-opt-kb-hi f)) nil))
+    (let ((hi (xa-air-opt-kb-hi f)) (fm (nth 2 f)))
+      (xa-air-opt-kb-mk nil 0 (cond ((not (null hi)) (xa-air-opt-kb-cover hi)) ((>= fm 0) (xa-air-opt-kb-cover fm)) (t -1)) 0 hi)) nil))
 
 ;; Bounded variable `a << b` when `a` has non-negative finite bounds `[la, ha]` and `b` has finite bounds `[lb, hb]`
 ;; inside `[0, 60]` with `ha * 2^hb <= 2^62 - 1` (guaranteed non-wrapping positive signed word).
