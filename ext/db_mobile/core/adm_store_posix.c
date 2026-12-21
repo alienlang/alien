@@ -1358,34 +1358,23 @@ static AdmStatus walk_components_nofollow(int start_fd, const char *rel, bool cr
 static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missing, int *out_fd) {
     if (store == NULL || out_fd == NULL || store->root_path[0] == '\0') return ADM_ERR_BAD_ARG;
     *out_fd = -1;
-    const char *root = store->root_path, *cont = store->container_path, *rel = NULL;
-    int cur_fd = -1;
-    if (cont[0] != '\0') {
-        size_t clen = strlen(cont);
-        if (strncmp(root, cont, clen) == 0 && (root[clen] == '\0' || root[clen] == '/')) {
-            const char *r = root + clen;
-            while (*r == '/') r++;
-            bool single_leaf = (*r == '\0') || (strchr(r, '/') == NULL &&
-                                !(r[0] == '.' && (r[1] == '\0' || (r[1] == '.' && r[2] == '\0'))));
-            if (single_leaf && !create_missing) {
-                int rfd = open(root, O_RDONLY | O_DIRECTORY | (*r != '\0' ? O_NOFOLLOW : 0) | O_CLOEXEC);
-                if (rfd >= 0) { *out_fd = rfd; return ADM_OK; }
-                if (errno == ELOOP || errno == ENOTDIR) return ADM_ERR_CORRUPT;
-                if (errno == ENOENT) return ADM_ERR_NOT_FOUND;
-            }
-            cur_fd = open(cont, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (cur_fd < 0) return (errno == ENOENT && !create_missing) ? ADM_ERR_NOT_FOUND : ADM_ERR_PERSIST_FAILED;
-            rel = root + clen;
-        }
+    const char *root = store->root_path, *cont = store->container_path;
+    int64_t rp[3] = {0};
+    int64_t pk = adm_s_root_dir_plan((const uint8_t *)root, (int64_t)strlen(root),
+                                     (const uint8_t *)cont, (int64_t)strlen(cont), rp);
+    if (pk < 0) return ADM_ERR_BAD_ARG;
+    if (pk == 0 && rp[1] != 0 && !create_missing) {
+        int rfd = open(root, O_RDONLY | O_DIRECTORY | (rp[2] != 0 ? O_NOFOLLOW : 0) | O_CLOEXEC);
+        if (rfd >= 0) { *out_fd = rfd; return ADM_OK; }
+        if (errno == ELOOP || errno == ENOTDIR) return ADM_ERR_CORRUPT;
+        if (errno == ENOENT) return ADM_ERR_NOT_FOUND;
     }
-    if (cur_fd < 0) {
-        cur_fd = open((root[0] == '/') ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        rel = (root[0] == '/') ? (root + 1) : root;
-        if (cur_fd < 0) return ADM_ERR_PERSIST_FAILED;
-    }
+    const char *sdir = (pk == 0) ? cont : ((pk == 1) ? "/" : ".");
+    int cur_fd = open(sdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cur_fd < 0) return (pk == 0 && errno == ENOENT && !create_missing) ? ADM_ERR_NOT_FOUND : ADM_ERR_PERSIST_FAILED;
     struct stat st;
     if (fstat(cur_fd, &st) < 0 || !S_ISDIR(st.st_mode)) { close(cur_fd); return ADM_ERR_CORRUPT; }
-    return walk_components_nofollow(cur_fd, rel, create_missing, out_fd);
+    return walk_components_nofollow(cur_fd, root + (size_t)rp[0], create_missing, out_fd);
 }
 
 static AdmStatus generate_edition_id(char out[ADM_EDITION_ID_BYTES + 1]) {
