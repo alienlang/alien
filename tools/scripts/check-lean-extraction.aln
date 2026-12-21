@@ -185,7 +185,17 @@
       (list "bench/verify/proto_checked/ProtoCheckedExtracted.lean")
       (list "lib/cbor_checked.aln" "lib/proto_checked.aln" "bench/verify/proto_checked/proto_roots.txt")
       (list "bench/verify/proto_checked/ProtoCheckedProof.lean")
-      "./bench/verify/proto_checked/check-proto-extraction.aln --update")))
+      "./bench/verify/proto_checked/check-proto-extraction.aln --update")
+    (script-entry "msgpack-checked" "bench/verify/msgpack_checked/check-msgpack-extraction.aln" (list "--check")
+      (list "bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean")
+      (list "lib/msgpack_checked.aln" "bench/verify/msgpack_checked/msgpack_roots.txt")
+      (list "bench/verify/msgpack_checked/MsgpackCheckedProof.lean")
+      "./bench/verify/msgpack_checked/check-msgpack-extraction.aln --update")
+    (script-entry "jwt-checked" "bench/verify/jwt_checked/check-jwt-extraction.aln" (list "--check")
+      (list "bench/verify/jwt_checked/JwtCheckedExtracted.lean")
+      (list "lib/jwt_checked.aln" "bench/verify/jwt_checked/jwt_roots.txt")
+      (list "bench/verify/jwt_checked/JwtCheckedProof.lean")
+      "./bench/verify/jwt_checked/check-jwt-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
