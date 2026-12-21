@@ -499,6 +499,12 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--opt-stats`:** Pass `--stats` to `alien-opt` and print OPT summary before compile.
 - **`--opt-notes`:** Capture structured, deterministic per-function optimization-bailout diagnostics inline inside the single real compiler invocation across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`). Combine with `--json` for versioned single-line JSON (`schema_version: 1`) or `--opt-notes-out <path>` for a standalone deterministic report. Target hot functions with repeatable `--opt-notes-fn <spec>` (unquoted CSV or One-Reader bar-quoted `|...|`), narrow passes with `--opt-notes-pass <pass[,pass...]>`, or mark hot functions directly in source with `;; @opt-hot` immediately above `def`/`def-`/`defun`/`defun-local`.
 - **`--fail-on-opt-fallback`:** Fail closed with exit code `2` (publishing zero staged build outputs while atomically writing `--opt-notes-out` if set) whenever any targeted hot function hits a witnessed `"fallback"` bailout under effective `-O2`. See [Structured Optimization-Bailout Diagnostics Design](ALIEN-OPT-NOTES-DESIGN.md) (design inspiration credit: `anthropics/rattle`, Anthropic PBC, Apache-2.0; 100% clean-room pure Alien implementation).
+  ```bash
+  # Human-readable text triage for one hot function
+  build/alien --lib-dir lib --file app.aln -O2 --check-only --opt-notes --opt-notes-fn hot-loop
+  # Machine-readable JSON (schema_version: 1) and fail-closed CI gate on ;; @opt-hot functions
+  build/alien --lib-dir lib --file app.aln -O2 --check-only --opt-notes --json --fail-on-opt-fallback
+  ```
 - **`--opt-bin <path>`:** Override path to `alien-opt`.
 - **`--out`, `--lean-out`, `--render-out <path>`:** Output path for `--lean`, `--render`, `--expand-macros`, `--emit-air`, or `--emit-air-l` (default: stdout).
 - **`--module`, `--lean-module <Name>`:** Lean 4 namespace name for `--lean` (default: `AlienExtracted`).
