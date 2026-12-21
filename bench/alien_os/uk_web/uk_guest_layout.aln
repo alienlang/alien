@@ -1,12 +1,12 @@
 ;;; Layout constants of the pure Typed Alien-S web unikernel (consumed by uk_web_build.aln).
 ;;; Per-vCPU region `q` (K-QLEN bytes at Q_GPA + k * K-QLEN, passed in rdi/rsi): boot parameters, driver state,
-;;; statistics, both split virtqueues, the TCP connection hash, free stacks, the W4 render scratch, RX/TX DMA
-;;; buffers and the connection table. Shared region `s` (rdx/rcx) holds the 10k-entry KV store. The virtio-mmio
+;;; statistics, both split virtqueues, the TCP connection hash, free stacks, the W4 row scratch, RX/TX DMA
+;;; buffers, the connection table and the large (TSO) TX slots. Shared region `s` (rdx/rcx) holds the 10k-entry KV store. The virtio-mmio
 ;;; register page of the vCPU's own device arrives in r8/r9. uk_vmm.c mirrors the boot block and region sizes.
 
 ;; Constant table: (K-NAME value) pairs substituted before the Typed Alien-S expander runs.
 (def uk-consts () -> list
-  '((K-QLEN 6291456) (K-SLEN 2097152)
+  '((K-QLEN 8388608) (K-SLEN 2097152)
     ;; Boot parameters written by the VMM.
     (K-BP-MAGIC 0) (K-BP-VCPU 8) (K-BP-MODE 16) (K-BP-TSCKHZ 24) (K-BP-IP 32) (K-BP-SEED 40) (K-BP-QGPA 48)
     (K-BP-NCPU 56) (K-BP-PORT 64) (K-MAGIC 284631190357)
@@ -18,6 +18,13 @@
     (K-P-A 192) (K-P-B 200) (K-P-C 208) (K-P-D 216) (K-P-E 224) (K-P-F 232) (K-P-CLOSE 240) (K-P-HOST 248)
     (K-P-RB 512) (K-P-SEGLEN 520) (K-H-TXBLK 560) (K-BP-CAL 568) (K-CAL-K 576) (K-CAL-U 584) (K-P-TH 592) (K-BP-IDLEMS 600) (K-RXSTAGE 768) (K-P-HEAD 528) (K-P-V10 536) (K-P-KA 544) (K-P-CL 552)
     (K-TXINFL 640) (K-RXPOST 672) (K-H-TXPUBAV 704)
+    ;; Negotiated features, large-slot free count, live-connection bitmap (4 words), adaptive idle spin, and the
+    ;; boot timeline (TSC at entry, KV store built, device live, ready). K-BP-SPIN is written by the VMM.
+    (K-H-FEAT 1280) (K-H-BIGN 1288) (K-H-LIVE 1296) (K-BP-SPIN 1328) (K-H-SPIN 1336) (K-T-ENTRY 1344)
+    (K-T-KV 1352) (K-T-VNET 1360) (K-T-READY 1368) (K-P-RXOK 1376) (K-P-FLEN 1384)
+    ;; Second statistics block (8 u64 counters; order matches uk_vmm.c print_stats).
+    (K-S-TSO 1408) (K-S-TXOFF 1416) (K-S-RXOFF 1424) (K-S-GSODROP 1432) (K-S-SPINHIT 1440) (K-S-SPINMISS 1448)
+    (K-S-BIGFULL 1456) (K-S-TSOB 1464)
     ;; Statistics block (32 u64 counters; order matches uk_vmm.c print_stats).
     (K-S-RX 256) (K-S-TX 264) (K-S-ARP 272) (K-S-HTTP 280) (K-S-OPEN 288) (K-S-CLOSE 296) (K-S-RSTTX 304)
     (K-S-RSTRX 312) (K-S-DCSUM 320) (K-S-DIP 328) (K-S-DTCP 336) (K-S-DETH 344) (K-S-HBAD 352) (K-S-RETX 360)
@@ -26,10 +33,17 @@
     (K-S-BATCH 464) (K-S-DARP 472) (K-S-RXB 480) (K-S-TXB 488) (K-S-FINRX 496) (K-S-TSCAN 504)
     ;; Split virtqueues (256 entries): descriptor table, avail (driver) ring, used (device) ring.
     (K-Q 256) (K-QM 255) (K-RXD 4096) (K-RXA 8192) (K-RXU 12288) (K-TXD 16384) (K-TXA 20480) (K-TXU 24576)
-    ;; Connection hash (1024 u16 bucket heads), free-connection and free-TX-descriptor stacks, W4 scratch.
-    (K-HASH 28672) (K-HMASK 1023) (K-CFREES 30720) (K-TXFREES 31232) (K-SCR 32768) (K-SCRLEN 32768)
+    ;; Connection hash (1024 u16 bucket heads), free-connection and free-TX-descriptor stacks, the large slot
+    ;; held by each TX descriptor (index + 1, 0 = its own 2 KiB slot), the free large-slot stack, W4 row scratch.
+    (K-HASH 28672) (K-HMASK 1023) (K-CFREES 30720) (K-TXFREES 31232) (K-TXBIG 31744) (K-BIGFREES 32256)
+    (K-SCR 32768) (K-SCRLEN 32768)
     ;; DMA buffers: 256 x 2 KiB RX and TX slots (12-byte virtio_net_hdr + frame).
     (K-BUF 2048) (K-BUFSH 11) (K-RXB 65536) (K-TXB 589824) (K-FRMAX 1514)
+    ;; Large TX slots for TSO segments: 128 x 18 KiB (virtio_net_hdr + Ethernet/IPv4/TCP headers + up to
+    ;; K-TSOMAX payload bytes) after the connection table.
+    (K-BIGB 5832704) (K-BIGSZ 18432) (K-NBIG 128) (K-TSOMAX 16384)
+    ;; virtio-net feature bits: CSUM, GUEST_CSUM, MAC, HOST_TSO4.
+    (K-F-CSUM 1) (K-F-GCSUM 2) (K-F-MAC 32) (K-F-TSO4 2048)
     ;; Connection table: 256 records of 18 KiB (320-byte header, request reassembly buffer, response stream buffer
     ;; whose unacknowledged bytes start at K-CF-TXOFF).
     (K-CONN 1114112) (K-NCONN 256) (K-CS 18432)
@@ -47,7 +61,7 @@
     ;; TCP flag bits and limits.
     (K-TF-FIN 1) (K-TF-SYN 2) (K-TF-RST 4) (K-TF-PSH 8) (K-TF-ACK 16) (K-MSS 1460) (K-RWND 65535)
     (K-MAXRETRY 8) (K-MINMSS 88) (K-RTO-MIN-MS 200) (K-RTO-MAX-MS 8000) (K-RTO-SYN-MS 1000) (K-IDLE-MS 60000) (K-TW-MS 1000)
-    ;; Shared region: KV-ready flag and 10,000 fixed 32-byte KV slots (length byte + value).
+    ;; Shared region: KV-ready flag and 10,000 fixed 16-byte KV slots (length byte + value).
     (K-SH-READY 0) (K-SH-UP 8) (K-KV 4096) (K-KVN 10000)
     ;; virtio-mmio v2 register offsets.
     (K-M-MAGIC 0) (K-M-VER 4) (K-M-DEV 8) (K-M-DFEAT 16) (K-M-DFSEL 20) (K-M-GFEAT 32) (K-M-GFSEL 36)
