@@ -1,0 +1,883 @@
+;;; ext/ml/rocm/rocm_lt_cache.aln -- Pure hipBLASLt heuristic cache, per-stream workspace LRU,
+;;; and 256-byte size-bucketed HipPool allocator with detached-zombie retirement queue.
+;;; 100% pure Alien (--caps none), O(1) lookup, O(1) LRU eviction, O(1) bucket reuse.
+
+(module rocm_lt_cache
+  (export
+    ROCM-LT-CACHE-BUCKETS
+    ROCM-LT-CACHE-CAP
+    ROCM-LT-MAX-STREAMS
+    ROCM-LT-DEFAULT-WS-BYTES
+    ROCM-POOL-ALIGN
+    LtKey
+    make-ltkey
+    ltkey-p
+    lt-key-id
+    CapWs
+    capws-p
+    capws-stream-id
+    capws-ws-id
+    capws-ws-bytes
+    lt-cache-new
+    lt-cache-size
+    lt-cache-hits
+    lt-cache-misses
+    lt-cache-evictions
+    lt-cache-lookup
+    lt-cache-lookup-checked
+    lt-cache-insert
+    lt-cache-clear
+    lt-cache-set-capture-stream
+    lt-cache-prepare-capture-ws
+    lt-cache-acquire-ws
+    lt-cache-stream-count
+    lt-cache-capture-ws
+    pool-new
+    pool-round-up
+    pool-alloc
+    pool-free
+    pool-set-cap
+    pool-trim
+    pool-reset-peak
+    pool-enqueue-zombie
+    pool-drain-zombies
+    pool-zombie-count
+    pool-active-bytes
+    pool-cached-bytes
+    pool-peak-bytes
+    pool-cap-bytes
+    pool-block-count
+    pool-stats)
+
+  ;; Hash bucket sizing constant matching the 512-bucket hipBLASLt heuristic table design.
+  (def ROCM-LT-CACHE-BUCKETS () -> i64 512)
+
+  ;; Maximum live entries in the hipBLASLt heuristic cache before O(1) LRU eviction.
+  (def ROCM-LT-CACHE-CAP () -> i64 256)
+
+  ;; Maximum normal streams tracked in the per-stream hipBLASLt workspace LRU.
+  (def ROCM-LT-MAX-STREAMS () -> i64 16)
+
+  ;; Minimum workspace allocation size in bytes (32 MiB) for hipBLASLt scratch buffers.
+  (def ROCM-LT-DEFAULT-WS-BYTES () -> i64 33554432)
+
+  ;; Size bucket alignment in bytes for the HipPool VRAM allocator.
+  (def ROCM-POOL-ALIGN () -> i64 256)
+
+  ;; Maximum unsigned 64-bit byte size bound used to reject alignment overflow.
+  (def- max-u64-bytes () 18446744073709551615)
+
+  ;; Exact hipBLASLt heuristic cache key covering matrix dimensions, dtypes, layout, and arch.
+  (struct LtKey
+    (m i64)
+    (n i64)
+    (k i64)
+    (trans-a i64)
+    (trans-b i64)
+    (dt-a i64)
+    (dt-b i64)
+    (dt-c i64)
+    (dt-d i64)
+    (dt-bias i64)
+    (comp-type i64)
+    (epilogue i64)
+    (batch-count i64)
+    (ld-a i64)
+    (ld-b i64)
+    (ld-c i64)
+    (ld-d i64)
+    (arch-id i64))
+
+  ;; Doubly-linked LRU entry stored inside LtCache's HAMT map for O(1) lookup and eviction.
+  (struct LtEntry (algo any) (ws-bytes i64) (prev any) (next any))
+
+  ;; Temporary return bundle for O(1) LRU map updates.
+  (struct LruState (entries any) (head any) (tail any))
+
+  ;; Per-stream hipBLASLt workspace slot linked in the normal stream LRU map.
+  (struct WsSlot (ws-id i64) (ws-bytes i64) (prev any) (next any))
+
+  ;; Dedicated pinned capture-stream workspace slot stored outside normal stream LRU eviction.
+  (struct CapWs (stream-id i64) (ws-id i64) (ws-bytes i64))
+
+  ;; Combined hipBLASLt heuristic cache and per-stream workspace manager.
+  (struct LtCache
+    (entries any)
+    (count i64)
+    (lru-head any)
+    (lru-tail any)
+    (hits i64)
+    (misses i64)
+    (evictions i64)
+    (streams any)
+    (stream-count i64)
+    (ws-head any)
+    (ws-tail any)
+    (capture-stream-id i64)
+    (capture-ws any)
+    (next-ws-id i64))
+
+  ;; Pooled buffer node threaded into both its size-bucket list and the global pool LRU.
+  (struct PoolNode (ab any) (backing-id i64) (b-prev any) (b-next any) (lru-prev any) (lru-next any))
+
+  ;; Return bundle for O(1) pool bucket and LRU link updates.
+  (struct PoolOp (buckets any) (pnodes any) (head any) (tail any) (ab any) (backing-id i64))
+
+  ;; Immutable 256-byte size-bucketed VRAM allocator with O(1) LRU trim, live/detached/backing tracking, and zombie queue.
+  (struct HipPool
+    (buckets any)
+    (pnodes any)
+    (live any)
+    (detached any)
+    (backing any)
+    (lru-head any)
+    (lru-tail any)
+    (active-bytes any)
+    (pool-bytes any)
+    (peak-bytes any)
+    (cap-bytes any)
+    (pool-blocks i64)
+    (alloc-count i64)
+    (reuse-count i64)
+    (trim-count i64)
+    (quarantined-count i64)
+    (next-buf-id i64)
+    (zombies any)
+    (zombie-count i64)
+    (zombies-drained i64))
+
+  ;; ==========================================================================
+  ;; 1. LtCache: O(1) Heuristic Cache & Capture-Safe Lookup
+  ;; ==========================================================================
+
+  ;; Returns the maximum of two integers.
+  (def- max2 (a b)
+    (if (> a b) a b))
+
+  ;; Converts an LtKey struct into a canonical value-equal list key for O(1) HAMT indexing.
+  (def lt-key-id (k)
+    (list (ltkey-m k) (ltkey-n k) (ltkey-k k)
+          (ltkey-trans-a k) (ltkey-trans-b k)
+          (ltkey-dt-a k) (ltkey-dt-b k) (ltkey-dt-c k) (ltkey-dt-d k) (ltkey-dt-bias k)
+          (ltkey-comp-type k) (ltkey-epilogue k) (ltkey-batch-count k)
+          (ltkey-ld-a k) (ltkey-ld-b k) (ltkey-ld-c k) (ltkey-ld-d k)
+          (ltkey-arch-id k)))
+
+  ;; Unlinks an existing key from the LtEntry doubly-linked LRU chain in O(1) time.
+  (def- lt-lru-unlink (entries head tail key)
+    (let* ((e (map-get entries key))
+           (p (ltentry-prev e))
+           (n (ltentry-next e))
+           (e1 (if (null p)
+                 entries
+                 (let ((pe (map-get entries p)))
+                   (map-put entries p
+                            (make-ltentry (ltentry-algo pe) (ltentry-ws-bytes pe)
+                                          (ltentry-prev pe) n)))))
+           (e2 (if (null n)
+                 e1
+                 (let ((ne (map-get e1 n)))
+                   (map-put e1 n
+                            (make-ltentry (ltentry-algo ne) (ltentry-ws-bytes ne)
+                                          p (ltentry-next ne))))))
+           (nh (if (null p) n head))
+           (nt (if (null n) p tail)))
+      (make-lrustate e2 nh nt)))
+
+  ;; Pushes a key with (algo, ws-bytes) to the MRU head of the LtEntry LRU chain in O(1) time.
+  (def- lt-lru-push-head (entries head tail key algo ws-bytes)
+    (let* ((e1 (if (null head)
+                 entries
+                 (let ((he (map-get entries head)))
+                   (map-put entries head
+                            (make-ltentry (ltentry-algo he) (ltentry-ws-bytes he)
+                                          key (ltentry-next he))))))
+           (e2 (map-put e1 key (make-ltentry algo ws-bytes nil head)))
+           (nt (if (null tail) key tail)))
+      (make-lrustate e2 key nt)))
+
+  ;; Evicts the least-recently-used tail key from the LtEntry LRU chain in O(1) time.
+  (def- lt-lru-evict-tail (entries head tail)
+    (let* ((te (map-get entries tail))
+           (p (ltentry-prev te))
+           (e1 (map-del entries tail))
+           (e2 (if (null p)
+                 e1
+                 (let ((pe (map-get e1 p)))
+                   (map-put e1 p
+                            (make-ltentry (ltentry-algo pe) (ltentry-ws-bytes pe)
+                                          (ltentry-prev pe) nil)))))
+           (nh (if (null p) nil head)))
+      (make-lrustate e2 nh p)))
+
+  ;; Moves an existing key to the MRU head of the LtEntry LRU chain in O(1) time.
+  (def- lt-lru-touch (entries head tail key)
+    (if (equal head key)
+      (make-lrustate entries head tail)
+      (let* ((e (map-get entries key))
+             (st (lt-lru-unlink entries head tail key)))
+        (lt-lru-push-head (lrustate-entries st) (lrustate-head st) (lrustate-tail st)
+                          key (ltentry-algo e) (ltentry-ws-bytes e)))))
+
+  ;; Creates an empty LtCache with zero heuristic entries and zero active stream workspaces.
+  (def lt-cache-new ()
+    (make-ltcache (map) 0 nil nil 0 0 0 (map) 0 nil nil 0 nil 1))
+
+  ;; Returns the number of cached hipBLASLt heuristic entries.
+  (def lt-cache-size (cache)
+    (ltcache-count cache))
+
+  ;; Returns the total number of heuristic cache hits recorded by checked lookups.
+  (def lt-cache-hits (cache)
+    (ltcache-hits cache))
+
+  ;; Returns the total number of heuristic cache misses recorded by checked lookups.
+  (def lt-cache-misses (cache)
+    (ltcache-misses cache))
+
+  ;; Returns the total number of LRU evictions performed on the heuristic cache.
+  (def lt-cache-evictions (cache)
+    (ltcache-evictions cache))
+
+  ;; Pure read-only O(1) lookup returning (list 'ok algo ws-bytes) or (list 'miss).
+  (def lt-cache-lookup (cache key)
+    (let* ((kid (lt-key-id key))
+           (e (map-get-or (ltcache-entries cache) kid nil)))
+      (if (null e)
+        (list 'miss)
+        (list 'ok (ltentry-algo e) (ltentry-ws-bytes e)))))
+
+  ;; Capture-aware O(1) lookup: updates LRU on hit, and returns (err capture-unprepared) on capture miss.
+  (def lt-cache-lookup-checked (cache key capturing?)
+    (let* ((kid (lt-key-id key))
+           (e (map-get-or (ltcache-entries cache) kid nil)))
+      (if (null e)
+        (if capturing?
+          (list 'err 'capture-unprepared)
+          (let ((nc (make-ltcache (ltcache-entries cache) (ltcache-count cache)
+                                  (ltcache-lru-head cache) (ltcache-lru-tail cache)
+                                  (ltcache-hits cache) (+ (ltcache-misses cache) 1)
+                                  (ltcache-evictions cache)
+                                  (ltcache-streams cache) (ltcache-stream-count cache)
+                                  (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                                  (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                                  (ltcache-next-ws-id cache))))
+            (list 'miss nc)))
+        (let* ((st (lt-lru-touch (ltcache-entries cache)
+                                 (ltcache-lru-head cache)
+                                 (ltcache-lru-tail cache)
+                                 kid))
+               (nc (make-ltcache (lrustate-entries st) (ltcache-count cache)
+                                 (lrustate-head st) (lrustate-tail st)
+                                 (+ (ltcache-hits cache) 1) (ltcache-misses cache)
+                                 (ltcache-evictions cache)
+                                 (ltcache-streams cache) (ltcache-stream-count cache)
+                                 (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                                 (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                                 (ltcache-next-ws-id cache))))
+          (list 'ok nc (ltentry-algo e) (ltentry-ws-bytes e))))))
+
+  ;; Inserts or updates an LtKey heuristic entry in O(1) time, evicting LRU tail at cap=256.
+  (def lt-cache-insert (cache key algo ws-bytes)
+    (let* ((kid (lt-key-id key))
+           (entries (ltcache-entries cache))
+           (head (ltcache-lru-head cache))
+           (tail (ltcache-lru-tail cache)))
+      (if (map-has entries kid)
+        (let* ((st1 (lt-lru-unlink entries head tail kid))
+               (st2 (lt-lru-push-head (lrustate-entries st1) (lrustate-head st1) (lrustate-tail st1)
+                                      kid algo ws-bytes)))
+          (make-ltcache (lrustate-entries st2) (ltcache-count cache)
+                        (lrustate-head st2) (lrustate-tail st2)
+                        (ltcache-hits cache) (ltcache-misses cache)
+                        (ltcache-evictions cache)
+                        (ltcache-streams cache) (ltcache-stream-count cache)
+                        (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                        (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                        (ltcache-next-ws-id cache)))
+        (let* ((evict? (>= (ltcache-count cache) (ROCM-LT-CACHE-CAP)))
+               (st1 (if evict?
+                      (lt-lru-evict-tail entries head tail)
+                      (make-lrustate entries head tail)))
+               (st2 (lt-lru-push-head (lrustate-entries st1) (lrustate-head st1) (lrustate-tail st1)
+                                      kid algo ws-bytes))
+               (ncnt (if evict? (ltcache-count cache) (+ (ltcache-count cache) 1)))
+               (nev (if evict? (+ (ltcache-evictions cache) 1) (ltcache-evictions cache))))
+          (make-ltcache (lrustate-entries st2) ncnt
+                        (lrustate-head st2) (lrustate-tail st2)
+                        (ltcache-hits cache) (ltcache-misses cache) nev
+                        (ltcache-streams cache) (ltcache-stream-count cache)
+                        (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                        (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                        (ltcache-next-ws-id cache))))))
+
+  ;; Clears all cached hipBLASLt heuristic entries while preserving stream workspaces.
+  (def lt-cache-clear (cache)
+    (make-ltcache (map) 0 nil nil
+                  (ltcache-hits cache) (ltcache-misses cache) (ltcache-evictions cache)
+                  (ltcache-streams cache) (ltcache-stream-count cache)
+                  (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                  (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                  (ltcache-next-ws-id cache)))
+
+  ;; ==========================================================================
+  ;; 2. LtCache: Per-Stream Workspace LRU (Cap 16) + Pinned Capture Workspace
+  ;; ==========================================================================
+
+  ;; Unlinks stream-id from the per-stream workspace doubly-linked LRU in O(1) time.
+  (def- ws-lru-unlink (streams head tail sid)
+    (let* ((s (map-get streams sid))
+           (p (wsslot-prev s))
+           (n (wsslot-next s))
+           (m1 (if (null p)
+                 streams
+                 (let ((ps (map-get streams p)))
+                   (map-put streams p
+                            (make-wsslot (wsslot-ws-id ps) (wsslot-ws-bytes ps)
+                                         (wsslot-prev ps) n)))))
+           (m2 (if (null n)
+                 m1
+                 (let ((ns (map-get m1 n)))
+                   (map-put m1 n
+                            (make-wsslot (wsslot-ws-id ns) (wsslot-ws-bytes ns)
+                                         p (wsslot-next ns))))))
+           (nh (if (null p) n head))
+           (nt (if (null n) p tail)))
+      (make-lrustate m2 nh nt)))
+
+  ;; Pushes stream-id with (ws-id, ws-bytes) to the MRU head of the workspace LRU in O(1) time.
+  (def- ws-lru-push-head (streams head tail sid ws-id ws-bytes)
+    (let* ((m1 (if (null head)
+                 streams
+                 (let ((hs (map-get streams head)))
+                   (map-put streams head
+                            (make-wsslot (wsslot-ws-id hs) (wsslot-ws-bytes hs)
+                                         sid (wsslot-next hs))))))
+           (m2 (map-put m1 sid (make-wsslot ws-id ws-bytes nil head)))
+           (nt (if (null tail) sid tail)))
+      (make-lrustate m2 sid nt)))
+
+  ;; Evicts the least-recently-used stream from the workspace LRU, returning (list state sid ws-id).
+  (def- ws-lru-evict-tail (streams head tail)
+    (let* ((ts (map-get streams tail))
+           (p (wsslot-prev ts))
+           (m1 (map-del streams tail))
+           (m2 (if (null p)
+                 m1
+                 (let ((ps (map-get m1 p)))
+                   (map-put m1 p
+                            (make-wsslot (wsslot-ws-id ps) (wsslot-ws-bytes ps)
+                                         (wsslot-prev ps) nil)))))
+           (nh (if (null p) nil head)))
+      (list (make-lrustate m2 nh p) tail (wsslot-ws-id ts))))
+
+  ;; Designates the dedicated capture stream id whose workspace is pinned outside normal LRU.
+  (def lt-cache-set-capture-stream (cache stream-id)
+    (make-ltcache (ltcache-entries cache) (ltcache-count cache)
+                  (ltcache-lru-head cache) (ltcache-lru-tail cache)
+                  (ltcache-hits cache) (ltcache-misses cache) (ltcache-evictions cache)
+                  (ltcache-streams cache) (ltcache-stream-count cache)
+                  (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                  stream-id (ltcache-capture-ws cache)
+                  (ltcache-next-ws-id cache)))
+
+  ;; Pre-provisions the pinned capture-stream workspace outside capture, returning (ok new-cache old-cap-ws).
+  (def lt-cache-prepare-capture-ws (cache stream-id min-bytes)
+    (if (or (<= stream-id 0) (< min-bytes 0))
+      (list 'err 'invalid-arg)
+      (let* ((need (max2 (ROCM-LT-DEFAULT-WS-BYTES) min-bytes))
+             (cur (ltcache-capture-ws cache)))
+        (if (and (not (null cur))
+                 (= (capws-stream-id cur) stream-id)
+                 (>= (capws-ws-bytes cur) need))
+          (list 'ok (lt-cache-set-capture-stream cache stream-id) nil)
+          (let* ((wid (ltcache-next-ws-id cache))
+                 (ncw (make-capws stream-id wid need))
+                 (nc (make-ltcache (ltcache-entries cache) (ltcache-count cache)
+                                   (ltcache-lru-head cache) (ltcache-lru-tail cache)
+                                   (ltcache-hits cache) (ltcache-misses cache)
+                                   (ltcache-evictions cache)
+                                   (ltcache-streams cache) (ltcache-stream-count cache)
+                                   (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                                   stream-id ncw (+ wid 1))))
+            (list 'ok nc cur))))))
+
+  ;; Acquires the pinned capture-stream workspace slot (never touches normal stream LRU).
+  (def- acquire-capture-ws (cache stream-id need-bytes capturing?)
+    (let ((cur (ltcache-capture-ws cache)))
+      (cond
+        ((and (not (null cur))
+              (= (capws-stream-id cur) stream-id)
+              (>= (capws-ws-bytes cur) need-bytes))
+         (list 'ok cache (capws-ws-id cur) (capws-ws-bytes cur) nil))
+        (capturing? (list 'err 'capture-unprepared))
+        (t
+         (let* ((alloc-b (max2 (ROCM-LT-DEFAULT-WS-BYTES) need-bytes))
+                (wid (ltcache-next-ws-id cache))
+                (old-ev (if (null cur) nil (list (capws-stream-id cur) (capws-ws-id cur))))
+                (ncw (make-capws stream-id wid alloc-b))
+                (nc (make-ltcache (ltcache-entries cache) (ltcache-count cache)
+                                  (ltcache-lru-head cache) (ltcache-lru-tail cache)
+                                  (ltcache-hits cache) (ltcache-misses cache)
+                                  (ltcache-evictions cache)
+                                  (ltcache-streams cache) (ltcache-stream-count cache)
+                                  (ltcache-ws-head cache) (ltcache-ws-tail cache)
+                                  stream-id ncw (+ wid 1))))
+           (list 'ok nc wid alloc-b old-ev))))))
+
+  ;; Acquires or grows a normal stream workspace in the 16-stream LRU, evicting LRU tail when full.
+  (def- acquire-normal-ws (cache stream-id need-bytes capturing?)
+    (let* ((streams (ltcache-streams cache))
+           (head (ltcache-ws-head cache))
+           (tail (ltcache-ws-tail cache))
+           (slot (map-get-or streams stream-id nil)))
+      (cond
+        ((not (null slot))
+         (cond
+           ((>= (wsslot-ws-bytes slot) need-bytes)
+            (let* ((st1 (ws-lru-unlink streams head tail stream-id))
+                   (st2 (ws-lru-push-head (lrustate-entries st1) (lrustate-head st1)
+                                          (lrustate-tail st1) stream-id
+                                          (wsslot-ws-id slot) (wsslot-ws-bytes slot)))
+                   (nc (make-ltcache (ltcache-entries cache) (ltcache-count cache)
+                                     (ltcache-lru-head cache) (ltcache-lru-tail cache)
+                                     (ltcache-hits cache) (ltcache-misses cache)
+                                     (ltcache-evictions cache)
+                                     (lrustate-entries st2) (ltcache-stream-count cache)
+                                     (lrustate-head st2) (lrustate-tail st2)
+                                     (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                                     (ltcache-next-ws-id cache))))
+              (list 'ok nc (wsslot-ws-id slot) (wsslot-ws-bytes slot) nil)))
+           (capturing? (list 'err 'capture-ws-unprepared))
+           (t
+            (let* ((alloc-b (max2 (ROCM-LT-DEFAULT-WS-BYTES) need-bytes))
+                   (wid (ltcache-next-ws-id cache))
+                   (old-ev (list stream-id (wsslot-ws-id slot)))
+                   (st1 (ws-lru-unlink streams head tail stream-id))
+                   (st2 (ws-lru-push-head (lrustate-entries st1) (lrustate-head st1)
+                                          (lrustate-tail st1) stream-id wid alloc-b))
+                   (nc (make-ltcache (ltcache-entries cache) (ltcache-count cache)
+                                     (ltcache-lru-head cache) (ltcache-lru-tail cache)
+                                     (ltcache-hits cache) (ltcache-misses cache)
+                                     (ltcache-evictions cache)
+                                     (lrustate-entries st2) (ltcache-stream-count cache)
+                                     (lrustate-head st2) (lrustate-tail st2)
+                                     (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                                     (+ wid 1))))
+              (list 'ok nc wid alloc-b old-ev)))))
+        (capturing? (list 'err 'capture-ws-unprepared))
+        (t
+         (let* ((alloc-b (max2 (ROCM-LT-DEFAULT-WS-BYTES) need-bytes))
+                (wid (ltcache-next-ws-id cache))
+                (evict? (>= (ltcache-stream-count cache) (ROCM-LT-MAX-STREAMS)))
+                (ev-res (if evict? (ws-lru-evict-tail streams head tail) nil))
+                (st1 (if evict? (car ev-res) (make-lrustate streams head tail)))
+                (ev-info (if evict? (list (cadr ev-res) (car (cddr ev-res))) nil))
+                (st2 (ws-lru-push-head (lrustate-entries st1) (lrustate-head st1)
+                                       (lrustate-tail st1) stream-id wid alloc-b))
+                (nsc (if evict? (ltcache-stream-count cache) (+ (ltcache-stream-count cache) 1)))
+                (nc (make-ltcache (ltcache-entries cache) (ltcache-count cache)
+                                  (ltcache-lru-head cache) (ltcache-lru-tail cache)
+                                  (ltcache-hits cache) (ltcache-misses cache)
+                                  (ltcache-evictions cache)
+                                  (lrustate-entries st2) nsc
+                                  (lrustate-head st2) (lrustate-tail st2)
+                                  (ltcache-capture-stream-id cache) (ltcache-capture-ws cache)
+                                  (+ wid 1))))
+           (list 'ok nc wid alloc-b ev-info))))))
+
+  ;; Acquires a per-stream hipBLASLt workspace; during capture requires a matching pinned CapWs (never falls back).
+  (def lt-cache-acquire-ws (cache stream-id need-bytes capturing?)
+    (cond
+      ((< need-bytes 0) (list 'err 'invalid-size))
+      (capturing?
+       (let ((cw (ltcache-capture-ws cache)))
+         (if (and (not (null cw))
+                  (> stream-id 0)
+                  (= (capws-stream-id cw) stream-id)
+                  (>= (capws-ws-bytes cw) need-bytes))
+           (list 'ok cache (capws-ws-id cw) (capws-ws-bytes cw) nil)
+           (list 'err 'capture-unprepared))))
+      ((and (> stream-id 0) (= stream-id (ltcache-capture-stream-id cache)))
+       (acquire-capture-ws cache stream-id need-bytes nil))
+      (t (acquire-normal-ws cache stream-id need-bytes nil))))
+
+  ;; Returns the number of normal streams currently resident in the workspace LRU (<= 16).
+  (def lt-cache-stream-count (cache)
+    (ltcache-stream-count cache))
+
+  ;; Returns the pinned capture-stream workspace info (list stream-id ws-id ws-bytes), or nil.
+  (def lt-cache-capture-ws (cache)
+    (let ((cw (ltcache-capture-ws cache)))
+      (if (null cw)
+        nil
+        (list (capws-stream-id cw) (capws-ws-id cw) (capws-ws-bytes cw)))))
+
+  ;; ==========================================================================
+  ;; 3. HipPool: 256-Byte Size-Bucketed Allocator & Detached Zombie Queue
+  ;; ==========================================================================
+
+  ;; Creates an empty HipPool with optional soft cap in bytes (0 means unlimited).
+  (def pool-new (cap-bytes)
+    (make-hippool (map) (map) (map) (map) (map) nil nil 0 0 0 (if (> cap-bytes 0) cap-bytes 0)
+                  0 0 0 0 0 1 nil 0 0))
+
+  ;; Rounds nbytes up to a 256-byte multiple, rejecting <= 0 or unsigned 64-bit overflow.
+  (def pool-round-up (nbytes)
+    (cond
+      ((<= nbytes 0)
+       (list 'err 'invalid-size))
+      ((> (+ nbytes (- (ROCM-POOL-ALIGN) 1)) (max-u64-bytes))
+       (list 'err 'overflow))
+      (t
+       (let* ((align (ROCM-POOL-ALIGN))
+              (rounded (* (/ (+ nbytes (- align 1)) align) align)))
+         (if (> rounded (max-u64-bytes))
+           (list 'err 'overflow)
+           (list 'ok rounded))))))
+
+  ;; Unlinks buf-id from both its size-bucket list and the global pool LRU in O(1) time.
+  (def- pool-unlink (buckets pnodes lru-head lru-tail buf-id)
+    (let* ((pn (map-get pnodes buf-id))
+           (ab (poolnode-ab pn))
+           (back-id (poolnode-backing-id pn))
+           (bp (poolnode-b-prev pn))
+           (bn (poolnode-b-next pn))
+           (lp (poolnode-lru-prev pn))
+           (ln (poolnode-lru-next pn))
+           (p0 (map-del pnodes buf-id))
+           (p1 (if (null bp)
+                 p0
+                 (let ((bpn (map-get p0 bp)))
+                   (map-put p0 bp
+                            (make-poolnode (poolnode-ab bpn) (poolnode-backing-id bpn)
+                                           (poolnode-b-prev bpn) bn
+                                           (poolnode-lru-prev bpn) (poolnode-lru-next bpn))))))
+           (b1 (if (null bp)
+                 (if (null bn) (map-del buckets ab) (map-put buckets ab bn))
+                 buckets))
+           (p2 (if (null bn)
+                 p1
+                 (let ((bnn (map-get p1 bn)))
+                   (map-put p1 bn
+                            (make-poolnode (poolnode-ab bnn) (poolnode-backing-id bnn)
+                                           bp (poolnode-b-next bnn)
+                                           (poolnode-lru-prev bnn) (poolnode-lru-next bnn))))))
+           (p3 (if (null lp)
+                 p2
+                 (let ((lpn (map-get p2 lp)))
+                   (map-put p2 lp
+                            (make-poolnode (poolnode-ab lpn) (poolnode-backing-id lpn)
+                                           (poolnode-b-prev lpn) (poolnode-b-next lpn)
+                                           (poolnode-lru-prev lpn) ln)))))
+           (nh (if (null lp) ln lru-head))
+           (p4 (if (null ln)
+                 p3
+                 (let ((lnn (map-get p3 ln)))
+                   (map-put p3 ln
+                            (make-poolnode (poolnode-ab lnn) (poolnode-backing-id lnn)
+                                           (poolnode-b-prev lnn) (poolnode-b-next lnn)
+                                           lp (poolnode-lru-next lnn))))))
+           (nt (if (null ln) lp lru-tail)))
+      (make-poolop b1 p4 nh nt ab back-id)))
+
+  ;; Pushes buf-id (with physical back-id) of bucket size ab onto both its size bucket and the global LRU head in O(1) time.
+  (def- pool-push (buckets pnodes lru-head lru-tail buf-id ab back-id)
+    (let* ((old-bh (map-get-or buckets ab nil))
+           (p1 (if (null old-bh)
+                 pnodes
+                 (let ((bhn (map-get pnodes old-bh)))
+                   (map-put pnodes old-bh
+                            (make-poolnode (poolnode-ab bhn) (poolnode-backing-id bhn)
+                                           buf-id (poolnode-b-next bhn)
+                                           (poolnode-lru-prev bhn) (poolnode-lru-next bhn))))))
+           (p2 (if (null lru-head)
+                 p1
+                 (let ((lhn (map-get p1 lru-head)))
+                   (map-put p1 lru-head
+                            (make-poolnode (poolnode-ab lhn) (poolnode-backing-id lhn)
+                                           (poolnode-b-prev lhn) (poolnode-b-next lhn)
+                                           buf-id (poolnode-lru-next lhn))))))
+           (p3 (map-put p2 buf-id (make-poolnode ab back-id nil old-bh nil lru-head)))
+           (b1 (map-put buckets ab buf-id))
+           (nt (if (null lru-tail) buf-id lru-tail)))
+      (make-poolop b1 p3 buf-id nt ab back-id)))
+
+  ;; Tail-recursively evicts oldest LRU buffers until pool-bytes <= target-bytes, returning physical backing IDs.
+  (def- pool-trim-loop (pool target-bytes evicted)
+    (if (or (<= (hippool-pool-bytes pool) target-bytes)
+            (null (hippool-lru-tail pool)))
+      (list pool (reverse evicted))
+      (let* ((tid (hippool-lru-tail pool))
+             (u (pool-unlink (hippool-buckets pool) (hippool-pnodes pool)
+                             (hippool-lru-head pool) tid tid))
+             (nb (poolop-buckets u))
+             (np (poolop-pnodes u))
+             (nh (poolop-head u))
+             (nt (poolop-tail u))
+             (ab (poolop-ab u))
+             (back-id (poolop-backing-id u))
+             (npb (let ((d (- (hippool-pool-bytes pool) ab))) (if (< d 0) 0 d)))
+             (npool (make-hippool nb np (hippool-live pool) (hippool-detached pool)
+                                  (hippool-backing pool) nh nt
+                                  (hippool-active-bytes pool) npb
+                                  (hippool-peak-bytes pool) (hippool-cap-bytes pool)
+                                  (- (hippool-pool-blocks pool) 1)
+                                  (hippool-alloc-count pool) (hippool-reuse-count pool)
+                                  (+ (hippool-trim-count pool) 1)
+                                  (hippool-quarantined-count pool)
+                                  (hippool-next-buf-id pool)
+                                  (hippool-zombies pool) (hippool-zombie-count pool)
+                                  (hippool-zombies-drained pool))))
+        (pool-trim-loop npool target-bytes (cons back-id evicted)))))
+
+  ;; Allocates a 256B-aligned buffer in O(1) time with a unique monotonic handle ID and physical backing ID.
+  (def pool-alloc (pool nbytes)
+    (let ((rr (pool-round-up nbytes)))
+      (if (eq (car rr) 'err)
+        rr
+        (let* ((ab (cadr rr))
+               (cand (map-get-or (hippool-buckets pool) ab nil))
+               (bid (hippool-next-buf-id pool)))
+          (if (not (null cand))
+            (let* ((u (pool-unlink (hippool-buckets pool) (hippool-pnodes pool)
+                                   (hippool-lru-head pool) (hippool-lru-tail pool) cand))
+                   (nb (poolop-buckets u))
+                   (np (poolop-pnodes u))
+                   (back-id (poolop-backing-id u))
+                   (nlive (map-put (hippool-live pool) bid ab))
+                   (nback (map-put (hippool-backing pool) bid back-id))
+                   (nh (poolop-head u))
+                   (nt (poolop-tail u))
+                   (nact (+ (hippool-active-bytes pool) ab))
+                   (npb (let ((d (- (hippool-pool-bytes pool) ab))) (if (< d 0) 0 d)))
+                   (npeak (max2 (hippool-peak-bytes pool) nact))
+                   (npool (make-hippool nb np nlive (hippool-detached pool) nback nh nt
+                                        nact npb npeak (hippool-cap-bytes pool)
+                                        (- (hippool-pool-blocks pool) 1)
+                                        (hippool-alloc-count pool)
+                                        (+ (hippool-reuse-count pool) 1)
+                                        (hippool-trim-count pool)
+                                        (hippool-quarantined-count pool)
+                                        (+ bid 1)
+                                        (hippool-zombies pool) (hippool-zombie-count pool)
+                                        (hippool-zombies-drained pool))))
+              (list 'ok npool bid ab t back-id))
+            (let* ((back-id bid)
+                   (nlive (map-put (hippool-live pool) bid ab))
+                   (nback (map-put (hippool-backing pool) bid back-id))
+                   (nact (+ (hippool-active-bytes pool) ab))
+                   (npeak (max2 (hippool-peak-bytes pool) nact))
+                   (npool (make-hippool (hippool-buckets pool) (hippool-pnodes pool) nlive
+                                        (hippool-detached pool) nback
+                                        (hippool-lru-head pool) (hippool-lru-tail pool)
+                                        nact (hippool-pool-bytes pool) npeak
+                                        (hippool-cap-bytes pool) (hippool-pool-blocks pool)
+                                        (+ (hippool-alloc-count pool) 1)
+                                        (hippool-reuse-count pool) (hippool-trim-count pool)
+                                        (hippool-quarantined-count pool) (+ bid 1)
+                                        (hippool-zombies pool) (hippool-zombie-count pool)
+                                        (hippool-zombies-drained pool))))
+              (list 'ok npool bid ab nil back-id)))))))
+
+  ;; Retires a live buffer after validating against double-free, unknown-buf, and size-mismatch.
+  (def pool-free (pool buf-id ab quarantined? exported?)
+    (cond
+      ((or (map-has (hippool-pnodes pool) buf-id)
+           (map-has (hippool-detached pool) buf-id))
+       (list 'err 'double-free))
+      ((not (map-has (hippool-live pool) buf-id))
+       (list 'err 'unknown-buf))
+      ((not (= (map-get (hippool-live pool) buf-id) ab))
+       (list 'err 'size-mismatch))
+      (t
+       (let ((nlive (map-del (hippool-live pool) buf-id))
+             (back-id (map-get-or (hippool-backing pool) buf-id buf-id))
+             (nact (let ((d (- (hippool-active-bytes pool) ab))) (if (< d 0) 0 d))))
+         (cond
+           (quarantined?
+            (let* ((nback (map-del (hippool-backing pool) buf-id))
+                   (npool (make-hippool (hippool-buckets pool) (hippool-pnodes pool) nlive
+                                        (hippool-detached pool) nback
+                                        (hippool-lru-head pool) (hippool-lru-tail pool)
+                                        nact (hippool-pool-bytes pool)
+                                        (hippool-peak-bytes pool) (hippool-cap-bytes pool)
+                                        (hippool-pool-blocks pool)
+                                        (hippool-alloc-count pool) (hippool-reuse-count pool)
+                                        (hippool-trim-count pool)
+                                        (+ (hippool-quarantined-count pool) 1)
+                                        (hippool-next-buf-id pool)
+                                        (hippool-zombies pool) (hippool-zombie-count pool)
+                                        (hippool-zombies-drained pool))))
+              (list 'quarantined npool nil)))
+           (exported?
+            (let* ((ndet (map-put (hippool-detached pool) buf-id ab))
+                   (npool (make-hippool (hippool-buckets pool) (hippool-pnodes pool) nlive
+                                        ndet (hippool-backing pool)
+                                        (hippool-lru-head pool) (hippool-lru-tail pool)
+                                        (hippool-active-bytes pool) (hippool-pool-bytes pool)
+                                        (hippool-peak-bytes pool) (hippool-cap-bytes pool)
+                                        (hippool-pool-blocks pool)
+                                        (hippool-alloc-count pool) (hippool-reuse-count pool)
+                                        (hippool-trim-count pool)
+                                        (hippool-quarantined-count pool)
+                                        (hippool-next-buf-id pool)
+                                        (hippool-zombies pool) (hippool-zombie-count pool)
+                                        (hippool-zombies-drained pool))))
+              (list 'deferred npool nil)))
+           (t
+            (let* ((nback (map-del (hippool-backing pool) buf-id))
+                   (ps (pool-push (hippool-buckets pool) (hippool-pnodes pool)
+                                  (hippool-lru-head pool) (hippool-lru-tail pool)
+                                  buf-id ab back-id))
+                   (nb (poolop-buckets ps))
+                   (np (poolop-pnodes ps))
+                   (nh (poolop-head ps))
+                   (nt (poolop-tail ps))
+                   (npb (+ (hippool-pool-bytes pool) ab))
+                   (p1 (make-hippool nb np nlive (hippool-detached pool) nback nh nt nact npb
+                                     (hippool-peak-bytes pool) (hippool-cap-bytes pool)
+                                     (+ (hippool-pool-blocks pool) 1)
+                                     (hippool-alloc-count pool) (hippool-reuse-count pool)
+                                     (hippool-trim-count pool) (hippool-quarantined-count pool)
+                                     (hippool-next-buf-id pool)
+                                     (hippool-zombies pool) (hippool-zombie-count pool)
+                                     (hippool-zombies-drained pool)))
+                   (cap (hippool-cap-bytes p1)))
+              (if (and (> cap 0) (> npb cap))
+                (let ((tr (pool-trim-loop p1 cap nil)))
+                  (list 'pooled (car tr) (cadr tr)))
+                (list 'pooled p1 nil)))))))))
+
+  ;; Updates the soft pool cap in bytes (0 = unlimited) and immediately trims any excess.
+  (def pool-set-cap (pool cap-bytes)
+    (let* ((ncap (if (> cap-bytes 0) cap-bytes 0))
+           (p1 (make-hippool (hippool-buckets pool) (hippool-pnodes pool) (hippool-live pool)
+                             (hippool-detached pool) (hippool-backing pool)
+                             (hippool-lru-head pool) (hippool-lru-tail pool)
+                             (hippool-active-bytes pool) (hippool-pool-bytes pool)
+                             (hippool-peak-bytes pool) ncap
+                             (hippool-pool-blocks pool)
+                             (hippool-alloc-count pool) (hippool-reuse-count pool)
+                             (hippool-trim-count pool) (hippool-quarantined-count pool)
+                             (hippool-next-buf-id pool)
+                             (hippool-zombies pool) (hippool-zombie-count pool)
+                             (hippool-zombies-drained pool))))
+      (if (and (> ncap 0) (> (hippool-pool-bytes p1) ncap))
+        (pool-trim-loop p1 ncap nil)
+        (list p1 nil))))
+
+  ;; Trims oldest pooled buffers until cached pool bytes <= target-bytes, returning (pool evicted).
+  (def pool-trim (pool target-bytes)
+    (let ((tgt (if (> target-bytes 0) target-bytes 0)))
+      (pool-trim-loop pool tgt nil)))
+
+  ;; Resets peak-bytes watermark to the current active allocated bytes.
+  (def pool-reset-peak (pool)
+    (make-hippool (hippool-buckets pool) (hippool-pnodes pool) (hippool-live pool)
+                  (hippool-detached pool) (hippool-backing pool)
+                  (hippool-lru-head pool) (hippool-lru-tail pool)
+                  (hippool-active-bytes pool) (hippool-pool-bytes pool)
+                  (hippool-active-bytes pool) (hippool-cap-bytes pool)
+                  (hippool-pool-blocks pool)
+                  (hippool-alloc-count pool) (hippool-reuse-count pool)
+                  (hippool-trim-count pool) (hippool-quarantined-count pool)
+                  (hippool-next-buf-id pool)
+                  (hippool-zombies pool) (hippool-zombie-count pool)
+                  (hippool-zombies-drained pool)))
+
+  ;; Enqueues a validated detached or live buffer as a zombie in O(1) time using its physical backing ID.
+  (def pool-enqueue-zombie (pool buf-id ab)
+    (cond
+      ((and (map-has (hippool-detached pool) buf-id)
+            (= (map-get (hippool-detached pool) buf-id) ab))
+       (let* ((back-id (map-get-or (hippool-backing pool) buf-id buf-id))
+              (ndet (map-del (hippool-detached pool) buf-id))
+              (nback (map-del (hippool-backing pool) buf-id))
+              (nact (let ((d (- (hippool-active-bytes pool) ab))) (if (< d 0) 0 d)))
+              (npool (make-hippool (hippool-buckets pool) (hippool-pnodes pool) (hippool-live pool)
+                                   ndet nback
+                                   (hippool-lru-head pool) (hippool-lru-tail pool)
+                                   nact (hippool-pool-bytes pool)
+                                   (hippool-peak-bytes pool) (hippool-cap-bytes pool)
+                                   (hippool-pool-blocks pool)
+                                   (hippool-alloc-count pool) (hippool-reuse-count pool)
+                                   (hippool-trim-count pool) (hippool-quarantined-count pool)
+                                   (hippool-next-buf-id pool)
+                                   (cons (list back-id ab) (hippool-zombies pool))
+                                   (+ (hippool-zombie-count pool) 1)
+                                   (hippool-zombies-drained pool))))
+         (list 'ok npool)))
+      ((and (map-has (hippool-live pool) buf-id)
+            (= (map-get (hippool-live pool) buf-id) ab))
+       (let* ((back-id (map-get-or (hippool-backing pool) buf-id buf-id))
+              (nlive (map-del (hippool-live pool) buf-id))
+              (nback (map-del (hippool-backing pool) buf-id))
+              (nact (let ((d (- (hippool-active-bytes pool) ab))) (if (< d 0) 0 d)))
+              (npool (make-hippool (hippool-buckets pool) (hippool-pnodes pool) nlive
+                                   (hippool-detached pool) nback
+                                   (hippool-lru-head pool) (hippool-lru-tail pool)
+                                   nact (hippool-pool-bytes pool)
+                                   (hippool-peak-bytes pool) (hippool-cap-bytes pool)
+                                   (hippool-pool-blocks pool)
+                                   (hippool-alloc-count pool) (hippool-reuse-count pool)
+                                   (hippool-trim-count pool) (hippool-quarantined-count pool)
+                                   (hippool-next-buf-id pool)
+                                   (cons (list back-id ab) (hippool-zombies pool))
+                                   (+ (hippool-zombie-count pool) 1)
+                                   (hippool-zombies-drained pool))))
+         (list 'ok npool)))
+      (t (list 'err 'invalid-zombie))))
+
+  ;; Drains all queued detached zombies in O(k) time without scanning still-exported buffers.
+  (def pool-drain-zombies (pool)
+    (let* ((drained (reverse (hippool-zombies pool)))
+           (cnt (hippool-zombie-count pool))
+           (npool (make-hippool (hippool-buckets pool) (hippool-pnodes pool) (hippool-live pool)
+                                (hippool-detached pool) (hippool-backing pool)
+                                (hippool-lru-head pool) (hippool-lru-tail pool)
+                                (hippool-active-bytes pool) (hippool-pool-bytes pool)
+                                (hippool-peak-bytes pool) (hippool-cap-bytes pool)
+                                (hippool-pool-blocks pool)
+                                (hippool-alloc-count pool) (hippool-reuse-count pool)
+                                (hippool-trim-count pool) (hippool-quarantined-count pool)
+                                (hippool-next-buf-id pool)
+                                nil 0 (+ (hippool-zombies-drained pool) cnt))))
+      (list npool drained)))
+
+  ;; Returns the number of detached zombies currently waiting in the retirement queue.
+  (def pool-zombie-count (pool)
+    (hippool-zombie-count pool))
+
+  ;; Returns the currently active allocated bytes tracked by the pool.
+  (def pool-active-bytes (pool)
+    (hippool-active-bytes pool))
+
+  ;; Returns the bytes currently held in pooled free-list buckets.
+  (def pool-cached-bytes (pool)
+    (hippool-pool-bytes pool))
+
+  ;; Returns the peak active allocated bytes observed since creation or last pool-reset-peak.
+  (def pool-peak-bytes (pool)
+    (hippool-peak-bytes pool))
+
+  ;; Returns the configured soft pool cap in bytes (0 means unlimited).
+  (def pool-cap-bytes (pool)
+    (hippool-cap-bytes pool))
+
+  ;; Returns the number of free blocks currently held in the pool.
+  (def pool-block-count (pool)
+    (hippool-pool-blocks pool))
+
+  ;; Returns a summary list of pool counters: (active cached peak cap blocks allocs reuses trims quar zombies).
+  (def pool-stats (pool)
+    (list (hippool-active-bytes pool)
+          (hippool-pool-bytes pool)
+          (hippool-peak-bytes pool)
+          (hippool-cap-bytes pool)
+          (hippool-pool-blocks pool)
+          (hippool-alloc-count pool)
+          (hippool-reuse-count pool)
+          (hippool-trim-count pool)
+          (hippool-quarantined-count pool)
+          (hippool-zombie-count pool))))

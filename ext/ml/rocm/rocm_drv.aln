@@ -1,0 +1,1697 @@
+;;; rocm_drv.aln -- Direct Pure-Alien ROCm 7.0 HIP & hipRTC FFI Driver Layer.
+;;;
+;;; Zero C/C++/CUDA/HIP source files: binds libamdhip64, libhiprtc, and minimal
+;;; libhipblaslt version probe directly via Alien (extern-c ...), with a 2-tier
+;;; kernel-serialized O(1) warm-path memfd singleton, fork-safe creator_pid guard,
+;;; mutex-serialized taint latch, ROCm 7.0 version + gfx942/gfx950 Wave64 admission,
+;;; hipRTC HSACO compilation with mandatory localSizeBytes == 0 spill verification,
+;;; and a zero-alloc pre-mapped kparam launch path.
+
+(module rocm_drv
+  (import rocm_abi :as rabi)
+  (import rocm_kernels :as rk)
+  (export
+    ;; Backend identity & single authoritative error codes (forwarded from rocm_abi)
+    ROCM-BACKEND-ID ROCM-DEVICE-TYPE
+    ROCM-OK ROCM-ERR-INVALID ROCM-ERR-HIP ROCM-ERR-OOM ROCM-ERR-BUSY ROCM-ERR-OVERLAP
+    ROCM-ERR-UNSUPPORTED ROCM-ERR-INIT ROCM-ERR-DTYPE ROCM-ERR-POISONED
+    ROCM-ERR-CAPTURE-UNPREPARED ROCM-ERR-FORKED ROCM-ERR-TAINTED ROCM-ERR-SPILL
+    ROCM-ERR-CAPTURING ROCM-ERR-OOB ROCM-ERR-ALIGN
+    ROCM-MAX-DEVICES ROCM-MAX-MODS
+    ROCM-MOD-TIER1 ROCM-MOD-FSM ROCM-MOD-EMBED ROCM-MOD-SERVE
+    HIP-MEMCPY-H2D HIP-MEMCPY-D2H HIP-MEMCPY-D2D
+    HIP-FUNC-ATTR-LOCAL-SIZE-BYTES HIP-FUNC-ATTR-NUM-REGS
+    HIP-CAPTURE-NONE HIP-CAPTURE-ACTIVE HIP-CAPTURE-INVALIDATED
+    ;; Off-heap memory & pthread mutex helpers
+    mem-alloc-zero mem-free mem-u8 mem-w8 mem-u16 mem-w16 mem-u32 mem-i32 mem-w32 mem-u64 mem-w64
+    mem-write-cstr mem-read-cstr
+    rocm-alloc-zero rocm-free
+    rocm-mem-read-f32 rocm-mem-write-f32 rocm-mem-read-u16 rocm-mem-write-u16
+    rocm-mem-read-i32 rocm-mem-write-i32 rocm-mem-read-u32 rocm-mem-write-u32
+    rocm-mem-read-u8 rocm-mem-write-u8
+    mu-init! mu-lock! mu-unlock! mu-destroy!
+    ;; Process singleton, fork guard, taint latch, and capture check
+    rocm-state-ptr rocm-lock! rocm-unlock! rocm-forked-p rocm-tainted-p rocm-set-tainted!
+    rocm-check-entry rocm-thread-is-capturing
+    ;; Zero-alloc unified kernel launch API
+    rocm-launch-begin! rocm-kp-u64! rocm-kp-u32! rocm-launch-commit! rocm-launch-abort!
+    ;; Per-device initialization & module cache
+    rocm-init-device! rocm-ensure-module-loaded! rocm-cached-fn rocm-dev-arch rocm-dev-warp-size
+    ;; Checked HIP & hipRTC / hipBLASLt wrappers (for CLI/tests)
+    rocm-hiprtc-version
+    rocm-hip-runtime-version
+    rocm-hip-malloc rocm-hip-free rocm-hip-memcpy rocm-hip-memset rocm-hip-device-sync
+    rocm-hip-stream-create rocm-hip-stream-destroy rocm-hip-stream-sync
+    rocm-hip-event-create rocm-hip-event-destroy rocm-hip-event-record
+    rocm-hip-event-sync rocm-hip-event-elapsed-ms
+    rocm-hip-stream-begin-capture rocm-hip-stream-end-capture
+    rocm-hip-graph-instantiate rocm-hip-graph-launch
+    rocm-hip-graph-exec-destroy rocm-hip-graph-destroy
+    rocm-hlt-create rocm-hlt-destroy rocm-hlt-get-version
+    ;; Validation helpers
+    rocm-range-valid-p rocm-ranges-overlap-p)
+
+  ;; ---- Backend Identity & Authoritative Error Codes ----
+  ;; Neutral backend identifier for AMD ROCm / HIP.
+  (def ROCM-BACKEND-ID () -> i64 (rabi/ROCM-BACKEND-ROCM))
+  ;; Neutral device type identifier for AMD ROCm / HIP.
+  (def ROCM-DEVICE-TYPE () -> i64 (rabi/ROCM-DEVICE-TYPE))
+  ;; Success status code (0).
+  (def ROCM-OK () -> i64 (rabi/ROCM-OK))
+  ;; Invalid argument error code (-1).
+  (def ROCM-ERR-INVALID () -> i64 (rabi/ROCM-ERR-INVALID))
+  ;; Underlying HIP runtime or driver error code (-2).
+  (def ROCM-ERR-HIP () -> i64 (rabi/ROCM-ERR-HIP))
+  ;; Out-of-memory error code (-3).
+  (def ROCM-ERR-OOM () -> i64 (rabi/ROCM-ERR-OOM))
+  ;; Busy or resource unavailable error code (-4).
+  (def ROCM-ERR-BUSY () -> i64 (rabi/ROCM-ERR-BUSY))
+  ;; Buffer overlap error code (-5).
+  (def ROCM-ERR-OVERLAP () -> i64 (rabi/ROCM-ERR-OVERLAP))
+  ;; Unsupported arch, version, or operation error code (-6).
+  (def ROCM-ERR-UNSUPPORTED () -> i64 (rabi/ROCM-ERR-UNSUPPORTED))
+  ;; Runtime initialization failure error code (-7).
+  (def ROCM-ERR-INIT () -> i64 (rabi/ROCM-ERR-INIT))
+  ;; Unsupported or mismatched dtype error code (-8).
+  (def ROCM-ERR-DTYPE () -> i64 (rabi/ROCM-ERR-DTYPE))
+  ;; Poisoned session error code (-9).
+  (def ROCM-ERR-POISONED () -> i64 (rabi/ROCM-ERR-POISONED))
+  ;; Capture-time unprepared module/device error code (-10).
+  (def ROCM-ERR-CAPTURE-UNPREPARED () -> i64 (rabi/ROCM-ERR-CAPTURE-UNPREPARED))
+  ;; Post-fork child rejection error code (-11).
+  (def ROCM-ERR-FORKED () -> i64 (rabi/ROCM-ERR-FORKED))
+  ;; Process-wide sticky taint latch error code (-12).
+  (def ROCM-ERR-TAINTED () -> i64 (rabi/ROCM-ERR-TAINTED))
+  ;; Kernel local-memory spill rejection error code (-13).
+  (def ROCM-ERR-SPILL () -> i64 (rabi/ROCM-ERR-SPILL))
+  ;; Invalidated or forbidden stream capture error code (-14).
+  (def ROCM-ERR-CAPTURING () -> i64 (rabi/ROCM-ERR-CAPTURING))
+  ;; Buffer capacity or parameter out-of-bounds error code (-15).
+  (def ROCM-ERR-OOB () -> i64 (rabi/ROCM-ERR-OOB))
+  ;; Pointer alignment violation error code (-16).
+  (def ROCM-ERR-ALIGN () -> i64 (rabi/ROCM-ERR-ALIGN))
+
+  ;; Maximum supported ROCm devices per process (dev[0..7] in page 0).
+  (def ROCM-MAX-DEVICES () -> i64 8)
+  ;; Number of compiled HIP kernel modules per device.
+  (def ROCM-MAX-MODS () -> i64 4)
+  ;; Module ID for Tier-1 elementwise/norm/FP8 kernels.
+  (def ROCM-MOD-TIER1 () -> i64 0)
+  ;; Module ID for AlienFSM bitmask/argmax kernels.
+  (def ROCM-MOD-FSM () -> i64 1)
+  ;; Module ID for AlienEmbed kernels.
+  (def ROCM-MOD-EMBED () -> i64 2)
+  ;; Module ID for AlienServe kernels.
+  (def ROCM-MOD-SERVE () -> i64 3)
+
+  ;; HIP host-to-device memcpy kind.
+  (def HIP-MEMCPY-H2D () -> i64 1)
+  ;; HIP device-to-host memcpy kind.
+  (def HIP-MEMCPY-D2H () -> i64 2)
+  ;; HIP device-to-device memcpy kind.
+  (def HIP-MEMCPY-D2D () -> i64 3)
+  ;; HIP function attribute ID for local memory spill bytes.
+  (def HIP-FUNC-ATTR-LOCAL-SIZE-BYTES () -> i64 3)
+  ;; HIP function attribute ID for register count.
+  (def HIP-FUNC-ATTR-NUM-REGS () -> i64 4)
+  ;; HIP stream capture status: not capturing.
+  (def HIP-CAPTURE-NONE () -> i64 0)
+  ;; HIP stream capture status: active capture.
+  (def HIP-CAPTURE-ACTIVE () -> i64 1)
+  ;; HIP stream capture status: invalidated capture.
+  (def HIP-CAPTURE-INVALIDATED () -> i64 2)
+
+  ;; ---- libc / POSIX / pthread externs (trimmed to active calls only) ----
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (cnt u64)) -> i64)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+  (extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-getauxval "getauxval" ((ty u64)) -> u64)
+  (extern-c c-memfd-create "memfd_create" ((name c-ptr) (flags u32)) -> i32)
+  (extern-c c-process-vm-readv "process_vm_readv"
+            ((pid i32) (liov c-ptr) (liovcnt u64) (riov c-ptr) (riovcnt u64) (flags u64)) -> i64)
+  (extern-c c-mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+
+  ;; ---- Direct ROCm 7.0 libamdhip64 externs (trimmed to active calls only) ----
+  (extern-c c-hip-init "hipInit" ((flags u32)) -> i32)
+  (extern-c c-hip-runtime-get-ver "hipRuntimeGetVersion" ((ver c-ptr)) -> i32)
+  (extern-c c-hip-dev-count "hipGetDeviceCount" ((out c-ptr)) -> i32)
+  (extern-c c-hip-get-dev "hipGetDevice" ((out c-ptr)) -> i32)
+  (extern-c c-hip-set-dev "hipSetDevice" ((dev i32)) -> i32)
+  (extern-c c-hip-dev-props "hipGetDevicePropertiesR0600" ((prop c-ptr) (dev i32)) -> i32)
+  (extern-c c-hip-dev-sync "hipDeviceSynchronize" () -> i32)
+  (extern-c c-hip-malloc "hipMalloc" ((out c-ptr) (bytes u64)) -> i32)
+  (extern-c c-hip-free "hipFree" ((dptr u64)) -> i32)
+  (extern-c c-hip-memcpy "hipMemcpy" ((dst u64) (src u64) (n u64) (kind i32)) -> i32)
+  (extern-c c-hip-memset "hipMemset" ((dst u64) (val i32) (n u64)) -> i32)
+  (extern-c c-hip-stream-create "hipStreamCreateWithFlags" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c c-hip-stream-destroy "hipStreamDestroy" ((s c-ptr)) -> i32)
+  (extern-c c-hip-stream-sync "hipStreamSynchronize" ((s c-ptr)) -> i32)
+  (extern-c c-hip-stream-is-cap "hipStreamIsCapturing" ((s c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-hip-cap-begin "hipStreamBeginCapture" ((s c-ptr) (mode i32)) -> i32)
+  (extern-c c-hip-cap-end "hipStreamEndCapture" ((s c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-hip-ev-create "hipEventCreateWithFlags" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c c-hip-ev-destroy "hipEventDestroy" ((e c-ptr)) -> i32)
+  (extern-c c-hip-ev-record "hipEventRecord" ((e c-ptr) (s c-ptr)) -> i32)
+  (extern-c c-hip-ev-sync "hipEventSynchronize" ((e c-ptr)) -> i32)
+  (extern-c c-hip-ev-elapsed "hipEventElapsedTime" ((out c-ptr) (start c-ptr) (stop c-ptr)) -> i32)
+  (extern-c c-hip-graph-inst "hipGraphInstantiateWithFlags" ((out c-ptr) (g c-ptr) (flags u64)) -> i32)
+  (extern-c c-hip-graph-launch "hipGraphLaunch" ((exec c-ptr) (s c-ptr)) -> i32)
+  (extern-c c-hip-graph-exec-free "hipGraphExecDestroy" ((exec c-ptr)) -> i32)
+  (extern-c c-hip-graph-free "hipGraphDestroy" ((g c-ptr)) -> i32)
+  (extern-c c-hip-mod-load "hipModuleLoadData" ((out c-ptr) (img c-ptr)) -> i32)
+  (extern-c c-hip-module-unload "hipModuleUnload" ((mod c-ptr)) -> i32)
+  (extern-c c-hip-mod-fn "hipModuleGetFunction" ((out c-ptr) (mod c-ptr) (name c-ptr)) -> i32)
+  (extern-c c-hip-fn-attr "hipFuncGetAttribute" ((out c-ptr) (attr i32) (fn c-ptr)) -> i32)
+  (extern-c c-hip-launch "hipModuleLaunchKernel"
+            ((fn c-ptr) (gx u32) (gy u32) (gz u32)
+             (bx u32) (by u32) (bz u32) (smem u32)
+             (stream c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+
+  ;; ---- Direct ROCm 7.0 libhiprtc externs ----
+  (extern-c c-hiprtc-version "hiprtcVersion" ((maj c-ptr) (min c-ptr)) -> i32)
+  (extern-c c-hiprtc-create "hiprtcCreateProgram"
+            ((out c-ptr) (src c-ptr) (name c-ptr) (nhdr i32) (hdrs c-ptr) (hnames c-ptr)) -> i32)
+  (extern-c c-hiprtc-compile "hiprtcCompileProgram" ((prog c-ptr) (nopts i32) (opts c-ptr)) -> i32)
+  (extern-c c-hiprtc-code-sz "hiprtcGetCodeSize" ((prog c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-hiprtc-code "hiprtcGetCode" ((prog c-ptr) (buf c-ptr)) -> i32)
+  (extern-c c-hiprtc-destroy "hiprtcDestroyProgram" ((prog-ptr c-ptr)) -> i32)
+
+  ;; ---- Minimal libhipblaslt version probe externs (used by rocm_bench_cli) ----
+  (extern-c c-hlt-create "hipblasLtCreate" ((out c-ptr)) -> i32)
+  (extern-c c-hlt-destroy "hipblasLtDestroy" ((h c-ptr)) -> i32)
+  (extern-c c-hlt-ver "hipblasLtGetVersion" ((h c-ptr) (out c-ptr)) -> i32)
+
+  ;; ---- Off-heap Memory & Pthread Mutex Helpers ----
+  ;; Allocates n zero-initialized off-heap bytes (returns 0 on failure or n <= 0).
+  (def mem-alloc-zero ((n i64)) -> i64 (!ffi)
+    (if (fx<= n 0) 0 (c-calloc 1 n)))
+
+  ;; Frees an off-heap pointer if non-zero.
+  (def mem-free ((p i64)) -> i64 (!ffi)
+    (progn (if (fx= p 0) nil (c-free p)) 0))
+
+  ;; Reads an unsigned byte at p + off.
+  (def mem-u8 ((p i64) (off i64)) -> i64 (!ffi)
+    (ffi-read-u8 p off))
+
+  ;; Writes an unsigned byte at p + off.
+  (def mem-w8 ((p i64) (off i64) (v i64)) -> i64 (!ffi)
+    (progn (ffi-write-u8 p off (fxand v 255)) 0))
+
+  ;; Reads a little-endian u16 at p + off.
+  (def mem-u16 ((p i64) (off i64)) -> i64 (!ffi)
+    (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
+
+  ;; Writes a little-endian u16 at p + off.
+  (def mem-w16 ((p i64) (off i64) (v i64)) -> i64 (!ffi)
+    (progn
+      (ffi-write-u8 p off (fxand v 255))
+      (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+      0))
+
+  ;; Reads a little-endian u32 at p + off.
+  (def mem-u32 ((p i64) (off i64)) -> i64 (!ffi)
+    (fxor (ffi-read-u8 p off)
+      (fxor (fxshl (ffi-read-u8 p (fx+ off 1)) 8)
+        (fxor (fxshl (ffi-read-u8 p (fx+ off 2)) 16)
+              (fxshl (ffi-read-u8 p (fx+ off 3)) 24)))))
+
+  ;; Reads a sign-extended little-endian i32 at p + off.
+  (def mem-i32 ((p i64) (off i64)) -> i64 (!ffi)
+    (let ((u (mem-u32 p off)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Writes a little-endian u32 at p + off.
+  (def mem-w32 ((p i64) (off i64) (v i64)) -> i64 (!ffi)
+    (progn
+      (ffi-write-u8 p off (fxand v 255))
+      (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+      (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
+      (ffi-write-u8 p (fx+ off 3) (fxand (fxshr v 24) 255))
+      0))
+
+  ;; Reads a little-endian u64 at p + off.
+  (def mem-u64 ((p i64) (off i64)) -> i64 (!ffi)
+    (fxor (mem-u32 p off) (fxshl (mem-u32 p (fx+ off 4)) 32)))
+
+  ;; Writes a little-endian u64 at p + off.
+  (def mem-w64 ((p i64) (off i64) (v i64)) -> i64 (!ffi)
+    (progn
+      (mem-w32 p off v)
+      (mem-w32 p (fx+ off 4) (fxshr v 32))
+      0))
+
+  ;; Tail-recursively copies string bytes into off-heap memory.
+  (def- write-str-go ((p i64) (off i64) (s str) (i i64) (n i64)) -> i64 (!ffi)
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-u8 p (fx+ off i) (byte s i))
+        (write-str-go p off s (fx+ i 1) n))))
+
+  ;; Writes a NUL-terminated C string at p + off.
+  (def mem-write-cstr ((p i64) (off i64) (s str)) -> i64 (!ffi)
+    (progn
+      (write-str-go p off s 0 (len s))
+      (ffi-write-u8 p (fx+ off (len s)) 0)
+      0))
+
+  ;; Tail-recursively reads a NUL-terminated C string into a strbuf.
+  (def- read-cstr-go ((sb !strbuf) (p i64) (off i64) (i i64) (lim i64)) -> !strbuf (!ffi)
+    (if (fx>= i lim)
+      sb
+      (let ((b (ffi-read-u8 p (fx+ off i))))
+        (if (fx= b 0)
+          sb
+          (let (((s1 !strbuf) (strbuf-push-byte! sb b)))
+            (read-cstr-go s1 p off (fx+ i 1) lim))))))
+
+  ;; Reads up to lim bytes of a NUL-terminated C string from p + off.
+  (def mem-read-cstr ((p i64) (off i64) (lim i64)) -> str (!ffi)
+    (strbuf-to-str (read-cstr-go (strbuf-new 64) p off 0 lim)))
+
+  ;; Reads thread-local POSIX errno via __errno_location.
+  (def- read-errno () -> i64 (!ffi)
+    (let ((ep (c-errno-loc)))
+      (if (fx= ep 0) 0 (mem-i32 ep 0))))
+
+  ;; Allocates n zero-initialized off-heap bytes (rocm-prefixed alias for CLI).
+  (def rocm-alloc-zero ((n i64)) -> i64 (!ffi) (mem-alloc-zero n))
+  ;; Frees an off-heap pointer (rocm-prefixed alias for CLI).
+  (def rocm-free ((p i64)) -> i64 (!ffi) (mem-free p))
+  ;; Reads a little-endian f32 at p + off and widens to f64.
+  (def rocm-mem-read-f32 ((p i64) (off i64)) -> f64 (!ffi) (f32-bits->f64 (mem-u32 p off)))
+  ;; Converts f64 v to IEEE binary32 and writes it at p + off.
+  (def rocm-mem-write-f32 ((p i64) (off i64) (v f64)) -> i64 (!ffi) (mem-w32 p off (f64->f32-bits v)))
+  ;; Reads an unsigned 16-bit integer at p + off.
+  (def rocm-mem-read-u16 ((p i64) (off i64)) -> i64 (!ffi) (mem-u16 p off))
+  ;; Writes an unsigned 16-bit integer at p + off.
+  (def rocm-mem-write-u16 ((p i64) (off i64) (v i64)) -> i64 (!ffi) (mem-w16 p off v))
+  ;; Reads a signed 32-bit integer at p + off.
+  (def rocm-mem-read-i32 ((p i64) (off i64)) -> i64 (!ffi) (mem-i32 p off))
+  ;; Writes a signed 32-bit integer at p + off.
+  (def rocm-mem-write-i32 ((p i64) (off i64) (v i64)) -> i64 (!ffi) (mem-w32 p off v))
+  ;; Reads an unsigned 32-bit integer at p + off.
+  (def rocm-mem-read-u32 ((p i64) (off i64)) -> i64 (!ffi) (mem-u32 p off))
+  ;; Writes an unsigned 32-bit integer at p + off.
+  (def rocm-mem-write-u32 ((p i64) (off i64) (v i64)) -> i64 (!ffi) (mem-w32 p off v))
+  ;; Reads an unsigned byte at p + off.
+  (def rocm-mem-read-u8 ((p i64) (off i64)) -> i64 (!ffi) (mem-u8 p off))
+  ;; Writes an unsigned byte at p + off.
+  (def rocm-mem-write-u8 ((p i64) (off i64) (v i64)) -> i64 (!ffi) (mem-w8 p off v))
+
+  ;; Initializes a pthread_mutex_t at mu.
+  (def mu-init! ((mu i64)) -> i64 (!ffi) (c-mutex-init mu 0))
+  ;; Locks a pthread_mutex_t at mu.
+  (def mu-lock! ((mu i64)) -> i64 (!ffi) (c-mutex-lock mu))
+  ;; Unlocks a pthread_mutex_t at mu.
+  (def mu-unlock! ((mu i64)) -> i64 (!ffi) (c-mutex-unlock mu))
+  ;; Destroys a pthread_mutex_t at mu.
+  (def mu-destroy! ((mu i64)) -> i64 (!ffi) (c-mutex-destroy mu))
+
+  ;; ---- Certified 2-Tier Race-Free, Fork-Safe, O(1) Warm-Path Singleton ----
+  ;; Layout of gs (2 * ps bytes published; mapped as 3 * ps, published via mprotect(gs + 2*ps, ps, PROT_NONE)):
+  ;;   +0:         u64 nul_sentinel = 0 (byte 0 stays NUL for O(1) access(gs_va, 0) probe)
+  ;;   +8:         u64 magic (ROCM-STATE-MAGIC)
+  ;;   +16:        u64 creator_pid (getpid(), checked against current getpid() on every entry)
+  ;;   +24:        u64 h1 (60-bit pure-integer domain-separated verification tag)
+  ;;   +32:        u64 ready (1 written before mprotect PROT_NONE publish)
+  ;;   +40:        u64 tainted (0/1, ONLY read/written under rocm-lock!)
+  ;;   +48:        u64 ver_checked (0/1, ONLY read/written under rocm-lock!)
+  ;;   +56:        u64 hip_inited (0/1, ONLY read/written under rocm-lock!)
+  ;;   +64..127:   pthread_mutex_t (64 B)
+  ;;   +256..4095: dev[0..7], 480 B each:
+  ;;                 +0 inited, +8 warp_size, +16..79 gcn_arch,
+  ;;                 +80..111 mod[0..3], +112..143 mod_loaded[0..3], +144..303 fn[0..19]
+  ;;   +4096..8191: Pre-mapped zero-alloc scratch space (ONLY used while holding rocm-lock!):
+  ;;                 +4096 u64 scratch 0 (dev_id/rver/maj/cap_status/code_sz)
+  ;;                 +4104 i32 scratch 1 (min/attr_val/cap_status)
+  ;;                 +4112 u64 scratch 2 (out_ptr/prog)
+  ;;                 +4120 i32 active_launch_dev (dedicated launch device ordinal, never clobbered)
+  ;;                 +4128..4639 kparam pointer array (64 * 8 = 512 B, slots 0..55)
+  ;;                 +4640..5151 kparam value staging (512 B, bounds-checked)
+  ;;                 +5152..6687 hipDeviceProp_tR0600 (1536 B, zero calloc/free)
+  ;;                 +6688..7199 hiprtc compile flags string (512 B)
+  ;;                 +7200..7327 hiprtc compile flags ptr array (16 * 8 = 128 B)
+
+  ;; Constant magic tag identifying a published ROCm singleton block.
+  (def- ROCM-STATE-MAGIC () -> i64 318204719238471921)
+
+  ;; Pure 60-bit SplitMix64-style mixing step (zero allocation, never leaks raw AT_RANDOM bits).
+  (def- mix-u60-step ((x i64)) -> i64
+    (let* ((m 1152921504606846975)
+           (a (fxand (fxxor x (fxand (fxshr x 30) 1073741823)) m))
+           (b (fxand (fx* a 569049704352757941) m))
+           (c (fxand (fxxor b (fxand (fxshr b 27) 8589934591)) m))
+           (d (fxand (fx* c 415805975177315693) m)))
+      (fxand (fxxor d (fxand (fxshr d 31) 536870911)) m)))
+
+  ;; Derives a 60-bit domain-separated tag from AT_RANDOM words w0, w1 with zero heap allocation.
+  (def- derive-aux-u60 ((w0 i64) (w1 i64) (dom i64)) -> i64
+    (let* ((m 1152921504606846975)
+           (s0 (mix-u60-step (fxand (fxxor w0 dom) m)))
+           (s1 (mix-u60-step (fxand (fxxor (fx+ s0 w1) (fx* dom 346858237876965867)) m))))
+      (mix-u60-step (fxand (fxxor s1 (fxshr s0 17)) m))))
+
+  ;; Computes deterministic warm-path singleton VA for slot-k in 0..7 (8 x 1-TiB-separated slots).
+  (def- gs-slot-va ((gs-u i64) (ps i64) (slot-k i64)) -> i64
+    (fx+ 61572651155456 (fx+ (fx* slot-k 1099511627776) (fx* (fxand gs-u 524287) ps))))
+
+  ;; Converts a 4-bit nibble to lowercase hex.
+  (def- hex-nib ((v i64)) -> str
+    (sub "0123456789abcdef" v (fx+ v 1)))
+
+  ;; Encodes 16 bytes from off-heap AT_RANDOM into 32 hex chars.
+  (def- read-hex16 ((p i64) (i i64) (acc str)) -> str (!ffi)
+    (if (fx>= i 16)
+      acc
+      (let ((b (mem-u8 p i)))
+        (read-hex16 p (fx+ i 1) (cat acc (hex-nib (fxshr b 4)) (hex-nib (fxand b 15)))))))
+
+  ;; Encodes bytes [i..end) of a string as lowercase hex.
+  (def- str-hex ((s str) (i i64) (end i64) (acc str)) -> str
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (str-hex s (fx+ i 1) end (cat acc (hex-nib (fxshr b 4)) (hex-nib (fxand b 15)))))))
+
+  ;; Extracts a 60-bit non-negative integer from bytes [i..end) of a digest string.
+  (def- str-u60 ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      (fxand acc 1152921504606846975)
+      (str-u60 s (fx+ i 1) end (fxor (fxshl (fxand acc 4503599627370495) 8) (byte s i)))))
+
+  ;; Converts a single ASCII hex digit byte to 0..15 or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
+      ((and (fx>= b 65) (fx<= b 70)) (fx+ (fx- b 65) 10))
+      (t -1)))
+
+  ;; Parses hex integer from cbuf until stop byte; returns (vec val next-idx).
+  (def- parse-hex-cbuf ((buf i64) (i i64) (n i64) (stop i64) (acc i64)) -> (vec i64) (!ffi)
+    (if (fx>= i n)
+      (vec -1 i)
+      (let ((b (mem-u8 buf i)))
+        (if (fx= b stop)
+          (vec acc (fx+ i 1))
+          (let ((d (hex-val b)))
+            (if (or (fx< d 0) (fx> acc 72057594037927935))
+              (vec -1 i)
+              (parse-hex-cbuf buf (fx+ i 1) n stop (fxor (fxshl acc 4) d))))))))
+
+  ;; Compares cbuf[off..off+n) with string s.
+  (def- cbuf-eq-str ((buf i64) (off i64) (s str) (i i64) (n i64)) -> bool (!ffi)
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (mem-u8 buf (fx+ off i)) (byte s i))) nil)
+      (t (cbuf-eq-str buf off s (fx+ i 1) n))))
+
+  ;; Walks backwards over ASCII decimal digits from idx - 1 to find the start of the PID token.
+  (def- scan-dec-start ((buf i64) (idx i64)) -> i64 (!ffi)
+    (if (fx<= idx 0)
+      0
+      (let ((b (mem-u8 buf (fx- idx 1))))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (scan-dec-start buf (fx- idx 1))
+          idx))))
+
+  ;; Parses a positive decimal PID from buf[i..end), returning -1 on overflow or non-digit.
+  (def- parse-dec-cbuf ((buf i64) (i i64) (end i64) (acc i64)) -> i64 (!ffi)
+    (if (fx>= i end)
+      acc
+      (let ((b (mem-u8 buf i)))
+        (if (or (fx< b 48) (fx> b 57) (fx> acc 214748364))
+          -1
+          (parse-dec-cbuf buf (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; Extracts owner_pid from a lock VMA line matching " <lk-prefix><owner_pid> (deleted)"; returns <= 0 on non-match.
+  (def- parse-lock-owner-pid ((lbuf i64) (llen i64) (lk-prefix str) (lklen i64)) -> i64 (!ffi)
+    (if (or (fx<= lklen 0) (fx<= llen (fx+ lklen 11))
+            (not (cbuf-eq-str lbuf (fx- llen 10) " (deleted)" 0 10)))
+      0
+      (let* ((end-pid (fx- llen 10))
+             (start-pid (scan-dec-start lbuf end-pid)))
+        (if (and (fx< start-pid end-pid)
+                 (fx> start-pid lklen)
+                 (fx= (mem-u8 lbuf (fx- start-pid (fx+ lklen 1))) 32)
+                 (cbuf-eq-str lbuf (fx- start-pid lklen) lk-prefix 0 lklen))
+          (parse-dec-cbuf lbuf start-pid end-pid 0)
+          0))))
+
+  ;; Checks one /proc/thread-self/maps line for published gs (2*ps rw-s), lock VMA (ps ---s with PID in name), or probe-va overlap.
+  (def- check-maps-line ((lbuf i64) (llen i64) (want-path str) (wlen i64) (lk-prefix str) (lklen i64)
+                         (probe-va i64) (ps i64) (magic i64) (h1 i64) (pid i64)) -> (vec i64) (!ffi)
+    (let ((is-gs (and (fx> llen (fx+ wlen 10))
+                      (fx= (mem-u8 lbuf (fx- llen (fx+ wlen 1))) 32)
+                      (cbuf-eq-str lbuf (fx- llen wlen) want-path 0 wlen)))
+          (lk-pid (parse-lock-owner-pid lbuf llen lk-prefix lklen)))
+      (if (and (not is-gs) (fx<= lk-pid 0) (fx<= probe-va 0))
+        (vec 0 0 0)
+        (let* ((p0 (parse-hex-cbuf lbuf 0 llen 45 0))
+               (vs (at p0 0))
+               (i1 (at p0 1)))
+          (if (fx<= vs 0)
+            (vec 0 0 0)
+            (let* ((p1 (parse-hex-cbuf lbuf i1 llen 32 0))
+                   (ve (at p1 0))
+                   (i2 (at p1 1))
+                   (occ (if (and (fx> probe-va 0) (fx<= vs probe-va) (fx< probe-va ve)) 1 0)))
+              (cond
+                ((and is-gs (fx> ve vs) (fx= (fx- ve vs) (fx* ps 2))
+                      (fx<= (fx+ i2 5) llen) (cbuf-eq-str lbuf i2 "rw-s " 0 5)
+                      (fx= (mem-u64 vs 8) magic)
+                      (fx= (mem-u64 vs 24) h1)
+                      (fx= (mem-u64 vs 32) 1))
+                 (vec vs 0 occ))
+                ((and (fx> lk-pid 0) (fx> ve vs) (fx= (fx- ve vs) ps)
+                      (fx<= (fx+ i2 5) llen) (cbuf-eq-str lbuf i2 "---s " 0 5))
+                 (if (not (fx= lk-pid pid))
+                   (vec (ROCM-ERR-FORKED) vs occ)
+                   (vec 0 vs occ)))
+                (t (vec 0 0 occ)))))))))
+
+  ;; Scans one chunk of /proc/thread-self/maps bytes into lbuf; returns (vec gs-hit llen ovf lk-cnt lk-min p-occ).
+  (def- scan-maps-bytes ((rbuf i64) (ri i64) (rn i64) (lbuf i64) (llen i64) (ovf bool)
+                         (want-path str) (wlen i64) (lk-want str) (lklen i64) (probe-va i64)
+                         (ps i64) (magic i64) (h1 i64) (pid i64)
+                         (lk-cnt i64) (lk-min i64) (p-occ i64)) -> (vec i64) (!ffi)
+    (if (fx>= ri rn)
+      (vec 0 llen (if ovf 1 0) lk-cnt lk-min p-occ)
+      (let ((b (mem-u8 rbuf ri)))
+        (cond
+          ((fx= b 10)
+           (let* ((m (if ovf (vec 0 0 0) (check-maps-line lbuf llen want-path wlen lk-want lklen probe-va ps magic h1 pid)))
+                  (gh (at m 0))
+                  (lh (at m 1))
+                  (po (if (fx= (at m 2) 1) 1 p-occ)))
+             (if (not (fx= gh 0))
+               (vec gh 0 0 lk-cnt lk-min po)
+               (let ((nc (if (fx> lh 0) (fx+ lk-cnt 1) lk-cnt))
+                     (nm (if (and (fx> lh 0) (or (fx= lk-min 0) (fx< lh lk-min))) lh lk-min)))
+                 (scan-maps-bytes rbuf (fx+ ri 1) rn lbuf 0 nil want-path wlen lk-want lklen probe-va ps magic h1 pid nc nm po)))))
+          ((or ovf (fx>= llen 1020))
+           (scan-maps-bytes rbuf (fx+ ri 1) rn lbuf llen t want-path wlen lk-want lklen probe-va ps magic h1 pid lk-cnt lk-min p-occ))
+          (t
+           (progn
+             (ffi-write-u8 lbuf llen b)
+             (scan-maps-bytes rbuf (fx+ ri 1) rn lbuf (fx+ llen 1) nil want-path wlen lk-want lklen probe-va ps magic h1 pid lk-cnt lk-min p-occ)))))))
+
+  ;; Reads /proc/thread-self/maps fd with EINTR retry; returns (vec gs-hit lk-cnt lk-min p-occ), gs-hit = -1 on I/O error or -11 on fork.
+  (def- read-maps-loop ((fd i64) (rbuf i64) (lbuf i64) (llen i64) (ovf bool)
+                        (want-path str) (wlen i64) (lk-want str) (lklen i64) (probe-va i64)
+                        (ps i64) (magic i64) (h1 i64) (pid i64)
+                        (lk-cnt i64) (lk-min i64) (p-occ i64)) -> (vec i64) (!ffi)
+    (let ((rn (c-read fd rbuf 4096)))
+      (cond
+        ((fx> rn 0)
+         (let* ((st (scan-maps-bytes rbuf 0 rn lbuf llen ovf want-path wlen lk-want lklen probe-va ps magic h1 pid lk-cnt lk-min p-occ))
+                (hit (at st 0)))
+           (if (not (fx= hit 0))
+             (vec hit (at st 3) (at st 4) (at st 5))
+             (read-maps-loop fd rbuf lbuf (at st 1) (not (fx= (at st 2) 0))
+                             want-path wlen lk-want lklen probe-va ps magic h1 pid (at st 3) (at st 4) (at st 5)))))
+        ((and (fx< rn 0) (fx= (read-errno) 4))
+         (read-maps-loop fd rbuf lbuf llen ovf want-path wlen lk-want lklen probe-va ps magic h1 pid lk-cnt lk-min p-occ))
+        ((fx< rn 0) (vec -1 0 0 0))
+        ((and (fx= rn 0) (not ovf) (fx> llen 0))
+         (let* ((m (check-maps-line lbuf llen want-path wlen lk-want lklen probe-va ps magic h1 pid))
+                (gh (at m 0))
+                (lh (at m 1))
+                (po (if (fx= (at m 2) 1) 1 p-occ))
+                (nc (if (fx> lh 0) (fx+ lk-cnt 1) lk-cnt))
+                (nm (if (and (fx> lh 0) (or (fx= lk-min 0) (fx< lh lk-min))) lh lk-min)))
+           (vec gh nc nm po)))
+        (t (vec 0 lk-cnt lk-min p-occ)))))
+
+  ;; Opens /proc/thread-self/maps (ENOENT fallback to /proc/self/maps) and scans for gs/lock VMAs; fails closed on I/O error or fork.
+  (def- scan-maps-state ((tmp i64) (want-path str) (lk-want str) (probe-va i64)
+                         (ps i64) (magic i64) (h1 i64) (pid i64)) -> (vec i64) (!ffi)
+    (progn
+      (mem-write-cstr tmp 0 "/proc/thread-self/maps")
+      (let* ((fd0 (c-open tmp 524288 0))
+             (fd (if (and (fx< fd0 0) (fx= (read-errno) 2))
+                   (progn (mem-write-cstr tmp 0 "/proc/self/maps") (c-open tmp 524288 0))
+                   fd0)))
+        (if (fx< fd 0)
+          (vec -1 0 0 0)
+          (let ((st (read-maps-loop fd (fx+ tmp 1536) (fx+ tmp 512) 0 nil
+                                    want-path (len want-path) lk-want (len lk-want) probe-va ps magic h1 pid 0 0 0)))
+            (c-close fd)
+            st)))))
+
+  ;; Sleeps for us microseconds via POSIX nanosleep using tmp[0..15] as struct timespec.
+  (def- sleep-us! ((tmp i64) (us i64)) -> i64 (!ffi)
+    (progn
+      (mem-w64 tmp 0 0)
+      (mem-w64 tmp 8 (fx* us 1000))
+      (c-nanosleep tmp 0)))
+
+  ;; Dekker confirmation while holding slot-va mapped in current->mm; propagates ROCM-ERR-FORKED on foreign lock PID.
+  (def- confirm-mm-lock! ((tmp i64) (want-path str) (lk-want str) (slot-va i64) (ps i64)
+                          (magic i64) (h1 i64) (pid i64) (spins i64)) -> (vec i64) (!ffi)
+    (let* ((st (scan-maps-state tmp want-path lk-want 0 ps magic h1 pid))
+           (gh (at st 0))
+           (lc (at st 1))
+           (lm (at st 2)))
+      (cond
+        ((fx= gh (ROCM-ERR-FORKED)) (progn (c-munmap slot-va ps) (vec (ROCM-ERR-FORKED) 0)))
+        ((fx> gh 0) (progn (c-munmap slot-va ps) (vec gh 0)))
+        ((or (fx< gh 0) (fx<= lc 0)) (progn (c-munmap slot-va ps) (vec -1 0)))
+        ((and (fx= lc 1) (fx= lm slot-va)) (vec 0 slot-va))
+        ((fx< lm slot-va) (progn (c-munmap slot-va ps) (vec -2 0)))
+        ((fx>= spins 2000) (progn (c-munmap slot-va ps) (vec -1 0)))
+        (t (progn (sleep-us! tmp 50) (confirm-mm-lock! tmp want-path lk-want slot-va ps magic h1 pid (fx+ spins 1)))))))
+
+  ;; Deterministic 32-slot lock VA schedule across [8 TiB, 104 TiB) with 39-bit fallback [64 GiB, 128 GiB).
+  (def- lock-slot-va ((lk-u i64) (ps i64) (slot-k i64)) -> i64
+    (if (fx< slot-k 24)
+      (fx+ 8796093022208 (fx+ (fx* slot-k 4398046511104) (fx* (fxand lk-u 67108863) ps)))
+      (fx+ 68719476736 (fx+ (fx* (fx- slot-k 24) 8589934592) (fx* (fxand lk-u 524287) ps)))))
+
+  ;; Process-wide current->mm mutual exclusion lock via PROT_NONE MAP_SHARED|MAP_FIXED_NOREPLACE memfd + PID-in-name + Dekker check.
+  (def- acquire-mm-lock! ((tmp i64) (want-path str) (lk-name str) (lk-prefix str) (lk-u i64)
+                          (ps i64) (magic i64) (h1 i64) (pid i64) (slot-k i64) (retries i64)) -> (vec i64) (!ffi)
+    (let* ((st0 (scan-maps-state tmp want-path lk-prefix 0 ps magic h1 pid))
+           (gh0 (at st0 0)))
+      (cond
+        ((fx= gh0 (ROCM-ERR-FORKED)) (vec (ROCM-ERR-FORKED) 0))
+        ((fx> gh0 0) (vec gh0 0))
+        ((or (fx< gh0 0) (fx>= retries 5000) (fx>= slot-k 32)) (vec -1 0))
+        (t
+         (let ((slot-va (lock-slot-va lk-u ps slot-k)))
+           (mem-write-cstr tmp 0 lk-name)
+           (let ((lk-mfd (c-memfd-create tmp 1)))
+             (cond
+               ((fx< lk-mfd 0) (vec -1 0))
+               ((not (fx= (c-ftruncate lk-mfd ps) 0)) (progn (c-close lk-mfd) (vec -1 0)))
+               (t
+                (let* ((va (c-mmap slot-va ps 0 1048577 lk-mfd 0))
+                       (ok-va (and (fixnump va) (fx= va slot-va)))
+                       (wrong-va (and (fixnump va) (fx> va 0) (not (fx= va slot-va))))
+                       (err (if (or ok-va wrong-va) 0 (read-errno))))
+                  (c-close lk-mfd)
+                  (cond
+                    (ok-va
+                     (let ((cf (confirm-mm-lock! tmp want-path lk-prefix slot-va ps magic h1 pid 0)))
+                       (if (fx= (at cf 0) -2)
+                         (progn (sleep-us! tmp 100)
+                                (acquire-mm-lock! tmp want-path lk-name lk-prefix lk-u ps magic h1 pid 0 (fx+ retries 1)))
+                         cf)))
+                    (wrong-va (progn (c-munmap va ps) (vec -1 0)))
+                    ((fx= err 17)
+                     (let* ((st1 (scan-maps-state tmp want-path lk-prefix slot-va ps magic h1 pid))
+                            (gh1 (at st1 0))
+                            (lc1 (at st1 1))
+                            (occ1 (at st1 3)))
+                       (cond
+                         ((fx= gh1 (ROCM-ERR-FORKED)) (vec (ROCM-ERR-FORKED) 0))
+                         ((fx> gh1 0) (vec gh1 0))
+                         ((fx< gh1 0) (vec -1 0))
+                         ((or (fx> lc1 0) (fx= occ1 0))
+                          (progn (sleep-us! tmp 100)
+                                 (acquire-mm-lock! tmp want-path lk-name lk-prefix lk-u ps magic h1 pid 0 (fx+ retries 1))))
+                         (t (acquire-mm-lock! tmp want-path lk-name lk-prefix lk-u ps magic h1 pid (fx+ slot-k 1) (fx+ retries 1))))))
+                    ((and (fx< slot-k 24) (or (fx= err 12) (fx= err 22)))
+                     (acquire-mm-lock! tmp want-path lk-name lk-prefix lk-u ps magic h1 pid 24 (fx+ retries 1)))
+                    (t (vec -1 0))))))))))))
+
+  ;; Fault-safe O(1) warm-path probe at a single deterministic gs-va via process_vm_readv + guard-page EFAULT check.
+  (def- try-fast-state-ptr ((cur-pid i64) (buf i64) (gs-va i64) (ps i64) (magic i64) (h1 i64)) -> i64 (!ffi)
+    (progn
+      (mem-w64 buf 0 (fx+ buf 32))
+      (mem-w64 buf 8 40)
+      (mem-w64 buf 16 gs-va)
+      (mem-w64 buf 24 40)
+      (let* ((nr (c-process-vm-readv cur-pid buf 1 (fx+ buf 16) 1 0))
+             (ok (and (fx= nr 40)
+                      (fx= (mem-u64 buf 32) 0)
+                      (fx= (mem-u64 buf 40) magic)
+                      (fx= (mem-u64 buf 56) h1)
+                      (fx= (mem-u64 buf 64) 1))))
+        (if (not ok)
+          0
+          (let* ((r2 (c-access (fx+ gs-va (fx* ps 2)) 0))
+                 (e2 (if (fx< r2 0) (read-errno) 0)))
+            (if (and (fx= r2 -1) (fx= e2 14)) gs-va 0))))))
+
+  ;; Tail-recursively probes warm-path slots k = 0..7 using a lock-free anonymous private scratch page.
+  (def- try-fast-state-ptr-slots-go ((cur-pid i64) (buf i64) (gs-u i64) (ps i64)
+                                     (magic i64) (h1 i64) (slot-k i64)) -> i64 (!ffi)
+    (if (fx>= slot-k 8)
+      0
+      (let ((hit (try-fast-state-ptr cur-pid buf (gs-slot-va gs-u ps slot-k) ps magic h1)))
+        (if (fx> hit 0)
+          hit
+          (try-fast-state-ptr-slots-go cur-pid buf gs-u ps magic h1 (fx+ slot-k 1))))))
+
+  ;; Probes deterministic warm-path slots k = 0..7 via lock-free MAP_PRIVATE|MAP_ANONYMOUS scratch page.
+  (def- try-fast-state-ptr-slots ((cur-pid i64) (gs-u i64) (ps i64) (magic i64) (h1 i64)) -> i64 (!ffi)
+    (let ((buf (c-mmap 0 ps 3 34 -1 0)))
+      (if (not (and (fixnump buf) (fx> buf 0)))
+        0
+        (let ((hit (try-fast-state-ptr-slots-go cur-pid buf gs-u ps magic h1 0)))
+          (c-munmap buf ps)
+          hit))))
+
+  ;; Tries MAP_SHARED|MAP_FIXED_NOREPLACE across deterministic slots k = 0..7 before falling back to kernel-chosen VA.
+  (def- mmap-gs-slots ((mfd i64) (gs-u i64) (ps i64) (sz3 i64) (slot-k i64)) -> i64 (!ffi)
+    (if (fx>= slot-k 8)
+      (let ((va1 (c-mmap 0 sz3 3 1 mfd 0)))
+        (if (and (fixnump va1) (fx> va1 0)) va1 0))
+      (let* ((gs-va (gs-slot-va gs-u ps slot-k))
+             (va0 (c-mmap gs-va sz3 3 1048577 mfd 0))
+             (ok0 (and (fixnump va0) (fx= va0 gs-va)))
+             (bad0 (and (fixnump va0) (fx> va0 0) (not (fx= va0 gs-va)))))
+        (cond
+          (ok0 va0)
+          (bad0 (progn (c-munmap va0 sz3) 0))
+          ((fx= (read-errno) 17) (mmap-gs-slots mfd gs-u ps sz3 (fx+ slot-k 1)))
+          (t (let ((va1 (c-mmap 0 sz3 3 1 mfd 0)))
+               (if (and (fixnump va1) (fx> va1 0)) va1 0)))))))
+
+  ;; Maps 3*ps memfd across deterministic slots 0..7 (fallback to kernel VA), initializes mutex+header, and publishes via mprotect(PROT_NONE).
+  (def- create-and-publish-gs! ((tmp i64) (mname str) (gs-u i64) (ps i64)
+                                (magic i64) (pid i64) (h1 i64)) -> i64 (!ffi)
+    (progn
+      (mem-write-cstr tmp 0 mname)
+      (let ((mfd (c-memfd-create tmp 1))
+            (sz3 (fx* ps 3)))
+        (cond
+          ((fx< mfd 0) 0)
+          ((not (fx= (c-ftruncate mfd sz3) 0)) (progn (c-close mfd) 0))
+          (t
+           (let ((gs (mmap-gs-slots mfd gs-u ps sz3 0)))
+             (c-close mfd)
+             (cond
+               ((fx<= gs 0) 0)
+               ((not (fx= (mu-init! (fx+ gs 64)) 0)) (progn (c-munmap gs sz3) 0))
+               (t
+                (progn
+                  (mem-w64 gs 0 0)
+                  (mem-w64 gs 8 magic)
+                  (mem-w64 gs 16 pid)
+                  (mem-w64 gs 24 h1)
+                  (mem-w64 gs 40 0)
+                  (mem-w64 gs 48 0)
+                  (mem-w64 gs 56 0)
+                  (mem-w64 gs 32 1)
+                  (if (fx= (c-mprotect (fx+ gs (fx* ps 2)) ps 0) 0)
+                    gs
+                    (progn (mu-destroy! (fx+ gs 64)) (c-munmap gs sz3) 0)))))))))))
+
+  ;; Cold path for rocm-state-ptr: computes SHA-256 VMA names once per process, serializes via mm-lock, and detects cold-init fork.
+  (def- rocm-state-ptr-cold ((pid i64) (rp i64) (ps i64) (magic i64) (h1 i64) (gs-u i64)) -> i64 (!ffi)
+    (let ((tmp (mem-alloc-zero 6144)))
+      (if (fx= tmp 0)
+        0
+        (let* ((dig (sha256 (cat "alien_rocm_v2_mfd:" (read-hex16 rp 0 ""))))
+               (h0-hex (str-hex dig 0 12 ""))
+               (lk-u (str-u60 dig 20 26 0))
+               (mname (cat "alien_rocm_gs_" h0-hex))
+               (want-path (cat "/memfd:" mname " (deleted)"))
+               (lk-name (cat "alien_rocm_lk_" h0-hex "_" (str pid)))
+               (lk-prefix (cat "/memfd:alien_rocm_lk_" h0-hex "_"))
+               (fast1 (at (scan-maps-state tmp want-path lk-prefix 0 ps magic h1 pid) 0)))
+          (cond
+            ((fx= fast1 (ROCM-ERR-FORKED)) (progn (mem-free tmp) (ROCM-ERR-FORKED)))
+            ((fx> fast1 0) (progn (mem-free tmp) fast1))
+            ((fx< fast1 0) (progn (mem-free tmp) 0))
+            (t
+             (let* ((acq (acquire-mm-lock! tmp want-path lk-name lk-prefix lk-u ps magic h1 pid 0 0))
+                    (st (at acq 0))
+                    (held-va (at acq 1)))
+               (cond
+                 ((fx= st (ROCM-ERR-FORKED)) (progn (mem-free tmp) (ROCM-ERR-FORKED)))
+                 ((fx> st 0) (progn (mem-free tmp) st))
+                 ((not (fx= st 0)) (progn (mem-free tmp) 0))
+                 (t
+                  (let* ((rechk (at (scan-maps-state tmp want-path lk-prefix 0 ps magic h1 pid) 0))
+                         (res (cond
+                                ((fx= rechk (ROCM-ERR-FORKED)) (ROCM-ERR-FORKED))
+                                ((fx> rechk 0) rechk)
+                                ((fx< rechk 0) 0)
+                                (t (create-and-publish-gs! tmp mname gs-u ps magic pid h1)))))
+                    (c-munmap held-va ps)
+                    (mem-free tmp)
+                    res))))))))))
+
+  ;; Returns >0 valid gs pointer, -11 (ROCM-ERR-FORKED) on cold-init fork, or 0 on init failure (zero-alloc O(1) warm path).
+  (def rocm-state-ptr () -> i64 (!ffi)
+    (let* ((pid (c-getpid))
+           (rp (c-getauxval 25))
+           (ps0 (c-getauxval 6))
+           (ps (if (and (fx>= ps0 4096) (fx<= ps0 1048576)) ps0 4096)))
+      (if (or (fx<= pid 0) (fx= rp 0))
+        0
+        (let* ((w0 (mem-u64 rp 0))
+               (w1 (mem-u64 rp 8))
+               (h1 (derive-aux-u60 w0 w1 712545724962285505))
+               (gs-u (derive-aux-u60 w0 w1 346858237876965867))
+               (magic (ROCM-STATE-MAGIC))
+               (fast0 (try-fast-state-ptr-slots pid gs-u ps magic h1)))
+          (if (fx> fast0 0)
+            fast0
+            (rocm-state-ptr-cold pid rp ps magic h1 gs-u))))))
+
+  ;; Locks the global ROCm singleton mutex.
+  (def rocm-lock! ((gs i64)) -> i64 (!ffi)
+    (mu-lock! (fx+ gs 64)))
+
+  ;; Unlocks the global ROCm singleton mutex.
+  (def rocm-unlock! ((gs i64)) -> i64 (!ffi)
+    (mu-unlock! (fx+ gs 64)))
+
+  ;; Returns true if the current process forked after singleton initialization or during cold init.
+  (def rocm-forked-p ((gs i64)) -> bool (!ffi)
+    (or (fx<= gs 0) (not (fx= (mem-u64 gs 16) (c-getpid)))))
+
+  ;; Returns true if the sticky process taint latch is set (mutex-serialized).
+  (def rocm-tainted-p ((gs i64)) -> bool (!ffi)
+    (if (fx<= gs 0)
+      t
+      (progn
+        (rocm-lock! gs)
+        (let ((v (not (fx= (mem-u64 gs 40) 0))))
+          (rocm-unlock! gs)
+          v))))
+
+  ;; Sets the sticky process taint latch on fatal HIP driver faults (mutex-serialized).
+  (def rocm-set-tainted! ((gs i64)) -> i64 (!ffi)
+    (if (fx<= gs 0)
+      0
+      (progn
+        (rocm-lock! gs)
+        (mem-w64 gs 40 1)
+        (rocm-unlock! gs)
+        0)))
+
+  ;; Returns true iff HIP error code rc is a sticky fatal device/context fault (including hipErrorAssert = 710).
+  (def- hip-is-sticky-fatal ((rc i64)) -> bool
+    (or (fx= rc 700) (fx= rc 709) (fx= rc 710)
+        (fx= rc 716) (fx= rc 717) (fx= rc 718) (fx= rc 719)))
+
+  ;; Translates a HIP status code under rocm-lock!, latching taint on sticky fatal faults.
+  (def- check-hip-rc-locked! ((gs i64) (rc i64)) -> i64 (!ffi)
+    (cond
+      ((fx= rc 0) (ROCM-OK))
+      ((hip-is-sticky-fatal rc) (progn (mem-w64 gs 40 1) (ROCM-ERR-TAINTED)))
+      (t (ROCM-ERR-HIP))))
+
+  ;; Translates a HIP status code outside rocm-lock!, latching taint under rocm-lock! on sticky fatal faults.
+  (def- rocm-hip-post-check! ((gs i64) (rc i64)) -> i64 (!ffi)
+    (if (fx= rc 0)
+      (ROCM-OK)
+      (progn
+        (rocm-lock! gs)
+        (let ((res (check-hip-rc-locked! gs rc)))
+          (rocm-unlock! gs)
+          res))))
+
+  ;; Checks fork and taint invariants on an already-resolved gs; returns ROCM-OK or error.
+  (def- rocm-check-entry-gs ((gs i64)) -> i64 (!ffi)
+    (cond
+      ((fx= gs (ROCM-ERR-FORKED)) (ROCM-ERR-FORKED))
+      ((fx<= gs 0) (ROCM-ERR-INIT))
+      ((rocm-forked-p gs) (ROCM-ERR-FORKED))
+      ((rocm-tainted-p gs) (ROCM-ERR-TAINTED))
+      (t (ROCM-OK))))
+
+  ;; Checks fork and taint invariants on every public API entry; returns ROCM-OK or error.
+  (def rocm-check-entry () -> i64 (!ffi)
+    (rocm-check-entry-gs (rocm-state-ptr)))
+
+  ;; Returns 1 if stream is actively capturing, 0 if not capturing, or negative error code (zero-alloc).
+  (def rocm-thread-is-capturing ((stream i64)) -> i64 (!ffi)
+    (let ((gs (rocm-state-ptr)))
+      (cond
+        ((fx= gs (ROCM-ERR-FORKED)) (ROCM-ERR-FORKED))
+        ((fx<= gs 0) (ROCM-ERR-INIT))
+        ((rocm-forked-p gs) (ROCM-ERR-FORKED))
+        (t
+         (progn
+           (rocm-lock! gs)
+           (if (not (fx= (mem-u64 gs 40) 0))
+             (progn (rocm-unlock! gs) (ROCM-ERR-TAINTED))
+             (let* ((rc (c-hip-stream-is-cap stream (fx+ gs 4096)))
+                    (st (mem-i32 gs 4096))
+                    (hrc (if (fx= rc 0) 0 (check-hip-rc-locked! gs rc))))
+               (rocm-unlock! gs)
+               (cond
+                 ((not (fx= rc 0)) hrc)
+                 ((fx= st (HIP-CAPTURE-NONE)) 0)
+                 ((fx= st (HIP-CAPTURE-ACTIVE)) 1)
+                 (t (ROCM-ERR-CAPTURING))))))))))
+
+  ;; ---- Per-Device State, Version/Arch Admission & Zero-Spill Module Loader ----
+  ;; Returns byte offset of device d's 480-byte slot in page 0 of gs (+256..4095).
+  (def- dev-slot-off ((d i64)) -> i64
+    (fx+ 256 (fx* d 480)))
+
+  ;; Strips optional ':sramecc+:xnack-' suffix from gcnArchName.
+  (def- strip-arch-suffix-go ((s str) (i i64) (n i64)) -> str
+    (cond
+      ((fx>= i n) s)
+      ((fx= (byte s i) 58) (sub s 0 i))
+      (t (strip-arch-suffix-go s (fx+ i 1) n))))
+
+  ;; Verifies ROCm 7.0 hipRuntimeGetVersion and hiprtcVersion once under rocm-lock!, latching fatal HIP faults.
+  (def- check-rocm-versions-locked! ((gs i64)) -> i64 (!ffi)
+    (if (not (fx= (mem-u64 gs 48) 0))
+      (ROCM-OK)
+      (let ((rc0 (c-hip-runtime-get-ver (fx+ gs 4096))))
+        (cond
+          ((not (fx= rc0 0))
+           (let ((hrc (check-hip-rc-locked! gs rc0)))
+             (if (fx= hrc (ROCM-ERR-TAINTED)) (ROCM-ERR-TAINTED) (ROCM-ERR-UNSUPPORTED))))
+          ((not (rabi/rocm-hip-ver-ok? (mem-i32 gs 4096)))
+           (ROCM-ERR-UNSUPPORTED))
+          (t
+           (let ((rc1 (c-hiprtc-version (fx+ gs 4096) (fx+ gs 4104))))
+             (if (or (not (fx= rc1 0))
+                     (not (rabi/rocm-hiprtc-ver-ok? (mem-i32 gs 4096) (mem-i32 gs 4104))))
+               (ROCM-ERR-UNSUPPORTED)
+               (progn (mem-w64 gs 48 1) (ROCM-OK)))))))))
+
+  ;; Saves active HIP device and binds target dev under rocm-lock!; returns (pair rc saved-dev).
+  (def- rocm-dev-bind-locked ((gs i64) (dev i64)) -> (pair i64 i64) (!ffi)
+    (let ((grc (c-hip-get-dev (fx+ gs 4104)))
+          (prev (mem-i32 gs 4104)))
+      (cond
+        ((not (fx= grc 0)) (cons (check-hip-rc-locked! gs grc) -1))
+        ((fx= prev dev) (cons (ROCM-OK) prev))
+        (t
+         (let ((src (c-hip-set-dev dev)))
+           (if (fx= src 0)
+             (cons (ROCM-OK) prev)
+             (cons (check-hip-rc-locked! gs src) prev)))))))
+
+  ;; Restores saved HIP device under rocm-lock!; latches tainted = 1 on failure.
+  (def- rocm-dev-restore-locked ((gs i64) (saved-dev i64) (bound-dev i64)) -> i64 (!ffi)
+    (cond
+      ((or (fx< saved-dev 0) (fx= saved-dev bound-dev)) (ROCM-OK))
+      ((fx= (c-hip-set-dev saved-dev) 0) (ROCM-OK))
+      (t (progn (mem-w64 gs 40 1) (ROCM-ERR-TAINTED)))))
+
+  ;; Initializes HIP runtime and enforces ROCm 7.0 version + gfx942/gfx950 Wave64 admission under rocm-lock!.
+  (def- rocm-init-device-locked! ((gs i64) (dev i64)) -> i64 (!ffi)
+    (cond
+      ((not (fx= (mem-u64 gs 40) 0)) (ROCM-ERR-TAINTED))
+      ((or (fx< dev 0) (fx>= dev (ROCM-MAX-DEVICES))) (ROCM-ERR-INVALID))
+      ((not (fx= (mem-u64 gs (dev-slot-off dev)) 0)) (ROCM-OK))
+      (t
+       (let ((vrc (check-rocm-versions-locked! gs)))
+         (if (not (fx= vrc (ROCM-OK)))
+           vrc
+           (let ((irc (if (fx= (mem-u64 gs 56) 0) (c-hip-init 0) 0)))
+             (if (not (fx= irc 0))
+               (if (hip-is-sticky-fatal irc) (check-hip-rc-locked! gs irc) (ROCM-ERR-INIT))
+               (progn
+                 (mem-w64 gs 56 1)
+                 (let ((drc (c-hip-dev-count (fx+ gs 4096))))
+                   (cond
+                     ((not (fx= drc 0)) (check-hip-rc-locked! gs drc))
+                     ((fx>= dev (mem-i32 gs 4096)) (ROCM-ERR-INVALID))
+                     (t
+                      (progn
+                        (mem-w32 gs (fx+ 5152 308) 0)
+                        (mem-w8 gs (fx+ 5152 1160) 0)
+                        (let ((prc (c-hip-dev-props (fx+ gs 5152) dev)))
+                          (if (not (fx= prc 0))
+                            (check-hip-rc-locked! gs prc)
+                            (let* ((ws (mem-i32 gs (fx+ 5152 308)))
+                                   (raw-arch (mem-read-cstr gs (fx+ 5152 1160) 255))
+                                   (arch (strip-arch-suffix-go raw-arch 0 (len raw-arch)))
+                                   (doff (dev-slot-off dev)))
+                              (if (or (not (rabi/rocm-arch-admitted? raw-arch ws))
+                                      (fx= (len arch) 0)
+                                      (fx>= (len arch) 64))
+                                (ROCM-ERR-UNSUPPORTED)
+                                (progn
+                                  (mem-w64 gs (fx+ doff 8) ws)
+                                  (mem-write-cstr gs (fx+ doff 16) arch)
+                                  (mem-w64 gs doff 1)
+                                  (ROCM-OK))))))))))))))))))
+
+  ;; Initializes ROCm device dev with fork/taint/version/arch/Wave64 enforcement.
+  (def rocm-init-device! ((dev i64)) -> i64 (!ffi)
+    (let ((gs (rocm-state-ptr)))
+      (cond
+        ((fx= gs (ROCM-ERR-FORKED)) (ROCM-ERR-FORKED))
+        ((fx<= gs 0) (ROCM-ERR-INIT))
+        ((rocm-forked-p gs) (ROCM-ERR-FORKED))
+        (t
+         (progn
+           (rocm-lock! gs)
+           (let ((rc (rocm-init-device-locked! gs dev)))
+             (rocm-unlock! gs)
+             rc))))))
+
+  ;; Returns the cached base gcnArch string for device dev (mutex-serialized).
+  (def rocm-dev-arch ((dev i64)) -> str (!ffi)
+    (let ((gs (rocm-state-ptr)))
+      (if (or (fx<= gs 0) (rocm-forked-p gs) (fx< dev 0) (fx>= dev (ROCM-MAX-DEVICES)))
+        ""
+        (progn
+          (rocm-lock! gs)
+          (let ((s (mem-read-cstr gs (fx+ (dev-slot-off dev) 16) 63)))
+            (rocm-unlock! gs)
+            s)))))
+
+  ;; Returns the cached warpSize for device dev (mutex-serialized).
+  (def rocm-dev-warp-size ((dev i64)) -> i64 (!ffi)
+    (let ((gs (rocm-state-ptr)))
+      (if (or (fx<= gs 0) (rocm-forked-p gs) (fx< dev 0) (fx>= dev (ROCM-MAX-DEVICES)))
+        0
+        (progn
+          (rocm-lock! gs)
+          (let ((ws (mem-u64 gs (fx+ (dev-slot-off dev) 8))))
+            (rocm-unlock! gs)
+            ws)))))
+
+  ;; Returns HIP source string for module-id (0=tier1, 1=fsm, 2=embed, 3=serve).
+  (def- mod-source ((mod-id i64)) -> str
+    (cond
+      ((fx= mod-id (ROCM-MOD-TIER1)) (rk/rocm-tier1-hip-src))
+      ((fx= mod-id (ROCM-MOD-FSM)) (rk/rocm-fsm-hip-src))
+      ((fx= mod-id (ROCM-MOD-EMBED)) (rk/rocm-embed-hip-src))
+      ((fx= mod-id (ROCM-MOD-SERVE)) (rk/rocm-serve-hip-src))
+      (t "")))
+
+  ;; Returns kernel symbol name list for module-id.
+  (def- mod-kernel-names ((mod-id i64)) -> (list str)
+    (cond
+      ((fx= mod-id (ROCM-MOD-TIER1)) (rk/rocm-tier1-kernel-names))
+      ((fx= mod-id (ROCM-MOD-FSM)) (rk/rocm-fsm-kernel-names))
+      ((fx= mod-id (ROCM-MOD-EMBED)) (rk/rocm-embed-kernel-names))
+      ((fx= mod-id (ROCM-MOD-SERVE)) (rk/rocm-serve-kernel-names))
+      (t nil)))
+
+  ;; Returns base function slot index inside per-device fn[0..19] for module-id.
+  (def- mod-fn-base ((mod-id i64)) -> i64
+    (cond
+      ((fx= mod-id (ROCM-MOD-TIER1)) 0)
+      ((fx= mod-id (ROCM-MOD-FSM)) 8)
+      ((fx= mod-id (ROCM-MOD-EMBED)) 12)
+      ((fx= mod-id (ROCM-MOD-SERVE)) 16)
+      (t 0)))
+
+  ;; Bounds-checked flag packer into pre-mapped fstr (max-bytes) and farr (max-ptrs); returns count or -1 on overflow.
+  (def- pack-flags-go ((xs (list str)) (arr i64) (strbuf i64) (idx i64) (off i64)
+                       (max-ptrs i64) (max-bytes i64)) -> i64 (!ffi)
+    (if (null xs)
+      idx
+      (let* ((s (car xs))
+             (slen (len s))
+             (next-off (fx+ off (fx+ slen 1))))
+        (if (or (fx>= idx max-ptrs) (fx> next-off max-bytes))
+          -1
+          (progn
+            (mem-write-cstr strbuf off s)
+            (mem-w64 arr (fx* idx 8) (fx+ strbuf off))
+            (pack-flags-go (cdr xs) arr strbuf (fx+ idx 1) next-off max-ptrs max-bytes))))))
+
+  ;; Compiles HIP source to HSACO bytes via hipRTC using gs pre-mapped flag/scratch buffers under rocm-lock!.
+  (def- hiprtc-compile-to-hsaco-locked ((gs i64) (src str) (name str) (arch str)) -> (vec i64) (!ffi)
+    (let* ((flags (rk/rocm-hiprtc-flags arch))
+           (fstr (fx+ gs 6688))
+           (farr (fx+ gs 7200))
+           (nopts (pack-flags-go flags farr fstr 0 0 16 512)))
+      (if (fx< nopts 0)
+        (vec (ROCM-ERR-INVALID) 0 0)
+        (let ((sbuf (mem-alloc-zero (fx+ (len src) 1)))
+              (nbuf (mem-alloc-zero (fx+ (len name) 1))))
+          (if (or (fx= sbuf 0) (fx= nbuf 0))
+            (progn (mem-free sbuf) (mem-free nbuf) (vec (ROCM-ERR-OOM) 0 0))
+            (progn
+              (mem-write-cstr sbuf 0 src)
+              (mem-write-cstr nbuf 0 name)
+              (let ((pbuf (fx+ gs 4112))
+                    (crc (c-hiprtc-create (fx+ gs 4112) sbuf nbuf 0 0 0)))
+                (mem-free sbuf)
+                (mem-free nbuf)
+                (if (not (fx= crc 0))
+                  (vec (ROCM-ERR-HIP) 0 0)
+                  (let* ((prog (mem-u64 pbuf 0))
+                         (comp-rc (c-hiprtc-compile prog nopts farr)))
+                    (if (not (fx= comp-rc 0))
+                      (progn (c-hiprtc-destroy pbuf) (vec (ROCM-ERR-HIP) 0 0))
+                      (let* ((szrc (c-hiprtc-code-sz prog (fx+ gs 4096)))
+                             (csz (if (fx= szrc 0) (mem-u64 gs 4096) 0)))
+                        (if (or (not (fx= szrc 0)) (fx<= csz 0))
+                          (progn (c-hiprtc-destroy pbuf) (vec (ROCM-ERR-HIP) 0 0))
+                          (let* ((code (mem-alloc-zero csz))
+                                 (grc (if (fx= code 0) -1 (c-hiprtc-code prog code))))
+                            (c-hiprtc-destroy pbuf)
+                            (cond
+                              ((fx= code 0) (vec (ROCM-ERR-OOM) 0 0))
+                              ((not (fx= grc 0)) (progn (mem-free code) (vec (ROCM-ERR-HIP) 0 0)))
+                              (t (vec (ROCM-OK) code csz))))))))))))))))
+
+  ;; Counts elements in a list of kernel symbol names.
+  (def- str-list-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (str-list-len (cdr xs) (fx+ acc 1))))
+
+  ;; Zeroes fn[base..base+cnt) in device slot doff under rocm-lock! so no stale hipFunction_t survives a failed load.
+  (def- clear-mod-fns-locked! ((gs i64) (doff i64) (base i64) (cnt i64) (i i64)) -> i64 (!ffi)
+    (if (fx>= i cnt)
+      0
+      (progn
+        (mem-w64 gs (fx+ doff (fx+ 144 (fx* (fx+ base i) 8))) 0)
+        (clear-mod-fns-locked! gs doff base cnt (fx+ i 1)))))
+
+  ;; Resolves every kernel in names, enforces localSizeBytes == 0, and stores handles into fn-out under rocm-lock!.
+  (def- verify-kernels-locked-go ((gs i64) (mod i64) (names (list str)) (fn-out i64) (idx i64)) -> i64 (!ffi)
+    (if (null names)
+      (ROCM-OK)
+      (let* ((nm (car names))
+             (nbuf (mem-alloc-zero (fx+ (len nm) 1))))
+        (if (fx= nbuf 0)
+          (ROCM-ERR-OOM)
+          (progn
+            (mem-write-cstr nbuf 0 nm)
+            (let ((rc (c-hip-mod-fn (fx+ gs 4112) mod nbuf))
+                  (fn (mem-u64 gs 4112)))
+              (mem-free nbuf)
+              (cond
+                ((not (fx= rc 0)) (check-hip-rc-locked! gs rc))
+                ((fx= fn 0) (ROCM-ERR-HIP))
+                (t
+                 (let ((arc (c-hip-fn-attr (fx+ gs 4104) (HIP-FUNC-ATTR-LOCAL-SIZE-BYTES) fn))
+                       (loc-bytes (mem-i32 gs 4104)))
+                   (cond
+                     ((not (fx= arc 0)) (check-hip-rc-locked! gs arc))
+                     ((not (fx= loc-bytes 0)) (ROCM-ERR-SPILL))
+                     (t (progn
+                          (mem-w64 fn-out (fx* idx 8) fn)
+                          (verify-kernels-locked-go gs mod (cdr names) fn-out (fx+ idx 1))))))))))))))
+
+  ;; Loads HSACO image on active device, verifies localSizeBytes == 0 on every kernel, and clears partial fn[] on error.
+  (def- rocm-load-and-verify-zero-spill-locked ((gs i64) (doff i64) (base i64) (cnt i64)
+                                                (hsaco i64) (names (list str))) -> (pair i64 i64) (!ffi)
+    (let ((lrc (c-hip-mod-load (fx+ gs 4112) hsaco))
+          (mod (mem-u64 gs 4112)))
+      (cond
+        ((not (fx= lrc 0)) (cons (check-hip-rc-locked! gs lrc) 0))
+        ((fx= mod 0) (cons (ROCM-ERR-HIP) 0))
+        (t
+         (let* ((fn-out (fx+ gs (fx+ doff (fx+ 144 (fx* base 8)))))
+                (vrc (verify-kernels-locked-go gs mod names fn-out 0)))
+           (if (fx= vrc (ROCM-OK))
+             (cons (ROCM-OK) mod)
+             (progn
+               (clear-mod-fns-locked! gs doff base cnt 0)
+               (let* ((urc (c-hip-module-unload mod))
+                      (hrc (check-hip-rc-locked! gs urc)))
+                 (cons (if (fx= hrc (ROCM-ERR-TAINTED)) (ROCM-ERR-TAINTED) vrc) 0)))))))))
+
+  ;; Ensures module-id is compiled, zero-spill verified, and cached for dev while holding rocm-lock!.
+  (def- rocm-ensure-module-loaded-locked! ((gs i64) (dev i64) (mod-id i64)) -> i64 (!ffi)
+    (let ((doff (dev-slot-off dev)))
+      (cond
+        ((or (fx< mod-id 0) (fx>= mod-id (ROCM-MAX-MODS))) (ROCM-ERR-INVALID))
+        ((not (fx= (mem-u64 gs (fx+ doff (fx+ 112 (fx* mod-id 8)))) 0)) (ROCM-OK))
+        (t
+         (let* ((arch (mem-read-cstr gs (fx+ doff 16) 63))
+                (comp (hiprtc-compile-to-hsaco-locked gs (mod-source mod-id) "alien_rocm.hip" arch))
+                (crc (at comp 0))
+                (hsaco (at comp 1)))
+           (if (not (fx= crc (ROCM-OK)))
+             crc
+             (let* ((bg (rocm-dev-bind-locked gs dev))
+                    (brc (car bg))
+                    (prev (cdr bg)))
+               (if (not (fx= brc (ROCM-OK)))
+                 (progn (mem-free hsaco) brc)
+                 (let* ((names (mod-kernel-names mod-id))
+                        (base (mod-fn-base mod-id))
+                        (cnt (str-list-len names 0))
+                        (lr (rocm-load-and-verify-zero-spill-locked gs doff base cnt hsaco names))
+                        (lrc (car lr))
+                        (mod (cdr lr))
+                        (rrc (rocm-dev-restore-locked gs prev dev)))
+                   (mem-free hsaco)
+                   (cond
+                     ((and (fx= lrc (ROCM-OK)) (fx= rrc (ROCM-OK)))
+                      (progn
+                        (mem-w64 gs (fx+ doff (fx+ 80 (fx* mod-id 8))) mod)
+                        (mem-w64 gs (fx+ doff (fx+ 112 (fx* mod-id 8))) 1)
+                        (ROCM-OK)))
+                     ((fx= lrc (ROCM-OK))
+                      (progn
+                        (clear-mod-fns-locked! gs doff base cnt 0)
+                        (let* ((urc (c-hip-module-unload mod))
+                               (hrc (check-hip-rc-locked! gs urc)))
+                          (if (fx= hrc (ROCM-ERR-TAINTED)) (ROCM-ERR-TAINTED) rrc))))
+                     (t lrc)))))))))))
+
+  ;; Ensures module-id is compiled, zero-spill verified, and cached for dev; fails closed during capture.
+  (def rocm-ensure-module-loaded! ((dev i64) (mod-id i64) (stream i64)) -> i64 (!ffi)
+    (let ((gs (rocm-state-ptr)))
+      (cond
+        ((fx= gs (ROCM-ERR-FORKED)) (ROCM-ERR-FORKED))
+        ((fx<= gs 0) (ROCM-ERR-INIT))
+        ((rocm-forked-p gs) (ROCM-ERR-FORKED))
+        ((or (fx< dev 0) (fx>= dev (ROCM-MAX-DEVICES)) (fx< mod-id 0) (fx>= mod-id (ROCM-MAX-MODS)))
+         (ROCM-ERR-INVALID))
+        (t
+         (progn
+           (rocm-lock! gs)
+           (if (not (fx= (mem-u64 gs 40) 0))
+             (progn (rocm-unlock! gs) (ROCM-ERR-TAINTED))
+             (let* ((cap-rc (c-hip-stream-is-cap stream (fx+ gs 4104)))
+                    (cap-st (mem-i32 gs 4104))
+                    (doff (dev-slot-off dev))
+                    (dev-ok (not (fx= (mem-u64 gs doff) 0)))
+                    (mod-ok (and dev-ok (not (fx= (mem-u64 gs (fx+ doff (fx+ 112 (fx* mod-id 8)))) 0)))))
+               (cond
+                 ((not (fx= cap-rc 0))
+                  (let ((hrc (check-hip-rc-locked! gs cap-rc))) (rocm-unlock! gs) hrc))
+                 ((fx= cap-st (HIP-CAPTURE-INVALIDATED)) (progn (rocm-unlock! gs) (ROCM-ERR-CAPTURING)))
+                 (mod-ok (progn (rocm-unlock! gs) (ROCM-OK)))
+                 ((not (fx= cap-st (HIP-CAPTURE-NONE))) (progn (rocm-unlock! gs) (ROCM-ERR-CAPTURE-UNPREPARED)))
+                 (t
+                  (let ((irc (rocm-init-device-locked! gs dev)))
+                    (if (not (fx= irc (ROCM-OK)))
+                      (progn (rocm-unlock! gs) irc)
+                      (let ((mrc (rocm-ensure-module-loaded-locked! gs dev mod-id)))
+                        (rocm-unlock! gs)
+                        mrc))))))))))))
+
+  ;; Returns cached hipFunction_t handle for (dev, slot) under rocm-lock!, or ROCM-ERR-FORKED if forked.
+  (def rocm-cached-fn ((dev i64) (slot i64)) -> i64 (!ffi)
+    (let ((gs (rocm-state-ptr)))
+      (cond
+        ((fx= gs (ROCM-ERR-FORKED)) (ROCM-ERR-FORKED))
+        ((fx<= gs 0) 0)
+        ((rocm-forked-p gs) (ROCM-ERR-FORKED))
+        ((or (fx< dev 0) (fx>= dev (ROCM-MAX-DEVICES)) (fx< slot 0) (fx>= slot 20)) 0)
+        (t
+         (progn
+           (rocm-lock! gs)
+           (let ((fn (mem-u64 gs (fx+ (dev-slot-off dev) (fx+ 144 (fx* slot 8))))))
+             (rocm-unlock! gs)
+             fn))))))
+
+  ;; ---- Zero-Alloc Unified Kernel Launch API (begin / kp / commit / abort) ----
+  ;; Begins a zero-alloc kernel launch: resolves gs O(1), checks fork/taint/capture, ensures device+module ready,
+  ;; stores active launch device in dedicated gs + 4120, and returns gs (> 0) with rocm-lock! HELD.
+  (def rocm-launch-begin! ((mod-id i64) (fn-idx i64) (stream i64)) -> i64 (!ffi)
+    (cond
+      ((or (fx< mod-id 0) (fx>= mod-id (ROCM-MAX-MODS)) (fx< fn-idx 0) (fx>= fn-idx 20))
+       (ROCM-ERR-INVALID))
+      (t
+       (let ((gs (rocm-state-ptr)))
+         (cond
+           ((fx= gs (ROCM-ERR-FORKED)) (ROCM-ERR-FORKED))
+           ((fx<= gs 0) (ROCM-ERR-INIT))
+           ((rocm-forked-p gs) (ROCM-ERR-FORKED))
+           (t
+            (progn
+              (rocm-lock! gs)
+              (if (not (fx= (mem-u64 gs 40) 0))
+                (progn (rocm-unlock! gs) (ROCM-ERR-TAINTED))
+                (let ((drc (c-hip-get-dev (fx+ gs 4096)))
+                      (dev (mem-i32 gs 4096)))
+                  (cond
+                    ((not (fx= drc 0))
+                     (let ((hrc (check-hip-rc-locked! gs drc))) (rocm-unlock! gs) hrc))
+                    ((or (fx< dev 0) (fx>= dev (ROCM-MAX-DEVICES)))
+                     (progn (rocm-unlock! gs) (ROCM-ERR-INVALID)))
+                    (t
+                     (let* ((crc (c-hip-stream-is-cap stream (fx+ gs 4104)))
+                            (cst (mem-i32 gs 4104)))
+                       (cond
+                         ((not (fx= crc 0))
+                          (let ((hrc (check-hip-rc-locked! gs crc))) (rocm-unlock! gs) hrc))
+                         ((fx= cst (HIP-CAPTURE-INVALIDATED)) (progn (rocm-unlock! gs) (ROCM-ERR-CAPTURING)))
+                         (t
+                          (let* ((capturing (not (fx= cst (HIP-CAPTURE-NONE))))
+                                 (doff (dev-slot-off dev))
+                                 (dev-inited (not (fx= (mem-u64 gs doff) 0))))
+                            (if (and (not dev-inited) capturing)
+                              (progn (rocm-unlock! gs) (ROCM-ERR-CAPTURE-UNPREPARED))
+                              (let ((irc (if dev-inited (ROCM-OK) (rocm-init-device-locked! gs dev))))
+                                (if (not (fx= irc (ROCM-OK)))
+                                  (progn (rocm-unlock! gs) irc)
+                                  (let ((mod-ok (not (fx= (mem-u64 gs (fx+ doff (fx+ 112 (fx* mod-id 8)))) 0))))
+                                    (if (and (not mod-ok) capturing)
+                                      (progn (rocm-unlock! gs) (ROCM-ERR-CAPTURE-UNPREPARED))
+                                      (let ((mrc (if mod-ok (ROCM-OK) (rocm-ensure-module-loaded-locked! gs dev mod-id))))
+                                        (cond
+                                          ((not (fx= mrc (ROCM-OK)))
+                                           (progn (rocm-unlock! gs) mrc))
+                                          ((fx= (mem-u64 gs (fx+ doff (fx+ 144 (fx* fn-idx 8)))) 0)
+                                           (progn (rocm-unlock! gs) (ROCM-ERR-HIP)))
+                                          (t (progn (mem-w32 gs 4120 dev) gs))))))))))))))))))))))))
+
+  ;; Stages a bounds-checked 64-bit kernel parameter at slot idx (0..55) and byte offset off (0..504) in gs scratch.
+  (def rocm-kp-u64! ((gs i64) (idx i64) (off i64) (v i64)) -> i64 (!ffi)
+    (if (or (fx<= gs 0) (fx< idx 0) (fx>= idx 56) (fx< off 0) (fx> (fx+ off 8) 512))
+      (ROCM-ERR-OOB)
+      (progn
+        (mem-w64 gs (fx+ 4640 off) v)
+        (mem-w64 gs (fx+ 4128 (fx* idx 8)) (fx+ gs (fx+ 4640 off)))
+        (ROCM-OK))))
+
+  ;; Stages a bounds-checked 32-bit kernel parameter at slot idx (0..55) and byte offset off (0..508) in gs scratch.
+  (def rocm-kp-u32! ((gs i64) (idx i64) (off i64) (v i64)) -> i64 (!ffi)
+    (if (or (fx<= gs 0) (fx< idx 0) (fx>= idx 56) (fx< off 0) (fx> (fx+ off 4) 512))
+      (ROCM-ERR-OOB)
+      (progn
+        (mem-w32 gs (fx+ 4640 off) v)
+        (mem-w64 gs (fx+ 4128 (fx* idx 8)) (fx+ gs (fx+ 4640 off)))
+        (ROCM-OK))))
+
+  ;; Commits a staged zero-alloc kernel launch using active launch device at gs + 4120, latches taint, and releases rocm-lock!.
+  (def rocm-launch-commit! ((gs i64) (dev i64) (fn-idx i64) (gx i64) (gy i64) (gz i64)
+                            (bx i64) (by i64) (bz i64) (smem i64) (stream i64)) -> i64 (!ffi)
+    (if (or (fx<= gs 0) (fx< fn-idx 0) (fx>= fn-idx 20))
+      (progn (if (fx> gs 0) (rocm-unlock! gs) 0) (ROCM-ERR-INVALID))
+      (let* ((d (mem-i32 gs 4120))
+             (use-d (if (and (fx>= d 0) (fx< d (ROCM-MAX-DEVICES))) d dev))
+             (fn (if (and (fx>= use-d 0) (fx< use-d (ROCM-MAX-DEVICES)))
+                   (mem-u64 gs (fx+ (dev-slot-off use-d) (fx+ 144 (fx* fn-idx 8))))
+                   0)))
+        (if (fx= fn 0)
+          (progn (rocm-unlock! gs) (ROCM-ERR-HIP))
+          (let* ((lrc (c-hip-launch fn gx gy gz bx by bz smem stream (fx+ gs 4128) 0))
+                 (res (check-hip-rc-locked! gs lrc)))
+            (rocm-unlock! gs)
+            res)))))
+
+  ;; Aborts a begun zero-alloc kernel launch, releasing rocm-lock! and returning err.
+  (def rocm-launch-abort! ((gs i64) (err i64)) -> i64 (!ffi)
+    (progn
+      (if (fx> gs 0) (rocm-unlock! gs) 0)
+      err))
+
+  ;; ---- Private Unchecked HIP / hipBLASLt Helpers (guarded via rocm-hip-* / rocm-hlt-*) ----
+  ;; Returns (pair status runtime-version) without entry guard (internal helper).
+  (def- hip-runtime-version () -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 8)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-runtime-get-ver buf))
+              (v (mem-i32 buf 0)))
+          (mem-free buf) (cons rc v)))))
+
+  ;; Returns (pair status device-count) without entry guard (internal helper).
+  (def- hip-device-count () -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 8)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-dev-count buf))
+              (v (mem-i32 buf 0)))
+          (mem-free buf) (cons rc v)))))
+
+  ;; Returns (pair status current-device-id) without entry guard (internal helper).
+  (def- hip-get-device () -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 8)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-get-dev buf))
+              (v (mem-i32 buf 0)))
+          (mem-free buf) (cons rc v)))))
+
+  ;; Sets active HIP device ordinal without entry guard (internal helper).
+  (def- hip-set-device ((dev i64)) -> i64 (!ffi) (c-hip-set-dev dev))
+
+  ;; Synchronizes the active HIP device without entry guard (internal helper).
+  (def- hip-device-sync () -> i64 (!ffi) (c-hip-dev-sync))
+
+  ;; Allocates device memory and returns (pair status dev-ptr) (internal helper).
+  (def- hip-malloc ((nbytes i64)) -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 16)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-malloc buf nbytes))
+              (p (mem-u64 buf 0)))
+          (mem-free buf) (cons rc p)))))
+
+  ;; Frees device memory pointer (internal helper).
+  (def- hip-free ((dptr i64)) -> i64 (!ffi)
+    (if (fx= dptr 0) 0 (c-hip-free dptr)))
+
+  ;; Performs synchronous HIP memcpy (internal helper).
+  (def- hip-memcpy ((dst i64) (src i64) (nbytes i64) (kind i64)) -> i64 (!ffi)
+    (c-hip-memcpy dst src nbytes kind))
+
+  ;; Performs synchronous HIP memset (internal helper).
+  (def- hip-memset ((dst i64) (val i64) (nbytes i64)) -> i64 (!ffi)
+    (c-hip-memset dst val nbytes))
+
+  ;; Creates a non-blocking HIP stream; returns (pair status stream) (internal helper).
+  (def- hip-stream-create () -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 16)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-stream-create buf 1))
+              (s (mem-u64 buf 0)))
+          (mem-free buf) (cons rc s)))))
+
+  ;; Destroys a HIP stream (internal helper).
+  (def- hip-stream-destroy ((s i64)) -> i64 (!ffi)
+    (if (fx= s 0) 0 (c-hip-stream-destroy s)))
+
+  ;; Synchronizes a HIP stream (internal helper).
+  (def- hip-stream-sync ((s i64)) -> i64 (!ffi) (c-hip-stream-sync s))
+
+  ;; Returns (pair status capture-status) for stream (internal helper).
+  (def- hip-stream-is-capturing ((s i64)) -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 8)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-stream-is-cap s buf))
+              (st (mem-i32 buf 0)))
+          (mem-free buf) (cons rc st)))))
+
+  ;; Begins HIP stream graph capture (internal helper).
+  (def- hip-stream-begin-capture ((s i64) (mode i64)) -> i64 (!ffi)
+    (c-hip-cap-begin s mode))
+
+  ;; Ends HIP stream graph capture; returns (pair status graph) (internal helper).
+  (def- hip-stream-end-capture ((s i64)) -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 16)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-cap-end s buf))
+              (g (mem-u64 buf 0)))
+          (mem-free buf) (cons rc g)))))
+
+  ;; Creates a HIP timing event; returns (pair status event) (internal helper).
+  (def- hip-event-create ((flags i64)) -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 16)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-ev-create buf flags))
+              (e (mem-u64 buf 0)))
+          (mem-free buf) (cons rc e)))))
+
+  ;; Destroys a HIP event (internal helper).
+  (def- hip-event-destroy ((e i64)) -> i64 (!ffi)
+    (if (fx= e 0) 0 (c-hip-ev-destroy e)))
+
+  ;; Records a HIP event on stream (internal helper).
+  (def- hip-event-record ((e i64) (s i64)) -> i64 (!ffi) (c-hip-ev-record e s))
+
+  ;; Synchronizes on a HIP event (internal helper).
+  (def- hip-event-sync ((e i64)) -> i64 (!ffi) (c-hip-ev-sync e))
+
+  ;; Returns (pair status elapsed-ms-f32-bits) between start and stop events (internal helper).
+  (def- hip-event-elapsed-ms ((start i64) (stop i64)) -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 8)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-ev-elapsed buf start stop))
+              (bits (mem-u32 buf 0)))
+          (mem-free buf) (cons rc bits)))))
+
+  ;; Instantiates a HIP graph; returns (pair status graph-exec) (internal helper).
+  (def- hip-graph-instantiate ((g i64)) -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 16)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hip-graph-inst buf g 0))
+              (ex (mem-u64 buf 0)))
+          (mem-free buf) (cons rc ex)))))
+
+  ;; Launches an instantiated HIP graph on stream (internal helper).
+  (def- hip-graph-launch ((exec i64) (s i64)) -> i64 (!ffi) (c-hip-graph-launch exec s))
+
+  ;; Destroys an instantiated HIP graph exec (internal helper).
+  (def- hip-graph-exec-destroy ((exec i64)) -> i64 (!ffi)
+    (if (fx= exec 0) 0 (c-hip-graph-exec-free exec)))
+
+  ;; Destroys a HIP graph (internal helper).
+  (def- hip-graph-destroy ((g i64)) -> i64 (!ffi)
+    (if (fx= g 0) 0 (c-hip-graph-free g)))
+
+  ;; Creates a hipBLASLt handle; returns (pair status handle) (internal helper).
+  (def- hipblaslt-create () -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 16)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hlt-create buf))
+              (h (mem-u64 buf 0)))
+          (mem-free buf) (cons rc h)))))
+
+  ;; Destroys a hipBLASLt handle (internal helper).
+  (def- hipblaslt-destroy ((h i64)) -> i64 (!ffi)
+    (if (fx= h 0) 0 (c-hlt-destroy h)))
+
+  ;; Queries hipBLASLt version; returns (pair status version) (internal helper).
+  (def- hipblaslt-version ((h i64)) -> (pair i64 i64) (!ffi)
+    (let ((buf (mem-alloc-zero 8)))
+      (if (fx= buf 0) (cons -1 0)
+        (let ((rc (c-hlt-ver h buf))
+              (v (mem-i32 buf 0)))
+          (mem-free buf) (cons rc v)))))
+
+  ;; ---- Guarded rocm-hip-* and rocm-hlt-* Wrappers (Fork/Taint Entry Gate + Sticky Fatal Taint Latch) ----
+  ;; Queries hipRTC version under rocm-lock! with fork/taint guard; returns (list rc maj min).
+  (def rocm-hiprtc-version () -> (list i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (list ec 0 0)
+        (progn
+          (rocm-lock! gs)
+          (if (not (fx= (mem-u64 gs 40) 0))
+            (progn (rocm-unlock! gs) (list (ROCM-ERR-TAINTED) 0 0))
+            (let* ((rc (c-hiprtc-version (fx+ gs 4096) (fx+ gs 4104)))
+                   (maj (mem-i32 gs 4096))
+                   (mn (mem-i32 gs 4104)))
+              (rocm-unlock! gs)
+              (if (fx= rc 0)
+                (list (ROCM-OK) maj mn)
+                (list (ROCM-ERR-HIP) 0 0))))))))
+
+  ;; Queries HIP runtime version under rocm-lock! with fork/taint guard; returns (pair status version).
+  (def rocm-hip-runtime-version () -> (pair i64 i64) (!ffi)
+    (let ((gs (rocm-state-ptr)))
+      (cond
+        ((fx= gs (ROCM-ERR-FORKED)) (cons (ROCM-ERR-FORKED) 0))
+        ((fx<= gs 0) (cons (ROCM-ERR-INIT) 0))
+        ((rocm-forked-p gs) (cons (ROCM-ERR-FORKED) 0))
+        (t
+         (progn
+           (rocm-lock! gs)
+           (if (not (fx= (mem-u64 gs 40) 0))
+             (progn (rocm-unlock! gs) (cons (ROCM-ERR-TAINTED) 0))
+             (let* ((rc (c-hip-runtime-get-ver (fx+ gs 4096)))
+                    (ver (mem-i32 gs 4096))
+                    (st (if (fx= rc 0) (ROCM-OK) (check-hip-rc-locked! gs rc))))
+               (rocm-unlock! gs)
+               (cons st (if (fx= st (ROCM-OK)) ver 0)))))))))
+  ;; Allocates device memory with fork/taint entry gate and post-call taint latch; returns (pair status dev-ptr).
+  (def rocm-hip-malloc ((nbytes i64)) -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hip-malloc nbytes))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; Frees device memory pointer with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-free ((dptr i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-free dptr)))))
+
+  ;; Performs synchronous HIP memcpy with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-memcpy ((dst i64) (src i64) (nbytes i64) (kind i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-memcpy dst src nbytes kind)))))
+
+  ;; Performs synchronous HIP memset with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-memset ((dst i64) (val i64) (nbytes i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-memset dst val nbytes)))))
+
+  ;; Synchronizes the active HIP device with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-device-sync () -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-device-sync)))))
+
+  ;; Creates a non-blocking HIP stream with fork/taint entry gate and post-call taint latch; returns (pair status stream).
+  (def rocm-hip-stream-create () -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hip-stream-create))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; Destroys a HIP stream with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-stream-destroy ((s i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-stream-destroy s)))))
+
+  ;; Synchronizes a HIP stream with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-stream-sync ((s i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-stream-sync s)))))
+
+  ;; Creates a HIP timing event with fork/taint entry gate and post-call taint latch; returns (pair status event).
+  (def rocm-hip-event-create ((flags i64)) -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hip-event-create flags))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; Destroys a HIP event with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-event-destroy ((e i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-event-destroy e)))))
+
+  ;; Records a HIP event on stream with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-event-record ((e i64) (s i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-event-record e s)))))
+
+  ;; Synchronizes on a HIP event with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-event-sync ((e i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-event-sync e)))))
+
+  ;; Returns (pair status elapsed-ms-f32-bits) between start and stop events with fork/taint gate and taint latch.
+  (def rocm-hip-event-elapsed-ms ((start i64) (stop i64)) -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hip-event-elapsed-ms start stop))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; Begins HIP stream graph capture with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-stream-begin-capture ((s i64) (mode i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-stream-begin-capture s mode)))))
+
+  ;; Ends HIP stream graph capture with fork/taint entry gate and post-call taint latch; returns (pair status graph).
+  (def rocm-hip-stream-end-capture ((s i64)) -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hip-stream-end-capture s))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; Instantiates a HIP graph with fork/taint entry gate and post-call taint latch; returns (pair status graph-exec).
+  (def rocm-hip-graph-instantiate ((g i64)) -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hip-graph-instantiate g))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; Launches an instantiated HIP graph on stream with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-graph-launch ((exec i64) (s i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-graph-launch exec s)))))
+
+  ;; Destroys an instantiated HIP graph exec with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-graph-exec-destroy ((exec i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-graph-exec-destroy exec)))))
+
+  ;; Destroys a HIP graph with fork/taint entry gate and post-call taint latch.
+  (def rocm-hip-graph-destroy ((g i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hip-graph-destroy g)))))
+
+  ;; Creates a hipBLASLt handle with fork/taint entry gate and post-call taint latch; returns (pair status handle).
+  (def rocm-hlt-create () -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hipblaslt-create))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; Destroys a hipBLASLt handle with fork/taint entry gate and post-call taint latch.
+  (def rocm-hlt-destroy ((h i64)) -> i64 (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        ec
+        (rocm-hip-post-check! gs (hipblaslt-destroy h)))))
+
+  ;; Queries hipBLASLt version with fork/taint entry gate and post-call taint latch; returns (pair status version).
+  (def rocm-hlt-get-version ((h i64)) -> (pair i64 i64) (!ffi)
+    (let* ((gs (rocm-state-ptr))
+           (ec (rocm-check-entry-gs gs)))
+      (if (not (fx= ec (ROCM-OK)))
+        (cons ec 0)
+        (let* ((r (hipblaslt-version h))
+               (st (rocm-hip-post-check! gs (car r))))
+          (cons st (if (fx= st (ROCM-OK)) (cdr r) 0))))))
+
+  ;; ---- Validation Helpers ----
+  ;; Overflow-safe pointer span check within Alien 60-bit fixnum address range.
+  (def rocm-range-valid-p ((ptr i64) (nbytes i64)) -> bool
+    (cond
+      ((fx< ptr 0) nil)
+      ((fx= nbytes 0) t)
+      ((or (fx<= ptr 0) (fx< nbytes 0)) nil)
+      ((fx> ptr 1152921504606846975) nil)
+      (t (fx<= nbytes (fx- 1152921504606846975 ptr)))))
+
+  ;; Returns true if [p1, p1+n1) and [p2, p2+n2) overlap or are invalid.
+  (def rocm-ranges-overlap-p ((p1 i64) (n1 i64) (p2 i64) (n2 i64)) -> bool
+    (cond
+      ((or (fx<= n1 0) (fx<= n2 0)) nil)
+      ((or (not (rocm-range-valid-p p1 n1)) (not (rocm-range-valid-p p2 n2))) t)
+      (t (and (fx< p1 (fx+ p2 n2)) (fx< p2 (fx+ p1 n1)))))))
