@@ -1,0 +1,822 @@
+;;; ext/ml/train/at_engine.aln -- Pure-Alien AlienTrain-GPU Engine & Exact 32 C-ABI v2 Exports.
+;;;
+;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Reuses ext/ml/hopper/h100_cu_driver.c (+0 C LOC) and
+;;; freestanding Typed Alien-S at_arena_leaves.o for canonical 3-way Lean4/Pure-Alien/C slab planning.
+
+(module at_engine
+  (import at_cuda_ffi :as cu)
+  (import at_state :as st)
+  (import at_gemm :as gm)
+  (import at_step_setup :as su)
+  (import at_step :as sp)
+  (import at_ops :as op)
+  (import train_ptx_all :as tptx)
+
+  ;; ============================================================================
+  ;; Graph Capture, Teardown & Engine Creation
+  ;; ============================================================================
+  (def- capture-graph-into ((eng int) (slot-off i64) (body (fn () i64 !ffi))) -> i64 !ffi
+    (let* ((sc (ffi-read-u64 eng (st/ENG_S_COMP)))
+           (brc (cu/cu-graph-begin sc)))
+      (if (not (fx= brc 0)) (cu/AT_ERR_CUDA)
+        (let* ((st-rc (body))
+               (er (cu/cu-graph-end-at sc (+ eng (st/ENG_SCR))))
+               (erc (car er)) (g (cdr er)))
+          (if (or (not (fx= st-rc 0)) (not (fx= erc 0)) (= g 0))
+            (progn (if (not (= g 0)) (cu/cu-graph-del g))
+                   (if (not (fx= st-rc 0)) (cu/AT_ERR_CUBLAS) (cu/AT_ERR_CUDA)))
+            (let* ((ir (cu/cu-graph-inst-at g (+ eng (st/ENG_SCR))))
+                   (irc (car ir)) (ge (cdr ir)))
+              (cu/cu-graph-del g)
+              (if (or (not (fx= irc 0)) (= ge 0)) (cu/AT_ERR_CUDA)
+                (progn
+                  (ffi-write-u64 eng slot-off ge)
+                  (if (fx= (cu/cu-graph-upload ge sc) 0) (cu/AT_OK)
+                    (progn (st/at-destroy-graphs eng) (cu/AT_ERR_CUDA)))))))))))
+
+  (def- init-slot-res ((eng int) (s i64)) -> i64 !ffi
+    (let* ((il-tot (st/at-il-u64 eng 48))
+           (sh (ffi-read-u64 eng (st/ENG_S_H2D))) (sc (ffi-read-u64 eng (st/ENG_S_COMP)))
+           (e0 (cu/cu-ev-new)) (e1 (cu/cu-ev-new)) (e2 (cu/cu-ev-new))
+           (p0 (cu/cu-alloc-host il-tot)) (p1 (cu/cu-alloc-host 256)) (p2 (cu/cu-alloc-host 256)))
+      (ffi-write-u64 eng (if (fx= s 0) (st/ENG_EV_H2D0) (st/ENG_EV_H2D1)) (if (fx= (car e0) 0) (cdr e0) 0))
+      (ffi-write-u64 eng (if (fx= s 0) (st/ENG_EV_SF0) (st/ENG_EV_SF1)) (if (fx= (car e1) 0) (cdr e1) 0))
+      (ffi-write-u64 eng (if (fx= s 0) (st/ENG_EV_OD0) (st/ENG_EV_OD1)) (if (fx= (car e2) 0) (cdr e2) 0))
+      (ffi-write-u64 eng (if (fx= s 0) (st/ENG_PIN_IN0) (st/ENG_PIN_IN1)) (if (fx= (car p0) 0) (cdr p0) 0))
+      (ffi-write-u64 eng (if (fx= s 0) (st/ENG_PIN_OUT0) (st/ENG_PIN_OUT1)) (if (fx= (car p1) 0) (cdr p1) 0))
+      (ffi-write-u64 eng (if (fx= s 0) (st/ENG_PIN_OSC0) (st/ENG_PIN_OSC1)) (if (fx= (car p2) 0) (cdr p2) 0))
+      (if (or (not (fx= (car e0) 0)) (not (fx= (car e1) 0)) (not (fx= (car e2) 0))
+              (not (fx= (car p0) 0)) (not (fx= (car p1) 0)) (not (fx= (car p2) 0)))
+        (cu/AT_ERR_CUDA)
+        (progn
+          (cu/c-memset (cdr p0) 0 il-tot) (cu/c-memset (cdr p1) 0 256) (cu/c-memset (cdr p2) 0 256)
+          (let* ((r0 (cu/cu-ev-rec (cdr e0) sh))
+                 (r1 (if (fx= r0 0) (cu/cu-ev-rec (cdr e1) sc) r0))
+                 (r2 (if (fx= r1 0) (cu/cu-ev-rec (cdr e2) sc) r1)))
+            (if (fx= r2 0) (cu/AT_OK) (cu/AT_ERR_CUDA)))))))
+
+  ;; Parses optional ALIEN_TRAIN_SM90_FA3 env override (strtol-compatible signed decimal 0..3).
+  (def- skip-ws ((p int) (i i64)) -> i64 !ffi
+    (let ((c (ffi-read-u8 p i)))
+      (if (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))) (skip-ws p (fx+ i 1)) i)))
+
+  (def- parse-dec-digits ((p int) (i i64) (acc i64) (any bool)) -> (pair bool i64) !ffi
+    (let ((c (ffi-read-u8 p i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (let ((na (if (fx> acc 1000) 1000 (fx+ (fx* acc 10) (fx- c 48)))))
+           (parse-dec-digits p (fx+ i 1) na t)))
+        ((and any (fx= c 0)) (cons t acc))
+        (t (cons nil 0)))))
+
+  (def- parse-fa3-env ((capable bool)) -> i64 !ffi
+    (if (not capable) 0
+      (let ((p (cu/c-getenv "ALIEN_TRAIN_SM90_FA3")))
+        (if (= p 0) 3
+          (let* ((s0 (skip-ws p 0))
+                 (c0 (ffi-read-u8 p s0))
+                 (neg (fx= c0 45))
+                 (s1 (if (or neg (fx= c0 43)) (fx+ s0 1) s0))
+                 (pr (parse-dec-digits p s1 0 nil))
+                 (v (if neg (fx- 0 (cdr pr)) (cdr pr))))
+            (if (and (car pr) (fx>= v 0) (fx<= v 3)) v 3))))))
+
+  ;; Lazy module pinning: skips ~1.2 MB PTX emission when module is already pinned in h100_cu_driver.
+  (def- pin-mod-lazy ((mid i64) (gen (fn () str)) (sc int)) -> i64 !ffi
+    (let ((tok0 (cu/at-drv-pin-mod mid "" sc)))
+      (if (fx> tok0 0) tok0 (cu/at-drv-pin-mod mid (gen) sc))))
+
+  ;; Explicit unsupported CUDA driver codes (-CUresult from h100_cu_driver.c):
+  ;; INVALID_DEVICE_FUNCTION(-98), INVALID_IMAGE(-200), NO_BINARY_FOR_GPU(-209), INVALID_PTX(-218),
+  ;; UNSUPPORTED_PTX_VERSION(-222), SHARED_OBJECT_INIT_FAILED(-303), NOT_FOUND(-500), NOT_SUPPORTED(-801).
+  (def- cu-unsupported-rc? ((rc i64)) -> bool
+    (or (fx= rc -98) (fx= rc -200) (fx= rc -209) (fx= rc -218)
+        (fx= rc -222) (fx= rc -303) (fx= rc -500) (fx= rc -801)))
+
+  ;; Dedicated 4-byte device buffer + dedicated 8-byte host buffer (never mutates ENG_SLAB or ENG_SCR).
+  ;; Quarantines BOTH endpoints if stream drain fails; falls back to FA2 only on explicit unsupported codes.
+  (def- probe-sm90-ready ((eng int) (sc int)) -> (pair i64 bool) !ffi
+    (let ((m4 (pin-mod-lazy 4 (lambda () (tptx/train-fa3-sm90-ptx-str)) sc)))
+      (ffi-write-i64 eng (st/ENG_MOD4) m4)
+      (cond
+        ((and (fx<= m4 0) (cu-unsupported-rc? m4)) (cons 0 nil))
+        ((fx<= m4 0) (cons (cu/AT_ERR_CUDA) nil))
+        (t
+         (let ((da (cu/cu-alloc 4)))
+           (if (not (fx= (car da) 0)) (cons (cu/AT_ERR_CUDA) nil)
+             (let ((hbuf (cu/c-calloc 1 8)))
+               (if (= hbuf 0)
+                 (progn (cu/cu-free (cdr da)) (cons (cu/AT_ERR_OOM_HOST) nil))
+                 (let* ((pdev (cdr da))
+                        (r0 (cu/cu-memset-async pdev 0 4 sc))
+                        (_ (st/at-karg-u64 eng 0 pdev))
+                        (r1 (if (fx= r0 0) (st/at-klaunch eng m4 "k_fa3_sm90a_probe" 1 1 1 32 1 1 0 sc) r0))
+                        (r2 (if (fx= r1 0) (cu/cu-dtoh-async hbuf pdev 4 sc) r1))
+                        (rs (cu/cu-stream-sync sc))
+                        (val (if (and (fx= r2 0) (fx= rs 0)) (ffi-read-i32 hbuf 0) 0)))
+                   ;; Quarantine BOTH pdev and hbuf if stream drain failed so no active DMA endpoint is freed.
+                   (if (fx= rs 0)
+                     (progn (cu/cu-free pdev) (cu/c-free hbuf))
+                     (st/at-poison-and-drain eng))
+                   (cond
+                     ((not (fx= rs 0)) (cons (cu/AT_ERR_CUDA) nil))
+                     ((not (fx= r0 0)) (cons (cu/AT_ERR_CUDA) nil))
+                     ((and (not (fx= r1 0)) (cu-unsupported-rc? r1)) (cons 0 nil))
+                     ((not (fx= r1 0)) (cons (cu/AT_ERR_CUDA) nil))
+                     ((not (fx= r2 0)) (cons (cu/AT_ERR_CUDA) nil))
+                     (t (cons 0 (fx= val 1)))))))))))))
+
+  (def- warmup-and-capture ((eng int)) -> i64 !ffi
+    (let* ((sc (ffi-read-u64 eng (st/ENG_S_COMP)))
+           (M (st/at-mo-u64 eng 216)) (K (st/at-cfg-i32 eng 64))
+           (t-tune0 (cu/c-mono-ms))
+           (dz (cu/c-calloc M 4)))
+      (if (= dz 0) (cu/AT_ERR_OOM_HOST)
+        (progn
+          (op/at-stage-microbatch-host eng 0 dz dz dz dz 0.0 0 M 1)
+          (cu/c-free dz)
+          (let ((posc0 (ffi-read-u64 eng (st/ENG_PIN_OSC0))))
+            (ffi-write-f32 posc0 0 0.0) (ffi-write-f32 posc0 4 0.0)
+            (ffi-write-i64 posc0 8 0) (ffi-write-i64 posc0 16 M))
+          (let* ((r0 (cu/cu-htod-async (st/at-in-slot-base eng 0) (ffi-read-u64 eng (st/ENG_PIN_IN0)) (st/at-il-u64 eng 48) sc))
+                 (r1 (if (fx= r0 0) (cu/cu-htod-async (st/at-opt-sc-ptr eng 0) (ffi-read-u64 eng (st/ENG_PIN_OSC0)) 64 sc) r0))
+                 (r2 (if (fx= r1 0) (if (fx= (sp/at-emit-microbatch eng 0 1 sc) 0) 0 (cu/AT_ERR_CUBLAS)) (cu/AT_ERR_CUDA)))
+                 (r3 (if (and (fx= r2 0) (fx> K 1)) (if (fx= (sp/at-emit-microbatch eng 0 0 sc) 0) 0 (cu/AT_ERR_CUBLAS)) r2))
+                 (r4 (if (fx= r3 0) (if (fx= (sp/at-emit-optimizer eng 0 (st/at-opt-sc-ptr eng 0) sc) 0) 0 (cu/AT_ERR_CUDA)) r3))
+                 (r5 (if (fx= r4 0) (if (fx= (cu/cu-stream-sync sc) 0) 0 (cu/AT_ERR_CUDA)) r4))
+                 (r6 (if (fx= r5 0) (op/at-reset-train-state-zero eng) r5))
+                 (tune-ms (- (cu/c-mono-ms) t-tune0)))
+            (ffi-write-f64 eng (fx+ (st/ENG_VRAM_ST) 64) tune-ms)
+            (if (not (fx= r6 0)) r6
+              (let ((t-cap0 (cu/c-mono-ms)))
+                (if (fx= (st/at-cfg-i32 eng 88) 0)
+                  (progn (ffi-write-f64 eng (fx+ (st/ENG_VRAM_ST) 72) 0.0) (cu/AT_OK))
+                  (let* ((grc (if (fx= K 1)
+                                (let ((g0 (capture-graph-into eng (st/ENG_G_STEP0)
+                                            (lambda ()
+                                              (let ((a (sp/at-emit-microbatch eng 0 1 sc)))
+                                                (if (not (fx= a 0)) a (sp/at-emit-optimizer eng 0 (st/at-opt-sc-ptr eng 0) sc)))))))
+                                  (if (fx= g0 0)
+                                    (capture-graph-into eng (st/ENG_G_STEP1)
+                                      (lambda ()
+                                        (let ((a (sp/at-emit-microbatch eng 1 1 sc)))
+                                          (if (not (fx= a 0)) a (sp/at-emit-optimizer eng 1 (st/at-opt-sc-ptr eng 1) sc)))))
+                                    g0))
+                                (let* ((g0 (capture-graph-into eng (st/ENG_G_MF0) (lambda () (sp/at-emit-microbatch eng 0 1 sc))))
+                                       (g1 (if (fx= g0 0) (capture-graph-into eng (st/ENG_G_MN0) (lambda () (sp/at-emit-microbatch eng 0 0 sc))) g0))
+                                       (g2 (if (fx= g1 0) (capture-graph-into eng (st/ENG_G_OPT0) (lambda () (sp/at-emit-optimizer eng 0 (st/at-opt-sc-ptr eng 0) sc))) g1))
+                                       (g3 (if (fx= g2 0) (capture-graph-into eng (st/ENG_G_MF1) (lambda () (sp/at-emit-microbatch eng 1 1 sc))) g2))
+                                       (g4 (if (fx= g3 0) (capture-graph-into eng (st/ENG_G_MN1) (lambda () (sp/at-emit-microbatch eng 1 0 sc))) g3)))
+                                  (if (fx= g4 0)
+                                    (capture-graph-into eng (st/ENG_G_OPT1) (lambda () (sp/at-emit-optimizer eng 1 (st/at-opt-sc-ptr eng 1) sc)))
+                                    g4)))))
+                    (if (not (fx= grc 0)) grc
+                      (progn
+                        (ffi-write-i32 eng (st/ENG_GRAPHS_CAP) 1)
+                        (ffi-write-f64 eng (fx+ (st/ENG_VRAM_ST) 72) (- (cu/c-mono-ms) t-cap0))
+                        (op/at-reset-train-state-zero eng))))))))))))
+
+  ;; Quarantines GPU/pinned allocations if poisoned or stream sync fails (matches at_engine_destroy_sync_ok).
+  (def- destroy-engine-impl ((eng int)) -> i64 !ffi
+    (if (= eng 0)
+      (cu/AT_ERR_INVALID_ARG)
+      (let* ((ctx (ffi-read-u64 eng (st/ENG_CTX)))
+             (dev-ok
+               (cond
+                 ((= ctx 0) 0)
+                 ((fx= (cu/cu-ctx-push ctx) 0) 1)
+                 (t 0)))
+             (was-p (not (fx= (ffi-read-i32 eng (st/ENG_POISONED)) 0)))
+             (sh (ffi-read-u64 eng (st/ENG_S_H2D)))
+             (sc (ffi-read-u64 eng (st/ENG_S_COMP)))
+             (h2d-ok
+               (cond
+                 ((fx= dev-ok 0) 0)
+                 ((or (= sh 0) (fx= (cu/cu-stream-sync sh) 0)) 1)
+                 (t 0)))
+             (cmp-ok
+               (cond
+                 ((fx= dev-ok 0) 0)
+                 ((or (= sc 0) (fx= (cu/cu-stream-sync sc) 0)) 1)
+                 (t 0))))
+        (if (and (fx= dev-ok 1) (not was-p) (fx= h2d-ok 1) (fx= cmp-ok 1))
+          (progn
+            (st/at-destroy-graphs eng)
+            (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_H2D0))) (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_H2D1)))
+            (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_SF0))) (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_SF1)))
+            (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_OD0))) (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_OD1)))
+            (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_T0))) (cu/cu-ev-del (ffi-read-u64 eng (st/ENG_EV_T1)))
+            (cu/cu-free-host (ffi-read-u64 eng (st/ENG_PIN_IN0))) (cu/cu-free-host (ffi-read-u64 eng (st/ENG_PIN_IN1)))
+            (cu/cu-free-host (ffi-read-u64 eng (st/ENG_PIN_OUT0))) (cu/cu-free-host (ffi-read-u64 eng (st/ENG_PIN_OUT1)))
+            (cu/cu-free-host (ffi-read-u64 eng (st/ENG_PIN_OSC0))) (cu/cu-free-host (ffi-read-u64 eng (st/ENG_PIN_OSC1)))
+            (cu/cu-stream-del sh) (cu/cu-stream-del sc)
+            (gm/at-lt-destroy eng)
+            (cu/cu-free (ffi-read-u64 eng (st/ENG_SLAB))))
+          (ffi-write-i32 eng (st/ENG_POISONED) 1))
+        (let ((pop-rc (if (fx= dev-ok 1) (cu/cu-ctx-pop-at (+ eng (st/ENG_CTX_SCR))) 0)))
+          (if (not (fx= (ffi-read-i32 eng (st/ENG_HAS_PRIM)) 0))
+            (cu/cu-prim-release (st/at-cfg-i32 eng 12)))
+          (cu/c-free (ffi-read-u64 eng (st/ENG_RADIX_A)))
+          (cu/c-free (ffi-read-u64 eng (st/ENG_RADIX_B)))
+          (cu/c-free (ffi-read-u64 eng (st/ENG_RADIX_CNT)))
+          (cu/c-free (ffi-read-u64 eng (st/ENG_BASE_TABS)))
+          (cu/c-free (ffi-read-u64 eng (st/ENG_LORA_TABS)))
+          (cu/c-mu-destroy (+ eng (st/ENG_STATE_MU)))
+          (cu/c-free eng)
+          (if (not (fx= pop-rc 0)) (cu/AT_ERR_CUDA) (cu/AT_OK))))))
+
+  (def- create-engine-body ((eng int) (t0 f64)) -> i64 !ffi
+    (let* ((dev-id (st/at-cfg-i32 eng 12))
+           (mi0 (cu/cu-mem-info))
+           (fr0 (at mi0 1))
+           (tot0 (at mi0 2))
+           (slab-b (st/at-plan-u64 eng 1128))
+           (adm (fx+ slab-b (cu/AT_CUBLASLT_WORKSPACE_BYTES)))
+           (vbud (st/at-cfg-u64-int eng 168)))
+      (cond
+        ((not (fx= (at mi0 0) 0)) (cu/AT_ERR_CUDA))
+        ((and (> vbud 0) (> adm vbud)) (cu/AT_ERR_VRAM_EXCEEDED))
+        ((and (= vbud 0) (fx> adm (fx/ (fx* fr0 95) 100))) (cu/AT_ERR_VRAM_EXCEEDED))
+        (t
+         (let ((sa (cu/cu-alloc slab-b)))
+           (if (not (fx= (car sa) 0))
+             (cu/AT_ERR_VRAM_EXCEEDED)
+             (progn
+               (ffi-write-u64 eng (st/ENG_SLAB) (cdr sa))
+               (cond
+                 ((not (fx= (cu/cu-memset-d8 (cdr sa) 0 slab-b) 0))
+                  (cu/AT_ERR_CUDA))
+                 ((not (fx= (gm/at-lt-init eng (cu/AT_CUBLASLT_WORKSPACE_BYTES) (st/at-cfg-i32 eng 92)) 0))
+                  (cu/AT_ERR_CUBLAS))
+                 (t
+                  (let* ((s0 (cu/cu-stream-new)) (s1 (cu/cu-stream-new))
+                         (e0 (cu/cu-ev-new-timed)) (e1 (cu/cu-ev-new-timed)))
+                    (ffi-write-u64 eng (st/ENG_S_H2D) (if (fx= (car s0) 0) (cdr s0) 0))
+                    (ffi-write-u64 eng (st/ENG_S_COMP) (if (fx= (car s1) 0) (cdr s1) 0))
+                    (ffi-write-u64 eng (st/ENG_EV_T0) (if (fx= (car e0) 0) (cdr e0) 0))
+                    (ffi-write-u64 eng (st/ENG_EV_T1) (if (fx= (car e1) 0) (cdr e1) 0))
+                    (if (or (not (fx= (car s0) 0)) (not (fx= (car s1) 0))
+                            (not (fx= (car e0) 0)) (not (fx= (car e1) 0)))
+                      (cu/AT_ERR_CUDA)
+                      (let* ((sc (cdr s1))
+                             (m1 (pin-mod-lazy 1 (lambda () (tptx/train-core-ptx-str)) sc))
+                             (m2 (if (fx> m1 0) (pin-mod-lazy 2 (lambda () (tptx/train-fa2-ptx-str)) sc) -1))
+                             (use-fp8 (not (fx= (st/at-cfg-i32 eng 96) 0)))
+                             (m3 (if (and (fx> m2 0) use-fp8) (pin-mod-lazy 3 (lambda () (tptx/train-fp8-ptx-str)) sc) 0)))
+                        (ffi-write-i64 eng (st/ENG_MOD1) m1) (ffi-write-i64 eng (st/ENG_MOD2) m2)
+                        (ffi-write-i64 eng (st/ENG_MOD3) m3)
+                        (if (or (fx<= m1 0) (fx<= m2 0) (and use-fp8 (fx<= m3 0))) (cu/AT_ERR_CUDA)
+                          (let* ((fa3-want (parse-fa3-env (fx= (ffi-read-i32 eng (st/ENG_SM_ARCH)) 90)))
+                                 (pr90 (if (fx> fa3-want 0) (probe-sm90-ready eng sc) (cons 0 nil))))
+                            (if (not (fx= (car pr90) 0)) (car pr90)
+                              (let* ((_ (ffi-write-i32 eng (st/ENG_USE_FA3) (if (cdr pr90) fa3-want 0)))
+                                     (ir0 (init-slot-res eng 0))
+                                     (ir1 (if (fx= ir0 0) (init-slot-res eng 1) ir0))
+                                     (rr (if (fx= ir1 0) (su/at-init-rope-tables eng) ir1))
+                                     (zr (if (fx= rr 0) (op/at-reset-train-state-zero eng) rr))
+                                     (fr (if (and (fx= zr 0) use-fp8)
+                                           (let ((a (su/at-refresh-fp8-weights eng sc)))
+                                             (if (and (fx= a 0) (fx= (cu/cu-stream-sync sc) 0)) (cu/AT_OK) (cu/AT_ERR_CUDA)))
+                                           zr))
+                                     (wr (if (fx= fr 0) (warmup-and-capture eng) fr)))
+                                (if (not (fx= wr 0)) wr
+                                  (let* ((mi1 (cu/cu-mem-info)) (fr1 (at mi1 1))
+                                         (ptot (fx* 2 (fx+ (st/at-il-u64 eng 48) 512)))
+                                         (vs (+ eng (st/ENG_VRAM_ST))))
+                                    (ffi-write-i64 vs 0 slab-b)
+                                    (ffi-write-i64 vs 8 (cu/AT_CUBLASLT_WORKSPACE_BYTES))
+                                    (ffi-write-i64 vs 16 ptot)
+                                    (ffi-write-i64 vs 24 tot0)
+                                    (ffi-write-i64 vs 32 fr0)
+                                    (ffi-write-i64 vs 40 fr1)
+                                    (ffi-write-i64 vs 48 (if (fx> fr0 fr1) (fx- fr0 fr1) 0))
+                                    (ffi-write-f64 vs 56 (- (cu/c-mono-ms-at (+ eng (st/ENG_TIMING_SCR))) t0))
+                                    (cu/AT_OK)))))))))))))))))))
+
+  ;; ============================================================================
+  ;; Core 19 C-ABI v2 Exports (matching alien_train_cuda.h)
+  ;; ============================================================================
+  (def exp-compute-plan ((cfg int) (out-plan int)) -> i64 !ffi
+    (if (or (= cfg 0) (= out-plan 0)) (cu/AT_ERR_INVALID_ARG)
+      (let ((sub (cu/c-calloc 1 672)))
+        (if (= sub 0) (cu/AT_ERR_OOM_HOST)
+          (let ((rc (cu/as-compute-plan cfg sub out-plan))) (cu/c-free sub) rc)))))
+
+  (def exp-engine-create ((cfg int) (plan int) (out-eng int)) -> i64 !ffi
+    (if (or (= cfg 0) (= plan 0) (= out-eng 0)) (cu/AT_ERR_INVALID_ARG)
+      (progn
+        (ffi-write-u64 out-eng 0 0)
+        (let* ((t0 (cu/c-mono-ms))
+               (canon (cu/c-calloc 1 1136))
+               (sub (cu/c-calloc 1 672)))
+          (if (or (= canon 0) (= sub 0))
+            (progn (cu/c-free canon) (cu/c-free sub) (cu/AT_ERR_OOM_HOST))
+            (let ((rc (cu/as-compute-plan cfg sub canon)))
+              (cond
+                ((not (fx= rc 0)) (cu/c-free canon) (cu/c-free sub) rc)
+                ((or (not (fx= (ffi-read-u32 plan 0) (cu/AT_ABI_VERSION)))
+                     (not (fx= (ffi-read-u32 plan 4) 1136)))
+                 (cu/c-free canon) (cu/c-free sub) (cu/AT_ERR_ABI_MISMATCH))
+                ((not (fx= (cu/c-memcmp plan canon 1136) 0))
+                 (cu/c-free canon) (cu/c-free sub) (cu/AT_ERR_PLAN_INVALID))
+                (t
+                 (let ((eng (cu/c-calloc 1 (st/ENG_BYTES))))
+                   (if (= eng 0)
+                     (progn (cu/c-free canon) (cu/c-free sub) (cu/AT_ERR_OOM_HOST))
+                     (progn
+                       (cu/c-mu-init (+ eng (st/ENG_STATE_MU)))
+                       (cu/c-memcpy (+ eng (st/ENG_CFG)) cfg 176)
+                       (cu/c-memcpy (+ eng (st/ENG_PLAN)) canon 1136)
+                       (cu/c-memcpy (+ eng (st/ENG_SUB)) sub 672)
+                       (cu/c-free canon) (cu/c-free sub)
+                       (let* ((vrc (su/at-verify-arena-spans eng))
+                              (trc (if (fx= vrc 0) (su/at-build-tensor-tables eng) vrc))
+                              (rrc (if (and (fx= trc 0) (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))
+                                            (not (fx= (st/at-cfg-i32 eng 92) 0)))
+                                     (let* ((M (st/at-mo-u64 eng 216))
+                                            (ra (cu/c-calloc M 8)) (rb (cu/c-calloc M 8)) (rcnt (cu/c-calloc 65536 4)))
+                                       (ffi-write-u64 eng (st/ENG_RADIX_A) ra)
+                                       (ffi-write-u64 eng (st/ENG_RADIX_B) rb)
+                                       (ffi-write-u64 eng (st/ENG_RADIX_CNT) rcnt)
+                                       (if (or (= ra 0) (= rb 0) (= rcnt 0)) (cu/AT_ERR_OOM_HOST) (cu/AT_OK)))
+                                     trc)))
+                         (if (not (fx= rrc 0)) (progn (destroy-engine-impl eng) rrc)
+                           (let* ((i0 (cu/cu-init))
+                                  (dev-id (st/at-cfg-i32 eng 12))
+                                  (dg (if (fx= i0 0) (cu/cu-dev-get dev-id) (cons -1 0)))
+                                  (dev (cdr dg))
+                                  (maj (if (fx= (car dg) 0) (cu/cu-dev-attr 75 dev) (cons -1 0)))
+                                  (min (if (fx= (car maj) 0) (cu/cu-dev-attr 76 dev) (cons -1 0)))
+                                  (smc (if (fx= (car min) 0) (cu/cu-dev-attr 16 dev) (cons -1 0))))
+                             (if (not (fx= (car smc) 0)) (progn (destroy-engine-impl eng) (cu/AT_ERR_CUDA))
+                               (let ((sm-arch (fx+ (fx* (cdr maj) 10) (cdr min))))
+                                 (ffi-write-i32 eng (st/ENG_SM_ARCH) sm-arch)
+                                 (ffi-write-i32 eng (st/ENG_SM_COUNT) (cdr smc))
+                                 (if (and (not (fx= (st/at-cfg-i32 eng 96) 0)) (not (fx= sm-arch 90)))
+                                   (progn (destroy-engine-impl eng) (cu/AT_ERR_UNSUPPORTED))
+                                   (let ((pr (cu/cu-prim-retain dev)))
+                                     (if (not (fx= (car pr) 0)) (progn (destroy-engine-impl eng) (cu/AT_ERR_CUDA))
+                                       (progn
+                                         (ffi-write-i32 eng (st/ENG_HAS_PRIM) 1)
+                                         (ffi-write-u64 eng (st/ENG_CTX) (cdr pr))
+                                         (let ((brc (st/at-with-eng-ctx eng (lambda () (create-engine-body eng t0)))))
+                                           (if (fx= brc 0)
+                                             (progn (ffi-write-u64 out-eng 0 eng) (cu/AT_OK))
+                                             (progn (destroy-engine-impl eng) brc)))))))))))))))))))))))
+
+  (def exp-engine-destroy ((eng int)) -> i64 !ffi (destroy-engine-impl eng))
+
+  ;; Runs guarded body with busy check, poisoned check, optional probe check, and scoped CUDA context.
+  (def- with-eng-op ((eng int) (req-mode i64) (chk-no-probe bool) (req-probe bool) (body (fn () i64 !ffi))) -> i64 !ffi
+    (cond
+      ((= eng 0) (cu/AT_ERR_INVALID_ARG))
+      ((and (fx>= req-mode 0) (not (fx= (st/at-cfg-i32 eng 8) req-mode))) (cu/AT_ERR_INVALID_ARG))
+      ((not (st/at-try-busy-enter eng)) (cu/AT_ERR_INVALID_ARG))
+      (t
+       (let ((rc (cond
+                   ((st/at-eng-is-poisoned eng) (cu/AT_ERR_POISONED))
+                   ((and chk-no-probe (not (fx= (st/at-eng-get-pend-probe eng) 0))) (cu/AT_ERR_INVALID_ARG))
+                   ((and req-probe (fx= (st/at-eng-get-pend-probe eng) 0)) (cu/AT_ERR_INVALID_ARG))
+                   (t (st/at-with-eng-ctx eng body)))))
+         (st/at-busy-leave eng) rc))))
+
+  ;; Closure-free sync implementation (zero Alien closure allocation on hot sync path).
+  (def exp-engine-sync ((eng int)) -> i64 !ffi
+    (cond
+      ((= eng 0) (cu/AT_ERR_INVALID_ARG))
+      ((not (st/at-try-busy-enter eng)) (cu/AT_ERR_INVALID_ARG))
+      (t
+       (let ((rc (if (st/at-eng-is-poisoned eng) (cu/AT_ERR_POISONED)
+                   (let ((p (st/at-eng-ctx-enter eng)))
+                     (if (fx< p 0) p
+                       (let* ((r0 (cu/cu-stream-sync (ffi-read-u64 eng (st/ENG_S_H2D))))
+                              (r1 (if (fx= r0 0) (cu/cu-stream-sync (ffi-read-u64 eng (st/ENG_S_COMP))) r0))
+                              (res (if (not (fx= r1 0)) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
+                                     (let ((wc (ffi-read-i64 eng (st/ENG_WIN_CTR))))
+                                       (if (fx> wc 0)
+                                         (let* ((os (fxand (fx- wc 1) 1))
+                                                (pout (ffi-read-u64 eng (if (fx= os 0) (st/ENG_PIN_OUT0) (st/ENG_PIN_OUT1))))
+                                                (mu (+ eng (st/ENG_STATE_MU))))
+                                           (cu/c-mu-lock mu)
+                                           (su/at-populate-metrics-from-slot pout (+ eng (st/ENG_LAST_MET)))
+                                           (cu/c-mu-unlock mu)))
+                                       (cu/AT_OK)))))
+                         (st/at-eng-ctx-leave eng p res)))))))
+         (st/at-busy-leave eng) rc))))
+
+  (def exp-get-vram-stats ((eng int) (out int)) -> i64 !ffi
+    (if (or (= eng 0) (= out 0)) (cu/AT_ERR_INVALID_ARG)
+      (progn (cu/c-memcpy out (+ eng (st/ENG_VRAM_ST)) 80) (cu/AT_OK))))
+
+  (def exp-get-last-metrics ((eng int) (out int)) -> i64 !ffi
+    (if (or (= eng 0) (= out 0)) (cu/AT_ERR_INVALID_ARG)
+      (progn (st/at-get-last-metrics eng out) (cu/AT_OK))))
+
+  ;; Safe full-64-bit int -> fixnum i64 conversion for --strict-c-abi C i64/u64 parameters.
+  (def- to-i64 ((v int)) -> i64
+    (if (or (< v -576460752303423488) (> v 576460752303423488)) -1 (cu/at-narrow-int v)))
+
+  (def- to-u64-sz ((v int)) -> i64
+    (if (or (< v 0) (> v 576460752303423488)) -1 (cu/at-narrow-int v)))
+
+  (def exp-init-weights ((eng int) (seed int)) -> i64 !ffi
+    (with-eng-op eng -1 t nil (lambda () (op/at-op-init-weights eng seed))))
+
+  (def exp-load-weights-f32 ((eng int) (src int) (nel int)) -> i64 !ffi
+    (let ((n (to-u64-sz nel)))
+      (if (fx< n 0) (cu/AT_ERR_BOUNDS)
+        (with-eng-op eng (cu/AT_MODE_PRETRAIN) t nil (lambda () (op/at-op-load-weights-f32 eng src n))))))
+
+  (def exp-dump-weights-f32 ((eng int) (dst int) (nel int)) -> i64 !ffi
+    (let ((n (to-u64-sz nel)))
+      (if (fx< n 0) (cu/AT_ERR_BOUNDS)
+        (with-eng-op eng (cu/AT_MODE_PRETRAIN) nil nil (lambda () (op/at-op-dump-weights-f32 eng dst n))))))
+
+  (def exp-load-base-bf16 ((eng int) (src int) (nel int)) -> i64 !ffi
+    (let ((n (to-u64-sz nel)))
+      (cond
+        ((fx< n 0) (cu/AT_ERR_BOUNDS))
+        ((or (= eng 0) (= src 0) (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))) (cu/AT_ERR_INVALID_ARG))
+        (t (with-eng-op eng -1 t nil (lambda () (op/at-op-load-base-bf16 eng src n)))))))
+
+  (def exp-load-lora-f32 ((eng int) (src int) (nel int)) -> i64 !ffi
+    (let ((n (to-u64-sz nel)))
+      (cond
+        ((fx< n 0) (cu/AT_ERR_BOUNDS))
+        ((or (= eng 0) (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))) (cu/AT_ERR_INVALID_ARG))
+        (t (with-eng-op eng -1 t nil (lambda () (op/at-op-load-lora-f32 eng src n)))))))
+
+  (def exp-dump-lora-f32 ((eng int) (dst int) (nel int)) -> i64 !ffi
+    (let ((n (to-u64-sz nel)))
+      (cond
+        ((fx< n 0) (cu/AT_ERR_BOUNDS))
+        ((or (= eng 0) (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))) (cu/AT_ERR_INVALID_ARG))
+        (t (with-eng-op eng -1 nil nil (lambda () (op/at-op-dump-lora-f32 eng dst n)))))))
+
+  (def exp-dump-grads-f32 ((eng int) (dst int) (nel int)) -> i64 !ffi
+    (let ((n (to-u64-sz nel)))
+      (if (fx< n 0) (cu/AT_ERR_BOUNDS)
+        (with-eng-op eng -1 nil nil (lambda () (op/at-op-dump-grads-f32 eng dst n))))))
+
+  ;; Closure-free guarded step helper (eliminates rt_alloc_clo on hot graph-replay step paths).
+  (def- run-step-guarded ((eng int) (req-mode i64) (ids int) (tgts int) (lpo int) (adv int)
+                           (nt int) (lr f64) (sa i64) (om int)) -> i64 !ffi
+    (let ((n (to-u64-sz nt)))
+      (cond
+        ((fx< n 0) (cu/AT_ERR_BOUNDS))
+        ((= eng 0) (cu/AT_ERR_INVALID_ARG))
+        ((not (fx= (st/at-cfg-i32 eng 8) req-mode)) (cu/AT_ERR_INVALID_ARG))
+        ((not (st/at-try-busy-enter eng)) (cu/AT_ERR_INVALID_ARG))
+        (t
+         (let ((rc (cond
+                     ((st/at-eng-is-poisoned eng) (cu/AT_ERR_POISONED))
+                     ((not (fx= (st/at-eng-get-pend-probe eng) 0)) (cu/AT_ERR_INVALID_ARG))
+                     (t
+                      (let ((p (st/at-eng-ctx-enter eng)))
+                        (if (fx< p 0) p
+                          (st/at-eng-ctx-leave eng p
+                            (op/at-op-run-step-common eng ids tgts lpo adv n lr sa om))))))))
+           (st/at-busy-leave eng) rc)))))
+
+  (def exp-step-pretrain ((eng int) (ids int) (tgts int) (nt int) (lr f64) (sa i64) (om int)) -> i64 !ffi
+    (run-step-guarded eng (cu/AT_MODE_PRETRAIN) ids tgts 0 0 nt lr sa om))
+
+  (def exp-step-lora-sft ((eng int) (ids int) (tgts int) (nt int) (lr f64) (sa i64) (om int)) -> i64 !ffi
+    (run-step-guarded eng (cu/AT_MODE_LORA_SFT) ids tgts 0 0 nt lr sa om))
+
+  (def exp-step-grpo ((eng int) (ids int) (tgts int) (lpo int) (adv int) (nt int) (lr f64) (sa i64) (om int)) -> i64 !ffi
+    (run-step-guarded eng (cu/AT_MODE_GRPO) ids tgts lpo adv nt lr sa om))
+
+  (def exp-step-fwd-bwd-only ((eng int) (ids int) (tgts int) (lpo int) (adv int) (nt int) (om int)) -> i64 !ffi
+    (let ((n (to-u64-sz nt)))
+      (if (fx< n 0) (cu/AT_ERR_BOUNDS)
+        (with-eng-op eng -1 t nil (lambda () (op/at-op-fwd-bwd-only eng ids tgts lpo adv n om))))))
+
+  (def exp-apply-optim-only ((eng int) (lr f64) (om int)) -> i64 !ffi
+    (with-eng-op eng -1 nil t (lambda () (op/at-op-apply-optim-only eng lr om))))
+
+  (def exp-discard-grads ((eng int)) -> i64 !ffi
+    (with-eng-op eng -1 nil t (lambda () (op/at-op-discard-grads eng))))
+
+  ;; ============================================================================
+  ;; Pure-Alien 13 FFI Lease-Registry Exports (64-slot generation-checked table)
+  ;; ============================================================================
+  (def- i32-nn? ((v i64)) -> bool (and (fx>= v 0) (fx<= v 2147483647)))
+
+  (def- fill-preset-cfg ((pid i64) (mode i64) (B i64) (seq-t i64) (K i64) (lr i64)
+                         (ckpt i64) (ug i64) (det i64) (fp8 i64) (cfg int)) -> i64 !ffi
+    (cond
+      ((not (and (i32-nn? pid) (i32-nn? mode) (i32-nn? B) (i32-nn? seq-t) (i32-nn? K)
+                 (i32-nn? lr) (i32-nn? ckpt) (i32-nn? ug) (i32-nn? det) (i32-nn? fp8)
+                 (fx>= B 1) (fx>= seq-t 1) (fx>= K 1)))
+       (cu/AT_ERR_INVALID_ARG))
+      ((or (fx> B (fx/ 2147483647 seq-t)) (fx> (fx* B seq-t) (fx/ 2147483647 K)))
+       (cu/AT_ERR_BOUNDS))
+      (t
+       (let* ((M (fx* B seq-t))
+              (cr0 (if (fx= mode (cu/AT_MODE_GRPO)) 512 1024))
+              (cr (if (fx> cr0 M) M cr0)))
+         (cu/c-memset cfg 0 176)
+         (ffi-write-i32 cfg 0 (cu/AT_ABI_VERSION)) (ffi-write-i32 cfg 4 176)
+         (ffi-write-i32 cfg 8 mode) (ffi-write-i32 cfg 12 0) (ffi-write-i32 cfg 52 -100)
+         (ffi-write-i32 cfg 56 B) (ffi-write-i32 cfg 60 seq-t) (ffi-write-i32 cfg 64 K) (ffi-write-i32 cfg 68 cr)
+         (ffi-write-i32 cfg 80 lr) (ffi-write-f32 cfg 108 (if (fx> lr 0) (* 2.0 (f64 lr)) 0.0))
+         (ffi-write-i32 cfg 84 ckpt) (ffi-write-i32 cfg 88 ug) (ffi-write-i32 cfg 92 det) (ffi-write-i32 cfg 96 fp8)
+         (ffi-write-i32 cfg 100 (cu/AT_ROPE_LLAMA3_SMOOTH)) (ffi-write-i32 cfg 104 8192)
+         (ffi-write-f32 cfg 112 1e-5) (ffi-write-f32 cfg 116 500000.0) (ffi-write-f32 cfg 120 8.0)
+         (ffi-write-f32 cfg 124 1.0) (ffi-write-f32 cfg 128 4.0) (ffi-write-f32 cfg 132 0.0)
+         (ffi-write-f32 cfg 136 0.2) (ffi-write-f32 cfg 140 0.04) (ffi-write-f32 cfg 144 0.1)
+         (ffi-write-f32 cfg 148 0.9) (ffi-write-f32 cfg 152 0.95) (ffi-write-f32 cfg 156 1e-8)
+         (ffi-write-f32 cfg 160 1.0) (ffi-write-i64 cfg 168 0)
+         (if (fx= mode (cu/AT_MODE_GRPO))
+           (let ((G (cond ((and (fx>= B 8) (fx= (fxmod B 8) 0)) 8)
+                          ((and (fx>= B 4) (fx= (fxmod B 4) 0)) 4) (t 2))))
+             (ffi-write-i32 cfg 76 G) (ffi-write-i32 cfg 72 (fx/ B G))))
+         (cond
+           ((fx= pid 0)
+            (ffi-write-i32 cfg 16 2) (ffi-write-i32 cfg 20 128) (ffi-write-i32 cfg 24 256)
+            (ffi-write-i32 cfg 28 2) (ffi-write-i32 cfg 32 2) (ffi-write-i32 cfg 36 64)
+            (ffi-write-i32 cfg 40 1024) (ffi-write-i32 cfg 48 1) (ffi-write-i32 cfg 44 0)
+            (ffi-write-i32 cfg 100 (cu/AT_ROPE_NEOX)) (cu/AT_OK))
+           ((fx= pid 1)
+            (ffi-write-i32 cfg 16 16) (ffi-write-i32 cfg 20 2048) (ffi-write-i32 cfg 24 8192)
+            (ffi-write-i32 cfg 28 32) (ffi-write-i32 cfg 32 8) (ffi-write-i32 cfg 36 64)
+            (ffi-write-i32 cfg 40 128256) (ffi-write-i32 cfg 48 1) (ffi-write-i32 cfg 44 0)
+            (ffi-write-f32 cfg 120 32.0) (cu/AT_OK))
+           ((fx= pid 2)
+            (ffi-write-i32 cfg 16 28) (ffi-write-i32 cfg 20 3072) (ffi-write-i32 cfg 24 8192)
+            (ffi-write-i32 cfg 28 24) (ffi-write-i32 cfg 32 8) (ffi-write-i32 cfg 36 128)
+            (ffi-write-i32 cfg 40 128256) (ffi-write-i32 cfg 48 1) (ffi-write-i32 cfg 44 0)
+            (ffi-write-f32 cfg 120 32.0) (cu/AT_OK))
+           ((fx= pid 3)
+            (ffi-write-i32 cfg 16 32) (ffi-write-i32 cfg 20 4096) (ffi-write-i32 cfg 24 14336)
+            (ffi-write-i32 cfg 28 32) (ffi-write-i32 cfg 32 8) (ffi-write-i32 cfg 36 128)
+            (ffi-write-i32 cfg 40 128256) (ffi-write-i32 cfg 48 0) (ffi-write-i32 cfg 44 0)
+            (ffi-write-f32 cfg 120 8.0) (cu/AT_OK))
+           (t (cu/AT_ERR_INVALID_ARG)))))))
+
+  (def- fill-f32-buf ((p int) (i i64) (n i64) (v f64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) v) (fill-f32-buf p (fx+ i 1) n v))))
+
+  (def exp-ffi-create-preset-fp8 ((pid int) (mode int) (B int) (T int) (K int)
+                                  (lr int) (ckpt int) (ug int) (det int) (fp8 int)) -> i64 !ffi
+    (let ((pi (to-i64 pid)) (mi (to-i64 mode)) (bi (to-i64 B)) (ti (to-i64 T)) (ki (to-i64 K))
+          (li (to-i64 lr)) (ci (to-i64 ckpt)) (ui (to-i64 ug)) (di (to-i64 det)) (fi (to-i64 fp8)))
+      (let ((cfg (cu/c-calloc 1 176)) (plan (cu/c-calloc 1 1136)) (out (cu/c-calloc 1 8)))
+        (if (or (= cfg 0) (= plan 0) (= out 0))
+          (progn (cu/c-free cfg) (cu/c-free plan) (cu/c-free out) (cu/AT_ERR_OOM_HOST))
+          (let* ((r0 (fill-preset-cfg pi mi bi ti ki li ci ui di fi cfg))
+                 (r1 (if (fx= r0 0) (exp-compute-plan cfg plan) r0))
+                 (r2 (if (fx= r1 0) (exp-engine-create cfg plan out) r1))
+                 (eng (ffi-read-u64 out 0)))
+            (cu/c-free cfg) (cu/c-free plan) (cu/c-free out)
+            (if (not (fx= r2 0)) r2
+              (let* ((wtoks (fx* ki (fx* bi ti)))
+                     (grpo (fx= mi (cu/AT_MODE_GRPO)))
+                     (ids (cu/c-calloc wtoks 4)) (tgts (cu/c-calloc wtoks 4))
+                     (lpo (if grpo (cu/c-calloc wtoks 4) 0)) (adv (if grpo (cu/c-calloc wtoks 4) 0)))
+                (if (or (= ids 0) (= tgts 0) (and grpo (or (= lpo 0) (= adv 0))))
+                  (progn (cu/c-free ids) (cu/c-free tgts) (cu/c-free lpo) (cu/c-free adv)
+                         (destroy-engine-impl eng) (cu/AT_ERR_OOM_HOST))
+                  (progn
+                    (if grpo (fill-f32-buf lpo 0 wtoks -6.0))
+                    (let ((h (st/at-reg-insert eng ids tgts lpo adv wtoks)))
+                      (if (fx> h 0) h
+                        (progn (cu/c-free ids) (cu/c-free tgts) (cu/c-free lpo) (cu/c-free adv)
+                               (destroy-engine-impl eng) h))))))))))))
+
+  (def exp-ffi-create-preset ((pid int) (mode int) (B int) (T int) (K int)
+                              (lr int) (ckpt int) (ug int) (det int)) -> i64 !ffi
+    (exp-ffi-create-preset-fp8 pid mode B T K lr ckpt ug det 0))
+
+  (def exp-ffi-destroy ((hv int)) -> i64 !ffi
+    (let* ((h (to-i64 hv))
+           (cl (st/at-reg-claim-destroy h)))
+      (if (not (= (at cl 0) 0)) (cu/at-narrow-int (at cl 0))
+        (let ((eng (at cl 1)) (ids (at cl 2)) (tgts (at cl 3)) (lpo (at cl 4)) (adv (at cl 5)) (old-c (cu/at-narrow-int (at cl 6))))
+          (cu/c-free ids) (cu/c-free tgts) (cu/c-free lpo) (cu/c-free adv)
+          (let ((rc (destroy-engine-impl eng))) (cu/c-cancel-on old-c) rc)))))
+
+  (def exp-ffi-window-acquire ((hv int)) -> i64 !ffi
+    (let ((dec (st/at-decode-handle (to-i64 hv))))
+      (if (fx= (at dec 0) 0) (cu/AT_ERR_HANDLE)
+        (let ((idx (at dec 1)) (wg (at dec 2)) (old-c (cu/c-cancel-off)) (mu (cu/at-reg-mu)))
+          (cu/c-mu-lock mu)
+          (let* ((sl (st/at-reg-slot-ptr idx)) (eng (ffi-read-u64 sl (st/SLOT_ENG)))
+                 (gen (st/at-slot-gen-val sl))
+                 (cl (ffi-read-i32 sl (st/SLOT_CLOSING)))
+                 (res (cond
+                        ((or (= eng 0) (not (fx= gen wg)) (not (fx= cl 0))) (cu/AT_ERR_HANDLE))
+                        ((or (not (fx= (ffi-read-i64 sl (st/SLOT_LEASE)) 0))
+                             (not (fx= (ffi-read-i32 sl (st/SLOT_COMMIT)) 0))
+                             (not (st/at-eng-can-acquire-window eng)))
+                         (cu/AT_ERR_INVALID_ARG))
+                        (t (let ((tok (st/at-reg-next-lease)))
+                             (ffi-write-i64 sl (st/SLOT_LEASE) tok) tok)))))
+            (cu/c-mu-unlock mu) (cu/c-cancel-on old-c) res)))))
+
+  (def exp-ffi-window-abort ((hv int) (tokv int)) -> i64 !ffi
+    (let ((dec (st/at-decode-handle (to-i64 hv))) (tok (to-i64 tokv)))
+      (if (or (fx= (at dec 0) 0) (fx<= tok 0)) (cu/AT_ERR_INVALID_ARG)
+        (let ((idx (at dec 1)) (wg (at dec 2)) (old-c (cu/c-cancel-off)) (mu (cu/at-reg-mu)))
+          (cu/c-mu-lock mu)
+          (let* ((sl (st/at-reg-slot-ptr idx)) (eng (ffi-read-u64 sl (st/SLOT_ENG)))
+                 (gen (st/at-slot-gen-val sl))
+                 (cl (ffi-read-i32 sl (st/SLOT_CLOSING)))
+                 (res (cond
+                        ((or (= eng 0) (not (fx= gen wg)) (not (fx= cl 0))) (cu/AT_ERR_HANDLE))
+                        ((or (not (fx= (ffi-read-i64 sl (st/SLOT_LEASE)) tok))
+                             (not (fx= (ffi-read-i32 sl (st/SLOT_COMMIT)) 0)))
+                         (cu/AT_ERR_INVALID_ARG))
+                        (t (ffi-write-i64 sl (st/SLOT_LEASE) 0) (cu/AT_OK)))))
+            (cu/c-mu-unlock mu) (cu/c-cancel-on old-c) res)))))
+
+  (def exp-ffi-window-buf-ptr ((hv int) (tokv int) (fidv int)) -> int !ffi
+    (let ((dec (st/at-decode-handle (to-i64 hv)))
+          (tok (to-i64 tokv))
+          (fid (to-i64 fidv)))
+      (if (or (fx= (at dec 0) 0) (fx<= tok 0))
+        0
+        (let ((idx (at dec 1))
+              (wg (at dec 2))
+              (old-c (cu/c-cancel-off))
+              (mu (cu/at-reg-mu)))
+          (cu/c-mu-lock mu)
+          (let* ((sl (st/at-reg-slot-ptr idx))
+                 (eng (ffi-read-u64 sl (st/SLOT_ENG)))
+                 (gen (st/at-slot-gen-val sl))
+                 (cl (ffi-read-i32 sl (st/SLOT_CLOSING)))
+                 (res
+                   (cond
+                     ((or (= eng 0) (not (fx= gen wg)) (not (fx= cl 0))
+                          (not (fx= (ffi-read-i64 sl (st/SLOT_LEASE)) tok))
+                          (not (fx= (ffi-read-i32 sl (st/SLOT_COMMIT)) 0)))
+                      0)
+                     ((fx= fid 0) (ffi-read-u64 sl (st/SLOT_WIN_IDS)))
+                     ((fx= fid 1) (ffi-read-u64 sl (st/SLOT_WIN_TGTS)))
+                     ((fx= fid 2) (ffi-read-u64 sl (st/SLOT_WIN_LPO)))
+                     ((fx= fid 3) (ffi-read-u64 sl (st/SLOT_WIN_ADV)))
+                     (t 0))))
+            (cu/c-mu-unlock mu)
+            (cu/c-cancel-on old-c)
+            res)))))
+
+  (def exp-ffi-window-buf-cap ((hv int) (fidv int)) -> i64 !ffi
+    (let ((aq (st/at-reg-acquire (to-i64 hv))) (fid (to-i64 fidv)))
+      (if (= (at aq 0) 0) (cu/AT_ERR_HANDLE)
+        (let* ((sl (at aq 1)) (old-c (cu/at-narrow-int (at aq 2))) (wt (ffi-read-i64 sl (st/SLOT_WIN_TOKS)))
+               (res (cond ((or (fx= fid 0) (fx= fid 1)) (fx* wt 4))
+                          ((fx= fid 2) (if (= (ffi-read-u64 sl (st/SLOT_WIN_LPO)) 0) 0 (fx* wt 4)))
+                          ((fx= fid 3) (if (= (ffi-read-u64 sl (st/SLOT_WIN_ADV)) 0) 0 (fx* wt 4)))
+                          (t (cu/AT_ERR_INVALID_ARG)))))
+          (st/at-reg-release sl old-c) res))))
+
+  (def exp-ffi-commit-window ((hv int) (tokv int) (ntv int) (lr f64) (sav int)) -> i64 !ffi
+    (let ((aq (st/at-reg-acquire (to-i64 hv))) (tok (to-i64 tokv)) (nt (to-i64 ntv)))
+      (if (= (at aq 0) 0) (cu/AT_ERR_HANDLE)
+        (let ((sl (at aq 1)) (old-c (cu/at-narrow-int (at aq 2))) (mu (cu/at-reg-mu)))
+          (cu/c-mu-lock mu)
+          (let ((ok (and (fx> tok 0) (fx= (ffi-read-i64 sl (st/SLOT_LEASE)) tok)
+                         (fx= (ffi-read-i32 sl (st/SLOT_COMMIT)) 0))))
+            (if ok (ffi-write-i32 sl (st/SLOT_COMMIT) 1))
+            (cu/c-mu-unlock mu)
+            (if (not ok) (progn (st/at-reg-release sl old-c) (cu/AT_ERR_INVALID_ARG))
+              (let* ((eng (ffi-read-u64 sl (st/SLOT_ENG)))
+                     (wt (ffi-read-i64 sl (st/SLOT_WIN_TOKS)))
+                     (do-s (if (= sav 0) 0 1))
+                     (rc (if (and (cu/at-f64-finite? lr) (not (f64< lr 0.0)) (fx= nt wt))
+                           (let ((mode (st/at-cfg-i32 eng 8))
+                                 (ids (ffi-read-u64 sl (st/SLOT_WIN_IDS)))
+                                 (tgts (ffi-read-u64 sl (st/SLOT_WIN_TGTS)))
+                                 (lpo (ffi-read-u64 sl (st/SLOT_WIN_LPO)))
+                                 (adv (ffi-read-u64 sl (st/SLOT_WIN_ADV))))
+                             (cond ((fx= mode (cu/AT_MODE_PRETRAIN)) (exp-step-pretrain eng ids tgts nt lr do-s 0))
+                                   ((fx= mode (cu/AT_MODE_LORA_SFT)) (exp-step-lora-sft eng ids tgts nt lr do-s 0))
+                                   (t (exp-step-grpo eng ids tgts lpo adv nt lr do-s 0))))
+                           (cu/AT_ERR_INVALID_ARG))))
+                (cu/c-mu-lock mu)
+                (ffi-write-i32 sl (st/SLOT_COMMIT) 0)
+                (if (fx= (ffi-read-i64 sl (st/SLOT_LEASE)) tok) (ffi-write-i64 sl (st/SLOT_LEASE) 0))
+                (cu/c-mu-unlock mu)
+                (st/at-reg-release sl old-c) rc)))))))
+
+  (def exp-ffi-sync ((hv int)) -> i64 !ffi
+    (let ((aq (st/at-reg-acquire (to-i64 hv))))
+      (if (= (at aq 0) 0) (cu/AT_ERR_HANDLE)
+        (let* ((sl (at aq 1)) (rc (exp-engine-sync (ffi-read-u64 sl (st/SLOT_ENG)))))
+          (st/at-reg-release sl (cu/at-narrow-int (at aq 2))) rc))))
+
+  (def exp-ffi-last-metric ((hv int) (fidv int)) -> f64 !ffi
+    (let ((aq (st/at-reg-acquire (to-i64 hv))) (fid (to-i64 fidv)))
+      (if (= (at aq 0) 0) 0.0
+        (let* ((sl (at aq 1)) (eng (ffi-read-u64 sl (st/SLOT_ENG)))
+               (mu (+ eng (st/ENG_STATE_MU))) (m (+ eng (st/ENG_LAST_MET))))
+          (cu/c-mu-lock mu)
+          (let ((val (cond ((fx= fid 0) (ffi-read-f64 m 0)) ((fx= fid 1) (ffi-read-f64 m 8))
+                           ((fx= fid 2) (ffi-read-f64 m 16)) ((fx= fid 3) (ffi-read-f64 m 24))
+                           ((fx= fid 4) (ffi-read-f64 m 32)) ((fx= fid 5) (ffi-read-f64 m 40))
+                           ((fx= fid 6) (ffi-read-f64 m 48)) ((fx= fid 7) (ffi-read-f64 m 56))
+                           ((fx= fid 8) (f64 (ffi-read-i64 m 64))) ((fx= fid 9) (f64 (ffi-read-i64 m 72)))
+                           ((fx= fid 10) (f64 (ffi-read-i64 m 80))) ((fx= fid 11) (f64 (ffi-read-i32 m 88)))
+                           ((fx= fid 12) (f64 (ffi-read-i32 m 92))) ((fx= fid 13) (f64 (ffi-read-i32 m 96)))
+                           (t 0.0))))
+            (cu/c-mu-unlock mu) (st/at-reg-release sl (cu/at-narrow-int (at aq 2))) val)))))
+
+  (def exp-ffi-vram-stat ((hv int) (fidv int)) -> i64 !ffi
+    (let ((aq (st/at-reg-acquire (to-i64 hv))) (fid (to-i64 fidv)))
+      (if (= (at aq 0) 0) (cu/AT_ERR_HANDLE)
+        (let* ((sl (at aq 1)) (eng (ffi-read-u64 sl (st/SLOT_ENG)))
+               (vs (+ eng (st/ENG_VRAM_ST)))
+               (val (cond ((and (fx>= fid 0) (fx<= fid 6)) (ffi-read-i64 vs (fx* fid 8)))
+                          (t (cu/AT_ERR_INVALID_ARG)))))
+          (st/at-reg-release sl (cu/at-narrow-int (at aq 2))) val))))
+
+  (def exp-ffi-init-weights ((hv int) (seed int)) -> i64 !ffi
+    (let ((aq (st/at-reg-acquire (to-i64 hv))))
+      (if (= (at aq 0) 0) (cu/AT_ERR_HANDLE)
+        (let* ((sl (at aq 1)) (rc (exp-init-weights (ffi-read-u64 sl (st/SLOT_ENG)) seed)))
+          (st/at-reg-release sl (cu/at-narrow-int (at aq 2))) rc))))
+
+  ;; Allocation-free 4x16-bit limb Knuth MMIX 64-bit LCG: (s * 6364136223846793005 + 1442695040888963407) mod 2^64.
+  ;; Zero heap bigint allocations per token; bit-exact (s >> 33) % V via ((s3 << 15) | (s2 >> 1)) % V.
+  (def- fill-synth-loop ((ids int) (tgts int) (lpo int) (adv int) (i i64) (N i64) (V i64) (grpo bool)
+                         (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64 !ffi
+    (if (fx>= i N) 0
+      (let* ((u0 (fx+ (fx* s0 32557) 33103))
+             (a0 (fxand u0 65535)) (k0 (fxshr u0 16))
+             (u1 (fx+ (fx+ (fx* s0 19605) (fx* s1 32557)) (fx+ 63335 k0)))
+             (a1 (fxand u1 65535)) (k1 (fxshr u1 16))
+             (u2 (fx+ (fx+ (fx+ (fx* s0 62509) (fx* s1 19605)) (fx* s2 32557)) (fx+ 31614 k1)))
+             (a2 (fxand u2 65535)) (k2 (fxshr u2 16))
+             (u3 (fx+ (fx+ (fx+ (fx* s0 22609) (fx* s1 62509)) (fx+ (fx* s2 19605) (fx* s3 32557))) (fx+ 5125 k2)))
+             (a3 (fxand u3 65535))
+             (id (fxmod (fxor (fxshl a3 15) (fxshr a2 1)) V))
+             (v0 (fx+ (fx* a0 32557) 33103))
+             (b0 (fxand v0 65535)) (m0 (fxshr v0 16))
+             (v1 (fx+ (fx+ (fx* a0 19605) (fx* a1 32557)) (fx+ 63335 m0)))
+             (b1 (fxand v1 65535)) (m1 (fxshr v1 16))
+             (v2 (fx+ (fx+ (fx+ (fx* a0 62509) (fx* a1 19605)) (fx* a2 32557)) (fx+ 31614 m1)))
+             (b2 (fxand v2 65535)) (m2 (fxshr v2 16))
+             (v3 (fx+ (fx+ (fx+ (fx* a0 22609) (fx* a1 62509)) (fx+ (fx* a2 19605) (fx* a3 32557))) (fx+ 5125 m2)))
+             (b3 (fxand v3 65535))
+             (tg (fxmod (fxor (fxshl b3 15) (fxshr b2 1)) V))
+             (off (fx* i 4)))
+        (ffi-write-i32 ids off id) (ffi-write-i32 tgts off tg)
+        (if grpo (progn (ffi-write-f32 lpo off -11.7) (ffi-write-f32 adv off (if (fx= (fxand i 1) 0) 0.5 -0.5))))
+        (fill-synth-loop ids tgts lpo adv (fx+ i 1) N V grpo b0 b1 b2 b3))))
+
+  (def exp-ffi-step-synthetic ((hv int) (step-idx int) (lr f64) (sav int)) -> i64 !ffi
+    (if (or (not (cu/at-f64-finite? lr)) (f64< lr 0.0)) (cu/AT_ERR_INVALID_ARG)
+      (let ((tok (exp-ffi-window-acquire hv)))
+        (if (fx<= tok 0) tok
+          (let ((aq (st/at-reg-acquire (to-i64 hv))))
+            (if (= (at aq 0) 0) (progn (exp-ffi-window-abort hv tok) (cu/AT_ERR_HANDLE))
+              (let* ((sl (at aq 1)) (eng (ffi-read-u64 sl (st/SLOT_ENG)))
+                     (N (ffi-read-i64 sl (st/SLOT_WIN_TOKS))) (V (st/at-cfg-i32 eng 40))
+                     (grpo (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_GRPO)))
+                     (u (mod (+ (* step-idx 6364136223846793005) 1442695040888963407) 18446744073709551616))
+                     (s0 (cu/at-narrow-int (mod u 65536)))
+                     (q1 (/ u 65536))
+                     (s1 (cu/at-narrow-int (mod q1 65536)))
+                     (q2 (/ q1 65536))
+                     (s2 (cu/at-narrow-int (mod q2 65536)))
+                     (s3 (cu/at-narrow-int (mod (/ q2 65536) 65536))))
+                (fill-synth-loop (ffi-read-u64 sl (st/SLOT_WIN_IDS)) (ffi-read-u64 sl (st/SLOT_WIN_TGTS))
+                                 (ffi-read-u64 sl (st/SLOT_WIN_LPO)) (ffi-read-u64 sl (st/SLOT_WIN_ADV))
+                                 0 N V grpo s0 s1 s2 s3)
+                (st/at-reg-release sl (cu/at-narrow-int (at aq 2)))
+                (exp-ffi-commit-window hv tok N lr sav))))))))
+
+  ;; Exact 32 public C-ABI v2 exports matching alien_train_cuda.h & at_exports.map
+  (export-c "at_compute_plan" exp-compute-plan ((cfg c-ptr) (out_plan c-ptr)) -> i32)
+  (export-c "at_engine_create" exp-engine-create ((cfg c-ptr) (plan c-ptr) (out_eng c-ptr)) -> i32)
+  (export-c "at_engine_destroy" exp-engine-destroy ((eng c-ptr)) -> i32)
+  (export-c "at_engine_sync" exp-engine-sync ((eng c-ptr)) -> i32)
+  (export-c "at_engine_get_vram_stats" exp-get-vram-stats ((eng c-ptr) (out_stats c-ptr)) -> i32)
+  (export-c "at_engine_get_last_metrics" exp-get-last-metrics ((eng c-ptr) (out_metrics c-ptr)) -> i32)
+  (export-c "at_engine_init_weights" exp-init-weights ((eng c-ptr) (seed u64)) -> i32)
+  (export-c "at_engine_load_weights_f32" exp-load-weights-f32 ((eng c-ptr) (flat_params c-ptr) (num_elems u64)) -> i32)
+  (export-c "at_engine_dump_weights_f32" exp-dump-weights-f32 ((eng c-ptr) (flat_params c-ptr) (num_elems u64)) -> i32)
+  (export-c "at_engine_load_base_bf16" exp-load-base-bf16 ((eng c-ptr) (base_bf16 c-ptr) (num_elems u64)) -> i32)
+  (export-c "at_engine_load_lora_f32" exp-load-lora-f32 ((eng c-ptr) (lora_params c-ptr) (num_elems u64)) -> i32)
+  (export-c "at_engine_dump_lora_f32" exp-dump-lora-f32 ((eng c-ptr) (lora_params c-ptr) (num_elems u64)) -> i32)
+  (export-c "at_engine_dump_grads_f32" exp-dump-grads-f32 ((eng c-ptr) (flat_grads c-ptr) (num_elems u64)) -> i32)
+  (export-c "at_engine_step_pretrain" exp-step-pretrain ((eng c-ptr) (ids c-ptr) (tgts c-ptr) (nt u64) (lr f32) (sa i32) (om c-ptr)) -> i32)
+  (export-c "at_engine_step_lora_sft" exp-step-lora-sft ((eng c-ptr) (ids c-ptr) (tgts c-ptr) (nt u64) (lr f32) (sa i32) (om c-ptr)) -> i32)
+  (export-c "at_engine_step_grpo" exp-step-grpo ((eng c-ptr) (ids c-ptr) (tgts c-ptr) (lpo c-ptr) (adv c-ptr) (nt u64) (lr f32) (sa i32) (om c-ptr)) -> i32)
+  (export-c "at_engine_step_fwd_bwd_only" exp-step-fwd-bwd-only ((eng c-ptr) (ids c-ptr) (tgts c-ptr) (lpo c-ptr) (adv c-ptr) (nt u64) (om c-ptr)) -> i32)
+  (export-c "at_engine_apply_optim_only" exp-apply-optim-only ((eng c-ptr) (lr f32) (om c-ptr)) -> i32)
+  (export-c "at_engine_discard_grads" exp-discard-grads ((eng c-ptr)) -> i32)
+  (export-c "at_ffi_create_preset" exp-ffi-create-preset ((pid i64) (mode i64) (B i64) (T i64) (K i64) (lr i64) (ckpt i64) (ug i64) (det i64)) -> i64)
+  (export-c "at_ffi_create_preset_fp8" exp-ffi-create-preset-fp8 ((pid i64) (mode i64) (B i64) (T i64) (K i64) (lr i64) (ckpt i64) (ug i64) (det i64) (fp8 i64)) -> i64)
+  (export-c "at_ffi_destroy" exp-ffi-destroy ((h i64)) -> i64)
+  (export-c "at_ffi_window_acquire" exp-ffi-window-acquire ((h i64)) -> i64)
+  (export-c "at_ffi_window_abort" exp-ffi-window-abort ((h i64) (tok i64)) -> i64)
+  (export-c "at_ffi_window_buf_ptr" exp-ffi-window-buf-ptr ((h i64) (tok i64) (fid i64)) -> c-ptr)
+  (export-c "at_ffi_window_buf_cap" exp-ffi-window-buf-cap ((h i64) (fid i64)) -> i64)
+  (export-c "at_ffi_commit_window" exp-ffi-commit-window ((h i64) (tok i64) (nt i64) (lr f64) (sa i64)) -> i64)
+  (export-c "at_ffi_sync" exp-ffi-sync ((h i64)) -> i64)
+  (export-c "at_ffi_last_metric" exp-ffi-last-metric ((h i64) (fid i64)) -> f64)
+  (export-c "at_ffi_vram_stat" exp-ffi-vram-stat ((h i64) (fid i64)) -> i64)
+  (export-c "at_ffi_init_weights" exp-ffi-init-weights ((h i64) (seed i64)) -> i64)
+  (export-c "at_ffi_step_synthetic" exp-ffi-step-synthetic ((h i64) (step_idx i64) (lr f64) (sa i64)) -> i64))

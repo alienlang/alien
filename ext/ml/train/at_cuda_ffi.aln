@@ -1,0 +1,365 @@
+;;; ext/ml/train/at_cuda_ffi.aln -- CUDA Driver API, cuBLASLt, Alien-S arena leaves & libc FFI for AlienTrain.
+;;;
+;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY, +0 C LOC) and at_arena_leaves.o.
+;;; Zero nvcc, zero libcudart.
+
+(module at_cuda_ffi
+  (export
+    AT_ABI_VERSION AT_ALIGN_BYTES AT_ALIGN_ELEMS AT_LAYER_WORK_BUFS AT_HEAD_WORK_BUFS
+    AT_RMS_BWD_CTAS AT_EMBED_BWD_CTAS AT_NORM_PART_CTAS AT_CUBLASLT_WORKSPACE_BYTES
+    AT_MODE_PRETRAIN AT_MODE_LORA_SFT AT_MODE_GRPO AT_CKPT_NONE AT_CKPT_FULL_LAYER
+    AT_ROPE_NEOX AT_ROPE_LLAMA3_SMOOTH AT_FFI_MAX_HANDLES
+    AT_OK AT_ERR_INVALID_ARG AT_ERR_ABI_MISMATCH AT_ERR_PLAN_INVALID AT_ERR_VRAM_EXCEEDED
+    AT_ERR_BOUNDS AT_ERR_UNSUPPORTED AT_ERR_CUDA AT_ERR_CUBLAS AT_ERR_NONFINITE
+    AT_ERR_POISONED AT_ERR_HANDLE AT_ERR_OOM_HOST AT_ERR_BUSY
+    AT_LW_X_NORM1 AT_LW_X_MID AT_LW_X_NORM2 AT_LW_INV_RMS1 AT_LW_INV_RMS2
+    AT_LW_QKV AT_LW_DQKV AT_LW_ATTN_O AT_LW_ATTN_PROJ AT_LW_MLP_PROJ
+    AT_LW_FA_M AT_LW_FA_LOGL AT_LW_FA_DELTA AT_LW_DQ_ACC AT_LW_DK_ACC AT_LW_DV_ACC
+    AT_LW_GU AT_LW_DGU AT_LW_ACT AT_LW_D_ACT AT_LW_D_ATTN_O AT_LW_D_XNORM AT_LW_RMS_PART
+    AT_LW_U_QKV AT_LW_U_O AT_LW_U_GU AT_LW_U_DOWN AT_LW_LORA_DU
+    AT_LW_Q_RAW AT_LW_K_RAW AT_LW_INV_Q AT_LW_INV_K
+    AT_HW_LOGITS_C AT_HW_DLOGITS_C
+    AT_FP8_SLOT_XNORM1_0 AT_FP8_SLOT_XNORM1_1 AT_FP8_SLOT_ATTN_O AT_FP8_SLOT_XNORM2
+    AT_FP8_SLOT_ACT AT_FP8_SLOT_DY_DOWN AT_FP8_SLOT_DY_GU AT_FP8_SLOT_DY_O AT_FP8_SLOT_DY_QKV
+    AT_BF16_MAX
+    c-calloc c-free c-memcpy c-memset c-memcmp c-getenv c-pow c-cos c-sin c-sqrt c-mono-ms c-mono-ms-at
+    c-mu-init c-mu-destroy c-mu-lock c-mu-unlock c-cv-wait c-cv-broadcast
+    c-cancel-off c-cancel-on at-reg-mu at-reg-cv at-reg-buf
+    as-validate-config as-compute-sublayouts as-compute-plan
+    cu-init cu-dev-get cu-dev-attr cu-prim-retain cu-prim-release
+    cu-ctx-get cu-ctx-push cu-ctx-pop cu-ctx-pop-at cu-mem-info
+    cu-alloc cu-free cu-alloc-host cu-free-host cu-memset-d8 cu-memset-async
+    cu-htod-async cu-dtoh cu-dtoh-async
+    cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev cu-stream-is-capturing
+    cu-ev-new cu-ev-new-timed cu-ev-del cu-ev-rec cu-ev-sync cu-ev-elapsed
+    cu-graph-begin cu-graph-end-at cu-graph-del cu-graph-inst-at cu-graph-upload cu-graph-launch cu-graph-exec-del
+    c-lt-create c-lt-destroy c-lt-desc-new c-lt-desc-set c-lt-desc-del
+    c-lt-lay-new c-lt-lay-del c-lt-pref-new c-lt-pref-set c-lt-pref-del c-lt-heur c-lt-matmul
+    at-drv-pin-mod at-drv-launch
+    at-f64-finite? at-f32-finite? at-f32->u32 at-u32->f32 at-ptr-align-cap at-encode-align at-narrow-int)
+
+  ;; Public C-ABI v2 constants (matching alien_train_cuda.h)
+  (def AT_ABI_VERSION () -> i64 2)
+  (def AT_ALIGN_BYTES () -> i64 256)
+  (def AT_ALIGN_ELEMS () -> i64 128)
+  (def AT_LAYER_WORK_BUFS () -> i64 32)
+  (def AT_HEAD_WORK_BUFS () -> i64 2)
+  (def AT_RMS_BWD_CTAS () -> i64 108)
+  (def AT_EMBED_BWD_CTAS () -> i64 256)
+  (def AT_NORM_PART_CTAS () -> i64 256)
+  (def AT_CUBLASLT_WORKSPACE_BYTES () -> i64 33554432)
+
+  (def AT_MODE_PRETRAIN () -> i64 0)
+  (def AT_MODE_LORA_SFT () -> i64 1)
+  (def AT_MODE_GRPO () -> i64 2)
+  (def AT_CKPT_NONE () -> i64 0)
+  (def AT_CKPT_FULL_LAYER () -> i64 1)
+  (def AT_ROPE_NEOX () -> i64 0)
+  (def AT_ROPE_LLAMA3_SMOOTH () -> i64 1)
+  (def AT_FFI_MAX_HANDLES () -> i64 64)
+
+  (def AT_OK () -> i64 0)
+  (def AT_ERR_INVALID_ARG () -> i64 -1)
+  (def AT_ERR_ABI_MISMATCH () -> i64 -2)
+  (def AT_ERR_PLAN_INVALID () -> i64 -3)
+  (def AT_ERR_VRAM_EXCEEDED () -> i64 -4)
+  (def AT_ERR_BOUNDS () -> i64 -5)
+  (def AT_ERR_UNSUPPORTED () -> i64 -6)
+  (def AT_ERR_CUDA () -> i64 -7)
+  (def AT_ERR_CUBLAS () -> i64 -8)
+  (def AT_ERR_NONFINITE () -> i64 -9)
+  (def AT_ERR_POISONED () -> i64 -10)
+  (def AT_ERR_HANDLE () -> i64 -11)
+  (def AT_ERR_OOM_HOST () -> i64 -12)
+  (def AT_ERR_BUSY () -> i64 -13)
+
+  (def AT_LW_X_NORM1 () -> i64 0)
+  (def AT_LW_X_MID () -> i64 1)
+  (def AT_LW_X_NORM2 () -> i64 2)
+  (def AT_LW_INV_RMS1 () -> i64 3)
+  (def AT_LW_INV_RMS2 () -> i64 4)
+  (def AT_LW_QKV () -> i64 5)
+  (def AT_LW_DQKV () -> i64 6)
+  (def AT_LW_ATTN_O () -> i64 7)
+  (def AT_LW_ATTN_PROJ () -> i64 8)
+  (def AT_LW_MLP_PROJ () -> i64 9)
+  (def AT_LW_FA_M () -> i64 10)
+  (def AT_LW_FA_LOGL () -> i64 11)
+  (def AT_LW_FA_DELTA () -> i64 12)
+  (def AT_LW_DQ_ACC () -> i64 13)
+  (def AT_LW_DK_ACC () -> i64 14)
+  (def AT_LW_DV_ACC () -> i64 15)
+  (def AT_LW_GU () -> i64 16)
+  (def AT_LW_DGU () -> i64 17)
+  (def AT_LW_ACT () -> i64 18)
+  (def AT_LW_D_ACT () -> i64 19)
+  (def AT_LW_D_ATTN_O () -> i64 20)
+  (def AT_LW_D_XNORM () -> i64 21)
+  (def AT_LW_RMS_PART () -> i64 22)
+  (def AT_LW_U_QKV () -> i64 23)
+  (def AT_LW_U_O () -> i64 24)
+  (def AT_LW_U_GU () -> i64 25)
+  (def AT_LW_U_DOWN () -> i64 26)
+  (def AT_LW_LORA_DU () -> i64 27)
+  (def AT_LW_Q_RAW () -> i64 28)
+  (def AT_LW_K_RAW () -> i64 29)
+  (def AT_LW_INV_Q () -> i64 30)
+  (def AT_LW_INV_K () -> i64 31)
+  (def AT_HW_LOGITS_C () -> i64 0)
+  (def AT_HW_DLOGITS_C () -> i64 1)
+
+  (def AT_FP8_SLOT_XNORM1_0 () -> i64 0)
+  (def AT_FP8_SLOT_XNORM1_1 () -> i64 1)
+  (def AT_FP8_SLOT_ATTN_O () -> i64 2)
+  (def AT_FP8_SLOT_XNORM2 () -> i64 3)
+  (def AT_FP8_SLOT_ACT () -> i64 4)
+  (def AT_FP8_SLOT_DY_DOWN () -> i64 5)
+  (def AT_FP8_SLOT_DY_GU () -> i64 6)
+  (def AT_FP8_SLOT_DY_O () -> i64 7)
+  (def AT_FP8_SLOT_DY_QKV () -> i64 8)
+
+  (def AT_BF16_MAX () -> f64 3.38953139e38)
+
+  ;; POSIX libc & pthread bindings
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c x-getenv "getenv" ((k c-str)) -> c-ptr)
+  (extern-c x-pow "pow" ((a f64) (b f64)) -> f64)
+  (extern-c x-cos "cos" ((x f64)) -> f64)
+  (extern-c x-sin "sin" ((x f64)) -> f64)
+  (extern-c x-sqrt "sqrt" ((x f64)) -> f64)
+  (extern-c x-clock "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+  (extern-c x-mu-init "pthread_mutex_init" ((m c-ptr) (a c-ptr)) -> i32)
+  (extern-c x-mu-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c x-mu-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c x-mu-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c x-cv-wait "pthread_cond_wait" ((cv c-ptr) (m c-ptr)) -> i32)
+  (extern-c x-cv-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+
+  ;; Shared h100_cu_driver.c hidden helpers (+0 C LOC)
+  (extern-c x-reg-mu "h100_cu_reg_mu" () -> c-ptr)
+  (extern-c x-reg-cv "h100_cu_reg_cv" () -> c-ptr)
+  (extern-c x-reg-buf "h100_cu_reg_buf" () -> c-ptr)
+  (extern-c x-cancel-off "h100_cu_cancel_off" () -> i32)
+  (extern-c x-cancel-on "h100_cu_cancel_on" ((old i32)) -> void)
+  (extern-c x-pin-mod "h100_cu_pin_mod" ((mid i32) (ptx c-str) (st c-ptr)) -> i64)
+  (extern-c x-launch "h100_cu_launch"
+    ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
+
+  ;; Freestanding Alien-S arena planner leaves (at_arena_leaves.o)
+  (extern-c x-as-val "at_as_validate_config" ((cfg c-ptr) (n i64)) -> i64)
+  (extern-c x-as-sub "at_as_compute_sublayouts" ((cfg c-ptr) (cn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c x-as-plan "at_as_compute_plan" ((cfg c-ptr) (cn i64) (sub c-ptr) (sn i64) (pl c-ptr) (pn i64)) -> i64)
+
+  ;; CUDA Driver API (libcuda.so.1; zero libcudart)
+  (extern-c x-cu-init "cuInit" ((f u32)) -> i32)
+  (extern-c x-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+  (extern-c x-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c x-cu-prim-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c x-cu-prim-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c x-cu-ctx-get "cuCtxGetCurrent" ((out c-ptr)) -> i32)
+  (extern-c x-cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
+  (extern-c x-cu-ctx-pop "cuCtxPopCurrent_v2" ((out c-ptr)) -> i32)
+  (extern-c x-cu-mem-info "cuMemGetInfo_v2" ((fr c-ptr) (tot c-ptr)) -> i32)
+  (extern-c x-cu-alloc "cuMemAlloc_v2" ((out c-ptr) (nb u64)) -> i32)
+  (extern-c x-cu-free "cuMemFree_v2" ((p u64)) -> i32)
+  (extern-c x-cu-alloc-h "cuMemAllocHost_v2" ((out c-ptr) (nb u64)) -> i32)
+  (extern-c x-cu-free-h "cuMemFreeHost" ((p c-ptr)) -> i32)
+  (extern-c x-cu-memset "cuMemsetD8_v2" ((p u64) (v i32) (nb u64)) -> i32)
+  (extern-c x-cu-memset-a "cuMemsetD8Async" ((p u64) (v i32) (nb u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-htod-a "cuMemcpyHtoDAsync_v2" ((d u64) (s c-ptr) (nb u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-dtoh "cuMemcpyDtoH_v2" ((d c-ptr) (s u64) (nb u64)) -> i32)
+  (extern-c x-cu-dtoh-a "cuMemcpyDtoHAsync_v2" ((d c-ptr) (s u64) (nb u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-st-new "cuStreamCreate" ((out c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-st-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-wait "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-st-iscap "cuStreamIsCapturing" ((st c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-cu-ev-new "cuEventCreate" ((out c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-ev-del "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-elap "cuEventElapsedTime" ((ms c-ptr) (e0 c-ptr) (e1 c-ptr)) -> i32)
+  (extern-c x-cu-g-beg "cuStreamBeginCapture_v2" ((st c-ptr) (mode i32)) -> i32)
+  (extern-c x-cu-g-end "cuStreamEndCapture" ((st c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-cu-g-del "cuGraphDestroy" ((g c-ptr)) -> i32)
+  (extern-c x-cu-g-inst "cuGraphInstantiateWithFlags" ((out c-ptr) (g c-ptr) (f u64)) -> i32)
+  (extern-c x-cu-g-up "cuGraphUpload" ((ge c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-g-run "cuGraphLaunch" ((ge c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-ge-del "cuGraphExecDestroy" ((ge c-ptr)) -> i32)
+
+  ;; cuBLASLt (libcublasLt.so)
+  (extern-c x-lt-new "cublasLtCreate" ((out c-ptr)) -> i32)
+  (extern-c x-lt-del "cublasLtDestroy" ((h c-ptr)) -> i32)
+  (extern-c x-lt-desc-new "cublasLtMatmulDescCreate" ((out c-ptr) (ct i32) (st i32)) -> i32)
+  (extern-c x-lt-desc-set "cublasLtMatmulDescSetAttribute" ((d c-ptr) (a i32) (b c-ptr) (sz u64)) -> i32)
+  (extern-c x-lt-desc-del "cublasLtMatmulDescDestroy" ((d c-ptr)) -> i32)
+  (extern-c x-lt-lay-new "cublasLtMatrixLayoutCreate" ((out c-ptr) (dt i32) (r u64) (c u64) (ld i64)) -> i32)
+  (extern-c x-lt-lay-del "cublasLtMatrixLayoutDestroy" ((l c-ptr)) -> i32)
+  (extern-c x-lt-pref-new "cublasLtMatmulPreferenceCreate" ((out c-ptr)) -> i32)
+  (extern-c x-lt-pref-set "cublasLtMatmulPreferenceSetAttribute" ((p c-ptr) (a i32) (b c-ptr) (sz u64)) -> i32)
+  (extern-c x-lt-pref-del "cublasLtMatmulPreferenceDestroy" ((p c-ptr)) -> i32)
+  (extern-c x-lt-heur "cublasLtMatmulAlgoGetHeuristic"
+    ((h c-ptr) (op c-ptr) (la c-ptr) (lb c-ptr) (lc c-ptr) (ld c-ptr) (pr c-ptr) (req i32) (res c-ptr) (ret c-ptr)) -> i32)
+  (extern-c x-lt-mm "cublasLtMatmul"
+    ((h c-ptr) (op c-ptr) (al c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr) (be c-ptr)
+     (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr) (algo c-ptr) (ws c-ptr) (wsb u64) (st c-ptr)) -> i32)
+
+  ;; Clean wrappers
+  (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
+  (def c-free ((p int)) -> i64 !ffi (if (= p 0) 0 (progn (x-free p) 0)))
+  (def c-memcpy ((d int) (s int) (n i64)) -> int !ffi (if (fx<= n 0) d (x-memcpy d s n)))
+  (def c-memset ((d int) (v i64) (n i64)) -> int !ffi (if (fx<= n 0) d (x-memset d v n)))
+  (def c-memcmp ((a int) (b int) (n i64)) -> i64 !ffi (if (fx<= n 0) 0 (x-memcmp a b n)))
+  (def c-getenv ((k str)) -> int !ffi (x-getenv k))
+  (def c-pow ((a f64) (b f64)) -> f64 !ffi (x-pow a b))
+  (def c-cos ((x f64)) -> f64 !ffi (x-cos x))
+  (def c-sin ((x f64)) -> f64 !ffi (x-sin x))
+  (def c-sqrt ((x f64)) -> f64 !ffi (x-sqrt x))
+
+  (def c-mono-ms-at ((ts int)) -> f64 !ffi
+    (let* ((_ (x-clock 1 ts))
+           (sec (ffi-read-i64 ts 0)) (ns (ffi-read-i64 ts 8)))
+      (+ (* (f64 sec) 1000.0) (* (f64 ns) 1e-6))))
+
+  (def c-mono-ms () -> f64 !ffi
+    (let ((ts (x-calloc 1 16)))
+      (if (= ts 0) 0.0
+        (let ((v (c-mono-ms-at ts))) (x-free ts) v))))
+
+  (def c-mu-init ((m int)) -> i64 !ffi (x-mu-init m 0))
+  (def c-mu-destroy ((m int)) -> i64 !ffi (x-mu-destroy m))
+  (def c-mu-lock ((m int)) -> i64 !ffi (x-mu-lock m))
+  (def c-mu-unlock ((m int)) -> i64 !ffi (x-mu-unlock m))
+  (def c-cv-wait ((cv int) (m int)) -> i64 !ffi (x-cv-wait cv m))
+  (def c-cv-broadcast ((cv int)) -> i64 !ffi (x-cv-broadcast cv))
+  (def c-cancel-off () -> i64 !ffi (x-cancel-off))
+  (def c-cancel-on ((old i64)) -> i64 !ffi (progn (x-cancel-on old) 0))
+  (def at-reg-mu () -> int !ffi (x-reg-mu))
+  (def at-reg-cv () -> int !ffi (x-reg-cv))
+  (def at-reg-buf () -> int !ffi (x-reg-buf))
+
+  (def as-validate-config ((cfg int)) -> i64 !ffi (x-as-val cfg 176))
+  (def as-compute-sublayouts ((cfg int) (sub int)) -> i64 !ffi (x-as-sub cfg 176 sub 672))
+  (def as-compute-plan ((cfg int) (sub int) (pl int)) -> i64 !ffi (x-as-plan cfg 176 sub 672 pl 1136))
+
+  ;; CUDA Driver API wrappers
+  (def cu-init () -> i64 !ffi (x-cu-init 0))
+  (def cu-dev-get ((ord i64)) -> (pair i64 i64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-dev-get b ord)) (v (ffi-read-i32 b 0))) (x-free b) (cons r v)))))
+  (def cu-dev-attr ((attr i64) (dev i64)) -> (pair i64 i64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-dev-attr b attr dev)) (v (ffi-read-i32 b 0))) (x-free b) (cons r v)))))
+  (def cu-prim-retain ((dev i64)) -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-prim-ret b dev)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  (def cu-prim-release ((dev i64)) -> i64 !ffi (x-cu-prim-rel dev))
+  (def cu-ctx-get () -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-ctx-get b)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  (def cu-ctx-push ((ctx int)) -> i64 !ffi (x-cu-ctx-push ctx))
+  (def cu-ctx-pop-at ((scr int)) -> i64 !ffi (x-cu-ctx-pop scr))
+  (def cu-ctx-pop () -> i64 !ffi
+    (let ((b (x-calloc 1 8))) (if (= b 0) -1 (let ((r (x-cu-ctx-pop b))) (x-free b) r))))
+  (def cu-mem-info () -> (vec i64) !ffi
+    (let ((b (x-calloc 2 8)))
+      (if (= b 0) (vec -1 0 0)
+        (let* ((r (x-cu-mem-info b (+ b 8))) (fr (ffi-read-i64 b 0)) (tot (ffi-read-i64 b 8)))
+          (x-free b) (vec r fr tot)))))
+  (def cu-alloc ((nb i64)) -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-alloc b nb)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  (def cu-free ((p int)) -> i64 !ffi (if (= p 0) 0 (x-cu-free p)))
+  (def cu-alloc-host ((nb i64)) -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-alloc-h b nb)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  (def cu-free-host ((p int)) -> i64 !ffi (if (= p 0) 0 (x-cu-free-h p)))
+  (def cu-memset-d8 ((p int) (v i64) (nb i64)) -> i64 !ffi (if (fx<= nb 0) 0 (x-cu-memset p v nb)))
+  (def cu-memset-async ((p int) (v i64) (nb i64) (st int)) -> i64 !ffi (if (fx<= nb 0) 0 (x-cu-memset-a p v nb st)))
+  (def cu-htod-async ((d int) (s int) (nb i64) (st int)) -> i64 !ffi (if (fx<= nb 0) 0 (x-cu-htod-a d s nb st)))
+  (def cu-dtoh ((d int) (s int) (nb i64)) -> i64 !ffi (if (fx<= nb 0) 0 (x-cu-dtoh d s nb)))
+  (def cu-dtoh-async ((d int) (s int) (nb i64) (st int)) -> i64 !ffi (if (fx<= nb 0) 0 (x-cu-dtoh-a d s nb st)))
+  (def cu-stream-new () -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-st-new b 1)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  (def cu-stream-del ((st int)) -> i64 !ffi (if (= st 0) 0 (x-cu-st-del st)))
+  (def cu-stream-sync ((st int)) -> i64 !ffi (if (= st 0) 0 (x-cu-st-sync st)))
+  (def cu-stream-wait-ev ((st int) (ev int)) -> i64 !ffi (x-cu-st-wait st ev 0))
+  (def cu-stream-is-capturing ((st int) (scr int)) -> i64 !ffi
+    (ffi-write-i32 scr 0 0)
+    (let ((r (x-cu-st-iscap st scr))) (if (fx= r 0) (ffi-read-i32 scr 0) 0)))
+  (def cu-ev-new () -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-ev-new b 2)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  (def cu-ev-new-timed () -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons -1 0) (let* ((r (x-cu-ev-new b 0)) (v (ffi-read-u64 b 0))) (x-free b) (cons r v)))))
+  (def cu-ev-del ((ev int)) -> i64 !ffi (if (= ev 0) 0 (x-cu-ev-del ev)))
+  (def cu-ev-rec ((ev int) (st int)) -> i64 !ffi (x-cu-ev-rec ev st))
+  (def cu-ev-sync ((ev int)) -> i64 !ffi (x-cu-ev-sync ev))
+  (def cu-ev-elapsed ((e0 int) (e1 int) (scr int)) -> f64 !ffi
+    (ffi-write-f32 scr 0 0.0)
+    (let ((r (x-cu-ev-elap scr e0 e1))) (if (fx= r 0) (ffi-read-f32 scr 0) 0.0)))
+  (def cu-graph-begin ((st int)) -> i64 !ffi (x-cu-g-beg st 1))
+  (def cu-graph-end-at ((st int) (scr int)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((r (x-cu-g-end st scr))) (cons r (ffi-read-u64 scr 0))))
+  (def cu-graph-del ((g int)) -> i64 !ffi (if (= g 0) 0 (x-cu-g-del g)))
+  (def cu-graph-inst-at ((g int) (scr int)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((r (x-cu-g-inst scr g 0))) (cons r (ffi-read-u64 scr 0))))
+  (def cu-graph-upload ((ge int) (st int)) -> i64 !ffi (x-cu-g-up ge st))
+  (def cu-graph-launch ((ge int) (st int)) -> i64 !ffi (x-cu-g-run ge st))
+  (def cu-graph-exec-del ((ge int)) -> i64 !ffi (if (= ge 0) 0 (x-cu-ge-del ge)))
+
+  ;; cuBLASLt wrappers
+  (def c-lt-create ((out int)) -> i64 !ffi (x-lt-new out))
+  (def c-lt-destroy ((h int)) -> i64 !ffi (if (= h 0) 0 (x-lt-del h)))
+  (def c-lt-desc-new ((out int) (ct i64) (st i64)) -> i64 !ffi (x-lt-desc-new out ct st))
+  (def c-lt-desc-set ((d int) (a i64) (b int) (sz i64)) -> i64 !ffi (x-lt-desc-set d a b sz))
+  (def c-lt-desc-del ((d int)) -> i64 !ffi (if (= d 0) 0 (x-lt-desc-del d)))
+  (def c-lt-lay-new ((out int) (dt i64) (r i64) (c i64) (ld i64)) -> i64 !ffi (x-lt-lay-new out dt r c ld))
+  (def c-lt-lay-del ((l int)) -> i64 !ffi (if (= l 0) 0 (x-lt-lay-del l)))
+  (def c-lt-pref-new ((out int)) -> i64 !ffi (x-lt-pref-new out))
+  (def c-lt-pref-set ((p int) (a i64) (b int) (sz i64)) -> i64 !ffi (x-lt-pref-set p a b sz))
+  (def c-lt-pref-del ((p int)) -> i64 !ffi (if (= p 0) 0 (x-lt-pref-del p)))
+  (def c-lt-heur ((h int) (op int) (la int) (lb int) (lc int) (ld int) (pr int) (req i64) (res int) (ret int)) -> i64 !ffi
+    (x-lt-heur h op la lb lc ld pr req res ret))
+  (def c-lt-matmul ((h int) (op int) (al int) (a int) (la int) (b int) (lb int) (be int)
+                    (c int) (lc int) (d int) (ld int) (algo int) (ws int) (wsb i64) (st int)) -> i64 !ffi
+    (x-lt-mm h op al a la b lb be c lc d ld algo ws wsb st))
+
+  ;; Driver module pinning & kernel launch
+  (def at-drv-pin-mod ((mid i64) (ptx str) (st int)) -> i64 !ffi (x-pin-mod mid ptx st))
+  (def at-drv-launch ((tok i64) (fn str) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                      (sm i64) (st int) (pp int)) -> i64 !ffi
+    (x-launch tok fn gx gy gz bx by bz sm st pp))
+
+  ;; Zero-alloc IEEE-754 helpers
+  (def at-f64-finite? ((v f64)) -> bool (and (f64= v v) (f64= (- v v) 0.0)))
+  (def at-f32->u32 ((v f64)) -> i64 (fxand (f64->f32-bits v) 4294967295))
+  (def at-u32->f32 ((bits i64)) -> f64 (f32-bits->f64 (fxand bits 4294967295)))
+  (def at-f32-finite? ((v f64)) -> bool
+    (let ((b (at-f32->u32 v))) (not (fx= (fxand b 2139095040) 2139095040))))
+
+  ;; Lossless narrowing of a bounded Alien int (|v| <= 2^59) to fixnum i64.
+  (def at-narrow-int ((v int)) -> i64
+    (cond
+      ((< v 0) (fx- 0 (at-narrow-int (- 0 v))))
+      ((< v 1073741824) (f64->int (f64 v)))
+      (t
+       (let* ((lo (mod v 1073741824)) (hi (/ (- v lo) 1073741824)))
+         (fx+ (fx* (f64->int (f64 hi)) 1073741824) (f64->int (f64 lo)))))))
+
+  ;; Lowest power-of-two byte alignment of pointer p capped at 256 (safe for full 64-bit pointers).
+  (def at-ptr-align-cap ((p int)) -> i64
+    (if (= p 0) 256
+      (let ((lo (at-narrow-int (mod p 256))))
+        (if (fx= lo 0) 256 (fxand lo (fx- 0 lo))))))
+
+  ;; Encodes alignment [1..256] into byte (256 -> 0).
+  (def at-encode-align ((a i64)) -> i64 (if (fx>= a 256) 0 a)))

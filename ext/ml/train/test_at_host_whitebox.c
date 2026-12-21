@@ -20,8 +20,8 @@ static void check(int cond, const char *msg) {
     }
 }
 
-/* Exercises the REAL production online-softmax row state machine from at_train_guards.h
- * (the exact inline helpers called by fa2_fwd_impl and fa3_fwd_sm90_impl in at_flash_attn.cuh). */
+/* Exercises the reference online-softmax row state machine from at_train_guards.h
+ * (mirroring lib/train_ptx_fa2_fwd.aln and lib/train_ptx_fa3_sm90.aln). */
 static void run_prod_fa_2tiles(const float tile0[2], const float tile1[2],
                                float *out_o, float *out_m, float *out_logl) {
     float m_lo = -INFINITY;
@@ -205,7 +205,7 @@ int main(void) {
         check(at_compute_plan_impl(&bad, &p) == AT_ERR_INVALID_ARG, "rejects adam_beta1 == 1.0");
     }
 
-    /* 4. Real production FFI handle decode, 64-bit sync_after, and double lr guards (at_train_guards.h) */
+    /* 4. Reference FFI handle decode, 64-bit sync_after, and double lr guards (at_train_guards.h) */
     {
         int64_t real_h = at_ffi_encode_handle(3, 7u);
         int idx = -1;
@@ -238,7 +238,7 @@ int main(void) {
               "prod at_ffi_valid_lr_f64 rejects tiny negative (-1e-50), NaN, and +/-Inf");
     }
 
-    /* 5. Real production FA2/FA3 online softmax helpers (at_train_guards.h) */
+    /* 5. Reference FA2/FA3 online softmax helpers (at_train_guards.h) */
     {
         float o = 0.0f, m = 0.0f, ll = 0.0f;
         const float fin_t0[2] = {1.0f, 2.0f};
@@ -309,7 +309,7 @@ int main(void) {
               "prod at_fa2_bwd_prep_grid avoids 32-bit overflow for >2^32 rows");
     }
 
-    /* 6. Real production at_engine_destroy quarantine decision guard (at_train_guards.h) */
+    /* 6. Reference at_engine_destroy quarantine decision guard (at_train_guards.h) */
     {
         check(at_engine_destroy_sync_ok(1, 0, 1, 1) == 1,
               "prod at_engine_destroy_sync_ok allows free iff dev_ok && !poisoned && both syncs ok");
