@@ -2993,8 +2993,8 @@
 (def xa-air-ipa-ps-puts-m ((fb-m !map) tbis st b0-multi-p) -> !map
   (if (null tbis) fb-m (xa-air-ipa-ps-puts-m (xa-air-ipa-ps-put-m fb-m (car tbis) st b0-multi-p) (cdr tbis) st b0-multi-p)))
 ;; O(1) pre-check: true when `xa-air-opt-l-dp-push-edge` will consume refined edge state for `from-b -> bref`.
-(def xa-air-opt-l-dp-edge-wants-p (from-b bref cfg) -> bool
-  (let* ((blocks (at cfg 0)) (tid (get (at cfg 1) (xa-air-v-op-arg1 bref)))
-         (pc (if (null tid) nil (xa-air-opt-dp-pc-at (at cfg 2) tid))))
+(def xa-air-opt-l-dp-edge-wants-p (from-b bref (cfg vec)) -> bool
+  (let* ((blocks (vec-ref cfg 0)) (tid (get (vec-ref cfg 1) (xa-air-v-op-arg1 bref)))
+         (pc (if (null tid) nil (xa-air-opt-dp-pc-at (vec-ref cfg 2) tid))))
     (and (not (null tid)) (not (xa-air-opt-tags-has-p (vec-ref (vec-ref blocks tid) 6) "handler"))
-         (or (and (not (null pc)) (fx= pc 1)) (and (not (at cfg 7)) (fx> tid 0) (equal (xa-air-opt-dp-idom-at (at cfg 4) tid) from-b))))))
+         (or (and (not (null pc)) (fx= pc 1)) (and (not (vec-ref cfg 7)) (fx> tid 0) (equal (xa-air-opt-dp-idom-at (vec-ref cfg 4) tid) from-b))))))

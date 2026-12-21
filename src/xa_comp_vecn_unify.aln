@@ -2223,11 +2223,11 @@
 ;;; ============================================================================
 
 ;; True when operand `op` is a `'var` with type `"val"` in `valtbl`.
-(def- xa-air-u8fill-val-var-p (op valtbl) -> bool
+(def xa-air-u8fill-val-var-p (op valtbl) -> bool
   (and (eq (xa-air-v-op-tag op) 'var) (equal (xa-air-v-op-type op valtbl) "val")))
 
 ;; True when `ins` is an inlineable `(= (dst val) (call.rt (sym rt_fbip_u8_vec_fill) dv off cnt bv))` site.
-(def- xa-air-u8fill-site-p (ins valtbl) -> bool
+(def xa-air-u8fill-site-p (ins valtbl) -> bool
   (let ((op (xa-air-inst-op ins)))
     (and (if (stringp op) (and (fx= (len op) 7) (equal op "call.rt")) (eq op '|call.rt|))
          (let ((as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
@@ -2238,48 +2238,24 @@
                 (xa-air-u8fill-val-var-p (nth 3 as) valtbl) (xa-air-u8fill-val-var-p (nth 4 as) valtbl))))))
 
 ;; True when block `iv[i..n)` contains `h.catch.enter` (conservatively skipped for mid-block splitting).
-(def- xa-air-u8fill-has-catch-p ((iv vec) (i i64) (n i64)) -> bool
+(def xa-air-u8fill-has-catch-p ((iv vec) (i i64) (n i64)) -> bool
   (cond
     ((fx>= i n) nil)
     ((let ((op (xa-air-inst-op (vec-ref iv i))))
        (if (stringp op) (and (fx= (len op) 13) (equal op "h.catch.enter")) (eq op '|h.catch.enter|))) t)
     (t (xa-air-u8fill-has-catch-p iv (fx+ i 1) n))))
 
-;; Index of first inlineable `rt_fbip_u8_vec_fill` in `iv[i..n)`, or `-1`.
-(def- xa-air-u8fill-find-in-iv ((iv vec) (i i64) (n i64) valtbl) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((xa-air-u8fill-site-p (vec-ref iv i) valtbl) i)
-    (t (xa-air-u8fill-find-in-iv iv (fx+ i 1) n valtbl))))
-
-;; Count inlineable `rt_fbip_u8_vec_fill` sites in `iv[i..n)` up to cap `lim` (early-exits once `acc > lim`).
-(def- xa-air-u8fill-count-iv ((iv vec) (i i64) (n i64) valtbl (acc i64) (lim i64)) -> i64
-  (cond
-    ((or (fx>= i n) (fx> acc lim)) acc)
-    ((xa-air-u8fill-site-p (vec-ref iv i) valtbl)
-     (xa-air-u8fill-count-iv iv (fx+ i 1) n valtbl (fx+ acc 1) lim))
-    (t (xa-air-u8fill-count-iv iv (fx+ i 1) n valtbl acc lim))))
-
-;; Fast zero-alloc scan: count inlineable `rt_fbip_u8_vec_fill` sites across non-cold catch-free blocks up to `lim`.
-(def- xa-air-u8fill-count-sites ((blks vec) (b i64) (nb i64) valtbl (acc i64) (lim i64)) -> i64
-  (if (or (fx>= b nb) (fx> acc lim)) acc
-    (let* ((blk (vec-ref blks b)) (bat (xa-air-blk-attrs blk)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
-      (if (and (not (xa-air-v-has-attr-p bat "cold")) (not (xa-air-v-has-attr-p bat "handler")))
-        (let ((c1 (xa-air-u8fill-count-iv iv 0 ni valtbl acc lim)))
-          (xa-air-u8fill-count-sites blks (fx+ b 1) nb valtbl
-            (if (and (fx> c1 acc) (xa-air-u8fill-has-catch-p iv 0 ni)) acc c1) lim))
-        (xa-air-u8fill-count-sites blks (fx+ b 1) nb valtbl acc lim)))))
-
 ;; True when SSA `'var` `op` has `(kind u8-vec)` in `valtbl`.
-(def- xa-air-u8fill-is-u8-p (op valtbl) -> bool
+(def xa-air-u8fill-is-u8-p (op valtbl) -> bool
   (let ((kf (xa-air-v-get-fact (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) "kind")))
     (and (pairp kf) (equal (str (cdr kf)) "u8-vec"))))
 
-;; True when SSA `'var` `op` has `fix` fact in `valtbl`.
-(def- xa-air-u8fill-is-fix-p (op valtbl) -> bool
-  (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 op) valtbl) "fix"))
+;; True when SSA `'var` `op` has `fix` fact or `l.fix.word` definition in `valtbl`.
+(def xa-air-u8fill-is-fix-p (op valtbl) -> bool
+  (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 op) valtbl)))
+    (and (pairp ve) (or (xa-air-v-has-fact-p (nth 2 ve) "fix") (equal (str (nth 5 ve)) "l.fix.word")))))
 
-;; Parse decimal `<k>` from `"_u8f<k>_..."` starting at index `i`, or `-1` if not a valid `_u8f<k>_` prefix.
+;; Parse decimal `<k>` from `"_u8f<k>_..."` or `"_u8c<k>_..."` starting at index `i`, or `-1`.
 (def- xa-air-u8fill-parse-idx ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) -1
     (let ((c (char-code-at s i)))
@@ -2289,12 +2265,12 @@
          (xa-air-u8fill-parse-idx s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48))))
         (t -1)))))
 
-;; Scan map `m` once in `O(|m|)` returning max existing `_u8f<k>_` index >= `mx`.
-(def- xa-air-u8fill-max-k-map (m (mx i64)) -> i64
+;; Scan map `m` once in `O(|m|)` returning max existing `_u8f<k>_` / `_u8c<k>_` index >= `mx`.
+(def xa-air-u8fill-max-k-map (m (mx i64)) -> i64
   (if (mapp m)
     (map-fold (lambda (acc k _v)
                 (let ((s (if (stringp k) k (str k))))
-                  (if (string-eq-at s 0 "_u8f")
+                  (if (or (string-eq-at s 0 "_u8f") (string-eq-at s 0 "_u8c"))
                     (let ((v (xa-air-u8fill-parse-idx s 4 (len s) 0)))
                       (if (fx> v acc) v acc))
                     acc)))
@@ -2302,7 +2278,7 @@
     mx))
 
 ;; Copy slice `iv[lo..hi)` into a list (tail-recursive, preserving order).
-(def- xa-air-u8fill-slice ((iv vec) (lo i64) (hi i64) acc)
+(def xa-air-u8fill-slice ((iv vec) (lo i64) (hi i64) acc)
   (if (fx<= hi lo) acc (xa-air-u8fill-slice iv lo (fx- hi 1) (cons (vec-ref iv (fx- hi 1)) acc))))
 
 ;; Build the `cnt > 256` hardware bulk-fill (`rt_w1f_u8_fill_avx`) + `cnt <= 256` inline 64B SIMD (`v.store`) / 16B/8B/1B
@@ -2406,7 +2382,7 @@
           tail-blks)))))
 
 ;; Emit the zero-call, PWF-safe guard + 64B SIMD in-place fill blocks for `rt_fbip_u8_vec_fill` (up to join `bj`).
-(def- xa-air-u8fill-build-site (cur-nm cur-ps pre-is ins cur-at valtbl pfx simd-p)
+(def xa-air-u8fill-build-site (cur-nm cur-ps pre-is ins cur-at valtbl pfx simd-p)
   (let* ((as (xa-air-inst-args ins)) (src (xa-air-inst-src ins))
          (dv (nth 1 as)) (offv (nth 2 as)) (cntv (nth 3 as)) (bv (nth 4 as))
          (k-u8 (xa-air-u8fill-is-u8-p dv valtbl)) (k-of (xa-air-u8fill-is-fix-p offv valtbl))
@@ -2482,63 +2458,22 @@
     (xa-append-fast (cons b-hd (xa-append-fast gblks (cons b-w (xa-append-fast pblks (cons b-p2 bvblks)))))
       (xa-append-fast loop-blks (list b-tb b-f)))))
 
-;; Expand all inlineable `rt_fbip_u8_vec_fill` sites inside `iv[lo..ni)` in `O(ni)` time, returning `(blks-rev . next-k)`.
-(def- xa-air-u8fill-expand-blk ((iv vec) (lo i64) (ni i64) cur-nm cur-ps cur-at orig-tm vt (k i64) simd-p acc)
-  (let ((pos (xa-air-u8fill-find-in-iv iv lo ni vt)))
-    (if (fx< pos 0)
-      (cons (cons (xa-air-mk-blkl cur-nm cur-ps (xa-air-u8fill-slice iv lo ni nil) orig-tm cur-at) acc) k)
-      (let* ((ins (vec-ref iv pos))
-             (dst (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))
-             (pfx (cat "_u8f" (cat (str k) "_")))
-             (pre (xa-air-u8fill-slice iv lo pos nil))
-             (sblks (xa-air-u8fill-build-site cur-nm cur-ps pre ins cur-at vt pfx simd-p)))
-        (xa-air-u8fill-expand-blk iv (fx+ pos 1) ni (cat pfx "j")
-          (list (list dst "val" (xa-air-inst-facts ins))) nil orig-tm vt (fx+ k 1) simd-p
-          (xa-rev-prepend sblks acc))))))
-
-;; Rewrite all blocks `blks[b..nb)` expanding inlineable `rt_fbip_u8_vec_fill` sites.
-(def- xa-air-u8fill-rw-blks ((blks vec) (b i64) (nb i64) vt (k i64) simd-p acc)
-  (if (fx>= b nb) (reverse acc)
-    (let* ((blk (vec-ref blks b)) (bat (xa-air-blk-attrs blk)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
-      (if (and (not (xa-air-v-has-attr-p bat "cold")) (not (xa-air-v-has-attr-p bat "handler"))
-               (fx>= (xa-air-u8fill-find-in-iv iv 0 ni vt) 0)
-               (not (xa-air-u8fill-has-catch-p iv 0 ni)))
-        (let ((r (xa-air-u8fill-expand-blk iv 0 ni (xa-air-blk-name blk) (xa-air-blk-params blk)
-                   bat (xa-air-blk-term blk) vt k simd-p acc)))
-          (xa-air-u8fill-rw-blks blks (fx+ b 1) nb vt (cdr r) simd-p (car r)))
-        (xa-air-u8fill-rw-blks blks (fx+ b 1) nb vt k simd-p (cons blk acc))))))
-
 ;; Assign sequential block IDs `0..n-1` to block list `bs`.
-(def- xa-air-u8fill-renum (bs (id i64) acc)
+(def xa-air-u8fill-renum (bs (id i64) acc)
   (if (null bs) (xa-air-list-to-vec (reverse acc))
     (let ((b (car bs)))
       (xa-air-u8fill-renum (cdr bs) (fx+ id 1)
         (cons (xa-air-mk-blk id (xa-air-blk-name b) (xa-air-blk-params b)
                 (xa-air-blk-insts b) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
 
-;; Lower certified-affine `rt_fbip_u8_vec_fill` inline with PWF writable-flag guards and 64B SIMD / 16B/8B/1B store loops.
-;; Caps per-function expansion at 16 sites to prevent pathological multi-thousand-block CFG and code-size blowup.
-(def xa-air-u8fill-inline-fn (fn)
-  (let* ((at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0))
-         (vt (xa-air-fn-valtbl fn))
-         (simd-p (not (xa-air-v-has-attr-p at "no-loop-vec"))))
-    (if (or (fx= nb 0) (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
-            (xa-air-v-has-attr-p at "no-tc") (xa-air-v-has-attr-p at "freestanding")
-            (xa-air-v-has-attr-p at "no-rt") (xa-air-v-has-attr-p at "isr")
-            (xa-air-v-has-attr-p at "ptw-wrap") (xa-air-v-has-attr-p at "wproof-body")
-            (xa-air-v-has-attr-p at "no-inline"))
-      fn
-      (let ((ns (xa-air-u8fill-count-sites blks 0 nb vt 0 16)))
-        (if (or (fx= ns 0) (fx> ns 16))
-          fn
-          (let ((k0 (fx+ 1 (xa-air-u8fill-max-k-map (xa-air-fn-blkidx fn) (xa-air-u8fill-max-k-map vt -1)))))
-            (xa-air-opt-rebuild-fn fn
-              (xa-air-u8fill-renum (xa-air-u8fill-rw-blks blks 0 nb vt k0 simd-p nil) 0 nil))))))))
-
-;; Apply `xa-air-u8fill-inline-fn` across a function list `fns`.
-(def xa-air-u8fill-inline-fns (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-u8fill-inline-fns (cdr fns) (cons (xa-air-u8fill-inline-fn (car fns)) acc))))
+;; Rebuild `fn` with `nblks` and include loop-divergence effect bit `64` (`"div"`) unless `fn` is marked `"total"`.
+(def xa-air-u8fbip-rebuild-fn (fn nblks)
+  (let* ((f1 (xa-air-opt-rebuild-fn fn nblks)) (ef (xa-air-fn-effects f1)) (at (xa-air-fn-attrs f1)))
+    (if (and (numberp ef) (fx= (fxand ef 64) 0) (not (xa-air-v-has-attr-p at "total")))
+      (xa-air-mk-fn (xa-air-fn-name f1) (xa-air-fn-params f1) (xa-air-fn-rets f1)
+        (fxor ef 64) (xa-air-fn-caps f1) (xa-air-fn-blocks f1) (xa-air-fn-valtbl f1)
+        (xa-air-fn-valord f1) (xa-air-fn-blkidx f1) at)
+      f1)))
 
 ;; True when `ins` is a fresh primitive-vector allocation (`rt_b_{u8,i32,i64,f32,f64}_vec_make` or
 ;; `rt_w1d_u8_vec_make_uninit`), which cannot alias, freeze, or invalidate existing proven-writable primitive vectors.

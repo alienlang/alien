@@ -207,9 +207,9 @@
   (cond
     ((null cmod) acc)
     ((xa-cmod-opt-size-p cmod)
-     (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64")
+     (cons '("rt_w1x_xxh64_avx" . "rt_w1d_xxh64_core") (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64")
        (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad")
-         (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc))))
+         (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc)))))
     ((or par-p (not (fx= (fxand (xa-air-rt-scan-quos-flags (xa-cmod-xcmquos cmod) 0) 2) 0))) acc)
     (t (xa-air-rt-append-dc-alts-impl cmod r1 r2 no-ext-big-p lib-p acc))))
 
