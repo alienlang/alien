@@ -1505,7 +1505,7 @@
                     (not (xa-air-ptw-has-pfx-p (map-keys (xa-air-fn-blkidx fn))))
                     (not (xa-air-ptw-has-pfx-p (map-keys (xa-air-fn-valtbl fn)))))))
     (if (not elig) nil
-      (let ((vps (xa-air-ptw-pick-params (xa-air-blk-params (vec-ref blocks 0)) 0 8 nil)))
+      (let ((vps (xa-air-ptw-pick-params (xa-air-blk-params (vec-ref blocks 0)) 0 12 nil)))
         (if (null vps) nil
           (let* ((blkidx (xa-air-fn-blkidx fn))
                  (cfg (xa-air-pwf-cfg blocks 0 nb blkidx (map) (map)))
@@ -2283,6 +2283,7 @@
         (cons (xa-air-mk-blk (fx+ i off) (xa-air-blk-name b) (xa-air-blk-params b)
                 (xa-air-blk-insts b) (xa-air-blk-term b) (xa-air-blk-attrs b)) acc)))))
 
+;; Wrap original function `rec[0]` with runtime `ptw_sb`/`ptw_go` writable-vector guards forwarding to `<fn>__pwf`.
 (def xa-air-ptw-wrap-orig (rec)
   (let* ((fn (vec-ref rec 0))
          (blocks (xa-air-fn-blocks fn))
@@ -2302,7 +2303,7 @@
          (chks (xa-air-ptw-wrap-checks plist 0 1 wvs sk fbref nil))
          (go-id (fx+ 1 (fx* 3 (xa-list-len plist))))
          (b-go (xa-air-mk-blk go-id "ptw_go" nil (xa-air-list-to-vec nil)
-                 (xa-air-mk-term "tailcall" (cons (list 'imm-sym (cat (xa-air-fn-name fn) "__pwf")) wvs) nil nil) nil))
+                 (xa-air-mk-term "tailcall" (cons (list 'imm-sym (cat (xa-air-fn-name fn) "__pwf")) wvs) nil (xa-air-ptw-go-at fn wps)) nil))
          (hdr (cons b-sb (xa-append-fast chks (list b-go))))
          (nblks (xa-air-list-to-vec (xa-append-fast hdr (xa-air-ptw-shift-blks blocks 0 nb (fx+ go-id 1) nil))))
          (fn1 (xa-air-mk-fn (xa-air-fn-name fn) wps (xa-air-fn-rets fn) (xa-air-fn-effects fn)
@@ -2534,8 +2535,8 @@
     ((null fns) (xa-on-ret (reverse acc) ev on-p))
     (t (let ((r (xa-air-opt-l-fn-post-ro-on (car fns) ro-fns on-p)))
          (xa-air-ptw-post-fns-ro-core (cdr fns) ro-fns (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p)) on-p)))))
-;; Post-PTW module optimization driver with optional opt-notes `on-p`.
-(def xa-air-ptw-post-fns-data-on (fns mod-data on-p)
+;; Post-PTW module optimization driver with optional opt-notes (`on-p`) and AIR-L inlining suppression (`no-l-inl-p`).
+(def xa-air-ptw-post-fns-data-opts (fns mod-data on-p no-l-inl-p)
   (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil)) (lo-p (xa-air-opt-par-any-loop-opt-p fns0))
          (o2-p (xa-air-any-o2-non-size-p fns0))
          (r1 (xa-air-opt-l-inline-ro-loop-fns-on (xa-air-ipa-len-range-l-mod fns0 mod-data) on-p))
@@ -2543,14 +2544,12 @@
          (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
          (rp (xa-air-ptw-post-fns-ro-core fns2 (xa-air-pwf-ro-fns fns2 (map)) nil nil on-p))
          (rsl0 (xa-air-opt-l-inline-straight-mod-on (xa-on-v rp on-p) on-p (xa-on-cat ev1 (xa-on-e rp on-p))))
-         (rsl (if o2-p (xa-lvf-inline-sl-mod-on (xa-on-v rsl0 on-p) on-p (xa-on-e rsl0 on-p)) rsl0))
+         (rsl (if (and o2-p (null no-l-inl-p)) (xa-lvf-inline-sl-mod-on (xa-on-v rsl0 on-p) on-p (xa-on-e rsl0 on-p)) rsl0))
          (p1 (xa-on-v rsl on-p)) (ev3 (if on-p (xa-on-e rsl on-p) nil))
          (rr2 (if lo-p (xa-air-opt-r2-post-mod-data-on p1 mod-data on-p) (xa-on-ret p1 nil on-p)))
          (p2 (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-on-v rr2 on-p)) p1))
          (p3 (if o2-p (xa-air-opt-affrec-mod p2 nil) p2)))
     (xa-on-ret (xa-air-wproof-l-check-pre-ipa p3 nil) (xa-on-cat ev3 (xa-on-e rr2 on-p)) on-p)))
-;; Post-PTW module optimization driver (wrapper over `xa-air-ptw-post-fns-data-on`).
-(def xa-air-ptw-post-fns-data (fns mod-data) (xa-air-ptw-post-fns-data-on fns mod-data nil))
 ;; Exact floor arithmetic right shift of signed 64-bit `w` by `k` in `0..63` (safe for negative BigInts).
 (def xa-air-dp-sar-exact (w (k i64))
   (cond

@@ -2268,7 +2268,8 @@
     (append (xa-air-opt-licm-st-fails
               (list (xa-air-opt-licm-st-check ok "c3-sl-fix-imm-loop-guards")
                     (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4c-ok-p) "lvf-w4c-hoist-cap-multimask-slim-a64-wasm-tagged")
-                    (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4d-ok-p) "lvf-w4d-invload-exact8-inline-a64-wasm"))
+                    (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4d-ok-p) "lvf-w4d-invload-exact8-inline-a64-wasm")
+                    (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4e-ok-p) "lvf-w4e-bce-splat-inline-par-a64-wasm"))
               nil)
       (append (xa-air-opt-core-guards-selftest) (xa-air-opt-r2-selftest)))))
 

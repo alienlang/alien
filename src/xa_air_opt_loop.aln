@@ -272,11 +272,13 @@
 
 ;; Fresh materialization state over the `taken` name map.
 (def xa-air-opt-loop-ms (taken) (vec nil taken (map)))
-;; Appends `(= (fresh dty) (op args...))` to `ms`, storing per-stem cursors under symbol key `'__fc` in `ms[2]` (never collides with any string SSA name, including bar-quoted names; O(1) amortized probes).
+;; Appends `(= (fresh dty) (op args...))` to `ms` (folding constant `l.sar`; `'__fc` symbol cursors in `ms[2]`, O(1) probes).
 (def xa-air-opt-loop-emit (ms base dty op args fx)
-  (let* ((m0 (vec-ref ms 2)) (fc (if (has m0 '__fc) (get m0 '__fc) (map)))
-         (r (xa-air-opt-licm-fresh-k base "_lv" (if (has fc base) (get fc base) 0) (vec-ref fx 2) (vec-ref ms 1))) (nn (cdr r)))
-    (cons (xa-air-vop nn) (vec (cons (xa-air-mk-i1 nn dty op args) (vec-ref ms 0)) (put (vec-ref ms 1) nn t) (put m0 '__fc (put fc base (car r)))))))
+  (let ((kf (if (equal op "l.sar") (xa-air-opt-loop-fold-sar op args) nil)))
+    (if (not (null kf)) (cons kf ms)
+      (let* ((m0 (vec-ref ms 2)) (fc (if (has m0 '__fc) (get m0 '__fc) (map)))
+             (r (xa-air-opt-licm-fresh-k base "_lv" (if (has fc base) (get fc base) 0) (vec-ref fx 2) (vec-ref ms 1))) (nn (cdr r)))
+        (cons (xa-air-vop nn) (vec (cons (xa-air-mk-i1 nn dty op args) (vec-ref ms 0)) (put (vec-ref ms 1) nn t) (put m0 '__fc (put fc base (car r)))))))))
 ;; Emit a loop-optimizer AIR instruction with 1-argument list `(list a)`.
 (def xa-air-opt-le1 (ms base dty op a fx) (xa-air-opt-loop-emit ms base dty op (list a) fx))
 ;; Emit a loop-optimizer AIR instruction with 2-argument list `(list a b)`.
@@ -303,34 +305,33 @@
          (or (and (equal off 3) (xa-air-opt-licm-pvec-kind-p f))
              (and (equal off 6) (xa-air-opt-loop-kind-p f "string"))))))
 ;; True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant.
-(def- xa-air-opt-loop-len-fact-p (facts lp fx)
+(def- xa-air-opt-loop-len-fact-p (facts lp fx id-am)
   (cond
     ((null facts) nil)
     ((and (pairp (car facts)) (equal (str (car (car facts))) "len-of") (pairp (cdr (car facts))))
      (let* ((vn (nth 1 (car facts))) (vf (xa-air-opt-licm-facts-of vn (vec-ref fx 2))))
        (if (and (or (xa-air-opt-licm-pvec-kind-p vf) (xa-air-opt-loop-kind-p vf "string"))
-                (xa-air-opt-loop-inv-p (xa-air-vop vn) lp fx))
+                (not (null (xa-air-opt-loop-mat (xa-air-vop vn) lp fx id-am (xa-air-opt-loop-ms (map)) 0))))
          t
-         (xa-air-opt-loop-len-fact-p (cdr facts) lp fx))))
-    (t (xa-air-opt-loop-len-fact-p (cdr facts) lp fx))))
+         (xa-air-opt-loop-len-fact-p (cdr facts) lp fx id-am))))
+    (t (xa-air-opt-loop-len-fact-p (cdr facts) lp fx id-am))))
 ;; True when variable operand `n` of loop `lp` is the length word of a loop-invariant or length-stable
-;; (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or carrying a propagated `(len-of V)` fact), or that
-;; word shifted left by 3 (the limit a raw tagged index is checked against).
-(def- xa-air-opt-loop-len-opnd-p (n lp fx (d i64))
+;; (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or `(len-of V)`), or shifted/sub'd limit, using `id-am`.
+(def- xa-air-opt-loop-len-opnd-p (n lp fx id-am (d i64))
   (let* ((ni (xa-air-opt-loop-def (nth 1 n) fx))
          (nop (if (null ni) "" (xa-air-opt-licm-opstr (xa-air-inst-op ni))))
          (nargs (if (null ni) nil (xa-air-inst-args ni))))
     (cond
-      ((xa-air-opt-loop-len-fact-p (xa-air-opt-licm-facts-of (nth 1 n) (vec-ref fx 2)) lp fx) t)
+      ((xa-air-opt-loop-len-fact-p (xa-air-opt-licm-facts-of (nth 1 n) (vec-ref fx 2)) lp fx id-am) t)
       ((null ni) nil)
       ((or (xa-air-opt-loop-len-load-p nop nargs fx)
            (xa-air-opt-loop-hoisted-len-p (nth 1 n) nop nargs lp fx)
-           (not (null (xa-air-opt-loop-stable-len-hp nop nargs lp fx (xa-air-opt-loop-identity-am lp fx)))))
+           (not (null (xa-air-opt-loop-stable-len-hp nop nargs lp fx id-am))))
        t)
       (t (and (fx= d 0) (fx= (xa-list-len nargs) 2) (xa-air-opt-licm-var-p (nth 0 nargs))
               (or (and (equal nop "l.shl") (equal (xa-air-opt-loop-imm (nth 1 nargs)) 3))
                   (and (equal nop "l.sub") (let ((k (xa-air-opt-loop-imm (nth 1 nargs)))) (and (numberp k) (fx>= k 1) (fx<= k 15)))))
-              (xa-air-opt-loop-len-opnd-p (nth 0 nargs) lp fx 1))))))
+              (xa-air-opt-loop-len-opnd-p (nth 0 nargs) lp fx id-am 1))))))
 ;; Materializes operand `a` at the loop entry: (operand . state), or nil when `a` varies in the loop.
 (def xa-air-opt-loop-mat (a lp fx am ms (d i64))
   (cond
@@ -338,17 +339,18 @@
     ((fx> d 6) nil)
     ((has (vec-ref ms 2) (nth 1 a)) (cons (get (vec-ref ms 2) (nth 1 a)) ms))
     (t (xa-air-opt-loop-mat-var (nth 1 a) lp fx am ms d))))
-;; Variable case of xa-air-opt-loop-mat: outside values stay, invariant header parameters map through `am`, and pure
-;; or length-word instructions of the body are re-emitted over materialized operands.
+;; Variable case of xa-air-opt-loop-mat: O(1) header-param fast path via `'__inv`, outside values stay, pure body ops re-emit.
 (def- xa-air-opt-loop-mat-var (vn (lp vec) (fx vec) am ms d)
-  (let ((site (xa-air-opt-licm-site vn (vec-ref fx 2) (vec-ref fx 0))))
-    (cond
-      ((null site) nil)
-      ((not (has (vec-ref lp 1) (nth 0 site))) (cons (xa-air-vop vn) ms))
-      ((not (null (nth 1 site))) (xa-air-opt-loop-mat-ins (nth 1 site) lp fx am ms d))
-      ((and (fx= (nth 0 site) (vec-ref lp 0)) (has am vn) (xa-air-opt-loop-inv-param-p vn lp fx))
-       (cons (get am vn) ms))
-      (t nil))))
+  (if (and (has am vn) (has am '__inv))
+    (if (has (get am '__inv) vn) (cons (get am vn) ms) nil)
+    (let ((site (xa-air-opt-licm-site vn (vec-ref fx 2) (vec-ref fx 0))))
+      (cond
+        ((null site) nil)
+        ((not (has (vec-ref lp 1) (nth 0 site))) (cons (xa-air-vop vn) ms))
+        ((not (null (nth 1 site))) (xa-air-opt-loop-mat-ins (nth 1 site) lp fx am ms d))
+        ((and (fx= (nth 0 site) (vec-ref lp 0)) (has am vn) (xa-air-opt-loop-inv-param-p vn lp fx))
+         (cons (get am vn) ms))
+        (t nil)))))
 ;; True unless `(l.val.bits A)` reads a `val` not proven a non-pointer (by a fact or a dominating tag test) in a loop
 ;; with a safepoint (or an unknown or region op): the raw bits of a heap pointer taken at the loop entry go stale once
 ;; the loop moves the object, the rule LICM follows (xa-air-opt-licm-stable-p).
@@ -425,10 +427,9 @@
 ;; True when operand `a` is loop invariant (a dry materialization succeeds).
 (def xa-air-opt-loop-inv-p (a lp fx)
   (not (null (xa-air-opt-loop-mat a lp fx (xa-air-opt-loop-identity-am lp fx) (xa-air-opt-loop-ms (map)) 0))))
-;; Parameter map sending each header parameter to itself (for invariance probes).
-(def- xa-air-opt-loop-identity-am ((lp vec) (fx vec))
-  (xa-air-vsum-bind-map (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0)))
-    (xa-air-sroa-param-vars (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) nil) (map)))
+;; Parameter map sending each header parameter to itself (lightweight for one-off `xa-air-opt-loop-inv-p` probes).
+(def xa-air-opt-loop-identity-am ((lp vec) (fx vec))
+  (let ((ps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))) (xa-air-vsum-bind-map ps (xa-air-sroa-param-vars ps nil) (map))))
 
 ;;; ============================================================================
 ;;; 4. Guard & Basic Induction Variable
@@ -977,16 +978,15 @@
     nil
     (xa-air-opt-loop-lin-mk (fx+ (nth 0 l1) (fx* k (nth 0 l2))) (if (fx= (nth 0 l1) 0) (nth 1 l2) (nth 1 l1))
       (xa-air-opt-loop-lin-ts (nth 2 l1) (nth 2 l2) k) (fx+ (nth 3 l1) (fx* k (nth 3 l2))))))
-;; Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand, else nil.
-(def- xa-air-opt-loop-lin-str (l y lp fx)
+;; Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand using `id-am`.
+(def- xa-air-opt-loop-lin-str (l y lp fx id-am)
   (if (and (pairp l) (not (fx= (nth 0 l) 0)) (null (nth 1 l)) (null (nth 2 l)) (fx= (nth 3 l) 0)
-           (xa-air-opt-loop-inv-i64-p y lp fx))
+           (xa-air-opt-loop-inv-i64-am-p y lp fx id-am))
     (list (nth 0 l) y nil 0)
     nil))
-;; Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-;; invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
-;; disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
-(def- xa-air-opt-loop-lin (a b lp (iv vec) fx (d i64))
+;; Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits) using prebuilt `id-am`:
+;; s*B*S + sum k*t + c through sums, diffs, shifts, disjoint `l.or`, const/inv multiples; else nil.
+(def- xa-air-opt-loop-lin (a b lp (iv vec) fx id-am (d i64))
   (let* ((op (xa-air-opt-loop-def-op a fx))
          (args (xa-air-opt-loop-def-args a fx))
          (x (nth 0 args))
@@ -998,46 +998,51 @@
       ((numberp ka) (xa-air-opt-loop-lin-mk 0 nil nil ka))
       ((if (eq b 'u) (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx) (xa-air-opt-loop-x-p a (vec-ref iv 1) t fx))
        (list 1 nil nil 0))
-      ((xa-air-opt-loop-inv-i64-p a lp fx) (list 0 nil (list (cons 1 a)) 0))
+      ((xa-air-opt-loop-inv-i64-am-p a lp fx id-am) (list 0 nil (list (cons 1 a)) 0))
       ((or (fx> d 8) (not (fx= (xa-list-len args) 2))) nil)
       ((or (equal op "l.add") (equal op "l.sub"))
-       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 x b lp iv fx d) (xa-air-opt-loop-lin1 y b lp iv fx d)
+       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 x b lp iv fx id-am d) (xa-air-opt-loop-lin1 y b lp iv fx id-am d)
          (if (equal op "l.add") 1 -1)))
       ((and (equal op "l.or") (numberp ky) (xa-air-opt-or-disjoint-p x ky fx))
-       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 x b lp iv fx d) (xa-air-opt-loop-lin-mk 0 nil nil ky) 1))
+       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 x b lp iv fx id-am d) (xa-air-opt-loop-lin-mk 0 nil nil ky) 1))
       ((and (equal op "l.or") (numberp kx) (xa-air-opt-or-disjoint-p y kx fx))
-       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 y b lp iv fx d) (xa-air-opt-loop-lin-mk 0 nil nil kx) 1))
+       (xa-air-opt-loop-lin-add (xa-air-opt-loop-lin1 y b lp iv fx id-am d) (xa-air-opt-loop-lin-mk 0 nil nil kx) 1))
       ((and (equal op "l.shl") (numberp ky) (fx>= ky 0) (fx<= ky 20))
-       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) (fxshl 1 ky)))
+       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx id-am d) (fxshl 1 ky)))
       ((not (equal op "l.mul")) nil)
       ((and (numberp ky) (fx<= ky 1048576) (fx>= ky -1048576))
-       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx d) ky))
+       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 x b lp iv fx id-am d) ky))
       ((and (numberp kx) (fx<= kx 1048576) (fx>= kx -1048576))
-       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 y b lp iv fx d) kx))
-      (t (let ((s1 (xa-air-opt-loop-lin-str (xa-air-opt-loop-lin1 x b lp iv fx d) y lp fx)))
-           (if (null s1) (xa-air-opt-loop-lin-str (xa-air-opt-loop-lin1 y b lp iv fx d) x lp fx) s1))))))
-;; Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper.
-(def- xa-air-opt-loop-lin1 (a b lp iv fx (d i64)) (xa-air-opt-loop-lin a b lp iv fx (fx+ d 1)))
-;; Index spec `(l base sar)` for one IV `iv`, else nil.
-(def xa-air-opt-loop-idx-one (i lp iv fx)
-  (let ((l (xa-air-opt-loop-lin i 'u lp iv fx 0))
-        (su (if (vec-ref iv 2) (xa-air-opt-loop-idx-sar-u i iv fx) nil))
-        (sa (xa-air-opt-loop-def-args i fx)))
+       (xa-air-opt-loop-lin-add (list 0 nil nil 0) (xa-air-opt-loop-lin1 y b lp iv fx id-am d) kx))
+      (t (let ((s1 (xa-air-opt-loop-lin-str (xa-air-opt-loop-lin1 x b lp iv fx id-am d) y lp fx id-am)))
+           (if (null s1) (xa-air-opt-loop-lin-str (xa-air-opt-loop-lin1 y b lp iv fx id-am d) x lp fx id-am) s1))))))
+;; Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper using prebuilt `id-am`.
+(def- xa-air-opt-loop-lin1 (a b lp iv fx id-am (d i64)) (xa-air-opt-loop-lin a b lp iv fx id-am (fx+ d 1)))
+;; Index spec `(l base sar)` for one IV `iv` using prebuilt `id-am` (matches IV/affine first; peels invariant ops only when `s == 0`).
+(def xa-air-opt-loop-idx-one-am (i lp iv fx id-am)
+  (let* ((am (if (null id-am) (xa-air-opt-loop-identity-am lp fx) id-am))
+         (l (xa-air-opt-loop-lin i 'u lp iv fx am 0)))
     (cond
-      ((not (null l)) (list l 'u nil))
-      ((not (null su)) (list su 'u nil))
-      ((not (vec-ref iv 2)) nil)
-      ((and (equal (xa-air-opt-loop-def-op i fx) "l.sar") (equal (nth 1 sa) (xa-air-iop 3)))
-       (let ((w (xa-air-opt-loop-lin (car sa) 'x lp iv fx 0))) (if (null w) nil (list w 'x t))))
-      (t (let ((w (xa-air-opt-loop-lin i 'x lp iv fx 0))) (if (null w) nil (list w 'x nil)))))))
+      ((and (not (null l)) (not (fx= (nth 0 l) 0))) (list l 'u nil))
+      ((not (null l)) (let ((ivx (xa-air-opt-loop-inv-idx i lp fx am))) (if (not (null ivx)) ivx (list l 'u nil))))
+      (t
+       (let ((su (if (vec-ref iv 2) (xa-air-opt-loop-idx-sar-u i iv fx) nil)))
+         (cond
+           ((not (null su)) (list su 'u nil)) ((not (vec-ref iv 2)) nil)
+           ((and (equal (xa-air-opt-loop-def-op i fx) "l.sar") (equal (nth 1 (xa-air-opt-loop-def-args i fx)) (xa-air-iop 3)))
+            (let ((w (xa-air-opt-loop-lin (car (xa-air-opt-loop-def-args i fx)) 'x lp iv fx am 0))) (if (null w) nil (list w 'x t))))
+           (t (let ((w (xa-air-opt-loop-lin i 'x lp iv fx am 0))) (if (null w) nil (list w 'x nil))))))))))
+;; Index spec `(l base sar)` for one IV `iv` (delegates to `xa-air-opt-loop-idx-one-am`).
+(def xa-air-opt-loop-idx-one (i lp iv fx) (xa-air-opt-loop-idx-one-am i lp iv fx nil))
+;; Index spec over primary IV `iv` and secondary IVs `sivs` using prebuilt `id-am`.
+(def xa-air-opt-loop-idx-am (i lp iv sivs fx id-am)
+  (let* ((am (if (null id-am) (xa-air-opt-loop-identity-am lp fx) id-am))
+         (r (xa-air-opt-loop-idx-one-am i lp iv fx am)))
+    (if (not (null r)) r (xa-air-opt-loop-idx-siv-am i lp sivs fx am))))
 ;; Index spec over primary IV `iv`, falling back to precomputed secondary affine IVs `sivs`.
-(def xa-air-opt-loop-idx (i lp iv sivs fx)
-  (let ((r (xa-air-opt-loop-idx-one i lp iv fx)))
-    (if (not (null r)) r (xa-air-opt-loop-idx-siv-list i lp sivs fx))))
-;; Bounds check `(bid cname n-opnd spec)` of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I an
-;; index of spec xa-air-opt-loop-idx (not a negative constant, which always wraps from the end) and N an invariant
-;; length operand; else nil.
-(def- xa-air-opt-loop-check (b lp iv sivs fx)
+(def xa-air-opt-loop-idx (i lp iv sivs fx) (xa-air-opt-loop-idx-am i lp iv sivs fx nil))
+;; Bounds check `(bid cname n-opnd spec)` of body block `b` using prebuilt header-param map `id-am`.
+(def- xa-air-opt-loop-check (b lp iv sivs fx id-am)
   (let* ((term (xa-air-blk-term (vec-ref (vec-ref fx 0) b)))
          (args (if (null term) nil (xa-air-term-args term)))
          (c (if (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
@@ -1046,29 +1051,27 @@
          (ca (if (or (equal cop "l.ult") (equal cop "l.ule")) (xa-air-opt-loop-def-args c fx) nil))
          (n (if (pairp ca) (nth 1 ca) nil))
          (k0 (if (and (equal cop "l.ule") (pairp ca)) (xa-air-opt-loop-imm (nth 0 ca)) nil))
-         (sp (cond ((not (pairp ca)) nil) ((equal cop "l.ult") (xa-air-opt-loop-idx (nth 0 ca) lp iv sivs fx))
+         (sp (cond ((not (pairp ca)) nil) ((equal cop "l.ult") (xa-air-opt-loop-idx-am (nth 0 ca) lp iv sivs fx id-am))
                    ((and (numberp k0) (fx>= k0 1) (fx<= k0 15)) (list (list 0 nil nil (fx- k0 1)) 'u nil)) (t nil)))
          (n-ok (or (and (xa-air-opt-licm-var-p n)
-                        (xa-air-opt-loop-len-opnd-p n lp fx (if (equal cop "l.ule") 1 0))
-                        (xa-air-opt-loop-inv-p n lp fx))
+                        (xa-air-opt-loop-len-opnd-p n lp fx id-am (if (equal cop "l.ule") 1 0))
+                        (not (null (xa-air-opt-loop-mat n lp fx id-am (xa-air-opt-loop-ms (map)) 0))))
                    (and (equal cop "l.ult")
                         (let ((kn (xa-air-opt-loop-imm n))) (and (numberp kn) (fx> kn 0)))))))
     (if (and (not (null sp)) n-ok
              (or (not (fx= (nth 0 (car sp)) 0)) (pairp (nth 2 (car sp))) (fx>= (nth 3 (car sp)) 0)))
       (list b (nth 1 c) n sp) nil)))
-;; Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
-;; below its limit there), at most 128. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
-;; they never pollute the fast-path dispatch conjunction.
-(def- xa-air-opt-loop-checks (bids lp iv sivs (fx vec) acc)
+;; Bounds checks of non-cold body blocks `bids` past the guard (at most 128), reusing loop-level `id-am`.
+(def- xa-air-opt-loop-checks (bids lp iv sivs (fx vec) id-am acc)
   (cond
     ((or (null bids) (fx>= (xa-list-len acc) 128)) (reverse acc))
     ((or (fx= (car bids) (vec-ref lp 0))
          (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) (car bids))) "cold")
          (not (xa-air-v-dom-p (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))) (car bids) (vec-ref fx 5))))
-     (xa-air-opt-loop-checks (cdr bids) lp iv sivs fx acc))
+     (xa-air-opt-loop-checks (cdr bids) lp iv sivs fx id-am acc))
     (t
-     (let ((ck (xa-air-opt-loop-check (car bids) lp iv sivs fx)))
-       (xa-air-opt-loop-checks (cdr bids) lp iv sivs fx (if (null ck) acc (cons ck acc)))))))
+     (let ((ck (xa-air-opt-loop-check (car bids) lp iv sivs fx id-am)))
+       (xa-air-opt-loop-checks (cdr bids) lp iv sivs fx id-am (if (null ck) acc (cons ck acc)))))))
 ;; Appends `(= (fresh dty) (op args...))` to the dispatch state #(good bad ms): returns (operand . state).
 (def xa-air-opt-loop-semit (st base dty op args fx)
   (let ((e (xa-air-opt-loop-emit (vec-ref st 2) base dty op args fx)))
@@ -1520,9 +1523,11 @@
 ;; Loop BCE/FFI/writable versioning of one canonical loop with at least `mn` bounds/FFI/writable guards, or (when
 ;; `mn == 1`) any hoistable writable-setter plan (`wf`) even after `(len-is N)` folded away all bounds checks.
 (def- xa-air-opt-loop-bce-n (fn fx (lp vec) iv (mn i64))
-  (let* ((sivs (xa-air-opt-loop-sivs-of lp iv fx))
-         (cks (xa-air-opt-loop-checks (vec-ref lp 2) lp iv sivs fx nil))
-         (fcks (xa-air-opt-loop-ffi-checks (vec-ref lp 2) lp iv sivs fx nil))
+  (let* ((has-ck (xa-air-opt-loop-has-chk-p (vec-ref lp 2) (vec-ref lp 0) fx))
+         (sivs (if has-ck (xa-air-opt-loop-sivs-of lp iv fx) nil))
+         (id-am (if has-ck (xa-air-opt-loop-build-id-am lp fx) nil))
+         (cks (if has-ck (xa-air-opt-loop-checks (vec-ref lp 2) lp iv sivs fx id-am nil) nil))
+         (fcks (if has-ck (xa-air-opt-loop-ffi-checks (vec-ref lp 2) lp iv sivs fx id-am nil) nil))
          (dn-skip (and (fx< (vec-ref iv 5) 0) (null fcks)
                        (xa-air-opt-loop-down-early-exit-p (vec-ref lp 2) (vec-ref lp 0) (vec-ref lp 1) fx)))
          (nck (if dn-skip 0 (fx+ (xa-list-len cks) (xa-list-len fcks))))
@@ -1537,7 +1542,7 @@
         (if (eq lc 'no)
           nil
           (let* ((wf (if wf-ok wf0 (xa-air-opt-loop-wf-plan fx lp iv cks fcks)))
-                 (dk (xa-air-opt-loop-disp lp fx (cdr lc)))
+                 (dk (xa-air-opt-loop-disp-inv lp fx (cdr lc) (if (null id-am) (xa-air-opt-loop-build-id-am lp fx) id-am)))
                  (cr (xa-air-opt-loop-bce-cond-ex cks fcks wf lp iv fx dk t)))
             (if (null cr)
               nil
@@ -1738,15 +1743,10 @@
              (cb3 (xa-air-opt-loop-tag-bce-fh cb3d fh nil))
              (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil))
              (sp (xa-air-opt-loop-split (reverse (vec-ref ms 0)) (vec-ref cr 2) nil))
-             (fbr (xa-air-opt-loop-fold-ffi-base cb3 (cdr sp) fcks fn fx (vec-ref cl 3)))
-             (tn (xa-air-opt-loop-fresh-blk (vec-ref dk 0) "_t" 0 (vec-ref fx 1) (vec-ref cl 3)))
-             (d0 (xa-air-mk-blk -1 (vec-ref dk 0) (vec-ref dk 1) (xa-air-list-to-vec (car sp))
-                   (xa-air-mk-term "br" (list (vec-ref cr 1) (xa-air-bref hn dps) (xa-air-bref0 tn)) nil nil) nil))
-             (d1 (xa-air-mk-blk -1 tn nil (xa-air-list-to-vec (cdr fbr))
-                   (xa-air-mk-term "br" (list (vec-ref cr 0) (xa-air-bref fh dps) (xa-air-bref hn dps)) nil nil)
-                   (let ((wfa (if (null wf) nil (list "lv-wdisp"))))
-                     (if (xa-air-opt-loop-needs-disp-p (car fbr)) (cons (list "lv-bce-disp" hn) wfa) wfa)))))
-        (cons (xa-air-opt-loop-assemble fn fx lp rm (cons d0 (cons d1 (car fbr))) (vec-ref dk 0)) (list hn fh))))))
+             (fbr0 (xa-air-opt-loop-fold-ffi-base cb3 (cdr sp) fcks fn fx (vec-ref cl 3)))
+             (fbr (if (xa-air-o2-only-fn-p fn) (xa-air-opt-loop-fold-inv-sar (car fbr0) (cdr fbr0) cks lp (vec-ref dk 2) fx (vec-ref cl 3)) fbr0))
+             (tn (xa-air-opt-loop-fresh-blk (vec-ref dk 0) "_t" 0 (vec-ref fx 1) (vec-ref cl 3))))
+        (xa-air-opt-loop-bce-finish fn fx lp dk rm cr sp fbr0 fbr tn cl dps wf hn fh)))))
 
 ;;; ============================================================================
 ;;; 7b. Length-Stable Vectors & Writable Versioning

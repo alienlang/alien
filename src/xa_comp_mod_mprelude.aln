@@ -2034,7 +2034,7 @@
     (cons (xa-trace-cache-retcounts (car tr)) (cdr tr))))
 
 ;; Fused single-fn AIR-H -> H2L -> (optional freestanding no-sb2) -> KD -> AIR-L pre-opt core.
-(def- xa-air-opt-hl-one-core (fn dk kd-ctx on-p no-sb2-p)
+(def xa-air-opt-hl-one-core (fn dk kd-ctx on-p no-sb2-p)
   (let* ((rh (xa-air-opt-h-fn-dk-on fn dk on-p))
          (l0 (xa-air-h2l-fn-with-data (xa-on-v rh on-p) dk))
          (l1 (if no-sb2-p (xa-air-opt-no-sb2-fn l0) l0))
@@ -2059,11 +2059,30 @@
 ;; Parallel worker running fused AIR-H -> H2L -> KD -> AIR-L pre-opt over one LPT bucket (`on-p = t`).
 (def- xa-air-opt-hl-par-chunk-on (task) (let ((sh (cdr task))) (xa-air-opt-hl-par-loop-core (car task) (nth 0 sh) (nth 1 sh) nil t (nth 2 sh))))
 
+;; Count total, FP-ABI (`f32`/`f64`, matching `xa-air-int-arg-entries-v2`), and SIMD parameters: `(list tot nfp simd-p)`.
+(def- xa-air-ptw-param-cnts (ps (tot i64) (nf i64) (sp bool))
+  (if (null ps) (list tot nf sp)
+    (let ((rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (xa-air-v-param-type (car ps))))))
+      (xa-air-ptw-param-cnts (cdr ps) (fx+ tot 1)
+        (if (eq rk 'fp) (fx+ nf 1) nf) (or sp (eq rk 'simd))))))
+
+;; True iff a `-O2` `"raw-f64-v2"` function fits strictly in Tier-1 regs (`<= 5` GPR leaving `r9` free, `<= 15`
+;; `f32`/`f64`, `<= 20` total, no SIMD, non-Wasm, not `"fs-stack"`) for zero-spill `ptw_go -> <fn>__pwf` tailcalls.
+(def xa-air-ptw-v2-ok-p (fn) -> bool
+  (let* ((attrs (xa-air-fn-attrs fn)) (cs (xa-air-ptw-param-cnts (xa-air-fn-params fn) 0 0 nil)))
+    (and (xa-air-o2-only-fn-p fn)
+         (not (xa-air-v-has-attr-p attrs "tgt-wasm"))
+         (not (xa-air-v-has-attr-p attrs "wasm-compact"))
+         (not (xa-air-v-has-attr-p attrs "raw-mv"))
+         (not (xa-air-v-has-attr-p attrs "fs-stack"))
+         (not (nth 2 cs)) (fx<= (nth 0 cs) 20) (fx<= (nth 1 cs) 15)
+         (fx<= (fx- (nth 0 cs) (nth 1 cs)) 5))))
+
 ;; True when function `fn` carries an attribute or worker name incompatible with Proven-Writable / RGP twin wrapping
-;; (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body`/`wproof-calls`, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+;; (Tier-2 `raw-f64-v2`, `fs-stack`, `raw-mv`, W13-C `wproof-body`/`wproof-calls`, `no-tc`/`isr`/`noguard`/`abi-entry`, or prof).
 (def xa-air-ptw-forbid-attr-p (fn)
   (let ((attrs (xa-air-fn-attrs fn)) (fname (xa-air-fn-name fn)))
-    (or (xa-air-v-has-attr-p attrs "raw-f64-v2")
+    (or (and (xa-air-v-has-attr-p attrs "raw-f64-v2") (not (xa-air-ptw-v2-ok-p fn)))
         (xa-air-v-has-attr-p attrs "fs-stack")
         (xa-air-v-has-attr-p attrs "raw-mv")
         (xa-air-v-has-attr-p attrs "wproof-body")
@@ -2100,8 +2119,8 @@
       (xa-air-ptw-mod-pass fns mod-data)
       (xa-air-wproof-merge-final (xa-air-ptw-mod-pass (car mr) mod-data) origs nil))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p` and freestanding pre-opt `no-sb2-p`.
-(def- xa-air-opt-hl-fns-opts-on-sb (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p no-sb2-p)
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes (`on-p`), freestanding `no-sb2-p`, and `no-l-inl-p`.
+(def- xa-air-opt-hl-fns-opts-on-sb (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p no-sb2-p no-l-inl-p)
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0)) (fns (car wcr)) (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data)) (tg (xa-air-opt-par-tag-all fns 0 nil 0)) (n (nth 1 tg))
          (rpre (if (or (fx< n min-n) (fx< (nth 2 tg) min-w))
@@ -2113,11 +2132,15 @@
                    (if on-p (xa-on-unzip-list xs nil nil) xs))))
          (pre (xa-on-v rpre on-p)) (ev1 (xa-on-e rpre on-p)) (ptw-pre (xa-air-ptw-mod-pass-safe pre mod-data))
          (ev-ptw (if on-p (xa-on-record-ptw-twins pre ptw-pre ev1) nil))
-         (rpost (xa-air-ptw-post-fns-data-on ptw-pre mod-data on-p)))
+         (rpost (xa-air-ptw-post-fns-data-opts ptw-pre mod-data on-p no-l-inl-p)))
     (xa-on-ret (xa-on-v rpost on-p) (xa-on-cat ev-ptw (xa-on-e rpost on-p)) on-p)))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p`.
 (def xa-air-opt-hl-fns-opts-on (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p)
-  (xa-air-opt-hl-fns-opts-on-sb fns0 data-kinds0 mod-data min-n min-w on-p nil))
+  (xa-air-opt-hl-fns-opts-on-sb fns0 data-kinds0 mod-data min-n min-w on-p nil nil))
+;; Post-PTW module optimization driver with optional opt-notes `on-p` (wrapper over `xa-air-ptw-post-fns-data-opts`).
+(def xa-air-ptw-post-fns-data-on (fns mod-data on-p) (xa-air-ptw-post-fns-data-opts fns mod-data on-p nil))
+;; Post-PTW module optimization driver (wrapper over `xa-air-ptw-post-fns-data-on`).
+(def xa-air-ptw-post-fns-data (fns mod-data) (xa-air-ptw-post-fns-data-on fns mod-data nil))
 ;; Record `#('O-from twin orig)` events for newly synthesized PTW worker twins in `post` absent from `pre`.
 (def xa-on-record-ptw-twins (pre post ev) (xa-on-ptw-twins-loop post (xa-on-fn-name-set pre (map)) ev))
 ;; Build function-name membership set for `fns`.
@@ -2149,8 +2172,9 @@
                          (t (xa-air-opt-h-inline-mod-opts-on hmod0 t f64v-fl on-p))))
               (hmod1 (xa-on-v rh1 on-p))
               (data-kinds (xa-f64v-apply-flag (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) f64v-fl))
+              (no-l-inl-p (and (not (null no-inline-p)) (not (eq no-inline-p 'h-done))))
               (rhl (xa-air-opt-hl-fns-opts-on-sb (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p
-                     (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding")))
+                     (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding") no-l-inl-p))
               (lfns (xa-air-l-fix-effects-opts (xa-on-v rhl on-p) (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))))
          (xa-on-ret (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1)))
            (xa-on-cat (xa-on-e rh1 on-p) (xa-on-e rhl on-p)) on-p)))))

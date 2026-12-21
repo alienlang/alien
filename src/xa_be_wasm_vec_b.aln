@@ -618,12 +618,9 @@
      (let ((src (get add16 (xa-air-v-op-arg1 off1)))) (and (not (null src)) (equal src off0))))
     (t nil)))
 
-;; True when consecutive instructions `ins0` and `ins1` form a fusible 2x128-bit `v.load` or `v.store` pair.
-(def- xa-be-wasm-vpair-match-p (ins0 ins1 add16 valtbl)
-  (let* ((op0 (str (xa-air-inst-op ins0)))
-         (op1 (str (xa-air-inst-op ins1)))
-         (a0 (xa-air-inst-args ins0))
-         (a1 (xa-air-inst-args ins1)))
+;; True when consecutive instructions `ins0` and `ins1` (pre-decoded `op0`/`op1`) form a 2x128-bit `v.load`/`v.store` pair.
+(def- xa-be-wasm-vpair-match-p (ins0 ins1 op0 op1 add16 valtbl)
+  (let ((a0 (xa-air-inst-args ins0)) (a1 (xa-air-inst-args ins1)))
     (cond
       ((and (equal op0 "v.load") (equal op1 "v.load"))
        (let ((d0 (car (xa-air-inst-dsts ins0))) (d1 (car (xa-air-inst-dsts ins1))))
@@ -639,29 +636,33 @@
             (xa-be-wasm-v128-ty-p (xa-air-v-op-type (nth 3 a1) valtbl))))
       (t nil))))
 
-;; Greedily match adjacent 2x128-bit load/store pairs in block `bi`, recording pair positions and fused `add16` uses.
-(def- xa-be-wasm-vpair-scan-insts (insts i n bi add16 valtbl ppos fused)
-  (cond
-    ((fx>= i n) (cons ppos fused))
-    ((and (fx< (fx+ i 1) n)
-          (xa-be-wasm-vpair-match-p (xa-air-v-inst-at insts i) (xa-air-v-inst-at insts (fx+ i 1)) add16 valtbl))
-     (let* ((off1 (nth 2 (xa-air-inst-args (xa-air-v-inst-at insts (fx+ i 1)))))
-            (v1 (if (eq (xa-air-v-op-tag off1) 'var) (xa-air-v-op-arg1 off1) nil))
-            (fused1 (if (and (not (null v1)) (not (null (get add16 v1))))
-                      (let ((c (get fused v1))) (put fused v1 (if (null c) 1 (fx+ c 1))))
-                      fused)))
-       (xa-be-wasm-vpair-scan-insts insts (fx+ i 2) n bi add16 valtbl (put ppos (fx+ (fx* bi 4294967296) i) t) fused1)))
-    (t (xa-be-wasm-vpair-scan-insts insts (fx+ i 1) n bi add16 valtbl ppos fused))))
+;; Scan instructions `i..n-1` of block `bi` for paired 2x128-bit `v.load`/`v.store` and `(l.load|l.loadx)+(v.broadcast)`.
+(def- xa-be-wasm-vpair-scan-insts (insts i n bi add16 valtbl uses srm slots ppos fused)
+  (if (fx>= (fx+ i 1) n) (cons ppos fused)
+    (let* ((ins0 (xa-air-v-inst-at insts i)) (ins1 (xa-air-v-inst-at insts (fx+ i 1)))
+           (r0 (xa-air-inst-op ins0)) (op0 (if (stringp r0) r0 (str r0)))
+           (r1 (xa-air-inst-op ins1)) (op1 (if (stringp r1) r1 (str r1))))
+      (cond
+        ((and (equal op0 op1) (xa-be-wasm-vpair-match-p ins0 ins1 op0 op1 add16 valtbl))
+         (let* ((off1 (nth 2 (xa-air-inst-args ins1)))
+                (v1 (if (eq (xa-air-v-op-tag off1) 'var) (xa-air-v-op-arg1 off1) nil))
+                (fused1 (if (and (not (null v1)) (not (null (get add16 v1))))
+                          (let ((c (get fused v1))) (put fused v1 (if (null c) 1 (fx+ c 1)))) fused)))
+           (xa-be-wasm-vpair-scan-insts insts (fx+ i 2) n bi add16 valtbl uses srm slots (put ppos (fx+ (fx* bi 4294967296) i) t) fused1)))
+        ((and (equal op1 "v.broadcast") (or (equal op0 "l.load") (equal op0 "l.loadx"))
+              (xa-be-wasm-vpair-load-splat-p ins0 ins1 uses srm slots))
+         (xa-be-wasm-vpair-scan-insts insts (fx+ i 2) n bi add16 valtbl uses srm slots (put ppos (fx+ (fx* bi 4294967296) i) t) fused))
+        (t (xa-be-wasm-vpair-scan-insts insts (fx+ i 1) n bi add16 valtbl uses srm slots ppos fused))))))
 
-;; Scan all blocks `bi..nb-1` for paired 2x128-bit accesses, accumulating `(ppos . fused)`.
-(def- xa-be-wasm-vpair-scan-blks (blks bi nb lvt valtbl ppos fused)
+;; Scan all blocks `bi..nb-1` for paired 2x128-bit accesses and load-splats, accumulating `(ppos . fused)`.
+(def- xa-be-wasm-vpair-scan-blks (blks bi nb lvt valtbl uses srm slots ppos fused)
   (if (fx>= bi nb)
     (cons ppos fused)
     (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))
            (n (xa-air-v-ninsts insts))
            (add16 (xa-be-wasm-vpair-blk-add16 insts 0 n lvt (map)))
-           (r (xa-be-wasm-vpair-scan-insts insts 0 n bi add16 valtbl ppos fused)))
-      (xa-be-wasm-vpair-scan-blks blks (fx+ bi 1) nb lvt valtbl (car r) (cdr r)))))
+           (r (xa-be-wasm-vpair-scan-insts insts 0 n bi add16 valtbl uses srm slots ppos fused)))
+      (xa-be-wasm-vpair-scan-blks blks (fx+ bi 1) nb lvt valtbl uses srm slots (car r) (cdr r)))))
 
 ;; Select `add16` variables whose every use across the function was absorbed into paired `offset=16` accesses.
 (def- xa-be-wasm-vpair-dead (ks fused uses srm slots dead)
@@ -671,9 +672,9 @@
            (ok (and (equal (get fused k) (get uses k)) (null (get srm k)) (null (get slots k)))))
       (xa-be-wasm-vpair-dead (cdr ks) fused uses srm slots (if ok (put dead k t) dead)))))
 
-;; Plan paired 2x128-bit `v.load`/`v.store` fusion for a function: returns `(cons pair-positions dead-add16-set)`.
+;; Plan paired 2x128-bit `v.load`/`v.store` and load-splat fusion: returns `(cons pair-positions dead-add16-set)`.
 (def xa-be-wasm-vpair-plan (blks nb lvt valtbl uses srm slots)
-  (let* ((r (xa-be-wasm-vpair-scan-blks blks 0 nb lvt valtbl (map) (map))) (fused (cdr r)))
+  (let* ((r (xa-be-wasm-vpair-scan-blks blks 0 nb lvt valtbl uses srm slots (map) (map))) (fused (cdr r)))
     (cons (car r) (xa-be-wasm-vpair-dead (map-keys fused) fused uses srm slots (map)))))
 
 ;; Check a 32-byte vector access span `[base + off, base + off + 32)` once, folding `1..4080` into memarg offsets.
@@ -699,35 +700,38 @@
   (let* ((vp1 (get fx "vp-skip")) (sp (get fx "mchk-span")) (vp2 (if (null sp) nil (get sp "vp-skip"))))
     (or (and (not (null vp1)) (not (null (get vp1 k0)))) (and (not (null vp2)) (not (null (get vp2 k0)))))))
 
-;; Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
+;; Emit a fused 2x128-bit `v.load`/`v.store` pair or a fused `(l.load|l.loadx)+(v.broadcast)` load-splat.
 (def xa-be-wasm-emit-vpair (ins0 ins1 bi ii fx mc acc)
-  (let* ((op (str (xa-air-inst-op ins0))) (a0 (xa-air-inst-args ins0)) (a1 (xa-air-inst-args ins1))
-         (ti (get fx "ti")) (bop (nth 1 a0)) (oop (nth 2 a0))
-         (skip (get fx "mchk-skip")) (k0 (fx+ (fx* bi 4294967296) ii))
-         (unck (and (not (null skip)) (not (null (get skip k0))) (not (null (get skip (fx+ k0 1))))))
-         (r0 (cond
-               ((xa-be-wasm-vpair-skip-p k0 fx)
-                (let* ((rb (xa-be-wasm-op bop 126 nil fx mc acc))
-                       (ro (xa-be-wasm-op oop 126 nil fx (cdr rb) (xa-obj-wasm-op 167 (car rb)))))
-                  (list (xa-obj-wasm-op 106 (xa-obj-wasm-op 167 (car ro))) (cdr ro) 0)))
-               (unck (xa-be-wasm-vmem-addr-unck bop oop 4080 fx mc acc))
-               (t (xa-be-wasm-vmem-addr32 bop oop fx mc acc))))
-         (mo (nth 2 r0)))
-    (if (equal op "v.load")
-      (let* ((d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins0))))
-             (d1 (xa-air-v-dst-name (car (xa-air-inst-dsts ins1))))
-             (a (->> (nth 0 r0)
-                  (xa-obj-wasm-local-tee ti)
-                  (xa-be-wasm-load-ty-o "vec" mo)
-                  (xa-be-wasm-set d0 123 fx)
-                  (xa-obj-wasm-local-get ti)
-                  (xa-be-wasm-load-ty-o "vec" (fx+ mo 16))
-                  (xa-be-wasm-set d1 123 fx))))
-        (cons a (nth 1 r0)))
-      (let* ((r1 (xa-be-wasm-op (nth 3 a0) 123 nil fx (nth 1 r0) (xa-obj-wasm-local-tee ti (nth 0 r0))))
-             (a-st0 (xa-obj-wasm-local-get ti (xa-be-wasm-store-ty-o "vec" mo (car r1))))
-             (r2 (xa-be-wasm-op (nth 3 a1) 123 nil fx (cdr r1) a-st0)))
-        (cons (xa-be-wasm-store-ty-o "vec" (fx+ mo 16) (car r2)) (cdr r2))))))
+  (let ((op (str (xa-air-inst-op ins0))))
+    (if (or (equal op "l.load") (equal op "l.loadx"))
+      (xa-be-wasm-emit-load-splat ins0 ins1 bi ii fx mc acc)
+      (let* ((a0 (xa-air-inst-args ins0)) (a1 (xa-air-inst-args ins1))
+             (ti (get fx "ti")) (bop (nth 1 a0)) (oop (nth 2 a0))
+             (skip (get fx "mchk-skip")) (k0 (fx+ (fx* bi 4294967296) ii))
+             (unck (and (not (null skip)) (not (null (get skip k0))) (not (null (get skip (fx+ k0 1))))))
+             (r0 (cond
+                   ((xa-be-wasm-vpair-skip-p k0 fx)
+                    (let* ((rb (xa-be-wasm-op bop 126 nil fx mc acc))
+                           (ro (xa-be-wasm-op oop 126 nil fx (cdr rb) (xa-obj-wasm-op 167 (car rb)))))
+                      (list (xa-obj-wasm-op 106 (xa-obj-wasm-op 167 (car ro))) (cdr ro) 0)))
+                   (unck (xa-be-wasm-vmem-addr-unck bop oop 4080 fx mc acc))
+                   (t (xa-be-wasm-vmem-addr32 bop oop fx mc acc))))
+             (mo (nth 2 r0)))
+        (if (equal op "v.load")
+          (let* ((d0 (xa-air-v-dst-name (car (xa-air-inst-dsts ins0))))
+                 (d1 (xa-air-v-dst-name (car (xa-air-inst-dsts ins1))))
+                 (a (->> (nth 0 r0)
+                      (xa-obj-wasm-local-tee ti)
+                      (xa-be-wasm-load-ty-o "vec" mo)
+                      (xa-be-wasm-set d0 123 fx)
+                      (xa-obj-wasm-local-get ti)
+                      (xa-be-wasm-load-ty-o "vec" (fx+ mo 16))
+                      (xa-be-wasm-set d1 123 fx))))
+            (cons a (nth 1 r0)))
+          (let* ((r1 (xa-be-wasm-op (nth 3 a0) 123 nil fx (nth 1 r0) (xa-obj-wasm-local-tee ti (nth 0 r0))))
+                 (a-st0 (xa-obj-wasm-local-get ti (xa-be-wasm-store-ty-o "vec" mo (car r1))))
+                 (r2 (xa-be-wasm-op (nth 3 a1) 123 nil fx (cdr r1) a-st0)))
+            (cons (xa-be-wasm-store-ty-o "vec" (fx+ mo 16) (car r2)) (cdr r2))))))))
 
 ;; True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`.
 (def- xa-be-wasm-nloop-preds-ok-p (ps h b)
