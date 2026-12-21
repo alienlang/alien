@@ -46,9 +46,7 @@
 #define DHW_VEC_PREEMPT       0x20u
 #define DHW_VEC_SPURIOUS      0xFFu
 
-/* Ring-3 -> Ring-0 TCB syscalls (INT 0x80) and BootInfo header. */
-#define DHW_SYS_UI_COMMIT  1u
-#define DHW_SYS_APP_EXIT   2u
+/* BootInfo header magic and structure. */
 #define DHW_BOOTINFO_MAGIC 0x414F4857u /* "AOHW" */
 
 typedef struct {

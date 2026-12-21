@@ -100,8 +100,6 @@ _Static_assert(sizeof(DhwKernPts) == 94208u && offsetof(DhwKernPts, pt_vmmio) ==
 
 static DhwKernPts k_pts __attribute__((aligned(4096)));
 static DhwUserPts u_pts[DHW_MAX_DOM_SLOTS] __attribute__((aligned(4096)));
-static const uint64_t k_dom_stack_gpa[DHW_MAX_DOM_SLOTS] = {DHW_DOM0_STACK_GPA, DHW_DOM1_STACK_GPA};
-static const uint64_t k_dom_surf_gpa[DHW_MAX_DOM_SLOTS] = {DHW_DOM0_SURF_GPA, DHW_DOM1_SURF_GPA};
 
 static void init_hw_isolation(void) {
     uint64_t iargs[8] = {
@@ -121,21 +119,14 @@ static void init_hw_isolation(void) {
     DhwDescPtr idtr = {(uint16_t)(sizeof(g_idt) - 1u), (uint64_t)(uintptr_t)g_idt};
     dhw_load_idt(&idtr);
 
-    if (dhw_aln_init_kern_pt((uint8_t *)&k_pts, sizeof k_pts, (int64_t)(uintptr_t)&k_pts) != 0) {
+    g_r3_ctx.saved_r0_rsp = (uint64_t)(uintptr_t)&k_pts;
+    g_r3_ctx.saved_r0_rbp = (uint64_t)(uintptr_t)u_pts;
+    g_r3_ctx.saved_r0_rbx = (uint64_t)(uintptr_t)__user_text_start;
+    g_r3_ctx.saved_r0_r12 = (uint64_t)(uintptr_t)__user_text_end;
+    if (dhw_aln_init_all_pts((uint8_t *)&k_pts, sizeof k_pts, (uint8_t *)u_pts, sizeof u_pts,
+                             (uint8_t *)&g_r3_ctx, sizeof g_r3_ctx) != 0) {
         (void)dhw_isa_shutdown();
     }
-    for (uint32_t slot = 0; slot < DHW_MAX_DOM_SLOTS; ++slot) {
-        uint64_t args[5] = {(uint64_t)(uintptr_t)&u_pts[slot], (uint64_t)(uintptr_t)__user_text_start,
-                            (uint64_t)(uintptr_t)__user_text_end, k_dom_stack_gpa[slot], k_dom_surf_gpa[slot]};
-        if (dhw_aln_init_user_pt((uint8_t *)&u_pts[slot], sizeof u_pts[slot],
-                                 (const uint8_t *)args, sizeof args) != 0) {
-            (void)dhw_isa_shutdown();
-        }
-    }
-
-    memset(&g_r3_ctx, 0, sizeof g_r3_ctx);
-    g_r3_ctx.kernel_cr3 = (uint64_t)(uintptr_t)k_pts.pml4;
-    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pts[0].pml4;
     dhw_write_cr3(g_r3_ctx.kernel_cr3);
     (void)dhw_hal_lapic_init((uint8_t *)(uintptr_t)DHW_LAPIC_BASE, 4096);
 }
@@ -153,36 +144,23 @@ void ring0_fault_handler(uint64_t vec, uint64_t cr2, uint64_t err, uint64_t rip,
 }
 
 void ring0_syscall_dispatch(DhwTrapFrame *tf) {
-    (void)dhw_hal_check_df((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx, (int64_t)read_rflags());
-    if ((tf->cs & 3ull) != 3ull) {
-        tf->rax = (uint64_t)-1;
-        return;
-    }
-    if (tf->rax == DHW_SYS_UI_COMMIT) {
-        uint8_t prep[312] __attribute__((aligned(8)));
-        uint64_t bargs_pa = (uint64_t)(uintptr_t)(prep + 232);
-        memcpy(prep, &bargs_pa, 8u);
-        int64_t ok = (dhw_aln_prep_ui_commit((const uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
-                                             (const uint8_t *)tf, sizeof *tf, prep, sizeof prep) == 1 &&
-                      dhw_aln_commit_check(prep, 232u) == 1 &&
-                      dhw_aln_layer_allowed(0, 1, 3, (int64_t)g_r3_ctx.commit_blocked) == 1 &&
-                      dhw_aln_app_blit((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
-                                       (const uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE,
-                                       prep + 232, 72u) >= 0)
-                         ? 1
-                         : 0;
-        uint64_t next_seq = 0;
-        memcpy(&next_seq, prep + 304, 8u);
-        (void)dhw_hal_commit_post((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
-                                  (uint8_t *)tf, sizeof *tf, ok, (int64_t)next_seq);
-        return;
-    }
-    if (tf->rax == DHW_SYS_APP_EXIT) {
-        g_r3_ctx.exited_clean = 1u;
-        g_r3_ctx.app_exit_code = (uint32_t)tf->rdi;
-        dhw_return_to_ring0(&g_r3_ctx, 0);
-    }
-    tf->rax = (uint64_t)-1;
+    int64_t act = dhw_hal_syscall_prep((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                                       (uint8_t *)tf, sizeof *tf, (int64_t)read_rflags());
+    if (act == 2) dhw_return_to_ring0(&g_r3_ctx, 0);
+    if (act != 1) return;
+    uint8_t prep[312] __attribute__((aligned(8)));
+    uint64_t bargs_pa = (uint64_t)(uintptr_t)(prep + 232), next_seq = 0;
+    memcpy(prep, &bargs_pa, 8u);
+    int64_t ok = (dhw_aln_prep_ui_commit((const uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                                         (const uint8_t *)tf, sizeof *tf, prep, sizeof prep) == 1 &&
+                  dhw_aln_commit_check(prep, 232) == 1 &&
+                  dhw_aln_layer_allowed(0, 1, 3, (int64_t)g_r3_ctx.commit_blocked) == 1 &&
+                  dhw_aln_app_blit((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                   (const uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE,
+                                   prep + 232, 72) >= 0) ? 1 : 0;
+    memcpy(&next_seq, prep + 304, 8u);
+    (void)dhw_hal_commit_post((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
+                              (uint8_t *)tf, sizeof *tf, ok, (int64_t)next_seq);
 }
 
 int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0,
@@ -190,15 +168,10 @@ int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t ar
     uint64_t cargs[4] = {dom_id, (uint64_t)(uintptr_t)u_pts[0].pml4,
                          (uint64_t)(uintptr_t)u_pts[1].pml4, commit_blocked};
     if (dhw_aln_init_r3_ctx((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx,
-                            (const uint8_t *)cargs, sizeof cargs) < 0) {
-        return -1;
-    }
-    uint64_t stack_pa = g_r3_ctx.app_stack_gpa;
-    uint64_t surf_pa = g_r3_ctx.app_surf_gpa;
-    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
-    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
-    *(uint64_t *)(uintptr_t)(stack_pa + DHW_APP_STACK_SIZE - 8ull) = (uint64_t)(uintptr_t)ring3_exit_trampoline;
-
+                            (const uint8_t *)cargs, sizeof cargs) < 0) return -1;
+    uint8_t *stk = (uint8_t *)(uintptr_t)g_r3_ctx.app_stack_gpa;
+    uint8_t *surf = (uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa;
+    (void)dhw_hal_r3_prep_stack(stk, DHW_APP_STACK_SIZE, surf, DHW_APP_SURF_SIZE, (int64_t)(uintptr_t)ring3_exit_trampoline);
     (void)dhw_hal_lapic_arm_preempt((uint8_t *)(uintptr_t)DHW_LAPIC_BASE, 4096, (int64_t)preempt_ticks);
     int rc = dhw_enter_ring3(&g_r3_ctx, (uint64_t)(uintptr_t)entry_fn,
                              DHW_APP_STACK_VA + DHW_APP_STACK_SIZE - 8ull, arg0);
@@ -206,8 +179,7 @@ int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t ar
         __asm__ volatile("sti\n\tnop\n\tcli" : : : "memory");
     }
     (void)dhw_hal_check_df((uint8_t *)&g_r3_ctx, sizeof g_r3_ctx, (int64_t)read_rflags());
-    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
-    (void)dhw_hal_secure_zero((uint8_t *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
+    (void)dhw_hal_r3_scrub(stk, DHW_APP_STACK_SIZE, surf, DHW_APP_SURF_SIZE);
     return rc;
 }
 
