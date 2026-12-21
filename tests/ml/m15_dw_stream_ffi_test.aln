@@ -7,20 +7,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Resolves the C11 compiler command token list (supporting multiword CC overrides like "ccache gcc").
-;; Returns nil when no usable compiler is found.
-(def- find-cc-cmd () -> (list str) (!io !fs-ro !exec)
-  (let ((env-cc (s/trim (sh/getenv-or "CC" ""))))
-    (cond
-      ((fx> (len env-cc) 0)
-       (let* ((toks (s/split-ws env-cc))
-              (exe (if (null toks) "" (car toks))))
-         (if (and (fx> (len exe) 0) (or (sh/exec-p exe) (sh/which exe))) toks nil)))
-      ((sh/which "cc") (list "cc"))
-      ((sh/which "gcc") (list "gcc"))
-      ((sh/which "clang") (list "clang"))
-      (t nil))))
+(import ml.cabi_harness :as ch)
 
 ;; Returns true when running on macOS/Darwin.
 (def- darwin-p () -> bool (!io !exec)
@@ -316,21 +303,21 @@
 
 ;; Entrypoint: runs the ALDW Pure-Alien FFI + whitebox verification suite (failing closed if RT_DW_REQUIRE_CUDA=1).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cc-cmd (find-cc-cmd))
-        (alien (find-alien))
-        (req-cuda (equal (sh/getenv-or "RT_DW_REQUIRE_CUDA" "") "1")))
-    (cond
-      ((null cc-cmd)
+  (let ((req-cuda (equal (sh/getenv-or "RT_DW_REQUIRE_CUDA" "") "1"))
+        (alien (find-alien)))
+    (match (ch/resolve-cc-cmd "DW")
+      ((ch/CcErr msg) (print-err (cat "[FAIL] m15_dw_stream_ffi_test: " msg)) 1)
+      ((ch/CcMissing reason)
        (if req-cuda
-         (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but no usable C11 compiler found") 1)
-         (progn (print "[SKIP] m15_dw_stream_ffi_test: no C11 compiler found") 0)))
-      ((fx= (len alien) 0)
-       (if req-cuda
-         (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but alien compiler binary not found") 1)
-         (progn (print "[SKIP] m15_dw_stream_ffi_test: alien compiler binary not found") 0)))
-      (t
-       (let ((ok (sh/with-temp-dir "alien_m15_dw_stream_"
-                                   (lambda (tmp) (run-dw-stream-suite! cc-cmd alien tmp)))))
-         (if ok
-           (progn (print "M15_DW_STREAM_FFI_OK") 0)
-           1))))))
+         (progn (print-err (cat "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1: " reason)) 1)
+         (progn (print (cat "[SKIP] m15_dw_stream_ffi_test: " reason)) 0)))
+      ((ch/CcOk cc-cmd)
+       (if (fx= (len alien) 0)
+         (if req-cuda
+           (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but alien compiler binary not found") 1)
+           (progn (print "[SKIP] m15_dw_stream_ffi_test: alien compiler binary not found") 0))
+         (let ((ok (sh/with-temp-dir "alien_m15_dw_stream_"
+                                     (lambda (tmp) (run-dw-stream-suite! cc-cmd alien tmp)))))
+           (if ok
+             (progn (print "M15_DW_STREAM_FFI_OK") 0)
+             1)))))))

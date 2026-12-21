@@ -1,0 +1,505 @@
+;;; tests/ml/m30_hopper_soc_cabi_test.aln
+;;; Alien C-ABI white-box & dispatch test suite for ext/ml/rt_cuda_hopper_soc.c and
+;;; ext/ml/rt_cuda_sm90a_wgmma.h (replaces ext/ml/test_rt_hopper_soc.c with 1:1 parity).
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (thin fake-CUDA callback shim hsoc_abi.o + rt_cuda_hopper_soc.o)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (ov i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+(extern-c c-hs-reset "hs_reset" () -> void)
+(extern-c c-hs-init-st "hs_init_st" () -> void)
+(extern-c c-hs-init-ws "hs_init_ws" () -> i32)
+(extern-c c-hs-free-ws "hs_free_ws" () -> void)
+(extern-c c-hs-stat "hs_stat" ((which i32)) -> i64)
+(extern-c c-hs-last-ptx "hs_last_ptx" () -> c-ptr)
+(extern-c c-hs-last-fn "hs_last_fn" () -> c-ptr)
+(extern-c c-hs-deferred "hs_deferred" ((idx i32)) -> u64)
+(extern-c c-hs-tmap "hs_tmap_info" ((idx i32) (field i32)) -> u64)
+(extern-c c-hs-set-cc "hs_set_cc" ((maj i32) (min i32)) -> void)
+(extern-c c-hs-set-launch-rc "hs_set_launch_rc" ((rc i32)) -> void)
+(extern-c c-hs-set-flags "hs_set_st_flags" ((pois i32) (cap i32) (stuck i32) (loaded i32) (null-l i32)) -> void)
+(extern-c c-hs-reset-counts "hs_reset_counts" () -> void)
+(extern-c c-hs-init-90a "hs_init_90a" ((pass-s i32)) -> i32)
+(extern-c c-hs-guard-bf16 "hs_guard_bf16" ((null-arg i32) (ready i32) (null-fn i32) (gx i32)) -> i32)
+(extern-c c-hs-guard-fp8 "hs_guard_fp8" ((null-arg i32) (ready i32) (null-fn i32) (gx i32)) -> i32)
+(extern-c c-hs-guard-gg "hs_guard_gg" ((null-arg i32) (fp8 i32) (ready i32) (null-fn i32) (gx i32)) -> i32)
+(extern-c c-hs-free-90a "hs_free_90a" ((reset-dm i32)) -> i32)
+(extern-c c-hs-wgmma-init "hs_wgmma_init" () -> i32)
+(extern-c c-hs-wgmma-defer "hs_test_wgmma_defer" () -> void)
+(extern-c c-hs-rms "hs_rms_call"
+          ((x u64) (r u64) (w u64) (xs u64) (y u64) (m i64) (d i64) (eps-kind i32) (cap i32)
+           (cap-fail-out c-ptr) (code-out c-ptr) (csz u64)) -> i32)
+(extern-c c-hs-rms-clear "hs_rms_clear" () -> void)
+(extern-c c-hs-rms-state "hs_rms_state" () -> i32)
+(extern-c c-hs-fa3-bf16 "hs_fa3_bf16" ((b i64) (sq i64) (sk i64) (hq i64) (hkv i64) (has-norm i32) (causal i32)) -> i32)
+(extern-c c-hs-fa3-fp8 "hs_fa3_fp8" ((b i64) (sq i64) (sk i64) (hq i64) (hkv i64) (causal i32)) -> i32)
+(extern-c c-hs-dense-fp8-gemm "hs_dense_fp8_gemm" ((m i64) (n i64) (k i64)) -> i32)
+(extern-c c-hs-grouped-gemm "hs_grouped_gemm" ((fp8 i32)) -> i32)
+(extern-c c-hs-set-ws-fn "hs_set_ws_fn" ((which i32) (null-it i32)) -> void)
+
+;; ---------------------------------------------------------------------------
+;; Constants & helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns CUDA_SUCCESS constant (0).
+(def- cu-ok () -> i64 0)
+
+;; Returns RT_SM90_INELIGIBLE sentinel (-1).
+(def- sm90-ineligible () -> i64 -1)
+
+;; Returns hs_stat selector for cuModuleLoadDataEx call count (0).
+(def- st-mod-loads () -> i64 0)
+
+;; Returns hs_stat selector for cuModuleUnload call count (1).
+(def- st-mod-unloads () -> i64 1)
+
+;; Returns hs_stat selector for cuModuleGetFunction call count (2).
+(def- st-get-fn () -> i64 2)
+
+;; Returns hs_stat selector for cuFuncSetAttribute call count (3).
+(def- st-set-attr () -> i64 3)
+
+;; Returns hs_stat selector for cuLaunchKernel call count (4).
+(def- st-launches () -> i64 4)
+
+;; Returns hs_stat selector for last launch gridDim.x (5).
+(def- st-gx () -> i64 5)
+
+;; Returns hs_stat selector for last launch blockDim.x (6).
+(def- st-bx () -> i64 6)
+
+;; Returns hs_stat selector for last FA3 use_tma_o flag (7).
+(def- st-use-tma-o () -> i64 7)
+
+;; Returns hs_stat selector for encoded tensor map count (8).
+(def- st-tmaps () -> i64 8)
+
+;; Returns hs_stat selector for deferred stuck-handle count (9).
+(def- st-deferred () -> i64 9)
+
+;; Returns hs_stat selector for Hopper SoC RMSNorm launch counter (10).
+(def- st-hsoc-rms-l () -> i64 10)
+
+;; Returns hs_stat selector for total CUDA launch counter (11).
+(def- st-cuda-l () -> i64 11)
+
+;; Returns hs_stat selector for Hopper SoC FA3 BF16 launch counter (12).
+(def- st-hsoc-fa3-bf16 () -> i64 12)
+
+;; Returns hs_stat selector for legacy FA3 BF16 launch counter (13).
+(def- st-leg-fa3-bf16 () -> i64 13)
+
+;; Returns hs_stat selector for Hopper SoC FA3 FP8 launch counter (14).
+(def- st-hsoc-fa3-fp8 () -> i64 14)
+
+;; Returns hs_stat selector for legacy FA3 FP8 launch counter (15).
+(def- st-leg-fa3-fp8 () -> i64 15)
+
+;; Returns hs_stat selector for Hopper SoC GGEMM launch counter (16).
+(def- st-hsoc-gg () -> i64 16)
+
+;; Returns hs_stat selector for legacy TMA GGEMM launch counter (17).
+(def- st-leg-gg-tma () -> i64 17)
+
+;; Returns hs_stat selector for g_s.mod == NULL predicate (18).
+(def- st-s-mod-null () -> i64 18)
+
+;; Returns hs_stat selector for g_s.ready flag (19).
+(def- st-s-ready () -> i64 19)
+
+;; Returns hs_stat selector for g_st.cu.hsoc_rms_mod == NULL predicate (20).
+(def- st-rms-mod-null () -> i64 20)
+
+;; Returns hs_tmap_info selector for tensor rank (0).
+(def- tm-rank () -> i64 0)
+
+;; Returns hs_tmap_info selector for globalDim[0] (1).
+(def- tm-gdim0 () -> i64 1)
+
+;; Returns hs_tmap_info selector for globalDim[1] (2).
+(def- tm-gdim1 () -> i64 2)
+
+;; Returns hs_tmap_info selector for globalDim[2] (3).
+(def- tm-gdim2 () -> i64 3)
+
+;; Returns hs_tmap_info selector for globalDim[3] (4).
+(def- tm-gdim3 () -> i64 4)
+
+;; Returns hs_tmap_info selector for globalStrides[2] (7).
+(def- tm-gstr2 () -> i64 7)
+
+;; Returns hs_tmap_info selector for boxDim[2] (10).
+(def- tm-box2 () -> i64 10)
+
+;; Returns hs_tmap_info selector for boxDim[3] (11).
+(def- tm-box3 () -> i64 11)
+
+;; Fails immediately when cond is false.
+(def- check! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL m30_hopper_soc: " msg))))
+
+;; Reads last launched kernel name as Alien str.
+(def- last-fn-name () -> str !ffi
+  (let ((p (c-hs-last-fn)))
+    (if (= p 0) "" (let ((m (ffi-read-cstr p 128))) (if (null m) "" m)))))
+
+;; Checks launch guard matrix over null-arg indices [i..lim).
+(def- check-null-arg-loop! ((kind i64) (i i64) (lim i64)) -> bool (!io !ffi)
+  (if (fx>= i lim)
+    t
+    (let ((rc (cond
+                ((fx= kind 0) (c-hs-guard-bf16 i 1 0 1))
+                ((fx= kind 1) (c-hs-guard-fp8 i 1 0 1))
+                (t (c-hs-guard-gg i 1 1 0 1)))))
+      (check! (cat "launch guard kind=" (str kind) " null_arg=" (str i)) (fx= rc (sm90-ineligible)))
+      (check-null-arg-loop! kind (fx+ i 1) lim))))
+
+;; ---------------------------------------------------------------------------
+;; 1. PTX verification & Hopper SoC module lifecycle / capture / poison guards
+;; ---------------------------------------------------------------------------
+
+;; Verifies Hopper SoC embedded PTX invariants, init/launch guards, out_defer_mod clearing, and capture_stuck deferral.
+(def- test-hsoc-ptx-and-lifecycle! () -> bool (!io !ffi)
+  (c-hs-reset)
+  (c-hs-init-st)
+  (check! "init NULL s" (and (fx= (c-hs-init-90a 0) 0) (fx= (c-hs-stat (st-mod-loads)) 0)))
+  (c-hs-set-flags 1 0 0 1 0)
+  (check! "init poisoned" (and (fx= (c-hs-init-90a 1) 0) (fx= (c-hs-stat (st-mod-loads)) 0)))
+  (c-hs-set-flags 0 1 0 1 0)
+  (check! "init capturing" (and (fx= (c-hs-init-90a 1) 0) (fx= (c-hs-stat (st-mod-loads)) 0)))
+  (c-hs-set-flags 0 0 1 1 0)
+  (check! "init capture_stuck" (and (fx= (c-hs-init-90a 1) 0) (fx= (c-hs-stat (st-mod-loads)) 0)))
+  (c-hs-set-flags 0 0 0 0 0)
+  (check! "init unloaded" (and (fx= (c-hs-init-90a 1) 0) (fx= (c-hs-stat (st-mod-loads)) 0)))
+  (c-hs-set-flags 0 0 0 1 0)
+
+  (check! "healthy init" (fx= (c-hs-init-90a 1) 1))
+  (check! "init counts"
+          (and (fx= (c-hs-stat (st-s-ready)) 1)
+               (fx= (c-hs-stat (st-s-mod-null)) 0)
+               (fx= (c-hs-stat (st-mod-loads)) 1)
+               (fx= (c-hs-stat (st-get-fn)) 4)
+               (fx= (c-hs-stat (st-set-attr)) 4)))
+  (let ((ptx (c-hs-last-ptx)))
+    (check! "ptx non-null" (not (= ptx 0)))
+    (check! "ptx has min.NaN.f32 & max.NaN.f32"
+            (and (not (= (c-strstr ptx "min.NaN.f32") 0))
+                 (not (= (c-strstr ptx "max.NaN.f32") 0))))
+    (check! "ptx has 4d TMA bulk tensor ops"
+            (and (not (= (c-strstr ptx "cp.async.bulk.tensor.4d.shared::cluster.global") 0))
+                 (not (= (c-strstr ptx "cp.async.bulk.tensor.4d.global.shared::cta") 0))))
+    (check! "ptx forbids non-NaN min.f32/max.f32"
+            (and (= (c-strstr ptx "min.f32") 0) (= (c-strstr ptx "max.f32") 0))))
+
+  (check-null-arg-loop! 0 1 7)
+  (check-null-arg-loop! 1 1 7)
+  (check-null-arg-loop! 2 1 6)
+  (check! "gx=0 guards"
+          (and (fx= (c-hs-guard-bf16 0 1 0 0) (sm90-ineligible))
+               (fx= (c-hs-guard-fp8 0 1 0 0) (sm90-ineligible))
+               (fx= (c-hs-guard-gg 0 1 1 0 0) (sm90-ineligible))))
+  (check! "ready=0 guards"
+          (and (fx= (c-hs-guard-bf16 0 0 0 1) (sm90-ineligible))
+               (fx= (c-hs-guard-fp8 0 0 0 1) (sm90-ineligible))
+               (fx= (c-hs-guard-gg 0 1 0 0 1) (sm90-ineligible))))
+  (check! "null fn guards"
+          (and (fx= (c-hs-guard-bf16 0 1 1 1) (sm90-ineligible))
+               (fx= (c-hs-guard-fp8 0 1 1 1) (sm90-ineligible))
+               (fx= (c-hs-guard-gg 0 1 1 1 1) (sm90-ineligible))
+               (fx= (c-hs-guard-gg 0 0 1 1 1) (sm90-ineligible))))
+  (c-hs-set-flags 0 0 0 1 1)
+  (check! "null cuLaunchKernel guards"
+          (and (fx= (c-hs-guard-bf16 0 1 0 1) (sm90-ineligible))
+               (fx= (c-hs-guard-fp8 0 1 0 1) (sm90-ineligible))
+               (fx= (c-hs-guard-gg 0 0 1 0 1) (sm90-ineligible))))
+  (c-hs-set-flags 0 0 0 1 0)
+
+  ;; Call 1 (capture_stuck): starts with g_defer_mod = NULL and captures non-NULL deferred module
+  (c-hs-set-flags 0 0 1 1 0)
+  (check! "free under capture_stuck defers mod"
+          (and (fx= (c-hs-free-90a 1) 1)
+               (fx= (c-hs-stat (st-mod-unloads)) 0)
+               (fx= (c-hs-stat (st-s-mod-null)) 1)
+               (fx= (c-hs-stat (st-s-ready)) 0)))
+  (c-hs-set-flags 0 0 0 1 0)
+
+  ;; Call 2 (healthy free): reuses non-NULL g_defer_mod (reset=0) and proves free_ex clears *out_defer_mod to NULL
+  (check! "re-init 90a" (fx= (c-hs-init-90a 1) 1))
+  (check! "healthy free unloads and clears stale out_defer_mod"
+          (and (fx= (c-hs-free-90a 0) 0)
+               (fx= (c-hs-stat (st-mod-unloads)) 1)
+               (fx= (c-hs-stat (st-s-mod-null)) 1)
+               (fx= (c-hs-stat (st-s-ready)) 0)))
+
+  (c-hs-set-flags 1 0 0 1 0)
+  (check! "wgmma_init poisoned rejected" (fx= (c-hs-wgmma-init) 0))
+  (c-hs-set-flags 0 0 1 1 0)
+  (check! "wgmma_init capture_stuck rejected" (fx= (c-hs-wgmma-init) 0))
+  (c-hs-set-flags 0 0 0 1 0)
+
+  (c-hs-wgmma-defer)
+  (check! "wgmma_free capture_stuck defers 4 handles"
+          (and (fx= (c-hs-stat (st-mod-unloads)) 0)
+               (fx= (c-hs-stat (st-deferred)) 4)
+               (= (c-hs-deferred 0) 12291)
+               (= (c-hs-deferred 1) 12289)
+               (= (c-hs-deferred 2) 12290)
+               (= (c-hs-deferred 3) 12292)))
+  (print "[PASS] Hopper SoC PTX invariants, init/launch guards & capture_stuck deferral")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 2. Residual RMSNorm dispatch, bounds, NULL ptr, eps, capture & arch gating
+;; ---------------------------------------------------------------------------
+
+;; Invokes rt_hopper_soc_res_rmsnorm_bf16 with eps-kind (0=1e-6, 1=-1e-6, 2=NaN, 3=+Inf, 4=0.0).
+(def- rms-call! ((x i64) (r i64) (w i64) (xs i64) (y i64) (m i64) (d i64) (ek i64) (cap i64)) -> i64 (!io !ffi)
+  (let* ((cf (c-calloc 1 4))
+         (ec (c-calloc 1 64))
+         (_ck (check! "rms calloc non-null" (and (not (= cf 0)) (not (= ec 0)))))
+         (rc (c-hs-rms x r w xs y m d ek cap cf ec 64)))
+    (c-free ec)
+    (c-free cf)
+    rc))
+
+;; Verifies Hopper SoC residual RMSNorm host dispatch, parameter guards, arch gating, and capture errors.
+(def- test-hsoc-rmsnorm-dispatch! () -> bool (!io !ffi)
+  (c-hs-reset)
+  (c-hs-init-st)
+  (let ((px 65536) (pr 131072) (pw 196608) (pxs 262144) (py 327680))
+    (check! "rms null x/r" (and (fx= (rms-call! 0 pr pw pxs py 8 8192 0 0) 0)
+                                (fx= (rms-call! px 0 pw pxs py 8 8192 0 0) 0)))
+    (check! "rms null w/y" (and (fx= (rms-call! px pr 0 pxs py 8 8192 0 0) 0)
+                                (fx= (rms-call! px pr pw pxs 0 8 8192 0 0) 0)))
+    (check! "rms bad eps neg/nan/inf"
+            (and (fx= (rms-call! px pr pw pxs py 8 8192 1 0) 0)
+                 (fx= (rms-call! px pr pw pxs py 8 8192 2 0) 0)
+                 (fx= (rms-call! px pr pw pxs py 8 8192 3 0) 0)))
+    (check! "rms bad dims/align"
+            (and (fx= (rms-call! px pr pw pxs py 8 2040 0 0) 0)
+                 (fx= (rms-call! px pr pw pxs py 8 8200 0 0) 0)
+                 (fx= (rms-call! px pr pw pxs py 8 2052 0 0) 0)
+                 (fx= (rms-call! px pr pw (fx+ pxs 8) py 8 8192 0 0) 0)))
+    (c-hs-set-flags 0 0 0 1 1)
+    (check! "rms null launch" (and (fx= (rms-call! px pr pw pxs py 8 8192 0 0) 0) (fx= (c-hs-stat (st-mod-loads)) 0)))
+    (c-hs-set-flags 0 1 0 1 0)
+    (check! "rms capturing" (fx= (rms-call! px pr pw pxs py 8 8192 0 0) 0))
+    (c-hs-set-flags 0 0 1 1 0)
+    (check! "rms capture_stuck" (and (fx= (rms-call! px pr pw pxs py 8 8192 0 0) 0)
+                                     (fx= (c-hs-stat (st-mod-loads)) 0)
+                                     (fx= (c-hs-rms-state) 0)))
+    (c-hs-set-flags 0 0 0 1 0)
+
+    (c-hs-set-cc 10 0)
+    (check! "rms cc=10.0 rejected & cached -1"
+            (and (fx= (rms-call! px pr pw pxs py 8 8192 0 0) 0)
+                 (fx= (c-hs-stat (st-mod-loads)) 0)
+                 (fx= (c-hs-rms-state) -1)))
+    (c-hs-rms-clear)
+    (check! "rms clear host" (and (fx= (c-hs-rms-state) 0) (fx= (c-hs-stat (st-rms-mod-null)) 1)))
+
+    (c-hs-set-cc 9 0)
+    (check! "rms d8192 launch"
+            (and (fx= (rms-call! px pr pw pxs py 16 8192 4 0) 1)
+                 (fx= (c-hs-stat (st-mod-loads)) 1)
+                 (fx= (c-hs-stat (st-launches)) 1)
+                 (fx= (c-hs-stat (st-bx)) 512)
+                 (fx= (c-hs-stat (st-gx)) 16)
+                 (equal (last-fn-name) "alien_hopper_res_rmsnorm_bf16_d8192")))
+    (check! "rms gen (xs=0) launch"
+            (and (fx= (rms-call! px pr pw 0 py 12 8192 0 0) 1)
+                 (fx= (c-hs-stat (st-mod-loads)) 1)
+                 (fx= (c-hs-stat (st-launches)) 2)
+                 (fx= (c-hs-stat (st-bx)) 256)
+                 (fx= (c-hs-stat (st-gx)) 12)
+                 (equal (last-fn-name) "alien_hopper_res_rmsnorm_bf16_gen")))
+    (c-hs-set-flags 0 0 1 1 0)
+    (check! "rms stuck skips launch" (and (fx= (rms-call! px pr pw pxs py 16 8192 0 0) 0) (fx= (c-hs-stat (st-launches)) 2)))
+    (c-hs-set-flags 0 0 0 1 0)
+    (check! "rms d2048 launch"
+            (and (fx= (rms-call! px pr pw pxs py 4 2048 0 0) 1)
+                 (fx= (c-hs-stat (st-launches)) 3)
+                 (fx= (c-hs-stat (st-bx)) 256)
+                 (fx= (c-hs-stat (st-hsoc-rms-l)) 3)
+                 (fx= (c-hs-stat (st-cuda-l)) 3)))
+
+    (c-hs-set-flags 0 1 0 1 0)
+    (c-hs-set-launch-rc 700)
+    (let* ((cf (c-calloc 1 4))
+           (ec (c-calloc 1 64))
+           (_ck (check! "rms err calloc non-null" (and (not (= cf 0)) (not (= ec 0)))))
+           (rc (c-hs-rms px pr pw pxs py 4 2048 0 1 cf ec 64))
+           (cfv (ffi-read-u8 cf 0))
+           (ecs (let ((m (ffi-read-cstr ec 64))) (if (null m) "" m))))
+      (c-free ec)
+      (c-free cf)
+      (check! "rms capture launch fail" (and (fx= rc -1) (fx= cfv 1) (equal ecs "ERR_CUDA")))))
+  (print "[PASS] Hopper SoC residual RMSNorm host dispatch & lifecycle guards")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 3. FA3 BF16 & FP8 4D TMA encoding (cross-batch isolation) + stride bounds
+;; ---------------------------------------------------------------------------
+
+;; Verifies FA3 BF16 4D TMA encoding, Sk thresholds, disable env var, driver error vs INELIGIBLE, and 40-bit stride bounds.
+(def- test-fa3-bf16-4d! () -> bool (!io !ffi)
+  (c-hs-reset-counts)
+  (check! "fa3 bf16 4d" (fx= (c-hs-fa3-bf16 2 128 192 8 2 1 0) (cu-ok)))
+  (check! "fa3 bf16 counts & fn"
+          (and (fx= (c-hs-stat (st-tmaps)) 4)
+               (fx= (c-hs-stat (st-launches)) 1)
+               (fx= (c-hs-stat (st-hsoc-fa3-bf16)) 1)
+               (equal (last-fn-name) "alien_hopper_fa3_bf16_s2q2")
+               (fx= (c-hs-stat (st-use-tma-o)) 1)))
+  (check! "fa3 bf16 Q/O 4D dims & stride"
+          (and (= (c-hs-tmap 0 (tm-rank)) 4) (= (c-hs-tmap 0 (tm-gdim0)) 128)
+               (= (c-hs-tmap 0 (tm-gdim1)) 8) (= (c-hs-tmap 0 (tm-gdim2)) 128) (= (c-hs-tmap 0 (tm-gdim3)) 2)
+               (= (c-hs-tmap 0 (tm-gstr2)) (fx* 256 (fx* 8 128)))
+               (= (c-hs-tmap 3 (tm-rank)) 4) (= (c-hs-tmap 3 (tm-gdim2)) 128) (= (c-hs-tmap 3 (tm-gdim3)) 2)))
+  (check! "fa3 bf16 K/V 4D dims & box"
+          (and (= (c-hs-tmap 1 (tm-rank)) 4) (= (c-hs-tmap 1 (tm-gdim1)) 2)
+               (= (c-hs-tmap 1 (tm-gdim2)) 192) (= (c-hs-tmap 1 (tm-gdim3)) 2)
+               (= (c-hs-tmap 1 (tm-gstr2)) (fx* 256 (fx* 2 192)))
+               (= (c-hs-tmap 1 (tm-box2)) 128) (= (c-hs-tmap 1 (tm-box3)) 1)
+               (= (c-hs-tmap 2 (tm-rank)) 4) (= (c-hs-tmap 2 (tm-gdim2)) 192) (= (c-hs-tmap 2 (tm-gdim3)) 2)))
+
+  (c-hs-reset-counts)
+  (check! "bf16 Sk=4096" (and (fx= (c-hs-fa3-bf16 2 128 4096 8 2 0 0) (cu-ok))
+                              (= (c-hs-tmap 1 (tm-rank)) 4)
+                              (fx= (c-hs-stat (st-hsoc-fa3-bf16)) 2)))
+  (c-hs-reset-counts)
+  (check! "bf16 Sk=4097 4D" (and (fx= (c-hs-fa3-bf16 2 128 4097 8 2 0 0) (cu-ok))
+                                 (fx= (c-hs-stat (st-tmaps)) 4)
+                                 (= (c-hs-tmap 1 (tm-rank)) 4)
+                                 (= (c-hs-tmap 1 (tm-gdim2)) 4097)
+                                 (= (c-hs-tmap 1 (tm-gdim3)) 2)
+                                 (fx= (c-hs-stat (st-hsoc-fa3-bf16)) 3)
+                                 (fx= (c-hs-stat (st-leg-fa3-bf16)) 0)))
+  (c-hs-reset-counts)
+  (check! "bf16 Sk=4224 3D" (and (fx= (c-hs-fa3-bf16 2 128 4224 8 2 0 0) (cu-ok))
+                                 (fx= (c-hs-stat (st-tmaps)) 3)
+                                 (= (c-hs-tmap 1 (tm-rank)) 3)
+                                 (= (c-hs-tmap 1 (tm-gdim2)) 8448)
+                                 (fx= (c-hs-stat (st-leg-fa3-bf16)) 1)))
+
+  (c-setenv "ALIEN_ML_DISABLE_HSOC_FA3" "1" 1)
+  (c-hs-reset-counts)
+  (check! "disable fa3 rejects tail"
+          (and (fx= (c-hs-fa3-bf16 2 128 4097 8 2 0 0) (sm90-ineligible))
+               (fx= (c-hs-stat (st-tmaps)) 0)
+               (fx= (c-hs-stat (st-launches)) 0)))
+  (c-unsetenv "ALIEN_ML_DISABLE_HSOC_FA3")
+
+  (c-hs-set-launch-rc 1)
+  (check! "driver rc=1 != INELIGIBLE" (fx= (c-hs-fa3-bf16 2 128 192 8 2 0 0) 1))
+  (c-hs-set-launch-rc 0)
+
+  (c-hs-reset-counts)
+  (check! "bf16 40b Sq=1048576 -> 3D"
+          (and (fx= (c-hs-fa3-bf16 1 1048576 128 4096 4096 0 0) (cu-ok))
+               (= (c-hs-tmap 0 (tm-rank)) 3) (fx= (c-hs-stat (st-leg-fa3-bf16)) 2)))
+  (c-hs-reset-counts)
+  (check! "bf16 40b Sq=1048575 -> 4D"
+          (and (fx= (c-hs-fa3-bf16 1 1048575 128 4096 4096 0 0) (cu-ok))
+               (= (c-hs-tmap 0 (tm-rank)) 4) (fx= (c-hs-stat (st-hsoc-fa3-bf16)) 4))))
+
+;; Verifies FA3 FP8 4D TMA encoding, 40-bit stride boundary, and ALIEN_ML_DISABLE_HSOC_FA3 exact-match parsing.
+(def- test-fa3-fp8-4d! () -> bool (!io !ffi)
+  (c-hs-reset-counts)
+  (check! "fp8 4d"
+          (and (fx= (c-hs-fa3-fp8 2 128 144 8 2 0) (cu-ok))
+               (fx= (c-hs-stat (st-tmaps)) 4) (fx= (c-hs-stat (st-hsoc-fa3-fp8)) 1)
+               (equal (last-fn-name) "alien_hopper_fa3_fp8_bc128")
+               (= (c-hs-tmap 0 (tm-rank)) 4) (= (c-hs-tmap 0 (tm-gstr2)) (fx* 128 (fx* 8 128)))
+               (= (c-hs-tmap 2 (tm-rank)) 4) (= (c-hs-tmap 2 (tm-gdim2)) 144) (= (c-hs-tmap 2 (tm-gdim3)) 2)
+               (= (c-hs-tmap 2 (tm-gstr2)) (fx* 128 (fx* 2 144)))
+               (= (c-hs-tmap 3 (tm-rank)) 4) (= (c-hs-tmap 3 (tm-gstr2)) (fx* 256 (fx* 8 128)))))
+  (c-hs-reset-counts)
+  (check! "fp8 40b Sq=1048576 -> 3D"
+          (and (fx= (c-hs-fa3-fp8 1 1048576 128 4096 4096 0) (cu-ok))
+               (= (c-hs-tmap 0 (tm-rank)) 3) (fx= (c-hs-stat (st-leg-fa3-fp8)) 1)))
+  (c-hs-reset-counts)
+  (check! "fp8 40b Sq=1048575 -> 4D"
+          (and (fx= (c-hs-fa3-fp8 1 1048575 128 4096 4096 0) (cu-ok))
+               (= (c-hs-tmap 0 (tm-rank)) 4) (fx= (c-hs-stat (st-hsoc-fa3-fp8)) 2)))
+
+  (c-setenv "ALIEN_ML_DISABLE_HSOC_FA3" "1" 1)
+  (c-hs-reset-counts)
+  (check! "fp8 disable tail rejected"
+          (and (fx= (c-hs-fa3-fp8 2 128 144 8 2 0) (sm90-ineligible)) (fx= (c-hs-stat (st-tmaps)) 0)))
+  (check! "fp8 disable aligned 3D"
+          (and (fx= (c-hs-fa3-fp8 2 128 256 8 2 0) (cu-ok))
+               (= (c-hs-tmap 0 (tm-rank)) 3) (fx= (c-hs-stat (st-leg-fa3-fp8)) 2)))
+  (c-setenv "ALIEN_ML_DISABLE_HSOC_FA3" "10" 1)
+  (c-hs-reset-counts)
+  (check! "fp8 disable='10' does not disable"
+          (and (fx= (c-hs-fa3-fp8 2 128 144 8 2 0) (cu-ok))
+               (= (c-hs-tmap 0 (tm-rank)) 4) (fx= (c-hs-stat (st-hsoc-fa3-fp8)) 3)))
+  (c-unsetenv "ALIEN_ML_DISABLE_HSOC_FA3")
+  t)
+
+;; Verifies Dense FP8 GEMM 40-bit stride bounds, ALIEN_ML_DISABLE_HSOC_GG parsing, and NULL fn/tmap guards.
+(def- test-ggemm-40b-and-guards! () -> bool (!io !ffi)
+  (c-hs-reset-counts)
+  (check! "dense fp8 40b overflow rejected"
+          (and (fx= (c-hs-dense-fp8-gemm 2048 1048576 1048576) (sm90-ineligible))
+               (fx= (c-hs-stat (st-tmaps)) 0)))
+  (check! "dense fp8 40b in-bounds ok"
+          (and (fx= (c-hs-dense-fp8-gemm 2048 1048704 1048448) (cu-ok))
+               (fx= (c-hs-stat (st-tmaps)) 3) (fx= (c-hs-stat (st-hsoc-gg)) 1)))
+
+  (c-setenv "ALIEN_ML_DISABLE_HSOC_GG" "1" 1)
+  (c-hs-reset-counts)
+  (check! "disable gg rejects dense"
+          (and (fx= (c-hs-dense-fp8-gemm 2048 2048 2048) (sm90-ineligible)) (fx= (c-hs-stat (st-tmaps)) 0)))
+  (check! "disable gg routes grouped to legacy"
+          (and (fx= (c-hs-grouped-gemm 1) (cu-ok))
+               (fx= (c-hs-stat (st-leg-gg-tma)) 1) (fx= (c-hs-stat (st-hsoc-gg)) 1)))
+  (c-setenv "ALIEN_ML_DISABLE_HSOC_GG" "10" 1)
+  (check! "disable gg='10' enables hsoc"
+          (and (fx= (c-hs-dense-fp8-gemm 2048 2048 2048) (cu-ok))
+               (fx= (c-hs-stat (st-hsoc-gg)) 2)
+               (fx= (c-hs-grouped-gemm 1) (cu-ok))
+               (fx= (c-hs-stat (st-hsoc-gg)) 3)))
+  (c-unsetenv "ALIEN_ML_DISABLE_HSOC_GG")
+
+  (c-hs-set-ws-fn 0 1)
+  (check! "null gg fp8 fn -> legacy" (and (fx= (c-hs-grouped-gemm 1) (cu-ok)) (fx= (c-hs-stat (st-leg-gg-tma)) 2)))
+  (c-hs-set-ws-fn 0 0)
+  (c-hs-set-ws-fn 1 1)
+  (check! "null gg bf16 fn -> legacy" (and (fx= (c-hs-grouped-gemm 0) (cu-ok)) (fx= (c-hs-stat (st-leg-gg-tma)) 3)))
+  (c-hs-set-ws-fn 1 0)
+
+  (c-hs-set-ws-fn 2 1)
+  (check! "null tmap encode bf16/fp8/dense"
+          (and (fx= (c-hs-fa3-bf16 1 128 128 8 2 1 0) (sm90-ineligible))
+               (fx= (c-hs-fa3-fp8 1 128 128 8 2 0) (sm90-ineligible))
+               (fx= (c-hs-dense-fp8-gemm 2048 2048 2048) (sm90-ineligible))))
+  (c-hs-set-ws-fn 2 0)
+  t)
+
+;; Runs all FA3 BF16/FP8 4D TMA encoding, 40-bit stride boundary, and GGEMM guard sub-tests.
+(def- test-fa3-4d-tma-and-ggemm-guards! () -> bool (!io !ffi)
+  (c-hs-reset)
+  (c-hs-init-st)
+  (check! "ws init ready" (fx= (c-hs-init-ws) 1))
+  (test-fa3-bf16-4d!)
+  (test-fa3-fp8-4d!)
+  (test-ggemm-40b-and-guards!)
+  (c-hs-free-ws)
+  (print "[PASS] FA3 BF16/FP8 4D TMA encoding, 40-bit stride bounds & GGEMM guards")
+  t)
+
+;; Entrypoint: runs all Hopper SoC white-box & dispatch tests.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (test-hsoc-ptx-and-lifecycle!)
+  (test-hsoc-rmsnorm-dispatch!)
+  (test-fa3-4d-tma-and-ggemm-guards!)
+  (print "[PASS] test_rt_hopper_soc ALL PASSED")
+  0)

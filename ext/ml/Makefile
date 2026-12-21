@@ -32,16 +32,14 @@ test-bmm-ex:
 
 test-jagged-bmm-attn:
 	@set -eu; \
-	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
-		printf '[SKIP] jagged-bmm-attn: %s not found\n' '$(firstword $(CC))'; exit 0; \
-	fi; \
-	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] jagged-bmm-attn: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
-	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d" --only jagged-bmm-attn; \
-	mkdir -p build; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" $(LDFLAGS) \
-		test_rt_cuda_jagged_bmm_attn.c $(LDLIBS) -o build/test_rt_cuda_jagged_bmm_attn; \
-	./build/test_rt_cuda_jagged_bmm_attn
+	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] jagged-bmm-attn: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
+	JBA_CC='$(subst ','\'',$(CC))' \
+		JBA_CPPFLAGS='$(subst ','\'',$(CPPFLAGS))' \
+		JBA_CFLAGS='$(subst ','\'',$(CFLAGS))' \
+		JBA_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
+		JBA_LDLIBS='$(subst ','\'',$(LDLIBS))' \
+		ALIEN_BIN="$(ALIEN)" ALIEN_RUN_BIN="$(ALIEN_RUN)" \
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/m17_jagged_bmm_attn_ffi_test.aln
 
 test-pinned-async-lt:
 	@set -eu; \
@@ -97,14 +95,11 @@ test-sm90a-wgmma:
 
 test-hopper-soc:
 	@set -eu; \
-	if ! command -v "$(firstword $(CC))" >/dev/null 2>&1; then \
-		printf '[SKIP] hopper-soc: %s not found\n' '$(firstword $(CC))'; exit 0; \
-	fi; \
-	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] hopper-soc: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
-	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d" --only sm90a; \
-	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DRT_HSOC_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" $(LDFLAGS) \
-		test_rt_hopper_soc.c rt_cuda_hopper_soc.c -o "$$d/test_rt_hopper_soc" -pthread -ldl -lm $(LDLIBS); \
-	"$$d/test_rt_hopper_soc"
+	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] hopper-soc: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
+	HSOC_CC='$(subst ','\'',$(CC))' \
+		HSOC_CPPFLAGS='$(subst ','\'',$(CPPFLAGS))' \
+		HSOC_CFLAGS='$(subst ','\'',$(CFLAGS))' \
+		HSOC_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
+		HSOC_LDLIBS='$(subst ','\'',$(LDLIBS))' \
+		ALIEN_BIN="$(ALIEN)" ALIEN_RUN_BIN="$(ALIEN_RUN)" \
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/m30_hopper_soc_ffi_test.aln
