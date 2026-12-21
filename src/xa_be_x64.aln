@@ -1871,9 +1871,11 @@
               (in-nurs-p (and rt-call-p
                               (or (equal rt-callee "rt_w1d_in_nursery") (equal rt-callee "rt_w1d_vec_writable"))
                               (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
+              (u8-cf-p (and rt-call-p (equal rt-callee "rt_w1f_u8_copy_fast")
+                            (fx= (xa-list-len raw-args) 4) (null def-vids)))
               (call-p
                 (cond
-                  ((or in-nurs-p seed-p) nil)
+                  ((or in-nurs-p seed-p u8-cf-p) nil)
                   ((fx= c0 99)
                    (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
                        (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw")))
@@ -1911,10 +1913,13 @@
                   (ext-call-p (append all-caller-clobs (xa-air-ra-tgt-root target)))
                   ((or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs)
                   (in-nurs-p (list "r10" "flags"))
+                  (u8-cf-p (list "rax" "rdx" "rsi" "rdi"
+                                 "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
+                                 "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15" "flags"))
                   (t nil)))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
               (lay (if call-p (xa-air-int-call-layout ins target) nil))
-              (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))
+              (fixed-call-p (or (and call-p (not clo-call-p) (not var-rt-p)) u8-cf-p))
               (use-args (if (or ext-call-p ext-raw-p)
                           (if (and (pairp raw-args) (pairp (cdr raw-args))) (cdr (cdr raw-args)) nil)
                           raw-args))

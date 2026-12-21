@@ -1614,6 +1614,9 @@
        (if (null cargs)
          (xa-be-x64-emit-otel-span-enter dsts loc-map vmap fr st0)
          (xa-be-x64-emit-otel-span-end cargs loc-map vmap fr valtbl data-map st0)))
+      ((and (equal rt-name "rt_w1f_u8_copy_fast") (fx= (xa-list-len cargs) 3) (null dsts))
+       (xa-be-x64-emit-u8-copy-fast64 cargs loc-map vmap fr valtbl data-map
+         (and fast-p (not (xa-cmod-opt-size-p (nth 2 st)))) st0))
       (var-p
        (let* ((argc (xa-list-len cargs))
               (st1 (xa-be-x64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))
@@ -1630,6 +1633,40 @@
                     (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map)
                     (xa-be-x64-emit (list 9 (if (equal rt-name "rt_w1f_u8_copy_fast") "rt_x64_u8_copy_fast" rt-name))))))
          (xa-be-x64-emit-recv-results dsts loc-map vmap fr st1))))))
+
+;; Inline x86-64 64-byte SSE2 fast path for `call.rt rt_w1f_u8_copy_fast(rdi=dst, rsi=src, rdx=len)`:
+;; executes 4x16B loads + 4x16B stores straight-line on `len == 64` (zero call/ret, preserves `rcx/r8/r9/r10`) and
+;; offloads other lengths to cold `rt_x64_u8_copy_fast` while preserving `rcx/r8/r9/r10` (32 B, 16-byte aligned).
+(def- xa-be-x64-emit-u8-copy-fast64 (cargs loc-map vmap fr valtbl data-map inline64-p st)
+  (let ((st0 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
+    (if (not inline64-p)
+      (->> st0
+        (xa-be-x64-emit (list 18 1)) (xa-be-x64-emit (list 18 8))
+        (xa-be-x64-emit (list 18 9)) (xa-be-x64-emit (list 18 10))
+        (xa-be-x64-emit (list 9 "rt_x64_u8_copy_fast"))
+        (xa-be-x64-emit (list 19 10)) (xa-be-x64-emit (list 19 9))
+        (xa-be-x64-emit (list 19 8)) (xa-be-x64-emit (list 19 1)))
+      (let* ((lslow-r (xa-be-x64-new-lbl ".Lcf64_s_" st0)) (lslow (car lslow-r))
+             (ldone-r (xa-be-x64-new-lbl ".Lcf64_d_" (cdr lslow-r))) (ldone (car ldone-r)))
+        (->> (cdr ldone-r)
+          (xa-be-x64-emit (list 10 2 64))
+          (xa-be-x64-emit (list 5 "ne" lslow))
+          (xa-be-x64-emit (list 81 0 6 0))
+          (xa-be-x64-emit (list 81 1 6 16))
+          (xa-be-x64-emit (list 81 2 6 32))
+          (xa-be-x64-emit (list 81 3 6 48))
+          (xa-be-x64-emit (list 151 7 0 0))
+          (xa-be-x64-emit (list 151 7 16 1))
+          (xa-be-x64-emit (list 151 7 32 2))
+          (xa-be-x64-emit (list 151 7 48 3))
+          (xa-be-x64-emit-cold (list 0 lslow))
+          (xa-be-x64-emit-cold (list 18 1)) (xa-be-x64-emit-cold (list 18 8))
+          (xa-be-x64-emit-cold (list 18 9)) (xa-be-x64-emit-cold (list 18 10))
+          (xa-be-x64-emit-cold (list 9 "rt_x64_u8_copy_fast"))
+          (xa-be-x64-emit-cold (list 19 10)) (xa-be-x64-emit-cold (list 19 9))
+          (xa-be-x64-emit-cold (list 19 8)) (xa-be-x64-emit-cold (list 19 1))
+          (xa-be-x64-emit-cold (list 7 ldone))
+          (xa-be-x64-emit (list 0 ldone)))))))
 
 ;; Default call.rt lowering with inline fast paths enabled.
 (def- xa-be-x64-emit-call-rt (dsts args loc-map vmap fr valtbl data-map st)
