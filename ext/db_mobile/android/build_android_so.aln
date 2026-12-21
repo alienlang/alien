@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; ext/db_mobile/android/build_android_so.aln -- Build arm64-v8a libaliendb_mobile.so with 16 KiB ELF page alignment.
+;;; Requires build/alien and build/alien-ir-verify (for --verify-ir on Typed Alien-S leaves).
 ;;; Prints [SKIP] and exits 0 when Android NDK is absent or adm_core.h is not yet present.
 ;;; Usage: ./ext/db_mobile/android/build_android_so.aln [--profile local|core|search|full] [--with-seal] [--api 26..99] [--out path/libaliendb_mobile.so]
 
@@ -154,11 +155,13 @@
          (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
          (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
+         (jleaf-aln (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
          (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
          (eng-obj (sh/path-join wd "adm_engine.o"))
          (hc-obj (sh/path-join wd "adm_host_codec.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
+         (jleaf-obj (sh/path-join wd "adm_jni_leaf_s.o"))
          (seal-obj (sh/path-join wd "adm_seal.o"))
          (sp-obj (sh/path-join wd "adm_store_posix.o"))
          (core-obj (sh/path-join wd "adm_core.o"))
@@ -183,14 +186,19 @@
                   (list alien-bin "--alien-s" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--file" sleaf-aln "--out-obj" sleaf-obj))
                 r2b))
-         (r3 (if (and (fx= r2c 0) with-seal)
+         (r2d (if (fx= r2c 0)
+                (run-step "compile adm_jni_leaf_s"
+                  (list alien-bin "--alien-s" "--target" "aarch64-linux-android" "--android-api" api
+                        "-O2" "--verify-ir" "--file" jleaf-aln "--out-obj" jleaf-obj))
+                r2c))
+         (r3 (if (and (fx= r2d 0) with-seal)
                (if (not (sh/file-p seal-aln))
                  (progn (print-err (cat "[FAIL] build_android_so: missing seal entry module " seal-aln)) 1)
                  (run-step "compile profile_seal_native"
                    (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
                          "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_seal_"
                          "--lib-dir" lib-dir "--file" seal-aln "--out-obj" seal-obj)))
-               r2c))
+               r2d))
          (base-cf (list ndk-clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror"
                         "-Wpedantic" "-fvisibility=hidden" (cat "-I" core-dir)))
          (cflags (if with-seal (append base-cf (list "-DADM_HAS_SEAL")) base-cf))
@@ -208,7 +216,7 @@
                r5)))
     (if (not (fx= r6 0))
       r6
-      (let ((objs (append (list eng-obj hc-obj leaf-obj sleaf-obj)
+      (let ((objs (append (list eng-obj hc-obj leaf-obj sleaf-obj jleaf-obj)
                           (append (if with-seal (list seal-obj) nil)
                                   (list sp-obj core-obj jni-obj)))))
         (link-android-so wd ndk-clang profile api with-seal out-so objs)))))
@@ -258,10 +266,12 @@
                 (let ((ndk-clang (find-ndk-clang api))
                       (core-dir (sh/path-join root "ext/db_mobile/core"))
                       (alien-bin (sh/path-join root "build/alien"))
+                      (ir-verify-bin (sh/path-join root "build/alien-ir-verify"))
                       (entry-aln (sh/path-join root (cat "lib/db_mobile/profile_" profile "_native.aln")))
                       (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
                       (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
-                      (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")))
+                      (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
+                      (jleaf-aln (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")))
                   (cond
                     ((null ndk-clang)
                      (print (cat "[SKIP] build_android_so: Android NDK clang (aarch64-linux-android"
@@ -272,6 +282,10 @@
                      0)
                     ((not (sh/exec-p alien-bin))
                      (print-err (cat "[FAIL] build_android_so: " alien-bin " not found (run make build first)"))
+                     1)
+                    ((not (sh/exec-p ir-verify-bin))
+                     (print-err (cat "[FAIL] build_android_so: " ir-verify-bin
+                                     " not found (run make build/alien-ir-verify first; required by --verify-ir)"))
                      1)
                     ((not (sh/file-p entry-aln))
                      (print-err (cat "[FAIL] build_android_so: missing entry module " entry-aln))
@@ -284,6 +298,9 @@
                      1)
                     ((not (sh/file-p sleaf-aln))
                      (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S store leaf module " sleaf-aln))
+                     1)
+                    ((not (sh/file-p jleaf-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S JNI leaf module " jleaf-aln))
                      1)
                     (t
                      (sh/with-temp-dir "adm-android-so"
