@@ -886,7 +886,7 @@
          (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
          (local-defs (append text-syms (append data-syms bss-syms)))
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
-         (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
+         (gdefs-resolved (xa-obj-apply-hidden (xa-obj-x64-opt-get opts 'target nil) (xa-obj-x64-resolve-globals global-defs sym-m nil)))
          (cp2 (xa-obj-x64-pass2-code-gc ncode 0 text-m data-m bss-m ext-m nil nil nil nil roots-v))
          (up2 (if (fx> u-pos 0)
                 (xa-obj-x64-emit-stream-cacc (reverse u-cacc) u-base text-m data-m bss-m ext-m roots-v 0
@@ -2260,6 +2260,7 @@
              (xa-obj-cli-parse rest
                (put (put opts "rt-from-set" t) "rt-from-rev" (xa-lrt-split-commas v 0 0 (len v) (get opts "rt-from-rev"))))))
           ((equal a "--freestanding") (xa-obj-cli-parse rest (put opts "freestanding" t)))
+          ((equal a "--hidden") (xa-obj-cli-parse rest (put opts "hidden" t)))
           ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
           ((equal a "--lib-tc")
            (let ((v (if (null rest) "" (car rest))))
@@ -2493,7 +2494,7 @@
          (gc-sec-p (not (null (get opts "function-sections"))))
          (_gchk (if (and gc-sec-p (or (not lib-p) fs-p (xa-tgt-wasm-p td0a2) (xa-tgt-coff-p td0a2)))
                   (error (if fs-p "Target error: --function-sections is not supported with --freestanding" "Target error: --function-sections requires --lib on an ELF64 or Mach-O64 target")) t))
-         (td0a3 (if gc-sec-p (xa-tgt-with-gc-sec td0a2) td0a2))
+         (td0a3 (xa-obj-apply-hidden-td (if gc-sec-p (xa-tgt-with-gc-sec td0a2) td0a2) opts))
          (td0b (if (get opts "leaf-force-loopraw") (xa-tgt-with-leaf-force-loopraw td0a3) td0a3))
          (adbg (cond
                  ((null (get opts "debug-comp-dir")) nil)

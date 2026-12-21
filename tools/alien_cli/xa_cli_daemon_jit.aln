@@ -652,6 +652,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
       ((not (null (get opts "rt-from-rev"))) (cat mode " does not support --rt-from"))
       ((get opts "win64-leaf-tier2") (cat mode " does not support --win64-leaf-tier2"))
       ((get opts "freestanding") (cat mode " does not support --freestanding"))
+      ((get opts "hidden") (cat mode " does not support --hidden"))
       (t nil))))
 
 ;; Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
