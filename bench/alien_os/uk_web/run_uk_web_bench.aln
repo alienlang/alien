@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
-;;; Pinned apples-to-apples web benchmark: the pure Typed Alien-S AlienOS web unikernel under /dev/kvm (1, 2 and 4
-;;; vCPUs, poll and halt wake modes, in-kernel vhost-net over a multi-queue TAP with eBPF flow steering) against
+;;; Pinned apples-to-apples web benchmark: the pure Typed Alien-S AlienOS web unikernel under /dev/kvm (1, 2, 4 and 8
+;;; vCPUs, poll and halt wake modes, in-kernel vhost-net over a multi-queue TAP with eBPF flow steering, virtio
+;;; checksum and TSO offloads, plus offload-off and hash-steering ablation arms) against
 ;;; AlienWeb, C -O3 epoll, Go net/http and Node.js on host Linux TCP loopback, grouped by equal host-core budgets
 ;;; (1, 2, 4 and 8 reserved cores), with the same load generator, request bytes, workloads (W1 JSON API, W8a 10k
 ;;; KV, W4 SSR HTML) and order-bound checksum verification of every response body.
@@ -59,6 +60,13 @@
     ((null ls) (reverse acc))
     ((s/starts-with (car ls) prefix) (keep-prefix (cdr ls) prefix (cons (car ls) acc)))
     (t (keep-prefix (cdr ls) prefix acc))))
+
+;; Elements of `ls` containing `pat`, in order.
+(def- keep-containing ((ls (list str)) (pat str) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((s/contains (car ls) pat) (keep-containing (cdr ls) pat (cons (car ls) acc)))
+    (t (keep-containing (cdr ls) pat acc))))
 
 ;; Lines of `out` starting with `prefix`.
 (def- lines-with ((out str) (prefix str)) -> (list str)
@@ -238,13 +246,15 @@
 (def- busyloop-us () -> str !exec
   (let ((v (sh/getenv "UK_WEB_BUSYLOOP_US"))) (if (and v (s/digits-p v)) v "50")))
 
-;; uk_vmm argv: `cpus` vCPUs in `mode`, vCPU pins, vhost pins, and the taskset CPU list of the whole VMM process.
-(def- uk-cmd ((work str) (cpus i64) (mode str) (pins str) (vpins str) (allowed str)) -> (list (? str))
-  (!fs-ro !exec)
-  (list "taskset" "-c" allowed (cat work "/uk_vmm") "--kernel" (cat work "/uk_guest.bin")
-        "--entry-off" (s/trim (read-file (cat work "/uk_guest.entry"))) "--cpus" (str cpus)
-        "--tap" "tap0" "--ip" (guest-ip) "--port" (str (port)) "--mode" mode "--pin" pins "--vhost-pin" vpins
-        "--busyloop-us" (if (equal mode "poll") (busyloop-us) "0")))
+;; uk_vmm argv: `cpus` vCPUs in `mode`, vCPU pins, vhost pins, the taskset CPU list of the whole VMM process, and
+;; extra VMM flags (ablations: --offload 0, --steer hash).
+(def- uk-cmd ((work str) (cpus i64) (mode str) (pins str) (vpins str) (allowed str) (extra (list str)))
+  -> (list (? str)) (!fs-ro !exec)
+  (append (list "taskset" "-c" allowed (cat work "/uk_vmm") "--kernel" (cat work "/uk_guest.bin")
+                "--entry-off" (s/trim (read-file (cat work "/uk_guest.entry"))) "--cpus" (str cpus)
+                "--tap" "tap0" "--ip" (guest-ip) "--port" (str (port)) "--mode" mode "--pin" pins "--vhost-pin" vpins
+                "--busyloop-us" (if (equal mode "poll") (busyloop-us) "0"))
+          extra))
 
 ;; Reserved host cores of `arm` given server CPUs sc (4) and vhost CPUs vc (4).
 (def- arm-cpus ((arm str) (sc (list str)) (vc (list str))) -> (list str)
@@ -254,10 +264,14 @@
 ;; Reserved host core count of `arm`.
 (def- arm-cores ((arm str)) -> i64
   (cond
-    ((member arm (list "uk-1v-halt-1c" "alienweb-1" "c-1")) 1)
-    ((member arm (list "uk-1v-poll" "uk-1v-halt" "alienweb-2" "c-2")) 2)
-    ((member arm (list "uk-4v-poll" "alienweb-8" "c-8")) 8)
+    ((member arm (list "uk-1v-halt-1c" "uk-1v-halt-1c-nooff" "alienweb-1" "c-1")) 1)
+    ((member arm (list "uk-1v-poll" "uk-1v-halt" "uk-2v-halt-2c" "alienweb-2" "c-2")) 2)
+    ((member arm (list "uk-4v-poll" "uk-4v-poll-hash" "uk-8v-halt-8c" "alienweb-8" "c-8")) 8)
     (t 4)))
+
+;; vCPU count of a unikernel arm ("uk-<N>v-...").
+(def- arm-vcpus ((arm str)) -> i64
+  (let ((v (s/parse-uint (sub arm 3 (string-find arm "v" 3))))) (if (null v) 1 v)))
 
 ;; Server argv of `arm` for workload `wl` (leading --env=K=V entries are applied by the load generator).
 (def- arm-cmd ((arm str) (wl str) (work str) (sc (list str)) (vc (list str))) -> (list (? str)) (!fs-ro !exec)
@@ -267,12 +281,17 @@
          (n (str (length cpus)))
          (amode (if (equal wl "w8") "kv" "http")))
     (cond
-      ((equal arm "uk-1v-halt-1c") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 0 cpus) cl))
-      ((equal arm "uk-1v-poll") (uk-cmd work 1 "poll" (nth 0 cpus) (nth 1 cpus) cl))
-      ((equal arm "uk-1v-halt") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 1 cpus) cl))
-      ((equal arm "uk-2v-poll") (uk-cmd work 2 "poll" (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl))
-      ((equal arm "uk-4v-halt") (uk-cmd work 4 "halt" cl cl cl))
-      ((equal arm "uk-4v-poll") (uk-cmd work 4 "poll" (string-join sc ",") (string-join vc ",") cl))
+      ((equal arm "uk-1v-halt-1c") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 0 cpus) cl nil))
+      ((equal arm "uk-1v-halt-1c-nooff") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 0 cpus) cl (list "--offload" "0")))
+      ((equal arm "uk-1v-poll") (uk-cmd work 1 "poll" (nth 0 cpus) (nth 1 cpus) cl nil))
+      ((equal arm "uk-1v-halt") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 1 cpus) cl nil))
+      ((equal arm "uk-2v-halt-2c") (uk-cmd work 2 "halt" cl cl cl nil))
+      ((equal arm "uk-2v-poll") (uk-cmd work 2 "poll" (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl nil))
+      ((equal arm "uk-4v-halt") (uk-cmd work 4 "halt" cl cl cl nil))
+      ((equal arm "uk-4v-poll") (uk-cmd work 4 "poll" (string-join sc ",") (string-join vc ",") cl nil))
+      ((equal arm "uk-4v-poll-hash")
+       (uk-cmd work 4 "poll" (string-join sc ",") (string-join vc ",") cl (list "--steer" "hash")))
+      ((equal arm "uk-8v-halt-8c") (uk-cmd work 8 "halt" cl cl cl nil))
       ((s/starts-with arm "alienweb-")
        (list (cat "--env=ALIEN_ACR_WORKERS=" n) "taskset" "-c" cl (cat work "/bench_web_alien") "--" amode p))
       ((s/starts-with arm "c-") (list "taskset" "-c" cl (cat work "/bench_web_c") "http" p n))
@@ -280,12 +299,13 @@
       ((equal arm "node-4") (list "taskset" "-c" cl (sh/which "node") "bench/web/bench_web_node.mjs" "http" p))
       (t (error (cat "unknown arm " arm))))))
 
-;; Default arms, grouped by reserved host cores (1, 2, 4, 8).
+;; Default arms, grouped by reserved host cores (1, 2, 4, 8). `-nooff` (no virtio offloads) and `-hash`
+;; (stateless hash flow steering) are ablation arms of the Wave 2 changes.
 (def- default-arms () -> (list str)
-  (list "uk-1v-halt-1c" "alienweb-1" "c-1"
-        "uk-1v-poll" "uk-1v-halt" "alienweb-2" "c-2"
+  (list "uk-1v-halt-1c" "uk-1v-halt-1c-nooff" "alienweb-1" "c-1"
+        "uk-1v-poll" "uk-1v-halt" "uk-2v-halt-2c" "alienweb-2" "c-2"
         "uk-2v-poll" "uk-4v-halt" "alienweb-4" "c-4" "go-4" "node-4"
-        "uk-4v-poll" "alienweb-8" "c-8"))
+        "uk-4v-poll" "uk-4v-poll-hash" "uk-8v-halt-8c" "alienweb-8" "c-8"))
 
 ;; Workload request budget: (clients reqs-per-client ready-path).
 (def- wl-spec ((wl str) (quick bool)) -> (list any)
@@ -293,6 +313,14 @@
     ((equal wl "w1") (list 64 (if quick 500 20000) "/users/1/posts/item1?fmt=short"))
     ((equal wl "w8") (list 64 (if quick 500 20000) "/kv/1"))
     (t (list 32 (if quick 100 1500) "/table/1"))))
+
+;; True when the UK_READY lines name each vCPU 0..n-1 exactly once, in any order.
+(def- ready-ids-p ((ls (list str)) (n i64)) -> bool
+  (and (= (length ls) n) (all-ids-p ls 0 n)))
+
+;; True when every id i..n-1 appears as `vcpu=<id>` in some line.
+(def- all-ids-p ((ls (list str)) (i i64) (n i64)) -> bool
+  (or (>= i n) (and (not (null (keep-containing ls (cat "UK_READY vcpu=" (str i) " ") nil))) (all-ids-p ls (+ i 1) n))))
 
 ;; True when the lines carry exactly the vCPU ids i..n-1 in order.
 (def- vcpu-lines-p ((ls (list str)) (i i64) (n i64)) -> bool
@@ -311,9 +339,10 @@
                              (str (nth 0 spec)) (str (nth 1 spec)) (nth 2 spec))
                        (arm-cmd arm wl work sc vc)))
          (r (sh/exec-timeout 600 env argv nil))
-         (vcpus (cond ((member arm (list "uk-1v-halt-1c" "uk-1v-poll" "uk-1v-halt")) 1) ((equal arm "uk-2v-poll") 2) (t 4))))
+         (vcpus (if uk (arm-vcpus arm) 0)))
     (if (and (= (at r 0) 0) (not (null (lines-with (at r 1) "mode=")))
              (or (not uk) (and (vcpu-lines-p (lines-with (at r 1) "UK_STATS") 0 vcpus)
+                               (ready-ids-p (lines-with (at r 1) "UK_READY") vcpus)
                                (not (null (lines-with (at r 1) "UK_MEM"))))))
       (at r 1)
       (error (cat "sample failed (" arm "/" wl ", rc " (str (at r 0)) "):\n" (at r 1) (at r 2))))))
@@ -334,11 +363,20 @@
   (if (> b 0.0) (/ a b) 0.0))
 
 ;; Per-sample record parsed from the load generator and VMM output.
-(def- parse-sample ((out str) (cores i64)) -> (map str any)
+(def- parse-sample ((out str) (cores i64)) -> (map str any) !fs-ro
   (let* ((res (car (lines-with out "mode=")))
          (total (fnum res "total"))
          (http (uk-sum out "http"))
-         (mem (lines-with out "UK_MEM")))
+         (mem (lines-with out "UK_MEM"))
+         (rdy (lines-with out "UK_READY vcpu=0 ")))
+    ;; The VMM prints -1 for guest boot phases whose TSC stamps were out of order (a guest bug): fail the sample if
+    ;; any vCPU reports one. Every server must also have run with transparent huge pages allowed (srv_thp=1) when
+    ;; the host offers them, and with a known THP state otherwise.
+    (if (not (null (keep-containing (lines-with out "UK_READY") "=-" nil)))
+      (error (cat "invalid guest boot timeline: " (car (keep-containing (lines-with out "UK_READY") "=-" nil)))))
+    (if (not (or (equal (field res "srv_thp") "1")
+                 (and (equal (field res "srv_thp") "0") (not (member (thp-policy "enabled") (list "always" "madvise"))))))
+      (error (cat "server ran without THP allowed (srv_thp=" (field res "srv_thp") ")")))
     (pairs-map
       (list "rps" (fnum res "rps") "rps_per_core" (/ (fnum res "rps") (f64 cores)) "p50_us" (fnum res "p50_us")
             "p95_us" (fnum res "p95_us") "p99_us" (fnum res "p99_us") "p999_us" (fnum res "p999_us")
@@ -347,16 +385,42 @@
             "srv_cpu_us_per_req" (per (* 1000.0 (fnum res "srv_cpu_ms")) total)
             "lg_cpu_us_per_req" (per (* 1000.0 (fnum res "lg_cpu_ms")) total)
             "srv_hwm_kib" (fnum res "srv_hwm_kb")
+            "srv_thp_enabled" (fnum res "srv_thp")
             "uk_busy_cyc_per_req" (per (uk-sum out "cyc_busy") http)
             "uk_http_cyc_per_req" (per (uk-sum out "cyc_http") http)
             "uk_kicks_per_req" (per (uk-sum out "kicks") http)
             "uk_halts_per_req" (per (uk-sum out "halts") http)
-            "uk_frames_per_req" (per (+ (uk-sum out "rx") (uk-sum out "tx")) http)
+            "uk_bufs_per_req" (per (+ (uk-sum out "rx") (uk-sum out "tx")) http)
             "uk_retx" (uk-sum out "retx")
+            "uk_tx_full" (uk-sum out "tx_full")
             "uk_drops" (+ (+ (uk-sum out "drop_csum") (uk-sum out "drop_ip")) (uk-sum out "drop_tcp"))
             "uk_guest_resident_kib" (if (null mem) 0.0 (fnum (car mem) "guest_resident_kib"))
-            "uk_guest_ram_kib" (if (null mem) 0.0 (fnum (car mem) "guest_ram_kib")))
+            "uk_guest_ram_kib" (if (null mem) 0.0 (fnum (car mem) "guest_ram_kib"))
+            "uk_anon_huge_kib" (if (null mem) 0.0 (fnum (car mem) "anon_huge_kib"))
+            "uk_tso_segs_per_req" (per (uk-sum out "tso_segs") http)
+            "uk_vcpu_req_skew" (stat-skew (lines-with out "UK_STATS") "http")
+            "uk_boot_ready_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "boot_us") 1000.0))
+            "uk_boot_kvm_vm_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "kvm_vm_us") 1000.0))
+            "uk_boot_vcpu_created_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "vcpu_created_us") 1000.0))
+            "uk_boot_guest_kv_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_kv_us") 1000.0))
+            "uk_boot_guest_vnet_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_vnet_us") 1000.0))
+            "uk_boot_guest_net_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_net_us") 1000.0)))
       (map))))
+
+;; Largest over smallest `key` across the lines (1.0 for a single line; -1.0 when some line reports 0, so an idle
+;; vCPU never reads as balanced).
+(def- stat-skew ((ls (list str)) (key str)) -> f64
+  (let ((hi (stat-max ls key 0.0))
+        (lo (stat-min ls key -1.0)))
+    (if (> lo 0.0) (/ hi lo) -1.0)))
+
+;; Largest `key` across the lines, starting from acc.
+(def- stat-max ((ls (list str)) (key str) (acc f64)) -> f64
+  (if (null ls) acc (stat-max (cdr ls) key (let ((v (fnum (car ls) key))) (if (> v acc) v acc)))))
+
+;; Smallest `key` across the lines (acc < 0 means none yet).
+(def- stat-min ((ls (list str)) (key str) (acc f64)) -> f64
+  (if (null ls) acc (stat-min (cdr ls) key (let ((v (fnum (car ls) key))) (if (or (< acc 0.0) (< v acc)) v acc)))))
 
 ;; Values of key `k` across records.
 (def- vals-of ((recs (list any)) (k str) (acc (list f64))) -> (list f64)
@@ -366,18 +430,25 @@
 (def- put-meds ((m any) (recs (list any)) (ks (list str))) -> any
   (if (null ks) m (put-meds (put m (car ks) (quant (vals-of recs (car ks) nil) 1 2)) recs (cdr ks))))
 
-;; Median summary of one (arm, workload) cell plus the req/s quartiles and raw per-round req/s.
+;; Largest of xs, starting from acc.
+(def- max-of ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (max-of (cdr xs) (if (> (car xs) acc) (car xs) acc))))
+
+;; Median summary of one (arm, workload) cell plus the req/s quartiles, raw per-round req/s, and the largest
+;; per-sample full-TX-ring count.
 (def- summarize ((recs (list any)) (cores i64)) -> (map str any)
   (let ((rps (vals-of recs "rps" nil)))
     (put-meds (pairs-map (list "samples" (length recs) "cores" cores "checksum" (get (car recs) "checksum")
                                "ordered_checksum" (get (car recs) "ordered_checksum")
-                               "rps_p25" (quant rps 1 4) "rps_p75" (quant rps 3 4) "rps_raw" (apply vec rps))
+                               "rps_p25" (quant rps 1 4) "rps_p75" (quant rps 3 4) "rps_raw" (apply vec rps)
+                               "uk_tx_full_max" (max-of (vals-of recs "uk_tx_full" nil) 0.0))
                          (map))
               recs
               (list "rps" "rps_per_core" "p50_us" "p95_us" "p99_us" "p999_us" "first200_ms" "srv_cpu_us_per_req"
-                    "lg_cpu_us_per_req" "srv_hwm_kib" "uk_busy_cyc_per_req" "uk_http_cyc_per_req" "uk_kicks_per_req"
-                    "uk_halts_per_req" "uk_frames_per_req" "uk_retx" "uk_drops" "uk_guest_resident_kib"
-                    "uk_guest_ram_kib"))))
+                    "lg_cpu_us_per_req" "srv_hwm_kib" "srv_thp_enabled" "uk_busy_cyc_per_req" "uk_http_cyc_per_req" "uk_kicks_per_req"
+                    "uk_halts_per_req" "uk_bufs_per_req" "uk_retx" "uk_tx_full" "uk_drops" "uk_guest_resident_kib"
+                    "uk_guest_ram_kib" "uk_anon_huge_kib" "uk_tso_segs_per_req" "uk_vcpu_req_skew" "uk_boot_ready_ms" "uk_boot_kvm_vm_ms"
+                    "uk_boot_vcpu_created_ms" "uk_boot_guest_kv_ms" "uk_boot_guest_vnet_ms" "uk_boot_guest_net_ms"))))
 
 ;; Raises unless every record's order-bound checksum equals `want` (Go's W4 is checked against its own first
 ;; sample: html/template spells quotes `&#34;`/`&#39;`).
@@ -461,7 +532,7 @@
 
 ;; One summary line of an (arm, workload) cell.
 (def- cell-line ((a str) (m any)) -> str
-  (cat "  " (s/pad-right a 13 " ") " " (str (get m "cores")) "c " (s/pad-left (f1 (get m "rps")) 10 " ") " req/s ["
+  (cat "  " (s/pad-right a 19 " ") " " (str (get m "cores")) "c " (s/pad-left (f1 (get m "rps")) 10 " ") " req/s ["
        (f1 (get m "rps_p25")) ".." (f1 (get m "rps_p75")) "] " (f1 (get m "rps_per_core")) "/core  p50 "
        (f1 (get m "p50_us")) " p95 " (f1 (get m "p95_us")) " p99 " (f1 (get m "p99_us")) " p99.9 "
        (f1 (get m "p999_us")) " us  srv-cpu " (f1 (get m "srv_cpu_us_per_req")) " us/req  first200 "
@@ -508,17 +579,26 @@
      (runnable (cdr arms) acc))
     (t (runnable (cdr arms) (cons (car arms) acc)))))
 
+;; Selected value of a /sys/kernel/mm/transparent_hugepage policy file (the bracketed word), or "n/a".
+(def- thp-policy ((name str)) -> str !fs-ro
+  (let* ((p (cat "/sys/kernel/mm/transparent_hugepage/" name))
+         (t0 (if (sh/exists-p p) (read-file p) ""))
+         (a (string-find t0 "[" 0))
+         (b (if (< a 0) -1 (string-find t0 "]" a))))
+    (if (< b 0) "n/a" (sub t0 (+ a 1) b))))
+
 ;; JSON document of a finished run.
 (def- result-doc ((args (list str)) (rounds i64) (quick bool) (sc (list str)) (vc (list str)) (lc (list str))
                   (arms (list str)) (work str) (cal any) (cells any) (load0 str)) -> any (!fs-ro !exec)
   (pairs-map
-    (list "schema" "alien-os-uk-web-bench/2" "cpu_model" (cpuinfo "model name")
+    (list "schema" "alien-os-uk-web-bench/3" "cpu_model" (cpuinfo "model name")
           "hypervisor_guest" (if (s/contains (read-file "/proc/cpuinfo") " hypervisor") t nil)
           "linux_release" (car (s/split-char (version (list "uname" "-r")) "-")) "gcc" (version (list (sh/which "gcc") "--version"))
           "go" (version (list (sh/which "go") "version"))
           "node" (if (sh/which "node") (version (list (sh/which "node") "--version")) "n/a")
           "loadavg_before" load0 "loadavg_after" (s/trim (read-file "/proc/loadavg"))
           "rounds" rounds "quick" (if quick t nil) "vhost_busyloop_us" (busyloop-us)
+          "thp_enabled" (thp-policy "enabled") "thp_defrag" (thp-policy "defrag")
           "cpus" (pairs-map (list "server" (string-join sc ",") "vhost" (string-join vc ",")
                                   "loadgen" (string-join lc ","))
                             (map))

@@ -8,10 +8,19 @@
 ;; Frame dispatch, RX polling, idle halt and the entry leaf.
 (def uk-main-src () -> list
   '(;; One received frame at q[rb+12, rb+12+n): unicast-to-us or broadcast, then ARP or IPv4/TCP.
+    ;; The virtio_net_hdr at q[rb, rb+12) must carry no GSO (GUEST_TSO4 is never negotiated). With GUEST_CSUM,
+    ;; K-P-RXOK records DATA_VALID (1: the host verified the checksum) or NEEDS_CSUM (2: a locally generated
+    ;; frame whose checksum was never computed; tcp_rx checks its metadata against the frame, whose length is
+    ;; kept in K-P-FLEN); frames without either flag, such as raw frames injected on the TAP, are verified in
+    ;; software (0).
     (def frame_rx ((q (slice u8 mut)) (s (slice u8)) (rb i64) (n i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q rb 2048)
       (cnt! q K-S-RX)
+      (if (!= (at q (+ rb 1)) 0) (progn (cnt! q K-S-GSODROP) (return 0)))
+      (put-u64! q K-P-FLEN n)
+      (put-u64! q K-P-RXOK (if (= (bit-and (load-u64 q K-H-FEAT) K-F-GCSUM) 0) 0
+                             (if (!= (bit-and (at q rb) 1) 0) 2 (if (!= (bit-and (at q rb) 2) 0) 1 0))))
       (if (< n 14) (progn (cnt! q K-S-DETH) (return 0)))
       (let ((dst i64 (bit-or (load-u32 q (+ rb 12)) (shl (load-u16 q (+ rb 16)) 32)))
             (ty i64 (load-u16 q (+ rb 24))))
@@ -36,6 +45,9 @@
              (n i64 0)
              (t0 i64 (x64-rdtsc)))
         (fence-acq)
+        ;; Reclaim TX completions once per batch, so freed descriptors and large slots are reused while still
+        ;; cache-hot (LIFO) instead of only when the free stack runs dry.
+        (if (and (> avail 0) (!= (load-u16 q (+ K-TXU 2)) (load-u64 q K-H-TXLAST))) (call-leaf tx_reclaim q))
         (while (< n avail)
           (let* ((e i64 (+ (+ K-RXU 4) (shl (bit-and last K-QM) 3)))
                  (id i64 (load-u32 q e))
@@ -66,18 +78,45 @@
             (cnt+! q K-S-CYCBUSY (- (x64-rdtsc) t0))))
         (return n)))
 
-    ;; Halt-mode idle: re-enable RX used-buffer notifications (and TX completions while output is blocked on a
-    ;; full TX ring), re-check both rings, then HLT until vhost signals (the VMM wakes the vCPU from the call
-    ;; eventfds or a 2 ms timer tick).
+    ;; 1 when the device has completed RX buffers the driver has not consumed yet (or, while output is blocked
+    ;; on a full TX ring, TX completions).
+    (def ring_pending ((q (slice u8)) (txblk i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (fence-acq)
+      (if (!= (load-u16 q (+ K-RXU 2)) (load-u64 q K-H-RXLAST)) (return 1))
+      (if (and (!= txblk 0) (!= (load-u16 q (+ K-TXU 2)) (load-u64 q K-H-TXLAST))) (return 1))
+      (return 0))
+
+    ;; Halt-mode idle. First an adaptive spin (halt polling, as KVM's halt_poll_ns): poll the used rings for up
+    ;; to K-H-SPIN TSC cycles, bounded by the VMM's budget K-BP-SPIN (0 disables it). Then re-enable RX
+    ;; used-buffer notifications (and TX completions while output is blocked on a full TX ring), re-check both
+    ;; rings, and HLT until vhost signals (the VMM wakes the vCPU from the call eventfds or a 2 ms timer tick).
+    ;; A halt shorter than the budget grows the spin window (a spin would have caught that wakeup); a longer one
+    ;; halves it, so a core whose wakeups take long (for example while its vhost worker needs the same core)
+    ;; stops spinning.
     (def idle_halt ((q (slice u8 mut))) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
-      (let ((txblk i64 (load-u64 q K-H-TXBLK)))
+      (let ((txblk i64 (load-u64 q K-H-TXBLK))
+            (cap i64 (load-u64 q K-BP-SPIN))
+            (spin i64 (load-u64 q K-H-SPIN)))
+        (if (> spin 0)
+          (let ((t0 i64 (x64-rdtsc)))
+            (while (< (- (x64-rdtsc) t0) spin)
+              (if (= (call-leaf ring_pending q txblk) 1) (progn (cnt! q K-S-SPINHIT) (return 0))))
+            (cnt! q K-S-SPINMISS)))
         (put-u16! q K-RXA 0)
         (if (!= txblk 0) (put-u16! q K-TXA 0))
         (fence-seq)
-        (if (and (= (load-u16 q (+ K-RXU 2)) (load-u64 q K-H-RXLAST))
-                 (or (= txblk 0) (= (load-u16 q (+ K-TXU 2)) (load-u64 q K-H-TXLAST))))
-          (progn (cnt! q K-S-HALT) (x64-hlt)))
+        (if (= (call-leaf ring_pending q txblk) 0)
+          (if (= cap 0)
+            (progn (cnt! q K-S-HALT) (x64-hlt))
+            (let ((t1 i64 (x64-rdtsc)))
+              (cnt! q K-S-HALT)
+              (x64-hlt)
+              (let ((d i64 (- (x64-rdtsc) t1)))
+                (if (< d cap)
+                  (put-u64! q K-H-SPIN (if (< (shl spin 1) (shr cap 2)) (shr cap 2) (if (> (shl spin 1) cap) cap (shl spin 1))))
+                  (put-u64! q K-H-SPIN (shr spin 1)))))))
         (put-u16! q K-RXA 1)
         (put-u16! q K-TXA 1)
         (return 0)))
@@ -87,6 +126,11 @@
       (if (< (len q) K-QLEN) (return (at q -1)))
       (if (or (!= (load-u64 q K-BP-MAGIC) K-MAGIC) (<= (load-u64 q K-BP-TSCKHZ) 0)) (return -1))
       (put-u64! q K-H-TICK (load-u64 q K-BP-TSCKHZ))
+      (put-u64! q K-H-SPIN (load-u64 q K-BP-SPIN))
+      (let ((w i64 0))
+        (while (< w 32)
+          (put-u64! q (+ K-H-LIVE w) 0)
+          (set! w (+ w 8))))
       (put-u64! q K-H-ISN (load-u64 q K-BP-SEED))
       (put-u64! q K-H-PORTBE (call-leaf bswap16 (bit-and (load-u64 q K-BP-PORT) 65535)))
       (let ((i i64 0))
@@ -122,20 +166,24 @@
     (def uk_main ((q (slice u8 mut)) (s (slice u8 mut)) (mmio (slice u8 mut))) -> i64
       (if (or (< (len q) K-QLEN) (< (len s) K-SLEN) (< (len mmio) 512)) (return (at q -1)))
       (let ((vcpu i64 (bit-and (load-u64 q K-BP-VCPU) 255)))
+        (put-u64! q K-T-ENTRY (x64-rdtsc))
         (if (!= (call-leaf uk_state_init q) 0)
           (progn (x64-out32! K-EVPORT (+ K-EV-FATAL vcpu)) (x64-hlt) (return 0)))
         (if (= vcpu 0)
           (progn (call-leaf kv_init s) (atomic-store-rel-u64! s K-SH-READY 1))
           (while (= (atomic-load-acq-u64 s K-SH-READY) 0)
             (fence-acq)))
+        (put-u64! q K-T-KV (x64-rdtsc))
         (if (!= (call-leaf vnet_init mmio q) 0)
           (progn (x64-out32! K-EVPORT (+ K-EV-FATAL vcpu)) (x64-hlt) (return 0)))
+        (put-u64! q K-T-VNET (x64-rdtsc))
         ;; Barrier: every vCPU's device (and so every TAP queue) is live before any vCPU reports ready.
         (atomic-xadd-u64! s K-SH-UP 1)
         (while (< (atomic-load-acq-u64 s K-SH-UP) (load-u64 q K-BP-NCPU))
           (fence-acq))
         (if (= vcpu 0) (progn (call-leaf arp_announce q) (call-leaf ring_flush q mmio)))
         (if (= (load-u64 q K-BP-CAL) 1) (call-leaf uk_calibrate q mmio))
+        (put-u64! q K-T-READY (x64-rdtsc))
         (x64-out32! K-EVPORT (+ K-EV-READY vcpu))
         (let ((halt i64 (load-u64 q K-BP-MODE))
               (start i64 (x64-rdtsc)))

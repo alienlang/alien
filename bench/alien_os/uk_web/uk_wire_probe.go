@@ -9,7 +9,18 @@
 // ACKs, RTO retransmission, FIN in both directions and connection: close. The probe impersonates a host
 // (10.0.0.99, 02:00:00:00:00:99) that the namespace's own IP stack does not own, so Linux never answers for it.
 //
-// Usage: uk_wire_probe <ifname> <guest-ip> <guest-port>; prints one PASS/FAIL line per check and a
+// Offloads: the socket uses PACKET_VNET_HDR, so every frame carries a virtio_net_hdr. Frames the probe injects
+// carry an all-zero header (no checksum flags, no GSO), so the guest must verify their checksums in software even
+// when it negotiated GUEST_CSUM. A guest frame with NEEDS_CSUM (the guest asked the device to complete the
+// checksum) must have csum_start 34, csum_offset 16 and exactly the folded pseudo-header sum in the TCP checksum
+// field; a TSO segment must be TCPv4 GSO with gso_size equal to the MSS the probe offered (the original hdr_len
+// is not visible: the kernel rebuilds the header from the socket buffer). Requests injected with NEEDS_CSUM and
+// only a pseudo-header seed are served, and dropped when the seed or offset is wrong. With offload=0 every
+// guest frame must carry a complete checksum and fit one 1514-byte frame; with offload=1 (the VMM default) a W4
+// page must arrive as TSO segments. The W4 page body is compared byte for byte with the bench/web reference
+// renderer, and its content-length value must be the fixed 6-byte padded form.
+//
+// Usage: uk_wire_probe <ifname> <guest-ip> <guest-port> [offload=0|1]; prints one PASS/FAIL line per check and a
 // "WIRE-PROBE pass=N fail=M" summary (exit 1 on any failure).
 package main
 
@@ -36,7 +47,25 @@ var (
 	pass     int
 	fail     int
 	nextPort uint16 = 40000
+	offload         = true
+	// lastVH is the virtio_net_hdr of the frame recvFrame returned last.
+	lastVH vnetHdr
 )
+
+// PACKET_VNET_HDR of linux/if_packet.h and the virtio_net_hdr constants used below.
+const (
+	packetVnetHdr = 15
+	vnetHdrLen    = 10
+	vnetNeedsCsum = 1
+	vnetGsoTCPv4  = 1
+	vnetGsoNone   = 0
+)
+
+// vnetHdr is the struct virtio_net_hdr the kernel prepends to every frame on a PACKET_VNET_HDR socket.
+type vnetHdr struct {
+	flags, gsoType                      byte
+	hdrLen, gsoSize, csumStart, csumOff uint16
+}
 
 func check(name string, ok bool, why string) {
 	if ok {
@@ -144,9 +173,17 @@ func frame(s seg) []byte {
 	return append(append(append(append([]byte{}, dst...), ourMAC...), 0x08, 0x00), ip...)
 }
 
-func send(b []byte) {
+// send injects frame b with an all-zero virtio_net_hdr (no checksum flags, no GSO).
+func send(b []byte) { sendVH(b, 0, 0, 0) }
+
+// sendVH injects frame b with a virtio_net_hdr carrying `flags` and the checksum start/offset (no GSO).
+func sendVH(b []byte, flags byte, start, off uint16) {
 	sa := &syscall.SockaddrLinklayer{Protocol: htons(syscall.ETH_P_ALL), Ifindex: ifIndex}
-	if err := syscall.Sendto(fd, b, 0, sa); err != nil {
+	vh := make([]byte, vnetHdrLen)
+	vh[0] = flags
+	binary.LittleEndian.PutUint16(vh[6:], start)
+	binary.LittleEndian.PutUint16(vh[8:], off)
+	if err := syscall.Sendto(fd, append(vh, b...), 0, sa); err != nil {
 		fmt.Fprintf(os.Stderr, "sendto: %v\n", err)
 		os.Exit(1)
 	}
@@ -162,11 +199,14 @@ type rx struct {
 	win          uint16
 	opts, data   []byte
 	ipOK, tcpOK  bool
+	partial      bool    // checksum left for the device (NEEDS_CSUM)
+	frameLen     int     // Ethernet frame length (above 1514 only for a TSO segment)
+	vh           vnetHdr // the frame's virtio_net_hdr
 }
 
-// recvFrame returns the next frame the guest sent to our MAC within d, or nil.
+// recvFrame returns the next frame the guest sent to our MAC within d, or nil; lastVH holds its virtio_net_hdr.
 func recvFrame(d time.Duration) []byte {
-	buf := make([]byte, 4096)
+	buf := make([]byte, 65600)
 	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
 		tv := syscall.NsecToTimeval(int64(time.Until(deadline)))
@@ -174,15 +214,22 @@ func recvFrame(d time.Duration) []byte {
 			tv.Usec = 1
 		}
 		_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-		n, from, err := syscall.Recvfrom(fd, buf, 0)
+		n, _, flags, from, err := syscall.Recvmsg(fd, buf, nil, 0)
 		if err != nil {
 			continue
 		}
 		if ll, ok := from.(*syscall.SockaddrLinklayer); ok && ll.Pkttype == syscall.PACKET_OUTGOING {
 			continue
 		}
-		if n >= 14 && bytes.Equal(buf[0:6], ourMAC) {
-			return append([]byte{}, buf[:n]...)
+		if flags&syscall.MSG_TRUNC != 0 {
+			fmt.Fprintf(os.Stderr, "frame truncated (%d bytes)\n", n)
+			os.Exit(1)
+		}
+		if n >= vnetHdrLen+14 && bytes.Equal(buf[vnetHdrLen:vnetHdrLen+6], ourMAC) {
+			lastVH = vnetHdr{flags: buf[0], gsoType: buf[1], hdrLen: binary.LittleEndian.Uint16(buf[2:]),
+				gsoSize: binary.LittleEndian.Uint16(buf[4:]), csumStart: binary.LittleEndian.Uint16(buf[6:]),
+				csumOff: binary.LittleEndian.Uint16(buf[8:])}
+			return append([]byte{}, buf[vnetHdrLen:n]...)
 		}
 	}
 	return nil
@@ -218,8 +265,18 @@ func recvTCP(sport uint16, d time.Duration) *rx {
 			win: binary.BigEndian.Uint16(tcp[14:])}
 		r.opts = tcp[20:doff]
 		r.data = tcp[doff:]
+		r.frameLen = len(f)
+		r.vh = lastVH
+		r.partial = lastVH.flags&vnetNeedsCsum != 0
 		r.ipOK = csum(ip[:ihl], 0) == 0
-		r.tcpOK = csum(tcp, pseudo(guestIP, ourIP, len(tcp))) == 0
+		if r.partial {
+			// Device-completed checksum: only valid when offload was negotiated, with the metadata pointing at
+			// this TCP checksum and the field holding exactly the folded (uncomplemented) pseudo-header sum.
+			r.tcpOK = offload && int(lastVH.csumStart) == 14+ihl && lastVH.csumOff == 16 &&
+				binary.BigEndian.Uint16(tcp[16:]) == ^csum(nil, pseudo(guestIP, ourIP, len(tcp)))
+		} else {
+			r.tcpOK = csum(tcp, pseudo(guestIP, ourIP, len(tcp))) == 0
+		}
 		if r.dport == sport {
 			return r
 		}
@@ -245,9 +302,12 @@ func newPort() uint16 {
 }
 
 // handshake opens a connection (SYN with MSS 1000, SYN-ACK, ACK) and returns it, or nil.
-func handshake(name string) *conn {
+func handshake(name string) *conn { return handshakeMSS(name, 1000) }
+
+// handshakeMSS opens a connection offering MSS mss.
+func handshakeMSS(name string, mss uint16) *conn {
 	c := &conn{sport: newPort(), snd: 1000000}
-	send(frame(seg{sport: c.sport, dport: port, seq: c.snd, flags: fSYN, opts: []byte{2, 4, 0x03, 0xe8}}))
+	send(frame(seg{sport: c.sport, dport: port, seq: c.snd, flags: fSYN, opts: []byte{2, 4, byte(mss >> 8), byte(mss)}}))
 	r := recvTCP(c.sport, time.Second)
 	if r == nil || r.flags != fSYN|fACK || r.ack != c.snd+1 || !r.ipOK || !r.tcpOK {
 		check(name+"/handshake", false, fmt.Sprintf("bad SYN-ACK %+v", r))
@@ -787,10 +847,213 @@ func testHardening() {
 	}
 }
 
+// w4Escape is the bench/web HTML escaping (& < > " ').
+func w4Escape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		case '"':
+			b.WriteString("&quot;")
+		case '\'':
+			b.WriteString("&#x27;")
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// w4URL is the bench/web href check: http(s)/mailto or a relative "/", "#", "?" form without control bytes,
+// DEL or backslashes, and never "//".
+func w4URL(u string) string {
+	if len(u) == 0 {
+		return "#blocked-url"
+	}
+	for i := 0; i < len(u); i++ {
+		if u[i] <= 31 || u[i] == 127 || u[i] == '\\' {
+			return "#blocked-url"
+		}
+	}
+	if len(u) >= 2 && u[0] == '/' && u[1] == '/' {
+		return "#blocked-url"
+	}
+	lu := strings.ToLower(u)
+	if strings.HasPrefix(lu, "http://") || strings.HasPrefix(lu, "https://") || strings.HasPrefix(lu, "mailto:") ||
+		u[0] == '/' || u[0] == '#' || u[0] == '?' {
+		return u
+	}
+	return "#blocked-url"
+}
+
+// w4Body renders the bench/web W4 page `pg` (reference for the byte-exact check).
+func w4Body(pg int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "<!doctype html><html><head><title>Page %d</title></head><body><table><tbody>", pg)
+	for i := 0; i < 100; i++ {
+		uid := pg*100 + i
+		u := fmt.Sprintf("https://example.com/u/%d", uid)
+		if i&7 == 0 {
+			u = "java\tscript:alert(1)"
+		}
+		fmt.Fprintf(&b, "<tr><td>%d</td><td>%s</td><td><a href=\"%s\">profile</a></td></tr>", uid,
+			w4Escape(fmt.Sprintf("User <%d> & \"quote\" 'x'", uid)), w4Escape(w4URL(u)))
+	}
+	b.WriteString("</tbody></table></body></html>")
+	return b.String()
+}
+
+// testRxPartialChecksum injects requests whose virtio_net_hdr says NEEDS_CSUM with the TCP checksum field holding
+// only the pseudo-header sum (as a local Linux sender's frames do). With the TAP offload on they reach the guest
+// as NEEDS_CSUM frames; without it the kernel completes the checksum at the given start and offset first. Either
+// way the guest must serve a request whose metadata and seed are right, and drop without any TCP segment in reply
+// one whose seed is wrong, whose csum_start is not the TCP header, whose csum_offset is not the TCP checksum (the
+// urgent pointer instead), or that carries nonzero trailing bytes after the IPv4 packet (which the partial checksum
+// would cover); zero padding up to the 60-byte Ethernet minimum is accepted.
+func testRxPartialChecksum() {
+	c := handshake("rx-partial")
+	if c == nil {
+		return
+	}
+	partialFrame := func(data string, seedXor uint16) []byte {
+		f := frame(seg{sport: c.sport, dport: port, seq: c.snd, ack: c.rcv, flags: fACK | fPSH, data: []byte(data)})
+		tl := len(f) - 34
+		binary.BigEndian.PutUint16(f[50:], ^csum(nil, pseudo(ourIP, guestIP, tl))^seedXor)
+		return f
+	}
+	r1 := req("/kv/21")
+	for _, bad := range []struct {
+		name          string
+		seedXor       uint16
+		start, offset uint16
+		trailer       []byte
+	}{{"bad-seed", 0x0101, 34, 16, nil}, {"bad-start", 0, 36, 14, nil}, {"bad-offset", 0, 34, 18, nil},
+		{"trailer", 0, 34, 16, []byte{0x5a, 0xa5, 0x11, 0x22}}} {
+		sendVH(append(partialFrame(r1, bad.seedXor), bad.trailer...), vnetNeedsCsum, bad.start, bad.offset)
+		r := recvTCP(c.sport, 250*time.Millisecond)
+		check("rx/partial-checksum-"+bad.name+"-dropped", r == nil, fmt.Sprintf("guest replied %+v", r))
+	}
+	sendVH(partialFrame(r1, 0), vnetNeedsCsum, 34, 16)
+	c.snd += uint32(len(r1))
+	got, _ := c.collect(true, 300*time.Millisecond)
+	check("rx/partial-checksum-valid-served", body(got) == `{"k":21,"v":"val-21-tier5"}`, string(got))
+	// A 54-byte FIN zero-padded to the 60-byte Ethernet minimum, with a valid seed, must be accepted (its ACK).
+	fin := frame(seg{sport: c.sport, dport: port, seq: c.snd, ack: c.rcv, flags: fFIN | fACK})
+	binary.BigEndian.PutUint16(fin[50:], ^csum(nil, pseudo(ourIP, guestIP, len(fin)-34)))
+	sendVH(append(fin, make([]byte, 60-len(fin))...), vnetNeedsCsum, 34, 16)
+	var finAck *rx
+	for r := recvTCP(c.sport, 300*time.Millisecond); r != nil; r = recvTCP(c.sport, 100*time.Millisecond) {
+		if r.ack == c.snd+1 {
+			finAck = r
+		}
+	}
+	check("rx/partial-checksum-zero-padded-fin-accepted", finAck != nil, "no ACK of the padded FIN")
+	c.close()
+}
+
+// testW4Offload fetches W4 pages (rendered straight into the response stream behind a fixed-length header) and
+// checks the body byte for byte, the 6-byte padded content-length value, and the offload contract of every
+// segment: offload=1 needs at least one TSO segment (TCPv4 GSO with gso_size equal to the MSS the probe offered,
+// longer than one frame, at most 16 KiB of payload), every other segment without GSO, and every segment's
+// checksum left for the device (csum_start 34, csum_offset 16, exact pseudo-header sum); offload=0 needs complete
+// checksums, no GSO and frames of at most 1514 bytes.
+func testW4Offload() {
+	// Page 7 (14,075 bytes with headers) fits a fresh connection's 10-MSS initial window at MSS 1460, so with
+	// offloads it must arrive as exactly one data segment; page 99999 (15,227 bytes) at MSS 1000 exceeds the
+	// 10,000-byte initial window and must arrive as exactly two (10,000 bytes, then the rest after the ACK).
+	for _, tc := range []struct {
+		pg   int
+		mss  uint16
+		nTSO int
+	}{{7, 1460, 1}, {99999, 1000, 2}} {
+		pg := tc.pg
+		c := handshakeMSS("w4", tc.mss)
+		if c == nil {
+			return
+		}
+		resp, segs := c.request(req("/table/"+strconv.Itoa(pg)), true)
+		want := w4Body(pg)
+		got := body(resp)
+		check(fmt.Sprintf("w4/page-%d-body-byte-exact", pg), got == want, fmt.Sprintf("got %d bytes, want %d", len(got), len(want)))
+		hdr := string(resp)
+		if i := strings.Index(hdr, "\r\n\r\n"); i >= 0 {
+			hdr = hdr[:i+2]
+		}
+		cl, raw := -1, ""
+		for _, line := range strings.Split(hdr, "\r\n") {
+			if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(k, "content-length") {
+				raw = v
+				cl, _ = strconv.Atoi(strings.Trim(v, " \t"))
+			}
+		}
+		check(fmt.Sprintf("w4/page-%d-content-length", pg), cl == len(want) && len(raw) == 6,
+			fmt.Sprintf("content-length %q, body %d", raw, len(want)))
+		// Shape counts use first transmissions only (a late ACK may legitimately cause an RTO retransmission);
+		// checksums and offload metadata are checked on every segment.
+		tso, partial, big, maxPay, badGSO, dataSegs := 0, 0, 0, 0, 0, 0
+		seen := map[uint32]bool{}
+		for _, r := range segs {
+			first := len(r.data) > 0 && !seen[r.seq]
+			if first {
+				seen[r.seq] = true
+				dataSegs++
+			}
+			if r.partial {
+				partial++
+			}
+			if r.frameLen > 1514 {
+				big++
+			}
+			// A TSO segment is a TCPv4 GSO segment longer than the offered MSS with gso_size equal to it; every
+			// other segment carries no GSO and at most one MSS.
+			if r.vh.gsoType == vnetGsoTCPv4 {
+				if first {
+					tso++
+				}
+				if r.vh.gsoSize != tc.mss || len(r.data) <= int(tc.mss) {
+					badGSO++
+				}
+			} else if r.vh.gsoType != vnetGsoNone || len(r.data) > int(tc.mss) {
+				badGSO++
+			}
+			if len(r.data) > maxPay {
+				maxPay = len(r.data)
+			}
+		}
+		if offload {
+			check(fmt.Sprintf("w4/page-%d-tso-segments", pg), tso == tc.nTSO && dataSegs == tc.nTSO && badGSO == 0 && maxPay <= 16384,
+				fmt.Sprintf("%d TSO of %d data segments (want %d), %d bad GSO headers or sizes, max payload %d", tso, dataSegs, tc.nTSO, badGSO, maxPay))
+			check(fmt.Sprintf("w4/page-%d-device-checksums", pg), allChecksumsOK(segs) && partial == len(segs) && len(segs) > 0,
+				fmt.Sprintf("%d of %d segments offloaded", partial, len(segs)))
+		} else {
+			check(fmt.Sprintf("w4/page-%d-mss-frames-only", pg), big == 0 && tso == 0 && badGSO == 0 && maxPay <= int(tc.mss),
+				fmt.Sprintf("%d large frames, %d GSO segments, %d bad, max payload %d", big, tso, badGSO, maxPay))
+			check(fmt.Sprintf("w4/page-%d-software-checksums", pg), allChecksumsOK(segs) && partial == 0 && len(segs) > 0,
+				fmt.Sprintf("%d of %d segments offloaded", partial, len(segs)))
+		}
+		c.close()
+	}
+}
+
 func main() {
-	if len(os.Args) != 4 {
-		fmt.Fprintf(os.Stderr, "Usage: uk_wire_probe <ifname> <guest-ip> <guest-port>\n")
+	if len(os.Args) != 4 && len(os.Args) != 5 {
+		fmt.Fprintf(os.Stderr, "Usage: uk_wire_probe <ifname> <guest-ip> <guest-port> [offload=0|1]\n")
 		os.Exit(2)
+	}
+	if len(os.Args) == 5 {
+		switch os.Args[4] {
+		case "offload=1":
+		case "offload=0":
+			offload = false
+		default:
+			fmt.Fprintf(os.Stderr, "bad offload argument\n")
+			os.Exit(2)
+		}
 	}
 	ifi, err := net.InterfaceByName(os.Args[1])
 	if err != nil {
@@ -814,6 +1077,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "bind: %v\n", err)
 		os.Exit(1)
 	}
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetVnetHdr, 1); err != nil {
+		fmt.Fprintf(os.Stderr, "PACKET_VNET_HDR: %v\n", err)
+		os.Exit(1)
+	}
 	drain(100 * time.Millisecond)
 	testARP()
 	if guestMAC == nil {
@@ -826,6 +1093,8 @@ func main() {
 	testBadRequests()
 	testCloseAndRetransmit()
 	testHardening()
+	testRxPartialChecksum()
+	testW4Offload()
 	fmt.Printf("WIRE-PROBE pass=%d fail=%d\n", pass, fail)
 	if fail > 0 {
 		os.Exit(1)
