@@ -345,9 +345,9 @@
         (cons (xa-on-ev-n (xa-air-fn-name (car fns)) "ipa" "info" "wasm_compact_disabled" "inline" "" nil) ev) ev))))
 ;; Bounded multi-pass AIR-H local inlining loop with per-pass `#('SNAP)` barrier & exact callsite capture (relocated from `xa_air_opt_airh.aln`).
 (def- xa-air-opt-h-inline-pass-loop-on (funcs data-kinds rets-map cand-map rem on-p ev) (if (or (fx<= rem 0) (fx= (map-len cand-map) 0)) (xa-on-ret funcs ev on-p)
-    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
+    (let* ((fac-m (xa-f64v-cand-fac-map cand-map data-kinds)) (devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map fac-m))
            (cand-map2 (if (eq devirt-fns funcs) cand-map (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
-           (fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2) (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)))
+           (fix-m (xa-f64v-tag-fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2) (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)) (if (eq cand-map2 cand-map) fac-m (xa-f64v-cand-fac-map cand-map2 data-kinds))))
            (stag (if on-p (cons 'airh (cons rem (xa-list-len ev))) nil)) (ev0 (if on-p (cons (xa-on-ev-snap stag) ev) nil))
            (rp (xa-air-opt-h-inline-fns-loop-on devirt-fns devirt-fns cand-map2 fix-m nil nil stag on-p ev0)) (pass1 (xa-on-v rp on-p)) (ev1 (xa-on-e rp on-p)))
       (if (or (eq pass1 devirt-fns) (fx<= rem 1)) (xa-on-ret pass1 ev1 on-p)
@@ -365,8 +365,8 @@
         (xa-on-ret funcs nil on-p) (xa-air-opt-h-inline-pass-loop-on funcs dk rets-map cand-map 2 on-p nil)))))
 ;; Shared single-implementation AIR-H inline/IPA pipeline for both `xa-air-opt-h-inline-mod-on` (`m4b-p = nil`) and
 ;; `xa-air-opt-h-inline-m4b-fns-on` (`m4b-p = t`, running `xa-air-opt-h-known-clo-local` first).
-(def- xa-air-opt-h-inline-fns-core (funcs dk m4b-p priv-mode on-p)
-  (let* ((f0 (if m4b-p (xa-air-opt-h-known-clo-local funcs) funcs))
+(def- xa-air-opt-h-inline-fns-core (funcs dk0 m4b-p priv-mode on-p)
+  (let* ((dk (xa-f64v-tag-dk dk0 funcs)) (f0 (if m4b-p (xa-air-opt-h-known-clo-local funcs) funcs))
          (r1 (xa-air-sroa-clo-fns-on f0 dk on-p)) (r2 (xa-air-ipa-spec-hof-on (xa-on-v r1 on-p) dk on-p))
          (f3 (xa-air-pcall-opt-fns (xa-on-v r2 on-p) dk))
          (r3p (if priv-mode (xa-air-opt-h-inline-priv-fns-on f3 dk priv-mode on-p) (xa-on-ret f3 nil on-p)))
@@ -383,9 +383,9 @@
 (def xa-air-opt-h-inline-m4b-fns-on (funcs data-kinds on-p)
   (xa-air-opt-h-inline-fns-core funcs data-kinds t nil on-p))
 ;; Module AIR-H inline core with explicit `allow-priv-p` control (round 2 of `xa-air-opt-h-mod-opts` passes `nil`).
-(def xa-air-opt-h-inline-mod-opts-on (hmod allow-priv-p on-p) (if (not (and (pairp hmod) (eq (car hmod) 'air-mod))) (xa-on-ret hmod nil on-p)
+(def xa-air-opt-h-inline-mod-opts-on (hmod allow-priv-p f64v-fl on-p) (if (not (and (pairp hmod) (eq (car hmod) 'air-mod))) (xa-on-ret hmod nil on-p)
     (let* ((funcs (xa-air-mod-funcs hmod)) (mattrs (xa-air-mod-attrs hmod)) (compact-p (xa-air-opt-h-any-compact-p funcs))
-           (dk0 (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
+           (dk0 (xa-f64v-apply-flag (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t) f64v-fl))
            (dk (if (xa-air-v-has-attr-p mattrs "freestanding") (put dk0 'fs-cap32 t) dk0))) (if compact-p
         (let* ((sr (xa-air-sroa-clo-fns-on funcs dk on-p)) (nfuns (xa-air-opt-h-mv-stamp-fns-dk (xa-on-v sr on-p) dk))
                (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
@@ -403,7 +403,7 @@
                (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (xa-on-e rc on-p) on-p))))))
 ;; Single implementation of `xa-air-opt-h-inline-mod` (relocated from `xa_air_opt_airh.aln`, honoring `keep-frames`, `-Os`, `--no-shake`, and `wasm-compact`).
-(def xa-air-opt-h-inline-mod-on (hmod on-p) (xa-air-opt-h-inline-mod-opts-on hmod t on-p))
+(def xa-air-opt-h-inline-mod-on (hmod on-p) (xa-air-opt-h-inline-mod-opts-on hmod t nil on-p))
 ;; Single implementation of per-chunk `-O1` leaf inlining + `_rmv` unboxing (relocated from `src/xa_comp_mod_m4b.aln`).
 (def xa-air-m4b-o1-chunk-opt-on (hfuncs o1-ctx data-kinds on-p)
   (let* ((leaves (nth 0 o1-ctx)) (micro (nth 1 o1-ctx)) (rmv-p (nth 3 o1-ctx)) (rmv-allow (nth 4 o1-ctx))

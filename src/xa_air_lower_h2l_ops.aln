@@ -1768,9 +1768,34 @@
 ;; True when `call.rt` target `rtn` always produces an integer or f64 value (never a string), so `(f64 x)` can use
 ;; `rt_b_f64_i64` / `rt_f64_from_i64_u` without pulling `rt_f64_parse_str` into the binary.
 (def- xa-air-h2l-rt-num-ret-p (rtn)
-  (or (xa-set-has rtn " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_i64_to_val rt_u64_to_val rt_w1d_i64_to_val rt_w1d_u64_to_val rt_b_i64_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_int rt_b_f64_to_int rt_b_f64 rt_b_f64_i64 rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_i64_vec_sum rt_b_i32_vec_sum rt_b_u8_vec_sum rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_length rt_b_len rt_b_string_length rt_b_vec_len rt_b_map_len rt_b_slice_len rt_b_char_code rt_b_char_code_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz ")
+  (or (xa-set-has rtn " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_i64_to_val rt_u64_to_val rt_w1d_i64_to_val rt_w1d_u64_to_val rt_b_i64_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_int rt_b_f64_to_int rt_b_f64 rt_b_f64_i64 rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_fma rt_b_f32_fma rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f16_bits_to_f32 rt_b_f32_to_f16_bits rt_b_bits_to_f64 rt_b_f32_bits_to_f64 rt_b_f64_to_bits rt_b_f64_to_f32_bits rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_i64_vec_sum rt_b_i32_vec_sum rt_b_u8_vec_sum rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_f64_at rt_b_bytes_f32_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_u64_at rt_b_length rt_b_len rt_b_string_length rt_b_vec_len rt_b_map_len rt_b_slice_len rt_b_bytes_len rt_b_pvec_len rt_b_strbuf_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_char_code rt_b_char_code_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz ")
       (string-eq-at rtn 0 "rt_b_fx")
       (string-eq-at rtn 0 "rt_b_u64")))
+
+;; True when static kind string `k` guarantees a numeric value (never a string).
+(def- xa-air-h2l-num-kind-p (k)
+  (or (equal k "fix") (equal k "f64") (equal k "bigint") (equal k "int") (equal k "number")))
+
+;; True when `call.rt` with args `ias` is `rt_b_at` on a typed numeric vector or string (always produces a number).
+(def- xa-air-h2l-rt-at-num-p (ias kmap valtbl blocks)
+  (and (fx= (xa-list-len ias) 3)
+       (let ((rk (xa-air-h2l-op-known-kind (nth 1 ias) kmap valtbl blocks)))
+         (or (equal rk "i64-vec") (equal rk "i32-vec") (equal rk "u8-vec")
+             (equal rk "f64-vec") (equal rk "f32-vec") (equal rk "string") (equal rk "str")))))
+
+;; True when operand `opnd` is defined by `(call.rt rt_b_at v i)` on an `i32-vec`, `u8-vec`, or `string` (always fixnum).
+(def- xa-air-h2l-op-at-fix-p (opnd kmap valtbl blocks)
+  (and (eq (xa-air-v-op-tag opnd) 'var) (not (null blocks))
+       (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 opnd) valtbl)))
+         (and (not (null ve)) (equal (nth 5 ve) "call.rt")
+              (numberp (nth 3 ve)) (fx>= (nth 3 ve) 0) (numberp (nth 4 ve)) (fx>= (nth 4 ve) 0)
+              (fx< (nth 3 ve) (vec-len blocks))
+              (let* ((ins (vec-ref (xa-air-blk-insts (vec-ref blocks (nth 3 ve))) (nth 4 ve)))
+                     (ias (xa-air-inst-args ins)))
+                (and (fx= (xa-list-len ias) 3)
+                     (eq (xa-air-v-op-tag (car ias)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car ias))) "rt_b_at")
+                     (let ((rk (xa-air-h2l-op-known-kind (nth 1 ias) kmap valtbl blocks)))
+                       (or (equal rk "i32-vec") (equal rk "u8-vec") (equal rk "string") (equal rk "str")))))))))
 
 ;; Check whether every incoming edge argument at parameter index `pos` of block `bname` is numeric (`xa-air-h2l-op-is-num-p`).
 (def- xa-air-h2l-phi-edges-num-p (ops bname pos valtbl blocks kmap fuel seen-any)
@@ -1812,10 +1837,10 @@
               (km (if (null kmap) nil (get kmap vn)))
               (ve (xa-air-v-val-entry vn valtbl)))
          (cond
-           ((or (equal km "fix") (equal km "f64") (equal km "bigint")) t)
+           ((xa-air-h2l-num-kind-p km) t)
            ((null ve) nil)
            ((let ((kk (xa-air-h2l-op-known-kind opnd kmap valtbl blocks)))
-              (or (equal kk "fix") (equal kk "f64") (equal kk "bigint")
+              (or (xa-air-h2l-num-kind-p kk)
                   (xa-air-v-has-fact-p (nth 2 ve) "fix"))) t)
            ((and (numberp (nth 3 ve)) (fx>= (nth 3 ve) 0) (numberp (nth 4 ve)) (fx>= (nth 4 ve) 0)
                  (not (null blocks)) (fx< (nth 3 ve) (vec-len blocks)))
@@ -1824,15 +1849,31 @@
                    (ias (xa-air-inst-args ins)))
               (cond
                 ((or (equal op "h.add") (equal op "h.sub") (equal op "h.mul") (equal op "h.div") (equal op "h.mod")
-                     (equal op "h.f64.box") (equal op "l.fix.word") (string-eq-at op 0 "h.fx.")) t)
+                     (equal op "h.neg") (equal op "h.f64.box") (equal op "l.fix.word") (string-eq-at op 0 "h.fx.")) t)
                 ((and (equal op "h.const") (pairp ias)
                       (or (eq (xa-air-v-op-tag (car ias)) 'imm-i) (eq (xa-air-v-op-tag (car ias)) 'imm-f))) t)
                 ((and (equal op "call.rt") (pairp ias) (eq (xa-air-v-op-tag (car ias)) 'imm-sym))
-                 (xa-air-h2l-rt-num-ret-p (str (xa-air-v-op-arg1 (car ias)))))
+                 (let ((rtn (str (xa-air-v-op-arg1 (car ias)))))
+                   (or (xa-air-h2l-rt-num-ret-p rtn)
+                       (and (equal rtn "rt_b_at") (xa-air-h2l-rt-at-num-p ias kmap valtbl blocks)))))
                 ((and (equal op "l.select") (fx> fuel 0) (fx= (xa-list-len ias) 3))
                  (xa-air-h2l-select-num-p (nth 1 ias) (nth 2 ias) valtbl blocks kmap (fx- fuel 1)))
-                ((and (or (equal op "h.refine") (equal op "h.check")) (fx> fuel 0) (pairp ias))
-                 (xa-air-h2l-op-is-num-p (if (equal op "h.check") (nth 1 ias) (nth 0 ias)) valtbl blocks kmap (fx- fuel 1)))
+                ((and (equal op "h.check") (pairp ias))
+                 (cond
+                   ((and (eq (xa-air-v-op-tag (car ias)) 'imm-kind)
+                         (xa-air-h2l-num-kind-p (str (xa-air-v-op-arg1 (car ias)))))
+                    t)
+                   ((and (fx> fuel 0) (pairp (cdr ias)))
+                    (xa-air-h2l-op-is-num-p (nth 1 ias) valtbl blocks kmap (fx- fuel 1)))
+                   (t nil)))
+                ((and (equal op "h.refine") (pairp ias))
+                 (cond
+                   ((and (pairp (cdr ias)) (eq (xa-air-v-op-tag (nth 1 ias)) 'imm-fact)
+                         (xa-air-h2l-num-kind-p (xa-air-h2l-extract-fact-kind (list (xa-air-v-op-arg1 (nth 1 ias))))))
+                    t)
+                   ((fx> fuel 0)
+                    (xa-air-h2l-op-is-num-p (nth 0 ias) valtbl blocks kmap (fx- fuel 1)))
+                   (t nil)))
                 (t nil))))
            ((and (fx> fuel 0) (numberp (nth 3 ve)) (fx> (nth 3 ve) 0) (fx< (nth 4 ve) 0)
                  (not (null blocks)) (fx< (nth 3 ve) (vec-len blocks)))
@@ -2456,19 +2497,26 @@
     ((and (or (equal cname "rt_b_f64") (equal cname "rt_b_f64_i64")) (fx= (xa-list-len args) 2)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
      (let* ((b-const (xa-air-h2l-const-fixnum (nth 1 args) valtbl blocks))
-            (kfix1 (or (not (null b-const)) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)))
+            (kfix1 (or (not (null b-const))
+                       (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)
+                       (xa-air-h2l-op-at-fix-p (nth 1 orig-args) kmap valtbl blocks)
+                       (and (not (eq (nth 1 args) (nth 1 orig-args)))
+                            (xa-air-h2l-op-at-fix-p (nth 1 args) kmap valtbl blocks))))
             (uvf (xa-air-h2l-lookup-unboxed-f64 (nth 1 args) st0))
             (kf64 (or (not (null uvf)) (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "f64")))
             (non-str (or (not (xa-air-h2l-op-may-be-kind-p (nth 1 orig-args) kmap valtbl blocks "string"))
                          (not (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks "string"))))
             (num-p (or (equal cname "rt_b_f64_i64") non-str
                        (xa-air-h2l-op-is-num-p (nth 1 orig-args) valtbl blocks kmap 3)
-                       (xa-air-h2l-op-is-num-p (nth 1 args) valtbl blocks kmap 3))))
+                       (xa-air-h2l-op-is-num-p (nth 1 args) valtbl blocks kmap 3)))
+            (sz-p (xa-air-h2l-st-sz-p st0))
+            (elide-d (and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0)))))
        (cond
          (kfix1 (xa-air-h2l-emit-f64-from-fix (nth 1 args) b-const dst facts attrs st0))
+         ((and sz-p (not elide-d) (not kf64) num-p)
+          (xa-air-h2l-emit-facts dsts "call.rt" (list (list 'imm-sym "rt_b_f64_i64") (nth 1 args)) facts attrs st0))
          (kf64
           (let* ((a1 (nth 1 args))
-                 (elide-d (and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0))))
                  (is-var (eq (xa-air-v-op-tag a1) 'var))
                  (elide-s (and is-var (xa-sb-has-p (xa-air-v-op-arg1 a1) (xa-air-h2l-st-elidebox st0)))))
             (cond
@@ -2483,7 +2531,7 @@
               (t
                (let ((fr (xa-air-h2l-unbox-f64-chk a1 t nil src st0)))
                  (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr))))))))
-         ((and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0)))
+         (elide-d
           (xa-air-h2l-emit-f64-dyn-unboxed-ex (nth 1 args) dst num-p st0))
          (num-p (xa-air-h2l-emit-f64-num (nth 1 args) dst facts attrs st0))
          (t (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))

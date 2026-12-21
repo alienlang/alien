@@ -2535,11 +2535,13 @@
 ;; Parallel PGO round enforcing exact descending-bucket `+10%` cumulative extra-growth cap (`floor(base / 10)`).
 (def- xa-air-m4b-inl-pass-loop-pgo (funcs data-kinds rets-map cand-map (rem i64) pgo room)
   (if (or (fx<= rem 0) (fx= (map-len cand-map) 0)) funcs
-    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
+    (let* ((fac-m (xa-f64v-cand-fac-map cand-map data-kinds))
+           (devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map fac-m))
            (cand-map2 (if (eq devirt-fns funcs) cand-map
                         (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
-           (fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2)
-                    (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)))
+           (fac-m2 (if (eq cand-map2 cand-map) fac-m (xa-f64v-cand-fac-map cand-map2 data-kinds)))
+           (fix-m (xa-f64v-tag-fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2)
+                                       (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)) fac-m2))
            (c-sum (xa-pgo-airh-cand-summaries cand-map2)) (fold-p (fx> rem 1))
            (bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx devirt-fns 0 nil) 16))
            (rv (pmap-vec xa-air-m4b-inl-chunk-worker-pgo (xa-air-m4b-inl-mk-pgo-tasks bks cand-map2 fix-m fold-p c-sum pgo nil)))
@@ -2636,10 +2638,12 @@
 ;; Bounded multi-pass AIR-H local inlining loop returning `(cons funcs rem-room)` (2 passes at -O1, up to 4 at -O2).
 (def- xa-air-opt-h-inline-pass-loop-pgo (funcs data-kinds rets-map cand-map rem pgo room)
   (if (or (fx<= rem 0) (fx= (map-len cand-map) 0)) (cons funcs room)
-    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
+    (let* ((fac-m (xa-f64v-cand-fac-map cand-map data-kinds))
+           (devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map fac-m))
            (cand-map2 (if (eq devirt-fns funcs) cand-map (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
-           (fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2)
-                    (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)))
+           (fac-m2 (if (eq cand-map2 cand-map) fac-m (xa-f64v-cand-fac-map cand-map2 data-kinds)))
+           (fix-m (xa-f64v-tag-fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2)
+                                       (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)) fac-m2))
            (ppr (if (xa-pgo-replay-p pgo) (xa-pgo-airh-inline-fns devirt-fns cand-map2 fix-m pgo room)
                   (cons (xa-air-opt-h-inline-fns-loop-on devirt-fns devirt-fns cand-map2 fix-m nil nil nil nil nil) room)))
            (pass1 (car ppr)))
@@ -2657,14 +2661,14 @@
 (def xa-air-opt-h-inline-local-fns-pgo (funcs data-kinds pgo)
   (car (xa-air-opt-h-inline-local-fns-pgo-r funcs data-kinds pgo (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room funcs) 0))))
 ;; AIR-H module inline helper with explicit PGO debit `room`, returning `(cons hmod rem-room)`.
-(def xa-air-opt-h-inline-mod-pgo-r (hmod allow-priv-p pgo room)
+(def xa-air-opt-h-inline-mod-pgo-r (hmod allow-priv-p f64v-fl pgo room)
   (cond
     ((not (and (pairp hmod) (eq (car hmod) 'air-mod))) (cons hmod room))
-    ((not (xa-pgo-replay-p pgo)) (cons (xa-air-opt-h-inline-mod-opts-on hmod allow-priv-p nil) room))
+    ((not (xa-pgo-replay-p pgo)) (cons (xa-air-opt-h-inline-mod-opts-on hmod allow-priv-p f64v-fl nil) room))
     (t
      (let* ((funcs (xa-air-mod-funcs hmod)) (mattrs (xa-air-mod-attrs hmod))
             (compact-p (xa-air-opt-h-any-compact-p funcs))
-            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
+            (data-kinds (xa-f64v-tag-dk (xa-f64v-apply-flag (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t) f64v-fl) funcs))
             (lpr (if compact-p
                    (cons (xa-air-opt-h-mv-stamp-fns-dk (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) room)
                    (let* ((wc-p (xa-air-v-has-attr-p mattrs "wasm-compact"))
@@ -2686,5 +2690,5 @@
              (cdr lpr))))))
 ;; Public AIR-H module inline entry (`keep-frames` preserves non-tail backtrace frames; `--wasm-compact` skips bloat).
 (def xa-air-opt-h-inline-mod-pgo (hmod pgo)
-  (car (xa-air-opt-h-inline-mod-pgo-r hmod t pgo
+  (car (xa-air-opt-h-inline-mod-pgo-r hmod t nil pgo
          (if (and (pairp hmod) (eq (car hmod) 'air-mod) (xa-pgo-replay-p pgo)) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0))))
