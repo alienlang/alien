@@ -2453,14 +2453,8 @@
         (values nil msg nf ni)
         (xav-amir-verify-fns-loop (cdr fents) fn-entries rt-tbls code-lbls (fx+ nf 1) (fx+ ni cnt))))))
 
-;; Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
-;; `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-;; proper list headed by a fixnum opcode in 0..242, checked before any later pass reads an operand, so a malformed dump
-;; (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
-;; crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
-;; numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
-;; one) and, as a well-formed 2-element label, the function's local labels `ll`. Returns
-;; (values shape-err code-lbls owners dup-err ll).
+;; Fused shape (`0..409` opcode list) and label pre-pass over `insts` of `fname`, collecting code labels, owners, dupes, and `ll`.
+;; Returns `(values shape-err code-lbls owners dup-err ll)` without crashing on malformed instruction streams.
 (def- xav-amir-pre-insts (insts (idx i64) (fname str) (code-lbls xai-str-set) (owners xai-str-str-map) dup-err
                           (ll xai-str-set))
   (cond
@@ -2470,8 +2464,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 405)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..405): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 409)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..409): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))

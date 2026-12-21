@@ -2888,7 +2888,8 @@
                (if on-p (xa-air-m4b-par-map-ord-on f2 'lpost-on ro-fns k-lim) (xa-air-m4b-par-map-ord f2 'lpost ro-fns k-lim))
                (xa-air-m4b-seq-lpost-loop-on f2 ro-fns nil nil on-p)))
          (f2p (xa-on-v rp on-p)) (ev4 (xa-on-cat ev3 (xa-on-e rp on-p)))
-         (rsl (xa-air-opt-l-inline-straight-mod-on f2p on-p ev4))
+         (rsl0 (xa-air-opt-l-inline-straight-mod-on f2p on-p ev4))
+         (rsl (if o2-p (xa-lvf-inline-sl-mod-on (xa-on-v rsl0 on-p) on-p (xa-on-e rsl0 on-p)) rsl0))
          (f3 (xa-on-v rsl on-p)) (ev5 (if on-p (xa-on-e rsl on-p) nil))
          (r4 (cond
                ((not o2-p) (xa-on-ret f3 nil on-p))
