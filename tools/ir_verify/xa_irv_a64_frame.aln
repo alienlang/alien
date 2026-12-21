@@ -1725,7 +1725,7 @@
 
 ;; Full fail-closed 10-element top summary for GPR return mask `rm` (taints every return lane, FP, TC, may-t5, sinks, TC & CS).
 (def xav-a64-sa-top-sum ((rm i64)) -> vec
-  (vec (fxor rm (fxor (fxshl 4294902015 8) (fxor 1099511627776 59373627899904)))
+  (vec (fxor rm (fxor (fxshl 4294902015 8) (fxor 1099511627776 (fxor 59373627899904 143974450587500544))))
        1099511627775 1099511627775 1099511627775 1099511627775
        (fxor 71987228407365632 (fxor 1048575 (fxor (fxshl 1023 20) (fxshl 65535 30)))) -281474976710657 8589934591 561850441793536 126100789566636031))
 
@@ -1822,7 +1822,7 @@
 (def xav-a64-sa-reg-shifted-p (sp-off (r i64)) -> bool
   (and (not (null sp-off)) (fx>= r 0) (fx< r 30) (not (fx= (fxand (get-or sp-off 395 0) (xav-bit r)) 0))))
 
-;; Update bit `b` (0..32) of `so[395]` (shifted GPRs `0..29`, TC-shifted `30`, unknown-stack-shifted `31`, any-slot-shifted `32`).
+;; Update bit `b` (0..33) of `so[395]` (shifted GPRs `0..29`, TC-shifted `30`, unknown-stack-shifted `31`, any-slot-shifted `32`, TC-gen-nonvb `33`).
 (def xav-a64-sa-sh-set (so (b i64) (flag bool))
   (let ((cur (if (null so) 0 (get-or so 395 0))))
     (cond
@@ -1831,7 +1831,7 @@
        (let ((nv (fxor cur (xav-bit b))))
          (if (fx= nv cur) so (put (if (null so) (map) so) 395 nv))))
       (t
-       (let ((nv (fxand cur (fxxor (xav-bit b) 8589934591))))
+       (let ((nv (fxand cur (fxxor (xav-bit b) 17179869183))))
          (cond
            ((fx= nv cur) so)
            ((fx= nv 0) (let ((m (del so 395))) (if (fx= (map-len m) 0) nil m)))
@@ -1931,7 +1931,8 @@
   (let* ((st-m (fxor (fxand st1 1023) (if (fx= (fxand st1 2048) 0) 0 512)))
          (tr-m (if (fx= (fxand st1 2048) 0) tr1 (fxor tr1 4294967296)))
          (acc0a (if (fx= pk 2) (xav-a64-sa-oc-record acc 1 vb0) acc))
-         (acc0 (if (fx= st-m 0) acc0a (put acc0a 5 (fxor (at acc0a 5) st-m))))
+         (acc0b (if (fx= (fxand st1 4096) 0) acc0a (put acc0a 0 (fxor (at acc0a 0) 1125899906842624))))
+         (acc0 (if (fx= st-m 0) acc0b (put acc0b 5 (fxor (at acc0b 5) st-m))))
          (acc1 (if (fx= tr-m 0) acc0 (put acc0 7 (xav-a64-sa-tr-or (at acc0 7) tr-m))))
          (so0 (xav-a64-sa-step-u8idx op ins sp-off
                 (if is-ro (xav-a64-sa-step-ro-ubnd op ins imap i sp-off (at nv 15)) (at nv 15))))
@@ -2035,11 +2036,18 @@
     (if (and (not (fx= rt-pm 0)) (not (fx= (fxand np0 4095) 0))) 1 0)
     (let* ((sh0 (if (null sp-off) 0 (get-or sp-off 395 0)))
            (sh-in (fxor (fxand sh0 255) (if (fx= (fxand sh0 1073741824) 0) 0 768)))
-           (rsh (if (fx>= (vec-len sv) 9) (fxand (fxshr (at sv 8) 40) 511) 0)))
+           (nl (vec-len sv))
+           (rsh (if (fx>= nl 9) (fxand (fxshr (at sv 8) 40) 511) 0)))
       (if (and (fx= rsh 0) (fx= sh-in 0))
         0
-        (let* ((g (xav-a64-sa-call-ret-sh-loop 0 rsh sh-in (at sv 1) (at sv 2) np0 np1 0))
-               (tco-dep (fxand (fxshr (at sv 5) 10) 1023))
+        (let* ((r10 (if (and (fx>= nl 11) (vecp (at sv 10)) (fx>= (vec-len (at sv 10)) 2)) (at sv 10) nil))
+               (r11 (if (and (fx>= nl 12) (vecp (at sv 11)) (fx>= (vec-len (at sv 11)) 2)) (at sv 11) nil))
+               (oc-r (if (and (null r10) (fx>= nl 9)) (fxand (fxshr (at sv 8) 30) 1023) 0))
+               (oc4 (if (fx= oc-r 0) 0 (fxor oc-r (fxor (fxshl oc-r 10) (fxor (fxshl oc-r 20) (fxshl oc-r 30))))))
+               (g0 (fxor (at sv 1) (fxor oc4 (fxor (if (null r10) 0 (at r10 0)) (if (null r11) 0 (at r11 0))))))
+               (g1 (fxor (at sv 2) (fxor oc4 (fxor (if (null r10) 0 (at r10 1)) (if (null r11) 0 (at r11 1))))))
+               (g (xav-a64-sa-call-ret-sh-loop 0 rsh sh-in g0 g1 np0 np1 0))
+               (tco-dep (xav-a64-sa-sv-tco-dep sv))
                (tcb (if (and (not (fx= (xav-a64-sa-tc-out ntc) 0))
                              (or (not (fx= (fxand rsh 256) 0)) (not (fx= (fxand tco-dep sh-in) 0))))
                       256 0)))
@@ -2093,6 +2101,7 @@
   (xav-a64-sa-finalize-oc-ex res rno))
 
 ;; Fold `oc` from callee `sv[8]` across caller args `k..7` in summary pass, returning `(values bwr bp0 bp1 ns nv b2048)`.
+;; `gen-bad` checks `sp-off[395]` (`rsh` + `tco-dep`) as defense-in-depth alongside exact static object base marks.
 (def- xav-a64-sa-call-oc-loop ((k i64) (oc-s i64) (oc-v i64) (oc-wr i64) (oc-ret i64) (p0 i64) (p1 i64) sp-off
                                (no-oc bool) (bwr i64) (bp0 i64) (bp1 i64) (ns i64) (nv i64) (b2048 bool))
   -> (values i64 i64 i64 i64 i64 bool)
@@ -2110,7 +2119,8 @@
                (gen-p (not (fx= (fxand pk 1024) 0)))
                (mv-p (not (fx= (fxand pk 2048) 0)))
                (ck (if (null sp-off) 0 (get-or sp-off (fx+ 300 k) 0)))
-               (gen-bad (and gen-p (or (and in-s (not (xav-a64-sa-str-base-mark-p ck)))
+               (gen-bad (and gen-p (or (xav-a64-sa-reg-shifted-p sp-off k)
+                                       (and in-s (not (xav-a64-sa-str-base-mark-p ck)))
                                        (and in-v (not (xav-a64-sa-vec-base-mark-p ck))))))
                (sh-p (and (not (fx= p10 0)) (or no-oc (xav-a64-sa-reg-shifted-p sp-off k))))
                (bk (fxor (if gen-bad 1024 0) (fxor (if sh-p p10 0) (if mv-p 2048 0))))
@@ -2242,7 +2252,13 @@
 ;; Merge unshifted static-object base markers into `consts` for tainted registers whose paths are all clean or valid base markers.
 (def xav-a64-merge-oc-consts ((c xai-int-int-map) (ca xai-int-int-map) (cb xai-int-int-map) (sa-a i64) (sa-b i64)) -> xai-int-int-map
   (let* ((xm (fxor (get-or ca 900 0) (get-or cb 900 0)))
-         (c1 (cond ((fx= xm 0) (if (has c 900) (del c 900) c)) ((fx= (get-or c 900 0) xm) c) (t (put c 900 xm))))
+         (c1a (cond ((fx= xm 0) (if (has c 900) (del c 900) c)) ((fx= (get-or c 900 0) xm) c) (t (put c 900 xm))))
+         (t901 (fxor (get-or ca 901 0) (get-or cb 901 0)))
+         (c1b (cond ((fx= t901 0) (if (has c1a 901) (del c1a 901) c1a)) ((fx= (get-or c1a 901 0) t901) c1a) (t (put c1a 901 t901))))
+         (t902 (fxor (get-or ca 902 0) (get-or cb 902 0)))
+         (c1c (cond ((fx= t902 0) (if (has c1b 902) (del c1b 902) c1b)) ((fx= (get-or c1b 902 0) t902) c1b) (t (put c1b 902 t902))))
+         (t903 (fxor (get-or ca 903 0) (get-or cb 903 0)))
+         (c1 (cond ((fx= t903 0) (if (has c1c 903) (del c1c 903) c1c)) ((fx= (get-or c1c 903 0) t903) c1c) (t (put c1c 903 t903))))
          (saa (fxor (fxand sa-a 1073741823) (fxshr sa-a 30)))
          (sab (fxor (fxand sa-b 1073741823) (fxshr sa-b 30)))
          (m (fxor saa sab)))

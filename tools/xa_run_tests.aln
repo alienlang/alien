@@ -2075,6 +2075,8 @@
       (vec repo need-cd "o1mvleaf" (xrt-aln-script repo "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "ra-coalesce-loop-spills" ""
       (vec repo need-cd "racoal" (xrt-aln-script repo "tests/multi_target/ra_coalesce_loop_spills_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "soundness-r2h-ra-media-lbl" ""
+      (vec repo need-cd "sndr2h" (xrt-aln-script repo "tests/multi_target/soundness_r2h_ra_media_lbl_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "wasm32-f64x2-untagged-iv" ""
       (vec repo need-cd "wuiv" (xrt-aln-script repo "tests/compiler/wasm32_f64x2_untagged_iv_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "stage2-compile-speed-parity" ""
