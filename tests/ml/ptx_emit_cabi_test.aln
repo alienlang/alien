@@ -503,6 +503,209 @@
                  (fx= bad-rhs -2)
                  (fx= bad-st -2)))))
 
+;; Verifies O2 .reg type/vector limits, malformed .reg, ptxas overlap/lookup, and immediates.
+(def- test-o2-reg-and-imm-guards () -> bool !io
+  (let* ((h70 ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n")
+         (h83 ".version 8.3\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n")
+         (ok-sc-all (cat h83 "    .reg .pred %p0;\n    .reg .b128 %q0;\n"
+                         "    .reg .b8 %a0; .reg .u8 %a1; .reg .s8 %a2;\n"
+                         "    .reg .b16 %b0; .reg .u16 %b1; .reg .s16 %b2; .reg .f16 %b3;\n"
+                         "    .reg .b32 %c0; .reg .u32 %c1; .reg .s32 %c2;\n"
+                         "    .reg .f32 %c3; .reg .f16x2 %c4;\n"
+                         "    .reg .b64 %d0; .reg .u64 %d1; .reg .s64 %d2; .reg .f64 %d3;\n"
+                         "    ret;\n}\n"))
+         (ok-v4-all (cat h70 "    .reg .v4 .b8 %a0; .reg .v4 .u8 %a1; .reg .v4 .s8 %a2;\n"
+                         "    .reg .v4 .b16 %b0; .reg .v4 .u16 %b1;\n"
+                         "    .reg .v4 .s16 %b2; .reg .v4 .f16 %b3;\n"
+                         "    .reg .v4 .b32 %c0; .reg .v4 .u32 %c1; .reg .v4 .s32 %c2;\n"
+                         "    .reg .v4 .f32 %c3; .reg .v4 .f16x2 %c4;\n    ret;\n}\n"))
+         (ok-v2-64 (cat h70 "    .reg .v2 .b64 %d0; .reg .v2 .u64 %d1;\n"
+                        "    .reg .v2 .s64 %d2; .reg .v2 .f64 %d3;\n    ret;\n}\n"))
+         (bad-v2-p (cat h70 "    .reg .v2 .pred %p0;\n    ret;\n}\n"))
+         (bad-v4-p (cat h70 "    .reg .v4 .pred %p0;\n    ret;\n}\n"))
+         (bad-v4-b64 (cat h70 "    .reg .v4 .b64 %d0;\n    ret;\n}\n"))
+         (bad-v4-u64 (cat h70 "    .reg .v4 .u64 %d0;\n    ret;\n}\n"))
+         (bad-v4-s64 (cat h70 "    .reg .v4 .s64 %d0;\n    ret;\n}\n"))
+         (bad-v4-f64 (cat h70 "    .reg .v4 .f64 %d0;\n    ret;\n}\n"))
+         (bad-v2-128 (cat h83 "    .reg .v2 .b128 %q0;\n    ret;\n}\n"))
+         (bad-v4-128 (cat h83 "    .reg .v4 .b128 %q0;\n    ret;\n}\n"))
+         (bad-bf16 (cat h70 "    .reg .bf16 %h0;\n    ret;\n}\n"))
+         (bad-bf16x2 (cat h70 "    .reg .bf16x2 %r0;\n    ret;\n}\n"))
+         (bad-v2-bf (cat h70 "    .reg .v2 .bf16 %h0;\n    ret;\n}\n"))
+         (bad-v4-bf2 (cat h70 "    .reg .v4 .bf16x2 %r0;\n    ret;\n}\n"))
+         (bad-v8 (cat h70 "    .reg .v8 .b32 %r0;\n    ret;\n}\n"))
+         (bad-reg-ns (cat h70 "    .reg .b32 %r0\n    ret;\n}\n"))
+         (bad-reg-ty (cat h70 "    .reg .bogus %r0;\n    ret;\n}\n"))
+         (bad-reg-nd (cat h70 "    .reg xb32 %r0;\n    ret;\n}\n"))
+         (bad-reg-bare (cat h70 "    .reg\n    ret;\n}\n"))
+         (ok-reg-tab (cat h70 "    .reg\t.b32 %r0;\n    bar.warp.sync %r0;\n    ret;\n}\n"))
+         (bad-vec-w (cat h70 "    .reg .v2 .u32 %vu;\n    bar.warp.sync %vu;\n    ret;\n}\n"))
+         (bad-vec-dp (cat h70 "    .reg .v4 .b32 %vb;\n    .reg .u32 %r<4>;\n"
+                          "    dp4a.s32.s32 %vb, %r1, %r2, %r3;\n    ret;\n}\n"))
+         (ok-ovl-ptx (cat h70 "    .reg .b32 %r<20>;\n    .reg .f32 %r1<4>;\n"
+                          "    .reg .b32 %m1<10>;\n    .reg .f32 %m10;\n"
+                          "    dp4a.u32.u32 %r00, %r01, %r02, %r03;\n"
+                          "    bar.warp.sync %r01;\n    ret;\n}\n"))
+         (bad-lz-dup (cat h70 "    .reg .b32 %r<4>;\n    .reg .f32 %r00;\n    ret;\n}\n"))
+         (bad-db-dp (cat h70 "    .reg .b32 %r1<4>;\n"
+                         "    dp4a.s32.s32 %r10, %r11, %r12, %r13;\n    ret;\n}\n"))
+         (bad-db-w (cat h70 "    .reg .u32 %m1<2>;\n    bar.warp.sync %m11;\n    ret;\n}\n"))
+         (ok-imms (cat h70 "    .reg .u32 %r<4>;\n    mov.u32 %r0, -1U;\n"
+                       "    bar.warp.sync -1U;\n    bar.warp.sync -0U;\n"
+                       "    bar.warp.sync 4294967296;\n    bar.warp.sync 0x100000000;\n"
+                       "    bar.warp.sync -2147483649;\n"
+                       "    dp4a.s32.s32 %r0, 4294967296, %r2, %r3;\n    ret;\n}\n"))
+         (bad-imm-x (cat h70 "    bar.warp.sync 0x;\n    ret;\n}\n"))
+         (bad-imm-b (cat h70 "    bar.warp.sync 0b;\n    ret;\n}\n"))
+         (bad-imm-b2 (cat h70 "    bar.warp.sync 0b12;\n    ret;\n}\n")))
+    (check! "O2 accepts all 18 scalar .reg types, 12 .v4 <=32b, and 4 .v2 64b forms"
+            (and (eq (car (o2/verify-lowered-ptx-isa ok-sc-all)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-v4-all)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-v2-64)) 'ok)))
+    (check! "O2 rejects .v2/.v4 .pred, >128b vectors, .bf16/.bf16x2, and .v8 .reg decls"
+            (and (eq (car (o2/verify-lowered-ptx-isa bad-v2-p)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-p)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-b64)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-u64)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-s64)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-f64)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v2-128)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-128)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-bf16)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-bf16x2)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v2-bf)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-bf2)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-v8)) 'err)))
+    (check! "O2 fails closed on malformed .reg, accepts tab .reg, blocks vector ops"
+            (and (eq (car (o2/verify-lowered-ptx-isa bad-reg-ns)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-ty)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-nd)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-bare)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-reg-tab)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-vec-w)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-vec-dp)) 'err)))
+    (check! "O2+ptx_parse match ptxas on digit banks, leading zeros, and int immediates"
+            (and (eq (car (o2/verify-lowered-ptx-isa ok-ovl-ptx)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-lz-dup)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-db-dp)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-db-w)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-imms)) 'ok)
+                 (eq (car (pp/ptx-parse ok-imms)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-x)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-b)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-b2)) 'err)))))
+
+;; Helper emitting a single-kernel sm_80 module with common typed parameters.
+(def- emit-guard-k ((nm str) (body (list any))) -> (pair sym any)
+  (let ((ps (list (cg/cparam-ptr "out") (cg/cparam-scalar "u" 'u32)
+                  (cg/cparam-scalar "a" 'f32) (cg/cparam-scalar "d" 'f64)
+                  (cg/cparam-scalar "h" 'u16) (cg/cparam-scalar "p" 'bool))))
+    (cg/emit-cabi-module 'sm_80 (list (cg/make-cabikernel nm ps 32 nil nil body)))))
+
+;; Verifies CABI register-class sharing and cross-width/class rejection across all 9 sites.
+(def- test-cabi-reg-class-and-val-guards () -> bool !io
+  (let* ((ok-share
+           (emit-guard-k "ok_share"
+             (list
+               (cg/c-reg-array "ra16" 'u16 2) (cg/c-reg-array "rab32" 'b32 2)
+               (cg/c-reg-array "ra32" 'u32 2) (cg/c-reg-array "rab16" 'b16 2)
+               (cg/c-let "b32v" 'b32 (cg/c-lit 'b32 1))
+               (cg/c-let "b64v" 'b64 (cg/c-lit 'b64 1))
+               (cg/c-let "b16v" 'b16 (cg/c-lit 'b16 1))
+               (cg/c-let "s32v" 's32 (cg/c-var 'u32 "u"))
+               (cg/c-let "u8v" 'u8 (cg/c-var 'u8 "u"))
+               (cg/c-let "s8v" 's8 (cg/c-var 's8 "s32v"))
+               (cg/c-let "s16v" 's16 (cg/c-var 's16 "h"))
+               (cg/c-let "f16v" 'f16 (cg/c-var 'f16 "b16v"))
+               (cg/c-let "bf16v" 'bf16 (cg/c-var 'bf16 "b16v"))
+               (cg/c-let "fh2" 'f16x2 (cg/c-var 'f16x2 "b32v"))
+               (cg/c-let "bh2" 'bf16x2 (cg/c-var 'bf16x2 "b32v"))
+               (cg/c-let "c1" 'f32 (cg/c-cast 'f32 's16 (cg/c-var 'u16 "h")))
+               (cg/c-let "c2" 'f32 (cg/c-cast 'f32 'u32 (cg/c-var 'u8 "u8v")))
+               (cg/c-let "c3" 'f16x2 (cg/c-cast 'f16x2 'f16x2 (cg/c-var 'b32 "b32v")))
+               (cg/c-ra-set "ra16" 's16 0 (cg/c-var 's16 "h"))
+               (cg/c-ra-set "rab32" 'f16x2 0 (cg/c-var 'f16x2 "b32v"))
+               (cg/c-ra-set "ra32" 'u8 0 (cg/c-var 'u8 "u"))
+               (cg/c-ra-set "rab16" 'bf16 0 (cg/c-var 'bf16 "b16v"))
+               (cg/c-let "g1" 's16 (cg/c-ra-get 's16 "ra16" 0))
+               (cg/c-let "g2" 'f16x2 (cg/c-ra-get 'f16x2 "rab32" 0))
+               (cg/c-let "g3" 'u8 (cg/c-ra-get 'u8 "ra32" 0))
+               (cg/c-let "g4" 'f16 (cg/c-ra-get 'f16 "rab16" 0))
+               (cg/c-set "h" 's16 (cg/c-var 's16 "g1"))
+               (cg/c-set "b32v" 'bf16x2 (cg/c-var 'bf16x2 "g2"))
+               (cg/c-set "u" 'u8 (cg/c-var 'u8 "g3"))
+               (cg/c-set "b16v" 'f16 (cg/c-var 'f16 "g4"))
+               (cg/c-let "bf" 'b32 (cg/c-var 'f32 "a"))
+               (cg/c-let "fb" 'f32 (cg/c-var 'b32 "b32v"))
+               (cg/c-let "bd" 'b64 (cg/c-var 'f64 "d"))
+               (cg/c-let "db" 'f64 (cg/c-var 'b64 "b64v"))
+               (cg/c-let "ff" 'f32 (cg/c-var 'f32 "a"))
+               (cg/c-let "dd" 'f64 (cg/c-var 'f64 "d"))
+               (cg/c-st 'global 'bf16 (cg/c-var 'u64 "out") (cg/c-var 'u16 "h")))))
+         (bad-unb (emit-guard-k "b_unb" (list (cg/c-let "x" 'u64 (cg/c-var 'u64 "missing")))))
+         (bad-cv (emit-guard-k "b_cv"
+                   (list (cg/c-let "y" 'f32 (cg/c-cast 'f32 'u32 (cg/c-var 'u32 "out"))))))
+         (bad-cl (emit-guard-k "b_cl"
+                   (list (cg/c-let "y" 'f32 (cg/c-cast 'f32 'u32 (cg/c-lit 'u64 5))))))
+         (bad-vm (emit-guard-k "b_vm"
+                   (list (cg/c-let "z" 'u64 (cg/c-var 'u32 "out")))))
+         (bad-rg (emit-guard-k "b_rg"
+                   (list (cg/c-reg-array "ra" 'u64 2)
+                         (cg/c-let "z" 'u64 (cg/c-ra-get 'u32 "ra" 0)))))
+         (bad-sm (emit-guard-k "b_sm" (list (cg/c-set "out" 'u32 (cg/c-var 'u32 "u")))))
+         (bad-rs (emit-guard-k "b_rs"
+                   (list (cg/c-reg-array "ra" 'u64 2)
+                         (cg/c-ra-set "ra" 'u32 0 (cg/c-var 'u32 "u")))))
+         (bad-lv-p (emit-guard-k "b_lvp" (list (cg/c-let "x" 'u32 (cg/c-var 'bool "p")))))
+         (bad-lv-p16 (emit-guard-k "b_lvp16" (list (cg/c-let "x" 'u16 (cg/c-var 'bool "p")))))
+         (bad-lv-p64 (emit-guard-k "b_lvp64" (list (cg/c-let "x" 'u64 (cg/c-var 'bool "p")))))
+         (bad-lv-h64 (emit-guard-k "b_lvh64" (list (cg/c-let "x" 'u64 (cg/c-var 'u16 "h")))))
+         (bad-lv-rhu (emit-guard-k "b_lvh" (list (cg/c-let "x" 'u32 (cg/c-var 'u16 "h")))))
+         (bad-lv-rhb (emit-guard-k "b_lvb16"
+                       (list (cg/c-let "b" 'b16 (cg/c-lit 'b16 1))
+                             (cg/c-let "x" 'u32 (cg/c-var 'b16 "b")))))
+         (bad-lv-rd (emit-guard-k "b_lvrd"
+                      (list (cg/c-let "s" 'i64 (cg/c-lit 'i64 1))
+                            (cg/c-let "x" 'u32 (cg/c-var 'i64 "s")))))
+         (bad-lv-rdu (emit-guard-k "b_lvrdu" (list (cg/c-let "x" 'u32 (cg/c-var 'u64 "out")))))
+         (bad-lv-rdb (emit-guard-k "b_lvrdb"
+                       (list (cg/c-let "b" 'b64 (cg/c-lit 'b64 1))
+                             (cg/c-let "x" 'u32 (cg/c-var 'b64 "b")))))
+         (bad-lv-fd (emit-guard-k "b_lvfd" (list (cg/c-let "x" 'u32 (cg/c-var 'f64 "d")))))
+         (bad-lv-fu (emit-guard-k "b_lvfu" (list (cg/c-let "x" 'f32 (cg/c-var 'u32 "u")))))
+         (bad-lv-uf (emit-guard-k "b_lvuf" (list (cg/c-let "x" 'u32 (cg/c-var 'f32 "a")))))
+         (bad-lv-du (emit-guard-k "b_lvdu" (list (cg/c-let "x" 'f64 (cg/c-var 'u64 "out")))))
+         (bad-lv-ud (emit-guard-k "b_lvud" (list (cg/c-let "x" 'u64 (cg/c-var 'f64 "d")))))
+         (bad-lv-fh (emit-guard-k "b_lvfh" (list (cg/c-let "x" 'f16x2 (cg/c-var 'f32 "a")))))
+         (bad-sv (emit-guard-k "b_sv" (list (cg/c-set "u" 'u32 (cg/c-var 'u64 "out")))))
+         (bad-rsv (emit-guard-k "b_rsv"
+                    (list (cg/c-reg-array "ra" 'u32 2)
+                          (cg/c-ra-set "ra" 'u32 0 (cg/c-var 'u64 "out")))))
+         (bad-stv (emit-guard-k "b_stv"
+                    (list (cg/c-st 'global 'u32 (cg/c-var 'u64 "out") (cg/c-var 'u64 "out")))))
+         (bad-stb (emit-guard-k "b_stb"
+                    (list (cg/c-st 'global 'bool
+                                   (cg/c-var 'u64 "out") (cg/c-var 'bool "p"))))))
+    (check! "CABI accepts same-class sharing and legal mov/st pairs across all sites"
+            (and (eq (car ok-share) 'ok)
+                 (equal (cg/verify-cabi-ptx (cdr ok-share)) '(ok . 1))))
+    (check! "CABI preserves unbound-var error and rejects decl-parity mismatches"
+            (and (eq (car bad-unb) 'err) (s/contains (str (cdr bad-unb)) "unbound variable")
+                 (eq (car bad-cv) 'err) (eq (car bad-cl) 'err)
+                 (eq (car bad-vm) 'err) (eq (car bad-rg) 'err)
+                 (eq (car bad-sm) 'err) (eq (car bad-rs) 'err)))
+    (check! "CABI rejects cross-width and incompatible float/int value operands"
+            (and (eq (car bad-lv-p) 'err) (eq (car bad-lv-p16) 'err)
+                 (eq (car bad-lv-p64) 'err) (eq (car bad-lv-h64) 'err)
+                 (eq (car bad-lv-rhu) 'err) (eq (car bad-lv-rhb) 'err)
+                 (eq (car bad-lv-rd) 'err) (eq (car bad-lv-rdu) 'err)
+                 (eq (car bad-lv-rdb) 'err) (eq (car bad-lv-fd) 'err)
+                 (eq (car bad-lv-fu) 'err) (eq (car bad-lv-uf) 'err)
+                 (eq (car bad-lv-du) 'err) (eq (car bad-lv-ud) 'err)
+                 (eq (car bad-lv-fh) 'err) (eq (car bad-sv) 'err)
+                 (eq (car bad-rsv) 'err) (eq (car bad-stv) 'err)
+                 (eq (car bad-stb) 'err)))))
+
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
 (def xa-cli-main () -> i64 !io
   (test-shadowing)
@@ -512,6 +715,8 @@
   (test-w3b-ops)
   (test-w3b-neg-and-ieee)
   (test-w3b-r3-guards)
+  (test-o2-reg-and-imm-guards)
+  (test-cabi-reg-class-and-val-guards)
   (test-logf-ieee-regression)
   (test-gelu-overflow-safety)
   (test-negative-validation)
