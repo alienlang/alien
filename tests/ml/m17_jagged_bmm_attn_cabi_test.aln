@@ -1,0 +1,132 @@
+;;; tests/ml/m17_jagged_bmm_attn_cabi_test.aln
+;;; Alien C-ABI host guard & PTX ABI verification suite for ext/ml/rt_cuda_jagged_bmm_attn.h.
+;;; Replaces ext/ml/test_rt_cuda_jagged_bmm_attn.c with 1:1 parity across dim-index, PTX entries,
+;;; init/launch state guards, K=0 empty-reduction, INT64_MAX overflow, and uint32 grid-clamping checks.
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (thin static-inline forwarder jba_abi.o)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-jba-dim-idx "jba_dim_idx" ((d i64)) -> i32)
+(extern-c c-jba-sm80-ptx "jba_sm80_ptx" () -> c-ptr)
+(extern-c c-jba-sm89-ptx "jba_sm89_ptx" () -> c-ptr)
+(extern-c c-jba-init "jba_init" ((st-mode i32) (js-mode i32)) -> i32)
+(extern-c c-jba-reset-mock "jba_reset_mock" ((full-mock i32)) -> void)
+(extern-c c-jba-launches "jba_launches" () -> u32)
+(extern-c c-jba-last-gx "jba_last_gx" () -> u32)
+(extern-c c-jba-last-gy "jba_last_gy" () -> u32)
+(extern-c c-jba-guard-attn-fwd "jba_guard_attn_fwd" ((st-mode i32) (js-mode i32)) -> i32)
+(extern-c c-jba-guard-attn-bwd "jba_guard_attn_bwd" ((st-mode i32) (js-mode i32)) -> i32)
+(extern-c c-jba-guard-dense-bmm "jba_guard_dense_bmm" ((st-mode i32) (js-mode i32)) -> i32)
+(extern-c c-jba-guard-jagged-bmm "jba_guard_jagged_bmm" ((st-mode i32) (js-mode i32)) -> i32)
+(extern-c c-jba-dense-bmm "jba_dense_bmm"
+          ((b i64) (tl i64) (ml-hi u32) (ml-lo u32) (k-hi u32) (k-lo u32) (n-hi u32) (n-lo u32)) -> i32)
+(extern-c c-jba-jagged-bmm "jba_jagged_bmm"
+          ((b i64) (tl-hi u32) (tl-lo u32) (k-hi u32) (k-lo u32) (n-hi u32) (n-lo u32)) -> i32)
+(extern-c c-jba-fp8-quant "jba_fp8_quant" ((n-hi u32) (n-lo u32)) -> i32)
+(extern-c c-jba-fp8-dequant "jba_fp8_dequant" ((n-hi u32) (n-lo u32)) -> i32)
+(extern-c c-jba-attn-fwd "jba_attn_fwd"
+          ((b i64) (tq i64) (tk-hi u32) (tk-lo u32) (mq-hi u32) (mq-lo u32)) -> i32)
+(extern-c c-jba-attn-bwd "jba_attn_bwd"
+          ((b i64) (tq i64) (tk i64) (mq-hi u32) (mq-lo u32) (mk-hi u32) (mk-lo u32)) -> i32)
+(extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
+
+;; ---------------------------------------------------------------------------
+;; Constants & assertions
+;; ---------------------------------------------------------------------------
+
+;; Returns CUDA_SUCCESS constant (0).
+(def- cu-ok () -> i64 0)
+
+;; Returns RT_JAG_CUDA_EINVAL constant (1).
+(def- jag-einval () -> i64 1)
+
+;; Fails immediately with diagnostic message when cond is false.
+(def- check! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL m17_jagged_bmm_attn: " msg))))
+
+;; Checks that C string haystack contains needle substring.
+(def- ptx-has! ((hay int) (needle str)) -> bool (!io !ffi)
+  (check! (cat "missing PTX symbol: " needle) (not (= (c-strstr hay needle) 0))))
+
+;; Verifies all 4 launch functions fail closed with RT_JAG_CUDA_EINVAL for invalid (st-mode, js-mode).
+(def- check-launch-guards! ((label str) (st-mode i64) (js-mode i64)) -> bool (!io !ffi)
+  (check! (cat label " attn_fwd") (fx= (c-jba-guard-attn-fwd st-mode js-mode) (jag-einval)))
+  (check! (cat label " attn_bwd") (fx= (c-jba-guard-attn-bwd st-mode js-mode) (jag-einval)))
+  (check! (cat label " dense_bmm") (fx= (c-jba-guard-dense-bmm st-mode js-mode) (jag-einval)))
+  (check! (cat label " jagged_bmm") (fx= (c-jba-guard-jagged-bmm st-mode js-mode) (jag-einval))))
+
+;; K == 0 empty reduction must still launch to zero out_jag; K < 0 rejects; N == 0 skips launch.
+(def- check-dense-bmm-empty-k! () -> bool (!io !ffi)
+  (c-jba-reset-mock 0)
+  (check! "dense_bmm K=0 launches"
+          (fx= (c-jba-dense-bmm 2 70 0 65 0 0 0 96) (cu-ok)))
+  (check! "dense_bmm K=0 grid (4,2)"
+          (and (= (c-jba-launches) 1) (= (c-jba-last-gx) 4) (= (c-jba-last-gy) 2)))
+  (check! "dense_bmm K=-1 rejected"
+          (fx= (c-jba-dense-bmm 2 70 0 65 4294967295 4294967295 0 96) (jag-einval)))
+  (check! "dense_bmm N=0 succeeds without launch"
+          (and (fx= (c-jba-dense-bmm 2 70 0 65 0 8 0 0) (cu-ok)) (= (c-jba-launches) 1))))
+
+;; Hostile INT64_MAX overflow, uint32 grid truncation, negative counts, and pre-launch validation guards.
+(def- check-overflow-and-grid-guards! () -> bool (!io !ffi)
+  ;; INT64_MAX = (0x7fffffff, 0xffffffff), 2048 * 2^32 = (2048, 0), -1 = (0xffffffff, 0xffffffff)
+  (c-jba-reset-mock 1)
+  (check! "quant INT64_MAX" (fx= (c-jba-fp8-quant 2147483647 4294967295) (cu-ok)))
+  (check! "quant INT64_MAX clamp 16384" (and (= (c-jba-launches) 1) (= (c-jba-last-gx) 16384)))
+  (check! "quant 2048<<32" (fx= (c-jba-fp8-quant 2048 0) (cu-ok)))
+  (check! "quant 2048<<32 clamp 16384" (and (= (c-jba-launches) 2) (= (c-jba-last-gx) 16384)))
+  (check! "dequant INT64_MAX" (fx= (c-jba-fp8-dequant 2147483647 4294967295) (cu-ok)))
+  (check! "dequant INT64_MAX clamp 16384" (and (= (c-jba-launches) 3) (= (c-jba-last-gx) 16384)))
+  (check! "dequant 2048<<32" (fx= (c-jba-fp8-dequant 2048 0) (cu-ok)))
+  (check! "dequant 2048<<32 clamp 16384" (and (= (c-jba-launches) 4) (= (c-jba-last-gx) 16384)))
+
+  (c-jba-reset-mock 1)
+  (check! "dense_bmm N=INT64_MAX" (fx= (c-jba-dense-bmm 1 64 0 64 0 64 2147483647 4294967295) (jag-einval)))
+  (check! "dense_bmm max_L=INT64_MAX" (fx= (c-jba-dense-bmm 1 64 2147483647 4294967295 0 64 0 64) (jag-einval)))
+  (check! "dense_bmm 0 launches" (= (c-jba-launches) 0))
+
+  (check! "jagged_bmm N=INT64_MAX" (fx= (c-jba-jagged-bmm 1 0 64 0 64 2147483647 4294967295) (jag-einval)))
+  (check! "jagged_bmm K=INT64_MAX" (fx= (c-jba-jagged-bmm 1 0 64 2147483647 4294967295 0 64) (jag-einval)))
+  (check! "jagged_bmm total_L=-1" (fx= (c-jba-jagged-bmm 1 4294967295 4294967295 0 64 0 64) (jag-einval)))
+  (check! "jagged_bmm 0 launches" (= (c-jba-launches) 0))
+
+  (check! "attn_fwd max_q=INT64_MAX" (fx= (c-jba-attn-fwd 1 64 0 64 2147483647 4294967295) (jag-einval)))
+  (check! "attn_fwd total_k=-1" (fx= (c-jba-attn-fwd 1 64 4294967295 4294967295 0 64) (jag-einval)))
+  (check! "attn_fwd 0 launches" (= (c-jba-launches) 0))
+
+  (check! "attn_bwd max_q=INT64_MAX" (fx= (c-jba-attn-bwd 1 64 64 2147483647 4294967295 0 64) (jag-einval)))
+  (check! "attn_bwd max_k=INT64_MAX" (fx= (c-jba-attn-bwd 1 64 64 0 64 2147483647 4294967295) (jag-einval)))
+  ;; 65536 * 64 = 4194304 = (0, 4194304)
+  (check! "attn_bwd oversized kvt" (fx= (c-jba-attn-bwd 1 64 64 0 64 0 4194304) (jag-einval)))
+  (check! "attn_bwd 0 launches" (= (c-jba-launches) 0)))
+
+;; Entrypoint: runs all jagged BMM & attention host ABI checks.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (check! "dim_idx 32" (fx= (c-jba-dim-idx 32) 0))
+  (check! "dim_idx 64" (fx= (c-jba-dim-idx 64) 1))
+  (check! "dim_idx 128" (fx= (c-jba-dim-idx 128) 2))
+  (check! "dim_idx 96" (fx= (c-jba-dim-idx 96) -1))
+  (check! "dim_idx 0" (fx= (c-jba-dim-idx 0) -1))
+
+  (let ((p80 (c-jba-sm80-ptx))
+        (p89 (c-jba-sm89-ptx)))
+    (ptx-has! p80 ".entry alien_jag_attn_fwd_bf16_bf16_d128_sm_80(")
+    (ptx-has! p80 ".entry alien_jag_attn_bwd_dq_bf16_bf16_bf16_d128_sm_80(")
+    (ptx-has! p80 ".entry alien_jag_attn_bwd_dkv_bf16_bf16_bf16_d128_sm_80(")
+    (ptx-has! p80 ".entry alien_jag_dense_bmm_bf16_bf16_ty0_b0_none_sm_80(")
+    (ptx-has! p89 ".entry alien_fp8_quant_e4m3_bf16_sm_89("))
+
+  ;; init modes: st-mode 0=NULL, 1=unloaded, 2=loaded; js-mode 0=NULL, 1=uninit, 2=init
+  (check! "init NULL st" (fx= (c-jba-init 0 1) 0))
+  (check! "init unloaded st" (fx= (c-jba-init 1 1) 0))
+  (check! "init NULL js" (fx= (c-jba-init 2 0) 0))
+
+  (check-launch-guards! "NULL st" 0 2)
+  (check-launch-guards! "NULL js" 2 0)
+  (check-launch-guards! "uninit js" 2 1)
+
+  (check-dense-bmm-empty-k!)
+  (check-overflow-and-grid-guards!)
+  (print "PASS: jagged BMM and attention host checks")
+  0)
