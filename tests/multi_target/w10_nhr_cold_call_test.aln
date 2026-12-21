@@ -90,6 +90,51 @@
                      (and (fx> (len b4) 0) (not (s/contains b4 "%r12,-0x")))))))
          (and a b p))))))
 
+;; Extract the AIR-L (second occurrence) body text of `(func <name> ...)` from a MIR dump `txt`.
+(def- w10t-airl-fn-body ((txt str) (name str)) -> str
+  (let* ((pat (cat "(func " (cat name " ")))
+         (p1 (string-find txt pat 0))
+         (p2 (if (fx< p1 0) -1 (string-find txt pat (fx+ p1 10)))))
+    (if (fx< p2 0)
+      ""
+      (let ((e (string-find txt "\n  (func " (fx+ p2 10))))
+        (if (fx< e 0) (sub txt p2 (len txt)) (sub txt p2 e))))))
+
+;; Wave 62 regression pin for `xa-air-w154-cca-scan`: a 7-block loop whose header branches to an out-of-loop
+;; 1-pred call-free exit (`loop-exit-neg`) must NOT mark the in-loop body `(attrs cold)`, while a genuine
+;; in-loop call-free/slow-call diamond (`loop-diam-pos`, both arms in `lset`) MUST mark the slow arm `(attrs cold)`.
+(def- w10t-w154-lset-check ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (cat tmp "/w62_lset.aln"))
+         (mir (cat tmp "/w62_lset.mir"))
+         (e1 (cat tmp "/w62_lset_o1"))
+         (e2 (cat tmp "/w62_lset_o2"))
+         (_w (write-file src
+               (cat "(def w62-slow ((x i64)) -> i64\n"
+                    "  (if (fx<= x 0) 1 (fx+ (w62-slow (fx- x 1)) (fxand x 7))))\n"
+                    "(def- loop-exit-neg ((n i64) (i i64) (acc i64)) -> i64\n"
+                    "  (if (fx>= i n) acc\n"
+                    "    (let ((v (w62-slow (fxand i 3))))\n"
+                    "      (cond ((fx< v 0) -1) ((fx= v 999) -2)\n"
+                    "            (t (loop-exit-neg n (fx+ i 1) (fx+ acc v)))))))\n"
+                    "(def- loop-diam-pos ((n i64) (i i64) (acc i64)) -> i64\n"
+                    "  (if (fx>= i n) acc\n"
+                    "    (let ((v (if (fx= (fxand i 7) 0) (w62-slow 3) (fx+ i 1))))\n"
+                    "      (loop-diam-pos n (fx+ i 1) (fx+ acc v)))))\n"
+                    "(def main () -> (list i64) (list (loop-exit-neg 16 0 0) (loop-diam-pos 16 0 0)))\n")))
+         (dm (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" src "--arg" mir) ""))
+         (txt (if (and (= (at dm 0) 0) (sh/file-p mir)) (read-file mir) ""))
+         (b-neg (w10t-airl-fn-body txt "loop-exit-neg"))
+         (b-pos (w10t-airl-fn-body txt "loop-diam-pos"))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" src "--bin" e1) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--file" src "--bin" e2) ""))
+         (r1 (if (= (at c1 0) 0) (sh/exec-cmd (list e1 "--call" "main") "") c1))
+         (r2 (if (= (at c2 0) 0) (sh/exec-cmd (list e2 "--call" "main") "") c2)))
+    (w10t-check "Wave 62 w154-cca-scan lset guard: out-of-loop exit neg + in-loop diamond pos + -O1==-O2 parity"
+      (and (= (at dm 0) 0) (fx> (len b-neg) 0) (not (s/contains b-neg "(attrs cold)"))
+           (fx> (len b-pos) 0) (s/contains b-pos "(attrs cold)")
+           (= (at c1 0) 0) (= (at c2 0) 0) (= (at r1 0) 0) (= (at r2 0) 0)
+           (equal (at r1 1) (at r2 1)) (s/contains (at r1 1) "(56 140)")))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (if (not (sh/exec-p "./build/alien"))
     (progn (print "[FAIL] w10 nhr cold-call test requires build/alien") 1)
@@ -115,6 +160,7 @@
            (iv (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" (w10t-src)) "")))
                  (w10t-check "w10 nhr + cold call (reg): alien-ir-verify --file" (= (at r 0) 0))))
            (ivd (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" dyn) "")))
-                  (w10t-check "w10 nhr + cold call (dyn): alien-ir-verify --file" (= (at r 0) 0)))))
+                  (w10t-check "w10 nhr + cold call (dyn): alien-ir-verify --file" (= (at r 0) 0))))
+           (w62 (w10t-w154-lset-check tmp)))
       (sh/rm-rf tmp)
-      (if (and o1 c2 d1 d2 par iv ivd) 0 1))))
+      (if (and o1 c2 d1 d2 par iv ivd w62) 0 1))))
