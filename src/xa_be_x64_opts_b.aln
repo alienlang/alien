@@ -302,7 +302,7 @@
                    (map)))
            (li (xa-be-x64-peep-label-info-r2 ir-list ref0 (map) (map) ref0 (map) nil))
            (ref-m (cons (nth 0 li) (nth 1 li)))
-           (cfg-m (vec (nth 2 li) (nth 3 li) ref0 sv-m has-jtbl-p (if nostk-p 0 (nth 4 li))))
+           (cfg-m (vec (nth 2 li) (nth 3 li) ref0 sv-m has-jtbl-p (if nostk-p 0 (nth 4 li)) (if (or (xa-be-x64-fr-frameless-p fr) (not (eq (vec-ref fr 0) 'x64-frame))) nil (xa-be-x64-fr-tmp0 fr))))
            (safe-slot-min
              (cond
                (has-fp-get-p 0)
