@@ -679,7 +679,7 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 ## Where to Go Next
 
 - **[Language Guide](language-guide.md)**: Full syntax, type system, ADTs, traits, macros, affine `!T`, arenas, 3-layer error handling, and [Coding Best Practices](language-guide.md#coding-best-practices).
-- **[API & Builtins Reference](api-reference.md)**: Complete reference for builtins, collections, SIMD vectors, syscalls, `lib/macros.aln`, `lib/result.aln`, and `lib/`.
+- **[API & Builtins Reference](api-reference.md)**: Complete reference for builtins, collections, SIMD vectors, syscalls, `lib/macros.aln`, `lib/result.aln`, and [`lib/`](../lib/).
 - **[CLI & Tooling](cli-and-tooling.md)**: Every `alien` flag, warm compile daemon, incremental `.xao` builds, `--render`, LSP, flamegraph profiler, and property tester.
 - **[Concurrency Guide](concurrency-guide.md)** & **[ACR Runtime Reference](ACR.md)**: Fork-join parallelism, stock OS-thread actors, and `--acr` M:N green actors.
 - **[Multi-Target & C-ABI Guide](MULTI-TARGET.md)**: All 10 targets, C-ABI FFI, Apple XCFramework and Android AAR embedding.
