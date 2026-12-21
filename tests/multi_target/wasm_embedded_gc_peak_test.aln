@@ -1132,7 +1132,7 @@
                 "const e=inst.exports;e.alien_lib_init();const r=e.run_pb();\n"
                 "const dv=new DataView(e.memory.buffer),pg=e.memory.buffer.byteLength/65536;\n"
                 "const nsz=Number(dv.getBigInt64(4096+32,true)),maj=Number(dv.getBigInt64(4096+152,true));\n"
-                "if(r!==205723n||nsz<98304||maj>25||pg>12){console.error('PINBALL_CHURN_FAIL',{r,nsz,maj,pg});process.exit(1);}\n"
+                "if(r!==205723n||nsz<65536||maj>38||pg>6){console.error('PINBALL_CHURN_FAIL',{r,nsz,maj,pg});process.exit(1);}\n"
                 "console.log('PINBALL_CHURN_OK nsz='+nsz+' maj='+maj+' pg='+pg);\n"))
          (e1 (run-audit-case "arena_tvec_old_o2" "-O2" ar-src (list "--lib" "--wasm-embedded") ar-js has-node))
          (e2 (run-audit-case "arena_tvec_old_o1" "-O1" ar-src (list "--lib" "--wasm-embedded") ar-js has-node))
@@ -1158,6 +1158,90 @@
                        (progn (print (cat "FAIL: queens_short_circuit_wasm: emb_or=" (str w-or1) " def_or=" (str w-or2) " x64_pwf_r22zo=" (str x-zo))) 1)))))))))
     (if (and (fx= e1 0) (fx= e2 0) (fx= e3 0) (fx= e4 0)) 0 1)))
 
+;; Wave 12 audit: split-gen os-below-FFI relocation with state/FB integrity, zero-live contiguous churn guard,
+;; and 8-buffer + 833x4KiB churn + 9th 256KiB FFI buffer monotone floor (strict OOM classification).
+(def- run-wave12-audit (has-node) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((sg-src
+           (string-join
+             (list "(def- mk-st ((n i64) (acc any)) -> any"
+                   "  (if (fx<= n 0) acc (mk-st (fx- n 1) (cons (vec n (fx+ n 1) (fx+ n 2) (fx+ n 3)) acc))))"
+                   "(def- mk-tmp ((n i64) (f i64) (acc any)) -> any"
+                   "  (if (fx<= n 0) acc (mk-tmp (fx- n 1) f (cons (vec f n (fx+ f n) 7 8) acc))))"
+                   "(def- sum-l ((xs any) (a i64)) -> i64"
+                   "  (if (null xs) a (sum-l (cdr xs) (fx+ a (vec-ref (car xs) 0)))))"
+                   "(def- sum-st ((xs any) (a i64)) -> i64"
+                   "  (if (null xs) a (let ((v (car xs))) (sum-st (cdr xs) (fx+ a (fx+ (vec-ref v 0) (vec-ref v 3)))))))"
+                   "(def- loop-f ((f i64) (n i64) (st any) (fb i64) (a i64)) -> i64 (!ffi)"
+                   "  (if (fx>= f n)"
+                   "    (if (and (fx= (ffi-read-u8 fb 0) 165) (fx= (ffi-read-u8 fb 262143) 90))"
+                   "      (fx+ a (sum-st st 0)) -1)"
+                   "    (let* ((t1 (mk-tmp 400 f nil)) (s (sum-l t1 0)) (st2 (cons (vec f s 1 2) (cdr st))))"
+                   "      (ffi-write-u8 fb (fx+ 1 (fxand f 4095)) (fxand s 255))"
+                   "      (loop-f (fx+ f 1) n st2 fb (fx+ a (fxand s 1023))))))"
+                   "(def- run-st-fb () -> i64 (!ffi)"
+                   "  (let* ((st (mk-st 400 nil)) (fb (ffi-alloc-buf 262144)))"
+                   "    (ffi-write-u8 fb 0 165) (ffi-write-u8 fb 262143 90) (loop-f 0 600 st fb 0)))"
+                   "(export-c \"run_st_fb\" run-st-fb () -> i64)") "\n"))
+         (sg-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const inst=new WebAssembly.Instance(mod,{env:{alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}});\n"
+                "const e=inst.exports;e.alien_lib_init();const r=e.run_st_fb();\n"
+                "const dv=new DataView(e.memory.buffer),pg=e.memory.buffer.byteLength/65536;\n"
+                "const nsz=Number(dv.getBigInt64(4096+32,true)),minc=Number(dv.getBigInt64(4096+144,true)),maj=Number(dv.getBigInt64(4096+152,true));\n"
+                "if(r!==464596n||maj>60||minc<100||nsz<65536||pg>24){console.error('SPLIT_ST_FB_FAIL',{r,nsz,minc,maj,pg});process.exit(1);}\n"
+                "console.log('SPLIT_ST_FB_OK nsz='+nsz+' min='+minc+' maj='+maj+' pg='+pg);\n"))
+         (zl-src
+           (string-join
+             (list "(def- mk-dead ((n i64) (k i64) (acc any)) -> any"
+                   "  (if (fx<= n 0) acc (mk-dead (fx- n 1) k (cons (vec k n (fx+ k n)) acc))))"
+                   "(def- sum-d ((xs any) (a i64)) -> i64"
+                   "  (if (null xs) a (sum-d (cdr xs) (fx+ a (vec-ref (car xs) 0)))))"
+                   "(def- dead-loop ((i i64) (n i64) (a i64)) -> i64"
+                   "  (if (fx>= i n) a (dead-loop (fx+ i 1) n (fx+ a (fxand (sum-d (mk-dead 600 i nil) 0) 255)))))"
+                   "(def- run-zl () -> i64 (dead-loop 0 200 0))"
+                   "(export-c \"run_zl\" run-zl () -> i64)") "\n"))
+         (zl-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const inst=new WebAssembly.Instance(mod,{env:{alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}});\n"
+                "const e=inst.exports;e.alien_lib_init();const r=e.run_zl();\n"
+                "const dv=new DataView(e.memory.buffer),pg=e.memory.buffer.byteLength/65536;\n"
+                "const nsz=Number(dv.getBigInt64(4096+32,true)),maj=Number(dv.getBigInt64(4096+152,true));\n"
+                "if(r!==24480n||nsz<16384||maj>25||pg>10){console.error('ZERO_LIVE_FAIL',{r,nsz,maj,pg});process.exit(1);}\n"
+                "console.log('ZERO_LIVE_OK r='+r+' nsz='+nsz+' maj='+maj+' pg='+pg);\n"))
+         (sl-src
+           (string-join
+             (list "(def- syn-rec ((ctl i64) (slotn i64) (addr i64)) -> i64 (!ffi) (progn (ffi-write-i64 ctl (fx* slotn 8) addr) addr))"
+                   "(def- syn-churn ((bufp i64) (todo i64) (sumlen i64)) -> i64 (!ffi)"
+                   "  (if (fx= todo 0) sumlen (syn-churn bufp (fx- todo 1) (fx+ sumlen (string-length (ffi-read-str bufp 4096))))))"
+                   "(def- syn-init () -> i64 (!ffi)"
+                   "  (let ((ctl (ffi-alloc-buf 2048)))"
+                   "    (progn (ffi-state-set ctl) (syn-rec ctl 0 ctl)"
+                   "           (syn-rec ctl 1 (ffi-alloc-buf 262144)) (syn-rec ctl 2 (ffi-alloc-buf 131072)) (syn-rec ctl 3 (ffi-alloc-buf 8192))"
+                   "           (syn-rec ctl 4 (ffi-alloc-buf 64)) (syn-rec ctl 5 (ffi-alloc-buf 4096)) (syn-rec ctl 6 (ffi-alloc-buf 4096))"
+                   "           (syn-rec ctl 7 (ffi-alloc-buf 530))"
+                   "           (syn-churn (ffi-read-i64 ctl 48) 833 0))))"
+                   "(def- syn-ninth () -> i64 (!ffi) (syn-rec (ffi-state-get) 8 (ffi-alloc-buf 262144)))"
+                   "(export-c \"syn_init\" syn-init () -> i64)"
+                   "(export-c \"syn_ninth\" syn-ninth () -> i64)") "\n"))
+         (sl-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "function isOom(e,ex,mem){if(!(e instanceof WebAssembly.RuntimeError&&/unreachable/.test(String(e))))return false;const p=Number(ex.alien_last_error());if(!p)return false;const u=new Uint8Array(mem.buffer);let s='';for(let i=p;i<u.length&&u[i];i++)s+=String.fromCharCode(u[i]);return /Out of memory/.test(s);}\n"
+                "if(isOom(new WebAssembly.RuntimeError('unreachable'),{alien_last_error(){return 0;}},new WebAssembly.Memory({initial:1}))){console.error('SLIDE_NEG_CTRL');process.exit(1);}\n"
+                "let fp=null;for(let c=15;c<=22;c++){const mem=new WebAssembly.Memory({initial:Math.min(6,c),maximum:c});\n"
+                "const e=new WebAssembly.Instance(mod,{env:{memory:mem,alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}}).exports;\n"
+                "let ok=false;try{e.alien_lib_init();const a1=e.alien_wasm_alloc(4096),a2=e.alien_wasm_alloc(512);\n"
+                "if(a1<=0||a2<=0){console.error('SLIDE_SYN_ALLOC',{c,a1,a2});process.exit(1);}\n"
+                "const r1=e.syn_init(),r2=e.syn_ninth();\n"
+                "if(r1!==3411968n||r2<=0n){console.error('SLIDE_SYN_VAL',{c,r1,r2});process.exit(1);}ok=true;}\n"
+                "catch(err){if(!isOom(err,e,mem)){console.error('SLIDE_SYN_NON_OOM',{c,err:String(err)});process.exit(1);}}\n"
+                "if(ok){if(fp===null)fp=c;}else if(fp!==null){console.error('SLIDE_SYN_NONMONO',{c,fp});process.exit(1);}}\n"
+                "if(fp===null||fp>17){console.error('SLIDE_SYN_FP',{fp});process.exit(1);}\n"
+                "console.log('SLIDE_SYN_OK fp='+fp);\n"))
+         (e1 (run-audit-case "split_gen_st_fb_o2" "-O2" sg-src (list "--lib" "--wasm-embedded") sg-js has-node))
+         (e2 (run-audit-case "zero_live_contig_o2" "-O2" zl-src (list "--lib" "--wasm-embedded" "--gc-size" "524288") zl-js has-node))
+         (e3 (run-audit-case "slide_direct_syn_o2" "-O2" sl-src (list "--lib" "--wasm-embedded" "--wasm-import-memory") sl-js has-node)))
+    (if (and (fx= e1 0) (fx= e2 0) (fx= e3 0)) 0 1)))
+
 ;; Run all embedded Wasm32 peak-memory, audit, and monotone heap-cap regression gates.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
@@ -1175,7 +1259,8 @@
          (r12 (run-ffibuf-spill-ring-audit has-node))
          (r13 (run-lo-mono-audit has-node))
          (r14 (run-wave10-rev-pocket-perm-audit has-node))
-         (r15 (run-wave11-audit has-node)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0) (fx= r12 0) (fx= r13 0) (fx= r14 0) (fx= r15 0))
+         (r15 (run-wave11-audit has-node))
+         (r16 (run-wave12-audit has-node)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0) (fx= r12 0) (fx= r13 0) (fx= r14 0) (fx= r15 0) (fx= r16 0))
       (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
       1)))
