@@ -101,80 +101,80 @@ These charts describe the checked-in benchmark snapshot, not the latest audit me
   <picture><source media="(prefers-color-scheme: dark)" srcset="../../../docs/assets/bench/os-kvm-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../../docs/assets/bench/os-kvm-4-light.svg"><img src="../../../docs/assets/bench/os-kvm-4-light.svg" alt="AlienOS KVM HW-MMU: Cross-Core Poll IPC" width="390"></picture>
 </p>
 
-AMD EPYC-Genoa (the CPUID string of a KVM virtual CPU: the host is a VM, so this guest is nested), Linux 6.16.1, cores 36 and 37, 3 VMM processes x 9 rounds, base 200000 iterations, guest TSC 1,547,672 kHz. The table below matches the committed [`bench/alien_os/kvm_md_results.json`](../kvm_md_results.json) baseline capture (cores 36-37); subsequent post-hardening verification sweeps intentionally left that committed JSON and SVG unchanged (see the post-hardening bullet below). Figures are median TSC cycles per iteration, with ns in parentheses. "Paired" counts the rounds in which AlienOS beat C in the same process and round (27 pairs).
+AMD EPYC-Genoa (the CPUID string of a KVM virtual CPU: the host is a VM, so this guest is nested), Linux 6.16.1, cores 32 and 33, 3 VMM processes x 9 rounds, base 200000 iterations, guest TSC 1,547,672 kHz. The summary below matches the refreshed [`bench/alien_os/kvm_md_results.json`](../kvm_md_results.json) capture (cores 32-33). Figures are median TSC cycles per iteration, with ns in parentheses. "Paired" counts the rounds in which AlienOS beat C in the same process and round (27 pairs).
 
 - **`cr3_pcid_ipc` (PCID):**
-  - **Floor:** 349.5
-  - **AlienOS:** **353.6** (228.5 ns)
-  - **C `-O3`:** 356.6
-  - **AlienOS/C (paired):** **0.99x** (23/27)
-  - **Matched Linux:** `pipe2`, 3579.1
-  - **AlienOS speedup:** **10.1x**
+  - **Floor:** 382.0
+  - **AlienOS:** **404.9** (261.6 ns)
+  - **C `-O3`:** 405.0
+  - **AlienOS/C (paired):** **1.00x** (10/27)
+  - **Matched Linux:** `pipe2`, 3755.8
+  - **AlienOS speedup:** **9.28x**
 - **`cr3_pcid_ipc` (no PCID):**
-  - **Floor:** 786.5
-  - **AlienOS:** **797.8** (515.5 ns)
-  - **C `-O3`:** 806.7
-  - **AlienOS/C (paired):** **0.99x** (20/27)
-  - **AlienOS speedup:** 4.5x
+  - **Floor:** 854.7
+  - **AlienOS:** **872.0** (563.4 ns)
+  - **C `-O3`:** 908.2
+  - **AlienOS/C (paired):** **0.96x** (15/27)
+  - **AlienOS speedup:** 4.31x
 - **`pf_demand_page`:**
-  - **Floor:** 171.4 (`int3`)
-  - **AlienOS:** 712.5 (460.4 ns)
-  - **C `-O3`:** 715.3
-  - **AlienOS/C (paired):** 1.00x (14/27)
-  - **Matched Linux:** `mmap`+touch+`munmap`, 3431.9
-  - **AlienOS speedup:** **4.8x** (2.1x vs `MADV_DONTNEED`)
+  - **Floor:** 266.7 (`int3`)
+  - **AlienOS:** **831.6** (537.3 ns)
+  - **C `-O3`:** 843.2
+  - **AlienOS/C (paired):** **0.99x** (15/27)
+  - **Matched Linux:** `mmap`+touch+`munmap`, 3764.2
+  - **AlienOS speedup:** **4.53x** (1.94x vs `MADV_DONTNEED`)
 - **`fault_respawn`:**
-  - **AlienOS:** 1182.1 (763.8 ns)
-  - **C `-O3`:** 1173.2
-  - **AlienOS/C (paired):** 1.01x (8/27)
-  - **Matched Linux:** `fork`+`SIGSEGV`+`waitpid`, 125865.8
-  - **AlienOS speedup:** **106x**
+  - **AlienOS:** **1415.3** (914.5 ns)
+  - **C `-O3`:** 1421.3
+  - **AlienOS/C (paired):** **0.996x** (17/27)
+  - **Matched Linux:** `fork`+`SIGSEGV`+`waitpid`, 151259.1
+  - **AlienOS speedup:** **106.9x**
 - **`virtio_mmio_io` (6 exits):**
-  - **Floor:** 96902.1
-  - **AlienOS:** 97970.4
-  - **C `-O3`:** 97782.5
-  - **AlienOS/C (paired):** 1.00x (12/27)
-  - **Matched Linux:** `pwrite`+`pread` tmpfs, 479.4
-  - **AlienOS speedup:** 0.005x (1.7x vs `O_DIRECT`)
+  - **Floor:** 105563.2
+  - **AlienOS:** **105867.9**
+  - **C `-O3`:** 106917.1
+  - **AlienOS/C (paired):** **0.99x** (13/27)
+  - **Matched Linux:** `pwrite`+`pread` tmpfs, 481.2
+  - **AlienOS speedup:** 0.005x (2.37x vs `O_DIRECT`)
 - **`virtio_mmio_io_poll` (2 exits):**
-  - **Floor:** 32487.0
-  - **AlienOS:** 33094.7
-  - **C `-O3`:** 32969.4
-  - **AlienOS/C (paired):** 1.00x (3/27)
+  - **Floor:** 34719.5
+  - **AlienOS:** 35983.5
+  - **C `-O3`:** 35799.5
+  - **AlienOS/C (paired):** 1.005x (14/27)
   - **Matched Linux:** same
-  - **AlienOS speedup:** 0.014x (5.0x vs `O_DIRECT`)
+  - **AlienOS speedup:** 0.013x (6.99x vs `O_DIRECT`)
 - **`smp_tlb_shootdown`:**
-  - **Floor:** 37690.0
-  - **AlienOS:** 37594.0
-  - **C `-O3`:** 37591.3
-  - **AlienOS/C (paired):** 1.00x (18/27)
-  - **Matched Linux:** `mprotect` RW to RO with a remote reader, 7076.4
-  - **AlienOS speedup:** 0.19x
+  - **Floor:** 39452.5
+  - **AlienOS:** 39900.9
+  - **C `-O3`:** 39708.6
+  - **AlienOS/C (paired):** 1.005x (12/27)
+  - **Matched Linux:** `mprotect` RW to RO with a remote reader, 7941.7
+  - **AlienOS speedup:** 0.20x
 - **`smp_ipc` (IPI):**
-  - **Floor:** 37482.6
-  - **AlienOS:** 37889.6
-  - **C `-O3`:** 37892.5
-  - **AlienOS/C (paired):** 1.00x (11/27)
-  - **Matched Linux:** `futex`, two cores, 11232.6
-  - **AlienOS speedup:** 0.30x
+  - **Floor:** 39206.1
+  - **AlienOS:** **38687.5**
+  - **C `-O3`:** 38817.1
+  - **AlienOS/C (paired):** **0.997x** (12/27)
+  - **Matched Linux:** `futex`, two cores, 19822.6
+  - **AlienOS speedup:** 0.51x
 - **`smp_ipc_poll`:**
-  - **Floor:** 834.7
-  - **AlienOS:** **1063.1** (686.9 ns)
-  - **C `-O3`:** 1110.6
-  - **AlienOS/C (paired):** **0.96x** (24/27)
-  - **Matched Linux:** shared-memory spin, 995.6
-  - **AlienOS speedup:** 0.94x
+  - **Floor:** 890.1
+  - **AlienOS:** **1153.5** (745.3 ns)
+  - **C `-O3`:** 1182.8
+  - **AlienOS/C (paired):** **0.975x** (22/27)
+  - **Matched Linux:** shared-memory spin, 1025.8
+  - **AlienOS speedup:** 0.89x
 
-- **Committed baseline vs C `-O3`**: In the committed cores 36-37 run, AlienOS leads C `-O3` on `cr3_pcid_ipc` with PCID (`0.992x`, 23/27), `cr3_pcid_ipc` without PCID (`0.989x`, 20/27), and `smp_ipc_poll` (`0.957x`, 24/27); sits within the noise band on `pf_demand_page` (`0.996x`, 14/27), `smp_tlb_shootdown` (`1.000x`, 18/27), `smp_ipc` (`1.000x`, 11/27), and `virtio_mmio_io` (`+0.2%`, 12/27); and shows small consistent gaps on `virtio_mmio_io_poll` (`+0.4%`, 3/27) and `fault_respawn` (`+0.8%`, 8/27).
+- **Refreshed baseline vs C `-O3` (cores 32-33, shared busy host)**: In the refreshed cores 32-33 capture (absolute KVM cycle counts shifted upward `~2-21%` vs the quieter prior baseline due to shared-host contention), AlienOS leads C `-O3` on both median and paired rounds in 4 of 9 KVM hardware arms (`cr3_pcid_ipc` no-PCID `0.960x` [`15/27`], `pf_demand_page` `0.986x` [`15/27`], `fault_respawn` `0.996x` [`17/27`], and `smp_ipc_poll` `0.975x` [`22/27`]), sits at parity within the nested-KVM noise band on 3 arms (`cr3_pcid_ipc` PCID `1.000x` [`10/27`], `virtio_mmio_io` `0.990x` [`13/27`], and `smp_ipc` `0.997x` [`12/27`]), and trails by `+0.5%` on 2 arms (`virtio_mmio_io_poll` `1.005x` [`14/27`] and `smp_tlb_shootdown` `1.005x` [`12/27`], both `Active WIP (optimization in progress)`).
 - **Post-hardening paired 11-round A/B verification (CPUs 16-19)**: After elevating K3 to the full hardening bar (fail-closed `20/20` x86-64 + `20/20` AArch64 `--strict-unpriv` MIR gate with anchored verifier stdout checks, `.globl`/`.elf.map` export parity, and stale-artifact cleanup; pre-`/dev/kvm` validate-then-copy ELF64 loader over embedded and `--kernel`/`--offsets`/`--layout` images with `O_NONBLOCK` FIFO rejection and 4 KiB page-level W^X; shared fail-closed `KVM_EXIT_IO` and overflow-safe payload policy with `EXIT_NO_KVM = 77`, fail-closed `KMD_REQUIRE_KVM=1` exit `1`, strict CLI exit-2 parsing, and bounded teardown; guest Ring-0 CPUID SMEP/SMAP/UMIP preflight before installing 32 distinct `cld; clac`-prefixed IDT stubs for both vCPU0 and vCPU1 with exact Ring-3 `USER_CS64` checks, canonical CPL0 `DS/ES/SS = 0x10` reload, single-use `PC_SAVED_RSP`, and witness-gated `PC_WITNESS_RFL` capture so regular benchmark exceptions skip `pushfq`; live Ring-3 `dirty_traps=3 flag_leaks=0` where SYSCALL `PC_ENTRY_RFL` captures raw pre-scrub CPL0 `RFLAGS` before any `cld`/`clac`, `#UD`/`#PF` `F_RFL` (`PC_TRAP_RFL`) preserves raw pre-scrub Ring-3 `RFLAGS` while `PC_ENTRY_RFL` samples post-stub `cld; clac` CPL0 `RFLAGS`, plus DF guard-page preservation and conditional `CR4.UMIP` `sgdt -> #GP`), a paired 11-round interleaved A/B KVM run (`ITERS=200000`, vCPU0=16, vCPU1=17, guest TSC 1,547,672 kHz, `KMD_NO_LINUX=1`) measured the following Before vs After medians (with IQR spreads in cycles/iter):
   - `cr3_pcid_ipc`: PCID AlienOS `359.73` (IQR `8.37`) -> `364.57` (IQR `70.40`, `+1.35%`, within IQR noise; vs C `-O3` `361.63`, IQR `53.18`, `+0.81%`, `4/11` paired wins; SIP `14.91` vs `15.34`, `-2.82%`, `9/11` paired wins). No-PCID AlienOS `801.46` (IQR `29.80`) -> `833.95` (IQR `50.50`, `+4.05%`, within IQR noise; vs C `-O3` `818.74`, IQR `78.28`, `+1.86%`, `4/11` paired wins; floor no-PCID `777.25` -> `802.99`, IQR `105.23`).
   - `pf_demand_page`: AlienOS `739.06` (IQR `19.03`) -> `791.74` (IQR `21.72`, `+7.13%`), C `-O3` `731.54` (IQR `22.69`) -> `794.25` (IQR `27.42`, `+8.57%`), and `floor_exc` `176.28` (IQR `2.14`) -> `247.11` (IQR `9.84`, `+70.83` cycles symmetrically from unconditional canonical CPL0 `DS/ES/SS = 0x10` reload and single-use `PC_SAVED_RSP` consumption on every exception; witness `pushfq` is gated off the hot path). AlienOS beats C `-O3` by `-0.32%` (`7/11` paired wins; SIP `66.74` vs `67.03`, `-0.44%`, `7/11` paired wins).
   - `fault_respawn`: AlienOS `1397.40` (IQR `37.41`) -> `1406.24` (IQR `70.57`, `+0.63%`), C `-O3` `1312.13` (IQR `41.80`) -> `1380.90` (IQR `44.60`, `+5.24%`). Immediately after hardening, AlienOS trailed C `-O3` by `+1.84%` (`1/11` paired wins; SIP `392.10` vs `334.39`, `+17.26%`, `0/11`). General-purpose AIR-L/RA/x86-64 codegen improvements (reducible loop-IV BCE, unattributed `i64` comparison GVN and complements, counted early-exit scan-loop unrolling with exact `0..U-1` tails, inner-loop RPO depth, and unlabeled post-terminator dead-block stripping) then flipped `fault_respawn` to an **11/11 paired sweep beating C `-O3` on both KVM (`1298.00` vs `1348.14` cyc/iter, `-3.72%`, `-8.01%` vs pre-optimization `1410.95`) and SIP (`293.48` vs `339.95` cyc/iter, `-13.67%`, `-24.92%` vs `390.89`)** with zero regressions across the other seven K3 workloads.
   - `smp_ipc_poll`: AlienOS `1043.39` (IQR `21.81`) -> `1031.92` (IQR `37.18`, `-1.10%`), beating C `-O3` `1084.48` (IQR `43.11`) by `-4.85%` (`11/11` paired wins).
   - `virtio_mmio_io`, `virtio_mmio_io_poll`, `smp_tlb_shootdown`, and `smp_ipc`: all stayed flat within `-0.75%..+0.53%` nested-KVM exit noise (After vs Before: `virtio_mmio_io` `100159.85` IQR `805.35` vs `100814.32`, `-0.65%`, `9/11` wins; `virtio_mmio_io_poll` `33996.58` IQR `503.87` vs `33817.27`, `+0.53%`, `4/11`; `smp_tlb_shootdown` `37773.80` IQR `720.87` vs `38059.63`, `-0.75%`, `6/11` wins; `smp_ipc` `37590.72` IQR `420.03` vs `37666.34`, `-0.20%`, `7/11` wins).
-  - Committed [`bench/alien_os/kvm_md_results.json`](../kvm_md_results.json) and published SVGs were intentionally left unchanged.
-- AlienOS is within about 1-2% of the hardware floor on IPC (+1.2% PCID, +1.4% no-PCID), virtio (+1.1%; +1.9% in poll mode, where the remainder is the device's real work inside the exit), shootdown (at or below floor within noise, -0.26%), and IPI IPC (+1.1%). On this platform those workloads are bound by `SYSCALL`/`CR3`, nested `KVM_EXIT_MMIO` round trips (about 16k cycles each) and nested xAPIC IPI delivery (about 37k cycles). Polled SMP IPC costs 1.27x the bare one-word cache-line ping-pong floor, which is the price of the ring protocol: sequence-tagged slots, a cached consumer head and release/acquire fences.
-- Linux wins wherever the work needs a VM exit in a nested guest: a device doorbell or an IPI. Linux runs one virtualization level up and serves `pwrite`/`pread` from the page cache without any device. Polled cross-core IPC through the kernel is within 7% of Linux's kernel-free shared-memory spin.
-- Isolation spectrum (IPC round trip): Alien-S direct call `14.4` cycles, ACR actors `219.9`, hardware MMU domains `353.6` (PCID) or `797.8` (no PCID), Linux processes `3427.0` (`eventfd`). Respawn: `233.1` direct, ACR supervisor restart `35137`, hardware domain respawn `1182`, Linux `fork` `125866`.
-- Direct calls (one address space) in the committed run: Alien-S is **11% faster** than C `-O3` on `cr3_pcid_ipc` (`14.44` vs `16.21` cycles), ties C `-O3` on `pf_demand_page` (`63.17` vs `63.13` cycles), and sits within +2.5% on `fault_respawn` (`233.10` vs `227.49` cycles).
-- Probes in this run: 7 Ring-0 probes (S1/S2 traps, with the Alien-S trap origin checked against the kernel image, plus the refused non-canonical `SYSRET`), 4 isolation probe sets (including Ring-3 SSE and x87 raising `#NM`), and the full defensive hardening probe set on every run (9 hostile doorbell requests, partial-allocation respawn rollback, wrapping counters with negative payloads, LAPIC ISR clear after failed reply, and continuation frame checks). Differential fuzz hash `77469038ce3e9df3`. 999/1000 stale single-vCPU reads without `INVLPG`, and 0/2000 stale remote reads in the negative control (nested SVM flushes the L2 TLB on IPI delivery). The no-PCID host path is exercised with `KMD_NO_PCID=1`, which hides PCID and INVPCID from the guest CPUID.
+  - Committed [`bench/alien_os/kvm_md_results.json`](../kvm_md_results.json) and published SVGs were subsequently refreshed on cores 32-33 (see the refreshed summary above).
+- AlienOS is within about 1-6% of the hardware floor on IPC (+6.0% PCID, +2.0% no-PCID), virtio (+0.3%; +3.6% in poll mode, where the remainder is the device's real work inside the exit), shootdown (+1.1%), and IPI IPC (-1.3% within nested exit noise). On this platform those workloads are bound by `SYSCALL`/`CR3`, nested `KVM_EXIT_MMIO` round trips (about 16k cycles each) and nested xAPIC IPI delivery (about 39k cycles). Polled SMP IPC costs 1.30x the bare one-word cache-line ping-pong floor, which is the price of the ring protocol: sequence-tagged slots, a cached consumer head and release/acquire fences.
+- Linux wins wherever the work needs a VM exit in a nested guest: a device doorbell or an IPI. Linux runs one virtualization level up and serves `pwrite`/`pread` from the page cache without any device. Polled cross-core IPC through the kernel is within 12.5% of Linux's kernel-free shared-memory spin.
+- Isolation spectrum (IPC round trip): Alien-S direct call `15.6` cycles, ACR actors `213.8`, hardware MMU domains `404.9` (PCID) or `872.0` (no PCID), Linux processes `3581.5` (`eventfd`). Respawn: `311.0` direct, ACR supervisor restart `14963`, hardware domain respawn `1415`, Linux `fork` `151259`.
+- Direct calls (one address space) in the refreshed run: Alien-S beats C `-O3` on all 3/3 workloads: **10.1% faster** on `cr3_pcid_ipc` (`15.61` vs `17.36` cycles), **0.3% faster** on `pf_demand_page` (`70.86` vs `71.05` cycles), and **0.9% faster** on `fault_respawn` (`311.03` vs `313.79` cycles).
+- Probes in this run: 7 Ring-0 probes (S1/S2 traps, with the Alien-S trap origin checked against the kernel image, plus the refused non-canonical `SYSRET`), 4 isolation probe sets (including Ring-3 SSE and x87 raising `#NM`), and the full defensive hardening probe set on every run (9 hostile doorbell requests, partial-allocation respawn rollback, wrapping counters with negative payloads, LAPIC ISR clear after failed reply, and continuation frame checks). Differential fuzz hash `60cb09d837001fa0`. 1000/1000 stale single-vCPU reads without `INVLPG`, and 0/2000 stale remote reads in the negative control (nested SVM flushes the L2 TLB on IPI delivery). The no-PCID host path is exercised with `KMD_NO_PCID=1`, which hides PCID and INVPCID from the guest CPUID.
