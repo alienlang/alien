@@ -517,6 +517,279 @@
                "lib/db/types.aln drift fails closed in check_pre_push --staged (not deferred on base defmacros)" f7)))
     f8))
 
+;; Verify --check-manifest fails closed on live/dangling .lean and *check*extraction.aln
+;; symlinks, symlinked ancestor directories on tracked files, and symlinked self orchestrator.
+(def- run-symlink-manifest-checks ((root str) (wt str) (base-sha str) (runner str)
+                                   (no-lean-env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lib-dir (sh/path-join wt "lib"))
+         (ext-sc (sh/path-join root "bench/verify/check-lean-extraction.aln"))
+         (_r0 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         ;; (1) Live symlink .lean -> extracted
+         (sym1 (sh/path-join wt "bench/verify/Symlinked.lean"))
+         (_l1 (sh/exec-cmd (list "ln" "-s" "db/AlienDbExtracted.lean" sym1) ""))
+         (r1 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_u1 (sh/exec-cmd (list "rm" "-f" "--" sym1) ""))
+         (f1 (chk (and (not (fx= (at r1 0) 0))
+                       (s/contains (cat (at r1 1) (at r1 2))
+                         "forbidden symlink on Lean file: bench/verify/Symlinked.lean"))
+               "uncovered live symlink .lean -> extracted fails --check-manifest" fails))
+         ;; (2) Dangling *Extracted.lean symlink
+         (sym2 (sh/path-join wt "bench/verify/DanglingExtracted.lean"))
+         (_l2 (sh/exec-cmd (list "ln" "-s" "/nonexistent_target_xyz" sym2) ""))
+         (r2 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_u2 (sh/exec-cmd (list "rm" "-f" "--" sym2) ""))
+         (f2 (chk (and (not (fx= (at r2 0) 0))
+                       (s/contains (cat (at r2 1) (at r2 2))
+                         (cat "forbidden symlink on Lean file: "
+                              "bench/verify/DanglingExtracted.lean")))
+               "uncovered dangling *Extracted.lean symlink fails --check-manifest" f1))
+         ;; (3) Dangling check*extraction.aln symlink
+         (sym3 (sh/path-join wt "bench/verify/check-evil-extraction.aln"))
+         (_l3 (sh/exec-cmd (list "ln" "-s" "/nonexistent_target_xyz" sym3) ""))
+         (r3 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_u3 (sh/exec-cmd (list "rm" "-f" "--" sym3) ""))
+         (f3 (chk (and (not (fx= (at r3 0) 0))
+                       (s/contains (cat (at r3 1) (at r3 2))
+                         (cat "forbidden symlink on extraction check script: "
+                              "bench/verify/check-evil-extraction.aln")))
+               "uncovered dangling check*extraction.aln symlink fails --check-manifest" f2))
+         ;; (4) Symlinked ancestor dir on tracked unregistered plain .lean (kills leaf lstat)
+         (ext-d (sh/path-join (sh/dirname wt) "ext-sym-lean"))
+         (_mkd (sh/mkdir-p ext-d))
+         (_we (write-file (sh/path-join ext-d "Plain.lean") "-- hand written\n"))
+         (d1 (sh/path-join wt "bench/verify/symdir_lean"))
+         (_mk1 (sh/mkdir-p d1))
+         (_w1 (write-file (sh/path-join d1 "Plain.lean") "-- hand written\n"))
+         (_a1 (git-in wt (list "add" "bench/verify/symdir_lean/Plain.lean")))
+         (_c1 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                               "commit" "-q" "-m" "test: add tracked plain lean")))
+         (_rm1 (sh/rm-rf d1))
+         (_ld1 (sh/exec-cmd (list "ln" "-s" ext-d d1) ""))
+         (r4 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_u4 (sh/exec-cmd (list "rm" "-f" "--" d1) ""))
+         (_r4 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f4 (chk (and (not (fx= (at r4 0) 0))
+                       (s/contains (cat (at r4 1) (at r4 2))
+                         (cat "forbidden symlink on Lean file: "
+                              "bench/verify/symdir_lean/Plain.lean")))
+               "symlinked ancestor dir on tracked plain .lean fails --check-manifest" f3))
+         ;; (5) Symlinked ancestor dir on tracked unregistered check*extraction.aln script
+         (ext-s (sh/path-join (sh/dirname wt) "ext-sym-empty"))
+         (_mks (sh/mkdir-p ext-s))
+         (d2 (sh/path-join wt "bench/verify/symdir_sc"))
+         (_mk2 (sh/mkdir-p d2))
+         (_w2 (write-file (sh/path-join d2 "check-sym-extraction.aln")
+                "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
+         (_a2 (git-in wt (list "add" "bench/verify/symdir_sc/check-sym-extraction.aln")))
+         (_c2 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                               "commit" "-q" "-m" "test: add tracked script")))
+         (_rm2 (sh/rm-rf d2))
+         (_ld2 (sh/exec-cmd (list "ln" "-s" ext-s d2) ""))
+         (r5 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_u5 (sh/exec-cmd (list "rm" "-f" "--" d2) ""))
+         (_r5 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f5 (chk (and (not (fx= (at r5 0) 0))
+                       (s/contains (cat (at r5 1) (at r5 2))
+                         (cat "forbidden symlink on extraction check script: "
+                              "bench/verify/symdir_sc/check-sym-extraction.aln")))
+               "symlinked ancestor dir on tracked script fails --check-manifest" f4))
+         ;; (6) Symlinked copy of bench/verify/check-lean-extraction.aln itself
+         (self-p (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
+         (_rm6 (sh/exec-cmd (list "rm" "-f" "--" self-p) ""))
+         (_l6 (sh/exec-cmd (list "ln" "-s" ext-sc self-p) ""))
+         (r6 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_r6 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f6 (chk (and (not (fx= (at r6 0) 0))
+                       (s/contains (cat (at r6 1) (at r6 2))
+                         (cat "forbidden symlink on extraction check script: "
+                              "bench/verify/check-lean-extraction.aln")))
+               "symlinked self check-lean-extraction.aln fails --check-manifest" f5)))
+    f6))
+
+;; Verify --check-manifest rejects uncovered tracked *Extracted.lean and check*extraction.aln
+;; files while skipping them once deleted from the working tree.
+(def- run-deleted-tracked-manifest-checks ((root str) (wt str) (base-sha str) (runner str)
+                                           (no-lean-env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lib-dir (sh/path-join wt "lib"))
+         (ext-sc (sh/path-join root "bench/verify/check-lean-extraction.aln"))
+         (_r0 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         ;; (1) Tracked uncovered mixed-case *Extracted.lean: fails live, skipped when deleted
+         (del1 (sh/path-join wt "bench/verify/DeletedTmpExtracted.lean"))
+         (_w1 (write-file del1 "-- placeholder\n"))
+         (_a1 (git-in wt (list "add" "bench/verify/DeletedTmpExtracted.lean")))
+         (_c1 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                               "commit" "-q" "-m" "test: add tracked extracted lean")))
+         (r1a (sh/exec-in-dir wt no-lean-env
+                (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (f1a (chk (and (not (fx= (at r1a 0) 0))
+                        (s/contains (cat (at r1a 1) (at r1a 2))
+                          "uncovered mechanically-extracted Lean file"))
+                "tracked uncovered *Extracted.lean fails --check-manifest" fails))
+         (_rm1 (sh/exec-cmd (list "rm" "-f" "--" del1) ""))
+         (r1 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f1 (chk (fx= (at r1 0) 0)
+               "deleted tracked *Extracted.lean skipped by --check-manifest" f1a))
+         ;; (2) Tracked uncovered check*extraction.aln: fails live, skipped when deleted
+         (del2 (sh/path-join wt "bench/verify/check-deleted-extraction.aln"))
+         (_w2 (write-file del2 "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
+         (_a2 (git-in wt (list "add" "bench/verify/check-deleted-extraction.aln")))
+         (_c2 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                               "commit" "-q" "-m" "test: add tracked check script")))
+         (r2a (sh/exec-in-dir wt no-lean-env
+                (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (f2a (chk (and (not (fx= (at r2a 0) 0))
+                        (s/contains (cat (at r2a 1) (at r2a 2))
+                          "uncovered extraction check script"))
+                "tracked uncovered check*extraction.aln fails --check-manifest" f1))
+         (_rm2 (sh/exec-cmd (list "rm" "-f" "--" del2) ""))
+         (r2 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f2 (chk (fx= (at r2 0) 0)
+               "deleted tracked check*extraction.aln skipped by --check-manifest" f2a))
+         ;; (3) Tracked uncovered lowercase *extracted.lean fails --check-manifest
+         (low1 (sh/path-join wt "bench/verify/lowerextracted.lean"))
+         (_w3 (write-file low1 "-- placeholder\n"))
+         (_a3 (git-in wt (list "add" "bench/verify/lowerextracted.lean")))
+         (_c3 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                               "commit" "-q" "-m" "test: add tracked lowercase extracted")))
+         (r3 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_r3 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f3 (chk (and (not (fx= (at r3 0) 0))
+                       (s/contains (cat (at r3 1) (at r3 2))
+                         "bench/verify/lowerextracted.lean"))
+               "tracked uncovered lowercase *extracted.lean fails --check-manifest" f2))
+         ;; (4) Tracked uncovered generated-header .lean fails --check-manifest
+         (gen1 (sh/path-join wt "bench/verify/gen_header_uncovered.lean"))
+         (_w4 (write-file gen1 "-- Generated by alien-lean\n"))
+         (_a4 (git-in wt (list "add" "bench/verify/gen_header_uncovered.lean")))
+         (_c4 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                               "commit" "-q" "-m" "test: add tracked generated-header lean")))
+         (r4 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_r4 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f4 (chk (and (not (fx= (at r4 0) 0))
+                       (s/contains (cat (at r4 1) (at r4 2))
+                         "bench/verify/gen_header_uncovered.lean"))
+               "tracked uncovered generated-header .lean fails --check-manifest" f3)))
+    f4))
+
+;; Build a depth-n relative path "p/d/d/.../d" tail-recursively.
+(def- build-deep-dir ((p str) (n i64)) -> str
+  (if (fx<= n 0) p (build-deep-dir (cat p "/d") (fx- n 1))))
+
+;; Verify deep-tree (depth 16), pruned-dir (build/.build_cache/.alien-cache), and
+;; manifest-entry symlink detection under the O(N) sym-trie and chdir audit paths.
+(def- run-deep-and-pruned-symlink-checks ((root str) (wt str) (base-sha str) (runner str)
+                                          (no-lean-env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lib-dir (sh/path-join wt "lib"))
+         (ext-sc (sh/path-join root "bench/verify/check-lean-extraction.aln"))
+         (ext-d (sh/path-join (sh/dirname wt) "ext-sym-deep"))
+         (_mkd (sh/mkdir-p ext-d))
+         (_r0 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         ;; (1) Deep regular plain .lean passes; deep generated-header .lean fails
+         (d16-rel (build-deep-dir "bench/verify/deep16" 16))
+         (d16-abs (sh/path-join wt d16-rel))
+         (_mk16 (sh/mkdir-p d16-abs))
+         (dp-rel (cat d16-rel "/PlainDeep.lean"))
+         (dg-rel (cat d16-rel "/GenDeep.lean"))
+         (_wdp (write-file (sh/path-join wt dp-rel) "-- hand written\n"))
+         (r1 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (f1 (chk (fx= (at r1 0) 0)
+               "deep (depth 16) regular plain .lean passes --check-manifest" fails))
+         (_wdg (write-file (sh/path-join wt dg-rel) "-- Generated by alien-lean\n"))
+         (r2 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (f2 (chk (and (not (fx= (at r2 0) 0))
+                       (s/contains (cat (at r2 1) (at r2 2)) dg-rel))
+               "deep (depth 16) generated-header .lean fails --check-manifest" f1))
+         (_rmdg (sh/exec-cmd (list "rm" "-f" "--" (sh/path-join wt dg-rel)) ""))
+         ;; (2) Deep tracked .lean with mid-ancestor (depth 8) replaced by symlink
+         (_adp (git-in wt (list "add" dp-rel)))
+         (_cdp (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                                "commit" "-q" "-m" "test: add deep tracked plain lean")))
+         (d8-abs (sh/path-join wt (build-deep-dir "bench/verify/deep16" 8)))
+         (_rm8 (sh/rm-rf d8-abs))
+         (_l8 (sh/exec-cmd (list "ln" "-s" ext-d d8-abs) ""))
+         (r3 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_u3 (sh/exec-cmd (list "rm" "-f" "--" d8-abs) ""))
+         (_rm16 (sh/rm-rf (sh/path-join wt "bench/verify/deep16")))
+         (_r3 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f3 (chk (and (not (fx= (at r3 0) 0))
+                       (s/contains (cat (at r3 1) (at r3 2))
+                         (cat "forbidden symlink on Lean file: " dp-rel)))
+               "deep (depth 16) mid-ancestor symlink fails --check-manifest" f2))
+         ;; (3) Pruned dirs (build, .build_cache, .alien-cache) with symlinked ancestors
+         (p-bc ".build_cache/sym_bc/Tracked.lean")
+         (p-bd "build/sym_bd/Tracked.lean")
+         (p-ac ".alien-cache/sym_ac/Tracked.lean")
+         (_mkp1 (sh/mkdir-p (sh/path-join wt ".build_cache/sym_bc")))
+         (_mkp2 (sh/mkdir-p (sh/path-join wt "build/sym_bd")))
+         (_mkp3 (sh/mkdir-p (sh/path-join wt ".alien-cache/sym_ac")))
+         (_wp1 (write-file (sh/path-join wt p-bc) "-- hand written\n"))
+         (_wp2 (write-file (sh/path-join wt p-bd) "-- hand written\n"))
+         (_wp3 (write-file (sh/path-join wt p-ac) "-- hand written\n"))
+         (_ap (git-in wt (list "add" "-f" p-bc p-bd p-ac)))
+         (_cp (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=t@alien.invalid"
+                               "commit" "-q" "-m" "test: add pruned-dir tracked lean")))
+         (_rmp1 (sh/rm-rf (sh/path-join wt ".build_cache/sym_bc")))
+         (_rmp2 (sh/rm-rf (sh/path-join wt "build/sym_bd")))
+         (_rmp3 (sh/rm-rf (sh/path-join wt ".alien-cache/sym_ac")))
+         (_lp1 (sh/exec-cmd (list "ln" "-s" ext-d (sh/path-join wt ".build_cache/sym_bc")) ""))
+         (_lp2 (sh/exec-cmd (list "ln" "-s" ext-d (sh/path-join wt "build/sym_bd")) ""))
+         (_lp3 (sh/exec-cmd (list "ln" "-s" ext-d (sh/path-join wt ".alien-cache/sym_ac")) ""))
+         (r4 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (o4 (cat (at r4 1) (at r4 2)))
+         (_up1 (sh/exec-cmd (list "rm" "-f" "--" (sh/path-join wt ".build_cache/sym_bc")) ""))
+         (_up2 (sh/exec-cmd (list "rm" "-f" "--" (sh/path-join wt "build/sym_bd")) ""))
+         (_up3 (sh/exec-cmd (list "rm" "-f" "--" (sh/path-join wt ".alien-cache/sym_ac")) ""))
+         (_r4 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f4 (chk (and (not (fx= (at r4 0) 0))
+                       (s/contains o4 (cat "forbidden symlink on Lean file: " p-bc))
+                       (s/contains o4 (cat "forbidden symlink on Lean file: " p-bd))
+                       (s/contains o4 (cat "forbidden symlink on Lean file: " p-ac)))
+               "pruned dirs (build/.build_cache/.alien-cache) symlinks fail audit" f3))
+         ;; (4) Symlinked manifest entry rejected by check-manifest-paths-exist
+         (mf-p (sh/path-join wt "bench/verify/db/AlienDbExtracted.lean"))
+         (mf-cp (sh/path-join ext-d "AlienDbExtracted.lean"))
+         (_wmf (write-file mf-cp (sh/read-file-or mf-p "")))
+         (_rmf (sh/exec-cmd (list "rm" "-f" "--" mf-p) ""))
+         (_lmf (sh/exec-cmd (list "ln" "-s" mf-cp mf-p) ""))
+         (r5 (sh/exec-in-dir wt no-lean-env
+               (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (_r5 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (f5 (chk (and (not (fx= (at r5 0) 0))
+                       (s/contains (cat (at r5 1) (at r5 2))
+                         "manifest entry 'db' forbidden symlink"))
+               "symlinked manifest entry fails --check-manifest" f4)))
+    f5))
+
+;; Execute all g6 checks: One-Reader, symlink/uncovered/deleted/deep manifest, and move/dup.
+(def- run-g6-checks ((root str) (wt str) (base-sha str) (runner str)
+                     (no-lean-env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (->> fails
+    (run-round5-one-reader-checks root wt base-sha runner no-lean-env)
+    (run-symlink-manifest-checks root wt base-sha runner no-lean-env)
+    (run-deleted-tracked-manifest-checks root wt base-sha runner no-lean-env)
+    (run-deep-and-pruned-symlink-checks root wt base-sha runner no-lean-env)
+    (run-move-transition-and-dup-checks wt base-sha runner no-lean-env)))
+
 ;; Verify duplicate-orchestrator fail-closed rejection and pre-move trusted-ref transition (tools/scripts -> bench/verify).
 (def- run-move-transition-and-dup-checks ((wt str) (base-sha str) (runner str)
                                           (no-lean-env (list (pair str (? str)))) (fails i64))
@@ -570,8 +843,7 @@
                    ((equal grp "g4") (run-round4-hardening-checks wt base-sha runner no-lean-env f0))
                    ((equal grp "g5") (run-round4-isolation-checks root wt base-sha runner no-lean-env f0))
                    ((equal grp "g6")
-                    (let ((fg (run-round5-one-reader-checks root wt base-sha runner no-lean-env f0)))
-                      (run-move-transition-and-dup-checks wt base-sha runner no-lean-env fg)))
+                    (run-g6-checks root wt base-sha runner no-lean-env f0))
                    (t (chk nil (cat "unknown test group: " grp) f0)))))
         f1))))
 

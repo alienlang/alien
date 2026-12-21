@@ -549,20 +549,91 @@
 ;; Safe regular-file reads, path validation, and transitive .aln import closure
 ;; ===========================================================================
 
-;; True when any ancestor prefix component of repo-relative path rel under root is a symlink.
-(def- path-has-symlink-component-p ((root str) (rel str)) -> bool !fs-ro
-  (let ((segs (split-byte-loop rel 47 0 (len rel) nil)))
-    (check-symlink-segs root segs)))
+;; True when repo-relative path rel starts with a find-pruned top-level directory.
+(def- pruned-audit-prefix-p ((rel str)) -> bool
+  (let* ((sl (bytes-find-byte-in rel 0 (len rel) 47))
+         (top (if (fx< sl 0) rel (sub rel 0 sl))))
+    (or (equal top ".git")
+        (equal top "build")
+        (equal top ".build_cache")
+        (equal top ".alien-cache"))))
 
-;; Walk slash-delimited segments under base, returning t if any prefix component is a symlink.
+;; Check whether any segment of repo-relative path rel under root is a symlink by walking
+;; via chdir/lstat one segment at a time (strictly O(len(rel)) bytes and kernel lookups).
+(def- path-has-symlink-via-chdir-p ((root str) (rel str)) -> bool (!fs-ro !exec)
+  (if (fx>= (bytes-find-byte-in rel 0 (len rel) 0) 0)
+    t
+    (let ((cs (canon-path-segs (split-byte-loop rel 47 0 (len rel) nil) nil)))
+      (cond
+        ((not (car cs)) t)
+        ((null (cdr cs)) nil)
+        (t
+         (let* ((sc (cat "cd -- \"$1\" || exit 2; shift; for seg in \"$@\"; do "
+                         "[ -L \"./$seg\" ] && exit 1; "
+                         "cd -P -- \"./$seg\" 2>/dev/null || "
+                         "{ [ -d \"./$seg\" ] && exit 2; exit 0; }; done; exit 0"))
+                (r (sh/exec-cmd (append (list "/bin/sh" "-c" sc "sh" root) (cdr cs)) "")))
+           (not (fx= (at r 0) 0))))))))
+
+;; True when any ancestor prefix or leaf component of repo-relative path rel under root
+;; is a symlink (O(len(rel)): bounded prefix probe for depth <= 8, chdir walk above 8).
+(def- path-has-symlink-component-p ((root str) (rel str)) -> bool (!fs-ro !exec)
+  (let ((cs (canon-path-segs (split-byte-loop rel 47 0 (len rel) nil) nil)))
+    (cond
+      ((not (car cs)) t)
+      ((fx> (len (cdr cs)) 8) (path-has-symlink-via-chdir-p root rel))
+      (t (check-symlink-segs root (cdr cs))))))
+
+;; Walk bounded (<= 8) clean segments under base, returning t if any prefix is a symlink.
 (def- check-symlink-segs ((base str) (segs (list str))) -> bool !fs-ro
   (if (null segs)
     nil
-    (let ((seg (car segs)))
-      (if (or (equal seg "") (equal seg "."))
-        (check-symlink-segs base (cdr segs))
-        (let ((cur (sh/path-join base seg)))
-          (if (sh/symlink-p cur) t (check-symlink-segs cur (cdr segs))))))))
+    (let ((cur (sh/path-join base (car segs))))
+      (if (sh/symlink-p cur) t (check-symlink-segs cur (cdr segs))))))
+
+;; Insert clean path segments as a symlink leaf into segment trie node in O(len(path)).
+(def- sym-trie-insert-segs ((node any) (segs (list str))) -> any
+  (cond
+    ((eq node 'sym) 'sym)
+    ((null segs) 'sym)
+    (t
+     (let* ((seg (car segs))
+            (rest (cdr segs))
+            (m (if (mapp node) node (map)))
+            (sub-node (if (has m seg) (get m seg) (map)))
+            (next-node (if (null rest) 'sym (sym-trie-insert-segs sub-node rest))))
+       (put m seg next-node)))))
+
+;; Insert normalized non-empty repo-relative symlink path rel into segment trie in O(len).
+(def- sym-trie-insert ((trie any) (rel str)) -> any
+  (if (fx= (len rel) 0)
+    trie
+    (sym-trie-insert-segs trie (split-byte-loop rel 47 0 (len rel) nil))))
+
+;; Walk rel[i..n) segment-by-segment in sym-trie; true iff any ancestor or leaf is 'sym.
+(def- sym-trie-has-prefix-loop ((node any) (rel str) (i i64) (n i64)) -> bool
+  (cond
+    ((eq node 'sym) t)
+    ((or (not (mapp node)) (fx>= i n)) nil)
+    (t
+     (let* ((sl (bytes-find-byte-in rel i n 47))
+            (end (if (fx< sl 0) n sl))
+            (nxt (if (fx< sl 0) n (fx+ sl 1)))
+            (seg (sub rel i end)))
+       (if (not (has node seg))
+         nil
+         (sym-trie-has-prefix-loop (get node seg) rel nxt n))))))
+
+;; True when rel (or any ancestor prefix) is present in sym-trie (strictly O(len(rel))).
+(def- sym-trie-has-prefix-p ((trie any) (rel str)) -> bool
+  (sym-trie-has-prefix-loop trie rel 0 (len rel)))
+
+;; True when repo-relative path rel has a symlink component under root, using sym-trie
+;; from the directory-descriptor find scan (with linear chdir walk for pruned prefixes).
+(def- audit-path-has-symlink-p ((root str) (sym-trie any) (rel str)) -> bool (!fs-ro !exec)
+  (if (pruned-audit-prefix-p rel)
+    (path-has-symlink-via-chdir-p root rel)
+    (sym-trie-has-prefix-p sym-trie rel)))
 
 ;; Read regular (non-symlink) file path, returning fallback when missing, symlink, or unreadable.
 (def- read-regular-file-or ((p str) (fallback str)) -> str (!fs-ro !try)
@@ -570,8 +641,9 @@
     (sh/read-file-or p fallback)
     fallback))
 
-;; Read regular repo-relative file rel under root, rejecting symlinks on rel or ANY ancestor directory.
-(def- read-repo-regular-file-or ((root str) (rel str) (fallback str)) -> str (!fs-ro !try)
+;; Read regular repo-relative file rel under root, rejecting symlinks on rel or ancestors.
+(def- read-repo-regular-file-or ((root str) (rel str) (fallback str))
+  -> str (!fs-ro !exec !try)
   (if (path-has-symlink-component-p root rel)
     fallback
     (read-regular-file-or (sh/path-join root rel) fallback)))
@@ -777,7 +849,8 @@
 
 ;; Resolve one imported module name (Alien dot notation "a.b" -> "a/b") to a repo-relative .aln path,
 ;; matching existing non-symlink files AND deleted paths present in changed-set cset.
-(def- resolve-import-rel ((root str) (rel-file str) (mod str) (cset (map str bool))) -> str !fs-ro
+(def- resolve-import-rel ((root str) (rel-file str) (mod str) (cset (map str bool)))
+  -> str (!fs-ro !exec)
   (let* ((mod-path (s/join-nonempty (split-byte-loop mod 46 0 (len mod) nil) "/"))
          (d (sh/dirname rel-file))
          (c1 (if (or (equal d "") (equal d ".")) (cat mod-path ".aln") (cat d "/" mod-path ".aln")))
@@ -789,7 +862,8 @@
       (t ""))))
 
 ;; Parse direct local/lib .aln imports from one file rel-file under root via One-Reader try-parse-lisp.
-(def- parse-direct-imports ((root str) (rel-file str) (cset (map str bool))) -> (list str) (!fs-ro !try)
+(def- parse-direct-imports ((root str) (rel-file str) (cset (map str bool)))
+  -> (list str) (!fs-ro !exec !try)
   (let ((txt (read-repo-regular-file-or root rel-file "")))
     (if (fx= (len txt) 0)
       nil
@@ -799,7 +873,8 @@
           nil)))))
 
 ;; Resolve each parsed module name in mods and push existing/changed paths onto acc.
-(def- resolve-mod-list ((root str) (rel-file str) (mods (list str)) (cset (map str bool)) (acc (list str))) -> (list str) !fs-ro
+(def- resolve-mod-list ((root str) (rel-file str) (mods (list str)) (cset (map str bool))
+                        (acc (list str))) -> (list str) (!fs-ro !exec)
   (if (null mods)
     (reverse acc)
     (let ((rp (resolve-import-rel root rel-file (car mods) cset)))
@@ -823,7 +898,7 @@
 ;; Single-pass memoized O(V+E) DFS across all manifest entries: returns (hit? . updated-rmemo).
 ;; rmemo stores `'hit` / `'miss` / `'visiting` so each .aln file in the repo is scanned at most ONCE total.
 (def- node-reaches-changed ((root str) (cur str) (cset (map str bool)) (rmemo (map str sym)))
-  -> (pair bool (map str sym)) (!fs-ro !try)
+  -> (pair bool (map str sym)) (!fs-ro !exec !try)
   (cond
     ((has cset cur) (cons t (put rmemo cur 'hit)))
     ((has rmemo cur) (cons (eq (get rmemo cur) 'hit) rmemo))
@@ -835,7 +910,7 @@
 
 ;; Check if any file in deps reaches cset, updating shared single-pass reachability memo rmemo.
 (def- any-dep-reaches ((root str) (deps (list str)) (cset (map str bool)) (rmemo (map str sym)))
-  -> (pair bool (map str sym)) (!fs-ro !try)
+  -> (pair bool (map str sym)) (!fs-ro !exec !try)
   (if (null deps)
     (cons nil rmemo)
     (let ((r (node-reaches-changed root (car deps) cset rmemo)))
@@ -843,7 +918,7 @@
 
 ;; Filter manifest entries to only those affected by changed paths (direct + proofs + single-pass O(V+E) imports).
 (def- select-entries ((root str) (entries (list CheckEntry)) (changed (list str)) (trusted-mode bool))
-  -> (list CheckEntry) (!fs-ro !try)
+  -> (list CheckEntry) (!fs-ro !exec !try)
   (cond
     ((null changed) nil)
     ((any-global-trigger-p changed trusted-mode) entries)
@@ -871,8 +946,9 @@
       (entry-proof-dep-paths (cdr proofs) (if (car dinfo) (collect-dep-paths (cdr dinfo) acc) acc)))))
 
 ;; Tail-recursive selector checking extracted, watched, proofs, local proof deps, and O(V+E) .aln imports.
-(def- select-entries-loop ((root str) (entries (list CheckEntry)) (cset (map str bool)) (clist (list str))
-                           (has-aln bool) (rmemo (map str sym)) (acc (list CheckEntry))) -> (list CheckEntry) (!fs-ro !try)
+(def- select-entries-loop ((root str) (entries (list CheckEntry)) (cset (map str bool))
+                           (clist (list str)) (has-aln bool) (rmemo (map str sym))
+                           (acc (list CheckEntry))) -> (list CheckEntry) (!fs-ro !exec !try)
   (if (null entries)
     (reverse acc)
     (let* ((e (car entries))
@@ -1208,9 +1284,10 @@
                       rvmods)))
       (index-manifest (cdr entries) (put ids id t) exts1 scripts1 rvmods1 dups1))))
 
-;; True when the first 1024 bytes of regular non-symlink Lean file rel contain a mechanical extraction header.
-(def- lean-file-generated-p ((root str) (rel str)) -> bool (!fs-ro !try)
-  (let ((txt (read-repo-regular-file-or root rel "")))
+;; True when the first 1024 bytes of symlink-verified regular Lean file full contain
+;; a mechanical extraction header (reuses caller's no-follow check).
+(def- lean-file-generated-verified-p ((full str)) -> bool (!fs-ro !try)
+  (let ((txt (read-regular-file-or full "")))
     (if (fx= (len txt) 0)
       nil
       (let ((head (if (fx> (len txt) 1024) (sub txt 0 1024) txt)))
@@ -1225,32 +1302,69 @@
     (s/ends-with (ascii-lower p) ".lean")
     (is-extraction-script-p p)))
 
-;; Filter path list ps by audit-kind-match-p.
-(def- filter-audit-kind ((kind sym) (ps (list str)) (acc (list str))) -> (list str)
+;; Partition git ls-files paths into (lean-paths . script-paths) in one O(N) pass.
+(def- split-git-audit-kinds ((ps (list str)) (acc-l (list str)) (acc-s (list str)))
+  -> (pair (list str) (list str))
   (if (null ps)
-    (reverse acc)
-    (filter-audit-kind kind (cdr ps)
-      (if (and (fx> (len (car ps)) 0) (audit-kind-match-p kind (car ps))) (cons (car ps) acc) acc))))
+    (cons (reverse acc-l) (reverse acc-s))
+    (let ((p (norm-rel-path (car ps))))
+      (cond
+        ((fx= (len p) 0) (split-git-audit-kinds (cdr ps) acc-l acc-s))
+        ((audit-kind-match-p 'lean p)
+         (split-git-audit-kinds (cdr ps) (cons p acc-l) acc-s))
+        ((audit-kind-match-p 'ext-script p)
+         (split-git-audit-kinds (cdr ps) acc-l (cons p acc-s)))
+        (t (split-git-audit-kinds (cdr ps) acc-l acc-s))))))
 
-;; Enumerate ALL repo files matching kind ('lean or 'ext-script) by unioning:
-;;   1) `git ls-files -z` (ALL tracked files anywhere in the repo, NEVER pruning tracked files even under .build_cache/)
-;;   2) `find -iname` (untracked/ignored non-cache files, NEVER obeying candidate .gitignore).
-;; Fails closed if either command exits non-zero; returns (ok . deduped-rel-paths).
-(def- worktree-files-for-audit ((root str) (kind sym)) -> (pair bool (list str)) (!io !fs-ro !exec !try)
-  (let* ((iname (if (eq kind 'lean) "*.lean" "*check*extraction.aln"))
-         (r-find (sh/exec-in-dir root nil
-                   (list "find" "." "(" "-path" "./.git" "-o" "-path" "./build" "-o" "-path" "./.build_cache"
-                         "-o" "-path" "./.alien-cache" ")" "-prune" "-o" "-iname" iname
-                         "(" "-type" "f" "-o" "-type" "l" ")" "-print0") ""))
-         (has-git (or (sh/dir-p (sh/path-join root ".git")) (sh/file-p (sh/path-join root ".git"))))
+;; Classify NUL-split find entries into #(sym-trie reg-lean reg-chk f-lean f-chk) in O(N).
+(def- classify-find-audit-paths ((root str) (ps (list str)) (trie any)
+                                 (reg-l (map str bool)) (reg-s (map str bool))
+                                 (fl (list str)) (fs (list str))) -> (vec any) !fs-ro
+  (if (null ps)
+    (vec trie reg-l reg-s (reverse fl) (reverse fs))
+    (let ((p (norm-rel-path (car ps))))
+      (if (fx= (len p) 0)
+        (classify-find-audit-paths root (cdr ps) trie reg-l reg-s fl fs)
+        (let ((is-l (audit-kind-match-p 'lean p))
+              (is-s (audit-kind-match-p 'ext-script p)))
+          (if (or is-l is-s)
+            (if (sh/symlink-p (sh/path-join root p))
+              (classify-find-audit-paths root (cdr ps) (sym-trie-insert trie p)
+                reg-l reg-s (if is-l (cons p fl) fl) (if is-s (cons p fs) fs))
+              (classify-find-audit-paths root (cdr ps) trie
+                (if is-l (put reg-l p t) reg-l) (if is-s (put reg-s p t) reg-s)
+                (if is-l (cons p fl) fl) (if is-s (cons p fs) fs)))
+            (classify-find-audit-paths root (cdr ps) (sym-trie-insert trie p)
+              reg-l reg-s fl fs)))))))
+
+;; Single-pass O(N) worktree scan combining one no-follow directory-descriptor find walk
+;; (all symlinks + regular *.lean / *check*extraction.aln files) with git ls-files -z.
+;; Returns #(ok sym-trie reg-lean reg-chk lean-files chk-files).
+(def- audit-worktree-scan ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+  (let* ((r-find (sh/exec-in-dir root nil
+                   (list "find" "." "(" "-path" "./.git" "-o" "-path" "./build" "-o"
+                         "-path" "./.build_cache" "-o" "-path" "./.alien-cache" ")"
+                         "-prune" "-o" "(" "-type" "l" "-o" "(" "-type" "f" "("
+                         "-iname" "*.lean" "-o" "-iname" "*check*extraction.aln" ")"
+                         ")" ")" "-print0") ""))
+         (has-git (or (sh/dir-p (sh/path-join root ".git"))
+                      (sh/file-p (sh/path-join root ".git"))))
          (r-git (if has-git
-                  (sh/exec-in-dir root nil (list "git" "-c" "core.quotepath=false" "ls-files" "-z") "")
+                  (sh/exec-in-dir root nil
+                    (list "git" "-c" "core.quotepath=false" "ls-files" "-z") "")
                   (vec 0 "" ""))))
     (if (or (not (fx= (at r-find 0) 0)) (not (fx= (at r-git 0) 0)))
-      (cons nil nil)
-      (let* ((f-raw (push-nonempty-paths (split-byte-loop (at r-find 1) 0 0 (len (at r-find 1)) nil) nil))
-             (g-raw (filter-audit-kind kind (split-byte-loop (at r-git 1) 0 0 (len (at r-git 1)) nil) nil)))
-        (cons t (dedup-strs (append g-raw f-raw) (map) nil))))))
+      (vec nil (map) (map) (map) nil nil)
+      (let* ((f-out (at r-find 1))
+             (g-out (at r-git 1))
+             (fc (classify-find-audit-paths root
+                   (split-byte-loop f-out 0 0 (len f-out) nil)
+                   (map) (map) (map) nil nil))
+             (gk (split-git-audit-kinds
+                   (split-byte-loop g-out 0 0 (len g-out) nil) nil nil))
+             (lean-all (dedup-strs (append (car gk) (at fc 3)) (map) nil))
+             (chk-all (dedup-strs (append (cdr gk) (at fc 4)) (map) nil)))
+        (vec t (at fc 0) (at fc 1) (at fc 2) lean-all chk-all)))))
 
 ;; Collect active string literals from a parsed Alien AST into HAMT set m (NEVER matching `;` comments).
 (def- ast-collect-strings ((x any) (m (map str bool))) -> (map str bool)
@@ -1273,7 +1387,7 @@
 
 ;; Read candidate check-lean-extraction.aln from bench/verify/ first; fall back to legacy tools/scripts/
 ;; ONLY when bench/verify/check-lean-extraction.aln does not exist (never when empty, symlinked, or unreadable).
-(def- read-cand-manifest-text ((root str)) -> str (!fs-ro !try)
+(def- read-cand-manifest-text ((root str)) -> str (!fs-ro !exec !try)
   (let ((p-new (sh/path-join root "bench/verify/check-lean-extraction.aln")))
     (if (or (sh/exists-p p-new) (sh/symlink-p p-new))
       (read-repo-regular-file-or root "bench/verify/check-lean-extraction.aln" "")
@@ -1293,49 +1407,76 @@
 (def- cand-manifest-mentions-p ((cand-mf (pair bool (map str bool))) (f str)) -> bool
   (and (car cand-mf) (has (cdr cand-mf) f)))
 
-;; Scan all .lean files and report any mechanically generated or *Extracted.lean file missing from exts set.
-(def- check-uncovered-lean ((root str) (files (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
-                            (errs (list str))) -> (list str) (!io !fs-ro !try)
+;; Scan all .lean files and report any forbidden symlink or uncovered generated file.
+(def- check-uncovered-lean ((root str) (files (list str)) (reg-lean (map str bool))
+                            (sym-trie any) (exts (map str bool))
+                            (cand-mf (pair bool (map str bool)))
+                            (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (if (null files)
     errs
     (let* ((f (car files))
-           (lo (ascii-lower f))
-           (full (sh/path-join root f))
-           (exists-p (sh/file-p full))
-           (is-ext-name (and (s/ends-with lo "extracted.lean")
-                             (not (s/ends-with lo "extractedproof.lean"))))
-           (is-gen (and exists-p (or is-ext-name (lean-file-generated-p root f)))))
+           (verified-reg (has reg-lean f))
+           (is-sym (if verified-reg nil (audit-path-has-symlink-p root sym-trie f))))
       (cond
-        ((or (not is-gen) (has exts f)) (check-uncovered-lean root (cdr files) exts cand-mf errs))
-        ((cand-manifest-mentions-p cand-mf f)
-         (print (cat "[TRUST-DEFER] newly registered Lean file in candidate check-lean-extraction.aln: " f))
-         (check-uncovered-lean root (cdr files) exts cand-mf errs))
+        (is-sym
+         (check-uncovered-lean root (cdr files) reg-lean sym-trie exts cand-mf
+           (cons (cat "forbidden symlink on Lean file: " f) errs)))
+        ((has exts f)
+         (check-uncovered-lean root (cdr files) reg-lean sym-trie exts cand-mf errs))
         (t
-         (check-uncovered-lean root (cdr files) exts cand-mf
-           (cons (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " f) errs)))))))
+         (let* ((full (sh/path-join root f))
+                (exists-p (or verified-reg (sh/file-p full)))
+                (lo (ascii-lower f))
+                (is-ext-name (and (s/ends-with lo "extracted.lean")
+                                  (not (s/ends-with lo "extractedproof.lean"))))
+                (is-gen (and exists-p
+                             (or is-ext-name (lean-file-generated-verified-p full)))))
+           (cond
+             ((not is-gen)
+              (check-uncovered-lean root (cdr files) reg-lean sym-trie exts cand-mf errs))
+             ((cand-manifest-mentions-p cand-mf f)
+              (print (cat "[TRUST-DEFER] newly registered Lean file in candidate"
+                          " check-lean-extraction.aln: " f))
+              (check-uncovered-lean root (cdr files) reg-lean sym-trie exts cand-mf errs))
+             (t
+              (check-uncovered-lean root (cdr files) reg-lean sym-trie exts cand-mf
+                (cons (cat "uncovered mechanically-extracted Lean file"
+                           " (add to check-lean-extraction.aln): " f) errs))))))))))
 
-;; Report any check*extraction.aln script (other than this orchestrator) missing from manifest watched/script set.
-(def- check-uncovered-scripts ((root str) (files (list str)) (scripts (map str bool)) (cand-mf (pair bool (map str bool)))
-                               (errs (list str))) -> (list str) (!io !fs-ro !try)
+;; Report any forbidden symlink or uncovered check*extraction.aln script.
+(def- check-uncovered-scripts ((root str) (files (list str)) (reg-chk (map str bool))
+                               (sym-trie any) (scripts (map str bool))
+                               (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !exec !try)
   (if (null files)
     errs
     (let* ((f (car files))
            (self-p (or (equal f "bench/verify/check-lean-extraction.aln")
                        (equal f "tools/scripts/check-lean-extraction.aln")))
            (dup-orch (and self-p (duplicate-orchestrator-p root)))
-           (exists-p (sh/file-p (sh/path-join root f))))
+           (verified-reg (has reg-chk f))
+           (is-sym (if verified-reg nil (audit-path-has-symlink-p root sym-trie f))))
       (cond
         (dup-orch
-         (check-uncovered-scripts root (cdr files) scripts cand-mf
-           (cons (cat "duplicate check-lean-extraction.aln orchestrator (remove legacy tools/scripts/check-lean-extraction.aln): " f) errs)))
-        ((or self-p (not exists-p) (has scripts f))
-         (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
+         (check-uncovered-scripts root (cdr files) reg-chk sym-trie scripts cand-mf
+           (cons (cat "duplicate check-lean-extraction.aln orchestrator"
+                      " (remove legacy tools/scripts/check-lean-extraction.aln): " f)
+                 errs)))
+        (is-sym
+         (check-uncovered-scripts root (cdr files) reg-chk sym-trie scripts cand-mf
+           (cons (cat "forbidden symlink on extraction check script: " f) errs)))
+        ((or self-p
+             (has scripts f)
+             (not (or verified-reg (sh/file-p (sh/path-join root f)))))
+         (check-uncovered-scripts root (cdr files) reg-chk sym-trie scripts cand-mf errs))
         ((cand-manifest-mentions-p cand-mf f)
-         (print (cat "[TRUST-DEFER] newly registered check script in candidate check-lean-extraction.aln: " f))
-         (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
+         (print (cat "[TRUST-DEFER] newly registered check script in candidate"
+                     " check-lean-extraction.aln: " f))
+         (check-uncovered-scripts root (cdr files) reg-chk sym-trie scripts cand-mf errs))
         (t
-         (check-uncovered-scripts root (cdr files) scripts cand-mf
-           (cons (cat "uncovered extraction check script (add to check-lean-extraction.aln): " f) errs)))))))
+         (check-uncovered-scripts root (cdr files) reg-chk sym-trie scripts cand-mf
+           (cons (cat "uncovered extraction check script"
+                      " (add to check-lean-extraction.aln): " f) errs)))))))
 
 ;; Extract all quoted repo paths of generated bridge modules from bench/verify/run_verify.aln.
 (def- scan-rv-generated-paths ((lines (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
@@ -1368,35 +1509,44 @@
 
 ;; Verify every manifest entry's extracted files, scripts, and watched paths exist as regular files/dirs (not symlinks).
 ;; In --trusted-mode when cand-mf parsed cleanly, a removed path also dropped from cand-mf AST emits [TRUST-DEFER].
-(def- check-manifest-paths-exist ((root str) (entries (list CheckEntry)) (cand-mf (pair bool (map str bool)))
-                                  (errs (list str))) -> (list str) (!io !fs-ro)
+(def- check-manifest-paths-exist ((root str) (sym-trie any) (entries (list CheckEntry))
+                                  (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !exec)
   (if (null entries)
     errs
     (let* ((e (car entries))
            (id (checkentry-id e))
-           (e1 (check-paths-list-exist root id "extracted" (checkentry-extracted e) cand-mf errs))
-           (e2 (check-paths-list-exist root id "watched" (checkentry-watched e) cand-mf e1))
-           (e3 (check-paths-list-exist root id "proof" (checkentry-proofs e) cand-mf e2)))
-      (check-manifest-paths-exist root (cdr entries) cand-mf e3))))
+           (e1 (check-paths-list-exist root sym-trie id "extracted"
+                 (checkentry-extracted e) cand-mf errs))
+           (e2 (check-paths-list-exist root sym-trie id "watched"
+                 (checkentry-watched e) cand-mf e1))
+           (e3 (check-paths-list-exist root sym-trie id "proof"
+                 (checkentry-proofs e) cand-mf e2)))
+      (check-manifest-paths-exist root sym-trie (cdr entries) cand-mf e3))))
 
 ;; Check that each repo-relative file or directory prefix in ps exists under root with zero symlink components.
-(def- check-paths-list-exist ((root str) (id str) (role str) (ps (list str)) (cand-mf (pair bool (map str bool)))
-                              (errs (list str))) -> (list str) (!io !fs-ro)
+(def- check-paths-list-exist ((root str) (sym-trie any) (id str) (role str) (ps (list str))
+                              (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !exec)
   (if (null ps)
     errs
     (let* ((p (car ps))
            (full (sh/path-join root p))
-           (is-sym (path-has-symlink-component-p root p))
+           (is-sym (audit-path-has-symlink-p root sym-trie p))
            (ok (and (not is-sym) (if (s/ends-with p "/") (sh/dir-p full) (sh/file-p full))))
            (removed-in-cand (and (car cand-mf) (not (cand-manifest-mentions-p cand-mf p))))
            (errs1 (cond
-                    (is-sym (cons (cat "manifest entry '" id "' forbidden symlink on " role " path: " p) errs))
+                    (is-sym
+                     (cons (cat "manifest entry '" id "' forbidden symlink on "
+                                role " path: " p)
+                           errs))
                     (ok errs)
                     (removed-in-cand
-                     (print (cat "[TRUST-DEFER] base manifest path removed in candidate check-lean-extraction.aln (" id "): " p))
+                     (print (cat "[TRUST-DEFER] base manifest path removed in candidate"
+                                 " check-lean-extraction.aln (" id "): " p))
                      errs)
                     (t (cons (cat "manifest entry '" id "' missing " role " path: " p) errs)))))
-      (check-paths-list-exist root id role (cdr ps) cand-mf errs1))))
+      (check-paths-list-exist root sym-trie id role (cdr ps) cand-mf errs1))))
 
 ;; Format duplicate manifest ID errors into a list of diagnostic strings.
 (def- dup-id-errs ((dups (list str)) (acc (list str))) -> (list str)
@@ -1407,24 +1557,34 @@
 ;; Run the complete fail-closed manifest self-audit; returns list of error strings (nil = PASS).
 ;; In --trusted-mode when cand-mf-edited is true, active AST string literals in candidate check-lean-extraction.aln
 ;; permit [TRUST-DEFER] on domain additions/renames/deletions (comments & unparseable manifests fail closed).
-(def- audit-manifest ((root str) (entries (list CheckEntry)) (cand-mf-edited bool)) -> (list str) (!io !fs-ro !exec !try)
+(def- audit-manifest ((root str) (entries (list CheckEntry)) (cand-mf-edited bool))
+  -> (list str) (!io !fs-ro !exec !try)
   (let* ((idx (index-manifest entries (map) (map) (map) (map) nil))
          (exts (at idx 1))
          (scripts (at idx 2))
          (dups (at idx 4))
+         (scan (audit-worktree-scan root))
+         (scan-ok (at scan 0))
+         (sym-trie (at scan 1))
+         (reg-lean (at scan 2))
+         (reg-chk (at scan 3))
+         (lean-files (at scan 4))
+         (chk-files (at scan 5))
          (cand-mf-txt (if cand-mf-edited (read-cand-manifest-text root) ""))
          (cand-mf (parse-cand-manifest-strings cand-mf-txt))
          (e0 (dup-id-errs dups nil))
-         (e1 (check-manifest-paths-exist root entries cand-mf e0))
-         (r-lean (worktree-files-for-audit root 'lean))
-         (r-chk (worktree-files-for-audit root 'ext-script))
-         (e2 (if (car r-lean)
-               (check-uncovered-lean root (cdr r-lean) exts cand-mf e1)
-               (cons "find/git-ls *.lean failed during --check-manifest" e1)))
-         (e3 (if (car r-chk)
-               (check-uncovered-scripts root (cdr r-chk) scripts cand-mf e2)
-               (cons "find/git-ls check*extraction.aln failed during --check-manifest" e2)))
-         (rv-txt (read-repo-regular-file-or root "bench/verify/run_verify.aln" ""))
+         (e1 (if scan-ok
+               (check-manifest-paths-exist root sym-trie entries cand-mf e0)
+               (cons "find/git-ls worktree scan failed during --check-manifest" e0)))
+         (e2 (if scan-ok
+               (check-uncovered-lean root lean-files reg-lean sym-trie exts cand-mf e1)
+               e1))
+         (e3 (if scan-ok
+               (check-uncovered-scripts root chk-files reg-chk sym-trie scripts cand-mf e2)
+               e2))
+         (rv-rel "bench/verify/run_verify.aln")
+         (rv-ok (and scan-ok (not (audit-path-has-symlink-p root sym-trie rv-rel))))
+         (rv-txt (if rv-ok (read-regular-file-or (sh/path-join root rv-rel) "") ""))
          (e4 (if (fx= (len rv-txt) 0)
                (cons "cannot read bench/verify/run_verify.aln during --check-manifest" e3)
                (scan-rv-generated-paths (s/split-lines rv-txt) exts cand-mf e3))))
@@ -1451,7 +1611,7 @@
 
 ;; Stage alienpic_privacy driver in tmp-dir/mvc_cert using JSON-escaped output path (zero raw interpolation).
 (def- stage-mvc-job ((id str) (root str) (lib-dir str) (alien-bin str) (tool-path str) (tmp-dir str))
-  -> (? any) (!fs !fs-ro !try)
+  -> (? any) (!fs !fs-ro !exec !try)
   (let* ((mdir (sh/path-join tmp-dir "mvc_cert"))
          (_mk (sh/mkdir-p mdir))
          (c1 (read-repo-regular-file-or root "examples/alienpic/mvc/alienpic_privacy.aln" ""))
@@ -1514,7 +1674,7 @@
 ;; import is NEW/MODIFIED relative to trusted scripts-root AND defines `(defmacro ...)` (or fails AST parse).
 ;; Byte-identical base files already reviewed on scripts-root are trusted (their transitive imports are still traced!).
 (def- node-has-defmacro ((root str) (scripts-root str) (cur str) (dmemo (map str sym)))
-  -> (pair bool (map str sym)) (!fs-ro !try)
+  -> (pair bool (map str sym)) (!fs-ro !exec !try)
   (cond
     ((has dmemo cur) (cons (eq (get dmemo cur) 'hit) dmemo))
     ((not (s/ends-with cur ".aln")) (cons nil (put dmemo cur 'miss)))
@@ -1540,7 +1700,7 @@
 
 ;; Check whether any path in deps or its transitive .aln import closure has a new/modified defmacro (memoized O(V+E)).
 (def- any-dep-has-defmacro ((root str) (scripts-root str) (deps (list str)) (dmemo (map str sym)))
-  -> (pair bool (map str sym)) (!fs-ro !try)
+  -> (pair bool (map str sym)) (!fs-ro !exec !try)
   (if (null deps)
     (cons nil dmemo)
     (let ((r (node-has-defmacro root scripts-root (car deps) dmemo)))
@@ -1572,8 +1732,9 @@
 ;; Build sh/run-parallel JobSpec list for all selected entries (runs validators strictly from scripts-root).
 (def- build-job-specs ((entries (list CheckEntry)) (root str) (scripts-root str) (lib-dir str)
                        (alien-bin str) (runner str) (alien-lean str) (tool-path str)
-                       (tmp-dir str) (trusted-mode bool) (cand-mf (pair bool (map str bool))) (dmemo (map str sym))
-                       (acc (list any))) -> (list any) (!io !fs !fs-ro !try)
+                       (tmp-dir str) (trusted-mode bool) (cand-mf (pair bool (map str bool)))
+                       (dmemo (map str sym)) (acc (list any)))
+  -> (list any) (!io !fs !fs-ro !exec !try)
   (if (null entries)
     (reverse acc)
     (let* ((e (car entries))
