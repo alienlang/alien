@@ -1203,7 +1203,7 @@
 ;; Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 (def xa-air-opt-l-o2-post (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
-    (xa-air-opt-l-demanded-mask-fn (xa-air-opt-l-idx-disp-fn (xa-air-opt-l-ovf-cse-fn (xa-air-opt-l-shl-factor-fn (xa-air-opt-l-norm-idx-fn fn)))))))
+    (xa-air-opt-l-dm-sext-zext-fn (xa-air-opt-l-demanded-mask-fn (xa-air-opt-l-idx-disp-fn (xa-air-opt-l-ovf-cse-fn (xa-air-opt-l-shl-factor-fn (xa-air-opt-l-norm-idx-fn fn))))))))
 ;; Lattice meet of two slot facts ('top = seed, nil = unknown, else exact fact match).
 (def- xa-air-opt-h-mv-meet1 (a b)
   (cond
@@ -2916,7 +2916,7 @@
   (if (fx>= i n) m
     (let* ((r0 (xa-air-opt-sf-pu s i n 0 nil)) (pi (car r0)) (i1 (fx+ (cdr r0) 1)) (r1 (if (fx< i1 n) (xa-air-opt-sf-pu s i1 n 0 nil) (cons -1 n))) (i2 (fx+ (cdr r1) 1))
            (r2 (if (fx< i2 n) (xa-air-opt-sf-pu s i2 n 0 nil) (cons -1 n))) (i3 (fx+ (cdr r2) 1)) (r3 (if (fx< i3 n) (xa-air-opt-sf-pu s i3 n 0 nil) (cons -1 n)))
-           (ok (and (fx= (car r3) 0) (fx>= (car r2) 0) (fx>= pi 0) (fx< pi (xa-list-len b0-ps))
+           (ok (and (or (fx= (car r3) 0) (fx= (car r3) 300)) (fx>= (car r2) 0) (fx>= pi 0) (fx< pi (xa-list-len b0-ps))
                     (let ((p (nth pi b0-ps))) (and (equal (str (xa-air-v-param-type p)) "val") (xa-air-opt-licm-tag-p (xa-air-v-param-facts p) "fix"))))))
       (xa-air-opt-sf-ipa-ub s (fx+ (cdr r3) 1) n b0-ps (if ok (put m (cat "ubp:" (xa-air-v-param-name (nth pi b0-ps))) t) m)))))
 ;; True when AIR-L instruction `di` produces a single `i64` result (blocks narrow `i8`/`i16`/`i32` wraparound in `xa-air-r3mb-idx-ub`).
