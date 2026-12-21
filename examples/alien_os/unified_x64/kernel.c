@@ -52,11 +52,10 @@ struct percpu percpu[MAX_CPUS];
 u8 st[ST_LEN] __attribute__((aligned(64))), mbox[MBOX_LEN] __attribute__((aligned(64)));
 volatile u32 sched_lock, print_lock;
 volatile u64 flag_leaks;
-u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
-u64 g_max_vcpu_tsc_skew_us, g_max_vcpu_tsc_rtt_us;
+u64 kglob[16];
 i64 g_ap_tsc_offset_cyc[MAX_CPUS];
 static _Alignas(8) struct kern_ctl kctl;
-static u64 ncpu_req, fpu_size, shared_frame, sh_full[512], sh_ipi[512];
+static u64 shared_frame, sh_full[512], sh_ipi[512];
 static _Alignas(4096) u64 kernel_pt[3][512];
 static _Alignas(16) u64 gdt[MAX_CPUS][9];
 static _Alignas(16) u8 tss[MAX_CPUS][104], idt[256][16], rsp0_stacks[MAX_CPUS][16384],
@@ -84,8 +83,6 @@ void *memcpy(void *dst, const void *src, size_t len) {
   __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
   return dst;
 }
-u64 rdtsc(void) { return (u64)uk_rdtsc(); }
-void invlpg(u64 va) { __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory"); }
 unsigned cpu_id(void) {
   u64 c;
   __asm__ volatile("mov %%gs:8, %0" : "=r"(c));
@@ -96,7 +93,6 @@ void spin_lock(volatile u32 *l) {
     while (*l)
       __asm__ volatile("pause" ::: "memory");
 }
-void spin_unlock(volatile u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
 u64 spin_lock_irqsave(volatile u32 *l) {
   u64 rf;
   __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf)::"memory");
@@ -108,18 +104,6 @@ void spin_unlock_irqrestore(volatile u32 *l, u64 rf) {
   if (rf & 0x200ull)
     __asm__ volatile("sti" ::: "memory");
 }
-u64 g64(const u8 *p, u64 o) {
-  u64 v;
-  memcpy(&v, p + o, 8);
-  return v;
-}
-u32 g32(const u8 *p, u64 o) {
-  u32 v;
-  memcpy(&v, p + o, 4);
-  return v;
-}
-void p64(u8 *p, u64 o, u64 v) { memcpy(p + o, &v, 8); }
-void p32(u8 *p, u64 o, u32 v) { memcpy(p + o, &v, 4); }
 u64 clock_ns(void) {
   u64 w[5] = {rdtsc(), boot_tsc, tsc_khz, 0, 15};
   return (u64)kc6_leaf_call(0, 0, 0, 0, (u8 *)w, sizeof w);
@@ -188,73 +172,60 @@ _Noreturn void panic(const char *why) {
   poweroff(1);
 }
 
-/* ---- Unified HW/ISA trampoline driving MIR-verified kc6_kern_step ---- */
+/* ---- Unified HW/ISA trampoline driving MIR-verified kc7_kern_step / kc7_shell_kern ---- */
 i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out_extra) {
-  static u64 *const gv[11] = {&tsc_khz,  &lapic_khz, &ncpu,          &xsave_mode,
-                              &xcr0_val, &pcid_on,   &cr4_prot_bits, &capstone_mode,
-                              &ncpu_req, &fpu_size,  &boot_tsc};
-  static const u8 ltab[11][3] = {
-      {3, 7, 109}, {0, 0, 0},   {7, 3, 111}, {4, 7, 110}, {2, 7, 112}, {0, 8, 114},
-      {0, 0, 0},   {0, 1, 115}, {9, 8, 116}, {7, 8, 108}, {7, 8, 107},
-  };
-  static const void *const kpa[15] = {__kernel_text_start,
-                                      __kernel_text_end,
-                                      __kernel_ro_end,
-                                      __alien_leaves_vma,
-                                      __alien_leaves_end,
-                                      kernel_pt[0],
-                                      kernel_pt[1],
-                                      kernel_pt[2],
-                                      kernel_pdpt,
-                                      kernel_pd_mmio,
-                                      0,
-                                      0,
-                                      ist_stacks,
-                                      rsp0_stacks,
-                                      tss};
-  static const u8 smap[9] = {4, 1, 7, 10, 11, 12, 13, 14, 9};
-  u64 km[15], ctx[128] = {mode, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a0, a1};
-  for (unsigned i = 0; i < 15; ++i)
-    km[i] = (u64)(uintptr_t)kpa[i];
-  km[10] = kernel_pml4[0];
-  km[11] = kernel_pdpt[3];
-  for (unsigned i = 0; i < 11; ++i)
-    ctx[50 + i] = *gv[i];
-  ctx[61] = (u64)(uintptr_t)kernel_pml4;
-  ctx[62] = (u64)(uintptr_t)syscall_entry;
-  ctx[63] = kernel_pt[0][0];
-  if (mode == 18) {
-    ctx[0] = 0;
-    ctx[119] = ncpu;
-    ctx[120] = lapic_khz;
-    ctx[121] = tsc_khz;
-    ctx[122] = ((xcr0_val & 4) ? AOS_HW_AVX : 0) | (xsave_mode ? AOS_HW_XSAVE : 0);
-    ctx[123] = cr4_prot_bits;
-  }
-  u8 *tp[15] = {(u8 *)&kctl,
-                st,
-                mbox,
-                LAPIC,
-                (u8 *)doms,
-                (u8 *)f,
-                (u8 *)line,
-                (u8 *)percpu,
-                (u8 *)(ctx + 32),
-                (u8 *)(ctx + 40),
-                caps_all,
-                objs,
-                (u8 *)(ctx + 64),
-                (u8 *)ctx,
-                (u8 *)(ctx + 96)};
-  i64 tl[15] = {sizeof kctl,     ST_LEN,   MBOX_LEN,      LAPIC_LEN, sizeof doms,
-                f ? 176 : 0,     (i64)cap, sizeof percpu, 104,       48,
-                sizeof caps_all, OBJS_LEN, 256,           512,       64};
+  static const void *const kpa[8] = {__kernel_text_start, __kernel_text_end,  __kernel_ro_end,
+                                     __alien_leaves_vma,  __alien_leaves_end, kernel_pdpt,
+                                     ist_stacks,          rsp0_stacks};
   int sh = mode == 18;
+  u64 ctx[168] = {sh ? 0 : mode,
+                  [13] = a0,
+                  [14] = a1,
+                  [61] = (u64)(uintptr_t)kernel_pml4,
+                  [62] = (u64)(uintptr_t)syscall_entry,
+                  [63] = kernel_pt[0][0],
+                  [133] = (u64)(uintptr_t)kernel_pt[0],
+                  [137] = (u64)(uintptr_t)kernel_pd_mmio,
+                  [138] = kernel_pml4[0],
+                  [139] = kernel_pdpt[3],
+                  [142] = (u64)(uintptr_t)tss,
+                  [143] = (u64)sh,
+                  [144] = f ? 176 : 0,
+                  [145] = cap,
+                  [160] = (u64)(uintptr_t)percpu};
+  for (unsigned i = 0; i < 5; ++i)
+    ctx[128 + i] = (u64)(uintptr_t)kpa[i];
+  ctx[136] = (u64)(uintptr_t)kpa[5];
+  ctx[140] = (u64)(uintptr_t)kpa[6];
+  ctx[141] = (u64)(uintptr_t)kpa[7];
+  memcpy(ctx + 50, kglob, 11 * 8);
+  u8 *const base[19] = {(u8 *)&kctl,
+                        st,
+                        mbox,
+                        LAPIC,
+                        (u8 *)doms,
+                        (u8 *)f,
+                        (u8 *)line,
+                        (u8 *)percpu,
+                        caps_all,
+                        objs,
+                        (u8 *)ctx,
+                        (u8 *)gdt,
+                        (u8 *)tss,
+                        (u8 *)idt,
+                        (u8 *)kernel_pt,
+                        (u8 *)kernel_pd,
+                        (u8 *)kernel_pd_mmio,
+                        (u8 *)sh_full,
+                        (u8 *)sh_ipi};
+  const i64 auxl[7] = {sizeof kctl, ST_LEN,      MBOX_LEN, LAPIC_LEN,
+                       sizeof doms, f ? 176 : 0, (i64)cap};
   u64 *c = sh ? (ctx + 106) : (ctx + 5), *rvp = sh ? (ctx + 113) : (ctx + 12), *a = ctx + 96;
   for (i64 act;;) {
     u64 sel = ctx[4] < 7u ? ctx[4] : 0u;
-    act = sh ? kc5_shell_kern((u8 *)doms, sizeof doms, st, ST_LEN, (u8 *)ctx, sizeof ctx)
-             : kc6_kern_step((u8 *)percpu, sizeof percpu, (u8 *)ctx, sizeof ctx, tp[sel], tl[sel]);
+    act = sh ? kc7_shell_kern((u8 *)doms, sizeof doms, st, ST_LEN, (u8 *)ctx, sizeof ctx)
+             : kc7_kern_step((u8 *)percpu, sizeof percpu, (u8 *)ctx, sizeof ctx, base[sel],
+                             auxl[sel]);
     if (act == 0) {
       if (out_extra)
         *out_extra = ctx[15];
@@ -286,17 +257,13 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
           ctx[32 + k] = r[k];
       }
     } else if (act == 2) {
-      u64 v = 0;
-      if (c[0] == 0) {
-        __asm__ volatile("mov %%cr0, %0" : "=r"(v));
-        *rvp = v;
-      } else if (c[0] == 1) {
-        __asm__ volatile("mov %%cr2, %0" : "=r"(v));
-        *rvp = v;
-      } else if (c[0] == 2) {
-        __asm__ volatile("mov %%cr4, %0" : "=r"(v));
-        *rvp = v;
-      } else if (c[0] == 3)
+      if (c[0] == 0)
+        __asm__ volatile("mov %%cr0, %0" : "=r"(*rvp));
+      else if (c[0] == 1)
+        __asm__ volatile("mov %%cr2, %0" : "=r"(*rvp));
+      else if (c[0] == 2)
+        __asm__ volatile("mov %%cr4, %0" : "=r"(*rvp));
+      else if (c[0] == 3)
         __asm__ volatile("mov %0, %%cr3" : : "r"(c[1]) : "memory");
       else if (c[0] == 4)
         __asm__ volatile("mov %0, %%cr4" : : "r"(c[1]) : "memory");
@@ -332,12 +299,8 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
         *rvp = self == (u64)(uintptr_t)&percpu[c[1]] && idx == c[1];
       }
     } else if (act == 3) {
-      if (c[0] == 0)
-        spin_lock(&sched_lock);
-      else if (c[0] == 1)
-        spin_unlock(&sched_lock);
-      else if (c[0] == 2)
-        spin_lock(&print_lock);
+      if (c[0] <= 2)
+        c[0] == 1 ? spin_unlock(&sched_lock) : spin_lock(c[0] ? &print_lock : &sched_lock);
       else if (c[0] == 3) {
         if ((i64)c[1] != (i64)c[2]) {
           if ((i64)c[1] >= 0)
@@ -353,16 +316,17 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
         *rvp = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
       }
     } else if (act == 4) {
-      if (c[0] == 24)
-        *rvp = (u64)kc6_leaf_call(tp[smap[c[1]]], tl[smap[c[1]]], tp[smap[c[2]]], tl[smap[c[2]]],
-                                  (u8 *)(c + 3), 32);
-      else if (c[0] == 0) {
+      if (ctx[146] <= 1) {
+        u8 *pa = base[ctx[148]] + ctx[149], *pb = base[ctx[151]] + ctx[152],
+           *pc = base[ctx[154]] + ctx[155];
+        *rvp = (u64)(ctx[146]
+                         ? kc6_tri_call(pa, (i64)ctx[150], pb, (i64)ctx[153], pc, (i64)ctx[156])
+                         : kc6_leaf_call(pa, (i64)ctx[150], pb, (i64)ctx[153], pc, (i64)ctx[156]));
+      } else if (c[0] == 0) {
         u8 *cmd = c[1] ? (u8 *)(uintptr_t)c[1] : 0;
         i64 cl = 0;
-        if (cmd)
-          while (cmd[cl])
-            ++cl;
-        ctx[35] = 106;
+        while (cmd && cmd[cl])
+          ++cl;
         *rvp = (u64)kc6_leaf_call((u8 *)(uintptr_t)boot_info, 56, cmd, cmd ? cl + 1 : 0,
                                   (u8 *)(ctx + 32), 32);
       } else if (c[0] == 1) {
@@ -372,81 +336,30 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
                                          isr_20,    isr_21, isr_48, isr_64, isr_65, isr_80, isr_81,
                                          isr_82,    isr_83, isr_255};
         ctx[12] = (u64)kc6_op(idt, sizeof idt, (void *)addrs, sizeof addrs, 0, 0, 100);
-      } else if (c[0] == 3) {
-        percpu[c[1]].self = &percpu[c[1]];
-        percpu[c[1]].kstack = (u64)kc6_pack_meta((const u8 *)km, sizeof km, (u8 *)ctx, sizeof ctx,
-                                                 (i64)(2 | (c[1] << 8)));
-        *rvp = (u64)kc6_leaf_call((u8 *)gdt[c[1]], sizeof gdt[0], tss[c[1]], sizeof tss[0],
-                                  (u8 *)(ctx + 32), 40);
-      } else if (c[0] == 4) {
-        (void)kc6_pack_meta((const u8 *)km, sizeof km, (u8 *)ctx, sizeof ctx, 3);
-        *rvp =
-            (u64)kc6_leaf_call((u8 *)idt, sizeof idt, (u8 *)tss, sizeof tss, (u8 *)(ctx + 64), 184);
-      } else if (c[0] == 21) {
-        (void)kc6_pack_meta((const u8 *)km, sizeof km, (u8 *)ctx, sizeof ctx, (i64)(c[1] << 8));
-        *rvp = kc6_leaf_call((u8 *)kernel_pt, sizeof kernel_pt, (u8 *)kernel_pd, sizeof kernel_pd,
-                             (u8 *)(ctx + 32), 88) != 0;
-      } else if (c[0] == 22)
-        *rvp = kc6_op(kernel_pd_mmio, sizeof kernel_pd_mmio, 0, 0, 4, 0, 105) == 0;
-      else if (c[0] == 23) {
-        (void)kc6_pack_meta((const u8 *)km, sizeof km, (u8 *)ctx, sizeof ctx, 1);
-        *rvp = kc6_leaf_call((u8 *)kernel_pd, sizeof kernel_pd, (u8 *)kernel_pd_mmio,
-                             sizeof kernel_pd_mmio, (u8 *)(ctx + 32), 64) == 1;
       } else if (c[0] == 5)
         ctx[12] = (u64)sched_tick(st, ST_LEN, f, CTX_BYTES, (i64)c[1]);
       else if (c[0] == 6)
         ctx[12] = (u64)sched_fault(st, ST_LEN, f, CTX_BYTES, (i64)c[1], (i64)c[2]);
       else if (c[0] == 7)
         (void)tlb_ack(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)c[1], (i64)c[2]);
-      else if (c[0] == 8)
+      else
         ctx[12] = (u64)ipi_send(LAPIC, LAPIC_LEN, (i64)c[1], (i64)c[2]);
-      else if (c[0] == 9 || c[0] == 11) {
-        if (c[0] == 9) {
-          kctl.req_op_a = c[1];
-          kctl.req_arg = c[2];
-        }
-        *rvp = (u64)kc6_tri_call((u8 *)&kctl, sizeof kctl,
-                                 c[0] == 11 ? (u8 *)&percpu[c[1]] : (u8 *)percpu,
-                                 c[0] == 11 ? sizeof percpu[0] : sizeof percpu, LAPIC, LAPIC_LEN);
-      } else {
-        const u8 *e = ltab[c[0] - 10];
-        if (e[2] == 112) {
-          u64 sq[2] = {c[1], 112};
-          *rvp =
-              (u64)kc6_leaf_call(mbox, MBOX_LEN, (u8 *)percpu, sizeof percpu, (u8 *)sq, sizeof sq);
-          ctx[32] = sq[0];
-        } else
-          *rvp = (u64)kc6_op(tp[e[0]], tl[e[0]], tp[e[1]], tl[e[1]], c[1],
-                             e[2] == 110 ? (u64)(uintptr_t)kernel_pml4 : c[2], e[2]);
-      }
     } else if (act == 5) {
       if (c[0] == 0)
-        (void)kdom_dir(8, 0, 0, 0, 0, 0);
+        (void)kdom_dir(c[1], 0, 0, 0, 0, 0);
       else if (c[0] == 1)
-        (void)kdev_dir(2, 0, 0, 0, 0, 0, 0);
+        *rvp = (u64)kdev_dir(c[1], c[2], c[3], c[4], c[5], 0, 0);
       else if (c[0] == 2)
         capstone_boot_stage1();
       else if (c[0] == 3)
         capstone_timer_tick();
-      else if (c[0] == 4) {
-        u64 dx[64] = {5, 0, 0, 0, 0, 0, 0, c[1], capstone_mode};
-        (void)kdev_exec(0, dx, 0, 0, 0, 0, 0);
-      } else if (c[0] == 5)
+      else if (c[0] == 5)
         domain_fault(f, c[1]);
-      else if (c[0] == 6) {
-        if (c[1] == 2)
-          ctx[38] = (ctx[33] == 6 && ctx[35] >= km[3] && ctx[35] < km[4]) ? 1ull : 0ull;
-        emit_fmt(c[1] == 1 ? 1 : 0, percpu, sizeof percpu, ctx + 32, c[1] == 1 ? 96 : 56, 0, 0);
-      } else if (c[0] == 7)
+      else if (c[0] == 7)
         poweroff((int)c[1]);
-      else if (c[0] == 8) {
-        if (sh) {
-          u8 eb[64];
-          (void)kc6_op(eb, 64, 0, 0, 0, c[1], 122);
-          panic((const char *)eb);
-        }
+      else if (c[0] == 8)
         panic((const char *)(ctx + 32));
-      } else if (c[0] == 9)
+      else if (c[0] == 9)
         shell_loop();
       else if (c[0] == 10) {
         void (*fn)(unsigned, void *) = __atomic_load_n(&g_s1_par_fn, __ATOMIC_ACQUIRE);
@@ -455,48 +368,28 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
         if (c[1])
           __atomic_add_fetch(&kctl.s1_done, 1, __ATOMIC_RELEASE);
       } else if (c[0] == 11) {
-        for (unsigned i = 0; i < 11; ++i)
-          *gv[i] = ctx[50 + i];
+        memcpy(kglob, ctx + 50, 11 * 8);
         g_max_vcpu_tsc_skew_us = ctx[32];
         g_max_vcpu_tsc_rtt_us = ctx[33];
         ctx[63] = kernel_pt[0][0];
-      } else if (c[0] == 12)
-        *rvp = (u64)kdev_dir(14, 0, 0, 0, 0, 0, 0);
-      else if (c[0] == 13)
+      } else if (c[0] == 13)
         g_ap_tsc_offset_cyc[c[1]] = (i64)c[2];
       else if (c[0] == 14) {
-        emit_fmt(18, 0, 0, 0, 0, &c[1], 8);
-        if (c[1] == 1)
-          poweroff(0);
-        if (c[1] == 2) {
-          __asm__ volatile("int $2" ::: "memory");
-          panic("NMI");
-        }
+        __asm__ volatile("int $2" ::: "memory");
+        panic("NMI");
       } else if (c[0] == 16)
         *rvp = (u64)kern_exec(c[1], c[2], c[1] == 12 ? cpu_id() : c[3], 0,
                               c[1] == 10 ? (char *)(ctx + 64) : 0, 256, c[1] == 7 ? &ctx[13] : 0);
       else if (c[0] == 17) {
-        if (c[1] == 0) {
-          (void)kdom_dir(10, 0, 0, 0, 0, 0);
-          (void)kern_exec(14, 0, 0, 0, 0, 0, 0);
-        } else if (c[1] == 9 || c[1] == 10)
-          (void)kdev_dir(c[1] == 9 ? 11 : 15, 0, 0, 0, 0, 0, 0);
-        else if (c[1] == 4) {
+        if (c[1] == 4) {
           p64(mbox, 24, c[2]);
           sched_start_aps((u32)c[2], lapic_khz);
-        } else {
-          u64 av[3] = {c[1] == 1 ? c[2] : a[4], c[1] == 1 ? 0 : a[5], c[1] == 1 ? 0 : a[6]};
-          int pr = c[1] == 3 && a[7] < ST_ND ? (int)a[7] : -1;
-          i64 d = c[1] == 3 && c[2] ? stage_spawn(a[0], a[1], -1, (u32)a[2], (u32)a[3], av, pr)
-                                    : dom_spawn(img_bench, (u64)(img_bench_end - img_bench), -1,
-                                                c[1] == 1 ? 0 : (u32)a[2],
-                                                (u32)(c[1] == 1 ? c[3] : a[3]), av, pr);
-          if (c[1] == 1) {
-            if (d < 0 || (c[4] && d != (i64)c[4] - 1))
-              panic("domain index");
-          } else
-            emit_fmt(5, doms, sizeof doms, &d, 8, 0, 0);
-        }
+        } else
+          *rvp = (u64)(c[1] == 3 && c[2]
+                           ? stage_spawn(a[0], a[1], -1, (u32)ctx[152], (u32)ctx[153], ctx + 148,
+                                         (int)ctx[151])
+                           : dom_spawn(img_bench, (u64)(img_bench_end - img_bench), -1,
+                                       (u32)ctx[152], (u32)ctx[153], ctx + 148, (int)ctx[151]));
       } else if (c[0] == 18) {
         u64 *cw =
             c[1] <= 2 ? dom_user_word((unsigned)c[2], U_CTRL + 8ull * (c[1] == 0 ? c[3] : 0)) : 0;
@@ -518,20 +411,15 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
         else if (c[1] == 6)
           *rvp = (u64)cap_check(caps_all + c[2] * CAPS_DOM, CAPS_DOM, objs, OBJS_LEN, CAP_SHARED,
                                 AOS_R_USE);
-        else if (c[1] == 7) {
+        else {
           if (!shared_frame && !(shared_frame = frame_alloc(0xfd)))
             panic("shared frame");
           p64((u8 *)(uintptr_t)shared_frame, 0, 0x5a5a5a5a5a5a5a5aull);
-        } else if (c[1] == 8)
-          emit_fmt(17, sh_full, (i64)(ctx[7] * 8), sh_ipi, (i64)(ctx[7] * 8), ctx + 64, 56);
-        else {
-          sh_full[c[2]] = c[3];
-          sh_ipi[c[2]] = c[4];
         }
       }
     } else if (act == 6)
-      emit_fmt((i64)c[0], tp[smap[c[1]]], c[0] == 8 ? 0 : tl[smap[c[1]]], tp[smap[c[2]]] + c[3],
-               c[4] ? (i64)c[4] : tl[smap[c[2]]], c[6] ? tp[smap[c[5]]] : 0, (size_t)c[6]);
+      emit_fmt((i64)c[0], base[ctx[148]] + ctx[149], (i64)ctx[150], base[ctx[151]] + ctx[152],
+               (i64)ctx[153], ctx[156] ? (base[ctx[154]] + ctx[155]) : 0, (size_t)ctx[156]);
   }
 }
 
@@ -541,12 +429,6 @@ void stage1_par_run(void (*fn)(unsigned cpu, void *ctx), void *ctx) {
   (void)kern_exec(11, 0, 0, 0, 0, 0, 0);
   __atomic_store_n(&g_s1_par_fn, 0, __ATOMIC_RELEASE);
 }
-void kick_cpu(unsigned c) { (void)kern_exec(12, c, cpu_id(), 0, 0, 0, 0); }
-void sched_start_aps(u32 mask, u64 count) { (void)kern_exec(13, mask, count, 0, 0, 0, 0); }
-void resched_locked(u64 *f, unsigned c) { (void)kern_exec(4, c, 0, f, 0, 0, 0); }
-void fault_resched_locked(u64 *f, unsigned c, u64 vec) { (void)kern_exec(5, c, vec, f, 0, 0, 0); }
-int stop_if_idle_now(unsigned c) { return (int)kern_exec(6, c, 0, 0, 0, 0, 0); }
-int sched_stop_aps(u32 mask) { return (int)kern_exec(8, mask, 0, 0, 0, 0, 0); }
 void trap_dispatch(u64 *f) {
   check_entry_flags();
   (void)kern_exec(2, cpu_id(), 0, f, 0, 0, 0);

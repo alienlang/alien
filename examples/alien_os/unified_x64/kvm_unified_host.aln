@@ -12,6 +12,8 @@
     host-atomic-write host-close host-write-all host-recv host-send host-eventfd host-socketpair
     wait-or-stop)
 
+  (import kvm_unified_vmm_exec :as vexec)
+
   (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
   (extern-c c-fstat "ku_fstat" ((fd i32) (st c-ptr)) -> i32)
   (extern-c c-close "close" ((fd i32)) -> i32)
@@ -32,7 +34,6 @@
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
-  (extern-c c-vm-finish "ku_vm_finish" ((code i32) (why-id i32)) -> void)
 
   ;; Result of reading a regular file into a malloc buffer (rc: 0=ok, -1=open, -2=stat/size, -3=read/oom).
   (struct ReadRes (rc i64) (err i64) (ptr int) (len i64))
@@ -217,12 +218,12 @@
     (if (fx>= k 4)
       0
       (progn
-        (if (not (fx= (c-sync-op 2 (fx+ 1 k) 0) 0)) (c-vm-finish 1 (fx- -1 k)) nil)
+        (if (not (fx= (c-sync-op 2 (fx+ 1 k) 0) 0)) (vexec/vm-finish 1 (fx- -1 k)) 0)
         (check-broken-loop (fx+ k 1)))))
 
   (def- check-stop ((timed-out i64) (vtpm-fd i64)) -> i64 !ffi
     (check-broken-loop 0)
-    (if (not (fx= timed-out 0)) (c-vm-finish 1 9) nil)
+    (if (not (fx= timed-out 0)) (vexec/vm-finish 1 9) 0)
     (fxor (if (not (fx= (c-sync-op 2 12 0) 0)) 1 0)
           (if (and (fx>= vtpm-fd 0) (not (fx= (c-sync-op 2 11 0) 0))) 2 0)))
 

@@ -10,6 +10,7 @@
 (import crypto_mldsa :as mldsa)
 (import os_boot_codec :as bc)
 (import result :as res)
+(import a64_el0_emit :as el0)
 
 ;; Reads a 16-bit little-endian unsigned integer from bytes b at offset off.
 (def- rd-u16 ((b str) (off i64)) -> i64
@@ -24,26 +25,18 @@
 (def- rd-i64 ((b str) (off i64)) -> i64
   (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
 
-;; Formats byte v as a C hex literal (e.g. 0x0a).
-(def- hex-byte ((v i64)) -> str
-  (cat "0x"
-       (sub "0123456789abcdef" (fxshr v 4) (fx+ (fxshr v 4) 1))
-       (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1))))
+;; Encodes raw bytes b into a lowercase hex string.
+(def- bytes-to-hex ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (byte b i)))
+      (bytes-to-hex b (fx+ i 1) n
+        (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr v 4)))
+                           (byte "0123456789abcdef" (fxand v 15)))))))
 
-;; Formats bytes b as a comma-separated C uint8_t array initializer body.
-(def- fmt-c-bytes ((b str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (let ((sep (cond
-                 ((fx= i 0) "  ")
-                 ((fx= (fxmod i 12) 0) ",\n  ")
-                 (t ", "))))
-      (fmt-c-bytes b (fx+ i 1) n (cons (cat sep (hex-byte (byte b i))) acc)))))
-
-;; Formats one static const uint8_t C array declaration from byte string b.
-(def- c-u8-array ((name str) (b str)) -> str
-  (cat "static const uint8_t " name "[" (str (len b)) "] = {\n"
-       (fmt-c-bytes b 0 (len b) nil) "\n};\n"))
+;; Formats one Pure-Alien function returning a hex-encoded byte fixture string.
+(def- aln-hex-def ((name str) (b str)) -> str
+  (cat "  ;; Generated fixture byte hex string (" (str (len b)) " B).\n"
+       "  (def " name " () -> str \"" (bytes-to-hex b 0 (len b) (strbuf-new (fx* (len b) 2))) "\")\n"))
 
 ;; Returns true iff 32-bit AArch64 instruction w is FP/SIMD/SVE (ARMv8 C4.1) or MRS/MSR FPCR/FPSR.
 (def- a64-insn-fp-p ((w i64)) -> bool
@@ -248,35 +241,33 @@
         (print-err (cat "FAIL ensure-user-leaves-obj (fp=" (str fp-cnt) "):\n" (at vx 1) (at vx 2)))
         ""))))
 
-;; Returns the EL0 service numeric ID (init=0, blk=1, files=2, nic=3) for user_a64_files.c.
-(def- el0-svc-id ((svc str)) -> str
+;; Returns the EL0 service numeric ID (init=0, blk=1, files=2, nic=3) for a64_el0_emit.
+(def- el0-svc-id ((svc str)) -> i64
   (cond
-    ((equal svc "init") "0")
-    ((equal svc "blk") "1")
-    ((equal svc "nic") "3")
-    (t "2")))
+    ((equal svc "init") 0)
+    ((equal svc "blk") 1)
+    ((equal svc "nic") 3)
+    (t 2)))
 
-;; Builds and audits all 4 freestanding EL0 services into out-dir from shared user_a64_files.c shell.
+;; Builds and audits all 4 freestanding EL0 services into out-dir via Pure-Alien a64_el0_emit.aln.
 (def- build-el0-services ((clang str) (out-dir str) (svcs (list str)) (start-o str) (uleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (if (null svcs) 0
-    (let* ((svc (car svcs))
-           (src "examples/alien_os/unified_a64/user_a64_files.c")
-           (obj (cat out-dir "/user_a64_" svc ".c.o"))
+    (let* ((_ clang)
+           (svc (car svcs))
+           (obj (cat out-dir "/user_a64_" svc ".aln.o"))
            (elf (cat out-dir "/cap_" svc "_a64.elf"))
-           (rc-cc (compile-a64-obj clang src obj (list (cat "-DA64_EL0_SVC_ID=" (el0-svc-id svc))))))
-      (if (not (fx= rc-cc 0))
-        rc-cc
-        (let ((r-ld (sh/exec-timeout 60 nil
-                      (list "./build/alien-run" "--lib-dir" "lib"
-                            "examples/alien_os/unified_a64/a64_elf_linker.aln"
-                            "--mode" "el0" "-o" elf start-o obj uleaf-o) "")))
-          (if (not (fx= (at r-ld 0) 0))
-            (progn (print-err (cat "FAIL link cap_" svc "_a64.elf:\n" (at r-ld 2))) 1)
-            (let ((rc-a (audit-el0-elf elf (cat "cap_" svc "_a64.elf"))))
-              (if (or (not (fx= rc-a 0))
-                      (not (fx= (audit-linked-leaf-rx elf uleaf-o (cat "cap_" svc "_a64.elf")) 0)))
-                1
-                (build-el0-services clang out-dir (cdr svcs) start-o uleaf-o)))))))))
+           (_emit (el0/emit-el0-svc-obj (el0-svc-id svc) obj))
+           (r-ld (sh/exec-timeout 60 nil
+                   (list "./build/alien-run" "--lib-dir" "lib"
+                         "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                         "--mode" "el0" "-o" elf start-o obj uleaf-o) "")))
+      (if (not (fx= (at r-ld 0) 0))
+        (progn (print-err (cat "FAIL link cap_" svc "_a64.elf:\n" (at r-ld 2))) 1)
+        (let ((rc-a (audit-el0-elf elf (cat "cap_" svc "_a64.elf"))))
+          (if (or (not (fx= rc-a 0))
+                  (not (fx= (audit-linked-leaf-rx elf uleaf-o (cat "cap_" svc "_a64.elf")) 0)))
+            1
+            (build-el0-services clang out-dir (cdr svcs) start-o uleaf-o)))))))
 
 ;; Audits the Pure-Alien a64_elf_linker.aln-linked EM_AARCH64 unit ELF (strict W^X, [0x400000,0x500000),
 ;; <= 64 pages, PF_X entry) and verifies 0 FP/SIMD instructions in user_a64_unit_shim.c.o.
@@ -411,19 +402,28 @@
                   (sig-wctx (res/ok-val r-wctx)))
              (if (or (fx< n2 3406) (not (equal (sub sigblk 1 33) kid)) (not (fx= (len plat-kid) 32)))
                (progn (print-err "FAIL emit-pq-fixture-header: SigBlock key_id != deterministic release key_id") 1)
-               (let ((hdr (cat "/* Auto-generated from real packed CAPSTONE-A64-V1 disk + deterministic release ML-DSA-65 key. */\n"
-                               "#ifndef PQ_A64_FIXTURE_H\n#define PQ_A64_FIXTURE_H\n#include <stdint.h>\n"
-                               "#define PQ_FIX_AOSU1_LEN " (str (len aosu1-wire)) "U\n"
-                               "#define PQ_FIX_SIGBLOCK_LEN " (str (len sigblk)) "U\n"
-                               (c-u8-array "PQ_FIX_ML_PK" ml-pk)
-                               (c-u8-array "PQ_FIX_KEY_ID" kid)
-                               (c-u8-array "PQ_FIX_AOSU1_HASH" u1-hash)
-                               (c-u8-array "PQ_FIX_AOSU1_WIRE" aosu1-wire)
-                               (c-u8-array "PQ_FIX_SIGBLOCK" sigblk)
-                               (c-u8-array "PQ_FIX_SIG_WRONG_CTX" sig-wctx)
-                               (c-u8-array "PQ_FIX_PLAT_KEY_ID" plat-kid)
-                               "#endif\n")))
-                 (write-file out-h hdr)
+               (let ((mod-src
+                       (cat ";;; Auto-generated Pure-Alien PQ fixture module from packed CAPSTONE-A64-V1 disk.\n"
+                            "(module pq_a64_fixture\n"
+                            "  (export pq-fix-hex pq-fix-aosu1-len pq-fix-sigblk-len)\n"
+                            (aln-hex-def "fix-ml-pk" ml-pk)
+                            (aln-hex-def "fix-kid" kid)
+                            (aln-hex-def "fix-u1-hash" u1-hash)
+                            (aln-hex-def "fix-u1-wire" aosu1-wire)
+                            (aln-hex-def "fix-sigblk" sigblk)
+                            (aln-hex-def "fix-sig-wctx" sig-wctx)
+                            (aln-hex-def "fix-plat-kid" plat-kid)
+                            "  ;; Return hex string for fixture id 0..6.\n"
+                            "  (def pq-fix-hex ((id i64)) -> str\n"
+                            "    (cond ((fx= id 0) (fix-ml-pk)) ((fx= id 1) (fix-kid))\n"
+                            "          ((fx= id 2) (fix-u1-hash)) ((fx= id 3) (fix-u1-wire))\n"
+                            "          ((fx= id 4) (fix-sigblk)) ((fx= id 5) (fix-sig-wctx))\n"
+                            "          ((fx= id 6) (fix-plat-kid)) (t \"\")))\n"
+                            "  ;; Return AOSU1 wire byte length.\n"
+                            "  (def pq-fix-aosu1-len () -> i64 " (str (len aosu1-wire)) ")\n"
+                            "  ;; Return SigBlock byte length.\n"
+                            "  (def pq-fix-sigblk-len () -> i64 " (str (len sigblk)) "))\n")))
+                 (write-file out-h mod-src)
                  0)))))))))
 
 ;; Compiles each source in srcs with -DA64_USER_UNIT_TEST and extra flags into u-dir.
@@ -465,13 +465,12 @@
 ;; Links via Pure-Alien a64_elf_linker.aln (--mode el0), audits, and runs under qemu-aarch64.
 (def- link-and-run-unit ((u-dir str) (aln-o str) (pq-o str) (uleaf-o str) (mleaf-o str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
-         (shim-o (cat u-dir "/user_a64_unit_shim.c.o"))
+         (shim-o (cat u-dir "/user_a64_unit_shim.aln.o"))
          (r-ld (sh/exec-timeout 60 nil
                  (list "./build/alien-run" "--lib-dir" "lib"
                        "examples/alien_os/unified_a64/a64_elf_linker.aln"
                        "--mode" "el0" "-o" u-elf
                        shim-o aln-o
-                       (cat u-dir "/user_a64_files.c.o")
                        uleaf-o mleaf-o pq-o) "")))
     (if (not (fx= (at r-ld 0) 0))
       (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
@@ -498,8 +497,8 @@
          (mleaf-o (if (equal uleaf-o "") "" (ensure-mock-leaves-obj u-dir)))
          (pq-dir (if (equal mleaf-o "") "" (ensure-pq-a64-dir out-dir pq-dir-arg)))
          (disk (if (equal pq-dir "") "" (ensure-a64-disk out-dir u-dir disk-arg)))
-         (fix-h (cat u-dir "/pq_a64_fixture.h"))
-         (rc-fix (if (equal disk "") 1 (emit-pq-fixture-header disk fix-h)))
+         (fix-aln (cat u-dir "/pq_a64_fixture.aln"))
+         (rc-fix (if (equal disk "") 1 (emit-pq-fixture-header disk fix-aln)))
          (pq-o (cat u-dir "/mldsa65-leaf.a64.o"))
          (r-pq (if (fx= rc-fix 0)
                  (sh/exec-timeout 60 nil
@@ -508,19 +507,21 @@
                  (vec 1 "" "pq fixture emit failed"))))
     (if (not (fx= (at r-pq 0) 0))
       (progn (print-err (cat "FAIL assemble mldsa65-leaf.a64.S:\n" (at r-pq 2))) 1)
-      (let* ((aln-o (cat u-dir "/user_a64_unit_aln.o"))
+      (let* ((_ (write-file (cat u-dir "/user_a64_unit_abi.aln")
+                  (read-file "examples/alien_os/unified_a64/user_a64_unit_abi.aln")))
+             (_ (write-file (cat u-dir "/user_a64_unit_pq.aln")
+                  (read-file "examples/alien_os/unified_a64/user_a64_unit_pq.aln")))
+             (aln-o (cat u-dir "/user_a64_unit_aln.o"))
              (r-aln (sh/exec-timeout 120 nil
                       (list "./build/alien" "-O1" "--strict-types" "--target" "aarch64-linux"
-                            "--lib-dir" "examples/alien_os/unified_a64"
+                            "--lib-dir" u-dir
                             "--out-obj" aln-o
                             "--file" "examples/alien_os/unified_a64/user_a64_unit_test.aln") "")))
         (if (not (fx= (at r-aln 0) 0))
           (progn (print-err (cat "FAIL compile user_a64_unit_test.aln:\n" (at r-aln 1) (at r-aln 2))) 1)
-          (let* ((srcs (list "user_a64_unit_shim.c" "user_a64_files.c"))
-                 (rc-cc (compile-unit-objs clang u-dir srcs (list "-I" u-dir "-I" pq-dir))))
-            (if (not (fx= rc-cc 0))
-              rc-cc
-              (link-and-run-unit u-dir aln-o pq-o uleaf-o mleaf-o))))))))
+          (progn
+            (el0/emit-unit-shim-obj (cat u-dir "/user_a64_unit_shim.aln.o"))
+            (link-and-run-unit u-dir aln-o pq-o uleaf-o mleaf-o)))))))
 
 ;; Parses CLI flags into (out-dir do-unit unit-only pq-dir disk-path err).
 (def- parse-cli ((args (list str)) (out-dir str) (do-unit bool) (unit-only bool)
