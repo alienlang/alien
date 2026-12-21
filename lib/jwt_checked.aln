@@ -1,0 +1,960 @@
+;;; Pure, checked RFC 7515 / RFC 7519 JWS/JWT Compact Serialization, RFC 4648 Section 5
+;;; Strict Non-Malleable Base64URL, and RFC 8259 Streaming JSON Object + Algorithm-Confusion
+;;; Validator & Checked Encoders (`--caps none --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes: -1 bounds/config, -2 bad b64url char, -3 bad b64url len (mod 4 == 1),
+;;; -4 non-canonical trailing bits, -5 undersized dst/scratch, -6 <2 dots, -7 >2 dots,
+;;; -8 empty header, -9 empty sig (no FLAG-ALLOW-DETACHED-SIG=1), -10 empty payload
+;;; (no FLAG-ALLOW-EMPTY-PAYLOAD=2), -11 cap exceeded before decode, -12 invalid JSON/UTF-8/
+;;; surrogate/depth/rejected crit (FLAG-REJECT-CRIT=8), -13 forbidden alg=none (case-insensitive,
+;;; never allowed), -14 missing alg, -15 non-string alg, -16 duplicate alg, -17 disallowed alg.
+;;; Flags (strictly 0..15; any out-of-range flags value returns -1):
+;;; 1=ALLOW-DETACHED-SIG, 2=ALLOW-EMPTY-PAYLOAD, 4=JWT-JSON-PAYLOAD, 8=REJECT-CRIT (opt-in; non-alg duplicate JSON keys are permitted per RFC 8259 Section 4).
+;;; Encoder `-into` contract: call size/check helper first (`jwt-encode-compact-len`/`-check`, `b64url-*-check`); `dst` is returned unchanged on error.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module jwt_checked
+  (import result :as res)
+  (export JwtSplitRes jwtsplitres-p jwtsplitres-dot1 jwtsplitres-dot2 jwtsplitres-err
+          jwt-alg-mask jwt-alg-allowed?
+          jwt-scratch-len jwt-scratch-new jwt-scratch-rc
+          b64url-char-val b64url-val-char b64url-decoded-len b64url-encoded-len
+          b64url-validate-span b64url-decode-check b64url-decode-into b64url-decode-checked
+          b64url-encode-check b64url-encode-into b64url-encode-checked
+          jwt-utf8-valid? jwt-validate-json-object
+          jwt-find-dot jwt-split-compact
+          jwt-validate-into jwt-validate-compact jwt-valid? jwt-validate-checked
+          jwt-encode-compact-len jwt-encode-compact-check
+          jwt-encode-compact-into jwt-encode-compact-checked)
+
+  ;; Result of splitting a 3-segment RFC 7515 JWS compact token (`err = 0` ok, `-1` bounds, `-6` <2 dots, `-7` >2 dots).
+  (data JwtSplitRes
+    (JwtSplitRes (dot1 i64) (dot2 i64) (err i64)))
+
+  ;; ==========================================================================
+  ;; 1. Overflow-Free Span, Byte Access, Algorithm Bitmask & Scratch Helpers
+  ;; ==========================================================================
+
+  ;; True when `[pos, pos + k)` lies strictly within `[0, n]` without integer overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Safe single-byte load from `&u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Tail-recursive zero-wipe of `out[wp..wp+rem)` for sensitive scratch hygiene.
+  (def- zero-u8-span ((out !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= wp 0) (< wp (u8-vec-len out)))
+       (zero-u8-span (put-u8 out wp 0) (+ wp 1) (- rem 1)))
+      (t out)))
+
+  ;; Maximum 61-bit signed Alien fixnum (`2^60 - 1`).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def- flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  ;; True when power-of-two flag bit `bit` (`1, 2, 4, 8`) is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Canonical allowlist bitmask for RFC 7518/8037 JWS algorithm enum `1..13` (0 otherwise).
+  ;; 1=HS256, 2=HS384, 3=HS512, 4=RS256, 5=RS384, 6=RS512,
+  ;; 7=ES256, 8=ES384, 9=ES512, 10=PS256, 11=PS384, 12=PS512, 13=EdDSA.
+  (def jwt-alg-mask ((alg i64)) -> i64
+    (case alg
+      (1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64)
+      (8 128) (9 256) (10 512) (11 1024) (12 2048) (13 4096) (else 0)))
+
+  ;; True iff `alg` is a recognized algorithm (`1..13`) permitted by caller's `mask`.
+  (def jwt-alg-allowed? ((mask i64) (alg i64)) -> bool
+    (case alg
+      (1 (= (mod mask 2) 1))
+      (2 (= (mod (/ mask 2) 2) 1))
+      (3 (= (mod (/ mask 4) 2) 1))
+      (4 (= (mod (/ mask 8) 2) 1))
+      (5 (= (mod (/ mask 16) 2) 1))
+      (6 (= (mod (/ mask 32) 2) 1))
+      (7 (= (mod (/ mask 64) 2) 1))
+      (8 (= (mod (/ mask 128) 2) 1))
+      (9 (= (mod (/ mask 256) 2) 1))
+      (10 (= (mod (/ mask 512) 2) 1))
+      (11 (= (mod (/ mask 1024) 2) 1))
+      (12 (= (mod (/ mask 2048) 2) 1))
+      (13 (= (mod (/ mask 4096) 2) 1))
+      (else nil)))
+
+  ;; Minimum `!u8-vec` scratch length required for `jwt-validate-into` decoding up to `max-decoded` bytes
+  ;; (`0..16777216`), or `-1` if negative or exceeding the 16 MiB scratch cap (overflow-free).
+  (def jwt-scratch-len ((max-decoded i64)) -> i64
+    (if (or (< max-decoded 0) (> max-decoded 16777216)) -1 (+ 1 max-decoded)))
+
+  ;; Allocate a fresh zeroed reusable scratch `!u8-vec` for `jwt-validate-into` (slot 0 = signed status, slots 1.. = decoded bytes; `max-decoded` in `0..16777216`).
+  (def jwt-scratch-new ((max-decoded i64)) -> !u8-vec
+    (if (and (>= max-decoded 0) (<= max-decoded 16777216))
+      (u8-vec-make (+ 1 max-decoded) 0)
+      (u8-vec-make 1 0)))
+
+  ;; Store signed return code `rc` (`-128..127`) into scratch slot 0.
+  (def- scratch-set-rc ((sc !u8-vec) (rc i64)) -> !u8-vec
+    (if (and (>= (u8-vec-len sc) 1) (>= rc -128) (<= rc 127))
+      (put-u8 sc 0 (if (< rc 0) (+ 256 rc) rc))
+      sc))
+
+  ;; Read signed return code stored in scratch slot 0 without consuming `sc` (`-1` if empty).
+  (def jwt-scratch-rc ((sc &u8-vec)) -> i64
+    (if (< (u8-vec-len sc) 1)
+      -1
+      (let ((b (get-u8 sc 0)))
+        (if (>= b 128) (- b 256) b))))
+
+  ;; ==========================================================================
+  ;; 2. RFC 4648 Section 5 Strict Non-Malleable Unpadded Base64URL
+  ;; ==========================================================================
+
+  ;; Map one RFC 4648 Section 5 Base64URL ASCII byte to its 6-bit value (`0..63`), or `-1` on any illegal byte.
+  (def b64url-char-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 65) (<= b 90)) (- b 65))
+      ((and (>= b 97) (<= b 122)) (- b 71))
+      ((and (>= b 48) (<= b 57)) (+ b 4))
+      ((= b 45) 62)
+      ((= b 95) 63)
+      (t -1)))
+
+  ;; Map one 6-bit sextet (`0..63`) to its canonical RFC 4648 Section 5 Base64URL ASCII byte (0 if out of range).
+  (def b64url-val-char ((v i64)) -> i64
+    (cond
+      ((and (>= v 0) (<= v 25)) (+ v 65))
+      ((and (>= v 26) (<= v 51)) (+ v 71))
+      ((and (>= v 52) (<= v 61)) (- v 4))
+      ((= v 62) 45)
+      ((= v 63) 95)
+      (t 0)))
+
+  ;; Exact decoded byte length for an unpadded Base64URL string of length `n` (`-1` if `n < 0`, `-3` if `n mod 4 == 1`).
+  (def b64url-decoded-len ((n i64)) -> i64
+    (if (< n 0)
+      -1
+      (let ((q (/ n 4))
+            (r (mod n 4)))
+        (cond
+          ((= r 1) -3)
+          ((= r 0) (* 3 q))
+          (t (+ (* 3 q) (- r 1)))))))
+
+  ;; Exact canonical unpadded Base64URL length for `n` raw input bytes
+  ;; (`-1` if `n < 0` or encoded length overflows 61-bit fixnum `2^60 - 1`, i.e., `n > 864691128455135231`).
+  (def b64url-encoded-len ((n i64)) -> i64
+    (if (or (< n 0) (> n 864691128455135231))
+      -1
+      (let ((q (/ n 3))
+            (r (mod n 3)))
+        (if (= r 0) (* 4 q) (+ (* 4 q) (+ r 1))))))
+
+  ;; Tail-recursive alphabet scan over `buf[i..end)`; returns `0` if every byte is in `[A-Za-z0-9_-]`, else `-2`.
+  (def- b64url-scan-chars ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) 0)
+      ((<= rem 0) -2)
+      ((< (b64url-char-val (get-u8 buf i)) 0) -2)
+      (t (b64url-scan-chars buf (+ i 1) end (- rem 1)))))
+
+  ;; Strict non-malleable RFC 4648 Section 5 Base64URL span validator over `buf[pos..end)`.
+  ;; Returns decoded byte length `>= 0` or exact error: `-1` bounds, `-2` bad char, `-3` len mod 4 == 1, `-4` non-zero trailing bits.
+  (def b64url-validate-span ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))) -1)
+      (t
+       (let* ((n (- end pos))
+              (r (mod n 4)))
+         (cond
+           ((= r 1) -3)
+           ((< (b64url-scan-chars buf pos end n) 0) -2)
+           ((= r 2)
+            (let ((v1 (b64url-char-val (get-u8 buf (- end 1)))))
+              (if (not (= (mod v1 16) 0)) -4 (b64url-decoded-len n))))
+           ((= r 3)
+            (let ((v2 (b64url-char-val (get-u8 buf (- end 1)))))
+              (if (not (= (mod v2 4) 0)) -4 (b64url-decoded-len n))))
+           (t (b64url-decoded-len n)))))))
+
+  ;; Validate `src[pos..end)` and verify `dst[dst-off..)` capacity; returns decoded length `>= 0` or `-1..-5`.
+  (def b64url-decode-check ((src &u8-vec) (pos i64) (end i64) (dst-len i64) (dst-off i64)) -> i64
+    (let ((dlen (b64url-validate-span src pos end)))
+      (cond
+        ((< dlen 0) dlen)
+        ((or (< dst-len 0) (< dst-off 0) (> dst-off dst-len) (> dlen (- dst-len dst-off))) -5)
+        (t dlen))))
+
+  ;; Tail-recursive 4-char -> 3-byte Base64URL decode loop over `quads` full blocks.
+  (def- b64url-decode-quads ((src &u8-vec) (sp i64) (dst !u8-vec) (dp i64) (quads i64)) -> !u8-vec
+    (requires (>= quads 0))
+    (decreases quads)
+    (if (<= quads 0)
+      dst
+      (let* ((v0 (b64url-char-val (get-u8 src sp)))
+             (v1 (b64url-char-val (get-u8 src (+ sp 1))))
+             (v2 (b64url-char-val (get-u8 src (+ sp 2))))
+             (v3 (b64url-char-val (get-u8 src (+ sp 3))))
+             (b0 (+ (* v0 4) (/ v1 16)))
+             (b1 (+ (* (mod v1 16) 16) (/ v2 4)))
+             (b2 (+ (* (mod v2 4) 64) v3))
+             ((d0 !u8-vec) (put-u8 dst dp b0))
+             ((d1 !u8-vec) (put-u8 d0 (+ dp 1) b1))
+             ((d2 !u8-vec) (put-u8 d1 (+ dp 2) b2)))
+        (b64url-decode-quads src (+ sp 4) d2 (+ dp 3) (- quads 1)))))
+
+  ;; Decode final 2-char or 3-char unpadded Base64URL tail into `dst[dp..]`.
+  (def- b64url-decode-tail ((src &u8-vec) (sp i64) (rem i64) (dst !u8-vec) (dp i64)) -> !u8-vec
+    (cond
+      ((= rem 2)
+       (let* ((v0 (b64url-char-val (get-u8 src sp)))
+              (v1 (b64url-char-val (get-u8 src (+ sp 1)))))
+         (put-u8 dst dp (+ (* v0 4) (/ v1 16)))))
+      ((= rem 3)
+       (let* ((v0 (b64url-char-val (get-u8 src sp)))
+              (v1 (b64url-char-val (get-u8 src (+ sp 1))))
+              (v2 (b64url-char-val (get-u8 src (+ sp 2))))
+              ((d0 !u8-vec) (put-u8 dst dp (+ (* v0 4) (/ v1 16)))))
+         (put-u8 d0 (+ dp 1) (+ (* (mod v1 16) 16) (/ v2 4)))))
+      (t dst)))
+
+  ;; Zero-alloc validated Base64URL decoder into caller-owned `dst[dst-off..)`; leaves `dst` unchanged on error.
+  (def b64url-decode-into ((src &u8-vec) (pos i64) (end i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((dlen (b64url-decode-check src pos end (u8-vec-len dst) dst-off)))
+      (if (or (< dlen 0) (< end pos))
+        dst
+        (let* ((n (- end pos))
+               (q (/ n 4))
+               (r (mod n 4))
+               ((d0 !u8-vec) (b64url-decode-quads src pos dst dst-off q)))
+          (b64url-decode-tail src (+ pos (* 4 q)) r d0 (+ dst-off (* 3 q)))))))
+
+  ;; Checked Result-returning Base64URL decoder returning `Ok decoded` or `Err code` (`-1..-4`, `-11` if > 16 MiB).
+  (def b64url-decode-checked ((src &u8-vec) (pos i64) (end i64)) -> (res/Result u8-vec i64)
+    (let ((dlen (b64url-validate-span src pos end)))
+      (cond
+        ((< dlen 0) (res/Err dlen))
+        ((> dlen 16777216) (res/Err -11))
+        (t (res/Ok (b64url-decode-into src pos end (u8-vec-make dlen 0) 0))))))
+
+  ;; Check source span and destination capacity for canonical unpadded Base64URL encoding (`-1` bounds/overflow, `-5` undersized).
+  (def b64url-encode-check ((src &u8-vec) (pos i64) (end i64) (dst-len i64) (dst-off i64)) -> i64
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len src)))
+      -1
+      (let ((elen (b64url-encoded-len (- end pos))))
+        (cond
+          ((< elen 0) -1)
+          ((or (< dst-len 0) (< dst-off 0) (> dst-off dst-len) (> elen (- dst-len dst-off))) -5)
+          (t elen)))))
+
+  ;; Tail-recursive 3-byte -> 4-char canonical Base64URL encode loop over `triples` full blocks.
+  (def- b64url-encode-triples ((src &u8-vec) (sp i64) (dst !u8-vec) (dp i64) (triples i64)) -> !u8-vec
+    (requires (>= triples 0))
+    (decreases triples)
+    (if (<= triples 0)
+      dst
+      (let* ((b0 (get-u8 src sp))
+             (b1 (get-u8 src (+ sp 1)))
+             (b2 (get-u8 src (+ sp 2)))
+             (c0 (b64url-val-char (/ b0 4)))
+             (c1 (b64url-val-char (+ (* (mod b0 4) 16) (/ b1 16))))
+             (c2 (b64url-val-char (+ (* (mod b1 16) 4) (/ b2 64))))
+             (c3 (b64url-val-char (mod b2 64)))
+             ((d0 !u8-vec) (put-u8 dst dp c0))
+             ((d1 !u8-vec) (put-u8 d0 (+ dp 1) c1))
+             ((d2 !u8-vec) (put-u8 d1 (+ dp 2) c2))
+             ((d3 !u8-vec) (put-u8 d2 (+ dp 3) c3)))
+        (b64url-encode-triples src (+ sp 3) d3 (+ dp 4) (- triples 1)))))
+
+  ;; Encode final 1-byte or 2-byte tail with canonical zero trailing padding bits.
+  (def- b64url-encode-tail ((src &u8-vec) (sp i64) (rem i64) (dst !u8-vec) (dp i64)) -> !u8-vec
+    (cond
+      ((= rem 1)
+       (let* ((b0 (get-u8 src sp))
+              ((d0 !u8-vec) (put-u8 dst dp (b64url-val-char (/ b0 4)))))
+         (put-u8 d0 (+ dp 1) (b64url-val-char (* (mod b0 4) 16)))))
+      ((= rem 2)
+       (let* ((b0 (get-u8 src sp))
+              (b1 (get-u8 src (+ sp 1)))
+              ((d0 !u8-vec) (put-u8 dst dp (b64url-val-char (/ b0 4))))
+              ((d1 !u8-vec) (put-u8 d0 (+ dp 1) (b64url-val-char (+ (* (mod b0 4) 16) (/ b1 16))))))
+         (put-u8 d1 (+ dp 2) (b64url-val-char (* (mod b1 16) 4)))))
+      (t dst)))
+
+  ;; Zero-alloc canonical unpadded Base64URL encoder into caller-owned `dst[dst-off..)`; leaves `dst` unchanged on error.
+  (def b64url-encode-into ((src &u8-vec) (pos i64) (end i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((elen (b64url-encode-check src pos end (u8-vec-len dst) dst-off)))
+      (if (or (< elen 0) (< end pos))
+        dst
+        (let* ((n (- end pos))
+               (q (/ n 3))
+               (r (mod n 3))
+               ((d0 !u8-vec) (b64url-encode-triples src pos dst dst-off q)))
+          (b64url-encode-tail src (+ pos (* 3 q)) r d0 (+ dst-off (* 4 q)))))))
+
+  ;; Checked Result-returning canonical Base64URL encoder returning `Ok encoded` or `Err -1`/`-11`.
+  (def b64url-encode-checked ((src &u8-vec) (pos i64) (end i64)) -> (res/Result u8-vec i64)
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len src)))
+      (res/Err -1)
+      (let ((elen (b64url-encoded-len (- end pos))))
+        (if (or (< elen 0) (> elen 16777216))
+          (res/Err -11)
+          (res/Ok (b64url-encode-into src pos end (u8-vec-make elen 0) 0))))))
+
+  ;; ==========================================================================
+  ;; 3. Strict RFC 3629 UTF-8 & RFC 8259 Streaming JSON Object + Alg Validator
+  ;; ==========================================================================
+
+  ;; True when `buf[i]` lies in `[lo, hi]` within `buf[0..end)`.
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224) (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive RFC 3629 UTF-8 validator over `buf[i..end)`.
+  (def- utf8-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True when `buf[pos..end)` is strictly valid RFC 3629 UTF-8 (rejects overlongs, surrogates, >U+10FFFF).
+  (def jwt-utf8-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      nil
+      (utf8-loop buf pos end (- end pos))))
+
+  ;; ASCII hex digit value (`0..15`), or `-1`.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87))
+      (t -1)))
+
+  ;; Parse 4 ASCII hex digits at `buf[p..p+4)` into `0..65535`, or `-1`.
+  (def- parse-hex4 ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (> (+ p 4) end))
+      -1
+      (let ((h0 (hex-val (get-u8 buf p)))
+            (h1 (hex-val (get-u8 buf (+ p 1))))
+            (h2 (hex-val (get-u8 buf (+ p 2))))
+            (h3 (hex-val (get-u8 buf (+ p 3)))))
+        (if (or (< h0 0) (< h1 0) (< h2 0) (< h3 0))
+          -1
+          (+ (+ (+ (* h0 4096) (* h1 256)) (* h2 16)) h3)))))
+
+  ;; True iff `b` is RFC 8259 JSON whitespace (space, tab, LF, CR).
+  (def- json-ws? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 10) (= b 13)))
+
+  ;; Advance `p` past RFC 8259 whitespace in `buf[p..end)`.
+  (def- skip-ws ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= p end) p)
+      ((json-ws? (get-u8 buf p)) (skip-ws buf (+ p 1) end (- rem 1)))
+      (t p)))
+
+  ;; ASCII lowercase fold for case-insensitive `"none"` algorithm check.
+  (def- ascii-lower ((c i64)) -> i64
+    (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+
+  ;; Classify decoded JSON string prefix `(slen, acc)` into compact tag:
+  ;; 1..13 = HS256..EdDSA, 14 = other, 15 = case-insensitive "none", 16 = "alg", 17 = "crit".
+  (def- json-str-tag ((slen i64) (acc i64)) -> i64
+    (cond
+      ((and (= slen 3) (= acc 6384743)) 16)
+      ((= slen 4)
+       (if (= acc 1668442484)
+         17
+         (let ((c0 (ascii-lower (mod (/ acc 16777216) 256)))
+               (c1 (ascii-lower (mod (/ acc 65536) 256)))
+               (c2 (ascii-lower (mod (/ acc 256) 256)))
+               (c3 (ascii-lower (mod acc 256))))
+           (if (and (= c0 110) (= c1 111) (= c2 110) (= c3 101)) 15 14))))
+      ((= slen 5)
+       (case acc
+         (310633444662 1)
+         (310633510964 2)
+         (310633640242 3)
+         (353583117622 4)
+         (353583183924 5)
+         (353583313202 6)
+         (297748542774 7)
+         (297748609076 8)
+         (297748738354 9)
+         (344993183030 10)
+         (344993249332 11)
+         (344993378610 12)
+         (298034942785 13)
+         (else 14)))
+      (t 14)))
+
+  ;; Map single-character JSON escape byte (`\" \\ \/ \b \f \n \r \t`) to decoded ASCII byte, or `-1`.
+  (def- json-simple-esc ((e i64)) -> i64
+    (case e
+      (34 34) (92 92) (47 47) (98 8) (102 12) (110 10) (114 13) (116 9) (else -1)))
+
+  ;; Scan one character/escape/surrogate/UTF-8 step inside a JSON string at `buf[p..end)`.
+  ;; Returns `-12` on error, `0` on closing `"`, or `next-p * 256 + ch` (`ch` in `0..127` for ASCII, `128` for non-ASCII).
+  (def- json-str-step ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((b (get-u8 buf p)))
+      (cond
+        ((= b 34) 0)
+        ((< b 32) -12)
+        ((= b 92)
+         (if (>= (+ p 1) end)
+           -12
+           (let ((e (get-u8 buf (+ p 1))))
+             (if (= e 117)
+               (let ((u1 (parse-hex4 buf (+ p 2) end)))
+                 (cond
+                   ((< u1 0) -12)
+                   ((and (>= u1 56320) (<= u1 57343)) -12)
+                   ((and (>= u1 55296) (<= u1 56319))
+                    (if (and (<= (+ p 12) end) (= (get-u8 buf (+ p 6)) 92) (= (get-u8 buf (+ p 7)) 117))
+                      (let ((u2 (parse-hex4 buf (+ p 8) end)))
+                        (if (and (>= u2 56320) (<= u2 57343)) (+ (* (+ p 12) 256) 128) -12))
+                      -12))
+                   ((< u1 128) (+ (* (+ p 6) 256) u1))
+                   (t (+ (* (+ p 6) 256) 128))))
+               (let ((dc (json-simple-esc e)))
+                 (if (< dc 0) -12 (+ (* (+ p 2) 256) dc)))))))
+        ((< b 128) (+ (* (+ p 1) 256) b))
+        (t
+         (let ((st (utf8-step buf p end)))
+           (if (and (> st 0) (<= st (- end p))) (+ (* (+ p st) 256) 128) -12))))))
+
+  ;; Tail-recursive RFC 8259 string scanner starting right after opening `"` at `buf[p..end)`.
+  ;; Returns packed `next-pos * 32 + str-tag` (`>= 0`), or `-12` on any syntax/UTF-8/surrogate error.
+  (def- json-scan-str-loop ((buf &u8-vec) (p i64) (end i64) (slen i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -12)
+      ((>= p end) -12)
+      (t
+       (let ((step (json-str-step buf p end)))
+         (cond
+           ((< step 0) -12)
+           ((= step 0) (+ (* (+ p 1) 32) (json-str-tag slen acc)))
+           (t
+            (let ((np (/ step 256))
+                  (ch (mod step 256)))
+              (if (and (< ch 128) (< slen 5))
+                (json-scan-str-loop buf np end (+ slen 1) (+ (* acc 256) ch) (- rem 1))
+                (json-scan-str-loop buf np end 6 0 (- rem 1))))))))))
+
+  ;; Scan one RFC 8259 JSON string at `buf[p..end)` (`buf[p] == '"'`); returns packed `next*32 + tag` or `-12`.
+  (def- json-scan-str ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (>= p end) (not (= (get-u8 buf p) 34)))
+      -12
+      (json-scan-str-loop buf (+ p 1) end 0 0 (- end p))))
+
+  ;; Advance past ASCII digits `[0-9]*` in `buf[p..end)`.
+  (def- skip-digits ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) p)
+      ((>= p end) p)
+      ((let ((b (get-u8 buf p))) (and (>= b 48) (<= b 57)))
+       (skip-digits buf (+ p 1) end (- rem 1)))
+      (t p)))
+
+  ;; Scan optional RFC 8259 exponent `[eE][+-]?[0-9]+` at `buf[p..end)`; returns next pos or `-12`.
+  (def- json-scan-exp ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (>= p end) (and (not (= (get-u8 buf p) 101)) (not (= (get-u8 buf p) 69))))
+      p
+      (let* ((p1 (+ p 1))
+             (p2 (if (and (< p1 end) (or (= (get-u8 buf p1) 43) (= (get-u8 buf p1) 45))) (+ p1 1) p1)))
+        (if (or (>= p2 end) (< (get-u8 buf p2) 48) (> (get-u8 buf p2) 57))
+          -12
+          (let ((p3 (+ p2 1)))
+            (if (< p3 end) (skip-digits buf p3 end (- end p3)) p3))))))
+
+  ;; Scan one strict RFC 8259 JSON number at `buf[p..end)` (rejects leading `01`, trailing `1.`, bad exp).
+  (def- json-scan-num ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((p0 (if (and (< p end) (= (get-u8 buf p) 45)) (+ p 1) p)))
+      (if (>= p0 end)
+        -12
+        (let ((b0 (get-u8 buf p0)))
+          (if (or (< b0 48) (> b0 57))
+            -12
+            (let* ((p0n (+ p0 1))
+                   (p1
+                     (cond
+                       ((= b0 48)
+                        (if (and (< p0n end) (>= (get-u8 buf p0n) 48) (<= (get-u8 buf p0n) 57))
+                          -12
+                          p0n))
+                       ((< p0n end) (skip-digits buf p0n end (- end p0n)))
+                       (t p0n))))
+              (cond
+                ((< p1 0) -12)
+                ((and (< p1 end) (= (get-u8 buf p1) 46))
+                 (let ((pf (+ p1 1)))
+                   (if (or (>= pf end) (< (get-u8 buf pf) 48) (> (get-u8 buf pf) 57))
+                     -12
+                     (let* ((pfn (+ pf 1))
+                            (pe (if (< pfn end) (skip-digits buf pfn end (- end pfn)) pfn)))
+                       (json-scan-exp buf pe end)))))
+                (t (json-scan-exp buf p1 end)))))))))
+
+  ;; Scan RFC 8259 boolean or null literal at `buf[p..end)`; returns next pos or `-12`.
+  (def- json-scan-lit ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((b (get-u8 buf p)))
+      (cond
+        ((= b 116)
+         (if (and (<= (+ p 4) end) (= (get-u8 buf (+ p 1)) 114) (= (get-u8 buf (+ p 2)) 117)
+                  (= (get-u8 buf (+ p 3)) 101))
+           (+ p 4) -12))
+        ((= b 102)
+         (if (and (<= (+ p 5) end) (= (get-u8 buf (+ p 1)) 97) (= (get-u8 buf (+ p 2)) 108)
+                  (= (get-u8 buf (+ p 3)) 115) (= (get-u8 buf (+ p 4)) 101))
+           (+ p 5) -12))
+        ((= b 110)
+         (if (and (<= (+ p 4) end) (= (get-u8 buf (+ p 1)) 117) (= (get-u8 buf (+ p 2)) 108)
+                  (= (get-u8 buf (+ p 3)) 108))
+           (+ p 4) -12))
+        (t -12))))
+
+  ;; Finalize JSON header `"alg"` status (`alg-st`: 0=missing, 1..13=valid, 14=unknown, 15=none, 16=non-str, 17=dup).
+  ;; `"none"` (`15`) ALWAYS returns `-13` before `allowed-alg-mask` is ever consulted.
+  (def- json-finish-alg ((check-alg bool) (alg-st i64) (allowed-alg-mask i64)) -> i64
+    (cond
+      ((not check-alg) 0)
+      ((= alg-st 0) -14)
+      ((= alg-st 15) -13)
+      ((= alg-st 16) -15)
+      ((= alg-st 17) -16)
+      ((and (>= alg-st 1) (<= alg-st 13))
+       (if (jwt-alg-allowed? allowed-alg-mask alg-st) alg-st -17))
+      (t -17)))
+
+  ;; Scan an object member key + colon at `buf[p..end)`.
+  ;; Returns packed `next-pos * 32 + key-tag` (`>= 0`), or `-12`.
+  (def- json-scan-key-colon ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((pk (json-scan-str buf p end)))
+      (if (< pk 0)
+        -12
+        (let* ((knext (/ pk 32))
+               (ktag (mod pk 32))
+               (pc (if (< knext end) (skip-ws buf knext end (- end knext)) knext)))
+          (if (and (< pc end) (= (get-u8 buf pc) 58))
+            (+ (* (+ pc 1) 32) ktag)
+            -12)))))
+
+  ;; Scan one primitive JSON value (string, number, bool, null) at `buf[p0..end)`.
+  ;; Returns packed `next-pos * 32 + alg-tag` (`>= 0`, `alg-tag = 16` for non-string, `1..15` for string), or `-12`.
+  (def- json-scan-prim ((buf &u8-vec) (p0 i64) (end i64)) -> i64
+    (let ((b (get-u8 buf p0)))
+      (if (= b 34)
+        (let ((ps (json-scan-str buf p0 end)))
+          (if (< ps 0)
+            -12
+            (let ((sn (/ ps 32))
+                  (st (mod ps 32)))
+              (+ (* sn 32)
+                 (cond ((= st 15) 15) ((and (>= st 1) (<= st 13)) st) (t 14))))))
+        (let ((pn (if (or (= b 45) (and (>= b 48) (<= b 57)))
+                    (json-scan-num buf p0 end)
+                    (json-scan-lit buf p0 end))))
+          (if (< pn 0) -12 (+ (* pn 32) 16))))))
+
+  ;; One non-recursive step of the RFC 8259 JSON object validator; packs next `(p, state, alg-st, want, depth-delta)`
+  ;; into a single `i64`: `(-12)` error, `(-1)` done-ok, or `((np * 8 + nst) * 32 + nast) * 8 + (want*4 + dcode)`
+  ;; where `dcode`: `0` = unchanged, `1` = pop (`depth-1`, `sbits/2`), `2` = push obj (`sbits*2`), `3` = push arr (`sbits*2+1`).
+  (def- json-val-step ((buf &u8-vec) (p i64) (end i64) (state i64) (depth i64) (sbits i64)
+                       (max-depth i64) (check-alg bool) (reject-crit bool)
+                       (alg-st i64) (want-alg bool)) -> i64
+    (let ((p0 (if (< p end) (skip-ws buf p end (- end p)) p)))
+      (cond
+        ((= state 4)
+         (cond
+           ((= depth 0) (if (= p0 end) -1 -12))
+           ((>= p0 end) -12)
+           (t
+            (let ((b (get-u8 buf p0))
+                  (in-arr (= (mod sbits 2) 1)))
+              (cond
+                ((or (and in-arr (= b 93)) (and (not in-arr) (= b 125)))
+                 (+ (* (+ (* (+ (* (+ p0 1) 8) 4) 32) alg-st) 8) 1))
+                ((= b 44)
+                 (+ (* (+ (* (+ (* (+ p0 1) 8) (if in-arr 3 1)) 32) alg-st) 8) 0))
+                (t -12))))))
+        ((>= p0 end) -12)
+        ((or (and (= state 0) (= (get-u8 buf p0) 125)) (and (= state 2) (= (get-u8 buf p0) 93)))
+         (+ (* (+ (* (+ (* (+ p0 1) 8) 4) 32) alg-st) 8) 1))
+        ((or (= state 0) (= state 1))
+         (let ((pk (json-scan-key-colon buf p0 end)))
+           (if (< pk 0)
+             -12
+             (let ((kn (/ pk 32))
+                   (kt (mod pk 32)))
+               (cond
+                 ((and check-alg reject-crit (= depth 1) (= kt 17)) -12)
+                 ((and check-alg (= depth 1) (= kt 16))
+                  (let ((nast (cond ((= alg-st 0) 0) ((= alg-st 15) 15) (t 17)))
+                        (wbit (if (= alg-st 0) 4 0)))
+                    (+ (* (+ (* (+ (* kn 8) 3) 32) nast) 8) wbit)))
+                 (t (+ (* (+ (* (+ (* kn 8) 3) 32) alg-st) 8) 0)))))))
+        (t
+         (let ((b (get-u8 buf p0)))
+           (cond
+             ((or (= b 123) (= b 91))
+              (if (>= depth max-depth)
+                -12
+                (+ (* (+ (* (+ (* (+ p0 1) 8) (if (= b 123) 0 2)) 32) (if want-alg 16 alg-st)) 8)
+                   (if (= b 123) 2 3))))
+             (t
+              (let ((pr (json-scan-prim buf p0 end)))
+                (if (< pr 0)
+                  -12
+                  (let ((np (/ pr 32))
+                        (ptag (mod pr 32)))
+                    (+ (* (+ (* (+ (* np 8) 4) 32) (if want-alg ptag alg-st)) 8) 0)))))))))))
+
+  ;; Strictly self-tail-recursive RFC 8259 streaming JSON object validator using a 60-bit `sbits` container stack.
+  (def- json-val-loop ((buf &u8-vec) (p i64) (end i64) (state i64) (depth i64) (sbits i64)
+                       (max-depth i64) (check-alg bool) (reject-crit bool) (allowed-alg-mask i64)
+                       (alg-st i64) (want-alg bool) (fuel i64)) -> i64
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (if (<= fuel 0)
+      -12
+      (let ((step (json-val-step buf p end state depth sbits max-depth check-alg reject-crit alg-st want-alg)))
+        (cond
+          ((= step -1) (json-finish-alg check-alg alg-st allowed-alg-mask))
+          ((< step 0) -12)
+          (t
+           (let* ((tail (mod step 8))
+                  (dcode (mod tail 4))
+                  (nwant (>= tail 4))
+                  (q1 (/ step 8))
+                  (nast (mod q1 32))
+                  (q2 (/ q1 32))
+                  (nst (mod q2 8))
+                  (np (/ q2 8))
+                  (ndep (cond ((= dcode 1) (- depth 1)) ((>= dcode 2) (+ depth 1)) (t depth)))
+                  (nsb (cond ((= dcode 1) (/ sbits 2)) ((= dcode 2) (* sbits 2)) ((= dcode 3) (+ (* sbits 2) 1)) (t sbits))))
+             (json-val-loop buf np end nst ndep nsb max-depth check-alg reject-crit
+                            allowed-alg-mask nast nwant (- fuel 1))))))))
+
+  ;; Validate that `buf[pos..end)` is a strictly valid RFC 8259 JSON object `{...}` (depth `1..60`).
+  ;; When `check-alg` is true, enforces RFC 7515/8725 `"alg"` rules (returns `1..13` or `-1`, `-12..-17`).
+  ;; When `check-alg` is false, returns `0` on valid JSON object or `-1` / `-12`.
+  (def jwt-validate-json-object ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                                 (check-alg bool) (reject-crit bool) (allowed-alg-mask i64)) -> i64
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))
+            (< max-depth 1) (> max-depth 60))
+      -1
+      (let ((p0 (skip-ws buf pos end (- end pos))))
+        (if (or (>= p0 end) (not (= (get-u8 buf p0) 123)))
+          -12
+          (json-val-loop buf (+ p0 1) end 0 1 0 max-depth check-alg reject-crit
+                         allowed-alg-mask 0 nil (+ (- end p0) 2))))))
+
+  ;; ==========================================================================
+  ;; 4. RFC 7515 / RFC 7519 Compact JWS/JWT Framing & Zero-Alloc Validator
+  ;; ==========================================================================
+
+  ;; Tail-recursive search for ASCII dot `'.'` (`46`) in `buf[i..end)`; returns index or `-1`.
+  (def- find-dot-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((>= i end) -1)
+      ((= (get-u8 buf i) 46) i)
+      (t (find-dot-loop buf (+ i 1) end (- rem 1)))))
+
+  ;; Find first ASCII dot `'.'` (`46`) in `buf[pos..end)`; returns index `>= pos` or `-1`.
+  (def jwt-find-dot ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      -1
+      (find-dot-loop buf pos end (- end pos))))
+
+  ;; Split an RFC 7515 JWS compact serialization `buf[pos..end)` into exactly 3 dot-separated segments.
+  ;; Returns `JwtSplitRes(dot1, dot2, err)` with `err = 0` ok, `-1` bounds, `-6` <2 dots, `-7` >2 dots.
+  (def jwt-split-compact ((buf &u8-vec) (pos i64) (end i64)) -> JwtSplitRes
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      (JwtSplitRes -1 -1 -1)
+      (let ((d1 (jwt-find-dot buf pos end)))
+        (if (< d1 0)
+          (JwtSplitRes -1 -1 -6)
+          (let ((d2 (jwt-find-dot buf (+ d1 1) end)))
+            (cond
+              ((< d2 0) (JwtSplitRes -1 -1 -6))
+              ((>= (jwt-find-dot buf (+ d2 1) end) 0) (JwtSplitRes -1 -1 -7))
+              (t (JwtSplitRes d1 d2 0))))))))
+
+  ;; Decode & validate protected header + optional JSON payload using caller-owned `scratch` (`0` allocs),
+  ;; zero-wiping all decoded bytes in `scratch[1..]` before storing final status into `scratch[0]`.
+  (def- validate-decoded-into ((buf &u8-vec) (off i64) (d1 i64) (d2 i64) (hdr-dlen i64) (pay-dlen i64)
+                               (flags i64) (allowed-alg-mask i64) (max-depth i64)
+                               (scratch !u8-vec)) -> !u8-vec
+    (if (or (< hdr-dlen 0) (< pay-dlen 0))
+      (scratch-set-rc scratch -1)
+      (let* (((sc1 !u8-vec) (b64url-decode-into buf off d1 scratch 1))
+             (alg-rc (jwt-validate-json-object sc1 1 (+ 1 hdr-dlen) max-depth t (flag-set? flags 8) allowed-alg-mask))
+             ((sc2 !u8-vec) (zero-u8-span sc1 1 hdr-dlen)))
+        (cond
+          ((< alg-rc 0) (scratch-set-rc sc2 alg-rc))
+          ((not (flag-set? flags 4)) (scratch-set-rc sc2 alg-rc))
+          (t
+           (let* (((sc3 !u8-vec) (b64url-decode-into buf (+ d1 1) d2 sc2 1))
+                  (pay-rc (jwt-validate-json-object sc3 1 (+ 1 pay-dlen) max-depth nil nil 0))
+                  ((sc4 !u8-vec) (zero-u8-span sc3 1 pay-dlen)))
+             (if (< pay-rc 0)
+               (scratch-set-rc sc4 pay-rc)
+               (scratch-set-rc sc4 alg-rc))))))))
+
+  ;; Zero-alloc RFC 7515/7519 compact JWS/JWT validator reusing caller-owned `scratch` (`len >= 1 + max decoded`).
+  ;; Writes `alg-id` (`1..13`) or exact error (`-1..-17`) into `scratch[0]` and preserves `scratch[1..]` zeroed.
+  (def jwt-validate-into ((buf &u8-vec) (off i64) (n i64) (flags i64) (allowed-alg-mask i64)
+                          (max-token i64) (max-hdr i64) (max-pay i64) (max-depth i64)
+                          (scratch !u8-vec)) -> !u8-vec
+    (cond
+      ((or (not (check-span (u8-vec-len buf) off n))
+           (not (flags-valid? flags))
+           (< max-token 1) (< max-hdr 1) (< max-pay 0) (< max-depth 1) (> max-depth 60))
+       (scratch-set-rc scratch -1))
+      ((> n max-token) (scratch-set-rc scratch -11))
+      (t
+       (let* ((end (+ off n))
+              (d1 (jwt-find-dot buf off end)))
+         (if (< d1 0)
+           (scratch-set-rc scratch -6)
+           (let ((d2 (jwt-find-dot buf (+ d1 1) end)))
+             (cond
+               ((< d2 0) (scratch-set-rc scratch -6))
+               ((>= (jwt-find-dot buf (+ d2 1) end) 0)
+                (scratch-set-rc scratch -7))
+               (t
+                (let ((hdr-len (- d1 off))
+                      (pay-len (- d2 (+ d1 1)))
+                      (sig-len (- end (+ d2 1))))
+                  (cond
+                    ((= hdr-len 0) (scratch-set-rc scratch -8))
+                    ((and (= sig-len 0) (not (flag-set? flags 1))) (scratch-set-rc scratch -9))
+                    ((and (= pay-len 0) (not (flag-set? flags 2))) (scratch-set-rc scratch -10))
+                    (t
+                     (let ((hdr-dlen (b64url-validate-span buf off d1)))
+                       (if (< hdr-dlen 0)
+                         (scratch-set-rc scratch hdr-dlen)
+                         (let ((pay-dlen (b64url-validate-span buf (+ d1 1) d2)))
+                           (if (< pay-dlen 0)
+                             (scratch-set-rc scratch pay-dlen)
+                             (let ((sig-dlen (b64url-validate-span buf (+ d2 1) end)))
+                               (cond
+                                 ((< sig-dlen 0)
+                                  (scratch-set-rc scratch sig-dlen))
+                                 ((or (> hdr-dlen max-hdr) (> pay-dlen max-pay))
+                                  (scratch-set-rc scratch -11))
+                                 (t
+                                  (let* ((json-pay (flag-set? flags 4))
+                                         (need-dec (if (and json-pay (> pay-dlen hdr-dlen)) pay-dlen hdr-dlen)))
+                                    (if (< (u8-vec-len scratch) (+ 1 need-dec))
+                                      (scratch-set-rc scratch -5)
+                                      (validate-decoded-into buf off d1 d2 hdr-dlen pay-dlen
+                                                             flags allowed-alg-mask max-depth scratch)))))))))))))))))))))
+
+  ;; Convenience RFC 7515/7519 compact JWS/JWT validator (allocates one bounded scratch buffer).
+  ;; Returns `alg-id` (`1..13`) on success or exact error (`-1..-17`).
+  (def jwt-validate-compact ((buf &u8-vec) (off i64) (n i64) (flags i64) (allowed-alg-mask i64)
+                             (max-token i64) (max-hdr i64) (max-pay i64) (max-depth i64)) -> i64
+    (cond
+      ((or (not (check-span (u8-vec-len buf) off n))
+           (not (flags-valid? flags))
+           (< max-token 1) (< max-hdr 1) (< max-pay 0) (< max-depth 1) (> max-depth 60))
+       -1)
+      ((> n max-token) -11)
+      (t
+       (let* ((end (+ off n))
+              (d1 (jwt-find-dot buf off end))
+              (d2 (if (>= d1 0) (jwt-find-dot buf (+ d1 1) end) -1))
+              (d3 (if (>= d2 0) (jwt-find-dot buf (+ d2 1) end) -1))
+              (hdr-dlen (if (and (>= d1 0) (>= d2 0) (< d3 0)) (b64url-decoded-len (- d1 off)) -1))
+              (pay-dlen (if (and (>= d1 0) (>= d2 0) (< d3 0)) (b64url-decoded-len (- d2 (+ d1 1))) -1)))
+         (if (or (< hdr-dlen 0) (< pay-dlen 0) (> hdr-dlen max-hdr) (> pay-dlen max-pay))
+           (let (((sc !u8-vec) (jwt-validate-into buf off n flags allowed-alg-mask max-token
+                                                  max-hdr max-pay max-depth (jwt-scratch-new 1))))
+             (jwt-scratch-rc sc))
+           (let ((need-dec (if (flag-set? flags 4)
+                             (if (> pay-dlen hdr-dlen) pay-dlen hdr-dlen)
+                             hdr-dlen)))
+             (if (> need-dec 16777216)
+               -11
+               (let (((sc !u8-vec) (jwt-validate-into buf off n flags allowed-alg-mask max-token
+                                                      max-hdr max-pay max-depth (jwt-scratch-new need-dec))))
+                 (jwt-scratch-rc sc)))))))))
+
+  ;; Boolean convenience predicate returning true iff `buf[off..off+n)` is a strictly valid permitted JWS/JWT.
+  (def jwt-valid? ((buf &u8-vec) (off i64) (n i64) (flags i64) (allowed-alg-mask i64)
+                   (max-token i64) (max-hdr i64) (max-pay i64) (max-depth i64)) -> bool
+    (> (jwt-validate-compact buf off n flags allowed-alg-mask max-token max-hdr max-pay max-depth) 0))
+
+  ;; Checked Result-returning compact JWS/JWT validator with human-readable error strings.
+  (def jwt-validate-checked ((buf &u8-vec) (off i64) (n i64) (flags i64) (allowed-alg-mask i64)
+                             (max-token i64) (max-hdr i64) (max-pay i64) (max-depth i64)) -> (res/Result i64 str)
+    (let ((r (jwt-validate-compact buf off n flags allowed-alg-mask max-token max-hdr max-pay max-depth)))
+      (if (> r 0)
+        (res/Ok r)
+        (res/Err
+          (case r
+            (-1 "jwt_checked: invalid bounds or validator configuration")
+            (-2 "jwt_checked: invalid Base64URL character")
+            (-3 "jwt_checked: invalid unpadded Base64URL length (len mod 4 == 1)")
+            (-4 "jwt_checked: non-canonical Base64URL trailing padding bits")
+            (-5 "jwt_checked: undersized destination or scratch buffer")
+            (-6 "jwt_checked: missing JWS compact dot separator(s)")
+            (-7 "jwt_checked: extra JWS compact dot separator(s)")
+            (-8 "jwt_checked: empty protected header segment")
+            (-9 "jwt_checked: empty signature segment (detached signature not allowed)")
+            (-10 "jwt_checked: empty payload segment (not allowed)")
+            (-11 "jwt_checked: token, decoded header, or decoded payload exceeds configured cap")
+            (-12 "jwt_checked: invalid RFC 8259 JSON object, UTF-8, surrogate, depth, or rejected crit")
+            (-13 "jwt_checked: forbidden alg=none header parameter")
+            (-14 "jwt_checked: missing top-level alg header parameter")
+            (-15 "jwt_checked: non-string top-level alg header parameter")
+            (-16 "jwt_checked: duplicate top-level alg header parameter")
+            (-17 "jwt_checked: unknown or disallowed alg header parameter")
+            (else "jwt_checked: malformed JWS/JWT compact token"))))))
+
+  ;; ==========================================================================
+  ;; 5. Canonical Checked Compact JWS/JWT Encoders
+  ;; ==========================================================================
+
+  ;; Exact encoded length of a 3-segment JWS compact serialization `b64url(hdr).b64url(pay).b64url(sig)`,
+  ;; or `-1` if any segment length is negative or the total overflows 61-bit fixnum (`2^60 - 1`).
+  (def jwt-encode-compact-len ((hdr-len i64) (pay-len i64) (sig-len i64)) -> i64
+    (let ((eh (b64url-encoded-len hdr-len))
+          (ep (b64url-encoded-len pay-len))
+          (es (b64url-encoded-len sig-len))
+          (lim (max-fixnum)))
+      (cond
+        ((or (< eh 0) (< ep 0) (< es 0)) -1)
+        ((> eh (- (- lim 2) ep)) -1)
+        ((> (+ (+ eh ep) 2) (- lim es)) -1)
+        (t (+ (+ (+ eh ep) es) 2)))))
+
+  ;; Validate header JSON, optional payload JSON, segment rules, and `dst` capacity before encoding.
+  ;; Returns total compact token byte length `>= 0` or exact negative error code (`-1`, `-5`, `-8..-10`, `-12..-17`).
+  (def jwt-encode-compact-check ((hdr-json &u8-vec) (pay-bytes &u8-vec) (sig-bytes &u8-vec)
+                                 (flags i64) (allowed-alg-mask i64) (max-depth i64)
+                                 (dst-len i64) (dst-off i64)) -> i64
+    (let ((hlen (u8-vec-len hdr-json))
+          (plen (u8-vec-len pay-bytes))
+          (slen (u8-vec-len sig-bytes)))
+      (cond
+        ((or (not (flags-valid? flags)) (< max-depth 1) (> max-depth 60)) -1)
+        ((= hlen 0) -8)
+        ((and (= slen 0) (not (flag-set? flags 1))) -9)
+        ((and (= plen 0) (not (flag-set? flags 2))) -10)
+        (t
+         (let ((hrc (jwt-validate-json-object hdr-json 0 hlen max-depth t (flag-set? flags 8) allowed-alg-mask)))
+           (if (< hrc 0)
+             hrc
+             (let ((prc (if (flag-set? flags 4)
+                          (jwt-validate-json-object pay-bytes 0 plen max-depth nil nil 0)
+                          0)))
+               (if (< prc 0)
+                 prc
+                 (let ((total (jwt-encode-compact-len hlen plen slen)))
+                   (cond
+                     ((< total 0) -1)
+                     ((or (< dst-len 0) (< dst-off 0) (> dst-off dst-len) (> total (- dst-len dst-off))) -5)
+                     (t total)))))))))))
+
+  ;; Zero-alloc canonical RFC 7515/7519 compact JWS/JWT encoder into caller-owned `dst[dst-off..)`.
+  ;; Validates inputs via `jwt-encode-compact-check`; leaves `dst` unchanged on error.
+  (def jwt-encode-compact-into ((hdr-json &u8-vec) (pay-bytes &u8-vec) (sig-bytes &u8-vec)
+                                (flags i64) (allowed-alg-mask i64) (max-depth i64)
+                                (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (jwt-encode-compact-check hdr-json pay-bytes sig-bytes flags allowed-alg-mask
+                                           max-depth (u8-vec-len dst) dst-off)))
+      (if (< total 0)
+        dst
+        (let* ((hlen (u8-vec-len hdr-json))
+               (plen (u8-vec-len pay-bytes))
+               (slen (u8-vec-len sig-bytes))
+               (eh (b64url-encoded-len hlen))
+               (ep (b64url-encoded-len plen))
+               (p-dot1 (+ dst-off eh))
+               (p-pay (+ p-dot1 1))
+               (p-dot2 (+ p-pay ep))
+               (p-sig (+ p-dot2 1))
+               ((d0 !u8-vec) (b64url-encode-into hdr-json 0 hlen dst dst-off))
+               ((d1 !u8-vec) (put-u8 d0 p-dot1 46))
+               ((d2 !u8-vec) (b64url-encode-into pay-bytes 0 plen d1 p-pay))
+               ((d3 !u8-vec) (put-u8 d2 p-dot2 46)))
+          (b64url-encode-into sig-bytes 0 slen d3 p-sig)))))
+
+  ;; Checked Result-returning canonical compact JWS/JWT encoder returning `Ok token` or `Err code`.
+  (def jwt-encode-compact-checked ((hdr-json &u8-vec) (pay-bytes &u8-vec) (sig-bytes &u8-vec)
+                                   (flags i64) (allowed-alg-mask i64) (max-depth i64))
+      -> (res/Result u8-vec i64)
+    (let* ((total (jwt-encode-compact-len (u8-vec-len hdr-json) (u8-vec-len pay-bytes) (u8-vec-len sig-bytes)))
+           (rc (jwt-encode-compact-check hdr-json pay-bytes sig-bytes flags allowed-alg-mask
+                                         max-depth total 0)))
+      (cond
+        ((< rc 0) (res/Err rc))
+        ((or (< total 0) (> total 16777216)) (res/Err -11))
+        (t
+         (res/Ok (jwt-encode-compact-into hdr-json pay-bytes sig-bytes flags allowed-alg-mask
+                                          max-depth (u8-vec-make total 0) 0)))))))
