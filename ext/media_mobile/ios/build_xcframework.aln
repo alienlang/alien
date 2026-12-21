@@ -15,12 +15,14 @@
 (def- has-tool? ((name str)) -> bool (!exec !fs-ro)
   (not (null (sh/which name))))
 
-;; Builds one Apple Mach-O slice (Alien .o + amm_core.c -> static .a).
+;; Builds one Apple Mach-O slice (Alien .o + Typed Alien-S leaf .o merged with amm_core.o hiding _amm_s_* -> static .a).
 (def- build-slice ((alien-bin str) (entry str) (target str) (sdk str) (minos-flag str)
                    (minos-val str) (profile str) (out-dir str) (slice-name str)) -> i64 (!exec !fs !io)
   (let* ((sdir (cat out-dir "/" slice-name))
          (a-obj (cat sdir "/amm_alien.o"))
+         (s-obj (cat sdir "/amm_core_leaf_s.o"))
          (c-obj (cat sdir "/amm_core.o"))
+         (comb-obj (cat sdir "/amm_core_combined.o"))
          (lib-a (cat sdir "/libAlienMediaCore.a"))
          (sdk-path (cmd-out (list "xcrun" "--sdk" sdk "--show-sdk-path"))))
     (sh/mkdir-p sdir)
@@ -29,16 +31,26 @@
                                  "--lib-prefix" "amm_" "--file" entry) "")))
       (if (not (= (at r1 0) 0))
         (progn (print (cat "build_xcframework: alien compile failed for " slice-name)) 1)
-        (let ((r2 (sh/exec-cmd (list "xcrun" "--sdk" sdk "clang" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                     "-Wpedantic" "-O2" "-arch" "arm64" "-isysroot" sdk-path
-                                     (cat minos-flag "=" minos-val)
-                                     (cat "-DAMM_PROFILE=" profile)
-                                     "-Iext/media_mobile/core" "-c" "ext/media_mobile/core/amm_core.c"
-                                     "-o" c-obj) "")))
-          (if (not (= (at r2 0) 0))
-            (progn (print (cat "build_xcframework: clang compile failed for " slice-name)) 1)
-            (let ((r3 (sh/exec-cmd (list "libtool" "-static" "-o" lib-a a-obj c-obj) "")))
-              (if (= (at r3 0) 0) 0 1))))))))
+        (let ((rs (sh/exec-cmd (list alien-bin "--alien-s" "--target" target "--minos" minos-val
+                                     "-O2" "--verify-ir" "--file" "lib/media_core_leaf_s.aln"
+                                     "--out-obj" s-obj) "")))
+          (if (not (= (at rs 0) 0))
+            (progn (print (cat "build_xcframework: alien-s leaf compile failed for " slice-name)) 1)
+            (let ((r2 (sh/exec-cmd (list "xcrun" "--sdk" sdk "clang" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                         "-Wpedantic" "-O2" "-arch" "arm64" "-isysroot" sdk-path
+                                         (cat minos-flag "=" minos-val)
+                                         (cat "-DAMM_PROFILE=" profile)
+                                         "-Iext/media_mobile/core" "-c" "ext/media_mobile/core/amm_core.c"
+                                         "-o" c-obj) "")))
+              (if (not (= (at r2 0) 0))
+                (progn (print (cat "build_xcframework: clang compile failed for " slice-name)) 1)
+                (let ((r2b (sh/exec-cmd (list "xcrun" "--sdk" sdk "ld" "-r" "-arch" "arm64"
+                                              "-unexported_symbol" "_amm_s_*"
+                                              "-o" comb-obj c-obj s-obj) "")))
+                  (if (not (= (at r2b 0) 0))
+                    (progn (print (cat "build_xcframework: ld -r symbol hide failed for " slice-name)) 1)
+                    (let ((r3 (sh/exec-cmd (list "libtool" "-static" "-o" lib-a a-obj comb-obj) "")))
+                      (if (= (at r3 0) 0) 0 1))))))))))))
 
 ;; Entrypoint: checks macOS/Xcode availability, builds 3 arm64 slices, and packages XCFramework.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
