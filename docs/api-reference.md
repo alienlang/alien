@@ -2202,11 +2202,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(par-let ((x e1) (y e2) ...) body...)`
   - **Cap:** `pure`
   - **Description:** Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction.
-- **[`pmap-vec`](../src/xa_air_rt_w2_par_pool.aln#L218):**
+- **[`pmap-vec`](../src/xa_air_rt_w2_par_pool.aln#L221):**
   - **Signature:** `(pmap-vec f v)`
   - **Cap:** `pure`
   - **Description:** Chunked parallel map of pure function `f` over vector `v`.
-- **[`pfold`](../src/xa_air_rt_w2_par_pool.aln#L300):**
+- **[`pfold`](../src/xa_air_rt_w2_par_pool.aln#L304):**
   - **Signature:** `(pfold f c e xs)`
   - **Cap:** `pure`
   - **Description:** Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. The result joins `e` with the combiner's result as `map-fold` joins its sides.
@@ -2214,11 +2214,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(future expr)`
   - **Cap:** `pure`
   - **Description:** Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`.
-- **[`force`](../src/xa_air_rt_w2_par_pool.aln#L419):**
+- **[`force`](../src/xa_air_rt_w2_par_pool.aln#L423):**
   - **Signature:** `(force fut)`
   - **Cap:** `pure`
   - **Description:** Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments.
-- **[`futurep`](../src/xa_air_rt_w2_par_pool.aln#L388):**
+- **[`futurep`](../src/xa_air_rt_w2_par_pool.aln#L392):**
   - **Signature:** `(futurep x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`.
@@ -2228,7 +2228,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
 - **Typed actors (`(pid M)`):** Actor handles may be typed as `(pid M)` or left as bare untyped `pid` (rejected under `--strict-types`; see [Language Guide: Typed Actors](language-guide.md#typed-actors-pid-m)).
 - **Effect-parameterized types:** `struct`, `data`, and `type` declarations storing callbacks can abstract over capabilities (`(struct (Router !e) (handle (fn (str) i64 !e)))`, applied as `(Router !io)` or `(Router !pure)`; see [Language Guide: Effect-Parameterized Types](language-guide.md#effect-parameterized-struct-data--type-e)).
 
-- **[`pmap`](../src/xa_air_rt_w2_par_pool.aln#L181):**
+- **[`pmap`](../src/xa_air_rt_w2_par_pool.aln#L184):**
   - **Signature:** `(pmap f xs)`
   - **Cap:** `!actors`
   - **Description:** Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors.
@@ -2245,15 +2245,15 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(pidp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an actor handle (`pid` or `(pid M)`). Drives flow-sensitive narrowing on `(? (pid M))`, closed unions `(or ...)`, and `any`.
-- **[`send`](../src/xa_air_rt_w2_par.aln#L935):**
+- **[`send`](../src/xa_air_rt_w2_par.aln#L936):**
   - **Signature:** `(send p msg)`
   - **Cap:** `!actors`
   - **Description:** Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).)
-- **[`recv`](../src/xa_air_rt_w2_par.aln#L973):**
+- **[`recv`](../src/xa_air_rt_w2_par.aln#L974):**
   - **Signature:** `(recv)`
   - **Cap:** `!actors`
   - **Description:** Block (`futex`) until the next mailbox message arrives and return it.
-- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L979):**
+- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L980):**
   - **Signature:** `(recv-timeout ms)`
   - **Cap:** `!actors`
   - **Description:** Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout.
@@ -2261,7 +2261,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(recv-match (pat [:when g] body...) ... ((:after ms) body...))`
   - **Cap:** `!actors`
   - **Description:** Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout.
-- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1016):**
+- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1017):**
   - **Signature:** `(monitor pid)`
   - **Cap:** `!actors`
   - **Description:** Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`.
@@ -2269,11 +2269,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(make-pid node-id actor-id)`
   - **Cap:** `!net`
   - **Description:** Construct a remote `pid` targeting `actor-id` on connected node `node-id`.
-- **[`node-listen`](../src/xa_air_rt_w2_par_tcp.aln#L590):**
+- **[`node-listen`](../src/xa_air_rt_w2_par_tcp.aln#L589):**
   - **Signature:** `(node-listen node-id port)`
   - **Cap:** `!net`
   - **Description:** Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes).
-- **[`node-connect`](../src/xa_air_rt_w2_par_tcp.aln#L622):**
+- **[`node-connect`](../src/xa_air_rt_w2_par_tcp.aln#L621):**
   - **Signature:** `(node-connect remote-node-id host port)`
   - **Cap:** `!net`
   - **Description:** Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`).

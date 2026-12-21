@@ -527,8 +527,8 @@
                     (xa-obj-coff-push-shdr ".rdata" ro-sz rdata-ptr 0 0 1078984768)
                     ;; [3] .data: CNT_INITIALIZED_DATA|ALIGN_16BYTES|MEM_READ|MEM_WRITE = 0xC0500040 (3226468416), like ELF
                     (xa-obj-coff-push-shdr ".data" data-sz data-ptr drel-ptr nd-rels 3226468416)
-                    ;; [4] .bss: CNT_UNINITIALIZED_DATA|ALIGN_16BYTES|MEM_READ|MEM_WRITE = 0xC0500080 (3226468480), like ELF
-                    (xa-obj-coff-push-shdr ".bss" bss-sz 0 0 0 3226468480)
+                    ;; [4] .bss: CNT_UNINITIALIZED_DATA|ALIGN_64BYTES|MEM_READ|MEM_WRITE = 0xC0700080 (3228565632), like ELF
+                    (xa-obj-coff-push-shdr ".bss" bss-sz 0 0 0 3228565632)
                     ;; [5] .xdata: CNT_INITIALIZED_DATA|ALIGN_4BYTES|MEM_READ = 0x40300040 (1076887616)
                     (xa-obj-coff-push-shdr ".xdata" xdata-sz xdata-ptr 0 0 1076887616)
                     ;; [6] .pdata: CNT_INITIALIZED_DATA|ALIGN_4BYTES|MEM_READ = 0x40300040 (1076887616)
