@@ -150,7 +150,7 @@
   ;; ---------------------------------------------------------------------------
   ;; Fixed workspace offsets inside work (!i32-vec)
   ;; ---------------------------------------------------------------------------
-  ;; 0..15: control, 16..331: F_OFF (316), 336..655: TBL_OFF (654=dummy 0-bit dist),
+  ;; 0..15: control, 16..331: F_OFF (316), 336..655: TBL_OFF (654=dummy 0-bit dist; 336..431 also scratch during split tally),
   ;; 656..943: LL_OFF, 944..975: DL_OFF, 976..1295: ALL_OFF, 1296..1615: ITEMS_OFF, 1616..1647: CLL_OFF,
   ;; 1648..1695: CLC_OFF, 1696..1951: CNT_OFF, 1952..2239: KV_OFF, 2240..2527: TMP_OFF,
   ;; 2528..3679: TV_OFF, 3680..4255: DV_OFF, 4256..4287: BL_OFF, 4288..4607: NC_OFF, 4608..: SYM_OFF.
@@ -617,35 +617,44 @@
                           (ml (if all-lits (max-lit-len wc 0 0) 15)))
                      (i32-vec-set (i32-vec-set (i32-vec-set wc 5 (fxor 2 fbit)) 14 dbits) 15 ml))))))))))
 
-  ;; Branchless 0-BCE 4x-unrolled frequency tally from dedicated toks[0..ns) into hw[16..332] (lut-bce ON for both!).
-  (def- tally-utoks-split! ((toks &i32-vec) (hw !i32-vec) (k i64) (ns i64)) -> !i32-vec
+  ;; Merges 3 temporary distance frequency banks hw[336..365], hw[368..397], hw[400..429] into hw[302..331] (30 iters).
+  (def- merge-dist-banks! ((hw !i32-vec) (j i64)) -> !i32-vec
+    (if (fx>= j 30)
+      hw
+      (let* ((s (fx+ (fx+ (i32-vec-ref hw (fx+ 302 j)) (i32-vec-ref hw (fx+ 336 j)))
+                     (fx+ (i32-vec-ref hw (fx+ 368 j)) (i32-vec-ref hw (fx+ 400 j))))))
+        (merge-dist-banks! (i32-vec-set hw (fx+ 302 j) (fxand s 134217727)) (fx+ j 1)))))
+
+  ;; Branchless 0-BCE 4x-unrolled frequency tally from dedicated toks[0..ns) into hw[16..332] + scratch hw[336..431]:
+  ;; Uses 4 separate distance banks (302, 336, 368, 400; 336..431 overwritten by table packing) to avoid STLF stalls!
+  (def- tally-utoks-split! ((toks &i32-vec) (hw !i32-vec) (k i64) (end4 i64) (ns i64)) -> !i32-vec
     (cond
-      ((fx<= (fx+ k 4) ns)
-       (let* ((v0 (i32-vec-ref toks (fxand k 32767)))
-              (v1 (i32-vec-ref toks (fx+ 1 (fxand k 32767))))
-              (v2 (i32-vec-ref toks (fx+ 2 (fxand k 32767))))
-              (v3 (i32-vec-ref toks (fx+ 3 (fxand k 32767))))
+      ((and (fx>= k 0) (fx<= k end4) (fx<= (fx+ k 4) (i32-vec-len toks)))
+       (let* ((v0 (i32-vec-ref toks k))
+              (v1 (i32-vec-ref toks (fx+ k 1)))
+              (v2 (i32-vec-ref toks (fx+ k 2)))
+              (v3 (i32-vec-ref toks (fx+ k 3)))
               (l0 (fx+ 16 (fxand (fxshr v0 23) 511))) ((w1 !i32-vec) (i32-vec-set hw l0 (fxand (fx+ (i32-vec-ref hw l0) 1) 134217727)))
-              (d0 (fx+ 302 (fxand (fxshr v0 13) 31))) ((w2 !i32-vec) (i32-vec-set w1 d0 (fxand (fx+ (i32-vec-ref w1 d0) 1) 134217727)))
-              (l1 (fx+ 16 (fxand (fxshr v1 23) 511))) ((w3 !i32-vec) (i32-vec-set w2 l1 (fxand (fx+ (i32-vec-ref w2 l1) 1) 134217727)))
-              (d1 (fx+ 302 (fxand (fxshr v1 13) 31))) ((w4 !i32-vec) (i32-vec-set w3 d1 (fxand (fx+ (i32-vec-ref w3 d1) 1) 134217727)))
-              (l2 (fx+ 16 (fxand (fxshr v2 23) 511))) ((w5 !i32-vec) (i32-vec-set w4 l2 (fxand (fx+ (i32-vec-ref w4 l2) 1) 134217727)))
-              (d2 (fx+ 302 (fxand (fxshr v2 13) 31))) ((w6 !i32-vec) (i32-vec-set w5 d2 (fxand (fx+ (i32-vec-ref w5 d2) 1) 134217727)))
-              (l3 (fx+ 16 (fxand (fxshr v3 23) 511))) ((w7 !i32-vec) (i32-vec-set w6 l3 (fxand (fx+ (i32-vec-ref w6 l3) 1) 134217727)))
-              (d3 (fx+ 302 (fxand (fxshr v3 13) 31))))
-         (tally-utoks-split! toks (i32-vec-set w7 d3 (fxand (fx+ (i32-vec-ref w7 d3) 1) 134217727)) (fx+ k 4) ns)))
-      ((fx>= k ns) hw)
+              (l1 (fx+ 16 (fxand (fxshr v1 23) 511))) ((w2 !i32-vec) (i32-vec-set w1 l1 (fxand (fx+ (i32-vec-ref w1 l1) 1) 134217727)))
+              (l2 (fx+ 16 (fxand (fxshr v2 23) 511))) ((w3 !i32-vec) (i32-vec-set w2 l2 (fxand (fx+ (i32-vec-ref w2 l2) 1) 134217727)))
+              (l3 (fx+ 16 (fxand (fxshr v3 23) 511))) ((w4 !i32-vec) (i32-vec-set w3 l3 (fxand (fx+ (i32-vec-ref w3 l3) 1) 134217727)))
+              (d0 (fx+ 302 (fxand (fxshr v0 13) 31))) ((w5 !i32-vec) (i32-vec-set w4 d0 (fxand (fx+ (i32-vec-ref w4 d0) 1) 134217727)))
+              (d1 (fx+ 336 (fxand (fxshr v1 13) 31))) ((w6 !i32-vec) (i32-vec-set w5 d1 (fxand (fx+ (i32-vec-ref w5 d1) 1) 134217727)))
+              (d2 (fx+ 368 (fxand (fxshr v2 13) 31))) ((w7 !i32-vec) (i32-vec-set w6 d2 (fxand (fx+ (i32-vec-ref w6 d2) 1) 134217727)))
+              (d3 (fx+ 400 (fxand (fxshr v3 13) 31))))
+         (tally-utoks-split! toks (i32-vec-set w7 d3 (fxand (fx+ (i32-vec-ref w7 d3) 1) 134217727)) (fx+ k 4) end4 ns)))
+      ((fx>= k ns) (merge-dist-banks! hw 0))
       (t (let* ((v (i32-vec-ref toks (fxand k 32767)))
                 (lp (fx+ 16 (fxand (fxshr v 23) 511))) ((w1 !i32-vec) (i32-vec-set hw lp (fxand (fx+ (i32-vec-ref hw lp) 1) 134217727)))
                 (dp (fx+ 302 (fxand (fxshr v 13) 31))))
-           (tally-utoks-split! toks (i32-vec-set w1 dp (fxand (fx+ (i32-vec-ref w1 dp) 1) 134217727)) (fx+ k 1) ns)))))
+           (tally-utoks-split! toks (i32-vec-set w1 dp (fxand (fx+ (i32-vec-ref w1 dp) 1) 134217727)) (fx+ k 1) end4 ns)))))
 
   ;; Plans block [bs, be) with ns <= 32767 branchless unified tokens read from toks[0..ns) into 18 KiB planner hw.
   (def huff-plan-utoks-split! ((toks &i32-vec) (hw !i32-vec) (ns i64) (bs i64) (be i64) (fin bool)) -> !i32-vec
     (if (fx> ns 32767)
       (error "deflate_huff: utoks block exceeds 32767 tokens")
-      (let* (((w0 !i32-vec) (i32-vec-set (zero-range! hw 16 333) 272 1))
-             ((w1 !i32-vec) (tally-utoks-split! toks w0 0 ns)))
+      (let* (((w0 !i32-vec) (i32-vec-set (zero-range! hw 16 432) 272 1))
+             ((w1 !i32-vec) (tally-utoks-split! toks w0 0 (fx- ns 4) ns)))
         (huff-plan-core! w1 ns bs be nil fin))))
 
   ;; Plans block [bs, be) with ns unified signed 32-bit tokens in w[4608..] whose frequencies are already tallied in w[16..331].
@@ -975,13 +984,13 @@
              ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
         (emit-utoks-tail! w (fx+ k 1) ns o1 (fx+ opos nb) (u64-fx (u64-shr b2 (fxshl nb 3)) 255) (fxand c2 7)))))
 
-  ;; 100% branchless, 0-BCE, 2x-ILP serializer for dedicated toks[0..ns) + hw code tables (unpacked bb/bc, fxand c 56!).
+  ;; 100% branchless, 0-BCE (on toks, hw, AND out!), 2x-ILP serializer for dedicated toks[0..ns) + hw code tables.
   (def- emit-utoks-split-fast! ((toks &i32-vec) (hw &i32-vec) (k i64) (end2 i64)
                                 (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
-    (if (or (fx< k 0) (fx< opos 0) (fx> k end2) (fx> opos (fx- (u8-vec-len out) 32)))
+    (if (or (fx< k 0) (fx< opos 0) (fx> k end2) (fx> k (fx- (i32-vec-len toks) 2)) (fx> opos (fx- (u8-vec-len out) 32)))
       (u8-put-exit! out k opos bb bc)
-      (let* ((v0 (i32-vec-ref toks (fxand k 32767)))
-             (v1 (i32-vec-ref toks (fx+ 1 (fxand k 32767))))
+      (let* ((v0 (i32-vec-ref toks k))
+             (v1 (i32-vec-ref toks (fx+ k 1)))
              (le0 (i32-vec-ref hw (fx+ 336 (fxand (fxshr v0 23) 511))))
              (de0 (i32-vec-ref hw (fx+ 624 (fxand (fxshr v0 13) 31))))
              (le1 (i32-vec-ref hw (fx+ 336 (fxand (fxshr v1 23) 511))))
