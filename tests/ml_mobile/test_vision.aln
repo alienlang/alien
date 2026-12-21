@@ -52,7 +52,8 @@
         (cons "hf-siglip" (list "tests/ml_mobile/vision_hf_siglip_base_patch16_224.json"))
         (cons "hf-clip" (list "tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json"))
         (cons "pillow" (list "tests/ml_mobile/vision_pillow_goldens.txt"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
+        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -1067,7 +1068,7 @@
     (if (equal tgt "")
       (cons (tc/skip "vision E2E parity: unsupported host target for Alien native object link") "")
       (let* ((obj (cat dir "/rt_vision_e2e.o"))
-             (r0 (tc/build-open-native-pair (input-of "open-native") tgt dir))
+             (r0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir))
              (r (if (fx= (at r0 0) 0)
                   (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
                                      "--caps" "ffi,io" "--target" tgt

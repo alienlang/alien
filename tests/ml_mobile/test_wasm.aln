@@ -20,7 +20,8 @@
   (list (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "timing" (list "examples/ml_mobile/web/timing.html"))
         (cons "driver" (list "tests/ml_mobile/wasm_protocol_shim.mjs"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
+        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -241,7 +242,8 @@
                                      "  for (int32_t i = 0; i < v; i++) { uint32_t u = 0; memcpy(&u, lg + i, 4); h ^= (uint64_t)u; h *= 1099511628211ull; }\n"
                                      "  printf(\"%016llx\\n\", (unsigned long long)h); ampk_close(m); return 0;\n"
                                      "}\n")))
-             (c0 (tc/build-open-native-pair (input-of "open-native") (tc/host-alien-target) dir))
+             (c0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native")
+                                            (tc/host-alien-target) dir))
              (c (if (fx= (at c0 0) 0)
                   (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                 (append (cons "-O2" (cons src (tc/open-native-objs dir)))

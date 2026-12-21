@@ -191,52 +191,64 @@ typedef struct {
 typedef void (*ampk_metal_create_cb_fn)(void *ctx);
 typedef int (*ampk_metal_footprint_hook_fn)(void *ctx, uint64_t *out_bytes);
 
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)
+#define AMPK_MTL_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define AMPK_MTL_INTERNAL
+#endif
+
 /* Built-in qualification table accessor and cross-profile non-intersection validator (ampk_metal_meta.c). */
-const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
-int ampk_metal_ftz_params_valid(const ampk_metal_ftz_params *p);
-int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
-int ampk_metal_qual_table_valid(const ampk_metal_qual_entry *tab, size_t cnt);
-int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
+AMPK_MTL_INTERNAL const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
+AMPK_MTL_INTERNAL int ampk_metal_ftz_params_valid(const ampk_metal_ftz_params *p);
+AMPK_MTL_INTERNAL int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
+AMPK_MTL_INTERNAL int ampk_metal_qual_table_valid(const ampk_metal_qual_entry *tab, size_t cnt);
+AMPK_MTL_INTERNAL int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
 
 /* Step 4 prefix-level eligibility and Metal budget computation (ZERO Metal framework calls).
  * Returns 1 if prefix-eligible (populating out_qe and optional out_metal_bi), else 0 with out_reason. */
-int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int is_ios_on_mac,
-                               const ampk_budget_info *cpu_bi, const ampk_open_opts *opts,
-                               ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi,
-                               uint32_t *out_reason);
+AMPK_MTL_INTERNAL int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int is_ios_on_mac,
+                                                 const ampk_budget_info *cpu_bi, const ampk_open_opts *opts,
+                                                 ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi,
+                                                 uint32_t *out_reason);
 
 /* Step 9 full-plan eligibility and 9-term envelope validator (called BEFORE any Metal creation).
  * Returns 1 if eligible, else 0 with exact distinct AMPK_MTL_REJ_* code in *out_reason. */
-int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env,
-                             ampk_metal_plan_demand *out_demand, uint32_t *out_reason);
+AMPK_MTL_INTERNAL int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env,
+                                               ampk_metal_plan_demand *out_demand, uint32_t *out_reason);
 
 /* Metal open statistics getter for an open model. */
-int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out);
+AMPK_MTL_INTERNAL int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out);
 
 /* Step 9 open mutex and internal test-hook accessors shared with ampk_metal.m (ampk_metal_meta.c). */
-void ampk_metal_open_lock(void);
-void ampk_metal_open_unlock(void);
-void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason,
-                           uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe);
-uint64_t ampk_metal_test_get_max_buf_hook(void);
-int ampk_metal_test_consume_cmd_err(uint32_t target);
-void ampk_metal_test_notify_create(void);
-int ampk_metal_test_has_footprint_hook(void);
-int ampk_metal_test_measure_footprint(uint64_t *out_bytes);
-int ampk_metal_test_skip_msl_hash(void);
+AMPK_MTL_INTERNAL void ampk_metal_open_lock(void);
+AMPK_MTL_INTERNAL void ampk_metal_open_unlock(void);
+AMPK_MTL_INTERNAL void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason,
+                                             uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe);
+AMPK_MTL_INTERNAL uint64_t ampk_metal_test_get_max_buf_hook(void);
+AMPK_MTL_INTERNAL int ampk_metal_test_consume_cmd_err(uint32_t target);
+AMPK_MTL_INTERNAL void ampk_metal_test_notify_create(void);
+AMPK_MTL_INTERNAL int ampk_metal_test_has_footprint_hook(void);
+AMPK_MTL_INTERNAL int ampk_metal_test_measure_footprint(uint64_t *out_bytes);
+AMPK_MTL_INTERNAL int ampk_metal_test_skip_msl_hash(void);
 
 /* Deterministic test hooks (ampk_metal_meta.c). Pass NULL / 0 to clear. */
-void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env);
-void ampk_metal_test_set_max_buf_hook(uint64_t max_buf_bytes);
-void ampk_metal_test_set_cmd_err_hook(uint32_t target_mask, int one_shot);
-void ampk_metal_test_set_create_cb(ampk_metal_create_cb_fn cb, void *ctx);
-void ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, void *ctx);
+AMPK_MTL_INTERNAL void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env);
+AMPK_MTL_INTERNAL void ampk_metal_test_set_max_buf_hook(uint64_t max_buf_bytes);
+AMPK_MTL_INTERNAL void ampk_metal_test_set_cmd_err_hook(uint32_t target_mask, int one_shot);
+AMPK_MTL_INTERNAL void ampk_metal_test_set_create_cb(ampk_metal_create_cb_fn cb, void *ctx);
+AMPK_MTL_INTERNAL void ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, void *ctx);
 
 /* Metal runtime entry points (implemented in ampk_metal.m on Apple, portable mock in ampk_metal_meta.c off Apple). */
-int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj_created, ampk_err *e);
-int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
-int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token);
-void ampk_metal_close(ampk_model *m);
+AMPK_MTL_INTERNAL int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe,
+                                      int *out_obj_created, ampk_err *e);
+AMPK_MTL_INTERNAL int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
+AMPK_MTL_INTERNAL int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token);
+AMPK_MTL_INTERNAL void ampk_metal_close(ampk_model *m);
+#if !defined(__wasm__)
+/* Shared freestanding Typed Alien-S buffer-limit & optional allowance-overflow check (metal_meta_native.o). */
+AMPK_MTL_INTERNAL int64_t ampk_mtl_init_check_bufs(const void *tens, int64_t tlen, void *lim_io,
+                                                   int64_t llen, int64_t r5_off, int64_t max_buf);
+#endif
 
 /* Shared Section 6.2 open-probe & CI-oracle vector generators (single source of truth between
  * ext/ml_mobile/ampk_metal.m, tests/ml_mobile/msl_ftz_emu.cpp, and msl_mxcsr_smoke.cpp). */
