@@ -99,9 +99,9 @@ static i64 dom_core(void *a, i64 alen, void *b, i64 blen, u64 w0, u64 w1, u64 w2
     return kc4_core_op((u8 *)a, alen, (u8 *)b, blen, (u8 *)c, sizeof c);
 }
 i64 dom_elf_map(unsigned d, const u8 *img, u64 n) {
-    i64 ph = elf_hdr_check(img, (i64)n);
+    i64 ph = elf_hdr_check(img, (i64)n), rc;
     u64 it[8] = {0, 0, 0, 0, 0, 0, 0, (u64)ph}, op1 = 1;
-    while (kc4_core_op((u8 *)img, (i64)n, (u8 *)it, sizeof it, (u8 *)&op1, 8) == 1) {
+    while ((rc = kc4_core_op((u8 *)img, (i64)n, (u8 *)it, sizeof it, (u8 *)&op1, 8)) == 1) {
         u64 pa = frame_alloc((u8)(d + 1));
         if (!pa) return -13;
         u64 seg[6] = {it[3], it[4], it[5], 0, it[6], 2};
@@ -112,7 +112,7 @@ i64 dom_elf_map(unsigned d, const u8 *img, u64 n) {
         }
         __atomic_add_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
     }
-    return 0;
+    return rc < 0 ? rc : 0;
 }
 
 static int dom_copy_user(unsigned d, u64 va, u8 *buf, u64 len, int to_user) {
