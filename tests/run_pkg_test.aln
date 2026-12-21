@@ -5222,6 +5222,11 @@
       (run-pure-a64-marker repo-dir alien tmp-dir "ot_edge" "tests/ot_edge_test.aln" edge)
       (run-modes repo-dir alien "OT review regressions (seven minimal reproducers)" "tests/ot_regress_test.aln"
         (list "--strict-types" "--caps" "none") review (all-modes))
+      (run-marker-check repo-dir "OT hot kernels -O2 --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+              "--file" "tests/ot_regress_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+              "ot_sinkhorn/gemm4x4-256-pp!,ot_sinkhorn/bary-step-v4!,ot_sinkhorn/vec-min-zmm,ot_sinkhorn/vec-max-zmm,ot_sinkhorn/quot-flat-zmm!,ot_sinkhorn/axpy4-acc!,ot_sinkhorn/zero-vec,ot_sinkhorn/bary-mm-step,ot_sinkhorn/transpose-flat-r4")
+        nil "0 fallback(s)")
       (run-pure-a64-marker repo-dir alien tmp-dir "ot_regress" "tests/ot_regress_test.aln" review))))
 
 ;; Enforce bounded GC work and check resident memory when GNU time is available.
