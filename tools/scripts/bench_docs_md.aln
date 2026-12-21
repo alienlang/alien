@@ -132,7 +132,7 @@
           (hi (fmt1 (list-max-f64 ratios))))
       (if (equal lo hi)
         (cat lo "x")
-        (cat lo "x" (u-ndash) hi "x"))))
+        (cat lo "x-" hi "x"))))
 
   ;; Classifies Alien -O2 vs arm across workloads into #(all label) for a >= 1.05x sweep, #(some label) for partial wins, or nil.
   (def- speed-peer-entry (results workloads arm label show-span)
@@ -359,10 +359,10 @@
                                   (hi-k (fmt0 (f64/ (f64 hi-b) 1000.0))))
                               (if (equal lo-k hi-k)
                                 (cat lo-k " KB")
-                                (cat lo-k (u-ndash) hi-k " KB")))
+                                (cat lo-k "-" hi-k " KB")))
                             (let ((lo-s (safe-fmt-bytes-si lo-b t))
                                   (hi-s (safe-fmt-bytes-si hi-b t)))
-                              (if (equal lo-s hi-s) lo-s (cat lo-s (u-ndash) hi-s))))))
+                              (if (equal lo-s hi-s) lo-s (cat lo-s "-" hi-s))))))
                        ((pos-int-p a1-b) (safe-fmt-bytes-si a1-b t))
                        ((pos-int-p a2-b) (safe-fmt-bytes-si a2-b t))
                        (t nil)))
