@@ -10,6 +10,7 @@
 (import result :as res)
 (import ml.math_pure :as mp)
 (import dsp :as dsp)
+(import dsp_filter :as df)
 (import dsp_core :as dc)
 
 ;; Raises with msg unless ok.
@@ -173,7 +174,462 @@
          (assert! (f64< (max-diff ya yb 0 2000 0.0) 1.0e-12) "sosfilt linear")
          (assert! (f64< (max-diff zp sine 1000 7000 0.0) 1.0e-6) "filtfilt passband zero phase")
          (assert! (err? (dsp/dsp-sos-filtfilt s (f64-vec-make 10 1.0))) "short filtfilt rejected")
-         (assert! (err? (dsp/dsp-sos-filter s (f64-vec-from-list (list 1.0 (f64 "nan"))))) "NaN rejected"))))
+         (assert! (err? (dsp/dsp-sos-filter s (f64-vec-from-list (list 1.0 (f64 "nan"))))) "NaN rejected")
+         (test-sos4-par64-boundaries))))
+
+;; Builds a 4-section Sos from a flat 24-element coefficient list.
+(def- mk-sos4 ((l (list f64))) -> dsp/Sos
+  (oks (dsp/dsp-sos-new (f64-vec-from-list l)) "s4"))
+
+;; Fills dst[i..end) with constant v in place.
+(def- fill-range! ((dst !f64-vec) (i i64) (end i64) (v f64)) -> !f64-vec
+  (if (fx>= i end) dst (fill-range! (f64-vec-set dst i v) (fx+ i 1) end v)))
+
+;; Applies affine transform a*dst[i] + b across dst[i..n) in place.
+(def- affine-vec! ((dst !f64-vec) (i i64) (n i64) (a f64) (b f64)) -> !f64-vec
+  (if (fx>= i n) dst (affine-vec! (f64-vec-set dst i (f64+ (f64* a (f64-vec-ref dst i)) b)) (fx+ i 1) n a b)))
+
+;; Filters x through s via dsp-sos-filter and appends the 32-byte SHA-256 of its exact IEEE-754 output bits to sb.
+(def- hash-par64! ((sb !strbuf) (s dsp/Sos) (x f64-vec) (tag str)) -> !strbuf
+  (let* ((y (okv (dsp/dsp-sos-filter s x) tag))
+         (n (f64-vec-len y))
+         (d (sha256 (strbuf-to-str (push-vec (strbuf-new (fx* 8 n)) y 0 n)))))
+    (strbuf-push-str! sb d)))
+
+;; Verifies 64-block DF-I SOS fast path preserves exact serial TDF-II parity under compensating section gains,
+;; extreme gain scaling, and high-dynamic-range block-boundary transients.
+(def- test-sos4-par64-boundaries () -> bool
+  (let* ((z8 (f64-vec-make 8 0.0))
+         (x1 (f64-vec-make 16384 1.0))
+         (chk (lambda ((s dsp/Sos) (x f64-vec) (lo i64) (hi i64) (msg str)) -> bool
+                (assert! (f64< (max-diff (okv (dsp/dsp-sos-filter s x) msg) (okv (df/dsp-sos-filter-zi s x z8) msg) lo hi 0.0) 1.0e-12) msg)))
+         ;; Compensating section gains across b0/b1/b2 & w0/w1/w2 pin scale-invariant gain-weighted basis norm.
+         (sg0 (mk-sos4 (list 1.0e-19 0.0 0.0 1.0 -0.5 0.25 1.0e19 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sg1 (mk-sos4 (list 0.0 1.0 0.0 1.0 0.0 0.0 0.0 1.0e-19 0.0 1.0 0.0 0.0
+                             1.0e19 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 -0.5 0.25)))
+         (sg2 (mk-sos4 (list 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 1.0e-19 1.0 0.0 0.0
+                             0.0 0.0 1.0e19 1.0 -0.5 0.25 0.0 0.0 1.0 1.0 -0.5 0.25)))
+         (sg3 (mk-sos4 (list 0.0 1.0 0.0 1.0 0.0 0.0 0.0 1.0e-10 0.0 1.0 0.0 0.0
+                             0.0 1.0e-10 0.0 1.0 0.0 0.0 1.0e20 0.0 0.0 1.0 -0.5 0.25)))
+         ;; All-attenuating cascade (w0=1e-30 < 1e-18) pins relative threshold thr=1e-18*ws.
+         (sg-att (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e-10 0.0 0.0 1.0 0.0 0.0
+                                1.0e-10 0.0 0.0 1.0 0.0 0.0 1.0e-10 0.0 0.0 1.0 0.0 0.0)))
+         ;; Overflowing (w1=Inf) and underflowing (w0=0) downstream gain products fall back cleanly to serial.
+         (sg-hi (mk-sos4 (list 1.0e-200 0.0 0.0 1.0 -0.5 0.25 1.0e-200 0.0 0.0 1.0 0.0 0.0
+                               1.0e200 0.0 0.0 1.0 0.0 0.0 1.0e200 0.0 0.0 1.0 0.0 0.0)))
+         (sg-lo (mk-sos4 (list 1.0e200 0.0 0.0 1.0 -0.5 0.25 1.0e-250 0.0 0.0 1.0 0.0 0.0
+                               1.0e-90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         ;; Fast-decay IIR (tlen=7 < 8) pins y-aft; medium-decay (tlen=61) pins y-bef before late spike.
+         (s-fast (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.0005 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (s-med (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sb (oks (dsp/dsp-butter-sos 8 12000.0 48000.0 'lowpass) "b8"))
+         (x-sp (f64-vec-set (f64-vec-make 32768 1.0) 509 1.0e20))
+         (x-fast (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e30))
+         (x-bef (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e30) 316 1.0e30))
+         (x-imp (f64-vec-set (f64-vec-make 32768 0.0) 509 1.0))
+         (yip (okv (dsp/dsp-sos-filter sb x-imp) "ip"))
+         (yis (okv (df/dsp-sos-filter-zi sb x-imp z8) "is"))
+         (xlo (f64-vec-make 16384 1.0e100))
+         (ylop (okv (dsp/dsp-sos-filter sg-lo xlo) "glp"))
+         (ylos (okv (df/dsp-sos-filter-zi sg-lo xlo z8) "gls")))
+    (and (funcall chk sg0 x1 0 16384 "par64 gain-weighted w0 basis")
+         (funcall chk sg1 x1 0 16384 "par64 gain-weighted b1/w1 basis")
+         (funcall chk sg2 x1 0 16384 "par64 gain-weighted b2 basis")
+         (funcall chk sg3 x1 0 16384 "par64 gain-weighted sec3/w2 basis")
+         (funcall chk sg-att (f64-vec-make 16384 1.0e30) 0 16384 "par64 relative thr on low-gain cascade")
+         (funcall chk sg-hi x1 0 16384 "par64 extreme gain overflow fallback")
+         (assert! (f64< (max-diff ylop ylos 0 16384 0.0) 1.0e-50) "par64 extreme gain underflow fallback")
+         (funcall chk s-fast x-fast 255 275 "par64 short-tlen y-aft dynamic-range guard")
+         (funcall chk s-med x-bef 300 316 "par64 pre-truncation y-bef quiet gap before spike")
+         (funcall chk sb x-sp 700 760 "par64 high-dynamic-range boundary transient")
+         (assert! (near? (f64-vec-ref yip 739) (f64-vec-ref yis 739) 1.0e-34) "par64 silent tail preserves exact sign")
+         (funcall chk sb (tone 32768 1000.0 48000.0 1) 0 32768 "par64 continuous tone parity")
+         (test-sos4-par64-quiet-gap))))
+
+;; Populates periodic cancelled 1e16 clicks at off+17+8j (j=0..39) for the 14-sample quiet-gap witness P7.
+(def- set-p7-clicks! ((x !f64-vec) (j i64)) -> !f64-vec
+  (if (fx>= j 40)
+    x
+    (let* ((idx (fx+ 2046 (fx+ 17 (fx* 8 j))))
+           ((x1 !f64-vec) (f64-vec-set x idx 1.0e16))
+           ((x2 !f64-vec) (f64-vec-set x1 (fx+ idx 1) -1.0e14)))
+      (set-p7-clicks! x2 (fx+ j 1)))))
+
+;; Populates cancelled 1e18 clicks every 7 samples starting at base (j=0..n-1) for bend-edge pole 0.8492 witnesses.
+(def- set-bend-clicks! ((x !f64-vec) (base i64) (j i64) (n i64)) -> !f64-vec
+  (if (fx>= j n)
+    x
+    (let* ((idx (fx+ base (fx* 7 j)))
+           ((x1 !f64-vec) (f64-vec-set x idx 1.0e18))
+           ((x2 !f64-vec) (f64-vec-set x1 (fx+ idx 1) -8.492e17)))
+      (set-bend-clicks! x2 base (fx+ j 1) n))))
+
+;; Verifies linear-scan 8-consecutive-sample quiet-gap guard against non-overlapping-window bypasses (P7, P1, P2),
+;; DF-I NaN/Inf overflow recovery, signed snorm states, and exact lo/hi/bend boundary edges.
+(def- test-sos4-par64-linear-scan ((sv1 dsp/Sos)) -> bool
+  (let* ((z8 (f64-vec-make 8 0.0))
+         (exact! (lambda ((s dsp/Sos) (x f64-vec) (msg str)) -> bool
+                   (let ((yp (okv (dsp/dsp-sos-filter s x) msg))
+                         (ys (okv (df/dsp-sos-filter-zi s x z8) msg)))
+                     (assert! (f64= (max-diff yp ys 0 (f64-vec-len yp) 0.0) 0.0) msg))))
+         ;; P7: exact V1 filter, 1e20 @2045, cancelled 1e16 clicks @off+2 and @off+17+8j hiding a 14-sample zero gap.
+         (xp7 (set-p7-clicks!
+                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 131072 0.0) 2045 1.0e20) 2048 1.0e16) 2049 -1.0e14)
+                0))
+         ;; P1 (cancelled 2-click) & P2 (natural 2-click): identity sec 1..3 + sec 4 pole 0.01, clicks @257 and @272.
+         (sp1 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+         (xp1 (f64-vec-set
+                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 257 1.0e16) 258 -1.0e14)
+                             272 1.0e16)
+                273 -1.0e14))
+         (xp2 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 257 1.0e16) 272 1.0e16))
+         ;; DF-I NaN overflow (3x 1.7e308 @267..269) and pure +Inf overflow at hi-1=282 (2x 1.7e308 @281..282).
+         (snan (mk-sos4 (list 1.0 0.1 0.0 1.0 0.1 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+         (xnan (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 267 1.7e308) 268 1.7e308) 269 1.7e308))
+         (sinf (mk-sos4 (list 1.0 0.1 0.0 1.0 0.1 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.01 0.0)))
+         (xinf (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 281 1.7e308) 282 1.7e308))
+         ;; Upper-bound hi=off+tlen+8 (pole 0.009989, 8 quiet @265..272) and lower-bound t0<8 lo=off (pole 0.0005, 8 quiet @255..262).
+         (shiw (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.009989 0.0)))
+         (xhiw (f64-vec-set
+                 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 256 1.0e15) 257 -9.989e12)
+                              264 1.0e15)
+                 265 -9.989e12))
+         (slo (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.0005 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (xlo (fill-range! (f64-vec-set (f64-vec-make 16384 1.0e24) 254 1.0e30) 255 263 0.0))
+         ;; Negative-spike silent-block witnesses covering signed z1 snorm terms s0, s2, s4, s6.
+         (sn1 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn2 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn3 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0)))
+         (xneg (f64-vec-set (f64-vec-make 16384 0.0) 254 -1.0e20))
+         ;; Block-end quiet run [502..510) at bend=off+m=510 (pole 0.8492, tlen=m=255).
+         (sbm (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.8492 0.0)))
+         (xbm (set-bend-clicks! (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 510 16384 1.0e18) 256 0 36)))
+    (and (funcall exact! sv1 xp7 "par64 P7 14-sample quiet-gap bypass exact parity")
+         (funcall exact! sp1 xp1 "par64 P1 cancelled 2-click quiet-gap exact parity")
+         (funcall exact! sp1 xp2 "par64 P2 natural 2-click quiet-gap exact parity")
+         (funcall exact! snan xnan "par64 DF-I NaN overflow falls back to finite serial")
+         (funcall exact! sinf xinf "par64 DF-I Inf overflow falls back to finite serial")
+         (funcall exact! shiw xhiw "par64 hi=off+tlen+8 boundary exact parity")
+         (funcall exact! slo xlo "par64 t0<8 lo=off boundary exact parity")
+         (funcall exact! sn1 xneg "par64 negative-spike silent block s0 exact parity")
+         (funcall exact! sn2 xneg "par64 negative-spike silent block s2 exact parity")
+         (funcall exact! sn3 xneg "par64 negative-spike silent block s4 exact parity")
+         (funcall exact! sn4 xneg "par64 negative-spike silent block s6 exact parity")
+         (funcall exact! sbm xbm "par64 bend=off+m quiet-tail exact parity"))))
+
+;; Verifies quiet-gap boundary probes (V1, V4, V5), section-4 transient (W25), w0/w2 caps, and slow-decay LP.
+(def- test-sos4-par64-quiet-gap () -> bool
+  (let* ((z8 (f64-vec-make 8 0.0))
+         (chk (lambda ((s dsp/Sos) (x f64-vec) (lo i64) (hi i64) (msg str)) -> bool
+                (assert! (f64< (max-diff (okv (dsp/dsp-sos-filter s x) msg) (okv (df/dsp-sos-filter-zi s x z8) msg) lo hi 0.0) 1.0e-12) msg)))
+         ;; V1: pole-zero-cancelled double pole 0.85 (sec 1) + fast pole 0.01 (sec 4), spike at m-1=2045, burst at off+200..400.
+         (sv1 (mk-sos4 (list 1.0 -1.7 0.7225 1.0 -1.7 0.7225 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+         (xv1 (fill-range! (f64-vec-set (f64-vec-make 131072 0.0) 2045 1.0e20) 2246 2446 1.0e16))
+         (xv4 (f64-vec-set (f64-vec-make 131072 0.0) 2045 1.0e20))
+         ;; V5: generic non-cancelled slow sec 1 driven by 3-sample A(z)-shaped burst ending at 2045 + fast pole 0.01 (sec 4).
+         (sv5 (mk-sos4 (list 1.0 0.5 0.2 1.0 -1.7 0.7225 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+         (xv5 (fill-range!
+                (f64-vec-set
+                  (f64-vec-set (f64-vec-set (f64-vec-make 131072 0.0) 2043 1.0e20) 2044 -1.7e20)
+                  2045 7.225e19)
+                2246 2446 1.0e16))
+         ;; W25: transient sitting exclusively in section 4 (pole 0.0005), DC + 1e30 spike at block-0 end.
+         (sw25 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.0005 0.0)))
+         (xw25 (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e30))
+         ;; C43 / C45: single w0=1e140 and w2=1e150 caps route extreme-gain cascades to exact serial.
+         (sc43 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e140 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sc45 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0e-100 0.0 0.0 1.0 0.0 0.0 1.0e150 0.0 0.0 1.0 0.0 0.0)))
+         (xn16 (noise 16384 71))
+         ;; C04: slow-decay 8th-order Butterworth LP 1 kHz at n=65536 (exceeds lim=1020 -> serial fallback).
+         (sc04 (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) "b8-1k"))
+         (xc04 (noise 65536 31)))
+    (and (funcall chk sv1 xv1 2046 2100 "par64 V1 cancelled slow-pole quiet-gap burst")
+         (funcall chk sv1 xv4 2046 2100 "par64 V4 silent block control")
+         (funcall chk sv5 xv5 2046 2100 "par64 V5 generic slow-pole A(z) quiet-gap burst")
+         (funcall chk sw25 xw25 255 275 "par64 W25 section-4 transient snorm guard")
+         (funcall chk sc43 xn16 0 16384 "par64 C43 w0 upper cap fallback")
+         (funcall chk sc45 xn16 0 16384 "par64 C45 w2 upper cap fallback")
+         (funcall chk sc04 xc04 0 65536 "par64 C04 slow-decay Butterworth LP 1 kHz")
+         (test-sos4-par64-linear-scan sv1))))
+
+;; Cross-target bit-identical par64 exact-output hash battery (part 1: designs, weights, zero-weights, caps/floors).
+(def- par64-pin-sb-a ((sb !strbuf)) -> !strbuf
+  (let* ((n16 (noise 16384 17))
+         (n16b (noise 16384 29))
+         (b12 (oks (dsp/dsp-butter-sos 8 12000.0 48000.0 'lowpass) "p1"))
+         (b8k (oks (dsp/dsp-butter-sos 8 8000.0 48000.0 'lowpass) "p2"))
+         (bh4 (oks (dsp/dsp-butter-sos 8 4000.0 48000.0 'highpass) "p3"))
+         (b1k (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) "p4"))
+         (sg0 (mk-sos4 (list 1.0e-19 0.0 0.0 1.0 -0.5 0.25 1.0e19 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sg1 (mk-sos4 (list 0.0 1.0 0.0 1.0 0.0 0.0 0.0 1.0e-19 0.0 1.0 0.0 0.0
+                             1.0e19 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 -0.5 0.25)))
+         (sg2 (mk-sos4 (list 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 1.0e-19 1.0 0.0 0.0
+                             0.0 0.0 1.0e19 1.0 -0.5 0.25 0.0 0.0 1.0 1.0 -0.5 0.25)))
+         (smix (mk-sos4 (list 1.0 -0.5 0.25 1.0 -0.3 0.1 -1.0e-5 1.0e-5 0.0 1.0 -0.4 0.12
+                              0.0 -5.0e7 5.0e7 1.0 -0.5 0.15 5.0e-5 0.0 -5.0e-5 1.0 -0.2 0.05)))
+         (sw0d (mk-sos4 (list 1.0e-9 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0e9 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sz1 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 0.0 0.0 0.0 1.0 -0.4 0.0
+                             1.0 0.0 0.0 1.0 -0.3 0.0 1.0 0.0 0.0 1.0 -0.2 0.0)))
+         (sz2 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 -0.4 0.0
+                             0.0 0.0 0.0 1.0 -0.3 0.0 1.0 0.0 0.0 1.0 -0.2 0.0)))
+         (sz3 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 -0.4 0.0
+                             1.0 0.0 0.0 1.0 -0.3 0.0 0.0 0.0 0.0 1.0 -0.2 0.0)))
+         (ssec4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.25)))
+         (sfir (mk-sos4 (list 1.0 0.3 0.7 1.0 0.0 0.0 1.0 0.1 0.3 1.0 0.0 0.0
+                              1.0 -0.3 0.7 1.0 0.0 0.0 1.0 0.7 -0.1 1.0 0.0 0.0)))
+         (sc-w0h (mk-sos4 (list 1.0e-105 0.0 0.0 1.0 -0.5 0.25 1.0e105 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sc-w1h (mk-sos4 (list 1.0e-40 0.0 0.0 1.0 0.0 0.0 1.0e-65 0.0 0.0 1.0 -0.5 0.25
+                                1.0e105 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sc-w2h (mk-sos4 (list 1.0e-50 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0e-55 0.0 0.0 1.0 -0.5 0.25 1.0e105 0.0 0.0 1.0 0.0 0.0)))
+         (sc-w0l (mk-sos4 (list 1.0e105 0.0 0.0 1.0 -0.5 0.25 1.0e-105 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sc-w1l (mk-sos4 (list 1.0e40 0.0 0.0 1.0 0.0 0.0 1.0e65 0.0 0.0 1.0 -0.5 0.25
+                                1.0e-105 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sc-w2l (mk-sos4 (list 1.0e40 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0e65 0.0 0.0 1.0 -0.5 0.25 1.0e-105 0.0 0.0 1.0 0.0 0.0)))
+         (sc-in1 (mk-sos4 (list 1.0e-95 0.0 0.0 1.0 -0.5 0.25 1.0e95 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sc-in2 (mk-sos4 (list 1.0e95 0.0 0.0 1.0 -0.5 0.25 1.0e-95 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sc-in3 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e-95 0.0 0.0 1.0 -0.3 0.0
+                                1.0e190 0.0 0.0 1.0 -0.2 0.0 1.0e-95 0.0 0.0 1.0 0.0 0.0)))
+         (sc-in4 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e95 0.0 0.0 1.0 -0.3 0.0
+                                1.0e-190 0.0 0.0 1.0 -0.2 0.0 1.0e95 0.0 0.0 1.0 0.0 0.0)))
+         ((s1 !strbuf) (hash-par64! sb b12 (tone 16384 1000.0 48000.0 1) "c01"))
+         ((s2 !strbuf) (hash-par64! s1 b8k n16 "c02"))
+         ((s3 !strbuf) (hash-par64! s2 bh4 n16b "c03"))
+         ((s4 !strbuf) (hash-par64! s3 b1k (noise 65536 31) "c04"))
+         ((s5 !strbuf) (hash-par64! s4 sg0 n16 "c05"))
+         ((s6 !strbuf) (hash-par64! s5 sg1 n16b "c06"))
+         ((s7 !strbuf) (hash-par64! s6 sg2 n16 "c07"))
+         ((s8 !strbuf) (hash-par64! s7 smix n16b "c08"))
+         ((s9 !strbuf) (hash-par64! s8 sw0d (f64-vec-set n16 254 1.0e9) "c09"))
+         ((s10 !strbuf) (hash-par64! s9 sz1 n16 "c10"))
+         ((s11 !strbuf) (hash-par64! s10 sz2 n16 "c11"))
+         ((s12 !strbuf) (hash-par64! s11 sz3 n16 "c12"))
+         ((s13 !strbuf) (hash-par64! s12 ssec4 n16b "c13"))
+         ((s14 !strbuf) (hash-par64! s13 sfir (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e5) 255 280 1234.567) "c14"))
+         ((s15 !strbuf) (hash-par64! s14 sc-w0h n16 "c15"))
+         ((s16 !strbuf) (hash-par64! s15 sc-w1h n16 "c16"))
+         ((s17 !strbuf) (hash-par64! s16 sc-w2h n16 "c17"))
+         ((s18 !strbuf) (hash-par64! s17 sc-w0l n16 "c18"))
+         ((s19 !strbuf) (hash-par64! s18 sc-w1l n16 "c19"))
+         ((s20 !strbuf) (hash-par64! s19 sc-w2l n16 "c20"))
+         ((s21 !strbuf) (hash-par64! s20 sc-in1 n16 "c21a"))
+         ((s22 !strbuf) (hash-par64! s21 sc-in2 n16 "c21b"))
+         ((s23 !strbuf) (hash-par64! s22 sc-in3 n16 "c21c")))
+    (hash-par64! s23 sc-in4 n16 "c21d")))
+
+;; Cross-target bit-identical par64 exact-output hash battery (part 2: tlen/tmin windows, snorm lanes, quiet gaps).
+(def- par64-pin-sb-b ((sb !strbuf)) -> !strbuf
+  (let* ((n16 (noise 16384 53))
+         (xneg (affine-vec! (gen-loop (f64-vec-make 16384 0.0) 0 16384 59) 0 16384 0.5 -1.5))
+         ;; tlen == m == 255 (p=0.8492), tlen == 8 (p=0.002), tmin=60/tlen=61 (p=0.5).
+         (st-m (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.8492 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (st-8 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.002 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (s-med (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         ;; Quiet prefix [255..307) + loud [307..324) + silent [325..510) pins wnorm>0, slot+4 init, lo, and hi<bend.
+         (x-qpre (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e5) 307 324 1.0e3))
+         ;; Per-section snorm weights (w0/w1/w2/1) and pure-z2 states (a1=0, a2=0.25).
+         (sn1 (mk-sos4 (list 1.0e-4 0.0 0.0 1.0 -0.5 0.0 1.0e4 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn2 (mk-sos4 (list 1.0e-4 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0
+                             1.0e4 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn3 (mk-sos4 (list 1.0e-4 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 -0.5 0.0 1.0e4 0.0 0.0 1.0 0.0 0.0)))
+         (sn4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0)))
+         (sz2-1 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.25 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sz2-2 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.25
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sz2-3 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.25 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sz2-4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.25)))
+         (x-sn (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e4))
+         (x-lo (f64-vec-set (f64-vec-make 16384 1.0) 254 800.0))
+         (x-hi (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e4))
+         (x-z0 (fill-range! (f64-vec-make 16384 0.0) 510 16384 1.0))
+         ;; Pole-zero-cancelled slow sec 1 (tlen=61) + fast sec 4 (tmin=10): quiet Window 1, quiet Window 2, and quiet y-aft.
+         (s-gap (mk-sos4 (list 1.0 -0.5 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+         (x-gap1 (fill-range!
+                   (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e12) 257 1.0e9)
+                   273 330 1.0e9))
+         (x-gap2 (fill-range!
+                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e12) 257 1.0e9) 265 1.0e9)
+                   281 330 1.0e9))
+         (x-aft (fill-range! (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e12) 257 314 1.0e9) 324 340 1.0e9))
+         ((s1 !strbuf) (hash-par64! sb st-m n16 "c22"))
+         ((s2 !strbuf) (hash-par64! s1 st-8 (f64-vec-set n16 254 1.0e14) "c23"))
+         ((s3 !strbuf) (hash-par64! s2 s-med x-qpre "c24"))
+         ((s4 !strbuf) (hash-par64! s3 s-med xneg "c26"))
+         ((s5 !strbuf) (hash-par64! s4 sn1 x-sn "c27"))
+         ((s6 !strbuf) (hash-par64! s5 sn2 x-sn "c28"))
+         ((s7 !strbuf) (hash-par64! s6 sn3 x-sn "c29"))
+         ((s8 !strbuf) (hash-par64! s7 sn4 x-sn "c30"))
+         ((s9 !strbuf) (hash-par64! s8 sz2-1 x-hi "c31a"))
+         ((s10 !strbuf) (hash-par64! s9 sz2-2 x-hi "c31b"))
+         ((s11 !strbuf) (hash-par64! s10 sz2-3 x-hi "c31c"))
+         ((s12 !strbuf) (hash-par64! s11 sz2-4 x-hi "c31d"))
+         ((s13 !strbuf) (hash-par64! s12 s-med x-lo "c32a"))
+         ((s14 !strbuf) (hash-par64! s13 s-med x-hi "c32b"))
+         ((s15 !strbuf) (hash-par64! s14 s-med x-z0 "c33"))
+         ((s16 !strbuf) (hash-par64! s15 s-gap x-gap1 "c36a"))
+         ((s17 !strbuf) (hash-par64! s16 s-gap x-gap2 "c36b")))
+    (hash-par64! s17 s-gap x-aft "c36c")))
+
+;; Cross-target bit-identical par64 exact-output hash battery (part 3: exact linear-scan run-length, stride, reset,
+;; lo/hi/bend geometry, t0<8 guard, and 1e-3 threshold brackets).
+(def- par64-pin-sb-c ((sb !strbuf)) -> !strbuf
+  (let* ((s-med (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (s-fast (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.0005 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (s-z2f (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 -1.0e-6 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (st-m (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.8492 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sfir (mk-sos4 (list 1.0 0.3 0.7 1.0 0.0 0.0 1.0 0.1 0.3 1.0 0.0 0.0
+                              1.0 -0.3 0.7 1.0 0.0 0.0 1.0 0.7 -0.1 1.0 0.0 0.0)))
+         ;; s-med: t0=60, tlen=61, off=255, lo=307, hi=324; non-dyadic 500.3 ensures fast path vs serial differ in ULP bits.
+         (base1 (fill-range! (f64-vec-set (f64-vec-make 16384 500.3) 254 1.0e5) 255 324 0.0))
+         ;; Two 7-sample quiet runs separated by even-index loud clicks @314/@322: pins width=8, stride=1, qrun reset, lo-1.
+         (x-q7 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (dc/dsp-copy base1) 314 1.0e4) 315 -5.0e3) 322 1.0e4) 323 -5.0e3))
+         ;; Exact 8-sample quiet run [307..315): pins width=8 (kills 9) and lo (kills lo+1).
+         (x-lo-rej (fill-range! (dc/dsp-copy base1) 315 324 500.3))
+         ;; Exact 8-sample quiet tail [316..324) vs 7-sample [317..324) + quiet @324: pins hi (kills hi-1 and hi+1).
+         (x-hi-rej (f64-vec-set (fill-range! (f64-vec-set (f64-vec-make 16384 500.3) 254 1.0e5) 316 324 0.0) 316 -500.3))
+         (x-hi-acc (f64-vec-set (fill-range! (f64-vec-set (f64-vec-make 16384 500.3) 254 1.0e5) 317 325 0.0) 317 -500.3))
+         ;; st-m (tlen=m=255, bend=510) with 8 quiet samples at start of block 2 [510..518): pins hi<bend clamp.
+         (x-bend (fill-range! (f64-vec-set (f64-vec-make 16384 500.3) 254 1.0e5) 510 518 0.0))
+         ;; t0<8 bounds: s-fast (t0=6) 8 quiet [255..263) kills lo=off+1; s-z2f (t0=5) quiet @254+[255..262) kills (fx> t0 8)->t.
+         (x-t0-rej (fill-range! (f64-vec-set (f64-vec-make 16384 1.0e24) 254 1.0e30) 255 263 0.0))
+         (x-t0-acc (fill-range! (f64-vec-set (f64-vec-set (f64-vec-make 16384 100.3) 253 1.0e6) 254 0.0) 255 262 0.0))
+         ;; Tight 1e-3 threshold bracket (snorm=50000, thr=50.0): y~70 (accept, kills 2e-3) vs y~36 (reject, kills 5e-4).
+         (x-thr-acc (fill-range! (f64-vec-set (f64-vec-make 16384 500.3) 254 1.0e5) 255 324 35.0))
+         (x-thr-rej (fill-range! (f64-vec-set (f64-vec-make 16384 500.3) 254 1.0e5) 255 324 18.0))
+         ;; Pure FIR (tmin=lim+1 > tlen) with quiet block-1 start [255..275): pins t0 = min(tmin, tlen) (kills t0=tmin).
+         (x-fir-rej (fill-range! (f64-vec-set (f64-vec-make 16384 500.3) 254 1.0e5) 255 275 0.0))
+         ((s1 !strbuf) (hash-par64! sb s-med x-q7 "c37a"))
+         ((s2 !strbuf) (hash-par64! s1 s-med x-lo-rej "c37b"))
+         ((s3 !strbuf) (hash-par64! s2 s-med x-hi-rej "c37c"))
+         ((s4 !strbuf) (hash-par64! s3 s-med x-hi-acc "c37d"))
+         ((s5 !strbuf) (hash-par64! s4 st-m x-bend "c37e"))
+         ((s6 !strbuf) (hash-par64! s5 s-fast x-t0-rej "c37f"))
+         ((s7 !strbuf) (hash-par64! s6 s-z2f x-t0-acc "c37g"))
+         ((s8 !strbuf) (hash-par64! s7 s-med x-thr-acc "c37h"))
+         ((s9 !strbuf) (hash-par64! s8 s-med x-thr-rej "c37i")))
+    (hash-par64! s9 sfir x-fir-rej "c37j")))
+
+;; Cross-target bit-identical par64 exact-output hash battery (part 4: signed z1 snorm terms s0/s2/s4/s6,
+;; exact t0=9 lo edge, exact bend=off+m edges, and oscillating basis-state signs).
+(def- par64-pin-sb-d ((sb !strbuf)) -> !strbuf
+  (let* ((n16 (noise 16384 17))
+         (sn1 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn2 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn3 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sn4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0)))
+         (xneg (f64-vec-set (f64-vec-make 16384 0.0) 254 -1.0e20))
+         ;; t0=9 (pole 0.008 in sec 4): quiet [255..263), 1e16 from 263 pins lo=off+1 vs off (kills t0>9).
+         (st09 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                              1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.008 0.0)))
+         (xt09 (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 263 16384 1.0e16))
+         ;; bend=off+m=510 (pole 0.8492 in sec 4, tlen=m=255): quiet [502..510) kills bend-1, [503..511) kills bend+1.
+         (sbm (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                             1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.8492 0.0)))
+         (xbm-rej (set-bend-clicks! (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 510 16384 1.0e18) 256 0 36))
+         (xbm-acc (set-bend-clicks! (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 511 16384 1.0e18) 257 0 36))
+         ;; Oscillating poles (a1=0.5, a2=0.25) across all 4 sections pin signed basis-state norms in df1-basis-run.
+         (sosc (mk-sos4 (list 1.0 0.0 0.0 1.0 0.5 0.25 1.0 0.0 0.0 1.0 0.5 0.25
+                              1.0 0.0 0.0 1.0 0.5 0.25 1.0 0.0 0.0 1.0 0.5 0.25)))
+         ((s1 !strbuf) (hash-par64! sb sn1 xneg "c38a"))
+         ((s2 !strbuf) (hash-par64! s1 sn2 xneg "c38b"))
+         ((s3 !strbuf) (hash-par64! s2 sn3 xneg "c38c"))
+         ((s4 !strbuf) (hash-par64! s3 sn4 xneg "c38d"))
+         ((s5 !strbuf) (hash-par64! s4 st09 xt09 "c39a"))
+         ((s6 !strbuf) (hash-par64! s5 sbm xbm-rej "c39b"))
+         ((s7 !strbuf) (hash-par64! s6 sbm xbm-acc "c39c")))
+    (hash-par64! s7 sosc n16 "c39d")))
+
+;; Cross-target bit-identical par64 exact-output hash battery (part 5: tight 1-decade and exact-equality pins for
+;; all six 1e100 caps and 1e-100 floors across w0, w1, w2).
+(def- par64-pin-sb-e ((sb !strbuf)) -> !strbuf
+  (let* ((n16 (noise 16384 17))
+         ;; w0 cap: 5e99 (par64, kills 1e99) and exact 1e100 (serial, kills 1e101 and <=).
+         (sw0-in (mk-sos4 (list 2.0e-100 0.0 0.0 1.0 -0.5 0.25 5.0e99 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sw0-eq (mk-sos4 (list 1.0e-100 0.0 0.0 1.0 -0.5 0.25 1.0e100 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         ;; w1 cap: 5e99 (par64) and exact 1e100 (serial), with g1=1e-10 keeping w0=5e89/1e90 < 1e99.
+         (sw1-in (mk-sos4 (list 2.0e-90 0.0 0.0 1.0 0.0 0.0 1.0e-10 0.0 0.0 1.0 -0.5 0.25
+                                5.0e99 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sw1-eq (mk-sos4 (list 1.0e-90 0.0 0.0 1.0 0.0 0.0 1.0e-10 0.0 0.0 1.0 -0.5 0.25
+                                1.0e100 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         ;; w2 cap: 5e99 (par64) and exact 1e100 (serial), with g2=1e-10 keeping w0=w1=5e89/1e90 < 1e99.
+         (sw2-in (mk-sos4 (list 2.0e-90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0e-10 0.0 0.0 1.0 -0.5 0.25 5.0e99 0.0 0.0 1.0 0.0 0.0)))
+         (sw2-eq (mk-sos4 (list 1.0e-90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0e-10 0.0 0.0 1.0 -0.5 0.25 1.0e100 0.0 0.0 1.0 0.0 0.0)))
+         ;; w2 floor: 5e-100 (par64, kills 1e-99) and exact 1e-100 (serial, kills 1e-101 and >=).
+         (sw2-fin (mk-sos4 (list 2.0e90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0e10 0.0 0.0 1.0 -0.5 0.25 5.0e-100 0.0 0.0 1.0 0.0 0.0)))
+         (sw2-feq (mk-sos4 (list 1.0e90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0e10 0.0 0.0 1.0 -0.5 0.25 1.0e-100 0.0 0.0 1.0 0.0 0.0)))
+         ;; w1 floor: 5e-100 (par64) and exact 1e-100 (serial), with g1=1e10 keeping w0=5e-90/1e-90 > 1e-99.
+         (sw1-fin (mk-sos4 (list 2.0e90 0.0 0.0 1.0 0.0 0.0 1.0e10 0.0 0.0 1.0 -0.5 0.25
+                                 5.0e-100 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sw1-feq (mk-sos4 (list 1.0e90 0.0 0.0 1.0 0.0 0.0 1.0e10 0.0 0.0 1.0 -0.5 0.25
+                                 1.0e-100 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         ;; w0 floor: 5e-100 (par64) and exact 1e-100 (serial).
+         (sw0-fin (mk-sos4 (list 2.0e100 0.0 0.0 1.0 -0.5 0.25 5.0e-100 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         (sw0-feq (mk-sos4 (list 1.0e100 0.0 0.0 1.0 -0.5 0.25 1.0e-100 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+         ((s1 !strbuf) (hash-par64! sb sw0-in n16 "c40a"))
+         ((s2 !strbuf) (hash-par64! s1 sw0-eq n16 "c40b"))
+         ((s3 !strbuf) (hash-par64! s2 sw1-in n16 "c40c"))
+         ((s4 !strbuf) (hash-par64! s3 sw1-eq n16 "c40d"))
+         ((s5 !strbuf) (hash-par64! s4 sw2-in n16 "c40e"))
+         ((s6 !strbuf) (hash-par64! s5 sw2-eq n16 "c40f"))
+         ((s7 !strbuf) (hash-par64! s6 sw2-fin n16 "c40g"))
+         ((s8 !strbuf) (hash-par64! s7 sw2-feq n16 "c40h"))
+         ((s9 !strbuf) (hash-par64! s8 sw1-fin n16 "c40i"))
+         ((s10 !strbuf) (hash-par64! s9 sw1-feq n16 "c40j"))
+         ((s11 !strbuf) (hash-par64! s10 sw0-fin n16 "c40k")))
+    (hash-par64! s11 sw0-feq n16 "c40l")))
 
 ;; ---------------------------------------------------------------------------
 ;; FIR design, FIR filtering and convolution
@@ -433,4 +889,6 @@
                                             (okf (dsp/dsp-lufs (noise 24000 41) 48000.0) "d8") (okf (dsp/dsp-thd (tone 9600 440.0 48000.0 3) 48000.0 440.0 8) "d9")))
                    (okv (dsp/dsp-compress x 48000.0 -12.0 3.0 6.0 3.0 60.0 1.5 'rms) "d10")
                    (okv (dsp/dsp-osc-blep-square 330.0 48000.0 3000 0.3) "d11"))))
-    (cat "DSP_SHA256=" (cat (digest vs (strbuf-new 65536)) " ALL_TESTS_PASSED"))))
+    (cat "DSP_SHA256="
+         (cat (digest vs (par64-pin-sb-e (par64-pin-sb-d (par64-pin-sb-c (par64-pin-sb-b (par64-pin-sb-a (strbuf-new 65536)))))))
+              " ALL_TESTS_PASSED"))))

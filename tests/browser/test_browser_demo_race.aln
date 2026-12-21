@@ -438,6 +438,139 @@
          (_ (print "[PASS] browser_demo proxy race: v18ShellGuardsAndFourTierWasmE2e")))
     t))
 
+;; Verify every planFetchWithWasm result matches JS new URL parity and never leaks cleartext userinfo.
+(def- check-plan-parity-loop ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let* ((it (at xs i))
+           (v (j/jget-str it "v" ""))
+           (js (j/jget-str it "json" "")))
+      (chk (jtrue it "eq") (cat "mediaUrlPlan parity failed: " v))
+      (chk (not (s/contains js "http://user:pw@")) (cat "mediaUrlPlan credential leak: " v))
+      (check-plan-parity-loop xs (fx+ i 1)))))
+
+;; Verify every Wave 3A urlBarWithWasm result matches JS fallback parity.
+(def- check-bar-parity-loop ((xs (vec any)) (i i64)) -> bool
+  (if (fx>= i (len xs))
+    t
+    (let ((it (at xs i)))
+      (chk (jtrue it "eq") (cat "mediaUrlBar parity failed: " (j/jget-str it "u" "")))
+      (check-bar-parity-loop xs (fx+ i 1)))))
+
+;; Verify Pure-Alien browser_media_plan_fetch_json WHATWG backslash/userinfo pins and Wave 3A url_bar parity.
+(def- verify-media-url-plan-parity ((root str) (med-p str)) -> bool (!io !fs-ro !exec)
+  (let* ((plan-urls
+           (vec "https://en.wikipedia.org/wiki/Special:Random"
+                "https://en.wikipedia.org/wiki/File:X.png"
+                "https://en.wikipedia.org/wiki/AC/DC"
+                "https://en.wikipedia.org/wiki/%E0%A4"
+                "https://en.wikipedia.org/wiki/Caf%C3%A9_(x)"
+                "https://user:pw@en.m.wikipedia.org/wiki/WebAssembly?x=1"
+                "https://info.cern.ch/hypertext/WWW/TheProject.html"
+                "https://user:pw@info.cern.ch/hypertext/WWW/TheProject.html"
+                "https://user:pw@INFO.CERN.CH:443/a?b=1#c"
+                "https://info.cern.ch:/a"
+                "https://info.cern.ch:8443/a"
+                "https://info.cern.ch?x=1"
+                "https://info.cern.ch#?foo"
+                "https://user:pw@info.cern.ch/a\\b?c\\d#e\\f"
+                "https://evil.com\\@en.wikipedia.org/wiki/WebAssembly"
+                "https://evil.com\\@info.cern.ch/"
+                "https://user\\pass@info.cern.ch/"
+                "https://en.wikipedia.org\\wiki/WebAssembly"
+                "https://en.wikipedia.org/wiki/Foo\\bar"
+                "http://info.cern.ch/hypertext/WWW/TheProject.html"
+                "https://a@b@info.cern.ch/x"
+                "https://@info.cern.ch/x"
+                "https://info.cern.ch"
+                "https://INFO.CERN.CH:8443/a"
+                "https://info.cern.ch:0443/a"
+                "https://info.cern.ch:08443/a"
+                "https://info.cern.ch:0/a"
+                "https://info.cern.ch:9/a"
+                "https://info.cern.ch:80/a"
+                "https://info.cern.ch:65535/a"
+                "https://en.wikipedia.org:8443/wiki/WebAssembly"
+                "https://en.wikipedia.org:/wiki/WebAssembly"
+                "ftp://en.wikipedia.org/wiki/WebAssembly"))
+         (invalid-urls
+           (vec "https://info.cern.ch:65536/a"
+                "https://info.cern.ch:99999/a"
+                "https://info.cern.ch:x/a"
+                "https://info.cern.ch:1:2/a"
+                "https://info.cern.ch:1.1/a"
+                "https://user:pw@info.cern.ch:99999/a"
+                "https://en.wikipedia.org:99999/wiki/WebAssembly"
+                "https://en.wikipedia.org:x/wiki/WebAssembly"
+                "https://en.wikipedia.org:1:2/wiki/WebAssembly"))
+         (bar-cases
+           (vec (vec "https://user:pw@info.cern.ch/a" "direct" "")
+                (vec "https://evil.com\\@info.cern.ch/" "proxy:jina-reader" "")
+                (vec "https://en.wikipedia.org\\wiki/WebAssembly" "wikipedia-rest" "")
+                (vec "localhost:8080\\a" "" "")))
+         (req (j/encode (put (put (put (map) "plan" plan-urls) "inv" invalid-urls) "bar" bar-cases)))
+         (demo-p (sh/path-join root "examples/alien_browser/web/browser_demo.mjs"))
+         (js-src
+           (cat "import fs from 'node:fs'; import { pathToFileURL } from 'node:url'; import { isDeepStrictEqual } from 'node:util';"
+                "const demo = await import(pathToFileURL(process.argv[1]).href);"
+                "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));"
+                "const mw = new demo.AlienWasm(new WebAssembly.Instance(mod, {}).exports);"
+                "const inp = JSON.parse(fs.readFileSync(0, 'utf8'));"
+                "const plan = [], inv = [], bar = [];"
+                "const rec = (arr, v) => { const raw = mw.callStrJson('browser_media_plan_fetch_json', [v]);"
+                "  const p = demo.planFetchWithWasm(mw, v), fb = demo.planFetchWithWasm(null, v);"
+                "  const okRaw = raw !== null && typeof raw.ok === 'boolean' && raw.ok === /^https?:\\/\\//i.test(v);"
+                "  arr.push({ v, eq: okRaw && isDeepStrictEqual(p, fb), json: JSON.stringify(p), dn: p.direct.length, pn: p.proxies.length, d0: p.direct[0]?.url || '', cern: p.proxies[2]?.downgradedUrl || '' }); };"
+                "for (const u of inp.plan) for (const v of [u, new URL(u).href]) rec(plan, v);"
+                "for (const u of inp.inv) rec(inv, u);"
+                "for (const a of inp.bar) bar.push({ u: a[0], eq: isDeepStrictEqual(demo.urlBarWithWasm(mw, ...a), demo.urlBarWithWasm(null, ...a)) });"
+                "process.stdout.write(JSON.stringify({ plan, inv, bar }));"))
+         (res (sh/exec-cmd (list (resolve-js-bin) "--input-type=module" "-e" js-src demo-p med-p) req))
+         (_ (chk (fx= (at res 0) 0) (cat "mediaUrlPlan probe failed: " (at res 2))))
+         (dec (j/decode (at res 1)))
+         (_ (chk (eq (car dec) 'ok) "mediaUrlPlan probe JSON invalid"))
+         (obj (cdr dec))
+         (ps (j/jget-vec obj "plan" (vec)))
+         (ivs (j/jget-vec obj "inv" (vec)))
+         (bs (j/jget-vec obj "bar" (vec))))
+    (chk (fx= (len ps) 66) "expected 66 raw+canonical URL plan checks")
+    (chk (fx= (len ivs) 9) "expected 9 raw invalid-port URL plan checks")
+    (check-plan-parity-loop ps 0)
+    (check-plan-parity-loop ivs 0)
+    (check-bar-parity-loop bs 0)
+    ;; Direct structural pins on raw Wasm outputs (indices are 2*k for raw u, 2*k+1 for new URL(u).href).
+    (chk (equal (j/jget-str (at ps 14) "cern" "") "http://info.cern.ch/hypertext/WWW/TheProject.html") "cern userinfo stripped")
+    (chk (equal (j/jget-str (at ps 16) "cern" "") "http://info.cern.ch/a?b=1#c") "cern :443+lower+userinfo stripped")
+    (chk (equal (j/jget-str (at ps 18) "cern" "") "http://info.cern.ch/a") "cern empty port stripped")
+    (chk (equal (j/jget-str (at ps 20) "cern" "") "http://info.cern.ch:8443/a") "cern non-default port preserved")
+    (chk (equal (j/jget-str (at ps 22) "cern" "") "http://info.cern.ch/?x=1") "cern query without slash")
+    (chk (equal (j/jget-str (at ps 24) "cern" "") "http://info.cern.ch/#?foo") "cern hash before query")
+    (chk (equal (j/jget-str (at ps 26) "cern" "") "http://info.cern.ch/a/b?c\\d#e\\f") "cern path backslash normalized only")
+    (chk (fx= (j/jget-int (at ps 28) "dn" 0) 1) "evil backslash does not spoof wikipedia-rest")
+    (chk (fx= (j/jget-int (at ps 30) "pn" 0) 2) "evil backslash does not spoof info.cern.ch")
+    (chk (fx= (j/jget-int (at ps 32) "pn" 0) 2) "userinfo backslash terminates authority before @info.cern.ch")
+    (chk (equal (j/jget-str (at ps 34) "d0" "") "https://en.wikipedia.org/api/rest_v1/page/html/WebAssembly") "wiki backslash path start normalized")
+    (chk (equal (j/jget-str (at ps 36) "d0" "") "https://en.wikipedia.org/api/rest_v1/page/html/Foo/bar") "wiki inner backslash normalized")
+    (chk (fx= (j/jget-int (at ps 38) "pn" 0) 2) "http info.cern.ch does not downgrade")
+    (chk (equal (j/jget-str (at ps 48) "cern" "") "http://info.cern.ch/a") "cern :0443 default port stripped")
+    (chk (equal (j/jget-str (at ps 50) "cern" "") "http://info.cern.ch:8443/a") "cern :08443 leading zero stripped")
+    (chk (equal (j/jget-str (at ps 52) "cern" "") "http://info.cern.ch:0/a") "cern :0 valid port preserved")
+    (chk (equal (j/jget-str (at ps 54) "cern" "") "http://info.cern.ch:9/a") "cern :9 valid port preserved")
+    (chk (equal (j/jget-str (at ps 56) "cern" "") "http://info.cern.ch:80/a") "cern :80 non-default https port preserved")
+    (chk (equal (j/jget-str (at ps 58) "cern" "") "http://info.cern.ch:65535/a") "cern :65535 max port preserved")
+    (chk (fx= (j/jget-int (at ps 60) "dn" 0) 2) "wiki valid port :8443 allowed")
+    (chk (fx= (j/jget-int (at ps 62) "dn" 0) 2) "wiki empty port allowed")
+    (chk (fx= (j/jget-int (at ivs 0) "pn" 0) 2) "cern :65536 rejected")
+    (chk (fx= (j/jget-int (at ivs 1) "pn" 0) 2) "cern :99999 rejected")
+    (chk (fx= (j/jget-int (at ivs 2) "pn" 0) 2) "cern :x rejected")
+    (chk (fx= (j/jget-int (at ivs 3) "pn" 0) 2) "cern :1:2 rejected")
+    (chk (fx= (j/jget-int (at ivs 4) "pn" 0) 2) "cern :1.1 rejected")
+    (chk (fx= (j/jget-int (at ivs 6) "dn" 0) 1) "wiki :99999 rejected")
+    (chk (fx= (j/jget-int (at ivs 7) "dn" 0) 1) "wiki :x rejected")
+    (chk (fx= (j/jget-int (at ivs 8) "dn" 0) 1) "wiki :1:2 rejected")
+    (print "[PASS] browser_demo proxy race: mediaUrlPlanWhatwgParity")
+    t))
+
 ;; Locate and validate JS runtime from NODE_BIN or system PATH (absolute executable path required).
 (def- resolve-js-bin () -> str (!fs-ro !exec)
   (let* ((ev (sh/getenv "NODE_BIN"))
@@ -490,5 +623,6 @@
           (verify-test-12 (at out 3))
           (verify-tests-13-to-16 (at out 0) (at out 4) (at out 5))
           (verify-test-17 (at out 0) (at out 5) (at out 3) (at out 6))
+          (verify-media-url-plan-parity root med-p)
           (print "PASS_BROWSER_DEMO_RACE")
           0)))))
