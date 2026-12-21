@@ -988,6 +988,7 @@
          (and (equal argc 3) (xa-str-in hn "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56" "u8-vec-find" "u8-vec-eq16-mask"))
          (and (equal argc 4) (equal hn "u8-vec-fill")))
      (if (equal idx 0) "u8-vec" 1))
+    ((and (equal argc 3) (equal hn "u8-vec-set-u64")) (cond ((equal idx 0) "u8-vec") ((equal idx 1) 1) (t "int")))
     ((and (equal argc 2) (equal hn "u8-vec-make")) 1)
     ((and (equal argc 3) (equal hn "u8-vec-copy-str"))
      (cond ((equal idx 0) "u8-vec") ((equal idx 1) 1) (t "str")))

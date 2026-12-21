@@ -1232,11 +1232,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L459):**
+- **[`u8-vec-msb16-mask`](../src/xa_air_rt_w1_fd.aln#L462):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L467):**
+- **[`u8-vec-eq16-mask`](../src/xa_air_rt_w1_fd.aln#L470):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -1252,6 +1252,10 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-set-u56 v off val)`
   - **Cap:** `pure`
   - **Description:** Write the low 56 bits of fixnum `val` little-endian at `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte stores (never touching byte `off + 7`), updating affine `!u8-vec` in place and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
+- **`u8-vec-set-u64`:**
+  - **Signature:** `(u8-vec-set-u64 v off val)`
+  - **Cap:** `pure`
+  - **Description:** Write the low 64 bits of exact integer `val` (`u64` BigInt or `i64` fixnum) little-endian at `off` (`0 <= off <= len - 8`), updating affine `!u8-vec` in place (inlined with unboxed `u64` box elision, writable-flag threading, and dominated span BCE to a single unaligned 64-bit store on x86-64, AArch64, and Wasm32) and copying shared vectors first. Validates bounds and `val` before any copy or mutation.
 - **`u8-vec-copy`:**
   - **Signature:** `(u8-vec-copy dst dst-off src src-off count)`
   - **Cap:** `pure`
