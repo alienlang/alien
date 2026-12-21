@@ -7888,6 +7888,36 @@
     (->> tally
       (run-catalog-count repo-dir)
       (scicomp-compiles repo-dir alien tmp-dir (list "sparse_amd" "sparse_direct" "sparse_eigen"))
+      (run-marker-check repo-dir "sparse_direct_solve -O2 --opt-notes --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+              "--lib-dir" "lib" "--file" "lib/sparse_direct_solve.aln")
+        nil nil)
+      (run-marker-check repo-dir "sparse_direct hot Cholesky kernels -O2 --opt-notes --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+              "--opt-notes-fn" "sparse_direct/sn-axpy1" "--opt-notes-fn" "sparse_direct/sn-axpy2"
+              "--opt-notes-fn" "sparse_direct/sn-axpy3" "--opt-notes-fn" "sparse_direct/sn-axpy4"
+              "--opt-notes-fn" "sparse_direct/sn-axpy8" "--opt-notes-fn" "sparse_direct/sn-mulneg1"
+              "--opt-notes-fn" "sparse_direct/sn-mulneg2" "--opt-notes-fn" "sparse_direct/sn-mulneg3"
+              "--opt-notes-fn" "sparse_direct/sn-mulneg4" "--opt-notes-fn" "sparse_direct/sn-mulneg8"
+              "--opt-notes-fn" "sparse_direct/sn-scale-copy" "--opt-notes-fn" "sparse_direct/sn-zero-avx"
+              "--opt-notes-fn" "sparse_direct/sn-chol-go"
+              "--opt-notes-fn" "sparse_direct/sn-pop-chain-rl" "--opt-notes-fn" "sparse_direct/sn-pop-ancs-rl"
+              "--opt-notes-fn" "sparse_direct/sn-run-ancs" "--opt-notes-fn" "sparse_direct/sn-anc-contig"
+              "--opt-notes-fn" "sparse_direct/sn-anc-contig-w1" "--opt-notes-fn" "sparse_direct/sn-anc-rows-w1"
+              "--opt-notes-fn" "sparse_direct/sn-anc-rows-wn"
+              "--lib-dir" "lib" "--file" "lib/sparse_direct.aln")
+        nil nil)
+      (run-marker-check repo-dir "sparse_direct_sym hot AMD/symbolic kernels -O2 --opt-notes --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+              "--opt-notes-fn" "sparse_direct_sym/amd-collect-elem" "--opt-notes-fn" "sparse_direct_sym/amd-compute-diffs"
+              "--opt-notes-fn" "sparse_direct_sym/amd-update-pure-el" "--opt-notes-fn" "sparse_direct_sym/amd-update-pure-var"
+              "--opt-notes-fn" "sparse_direct_sym/amd-update-lk" "--opt-notes-fn" "sparse_direct_sym/amd-finalize-nocoll"
+              "--opt-notes-fn" "sparse_direct_sym/amd-elim-loop" "--opt-notes-fn" "sparse_direct_sym/etree-row"
+              "--opt-notes-fn" "sparse_direct_sym/counts-col-go" "--opt-notes-fn" "sparse_direct_sym/post-dfs"
+              "--opt-notes-fn" "sparse_direct_sym/sym-canon-scan" "--opt-notes-fn" "sparse_direct_sym/copy-ap-check-sparse"
+              "--opt-notes-fn" "sparse_direct_sym/li-reach-st"
+              "--lib-dir" "lib" "--file" "lib/sparse_direct_sym.aln")
+        nil nil)
       (run-modes repo-dir alien "sparse_direct oracles --strict-types --caps none" "tests/sparse_direct_test.aln"
         (list "--strict-types" "--caps" "none") oracle-marker (all-modes))
       (run-pure-a64-marker repo-dir alien tmp-dir "sparse_direct" "tests/sparse_direct_test.aln" oracle-marker)

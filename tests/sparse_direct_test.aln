@@ -1291,6 +1291,300 @@
       ((not (fx= (i32-vec-ref copy-i 3) 0)) (r/Err "swing230 shard: wrapping sd-copy-slice index copied"))
       (t (r/Ok "swing230-shard-guards-ok")))))
 
+;; Exact element-wise equality of two i32-vecs over [i, n).
+(def- sd-i32-eq? ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((fx= (i32-vec-ref a i) (i32-vec-ref b i)) (sd-i32-eq? a b (fx+ i 1) n))
+        (t nil)))
+
+;; Checks 20-RHS bit-exact parity across all 20 columns (exercises block-dot8-arb, block-dot{1..4}-div, block-tri*, block-axpy-0-2row).
+(def- check-multi-bitexact-all ((fac sd/SparseCholFactor) (bs (vec f64-vec)) (xs (vec f64-vec)) (k i64) (m i64) (n i64)) -> (r/Result str str)
+  (if (fx>= k m)
+    (r/Ok "ok")
+    (match (sd/sparse-chol-solve fac (vec-ref bs k))
+      ((r/Err e) (r/Err e))
+      ((r/Ok x1)
+       (if (vec-bits-eq? (vec-ref xs k) x1 0 n)
+         (check-multi-bitexact-all fac bs xs (fx+ k 1) m n)
+         (r/Err (cat "chol64-opt: multi-RHS bit mismatch at col " (str k))))))))
+
+;; Builds m deterministic RHS vectors (including a 1e-200 underflow lane & -0.0 column to cover block-gather4 gate & nn0=nil).
+(def- make-sd-rhs ((k i64) (m i64) (n i64) (neg0? bool) (acc (list f64-vec))) -> (vec f64-vec)
+  (if (fx>= k m)
+    (apply vec (reverse acc))
+    (let* ((v0 (make-rhs (f64-vec-make n 0.0) 0 n (fx+ 11 (fx* k 19))))
+           (v1 (cond
+                 ((and neg0? (fx= k 0)) (f64-vec-set (f64-vec-set v0 0 -0.0) 1 0.0))
+                 ((fx= k 1) (f64-vec-set v0 0 1.0e-200))
+                 (t v0))))
+      (make-sd-rhs (fx+ k 1) m n neg0? (cons v1 acc)))))
+
+;; Verifies tiny dimensions n=1..4 (st-as-iscr 6*n <= 7*n+4 boundary) and power-of-2 AMD perm parity + 20-RHS bit-exactness.
+(def- test-chol64-opt-regressions () -> (r/Result str str)
+  (let* ((a1 (sp/make-csrmatrix 1 1 (i32-vec-from-list (list 0 1)) (i32-vec-from-list (list 0)) (f64-vec-from-list (list 4.0))))
+         (a-sub (sp/make-csrmatrix 1 1 (i32-vec-from-list (list 0 1)) (i32-vec-from-list (list 0)) (f64-vec-from-list (list 1.0e-318))))
+         (a-ovf (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 2 4)) (i32-vec-from-list (list 0 1 0 1)) (f64-vec-from-list (list 1.0e-318 1.0e200 1.0e200 1.0e300))))
+         (a-lo-unmatch (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 1 3 4))
+                         (i32-vec-from-list (list 0 0 1 2)) (f64-vec-from-list (list 4.0 1.0 4.0 4.0))))
+         (a-nonmono (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 2 1)) (i32-vec-from-list (list 0 1)) (f64-vec-from-list (list 4.0 4.0))))
+         (st-lo (sds/sd-amd-fast-st a-lo-unmatch (i32-vec-make 128 0)))
+         (st-nm (sds/sd-amd-fast-st a-nonmono (i32-vec-make 128 0)))
+         (sub-ok (r/ok-p (sd/sparse-chol-factor a-sub)))
+         (ovf-err (r/err-p (sd/sparse-chol-factor a-ovf)))
+         (cp-bad (i32-vec-len (car (sds/sd-copy-perm-invp (i32-vec-make 4 0) 3 4))))
+         (pm-bad (sp/csrmatrix-nrows (sds/sd-permute-sym-with-invp a1 (i32-vec-make 2 0) (i32-vec-make 1 0))))
+         (su-bad (i32-vec-ref (sds/sd-symbolic-fast-st a1 (i32-vec-make 8 0) 10 100) 7))
+         (rep-bad (i32-vec-ref (sds/sd-li-build-rep-st (i32-vec-make 8 0) 2) 6))
+         (fin-bad (i32-vec-len (sds/sd-li-finish-st (i32-vec-make 8 0) (i32-vec-make 1 0) 2))))
+    (let-result ((f1 (sd/sparse-chol-factor a1))
+                 (x1 (sd/sparse-chol-solve f1 (f64-vec-from-list (list 8.0))))
+                 (g8 (sp/csr-poisson-2d 8 8))
+                 (g16 (sp/csr-poisson-2d 16 16))
+                 (p8-ref (amd/sparse-amd-sym g8 (amd/sparse-direct-default-limits)))
+                 (f8 (sd/sparse-chol-factor g8))
+                 (p16-ref (amd/sparse-amd-sym g16 (amd/sparse-direct-default-limits)))
+                 (f16 (sd/sparse-chol-factor g16))
+                 (bs20 (r/Ok (make-sd-rhs 0 20 256 nil nil)))
+                 (xs20 (sd/sparse-chol-solve-multi f16 bs20))
+                 (_ok20 (check-multi-bitexact-all f16 bs20 xs20 0 20 256))
+                 (bs-neg0 (r/Ok (make-sd-rhs 0 20 64 t nil)))
+                 (xs-neg0 (sd/sparse-chol-solve-multi f8 bs-neg0))
+                 (_okn0 (check-multi-bitexact-all f8 bs-neg0 xs-neg0 0 20 64))
+                 (g3 (sp/csr-poisson-2d 1 3))
+                 (f3 (sd/sparse-chol-factor g3))
+                 (x3 (sd/sparse-chol-solve-multi f3 (vec (f64-vec-from-list (list 1.0 2.0 3.0))
+                                                         (f64-vec-from-list (list 3.0 2.0 1.0))))))
+      (let* ((l8 (sd/sparsecholfactor-l f8))
+             (lp8 (sc/cscmatrix-indptr l8)) (li8 (sc/cscmatrix-indices l8)) (lx8 (sc/cscmatrix-data l8))
+             (bad-li (i32-vec-set (i32-vec-add li8 (i32-vec-make (i32-vec-len li8) 0)) 2 999))
+             (f8-bad (sd/make-sparsecholfactor 64 (sd/sparsecholfactor-perm f8) (sd/sparsecholfactor-inv-perm f8)
+                       (sc/make-cscmatrix 64 64 lp8 bad-li lx8) (sd/sparsecholfactor-nnz-l f8) 'amd))
+             (inv8 (sd/sparsecholfactor-inv-perm f8))
+             (bad-inv (i32-vec-set (i32-vec-set (i32-vec-add inv8 (i32-vec-make 64 0)) 0 (i32-vec-ref inv8 1)) 1 (i32-vec-ref inv8 0)))
+             (f8-finv (sd/make-sparsecholfactor 64 (sd/sparsecholfactor-perm f8) bad-inv l8 (sd/sparsecholfactor-nnz-l f8) 'amd))
+             (finv-sol (sd/sparse-chol-solve-multi f8-finv (vec (vec-ref bs-neg0 0) (vec-ref bs-neg0 1))))
+             (finv-ok (match finv-sol
+                        ((r/Err _e) nil)
+                        ((r/Ok fxs) (and (vec-bits-eq? (vec-ref fxs 0) (vec-ref xs-neg0 0) 0 64)
+                                         (vec-bits-eq? (vec-ref fxs 1) (vec-ref xs-neg0 1) 0 64)))))
+             (bad-sol (sd/sparse-chol-solve-multi f8-bad (vec (f64-vec-make 64 1.0) (f64-vec-make 64 2.0))))
+             (nan-sol (sd/sparse-chol-solve-multi f8 (vec (f64-vec-make 64 1.0) (f64-vec-make 64 (f64/ 0.0 0.0))))))
+        (cond
+          ((not (fx= (i32-vec-ref st-lo 127) -1)) (r/Err "chol64-opt: unmatched lower entry accepted by sym-canon-scan"))
+          ((not (fx= (i32-vec-ref st-nm 127) -1)) (r/Err "chol64-opt: non-monotone ap accepted by copy-ap-check-sparse"))
+          ((not sub-ok) (r/Err "chol64-opt: valid subnormal 1x1 SPD rejected"))
+          ((not ovf-err) (r/Err "chol64-opt: extreme-scale overflow matrix accepted"))
+          ((or (not (fx= cp-bad 0)) (not (fx= pm-bad 0)) (not (fx= su-bad 1))
+               (not (fx= rep-bad -1)) (not (fx= fin-bad 0)))
+           (r/Err "chol64-opt: new shard guard failed"))
+          ((not (f64= (f64-vec-ref x1 0) 2.0)) (r/Err "chol64-opt: n=1 st-as-iscr wrong answer"))
+          ((not (sd-i32-eq? (sd/sparsecholfactor-perm f8) p8-ref 0 64))
+           (r/Err "chol64-opt: power-of-2 n=64 AMD perm diverged from sparse-amd"))
+          ((not (sd-i32-eq? (sd/sparsecholfactor-perm f16) p16-ref 0 256))
+           (r/Err "chol64-opt: power-of-2 n=256 AMD perm diverged from sparse-amd"))
+          ((not (fx= (len x3) 2)) (r/Err "chol64-opt: n=3 st-as-iscr multi solve failed"))
+          ((not finv-ok) (r/Err "chol64-opt: forged inv-perm not rejected by perm-inv-match?"))
+          ((not (r/err-p bad-sol)) (r/Err "chol64-opt: col-asc-ok accepted OOB row index"))
+          ((not (r/err-p nan-sol)) (r/Err "chol64-opt: multi-solve accepted NaN RHS"))
+          (t (r/Ok "chol64-opt-regressions-ok")))))))
+
+;; Returns t iff r is Err whose error message equals expected-msg.
+(def- err-eq? ((res (r/Result sd/SparseCholFactor str)) (expected-msg str)) -> bool
+  (match res
+    ((r/Ok _f) nil)
+    ((r/Err msg) (equal msg expected-msg))))
+
+;; Builds a forged n=10 SparseCholFactor whose col 0 has custom row list rows (tests col-asc-ok 8-wide & 4-wide upper-bound guards).
+(def- make-forged-n10-factor ((col0-rows (list i64))) -> sd/SparseCholFactor
+  (let* ((c0 (len col0-rows))
+         (lp (i32-vec-from-list (list 0 c0 (fx+ c0 1) (fx+ c0 2) (fx+ c0 3) (fx+ c0 4)
+                                      (fx+ c0 5) (fx+ c0 6) (fx+ c0 7) (fx+ c0 8) (fx+ c0 9))))
+         (li (i32-vec-from-list (append col0-rows (list 1 2 3 4 5 6 7 8 9))))
+         (lx (f64-vec-make (fx+ c0 9) 1.0))
+         (id (i32-vec-from-list (list 0 1 2 3 4 5 6 7 8 9))))
+    (sd/make-sparsecholfactor 10 id id (sc/make-cscmatrix 10 10 lp li lx) (fx+ c0 9) 'none)))
+
+;; R2 audit seal regressions: dirty-st AMD parity, fail-closed sd-* shard guards, col-asc-ok 8/4-wide OOB pins,
+;; fused sym-canon-scan finiteness error pins (diag Inf/NaN & off-diag +-Inf), and block-gather4 -0.0 tracking pin.
+(def- test-chol64-r2-seals () -> (r/Result str str)
+  (let* ((pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)) (nan (f64/ 0.0 0.0))
+         (a2 (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 2 4))
+               (i32-vec-from-list (list 0 1 0 1)) (f64-vec-from-list (list 4.0 1.0 1.0 4.0))))
+         (a2-asym (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 2 3))
+                    (i32-vec-from-list (list 0 1 1)) (f64-vec-from-list (list 4.0 1.0 4.0))))
+         (a2-oob (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 2))
+                   (i32-vec-from-list (list -5 1000000)) (f64-vec-from-list (list 4.0 4.0))))
+         (a-huge (sp/make-csrmatrix 200000000000000000 200000000000000000
+                   (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+         ;; Hostile sd-permute-sym-with-invp repros (perm=[5 0], [0 0], invp=[700000 -3], ai=[-5 1000000], asym, val-asym, 3-cycle, +Inf 1x1)
+         ;; must all return canonical empty CSR (nrows=0, indptr=[0], passing sp/csr-validate!).
+         (a1-inf (sp/make-csrmatrix 1 1 (i32-vec-from-list (list 0 1))
+                   (i32-vec-from-list (list 0)) (f64-vec-from-list (list pinf))))
+         (a2-vasym (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 2 4))
+                     (i32-vec-from-list (list 0 1 0 1)) (f64-vec-from-list (list 4.0 2.0 3.0 4.0))))
+         (a3-cyc (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 1 2 3))
+                   (i32-vec-from-list (list 1 2 0)) (f64-vec-from-list (list 1.0 1.0 1.0))))
+         (r-oob (sds/sd-permute-sym-with-invp a2 (i32-vec-from-list (list 5 0)) (i32-vec-from-list (list 0 1))))
+         (r-dup (sds/sd-permute-sym-with-invp a2 (i32-vec-from-list (list 0 0)) (i32-vec-from-list (list 0 1))))
+         (r-inv (sds/sd-permute-sym-with-invp a2 (i32-vec-from-list (list 0 1)) (i32-vec-from-list (list 700000 -3))))
+         (r-ai  (sds/sd-permute-sym-with-invp a2-oob (i32-vec-from-list (list 0 1)) (i32-vec-from-list (list 0 1))))
+         (r-asy (sds/sd-permute-sym-with-invp a2-asym (i32-vec-from-list (list 0 1)) (i32-vec-from-list (list 0 1))))
+         (r-vas (sds/sd-permute-sym-with-invp a2-vasym (i32-vec-from-list (list 0 1)) (i32-vec-from-list (list 0 1))))
+         (r-cyc (sds/sd-permute-sym-with-invp a3-cyc (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 0 1 2))))
+         (r-inf (sds/sd-permute-sym-with-invp a1-inf (i32-vec-from-list (list 0)) (i32-vec-from-list (list 0))))
+         ;; R4 GPT M1: sd-chol-prep-fast on ai=[-5,1000000] and n=2e17 must return canonical empty CSR passing sp/csr-validate.
+         (p-oob-csr (at (sds/sd-chol-prep-fast a2-oob 128 64 100 1000) 2))
+         (p-hug-csr (at (sds/sd-chol-prep-fast a-huge 128 64 100 1000) 2))
+         (pm-all-ok (and (fx= (sp/csrmatrix-nrows r-oob) 0) (r/ok-p (sp/csr-validate r-oob))
+                         (fx= (sp/csrmatrix-nrows r-dup) 0) (r/ok-p (sp/csr-validate r-dup))
+                         (fx= (sp/csrmatrix-nrows r-inv) 0) (r/ok-p (sp/csr-validate r-inv))
+                         (fx= (sp/csrmatrix-nrows r-ai) 0)  (r/ok-p (sp/csr-validate r-ai))
+                         (fx= (sp/csrmatrix-nrows r-asy) 0) (r/ok-p (sp/csr-validate r-asy))
+                         (fx= (sp/csrmatrix-nrows r-vas) 0) (r/ok-p (sp/csr-validate r-vas))
+                         (fx= (sp/csrmatrix-nrows r-cyc) 0) (r/ok-p (sp/csr-validate r-cyc))
+                         (fx= (sp/csrmatrix-nrows r-inf) 0) (r/ok-p (sp/csr-validate r-inf))
+                         (fx= (sp/csrmatrix-nrows p-oob-csr) 0) (r/ok-p (sp/csr-validate p-oob-csr))
+                         (fx= (sp/csrmatrix-nrows p-hug-csr) 0) (r/ok-p (sp/csr-validate p-hug-csr))))
+         ;; Opus Pin #1 (kills (fx< e prev) -> nil in copy-ap-check-sparse): ap=[0, 1, 0], nnz=0 returns -1!
+         (a-opus1 (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 0)) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+         (opus1-rc (i32-vec-ref (sds/sd-amd-fast-st a-opus1 (i32-vec-make 64 0)) 63))
+         ;; Hostile sd-symbolic-fast-st / sd-symbolic-st / sd-li-build-rep-st / sd-li-finish-st repros (OOB ai, huge wrap n, OOB lp).
+         (sf-ai  (i32-vec-ref (sds/sd-symbolic-fast-st a2-oob (i32-vec-make 64 0) 100 1000) 63))
+         (sf-hug (i32-vec-ref (sds/sd-symbolic-fast-st a-huge (i32-vec-make 64 0) 100 1000) 63))
+         (ss-hug (i32-vec-ref (sds/sd-symbolic-st a-huge (i32-vec-make 64 0) 100 1000) 63))
+         (rp-hug (i32-vec-ref (sds/sd-li-build-rep-st (i32-vec-make 64 0) 200000000000000000) 62))
+         (fn-hug (i32-vec-len (sds/sd-li-finish-st (i32-vec-make 64 0) (i32-vec-make 4 0) 200000000000000000)))
+         ;; Forged st for sd-li-finish-st with n=2, w=2, pos==end, lp=[0, 100, 199] exceeding len(li)=4.
+         (st-forged (let* ((s0 (i32-vec-make 64 0))
+                           (s1 (i32-vec-set (i32-vec-set s0 18 100) 19 99))
+                           (s2 (i32-vec-set (i32-vec-set (i32-vec-set s1 20 0) 21 100) 22 199)))
+                      (i32-vec-set (i32-vec-set s2 24 2) 25 1)))
+         (fn-lp (i32-vec-len (sds/sd-li-finish-st st-forged (i32-vec-make 4 0) 2)))
+         ;; Opus Pin #2 (with pos==end==p1=3 so li-cols-in-bounds? is directly exercised + exact zero-filled unfilled head).
+         (st-opus2 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 36 0) 1 3) 2 3) 24 2) 18 2) 21 3))
+         (opus2-len (i32-vec-len (sds/sd-li-finish-st st-opus2 (i32-vec-make 4 0) 2)))
+         ;; R4 GPT M3 Pin A: unfilled forged head n=2, w=2, lp=[0, 2, 3], pos=end=0 != p1=2 -> returns len 0.
+         (st-r4-unfilled (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 36 0) 24 2) 18 2) 21 2) 22 3))
+         (r4-unfilled-len (i32-vec-len (sds/sd-li-finish-st st-r4-unfilled (i32-vec-make 3 0) 2)))
+         ;; R4 Opus LOW pin: zero st len 46 with st[33]=3, st[25]=3, st[29]=3, st[30]=5, st[31]=6 on len(li)=5 -> len 0
+         ;; plus pos==end==p1=3 variant directly pinning c=2 OOB end=6 > li-len=5 inside li-cols-in-bounds?.
+         (st-opus-low (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 46 0) 33 3) 25 3) 29 3) 30 5) 31 6))
+         (opus-low-len (i32-vec-len (sds/sd-li-finish-st st-opus-low (i32-vec-make 5 0) 3)))
+         (st-opus-low2 (i32-vec-set (i32-vec-set st-opus-low 1 3) 2 3))
+         (opus-low2-len (i32-vec-len (sds/sd-li-finish-st st-opus-low2 (i32-vec-make 5 0) 3)))
+         ;; GPT M2 Pin A: sd-li-finish-st rejects lp=[0, 2, 2] (with pos==end==p1=2) on len(li)=3 (declared col 1 len 0 < m-1=1!).
+         (st-gpt-a (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 36 0) 1 2) 2 2) 24 2) 18 2) 21 2) 22 2))
+         (gpt-a-len (i32-vec-len (sds/sd-li-finish-st st-gpt-a (i32-vec-make 3 0) 2)))
+         ;; GPT M2 Pin B: sd-build-li-st rejects forged lp=[0, 2, 4] with w=2 on 2x2 diagonal (declared col 1 len 2 != m-1=1!).
+         (a2-diag (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 1 2))
+                    (i32-vec-from-list (list 0 1)) (f64-vec-from-list (list 4.0 4.0))))
+         (gpt-b-len (i32-vec-len (cdr (sds/sd-build-li-st a2-diag
+                      (let* (((s0 !i32-vec) (i32-vec-make 36 0))
+                             ((s1 !i32-vec) (i32-vec-set (i32-vec-set s0 12 -1) 13 -1))
+                             ((s2 !i32-vec) (i32-vec-set (i32-vec-set s1 18 2) 19 2))
+                             ((s3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s2 20 0) 21 2) 22 4)))
+                        (i32-vec-set (i32-vec-set s3 24 2) 25 1))
+                      (i32-vec-from-list (list 0 2 4))))))
+         ;; R4 GPT M3 Pin B: sd-build-li-st rejects forged non-DAG parent=[2, 0, -1] (could otherwise emit unsorted col [2, 1]).
+         (a3-diag (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 4 6))
+                    (i32-vec-from-list (list 0 2 1 2 0 1)) (f64-vec-from-list (list 4.0 1.0 4.0 1.0 1.0 1.0))))
+         (r4-par-len (i32-vec-len (cdr (sds/sd-build-li-st a3-diag
+                       (let* (((s0 !i32-vec) (i32-vec-make 46 0))
+                              ((s1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s0 16 2) 17 0) 18 -1))
+                              ((s2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s1 25 2) 26 2) 27 1))
+                              ((s3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set s2 28 0) 29 2) 30 4) 31 5)))
+                         (i32-vec-set (i32-vec-set (i32-vec-set s3 33 1) 34 1) 35 1))
+                       (i32-vec-from-list (list 0 2 4 5))))))
+         ;; R5 GPT M1 Pin: forged forward-DAG parent=[2, -1, -1] on 3x3 SPD CSR (lp=[0, 2, 3, 5]) must NOT jump past sn-k=1 into col 2!
+         (a3-fwd (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 4 5))
+                   (i32-vec-from-list (list 0 1 0 1 2)) (f64-vec-from-list (list 4.0 1.0 1.0 4.0 4.0))))
+         (r5-fwd-len (i32-vec-len (cdr (sds/sd-build-li-st a3-fwd
+                       (let* (((s0 !i32-vec) (i32-vec-make 46 0))
+                              ((s1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s0 16 2) 17 -1) 18 -1))
+                              ((s2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s1 25 2) 26 1) 27 2))
+                              ((s3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set s2 28 0) 29 2) 30 3) 31 5)))
+                         (i32-vec-set (i32-vec-set (i32-vec-set s3 33 1) 34 1) 35 1))
+                       (i32-vec-from-list (list 0 2 3 5))))))
+         ;; col-asc-ok 8-wide & 4-wide (cnt=5) + inline cnt=4 upper-bound OOB mutant pins (n=10, row 15 >= 10).
+         (f10-8 (make-forged-n10-factor (list 0 1 2 3 4 5 6 7 15)))
+         (f10-5 (make-forged-n10-factor (list 0 1 2 3 15 9)))
+         (f10-4 (make-forged-n10-factor (list 0 1 2 3 15)))
+         (rhs10 (vec (f64-vec-make 10 1.0) (f64-vec-make 10 2.0)))
+         (c8-err (r/err-p (sd/sparse-chol-solve-multi f10-8 rhs10)))
+         (c5-err (r/err-p (sd/sparse-chol-solve-multi f10-5 rhs10)))
+         (c4-err (r/err-p (sd/sparse-chol-solve-multi f10-4 rhs10)))
+         ;; Fused sym-canon-scan finiteness pins: exact non-finite error (not SPD error) on diag Inf/NaN & off-diag +-Inf.
+         (a3-dinf (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 5 7))
+                    (i32-vec-from-list (list 0 1 0 1 2 1 2))
+                    (f64-vec-from-list (list 4.0 1.0 1.0 pinf 1.0 1.0 4.0))))
+         (a3-dnan (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 5 7))
+                    (i32-vec-from-list (list 0 1 0 1 2 1 2))
+                    (f64-vec-from-list (list 4.0 1.0 1.0 nan 1.0 1.0 4.0))))
+         (a3-oinf (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 5 7))
+                    (i32-vec-from-list (list 0 1 0 1 2 1 2))
+                    (f64-vec-from-list (list 4.0 pinf pinf 4.0 1.0 1.0 4.0))))
+         (a3-oninf (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 5 7))
+                     (i32-vec-from-list (list 0 1 0 1 2 1 2))
+                     (f64-vec-from-list (list 4.0 ninf ninf 4.0 1.0 1.0 4.0))))
+         (nf-msg "sparse: matrix contains non-finite values")
+         (nf-ok (and (err-eq? (sd/sparse-chol-factor a3-dinf) nf-msg)
+                     (err-eq? (sd/sparse-chol-factor a3-dnan) nf-msg)
+                     (err-eq? (sd/sparse-chol-factor a3-oinf) nf-msg)
+                     (err-eq? (sd/sparse-chol-factor a3-oninf) nf-msg)))
+         ;; 7-node hash-collision graph (k=0 -> {1,2}; 1->{0,3,6} & 2->{0,4,5} both hash to (0+9)%7=2 with 3-4-5-6-3 cycle)
+         ;; kills any dirty-st mutant that leaves aux-hmark uninitialized at 1 (false merge drops deg(1) 3->2, changing perm!).
+         (a7-col (sp/make-csrmatrix 7 7
+                   (i32-vec-from-list (list 0 3 7 11 15 19 23 27))
+                   (i32-vec-from-list (list 0 1 2
+                                            0 1 3 6
+                                            0 2 4 5
+                                            1 3 4 6
+                                            2 3 4 5
+                                            2 4 5 6
+                                            1 3 5 6))
+                   (f64-vec-from-list (list 8.0 1.0 1.0
+                                            1.0 8.0 1.0 1.0
+                                            1.0 8.0 1.0 1.0
+                                            1.0 8.0 1.0 1.0
+                                            1.0 1.0 8.0 1.0
+                                            1.0 1.0 8.0 1.0
+                                            1.0 1.0 1.0 8.0))))
+         ;; Dense 4x4 SPD (single supernode sw=4) for block-gather4 -0.0 lane tracking pin.
+         (a4-sn (sp/make-csrmatrix 4 4 (i32-vec-from-list (list 0 4 8 12 16))
+                  (i32-vec-from-list (list 0 1 2 3 0 1 2 3 0 1 2 3 0 1 2 3))
+                  (f64-vec-from-list (list 4.0 1.0 1.0 1.0 1.0 4.0 1.0 1.0 1.0 1.0 4.0 1.0 1.0 1.0 1.0 4.0)))))
+    (let-result ((p7-ref (amd/sparse-amd-sym a7-col (amd/sparse-direct-default-limits)))
+                 (f4 (sd/sparse-chol-factor a4-sn))
+                 (b4-neg0 (r/Ok (f64-vec-make 4 -0.0)))
+                 (x4-ref (sd/sparse-chol-solve f4 b4-neg0))
+                 (x4-mul (sd/sparse-chol-solve-multi f4
+                           (vec (f64-vec-make 4 1.0) (f64-vec-make 4 2.0) (f64-vec-make 4 3.0) b4-neg0))))
+      (let* ((st-dirty (sds/sd-amd-fast-st a7-col (i32-vec-make 512 1)))
+             (iw-dirty (i32-vec-ref st-dirty 511))
+             (p7-dirty (car (sds/sd-copy-perm-invp st-dirty iw-dirty 7))))
+        (cond
+          ((or (fx< iw-dirty 0) (not (fx= (i32-vec-len p7-dirty) 7))
+               (not (sd-i32-eq? p7-dirty p7-ref 0 7)))
+           (r/Err "chol64-r2: dirty 1-filled st diverged in sd-amd-fast-st"))
+          ((not pm-all-ok)
+           (r/Err "chol64-r2: sd-permute-sym-with-invp accepted forged/asymmetric input or returned non-canonical empty CSR"))
+          ((not (fx= opus1-rc -1))
+           (r/Err "chol64-r2: copy-ap-check-sparse accepted non-monotone ap=[0, 1, 0]"))
+          ((or (not (fx= sf-ai 1)) (not (fx= sf-hug 1)) (not (fx= ss-hug 1))
+               (not (fx= rp-hug -1)) (not (fx= fn-hug 0)) (not (fx= fn-lp 0))
+               (not (fx= opus2-len 0)) (not (fx= r4-unfilled-len 0))
+               (not (fx= opus-low-len 0)) (not (fx= opus-low2-len 0))
+               (not (fx= gpt-a-len 0)) (not (fx= gpt-b-len 0))
+               (not (fx= r4-par-len 0)) (not (fx= r5-fwd-len 0)))
+           (r/Err "chol64-r2: sd-symbolic/li shard accepted hostile input"))
+          ((not (and c8-err c5-err c4-err))
+           (r/Err "chol64-r2: col-asc-ok 8-wide or 4-wide accepted OOB row index"))
+          ((not nf-ok)
+           (r/Err "chol64-r2: fused finiteness scan returned wrong error on Inf/NaN"))
+          ((not (vec-bits-eq? (vec-ref x4-mul 3) x4-ref 0 4))
+           (r/Err "chol64-r2: block-gather4 lost -0.0 sign bit in sw=4 supernode"))
+          (t (r/Ok "chol64-r2-seals-ok")))))))
+
 ;; Main test entrypoint: runs all exact oracles and hashes deterministic transcript with SHA-256.
 (def main () -> str
   (match (let-result ((s1 (test-amd-laplacian))
@@ -1310,7 +1604,9 @@
                       (_s15 (test-swing230-chol-seals))
                       (_s16 (test-swing230-audit-seals))
                       (_s17 (test-swing230-review-parity))
-                      (_s18 (test-swing230-shard-guards)))
+                      (_s18 (test-swing230-shard-guards))
+                      (_s19 (test-chol64-opt-regressions))
+                      (_s20 (test-chol64-r2-seals)))
            (let* ((transcript (cat s1 "|" (str s2) "|" (str s3) "|" s4 "|" s5 "|" s6 "|" s7))
                   (digest (cr/sha256-hex transcript)))
              (r/Ok (cat "SPARSE_DIRECT_OK ALL_TESTS_PASSED SHA256=" digest))))
