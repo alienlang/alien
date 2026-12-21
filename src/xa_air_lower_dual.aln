@@ -988,10 +988,20 @@
 ;; Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8.
 (def- xa-air-l-dual-fp-cap (cmod)
   (cond ((xa-tgt-win64-abi-p (xa-cmod-target-desc cmod)) 6) ((xa-air-w13b-mode-on-p cmod) 32) (t 8)))
-;; Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV.
+;; Return target descriptor `td` with `"freestanding"` stamped on its impl chain (slot 7) for Tier-2 FP unboxing.
+(def xa-tgt-with-fs-flag (td)
+  (if (or (null td) (xa-tgt-impl-has-p (nth 7 td) "freestanding")) td
+    (xa-append-fast (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
+                          (cons "freestanding" (nth 7 td)))
+      (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr td)))))))))))
+;; Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 32 freestanding, 16 AArch64, 15 SysV.
 (def- xa-air-l-dual-t1-cap (cmod)
   (let ((td (xa-cmod-target-desc cmod)))
-    (cond ((xa-tgt-win64-abi-p td) 6) ((and (not (null td)) (xa-tgt-a64-p td)) 16) (t 15))))
+    (cond
+      ((xa-tgt-win64-abi-p td) 6)
+      ((and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "freestanding")) 32)
+      ((and (not (null td)) (xa-tgt-a64-p td)) 16)
+      (t 15))))
 ;; Collect `!map` of definitions whose `rcc` carries more than `t1-cap` raw `f64` parameters.
 (def- xa-air-l-dual-t2-cands (defs fs (t1-cap i64) (acc !map)) -> !map
   (if (null defs)
@@ -1152,17 +1162,39 @@
         (t
          (xa-air-int-ret-entries-ex (cdr reps) target raw-mv-p fret-cap (fx+ gidx 1) fidx
            (cons (list 'mv-root (fx- gidx (xa-list-len trets))) acc)))))))
+;; Argument entries under `fs-stack`: first `gcap` GPRs in regs, first `fcap` FPs in regs, ALL overflow GPR/FP in `(tier2 J)` (zero TC).
+(def- xa-air-int-arg-entries-fs-stack (reps target fcap gcap gidx fidx t2idx acc)
+  (if (null reps)
+    (cons acc t2idx)
+    (let* ((rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (car reps))))
+           (fp-p (or (eq rk 'fp) (eq rk 'simd))))
+      (cond
+        ((and fp-p (fx< fidx fcap))
+         (xa-air-int-arg-entries-fs-stack (cdr reps) target fcap gcap gidx (fx+ fidx 1) t2idx
+           (cons (list 'fp (nth fidx (xa-air-ra-tgt-fp target))) acc)))
+        (fp-p
+         (xa-air-int-arg-entries-fs-stack (cdr reps) target fcap gcap gidx (fx+ fidx 1) (fx+ t2idx 1)
+           (cons (list 'tier2 t2idx) acc)))
+        ((fx< gidx gcap)
+         (xa-air-int-arg-entries-fs-stack (cdr reps) target fcap gcap (fx+ gidx 1) fidx t2idx
+           (cons (list 'gpr gidx) acc)))
+        (t
+         (xa-air-int-arg-entries-fs-stack (cdr reps) target fcap gcap (fx+ gidx 1) fidx (fx+ t2idx 1)
+           (cons (list 'tier2 t2idx) acc)))))))
 ;; Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
-;; `raw-f64-v2`, `raw-mv`, or a list of conventions). SIMD params or Win64 keep legacy argument layout.
+;; `raw-f64-v2`, `raw-mv`, `fs-stack`, or a list of conventions). SIMD params or Win64 keep legacy argument layout.
 (def xa-air-int-arg-layout (target conv preps rreps)
-  (let* ((v2-req (xa-air-int-conv-has-p conv "raw-f64-v2"))
-         (v2-p (and v2-req (not (xa-air-int-win64-p target)) (not (xa-air-int-has-simd-p preps))))
+  (let* ((fstk-p (and (xa-air-int-conv-has-p conv "fs-stack") (not (xa-air-int-win64-p target))
+                      (not (xa-air-int-has-simd-p preps))))
+         (v2-req (xa-air-int-conv-has-p conv "raw-f64-v2"))
+         (v2-p (and (not fstk-p) v2-req (not (xa-air-int-win64-p target)) (not (xa-air-int-has-simd-p preps))))
          (rmv-p (xa-air-int-conv-has-p conv "raw-mv"))
          (fcap (if v2-p (xa-air-int-fp-v2-count target) (xa-air-int-fp-arg-count target)))
          (fret-cap (xa-air-int-fp-arg-count target))
-         (ares (if v2-p
-                 (xa-air-int-arg-entries-v2 preps target fcap (xa-air-int-gpr-arg-count target) 0 0 0 0 nil)
-                 (cons (xa-air-int-arg-entries preps target 0 0 0 nil) 0)))
+         (ares (cond
+                 (fstk-p (xa-air-int-arg-entries-fs-stack preps target fcap (xa-air-int-gpr-arg-count target) 0 0 0 nil))
+                 (v2-p (xa-air-int-arg-entries-v2 preps target fcap (xa-air-int-gpr-arg-count target) 0 0 0 0 nil))
+                 (t (cons (xa-air-int-arg-entries preps target 0 0 0 nil) 0))))
          (arents (xa-air-list-to-vec (reverse (car ares))))
          (m-t2 (cdr ares))
          (rrents (xa-air-list-to-vec (reverse (xa-air-int-ret-entries-ex rreps target rmv-p fret-cap 0 0 nil)))))
@@ -1194,9 +1226,11 @@
 ;; True when AIR function `air-fn` carries the `raw-mv` attribute.
 (def xa-air-int-fn-raw-mv-p (air-fn)
   (and (pairp air-fn) (eq (car air-fn) 'air-fn) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "raw-mv")))
-;; True when AIR function `air-fn` carries the `raw-f64-v2` attribute.
+;; True when AIR function `air-fn` carries the `raw-f64-v2` or `fs-stack` attribute.
 (def xa-air-int-fn-v2-p (air-fn)
-  (and (pairp air-fn) (eq (car air-fn) 'air-fn) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "raw-f64-v2")))
+  (and (pairp air-fn) (eq (car air-fn) 'air-fn)
+       (let ((at (xa-air-fn-attrs air-fn)))
+         (or (xa-air-v-has-attr-p at "raw-f64-v2") (xa-air-v-has-attr-p at "fs-stack")))))
 ;; Layout a call-side consumer derives from the call instruction `ins` alone (its `(attr abi ...)` clause), or nil
 ;; for today's legacy convention.
 (def xa-air-int-call-layout (ins target)
@@ -1219,11 +1253,12 @@
     acc
     (let ((rep (xa-air-ra-vid-rep vregs (car params))))
       (xa-air-int-mfn-param-reps vregs (cdr params) (cons (if (null rep) "val" rep) acc)))))
-;; Convention list derived from an AIR function's attributes (`raw-f64-v2` and/or `raw-mv`, or `'legacy`).
+;; Convention list derived from an AIR function's attributes (`fs-stack`, `raw-f64-v2` and/or `raw-mv`, or `'legacy`).
 (def xa-air-int-fn-conv (attrs)
   (let* ((c0 (if (xa-air-v-has-attr-p attrs "raw-mv") (list 'raw-mv) nil))
-         (c1 (if (xa-air-v-has-attr-p attrs "raw-f64-v2") (cons 'raw-f64-v2 c0) c0)))
-    (if (null c1) 'legacy c1)))
+         (c1 (if (xa-air-v-has-attr-p attrs "raw-f64-v2") (cons 'raw-f64-v2 c0) c0))
+         (c2 (if (xa-air-v-has-attr-p attrs "fs-stack") (cons 'fs-stack c1) c1)))
+    (if (null c2) 'legacy c2)))
 ;; Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
 ;; parameters and function attributes from slot 6) under `target`, read by entry, return and RA-preference consumers;
 ;; nil without a function or target.
@@ -1630,7 +1665,7 @@
 ;; Strictly enforces Section 6.1: only closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and dual-entry `_f64`
 ;; workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
 ;; `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
-(def- xa-air-w13b-classify-fns (funcs esc nstail bad-mv v2m rmvm)
+(def- xa-air-w13b-classify-fns (funcs esc nstail bad-mv v2m rmvm fs-p)
   (if (null funcs)
     (cons v2m rmvm)
     (let* ((fn (car funcs))
@@ -1646,6 +1681,13 @@
            (v2-entry
              (cond
                ((or (not closed) win64-p (not no-simd)) nil)
+               ((and fs-p (fx>= nf64 8) (not (eq wk 'ipa)))
+                (let* ((blks (xa-air-fn-blocks fn))
+                       (pr (xa-air-w13b-pick-f64-promos params 0 blks (vec-len blks) (fx- 32 nf64) (map) 0)))
+                  (cond
+                    ((fx> (cdr pr) 0) (car pr))
+                    ((fx> nf64 8) t)
+                    (t nil))))
                ((fx> nf64 8) t)
                ((and (fx= nf64 8) (not (eq wk 'ipa)))
                 (let* ((blks (xa-air-fn-blocks fn))
@@ -1662,7 +1704,7 @@
                         (xa-air-w13b-ret-lanes-proven-p fn rreps))))
       (xa-air-w13b-classify-fns (cdr funcs) esc nstail bad-mv
         (if (null v2-entry) v2m (put v2m nm v2-entry))
-        (if rmv-ok (put rmvm nm rreps) rmvm)))))
+        (if rmv-ok (put rmvm nm rreps) rmvm) fs-p))))
 ;; Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
 ;; `raw-mv` with the exact same return rep vector.
 (def- xa-air-w13b-rmv-fix (rmvm tedges fuel)
@@ -1849,12 +1891,14 @@
             (t
              (let* ((c-v2 (xa-air-int-conv-has-p (nth 0 abi) "raw-f64-v2"))
                     (c-rmv (xa-air-int-conv-has-p (nth 0 abi) "raw-mv"))
+                    (c-fstk (xa-air-int-conv-has-p (nth 0 abi) "fs-stack"))
                     (f-v2 (xa-air-int-conv-has-p fconv "raw-f64-v2"))
                     (f-rmv (xa-air-int-conv-has-p fconv "raw-mv"))
+                    (f-fstk (xa-air-int-conv-has-p fconv "fs-stack"))
                     (cpreps (reverse (xa-air-int-param-types (xa-air-fn-params callee) nil)))
                     (crreps (xa-air-fn-rets callee)))
                (cond
-                 ((or (not (eq c-v2 f-v2)) (not (eq c-rmv f-rmv)))
+                 ((or (not (eq c-v2 f-v2)) (not (eq c-rmv f-rmv)) (not (eq c-fstk f-fstk)))
                   (cat "CONVS mismatch on call to " cname))
                  ((not (xa-air-w13b-reps-eq-p (cdr (nth 1 abi)) cpreps))
                   (cat "(abi ...) param reps mismatch on call to " cname))
@@ -1992,7 +2036,8 @@
     funcs
     (let* ((fm (xa-air-sroa-fn-map funcs (map)))
            (sc (xa-air-w13b-scan-mod funcs fm (list (map) (map) (map) (map))))
-           (cl (xa-air-w13b-classify-fns funcs (nth 0 sc) (nth 1 sc) (nth 3 sc) (map) (map)))
+           (cl (xa-air-w13b-classify-fns funcs (nth 0 sc) (nth 1 sc) (nth 3 sc) (map) (map)
+                 (and (mapp data-kinds) (has data-kinds 'fs-cap32))))
            (v2m (car cl))
            (rmvm (xa-air-w13b-rmv-fix (cdr cl) (nth 2 sc) (fx+ (map-len (cdr cl)) 2))))
       (if (and (fx= (map-len v2m) 0) (fx= (map-len rmvm) 0) (not (xa-air-w13b-any-tagged-p funcs)))

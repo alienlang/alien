@@ -282,7 +282,7 @@
              ((or (symbolp x) (stringp x)) (xa-air-ident-str x))
              (t nil))))
     (or (equal k "h-final") (equal k "wproof-body") (equal k "wproof-calls") (equal k "fpre") (equal k "mod-local")
-        (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world") (equal k "leaf-nojt") (equal k "ipa-ub")
+        (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "fs-stack") (equal k "closed-world") (equal k "leaf-nojt") (equal k "ipa-ub")
         (equal k "crf-notrap"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
