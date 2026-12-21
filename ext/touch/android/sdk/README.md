@@ -8,6 +8,7 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
 - Virtualized scrolling: `LAZY_LIST` (`ScrollView` + rebased `AlienLayoutViewGroup` surface with `OP_LIST_WINDOW` and atomic mounted-row reprojection) and `SCROLL_VIEW` (`OP_SCROLL_TO`, `OP_SCROLL_RESTORE`).
 - Controls: `TEXT` (`StaticLayout`/`TextPaint` measurement), `BUTTON`, `TEXT_FIELD` (`EditText` with `PROP_TEXT_REV` IME echo suppression and submit listener), `TOGGLE` (`Switch`), `IMAGE`, `SPACER`, `PROGRESS` (`ProgressBar` role), and `PRESENT_STACK` (synchronous modal/navigation overlay layer).
 - Release builds: pass `-DALIEN_TOUCH_RELEASE=ON` to CMake to exclude `nativeHotReload` and all `am_reload` symbols. Pass `-DALIEN_TOUCH_EMBED_AOT=ON -DALIEN_TOUCH_AOT_SRC=<path>` to link a generated freestanding AOT C11 module.
+- 64-bit ABIs & Typed Alien-S leaf: `CMakeLists.txt` requires a 64-bit ABI (`arm64-v8a`, `x86_64`, or 64-bit Linux host; 32-bit `armeabi-v7a` is unsupported) and compiles `lib/touch/am_jni_leaf_s.aln` via `ALIEN_COMPILER` by default. For Android Studio / Gradle builds without a host Alien compiler binary, precompile `am_jni_leaf_s.o` for the target ABI and pass `-DALIEN_TOUCH_JNI_LEAF_OBJ=/path/to/am_jni_leaf_s.o`.
 
 ## Building & Running in Android Studio
 

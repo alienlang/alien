@@ -1,0 +1,188 @@
+;;; AlienTouch Android JNI Typed Alien-S zero-GC native leaf module (`lib/touch/am_jni_leaf_s.aln`).
+;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux and Android ELF64.
+
+;; Locked AmJniSlot transitions: stride_op=stride|(op<<16); op 0=acq,1=dest,2/3=apply,4=fin,5=rel,6=reset,7=install.
+(def am_jni_s_slot_op ((slots (slice u8 mut)) (stride_op i64) (handle i64) (tid i64) (out_idx (ptr i64 mut))) -> i64
+  (let ((stride i64 (bit-and stride_op 65535)) (op i64 (bit-and (shr stride_op 16) 255)))
+    (if (or (and (!= stride 96) (!= stride 112)) (< (len slots) (shl stride 6))) (return (if (= op 7) 0 -1)))
+    (if (= op 7)
+      (let ((i i64 0))
+        (if (or (= tid 0) (= handle 0)) (return 0))
+        (while (< i 64)
+          (let* ((off i64 (* i stride)) (gen i64 (load-u32 slots (+ off 4))))
+            (if (and (= (at slots off) 0) (< gen 2147483647))
+              (let ((ng i64 (+ gen 1)) (j i64 0))
+                (while (< j stride) (put-u64! slots (+ off j) 0) (set! j (+ j 8)))
+                (put! slots off 1) (put-u32! slots (+ off 4) ng) (put-u64! slots (+ off 8) tid)
+                (put-u64! slots (+ off 16) handle) (return (bit-or (shl ng 32) i)))))
+          (set! i (+ i 1)))
+        (return 0)))
+    (if (= op 6)
+      (let* ((roff i64 (* handle stride)) (kg i64 0) (j i64 0))
+        (if (or (< handle 0) (>= handle 64)) (return -1))
+        (set! kg (load-u32 slots (+ roff 4)))
+        (while (< j stride) (put-u64! slots (+ roff j) 0) (set! j (+ j 8)))
+        (put-u32! slots (+ roff 4) kg) (return 0)))
+    (if (= op 5)
+      (let ((roff i64 (* handle stride)))
+        (if (or (< handle 0) (>= handle 64)) (return -1))
+        (put! slots (+ roff 1) 0) (return (if (and (!= (at slots (+ roff 3)) 0) (= (at slots (+ roff 2)) 0)) 1 0))))
+    (if (or (= handle 0) (ptr-null? out_idx)) (return -1))
+    (let ((idx i64 (bit-and handle 4294967295)) (gen i64 (bit-and (shr handle 32) 4294967295)))
+      (if (or (>= idx 64) (= gen 0) (> gen 2147483647)) (return -1))
+      (let ((off i64 (* idx stride)))
+        (if (or (= (at slots off) 0) (!= (load-u32 slots (+ off 4)) gen) (= (load-u64 slots (+ off 16)) 0)) (return -1))
+        (if (!= (load-u64 slots (+ off 8)) tid) (return -20))
+        (ptr-put-i64! out_idx 0 idx)
+        (if (= op 0) (progn (if (!= (at slots (+ off 1)) 0) (return -21)) (put! slots (+ off 1) 1) (return 0)))
+        (if (= op 1) (if (or (!= (at slots (+ off 1)) 0) (!= (at slots (+ off 2)) 0)) (progn (put! slots (+ off 3) 1) (return 0)) (return 1)))
+        (if (= op 2) (progn (put! slots (+ off 2) 0) (return (if (and (= (at slots (+ off 1)) 0) (!= (at slots (+ off 3)) 0)) 1 0))))
+        (if (= op 3) (progn (put! slots (+ off 2) 1) (return 0)))
+        (if (= op 4) (progn (if (!= (at slots (+ off 1)) 0) (return -21)) (put! slots (+ off 2) 0) (if (!= (at slots (+ off 3)) 0) (return 1)) (put! slots (+ off 1) 1) (return 0)))
+        (return -1)))))
+
+;; Bounded NUL-terminated C-string equality up to max_len bytes; returns 1 if equal else 0.
+(def am_jni_s_cstr_eq ((a (ptr u8)) (b (ptr u8)) (max_len i64)) -> i64
+  (if (or (ptr-null? a) (ptr-null? b) (<= max_len 0)) (return 0))
+  (let ((i i64 0))
+    (while (< i max_len)
+      (let ((ca i64 (ptr-load-u8 a i)) (cb i64 (ptr-load-u8 b i))) (if (!= ca cb) (return 0)) (if (= ca 0) (return 1)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Lookup (is_reg=0: returns vtable addr or 0) or register (is_reg!=0: returns 0/-1/-7) in g_aot_entries[16].
+(def am_jni_s_aot_op ((table (slice u8 mut)) (name (ptr u8)) (vtable_addr i64) (is_reg i64)) -> i64
+  (if (or (ptr-null? name) (< (len table) 2304)) (return (if (!= is_reg 0) -1 0)))
+  (if (or (= (ptr-load-u8 name 0) 0) (and (!= is_reg 0) (= vtable_addr 0))) (return (if (!= is_reg 0) -1 0)))
+  (let ((i i64 0) (free_idx i64 -1))
+    (while (< i 16)
+      (let* ((off i64 (* i 144)) (used i64 (at table off)))
+        (if (!= used 0)
+          (let ((k i64 0) (eq i64 0))
+            (while (< k 128)
+              (let ((ca i64 (at table (+ (+ off 1) k))) (cb i64 (ptr-load-u8 name k)))
+                (if (!= ca cb) (break)) (if (= ca 0) (progn (set! eq 1) (break))))
+              (set! k (+ k 1)))
+            (if (!= eq 0)
+              (if (!= is_reg 0) (progn (put-u64! table (+ off 136) vtable_addr) (return 0)) (return (load-u64 table (+ off 136)))))))
+        (if (and (= used 0) (< free_idx 0)) (set! free_idx i)))
+      (set! i (+ i 1)))
+    (if (= is_reg 0) (return 0))
+    (if (< free_idx 0) (return -7))
+    (let ((nlen i64 0))
+      (while (< nlen 128) (if (= (ptr-load-u8 name nlen) 0) (break)) (set! nlen (+ nlen 1)))
+      (if (>= nlen 128) (return -1))
+      (let ((foff i64 (* free_idx 144)) (k i64 0))
+        (while (< k nlen) (put! table (+ (+ foff 1) k) (ptr-load-u8 name k)) (set! k (+ k 1)))
+        (put! table (+ (+ foff 1) nlen) 0) (put-u64! table (+ foff 136) vtable_addr) (put! table foff 1) (return 0)))))
+
+;; Stage (op<2: op==1 stages pending, else clears & returns 1 incl. negative AM_ERR_*) or consume (op==2 off, op==3 rec).
+(def am_jni_s_tape_op ((staged (slice u8 mut)) (amev (slice u8)) (op i64) (token i64)) -> i64
+  (if (< (len staged) 65548) (return 0))
+  (if (>= op 2)
+    (let ((plen i64 (load-u32 staged 8)) (ptok i64 (load-u64 staged 0)))
+      (if (= plen 0) (return 0)) (put-u64! staged 0 0) (put-u32! staged 8 0)
+      (return (if (and (= op 3) (= ptok token) (<= plen 65536)) plen 0))))
+  (put-u64! staged 0 0) (put-u32! staged 8 0)
+  (if (!= op 1) (return 1))
+  (let ((n i64 (len amev)) (i i64 0))
+    (if (or (<= n 0) (> n 65536)) (return 0))
+    (while (<= (+ i 8) n) (put-u64! staged (+ 12 i) (load-u64 amev i)) (set! i (+ i 8)))
+    (while (< i n) (put! staged (+ 12 i) (at amev i)) (set! i (+ i 1)))
+    (put-u64! staged 0 token) (put-u32! staged 8 n) (return 1)))
+
+;; Length/buffer validators: mode 0=slice, 1=slice_full, 2=bytecode, 3=delta_cap, 4=copy_out_ok.
+(def am_jni_s_check_len ((mode i64) (a i64) (b i64) (c i64)) -> i64
+  (if (or (= mode 0) (= mode 1))
+    (let ((n i64 (if (= mode 1) a b))) (if (or (< a 0) (< c 0) (< n 0) (> n a)) (return -1)) (return (if (> n c) -27 n))))
+  (if (= mode 2) (progn (if (< a 0) (return -1)) (if (> a 4194304) (return -27)) (return (if (> a b) -22 a))))
+  (if (= mode 3)
+    (progn (if (or (<= c 0) (<= a 0) (> a c) (<= b 0) (> b c)) (return 0))
+      (let ((rem i64 (- c a))) (if (or (< rem 4096) (> b (shr (- rem 4096) 1))) (return c) (return (+ (+ a (shl b 1)) 4096))))))
+  (if (= mode 4) (return (if (or (< a 0) (< b 0) (> a b) (> a 2147483647) (and (> a 0) (= c 0))) 0 1)))
+  (return -1))
+
+;; Argument validators: mode 0=create_profile, 1=tier_index, 2=u32_pair_ok, 3=varlist_op_ok.
+(def am_jni_s_check_args ((mode i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (if (= mode 0) (progn (if (or (< a 0) (> a 3) (< b 0) (> b 2)) (return 0)) (return (if (and (= b 1) (!= (bit-and (bit-and c 4294967295) (bit-not (bit-and d 4294967295))) 0)) 0 1))))
+  (if (= mode 1) (return (if (and (>= a 1) (<= a 3)) a 0)))
+  (if (= mode 2) (return (if (or (< a 0) (> a 4294967295) (< b 0) (> b 4294967295)) 0 1)))
+  (if (= mode 3) (return (if (or (= a 0) (< b 0) (< c 0) (< d 0)) 0 1)))
+  (return 0))
+
+;; Pack AmPatchEnvelope (72 B) or AmMeasureEnvelope (32 B) into jlong meta[10]; returns 0/1/2.
+(def am_jni_s_pack_staged_meta ((meta (slice u8 mut)) (env_buf (slice u8)) (rc i64) (epochs i64)) -> i64
+  (if (< (len meta) 80) (return 0))
+  (let ((i i64 0)) (while (< i 80) (put-u64! meta i 0) (set! i (+ i 8))))
+  (put-u64! meta 0 rc)
+  (let ((v_ep i64 (bit-and epochs 4294967295)) (c_ep i64 (bit-and (shr epochs 32) 4294967295)))
+    (if (and (= rc 2) (>= (len env_buf) 72))
+      (let ((plen i64 (load-u32 env_buf 24)) (src i64 (load-u64 env_buf 16)))
+        (put-u64! meta 8 (load-u64 env_buf 0)) (put-u64! meta 16 (load-u32 env_buf 8)) (put-u64! meta 24 (load-u32 env_buf 12))
+        (put-u64! meta 40 v_ep) (put-u64! meta 48 (load-u32 env_buf 28)) (put-u64! meta 56 (load-u32 env_buf 40))
+        (put-u64! meta 64 (load-u32 env_buf 56)) (put-u64! meta 72 plen) (return (if (or (> plen 4194304) (and (> plen 0) (= src 0))) 2 1))))
+    (if (and (= rc 1) (>= (len env_buf) 32))
+      (let ((plen i64 (load-u32 env_buf 24)) (src i64 (load-u64 env_buf 16)))
+        (put-u64! meta 8 (load-u64 env_buf 0)) (put-u64! meta 16 c_ep) (put-u64! meta 24 (load-u32 env_buf 8))
+        (put-u64! meta 32 (load-u16 env_buf 12)) (put-u64! meta 40 v_ep) (put-u64! meta 72 plen) (return (if (or (> plen 4194304) (and (> plen 0) (= src 0))) 2 1))))
+    (return 0)))
+
+;; Pack receipt arrays (mode 0=async 8B, 1=text_rev 8B, 2=scroll_ack 12B) or count receipt words (mode 3, src=patch).
+(def am_jni_s_receipts_op ((dst (slice u8 mut)) (dst_off i64) (src (slice u8)) (mode i64)) -> i64
+  (let ((slen i64 (len src)) (i i64 0))
+    (if (= mode 3)
+      (progn (if (< slen 72) (return -1))
+        (let ((tot i64 (+ (+ (shl (load-u32 src 28) 1) (shl (load-u32 src 40) 1)) (* (load-u32 src 56) 3)))) (return (if (> tot 2147483647) -1 tot)))))
+    (if (or (< dst_off 0) (< slen 0) (> dst_off (len dst)) (> slen (- (len dst) dst_off))) (return -1))
+    (if (= slen 0) (return dst_off))
+    (if (or (= mode 0) (= mode 1))
+      (progn (if (!= (bit-and slen 7) 0) (return -1))
+        (while (< i slen) (put-u32! dst (+ dst_off i) (if (= mode 0) (at src i) (load-u32 src i))) (put-u32! dst (+ (+ dst_off i) 4) (load-u32 src (+ i 4))) (set! i (+ i 8)))
+        (return (+ dst_off slen))))
+    (if (= mode 2)
+      (progn
+        (while (<= (+ i 12) slen)
+          (put-u32! dst (+ dst_off i) (load-u32 src i)) (put-u32! dst (+ (+ dst_off i) 4) (load-u32 src (+ i 4)))
+          (put-u32! dst (+ (+ dst_off i) 8) (load-u32 src (+ i 8))) (set! i (+ i 12)))
+        (return (if (!= i slen) -1 (+ dst_off slen)))))
+    (return -1)))
+
+;; Anim helpers: mode 0=pack(slot,gen), 1=unpack(packed), 2=start_valid(node,prop,fmt), 3=tick_cap(dt,len).
+(def am_jni_s_anim_op ((mode i64) (a i64) (b i64) (c i64)) -> i64
+  (if (= mode 0) (return (if (or (< a 0) (>= a 64) (<= b 0) (> b 65535)) -1 (bit-or (shl b 16) a))))
+  (if (= mode 1) (return (if (or (< a 0) (!= (shr a 32) 0)) 65535 a)))
+  (if (= mode 2) (return (if (or (< a 0) (< b 0) (> b 255) (and (!= c 0) (!= c 1))) 0 1)))
+  (if (= mode 3) (progn (if (or (<= a 0) (< b 4)) (return 0)) (let ((cap i64 (shr b 2))) (return (if (> cap 64) 64 cap)))))
+  (return -1))
+
+;; Pack n>0 AmAnimOut (12B->16B, returns n*4) or n==0 AmVarListWindow (40B->48B, returns 1); 0 on invalid.
+(def am_jni_s_pack_v2 ((dst (slice u8 mut)) (src (slice u8)) (n i64)) -> i64
+  (if (= n 0)
+    (progn (if (or (< (len dst) 48) (< (len src) 40)) (return 0))
+      (put-u64! dst 0 (load-u32 src 0)) (put-u64! dst 8 (load-u32 src 4)) (put-u64! dst 16 (load-u64 src 8))
+      (put-u64! dst 24 (load-u64 src 16)) (put-u64! dst 32 (load-u64 src 24)) (put-u64! dst 40 (load-u64 src 32)) (return 1)))
+  (if (or (< n 0) (> n 64) (< (len src) (* n 12)) (< (len dst) (shl n 4))) (return 0))
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((soff i64 (* i 12)) (doff i64 (shl i 4)))
+        (put-u32! dst doff (load-u32 src soff)) (put-u32! dst (+ doff 4) (at src (+ soff 4)))
+        (put-u32! dst (+ doff 8) (bit-or (at src (+ soff 5)) (shl (at src (+ soff 6)) 8))) (put-u32! dst (+ doff 12) (load-u32 src (+ soff 8))))
+      (set! i (+ i 1)))
+    (return (shl n 2))))
+
+;; Sticky-header validator (ids==NULL: meta[5]={n,tn,hn,out_len,scroll_y}) & chunk packer (meta[3]={base,cnt,prev_top}).
+(def am_jni_s_sticky_op ((secs (slice u8 mut)) (ids (ptr i64)) (tops (ptr i64)) (heights (ptr i64)) (meta (ptr i64 mut))) -> i64
+  (if (ptr-null? meta) (return 0))
+  (if (ptr-null? ids)
+    (let ((n i64 (ptr-load-i64 meta 0)) (tn i64 (ptr-load-i64 meta 1)) (hn i64 (ptr-load-i64 meta 2)) (ol i64 (ptr-load-i64 meta 3)) (sy i64 (ptr-load-i64 meta 4)))
+      (return (if (or (< ol 2) (< sy -70368744177664) (> sy 70368744177664) (< n 0) (> n 4096) (!= tn n) (!= hn n)) 0 1))))
+  (if (or (ptr-null? tops) (ptr-null? heights)) (return 0))
+  (let ((base i64 (ptr-load-i64 meta 0)) (cnt i64 (ptr-load-i64 meta 1)) (prev_top i64 (ptr-load-i64 meta 2)) (j i64 0))
+    (if (or (< base 0) (> base 4096) (< cnt 0) (> cnt 128) (> (+ base cnt) 4096) (< (len secs) (* (+ base cnt) 24))) (return 0))
+    (while (< j cnt)
+      (let ((tp i64 (ptr-load-i64 tops j)) (hh i64 (ptr-load-i64 heights j)) (idx i64 (+ base j)))
+        (if (or (< tp -70368744177664) (> tp 70368744177664) (< hh 0) (> hh 1000000000) (and (> idx 0) (< tp prev_top))) (return 0))
+        (set! prev_top tp)
+        (let ((off i64 (* idx 24))) (put-u64! secs off (ptr-load-i64 ids j)) (put-u64! secs (+ off 8) tp) (put-u64! secs (+ off 16) hh)))
+      (set! j (+ j 1)))
+    (ptr-put-i64! meta 2 prev_top) (return 1)))
