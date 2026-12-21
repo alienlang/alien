@@ -479,6 +479,9 @@
              (equal s "aarch64-none-elf"))
          (list "aarch64-none" "aarch64" "none" "elf64" "" 0 (xa-tgt-cap-deny-freestanding)
                (list "aarch64-none" "freestanding" "aarch64" "portable")))
+        ((or (equal s "aarch64-apple-none") (equal s "arm64-apple-none") (equal s "aarch64-apple-none-macho"))
+         (list "aarch64-apple-none" "aarch64" "none" "macho64" "_" 1 (xa-tgt-cap-deny-freestanding)
+               (list "aarch64-apple-none" "freestanding" "apple" "aarch64" "portable")))
         (t nil)))))
 ;; Return the canonical triple name string of a target descriptor.
 (def xa-tgt-name (td) (nth 0 td))

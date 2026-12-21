@@ -11,7 +11,7 @@ It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly 
 
 ## 1. Supported Targets & Default Static Invariant
 
-Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets for full GC-managed Alien programs and 2 freestanding bare-metal targets (`x86-64-none` and `aarch64-none`) for no-GC [Typed Alien-S](ALIEN-S.md) kernel, HAL, and runtime leaves.
+Alien supports **13 canonical targets**: 10 hosted native/WebAssembly targets for full GC-managed Alien programs (which also support native zero-GC `--alien-s --out-obj` emission on Linux, Android, and Apple Silicon) and 3 freestanding bare-metal targets (`x86-64-none`, `aarch64-none`, and `aarch64-apple-none`) for no-GC [Typed Alien-S](ALIEN-S.md) kernel, HAL, mobile, and runtime leaves.
 
 - **`x86-64-linux` *(default)*:**
   - **Accepted Aliases:** `x86_64-linux`, `x86-64`
@@ -73,10 +73,16 @@ Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets fo
   - **Object Format:** `ELF64` (`ET_REL` / `ET_EXEC`) or flat binary (`--out-bin`)
   - **Symbol Prefix:** *(none; optional `--sym-prefix`)*
   - **Default Mode & Target Restrictions:** Typed Alien-S only; zero hosted runtime, zero libc, zero GC, zero TLS (`x28`); emits `--out-obj`, `--out-elf`, `--out-bin`, `--emit-header`, `--emit-symmap`, `--emit-mir`; supports `--verify-ir` (`--strict-unpriv`), opt-in `--allow-priv-isa`, opt-in `--allow-fp-simd`
+- **`aarch64-apple-none` *(freestanding Apple ARM64 Mach-O64)*:**
+  - **Accepted Aliases:** `arm64-apple-none`, `aarch64-apple-none-macho`
+  - **Object Format:** `Mach-O 64` (`MH_OBJECT` with `LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`) or flat binary (`--out-bin`)
+  - **Symbol Prefix:** `_` *(automatic Mach-O C prefix, plus optional `--sym-prefix`)*
+  - **Default Mode & Target Restrictions:** Typed Alien-S only; zero hosted runtime, zero libc, zero GC, zero `x18` (Apple platform register reserved), zero `x28` TC; emits `--out-obj`, `--out-bin`, `--emit-header`, `--emit-symmap`, `--emit-mir`, `--minos`, `--sdk-version`; supports `--verify-ir` (`--strict-unpriv`), opt-in `--allow-priv-isa`, opt-in `--allow-fp-simd`
 
-**Freestanding bare-metal targets (`x86-64-none` and `aarch64-none`):**
-- Compile [Typed Alien-S](ALIEN-S.md) leaf modules directly (`--file` or `--quoted-def <d1,d2,...>`) with zero hosted runtime, zero libc, zero GC, zero TLS (`gs:` / `x28`), and zero external assembler or linker.
-- Combine outputs freely in one invocation: relocatable ELF64 `.o` (`--out-obj`, optional `--section`), standalone W^X callable leaf container (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry`), position-independent flat machine code (`--out-bin`), freestanding C99/C++20 header (`--emit-header`, `#include <stdint.h>` only), deterministic JSON/S-exp symbol/relocation/SHA-256 manifest (`--emit-symmap`), and post-RA MIR dump (`--emit-mir`).
+**Freestanding & native Typed Alien-S targets (`x86-64-none`, `aarch64-none`, `aarch64-apple-none`, and `--alien-s --out-obj`):**
+- Compile [Typed Alien-S](ALIEN-S.md) leaf modules (`(slice u8 [mut])` and `(ptr u8|u16|u32|u64|i64 [mut])`) directly (`--file` or `--quoted-def <d1,d2,...>`) with zero hosted runtime, zero libc, zero GC, zero TLS (`gs:` / `x28`), zero Apple `x18`, and zero external assembler or linker.
+- Combine `--alien-s --out-obj` with hosted Apple (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim` with `--minos`/`--sdk-version`), Android (`aarch64-linux-android` with `--android-api`), or Linux (`aarch64-linux`, `x86-64-linux`) targets to emit linkable zero-UND Mach-O64 or ELF64 `.o` objects plus C99/C++20 headers (`--emit-header`).
+- Combine supported outputs in one invocation: relocatable ELF64 or Mach-O64 `.o` (`--out-obj`; optional `--section` on ELF64 only), standalone W^X callable ELF64 leaf container (`--out-elf` with `--base-addr`, `--phys-addr`, `--entry` on ELF64 `*-none` targets only), position-independent flat machine code (`--out-bin` on `*-none` targets only), freestanding C99/C++20 header (`--emit-header`, `#include <stdint.h>` only), deterministic JSON/S-exp symbol/relocation/SHA-256 manifest (`--emit-symmap`), and post-RA MIR dump (`--emit-mir`). Mach-O targets (`aarch64-apple-none` and hosted `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`) emit Mach-O64 `.o` via `--out-obj` (rejecting `--out-elf`, and rejecting `--out-bin` on hosted `--alien-s` targets).
 - Enforce fail-closed safety by default: GPR-only integer baseline (`--allow-fp-simd` opts into non-ISR hardware `popcnt`), unprivileged AIR/MIR (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics), configurable `--leaf-align` and `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR verification via `--verify-ir` (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa]`; see [CLI & Tooling](cli-and-tooling.md#freestanding-typed-alien-s----lean---alien-s-flags)).
 
 **What stays untouched by default:**
@@ -124,8 +130,8 @@ Alien supports **12 canonical targets**: 10 hosted native/WebAssembly targets fo
   - LSE auto-enables on macOS, iOS Simulator, and iOS `>= 26` (A12+ floor matching Apple Clang); iOS `< 26` (including default `16.0` and `17.x`/`18.x`) uses LL/SC for A9/A10 iPadOS compatibility.
   - Static ARMv8.0 CRC32 auto-enables on macOS, iOS Simulator, and iOS `>= 17` (A10+ floor); iOS `< 17` uses software CRC32C (`rt_has_sse42=2`) for A9/A9X safety.
 - `--a64-dotprod` / `--no-a64-dotprod`: Emit ARMv8.2-A `+dotprod` `sdot` or baseline ARMv8.0-A NEON for signed-byte `v.sdot` on any AArch64 target (OFF by default on every AArch64 target; explicit opt-in via `--a64-dotprod`).
-- `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `16.0.0` iOS and iOS Simulator).
-- `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default `0` / `n/a`, matching `clang`).
+- `--minos <major>[.<minor>[.<patch>]]`: Override `LC_BUILD_VERSION.minos` on Apple targets (`major` `1..999`, `minor`/`patch` `0..255`; defaults: `14.0.0` macOS, `16.0.0` iOS and iOS Simulator).
+- `--sdk-version <major>[.<minor>[.<patch>]]`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (`major` `1..999`, `minor`/`patch` `0..255`; default `0` / `n/a`, matching `clang`).
 - `--wasm-no-eh`, `--wasm-no-simd`, `--wasm-no-tail-call`, `--wasm-compact`, `--wasm-strip`, `--wasm-min-pages <N>`, `--wasm-max-pages <N>`, `--wasm-stack-size <KiB>`, `--wasm-import-memory`, `--wasm-minimal-abi`, `--wasm-embedded`: Opt-in `wasm32` flags (see [WebAssembly Freestanding & Embedded Output Flags](#webassembly-freestanding--embedded-output-flags)).
 
 ### Optional Host Link Convenience Flags (`alien` CLI)
