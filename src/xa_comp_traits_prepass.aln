@@ -1300,6 +1300,7 @@
     (106 "jit") (110 "net") (116 "try")
     (84 "trace") (73 "trace+io") (69 "trace+io+exec") (65 "trace+actors") (else nil)))
 
+;; Return the capability bit required by builtin operator symbol/name `op`, or `nil` if pure.
 (def xa-op-required-cap (hname0)
   (let* ((nm (xa-bi-name hname0)) (n (len nm)))
     (if (fx< n 4)
@@ -1323,7 +1324,7 @@
                nil))
         (112 (xa-cap-decode (xa-kv-code nm " print:i print-err:i pmap:a proc-spawn:e proc-write:e proc-read-line:e proc-wait:e ")))
         (114 (xa-cap-decode (xa-kv-code nm " read-line:i read-file:r recv:a recv-timeout:a ")))
-        (115 (xa-cap-decode (xa-kv-code nm " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n ")))
+        (115 (xa-cap-decode (xa-kv-code nm " sys-argv:i sys-time-ns:i sys-wall-seconds:i sys-fd-read-bytes:R sys-fd-write-bytes:W sys-fd-read-ptr:F sys-fd-read-exact-ptr:F sys-fd-write-ptr:F sys-stat:r sys-readdir:r sys-lstat:r sys-eaccess-x:r sys-eaccess-x-status:r sys-readlink:r sys-getcwd:r sys-random-bytes:r secret-slot-random:r secret-slot-from-ffi:f sys-mkdir:w sys-rename:w sys-unlink:w sys-exec:e spawn:a self:a send:a shm-ring-attach:n shm-ring-call:n shm-ring-close:n ")))
         (116 (if (and (fx>= n 10) (fx= (at nm 1) 114) (fx= (at nm 5) 45))
                (xa-cap-decode (xa-kv-code nm " trace-event:T trace-attr:T trace-link:T "))
                nil))

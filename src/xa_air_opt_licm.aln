@@ -319,10 +319,7 @@
     (xa-air-opt-licm-resolve (nth 1 (get merged vn)) merged (fx+ k 1))))
 ;; True when a block parameter list declares `vn`.
 (def xa-air-opt-licm-param-has-p (params vn)
-  (cond
-    ((null params) nil)
-    ((equal (nth 0 (car params)) vn) t)
-    (t (xa-air-opt-licm-param-has-p (cdr params) vn))))
+  (and (pairp params) (or (equal (car (car params)) vn) (xa-air-opt-licm-param-has-p (cdr params) vn))))
 ;; Validated definition site `(blk inst-or-nil)` of `vn`: the value-table coordinates, accepted only when the
 ;; parameter list or instruction found there in the original blocks really defines `vn`; nil otherwise.
 (def xa-air-opt-licm-site (vn valtbl blocks)
@@ -349,12 +346,15 @@
             (if (fx>= i (vec-len iv)) nil
               (let ((ins (vec-ref iv i)))
                 (if (xa-air-opt-licm-param-has-p (vec-ref ins 1) vn) ins nil)))))))))
-;; Defining block of `vn`: the preheader it was hoisted into, else its validated site, else nil (loop variant).
+;; Defining block of `vn`: hoisted preheader, else validated valtbl block id (zero cons alloc), else nil.
 (def- xa-air-opt-licm-dblk (vn (cx vec))
-  (if (has (vec-ref cx 1) vn)
-    (get (vec-ref cx 1) vn)
-    (let ((site (xa-air-opt-licm-site vn (vec-ref cx 3) (vec-ref cx 4))))
-      (if (null site) nil (nth 0 site)))))
+  (if (has (vec-ref cx 1) vn) (get (vec-ref cx 1) vn)
+    (let* ((vt (vec-ref cx 3)) (e (if (null vt) nil (get vt vn))) (e3 (if (pairp e) (cdr (cddr e)) nil))
+           (bi (if (pairp e3) (car e3) nil)) (i (if (and (pairp e3) (pairp (cdr e3))) (cadr e3) nil)) (blks (vec-ref cx 4)))
+      (and (numberp bi) (numberp i) (fx>= bi 0) (fx< bi (vec-len blks))
+           (let ((blk (vec-ref blks bi)))
+             (if (fx< i 0) (and (xa-air-opt-licm-param-has-p (vec-ref blk 3) vn) bi)
+               (let ((iv (vec-ref blk 4))) (and (fx< i (vec-len iv)) (xa-air-opt-licm-param-has-p (vec-ref (vec-ref iv i) 1) vn) bi))))))))
 ;; True when `vn` is defined outside the loop body.
 (def- xa-air-opt-licm-outside-p (vn cx)
   (let ((db (xa-air-opt-licm-dblk vn cx))) (and (numberp db) (not (has (vec-ref cx 0) db)))))

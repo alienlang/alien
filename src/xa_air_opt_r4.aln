@@ -2332,12 +2332,12 @@
   (if (null fns) m
     (let ((blks (xa-air-fn-blocks (car fns))))
       (xa-air-r4dp-collect-bad (cdr fns) (xa-air-r4dp-bad-blks blks 0 (vec-len blks) m)))))
-
+;; Eliminate dead return values on PTW twin functions across module `fns`.
 (def- xa-air-opt-r4-ptw-dead-ret-fns (fns)
-  (let* ((ptw-m (xa-air-r3-ptw-twins-map fns))
-         (bad-m (xa-air-r4dp-collect-bad fns (map)))
-         (dp-m (xa-air-r4dp-collect fns fns ptw-m bad-m (map))))
-    (if (fx= (map-len dp-m) 0) fns (xa-air-r4dp-map-fns fns dp-m nil))))
+  (let ((ptw-m (xa-air-r3-ptw-twins-map fns)))
+    (if (fx= (map-len ptw-m) 0) fns
+      (let ((dp-m (xa-air-r4dp-collect fns fns ptw-m (xa-air-r4dp-collect-bad fns (map)) (map))))
+        (if (fx= (map-len dp-m) 0) fns (xa-air-r4dp-map-fns fns dp-m nil))))))
 
 ;; ============================================================================
 ;; Public R4 post-pass driver
@@ -2654,12 +2654,12 @@
            (cr (xa-air-r4uf-rw-caller-blks blks2 0 (vec-len blks2) uf-m nm (xa-air-fn-valtbl f1) (map) nil nil))
            (f2 (if (cdr cr) (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn f1 (car cr))) f1)))
       (xa-air-r4uf-map-fns (cdr fns) uf-m (cons f2 acc)))))
-
+;; Unbox proven fixnum parameters on PTW twin functions across module `fns`.
 (def xa-air-opt-r4-unbox-fix-param-fns (fns)
-  (let* ((ptw-m (xa-air-r3-ptw-twins-map fns))
-         (bad-m (xa-air-r4dp-collect-bad fns (map)))
-         (uf-m (xa-air-r4uf-collect fns fns ptw-m bad-m (map))))
-    (if (fx= (map-len uf-m) 0) fns (xa-air-r4uf-map-fns fns uf-m nil))))
+  (let ((ptw-m (xa-air-r3-ptw-twins-map fns)))
+    (if (fx= (map-len ptw-m) 0) fns
+      (let ((uf-m (xa-air-r4uf-collect fns fns ptw-m (xa-air-r4dp-collect-bad fns (map)) (map))))
+        (if (fx= (map-len uf-m) 0) fns (xa-air-r4uf-map-fns fns uf-m nil))))))
 
 ;; Run R4 module passes followed by R5/R9/R10 post-mod with `mod-data` escape tracking.
 (def xa-air-opt-r4-post-mod-data (fns mod-data)

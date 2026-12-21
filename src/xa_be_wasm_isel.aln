@@ -1253,7 +1253,7 @@
     (t nil)))
 ;; Format a user-facing diagnostic for an unsupported syscall on wasm32.
 (def- xa-be-wasm-unsup-sys-msg (nm wasi)
-  (if (xa-set-has nm " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat getcwd ftruncate fallocate lseek ")
+  (if (xa-set-has nm " openat open statx newfstatat fstat stat lstat unlinkat unlink mkdirat mkdir renameat rename getdents64 readlinkat faccessat faccessat2 getcwd ftruncate fallocate lseek ")
     (cat "unsupported on " (if wasi "wasm32-wasi" "wasm32") ": filesystem access ("
          (cond ((equal nm "openat") "open") ((equal nm "statx") "stat") (t nm)) ")")
     (cat "unsupported on wasm32: syscall " nm)))

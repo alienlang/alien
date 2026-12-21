@@ -975,6 +975,13 @@
         unlinkat dirfd path flags)))))")
     (routine "rt_pal_sys_renameat" (($x7 d1 src d2 dst)) i64 (tailcall "rt_pal_rename" src dst))
     (routine "rt_pal_sys_readlinkat" (($x7 dirfd path buf buflen)) i64 (tailcall "rt_pal_readlink" path buf buflen))
+    (parse-s "rt_pal_sys_faccessat2" (($x7 dirfd path mode flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_faccessat2\" (($x7 dirfd path mode flags)) i64 (impl (apple ($x8 (dfd (if (== dirfd
+        -100) -2 dirfd) dfl ($x12 (and flags 512) 16 0) rc (sext i64 (trunc i32 (call-ext-raw \"faccessat\"
+        0 dfd path mode dfl)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0))) (portable (ret (sys
+        faccessat2 dirfd path mode flags)))))")
+    (routine "rt_pal_sys_faccessat" (($x7 dirfd path mode flags)) i64
+      (tailcall "rt_pal_sys_faccessat2" dirfd path mode flags))
     (parse-s "rt_pal_sys_fchmod" (($x7 fd mode)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_fchmod\" (($x7 fd mode)) i64 (impl (apple ($x9 (rc (sext i64 (trunc i32
         (call-ext-raw \"fchmod\" 0 fd mode)))) (if (< rc 0) (tailcall \"rt_pal_neg_errno\")) (ret 0)))

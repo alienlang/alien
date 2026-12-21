@@ -356,7 +356,7 @@
          (equal nm "sys-time-ns") (equal nm "sys-wall-seconds") (equal nm "write-stdout"))
      "io")
     ((or (equal nm "read-file") (equal nm "mmap-file") (equal nm "sys-stat") (equal nm "sys-readdir")
-         (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd") (equal nm "sys-random-bytes")
+         (equal nm "sys-lstat") (equal nm "sys-eaccess-x") (equal nm "sys-eaccess-x-status") (equal nm "sys-readlink") (equal nm "sys-getcwd") (equal nm "sys-random-bytes")
          (equal nm "secret-slot-random"))
      "fs-ro")
     ((or (equal nm "write-file") (equal nm "append-file") (equal nm "bytes-write-file") (equal nm "sys-mkdir")

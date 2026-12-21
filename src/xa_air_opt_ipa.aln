@@ -782,8 +782,8 @@
 (def- xa-air-opt-h-inline-insts-site-p (insts (i i64) (n i64) cand-map self)
   (if (fx>= i n)
     nil
-    (let* ((ins (vec-ref insts i))
-           (cn (if (equal (str (xa-air-inst-op ins)) "call")
+    (let* ((ins (vec-ref insts i)) (o (xa-air-inst-op ins))
+           (cn (if (if (stringp o) (and (fx= (len o) 4) (equal o "call")) (equal (str o) "call"))
                  (xa-air-v-callee-name (xa-air-inst-args ins))
                  nil)))
       (if (and (stringp cn) (has cand-map cn) (not (equal cn self)))
@@ -1242,18 +1242,16 @@
     (if (and (fx= (map-len dd) 0) (fx= (map-len (cdr pu)) 0))
       fn
       (xa-air-opt-rebuild-fn fn (xa-air-sroa-bx-rw-blocks blocks 0 nb ctx (list (map) subst (map) (map) (map) nil) dd nil)))))
-;; True when an instruction of `insts` from `i` is an `h.f64.box`.
-(def- xa-air-sroa-bx-has-box-insts (insts i n)
-  (cond
-    ((fx>= i n) nil)
-    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.f64.box") t)
-    (t (xa-air-sroa-bx-has-box-insts insts (fx+ i 1) n))))
-;; True when a block of `blocks` from `b` holds an `h.f64.box` (the allocation-free gate in front of the scan).
-(def- xa-air-sroa-bx-has-box-p (blocks b nb)
-  (cond
-    ((fx>= b nb) nil)
-    ((let ((insts (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sroa-bx-has-box-insts insts 0 (vec-len insts))) t)
-    (t (xa-air-sroa-bx-has-box-p blocks (fx+ b 1) nb))))
+;; Prescan `insts[i..n)` returning bitmask: bit 1 = `h.f64.box`, bit 2 = `l.alloc` (zero-alloc gate).
+(def- xa-air-sroa-bx-pre-insts (insts (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx= m 3)) m
+    (let* ((o (xa-air-inst-op (vec-ref insts i))) (op (if (stringp o) o (str o))) (ol (len op))
+           (nm (cond ((and (fx= ol 9) (equal op "h.f64.box")) (fxor m 1)) ((and (fx= ol 7) (equal op "l.alloc")) (fxor m 2)) (t m))))
+      (xa-air-sroa-bx-pre-insts insts (fx+ i 1) n nm))))
+;; Prescan `blocks[b..nb)` returning bitmask: bit 1 = `h.f64.box`, bit 2 = `l.alloc` (exits early at 3).
+(def- xa-air-sroa-bx-pre-blks (blocks (b i64) (nb i64) (m i64)) -> i64
+  (if (or (fx>= b nb) (fx= m 3)) m
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-sroa-bx-pre-blks blocks (fx+ b 1) nb (xa-air-sroa-bx-pre-insts iv 0 (vec-len iv) m)))))
 ;; Raw `f64` operand an instruction triple from `i` boxes with H-to-L's own inline sequence (`l.alloc (i 16) (i 4312)`,
 ;; the payload stored at offset 8, `l.tag` 5, as a raw-struct field read emits it) when the pointer has no other use,
 ;; or nil.
@@ -1311,11 +1309,12 @@
 ;; raw `f64` boxes into `h.f64.box` (`xa-air-sroa-bx-canon`). Returns `fn0` itself when it has no box, has a catch or
 ;; arena region or a handler block, or nothing changes.
 (def xa-air-sroa-bx-fn (fn0 dk)
-  (let* ((fn (xa-air-sroa-bx-canon fn0)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
-    (if (not (xa-air-sroa-bx-has-box-p blocks 0 nb))
-      fn0
-      (let ((sc (xa-air-sroa-bx-scan blocks 0 nb dk (list (map) (map) (map) (map) nil (map)) (map))))
-        (if (or (fx= (map-len (nth 0 sc)) 0) (nth 4 sc)) fn0 (xa-air-sroa-bx-apply fn blocks nb sc))))))
+  (let* ((b0 (xa-air-fn-blocks fn0)) (pm (xa-air-sroa-bx-pre-blks b0 0 (vec-len b0) 0)))
+    (if (fx= pm 0) fn0
+      (let* ((fn (if (fx= (fxand pm 2) 0) fn0 (xa-air-sroa-bx-canon fn0))) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
+        (if (and (fx= (fxand pm 1) 0) (eq fn fn0)) fn0
+          (let ((sc (xa-air-sroa-bx-scan blocks 0 nb dk (list (map) (map) (map) (map) nil (map)) (map))))
+            (if (or (fx= (map-len (nth 0 sc)) 0) (nth 4 sc)) fn0 (xa-air-sroa-bx-apply fn blocks nb sc))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Self-test
@@ -1404,12 +1403,12 @@
   (if (null buckets)
     (xa-air-list-to-vec (reverse acc))
     (xa-air-opt-par-mk-tasks (cdr buckets) sh (cons (cons (car buckets) sh) acc))))
-;; Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs.
+;; Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs (sparse edits).
 (def- xa-air-opt-par-h-loop (items dk literals acc chg)
   (if (null items)
     (cons chg (reverse acc))
-    (let* ((it (car items)) (fn (cdr it)) (nfn (xa-air-opt-h-fn-dk-lit fn dk literals)))
-      (xa-air-opt-par-h-loop (cdr items) dk literals (cons (cons (car it) nfn) acc) (or chg (not (eq nfn fn)))))))
+    (let* ((it (car items)) (fn (cdr it)) (nfn (xa-air-opt-h-fn-dk-lit fn dk literals)) (c (not (eq nfn fn))))
+      (xa-air-opt-par-h-loop (cdr items) dk literals (if c (cons (cons (car it) nfn) acc) acc) (or chg c)))))
 ;; `pmap-vec` worker for per-function AIR-H optimization.
 (def- xa-air-opt-par-h-worker (task)
   (let ((sh (cdr task))) (xa-air-opt-par-h-loop (car task) (car sh) (cdr sh) nil nil)))
@@ -1423,15 +1422,15 @@
         (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
                (tasks (xa-air-opt-par-mk-tasks buckets (cons dk literals) nil))
                (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-par-h-worker tasks))))
-          (if (car m) (xa-air-opt-par-strip-idx (cdr m) nil) fns))))))
+          (if (car m) (xa-air-opt-par-patch-fns fns 0 (cdr m) nil) fns))))))
 ;; Deterministic LPT parallel AIR-H per-function pass (sequential below 24 functions or 200 inst weight).
 (def xa-air-opt-par-h-fns (fns literals dk) (xa-air-opt-par-h-fns-opts fns literals dk 24 200))
-;; Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs.
+;; Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs (sparse edits).
 (def- xa-air-opt-par-l-loop (items acc chg)
   (if (null items)
     (cons chg (reverse acc))
-    (let* ((it (car items)) (fn (cdr it)) (nfn (xa-air-opt-l-fn fn)))
-      (xa-air-opt-par-l-loop (cdr items) (cons (cons (car it) nfn) acc) (or chg (not (eq nfn fn)))))))
+    (let* ((it (car items)) (fn (cdr it)) (nfn (xa-air-opt-l-fn fn)) (c (not (eq nfn fn))))
+      (xa-air-opt-par-l-loop (cdr items) (if c (cons (cons (car it) nfn) acc) acc) (or chg c)))))
 ;; `pmap-vec` worker for per-function AIR-L optimization (zero shared IPC payload).
 (def- xa-air-opt-par-l-worker (bucket) (xa-air-opt-par-l-loop bucket nil nil))
 ;; Deterministic LPT parallel AIR-L function optimization with configurable threshold (`min-n`, `min-w`).
@@ -1443,7 +1442,7 @@
         (xa-air-opt-l-fns-loop fns nil)
         (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
                (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-par-l-worker (xa-air-list-to-vec buckets)))))
-          (if (car m) (xa-air-opt-par-strip-idx (cdr m) nil) fns))))))
+          (if (car m) (xa-air-opt-par-patch-fns fns 0 (cdr m) nil) fns))))))
 ;; Zero-alloc check whether `blocks[b..nb-1]` has any `tailcall`/`tailcall.u` into `cand-map` (excluding `self`).
 (def- xa-air-opt-par-has-tc-site-p (blocks (b i64) (nb i64) cand-map self)
   (if (fx>= b nb)
