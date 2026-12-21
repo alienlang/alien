@@ -107,19 +107,19 @@ The shared LLVM C++ wasm32 bundle (`cpp_matched.cc` containing all 6 comparator 
 
 Interleaved `[LINUX]` freestanding C11 (`nm -u == 0`, `-O2 -mfma -mavx2`) vs upstream `webrtc-audio-processing 1.3` (`-O3 -mfma -mavx2`), plus Node V8 `wasm32` SIMD128 and direct arm64 Mach-O object sizes:
 
-- **W4 (`1s stereo conv`, `48 kHz / 128 fr`)**: `37.54 us` C11 (`71.0x` RT), `34.47 us` Wasm V8 (`77.4x` RT); dynamic `KTable` variant runs at `37.22 / 34.33 us` in `14,418 B` `.wasm` (`56x` smaller than static `806,157 B`) and `26,544 B` Mach-O (`31x` smaller).
-- **W5 (`stereo Freeverb`, `48 kHz / 128 fr`)**: `3.18 us` C11 (`838.6x` RT), `3.24 us` Wasm V8 (`823.0x` RT), `6,004 B` `.wasm`, `12,016 B` Mach-O.
-- **W10a (`music chain`, `48 kHz / 128 fr`)**: `38.42 us` C11 (`69.4x` RT), `57.31 us` Wasm V8 (`46.5x` RT), `16,561 B` `.wasm`, `22,088 B` Mach-O.
+- **W4 (`1s stereo conv`, `48 kHz / 128 fr`)**: `37.51 us` C11 (`71.1x` RT), `31.58 us` Wasm V8 (`84.4x` RT); dynamic `KTable` variant runs at `37.29 / 31.11 us` in `13,479 B` `.wasm` (`60x` smaller than static `805,218 B`) and `22,256 B` Mach-O (`37x` smaller).
+- **W5 (`stereo Freeverb`, `48 kHz / 128 fr`)**: `2.73 us` C11 (`976.8x` RT), `3.08 us` Wasm V8 (`865.8x` RT), `5,462 B` `.wasm`, `11,040 B` Mach-O.
+- **W10a (`music chain`, `48 kHz / 128 fr`)**: `37.19 us` C11 (`71.7x` RT), `49.08 us` Wasm V8 (`54.3x` RT), `12,957 B` `.wasm`, `20,296 B` Mach-O.
 - **W7 (`WebRTC VAD`, 100.00% 6,400-frame parity)**:
-  - 16 kHz (`160 fr`): `0.98 us` Alien C11 vs `0.99 us` WebRTC (`1.01x`), `1.49 us` Wasm V8 (`14,951 B`).
-  - 48 kHz (`480 fr`): `3.43 us` Alien C11 vs `4.37 us` WebRTC (`1.27x`), `7.05 us` Wasm V8 (`17,463 B`).
-- **W8 (`WebRTC NS`, `88.1-119.0 dB` SNR parity)**:
-  - 16 kHz (`160 fr`): `4.39 us` Alien C11 vs `5.62 us` WebRTC (`1.28x`), `4.63 us` Wasm V8 (`42,698 B`).
-  - 48 kHz (`480 fr`): `8.74 us` Alien C11 vs `12.91 us` WebRTC (`1.48x`), `17.92 us` Wasm V8 (`57,236 B`).
-- **W9 (`Dual-Filter PFDAF AEC 16 kHz`, `128 fr`)**: `8.42 us` C11 (`950.2x` RT), `14.14 us` Wasm V8 (`565.9x` RT, `39,666 B`), `50.84 dB` far-end ERLE, `37.38 dB` double-talk SI-SDR, `36.40 dB` 1x / `50.71 dB` partial `rho=0.8` / `16.91 dB` noisy `rho=0.8` / `43.65 dB` `+10 dB` shifted echo-path recovery.
-- **W10b (`VAD + NS + AGC2`, `105.1-106.9 dB` AGC2 SNR parity)**:
-  - 16 kHz (`160 fr`): `7.17 us` Alien C11 vs `9.42 us` WebRTC (`1.31x`), `6.98 us` Wasm V8 (`67,513 B`).
-  - 48 kHz (`480 fr`): `15.95 us` Alien C11 vs `25.00 us` WebRTC (`1.57x`), `24.39 us` Wasm V8 (`85,102 B`), 128-frame LCM `4.27 us` mean / `18.27 us` p99 / `25.92 us` max.
+  - 16 kHz (`160 fr`): `0.99 us` Alien C11 vs `1.04 us` WebRTC (`1.05x`), `1.50 us` Wasm V8 (`14,158 B`).
+  - 48 kHz (`480 fr`): `3.42 us` Alien C11 vs `4.46 us` WebRTC (`1.30x`), `5.64 us` Wasm V8 (`16,150 B`).
+- **W8 (`WebRTC NS`, `92.4-134.7 dB` SNR parity)**:
+  - 16 kHz (`160 fr`): `3.02 us` Alien C11 vs `5.40 us` WebRTC (`1.79x`), `4.18 us` Wasm V8 (`19,804 B`).
+  - 48 kHz (`480 fr`): `5.11 us` Alien C11 vs `8.77 us` WebRTC (`1.72x`), `6.98 us` Wasm V8 (`24,524 B`).
+- **W9 (`Dual-Filter PFDAF AEC 16 kHz`, `128 fr`)**: `7.20 us` C11 (`1,111.1x` RT), `9.39 us` Wasm V8 (`852.0x` RT, `34,926 B`), `50.84 dB` far-end ERLE, `37.38 dB` double-talk SI-SDR, `36.40 dB` 1x / `50.71 dB` partial `rho=0.8` / `16.91 dB` noisy `rho=0.8` / `43.65 dB` `+10 dB` shifted echo-path recovery.
+- **W10b (`VAD + NS + AGC2`, `102.8-104.9 dB` AGC2 SNR parity)**:
+  - 16 kHz (`160 fr`): `5.21 us` Alien C11 vs `8.67 us` WebRTC (`1.66x`), `7.38 us` Wasm V8 (`39,209 B`).
+  - 48 kHz (`480 fr`): `10.84 us` Alien C11 vs `18.47 us` WebRTC (`1.70x`), `15.22 us` Wasm V8 (`45,946 B`), 128-frame LCM `2.92 us` mean / `12.02 us` p99 / `21.23 us` max.
 
 ## Apple Silicon `[MAC]` Snapshot & Native Platform Certification (`results_mac_a64.json`)
 
