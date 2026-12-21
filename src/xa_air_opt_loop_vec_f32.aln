@@ -895,6 +895,50 @@
          (let ((as (xa-air-opt-loop-def-args r fx)))
            (and (fx= (xa-list-len as) 2) (equal (xa-air-opt-loop-imm (nth 1 as)) 0))))))
 
+;; Return `bits` when `(not need-f32)` or `bits` is bit-exact in binary32, else nil.
+(def- xa-lvf-const-f64-fin (bits need-f32)
+  (if (and need-f32 (not (xa-lvf-f32-exact-bits-p bits))) nil bits))
+
+;; Extract binary64 bit pattern of compile-time constant `op` (unwrapping `<= d` `l.cvt`
+;; hops; boxed `h.const` f64 sits at byte offset +3), or nil if dynamic.
+(def xa-lvf-const-f64-bits (op (fx vec) (d i64) need-f32)
+  (cond
+    ((fx<= d 0) nil)
+    ((eq (xa-air-v-op-tag op) 'imm-f)
+     (xa-lvf-const-f64-fin (xa-be-a64-f64-to-bits (f64 (nth 1 op))) need-f32))
+    ((not (xa-air-opt-licm-var-p op)) nil)
+    (t
+     (let ((dop (xa-air-opt-loop-def-op op fx)) (as (xa-air-opt-loop-def-args op fx)))
+       (cond
+         ((and (equal dop "l.bitcast") (fx= (xa-list-len as) 2)
+               (equal (nth 0 as) (xa-air-top "f64"))
+               (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
+          (xa-lvf-const-f64-fin (nth 1 (nth 1 as)) need-f32))
+         ((and (or (equal dop "l.cvt.f32.f64") (equal dop "l.cvt.f64.f32"))
+               (fx= (xa-list-len as) 1))
+          (xa-lvf-const-f64-bits (nth 0 as) fx (fx- d 1) t))
+         ((and (equal dop "l.load") (fx= (xa-list-len as) 3)
+               (equal (nth 0 as) (xa-air-top "f64"))
+               (equal (nth 2 as) (xa-air-iop 3))
+               (xa-air-opt-licm-var-p (nth 1 as))
+               (equal (xa-air-opt-loop-def-op (nth 1 as) fx) "h.const"))
+          (let ((ha (xa-air-opt-loop-def-args (nth 1 as) fx)))
+            (if (and (fx= (xa-list-len ha) 1) (eq (xa-air-v-op-tag (car ha)) 'imm-f))
+              (xa-lvf-const-f64-fin (xa-be-a64-f64-to-bits (f64 (nth 1 (car ha)))) need-f32)
+              nil)))
+         (t nil))))))
+
+;; True when binary64 bit pattern `bits` is non-NaN and bit-exact in binary32.
+(def xa-lvf-f32-exact-bits-p (bits)
+  (if (or (not (numberp bits)) (f64p bits)) nil
+    (let* ((u (if (< bits 0) (+ bits 18446744073709551616) bits))
+           (r (mod u 9223372036854775808))
+           (e (/ r 4503599627370496))
+           (m (mod r 4503599627370496)))
+      (or (and (= e 0) (= m 0))
+          (and (= e 2047) (= m 0))
+          (and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))))))
+
 ;; Parse a boolean mask predicate AST (`'true`, `('bp bid)`, `('not p)`, `('and a b)`, `('or a b)`, `('var v)`) for lane width `eb` (4 or 8).
 ;; Memoizes block-level `'bp` predicates and compound `'mand`/`'mor` nodes via `'dag` keys. Returns `(mask-node . memo)` or nil.
 (def- xa-lvf-vt-mask-pred (pred (eb i64) (cx vec) memo (d i64))

@@ -2740,6 +2740,329 @@
              (fx>= (string-find t-r5 "v.store" 0) 0) (fx< (string-find t-r5 "lv-avx2" 0) 0)
              (fx>= (string-find t-r8 "v.store" 0) 0) (fx>= (string-find t-r8 "lv-avx2" 0) 0))))))
 
+;; Apply `xa-air-opt-w154-fn` to every function in `fs` preserving order.
+(def- xa-air-opt-w154-run-fns (fs acc)
+  (if (null fs) (reverse acc)
+    (xa-air-opt-w154-run-fns (cdr fs) (cons (xa-air-opt-w154-fn (car fs)) acc))))
+
+;; Helper running `xa-air-opt-w154-fn` on parsed AIR-L `src` and verifying the output module.
+;; Returns `(cons ok? printed-air)`.
+(def- xa-air-opt-w154-run-verify ((src str))
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) (cons nil "")
+      (let* ((m0 (cdr pr))
+             (fs (xa-air-opt-w154-run-fns (xa-air-mod-funcs m0) nil))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                   fs (xa-air-mod-attrs m0)))
+             (v1 (xa-air-verify-mod-opts m1 t)))
+        (cons (car v1) (xa-air-print-mod m1))))))
+
+;; Pin W154 cold-sink guards: pinned `h.refine` prefix preservation + pinned-use blocking,
+;; `no-reg-p` arena gate, `frefs` `(len-of)` gate, and `raw-m` dst/arg GC-safepoint gates.
+(def- xa-air-opt-w154-sink-sound-ok-p () -> bool
+  (let* (;; 1) Sink pure `l.add` AFTER leading `h.refine` in cold block (body use after
+         ;;    `h.refine` pins `pin-iv` stopping at first non-pinned op).
+         (r-hr-ok (xa-air-opt-w154-run-verify
+                    (cat "(air-module m (func f ((x val) (i i64) (fl b1)) -> (i64)"
+                         " (attrs (effects read write alloc move hp trap) loop-opt)"
+                         " (block e ((x val) (i i64) (fl b1)) (= (y i64) (l.add i (i 1)))"
+                         "   (br fl cold_u hot_u))"
+                         " (block cold_u () (attrs cold)"
+                         "   (= (r val) (h.refine x (fact (tag 5))))"
+                         "   (= (z i64) (l.xor y (i 3))) (ret z))"
+                         " (block hot_u () (ret i))))")))
+         (t1 (cdr r-hr-ok)) (p-cu (string-find t1 "(block cold_u" 0))
+         (p-hr (if (fx>= p-cu 0) (string-find t1 "h.refine" p-cu) -1))
+         (p-ad (if (fx>= p-cu 0) (string-find t1 "l.add" p-cu) -1))
+         ;; 2) Block sinking `v` when cold block's leading pinned `h.refine` uses `v`.
+         (r-hr-use (xa-air-opt-w154-run-verify
+                     (cat "(air-module m (func f ((i i64) (fl b1)) -> (val)"
+                          " (attrs (effects read write alloc move hp trap) loop-opt)"
+                          " (block e ((i i64) (fl b1)) (= (v val) (l.fix.word i))"
+                          "   (br fl cold_u hot_u))"
+                          " (block cold_u () (attrs cold)"
+                          "   (= (r val) (h.refine v (fact fix))) (ret r))"
+                          " (block hot_u () (= (z val) (h.const (i 0))) (ret z))))")))
+         (t2 (cdr r-hr-use)) (p-c2 (string-find t2 "(block cold_u" 0))
+         ;; 3) Block sinking across `h.arena.enter`/`h.arena.exit` even for pure `l.add`.
+         (r-ar (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl b1)) (h.arena.enter)"
+                      "   (= (y i64) (l.add i (i 1))) (= (z val) (h.const (i 0)))"
+                      "   (= (o val) (h.arena.exit z)) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret y))"
+                      " (block hot_u () (ret i))))")))
+         (t3 (cdr r-ar)) (p-c3 (string-find t3 "(block cold_u" 0))
+         ;; 4) Block sinking `v` referenced by `(facts (len-of v))` in hot block.
+         (r-fr (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((n i64) (fl b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((n i64) (fl b1)) (= (v val) (l.fix.word n))"
+                      "   (= (k i64) (l.add (i 1) (i 2)) (facts (len-of v)))"
+                      "   (br fl cold1 cold2))"
+                      " (block cold1 () (attrs cold) (ret v))"
+                      " (block cold2 () (attrs cold) (ret v))))")))
+         (t4 (cdr r-fr)) (p-c4 (string-find t4 "(block cold1" 0))
+         ;; 5) Block sinking `w = (l.val.bits v)` (`d` in `raw-m`) across GC safepoint.
+         (r-rd (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((v val) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((v val) (fl b1)) (= (w i64) (l.val.bits v))"
+                      "   (= (g i64) (call (sym gc_fn))) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret w))"
+                      " (block hot_u () (ret g)))"
+                      " (func gc_fn () -> (i64)"
+                      "   (attrs (effects read write alloc move hp trap))"
+                      "   (block e () (ret (i 0)))))")))
+         (t5 (cdr r-rd)) (p-c5 (string-find t5 "(block cold_u" 0))
+         ;; 6) Block sinking `fw = (l.fix.word w)` (`w` in `raw-m`, `fw` not) across GC.
+         (r-ra (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((v val) (fl b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((v val) (fl b1)) (= (w i64) (l.val.bits v))"
+                      "   (= (fw val) (l.fix.word w)) (= (g i64) (call (sym gc_fn)))"
+                      "   (= (k i64) (l.add w g)) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret fw))"
+                      " (block hot_u () (= (z val) (h.const (i 0))) (ret z)))"
+                      " (func gc_fn () -> (i64)"
+                      "   (attrs (effects read write alloc move hp trap))"
+                      "   (block e () (ret (i 0)))))")))
+         (t6 (cdr r-ra)) (p-c6 (string-find t6 "(block cold_u" 0)))
+    (and (car r-hr-ok) (fx>= p-hr 0) (fx> p-ad p-hr)
+         (car r-hr-use) (fx>= p-c2 0) (fx< (string-find t2 "l.fix.word" p-c2) 0)
+         (car r-ar) (fx>= p-c3 0) (fx< (string-find t3 "l.add" p-c3) 0)
+         (car r-fr) (fx>= p-c4 0) (fx< (string-find t4 "l.fix.word" p-c4) 0)
+         (car r-rd) (fx>= p-c5 0) (fx< (string-find t5 "l.val.bits" p-c5) 0)
+         (car r-ra) (fx>= p-c6 0) (fx< (string-find t6 "l.fix.word" p-c6) 0))))
+
+;; Pin multi-target pinned-use recursion (both block orders) and last-block `frefs`
+;; coverage (instruction fact and join-parameter fact in block `nb - 1`).
+(def- xa-air-opt-w154-sink-pin-frefs-ok-p () -> bool
+  (let* (;; 1a) 2-target pinned use: `cold1` has `h.refine v`, `cold2` returns `v`.
+         (mp-hdr
+           (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (val)"
+                " (attrs (effects read write alloc move hp trap) loop-opt)"
+                " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                "   (= (v val) (l.fix.word i)) (br fl1 cold1 m1))"
+                " (block m1 () (br fl2 cold2 hot_u))"))
+         (mp-end " (block hot_u () (= (z val) (h.const (i 0))) (ret z))))")
+         (r-mp1 (xa-air-opt-w154-run-verify
+                  (cat mp-hdr
+                       " (block cold1 () (attrs cold)"
+                       "   (= (r val) (h.refine v (fact fix))) (ret r))"
+                       " (block cold2 () (attrs cold) (ret v))" mp-end)))
+         (t1 (cdr r-mp1)) (p1 (string-find t1 "(block cold1" 0))
+         ;; 1b) 2-target pinned use (reversed): `cold1` returns `v`, `cold2` has `h.refine`.
+         (r-mp2 (xa-air-opt-w154-run-verify
+                  (cat mp-hdr
+                       " (block cold1 () (attrs cold) (ret v))"
+                       " (block cold2 () (attrs cold)"
+                       "   (= (r val) (h.refine v (fact fix))) (ret r))" mp-end)))
+         (t2 (cdr r-mp2)) (p2 (string-find t2 "(block cold1" 0))
+         ;; 2a) Last-block (`nb - 1`) instruction fact `(facts (len-of v))`.
+         (r-li (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((n i64) (fl1 b1) (fl2 b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((n i64) (fl1 b1) (fl2 b1))"
+                      "   (= (v val) (l.fix.word n)) (br fl1 m1 hot_last))"
+                      " (block m1 () (br fl2 cold1 cold2))"
+                      " (block cold1 () (attrs cold) (ret v))"
+                      " (block cold2 () (attrs cold) (ret v))"
+                      " (block hot_last ()"
+                      "   (= (k i64) (l.add (i 1) (i 2)) (facts (len-of v)))"
+                      "   (= (z val) (h.const (i 0))) (ret z))))")))
+         (t3 (cdr r-li)) (p3 (string-find t3 "(block cold1" 0))
+         ;; 2b) Last-block (`nb - 1`) join-parameter fact `(p i64 (len-of v))`.
+         (r-lp (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((n i64) (fl1 b1) (fl2 b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((n i64) (fl1 b1) (fl2 b1))"
+                      "   (= (v val) (l.fix.word n)) (br fl1 m1 (hot_last (i 1))))"
+                      " (block m1 () (br fl2 cold1 cold2))"
+                      " (block cold1 () (attrs cold) (ret v))"
+                      " (block cold2 () (attrs cold) (ret v))"
+                      " (block hot_last ((p i64 (len-of v)))"
+                      "   (= (z val) (h.const (i 0))) (ret z))))")))
+         (t4 (cdr r-lp)) (p4 (string-find t4 "(block cold1" 0)))
+    (and (car r-mp1) (fx>= p1 0) (fx< (string-find t1 "l.fix.word" p1) 0)
+         (car r-mp2) (fx>= p2 0) (fx< (string-find t2 "l.fix.word" p2) 0)
+         (car r-li) (fx>= p3 0) (fx< (string-find t3 "l.fix.word" p3) 0)
+         (car r-lp) (fx>= p4 0) (fx< (string-find t4 "l.fix.word" p4) 0))))
+
+;; Pin non-entry `raw-m`, 2-target positive clone vs `opt-size` hold, 1-target `opt-size`
+;; move, and last-block (`nb - 1`) `no-reg-p` arena gate.
+(def- xa-air-opt-w154-sink-raw-optsz-ok-p () -> bool
+  (let* (;; 1) Non-entry block `b1` raw `l.val.bits` before call: must not sink to `cold_u`.
+         (r-r2 (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((v val) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((v val) (fl b1)) (jump b1))"
+                      " (block b1 () (= (w i64) (l.val.bits v))"
+                      "   (= (g i64) (call (sym gc_fn))) (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold) (ret w))"
+                      " (block hot_u () (ret g)))"
+                      " (func gc_fn () -> (i64)"
+                      "   (attrs (effects read write alloc move hp trap))"
+                      "   (block e () (ret (i 0)))))")))
+         (t1 (cdr r-r2)) (p1 (string-find t1 "(block cold_u" 0))
+         ;; 2) 2-target pure `l.add`: clones into both cold blocks without `opt-size`,
+         ;;    stays in entry block under `opt-size`.
+         (c2-body
+           (cat " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                "   (= (y i64) (l.add i (i 1))) (br fl1 cold1 m1))"
+                " (block m1 () (br fl2 cold2 hot_u))"
+                " (block cold1 () (attrs cold)"
+                "   (= (z1 i64) (l.xor y (i 3))) (ret z1))"
+                " (block cold2 () (attrs cold) (ret y))"
+                " (block hot_u () (ret i))))"))
+         (r-cl (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      c2-body)))
+         (t2 (cdr r-cl)) (p2a (string-find t2 "(block cold1" 0))
+         (p2b (string-find t2 "(block cold2" 0))
+         (a2a (if (fx>= p2a 0) (string-find t2 "l.add" p2a) -1))
+         (a2b (if (fx>= p2b 0) (string-find t2 "l.add" p2b) -1))
+         (r-os (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt opt-size)"
+                      c2-body)))
+         (t3 (cdr r-os)) (p3 (string-find t3 "(block cold1" 0))
+         ;; 3) 1-target pure `l.add` under `opt-size`: still moves into `cold_u`.
+         (r-os1 (xa-air-opt-w154-run-verify
+                  (cat "(air-module m (func f ((i i64) (fl b1)) -> (i64)"
+                       " (attrs (effects read write alloc move hp trap) loop-opt opt-size)"
+                       " (block e ((i i64) (fl b1))"
+                       "   (= (y i64) (l.add i (i 1))) (br fl cold_u hot_u))"
+                       " (block cold_u () (attrs cold) (ret y))"
+                       " (block hot_u () (ret i))))")))
+         (t4 (cdr r-os1)) (p4 (string-find t4 "(block cold_u" 0))
+         (a4 (string-find t4 "l.add" 0))
+         ;; 4) Arena ops only in last block (`nb - 1`): must block sinking into `cold_u`.
+         (r-la (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl b1))"
+                      "   (= (y i64) (l.add i (i 1))) (br fl cold_u last_ar))"
+                      " (block cold_u () (attrs cold) (ret y))"
+                      " (block last_ar () (h.arena.enter)"
+                      "   (= (z val) (h.const (i 0)))"
+                      "   (= (o val) (h.arena.exit z)) (ret i))))")))
+         (t5 (cdr r-la)) (p5 (string-find t5 "(block cold_u" 0)))
+    (and (car r-r2) (fx>= p1 0) (fx< (string-find t1 "l.val.bits" p1) 0)
+         (car r-cl) (fx>= p2a 0) (fx> p2b p2a)
+         (fx>= (string-find t2 "l.add" 0) p2a) (fx>= a2a p2a) (fx< a2a p2b) (fx>= a2b p2b)
+         (car r-os) (fx>= p3 0) (fx< (string-find t3 "l.add" p3) 0)
+         (car r-os1) (fx>= p4 0) (fx>= a4 p4)
+         (car r-la) (fx>= p5 0) (fx< (string-find t5 "l.add" p5) 0))))
+
+;; Pin W154 `ult-dom` and `cold-call-arm` `h.case` guards (both bail on `h.case` and fire
+;; normally when `h.case` is absent).
+(def- xa-air-opt-w154-hcase-sound-ok-p () -> bool
+  (let* (;; 1) `ult-dom` with `h.case` entering `t2`: must preserve `(l.ge x 0)` and verify.
+         (ud-tail
+           (cat " (block b1 () (= (c b1) (l.ult x (i 10))) (br c t1 f1))"
+                " (block t1 () (jump t2))"
+                " (block t2 () (= (g b1) (l.ge x (i 0))) (br g pos neg))"
+                " (block pos () (ret (i 1))) (block neg () (ret (i 2)))"
+                " (block f1 () (ret (i 3)))))"))
+         (r-ud-hc (xa-air-opt-w154-run-verify
+                    (cat "(air-module m (func f ((u val) (x i64) (lim i64)) -> (i64)"
+                         " (attrs (effects read write alloc move hp trap) loop-opt)"
+                         " (block e ((u val) (x i64) (lim i64))"
+                         "   (h.case u (foo (t2)) (default (b1))) (jump b1))" ud-tail)))
+         (r-ud-ok (xa-air-opt-w154-run-verify
+                    (cat "(air-module m (func f ((u val) (x i64) (lim i64)) -> (i64)"
+                         " (attrs (effects read write alloc move hp trap) loop-opt)"
+                         " (block e ((u val) (x i64) (lim i64)) (jump b1))" ud-tail)))
+         ;; 2) `cold-call-arm` with `h.case` entering `c_sub`: must not mark `c_sub` cold.
+         (cca-tail
+           (cat " (block hdr ((k i64)) (attrs loop-header)"
+                "   (= (c0 b1) (l.lt k n)) (br c0 b_body done))"
+                " (block b_body () (= (c1 b1) (l.eq k (i 5)))"
+                "   (br c1 fast_arm slow_arm))"
+                " (block fast_arm () (= (k1 i64) (l.add k (i 1))) (jump hdr k1))"
+                " (block slow_arm () (= (g i64) (call (sym helper) k)) (jump c_sub g))"
+                " (block c_sub ((cv i64)) (= (k2 i64) (l.add cv (i 1))) (jump hdr k2))"
+                " (block done () (ret k)))"
+                " (func helper ((x i64)) -> (i64)"
+                "   (attrs (effects read write alloc move hp trap))"
+                "   (block e ((x i64)) (ret x))))"))
+         (r-cca-hc (xa-air-opt-w154-run-verify
+                     (cat "(air-module m (func f ((u val) (i i64) (n i64)) -> (i64)"
+                          " (attrs (effects read write alloc move hp trap div) loop-opt)"
+                          " (block e ((u val) (i i64) (n i64))"
+                          "   (h.case u (foo (c_sub i)) (default (hdr i)))"
+                          "   (jump hdr i))" cca-tail)))
+         (r-cca-ok (xa-air-opt-w154-run-verify
+                     (cat "(air-module m (func f ((u val) (i i64) (n i64)) -> (i64)"
+                          " (attrs (effects read write alloc move hp trap div) loop-opt)"
+                          " (block e ((u val) (i i64) (n i64)) (jump hdr i))" cca-tail))))
+    (and (car r-ud-hc) (fx>= (string-find (cdr r-ud-hc) "l.ge" 0) 0)
+         (car r-ud-ok) (fx< (string-find (cdr r-ud-ok) "l.ge" 0) 0)
+         (car r-cca-hc) (fx< (string-find (cdr r-cca-hc) "(attrs cold)" 0) 0)
+         (car r-cca-ok) (fx>= (string-find (cdr r-cca-ok) "(attrs cold)" 0) 0))))
+
+;; Pin W154 cold-source skip, non-cold target rejection, 2nd-`h.refine` last-block pin
+;; index (`pin-iv` loop + `pin-blks` `nb - 1`), and 2-round sinking past `h.refine`.
+(def- xa-air-opt-w154-sink-extra-ok-p () -> bool
+  (let* (;; 1) Cold-source skip: `d` clones into cold `u1`/`u2`; `e2` in cold `u1` must NOT
+         ;;    sink to `c1` in the same round (would leave dangling `d` in `c1`).
+         (r-cs (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                      "   (= (d i64) (l.add i (i 1))) (br fl1 u1 u2))"
+                      " (block u1 () (attrs cold)"
+                      "   (= (e2 i64) (l.add d (i 2))) (br fl2 c1 h1))"
+                      " (block u2 () (attrs cold) (ret d))"
+                      " (block c1 () (attrs cold) (ret e2))"
+                      " (block h1 () (ret i))))")))
+         (t1 (cdr r-cs)) (p-u1 (string-find t1 "(block u1" 0))
+         (p-c1 (string-find t1 "(block c1" 0))
+         ;; 2) Non-cold target rejection: `d` used in hot `u1`/`u2` must NOT sink.
+         (r-nc (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((i i64) (fl1 b1) (fl2 b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((i i64) (fl1 b1) (fl2 b1))"
+                      "   (= (d i64) (l.add i (i 1))) (br fl1 u1 u2))"
+                      " (block u1 () (= (e2 i64) (l.add d (i 2))) (br fl2 c1 h1))"
+                      " (block u2 () (ret d))"
+                      " (block c1 () (attrs cold) (ret e2))"
+                      " (block h1 () (ret i))))")))
+         (t2 (cdr r-nc)) (p-nc (string-find t2 "(block u1" 0))
+         ;; 3) 2-`h.refine` prefix in LAST block (`nb - 1`), 2nd `h.refine` uses `v`.
+         (r-p2 (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((x val) (i i64) (fl b1)) -> (val)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((x val) (i i64) (fl b1))"
+                      "   (= (v val) (l.fix.word i)) (br fl hot_u cold_last))"
+                      " (block hot_u () (= (z val) (h.const (i 0))) (ret z))"
+                      " (block cold_last () (attrs cold)"
+                      "   (= (r0 val) (h.refine x (fact (tag 5))))"
+                      "   (= (r1 val) (h.refine v (fact fix))) (ret r1))))")))
+         (t3 (cdr r-p2)) (p-cl (string-find t3 "(block cold_last" 0))
+         ;; 4) 2-round chain (`l.shl` -> `l.add`) sinks after `h.refine` in order.
+         (r-2r (xa-air-opt-w154-run-verify
+                 (cat "(air-module m (func f ((x val) (i i64) (fl b1)) -> (i64)"
+                      " (attrs (effects read write alloc move hp trap) loop-opt)"
+                      " (block e ((x val) (i i64) (fl b1))"
+                      "   (= (y1 i64) (l.shl i (i 1))) (= (y2 i64) (l.add y1 (i 3)))"
+                      "   (br fl cold_u hot_u))"
+                      " (block cold_u () (attrs cold)"
+                      "   (= (r val) (h.refine x (fact (tag 5)))) (ret y2))"
+                      " (block hot_u () (ret i))))")))
+         (t4 (cdr r-2r)) (p-c4 (string-find t4 "(block cold_u" 0))
+         (p-hr4 (if (fx>= p-c4 0) (string-find t4 "h.refine" p-c4) -1))
+         (p-sh4 (if (fx>= p-c4 0) (string-find t4 "l.shl" p-c4) -1))
+         (p-ad4 (if (fx>= p-c4 0) (string-find t4 "l.add" p-c4) -1)))
+    (and (car r-cs) (fx>= p-u1 0) (fx> p-c1 p-u1)
+         (fx< (string-find t1 "l.add" p-c1) 0)
+         (car r-nc) (fx>= p-nc 0) (fx< (string-find t2 "l.add" 0) p-nc)
+         (car r-p2) (fx>= p-cl 0) (fx< (string-find t3 "l.fix.word" p-cl) 0)
+         (car r-2r) (fx>= p-hr4 0) (fx> p-sh4 p-hr4) (fx> p-ad4 p-sh4))))
+
 ;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, `vec-alias`, `dom-span-bce` signed-underflow guards, `r2m-off-key` i64 width guards, and Wave-4B R4 `xa-lvf` guards.
 (def xa-air-opt-core-guards-selftest ()
   (xa-air-opt-licm-st-fails
@@ -2750,7 +3073,18 @@
           (xa-air-opt-licm-st-check (xa-air-opt-cg-r2m-i64-off-ok-p) "r2m-off-key-i64-width-distinct-vload")
           (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-h1-ok-p) "lvf-r4-i32-shift-and-i64-fit-guards")
           (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-shl-ok-p) "lvf-r4-aligned8-shl-3-63-guards")
-          (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-e2e-ok-p) "lvf-r4-snan-quiet-and-raw-dist-gates"))
+          (xa-air-opt-licm-st-check (xa-air-opt-lvf-r4-e2e-ok-p)
+            "lvf-r4-snan-quiet-and-raw-dist-gates")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-sound-ok-p)
+            "w154-sink-hrefine-arena-frefs-raw")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-pin-frefs-ok-p)
+            "w154-sink-multi-pinned-and-last-frefs")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-raw-optsz-ok-p)
+            "w154-sink-nonentry-raw-optsz-last-arena")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-sink-extra-ok-p)
+            "w154-sink-cold-src-pin-idx-and-2round")
+          (xa-air-opt-licm-st-check (xa-air-opt-w154-hcase-sound-ok-p)
+            "w154-ult-dom-cca-hcase-guards"))
     nil))
 
 ;; Direct AIR-L text harness for `xa-air-opt-dom-stride-bce-fn`.
