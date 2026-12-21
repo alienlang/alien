@@ -849,7 +849,7 @@
                  (= (load-u64 st (+ doff 72)) err)
                  (= (load-u32 st (+ doff 52)) 0)
                  (u>= rip entry_va)
-                 (u< rip (+ entry_va 16)))
+                 (u< (- rip entry_va) 16))
           (return 1)
           (return 0))))
 

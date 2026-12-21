@@ -538,15 +538,16 @@
         nil)
       res))
 
-  ;; Write one captured 1280x800 RGB buffer as P6 PPM when path is non-empty; returns t on success.
-  (def- save-one-ppm! ((path str) (have bool) (rgb int)) -> bool !ffi
+  ;; Write one captured 1280x800 RGB buffer as P6 PPM when requested; fails closed on missing frame.
+  (def- save-one-ppm! ((req bool) (path str) (have bool) (rgb int)) -> bool !ffi
     (cond
-      ((fx= (len path) 0) t)
+      ((not req) t)
       ((or (not have) (= rgb 0)) nil)
       (t (posix/write-ppm-p6 path "P6\n1280 800\n255\n" rgb 3072000))))
 
   ;; Save all requested scanout, lock, and unlock P6 PPM artifacts after clean guest shutdown.
-  (def mmio-save-ppms! ((m MmioSt) (sppm str) (lppm str) (uppm str)) -> bool !ffi
-    (and (save-one-ppm! sppm (not (fx= (mget m 88) 0)) (MmioSt-scanout-rgb m))
-         (save-one-ppm! lppm (not (fx= (mget m 96) 0)) (MmioSt-lock-rgb m))
-         (save-one-ppm! uppm (not (fx= (mget m 104) 0)) (MmioSt-unlock-rgb m)))))
+  (def mmio-save-ppms! ((m MmioSt) (has-sppm bool) (sppm str) (has-lppm bool) (lppm str)
+                        (has-uppm bool) (uppm str)) -> bool !ffi
+    (and (save-one-ppm! has-sppm sppm (not (fx= (mget m 88) 0)) (MmioSt-scanout-rgb m))
+         (save-one-ppm! has-lppm lppm (not (fx= (mget m 96) 0)) (MmioSt-lock-rgb m))
+         (save-one-ppm! has-uppm uppm (not (fx= (mget m 104) 0)) (MmioSt-unlock-rgb m)))))
