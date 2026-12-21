@@ -3620,6 +3620,7 @@
     (rv-tls-sansio-extraction)
     (rv-noise-extraction)
     (rv-db-extraction)
+    (rv-db-mobile-extraction)
     (rv-media-extraction)
     (rv-touch-extraction)
     (rv-touch-kit-extraction)
@@ -4309,6 +4310,63 @@
              "  (def INL-MAX " "  (defmacro HM60 " "  (def inl-count "
              "  (def inl-head-count " "  (def inl-head-base " "  (def inl-head-ok-p "
              "  (def inl-word-ok-p ")))
+
+;; Extract pure AlienDB Mobile HLC, LWW register, 120-bit RowDigest, 61-bit MixedKey, ADML/ADMP/ADMC bounds,
+;; wasm32 decode budget, and checkpoint net-gain roots directly from seven shipped lib/db_mobile/*.aln modules.
+(def rv-db-mobile-extraction ()
+  (vec "DbMobileExtracted" 'extracted "bench/verify/db_mobile/DbMobileExtracted.lean"
+       (cat "lib/db_mobile/scalar.aln,lib/db_mobile/registers.aln,lib/db_mobile/sync_tree.aln,"
+            "lib/db_mobile/log.aln,lib/db_mobile/proto.aln,lib/db_mobile/admit.aln,"
+            "lib/db_mobile/sync.aln")
+       (cat "dbm-u60-max,dbm-i61-max,dbm-i61-min,dbm-u60-valid-p,"
+            "hlc-ceiling-ms,hlc-max-counter,hlc-default-max-skew-ms,"
+            "hlc-zero,hlc-valid-p,cmp-pair,hlc-cmp,"
+            "regver-bottom,regver-bottom-p,regver-cmp,"
+            "liveness-rank,livereg-bottom,live-reg-join,"
+            "rowdigest-zero,digest-xor,digest-eq,"
+            "mul-mod-2p61,xorshr31,mixedkey-cmp,"
+            "fpt-leaf-max,fpt-merge-max,fpt-max-depth,"
+            "adml-version,adml-header-bytes,adml-frame-overhead,adml-max-frame-bytes,adml-max-log-bytes,"
+            "adml-op-write,adml-op-migrate,adml-op-sync-merge,adml-op-group,adml-op-checkpoint-marker,"
+            "adml-op-valid-p,"
+            "admp-version,admp-header-bytes,admp-min-bytes,admq-max-bytes,admr-max-bytes,"
+            "admp-max-depth,admp-max-list-items,admp-value-charge,admp-slot-charge,"
+            "admp-max-heap-bytes,admp-max-total-bytes,admp-wasm-total-cap,"
+            "admq-wasm-budget,admq-op-valid-p,admr-status-valid-p,"
+            "admit-max-frame-bytes,admit-max-staged-txns,admit-max-staged-bytes,"
+            "admit-normal-max-frame,admit-normal-window-bytes,admit-normal-window-txns,"
+            "admit-log-rotate-bytes,admit-log-hard-bytes,admit-max-op-logs,admit-max-total-logs,"
+            "admit-max-segs,admit-max-table-rows,admit-search-delta-docs,admit-search-delta-bytes,"
+            "admit-manifest-slot-bytes,admit-rotation-overhead,fresh-ckpt-net-gain,"
+            "sync-proto-version,sync-max-tables,sync-max-batch-items,sync-max-slice-keys,"
+            "sync-max-msg-rows,sync-max-row-bytes,sync-max-fp-keys,sync-max-passes")
+       (list "  (def DBM-U60-MAX " "  (def- DBM-I61-MAX " "  (def DBM-I61-MIN " "  (def dbm-u60-valid-p "
+             "  (def HLC-CEILING-MS " "  (def- HLC-MAX-COUNTER " "  (def HLC-DEFAULT-MAX-SKEW-MS "
+             "  (struct Hlc " "  (def hlc-zero " "  (def- hlc-valid-p " "  (def- cmp-pair " "  (def hlc-cmp "
+             "  (struct RegVer " "  (def regver-bottom " "  (def regver-bottom-p " "  (def regver-cmp "
+             "  (data Liveness " "  (def- liveness-rank " "  (struct LiveReg " "  (def livereg-bottom "
+             "  (def live-reg-join "
+             "  (struct RowDigest " "  (def rowdigest-zero " "  (def digest-xor " "  (def digest-eq "
+             "  (struct MixedKey " "  (def- mul-mod-2p61 " "  (def- xorshr31 " "  (def mixedkey-cmp "
+             "  (def FPT-LEAF-MAX " "  (def FPT-MERGE-MAX " "  (def FPT-MAX-DEPTH "
+             "  (def- ADML-VERSION " "  (def ADML-HEADER-BYTES " "  (def ADML-FRAME-OVERHEAD "
+             "  (def ADML-MAX-FRAME-BYTES " "  (def ADML-MAX-LOG-BYTES "
+             "  (def ADML-OP-WRITE " "  (def ADML-OP-MIGRATE " "  (def ADML-OP-SYNC-MERGE "
+             "  (def ADML-OP-GROUP " "  (def ADML-OP-CHECKPOINT-MARKER " "  (def adml-op-valid-p "
+             "  (def ADMP-VERSION " "  (def- ADMP-HEADER-BYTES " "  (def ADMP-MIN-BYTES "
+             "  (def ADMQ-MAX-BYTES " "  (def ADMR-MAX-BYTES " "  (def- ADMP-MAX-DEPTH "
+             "  (def ADMP-MAX-LIST-ITEMS " "  (def ADMP-VALUE-CHARGE " "  (def ADMP-SLOT-CHARGE "
+             "  (def ADMP-MAX-HEAP-BYTES " "  (def ADMP-MAX-TOTAL-BYTES " "  (def ADMP-WASM-TOTAL-CAP "
+             "  (def admq-wasm-budget " "  (def admq-op-valid-p " "  (def admr-status-valid-p "
+             "  (def ADMIT-MAX-FRAME-BYTES " "  (def- ADMIT-MAX-STAGED-TXNS " "  (def- ADMIT-MAX-STAGED-BYTES "
+             "  (def- ADMIT-NORMAL-MAX-FRAME " "  (def- ADMIT-NORMAL-WINDOW-BYTES " "  (def- ADMIT-NORMAL-WINDOW-TXNS "
+             "  (def- ADMIT-LOG-ROTATE-BYTES " "  (def- ADMIT-LOG-HARD-BYTES " "  (def ADMIT-MAX-OP-LOGS "
+             "  (def ADMIT-MAX-TOTAL-LOGS " "  (def ADMIT-MAX-SEGS " "  (def- ADMIT-MAX-TABLE-ROWS "
+             "  (def- ADMIT-SEARCH-DELTA-DOCS " "  (def- ADMIT-SEARCH-DELTA-BYTES "
+             "  (def ADMIT-MANIFEST-SLOT-BYTES " "  (def ADMIT-ROTATION-OVERHEAD " "  (def- fresh-ckpt-net-gain "
+             "  (def SYNC-PROTO-VERSION " "  (def SYNC-MAX-TABLES " "  (def- SYNC-MAX-BATCH-ITEMS "
+             "  (def SYNC-MAX-SLICE-KEYS " "  (def SYNC-MAX-MSG-ROWS " "  (def SYNC-MAX-ROW-BYTES "
+             "  (def SYNC-MAX-FP-KEYS " "  (def- SYNC-MAX-PASSES ")))
 
 ;; alien-lean roots of MediaExtracted: 19 PNG geometry/Adam7/Paeth roots in lib/png_geom.aln, 38 camera/frame/YUV/LUT/VP8/JPEG
 ;; geometry roots in lib/media_geom.aln, 2 JPEG encoder roots in lib/jpeg_enc_geom.aln, 8 EXIF/D4 roots in
@@ -9214,6 +9272,7 @@
                             (equal label "TouchKitExtractedProof.lean")
                             (equal label "GameProofs.lean")
                             (equal label "AlienDbExtractedProof.lean")
+                            (equal label "DbMobileExtractedProof.lean")
                             (equal label "AlienDbSafety.lean")
                             (equal label "DualBodyLeafContract.lean"))
                         (rv-check-proof-file-gates raw (at (cdr g) 0) (at (cdr g) 3) label root))
@@ -10420,6 +10479,15 @@
          ((null (member "AlienDbExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import AlienDbExtracted'")))
          (t (cons 'ok nil)))))
+    ((equal label "DbMobileExtractedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "DbMobileExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienDB Mobile Init-only allowlist")))
+         ((null (member "DbMobileExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import DbMobileExtracted'")))
+         (t (cons 'ok nil)))))
     ((equal label "ZstdFseHuffProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "ZstdFseExtracted"))))
@@ -11000,6 +11068,7 @@
     ((equal label "TouchKitExtractedProof.lean") "bench/verify/touch_kit/TouchKitExtractedContract.txt")
     ((equal label "GameProofs.lean") "bench/verify/game/GameContract.txt")
     ((equal label "AlienDbExtractedProof.lean") "bench/verify/db/AlienDbExtractedContract.txt")
+    ((equal label "DbMobileExtractedProof.lean") "bench/verify/db_mobile/DbMobileExtractedContract.txt")
     ((equal label "AlienDbSafety.lean") "bench/verify/db/AlienDbSafetyContract.txt")
     ((equal label "ZstdFseHuffProof.lean") "bench/verify/zstd/ZstdFseHuffContract.txt")
     ((equal label "ZstdSeqFrameProof.lean") "bench/verify/zstd/ZstdSeqFrameContract.txt")
@@ -11218,6 +11287,10 @@
      (cat "import AlienPrelude\nimport AlienDbExtracted\nimport AlienDbExtractedProof\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
           "namespace _ContractCheck\nopen AlienPrelude\nopen AlienDbExtracted\nvariable [AValModel]\n\n"))
+    ((equal label "DbMobileExtractedProof.lean")
+     (cat "import AlienPrelude\nimport DbMobileExtracted\nimport DbMobileExtractedProof\n"
+          "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+          "namespace _ContractCheck\nopen AlienPrelude\nopen DbMobileExtracted\nvariable [AValModel]\n\n"))
     ((equal label "MediaProofs.lean")
      (cat "import AlienPrelude\nimport MediaExtracted\nimport MediaProofs\n"
           "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
@@ -11521,6 +11594,22 @@
           "gp18_jni_agdl_retry_ok_iff" "gp18_jni_pcm_len_ok_iff" "gp18_jni_sfx_clamp_bounds"
           "gp18_jni_sr_clamp_bounds")))
 
+;; Required public theorems of bench/verify/db_mobile/DbMobileExtractedProof.lean (35 extracted-code theorems across 7 lib/db_mobile modules).
+(def rv-db-mobile-extracted-required-theorems ()
+  (rv-prefix-names "DbMobileExtractedProof."
+    (list "dbm_scalar_constants_exact" "dbm_u60_valid_p_iff" "dbm_u60_valid_p_aval_bridge" "dbm_u60_boundary_edges"
+          "hlc_constants_exact" "hlc_valid_p_iff" "hlc_valid_boundaries" "cmp_pair_total_order"
+          "hlc_cmp_strict_total_order"
+          "regver_bottom_p_iff" "regver_cmp_strict_total_order" "liveness_rank_exact"
+          "live_reg_join_comm" "live_reg_join_idem" "live_reg_join_assoc" "live_reg_join_delete_dominant"
+          "live_reg_join_bottom_ident"
+          "digest_xor_comm" "digest_xor_assoc" "digest_xor_self_zero" "digest_xor_zero_ident" "digest_eq_iff"
+          "xorshr31_involutive" "mul_mod_2p61_in_range" "mul_mod_2p61_shipped_bijection"
+          "mixedkey_cmp_strict_total_order"
+          "adml_constants_well_formed" "adml_op_valid_p_iff"
+          "admp_constants_well_formed" "admq_wasm_budget_sound" "admq_op_valid_p_iff" "admr_status_valid_p_iff"
+          "admit_constants_well_formed" "fresh_ckpt_net_gain_sound" "sync_and_fpt_bounds_well_formed")))
+
 ;; Required public theorems of bench/verify/db/AlienDbExtractedProof.lean (68 extracted-code theorems across 11 lib/db modules).
 (def rv-db-extracted-required-theorems ()
   (rv-prefix-names "AlienDbExtractedProof."
@@ -11733,6 +11822,7 @@
     ((equal label "TouchKitExtractedProof.lean") (rv-touch-kit-extracted-required-theorems))
     ((equal label "GameProofs.lean") (rv-game-required-theorems))
     ((equal label "AlienDbExtractedProof.lean") (rv-db-extracted-required-theorems))
+    ((equal label "DbMobileExtractedProof.lean") (rv-db-mobile-extracted-required-theorems))
     ((equal label "AlienDbSafety.lean") (rv-db-safety-required-theorems))
     ((equal label "ZstdFseHuffProof.lean")
      (rv-prefix-names "ZstdFseHuffProof."
@@ -12404,6 +12494,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/touch_kit/") "./bench/verify/run_verify.aln --touch-kit-extract")
                     ((s/starts-with (at entry 2) "bench/verify/game/") "./bench/verify/run_verify.aln --game-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/db_mobile/") "./bench/verify/run_verify.aln --db-mobile-extract")
                     ((s/starts-with (at entry 2) "bench/verify/zstd/") "./bench/verify/run_verify.aln --zstd-extract")
                     ((s/starts-with (at entry 2) "bench/verify/alien_s/") (rv-alien-s-regen-cmd entry))
                     (t "make crypto-extract"))))
@@ -12439,6 +12530,7 @@
            (or (s/starts-with (at (car entries) 2) "bench/verify/os/")
                (s/starts-with (at (car entries) 2) "bench/verify/media/")
                (s/starts-with (at (car entries) 2) "bench/verify/db/")
+               (s/starts-with (at (car entries) 2) "bench/verify/db_mobile/")
                (s/starts-with (at (car entries) 2) "bench/verify/zstd/")
                (s/starts-with (at (car entries) 2) "bench/verify/touch_kit/")
                (s/starts-with (at (car entries) 2) "bench/verify/alien_s/"))
@@ -12874,8 +12966,30 @@
       ((get opts "touch-kit-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/touch_kit/"))
       ((get opts "game-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/game/"))
       ((get opts "db-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db/"))
+      ((get opts "db-mobile-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db_mobile/"))
       ((get opts "zstd-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/zstd/"))
       (t 1))))
+
+;; Return the first conflicting extract mode flag name if any extract flag is combined with another mode flag, or nil.
+(def- rv-extract-mode-conflict ((opts (map str any)) (audit-file (? str)) (scan-file (? str)) (acr-file (? str))) -> (? str)
+  (let* ((extract-flags (list "alienfs-extract" "alienhal-extract" "media-extract" "db-extract"
+                              "db-mobile-extract" "zstd-extract" "touch-extract" "touch-kit-extract"
+                              "game-extract" "alien-s-extract"))
+         (active-ext (rv-active-flags opts extract-flags nil))
+         (other-mode (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
+                         (get opts "check") (get opts "summary-selftest")
+                         (not (null (get opts "check-crypto-extraction")))
+                         (not (null acr-file)) (not (null audit-file)) (not (null scan-file)))))
+    (cond
+      ((null active-ext) nil)
+      ((or (not (null (cdr active-ext))) other-mode) (car active-ext))
+      (t nil))))
+
+;; Collect active boolean flag names from `names` in order.
+(def- rv-active-flags ((opts (map str any)) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (rv-active-flags opts (cdr names) (if (get opts (car names)) (cons (car names) acc) acc))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
 (def xa-cli-main () (!io !fs !exec !actors !try)
@@ -12900,6 +13014,7 @@
                   (list "touch-kit-extract" 'flag nil nil "Regenerate the checked-in extracted AlienTouch Kit module bench/verify/touch_kit/TouchKitExtracted.lean from lib/touch/proto_ids.aln and lib/touch_kit/kernel.aln")
                   (list "game-extract" 'flag nil nil "Regenerate the checked-in extracted AlienGames module bench/verify/game/GameExtracted.lean from the 21 lib/game/*.aln guard modules")
                   (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
+                  (list "db-mobile-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB Mobile module bench/verify/db_mobile/DbMobileExtracted.lean from lib/db_mobile/*.aln")
                   (list "zstd-extract" 'flag nil nil "Regenerate the checked-in extracted Zstd modules under bench/verify/zstd/ from lib/zstd*.aln")
                   (list "alien-s-extract" 'flag nil nil "Verify Typed Alien-S extracted Lean 4 suites (byte-exact --check freshness, isolated LEAN_PATH, -DwarningAsError=true, Init-only import scan, 100% #print axioms audit)")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
@@ -12932,7 +13047,8 @@
               (scan-file (get opts "scan-lean-file"))
               (acr-file (get opts "verify-acr-file"))
               (lean-opt (get opts "lean"))
-              (ir-ver-log (get opts "ir-verify-log")))
+              (ir-ver-log (get opts "ir-verify-log"))
+              (ext-conflict (rv-extract-mode-conflict opts audit-file scan-file acr-file)))
          (cond
            ((and (not (null lean-st-log)) (fx= (len lean-st-log) 0))
             (progn (print-err "ERROR: --lean-selftest-log requires a non-empty file path") 2))
@@ -12949,72 +13065,12 @@
            ((and (not (null lean-opt)) (not (sh/safe-exe-p lean-opt)))
             (progn (print-err (cat "ERROR: --lean '" lean-opt "' is not an executable file passing the ownership and "
                                    "permission checks of sh/find-lean")) 2))
-           ((and (get opts "alienfs-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienhal-extract") (get opts "media-extract") (get opts "db-extract")
-                     (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "alienhal-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "media-extract") (get opts "db-extract") (get opts "zstd-extract")
-                     (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --alienhal-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "media-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --media-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "db-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --db-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "zstd-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract") (get opts "alien-s-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --zstd-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "touch-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --touch-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "touch-kit-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "game-extract") (get opts "alien-s-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --touch-kit-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "game-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "alien-s-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --game-extract cannot be combined with other mode flags") 2))
-           ((and (get opts "alien-s-extract")
-                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
-                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienfs-extract") (get opts "alienhal-extract") (get opts "media-extract")
-                     (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
-            (progn (print-err "ERROR: --alien-s-extract cannot be combined with other mode flags") 2))
+           ((not (null ext-conflict))
+            (progn (print-err (cat "ERROR: --" ext-conflict " cannot be combined with other mode flags")) 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction"))) (get opts "alien-s-extract")
                 (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-                (get opts "media-extract") (get opts "db-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
+                (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
                 (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")

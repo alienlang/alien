@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **294** Lean 4 proof files prove **12,501 public / 16,907 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **296** Lean 4 proof files prove **12,536 public / 16,989 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire/DNS/WebSocket/ASN.1/QUIC/TLS 1.3/HTTP/2/CBOR/Protobuf Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`, `make verify-ws-checked`, `make verify-asn1-checked`, `make verify-quic-checked`, `make verify-tls13-checked`, `make verify-http2-checked`, `make verify-cbor-checked`, `make verify-proto-checked`, `make verify-tv-x86`, `make verify-tv-validators`
@@ -569,11 +569,11 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 626
   - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`check-db-extraction.aln`](../bench/verify/db/check-db-extraction.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
 - **AlienDB Mobile Safety & Convergence:**
-  - **Directory / Files:** [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
-  - **Files:** 1
-  - **Public Theorems:** 50
-  - **Total Theorems:** 213
-  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; Init-only executable model proofs for obligations P1-P6, R2 `ext-bytes` bounds/owner/epoch/unmap-unlink lifecycle safety, `ADMH v1` HNSW `mmap` + byte-derived CSR bounds, Wave P2-1b SIMD `ext-bytes-f32-certify-slab` bit-trick & cosine-band exactness, Wave P2-1b margin retention & deterministic `(dist ASC, pk ASC)` total tie order + `udiv` overflow-free beam section bounds, `ADMS v2` 64 KiB block-CRC lazy reopen + single-session `VerifiedView` cache soundness & read domination + lazy bisect termination/bounds, `ADME v1` online DEK rotation alternate-slot crash safety & rollback-floor protection, declarative migration monotonicity/idempotency, relational hash equi-join NULL exclusion & key soundness, and full `ADMF` live-header parity; 50 `#print axioms`-audited)
+  - **Directory / Files:** [`bench/verify/db_mobile/`](../bench/verify/db_mobile/) ([`DbMobileExtracted.lean`](../bench/verify/db_mobile/DbMobileExtracted.lean), [`DbMobileExtractedProof.lean`](../bench/verify/db_mobile/DbMobileExtractedProof.lean), [`DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean))
+  - **Files:** 3
+  - **Public Theorems:** 85
+  - **Total Theorems:** 295
+  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; `DbMobileExtractedProof.lean` (`-- @alien-proof: extracted`, 35 public / 82 total Init-only theorems directly over `alien-lean`-extracted `DbMobileExtracted.lean` from 7 shipped `lib/db_mobile/*.aln` modules, frozen by [`DbMobileExtractedContract.txt`](../bench/verify/db_mobile/DbMobileExtractedContract.txt) in a clean Lean scope with zero-lean 0-drift gate [`check-db-mobile-extraction.aln`](../bench/verify/db_mobile/check-db-mobile-extraction.aln); regenerate via `./bench/verify/run_verify.aln --db-mobile-extract`) + `DbMobileProofs.lean` (`-- @alien-proof: pinned-model`, 50 public / 213 total Init-only executable model proofs pinned by [`DbMobileProofs.pins`](../bench/verify/db_mobile/DbMobileProofs.pins) and live P1-P6 differential vector harness [`check-db-mobile-vectors.aln`](../bench/verify/db_mobile/check-db-mobile-vectors.aln) covering obligations P1-P6, R2 `ext-bytes` bounds/owner/epoch/unmap-unlink lifecycle safety, `ADMH v1` HNSW `mmap` + byte-derived CSR bounds, SIMD `ext-bytes-f32-certify-slab` bit-trick & cosine-band exactness, margin retention & deterministic `(dist ASC, pk ASC)` total tie order + `udiv` overflow-free beam section bounds, `ADMS v2` 64 KiB block-CRC lazy reopen + single-session `VerifiedView` cache soundness & read domination + lazy bisect termination/bounds, `ADME v1` online DEK rotation alternate-slot crash safety & rollback-floor protection, declarative migration monotonicity/idempotency, relational hash equi-join NULL exclusion & key soundness, and full `ADMF` live-header parity; 85 `#print axioms`-audited)
 - **Mobile Media Geometry & Predictor:**
   - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) ([`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean), [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean))
   - **Files:** 2
@@ -861,9 +861,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-dw-gpu` (also run by `make verify`; [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh), `make -C ext/ml/dw_gpu all`; Init-only Lean 4.37.1 mathematical specification proofs audited directly from the elaborated Lean `Environment` over all compiled `.olean` modules: closed-form 256-byte static slab alignment and disjointness across `R0..R4`, executable 3-way C / Pure-Alien / Lean planner differential parity via `diff_planner_check` + `test_dw_host_whitebox` + `test_dw_gpu_aln.aln`, Kleene 3VL soundness, 32-tile-window decoupled-lookback state-transition prefix induction, join multiplicity and `LEFT_OUTER` `DW_NULL_ROW` validity laws, LSD radix stability composition and `UInt32`-bridged structural IEEE-754 float bijection, CSR offset disjointness, integer Cauchy-Schwarz PQ error bound, 5-rank NaN/Inf/sentinel strict total comparator, mathematical deduplicated Top-K merge model (while v1 `dw_vec_merge_partials_kernel` executes an `O(S + K log S)` tournament merge over disjoint partial lists), plus design-model bounds for planned v2 Tier B partitioned join, dense Group-By, and 11-bit radix passes; `0 sorry`, `0 native_decide`, exact 157-theorem elaborated audit with strict 3-axiom allowlist; see [AlienDW-GPU Design](ALIEN-DW-GPU-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **294**
-  - **Public Theorems:** **12,501**
-  - **Total Theorems:** **16,907**
+  - **Files:** **296**
+  - **Public Theorems:** **12,536**
+  - **Total Theorems:** **16,989**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
