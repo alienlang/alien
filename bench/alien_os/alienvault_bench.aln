@@ -8,7 +8,7 @@
 ;;;   2. 256 B AES-256-GCM-SIV Seal/Open + Immediate Wipe (RFC 8452 KAT + HKDF-Expand-Only, us/op)
 ;;;      plus separate labeled OpenSSL AES-256-GCM reference row
 ;;;   3. Two-Phase Blind Auth Cut (Phase 1 Root 12 + custody SHA-256 + Phase 3 Root 17 + audit, us/op)
-;;;   4. Passkey Durable sign_count+1 CAS Commit + Ed25519 COSE -8 Assertion (us/op)
+;;;   4. Passkey Warm-Session In-Memory A/B CAS Model + Ed25519 COSE -8 Sign vs OpenSSL Lighter In-Memory Re-Seal/Sign (cross-contract, post-loop RFC 8032 verify, us/op)
 ;;;   5. Master Unlock Argon2id (19,456 KiB, t=2, p=1, ms) vs OpenSSL ARGON2ID + Wasm32 Node v24
 ;;;   6. Wasm32 (Node v24, 0 imports) 256 B GCM-SIV Seal/Open + Wipe & Production Bundle Sizes
 ;;;
@@ -21,7 +21,7 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Native -O2 Alien workload source exercising exact same work + runtime-varying inputs as alienvault_c_ref.c!
+;; Native -O2 Alien workload source exercising matched C11/OpenSSL twins plus cross-contract warm-session Passkey.
 (def- alien-bench-src () -> str
   (cat "(import result :as res)\n"
        "(import crypto :as cr)\n"
@@ -82,12 +82,17 @@
        "           (ah1 (sha256 (cat ah dig))))\n"
        "      (loop-blind sec32 ah1 (fx+ i 1) n (fx+ acc (fx+ (fxand o1 o3) (byte ah1 0)))))))\n"
        "(def- loop-pk ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession) (eid i64) (cid str)\n"
-       "               (rng (fn (i64 str) (res/Result str str))) (i i64) (n i64) (acc i64)) -> i64\n"
-       "  (if (fx>= i n) acc\n"
+       "               (rng (fn (i64 str) (res/Result str str))) (i i64) (n i64) (acc i64))\n"
+       "    -> (pair i64 (pair (pair vs/VaultSlotBackend vs/VaultUnlockedSession) (? vs/VaultWebAuthnAssertResult)))\n"
+       "  (if (fx>= i n) (cons acc (cons (cons be sess) nil))\n"
        "    (let* ((r (res/ok-val (vs/vlt-passkey-assert-ed25519 be sess eid \"bank.example\" \"https://bank.example\"\n"
        "                            \"0123456789abcdef0123456789abcdef\" cid nil rng)))\n"
-       "           (ar (car (car r))))\n"
-       "      (loop-pk (cdr (car r)) (cdr r) eid cid rng (fx+ i 1) n (fx+ acc (vs/vaultwebauthnassertresult-sign-count ar))))))\n"
+       "           (ar (car (car r)))\n"
+       "           (acc1 (fx+ acc (fx+ (vs/vaultwebauthnassertresult-sign-count ar)\n"
+       "                               (byte (vs/vaultwebauthnassertresult-signature ar) 0)))))\n"
+       "      (if (fx= (fx+ i 1) n)\n"
+       "        (cons acc1 (cons (cons (cdr (car r)) (cdr r)) ar))\n"
+       "        (loop-pk (cdr (car r)) (cdr r) eid cid rng (fx+ i 1) n acc1)))))\n"
        "(def- bench-mode ((mode str)) -> i64 !io\n"
        "  (cond\n"
        "    ((equal mode \"roots18\")\n"
@@ -109,9 +114,16 @@
        "            (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol \"PkBench!1\" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))\n"
        "            (pk (res/ok-val (vs/vlt-passkey-create-ed25519 (car ir) (cdr ir) \"Bank\" \"u\" \"https://bank.example\" \"bank.example\" \"uh\" t 1000 rng)))\n"
        "            (cr0 (car (car pk))) (eid (vs/vaultwebauthncreateresult-entry-id cr0)) (cid (vs/vaultwebauthncreateresult-cred-id cr0))\n"
+       "            (vk (res/ok-val (cs/ed25519-verify-key (vs/vaultwebauthncreateresult-pub-key-raw cr0))))\n"
        "            (_w (loop-pk (cdr (car pk)) (cdr pk) eid cid rng 0 2 0))\n"
-       "            (t0 (sys-time-ns)) (s (loop-pk (cdr (car pk)) (cdr pk) eid cid rng 0 20 0)) (dt (fx- (sys-time-ns) t0)))\n"
-       "       (print (cat (str dt) \" \" (str s))) 0))\n"
+       "            (t0 (sys-time-ns)) (sr (loop-pk (cdr (car pk)) (cdr pk) eid cid rng 0 20 0)) (dt (fx- (sys-time-ns) t0))\n"
+       "            (ar-last (cdr (cdr sr)))\n"
+       "            (_vok (if (and (not (null ar-last))\n"
+       "                           (cs/verify-ed25519 vk (cat (vs/vaultwebauthnassertresult-authenticator-data ar-last)\n"
+       "                                                      (vs/vaultwebauthnassertresult-client-data-hash ar-last))\n"
+       "                                              (vs/vaultwebauthnassertresult-signature ar-last)))\n"
+       "                    t (error \"passkey sig verify failed\"))))\n"
+       "       (print (cat (str dt) \" \" (str (car sr)))) 0))\n"
        "    ((equal mode \"argon2\")\n"
        "     (let* ((salt (mk-bytes 16 119 nil))\n"
        "            (_w (res/ok-val (a2/argon2id \"Correct-Horse-42!\" salt 19456 2 1 32)))\n"
@@ -351,7 +363,7 @@
          "  <rect x=\"20\" y=\"265\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"265\" width=\"" (str (bar-w b-c mx-b)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Row 4: Argon2id Master Unlock (19456 KiB, t=2, p=1)
-         "  <text x=\"20\" y=\"296\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">Argon2id Master Unlock (19.5 MiB, t=2)</text>\n"
+         "  <text x=\"20\" y=\"296\" fill=\"" fg "\" font-size=\"14\" font-weight=\"600\">Argon2id Master Unlock (19.0 MiB, t=2)</text>\n"
          "  <text x=\"20\" y=\"316\" fill=\"" ac "\" font-size=\"13.5\" font-weight=\"600\">Alien: " (fmt2 a-a) " ms</text>\n"
          "  <text x=\"366\" y=\"316\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"13.5\">OpenSSL 3.5: " (fmt2 a-c) " ms</text>\n"
          "  <rect x=\"20\" y=\"322\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
@@ -359,12 +371,12 @@
          "  <rect x=\"20\" y=\"335\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"335\" width=\"" (str (bar-w a-c mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Footer metrics (ALL >= 13.0px for iPhone 13 358px column readability!)
-         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey Ed25519: " (fmt2 pk-a) " us vs OSSL " (fmt2 pk-c) " us</text>\n"
+         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey (A/B CAS vs reseal): " (fmt2 pk-a) " vs " (fmt2 pk-c) " us</text>\n"
          "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">v2 Sync Frame: " (fmt2 sy-a) " us vs OSSL " (fmt2 sy-c) " us</text>\n"
          "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Wrap ML-KEM: " (fmt2 pqw-a) " us vs OSSL " (fmt2 pqw-c) " us</text>\n"
          "  <text x=\"20\" y=\"436\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">PQ Sig ML-DSA65: " (fmt2 pqs-a) " us vs OSSL " (fmt2 pqs-c) " us</text>\n"
          "  <text x=\"20\" y=\"458\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
-         "  <text x=\"20\" y=\"482\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser | UI " (fmt2 akgz) " KiB | 184 Lean</text>\n"
+         "  <text x=\"20\" y=\"482\" fill=\"" mut "\" font-size=\"13\">0 vault imp: Stage1/T0/T1/Browser | UI " (fmt2 akgz) " KiB | 184 Lean</text>\n"
          "  <text x=\"20\" y=\"504\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
          "</svg>\n")))
 
@@ -570,7 +582,7 @@
                     (ak-gz (if ak-ok (gzip9-size akwasm) 9997))
                     (res-obj
                       (map "schema" "alien-os-vault-bench-v2"
-                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 8 Passkey+Sync+PQ / 6 Argon2id; honest n/min/p50/max), exact checksum parity, RFC 8452 KAT + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 + reused EVP_KDF_CTX HKDF-Expand-Only + prefetched EVP_MD SHA256; C11 -O3 -march=native + " ossl-ver)
+                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 8 Passkey+Sync+PQ / 6 Argon2id; honest n/min/p50/max): 4/4 checksum-parity matched workloads (roots18/siv/blind/argon2) + 5/5 paired OpenSSL crypto/ceremony comparisons (ssh_blind/passkey/v2_sync/pq_wrap/pq_sig, with lighter in-memory OpenSSL loops for Blind SSH, Passkey without A/B CAS, and v2 sync without merge + post-loop RFC 8032 Passkey signature verify); RFC 8452 KAT + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 + reused EVP_KDF_CTX HKDF-Expand-Only + prefetched EVP_MD SHA256; C11 -O3 -march=native + " ossl-ver)
                            "openssl_version" ossl-ver
                            "alien_native_x64"
                              (map "roots18_ns" (stats-map (car p-r18))
@@ -606,7 +618,7 @@
                                   "vaultd_pq_wasm_imports" 0
                                   "alien_key_wasm_raw_bytes" ak-raw
                                   "alien_key_wasm_gz9_bytes" ak-gz
-                                  "headless_stage1_browser_cold_delta_bytes" 0)))
+                                  "headless_stage1_browser_vault_imports" 0)))
                     (_wj (write-file "bench/alien_os/alienvault_results.json" (cat (json/stringify res-obj) "\n")))
                     (_wl (write-file "bench/alien_os/alienvault_bench_light.svg" (render-svg nil res-obj)))
                     (_wd (write-file "bench/alien_os/alienvault_bench_dark.svg" (render-svg t res-obj))))
