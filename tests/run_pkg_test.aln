@@ -308,8 +308,9 @@
 ;;;   x509     {pem,x509_crypto,x509_ext,x509_verify,x509} zero-caps strict compiles, pure conformance suite
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu), crafted Bleichenbacher/PKI attack + 65,000-mutant hostile fuzz suite
 ;;;            (-O1/-O2/GC64K, AArch64 under qemu), adversarial-review regressions (tests/x509_regress_test.aln,
-;;;            -O1/-O2/GC64K, AArch64 under qemu), and live real-world system CA-bundle + OpenSSL + OpenSSH oracle
-;;;            (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without openssl and ssh-keygen).
+;;;            -O1/-O2/GC64K, AArch64 under qemu), live real-world system CA-bundle + OpenSSL + OpenSSH oracle
+;;;            (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without openssl and ssh-keygen), plus pem_checked and
+;;;            x509_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   automata  strict pure suffix array, FM-index, Aho-Corasick, and trie/Levenshtein oracles across
 ;;;         all modes and AArch64; 50,000 wire mutation trials at -O2 and GC64K.
 ;;;   raft     raft, raft_log and raft_sim pure Sans-IO Raft consensus engine and deterministic chaos
@@ -8984,7 +8985,7 @@
 
 ;; Section x509: zero-caps strict compiles of all 8 modules, pure suite, ML-DSA/SSH PQ interop suite, hostile+fuzz suite,
 ;; and live CA/OpenSSL/SSH oracle.
-(def run-x509 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def run-x509 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "pem compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/pem.aln"
@@ -9019,7 +9020,23 @@
     (run-x509-oracle-mode repo-dir alien 'o2)
     (run-x509-oracle-mode repo-dir alien 'o1gc)
     (run-x509-oracle-mode repo-dir alien 'o2gc)
-    (run-x509-oracle-a64 repo-dir alien tmp-dir)))
+    (run-x509-oracle-a64 repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "pem_checked --strict-types --caps none" "tests/pem_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "PEM_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "pem_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/pem_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "pem_checked" "tests/pem_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "pem_checked" "tests/pem_checked_test.aln")
+    (run-modes repo-dir alien "x509_checked --strict-types --caps none" "tests/x509_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "X509_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "x509_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/x509_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "x509_checked" "tests/x509_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "x509_checked" "tests/x509_checked_test.aln")))
 
 ;; Checks the same tiktoken rank tables and spans across every build and target.
 (def run-bpe-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
