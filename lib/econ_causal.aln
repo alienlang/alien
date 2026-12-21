@@ -18,9 +18,6 @@
   ;; Scores are uncentered influence scores; for repeated-cross-section DID they are empty.
   (struct EconATE (estimate f64) (se f64) (scores f64-vec) (clipped int) (n int))
 
-  ;; Keep probability, signed residual and working square-root weight separate to avoid cancellation.
-  (struct Bernoulli (p f64-vec) (residual f64-vec) (weight f64-vec) (loss f64))
-
   ;; |x| as linalg_core/f64-abs gives it (either zero maps to 0.0), expanded without a call or a sign branch.
   (defmacro abs-m (x) `(let* ((x# ,x) (p# (f64* x# 1.0)) (n# (f64- 0.0 x#))) (if (f64> p# n#) p# n#)))
 
@@ -41,20 +38,6 @@
     (let* ((a (math/exp (f64- 0.0 (abs-m v)))) (d0 (f64+ 1.0 a)))
       (f64/ (if (f64< v 0.0) a 1.0) d0)))
 
-  ;; 8-wide %zmm exp(-|eta[i]|) for |eta| <= 8.0 via degree-9 Estrin on (-|eta|)/128 + 7 squarings (< 2e-15 rel err).
-  (def- exp-neg-abs8-zmm! ((dst !f64-vec) (eta f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((z (f64-vec-ref eta i)) (nz (f64- 0.0 z))
-             (r (f64* 0.0078125 (if (f64< z nz) z nz))) (r2 (f64* r r)) (r4 (f64* r2 r2)) (r8 (f64* r4 r4))
-             (p0 (f64+ (f64+ 1.0 r) (f64* r2 (f64+ 0.5 (f64* r 0.16666666666666666)))))
-             (p1 (f64+ (f64+ 0.041666666666666664 (f64* r 0.008333333333333333))
-                       (f64* r2 (f64+ 0.001388888888888889 (f64* r 0.0001984126984126984)))))
-             (p2 (f64+ 2.48015873015873e-05 (f64* r 2.7557319223985893e-06)))
-             (e0 (f64+ (f64+ p0 (f64* r4 p1)) (f64* r8 p2)))
-             (e1 (f64* e0 e0)) (e2 (f64* e1 e1)) (e3 (f64* e2 e2))
-             (e4 (f64* e3 e3)) (e5 (f64* e4 e4)) (e6 (f64* e5 e5)))
-        (exp-neg-abs8-zmm! (f64-vec-set dst i (f64* e6 e6)) eta (fx+ i 1) n))))
-
   ;; Cancellation-free 53-bit log(1 + a) for a in [0, 1]: sqrt reduction r = sqrt(1 + a), u = a / (1 + r)^2 <= 0.17157,
   ;; degree-19 Estrin atanh series (< 1e-15 relative error across all a in [0, 1], exact to 0 ULP for tiny a <= 1e-16!).
   (defmacro log1p-unit-m (a)
@@ -69,8 +52,8 @@
          (f64+ (f64+ p0# (f64* u4# p1#))
                (f64* u8# (f64+ (f64+ p2# (f64* u4# p3#)) (f64* u8# p4#)))))))
 
-  ;; Scalar fallback of a = exp(-|z|) into w when max|eta| > 8.0 (separated / extreme logits).
-  (def- logistic-exps ((w !f64-vec) (eta f64-vec) (i i64) (n i64) (key f64) (val f64)) -> !f64-vec
+  ;; Scalar fallback of a = exp(-|z|) into w when max|eta| > 8.0 or n < 64 (borrowing eta).
+  (def- logistic-exps ((w !f64-vec) (eta &f64-vec) (i i64) (n i64) (key f64) (val f64)) -> !f64-vec
     (if (fx>= i n) w
       (let* ((k (f64- 0.0 (abs-m (f64-vec-ref eta i)))) (a (if (f64= k key) val (math/exp k))))
         (logistic-exps (f64-vec-set w i a) eta (fx+ i 1) n k a))))
@@ -87,78 +70,72 @@
   ;; Exact branchless select: a when gate g is +inf, b when -inf (ng = -g).
   (defmacro gate-pick (g ng a b) `(fmax-m (fmin-m ,a ,g) (fmin-m ,b ,ng)))
 
-  ;; 8-wide %zmm pass: p[i] = sigmoid(eta[i]) from precomputed a[i] = exp(-|eta[i]|).
-  (def- logit-p-zmm! ((p !f64-vec) (eta f64-vec) (a &f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; 8-wide %zmm pass: p[i] = sigmoid(eta[i]) from precomputed a[i] = exp(-|eta[i]|) (borrowing eta and a).
+  (def- logit-p-zmm! ((p !f64-vec) (eta &f64-vec) (a &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) p
       (let* ((z (f64-vec-ref eta i)) (ai (f64-vec-ref a i)) (inv-d (f64/ 1.0 (f64+ 1.0 ai)))
              (ga (gate-of (f64- 0.0 z))) (na (f64- 0.0 ga)))
         (logit-p-zmm! (f64-vec-set p i (gate-pick ga na (f64* ai inv-d) inv-d)) eta a (fx+ i 1) n))))
 
   ;; 8-wide %zmm pass: per-row Bernoulli loss max(0, (1-2y)*z) + log1p(a) (< 1e-15 relative error across all a in [0, 1]).
-  (def- logit-loss-zmm! ((tmp !f64-vec) (eta f64-vec) (y f64-vec) (a &f64-vec) (i i64) (n i64)) -> !f64-vec
+  (def- logit-loss-zmm! ((tmp !f64-vec) (eta &f64-vec) (y f64-vec) (a &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) tmp
       (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i)) (ai (f64-vec-ref a i))
              (lg (log1p-unit-m ai))
              (mz (f64* (f64- 1.0 (f64* 2.0 v)) z)))
         (logit-loss-zmm! (f64-vec-set tmp i (f64+ (fmax-m mz 0.0) lg)) eta y a (fx+ i 1) n))))
 
-  ;; 8-wide %zmm pass: transforms w[i] from a[i] = exp(-|eta[i]|) into working sqrt-weight sqrt(a[i]) / (1 + a[i]).
-  (def- logit-w-zmm! ((w !f64-vec) (i i64) (n i64)) -> !f64-vec
+  ;; 8-wide %zmm pass: residual g[i] = y[i] - p[i] into reusable buffer gbuf (zero allocation!).
+  (def- logit-g-zmm! ((g !f64-vec) (y f64-vec) (p &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) g
+      (logit-g-zmm! (f64-vec-set g i (f64- (f64-vec-ref y i) (f64-vec-ref p i))) y p (fx+ i 1) n)))
+
+  ;; 8-wide %zmm pass: squared working weight w2[i] = a[i] / (1 + a[i])^2 directly in place (zero sqrt, zero alloc!).
+  (def- logit-w2-zmm! ((w !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) w
-      (let ((ai (f64-vec-ref w i)))
-        (logit-w-zmm! (f64-vec-set w i (f64/ (f64sqrt ai) (f64+ 1.0 ai))) (fx+ i 1) n))))
+      (let* ((ai (f64-vec-ref w i)) (d (f64+ 1.0 ai)))
+        (logit-w2-zmm! (f64-vec-set w i (f64/ ai (f64* d d))) (fx+ i 1) n))))
 
-  ;; Scalar fallback Bernoulli evaluation when max|eta| > 8.0 (uses cancellation-free log1p-unit-m for tiny a).
-  (def- logistic-rows ((eta f64-vec) (y f64-vec) (i i64) (n i64) (p !f64-vec) (g !f64-vec) (w !f64-vec)
-                       (loss f64)) -> Bernoulli
-    (if (fx>= i n) (make-bernoulli p g w loss)
+  ;; 8-wide %zmm exp(-|eta[i]|) borrowing eta for |eta| <= 8.0.
+  (def- exp-neg-abs8-b! ((dst !f64-vec) (eta &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((z (f64-vec-ref eta i)) (nz (f64- 0.0 z))
+             (r (f64* 0.0078125 (if (f64< z nz) z nz))) (r2 (f64* r r)) (r4 (f64* r2 r2)) (r8 (f64* r4 r4))
+             (p0 (f64+ (f64+ 1.0 r) (f64* r2 (f64+ 0.5 (f64* r 0.16666666666666666)))))
+             (p1 (f64+ (f64+ 0.041666666666666664 (f64* r 0.008333333333333333))
+                       (f64* r2 (f64+ 0.001388888888888889 (f64* r 0.0001984126984126984)))))
+             (p2 (f64+ 2.48015873015873e-05 (f64* r 2.7557319223985893e-06)))
+             (e0 (f64+ (f64+ p0 (f64* r4 p1)) (f64* r8 p2)))
+             (e1 (f64* e0 e0)) (e2 (f64* e1 e1)) (e3 (f64* e2 e2))
+             (e4 (f64* e3 e3)) (e5 (f64* e4 e4)) (e6 (f64* e5 e5)))
+        (exp-neg-abs8-b! (f64-vec-set dst i (f64* e6 e6)) eta (fx+ i 1) n))))
+
+  ;; Initialize gbuf[i] = y[i] - 0.5 in 8-wide %zmm for iter=0 at b=0 (zero extra allocations).
+  (def- init-g0-zmm! ((g !f64-vec) (y f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) g (init-g0-zmm! (f64-vec-set g i (f64- (f64-vec-ref y i) 0.5)) y (fx+ i 1) n)))
+
+  ;; Scalar fallback Bernoulli evaluation when |z| > 8.0 or n < 64 (cold path; compact 8-param loop).
+  (struct SlowState (p f64-vec) (g f64-vec) (w f64-vec) (loss f64))
+
+  ;; Scalar fallback row loop for extreme logits or tiny n (uses full-precision log1p-unit-m for exact < 1 ULP loss!).
+  (def- logistic-rows ((eta &f64-vec) (y f64-vec) (i i64) (n i64) (p !f64-vec) (g !f64-vec) (w !f64-vec)
+                       (loss f64)) -> SlowState
+    (if (fx>= i n) (make-slowstate p g w loss)
       (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i))
-             (a (f64-vec-ref w i)) (lg (log1p-unit-m a))
+             (a (f64-vec-ref w i))
+             (lg (log1p-unit-m a))
              (inv-d (f64/ 1.0 (f64+ 1.0 a))) (sm (f64* a inv-d))
-             (ga (gate-of (f64- 0.0 z))) (na (f64- 0.0 ga)) (gb (gate-of (f64- v 0.5))) (nb (f64- 0.0 gb))
-             (gm (f64* ga gb)) (nm (f64- 0.0 gm)) (pz (gate-pick ga na sm inv-d))
-             (s (gate-pick gb nb (gate-pick ga na inv-d sm) (f64- 0.0 pz)))
-             (loss1 (f64+ loss (f64+ (gate-pick gm nm (abs-m z) 0.0) lg))))
+             (neg (f64< z 0.0)) (one (f64> v 0.5))
+             (pz (if neg sm inv-d))
+             (s (if one (if neg inv-d sm) (f64- 0.0 pz)))
+             (pen (if (if one neg (not neg)) (abs-m z) 0.0)))
         (logistic-rows eta y (fx+ i 1) n (f64-vec-set p i pz) (f64-vec-set g i s)
-          (f64-vec-set w i (f64* (f64sqrt a) inv-d)) loss1))))
-
-  ;; Fast-path evaluation at b = 0 (z = 0 everywhere, p = 0.5, w = 0.5, loss = n*ln2, zero exp/log/gemv).
-  (def- evaluate-zero ((y f64-vec) (i i64) (n i64) (g !f64-vec)) -> Bernoulli
-    (if (fx>= i n) (make-bernoulli (f64-vec-make n 0.5) g (f64-vec-make n 0.5) (f64* (f64 n) 0.6931471805599453))
-      (evaluate-zero y (fx+ i 1) n (f64-vec-set g i (f64- (f64-vec-ref y i) 0.5)))))
-
-  ;; Score and loss evaluated over pre-split columns xt using 8-wide %zmm exp/sigmoid/log1p for max|eta| <= 8.0.
-  (def- (evaluate-cols a) ((xt (vec f64-vec)) (y f64-vec) (b f64-vec) (ridge f64) (lim a)) -> (r/Result Bernoulli str)
-    (mac/let-result (r/Ok r/Err) ((z (e/econ-gemv-cols xt b lim)))
-      (let* ((n (len y)) (penalty (if (f64= ridge 0.0) 0.0 (f64* 0.5 (f64* ridge (f64-vec-dot b b)))))
-             (m (len z)) (zmax (e/econ-max-abs z))
-             (state
-               (if (and (fx>= n 64) (finite-m zmax) (not (f64> zmax 8.0)))
-                 (let* (((a0 !f64-vec) (exp-neg-abs8-zmm! (f64-vec-make n 0.0) z 0 m))
-                        ((lvec !f64-vec) (logit-loss-zmm! (f64-vec-make n 0.0) z y a0 0 m))
-                        (loss (f64+ penalty (f64-vec-sum lvec)))
-                        (p1 (logit-p-zmm! lvec z a0 0 m))
-                        (g1 (f64-vec-axpy -1.0 p1 y))
-                        ((w1 !f64-vec) (logit-w-zmm! a0 0 m)))
-                   (make-bernoulli p1 g1 w1 loss))
-                 (let* ((nan (f64/ 0.0 0.0)) ((w0 !f64-vec) (logistic-exps (f64-vec-make n 0.0) z 0 m nan 0.0)))
-                   (logistic-rows z y 0 m (f64-vec-make n 0.0) (f64-vec-make n 0.0) w0 penalty)))))
-        (if (finite-m (bernoulli-loss state)) (r/Ok state) (r/Err "econ logit: loss overflow")))))
+          (f64-vec-set w i (f64* (f64sqrt a) inv-d)) (f64+ loss (f64+ pen lg))))))
 
   ;; Add L2 curvature to the diagonal; every supplied coefficient is penalized.
   (def- penalize ((h !f64-vec) (k i64) (i i64) (ridge f64)) -> f64-vec
     (if (fx= i k) h
       (let ((q (fx* i (fx+ k 1)))) (penalize (put h q (f64+ (f64-vec-ref h q) ridge)) k (fx+ i 1) ridge))))
-
-  ;; Backtracking enforces a nonincreasing penalized objective, even with separated samples.
-  (def- (line-search a) ((xt (vec f64-vec)) (y f64-vec) (b f64-vec) (delta f64-vec) (ridge f64) (loss f64) (a0 f64) (left i64) (lim a))
-    -> (r/Result (pair f64-vec Bernoulli) str)
-    (if (fx= left 0) (r/Err "econ logit: step did not decrease loss")
-      (let* ((candidate (f64-vec-axpy a0 delta b)) (state (evaluate-cols xt y candidate ridge lim)))
-        (match state
-          ((r/Ok v) (if (not (f64> (bernoulli-loss v) (f64+ loss (f64* 8.0e-16 loss))))
-                      (r/Ok (cons candidate v)) (line-search xt y b delta ridge loss (f64* a0 0.5) (fx- left 1) lim)))
-          ((r/Err _) (line-search xt y b delta ridge loss (f64* a0 0.5) (fx- left 1) lim))))))
 
   ;; A flattened likelihood is not convergence if the Newton step still moves the coefficients.
   (def- small-step? ((b f64-vec) (step f64-vec) (tol f64)) -> bool
@@ -181,27 +158,70 @@
          (if (information-ok? (m/matrix-data l) initial (len score) 0) (d/chol-solve h score)
            (r/Err "econ logit: unpenalized information collapsed; possible separation"))))))
 
-  ;; Stop only when both the Newton decrement and the parameter movement are small.
-  (def- (logit-loop a) ((xt (vec f64-vec)) (y f64-vec) (b f64-vec) (v Bernoulli) (ridge f64)
-                        (tol f64) (i i64) (max-iter i64) (initial f64-vec) (lim a)) -> (r/Result EconLogit str)
-    (let* ((n (len y)) (k (len b)) (empty (i64-vec-make 0 0)))
+  ;; Immutable logit problem parameters packed once to keep IRLS and line-search frames compact (<= 10 params).
+  (struct (LogitCtx a) (xt (vec f64-vec)) (y f64-vec) (ridge f64) (tol f64) (max-iter i64) (lim a))
+
+  ;; Unified zero-alloc backtracking line search reusing pbuf, zbuf, abuf, gbuf across all Newton steps.
+  (def- (line-search-fast a) ((ctx (LogitCtx a)) (b f64-vec) (delta f64-vec) (loss f64) (a0 f64) (left i64) (i i64)
+                              (ref f64-vec) (pbuf !f64-vec) (zbuf !f64-vec) (abuf !f64-vec) (gbuf !f64-vec))
+      -> (r/Result EconLogit str)
+    (if (fx= left 0) (r/Err "econ logit: step did not decrease loss")
+      (let* ((xt (logitctx-xt ctx)) (y (logitctx-y ctx)) (ridge (logitctx-ridge ctx)) (n (len y))
+             (cand (f64-vec-axpy a0 delta b))
+             ((z1 !f64-vec) (e/econ-gemv-into! zbuf xt cand t))
+             (zfin (e/econ-all-finite? z1))
+             (zmax (if zfin (e/econ-max-abs z1) (f64/ 0.0 0.0)))
+             (pen (if (f64= ridge 0.0) 0.0 (f64* 0.5 (f64* ridge (f64-vec-dot cand cand))))))
+        (cond
+          ((not zfin)
+           (line-search-fast ctx b delta loss (f64* a0 0.5) (fx- left 1) i ref pbuf z1 abuf gbuf))
+          ((and (fx>= n 64) (not (f64> zmax 8.0)))
+           (let* (((a1 !f64-vec) (exp-neg-abs8-b! abuf z1 0 n))
+                  ((g1 !f64-vec) (logit-loss-zmm! gbuf z1 y a1 0 n))
+                  (loss1 (f64+ pen (f64-vec-sum g1))))
+             (if (and (finite-m loss1) (not (f64> loss1 (f64+ loss (f64* 8.0e-16 loss)))))
+               (let* (((p1 !f64-vec) (logit-p-zmm! pbuf z1 a1 0 n))
+                      ((g2 !f64-vec) (logit-g-zmm! g1 y p1 0 n))
+                      ((w2 !f64-vec) (logit-w2-zmm! a1 0 n)))
+                 (logit-fast-loop ctx cand loss1 (fx+ i 1) ref t p1 z1 w2 g2))
+               (line-search-fast ctx b delta loss (f64* a0 0.5) (fx- left 1) i ref pbuf z1 a1 g1))))
+          (t
+           (let* (((a1 !f64-vec) (logistic-exps abuf z1 0 n (f64/ 0.0 0.0) 0.0))
+                  (st (logistic-rows z1 y 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0) a1 pen)))
+             (if (and (finite-m (slowstate-loss st)) (not (f64> (slowstate-loss st) (f64+ loss (f64* 8.0e-16 loss)))))
+               (logit-fast-loop ctx cand (slowstate-loss st) (fx+ i 1) ref nil
+                 (f64-vec-scale (slowstate-p st) 1.0) z1 (f64-vec-scale (slowstate-w st) 1.0)
+                 (f64-vec-scale (slowstate-g st) 1.0))
+               (line-search-fast ctx b delta loss (f64* a0 0.5) (fx- left 1) i ref
+                 pbuf z1 (f64-vec-make n 0.0) gbuf))))))))
+
+  ;; Unified compact IRLS Newton loop reusing preallocated n-lane buffers across all iterations!
+  (def- (logit-fast-loop a) ((ctx (LogitCtx a)) (b f64-vec) (loss f64) (i i64) (initial f64-vec) (w-is-sq bool)
+                             (pbuf !f64-vec) (zbuf !f64-vec) (w2buf !f64-vec) (gbuf !f64-vec))
+      -> (r/Result EconLogit str)
+    (let* ((xt (logitctx-xt ctx)) (y (logitctx-y ctx)) (ridge (logitctx-ridge ctx))
+           (tol (logitctx-tol ctx)) (n (len y)) (k (len b)))
       (mac/let-result (r/Ok r/Err)
-        ((g (e/econ-cols-t-mul xt (bernoulli-residual v)))
-         (gram (c/econ-covariance-cols xt (bernoulli-weight v) k n 'hc0 0 empty empty lim)))
+        ((g (e/econ-cols-t-mul xt gbuf))
+         (gram (cond
+                 ((fx= i 0) (let ((v (f64-vec-scale (e/econ-gram-cols xt n k) 0.25)))
+                              (if (m/f64-vec-all-finite-p v) (r/Ok v) (r/Err "econ: score cross product overflow"))))
+                 (w-is-sq (let ((v (e/econ-w2gram-cols xt w2buf n k)))
+                            (if (m/f64-vec-all-finite-p v) (r/Ok v) (r/Err "econ: score cross product overflow"))))
+                 (t (c/econ-covariance-cols xt w2buf k n 'hc0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (logitctx-lim ctx))))))
         (let* ((h (m/make-matrix k k (penalize (f64-vec-scale gram 1.0) k 0 ridge)))
                (score (f64-vec-axpy (f64- 0.0 ridge) b g))
-               (ref (if (fx= i 0) gram initial))
-               (loss (bernoulli-loss v)))
-          (mac/let-result (r/Ok r/Err) ((delta (logit-step h score ref ridge)))
-            (let ((dec (f64-vec-dot delta score)))
-              (cond
-                ((not (finite-m dec)) (r/Err "econ logit: Newton decrement overflow"))
-                ((and (not (f64> dec (f64* (f64* tol tol) (f64 n)))) (small-step? b delta tol))
-                 (r/Ok (make-econlogit b (bernoulli-p v) loss i)))
-                ((fx= i max-iter) (r/Err "econ logit: did not converge"))
-                (t (match (line-search xt y b delta ridge loss 1.0 40 lim)
-                     ((r/Err err) (r/Err err))
-                     ((r/Ok step) (logit-loop xt y (car step) (cdr step) ridge tol (fx+ i 1) max-iter ref lim)))))))))))
+               (ref (if (fx= i 0) gram initial)))
+          (match (logit-step h score ref ridge)
+            ((r/Err err) (r/Err err))
+            ((r/Ok delta)
+             (let ((dec (f64-vec-dot delta score)))
+               (cond
+                 ((not (finite-m dec)) (r/Err "econ logit: Newton decrement overflow"))
+                 ((and (not (f64> dec (f64* (f64* tol tol) (f64 n)))) (small-step? b delta tol))
+                  (r/Ok (make-econlogit b pbuf loss i)))
+                 ((fx= i (logitctx-max-iter ctx)) (r/Err "econ logit: did not converge"))
+                 (t (line-search-fast ctx b delta loss 1.0 40 i ref pbuf zbuf w2buf gbuf))))))))))
 
   ;; Fit a binary logistic model on a row-major design with an optional L2 penalty.
   (def (econ-logit a) ((x f64-vec) (y f64-vec) (k int) (ridge f64) (tol f64) (steps int) (lim a)) -> (r/Result EconLogit str)
@@ -213,9 +233,11 @@
           (if (or (fx<= ones 0) (fx= ones n)) (r/Err "econ logit: need both binary treatment arms")
             (let ((xt (e/econ-cols x n k)))
               (if (not (e/econ-cols-finite? xt)) (r/Err "econ: invalid predictor data or shape")
-                (let ((b (f64-vec-make k 0.0))
-                      (state (evaluate-zero y 0 n (f64-vec-make n 0.0))))
-                  (logit-loop xt y b state ridge tol 0 steps (f64-vec-make 0 0.0) lim))))))
+                (let ((ctx (make-logitctx xt y ridge tol steps lim)))
+                  (logit-fast-loop ctx (f64-vec-make k 0.0) (f64* (f64 n) 0.6931471805599453) 0
+                    (f64-vec-make 0 0.0) t
+                    (f64-vec-make n 0.5) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                    (init-g0-zmm! (f64-vec-make n 0.0) y 0 n)))))))
         (r/Err "econ logit: invalid shape, ridge, tolerance or limit"))))
 
   ;; Materialize probabilities from the validated linear predictor.
@@ -229,12 +251,6 @@
         (mac/let-result (r/Ok r/Err) ((z (m/mat-vec-mul (m/make-matrix (fx/ n k) k x) b)))
           (r/Ok (predict-rows z 0 (f64-vec-make (len z) 0.0))))
         (r/Err "econ logit: invalid prediction shape"))))
-
-  ;; Reject invalid raw propensities instead of clipping values outside the probability domain.
-  (def- probabilities? ((p f64-vec) (i i64)) -> bool
-    (or (fx= i (len p))
-        (let ((x (f64-vec-ref p i)))
-          (and (finite-m x) (not (f64< x 0.0)) (not (f64> x 1.0)) (probabilities? p (fx+ i 1))))))
 
   ;; Accumulate per-row Horvitz-Thompson or orthogonal Augmented-IPW scores and Welford moments (zero f64-fma).
   (def- aipw-loop ((scores !f64-vec) (treat f64-vec) (y f64-vec) (p f64-vec) (m0 f64-vec) (m1 f64-vec)
@@ -256,6 +272,12 @@
           (aipw-loop (f64-vec-set scores i v) treat y p m0 m1 augment clip hi (fx+ i 1) n (f64+ fi 1.0) next ns
             (if (f64= raw pi) nc (fx+ nc 1)))
           (r/Err "econ AIPW: nonfinite score or moment")))))
+
+  ;; Reject invalid raw propensities instead of clipping values outside the probability domain.
+  (def- probabilities? ((p f64-vec) (i i64)) -> bool
+    (or (fx= i (len p))
+        (let ((x (f64-vec-ref p i)))
+          (and (finite-m x) (not (f64< x 0.0)) (not (f64> x 1.0)) (probabilities? p (fx+ i 1))))))
 
   ;; Validate overlap policy and the full nuisance-prediction vectors before allocating influence scores.
   (def- (ate a) ((treat f64-vec) (y f64-vec) (p f64-vec) (m0 f64-vec) (m1 f64-vec)
