@@ -134,10 +134,11 @@
 ;;;   cidr     cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
 ;;;   jsonpath jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the query/copy/equality bomb and diff work timing guards, and the escape-heavy string-builder heap bound (tests/jsonpath_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 ;;;   yaml     yaml pure YAML 1.2 Core Schema parser, canonical emitter, and json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, Billion Laughs bomb timing guard (< 2 ms), R41 YAML Test Suite regressions (%TAG handles, split properties, alias keys, reserved directives), and the 16 MB block scalar heap bound (PEAK_LIVE <= 128 MiB).
-;;;   uri      uri pure URI, Punycode and URI Template conformance, its standalone regressions
-;;;            (tests/uri_regress_test.aln), AArch64 -O2, a native scale check, the 64 KiB ceiling and 16 MB
-;;;            rejection heap bound (tests/uri_mem_test.aln, each case under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
-;;;            and uri_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+;;;   uri      uri pure URI, Punycode and URI Template conformance, hot-kernel -O2 --opt-notes --fail-on-opt-fallback
+;;;            gate, its standalone regressions (tests/uri_regress_test.aln), AArch64 -O2, a native scale check, the
+;;;            64 KiB ceiling and 16 MB rejection heap bound (tests/uri_mem_test.aln, each case under --gc-stats,
+;;;            PEAK_LIVE <= 96 MiB, -O1/-O2), and uri_checked conformance across -O1/-O2/GC64K, -O2
+;;;            --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   msgpack  msgpack pure MessagePack v5 and json bridge, including AArch64 and native scale/bomb gates.
 ;;;   protobuf protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
 ;;;            text format (--strict-types --caps none) and its google.protobuf/protoc conformance pins
@@ -2889,6 +2890,9 @@
     (run-marker-check repo-dir "uri compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/uri.aln"
         "--bin" (sh/path-join tmp-dir "uri_core")) nil nil)
+    (run-marker-check repo-dir "uri -O2 --opt-notes --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+        "--lib-dir" "lib" "--file" "lib/uri.aln") nil nil)
     (run-modes repo-dir alien "uri --strict-types --caps none" "tests/uri_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "uri regressions (UTS46 numeric hosts, Errata 6937, undefined prefix composites)"
