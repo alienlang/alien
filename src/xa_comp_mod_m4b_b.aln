@@ -938,7 +938,7 @@
                    (o2-p (xa-air-opt-kd-collect-seeds (car wcr) mod-data))
                    (t (xa-air-m4b-kd-scan-only (car wcr) mod-data))))
          (on-p (xa-on-cmod-on-p cmod0))
-         (ptw (if (and o2-p (null prof)) (xa-air-pwf-ptw-par-prep-kd (car wcr) data-kinds mod-data fn-lbl-map0 kd-ctx on-p) (list (car wcr) nil nil nil)))
+         (ptw (if (and o2-p (null prof)) (xa-air-pwf-ptw-par-prep-on (car wcr) data-kinds mod-data fn-lbl-map0 on-p) (list (car wcr) nil nil nil)))
          (kd-ctx (if (and o2-p (not (null (nth 1 ptw))) (pairp kd-ctx))
                    (cons (put (car kd-ctx) '__ro_fns__ (xa-air-pwf-ro-fns (nth 1 ptw) (map))) (cdr kd-ctx)) kd-ctx))
          (reg-fns (if (null (nth 2 ptw)) hfuncs0 (xa-append-fast hfuncs0 (nth 2 ptw))))

@@ -2894,16 +2894,18 @@
 
 ;; Propagate `ub-m` across one instruction (`bnd-m` `'tag`, tag-2 string `+6` loads, `l.val.bits`/`l.fix.word`, `l.sub`, `min`/`max0`).
 (def xa-air-ipa-ub-step-ins (ins ub-m bnd-m cmp-m vb-m fw-m sub-m)
-  (let* ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
-         (one (and (pairp ds) (null (cdr ds)))) (d0 (if one (xa-air-v-dst-name (car ds)) nil))
-         (al (if one (xa-list-len as) 0)))
-    (if (not one) ub-m
-      (let* ((bd (get bnd-m d0))
+  (let ((ds (xa-air-inst-dsts ins)))
+    (if (not (and (pairp ds) (null (cdr ds)))) ub-m
+      (let* ((d0 (xa-air-v-dst-name (car ds)))
+             (bd (if (fx= (map-len bnd-m) 0) nil (get bnd-m d0)))
              (u1 (if (and (pairp bd) (eq (nth 3 bd) 'tag))
                    (let ((u0 (put ub-m d0 (list (nth 0 bd) (nth 1 bd) (nth 2 bd)))))
                      (if (fx= (nth 1 bd) 0) (put u0 (cat "|ge0|" d0) t) u0))
-                   ub-m)))
-        (cond
+                   ub-m))
+             (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+        (if (and (fx= (map-len u1) 0) (fx= (map-len bnd-m) 0) (not (equal op "l.select"))) u1
+          (let* ((as (xa-air-inst-args ins)) (al (xa-list-len as)))
+            (cond
           ((and (equal op "h.refine") (fx>= al 1) (eq (xa-air-v-op-tag (car as)) 'var))
            (if (has u1 (cat "|str|" (xa-air-v-op-arg1 (car as)))) (put u1 (cat "|str|" d0) t) u1))
           ((and (equal op "l.load") (fx= al 3) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type)
@@ -2961,7 +2963,7 @@
                                        ((pairp ua) ua) ((pairp ub) ub) (t nil))))
                       (if (pairp pick) (put u1 d0 pick) u1)))))
                (t u1))))
-          (t u1))))))
+          (t u1))))))))
 
 ;; Extended edge transfer for `xa-air-ipa-ub-edge`: `|ge0|` from `ic`/`ci`/`bs`, `|str|` from `str2`, and O(1) `|pos|` on `max(0, x) > 0`.
 (def xa-air-ipa-ub-edge-ex (c pol cmp-m bnd-m vb-m fw-m sub-m ub-m)

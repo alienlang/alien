@@ -1235,7 +1235,8 @@
              (xa-air-m4b-has-idx-mem-p blks (fx+ b 1) nb)))))
 
 ;; Fast cyclic-loop `-O2` post-L-opt polish for fused parallel pipelines (x86-64 M4b and AArch64): runs non-duplicating
-;; bitmask-gated R2/R3/R5/R10/W154 cleanup on cyclic numeric/vector loops, fast-skipping pure symbolic/cons/acyclic/`-Os` fns.
+;; bitmask-gated R2/R3/W154/R12/R14/and-zext/sched-lu cleanup on natural cyclic numeric/vector loops or `ipa-ub` fns,
+;; fast-skipping pure symbolic/cons/acyclic/`-Os` fns (and gating R5/R10/R2H extras strictly to `ipa-ub` hot loops).
 (def xa-air-m4b-fused-loop-polish-fn (fn)
   (let* ((at (xa-air-fn-attrs fn))
          (blks (xa-air-fn-blocks fn))
@@ -1247,19 +1248,22 @@
             (not (xa-air-opt-licm-has-retreat-p blks 0 nb (xa-air-fn-blkidx fn)))
             (and (not has-ub) (not (xa-air-m4b-has-idx-mem-p blks 0 nb))))
       fn
-      (let* ((f1s (xa-air-opt-r1-sar3-fn-ex fn t))
-             (f1c0 (if (eq f1s fn) f1s (xa-air-opt-l-fn-core f1s)))
-             (m1 (xa-air-r2p-fn-mask f1c0))
-             (f1d (if (fx= (fxand m1 4) 0) f1c0 (xa-air-opt-r3-dom-sar3-fn f1c0)))
-             (f1f (if (fx= (fxand m1 4) 0) f1d (xa-air-opt-fix-sar3-fold-fn f1d)))
-             (f1g (if (and (eq f1f f1d) (fx= (fxand m1 2) 0)) f1f (xa-air-opt-r3-win-guard-fn f1f)))
-             (f1h (if (and (eq f1s fn) (not (eq f1g f1f))) (xa-air-opt-l-fn-core f1g) f1g))
-             (f2w (xa-air-opt-r3-drop-dup-bce-fn (xa-air-opt-r2-post-dom-fn f1h)))
-             (f3 (xa-air-opt-r2-sched-sel-fn (xa-air-opt-r3-sink-dom-fn (xa-air-opt-r2-jthread-fn f2w))))
-             (f4a (xa-air-opt-r2-and-zext-fn (xa-air-opt-r5-post-fn (xa-air-opt-w154-fn (xa-air-opt-r2h-shl3-fold-sink-fn f3)))))
-             (f4 (if (xa-air-v-has-attr-p at "tgt-wasm") f4a (xa-air-opt-r10-sink-edge-alu-fn (xa-air-opt-r10-thread-hot-ult-fn f4a))))
-             (f5 (xa-air-opt-r2-sched-lu-fn f4)))
-        (if (eq f5 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f5)))))))
+      (let ((m0 (xa-air-r2p-fn-mask fn)))
+        (if (and (not has-ub) (fx= (fxand m0 128) 0))
+          fn
+          (let* ((f1 (if (fx= (fxand m0 2) 0) fn (xa-air-opt-r3-win-guard-fn fn)))
+                 (f2 (if (and (eq f1 fn) (fx= (fxand m0 1) 0)) f1 (xa-air-opt-r2-jthread-fn f1)))
+                 (f3 (if (and (eq f2 fn) (fx= (fxand m0 16) 0)) f2 (xa-air-opt-r3-sink-dom-fn f2)))
+                 (f3w (if (and (eq f3 fn) (fx= (fxand m0 48) 0)) f3 (xa-air-opt-w154-fn f3)))
+                 (f3b (cond
+                        (has-ub (xa-air-opt-r5-post-fn (xa-air-opt-r2h-shl3-fold-sink-fn f3w)))
+                        ((fx= (fxand m0 128) 0) f3w)
+                        (t (xa-air-opt-r12-unbox-fix-sel-fn (xa-air-opt-r14-dom-untag-fn f3w)))))
+                 (f4a (xa-air-opt-r2-and-zext-fn f3b))
+                 (f4 (if (or (not has-ub) (xa-air-v-has-attr-p at "tgt-wasm")) f4a
+                       (xa-air-opt-r10-sink-edge-alu-fn (if (fx= (fxand m0 2) 0) f4a (xa-air-opt-r10-thread-hot-ult-fn f4a)))))
+                 (f5 (xa-air-opt-r2-sched-lu-fn f4)))
+            (if (eq f5 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f5)))))))))
 
 ;; Tail-recursive worklist proving every `(w . fuel)` item in `wl` is a non-negative `<= 2^59` `i64` word.
 (def- xa-air-opt-sf-w59-wl (wl blocks valtbl (steps i64)) -> bool
@@ -1622,11 +1626,29 @@
            (a2 (if (null hs) a1 (xa-rev-prepend (reverse hs) a1))))
       (xa-air-sched-lu-emit iv (fx+ i 1) n hoists moved a2))))
 
-;; Walk blocks `blks[b..nb)` applying monotone last-use ALU hoisting (`O(I)` total).
+;; Zero-alloc check: true iff `iv[i..n)` contains a pure 2-var `i64` ALU candidate at index `>= 2`.
+(def- xa-air-sched-lu-iv-cand-p ((iv vec) (i i64) (n i64)) -> bool
+  (and (fx< i n)
+       (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
+              (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+         (or (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+                  (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins))
+                  (xa-air-sched-lu-op-p op) (fx= (xa-list-len as) 2)
+                  (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var))
+             (xa-air-sched-lu-iv-cand-p iv (fx+ i 1) n)))))
+
+;; Zero-alloc check: true iff any block in `blks[b..nb)` has `ni >= 4` and a pure 2-var `i64` ALU candidate at `i >= 2`.
+(def- xa-air-sched-lu-has-cand-p ((blks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb)
+       (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv)))
+         (or (and (fx>= ni 4) (xa-air-sched-lu-iv-cand-p iv 2 ni))
+             (xa-air-sched-lu-has-cand-p blks (fx+ b 1) nb)))))
+
+;; Walk blocks `blks[b..nb)` applying monotone last-use ALU hoisting (`O(I)` total, zero-alloc skip per non-candidate block).
 (def- xa-air-sched-lu-blks ((blks vec) (b i64) (nb i64) tot acc chg)
   (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
-      (if (fx< ni 4)
+      (if (or (fx< ni 4) (not (xa-air-sched-lu-iv-cand-p iv 2 ni)))
         (xa-air-sched-lu-blks blks (fx+ b 1) nb tot (cons blk acc) chg)
         (let* ((bm (xa-air-sched-lu-bmeta iv 0 ni (map) (map)))
                (r (xa-air-sched-lu-scan iv 0 ni tot (car bm) (cdr bm) (map) (map) -1 (map) (map)))
@@ -1641,7 +1663,7 @@
 ;; immediately after `max(last(x), last(y))`, strictly reducing live register pressure by -1 across intervening insts.
 (def xa-air-opt-r2-sched-lu-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
-    (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn))) fn
+    (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-sched-lu-has-cand-p blks 0 nb))) fn
       (let* ((tot (xa-air-opt-count-uses-blks blks 0 nb (map)))
              (r (xa-air-sched-lu-blks blks 0 nb tot nil nil)))
         (if (not (cdr r)) fn (xa-air-opt-rebuild-fn fn (car r)))))))
@@ -1733,10 +1755,26 @@
                        (put em tb u0) em)))
                   (t em))))
       (xa-be-x64-bm2x-u63-edge-map blks (fx+ b 1) nb u63-base ge0 cmps pc bi em1))))
+;; Zero-alloc O(I) check: true iff `iv[i..n)` contains `(l.shl (imm-i 1) (var _))` (required for BMI2 `l.bzhi` fusion).
+(def- xa-be-x64-bm2x-iv-shl1-p ((iv vec) (i i64) (n i64)) -> bool
+  (and (fx< i n)
+       (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+         (or (and (equal op "l.shl") (pairp as) (pairp (cdr as)) (null (cddr as))
+                  (equal (car as) '(imm-i 1)) (eq (xa-air-v-op-tag (cadr as)) 'var))
+             (xa-be-x64-bm2x-iv-shl1-p iv (fx+ i 1) n)))))
+
+;; Zero-alloc O(I) check: true iff any block in `blks[b..nb)` contains `(l.shl (imm-i 1) (var _))`.
+(def xa-be-x64-bm2x-has-shl1-p ((blks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb)
+       (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+         (or (xa-be-x64-bm2x-iv-shl1-p iv 0 (vec-len iv))
+             (xa-be-x64-bm2x-has-shl1-p blks (fx+ b 1) nb)))))
+
 (def xa-be-x64-bm2x-build-em ((blks vec) (nb i64) u63-base)
   (let* ((bi (xa-be-x64-bm2x-bi blks 0 nb (map)))
          (mt (xa-be-x64-bm2x-scan-meta blks 0 nb (map) (map) (map) bi (map))))
-    (xa-be-x64-bm2x-u63-edge-map blks 0 nb u63-base (nth 0 mt) (nth 1 mt) (nth 2 mt) bi (map))))
+    (if (fx= (map-len (nth 1 mt)) 0) (map)
+      (xa-be-x64-bm2x-u63-edge-map blks 0 nb u63-base (nth 0 mt) (nth 1 mt) (nth 2 mt) bi (map)))))
 
 ;; Shared per-instruction `[0, 63]` upper-bound scan returning `{var -> max 0..63}` for both BMI2 and AVX-512 clones.
 (def xa-be-x64-bmi2-u63-iv-mx ((iv vec) (i i64) (n i64) u63)
@@ -1829,13 +1867,77 @@
                   (put ed b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) tm1 (xa-air-blk-attrs blk))) ed)))
       (xa-air-andz-rpo (cdr rpo) blks vt (nth 1 r) s1 ed1))))
 
+;; Zero-alloc prescan for `xa-air-opt-r2-and-zext-fn`: sets bit 0 on `l.zext`/`l.shr`/`l.sar` or a 2nd `l.and imm`, bit 1 on 1st `l.and imm`.
+(def- xa-air-andz-mask-iv ((iv vec) (i i64) (n i64) (m i64)) -> i64
+  (if (or (fx>= i n) (fx= m 3)) m
+    (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (ln (len op))
+           (m1 (cond
+                 ((or (fx< ln 5) (not (fx= (at op 0) 108))) m)
+                 ((and (fx= (fxand m 1) 0) (or (equal op "l.zext") (equal op "l.shr") (equal op "l.sar"))) (fxor m 1))
+                 ((and (equal op "l.and")
+                       (let ((as (xa-air-inst-args ins))) (and (pairp as) (pairp (cdr as)) (null (cddr as)))))
+                  (let* ((as (xa-air-inst-args ins)) (t0 (xa-air-v-op-tag (car as))) (t1 (xa-air-v-op-tag (cadr as))))
+                    (cond
+                      ((or (and (eq t0 'var) (eq t1 'imm-i)) (and (eq t1 'var) (eq t0 'imm-i)))
+                       (if (fx= (fxand m 2) 0) (fxor m 2) 3))
+                      ((and (eq t0 'imm-i) (eq t1 'imm-i) (fx= (fxand m 1) 0)) (fxor m 1))
+                      (t m))))
+                 (t m))))
+      (xa-air-andz-mask-iv iv (fx+ i 1) n m1))))
+
+;; Zero-alloc prescan across `blks[b..nb)` returning true when `and-zext` has a narrowing producer + `l.and imm` (or 2+ `l.and imm`).
+(def- xa-air-andz-has-cand-p ((blks vec) (b i64) (nb i64) (m i64)) -> bool
+  (cond ((fx= m 3) t)
+        ((fx>= b nb) nil)
+        (t (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+             (xa-air-andz-has-cand-p blks (fx+ b 1) nb (xa-air-andz-mask-iv iv 0 (vec-len iv) m))))))
+
 ;; Target-independent O(I) redundant high-bit `l.and` elimination after `l.zext`/`l.shr`/`l.sar` (`(l.and (l.sar (l.zext i8) 6) 3)` -> shift).
 (def xa-air-opt-r2-and-zext-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
-    (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn))) fn
+    (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-andz-has-cand-p blks 0 nb 0))) fn
       (let* ((rpo (xa-air-opt-blks-rpo-only blks (xa-air-fn-blkidx fn)))
              (ed (xa-air-andz-rpo rpo blks (xa-air-fn-valtbl fn) (map) (map) (map))))
         (if (fx= (map-len ed) 0) fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (xa-air-r2-apply-edits blks 0 nb ed nil))))))))
+
+;; Zero-alloc O(I) check: true iff `iv[i..n)` contains an `i64 l.select` candidate for `xa-air-opt-sf-sel-sar3-fn`.
+(def xa-air-sf-ss3-blk-has-sel-p ((iv vec) (i i64) (n i64)) -> bool
+  (and (fx< i n)
+       (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)))
+         (or (and (equal op "l.select") (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+                  (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins)))
+             (xa-air-sf-ss3-blk-has-sel-p iv (fx+ i 1) n)))))
+
+;; Zero-alloc O(I) prescan over one block accumulating `1` (`i64 l.select` + `l.sar _ 3` in same block) | `2` (narrow `l.trunc`).
+(def- xa-air-sf-ss3-mask-iv ((iv vec) (i i64) (n i64) (m i64) (bm i64)) -> i64
+  (if (or (fx>= i n) (fx= m 3)) m
+    (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (ln (len op))
+           (bm1 (cond
+                  ((not (fx= (fxand m 1) 0)) bm)
+                  ((and (fx= (fxand bm 1) 0) (fx= ln 8) (equal op "l.select")
+                        (let ((ds (xa-air-inst-dsts ins)))
+                          (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+                               (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins)))))
+                   (fxor bm 1))
+                  ((and (fx= (fxand bm 2) 0) (fx= ln 5) (equal op "l.sar")
+                        (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+                          (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
+                               (pairp as) (pairp (cdr as)) (null (cddr as)) (equal (cadr as) '(imm-i 3)))))
+                   (fxor bm 2))
+                  (t bm)))
+           (m1 (if (and (fx= (fxand m 1) 0) (fx= bm1 3)) (fxor m 1) m))
+           (m2 (if (and (fx= (fxand m1 2) 0) (fx= ln 7) (equal op "l.trunc")
+                        (let ((as (xa-air-inst-args ins)))
+                          (and (pairp as) (pairp (cdr as)) (null (cddr as)) (eq (xa-air-v-op-tag (car as)) 'imm-type)
+                               (let ((t0 (str (xa-air-v-op-arg1 (car as))))) (or (equal t0 "i32") (equal t0 "i16") (equal t0 "i8"))))))
+                 (fxor m1 2) m1)))
+      (xa-air-sf-ss3-mask-iv iv (fx+ i 1) n m2 bm1))))
+
+;; Zero-alloc O(I) prescan across `blks[b..nb)` returning `1` (`select-sar3` cand) | `2` (narrow `l.trunc` cand).
+(def xa-air-sf-ss3-mask-blks ((blks vec) (b i64) (nb i64) (m i64)) -> i64
+  (if (or (fx>= b nb) (fx= m 3)) m
+    (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+      (xa-air-sf-ss3-mask-blks blks (fx+ b 1) nb (xa-air-sf-ss3-mask-iv iv 0 (vec-len iv) m 0)))))
 
 ;; Build `{hname -> {slot -> t}}` of `val (fix)` parameter slots on every `loop-header` block in `blocks[b..nb)`.
 (def- xa-air-uiv2-lh-fix-slots (ps (j i64) acc)
@@ -1869,6 +1971,43 @@
     (let ((tm (xa-air-blk-term (vec-ref blocks b))))
       (xa-air-uiv2-lh-fed-blks blocks (fx+ b 1) nb lh-m
         (if (null tm) acc (xa-air-uiv2-lh-fed-ops (xa-air-term-args tm) lh-m acc))))))
+;; Zero-alloc check: true iff param list `ps` contains at least one `val` parameter.
+(def- xa-air-uiv2-ps-has-val-p (ps) -> bool
+  (and (pairp ps) (or (equal (str (xa-air-v-param-type (car ps))) "val") (xa-air-uiv2-ps-has-val-p (cdr ps)))))
+
+;; Zero-alloc check matching `xa-air-uiv2-try-rpo`: true iff `blks[b..nb)` has a non-backedge, non-handler join with a `val` param.
+(def xa-air-uiv2-has-join-val-p ((blks vec) (b i64) (nb i64) be-m) -> bool
+  (and (fx< b nb)
+       (let* ((blk (vec-ref blks b)) (ps (xa-air-blk-params blk)) (ba (xa-air-blk-attrs blk)))
+         (or (and (pairp ps) (not (has be-m b)) (not (xa-air-v-has-attr-p ba "handler"))
+                  (xa-air-uiv2-ps-has-val-p ps))
+             (xa-air-uiv2-has-join-val-p blks (fx+ b 1) nb be-m)))))
+
+;; Zero-alloc O(I) check: true iff `iv[i..n)` contains an `l.load` at offset 3 or 6 (vector/string length load).
+(def- xa-air-ipa-ub-iv-has-lenld-p ((iv vec) (i i64) (n i64)) -> bool
+  (and (fx< i n)
+       (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+         (or (and (fx= (len op) 6) (equal op "l.load")
+                  (let ((as (xa-air-inst-args ins)))
+                    (and (pairp as) (pairp (cdr as)) (pairp (cddr as)) (null (cdr (cddr as)))
+                         (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
+                         (let ((o (xa-air-v-op-arg1 (nth 2 as)))) (or (equal o 3) (equal o 6))))))
+             (xa-air-ipa-ub-iv-has-lenld-p iv (fx+ i 1) n)))))
+
+;; Zero-alloc O(I) check: true iff any block in `blks[b..nb)` contains a vector/string length load (offset 3 or 6).
+(def- xa-air-ipa-ub-blks-has-lenld-p ((blks vec) (b i64) (nb i64)) -> bool
+  (and (fx< b nb)
+       (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+         (or (xa-air-ipa-ub-iv-has-lenld-p iv 0 (vec-len iv))
+             (xa-air-ipa-ub-blks-has-lenld-p blks (fx+ b 1) nb)))))
+
+;; Filter `afns` to functions that actually need RPO/idom in `xa-air-ipa-ub-fp` (candidates or callers with a len-load).
+(def xa-air-ipa-ub-need-pri-fns (afns cands acc)
+  (if (null afns) (reverse acc)
+    (let* ((fn (car afns)) (nm (str (xa-air-fn-name fn))) (blks (xa-air-fn-blocks fn))
+           (keep (or (has cands nm) (xa-air-ipa-ub-blks-has-lenld-p blks 0 (vec-len blks)))))
+      (xa-air-ipa-ub-need-pri-fns (cdr afns) cands (if keep (cons fn acc) acc)))))
+
 ;; Single O(B+E) scan returning `{var -> t}` for variables passed directly into `val (fix)` loop-header params.
 (def xa-air-uiv2-lh-fed-map ((blocks vec) (nb i64))
   (let ((lhm (xa-air-uiv2-lh-fix-blks blocks 1 nb (map))))

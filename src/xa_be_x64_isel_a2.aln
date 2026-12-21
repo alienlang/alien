@@ -2620,13 +2620,14 @@
                      (xa-be-x64-bm2x-bzhi-rw iv 0 ni (car r) (cdr r) nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))
       (xa-be-x64-bm2x-fuse-loop blks (fx+ b 1) nb u63 em uses (cons nblk acc)))))
 
-;; Fuse eligible low-bit masks in BMI2-cloned block list `cln` into BMI2 `l.bzhi`.
+;; Fuse eligible low-bit masks in BMI2-cloned block list `cln` into BMI2 `l.bzhi` (zero-alloc skip when no `(l.shl 1 var)`).
 (def- xa-be-x64-bm2x-fuse-bzhi (cln)
-  (let* ((bv (xa-air-list-to-vec cln)) (nb (vec-len bv))
-         (u63 (xa-be-x64-bm2x-u63-blks bv 0 nb (map)))
-         (em (xa-be-x64-bm2x-build-em bv nb u63)))
-    (if (and (fx= (map-len u63) 0) (fx= (map-len em) 0)) cln
-      (xa-be-x64-bm2x-fuse-loop bv 0 nb u63 em (xa-air-opt-count-uses-blks bv 0 nb (map)) nil))))
+  (let* ((bv (xa-air-list-to-vec cln)) (nb (vec-len bv)))
+    (if (not (xa-be-x64-bm2x-has-shl1-p bv 0 nb)) cln
+      (let* ((u63 (xa-be-x64-bm2x-u63-blks bv 0 nb (map)))
+             (em (xa-be-x64-bm2x-build-em bv nb u63)))
+        (if (and (fx= (map-len u63) 0) (fx= (map-len em) 0)) cln
+          (xa-be-x64-bm2x-fuse-loop bv 0 nb u63 em (xa-air-opt-count-uses-blks bv 0 nb (map)) nil))))))
 
 ;; Clone original blocks `0..nb-1` with renamed block-0 params (`osfx`) & substituted facts starting at index `base`.
 (def- xa-be-x64-bm2x-orig-blks ((blks vec) (b i64) (nb i64) (base i64) sfx vsub acc)
