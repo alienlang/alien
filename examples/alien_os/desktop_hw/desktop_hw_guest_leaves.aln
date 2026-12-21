@@ -243,11 +243,11 @@
 
 ;; Freestanding Typed Alien-S Ring-0/Ring-3 x86-64 page-table builders and slice-disjointness guard.
 (def xa-dhw-guest-pt-src ()
-  '(;; Build all 8 x 4 KiB pages (32 KiB) of one Ring-3 domain page-table slab:
-    ;; slab layout: 0=pml4, 4096=pdpt, 8192=pd0, 12288..32767=pt_low[0..4].
+  '(;; Build all 8 x 4 KiB pages (32 KiB) of one Ring-3 domain page-table slab at byte offset so.
+    ;; slab layout at so: 0=pml4, 4096=pdpt, 8192=pd0, 12288..32767=pt_low[0..4].
     ;; args[0..40): u64 {slab_pa, ut_lo, ut_hi, stack_pa_base, surf_pa_base}.
-    (def dhw_aln_init_user_pt ((slab (slice u8 mut)) (args (slice u8))) -> i64
-      (if (or (< (len slab) 32768) (< (len args) 40)) (return -1))
+    (def dhw_aln_init_user_pt_off ((slab (slice u8 mut)) (args (slice u8)) (so i64)) -> i64
+      (if (or (< so 0) (> so (- (len slab) 32768)) (< (len args) 40)) (return -1))
       (let* ((base i64 (load-u64 args 0))
              (ut_lo i64 (load-u64 args 8))
              (ut_hi i64 (load-u64 args 16))
@@ -255,40 +255,69 @@
              (srf_pa i64 (load-u64 args 32))
              (nx i64 (shl 1 63))
              (i i64 0))
-        (while (< i 32768) (put-u64! slab i 0) (set! i (+ i 8)))
-        (put-u64! slab 0 (bit-or (+ base 4096) 7))
-        (put-u64! slab 4096 (bit-or (+ base 8192) 7))
+        (while (< i 32768) (put-u64! slab (+ so i) 0) (set! i (+ i 8)))
+        (put-u64! slab so (bit-or (+ base 4096) 7))
+        (put-u64! slab (+ so 4096) (bit-or (+ base 8192) 7))
         (let* ((mb2 i64 0))
           (while (< mb2 2)
-            (put-u64! slab (+ 8192 (shl mb2 3)) (bit-or (+ (+ base 12288) (shl mb2 12)) 3))
+            (put-u64! slab (+ so (+ 8192 (shl mb2 3))) (bit-or (+ (+ base 12288) (shl mb2 12)) 3))
             (let* ((pg i64 0)
-                   (pt_off i64 (+ 12288 (shl mb2 12))))
+                   (pt_off i64 (+ so (+ 12288 (shl mb2 12)))))
               (while (< pg 512)
                 (put-u64! slab (+ pt_off (shl pg 3)) (bit-or (bit-or (shl mb2 21) (shl pg 12)) 3))
                 (set! pg (+ pg 1))))
             (set! mb2 (+ mb2 1))))
-        (put-u64! slab 8208 (bit-or (+ base 20480) 7))
+        (put-u64! slab (+ so 8208) (bit-or (+ base 20480) 7))
         (let* ((pa i64 ut_lo))
           (while (u< pa ut_hi)
             (if (and (u>= pa 4194304) (u< pa 5242880))
-              (put-u64! slab (+ 20480 (shl (shr (- pa 4194304) 12) 3)) (bit-or pa 5)))
+              (put-u64! slab (+ so (+ 20480 (shl (shr (- pa 4194304) 12) 3))) (bit-or pa 5)))
             (set! pa (+ pa 4096))))
         (let* ((off i64 0))
           (while (< off 65536)
             (let* ((va i64 (+ 5242880 off)))
-              (put-u64! slab (+ 20480 (shl (shr (- va 4194304) 12) 3))
+              (put-u64! slab (+ so (+ 20480 (shl (shr (- va 4194304) 12) 3)))
                         (bit-or (bit-or (+ stk_pa off) 7) nx)))
             (set! off (+ off 4096))))
         (let* ((mb2 i64 3))
           (while (< mb2 5)
-            (put-u64! slab (+ 8192 (shl mb2 3)) (bit-or (+ (+ base 12288) (shl mb2 12)) 7))
+            (put-u64! slab (+ so (+ 8192 (shl mb2 3))) (bit-or (+ (+ base 12288) (shl mb2 12)) 7))
             (let* ((pg i64 0)
-                   (pt_off i64 (+ 12288 (shl mb2 12))))
+                   (pt_off i64 (+ so (+ 12288 (shl mb2 12)))))
               (while (< pg 512)
                 (let* ((off i64 (bit-or (shl (- mb2 3) 21) (shl pg 12))))
                   (put-u64! slab (+ pt_off (shl pg 3)) (bit-or (bit-or (+ srf_pa off) 7) nx)))
                 (set! pg (+ pg 1))))
             (set! mb2 (+ mb2 1))))
+        (return 0)))
+
+    ;; Compatibility wrapper building one Ring-3 domain page-table slab at offset 0.
+    (def dhw_aln_init_user_pt ((slab (slice u8 mut)) (args (slice u8))) -> i64
+      (return (call-leaf dhw_aln_init_user_pt_off slab args 0)))
+
+    ;; Initialize kernel page tables (94,208 B), both Ring-3 domain page-table slabs (65,536 B),
+    ;; and DhwRing3Ctx (184 B, preloaded with {kpts_pa, upts_pa, ut_lo, ut_hi} at offsets 0..32).
+    (def dhw_aln_init_all_pts ((kpts (slice u8 mut)) (upts (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+      (if (or (< (len kpts) 94208) (< (len upts) 65536) (< (len ctx) 184)) (return -1))
+      (let* ((kpa i64 (load-u64 ctx 0))
+             (upa i64 (load-u64 ctx 8))
+             (ulo i64 (load-u64 ctx 16))
+             (uhi i64 (load-u64 ctx 24)))
+        (if (!= (call-leaf dhw_aln_init_kern_pt kpts kpa) 0) (return -1))
+        (put-u64! ctx 0 upa)
+        (put-u64! ctx 8 ulo)
+        (put-u64! ctx 16 uhi)
+        (put-u64! ctx 24 5242880)
+        (put-u64! ctx 32 6291456)
+        (if (!= (call-leaf dhw_aln_init_user_pt_off upts ctx 0) 0) (return -1))
+        (put-u64! ctx 0 (+ upa 32768))
+        (put-u64! ctx 24 10551296)
+        (put-u64! ctx 32 11534336)
+        (if (!= (call-leaf dhw_aln_init_user_pt_off upts ctx 32768) 0) (return -1))
+        (let* ((i i64 0))
+          (while (< i 184) (put-u64! ctx i 0) (set! i (+ i 8))))
+        (put-u64! ctx 64 kpa)
+        (put-u64! ctx 72 upa)
         (return 0)))
 
     ;; Build all 23 x 4 KiB pages (94,208 B) of Ring-0 kernel page-table slab:
@@ -969,7 +998,8 @@
                                                                                                           (append (xa-dhw-guest-crb-exec-src)
                                                                                                                   (append (xa-dhw-guest-blk-st-src)
                                                                                                                           (append (xa-dhw-guest-scens-leaves-src)
-                                                                                                                                  (xa-dhw-guest-orch-leaves-src))))))))))))))))))
+                                                                                                                                  (append (xa-dhw-guest-orch-leaves-src)
+                                                                                                                                          (xa-dhw-draw-orch-src)))))))))))))))))))
 
 ;; Compiles, AIR-verifies, optimizes, and emits the freestanding x86-64 desktop_hw guest auxiliary leaves.
 (def xa-dhw-guest-leaves-emit (raw wrapper dump) !fs-rw
@@ -988,7 +1018,7 @@
     (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "desktop_hw guest leaves need no constant pool"))
     (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
     (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
-    (write-file (cat raw ".h") (xa-dhw-emit-c-header-lines src-forms ""))
+    (write-file (cat raw ".h") (xa-dhw-emit-c-header-lines (append (xa-dhw-leaves-src) src-forms) ""))
     (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
     (write-file wrapper
       (xa-dhw-asm-symbols (xa-dhw-leaf-names routines nil) "dhw_alien_guest_leaves" tbl base size

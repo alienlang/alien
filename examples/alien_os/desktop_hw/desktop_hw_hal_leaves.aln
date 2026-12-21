@@ -91,7 +91,14 @@
       (if (or (< (len page) 4096) (< off 0) (> off 4092) (!= (bit-and off 3) 0)) (return -1))
       (fence-rel)
       (mmio-put-u32! page off (bit-and val 4294967295))
-      (return 0))))
+      (return 0))
+
+    ;; Checked 32-bit MMIO read (op=2) or write (op=3) at full guest address addr inside allowlisted page.
+    (def dhw_hal_mmio_op ((page (slice u8 mut)) (op i64) (addr i64) (val i64)) -> i64
+      (if (= (call-leaf dhw_hal_mmio_page_ok addr) 0) (return -1))
+      (let* ((off i64 (bit-and addr 4095)))
+        (if (= op 2) (return (call-leaf dhw_hal_mmio_r32 page off)))
+        (return (call-leaf dhw_hal_mmio_w32 page off val))))))
 
 ;; Freestanding --strict-unpriv Typed Alien-S VirtIO-Blk MMIO transport leaf.
 (def xa-dhw-hal-dev-src ()
@@ -126,7 +133,18 @@
             (while (< i 512)
               (put-u64! st (+ st_off i) (load-u64 st (+ 2048 i)))
               (set! i (+ i 8)))))
-        (return 0)))))
+        (return 0)))
+
+    ;; Dispatch VirtIO-Blk MMIO op from DhwOrchVm (a0=op, a1=sector, a2=st_off, a3=dma_gpa).
+    (def dhw_hal_blk_from_vm ((blk (slice u8 mut)) (st (slice u8 mut)) (vm (slice u8))) -> i64
+      (if (or (< (len blk) 4096) (< (len st) 2560) (< (len vm) 56)) (return -1))
+      (let* ((op i64 (load-u64 vm 24))
+             (sec i64 (load-u64 vm 32))
+             (off i64 (load-u64 vm 40))
+             (dma i64 (load-u64 vm 48)))
+        (if (= op 2) (return (call-leaf dhw_hal_blk_io blk st 2 dma)))
+        (if (or (u>= op 2) (u> sec 4294967295) (u> off 1536)) (return -1))
+        (return (call-leaf dhw_hal_blk_io blk st (bit-or op (bit-or (shl sec 8) (shl off 40))) dma))))))
 
 ;; Freestanding --strict-unpriv Typed Alien-S Ring-0 custody, DOM0 canary, bootinfo, and fault/syscall leaves.
 (def xa-dhw-hal-r0-src ()
@@ -223,4 +241,33 @@
           (return 0)))
       (put-u32! ctx 164 (bit-and (+ (load-u32 ctx 164) 1) 4294967295))
       (put-u64! tf 112 -1)
-      (return -1))))
+      (return -1))
+
+    ;; Validate INT 0x80 entry: record DF=1, check CPL=3, handle SYS_APP_EXIT(2), return 1 for SYS_UI_COMMIT else 0.
+    (def dhw_hal_syscall_prep ((ctx (slice u8 mut)) (tf (slice u8 mut)) (rflags i64)) -> i64
+      (if (or (< (len ctx) 184) (< (len tf) 160)) (return 0))
+      (if (!= (bit-and rflags 1024) 0) (put-u32! ctx 172 1))
+      (if (!= (bit-and (load-u64 tf 128) 3) 3)
+        (progn (put-u64! tf 112 -1) (return 0)))
+      (let* ((num i64 (load-u64 tf 112)))
+        (if (= num 1) (return 1))
+        (if (= num 2)
+          (progn
+            (put-u32! ctx 124 1)
+            (put-u32! ctx 168 (bit-and (load-u64 tf 72) 4294967295))
+            (return 2)))
+        (put-u64! tf 112 -1)
+        (return 0)))
+
+    ;; Secure-zero Ring-3 stack and surface and install SysV exit trampoline at top of stack.
+    (def dhw_hal_r3_prep_stack ((stk (slice u8 mut)) (surf (slice u8 mut)) (tramp_pa i64)) -> i64
+      (let* ((_1 i64 (call-leaf dhw_hal_secure_zero stk))
+             (_2 i64 (call-leaf dhw_hal_secure_zero surf)))
+        (if (>= (len stk) 8) (put-u64! stk (- (len stk) 8) tramp_pa))
+        (return 0)))
+
+    ;; Secure-zero Ring-3 stack and surface after Ring-3 return or fault containment.
+    (def dhw_hal_r3_scrub ((stk (slice u8 mut)) (surf (slice u8 mut))) -> i64
+      (let* ((_1 i64 (call-leaf dhw_hal_secure_zero stk))
+             (_2 i64 (call-leaf dhw_hal_secure_zero surf)))
+        (return 0)))))

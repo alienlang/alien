@@ -39,12 +39,6 @@ static inline _Noreturn void sys_exit(i64 code) {
     sys1(SYS_EXIT, (u64)code);
     for (;;) __asm__ volatile("ud2");
 }
-static inline size_t u_strlen(const char *s) {
-    size_t n = 0;
-    while (s[n]) ++n;
-    return n;
-}
-static inline void u_print(const char *s) { sys3(SYS_CONSOLE_WRITE, CAP_CONSOLE, (u64)(uintptr_t)s, u_strlen(s)); }
 
 /* FPU state captured by user_start.S before the first user instruction touches it. */
 struct entry_fpu {
