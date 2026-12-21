@@ -494,13 +494,12 @@
     (and (pairp dsts) (equal (nth 1 (car dsts)) "f64")
          (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.bitcast")
          (xa-air-opt-licm-no-vars-p (xa-air-inst-args ins)))))
-;; Walks the loop body in RPO; only the header starts with an open load prefix.
+;; Walks the loop body in RPO; only the header starts with an open load prefix (`cold` or `no-licm` skips non-consts).
 (def- xa-air-opt-licm-sel-blks (bids hdr bm blocks cx st)
   (if (null bids)
     st
-    (let* ((b (car bids))
-           (insts (get bm b))
-           (cold (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "cold")))
+    (let* ((b (car bids)) (insts (get bm b)) (at (xa-air-blk-attrs (vec-ref blocks b)))
+           (cold (or (xa-air-opt-licm-tag-p at "cold") (xa-air-opt-licm-tag-p at "no-licm"))))
       (xa-air-opt-licm-sel-blks (cdr bids) hdr bm blocks cx
         (xa-air-opt-licm-sel-insts insts 0 (vec-len insts) cx st (fx= b hdr) cold)))))
 ;; Adds the variable operands of an instruction to a name set.
@@ -2320,6 +2319,7 @@
     (if (or (fx< nb 4)
             (not (or (xa-air-v-has-attr-p attrs "loop-opt") (xa-air-v-has-attr-p attrs "no-tc")
                      (xa-air-v-has-attr-p attrs "noguard")))
+            (not (xa-air-ni-has-1i64-p blocks 0 nb))
             (not (xa-air-ni-has-cand-br-p blocks 0 nb (xa-air-fn-blkidx fn))))
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn)) (valtbl (xa-air-fn-valtbl fn))

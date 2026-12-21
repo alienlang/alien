@@ -552,7 +552,7 @@
     (routine "rt_b_bytes_ascii_upcase" 6 97)
     (routine "rt_b_bytes_ascii_downcase" 6 65)
     (parse-s "rt_w1d_xxh_entry" ((s val) (start val) (end val) (seed val) (mode i64)) (val) (attrs noguard)
-      "(routine\"rt_w1d_xxh_entry\"((s val)(start val)(end val)(seed val)(mode i64))val($x9(ws(val->i64 s)tg(and(val->i64 s)7)ta(and(val->i64 start)7)tb(and(val->i64 end)7)tk(and(val->i64 seed)7)slen 0 poff 14)(if(== tg 2)(set! slen($x6 ws 6))(if(and(== tg 5)(==(and($x6 ws -5)248)248))(progn(set! slen($x6 ws 3))(set! poff 11))(tailcall\"rt_w1d_err_not_str_val\")))(if(or(or(and(!= ta 0)(!= ta 6))(and(!= tb 0)(!= tb 6)))(and(!= tk 0)(!= tk 6)))(tailcall\"rt_w1d_err_not_num_val\"))($x12(or ta tb)(tailcall\"rt_prim_oob_val\"))($x9(lo(sar(val->i64 start)3)hi(sar(val->i64 end)3))(if(or(or(< lo 0)(< hi lo))(> hi slen))(tailcall\"rt_prim_oob_val\"))($x9(k(if(== tk 0)(sar(val->i64 seed)3)(call\"rt_w1d_val_to_low_u64\"seed)))(if(==(tc-load sandbox)2)(call-void\"rt_w1d_sb_charge\"(+ 1(shr(- hi lo)6))))(let((p ptr(i64->ptr(+(val->i64 s)(+ lo poff)))))($x14(== mode 0)(fix-word(shl(call\"rt_w1d_xxh32_core\"p(- hi lo)(and k 4294967295))3)))($x9(h(call\"rt_w1d_xxh64_core\"p(- hi lo)k -7046029288634856825 -4417276706812531889))($x14(== mode 2)(fix-word(shl(and h 4294967295)3)))(tailcall\"rt_w1d_u64_to_val\"h)))))))")
+      "(routine\"rt_w1d_xxh_entry\"((s val)(start val)(end val)(seed val)(mode i64))val($x9(ws(val->i64 s)tg(and(val->i64 s)7)ta(and(val->i64 start)7)tb(and(val->i64 end)7)tk(and(val->i64 seed)7)slen 0 poff 14)(if(== tg 2)(set! slen($x6 ws 6))(if(and(== tg 5)(==(and($x6 ws -5)248)248))(progn(set! slen($x6 ws 3))(set! poff 11))(tailcall\"rt_w1d_err_not_str_val\")))(if(or(or(and(!= ta 0)(!= ta 6))(and(!= tb 0)(!= tb 6)))(and(!= tk 0)(!= tk 6)))(tailcall\"rt_w1d_err_not_num_val\"))($x12(or ta tb)(tailcall\"rt_prim_oob_val\"))($x9(lo(sar(val->i64 start)3)hi(sar(val->i64 end)3))(if(or(or(< lo 0)(< hi lo))(> hi slen))(tailcall\"rt_prim_oob_val\"))($x9(k(if(== tk 0)(sar(val->i64 seed)3)(call\"rt_w1d_val_to_low_u64\"seed)))(if(==(tc-load sandbox)2)(call-void\"rt_w1d_sb_charge\"(+ 1(shr(- hi lo)6))))(let((p ptr(i64->ptr(+(val->i64 s)(+ lo poff)))))($x14(== mode 0)(fix-word(shl(call\"rt_w1d_xxh32_core\"p(- hi lo)(and k 4294967295))3)))($x9(h(call\"rt_w1x_xxh64_avx\"p(- hi lo)k -7046029288634856825 -4417276706812531889))($x14(== mode 2)(fix-word(shl(and h 4294967295)3)))(tailcall\"rt_w1d_u64_to_val\"h)))))))")
     (routine "rt_b_bytes_xxh32" 7 0)
     (routine "rt_b_bytes_xxh64" 7 1)
     (routine "rt_b_bytes_xxh64_low" 7 2)
@@ -940,7 +940,27 @@
     (parse-s "rt_b_u8_vec_swizzle16" ((dst val) (doff val) (src val) (soff val) (mask val) (moff val)) (val) (attrs noguard)
       "(routine\"rt_b_u8_vec_swizzle16\"((dst val)(doff val)(src val)(soff val)(mask val)(moff val))->(val)(attrs noguard)(tailcall\"rt_w1d_u8_swizzle16\"dst doff src soff mask moff 0))")
     (parse-s "rt_fbip_u8_vec_swizzle16" ((dst val) (doff val) (src val) (soff val) (mask val) (moff val)) (val) (attrs noguard)
-      "(routine\"rt_fbip_u8_vec_swizzle16\"((dst val)(doff val)(src val)(soff val)(mask val)(moff val))->(val)(attrs noguard)(tailcall\"rt_w1d_u8_swizzle16\"dst doff src soff mask moff 1))")))
+      "(routine\"rt_fbip_u8_vec_swizzle16\"((dst val)(doff val)(src val)(soff val)(mask val)(moff val))->(val)(attrs noguard)(tailcall\"rt_w1d_u8_swizzle16\"dst doff src soff mask moff 1))")
+    (parse-s "rt_w1x_xxh64_avx" ((p ptr) ($x7 n k p1 p2)) (i64) (attrs noguard)
+      "(routine\"rt_w1x_xxh64_avx\"((p ptr)($x7 n k p1 p2))->(i64)(attrs noguard)(impl(windows(tailcall
+  \"rt_w1d_xxh64_core\"p n k p1 p2))(x86-64(if(or(< n 128)(==($x6(sym-addr\"rt_has_avx2_fma\")0)0))(tailcall
+  \"rt_w1d_xxh64_core\"p n k p1 p2))(let*((raw ptr(alloca 192))(cur ptr(i64->ptr(and(+(ptr->i64 raw)63)-64)))
+  (nxt ptr(ptr+ cur 64))(q ptr p)($x2 v1($x40 k p1 p2)v2(+ k p2)v3 k v4(- k p1)c(shr n 6)h 0 m(and n 31)))(if
+  (!=($x6(sym-addr\"rt_has_avx512vl_dq\")0)0)(let((zp2(vec i64 8)(vbcast(vec i64 8)p2)))(vstore(vec i64 8)cur
+  0(vmul(vload(vec i64 8)q 0)zp2))(set! q(ptr+ q 64))($x24 c 1)(while(> c 0)(vstore(vec i64 8)nxt 0(vmul(
+  vload(vec i64 8)q 0)zp2))(-48 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56)(let((sw ptr cur))(set! cur nxt
+  )(set! nxt sw))(set! q(ptr+ q 64))($x24 c 1))(-48 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56))(let((yp2(
+  vec i64 4)(vbcast(vec i64 4)p2)))(vstore(vec i64 4)cur 0(vmul(vload(vec i64 4)q 0)yp2))(vstore(vec i64 4)
+  cur 32(vmul(vload(vec i64 4)q 32)yp2))(set! q(ptr+ q 64))($x24 c 1)(while(> c 0)(vstore(vec i64 4)nxt 0(
+  vmul(vload(vec i64 4)q 0)yp2))(vstore(vec i64 4)nxt 32(vmul(vload(vec i64 4)q 32)yp2))(-48 v1 0 v2 8 v3 16
+  v4 24 v1 32 v2 40 v3 48 v4 56)(let((sw ptr cur))(set! cur nxt)(set! nxt sw))(set! q(ptr+ q 64))($x24 c 1))(
+  -48 v1 0 v2 8 v3 16 v4 24 v1 32 v2 40 v3 48 v4 56)))(vzeroupper)($x12(and n 32)(progn(-49 v1 0 v2 8 v3 16
+  v4 24)(set! q(ptr+ q 32))))(set! h($x40(79 v1 1 63)(79 v2 7 57)(+(79 v3 12 52)(79 v4 18 46))))(-50 v1 v2 v3
+  v4)($x23 h n)(while(>= m 8)($x9(w(*(load i64 q 0)p2))($x10 h(xor h(*(79 w 31 33)p1))h($x22(79 h 27 37)p1
+  -8796714831421723037)))(set! q(ptr+ q 8))($x24 m 8))($x11(>= m 4)($x10 h(xor h(*($x29 q 0)p1))h($x22(79 h
+  23 41)p2 1609587929392839161)q(ptr+ q 4))($x24 m 4))(while(> m 0)($x10 h(xor h(*($x5 q 0)
+  2870177450012600261))h(*(79 h 11 53)p1)q(ptr+ q 1))($x24 m 1))($x10 h(*(xor h(shr h 33))p2)h(*(xor h(shr h
+  29))1609587929392839161))(ret(xor h(shr h 32)))))(portable(tailcall\"rt_w1d_xxh64_core\"p n k p1 p2))))")))
 
 ;; Compact SIMD mask-f64 routines (part 1).
 (def- xa-air-rt-w1d-mgrp-1 ()
@@ -952,11 +972,13 @@
 
 ;; Combined numeric template table for w1_data_bytes routines (exported for lazy on-demand expansion).
 (def xa-air-rt-w1d-bytes-ntbl ()
-  (append (xa-air-rt-w1d-bntmpl-1)
+  ;; id 48 (__V__ __N__) -> (($x23 __V__ (load i64 cur __N__)) ($x9 (t (shr __V__ 33)) (set! __V__ (* ...))))
+  (cons '(48 (__V__ __N__) (($x23 __V__ (load i64 cur __N__)) ($x9 (t (shr __V__ 33)) (set! __V__ (* ($x28 __V__ 31 t) p1)))))
+    (append (xa-air-rt-w1d-bntmpl-1)
       (append (xa-air-rt-w1d-bntmpl-2)
       (append (xa-air-rt-w1d-bntmpl-3)
       (append (xa-air-rt-w1d-bntmpl-4)
-      (xa-air-rt-w1d-bntmpl-5))))))
+      (xa-air-rt-w1d-bntmpl-5)))))))
 
 ;; Raw compact Group E bytes, typed-vector, and SIMD routine list.
 (def- xa-air-rt-w1d-bgrp-all ()
