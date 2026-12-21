@@ -50,20 +50,25 @@
 (def xa-be-wasm-nf-fatal-rt-p (nm)
   (xa-set-has nm " rt_err_i64_val rt_err_not_num rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_wasm_error_str rt_b_error_str rt_prim_oob rt_prim_oob_val rt_div_zero rt_err_i32_rng rt_err_u8_rng rt_err_not_str rt_err_not_str_val rt_w1d_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_len_type rt_err_str_big rt_err_str_big_val rt_err_vsz rt_err_type_val rt_err_pair_val rt_err_not_num_val rt_err_i64raw_ovf rt_err_f64_int rt_err_arena_depth rt_fatal_str rt_sb_cap_err rt_ffi_trap_msg rt_gc_oom rt_ffi_sb_cap_val rt_ffi_sb_cap_i64 "))
 ;; Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
-(def- xa-be-wasm-nf-scan-insts (insts i n cold-p known nogc rts ab ac hb hc)
+(def- xa-be-wasm-nf-scan-insts (insts i n self cold-p known nogc rts ab ac hb hc)
   (if (fx>= i n) (list ab ac hb hc)
     (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))))
       (if (not (xa-be-a64-ev-call-op-p op))
-        (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc rts ab ac hb hc)
-        (let* ((dir-p (or (equal op "call") (equal op "call.u") (equal op "call.rt")))
-               (nm (if dir-p (xa-air-v-callee-name (xa-air-inst-args ins)) nil))
+        (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n self cold-p known nogc rts ab ac hb hc)
+        (let* ((sys-p (equal op "l.sys"))
+               (dir-p (or (equal op "call") (equal op "call.u") (equal op "call.rt") sys-p))
+               (nm0 (cond (sys-p (cat "rt_wasm_sys_" (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins))))))
+                          (dir-p (xa-air-v-callee-name (xa-air-inst-args ins)))
+                          (t nil)))
+               (nm (if (equal nm0 "rt_gc_entry") "rt_gc_run" nm0))
                (known-p (and dir-p (stringp nm) (not (null (get known nm)))))
                (rt-leaf (and dir-p (stringp nm)
-                             (or (and (not known-p) (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm)))
+                             (or (and (equal self "rt_wasm_gc_compact") (equal nm "rt_wasm_gc_compact"))
+                                 (and (not known-p) (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm)))
                                  (and (equal op "call.rt")
                                       (or (xa-be-wasm-rt-nogc-p nm) (xa-be-wasm-nf-fatal-rt-p nm) (and (mapp rts) (not (null (get rts nm)))))))))
                (cwrap-sp (and cold-p (xa-be-wasm-safepoint-p ins nogc))))
-          (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc rts
+          (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n self cold-p known nogc rts
             (or ab (and (not rt-leaf) (not known-p))) (if (and known-p (not rt-leaf)) (cons nm ac) ac)
             (if cwrap-sp hb (or hb (and (not rt-leaf) (not known-p)))) (if (or cwrap-sp rt-leaf (not known-p)) hc (cons nm hc))))))))
 ;; Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
@@ -90,13 +95,13 @@
         ((equal op "tailcall.clo") (list t ac t hc tc))
         (t (list ab ac hb hc tc))))))
 ;; Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
-(def- xa-be-wasm-nf-scan-blks (blks i n fn-res no-tc-p mc known nogc rts ab ac hb hc tc)
+(def- xa-be-wasm-nf-scan-blks (blks i n self fn-res no-tc-p mc known nogc rts ab ac hb hc tc)
   (if (fx>= i n) (list ab ac hb hc tc)
     (let* ((b (xa-air-v-blk-at blks i)) (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold"))
            (insts (xa-air-blk-insts b))
-           (r1 (xa-be-wasm-nf-scan-insts insts 0 (xa-air-v-ninsts insts) cold-p known nogc rts ab ac hb hc))
+           (r1 (xa-be-wasm-nf-scan-insts insts 0 (xa-air-v-ninsts insts) self cold-p known nogc rts ab ac hb hc))
            (r2 (xa-be-wasm-nf-scan-term (xa-air-blk-term b) fn-res no-tc-p mc known rts (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) tc)))
-      (xa-be-wasm-nf-scan-blks blks (fx+ i 1) n fn-res no-tc-p mc known nogc rts (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 4 r2)))))
+      (xa-be-wasm-nf-scan-blks blks (fx+ i 1) n self fn-res no-tc-p mc known nogc rts (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 4 r2)))))
 ;; Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
 (def- xa-be-wasm-nf-summaries (fns known nogc no-tc-p mc acc)
   (if (null fns)
@@ -107,7 +112,7 @@
            (rt-set (get mc "rt-set"))
            (rts (if (and (mapp rt-set) (null (get rt-set fnm))) (get mc "rt-safe") nil))
            (blks (xa-air-fn-blocks f))
-           (r (xa-be-wasm-nf-scan-blks blks 0 (xa-air-v-nblks blks) fn-res no-tc-p mc known nogc rts nil nil nil nil nil)))
+           (r (xa-be-wasm-nf-scan-blks blks 0 (xa-air-v-nblks blks) fnm fn-res no-tc-p mc known nogc rts nil nil nil nil nil)))
       (xa-be-wasm-nf-summaries (cdr fns) known nogc no-tc-p mc (cons (cons fnm r) acc)))))
 ;; True when every callee name in `cs` is present in set `prev`.
 (def- xa-be-wasm-nf-all-in-p (cs prev)
@@ -149,9 +154,9 @@
            (cs (if use-hot (nth 4 s) (nth 2 s))))
       (xa-be-wasm-nf-step-raw (cdr sums) prev use-hot
         (if (and (not bad) (xa-be-wasm-nf-all-in-p cs prev)) (put acc nm t) acc)))))
-;; Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d3)` for Wasm32 shadow-frame
-;; elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d3` needs zero
-;; `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
+;; Inter-procedural acyclic bounded-depth non-tail call sets for Wasm32 shadow-frame elision (with zero-weight
+;; tail-edge closure so mixed call/tailcall cycles keep frames): returns `(hot-d0 hot-d2 all-d3)` normally, or
+;; `(hot-d0 hot-d2 all-d3 all-d5 all-d6 all-d12)` when `--wasm-no-eh` is set (`all-d5` user `<= 640`, `all-d6`/`all-d12` rt).
 (def xa-be-wasm-noframe-nat-set (fns nogc mc)
   (let* ((known (xa-be-wasm-fn-name-set fns (map)))
          (no-tc-p (xa-be-wasm-o mc "no-tail-call"))
@@ -163,7 +168,18 @@
          (d3 (xa-be-wasm-nf-step sums d2 nil trev))
          (hd0 (xa-be-wasm-nf-step sums (map) t trev))
          (hd2 (xa-be-wasm-nf-step sums d1 t trev)))
-    (list hd0 hd2 d3)))
+    (if (not (xa-be-wasm-o mc "no-eh"))
+      (list hd0 hd2 d3)
+      (let* ((d4 (xa-be-wasm-nf-step sums d3 nil trev))
+             (d5 (xa-be-wasm-nf-step sums d4 nil trev))
+             (d6 (xa-be-wasm-nf-step sums d5 nil trev))
+             (d7 (xa-be-wasm-nf-step sums d6 nil trev))
+             (d8 (xa-be-wasm-nf-step sums d7 nil trev))
+             (d9 (xa-be-wasm-nf-step sums d8 nil trev))
+             (d10 (xa-be-wasm-nf-step sums d9 nil trev))
+             (d11 (xa-be-wasm-nf-step sums d10 nil trev))
+             (d12 (xa-be-wasm-nf-step sums d11 nil trev)))
+        (list hd0 hd2 d3 d5 d6 d12)))))
 ;; Count safepoints in `insts[i..n)` under `nogc`, short-circuiting above `lim`.
 (def- xa-be-wasm-insts-sp-cnt (insts i n nogc acc lim)
   (cond
@@ -1041,20 +1057,25 @@
          (np-pad (if (fx> np 4) (fx* 2 (fx- np 4)) 0))
          (nat0 (if (nth 4 scan) (xa-be-wasm-native-reserve (fx+ np (fx+ np-pad (fx+ (xa-list-len temps) est-loc)))) 0))
          (nf-sets (get mc "noframe-nat"))
-         (no-nat-pure (and (fx= (fx+ k s) 0) (fx= r 0) (not (nth 3 scan))
-                           (fx<= nat0 2048) (pairp nf-sets) (not (null (get (nth 2 nf-sets) fn-nm)))))
+         (fpp (and (nth 3 scan) (not (equal fn-nm "rt_w1s_gc_scan_all_roots"))))
+         (no-nat-pure (and (fx= (fx+ k s) 0) (fx= r 0) (not fpp) (pairp nf-sets)
+                           (or (and (fx<= nat0 2048) (not (null (get (nth 2 nf-sets) fn-nm))))
+                               (and (xa-be-wasm-o mc "no-eh")
+                                    (or (and (fx<= nat0 640) (not (null (get (nth 3 nf-sets) fn-nm))))
+                                        (and rt-p (fx<= nat0 2560) (not (null (get (nth 4 nf-sets) fn-nm))))
+                                        (and rt-p (fx<= nat0 640) (not (null (get (nth 5 nf-sets) fn-nm)))))))))
          (cw-nf-ok (and (pairp nf-sets)
                         (or (not (null (get (nth 0 nf-sets) fn-nm)))
                             (and (fx<= nat0 2048) (not (null (get (nth 1 nf-sets) fn-nm)))))))
          (cold-wrap (and (not no-nat-pure) (not rt-p) (fx> k 0) (fx= s 0) (fx= r 0)
-                         (not (nth 3 scan)) (not has-hnd) cw-nf-ok
+                         (not fpp) (not has-hnd) cw-nf-ok
                          (xa-be-wasm-all-sp-cold-p blks 0 nb (get mc "nogc") 0 (if (xa-be-wasm-o mc "compact") 3 1000000))))
          (nat (if no-nat-pure 0 nat0))
          (srm1 (if cold-wrap (map) srm))
          (trees (if (and cold-wrap (fx> (map-len srm) 0)) (xa-be-wasm-build-trees blks nb kc srm1 (car sl)) trees0))
-         (framed (if cold-wrap nil (or (fx> (fx+ k s) 0) (fx> r 0) (nth 3 scan) (fx> nat 0))))
+         (framed (if cold-wrap nil (or (fx> (fx+ k s) 0) (fx> r 0) fpp (fx> nat 0))))
          (ng (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
-         (ssp-only (and framed (not has-hnd) (not (nth 3 scan)) (fx= (fx+ k s) 0) (fx= r 0) (fx> nat 0)
+         (ssp-only (and framed (not has-hnd) (not fpp) (fx= (fx+ k s) 0) (fx= r 0) (fx> nat 0)
                         (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_nat_ng" "__wasm_pro_nat") mc)))
                         (not (null (xa-be-wasm-fn-info "__wasm_epi" mc)))
                         (not (null (xa-be-wasm-fn-info "__wasm_epi1" mc)))
@@ -1072,8 +1093,8 @@
       (xa-be-wasm-mput "name" fn-nm)
       (xa-be-wasm-mput "valtbl" valtbl)
       (xa-be-wasm-mput "b01" (xa-be-wasm-b01-blks blks 0 nb (map)))
-      (xa-be-wasm-mput "zext-ld" (if (and (xa-be-wasm-o mc "o2") (not fn-cmp) (not rt-p)) (xa-be-wasm-zext-only-loads fn) nil))
-      (xa-be-wasm-mput "sttr-m" (if (and (nth 5 scan) (xa-be-wasm-o mc "o2") (not fn-cmp) (not rt-p)) (xa-be-x64-store-only-truncs-set fn) nil))
+      (xa-be-wasm-mput "zext-ld" (if (or (xa-be-wasm-o mc "o2") fn-cmp) (xa-be-wasm-zext-only-loads fn) nil))
+      (xa-be-wasm-mput "sttr-m" (if (and (nth 5 scan) (or (xa-be-wasm-o mc "o2") fn-cmp)) (xa-be-x64-store-only-truncs-set fn) nil))
       (xa-be-wasm-mput "kconst" kc)
       (xa-be-wasm-mput "tree" trees)
       (xa-be-wasm-mput "vpair-pos" (car vpair)) (xa-be-wasm-mput "dead-add16" (cdr vpair))
@@ -2923,74 +2944,3 @@
         (xa-be-wasm-flip-select-blks blks (fx+ b 1) nb uc
           (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                   (xa-be-wasm-flips-rw is 0 n flips nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc) t)))))
-
-;; Object scanner (`rt_w1s_gc_scan_obj_2gen`), O(V+E) zero-alloc intrusive-header marker
-;; (`rt_wasm_gc_mark_all`), free-list interval remover (`rt_wasm_gc_fl_take`), and embedded FFI helpers.
-(def xa-be-wasm-diet-gc-mark-routines (fast-p)
-  (cat
-    "(routine \"rt_w1s_gc_scan_obj_2gen\" ((p i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> (i64) (attrs noguard wasm-unchecked) "
-    "(let* ((pp ptr (i64->ptr p)) (hdr i64 (load i64 pp 0)) (k i64 (and (shr hdr 3) 31)) (totb i64 (shr hdr 8)) (sb i64 16) (se i64 totb)) "
-    "(if (!= k 29) (progn (set! sb (select (== k 4) 32 (select (and (shr 2105344 k) 1) 16 8))) "
-    "(set! se (if (== k 13) (+ 16 (shl (load i64 pp 8) 3)) (select (== k 4) totb (select (and (shr 2097154 k) 1) 24 (select (and (shr 38306088 k) 1) 16 0))))))) "
-    "(if (u< sb se) (call-void \"rt_w1s_gc_scan_range_2gen\" (+ p sb) (+ p se) ns ne os oe to_slot is_maj)) (ret (+ p (select (== totb 0) 8 totb))))) "
-    ;; Intrusive gray-list marker (`< 1 GiB` heap objects), tracking live end high-water marks `(hn, ho)` into `+144/+152`.
-    "(routine \"rt_wasm_gc_mark_all\" ((ns i64) (cur_hp i64) (os i64) (ob i64)) -> () (attrs noguard wasm-unchecked) "
-    (if fast-p
-      (cat "(let* ((gh ptr (alloca 24)) (gh_p i64 (ptr->i64 gh)) (nsz i64 (select (u> cur_hp ns) (- cur_hp ns) 0)) (osz i64 (select (u> ob os) (- ob os) 0))) "
-           "(store i64 gh 0 0) (store i64 gh 8 0) (store i64 gh 16 0) (call-void \"rt_w1s_gc_scan_all_roots\" (tc-load base) ns cur_hp os ob gh_p 4 0) "
-           "(let ((p i64 (load i64 gh 0)) (hn i64 (load i64 gh 8)) (ho i64 (load i64 gh 16))) (while (!= p 0) "
-           "(let* ((pp ptr (i64->ptr p)) (g i64 (load i64 pp 0)) (k i64 (and (shr g 3) 31)) (totb i64 (shl (and (shr g 8) 134217727) 3)) (sb i64 8) (se i64 24)) "
-           "(set! p (shl (shr g 35) 3)) (store i64 pp 0 (or (or (shl totb 8) (and g 248)) 1)) "
-           "(if (!= k 1) (if (== k 13) (progn (set! sb 16) (set! se (+ 16 (shl (load i64 pp 8) 3)))) "
-           "(progn (set! sb (select (== k 4) 32 (select (or (== k 29) (== k 21)) 16 8))) (set! se (select (or (== k 29) (== k 4)) totb (select (== k 21) 24 (select (and (shr 38306088 k) 1) 16 0))))))) "
-           "(set! sb (+ (ptr->i64 pp) sb)) (set! se (+ (ptr->i64 pp) se)) (while (u< sb se) (let* ((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7))) "
-           "(if (u< (- tg 1) 6) (let* ((obj i64 (- ov tg)) (in_n i64 (u< (- obj ns) nsz))) (if (or in_n (u< (- obj os) osz)) "
-           "(let* ((op ptr (i64->ptr obj)) (hdr i64 (load i64 op 0))) (if (== (and hdr 1) 0) (let ((oe i64 (+ obj (shr hdr 8)))) "
-           "(if in_n (if (u> oe hn) (set! hn oe)) (if (u> oe ho) (set! ho oe))) (if (== (and (shr 577282362 (and (shr hdr 3) 31)) 1) 0) (store i64 op 0 (or hdr 1)) "
-           "(progn (store i64 op 0 (or (or (or 1 (and hdr 248)) (shl (shr hdr 11) 8)) (shl (shr p 3) 35))) (set! p obj)))))))))) (set! sb (+ sb 8))))) "
-           "(let ((sc ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 144)))) (store i64 sc 0 hn) (store i64 sc 8 ho))))) ")
-      (cat "(let* ((gh ptr (alloca 8)) (gh_p i64 (ptr->i64 gh))) (store i64 gh 0 0) (call-void \"rt_w1s_gc_scan_all_roots\" (tc-load base) ns cur_hp os ob gh_p 4 0) "
-           "(let ((p i64 (load i64 gh 0))) (while (!= p 0) (let* ((pp ptr (i64->ptr p)) (g i64 (load i64 pp 0))) "
-           "(store i64 gh 0 (shl (shr g 35) 3)) (store i64 pp 0 (or (or (shl (and (shr g 8) 134217727) 11) (and g 248)) 1)) "
-           "(call \"rt_w1s_gc_scan_obj_2gen\" p ns cur_hp os ob gh_p 4) (set! p (load i64 gh 0))))))) "))
-
-    "(routine \"rt_wasm_gc_fl_take\" ((lo i64) (hi i64)) -> () (attrs noguard wasm-unchecked) "
-    "(let* ((prev i64 (sym-addr \"rt_wasm_mm_free\")) (cur i64 (load i64 (i64->ptr prev) 0))) "
-    "(while (!= cur 0) (let ((nxt i64 (load i64 (i64->ptr cur) 0))) "
-    "(if (u< (- cur lo) (- hi lo)) (store i64 (i64->ptr prev) 0 nxt) (set! prev cur)) (set! cur nxt))))) "
-    "(routine \"rt_wasm_rem_drop\" ((maj i64)) -> () (attrs noguard wasm-unchecked) "
-    "(let ((rb i64 (tc-load remset-buf)) (rc i64 (tc-load remset-cap))) "
-    "(if (!= rb 0) (call-void \"rt_wasm_gc_trim_hi\" rb (+ rb (shl rc 3)) 0)) "
-    "(tc-store remset-buf 0) (tc-store remset-cap 0) (tc-store remset-count 0) (if (!= maj 0) (tc-store is-major 1)))) "
-    "(routine \"rt_wasm_fl_put\" ((head i64) (h i64) (end i64) (bc i64)) -> (i64) (attrs noguard wasm-unchecked) "
-    "(let* ((pp i64 head) (p i64 head) (c i64 (load i64 (i64->ptr head) 0)) (a i64 h)) "
-    "(while (u< (- c 1) (- h 1)) (set! pp p) (set! p c) (set! c (load i64 (i64->ptr c) 0))) "
-    "(let ((pe i64 (select (== p head) 0 (+ p (load i64 (i64->ptr p) 8))))) "
-    "(if (or (u> pe h) (u< (- c 1) (- end 1))) (ret 0)) "
-    "(if (== c end) (let ((cp ptr (i64->ptr c))) (set! end (+ c (load i64 cp 8))) (set! c (load i64 cp 0)))) "
-    "(if (== pe h) (progn (store i64 (i64->ptr h) 8 0) (set! a p) (set! p pp))) "
-    "(let ((ex i64 (- 0 bc)) (ap ptr (i64->ptr a)) (r i64 0)) "
-    "(if (and (< bc 0) (== a (+ ex 16)) (== end (load i64 (i64->ptr ex) 8))) "
-    "(progn (store i64 ap 8 0) (set! r 1)) "
-    "(let ((bcp ptr (i64->ptr bc))) (if (and (> bc 0) (== end (load i64 bcp 0))) (store i64 bcp 0 a) "
-    "(progn (store i64 ap 0 c) (store i64 ap 8 (- end a)) (set! c a))))) "
-    "(store i64 (i64->ptr p) 0 c) (ret r))))) "
-    "(routine \"rt_wasm_ffi_free\" ((p i64) (n i64)) -> () (attrs noguard wasm-unchecked) "
-    "(let ((mb i64 (sym-addr \"rt_wasm_mmap_base\"))) "
-    "(if (or (u< p (+ mb 32)) (!= (and p 15) 0) (u> n 4294901700)) (ret)) "
-    "(let* ((h i64 (- p 16)) (sz i64 (select (<= n 0) 32 (and (+ n 31) -16))) (sz1 i64 (or sz 1)) (end i64 (+ h sz)) (fe i64 0) (fee i64 0)) "
-    "(if (u> sz 2032) "
-    "(let* ((e i64 (- h 16)) (ep2 ptr (i64->ptr e)) (ee i64 (+ e (and (+ sz 4111) -4096))) "
-    "(lhp i64 (+ (sym-addr \"rt_wasm_scratch_cells\") 112)) (mt i64 (shl (call \"rt_wasm_memory_size\") 16))) "
-    "(if (or (!= (and e 4095) 0) (u> ee mt) (!= (load i64 ep2 8) ee) (!= (load i64 ep2 24) sz1)) (ret)) "
-    "(let* ((pp i64 (load i64 ep2 16)) (ppp ptr (i64->ptr pp))) "
-    "(if (or (and (!= pp lhp) (or (u>= (- pp mb) (- mt mb)) (!= (and pp 4095) 0))) (!= (load i64 ppp 0) e)) (ret)) "
-    "(let ((nx i64 (load i64 ep2 0))) (store i64 ppp 0 nx) (if (!= nx 0) (store i64 (i64->ptr nx) 16 pp)) "
-    "(store i64 ep2 8 0) (store i64 ep2 16 0) (store i64 ep2 24 0) (set! fe e) (set! fee ee)))) "
-    "(let* ((ep i64 (sym-addr \"rt_wasm_ffi_extent\")) (extent i64 (load i64 (i64->ptr ep) 0))) "
-    "(while (and (!= extent 0) (or (u< h (+ extent 16)) (u> end (load i64 (i64->ptr extent) 8)))) "
-    "(set! ep extent) (set! extent (load i64 (i64->ptr extent) 0))) "
-    "(if (or (== extent 0) (!= (load i64 (i64->ptr h) 8) sz1) "
-    "(== (call \"rt_wasm_fl_put\" (sym-addr \"rt_wasm_ffi_free_head\") h end (- 0 extent)) 0)) (ret)) "
-    "(let ((xp ptr (i64->ptr extent))) (store i64 (i64->ptr ep) 0 (load i64 xp 0)) (set! fe extent) (set! fee (load i64 xp 8))))) "
-    "(call \"rt_wasm_fl_put\" (sym-addr \"rt_wasm_mm_free\") fe fee (sym-addr \"rt_wasm_mm_brk\")) (ret)))) "))
