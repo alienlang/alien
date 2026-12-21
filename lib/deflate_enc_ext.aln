@@ -11,24 +11,8 @@
   ;; Packs literal byte b (0..255) directly as a non-negative i32 token for deflate_huff's u8 writer.
   (defmacro lit-tok (b) b)
 
-  ;; Packs a match (ln, dist) into a unified signed 32-bit token, using inline clz for ln <= 10.
-  (defmacro near-match-tok (ln dist)
-    `(if (fx<= ,ln 10)
-       (let* ((__v (fx- ,dist 1)) (__small (fx< __v 4))
-              (__e (if __small 0 (fx- 62 (i64-clz __v))))
-              (__di (if __small __v (fx+ (fx+ (fxshl __e 1) 2) (fxand (fxshr __v __e) 1))))
-              (__extra (if __small 0 (fxand __v (fx- (fxshl 1 __e) 1)))))
-         (fx+ (fxshl (fx- (fx- ,ln 3) 255) 23) (fxor (fxshl __di 13) __extra)))
-       (h/match-sym-u8 ,ln ,dist)))
-
-  ;; Packs a short match (3 <= ln <= 11) directly into a unified signed 32-bit token with zero calls.
-  (defmacro near-match-tok11 (ln dist)
-    `(let* ((__v (fx- ,dist 1)) (__small (fx< __v 4))
-            (__e (if __small 0 (fx- 62 (i64-clz __v))))
-            (__di (if __small __v (fx+ (fx+ (fxshl __e 1) 2) (fxand (fxshr __v __e) 1))))
-            (__extra (if __small 0 (fxand __v (fx- (fxshl 1 __e) 1))))
-            (__li (if (fx= ,ln 11) 8 (fx- ,ln 3))))
-       (fx+ (fxshl (fx- __li 255) 23) (fxor (fxshl __di 13) __extra))))
+  ;; Packs a match (ln, dist) via shared h/near-match-tok (auto-inlined at -O2, shared leaf at -Os!).
+  (defmacro near-match-tok (ln dist) `(h/near-match-tok ,ln ,dist))
 
   ;; Computes 16-bit 5-byte multiplicative hash index into w[53760..119295] from a 56-bit loaded word (1 multiply).
   (defmacro h5-of (w56)
@@ -56,21 +40,11 @@
   (def repeat-hits ((s str) (n i64)) -> i64
     (if (fx< n 32768) 1536 (repeat-hits-8-go s n 0 0 (i64-vec-make 2049 0) 0)))
 
-  ;; Appends framing suffix (e.g. Adler-32 or gzip trailer) onto an encoder !u8-vec and updates its trailer header.
-  (def- append-suffix-u8! ((out !u8-vec) (suffix str)) -> !u8-vec
-    (let ((sl (len suffix)))
-      (if (fx= sl 0) out
-        (let* ((op (h/u8-written out)) (bb (h/u8-next-bb out)) (bc (h/u8-next-bc out))
-               ((o1 !u8-vec) (h/ensure-u8-pad! out op sl 12))
-               ((o2 !u8-vec) (u8-vec-copy-str o1 op suffix)))
-          (h/u8-put-hdr! o2 (fx+ op sl) bb bc)))))
+  ;; Routes framing suffix append to shared deflate_huff helper.
+  (defmacro append-suffix-u8! (out suffix) `(h/append-suffix-u8! ,out ,suffix))
 
-  ;; Appends suffix to final chunk !u8-vec out, freezes via zero-copy FBIP tvec->str, and joins any prior chunks.
-  (def- finish-u8-chunks ((out !u8-vec) (chunks (list str)) (suffix str)) -> str
-    (let* (((o1 !u8-vec) (append-suffix-u8! out suffix))
-           (wr (h/u8-written o1))
-           (tail (h/tvec->str o1 wr)))
-      (if (null chunks) tail (bytes-concat (reverse (cons tail chunks))))))
+  ;; Routes chunk finalization to shared deflate_huff helper.
+  (defmacro finish-u8-chunks (out chunks suffix) `(h/finish-u8-chunks ,out ,chunks ,suffix))
 
   ;; Copies encoded bytes from affine !u8-vec out onto legacy !strbuf sb and returns (values bytes next-bb next-bc).
   (def- finish-sb-from-u8 ((sb !strbuf) (out !u8-vec)) -> (values str i64 i64)
