@@ -1671,12 +1671,20 @@
 (def- xav-fp-put-list ((xs list) (m map)) -> map
   (if (null xs) m (xav-fp-put-list (cdr xs) (put m (car xs) t))))
 
+;; Resolve write-barrier callee (`rt_rem_slot_nomut` iff aliased in an arena-free image).
+(def xav-fp-rem-slot-target ((iset map)) -> str
+  (if (and (not (has iset "rt_rem_slot")) (has iset "rt_rem_slot_nomut")
+           (not (has iset "rt_arena_enter")) (not (has iset "rt_fbip_vec_set")))
+    "rt_rem_slot_nomut" "rt_rem_slot"))
+
 ;; Add backend-synthesized callees for a specific AIR-L opcode symbol `op` into `m`.
-(def- xav-fp-op-syn-targets ((op str) (m map)) -> map
+(def- xav-fp-op-syn-targets ((op str) (rem-tgt str) (m map)) -> map
   (cond
     ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem")) (put m "rt_div_zero" t))
-    ((or (equal op "l.alloc") (equal op "l.alloc.fill")) (put m "rt_alloc" t))
-    ((equal op "h.clo.new") (put m "rt_alloc_clo" t))
+    ((equal op "l.alloc") (put m "rt_alloc" t))
+    ((equal op "l.alloc.fill") (put (put m "rt_alloc" t) rem-tgt t))
+    ((equal op "l.store.wb") (put m rem-tgt t))
+    ((equal op "h.clo.new") (put (put m "rt_alloc_clo" t) rem-tgt t))
     ((or (equal op "call.clo") (equal op "tailcall.clo") (equal op "h.mv.call")) (put m "rt_call_clo" t))
     ((equal op "h.arena.enter") (put m "rt_arena_enter" t))
     ((equal op "h.arena.exit") (put (put m "rt_arena_exit" t) "rt_arena_exit_mv" t))
@@ -1694,42 +1702,41 @@
     ((equal op "l.ftrunc") (put m "rt_soft_f64_trunc" t))
     (t m)))
 
-;; Walk an AIR-L S-expression collecting referenced runtime/user callee symbols and op-synthesized callees into `m`.
-(def- xav-fp-scan-sexp-syms (x (ulbl map) (m map)) -> map
+;; Walk AIR-L S-expression collecting referenced and op-synthesized callees into `m`.
+(def- xav-fp-scan-sexp-syms (x (ulbl map) (rt str) (m map)) -> map
   (cond
     ((pairp x)
      (let ((hd (car x)))
        (cond
          ((and (or (eq hd 'sym) (eq hd 'fn) (eq hd 'label)) (pairp (cdr x)))
-          (let* ((s (str (cadr x))) (ul (get ulbl s))
-                 (m1 (put (if (stringp ul) (put m ul t) m) s t)))
+          (let* ((s0 (str (cadr x))) (ul (get ulbl s0))
+                 (s (if (equal s0 "rt_rem_slot") rt s0))
+                 (m1 (if (equal s0 "rt_rem_slot_nomut") m
+                       (put (if (stringp ul) (put m ul t) m) s t))))
             (cond
               ((equal s "rt_w1d_vec_writable") (put m1 "rt_x64_wr_slow" t))
               ((equal s "rt_w1f_u8_copy_fast") (put m1 "rt_x64_u8_copy_fast" t))
               ((equal s "rt_b_sys_time_ns") (put m1 "rt_x64_sys_time_ns" t))
               (t m1))))
          ((symbolp hd)
-          (xav-fp-scan-sexp-syms (cdr x) ulbl (xav-fp-op-syn-targets (str hd) m)))
-         (t (xav-fp-scan-sexp-syms (cdr x) ulbl (xav-fp-scan-sexp-syms hd ulbl m))))))
-    ((symbolp x)
-     (let* ((s (str x)) (ul (get ulbl s)))
-       (if (stringp ul) (put m ul t) m)))
+          (xav-fp-scan-sexp-syms (cdr x) ulbl rt (xav-fp-op-syn-targets (str hd) rt m)))
+         (t (xav-fp-scan-sexp-syms (cdr x) ulbl rt (xav-fp-scan-sexp-syms hd ulbl rt m))))))
+    ((symbolp x) (let ((ul (get ulbl (str x)))) (if (stringp ul) (put m ul t) m)))
     (t m)))
 
 ;; Collect exact allowed machine callees `Targets(A(f))` for a user AIR-L function.
-(def- xav-fp-air-fn-targets ((air-fn any) (user-lbl-m map)) -> map
-  (let* ((base '("rt_sb_stack_err" "rt_sandbox_fuel_err" "rt_err_type" "rt_err_match_arity" "rt_err_match_fail"
-                 "rt_err_val" "rt_err_pair" "rt_err_not_num"
-                 "rt_err_not_f64" "rt_err_arity" "rt_err_i64raw_ovf" "rt_gc_oom" "rt_err_i64_val"
-                 "rt_b_error" "rt_b_error_str" "rt_prim_oob" "rt_prim_oob_val" "rt_err_user" "rt_sb_cap_err" "rt_err_expects"
-                 "rt_tail_guard" "rt_tail_guard_chk" "rt_rem_slot"))
-         (m0 (xav-fp-put-list base (map))))
-    (xav-fp-scan-sexp-syms air-fn user-lbl-m m0)))
+(def xav-fp-air-fn-targets ((air-fn any) (ulbl map) (iset map)) -> map
+  (let ((base '("rt_sb_stack_err" "rt_sandbox_fuel_err" "rt_err_type" "rt_err_match_arity"
+                "rt_err_match_fail" "rt_err_val" "rt_err_pair" "rt_err_not_num" "rt_err_arity"
+                "rt_err_not_f64" "rt_err_i64raw_ovf" "rt_gc_oom" "rt_err_i64_val" "rt_b_error"
+                "rt_b_error_str" "rt_prim_oob" "rt_prim_oob_val" "rt_err_user" "rt_sb_cap_err"
+                "rt_err_expects" "rt_tail_guard" "rt_tail_guard_chk")))
+    (xav-fp-scan-sexp-syms air-fn ulbl (xav-fp-rem-slot-target iset)
+      (xav-fp-put-list base (map)))))
 
 ;; Collect explicit non-inlined AIR-L direct call targets of `air-fn` (excluding self-tail and inlined predicates) for T2.
-(def- xav-fp-air-explicit-targets (x (self-lbl str) (ulbl map) (iset map) (m map)) -> map
-  (if (not (pairp x))
-    m
+(def xav-fp-air-explicit-targets (x (self-lbl str) (ulbl map) (iset map) (m map)) -> map
+  (if (not (pairp x)) m
     (let ((hd (car x)))
       (cond
         ((and (or (eq hd 'call) (eq hd 'call.u) (eq hd 'call.rt) (eq hd 'tailcall) (eq hd 'tailcall.rt))
@@ -1739,6 +1746,7 @@
                 (lbl (cond
                        ((and (equal lbl0 "rt_w1f_u8_copy_fast") (has iset "rt_x64_u8_copy_fast")) "rt_x64_u8_copy_fast")
                        ((and (equal lbl0 "rt_b_sys_time_ns") (has iset "rt_x64_sys_time_ns")) "rt_x64_sys_time_ns")
+                       ((equal lbl0 "rt_rem_slot") (xav-fp-rem-slot-target iset))
                        (t lbl0)))
                 (inl-p (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable") (equal lbl "rt_w1d_hash_seed")))
                 (self-tail-p (and (or (eq hd 'tailcall) (eq hd 'tailcall.rt)) (equal lbl self-lbl))))
@@ -1752,16 +1760,14 @@
   (if (null edges) m (xav-fp-callee-set (cdr edges) (put m (nth 1 (car edges)) t))))
 
 ;; Check T1 (`Targets(M(f)) subset of Targets(A(f))`) for one user item.
-(def- xav-fp-check-t1-edges ((nm str) (edges list) (allowed map)) -> str
-  (if (null edges)
-    ""
-    (let ((callee (nth 1 (car edges))))
-      (if (has allowed callee)
-        (xav-fp-check-t1-edges nm (cdr edges) allowed)
-        (cat nm ": T1 failure: undocumented machine callee " callee " not in Targets(A(f))")))))
+(def xav-fp-check-t1-edges ((nm str) (edges list) (allowed map)) -> str
+  (if (null edges) ""
+    (let ((c (nth 1 (car edges))))
+      (if (has allowed c) (xav-fp-check-t1-edges nm (cdr edges) allowed)
+        (cat nm ": T1 failure: undocumented machine callee " c " not in Targets(A(f))")))))
 
 ;; Check T2 (`ExplicitTargets(A(f)) subset of Targets(M(f))`) for one user item.
-(def- xav-fp-check-t2-targets ((nm str) (ks list) (m-set map)) -> str
+(def xav-fp-check-t2-targets ((nm str) (ks list) (m-set map)) -> str
   (cond
     ((null ks) "")
     ((has m-set (car ks)) (xav-fp-check-t2-targets nm (cdr ks) m-set))
@@ -1980,7 +1986,8 @@
                           ((not (equal t3e "")) t3e)
                           (miss-air (cat nm ": user item missing verified AIR-L body: " (str (at it 4))))
                           ((eq kd 'user)
-                           (xav-fp-check-t1-edges nm edges (xav-fp-air-fn-targets (get air-m (at it 4)) ulbl)))
+                           (xav-fp-check-t1-edges nm edges
+                             (xav-fp-air-fn-targets (get air-m (at it 4)) ulbl iset)))
                           (t "")))
                    (t2e (if (and (equal t1e "") (eq kd 'user))
                           (xav-fp-check-t2-targets nm

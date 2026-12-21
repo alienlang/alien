@@ -263,6 +263,114 @@
           ((not no-os) (fail "-Os build unexpectedly emitted BMI2 cloned arm"))
           (t 0))))))
 
+;; Replace the second occurrence of `old` in `text` (AIR-L body) with `rep`, or "" when absent.
+(def- replace-second ((text str) (old str) (rep str)) -> str
+  (let* ((i1 (string-find text old 0))
+         (i2 (if (fx< i1 0) -1 (string-find text old (fx+ i1 (len old))))))
+    (if (fx< i2 0) "" (cat (sub text 0 i2) rep (sub text (fx+ i2 (len old)) (len text))))))
+
+;; Verifies arena-free closure + `map-keys` ELFs (`rt_rem_slot_nomut` + `rt_w1s_rem_compact`).
+(def- check-rem-slot-map-keys-image ((comp str) (irv str) (dir str)) -> i64
+  (!fs !fs-ro !exec !io)
+  (let* ((src (cat dir "/wb_mk.aln"))
+         (e1 (cat dir "/wb_mk_o1.elf")) (d1 (cat dir "/wb_mk_o1.dmp"))
+         (e2 (cat dir "/wb_mk_o2.elf")) (d2 (cat dir "/wb_mk_o2.dmp"))
+         (_ (write-file src
+              (cat "(module m_wb_mk (export main)\n"
+                   "  (def- mk ((x i64)) -> (fn () i64) (lambda () (fx+ x 1)))\n"
+                   "  (def main () -> i64\n"
+                   "    (let ((m (put (map) \"k\" 1)))\n"
+                   "      (fx+ (funcall (mk 41)) (len (map-keys m))))))\n")))
+         (c1 (run-out (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src
+                        "--arg" e1 "--arg" d1 "--args" "(nil)") "" "dump wb_mk -O1"))
+         (c2 (if (car c1)
+               (run-out (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src
+                          "--arg" e2 "--arg" d2 "--args" "(t)") "" "dump wb_mk -O2")
+               c1)))
+    (if (not (car c2))
+      (fail (cdr c2))
+      (let* ((t1 (read-file d1)) (t2 (read-file d2))
+             (ok1 (and (s/contains t1 "(rt \"rt_rem_slot_nomut\"")
+                       (s/contains t1 "(rt \"rt_w1s_rem_compact\"")
+                       (s/contains t1 "(call \"rt_rem_slot_nomut\")")))
+             (ok2 (and (s/contains t2 "(rt \"rt_rem_slot_nomut\"")
+                       (s/contains t2 "(rt \"rt_w1s_rem_compact\"")
+                       (s/contains t2 "(call \"rt_rem_slot_nomut\")")))
+             (v1 (run-out (list irv "--air-file" d1 "--image" e1) "" "verify wb_mk -O1"))
+             (v2 (run-out (list irv "--air-file" d2 "--image" e2) "" "verify wb_mk -O2")))
+        (cond
+          ((not ok1) (fail "wb_mk -O1 ELF missing nomut + rt_w1s_rem_compact"))
+          ((not ok2) (fail "wb_mk -O2 ELF missing nomut + rt_w1s_rem_compact"))
+          ((not (car v1)) (fail (cdr v1)))
+          ((not (car v2)) (fail (cdr v2)))
+          (t 0))))))
+
+;; Verifies linked-image T1 handling of `rt_rem_slot_nomut` vs `rt_rem_slot` on real ELFs.
+(def- check-rem-slot-nomut-image ((comp str) (irv str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (if (or (not (sh/file-p comp)) (not (sh/file-p irv)))
+    (progn
+      (print (cat "[SKIP] ipa_ub_bmi2_select_test: built compiler/ir-verify absent "
+                  "(rem-slot image check skipped)"))
+      0)
+    (let* ((s-nm (cat dir "/wb_nomut.aln")) (e-nm (cat dir "/wb_nomut.elf"))
+           (d-nm (cat dir "/wb_nomut.dmp")) (d-fg (cat dir "/wb_forged.dmp"))
+           (d-fs (cat dir "/wb_forged_sym.dmp"))
+           (s-ar (cat dir "/wb_arena.aln")) (e-ar (cat dir "/wb_arena.elf"))
+           (d-ar (cat dir "/wb_arena.dmp"))
+           (_ (write-file s-nm
+                (cat "(module m_wb_nm (export main)\n"
+                     "  (def- mk ((x i64)) -> (fn () i64) (lambda () (fx+ x 1)))\n"
+                     "  (def main () -> i64 (funcall (mk 41))))\n")))
+           (_ (write-file s-ar
+                (cat "(module m_wb_ar (export main)\n"
+                     "  (def- mk ((x i64)) -> (fn () i64) (lambda () (fx+ x 1)))\n"
+                     "  (def main () -> i64 (with-arena (funcall (mk 41)))))\n")))
+           (c-nm (run-out (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" s-nm
+                            "--arg" e-nm "--arg" d-nm "--args" "(t)") "" "dump wb_nomut"))
+           (c-ar (if (car c-nm)
+                   (run-out
+                     (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" s-ar
+                       "--arg" e-ar "--arg" d-ar "--args" "(t)")
+                     "" "dump wb_arena")
+                   c-nm)))
+      (if (not (car c-ar))
+        (fail (cdr c-ar))
+        (let* ((txt-nm (read-file d-nm))
+               (txt-ar (read-file d-ar))
+               (has-nm (and (s/contains txt-nm "(rt \"rt_rem_slot_nomut\"")
+                            (s/contains txt-nm "(call \"rt_rem_slot_nomut\")")))
+               (has-ar (and (s/contains txt-ar "(rt \"rt_rem_slot\"")
+                            (not (s/contains txt-ar "rt_rem_slot_nomut"))))
+               (v-nm (run-out (list irv "--air-file" d-nm "--image" e-nm) "" "verify nomut"))
+               (v-ar (run-out (list irv "--air-file" d-ar "--image" e-ar) "" "verify arena"))
+               (old-clo "(h.clo.new (sym __air_lam_m_wb_nm/mk_0) x)")
+               (new-clo (cat "(call.rt (sym rt_alloc_clo) "
+                             "(sym __air_lam_m_wb_nm/mk_0) (i 0) (i 1) (i 7))"))
+               (forged (replace-second txt-nm old-clo new-clo))
+               (forged-s (if (equal forged "") ""
+                           (replace-second forged "(= (clo0 val) "
+                             (cat "(call.rt (sym rt_rem_slot_nomut) (i 0) (i 0))\n"
+                                  "      (= (clo0 val) "))))
+               (_ (if (not (equal forged "")) (write-file d-fg forged) nil))
+               (_ (if (not (equal forged-s "")) (write-file d-fs forged-s) nil))
+               (r-fg (if (equal forged "") (vec 0 "" "missing AIR-L h.clo.new")
+                       (sh/exec-cmd (list irv "--air-file" d-fg "--image" e-nm) "")))
+               (r-fs (if (equal forged-s "") (vec 0 "" "missing AIR-L h.clo.new stmt")
+                       (sh/exec-cmd (list irv "--air-file" d-fs "--image" e-nm) "")))
+               (fg-out (cat (at r-fg 1) (at r-fg 2)))
+               (fs-out (cat (at r-fs 1) (at r-fs 2)))
+               (t1-msg "T1 failure: undocumented machine callee rt_rem_slot_nomut")
+               (fg-ok (and (not (fx= (at r-fg 0) 0)) (s/contains fg-out t1-msg)))
+               (fs-ok (and (not (fx= (at r-fs 0) 0)) (s/contains fs-out t1-msg))))
+          (cond
+            ((not has-nm) (fail "wb_nomut ELF missing rt_rem_slot_nomut alias"))
+            ((not has-ar) (fail "wb_arena ELF missing rt_rem_slot or leaked nomut"))
+            ((not (car v-nm)) (fail (cdr v-nm)))
+            ((not (car v-ar)) (fail (cdr v-ar)))
+            ((not fg-ok) (fail (cat "forged non-WB rt_rem_slot_nomut not rejected: " fg-out)))
+            ((not fs-ok) (fail (cat "forged sym rt_rem_slot_nomut not rejected: " fs-out)))
+            (t (check-rem-slot-map-keys-image comp irv dir))))))))
+
 ;; Verifies --lib --freestanding -O2, reserved AIR attr rejection ((attr bmi2 t) / (attrs ipa-ub)), and --image ELF verification.
 (def- check-fs-and-image ((alien str) (irv str) (dir str) (src-path str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" "alien-compiler"))
@@ -296,7 +404,9 @@
          (vimg (if (and (car cimg) (sh/file-p comp) (sh/file-p irv))
                  (run-out (list irv "--air-file" img-dmp "--image" img-bin) "" "alien-ir-verify --image")
                  cimg)))
-    (if (car vimg) 0 (fail (cdr vimg)))))
+    (if (not (car vimg))
+      (fail (cdr vimg))
+      (check-rem-slot-nomut-image comp irv dir))))
 
 ;; Builds an AIR-L module testing parallel PTW subset IPA escape & wproof-partner handling (`extra-fn` is "" or a fn).
 (def- ptw-ipa-fixture ((extra-fn str)) -> str
