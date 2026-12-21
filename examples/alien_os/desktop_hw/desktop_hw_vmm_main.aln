@@ -8,7 +8,22 @@
 (import desktop_hw_vmm_blk :as blk)
 (import desktop_hw_vmm_mmio :as mmio)
 (import desktop_hw_vmm_interactive :as inter)
+(import desktop_hw_vmm_snap :as snap)
 (import desktop_hw_vmm_tpm_nv :as tnv)
+
+(export-c "dhw_aln_vmm_main" aln-vmm-main ((argc i32) (argv c-ptr)) -> i32)
+(export-c "dhw_aln_snap_writer" aln-snap-writer ((ss c-ptr)) -> c-ptr)
+
+;; C-ABI pthread entry wrapper forwarding off-loop SNAP writer thread to desktop_hw_vmm_snap.
+(def aln-snap-writer ((ss int)) -> int !ffi (snap/snap-writer-main ss))
+
+;; Build argument list from C argv[i..argc-1].
+(def- argv-to-list ((argv int) (i i64) (argc i64) (acc (list str))) -> (list str) !ffi
+  (if (fx>= i argc)
+    (reverse acc)
+    (let* ((p (ffi-read-u64 argv (fx* i 8)))
+           (s (if (= p 0) "" (ffi-read-cstr p 65536))))
+      (argv-to-list argv (fx+ i 1) argc (cons (if (stringp s) s "") acc)))))
 
 ;; Load parsed non-interactive scripted events into MmioSt event buffer.
 (def- load-scripted-evs! ((m mmio/MmioSt) (evs (list (vec i64)))) -> bool !ffi
@@ -185,9 +200,10 @@
       (bad-u (progn (print-err "desktop_hw_vmm: invalid --unlock-ppm ") nil))
       (t t))))
 
-;; Main entry point for desktop_hw_vmm.
-(def main () -> i64 (!io !ffi)
-  (let ((parsed (cli/parse-vmm-args (cdr (sys-argv)))))
+;; Main entry point for desktop_hw_vmm invoked from thin C main() after alien_lib_init().
+(def aln-vmm-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let* ((args (if (fx> argc 1) (argv-to-list argv 1 argc nil) nil))
+         (parsed (cli/parse-vmm-args args)))
     (if (not (cli/ParseSt-ok parsed))
       (progn (cli/print-usage) 2)
       (let ((kdev (at (cli/ParseSt-extra parsed) 0)))

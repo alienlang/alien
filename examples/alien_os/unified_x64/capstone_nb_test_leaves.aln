@@ -490,6 +490,9 @@
                 (put-u64! st (+ so 32) ng) (return g))))
           (if (= a0 2) (progn (put! st so 0) (put! st (+ o 2) 0) (put! st (+ o 3) 0) (return 0)))
           (return 0)))
+      (if (= op 19) (return (bit-or (load-u32 st 17736) (shl (load-u32 st 17744) 32))))
+      (if (= op 20) (return (load-u64 st 17728)))
+      (if (= op 21) (return (load-u32 st 17608)))
       (return -1))))
 
 ;; Part 7 of xa-nb-test-mod-src: test script runner modes 1..9 (stale, teardown, late_rx, handoff, deferred, r14, slot_sm, drain, respawn).
@@ -877,11 +880,17 @@
     ;; s0_s1 = (s1 << 8) | s0 (16 = unused), q_p = (pending << 1) | quar.
     (def knb_test_ctx_prep ((tc (slice u8 mut)) (doms (slice u8)) (s0_s1 i64) (q_p i64)) -> i64
       (if (or (< (len tc) 8192) (< (len doms) 20096)) (return -1))
-      (let ((s0 i64 (bit-and s0_s1 255)) (s1 i64 (bit-and (shr s0_s1 8) 255)) (fl i64 (bit-and q_p 3)))
+      (let* ((s0 i64 (bit-and s0_s1 255)) (s1 i64 (bit-and (shr s0_s1 8) 255)) (fl i64 (bit-and q_p 3))
+             (now i64 (load-u64 tc 56))
+             (em0 i64 (shr (umulh (+ now 2000999999) 4835703278458516699) 18)))
+        (put-u64! tc 6736 (if (!= em0 0) em0 1))
+        (put-u32! tc 592 301995090) (put-u16! tc 596 22068)
         (if (< s0 16)
-          (let ((o i64 (* s0 1256)))
+          (let ((o i64 (* s0 1256)) (m i64 (load-u64 tc 0)))
             (put-u64! tc 320 (load-u32 doms (+ o 368)))
             (put-u64! tc 328 (load-u64 doms (+ o 400)))
+            (if (or (= m 5) (= m 6))
+              (progn (put-u64! tc 32 (load-u32 doms (+ o 368))) (put-u64! tc 40 (load-u64 doms (+ o 400)))))
             (put-u64! tc 80 (load-u32 doms (+ o 460)))
             (if (!= (load-u32 doms (+ o 424)) 0) (set! fl (bit-or fl 4)))
             (if (= (load-u32 doms (+ o 432)) 63) (set! fl (bit-or fl 8))))
@@ -1007,9 +1016,11 @@
                     (put-u64! tc 6728 fsep))))
               (put-u64! tc 16 0)
               (return 0))))
-        (return 0)))
+        (return 0)))))
 
-    ;; Resets RXQ and arms RX overflow scenario directly on st.
+;; Part 9a: RX overflow aux helper (knb_test_aux_rxovf).
+(def xa-nb-test-mod-src-p9a ()
+  '(;; Resets RXQ and arms RX overflow scenario directly on st.
     (def knb_test_aux_rxovf ((rxq (slice u8 mut)) (st (slice u8 mut))) -> i64
       (if (or (< (len rxq) 1024) (< (len st) 17752)) (return -1))
       (let ((i i64 0)) (while (< i 1024) (put-u64! rxq i 0) (set! i (+ i 8))))
@@ -1126,9 +1137,11 @@
             (put-u32! st 17736 (load-u64 tc 376)) (put-u32! st 17740 (load-u64 tc 384))
             (put-u64! st 17720 (load-u64 tc 400))
             (put-u64! tc 16 (if (and (!= ub 0) (= arm 0)) 1 (if (!= ub 0) -2 -3)))
-            (return 0)))))
+            (return 0)))))))
 
-    ;; Handles a0=8 forged RX inject on st.tx[5] + st.slots[57] + slot57[4096] (ph=0 check, ph=1 commit).
+;; Part 9c: Forged RX57, consent-bind copy, and unified aux dispatcher (knb_test_aux_op).
+(def xa-nb-test-mod-src-p9c ()
+  '(;; Handles a0=8 forged RX inject on st.tx[5] + st.slots[57] + slot57[4096] (ph=0 check, ph=1 commit).
     (def knb_test_aux_rx57 ((tc (slice u8 mut)) (st (slice u8 mut)) (slot57 (slice u8 mut))) -> i64
       (let ((_ i64 0))
         (if (or (< (len tc) 8192) (< (len st) 17752) (< (len slot57) 4096)) (return -1))
@@ -1169,14 +1182,41 @@
           (put-u64! slot57 54 3554554255976386369) (put-u64! slot57 62 18838586676582)
           (set! i 0) (while (< i 32) (put! slot57 (+ 70 i) (+ 160 i)) (set! i (+ i 1)))
           (set! _ (call-leaf knb_test_leaf_set_slot st 57 6 (bit-or (shl 102 16) 5) tgen))
-          (put-u64! tc 16 1) (return 1))))))
+          (put-u64! tc 16 1) (return 1))))
+
+    ;; Copies g_consent_bind[hs] into tc+448, sets tc+408 live_active flag under permit_lock for act=12.
+    (def knb_test_aux_cb ((tc (slice u8 mut)) (cb_tbl (slice u8)) (c32 (slice u8))) -> i64
+      (if (or (< (len tc) 608) (< (len cb_tbl) 3584) (< (len c32) 1024)) (return -1))
+      (let* ((hs i64 (bit-and (load-u64 tc 32) 4294967295)) (cbo i64 (* hs 112)) (i i64 0))
+        (if (u>= hs 32) (return -1))
+        (while (< i 112) (put! tc (+ 448 i) (at cb_tbl (+ cbo i))) (set! i (+ i 1)))
+        (let ((live i64 (bit-and (load-u16 c32 (+ (shl hs 5) 26)) 1))
+              (act i64 (at cb_tbl cbo))
+              (sp i64 (load-u64 cb_tbl (+ cbo 24))))
+          (put-u64! tc 408 (if (and (!= live 0) (!= act 0)) 1 0))
+          (return (if (and (= (load-u64 tc 88) 7) (u< sp 4)) sp (if (= (load-u64 tc 88) 7) 4 2))))))
+
+    ;; Unified test-only aux dispatcher (act 10=tk, 12=cb, 14=rx57, 15=rxovf, 16=txq_avail+st) on tc, a, b.
+    (def knb_test_aux_op ((tc (slice u8 mut)) (a (slice u8 mut)) (b (slice u8 mut))) -> i64
+      (if (< (len tc) 8192) (return -1))
+      (let ((k i64 (load-u64 tc 8184)))
+        (if (= k 10) (return (call-leaf knb_test_aux_tk tc a b)))
+        (if (= k 12) (return (call-leaf knb_test_aux_cb tc a b)))
+        (if (= k 14) (return (call-leaf knb_test_aux_rx57 tc a b)))
+        (if (= k 15) (return (call-leaf knb_test_aux_rxovf a b)))
+        (if (= k 16)
+          (progn
+            (if (>= (len b) 132) (put-u64! tc (if (= (load-u64 tc 96) 0) 360 368) (load-u16 b 130)))
+            (return (call-leaf knb_test_aux_st tc a 0))))
+        (return -1)))))
 
 ;; Combined xa-nb-test-mod-src Typed Alien-S leaf definitions.
 (def xa-nb-test-mod-src ()
   (append (xa-nb-test-mod-src-p1) (xa-nb-test-mod-src-p2) (xa-nb-test-mod-src-p3)
           (xa-nb-test-mod-src-p4) (xa-nb-test-mod-src-p5) (xa-nb-test-mod-src-p6)
           (xa-nb-test-mod-src-p7) (xa-nb-test-mod-src-p7b1) (xa-nb-test-mod-src-p7b2) (xa-nb-test-mod-src-p9)
-          (xa-nb-test-mod-src-p9b) (xa-nb-test-mod-src-p8) (xa-nb-test-mod-src-p8b)))
+          (xa-nb-test-mod-src-p9a) (xa-nb-test-mod-src-p9b) (xa-nb-test-mod-src-p9c)
+          (xa-nb-test-mod-src-p8) (xa-nb-test-mod-src-p8b)))
 
 ;; Emits the test-only NetBroker leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
 (def xa-nb-test-emit (raw wrapper dump) !fs-rw
