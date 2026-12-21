@@ -291,23 +291,23 @@
         (xa-be-x64-fsl-walk ir smin (if (and need388 (fx= mode 2)) (xa-be-x64-pp-lbl-tails ir (map)) nil) nil nil)))))
 ;; Extended entry of `xa-be-x64-peephole-sv-ex`: `no-stk11-p` encodes `no-stk11` (`t`/`'o2-nostk11`, also suppressing `fsl`) and `-O2` `fsl` (`'o2`/`'fsl`).
 (def xa-be-x64-peephole-sv-ex2 (ir-list fr has-jtbl-p has-fp-get-p cmod-in cmod-out cold-first call-arity-m sv-m mv-ret-p no-stk11-p)
-  (if (null ir-list)
-    ir-list
+  (if (null ir-list) ir-list
     (let* ((nostk-p (or (eq no-stk11-p t) (eq no-stk11-p 'o2-nostk11)))
            (fsl-o2-p (and (not nostk-p) (or (eq no-stk11-p 'o2) (eq no-stk11-p 'fsl))))
            (ref0 (if (and has-jtbl-p (not (null cmod-out)))
                    (xa-be-x64-peep-collect-data-lbls (xa-cmod-xcmdata cmod-out)
-                     (if (null cmod-in) nil (xa-cmod-xcmdata cmod-in))
-                     (map))
+                     (if (null cmod-in) nil (xa-cmod-xcmdata cmod-in)) (map))
                    (map)))
            (li (xa-be-x64-peep-label-info-r2 ir-list ref0 (map) (map) ref0 (map) nil)) (opm (nth 5 li))
            (ref-m (cons (nth 0 li) (nth 1 li)))
-           (cfg-m (vec (nth 2 li) (nth 3 li) ref0 sv-m has-jtbl-p (if nostk-p 0 (nth 4 li)) (if (or (xa-be-x64-fr-frameless-p fr) (not (eq (vec-ref fr 0) 'x64-frame))) nil (xa-be-x64-fr-tmp0 fr))))
+           (cfg-m (vec (nth 2 li) (nth 3 li) ref0 sv-m has-jtbl-p (if nostk-p 0 (nth 4 li))
+                    (if (or (xa-be-x64-fr-frameless-p fr)
+                            (not (eq (vec-ref fr 0) 'x64-frame)))
+                      nil (fx+ (xa-be-x64-fr-tmp0 fr) 15))))
            (safe-slot-min
-             (cond
-               (has-fp-get-p 0)
-               ((fx< (xa-be-x64-fr-alloca-base fr) 0) (xa-be-x64-fr-tmp3 fr))
-               (t -1000000000)))
+             (cond (has-fp-get-p 0)
+                   ((fx< (xa-be-x64-fr-alloca-base fr) 0) (xa-be-x64-fr-tmp3 fr))
+                   (t -1000000000)))
            ;; Forward function-invariant entry spill slots to callee-saved regs holding the same entry value before peep.
            (ir0 (xa-be-x64-fwd-const-slots ir-list (car ref-m) fr safe-slot-min has-fp-get-p))
            ;; Because all jump-table targets are non-local string labels and seeded into ref0, unreferenced numeric
