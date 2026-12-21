@@ -1250,6 +1250,208 @@
                         "swing404 H-N1/H-N2/C1/C2/packed-ub AArch64 -O2 parity" (cdr ra))))))
     (fx+ (fx+ f-x64 f-a64) (check-swing404-air-pins))))
 
+;; Regression source: negative OOB guards (bit-packed sh=100+M through min/or,
+;; negative min meeting sh=100+M, |\|ge0\|n| ub-m collision) plus positive
+;; ipa-ub preservation (min, or-wl, sh=128 meet, max0 clamp, tag-2 string +6).
+(def- ipa-ub-sound-neg-src () -> str
+  (cat
+    "(def- leaf-ml ((s u8-vec) (pk i64) (i i64) (acc i64)) -> i64\n"
+    "  (let ((lim (fxand pk 268435455)))\n"
+    "    (if (fx>= i lim) acc\n"
+    "      (leaf-ml s pk (fx+ i 1) (fx+ acc (u8-vec-ref s i))))))\n"
+    "(def- mid-ml ((s u8-vec) (pk i64) (y i64) (st i64)) -> i64\n"
+    "  (if (fx<= st 0) (leaf-ml s (if (fx< pk y) pk y) 0 0)\n"
+    "    (mid-ml s pk y (fx- st 1))))\n"
+    "(def- ent-ml ((s u8-vec) (n i64) (tg i64) (y i64) (st i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s)) (fx>= n 268435456)) -1\n"
+    "    (mid-ml s (fxor n (fxshl tg 28)) y st)))\n"
+    "(def- leaf-mr ((s u8-vec) (pk i64) (i i64) (acc i64)) -> i64\n"
+    "  (let ((lim (fxand pk 268435455)))\n"
+    "    (if (fx>= i lim) acc\n"
+    "      (leaf-mr s pk (fx+ i 1) (fx+ acc (u8-vec-ref s i))))))\n"
+    "(def- mid-mr ((s u8-vec) (pk i64) (y i64) (st i64)) -> i64\n"
+    "  (if (fx<= st 0) (leaf-mr s (if (fx< y pk) y pk) 0 0)\n"
+    "    (mid-mr s pk y (fx- st 1))))\n"
+    "(def- ent-mr ((s u8-vec) (n i64) (tg i64) (y i64) (st i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s)) (fx>= n 268435456)) -1\n"
+    "    (mid-mr s (fxor n (fxshl tg 28)) y st)))\n"
+    "(def- leaf-or ((s u8-vec) (pk i64) (i i64) (acc i64)) -> i64\n"
+    "  (let ((lim (fxand pk 268435455)))\n"
+    "    (if (fx>= i lim) acc\n"
+    "      (leaf-or s pk (fx+ i 1) (fx+ acc (u8-vec-ref s i))))))\n"
+    "(def- mid-or ((s u8-vec) (pk i64) (y i64) (st i64)) -> i64\n"
+    "  (if (fx<= st 0)\n"
+    "    (if (and (fx>= pk 0) (fx>= (fxor y (fx- pk y)) 0))\n"
+    "      (leaf-or s y 0 0) -2)\n"
+    "    (mid-or s pk y (fx- st 1))))\n"
+    "(def- ent-or ((s u8-vec) (n i64) (tg i64) (y i64) (st i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s)) (fx>= n 268435456)) -1\n"
+    "    (mid-or s (fxor n (fxshl tg 28)) y st)))\n"
+    "(def- leaf-mn ((s u8-vec) (pk i64) (i i64) (acc i64)) -> i64\n"
+    "  (let ((lim (fxand pk 268435455)))\n"
+    "    (if (fx>= i lim) acc\n"
+    "      (leaf-mn s pk (fx+ i 1) (fx+ acc (u8-vec-ref s i))))))\n"
+    "(def- mid-mn ((s u8-vec) (va i64) (vb i64) (st i64)) -> i64\n"
+    "  (if (fx<= st 0) (leaf-mn s (if (fx< va vb) va vb) 0 0)\n"
+    "    (mid-mn s va vb (fx- st 1))))\n"
+    "(def ent-mn ((s u8-vec) (n i64) (tg i64) (vb i64) (md i64) (st i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s)) (fx>= n 268435456)) -1\n"
+    "    (if (fx= md 0) (leaf-mn s (fxor n (fxshl tg 28)) 0 0)\n"
+    "      (mid-mn s n vb st))))\n"
+    "(def- leaf-gc ((s u8-vec) (x i64) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i x) acc\n"
+    "    (leaf-gc s x (fx+ i 1) (fx+ acc (u8-vec-ref s i)))))\n"
+    "(def- ent-gc ((s u8-vec) (|\\|ge0\\|n| i64) (n i64) (y i64)) -> i64\n"
+    "  (if (and (fx<= |\\|ge0\\|n| (len s)) (fx<= n (len s))\n"
+    "           (fx>= (fxor y (fx- n y)) 0))\n"
+    "    (leaf-gc s y 0 0) -2))\n"))
+
+;; Positive ipa-ub preservation helpers plus main driver for ipa-ub soundness suite.
+(def- ipa-ub-sound-pos-src () -> str
+  (cat
+    "(def- leaf-pmin ((s u8-vec) (lim i64) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i lim) acc\n"
+    "    (leaf-pmin s lim (fx+ i 1) (fx+ acc (u8-vec-ref s i)))))\n"
+    "(def- mid-pmin ((s u8-vec) (n i64) (y i64) (st i64)) -> i64\n"
+    "  (if (fx<= st 0) (leaf-pmin s (if (fx< n y) n y) 0 0)\n"
+    "    (mid-pmin s n y (fx- st 1))))\n"
+    "(def ent-pmin ((s u8-vec) (n i64) (y i64) (st i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s))) -1 (mid-pmin s n y st)))\n"
+    "(def- leaf-por ((s u8-vec) (lim i64) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i lim) acc\n"
+    "    (leaf-por s lim (fx+ i 1) (fx+ acc (u8-vec-ref s i)))))\n"
+    "(def- mid-por ((s u8-vec) (n i64) (y i64) (st i64)) -> i64\n"
+    "  (if (fx<= st 0)\n"
+    "    (if (and (fx>= n 0) (fx>= (fxor y (fx- n y)) 0))\n"
+    "      (leaf-por s y 0 0) -2)\n"
+    "    (mid-por s n y (fx- st 1))))\n"
+    "(def ent-por ((s u8-vec) (n i64) (y i64) (st i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s))) -1 (mid-por s n y st)))\n"
+    "(def- leaf-pmeet ((s u8-vec) (pk i64) (i i64) (acc i64)) -> i64\n"
+    "  (let ((lim (fxand pk 268435455)))\n"
+    "    (if (fx>= i lim) acc\n"
+    "      (leaf-pmeet s pk (fx+ i 1) (fx+ acc (u8-vec-ref s i))))))\n"
+    "(def ent-pmeet ((s u8-vec) (n i64) (tg i64) (md i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s)) (fx>= n 268435456)) -1\n"
+    "    (if (fx= md 0) (leaf-pmeet s (fxor n (fxshl tg 28)) 0 0)\n"
+    "      (leaf-pmeet s n 0 0))))\n"
+    "(def- leaf-pmax0 ((s u8-vec) (lim i64) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i lim) acc\n"
+    "    (leaf-pmax0 s lim (fx+ i 1) (fx+ acc (u8-vec-ref s i)))))\n"
+    "(def- ent-pmax0 ((s u8-vec) (x i64) (st i64)) -> i64\n"
+    "  (if (fx> st 0) (ent-pmax0 s x (fx- st 1))\n"
+    "    (if (fx<= x (len s))\n"
+    "      (let ((m (if (fx> 0 x) 0 x)))\n"
+    "        (if (fx> m 0) (leaf-pmax0 s m 0 0) -1)) -2)))\n"
+    "(def- leaf-str6 ((s str) (lim i64) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i lim) acc\n"
+    "    (leaf-str6 s lim (fx+ i 1) (fx+ acc (char-code-at s i)))))\n"
+    "(def- ent-str6 ((x any) (lim i64) (st i64)) -> i64\n"
+    "  (if (fx> st 0) (ent-str6 x lim (fx- st 1))\n"
+    "    (if (and (stringp x) (fx>= lim 0) (fx<= lim (len x)))\n"
+    "      (leaf-str6 x lim 0 0) -1)))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((s (u8-vec-make 16 77))\n"
+    "         (fg (fx> (len (sys-argv)) 100))\n"
+    "         (n0 (if fg 1 0)) (n4 (if fg 1 4)) (tg (if fg 2 1000))\n"
+    "         (y (if fg 5 100000)) (st (if fg 2 0)) (vb (if fg 1 -268435356))\n"
+    "         (bn (if fg 1 -1152921504606846976)) (by (if fg 1 100))\n"
+    "         (m0 (if fg 1 0)) (m1 (if fg 0 1)) (px (if fg 5 7))\n"
+    "         (t1 (xa-try (lambda () (ent-ml s n0 tg y st))))\n"
+    "         (t2 (xa-try (lambda () (ent-mr s n0 tg y st))))\n"
+    "         (t3 (xa-try (lambda () (ent-or s n0 tg y st))))\n"
+    "         (r40 (ent-mn s n4 tg vb m0 st))\n"
+    "         (t4 (xa-try (lambda () (ent-mn s n4 tg vb m1 st))))\n"
+    "         (t5 (xa-try (lambda () (ent-gc s n4 bn by))))\n"
+    "         (p1 (ent-pmin s 8 12 0)) (p2 (ent-por s 8 6 0))\n"
+    "         (p3 (fx+ (ent-pmeet s 4 3 0) (ent-pmeet s 5 3 1)))\n"
+    "         (p4 (ent-pmax0 s px st)) (p5 (ent-str6 \"abcdefghij\" px st))\n"
+    "         (f (lambda (t) (if (equal (at t 0) 'ok) (at t 1) -77))))\n"
+    "    (print (cat (str (f t1)) \":\" (str (f t2)) \":\" (str (f t3))\n"
+    "                \":\" (str r40) \":\" (str (f t4)) \":\" (str (f t5))\n"
+    "                \":\" (str p1) \":\" (str p2) \":\" (str p3)\n"
+    "                \":\" (str p4) \":\" (str p5))) 0))\n"))
+
+;; Check that emitted AIR-L preserves positive ipa-ub attrs on sound cases
+;; while rejecting unsound ipa-ub attrs on negative packed/collision cases.
+(def- check-ipa-ub-air-attrs ((alien str) (comp str) (src-p str)) -> i64 (!io !exec)
+  (let* ((ra (sh/exec-cmd
+               (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" src-p) ""))
+         (ir (at ra 1))
+         (has-fn-ub
+           (lambda ((fn-nm str) (want str)) -> bool
+             (let* ((p (string-find ir (cat "(func " fn-nm " ") 0))
+                    (q (if (fx< p 0) -1 (string-find ir "(block " p)))
+                    (hd (if (and (fx>= p 0) (fx> q p)) (sub ir p q) "")))
+               (s/contains hd want)))))
+    (fx+
+      (fx+
+        (ck (and (fx= (at ra 0) 0)
+                 (not (has-fn-ub "leaf-ml" "\"ipa-ub\""))
+                 (not (has-fn-ub "leaf-mr" "\"ipa-ub\""))
+                 (not (has-fn-ub "leaf-or" "\"ipa-ub\""))
+                 (not (has-fn-ub "leaf-mn" "\"ipa-ub\""))
+                 (not (has-fn-ub "leaf-gc" "\"ipa-ub\"")))
+            "AIR-L: unsound packed min/or/neg-min/ge0-col omit ipa-ub" (at ra 2))
+        (ck (and (has-fn-ub "leaf-pmin" "\"1:0:0:0\"")
+                 (has-fn-ub "leaf-por" "\"1:0:0:0\""))
+            "AIR-L: sound sh=0 min and or-wl preserve ipa-ub" ""))
+      (ck (and (has-fn-ub "leaf-pmeet" "\"1:0:0:128\"")
+               (has-fn-ub "leaf-pmax0" "\"1:0:0:0\"")
+               (has-fn-ub "leaf-str6" "\"1:0:0:0\""))
+          "AIR-L: sound packed meet, max0 clamp, and str +6 preserve ipa-ub" ""))))
+
+;; Verify ipa-ub packed/min/or/collision soundness across x64, AArch64, and Wasm32.
+(def- check-ipa-ub-soundness ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (join-path dir "ipa_ub_sound.aln"))
+         (b1 (join-path dir "ius_o1")) (b2 (join-path dir "ius_o2"))
+         (ba (join-path dir "ius_a64")) (bw (join-path dir "ius.wasm"))
+         (exp "-77:-77:-77:308:-77:-77:616:462:693:539:700")
+         (exp-elf (cat exp "\n0"))
+         (_ (write-file src-p (cat (ipa-ub-sound-neg-src) (ipa-ub-sound-pos-src))))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src-p
+                                "--out-elf" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir"
+                                "--file" src-p "--out-elf" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-bin (list b1 "--call" "main"))
+               (cons nil (cat (at c1 1) (at c1 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main"))
+               (cons nil (cat (at c2 1) (at c2 2)))))
+         (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536" "--call" "main"))
+               r2))
+         (fx0 (fx+ (fx+ (ck (and (car r1) (equal (cdr r1) exp-elf))
+                            "ipa-ub soundness x86-64 -O1 baseline" (cdr r1))
+                        (ck (and (car r2) (equal (cdr r2) exp-elf))
+                            "ipa-ub soundness x86-64 -O2 --verify-ir parity" (cdr r2)))
+                   (ck (and (car rg) (equal (cdr rg) exp-elf))
+                       "ipa-ub soundness x86-64 -O2 GC64K parity" (cdr rg))))
+         (qemu (sh/which "qemu-aarch64"))
+         (fa (if (null qemu)
+               (progn (print "[SKIP] ipa-ub soundness AArch64: qemu-aarch64 not found") 0)
+               (let* ((ca (sh/exec-cmd (list alien "--compiler" comp "-O2"
+                                             "--target" "aarch64" "--file" src-p
+                                             "--out-elf" ba) ""))
+                      (ra (if (fx= (at ca 0) 0) (run-bin (list qemu ba "--call" "main"))
+                            (cons nil (cat (at ca 1) (at ca 2))))))
+                 (ck (and (car ra) (equal (cdr ra) exp-elf))
+                     "ipa-ub soundness AArch64 -O2 parity" (cdr ra)))))
+         (node (find-tool "node"))
+         (fw (if (fx= (len node) 0)
+               (progn (print "[SKIP] ipa-ub soundness Wasm32: node not found") 0)
+               (let* ((cw (sh/exec-cmd (list alien "--compiler" comp "-O2"
+                                             "--target" "wasm32-wasi" "--verify-ir"
+                                             "--file" src-p "--out-obj" bw) ""))
+                      (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                               "const w=new WASI({version:'preview1',args:['t']});"
+                               "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),"
+                               "{wasi_snapshot_preview1:w.wasiImport})"
+                               ".then(({instance})=>w.start(instance));"))
+                      (rw (if (fx= (at cw 0) 0) (run-bin (list node "-e" js bw))
+                            (cons nil (cat (at cw 1) (at cw 2))))))
+                 (ck (and (car rw) (equal (cdr rw) exp))
+                     "ipa-ub soundness Wasm32 -O2 --verify-ir parity" (cdr rw))))))
+    (fx+ (fx+ fx0 fa) (fx+ fw (check-ipa-ub-air-attrs alien comp src-p)))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -1271,7 +1473,9 @@
            (f6 (check-r3-dom-arena-and-lut alien comp dir))
            (f7 (check-r3mb-multipred-oob alien comp dir))
            (f8 (check-swing404-regress alien comp dir))
-           (fails (fx+ (fx+ (fx+ (car r1) f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
+           (f9 (check-ipa-ub-soundness alien comp dir))
+           (fails (fx+ (fx+ (fx+ (car r1) f2) (fx+ f3 f4))
+                       (fx+ (fx+ f5 f6) (fx+ f7 (fx+ f8 f9))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_rel_bce_uiv_test: ALL PASSED") 0)

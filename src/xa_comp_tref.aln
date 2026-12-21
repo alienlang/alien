@@ -1431,19 +1431,24 @@
 (def- xa-air-ipa-ub-pow2m (c (m i64) p) -> i64
   (cond ((fx> m 32) -1) ((= c p) m) ((> p c) -1) (t (xa-air-ipa-ub-pow2m c (fx+ m 1) (* p 2)))))
 
-;; Extended lattice meet for `(j K sh [ge0])`: supports `sh = 100 + M` low-`M`-bit field bounds meeting non-negative `sh = 0`.
+;; Extended lattice meet for `(j K sh [ge0])`: supports `sh = 100 + M`
+;; low-`M`-bit field bounds meeting non-negative `sh = 0`.
 (def xa-air-ipa-ub-meet-ex (a b)
   (cond
     ((null a) b) ((null b) a)
     ((or (eq a 'bot) (eq b 'bot)) 'bot)
     ((not (and (pairp a) (pairp b) (fx= (nth 0 a) (nth 0 b)))) 'bot)
-    (t (let* ((j (nth 0 a)) (k (if (fx< (nth 1 a) (nth 1 b)) (nth 1 a) (nth 1 b)))
+    (t (let* ((j (nth 0 a))
+              (k (if (fx< (nth 1 a) (nth 1 b)) (nth 1 a) (nth 1 b)))
               (sa (nth 2 a)) (sb (nth 2 b))
-              (ga (and (pairp (cdr (cddr a))) (nth 3 a))) (gb (and (pairp (cdr (cddr b))) (nth 3 b))))
+              (ga (and (pairp (cdr (cddr a))) (nth 3 a)))
+              (gb (and (pairp (cdr (cddr b))) (nth 3 b))))
          (cond
-           ((fx= sa sb) (list j k sa (and ga gb)))
-           ((and (fx= sa 0) ga (fx>= sb 108) (fx<= sb 132)) (list j k sb t))
-           ((and (fx= sb 0) gb (fx>= sa 108) (fx<= sa 132)) (list j k sa t))
+           ((fx= sa sb) (list j k sa (and (fx< sa 100) ga gb)))
+           ((and (fx= sa 0) ga (fx>= sb 108) (fx<= sb 132))
+            (list j k sb nil))
+           ((and (fx= sb 0) gb (fx>= sa 108) (fx<= sa 132))
+            (list j k sa nil))
            (t 'bot))))))
 
 ;; Record `(cons 'nn d0)` (non-neg `i64` `l.and`) and `(cons 'sh d0)` (fixnum `l.shl x M`, `M in [8, 32]`) in `sub-m`.
@@ -1487,28 +1492,92 @@
          (u1 (put ub-m (cons 'lm v) nm)) (bv (get vb-m v)))
     (if (null bv) u1 (put u1 (cons 'lm bv) nm))))
 
-;; Check whether `(lo, hi)` is a bit-packed `(lo | (hi << M))` with `0 <= lo < 2^M` and `lo <= len(base) - K`.
+;; Check whether `(lo, hi)` is a bit-packed `(lo | (hi << M))` with
+;; `0 <= lo < 2^M` and `lo <= len(base) - K`.
 (def- xa-air-ipa-ub-pack-pair (lo hi ub-m sub-m)
   (let* ((m (get sub-m (cons 'sh hi)))
          (ul (if (and (numberp m) (fx>= m 8) (fx<= m 32)) (get ub-m lo) nil))
-         (lm (if (and (pairp ul) (fx= (nth 2 ul) 0) (has ub-m (cons 'g0 lo))) (get ub-m (cons 'lm lo)) nil)))
-    (if (and (numberp lm) (fx<= lm m)) (list (nth 0 ul) (nth 1 ul) (fx+ 100 m) t) nil)))
+         (lm (if (and (pairp ul) (fx= (nth 2 ul) 0) (has ub-m (cons 'g0 lo)))
+               (get ub-m (cons 'lm lo)) nil)))
+    (if (and (numberp lm) (fx<= lm m))
+      (list (nth 0 ul) (nth 1 ul) (fx+ 100 m) nil)
+      nil)))
 
-;; Resolve call-site argument `an`'s container bound in `ub-m` (`xa-air-ipa-ub-lookup`, or bit-packed `(l.or lo (l.shl hi M))`).
+;; Compute monotone upper bound for `min(va, vb)`: exclude bit-packed `sh >= 100`
+;; and drop single-side `g0` so negative operands never spoof `>= 0`.
+(def xa-air-ipa-ub-min-bound (va vb u1 bnd-m vb-m fw-m)
+  (let* ((ua0 (xa-air-ipa-ub-lookup va u1 bnd-m vb-m fw-m))
+         (ub0 (xa-air-ipa-ub-lookup vb u1 bnd-m vb-m fw-m))
+         (ua (if (and (pairp ua0) (fx< (nth 2 ua0) 100)) ua0 nil))
+         (ub (if (and (pairp ub0) (fx< (nth 2 ub0) 100)) ub0 nil))
+         (p (cond
+              ((and (pairp ua) (pairp ub)
+                    (equal (nth 0 ua) (nth 0 ub))
+                    (fx= (nth 2 ua) (nth 2 ub)))
+               (if (fx>= (nth 1 ua) (nth 1 ub)) ua ub))
+              ((pairp ua) ua)
+              ((pairp ub) ub)
+              (t nil))))
+    (if (pairp p) (list (nth 0 p) (nth 1 p) (nth 2 p)) nil)))
+
+;; Extended edge transfer for `xa-air-ipa-ub-edge`: `'ge0` from `ic`/`ci`/`bs`,
+;; `'str` from `str2`, and O(1) `'pos` on `max(0, x) > 0`.
+(def xa-air-ipa-ub-edge-ex (c pol cmp-m bnd-m vb-m fw-m sub-m ub-m)
+  (cond
+    ((not (pairp c)) ub-m)
+    ((or (eq (nth 0 c) 'ic) (eq (nth 0 c) 'ci))
+     (let* ((gv (xa-air-ipa-ub-ge0-var c pol))
+            (u1 (if (stringp gv) (put ub-m (cons 'ge0 gv) t) ub-m))
+            (eop (if pol (nth 1 c) (xa-air-opt-l-dp-neg-cmp (nth 1 c))))
+            (pv (cond
+                  ((and (eq (nth 0 c) 'ic)
+                        (or (and (equal eop "l.gt") (fx>= (nth 3 c) 0))
+                            (and (equal eop "l.ge") (fx>= (nth 3 c) 1))))
+                   (nth 2 c))
+                  ((and (eq (nth 0 c) 'ci)
+                        (or (and (equal eop "l.lt") (fx>= (nth 2 c) 0))
+                            (and (equal eop "l.le") (fx>= (nth 2 c) 1))))
+                   (nth 3 c))
+                  (t nil)))
+            (mx (if (stringp pv) (get u1 (cons 'm0 pv)) nil)))
+       (if (stringp mx) (put u1 (cons 'pos mx) t) u1)))
+    ((eq (nth 0 c) 'str2)
+     (if (eq (not (null pol)) (not (null (nth 2 c))))
+       (let ((sv (get vb-m (nth 1 c))))
+         (if (stringp sv) (put ub-m (cons 'str sv) t) ub-m)) ub-m))
+    ((eq (nth 0 c) 'nnil)
+     (if (eq (not (null pol)) (not (null (nth 2 c))))
+       (xa-air-ipa-ub-nnil-wl (list (nth 1 c)) cmp-m sub-m ub-m 8) ub-m))
+    ((stringp (nth 0 c))
+     (let* ((eop (if pol (nth 0 c) (xa-air-opt-l-dp-neg-cmp (nth 0 c))))
+            (sw (or (equal eop "l.ge") (equal eop "l.gt")))
+            (lo (if sw (nth 2 c) (nth 1 c))) (hi (if sw (nth 1 c) (nth 2 c)))
+            (st (if (or (equal eop "l.lt") (equal eop "l.gt")) 1 0))
+            (mx (if (and (fx= st 1) (has ub-m (cons 'ge0 lo)))
+                  (get ub-m (cons 'm0 hi)) nil)))
+       (if (stringp mx) (put ub-m (cons 'pos mx) t) ub-m)))
+    (t ub-m)))
+
+;; Resolve call-site argument `an`'s container bound in `ub-m`
+;; (`xa-air-ipa-ub-lookup`, or bit-packed `(l.or lo (l.shl hi M))`).
 (def xa-air-ipa-ub-arg-bound (an ub-m fw-m sub-m)
   (let* ((u1 (xa-air-ipa-ub-lookup an ub-m nil nil fw-m))
          (fw (get fw-m an)))
     (cond
       ((eq u1 'top) 'top)
       ((pairp u1)
-       (let ((g0 (or (and (pairp (cdr (cddr u1))) (nth 3 u1))
-                     (has ub-m (cons 'g0 an)) (and (not (null fw)) (has ub-m (cons 'g0 fw))))))
+       (let ((g0 (and (fx< (nth 2 u1) 100)
+                      (or (and (pairp (cdr (cddr u1))) (nth 3 u1))
+                          (has ub-m (cons 'g0 an))
+                          (and (not (null fw)) (has ub-m (cons 'g0 fw)))))))
          (list (nth 0 u1) (nth 1 u1) (nth 2 u1) g0)))
       ((not (null fw))
        (let ((orp (get sub-m (cons 'or fw))))
          (if (not (pairp orp)) nil
            (let ((p1 (xa-air-ipa-ub-pack-pair (car orp) (cdr orp) ub-m sub-m)))
-             (if (not (null p1)) p1 (xa-air-ipa-ub-pack-pair (cdr orp) (car orp) ub-m sub-m))))))
+             (if (not (null p1))
+               p1
+               (xa-air-ipa-ub-pack-pair (cdr orp) (car orp) ub-m sub-m))))))
       (t nil))))
 
 ;; Helper inserting `(cons tag k) -> v` for every name `k` in `ks` (structured non-string key, collision-free).
