@@ -27,13 +27,20 @@
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (hc-obj (sh/path-join wd "host_codec_native.o"))
-         (hc-rc (sh/exec-cmd (list alien-bin "--target" (host-alien-target is-darwin)
+         (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
+         (tgt (host-alien-target is-darwin))
+         (hc-rc (sh/exec-cmd (list alien-bin "--target" tgt
                                    "--strict-types" "--strict-c-abi" "-O2" "--lib"
                                    "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
                                    "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
-                                   "--out-obj" hc-obj) "")))
-    (if (not (fx= (at hc-rc 0) 0))
-      (progn (print-err (cat "[FAIL] platform_qual_checks host_codec_native.o compile: " (at hc-rc 2))) 1)
+                                   "--out-obj" hc-obj) ""))
+         (lf-rc (if (fx= (at hc-rc 0) 0)
+                  (sh/exec-cmd (list alien-bin "--alien-s" "--target" tgt "-O2"
+                                     "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
+                                     "--out-obj" leaf-obj) "")
+                  hc-rc)))
+    (if (not (fx= (at lf-rc 0) 0))
+      (progn (print-err (cat "[FAIL] platform_qual_checks native obj compile: " (at lf-rc 2))) 1)
       (let* ((asan-flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
              (trap-flags (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
              (p-asan (if is-darwin (cons 'skip nil) (sp/probe-sanitizer-flags asan-flags nil)))
@@ -54,7 +61,7 @@
              (base-srcs (list (sh/path-join core-dir "adm_store_posix.c")
                               (sh/path-join core-dir "adm_core.c")
                               (sh/path-join root "tests/db_mobile/platform_qual_checks.c")
-                              hc-obj))
+                              hc-obj leaf-obj))
              (srcs (if is-darwin (append base-srcs (list (sh/path-join core-dir "adm_apple_hooks.m"))) base-srcs))
              (darw-fl (if is-darwin (list "-fobjc-arc" "-framework" "Foundation") nil))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
