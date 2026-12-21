@@ -1,55 +1,77 @@
 ;;; Pure-Alien Zstandard decompression worker for head-to-head benchmarking against C libzstd.
 (import zstd :as z)
+(import zstd_wksp :as zw)
 (import crypto :as crypto)
 (import result :as r)
 
-;; Inserts x into an ascending small list (<= 5 elements, O(1)).
-(def- ins-small ((x i64) (xs (list i64))) -> (list i64)
-  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (ins-small x (cdr xs)))))
+;; Swaps two elements in a mutable `!i64-vec` in place.
+(def- swap-v! ((a !i64-vec) (i i64) (j i64)) -> !i64-vec
+  (if (fx= i j)
+    a
+    (let ((vi (i64-vec-ref a i))
+          (vj (i64-vec-ref a j)))
+      (i64-vec-set (i64-vec-set a i vj) j vi))))
 
-;; Sorts a small list of <= 5 i64 values (O(1)).
-(def- sort-small ((xs (list i64)) (acc (list i64))) -> (list i64)
-  (if (null xs) acc (sort-small (cdr xs) (ins-small (car xs) acc))))
-
-;; Collects medians of 5-element chunks of xs (O(n), tail-recursive).
-(def- chunk-medians ((xs (list i64)) (grp (list i64)) (gn i64) (acc (list i64))) -> (list i64)
+;; Insertion-sorts slice `a[lo..hi)` (`<= 5` elements, O(1)) in place.
+(def- sort-small-v! ((a !i64-vec) (lo i64) (hi i64) (i i64) (j i64)) -> !i64-vec
   (cond
-    ((null xs)
-     (if (fx= gn 0) acc (cons (nth (fxshr gn 1) (sort-small grp nil)) acc)))
-    ((fx= gn 5)
-     (chunk-medians xs nil 0 (cons (nth 2 (sort-small grp nil)) acc)))
-    (t (chunk-medians (cdr xs) (cons (car xs) grp) (fx+ gn 1) acc))))
+    ((fx>= i hi) a)
+    ((and (fx> j lo) (fx> (i64-vec-ref a (fx- j 1)) (i64-vec-ref a j)))
+     (sort-small-v! (swap-v! a (fx- j 1) j) lo hi i (fx- j 1)))
+    (t (sort-small-v! a lo hi (fx+ i 1) (fx+ i 1)))))
 
-;; 3-way partition of xs around pivot piv (O(n), tail-recursive).
-(def- part3 ((xs (list i64)) (piv i64) (lt (list i64)) (ln i64) (en i64) (gt (list i64)))
-  -> (values (list i64) i64 i64 (list i64))
-  (if (null xs)
-    (values lt ln en gt)
-    (let ((x (car xs)))
+;; Compacts medians of 5-element groups of `a[lo..lo+n)` into `a[lo..lo+nm)` in place (O(n)).
+(def- compact-medians-v! ((a !i64-vec) (lo i64) (n i64) (off i64) (nm i64)) -> !i64-vec
+  (if (fx>= off n)
+    a
+    (let* ((rem (fx- n off))
+           (g (if (fx< rem 5) rem 5))
+           (base (fx+ lo off))
+           ((a1 !i64-vec) (sort-small-v! a base (fx+ base g) (fx+ base 1) (fx+ base 1)))
+           ((a2 !i64-vec) (swap-v! a1 (fx+ lo nm) (fx+ base (fxshr g 1)))))
+      (compact-medians-v! a2 lo n (fx+ off 5) (fx+ nm 1)))))
+
+;; 3-way Dutch-flag partition of `a[lo..gt0)` around `piv` in place, storing `(lt, gt)` in `a[sc+1..sc+2]` (O(n)).
+(def- part3-v! ((a !i64-vec) (piv i64) (lt i64) (i i64) (gt i64) (sc i64)) -> !i64-vec
+  (if (fx>= i gt)
+    (i64-vec-set (i64-vec-set a (fx+ sc 1) lt) (fx+ sc 2) gt)
+    (let ((v (i64-vec-ref a i)))
       (cond
-        ((fx< x piv) (part3 (cdr xs) piv (cons x lt) (fx+ ln 1) en gt))
-        ((fx> x piv) (part3 (cdr xs) piv lt ln en (cons x gt)))
-        (t (part3 (cdr xs) piv lt ln (fx+ en 1) gt))))))
+        ((fx< v piv) (part3-v! (swap-v! a lt i) piv (fx+ lt 1) (fx+ i 1) gt sc))
+        ((fx> v piv) (part3-v! (swap-v! a i (fx- gt 1)) piv lt i (fx- gt 1) sc))
+        (t (part3-v! a piv lt (fx+ i 1) gt sc))))))
 
-;; Deterministic worst-case O(n) BFPRT median-of-medians k-th order statistic (0-indexed).
-(def- select-kth ((xs (list i64)) (n i64) (k i64)) -> i64
+;; Deterministic worst-case O(n) in-place BFPRT k-th selection over `a[lo..lo+n)`, stamping result at `a[sc]`.
+(def- select-kth-v! ((a !i64-vec) (lo i64) (n i64) (k i64) (sc i64)) -> !i64-vec
   (if (fx<= n 5)
-    (nth k (sort-small xs nil))
-    (let* ((meds (chunk-medians xs nil 0 nil))
-           (mn (len meds))
-           (piv (select-kth meds mn (fxshr mn 1))))
-      (bind ((lt (list i64)) (ln i64) (en i64) (gt (list i64))) (part3 xs piv nil 0 0 nil)
-        (cond
-          ((fx< k ln) (select-kth lt ln k))
-          ((fx< k (fx+ ln en)) piv)
-          (t (select-kth gt (fx- n (fx+ ln en)) (fx- k (fx+ ln en)))))))))
+    (let* (((a1 !i64-vec) (sort-small-v! a lo (fx+ lo n) (fx+ lo 1) (fx+ lo 1)))
+           (ans (i64-vec-ref a1 (fx+ lo k))))
+      (i64-vec-set a1 sc ans))
+    (let* ((nm (fx/ (fx+ n 4) 5))
+           ((a1 !i64-vec) (compact-medians-v! a lo n 0 0))
+           ((a2 !i64-vec) (select-kth-v! a1 lo nm (fxshr nm 1) sc))
+           (piv (i64-vec-ref a2 sc))
+           ((a3 !i64-vec) (part3-v! a2 piv lo lo (fx+ lo n) sc))
+           (lt (fx- (i64-vec-ref a3 (fx+ sc 1)) lo))
+           (gt (fx- (i64-vec-ref a3 (fx+ sc 2)) lo)))
+      (cond
+        ((fx< k lt) (select-kth-v! a3 lo lt k sc))
+        ((fx< k gt) (i64-vec-set a3 sc piv))
+        (t (select-kth-v! a3 (fx+ lo gt) (fx- n gt) (fx- k gt) sc))))))
 
-;; Single-pass O(n) minimum and maximum of a non-empty i64 list.
-(def- minmax-i64 ((xs (list i64)) (mn i64) (mx i64)) -> (pair i64 i64)
-  (if (null xs)
-    (cons mn mx)
-    (let ((x (car xs)))
-      (minmax-i64 (cdr xs) (if (fx< x mn) x mn) (if (fx> x mx) x mx)))))
+;; Single-pass O(n) minimum of `a[0..n)`.
+(def- min-v ((a &i64-vec) (i i64) (n i64) (mn i64)) -> i64
+  (if (fx>= i n)
+    mn
+    (let ((x (i64-vec-ref a i)))
+      (min-v a (fx+ i 1) n (if (fx< x mn) x mn)))))
+
+;; Single-pass O(n) maximum of `a[0..n)`.
+(def- max-v ((a &i64-vec) (i i64) (n i64) (mx i64)) -> i64
+  (if (fx>= i n)
+    mx
+    (let ((x (i64-vec-ref a i)))
+      (max-v a (fx+ i 1) n (if (fx> x mx) x mx)))))
 
 ;; Formats a non-negative f64 with two decimal places.
 (def- fmt-f64-2 ((x f64)) -> str
@@ -58,148 +80,195 @@
          (frac (fxmod cents 100)))
     (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
 
-;; Unpacks a length-prefixed multi-frame corpus (u32le count > 0, followed by count * (u32le len, bytes)) requiring exact EOF.
-(def- parse-chunks ((buf str) (p i64) (left i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+;; Unpacks a length-prefixed multi-frame corpus into a flat `i64-vec` `[start0, end0, ...]` requiring exact EOF.
+(def- fill-chunk-spans! ((buf str) (p i64) (idx i64) (nchunks i64) (spans !i64-vec)) -> i64-vec
   (cond
-    ((fx<= left 0)
-     (if (fx= p (len buf)) (reverse acc) (error "trailing bytes after declared chunks")))
+    ((fx>= idx nchunks)
+     (if (fx= p (len buf)) spans (error "trailing bytes after declared chunks")))
     ((fx> (fx+ p 4) (len buf)) (error "truncated chunk header"))
-    (t
-     (let* ((n (bytes-u32-at buf p)) (q (fx+ p 4)) (e (fx+ q n)))
-       (if (or (fx< n 0) (fx> e (len buf))) (error "truncated chunk payload")
-         (parse-chunks buf e (fx- left 1) (cons (cons q e) acc)))))))
+    (t (let* ((n (bytes-u32-at buf p)) (q (fx+ p 4)) (e (fx+ q n)))
+         (if (or (fx< n 0) (fx> e (len buf)))
+           (error "truncated chunk payload")
+           (let ((k (fxshl idx 1)))
+             (fill-chunk-spans! buf e (fx+ idx 1) nchunks
+                                (i64-vec-set (i64-vec-set spans k q) (fx+ k 1) e))))))))
 
-;; Decompresses all length-prefixed frames into reusable dst !u8-vec (ZSTD_decompressDCtx parity) and stamps total in [u-8].
-(def- run-chunks-range-dctx ((dst !u8-vec) (buf str) (cs (list (pair i64 i64))) (total i64)) -> !u8-vec
-  (if (null cs)
-    (u8-vec-set-u56 dst (fx- (u8-vec-len dst) 8) total)
-    (let* ((span (car cs))
-           ((d1 !u8-vec) (z/decompress-range-into-u8! dst buf (car span) (cdr span) 67108864 8388608))
-           (n (z/dctx-decoded-len d1)))
-      (if (fx< n 0) (error (cat "zstd dctx chunk range failed: " (z/dctx-err d1)))
-        (run-chunks-range-dctx d1 buf (cdr cs) (fx+ total n))))))
+;; Builds flat `(start, end)` chunk table for `"single"`, `"chunked"`, or `"dict"` mode (`bench_libzstd.c` parity).
+(def- parse-mode-spans ((mode str) (buf str)) -> i64-vec
+  (cond
+    ((equal mode "single")
+     (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 0) 1 (len buf)))
+    ((or (equal mode "chunked") (equal mode "dict"))
+     (if (fx< (len buf) 4)
+       (error "truncated chunked input")
+       (let ((n (bytes-u32-at buf 0)))
+         (if (or (fx<= n 0) (fx> n (fxshr (fx- (len buf) 4) 2)))
+           (error "invalid chunk count: require >= 1")
+           (fill-chunk-spans! buf 4 0 n (i64-vec-make (fxshl n 1) 0))))))
+    (t (error (cat "unknown mode: " mode)))))
 
-;; Decompresses all length-prefixed dictionary frames into reusable dst !u8-vec (ZSTD_decompress_usingDDict parity).
-(def- run-chunks-dict-dctx ((dst !u8-vec) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64))) (total i64)) -> !u8-vec
-  (if (null cs)
-    (u8-vec-set-u56 dst (fx- (u8-vec-len dst) 8) total)
-    (let* ((span (car cs))
-           ((d1 !u8-vec) (z/decompress-prepared-range-into-u8! dst buf (car span) (cdr span) dict 67108864 8388608))
-           (n (z/dctx-decoded-len d1)))
-      (if (fx< n 0) (error (cat "zstd dctx dict chunk failed: " (z/dctx-err d1)))
-        (run-chunks-dict-dctx d1 buf dict (cdr cs) (fx+ total n))))))
-
-;; Decompresses all length-prefixed frames once via stateless API, returning (cons full-str max-chunk-len).
-(def- collect-chunks ((buf str) (dict z/Dictionary) (use-dict bool) (cs (list (pair i64 i64)))
-                      (mx i64) (acc !strbuf)) -> (pair str i64)
-  (if (null cs) (cons (strbuf-to-str acc) mx)
-    (let* ((span (car cs))
+;; Decompresses all frames once via stateless API, returning `(cons full-str max-chunk-len)`.
+(def- collect-stateless ((buf str) (dict z/Dictionary) (use-dict bool) (spans i64-vec)
+                         (ci i64) (nchunks i64) (mx i64) (acc !strbuf)) -> (pair str i64)
+  (if (fx>= ci nchunks)
+    (cons (strbuf-to-str acc) mx)
+    (let* ((st (i64-vec-ref spans (fxshl ci 1)))
+           (en (i64-vec-ref spans (fx+ (fxshl ci 1) 1)))
            (res (if use-dict
-                  (z/decompress-prepared-range buf (car span) (cdr span) dict 67108864 8388608)
-                  (z/decompress-range buf (car span) (cdr span) 67108864 8388608))))
+                  (z/decompress-prepared-range buf st en dict 67108864 8388608)
+                  (z/decompress-range buf st en 67108864 8388608))))
       (match res
         ((r/Ok out)
          (let ((n (len out)))
-           (collect-chunks buf dict use-dict (cdr cs) (if (fx> n mx) n mx) (strbuf-push-str! acc out))))
-        ((r/Err e) (error (cat "zstd collect failed: " e)))))))
+           (collect-stateless buf dict use-dict spans (fx+ ci 1) nchunks
+                              (if (fx> n mx) n mx) (strbuf-push-str! acc out))))
+        ((r/Err e) (error (cat "zstd stateless collect failed: " e)))))))
 
-;; Collects decoded bytes from the reusable DCtx path outside timing so SHA-256 is verified identically to bench_libzstd.c.
-(def- collect-chunks-dctx ((dst !u8-vec) (buf str) (dict z/Dictionary) (use-dict bool)
-                           (cs (list (pair i64 i64))) (acc !strbuf)) -> str
-  (if (null cs) (strbuf-to-str acc)
-    (let* ((span (car cs))
+;; Collects decoded bytes from reusable `!u8-vec` (`decompress-*-into-u8!`) outside timing for SHA-256 verification.
+(def- collect-dctx ((dst !u8-vec) (buf str) (dict z/Dictionary) (use-dict bool) (spans i64-vec)
+                    (ci i64) (nchunks i64) (acc !strbuf)) -> str
+  (if (fx>= ci nchunks)
+    (strbuf-to-str acc)
+    (let* ((st (i64-vec-ref spans (fxshl ci 1)))
+           (en (i64-vec-ref spans (fx+ (fxshl ci 1) 1)))
            ((d1 !u8-vec) (if use-dict
-                           (z/decompress-prepared-range-into-u8! dst buf (car span) (cdr span) dict 67108864 8388608)
-                           (z/decompress-range-into-u8! dst buf (car span) (cdr span) 67108864 8388608)))
+                           (z/decompress-prepared-range-into-u8! dst buf st en dict 67108864 8388608)
+                           (z/decompress-range-into-u8! dst buf st en 67108864 8388608)))
            (n (z/dctx-decoded-len d1)))
-      (if (fx< n 0) (error (cat "zstd dctx collect failed: " (z/dctx-err d1)))
+      (if (fx< n 0)
+        (error (cat "zstd dctx collect failed: " (z/dctx-err d1)))
         (let ((part (if (fx= n 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 d1 0 n) 0 n))))
-          (collect-chunks-dctx d1 buf dict use-dict (cdr cs) (strbuf-push-str! acc part)))))))
+          (collect-dctx d1 buf dict use-dict spans (fx+ ci 1) nchunks (strbuf-push-str! acc part)))))))
 
-;; Executes one timed reusable-context (DCtx) pass according to mode; total decoded bytes is stamped at dst[u-8].
-(def- run-once-dctx ((dst !u8-vec) (mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> !u8-vec
-  (cond
-    ((equal mode "single")
-     (let* (((d1 !u8-vec) (z/decompress-into-u8! dst buf))
-            (n (z/dctx-decoded-len d1)))
-       (if (fx< n 0) (error (cat "zstd dctx single failed: " (z/dctx-err d1)))
-         (u8-vec-set-u56 d1 (fx- (u8-vec-len d1) 8) n))))
-    ((equal mode "chunked") (run-chunks-range-dctx dst buf cs 0))
-    ((equal mode "dict") (run-chunks-dict-dctx dst buf dict cs 0))
-    (t (error (cat "unknown mode: " mode)))))
+;; Collects decoded bytes from reusable `ZCtx` (`decompress-*-into-zctx!`) outside timing for SHA-256 verification.
+(def- collect-zctx ((zctx z/ZCtx) (buf str) (dict z/Dictionary) (use-dict bool) (spans i64-vec)
+                    (ci i64) (nchunks i64) (acc !strbuf)) -> str
+  (if (fx>= ci nchunks)
+    (strbuf-to-str acc)
+    (let* ((st (i64-vec-ref spans (fxshl ci 1)))
+           (en (i64-vec-ref spans (fx+ (fxshl ci 1) 1)))
+           ((z1 z/ZCtx) (if use-dict
+                          (z/decompress-prepared-range-into-zctx! zctx buf st en dict 67108864 8388608)
+                          (z/decompress-range-into-zctx! zctx buf st en 67108864 8388608)))
+           (n (z/zctx-decoded-len z1)))
+      (if (fx< n 0)
+        (error (cat "zstd zctx collect failed: " (z/zctx-err z1)))
+        (let* ((out-u8 (z/zctx-output z1))
+               (part (if (fx= n 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 out-u8 0 n) 0 n))))
+          (collect-zctx z1 buf dict use-dict spans (fx+ ci 1) nchunks (strbuf-push-str! acc part)))))))
 
-;; Runs n unmeasured DCtx warmup iterations so caches and pages are resident.
-(def- warmup-loop-dctx ((dst !u8-vec) (mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))
-                        (left i64) (want i64)) -> !u8-vec
-  (if (fx<= left 0) dst
-    (let* (((d1 !u8-vec) (run-once-dctx dst mode buf dict cs))
-           (got (u8-vec-u56-at d1 (fx- (u8-vec-len d1) 8))))
-      (if (not (fx= got want)) (error "dctx warmup decoded length mismatch")
-        (warmup-loop-dctx d1 mode buf dict cs (fx- left 1) want)))))
+;; Collects decoded bytes from reusable 5-vector `zctx-wksp` outside timing for 4-way SHA-256 verification.
+(z/def-zctx-wksp-runner collect-wksp-runner!
+  ((buf str) (dict z/Dictionary) (spans i64-vec) (ci i64) (nchunks i64) (acc !strbuf))
+  -> str ()
+  (zctx ftab fscr htab htab2)
+  (buf (i64-vec-ref spans (fxshl ci 1)) (i64-vec-ref spans (fx+ (fxshl ci 1) 1)) dict 67108864 8388608)
+  (fx>= ci nchunks) (strbuf-to-str acc)
+  (z1 ft1 fs1 ht1 ht2)
+  (let ((n (z/zctx-decoded-len z1)))
+    (if (fx< n 0)
+      (error (cat "zstd wksp collect failed: " (z/zctx-err z1)))
+      (let ((part (if (fx= n 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 z1 0 n) 0 n))))
+        (collect-wksp-runner! buf dict spans (fx+ ci 1) nchunks (strbuf-push-str! acc part)
+                              z1 ft1 fs1 ht1 ht2)))))
 
-;; Measures n independent DCtx iterations and returns the list of monotonic nanosecond durations.
-(def- bench-loop-dctx ((dst !u8-vec) (mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))
-                       (left i64) (want i64) (acc (list i64))) -> (list i64) (!io)
-  (if (fx<= left 0) acc
-    (let* ((t0 (sys-time-ns))
-           ((d1 !u8-vec) (run-once-dctx dst mode buf dict cs))
-           (dt (fx- (sys-time-ns) t0))
-           (got (u8-vec-u56-at d1 (fx- (u8-vec-len d1) 8))))
-      (if (not (fx= got want)) (error "dctx timed decoded length mismatch")
-        (bench-loop-dctx d1 mode buf dict cs (fx- left 1) want (cons dt acc))))))
+;; Zero-allocation timed benchmark loop reusing `(zctx, ftab, fscr, htab, htab2)` across all chunks and iterations.
+(z/def-zctx-wksp-runner bench-wksp-loop!
+  ((buf str) (dict z/Dictionary) (spans i64-vec) (nchunks i64)
+   (ci i64) (got i64) (it i64) (iters i64) (want i64) (t0 i64) (samples !i64-vec))
+  -> !i64-vec (!io)
+  (zctx ftab fscr htab htab2)
+  (buf (i64-vec-ref spans (fxshl ci 1)) (i64-vec-ref spans (fx+ (fxshl ci 1) 1)) dict 67108864 8388608)
+  (fx>= it iters) samples
+  (z1 ft1 fs1 ht1 ht2)
+  (let ((n (z/zctx-decoded-len z1)))
+    (if (fx< n 0)
+      (error (cat "zstd wksp timed decode failed: " (z/zctx-err z1)))
+      (let ((got1 (fx+ got n))
+            (ci1 (fx+ ci 1)))
+        (if (fx< ci1 nchunks)
+          (bench-wksp-loop! buf dict spans nchunks ci1 got1 it iters want t0 samples z1 ft1 fs1 ht1 ht2)
+          (let ((dt (fx- (sys-time-ns) t0)))
+            (if (not (fx= got1 want))
+              (error "zstd wksp decoded length mismatch")
+              (let* ((it1 (fx+ it 1))
+                     ((s1 !i64-vec) (if (fx>= it 0) (i64-vec-set samples it dt) samples))
+                     (nt0 (if (fx>= it1 iters) 0 (sys-time-ns))))
+                (bench-wksp-loop! buf dict spans nchunks 0 0 it1 iters want nt0 s1 z1 ft1 fs1 ht1 ht2)))))))))
 
-;; Verifies byte-exact SHA-256 parity across BOTH stateless z/decompress* AND reusable z/DCtx outside timing.
-(def- verify-output ((mode str) (buf str) (dict z/Dictionary) (cs (list (pair i64 i64)))) -> (pair (pair i64 i64) str)
-  (let* ((p (if (equal mode "single")
-              (match (z/decompress buf) ((r/Ok out) (cons out (len out))) ((r/Err e) (error e)))
-              (collect-chunks buf dict (equal mode "dict") cs 64 (strbuf-new 65536))))
+;; Verifies byte-exact 4-way SHA-256 parity across stateless `decompress*`, `dctx`, `zctx`, and `zctx-wksp`.
+(def- verify-output ((mode str) (buf str) (dict z/Dictionary) (spans i64-vec) (nchunks i64)) -> (pair (pair i64 i64) str)
+  (let* ((use-dict (equal mode "dict"))
+         (p (if (equal mode "single")
+              (match (z/decompress buf) ((r/Ok out) (cons out (if (fx< (len out) 64) 64 (len out)))) ((r/Err e) (error e)))
+              (collect-stateless buf dict use-dict spans 0 nchunks 64 (strbuf-new 65536))))
          (raw (car p))
          (max-chunk (cdr p))
          (sha-st (crypto/sha256-hex raw))
-         (raw-dctx
+         (raw-dc
            (if (equal mode "single")
              (let* (((d1 !u8-vec) (z/decompress-into-u8! (z/make-dctx max-chunk) buf))
                     (n (z/dctx-decoded-len d1)))
-               (cond
-                 ((fx< n 0) (error (z/dctx-err d1)))
-                 ((fx= n 0) "")
-                 (t (bytes-from-tvec d1 0 n))))
-             (collect-chunks-dctx (z/make-dctx max-chunk) buf dict (equal mode "dict") cs (strbuf-new 65536))))
-         (sha-dc (crypto/sha256-hex raw-dctx)))
-    (if (not (and (fx= (len raw) (len raw-dctx)) (equal sha-st sha-dc)))
-      (error (cat "dctx vs stateless digest mismatch: dctx=" sha-dc " stateless=" sha-st))
-      (cons (cons (len raw) max-chunk) sha-dc))))
+               (cond ((fx< n 0) (error (z/dctx-err d1))) ((fx= n 0) "") (t (bytes-from-tvec d1 0 n))))
+             (collect-dctx (z/make-dctx max-chunk) buf dict use-dict spans 0 nchunks (strbuf-new 65536))))
+         (sha-dc (crypto/sha256-hex raw-dc))
+         (raw-zc
+           (if (equal mode "single")
+             (let* (((z1 z/ZCtx) (z/decompress-into-zctx! (z/make-zctx max-chunk) buf))
+                    (n (z/zctx-decoded-len z1)))
+               (cond ((fx< n 0) (error (z/zctx-err z1)))
+                     ((fx= n 0) "")
+                     (t (let ((out-u8 (z/zctx-output z1)))
+                          (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 out-u8 0 n) 0 n)))))
+             (collect-zctx (z/make-zctx max-chunk) buf dict use-dict spans 0 nchunks (strbuf-new 65536))))
+         (sha-zc (crypto/sha256-hex raw-zc))
+         (wk-dict (if use-dict dict (z/empty-dictionary)))
+         (raw-wk (collect-wksp-runner! buf wk-dict spans 0 nchunks (strbuf-new 65536)
+                                       (z/make-zctx max-chunk) (zw/make-zctx-ftab) (zw/make-zctx-fscr)
+                                       (zw/make-zctx-htab) (zw/make-zctx-htab)))
+         (sha-wk (crypto/sha256-hex raw-wk)))
+    (if (not (and (fx= (len raw) (len raw-dc)) (fx= (len raw) (len raw-zc)) (fx= (len raw) (len raw-wk))
+                  (equal sha-st sha-dc) (equal sha-st sha-zc) (equal sha-st sha-wk)))
+      (error (cat "4-way digest mismatch: wksp=" sha-wk " zctx=" sha-zc " dctx=" sha-dc " stateless=" sha-st))
+      (cons (cons (len raw) max-chunk) sha-wk))))
 
-;; Formats one timing summary line (RESULT for DCtx).
+;; Formats one timing summary line (`RESULT impl=alien ...`).
 (def- format-summary ((tag str) (impl str) (mode str) (raw-bytes i64) (comp-bytes i64)
-                      (iters i64) (ts (list i64)) (digest str)) -> str
-  (let* ((mm (minmax-i64 (cdr ts) (car ts) (car ts)))
-         (mn (car mm))
-         (mx (cdr mm))
-         (med (select-kth ts iters (fxshr iters 1)))
+                      (iters i64) (samples !i64-vec) (digest str)) -> str
+  (let* ((v0 (i64-vec-ref samples 0))
+         (mn (min-v samples 1 iters v0))
+         (mx (max-v samples 1 iters v0))
+         (sc (fx- (i64-vec-len samples) 3))
+         ((s1 !i64-vec) (select-kth-v! samples 0 iters (fxshr iters 1) sc))
+         (med (i64-vec-ref s1 sc))
          (mb-s (f64/ (f64* (f64 raw-bytes) 1000.0) (f64 med))))
     (cat tag " impl=" impl " mode=" mode " raw_bytes=" (str raw-bytes) " comp_bytes=" (str comp-bytes)
          " median_ns=" (str med) " min_ns=" (str mn) " max_ns=" (str mx)
          " mb_s=" (fmt-f64-2 mb-s) " sha256=" digest)))
 
-;; CLI entrypoint: --call main --args '(mode input-path iters warmup dict-path)'
+;; CLI entrypoint: `--call main --args '(mode input-path iters warmup dict-path)'`.
 (def main ((mode str) (input-path str) (iters i64) (warmup i64) (dict-path str)) -> i64 (!io !fs-ro)
   (if (or (fx<= iters 0) (fx< warmup 0))
     (error "invalid iters or warmup: require iters >= 1 and warmup >= 0")
     (let* ((buf (mmap-file input-path))
            (dict-bytes (if (equal dict-path "-") "" (mmap-file dict-path)))
            (dict (match (z/prepare-dict dict-bytes) ((r/Ok d) d) ((r/Err e) (error (cat "prepare-dict failed: " e)))))
-           (cs (cond ((equal mode "single") nil)
-                     ((fx< (len buf) 4) (error "truncated chunked input"))
-                     (t (let ((n (bytes-u32-at buf 0)))
-                          (if (fx<= n 0) (error "invalid chunk count: require >= 1")
-                            (parse-chunks buf 4 n nil))))))
-           (v (with-arena (verify-output mode buf dict cs)))
+           (spans (parse-mode-spans mode buf))
+           (nchunks (fxshr (i64-vec-len spans) 1))
+           (v (with-arena (verify-output mode buf dict spans nchunks)))
            (raw-bytes (car (car v)))
            (max-chunk (cdr (car v)))
            (digest (cdr v))
-           ((dctx0 !u8-vec) (z/make-dctx max-chunk))
-           ((dctx !u8-vec) (warmup-loop-dctx dctx0 mode buf dict cs warmup raw-bytes))
-           (ts-dctx (bench-loop-dctx dctx mode buf dict cs iters raw-bytes nil)))
-      (print (format-summary "RESULT" "alien" mode raw-bytes (len buf) iters ts-dctx digest))
+           (wk-dict (if (equal mode "dict") dict (z/empty-dictionary)))
+           ((zctx0 z/ZCtx) (z/make-zctx max-chunk))
+           ((ftab0 (!i64-vec 1280)) (z/make-zctx-ftab))
+           ((fscr0 (!i32-vec 320)) (z/make-zctx-fscr))
+           ((htab0 (!i32-vec 2048)) (z/make-zctx-htab))
+           ((htab2a (!i32-vec 2048)) (z/make-zctx-htab))
+           (scap (fx+ (if (fx< iters 1024) 1024 iters) 3))
+           ((samples0 !i64-vec) (i64-vec-make scap 0))
+           ((samples !i64-vec)
+            (bench-wksp-loop! buf wk-dict spans nchunks 0 0 (fx- 0 warmup) iters raw-bytes (sys-time-ns) samples0
+                              zctx0 ftab0 fscr0 htab0 htab2a)))
+      (print (format-summary "RESULT" "alien" mode raw-bytes (len buf) iters samples digest))
       0)))

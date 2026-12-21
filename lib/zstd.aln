@@ -2,9 +2,16 @@
 (module zstd
   (export decompress decompress-limits decompress-range
     decompress-dict decompress-budgets xxh64
-    Dictionary prepare-dict decompress-prepared-dict decompress-prepared-range
+    Dictionary dictionary-dict-id dictionary-content dictionary-content-start
+    dictionary-content-u8 dictionary-entropy dictionary-wksp-init empty-dictionary
+    prepare-dict decompress-prepared-dict decompress-prepared-range
     make-dctx dctx-decoded-len dctx-err
     decompress-into-u8! decompress-range-into-u8! decompress-prepared-range-into-u8!
+    ZCtx make-zctx make-zctx-ftab make-zctx-fscr make-zctx-htab
+    zctx-output zctx-decoded-len zctx-err
+    decompress-into-zctx! decompress-range-into-zctx! decompress-prepared-range-into-zctx!
+    build-len-lg9-disj build-off-lg8-disj
+    zctx-wksp-step! def-zctx-wksp-runner
     decompress-frame-budget decompress-stream-budget
     ZstdErr ZstdOutputLimit ZstdWorkBudget ZstdUnsupported ZstdCorrupt ZstdTrailing)
   (import result :as res)
@@ -29,13 +36,41 @@
              (a (bytes-u32-at s p)) (c (bytes-u32-at s (fx+ p 4))) (d (bytes-u32-at s (fx+ p 8))))
         (if (or (fx= id 0) (fx= a 0) (fx= c 0) (fx= d 0) (fx> a n) (fx> c n) (fx> d n))
           (res/Err "zstd: invalid dictionary ID or repeat offset")
-          (let* ((du8 (seq/pad-dict-range s start n))
-                 (padded (fx> (u8-vec-len du8) 0))
+          (let* (((du0 !u8-vec) (u8-vec-copy (u8-vec-make (if (fx> n 16777216) 0 (if (fx<= n 0) 0 (fx+ n 64))) 0) 0
+                                             (seq/pad-dict-range s start n) 0
+                                             (if (or (fx<= n 0) (fx> n 16777216)) 0 (fx+ n 64))))
+                 (wtree (h/warm-huff tree))
+                 (packed (seq/pack-fse-1280 (f/fse-tab ll) (f/fse-tab of) (f/fse-tab ml)))
+                 (ent (seq/make-entropy wtree ll of ml a c d packed))
+                 (ddepth (h/huff-depth wtree))
+                 (b0 (if (and (fx> ddepth 0) (not (null (h/huff-tab wtree)))) 1 0))
+                 (b1 (if (and (fx= b0 1) (not (null (h/huff-tab2 wtree)))) 2 0))
+                 (b2 (if (not (null packed)) 4 0))
+                 (hs0 (if (fx= b0 1) (fxor ddepth (if (fx= b1 2) 16 0)) 0))
+                 (winit (fxor (fxor b0 (fxor b1 b2)) (fxor (fxshl hs0 12) (fxshl (seq/entropy-flogs ent) 18))))
+                 (ulen (u8-vec-len du0))
+                 ((du8 u8-vec) (if (fx>= ulen 64) (u8-vec-set-u56 du0 (fx- ulen 8) winit) du0))
+                 (padded (fx> ulen 0))
                  (content (if padded "" s))
                  (cstart (if padded 0 start)))
-            (res/Ok (make-dictionary id content cstart du8
-                      (seq/make-entropy (h/warm-huff tree) ll of ml a c d
-                        (seq/pack-fse-1280 (f/fse-tab ll) (f/fse-tab of) (f/fse-tab ml))))))))))
+            (res/Ok (make-dictionary id content cstart du8 ent)))))))
+
+  ;; Reads precomputed 42-bit workspace init word from `du8` trailer slack (`0` for raw/empty dictionaries).
+  (def dictionary-wksp-init ((dict Dictionary)) -> i64
+    (if (fx= (dictionary-dict-id dict) 0)
+      0
+      (let* ((du8 (dictionary-content-u8 dict))
+             (u (u8-vec-len du8)))
+        (if (fx>= u 64)
+          (u8-vec-u56-at du8 (fx- u 8))
+          (let* ((ent (dictionary-entropy dict))
+                 (dtree (seq/entropy-huff ent))
+                 (ddepth (h/huff-depth dtree))
+                 (b0 (if (and (fx> ddepth 0) (not (null (h/huff-tab dtree)))) 1 0))
+                 (b1 (if (and (fx= b0 1) (not (null (h/huff-tab2 dtree)))) 2 0))
+                 (b2 (if (not (null (seq/entropy-packed ent))) 4 0))
+                 (hs0 (if (fx= b0 1) (fxor ddepth (if (fx= b1 2) 16 0)) 0)))
+            (fxor (fxor b0 (fxor b1 b2)) (fxor (fxshl hs0 12) (fxshl (seq/entropy-flogs ent) 18))))))))
 
   ;; Parses entropy tables in formatted dictionary wire order (Huffman, OF, ML, LL).
   (def- formatted-dictionary ((s str)) -> (res/Result Dictionary str)
@@ -211,7 +246,7 @@
       (let ((n (bytes-u32-at s (fx+ p 4))))
         (if (fx> n (fx- send (fx+ p 8))) -1 (fx+ (fx+ p 8) n)))))
 
-  ;; Joins frames within s[..send) once and skips metadata frames without reading their payloads.
+  ;; Joins remaining frames within `s[p..send)` after `first` without pulling workspace drivers into `(z/decompress "")`.
   (def- frames-in ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64)
                    (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
     (cond ((fx= p send) (res/Ok (if (fx= k 1) first (strbuf-to-str acc))))
@@ -230,7 +265,8 @@
                                  (t (frames-in s send q left win msg dict budget "" k (strbuf-push-str! acc data))))))))
                      ((fx= (fxand magic 4294967280) 407710288)
                       (let ((q (skip-frame-in s p send)))
-                        (if (fx< q 0) (res/Err "zstd: truncated skippable frame") (frames-in s send q cap win msg dict budget first k acc))))
+                        (if (fx< q 0) (res/Err "zstd: truncated skippable frame")
+                          (frames-in s send q cap win msg dict budget first k acc))))
                      (t (res/Err "zstd: invalid frame magic")))))))
 
   ;; Skips leading skippable metadata frames within s[p..send), returning -1 on truncated skippable frame.
@@ -240,7 +276,7 @@
         (if (fx< q 0) -1 (skip-leading-skippables s q send)))
       p))
 
-  ;; Joins remaining frames after the first non-empty decoded frame `first` (allocating `strbuf` only on 2+ frames).
+  ;; Decodes single-frame inputs directly and routes 2+-frame streams to `frames-in` (`strbuf` allocated only on 2+ frames).
   (def- frames-start ((s str) (send i64) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64)) -> (res/Result str str)
     (let ((p0 (skip-leading-skippables s p send)))
       (cond
@@ -389,25 +425,233 @@
       (t (let ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
            (frames-start s end start cap win (b/limit-message cap) dict 4194304)))))
 
+  ;; First-class zero-allocation reusable decompression context (`ZSTD_DCtx*` parity, backed by affine `!u8-vec` workspace).
+  (type ZCtx !u8-vec)
+
   ;; Allocates a reusable linear `!u8-vec` decompression buffer (`ZSTD_DCtx` + in-place literal workspace) with 640B slack.
   (def make-dctx ((cap-hint i64)) -> !u8-vec
     (let ((c (if (fx< cap-hint 64) 64 (b/min-size cap-hint 67108864))))
       (u8-vec-make (fx+ (fx+ c (b/min-size c 131072)) 640) 0)))
 
-  ;; Stamps `(no, err-code, cap-flag)` into `dst`'s trailer (`[u-12..u)`), growing tiny buffers to >= 128B first.
-  (def- dctx-stamp ((dst !u8-vec) (no i64) (err i64) (cap-flag i64)) -> !u8-vec
-    (let* (((d0 !u8-vec) (if (fx< (u8-vec-len dst) 128) (u8-vec-make 128 0) dst))
-           (u (u8-vec-len d0)))
-      (if (fx< u 16) d0
-        (let* (((d1 !u8-vec) (u8-vec-set-u32 d0 (fx- u 12) no))
-               ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx- u 8) err)))
-          (u8-vec-set-u32 d2 (fx- u 4) cap-flag)))))
+  ;; Validates normalized counts in `fscr[coff..coff+clen)` for `size` (`512` or `256`).
+  (def- valid-fse-sc? ((fscr (&i32-vec 320)) (coff i64) (clen i64) (size i64) (rcnt i64) (i i64) (acc i64) (rc i64)) -> bool
+    (if (fx>= i clen)
+      (and (fx= acc size) (fx= rc rcnt))
+      (let ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255))))
+        (if (or (fx< c -1) (fx> c size))
+          nil
+          (valid-fse-sc? fscr coff clen size rcnt (fx+ i 1)
+                         (fx+ acc (if (fx= c -1) 1 (fxand c 1023)))
+                         (if (fx= c -1) (fx+ rc 1) rc))))))
+
+  ;; Places `-1` rare symbols at the top of `tab[o7..o7+size)` (`size = 512` or `256`).
+  (def- rare-disj ((fscr (&i32-vec 320)) (coff i64) (o7 i64) (clen i64) (i i64) (top i64)
+                   (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (cond ((fx>= i clen) tab)
+          ((fx= (i32-vec-ref fscr (fxand (fx+ coff i) 255)) -1)
+           (rare-disj fscr coff o7 clen (fx+ i 1) (fx- top 1)
+                      (i64-vec-set tab (fx+ (fxand o7 768) (fxand top 511)) i)))
+          (t (rare-disj fscr coff o7 clen (fx+ i 1) top tab))))
+
+  ;; 4x-unrolled PWF leaf spreader for `lg == 9` (`size = 512, mask = 511, stride = 323`, `cfg = coff|clen<<8|top1<<16|o7<<28`).
+  (def- spread-lg9 ((fscr (&i32-vec 320)) (i i64) (n i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 255))
+          (top1 (fxand (fxshr cfg 16) 1023)) (o7 (fxand (fxshr cfg 28) 768)))
+      (if (fx> n 0)
+        (cond
+          ((fx>= pos top1) (spread-lg9 fscr i n (fxand (fx+ pos 323) 511) cfg tab))
+          ((fx>= n 4)
+           (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511))
+                  (p2 (fxand (fx+ p1 323) 511)) (p3 (fxand (fx+ p2 323) 511)))
+             (if (and (fx< p1 top1) (fx< p2 top1) (fx< p3 top1))
+               (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 p0) i))
+                      ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ o7 p1) i))
+                      ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ o7 p2) i)))
+                 (spread-lg9 fscr i (fx- n 4) (fxand (fx+ p3 323) 511) cfg (i64-vec-set t3 (fx+ o7 p3) i)))
+               (spread-lg9 fscr i (fx- n 1) p1 cfg (i64-vec-set tab (fx+ o7 p0) i)))))
+          ((fx= n 1)
+           (let* (((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))
+                  (p1 (fxand (fx+ pos 323) 511)) (j (fx+ i 1)))
+             (if (fx>= j clen) t1 (spread-lg9 fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) p1 cfg t1))))
+          (t (spread-lg9 fscr i (fx- n 1) (fxand (fx+ pos 323) 511) cfg (i64-vec-set tab (fx+ o7 (fxand pos 511)) i))))
+        (let ((j (fx+ i 1)))
+          (if (fx>= j clen) tab (spread-lg9 fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) pos cfg tab))))))
+
+  ;; Seeds `(keep40 | (cursor << 40))` into `tab[cbase..cbase+clen)` (`cb-id = 4` preserves `LL` low-40 bits in `tab[0..clen)`).
+  (def- seed-lg9-disj ((fscr (&i32-vec 320)) (coff i64) (kind i64) (cb-id i64) (clen i64) (i i64)
+                       (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (if (fx>= i clen)
+      tab
+      (let* ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
+             (v (if (fx= c -1) 1 (fxand c 1023)))
+             (cbase (cond ((fx= cb-id 1) 704) ((fx= cb-id 2) 1216) ((fx= cb-id 3) 448) (t 0)))
+             (idx (fx+ cbase (fxand i 63)))
+             (lo (if (fx= cb-id 4) (fxand (i64-vec-ref tab idx) 1099511627775) (f/decorate-entry-1280 i kind))))
+        (seed-lg9-disj fscr coff kind cb-id clen (fx+ i 1) (i64-vec-set tab idx (fxor lo (fxshl v 40)))))))
+
+  ;; Strips temporary upper-bit cursors from `tab[0..clen)` after `cb-id == 4` `ML` `lg == 9` build.
+  (def- clear-lo-hi40 ((tab (!i64-vec 1280)) (i i64) (clen i64)) -> (!i64-vec 1280)
+    (if (fx>= i clen)
+      tab
+      (let ((k (fxand i 63)))
+        (clear-lo-hi40 (i64-vec-set tab k (fxand (i64-vec-ref tab k) 1099511627775)) (fx+ i 1) clen))))
+
+  ;; Single .rodata 64-entry ML 40-bit bzhi transition code table for zero-call `trans-ml-lg9-hi40` PWF leaf.
+  (def- ml-code-64-vec () -> (vec i64)
+    #(25165824 33554432 41943040 50331648 58720256 67108864 75497472 83886080 92274688 100663296 109051904 117440512 125829120 134217728 142606336 150994944
+      159383552 167772160 176160768 184549376 192937984 201326592 209715200 218103808 226492416 234881024 243269632 251658240 260046848 268435456 276824064 285212672
+      293601793 310379009 327156225 343933441 360711170 394265602 427820547 494929411 562038788 696256516 830474757 1098911239 2172653576 4320137737 8615105546 17205040651
+      34384910348 68744649229 137464126478 274903080463 549780987920 0 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Single-slot u64 `lg == 9` transition step reading disjoint `tab[cb + s]` (`0` calls, `0` STLF stalls).
+  (defmacro step-lg9-disj (tab lut idx cb hi40? t-out body)
+    `(let* ((sym0# (u64-and (u64 (i64-vec-ref ,tab ,idx)) 63))
+            (s# (fxand (if (fixnump sym0#) sym0# 0) 63))
+            (cs# (fx+ ,cb s#))
+            (sc# (u64 (i64-vec-ref ,tab cs#)))
+            (code# ,(if hi40? `(u64 (vec-ref ,lut s#)) `(u64-and sc# 1099511627775)))
+            (nu# (u64-and (u64-shr sc# 40) 1023))
+            (n# (if (fixnump nu#) nu# 1))
+            (w# (u64- (u64 (i64-clz n#)) 54))
+            (b# (u64- (u64-shl nu# w#) 512))
+            (vu# (u64-and (u64-or (u64+ code# w#) (u64-or (u64-shl w# 5) (u64-shl b# 14))) 1099511627775))
+            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vu#) vu# 0)))
+            (ns# (u64+ sc# 1099511627776))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# cs# (if (fixnump ns#) ns# 0))))
+       ,body))
+
+  ;; 4x-unrolled PWF leaf `lg == 9` (`size = 512`) transition decorator over disjoint `cbase` (`704`, `1216`, or `448`).
+  (def- trans-lg9-disj ((tab (!i64-vec 1280)) (pos i64) (oc i64)) -> (!i64-vec 1280)
+    (if (fx>= pos 512)
+      tab
+      (let* ((o7 (fxand oc 768))
+             (cb (cond ((fx= (fxshr oc 10) 1) 704) ((fx= (fxshr oc 10) 2) 1216) (t 448)))
+             (i0 (fx+ o7 (fxand pos 508))))
+        (step-lg9-disj tab nil i0 cb nil t1
+          (step-lg9-disj t1 nil (fx+ i0 1) cb nil t2
+            (step-lg9-disj t2 nil (fx+ i0 2) cb nil t3
+              (step-lg9-disj t3 nil (fx+ i0 3) cb nil t4
+                (trans-lg9-disj t4 (fx+ pos 4) oc))))))))
+
+  ;; 4x-unrolled PWF leaf `ML` `lg == 9` (`off = 768`) decorator storing cursors in bits `40..49` of `tab[0..53)` (`0` calls).
+  (def- trans-ml-lg9-hi40 ((tab (!i64-vec 1280)) (pos i64)) -> (!i64-vec 1280)
+    (if (fx>= pos 512)
+      tab
+      (let ((lut (ml-code-64-vec)) (i0 (fx+ 768 (fxand pos 508))))
+        (step-lg9-disj tab lut i0 0 t t1
+          (step-lg9-disj t1 lut (fx+ i0 1) 0 t t2
+            (step-lg9-disj t2 lut (fx+ i0 2) 0 t t3
+              (step-lg9-disj t3 lut (fx+ i0 3) 0 t t4
+                (trans-ml-lg9-hi40 t4 (fx+ pos 4)))))))))
+
+  ;; Builds an `lg == 9` LL (`kind=0, off=0`) or ML (`kind=2, off=768`) FSE table using disjoint `cb-id` (`1..4`).
+  (def build-len-lg9-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (kind i64) (off i64) (cb-id i64)
+                           (dst (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)) (max-sym (if (fx= kind 0) 36 53)))
+      (if (or (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt 512)
+              (not (valid-fse-sc? fscr coff clen 512 rcnt 0 0 0)))
+        dst
+        (let* ((top1 (fx- 512 rcnt))
+               ((t1 (!i64-vec 1280)) (if (fx= rcnt 0) dst (rare-disj fscr coff off clen 0 511 dst)))
+               (cfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl top1 16) (fxshl off 28)))))
+               ((t2 (!i64-vec 1280)) (spread-lg9 fscr 0 (i32-vec-ref fscr (fxand coff 255)) 0 cfg t1))
+               ((t3 (!i64-vec 1280)) (seed-lg9-disj fscr coff kind cb-id clen 0 t2)))
+          (if (fx= cb-id 4)
+            (clear-lo-hi40 (trans-ml-lg9-hi40 t3 0) 0 clen)
+            (trans-lg9-disj t3 0 (fxor off (fxshl cb-id 10))))))))
+
+  ;; Spreads `OF` `lg == 8` (`size = 256, mask = 255, stride = 163`) into `tab[512..768)` (`cfg = coff|clen<<8|top1<<16`).
+  (def- spread-off-lg8 ((fscr (&i32-vec 320)) (i i64) (n i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 255)) (top1 (fxshr cfg 16)))
+      (if (fx> n 0)
+        (if (fx>= pos top1)
+          (spread-off-lg8 fscr i n (fxand (fx+ pos 163) 255) cfg tab)
+          (spread-off-lg8 fscr i (fx- n 1) (fxand (fx+ pos 163) 255) cfg
+                          (i64-vec-set tab (fx+ 512 (fxand pos 255)) i)))
+        (let ((j (fx+ i 1)))
+          (if (fx>= j clen) tab (spread-off-lg8 fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) pos cfg tab))))))
+
+  ;; Seeds initial `OF` `lg == 8` cursors into disjoint `tab[1216..1216+clen)` before `ML` is built.
+  (def- seed-off-lg8 ((fscr (&i32-vec 320)) (coff i64) (clen i64) (i i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (if (fx>= i clen)
+      tab
+      (let* ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
+             (v (if (fx= c -1) 1 (fxand c 511))))
+        (seed-off-lg8 fscr coff clen (fx+ i 1) (i64-vec-set tab (fx+ 1216 (fxand i 31)) v)))))
+
+  ;; Single-slot u64 `OF` `lg == 8` (`lgsub = 55, size = 256`) transition step reading disjoint `tab[1216 + s]`.
+  (defmacro step-off-lg8 (tab idx t-out body)
+    `(let* ((sym0# (u64-and (u64 (i64-vec-ref ,tab ,idx)) 31))
+            (s# (fxand (if (fixnump sym0#) sym0# 0) 31))
+            (cs# (fx+ 1216 s#))
+            (nu# (u64-and (u64 (i64-vec-ref ,tab cs#)) 511))
+            (n# (if (fixnump nu#) nu# 1))
+            (w# (u64- (u64 (i64-clz n#)) 55))
+            (b# (u64- (u64-shl nu# w#) 256))
+            (su# (u64 s#))
+            (vu# (u64-and (u64-or (u64+ su# w#) (u64-or (u64-shl w# 6) (u64-or (u64-shl b# 10) (u64-shl (u64 262144) su#)))) 1125899906842623))
+            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vu#) vu# 0)))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# cs# (fx+ n# 1))))
+       ,body))
+
+  ;; 4x-unrolled PWF leaf `OF` `lg == 8` (`off = 512, size = 256`) decorator using disjoint `tab[1216..1248)`.
+  (def- trans-off-lg8 ((tab (!i64-vec 1280)) (pos i64)) -> (!i64-vec 1280)
+    (if (fx>= pos 256)
+      tab
+      (let ((i0 (fx+ 512 (fxand pos 252))))
+        (step-off-lg8 tab i0 t1
+          (step-off-lg8 t1 (fx+ i0 1) t2
+            (step-off-lg8 t2 (fx+ i0 2) t3
+              (step-off-lg8 t3 (fx+ i0 3) t4
+                (trans-off-lg8 t4 (fx+ pos 4)))))))))
+
+  ;; Builds an `OF` `lg == 8` (`off = 512, size = 256`) FSE table using disjoint `tab[1216..1248)` (`m2 != 3` or `ml_lg <= 8`).
+  (def build-off-lg8-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((clen (fxand meta 255)) (rcnt (fxshr meta 8)))
+      (if (or (fx< clen 1) (fx> clen 32) (fx< rcnt 0) (fx> rcnt 256)
+              (not (valid-fse-sc? fscr coff clen 256 rcnt 0 0 0)))
+        dst
+        (let* ((top1 (fx- 256 rcnt))
+               ((t1 (!i64-vec 1280)) (if (fx= rcnt 0) dst (rare-disj fscr coff 512 clen 0 255 dst)))
+               (cfg (fxor coff (fxor (fxshl clen 8) (fxshl top1 16))))
+               ((t2 (!i64-vec 1280)) (spread-off-lg8 fscr 0 (i32-vec-ref fscr (fxand coff 255)) 0 cfg t1))
+               ((t3 (!i64-vec 1280)) (seed-off-lg8 fscr coff clen 0 t2)))
+          (trans-off-lg8 t3 0)))))
+
+  ;; Returns an empty `Dictionary` (`dict-id = 0`) for dictionary-free workspace callers.
+  (def empty-dictionary () -> Dictionary
+    (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy)))
+
+  ;; Allocates a reusable `(!i64-vec 1280)` packed LL/OF/ML FSE workspace table.
+  (def make-zctx-ftab () -> (!i64-vec 1280) (i64-vec-make 1280 0))
+
+  ;; Allocates a reusable `(!i32-vec 320)` FSE/Huffman/frame-state scratch vector.
+  (def make-zctx-fscr () -> (!i32-vec 320) (i32-vec-make 320 0))
+
+  ;; Allocates a reusable `(!i32-vec 2048)` 11-bit Huffman lookup table (`htab` or `htab2`).
+  (def make-zctx-htab () -> (!i32-vec 2048) (i32-vec-make 2048 0))
+
+  ;; Re-exports `zstd_wksp/zctx-wksp-step!` for single-block zero-allocation workspace stepping.
+  (defmacro zctx-wksp-step! (inputs outputs body)
+    (let ((m (sym "zstd_wksp/zctx-wksp-step!")))
+      `(,m ,inputs ,outputs ,body)))
+
+  ;; Re-exports `zstd_wksp/def-zctx-wksp-runner` for tail-recursive zero-allocation stream/chunk workspace loops.
+  (defmacro def-zctx-wksp-runner (fn-name params arrow ret-ty effects wksp-vars range-exprs done-guard done-expr out-vars on-done-expr)
+    (let ((m (sym "zstd_wksp/def-zctx-wksp-runner")))
+      `(,m ,fn-name ,params ,arrow ,ret-ty ,effects ,wksp-vars ,range-exprs ,done-guard ,done-expr ,out-vars ,on-done-expr)))
+
+  ;; Allocates a reusable `ZCtx` decompression context sized for `cap-hint` bytes with in-place literal & trailer slack.
+  (def make-zctx ((cap-hint i64)) -> ZCtx (make-dctx cap-hint))
 
   ;; Returns decoded byte count `[0..67108864]` in `dst` after `decompress-*-into-u8!`, or `-1` on error.
   (def dctx-decoded-len ((dst &u8-vec)) -> i64
     (let ((u (u8-vec-len dst)))
       (if (or (fx< u 128) (not (fx= (u8-vec-u32-at dst (fx- u 8)) 0))) -1
         (u8-vec-u32-at dst (fx- u 12)))))
+
+  ;; Returns decoded byte count `[0..67108864]` in `zctx` after `decompress-*-into-zctx!`, or `-1` on error.
+  (def zctx-decoded-len ((zctx &u8-vec)) -> i64 (dctx-decoded-len zctx))
 
   ;; Returns `""` when `dst` succeeded, or the exact RFC 8878 diagnostic message on failure.
   (def dctx-err ((dst &u8-vec)) -> str
@@ -434,73 +678,24 @@
             ((37) "zstd: unexpected resource refusal")
             (else (seq/direct-u8-err-msg ec hmsg)))))))
 
-  ;; Tail-recursive multi-frame DCtx decoder writing every frame directly into `dst[o0..no)` with zero intermediate strings.
-  (def- dctx-frames-loop! ((dst !u8-vec) (o0 i64) (s str) (p0 i64) (send i64)
-                           (dict-id i64) (content str) (cstart i64) (content-u8 u8-vec) (entropy (? seq/Entropy))
-                           (cap-rem i64) (orig-cap i64) (cf i64) (win-cap i64)) -> !u8-vec
-    (cond
-      ((fx> (fx+ p0 4) send) (dctx-stamp dst 0 25 cf))
-      ((not (fx= (bytes-u32-at s p0) 4247762216)) (dctx-stamp dst 0 26 cf))
-      (t (let ((p (fx+ p0 4)))
-           (if (fx>= p send) (dctx-stamp dst 0 27 cf)
-             (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
-                    (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
-                    (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
-                    (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
-               (cond
-                 ((fx> (fxand flags 8) 0) (dctx-stamp dst 0 28 cf))
-                 ((fx> end send) (dctx-stamp dst 0 29 cf))
-                 (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
-                                    ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
-                           (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids))
-                           (st (validate-frame-params nil one n win cap-rem win-cap id dict-id)))
-                      (cond
-                        ((fx= st 2) (dctx-stamp dst 0 4 cf))
-                        ((fx= st 4) (dctx-stamp dst 0 30 cf))
-                        ((fx= st 5) (dctx-stamp dst 0 31 cf))
-                        (t (let* ((hcap (if (fx< n 0) cap-rem n))
-                                  (fcs-msg? (and (fx>= n 0) (fx< n cap-rem)))
-                                  (cf1 (if fcs-msg? 2 cf))
-                                  (hmsg (if fcs-msg? "zstd: content size mismatch" (b/limit-message orig-cap)))
-                                  (hint (if (fx< n 0) 32 (b/min-size n (b/min-size 16777216 (fxshl (fx- send end) 8)))))
-                                  ((o1 !u8-vec) (seq/expand-frame-into-u8-at! dst o0 s send content cstart content-u8
-                                                                              win (block-max-for-frame one win) hcap hmsg
-                                                                              end entropy hint 4194304))
-                                  (u (u8-vec-len o1))
-                                  (next (u8-vec-u56-at o1 (fx- u 20)))
-                                  (no (u8-vec-u32-at o1 (fx- u 12)))
-                                  (ec (u8-vec-u32-at o1 (fx- u 8))))
-                             (if (not (fx= ec 0))
-                               (dctx-stamp o1 0 ec cf1)
-                               (let ((chk? (fx> (fxand flags 4) 0))
-                                     (flen (fx- no o0)))
-                                 (cond
-                                   ((and (fx>= n 0) (not (fx= flen n))) (dctx-stamp o1 0 32 cf))
-                                   ((and chk? (fx> (fx+ next 4) send)) (dctx-stamp o1 0 33 cf))
-                                   ((and chk? (not (fx= (bytes-xxh64-low o1 o0 no 0) (bytes-u32-at s next))))
-                                    (dctx-stamp o1 0 34 cf))
-                                   (t (let ((after (skip-leading-skippables s (if chk? (fx+ next 4) next) send)))
-                                        (cond
-                                          ((fx< after 0) (dctx-stamp o1 0 24 cf))
-                                          ((fx= after send) (dctx-stamp o1 no 0 cf))
-                                          (t (dctx-frames-loop! o1 no s after send dict-id content cstart content-u8 entropy
-                                                                (fx- orig-cap no) orig-cap cf win-cap))))))))))))))))))))
+  ;; Returns `""` when `zctx` succeeded, or the exact RFC 8878 diagnostic message on failure.
+  (def zctx-err ((zctx &u8-vec)) -> str (dctx-err zctx))
 
-  ;; Zero-alloc reusable-buffer range decoder (`ZSTD_decompressDCtx` / `ZSTD_decompress_usingDDict` parity).
+  ;; Extracts an exact-length `u8-vec` snapshot `[0..zctx-decoded-len)` from `zctx` without consuming `zctx` ownership.
+  (def zctx-output ((zctx &u8-vec)) -> u8-vec
+    (let ((n (dctx-decoded-len zctx)))
+      (if (fx<= n 0)
+        (u8-vec-make 0 0)
+        (u8-vec-copy (u8-vec-make n 0) 0 zctx 0 n))))
+
+  ;; Reusable-output-buffer range decoder (reuses `dst !u8-vec`; use `zstd_wksp/def-zctx-wksp-runner` for 0 B/iter table reuse).
   (def- dctx-decode-in! ((dst !u8-vec) (s str) (start i64) (send i64)
-                         (dict-id i64) (content str) (cstart i64) (content-u8 u8-vec) (entropy (? seq/Entropy))
+                         (dict-id i64) (content str) (cstart i64) (content-u8 (? u8-vec)) (entropy (? seq/Entropy))
                          (output-limit i64) (window-limit i64)) -> !u8-vec
     (let* ((cap (b/clamp-output output-limit))
            (cf (if (fx= cap 67108864) 1 0))
            (win-cap (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
-      (cond
-        ((or (fx< start 0) (fx< send start) (fx> send (len s))) (dctx-stamp dst 0 22 cf))
-        ((fx= start send) (dctx-stamp dst 0 23 cf))
-        (t (let ((p0 (skip-leading-skippables s start send)))
-             (cond
-               ((fx< p0 0) (dctx-stamp dst 0 24 cf))
-               ((fx= p0 send) (dctx-stamp dst 0 0 cf))
-               (t (dctx-frames-loop! dst 0 s p0 send dict-id content cstart content-u8 entropy cap cap cf win-cap))))))))
+      (seq/decode-frames-into-u8! dst 0 s start send dict-id content cstart content-u8 entropy cap cf win-cap 4194304)))
 
   ;; Decompresses `s[start..end)` with a prepared `Dictionary` directly into reusable `dst !u8-vec` (`[0..dctx-decoded-len)`).
   (def decompress-prepared-range-into-u8! ((dst !u8-vec) (s str) (start i64) (end i64)
@@ -513,11 +708,25 @@
   ;; Decompresses `s[start..end)` without a dictionary directly into reusable `dst !u8-vec` (`[0..dctx-decoded-len)`).
   (def decompress-range-into-u8! ((dst !u8-vec) (s str) (start i64) (end i64)
                                   (output-limit i64) (window-limit i64)) -> !u8-vec
-    (dctx-decode-in! dst s start end 0 "" 0 (u8-vec-make 0 0) nil output-limit window-limit))
+    (dctx-decode-in! dst s start end 0 "" 0 nil nil output-limit window-limit))
 
   ;; Decompresses `s` directly into reusable `dst !u8-vec` under the default 64 MiB output / 8 MiB window caps.
   (def decompress-into-u8! ((dst !u8-vec) (s str)) -> !u8-vec
     (decompress-range-into-u8! dst s 0 (len s) 67108864 8388608))
+
+  ;; Decompresses `s[start..end)` with a prepared `Dictionary` into reusable output buffer `zctx` (pair with `zstd_wksp/def-zctx-wksp-runner` for `0.00 B/iter` zero-allocation steady-state execution).
+  (def decompress-prepared-range-into-zctx! ((zctx ZCtx) (s str) (start i64) (end i64)
+                                             (dict Dictionary) (output-limit i64) (window-limit i64)) -> ZCtx
+    (decompress-prepared-range-into-u8! zctx s start end dict output-limit window-limit))
+
+  ;; Decompresses `s[start..end)` without a dictionary into reusable `zctx` under custom output and window caps.
+  (def decompress-range-into-zctx! ((zctx ZCtx) (s str) (start i64) (end i64)
+                                    (output-limit i64) (window-limit i64)) -> ZCtx
+    (decompress-range-into-u8! zctx s start end output-limit window-limit))
+
+  ;; Decompresses `s` into reusable `zctx` under the default 64 MiB output / 8 MiB window caps.
+  (def decompress-into-zctx! ((zctx ZCtx) (s str)) -> ZCtx
+    (decompress-range-into-u8! zctx s 0 (len s) 67108864 8388608))
 
   ;; Decodes standard and skippable frames with one optional raw or formatted dictionary.
   (def decompress-dict ((s str) (dictionary str) (output-limit i64) (window-limit i64)) -> (res/Result str str)
