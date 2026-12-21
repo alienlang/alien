@@ -34,7 +34,10 @@
     "(def adl-u8 ((st i64) (v u8-vec) (off i64) (n i64)) -> i64 (adler32-update st v off n))\n"
     "(def adl-cmb ((a1 i64) (a2 i64) (n2 i64)) -> i64 (adler32-combine a1 a2 n2))\n"
     "(def u8-rd ((v u8-vec) (o i64)) -> i64 (+ (u8-vec-u16-at v o) (+ (u8-vec-u32-at v o) (u8-vec-u56-at v o))))\n"
-    "(def u8-wr ((v u8-vec)) -> u8-vec (u8-vec-fill (u8-vec-copy (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 v 0 -1) 2 305419896) 1 -1) 2 v 0 4) 6 2 -86))\n"))
+    "(def u8-wr ((v u8-vec)) -> u8-vec (u8-vec-fill (u8-vec-copy (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 v 0 -1) 2 305419896) 1 -1) 2 v 0 4) 6 2 -86))\n"
+    "(def bitops ((x int)) -> (list i64) (list (i64-popcnt x) (i64-ctz x) (i64-clz x)))\n"
+    "(def mk-vec ((n i64) (v i64)) -> (vec i64) (vec-make n v))\n"
+    "(def tvec-bytes (v s cnt) (bytes-from-tvec v s cnt))\n"))
 
 ;; Runtime word model of `rt_b_fxmulhi` and its proof of exact agreement with the prelude's `aFxMulHiInt`.
 (def- xal-st-bytes-fxmulhi-thms () -> str
@@ -160,13 +163,49 @@
     "    BytesTest.aU8VecFill (.u8vec [1, 2]) (.int 2) (.int 0) (.str \"x\") = .err \"not-num\" ∧\n"
     "    BytesTest.u8_rd (.u8vec [1, 0, 0, 0, 0, 0, 0]) (.int 0) = .int 3 ∧\n"
     "    BytesTest.u8_wr (.u8vec [10, 20, 30, 40, 50, 60, 70, 80]) = .u8vec [255, 255, 10, 20, 30, 40, 170, 170] := by\n"
-    "  model_decide\n"))
+    "  model_decide\n"
+    "theorem st_bitops_exact :\n"
+    "    BytesTest.bitops (.int 0) = BytesTest.aList [.int 0, .int 64, .int 64] ∧\n"
+    "    BytesTest.bitops (.int 1) = BytesTest.aList [.int 1, .int 0, .int 63] ∧\n"
+    "    BytesTest.bitops (.int (-1)) = BytesTest.aList [.int 64, .int 0, .int 0] ∧\n"
+    "    BytesTest.bitops (.int 40) = BytesTest.aList [.int 2, .int 3, .int 58] ∧\n"
+    "    BytesTest.bitops (.int (-9223372036854775808)) = BytesTest.aList [.int 1, .int 63, .int 0] ∧\n"
+    "    BytesTest.bitops (.int 18446744073709551615) = BytesTest.aList [.int 64, .int 0, .int 0] ∧\n"
+    "    BytesTest.aI64Popcnt (.int 18446744073709551616) = BytesTest.aUnmodelled \"i64-popcnt-range\" (.int 18446744073709551616) ∧\n"
+    "    BytesTest.aI64Ctz (.int (-9223372036854775809)) = BytesTest.aUnmodelled \"i64-ctz-range\" (.int (-9223372036854775809)) ∧\n"
+    "    BytesTest.aI64Clz (.str \"x\") = BytesTest.aUnmodelled \"i64-clz-type\" (.str \"x\") := by\n"
+    "  repeat (first | constructor | (simp [BytesTest.bitops, BytesTest.aList, BytesTest.aI64Popcnt, BytesTest.aI64Ctz, BytesTest.aI64Clz, BytesTest.aBitInRange, BytesTest.aPopcntLoop, BytesTest.aCtzLoop, BytesTest.aClzLoop, BytesTest.aU64OfInt]; rfl))\n"
+    "theorem st_vec_make_exact :\n"
+    "    BytesTest.mk_vec (.int 0) (.int 9) = .vec [] ∧\n"
+    "    BytesTest.mk_vec (.int 3) (.int 7) = .vec [.int 7, .int 7, .int 7] ∧\n"
+    "    BytesTest.aVecMake (.int (-1)) (.int 0) = BytesTest.aUnmodelled \"vec-make-range\" (.pair (.int (-1)) (.int 0)) ∧\n"
+    "    BytesTest.aVecMake (.int 33554433) (.int 0) = BytesTest.aUnmodelled \"vec-make-range\" (.pair (.int 33554433) (.int 0)) ∧\n"
+    "    BytesTest.aVecMake (.int 1152921504606846976) (.int 0) = BytesTest.aUnmodelled \"vec-make-type\" (.pair (.int 1152921504606846976) (.int 0)) ∧\n"
+    "    BytesTest.aVecMake (.str \"n\") (.int 0) = BytesTest.aUnmodelled \"vec-make-type\" (.pair (.str \"n\") (.int 0)) := by\n"
+    "  repeat (first | constructor | (simp [BytesTest.mk_vec, BytesTest.aVecMake, BytesTest.aIsFix, BytesTest.aFxHalf]; rfl))\n"
+    "theorem st_bytes_from_tvec_exact :\n"
+    "    BytesTest.tvec_bytes (.u8vec [65, 66, 67, 68]) (.int 1) (.int 2) = .str [66, 67] ∧\n"
+    "    BytesTest.tvec_bytes (.i32vec [305419896, -1]) (.int 0) (.int 2) = .str [120, 86, 52, 18, 255, 255, 255, 255] ∧\n"
+    "    BytesTest.tvec_bytes (.i64vec [578437695752307201]) (.int 0) (.int 1) = .str [1, 2, 3, 4, 5, 6, 7, 8] ∧\n"
+    "    BytesTest.tvec_bytes (.f32vec [1065353216]) (.int 0) (.int 1) = .str [0, 0, 128, 63] ∧\n"
+    "    BytesTest.tvec_bytes (.f64vec [4607182418800017408]) (.int 1) (.int 0) = .str [] ∧\n"
+    "    BytesTest.tvec_bytes (.u8vec [1, 2]) (.int 2) (.int 0) = .str [] ∧\n"
+    "    BytesTest.tvec_bytes (.u8vec [1, 2]) (.int 1) (.int 2) = BytesTest.aUnmodelled \"bytes-from-tvec-oob\" (.pair (.u8vec [1, 2]) (.pair (.int 1) (.int 2))) ∧\n"
+    "    BytesTest.tvec_bytes (.u8vec [1, 2]) (.int (-1)) (.int 1) = BytesTest.aUnmodelled \"bytes-from-tvec-oob\" (.pair (.u8vec [1, 2]) (.pair (.int (-1)) (.int 1))) ∧\n"
+    "    BytesTest.tvec_bytes (.u8vec [1, 2]) (.str [120]) (.int 0) = BytesTest.aUnmodelled \"bytes-from-tvec-oob\" (.pair (.u8vec [1, 2]) (.pair (.str [120]) (.int 0))) ∧\n"
+    "    BytesTest.tvec_bytes (.str [97, 98]) (.int 0) (.int 1) = BytesTest.aUnmodelled \"bytes-from-tvec-type\" (.pair (.str [97, 98]) (.pair (.int 0) (.int 1))) := by\n"
+    "  repeat (first | constructor | rfl | model_decide)\n"
+    "#guard (letI : BytesTest.AValModel := ⟨fun _ _ => .nil, fun _ => false, fun _ _ => false⟩\n"
+    "  match BytesTest.aBytesFromTvec (.u8vec (List.replicate 2000000 65)) (.int 0) (.int 2000000) with\n"
+    "  | .str bs => bs.length == 2000000\n"
+    "  | _ => false)\n"))
 
 ;; Theorem names of the suite, each followed by a `#print axioms` audit line.
 (def- xal-st-bytes-thm-names () -> (list str)
   (list "st_fxmulhi_runtime_word" "st_fxmulhi_typed" "st_fxmulhi_values" "st_bytes_loads" "st_bytes_load_reject"
         "st_byte_index" "st_sub_bytes" "st_nonutf8_text" "st_nonutf8_sym" "st_strbuf_pack" "st_strbuf_words"
-        "st_strbuf_caps" "st_bytes_ctors" "st_checksums_exact" "st_u8_vec_r1_exact"))
+        "st_strbuf_caps" "st_bytes_ctors" "st_checksums_exact" "st_u8_vec_r1_exact"
+        "st_bitops_exact" "st_vec_make_exact" "st_bytes_from_tvec_exact"))
 
 ;; Renders the `#print axioms` audit block for the suite's theorems.
 (def- xal-st-bytes-axiom-lines ((names (list str)) (acc (list str))) -> str
@@ -181,20 +220,35 @@
     (let ((pres (xal-parse-lisp (xal-st-bytes-src))))
       (if (null (car pres))
         (vec 'done nil (cdr pres))
-        (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "BytesTest" use-pre)
-          (if (null ok)
-            (vec 'done nil lean-code)
-            (let* ((lpath (cat tmp-dir "/bytes.lean"))
-                   (has-typed (xal-str-contains-p lean-code "(aFxMulHiInt __xal_var_a __xal_var_b)"))
-                   (has-bytes (xal-str-contains-p lean-code "(AVal.str ([97] : List UInt8))"))
-                   (extra (cat "\n-- Exact fxmulhi and byte-string model kernel checks\n"
-                               (xal-st-bytes-fxmulhi-thms) (xal-st-bytes-load-thms) (xal-st-bytes-builder-thms)
-                               (xal-st-bytes-axiom-lines (xal-st-bytes-thm-names) nil)))
-                   (full-lean (cat lean-code (xal-st-lean-model-scope "BytesTest") extra))
-                   (no-sorry-src (not (xal-str-contains-p full-lean "sorry"))))
-              (progn
-                (write-file lpath full-lean)
-                (vec 'run (list (list "bytes" lpath)) (vec lpath dcnt lcnt has-typed has-bytes no-sorry-src))))))))))
+        (let* ((pv-src "(def unguarded ((v i64-vec) (i i64)) -> i64 (i64-vec-ref v i))\n")
+               (pv-law-src (cat pv-src "(law ok-law (x) (+ x 0) x)\n"))
+               (pv-bad-op-src "(def bad-find ((v u8-vec) (ch i64)) -> i64 (u8-vec-find v ch 0))\n")
+               (pv-p1 (xal-parse-lisp pv-src))
+               (pv-p2 (xal-parse-lisp pv-law-src))
+               (pv-p3 (xal-parse-lisp pv-bad-op-src))
+               (pv-rej-default (bind (ok r1 d1 l1) (xal-translate-program-roots-opts (cdr pv-p1) "PvTest" use-pre nil nil)
+                                 (and (null ok) (xal-str-contains-p r1 "unsafe i64-vec-ref"))))
+               (pv-acc-opt (bind (ok r2 d2 l2) (xal-translate-program-roots-opts (cdr pv-p1) "PvTest" use-pre nil t)
+                             (not (null ok))))
+               (pv-rej-laws (bind (ok r3 d3 l3) (xal-translate-program-roots-opts (cdr pv-p2) "PvTest" use-pre nil t)
+                              (and (null ok) (xal-str-contains-p r3 "unsafe i64-vec-ref"))))
+               (pv-rej-nonpartial (bind (ok r4 d4 l4) (xal-translate-program-roots-opts (cdr pv-p3) "PvTest" use-pre nil t)
+                                    (and (null ok) (xal-str-contains-p r4 "unsafe u8-vec-find"))))
+               (pv-ok (and pv-rej-default pv-acc-opt pv-rej-laws pv-rej-nonpartial)))
+          (bind (ok lean-code dcnt lcnt) (xal-translate-program-opts (cdr pres) "BytesTest" use-pre)
+            (if (null ok)
+              (vec 'done nil lean-code)
+              (let* ((lpath (cat tmp-dir "/bytes.lean"))
+                     (has-typed (xal-str-contains-p lean-code "(aFxMulHiInt __xal_var_a __xal_var_b)"))
+                     (has-bytes (xal-str-contains-p lean-code "(AVal.str ([97] : List UInt8))"))
+                     (extra (cat "\n-- Exact fxmulhi and byte-string model kernel checks\n"
+                                 (xal-st-bytes-fxmulhi-thms) (xal-st-bytes-load-thms) (xal-st-bytes-builder-thms)
+                                 (xal-st-bytes-axiom-lines (xal-st-bytes-thm-names) nil)))
+                     (full-lean (cat lean-code (xal-st-lean-model-scope "BytesTest") extra))
+                     (no-sorry-src (not (xal-str-contains-p full-lean "sorry"))))
+                (progn
+                  (write-file lpath full-lean)
+                  (vec 'run (list (list "bytes" lpath)) (vec lpath dcnt lcnt has-typed has-bytes no-sorry-src pv-ok)))))))))))
 
 ;; Reports the bytes suite: Lean exit 0, no sorry or warnings, the typed fxmulhi lowering and byte-list literals.
 (def xal-st-finish-bytes (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
@@ -210,10 +264,11 @@
               (err (nth 2 ex))
               (no-sorry-ax (xal-st-no-sorry-ax-p out err))
               (no-warn (xal-st-no-warn-p out err))
-              (pass (and (fx= rc 0) (at st 3) (at st 4) (at st 5) no-sorry-ax no-warn)))
+              (pass (and (fx= rc 0) (at st 3) (at st 4) (at st 5) (at st 6) no-sorry-ax no-warn)))
          (xal-st-report "bytes-fxmulhi-exact-lean4" pass
            (if pass
              (cat "exit=0 sorry=0 warnings=0 theorems=" (str (xal-proper-list-len (xal-st-bytes-thm-names)))
                   " defuns=" (str (at st 1)) " lean_lines=" (str (at st 2)))
              (cat "rc=" (str rc) " typed=" (if (at st 3) "t" "nil") " bytes=" (if (at st 4) "t" "nil")
+                  " partial_vecs=" (if (at st 6) "t" "nil")
                   " warn_ok=" (if no-warn "t" "nil") " err=" err " out=" out))))))))

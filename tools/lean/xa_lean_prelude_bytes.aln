@@ -31,6 +31,7 @@
     (strbuf-new "aStrbufNew") (strbuf-len "aStrbufLen") (strbuf-to-str "aStrbufToStr")
     (bytes-byte "aBytesByte") (bytes-u32 "aBytesU32") (bytes-u64 "aBytesU64")
     (u64 "aU64") (u64->i64 "aU64ToI64") (u64-not "aU64Not") (u64-bswap "aU64Bswap")
+    (i64-popcnt "aI64Popcnt") (i64-ctz "aI64Ctz") (i64-clz "aI64Clz")
     (else nil)))
 
 ;; Two-argument word loads and builder appends whose AVal model lives in the bytes prelude chunk.
@@ -48,12 +49,14 @@
     (u64-shl "aU64Shl") (u64-shr "aU64Shr") (u64-sar "aU64Sar")
     (u64-rotl "aU64Rotl") (u64-rotr "aU64Rotr")
     (u64= "aU64Eq") (u64< "aU64Lt") (u64<= "aU64Le") (u64> "aU64Gt") (u64>= "aU64Ge")
+    (vec-make "aVecMake")
     (else nil)))
 
 ;; Three-argument byte/checksum/u8-vec builtins whose AVal model lives in the bytes prelude chunk.
 (def xal-bytes-builtin-ternary (op)
   (case op
     (adler32-combine "aAdler32Combine")
+    (bytes-from-tvec "aBytesFromTvec")
     (u8-vec-set-u16 "aU8VecSetU16")
     (u8-vec-set-u32 "aU8VecSetU32")
     (u8-vec-set-u56 "aU8VecSetU56")
@@ -374,7 +377,64 @@
     "@[simp] def aU64Lt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat < (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
     "@[simp] def aU64Le : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat <= (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
     "@[simp] def aU64Gt : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat > (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
-    "@[simp] def aU64Ge : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat >= (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n")))
+    "@[simp] def aU64Ge : AVal -> AVal -> AVal | AVal.int a, AVal.int b => aBool (decide ((aU64OfInt a).toNat >= (aU64OfInt b).toNat)) | _, _ => AVal.err \"not-num\"\n"
+    "-- 64-bit bitops matching rt_b_i64_bit_raw / rt_b_i64_{popcnt,ctz,clz}: accept [-2^63, 2^64 - 1], ctz/clz 0 = 64.\n"
+    "def aBitInRange (x : Int) : Bool := decide (-9223372036854775808 <= x && x <= 18446744073709551615)\n"
+    "def aPopcntLoop (u : UInt64) : Nat -> Nat -> Nat\n"
+    "  | 0, acc => acc\n"
+    "  | k + 1, acc => aPopcntLoop (u >>> 1) k (acc + (u &&& 1).toNat)\n"
+    "def aCtzLoop (u : UInt64) : Nat -> Nat -> Nat\n"
+    "  | 0, acc => acc\n"
+    "  | k + 1, acc => if (u &&& 1) == 1 then acc else aCtzLoop (u >>> 1) k (acc + 1)\n"
+    "def aClzLoop (u : UInt64) : Nat -> Nat -> Nat\n"
+    "  | 0, acc => acc\n"
+    "  | k + 1, acc => if ((u >>> 63) &&& 1) == 1 then acc else aClzLoop (u <<< 1) k (acc + 1)\n"
+    "@[simp] def aI64Popcnt : AVal -> AVal\n"
+    "  | AVal.int x => if aBitInRange x then AVal.int (Int.ofNat (aPopcntLoop (aU64OfInt x) 64 0)) else aUnmodelled \"i64-popcnt-range\" (AVal.int x)\n"
+    "  | v => aUnmodelled \"i64-popcnt-type\" v\n"
+    "@[simp] def aI64Ctz : AVal -> AVal\n"
+    "  | AVal.int x => if aBitInRange x then AVal.int (Int.ofNat (aCtzLoop (aU64OfInt x) 64 0)) else aUnmodelled \"i64-ctz-range\" (AVal.int x)\n"
+    "  | v => aUnmodelled \"i64-ctz-type\" v\n"
+    "@[simp] def aI64Clz : AVal -> AVal\n"
+    "  | AVal.int x => if aBitInRange x then AVal.int (Int.ofNat (aClzLoop (aU64OfInt x) 64 0)) else aUnmodelled \"i64-clz-range\" (AVal.int x)\n"
+    "  | v => aUnmodelled \"i64-clz-type\" v\n"
+    "-- Generic vector fill matching rt_b_vec_make: requires fixnum length in [0, 33554432].\n"
+    "@[simp] def aVecMake : AVal -> AVal -> AVal\n"
+    "  | AVal.int n, fill =>\n"
+    "    if !(aIsFix n) then aUnmodelled \"vec-make-type\" (AVal.pair (AVal.int n) fill)\n"
+    "    else if n < 0 || n > 33554432 then aUnmodelled \"vec-make-range\" (AVal.pair (AVal.int n) fill)\n"
+    "    else AVal.vec (List.replicate n.toNat fill)\n"
+    "  | n, fill => aUnmodelled \"vec-make-type\" (AVal.pair n fill)\n"
+    "-- Raw little-endian byte extraction from typed vectors matching rt_b_bytes_from_tvec (max 64 MiB).\n"
+    "def aDropExact {α : Type} : Nat -> List α -> Option (List α)\n"
+    "  | 0, xs => some xs\n"
+    "  | _ + 1, [] => none\n"
+    "  | k + 1, _ :: xs => aDropExact k xs\n"
+    "def aTakeExactBytesAcc {α : Type} (enc : α -> List UInt8) : Nat -> List α -> List UInt8 -> Option (List UInt8)\n"
+    "  | 0, _, acc => some acc.reverse\n"
+    "  | _ + 1, [], _ => none\n"
+    "  | k + 1, x :: xs, acc => aTakeExactBytesAcc enc k xs (List.reverseAux (enc x) acc)\n"
+    "def aTakeExactBytes {α : Type} (enc : α -> List UInt8) (k : Nat) (xs : List α) : Option (List UInt8) :=\n"
+    "  aTakeExactBytesAcc enc k xs []\n"
+    "def aTvecSliceBytes {α : Type} (elemBytes : Nat) (xs : List α) (s cnt : Int) (enc : α -> List UInt8) (raw : AVal) : AVal :=\n"
+    "  if !(aIsFix s && aIsFix cnt) || s < 0 || cnt < 0 || cnt.toNat * elemBytes > 67108864 then aUnmodelled \"bytes-from-tvec-oob\" raw\n"
+    "  else match aDropExact s.toNat xs with\n"
+    "    | none => aUnmodelled \"bytes-from-tvec-oob\" raw\n"
+    "    | some tail => match aTakeExactBytes enc cnt.toNat tail with\n"
+    "      | none => aUnmodelled \"bytes-from-tvec-oob\" raw\n"
+    "      | some out => AVal.str out\n"
+    "@[simp] def aBytesFromTvec : AVal -> AVal -> AVal -> AVal\n"
+    "  | AVal.u8vec bs, AVal.int s, AVal.int cnt => aTvecSliceBytes 1 bs s cnt (fun x => aLowBytes 1 x) (AVal.pair (AVal.u8vec bs) (AVal.pair (AVal.int s) (AVal.int cnt)))\n"
+    "  | AVal.i32vec xs, AVal.int s, AVal.int cnt => aTvecSliceBytes 4 xs s cnt (fun x => aLowBytes 4 x) (AVal.pair (AVal.i32vec xs) (AVal.pair (AVal.int s) (AVal.int cnt)))\n"
+    "  | AVal.i64vec xs, AVal.int s, AVal.int cnt => aTvecSliceBytes 8 xs s cnt (fun x => aLowBytes 8 x) (AVal.pair (AVal.i64vec xs) (AVal.pair (AVal.int s) (AVal.int cnt)))\n"
+    "  | AVal.f32vec xs, AVal.int s, AVal.int cnt => aTvecSliceBytes 4 xs s cnt (fun x => aLeBytes 4 x.toNat) (AVal.pair (AVal.f32vec xs) (AVal.pair (AVal.int s) (AVal.int cnt)))\n"
+    "  | AVal.f64vec xs, AVal.int s, AVal.int cnt => aTvecSliceBytes 8 xs s cnt (fun x => aLeBytes 8 x.toNat) (AVal.pair (AVal.f64vec xs) (AVal.pair (AVal.int s) (AVal.int cnt)))\n"
+    "  | AVal.u8vec bs, s, cnt => aUnmodelled \"bytes-from-tvec-oob\" (AVal.pair (AVal.u8vec bs) (AVal.pair s cnt))\n"
+    "  | AVal.i32vec xs, s, cnt => aUnmodelled \"bytes-from-tvec-oob\" (AVal.pair (AVal.i32vec xs) (AVal.pair s cnt))\n"
+    "  | AVal.i64vec xs, s, cnt => aUnmodelled \"bytes-from-tvec-oob\" (AVal.pair (AVal.i64vec xs) (AVal.pair s cnt))\n"
+    "  | AVal.f32vec xs, s, cnt => aUnmodelled \"bytes-from-tvec-oob\" (AVal.pair (AVal.f32vec xs) (AVal.pair s cnt))\n"
+    "  | AVal.f64vec xs, s, cnt => aUnmodelled \"bytes-from-tvec-oob\" (AVal.pair (AVal.f64vec xs) (AVal.pair s cnt))\n"
+    "  | v, s, cnt => aUnmodelled \"bytes-from-tvec-type\" (AVal.pair v (AVal.pair s cnt))\n")))
 
 ;; Bytes prelude chunk emitted after the text chunk: word loads, constructors, builders, checksums, u8-vec, and u64 ops.
 (def xal-emit-prelude-bytes () -> str
@@ -393,5 +453,5 @@
        "aU8VecLoad aU8VecU16At aU8VecU32At aU8VecU56At aU8VecSetWord aU8VecSetU16 aU8VecSetU32 aU8VecSetU56 "
        "aU64Mod aU64OfInt aU64Val aU64 aU64ToI64 aU64Not aU64BswapU aU64Bswap aU64Add aU64Sub aU64Mul aU64MulHi "
        "aU64Div aU64Rem aU64AddCarry aU64SubBorrow aU64And aU64Or aU64Xor aU64Shl aU64Shr aU64Sar aU64Rotl aU64Rotr "
-       "aU64Eq aU64Lt aU64Le aU64Gt aU64Ge "
+       "aU64Eq aU64Lt aU64Le aU64Gt aU64Ge aBitInRange aPopcntLoop aCtzLoop aClzLoop aI64Popcnt aI64Ctz aI64Clz aVecMake aDropExact aTakeExactBytesAcc aTakeExactBytes aTvecSliceBytes aBytesFromTvec "
        "aU8VecCopy aU8VecFill"))

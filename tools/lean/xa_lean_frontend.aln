@@ -30,8 +30,12 @@
 ;;;      The extracted proofs must hold for every interpretation, so they cannot choose a convenient default.
 ;;;      The typed model's `aUtdInt op a b` (arithmetic on two unvalidated ints) uses the same interpretation.
 ;;;   4. Fail closed.  Forms with no faithful pure model are rejected at extraction (multiple `values`
-;;;      outside a direct bind/mv-let producer, unprovable vector bounds, contracts over string/symbol ops, and any
-;;;      string literal or symbol name that is not valid UTF-8: Lean decodes each invalid sequence as U+FFFD).
+;;;      outside a direct bind/mv-let producer, unprovable vector bounds unless `--aval-partial-vecs` is passed
+;;;      for law-free AVal extraction of the 9 `i64`/`i32`/`u8` make/ref/set ops whose AVal models agree with
+;;;      native on every non-trapping input under partial correctness (policy 1) while typed/contract emitters,
+;;;      `requires`/`ensures`/`decreases`, `vecx`, and all other typed-vector ops remain strictly audited,
+;;;      contracts over string/symbol ops, and any string literal or symbol name that is not valid UTF-8:
+;;;      Lean decodes each invalid sequence as U+FFFD).
 ;;;   5. Data-constructor values.  The runtime tag of a `data` variant is a compilation-dependent NUMERIC id (a
 ;;;      value prints as #(1203944 5)), so it is not a symbol and not predictable.  The model carries the tag as the
 ;;;      marker `AVal.err "__data_<len(type)>:<type>:<variant>"` (length-prefixed, hence injective: constructors, `match` and `equal` use it (same constructor <=>
@@ -635,17 +639,16 @@
           (xal-arity-error-text (str hd) rng n))))))
 
 ;; Reserve native byte and word primitives without admitting them to the Lean model: the float loads and appends,
-;; ASCII case maps, range hashes, back-references, the boxed vec-make fill and the IEEE-754 bit casts have no AVal
-;; definition yet (the integer word loads and appends are modelled byte-exactly in xa_lean_prelude_bytes.aln).
+;; ASCII case maps, range hashes, back-references and the IEEE-754 bit casts have no AVal definition yet
+;; (the integer word loads, appends, boxed vec-make fill and bytes-from-tvec are modelled byte-exactly in xa_lean_prelude_bytes.aln).
 (def- xal-unmodeled-bytes-p ((op sym)) -> bool
   (or (eq op 'bytes-find-non-ascii) (eq op 'u8-vec-copy-str) (eq op 'strbuf-push-backref!)
       (case op
         ((u8-vec-copy-str-2d u8-vec-blit-2d bytes-find-html-special
           bytes-f64-at bytes-f32-at bytes-f64be-at bytes-ascii-upcase bytes-ascii-downcase
-          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! vec-make f64->bits bits->f64 f64->f32-bits f32-bits->f64
+          bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64 f64->f32-bits f32-bits->f64
           f64-fma f32-fma f64-floor f64-ceil f64-trunc f32-round f16-bits->f32 f32->f16-bits
-          u8-vec-msb16-mask u8-vec-eq16-mask
-          i64-popcnt i64-ctz i64-clz) t)
+          u8-vec-msb16-mask u8-vec-eq16-mask) t)
         (else nil))))
 
 ;; Whitelists every pure Alien builtin that has a faithful definition in the Lean AVal prelude.
