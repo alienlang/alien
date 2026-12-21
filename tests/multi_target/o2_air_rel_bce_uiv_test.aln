@@ -1118,6 +1118,138 @@
                  0))))
     (fx+ fx0 (fx+ fa fw))))
 
+;; Regression covering H-N1 uiv2 wraparound, H-N2 and-zext prefix + sdiv trap, CRITICAL-1 `|\|g0\|n|` collision,
+;; CRITICAL-2 `x>0` collision, bit-packed low-field ipa-ub (`sh=100+M`) + dom-span-bce across x64/AArch64.
+(def- swing404-regress-src () -> str
+  (cat "(def- lp-wrap ((i i64) (cnt i64) (acc i64) (k i64) (bnd i64) (lim i64)) -> i64\n"
+    "  (let ((acc1 (fx+ acc (fx+ (fx/ (fx- i 1) 3) (fx+ (fx/ (fx- i 2) 5) (fx/ (fx- i 3) 7))))))\n"
+    "    (if (fx< cnt lim)\n"
+    "      (let ((raw (fx+ k cnt)))\n"
+    "        (if (fx>= (fx- raw 1) 0)\n"
+    "          (if (fx<= raw (fxand bnd 144115188075855871))\n"
+    "            (lp-wrap raw (fx+ cnt 1) acc1 k bnd lim)\n"
+    "            (if (fx= acc1 12345) i acc1))\n"
+    "          (if (fx= acc1 12345) i acc1)))\n"
+    "      (if (fx= acc1 12345) i acc1))))\n"
+    "(def- andz-sdiv-loop ((v u8-vec) (i i64) (n i64) (d i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((b (u8-vec-ref v i))\n"
+    "           (m (fxand (fxshr b 6) 3))\n"
+    "           (q (fx/ (fx+ b 1) d))\n"
+    "           (mask (if (fx<= m 3) (fxand (fx+ b 17) (fx- (fxshl 1 m) 1)) 0)))\n"
+    "      (andz-sdiv-loop v (fx+ i 1) n d (fx+ acc (fx+ (fx+ m mask) q))))))\n"
+    "(def- packed-ub-loop ((s u8-vec) (pk i64) (i i64) (acc i64)) -> i64\n"
+    "  (let ((lim (fxand pk 268435455)) (hi (fxshr pk 28)))\n"
+    "    (if (fx>= i lim) (fx+ acc hi)\n"
+    "      (packed-ub-loop s pk (fx+ i 1) (fx+ acc (u8-vec-ref s i))))))\n"
+    "(def- packed-ub-call ((s u8-vec) (n i64) (tag i64)) -> i64\n"
+    "  (if (or (fx< n 0) (fx> n (len s)) (fx>= n 268435456) (fx< tag 0)) -1\n"
+    "    (packed-ub-loop s (fxor n (fxshl (fxand tag 63) 28)) 0 0)))\n"
+    "(def- g0-collide-callee ((s u8-vec) (pk i64)) -> i64\n"
+    "  (let ((ix (fxand pk 268435455)))\n"
+    "    (if (fx< ix 0) -1 (u8-vec-ref s ix))))\n"
+    "(def- g0-collide-caller ((s u8-vec) (|\\|g0\\|n| i64) (n i64) (hi i64)) -> i64\n"
+    "  (if (and (fx>= |\\|g0\\|n| 0) (fx<= n (len s)) (fx< n 268435456))\n"
+    "    (g0-collide-callee s (fxor n (fxshl hi 28)))\n"
+    "    -2))\n"
+    "(def- gt0-collide-fn ((x>0 i64) (x i64) (am i64)) -> i64\n"
+    "  (if (fx> x>0 0)\n"
+    "    (let ((bv (fx- x 1)))\n"
+    "      (if (fx>= bv -10)\n"
+    "        (fx+ bv am)\n"
+    "        0))\n"
+    "    -1))\n"
+    "(def- fill-u8 ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx* (fx+ i 1) 73) 255)) (fx+ i 1) n)))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((n (if (fx> (len (sys-argv)) 100) 2 1))\n"
+    "         (k (if (fx> n 100) 5 -1152921504606846976))\n"
+    "         (bnd (if (fx> n 100) 7 100))\n"
+    "         (r1 (lp-wrap 0 0 0 k bnd n))\n"
+    "         (v (fill-u8 (u8-vec-make 32 0) 0 32))\n"
+    "         (r2 (andz-sdiv-loop v 0 32 3 0))\n"
+    "         (t3 (xa-try (lambda () (andz-sdiv-loop v 0 32 0 0))))\n"
+    "         (r3 (if (equal (at t3 0) 'ok) (at t3 1) -99))\n"
+    "         (r4 (packed-ub-call v 32 19))\n"
+    "         (t5 (xa-try (lambda () (g0-collide-caller v 1 -1 1))))\n"
+    "         (r5 (if (equal (at t5 0) 'ok) (at t5 1) -88))\n"
+    "         (r6 (gt0-collide-fn (fx+ n 1) (fx- n 1) -1152921504606846975)))\n"
+    "    (print (cat (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4) \":\" (str r5) \":\" (str r6))) 0))\n"))
+
+;; Direct AIR-L pins for H-N2 (`hn2a`/`hn2b`), CRITICAL-3 (`|x\|y|` vs `|y\|z|` `dom-span-bce`), and HIGH-1 O(B) `uiv2`.
+(def- check-swing404-air-pins () -> i64 (!io !fs-ro !exec)
+  (let ((st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")))
+    (if (not (sh/exec-p st))
+      (progn (print (cat "[SKIP] AIR-L swing404 pins: " (cat st " not found"))) 0)
+      (let* ((hn2a (cat "(air-module hn2a (func f ((a i64) (b i64) (c i8)) -> (i64) "
+                        "(attrs loop-opt (effects trap div)) "
+                        "(block entry ((a i64) (b i64) (c i8)) (= (z i64) (l.zext c)) (= (m i64) (l.and z (i 255))) (jump b1)) "
+                        "(block b1 () (= (q i64) (l.sdiv a b)) (= (r i64) (l.add m (i 1))) (ret r))))"))
+             (hn2b (cat "(air-module hn2b (func f ((a i64) (b i64) (c i8)) -> (i64) "
+                        "(attrs loop-opt (effects trap div)) "
+                        "(block entry ((a i64) (b i64) (c i8)) (= (z i64) (l.zext c)) (= (m i64) (l.and z (i 255))) (jump b1)) "
+                        "(block b1 () (= (q i64) (l.sdiv a b)) (= (m2 i64) (l.and m (i 511))) (= (r i64) (l.add m2 (i 1))) (ret r))))"))
+             (c3-ir (cat "(air-module dsb_c3 (func f ((v val ((kind u8-vec))) (|x\\\\|y| i64) (z i64) (x i64) (|y\\\\|z| i64)) -> (i64) "
+                         "(attrs loop-opt (effects read trap)) "
+                         "(block entry ((v val ((kind u8-vec))) (|x\\\\|y| i64) (z i64) (x i64) (|y\\\\|z| i64)) "
+                         "(= (ln i64) (l.vec.len v)) (= (cg b1) (l.gt z (i 0))) (br cg b1 ex)) "
+                         "(block b1 () (= (cl b1) (l.le z |x\\\\|y|)) (br cl b2 ex)) "
+                         "(block b2 () (= (cx b1) (l.lt x ln)) (br cx b3 ex)) "
+                         "(block b3 () (= (d i64) (l.sub x |y\\\\|z|)) (= (cu b1) (l.ult d ln)) (br cu ok ex)) "
+                         "(block ok () (ret d)) (block ex () (ret (i -1)))))"))
+             (m1-ir (cat "(air-module sched_m1 (func f ((x i64) (y i64) (z i64) (p i64) (den i64)) -> (i64) "
+                         "(attrs loop-opt (effects trap div)) "
+                         "(block entry ((x i64) (y i64) (z i64) (p i64) (den i64)) "
+                         "(= (a i64) (l.add x z)) (= (b i64) (l.add y z)) (= (tv i64) (l.sdiv p den)) "
+                         "(= (d i64) (l.shl x y)) (= (s i64) (l.add a b)) (= (u i64) (l.add d tv)) (= (r i64) (l.add s u)) (ret r))))"))
+             (ra (sh/exec-cmd (list st "--call" "xa-air-opt-r2-and-zext-text" "--args" (cat "(\"" (cat hn2a "\")"))) ""))
+             (rb (sh/exec-cmd (list st "--call" "xa-air-opt-r2-and-zext-text" "--args" (cat "(\"" (cat hn2b "\")"))) ""))
+             (rc3 (sh/exec-cmd (list st "--call" "xa-air-dom-span-bce-text" "--args" (cat "(\"" (cat c3-ir "\")"))) ""))
+             (rm1 (sh/exec-cmd (list st "--call" "xa-air-opt-r2-sched-lu-text" "--args" (cat "(\"" (cat m1-ir "\")"))) ""))
+             (rsc (sh/exec-cmd (list st "--call" "xa-air-uiv2-scale-ms" "--args" "(400)") ""))
+             (oa (at ra 1)) (ob (at rb 1)) (oc3 (at rc3 1)) (om1 (at rm1 1)) (sc-ms (int (at rsc 1)))
+             (p-div (string-find om1 "(l.sdiv p den)" 0))
+             (p-shl (string-find om1 "(l.shl x y)" 0)))
+        (fx+ (fx+ (ck (and (fx= (at ra 0) 0) (s/contains oa "(l.sdiv a b)") (s/contains oa "(l.add z (i 1))")
+                           (not (s/contains oa "(l.and ")))
+                      "AIR-L: r2-and-zext preserves block prefix (l.sdiv) on first-change subst (hn2a)" (cat oa (at ra 2)))
+                  (ck (and (fx= (at rb 0) 0) (s/contains ob "(l.sdiv a b)") (s/contains ob "(l.add z (i 1))")
+                           (not (s/contains ob "(l.and ")))
+                      "AIR-L: r2-and-zext preserves block prefix (l.sdiv) on first-change removal (hn2b)" (cat ob (at rb 2))))
+             (fx+ (fx+ (ck (and (fx= (at rc3 0) 0) (s/contains oc3 "(l.ult d ln)"))
+                           "AIR-L: dom-span-bce structured sub-m keys prevent |x|y|+z vs x+|y|z| BCE collision" (cat oc3 (at rc3 2)))
+                       (ck (and (fx= (at rm1 0) 0) (fx>= p-div 0) (fx> p-shl p-div))
+                           "AIR-L: r2-sched-lu never hoists ALU op across trapping l.sdiv barrier (M1)" (cat om1 (at rm1 2))))
+                  (ck (and (fx= (at rsc 0) 0) (fx< sc-ms 500))
+                      (cat "AIR-L: uiv2-pick-join O(B) scaling on 400 joins (" (cat (str sc-ms) " ms < 500 ms)"))
+                      (cat (at rsc 1) (at rsc 2)))))))))
+
+(def- check-swing404-regress ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (join-path dir "swing404_reg.aln"))
+         (b1 (join-path dir "s404_o1")) (b2 (join-path dir "s404_o2")) (ba (join-path dir "s404_a64"))
+         (c0 (progn (write-file src-p (swing404-regress-src))
+                    (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src-p "--out-elf" b1) "")))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--out-elf" b2) ""))
+         (r1 (if (fx= (at c0 0) 0) (run-bin (list b1 "--call" "main")) (cons nil (cat (at c0 1) (at c0 2)))))
+         (r2 (if (fx= (at c2 0) 0) (run-bin (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
+         (rgc (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536" "--call" "main")) r2))
+         (exp (cdr r1))
+         (f-x64 (fx+ (fx+ (ck (and (car r1) (string-eq-at exp 0 "779594541210344140:") (fx>= (string-find exp ":-99:" 0) 0)
+                                   (fx>= (string-find exp ":-88:" 0) 0))
+                              "swing404 H-N1/H-N2/C1/C2/packed-ub x86-64 -O1 baseline" exp)
+                          (ck (and (car r2) (equal (cdr r2) exp))
+                              "swing404 H-N1/H-N2/C1/C2/packed-ub x86-64 -O2 --verify-ir parity" (cdr r2)))
+                     (ck (and (car rgc) (equal (cdr rgc) exp))
+                         "swing404 H-N1/H-N2/C1/C2/packed-ub x86-64 -O2 GC64K parity" (cdr rgc))))
+         (qemu (sh/which "qemu-aarch64"))
+         (f-a64 (if (null qemu)
+                  (progn (print "[SKIP] swing404 H-N1/H-N2/C1/C2/packed-ub AArch64: qemu-aarch64 not found") 0)
+                  (let* ((ca (sh/exec-cmd (list alien "--compiler" comp "-O2" "--target" "aarch64" "--file" src-p "--out-elf" ba) ""))
+                         (ra (if (fx= (at ca 0) 0) (run-bin (list qemu ba "--call" "main")) (cons nil (cat (at ca 1) (at ca 2))))))
+                    (ck (and (car ra) (equal (cdr ra) exp))
+                        "swing404 H-N1/H-N2/C1/C2/packed-ub AArch64 -O2 parity" (cdr ra))))))
+    (fx+ (fx+ f-x64 f-a64) (check-swing404-air-pins))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -1138,7 +1270,8 @@
            (f5 (check-desc-bce-and-wasi alien comp dir))
            (f6 (check-r3-dom-arena-and-lut alien comp dir))
            (f7 (check-r3mb-multipred-oob alien comp dir))
-           (fails (fx+ (fx+ (fx+ (car r1) f2) (fx+ f3 f4)) (fx+ f5 (fx+ f6 f7)))))
+           (f8 (check-swing404-regress alien comp dir))
+           (fails (fx+ (fx+ (fx+ (car r1) f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_rel_bce_uiv_test: ALL PASSED") 0)

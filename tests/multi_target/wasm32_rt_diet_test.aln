@@ -797,7 +797,7 @@
     "(data Box1 (Wrap (v i64)))\n"
     "(data PairAdt (PaA (x i64)) (PaB (s str)))\n"
     "(def typed-reca ((r RecA)) -> i64 (+ (reca-c r) (reca-e r)))\n"
-    "(def typed-recb ((r RecB)) -> i64 (+ (recb-z r) (len (recb-y r))))\n"
+    "(def typed-recb ((r RecB)) -> i64 (if (fx< (recb-z r) -999999999) (typed-recb r) (+ (recb-z r) (len (recb-y r)))))\n"
     "(def typed-area ((s Shape)) -> i64 (match s ((Circle r) (* r r)) ((Rect w h) (* w h)) ((Unit) 0)))\n"
     "(def adt-live-lfx ((s Shape) (k i64)) -> i64 (match s ((Circle r) (+ (* r r) k)) ((Rect w h) (+ (* w h) k)) ((Unit) k)))\n"
     "(def adt-dead-lfx ((s Shape) (k i64)) -> Shape (if (= k 999) (Unit) s))\n"
