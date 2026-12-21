@@ -980,6 +980,10 @@ build/alien --file app.aln --opt --opt-laws custom_laws.aln --opt-stats --bin bu
 
 ---
 
+### Fail-Closed `-O2` Optimization Regression Gate (`--fail-on-opt-fallback`)
+
+Separate from the `--opt` E-Graph pass, `-O2 --fail-on-opt-fallback` enforces zero silent optimization bailouts across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) on functions targeted via `;; @opt-hot` or `--opt-notes-fn`. When any targeted hot function hits a witnessed fallback, the compiler exits with status `2` and discards every staged build output so zero build artifacts are published (while atomically writing `--opt-notes-out` if requested). Exercised in [`tests/opt_notes_hot_kernels_test.aln`](../tests/opt_notes_hot_kernels_test.aln) and [`tests/run_pkg_test.aln`](../tests/run_pkg_test.aln) (see [`docs/ALIEN-OPT-NOTES-DESIGN.md`](ALIEN-OPT-NOTES-DESIGN.md)).
+
 ## 5. Static Effect & Capability System (`!caps` / `!dyn`)
 
 Alien is **strictly immutable** (zero mutable globals and zero heap write barriers) and **pure by default**.
