@@ -145,13 +145,9 @@ uint64_t ampk_wb_sp_interpose_total(uint64_t *out_alloc, uint64_t *out_map, uint
 #endif
 }
 
-int32_t ampk_wb_sp_exec_op(void *vp, uint32_t is_audio, uint32_t op, uint32_t fl, uint32_t n_ops,
-                           const uint32_t *vs, const uint32_t *ints, uint32_t f0_bits) {
+int32_t ampk_wb_sp_exec_op(void *vp, uint32_t is_audio) {
     mini_env *e = (mini_env *)vp;
-    if (op > AMPK_OP_MAX || fl > 0xFFFFu || n_ops > AMPK_OP_SLOTS ||
-        !mini_write_op(e, (uint16_t)op, (uint16_t)fl, (uint8_t)n_ops, vs, ints, f0_bits)) {
-        return AMPK_ERR_ARG;
-    }
+    if (!e || !e->m.plan_sec) return AMPK_ERR_ARG;
     if (is_audio) {
         e->m.audio_first_op = 0u; e->m.audio_op_count = 1u;
         return ampk_exec_audio_encode(&e->m);
@@ -162,7 +158,7 @@ int32_t ampk_wb_sp_exec_op(void *vp, uint32_t is_audio, uint32_t op, uint32_t fl
 
 int32_t ampk_wb_sp_cross_attn(void *vp, uint32_t v0, uint32_t v1, uint32_t sc_bits, uint32_t nq) {
     mini_env *e = (mini_env *)vp;
-    if (!e || v0 >= e->n_view || v1 >= e->n_view) return AMPK_ERR_ARG;
+    if (!e || !e->m.plan_sec || (uint64_t)v0 >= e->hdr[8] || (uint64_t)v1 >= e->hdr[8]) return AMPK_ERR_ARG;
     uint32_t vca[2] = {v0, v1};
     return ampk_exec_cross_attn(&e->m, vca, 0u, ampk_bits_f32(sc_bits), nq);
 }
