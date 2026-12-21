@@ -36,9 +36,9 @@
     ((sec c-ptr) (slen u64) (fgen i64) (exact i64) (out c-ptr) (olen u64)) -> i64)
   (extern-c c-files-aosk-at "aos_a64_files_aoskblk1_at"
     ((sec c-ptr) (slen u64) (fgen i64) (pflags i64) (out c-ptr) (olen u64)) -> i64)
-  (extern-c c-files-init "a64_files_state_init" () -> void)
-  (extern-c c-files-state "a64_files_state_ptr" () -> u64)
-  (extern-c c-files-sec "a64_files_io_sec_buf" () -> u64)
+  (extern-c c-files-init "aos_a64_files_state_init" ((st c-ptr) (slen u64)) -> i64)
+  (extern-c c-zero-page "aos_a64_zero_page" ((buf c-ptr) (blen u64)) -> i64)
+  (extern-c c-files-buf "a64_files_buf" ((which i32)) -> u64)
   (extern-c c-files-req "a64_files_handle_req"
     ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
   (extern-c c-nic-admit "aos_a64_nic_admit_ipc" ((src-dom i64) (op i64)) -> i64)
@@ -211,25 +211,28 @@
             nil)
           (ffi-free-buf ob 40)
           err))))
-  ;; Reset Files service metadata and per-domain IFC state.
-  (def files-state-init () -> bool !ffi (c-files-init) t)
+  ;; Reset Files service metadata and per-domain IFC state directly via Alien-S leaves.
+  (def files-state-init () -> bool !ffi
+    (c-files-init (c-files-buf 0) 2424)
+    (c-zero-page (c-files-buf 1) 4096)
+    t)
   ;; Read Files per-domain high-water mark from g_fs.dom_hwm (@ 888).
   (def files-get-dom-hwm ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-state) (fx+ 888 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 888 (fx* dom 4))) 0))
   ;; Read Files per-domain effective sink mask from g_fs.dom_eff_sinks (@ 1912).
   (def files-get-dom-eff-sinks ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-state) (fx+ 1912 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 1912 (fx* dom 4))) 0))
   ;; Read Files per-domain last-granted sink mask from g_fs.dom_last_sinks (@ 2168).
   (def files-get-dom-last-sinks ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-state) (fx+ 2168 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 2168 (fx* dom 4))) 0))
   ;; Return pointer to Files 4 KiB sector I/O buffer.
-  (def files-io-sec-buf () -> int !ffi (c-files-sec))
+  (def files-io-sec-buf () -> int !ffi (c-files-buf 1))
   ;; Return 1 when Files io_sec page is mapped (g_fs.io_sec_mapped @ 40).
-  (def files-get-io-sec-mapped () -> i64 !ffi (rd32 (c-files-state) 40))
+  (def files-get-io-sec-mapped () -> i64 !ffi (rd32 (c-files-buf 0) 40))
   ;; Return 1 when Files store fence is latched (g_fs.store_fenced @ 36).
-  (def files-get-store-fenced () -> i64 !ffi (rd32 (c-files-state) 36))
+  (def files-get-store-fenced () -> i64 !ffi (rd32 (c-files-buf 0) 36))
   ;; Return 1 when Files store is mount-sealed (g_fs.mounted @ 32).
-  (def files-get-mounted () -> i64 !ffi (rd32 (c-files-state) 32))
+  (def files-get-mounted () -> i64 !ffi (rd32 (c-files-buf 0) 32))
   ;; Dispatch one live request through a64_files_handle_req.
   (def files-handle-req ((src i64) (gen int) (msg int) (sec int) (slen i64)
                          (orep int) (osinks int)) -> i64 !ffi

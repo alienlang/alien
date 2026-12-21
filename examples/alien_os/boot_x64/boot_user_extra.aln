@@ -186,8 +186,8 @@
         (put-u64! page 0 next)
         (return (if (= (load-u64 page 0) next) 0 5))))
 
-    ;; Unified rogue-fault syscall step driver for ROGUE_POINTERS(15) and denial pre-checks.
-    ;; out[40]: {act(0=syscall 1=exit 2=fault), op_or_code, a0, a1, a2}.
+    ;; Unified rogue-fault syscall step driver for ROGUE_POINTERS(15), denial pre-checks, and ROGUE_FLAGS(16).
+    ;; out[40]: {act(0=syscall 1=exit 2=fault 3=user_key 4=dirty_flags_syscall), op_or_code, a0, a1, a2_or_rf}.
     (def uex_rogue_step ((out (slice u8 mut)) (step i64) (prev_rc i64) (role i64)) -> i64
       (if (< (len out) 40) (return -1))
       (if (= role 15)
@@ -198,31 +198,143 @@
           (put-u64! out 24 a1)
           (put-u64! out 32 a2)
           (return 0)))
-      (if (and (> step 0) (!= prev_rc -13))
+      (if (= step 0) (progn (put-u64! out 0 3) (return 0)))
+      (if (and (= step 1) (= prev_rc 0)) (progn (put-u64! out 0 1) (put-u64! out 8 7) (return 0)))
+      (if (and (>= step 2) (<= step 4) (!= prev_rc -13))
         (progn (put-u64! out 0 1) (put-u64! out 8 7) (return 0)))
-      (if (= step 0)
+      (if (= step 1)
         (progn (put-u64! out 0 0) (put-u64! out 8 9) (put-u64! out 16 0)
                (put-u64! out 24 0) (put-u64! out 32 0) (return 0)))
-      (if (= step 1)
+      (if (= step 2)
         (progn (put-u64! out 0 0) (put-u64! out 8 6) (put-u64! out 16 1)
                (put-u64! out 24 1073807360) (put-u64! out 32 1073807360) (return 0)))
-      (if (= step 2)
+      (if (= step 3)
         (progn (put-u64! out 0 0) (put-u64! out 8 1) (put-u64! out 16 0)
                (put-u64! out 24 0) (put-u64! out 32 0) (return 0)))
+      (if (= role 16)
+        (let* ((rf i64 (load-u64 out 32)))
+          (if (= step 4) (progn (put-u64! out 0 4) (put-u64! out 8 9) (return 0)))
+          (if (= step 5)
+            (if (or (!= prev_rc -13) (!= (bit-and rf 263168) 0))
+              (progn (put-u64! out 0 1) (put-u64! out 8 16) (return 0))
+              (progn (put-u64! out 0 4) (put-u64! out 8 10) (return 0))))
+          (if (or (!= prev_rc 0) (!= (bit-and rf 263168) 0))
+            (progn (put-u64! out 0 1) (put-u64! out 8 17) (return 0)))))
       (put-u64! out 0 2)
       (return 0))))
 
+;; Freestanding Ring-3 Typed Alien-S kv-svc and mover-worker unified step drivers.
+(def xa-boot-user-extra-c-src ()
+  '(;; Unified kv-svc Ring-3 state machine (req[320], out[48]={act,arg,saved,phase,role,_}).
+    ;; act: 0=call(arg,0,0,0), 1=write_hello, 2=user_key(arg), 3=call(arg,0,&req,0), 4=exit(arg).
+    (def uex_kv_step ((req (slice u8 mut)) (out (slice u8 mut)) (prev_rc i64)) -> i64
+      (if (or (< (len req) 320) (< (len out) 48)) (return -1))
+      (let* ((ph i64 (load-u64 out 24))
+             (role i64 (load-u64 out 32)))
+        (if (= ph 0)
+          (progn
+            (if (= role 14)
+              (progn
+                (put-u64! out 24 10) (put-u64! out 16 0)
+                (put-u64! out 0 0) (put-u64! out 8 10) (return 0)))
+            (if (= (call-leaf uex_kv_req_zero req) 0)
+              (progn (put-u64! out 0 4) (put-u64! out 8 9) (return 0)))
+            (put-u64! out 24 1) (put-u64! out 0 1) (return 0)))
+        (if (= ph 1)
+          (if (!= prev_rc 14)
+            (progn (put-u64! out 0 4) (put-u64! out 8 1) (return 0))
+            (progn (put-u64! out 24 2) (put-u64! out 0 0) (put-u64! out 8 3) (return 0))))
+        (if (= ph 2)
+          (progn
+            (if (< prev_rc 0)
+              (progn (put-u64! out 0 4) (put-u64! out 8 2) (return 0)))
+            (put-u64! out 16 prev_rc)
+            (if (= prev_rc 9)
+              (progn (put-u64! out 24 4) (put-u64! out 0 3) (put-u64! out 8 9) (return 0)))
+            (let* ((klen i64 (load-u64 req 0)))
+              (if (u> klen 32)
+                (progn (put-u64! req 24 -22) (put-u64! out 0 0) (put-u64! out 8 3) (return 0)))
+              (put-u64! out 24 3) (put-u64! out 0 2) (put-u64! out 8 klen) (return 0))))
+        (if (= ph 3)
+          (if (= prev_rc 0)
+            (progn (put-u64! req 24 -22) (put-u64! out 24 2) (put-u64! out 0 0) (put-u64! out 8 3) (return 0))
+            (progn (put-u64! out 24 4) (put-u64! out 0 3) (put-u64! out 8 (load-u64 out 16)) (return 0))))
+        (if (= ph 4)
+          (progn (put-u64! req 24 prev_rc) (put-u64! out 24 2) (put-u64! out 0 0) (put-u64! out 8 3) (return 0)))
+        (let* ((i i64 (+ (load-u64 out 16) 1)))
+          (if (> i 264)
+            (progn (put-u64! out 0 4) (put-u64! out 8 10) (return 0)))
+          (put-u64! out 16 i) (put-u64! out 0 0) (put-u64! out 8 10) (return 0))))
+
+    ;; Unified mover-worker Ring-3 state machine for SEGMENT_*, DEMO_*, and BENCH_* roles.
+    ;; out[80]: {act(0=syscall 1=pattern 2=word 3=exit 4=load_segs 5=read_segs), a0..a4, saved0, saved1, step, token}.
+    (def uex_mover_step ((page (slice u8 mut)) (out (slice u8 mut)) (prev_rc i64) (role i64)) -> i64
+      (if (or (< (len page) 8) (< (len out) 80)) (return -1))
+      (let* ((step i64 (load-u64 out 64))
+             (tok i64 (load-u64 out 72)))
+        (if (or (= role 12) (= role 13))
+          (progn
+            (if (and (= role 12) (= step 0))
+              (progn (put-u64! out 64 1) (put-u64! out 0 4) (return 0)))
+            (if (and (= role 12) (= step 1))
+              (progn
+                (put-u64! out 64 2) (put-u64! out 0 0) (put-u64! out 8 10)
+                (put-u64! out 16 0) (put-u64! out 24 0) (put-u64! out 32 0) (put-u64! out 40 0)
+                (return 0)))
+            (if (and (= role 12) (= step 2) (!= prev_rc 0))
+              (progn (put-u64! out 0 3) (put-u64! out 8 11) (return 0)))
+            (if (or (and (= role 13) (= step 0)) (and (= role 12) (= step 2)))
+              (progn (put-u64! out 64 3) (put-u64! out 0 5) (return 0)))
+            (put-u64! out 0 3)
+            (put-u64! out 8 (if (!= prev_rc 0) 12 0))
+            (return 0)))
+        (if (or (= role 1) (= role 2) (= role 10))
+          (let* ((_ i64 (call-leaf uex_demo_step out step prev_rc role tok)))
+            (put-u64! out 64 (+ step 1))
+            (return 0)))
+        (let* ((i i64 (if (= step 0) 0 (load-u64 out 48)))
+               (sub i64 (if (= step 0) 0 (load-u64 out 56))))
+          (if (and (= step 0) (= role 4) (!= (call-leaf uex_mover_bench_prep page role -1 tok) 0))
+            (progn (put-u64! out 0 3) (put-u64! out 8 4) (return 0)))
+          (if (= sub 2)
+            (progn
+              (if (!= prev_rc 0) (progn (put-u64! out 0 3) (put-u64! out 8 6) (return 0)))
+              (set! i (+ i 1))
+              (if (>= i 256) (progn (put-u64! out 0 3) (put-u64! out 8 0) (return 0)))
+              (set! sub 0)))
+          (if (= sub 0)
+            (if (!= role 3)
+              (progn
+                (if (!= (call-leaf uex_mover_bench_prep page role i tok) 0)
+                  (progn (put-u64! out 0 3) (put-u64! out 8 5) (return 0)))
+                (put-u64! out 48 i) (put-u64! out 56 1) (put-u64! out 64 1)
+                (put-u64! out 0 0) (put-u64! out 8 6) (put-u64! out 16 1)
+                (put-u64! out 24 1073807360) (put-u64! out 32 1073807360) (put-u64! out 40 0)
+                (return 0))
+              (progn
+                (put-u64! out 48 i) (put-u64! out 56 2) (put-u64! out 64 1)
+                (put-u64! out 0 0) (put-u64! out 8 10) (put-u64! out 16 0)
+                (put-u64! out 24 0) (put-u64! out 32 0) (put-u64! out 40 0)
+                (return 0))))
+          (if (!= prev_rc 0) (progn (put-u64! out 0 3) (put-u64! out 8 5) (return 0)))
+          (put-u64! out 48 i) (put-u64! out 56 2) (put-u64! out 64 1)
+          (put-u64! out 0 0) (put-u64! out 8 10) (put-u64! out 16 0)
+          (put-u64! out 24 0) (put-u64! out 32 0) (put-u64! out 40 0)
+          (return 0))))))
+
 ;; Combined freestanding Ring-3 user-extra leaf source list.
 (def xa-boot-user-extra-src ()
-  (append (xa-boot-user-extra-a-src) (xa-boot-user-extra-b-src)))
+  (append (xa-boot-user-extra-a-src)
+          (append (xa-boot-user-extra-b-src) (xa-boot-user-extra-c-src))))
 
 ;; Public exported ABI symbols of user-extra-leaves.o.
 (def xa-boot-user-extra-exports ()
-  '("uex_kv_req_zero" "uex_demo_step" "uex_mover_bench_prep" "uex_rogue_step"))
+  '("uex_kv_step" "uex_mover_step" "uex_rogue_step"))
 
-;; Emit freestanding Ring-3 user-extra-leaves.elf, wrapper, map, and x86-64 MIR dump.
-(def xa-boot-emit-user-extra (raw wrapper mir-x64) !fs-rw
-  (let* ((routines (xa-air-rt-s-expand-mod (xa-boot-user-extra-src)))
+;; Emit freestanding Ring-3 user-extra-leaves.elf, wrapper, map, and x64+AArch64 MIR dumps.
+(def xa-boot-emit-user-extra (raw wrapper mir-x64 mir-a64) !fs-rw
+  (let* ((src (xa-boot-user-extra-src))
+         (routines (xa-air-rt-s-expand-mod src))
          (m (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))
          (opt (xa-air-opt-l-mod m))
          (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
@@ -245,6 +357,7 @@
         (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs
           (xa-boot-extra-mir-defs (xa-air-mod-funcs lmod) (map)) (cons "(\n" nil))
         ")\n"))
+    (xa-dump-air-a64-s-mir-to src mir-a64)
     (write-file wrapper
       (xa-boot-asm-symbols-at (xa-boot-user-extra-exports) "user_extra_leaves" tbl base size
         (cat ".section .text.user_extra,\"ax\",@progbits\n.balign 16\nuser_extra_leaves:\n"
