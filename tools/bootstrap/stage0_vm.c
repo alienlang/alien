@@ -7965,11 +7965,13 @@ static Val call_builtin(VM *vm, BuiltinId bid, const Val *a, uint32_t argc) {
     }
     case B_CLI_ARGS: {
         if (argc != 0) vm_errorf(vm, "cli-args expects 0 args");
-        Val res = VAL_NIL;
+        size_t rsave = vm->root_top;
+        root_push(vm, VAL_NIL);
         for (int i = vm->cli_argc; i > 0; i--) {
-            res = alloc_pair(vm, make_str(vm, vm->cli_argv[i - 1]), res);
+            Val s = make_str(vm, vm->cli_argv[i - 1]); root_push(vm, s);
+            vm->roots[rsave] = alloc_pair(vm, s, vm->roots[rsave]); vm->root_top = rsave + 1;
         }
-        return res;
+        Val res = vm->roots[rsave]; vm->root_top = rsave; return res;
     }
     case B_FORMAT_SEXP:
         if (argc != 1) vm_errorf(vm, "format-sexp expects 1 arg");
@@ -11712,7 +11714,9 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
 
     VM vm;
     vm_init(&vm, gc_stress);
-
+    char *bs_argv[] = { (char *)"stage0_vm", (char *)"--", (char *)"--compiler-host" };
+    vm.cli_argc = 3; vm.cli_argv = bs_argv;
+    reg_builtin(&vm, "sys-argv", B_CLI_ARGS);
     printf("[Stage-0] Loading %s in C Stage-0 VM...\n", src_path);
     fflush(stdout);
     size_t src_len = 0;
@@ -11751,10 +11755,8 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
     fflush(stdout);
 
     double t1 = now_sec();
-    char *argv2[] = {
-        (char *)stage1, "--call", (char *)entry_name,
-        "--aln-file-arg", (char *)src_path, "--out-elf", (char *)stage2, NULL
-    };
+    char *argv2[] = { (char *)stage1, "--call", (char *)entry_name, "--aln-file-arg", (char *)src_path,
+                      "--out-elf", (char *)stage2, "--", "--compiler-host", NULL };
     if (run_child_exec(argv2) != 0) {
         fprintf(stderr, "Stage-1 -> Stage-2 native compile failed!\n");
         goto cleanup;
@@ -11773,10 +11775,8 @@ static int do_bootstrap(const char *src_path, const char *out_bin, bool gc_stres
         goto cleanup;
     }
 
-    char *argv3[] = {
-        (char *)stage2, "--call", (char *)entry_name,
-        "--aln-file-arg", (char *)src_path, "--out-elf", (char *)stage3, NULL
-    };
+    char *argv3[] = { (char *)stage2, "--call", (char *)entry_name, "--aln-file-arg", (char *)src_path,
+                      "--out-elf", (char *)stage3, "--", "--compiler-host", NULL };
     if (run_child_exec(argv3) != 0) {
         fprintf(stderr, "Stage-2 -> Stage-3 native compile failed!\n");
         goto cleanup;
