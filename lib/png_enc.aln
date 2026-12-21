@@ -2,7 +2,7 @@
 ;;; Internal shard imported by png; compiles with --caps none --strict-types.
 
 (module png_enc
-  (export png-encode-raw)
+  (export png-encode-raw png-encode-adaptive-raw)
 
   (import result :as res)
   (import deflate_enc :as denc)
@@ -363,18 +363,29 @@
   (def- png-sig () -> str
     (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 1196314761) 169478669)))
 
-  ;; Compresses filtered scanlines to an RFC 1950 zlib stream via deflate_enc (raw or Z_FILTERED).
-  (def- zlib-compress-png ((data str) (level i64) (filt? bool)) -> str
-    (let* ((lv (denc/norm-level level))
-           (f0 (fxshl (cond ((fx< lv 2) 0) ((fx< lv 6) 1) ((fx= lv 6) 2) (t 3)) 6))
+  ;; Builds RFC 1950 zlib header + Adler-32 trailer pair for normalized level lv and scanline data.
+  (def- zlib-hdr-trl ((data str) (lv i64)) -> (pair str str)
+    (let* ((f0 (fxshl (cond ((fx< lv 2) 0) ((fx< lv 6) 1) ((fx= lv 6) 2) (t 3)) 6))
            (flg (fx+ f0 (fx- 31 (fxmod (fx+ 30720 f0) 31))))
            (hdr (cat (bytes-byte 120) (bytes-byte flg)))
            (n (len data))
            (ad (if (fx= n 0) 1 (adler32-update 1 data 0 n)))
            (trl (strbuf-to-str (push-be32 (strbuf-new 4) ad))))
-      (if filt?
-        (denc/deflate-compress-filtered-framed data lv hdr trl)
-        (denc/deflate-compress-framed data lv hdr trl))))
+      (cons hdr trl)))
+
+  ;; Compresses filtered scanlines to an RFC 1950 zlib stream via Z_FILTERED deflate (does not pull in non-filtered L1/L6 encoders).
+  (def- zlib-compress-png-filtered ((data str) (level i64)) -> str
+    (let* ((lv (denc/norm-level level))
+           (ht (zlib-hdr-trl data lv)))
+      (denc/deflate-compress-filtered-framed data lv (car ht) (cdr ht))))
+
+  ;; Compresses filtered scanlines to an RFC 1950 zlib stream via deflate_enc (raw or Z_FILTERED).
+  (def- zlib-compress-png ((data str) (level i64) (filt? bool)) -> str
+    (if filt?
+      (zlib-compress-png-filtered data level)
+      (let* ((lv (denc/norm-level level))
+             (ht (zlib-hdr-trl data lv)))
+        (denc/deflate-compress-framed data lv (car ht) (cdr ht)))))
 
   ;; Maps filter mode symbol to integer (-1 adaptive, 0..4 fixed, -2 invalid).
   (def- parse-filter-mode ((mode sym)) -> i64
@@ -423,12 +434,23 @@
       ((eq cs 'rgba) 4)
       (t -1)))
 
-  ;; Encodes an image buffer to PNG bytes (<= 64 MiB), using filter-mode and deflate level (0..9).
-  (def png-encode-raw ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
-                       (crows i64) (level i64) (filter-mode sym)) -> (res/Result str str)
+  ;; Wraps validated filtered scanline zlib payload into a complete PNG byte string (IHDR + IDAT + IEND).
+  (def- wrap-png-idat ((w i64) (h i64) (depth i64) (ct i64) (zdata str)) -> (res/Result str str)
+    (let ((out-len (fx+ 57 (len zdata))))
+      (if (fx> out-len 67108864)
+        (err-r "png: encoded PNG exceeds 64 MiB string limit")
+        (let* (((sb0 !strbuf) (strbuf-new out-len))
+               ((sb1 !strbuf) (strbuf-push-str! sb0 (png-sig)))
+               ((sb2 !strbuf) (push-chunk sb1 "IHDR" (make-ihdr w h depth ct)))
+               ((sb3 !strbuf) (push-chunk sb2 "IDAT" zdata))
+               ((sb4 !strbuf) (push-chunk sb3 "IEND" "")))
+          (res/Ok (strbuf-to-str sb4))))))
+
+  ;; Validates PNG geometry/backing and filters all rows for parsed fmode (-1 adaptive, 0..4 fixed).
+  (def- prepare-filtered-rows ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
+                               (crows i64) (fmode i64)) -> (res/Result (pair i64 str) str)
     (let ((ct (cs-to-png-ct cs))
-          (want-ch (cs-channels cs))
-          (fmode (parse-filter-mode filter-mode)))
+          (want-ch (cs-channels cs)))
       (cond
         ((fx< ct 0) (err-r "png: encoder supports gray, gray-alpha, rgb, and rgba only"))
         ((not (fx= ch want-ch)) (err-r "png: channel count does not match colorspace"))
@@ -444,15 +466,19 @@
                 (err-r "png: filtered image exceeds 64 MiB encoder buffer limit"))
                ((not (valid-backing? bytes chunks crows rb h))
                 (err-r "png: pixel buffer shorter than image dimensions"))
-               (t
-                (let* ((filtered (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode h))
-                       (zdata (zlib-compress-png filtered level (not (fx= fmode 0))))
-                       (out-len (fx+ 57 (len zdata))))
-                  (if (fx> out-len 67108864)
-                    (err-r "png: encoded PNG exceeds 64 MiB string limit")
-                    (let* (((sb0 !strbuf) (strbuf-new out-len))
-                           ((sb1 !strbuf) (strbuf-push-str! sb0 (png-sig)))
-                           ((sb2 !strbuf) (push-chunk sb1 "IHDR" (make-ihdr w h depth ct)))
-                           ((sb3 !strbuf) (push-chunk sb2 "IDAT" zdata))
-                           ((sb4 !strbuf) (push-chunk sb3 "IEND" "")))
-                      (res/Ok (strbuf-to-str sb4)))))))))))))
+               (t (res/Ok (cons ct (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode h))))))))))
+
+  ;; Encodes an image buffer to PNG bytes (<= 64 MiB) with adaptive row filtering and Z_FILTERED deflate (level 0..9).
+  (def png-encode-adaptive-raw ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
+                                (crows i64) (level i64)) -> (res/Result str str)
+    (match (prepare-filtered-rows w h ch depth cs bytes chunks crows -1)
+      ((res/Err e) (err-r e))
+      ((res/Ok pr) (wrap-png-idat w h depth (car pr) (zlib-compress-png-filtered (cdr pr) level)))))
+
+  ;; Encodes an image buffer to PNG bytes (<= 64 MiB), using filter-mode and deflate level (0..9).
+  (def png-encode-raw ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
+                       (crows i64) (level i64) (filter-mode sym)) -> (res/Result str str)
+    (let ((fmode (parse-filter-mode filter-mode)))
+      (match (prepare-filtered-rows w h ch depth cs bytes chunks crows fmode)
+        ((res/Err e) (err-r e))
+        ((res/Ok pr) (wrap-png-idat w h depth (car pr) (zlib-compress-png (cdr pr) level (not (fx= fmode 0)))))))))
