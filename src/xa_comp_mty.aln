@@ -2591,35 +2591,36 @@
                   (t (get vb-m v))))))
         (if (stringp alt) (xa-air-ipa-ub-raw1 alt ub-m bnd-m) nil)))))
 
-;; O(1) `ipa-ub` bound lookup resolving `ub-m`, `bnd-m`, `fw-m`/`vb-m`, and `|m0|` + `|pos|` clamp aliases.
+;; O(1) `ipa-ub` bound lookup via `ub-m`, `bnd-m`, `fw-m`/`vb-m`, and `'m0`/`'pos` aliases.
 (def xa-air-ipa-ub-lookup (v ub-m bnd-m vb-m fw-m)
   (let ((r0 (xa-air-ipa-ub-res1 v ub-m bnd-m vb-m fw-m)))
     (if (not (null r0)) r0
-      (let* ((m0 (get ub-m (cat "|m0|" v)))
+      (let* ((m0 (get ub-m (cons 'm0 v)))
              (mx (if (stringp m0) m0
                    (let ((f (if (null fw-m) nil (get fw-m v))))
-                     (if (stringp f) (get ub-m (cat "|m0|" f)) nil)))))
-        (if (and (stringp mx) (has ub-m (cat "|pos|" mx)))
+                     (if (stringp f) (get ub-m (cons 'm0 f)) nil)))))
+        (if (and (stringp mx) (has ub-m (cons 'pos mx)))
           (xa-air-ipa-ub-res1 mx ub-m bnd-m vb-m fw-m) nil)))))
 
-;; Seed `|ge0|` entries in `ub-m` for entry params carrying `(range lo _)` (`lo >= 0`) or converged `ub-res` `g:` facts.
+;; Seed `'ge0` in `ub-m` from entry `(range lo _)` (`lo >= 0`) or `ub-res` `'g` facts.
 (def xa-air-ipa-ub-seed-ge0 (nm bps (j i64) ub-res ub-m)
   (if (null bps) ub-m
     (let* ((p (car bps)) (pn (xa-air-v-param-name p)) (rng (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)))
-           (gk (cat nm ":g:" (str j))) (gv (get ub-res gk))
-           (ok (or (eq gv t) (and (pairp rng) (numberp (car rng)) (>= (car rng) 0)))))
-      (xa-air-ipa-ub-seed-ge0 nm (cdr bps) (fx+ j 1) ub-res (if ok (put ub-m (cat "|ge0|" pn) t) ub-m)))))
+           (ok (or (eq (get ub-res (list 'g nm j)) t)
+                   (and (pairp rng) (numberp (car rng)) (>= (car rng) 0))))
+           (u1 (if ok (put ub-m (cons 'ge0 pn) t) ub-m)))
+      (xa-air-ipa-ub-seed-ge0 nm (cdr bps) (fx+ j 1) ub-res u1))))
 
 ;; Unwrap `and`-chain `(l.select cond t-val nil) != nil` into proven true condition facts in `ub-m`.
 (def xa-air-ipa-ub-nnil-wl (wl cmp-m sub-m ub-m (fuel i64))
   (if (or (null wl) (fx<= fuel 0)) ub-m
-    (let* ((v (car wl)) (rest (cdr wl)) (bs (get sub-m (cat "|bs|" v))))
+    (let* ((v (car wl)) (rest (cdr wl)) (bs (get sub-m (cons 'bs v))))
       (if (not (pairp bs))
         (xa-air-ipa-ub-nnil-wl rest cmp-m sub-m ub-m (fx- fuel 1))
         (let* ((c (get cmp-m (car bs))) (v0 (xa-air-ipa-ub-ge0-var c t))
                (u1 (if (stringp v0)
-                     (let* ((ua (put ub-m (cat "|ge0|" v0) t)) (s3 (get sub-m (cat "|s3|" v0))))
-                       (if (stringp s3) (put ua (cat "|ge0|" s3) t) ua)) ub-m))
+                     (let* ((ua (put ub-m (cons 'ge0 v0) t)) (s3 (get sub-m (cons 's3 v0))))
+                       (if (stringp s3) (put ua (cons 'ge0 s3) t) ua)) ub-m))
                (w1 (if (stringp (cdr bs)) (cons (cdr bs) rest) rest)))
           (xa-air-ipa-ub-nnil-wl w1 cmp-m sub-m u1 (fx- fuel 1)))))))
 
