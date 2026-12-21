@@ -7,6 +7,8 @@
 
 (import protobuf :as pb)
 (import protobuf_fast :as pbf)
+(import protobuf_grammar :as pg)
+(import protobuf_wire :as pw)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------
@@ -1613,6 +1615,423 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
                (fx= (pbf/pb-tape-find-field tv-loop 0 2 1) -1)
                (fx= (pbf/pb-tape-find-field tv-back 0 2 1) -1))))))
 
+;; Builds a length-delimited wire record for field num (num <= 15) with varint length prefix.
+(def- pb-lrec ((num i64) (body str)) -> str
+  (cat (bytes-byte (fxor (fxshl num 3) 2)) (pb/pb-encode-varint (pb/pb-u64 0 (len body))) body))
+
+;; True when wire uses PbTape under schema sc for message tn.
+(def- tape-active? ((sc pb/PbSchema) (tn str) (wire str)) -> bool
+  (bind ((tp (? pbf/PbTape)) (_rc i64)) (pbf/pb-tape-decode (pg/pbschema-fast sc) tn wire 100 500000)
+    (not (null tp))))
+
+;; True when pb-to-text-opts on tape-decoded wire equals pb-to-text-opts on materialized (merged) wire.
+(def- tape-mat-eq? ((sc pb/PbSchema) (tn str) (wire str) (o pb/PbOpts)) -> bool
+  (match (pb/pb-decode-msg sc tn wire)
+    ((res/Err _) nil)
+    ((res/Ok mt)
+     (match (pb/pb-msg-new sc tn)
+       ((res/Err _) nil)
+       ((res/Ok m0)
+        (match (pb/pb-merge-from-bytes sc m0 wire)
+          ((res/Err _) nil)
+          ((res/Ok mm) (equal (pb/pb-to-text-opts sc mt o) (pb/pb-to-text-opts sc mm o)))))))))
+
+;; Wraps body in d nested Sub.child (field 3) layers.
+(def- nest-sub ((d i64) (body str)) -> str
+  (if (fx<= d 0) body (nest-sub (fx- d 1) (pb-lrec 3 body))))
+
+;; Test schema string for direct PbTape text parity (p = field-name prefix, ep = enum-value prefix).
+(def- tape-text-schema ((p str) (ep str)) -> str
+  (cat "syntax = \"proto3\";
+enum E { " ep "0 = 0; " ep "1 = 1; " ep "2 = 2; }
+message Sub { int32 " p "x = 1; string " p "y = 2; Sub " p "child = 3; repeated Sub " p "kids = 4; repeated Sub " p "bigkids = 20; }
+message M1 {
+  double " p "d = 1; float " p "f = 2; int64 " p "i64 = 3; uint64 " p "u64 = 4; int32 " p "i32 = 5; fixed64 " p "f64 = 6; fixed32 " p "f32 = 7;
+  bool " p "b = 8; sint32 " p "si32 = 9; bytes " p "by = 10; uint32 " p "u32 = 11; E " p "e = 12; sfixed32 " p "sf32 = 13; sfixed64 " p "sf64 = 14; string " p "s = 15;
+}
+message M2 {
+  sint64 " p "si64 = 1; int64 " p "i64b = 2; uint64 " p "u64b = 3; repeated uint32 " p "pu32 = 4; repeated Sub " p "subs = 5;
+  Sub " p "sub = 6; E " p "e2 = 7; repeated uint32 " p "upu32 = 8 [packed = false]; repeated string " p "rs = 9; string " p "pad = 10;
+}
+message Opt {
+  optional double " p "d = 1; optional float " p "f = 2; optional int64 " p "i64 = 3; optional uint64 " p "u64 = 4; optional int32 " p "i32 = 5;
+  optional fixed64 " p "f64 = 6; optional fixed32 " p "f32 = 7; optional bool " p "b = 8; optional string " p "s = 9; optional bytes " p "by = 10;
+  optional uint32 " p "u32 = 11; optional E " p "e = 12; optional sfixed32 " p "sf32 = 13; optional sfixed64 " p "sf64 = 14; optional sint32 " p "si32 = 15;
+}"))
+
+;; Checks materialized empty-submessage repeat, field>=16 fast=nil, mixed, depth, cap, and unknown type paths.
+(def- mat-empty-sub-ok? ((sc pb/PbSchema) (sc3 pb/PbSchema) (sc-bad pb/PbSchema) (dopt pb/PbOpts)) -> bool
+  (let* ((w-e (rep (pb-lrec 4 "") 12))
+         (w-e20 (rep (cat (unhex "a201") (bytes-byte 0)) 6))
+         (w-mix (cat (pb-lrec 4 "") (pb-lrec 4 (cat (bytes-byte 8) (bytes-byte 3))) (pb-lrec 4 "")))
+         (m0 (match (pb/pb-msg-new sc "Sub") ((res/Ok x) x) ((res/Err e) (error e))))
+         (me (match (pb/pb-merge-from-bytes sc m0 w-e) ((res/Ok x) x) ((res/Err e) (error e))))
+         (me20 (match (pb/pb-merge-from-bytes sc m0 w-e20) ((res/Ok x) x) ((res/Err e) (error e))))
+         (mmix (match (pb/pb-merge-from-bytes sc m0 w-mix) ((res/Ok x) x) ((res/Err e) (error e))))
+         (exp-e (rep "kids {\n}\n" 12))
+         (exp-e20 (rep "bigkids {\n}\n" 6))
+         (exp-mix "kids {\n}\nkids {\n  x: 3\n}\nkids {\n}\n")
+         (w-sing (cat (pb-lrec 3 (cat (bytes-byte 8) (bytes-byte 7))) (pb-lrec 3 "")))
+         (w-sing0 (pb-lrec 3 ""))
+         (msing (match (pb/pb-merge-from-bytes sc m0 w-sing) ((res/Ok x) x) ((res/Err e) (error e))))
+         (msing0 (match (pb/pb-merge-from-bytes sc m0 w-sing0) ((res/Ok x) x) ((res/Err e) (error e))))
+         (bad-sub (match (pb/pb-msg-new sc3 "Other") ((res/Ok x) x) ((res/Err e) (error e))))
+         (m-bad (match (pb/pb-add sc3 (match (pb/pb-msg-new sc3 "Sub") ((res/Ok x) x) ((res/Err e) (error e)))
+                                  "kids" (pb/PbMsgV bad-sub))
+                  ((res/Ok x) x) ((res/Err e) (error e)))))
+    (and (equal (pb/pb-to-text sc me) (res/Ok exp-e))
+         (equal (pb/pb-to-text-opts sc me (pb/pbopts-with-max-bytes dopt (len exp-e))) (res/Ok exp-e))
+         (equal (pb/pb-to-text-opts sc me (pb/pbopts-with-max-bytes dopt (fx- (len exp-e) 1)))
+                (res/Err "protobuf: text output exceeds max-bytes"))
+         (equal (pb/pb-to-text-opts sc me (pb/pbopts-with-max-depth dopt 0))
+                (res/Err "protobuf: max depth exceeded"))
+         (equal (pb/pb-to-text sc me20) (res/Ok exp-e20))
+         (equal (pb/pb-encode-deterministic sc me20) (res/Ok w-e20))
+         (equal (pb/pb-to-text sc mmix) (res/Ok exp-mix))
+         (equal (pb/pb-to-text sc msing) (res/Ok "child {\n  x: 7\n}\n"))
+         (equal (pb/pb-to-text sc msing0) (res/Ok "child {\n}\n"))
+         (equal (pb/pb-to-text sc-bad m-bad) (res/Err "protobuf: unknown message type Other")))))
+
+;; Parity of direct PbTape text formatting and materialized empty-submessage fast paths across all 17 kinds.
+(def- t-tape-text-parity ((tl Tally)) -> Tally
+  (let* ((sc (match (pb/pb-schema-parse (tape-text-schema "" "E")) ((res/Ok x) x) ((res/Err e) (error e))))
+         (sc2 (match (pb/pb-schema-parse (tape-text-schema "r" "Z")) ((res/Ok x) x) ((res/Err e) (error e))))
+         (sc3 (match (pb/pb-schema-parse "syntax = \"proto3\"; message Sub { int32 x = 1; repeated Other kids = 4; } message Other { int32 z = 1; }")
+                ((res/Ok x) x) ((res/Err e) (error e))))
+         (sc-bad (match (pb/pb-schema-parse "syntax = \"proto3\"; message Sub { repeated Sub kids = 4; }")
+                   ((res/Ok x) x) ((res/Err e) (error e))))
+         (dopt (pb/pb-default-opts))
+         (esc-s (cat (rep "abc" 90) "\n\r\t\"'\\" (bytes-byte 0) (bytes-byte 31) (bytes-byte 127) "ok"))
+         (raw-b (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 127) (bytes-byte 128) (bytes-byte 255)))
+         (w-m1 (cat (bytes-byte 9) (unhex "0000000000000080")
+                    (bytes-byte 21) (unhex "00000080")
+                    (bytes-byte 24) (bytes-byte 100)
+                    (bytes-byte 32) (unhex "c801")
+                    (bytes-byte 40) (unhex "ffffffff07")
+                    (bytes-byte 49) (unhex "ffffffffffffffff")
+                    (bytes-byte 61) (unhex "ffffffff")
+                    (bytes-byte 64) (bytes-byte 1)
+                    (bytes-byte 72) (unhex "ffffffff0f")
+                    (pb-lrec 10 raw-b)
+                    (bytes-byte 88) (unhex "ffffffff0f")
+                    (bytes-byte 96) (bytes-byte 1)
+                    (bytes-byte 109) (unhex "00000080")
+                    (bytes-byte 113) (unhex "0000000000000080")
+                    (pb-lrec 15 esc-s)))
+         (w-m1b (cat (bytes-byte 9) (unhex "000000000000f07f")
+                     (bytes-byte 21) (unhex "000080ff")
+                     (bytes-byte 72) (unhex "feffffff0f")
+                     (bytes-byte 96) (bytes-byte 99)
+                     (bytes-byte 109) (unhex "ffffff7f")
+                     (bytes-byte 113) (unhex "ffffffffffffff7f")
+                     (pb-lrec 15 (rep "z" 260))))
+         (w-m1c (cat (bytes-byte 9) (unhex "010000000000f87f")
+                     (bytes-byte 21) (unhex "0100c07f")
+                     (pb-lrec 15 (rep "n" 260))))
+         (pk-u32 (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 127) (unhex "8001") (unhex "ff7f")
+                      (unhex "808001") (unhex "ffff7f") (unhex "80808001") (unhex "ffffff7f")
+                      (unhex "8080808001") (unhex "ffffffff0f")))
+         (w-sub-in (cat (bytes-byte 8) (bytes-byte 7) (pb-lrec 2 "hi\"\\") (pb-lrec 3 (cat (bytes-byte 8) (bytes-byte 9))) (pb-lrec 4 "")))
+         (w-m2 (cat (bytes-byte 8) (pb/pb-encode-varint (pb/pb-zigzag64-encode (pb/pb-u64-from-i64 -1000000000000)))
+                    (bytes-byte 16) (pb/pb-encode-varint (pb/pb-u64 16777215 4294967295))
+                    (bytes-byte 24) (pb/pb-encode-varint (pb/pb-u64 1 0))
+                    (pb-lrec 4 pk-u32)
+                    (pb-lrec 5 "")
+                    (pb-lrec 5 w-sub-in)
+                    (pb-lrec 5 "")
+                    (pb-lrec 6 w-sub-in)
+                    (bytes-byte 56) (bytes-byte 2)
+                    (bytes-byte 64) (bytes-byte 0) (bytes-byte 64) (bytes-byte 42) (bytes-byte 64) (unhex "ffffffff0f")
+                    (pb-lrec 9 "") (pb-lrec 9 "a\nb") (pb-lrec 9 "")
+                    (pb-lrec 10 (rep "p" 260))))
+         (w-opt (cat (bytes-byte 9) (unhex "0000000000000000") (bytes-byte 21) (unhex "00000000")
+                     (bytes-byte 24) (bytes-byte 0) (bytes-byte 32) (bytes-byte 0) (bytes-byte 40) (bytes-byte 0)
+                     (bytes-byte 49) (unhex "0000000000000000") (bytes-byte 61) (unhex "00000000") (bytes-byte 64) (bytes-byte 0)
+                     (pb-lrec 9 (rep "o" 260)) (pb-lrec 10 "") (bytes-byte 88) (bytes-byte 0) (bytes-byte 96) (bytes-byte 0)
+                     (bytes-byte 109) (unhex "00000000") (bytes-byte 113) (unhex "0000000000000000") (bytes-byte 120) (bytes-byte 0)))
+         (w-opt0 (cat (bytes-byte 9) (unhex "0000000000000000") (pb-lrec 9 "") (pb-lrec 10 (rep "b" 260))))
+         (w-deep (nest-sub 4 (cat (bytes-byte 8) (bytes-byte 1) (pb-lrec 2 (rep "d" 260)))))
+         (w-kids2500 (rep (pb-lrec 4 "") 2500))
+         (w-deep50 (nest-sub 50 (cat (bytes-byte 8) (bytes-byte 5) (pb-lrec 2 (rep "w" 260)))))
+         (m2-txt (match (pb/pb-decode-msg sc "M2" w-m2)
+                   ((res/Ok m) (match (pb/pb-to-text sc m) ((res/Ok s) s) ((res/Err e) (error e))))
+                   ((res/Err e) (error e))))
+         (m2-len (len m2-txt))
+         (sub-slice-ok (match (pb/pb-decode-msg sc "M2" w-m2)
+                         ((res/Ok mt)
+                          (match (pb/pb-get sc mt "sub")
+                            ((res/Ok (pb/PbMsgV sm))
+                             (match (pb/pb-decode-msg sc "Sub" w-sub-in)
+                               ((res/Ok sm2) (equal (pb/pb-to-text sc sm) (pb/pb-to-text sc sm2)))
+                               (_ nil)))
+                            (_ nil)))
+                         (_ nil))))
+    (->> tl
+      (ck "tape-to-text active on M1/M2/Opt/deep/kids2500 fixtures"
+          (and (tape-active? sc "M1" w-m1) (tape-active? sc "M2" w-m2) (tape-active? sc "Opt" w-opt)
+               (tape-active? sc "Sub" w-deep) (tape-active? sc "Sub" w-kids2500)))
+      (ck "tape-to-text parity on M1 all 15 scalar kinds (-0.0, max/min, escapes, bytes, enum)"
+          (and (tape-mat-eq? sc "M1" w-m1 dopt) (tape-mat-eq? sc "M1" w-m1b dopt) (tape-mat-eq? sc "M1" w-m1c dopt)))
+      (ck "tape-to-text parity on M2 (sint64, u56, packed uint32, nested/empty Sub, repeated string/uint32)"
+          (tape-mat-eq? sc "M2" w-m2 dopt))
+      (ck "tape-to-text parity on Opt explicit-presence default values (0, false, empty, 0.0, E0)"
+          (and (tape-mat-eq? sc "Opt" w-opt dopt) (tape-mat-eq? sc "Opt" w-opt0 dopt)))
+      (ck "tape-to-text parity on sub-slice PbTape returned by pb-get" sub-slice-ok)
+      (ck "tape-to-text parity on exact max-bytes boundaries (exact, exact-1, small, zero)"
+          (and (tape-mat-eq? sc "M2" w-m2 (pb/pbopts-with-max-bytes dopt m2-len))
+               (tape-mat-eq? sc "M2" w-m2 (pb/pbopts-with-max-bytes dopt (fx- m2-len 1)))
+               (match (pb/pb-decode-msg sc "M2" w-m2)
+                 ((res/Ok mt)
+                  (and (equal (pb/pb-to-text-opts sc mt (pb/pbopts-with-max-bytes dopt m2-len)) (res/Ok m2-txt))
+                       (equal (pb/pb-to-text-opts sc mt (pb/pbopts-with-max-bytes dopt (fx- m2-len 1)))
+                              (res/Err "protobuf: text output exceeds max-bytes"))))
+                 (_ nil))
+               (tape-mat-eq? sc "M2" w-m2 (pb/pbopts-with-max-bytes dopt 100))
+               (tape-mat-eq? sc "M2" w-m2 (pb/pbopts-with-max-bytes dopt 120))
+               (tape-mat-eq? sc "M2" w-m2 (pb/pbopts-with-max-bytes dopt 0))
+               (tape-mat-eq? sc "Sub" w-kids2500 (pb/pbopts-with-max-bytes dopt 22500))
+               (tape-mat-eq? sc "Sub" w-kids2500 (pb/pbopts-with-max-bytes dopt 22499))))
+      (ck "tape-to-text parity on max-depth boundaries and max-bytes-before-depth precedence"
+          (and (tape-mat-eq? sc "Sub" w-deep (pb/pbopts-with-max-depth dopt 4))
+               (tape-mat-eq? sc "Sub" w-deep (pb/pbopts-with-max-depth dopt 3))
+               (tape-mat-eq? sc "Sub" w-deep (pb/pbopts-with-max-bytes (pb/pbopts-with-max-depth dopt 3) 8))))
+      (ck "tape-to-text parity under renamed-names schema (plan-same?) and mismatched schema"
+          (let ((sc4 (match (pb/pb-schema-parse "syntax = \"proto3\"; message M2 { repeated Other subs = 5; string pad = 10; } message Other { int32 z = 1; }")
+                       ((res/Ok x) x) ((res/Err e) (error e)))))
+            (and (tape-mat-eq? sc2 "M1" w-m1 dopt) (tape-mat-eq? sc2 "M2" w-m2 dopt)
+                 (match (pb/pb-decode-msg sc "M2" (cat (pb-lrec 5 "") (pb-lrec 10 (rep "q" 260))))
+                   ((res/Ok mt)
+                    (and (equal (pb/pb-to-text sc4 mt) (res/Err "protobuf: unknown message type Sub"))
+                         (equal (pb/pb-to-text sc4 mt)
+                                (pb/pb-to-text sc4 (match (pb/pb-clear sc mt "e2") ((res/Ok x) x) ((res/Err e) (error e)))))))
+                   (_ nil)))))
+      (ck "materialized empty-submessage repeat, field>=16 fast=nil, mixed, depth, cap, and unknown type"
+          (mat-empty-sub-ok? sc sc3 sc-bad dopt))
+      (ck "tape-to-text 2500 empty submessages and depth-50 nesting stay O(1)-stack on Wasm32"
+          (and (tape-mat-eq? sc "Sub" w-kids2500 dopt) (tape-mat-eq? sc "Sub" w-deep50 dopt))))))
+
+;; True when pb-tape-to-text rejects forged tape (tv, ts..te) with nil fallback.
+(def- forged-bad? ((sc pb/PbSchema) (md pg/PbMsgDef) (pl pbf/PbFastPlan) (src str) (tv i64-vec) (ts i64) (te i64)) -> bool
+  (null (pg/pb-tape-to-text sc md (pbf/make-pbtape src tv ts te pl 0 0) 67108864)))
+
+;; Tests valid k=8 tape text formatting, tx-empty-repeat edge guards, and forged-tape fail-closed fallback.
+(def- t-tape-text-forged ((tl Tally)) -> Tally
+  (let* ((s-src "syntax = \"proto3\";
+enum E { E0 = 0; E1 = 1; }
+message Sub { int32 x = 1; }
+message M {
+  double d = 1; float f = 2; int64 i64 = 3; uint64 u64 = 4; int32 i32 = 5; fixed64 f64 = 6; fixed32 f32 = 7;
+  bool b = 8; string s = 9; bytes by = 10; Sub sub = 11; repeated uint32 pu = 12; repeated uint32 upu = 13 [packed = false];
+  sint32 si32 = 14; sint64 si64 = 15;
+}")
+         (sc (match (pb/pb-schema-parse s-src) ((res/Ok x) x) ((res/Err e) (error e))))
+         (md (map-get (pg/pbschema-msgs sc) "M"))
+         (pl (pg/pbschema-fast sc))
+         (sc-nosub (pg/make-pbschema (map "M" md) (pg/pbschema-enums sc) pl))
+         (src (cat "hi\n" (unhex "018001") (unhex "ffffffff0f") (unhex "808080808001") (unhex "80")))
+         ;; Valid k=8 entries: field 9 string "hi\n" (off=0, n=3), field 10 bytes (off=0, n=2), field 12 packed u32 (off=3, n=3).
+         (tv-k8 (i64-vec-from-list (list (fxor 8 (fxor (fxshl 3 4) (fxshl 74 31))) 0
+                                         (fxor 8 (fxor (fxshl 2 4) (fxshl 82 31))) 0
+                                         (fxor 8 (fxor (fxshl 3 4) (fxshl 98 31))) 3)))
+         (r-k8 (pg/pb-tape-to-text sc md (pbf/make-pbtape src tv-k8 0 6 pl 0 0) 67108864))
+         (r-k8-cap (pg/pb-tape-to-text sc md (pbf/make-pbtape src tv-k8 0 6 pl 0 0) 20))
+         (r-empty (pg/pb-tape-to-text sc md (pbf/make-pbtape src (i64-vec-make 0 0) 0 0 pl 0 0) 0))
+         ;; Forged bounds & tags (including negative ts on valid 1-entry tape and negative words for every tag k)
+         (tv-ok1 (i64-vec-from-list (list (fxor 1 (fxor (fxshl 42 4) (fxshl 40 36))))))
+         (f-bounds (and (forged-bad? sc md pl src tv-ok1 -1 0)
+                        (forged-bad? sc md pl src (i64-vec-make 1 0) 2 1)
+                        (forged-bad? sc md pl src (i64-vec-make 1 0) 0 5)
+                        (forged-bad? sc md pl src (i64-vec-from-list (list -1)) 0 1)
+                        (forged-bad? sc md pl src (i64-vec-from-list (list -16 2)) 0 2)
+                        (forged-bad? sc md pl src (i64-vec-from-list (list (fx- 1 16))) 0 1)
+                        (forged-bad? sc md pl src (i64-vec-from-list (list (fx- 7 16))) 0 1)
+                        (forged-bad? sc md pl src (i64-vec-from-list (list 4)) 0 1)
+                        (forged-bad? sc md pl src (i64-vec-from-list (list 9)) 0 1)))
+         ;; Forged k=0 submessages
+         (f-k0 (and (forged-bad? sc md pl src (i64-vec-from-list (list (fxshl 90 31))) 0 1)
+                    (forged-bad? sc md pl src (i64-vec-from-list (list 0 2)) 0 2)
+                    (forged-bad? sc md pl src (i64-vec-from-list (list (fxshl 88 31) 2)) 0 2)
+                    (forged-bad? sc md pl src (i64-vec-from-list (list (fxshl 90 31) 1)) 0 2)
+                    (forged-bad? sc md pl src (i64-vec-from-list (list (fxshl 90 31) 5)) 0 2)
+                    (forged-bad? sc md pl src (i64-vec-from-list (list (fxshl 74 31) 2)) 0 2)
+                    (forged-bad? sc-nosub md pl src (i64-vec-from-list (list (fxshl 90 31) 2)) 0 2)))
+         ;; Forged k=1, k=2, k=3
+         (f-k123 (and (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 1 (fxor (fxshl 1 4) (fxshl 41 36))))) 0 1)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 1 (fxor (fxshl 1 4) (fxshl 128 36))))) 0 1)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 1 (fxshl 40 36)))) 0 1)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 1 (fxor (fxshl 1 4) (fxshl 72 36))))) 0 1)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 2 (fxshl 112 4)))) 0 1)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 2 (fxshl 113 4)) 1)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 2 (fxshl 112 4)) 0)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 2 (fxshl 40 4)) 1)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 2 (fxshl 112 4)) 2147483648)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 2 (fxshl 120 4)) 36028797018963968)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 24 4)))) 0 1)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 25 4)) 1)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 24 4)) -1)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 24 4)) 72057594037927936)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 24 4)) 0)) 0 2)
+                      (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 40 4)) 1)) 0 2)))
+         ;; Forged k=5, k=6
+         (f-k56 (and (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 5 (fxor (fxshl 1 4) (fxshl 56 36))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 5 (fxshl 61 36)))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 5 (fxor (fxshl 1 4) (fxshl 45 36))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 6 (fxshl 49 36)))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 6 (fxshl 48 36)) 1)) 0 2)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 6 (fxshl 49 36)) -1)) 0 2)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 6 (fxshl 49 36)) 4294967296)) 0 2)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 6 (fxshl 49 36)) 0)) 0 2)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 6 (fxshl 41 36)) 1)) 0 2)))
+         ;; Forged k=7, k=8 (bad wt, OOB slice, empty implicit string, unpacked u32, over-32b / truncated packed u32)
+         (f-k78 (and (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxor (fxshl 72 4) (fxshl 1 11))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxor (fxshl 74 4) (fxshl 99 11))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxshl 74 4)))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxor (fxshl 42 4) (fxshl 1 11))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxor (fxshl 106 4) (fxor (fxshl 3 11) (fxshl 3 35)))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxor (fxshl 6 11) (fxshl 11 35)))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxor (fxshl 1 11) (fxshl 17 35)))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 8 (fxor (fxshl 1 4) (fxshl 74 31))))) 0 1)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 8 (fxor (fxshl 1 4) (fxshl 72 31))) 0)) 0 2)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 8 (fxor (fxshl 1 4) (fxshl 74 31))) -1)) 0 2)
+                     (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 8 (fxor (fxshl 1 4) (fxshl 74 31))) 99)) 0 2)))
+         ;; tx-empty-repeat guards (k=0, existing sentinel preserved, rem<0, exact fit, cap-1, huge k)
+         (rep-ok (and (equal (strbuf-to-str (pw/tx-empty-repeat 100 (strbuf-new 8) "" "a" 0)) "")
+                      (equal (strbuf-to-str (pw/tx-empty-repeat 0 (strbuf-push-str! (strbuf-new 8) "ab") "" "a" 0)) "ab")
+                      (equal (strbuf-to-str (pw/tx-empty-repeat 100 (pw/tx-fail-code (strbuf-new 8) 2) "" "a" 3)) (bytes-byte 2))
+                      (equal (strbuf-to-str (pw/tx-empty-repeat 18 (strbuf-new 8) "" "kids" 2)) "kids {\n}\nkids {\n}\n")
+                      (equal (strbuf-to-str (pw/tx-empty-repeat 17 (strbuf-new 8) "" "kids" 2)) (bytes-byte 1))
+                      (equal (strbuf-to-str (pw/tx-empty-repeat 0 (strbuf-push-str! (strbuf-new 8) "ab") "" "a" 1)) (bytes-byte 1))
+                      (equal (strbuf-to-str (pw/tx-empty-repeat 67108864 (strbuf-new 8) "" "a" 100000000)) (bytes-byte 1)))))
+    (->> tl
+      (ck "pb-tape-to-text handles valid k=8 string, bytes, packed uint32, cap overflow, and empty cap=0"
+          (and (equal r-k8 (res/Ok "s: \"hi\\n\"\nby: \"hi\"\npu: 1\npu: 128\n"))
+               (equal r-k8-cap (res/Err "protobuf: text output exceeds max-bytes"))
+               (equal r-empty (res/Ok ""))))
+      (ck "pb-tape-to-text returns nil on forged bounds, negative word, and unknown tape kinds" f-bounds)
+      (ck "pb-tape-to-text returns nil on forged k=0 submessage headers and missing target type" f-k0)
+      (ck "pb-tape-to-text returns nil on forged k=1/k=2/k=3 scalar tape entries" f-k123)
+      (ck "pb-tape-to-text returns nil on forged k=5/k=6 fixed-width tape entries" f-k56)
+      (ck "pb-tape-to-text returns nil on forged k=7/k=8 slice and packed uint32 tape entries" f-k78)
+      (ck "tx-empty-repeat guards k=0, sentinel preservation, exact/overflow cap, rem<0, and huge k" rep-ok))))
+
+;; Semantic boundary, limit-seal, frame-pop, k7-mask, and error-precedence pins for tape and materialized text paths.
+(def- t-tape-text-bounds ((tl Tally)) -> Tally
+  (let* ((dopt (pb/pb-default-opts))
+         (sc (match (pb/pb-schema-parse (tape-text-schema "" "E")) ((res/Ok x) x) ((res/Err e) (error e))))
+         (sc-p (match (pb/pb-schema-parse "syntax = \"proto3\"; message C { int32 x = 1; string s = 2; } message P { C c = 1; string t = 2; }")
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (sc-q (match (pb/pb-schema-parse "syntax = \"proto3\"; message Q { string a = 1; string b = 17; }")
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (sc-full (match (pb/pb-schema-parse "syntax = \"proto3\"; message Sub { Sub child = 3; repeated Sub kids = 4; Other bad = 5; } message Other { int32 z = 1; }")
+                    ((res/Ok x) x) ((res/Err e) (error e))))
+         (sc-no-other (match (pb/pb-schema-parse "syntax = \"proto3\"; message Sub { Sub child = 3; repeated Sub kids = 4; Sub bad = 5; }")
+                        ((res/Ok x) x) ((res/Err e) (error e))))
+         (sub0 (match (pb/pb-msg-new sc "Sub") ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; Prior field + two empty repeated submessages (total 27 bytes) for exact remaining-capacity check.
+         (m-pref (match (pb/pb-merge-from-bytes sc sub0 (cat (pb-lrec 2 "abc") (pb-lrec 4 "") (pb-lrec 4 "")))
+                   ((res/Ok x) x) ((res/Err e) (error e))))
+         (exp-pref "y: \"abc\"\nkids {\n}\nkids {\n}\n")
+         ;; Escaped last-line string (raw 3 B vs escaped 4 B -> text 10 B) plus tape-active escaped last line.
+         (m-esc (match (pb/pb-merge-from-bytes sc sub0 (pb-lrec 2 "a\nb"))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (exp-esc "y: \"a\\nb\"\n")
+         (w-esc-t (pb-lrec 2 (cat (rep "a" 260) "\n")))
+         (exp-esc-t (cat "y: \"" (rep "a" 260) "\\n\"\n"))
+         ;; Repeated submessage holding only an unknown field record (99: 5).
+         (m-unk (match (pb/pb-merge-from-bytes sc sub0 (pb-lrec 4 (cat (pb/pb-encode-varint (pb/pb-u64 0 (fxshl 99 3))) (bytes-byte 5))))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; Empty repeated submessages under max-fields=10 (10 accepted, 11 rejected) and encode max-depth=0 on 2200.
+         (opt-f10 (pb/pbopts-with-max-fields dopt 10))
+         (m-2200 (match (pb/pb-decode-msg sc "Sub" (unhex "2200")) ((res/Ok x) x) ((res/Err e) (error e))))
+         ;; Parent field after nested message where child shares field 2 with a different name.
+         (w-p (cat (pb-lrec 1 (cat (bytes-byte 8) (bytes-byte 1))) (pb-lrec 2 (rep "p" 260))))
+         (exp-p (cat "c {\n  x: 1\n}\nt: \"" (rep "p" 260) "\"\n"))
+         ;; Odd-length field 1 string with field 17 also declared (guards 4-bit k7 field-number mask).
+         (w-q (pb-lrec 1 (rep "q" 261)))
+         (exp-q (cat "a: \"" (rep "q" 261) "\"\n"))
+         ;; Max-bytes before later unknown message type at top level (cap=20) and nested ind="  " (cap=75, 80).
+         (subf0 (match (pb/pb-msg-new sc-full "Sub") ((res/Ok x) x) ((res/Err e) (error e))))
+         (m-top (match (pb/pb-merge-from-bytes sc-full subf0 (cat (rep (pb-lrec 4 "") 3) (pb-lrec 5 "")))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (m-nest (match (pb/pb-merge-from-bytes sc-full subf0 (pb-lrec 3 (cat (rep (pb-lrec 4 "") 6) (pb-lrec 5 ""))))
+                   ((res/Ok x) x) ((res/Err e) (error e)))))
+    (->> tl
+      (ck "materialized tx-empty-repeat respects prior output bytes at exact max-bytes L and L-1"
+          (and (equal (pb/pb-to-text-opts sc m-pref (pb/pbopts-with-max-bytes dopt (len exp-pref))) (res/Ok exp-pref))
+               (equal (pb/pb-to-text-opts sc m-pref (pb/pbopts-with-max-bytes dopt (fx- (len exp-pref) 1)))
+                      (res/Err "protobuf: text output exceeds max-bytes"))))
+      (ck "tx-quoted-slice reserves escaped length on last-line string at exact max-bytes L and L-1"
+          (and (equal (pb/pb-to-text-opts sc m-esc (pb/pbopts-with-max-bytes dopt (len exp-esc))) (res/Ok exp-esc))
+               (equal (pb/pb-to-text-opts sc m-esc (pb/pbopts-with-max-bytes dopt (fx- (len exp-esc) 1)))
+                      (res/Err "protobuf: text output exceeds max-bytes"))
+               (tape-active? sc "Sub" w-esc-t)
+               (match (pb/pb-decode-msg sc "Sub" w-esc-t)
+                 ((res/Ok mt)
+                  (and (equal (pb/pb-to-text-opts sc mt (pb/pbopts-with-max-bytes dopt (len exp-esc-t))) (res/Ok exp-esc-t))
+                       (equal (pb/pb-to-text-opts sc mt (pb/pbopts-with-max-bytes dopt (fx- (len exp-esc-t) 1)))
+                              (res/Err "protobuf: text output exceeds max-bytes"))))
+                 (_ nil))))
+      (ck "materialized empty-submessage fast path preserves unknown-only repeated items"
+          (equal (pb/pb-to-text sc m-unk) (res/Ok "kids {\n  99: 5\n}\n")))
+      (ck "empty repeated submessage decode arm charges max-fields budget (10 ok, 11 rejected)"
+          (and (match (pb/pb-decode-msg-opts sc "Sub" (rep (pb-lrec 4 "") 10) opt-f10) ((res/Ok _) t) (_ nil))
+               (equal (pb/pb-decode-msg-opts sc "Sub" (rep (pb-lrec 4 "") 11) opt-f10)
+                      (res/Err "protobuf: max fields exceeded"))))
+      (ck "empty repeated submessage decode arm updates seal vdepth so encode enforces max-depth 0"
+          (and (equal (pb/pb-encode-deterministic-opts sc m-2200 (pb/pbopts-with-max-depth dopt 0))
+                      (res/Err "protobuf: max depth exceeded"))
+               (equal (pb/pb-encode-msg-opts sc m-2200 (pb/pbopts-with-max-depth dopt 0))
+                      (res/Err "protobuf: max depth exceeded"))
+               (equal (pb/pb-encode-deterministic-opts sc m-2200 (pb/pbopts-with-max-depth dopt 1))
+                      (res/Ok (unhex "2200")))
+               (equal (pb/pb-encode-msg-opts sc m-2200 (pb/pbopts-with-max-depth dopt 1))
+                      (res/Ok (unhex "2200")))))
+      (ck "tape text frame pop restores parent PbMsgDef when child shares field number 2"
+          (and (tape-active? sc-p "P" w-p) (tape-mat-eq? sc-p "P" w-p dopt)
+               (match (pb/pb-decode-msg sc-p "P" w-p)
+                 ((res/Ok mt) (equal (pb/pb-to-text sc-p mt) (res/Ok exp-p)))
+                 (_ nil))))
+      (ck "tape text k7 4-bit field-number mask keeps odd-length field 1 separate from field 17"
+          (and (tape-active? sc-q "Q" w-q) (tape-mat-eq? sc-q "Q" w-q dopt)
+               (match (pb/pb-decode-msg sc-q "Q" w-q)
+                 ((res/Ok mt) (equal (pb/pb-to-text sc-q mt) (res/Ok exp-q)))
+                 (_ nil))))
+      (ck "max-bytes takes precedence over later unknown message type at caps 20 and 75"
+          (and (equal (pb/pb-to-text-opts sc-no-other m-top (pb/pbopts-with-max-bytes dopt 20))
+                      (res/Err "protobuf: text output exceeds max-bytes"))
+               (equal (pb/pb-to-text-opts sc-no-other m-nest (pb/pbopts-with-max-bytes dopt 20))
+                      (res/Err "protobuf: text output exceeds max-bytes"))
+               (equal (pb/pb-to-text-opts sc-no-other m-nest (pb/pbopts-with-max-bytes dopt 75))
+                      (res/Err "protobuf: text output exceeds max-bytes"))
+               (equal (pb/pb-to-text-opts sc-no-other m-nest (pb/pbopts-with-max-bytes dopt 80))
+                      (res/Err "protobuf: text output exceeds max-bytes")))))))
+
+;; Targeted forged-tape fail-closed checks for truncated packed varints, k3 on uint32, and k7/k8 high length bits.
+(def- t-tape-text-forged-guards ((tl Tally)) -> Tally
+  (let* ((s-src "syntax = \"proto3\";
+message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 upu = 13 [packed = false]; sint64 si64 = 15; }")
+         (sc (match (pb/pb-schema-parse s-src) ((res/Ok x) x) ((res/Err e) (error e))))
+         (md (map-get (pg/pbschema-msgs sc) "M"))
+         (pl (pg/pbschema-fast sc))
+         (src "hi\n0123456789abcdef")
+         (src-tr (unhex "80"))
+         (src-ov (unhex "80808080808080808002")))
+    (->> tl
+      (ck "pb-tape-to-text returns nil on isolated truncated or overlong packed uint32 varint"
+          (and (null (pg/pb-tape-to-text sc md (pbf/make-pbtape src-tr (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxshl 1 11))))) 0 1 pl 0 0) 64))
+               (null (pg/pb-tape-to-text sc md (pbf/make-pbtape src-ov (i64-vec-from-list (list (fxor 7 (fxor (fxshl 98 4) (fxshl 10 11))))) 0 1 pl 0 0) 64))))
+      (ck "pb-tape-to-text returns nil on forged k3 targeting uint32, bool, or sint64"
+          (and (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 104 4)) 1)) 0 2)
+               (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 104 4)) 4294967296)) 0 2)
+               (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 64 4)) 1)) 0 2)
+               (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 3 (fxshl 120 4)) 1)) 0 2)))
+      (ck "pb-tape-to-text returns nil on forged k7 length with bit 23 set past backing string"
+          (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 7 (fxor (fxshl 74 4) (fxshl 8388609 11))))) 0 1))
+      (ck "pb-tape-to-text returns nil on forged k8 length with bits 24..26 set past backing string"
+          (and (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 8 (fxor (fxshl 16777217 4) (fxshl 74 31))) 0)) 0 2)
+               (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 8 (fxor (fxshl 33554433 4) (fxshl 74 31))) 0)) 0 2)
+               (forged-bad? sc md pl src (i64-vec-from-list (list (fxor 8 (fxor (fxshl 67108865 4) (fxshl 74 31))) 0)) 0 2))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -1652,7 +2071,11 @@ message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid =
                        (t-trailing-unknown)
                        (t-wasm-o1-stack-maps-rsub)
                        (t-pack-submid-bounds)
-                       (t-forged-tape-hardening))))
+                       (t-forged-tape-hardening)
+                       (t-tape-text-parity)
+                       (t-tape-text-forged)
+                       (t-tape-text-bounds)
+                       (t-tape-text-forged-guards))))
              (if (null (tally-fails tl))
                (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
                (error (cat "protobuf_test failed (" (str (length (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
