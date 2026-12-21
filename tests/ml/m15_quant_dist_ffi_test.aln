@@ -47,14 +47,105 @@
       nil)
     ok))
 
-;; Builds libalien_ml_rt.so, mock_libcuda.so, mock_libnccl.so, and test_rt_quant_dist.
-(def- build-c-artifacts! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !exec !try)
+;; Minimal portable C helper providing errno EAGAIN check and lazy dlopen mock CUDA calls
+;; so CPU-only runs never depend on libmock_cuda.so at startup.
+(def- qd-test-helper-src () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <dlfcn.h>"
+      "#include <errno.h>"
+      "#include <fcntl.h>"
+      "#include <netinet/in.h>"
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include <sys/socket.h>"
+      "#include <unistd.h>"
+      "int32_t qd_accept_expect_empty(int fd) {"
+      "  int c = accept(fd, NULL, NULL);"
+      "  if (c >= 0) { close(c); return 1; }"
+      "  return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1; }"
+      "static int qd_set_nonblock(int fd) {"
+      "  int fl = fcntl(fd, F_GETFL, 0);"
+      "  return (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) ? -1 : 0; }"
+      "int32_t qd_has_ipv6_loopback(void) {"
+      "  int fd = socket(AF_INET6, SOCK_STREAM, 0);"
+      "  if (fd < 0) { return 0; }"
+      "  struct sockaddr_in6 a; memset(&a, 0, sizeof(a));"
+      "  a.sin6_family = AF_INET6; a.sin6_addr = in6addr_loopback;"
+      "  int ok = (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0) ? 1 : 0;"
+      "  close(fd); return ok; }"
+      "int32_t qd_pick_free_tcp_port(int prefer_v6) {"
+      "  if (prefer_v6) {"
+      "    int fd = socket(AF_INET6, SOCK_STREAM, 0);"
+      "    if (fd >= 0) {"
+      "      int zero = 0; struct sockaddr_in6 a; memset(&a, 0, sizeof(a));"
+      "      a.sin6_family = AF_INET6; a.sin6_addr = in6addr_any;"
+      "      socklen_t al = sizeof(a);"
+      "      int ok = (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) == 0"
+      "                && bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0"
+      "                && getsockname(fd, (struct sockaddr *)&a, &al) == 0);"
+      "      close(fd); if (ok) { return (int32_t)ntohs(a.sin6_port); } } }"
+      "  int fd = socket(AF_INET, SOCK_STREAM, 0);"
+      "  if (fd < 0) { return -1; }"
+      "  struct sockaddr_in a; memset(&a, 0, sizeof(a));"
+      "  a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);"
+      "  socklen_t al = sizeof(a);"
+      "  int ok = (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0"
+      "            && getsockname(fd, (struct sockaddr *)&a, &al) == 0);"
+      "  close(fd); return ok ? (int32_t)ntohs(a.sin_port) : -1; }"
+      "int32_t qd_bind_listener(int ipv6, int loopback, int port, int nonblock, int32_t *out_port) {"
+      "  int fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);"
+      "  if (fd < 0) { return -1; }"
+      "  if (nonblock && qd_set_nonblock(fd) != 0) { close(fd); return -1; }"
+      "  if (ipv6) {"
+      "    int one = 1; struct sockaddr_in6 a; memset(&a, 0, sizeof(a));"
+      "    a.sin6_family = AF_INET6; a.sin6_addr = loopback ? in6addr_loopback : in6addr_any;"
+      "    a.sin6_port = htons((uint16_t)port); socklen_t al = sizeof(a);"
+      "    if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) != 0"
+      "        || bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0"
+      "        || listen(fd, 16) != 0 || getsockname(fd, (struct sockaddr *)&a, &al) != 0) {"
+      "      close(fd); return -1; }"
+      "    if (out_port) { *out_port = (int32_t)ntohs(a.sin6_port); }"
+      "    return fd; }"
+      "  struct sockaddr_in a; memset(&a, 0, sizeof(a));"
+      "  a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);"
+      "  a.sin_port = htons((uint16_t)port); socklen_t al = sizeof(a);"
+      "  if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 16) != 0"
+      "      || getsockname(fd, (struct sockaddr *)&a, &al) != 0) { close(fd); return -1; }"
+      "  if (out_port) { *out_port = (int32_t)ntohs(a.sin_port); }"
+      "  return fd; }"
+      "void *qd_dlopen(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }"
+      "int32_t qd_dlclose(void *h) { return h ? dlclose(h) : 0; }"
+      "int32_t qd_cu_stream_create(void *h, void **out, uint32_t flags) {"
+      "  int32_t (*fn)(void **, uint32_t) = NULL; void *p = dlsym(h, \"cuStreamCreate\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(out, flags); }"
+      "int32_t qd_cu_stream_destroy(void *h, void *s) {"
+      "  int32_t (*fn)(void *) = NULL; void *p = dlsym(h, \"cuStreamDestroy_v2\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(s); }"
+      "int32_t qd_cu_begin_capture(void *h, void *s, int32_t mode) {"
+      "  int32_t (*fn)(void *, int32_t) = NULL; void *p = dlsym(h, \"cuStreamBeginCapture_v2\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(s, mode); }"
+      "int32_t qd_cu_end_capture(void *h, void *s, void **g) {"
+      "  int32_t (*fn)(void *, void **) = NULL; void *p = dlsym(h, \"cuStreamEndCapture\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(s, g); }"
+      "int32_t qd_cu_graph_destroy(void *h, void *g) {"
+      "  int32_t (*fn)(void *) = NULL; void *p = dlsym(h, \"cuGraphDestroy\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(g); }")
+    "\n"))
+
+;; Builds libalien_ml_rt.so, libmock_cuda.so, mock_libnccl.so, libqd_test_helper.so, and m15_quant_dist_cabi_test.
+(def- build-c-artifacts! ((cc str) (alien-bin str) (tmp str)) -> (pair bool (list str)) (!io !fs !exec !try)
   (let* ((lib-dir (sh/path-join tmp "lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" lib-dir) ""))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
-         (mock-cu (sh/path-join tmp "mock_libcuda.so"))
+         (mock-cu (sh/path-join lib-dir "libmock_cuda.so"))
          (mock-nc (sh/path-join tmp "mock_libnccl.so"))
-         (test-bin (sh/path-join tmp "test_rt_quant_dist"))
+         (hlp-c (sh/path-join tmp "qd_test_helper.c"))
+         (hlp-so (sh/path-join lib-dir "libqd_test_helper.so"))
+         (_wh (write-file hlp-c (qd-test-helper-src)))
+         (test-obj (sh/path-join tmp "m15_quant_dist_cabi_test.o"))
+         (test-bin (sh/path-join tmp "m15_quant_dist_cabi_test"))
          (ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath tmp))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
@@ -69,7 +160,7 @@
                                                             "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
                                                       (c-libs))))
                               nil nil)))
-         (ok2 (run-step! "build mock_libcuda.so"
+         (ok2 (run-step! "build libmock_cuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
                          nil nil))
@@ -77,15 +168,23 @@
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libnccl.c" "-o" mock-nc "-lm")
                          nil nil))
-         (ok4 (run-step! "build test_rt_quant_dist"
-                         (append (list cc "-O2")
-                                 (append (c-flags)
-                                         (append (list "-Iext/ml" "ext/ml/test_rt_quant_dist.c"
-                                                       "-L" lib-dir "-lalien_ml_rt"
-                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
-                                                 (c-libs))))
-                         nil nil)))
-    (cons (and ok1 ok2 ok3 ok4) (list lib-dir mock-cu mock-nc test-bin))))
+         (ok3b (run-step! "build libqd_test_helper.so"
+                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                "-fPIC" "-shared" hlp-c "-o" hlp-so "-ldl")
+                          nil nil))
+         (ok4a (run-step! "compile Pure-Alien m15_quant_dist_cabi_test.aln"
+                          (list alien-bin "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/m15_quant_dist_cabi_test.aln"
+                                "--out-obj" test-obj)
+                          nil nil))
+         (ok4 (and ok4a
+                   (run-step! "link Pure-Alien m15_quant_dist_cabi_test"
+                              (append (list cc test-obj
+                                            "-L" lib-dir "-lalien_ml_rt" "-lqd_test_helper"
+                                            (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
+                                      (c-libs))
+                              nil nil))))
+    (cons (and ok1 ok2 ok3 ok3b ok4) (list lib-dir mock-cu mock-nc test-bin))))
 
 ;; Alien source for the --link-exe driver testing rtf-quant-matmul and ml.cuda_dist_ffi.
 (def- alien-driver-source () -> str
@@ -299,11 +398,11 @@
        "  int64_t t0=rt_fx_now_ns(); bool wok=rt_dma_wait_u64(&ctr,1,(uint64_t)t0+500000000ull,&stop,&fault);\n"
        "  int64_t dt_ms=(rt_fx_now_ns()-t0)/1000000LL; pthread_join(th,NULL);\n"
        "  if(wok || dt_ms>=250) return 2;\n"
-       "  if(!rt_dma_shm_name_ok(\"/alien-ok\") || rt_dma_shm_name_ok(\"noslash\") || rt_dma_shm_name_ok(\"/a/b\") || rt_dma_shm_name_ok(\"/\") || rt_dma_shm_name_ok(\"\") || rt_dma_shm_name_ok(\"//x\")) return 30;\n"
+       "  if(!rt_dma_shm_name_ok(\"/alien-ok\",\"/alien-\") || rt_dma_shm_name_ok(\"noslash\",\"/alien-\") || rt_dma_shm_name_ok(\"/alien-a/b\",\"/alien-\") || rt_dma_shm_name_ok(\"/alien-//x\",\"/alien-\") || rt_dma_shm_name_ok(\"/a/b\",\"/alien-\") || rt_dma_shm_name_ok(\"/\",\"/alien-\") || rt_dma_shm_name_ok(\"\",\"/alien-\") || rt_dma_shm_name_ok(\"//x\",\"/alien-\")) return 30;\n"
        "  RtState *st=(RtState*)calloc(1,sizeof(RtState)); st->is_cuda=true; st->cu.loaded=true;\n"
        "  st->cu.cuMemcpyDtoHAsync_v2=s_d2h; st->cu.cuMemcpyHtoDAsync_v2=s_h2d; st->cu.cuStreamSynchronize=s_sync;\n"
        "  st->cu.cuMemcpyDtoH_v2=s_d2hs; st->cu.cuLaunchKernel=s_lch; g_hrg.wait64=s_w64; g_hrg.write64=s_w64; g_nccl.loaded=true; g_nccl.ncclCommDestroy=s_cd;\n"
-       "  RtDmaChan *c=&g_dma[0]; memset(c,0,sizeof(*c)); c->state=c->cp_state=RT_DMA_READY; c->W=4; c->rank=1;\n"
+       "  RtDmaChan *c=&g_dma[0]; memset(c,0,sizeof(*c)); c->state=c->cp_state=RT_DMA_READY; c->st=st; c->W=4; c->rank=1;\n"
        "  RtDistGroup *pg=&g_dist_groups[0]; memset(pg,0,sizeof(*pg)); pg->active=true; pg->owner=g_rt_reg_owner;\n"
        "  pg->pg_id=0; pg->rank=1; pg->world_size=4; pg->is_nccl=true; pg->nccl_comm=(ncclComm_t)(uintptr_t)0x1234;\n"
        "  pg->timeout_ms=2000; pg->send_fd=pg->recv_fd=-1;\n"
@@ -468,7 +567,7 @@
        "  char *rs_fast[13]={\"V1\",\"6\",\"RMS_RES\",hs[14],hs[16],\"0\",hs[17],\"0\",hs[15],\"0\",\"4\",\"4096\",\"1e39\"};\n"
        "  char *wn_max[10]={\"V1\",\"7\",\"RMSNORM_FWD\",hs[14],\"0\",hs[15],\"0\",\"4\",\"4096\",\"3.4e38\"};\n"
        "  if(rt_xf_norm_fwd(st,0,wn_nar,10,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 38;\n"
-       "  if(rt_xf_norm_fwd(st,0,wn_inf,10,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 39;\n"
+       "  if(rt_xf_norm_fwd(st,0,wn_inf,10,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_PARSE\")!=0) return 39;\n"
        "  if(rt_xf_norm_fwd(st,2,ln_nar,13,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 40;\n"
        "  if(rt_xf_norm_fwd(st,1,rs_fast,13,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 41;\n"
        "  if(!rt_xf_norm_fwd(st,0,wn_max,10,ec,eb,sizeof(eb))) return 42;\n"
@@ -483,7 +582,8 @@
          (_w (write-file cpath (cat (fp4-b128-c-src-p1) (fp4-b128-c-src-p2))))
          (ok1 (run-step! "compile FP4/Br=128/wide-RMSNorm C11 guard probe"
                          (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
-                               "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                               "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                               (cat "-I" (sh/realpath tmp)) "-Iext/ml"
                                cpath "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c"
                                "-o" bpath "-lpthread" "-ldl" "-lm")
                          nil nil)))
@@ -502,7 +602,7 @@
        (sh/with-temp-dir
          "m15_quant_dist_ffi"
          (lambda (tmp)
-           (let* ((built (build-c-artifacts! cc tmp))
+           (let* ((built (build-c-artifacts! cc alien-bin tmp))
                   (ok-build (car built))
                   (paths (cdr built))
                   (lib-dir (at paths 0))
@@ -511,9 +611,10 @@
                   (test-bin (at paths 3))
                   (nccl-log (sh/path-join tmp "mock_nccl.log"))
                   (ok-c (and ok-build
-                             (run-step! "run test_rt_quant_dist (CPU + Mock CUDA/NCCL)"
+                             (run-step! "run Pure-Alien m15_quant_dist_cabi_test (CPU + Mock CUDA/NCCL)"
                                         (list test-bin mock-cu mock-nc nccl-log)
-                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
+                                              (cons "QD_TEST_TMPDIR" tmp))
                                         t)))
                   (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp)))
                   (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc tmp)))

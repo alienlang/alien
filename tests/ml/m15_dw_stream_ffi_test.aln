@@ -1,0 +1,336 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_dw_stream_ffi_test.aln
+;;; End-to-end Pure-Alien FFI + whitebox host test suite for ALDW streaming dataloader
+;;; (ext/ml/rt_dw_stream.h / ext/ml/rt_dw_stream.c).
+;;; Replaces ext/ml/test_rt_dw_stream.c with full CPU + live-CUDA (honoring RT_DW_REQUIRE_CUDA=1),
+;;; custom-source, and whitebox faulted-CUDA-cleanup/zero-length-RAW-decode coverage.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Resolves the C11 compiler command token list (supporting multiword CC overrides like "ccache gcc").
+;; Returns nil when no usable compiler is found.
+(def- find-cc-cmd () -> (list str) (!io !fs-ro !exec)
+  (let ((env-cc (s/trim (sh/getenv-or "CC" ""))))
+    (cond
+      ((fx> (len env-cc) 0)
+       (let* ((toks (s/split-ws env-cc))
+              (exe (if (null toks) "" (car toks))))
+         (if (and (fx> (len exe) 0) (or (sh/exec-p exe) (sh/which exe))) toks nil)))
+      ((sh/which "cc") (list "cc"))
+      ((sh/which "gcc") (list "gcc"))
+      ((sh/which "clang") (list "clang"))
+      (t nil))))
+
+;; Returns true when running on macOS/Darwin.
+(def- darwin-p () -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (and (fx= (at r 0) 0) (s/contains (at r 1) "Darwin"))))
+
+;; Finds the Alien compiler binary (ALIEN_BIN, build/alien, or PATH), or "" if absent.
+(def- find-alien () -> str (!io !fs-ro !exec)
+  (let ((env-bin (sh/getenv-or "ALIEN_BIN" "")))
+    (cond
+      ((and (fx> (len env-bin) 0) (sh/exec-p env-bin)) env-bin)
+      ((sh/exec-p "build/alien") "build/alien")
+      ((sh/which "alien") (let ((w (sh/which "alien"))) (if (stringp w) w "")))
+      (t ""))))
+
+;; Runs one command, relaying stdout/stderr on failure or when show-out is true.
+(def- run-step! ((label str) (cmd (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
+  (let* ((r (sh/exec-env env cmd ""))
+         (ok (fx= (at r 0) 0)))
+    (if (and ok show-out (fx> (len (at r 1)) 0)) (print (s/trim-right (at r 1))) nil)
+    (if ok
+      t
+      (progn
+        (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) "):"))
+        (if (fx> (len (at r 1)) 0) (print-err (at r 1)) nil)
+        (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+        nil))))
+
+;; Minimal C ABI pointer-shim forwarding by-value rt_dw_source_t, custom vtables, atomic write, and dlopen libcuda.
+(def- dw-abi-shim-src () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include \"rt_dw_stream.h\""
+      "#include <dlfcn.h>"
+      "#include <errno.h>"
+      "#include <fcntl.h>"
+      "#include <sched.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <time.h>"
+      "#include <unistd.h>"
+      "int32_t dw_shim_dense_ref(uint32_t xb, uint32_t mb, uint32_t ib) {"
+      "  float x, m, inv; memcpy(&x,&xb,4); memcpy(&m,&mb,4); memcpy(&inv,&ib,4);"
+      "  return (int32_t)rt_dw_dense_ref(x, m, inv); }"
+      "uint64_t dw_shim_hash_ref(uint64_t id, uint64_t seed, uint64_t rows) { return rt_dw_hash_ref(id, seed, rows); }"
+      "void dw_shim_uhm_ref(int64_t *o, size_t m, const int64_t *ids, size_t n) { rt_dw_uhm_ref(o, m, ids, n); }"
+      "int dw_shim_start(rt_dw_stream_t *st) { return rt_dw_stream_start(st); }"
+      "int dw_shim_acquire(rt_dw_stream_t *st, uint64_t s, rt_dw_gpu_slab_t *o) { return rt_dw_stream_acquire_gpu_batch(st, s, o); }"
+      "int dw_shim_release(rt_dw_stream_t *st, const rt_dw_gpu_slab_t *s) { return rt_dw_stream_release_gpu_batch(st, s); }"
+      "int dw_shim_destroy(rt_dw_stream_t *st) { return rt_dw_stream_destroy(st); }"
+      "int dw_shim_open_file(const char *p, rt_dw_source_t *o) { *o = rt_dw_source_file_open(p); return o->read_batch ? 0 : -1; }"
+      "int dw_shim_open_fd(int fd, rt_dw_source_t *o) { *o = rt_dw_source_fd_open(fd); return o->read_batch ? 0 : -1; }"
+      "int dw_shim_open_mem(const void *b, size_t n, rt_dw_source_t *o) { *o = rt_dw_source_mem_open(b, n); return o->read_batch ? 0 : -1; }"
+      "void dw_shim_close_src(rt_dw_source_t *s) { if (s && s->close) { s->close(s->ctx); } }"
+      "int dw_shim_stream_create(rt_dw_stream_t **out, const rt_dw_source_t *s, const rt_dw_stream_config_t *c) {"
+      "  return rt_dw_stream_create(out, *s, c); }"
+      "int dw_shim_fd_nonblock(int fd) { int fl = fcntl(fd, F_GETFL, 0); return fl < 0 ? -1 : ((fl & O_NONBLOCK) ? 1 : 0); }"
+      "int32_t dw_shim_yield(void) { sched_yield(); return 0; }"
+      "int32_t dw_shim_write_all(int fd, const uint8_t *p, size_t len, size_t frag) {"
+      "  while (len > 0) {"
+      "    size_t chunk = len < frag ? len : frag;"
+      "    ssize_t n = write(fd, p, chunk);"
+      "    if (n < 0) { if (errno == EINTR) { continue; } return -1; }"
+      "    if (n == 0) { return -1; }"
+      "    p += (size_t)n; len -= (size_t)n; }"
+      "  return 0; }"
+      "double dw_shim_now_sec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }"
+      "typedef struct { uint8_t data[1024]; size_t len; int reads, rewinds, closes, borrow, terminal; } DwCustom;"
+      "static int c_read(void *a, uint8_t *sc, size_t cap, int stop, const uint8_t **f, size_t *n) {"
+      "  DwCustom *c = (DwCustom *)a; if (stop < 0 || c->len > cap) { return RT_DW_INVALID; }"
+      "  if (c->reads++) { memset(c->data, 0, c->len); return c->terminal; }"
+      "  if (!c->borrow) { memcpy(sc, c->data, c->len); }"
+      "  *f = c->borrow ? c->data : sc; *n = c->len; return RT_DW_OK; }"
+      "static int c_rewind(void *a) { ++((DwCustom *)a)->rewinds; return RT_DW_IO; }"
+      "static void c_close(void *a) { ++((DwCustom *)a)->closes; }"
+      "void dw_shim_custom_open(const uint8_t *d, size_t n, int borrow, int term, rt_dw_source_t *o, void **fx) {"
+      "  DwCustom *c = (DwCustom *)calloc(1, sizeof(*c)); memcpy(c->data, d, n); c->len = n; c->borrow = borrow; c->terminal = term;"
+      "  *o = (rt_dw_source_t){ c_read, c_rewind, c_close, c }; *fx = c; }"
+      "void dw_shim_custom_stats(const void *fx, int *rd, int *rw, int *cl) {"
+      "  const DwCustom *c = (const DwCustom *)fx; *rd = c->reads; *rw = c->rewinds; *cl = c->closes; }"
+      "void dw_shim_custom_free(void *fx) { free(fx); }"
+      "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext; typedef void *CUstream; typedef uint64_t CUdeviceptr;"
+      "typedef struct {"
+      "  void *drv; CUdevice dev; CUstream work[2];"
+      "  CUresult (*cuDevicePrimaryCtxRelease_v2)(CUdevice);"
+      "  CUresult (*cuCtxSetCurrent)(CUcontext);"
+      "  CUresult (*cuStreamSynchronize)(CUstream);"
+      "  CUresult (*cuStreamDestroy_v2)(CUstream);"
+      "  CUresult (*cuMemHostAlloc)(void **, size_t, unsigned);"
+      "  CUresult (*cuMemFreeHost)(void *);"
+      "  CUresult (*cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);"
+      "} DwCuda;"
+      "static int skip_msg(void *drv, char *why, size_t sz, const char *m) {"
+      "  if (why && sz) { snprintf(why, sz, \"%s\", m); } if (drv) { dlclose(drv); } return 0; }"
+      "int32_t dw_shim_cuda_init(void **out, uint64_t *s0, uint64_t *s1, char *why, size_t why_sz) {"
+      "  void *drv = dlopen(\"libcuda.so.1\", RTLD_NOW | RTLD_LOCAL);"
+      "  if (!drv) { return skip_msg(NULL, why, why_sz, \"libcuda.so.1 not found\"); }"
+      "  CUresult (*cuInit)(unsigned); CUresult (*cuDeviceGetCount)(int *); CUresult (*cuDeviceGet)(CUdevice *, int);"
+      "  CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice); CUresult (*cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);"
+      "  CUresult (*cuStreamCreate)(CUstream *, unsigned);"
+      "  DwCuda *h = (DwCuda *)calloc(1, sizeof(*h)); if (!h) { dlclose(drv); return -1; } h->drv = drv;"
+      "#define LSYM(fn, dst) do { void *p = dlsym(drv, #fn); if (!p) { free(h); return skip_msg(drv, why, why_sz, #fn \" not found\"); } memcpy(&(dst), &p, sizeof(p)); } while (0)"
+      "  LSYM(cuInit, cuInit); LSYM(cuDeviceGetCount, cuDeviceGetCount); LSYM(cuDeviceGet, cuDeviceGet);"
+      "  LSYM(cuDeviceGetAttribute, cuDeviceGetAttribute); LSYM(cuDevicePrimaryCtxRetain, cuDevicePrimaryCtxRetain);"
+      "  LSYM(cuDevicePrimaryCtxRelease_v2, h->cuDevicePrimaryCtxRelease_v2); LSYM(cuCtxSetCurrent, h->cuCtxSetCurrent);"
+      "  LSYM(cuStreamCreate, cuStreamCreate); LSYM(cuStreamSynchronize, h->cuStreamSynchronize);"
+      "  LSYM(cuStreamDestroy_v2, h->cuStreamDestroy_v2); LSYM(cuMemHostAlloc, h->cuMemHostAlloc);"
+      "  LSYM(cuMemFreeHost, h->cuMemFreeHost); LSYM(cuMemcpyDtoHAsync_v2, h->cuMemcpyDtoHAsync_v2);"
+      "#undef LSYM"
+      "  int cnt = 0; CUdevice dev = -1;"
+      "  if (cuInit(0) == 0 && cuDeviceGetCount(&cnt) == 0) {"
+      "    for (int i = 0; i < cnt; ++i) { int maj = 0; CUdevice d = 0;"
+      "      if (cuDeviceGet(&d, i) != 0 || cuDeviceGetAttribute(&maj, 75, d) != 0) { free(h); dlclose(drv); return -1; }"
+      "      if (maj >= 8) { dev = d; break; } } }"
+      "  if (dev < 0) { free(h); return skip_msg(drv, why, why_sz, \"no sm_80+ device available\"); }"
+      "  CUcontext ctx = NULL; h->dev = dev;"
+      "  if (cuDevicePrimaryCtxRetain(&ctx, dev) != 0) { free(h); dlclose(drv); return -1; }"
+      "  if (h->cuCtxSetCurrent(ctx) != 0 || cuStreamCreate(&h->work[0], 1) != 0 || cuStreamCreate(&h->work[1], 1) != 0) {"
+      "    if (h->work[0]) { h->cuStreamDestroy_v2(h->work[0]); }"
+      "    h->cuCtxSetCurrent(NULL); h->cuDevicePrimaryCtxRelease_v2(dev); free(h); dlclose(drv); return -1; }"
+      "  *out = h; *s0 = (uint64_t)(uintptr_t)h->work[0]; *s1 = (uint64_t)(uintptr_t)h->work[1]; return 1; }"
+      "int32_t dw_shim_cuda_host_alloc(void *p, void **out, size_t n) { return ((DwCuda *)p)->cuMemHostAlloc(out, n, 0); }"
+      "int32_t dw_shim_cuda_host_free(void *p, void *m) { return ((DwCuda *)p)->cuMemFreeHost(m); }"
+      "int32_t dw_shim_cuda_dtoh_async(void *p, void *dst, uint64_t src, size_t n, uint64_t s) {"
+      "  return ((DwCuda *)p)->cuMemcpyDtoHAsync_v2(dst, (CUdeviceptr)src, n, (CUstream)(uintptr_t)s); }"
+      "int32_t dw_shim_cuda_fini(void *p) {"
+      "  DwCuda *h = (DwCuda *)p; int ok = 0;"
+      "  for (int k = 0; k < 2; ++k) {"
+      "    if (h->cuStreamSynchronize(h->work[k]) != 0) { ok = -1; }"
+      "    if (h->cuStreamDestroy_v2(h->work[k]) != 0) { ok = -1; } }"
+      "  if (h->cuCtxSetCurrent(NULL) != 0) { ok = -1; }"
+      "  if (h->cuDevicePrimaryCtxRelease_v2(h->dev) != 0) { ok = -1; }"
+      "  dlclose(h->drv); free(h); return ok; }")
+    "\n"))
+
+;; Minimal whitebox C11 probe covering internal rt_dw_stream.c guards: zero-len RAW decode & faulted CUDA cleanup.
+(def- dw-whitebox-probe-src () -> str
+  (string-join
+    (list
+      "#ifndef _GNU_SOURCE"
+      "#define _GNU_SOURCE"
+      "#endif"
+      "#include \"rt_dw_stream.c\""
+      "#include <stdio.h>"
+      "#include <sched.h>"
+      "#include <time.h>"
+      "#define CK(x) do { if (!(x)) { fprintf(stderr, \"FAIL whitebox %d: %s\\n\", __LINE__, #x); return 1; } } while (0)"
+      "static double wb_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }"
+      "static unsigned mf_slabs, mf_stage, mf_host, sd_calls, mu_calls, ed_calls;"
+      "static bool m_dead; static CUcontext m_ctx = (CUcontext)(uintptr_t)0x1234;"
+      "static const CUdeviceptr m_slabs = (CUdeviceptr)0x100000, m_stage = (CUdeviceptr)0x200000;"
+      "static CUresult m_getctx(CUcontext *o) { if (m_dead) { return 1; } *o = m_ctx; return CUDA_SUCCESS; }"
+      "static CUresult m_evrec(CUevent e, CUstream s) { (void)e; (void)s; return 1; }"
+      "static CUresult m_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+      "static CUresult m_mfree(CUdeviceptr p) { if (p == m_slabs) { ++mf_slabs; } else if (p == m_stage) { ++mf_stage; } return CUDA_SUCCESS; }"
+      "static CUresult m_hfree(void *p) { ++mf_host; free(p); return CUDA_SUCCESS; }"
+      "static CUresult m_sdest(CUstream s) { (void)s; ++sd_calls; return CUDA_SUCCESS; }"
+      "static CUresult m_munl(CUmodule m) { (void)m; ++mu_calls; return CUDA_SUCCESS; }"
+      "static CUresult m_edest(CUevent e) { (void)e; ++ed_calls; return CUDA_SUCCESS; }"
+      "static void put_le(uint8_t *p, uint64_t x, unsigned w) { for (unsigned i = 0; i < w; ++i) p[i] = (uint8_t)(x >> (8u * i)); }"
+      "int main(void) {"
+      "  uint8_t r4[4] = {1,2,3,4}, ro[4] = {0};"
+      "  CK(dw_decode_column(NULL, 0, 4, RT_DW_RAW, false, NULL, 0));"
+      "  CK(!dw_decode_column(NULL, 1, 4, RT_DW_RAW, false, r4, 4));"
+      "  CK(!dw_decode_column(ro, 1, 4, RT_DW_RAW, false, NULL, 4));"
+      "  CK(!dw_decode_column(ro, 1, 0, RT_DW_RAW, false, r4, 0));"
+      "  uint8_t zf[RT_DW_HEADER_BYTES + 4] = {0};"
+      "  rt_dw_stream_config_t c = {.batch_size=2, .backend=RT_DW_CPU, .sparse_offset_dtype=RT_FFI_I32, .max_frame_bytes=sizeof(zf)};"
+      "  put_le(zf+0, RT_DW_MAGIC, 4); put_le(zf+4, 1, 4); put_le(zf+8, RT_DW_HEADER_BYTES, 4);"
+      "  put_le(zf+12, RT_DW_OFFSET_I32, 4); put_le(zf+16, 2, 4); put_le(zf+56, sizeof(zf), 8);"
+      "  put_le(zf+64, RT_DW_HEADER_BYTES, 8); put_le(zf+72, RT_DW_HEADER_BYTES, 8);"
+      "  for (unsigned col = 2; col < RT_DW_COLUMNS; ++col) put_le(zf + 64 + col * 8, sizeof(zf), 8);"
+      "  for (unsigned dead = 0; dead < 2; ++dead) {"
+      "    rt_dw_stream_t *st = NULL;"
+      "    CK(rt_dw_stream_create(&st, rt_dw_source_mem_open(zf, sizeof(zf)), &c) == RT_DW_OK);"
+      "    CK(rt_dw_stream_start(st) == RT_DW_OK);"
+      "    rt_dw_gpu_slab_t v; int rc; double dl = wb_now() + 10.0;"
+      "    while ((rc = rt_dw_stream_acquire_gpu_batch(st, 0, &v)) == RT_DW_AGAIN) { CK(wb_now() < dl); sched_yield(); }"
+      "    CK(rc == RT_DW_OK);"
+      "    mf_slabs = mf_stage = mf_host = sd_calls = mu_calls = ed_calls = 0; m_dead = dead != 0;"
+      "    pthread_mutex_lock(&st->mutex);"
+      "    void *saved_hr = st->host_ring;"
+      "    st->cu.lib = dlopen(NULL, RTLD_NOW | RTLD_LOCAL); CK(st->cu.lib != NULL);"
+      "    st->cu.ctx = m_ctx; st->cu.slabs = m_slabs; st->cu.stage = m_stage;"
+      "    st->cu.copy = (CUstream)(uintptr_t)0x3000; st->cu.module = (CUmodule)(uintptr_t)0x4000;"
+      "    st->cu.input_done = (CUevent)(uintptr_t)0x5000;"
+      "    st->output[0].ready = (CUevent)(uintptr_t)0x5001; st->output[1].ready = (CUevent)(uintptr_t)0x5002;"
+      "    st->cu.cuCtxGetCurrent = m_getctx; st->cu.cuEventRecord = m_evrec; st->cu.cuStreamSynchronize = m_sync;"
+      "    st->cu.cuMemFree = m_mfree; st->cu.cuMemFreeHost = m_hfree; st->cu.cuStreamDestroy = m_sdest;"
+      "    st->cu.cuModuleUnload = m_munl; st->cu.cuEventDestroy = m_edest;"
+      "    pthread_mutex_unlock(&st->mutex);"
+      "    CK(rt_dw_stream_release_gpu_batch(st, &v) == RT_DW_CUDA_ERROR);"
+      "    pthread_mutex_lock(&st->mutex); while (!st->finished) pthread_cond_wait(&st->change, &st->mutex);"
+      "    int fin = st->final_status; pthread_mutex_unlock(&st->mutex);"
+      "    CK(fin == RT_DW_CUDA_ERROR);"
+      "    CK(rt_dw_stream_acquire_gpu_batch(st, 0, &v) == RT_DW_CUDA_ERROR);"
+      "    CK(rt_dw_stream_destroy(st) == RT_DW_CUDA_ERROR);"
+      "    CK(mf_slabs == 0);"
+      "    if (!dead) { CK(mf_host == 1 && mf_stage == 1 && sd_calls == 1 && mu_calls == 1 && ed_calls == 2); }"
+      "    else { CK(mf_host == 0 && mf_stage == 0 && sd_calls == 0 && mu_calls == 0 && ed_calls == 0); free(saved_hr); }"
+      "  }"
+      "  puts(\"[PASS] faulted CUDA release/destroy quarantine & zero-len RAW decode\"); return 0; }")
+    "\n"))
+
+;; Resolves prebuilt libalien_ml_rt (.so on both Linux and Darwin per Makefile, or .dylib fallback).
+;; Fails closed if ALIEN_ML_RT_LIBDIR is explicitly set but the library is missing.
+(def- resolve-prebuilt-rt ((env-ld str)) -> str (!io !fs-ro !exec)
+  (let ((so-p (sh/path-join env-ld "libalien_ml_rt.so"))
+        (dy-p (sh/path-join env-ld "libalien_ml_rt.dylib")))
+    (cond
+      ((sh/file-p so-p) (sh/realpath so-p))
+      ((sh/file-p dy-p) (sh/realpath dy-p))
+      (t ""))))
+
+;; Builds and runs Pure-Alien m15_dw_stream_cabi_test + whitebox probe in tmp.
+(def- run-dw-stream-suite! ((cc-cmd (list str)) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((is-darwin (darwin-p))
+         (sh-ext (if is-darwin ".dylib" ".so"))
+         (sh-flag (if is-darwin "-dynamiclib" "-shared"))
+         (rt-so (sh/path-join tmp (cat "libdw_rt" sh-ext)))
+         (shim-c (sh/path-join tmp "dw_abi_shim.c"))
+         (shim-so (sh/path-join tmp (cat "libdw_abi_shim" sh-ext)))
+         (test-obj (sh/path-join tmp "m15_dw_stream_cabi_test.o"))
+         (test-bin (sh/path-join tmp "m15_dw_stream_cabi_test"))
+         (wb-c (sh/path-join tmp "dw_whitebox.c"))
+         (wb-bin (sh/path-join tmp "dw_whitebox"))
+         (_w1 (write-file shim-c (dw-abi-shim-src)))
+         (_w2 (write-file wb-c (dw-whitebox-probe-src)))
+         (raw-ld (sh/getenv "ALIEN_ML_RT_LIBDIR"))
+         (want-prebuilt (stringp raw-ld))
+         (env-ld (if (stringp raw-ld) (s/trim raw-ld) ""))
+         (prebuilt-file (if (and want-prebuilt (fx> (len env-ld) 0)) (resolve-prebuilt-rt env-ld) "")))
+    (if (and want-prebuilt (fx= (len prebuilt-file) 0))
+      (progn
+        (print-err (cat "[FAIL] ALIEN_ML_RT_LIBDIR=\"" env-ld "\" set but libalien_ml_rt.{so,dylib} not found"))
+        nil)
+      (let* ((rt-dir (if want-prebuilt (sh/realpath env-ld) tmp))
+             (rt-link (if want-prebuilt (list prebuilt-file) (list (cat "-L" tmp) "-ldw_rt")))
+             (rt-id-flags (if is-darwin (list "-install_name" "@rpath/libdw_rt.dylib") nil))
+             (shim-id-flags (if is-darwin (list "-install_name" "@rpath/libdw_abi_shim.dylib") nil))
+             (ok-rt (if want-prebuilt
+                      t
+                      (run-step! "build libdw_rt"
+                                 (append cc-cmd
+                                         (append (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                                       "-Wall" "-Wextra" "-Werror" "-fPIC" sh-flag "-Iext/ml")
+                                                 (append rt-id-flags
+                                                         (list "ext/ml/rt_dw_stream.c" "-o" rt-so "-pthread" "-ldl" "-lm"))))
+                                 nil nil)))
+             (ok-shim (and ok-rt
+                           (run-step! "build libdw_abi_shim"
+                                      (append cc-cmd
+                                              (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                                            "-fPIC" sh-flag "-Iext/ml")
+                                                      (append shim-id-flags
+                                                              (append (list shim-c)
+                                                                      (append rt-link
+                                                                              (list (cat "-Wl,-rpath," rt-dir)
+                                                                                    "-o" shim-so "-pthread" "-ldl" "-lm"))))))
+                                      nil nil)))
+             (ok-obj (and ok-shim
+                          (run-step! "compile Pure-Alien m15_dw_stream_cabi_test.aln"
+                                     (list alien "-O2" "--lib-dir" "lib"
+                                           "--file" "tests/ml/m15_dw_stream_cabi_test.aln"
+                                           "--out-obj" test-obj)
+                                     nil nil)))
+             (ok-bin (and ok-obj
+                          (run-step! "link Pure-Alien m15_dw_stream_cabi_test"
+                                     (append cc-cmd
+                                             (append (list test-obj (cat "-L" tmp) "-ldw_abi_shim")
+                                                     (append rt-link
+                                                             (list (cat "-Wl,-rpath," tmp)
+                                                                   (cat "-Wl,-rpath," rt-dir)
+                                                                   "-pthread" "-ldl" "-lm" "-o" test-bin))))
+                                     nil nil)))
+             (ok-run (and ok-bin
+                          (run-step! "run Pure-Alien m15_dw_stream_cabi_test"
+                                     (list test-bin)
+                                     (list (cons "DW_TEST_TMPDIR" tmp))
+                                     t)))
+             (ok-wbc (and ok-run
+                          (run-step! "build rt_dw_stream whitebox probe"
+                                     (append cc-cmd
+                                             (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml" wb-c
+                                                   "-o" wb-bin "-pthread" "-ldl" "-lm"))
+                                     nil nil)))
+             (ok-wbr (and ok-wbc
+                          (run-step! "run rt_dw_stream whitebox probe" (list wb-bin) nil t))))
+        ok-wbr))))
+
+;; Entrypoint: runs the ALDW Pure-Alien FFI + whitebox verification suite (failing closed if RT_DW_REQUIRE_CUDA=1).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc-cmd (find-cc-cmd))
+        (alien (find-alien))
+        (req-cuda (equal (sh/getenv-or "RT_DW_REQUIRE_CUDA" "") "1")))
+    (cond
+      ((null cc-cmd)
+       (if req-cuda
+         (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but no usable C11 compiler found") 1)
+         (progn (print "[SKIP] m15_dw_stream_ffi_test: no C11 compiler found") 0)))
+      ((fx= (len alien) 0)
+       (if req-cuda
+         (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but alien compiler binary not found") 1)
+         (progn (print "[SKIP] m15_dw_stream_ffi_test: alien compiler binary not found") 0)))
+      (t
+       (let ((ok (sh/with-temp-dir "alien_m15_dw_stream_"
+                                   (lambda (tmp) (run-dw-stream-suite! cc-cmd alien tmp)))))
+         (if ok
+           (progn (print "M15_DW_STREAM_FFI_OK") 0)
+           1))))))
