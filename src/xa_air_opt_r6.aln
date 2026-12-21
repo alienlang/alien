@@ -2559,7 +2559,7 @@
         xa-air-opt-r4-hoist-i32-rng-fn
         xa-air-r8-cd-strided-bce-fn
         xa-air-opt-r6-neg-idx-dom-fn
-        xa-air-opt-r2h-all-fn xa-air-opt-r10-post-dsb-sink-fn xa-air-opt-off-ult-norm-fn))))
+        xa-air-opt-r2h-all-fn xa-air-opt-r10-post-dsb-sink-fn xa-air-opt-off-ult-norm-fn xa-air-opt-w154-fn))))
 ;; Apply `xa-air-opt-r10-post-mod-one` across module functions (parallel when >= 8 fns).
 (def xa-air-opt-r10-post-mod-fns (fns acc)
   (cond ((and (null acc) (fx>= (xa-list-len fns) 8)) (xa-be-x64-vec-to-list (pmap-vec xa-air-opt-r10-post-mod-one (xa-air-list-to-vec fns))))

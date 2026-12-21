@@ -991,10 +991,8 @@
         (if (and cost (fx= (nth 1 cost) 0) (or (fx= count 1) (fx<= (car cost) 35)))
           (put acc name count) acc)))))
 
-;; Thin inlinee screen over every definition the private screen did not pick: called at least once, non-recursive, at
-;; most 8 parameters, none unique, and a single-form body of at most 16 AST nodes (accessor-style getters and the thin
-;; wrappers a module exports over its private kernels). Maps a private name to 0 and any other name to -1; the lowered
-;; body must still fit the thin AIR budget (`xa-air-m4b-thin-fits-p`).
+;; Thin inlinee screen (non-recursive, <= 8 params, <= 16/28 AST nodes, incl. small `!T`/`&T` packed-vector leaves).
+;; Maps private to 0, others to -1; lowered body must fit `xa-air-m4b-thin-fits-p` and `xa-air-m4b-inline-safe-insts`.
 (def- xa-air-m4b-inline-thin-cands (names funs counts utbl privs acc)
   (if (null names)
     acc
@@ -1036,7 +1034,7 @@
                     (equal op "h.arena.enter") (equal op "h.arena.exit")
                     (equal op "h.clo.new") (equal op "h.case")
                     (equal op "call.clo") (equal op "h.mv.call")
-                    (and (equal op "call.rt") (xa-air-v-fbip-rt-p (xa-air-v-callee-name (xa-air-inst-args ins))))))
+                    (and (equal op "call.rt") (xa-air-m4b-inline-forbid-fbip-p (xa-air-v-callee-name (xa-air-inst-args ins))))))
            (not (xa-air-v-is-consuming-p ins))
            (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
            (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) vt))
@@ -1187,11 +1185,12 @@
          (attrs (xa-air-inst-attrs ins))
          (dsts (xa-air-inst-dsts ins))
          (vt (xa-air-fn-valtbl caller)))
-    (if (and cand (or (null attrs) (equal attrs '(("mv-exact" t))))
+    (if (and cand (xa-air-m4b-inline-call-attrs-ok-p attrs)
              (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique"))
              (not (xa-air-opt-h-inline-dsts-unique-p dsts vt))
              (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets cand))
-             (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params cand) vt)) cand nil)))
+             (xa-air-opt-h-inline-args-match-p (cdr args) (xa-air-fn-params cand) vt)
+             (xa-air-opt-h-inline-fbip-args-ok-p (cdr args) cand)) cand nil)))
 
 ;; Split the original block once per selected call. Never rescan a cloned body, including mutual recursion.
 ;; `ctx` is `(vt cnt used-bnames b-cnt out n-private thin n-thin cold res [spliced])`: at most 3 private (bounded per
