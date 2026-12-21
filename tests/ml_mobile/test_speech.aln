@@ -60,7 +60,8 @@
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "whisper-c" (list "ext/ml_mobile/ampk_whisper.c"))
         (cons "ops-speech-c" (list "ext/ml_mobile/ampk_ops_speech.c"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
+        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -1875,7 +1876,8 @@
                (progn (print-err (cat "[FAIL] speech: " (cat (str fails) " check(s) failed"))) 1)
                (progn (print (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD, AArch64 and Wasm checks passed ("
                                   (cat (str skips) " skipped check(s) above are NOT verified)"))) 0))))
-          (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "open-native") dir))
+          (t (let* ((ao (shost/build-rt-speech-obj (input-of "rt-speech") (input-of "open-native")
+                                                   (input-of "metal-native") dir))
                     (r-ao (car ao)) (rt-obj (cdr ao)))
                (cond
                  ((fx> (tc/fails-of r-ao) 0) 1)
