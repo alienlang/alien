@@ -155986,7 +155986,8 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
             ((fx= t2 hbid)
              (xa-air-w154-cca-scan (cdr bids) hbid blks bi preds-m lset pc hm
                (xa-air-w154-cca-back-sub b t1 hbid blks bi preds-m lset pc hm cold-m)))
-            ((or (fx= t1 b) (fx= t2 b) (not (equal (get pc t1) 1)) (not (equal (get pc t2) 1)))
+            ((or (fx= t1 b) (fx= t2 b) (not (has lset t1)) (not (has lset t2))
+                 (not (equal (get pc t1) 1)) (not (equal (get pc t2) 1)))
              (xa-air-w154-cca-scan (cdr bids) hbid blks bi preds-m lset pc hm cold-m))
             (t
              (let ((k1 (xa-air-w154-cca-kind (vec-ref blks t1) bi hm))
@@ -277854,15 +277855,30 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
       (t (let ((r (xa-be-a64-csp-ev-word-src v sp sc off)))
            (and (or (equal r 16) (equal r 17)) (xa-be-a64-csp-ev-nil-src-p v (fx- sc 1) k r)))))))
 
+;; True when AArch64 MIR instruction `ins` may write GPR `r` (matching `xav-a64-gpr-write-mask` in
+;; `tools/ir_verify/xa_irv_a64.aln`: checks writeback `stp-pre`/`ldp-post`, pair/atomic/PC-rel `nth 2` dsts,
+;; and call clobbers before exempting non-writeback stores and FP/SIMD loads).
+(def- xa-be-a64-csp-ev-gpr-clob-p (ins r)
+  (let ((op (car ins)))
+    (cond
+      ((eq op 'stp-pre) (equal (nth 3 ins) r))
+      ((eq op 'ldp-post) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
+      ((eq op 'ldp-off) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
+      ((case op ((bl blr hvc smc) t) (else nil)) t)
+      ((case op ((adr-str-x ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+                  ldsetal-x ldsetal-w ldclral-x ldclral-w) t) (else nil))
+       (equal (nth 2 ins) r))
+      ((pairp (xa-be-a64-csp-ev-st-span ins)) nil)
+      ((case op ((ldr-d ldur-d ldp-d-off ldr-q ldur-q ldp-q-off ldr-s ldur-s ldr-rd ldr-rs ldr-rq) t) (else nil)) nil)
+      (t (equal (nth 1 ins) r)))))
+
 ;; True when GPR `r` holds nil at the scrub store after `lo` (the call): scanning back from `j`, a `(movz r 7 0)` comes before any
-;; instruction other than a store or an address computation into another register that names `r` (a syntactic rule
-;; alien-ir-verify applies identically).
+;; instruction other than a store, FP/SIMD load, or non-clobbering op (matching `alien-ir-verify`'s GPR write mask).
 (def- xa-be-a64-csp-ev-nil-src-p (v j lo r)
   (cond
     ((fx<= j lo) nil)
     ((equal (at v j) (list 'movz r 7 0)) t)
-    ((pairp (xa-be-a64-csp-ev-st-span (at v j))) (xa-be-a64-csp-ev-nil-src-p v (fx- j 1) lo r))
-    ((equal (nth 1 (at v j)) r) nil)
+    ((xa-be-a64-csp-ev-gpr-clob-p (at v j) r) nil)
     (t (xa-be-a64-csp-ev-nil-src-p v (fx- j 1) lo r))))
 
 ;; Class of a plan entry `(kind id off)`: `fp` for a D register, `val` for a counted GC slot word, `raw` otherwise.
