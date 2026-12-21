@@ -102,10 +102,10 @@
 (def- resp-block () -> str
   (cat (bytes-byte 136) (bytes-byte 15) (bytes-byte 13) (bytes-byte 1) "0"))
 
-;; Tail-called cold emitter for DATA WINDOW_UPDATE replies (~4% of frames) so h2-loop stays 6-GPR zero-call leaf.
+;; Tail-called cold emitter for DATA WINDOW_UPDATE replies (~4% of frames) so h2-loop stays zero-call leaf.
 ;; Compact 512-i32 state table st (2 KB L1d-hot): st[0..255] = pend[k] (invariant: recv[k] = 65535 - pend[k]),
 ;; st[256] = csend, st[257..511] = send[1..255]; cnts packs frames<<43 | emitted<<26 | data.
-(def- h2-emit-wu ((buf str) (next i64) (st !i32-vec) (out !strbuf)
+(def- h2-emit-wu ((buf str) (next i64) (wend i64) (st !i32-vec) (out !strbuf)
                   (sid i64) (k i64) (cp i64) (sp i64) (cnts i64))
     -> (values i64 i64 i64 str)
   (let* ((ec (fx>= cp 32768))
@@ -114,10 +114,10 @@
          ((o2 !strbuf) (if es (fr/h2-push-window-update-into o1 sid sp) o1))
          (em (fx+ (if ec 67108864 0) (if es 67108864 0)))
          ((s1 !i32-vec) (i32-vec-set st k (if es 0 sp))))
-    (h2-loop buf next s1 o2 (if ec 0 cp) (fx+ cnts em))))
+    (h2-loop buf next wend s1 o2 (if ec 0 cp) (fx+ cnts em))))
 
 ;; Cold tail-called validator+handler for rare frames: SETTINGS (4), PUSH_PROMISE (5), and GOAWAY (7) (~2% of frames).
-(def- h2-loop-other ((buf str) (p i64) (n i64) (ty i64) (fl i64) (sid i64) (next i64)
+(def- h2-loop-other ((buf str) (p i64) (n i64) (ty i64) (fl i64) (sid i64) (next i64) (wend i64)
                      (st !i32-vec) (out !strbuf) (cpend i64) (cnts i64))
     -> (values i64 i64 i64 str)
   (bind ((tag i64) (_rsid i64) (_ps i64) (_pl i64) (_aux i64) (_rn i64))
@@ -126,19 +126,34 @@
       (error "http2 frame error")
       (let ((c1 (fx+ cnts 8796093022208)))
         (if (and (fx= ty 4) (fx= (fxand fl 1) 0))
-          (h2-loop buf next st (fr/h2-push-header-into out 0 4 1 0) cpend (fx+ c1 67108864))
-          (h2-loop buf next st out cpend c1))))))
+          (h2-loop buf next wend st (fr/h2-push-header-into out 0 4 1 0) cpend (fx+ c1 67108864))
+          (h2-loop buf next wend st out cpend c1))))))
 
-;; 6-GPR 100%-CALL-FREE LEAF self-tail-recursive HTTP/2 frame engine!
+;; Advances the L1D-resident prefetch window by 24 KiB when a chunk boundary is reached (strictly > 9 + 16384 so any
+;; valid default-max-frame-size frame fits inside one window), prefetching only the unseen tail [prev-wend..nw).
+(def- h2-refill-window ((buf str) (off i64) (prev-wend i64) (st !i32-vec) (out !strbuf) (cpend i64) (cnts i64))
+    -> (values i64 i64 i64 str)
+  (let* ((al (len buf))
+         (nw (if (fx<= (fx- al off) 24576) al (fx+ off 24576)))
+         (pchk (fr/h2-prefetch-span buf prev-wend nw)))
+    (if (fx< pchk 0)
+      (error "http2 frame error")
+      (h2-loop buf off nw st out cpend cnts))))
+
+;; 100%-CALL-FREE LEAF self-tail-recursive HTTP/2 frame engine over L1D-resident 24 KiB windows!
 ;; 94% of frames (DATA, HEADERS, WINDOW_UPDATE, PING, PRIORITY, RST_STREAM, CONTINUATION, unknown) execute with
 ;; ZERO non-tail calls, ZERO stack spills of live loop state, and inline word-width !strbuf writes!
 ;; Invariant: recv[k] = 65535 - pend[k] and crecv = 65535 - cpend (exact RFC 9113 flow-control equivalence).
 ;; cnts packs: frames (bits 43..59, step 8796093022208) | emitted (bits 26..42, step 67108864) | data (bits 0..25).
-(def- h2-loop ((buf str) (off i64) (st !i32-vec) (out !strbuf) (cpend i64) (cnts i64))
+(def- h2-loop ((buf str) (off i64) (wend i64) (st !i32-vec) (out !strbuf) (cpend i64) (cnts i64))
     -> (values i64 i64 i64 str)
-  (fr/with-h2-frame-leaf buf off (len buf) 16384 ty sid fl ps pl aux next
-    (values (fxshr cnts 43) (fxand (fxshr cnts 26) 131071) (fxand cnts 67108863) (strbuf-to-str out))
-    (error "truncated frame stream")
+  (fr/with-h2-frame-leaf buf off wend 16384 ty sid fl ps pl aux next
+    (if (fx< wend (len buf))
+      (h2-refill-window buf off wend st out cpend cnts)
+      (values (fxshr cnts 43) (fxand (fxshr cnts 26) 131071) (fxand cnts 67108863) (strbuf-to-str out)))
+    (if (fx< wend (len buf))
+      (h2-refill-window buf off wend st out cpend cnts)
+      (error "truncated frame stream"))
     (error "http2 frame error")
     ;; DATA (type 0): single i32 load + single i32 store on st[k] (k = sid >> 1)!
     (let* ((k (fxshr sid 1))
@@ -147,28 +162,27 @@
            (cnt1 (fx+ (fx+ cnts 8796093022208) pl)))
       (if (or (fx> cp1 65535) (fx> sp1 65535)) (error "flow-control window exceeded") nil)
       (if (and (fx< cp1 32768) (fx< sp1 32768))
-        (h2-loop buf next (i32-vec-set st k sp1) out cp1 cnt1)
-        (h2-emit-wu buf next st out sid k cp1 sp1 cnt1)))
+        (h2-loop buf next wend (i32-vec-set st k sp1) out cp1 cnt1)
+        (h2-emit-wu buf next wend st out sid k cp1 sp1 cnt1)))
     ;; HEADERS (type 1): 14-byte reply (9-byte header + [136,15,13,1,48]) in TWO strbuf-push-u56! stores (0 calls!)
     (let* ((w0 (fxor 17196974080
                      (fxor (fxshl (fxand (fxshr sid 24) 127) 40) (fxshl (fxand (fxshr sid 16) 255) 48))))
            (w1 (fxor (fxor (fxand (fxshr sid 8) 255) (fxshl (fxand sid 255) 8))
                      13511954488885248)))
-      (h2-loop buf next st (strbuf-push-u56! (strbuf-push-u56! out w0) w1) cpend (fx+ cnts 8796160131072)))
+      (h2-loop buf next wend st (strbuf-push-u56! (strbuf-push-u56! out w0) w1) cpend (fx+ cnts 8796160131072)))
     ;; WINDOW_UPDATE (type 8): branchless index (sid=0 -> 256, odd sid=2k+1 -> 257+k)!
     (let* ((idx (fx+ 256 (fxshr (fx+ sid 1) 1)))
            (nw (fx+ (i32-vec-ref st idx) aux)))
       (if (fx> nw 2147483647) (error "window overflow")
-        (h2-loop buf next (i32-vec-set st idx nw) out cpend (fx+ cnts 8796093022208))))
-    ;; PING non-ACK (type 6): 17-byte reply (constant 9-byte header + 8-byte payload) in 4 inline word stores (0 calls!)
-    (h2-loop buf next st
-             (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u56! out 4396154880) 0)
-                                                 (bytes-u32-at buf ps)) (bytes-u32-at buf (fx+ ps 4)))
+        (h2-loop buf next wend (i32-vec-set st idx nw) out cpend (fx+ cnts 8796093022208))))
+    ;; PING non-ACK (type 6): 17-byte reply (constant 9-byte header + 8-byte payload) in 3 inline stores (0 calls!)
+    (h2-loop buf next wend st
+             (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u64! out (u64 4396154880)) 0) (bytes-u64-at buf ps))
              cpend (fx+ cnts 8796160131072))
     ;; Validated no-op frames (PRIORITY, RST_STREAM, PING ACK, CONTINUATION, unknown)
-    (h2-loop buf next st out cpend (fx+ cnts 8796093022208))
+    (h2-loop buf next wend st out cpend (fx+ cnts 8796093022208))
     ;; Rare frames (SETTINGS, PUSH_PROMISE, GOAWAY): validated by h2-parse-span-other in cold tail-callee
-    (h2-loop-other buf ps pl ty fl sid next st out cpend cnts)))
+    (h2-loop-other buf ps pl ty fl sid next wend st out cpend cnts)))
 
 ;; Initializes st[0..255]=0 (pend[k]=0), st[256]=65535 (csend), and st[257..511]=65535 (send[1..255]) in 2 KB i32-vec.
 (def- h2-init-st ((st !i32-vec) (i i64)) -> !i32-vec
@@ -245,9 +259,13 @@
       ((equal wk "h2frames")
        (let* ((buf (read-file (cadr args)))
               ((st0 !i32-vec) (h2-init-st (i32-vec-make 513 0) 0))
-              (t0 (sys-time-ns)))
+              (t0 (sys-time-ns))
+              (al (len buf))
+              ((out0 !strbuf) (strbuf-new (fx+ 65536 (fxshr al 4)))))
          (bind ((frames i64) (emitted i64) (data i64) (wire str))
-             (h2-loop buf 0 st0 (strbuf-new (fx+ 65536 (fxshr (len buf) 4))) 0 0)
+             (if (fx> al 24576)
+               (h2-refill-window buf 0 0 st0 out0 0 0)
+               (h2-loop buf 0 al st0 out0 0 0))
            (let ((dt (fx- (sys-time-ns) t0)))
              (if keep (write-file out wire)
                (print (cat "h2 " (str frames) " " (str emitted) " " (str (len wire)) " " (str data) " ns=" (str dt))))
