@@ -92,8 +92,6 @@ AMPK_INTERNAL int64_t ampk_open_ledger_fits(const void *bi, int64_t bi_len, cons
 AMPK_INTERNAL int64_t ampk_open_parse_cg2_mount(const char *line, int64_t llen, char *mnt, int64_t mcap,
                                                 char *root, int64_t rcap);
 #if defined(__linux__)
-AMPK_INTERNAL int64_t ampk_open_parse_u64(const char *src, int64_t slen, int64_t pos, int64_t mode,
-                                          uint64_t *out, int64_t olen);
 AMPK_INTERNAL int64_t ampk_open_parse_meminfo(const char *src, int64_t slen, uint64_t *out, int64_t olen);
 AMPK_INTERNAL int64_t ampk_open_find_cg0(const char *cg, int64_t cglen);
 AMPK_INTERNAL int64_t ampk_open_build_cg_dir(const char *rel, int64_t rlen, char *dir, int64_t dcap,

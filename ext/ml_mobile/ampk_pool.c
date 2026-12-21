@@ -227,7 +227,9 @@ static void fmt_cpu_sysfs_path(uint32_t cpu, const char *sfx, char out[80]) {
     out[p] = '\0';
 }
 
-/* Read unsigned integer metric from sysfs cpu file (0 if unreadable). */
+/* Read unsigned integer metric from sysfs cpu file (0 if unreadable or invalid).
+ * Uses freestanding ampk_open_parse_u64 (intentionally accepts leading spaces/tabs and fails
+ * closed with 0 on uint64_t overflow rather than wrapping). */
 static uint64_t read_cpu_sysfs_u64(uint32_t cpu, const char *sfx) {
     char path[80];
     fmt_cpu_sysfs_path(cpu, sfx, path);
@@ -245,13 +247,8 @@ static uint64_t read_cpu_sysfs_u64(uint32_t cpu, const char *sfx) {
 #endif
     );
     close(fd);
-    if (n <= 0) return 0u;
     uint64_t v = 0u;
-    for (ssize_t i = 0; i < n; i++) {
-        if (buf[i] >= '0' && buf[i] <= '9') v = v * 10u + (uint64_t)(buf[i] - '0');
-        else break;
-    }
-    return v;
+    return (n > 0 && ampk_open_parse_u64(buf, (int64_t)n, 0, 0, &v, 8)) ? v : 0u;
 }
 
 /* Read one consistent sysfs performance metric across all allowed CPUs (returns 1 iff all readable & heterogeneous). */
