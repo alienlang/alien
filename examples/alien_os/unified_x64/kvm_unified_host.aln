@@ -9,13 +9,17 @@
     DiskRes make-DiskRes DiskRes-ok DiskRes-fd DiskRes-sectors
     get-errno errno-str read-cstr
     read-reg-file free-buf open-dir-lock open-disk host-getrandom
-    host-atomic-write host-close host-recv host-send host-eventfd host-socketpair
+    host-atomic-write host-close host-write-all host-recv host-send host-eventfd host-socketpair
     wait-or-stop)
 
   (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
   (extern-c c-fstat "ku_fstat" ((fd i32) (st c-ptr)) -> i32)
   (extern-c c-close "close" ((fd i32)) -> i32)
   (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-unlink "unlink" ((path c-str)) -> i32)
+  (extern-c c-rename "rename" ((oldp c-str) (newp c-str)) -> i32)
   (extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
   (extern-c c-eventfd "eventfd" ((initval u32) (flags i32)) -> i32)
   (extern-c c-socketpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
@@ -27,9 +31,8 @@
   (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
-  (extern-c c-atomic-write "ku_atomic_write_file"
-    ((tmp c-str) (dst c-str) (dir-fd i32) (buf c-ptr) (n u64) (inj i32)) -> i32)
-  (extern-c c-check-stop "ku_check_stop" ((timed-out i32)) -> i32)
+  (extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
+  (extern-c c-vm-finish "ku_vm_finish" ((code i32) (why-id i32)) -> void)
 
   ;; Result of reading a regular file into a malloc buffer (rc: 0=ok, -1=open, -2=stat/size, -3=read/oom).
   (struct ReadRes (rc i64) (err i64) (ptr int) (len i64))
@@ -162,9 +165,36 @@
   (def host-getrandom ((buf int) (n i64)) -> i64 !ffi
     (getrandom-loop buf 0 n))
 
+  ;; Write exactly want bytes from buf+done to fd, retrying EINTR(4); returns t on full write.
+  (def- write-all-loop ((fd i64) (buf int) (done i64) (want i64)) -> bool !ffi
+    (if (fx>= done want)
+      t
+      (let ((w (c-write fd (+ buf done) (fx- want done))))
+        (cond
+          ((> w 0) (write-all-loop fd buf (fx+ done (as-fx w)) want))
+          ((and (< w 0) (fx= (get-errno) 4)) (write-all-loop fd buf done want))
+          (t nil)))))
+
+  ;; Write n bytes from buf to fd retrying EINTR; returns 0 on full write or -1 on error.
+  (def host-write-all ((fd i64) (buf int) (n i64)) -> i64 !ffi
+    (if (write-all-loop fd buf 0 n) 0 -1))
+
   ;; Atomically write buf[0..n) to dst-path via tmp-path with optional fsync + dir-fd fsync.
+  ;; O_WRONLY(1)|O_CREAT(64)|O_EXCL(128)|O_NOFOLLOW(131072)|O_CLOEXEC(524288)|O_NOCTTY(256) = 655809; mode 0600 = 384.
   (def host-atomic-write ((tmp str) (dst str) (dir-fd i64) (buf int) (n i64) (inj i64)) -> i64 !ffi
-    (c-atomic-write tmp dst dir-fd buf n inj))
+    (c-unlink tmp)
+    (let ((fd (c-open tmp 655809 384)))
+      (if (fx< fd 0)
+        -1
+        (let* ((wok (write-all-loop fd buf 0 n))
+               (fok (and wok (or (fx< dir-fd 0) (fx= (c-fsync fd) 0))))
+               (cok (fx= (c-close fd) 0)))
+          (cond
+            ((or (not fok) (not cok) (not (fx= (c-rename tmp dst) 0)))
+             (progn (c-unlink tmp) -1))
+            ((and (fx>= dir-fd 0) (or (not (fx= inj 0)) (not (fx= (c-fsync dir-fd) 0))))
+             -2)
+            (t 0))))))
 
   ;; Non-blocking datagram receive on host VirtIO-Net socketpair fd (MSG_DONTWAIT=64).
   (def host-recv ((fd i64) (buf int) (cap i64)) -> i64 !ffi
@@ -182,12 +212,26 @@
   (def host-socketpair ((sv-buf int)) -> i64 !ffi
     (c-socketpair 1 524290 0 sv-buf))
 
+  ;; Check broken devices (atms[1..4]), timeout, stop_ready (atms[12]), and vtpm_pend (atms[11]).
+  (def- check-broken-loop ((k i64)) -> i64 !ffi
+    (if (fx>= k 4)
+      0
+      (progn
+        (if (not (fx= (c-sync-op 2 (fx+ 1 k) 0) 0)) (c-vm-finish 1 (fx- -1 k)) nil)
+        (check-broken-loop (fx+ k 1)))))
+
+  (def- check-stop ((timed-out i64) (vtpm-fd i64)) -> i64 !ffi
+    (check-broken-loop 0)
+    (if (not (fx= timed-out 0)) (c-vm-finish 1 9) nil)
+    (fxor (if (not (fx= (c-sync-op 2 12 0) 0)) 1 0)
+          (if (and (fx>= vtpm-fd 0) (not (fx= (c-sync-op 2 11 0) 0))) 2 0)))
+
   ;; Briefly spin up to 250 us waiting for stop_ready or a queued vTPM CRB request.
-  (def- spin-wait ((dl int)) -> bool (!io !ffi)
+  (def- spin-wait ((dl int) (vtpm-fd i64)) -> bool (!io !ffi)
     (cond
-      ((not (fx= (c-check-stop 0) 0)) t)
+      ((not (fx= (check-stop 0 vtpm-fd) 0)) t)
       ((>= (sys-time-ns) dl) nil)
-      (t (spin-wait dl))))
+      (t (spin-wait dl vtpm-fd))))
 
   ;; Pack one struct pollfd (8 B: fd@0, events=POLLIN(1)@4, revents=0@6) at pfds + idx*8.
   (def- add-pollfd ((pfds int) (idx i64) (fd i64)) -> i64 !ffi
@@ -213,10 +257,10 @@
   ;; Check broken devices, timeout, and stop_ready; otherwise spin/poll eventfds and net socket.
   (def wait-or-stop ((start-ns int) (timeout-s i64) (spin bool) (stop-fd i64) (net-fd i64) (vtpm-fd i64)) -> bool (!io !ffi)
     (let* ((timed-out (if (> (- (sys-time-ns) start-ns) (* timeout-s 1000000000)) 1 0))
-           (st (c-check-stop timed-out)))
+           (st (check-stop timed-out vtpm-fd)))
       (cond
         ((not (fx= (fxand st 1) 0)) t)
-        ((and spin (spin-wait (+ (sys-time-ns) 250000))) nil)
+        ((and spin (spin-wait (+ (sys-time-ns) 250000) vtpm-fd)) nil)
         (t
          (let ((pfds (ffi-alloc-buf 32)))
            (if (= pfds 0)
