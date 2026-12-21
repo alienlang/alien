@@ -2720,6 +2720,11 @@
       nil
       "PURE_ALN_GPU_BRIDGE_ALL_PASSED")
     (run-marker-check repo-dir
+      "Pure-Alien GPU P2-W2 Hopper sm_90a Lean+Alien verify-ml bridge & compiler suite (pure_aln_gpu_sm90a_bridge_test)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln")
+      nil
+      "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED")
+    (run-marker-check repo-dir
       "Pure-Alien diffusion Unicode 16.0 table generator byte-parity check (gen_unicode_tables.aln --check)"
       (list "build/alien-run" "--lib-dir" "lib" "ext/ml/diffusion/gen_unicode_tables.aln" "--check")
       nil

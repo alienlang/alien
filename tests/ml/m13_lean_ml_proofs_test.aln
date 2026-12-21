@@ -27,11 +27,12 @@
         "bench/verify/ml/ServingSafetyProofs.lean"
         "bench/verify/ml/RecSysProofs.lean"
         "bench/verify/ml/PureAlnGpuProofs.lean"
+        "bench/verify/ml/PureAlnGpuSm90aProofs.lean"
         "bench/verify/serve_scale/TpShardArenaProofs.lean"
         "bench/verify/serve_scale/TpCollectiveProtocolProofs.lean"))
 
 ;; Minimum number of theorems across the proof modules.
-(def- min-total-theorems () -> i64 514)
+(def- min-total-theorems () -> i64 611)
 
 ;; Minimum number of theorems per module, so no module is a stub:
 ;; strict floor 42 for bench/verify/ml/ modules and 20 for bench/verify/serve_scale/ modules.

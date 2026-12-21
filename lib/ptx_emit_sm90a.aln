@@ -1,0 +1,1664 @@
+;;; lib/ptx_emit_sm90a.aln -- Pure-Alien Hopper sm_90a PTX 8.5 codegen and validators.
+;;;
+;;; 100% pure (--caps none, zero closures, zero .local, zero bra.uni). Verifies Hopper sm_90a
+;;; kernels fail-closed via gpu_verify_sm90a before lowering GIR v1/v2 + sm_90a WGMMA, TMA,
+;;; mbarrier, setmaxnreg, cluster/DSM, and descriptor ops to ml.ptx_parse-clean PTX 8.5.
+
+(module ptx_emit_sm90a
+  (import ml.gpu_ir :as ir)
+  (import ml.ptx_emit_sm80 :as sm80)
+  (import ml.gpu_verify_v2 :as gv2)
+  (import ml.num :as num)
+  (import gpu_verify_sm90a :as gv90)
+  (import gpu_bank_sm90a :as gb90)
+  (export kernel-uses-sm90a-p
+          sm90a-min-ptx-version-code
+          wgmma-desc-encode-u64
+          wgmma-desc-hi-hex
+          emit-wgmma-mma-async-line
+          emit-tma-load-line
+          emit-tma-store-line
+          emit-setmaxnreg-line
+          emit-ptx-sm90a-module)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Core result, table, type, and hex helpers (zero closures/lambdas)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Binds one tagged (ok . val) / (err . msg) result, short-circuiting on err.
+  (defmacro with-ok (binding body)
+    `(let (,binding)
+       (if (not (eq (car ,(car binding)) 'ok))
+         ,(car binding)
+         ,body)))
+
+  ;; Wraps val in an ok result pair.
+  (def- ok ((val any)) -> (pair sym any) (cons 'ok val))
+
+  ;; Wraps msg in an err result pair.
+  (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
+
+  ;; Returns the larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Looks up key k in a small constant association list of (k . v) pairs, returning dflt if absent.
+  (def- tbl-get ((k any) (xs (list any)) (dflt any)) -> any
+    (cond ((null xs) dflt) ((equal k (car (car xs))) (cdr (car xs))) (t (tbl-get k (cdr xs) dflt))))
+
+  ;; Returns t iff symbol k occurs in small constant list xs.
+  (def- mem-sym-p ((k sym) (xs (list sym))) -> bool
+    (cond ((null xs) nil) ((eq k (car xs)) t) (t (mem-sym-p k (cdr xs)))))
+
+  ;; Returns t iff every element of proper list xs is a non-empty string.
+  (def- all-nonempty-str-p ((xs any)) -> bool
+    (cond ((null xs) t)
+          ((and (pairp xs) (stringp (car xs)) (fx> (len (car xs)) 0)) (all-nonempty-str-p (cdr xs)))
+          (t nil)))
+
+  ;; Returns t iff s is a reserved PTX keyword or lone underscore unusable as a bare PTX symbol.
+  (def- ptx-reserved-kw-p ((s str)) -> bool
+    (tbl-get s '(("add" . t) ("sub" . t) ("mul" . t) ("div" . t) ("rem" . t)
+                 ("mov" . t) ("ret" . t) ("bra" . t) ("ld" . t) ("st" . t)
+                 ("cvt" . t) ("setp" . t) ("selp" . t) ("and" . t) ("or" . t) ("xor" . t)
+                 ("not" . t) ("shl" . t) ("shr" . t) ("abs" . t) ("neg" . t) ("min" . t)
+                 ("max" . t) ("bar" . t) ("shfl" . t) ("atom" . t) ("red" . t) ("fma" . t)
+                 ("cp" . t) ("mma" . t) ("_" . t)) nil))
+
+  ;; Returns t iff s is a non-empty legal PTX identifier (ASCII [A-Za-z_][A-Za-z0-9_]*, non-reserved).
+  (def- valid-ptx-sym-p ((s any)) -> bool
+    (and (stringp s) (fx> (len s) 0) (equal (sm80/ptx-ident s) s)
+         (let ((c0 (byte s 0))) (not (and (fx>= c0 48) (fx<= c0 57))))
+         (not (ptx-reserved-kw-p s))))
+
+  ;; Returns the lowercase hexadecimal digit string for a 4-bit nibble in [0, 15].
+  (def- hex-nib-lo ((v i64)) -> str (string-ref "0123456789abcdef" v))
+
+  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
+  (def- u32-to-hex8-lo ((v i64)) -> str
+    (let ((u (num/u32-mask v)))
+      (cat (hex-nib-lo (fxand (fxshr u 28) 15)) (hex-nib-lo (fxand (fxshr u 24) 15))
+           (hex-nib-lo (fxand (fxshr u 20) 15)) (hex-nib-lo (fxand (fxshr u 16) 15))
+           (hex-nib-lo (fxand (fxshr u 12) 15)) (hex-nib-lo (fxand (fxshr u 8) 15))
+           (hex-nib-lo (fxand (fxshr u 4) 15)) (hex-nib-lo (fxand u 15)))))
+
+  ;; Maps a GIR scalar/v2 type symbol to its canonical PTX type suffix string, or "" if invalid.
+  (def- v2-ptx-ty ((ty sym)) -> str
+    (tbl-get ty '((f32 . "f32") (f64 . "f64") (f16 . "f16") (bf16 . "bf16") (tf32 . "tf32")
+                  (e4m3 . "e4m3") (e5m2 . "e5m2") (i32 . "s32") (s32 . "s32") (u32 . "u32")
+                  (i64 . "s64") (u64 . "u64") (s8 . "s8") (u8 . "u8") (s16 . "s16") (u16 . "u16")
+                  (b8 . "b8") (b16 . "b16") (b32 . "b32") (b64 . "b64") (bool . "pred")
+                  (e4m3x2 . "b16") (e5m2x2 . "b16") (f16x2 . "b32") (bf16x2 . "b32")) ""))
+
+  ;; Maps a GIR scalar/v2 type to its Sm90State register class symbol.
+  (def- ty-reg-cls ((ty sym)) -> sym
+    (tbl-get ty '((bool . p) (i32 . r) (s32 . r) (u32 . ru) (i64 . rd) (u64 . rdu)
+                  (f32 . f) (f64 . fd) (b16 . rhb) (f16 . rhb) (bf16 . rhb)
+                  (e4m3x2 . rhb) (e5m2x2 . rhb) (u16 . rhu) (s16 . rhb)
+                  (u8 . ru) (s8 . r) (b8 . rb) (b64 . rdb)) 'rb))
+
+  ;; Returns a legal PTX mov width suffix for scalar, narrow, or packed GIR type ty.
+  (def- mov-ty ((ty sym)) -> str
+    (cond ((mem-sym-p ty '(f16 bf16 s16)) "b16") ((mem-sym-p ty '(tf32 b8 e4m3 e5m2)) "b32")
+          ((eq ty 'u8) "u32") ((eq ty 's8) "s32") (t (v2-ptx-ty ty))))
+
+  ;; Returns exact element-width storage suffix for memory and parameter operations.
+  (def- storage-ty ((ty sym)) -> str
+    (cond ((mem-sym-p ty '(bool e4m3 e5m2)) "u8") ((eq ty 'b8) "b8") ((eq ty 's8) "s8") ((eq ty 'u8) "u8")
+          (t (mov-ty ty))))
+
+  ;; Copies predicate locals with or.pred and scalar/bit locals with mov.<ty>.
+  (def- copy-line ((ty sym) (dst str) (src str)) -> str
+    (if (eq ty 'bool) (cat "or.pred " dst ", " src ", " src ";")
+      (cat "mov." (mov-ty ty) " " dst ", " src ";")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hopper sm_90a feature detection and minimum PTX version calculator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff expression e or any nested sub-expression uses a Hopper sm_90a tag.
+  (def- expr-uses-sm90a-p ((e any)) -> bool
+    (if (not (pairp e))
+      nil
+      (let ((tag (ir/expr-tag e)))
+        (cond
+          ((ir/gir-sm90a-expr-tag-p tag) t)
+          ((and (eq tag 'e-coord) (mem-sym-p (nth 2 e) '(cluster-ctarank cluster-nctarank))) t)
+          ((mem-sym-p tag '(e-unop e-cast e-load-global e-load-shared e-reg-array-get))
+           (expr-uses-sm90a-p (nth 3 e)))
+          ((or (eq tag 'e-binop) (eq tag 'e-atomic-add) (eq tag 'e-vote-sync)
+               (eq tag 'e-redux-sync) (eq tag 'e-cvt-fp8x2))
+           (or (expr-uses-sm90a-p (nth 3 e)) (expr-uses-sm90a-p (nth 4 e))))
+          ((or (eq tag 'e-fma) (eq tag 'e-select))
+           (or (expr-uses-sm90a-p (nth 2 e)) (expr-uses-sm90a-p (nth 3 e)) (expr-uses-sm90a-p (nth 4 e))))
+          ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
+           (or (expr-uses-sm90a-p (nth 2 e)) (expr-uses-sm90a-p (nth 3 e))))
+          ((eq tag 'e-shfl-sync)
+           (or (expr-uses-sm90a-p (nth 3 e)) (expr-uses-sm90a-p (nth 4 e))
+               (expr-uses-sm90a-p (nth 5 e)) (expr-uses-sm90a-p (nth 6 e))))
+          ((or (eq tag 'e-e2m1-decode4) (eq tag 'e-e2m1-decode4-lane))
+           (expr-uses-sm90a-p (nth 2 e)))
+          ((eq tag 'e-ld-mem) (expr-uses-sm90a-p (nth 5 e)))
+          ((eq tag 'e-atom-mem) (or (expr-uses-sm90a-p (nth 6 e)) (expr-uses-sm90a-p (nth 7 e))))
+          (t nil)))))
+
+  ;; Returns t iff any expression in list es uses a Hopper sm_90a tag.
+  (def- exprs-use-sm90a-p ((es any)) -> bool
+    (cond ((not (pairp es)) nil)
+          ((expr-uses-sm90a-p (car es)) t)
+          (t (exprs-use-sm90a-p (cdr es)))))
+
+  ;; Returns t iff any statement (recursing into s-if/s-while and expressions) uses sm_90a.
+  (def- stmts-use-sm90a-p ((ss (list any))) -> bool
+    (if (null ss)
+      nil
+      (let* ((s (car ss))
+             (tag (ir/stmt-tag s))
+             (hit
+               (cond
+                 ((ir/gir-sm90a-stmt-tag-p tag) t)
+                 ((or (eq tag 's-let) (eq tag 's-set)) (expr-uses-sm90a-p (nth 3 s)))
+                 ((mem-sym-p tag '(s-store-global s-store-shared s-atomic-add-void s-reg-array-set))
+                  (or (expr-uses-sm90a-p (nth 3 s)) (expr-uses-sm90a-p (nth 4 s))))
+                 ((eq tag 's-cp-async) (or (expr-uses-sm90a-p (nth 3 s)) (expr-uses-sm90a-p (nth 5 s))))
+                 ((eq tag 's-cp-async-v2) (or (expr-uses-sm90a-p (nth 4 s)) (expr-uses-sm90a-p (nth 6 s))))
+                 ((eq tag 's-st-mem) (or (expr-uses-sm90a-p (nth 5 s)) (expr-uses-sm90a-p (nth 6 s))))
+                 ((eq tag 's-ldmatrix) (expr-uses-sm90a-p (nth 4 s)))
+                 ((eq tag 's-e2m1-decode4) (expr-uses-sm90a-p (nth 5 s)))
+                 ((eq tag 's-mma-m16n8k16)
+                  (or (exprs-use-sm90a-p (nth 1 s)) (exprs-use-sm90a-p (nth 2 s)) (exprs-use-sm90a-p (nth 3 s))))
+                 ((eq tag 's-mma-sync)
+                  (or (exprs-use-sm90a-p (nth 6 s)) (exprs-use-sm90a-p (nth 7 s))
+                      (exprs-use-sm90a-p (nth 8 s)) (expr-uses-sm90a-p (nth 11 s))))
+                 ((eq tag 's-if)
+                  (or (expr-uses-sm90a-p (nth 1 s)) (stmts-use-sm90a-p (nth 2 s)) (stmts-use-sm90a-p (nth 3 s))))
+                 ((eq tag 's-while)
+                  (or (expr-uses-sm90a-p (nth 1 s)) (stmts-use-sm90a-p (nth 2 s))))
+                 (t nil))))
+        (if hit t (stmts-use-sm90a-p (cdr ss))))))
+
+  ;; Scans kernel body (recursing into s-if/s-while and expressions) for any sm_90a stmt or expr tag.
+  (def kernel-uses-sm90a-p ((k ir/GirKernel)) -> bool
+    (stmts-use-sm90a-p (ir/girkernel-body k)))
+
+  ;; Returns t iff ty is an FP8 type symbol (e4m3 or e5m2).
+  (def- fp8-ty-p ((ty any)) -> bool (or (eq ty 'e4m3) (eq ty 'e5m2)))
+
+  ;; Computes minimum Hopper PTX ISA version across expression e and all nested sub-expressions.
+  (def- expr-min-sm90a-isa ((e any) (cur i64)) -> i64
+    (if (or (not (pairp e)) (not (symbolp (car e))) (fx>= cur 85))
+      cur
+      (let ((tag (ir/expr-tag e)))
+        (cond
+          ((eq tag 'e-cvt-fp8x2)
+           (expr-min-sm90a-isa (nth 4 e) (expr-min-sm90a-isa (nth 3 e) (imax cur 81))))
+          ((mem-sym-p tag '(e-unop e-cast e-load-global e-load-shared e-reg-array-get e-wgmma-desc))
+           (expr-min-sm90a-isa (nth 3 e) cur))
+          ((mem-sym-p tag '(e-binop e-atomic-add e-vote-sync e-redux-sync e-mapa-cluster))
+           (expr-min-sm90a-isa (nth 4 e) (expr-min-sm90a-isa (nth 3 e) cur)))
+          ((mem-sym-p tag '(e-fma e-select))
+           (expr-min-sm90a-isa (nth 4 e) (expr-min-sm90a-isa (nth 3 e) (expr-min-sm90a-isa (nth 2 e) cur))))
+          ((mem-sym-p tag '(e-shfl-down e-shfl-xor))
+           (expr-min-sm90a-isa (nth 3 e) (expr-min-sm90a-isa (nth 2 e) cur)))
+          ((eq tag 'e-shfl-sync)
+           (expr-min-sm90a-isa (nth 6 e)
+             (expr-min-sm90a-isa (nth 5 e)
+               (expr-min-sm90a-isa (nth 4 e) (expr-min-sm90a-isa (nth 3 e) cur)))))
+          ((mem-sym-p tag '(e-e2m1-decode4 e-e2m1-decode4-lane e-elect-sync))
+           (expr-min-sm90a-isa (nth 2 e) cur))
+          ((eq tag 'e-ld-mem) (expr-min-sm90a-isa (nth 5 e) cur))
+          ((eq tag 'e-atom-mem) (expr-min-sm90a-isa (nth 7 e) (expr-min-sm90a-isa (nth 6 e) cur)))
+          (t cur)))))
+
+  ;; Computes minimum Hopper PTX ISA version across a list of expressions es.
+  (def- exprs-min-sm90a-isa ((es any) (cur i64)) -> i64
+    (if (or (not (pairp es)) (fx>= cur 85))
+      cur
+      (exprs-min-sm90a-isa (cdr es) (expr-min-sm90a-isa (car es) cur))))
+
+  ;; Computes minimum Hopper PTX ISA version for one statement and all nested expressions/blocks.
+  (def- stmt-min-sm90a-isa ((s any) (cur i64)) -> i64
+    (if (or (not (pairp s)) (not (symbolp (car s))) (fx>= cur 85))
+      cur
+      (let ((tag (ir/stmt-tag s)))
+        (cond
+          ((mem-sym-p tag '(s-tma-load s-tma-store s-tma-param)) 85)
+          ((eq tag 's-wgmma-mma-async)
+           (if (or (fp8-ty-p (nth 4 s)) (fp8-ty-p (nth 5 s)))
+             85
+             (let ((v1 (if (eq (nth 1 s) 'ss)
+                         (expr-min-sm90a-isa (nth 7 s) cur)
+                         (exprs-min-sm90a-isa (nth 7 s) cur))))
+               (expr-min-sm90a-isa (nth 8 s) v1))))
+          ((eq tag 's-st-async-cluster)
+           (expr-min-sm90a-isa (nth 3 s)
+             (expr-min-sm90a-isa (nth 2 s) (expr-min-sm90a-isa (nth 1 s) (imax cur 81)))))
+          ((eq tag 's-nanosleep) (expr-min-sm90a-isa (nth 1 s) cur))
+          ((mem-sym-p tag '(s-mbar-init s-mbar-expect-tx s-mbar-try-wait s-mbar-wait))
+           (expr-min-sm90a-isa (nth 3 s) (expr-min-sm90a-isa (nth 2 s) cur)))
+          ((mem-sym-p tag '(s-mbar-arrive s-mbar-inval)) (expr-min-sm90a-isa (nth 2 s) cur))
+          ((mem-sym-p tag '(s-bar-cta-sync s-bar-cta-arrive))
+           (expr-min-sm90a-isa (nth 2 s) (expr-min-sm90a-isa (nth 1 s) cur)))
+          ((mem-sym-p tag '(s-let s-set)) (expr-min-sm90a-isa (nth 3 s) cur))
+          ((mem-sym-p tag '(s-store s-store-global s-store-shared s-atomic-add-void s-reg-array-set))
+           (expr-min-sm90a-isa (nth 4 s) (expr-min-sm90a-isa (nth 3 s) cur)))
+          ((eq tag 's-e2m1-decode4) (expr-min-sm90a-isa (nth 5 s) cur))
+          ((eq tag 's-cp-async) (expr-min-sm90a-isa (nth 5 s) (expr-min-sm90a-isa (nth 3 s) cur)))
+          ((eq tag 's-cp-async-v2) (expr-min-sm90a-isa (nth 6 s) (expr-min-sm90a-isa (nth 4 s) cur)))
+          ((eq tag 's-st-mem) (expr-min-sm90a-isa (nth 6 s) (expr-min-sm90a-isa (nth 5 s) cur)))
+          ((eq tag 's-ldmatrix) (expr-min-sm90a-isa (nth 4 s) cur))
+          ((eq tag 's-mma-m16n8k16)
+           (exprs-min-sm90a-isa (nth 3 s) (exprs-min-sm90a-isa (nth 2 s) (exprs-min-sm90a-isa (nth 1 s) cur))))
+          ((eq tag 's-mma-sync)
+           (expr-min-sm90a-isa (nth 11 s)
+             (exprs-min-sm90a-isa (nth 8 s) (exprs-min-sm90a-isa (nth 7 s) (exprs-min-sm90a-isa (nth 6 s) cur)))))
+          ((eq tag 's-if)
+           (stmts-min-sm90a-isa (nth 3 s) (stmts-min-sm90a-isa (nth 2 s) (expr-min-sm90a-isa (nth 1 s) cur))))
+          ((eq tag 's-while)
+           (stmts-min-sm90a-isa (nth 2 s) (expr-min-sm90a-isa (nth 1 s) cur)))
+          (t cur)))))
+
+  ;; Scans statements recursively for the minimum Hopper PTX ISA version (85=FP8 WGMMA/TMA, 81=cvt.fp8x2/st.async, 80=base).
+  (def- stmts-min-sm90a-isa ((ss (list any)) (cur i64)) -> i64
+    (if (or (null ss) (fx>= cur 85))
+      cur
+      (stmts-min-sm90a-isa (cdr ss) (stmt-min-sm90a-isa (car ss) cur))))
+
+  ;; Returns 85 if FP8 WGMMA or TMA is present, 81 if e-cvt-fp8x2 or st.async is present, else 80.
+  (def sm90a-min-ptx-version-code ((k ir/GirKernel)) -> i64
+    (stmts-min-sm90a-isa (ir/girkernel-body k) 80))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exported GMMA descriptor encoders and Hopper PTX 8.5 line emitters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates and packs an NVIDIA PTX ISA 8.5 64-bit GMMA SMEM descriptor into (lo32 . hi32).
+  (def wgmma-desc-encode-u64 ((start-addr i64) (lbo i64) (sbo i64) (base-off i64) (swizzle sym)) -> (pair sym any)
+    (let ((sw-code (gb90/hopper-swizzle-code swizzle)))
+      (cond
+        ((not (gv90/verify-wgmma-desc-p start-addr lbo sbo base-off swizzle))
+         (err "invalid wgmma SMEM descriptor parameters"))
+        ((or (fx< sw-code 0) (fx> sw-code 3))
+         (err (cat "invalid hopper swizzle mode: " (str swizzle))))
+        (t
+         (let* ((sa-f (fxand (fxshr start-addr 4) 16383))
+                (lbo-f (fxshl (fxand (fxshr lbo 4) 16383) 16))
+                (lo32 (fxor sa-f lbo-f))
+                (sbo-f (fxand (fxshr sbo 4) 16383))
+                (bo-f (fxshl (fxand base-off 7) 17))
+                (sw-f (fxshl (fxand sw-code 3) 30))
+                (hi32 (fxor (fxor sbo-f bo-f) sw-f)))
+           (ok (num/u64-make lo32 hi32)))))))
+
+  ;; Computes the constant stride/swizzle 64-bit mask (start-addr=0) as "0x<16 lowercase hex digits>".
+  (def wgmma-desc-hi-hex ((lbo i64) (sbo i64) (base-off i64) (swizzle sym)) -> (pair sym any)
+    (with-ok (r (wgmma-desc-encode-u64 0 lbo sbo base-off swizzle))
+      (let ((u (cdr r)))
+        (ok (cat "0x" (u32-to-hex8-lo (num/u64-hi u)) (u32-to-hex8-lo (num/u64-lo u)))))))
+
+  ;; Validates WGMMA transpose flags against mode and operand dtypes without silently discarding them.
+  (def- wgmma-trans-err ((mode sym) (a-ty sym) (b-ty sym) (trans-a any) (trans-b any)) -> any
+    (cond
+      ((or (not (fixnump trans-a)) (not (or (fx= trans-a 0) (fx= trans-a 1))))
+       (cat "wgmma trans-a must be 0 or 1, got: " (str trans-a)))
+      ((or (not (fixnump trans-b)) (not (or (fx= trans-b 0) (fx= trans-b 1))))
+       (cat "wgmma trans-b must be 0 or 1, got: " (str trans-b)))
+      ((and (or (fp8-ty-p a-ty) (fp8-ty-p b-ty) (eq a-ty 'tf32) (eq b-ty 'tf32))
+            (or (not (fx= trans-a 0)) (not (fx= trans-b 0))))
+       "wgmma FP8/TF32 does not support non-zero trans-a or trans-b")
+      ((and (eq mode 'rs) (not (fx= trans-a 0)))
+       "wgmma rs mode does not support non-zero trans-a")
+      (t nil)))
+
+  ;; Validates and formats a single Hopper wgmma.mma_async.sync.aligned PTX 8.5 instruction line.
+  (def emit-wgmma-mma-async-line ((mode sym) (shape sym) (d-ty sym) (a-ty sym) (b-ty sym)
+                                  (acc-regs (list str)) (a-op any) (b-desc str)
+                                  (scale-d i64) (scale-a i64) (scale-b i64)
+                                  (trans-a i64) (trans-b i64)) -> (pair sym any)
+    (let ((exp-acc (gv90/wgmma-acc-reg-count shape d-ty))
+          (dims (gv90/wgmma-shape-dims shape))
+          (dt (v2-ptx-ty d-ty))
+          (at (v2-ptx-ty a-ty))
+          (bt (v2-ptx-ty b-ty))
+          (terr (wgmma-trans-err mode a-ty b-ty trans-a trans-b)))
+      (cond
+        ((not (or (eq mode 'ss) (eq mode 'rs)))
+         (err (cat "illegal wgmma mode (expected ss or rs): " (str mode))))
+        ((or (null dims) (not (gv90/verify-wgmma-form-p mode shape d-ty a-ty b-ty 'sm_90a 128)))
+         (err (cat "illegal sm_90a wgmma form: " (str mode) " " (str shape) " " (str d-ty) "." (str a-ty) "." (str b-ty))))
+        ((or (fx<= exp-acc 0) (not (fx= (length acc-regs) exp-acc)) (not (all-nonempty-str-p acc-regs)))
+         (err (cat "wgmma accumulator count mismatch for " (str shape) "." (str d-ty))))
+        ((or (not (stringp b-desc)) (fx= (len b-desc) 0))
+         (err "wgmma b-desc register must be non-empty"))
+        ((and (eq mode 'ss) (or (not (stringp a-op)) (fx= (len a-op) 0)))
+         (err "wgmma ss mode requires a 64-bit descriptor register string for a-op"))
+        ((and (eq mode 'rs) (or (not (pairp a-op)) (not (fx= (length a-op) 4)) (not (all-nonempty-str-p a-op))))
+         (err "wgmma rs mode requires a list of 4 32-bit register strings for a-op"))
+        ((not (or (fx= scale-d 0) (fx= scale-d 1)))
+         (err (cat "wgmma scale-d must be 0 or 1, got: " (str scale-d))))
+        ((not (or (fx= scale-a -1) (fx= scale-a 1)))
+         (err (cat "wgmma scale-a must be -1 or 1, got: " (str scale-a))))
+        ((not (or (fx= scale-b -1) (fx= scale-b 1)))
+         (err (cat "wgmma scale-b must be -1 or 1, got: " (str scale-b))))
+        ((not (null terr)) (err terr))
+        (t
+         (let* ((acc-s (cat "{" (string-join acc-regs ",") "}"))
+                (a-s (if (eq mode 'ss) a-op (cat "{" (string-join a-op ",") "}")))
+                (imms
+                  (cond
+                    ((or (fp8-ty-p a-ty) (fp8-ty-p b-ty) (eq a-ty 'tf32) (eq b-ty 'tf32))
+                     (cat (str scale-d) ", " (str scale-a) ", " (str scale-b)))
+                    ((or (eq a-ty 'bf16) (eq a-ty 'f16))
+                     (if (eq mode 'ss)
+                       (cat (str scale-d) ", " (str scale-a) ", " (str scale-b) ", " (str trans-a) ", " (str trans-b))
+                       (cat (str scale-d) ", " (str scale-a) ", " (str scale-b) ", " (str trans-b))))
+                    (t (str scale-d)))))
+           (ok (list (cat "wgmma.mma_async.sync.aligned." (str shape) "." dt "." at "." bt
+                          " " acc-s ", " a-s ", " b-desc ", " imms ";"))))))))
+
+  ;; Validates and formats a 1D-5D Hopper TMA global-to-shared::cluster bulk tensor load line.
+  (def emit-tma-load-line ((rank i64) (dst-reg str) (tmap-reg str) (coord-regs (list str))
+                           (mbar-reg str) (mcast-reg any)) -> (pair sym any)
+    (let ((has-mcast (and (not (null mcast-reg)) (stringp mcast-reg) (fx> (len mcast-reg) 0))))
+      (cond
+        ((or (fx< rank 1) (fx> rank 5)) (err (cat "TMA load rank must be in [1, 5], got: " (str rank))))
+        ((or (not (fx= (length coord-regs) rank)) (not (all-nonempty-str-p coord-regs)))
+         (err (cat "TMA load coord count must equal rank " (str rank))))
+        ((or (fx= (len dst-reg) 0) (fx= (len tmap-reg) 0) (fx= (len mbar-reg) 0))
+         (err "TMA load dst, tmap, and mbar registers must be non-empty"))
+        ((and (not (null mcast-reg)) (not has-mcast))
+         (err "TMA load mcast register must be nil or a non-empty register string"))
+        (t
+         (ok (list (cat "cp.async.bulk.tensor." (str rank)
+                        "d.shared::cluster.global.mbarrier::complete_tx::bytes"
+                        (if has-mcast ".multicast::cluster" "")
+                        " [" dst-reg "], [" tmap-reg ", {" (string-join coord-regs ", ") "}], [" mbar-reg "]"
+                        (if has-mcast (cat ", " mcast-reg) "") ";")))))))
+
+  ;; Validates and formats a 1D-5D Hopper TMA shared::cta-to-global bulk tensor store line.
+  (def emit-tma-store-line ((rank i64) (tmap-reg str) (coord-regs (list str)) (src-reg str)) -> (pair sym any)
+    (cond
+      ((or (fx< rank 1) (fx> rank 5)) (err (cat "TMA store rank must be in [1, 5], got: " (str rank))))
+      ((or (not (fx= (length coord-regs) rank)) (not (all-nonempty-str-p coord-regs)))
+       (err (cat "TMA store coord count must equal rank " (str rank))))
+      ((or (fx= (len tmap-reg) 0) (fx= (len src-reg) 0))
+       (err "TMA store tmap and src registers must be non-empty"))
+      (t
+       (ok (list (cat "cp.async.bulk.tensor." (str rank) "d.global.shared::cta.bulk_group ["
+                      tmap-reg ", {" (string-join coord-regs ", ") "}], [" src-reg "];"))))))
+
+  ;; Validates and formats a Hopper setmaxnreg.{inc,dec}.sync.aligned.u32 instruction line.
+  (def emit-setmaxnreg-line ((dir sym) (regcount i64)) -> (pair sym any)
+    (cond
+      ((not (or (eq dir 'inc) (eq dir 'dec)))
+       (err (cat "setmaxnreg direction must be inc or dec, got: " (str dir))))
+      ((or (fx< regcount 24) (fx> regcount 256) (not (fx= (fxand regcount 7) 0)))
+       (err (cat "setmaxnreg regcount must be a multiple of 8 in [24, 256], got: " (str regcount))))
+      (t (ok (list (cat "setmaxnreg." (str dir) ".sync.aligned.u32 " (str regcount) ";"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sm90State and low-level emitter helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mutable-style functional emission state for Hopper sm_90a PTX module codegen.
+  (struct Sm90State
+    (target sym)
+    (warp-aligned bool)
+    (regs any)
+    (n-lbl i64)
+    (vars any)
+    (slices any)
+    (smems any)
+    (smem-syms any)
+    (static-smem i64)
+    (reg-arrays any)
+    (ra-slots any)
+    (ra-decls (list str))
+    (ext-decls (list str))
+    (tma-list (list (pair str str)))
+    (tma-regs any)
+    (min-ctas i64)
+    (max-cluster i64)
+    (lines (list str)))
+
+  ;; Appends one indented PTX instruction line to Sm90State.
+  (def- emit-ln ((st Sm90State) (ln str)) -> Sm90State
+    (sm90state-with-lines st (cons (cat "    " ln) (sm90state-lines st))))
+
+  ;; Appends a raw non-indented line (such as a label) to Sm90State.
+  (def- emit-raw ((st Sm90State) (ln str)) -> Sm90State
+    (sm90state-with-lines st (cons ln (sm90state-lines st))))
+
+  ;; Appends a list of indented PTX instruction lines in order to Sm90State.
+  (def- emit-lns ((st Sm90State) (lns (list str))) -> Sm90State
+    (if (null lns) st (emit-lns (emit-ln st (car lns)) (cdr lns))))
+
+  ;; Allocates a fresh label L_<N> in Sm90State.
+  (def- fresh-lbl ((st Sm90State)) -> (pair str Sm90State)
+    (let ((n (sm90state-n-lbl st)))
+      (cons (cat "L_" (str n)) (sm90state-with-n-lbl st (fx+ n 1)))))
+
+  ;; Allocates a fresh register in class cls, returning (reg . st2).
+  (def- fresh-reg ((st Sm90State) (cls sym)) -> (pair str Sm90State)
+    (let* ((rm (sm90state-regs st))
+           (n (map-get-or rm cls 0)))
+      (cons (cat "%" (str cls) (str n)) (sm90state-with-regs st (put rm cls (fx+ n 1))))))
+
+  ;; Returns t iff v is an exact non-float integer.
+  (def- int-p ((v any)) -> bool (and (numberp v) (not (f64p v))))
+
+  ;; Returns t iff v is an exact non-float integer within inclusive bounds [lo, hi].
+  (def- int-in-p ((v any) (lo any) (hi any)) -> bool (and (int-p v) (>= v lo) (<= v hi)))
+
+  ;; Returns t iff v is a canonical 2-limb (lo . hi) unsigned 32-bit pair.
+  (def- u64-pair-p ((v any)) -> bool
+    (and (pairp v) (int-in-p (car v) 0 4294967295) (int-in-p (cdr v) 0 4294967295)))
+
+  ;; Formats a validated scalar or narrow literal into PTX immediate syntax.
+  (def- fmt-imm ((ty sym) (val any)) -> (pair sym any)
+    (cond
+      ((and (eq ty 'f32) (or (f64p val) (numberp val))) (ok (sm80/fmt-f32-hex (sm80/to-f64-val val))))
+      ((and (eq ty 'f64) (or (f64p val) (numberp val))) (ok (sm80/fmt-f64-hex (sm80/to-f64-val val))))
+      ((and (mem-sym-p ty '(i32 s32)) (int-in-p val -2147483648 2147483647)) (ok (str (num/u32-to-i32 val))))
+      ((and (mem-sym-p ty '(u32 b32 f16x2 bf16x2)) (int-in-p val -2147483648 4294967295))
+       (ok (str (num/u32-mask val))))
+      ((and (eq ty 'i64) (u64-pair-p val)) (ok (sm80/i64-to-dec (num/u64-make (car val) (cdr val)))))
+      ((and (eq ty 'i64) (int-in-p val -9223372036854775808 9223372036854775807))
+       (ok (if (fixnump val) (sm80/i64-to-dec (num/u64-from-fixnum val)) (str val))))
+      ((and (mem-sym-p ty '(u64 b64)) (u64-pair-p val)) (ok (sm80/u64-to-dec (num/u64-make (car val) (cdr val)))))
+      ((and (mem-sym-p ty '(u64 b64)) (int-in-p val 0 18446744073709551615))
+       (ok (if (fixnump val) (sm80/u64-to-dec (num/u64-from-fixnum val)) (str val))))
+      ((and (mem-sym-p ty '(b8 u8)) (int-in-p val 0 255)) (ok (str val)))
+      ((and (eq ty 's8) (int-in-p val -128 127)) (ok (str val)))
+      ((and (mem-sym-p ty '(b16 u16 f16 bf16 e4m3x2 e5m2x2)) (int-in-p val 0 65535)) (ok (str val)))
+      ((and (eq ty 's16) (int-in-p val -32768 32767)) (ok (str val)))
+      (t (err (cat "invalid literal value for type " (str ty))))))
+
+  ;; Resolves a constant-indexed register-array slot to (elem-ty . reg-name).
+  (def- resolve-ra-slot ((st Sm90State) (name str) (idx-e any)) -> (pair sym any)
+    (let ((info (map-get-or (sm90state-reg-arrays st) name nil))
+          (idx (gv2/static-reg-idx idx-e)))
+      (cond
+        ((null info) (err (cat "undeclared reg-array: " name)))
+        ((fx< idx 0) (err (cat "dynamic index into reg-array forbidden (PAG-1a): " name)))
+        ((fx>= idx (cdr info)) (err (cat "reg-array index out of bounds: " name)))
+        (t (ok (cons (car info) (cat "%ra_" (sm80/ptx-ident name) "_" (str idx))))))))
+
+  ;; Emits expr e and converts its result to a .u32 register if needed.
+  (def- sm90a-emit-u32 ((st Sm90State) (e any)) -> (pair sym any)
+    (with-ok (r (sm90a-emit-expr st e))
+      (let ((reg (car (cdr r))) (s1 (cdr (cdr r))) (ty (ir/expr-ty e)))
+        (cond
+          ((eq ty 'u32) (ok (cons reg s1)))
+          ((eq ty 'bool)
+           (let ((u (fresh-reg s1 'ru)))
+             (ok (cons (car u) (emit-ln (cdr u) (cat "selp.u32 " (car u) ", 1, 0, " reg ";"))))))
+          ((mem-sym-p ty '(b32 f32 f16x2 bf16x2))
+           (let ((u (fresh-reg s1 'ru)))
+             (ok (cons (car u) (emit-ln (cdr u) (cat "mov.b32 " (car u) ", " reg ";"))))))
+          ((mem-sym-p ty '(i32 s32 u16 s16 i64 u64 u8 s8))
+           (let ((u (fresh-reg s1 'ru)))
+             (ok (cons (car u) (emit-ln (cdr u) (cat "cvt.u32." (v2-ptx-ty ty) " " (car u) ", " reg ";"))))))
+          (t (err (cat "cannot convert expression type to u32: " (str ty))))))))
+
+  ;; Emits expr e and converts its result to an .s32 register for TMA coordinates.
+  (def- sm90a-emit-s32 ((st Sm90State) (e any)) -> (pair sym any)
+    (with-ok (r (sm90a-emit-expr st e))
+      (let ((reg (car (cdr r))) (s1 (cdr (cdr r))) (ty (ir/expr-ty e)))
+        (cond
+          ((mem-sym-p ty '(i32 s32)) (ok (cons reg s1)))
+          ((mem-sym-p ty '(u32 u16 s16 i64 u64 u8 s8))
+           (let ((d (fresh-reg s1 'r)))
+             (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.s32." (v2-ptx-ty ty) " " (car d) ", " reg ";"))))))
+          ((eq ty 'b32)
+           (let ((d (fresh-reg s1 'r)))
+             (ok (cons (car d) (emit-ln (cdr d) (cat "mov.b32 " (car d) ", " reg ";"))))))
+          (t (err (cat "cannot convert TMA coordinate type to s32: " (str ty))))))))
+
+  ;; Emits a list of TMA coordinate expressions into .s32 registers.
+  (def- sm90a-emit-coords ((st Sm90State) (es (list any)) (acc (list str))) -> (pair sym any)
+    (if (null es)
+      (ok (cons (reverse acc) st))
+      (with-ok (r (sm90a-emit-s32 st (car es)))
+        (sm90a-emit-coords (cdr (cdr r)) (cdr es) (cons (car (cdr r)) acc)))))
+
+  ;; Emits expr e and converts its result to a 16-bit .u16/.b16 register for TMA multicast masks.
+  (def- sm90a-emit-mcast16 ((st Sm90State) (e any)) -> (pair sym any)
+    (with-ok (r (sm90a-emit-expr st e))
+      (let ((reg (car (cdr r))) (s1 (cdr (cdr r))) (ty (ir/expr-ty e)))
+        (cond
+          ((mem-sym-p ty '(u16 b16)) (ok (cons reg s1)))
+          ((mem-sym-p ty '(u32 i32 s32 u64 i64))
+           (let ((h (fresh-reg s1 'rhu)))
+             (ok (cons (car h) (emit-ln (cdr h) (cat "cvt.u16." (v2-ptx-ty ty) " " (car h) ", " reg ";"))))))
+          (t (err (cat "cannot convert TMA multicast mask type to u16: " (str ty))))))))
+
+  ;; Validates a constant byte offset and access span against static SMEM size (or Hopper opt-in cap).
+  (def- sm90a-check-smem-span ((st Sm90State) (smem-name str) (off-e any) (span-bytes i64)) -> (pair sym any)
+    (let ((info (map-get-or (sm90state-smems st) smem-name nil)))
+      (cond
+        ((null info) (err (cat "unknown shared memory symbol: " smem-name)))
+        ((fx<= span-bytes 0) (err "shared memory access span must be positive"))
+        (t
+         (let* ((decl-sz (nth 2 info))
+                (lim (if (fx>= decl-sz 0) decl-sz (fx- (gb90/hopper-max-smem-optin) (sm90state-static-smem st)))))
+           (cond
+             ((fx> span-bytes lim) (err (cat "shared memory access exceeds declared size for " smem-name)))
+             ((null off-e) (ok t))
+             ((and (pairp off-e) (eq (ir/expr-tag off-e) 'e-lit))
+              (let ((v (nth 2 off-e)))
+                (if (or (not (fixnump v)) (fx< v 0) (fx> v (fx- lim span-bytes)))
+                  (err (cat "shared memory constant byte offset out of bounds for " smem-name))
+                  (ok t))))
+             (t (ok t))))))))
+
+  ;; Computes a 32-bit shared-memory byte address register: smem_sym + byte_off.
+  (def- sm90a-smem-byte-addr ((st Sm90State) (smem-name str) (off-e any)) -> (pair sym any)
+    (with-ok (_ (sm90a-check-smem-span st smem-name off-e 1))
+      (let* ((info (map-get-or (sm90state-smems st) smem-name nil))
+             (a0 (fresh-reg st 'ru))
+             (s0 (emit-ln (cdr a0) (cat "mov.u32 " (car a0) ", " (nth 0 info) ";"))))
+        (if (null off-e)
+          (ok (cons (car a0) s0))
+          (with-ok (ro (sm90a-emit-u32 s0 off-e))
+            (let ((a1 (fresh-reg (cdr (cdr ro)) 'ru)))
+              (ok (cons (car a1)
+                        (emit-ln (cdr a1)
+                                 (cat "add.u32 " (car a1) ", " (car a0) ", " (car (cdr ro)) ";"))))))))))
+
+  ;; Computes a global or shared element-strided byte address register.
+  (def- sm90a-addr ((st Sm90State) (is-global bool) (name str) (idx-e any)) -> (pair sym any)
+    (let ((info (map-get-or (if is-global (sm90state-slices st) (sm90state-smems st)) name nil)))
+      (cond
+        ((null info) (err (cat (if is-global "unknown global slice: " "unknown shared array: ") name)))
+        ((and (not is-global) (pairp idx-e) (eq (ir/expr-tag idx-e) 'e-lit)
+              (let* ((v (nth 2 idx-e)) (esz (nth 1 info)) (dsz (nth 2 info))
+                     (lim (if (fx>= dsz 0) dsz (fx- (gb90/hopper-max-smem-optin) (sm90state-static-smem st)))))
+                (or (not (fixnump v)) (fx< v 0) (fx<= esz 0) (fx>= v (fx/ lim esz)))))
+         (err (cat "shared memory constant element index out of bounds for " name)))
+        (t
+         (with-ok (ri (sm90a-emit-expr st idx-e))
+           (let* ((ireg (car (cdr ri))) (s0 (cdr (cdr ri)))
+                  (ity (ir/expr-ty idx-e))
+                  (esz (if is-global (ir/ty-bytes (nth 0 info)) (nth 1 info)))
+                  (cls (if is-global 'rdu 'ru)) (uty (if is-global 'u64 'u32))
+                  (bty (if is-global "b64" "b32")) (aty (if is-global "u64" "u32"))
+                  (bp (if is-global (cons (nth 1 info) s0)
+                        (let ((b (fresh-reg s0 'ru)))
+                          (cons (car b) (emit-ln (cdr b) (cat "mov.u32 " (car b) ", " (nth 0 info) ";"))))))
+                  (up (if (eq ity uty) (cons ireg (cdr bp))
+                        (let ((u (fresh-reg (cdr bp) cls)))
+                          (cons (car u) (emit-ln (cdr u) (cat "cvt." aty "." (v2-ptx-ty ity) " " (car u) ", " ireg ";"))))))
+                  (ap (fresh-reg (cdr up) cls)))
+             (if (fx<= esz 1)
+               (ok (cons (car ap) (emit-ln (cdr ap) (cat "add." aty " " (car ap) ", " (car bp) ", " (car up) ";"))))
+               (let* ((sh (cond ((fx= esz 2) "1") ((fx= esz 4) "2") (t "3")))
+                      (op (fresh-reg (cdr ap) cls))
+                      (s1 (emit-ln (cdr op) (cat "shl." bty " " (car op) ", " (car up) ", " sh ";"))))
+                 (ok (cons (car ap) (emit-ln s1 (cat "add." aty " " (car ap) ", " (car bp) ", " (car op) ";"))))))))))))
+
+  ;; Evaluates e as an immediate string if non-bool e-lit, else emits into a register.
+  (def- sm90a-imm-or-reg ((st Sm90State) (e any)) -> (pair sym any)
+    (if (and (pairp e) (eq (ir/expr-tag e) 'e-lit) (not (eq (ir/expr-ty e) 'bool)))
+      (with-ok (imm (fmt-imm (ir/expr-ty e) (nth 2 e))) (ok (cons (cdr imm) st)))
+      (sm90a-emit-expr st e)))
+
+  ;; Emits a list of expressions into registers, returning (ok (regs . st2)).
+  (def- sm90a-emit-exprs ((st Sm90State) (es (list any)) (acc (list str))) -> (pair sym any)
+    (if (null es)
+      (ok (cons (reverse acc) st))
+      (with-ok (r (sm90a-emit-expr st (car es)))
+        (sm90a-emit-exprs (cdr (cdr r)) (cdr es) (cons (car (cdr r)) acc)))))
+
+  ;; Appends validated instruction lines for fresh-reg result dst into Sm90State.
+  (def- finish-reg-lns ((dst (pair str Sm90State)) (lns-res (pair sym any))) -> (pair sym any)
+    (with-ok (lns lns-res) (ok (cons (car dst) (emit-lns (cdr dst) (cdr lns))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Expression lowering (v1 + v2 + Hopper sm_90a)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one FP4 E2M1 nibble decode lane into f32 register out.
+  (def- e2m1-lane-lines ((pk str) (out str) (t0 str) (t1 str) (t2 str) (lane i64)) -> (list str)
+    (list (cat "shr.u32 " t0 ", " pk ", " (str (fx* lane 4)) ";")
+          (cat "and.b32 " t1 ", " t0 ", 7;") (cat "shl.b32 " t1 ", " t1 ", 2;")
+          (cat "shr.u32 " t1 ", 0xC8643210, " t1 ";") (cat "and.b32 " t1 ", " t1 ", 15;")
+          (cat "cvt.rn.f32.u32 " out ", " t1 ";") (cat "mul.rn.f32 " out ", " out ", 0f3F000000;")
+          (cat "and.b32 " t2 ", " t0 ", 8;") (cat "shl.b32 " t2 ", " t2 ", 28;")
+          (cat "mov.b32 " t1 ", " out ";") (cat "or.b32 " t1 ", " t1 ", " t2 ";")
+          (cat "mov.b32 " out ", " t1 ";")))
+
+  ;; Supplies a .b16 FP8 source register, unpacking the low 16 bits from a 32-bit carrier if needed.
+  (def- sm90a-fp8-source ((st Sm90State) (src str) (ty sym)) -> (pair sym any)
+    (cond
+      ((mem-sym-p ty '(b16 e4m3x2 e5m2x2)) (ok (cons src st)))
+      ((eq ty 'u16)
+       (let ((r (fresh-reg st 'rhb)))
+         (ok (cons (car r) (emit-ln (cdr r) (cat "mov.b16 " (car r) ", " src ";"))))))
+      ((mem-sym-p ty '(f16x2 bf16x2 b32 u32))
+       (let* ((lo (fresh-reg st 'rhb)) (hi (fresh-reg (cdr lo) 'rhb)))
+         (ok (cons (car lo) (emit-ln (cdr hi) (cat "mov.b32 {" (car lo) ", " (car hi) "}, " src ";"))))))
+      (t (err "cvt fp8x2 requires a 16-bit or 32-bit packed source"))))
+
+  ;; Emits packed sm_89+/sm_90a FP8 pair conversion expression e-cvt-fp8x2.
+  (def- sm90a-emit-cvt-fp8x2 ((st Sm90State) (ty sym) (e any)) -> (pair sym any)
+    (let* ((ae (nth 3 e)) (be (nth 4 e)) (op (nth 2 e)) (src-ty (ir/expr-ty ae))
+           (to-fp8 (mem-sym-p op '(e4m3x2-f32 f32-to-e4m3x2 e5m2x2-f32 f32-to-e5m2x2))))
+      (cond
+        ((and to-fp8 (not (and (eq src-ty 'f32) (not (null be)) (eq (ir/expr-ty be) 'f32))))
+         (err "cvt fp8x2.f32 requires two f32 sources"))
+        ((and (not to-fp8) (not (null be))) (err "cvt f16x2.fp8x2 requires one packed source"))
+        (t
+         (with-ok (ra (sm90a-emit-expr st ae))
+           (with-ok (rb (if to-fp8 (sm90a-emit-expr (cdr (cdr ra)) be) (ok (cons nil (cdr (cdr ra))))))
+             (with-ok (ap (if to-fp8
+                            (ok (cons (car (cdr ra)) (cdr (cdr rb))))
+                            (sm90a-fp8-source (cdr (cdr rb)) (car (cdr ra)) src-ty)))
+               (let ((dst (fresh-reg (cdr (cdr ap)) (if to-fp8 'rhb 'rb))))
+                 (with-ok (lns (sm80/emit-cvt-fp8x2-line op (car dst) (car (cdr ap)) (car (cdr rb))
+                                                         (sm90state-target st)))
+                   (let ((s1 (emit-lns (cdr dst) (cdr lns))))
+                     (if (and to-fp8 (or (eq ty 'u32) (eq ty 'b32)))
+                       (let* ((rhu (fresh-reg s1 'rhu)) (ru (fresh-reg (cdr rhu) 'ru))
+                              (s2 (emit-ln (cdr ru) (cat "mov.b16 " (car rhu) ", " (car dst) ";"))))
+                         (ok (cons (car ru) (emit-ln s2 (cat "cvt.u32.u16 " (car ru) ", " (car rhu) ";")))))
+                       (ok (cons (car dst) s1)))))))))))))
+
+  ;; Emits unary scalar and packing instructions onto legal PTX register widths.
+  (def- sm90a-unop ((st Sm90State) (ty sym) (op sym) (a str)) -> (pair sym any)
+    (let* ((d (fresh-reg st (ty-reg-cls ty))) (r (car d)) (pty (v2-ptx-ty ty))
+           (inst (tbl-get op '((not . "not.pred") (rsqrt-approx . "rsqrt.approx.f32")
+                               (exp2-approx . "ex2.approx.f32") (log2-approx . "lg2.approx.f32")) "")))
+      (cond
+        ((not (equal inst "")) (ok (cons r (emit-ln (cdr d) (cat inst " " r ", " a ";")))))
+        ((eq op 'neg)
+         (ok (cons r (emit-ln (cdr d) (if (ir/unsigned-int-ty-p ty) (cat "sub." pty " " r ", 0, " a ";")
+                                        (cat "neg." pty " " r ", " a ";"))))))
+        ((mem-sym-p op '(abs sqrt bit-not))
+         (ok (cons r (emit-ln (cdr d) (cat (cond ((eq op 'sqrt) (cat "sqrt.rn." pty))
+                                                 ((eq op 'bit-not) (if (fx= (ir/ty-bytes ty) 8) "not.b64" "not.b32"))
+                                                 ((ir/unsigned-int-ty-p ty) (cat "mov." pty))
+                                                 (t (cat "abs." pty)))
+                                           " " r ", " a ";")))))
+        ((mem-sym-p op '(f32-to-bf16-u32 f32-to-f16-u32 f16-u32-to-f32))
+         (let* ((h (fresh-reg (cdr d) 'rhb)) (u (fresh-reg (cdr h) 'rhu)))
+           (ok (cons r (emit-lns (cdr u)
+              (if (eq op 'f16-u32-to-f32)
+                (list (cat "cvt.u16.u32 " (car u) ", " a ";") (cat "mov.b16 " (car h) ", " (car u) ";")
+                      (cat "cvt.f32.f16 " r ", " (car h) ";"))
+                (list (cat "cvt.rn." (if (eq op 'f32-to-f16-u32) "f16" "bf16") ".f32 " (car h) ", " a ";")
+                      (cat "mov.b16 " (car u) ", " (car h) ";") (cat "cvt.u32.u16 " r ", " (car u) ";"))))))))
+        ((eq op 'bf16-u32-to-f32)
+         (let ((b (fresh-reg (cdr d) 'rb)))
+           (ok (cons r (emit-lns (cdr b) (list (cat "shl.b32 " (car b) ", " a ", 16;")
+                                               (cat "mov.b32 " r ", " (car b) ";")))))))
+        (t (err (cat "unsupported unary op: " (str op)))))))
+
+  ;; Selects f64 min/max with NaN propagation and IEEE signed-zero tie breaking.
+  (def- sm90a-f64-minmax ((st Sm90State) (d str) (op sym) (a str) (b str)) -> (pair sym any)
+    (let* ((p (fresh-reg st 'p)) (bits (fresh-reg (cdr p) 'rdb)) (tie (fresh-reg (cdr bits) 'fd)) (v (car p)))
+      (ok (cons d (emit-lns (cdr tie) (list
+        (cat "setp." (if (eq op 'min) "lt" "gt") ".f64 " v ", " a ", " b ";")
+        (cat "selp.f64 " d ", " a ", " b ", " v ";")
+        (cat (if (eq op 'min) "or.b64 " "and.b64 ") (car bits) ", " a ", " b ";")
+        (cat "mov.b64 " (car tie) ", " (car bits) ";")
+        (cat "setp.eq.f64 " v ", " a ", " b ";") (cat "@" v " mov.f64 " d ", " (car tie) ";")
+        (cat "setp.nan.f64 " v ", " b ", " b ";") (cat "@" v " mov.f64 " d ", " b ";")
+        (cat "setp.nan.f64 " v ", " a ", " a ";") (cat "@" v " mov.f64 " d ", " a ";")))))))
+
+  ;; Lowers binary arithmetic, bitwise, shift, comparison, and div-ceil operations.
+  (def- sm90a-binop ((st Sm90State) (ty sym) (src sym) (op sym) (a str) (b str)) -> (pair sym any)
+    (let* ((d (fresh-reg st (ty-reg-cls ty))) (r (car d)) (pty (v2-ptx-ty ty))
+           (flt (ir/float-ty-p ty))
+           (bits (cond ((fx= (ir/ty-bytes ty) 8) "b64") ((eq ty 'bool) "pred") (t "b32")))
+           (bit-op (tbl-get op '((bit-and . "and") (bit-or . "or") (bit-xor . "xor")) "")))
+      (cond
+        ((and (eq src 'bool) (mem-sym-p op '(eq ne)))
+         (let ((s0 (emit-ln (cdr d) (cat "xor.pred " r ", " a ", " b ";"))))
+           (ok (cons r (if (eq op 'ne) s0 (emit-ln s0 (cat "not.pred " r ", " r ";")))))))
+        ((mem-sym-p op '(shl shr))
+         (let* ((u (fresh-reg (cdr d) 'ru)) (wide (equal bits "b64")) (v (car u))
+                (s0 (cond
+                      ((not wide) (cdr u))
+                      ((eq ty 'b64)
+                       (let ((u64t (fresh-reg (cdr u) 'rdu)))
+                         (emit-lns (cdr u64t) (list (cat "mov.b64 " (car u64t) ", " b ";")
+                                                    (cat "cvt.u32.u64 " v ", " (car u64t) ";")))))
+                      (t (emit-ln (cdr u) (cat "cvt.u32." pty " " v ", " b ";"))))))
+           (ok (cons r (emit-lns s0 (list (cat "and.b32 " v ", " (if wide v b) ", " (if wide "63" "31") ";")
+                                          (cat (if (eq op 'shl) (cat "shl." bits) (cat "shr." pty)) " " r ", " a ", " v ";")))))))
+        ((eq op 'div-ceil)
+         (let* ((p (fresh-reg (cdr d) 'p)) (tmp (fresh-reg (cdr p) (ty-reg-cls ty))) (v (car tmp))
+                (guard (cat "@!" (car p) " ")))
+           (ok (cons r (emit-lns (cdr tmp) (list (cat "mov." pty " " r ", 0;")
+               (cat "setp.eq." pty " " (car p) ", " a ", 0;") (cat guard "sub." pty " " v ", " a ", 1;")
+               (cat guard "div." pty " " v ", " v ", " b ";") (cat guard "add." pty " " r ", " v ", 1;")))))))
+        ((and (eq ty 'f64) (mem-sym-p op '(min max))) (sm90a-f64-minmax (cdr d) r op a b))
+        (t (let ((inst (cond ((mem-sym-p op '(eq ne lt le gt ge))
+                              (cat "setp." (if (and (eq op 'ne) (ir/float-ty-p src)) "neu" (str op)) "." (v2-ptx-ty src)))
+                             ((not (equal bit-op "")) (cat bit-op "." bits))
+                             ((mem-sym-p op '(add sub mul div rem min max))
+                              (cat (str op) (cond ((and flt (mem-sym-p op '(min max))) ".NaN.") (flt ".rn.")
+                                                  ((eq op 'mul) ".lo.") (t ".")) pty))
+                             (t ""))))
+             (if (equal inst "") (err (cat "unsupported binop: " (str op)))
+               (ok (cons r (emit-ln (cdr d) (cat inst " " r ", " a ", " b ";"))))))))))
+
+  ;; Returns t iff ty is a floating-point type supported by scalar PTX casts.
+  (def- cast-float-ty-p ((ty sym)) -> bool (mem-sym-p ty '(f16 bf16 f32 f64)))
+
+  ;; Returns t iff ty is an integer type supported by scalar PTX casts.
+  (def- cast-int-ty-p ((ty sym)) -> bool (mem-sym-p ty '(u8 s8 u16 s16 i32 s32 u32 i64 u64)))
+
+  ;; Returns t iff ty is a bit/packed type restricted to same-width mov.b* reinterpret casts.
+  (def- cast-bit-ty-p ((ty sym)) -> bool (mem-sym-p ty '(b8 b16 b32 b64 f16x2 bf16x2 e4m3x2 e5m2x2)))
+
+  ;; Lowers bf16 (.b16 register) to f32 (.f32 register) via bit-shift expansion.
+  (def- sm90a-bf16-to-f32 ((st Sm90State) (a str)) -> (pair str Sm90State)
+    (let* ((h (fresh-reg st 'rhu)) (u (fresh-reg (cdr h) 'ru))
+           (b (fresh-reg (cdr u) 'rb)) (f (fresh-reg (cdr b) 'f)))
+      (cons (car f)
+            (emit-lns (cdr f)
+                      (list (cat "mov.b16 " (car h) ", " a ";")
+                            (cat "cvt.u32.u16 " (car u) ", " (car h) ";")
+                            (cat "shl.b32 " (car b) ", " (car u) ", 16;")
+                            (cat "mov.b32 " (car f) ", " (car b) ";"))))))
+
+  ;; Lowers scalar casts using legal sm_90a PTX conversion forms, failing closed on illegal pairs.
+  (def- sm90a-cast ((st Sm90State) (ty sym) (src sym) (a str)) -> (pair sym any)
+    (cond
+      ((or (mem-sym-p src '(e4m3 e5m2 tf32 e2m1)) (mem-sym-p ty '(e4m3 e5m2 tf32 e2m1)))
+       (err (cat "scalar cast unsupported for " (str src) " -> " (str ty))))
+      ((or (eq ty src) (and (mem-sym-p src '(i32 s32)) (mem-sym-p ty '(i32 s32)))) (ok (cons a st)))
+      ((or (cast-bit-ty-p src) (cast-bit-ty-p ty))
+       (let ((sb (ir/ty-bytes src)) (db (ir/ty-bytes ty)))
+         (if (or (not (fx= db sb)) (fx<= db 0) (eq src 'bool) (eq ty 'bool))
+           (err (cat "illegal cross-width bit cast: " (str src) " -> " (str ty)))
+           (let* ((d (fresh-reg st (ty-reg-cls ty)))
+                  (bty (cond ((fx= db 2) "b16") ((fx= db 8) "b64") (t "b32"))))
+             (ok (cons (car d) (emit-ln (cdr d) (cat "mov." bty " " (car d) ", " a ";"))))))))
+      ((eq src 'bool)
+       (let* ((u (fresh-reg st 'ru)) (s0 (emit-ln (cdr u) (cat "selp.u32 " (car u) ", 1, 0, " a ";"))))
+         (sm90a-cast s0 ty 'u32 (car u))))
+      ((eq ty 'bool)
+       (cond
+         ((eq src 'bf16) (let ((f (sm90a-bf16-to-f32 st a))) (sm90a-cast (cdr f) 'bool 'f32 (car f))))
+         ((eq src 'f16)
+          (let* ((f (fresh-reg st 'f)) (s0 (emit-ln (cdr f) (cat "cvt.f32.f16 " (car f) ", " a ";"))))
+            (sm90a-cast s0 'bool 'f32 (car f))))
+         ((or (eq src 'f32) (eq src 'f64))
+          (let ((d (fresh-reg st 'p)))
+            (ok (cons (car d) (emit-ln (cdr d) (cat "setp.neu." (v2-ptx-ty src) " " (car d) ", " a ", "
+                                                    (if (eq src 'f32) "0f00000000" "0d0000000000000000") ";"))))))
+         ((cast-int-ty-p src)
+          (let ((d (fresh-reg st 'p)))
+            (ok (cons (car d) (emit-ln (cdr d) (cat "setp.ne." (mov-ty src) " " (car d) ", " a ", 0;"))))))
+         (t (err (cat "unsupported cast types: " (str src) " -> " (str ty))))))
+      ((eq src 'bf16)
+       (let ((f (sm90a-bf16-to-f32 st a)))
+         (if (eq ty 'f32) (ok f) (sm90a-cast (cdr f) ty 'f32 (car f)))))
+      ((eq ty 'bf16)
+       (if (eq src 'f32)
+         (let ((d (fresh-reg st 'rhb)))
+           (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rn.bf16.f32 " (car d) ", " a ";")))))
+         (with-ok (rf (sm90a-cast st 'f32 src a))
+           (let ((d (fresh-reg (cdr (cdr rf)) 'rhb)))
+             (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rn.bf16.f32 " (car d) ", " (car (cdr rf)) ";"))))))))
+      ((and (cast-float-ty-p src) (cast-float-ty-p ty))
+       (let* ((d (fresh-reg st (ty-reg-cls ty)))
+              (widen (or (eq src 'f16) (and (eq src 'f32) (eq ty 'f64)))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt" (if widen "" ".rn") "." (v2-ptx-ty ty) "." (v2-ptx-ty src)
+                                                 " " (car d) ", " a ";"))))))
+      ((and (cast-int-ty-p src) (cast-float-ty-p ty))
+       (let ((d (fresh-reg st (ty-reg-cls ty))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rn." (v2-ptx-ty ty) "." (v2-ptx-ty src) " " (car d) ", " a ";"))))))
+      ((and (cast-float-ty-p src) (cast-int-ty-p ty))
+       (let ((d (fresh-reg st (ty-reg-cls ty))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt.rzi." (v2-ptx-ty ty) "." (v2-ptx-ty src) " " (car d) ", " a ";"))))))
+      ((and (cast-int-ty-p src) (cast-int-ty-p ty))
+       (let ((d (fresh-reg st (ty-reg-cls ty))))
+         (ok (cons (car d) (emit-ln (cdr d) (cat "cvt." (v2-ptx-ty ty) "." (v2-ptx-ty src) " " (car d) ", " a ";"))))))
+      (t (err (cat "unsupported cast types: " (str src) " -> " (str ty))))))
+
+  ;; Loads or stores predicates via byte-backed storage, never a PTX .pred memory op.
+  (def- sm90a-mem ((st Sm90State) (op str) (ty sym) (r str) (addr str) (store bool)) -> Sm90State
+    (let* ((pred (eq ty 'bool)) (tmp (if pred (fresh-reg st 'ru) (cons r st))) (v (car tmp))
+           (mem (cat "[" addr "]")) (sfx (storage-ty ty))
+           (s0 (if (and pred store) (emit-ln (cdr tmp) (cat "selp.u32 " v ", 1, 0, " r ";")) (cdr tmp)))
+           (s1 (emit-ln s0 (cat op "." sfx " " (if store (cat mem ", " v) (cat v ", " mem)) ";"))))
+      (if (and pred (not store)) (emit-ln s1 (cat "setp.ne.u32 " r ", " v ", 0;")) s1)))
+
+  ;; Emits a legacy global atomic add expression.
+  (def- sm90a-atomic-add ((st Sm90State) (ty sym) (name str) (idx any) (val any)) -> (pair sym any)
+    (with-ok (a (sm90a-addr st t name idx))
+      (with-ok (v (sm90a-emit-expr (cdr (cdr a)) val))
+        (let ((d (fresh-reg (cdr (cdr v)) (ty-reg-cls ty))))
+          (ok (cons (car d) (emit-ln (cdr d) (cat "atom.global.add." (if (eq ty 'i64) "u64" (v2-ptx-ty ty))
+                                                  " " (car d) ", [" (car (cdr a)) "], " (car (cdr v)) ";"))))))))
+
+  ;; Lowers warp-id from the linear CTA thread index.
+  (def- sm90a-warp-id ((st Sm90State)) -> (pair sym any)
+    (let* ((a (fresh-reg st 'ru)) (b (fresh-reg (cdr a) 'ru)) (d (fresh-reg (cdr b) 'r)) (x (car a)) (y (car b)))
+      (ok (cons (car d) (emit-lns (cdr d) (list
+          (cat "mov.u32 " x ", %tid.z;") (cat "mov.u32 " y ", %ntid.y;")
+          (cat "mad.lo.u32 " x ", " x ", " y ", %tid.y;") (cat "mov.u32 " y ", %ntid.x;")
+          (cat "mad.lo.u32 " x ", " x ", " y ", %tid.x;") (cat "shr.u32 " x ", " x ", 5;")
+          (cat "cvt.s32.u32 " (car d) ", " x ";")))))))
+
+  ;; Emits a 64-bit GMMA SMEM descriptor with exact base_offset (bits 49..51) for constant and dynamic offsets.
+  (def- sm90a-emit-wgmma-desc ((st Sm90State) (smem-name str) (off-e any)
+                               (lbo i64) (sbo i64) (swizzle sym)) -> (pair sym any)
+    (let ((info (map-get-or (sm90state-smems st) smem-name nil)))
+      (if (null info)
+        (err (cat "unknown shared memory symbol: " smem-name))
+        (let* ((smem-al (nth 3 info))
+               (is-const (or (null off-e) (and (pairp off-e) (eq (ir/expr-tag off-e) 'e-lit))))
+               (off-val (cond ((null off-e) 0) (is-const (nth 2 off-e)) (t nil))))
+          (if (and is-const (or (not (fixnump off-val)) (fx< off-val 0)
+                                (not (fx= (fxand off-val 15) 0)) (fx>= off-val 262144)))
+            (err "wgmma descriptor constant byte offset must be 16B-aligned in [0, 262144)")
+            (with-ok (_ (sm90a-check-smem-span st smem-name off-e 16))
+              (let* ((use-static-bo (and is-const (or (eq swizzle 'none) (fx>= smem-al 1024))))
+                     (base-off (if (or (not use-static-bo) (eq swizzle 'none)) 0 (fxand (fxshr off-val 7) 7))))
+                (with-ok (hx (wgmma-desc-hi-hex lbo sbo base-off swizzle))
+                  (with-ok (sa (sm90a-smem-byte-addr st smem-name off-e))
+                    (let* ((s0 (cdr (cdr sa))) (addr (car (cdr sa)))
+                           (t0 (fresh-reg s0 'ru)) (t1 (fresh-reg (cdr t0) 'ru))
+                           (d0 (fresh-reg (cdr t1) 'rdu)) (d1 (fresh-reg (cdr d0) 'rdu))
+                           (s1 (emit-lns (cdr d1)
+                                         (list (cat "shr.u32 " (car t0) ", " addr ", 4;")
+                                               (cat "and.b32 " (car t1) ", " (car t0) ", 16383;")
+                                               (cat "cvt.u64.u32 " (car d0) ", " (car t1) ";")
+                                               (cat "or.b64 " (car d1) ", " (car d0) ", " (cdr hx) ";")))))
+                      (if (or use-static-bo (eq swizzle 'none))
+                        (ok (cons (car d1) s1))
+                        (let* ((b0 (fresh-reg s1 'ru)) (b1 (fresh-reg (cdr b0) 'ru))
+                               (b2 (fresh-reg (cdr b1) 'rdu)) (b3 (fresh-reg (cdr b2) 'rdu))
+                               (d2 (fresh-reg (cdr b3) 'rdu)))
+                          (ok (cons (car d2)
+                                    (emit-lns (cdr d2)
+                                              (list (cat "shr.u32 " (car b0) ", " addr ", 7;")
+                                                    (cat "and.b32 " (car b1) ", " (car b0) ", 7;")
+                                                    (cat "cvt.u64.u32 " (car b2) ", " (car b1) ";")
+                                                    (cat "shl.b64 " (car b3) ", " (car b2) ", 49;")
+                                                    (cat "or.b64 " (car d2) ", " (car d1) ", " (car b3) ";")))))))))))))))))
+
+  ;; Emits Hopper sm_90a expressions: e-wgmma-desc, e-elect-sync, and e-mapa-cluster.
+  (def- sm90a-emit-expr-hopper ((st Sm90State) (tag sym) (e any)) -> (pair sym any)
+    (cond
+      ((eq tag 'e-wgmma-desc)
+       (if (or (not (fixnump (nth 4 e))) (fx< (nth 4 e) 0) (not (fixnump (nth 5 e))) (fx< (nth 5 e) 0))
+         (err "e-wgmma-desc LBO and SBO must be non-negative integer literals")
+         (sm90a-emit-wgmma-desc st (nth 2 e) (nth 3 e) (nth 4 e) (nth 5 e) (nth 6 e))))
+      ((eq tag 'e-elect-sync)
+       (with-ok (rm (sm90a-emit-u32 st (nth 2 e)))
+         (let ((p (fresh-reg (cdr (cdr rm)) 'p)))
+           (ok (cons (car p) (emit-ln (cdr p) (cat "elect.sync _|" (car p) ", " (car (cdr rm)) ";")))))))
+      ((eq tag 'e-mapa-cluster)
+       (with-ok (_ (sm90a-check-smem-span st (nth 2 e) (nth 3 e) 4))
+         (with-ok (ra (sm90a-smem-byte-addr st (nth 2 e) (nth 3 e)))
+           (with-ok (rr (sm90a-emit-u32 (cdr (cdr ra)) (nth 4 e)))
+             (let ((d (fresh-reg (cdr (cdr rr)) 'ru)))
+               (ok (cons (car d)
+                         (emit-ln (cdr d) (cat "mapa.shared::cluster.u32 " (car d) ", "
+                                               (car (cdr ra)) ", " (car (cdr rr)) ";")))))))))
+      (t (err (cat "unsupported sm_90a expression tag: " (str tag))))))
+
+  ;; Emits GIR v2 and Hopper sm_90a expression nodes into a register.
+  (def- sm90a-emit-expr-v2 ((st Sm90State) (tag sym) (ty sym) (e any)) -> (pair sym any)
+    (cond
+      ((ir/gir-sm90a-expr-tag-p tag) (sm90a-emit-expr-hopper st tag e))
+      ((eq tag 'e-shfl-sync)
+       (if (not (sm90state-warp-aligned st))
+         (err "shfl.sync requires warp-aligned block size")
+         (with-ok (rm (sm90a-imm-or-reg st (nth 3 e)))
+           (with-ok (rv (sm90a-emit-expr (cdr (cdr rm)) (nth 4 e)))
+             (with-ok (ro (sm90a-imm-or-reg (cdr (cdr rv)) (nth 5 e)))
+               (with-ok (rc (sm90a-imm-or-reg (cdr (cdr ro)) (nth 6 e)))
+                 (let* ((bs (fresh-reg (cdr (cdr rc)) 'rb)) (bd (fresh-reg (cdr bs) 'rb))
+                        (dst (fresh-reg (cdr bd) (ty-reg-cls ty)))
+                        (s1 (emit-ln (cdr dst) (cat "mov.b32 " (car bs) ", " (car (cdr rv)) ";"))))
+                   (with-ok (lns (sm80/emit-shfl-sync-line (nth 2 e) (car bd) (car bs)
+                                                           (car (cdr ro)) (car (cdr rc)) (car (cdr rm))))
+                     (ok (cons (car dst)
+                               (emit-ln (emit-lns s1 (cdr lns))
+                                        (cat "mov.b32 " (car dst) ", " (car bd) ";"))))))))))))
+      ((or (eq tag 'e-vote-sync) (eq tag 'e-redux-sync))
+       (if (not (sm90state-warp-aligned st))
+         (err (cat (str tag) " requires warp-aligned block size"))
+         (with-ok (rm (sm90a-imm-or-reg st (nth 3 e)))
+           (with-ok (rv (sm90a-emit-expr (cdr (cdr rm)) (nth 4 e)))
+             (let ((dst (fresh-reg (cdr (cdr rv)) (ty-reg-cls ty))))
+               (finish-reg-lns dst
+                 (if (eq tag 'e-vote-sync)
+                   (sm80/emit-vote-sync-line (nth 2 e) (car dst) (car (cdr rv)) (car (cdr rm)))
+                   (sm80/emit-redux-sync-line (nth 2 e) ty (car dst) (car (cdr rv)) (car (cdr rm))))))))))
+      ((eq tag 'e-reg-array-get)
+       (with-ok (slot (resolve-ra-slot st (nth 2 e) (nth 3 e))) (ok (cons (cdr (cdr slot)) st))))
+      ((eq tag 'e-cvt-fp8x2) (sm90a-emit-cvt-fp8x2 st ty e))
+      ((mem-sym-p tag '(e-e2m1-decode4 e-e2m1-decode4-lane))
+       (let ((lane (if (eq tag 'e-e2m1-decode4) 0 (nth 3 e))))
+         (if (or (not (eq ty 'f32)) (not (fixnump lane)) (fx< lane 0) (fx> lane 3)
+                 (not (mem-sym-p (ir/expr-ty (nth 2 e)) '(u32 b32))))
+           (err "e2m1 decode requires f32 result, u32/b32 source, and lane in [0, 3]")
+           (with-ok (pk (sm90a-emit-expr st (nth 2 e)))
+             (let* ((r (fresh-reg (cdr (cdr pk)) 'f)) (t0 (fresh-reg (cdr r) 'ru))
+                    (t1 (fresh-reg (cdr t0) 'ru)) (t2 (fresh-reg (cdr t1) 'ru)))
+               (ok (cons (car r)
+                         (emit-lns (cdr t2)
+                                   (e2m1-lane-lines (car (cdr pk)) (car r) (car t0) (car t1) (car t2) lane)))))))))
+      ((eq tag 'e-ld-mem)
+       (with-ok (ra (sm90a-addr st t (nth 4 e) (nth 5 e)))
+         (let ((dst (fresh-reg (cdr (cdr ra)) (ty-reg-cls ty))))
+           (finish-reg-lns dst (sm80/emit-ld-mem-line (nth 2 e) (nth 3 e) ty (car dst) (car (cdr ra)))))))
+      ((eq tag 'e-atom-mem)
+       (with-ok (ra (sm90a-addr st t (nth 5 e) (nth 6 e)))
+         (with-ok (rv (sm90a-emit-expr (cdr (cdr ra)) (nth 7 e)))
+           (let ((dst (fresh-reg (cdr (cdr rv)) (ty-reg-cls ty))))
+             (finish-reg-lns dst (sm80/emit-atom-mem-line (nth 2 e) (nth 3 e) (nth 4 e) ty
+                                                          (car dst) (car (cdr ra)) (car (cdr rv))))))))
+      (t (err (cat "unsupported expression tag: " (str tag))))))
+
+  ;; Maps a SIMT or cluster coordinate symbol to its PTX special register name, or "".
+  (def- sm90a-coord-sreg ((which sym)) -> str
+    (cond ((eq which 'cluster-ctarank) "%cluster_ctarank")
+          ((eq which 'cluster-nctarank) "%cluster_nctarank")
+          (t (sm80/coord-sreg which))))
+
+  ;; Emits any GIR v1, v2, or Hopper sm_90a expression node into a register.
+  (def- sm90a-emit-expr ((st Sm90State) (e any)) -> (pair sym any)
+    (let ((tag (ir/expr-tag e)) (ty (ir/expr-ty e)))
+      (cond
+        ((eq tag 'e-lit)
+         (let ((dst (fresh-reg st (ty-reg-cls ty))))
+           (if (eq ty 'bool)
+             (let* ((ru (fresh-reg (cdr dst) 'ru))
+                    (b (and (not (null (nth 2 e))) (or (not (numberp (nth 2 e))) (not (= (nth 2 e) 0))))))
+               (ok (cons (car dst) (emit-ln (emit-ln (cdr ru) (cat "mov.u32 " (car ru) ", " (if b "1" "0") ";"))
+                                            (cat "setp.ne.u32 " (car dst) ", " (car ru) ", 0;")))))
+             (with-ok (imm (fmt-imm ty (nth 2 e)))
+               (ok (cons (car dst) (emit-ln (cdr dst) (cat "mov." (mov-ty ty) " " (car dst) ", " (cdr imm) ";"))))))))
+        ((eq tag 'e-var)
+         (let ((vi (map-get-or (sm90state-vars st) (nth 2 e) nil)))
+           (if (null vi) (err (cat "unbound variable: " (nth 2 e))) (ok (cons (cdr vi) st)))))
+        ((eq tag 'e-coord)
+         (let ((which (nth 2 e)))
+           (if (eq which 'warp-id)
+             (sm90a-warp-id st)
+             (let ((sr (sm90a-coord-sreg which)) (d (fresh-reg st 'r)))
+               (if (equal sr "") (err (cat "unsupported coord: " (str which)))
+                 (ok (cons (car d) (emit-ln (cdr d) (cat "mov.b32 " (car d) ", " sr ";")))))))))
+        ((eq tag 'e-slice-len)
+         (let ((slice (get-or (sm90state-slices st) (nth 2 e) nil)))
+           (if (null slice) (err "unbound slice length")
+             (let ((rd (fresh-reg st 'rd)))
+               (ok (cons (car rd) (emit-ln (cdr rd) (cat "cvt.s64.u64 " (car rd) ", " (nth 2 slice) ";"))))))))
+        ((eq tag 'e-unop)
+         (with-ok (a (sm90a-emit-expr st (nth 3 e))) (sm90a-unop (cdr (cdr a)) ty (nth 2 e) (car (cdr a)))))
+        ((eq tag 'e-binop)
+         (with-ok (a (sm90a-emit-expr st (nth 3 e)))
+           (with-ok (b (sm90a-emit-expr (cdr (cdr a)) (nth 4 e)))
+             (sm90a-binop (cdr (cdr b)) ty (ir/expr-ty (nth 3 e)) (nth 2 e) (car (cdr a)) (car (cdr b))))))
+        ((mem-sym-p tag '(e-shfl-down e-shfl-xor))
+         (sm90a-emit-expr-v2 st 'e-shfl-sync ty
+                             (ir/e-shfl-sync ty (if (eq tag 'e-shfl-down) 'down 'bfly)
+                                             (ir/e-lit 'u32 4294967295) (nth 2 e) (nth 3 e) (ir/e-lit 'u32 31))))
+        ((eq tag 'e-atomic-add) (sm90a-atomic-add st ty (nth 2 e) (nth 3 e) (nth 4 e)))
+        ((eq tag 'e-fma)
+         (with-ok (ra (sm90a-emit-expr st (nth 2 e)))
+           (with-ok (rb (sm90a-emit-expr (cdr (cdr ra)) (nth 3 e)))
+             (with-ok (rc (sm90a-emit-expr (cdr (cdr rb)) (nth 4 e)))
+               (let ((dst (fresh-reg (cdr (cdr rc)) (ty-reg-cls ty))))
+                 (ok (cons (car dst)
+                           (emit-ln (cdr dst) (cat "fma.rn." (v2-ptx-ty ty) " " (car dst) ", "
+                                                   (car (cdr ra)) ", " (car (cdr rb)) ", " (car (cdr rc)) ";")))))))))
+        ((eq tag 'e-cast)
+         (with-ok (r (sm90a-emit-expr st (nth 3 e))) (sm90a-cast (cdr (cdr r)) ty (nth 2 e) (car (cdr r)))))
+        ((eq tag 'e-select)
+         (with-ok (c (sm90a-emit-expr st (nth 2 e)))
+           (with-ok (a (sm90a-emit-expr (cdr (cdr c)) (nth 3 e)))
+             (with-ok (b (sm90a-emit-expr (cdr (cdr a)) (nth 4 e)))
+               (let ((d (fresh-reg (cdr (cdr b)) (ty-reg-cls ty))) (cr (car (cdr c))))
+                 (if (eq ty 'bool)
+                   (ok (cons (car d) (emit-lns (cdr d)
+                                               (list (cat "@" cr " " (copy-line ty (car d) (car (cdr a))))
+                                                     (cat "@!" cr " " (copy-line ty (car d) (car (cdr b))))))))
+                   (ok (cons (car d) (emit-ln (cdr d) (cat "selp." (mov-ty ty) " " (car d) ", "
+                                                           (car (cdr a)) ", " (car (cdr b)) ", " cr ";"))))))))))
+        ((mem-sym-p tag '(e-load-global e-load-shared))
+         (let ((global (eq tag 'e-load-global)))
+           (with-ok (ra (sm90a-addr st global (nth 2 e) (nth 3 e)))
+             (let ((d (fresh-reg (cdr (cdr ra)) (ty-reg-cls ty))))
+               (ok (cons (car d) (sm90a-mem (cdr d) (if global "ld.global" "ld.shared") ty (car d) (car (cdr ra)) nil)))))))
+        (t (sm90a-emit-expr-v2 st tag ty e)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Statement lowering (WGMMA, TMA, mbarrier, Hopper sync, and core v1/v2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies each register in regs into a fresh .b32 register when not already %rb.
+  (def- sm90a-to-b32 ((st Sm90State) (regs (list str)) (acc (list str))) -> (pair any Sm90State)
+    (cond ((null regs) (cons (reverse acc) st))
+          ((string-eq-at (car regs) 0 "%rb") (sm90a-to-b32 st (cdr regs) (cons (car regs) acc)))
+          (t (let ((rb (fresh-reg st 'rb)))
+               (sm90a-to-b32 (emit-ln (cdr rb) (cat "mov.b32 " (car rb) ", " (car regs) ";"))
+                             (cdr regs) (cons (car rb) acc))))))
+
+  ;; Stages non-%rb destination registers for packed f16 MMA accumulators.
+  (def- mma-half-dests ((st Sm90State) (regs (list str)) (acc (list str))) -> (pair (list str) Sm90State)
+    (cond ((null regs) (cons (reverse acc) st))
+          ((string-eq-at (car regs) 0 "%rb") (mma-half-dests st (cdr regs) (cons (car regs) acc)))
+          (t (let ((r (fresh-reg st 'rb))) (mma-half-dests (cdr r) (cdr regs) (cons (car r) acc))))))
+
+  ;; Writes back staged packed accumulators without emitting redundant self-moves.
+  (def- mma-half-writeback ((st Sm90State) (regs (list str)) (staged (list str))) -> Sm90State
+    (if (null regs)
+      st
+      (mma-half-writeback (if (equal (car regs) (car staged))
+                            st
+                            (emit-ln st (cat "mov.b32 " (car regs) ", " (car staged) ";")))
+                          (cdr regs) (cdr staged))))
+
+  ;; Resolves declared local destination variables and verifies their register class.
+  (def- sm90a-resolve-vars ((st Sm90State) (names (list str)) (cls sym) (acc (list str))) -> (pair sym any)
+    (if (null names)
+      (ok (reverse acc))
+      (let ((vi (get-or (sm90state-vars st) (car names) nil)))
+        (if (or (null vi) (not (or (eq (ty-reg-cls (car vi)) cls) (and (eq cls 'rb) (eq (car vi) 'u32)))))
+          (err (cat "unbound or incorrectly typed destination: " (car names)))
+          (sm90a-resolve-vars st (cdr names) cls (cons (cdr vi) acc))))))
+
+  ;; Finds the last occurrence of ASCII byte ch in string s scanning backward from i, or -1 if absent.
+  (def- rfind-byte ((s str) (ch i64) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) ch) i) (t (rfind-byte s ch (fx- i 1)))))
+
+  ;; Rejects non-canonical reg-array slot names (e.g. "acc_00" or "acc[00]") via gb90/parse-canon-uint.
+  (def- canon-ra-slot-name-p ((st Sm90State) (nm str)) -> bool
+    (let* ((n (len nm))
+           (arrs (sm90state-reg-arrays st))
+           (us (rfind-byte nm 95 (fx- n 1))))
+      (cond
+        ((and (fx> us 0) (fx< (fx+ us 1) n) (has arrs (sub nm 0 us)))
+         (let ((iv (gb90/parse-canon-uint (sub nm (fx+ us 1) n)))
+               (info (get arrs (sub nm 0 us))))
+           (and (fx>= iv 0) (fx< iv (cdr info)))))
+        ((and (fx>= n 3) (fx= (byte nm (fx- n 1)) 93))
+         (let ((lb (rfind-byte nm 91 (fx- n 2))))
+           (if (and (fx> lb 0) (has arrs (sub nm 0 lb)))
+             (let ((iv (gb90/parse-canon-uint (sub nm (fx+ lb 1) (fx- n 1))))
+                   (info (get arrs (sub nm 0 lb))))
+               (and (fx>= iv 0) (fx< iv (cdr info))))
+             t)))
+        (t t))))
+
+  ;; Resolves WGMMA acc-vars from declared locals or canonical reg-array slots to exact declared registers.
+  (def- sm90a-resolve-acc-vars ((st Sm90State) (names (list str)) (d-ty sym) (acc (list str))) -> (pair sym any)
+    (if (null names)
+      (ok (reverse acc))
+      (let* ((nm (car names))
+             (vi (if (and (stringp nm) (canon-ra-slot-name-p st nm))
+                   (get-or (sm90state-vars st) nm (get-or (sm90state-ra-slots st) nm nil))
+                   nil)))
+        (if (or (null vi) (not (gb90/wgmma-acc-ty-ok-p d-ty (car vi))))
+          (err (cat "unbound or mistyped wgmma accumulator: " (if (stringp nm) nm "")))
+          (sm90a-resolve-acc-vars st (cdr names) d-ty (cons (cdr vi) acc))))))
+
+  ;; Resolves one RS-mode WGMMA A-fragment operand directly to its bound .b32 register with zero post-fence staging.
+  (def- sm90a-resolve-rs-a-item ((st Sm90State) (item any)) -> (pair sym any)
+    (cond
+      ((stringp item)
+       (let ((vi (if (canon-ra-slot-name-p st item)
+                   (get-or (sm90state-vars st) item (get-or (sm90state-ra-slots st) item nil))
+                   nil)))
+         (if (or (null vi) (not (gb90/wgmma-rs-a-ty-ok-p (car vi))))
+           (err (cat "wgmma rs A operand must be a declared b32/f16x2/bf16x2 local or reg-array slot: " item))
+           (ok (cdr vi)))))
+      ((and (pairp item) (pairp (cdr item)) (pairp (cdr (cdr item))) (null (cdr (cdr (cdr item))))
+            (eq (ir/expr-tag item) 'e-var) (stringp (nth 2 item)))
+       (let* ((ty (ir/expr-ty item))
+              (nm (nth 2 item))
+              (vi (if (canon-ra-slot-name-p st nm)
+                    (get-or (sm90state-vars st) nm (get-or (sm90state-ra-slots st) nm nil))
+                    nil)))
+         (if (or (null vi) (not (eq ty (car vi))) (not (gb90/wgmma-rs-a-ty-ok-p ty)))
+           (err (cat "wgmma rs A operand must be a declared b32/f16x2/bf16x2 variable: " nm))
+           (ok (cdr vi)))))
+      ((and (pairp item) (pairp (cdr item)) (pairp (cdr (cdr item)))
+            (pairp (cdr (cdr (cdr item)))) (null (cdr (cdr (cdr (cdr item)))))
+            (eq (ir/expr-tag item) 'e-reg-array-get) (stringp (nth 2 item)))
+       (with-ok (slot (resolve-ra-slot st (nth 2 item) (nth 3 item)))
+         (let ((sty (car (cdr slot))))
+           (if (or (not (eq (ir/expr-ty item) sty)) (not (gb90/wgmma-rs-a-ty-ok-p sty)))
+             (err (cat "wgmma rs A reg-array slot must have type b32/f16x2/bf16x2: " (nth 2 item)))
+             (ok (cdr (cdr slot)))))))
+      (t (err "wgmma rs A operand must be a declared b32/f16x2/bf16x2 local variable or reg-array slot"))))
+
+  ;; Resolves WGMMA rs A-fragment operand list directly to 4 .b32 registers (zero mov.b32 emitted after fence).
+  (def- sm90a-resolve-rs-a ((st Sm90State) (xs (list any)) (acc (list str))) -> (pair sym any)
+    (if (null xs)
+      (ok (reverse acc))
+      (with-ok (r (sm90a-resolve-rs-a-item st (car xs)))
+        (sm90a-resolve-rs-a st (cdr xs) (cons (cdr r) acc)))))
+
+  ;; Looks up a TMA descriptor register from s-tma-param bindings (or u64 local fallback).
+  (def- sm90a-lookup-tmap ((st Sm90State) (tmap-name str)) -> (pair sym any)
+    (let ((tr (get-or (sm90state-tma-regs st) tmap-name nil)))
+      (if (not (null tr))
+        (ok tr)
+        (let ((vi (get-or (sm90state-vars st) tmap-name nil)))
+          (if (and (not (null vi)) (mem-sym-p (car vi) '(u64 b64)))
+            (ok (cdr vi))
+            (err (cat "undeclared TMA tensor map parameter: " tmap-name)))))))
+
+  ;; Checks exact Hopper WGMMA tile byte footprint (LBO+SBO) when op is e-wgmma-desc against declared SMEM.
+  (def- sm90a-check-wgmma-tile-span ((st Sm90State) (op any) (rows i64) (kv i64) (eb i64) (trans i64)) -> (pair sym any)
+    (if (and (pairp op) (eq (ir/expr-tag op) 'e-wgmma-desc))
+      (let* ((off-e (nth 3 op)) (lbo (nth 4 op)) (sbo (nth 5 op)) (sw (nth 6 op)))
+        (cond
+          ((not (and (pairp off-e) (eq (ir/expr-tag off-e) 'e-lit) (fixnump (nth 2 off-e)) (fx>= (nth 2 off-e) 0)))
+           (err "e-wgmma-desc byte offset must be a non-negative integer literal"))
+          ((or (not (fixnump lbo)) (fx< lbo 0) (not (fixnump sbo)) (fx< sbo 0))
+           (err "e-wgmma-desc LBO and SBO must be non-negative integer literals"))
+          ((not (symbolp sw)) (err "e-wgmma-desc swizzle must be a symbol"))
+          ((fx<= eb 0) (err "wgmma element byte width must be positive"))
+          (t
+           (with-ok (tb (gb90/wgmma-tile-bytes rows kv eb (fx= trans 1) lbo sbo sw))
+             (sm90a-check-smem-span st (nth 2 op) off-e (cdr tb))))))
+      (ok t)))
+
+  ;; Lowers Hopper WGMMA statements (fence, mma_async, commit_group, wait_group).
+  (def- sm90a-emit-stmt-wgmma ((st Sm90State) (tag sym) (s any)) -> (pair sym any)
+    (cond
+      ((eq tag 's-wgmma-fence) (ok (emit-ln st "wgmma.fence.sync.aligned;")))
+      ((eq tag 's-wgmma-commit) (ok (emit-ln st "wgmma.commit_group.sync.aligned;")))
+      ((eq tag 's-wgmma-wait)
+       (let ((n (nth 1 s)))
+         (if (or (not (fixnump n)) (fx< n 0) (fx> n 7))
+           (err (cat "wgmma.wait_group count out of range [0, 7]: " (str n)))
+           (ok (emit-ln st (cat "wgmma.wait_group.sync.aligned " (str n) ";"))))))
+      ((eq tag 's-wgmma-mma-async)
+       (let* ((mode (nth 1 s)) (shape (nth 2 s)) (d-ty (nth 3 s)) (a-ty (nth 4 s)) (b-ty (nth 5 s))
+              (dims (gv90/wgmma-shape-dims shape))
+              (nv (if (null dims) 0 (nth 1 dims))) (kv (if (null dims) 0 (nth 2 dims)))
+              (terr (wgmma-trans-err mode a-ty b-ty (nth 12 s) (nth 13 s))))
+         (if (not (null terr))
+           (err terr)
+           (with-ok (_ (if (eq mode 'ss)
+                         (sm90a-check-wgmma-tile-span st (nth 7 s) 64 kv (gb90/wgmma-elem-bytes a-ty) (nth 12 s))
+                         (ok t)))
+             (with-ok (_ (sm90a-check-wgmma-tile-span st (nth 8 s) nv kv (gb90/wgmma-elem-bytes b-ty) (nth 13 s)))
+               (with-ok (accs (sm90a-resolve-acc-vars st (nth 6 s) d-ty nil))
+                 (with-ok (ra (if (eq mode 'ss)
+                                (sm90a-emit-expr st (nth 7 s))
+                                (if (and (pairp (nth 7 s)) (fx= (length (nth 7 s)) 4))
+                                  (with-ok (rs (sm90a-resolve-rs-a st (nth 7 s) nil))
+                                    (ok (cons (cdr rs) st)))
+                                  (err "wgmma rs mode requires 4 A-fragment operands"))))
+                   (with-ok (rb (sm90a-emit-expr (cdr (cdr ra)) (nth 8 s)))
+                     (with-ok (lns (emit-wgmma-mma-async-line mode shape d-ty a-ty b-ty (cdr accs)
+                                                              (car (cdr ra)) (car (cdr rb))
+                                                              (nth 9 s) (nth 10 s) (nth 11 s)
+                                                              (nth 12 s) (nth 13 s)))
+                       (ok (emit-lns (cdr (cdr rb)) (cdr lns))))))))))))
+      (t (err (cat "unsupported wgmma statement tag: " (str tag))))))
+
+  ;; Validates that a TMA SMEM byte offset is a non-negative 16-byte-aligned integer literal.
+  (def- sm90a-check-tma-soff ((soff any) (kind str)) -> (pair sym any)
+    (if (and (pairp soff) (eq (ir/expr-tag soff) 'e-lit)
+             (mem-sym-p (ir/expr-ty soff) '(i32 s32 u32 i64 u64 u16 s16 u8 s8))
+             (fixnump (nth 2 soff)) (fx>= (nth 2 soff) 0) (fx= (fxand (nth 2 soff) 15) 0))
+      (ok (nth 2 soff))
+      (err (cat "TMA " kind " SMEM byte offset must be a non-negative 16-byte-aligned integer literal"))))
+
+  ;; Lowers Hopper TMA statements (param, load, store, commit, wait_read, wait).
+  (def- sm90a-emit-stmt-tma ((st Sm90State) (tag sym) (s any)) -> (pair sym any)
+    (cond
+      ((eq tag 's-tma-param) (ok st))
+      ((eq tag 's-tma-commit) (ok (emit-ln st "cp.async.bulk.commit_group;")))
+      ((or (eq tag 's-tma-wait-read) (eq tag 's-tma-wait))
+       (let ((n (nth 1 s)))
+         (if (or (not (fixnump n)) (fx< n 0) (fx> n 16))
+           (err (cat "TMA wait_group count out of range [0, 16]: " (str n)))
+           (ok (emit-ln st (cat (if (eq tag 's-tma-wait-read)
+                                  "cp.async.bulk.wait_group.read "
+                                  "cp.async.bulk.wait_group ")
+                                (str n) ";"))))))
+      ((eq tag 's-tma-load)
+       (let ((eb (nth 8 s)))
+         (if (or (not (fixnump eb)) (fx<= eb 0))
+           (err (cat "TMA load expect-bytes must be positive: " (str eb)))
+           (with-ok (_ (sm90a-check-tma-soff (nth 3 s) "load"))
+             (with-ok (_ (sm90a-check-smem-span st (nth 2 s) (nth 3 s) eb))
+               (with-ok (_ (sm90a-check-smem-span st (nth 6 s) (nth 7 s) 8))
+                 (with-ok (tm (sm90a-lookup-tmap st (nth 4 s)))
+                   (with-ok (dst (sm90a-smem-byte-addr st (nth 2 s) (nth 3 s)))
+                     (with-ok (cs (sm90a-emit-coords (cdr (cdr dst)) (nth 5 s) nil))
+                       (with-ok (mb (sm90a-smem-byte-addr (cdr (cdr cs)) (nth 6 s) (nth 7 s)))
+                         (with-ok (mc (if (null (nth 9 s))
+                                        (ok (cons nil (cdr (cdr mb))))
+                                        (sm90a-emit-mcast16 (cdr (cdr mb)) (nth 9 s))))
+                           (with-ok (lns (emit-tma-load-line (nth 1 s) (car (cdr dst)) (cdr tm)
+                                                             (car (cdr cs)) (car (cdr mb)) (car (cdr mc))))
+                             (ok (emit-lns (cdr (cdr mc)) (cdr lns)))))))))))))))
+      ((eq tag 's-tma-store)
+       (with-ok (_ (sm90a-check-tma-soff (nth 5 s) "store"))
+         (with-ok (_ (sm90a-check-smem-span st (nth 4 s) (nth 5 s) 16))
+           (with-ok (tm (sm90a-lookup-tmap st (nth 2 s)))
+             (with-ok (cs (sm90a-emit-coords st (nth 3 s) nil))
+               (with-ok (src (sm90a-smem-byte-addr (cdr (cdr cs)) (nth 4 s) (nth 5 s)))
+                 (with-ok (lns (emit-tma-store-line (nth 1 s) (cdr tm) (car (cdr cs)) (car (cdr src))))
+                   (ok (emit-lns (cdr (cdr src)) (cdr lns))))))))))
+      (t (err (cat "unsupported TMA statement tag: " (str tag))))))
+
+  ;; Lowers Hopper proxy fences, mbarrier ops, setmaxnreg, named/cluster barriers, DSM, and nanosleep.
+  (def- sm90a-emit-stmt-sync ((st Sm90State) (tag sym) (s any)) -> (pair sym any)
+    (cond
+      ((eq tag 's-sm90a-hints) (ok st))
+      ((eq tag 's-fence-proxy-async)
+       (let ((sc (nth 1 s)))
+         (cond
+           ((or (eq sc 'cta) (eq sc 'shared::cta)) (ok (emit-ln st "fence.proxy.async.shared::cta;")))
+           ((or (eq sc 'cluster) (eq sc 'shared::cluster)) (ok (emit-ln st "fence.proxy.async.shared::cluster;")))
+           (t (err (cat "illegal fence.proxy.async scope: " (str sc)))))))
+      ((eq tag 's-mbar-fence-init) (ok (emit-ln st "fence.mbarrier_init.release.cluster;")))
+      ((eq tag 's-mbar-init)
+       (let ((cnt (nth 3 s)))
+         (if (or (not (fixnump cnt)) (fx<= cnt 0))
+           (err (cat "mbarrier.init count must be positive: " (str cnt)))
+           (with-ok (_ (sm90a-check-smem-span st (nth 1 s) (nth 2 s) 8))
+             (with-ok (mb (sm90a-smem-byte-addr st (nth 1 s) (nth 2 s)))
+               (ok (emit-ln (cdr (cdr mb))
+                            (cat "mbarrier.init.shared::cta.b64 [" (car (cdr mb)) "], " (str cnt) ";"))))))))
+      ((eq tag 's-mbar-expect-tx)
+       (let ((tx (nth 3 s)))
+         (if (or (not (fixnump tx)) (fx< tx 0))
+           (err (cat "mbarrier.arrive.expect_tx bytes must be non-negative: " (str tx)))
+           (with-ok (_ (sm90a-check-smem-span st (nth 1 s) (nth 2 s) 8))
+             (with-ok (mb (sm90a-smem-byte-addr st (nth 1 s) (nth 2 s)))
+               (ok (emit-ln (cdr (cdr mb))
+                            (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" (car (cdr mb)) "], " (str tx) ";"))))))))
+      ((eq tag 's-mbar-arrive)
+       (with-ok (_ (sm90a-check-smem-span st (nth 1 s) (nth 2 s) 8))
+         (with-ok (mb (sm90a-smem-byte-addr st (nth 1 s) (nth 2 s)))
+           (ok (emit-ln (cdr (cdr mb)) (cat "mbarrier.arrive.shared::cta.b64 _, [" (car (cdr mb)) "];"))))))
+      ((eq tag 's-mbar-try-wait)
+       (with-ok (_ (sm90a-check-smem-span st (nth 1 s) (nth 2 s) 8))
+         (with-ok (mb (sm90a-smem-byte-addr st (nth 1 s) (nth 2 s)))
+           (with-ok (pr (sm90a-emit-u32 (cdr (cdr mb)) (nth 3 s)))
+             (let* ((lp (fresh-lbl (cdr (cdr pr)))) (p (fresh-reg (cdr lp) 'p))
+                    (s1 (emit-raw (cdr p) (cat (car lp) ":")))
+                    (s2 (emit-ln s1 (cat "mbarrier.try_wait.parity.shared::cta.b64 "
+                                         (car p) ", [" (car (cdr mb)) "], " (car (cdr pr)) ", 10000000;"))))
+               (ok (emit-ln s2 (cat "@!" (car p) " bra " (car lp) ";"))))))))
+      ((eq tag 's-mbar-inval)
+       (with-ok (_ (sm90a-check-smem-span st (nth 1 s) (nth 2 s) 8))
+         (with-ok (mb (sm90a-smem-byte-addr st (nth 1 s) (nth 2 s)))
+           (ok (emit-ln (cdr (cdr mb)) (cat "mbarrier.inval.shared::cta.b64 [" (car (cdr mb)) "];"))))))
+      ((eq tag 's-setmaxnreg)
+       (with-ok (lns (emit-setmaxnreg-line (nth 1 s) (nth 2 s))) (ok (emit-lns st (cdr lns)))))
+      ((or (eq tag 's-bar-cta-sync) (eq tag 's-bar-cta-arrive))
+       (let ((id (nth 1 s)) (th (nth 2 s)))
+         (if (or (not (fixnump id)) (fx< id 0) (fx> id 15) (not (fixnump th)) (fx<= th 0) (not (fx= (fxand th 31) 0)))
+           (err (cat "illegal barrier.cta operands: id=" (str id) " threads=" (str th)))
+           (ok (emit-ln st (cat (if (eq tag 's-bar-cta-sync) "barrier.cta.sync " "barrier.cta.arrive ")
+                                (str id) ", " (str th) ";"))))))
+      ((eq tag 's-cluster-arrive) (ok (emit-ln st "barrier.cluster.arrive;")))
+      ((eq tag 's-cluster-wait) (ok (emit-ln st "barrier.cluster.wait;")))
+      ((eq tag 's-st-async-cluster)
+       (let ((tx (nth 4 s)))
+         (if (or (not (fixnump tx)) (not (fx= tx 4)))
+           (err (cat "st.async.shared::cluster.u32 requires tx-bytes == 4, got: " (str tx)))
+           (with-ok (ra (sm90a-emit-u32 st (nth 1 s)))
+             (with-ok (rv (sm90a-emit-u32 (cdr (cdr ra)) (nth 2 s)))
+               (with-ok (rm (sm90a-emit-u32 (cdr (cdr rv)) (nth 3 s)))
+                 (ok (emit-ln (cdr (cdr rm))
+                              (cat "st.async.shared::cluster.mbarrier::complete_tx::bytes.u32 ["
+                                   (car (cdr ra)) "], " (car (cdr rv)) ", [" (car (cdr rm)) "];")))))))))
+      ((eq tag 's-nanosleep)
+       (with-ok (rn (sm90a-imm-or-reg st (nth 1 s)))
+         (ok (emit-ln (cdr (cdr rn)) (cat "nanosleep.u32 " (car (cdr rn)) ";")))))
+      (t (err (cat "unsupported sm_90a sync statement tag: " (str tag))))))
+
+  ;; Lowers GIR v1/v2 core statements including control flow (zero bra.uni).
+  (def- sm90a-emit-stmt-core ((st Sm90State) (tag sym) (s any)) -> (pair sym any)
+    (cond
+      ((or (eq tag 's-extern-smem) (eq tag 's-reg-array)) (ok st))
+      ((eq tag 's-let)
+       (with-ok (rv (sm90a-emit-expr st (nth 3 s)))
+         (let* ((ty (nth 2 s)) (vr (fresh-reg (cdr (cdr rv)) (ty-reg-cls ty)))
+                (s1 (emit-ln (cdr vr) (copy-line ty (car vr) (car (cdr rv))))))
+           (ok (sm90state-with-vars s1 (put (sm90state-vars s1) (nth 1 s) (cons ty (car vr))))))))
+      ((eq tag 's-set)
+       (let ((vi (map-get-or (sm90state-vars st) (nth 1 s) nil)))
+         (if (null vi) (err (cat "unbound variable in set: " (nth 1 s)))
+           (with-ok (rv (sm90a-emit-expr st (nth 3 s)))
+             (ok (emit-ln (cdr (cdr rv)) (copy-line (nth 2 s) (cdr vi) (car (cdr rv)))))))))
+      ((eq tag 's-e2m1-decode4)
+       (with-ok (dr (sm90a-resolve-vars st (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) 'f nil))
+         (with-ok (pk (sm90a-emit-expr st (nth 5 s)))
+           (let* ((t0 (fresh-reg (cdr (cdr pk)) 'ru)) (t1 (fresh-reg (cdr t0) 'ru)) (t2 (fresh-reg (cdr t1) 'ru)))
+             (with-ok (lns (sm80/emit-e2m1-decode4-lines (car (cdr pk)) (cdr dr) (list (car t0) (car t1) (car t2))))
+               (ok (emit-lns (cdr t2) (cdr lns))))))))
+      ((eq tag 's-reg-array-set)
+       (with-ok (slot (resolve-ra-slot st (nth 1 s) (nth 3 s)))
+         (with-ok (rv (sm90a-emit-expr st (nth 4 s)))
+           (ok (emit-ln (cdr (cdr rv)) (copy-line (car (cdr slot)) (cdr (cdr slot)) (car (cdr rv))))))))
+      ((or (eq tag 's-store-global) (eq tag 's-store-shared))
+       (let ((glob (eq tag 's-store-global)))
+         (with-ok (ra (sm90a-addr st glob (nth 1 s) (nth 3 s)))
+           (with-ok (rv (sm90a-emit-expr (cdr (cdr ra)) (nth 4 s)))
+             (ok (sm90a-mem (cdr (cdr rv)) (if glob "st.global" "st.shared")
+                            (nth 2 s) (car (cdr rv)) (car (cdr ra)) t))))))
+      ((eq tag 's-atomic-add-void)
+       (with-ok (r (sm90a-atomic-add st (nth 2 s) (nth 1 s) (nth 3 s) (nth 4 s))) (ok (cdr (cdr r)))))
+      ((eq tag 's-cp-async)
+       (sm90a-emit-stmt-core st 's-cp-async-v2 (ir/s-cp-async-v2 'ca 4 (nth 1 s) (nth 3 s) (nth 4 s) (nth 5 s))))
+      ((eq tag 's-mma-m16n8k16)
+       (sm90a-emit-stmt-core st 's-mma-sync
+                             (ir/s-mma-sync 'm16n8k16 'bf16 'bf16 'f32 'f32
+                                            (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) nil nil)))
+      ((eq tag 's-st-mem)
+       (with-ok (ra (sm90a-addr st t (nth 4 s) (nth 5 s)))
+         (with-ok (rv (sm90a-emit-expr (cdr (cdr ra)) (nth 6 s)))
+           (with-ok (lns (sm80/emit-st-mem-line (nth 1 s) (nth 2 s) (nth 3 s) (car (cdr ra)) (car (cdr rv))))
+             (ok (emit-lns (cdr (cdr rv)) (cdr lns)))))))
+      ((eq tag 's-fence-mem)
+       (with-ok (lns (sm80/emit-fence-mem-line (nth 1 s) (nth 2 s))) (ok (emit-lns st (cdr lns)))))
+      ((eq tag 's-cp-async-v2)
+       (with-ok (sa (sm90a-addr st nil (nth 3 s) (nth 4 s)))
+         (with-ok (ga (sm90a-addr (cdr (cdr sa)) t (nth 5 s) (nth 6 s)))
+           (with-ok (lns (sm80/emit-cp-async-v2-line (nth 1 s) (nth 2 s) (car (cdr sa)) (car (cdr ga))))
+             (ok (emit-lns (cdr (cdr ga)) (cdr lns)))))))
+      ((eq tag 's-cp-async-commit) (ok (emit-ln st "cp.async.commit_group;")))
+      ((eq tag 's-cp-async-wait) (ok (emit-ln st (cat "cp.async.wait_group " (str (nth 1 s)) ";"))))
+      ((eq tag 's-cp-async-wait-all) (ok (emit-ln st "cp.async.wait_all;")))
+      ((eq tag 's-ldmatrix)
+       (if (not (sm90state-warp-aligned st)) (err "ldmatrix requires warp-aligned block size")
+         (with-ok (sa (sm90a-addr st nil (nth 3 s) (nth 4 s)))
+           (with-ok (dr (sm90a-resolve-vars (cdr (cdr sa)) (nth 5 s) 'rb nil))
+             (with-ok (lns (sm80/emit-ldmatrix-line (nth 1 s) (nth 2 s) (cdr dr) (car (cdr sa))))
+               (ok (emit-lns (cdr (cdr sa)) (cdr lns))))))))
+      ((eq tag 's-mma-sync)
+       (if (not (sm90state-warp-aligned st)) (err "mma.sync requires warp-aligned block size")
+         (with-ok (dr (sm90a-resolve-vars st (nth 9 s) (if (eq (nth 5 s) 'f16) 'rb (ty-reg-cls (nth 5 s))) nil))
+           (with-ok (ra (sm90a-emit-exprs st (nth 6 s) nil))
+             (with-ok (rb (sm90a-emit-exprs (cdr (cdr ra)) (nth 7 s) nil))
+               (with-ok (rc (sm90a-emit-exprs (cdr (cdr rb)) (nth 8 s) nil))
+                 (with-ok (rm (if (nth 10 s) (sm90a-emit-expr (cdr (cdr rc)) (nth 11 s))
+                                (ok (cons nil (cdr (cdr rc))))))
+                   (let* ((ba (sm90a-to-b32 (cdr (cdr rm)) (car (cdr ra)) nil))
+                          (bb (sm90a-to-b32 (cdr ba) (car (cdr rb)) nil))
+                          (bc (if (eq (nth 4 s) 'f16) (sm90a-to-b32 (cdr bb) (car (cdr rc)) nil)
+                                (cons (car (cdr rc)) (cdr bb))))
+                          (bm (if (nth 10 s) (sm90a-to-b32 (cdr bc) (list (car (cdr rm))) nil) (cons nil (cdr bc))))
+                          (bd (if (eq (nth 5 s) 'f16) (mma-half-dests (cdr bm) (cdr dr) nil)
+                                (cons (cdr dr) (cdr bm)))))
+                     (with-ok (lns (sm80/emit-mma-sync-line (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) (nth 5 s)
+                                                            (car bd) (car ba) (car bb) (car bc)
+                                                            (nth 10 s) (if (nth 10 s) (car (car bm)) nil)
+                                                            (sm90state-target st)))
+                       (ok (mma-half-writeback (emit-lns (cdr bd) (cdr lns)) (cdr dr) (car bd))))))))))))
+      ((eq tag 's-sync) (ok (emit-ln st "bar.sync 0;")))
+      ((eq tag 's-return) (ok (emit-ln st "ret;")))
+      ((eq tag 's-if)
+       (with-ok (rc (sm90a-emit-expr st (nth 1 s)))
+         (let* ((saved (sm90state-vars st)) (e-ss (nth 3 s)) (l1 (fresh-lbl (cdr (cdr rc)))))
+           (if (null e-ss)
+             (with-ok (st2 (sm90a-emit-stmts (emit-ln (cdr l1) (cat "@!" (car (cdr rc)) " bra " (car l1) ";")) (nth 2 s)))
+               (ok (emit-raw (sm90state-with-vars (cdr st2) saved) (cat (car l1) ":"))))
+             (let ((l2 (fresh-lbl (cdr l1))))
+               (with-ok (st2 (sm90a-emit-stmts (emit-ln (cdr l2) (cat "@!" (car (cdr rc)) " bra " (car l1) ";")) (nth 2 s)))
+                 (let ((s-el (emit-raw (emit-ln (sm90state-with-vars (cdr st2) saved) (cat "bra " (car l2) ";"))
+                                       (cat (car l1) ":"))))
+                   (with-ok (st3 (sm90a-emit-stmts s-el e-ss))
+                     (ok (emit-raw (sm90state-with-vars (cdr st3) saved) (cat (car l2) ":")))))))))))
+      ((eq tag 's-while)
+       (let* ((saved (sm90state-vars st)) (lh (fresh-lbl st)) (le (fresh-lbl (cdr lh)))
+              (s0 (emit-raw (cdr le) (cat (car lh) ":"))))
+         (with-ok (rc (sm90a-emit-expr s0 (nth 1 s)))
+           (with-ok (st2 (sm90a-emit-stmts (emit-ln (cdr (cdr rc)) (cat "@!" (car (cdr rc)) " bra " (car le) ";")) (nth 2 s)))
+             (let ((s3 (emit-ln (sm90state-with-vars (cdr st2) saved) (cat "bra " (car lh) ";"))))
+               (ok (emit-raw s3 (cat (car le) ":"))))))))
+      (t (err (cat "unsupported statement tag: " (str tag))))))
+
+  ;; Dispatches a single GIR statement node to its Hopper or core emitter.
+  (def- sm90a-emit-stmt ((st Sm90State) (s any)) -> (pair sym any)
+    (let ((tag (ir/stmt-tag s)))
+      (cond
+        ((mem-sym-p tag '(s-wgmma-fence s-wgmma-mma-async s-wgmma-commit s-wgmma-wait))
+         (sm90a-emit-stmt-wgmma st tag s))
+        ((mem-sym-p tag '(s-tma-param s-tma-load s-tma-store s-tma-commit s-tma-wait-read s-tma-wait))
+         (sm90a-emit-stmt-tma st tag s))
+        ((mem-sym-p tag '(s-fence-proxy-async s-mbar-init s-mbar-fence-init s-mbar-expect-tx
+                          s-mbar-arrive s-mbar-try-wait s-mbar-inval s-setmaxnreg
+                          s-bar-cta-sync s-bar-cta-arrive s-cluster-arrive s-cluster-wait
+                          s-st-async-cluster s-nanosleep s-sm90a-hints))
+         (sm90a-emit-stmt-sync st tag s))
+        (t (sm90a-emit-stmt-core st tag s)))))
+
+  ;; Emits a list of statements sequentially in Sm90State.
+  (def- sm90a-emit-stmts ((st Sm90State) (ss (list any))) -> (pair sym any)
+    (if (null ss)
+      (ok st)
+      (with-ok (r (sm90a-emit-stmt st (car ss))) (sm90a-emit-stmts (cdr r) (cdr ss)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prescan, declarations, prologue, and exported emit-ptx-sm90a-module
+  ;; ---------------------------------------------------------------------------
+
+  ;; Registers all alias forms for reg-array slots 0..cnt-1 in O(cnt) for WGMMA acc-var lookup.
+  (def- add-ra-slots-loop ((nm str) (id str) (ty sym) (i i64) (cnt i64) (m any)) -> any
+    (if (fx>= i cnt)
+      m
+      (let* ((si (str i)) (reg (cat "%ra_" id "_" si)) (val (cons ty reg))
+             (m1 (put (put (put (put m reg val) (cat "ra_" id "_" si) val)
+                           (cat nm "[" si "]") val)
+                      (cat nm "_" si) val)))
+        (add-ra-slots-loop nm id ty (fx+ i 1) cnt m1))))
+
+  ;; Pre-collects s-extern-smem, s-reg-array, s-tma-param, and s-sm90a-hints across body statements.
+  (def- sm90a-prescan-decls ((st Sm90State) (ss (list any))) -> (pair sym any)
+    (if (null ss)
+      (ok st)
+      (let* ((s (car ss)) (tag (ir/stmt-tag s)))
+        (cond
+          ((eq tag 's-extern-smem)
+           (let ((nm (nth 2 s)))
+             (cond
+               ((not (valid-ptx-sym-p nm)) (err (cat "invalid extern shared memory name: " (if (stringp nm) nm ""))))
+               ((or (has (sm90state-smems st) nm) (has (sm90state-smem-syms st) nm))
+                (err (cat "duplicate shared memory symbol: " nm)))
+               (t
+                (with-ok (dr (sm80/emit-extern-smem-decl (nth 1 s) nm))
+                  (let* ((st1 (sm90state-with-smems st (put (sm90state-smems st) nm (list nm 1 -1 (nth 1 s)))))
+                         (st2 (sm90state-with-smem-syms st1 (put (sm90state-smem-syms st1) nm t)))
+                         (st3 (sm90state-with-ext-decls st2 (cons (car (cdr dr)) (sm90state-ext-decls st2)))))
+                    (sm90a-prescan-decls st3 (cdr ss))))))))
+          ((eq tag 's-reg-array)
+           (let* ((nm (nth 1 s)) (id (sm80/ptx-ident nm)) (rk (cat "%ra_" id)))
+             (if (or (has (sm90state-reg-arrays st) nm) (has (sm90state-smem-syms st) rk))
+               (err (cat "duplicate reg-array name: " nm))
+               (with-ok (dr (sm80/emit-reg-array-decls nm (nth 2 s) (nth 3 s)))
+                 (let* ((st1 (sm90state-with-reg-arrays st (put (sm90state-reg-arrays st) nm (cons (nth 2 s) (nth 3 s)))))
+                        (st2 (sm90state-with-ra-slots st1 (add-ra-slots-loop nm id (nth 2 s) 0 (nth 3 s) (sm90state-ra-slots st1))))
+                        (st3 (sm90state-with-smem-syms st2 (put (sm90state-smem-syms st2) rk t)))
+                        (st4 (sm90state-with-ra-decls st3 (append (reverse (cdr dr)) (sm90state-ra-decls st3)))))
+                   (sm90a-prescan-decls st4 (cdr ss)))))))
+          ((eq tag 's-tma-param)
+           (let* ((nm (nth 1 s)) (id (sm80/ptx-ident nm)) (psym (cat "p_" id)))
+             (cond
+               ((or (not (stringp nm)) (fx= (len id) 0)) (err "TMA parameter name must be non-empty"))
+               ((has (sm90state-tma-regs st) nm) (err (cat "duplicate TMA parameter name: " nm)))
+               (t
+                (let* ((st1 (sm90state-with-tma-regs st (put (sm90state-tma-regs st) nm "")))
+                       (st2 (sm90state-with-tma-list st1 (cons (cons nm psym) (sm90state-tma-list st1)))))
+                  (sm90a-prescan-decls st2 (cdr ss)))))))
+          ((eq tag 's-sm90a-hints)
+           (let ((mc (nth 1 s)) (cr (nth 2 s)))
+             (cond
+               ((or (not (fixnump mc)) (fx< mc 0) (not (fixnump cr)) (fx< cr 0))
+                (err "sm_90a hints must be non-negative integers"))
+               ((has (sm90state-smem-syms st) "__sm90a_hints__")
+                (err "duplicate s-sm90a-hints statement in kernel"))
+               (t (let* ((st0 (sm90state-with-smem-syms st (put (sm90state-smem-syms st) "__sm90a_hints__" t)))
+                         (st1 (if (fx> mc 0) (sm90state-with-min-ctas st0 mc) st0))
+                         (st2 (if (fx> cr 0) (sm90state-with-max-cluster st1 cr) st1)))
+                    (sm90a-prescan-decls st2 (cdr ss)))))))
+          ((eq tag 's-setmaxnreg)
+           (sm90a-prescan-decls (if (fx= (sm90state-min-ctas st) 0) (sm90state-with-min-ctas st 1) st) (cdr ss)))
+          ((eq tag 's-if)
+           (with-ok (s1 (sm90a-prescan-decls st (nth 2 s)))
+             (with-ok (s2 (sm90a-prescan-decls (cdr s1) (nth 3 s)))
+               (sm90a-prescan-decls (cdr s2) (cdr ss)))))
+          ((eq tag 's-while)
+           (with-ok (s1 (sm90a-prescan-decls st (nth 2 s))) (sm90a-prescan-decls (cdr s1) (cdr ss))))
+          (t (sm90a-prescan-decls st (cdr ss)))))))
+
+  ;; Builds 1024B-aligned static .shared declarations within 48 KiB static & 232448B Hopper opt-in caps.
+  (def- sm90a-static-smems ((ss (list ir/GirSmem)) (off i64) (m any) (seen any) (acc (list str))) -> (pair sym any)
+    (if (null ss)
+      (if (fx> off (gb90/hopper-max-smem-optin))
+        (err "static shared memory exceeds Hopper 232448B opt-in cap")
+        (ok (list m seen (reverse acc) off)))
+      (let* ((s (car ss)) (nm (ir/girsmem-name s)) (cnt (ir/girsmem-count s))
+             (ty (ir/girsmem-elem-ty s)) (esz (ir/ty-bytes ty))
+             (id (sm80/ptx-ident nm)) (sn (cat "smem_" id)))
+        (if (or (fx= (len id) 0) (fx<= cnt 0) (fx> cnt 49152) (not (ir/v2-ty-p ty)) (fx<= esz 0)
+                (has m nm) (has seen sn))
+          (err (cat "invalid or duplicate shared memory declaration: " nm))
+          (let* ((size (fx* cnt esz))
+                 (end (fx+ (fxand (fx+ off 1023) (fx- 0 1024)) size)))
+            (if (or (fx> end 49152) (fx> end (gb90/hopper-max-smem-optin)))
+              (err "static shared memory exceeds 48 KiB static cap / 232448B Hopper cap; use extern shared memory")
+              (sm90a-static-smems (cdr ss) end (put m nm (list sn esz size 1024)) (put seen sn t)
+                                  (cons (cat "    .shared .align 1024 .b8 " sn "[" (str size) "];") acc))))))))
+
+  ;; Formats regular kernel .param declarations, returning (ok (decls-rev . seen)).
+  (def- sm90a-param-decls ((ps (list ir/GirParam)) (len-ty str) (seen any) (acc (list str))) -> (pair sym any)
+    (if (null ps)
+      (ok (cons acc seen))
+      (let* ((p (car ps)) (nm (ir/girparam-name p)) (id (sm80/ptx-ident nm))
+             (k (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)) (rk (cat "raw:" nm)))
+        (cond
+          ((fx= (len id) 0) (err "parameter name must be non-empty"))
+          ((not (and (ir/v2-ty-p ty) (fx> (ir/ty-bytes ty) 0)))
+           (err (cat "invalid parameter element type: " (str ty))))
+          ((has seen rk) (err (cat "duplicate parameter name: " nm)))
+          ((or (eq k 'slice-ro) (eq k 'slice-mut))
+           (let ((pptr (cat "p_" id "_ptr")) (plen (cat "p_" id "_len")))
+             (if (or (has seen pptr) (has seen plen))
+               (err (cat "duplicate PTX parameter symbol: " (if (has seen pptr) pptr plen)))
+               (sm90a-param-decls (cdr ps) len-ty (put (put (put seen rk t) pptr t) plen t)
+                                  (cons (cat "    .param ." len-ty " " plen) (cons (cat "    .param .u64 " pptr) acc))))))
+          (t
+           (let ((psym (cat "p_" id)))
+             (if (has seen psym)
+               (err (cat "duplicate PTX parameter symbol: " psym))
+               (sm90a-param-decls (cdr ps) len-ty (put (put seen rk t) psym t)
+                                  (cons (cat "    .param ." (cond ((eq ty 'bool) "u32") ((eq ty 's8) "b8") (t (storage-ty ty)))
+                                             " " psym) acc)))))))))
+
+  ;; Appends 64B-aligned 128B CUtensorMap .param declarations for all prescanned s-tma-param nodes.
+  (def- sm90a-tma-param-decls ((ts (list (pair str str))) (seen any) (acc (list str))) -> (pair sym any)
+    (if (null ts)
+      (ok (reverse acc))
+      (let ((psym (cdr (car ts))))
+        (if (has seen psym)
+          (err (cat "TMA parameter symbol collides with kernel parameter: " psym))
+          (sm90a-tma-param-decls (cdr ts) (put seen psym t)
+                                 (cons (cat "    .param .align 64 .b8 " psym "[128]") acc))))))
+
+  ;; Emits prologue parameter loads for slice and scalar kernel parameters.
+  (def- sm90a-prologue ((st Sm90State) (ps (list ir/GirParam))) -> Sm90State
+    (if (null ps)
+      st
+      (let* ((p (car ps)) (nm (ir/girparam-name p)) (id (sm80/ptx-ident nm))
+             (k (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)))
+        (if (or (eq k 'slice-ro) (eq k 'slice-mut))
+          (let* ((r0 (fresh-reg st 'rdu)) (rp (fresh-reg (cdr r0) 'rdu)) (rl (fresh-reg (cdr rp) 'rdu))
+                 (s1 (emit-ln (cdr rl) (cat "ld.param.u64 " (car r0) ", [p_" id "_ptr];")))
+                 (s2 (emit-ln (emit-ln s1 (cat "cvta.to.global.u64 " (car rp) ", " (car r0) ";"))
+                              (cat "ld.param.u64 " (car rl) ", [p_" id "_len];"))))
+            (sm90a-prologue (sm90state-with-slices s2 (put (sm90state-slices s2) nm (list ty (car rp) (car rl)))) (cdr ps)))
+          (let* ((rv (fresh-reg st (ty-reg-cls ty)))
+                 (s1 (if (eq ty 'bool)
+                       (let ((ru (fresh-reg (cdr rv) 'ru)))
+                         (emit-ln (emit-ln (cdr ru) (cat "ld.param.u32 " (car ru) ", [p_" id "];"))
+                                  (cat "setp.ne.u32 " (car rv) ", " (car ru) ", 0;")))
+                       (emit-ln (cdr rv) (cat "ld.param." (storage-ty ty) " " (car rv) ", [p_" id "];")))))
+            (sm90a-prologue (sm90state-with-vars s1 (put (sm90state-vars s1) nm (cons ty (car rv)))) (cdr ps)))))))
+
+  ;; Emits prologue mov.b64 + cvta.param.u64 conversions for every prescanned s-tma-param descriptor.
+  (def- sm90a-tma-prologue ((st Sm90State) (ts (list (pair str str)))) -> Sm90State
+    (if (null ts)
+      st
+      (let* ((nm (car (car ts))) (psym (cdr (car ts)))
+             (r (fresh-reg st 'rdu))
+             (s1 (emit-lns (cdr r) (list (cat "mov.b64 " (car r) ", " psym ";")
+                                         (cat "cvta.param.u64 " (car r) ", " (car r) ";")))))
+        (sm90a-tma-prologue (sm90state-with-tma-regs s1 (put (sm90state-tma-regs s1) nm (car r))) (cdr ts)))))
+
+  ;; Formats all non-empty .reg declarations from the register counter map.
+  (def- sm90a-reg-decls-loop ((rm any) (specs (list any)) (acc (list str))) -> (list str)
+    (if (null specs)
+      (reverse acc)
+      (let ((sp (car specs)) (cnt (map-get-or rm (car (car specs)) 0)))
+        (sm90a-reg-decls-loop rm (cdr specs)
+                              (if (fx> cnt 0)
+                                (cons (cat "    .reg ." (cdr sp) " %" (str (car sp)) "<" (str cnt) ">;") acc)
+                                acc)))))
+
+  ;; Formats optional Hopper launch directives (.minnctapersm, .reqnctapercluster / .maxclusterrank; never .maxnreg).
+  (def- sm90a-hint-lines ((mc i64) (cr i64)) -> str
+    (cat (if (fx> mc 0) (cat "\n.minnctapersm " (str mc)) "")
+         (cond ((fx>= cr 2) (cat "\n.reqnctapercluster " (str cr) ", 1, 1"))
+               ((fx= cr 1) "\n.maxclusterrank 1")
+               (t ""))))
+
+  ;; Emits a verified Hopper sm_90a PTX 8.0/8.5 module with zero .local and zero bra.uni.
+  (def- sm90a-emit-verified ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
+    (let* ((bx (ir/girkernel-bx k)) (by (ir/girkernel-by k)) (bz (ir/girkernel-bz k))
+           (nthr (fx* (fx* bx by) bz))
+           (vc (imax (sm90a-min-ptx-version-code k) (sm80/min-ptx-version-code k target launch-abi))))
+      (if (or (fx<= bx 0) (fx> bx 1024) (fx<= by 0) (fx> by 1024) (fx<= bz 0) (fx> bz 64) (fx> nthr 1024))
+        (err "invalid block dimensions")
+        (with-ok (pr (sm90a-param-decls (ir/girkernel-params k) (if launch-abi "s64" "u64") (map) nil))
+          (with-ok (sr (sm90a-static-smems (ir/girkernel-smem k) 0 (map) (map) nil))
+            (let ((init-st (make-sm90state target (fx= (fxand nthr 31) 0) (map) 0 (map) (map)
+                                           (nth 0 (cdr sr)) (nth 1 (cdr sr)) (nth 3 (cdr sr)) (map) (map)
+                                           nil nil nil (map) 0 0 nil)))
+              (with-ok (st0-r (sm90a-prescan-decls init-st (ir/girkernel-body k)))
+                (let* ((st0 (cdr st0-r)) (tmas (reverse (sm90state-tma-list st0))))
+                  (with-ok (pl (sm90a-tma-param-decls tmas (cdr (cdr pr)) (car (cdr pr))))
+                    (let* ((st1 (sm90a-tma-prologue (sm90a-prologue st0 (ir/girkernel-params k)) tmas)))
+                      (with-ok (st2-r (sm90a-emit-stmts st1 (ir/girkernel-body k)))
+                        (let* ((st-e (emit-ln (cdr st2-r) "ret;"))
+                               (ext (reverse (sm90state-ext-decls st-e)))
+                               (eh (cat ".version " (sm80/ptx-version-str vc)
+                                        "\n.target sm_90a\n.address_size 64"
+                                        (if (null ext) "" (cat "\n" (string-join ext "\n")))
+                                        "\n\n.visible .entry " (sm80/sanitize-kernel-name (ir/girkernel-name k)) "("
+                                        (if (null (cdr pl)) "" (cat "\n" (string-join (cdr pl) ",\n") "\n"))
+                                        ")\n.reqntid " (str bx) ", " (str by) ", " (str bz)
+                                        (sm90a-hint-lines (sm90state-min-ctas st-e) (sm90state-max-cluster st-e))
+                                        "\n{"))
+                               (rd (append (sm90a-reg-decls-loop
+                                             (sm90state-regs st-e)
+                                             '((p . "pred") (r . "s32") (ru . "u32") (rd . "s64") (rdu . "u64")
+                                               (f . "f32") (fd . "f64") (rb . "b32") (rhb . "b16") (rhu . "u16") (rdb . "b64"))
+                                             nil)
+                                           (reverse (sm90state-ra-decls st-e)))))
+                          (ok (string-join
+                                (cons eh (append (nth 2 (cdr sr))
+                                                 (append rd (cons "" (reverse (cons "}" (sm90state-lines st-e)))))))
+                                "\n"))))))))))))))
+
+  ;; Fail-closed Hopper sm_90a PTX module emitter: verifies kernel via gpu_verify_sm90a first.
+  (def emit-ptx-sm90a-module ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
+    (cond
+      ((not (eq target 'sm_90a))
+       (err (cat "emit-ptx-sm90a-module requires target sm_90a, got: " (str target))))
+      ((ir/girkernel-checked k)
+       (err "checked sm_90a PTX is not supported"))
+      (t
+       (with-ok (_ (gv90/verify-sm90a-kernel k target 85))
+         (sm90a-emit-verified k target launch-abi))))))

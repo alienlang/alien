@@ -1,0 +1,1107 @@
+;;; lib/gpu_join_sm90a.aln -- Pure-Alien Hopper sm_90a join, ledger, mbarrier, & O(|body|+N) in-place helpers.
+;;;
+;;; 100% pure (--caps none). Zero lambda. Provides map/set/age/TMA-list joins, MbarInfo lifecycle &
+;;; delta joins, physical warpgroup setmaxnreg ledger checks, named barrier.cta delta joins, SMEM proxy
+;;; helpers, lexical shadowing restoration, and single-pass O(|body|+|params|) in-place safety.
+
+(module gpu_join_sm90a
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_verify_v2 :as gv2)
+  (import gpu_bank_sm90a :as gb90)
+  (export plist-p int-p mem-sym-p pfx-p imax imin node-p
+          keys-into-val keys-into set-union map-del-if
+          age-map-union age-map-inc age-map-drain
+          unif-intersect desc-intersect rfind-byte map-kv-eq-p
+          str-list-add str-list-rem tma-ld-join clear-tma-ld-for tma-ld-conflict-p
+          restore-var-map
+          smem-proxy-step smem-proxy-can-async-read-p step-all-proxy proxy-join-go any-proxy-unreleased-p
+          MbarInfo make-mbarinfo mbarinfo-p
+          mbarinfo-inited mbarinfo-inited-synced mbarinfo-init-lane mbarinfo-fenced
+          mbarinfo-expect-tx mbarinfo-issued-tx mbarinfo-expected-cnt mbarinfo-arrived-cnt
+          mbarinfo-phase mbarinfo-rank mbarinfo-waited mbarinfo-invaled mbarinfo-has-dsm mbarinfo-mismatch
+          mbarinfo-with-inited mbarinfo-with-inited-synced mbarinfo-with-init-lane mbarinfo-with-fenced
+          mbarinfo-with-expect-tx mbarinfo-with-issued-tx mbarinfo-with-expected-cnt mbarinfo-with-arrived-cnt
+          mbarinfo-with-phase mbarinfo-with-rank mbarinfo-with-waited mbarinfo-with-invaled
+          mbarinfo-with-has-dsm mbarinfo-with-mismatch
+          mbar-sync-ok-p any-mbar-unfenced-p fence-all-mbars sync-all-mbars check-mbars-exit
+          smem-has-active-mbar-p smem-range-overlaps-active-mbar-p
+          merge-mbar-one merge-mbars-both
+          apply-wg-setreg-claims merge-claims-maps claims-has-inc-p setreg-ledger-feasible-p
+          step-bar-cohort merge-bar-cohorts bar-cohorts-eq-p check-bar-cohorts-exit
+          kernel-in-place-safe-p)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level pure list, map, set, age-map, and TMA barrier-list helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff x is a proper nil-terminated list.
+  (def plist-p ((x any)) -> bool
+    (cond ((null x) t) ((pairp x) (plist-p (cdr x))) (t nil)))
+
+  ;; Returns t iff x is an exact non-float integer.
+  (def int-p ((x any)) -> bool
+    (and (numberp x) (not (f64p x))))
+
+  ;; Returns t iff x is eq to some element of xs.
+  (def mem-sym-p ((x any) (xs (list any))) -> bool
+    (cond ((null xs) nil) ((eq x (car xs)) t) (t (mem-sym-p x (cdr xs)))))
+
+  ;; Returns t iff s starts with prefix pfx.
+  (def pfx-p ((s str) (pfx str)) -> bool
+    (and (fx<= (len pfx) (len s)) (string-eq-at s 0 pfx)))
+
+  ;; Larger of two fixnums.
+  (def imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Smaller of two fixnums.
+  (def imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Returns t iff e is a well-formed IR node (proper list headed by a symbol).
+  (def node-p ((e any)) -> bool
+    (and (pairp e) (symbolp (car e)) (plist-p e)))
+
+  ;; Inserts all keys from list ks into map m with value v.
+  (def keys-into-val ((ks (list any)) (v any) (m any)) -> any
+    (if (null ks) m (keys-into-val (cdr ks) v (put m (car ks) v))))
+
+  ;; Inserts all keys from list ks into map m with value t.
+  (def keys-into ((ks (list any)) (m any)) -> any
+    (keys-into-val ks t m))
+
+  ;; Removes key k from map m if present, returning m unchanged otherwise.
+  (def map-del-if ((m any) (k any)) -> any
+    (if (has m k) (map-del m k) m))
+
+  ;; Small-to-large union of two key-set maps (O(1) fast path when identical or empty).
+  (def set-union ((a any) (b any)) -> any
+    (cond
+      ((eq a b) a)
+      ((fx= (len a) 0) b)
+      ((fx= (len b) 0) a)
+      ((fx< (len a) (len b)) (keys-into (map-keys a) b))
+      (t (keys-into (map-keys b) a))))
+
+  ;; Merges two name->age maps taking the MINIMUM age (shortest distance to newest group) per key.
+  (def- age-map-merge-go ((ks (list any)) (src any) (dst any)) -> any
+    (if (null ks)
+      dst
+      (let* ((k (car ks)) (sv (get src k)))
+        (age-map-merge-go (cdr ks) src (put dst k (if (has dst k) (imin sv (get dst k)) sv))))))
+
+  ;; Joins two in-flight name->age maps preserving the minimum (newest) age per resource across paths.
+  (def age-map-union ((a any) (b any)) -> any
+    (cond
+      ((eq a b) a)
+      ((fx= (len a) 0) b)
+      ((fx= (len b) 0) a)
+      ((fx< (len a) (len b)) (age-map-merge-go (map-keys a) a b))
+      (t (age-map-merge-go (map-keys b) b a))))
+
+  ;; Increments every age in name->age map m by 1 (called on wgmma.commit_group).
+  (def- age-map-inc-go ((ks (list any)) (m any) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (age-map-inc-go (cdr ks) m (put acc k (fx+ (get m k) 1))))))
+
+  ;; Increments ages of all in-flight entries in m by 1 (O(1) when empty).
+  (def age-map-inc ((m any)) -> any
+    (if (fx= (len m) 0) m (age-map-inc-go (map-keys m) m (map))))
+
+  ;; Retains only entries in m with age <= wn (drains entries proven complete with age > wn).
+  (def- age-map-keep-le-go ((ks (list any)) (m any) (wn i64) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (v (get m k)))
+        (age-map-keep-le-go (cdr ks) m wn (if (fx<= v wn) (put acc k v) acc)))))
+
+  ;; Drains in-flight entries with age > wn from name->age map m.
+  (def age-map-drain ((m any) (wn i64)) -> any
+    (if (fx= (len m) 0) m (age-map-keep-le-go (map-keys m) m wn (map))))
+
+  ;; Updates boolean uniformity map acc for mutated keys ks present in base (strictly O(|mutated|)).
+  (def- unif-intersect-mod-go ((ks (list any)) (a any) (b any) (base any) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (unif-intersect-mod-go (cdr ks) a b base
+          (if (has base k)
+            (let ((nv (and (eq (get-or a k nil) t) (eq (get-or b k nil) t))))
+              (if (eq (get-or acc k nil) nv) acc (put acc k nv)))
+            acc)))))
+
+  ;; Intersects uniformity maps a and b over base touching only mutated keys mod-ks (O(1) when no s-set).
+  (def unif-intersect ((a any) (b any) (base any) (mod-ks (list any))) -> any
+    (if (or (null mod-ks) (and (eq a base) (eq b base)))
+      base
+      (unif-intersect-mod-go mod-ks a b base base)))
+
+  ;; Updates provenance map acc for mutated keys ks present in base (strictly O(|mutated|)).
+  (def- desc-intersect-mod-go ((ks (list any)) (a any) (b any) (base any) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (desc-intersect-mod-go (cdr ks) a b base
+          (if (has base k)
+            (let ((va (get-or a k nil)) (vb (get-or b k nil)))
+              (if (and (not (null va)) (not (null vb)) (equal va vb))
+                (put acc k va)
+                (map-del-if acc k)))
+            acc)))))
+
+  ;; Intersects provenance maps a and b over base touching only mutated keys mod-ks (O(1) when no s-set).
+  (def desc-intersect ((a any) (b any) (base any) (mod-ks (list any))) -> any
+    (cond
+      ((or (null mod-ks) (and (eq a base) (eq b base))) base)
+      ((fx= (len base) 0) base)
+      (t (desc-intersect-mod-go mod-ks a b base base))))
+
+  ;; Finds the last index of byte ch in string s scanning backward from i, or -1 if absent.
+  (def rfind-byte ((s str) (ch i64) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) ch) i) (t (rfind-byte s ch (fx- i 1)))))
+
+  ;; Checks deep key-value equality between two small persistent maps (O(1) when pointer-eq).
+  (def- map-kv-eq-go ((ks (list any)) (a any) (b any)) -> bool
+    (cond
+      ((null ks) t)
+      ((and (has b (car ks)) (equal (get a (car ks)) (get b (car ks)))) (map-kv-eq-go (cdr ks) a b))
+      (t nil)))
+
+  ;; Returns t iff maps a and b have identical key-value pairs (O(1) when pointer-eq or different sizes).
+  (def map-kv-eq-p ((a any) (b any)) -> bool
+    (cond
+      ((eq a b) t)
+      ((not (fx= (len a) (len b))) nil)
+      ((fx= (len a) 0) t)
+      (t (map-kv-eq-go (map-keys a) a b))))
+
+  ;; Returns t iff string x occurs in string list xs.
+  (def- str-list-mem-p ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-list-mem-p x (cdr xs)))))
+
+  ;; Adds string x to deduplicated list xs if not already present.
+  (def str-list-add ((x str) (xs (list str))) -> (list str)
+    (if (str-list-mem-p x xs) xs (cons x xs)))
+
+  ;; Removes string x from list xs preserving order of remaining elements.
+  (def str-list-rem ((x str) (xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal x (car xs)) (str-list-rem x (cdr xs) acc))
+      (t (str-list-rem x (cdr xs) (cons (car xs) acc)))))
+
+  ;; Unions two deduplicated string lists a and b.
+  (def- str-list-union ((a (list str)) (b (list str))) -> (list str)
+    (if (null a) b (str-list-union (cdr a) (str-list-add (car a) b))))
+
+  ;; Merges src tma-ld-dst map (smem -> (list mbar-key)) into dst preserving all barrier keys.
+  (def- tma-ld-join-go ((ks (list any)) (src any) (dst any)) -> any
+    (if (null ks)
+      dst
+      (let* ((k (car ks))
+             (sv (get src k))
+             (dv (get-or dst k nil)))
+        (tma-ld-join-go (cdr ks) src (put dst k (if (null dv) sv (str-list-union sv dv)))))))
+
+  ;; Joins two tma-ld-dst maps (smem -> (list mbar-key)) without erasing barrier keys to booleans.
+  (def tma-ld-join ((a any) (b any)) -> any
+    (cond
+      ((eq a b) a)
+      ((fx= (len a) 0) b)
+      ((fx= (len b) 0) a)
+      ((fx< (len a) (len b)) (tma-ld-join-go (map-keys a) a b))
+      (t (tma-ld-join-go (map-keys b) b a))))
+
+  ;; Removes mbarrier key mk from every buffer's pending list in tma-ld-dst, dropping empty buffers.
+  (def- clear-tma-ld-for-go ((ks (list any)) (m any) (mk str) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (rem (str-list-rem mk (get m k) nil)))
+        (clear-tma-ld-for-go (cdr ks) m mk (if (null rem) acc (put acc k rem))))))
+
+  ;; Removes mbarrier key mk from all entries in tma-ld-dst map m (O(1) when empty).
+  (def clear-tma-ld-for ((m any) (mk str)) -> any
+    (if (fx= (len m) 0) m (clear-tma-ld-for-go (map-keys m) m mk (map))))
+
+  ;; Returns t iff SMEM buffer sn already has a pending TMA load bound to a different mbarrier than mk.
+  (def tma-ld-conflict-p ((m any) (sn str) (mk str)) -> bool
+    (let ((mks (get-or m sn nil)))
+      (and (not (null mks))
+           (not (and (null (cdr mks)) (equal (car mks) mk))))))
+
+  ;; Restores every arm-let shadowed key in ks inside map m back to base-m (killing if also in mod-m).
+  (def restore-var-map ((ks (list any)) (m any) (base-m any) (mod-m any) (is-decl bool)) -> any
+    (if (null ks)
+      m
+      (let* ((k (car ks))
+             (m1 (cond
+                   ((and (not is-decl) (has mod-m k)) (map-del-if m k))
+                   ((has base-m k) (put m k (get base-m k)))
+                   (t (map-del-if m k)))))
+        (restore-var-map (cdr ks) m1 base-m mod-m is-decl))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SMEM generic->async proxy state machine & join helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Steps the 5-state SMEM generic->async proxy machine (0=clean, 1=dirty, 2=fenced, 3=released,
+  ;; 4=dirtyReleased; op: 0=storeShared, 1=proxyFence, 2=releaseSync, 3=asyncRead -- 1-to-1 with Lean).
+  (def smem-proxy-step ((st i64) (op i64)) -> i64
+    (cond
+      ((fx= op 0) 1)
+      ((fx= op 1) (if (fx= st 1) 2 st))
+      ((fx= op 2) (cond ((fx= st 2) 3) ((fx= st 1) 4) (t st)))
+      ((fx= op 3) (if (or (fx= st 0) (fx= st 3)) st 4))
+      (t st)))
+
+  ;; Returns t iff SMEM proxy state st permits an async-proxy read (clean=0 or producer-released=3).
+  (def smem-proxy-can-async-read-p ((st i64)) -> bool
+    (or (fx= st 0) (fx= st 3)))
+
+  ;; Applies smem-proxy-step with opcode op to every SMEM entry currently tracked in pm.
+  (def- step-all-proxy-go ((ks (list any)) (pm any) (op i64) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (step-all-proxy-go (cdr ks) pm op (put acc k (smem-proxy-step (get pm k) op))))))
+
+  ;; Steps all tracked SMEM entries through proxy opcode op (1=fence, 2=release).
+  (def step-all-proxy ((pm any) (op i64)) -> any
+    (if (fx= (len pm) 0) pm (step-all-proxy-go (map-keys pm) pm op (map))))
+
+  ;; Ranks SMEM proxy states by worst-case hazard severity (dirtyReleased > dirty > fenced > released > clean).
+  (def- proxy-sev ((st i64)) -> i64
+    (cond ((fx= st 4) 4) ((fx= st 1) 3) ((fx= st 2) 2) ((fx= st 3) 1) (t 0)))
+
+  ;; Returns the more hazardous of two SMEM proxy states across branches.
+  (def- proxy-worst ((a i64) (b i64)) -> i64
+    (if (fx>= (proxy-sev a) (proxy-sev b)) a b))
+
+  ;; Joins two per-SMEM proxy state maps taking the worst-case state per key.
+  (def proxy-join-go ((ks (list any)) (src any) (dst any)) -> any
+    (if (null ks)
+      dst
+      (let ((k (car ks)))
+        (proxy-join-go (cdr ks) src (put dst k (proxy-worst (get src k) (get-or dst k 0)))))))
+
+  ;; Returns t iff any tracked SMEM proxy state in ks is dirty (1) or fenced-unreleased (2).
+  (def- any-proxy-unreleased-go ((ks (list any)) (pm any)) -> bool
+    (if (null ks)
+      nil
+      (let ((v (get pm (car ks))))
+        (if (or (fx= v 1) (fx= v 2)) t (any-proxy-unreleased-go (cdr ks) pm)))))
+
+  ;; Returns t iff any entry in proxy map pm is dirty (1) or fenced-unreleased (2).
+  (def any-proxy-unreleased-p ((pm any)) -> bool
+    (if (fx= (len pm) 0) nil (any-proxy-unreleased-go (map-keys pm) pm)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; MbarInfo struct, lifecycle checks, 8-byte overlap protection, & exact joins
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-mbarrier lifecycle state keyed by "smem:byte_off" during sm_90a kernel verification.
+  (struct MbarInfo
+    (inited bool) (inited-synced bool) (init-lane i64) (fenced bool)
+    (expect-tx i64) (issued-tx i64) (expected-cnt i64) (arrived-cnt i64)
+    (phase i64) (rank i64) (waited bool) (invaled bool) (has-dsm bool) (mismatch bool))
+
+  ;; Returns t iff mbarrier mi is visible to the current lane (CTA-synced or same exact init-lane).
+  (def mbar-sync-ok-p ((mi MbarInfo) (cur-lane i64)) -> bool
+    (or (mbarinfo-inited-synced mi)
+        (and (fx>= (mbarinfo-init-lane mi) 0) (fx= cur-lane (mbarinfo-init-lane mi)))))
+
+  ;; Returns t iff any active mbarrier in ks lacks fence.mbarrier_init.release.cluster.
+  (def- any-mbar-unfenced-go ((ks (list any)) (mm any)) -> bool
+    (if (null ks)
+      nil
+      (let ((mi (get mm (car ks))))
+        (if (and (mbarinfo-inited mi) (not (mbarinfo-fenced mi)) (not (mbarinfo-invaled mi)))
+          t
+          (any-mbar-unfenced-go (cdr ks) mm)))))
+
+  ;; Returns t iff any active mbarrier in mm lacks fence.mbarrier_init.release.cluster.
+  (def any-mbar-unfenced-p ((mm any)) -> bool
+    (if (fx= (len mm) 0) nil (any-mbar-unfenced-go (map-keys mm) mm)))
+
+  ;; Marks initialized mbarriers owned by cur-lane (or all when cta-div == 0) as fenced.
+  (def- fence-all-mbars-go ((ks (list any)) (mm any) (cta-div i64) (cur-lane i64)) -> any
+    (if (null ks)
+      mm
+      (let* ((k (car ks)) (mi (get mm k))
+             (can-f (or (fx= cta-div 0)
+                        (and (fx>= (mbarinfo-init-lane mi) 0) (fx= cur-lane (mbarinfo-init-lane mi))))))
+        (fence-all-mbars-go (cdr ks) (if can-f (put mm k (mbarinfo-with-fenced mi t)) mm) cta-div cur-lane))))
+
+  ;; Marks applicable initialized mbarriers in mm as fenced (O(1) when empty).
+  (def fence-all-mbars ((mm any) (cta-div i64) (cur-lane i64)) -> any
+    (if (fx= (len mm) 0) mm (fence-all-mbars-go (map-keys mm) mm cta-div cur-lane)))
+
+  ;; Marks every initialized mbarrier in ks as CTA-synced.
+  (def- sync-all-mbars-go ((ks (list any)) (mm any)) -> any
+    (if (null ks)
+      mm
+      (let ((k (car ks)))
+        (sync-all-mbars-go (cdr ks) (put mm k (mbarinfo-with-inited-synced (get mm k) t))))))
+
+  ;; Marks every initialized mbarrier in mm as CTA-synced (O(1) when empty).
+  (def sync-all-mbars ((mm any)) -> any
+    (if (fx= (len mm) 0) mm (sync-all-mbars-go (map-keys mm) mm)))
+
+  ;; Checks all mbarriers in ks at exit/return for balanced tx bytes, no mismatch, and invalidation.
+  (def- check-mbars-exit-go ((ks (list any)) (mm any)) -> any
+    (if (null ks)
+      nil
+      (let* ((k (car ks)) (mi (get mm k)))
+        (cond
+          ((mbarinfo-mismatch mi) (cat "sm90a: mbarrier '" k "' has mismatched state across branches"))
+          ((not (fx= (mbarinfo-expect-tx mi) (mbarinfo-issued-tx mi)))
+           (cat "sm90a: mbarrier '" k "' expect_tx does not match issued TMA tx bytes"))
+          ((or (fx> (mbarinfo-expect-tx mi) 0) (fx> (mbarinfo-issued-tx mi) 0))
+           (cat "sm90a: mbarrier '" k "' has unwaited TMA transaction at exit"))
+          ((and (mbarinfo-inited mi) (not (mbarinfo-invaled mi)))
+           (cat "sm90a: mbarrier '" k "' initialized without mbarrier.inval before exit"))
+          (t (check-mbars-exit-go (cdr ks) mm))))))
+
+  ;; Checks all mbarriers in mm at kernel exit/return, returning an error string or nil.
+  (def check-mbars-exit ((mm any)) -> any
+    (if (fx= (len mm) 0) nil (check-mbars-exit-go (map-keys mm) mm)))
+
+  ;; Extracts canonical byte offset from mbarrier key "sn:off" if it belongs to SMEM sn, else -1.
+  (def- parse-mbar-key-off ((mk str) (sn str)) -> i64
+    (let ((pfx (cat sn ":")))
+      (if (not (pfx-p mk pfx))
+        -1
+        (gb90/parse-canon-uint (sub mk (len pfx) (len mk))))))
+
+  ;; Returns t iff any active (inited & non-invalidated) mbarrier in ks resides in SMEM array sn.
+  (def- smem-has-active-mbar-go ((ks (list any)) (sn str) (mm any)) -> bool
+    (if (null ks)
+      nil
+      (let* ((k (car ks)) (mi (get mm k)))
+        (if (and (mbarinfo-inited mi) (not (mbarinfo-invaled mi)) (fx>= (parse-mbar-key-off k sn) 0))
+          t
+          (smem-has-active-mbar-go (cdr ks) sn mm)))))
+
+  ;; Returns t iff SMEM array sn currently holds any active (inited & non-invalidated) mbarrier.
+  (def smem-has-active-mbar-p ((sn str) (mm any)) -> bool
+    (if (fx= (len mm) 0) nil (smem-has-active-mbar-go (map-keys mm) sn mm)))
+
+  ;; Returns t iff [off, off+span) in SMEM sn overlaps any active 8-byte mbarrier [m-off, m-off+8).
+  (def- smem-range-overlaps-mbar-go ((ks (list any)) (sn str) (off i64) (span i64) (mm any)) -> bool
+    (if (null ks)
+      nil
+      (let* ((k (car ks)) (mi (get mm k)) (mo (parse-mbar-key-off k sn)))
+        (if (and (mbarinfo-inited mi) (not (mbarinfo-invaled mi)) (fx>= mo 0)
+                 (fx< off (fx+ mo 8)) (fx< mo (fx+ off span)))
+          t
+          (smem-range-overlaps-mbar-go (cdr ks) sn off span mm)))))
+
+  ;; Returns t iff byte range [off, off+span) in SMEM sn overlaps any active 8-byte mbarrier in mm.
+  (def smem-range-overlaps-active-mbar-p ((sn str) (off i64) (span i64) (mm any)) -> bool
+    (if (fx= (len mm) 0) nil (smem-range-overlaps-mbar-go (map-keys mm) sn off span mm)))
+
+  ;; Merges two MbarInfo records across mutually exclusive (cu=t) or divergent (cu=nil) branches.
+  (def merge-mbar-one ((a MbarInfo) (b MbarInfo) (bm any) (cu bool)) -> MbarInfo
+    (if (not cu)
+      (let* ((b-arr (if (null bm) 0 (mbarinfo-arrived-cnt bm)))
+             (b-exp (if (null bm) 0 (mbarinfo-expect-tx bm)))
+             (b-iss (if (null bm) 0 (mbarinfo-issued-tx bm)))
+             (same-ph (and (not (null bm))
+                           (fx= (mbarinfo-phase a) (mbarinfo-phase bm))
+                           (fx= (mbarinfo-phase b) (mbarinfo-phase bm))))
+             (eff-arr (if same-ph b-arr 0))
+             (eff-exp (if same-ph b-exp 0))
+             (eff-iss (if same-ph b-iss 0))
+             (da-exp (fx- (mbarinfo-expect-tx a) eff-exp))
+             (da-iss (fx- (mbarinfo-issued-tx a) eff-iss))
+             (db-exp (fx- (mbarinfo-expect-tx b) eff-exp))
+             (db-iss (fx- (mbarinfo-issued-tx b) eff-iss))
+             (split-tx (or (and (fx> da-exp 0) (fx= da-iss 0) (fx= db-exp 0) (fx> db-iss 0))
+                           (and (fx> db-exp 0) (fx= db-iss 0) (fx= da-exp 0) (fx> da-iss 0))))
+             (was-act (and (not (null bm)) (mbarinfo-inited bm) (not (mbarinfo-invaled bm))))
+             (dup-init (and (not was-act) (mbarinfo-inited a) (mbarinfo-inited b)))
+             (inval-race
+               (and was-act
+                    (or (and (mbarinfo-invaled a) (mbarinfo-invaled b))
+                        (and (mbarinfo-invaled a)
+                             (or (not (fx= (mbarinfo-arrived-cnt b) b-arr))
+                                 (not (fx= (mbarinfo-phase b) (mbarinfo-phase bm)))
+                                 (not (fx= (mbarinfo-expect-tx b) b-exp))
+                                 (not (fx= (mbarinfo-issued-tx b) b-iss))))
+                        (and (mbarinfo-invaled b)
+                             (or (not (fx= (mbarinfo-arrived-cnt a) b-arr))
+                                 (not (fx= (mbarinfo-phase a) (mbarinfo-phase bm)))
+                                 (not (fx= (mbarinfo-expect-tx a) b-exp))
+                                 (not (fx= (mbarinfo-issued-tx a) b-iss)))))))
+             (ph-mis (and (mbarinfo-inited a) (mbarinfo-inited b) (not (fx= (mbarinfo-phase a) (mbarinfo-phase b)))))
+             (arr-sum (if same-ph
+                        (fx- (fx+ (mbarinfo-arrived-cnt a) (mbarinfo-arrived-cnt b)) b-arr)
+                        (fx+ (mbarinfo-arrived-cnt a) (mbarinfo-arrived-cnt b))))
+             (exp-sum (fx- (fx+ (mbarinfo-expect-tx a) (mbarinfo-expect-tx b)) eff-exp))
+             (iss-sum (fx- (fx+ (mbarinfo-issued-tx a) (mbarinfo-issued-tx b)) eff-iss))
+             (il (cond
+                   (dup-init -1)
+                   ((and (not was-act) (mbarinfo-inited a)) (mbarinfo-init-lane a))
+                   ((and (not was-act) (mbarinfo-inited b)) (mbarinfo-init-lane b))
+                   ((fx= (mbarinfo-init-lane a) (mbarinfo-init-lane b)) (mbarinfo-init-lane a))
+                   (t -1)))
+             (fnc (cond
+                    ((not (mbarinfo-inited a)) (mbarinfo-fenced b))
+                    ((not (mbarinfo-inited b)) (mbarinfo-fenced a))
+                    (t (and (mbarinfo-fenced a) (mbarinfo-fenced b))))))
+        (make-mbarinfo (or (mbarinfo-inited a) (mbarinfo-inited b))
+                       (and (mbarinfo-inited-synced a) (mbarinfo-inited-synced b))
+                       il fnc exp-sum iss-sum
+                       (imax (mbarinfo-expected-cnt a) (mbarinfo-expected-cnt b))
+                       arr-sum
+                       (if (mbarinfo-inited a) (mbarinfo-phase a) (mbarinfo-phase b))
+                       (imax (mbarinfo-rank a) (mbarinfo-rank b))
+                       (or (mbarinfo-waited a) (mbarinfo-waited b))
+                       (or (mbarinfo-invaled a) (mbarinfo-invaled b))
+                       (or (mbarinfo-has-dsm a) (mbarinfo-has-dsm b))
+                       (or (mbarinfo-mismatch a) (mbarinfo-mismatch b) split-tx dup-init inval-race ph-mis)))
+      (let* ((tx-mis (or (not (eq (mbarinfo-inited a) (mbarinfo-inited b)))
+                         (not (eq (mbarinfo-invaled a) (mbarinfo-invaled b)))
+                         (not (fx= (mbarinfo-expected-cnt a) (mbarinfo-expected-cnt b)))
+                         (not (fx= (mbarinfo-arrived-cnt a) (mbarinfo-arrived-cnt b)))
+                         (not (fx= (mbarinfo-expect-tx a) (mbarinfo-expect-tx b)))
+                         (not (fx= (mbarinfo-issued-tx a) (mbarinfo-issued-tx b)))
+                         (not (fx= (mbarinfo-phase a) (mbarinfo-phase b)))))
+             (il (if (fx= (mbarinfo-init-lane a) (mbarinfo-init-lane b)) (mbarinfo-init-lane a) -1)))
+        (make-mbarinfo (or (mbarinfo-inited a) (mbarinfo-inited b))
+                       (and (mbarinfo-inited-synced a) (mbarinfo-inited-synced b))
+                       il
+                       (and (mbarinfo-fenced a) (mbarinfo-fenced b))
+                       (imax (mbarinfo-expect-tx a) (mbarinfo-expect-tx b))
+                       (imax (mbarinfo-issued-tx a) (mbarinfo-issued-tx b))
+                       (imax (mbarinfo-expected-cnt a) (mbarinfo-expected-cnt b))
+                       (imin (mbarinfo-arrived-cnt a) (mbarinfo-arrived-cnt b))
+                       (mbarinfo-phase a)
+                       (imax (mbarinfo-rank a) (mbarinfo-rank b))
+                       (and (mbarinfo-waited a) (mbarinfo-waited b))
+                       (and (mbarinfo-invaled a) (mbarinfo-invaled b))
+                       (and (mbarinfo-has-dsm a) (mbarinfo-has-dsm b))
+                       (or (mbarinfo-mismatch a) (mbarinfo-mismatch b) tx-mis)))))
+
+  ;; Merges mbarrier maps ma and mb across branches using mbase for exact divergent deltas.
+  (def- merge-mbars-both-go ((ks (list any)) (ma any) (mb any) (mbase any) (cu bool) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (ha (has ma k)) (hb (has mb k))
+             (empty (make-mbarinfo nil nil -1 nil 0 0 0 0 0 1 nil nil nil nil))
+             (bm (get-or mbase k nil)))
+        (merge-mbars-both-go (cdr ks) ma mb mbase cu
+          (put acc k (cond
+                       ((and ha hb) (merge-mbar-one (get ma k) (get mb k) bm cu))
+                       (ha (merge-mbar-one (get ma k) empty bm cu))
+                       (t (merge-mbar-one empty (get mb k) bm cu))))))))
+
+  ;; Merges mbarrier maps ma and mb against mbase with fast paths for equal or empty maps.
+  (def merge-mbars-both ((ma any) (mb any) (mbase any) (cu bool)) -> any
+    (cond
+      ((eq ma mb) ma)
+      ((and (fx= (len ma) 0) (fx= (len mb) 0)) ma)
+      (t (merge-mbars-both-go (map-keys (set-union ma mb)) ma mb mbase cu (map)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Physical warpgroup setmaxnreg ledger & claim joins (keys "0".."7")
+  ;; ---------------------------------------------------------------------------
+
+  ;; Updates setreg-claims for each physical warpgroup wg in [wg-cur .. wg-hi), failing closed on conflict.
+  (def apply-wg-setreg-claims ((wg-cur i64) (wg-hi i64) (dir sym) (rc i64) (cm any)) -> (pair sym any)
+    (if (fx>= wg-cur wg-hi)
+      (cons 'ok cm)
+      (let* ((wk (str wg-cur)) (prev (get-or cm wk nil)))
+        (cond
+          ((null prev)
+           (apply-wg-setreg-claims (fx+ wg-cur 1) wg-hi dir rc (put cm wk (list dir rc rc))))
+          ((eq (nth 0 prev) 'maybe-dec)
+           (cons 'err (cat "sm90a: double s-setmaxnreg claim on partially-claimed warpgroup " wk)))
+          ((not (eq (nth 0 prev) dir))
+           (cons 'err (cat "sm90a: conflicting s-setmaxnreg direction on physical warpgroup " wk)))
+          ((and (eq dir 'dec) (fx>= rc (nth 1 prev)))
+           (cons 'err "sm90a: subsequent s-setmaxnreg 'dec must strictly decrease register count"))
+          ((and (eq dir 'inc) (fx<= rc (nth 2 prev)))
+           (cons 'err "sm90a: subsequent s-setmaxnreg 'inc must strictly increase register count"))
+          ((eq dir 'dec)
+           (apply-wg-setreg-claims (fx+ wg-cur 1) wg-hi dir rc (put cm wk (list 'dec rc (nth 2 prev)))))
+          (t (apply-wg-setreg-claims (fx+ wg-cur 1) wg-hi dir rc
+               (put cm wk (list 'inc (imin (nth 1 prev) rc) (imax (nth 2 prev) rc)))))))))
+
+  ;; Merges physical-WG claim maps across divergent arms; flags infeasible if both arms claim the same WG.
+  (def- merge-claims-div-go ((ks (list any)) (a any) (b any) (base any) (acc any)) -> (pair any bool)
+    (if (null ks)
+      (cons acc nil)
+      (let* ((k (car ks))
+             (va (get-or a k nil)) (vb (get-or b k nil)) (vbase (get-or base k nil))
+             (mod-a (and (not (null va)) (not (equal va vbase))))
+             (mod-b (and (not (null vb)) (not (equal vb vbase)))))
+        (cond
+          ((and mod-a mod-b) (cons acc t))
+          (mod-a (merge-claims-div-go (cdr ks) a b base (put acc k va)))
+          (mod-b (merge-claims-div-go (cdr ks) a b base (put acc k vb)))
+          ((not (null vbase)) (merge-claims-div-go (cdr ks) a b base (put acc k vbase)))
+          (t (merge-claims-div-go (cdr ks) a b base acc))))))
+
+  ;; Merges physical-WG claim maps across mutually exclusive CTA-uniform arms preserving exact min/max bounds.
+  (def- merge-claims-cu-go ((ks (list any)) (a any) (b any) (acc any)) -> (pair any bool)
+    (if (null ks)
+      (cons acc nil)
+      (let* ((k (car ks)) (va (get-or a k nil)) (vb (get-or b k nil))
+             (ta (if (null va) nil (nth 0 va))) (tb (if (null vb) nil (nth 0 vb))))
+        (cond
+          ((and (eq ta 'dec) (eq tb 'dec))
+           (merge-claims-cu-go (cdr ks) a b
+             (put acc k (list 'dec (imin (nth 1 va) (nth 1 vb)) (imax (nth 2 va) (nth 2 vb))))))
+          ((and (mem-sym-p ta '(dec maybe-dec)) (mem-sym-p tb '(dec maybe-dec)))
+           (merge-claims-cu-go (cdr ks) a b
+             (put acc k (list 'maybe-dec (imin (nth 1 va) (nth 1 vb)) (imax (nth 2 va) (nth 2 vb))))))
+          ((and (mem-sym-p ta '(dec maybe-dec)) (null vb))
+           (merge-claims-cu-go (cdr ks) a b (put acc k (list 'maybe-dec (nth 1 va) (nth 2 va)))))
+          ((and (null va) (mem-sym-p tb '(dec maybe-dec)))
+           (merge-claims-cu-go (cdr ks) a b (put acc k (list 'maybe-dec (nth 1 vb) (nth 2 vb)))))
+          ((and (eq ta 'inc) (eq tb 'inc))
+           (merge-claims-cu-go (cdr ks) a b
+             (put acc k (list 'inc (imin (nth 1 va) (nth 1 vb)) (imax (nth 2 va) (nth 2 vb))))))
+          ((and (eq ta 'inc) (null vb))
+           (merge-claims-cu-go (cdr ks) a b (put acc k va)))
+          ((and (null va) (eq tb 'inc))
+           (merge-claims-cu-go (cdr ks) a b (put acc k vb)))
+          ((and (null va) (null vb)) (merge-claims-cu-go (cdr ks) a b acc))
+          (t (cons acc t))))))
+
+  ;; Merges physical warpgroup setmaxnreg claim maps across branches, returning (merged . infeasible-p).
+  (def merge-claims-maps ((a any) (b any) (base any) (cu bool)) -> (pair any bool)
+    (cond
+      ((and (eq a base) (eq b base)) (cons base nil))
+      ((not cu)
+       (cond
+         ((eq a base) (cons b nil))
+         ((eq b base) (cons a nil))
+         (t (merge-claims-div-go (map-keys (set-union a b)) a b base (map)))))
+      ((map-kv-eq-p a b) (cons a nil))
+      (t (merge-claims-cu-go (map-keys (set-union a b)) a b (map)))))
+
+  ;; Returns t iff any physical warpgroup entry in ks carries an 'inc claim.
+  (def- claims-has-inc-go ((ks (list any)) (cm any)) -> bool
+    (cond
+      ((null ks) nil)
+      ((eq (nth 0 (get cm (car ks))) 'inc) t)
+      (t (claims-has-inc-go (cdr ks) cm))))
+
+  ;; Returns t iff setreg-claims map cm contains any 'inc claim.
+  (def claims-has-inc-p ((cm any)) -> bool
+    (if (fx= (len cm) 0) nil (claims-has-inc-go (map-keys cm) cm)))
+
+  ;; Extracts claim entries from physical-WG claim map cm into a list.
+  (def- claims-map-vals ((ks (list any)) (cm any) (acc (list any))) -> (list any)
+    (if (null ks) acc (claims-map-vals (cdr ks) cm (cons (get cm (car ks)) acc))))
+
+  ;; Summarizes physical-WG claims into (dec-t max-dec inc-t min-inc max-inc); maybe-dec adds 0 dec-t but constrains max-dec.
+  (def- summarize-claims ((cs (list any)) (dt i64) (dr i64) (it i64) (ir-min i64) (ir-max i64)) -> (list i64)
+    (if (null cs)
+      (list dt dr it ir-min ir-max)
+      (let* ((c (car cs)) (dir (nth 0 c)))
+        (cond
+          ((eq dir 'dec)
+           (summarize-claims (cdr cs) (fx+ dt 128) (imax dr (nth 2 c)) it ir-min ir-max))
+          ((eq dir 'maybe-dec)
+           (summarize-claims (cdr cs) dt (imax dr (nth 2 c)) it ir-min ir-max))
+          (t
+           (let ((lo (nth 1 c)) (hi (nth 2 c)))
+             (summarize-claims (cdr cs) dt dr (fx+ it 128)
+                               (if (fx= ir-min 0) lo (imin ir-min lo)) (imax ir-max hi))))))))
+
+  ;; Computes guaranteed net register-pool credit across all physical warpgroup claims at initial R = r.
+  (def- claims-net-pool ((cs (list any)) (r i64) (acc i64)) -> i64
+    (if (null cs)
+      acc
+      (let* ((c (car cs)) (dir (nth 0 c)))
+        (cond
+          ((eq dir 'dec) (claims-net-pool (cdr cs) r (fx+ acc (* (- r (nth 2 c)) 128))))
+          ((eq dir 'maybe-dec) (claims-net-pool (cdr cs) r acc))
+          (t (claims-net-pool (cdr cs) r (fx- acc (* (- (nth 2 c) r) 128))))))))
+
+  ;; Checks existence of a feasible initial R_actual in [r..hi] satisfying 4-subp occupancy and pool balance.
+  (def- find-feasible-claims-r ((r i64) (hi i64) (ntid i64) (mc i64) (cs (list any)) (sm (list i64))) -> bool
+    (cond
+      ((fx> r hi) nil)
+      ((and (fx<= (fx+ (nth 0 sm) (nth 2 sm)) ntid)
+            (gb90/verify-hopper-4subp-occupancy-p r 24 ntid mc (nth 1 sm) (nth 3 sm))
+            (or (fx= (nth 2 sm) 0) (fx>= (claims-net-pool cs r 0) 0)))
+       t)
+      (t (find-feasible-claims-r (fx+ r 8) hi ntid mc cs sm))))
+
+  ;; Returns t iff physical warpgroup claim map cm is feasible under Hopper 4-subp residency & pool conservation.
+  (def setreg-ledger-feasible-p ((cm any) (infeasible bool) (ntid i64) (mc i64)) -> bool
+    (if infeasible
+      nil
+      (let* ((cs (claims-map-vals (map-keys cm) cm nil))
+             (sm (summarize-claims cs 0 0 0 0 0))
+             (lo (if (fx> (nth 1 sm) 24) (nth 1 sm) 24))
+             (hi (if (fx> (nth 3 sm) 0) (nth 3 sm) 256)))
+        (find-feasible-claims-r lo hi ntid mc cs sm))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Named barrier.cta cohort tracking (bid -> (list bthr pending bad gen seen-mask))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes the 32-bit warp bitmask for physical warps in [lo/32 .. hi/32).
+  (def- bar-warp-mask ((lo i64) (hi i64)) -> i64
+    (let ((wl (fxshr lo 5)) (wh (fxshr hi 5)))
+      (fxshl (fx- (fxshl 1 (fx- wh wl)) 1) wl)))
+
+  ;; Steps barrier.cta bid with declared threads bthr and active warp-aligned range [lo..hi), returning (ok . bc1) or (err . msg).
+  (def step-bar-cohort ((bc0 any) (bid i64) (bthr i64) (cthr i64) (lo i64) (hi i64)) -> (pair sym any)
+    (let ((prev (get-or bc0 bid nil)))
+      (cond
+        ((or (fx<= cthr 0) (fx< lo 0) (fx<= hi lo) (fx> hi 1024)
+             (not (fx= (fxand lo 31) 0)) (not (fx= (fxand hi 31) 0)) (not (fx= (fx- hi lo) cthr)))
+         (cons 'err (cat "sm90a: barrier.cta " (str bid) " requires statically known warp-aligned active cohort range")))
+        ((and (not (null prev)) (nth 2 prev))
+         (cons 'err (cat "sm90a: barrier.cta " (str bid) " has inconsistent branch state")))
+        ((and (not (null prev)) (fx> (nth 1 prev) 0) (not (fx= (nth 0 prev) bthr)))
+         (cons 'err (cat "sm90a: conflicting thread counts on active barrier.cta " (str bid))))
+        (t
+         (let* ((p0 (if (null prev) 0 (nth 1 prev)))
+                (gen0 (if (null prev) 0 (nth 3 prev)))
+                (prev-mask (if (null prev) 0 (nth 4 prev)))
+                (wmask (bar-warp-mask lo hi)))
+           (cond
+             ((not (fx= (fxand wmask prev-mask) 0))
+              (cons 'err (cat "sm90a: barrier.cta " (str bid) " duplicate same-warp arrival in current barrier phase")))
+             ((fx> (fx+ p0 cthr) bthr)
+              (cons 'err (cat "sm90a: barrier.cta " (str bid) " cohort arrivals (" (str (fx+ p0 cthr))
+                              ") exceed declared threads (" (str bthr) ")")))
+             (t
+              (let* ((new-p (fx+ p0 cthr))
+                     (new-gen (fx+ gen0 cthr))
+                     (fin-p (if (fx= new-p bthr) 0 new-p))
+                     (fin-mask (if (fx= new-p bthr) 0 (fxor prev-mask wmask))))
+                (cons 'ok (put bc0 bid (list bthr fin-p nil new-gen fin-mask)))))))))))
+
+  ;; Merges one barrier.cta entry across mutually exclusive (cu=t) or divergent (cu=nil) branches.
+  (def- merge-bar-one ((va any) (vb any) (vbase any) (cu bool)) -> (list any)
+    (if cu
+      (cond
+        ((and (not (null va)) (not (null vb)))
+         (let* ((ba (nth 0 va)) (pa (nth 1 va)) (ga (nth 3 va)) (ma (nth 4 va))
+                (bb (nth 0 vb)) (pb (nth 1 vb)) (gb (nth 3 vb)) (mb (nth 4 vb))
+                (bad0 (or (nth 2 va) (nth 2 vb)))
+                (diff (or (not (fx= pa pb))
+                          (and (or (fx> pa 0) (fx> pb 0)) (or (not (fx= ba bb)) (not (fx= ma mb)))))))
+           (list ba (imax pa pb) (or bad0 diff) (imax ga gb) (fxor ma mb))))
+        ((not (null va)) (list (nth 0 va) (nth 1 va) (or (nth 2 va) (fx> (nth 1 va) 0)) (nth 3 va) (nth 4 va)))
+        (t (list (nth 0 vb) (nth 1 vb) (or (nth 2 vb) (fx> (nth 1 vb) 0)) (nth 3 vb) (nth 4 vb))))
+      (let* ((pa (if (null va) 0 (nth 1 va)))
+             (pb (if (null vb) 0 (nth 1 vb)))
+             (pbase (if (null vbase) 0 (nth 1 vbase)))
+             (ga (if (null va) 0 (nth 3 va)))
+             (gb (if (null vb) 0 (nth 3 vb)))
+             (gbase (if (null vbase) 0 (nth 3 vbase)))
+             (ma-mask (if (null va) 0 (nth 4 va)))
+             (mb-mask (if (null vb) 0 (nth 4 vb)))
+             (base-mask (if (null vbase) 0 (nth 4 vbase)))
+             (ba (if (null va) 0 (nth 0 va)))
+             (bb (if (null vb) 0 (nth 0 vb)))
+             (bad0 (or (and (not (null va)) (nth 2 va)) (and (not (null vb)) (nth 2 vb))))
+             (da (fx- ga gbase))
+             (db (fx- gb gbase)))
+        (cond
+          ((and (fx> da 0) (fx> db 0))
+           (let* ((b-conf (not (fx= ba bb)))
+                  (bthr ba)
+                  (p-raw (fx+ pbase (fx+ da db)))
+                  (ovf (or (fx<= bthr 0) (fx> p-raw bthr)))
+                  (inv-base (fxxor 4294967295 base-mask))
+                  (dup-warp (not (fx= (fxand (fxand ma-mask inv-base) (fxand mb-mask inv-base)) 0)))
+                  (gen1 (fx+ gbase (fx+ da db)))
+                  (fin-p (if (and (not ovf) (fx= p-raw bthr)) 0 p-raw))
+                  (fin-mask (if (and (not ovf) (fx= p-raw bthr)) 0 (fxor ma-mask mb-mask))))
+             (list bthr fin-p (or bad0 b-conf ovf dup-warp) gen1 fin-mask)))
+          ((fx> da 0) (list ba pa bad0 ga ma-mask))
+          ((fx> db 0) (list bb pb bad0 gb mb-mask))
+          ((not (null vbase)) (list (nth 0 vbase) pbase (or bad0 (nth 2 vbase)) gbase base-mask))
+          ((not (null va)) va)
+          (t vb)))))
+
+  ;; Merges named barrier.cta maps ma and mb against mbase across branches.
+  (def- merge-bar-cohorts-go ((ks (list any)) (ma any) (mb any) (mbase any) (cu bool) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (merge-bar-cohorts-go (cdr ks) ma mb mbase cu
+          (put acc k (merge-bar-one (get-or ma k nil) (get-or mb k nil) (get-or mbase k nil) cu))))))
+
+  ;; Merges bar-cohorts maps ma and mb against mbase (O(1) fast path when unchanged or empty).
+  (def merge-bar-cohorts ((ma any) (mb any) (mbase any) (cu bool)) -> any
+    (cond
+      ((and (eq ma mbase) (eq mb mbase)) mbase)
+      ((and (eq ma mb) (fx= (len ma) 0)) ma)
+      (t (merge-bar-cohorts-go (map-keys (set-union ma mb)) ma mb mbase cu (map)))))
+
+  ;; Compares two bar-cohort maps on phase state (bthr, pending, bad, seen-mask), ignoring monotonic gen for loop fixpoint.
+  (def- bar-cohorts-eq-go ((ks (list any)) (a any) (b any)) -> bool
+    (if (null ks)
+      t
+      (let ((k (car ks)))
+        (if (not (has b k))
+          nil
+          (let ((va (get a k)) (vb (get b k)))
+            (if (and (fx= (nth 0 va) (nth 0 vb)) (fx= (nth 1 va) (nth 1 vb))
+                     (eq (nth 2 va) (nth 2 vb)) (fx= (nth 4 va) (nth 4 vb)))
+              (bar-cohorts-eq-go (cdr ks) a b)
+              nil))))))
+
+  ;; Returns t iff bar-cohorts maps a and b have identical active barrier states (ignoring cumulative gen).
+  (def bar-cohorts-eq-p ((a any) (b any)) -> bool
+    (cond
+      ((eq a b) t)
+      ((not (fx= (len a) (len b))) nil)
+      ((fx= (len a) 0) t)
+      (t (bar-cohorts-eq-go (map-keys a) a b))))
+
+  ;; Verifies every barrier.cta in ks has zero pending arrivals and no branch inconsistency at exit.
+  (def- check-bar-cohorts-exit-go ((ks (list any)) (bc any)) -> any
+    (if (null ks)
+      nil
+      (let* ((k (car ks)) (v (get bc k)))
+        (cond
+          ((nth 2 v) (cat "sm90a: barrier.cta " (str k) " has inconsistent or overflowing cohort arrivals"))
+          ((not (fx= (nth 1 v) 0))
+           (cat "sm90a: barrier.cta " (str k) " pending arrivals (" (str (nth 1 v))
+                ") != 0 (expected " (str (nth 0 v)) ")"))
+          (t (check-bar-cohorts-exit-go (cdr ks) bc))))))
+
+  ;; Checks all barrier.cta entries in bc at kernel exit/return, returning an error string or nil.
+  (def check-bar-cohorts-exit ((bc any)) -> any
+    (if (fx= (len bc) 0) nil (check-bar-cohorts-exit-go (map-keys bc) bc)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-pass O(|body| + |params|) in-place kernel safety verifier
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collects global slice names read within expression list es into read-set map acc.
+  (def- collect-read-exprs ((es (list any)) (acc any)) -> any
+    (if (null es) acc (collect-read-exprs (cdr es) (collect-read-expr (car es) acc))))
+
+  ;; Collects global slice names read within expression e into read-set map acc.
+  (def- collect-read-expr ((e any) (acc any)) -> any
+    (if (not (node-p e))
+      acc
+      (let ((tag (car e)) (n (length e)))
+        (cond
+          ((and (eq tag 'e-load-global) (fx= n 4) (stringp (nth 2 e)))
+           (collect-read-expr (nth 3 e) (put acc (nth 2 e) t)))
+          ((and (eq tag 'e-ld-mem) (fx= n 6) (stringp (nth 4 e)))
+           (collect-read-expr (nth 5 e) (put acc (nth 4 e) t)))
+          ((and (eq tag 'e-atomic-add) (fx= n 5) (stringp (nth 2 e)))
+           (collect-read-exprs (list (nth 3 e) (nth 4 e)) (put acc (nth 2 e) t)))
+          ((and (eq tag 'e-atom-mem) (fx= n 8) (stringp (nth 5 e)))
+           (collect-read-exprs (list (nth 6 e) (nth 7 e)) (put acc (nth 5 e) t)))
+          (t (collect-read-exprs (cdr (cdr e)) acc))))))
+
+  ;; Collects (read-set . write-set) of global slice names touched by statements ss in O(|body|).
+  (def- collect-rw-stmts ((ss any) (rd any) (wr any)) -> (pair any any)
+    (if (not (pairp ss))
+      (cons rd wr)
+      (let* ((s (car ss)) (tag (if (node-p s) (car s) nil)) (n (if (node-p s) (length s) 0)))
+        (cond
+          ((and (eq tag 's-store-global) (fx= n 5) (stringp (nth 1 s)))
+           (collect-rw-stmts (cdr ss) (collect-read-exprs (list (nth 3 s) (nth 4 s)) rd) (put wr (nth 1 s) t)))
+          ((and (eq tag 's-st-mem) (fx= n 7) (stringp (nth 4 s)))
+           (collect-rw-stmts (cdr ss) (collect-read-exprs (list (nth 5 s) (nth 6 s)) rd) (put wr (nth 4 s) t)))
+          ((and (eq tag 's-atomic-add-void) (fx= n 5) (stringp (nth 1 s)))
+           (collect-rw-stmts (cdr ss) (collect-read-exprs (list (nth 3 s) (nth 4 s)) rd) (put wr (nth 1 s) t)))
+          ((and (eq tag 's-if) (fx= n 5))
+           (let* ((r1 (collect-rw-stmts (nth 2 s) (collect-read-expr (nth 1 s) rd) wr))
+                  (r2 (collect-rw-stmts (nth 3 s) (car r1) (cdr r1))))
+             (collect-rw-stmts (cdr ss) (car r2) (cdr r2))))
+          ((and (eq tag 's-while) (fx= n 4))
+           (let ((r1 (collect-rw-stmts (nth 2 s) (collect-read-expr (nth 1 s) rd) wr)))
+             (collect-rw-stmts (cdr ss) (car r1) (cdr r1))))
+          ((node-p s) (collect-rw-stmts (cdr ss) (collect-read-exprs (cdr s) rd) wr))
+          (t (collect-rw-stmts (cdr ss) rd wr))))))
+
+  ;; Builds name -> GirParam lookup map in O(|params|).
+  (def- build-param-map ((ps any) (acc any)) -> any
+    (cond
+      ((null ps) acc)
+      ((and (pairp ps) (ir/girparam-p (car ps)))
+       (build-param-map (cdr ps) (put acc (ir/girparam-name (car ps)) (car ps))))
+      (t acc)))
+
+  ;; Verifies all slices in ks exist in pmap, match required mutability, share common elem-ty, and avoid forbid.
+  (def- check-ip-slices-ok ((ks (list any)) (pmap any) (forbid any) (need-mut bool) (ety any)) -> any
+    (if (null ks)
+      ety
+      (let* ((sn (car ks)) (p (get-or pmap sn nil)))
+        (if (or (null p) (has forbid sn)
+                (if need-mut (not (eq (ir/girparam-kind p) 'slice-mut))
+                  (not (mem-sym-p (ir/girparam-kind p) '(slice-ro slice-mut)))))
+          nil
+          (let ((pt (ir/girparam-elem-ty p)))
+            (if (or (null ety) (eq ety pt))
+              (check-ip-slices-ok (cdr ks) pmap forbid need-mut pt)
+              nil))))))
+
+  ;; Multi-slice in-place context for O(|body|) single-pass verification.
+  (struct IpMultiCx (in-set any) (out-set any) (n-in i64) (n-out i64) (bx i64) (oned bool))
+
+  ;; Multi-slice in-place scan state matching gv2/verify-in-place-safe-kernel-p across all (in, out) pairs.
+  (struct IpMultiSt
+    (var-ver any) (ver-cnt i64) (common-idx any) (cur-reads any) (any-reads any) (arm-reads any)
+    (saw-write bool) (written-outs any) (unsafe bool) (lin any) (open any) (bid i64) (dirty any))
+
+  ;; Annotates variable references in e with current SSA version IDs.
+  (def- ipm-ver-expr ((e any) (vv any)) -> any
+    (cond
+      ((not (node-p e)) e)
+      ((and (eq (car e) 'e-var) (fx= (length e) 3))
+       (list 'e-var (nth 1 e) (nth 2 e) (get-or vv (nth 2 e) 0)))
+      (t (cons (car e) (ipm-ver-list (cdr e) vv nil)))))
+
+  ;; Versions each item in expression tail xs.
+  (def- ipm-ver-list ((xs (list any)) (vv any) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (ipm-ver-list (cdr xs) vv (cons (ipm-ver-expr (car xs) vv) acc))))
+
+  ;; Returns t iff e is coordinate w.
+  (def- ipm-coord-p ((e any) (w sym)) -> bool
+    (and (plist-p e) (fx= (length e) 3) (eq (car e) 'e-coord) (eq (nth 2 e) w)))
+
+  ;; Returns t iff e is an integer index type symbol.
+  (def- ipm-idx-ty-p ((ty any)) -> bool
+    (mem-sym-p ty '(i32 u32 i64 u64)))
+
+  ;; Returns exact integer literal value of e, or nil.
+  (def- ipm-lit ((e any)) -> any
+    (if (and (node-p e) (fx= (length e) 3) (eq (car e) 'e-lit) (int-p (nth 2 e))) (nth 2 e) nil))
+
+  ;; Returns t iff e is bid-x * block-width in either operand order.
+  (def- ipm-bid-stride-p ((e any) (bx i64)) -> bool
+    (and (plist-p e) (fx= (length e) 5) (eq (car e) 'e-binop) (eq (nth 2 e) 'mul) (ipm-idx-ty-p (nth 1 e))
+         (let ((w (cond ((ipm-coord-p (nth 3 e) 'bid-x) (nth 4 e))
+                        ((ipm-coord-p (nth 4 e) 'bid-x) (nth 3 e))
+                        (t nil))))
+           (or (ipm-coord-p w 'bdim-x) (ipm-coord-p w 'ntid-x)
+               (let ((v (ipm-lit w))) (and (not (null v)) (= v bx)))))))
+
+  ;; Returns t iff v is a small translation offset |v| <= 65536.
+  (def- ipm-small-off-p ((v any)) -> bool
+    (and (not (null v)) (<= v 65536) (>= v -65536)))
+
+  ;; Returns t iff e is a global linear thread index (exact parity with gv2/ip-gid-p).
+  (def- ipm-gid-p ((e any) (cx IpMultiCx) (st IpMultiSt)) -> bool
+    (cond
+      ((not (node-p e)) nil)
+      ((and (eq (car e) 'e-var) (fx= (length e) 3))
+       (let ((b (get-or (ipmultist-lin st) (nth 2 e) nil)))
+         (and (not (null b)) (has (ipmultist-open st) b))))
+      ((and (plist-p e) (fx= (length e) 5) (eq (car e) 'e-binop) (eq (nth 2 e) 'add) (ipm-idx-ty-p (nth 1 e)))
+       (or (and (ipm-coord-p (nth 3 e) 'tid-x) (ipm-bid-stride-p (nth 4 e) (ipmulticx-bx cx)))
+           (and (ipm-coord-p (nth 4 e) 'tid-x) (ipm-bid-stride-p (nth 3 e) (ipmulticx-bx cx)))
+           (and (ipm-small-off-p (ipm-lit (nth 4 e))) (ipm-gid-p (nth 3 e) cx st))
+           (and (ipm-small-off-p (ipm-lit (nth 3 e))) (ipm-gid-p (nth 4 e) cx st))))
+      ((and (plist-p e) (fx= (length e) 5) (eq (car e) 'e-binop) (eq (nth 2 e) 'sub) (ipm-idx-ty-p (nth 1 e)))
+       (and (ipm-small-off-p (ipm-lit (nth 4 e))) (ipm-gid-p (nth 3 e) cx st)))
+      ((and (eq (car e) 'e-cast) (fx= (length e) 4))
+       (and (mem-sym-p (nth 1 e) '(i64 u64)) (ipm-gid-p (nth 3 e) cx st)))
+      (t nil)))
+
+  ;; Returns immediate child expressions of a pure v1/v2 expression node.
+  (def- ipm-expr-kids ((e any)) -> (list any)
+    (let ((tag (car e)) (n (length e)))
+      (cond
+        ((mem-sym-p tag '(e-unop e-cast)) (if (fx= n 4) (list (nth 3 e)) nil))
+        ((eq tag 'e-binop) (if (fx= n 5) (list (nth 3 e) (nth 4 e)) nil))
+        ((mem-sym-p tag '(e-fma e-select)) (if (fx= n 5) (list (nth 2 e) (nth 3 e) (nth 4 e)) nil))
+        ((eq tag 'e-cvt-fp8x2) (if (fx= n 5) (if (null (nth 4 e)) (list (nth 3 e)) (list (nth 3 e) (nth 4 e))) nil))
+        ((eq tag 'e-e2m1-decode4) (if (fx= n 3) (list (nth 2 e)) nil))
+        ((eq tag 'e-e2m1-decode4-lane) (if (fx= n 4) (list (nth 2 e)) nil))
+        (t nil))))
+
+  ;; Scans expression list es for multi-slice in-place safety.
+  (def- ipm-scan-exprs ((es (list any)) (cx IpMultiCx) (st IpMultiSt)) -> IpMultiSt
+    (if (or (null es) (ipmultist-unsafe st)) st (ipm-scan-exprs (cdr es) cx (ipm-scan-expr (car es) cx st))))
+
+  ;; Scans one expression node for multi-slice in-place safety (single pass, O(|e|)).
+  (def- ipm-scan-expr ((e any) (cx IpMultiCx) (st IpMultiSt)) -> IpMultiSt
+    (let ((tag (if (node-p e) (car e) nil)) (g (and (node-p e) (eq (car e) 'e-load-global))))
+      (cond
+        ((or (ipmultist-unsafe st) (null tag)) st)
+        ((mem-sym-p tag '(e-shfl-down e-shfl-xor e-shfl-sync e-vote-sync e-redux-sync e-load-shared
+                          e-atomic-add e-atom-mem e-reg-array-get e-wgmma-desc e-elect-sync e-mapa-cluster))
+         (ipmultist-with-unsafe st t))
+        ((and (mem-sym-p tag '(e-load-global e-ld-mem)) (not (fx= (length e) (if g 4 6))))
+         (ipmultist-with-unsafe st t))
+        ((mem-sym-p tag '(e-load-global e-ld-mem))
+         (let* ((sn (if g (nth 2 e) (nth 4 e))) (ix (if g (nth 3 e) (nth 5 e))) (s1 (ipm-scan-expr ix cx st)))
+           (cond
+             ((has (ipmulticx-out-set cx) sn) (ipmultist-with-unsafe s1 t))
+             ((not (has (ipmulticx-in-set cx) sn)) s1)
+             ((or (ipmultist-unsafe s1) (ipmultist-saw-write s1)
+                  (not (and (ipmulticx-oned cx) (node-p ix) (ir/expr-pure-non-trapping-p ix) (ipm-gid-p ix cx s1))))
+              (ipmultist-with-unsafe s1 t))
+             (t (let ((vx (ipm-ver-expr ix (ipmultist-var-ver s1))) (ci (ipmultist-common-idx s1)))
+                  (if (and (not (null ci)) (not (equal ci vx)))
+                    (ipmultist-with-unsafe s1 t)
+                    (make-ipmultist (ipmultist-var-ver s1) (ipmultist-ver-cnt s1) vx
+                                    (put (ipmultist-cur-reads s1) sn t) (put (ipmultist-any-reads s1) sn t)
+                                    (put (ipmultist-arm-reads s1) sn t)
+                                    (ipmultist-saw-write s1) (ipmultist-written-outs s1) nil
+                                    (ipmultist-lin s1) (ipmultist-open s1) (ipmultist-bid s1) (ipmultist-dirty s1))))))))
+        (t (ipm-scan-exprs (ipm-expr-kids e) cx st)))))
+
+  ;; Records local definition name := init in multi-slice SSA state; only tracks outer live-linear kills in dirty.
+  (def- ipm-def ((st IpMultiSt) (name any) (init any) (cx IpMultiCx)) -> IpMultiSt
+    (let* ((vc1 (fx+ (ipmultist-ver-cnt st) 1))
+           (g (and (not (null init)) (ipm-gid-p init cx st)))
+           (pb (get-or (ipmultist-lin st) name nil))
+           (kills-outer (and (not (null pb)) (has (ipmultist-open st) pb) (not (fx= pb (ipmultist-bid st)))))
+           (d1 (if kills-outer (put (ipmultist-dirty st) name t) (ipmultist-dirty st))))
+      (make-ipmultist (put (ipmultist-var-ver st) name vc1) vc1
+                      (ipmultist-common-idx st) (ipmultist-cur-reads st) (ipmultist-any-reads st) (ipmultist-arm-reads st)
+                      (ipmultist-saw-write st) (ipmultist-written-outs st) (ipmultist-unsafe st)
+                      (put (ipmultist-lin st) name (if g (ipmultist-bid st) nil))
+                      (ipmultist-open st) (ipmultist-bid st) d1)))
+
+  ;; Records per-lane opaque definitions for destination variable list names.
+  (def- ipm-defs ((st IpMultiSt) (names (list any)) (cx IpMultiCx)) -> IpMultiSt
+    (if (null names) st (ipm-defs (ipm-def st (car names) nil cx) (cdr names) cx)))
+
+  ;; Scans s-store-global / s-st-mem: every write must match common-idx with ALL input slices dominating.
+  (def- ipm-scan-store ((s any) (cx IpMultiCx) (st IpMultiSt)) -> IpMultiSt
+    (let ((g (eq (car s) 's-store-global)))
+      (if (not (fx= (length s) (if g 5 7)))
+        (ipmultist-with-unsafe st t)
+        (let* ((sn (if g (nth 1 s) (nth 4 s))) (ix (if g (nth 3 s) (nth 5 s)))
+               (s1 (ipm-scan-expr (if g (nth 4 s) (nth 6 s)) cx (ipm-scan-expr ix cx st)))
+               (vx (ipm-ver-expr ix (ipmultist-var-ver s1))) (ci (ipmultist-common-idx s1)))
+          (cond
+            ((has (ipmulticx-in-set cx) sn) (ipmultist-with-unsafe s1 t))
+            ((not (has (ipmulticx-out-set cx) sn)) s1)
+            ((and (not (ipmultist-unsafe s1)) (not (null ci))
+                  (fx= (len (ipmultist-cur-reads s1)) (ipmulticx-n-in cx))
+                  (fx= (len (ipmultist-any-reads s1)) (ipmulticx-n-in cx))
+                  (ipmulticx-oned cx) (node-p ix) (ir/expr-pure-non-trapping-p ix) (ipm-gid-p ix cx s1)
+                  (equal ci vx))
+             (ipmultist-with-written-outs (ipmultist-with-saw-write s1 t) (put (ipmultist-written-outs s1) sn t)))
+            (t (ipmultist-with-unsafe s1 t)))))))
+
+  ;; Opens a fresh branch/loop body below s0 with empty arm-reads, written-outs delta, and dirty maps.
+  (def- ipm-open-body ((s0 IpMultiSt)) -> IpMultiSt
+    (let ((id (fx+ (ipmultist-ver-cnt s0) 1)))
+      (make-ipmultist (ipmultist-var-ver s0) id (ipmultist-common-idx s0)
+                      (ipmultist-cur-reads s0) (ipmultist-any-reads s0) (map)
+                      (ipmultist-saw-write s0) (map) (ipmultist-unsafe s0)
+                      (ipmultist-lin s0) (put (ipmultist-open s0) id t) id (map))))
+
+  ;; Assigns fresh non-linear SSA versions to mutated keys ks from the smaller branch.
+  (def- ipm-join-ver ((ks (list any)) (vv any) (lin any) (vc i64)) -> (list any)
+    (if (null ks)
+      (list vv lin vc)
+      (ipm-join-ver (cdr ks) (put vv (car ks) (fx+ vc 1)) (put lin (car ks) nil) (fx+ vc 1))))
+
+  ;; Adds keys in ks that also appear in other into dst (O(|ks|)).
+  (def- add-intersect-go ((ks (list any)) (other any) (dst any)) -> any
+    (if (null ks) dst (add-intersect-go (cdr ks) other (if (has other (car ks)) (put dst (car ks) t) dst))))
+
+  ;; Scans s-if in O(|arm_t| + |arm_e|) time preserving exact multi-slice cur-reads/any-reads agreement.
+  (def- ipm-scan-if ((s any) (cx IpMultiCx) (st IpMultiSt)) -> IpMultiSt
+    (let* ((s0 (ipm-scan-expr (nth 1 s) cx st))
+           (bt (ipm-scan-stmts (nth 2 s) cx (ipm-open-body s0)))
+           (be (ipm-scan-stmts (nth 3 s) cx (ipm-open-body (ipmultist-with-ver-cnt s0 (ipmultist-ver-cnt bt)))))
+           (c0 (ipmultist-common-idx s0)) (ct (ipmultist-common-idx bt)) (ce (ipmultist-common-idx be))
+           (cm (if (not (null ct)) ct ce))
+           (w0 (ipmultist-saw-write s0))
+           (wt (and (ipmultist-saw-write bt) (not w0))) (we (and (ipmultist-saw-write be) (not w0)))
+           (art (ipmultist-arm-reads bt)) (are (ipmultist-arm-reads be))
+           (tl (fx>= (len (ipmultist-dirty bt)) (len (ipmultist-dirty be))))
+           (lg (if tl bt be)) (sm (if tl be bt))
+           (jv (if (fx= (len (ipmultist-dirty sm)) 0)
+                 (list (ipmultist-var-ver lg) (ipmultist-lin lg) (ipmultist-ver-cnt be))
+                 (ipm-join-ver (map-keys (ipmultist-dirty sm)) (ipmultist-var-ver lg) (ipmultist-lin lg) (ipmultist-ver-cnt be))))
+           (bad-idx (or (and (not (null ct)) (not (null ce)) (not (equal ct ce)))
+                        (and (not (null c0)) (not (null cm)) (not (equal c0 cm)))
+                        (and wt (not we) (not (fx= (len (ipmultist-any-reads be)) (len (ipmultist-any-reads s0)))))
+                        (and we (not wt) (not (fx= (len (ipmultist-any-reads bt)) (len (ipmultist-any-reads s0)))))))
+           (cur1 (if (fx< (len art) (len are))
+                   (add-intersect-go (map-keys art) are (ipmultist-cur-reads s0))
+                   (add-intersect-go (map-keys are) art (ipmultist-cur-reads s0))))
+           (any1 (set-union (ipmultist-any-reads s0) (set-union art are)))
+           (arm1 (set-union (ipmultist-arm-reads s0) (set-union art are)))
+           (wo1 (set-union (ipmultist-written-outs s0)
+                           (set-union (ipmultist-written-outs bt) (ipmultist-written-outs be)))))
+      (make-ipmultist (nth 0 jv) (nth 2 jv) cm cur1 any1 arm1
+                      (or (ipmultist-saw-write bt) (ipmultist-saw-write be))
+                      wo1
+                      (or (ipmultist-unsafe s0) (ipmultist-unsafe bt) (ipmultist-unsafe be) bad-idx)
+                      (nth 1 jv) (ipmultist-open s0) (ipmultist-bid s0)
+                      (set-union (ipmultist-dirty s0) (set-union (ipmultist-dirty bt) (ipmultist-dirty be))))))
+
+  ;; Scans s-while: neither condition nor body may read any input slice or write any output slice.
+  (def- ipm-scan-while ((s any) (cx IpMultiCx) (st IpMultiSt)) -> IpMultiSt
+    (let* ((s0 (ipm-scan-expr (nth 1 s) cx (ipmultist-with-arm-reads st (map))))
+           (b0 (ipm-open-body (make-ipmultist (ipmultist-var-ver s0) (ipmultist-ver-cnt s0) nil (map) (map) (map)
+                                              nil (map) nil (ipmultist-lin s0) (ipmultist-open s0) 0 (map))))
+           (pr (ipm-scan-stmts (nth 2 s) cx b0)))
+      (if (or (ipmultist-unsafe s0) (fx> (len (ipmultist-arm-reads s0)) 0)
+              (ipmultist-unsafe pr) (fx> (len (ipmultist-arm-reads pr)) 0) (ipmultist-saw-write pr))
+        (ipmultist-with-unsafe st t)
+        (make-ipmultist (ipmultist-var-ver pr) (ipmultist-ver-cnt pr)
+                        (ipmultist-common-idx st) (ipmultist-cur-reads st) (ipmultist-any-reads st) (ipmultist-arm-reads st)
+                        (ipmultist-saw-write st) (ipmultist-written-outs st) nil
+                        (ipmultist-lin pr) (ipmultist-open st) (ipmultist-bid st)
+                        (set-union (ipmultist-dirty st) (ipmultist-dirty pr))))))
+
+  ;; Scans one statement for multi-slice in-place safety; cross-thread or unknown ops fail closed.
+  (def- ipm-scan-stmt ((s any) (cx IpMultiCx) (st IpMultiSt)) -> IpMultiSt
+    (let ((tag (if (node-p s) (car s) nil)) (n (if (node-p s) (length s) 0)))
+      (cond
+        ((mem-sym-p tag '(s-reg-array s-extern-smem s-cp-async-commit s-cp-async-wait s-cp-async-wait-all s-return)) st)
+        ((and (mem-sym-p tag '(s-let s-set)) (fx= n 4) (stringp (nth 1 s)))
+         (ipm-def (ipm-scan-expr (nth 3 s) cx st) (nth 1 s) (nth 3 s) cx))
+        ((and (eq tag 's-reg-array-set) (fx= n 5)) (ipm-scan-exprs (list (nth 3 s) (nth 4 s)) cx st))
+        ((and (eq tag 's-e2m1-decode4) (fx= n 6))
+         (ipm-defs (ipm-scan-expr (nth 5 s) cx st) (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) cx))
+        ((mem-sym-p tag '(s-store-global s-st-mem)) (ipm-scan-store s cx st))
+        ((and (eq tag 's-if) (fx= n 5)) (ipm-scan-if s cx st))
+        ((and (eq tag 's-while) (fx= n 4)) (ipm-scan-while s cx st))
+        (t (ipmultist-with-unsafe st t)))))
+
+  ;; Scans statement list ss for multi-slice in-place safety in O(|ss|).
+  (def- ipm-scan-stmts ((ss any) (cx IpMultiCx) (st IpMultiSt)) -> IpMultiSt
+    (cond
+      ((or (null ss) (ipmultist-unsafe st)) st)
+      ((not (pairp ss)) (ipmultist-with-unsafe st t))
+      (t (ipm-scan-stmts (cdr ss) cx (ipm-scan-stmt (car ss) cx st)))))
+
+  ;; Single-pass O(|body| + |params|) kernel-wide in-place safety check equivalent to all-pairs gv2 check.
+  (def kernel-in-place-safe-p ((k ir/GirKernel)) -> bool
+    (if (not (ir/girkernel-p k))
+      nil
+      (let* ((rw (collect-rw-stmts (ir/girkernel-body k) (map) (map)))
+             (rd (car rw)) (wr (cdr rw))
+             (rks (map-keys rd)) (wks (map-keys wr))
+             (nr (len rd)) (nw (len wr)))
+        (cond
+          ((or (fx= nr 0) (fx= nw 0)) nil)
+          ((and (fx= nr 1) (fx= nw 1))
+           (if (equal (car rks) (car wks)) nil (gv2/verify-in-place-safe-kernel-p k (car rks) (car wks))))
+          (t
+           (let* ((pmap (build-param-map (ir/girkernel-params k) (map)))
+                  (et1 (check-ip-slices-ok rks pmap wr nil nil))
+                  (et2 (if (null et1) nil (check-ip-slices-ok wks pmap rd t et1))))
+             (if (null et2)
+               nil
+               (let* ((cx (make-ipmulticx rd wr nr nw (ir/girkernel-bx k)
+                                          (and (= (ir/girkernel-by k) 1) (= (ir/girkernel-bz k) 1))))
+                      (st0 (make-ipmultist (map) 0 nil (map) (map) (map) nil (map) nil
+                                           (map) (put (map) 0 t) 0 (map)))
+                      (st1 (ipm-scan-stmts (ir/girkernel-body k) cx st0)))
+                 (and (not (ipmultist-unsafe st1))
+                      (fx= (len (ipmultist-written-outs st1)) nw)
+                      (fx= (len (ipmultist-any-reads st1)) nr)))))))))))
