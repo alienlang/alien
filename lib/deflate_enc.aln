@@ -593,17 +593,21 @@
   (def deflate-compress-framed-into! ((data str) (level i64) (prefix str) (suffix str) (dst !u8-vec)) -> !u8-vec
     (encode-raw-into! data (norm-level level) 0 0 t prefix suffix dst))
 
+  ;; Emits a level-0 uncompressed stored DEFLATE stream wrapped with prefix and suffix.
+  (def- emit-stored-framed ((data str) (prefix str) (suffix str)) -> str
+    (let* ((n (len data)) (pl (len prefix)) (sl (len suffix))
+           (exact-s (fx+ pl (fx+ (h/stored-cap n) sl)))
+           ((sb0 !strbuf) (strbuf-new exact-s))
+           ((sb1 !strbuf) (if (fx= pl 0) sb0 (strbuf-push-str! sb0 prefix)))
+           ((sb2 !strbuf) (h/emit-stored! data 0 n sb1 0 0 t))
+           ((sb3 !strbuf) (if (fx= sl 0) sb2 (strbuf-push-str! sb2 suffix))))
+      (strbuf-to-str sb3)))
+
   ;; Compresses data at level wrapped with prefix and suffix into a string (level 0 via strbuf; levels 1..9 via <= 256 KiB chunks).
   (def deflate-compress-framed ((data str) (level i64) (prefix str) (suffix str)) -> str
-    (let* ((lv (norm-level level)) (n (len data)) (pl (len prefix)) (sl (len suffix))
-           (exact-s (fx+ pl (fx+ (h/stored-cap n) sl))))
+    (let* ((lv (norm-level level)) (n (len data)) (pl (len prefix)) (sl (len suffix)))
       (cond
-        ((fx= lv 0)
-         (let* (((sb0 !strbuf) (strbuf-new exact-s))
-                ((sb1 !strbuf) (if (fx= pl 0) sb0 (strbuf-push-str! sb0 prefix)))
-                ((sb2 !strbuf) (h/emit-stored! data 0 n sb1 0 0 t))
-                ((sb3 !strbuf) (if (fx= sl 0) sb2 (strbuf-push-str! sb2 suffix))))
-           (strbuf-to-str sb3)))
+        ((fx= lv 0) (emit-stored-framed data prefix suffix))
         ((fx= n 0) (cat prefix (cat (bytes-byte 3) (cat (bytes-byte 0) suffix))))
         ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)) (l1/enc-l1-run-str data prefix suffix))
         (t
@@ -634,7 +638,7 @@
   ;; Compresses filtered residual data (Z_FILTERED, 6-byte hash) wrapped with framing prefix and suffix.
   (def deflate-compress-filtered-framed ((data str) (level i64) (prefix str) (suffix str)) -> str
     (let ((lv (norm-level level)))
-      (if (fx= lv 0) (deflate-compress-framed data 0 prefix suffix) (ext/enc-filt-run data lv (head-mask (len data)) prefix suffix))))
+      (if (fx= lv 0) (emit-stored-framed data prefix suffix) (ext/enc-filt-run data lv (head-mask (len data)) prefix suffix))))
 
   ;; Compresses filtered residual data (Z_FILTERED, 6-byte hash) to a raw DEFLATE stream.
   (def deflate-compress-filtered-raw ((data str) (level i64)) -> str (deflate-compress-filtered-framed data level "" ""))
