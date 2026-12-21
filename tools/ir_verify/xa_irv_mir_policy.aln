@@ -1039,6 +1039,11 @@
 
 ;; (`xav-amir-rt-arity-acr` and `xav-amir-rt-arity-otel` live in `xa_irv_encoder.aln`.)
 
+;; Exact closed allowlist of genuine `rt_fbip_*` aliases that share fixed GPR arity with their `rt_b_*` / `rt_ffi_*`
+;; counterparts (unknown/forged `rt_fbip_*` names such as `rt_fbip_make_map` fail closed at 8 GPRs).
+(def- xav-rt-fbip-known-p ((tgt str)) -> bool
+  (xav-rt-in-set-p " rt_fbip_bytes_from_tvec rt_fbip_ext_bytes_f32_beam_search rt_fbip_ext_bytes_f32_dot_batch rt_fbip_f32_beam_search rt_fbip_f32_beam_step rt_fbip_f32_vec_dot_batch rt_fbip_f32_vec_dot_rows rt_fbip_f32_vec_rng_select rt_fbip_f32_vec_set rt_fbip_f64_beam_merge rt_fbip_f64_beam_pop rt_fbip_f64_beam_reset rt_fbip_f64_beam_sort rt_fbip_f64_vec_axpy rt_fbip_f64_vec_axpy_u rt_fbip_f64_vec_set rt_fbip_ffi_read_bytes_into rt_fbip_ffi_read_f64_vec_into rt_fbip_ffi_read_i32_vec_into rt_fbip_i32_vec_argon2_fill_block rt_fbip_i32_vec_cms3_add rt_fbip_i32_vec_jpeg_idct8x8 rt_fbip_i32_vec_set rt_fbip_i32_vec_simd_batch rt_fbip_i32_vec_vp8l_xform rt_fbip_i64_vec_ecc rt_fbip_i64_vec_jpeg_fdct8x8 rt_fbip_i64_vec_ntt rt_fbip_i64_vec_pqmul rt_fbip_i64_vec_set rt_fbip_map_put rt_fbip_r4_nv12_row rt_fbip_reverse rt_fbip_secret_slot_aead_open_into rt_fbip_secret_slot_aead_seal_into rt_fbip_secret_slot_aes128_ecb_into rt_fbip_secret_slot_aes256_ecb_into rt_fbip_secret_slot_quic_1rtt_open_into rt_fbip_secret_slot_quic_1rtt_seal_into rt_fbip_strbuf_clear rt_fbip_strbuf_push_backref rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_f32 rt_fbip_strbuf_push_f64 rt_fbip_strbuf_push_i64 rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_str rt_fbip_strbuf_push_u16 rt_fbip_strbuf_push_u32 rt_fbip_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_fbip_strbuf_to_str rt_fbip_u8_vec_adc_rows rt_fbip_u8_vec_blit_2d rt_fbip_u8_vec_byte_op rt_fbip_u8_vec_copy rt_fbip_u8_vec_copy_str rt_fbip_u8_vec_copy_str_2d rt_fbip_u8_vec_deinterleave rt_fbip_u8_vec_fill rt_fbip_u8_vec_hamming_rows rt_fbip_u8_vec_interleave rt_fbip_u8_vec_lut256 rt_fbip_u8_vec_macc_u8 rt_fbip_u8_vec_png_unfilter_row rt_fbip_u8_vec_resample_h rt_fbip_u8_vec_resample_v16 rt_fbip_u8_vec_set rt_fbip_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_fbip_u8_vec_set_u64 rt_fbip_u8_vec_swizzle16 rt_fbip_u8_vec_swizzle4 rt_fbip_u8_vec_vp8_lpf rt_fbip_vec_set " tgt))
+
 ;; Return the fixed GPR argument count (`0..8`, capped at 8 AAPCS64 GPRs; x86-64 SysV clamps `>= 6` to 6)
 ;; for an `rt_*` target (exact arity tables avoid false positives on dead scratch registers while remaining
 ;; fail-closed at `8` for unknown `rt_*` targets across both x86-64 SysV and AArch64 AAPCS64).
@@ -1065,13 +1070,16 @@
      (let ((ar (xav-amir-rt-arity-mut-bytes tgt)))
        (if (fx>= ar 0) ar 8)))
     ((and (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_fbip_"))
-     (if (and (fx>= (len tgt) 13) (string-eq-at tgt 8 "ffi_"))
-       (let ((ar (xav-amir-rt-arity-ffi (cat "rt_" (sub tgt 8 (len tgt))))))
-         (if (fx>= ar 0) ar 8))
-       (let* ((bn (cat "rt_b_" (sub tgt 8 (len tgt))))
-              (c5 (at bn 5))
-              (ar (if (fx< c5 108) (xav-amir-rt-arity-b-lo bn c5) (xav-amir-rt-arity-b-hi bn c5))))
-         (if (fx>= ar 0) ar 8))))
+     (cond
+       ((not (xav-rt-fbip-known-p tgt)) 8)
+       ((and (fx>= (len tgt) 13) (string-eq-at tgt 8 "ffi_"))
+        (let ((ar (xav-amir-rt-arity-ffi (cat "rt_" (sub tgt 8 (len tgt))))))
+          (if (fx>= ar 0) ar 8)))
+       (t
+        (let* ((bn (cat "rt_b_" (sub tgt 8 (len tgt))))
+               (c5 (at bn 5))
+               (ar (if (fx< c5 108) (xav-amir-rt-arity-b-lo bn c5) (xav-amir-rt-arity-b-hi bn c5))))
+          (if (fx>= ar 0) ar 8)))))
     ((xav-rt-in-set-p " rt_arena_enter rt_arena_exit_mv rt_f64_box rt_f64_box_slow rt_f64_to_str_raw rt_sandbox_tick rt_freeze_const_globals rt_gc_entry rt_x64_wr_slow rt_x64_sys_time_ns rt_x64_detect_avx2_fma rt_x64_detect_bmi2 rt_x64_detect_avx512vl_dq rt_x64_detect_sse41 rt_x64_detect_sse42 rt_x64_detect_sha_ni rt_prim_oob rt_prim_oob_val rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_f32_to_f16 " tgt) 0)
     ((xav-rt-in-set-p " rt_alloc rt_alloc_slow rt_arena_exit rt_unwind_return rt_bad_ret rt_fatal_str rt_w1d_in_nursery rt_w1d_vec_writable rt_w1d_strbuf_writable rt_w1d_hash_seed rt_w1d_u64_to_val rt_w1d_i64_to_val rt_w1d_val_to_low_u64 rt_w1d_u8_vec_make_uninit rt_f64_unbox rt_f64_from_i64_u rt_i64_to_val rt_u64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_neg rt_f16_to_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_narrow_v rt_fbip_reverse rt_sb_longjmp rt_aead_hw_probe rt_aead_aes128_ecb_hw rt_aead_aes256_ecb_hw rt_aead_aes_ecb_hw rt_aead_aes128_cbcmac_hw rt_aead_aes128_ctr_hw rt_aead_aes256_cbc_hw rt_aead_chacha20_block_hw rt_aead_chacha20_xor_hw rt_aead_aes128_gcm_hw rt_aead_aes256_gcm_hw rt_aead_aes128_gcm_fast_hw rt_aead_aes256_gcm_fast_hw rt_aead_aes256_gcm_siv_hw rt_aead_chacha20_avx2 rt_aead_chacha20_avx512 rt_sha512_hw_probe rt_pqc_hw_probe rt_media_hw_probe rt_ecc_hw_probe rt_modexp_hw_probe " tgt) 1)
     ((xav-rt-in-set-p " rt_add2 rt_add2_fold rt_sub2 rt_sub2_fold rt_mul2 rt_mul2_fold rt_div2 rt_mod2 rt_cmp rt_cmp_i rt_equal_bool rt_str_append2 rt_rem_slot rt_f64_both rt_arena_unwind_to_depth rt_f16_widen_v rt_cstr_to_num rt_vref_f64s rt_vref_i64s rt_fbip_f64_beam_pop rt_keccak1x_hw rt_keccak1x_avx512 rt_keccak4x_hw rt_p256_dbl_hw " tgt) 2)
