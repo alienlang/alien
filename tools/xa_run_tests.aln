@@ -2079,6 +2079,10 @@
       (vec repo need-cd "jitxsl" (xrt-aln-script repo "tests/compiler/jit_export_a64_storex_lean_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "par-fused-qs-gc64k" ""
       (vec repo need-cd "pfqsgc" (xrt-aln-script repo "tests/compiler/par_fused_qs_gc64k_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "adler32-vnni-u8-set-u64" ""
+      (vec repo need-cd "adlu64" (xrt-aln-script repo "tests/compiler/adler32_vnni_u8_set_u64_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "uiv2-lut-bce-i32-rng" ""
+      (vec repo need-cd "uiv2lut" (xrt-aln-script repo "tests/compiler/uiv2_lut_bce_i32_rng_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "opt-notes" ""
       (vec repo need-cd "optnotes" (xrt-aln-script repo "tests/opt_notes_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "opt-notes-hot-kernels" ""

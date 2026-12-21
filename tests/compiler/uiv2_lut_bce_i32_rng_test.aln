@@ -1,0 +1,211 @@
+#!/usr/bin/env alien-run
+;;; Regression tests for general-purpose AIR-L optimizations:
+;;;   1. uiv2 + ipa-ub unboxing of multi-latch loop-carried fixnums (including negative end8/ocap guards).
+;;;   2. Mode 3C bounded-index LUT preheader BCE (K + (x >>> 49) and K + (x & M) with K + M > 65536),
+;;;      plus exact off-by-one OOB trap preservation on undersized vectors.
+;;;   3. Signed i32-vec-set boundary traps (2147483647/-2147483648 pass; 2147483648/-2147483649 trap).
+;;;   4. x > 0 => x - 1 >= 0 fit61 subtraction + 61-bit wraparound parity and (!i32-vec 7168) parity.
+;;;   5. -O1 == -O2 == -O2 --verify-ir == -Os == GC64K + AArch64 (qemu-aarch64) + Wasm32 (node) parity.
+(import sh :as sh)
+(import str :as s)
+
+;; Prints a failure message to stderr and returns exit code 1.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] uiv2_lut_bce_i32_rng_test: " msg)) 1))
+
+;; Runs command `argv` returning `(cons ok-bool trimmed-stdout-or-err)`.
+(def- run-out ((argv (list str)) (tag str)) -> (pair bool str) !exec
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (s/trim (at r 1))))
+    (if (fx= rc 0)
+      (cons t out)
+      (cons nil (cat tag " failed (rc=" (str rc) "): " (s/trim (cat (at r 2) " " (at r 1))))))))
+
+;; Runs command `argv` expecting a non-zero trap exit, returning 0 on trap or 1 on unexpected success.
+(def- expect-trap ((argv (list str)) (tag str)) -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (not (fx= (at r 0) 0))
+      0
+      (fail (cat tag " unexpectedly succeeded with output: " (s/trim (at r 1)))))))
+
+;; Builds the pure guest module exercising uiv2+ipa-ub, Mode 3C >65536 LUT BCE, i32 bounds, wraparound, and (!i32-vec 7168).
+(def- guest-src () -> str
+  (cat
+    "(module c2_opt_reg\n"
+    "  (export main run-inf trap-lut-oob trap-i32-hi trap-i32-lo trap-i32-add-ovf trap-i32-sub-ovf)\n"
+    "  (defmacro u64-fx-m (x m) `(let ((__v (u64-and ,x ,m))) (if (fixnump __v) __v 0)))\n"
+    "  ;; 1. Multi-latch loop with ipa-ub (end8 <= len(src)-8, ocap <= len(out)-328) unboxing bp & olen.\n"
+    "  (def- inf-like! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ocap i64) (tab &i32-vec)) -> !u8-vec\n"
+    "    (if (or (fx< (i32-vec-len tab) 16) (fx< bp 0) (fx> (fxshr bp 3) end8) (fx< olen 0) (fx> olen ocap))\n"
+    "      out\n"
+    "      (let* ((w (u64-shr (bytes-u64-at src (fxshr bp 3)) (u64 (fxand bp 7))))\n"
+    "             (e (i32-vec-ref tab (u64-fx-m w 15))))\n"
+    "        (if (fx< e 0)\n"
+    "          (let (((o1 !u8-vec) (u8-vec-set out olen (fxand (fxshr e 4) 255))))\n"
+    "            (inf-like! src (fx+ bp (fxand e 15)) end8 o1 (fx+ olen 1) ocap tab))\n"
+    "          (let* ((ln (fx+ 1 (fxand (fxshr e 4) 7))) (dist (fx+ 1 (fxand (fxshr e 8) 7))) (so (fx- olen dist)))\n"
+    "            (if (or (fx< so 0) (fx> so ocap))\n"
+    "              out\n"
+    "              (let* ((b (u8-vec-ref out so))\n"
+    "                     ((o1 !u8-vec) (u8-vec-set out olen b)))\n"
+    "                (inf-like! src (fx+ bp (fxand e 15)) end8 o1 (fx+ olen ln) ocap tab))))))))\n"
+    "  (def run-inf ((src str) (cap i64)) -> i64\n"
+    "    (let* (((tab !i32-vec) (i32-vec-make 16 -159))\n"
+    "           ((t1 !i32-vec) (i32-vec-set (i32-vec-set tab 3 275) 7 -47))\n"
+    "           ((out !u8-vec) (u8-vec-make cap 0))\n"
+    "           (ocap (fx- (u8-vec-len out) 328))\n"
+    "           ((o1 !u8-vec) (inf-like! src 0 (fx- (len src) 8) out 0 ocap t1)))\n"
+    "      (fx+ (u8-vec-ref o1 0) (fx+ (u8-vec-ref o1 1) (u8-vec-ref o1 2)))))\n"
+    "  ;; 2. Mode 3C >65536 LUT BCE: w[38148 + (hash >>> 49)] (umax=70915) and w[103684 + (x & 8191)] (umax=111875).\n"
+    "  (def- lut-scan! ((s str) (w !i32-vec) (i i64) (lim i64)) -> !i32-vec\n"
+    "    (if (or (fx< i 0) (fx>= i lim))\n"
+    "      w\n"
+    "      (let* ((w64 (bytes-u64-at s i))\n"
+    "             (h5 (fx+ 38148 (u64-fx-m (u64-shr (u64* (u64-and w64 1099511627775) (u64 704602925438635313)) 49) 32767)))\n"
+    "             (h3 (fx+ 103684 (fxand (fx* (fxand (u64-fx-m w64 16777215) 16777215) 2654435761) 8191)))\n"
+    "             (c5 (i32-vec-ref w h5))\n"
+    "             ((w1 !i32-vec) (i32-vec-set w h5 (fxand (fx+ i 1) 134217727)))\n"
+    "             ((w2 !i32-vec) (i32-vec-set w1 h3 (fxand (fx+ i 2) 134217727)))\n"
+    "             (p (fx- c5 1))\n"
+    "             (d (fx- i p)))\n"
+    "        (if (and (fx> c5 0) (u64< (u64- (u64 d) 1) 32768))\n"
+    "          (lut-scan! s (i32-vec-set w2 (fxand i 255) (fxand d 65535)) (fx+ i 1) lim)\n"
+    "          (lut-scan! s (i32-vec-set w2 (fxand i 255) (fxand (u64-fx-m w64 255) 255)) (fx+ i 1) lim)))))\n"
+    "  ;; 3. Length-refined (!i32-vec 7168) update loop.\n"
+    "  (def- fill-7168 ((w (!i32-vec 7168)) (i i64) (n i64)) -> (!i32-vec 7168)\n"
+    "    (if (fx>= i n) w (fill-7168 (i32-vec-set w i (fxor (fxshl (fxand i 255) 16) i)) (fx+ i 1) n)))\n"
+    "  ;; 4. 61-bit signed fixnum wraparound preservation on unguarded sub.\n"
+    "  (def- wrap61-sub ((a i64) (b i64)) -> i64 (fx- a b))\n"
+    "  ;; 5. Signed i32 boundary store helper.\n"
+    "  (def- store-i32 ((v i64)) -> i64\n"
+    "    (let (((w !i32-vec) (i32-vec-set (i32-vec-make 4 0) 0 v)))\n"
+    "      (i32-vec-ref w 0)))\n"
+    "  (def trap-lut-oob () -> i64\n"
+    "    (let* ((s \"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789\")\n"
+    "           ((w !i32-vec) (lut-scan! s (i32-vec-make 70915 0) 0 16)))\n"
+    "      (i32-vec-ref w 0)))\n"
+    "  (def trap-i32-hi () -> i64 (store-i32 2147483648))\n"
+    "  (def trap-i32-lo () -> i64 (store-i32 -2147483649))\n"
+    "  (def trap-i32-add-ovf () -> i64\n"
+    "    (let* (((w !i32-vec) (i32-vec-set (i32-vec-make 4 0) 0 2147483647))\n"
+    "           ((w1 !i32-vec) (i32-vec-set w 1 (fx+ (i32-vec-ref w 0) 1))))\n"
+    "      (i32-vec-ref w1 1)))\n"
+    "  (def trap-i32-sub-ovf () -> i64\n"
+    "    (let* (((w !i32-vec) (i32-vec-set (i32-vec-make 4 0) 0 -2147483648))\n"
+    "           ((w1 !i32-vec) (i32-vec-set w 1 (fx- (i32-vec-ref w 0) 1))))\n"
+    "      (i32-vec-ref w1 1)))\n"
+    "  (def main () -> i64\n"
+    "    (let* ((s \"the quick brown fox jumps over the lazy dog 0123456789 the quick brown fox!\")\n"
+    "           (r1 (run-inf s 512))\n"
+    "           (r2 (run-inf \"short\" 512))\n"
+    "           (r3 (run-inf s 64))\n"
+    "           ((w !i32-vec) (lut-scan! s (i32-vec-make 111876 0) 0 (fx- (len s) 16)))\n"
+    "           (r4 (fx+ (i32-vec-ref w 0) (fx+ (i32-vec-ref w 10) (i32-vec-ref w 40))))\n"
+    "           ((w7 (!i32-vec 7168)) (fill-7168 (i32-vec-make 7168 0) 0 7168))\n"
+    "           (r5 (fx+ (i32-vec-ref w7 0) (fx+ (i32-vec-ref w7 1234) (i32-vec-ref w7 7167))))\n"
+    "           (r6 (fx+ (store-i32 2147483647) (store-i32 -2147483648)))\n"
+    "           (r7 (wrap61-sub -1152921504606846976 1)))\n"
+    "      (fxxor r1 (fxxor r2 (fxxor r3 (fxxor r4 (fxxor r5 (fxxor r6 (fxand r7 65535))))))))))\n"))
+
+;; Checks AIR-L emission proves Mode 3C LUT BCE hoisted 111875 < len(w), uiv2 unboxed lut-scan!/fill-7168, and PWF specialized (!i32-vec 7168).
+(def- check-airl ((alien str) (src-path str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((airl (cat dir "/c2_opt_reg.airl"))
+         (r (run-out (list alien "-O2" "--emit-air-l" "--file" src-path "--out" airl) "emit-air-l")))
+    (if (not (car r))
+      (fail (cdr r))
+      (let ((txt (read-file airl)))
+        (cond
+          ((fx< (string-find txt "uiv2_i_lh0_r3l0_" 0) 0) (fail "AIR-L missing uiv2_i_lh0_r3l0_ in lut-scan!"))
+          ((fx< (string-find txt "(l.ult (i 111875) " 0) 0) (fail "AIR-L missing Mode 3C LUT preheader guard 111875"))
+          ((fx< (string-find txt "c2_opt_reg/fill-7168__pwf" 0) 0) (fail "AIR-L missing fill-7168__pwf for (!i32-vec 7168)"))
+          (t 0))))))
+
+;; Verifies all 5 OOB/i32-overflow traps fire on both -O1 and -O2 binaries.
+(def- check-traps ((b-o1 str) (b-o2 str)) -> i64 (!exec !io)
+  (cond
+    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-lut-oob") "O1 trap-lut-oob") 0)) 1)
+    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-lut-oob") "O2 trap-lut-oob") 0)) 1)
+    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-hi") "O1 trap-i32-hi") 0)) 1)
+    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-hi") "O2 trap-i32-hi") 0)) 1)
+    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-lo") "O1 trap-i32-lo") 0)) 1)
+    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-lo") "O2 trap-i32-lo") 0)) 1)
+    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-add-ovf") "O1 trap-i32-add-ovf") 0)) 1)
+    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-add-ovf") "O2 trap-i32-add-ovf") 0)) 1)
+    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-sub-ovf") "O1 trap-i32-sub-ovf") 0)) 1)
+    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-sub-ovf") "O2 trap-i32-sub-ovf") 0)) 1)
+    (t 0)))
+
+;; Verifies AArch64 -O2 execution parity under qemu-aarch64 (or prints [SKIP] if absent).
+(def- check-aarch64 ((alien str) (src-path str) (dir str) (want str)) -> i64 (!fs !exec !io)
+  (let ((qemu (sh/which "qemu-aarch64")))
+    (if (null qemu)
+      (progn (print "[SKIP] uiv2_lut_bce_i32_rng_test: qemu-aarch64 not found (AArch64 parity skipped)") 0)
+      (let* ((b-a64 (cat dir "/g_a64"))
+             (c (run-out (list alien "--target" "aarch64-linux" "-O2" "--file" src-path "--bin" b-a64) "compile aarch64 -O2"))
+             (r (if (car c) (run-out (list qemu b-a64 "--call" "c2_opt_reg/main") "run aarch64 -O2") c)))
+        (cond
+          ((not (car r)) (fail (cdr r)))
+          ((not (equal (cdr r) want)) (fail (cat "AArch64 parity mismatch: got=" (cdr r) " want=" want)))
+          ((not (fx= (expect-trap (list qemu b-a64 "--call" "c2_opt_reg/trap-lut-oob") "AArch64 trap-lut-oob") 0)) 1)
+          ((not (fx= (expect-trap (list qemu b-a64 "--call" "c2_opt_reg/trap-i32-hi") "AArch64 trap-i32-hi") 0)) 1)
+          (t 0))))))
+
+;; Verifies Wasm32-WASI -O1/-O2 execution parity under node (or prints [SKIP] if absent).
+(def- check-wasm32 ((alien str) (dir str) (want str)) -> i64 (!fs !exec !io)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] uiv2_lut_bce_i32_rng_test: node not found (Wasm32 parity skipped)") 0)
+      (let* ((wsrc (cat dir "/c2_w.aln"))
+             (w1 (cat dir "/c2_w1.wasm"))
+             (w2 (cat dir "/c2_w2.wasm"))
+             (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                      "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
+                      "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                      "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
+                      "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+             (_ (write-file wsrc (cat (guest-src) "(import c2_opt_reg)\n(print (c2_opt_reg/main))\n")))
+             (c1 (run-out (list alien "--target" "wasm32-wasi" "-O1" "--file" wsrc "--out-obj" w1) "compile wasm32 -O1"))
+             (c2 (if (car c1) (run-out (list alien "--target" "wasm32-wasi" "-O2" "--file" wsrc "--out-obj" w2) "compile wasm32 -O2") c1))
+             (r1 (if (car c2) (run-out (list node "-e" js w1) "run wasm32 -O1") c2))
+             (r2 (if (car r1) (run-out (list node "-e" js w2) "run wasm32 -O2") r1)))
+        (cond
+          ((not (car r2)) (fail (cdr r2)))
+          ((not (and (equal (cdr r1) want) (equal (cdr r2) want)))
+           (fail (cat "Wasm32 parity mismatch: O1=" (cdr r1) " O2=" (cdr r2) " want=" want)))
+          (t 0))))))
+
+;; Runs all x86-64, AIR-L, trap, AArch64, and Wasm32 checks inside isolated temp directory `dir`.
+(def- run-in-dir ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (src-path (cat dir "/c2_opt_reg.aln"))
+         (b-o1 (cat dir "/g_o1"))
+         (b-o2 (cat dir "/g_o2"))
+         (b-o2v (cat dir "/g_o2v"))
+         (b-os (cat dir "/g_os"))
+         (_ (write-file src-path (guest-src)))
+         (c1 (run-out (list alien "-O1" "--file" src-path "--bin" b-o1) "compile -O1"))
+         (c2 (if (car c1) (run-out (list alien "-O2" "--file" src-path "--bin" b-o2) "compile -O2") c1))
+         (c2v (if (car c2) (run-out (list alien "-O2" "--verify-ir" "--file" src-path "--bin" b-o2v) "compile -O2 --verify-ir") c2))
+         (cs (if (car c2v) (run-out (list alien "-Os" "--file" src-path "--bin" b-os) "compile -Os") c2v)))
+    (if (not (car cs))
+      (fail (cdr cs))
+      (let* ((r-o1 (run-out (list b-o1 "--call" "c2_opt_reg/main") "run -O1"))
+             (r-o2 (if (car r-o1) (run-out (list b-o2 "--call" "c2_opt_reg/main") "run -O2") r-o1))
+             (r-o2v (if (car r-o2) (run-out (list b-o2v "--call" "c2_opt_reg/main") "run -O2 --verify-ir") r-o2))
+             (r-os (if (car r-o2v) (run-out (list b-os "--call" "c2_opt_reg/main") "run -Os") r-o2v))
+             (r-gc (if (car r-os) (run-out (list b-o2 "--gc-size" "65536" "--call" "c2_opt_reg/main") "run GC64K") r-os)))
+        (cond
+          ((not (car r-gc)) (fail (cdr r-gc)))
+          ((not (and (equal (cdr r-o1) (cdr r-o2)) (equal (cdr r-o1) (cdr r-o2v))
+                     (equal (cdr r-o1) (cdr r-os)) (equal (cdr r-o1) (cdr r-gc))))
+           (fail (cat "x86-64 parity mismatch: O1=" (cdr r-o1) " O2=" (cdr r-o2) " O2v=" (cdr r-o2v) " Os=" (cdr r-os) " GC64K=" (cdr r-gc))))
+          ((not (fx= (check-airl alien src-path dir) 0)) 1)
+          ((not (fx= (check-traps b-o1 b-o2) 0)) 1)
+          ((not (fx= (check-aarch64 alien src-path dir (cdr r-o1)) 0)) 1)
+          ((not (fx= (check-wasm32 alien dir (cdr r-o1)) 0)) 1)
+          (t (progn (print (cat "[PASS] uiv2_lut_bce_i32_rng_test (result=" (cdr r-o1) ")")) 0)))))))
+
+;; CLI entrypoint executing the regression suite inside an automatically cleaned temp directory.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (sh/with-temp-dir "alien-uiv2-lut-bce-" run-in-dir))

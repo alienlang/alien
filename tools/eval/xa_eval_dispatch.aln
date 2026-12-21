@@ -418,7 +418,7 @@
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make f64->bits bits->f64 f64->f32-bits f32-bits->f64
       i64-popcnt i64-ctz i64-clz
       crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
-      u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-msb16-mask u8-vec-eq16-mask u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
+      u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-msb16-mask u8-vec-eq16-mask u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-set-u64
       u8-vec-copy u8-vec-fill u8-vec-eq-range
       u64 u64->i64 u64-not u64-bswap u64+ u64- u64* u64-mulhi u64-div u64-rem u64-add-carry u64-sub-borrow
       u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=
