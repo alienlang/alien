@@ -1,74 +1,74 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 2.404,
-      "suite_median": 2.272,
+      "suite_geomean": 2.416,
+      "suite_median": 2.278,
       "suites": 143,
       "suites_faster": 141,
-      "workload_geomean": 2.319,
-      "workload_median": 1.953,
-      "workload_p25": 1.33,
-      "workload_p75": 3.538,
+      "workload_geomean": 2.329,
+      "workload_median": 1.978,
+      "workload_p25": 1.332,
+      "workload_p75": 3.542,
       "workloads": 498,
       "workloads_faster": 473
     },
     "c": {
-      "suite_geomean": 2.554,
-      "suite_median": 2.349,
+      "suite_geomean": 2.566,
+      "suite_median": 2.373,
       "suites": 143,
       "suites_faster": 141,
-      "workload_geomean": 2.47,
-      "workload_median": 2.102,
-      "workload_p25": 1.423,
-      "workload_p75": 3.707,
+      "workload_geomean": 2.48,
+      "workload_median": 2.15,
+      "workload_p25": 1.426,
+      "workload_p75": 3.717,
       "workloads": 485,
       "workloads_faster": 463
     },
     "go": {
-      "suite_geomean": 4.23,
+      "suite_geomean": 4.251,
       "suite_median": 4.231,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 4.171,
-      "workload_median": 3.813,
-      "workload_p25": 2.352,
-      "workload_p75": 6.615,
+      "workload_geomean": 4.19,
+      "workload_median": 3.868,
+      "workload_p25": 2.353,
+      "workload_p75": 6.643,
       "workloads": 477,
       "workloads_faster": 477
     },
     "node": {
-      "suite_geomean": 8.896,
+      "suite_geomean": 8.937,
       "suite_median": 9.207,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 9.059,
-      "workload_median": 8.762,
-      "workload_p25": 4.602,
-      "workload_p75": 16.828,
+      "workload_geomean": 9.098,
+      "workload_median": 8.773,
+      "workload_p25": 4.628,
+      "workload_p75": 17.101,
       "workloads": 460,
       "workloads_faster": 460
     },
     "python": {
-      "suite_geomean": 39.195,
+      "suite_geomean": 39.338,
       "suite_median": 36.392,
       "suites": 144,
       "suites_faster": 143,
-      "workload_geomean": 33.181,
+      "workload_geomean": 33.29,
       "workload_median": 40.267,
       "workload_p25": 8.849,
-      "workload_p75": 111.806,
+      "workload_p75": 112.232,
       "workloads": 494,
       "workloads_faster": 486
     },
     "rust": {
-      "suite_geomean": 2.709,
-      "suite_median": 2.64,
+      "suite_geomean": 2.725,
+      "suite_median": 2.659,
       "suites": 125,
       "suites_faster": 124,
-      "workload_geomean": 2.651,
-      "workload_median": 2.278,
-      "workload_p25": 1.466,
-      "workload_p75": 3.949,
+      "workload_geomean": 2.666,
+      "workload_median": 2.287,
+      "workload_p25": 1.471,
+      "workload_p75": 4.016,
       "workloads": 411,
       "workloads_faster": 402
     }
@@ -744,12 +744,12 @@
       "workloads": 3
     },
     "ntheory": {
-      "best_native": 1.835,
-      "c": 1.848,
-      "go": 2.032,
-      "node": 5.606,
-      "python": 57.41,
-      "rust": 1.947,
+      "best_native": 2.903,
+      "c": 2.903,
+      "go": 3.3,
+      "node": 7.974,
+      "python": 76.319,
+      "rust": 3.148,
       "workloads": 3
     },
     "nurbs": {
@@ -780,12 +780,12 @@
       "workloads": 3
     },
     "orbital": {
-      "best_native": 2.077,
-      "c": 2.093,
-      "go": 3.163,
-      "node": 4.089,
-      "python": 73.722,
-      "rust": 2.354,
+      "best_native": 2.179,
+      "c": 2.194,
+      "go": 3.361,
+      "node": 4.353,
+      "python": 78.168,
+      "rust": 2.469,
       "workloads": 4
     },
     "ot": {
@@ -1066,12 +1066,12 @@
       "workloads": 3
     },
     "seis_ray": {
-      "best_native": 1.926,
-      "c": 2.001,
-      "go": 2.536,
-      "node": 4.156,
-      "python": 102.715,
-      "rust": 1.998,
+      "best_native": 2.14,
+      "c": 2.193,
+      "go": 2.805,
+      "node": 4.598,
+      "python": 113.696,
+      "rust": 2.272,
       "workloads": 3
     },
     "semi_tcad": {
@@ -1120,12 +1120,12 @@
       "workloads": 3
     },
     "sonar_ray": {
-      "best_native": 2.064,
-      "c": 2.104,
-      "go": 2.648,
-      "node": 3.719,
-      "python": 56.461,
-      "rust": 2.181,
+      "best_native": 2.229,
+      "c": 2.301,
+      "go": 2.802,
+      "node": 4.2,
+      "python": 60.958,
+      "rust": 2.32,
       "workloads": 3
     },
     "sparse_direct": {
