@@ -205,8 +205,8 @@
         (add-i 12 12 1) (cmp-i 12 4) (bcond "lo" ".Lr4rv_c") (add-i 11 11 4) (b ".Lr4rv_k") (lbl ".Lr4rv_ok")
         (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret))))))
 
-;; Dispatch R4 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R4 leaf).
-(def xa-a64-r4-media-leaf-ir (fname lbl)
+;; Dispatch R4 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R4 leaf; forwards `os-p`).
+(def xa-a64-r4-media-leaf-ir (fname lbl os-p)
   (cond
     ((equal fname "rt_r4_byte_op_hw") (xa-r4a-byte-op-ir lbl))
     ((equal fname "rt_r4_swizzle4_hw") (xa-r4a-swizzle4-ir lbl))
@@ -216,7 +216,7 @@
     ((equal fname "rt_r4_nv12_hw") (xa-r4a-nv12-ir lbl))
     ((equal fname "rt_r4_resample_h_hw") (xa-r4a-resample-h-ir lbl))
     ((equal fname "rt_r4_resample_v16_hw") (xa-r4a-resample-v16-ir lbl))
-    (t (xa-a64-r5-media-leaf-ir fname lbl))))
+    (t (xa-a64-r5-media-leaf-ir fname lbl os-p))))
 
 ;;; ============================================================================
 ;;; Swing 101 Wave-2 AArch64 Codegen Optimizations (Track B)
