@@ -22,7 +22,8 @@
           ad-jet4-with-slot ad-jet4-store5
           ad-jet4-add ad-jet4-mul ad-jet4-scale ad-jet4-sq ad-jet4-rsub-const ad-jet4-exp ad-exp-tab
           ad-jvp ad-fwd-eval ad-fwd-grad ad-fwd-jacobian ad-hessian ad-hvp
-          hu-pack-words hu-pack-u32s hu-trig-tab hu-twoopi-tab hu-add-err hu-pow2i hu-ph-reduce hu-reduce-cold)
+          hu-pack-words hu-pack-u32s hu-trig-tab hu-twoopi-tab hu-add-err hu-pow2i hu-ph-reduce hu-reduce-cold
+          hu-ef-of hu-ef-to-f64 hu-mixed-fin hu-mixed hu-exp-fast hu-ef-scale3)
   (import result :as res)
   (import autodiff_rules :as r)
   (import ml.math_pure :as math)
@@ -1245,6 +1246,54 @@
                (values qq# rh# (f64+ (f64- y1# rh#) lo#) 0))))
          (autodiff/hu-ph-reduce x#))))
 
+  ;; Call-free unboxed EFloat decomposition for nonzero finite f64 returning (values m e) with |m| in [1, 2).
+  (defmacro hu-ef-of (x)
+    `(let* ((x# ,x)
+            (sub# (f64< (if (f64< x# 0.0) (f64- 0.0 x#) x#) 2.2250738585072014e-308))
+            (z# (if sub# (f64* x# 18014398509481984.0) x#))
+            (b# (f64->bits z#))
+            (eb# (u64-and (u64-shr b# 52) 2047))
+            (efx# (if (fixnump eb#) eb# 0)))
+       (values (bits->f64 (u64+ (u64- b# (u64-shl eb# 52)) (u64-shl 1023 52)))
+         (fx- (fx- efx# 1023) (if sub# 54 0)))))
+
+  ;; Call-free unboxed normalized EFloat conversion to IEEE-754 f64 with single-rounding subnormal scaling.
+  (defmacro hu-ef-to-f64 (m e)
+    `(let ((m# ,m) (e# ,e))
+       (cond
+         ((fx> e# 1023) (if (f64< m# 0.0) (f64- 0.0 (bits->f64 9218868437227405312)) (bits->f64 9218868437227405312)))
+         ((fx< e# -1075) (if (f64< m# 0.0) -0.0 0.0))
+         ((fx>= e# -1022) (f64* m# (bits->f64 (u64-shl (fx+ e# 1023) 52))))
+         (t (f64* (f64* m# (bits->f64 (u64-shl (fx+ e# 1077) 52))) 5.551115123125783e-17)))))
+
+  ;; Call-free inline mixed second-order product for caller-verified finite operands (prefer hu-mixed at unchecked boundaries).
+  (defmacro hu-mixed-fin (p a b)
+    `(let ((mp# ,p) (ma# ,a) (mb# ,b))
+       (cond
+         ((or (f64= mp# 0.0) (f64= ma# 0.0) (f64= mb# 0.0)) 0.0)
+         ((and (u64< (u64- (u64-and (u64-shr (f64->bits mp#) 52) 2047) 873) 300)
+               (u64< (u64- (u64-and (u64-shr (f64->bits ma#) 52) 2047) 873) 300)
+               (u64< (u64- (u64-and (u64-shr (f64->bits mb#) 52) 2047) 873) 300))
+          (f64* (f64* mp# ma#) mb#))
+         (t (bind ((pm# f64) (pe# i64)) (autodiff/hu-ef-of mp#)
+              (bind ((am# f64) (ae# i64)) (autodiff/hu-ef-of ma#)
+                (bind ((bm# f64) (be# i64)) (autodiff/hu-ef-of mb#)
+                  (let* ((t2# (f64* (f64* pm# am#) bm#))
+                         (bt# (f64->bits t2#))
+                         (eb# (u64-and (u64-shr bt# 52) 2047))
+                         (efx# (if (fixnump eb#) eb# 0))
+                         (nm# (bits->f64 (u64+ (u64- bt# (u64-shl eb# 52)) (u64-shl 1023 52)))))
+                    (autodiff/hu-ef-to-f64 nm# (fx+ (fx+ (fx+ pe# ae#) be#) (fx- efx# 1023)))))))))))
+
+  ;; Call-free inline mixed second-order product matching mixed-f on all finite, zero, Inf, and NaN operands.
+  (defmacro hu-mixed (p a b)
+    `(let ((mp# ,p) (ma# ,a) (mb# ,b))
+       (cond
+         ((or (f64= mp# 0.0) (f64= ma# 0.0) (f64= mb# 0.0)) 0.0)
+         ((not (and (f64< (f64- mp# mp#) 1.0) (f64< (f64- ma# ma#) 1.0) (f64< (f64- mb# mb#) 1.0)))
+          (f64* (f64* mp# ma#) mb#))
+         (t (autodiff/hu-mixed-fin mp# ma# mb#)))))
+
   ;; Unboxed hyper-dual sine macro: 100% call-free <= 0.78 ULP Estrin fast path + zero-tangent short-circuit on both ranges.
   (defmacro hyper-u-sin (v a b ab)
     `(let* ((v# ,v) (a# ,a) (b# ,b) (ab# ,ab) (z# (f64* v# v#)))
@@ -1279,7 +1328,7 @@
                           (c# (f64+ (f64* sn# (bytes-f64-at tab# o1#)) (f64* cs# (bytes-f64-at tab# (fx+ o1# 8))))))
                      (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
                        (f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
-                         (if (or (f64= s# 0.0) (f64= a# 0.0) (f64= b# 0.0)) 0.0 (f64* (f64* (f64- 0.0 s#) a#) b#))))))))))
+                         (autodiff/hu-mixed-fin (f64- 0.0 s#) a# b#)))))))))
          (let* ((z2# (f64* z# z#))
                 (z4# (f64* z2# z2#))
                 (p0# (f64+ 0.008333333333333331 (f64* -0.00019841269841265063 z#)))
@@ -1300,7 +1349,7 @@
                       (c# (f64+ w# (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)))))
                  (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
                    (f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
-                     (if (or (f64= s# 0.0) (f64= a# 0.0) (f64= b# 0.0)) 0.0 (f64* (f64* (f64- 0.0 s#) a#) b#)))))))))))
+                     (autodiff/hu-mixed-fin (f64- 0.0 s#) a# b#))))))))))
 
   ;; Unboxed hyper-dual cosine with zero-tangent short-circuit and fused <= 1 ULP minimax sincos-u.
   (def hyper-u-cos ((v f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
@@ -1314,17 +1363,23 @@
       (t
        (bind ((s f64) (c f64)) (sincos-u v)
          (values c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
-           (f64+ (prod-i (f64- 0.0 s) ab) (if (or (f64= c 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* (f64- 0.0 c) a) b))))))))
+           (f64+ (prod-i (f64- 0.0 s) ab) (mixed-f (f64- 0.0 c) a b)))))))
 
-  ;; Unboxed hyper-dual exponential using ml.math_pure/exp with zero-tangent short-circuit.
+  ;; Unboxed hyper-dual exponential using ml.math_pure/exp with zero-tangent short-circuit and EFloat recovery.
   (def hyper-u-exp ((xv f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
-    (if (not (and (fin? xv) (fin? a) (fin? b) (fin? ab)))
-      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
-      (let ((v (math/exp xv)))
-        (if (and (f64= a 0.0) (f64= b 0.0) (f64= ab 0.0))
-          (values v 0.0 0.0 0.0)
-          (values v (prod-i v a) (prod-i v b)
-            (f64+ (prod-i v ab) (if (or (f64= v 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* v a) b))))))))
+    (cond
+      ((not (and (fin? xv) (fin? a) (fin? b) (fin? ab)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= a 0.0) (f64= b 0.0) (f64= ab 0.0))
+       (values (math/exp xv) 0.0 0.0 0.0))
+      (t
+       (let* ((v (math/exp xv)) (p (f64* a b))
+              (r1 (f64* v a)) (r2 (f64* v b)) (r12 (f64* v (f64+ ab p)))
+              (chk (f64+ (f64+ r1 r2) r12)))
+         (if (and (f64< (f64+ (f64* xv xv) (f64- chk chk)) 490000.0)
+                  (or (f64> (f64* p p) 0.0) (f64= a 0.0) (f64= b 0.0)))
+           (values v r1 r2 r12)
+           (hyper-exp-slow xv a b ab))))))
 
   ;; Fills upper triangle of the Hessian using an unboxed hyper-dual callback (zero struct/vec allocations).
   (def- hessian-u-loop ((f (fn (f64-vec i64 i64) (values f64 f64 f64 f64)))
@@ -1513,96 +1568,130 @@
   ;; 2^(j/128) for j in [0, 128) plus ln2/128 & e^r-1 constants (identical .rodata table to ml.math_pure/exp).
   (def ad-exp-tab () -> str (mt/exp-tab-unbiased))
 
+  ;; Call-free 128-entry table + degree-5 Estrin fast exp for |x| < 670 using caller-loaded tab and c5.
+  (defmacro hu-exp-fast (x tab c5)
+    `(let* ((x# ,x) (t# ,tab)
+            (ks# (f64+ (f64* x# 184.6649652337873) 6755399441055744.0))
+            (kd# (f64- ks# 6755399441055744.0))
+            (ki# (f64->bits ks#))
+            (r# (f64- (f64- x# (f64* (bytes-f64-at t# 2048) kd#)) (f64* (bytes-f64-at t# 2056) kd#)))
+            (j# (let ((u# (u64-and (u64-shl ki# 4) 2032))) (if (fixnump u#) u# 0)))
+            (s# (bits->f64 (u64+ (bytes-u64-at t# (fx+ j# 8)) (u64-shl (u64-shr ki# 7) 52))))
+            (r2# (f64* r# r#))
+            (tmp# (f64+ (f64+ (f64+ (bytes-f64-at t# j#) r#)
+                              (f64* (f64+ (bytes-f64-at t# 2064) (f64* (bytes-f64-at t# 2072) r#)) r2#))
+                        (f64* (f64* r2# r2#) (f64+ (bytes-f64-at t# 2080) (f64* ,c5 r#))))))
+       (f64+ s# (f64* tmp# s#))))
+
+  ;; Call-free 3-factor tangent scaling exp(x)*d = (((d*p1)*me)*p1)*p2 for non-normal finite primal.
+  (defmacro hu-ef-scale3 (me p1 p2 v d)
+    `(let ((d# ,d))
+       (if (f64= d# 0.0) 0.0
+         (if (f64< (f64- d# d#) 1.0)
+           (f64* (f64* (f64* (f64* d# ,p1) ,me) ,p1) ,p2)
+           (f64* d# ,v)))))
+
   ;; Unrolled 4-tangent exponential into slot dst using 100% call-free inline 128-entry table + degree-5 Estrin exp:
-  ;; dominating highest-offset read (2088) elides all 7 lower table bounds checks; u64< 0x4084f000 keeps fast path 100%
-  ;; fall-through (zero taken branch over 780B cold block!), computes v before loading tangents, and skips zero-tangent writes!
+  ;; fast path |x| < 670 loads tangents after v with zero extra branches; single dominating ad-jet4-store5 preserves
+  ;; store-to-load forwarding; cold path recovers exact 3-factor EFloat tangents on non-normal finite primals.
   (defmacro ad-jet4-exp (ws dst a)
     (let* ((same-da (and (fixnump dst) (fixnump a) (fx= dst a)))
-           (cold-exp
-            (lambda ()
-              `(cond
-                 ((f64> ex0# 709.782712893384) (f64/ 1.0 0.0))
-                 ((f64< ex0# -745.1332191019412) 0.0)
-                 ((f64= ex0# ex0#)
-                  (let* ((_ks (f64+ (f64* ex0# 184.6649652337873) 6755399441055744.0))
-                         (_kd (f64- _ks 6755399441055744.0))
-                         (_ki (f64->bits _ks))
-                         (_r (f64- (f64- ex0# (f64* (bytes-f64-at tab# 2048) _kd)) (f64* (bytes-f64-at tab# 2056) _kd)))
-                         (_j (let ((x# (u64-and (u64-shl _ki 4) 2032))) (if (fixnump x#) x# 0)))
-                         (_tu (u64-shr (u64-and _ki 4503599627370495) 7))
-                         (_top (fx- (if (fixnump _tu) _tu 0) 17592186044416))
-                         (_sc (bytes-f64-at tab# (fx+ _j 8)))
-                         (_r2 (f64* _r _r))
-                         (_tmp (f64+ (f64+ (f64+ (bytes-f64-at tab# _j) _r)
-                                           (f64* (f64+ (bytes-f64-at tab# 2064) (f64* (bytes-f64-at tab# 2072) _r)) _r2))
-                                     (f64* (f64* _r2 _r2) (f64+ (bytes-f64-at tab# 2080) (f64* c5# _r))))))
-                    (cond
-                      ((and (fx>= _top -968) (fx<= _top 1022))
-                       (let ((_s (f64* _sc (bits->f64 (u64-shl (u64+ _top 1023) 52))))) (f64+ _s (f64* _tmp _s))))
-                      ((and (fx>= _top -1021) (fx< _top -968))
-                       (f64* (f64+ _sc (f64* _tmp _sc)) (bits->f64 (u64-shl (u64+ _top 1023) 52))))
-                      ((fx> _top 0)
-                       (let ((_s (f64* _sc (bits->f64 (u64-shl (u64+ (fx- _top 1009) 1023) 52)))))
-                         (f64* (f64+ _s (f64* _tmp _s)) 5.486124068793689e+303)))
-                      (t
-                       (let* ((_e (fx+ _top 1022))
-                              (_p2 (if (fx>= _e -1022)
-                                     (bits->f64 (u64-shl (u64+ _e 1023) 52))
-                                     (f64* (bits->f64 (u64-shl (u64+ _e 1075) 52)) 2.220446049250313e-16)))
-                              (_s (f64* _sc _p2)) (_st (f64* _tmp _s)) (_y (f64+ _s _st)))
-                         (if (f64< _y 1.0)
-                           (let* ((_lo (f64+ (f64- _s _y) _st))
-                                  (_hi (f64+ 1.0 _y))
-                                  (_lo2 (f64+ (f64+ (f64- 1.0 _hi) _y) _lo)))
-                             (f64* (f64- (f64+ _hi _lo2) 1.0) 2.2250738585072014e-308))
-                           (f64* _y 2.2250738585072014e-308)))))))
-                 (t (f64+ ex0# ex0#)))))
-           (fast-exp-v
-            (lambda ()
-              `(let* ((_ks (f64+ (f64* ex0# 184.6649652337873) 6755399441055744.0))
-                      (_kd (f64- _ks 6755399441055744.0))
-                      (_ki (f64->bits _ks))
-                      (_r (f64- (f64- ex0# (f64* (bytes-f64-at tab# 2048) _kd))
-                                (f64* (bytes-f64-at tab# 2056) _kd)))
-                      (_j (let ((x# (u64-and (u64-shl _ki 4) 2032))) (if (fixnump x#) x# 0)))
-                      (_s (bits->f64 (u64+ (bytes-u64-at tab# (fx+ _j 8)) (u64-shl (u64-shr _ki 7) 52))))
-                      (_r2 (f64* _r _r))
-                      (_tmp (f64+ (f64+ (f64+ (bytes-f64-at tab# _j) _r)
-                                        (f64* (f64+ (bytes-f64-at tab# 2064)
-                                                    (f64* (bytes-f64-at tab# 2072) _r)) _r2))
-                                  (f64* (f64* _r2 _r2) (f64+ (bytes-f64-at tab# 2080) (f64* c5# _r))))))
-                 (f64+ _s (f64* _tmp _s)))))
+           (cold-vals
+            (lambda (load-tangs)
+              `(let* ,load-tangs
+                 (if (not (f64< (f64- ex0# ex0#) 1.0))
+                   (let ((v# (cond ((f64> ex0# 0.0) (f64/ 1.0 0.0)) ((f64< ex0# 0.0) 0.0) (t (f64+ ex0# ex0#)))))
+                     (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#)))
+                   (bind ((v# f64) (me# f64) (p1# f64) (p2# f64))
+                     (cond
+                       ((f64> ex0# 1460.0)
+                        (let ((p# (bits->f64 (u64-shl 1773 52)))) (values (f64/ 1.0 0.0) 1.0 p# p#)))
+                       ((f64< ex0# -1460.0)
+                        (let ((p# (bits->f64 (u64-shl 273 52)))) (values 0.0 1.0 p# p#)))
+                       (t
+                        (let* ((_ks (f64+ (f64* ex0# 184.6649652337873) 6755399441055744.0))
+                               (_kd (f64- _ks 6755399441055744.0))
+                               (_ki (f64->bits _ks))
+                               (_j (let ((x# (u64-and (u64-shl _ki 4) 2032))) (if (fixnump x#) x# 0)))
+                               (_tu (u64-shr (u64-and _ki 4503599627370495) 7))
+                               (_top (fx- (if (fixnump _tu) _tu 0) 17592186044416))
+                               (_kdh (f64 (fxshl _top 7))) (_kdl (f64- _kd _kdh))
+                               (_lh (bytes-f64-at tab# 2048))
+                               (_r (f64- (f64- (f64- ex0# (f64* _lh _kdh)) (f64* _lh _kdl))
+                                         (f64* (bytes-f64-at tab# 2056) _kd)))
+                               (_sc (bytes-f64-at tab# (fx+ _j 8)))
+                               (_r2 (f64* _r _r))
+                               (_tmp (f64+ (f64+ (f64+ (bytes-f64-at tab# _j) _r)
+                                                 (f64* (f64+ (bytes-f64-at tab# 2064) (f64* (bytes-f64-at tab# 2072) _r)) _r2))
+                                           (f64* (f64* _r2 _r2) (f64+ (bytes-f64-at tab# 2080) (f64* c5# _r)))))
+                               (v# (cond
+                                     ((f64> ex0# 709.782712893384) (f64/ 1.0 0.0))
+                                     ((f64< ex0# -745.1332191019412) 0.0)
+                                     ((and (fx>= _top -968) (fx<= _top 1022))
+                                      (let ((_s (f64* _sc (bits->f64 (u64-shl (u64+ _top 1023) 52))))) (f64+ _s (f64* _tmp _s))))
+                                     ((and (fx>= _top -1021) (fx< _top -968))
+                                      (f64* (f64+ _sc (f64* _tmp _sc)) (bits->f64 (u64-shl (u64+ _top 1023) 52))))
+                                     ((fx> _top 0)
+                                      (let ((_s (f64* _sc (bits->f64 (u64-shl (u64+ (fx- _top 1009) 1023) 52)))))
+                                        (f64* (f64+ _s (f64* _tmp _s)) 5.486124068793689e+303)))
+                                     (t
+                                      (let* ((_e (fx+ _top 1022))
+                                             (_p2 (if (fx>= _e -1022)
+                                                    (bits->f64 (u64-shl (u64+ _e 1023) 52))
+                                                    (f64* (bits->f64 (u64-shl (u64+ _e 1075) 52)) 2.220446049250313e-16)))
+                                             (_s (f64* _sc _p2)) (_st (f64* _tmp _s)) (_y (f64+ _s _st)))
+                                        (if (f64< _y 1.0)
+                                          (let* ((_lo (f64+ (f64- _s _y) _st))
+                                                 (_hi (f64+ 1.0 _y))
+                                                 (_lo2 (f64+ (f64+ (f64- 1.0 _hi) _y) _lo)))
+                                            (f64* (f64- (f64+ _hi _lo2) 1.0) 2.2250738585072014e-308))
+                                          (f64* _y 2.2250738585072014e-308))))))
+                               (q# (fx/ _top 3)) (r2# (fx- _top (fx+ q# q#))))
+                          (values v# (f64+ _sc (f64* _tmp _sc))
+                            (bits->f64 (u64-shl (fx+ q# 1023) 52))
+                            (bits->f64 (u64-shl (fx+ r2# 1023) 52))))))
+                     (if (u64< (u64- (u64-and (u64-shr (f64->bits v#) 52) 2047) 1) 2046)
+                       (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))
+                       (values v#
+                         (autodiff/hu-ef-scale3 me# p1# p2# v# ex1#) (autodiff/hu-ef-scale3 me# p1# p2# v# ex2#)
+                         (autodiff/hu-ef-scale3 me# p1# p2# v# ex3#) (autodiff/hu-ef-scale3 me# p1# p2# v# ex4#))))))))
            (cold-cond `(not (f64< (f64* ex0# ex0#) 448900.0))))
       (cond
         ((and same-da (pairp ws))
          `(autodiff/ad-jet4-with-slot ,ws ,a j4ws# ex0# ex1# ex2# ex3# ex4#
             (let* ((tab# (autodiff/ad-exp-tab))
                    (c5# (bytes-f64-at tab# 2088))
-                   (dd# (fx* ,dst 5))
-                   (v# (if ,cold-cond ,(cold-exp) ,(fast-exp-v))))
-              (autodiff/ad-jet4-store5 j4ws# dd# v#
-                (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#)))))
+                   (dd# (fx* ,dst 5)))
+              (bind ((v# f64) (r1# f64) (r2# f64) (r3# f64) (r4# f64))
+                (if ,cold-cond ,(cold-vals nil)
+                  (let ((v# (autodiff/hu-exp-fast ex0# tab# c5#)))
+                    (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))
+                (autodiff/ad-jet4-store5 j4ws# dd# v# r1# r2# r3# r4#)))))
         (same-da
          `(let* (((j4ws# !f64-vec) ,ws) (dd# (fx* ,dst 5))
                  (ex0# (f64-vec-ref j4ws# dd#))
                  (tab# (autodiff/ad-exp-tab))
-                 (c5# (bytes-f64-at tab# 2088))
-                 (v# (if ,cold-cond ,(cold-exp) ,(fast-exp-v)))
-                 (ex1# (f64-vec-ref j4ws# (fx+ dd# 1)))
-                 (ex2# (f64-vec-ref j4ws# (fx+ dd# 2)))
-                 (ex3# (f64-vec-ref j4ws# (fx+ dd# 3)))
-                 (ex4# (f64-vec-ref j4ws# (fx+ dd# 4))))
-            (autodiff/ad-jet4-store5 j4ws# dd# v#
-              (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))
+                 (c5# (bytes-f64-at tab# 2088)))
+            (bind ((v# f64) (r1# f64) (r2# f64) (r3# f64) (r4# f64))
+              (if ,cold-cond
+                ,(cold-vals `((ex1# (f64-vec-ref j4ws# (fx+ dd# 1))) (ex2# (f64-vec-ref j4ws# (fx+ dd# 2)))
+                              (ex3# (f64-vec-ref j4ws# (fx+ dd# 3))) (ex4# (f64-vec-ref j4ws# (fx+ dd# 4)))))
+                (let* ((v# (autodiff/hu-exp-fast ex0# tab# c5#))
+                       (ex1# (f64-vec-ref j4ws# (fx+ dd# 1))) (ex2# (f64-vec-ref j4ws# (fx+ dd# 2)))
+                       (ex3# (f64-vec-ref j4ws# (fx+ dd# 3))) (ex4# (f64-vec-ref j4ws# (fx+ dd# 4))))
+                  (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))
+              (autodiff/ad-jet4-store5 j4ws# dd# v# r1# r2# r3# r4#))))
         (t
          `(let* (((j4ws# !f64-vec) ,ws) (da# (fx* ,a 5)) (dd# (fx* ,dst 5))
                  (ex0# (f64-vec-ref j4ws# da#))
                  (tab# (autodiff/ad-exp-tab))
-                 (c5# (bytes-f64-at tab# 2088))
-                 (v# (if ,cold-cond ,(cold-exp) ,(fast-exp-v)))
-                 (ex1# (f64-vec-ref j4ws# (fx+ da# 1)))
-                 (ex2# (f64-vec-ref j4ws# (fx+ da# 2)))
-                 (ex3# (f64-vec-ref j4ws# (fx+ da# 3)))
-                 (ex4# (f64-vec-ref j4ws# (fx+ da# 4))))
-            (autodiff/ad-jet4-store5 j4ws# dd# v#
-              (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))))))
+                 (c5# (bytes-f64-at tab# 2088)))
+            (bind ((v# f64) (r1# f64) (r2# f64) (r3# f64) (r4# f64))
+              (if ,cold-cond
+                ,(cold-vals `((ex1# (f64-vec-ref j4ws# (fx+ da# 1))) (ex2# (f64-vec-ref j4ws# (fx+ da# 2)))
+                              (ex3# (f64-vec-ref j4ws# (fx+ da# 3))) (ex4# (f64-vec-ref j4ws# (fx+ da# 4)))))
+                (let* ((v# (autodiff/hu-exp-fast ex0# tab# c5#))
+                       (ex1# (f64-vec-ref j4ws# (fx+ da# 1))) (ex2# (f64-vec-ref j4ws# (fx+ da# 2)))
+                       (ex3# (f64-vec-ref j4ws# (fx+ da# 3))) (ex4# (f64-vec-ref j4ws# (fx+ da# 4))))
+                  (values v# (f64* ex1# v#) (f64* ex2# v#) (f64* ex3# v#) (f64* ex4# v#))))
+              (autodiff/ad-jet4-store5 j4ws# dd# v# r1# r2# r3# r4#))))))))
