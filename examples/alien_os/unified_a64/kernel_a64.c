@@ -307,20 +307,19 @@ int64_t a64_spawn_certified_domain(uint32_t dom_id) {
     (void)KS_OP(A64_KS_OP_UNLOCK_PAIR, KS_SCHED_LOCK, -1LL);
     return tot_pages;
   }
-  for (int64_t p = 0LL; p < tot_pages; p++) {
-    if (a64_mmu_map_page(l3_pt, plan[8LL + p * 3LL], asid,
-                         a64_kva_to_pa(&g_dom_ram_pool[snap_idx][plan[9LL + p * 3LL]]),
-                         (int64_t)plan[10LL + p * 3LL]) != AOS_OK) {
-      a64_mmu_clear_dom_tables(slot);
-      (void)KS_OP(A64_KS_OP_UNLOCK_PAIR, KS_SCHED_LOCK, -1LL);
-      return AOS_EINVAL;
-    }
+  int64_t ok = 1LL;
+  for (int64_t p = 0LL; p < tot_pages && ok; p++) {
+    ok = (a64_mmu_map_page(l3_pt, plan[8LL + p * 3LL], asid,
+            a64_kva_to_pa(&g_dom_ram_pool[snap_idx][plan[9LL + p * 3LL]]), (int64_t)plan[10LL + p * 3LL]) == AOS_OK);
   }
-  uint64_t dargs[10] = {
-    (uint64_t)dom_id, sp_io[3], (uint64_t)snap_idx, (uint64_t)asid, (uint64_t)tot_pages,
-    (uint64_t)gen, l0_pa, plan[0], A64_U_HI - 16ULL, (uint64_t)(uintptr_t)l3_pt
-  };
-  (void)aos_a64_dom_init_record((uint8_t *)&g_doms[slot], sizeof(g_doms[slot]), (const uint8_t *)dargs, sizeof(dargs));
+  uint64_t dargs[10] = { (uint64_t)dom_id, sp_io[3], (uint64_t)snap_idx, (uint64_t)asid, (uint64_t)tot_pages,
+                         (uint64_t)gen, l0_pa, plan[0], A64_U_HI - 16ULL, (uint64_t)(uintptr_t)l3_pt };
+  if (!ok || aos_a64_dom_init_record((uint8_t *)&g_doms[slot], sizeof(g_doms[slot]),
+                                     (const uint8_t *)dargs, sizeof(dargs)) != 0LL) {
+    a64_mmu_clear_dom_tables(slot);
+    (void)KS_OP(A64_KS_OP_UNLOCK_PAIR, KS_SCHED_LOCK, -1LL);
+    return AOS_EINVAL;
+  }
   if (dom_id == A64_DOM_BLK) {
     a64_virtio_bind_owner(A64_VSLOT_RELEASE, (int32_t)slot, (uint64_t)gen);
   } else if (dom_id == A64_DOM_NIC) {
