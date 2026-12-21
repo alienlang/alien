@@ -1,0 +1,365 @@
+;;; ext/ml/diffusion/ad_weights.aln -- Pure-Alien Multi-Shard Weight Slab Builder & Bindings.
+;;;
+;;; Packs FLUX, DiT, VAE, CLIP-L, and T5-XXL BF16/F32 weights into a single 256B-aligned GPU
+;;; weight slab (cuMemAlloc_v2) with flat O(1) slot indexing inside ENG_WTAB (zero C++ vectors).
+
+(module ad_weights
+  (import ad_cuda_ffi :as cu)
+  (import ad_safetensors :as stf)
+  (import ad_state :as st)
+  (export ad-w-get ad-w-get-i64 ad-w-set ad-flux-dbl-base ad-flux-sgl-base ad-dit-blk-base
+          ad-vae-res-base ad-vae-up-base ad-clip-lay-base ad-t5-lay-base
+          ad-wb-new ad-wb-free ad-wb-commit
+          ad-load-flux-weights ad-load-dit-weights ad-load-vae-weights ad-load-clip-t5-weights)
+
+  ;; Flat O(1) weight pointer & metadata slot accessors inside ENG_WTAB.
+  (def ad-w-get ((eng int) (slot i64)) -> int !ffi
+    (ffi-read-u64 eng (fx+ (st/ENG_WTAB) (fx* slot 8))))
+
+  (def ad-w-get-i64 ((eng int) (slot i64)) -> i64 !ffi
+    (ffi-read-i32 eng (fx+ (st/ENG_WTAB) (fx* slot 8))))
+
+  (def ad-w-set ((eng int) (slot i64) (val int)) -> i64 !ffi
+    (ffi-write-u64 eng (fx+ (st/ENG_WTAB) (fx* slot 8)) val) 0)
+
+  ;; Deterministic slot base formulas for layer tables.
+  (def ad-flux-dbl-base ((i i64)) -> i64 (fx+ 20 (fx* i 24)))
+  (def ad-flux-sgl-base ((i i64)) -> i64 (fx+ 1560 (fx* i 10)))
+  (def ad-dit-blk-base ((i i64)) -> i64 (fx+ 16 (fx* i 16)))
+  (def ad-vae-res-base ((idx i64)) -> i64 (fx+ 2220 (fx* idx 12)))
+  (def ad-vae-up-base ((u i64)) -> i64 (fx+ 2400 (fx* u 4)))
+  (def ad-clip-lay-base ((i i64)) -> i64 (fx+ 2510 (fx* i 12)))
+  (def ad-t5-lay-base ((i i64)) -> i64 (fx+ 2710 (fx* i 8)))
+
+  ;; Flat C-allocated WeightSlabBuilder: [0]=cursor(i64), [8]=count(i64), [16 + i*32]=(off, buf, bytes, slot).
+  ;; Capacity 4096 ops (every FLUX/DiT/VAE/CLIP/T5 model has < 1,500 staged tensors).
+  (def ad-wb-new () -> int !ffi (cu/c-calloc 1 131104))
+
+  ;; Frees all host staging buffers accumulated in wb, plus wb itself.
+  (def- free-ops ((wb int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (cu/c-free (ffi-read-u64 wb (fx+ 24 (fx* i 32)))) (free-ops wb (fx+ i 1) n))))
+
+  (def ad-wb-free ((wb int)) -> i64 !ffi
+    (if (not (= wb 0)) (progn (free-ops wb 0 (ffi-read-i64-fx wb 8)) (cu/c-free wb))) 0)
+
+  ;; Appends one staged host buffer (already BF16) to wb and records its ENG_WTAB slot fixup.
+  (def- wb-push ((wb int) (slot i64) (buf int) (nbytes i64)) -> i64 !ffi
+    (if (= wb 0) (progn (cu/c-free buf) (cu/AD_ERR_OOM))
+      (let ((cnt (ffi-read-i64-fx wb 8)))
+        (if (fx>= cnt 4096) (progn (cu/c-free buf) (cu/AD_ERR_OOM))
+          (let* ((cur (ffi-read-i64-fx wb 0))
+                 (off (cu/ad-align256 cur))
+                 (nxt (fx+ off (cu/ad-align256 nbytes)))
+                 (base (fx+ 16 (fx* cnt 32))))
+            (ffi-write-i64 wb 0 nxt) (ffi-write-i64 wb 8 (fx+ cnt 1))
+            (ffi-write-i64 wb base off) (ffi-write-u64 wb (fx+ base 8) buf)
+            (ffi-write-i64 wb (fx+ base 16) nbytes) (ffi-write-i64 wb (fx+ base 24) slot)
+            (cu/AD_OK))))))
+
+  ;; Product of positive shape list dimensions.
+  (def- shape-elems ((sh (list i64)) (acc i64)) -> i64
+    (if (null sh) acc (shape-elems (cdr sh) (fx* acc (car sh)))))
+
+  ;; Reads one tensor from archive ar into wb and binds to slot.
+  (def- wb-add-tensor ((wb int) (ar any) (name str) (sh (list i64)) (slot i64) (err int) (cap i64)) -> i64 !ffi
+    (let* ((nel (shape-elems sh 1)) (nb (fx* nel 2)) (buf (cu/c-calloc nel 2)))
+      (if (= buf 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM staging weight")
+        (let ((rc (stf/ad-ar-read-bf16 ar name sh buf nel err cap)))
+          (if (not (fx= rc 0)) (progn (cu/c-free buf) rc) (wb-push wb slot buf nb))))))
+
+  ;; Reads linear weight + bias pair into (slot, slot+1).
+  (def- wb-add-lin ((wb int) (ar any) (pfx str) (o i64) (i i64) (slot i64) (err int) (cap i64)) -> i64 !ffi
+    (let ((r0 (wb-add-tensor wb ar (cat pfx ".weight") (list o i) slot err cap)))
+      (if (not (fx= r0 0)) r0 (wb-add-tensor wb ar (cat pfx ".bias") (list o) (fx+ slot 1) err cap))))
+
+  ;; Vertically fuses 3 or 4 tensors along dim 0 into one contiguous buffer bound to slot.
+  (def- fuse-go ((ar any) (ns (list str)) (shs (list any)) (dst int) (off i64) (err int) (cap i64)) -> i64 !ffi
+    (if (null ns) (cu/AD_OK)
+      (let* ((nel (shape-elems (car shs) 1)) (rc (stf/ad-ar-read-bf16 ar (car ns) (car shs) (+ dst off) nel err cap)))
+        (if (not (fx= rc 0)) rc (fuse-go ar (cdr ns) (cdr shs) dst (fx+ off (fx* nel 2)) err cap)))))
+
+  (def- sum-shape-elems ((shs (list any)) (acc i64)) -> i64
+    (if (null shs) acc (sum-shape-elems (cdr shs) (fx+ acc (shape-elems (car shs) 1)))))
+
+  (def- wb-add-fused ((wb int) (ar any) (ns (list str)) (shs (list any)) (slot i64) (err int) (cap i64)) -> i64 !ffi
+    (let* ((tot (sum-shape-elems shs 0)) (buf (cu/c-calloc tot 2)))
+      (if (= buf 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM staging fused weight")
+        (let ((rc (fuse-go ar ns shs buf 0 err cap)))
+          (if (not (fx= rc 0)) (progn (cu/c-free buf) rc) (wb-push wb slot buf (fx* tot 2)))))))
+
+  ;; Horizontally splits [rows, ca + cb] into two contiguous buffers bound to sa and sb.
+  (def- split-rows-go ((src int) (a int) (b int) (r i64) (rows i64) (ca i64) (cb i64) (tot i64)) -> i64 !ffi
+    (if (fx>= r rows) 0
+      (progn
+        (cu/c-memcpy (+ a (fx* (fx* r ca) 2)) (+ src (fx* (fx* r tot) 2)) (fx* ca 2))
+        (cu/c-memcpy (+ b (fx* (fx* r cb) 2)) (+ src (fx* (fx+ (fx* r tot) ca) 2)) (fx* cb 2))
+        (split-rows-go src a b (fx+ r 1) rows ca cb tot))))
+
+  (def- wb-add-split-cols ((wb int) (ar any) (name str) (rows i64) (ca i64) (cb i64)
+                           (sa i64) (sb i64) (err int) (cap i64)) -> i64 !ffi
+    (let* ((tot (fx+ ca cb)) (nel (fx* rows tot))
+           (raw (cu/c-calloc nel 2)) (ba (cu/c-calloc (fx* rows ca) 2)) (bb (cu/c-calloc (fx* rows cb) 2)))
+      (if (or (= raw 0) (= ba 0) (= bb 0))
+        (progn (cu/c-free raw) (cu/c-free ba) (cu/c-free bb)
+               (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM staging split weight"))
+        (let ((rc (stf/ad-ar-read-bf16 ar name (list rows tot) raw nel err cap)))
+          (if (not (fx= rc 0))
+            (progn (cu/c-free raw) (cu/c-free ba) (cu/c-free bb) rc)
+            (progn
+              (split-rows-go raw ba bb 0 rows ca cb tot)
+              (cu/c-free raw)
+              (let ((p0 (wb-push wb sa ba (fx* (fx* rows ca) 2))))
+                (if (not (fx= p0 0)) (progn (cu/c-free bb) p0) (wb-push wb sb bb (fx* (fx* rows cb) 2))))))))))
+
+  ;; Transposes Conv2d [co, ci, kh, kw] -> [co, kh*kw*ci] in ((ky*kw+kx)*ci + c) order for NHWC im2col.
+  (def- conv-tr-ci ((raw int) (dst int) (co i64) (ky i64) (kx i64) (ci i64) (cin i64) (kh i64) (kw i64) (kd i64)) -> i64 !ffi
+    (if (fx>= ci cin) 0
+      (let* ((si (fx+ (fx* (fx+ (fx* (fx+ (fx* co cin) ci) kh) ky) kw) kx))
+             (di (fx+ (fx* co kd) (fx+ (fx* (fx+ (fx* ky kw) kx) cin) ci))))
+        (ffi-write-u16 dst (fx* di 2) (ffi-read-u16 raw (fx* si 2)))
+        (conv-tr-ci raw dst co ky kx (fx+ ci 1) cin kh kw kd))))
+
+  (def- conv-tr-kx ((raw int) (dst int) (co i64) (ky i64) (kx i64) (cin i64) (kh i64) (kw i64) (kd i64)) -> i64 !ffi
+    (if (fx>= kx kw) 0
+      (progn (conv-tr-ci raw dst co ky kx 0 cin kh kw kd)
+             (conv-tr-kx raw dst co ky (fx+ kx 1) cin kh kw kd))))
+
+  (def- conv-tr-ky ((raw int) (dst int) (co i64) (ky i64) (cin i64) (kh i64) (kw i64) (kd i64)) -> i64 !ffi
+    (if (fx>= ky kh) 0
+      (progn (conv-tr-kx raw dst co ky 0 cin kh kw kd)
+             (conv-tr-ky raw dst co (fx+ ky 1) cin kh kw kd))))
+
+  (def- conv-tr-co ((raw int) (dst int) (co i64) (cout i64) (cin i64) (kh i64) (kw i64) (kd i64)) -> i64 !ffi
+    (if (fx>= co cout) 0
+      (progn (conv-tr-ky raw dst co 0 cin kh kw kd)
+             (conv-tr-co raw dst (fx+ co 1) cout cin kh kw kd))))
+
+  (def- wb-add-conv2d ((wb int) (ar any) (name str) (co i64) (ci i64) (kh i64) (kw i64)
+                       (slot i64) (err int) (cap i64)) -> i64 !ffi
+    (let* ((kd (fx* (fx* kh kw) ci)) (nel (fx* co kd))
+           (raw (cu/c-calloc nel 2)) (pk (cu/c-calloc nel 2)))
+      (if (or (= raw 0) (= pk 0))
+        (progn (cu/c-free raw) (cu/c-free pk) (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM staging conv2d"))
+        (let ((rc (stf/ad-ar-read-bf16 ar name (list co ci kh kw) raw nel err cap)))
+          (if (not (fx= rc 0))
+            (progn (cu/c-free raw) (cu/c-free pk) rc)
+            (progn (conv-tr-co raw pk 0 co ci kh kw kd) (cu/c-free raw) (wb-push wb slot pk (fx* nel 2))))))))
+
+  ;; Uploads all staged host ops on eng->stream and patches ENG_WTAB slots.
+  (def- copy-ops-gpu ((wb int) (eng int) (dev int) (stream int) (i i64) (n i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= i n) (cu/AD_OK)
+      (let* ((base (fx+ 16 (fx* i 32)))
+             (off (ffi-read-i64-fx wb base)) (buf (ffi-read-u64 wb (fx+ base 8)))
+             (nb (ffi-read-i64-fx wb (fx+ base 16))) (slot (ffi-read-i64-fx wb (fx+ base 24)))
+             (rc (cu/cu-htod-async (+ dev off) buf nb stream)))
+        (if (not (fx= rc 0)) (cu/ad-set-err-buf err cap (cu/AD_ERR_CUDA) "cuMemcpyHtoDAsync weight slab failed")
+          (progn (ad-w-set eng slot (+ dev off)) (copy-ops-gpu wb eng dev stream (fx+ i 1) n err cap))))))
+
+  ;; Commits staged WeightSlabBuilder into one cuMemAlloc_v2 slab on eng->stream and syncs stream before freeing host bufs.
+  (def ad-wb-commit ((wb int) (eng int) (vram i64) (err int) (cap i64)) -> i64 !ffi
+    (if (= wb 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "null weight builder")
+      (let ((tot (cu/ad-align256 (ffi-read-i64-fx wb 0))) (n (ffi-read-i64-fx wb 8))
+            (stream (ffi-read-u64 eng (st/ENG_STREAM))))
+        (if (fx> tot vram)
+          (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "weight slab exceeds vram budget")
+          (let ((al (cu/cu-alloc tot)))
+            (if (not (fx= (car al) 0))
+              (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "cuMemAlloc weight slab failed")
+              (let* ((dev (cdr al))
+                     (rc (copy-ops-gpu wb eng dev stream 0 n err cap))
+                     (sy (if (fx= rc 0) (cu/cu-stream-sync stream) 0)))
+                (cond
+                  ((not (fx= rc 0)) (cu/cu-stream-sync stream) (cu/cu-free dev) rc)
+                  ((not (fx= sy 0)) (cu/cu-free dev) (cu/ad-set-err-buf err cap (cu/AD_ERR_CUDA) "weight slab stream sync failed"))
+                  (t
+                   (ffi-write-u64 eng (st/ENG_D_WEIGHT) dev)
+                   (ffi-write-i64 eng (st/ENG_WEIGHT_B) tot)
+                   (ffi-write-i64 eng (fx+ (st/ENG_MC) 216) tot)
+                   (cu/AD_OK))))))))))
+
+  ;; Loads FLUX double-stream blocks [i..nl).
+  (def- load-flux-dbl ((wb int) (ar any) (i i64) (nl i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= i nl) (cu/AD_OK)
+      (let* ((b (ad-flux-dbl-base i)) (p (cat "transformer_blocks." (str i) "."))
+             (sh3 (list (list 3072 3072) (list 3072 3072) (list 3072 3072)))
+             (sb3 (list (list 3072) (list 3072) (list 3072)))
+             (r0 (wb-add-lin wb ar (cat p "norm1.linear") 18432 3072 b err cap))
+             (r1 (if (fx= r0 0) (wb-add-lin wb ar (cat p "norm1_context.linear") 18432 3072 (fx+ b 2) err cap) r0))
+             (r2 (if (fx= r1 0) (wb-add-fused wb ar (list (cat p "attn.to_q.weight") (cat p "attn.to_k.weight") (cat p "attn.to_v.weight")) sh3 (fx+ b 4) err cap) r1))
+             (r3 (if (fx= r2 0) (wb-add-fused wb ar (list (cat p "attn.to_q.bias") (cat p "attn.to_k.bias") (cat p "attn.to_v.bias")) sb3 (fx+ b 5) err cap) r2))
+             (r4 (if (fx= r3 0) (wb-add-fused wb ar (list (cat p "attn.add_q_proj.weight") (cat p "attn.add_k_proj.weight") (cat p "attn.add_v_proj.weight")) sh3 (fx+ b 6) err cap) r3))
+             (r5 (if (fx= r4 0) (wb-add-fused wb ar (list (cat p "attn.add_q_proj.bias") (cat p "attn.add_k_proj.bias") (cat p "attn.add_v_proj.bias")) sb3 (fx+ b 7) err cap) r4))
+             (r6 (if (fx= r5 0) (wb-add-tensor wb ar (cat p "attn.norm_q.weight") (list 128) (fx+ b 8) err cap) r5))
+             (r7 (if (fx= r6 0) (wb-add-tensor wb ar (cat p "attn.norm_k.weight") (list 128) (fx+ b 9) err cap) r6))
+             (r8 (if (fx= r7 0) (wb-add-tensor wb ar (cat p "attn.norm_added_q.weight") (list 128) (fx+ b 10) err cap) r7))
+             (r9 (if (fx= r8 0) (wb-add-tensor wb ar (cat p "attn.norm_added_k.weight") (list 128) (fx+ b 11) err cap) r8))
+             (r10 (if (fx= r9 0) (wb-add-lin wb ar (cat p "attn.to_out.0") 3072 3072 (fx+ b 12) err cap) r9))
+             (r11 (if (fx= r10 0) (wb-add-lin wb ar (cat p "attn.to_add_out") 3072 3072 (fx+ b 14) err cap) r10))
+             (r12 (if (fx= r11 0) (wb-add-lin wb ar (cat p "ff.net.0.proj") 12288 3072 (fx+ b 16) err cap) r11))
+             (r13 (if (fx= r12 0) (wb-add-lin wb ar (cat p "ff.net.2") 3072 12288 (fx+ b 18) err cap) r12))
+             (r14 (if (fx= r13 0) (wb-add-lin wb ar (cat p "ff_context.net.0.proj") 12288 3072 (fx+ b 20) err cap) r13))
+             (r15 (if (fx= r14 0) (wb-add-lin wb ar (cat p "ff_context.net.2") 3072 12288 (fx+ b 22) err cap) r14)))
+        (if (not (fx= r15 0)) r15 (load-flux-dbl wb ar (fx+ i 1) nl err cap)))))
+
+  ;; Loads FLUX single-stream blocks [i..nsl).
+  (def- load-flux-sgl ((wb int) (ar any) (i i64) (nsl i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= i nsl) (cu/AD_OK)
+      (let* ((b (ad-flux-sgl-base i)) (p (cat "single_transformer_blocks." (str i) "."))
+             (sh4 (list (list 3072 3072) (list 3072 3072) (list 3072 3072) (list 12288 3072)))
+             (sb4 (list (list 3072) (list 3072) (list 3072) (list 12288)))
+             (r0 (wb-add-lin wb ar (cat p "norm.linear") 9216 3072 b err cap))
+             (r1 (if (fx= r0 0) (wb-add-fused wb ar (list (cat p "attn.to_q.weight") (cat p "attn.to_k.weight") (cat p "attn.to_v.weight") (cat p "proj_mlp.weight")) sh4 (fx+ b 2) err cap) r0))
+             (r2 (if (fx= r1 0) (wb-add-fused wb ar (list (cat p "attn.to_q.bias") (cat p "attn.to_k.bias") (cat p "attn.to_v.bias") (cat p "proj_mlp.bias")) sb4 (fx+ b 3) err cap) r1))
+             (r3 (if (fx= r2 0) (wb-add-tensor wb ar (cat p "attn.norm_q.weight") (list 128) (fx+ b 4) err cap) r2))
+             (r4 (if (fx= r3 0) (wb-add-tensor wb ar (cat p "attn.norm_k.weight") (list 128) (fx+ b 5) err cap) r3))
+             (r5 (if (fx= r4 0) (wb-add-split-cols wb ar (cat p "proj_out.weight") 3072 3072 12288 (fx+ b 6) (fx+ b 8) err cap) r4))
+             (r6 (if (fx= r5 0) (wb-add-tensor wb ar (cat p "proj_out.bias") (list 3072) (fx+ b 7) err cap) r5)))
+        (if (not (fx= r6 0)) r6 (load-flux-sgl wb ar (fx+ i 1) nsl err cap)))))
+
+  ;; Loads all FLUX transformer weights into wb.
+  (def ad-load-flux-weights ((wb int) (ar any) (mc int) (err int) (cap i64)) -> i64 !ffi
+    (let* ((ge (ffi-read-i32 mc 72)) (nl (ffi-read-i32 mc 16)) (nsl (ffi-read-i32 mc 20))
+           (r0 (wb-add-lin wb ar "time_text_embed.timestep_embedder.linear_1" 3072 256 0 err cap))
+           (r1 (if (fx= r0 0) (wb-add-lin wb ar "time_text_embed.timestep_embedder.linear_2" 3072 3072 2 err cap) r0))
+           (r2 (if (and (fx= r1 0) (not (fx= ge 0)))
+                 (let ((g0 (wb-add-lin wb ar "time_text_embed.guidance_embedder.linear_1" 3072 256 4 err cap)))
+                   (if (fx= g0 0) (wb-add-lin wb ar "time_text_embed.guidance_embedder.linear_2" 3072 3072 6 err cap) g0))
+                 r1))
+           (r3 (if (fx= r2 0) (wb-add-lin wb ar "time_text_embed.text_embedder.linear_1" 3072 768 8 err cap) r2))
+           (r4 (if (fx= r3 0) (wb-add-lin wb ar "time_text_embed.text_embedder.linear_2" 3072 3072 10 err cap) r3))
+           (r5 (if (fx= r4 0) (wb-add-lin wb ar "x_embedder" 3072 64 12 err cap) r4))
+           (r6 (if (fx= r5 0) (wb-add-lin wb ar "context_embedder" 3072 4096 14 err cap) r5))
+           (r7 (if (fx= r6 0) (load-flux-dbl wb ar 0 nl err cap) r6))
+           (r8 (if (fx= r7 0) (load-flux-sgl wb ar 0 nsl err cap) r7))
+           (r9 (if (fx= r8 0) (wb-add-lin wb ar "norm_out.linear" 6144 3072 16 err cap) r8)))
+      (if (fx= r9 0) (wb-add-lin wb ar "proj_out" 64 3072 18 err cap) r9)))
+
+  ;; Loads DiT-XL/2 transformer blocks [i..nl).
+  (def- load-dit-blks ((wb int) (ar any) (i i64) (nl i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= i nl) (cu/AD_OK)
+      (let* ((b (ad-dit-blk-base i)) (p (cat "transformer_blocks." (str i) "."))
+             (sh3 (list (list 1152 1152) (list 1152 1152) (list 1152 1152)))
+             (sb3 (list (list 1152) (list 1152) (list 1152)))
+             (r0 (wb-add-lin wb ar (cat p "norm1.emb.timestep_embedder.linear_1") 1152 256 b err cap))
+             (r1 (if (fx= r0 0) (wb-add-lin wb ar (cat p "norm1.emb.timestep_embedder.linear_2") 1152 1152 (fx+ b 2) err cap) r0))
+             (r2 (if (fx= r1 0) (wb-add-tensor wb ar (cat p "norm1.emb.class_embedder.embedding_table.weight") (list 1001 1152) (fx+ b 4) err cap) r1))
+             (r3 (if (fx= r2 0) (wb-add-lin wb ar (cat p "norm1.linear") 6912 1152 (fx+ b 5) err cap) r2))
+             (r4 (if (fx= r3 0) (wb-add-fused wb ar (list (cat p "attn1.to_q.weight") (cat p "attn1.to_k.weight") (cat p "attn1.to_v.weight")) sh3 (fx+ b 7) err cap) r3))
+             (r5 (if (fx= r4 0) (wb-add-fused wb ar (list (cat p "attn1.to_q.bias") (cat p "attn1.to_k.bias") (cat p "attn1.to_v.bias")) sb3 (fx+ b 8) err cap) r4))
+             (r6 (if (fx= r5 0) (wb-add-lin wb ar (cat p "attn1.to_out.0") 1152 1152 (fx+ b 9) err cap) r5))
+             (r7 (if (fx= r6 0) (wb-add-lin wb ar (cat p "ff.net.0.proj") 4608 1152 (fx+ b 11) err cap) r6))
+             (r8 (if (fx= r7 0) (wb-add-lin wb ar (cat p "ff.net.2") 1152 4608 (fx+ b 13) err cap) r7)))
+        (if (not (fx= r8 0)) r8 (load-dit-blks wb ar (fx+ i 1) nl err cap)))))
+
+  ;; Loads all DiT-XL/2 transformer weights into wb.
+  (def ad-load-dit-weights ((wb int) (ar any) (mc int) (err int) (cap i64)) -> i64 !ffi
+    (let* ((nl (ffi-read-i32 mc 16))
+           (r0 (wb-add-tensor wb ar "pos_embed.proj.weight" (list 1152 4 2 2) 0 err cap))
+           (r1 (if (fx= r0 0) (wb-add-tensor wb ar "pos_embed.proj.bias" (list 1152) 1 err cap) r0))
+           (r2 (if (fx= r1 0) (load-dit-blks wb ar 0 nl err cap) r1))
+           (r3 (if (fx= r2 0) (wb-add-lin wb ar "proj_out_1" 2304 1152 2 err cap) r2)))
+      (if (fx= r3 0) (wb-add-lin wb ar "proj_out_2" 32 1152 4 err cap) r3)))
+
+  ;; Loads one VAE ResNet block at slot base ad-vae-res-base(idx).
+  (def- load-vae-res ((wb int) (ar any) (eng int) (pfx str) (cin i64) (cout i64) (idx i64) (err int) (cap i64)) -> i64 !ffi
+    (let* ((b (ad-vae-res-base idx))
+           (_ (ad-w-set eng (fx+ b 10) cin)) (_ (ad-w-set eng (fx+ b 11) cout))
+           (r0 (wb-add-tensor wb ar (cat pfx ".norm1.weight") (list cin) b err cap))
+           (r1 (if (fx= r0 0) (wb-add-tensor wb ar (cat pfx ".norm1.bias") (list cin) (fx+ b 1) err cap) r0))
+           (r2 (if (fx= r1 0) (wb-add-conv2d wb ar (cat pfx ".conv1.weight") cout cin 3 3 (fx+ b 2) err cap) r1))
+           (r3 (if (fx= r2 0) (wb-add-tensor wb ar (cat pfx ".conv1.bias") (list cout) (fx+ b 3) err cap) r2))
+           (r4 (if (fx= r3 0) (wb-add-tensor wb ar (cat pfx ".norm2.weight") (list cout) (fx+ b 4) err cap) r3))
+           (r5 (if (fx= r4 0) (wb-add-tensor wb ar (cat pfx ".norm2.bias") (list cout) (fx+ b 5) err cap) r4))
+           (r6 (if (fx= r5 0) (wb-add-conv2d wb ar (cat pfx ".conv2.weight") cout cout 3 3 (fx+ b 6) err cap) r5))
+           (r7 (if (fx= r6 0) (wb-add-tensor wb ar (cat pfx ".conv2.bias") (list cout) (fx+ b 7) err cap) r6)))
+      (if (or (not (fx= r7 0)) (fx= cin cout)) r7
+        (let ((s0 (wb-add-conv2d wb ar (cat pfx ".conv_shortcut.weight") cout cin 1 1 (fx+ b 8) err cap)))
+          (if (fx= s0 0) (wb-add-tensor wb ar (cat pfx ".conv_shortcut.bias") (list cout) (fx+ b 9) err cap) s0)))))
+
+  ;; Loads VAE up_blocks[0..3].
+  (def- vae-up-ch ((u i64)) -> i64
+    (cond ((fx= u 0) 512) ((fx= u 1) 512) ((fx= u 2) 256) (t 128)))
+
+  (def- load-vae-ups ((wb int) (ar any) (eng int) (u i64) (prev-ch i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= u 4) (cu/AD_OK)
+      (let* ((oc (vae-up-ch u)) (base-idx (fx+ 2 (fx* u 3)))
+             (p (cat "decoder.up_blocks." (str u) ".resnets."))
+             (r0 (load-vae-res wb ar eng (cat p "0") prev-ch oc base-idx err cap))
+             (r1 (if (fx= r0 0) (load-vae-res wb ar eng (cat p "1") oc oc (fx+ base-idx 1) err cap) r0))
+             (r2 (if (fx= r1 0) (load-vae-res wb ar eng (cat p "2") oc oc (fx+ base-idx 2) err cap) r1))
+             (r3 (if (and (fx= r2 0) (fx< u 3))
+                   (let* ((ub (ad-vae-up-base u)) (up (cat "decoder.up_blocks." (str u) ".upsamplers.0.conv"))
+                          (u0 (wb-add-conv2d wb ar (cat up ".weight") oc oc 3 3 ub err cap)))
+                     (ad-w-set eng (fx+ ub 2) oc)
+                     (if (fx= u0 0) (wb-add-tensor wb ar (cat up ".bias") (list oc) (fx+ ub 1) err cap) u0))
+                   r2)))
+        (if (not (fx= r3 0)) r3 (load-vae-ups wb ar eng (fx+ u 1) oc err cap)))))
+
+  ;; Loads all AutoencoderKL VAE decoder weights into wb.
+  (def ad-load-vae-weights ((wb int) (ar any) (mc int) (eng int) (err int) (cap i64)) -> i64 !ffi
+    (let* ((clat (ffi-read-i32 mc 80)) (pqc (ffi-read-i32 mc 108))
+           (r0 (if (not (fx= pqc 0))
+                 (let ((q0 (wb-add-conv2d wb ar "post_quant_conv.weight" clat clat 1 1 2200 err cap)))
+                   (if (fx= q0 0) (wb-add-tensor wb ar "post_quant_conv.bias" (list clat) 2201 err cap) q0))
+                 (cu/AD_OK)))
+           (r1 (if (fx= r0 0) (wb-add-conv2d wb ar "decoder.conv_in.weight" 512 clat 3 3 2202 err cap) r0))
+           (r2 (if (fx= r1 0) (wb-add-tensor wb ar "decoder.conv_in.bias" (list 512) 2203 err cap) r1))
+           (r3 (if (fx= r2 0) (load-vae-res wb ar eng "decoder.mid_block.resnets.0" 512 512 0 err cap) r2))
+           (r4 (if (fx= r3 0) (load-vae-res wb ar eng "decoder.mid_block.resnets.1" 512 512 1 err cap) r3))
+           (ap "decoder.mid_block.attentions.0.")
+           (mod (stf/ad-ar-has? ar (cat ap "to_q.weight")))
+           (kq (cat ap (if mod "to_q" "query"))) (kk (cat ap (if mod "to_k" "key")))
+           (kv (cat ap (if mod "to_v" "value"))) (ko (cat ap (if mod "to_out.0" "proj_attn")))
+           (r5 (if (fx= r4 0) (wb-add-tensor wb ar (cat ap "group_norm.weight") (list 512) 2208 err cap) r4))
+           (r6 (if (fx= r5 0) (wb-add-tensor wb ar (cat ap "group_norm.bias") (list 512) 2209 err cap) r5))
+           (r7 (if (fx= r6 0) (wb-add-fused wb ar (list (cat kq ".weight") (cat kk ".weight") (cat kv ".weight")) (list (list 512 512) (list 512 512) (list 512 512)) 2210 err cap) r6))
+           (r8 (if (fx= r7 0) (wb-add-fused wb ar (list (cat kq ".bias") (cat kk ".bias") (cat kv ".bias")) (list (list 512) (list 512) (list 512)) 2211 err cap) r7))
+           (r9 (if (fx= r8 0) (wb-add-lin wb ar ko 512 512 2212 err cap) r8))
+           (r10 (if (fx= r9 0) (load-vae-ups wb ar eng 0 512 err cap) r9))
+           (r11 (if (fx= r10 0) (wb-add-tensor wb ar "decoder.conv_norm_out.weight" (list 128) 2204 err cap) r10))
+           (r12 (if (fx= r11 0) (wb-add-tensor wb ar "decoder.conv_norm_out.bias" (list 128) 2205 err cap) r11))
+           (r13 (if (fx= r12 0) (wb-add-conv2d wb ar "decoder.conv_out.weight" 3 128 3 3 2206 err cap) r12)))
+      (if (fx= r13 0) (wb-add-tensor wb ar "decoder.conv_out.bias" (list 3) 2207 err cap) r13)))
+
+  ;; Loads 12 CLIP-L layers and 24 T5-XXL layers into wb.
+  (def- load-clip-lays ((wb int) (ar any) (i i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= i 12) (cu/AD_OK)
+      (let* ((b (ad-clip-lay-base i)) (p (cat "text_model.encoder.layers." (str i) "."))
+             (sh3 (list (list 768 768) (list 768 768) (list 768 768)))
+             (sb3 (list (list 768) (list 768) (list 768)))
+             (r0 (wb-add-tensor wb ar (cat p "layer_norm1.weight") (list 768) b err cap))
+             (r1 (if (fx= r0 0) (wb-add-tensor wb ar (cat p "layer_norm1.bias") (list 768) (fx+ b 1) err cap) r0))
+             (r2 (if (fx= r1 0) (wb-add-fused wb ar (list (cat p "self_attn.q_proj.weight") (cat p "self_attn.k_proj.weight") (cat p "self_attn.v_proj.weight")) sh3 (fx+ b 2) err cap) r1))
+             (r3 (if (fx= r2 0) (wb-add-fused wb ar (list (cat p "self_attn.q_proj.bias") (cat p "self_attn.k_proj.bias") (cat p "self_attn.v_proj.bias")) sb3 (fx+ b 3) err cap) r2))
+             (r4 (if (fx= r3 0) (wb-add-lin wb ar (cat p "self_attn.out_proj") 768 768 (fx+ b 4) err cap) r3))
+             (r5 (if (fx= r4 0) (wb-add-tensor wb ar (cat p "layer_norm2.weight") (list 768) (fx+ b 6) err cap) r4))
+             (r6 (if (fx= r5 0) (wb-add-tensor wb ar (cat p "layer_norm2.bias") (list 768) (fx+ b 7) err cap) r5))
+             (r7 (if (fx= r6 0) (wb-add-lin wb ar (cat p "mlp.fc1") 3072 768 (fx+ b 8) err cap) r6))
+             (r8 (if (fx= r7 0) (wb-add-lin wb ar (cat p "mlp.fc2") 768 3072 (fx+ b 10) err cap) r7)))
+        (if (not (fx= r8 0)) r8 (load-clip-lays wb ar (fx+ i 1) err cap)))))
+
+  (def- load-t5-lays ((wb int) (ar any) (i i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= i 24) (cu/AD_OK)
+      (let* ((b (ad-t5-lay-base i)) (p (cat "encoder.block." (str i) ".layer."))
+             (sh3 (list (list 4096 4096) (list 4096 4096) (list 4096 4096)))
+             (r0 (wb-add-tensor wb ar (cat p "0.layer_norm.weight") (list 4096) b err cap))
+             (r1 (if (fx= r0 0) (wb-add-fused wb ar (list (cat p "0.SelfAttention.q.weight") (cat p "0.SelfAttention.k.weight") (cat p "0.SelfAttention.v.weight")) sh3 (fx+ b 1) err cap) r0))
+             (r2 (if (fx= r1 0) (wb-add-tensor wb ar (cat p "0.SelfAttention.o.weight") (list 4096 4096) (fx+ b 2) err cap) r1))
+             (r3 (if (fx= r2 0) (wb-add-tensor wb ar (cat p "1.layer_norm.weight") (list 4096) (fx+ b 3) err cap) r2))
+             (r4 (if (fx= r3 0) (wb-add-tensor wb ar (cat p "1.DenseReluDense.wi_0.weight") (list 10240 4096) (fx+ b 4) err cap) r3))
+             (r5 (if (fx= r4 0) (wb-add-tensor wb ar (cat p "1.DenseReluDense.wi_1.weight") (list 10240 4096) (fx+ b 5) err cap) r4))
+             (r6 (if (fx= r5 0) (wb-add-tensor wb ar (cat p "1.DenseReluDense.wo.weight") (list 4096 10240) (fx+ b 6) err cap) r5)))
+        (if (not (fx= r6 0)) r6 (load-t5-lays wb ar (fx+ i 1) err cap)))))
+
+  ;; Loads CLIP-L and T5-XXL weights into wb.
+  (def ad-load-clip-t5-weights ((wb int) (clip-ar any) (t5-ar any) (err int) (cap i64)) -> i64 !ffi
+    (let* ((r0 (wb-add-tensor wb clip-ar "text_model.embeddings.token_embedding.weight" (list 49408 768) 2500 err cap))
+           (r1 (if (fx= r0 0) (wb-add-tensor wb clip-ar "text_model.embeddings.position_embedding.weight" (list 77 768) 2501 err cap) r0))
+           (r2 (if (fx= r1 0) (load-clip-lays wb clip-ar 0 err cap) r1))
+           (r3 (if (fx= r2 0) (wb-add-tensor wb clip-ar "text_model.final_layer_norm.weight" (list 768) 2502 err cap) r2))
+           (r4 (if (fx= r3 0) (wb-add-tensor wb clip-ar "text_model.final_layer_norm.bias" (list 768) 2503 err cap) r3))
+           (r5 (if (fx= r4 0) (wb-add-tensor wb t5-ar "shared.weight" (list 32128 4096) 2700 err cap) r4))
+           (r6 (if (fx= r5 0) (wb-add-tensor wb t5-ar "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight" (list 32 64) 2701 err cap) r5))
+           (r7 (if (fx= r6 0) (load-t5-lays wb t5-ar 0 err cap) r6)))
+      (if (fx= r7 0) (wb-add-tensor wb t5-ar "encoder.final_layer_norm.weight" (list 4096) 2702 err cap) r7))))

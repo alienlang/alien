@@ -1,0 +1,353 @@
+;;; lib/diffusion_ptx_text.aln -- Pure-Alien PTX 7.0 sm_80 CLIP-L & T5-XXL text encoder kernels (--caps none).
+;;; Emits 8 kernels: ad_clip_embed_bf16_kernel, ad_layernorm_affine_bf16_kernel,
+;;; ad_quick_gelu_inplace_bf16_kernel, ad_clip_pool_eos_bf16_kernel,
+;;; ad_t5_embed_bf16_kernel, ad_t5_rmsnorm_bf16_kernel,
+;;; ad_t5_geglu_bf16_kernel, ad_build_t5_bucket_lut_kernel.
+
+(module diffusion_ptx_text
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.ae_ptx_common :as ac)
+  (export emit-diff-text-ptx)
+
+  ;; Emits dynamic-blockDim 1D block sum reduction via shared float smem[32], broadcasting into out-f.
+  (def- emit-block-sum ((val-f str) (out-f str) (u-tid str) (u-nt str)
+                        (u-t str) (u-adr str) (p-tmp str) (f-tmp str) (lbl str)) -> (list str)
+    (pu/cat-lines
+      (list (ac/emit-warp-sum val-f f-tmp)
+            (list (cat "  and.b32 " u-t ", " u-tid ", 31; setp.ne.u32 " p-tmp ", " u-t ", 0; @" p-tmp " bra " lbl "_1;\n"
+                       "  shr.u32 " u-t ", " u-tid ", 5; shl.b32 " u-t ", " u-t ", 2; mov.u32 " u-adr ", smem;\n"
+                       "  add.u32 " u-adr ", " u-adr ", " u-t "; st.shared.f32 [" u-adr "], " val-f ";\n"
+                       lbl "_1:\n  bar.sync 0;\n"
+                       "  setp.ge.u32 " p-tmp ", " u-tid ", 32; @" p-tmp " bra " lbl "_2;\n"
+                       "  add.u32 " u-t ", " u-nt ", 31; shr.u32 " u-t ", " u-t ", 5;\n"
+                       "  mov.f32 " out-f ", 0f00000000; setp.ge.u32 " p-tmp ", " u-tid ", " u-t "; @" p-tmp " bra " lbl "_1B;\n"
+                       "  shl.b32 " u-t ", " u-tid ", 2; mov.u32 " u-adr ", smem; add.u32 " u-adr ", " u-adr ", " u-t ";\n"
+                       "  ld.shared.f32 " out-f ", [" u-adr "];\n" lbl "_1B:"))
+            (ac/emit-warp-sum out-f f-tmp)
+            (list (cat "  setp.ne.u32 " p-tmp ", " u-tid ", 0; @" p-tmp " bra " lbl "_2;\n"
+                       "  mov.u32 " u-adr ", smem; st.shared.f32 [" u-adr "], " out-f ";\n"
+                       lbl "_2:\n  bar.sync 0; mov.u32 " u-adr ", smem; ld.shared.f32 " out-f ", [" u-adr "]; bar.sync 0;")))))
+
+  ;; Unpacks 4 BF16x2 u32 registers and accumulates sum-of-squares (mode=0), sum (mode=1), or var (mode=2).
+  (def- emit-v4-stat ((mode i64)) -> (list str)
+    (let ((one (lambda ((u str))
+                 (cond
+                   ((fx= mode 0)
+                    (cat "  and.b32 %u_t, " u ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t; fma.rn.f32 %f_s, %f0, %f0, %f_s;\n"
+                         "  and.b32 %u_t, " u ", -65536; mov.b32 %f0, %u_t; fma.rn.f32 %f_s, %f0, %f0, %f_s;"))
+                   ((fx= mode 1)
+                    (cat "  and.b32 %u_t, " u ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t; add.f32 %f_s, %f_s, %f0;\n"
+                         "  and.b32 %u_t, " u ", -65536; mov.b32 %f0, %u_t; add.f32 %f_s, %f_s, %f0;"))
+                   (t
+                    (cat "  and.b32 %u_t, " u ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t; sub.f32 %f0, %f0, %f_mean; fma.rn.f32 %f_vs, %f0, %f0, %f_vs;\n"
+                         "  and.b32 %u_t, " u ", -65536; mov.b32 %f0, %u_t; sub.f32 %f0, %f0, %f_mean; fma.rn.f32 %f_vs, %f0, %f0, %f_vs;"))))))
+      (list (funcall one "%ux0") (funcall one "%ux1") (funcall one "%ux2") (funcall one "%ux3"))))
+
+  ;; Emits 4-pair BF16 scale for affine LayerNorm (with-ln=t) or T5 RMSNorm with mid-BF16 round (with-ln=nil).
+  (def- emit-v4-scale ((with-ln bool)) -> (list str)
+    (let ((one (lambda ((ux str) (uw str) (ub str))
+                 (if with-ln
+                   (cat "  and.b32 %u_t, " ux ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t;\n"
+                        "  and.b32 %u_t, " uw ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f1, %u_t;\n"
+                        "  and.b32 %u_t, " ub ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f2, %u_t;\n"
+                        "  sub.f32 %f0, %f0, %f_mean; mul.f32 %f0, %f0, %f_inv; fma.rn.f32 %f0, %f0, %f1, %f2; cvt.rn.bf16.f32 %h0, %f0;\n"
+                        "  and.b32 %u_t, " ux ", -65536; mov.b32 %f0, %u_t; and.b32 %u_t, " uw ", -65536; mov.b32 %f1, %u_t; and.b32 %u_t, " ub ", -65536; mov.b32 %f2, %u_t;\n"
+                        "  sub.f32 %f0, %f0, %f_mean; mul.f32 %f0, %f0, %f_inv; fma.rn.f32 %f0, %f0, %f1, %f2; cvt.rn.bf16.f32 %h1, %f0; mov.b32 " ux ", {%h0, %h1};")
+                   (cat "  and.b32 %u_t, " ux ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t;\n"
+                        "  and.b32 %u_t, " uw ", 65535; shl.b32 %u_t, %u_t, 16; mov.b32 %f1, %u_t;\n"
+                        "  mul.f32 %f0, %f0, %f_inv; cvt.rn.bf16.f32 %h0, %f0; cvt.u32.u16 %u_t, %h0; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t;\n"
+                        "  mul.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %h0, %f0;\n"
+                        "  and.b32 %u_t, " ux ", -65536; mov.b32 %f0, %u_t; and.b32 %u_t, " uw ", -65536; mov.b32 %f1, %u_t;\n"
+                        "  mul.f32 %f0, %f0, %f_inv; cvt.rn.bf16.f32 %h1, %f0; cvt.u32.u16 %u_t, %h1; shl.b32 %u_t, %u_t, 16; mov.b32 %f0, %u_t;\n"
+                        "  mul.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %h1, %f0; mov.b32 " ux ", {%h0, %h1};")))))
+      (list (funcall one "%ux0" "%uw0" "%ub0") (funcall one "%ux1" "%uw1" "%ub1")
+            (funcall one "%ux2" "%uw2" "%ub2") (funcall one "%ux3" "%uw3" "%ub3"))))
+
+  ;; Emits 64-bit 1D grid-stride setup into signed %rd_i and %rd_str.
+  (def- emit-grid-stride-init () -> (list str)
+    (list (cat "  mov.u32 %u_bx, %ctaid.x; mov.u32 %u_gx, %nctaid.x; mov.u32 %u_nt, %ntid.x; mov.u32 %u_tx, %tid.x;\n"
+               "  mul.wide.u32 %rd_u0, %u_gx, %u_nt; mov.b64 %rd_str, %rd_u0;\n"
+               "  mul.wide.u32 %rd_u0, %u_bx, %u_nt; cvt.u64.u32 %rd_u1, %u_tx; add.u64 %rd_u0, %rd_u0, %rd_u1; mov.b64 %rd_i, %rd_u0;")))
+
+  ;; Emits accurate FP64 ln(src-d) into dst-d (< 5e-13 max error for positive src-d).
+  (def- emit-ln-f64 ((dst-d str) (src-d str) (d-m str) (d-t str) (d-t2 str) (d-p str)
+                     (rd-b str) (r-e str) (p-tmp str) (lbl str)) -> (list str)
+    (list (cat "  mov.b64 " rd-b ", " src-d "; shr.u64 " rd-b ", " rd-b ", 52; and.b64 " rd-b ", " rd-b ", 2047;\n"
+               "  cvt.s32.u64 " r-e ", " rd-b "; sub.s32 " r-e ", " r-e ", 1023;\n"
+               "  mov.b64 " rd-b ", " src-d "; and.b64 " rd-b ", " rd-b ", 0x000FFFFFFFFFFFFF;\n"
+               "  or.b64 " rd-b ", " rd-b ", 0x3FF0000000000000; mov.b64 " d-m ", " rd-b ";\n"
+               "  setp.lt.f64 " p-tmp ", " d-m ", 0d3FF6A09E667F3BCD; @" p-tmp " bra " lbl "_OK;\n"
+               "  mul.rn.f64 " d-m ", " d-m ", 0d3FE0000000000000; add.s32 " r-e ", " r-e ", 1;\n" lbl "_OK:\n"
+               "  sub.rn.f64 " d-t ", " d-m ", 0d3FF0000000000000; add.rn.f64 " d-p ", " d-m ", 0d3FF0000000000000;\n"
+               "  div.rn.f64 " d-t ", " d-t ", " d-p "; mul.rn.f64 " d-t2 ", " d-t ", " d-t ";\n"
+               "  mov.f64 " d-p ", 0d3FB3B13B13B13B14;\n"
+               "  fma.rn.f64 " d-p ", " d-p ", " d-t2 ", 0d3FB745D1745D1746;\n"
+               "  fma.rn.f64 " d-p ", " d-p ", " d-t2 ", 0d3FBC71C71C71C71C;\n"
+               "  fma.rn.f64 " d-p ", " d-p ", " d-t2 ", 0d3FC2492492492492;\n"
+               "  fma.rn.f64 " d-p ", " d-p ", " d-t2 ", 0d3FC999999999999A;\n"
+               "  fma.rn.f64 " d-p ", " d-p ", " d-t2 ", 0d3FD5555555555555;\n"
+               "  fma.rn.f64 " d-p ", " d-p ", " d-t2 ", 0d3FF0000000000000;\n"
+               "  add.rn.f64 " d-t ", " d-t ", " d-t "; mul.rn.f64 " d-p ", " d-t ", " d-p ";\n"
+               "  cvt.rn.f64.s32 " d-m ", " r-e "; fma.rn.f64 " dst-d ", " d-m ", 0d3FE62E42FEFA39EF, " d-p ";")))
+
+  ;; Emits ad_clip_embed_bf16_kernel and ad_t5_embed_bf16_kernel.
+  (def- emit-embed-kernels () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_clip_embed_bf16_kernel(.param .u64 token_ids, .param .u64 tok_w,\n"
+                       "  .param .u64 pos_w, .param .u64 out, .param .s32 B, .param .s32 S, .param .s32 D) {\n"
+                       "  .reg .pred %p0; .reg .b16 %h0, %h1; .reg .f32 %f0, %f1;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s32 %r_B, %r_S, %r_D, %r_tid;\n"
+                       "  .reg .s64 %rd_i, %rd_n, %rd_str, %rd_S, %rd_D, %rd_bs, %rd_d, %rd_s, %rd_t;\n"
+                       "  .reg .u64 %rd_ids, %rd_tw, %rd_pw, %rd_out, %rd_u0, %rd_u1, %rd_p;\n"
+                       "  ld.param.u64 %rd_ids, [token_ids]; ld.param.u64 %rd_tw, [tok_w]; ld.param.u64 %rd_pw, [pos_w];\n"
+                       "  ld.param.u64 %rd_out, [out]; ld.param.s32 %r_B, [B]; ld.param.s32 %r_S, [S]; ld.param.s32 %r_D, [D];\n"
+                       "  cvt.s64.s32 %rd_n, %r_B; cvt.s64.s32 %rd_S, %r_S; cvt.s64.s32 %rd_D, %r_D;\n"
+                       "  mul.lo.s64 %rd_n, %rd_n, %rd_S; mul.lo.s64 %rd_n, %rd_n, %rd_D;"))
+            (emit-grid-stride-init)
+            (list (cat "CE_LP:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra CE_DN;\n"
+                       "  div.s64 %rd_bs, %rd_i, %rd_D; rem.s64 %rd_d, %rd_i, %rd_D; rem.s64 %rd_s, %rd_bs, %rd_S;\n"
+                       "  shl.b64 %rd_u0, %rd_bs, 2; add.u64 %rd_p, %rd_ids, %rd_u0; ld.global.s32 %r_tid, [%rd_p];\n"
+                       "  cvt.s64.s32 %rd_t, %r_tid; mul.lo.s64 %rd_t, %rd_t, %rd_D; add.s64 %rd_t, %rd_t, %rd_d;\n"
+                       "  shl.b64 %rd_u0, %rd_t, 1; add.u64 %rd_p, %rd_tw, %rd_u0; ld.global.u16 %h0, [%rd_p];\n"
+                       "  mul.lo.s64 %rd_t, %rd_s, %rd_D; add.s64 %rd_t, %rd_t, %rd_d;\n"
+                       "  shl.b64 %rd_u0, %rd_t, 1; add.u64 %rd_p, %rd_pw, %rd_u0; ld.global.u16 %h1, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (ac/emit-bf16-to-f32 "%f1" "%h1" "%u_t")
+            (list (cat "  add.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %h0, %f0;\n"
+                       "  shl.b64 %rd_u0, %rd_i, 1; add.u64 %rd_p, %rd_out, %rd_u0; st.global.u16 [%rd_p], %h0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra CE_LP;\nCE_DN:\n  ret;\n}\n"
+                       ".visible .entry ad_t5_embed_bf16_kernel(.param .u64 token_ids, .param .u64 tok_w,\n"
+                       "  .param .u64 out, .param .s32 B, .param .s32 S, .param .s32 D) {\n"
+                       "  .reg .pred %p0; .reg .b16 %h0;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx; .reg .s32 %r_B, %r_S, %r_D, %r_tid;\n"
+                       "  .reg .s64 %rd_i, %rd_n, %rd_str, %rd_S, %rd_D, %rd_bs, %rd_d, %rd_t;\n"
+                       "  .reg .u64 %rd_ids, %rd_tw, %rd_out, %rd_u0, %rd_u1, %rd_p;\n"
+                       "  ld.param.u64 %rd_ids, [token_ids]; ld.param.u64 %rd_tw, [tok_w]; ld.param.u64 %rd_out, [out];\n"
+                       "  ld.param.s32 %r_B, [B]; ld.param.s32 %r_S, [S]; ld.param.s32 %r_D, [D];\n"
+                       "  cvt.s64.s32 %rd_n, %r_B; cvt.s64.s32 %rd_S, %r_S; cvt.s64.s32 %rd_D, %r_D;\n"
+                       "  mul.lo.s64 %rd_n, %rd_n, %rd_S; mul.lo.s64 %rd_n, %rd_n, %rd_D;"))
+            (emit-grid-stride-init)
+            (list (cat "TE_LP:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra TE_DN;\n"
+                       "  div.s64 %rd_bs, %rd_i, %rd_D; rem.s64 %rd_d, %rd_i, %rd_D;\n"
+                       "  shl.b64 %rd_u0, %rd_bs, 2; add.u64 %rd_p, %rd_ids, %rd_u0; ld.global.s32 %r_tid, [%rd_p];\n"
+                       "  cvt.s64.s32 %rd_t, %r_tid; mul.lo.s64 %rd_t, %rd_t, %rd_D; add.s64 %rd_t, %rd_t, %rd_d;\n"
+                       "  shl.b64 %rd_u0, %rd_t, 1; add.u64 %rd_p, %rd_tw, %rd_u0; ld.global.u16 %h0, [%rd_p];\n"
+                       "  shl.b64 %rd_u0, %rd_i, 1; add.u64 %rd_p, %rd_out, %rd_u0; st.global.u16 [%rd_p], %h0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra TE_LP;\nTE_DN:\n  ret;\n}\n")))))
+
+  ;; Emits ad_layernorm_affine_bf16_kernel (grid-stride rows, 128-bit fast path + scalar fallback).
+  (def- emit-layernorm-affine () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_layernorm_affine_bf16_kernel(.param .u64 x, .param .u64 gamma,\n"
+                       "  .param .u64 beta, .param .u64 y, .param .s64 total_rows, .param .s32 D, .param .f32 eps) {\n"
+                       "  .shared .align 4 .f32 smem[32]; .reg .pred %p0; .reg .b16 %h0, %h1;\n"
+                       "  .reg .u32 %u_D, %u_d8, %u_tid, %u_nt, %u_d, %u_t, %u_adr;\n"
+                       "  .reg .u32 %ux0, %ux1, %ux2, %ux3, %uw0, %uw1, %uw2, %uw3, %ub0, %ub1, %ub2, %ub3;\n"
+                       "  .reg .f32 %f_eps, %f_s, %f_vs, %f_tot, %f_mean, %f_inv, %f0, %f1, %f2, %f_t;\n"
+                       "  .reg .s32 %r_D; .reg .s64 %rd_row, %rd_rows, %rd_gx, %rd_D;\n"
+                       "  .reg .u64 %rd_x, %rd_g, %rd_b, %rd_y, %rd_xr, %rd_yr, %rd_o, %rd_p;\n"
+                       "  ld.param.u64 %rd_x, [x]; ld.param.u64 %rd_g, [gamma]; ld.param.u64 %rd_b, [beta]; ld.param.u64 %rd_y, [y];\n"
+                       "  ld.param.s64 %rd_rows, [total_rows]; ld.param.s32 %r_D, [D]; ld.param.f32 %f_eps, [eps];\n"
+                       "  mov.u32 %u_tid, %tid.x; mov.u32 %u_nt, %ntid.x; mov.u32 %u_t, %ctaid.x; cvt.s64.u32 %rd_row, %u_t;\n"
+                       "  mov.u32 %u_t, %nctaid.x; cvt.s64.u32 %rd_gx, %u_t; mov.b32 %u_D, %r_D; cvt.s64.s32 %rd_D, %r_D;\n"
+                       "ALN_R:\n  setp.ge.s64 %p0, %rd_row, %rd_rows; @%p0 bra ALN_DN;\n"
+                       "  mul.lo.s64 %rd_o, %rd_row, %rd_D; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_xr, %rd_x, %rd_o; add.u64 %rd_yr, %rd_y, %rd_o;\n"
+                       "  mov.f32 %f_s, 0f00000000; mov.f32 %f_vs, 0f00000000;\n"
+                       "  and.b32 %u_t, %u_D, 7; setp.ne.u32 %p0, %u_t, 0; @%p0 bra ALN_SC;\n"
+                       "  or.b64 %rd_o, %rd_xr, %rd_g; or.b64 %rd_o, %rd_o, %rd_b; or.b64 %rd_o, %rd_o, %rd_yr;\n"
+                       "  and.b64 %rd_o, %rd_o, 15; setp.ne.u64 %p0, %rd_o, 0; @%p0 bra ALN_SC;\n"
+                       "  shr.u32 %u_d8, %u_D, 3; mov.u32 %u_d, %u_tid;\nALN_V1:\n"
+                       "  setp.ge.u32 %p0, %u_d, %u_d8; @%p0 bra ALN_VR1;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_p];"))
+            (emit-v4-stat 1)
+            (list "  add.u32 %u_d, %u_d, %u_nt; bra ALN_V1;\nALN_VR1:")
+            (emit-block-sum "%f_s" "%f_tot" "%u_tid" "%u_nt" "%u_t" "%u_adr" "%p0" "%f_t" "ALV1")
+            (list (cat "  cvt.rn.f32.s32 %f0, %r_D; div.rn.f32 %f_mean, %f_tot, %f0; mov.u32 %u_d, %u_tid;\nALN_V2:\n"
+                       "  setp.ge.u32 %p0, %u_d, %u_d8; @%p0 bra ALN_VR2;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_p];"))
+            (emit-v4-stat 2)
+            (list "  add.u32 %u_d, %u_d, %u_nt; bra ALN_V2;\nALN_VR2:")
+            (emit-block-sum "%f_vs" "%f_tot" "%u_tid" "%u_nt" "%u_t" "%u_adr" "%p0" "%f_t" "ALV2")
+            (list (cat "  cvt.rn.f32.s32 %f0, %r_D; div.rn.f32 %f0, %f_tot, %f0; add.f32 %f0, %f0, %f_eps; rsqrt.approx.f32 %f_inv, %f0;\n"
+                       "  mov.u32 %u_d, %u_tid;\nALN_V3:\n  setp.ge.u32 %p0, %u_d, %u_d8; @%p0 bra ALN_RNX;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 4;\n"
+                       "  add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_p];\n"
+                       "  add.u64 %rd_p, %rd_g, %rd_o; ld.global.v4.u32 {%uw0, %uw1, %uw2, %uw3}, [%rd_p];\n"
+                       "  add.u64 %rd_p, %rd_b, %rd_o; ld.global.v4.u32 {%ub0, %ub1, %ub2, %ub3}, [%rd_p];"))
+            (emit-v4-scale t)
+            (list (cat "  add.u64 %rd_p, %rd_yr, %rd_o; st.global.v4.u32 [%rd_p], {%ux0, %ux1, %ux2, %ux3}; add.u32 %u_d, %u_d, %u_nt; bra ALN_V3;\n"
+                       "ALN_SC:\n  mov.u32 %u_d, %u_tid;\nALN_S1:\n  setp.ge.u32 %p0, %u_d, %u_D; @%p0 bra ALN_SR1;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.u16 %h0, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (list "  add.f32 %f_s, %f_s, %f0; add.u32 %u_d, %u_d, %u_nt; bra ALN_S1;\nALN_SR1:")
+            (emit-block-sum "%f_s" "%f_tot" "%u_tid" "%u_nt" "%u_t" "%u_adr" "%p0" "%f_t" "ALS1")
+            (list (cat "  cvt.rn.f32.s32 %f0, %r_D; div.rn.f32 %f_mean, %f_tot, %f0; mov.u32 %u_d, %u_tid;\nALN_S2:\n"
+                       "  setp.ge.u32 %p0, %u_d, %u_D; @%p0 bra ALN_SR2;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.u16 %h0, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (list "  sub.f32 %f0, %f0, %f_mean; fma.rn.f32 %f_vs, %f0, %f0, %f_vs; add.u32 %u_d, %u_d, %u_nt; bra ALN_S2;\nALN_SR2:")
+            (emit-block-sum "%f_vs" "%f_tot" "%u_tid" "%u_nt" "%u_t" "%u_adr" "%p0" "%f_t" "ALS2")
+            (list (cat "  cvt.rn.f32.s32 %f0, %r_D; div.rn.f32 %f0, %f_tot, %f0; add.f32 %f0, %f0, %f_eps; rsqrt.approx.f32 %f_inv, %f0;\n"
+                       "  mov.u32 %u_d, %u_tid;\nALN_S3:\n  setp.ge.u32 %p0, %u_d, %u_D; @%p0 bra ALN_RNX;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1;\n"
+                       "  add.u64 %rd_p, %rd_xr, %rd_o; ld.global.u16 %h0, [%rd_p]; add.u64 %rd_p, %rd_g, %rd_o; ld.global.u16 %h1, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (ac/emit-bf16-to-f32 "%f1" "%h1" "%u_t")
+            (list "  add.u64 %rd_p, %rd_b, %rd_o; ld.global.u16 %h1, [%rd_p];")
+            (ac/emit-bf16-to-f32 "%f2" "%h1" "%u_t")
+            (list (cat "  sub.f32 %f0, %f0, %f_mean; mul.f32 %f0, %f0, %f_inv; fma.rn.f32 %f0, %f0, %f1, %f2; cvt.rn.bf16.f32 %h0, %f0;\n"
+                       "  add.u64 %rd_p, %rd_yr, %rd_o; st.global.u16 [%rd_p], %h0; add.u32 %u_d, %u_d, %u_nt; bra ALN_S3;\n"
+                       "ALN_RNX:\n  add.s64 %rd_row, %rd_row, %rd_gx; bra ALN_R;\nALN_DN:\n  ret;\n}\n")))))
+
+  ;; Emits ad_t5_rmsnorm_bf16_kernel (exact T5LayerNorm mid-BF16 round, 128-bit fast path + scalar fallback).
+  (def- emit-t5-rmsnorm () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_t5_rmsnorm_bf16_kernel(.param .u64 x, .param .u64 w,\n"
+                       "  .param .u64 y, .param .s64 total_rows, .param .s32 D, .param .f32 eps) {\n"
+                       "  .shared .align 4 .f32 smem[32]; .reg .pred %p0; .reg .b16 %h0, %h1;\n"
+                       "  .reg .u32 %u_D, %u_d8, %u_tid, %u_nt, %u_d, %u_t, %u_adr;\n"
+                       "  .reg .u32 %ux0, %ux1, %ux2, %ux3, %uw0, %uw1, %uw2, %uw3, %ub0, %ub1, %ub2, %ub3;\n"
+                       "  .reg .f32 %f_eps, %f_s, %f_tot, %f_inv, %f0, %f1, %f_t;\n"
+                       "  .reg .s32 %r_D; .reg .s64 %rd_row, %rd_rows, %rd_gx, %rd_D;\n"
+                       "  .reg .u64 %rd_x, %rd_w, %rd_y, %rd_xr, %rd_yr, %rd_o, %rd_p;\n"
+                       "  ld.param.u64 %rd_x, [x]; ld.param.u64 %rd_w, [w]; ld.param.u64 %rd_y, [y];\n"
+                       "  ld.param.s64 %rd_rows, [total_rows]; ld.param.s32 %r_D, [D]; ld.param.f32 %f_eps, [eps];\n"
+                       "  mov.u32 %u_tid, %tid.x; mov.u32 %u_nt, %ntid.x; mov.u32 %u_t, %ctaid.x; cvt.s64.u32 %rd_row, %u_t;\n"
+                       "  mov.u32 %u_t, %nctaid.x; cvt.s64.u32 %rd_gx, %u_t; mov.b32 %u_D, %r_D; cvt.s64.s32 %rd_D, %r_D;\n"
+                       "TRN_R:\n  setp.ge.s64 %p0, %rd_row, %rd_rows; @%p0 bra TRN_DN;\n"
+                       "  mul.lo.s64 %rd_o, %rd_row, %rd_D; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_xr, %rd_x, %rd_o; add.u64 %rd_yr, %rd_y, %rd_o;\n"
+                       "  mov.f32 %f_s, 0f00000000; and.b32 %u_t, %u_D, 7; setp.ne.u32 %p0, %u_t, 0; @%p0 bra TRN_SC;\n"
+                       "  or.b64 %rd_o, %rd_xr, %rd_w; or.b64 %rd_o, %rd_o, %rd_yr; and.b64 %rd_o, %rd_o, 15; setp.ne.u64 %p0, %rd_o, 0; @%p0 bra TRN_SC;\n"
+                       "  shr.u32 %u_d8, %u_D, 3; mov.u32 %u_d, %u_tid;\nTRN_V1:\n"
+                       "  setp.ge.u32 %p0, %u_d, %u_d8; @%p0 bra TRN_VR;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 4; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_p];"))
+            (emit-v4-stat 0)
+            (list "  add.u32 %u_d, %u_d, %u_nt; bra TRN_V1;\nTRN_VR:")
+            (emit-block-sum "%f_s" "%f_tot" "%u_tid" "%u_nt" "%u_t" "%u_adr" "%p0" "%f_t" "TRV")
+            (list (cat "  cvt.rn.f32.s32 %f0, %r_D; div.rn.f32 %f0, %f_tot, %f0; add.f32 %f0, %f0, %f_eps; rsqrt.approx.f32 %f_inv, %f0;\n"
+                       "  mov.u32 %u_d, %u_tid;\nTRN_V2:\n  setp.ge.u32 %p0, %u_d, %u_d8; @%p0 bra TRN_RNX;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 4;\n"
+                       "  add.u64 %rd_p, %rd_xr, %rd_o; ld.global.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_p];\n"
+                       "  add.u64 %rd_p, %rd_w, %rd_o; ld.global.v4.u32 {%uw0, %uw1, %uw2, %uw3}, [%rd_p];"))
+            (emit-v4-scale nil)
+            (list (cat "  add.u64 %rd_p, %rd_yr, %rd_o; st.global.v4.u32 [%rd_p], {%ux0, %ux1, %ux2, %ux3}; add.u32 %u_d, %u_d, %u_nt; bra TRN_V2;\n"
+                       "TRN_SC:\n  mov.u32 %u_d, %u_tid;\nTRN_S1:\n  setp.ge.u32 %p0, %u_d, %u_D; @%p0 bra TRN_SR;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_p, %rd_xr, %rd_o; ld.global.u16 %h0, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (list "  fma.rn.f32 %f_s, %f0, %f0, %f_s; add.u32 %u_d, %u_d, %u_nt; bra TRN_S1;\nTRN_SR:")
+            (emit-block-sum "%f_s" "%f_tot" "%u_tid" "%u_nt" "%u_t" "%u_adr" "%p0" "%f_t" "TRS")
+            (list (cat "  cvt.rn.f32.s32 %f0, %r_D; div.rn.f32 %f0, %f_tot, %f0; add.f32 %f0, %f0, %f_eps; rsqrt.approx.f32 %f_inv, %f0;\n"
+                       "  mov.u32 %u_d, %u_tid;\nTRN_S2:\n  setp.ge.u32 %p0, %u_d, %u_D; @%p0 bra TRN_RNX;\n"
+                       "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1;\n"
+                       "  add.u64 %rd_p, %rd_xr, %rd_o; ld.global.u16 %h0, [%rd_p]; add.u64 %rd_p, %rd_w, %rd_o; ld.global.u16 %h1, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (ac/emit-bf16-to-f32 "%f1" "%h1" "%u_t")
+            (list (cat "  mul.f32 %f0, %f0, %f_inv; cvt.rn.bf16.f32 %h0, %f0;"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (list (cat "  mul.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %h0, %f0;\n"
+                       "  add.u64 %rd_p, %rd_yr, %rd_o; st.global.u16 [%rd_p], %h0; add.u32 %u_d, %u_d, %u_nt; bra TRN_S2;\n"
+                       "TRN_RNX:\n  add.s64 %rd_row, %rd_row, %rd_gx; bra TRN_R;\nTRN_DN:\n  ret;\n}\n")))))
+
+  ;; Emits ad_quick_gelu_inplace_bf16_kernel and ad_t5_geglu_bf16_kernel.
+  (def- emit-act-kernels () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_quick_gelu_inplace_bf16_kernel(.param .u64 x, .param .s64 n) {\n"
+                       "  .reg .pred %p0; .reg .b16 %h0; .reg .f32 %f_v, %f_e;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s64 %rd_i, %rd_n, %rd_str;\n"
+                       "  .reg .u64 %rd_x, %rd_u0, %rd_u1, %rd_p;\n"
+                       "  ld.param.u64 %rd_x, [x]; ld.param.s64 %rd_n, [n];"))
+            (emit-grid-stride-init)
+            (list (cat "QG_LP:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra QG_DN;\n"
+                       "  shl.b64 %rd_u0, %rd_i, 1; add.u64 %rd_p, %rd_x, %rd_u0; ld.global.u16 %h0, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f_v" "%h0" "%u_t")
+            (list "  mul.f32 %f_e, %f_v, 0fBFD9DB23;")
+            (ac/emit-expf-f32 "%f_e" "%f_e")
+            (list (cat "  add.f32 %f_e, %f_e, 0f3F800000; div.rn.f32 %f_v, %f_v, %f_e; cvt.rn.bf16.f32 %h0, %f_v;\n"
+                       "  st.global.u16 [%rd_p], %h0; add.s64 %rd_i, %rd_i, %rd_str; bra QG_LP;\nQG_DN:\n  ret;\n}\n"
+                       ".visible .entry ad_t5_geglu_bf16_kernel(.param .u64 a_inout, .param .u64 b, .param .s64 n) {\n"
+                       "  .reg .pred %p0, %p1; .reg .b16 %h0, %h1; .reg .f32 %f_a, %f_b, %f_c, %f_y, %f0, %f1, %f2;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s64 %rd_i, %rd_n, %rd_str;\n"
+                       "  .reg .u64 %rd_a, %rd_b, %rd_u0, %rd_u1, %rd_pa, %rd_pb;\n"
+                       "  ld.param.u64 %rd_a, [a_inout]; ld.param.u64 %rd_b, [b]; ld.param.s64 %rd_n, [n];"))
+            (emit-grid-stride-init)
+            (list (cat "GG_LP:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra GG_DN;\n"
+                       "  shl.b64 %rd_u0, %rd_i, 1; add.u64 %rd_pa, %rd_a, %rd_u0; add.u64 %rd_pb, %rd_b, %rd_u0;\n"
+                       "  ld.global.u16 %h0, [%rd_pa]; ld.global.u16 %h1, [%rd_pb];"))
+            (ac/emit-bf16-to-f32 "%f_a" "%h0" "%u_t")
+            (ac/emit-bf16-to-f32 "%f_b" "%h1" "%u_t")
+            (list "  mul.f32 %f0, %f_a, %f_a; mul.f32 %f0, %f0, %f_a; fma.rn.f32 %f0, %f0, 0f3D372713, %f_a; mul.f32 %f_c, %f0, 0f3F4C422A;")
+            (ac/emit-tanhf-f32 "%f_y" "%f_c" "%f0" "%f1" "%f2" "%p1")
+            (list "  mul.f32 %f_a, %f_a, 0f3F000000; add.f32 %f_y, %f_y, 0f3F800000; mul.f32 %f_y, %f_a, %f_y; cvt.rn.bf16.f32 %h0, %f_y;")
+            (ac/emit-bf16-to-f32 "%f_y" "%h0" "%u_t")
+            (list (cat "  mul.f32 %f_y, %f_y, %f_b; cvt.rn.bf16.f32 %h0, %f_y; st.global.u16 [%rd_pa], %h0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra GG_LP;\nGG_DN:\n  ret;\n}\n")))))
+
+  ;; Emits ad_clip_pool_eos_bf16_kernel and ad_build_t5_bucket_lut_kernel.
+  (def- emit-pool-and-lut () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_clip_pool_eos_bf16_kernel(.param .u64 hidden, .param .u64 token_ids,\n"
+                       "  .param .u64 pooled_out, .param .s32 B, .param .s32 S, .param .s32 D, .param .s32 eos_token_id) {\n"
+                       "  .shared .align 4 .s32 s_pos; .reg .pred %p0; .reg .b16 %h0;\n"
+                       "  .reg .u32 %u_tx, %u_nt, %u_bx, %u_adr;\n"
+                       "  .reg .s32 %r_b, %r_B, %r_S, %r_D, %r_eos, %r_ch, %r_best, %r_s, %r_v, %r_pos, %r_d;\n"
+                       "  .reg .s64 %rd_b, %rd_S, %rd_D, %rd_o;\n"
+                       "  .reg .u64 %rd_hid, %rd_ids, %rd_out, %rd_ir, %rd_sr, %rd_dr, %rd_u0, %rd_p;\n"
+                       "  mov.u32 %u_bx, %ctaid.x; mov.b32 %r_b, %u_bx; ld.param.s32 %r_B, [B];\n"
+                       "  setp.ge.s32 %p0, %r_b, %r_B; @%p0 bra CP_DN;\n"
+                       "  ld.param.u64 %rd_hid, [hidden]; ld.param.u64 %rd_ids, [token_ids]; ld.param.u64 %rd_out, [pooled_out];\n"
+                       "  ld.param.s32 %r_S, [S]; ld.param.s32 %r_D, [D]; ld.param.s32 %r_eos, [eos_token_id];\n"
+                       "  mov.u32 %u_tx, %tid.x; mov.u32 %u_nt, %ntid.x; cvt.s64.s32 %rd_b, %r_b; cvt.s64.s32 %rd_S, %r_S; cvt.s64.s32 %rd_D, %r_D;\n"
+                       "  setp.ne.u32 %p0, %u_tx, 0; @%p0 bra CP_SYNC;\n"
+                       "  mul.lo.s64 %rd_o, %rd_b, %rd_S; shl.b64 %rd_u0, %rd_o, 2; add.u64 %rd_ir, %rd_ids, %rd_u0;\n"
+                       "  sub.s32 %r_ch, %r_S, 1; setp.ne.s32 %p0, %r_eos, 2; @%p0 bra CP_EQ;\n"
+                       "  ld.global.s32 %r_best, [%rd_ir]; mov.s32 %r_ch, 0; mov.s32 %r_s, 1;\nCP_AM:\n"
+                       "  setp.ge.s32 %p0, %r_s, %r_S; @%p0 bra CP_ST;\n"
+                       "  cvt.s64.s32 %rd_o, %r_s; shl.b64 %rd_u0, %rd_o, 2; add.u64 %rd_p, %rd_ir, %rd_u0; ld.global.s32 %r_v, [%rd_p];\n"
+                       "  setp.le.s32 %p0, %r_v, %r_best; @%p0 bra CP_AMN; mov.s32 %r_best, %r_v; mov.s32 %r_ch, %r_s;\n"
+                       "CP_AMN:\n  add.s32 %r_s, %r_s, 1; bra CP_AM;\nCP_EQ:\n  mov.s32 %r_s, 0;\nCP_EL:\n"
+                       "  setp.ge.s32 %p0, %r_s, %r_S; @%p0 bra CP_ST;\n"
+                       "  cvt.s64.s32 %rd_o, %r_s; shl.b64 %rd_u0, %rd_o, 2; add.u64 %rd_p, %rd_ir, %rd_u0; ld.global.s32 %r_v, [%rd_p];\n"
+                       "  setp.ne.s32 %p0, %r_v, %r_eos; @%p0 bra CP_ELN; mov.s32 %r_ch, %r_s; bra CP_ST;\n"
+                       "CP_ELN:\n  add.s32 %r_s, %r_s, 1; bra CP_EL;\nCP_ST:\n"
+                       "  mov.u32 %u_adr, s_pos; st.shared.s32 [%u_adr], %r_ch;\nCP_SYNC:\n"
+                       "  bar.sync 0; mov.u32 %u_adr, s_pos; ld.shared.s32 %r_pos, [%u_adr];\n"
+                       "  cvt.s64.s32 %rd_o, %r_pos; mad.lo.s64 %rd_o, %rd_b, %rd_S, %rd_o; mul.lo.s64 %rd_o, %rd_o, %rd_D;\n"
+                       "  shl.b64 %rd_u0, %rd_o, 1; add.u64 %rd_sr, %rd_hid, %rd_u0;\n"
+                       "  mul.lo.s64 %rd_o, %rd_b, %rd_D; shl.b64 %rd_u0, %rd_o, 1; add.u64 %rd_dr, %rd_out, %rd_u0;\n"
+                       "  mov.b32 %r_d, %u_tx;\nCP_LP:\n  setp.ge.s32 %p0, %r_d, %r_D; @%p0 bra CP_DN;\n"
+                       "  cvt.s64.s32 %rd_o, %r_d; shl.b64 %rd_u0, %rd_o, 1;\n"
+                       "  add.u64 %rd_p, %rd_sr, %rd_u0; ld.global.u16 %h0, [%rd_p];\n"
+                       "  add.u64 %rd_p, %rd_dr, %rd_u0; st.global.u16 [%rd_p], %h0;\n"
+                       "  add.s32 %r_d, %r_d, %u_nt; bra CP_LP;\nCP_DN:\n  ret;\n}\n"
+                       ".visible .entry ad_build_t5_bucket_lut_kernel(.param .u64 lut, .param .s32 S,\n"
+                       "  .param .s32 num_buckets, .param .s32 max_distance) {\n"
+                       "  .reg .pred %p0; .reg .u32 %u_bx, %u_nt, %u_tx;\n"
+                       "  .reg .s32 %r_idx, %r_S, %r_tot, %r_nb, %r_md, %r_ret, %r_half, %r_n, %r_me, %r_val, %r_lim, %r_e;\n"
+                       "  .reg .f64 %d_n, %d_me, %d_md, %d_num, %d_den, %d_r, %d_m, %d_t, %d_t2, %d_p;\n"
+                       "  .reg .u64 %rd_lut, %rd_b, %rd_o, %rd_p;\n"
+                       "  mov.u32 %u_bx, %ctaid.x; mov.u32 %u_nt, %ntid.x; mov.u32 %u_tx, %tid.x; mad.lo.u32 %u_tx, %u_bx, %u_nt, %u_tx;\n"
+                       "  mov.b32 %r_idx, %u_tx; ld.param.s32 %r_S, [S]; shl.b32 %r_tot, %r_S, 1; sub.s32 %r_tot, %r_tot, 1;\n"
+                       "  setp.ge.s32 %p0, %r_idx, %r_tot; @%p0 bra BL_DN;\n"
+                       "  ld.param.u64 %rd_lut, [lut]; ld.param.s32 %r_nb, [num_buckets]; ld.param.s32 %r_md, [max_distance];\n"
+                       "  sub.s32 %r_n, %r_S, 1; sub.s32 %r_n, %r_idx, %r_n; mov.s32 %r_ret, 0; div.s32 %r_half, %r_nb, 2;\n"
+                       "  setp.le.s32 %p0, %r_n, 0; @%p0 bra BL_NEG; add.s32 %r_ret, %r_ret, %r_half; bra BL_ABS;\n"
+                       "BL_NEG:\n  neg.s32 %r_n, %r_n;\nBL_ABS:\n  div.s32 %r_me, %r_half, 2;\n"
+                       "  setp.ge.s32 %p0, %r_n, %r_me; @%p0 bra BL_LOG; add.s32 %r_ret, %r_ret, %r_n; bra BL_ST;\nBL_LOG:\n"
+                       "  cvt.rn.f64.s32 %d_n, %r_n; cvt.rn.f64.s32 %d_me, %r_me; cvt.rn.f64.s32 %d_md, %r_md;\n"
+                       "  div.rn.f64 %d_n, %d_n, %d_me; div.rn.f64 %d_md, %d_md, %d_me;"))
+            (emit-ln-f64 "%d_num" "%d_n" "%d_m" "%d_t" "%d_t2" "%d_p" "%rd_b" "%r_e" "%p0" "BL1")
+            (emit-ln-f64 "%d_den" "%d_md" "%d_m" "%d_t" "%d_t2" "%d_p" "%rd_b" "%r_e" "%p0" "BL2")
+            (list (cat "  div.rn.f64 %d_r, %d_num, %d_den; sub.s32 %r_lim, %r_half, %r_me; cvt.rn.f64.s32 %d_m, %r_lim;\n"
+                       "  mul.rn.f64 %d_r, %d_r, %d_m; cvt.rzi.s32.f64 %r_val, %d_r; add.s32 %r_val, %r_me, %r_val;\n"
+                       "  sub.s32 %r_lim, %r_half, 1; min.s32 %r_val, %r_val, %r_lim; add.s32 %r_ret, %r_ret, %r_val;\n"
+                       "BL_ST:\n  cvt.s64.s32 %rd_o, %r_idx; add.u64 %rd_p, %rd_lut, %rd_o; st.global.s8 [%rd_p], %r_ret;\n"
+                       "BL_DN:\n  ret;\n}\n")))))
+
+  ;; Returns all 8 CLIP-L and T5-XXL text encoder PTX 7.0 sm_80 kernel lines.
+  (def emit-diff-text-ptx () -> (list str)
+    (pu/cat-lines
+      (list (emit-embed-kernels)
+            (emit-layernorm-affine)
+            (emit-t5-rmsnorm)
+            (emit-act-kernels)
+            (emit-pool-and-lut)))))

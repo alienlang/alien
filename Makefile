@@ -1376,15 +1376,11 @@ HOST_CXX ?= clang++
 
 check-diffusion: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	if command -v $(HOST_CXX) >/dev/null 2>&1; then \
-	  $(MAKE) -C ext/ml/diffusion HOST_CXX=$(HOST_CXX) test-host; \
-	else \
-	  echo "[SKIP] check-diffusion test-host: $(HOST_CXX) not found in PATH"; \
-	fi; \
 	if command -v cc >/dev/null 2>&1; then \
-	  $(MAKE) -C ext/ml/diffusion test-aln test-interpose; \
+	  $(MAKE) -C ext/ml/diffusion test-host test-aln test-interpose; \
+	  ./build/alien-run --lib-dir lib tests/ml/m36_diffusion_cuda_pure_aln_test.aln; \
 	else \
-	  echo "[SKIP] check-diffusion test-aln/test-interpose: cc not found in PATH"; \
+	  echo "[SKIP] check-diffusion host/aln/m36: cc not found in PATH"; \
 	fi; \
 	if command -v lean >/dev/null 2>&1; then \
 	  $(MAKE) --no-print-directory verify-diffusion; \
