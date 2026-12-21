@@ -1288,13 +1288,18 @@
     ((or (equal tv "aarch64-apple-darwin") (equal tv "arm64-apple-darwin")) "aarch64-apple-darwin")
     ((or (equal tv "aarch64-apple-ios") (equal tv "arm64-apple-ios")) "aarch64-apple-ios")
     ((or (equal tv "aarch64-apple-ios-sim") (equal tv "arm64-apple-ios-sim")) "aarch64-apple-ios-sim")
-    ((or (equal tv "aarch64-none") (equal tv "arm64-none") (equal tv "aarch64-unknown-none") (equal tv "aarch64-none-elf")) "aarch64-none")
+    ((or (equal tv "aarch64-none") (equal tv "arm64-none")
+         (equal tv "aarch64-unknown-none") (equal tv "aarch64-none-elf"))
+     "aarch64-none")
+    ((or (equal tv "aarch64-apple-none") (equal tv "arm64-apple-none") (equal tv "aarch64-apple-none-macho"))
+     "aarch64-apple-none")
     (t nil)))
 
-;; True when `tv` is an Apple AArch64 target (`darwin`, `ios`, or `ios-sim`).
+;; True when `tv` is an Apple AArch64 target (`darwin`, `ios`, `ios-sim`, or `aarch64-apple-none`).
 (def xav-target-apple-a64-p ((tv any)) -> bool
   (let ((ct (xav-canon-a64-target tv)))
-    (or (equal ct "aarch64-apple-darwin") (equal ct "aarch64-apple-ios") (equal ct "aarch64-apple-ios-sim"))))
+    (or (equal ct "aarch64-apple-darwin") (equal ct "aarch64-apple-ios")
+        (equal ct "aarch64-apple-ios-sim") (equal ct "aarch64-apple-none"))))
 
 ;; Validate the optional 6th element `(a64-target <triple> <minos-or-empty>)` of an `xa-air-a64-mir-dump-v2` root.
 (def xav-a64-dump-target-elem-p (el) -> bool

@@ -6,26 +6,14 @@
 ;;; Multi-Target Object (.o) Compiler Driver (x86-64/AArch64 ELF64 & Apple Mach-O)
 ;;; ============================================================================
 
-;; Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
-(def- xa-obj-parse-ver-parts (s i n cur parts)
-  (if (fx>= i n)
-    (reverse (cons cur parts))
-    (let ((c (char-code-at s i)))
-      (if (fx= c 46)
-        (xa-obj-parse-ver-parts s (fx+ i 1) n 0 (cons cur parts))
-        (xa-obj-parse-ver-parts s (fx+ i 1) n (fx+ (fx* cur 10) (fx- c 48)) parts)))))
-;; Convert an optional version string ("14.0" / "17.2.1") or integer into Mach-O packed u32 version.
+;; Convert an optional version string ("14.0" / "17.2.1") or integer into Mach-O packed u32 version,
+;; failing closed via `xa-fs-validate-apple-ver` on malformed non-empty strings.
 (def xa-obj-parse-ver (v)
   (cond
     ((null v) 0)
     ((numberp v) v)
-    ((or (not (stringp v)) (fx= (len v) 0)) 0)
-    (t
-     (let* ((ps (xa-obj-parse-ver-parts v 0 (len v) 0 nil))
-            (maj (if (pairp ps) (car ps) 0))
-            (min (if (and (pairp ps) (pairp (cdr ps))) (car (cdr ps)) 0))
-            (pat (if (and (pairp ps) (pairp (cdr ps)) (pairp (cdr (cdr ps)))) (car (cdr (cdr ps))) 0)))
-       (xa-macho-pack-ver maj min pat)))))
+    ((and (stringp v) (fx= (len v) 0)) 0)
+    (t (xa-fs-validate-apple-ver v "--minos/--sdk-version"))))
 ;; Extract lowercased alien-fn names from export-c declarations so tree-shaking retains all C-exported roots.
 (def xa-obj-export-fn-names (exps acc)
   (if (null exps)
@@ -2308,8 +2296,13 @@
              ((not (null (get opts "opt-notes-debug-map"))) (error "opt-notes: duplicate flag --opt-notes-debug-map"))
              ((null rest) (error "opt-notes: missing value for --opt-notes-debug-map"))
              (t (xa-obj-cli-parse (cdr rest) (put opts "opt-notes-debug-map" (xa-on-check-val a (car rest)))))))
-          ((equal a "--minos") (xa-obj-cli-parse (cdr rest) (put opts "minos" (car rest))))
-          ((equal a "--sdk-version") (xa-obj-cli-parse (cdr rest) (put opts "sdk-version" (car rest))))
+          ((or (equal a "--minos") (equal a "--sdk-version"))
+           (let ((k (sub a 2 (len a))))
+             (cond
+               ((not (null (get opts k))) (error (cat "xa-compile-air-obj-cli: duplicate " a)))
+               ((null rest) (error (cat "xa-compile-air-obj-cli: missing " a " value")))
+               (t (let ((_ (xa-fs-validate-apple-ver (car rest) a)))
+                    (xa-obj-cli-parse (cdr rest) (put opts k (car rest))))))))
           ((equal a "-O0") (xa-obj-cli-parse rest (put opts "o2" 'o0)))
           ((equal a "-O1") (xa-obj-cli-parse rest (put opts "o2" nil)))
           ((equal a "-O2") (xa-obj-cli-parse rest (put opts "o2" t)))
@@ -2524,6 +2517,8 @@
          (on-orig (get opts "opt-notes-origins"))
          (minos (get opts "minos"))
          (sdk (get opts "sdk-version"))
+         (_mchk2 (if (null minos) 0 (xa-fs-validate-apple-ver minos "--minos")))
+         (_schk2 (if (null sdk) 0 (xa-fs-validate-apple-ver sdk "--sdk-version")))
          (caps (get opts "caps"))
          (shk (not (null (get opts "shake"))))
          (o2 (if fs-p (cons 'fs (get opts "o2")) (get opts "o2")))
