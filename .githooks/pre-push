@@ -37,7 +37,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 if git -c core.hooksPath=/dev/null cat-file -e "${TRUSTED_SHA}:tools/scripts/check_pre_push.aln" 2>/dev/null; then
   TRUSTED_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prepush-trusted-XXXXXX")
-  git -c core.hooksPath=/dev/null archive "$TRUSTED_SHA" -- lib tools/scripts/check_pre_push.aln | tar -xf - -C "$TRUSTED_DIR"
+  git -c core.hooksPath=/dev/null archive "$TRUSTED_SHA" -- lib tools/scripts | tar -xf - -C "$TRUSTED_DIR"
   GATE_LIB="$TRUSTED_DIR/lib"
   GATE_SCRIPT="$TRUSTED_DIR/tools/scripts/check_pre_push.aln"
 elif [ -f "$HOOK_DIR/tools/scripts/check_pre_push.aln" ] && [ -d "$HOOK_DIR/lib" ]; then
