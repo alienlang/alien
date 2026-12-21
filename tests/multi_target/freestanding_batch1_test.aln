@@ -1,0 +1,1027 @@
+#!/usr/bin/env alien-run
+;; P0 Batch 1 end-to-end test suite for `--lib --freestanding`:
+;;   1. Stack-passed C-ABI GPR/FP args (>6 x86-64 SysV, >8 AArch64 AAPCS64, up to 16 mixed args)
+;;   2. Unboxed TBI-safe `ffi-read-ptr` / `ffi-write-ptr` (x86-64, AArch64, Wasm32)
+;;   3. Full 64-bit `i64`/`u64` freestanding params, returns, wrapping ops & comparisons
+;;   4. Overlapping `ffi-memmove` across x86-64, AArch64, Wasm32, AIR eval, and zero-UND freestanding
+;;   5. `-Os` inline FFI read/write diet and minimal callee-saved trampolines
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one pass/fail assertion with optional diagnostic detail.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg (if (fx> (len detail) 0) (cat " :: " detail) ""))) (fx+ fail 1))))
+
+;; Locate `ld.lld` in PATH or common toolchain locations.
+(def- find-lld () -> (? str) (!fs-ro !exec)
+  (or (sh/which "ld.lld") (sh/which "lld")
+      (let* ((home (sh/getenv-or "HOME" ""))
+             (r (sh/exec-cmd (list "sh" "-c"
+                  (cat "for p in /usr/bin/ld.lld /usr/local/bin/ld.lld "
+                       home "/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/ld.lld; do "
+                       "[ -x \"$p\" ] && echo \"$p\" && exit 0; done")) "")))
+        (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (s/trim (at r 1)) nil))))
+
+;; Locate `qemu-aarch64` in PATH or `$HOME/bin`.
+(def- find-qemu-a64 () -> (? str) (!fs-ro !exec)
+  (or (sh/find-qemu-aarch64)
+      (let ((p (cat (sh/getenv-or "HOME" "") "/bin/qemu-aarch64")))
+        (if (sh/file-p p) p nil))))
+
+;; Read little-endian unsigned 32-bit integer from binary string `b` at byte offset `off`.
+(def- rd-u32 ((b str) (off i64)) -> i64
+  (fxor (byte b off)
+    (fxor (fxshl (byte b (fx+ off 1)) 8)
+      (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24)))))
+
+;; Count `N_UNDF` entries in Mach-O64 `nlist_64` table starting at `soff` (`i..nsyms`).
+(def- macho-count-und ((b str) (soff i64) (i i64) (nsyms i64) (u i64)) -> i64
+  (if (fx>= i nsyms) u
+    (let ((nty (fxand (byte b (fx+ soff (fx+ (fx* i 16) 4))) 14)))
+      (macho-count-und b soff (fx+ i 1) nsyms (if (fx= nty 0) (fx+ u 1) u)))))
+
+;; Walk Mach-O64 load commands starting at `off` (`i..ncmds`) to locate `LC_SYMTAB` (`cmd == 2`) and count `N_UNDF`.
+(def- macho-walk-lc ((b str) (off i64) (i i64) (ncmds i64)) -> i64
+  (if (or (fx>= i ncmds) (fx> (fx+ off 8) (len b))) -1
+    (let ((cmd (rd-u32 b off)) (csz (rd-u32 b (fx+ off 4))))
+      (if (fx= cmd 2)
+        (macho-count-und b (rd-u32 b (fx+ off 8)) 0 (rd-u32 b (fx+ off 12)) 0)
+        (macho-walk-lc b (fx+ off csz) (fx+ i 1) ncmds)))))
+
+;; Count undefined (`UND`) symbols in an ELF64 (via `nm -u`) or Mach-O64 (direct `LC_SYMTAB` parse) `.o` file.
+(def- count-und ((obj str)) -> i64 (!fs-ro !exec)
+  (let ((b (read-file obj)))
+    (if (and (fx>= (len b) 32) (fx= (rd-u32 b 0) 4277009103))
+      (macho-walk-lc b 32 0 (rd-u32 b 16))
+      (let ((r (sh/exec-cmd (list "nm" "-u" obj) "")))
+        (if (not (fx= (at r 0) 0)) -1
+          (let ((t (s/trim (at r 1))))
+            (if (fx= (len t) 0) 0 (len (s/split-lines t)))))))))
+
+;; Extract `.text` section byte size from an ELF64 `.o` using `readelf -S`.
+(def- elf-text-bytes ((obj str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c"
+             "readelf -S \"$1\" | awk '/\\.text/{getline; print strtonum(\"0x\"$1); exit}'" "sh" obj) "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
+      (int (s/trim (at r 1))) -1)))
+
+;; Check whether `nm` symbol list of `obj` contains substring `needle`.
+(def- obj-has-sym-p ((obj str) (needle str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list "nm" obj) "")))
+    (and (fx= (at r 0) 0) (s/contains (at r 1) needle))))
+
+;; Compile and run an AArch64 `-nostdlib -static` C harness against `obj` under `qemu-aarch64` (with `ulimit -c 0` so trap tests never dump core files).
+(def- run-a64-nostdlib ((clang str) (lld str) (qa str) (cs str) (obj str) (exe str)) -> (vec any) !exec
+  (let ((lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector"
+              "-nostdlib" "-static" (cat "-fuse-ld=" lld) "-Wl,-e,_start" cs obj "-o" exe) "")))
+    (if (not (fx= (at lr 0) 0)) (vec 1 "" (cat "link: " (at lr 2)))
+      (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "sh" qa exe) ""))))
+
+;; Compile `src` across native freestanding targets in `tgts` and verify exit 0 + `0` UND on every object.
+(def- check-targets-0und ((alien str) (src str) (wd str) (pfx str) (opt str) (tgts (list str)) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (if (null tgts) fail
+    (let* ((tgt (car tgts))
+           (obj (cat wd "/" pfx "_" tgt "_" (sub opt 1 (len opt)) ".o"))
+           (cr (sh/exec-cmd (list alien "--target" tgt "--lib" "--freestanding" opt "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" obj) ""))
+           (und (if (fx= (at cr 0) 0) (count-und obj) -1))
+           (f1 (chk (and (fx= (at cr 0) 0) (fx= und 0))
+                 (cat pfx " " tgt " " opt ": compiles (--verify-ir) with 0 UND")
+                 (cat "rc=" (str (at cr 0)) " und=" (str und) " " (at cr 2)) fail)))
+      (check-targets-0und alien src wd pfx opt (cdr tgts) f1))))
+
+;; Build C harness for Feature 1 (7/9/12/10-FP/16-mixed stack-passed args) for hosted x86-64 (`hosted-p = t`) or AArch64 `-nostdlib`.
+(def- mk-stk-c ((hosted-p bool)) -> str
+  (cat (if hosted-p "#include <stdint.h>\n" "typedef long long int64_t; typedef unsigned long long uint64_t; typedef int int32_t; typedef unsigned int uint32_t;\nstatic inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n")
+       "extern int64_t sum7_gpr(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+       "extern int64_t sum9_gpr(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+       "extern double sum10_fp(double,double,double,double,double,double,double,double,double,double);\n"
+       "extern double mix12(void*,int64_t,uint64_t,int32_t,uint32_t,int64_t,void*,int64_t,double,float,double,float);\n"
+       "extern double mix16(void*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,double,double,double,double,double,double,float);\n"
+       (if hosted-p "int main(void){\n" "void _start(void){\n")
+       "  unsigned char b1[8]={11,0,0,0,0,0,0,0}, b2[8]={29,0,0,0,0,0,0,0};\n"
+       "  int rc=0;\n"
+       "  if(sum7_gpr(1,2,3,4,5,6,7)!=28) rc=1;\n"
+       "  else if(sum9_gpr(1,2,3,4,5,6,7,8,9)!=45) rc=2;\n"
+       "  else if(sum10_fp(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0)!=55.0) rc=3;\n"
+       "  else if(mix12(b1,10,20ULL,-5,30U,40,b2,50,1.5,2.5f,3.5,4.5f)!=186.0) rc=4;\n"
+       "  else if(mix16(b1,1,2,3,4,5,6,7,8,0.5,1.5,2.5,3.5,4.5,5.5,6.5f)!=80.5) rc=5;\n"
+       (if hosted-p "  return rc;\n}\n" "  ex(rc);\n}\n")))
+
+;; Feature 1: Stack-passed C-ABI GPR/FP args (7/9 GPR, 10 FP, 12 & 16 mixed, plus fail-closed >16 and Win64).
+(def- test-stack-args ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/stk.aln"))
+         (_w (write-file src
+               (cat "(def sum7-gpr ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64))\n"
+                    "  (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) g)))\n"
+                    "(def sum9-gpr ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (k i64))\n"
+                    "  (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ (fx+ e f) (fx+ g h)) k)))\n"
+                    "(def sum10-fp ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64) (m f64))\n"
+                    "  (f64+ (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h))) (f64+ k m)))\n"
+                    "(def mix12 ((p1 int) (a i64) (u int) (i3 i64) (u3 i64) (b i64) (p2 int) (c i64) (f0 f64) (f1 f64) (f2 f64) (f3 f64)) !ffi\n"
+                    "  (ffi-write-u64 p1 0 (u64+ u 0))\n"
+                    "  (let* ((v1 (ffi-read-u8 p1 0)) (v2 (ffi-read-u8 p2 0))\n"
+                    "         (isum (fx+ (fx+ (fx+ v1 v2) (fx+ a b)) (fx+ (fx+ i3 u3) c)))\n"
+                    "         (fsum (f64+ (f64+ f0 f1) (f64+ f2 f3))))\n"
+                    "    (f64+ (f64 isum) fsum)))\n"
+                    "(def mix16 ((p int) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64)) !ffi\n"
+                    "  (let ((isum (fx+ (ffi-read-u8 p 0) (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))))\n"
+                    "        (fsum (f64+ (f64+ (f64+ x0 x1) (f64+ x2 x3)) (f64+ (f64+ x4 x5) x6))))\n"
+                    "    (f64+ (f64 isum) fsum)))\n"
+                    "(export-c \"sum7_gpr\" sum7-gpr ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)\n"
+                    "(export-c \"sum9_gpr\" sum9-gpr ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (k i64)) -> i64)\n"
+                    "(export-c \"sum10_fp\" sum10-fp ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64) (m f64)) -> f64)\n"
+                    "(export-c \"mix12\" mix12 ((p1 c-ptr) (a i64) (u u64) (i3 i32) (u3 u32) (b i64) (p2 c-ptr) (c i64) (f0 f64) (f1 f32) (f2 f64) (f3 f32)) -> f64)\n"
+                    "(export-c \"mix16\" mix16 ((p c-ptr) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f32)) -> f64)\n")))
+         (tgts '("x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios"))
+         (f1 (->> fail
+               (check-targets-0und alien src wd "stk" "-O2" tgts)
+               (check-targets-0und alien src wd "stk" "-Os" '("x86-64-linux" "aarch64-linux"))))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (stringp cc)
+               (let* ((cs (cat wd "/stk_x64.c")) (_wc (write-file cs (mk-stk-c t)))
+                      (ex2 (cat wd "/stk_x64_o2")) (exs (cat wd "/stk_x64_os"))
+                      (l2 (sh/exec-cmd (list cc "-O2" cs (cat wd "/stk_x86-64-linux_O2.o") "-o" ex2) ""))
+                      (r2 (if (fx= (at l2 0) 0) (sh/exec-cmd (list ex2) "") (vec 1 "" (at l2 2))))
+                      (ls (sh/exec-cmd (list cc "-O2" cs (cat wd "/stk_x86-64-linux_Os.o") "-o" exs) ""))
+                      (rs (if (fx= (at ls 0) 0) (sh/exec-cmd (list exs) "") (vec 1 "" (at ls 2)))))
+                 (chk (and (fx= (at r2 0) 0) (fx= (at rs 0) 0))
+                   "stack-args x86-64 live exec (-O2 & -Os): 7/9 GPR, 10 FP, 12 & 16 mixed args exact"
+                   (cat "o2=" (str (at r2 0)) " os=" (str (at rs 0)) " " (at r2 2) (at rs 2)) f1))
+               (progn (print "  [SKIP] stack-args x86-64 live exec: gcc/clang not found") f1)))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64))
+         (f3 (if (and (stringp clang) (stringp lld) (stringp qa))
+               (let* ((cs (cat wd "/stk_a64.c")) (_wc (write-file cs (mk-stk-c nil)))
+                      (r2 (run-a64-nostdlib clang lld qa cs (cat wd "/stk_aarch64-linux_O2.o") (cat wd "/stk_a64_o2")))
+                      (rs (run-a64-nostdlib clang lld qa cs (cat wd "/stk_aarch64-linux_Os.o") (cat wd "/stk_a64_os"))))
+                 (chk (and (fx= (at r2 0) 0) (fx= (at rs 0) 0))
+                   "stack-args AArch64 qemu-aarch64 live exec (-O2 & -Os): 7/9 GPR, 10 FP, 12 & 16 mixed args exact"
+                   (cat "o2=" (str (at r2 0)) " os=" (str (at rs 0)) " " (at r2 2) (at rs 2)) f2))
+               (progn (print "  [SKIP] stack-args AArch64 live exec: clang/ld.lld/qemu-aarch64 not found") f2)))
+         (s17 (cat wd "/stk17.aln"))
+         (_w17 (write-file s17
+                 (cat "(def f17 (a b c d e f g h i j k l m n o p q) (fx+ a q))\n"
+                      "(export-c \"f17\" f17 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64)) -> i64)\n")))
+         (r17 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" s17 "--out-obj" (cat wd "/stk17.o")) ""))
+         (rw64 (sh/exec-cmd (list alien "--target" "x86-64-windows" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/stk_w64.obj")) "")))
+    (->> f3
+      (chk (not (fx= (at r17 0) 0)) "stack-args fail-closed: 17-param export-c rejected cleanly" (at r17 1))
+      (chk (not (fx= (at rw64 0) 0)) "stack-args fail-closed: x86-64-windows COFF --freestanding rejected cleanly" (at rw64 1)))))
+
+;; Build C harness for Features 2 & 3 (unboxed TBI `ffi-read-ptr`/`ffi-write-ptr` + full 64-bit `i64`/`u64`).
+(def- mk-p64-c ((hosted-p bool)) -> str
+  (cat (if hosted-p "#include <stdint.h>\n" "typedef long long int64_t; typedef unsigned long long uint64_t; typedef int int32_t;\nstatic inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n")
+       "extern void *ptr_rw_loop(void*, void*, int64_t);\n"
+       "extern uint64_t u64_wrap_add(uint64_t, uint64_t);\n"
+       "extern uint64_t u64_wrap_mul(uint64_t, uint64_t);\n"
+       "extern uint64_t u64_xor_rot(uint64_t, uint64_t);\n"
+       "extern int32_t u64_cmp_tr(uint64_t, uint64_t);\n"
+       "extern int64_t i64_wrap_add(int64_t, int64_t);\n"
+       "extern uint64_t rw_full64(void*, uint64_t, int64_t);\n"
+       (if hosted-p "int main(void){\n" "void _start(void){\n")
+       "  uint64_t slot[4]={0,0,0,0}; int rc=0;\n"
+       "  uint64_t tbi = 0xB400007A12345678ULL;\n"
+       "  void *got = ptr_rw_loop(slot, (void*)tbi, 1000);\n"
+       "  if((uint64_t)got != tbi + 8000ULL) rc=1;\n"
+       "  else if(u64_wrap_add(0xFFFFFFFFFFFFFFFFULL, 5ULL) != 4ULL) rc=2;\n"
+       "  else if(u64_wrap_mul(0x8000000000000001ULL, 3ULL) != 0x8000000000000003ULL) rc=3;\n"
+       "  else if(u64_xor_rot(0xFEDCBA9876543210ULL, 0x0123456789ABCDEFULL) != 0xFFFFFFFFFFFFFFFFULL) rc=4;\n"
+       "  else if(u64_cmp_tr(0x7FFFFFFFFFFFFFFFULL, 0x8000000000000000ULL) != -1) rc=5;\n"
+       "  else if(u64_cmp_tr(0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL) != 0) rc=6;\n"
+       "  else if(u64_cmp_tr(0xFFFFFFFFFFFFFFFFULL, 0ULL) != 1) rc=7;\n"
+       "  else if(i64_wrap_add(0x7FFFFFFFFFFFFFFFLL, 1LL) != (int64_t)0x8000000000000000ULL) rc=8;\n"
+       "  else if(i64_wrap_add((int64_t)0x8000000000000000ULL, -1LL) != 0x7FFFFFFFFFFFFFFFLL) rc=9;\n"
+       "  else if(rw_full64(slot, 0xFEDCBA9876543210ULL, (int64_t)0x8000000000000005ULL) != (0xFEDCBA9876543210ULL ^ 0x8000000000000005ULL)) rc=10;\n"
+       (if hosted-p "  return rc;\n}\n" "  ex(rc);\n}\n")))
+
+;; Features 2 & 3: Unboxed TBI `ffi-read-ptr`/`ffi-write-ptr` + full 64-bit `i64`/`u64` freestanding & Wasm32.
+(def- test-ptr-and-64bit ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/p64.aln"))
+         (_w (write-file src
+               (cat "(def ptr-rw-loop ((slot int) (p int) (n i64)) !ffi\n"
+                    "  (if (fx<= n 0) p\n"
+                    "    (progn (ffi-write-ptr slot 0 p)\n"
+                    "           (ptr-rw-loop slot (ffi-ptr-add (ffi-read-ptr slot 0) 8) (fx- n 1)))))\n"
+                    "(def u64-wrap-add ((a int) (b int)) (u64+ a b))\n"
+                    "(def u64-wrap-mul ((a int) (b int)) (u64* a b))\n"
+                    "(def u64-xor-rot ((a int) (b int)) (u64-rotl (u64-xor a b) 13))\n"
+                    "(def u64-cmp-tr ((a int) (b int)) (if (u64< a b) -1 (if (u64= a b) 0 1)))\n"
+                    "(def i64-wrap-add ((a int) (b int)) (u64->i64 (u64+ a b)))\n"
+                    "(def rw-full64 ((p int) (u int) (s int)) !ffi\n"
+                    "  (ffi-write-u64 p 0 u)\n"
+                    "  (ffi-write-i64 p 8 s)\n"
+                    "  (u64-xor (ffi-read-u64 p 0) (ffi-read-i64 p 8)))\n"
+                    "(export-c \"ptr_rw_loop\" ptr-rw-loop ((slot c-ptr) (p c-ptr) (n i64)) -> c-ptr)\n"
+                    "(export-c \"u64_wrap_add\" u64-wrap-add ((a u64) (b u64)) -> u64)\n"
+                    "(export-c \"u64_wrap_mul\" u64-wrap-mul ((a u64) (b u64)) -> u64)\n"
+                    "(export-c \"u64_xor_rot\" u64-xor-rot ((a u64) (b u64)) -> u64)\n"
+                    "(export-c \"u64_cmp_tr\" u64-cmp-tr ((a u64) (b u64)) -> i32)\n"
+                    "(export-c \"i64_wrap_add\" i64-wrap-add ((a i64) (b i64)) -> i64)\n"
+                    "(export-c \"rw_full64\" rw-full64 ((p c-ptr) (u u64) (s i64)) -> u64)\n")))
+         (ox (cat wd "/p64_x86-64-linux_O2.o")) (oa (cat wd "/p64_aarch64-linux_O2.o"))
+         (f1 (->> fail
+               (check-targets-0und alien src wd "p64" "-O2" '("x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-linux-android"))
+               (check-targets-0und alien src wd "p64" "-Os" '("x86-64-linux" "aarch64-linux"))))
+         ;; Verify ptr_rw_loop standalone links ZERO rt_ffi_read_ptr / rt_ffi_ptr_add / rt_fs_u64_to_val
+         (sp (cat wd "/ptr_only.aln")) (opx (cat wd "/ptr_only_x64.o")) (opa (cat wd "/ptr_only_a64.o"))
+         (_wp (write-file sp
+                (cat "(def ptr-chase ((slot int) (p int) (n i64)) !ffi\n"
+                     "  (if (fx<= n 0) p (progn (ffi-write-ptr slot 0 p) (ptr-chase slot (ffi-ptr-add (ffi-read-ptr slot 0) 8) (fx- n 1)))))\n"
+                     "(export-c \"ptr_chase\" ptr-chase ((slot c-ptr) (p c-ptr) (n i64)) -> c-ptr)\n")))
+         (cpx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--verify-ir" "--file" sp "--out-obj" opx) ""))
+         (cpa (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--verify-ir" "--file" sp "--out-obj" opa) ""))
+         (no-box-x (and (fx= (at cpx 0) 0) (not (obj-has-sym-p opx "rt_ffi_read_ptr")) (not (obj-has-sym-p opx "rt_ffi_ptr_add")) (not (obj-has-sym-p opx "rt_fs_u64_to_val"))))
+         (no-box-a (and (fx= (at cpa 0) 0) (not (obj-has-sym-p opa "rt_ffi_read_ptr")) (not (obj-has-sym-p opa "rt_ffi_ptr_add")) (not (obj-has-sym-p opa "rt_fs_u64_to_val"))))
+         (f2 (chk (and no-box-x no-box-a)
+               "ffi-read-ptr + ffi-write-ptr unbox completely (0 rt_ffi_read_ptr / rt_ffi_ptr_add / rt_fs_u64_to_val on x86-64 & AArch64)"
+               (cat (at cpx 2) (at cpa 2)) f1))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f3 (if (stringp cc)
+               (let* ((cs (cat wd "/p64_x64.c")) (_wc (write-file cs (mk-p64-c t))) (ex (cat wd "/p64_x64"))
+                      (lr (sh/exec-cmd (list cc "-O2" cs ox "-o" ex) ""))
+                      (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex) "") (vec 1 "" (at lr 2)))))
+                 (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
+                   "ptr-rw + full-64bit x86-64 live exec: 1000-iter TBI 0xB4 ptr_rw_loop + INT64_MIN/MAX/UINT64_MAX exact"
+                   (cat "rc=" (str (at rr 0)) " " (at lr 2) (at rr 2)) f2))
+               (progn (print "  [SKIP] ptr-rw + full-64bit x86-64 live exec: gcc/clang not found") f2)))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64))
+         (f4 (if (and (stringp clang) (stringp lld) (stringp qa))
+               (let* ((cs (cat wd "/p64_a64.c")) (_wc (write-file cs (mk-p64-c nil)))
+                      (rr (run-a64-nostdlib clang lld qa cs oa (cat wd "/p64_a64"))))
+                 (chk (fx= (at rr 0) 0)
+                   "ptr-rw + full-64bit AArch64 qemu-aarch64 live exec: 1000-iter TBI 0xB4 + INT64_MIN/MAX/UINT64_MAX exact"
+                   (cat "rc=" (str (at rr 0)) " " (at rr 2)) f3))
+               (progn (print "  [SKIP] ptr-rw + full-64bit AArch64 live exec: clang/ld.lld/qemu-aarch64 not found") f3)))
+         ;; Wasm32 `ffi-read-ptr`/`ffi-write-ptr` round-trip
+         (ow (cat wd "/ptr_only.wasm"))
+         (cw (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-strip" "-O2" "--caps" "ffi" "--file" sp "--out-obj" ow) ""))
+         (node (sh/which "node")))
+    (if (and (fx= (at cw 0) 0) (stringp node))
+      (let* ((js (cat wd "/ptr_only.mjs"))
+             (_wj (write-file js
+                    (cat "import fs from 'node:fs'; import assert from 'node:assert/strict';\n"
+                         "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {}).exports;\n"
+                         "assert.equal(e.alien_lib_init(), 0);\n"
+                         "const s = e.alien_wasm_alloc(16); const p = e.alien_wasm_alloc(64);\n"
+                         "assert.equal(e.ptr_chase(s, p, 4n) >>> 0, (p + 32) >>> 0); console.log('PTR_WASM_OK');\n")))
+             (r (sh/exec-cmd (list node js ow) "")))
+        (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "PTR_WASM_OK"))
+          "ffi-read-ptr + ffi-write-ptr Wasm32 live exec (Node)" (cat (at r 1) (at r 2)) f4))
+      (chk (fx= (at cw 0) 0) "ffi-read-ptr + ffi-write-ptr Wasm32 compile" (at cw 2) f4))))
+
+;; Build C harness for Feature 4 (overlapping `ffi-memmove`: forward, backward, 1/3/7/16/64/137 B, same, zero).
+(def- mk-mm-c ((hosted-p bool)) -> str
+  (cat (if hosted-p "#include <stdint.h>\n" "typedef long long int64_t;\nstatic inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n")
+       "extern int64_t do_memmove(void*, void*, int64_t);\n"
+       (if hosted-p "int main(void){\n" "void _start(void){\n")
+       "  unsigned char b[256]; int i, rc=0;\n"
+       "  for(i=0;i<256;i++) b[i]=(unsigned char)i;\n"
+       "  if(do_memmove(b+3, b+0, 137) != 137) rc=1;\n"
+       "  else { for(i=0;i<137;i++) if(b[3+i]!=(unsigned char)i){rc=2;break;} }\n"
+       "  if(rc==0){\n"
+       "    for(i=0;i<256;i++) b[i]=(unsigned char)i;\n"
+       "    if(do_memmove(b+0, b+5, 137) != 137) rc=3;\n"
+       "    else { for(i=0;i<137;i++) if(b[i]!=(unsigned char)(i+5)){rc=4;break;} }\n"
+       "  }\n"
+       "  if(rc==0){\n"
+       "    for(i=0;i<64;i++) b[i]=(unsigned char)(i+10);\n"
+       "    if(do_memmove(b+1, b+0, 17)!=17 || b[1]!=10 || b[17]!=26) rc=5;\n"
+       "    else if(do_memmove(b+10, b+10, 20)!=20 || do_memmove(b+0, b+0, 0)!=0) rc=6;\n"
+       "  }\n"
+       (if hosted-p "  return rc;\n}\n" "  ex(rc);\n}\n")))
+
+;; Feature 4: Overlapping `ffi-memmove` across freestanding x86-64/AArch64/Darwin, hosted x86-64, Wasm32, and AIR eval.
+(def- test-memmove ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/mm.aln"))
+         (_w (write-file src
+               (cat "(def do-memmove ((d int) (s int) (n i64)) !ffi (ffi-memmove d s n))\n"
+                    "(export-c \"do_memmove\" do-memmove ((d c-ptr) (s c-ptr) (n i64)) -> i64)\n")))
+         (f1 (check-targets-0und alien src wd "mm" "-O2" '("x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-linux-android") fail))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (stringp cc)
+               (let* ((cs (cat wd "/mm_x64.c")) (_wc (write-file cs (mk-mm-c t))) (ex (cat wd "/mm_x64"))
+                      (lr (sh/exec-cmd (list cc "-O2" cs (cat wd "/mm_x86-64-linux_O2.o") "-o" ex) ""))
+                      (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex) "") (vec 1 "" (at lr 2)))))
+                 (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
+                   "ffi-memmove freestanding x86-64 live exec: backward/forward/1B/137B overlap + same + zero"
+                   (cat "rc=" (str (at rr 0)) " " (at lr 2) (at rr 2)) f1))
+               (progn (print "  [SKIP] ffi-memmove x86-64 live exec: gcc/clang not found") f1)))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64))
+         (f3 (if (and (stringp clang) (stringp lld) (stringp qa))
+               (let* ((cs (cat wd "/mm_a64.c")) (_wc (write-file cs (mk-mm-c nil)))
+                      (rr (run-a64-nostdlib clang lld qa cs (cat wd "/mm_aarch64-linux_O2.o") (cat wd "/mm_a64"))))
+                 (chk (fx= (at rr 0) 0)
+                   "ffi-memmove freestanding AArch64 qemu-aarch64 live exec: backward/forward/1B/137B overlap + same + zero"
+                   (cat "rc=" (str (at rr 0)) " " (at rr 2)) f2))
+               (progn (print "  [SKIP] ffi-memmove AArch64 live exec: clang/ld.lld/qemu-aarch64 not found") f2)))
+         ;; Hosted x86-64 + AIR eval + Wasm32
+         (shost (cat wd "/mm_host.aln"))
+         (_wh (write-file shost
+                (cat "(def main () !ffi\n"
+                     "  (let ((p (ffi-alloc-buf 64)))\n"
+                     "    (ffi-write-u8 p 0 10) (ffi-write-u8 p 1 20) (ffi-write-u8 p 2 30) (ffi-write-u8 p 3 40)\n"
+                     "    (ffi-memmove (ffi-ptr-add p 2) p 4)\n"
+                     "    (let ((a (fx+ (fx+ (ffi-read-u8 p 2) (ffi-read-u8 p 3)) (fx+ (ffi-read-u8 p 4) (ffi-read-u8 p 5)))))\n"
+                     "      (ffi-memmove p (ffi-ptr-add p 2) 4)\n"
+                     "      (let ((b (fx+ (fx+ (ffi-read-u8 p 0) (ffi-read-u8 p 1)) (fx+ (ffi-read-u8 p 2) (ffi-read-u8 p 3)))))\n"
+                     "        (ffi-free-buf p 64) (if (and (fx= a 100) (fx= b 100)) 42 1)))))\n")))
+         (rh1 (sh/exec-cmd (list alien "--caps" "ffi" "-O1" "--run" "main" "--file" shost) ""))
+         (rh2 (sh/exec-cmd (list alien "--caps" "ffi" "-O2" "--run" "main" "--file" shost) ""))
+         (rh1-ok (and (fx= (at rh1 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at rh1 1)))))) "42")))
+         (rh2-ok (and (fx= (at rh2 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at rh2 1)))))) "42")))
+         (f4 (chk (and rh1-ok rh2-ok)
+               "ffi-memmove hosted x86-64 (-O1 == -O2) overlapping move parity == 42"
+               (cat "o1=" (s/trim (at rh1 1)) " o2=" (s/trim (at rh2 1)) " " (at rh1 2) (at rh2 2)) f3))
+         (ow (cat wd "/mm.wasm"))
+         (cw (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-strip" "-O2" "--caps" "ffi" "--file" src "--out-obj" ow) ""))
+         (node (sh/which "node"))
+         (f5 (if (and (fx= (at cw 0) 0) (stringp node))
+               (let* ((js (cat wd "/mm.mjs"))
+                      (_wj (write-file js
+                             (cat "import fs from 'node:fs'; import assert from 'node:assert/strict';\n"
+                                  "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {}).exports;\n"
+                                  "assert.equal(e.alien_lib_init(), 0); const p = e.alien_wasm_alloc(64);\n"
+                                  "const u = new Uint8Array(e.memory.buffer, p, 64);\n"
+                                  "for(let i=0;i<32;i++) u[i]=i+1;\n"
+                                  "assert.equal(e.do_memmove(p+3, p, 20n), 20n);\n"
+                                  "for(let i=0;i<20;i++) assert.equal(u[3+i], i+1);\n"
+                                  "console.log('MM_WASM_OK');\n")))
+                      (r (sh/exec-cmd (list node js ow) "")))
+                 (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "MM_WASM_OK"))
+                   "ffi-memmove Wasm32 live exec (Node): backward overlap exact" (cat (at r 1) (at r 2)) f4))
+               (chk (fx= (at cw 0) 0) "ffi-memmove Wasm32 compile" (at cw 2) f4)))
+         (ev (if (sh/file-p "build/alien-eval") "build/alien-eval" nil)))
+    (if (stringp ev)
+      (let ((ra (sh/exec-cmd (list ev "--eval" "(ffi-memmove 0 0 0)") "")))
+        (chk (and (not (fx= (at ra 0) 0)) (s/contains (cat (at ra 1) (at ra 2)) "foreign memory builtin 'ffi-memmove'"))
+          "ffi-memmove recognized in tree evaluator (alien-eval) with fail-closed FFI diagnostic" (cat (at ra 1) (at ra 2)) f5))
+      (progn (print "  [SKIP] ffi-memmove eval: build/alien-eval not found") f5))))
+
+;; Feature 5: `-Os` freestanding diet (inline `rt_fs_{read,write}_*_p`, 0 unused `d8..d15` saves, tight `.text` budgets).
+(def- test-diet ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((s1 (cat wd "/d1.aln"))
+         (_w1 (write-file s1 "(def r0 ((p int)) !ffi (ffi-read-u8 p 0))\n(export-c \"r0\" r0 ((p c-ptr)) -> i64)\n"))
+         (o1x (cat wd "/d1_x64.o")) (o1a (cat wd "/d1_a64.o"))
+         (c1x (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-Os" "--caps" "ffi" "--file" s1 "--out-obj" o1x) ""))
+         (c1a (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "-Os" "--caps" "ffi" "--file" s1 "--out-obj" o1a) ""))
+         (t1x (if (fx= (at c1x 0) 0) (elf-text-bytes o1x) -1))
+         (t1a (if (fx= (at c1a 0) 0) (elf-text-bytes o1a) -1))
+         (f1 (->> fail
+               (chk (and (fx> t1x 0) (fx<= t1x 128) (not (obj-has-sym-p o1x "rt_fs_read_u8_p")) (not (obj-has-sym-p o1x "rt_fs_val_to_i64")))
+                 (cat "-Os single-export c-ptr read x86-64 .text=" (str t1x) " B (<= 128 B, 0 rt_fs_read_u8_p/rt_fs_val_to_i64)") (at c1x 2))
+               (chk (and (fx> t1a 0) (fx<= t1a 128) (not (obj-has-sym-p o1a "rt_fs_read_u8_p")) (not (obj-has-sym-p o1a "rt_fs_val_to_i64")))
+                 (cat "-Os single-export c-ptr read AArch64 .text=" (str t1a) " B (<= 128 B, 0 rt_fs_read_u8_p/rt_fs_val_to_i64)") (at c1a 2))))
+         (s2 (cat wd "/d12.aln"))
+         (_w2 (write-file s2
+                (cat "(def vec-add-f32 ((a int) (b int) (c int) (i i64) (n i64)) !ffi\n"
+                     "  (if (fx>= i n) n (let ((off (fx* i 4))) (ffi-write-f32 c off (f64+ (ffi-read-f32 a off) (ffi-read-f32 b off))) (vec-add-f32 a b c (fx+ i 1) n))))\n"
+                     "(def hdr-get-w ((p int)) !ffi (ffi-read-i32 p 0))\n"
+                     "(def hdr-get-h ((p int)) !ffi (ffi-read-i32 p 4))\n"
+                     "(def hdr-get-fmt ((p int)) !ffi (ffi-read-u16 p 12))\n"
+                     "(def hdr-get-fl ((p int)) !ffi (ffi-read-u8 p 14))\n"
+                     "(def hdr-set ((p int) (w i64) (h i64) (fm i64) (fl i64)) !ffi\n"
+                     "  (ffi-write-i32 p 0 w) (ffi-write-i32 p 4 h) (ffi-write-u16 p 12 fm) (ffi-write-u8 p 14 fl) 0)\n"
+                     "(def bbox ((p int) (x f64) (y f64) (w f64) (h f64)) !ffi\n"
+                     "  (ffi-write-f32 p 0 x) (ffi-write-f32 p 4 y) (ffi-write-f32 p 8 w) (ffi-write-f32 p 12 h)\n"
+                     "  (f64+ (f64+ (ffi-read-f32 p 0) (ffi-read-f32 p 4)) (f64+ (ffi-read-f32 p 8) (ffi-read-f32 p 12))))\n"
+                     "(export-c \"vec_add_f32\" vec-add-f32 ((a c-ptr) (b c-ptr) (c c-ptr) (i i64) (n i64)) -> i64)\n"
+                     "(export-c \"hdr_get_w\" hdr-get-w ((p c-ptr)) -> i32)\n"
+                     "(export-c \"hdr_get_h\" hdr-get-h ((p c-ptr)) -> i32)\n"
+                     "(export-c \"hdr_get_fmt\" hdr-get-fmt ((p c-ptr)) -> u32)\n"
+                     "(export-c \"hdr_get_fl\" hdr-get-fl ((p c-ptr)) -> u32)\n"
+                     "(export-c \"hdr_set\" hdr-set ((p c-ptr) (w i32) (h i32) (fm u32) (fl u32)) -> i32)\n"
+                     "(export-c \"bbox\" bbox ((p c-ptr) (x f32) (y f32) (w f32) (h f32)) -> f32)\n")))
+         (o2x (cat wd "/d12_x64.o")) (o2a (cat wd "/d12_a64.o"))
+         (c2x (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-Os" "--caps" "ffi" "--file" s2 "--out-obj" o2x) ""))
+         (c2a (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "-Os" "--caps" "ffi" "--file" s2 "--out-obj" o2a) ""))
+         (t2x (if (fx= (at c2x 0) 0) (elf-text-bytes o2x) -1))
+         (t2a (if (fx= (at c2a 0) 0) (elf-text-bytes o2a) -1))
+         (no-rw (and (not (obj-has-sym-p o2x "rt_fs_read_")) (not (obj-has-sym-p o2x "rt_fs_write_"))
+                     (not (obj-has-sym-p o2a "rt_fs_read_")) (not (obj-has-sym-p o2a "rt_fs_write_")))))
+    (->> f1
+      (chk (and (fx> t2x 0) (fx<= t2x 1900) (fx> t2a 0) (fx<= t2a 1900) no-rw)
+        (cat "-Os 7-export c-ptr/f32/struct diet: x86-64=" (str t2x) " B, AArch64=" (str t2a) " B (both <= 1900 B, 0 rt_fs_{read,write}_* helpers)")
+        (cat (at c2x 2) (at c2a 2))))))
+
+;; Build hosted Alien overlap-matrix source covering 12 sizes x 19 shifts x 4 unaligned offsets (912 overlap cases).
+(def- mk-mm-matrix-aln () -> str
+  (cat "(def check-one ((buf int) (ref int) (base i64) (sh i64) (n i64) (i i64)) !ffi\n"
+       "  (if (fx>= i 1600) 0\n"
+       "    (let ((b (fxand (fx+ (fx* i 131) (fx+ n (fx* base 7))) 255)))\n"
+       "      (ffi-write-u8 buf i b) (ffi-write-u8 ref i b) (check-one buf ref base sh n (fx+ i 1)))))\n"
+       "(def cmp-range ((buf int) (ref int) (s i64) (d i64) (n i64) (i i64)) !ffi\n"
+       "  (if (fx>= i n) 0\n"
+       "    (if (fx= (ffi-read-u8 buf (fx+ d i)) (ffi-read-u8 ref (fx+ s i)))\n"
+       "      (cmp-range buf ref s d n (fx+ i 1)) 1)))\n"
+       "(def test-shift ((buf int) (ref int) (base i64) (n i64) (sh i64)) !ffi\n"
+       "  (let* ((s (fx+ 256 base)) (d (fx+ s sh)))\n"
+       "    (check-one buf ref base sh n 0)\n"
+       "    (let ((got (ffi-memmove (ffi-ptr-add buf d) (ffi-ptr-add buf s) n)))\n"
+       "      (if (not (fx= got n)) 1 (cmp-range buf ref s d n 0)))))\n"
+       "(def run-shifts ((buf int) (ref int) (base i64) (n i64) shs) !ffi\n"
+       "  (if (null shs) 0\n"
+       "    (let ((e (test-shift buf ref base n (car shs))))\n"
+       "      (if (fx= e 0) (run-shifts buf ref base n (cdr shs)) e))))\n"
+       "(def run-sizes ((buf int) (ref int) (base i64) szs shs) !ffi\n"
+       "  (if (null szs) 0\n"
+       "    (let ((e (run-shifts buf ref base (car szs) shs)))\n"
+       "      (if (fx= e 0) (run-sizes buf ref base (cdr szs) shs) e))))\n"
+       "(def run-offs ((buf int) (ref int) offs szs shs) !ffi\n"
+       "  (if (null offs) 0\n"
+       "    (let ((e (run-sizes buf ref (car offs) szs shs)))\n"
+       "      (if (fx= e 0) (run-offs buf ref (cdr offs) szs shs) e))))\n"
+       "(def main () !ffi\n"
+       "  (let* ((buf (ffi-alloc-buf 4096)) (ref (ffi-alloc-buf 4096))\n"
+       "         (szs '(0 1 7 8 15 32 65 128 513 599 600 1000))\n"
+       "         (shs '(-129 -64 -63 -33 -17 -9 -8 -7 -1 0 1 7 8 9 17 33 63 64 129))\n"
+       "         (offs '(0 1 16 32))\n"
+       "         (rc (run-offs buf ref offs szs shs)))\n"
+       "    (ffi-free-buf buf 4096) (ffi-free-buf ref 4096) (if (fx= rc 0) 42 1)))\n"))
+
+;; Build trap-testing C harness invoking `fn` with case selector `argv[1]` (x86-64 hosted) or fixed `cid` (AArch64 `-nostdlib`).
+(def- mk-trap-c ((hosted-p bool) (cid i64) (decl str) (body str)) -> str
+  (cat (if hosted-p "#include <stdint.h>\n#include <stdlib.h>\n"
+         "typedef long long int64_t; typedef unsigned long long uint64_t;\nstatic inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n")
+       decl "\n"
+       (if hosted-p "int main(int argc, char **argv){ int cid = argc > 1 ? atoi(argv[1]) : 0;\n"
+         (cat "void _start(void){ int cid = " (str cid) ";\n"))
+       body "\n"
+       (if hosted-p "  return 0;\n}\n" "  ex(0);\n}\n")))
+
+;; Feature 4b: Hosted `-O1`/`-O2` `ffi-memmove` overlap matrix (x86-64 & AArch64) + freestanding `d == s` wraparound trap.
+(def- test-memmove-hosted-matrix ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((msrc (cat wd "/mm_mat.aln")) (_wm (write-file msrc (mk-mm-matrix-aln)))
+         (rx1 (sh/exec-cmd (list alien "--caps" "ffi" "-O1" "--run" "main" "--file" msrc) ""))
+         (rx2 (sh/exec-cmd (list alien "--caps" "ffi" "-O2" "--run" "main" "--file" msrc) ""))
+         (x1-ok (and (fx= (at rx1 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at rx1 1)))))) "42")))
+         (x2-ok (and (fx= (at rx2 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at rx2 1)))))) "42")))
+         (f1 (chk (and x1-ok x2-ok)
+               "ffi-memmove hosted x86-64 overlap matrix (-O1 & -O2): 912 cases (n=0..1000, shift=-129..+129, off=0/1/16/32)"
+               (cat "o1=" (s/trim (at rx1 1)) " o2=" (s/trim (at rx2 1)) " " (at rx1 2) (at rx2 2)) fail))
+         (qa (find-qemu-a64))
+         (f2 (if (stringp qa)
+               (let* ((e1 (cat wd "/mm_mat_a64_o1")) (e2 (cat wd "/mm_mat_a64_o2"))
+                      (c1 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--caps" "ffi" "-O1" "--file" msrc "--out-elf" e1) ""))
+                      (c2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--caps" "ffi" "-O2" "--file" msrc "--out-elf" e2) ""))
+                      (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list qa e1 "--call" "main") "") (vec 1 "" (at c1 2))))
+                      (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list qa e2 "--call" "main") "") (vec 1 "" (at c2 2))))
+                      (a1-ok (and (fx= (at r1 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at r1 1)))))) "42")))
+                      (a2-ok (and (fx= (at r2 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at r2 1)))))) "42"))))
+                 (chk (and a1-ok a2-ok)
+                   "ffi-memmove hosted AArch64 qemu-aarch64 overlap matrix (-O1 & -O2): 912 cases exact"
+                   (cat "o1=" (s/trim (at r1 1)) " o2=" (s/trim (at r2 1)) " " (at r1 2) (at r2 2)) f1))
+               (progn (print "  [SKIP] ffi-memmove hosted AArch64 matrix: qemu-aarch64 not found") f1)))
+         ;; Freestanding `d == s` wraparound trap: `do_memmove(UINT64_MAX - 3, UINT64_MAX - 3, 16)` MUST trap (`SIGILL` x64 / `SIGTRAP` a64).
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (wdecl "extern int64_t do_memmove(void*, void*, int64_t);")
+         (wbody "  void *p = (void*)(uint64_t)(~3ULL); (void)cid; (void)do_memmove(p, p, 16);")
+         (f3 (if (stringp cc)
+               (let* ((cs (cat wd "/mm_wrap_x64.c")) (_wc (write-file cs (mk-trap-c t 0 wdecl wbody)))
+                      (ex (cat wd "/mm_wrap_x64"))
+                      (lr (sh/exec-cmd (list cc "-O2" cs (cat wd "/mm_x86-64-linux_O2.o") "-o" ex) ""))
+                      (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex) "") (vec 0 "" (at lr 2)))))
+                 (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 132))
+                   "ffi-memmove freestanding x86-64 d==s wraparound (UINT64_MAX-3, n=16) traps SIGILL (rc=132)"
+                   (cat "rc=" (str (at rr 0)) " " (at lr 2) (at rr 2)) f2))
+               (progn (print "  [SKIP] ffi-memmove wraparound x86-64: gcc/clang not found") f2)))
+         (clang (sh/which "clang")) (lld (find-lld)))
+    (if (and (stringp clang) (stringp lld) (stringp qa))
+      (let* ((cs (cat wd "/mm_wrap_a64.c")) (_wc (write-file cs (mk-trap-c nil 0 wdecl wbody)))
+             (rr (run-a64-nostdlib clang lld qa cs (cat wd "/mm_aarch64-linux_O2.o") (cat wd "/mm_wrap_a64"))))
+        (chk (or (fx= (at rr 0) 132) (fx= (at rr 0) 133))
+          "ffi-memmove freestanding AArch64 d==s wraparound (UINT64_MAX-3, n=16) traps SIGTRAP/SIGILL"
+          (cat "rc=" (str (at rr 0)) " " (at rr 2)) f3))
+      (progn (print "  [SKIP] ffi-memmove wraparound AArch64: clang/ld.lld/qemu-aarch64 not found") f3))))
+
+;; Run all 4 non-dominating fixnum-guard trap cases on x86-64 (`arch = "x64"`) or AArch64 (`arch = "a64"`) for one opt flag.
+(def- run-dom-trap-opt ((alien str) (src str) (wd str) (opt str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tag (sub opt 1 (len opt)))
+         (ox (cat wd "/dom_x64_" tag ".o")) (oa (cat wd "/dom_a64_" tag ".o"))
+         (cx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" opt "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" ox) ""))
+         (ca (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--freestanding" opt "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" oa) ""))
+         (f1 (chk (and (fx= (at cx 0) 0) (fx= (at ca 0) 0))
+               (cat "dom-guard trap suite compiles (--verify-ir) on x86-64 & AArch64 at " opt)
+               (cat (at cx 2) (at ca 2)) fail))
+         (decl "extern int64_t bad_dom(void*, int64_t, int64_t); extern int64_t read_nil(void*); extern int64_t post_chk(void*, int64_t); extern int64_t entry_wrap(void*, int64_t, int64_t);")
+         (body (cat "  unsigned char buf[16]={0};\n"
+                    "  if(cid==0) (void)bad_dom(buf, 0, 0);\n"
+                    "  else if(cid==1) (void)bad_dom(buf, 0, 1);\n"
+                    "  else if(cid==2) (void)read_nil(buf);\n"
+                    "  else if(cid==3) (void)post_chk(buf, 0);\n"
+                    "  else if(cid==4) (void)entry_wrap(buf, 0, 0);\n"
+                    "  else { if(entry_wrap(buf, 1, 3)!=0 || buf[0]!=10) return 1; }"))
+         (body-a (cat "  unsigned char buf[16]={0};\n"
+                      "  if(cid==0) (void)bad_dom(buf, 0, 0);\n"
+                      "  else if(cid==1) (void)bad_dom(buf, 0, 1);\n"
+                      "  else if(cid==2) (void)read_nil(buf);\n"
+                      "  else if(cid==3) (void)post_chk(buf, 0);\n"
+                      "  else if(cid==4) (void)entry_wrap(buf, 0, 0);\n"
+                      "  else { if(entry_wrap(buf, 1, 3)!=0 || buf[0]!=10) ex(1); }"))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (and (stringp cc) (fx= (at cx 0) 0))
+               (let* ((cs (cat wd "/dom_x64_" tag ".c")) (_wc (write-file cs (mk-trap-c t 0 decl body)))
+                      (ex (cat wd "/dom_x64_" tag))
+                      (lr (sh/exec-cmd (list cc "-O2" cs ox "-o" ex) ""))
+                      (r0 (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex "0") "") (vec 0 "" (at lr 2))))
+                      (r1 (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex "1") "") (vec 0 "" (at lr 2))))
+                      (r2 (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex "2") "") (vec 0 "" (at lr 2))))
+                      (r3 (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex "3") "") (vec 0 "" (at lr 2))))
+                      (r4 (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex "4") "") (vec 0 "" (at lr 2))))
+                      (r5 (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex "5") "") (vec 1 "" (at lr 2)))))
+                 (chk (and (fx= (at r0 0) 132) (fx= (at r1 0) 132) (fx= (at r2 0) 132)
+                           (fx= (at r3 0) 132) (fx= (at r4 0) 132) (fx= (at r5 0) 0))
+                   (cat "dom-guard traps x86-64 " opt ": bad-dom(nil/t), read-nil, post-chk, entry-wrap(0,0) ALL trap SIGILL + entry-wrap(1,3)==10")
+                   (cat "rcs=" (str (at r0 0)) "/" (str (at r1 0)) "/" (str (at r2 0)) "/" (str (at r3 0)) "/" (str (at r4 0)) "/" (str (at r5 0))) f1))
+               f1))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64)))
+    (if (and (stringp clang) (stringp lld) (stringp qa) (fx= (at ca 0) 0))
+      (let* ((cs0 (cat wd "/dom_a64_" tag "_0.c")) (_w0 (write-file cs0 (mk-trap-c nil 0 decl body-a)))
+             (cs1 (cat wd "/dom_a64_" tag "_1.c")) (_w1 (write-file cs1 (mk-trap-c nil 1 decl body-a)))
+             (cs2 (cat wd "/dom_a64_" tag "_2.c")) (_w2 (write-file cs2 (mk-trap-c nil 2 decl body-a)))
+             (cs3 (cat wd "/dom_a64_" tag "_3.c")) (_w3 (write-file cs3 (mk-trap-c nil 3 decl body-a)))
+             (cs4 (cat wd "/dom_a64_" tag "_4.c")) (_w4 (write-file cs4 (mk-trap-c nil 4 decl body-a)))
+             (cs5 (cat wd "/dom_a64_" tag "_5.c")) (_w5 (write-file cs5 (mk-trap-c nil 5 decl body-a)))
+             (r0 (run-a64-nostdlib clang lld qa cs0 oa (cat wd "/dom_a64_" tag "_0")))
+             (r1 (run-a64-nostdlib clang lld qa cs1 oa (cat wd "/dom_a64_" tag "_1")))
+             (r2 (run-a64-nostdlib clang lld qa cs2 oa (cat wd "/dom_a64_" tag "_2")))
+             (r3 (run-a64-nostdlib clang lld qa cs3 oa (cat wd "/dom_a64_" tag "_3")))
+             (r4 (run-a64-nostdlib clang lld qa cs4 oa (cat wd "/dom_a64_" tag "_4")))
+             (r5 (run-a64-nostdlib clang lld qa cs5 oa (cat wd "/dom_a64_" tag "_5")))
+             (ok (lambda ((r (vec any))) -> bool (or (fx= (at r 0) 132) (fx= (at r 0) 133)))))
+        (chk (and (ok r0) (ok r1) (ok r2) (ok r3) (ok r4) (fx= (at r5 0) 0))
+          (cat "dom-guard traps AArch64 " opt ": bad-dom(nil/t), read-nil, post-chk, entry-wrap(0,0) ALL trap SIGTRAP/SIGILL + entry-wrap(1,3)==10")
+          (cat "rcs=" (str (at r0 0)) "/" (str (at r1 0)) "/" (str (at r2 0)) "/" (str (at r3 0)) "/" (str (at r4 0)) "/" (str (at r5 0))) f2))
+      f2)))
+
+;; Feature 6: Non-dominating fixnum guard soundness (`bad-dom`, `read-nil`, `post-chk`, block-0 backedge `entry-wrap`) at -O1/-O2/-Os.
+(def- test-dom-guard-traps ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/dom_traps.aln"))
+         (_w (write-file src
+               (cat "(def bad-dom ((p int) (flag i64) (kind i64)) !ffi\n"
+                    "  (let ((x (if (fx= kind 0) nil (if (fx= kind 1) t 42))))\n"
+                    "    (if (fx= flag 0) (progn (ffi-write-u8 p 0 x) 0) (fx+ x 1))))\n"
+                    "(def read-nil ((p int)) !ffi (ffi-read-u8 p nil))\n"
+                    "(def post-chk ((p int) (kind i64)) !ffi\n"
+                    "  (let ((x (if (fx= kind 0) nil 42)))\n"
+                    "    (ffi-write-u8 p 0 x) (fx+ x 1)))\n"
+                    "(def bad-entry-loop ((p int) (x any) (n i64)) !ffi\n"
+                    "  (if (fx<= n 0) (progn (ffi-write-u8 p 0 x) 0) (bad-entry-loop p (fx+ x 1) (fx- n 1))))\n"
+                    "(def entry-wrap ((p int) (k i64) (n i64)) !ffi\n"
+                    "  (bad-entry-loop p (if (fx= k 0) nil 7) n))\n"
+                    "(export-c \"bad_dom\" bad-dom ((p c-ptr) (flag i64) (kind i64)) -> i64)\n"
+                    "(export-c \"read_nil\" read-nil ((p c-ptr)) -> i64)\n"
+                    "(export-c \"post_chk\" post-chk ((p c-ptr) (kind i64)) -> i64)\n"
+                    "(export-c \"entry_wrap\" entry-wrap ((p c-ptr) (k i64) (n i64)) -> i64)\n"))))
+    (->> fail
+      (run-dom-trap-opt alien src wd "-O1")
+      (run-dom-trap-opt alien src wd "-O2")
+      (run-dom-trap-opt alien src wd "-Os"))))
+
+;; Feature 7: `fs-stack` tailcall `-O1 == -O2 == -Os` parity (self-recursive `g9` O(1) stack; mutual cycles fail-closed).
+(def- test-fs-stack-tailcall-parity ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sg9 (cat wd "/g9_self.aln"))
+         (_wg9 (write-file sg9
+                 (cat "(def g9 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64))\n"
+                      "  (if (fx<= n 0) (fx+ (fx+ a b) (fx+ g h)) (g9 (fx- n 1) (fx+ a 1) b c d e f g h)))\n"
+                      "(export-c \"g9\" g9 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)\n")))
+         (sm2 (cat wd "/mut2.aln"))
+         (_wm2 (write-file sm2
+                 (cat "(def ping7 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64))\n"
+                      "  (if (fx<= n 0) (fx+ a f) (pong7 (fx- n 1) b c d e f a)))\n"
+                      "(def pong7 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64))\n"
+                      "  (if (fx<= n 0) (fx+ a f) (ping7 (fx- n 1) b c d e f a)))\n"
+                      "(export-c \"ping7\" ping7 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n")))
+         (sm3 (cat wd "/mut3.aln"))
+         (_wm3 (write-file sm3
+                 (cat "(def fa ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64))\n"
+                      "  (if (fx<= n 0) a (if (fx= (fxand n 1) 0) (fb (fx- n 1) b c d e f a) (fc (fx- n 1) f e d c b a))))\n"
+                      "(def fb ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64))\n"
+                      "  (if (fx<= n 0) b (fa (fx- n 1) b c d e f a)))\n"
+                      "(def fc ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64))\n"
+                      "  (if (fx<= n 0) c (fa (fx- n 1) b c d e f a)))\n"
+                      "(export-c \"fa\" fa ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n")))
+         (sm9a (cat wd "/mut9_a64.aln"))
+         (_wm9 (write-file sm9a
+                 (cat "(def ping9 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64))\n"
+                      "  (if (fx<= n 0) a (pong9 (fx- n 1) b c d e f g h a)))\n"
+                      "(def pong9 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64))\n"
+                      "  (if (fx<= n 0) a (ping9 (fx- n 1) b c d e f g h a)))\n"
+                      "(export-c \"ping9\" ping9 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)\n")))
+         (rej-p (lambda ((tgt str) (src str) (opt str)) -> bool
+                  (let ((r (sh/exec-cmd (list alien "--target" tgt "--lib" "--freestanding" opt "--file" src "--out-obj" (cat wd "/rej.o")) "")))
+                    (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "mutual tailcall to >6-GPR/>8-FP")))))
+         (f1 (->> fail
+               (chk (and (rej-p "x86-64-linux" sm2 "-O1") (rej-p "x86-64-linux" sm2 "-O2") (rej-p "x86-64-linux" sm2 "-Os"))
+                 "fs-stack mutual tailcall parity x86-64: ping7<->pong7 rejected identically at -O1, -O2, -Os" "")
+               (chk (and (rej-p "x86-64-linux" sm3 "-O1") (rej-p "x86-64-linux" sm3 "-O2") (rej-p "x86-64-linux" sm3 "-Os"))
+                 "fs-stack 3-way mutual tailcall parity x86-64: fa->fb/fc rejected identically at -O1, -O2, -Os" "")
+               (chk (and (rej-p "aarch64-linux" sm9a "-O1") (rej-p "aarch64-linux" sm9a "-O2") (rej-p "aarch64-linux" sm9a "-Os"))
+                 "fs-stack mutual tailcall parity AArch64: ping9<->pong9 rejected identically at -O1, -O2, -Os" "")))
+         (ox (cat wd "/g9_x64.o")) (oa (cat wd "/g9_a64.o"))
+         (cx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O1" "--verify-ir" "--file" sg9 "--out-obj" ox) ""))
+         (ca (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "-O1" "--verify-ir" "--file" sg9 "--out-obj" oa) ""))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (gdecl "extern int64_t g9(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);")
+         (gbody "  (void)cid; if(g9(100000, 1, 2, 3, 4, 5, 6, 7, 8) != 100018) return 1;")
+         (gbody-a "  (void)cid; if(g9(100000, 1, 2, 3, 4, 5, 6, 7, 8) != 100018) ex(1);")
+         (f2 (if (and (stringp cc) (fx= (at cx 0) 0))
+               (let* ((cs (cat wd "/g9_x64.c")) (_wc (write-file cs (mk-trap-c t 0 gdecl gbody))) (ex (cat wd "/g9_x64"))
+                      (lr (sh/exec-cmd (list cc "-O2" cs ox "-o" ex) ""))
+                      (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex) "") (vec 1 "" (at lr 2)))))
+                 (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
+                   "fs-stack self-recursive g9 x86-64 -O1 depth=100000 runs O(1) stack == 100018" (cat (at lr 2) (at rr 2)) f1))
+               f1))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64)))
+    (if (and (stringp clang) (stringp lld) (stringp qa) (fx= (at ca 0) 0))
+      (let* ((cs (cat wd "/g9_a64.c")) (_wc (write-file cs (mk-trap-c nil 0 gdecl gbody-a)))
+             (rr (run-a64-nostdlib clang lld qa cs oa (cat wd "/g9_a64"))))
+        (chk (fx= (at rr 0) 0)
+          "fs-stack self-recursive g9 AArch64 -O1 depth=100000 runs O(1) stack == 100018" (at rr 2) f2))
+      f2)))
+
+;; Build C harness verifying `l9-i64`, `l9-fp`, `l9-retp`, `rec10-fp`, `call-fp-nt`, `sum16-fp`, and `call-16fp`.
+(def- mk-fp-ext-c ((hosted-p bool)) -> str
+  (cat (if hosted-p "#include <stdint.h>\n"
+         "typedef long long int64_t;\nstatic inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n")
+       "extern double l9_i64(int64_t,double,double,double,double,double,double,double,double,double);\n"
+       "extern double l9_fp(double,double,double,double,double,double,double,double,double);\n"
+       "extern double l9_retp(double,double,double,double,double,double,double,double,double);\n"
+       "extern double rec10_fp(int64_t,double,double,double,double,double,double,double,double,double,double);\n"
+       "extern double call_fp_nt(double);\n"
+       "extern double sum16_fp(double,double,double,double,double,double,double,double,double,double,double,double,double,double,double,double);\n"
+       "extern double call_16fp(void*);\n"
+       (if hosted-p "int main(void){\n" "void _start(void){\n")
+       "  double arr[16]={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}; int rc=0;\n"
+       "  if(l9_i64(5,1,2,3,4,5,6,7,8,9)!=50.0) rc=1;\n"
+       "  else if(l9_fp(5.0,1,2,3,4,5,6,7,8)!=41.0) rc=2;\n"
+       "  else if(l9_retp(5.0,1,2,3,4,5,6,7,8)!=11.0) rc=3;\n"
+       "  else if(rec10_fp(4,1,2,3,4,5,6,7,8,9,10)!=59.0) rc=4;\n"
+       "  else if(call_fp_nt(2.0)!=553.0) rc=5;\n"
+       "  else if(sum16_fp(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)!=136.0) rc=6;\n"
+       "  else if(call_16fp(arr)!=136.0) rc=7;\n"
+       (if hosted-p "  return rc;\n}\n" "  ex(rc);\n}\n")))
+
+;; Feature 8: `> 8` FP internal & recursive `fs-stack` calls (`l9`, `rec10-fp`, `call-fp-nt`, `sum16-fp` + `call-16fp`).
+(def- test-fp-stack-internal-rec ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/fp_ext.aln"))
+         (_w (write-file src
+               (cat "(def l9-i64 ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64))\n"
+                    "  (if (fx<= n 0) (f64+ (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h))) k)\n"
+                    "    (l9-i64 (fx- n 1) (f64+ a 1.0) b c d e f g h k)))\n"
+                    "(def l9-fp ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64))\n"
+                    "  (if (f64< a 1.0) (f64+ (f64+ (f64+ b c) (f64+ d e)) (f64+ (f64+ f g) (f64+ h k)))\n"
+                    "    (l9-fp (f64- a 1.0) (f64+ b 1.0) c d e f g h k)))\n"
+                    "(def l9-retp ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64))\n"
+                    "  (if (f64< a 1.0) b (l9-retp (f64- a 1.0) (f64+ b c) c d e f g h k)))\n"
+                    "(def rec10-fp ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64) (m f64))\n"
+                    "  (if (fx<= n 0) (f64+ (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h))) (f64+ k m))\n"
+                    "    (f64+ 1.0 (rec10-fp (fx- n 1) a b c d e f g h k m))))\n"
+                    "(def sum10-fp ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64) (m f64))\n"
+                    "  (if (f64< a 0.0) (f64+ (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h))) (f64+ k m))\n"
+                    "    (f64* (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h))) (f64+ k m))))\n"
+                    "(def call-fp-nt ((x f64))\n"
+                    "  (f64+ (sum10-fp x 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)\n"
+                    "        (sum10-fp (f64- 0.0 x) 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)))\n"
+                    "(def sum16-fp ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                    "               (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64))\n"
+                    "  (f64+ (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ a6 a7)))\n"
+                    "        (f64+ (f64+ (f64+ a8 a9) (f64+ a10 a11)) (f64+ (f64+ a12 a13) (f64+ a14 a15)))))\n"
+                    "(def call-16fp ((p int)) !ffi\n"
+                    "  (sum16-fp (ffi-read-f64 p 0) (ffi-read-f64 p 8) (ffi-read-f64 p 16) (ffi-read-f64 p 24)\n"
+                    "            (ffi-read-f64 p 32) (ffi-read-f64 p 40) (ffi-read-f64 p 48) (ffi-read-f64 p 56)\n"
+                    "            (ffi-read-f64 p 64) (ffi-read-f64 p 72) (ffi-read-f64 p 80) (ffi-read-f64 p 88)\n"
+                    "            (ffi-read-f64 p 96) (ffi-read-f64 p 104) (ffi-read-f64 p 112) (ffi-read-f64 p 120)))\n"
+                    "(export-c \"l9_i64\" l9-i64 ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64)) -> f64)\n"
+                    "(export-c \"l9_fp\" l9-fp ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64)) -> f64)\n"
+                    "(export-c \"l9_retp\" l9-retp ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64)) -> f64)\n"
+                    "(export-c \"rec10_fp\" rec10-fp ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64) (m f64)) -> f64)\n"
+                    "(export-c \"call_fp_nt\" call-fp-nt ((x f64)) -> f64)\n"
+                    "(export-c \"sum16_fp\" sum16-fp ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                    "                               (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)) -> f64)\n"
+                    "(export-c \"call_16fp\" call-16fp ((p c-ptr)) -> f64)\n")))
+         (f1 (->> fail
+               (check-targets-0und alien src wd "fpext" "-O1" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien src wd "fpext" "-O2" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien src wd "fpext" "-Os" '("x86-64-linux" "aarch64-linux" "aarch64-apple-ios"))))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (stringp cc)
+               (let* ((cs (cat wd "/fpext_x64.c")) (_wc (write-file cs (mk-fp-ext-c t)))
+                      (run-x (lambda ((opt str)) -> bool
+                               (let* ((ex (cat wd "/fpext_x64_" opt))
+                                      (lr (sh/exec-cmd (list cc "-O2" cs (cat wd "/fpext_x86-64-linux_" opt ".o") "-o" ex) "")))
+                                 (and (fx= (at lr 0) 0) (fx= (at (sh/exec-cmd (list ex) "") 0) 0))))))
+                 (chk (and (run-x "O1") (run-x "O2") (run-x "Os"))
+                   ">8-FP internal/recursive fs-stack x86-64 live exec (-O1, -O2, -Os): l9/rec10/call-fp-nt/sum16/call-16fp exact" "" f1))
+               (progn (print "  [SKIP] >8-FP x86-64 live exec: gcc/clang not found") f1)))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64)))
+    (if (and (stringp clang) (stringp lld) (stringp qa))
+      (let* ((cs (cat wd "/fpext_a64.c")) (_wc (write-file cs (mk-fp-ext-c nil)))
+             (run-a (lambda ((opt str)) -> bool
+                      (fx= (at (run-a64-nostdlib clang lld qa cs (cat wd "/fpext_aarch64-linux_" opt ".o") (cat wd "/fpext_a64_" opt)) 0) 0))))
+        (chk (and (run-a "O1") (run-a "O2") (run-a "Os"))
+          ">8-FP internal/recursive fs-stack AArch64 qemu-aarch64 live exec (-O1, -O2, -Os): l9/rec10/call-fp-nt/sum16/call-16fp exact" "" f2))
+      (progn (print "  [SKIP] >8-FP AArch64 live exec: clang/ld.lld/qemu-aarch64 not found") f2))))
+
+;; Feature 9: Exact 61-bit fixnum sign-extension (`test-div-s64`) and standalone full-64-bit `i64_id` module across -O1/-O2/-Os.
+(def- test-fixword-div-and-i64-id ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sdiv (cat wd "/div_s64.aln"))
+         (_wd (write-file sdiv
+                (cat "(def test-div-s64 ((sel i64) (a i64) (b i64) (c int)) (if (fx= sel 0) (fx/ a b) c))\n"
+                     "(export-c \"test_div_s64\" test-div-s64 ((sel i64) (a i64) (b i64) (c i64)) -> i64)\n")))
+         (sid (cat wd "/i64_id_only.aln"))
+         (_wi (write-file sid
+                (cat "(def i64-id ((a int)) a)\n"
+                     "(export-c \"i64_id\" i64-id ((a i64)) -> i64)\n")))
+         (f1 (->> fail
+               (check-targets-0und alien sdiv wd "divs64" "-O1" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien sdiv wd "divs64" "-O2" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien sdiv wd "divs64" "-Os" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien sid wd "i64id" "-O1" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien sid wd "i64id" "-O2" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien sid wd "i64id" "-Os" '("x86-64-linux" "aarch64-linux"))))
+         (decl "extern int64_t test_div_s64(int64_t,int64_t,int64_t,int64_t); extern int64_t i64_id(int64_t);")
+         (bbody (cat "  int64_t mn = (-9223372036854775807LL - 1LL), mx = 9223372036854775807LL, fmin = -(1LL << 60);\n"
+                     "  (void)cid;\n"
+                     "  if (test_div_s64(0, fmin, -1, 1) != fmin) FAIL_STMT(1);\n"
+                     "  if (test_div_s64(0, -42, 6, 1) != -7) FAIL_STMT(2);\n"
+                     "  if (test_div_s64(1, 0, 1, mn) != mn || test_div_s64(1, 0, 1, mx) != mx) FAIL_STMT(3);\n"
+                     "  if (i64_id(mn) != mn || i64_id(mx) != mx || i64_id(0) != 0 || i64_id(-1) != -1) FAIL_STMT(4);\n"))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (stringp cc)
+               (let* ((cs (cat wd "/div_id_x64.c"))
+                      (_wc (write-file cs (mk-trap-c t 0 (cat "#define FAIL_STMT(c) return (c)\n" decl) bbody)))
+                      (run-x (lambda ((opt str)) -> bool
+                               (let* ((ex (cat wd "/div_id_x64_" opt))
+                                      (lr (sh/exec-cmd (list cc "-O2" cs
+                                            (cat wd "/divs64_x86-64-linux_" opt ".o")
+                                            (cat wd "/i64id_x86-64-linux_" opt ".o") "-o" ex) "")))
+                                 (and (fx= (at lr 0) 0) (fx= (at (sh/exec-cmd (list ex) "") 0) 0))))))
+                 (chk (and (run-x "O1") (run-x "O2") (run-x "Os"))
+                   "fix.word exact 61-bit sar (test_div_s64) & standalone i64_id x86-64 live exec (-O1, -O2, -Os) exact" "" f1))
+               (progn (print "  [SKIP] test_div_s64 & i64_id x86-64 live exec: gcc/clang not found") f1)))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64)))
+    (if (and (stringp clang) (stringp lld) (stringp qa))
+      (let* ((cs (cat wd "/div_id_a64.c"))
+             (_wc (write-file cs (mk-trap-c nil 0 (cat "#define FAIL_STMT(c) ex(c)\n" decl) bbody)))
+             (run-a (lambda ((opt str)) -> bool
+                      (let* ((ex (cat wd "/div_id_a64_" opt))
+                             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector"
+                                   "-nostdlib" "-static" (cat "-fuse-ld=" lld) "-Wl,-e,_start" cs
+                                   (cat wd "/divs64_aarch64-linux_" opt ".o")
+                                   (cat wd "/i64id_aarch64-linux_" opt ".o") "-o" ex) "")))
+                        (and (fx= (at lr 0) 0) (fx= (at (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "sh" qa ex) "") 0) 0))))))
+        (chk (and (run-a "O1") (run-a "O2") (run-a "Os"))
+          "fix.word exact 61-bit sar (test_div_s64) & standalone i64_id AArch64 qemu-aarch64 live exec (-O1, -O2, -Os) exact" "" f2))
+      (progn (print "  [SKIP] test_div_s64 & i64_id AArch64 live exec: clang/ld.lld/qemu-aarch64 not found") f2))))
+
+;; Build hosted AArch64 TBI-tagged overlapping `ffi-memmove` test source (`0xB4 << 56` vs `0xFF << 56` across `n = 1..1024` + 56-bit VA wrap).
+(def- mk-a64-tbi-hosted-aln () -> str
+  (cat "(def fill-buf ((buf int) (ref int) (n i64) (i i64)) !ffi\n"
+       "  (if (fx>= i (fx+ n 16)) 0\n"
+       "    (let ((b (fxand (fx+ (fx* i 37) n) 255)))\n"
+       "      (ffi-write-u8 buf i b) (ffi-write-u8 ref i b) (fill-buf buf ref n (fx+ i 1)))))\n"
+       "(def cmp-buf ((buf int) (ref int) (d i64) (s i64) (n i64) (i i64)) !ffi\n"
+       "  (if (fx>= i n) 0\n"
+       "    (if (fx= (ffi-read-u8 buf (fx+ d i)) (ffi-read-u8 ref (fx+ s i)))\n"
+       "      (cmp-buf buf ref d s n (fx+ i 1)) 1)))\n"
+       "(def one-tbi ((buf int) (ref int) (n i64)) !ffi\n"
+       "  (let* ((tb4 (u64-shl 180 56)) (tff (u64-shl 255 56))\n"
+       "         (p0-ff (u64-or buf tff)) (p1-b4 (u64-or (ffi-ptr-add buf 1) tb4)) (p0-b4 (u64-or buf tb4)))\n"
+       "    (fill-buf buf ref n 0)\n"
+       "    (if (not (fx= (ffi-memmove p1-b4 p0-ff n) n)) 1\n"
+       "      (if (not (fx= (cmp-buf buf ref 1 0 n 0) 0)) 2\n"
+       "        (progn (fill-buf buf ref n 0)\n"
+       "          (if (not (fx= (ffi-memmove p0-ff p1-b4 n) n)) 3\n"
+       "            (if (not (fx= (cmp-buf buf ref 0 1 n 0) 0)) 4\n"
+       "              (progn (fill-buf buf ref n 0)\n"
+       "                (if (not (fx= (ffi-memmove p0-b4 p0-ff n) n)) 5\n"
+       "                  (cmp-buf buf ref 0 0 n 0))))))))))\n"
+       "(def run-szs ((buf int) (ref int) szs) !ffi\n"
+       "  (if (null szs) 0\n"
+       "    (let ((e (one-tbi buf ref (car szs)))) (if (fx= e 0) (run-szs buf ref (cdr szs)) e))))\n"
+       "(def main () (!ffi !try)\n"
+       "  (let* ((buf (ffi-alloc-buf 2048)) (ref (ffi-alloc-buf 2048))\n"
+       "         (rc (run-szs buf ref '(1 7 8 15 32 65 256 1024)))\n"
+       "         (badp (u64-or (u64-shl 180 56) 72057594037927932))\n"
+       "         (tr (xa-try (lambda () (ffi-memmove badp buf 16))))\n"
+       "         (tr-ok (and (vecp tr) (eq (at tr 0) 'err))))\n"
+       "    (ffi-free-buf buf 2048) (ffi-free-buf ref 2048) (if (and (fx= rc 0) tr-ok) 77 1)))\n"))
+
+;; Feature 10: AArch64 TBI-safe overlapping `ffi-memmove` & 56-bit VA wraparound trap in BOTH hosted AND freestanding modes under QEMU.
+(def- test-a64-tbi-memmove ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((qa (find-qemu-a64)) (clang (sh/which "clang")) (lld (find-lld))
+         (f1 (if (stringp qa)
+               (let* ((hs (cat wd "/tbi_mm_hosted.aln")) (_wh (write-file hs (mk-a64-tbi-hosted-aln)))
+                      (e1 (cat wd "/tbi_mm_a64_o1")) (e2 (cat wd "/tbi_mm_a64_o2"))
+                      (c1 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--caps" "ffi,try" "-O1" "--file" hs "--out-elf" e1) ""))
+                      (c2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--caps" "ffi,try" "-O2" "--file" hs "--out-elf" e2) ""))
+                      (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list qa e1 "--call" "main") "") (vec 1 "" (at c1 2))))
+                      (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list qa e2 "--call" "main") "") (vec 1 "" (at c2 2))))
+                      (ok1 (and (fx= (at r1 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at r1 1)))))) "77")))
+                      (ok2 (and (fx= (at r2 0) 0) (equal (s/trim (car (reverse (s/split-lines (s/trim (at r2 1)))))) "77"))))
+                 (chk (and ok1 ok2)
+                   "ffi-memmove hosted AArch64 TBI overlap (0xB4 vs 0xFF, n=1..1024, fwd/bwd/same-VA) + 56-bit VA wrap trap (-O1 & -O2)"
+                   (cat "o1=" (s/trim (at r1 1)) " o2=" (s/trim (at r2 1)) " " (at r1 2) (at r2 2)) fail))
+               (progn (print "  [SKIP] ffi-memmove hosted AArch64 TBI: qemu-aarch64 not found") fail))))
+    (if (and (stringp clang) (stringp lld) (stringp qa))
+      (let* ((decl "extern int64_t do_memmove(void*, void*, int64_t);")
+             (body (cat "  unsigned char buf[1040], ref[1040];\n"
+                        "  int szs[8] = {1, 7, 8, 15, 32, 65, 256, 1024};\n"
+                        "  if (cid == 1) {\n"
+                        "    void *bad = (void*)(0xB4FFFFFFFFFFFFFCULL);\n"
+                        "    (void)do_memmove(bad, buf, 16);\n"
+                        "    ex(0);\n"
+                        "  }\n"
+                        "  for (int k = 0; k < 8; k++) {\n"
+                        "    int n = szs[k];\n"
+                        "    for (int i = 0; i < n + 8; i++) { buf[i] = ref[i] = (unsigned char)((i * 37 + n) & 255); }\n"
+                        "    void *d1 = (void*)(((uint64_t)(buf + 1)) | (0xB4ULL << 56));\n"
+                        "    void *s1 = (void*)(((uint64_t)buf) | (0xFFULL << 56));\n"
+                        "    if (do_memmove(d1, s1, n) != n) ex(1);\n"
+                        "    for (int i = 0; i < n; i++) if (buf[1 + i] != ref[i]) ex(2);\n"
+                        "    for (int i = 0; i < n + 8; i++) { buf[i] = ref[i] = (unsigned char)((i * 53 + n) & 255); }\n"
+                        "    void *d2 = (void*)(((uint64_t)buf) | (0xFFULL << 56));\n"
+                        "    void *s2 = (void*)(((uint64_t)(buf + 1)) | (0xB4ULL << 56));\n"
+                        "    if (do_memmove(d2, s2, n) != n) ex(3);\n"
+                        "    for (int i = 0; i < n; i++) if (buf[i] != ref[1 + i]) ex(4);\n"
+                        "  }\n"))
+             (cs0 (cat wd "/tbi_fs_0.c")) (_w0 (write-file cs0 (mk-trap-c nil 0 decl body)))
+             (cs1 (cat wd "/tbi_fs_1.c")) (_w1 (write-file cs1 (mk-trap-c nil 1 decl body)))
+             (r0 (run-a64-nostdlib clang lld qa cs0 (cat wd "/mm_aarch64-linux_O2.o") (cat wd "/tbi_fs_0")))
+             (r1 (run-a64-nostdlib clang lld qa cs1 (cat wd "/mm_aarch64-linux_O2.o") (cat wd "/tbi_fs_1"))))
+        (chk (and (fx= (at r0 0) 0) (or (fx= (at r1 0) 132) (fx= (at r1 0) 133)))
+          "ffi-memmove freestanding AArch64 TBI overlap (0xB4 vs 0xFF, n=1..1024, fwd & bwd) + 56-bit VA wrap trap"
+          (cat "r0=" (str (at r0 0)) " r1=" (str (at r1 0)) " " (at r0 2) (at r1 2)) f1))
+      (progn (print "  [SKIP] ffi-memmove freestanding AArch64 TBI: clang/ld.lld/qemu-aarch64 not found") f1))))
+
+;; Build an acyclic chain of `n` 7-GPR stack-arg functions (`sc0 -> sc1 -> ... -> sc(n-1)`) for linear O(V + E) Tarjan SCC scaling.
+(def- mk-stk-chain-src ((i i64) (n i64) acc) -> str
+  (if (fx>= i n) (cat acc "(export-c \"sc0\" sc0 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)\n")
+    (let ((fn (if (fx= i (fx- n 1))
+                (cat "(def sc" (str i) " ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) (fx+ a g))\n")
+                (cat "(def sc" (str i) " ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) (sc" (str (fx+ i 1)) " (fx+ a 1) b c d e f g))\n"))))
+      (mk-stk-chain-src (fx+ i 1) n (cat acc fn)))))
+
+;; Feature 11: Single-pass O(V + E) Tarjan SCC mutual-tailcall cycle detection (4-step 1-stack-member, FP cycle, 400-node acyclic chain).
+(def- test-scc-tailcall-cycles ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sc4 (cat wd "/scc4.aln"))
+         (_w4 (write-file sc4
+                (cat "(def c0 ((n i64) (a i64)) (if (fx<= n 0) a (c1 (fx- n 1) a)))\n"
+                     "(def c1 ((n i64) (a i64)) (if (fx<= n 0) a (c2 (fx- n 1) a 1 2 3 4 5)))\n"
+                     "(def c2 ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) (if (fx<= n 0) (fx+ a f) (c3 (fx- n 1) a)))\n"
+                     "(def c3 ((n i64) (a i64)) (if (fx<= n 0) a (c0 (fx- n 1) a)))\n"
+                     "(export-c \"c0\" c0 ((n i64) (a i64)) -> i64)\n")))
+         (sfp (cat wd "/scc_fp.aln"))
+         (_wf (write-file sfp
+                (cat "(def ping9-fp ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64))\n"
+                     "  (if (fx<= n 0) a (pong9-fp (fx- n 1) b c d e f g h k a)))\n"
+                     "(def pong9-fp ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64))\n"
+                     "  (if (fx<= n 0) a (ping9-fp (fx- n 1) b c d e f g h k a)))\n"
+                     "(export-c \"ping9_fp\" ping9-fp ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64)) -> f64)\n")))
+         (rej-p (lambda ((tgt str) (src str) (opt str)) -> bool
+                  (let ((r (sh/exec-cmd (list alien "--target" tgt "--lib" "--freestanding" opt "--file" src "--out-obj" (cat wd "/scc_rej.o")) "")))
+                    (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "mutual tailcall to >6-GPR/>8-FP")))))
+         (sch (cat wd "/scc_chain400.aln"))
+         (_wc (write-file sch (mk-stk-chain-src 0 400 "")))
+         (och (cat wd "/scc_chain400.o"))
+         (rch (sh/exec-cmd (list "timeout" "30" alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O1" "--verify-ir" "--file" sch "--out-obj" och) ""))
+         (uch (if (fx= (at rch 0) 0) (count-und och) -1)))
+    (->> fail
+      (chk (and (rej-p "x86-64-linux" sc4 "-O1") (rej-p "x86-64-linux" sc4 "-O2") (rej-p "x86-64-linux" sc4 "-Os"))
+        "Tarjan SCC 4-step cycle with 1 stack-arg member rejected identically at -O1, -O2, -Os" "")
+      (chk (and (rej-p "x86-64-linux" sfp "-O1") (rej-p "x86-64-linux" sfp "-O2") (rej-p "x86-64-linux" sfp "-Os")
+                (rej-p "aarch64-linux" sfp "-O1") (rej-p "aarch64-linux" sfp "-O2") (rej-p "aarch64-linux" sfp "-Os"))
+        "Tarjan SCC FP mutual tailcall cycle (ping9-fp<->pong9-fp) rejected on x86-64 & AArch64 at -O1, -O2, -Os" "")
+      (chk (and (fx= (at rch 0) 0) (fx= uch 0))
+        "Tarjan SCC linear O(V + E) scaling: 400-function acyclic 7-GPR stack-arg chain compiles (<30s, --verify-ir, 0 UND)"
+        (cat "rc=" (str (at rch 0)) " und=" (str uch) " " (at rch 2))))))
+
+;; Run x86-64 and AArch64 live exec checks for 9-GPR acyclic `fs-stack` ret-guard demotion at optimization flag `opt`.
+(def- run-stk-rg-opt ((alien str) (src str) (wd str) (opt str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tag (sub opt 1 (len opt)))
+         (ox (cat wd "/stkrg_x64_" tag ".o")) (oa (cat wd "/stkrg_a64_" tag ".o"))
+         (cx (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" opt "--verify-ir" "--file" src "--out-obj" ox) ""))
+         (ca (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "--freestanding" opt "--verify-ir" "--file" src "--out-obj" oa) ""))
+         (ux (if (fx= (at cx 0) 0) (count-und ox) -1)) (ua (if (fx= (at ca 0) 0) (count-und oa) -1))
+         (f1 (chk (and (fx= (at cx 0) 0) (fx= ux 0) (fx= (at ca 0) 0) (fx= ua 0))
+               (cat "fs-stack 9-GPR ret-guard demotion " opt ": x86-64 & AArch64 compile (--verify-ir, 0 UND)")
+               (cat "x64=" (str (at cx 0)) "/" (str ux) " a64=" (str (at ca 0)) "/" (str ua) " " (at cx 2) (at ca 2)) fail))
+         (decl (cat "extern int64_t wrap9_fix(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+                    "extern int64_t call_wrap9_ign(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);"))
+         (body (cat "  if (cid == 0) { if (wrap9_fix(0, 1, 2, 3, 4, 5, 6, 7, 8) != 36) FAIL_STMT(1); if (call_wrap9_ign(0, 1, 2, 3, 4, 5, 6, 7, 8) != 99) FAIL_STMT(2); }\n"
+                    "  else if (cid == 1) { (void)wrap9_fix(1, 1, 2, 3, 4, 5, 6, 7, 8); }\n"
+                    "  else if (cid == 2) { (void)call_wrap9_ign(1, 1, 2, 3, 4, 5, 6, 7, 8); }\n"
+                    "  else if (cid == 3) { (void)call_wrap9_ign(2, 1, 2, 3, 4, 5, 6, 7, 8); }\n"))
+         (ok-trap (lambda ((r (vec any))) -> bool (or (fx= (at r 0) 132) (fx= (at r 0) 133))))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (and (stringp cc) (fx= (at cx 0) 0))
+               (let* ((cs (cat wd "/stkrg_x64_" tag ".c")) (ex (cat wd "/stkrg_x64_" tag))
+                      (_w (write-file cs (mk-trap-c t -1 (cat "#define FAIL_STMT(c) return (c)\n" decl) body)))
+                      (lr (sh/exec-cmd (list cc "-O2" cs ox "-o" ex) ""))
+                      (rx (lambda ((k str)) -> (vec any)
+                            (if (fx= (at lr 0) 0) (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "sh" ex k) "") (vec 1 "" (at lr 2)))))
+                      (r0 (rx "0")) (r1 (rx "1")) (r2 (rx "2")) (r3 (rx "3")))
+                 (chk (and (fx= (at r0 0) 0) (ok-trap r1) (ok-trap r2) (ok-trap r3))
+                   (cat "fs-stack 9-GPR ret-guard x86-64 " opt ": valid returns 36/99; bad nil/t traps even when return ignored")
+                   (cat "rcs=" (str (at r0 0)) "/" (str (at r1 0)) "/" (str (at r2 0)) "/" (str (at r3 0))) f1))
+               f1))
+         (clang (sh/which "clang")) (lld (find-lld)) (qa (find-qemu-a64)))
+    (if (and (stringp clang) (stringp lld) (stringp qa) (fx= (at ca 0) 0))
+      (let* ((ra (lambda ((cid i64)) -> (vec any)
+                   (let* ((cs (cat wd "/stkrg_a64_" tag "_" (str cid) ".c"))
+                          (_w (write-file cs (mk-trap-c nil cid (cat "#define FAIL_STMT(c) ex(c)\n" decl) body))))
+                     (run-a64-nostdlib clang lld qa cs oa (cat wd "/stkrg_a64_" tag "_" (str cid))))))
+             (r0 (ra 0)) (r1 (ra 1)) (r2 (ra 2)) (r3 (ra 3)))
+        (chk (and (fx= (at r0 0) 0) (ok-trap r1) (ok-trap r2) (ok-trap r3))
+          (cat "fs-stack 9-GPR ret-guard AArch64 " opt ": valid returns 36/99; bad nil/t traps even when return ignored")
+          (cat "rcs=" (str (at r0 0)) "/" (str (at r1 0)) "/" (str (at r2 0)) "/" (str (at r3 0))) f2))
+      f2)))
+
+;; Feature 12: 9-GPR acyclic `fs-stack` tailcall preserving `ret-guard` (valid return + trapping bad value) across -O1/-O2/-Os on x86-64 & AArch64.
+(def- test-fs-stack-retguard ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/stk_retguard.aln"))
+         (_w (write-file src
+               (cat "(def dyn9-spin ((n i64) (acc i64))\n"
+                    "  (if (fx<= n 0) acc (dyn9-spin (fx- n 1) (fx+ acc 1))))\n"
+                    "(def dyn9 ((sel i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64))\n"
+                    "  (if (fx= sel 0)\n"
+                    "    (dyn9-spin 0 (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h))))\n"
+                    "    (if (fx= sel 1) nil t)))\n"
+                    "(def wrap9-fix ((sel i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64\n"
+                    "  (dyn9 sel a b c d e f g h))\n"
+                    "(def call-wrap9-ign ((sel i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64\n"
+                    "  (let ((_v (wrap9-fix sel a b c d e f g h))) 99))\n"
+                    "(export-c \"wrap9_fix\" wrap9-fix ((sel i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)\n"
+                    "(export-c \"call_wrap9_ign\" call-wrap9-ign ((sel i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)\n"))))
+    (->> fail
+      (run-stk-rg-opt alien src wd "-O1")
+      (run-stk-rg-opt alien src wd "-O2")
+      (run-stk-rg-opt alien src wd "-Os"))))
+
+;; Build `n` guard arms `(if (fx= sel i) (fx+ x 1) ...)` and `n` disjoint query arms `(if (fx= sel (n+i)) (ffi-read-u8 p x) ...)` in O(n) via list accumulation.
+(def- mk-dom-k-arms ((i i64) (n i64) (q-p bool) acc) -> (list str)
+  (if (fx>= i n) acc
+    (let ((arm (if q-p
+                 (cat "(if (fx= sel " (str (fx+ n i)) ") (ffi-read-u8 p x) ")
+                 (cat "(if (fx= sel " (str i) ") (fx+ x 1) "))))
+      (mk-dom-k-arms (fx+ i 1) n q-p (cons arm acc)))))
+
+;; Append `n` closing parens onto `acc`.
+(def- mk-close-parens ((n i64) acc) -> (list str)
+  (if (fx<= n 0) acc (mk-close-parens (fx- n 1) (cons ")" acc))))
+
+;; Feature 13: Linear O(V + I) dominator-tree DFS guard scaling (`K = 200` guards + `K = 200` disjoint queries on same `x`, no leak).
+(def- test-dom-guard-k200 ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((k 200)
+         (p1 (mk-dom-k-arms 0 k nil (list "(def dom-k200 ((p int) (sel i64) (is-ok i64)) !ffi\n  (let ((x (if (fx= is-ok 0) nil 0)))\n    ")))
+         (p2 (mk-dom-k-arms 0 k t p1))
+         (p3 (mk-close-parens (fx* k 2) (cons "0" p2)))
+         (body (cat (string-join (reverse p3) "") "))\n(export-c \"dom_k200\" dom-k200 ((p c-ptr) (sel i64) (is_ok i64)) -> i64)\n"))
+         (src (cat wd "/dom_k200.aln")) (_w (write-file src body))
+         (o2 (cat wd "/dom_k200_O2.o")) (os (cat wd "/dom_k200_Os.o"))
+         (c2 (sh/exec-cmd (list "timeout" "30" alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" o2) ""))
+         (cs (sh/exec-cmd (list "timeout" "30" alien "--target" "x86-64-linux" "--lib" "--freestanding" "-Os" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" os) ""))
+         (u2 (if (fx= (at c2 0) 0) (count-und o2) -1)) (us (if (fx= (at cs 0) 0) (count-und os) -1))
+         (f1 (chk (and (fx= (at c2 0) 0) (fx= u2 0) (fx= (at cs 0) 0) (fx= us 0))
+               "dom-tree DFS O(V + I) scaling: K=200 guards + K=200 disjoint queries compiles (<30s, --verify-ir, 0 UND) at -O2 & -Os"
+               (cat "o2=" (str (at c2 0)) "/" (str u2) " os=" (str (at cs 0)) "/" (str us) " " (at c2 2) (at cs 2)) fail))
+         (cc (or (sh/which "gcc") (sh/which "clang"))))
+    (if (and (stringp cc) (fx= (at c2 0) 0))
+      (let* ((cs-c (cat wd "/dom_k200.c")) (ex (cat wd "/dom_k200_x64"))
+             (decl "extern int64_t dom_k200(void*, int64_t, int64_t);")
+             (cbody (cat "  unsigned char buf[8] = {73, 0, 0, 0, 0, 0, 0, 0};\n"
+                         "  if (cid == 0) { if (dom_k200(buf, 250, 1) != 73) return 1; if (dom_k200(buf, 50, 1) != 1) return 2; }\n"
+                         "  else { (void)dom_k200(buf, 250, 0); }\n"))
+             (_wc (write-file cs-c (mk-trap-c t -1 decl cbody)))
+             (lr (sh/exec-cmd (list cc "-O2" cs-c o2 "-o" ex) ""))
+             (r0 (if (fx= (at lr 0) 0) (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" 0" "sh" ex) "") (vec 1 "" (at lr 2))))
+             (r1 (if (fx= (at lr 0) 0) (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" 1" "sh" ex) "") (vec 1 "" (at lr 2)))))
+        (chk (and (fx= (at r0 0) 0) (or (fx= (at r1 0) 132) (fx= (at r1 0) 133)))
+          "dom-tree DFS K=200 x86-64 live exec: valid query==73, guard==1, disjoint nil query traps (no guard leak)"
+          (cat "r0=" (str (at r0 0)) " r1=" (str (at r1 0))) f1))
+      f1)))
+
+;; Entrypoint: run all P0 Batch 1 freestanding capability and soundness/ABI test groups in an isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (wd (sh/mktemp-dir "fs_batch1"))
+         (_p (print "=== P0 Batch 1: --lib --freestanding Stack Args, ffi-read-ptr, Full 64-bit, ffi-memmove, -Os Diet & Soundness ==="))
+         (fails (->> 0
+                  (test-stack-args alien wd)
+                  (test-ptr-and-64bit alien wd)
+                  (test-memmove alien wd)
+                  (test-memmove-hosted-matrix alien wd)
+                  (test-dom-guard-traps alien wd)
+                  (test-fs-stack-tailcall-parity alien wd)
+                  (test-fp-stack-internal-rec alien wd)
+                  (test-fixword-div-and-i64-id alien wd)
+                  (test-a64-tbi-memmove alien wd)
+                  (test-scc-tailcall-cycles alien wd)
+                  (test-fs-stack-retguard alien wd)
+                  (test-dom-guard-k200 alien wd)
+                  (test-diet alien wd)))
+         (_rm (sh/rm-rf wd)))
+    (print (cat "=== freestanding_batch1_test: FAIL=" (str fails) " ==="))
+    (if (fx= fails 0) 0 1)))
