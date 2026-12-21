@@ -3662,6 +3662,12 @@
     (vec "ProtoCheckedExtracted" 'extracted "bench/verify/proto_checked/ProtoCheckedExtracted.lean"
          "lib/cbor_checked.aln,lib/proto_checked.aln"
          "@manifest:bench/verify/proto_checked/proto_roots.txt")
+    (vec "MsgpackCheckedExtracted" 'extracted "bench/verify/msgpack_checked/MsgpackCheckedExtracted.lean"
+         "lib/msgpack_checked.aln"
+         "@manifest:bench/verify/msgpack_checked/msgpack_roots.txt")
+    (vec "JwtCheckedExtracted" 'extracted "bench/verify/jwt_checked/JwtCheckedExtracted.lean"
+         "lib/jwt_checked.aln"
+         "@manifest:bench/verify/jwt_checked/jwt_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -10927,6 +10933,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict proto_checked Init-only allowlist")))
          ((null (member "ProtoCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import ProtoCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "MsgpackCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "MsgpackCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict msgpack_checked Init-only allowlist")))
+         ((null (member "MsgpackCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import MsgpackCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "JwtCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "JwtCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict jwt_checked Init-only allowlist")))
+         ((null (member "JwtCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import JwtCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
