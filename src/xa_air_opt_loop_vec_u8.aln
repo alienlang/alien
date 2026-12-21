@@ -2941,7 +2941,7 @@
 (def xa-air-opt-r3-post-bce-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (at (xa-air-fn-attrs fn)))
     (if (or (fx< nb 4) (fx> nb 600) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "wproof-body") (xa-air-v-has-attr-p at "ptw-wrap") (not (xa-air-opt-loop-attr-any-p blocks 1 nb "loop-header")) (xa-air-opt-has-handler-p blocks 0 nb) (fx> (xa-air-r3ml-scan-blks blocks 0 nb 'fbip 0) 0)) fn
-      (let* ((f1 (if (fx< (xa-air-r3ml-scan-blks blocks 0 nb 'ult 0) 2) fn (xa-air-r3mb-ver-rounds fn 2))) (b1 (xa-air-fn-blocks f1)))
+      (let* ((f1 (if (fx< (xa-air-r3ml-scan-blks blocks 0 nb 'ult 0) 2) fn (xa-air-r3mb-ver-rounds fn 2 t))) (b1 (xa-air-fn-blocks f1)))
         (if (fx> (vec-len b1) 400) f1 (xa-air-opt-r3-win-guard-fn f1))))))
 ;; Builds block-0 `(l.val.bits p)` + `(l.sar _ 3)` untag instructions for needed entry fixnum params, propagating `ub:` marks.
 (def xa-air-opt-sf-fp0-prep (ps fp0-m vt (tid i64) um f61 f60 ub-m adds)
