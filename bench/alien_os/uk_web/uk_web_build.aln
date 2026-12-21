@@ -1,0 +1,199 @@
+#!/usr/bin/env alien-run
+;;; Builds the pure Typed Alien-S web unikernel and its host tools into a scratch directory:
+;;; expands the guest sources (uk_guest_*.aln quoted leaf lists: layout constants, literal stores, window checks)
+;;; into one module, compiles it with `build/alien --target x86-64-none --allow-priv-isa --verify-ir` to a flat
+;;; image, and builds the thin KVM/vhost-net VMM and the shared Go load generator.
+;;; Usage from the repository root: uk_web_build.aln ABS_OUTDIR
+
+(import sh :as sh)
+(import str :as s)
+
+;; Guest source files in module order (each holds 0-arg defs returning quoted Typed Alien-S forms).
+(def- guest-files () -> (list str)
+  (list "bench/alien_os/uk_web/uk_guest_layout.aln" "bench/alien_os/uk_web/uk_guest_virtio.aln"
+        "bench/alien_os/uk_web/uk_guest_l3.aln" "bench/alien_os/uk_web/uk_guest_tcp.aln"
+        "bench/alien_os/uk_web/uk_guest_http.aln" "bench/alien_os/uk_web/uk_guest_w4.aln"
+        "bench/alien_os/uk_web/uk_guest_main.aln"))
+
+;; Body of `(def NAME () [-> T] 'FORMS)` when it is a quoted list, else nil.
+(def- quoted-body ((form any)) -> any
+  (if (and (pairp form) (eq (car form) 'def) (pairp (cdr form)) (pairp (cddr form)) (null (nth 2 form)))
+    (let* ((rest (cdr (cddr form)))
+           (body (if (and (pairp rest) (eq (car rest) '->)) (cddr rest) rest)))
+      (if (and (pairp body) (null (cdr body)) (pairp (car body)) (eq (car (car body)) 'quote))
+        (cadr (car body))
+        nil))
+    nil))
+
+;; Name of a top-level def form.
+(def- def-name ((form any)) -> any
+  (if (and (pairp form) (pairp (cdr form))) (cadr form) nil))
+
+;; Prepends the elements of xs (reversed) onto acc.
+(def- rev-onto ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+;; Splits every file's quoted defs into (constant map . leaf-forms) in source order; `uk-consts` supplies the
+;; (K-NAME value) table, loaded into a map for O(1) lookups.
+(def- collect ((forms (list any)) (consts any) (leaves-rev (list any))) -> pair
+  (if (null forms) (cons consts (reverse leaves-rev))
+    (let ((body (quoted-body (car forms))))
+      (cond
+        ((null body) (collect (cdr forms) consts leaves-rev))
+        ((eq (def-name (car forms)) 'uk-consts) (collect (cdr forms) (const-map body consts) leaves-rev))
+        (t (collect (cdr forms) consts (rev-onto body leaves-rev)))))))
+
+;; Adds (name value) pairs to the constant map, rejecting duplicates.
+(def- const-map ((pairs (list any)) (m any)) -> any
+  (cond
+    ((null pairs) m)
+    ((has m (car (car pairs))) (error (cat "uk_web_build: duplicate constant " (str (car (car pairs))))))
+    (t (const-map (cdr pairs) (put m (car (car pairs)) (cadr (car pairs)))))))
+
+;; Parses every guest file (forms in file order), failing on a reader error.
+(def- read-all ((files (list str)) (acc-rev (list any))) -> (list any) !fs-ro
+  (if (null files) (reverse acc-rev)
+    (let ((p (try-parse-lisp (read-file (car files)))))
+      (if (not (eq (at p 0) 'ok)) (error (cat "uk_web_build: cannot parse " (car files))))
+      (read-all (cdr files) (rev-onto (at p 1) acc-rev)))))
+
+;; Value of constant `k`; unknown K- names are build errors.
+(def- const-val ((k any) (consts any)) -> int
+  (if (has consts k) (get consts k) (error (cat "uk_web_build: unknown constant " (str k)))))
+
+;; Two's-complement signed view of an unsigned 64-bit literal.
+(def- signed64 ((v int)) -> int
+  (if (>= v 9223372036854775808) (- v 18446744073709551616) v))
+
+;; Little-endian integer of bytes s[i..i+n).
+(def- le-bytes ((s str) (i i64) (n i64) (acc int)) -> int
+  (if (<= n 0) acc (le-bytes s i (- n 1) (+ (* acc 256) (byte s (+ i (- n 1)))))))
+
+;; Little-endian integer of a list of byte values.
+(def- le-list ((bs (list any)) (mul int) (acc int)) -> int
+  (if (null bs) acc (le-list (cdr bs) (* mul 256) (+ acc (* mul (car bs))))))
+
+;; Straight-line u64/u32/u16/u8 stores of literal `lit` at `sl[off..]`.
+(def- put-lit ((sl any) (off any) (lit str) (i i64) (acc (list any))) -> any
+  (let* ((n (len lit)) (rem (- n i))
+         (w (cond ((>= rem 8) 8) ((>= rem 4) 4) ((>= rem 2) 2) ((>= rem 1) 1) (t 0)))
+         (op (cond ((= w 8) 'put-u64!) ((= w 4) 'put-u32!) ((= w 2) 'put-u16!) (t 'put!))))
+    (if (= w 0) (cons 'progn (reverse acc))
+      (put-lit sl off lit (+ i w)
+        (cons (list op sl (list '+ off i) (signed64 (le-bytes lit i w 0))) acc)))))
+
+;; Expands the source conveniences: K- constants, (win! s off n), (swin! s off n), (cnt! s k), (cnt+! s k v),
+;; (put-lit! s off "..."), (lit-len "..."), (lit-word "...") and (le-word b0 b1 ...).
+(def- subst ((x any) (consts any)) -> any
+  (cond
+    ((and (symbolp x) (s/starts-with (str x) "k-")) (const-val x consts))
+    ((not (pairp x)) x)
+    ((eq (car x) 'win!) (window (subst (cadr x) consts) (subst (nth 2 x) consts) (subst (nth 3 x) consts)
+                                (const-val 'K-QLEN consts)))
+    ((eq (car x) 'swin!) (window (subst (cadr x) consts) (subst (nth 2 x) consts) (subst (nth 3 x) consts)
+                                 (const-val 'K-SLEN consts)))
+    ((eq (car x) 'cnt!) (counter (cadr x) (subst (nth 2 x) consts) 1))
+    ((eq (car x) 'cnt+!) (counter (cadr x) (subst (nth 2 x) consts) (subst (nth 3 x) consts)))
+    ((eq (car x) 'put-lit!) (put-lit (cadr x) (subst (nth 2 x) consts) (nth 3 x) 0 nil))
+    ((eq (car x) 'lit-len) (len (cadr x)))
+    ((eq (car x) 'lit-word) (signed64 (le-bytes (cadr x) 0 (len (cadr x)) 0)))
+    ((eq (car x) 'le-word) (signed64 (le-list (cdr x) 1 0)))
+    (t (subst-list x consts nil))))
+
+;; Maps subst over a list form.
+(def- subst-list ((xs any) (consts any) (acc (list any))) -> any
+  (if (pairp xs) (subst-list (cdr xs) consts (cons (subst (car xs) consts) acc)) (reverse acc)))
+
+;; `(win! s off n)`: traps (index -1) unless [off, off+n) lies inside the region of length `lim`, so every
+;; constant-displacement access in that window is bounds-check free afterwards.
+(def- window ((sl any) (off any) (n any) (lim int)) -> any
+  (list 'if (list 'or (list '< off 0) (list '> off (- lim n))) (list 'return (list 'at sl -1))))
+
+;; `(cnt! s k)`: bumps the u64 statistics counter at constant offset k.
+(def- counter ((sl any) (k any) (v any)) -> any
+  (list 'put-u64! sl k (list '+ (list 'load-u64 sl k) v)))
+
+;; Typed Alien-S has no expression statement, so a `call-leaf` in statement position becomes
+;; `(let ((uk_ign i64 (call-leaf ...))) (set! uk_ign 0))` (the dead store folds away).
+(def- stmt ((x any)) -> any
+  (cond
+    ((not (pairp x)) x)
+    ((eq (car x) 'call-leaf) (list 'let (list (list 'uk_ign 'i64 x)) (list 'set! 'uk_ign 0)))
+    ((eq (car x) 'progn) (cons 'progn (stmts (cdr x) nil)))
+    ((eq (car x) 'if) (cons 'if (cons (cadr x) (stmts (cddr x) nil))))
+    ((eq (car x) 'while) (cons 'while (cons (cadr x) (stmts (cddr x) nil))))
+    ((or (eq (car x) 'let) (eq (car x) 'let*)) (cons (car x) (cons (cadr x) (stmts (cddr x) nil))))
+    ((eq (car x) 'let-mv) (cons 'let-mv (cons (cadr x) (cons (nth 2 x) (stmts (cdr (cddr x)) nil)))))
+    (t x)))
+
+;; Maps stmt over a statement list.
+(def- stmts ((xs any) (acc (list any))) -> any
+  (if (pairp xs) (stmts (cdr xs) (cons (stmt (car xs)) acc)) (reverse acc)))
+
+;; Applies stmt to the body of every `(def name params -> i64 [(attrs ...)] body...)` leaf.
+(def- leaf-stmts ((form any)) -> any
+  (if (and (pairp form) (eq (car form) 'def) (>= (length form) 5))
+    (let* ((head (list (nth 0 form) (nth 1 form) (nth 2 form) (nth 3 form) (nth 4 form)))
+           (rest (cdr (cddr (cddr form))))
+           (attrs (and (pairp rest) (pairp (car rest)) (eq (car (car rest)) 'attrs))))
+      (if attrs
+        (append head (cons (car rest) (stmts (cdr rest) nil)))
+        (append head (stmts rest nil))))
+    form))
+
+;; Serializes one expanded form per line group.
+(def- emit-forms ((forms (list any)) (acc (list str))) -> str
+  (if (null forms) (string-join (reverse acc) "\n\n")
+    (emit-forms (cdr forms) (cons (str (leaf-stmts (car forms))) acc))))
+
+;; Runs a bounded command, printing its output on failure.
+(def- run-ok ((argv (list str)) (secs i64)) -> bool (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout secs nil argv nil)))
+    (if (= (at r 0) 0) t
+      (progn (print-err (cat "FAIL: " (string-join argv " ") "\n" (at r 1) (at r 2))) nil))))
+
+;; Offset of `uk_main` in the emitted symbol map, or -1.
+(def- entry-offset ((symmap str)) -> i64
+  (let* ((i (string-find symmap "(name \"uk_main\")" 0))
+         (j (if (< i 0) -1 (string-find symmap "(offset " i)))
+         (e (if (< j 0) -1 (string-find symmap ")" j))))
+    (if (< e 0) -1
+      (let ((v (s/parse-uint (sub symmap (+ j 8) e)))) (if (null v) -1 v)))))
+
+;; Expands, compiles and verifies the guest image, then builds the VMM and the load generator.
+(def- build ((out str)) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((parts (collect (read-all (guest-files) nil) (map) nil))
+         (consts (car parts))
+         (leaves (subst-list (cdr parts) consts nil))
+         (src (cat out "/uk_guest.aln"))
+         (alien (sh/realpath-existing "./build/alien"))
+         (gcc (sh/which "gcc"))
+         (go (sh/which "go")))
+    (write-file src (cat ";; Generated by bench/alien_os/uk_web/uk_web_build.aln: do not edit.\n\n"
+                         (emit-forms leaves nil) "\n"))
+    (cond
+      ((not (and alien gcc go)) (print-err "[SKIP] uk_web build: build/alien, gcc or go not found") 2)
+      ((not (run-ok (list alien "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--verify-ir" "--file" src
+                          "--out-bin" (cat out "/uk_guest.bin") "--emit-symmap" (cat out "/uk_guest.sym")
+                          "--emit-mir" (cat out "/uk_guest.mir"))
+                    600))
+       1)
+      (t
+       (let ((off (entry-offset (read-file (cat out "/uk_guest.sym")))))
+         (write-file (cat out "/uk_guest.entry") (cat (str off) "\n"))
+         (if (and (>= off 0)
+                  (run-ok (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread"
+                                "bench/alien_os/uk_web/uk_vmm.c" "-o" (cat out "/uk_vmm"))
+                          300)
+                  (run-ok (list go "build" "-o" (cat out "/loadgen") "bench/web/loadgen.go") 600))
+           (progn (print (cat "UK-BUILD PASS image=" (str (sh/file-size (cat out "/uk_guest.bin")))
+                              "B entry=" (str off)))
+                  0)
+           1))))))
+
+;; Entry: one absolute output directory argument.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let ((args (cdr (sys-argv))))
+    (if (and (= (length args) 1) (s/starts-with (car args) "/") (sh/dir-p (car args)))
+      (build (car args))
+      (progn (print-err "usage from repo root: uk_web_build.aln ABS_OUTDIR") 2))))

@@ -1,0 +1,255 @@
+;;; Ethernet, ARP, IPv4 and TCP segment framing of the pure Typed Alien-S web unikernel: RFC 1071 checksums,
+;;; byte copies, ARP replies and announcements, IPv4 receive validation (version, IHL, lengths, fragments,
+;;; destination, header checksum) and one shared Ethernet + IPv4 + TCP header emitter used by the connection
+;;; segment path and the RST-for-unknown-segment path, with full software checksums into a TX DMA slot.
+
+;; Checksums, copies and byte swaps.
+(def uk-csum-src () -> list
+  '(;; Adds q[off, off+n) as little-endian 16-bit words to `acc` (RFC 1071 sums are byte-order independent).
+    (def csum_add ((q (slice u8)) (off i64) (n i64) (acc i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< off 0) (< n 0) (> n 32768) (> off (- K-QLEN n))) (return (at q -1)))
+      (let ((end i64 (+ off n))
+            (j i64 off)
+            (s i64 acc))
+        ;; Sixteen bytes per step as four 32-bit halves of two 64-bit loads.
+        (while (<= (+ j 16) end)
+          (let ((w0 i64 (load-u64 q j))
+                (w1 i64 (load-u64 q (+ j 8))))
+            (set! s (+ s (+ (+ (bit-and w0 4294967295) (shr w0 32))
+                            (+ (bit-and w1 4294967295) (shr w1 32)))))
+            (set! j (+ j 16))))
+        (if (<= (+ j 8) end)
+          (let ((w i64 (load-u64 q j)))
+            (set! s (+ s (+ (bit-and w 4294967295) (shr w 32))))
+            (set! j (+ j 8))))
+        (if (<= (+ j 4) end)
+          (progn (set! s (+ s (load-u32 q j))) (set! j (+ j 4))))
+        (if (<= (+ j 2) end)
+          (progn (set! s (+ s (load-u16 q j))) (set! j (+ j 2))))
+        (if (< j end) (set! s (+ s (at q j))))
+        (return s)))
+
+    ;; Folds a 64-bit ones-complement accumulator to 16 bits.
+    (def csum_fold ((s i64)) -> i64
+      (let ((x i64 (+ (bit-and s 4294967295) (shr s 32))))
+        (set! x (+ (bit-and x 65535) (shr x 16)))
+        (set! x (+ (bit-and x 65535) (shr x 16)))
+        (set! x (+ (bit-and x 65535) (shr x 16)))
+        (return x)))
+
+    ;; TCP pseudo-header partial sum (source and destination addresses as loaded, protocol 6, TCP length).
+    (def tcp_pseudo ((a i64) (b i64) (tl i64)) -> i64
+      (return (+ (+ (+ (bit-and a 65535) (shr a 16)) (+ (bit-and b 65535) (shr b 16)))
+                 (+ (le-word 0 6) (call-leaf bswap16 tl)))))
+
+    ;; Copies n bytes from q[src..] to q[dst..] front to back (also correct for overlapping dst < src).
+    (def copy_fwd ((q (slice u8 mut)) (dst i64) (src i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< n 0) (> n 32768) (< dst 0) (< src 0) (> dst (- K-QLEN n)) (> src (- K-QLEN n))) (return (at q -1)))
+      (let ((dend i64 (+ dst n))
+            (send i64 (+ src n))
+            (d i64 dst)
+            (sp i64 src))
+        (while (and (<= (+ d 8) dend) (<= (+ sp 8) send))
+          (put-u64! q d (load-u64 q sp))
+          (set! d (+ d 8))
+          (set! sp (+ sp 8)))
+        (while (and (< d dend) (< sp send))
+          (put! q d (at q sp))
+          (set! d (+ d 1))
+          (set! sp (+ sp 1)))
+        (return n)))
+
+    ;; Copies n bytes from the shared region s[src..] to q[dst..]; `sn` packs (src << 16) | n.
+    (def copy_s2q ((q (slice u8 mut)) (s (slice u8)) (dst i64) (sn i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< (len s) K-SLEN)) (return (at q -1)))
+      (let* ((src i64 (shr sn 16))
+             (n i64 (bit-and sn 65535)))
+        (if (or (> n 4096) (< dst 0) (< src 0) (> dst (- K-QLEN n)) (> src (- K-SLEN n))) (return (at q -1)))
+        (let ((dend i64 (+ dst n))
+              (send i64 (+ src n))
+              (d i64 dst)
+              (sp i64 src))
+          (while (and (<= (+ d 8) dend) (<= (+ sp 8) send))
+            (put-u64! q d (load-u64 s sp))
+            (set! d (+ d 8))
+            (set! sp (+ sp 8)))
+          (while (and (< d dend) (< sp send))
+            (put! q d (at s sp))
+            (set! d (+ d 1))
+            (set! sp (+ sp 1)))
+          (return n))))
+
+    ;; 16-bit byte swap (network <-> host order of a 16-bit field).
+    (def bswap16 ((x i64)) -> i64
+      (return (bit-or (shr (bit-and x 65280) 8) (shl (bit-and x 255) 8))))
+
+    ;; 32-bit byte swap of the low 32 bits.
+    (def bswap32 ((x i64)) -> i64
+      (return (bswap64 (shl x 32))))))
+
+;; ARP and IPv4 receive.
+(def uk-l2l3-src () -> list
+  '(;; Frames an ARP packet (`op` 1 request / 2 reply) from us in a fresh TX slot: Ethernet to `dmac`, ARP target
+    ;; hardware address `tmac` and protocol address `tip`. Returns 0 (or 0 when the TX ring is full).
+    (def arp_emit ((q (slice u8 mut)) (op i64) (dmac i64) (tmac i64) (tip i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((id i64 (call-leaf tx_alloc q)))
+        (if (< id 0) (return 0))
+        (let ((tb i64 (+ K-TXB (shl id K-BUFSH)))
+              (mac i64 (load-u64 q K-H-MAC))
+              (our-ip i64 (load-u64 q K-BP-IP)))
+          (win! q tb 2048)
+          (put-u64! q tb 0)
+          (put-u32! q (+ tb 8) 0)
+          (put-u32! q (+ tb 12) (bit-and dmac 4294967295))
+          (put-u16! q (+ tb 16) (bit-and (shr dmac 32) 65535))
+          (put-u32! q (+ tb 18) (bit-and mac 4294967295))
+          (put-u16! q (+ tb 22) (shr mac 32))
+          (put-u64! q (+ tb 24) (le-word 8 6 0 1 8 0 6 4))
+          (put-u16! q (+ tb 32) (call-leaf bswap16 op))
+          (put-u32! q (+ tb 34) (bit-and mac 4294967295))
+          (put-u16! q (+ tb 38) (shr mac 32))
+          (put-u32! q (+ tb 40) our-ip)
+          (put-u32! q (+ tb 44) (bit-and tmac 4294967295))
+          (put-u16! q (+ tb 48) (bit-and (shr tmac 32) 65535))
+          (put-u32! q (+ tb 50) tip)
+          (return (call-leaf tx_queue q id 54)))))
+
+    ;; Answers an ARP request (Ethernet/IPv4, 6/4, opcode 1) for our address whose sender hardware address matches
+    ;; the Ethernet source; frame at rb+12, `n` frame bytes.
+    (def arp_rx ((q (slice u8 mut)) (rb i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (let ((smac i64 (bit-or (load-u32 q (+ rb 34)) (shl (load-u16 q (+ rb 38)) 32))))
+        (if (or (< n 42)
+                (!= (load-u64 q (+ rb 26)) (le-word 0 1 8 0 6 4 0 1))
+                (!= (load-u32 q (+ rb 50)) (load-u64 q K-BP-IP))
+                (!= smac (bit-or (load-u32 q (+ rb 18)) (shl (load-u16 q (+ rb 22)) 32))))
+          (progn (cnt! q K-S-DARP) (return 0)))
+        (cnt! q K-S-ARP)
+        (return (call-leaf arp_emit q 2 smac smac (load-u32 q (+ rb 40))))))
+
+    ;; Broadcasts a gratuitous ARP request (sender = target = our address) at boot, as Linux and BSD stacks do,
+    ;; so a host neighbor entry that is still resolving picks up our MAC without waiting for an ARP retry.
+    (def arp_announce ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (return (call-leaf arp_emit q 1 281474976710655 0 (load-u64 q K-BP-IP))))
+
+    ;; IPv4: version 4, IHL 5..15, consistent total length, no fragments, addressed to us, valid header checksum,
+    ;; protocol TCP (options are covered by the checksum and skipped). Returns (total << 8) | ihl-bytes, or 0.
+    (def ip_rx ((q (slice u8 mut)) (rb i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (if (< n 34) (progn (cnt! q K-S-DIP) (return 0)))
+      (let* ((vi i64 (at q (+ rb 26)))
+             (ihl i64 (shl (bit-and vi 15) 2))
+             (tot i64 (call-leaf bswap16 (load-u16 q (+ rb 28))))
+             (frag i64 (call-leaf bswap16 (load-u16 q (+ rb 32)))))
+        (if (or (!= (shr vi 4) 4) (< ihl 20) (< tot ihl) (> (+ tot 14) n) (> tot 1500)
+                (!= (bit-and frag 16383) 0) (!= (at q (+ rb 35)) 6)
+                (!= (load-u32 q (+ rb 42)) (load-u64 q K-BP-IP)))
+          (progn (cnt! q K-S-DIP) (return 0)))
+        (if (!= (call-leaf csum_fold (call-leaf csum_add q (+ rb 26) ihl 0)) 65535)
+          (progn (cnt! q K-S-DCSUM) (return 0)))
+        (return (bit-or (shl tot 8) ihl))))))
+
+;; TCP segment emission.
+(def uk-emit-src () -> list
+  '(;; Writes the zeroed virtio_net_hdr, Ethernet (to `pmac`) and IPv4 header (DF, TTL 64, fresh id, checksum;
+    ;; `tot` = IPv4 total length) of a TCP segment to peer `pip` in TX slot `tb`.
+    (def ip_hdr_emit ((q (slice u8 mut)) (tb i64) (pmac i64) (pip i64) (tot i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q tb 2048)
+      (let ((mac i64 (load-u64 q K-H-MAC))
+            (ipid i64 (bit-and (+ (load-u64 q K-H-IPID) 1) 65535)))
+        (put-u64! q K-H-IPID ipid)
+        (put-u64! q tb 0)
+        (put-u32! q (+ tb 8) 0)
+        (put-u32! q (+ tb 12) (bit-and pmac 4294967295))
+        (put-u16! q (+ tb 16) (bit-and (shr pmac 32) 65535))
+        (put-u32! q (+ tb 18) (bit-and mac 4294967295))
+        (put-u16! q (+ tb 22) (shr mac 32))
+        (put-u16! q (+ tb 24) 8)
+        (put-u16! q (+ tb 26) 69)
+        (put-u16! q (+ tb 28) (call-leaf bswap16 tot))
+        (put-u16! q (+ tb 30) (call-leaf bswap16 ipid))
+        (put-u16! q (+ tb 32) 64)
+        (put-u16! q (+ tb 34) (le-word 64 6))
+        (put-u16! q (+ tb 36) 0)
+        (put-u32! q (+ tb 38) (load-u64 q K-BP-IP))
+        (put-u32! q (+ tb 42) pip)
+        (put-u16! q (+ tb 36) (bit-xor (call-leaf csum_fold (call-leaf csum_add q (+ tb 26) 20 0)) 65535))
+        (return 0)))
+
+    ;; Writes the TCP checksum of the `tl`-byte segment at tb+46 to peer `pip`.
+    (def tcp_csum_put ((q (slice u8 mut)) (tb i64) (pip i64) (tl i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q tb 2048)
+      (let ((ph i64 (call-leaf tcp_pseudo (load-u64 q K-BP-IP) pip tl)))
+        (put-u16! q (+ tb 62) 0)
+        (put-u16! q (+ tb 62) (bit-xor (call-leaf csum_fold (call-leaf csum_add q (+ tb 46) tl ph)) 65535))
+        (return 0)))
+
+    ;; Frames one TCP segment of record `c` (offset in q): `sf` = (flags << 32) | seq, and `plen` payload bytes
+    ;; taken from the record's unacknowledged response stream at offset `doff`. SYN segments carry an MSS option.
+    ;; Queues the TX descriptor; returns 0, or -1 when the TX ring is full.
+    (def tcp_emit ((q (slice u8 mut)) (c i64) (sf i64) (doff i64) (plen i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((seq i64 (bit-and sf 4294967295))
+            (flags i64 (bit-and (shr sf 32) 255))
+            (base i64 (+ (+ c K-CF-TXB) (load-u64 q (+ c K-CF-TXOFF)))))
+        (if (or (< plen 0) (> plen K-MSS) (< doff 0) (> (+ (+ doff plen) (load-u64 q (+ c K-CF-TXOFF))) K-CF-TXCAP))
+          (return (at q -1)))
+        (let ((id i64 (call-leaf tx_alloc q)))
+          (if (< id 0) (return -1))
+          (let* ((tb i64 (+ K-TXB (shl id K-BUFSH)))
+                 (thl i64 (if (= (bit-and flags K-TF-SYN) 0) 20 24))
+                 (pip i64 (load-u64 q (+ c K-CF-PIP)))
+                 (space i64 (call-leaf rcv_wnd q c)))
+            (win! q tb 2048)
+            (call-leaf ip_hdr_emit q tb (load-u64 q (+ c K-CF-PMAC)) pip (+ (+ 20 thl) plen))
+            (put-u16! q (+ tb 46) (load-u64 q K-H-PORTBE))
+            (put-u16! q (+ tb 48) (load-u64 q (+ c K-CF-PPORT)))
+            (put-u32! q (+ tb 50) (call-leaf bswap32 seq))
+            (put-u32! q (+ tb 54) (if (= (bit-and flags K-TF-ACK) 0) 0
+                                    (call-leaf bswap32 (load-u64 q (+ c K-CF-RNXT)))))
+            (put! q (+ tb 58) (shl thl 2))
+            (put! q (+ tb 59) flags)
+            (put-u16! q (+ tb 60) (call-leaf bswap16 space))
+            (put-u32! q (+ tb 62) 0)
+            (if (= thl 24) (put-u32! q (+ tb 66) (le-word 2 4 5 180)))
+            (if (> plen 0) (call-leaf copy_fwd q (+ (+ tb 46) thl) (+ base doff) plen))
+            (call-leaf tcp_csum_put q tb pip (+ thl plen))
+            (return (call-leaf tx_queue q id (+ 12 (+ 34 (+ thl plen)))))))))
+
+    ;; Replies with RST to a segment that matches no connection (RFC 9293 3.10.7.1), built from the RX frame
+    ;; at rb with the TCP header at th: seq = SEG.ACK if ACK was set, else seq 0 + ACK = SEG.SEQ + SEG.LEN.
+    (def tcp_rst_reply ((q (slice u8 mut)) (rb i64) (th i64) (seglen i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (if (or (< th (+ rb 46)) (> th (+ rb 86))) (return (at q -1)))
+      (let ((fl i64 (at q (+ th 13))))
+        (if (!= (bit-and fl K-TF-RST) 0) (return 0))
+        (let ((id i64 (call-leaf tx_alloc q)))
+          (if (< id 0) (return 0))
+          (let* ((tb i64 (+ K-TXB (shl id K-BUFSH)))
+                 (pip i64 (load-u32 q (+ rb 38)))
+                 (has-ack i64 (bit-and fl K-TF-ACK)))
+            (win! q tb 2048)
+            (call-leaf ip_hdr_emit q tb (bit-or (load-u32 q (+ rb 18)) (shl (load-u16 q (+ rb 22)) 32)) pip 40)
+            (put-u16! q (+ tb 46) (load-u16 q (+ th 2)))
+            (put-u16! q (+ tb 48) (load-u16 q th))
+            (put-u32! q (+ tb 50) (if (= has-ack 0) 0 (load-u32 q (+ th 8))))
+            (put-u32! q (+ tb 54) (if (= has-ack 0)
+                                    (call-leaf bswap32 (call-leaf sadd (call-leaf bswap32 (load-u32 q (+ th 4))) seglen))
+                                    0))
+            (put! q (+ tb 58) 80)
+            (put! q (+ tb 59) (if (= has-ack 0) (bit-or K-TF-RST K-TF-ACK) K-TF-RST))
+            (put-u16! q (+ tb 60) 0)
+            (put-u32! q (+ tb 62) 0)
+            (call-leaf tcp_csum_put q tb pip 20)
+            (cnt! q K-S-RSTTX)
+            (return (call-leaf tx_queue q id 66))))))))

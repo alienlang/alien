@@ -1,0 +1,227 @@
+;;; virtio-mmio v2 virtio-net driver of the pure Typed Alien-S web unikernel: device bring-up (VERSION_1 + MAC),
+;;; split-ring construction, RX buffer reposting, TX descriptor allocation and reclamation, and notification
+;;; (QueueNotify kicks honoring VIRTQ_USED_F_NO_NOTIFY). The device side is the host's in-kernel vhost-net.
+
+;; Device bring-up and ring construction.
+(def uk-virtio-src () -> list
+  '((struct-layout VirtqDesc
+      (addr u64)
+      (len u32)
+      (flags u16)
+      (next u16))
+
+    ;; Writes Status=0 and polls (bounded) until the device reports the reset complete.
+    (def vnet_reset ((mmio (slice u8 mut))) -> i64
+      (mmio-put-u32! mmio K-M-STATUS 0)
+      (fence-seq)
+      (let ((tries i64 100000))
+        (while (> tries 0)
+          (if (= (mmio-load-u32 mmio K-M-STATUS) 0) (return 0))
+          (set! tries (- tries 1))))
+      (return -1))
+
+    ;; Programs both 32-bit halves of a 64-bit queue address register pair.
+    (def vnet_addr ((mmio (slice u8 mut)) (off i64) (addr i64)) -> i64
+      (mmio-put-u32! mmio off (bit-and addr 4294967295))
+      (mmio-put-u32! mmio (+ off 4) (shr addr 32))
+      (return 0))
+
+    ;; Installs split queue `qi` whose descriptor table sits at region offset `d` (avail +4 KiB, used +8 KiB).
+    (def vnet_queue ((mmio (slice u8 mut)) (qi i64) (base i64) (d i64)) -> i64
+      (mmio-put-u32! mmio K-M-QSEL qi)
+      (fence-seq)
+      (if (or (< (mmio-load-u32 mmio K-M-QMAX) K-Q) (!= (mmio-load-u32 mmio K-M-QREADY) 0)) (return -1))
+      (mmio-put-u32! mmio K-M-QNUM K-Q)
+      (let* ((a i64 (call-leaf vnet_addr mmio K-M-QDESC (+ base d)))
+             (b i64 (call-leaf vnet_addr mmio K-M-QDRV (+ base (+ d 4096))))
+             (c i64 (call-leaf vnet_addr mmio K-M-QDEV (+ base (+ d 8192)))))
+        (fence-seq)
+        (mmio-put-u32! mmio K-M-QREADY (+ 1 (+ a (+ b c)))))
+      (return (if (= (mmio-load-u32 mmio K-M-QREADY) 1) 0 -1)))
+
+    ;; Reads the 6-byte MAC from config space under a stable ConfigGeneration (bounded retries).
+    (def vnet_mac ((mmio (slice u8)) (q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return -1))
+      (let ((tries i64 16))
+        (while (> tries 0)
+          (let* ((g0 i64 (mmio-load-u32 mmio K-M-CFGGEN))
+                 (lo i64 (mmio-load-u32 mmio K-M-CFG))
+                 (hi i64 (mmio-load-u32 mmio (+ K-M-CFG 4)))
+                 (g1 i64 (mmio-load-u32 mmio K-M-CFGGEN)))
+            (fence-acq)
+            (if (= g0 g1)
+              (progn
+                (put-u64! q K-H-MAC (bit-or lo (shl (bit-and hi 65535) 32)))
+                (return 0))))
+          (set! tries (- tries 1))))
+      (return -1))
+
+    ;; Builds both descriptor tables (RX device-writable), posts every RX buffer, fills the free TX stack.
+    (def vnet_rings ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return -1))
+      (let ((base i64 (load-u64 q K-BP-QGPA))
+            (i i64 0))
+        (while (< i K-Q)
+          (let ((rd i64 (+ K-RXD (shl i 4)))
+                (td i64 (+ K-TXD (shl i 4))))
+            (field-put! VirtqDesc addr q rd (+ base (+ K-RXB (shl i K-BUFSH))))
+            (field-put! VirtqDesc len q rd K-BUF)
+            (field-put! VirtqDesc flags q rd 2)
+            (field-put! VirtqDesc next q rd 0)
+            (field-put! VirtqDesc addr q td (+ base (+ K-TXB (shl i K-BUFSH))))
+            (field-put! VirtqDesc len q td 0)
+            (field-put! VirtqDesc flags q td 0)
+            (field-put! VirtqDesc next q td 0)
+            (put-u16! q (+ (+ K-RXA 4) (shl i 1)) i)
+            (put-u16! q (+ K-TXFREES (shl i 1)) (- K-QM i)))
+          (set! i (+ i 1)))
+        ;; Ownership bitmaps: every RX buffer is posted to the device, no TX descriptor is in flight.
+        (let ((w i64 0))
+          (while (< w 32)
+            (put-u64! q (+ K-RXPOST w) -1)
+            (put-u64! q (+ K-TXINFL w) 0)
+            (set! w (+ w 8))))
+        (put-u64! q K-H-RXLAST 0)
+        (put-u64! q K-H-RXAV K-Q)
+        (put-u64! q K-H-TXAV 0)
+        (put-u64! q K-H-TXPUBAV 0)
+        (put-u64! q K-H-TXLAST 0)
+        (put-u64! q K-H-TXNFREE K-Q)
+        (put-u32! q K-RXU 0)
+        (put-u32! q K-TXU 0)
+        (fence-rel)
+        ;; avail.flags = VIRTQ_AVAIL_F_NO_INTERRUPT: the driver polls (halt mode clears it before HLT).
+        (put-u32! q K-TXA 1)
+        (put-u32! q K-RXA (bit-or 1 (shl K-Q 16)))
+        (return 0)))
+
+    ;; Device bring-up: identity, reset, ACK|DRIVER, VERSION_1 + MAC, FEATURES_OK, both queues, MAC, DRIVER_OK.
+    (def vnet_init ((mmio (slice u8 mut)) (q (slice u8 mut))) -> i64
+      (if (or (< (len mmio) 512) (< (len q) K-QLEN)) (return -1))
+      (let* ((magic i64 (mmio-load-u32 mmio K-M-MAGIC))
+             (ver i64 (mmio-load-u32 mmio K-M-VER))
+             (dev i64 (mmio-load-u32 mmio K-M-DEV)))
+        (fence-acq)
+        (if (or (!= magic 1953655158) (!= ver 2) (!= dev 1)) (return -2)))
+      (if (!= (call-leaf vnet_reset mmio) 0) (return -3))
+      (mmio-put-u32! mmio K-M-STATUS 1)
+      (mmio-put-u32! mmio K-M-STATUS 3)
+      (mmio-put-u32! mmio K-M-DFSEL 0)
+      (fence-seq)
+      (let ((f0 i64 (mmio-load-u32 mmio K-M-DFEAT)))
+        (mmio-put-u32! mmio K-M-DFSEL 1)
+        (fence-seq)
+        (let ((f1 i64 (mmio-load-u32 mmio K-M-DFEAT)))
+          ;; VIRTIO_NET_F_MAC (bit 5) and VIRTIO_F_VERSION_1 (bit 32).
+          (if (or (= (bit-and f0 32) 0) (= (bit-and f1 1) 0)) (return -4))))
+      (mmio-put-u32! mmio K-M-GFSEL 0)
+      (mmio-put-u32! mmio K-M-GFEAT 32)
+      (mmio-put-u32! mmio K-M-GFSEL 1)
+      (mmio-put-u32! mmio K-M-GFEAT 1)
+      (mmio-put-u32! mmio K-M-STATUS 11)
+      (fence-seq)
+      (if (= (bit-and (mmio-load-u32 mmio K-M-STATUS) 8) 0) (return -5))
+      (let ((base i64 (load-u64 q K-BP-QGPA)))
+        (if (or (<= base 0) (!= (bit-and base 4095) 0)) (return -6))
+        (if (!= (call-leaf vnet_rings q) 0) (return -7))
+        (if (!= (call-leaf vnet_queue mmio 0 base K-RXD) 0) (return -8))
+        (if (!= (call-leaf vnet_queue mmio 1 base K-TXD) 0) (return -9)))
+      (if (!= (call-leaf vnet_mac mmio q) 0) (return -10))
+      (mmio-put-u32! mmio K-M-STATUS 15)
+      (fence-seq)
+      (return (if (= (mmio-load-u32 mmio K-M-STATUS) 15) 0 -11)))))
+
+;; Steady-state ring operations.
+(def uk-ring-src () -> list
+  '(;; Flips ownership bit `id` of the 256-bit map at `map` (K-TXINFL or K-RXPOST), trapping unless it was
+    ;; `expect` (0 or 1): a device completion must name a descriptor the driver actually handed over.
+    (def own_flip ((q (slice u8 mut)) (map i64) (id i64) (expect i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< id 0) (>= id K-Q) (and (!= map K-TXINFL) (!= map K-RXPOST))) (return (at q -1)))
+      (let* ((o i64 (+ map (shl (shr id 6) 3)))
+             (w i64 (load-u64 q o))
+             (b i64 (shl 1 (bit-and id 63))))
+        (if (!= (if (= (bit-and w b) 0) 0 1) expect) (return (at q -1)))
+        (put-u64! q o (bit-xor w b))
+        (return 0)))
+
+    ;; Number of new used-ring entries (used - last mod 2^16), trapping if the device claims more than K-Q.
+    (def used_delta ((q (slice u8)) (used i64) (last i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((d i64 (bit-and (- used last) 65535)))
+        (if (> d K-Q) (return (at q -1)))
+        (return d)))
+
+    ;; Moves completed TX descriptors from the used ring back onto the free stack; returns the free count.
+    (def tx_reclaim ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let* ((used i64 (load-u16 q (+ K-TXU 2)))
+             (last i64 (load-u64 q K-H-TXLAST))
+             (nfree i64 (load-u64 q K-H-TXNFREE))
+             (n i64 (call-leaf used_delta q used last)))
+        (fence-acq)
+        (while (> n 0)
+          (let ((id i64 (load-u32 q (+ (+ K-TXU 4) (shl (bit-and last K-QM) 3)))))
+            ;; More completions than published descriptors, or an unpublished id, is a device fault.
+            (if (or (>= id K-Q) (>= nfree K-Q)) (return (at q -1)))
+            (call-leaf own_flip q K-TXINFL id 1)
+            (set! n (- n 1))
+            (put-u16! q (+ K-TXFREES (shl nfree 1)) id)
+            (set! nfree (+ nfree 1))
+            (set! last (+ last 1))))
+        (put-u64! q K-H-TXLAST (bit-and last 65535))
+        (put-u64! q K-H-TXNFREE nfree)
+        (return nfree)))
+
+    ;; Pops a free TX descriptor (reclaiming completions first); returns its id or -1 when the ring is full.
+    (def tx_alloc ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((nfree i64 (load-u64 q K-H-TXNFREE)))
+        (if (= nfree 0) (set! nfree (call-leaf tx_reclaim q)))
+        (if (or (<= nfree 0) (> nfree K-Q))
+          (progn (cnt! q K-S-TXFULL) (return -1)))
+        (set! nfree (- nfree 1))
+        (put-u64! q K-H-TXNFREE nfree)
+        (return (load-u16 q (+ K-TXFREES (shl nfree 1))))))
+
+    ;; Stages TX descriptor `id` carrying `n` bytes (header included) in the avail ring; ring_flush publishes it
+    ;; and only then marks it in flight.
+    (def tx_queue ((q (slice u8 mut)) (id i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< id 0) (>= id K-Q) (< n 12) (> n K-BUF)) (return (at q -1)))
+      (let ((av i64 (load-u64 q K-H-TXAV)))
+        (field-put! VirtqDesc len q (+ K-TXD (shl id 4)) n)
+        (put-u16! q (+ (+ K-TXA 4) (shl (bit-and av K-QM) 1)) id)
+        (put-u64! q K-H-TXAV (bit-and (+ av 1) 65535))
+        (put-u64! q K-H-TXPUB (+ (load-u64 q K-H-TXPUB) 1))
+        (cnt! q K-S-TX)
+        (cnt+! q K-S-TXB (- n 12))
+        (return 0)))
+
+    ;; Publishes queued TX entries and reposted RX buffers, then kicks each queue the device did not mute.
+    (def ring_flush ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((kicked i64 0))
+        (fence-rel)
+        (if (> (load-u64 q K-H-RXPUB) 0)
+          (progn
+            (put-u16! q (+ K-RXA 2) (bit-and (load-u64 q K-H-RXAV) 65535))
+            (put-u64! q K-H-RXPUB 0)
+            (fence-seq)
+            (if (= (bit-and (load-u16 q K-RXU) 1) 0)
+              (progn (mmio-put-u32! mmio K-M-NOTIFY 0) (cnt! q K-S-KICK) (set! kicked (+ kicked 1))))))
+        (if (> (load-u64 q K-H-TXPUB) 0)
+          (let ((av i64 (load-u64 q K-H-TXPUBAV))
+                (end i64 (load-u64 q K-H-TXAV)))
+            (while (!= av end)
+              (call-leaf own_flip q K-TXINFL (load-u16 q (+ (+ K-TXA 4) (shl (bit-and av K-QM) 1))) 0)
+              (set! av (bit-and (+ av 1) 65535)))
+            (put-u64! q K-H-TXPUBAV end)
+            (fence-rel)
+            (put-u16! q (+ K-TXA 2) (bit-and end 65535))
+            (put-u64! q K-H-TXPUB 0)
+            (fence-seq)
+            (if (= (bit-and (load-u16 q K-TXU) 1) 0)
+              (progn (mmio-put-u32! mmio K-M-NOTIFY 1) (cnt! q K-S-KICK) (set! kicked (+ kicked 1)))
+              (cnt! q K-S-KSKIP))))
+        (return kicked)))))
