@@ -651,10 +651,27 @@
                               (if (< wrc 0) (progn (call-void "rt_w1s_io_err") (ret (nil)))) (ret (true))))))))) '($__0 $__1) (xa-air-rt-w1s-sb-mem-chk 'msz '(progn (call-void "rt_sandbox_mem_err") (ret (nil)))) unmap-bm)
       (xa-air-rt-w1s-stat-builtin (list "rt_b_sys_stat" 0)))))
 
-;; Part 9 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 4 routines.
+;; Part 9 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 6 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-09 ()
   (list
     (xa-air-rt-w1s-stat-builtin (list "rt_b_sys_lstat" 1))
+    '(routine "rt_b_sys_eaccess_x" ((path val)) -> (val)
+       (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
+       (let ((cpath i64 (+ (- (val->i64 path) 2) 16)))
+         (impl
+           (android (ret (nil)))
+           (portable
+             (if (== (sys faccessat2 -100 cpath 1 512) 0) (ret (true)) (ret (nil)))))))
+    '(routine "rt_b_sys_eaccess_x_status" ((path val)) -> (val)
+       (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
+       (let ((cpath i64 (+ (- (val->i64 path) 2) 16)))
+         (impl
+           (android (ret (fix-word -8)))
+           (portable
+             (let ((rc i64 (sys faccessat2 -100 cpath 1 512)))
+               (if (== rc 0) (ret (fix-word 8))
+                 (if (or (== rc -38) (== rc -1)) (ret (fix-word -8))
+                   (ret (fix-word 0)))))))))
     '(routine "rt_b_sys_readlink" ((path val)) -> (val)
        (call-void "rt_w1s_chk_cap" 2) (call-void "rt_w1s_str_check_no_nul" path)
        (let* ((buf ptr (alloca 4096)) (buf_i i64 (ptr->i64 buf))

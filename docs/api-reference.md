@@ -522,7 +522,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
-- **[`write-stdout`](../src/xa_air_rt_w1_sys_io.aln#L668):**
+- **[`write-stdout`](../src/xa_air_rt_w1_sys_io.aln#L685):**
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
@@ -2376,27 +2376,35 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-lstat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `lstat(2)` metadata for `path` without following symlinks (automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-readlink`](../src/xa_air_rt_w1_sys_io.aln#L658):**
+- **[`sys-eaccess-x`](../src/xa_air_rt_w1_sys_io.aln#L658):**
+  - **Signature:** `(sys-eaccess-x path)`
+  - **Cap:** `!fs-ro`
+  - **Description:** Effective-ID execute-permission check (`faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)` on Linux; `faccessat(..., AT_EACCESS)` on Darwin; `CreateFileA` requesting `FILE_EXECUTE` + `FILE_FLAG_BACKUP_SEMANTICS` on Win64). Rejects embedded NUL bytes with an error. Strictly fail-closed: returns `t` only when the OS confirms `X_OK`, and `nil` on any denial, missing path, or unavailable syscall (`ENOSYS`/`EPERM` seccomp, or Android API 26-29 where `faccessat2` is never invoked). On `wasm32`/`wasm32-wasi`, compiling calls to `sys-eaccess-x` is rejected because `!fs-ro` filesystem syscalls are unsupported on Wasm32.
+- **[`sys-eaccess-x-status`](../src/xa_air_rt_w1_sys_io.aln#L665):**
+  - **Signature:** `(sys-eaccess-x-status path)`
+  - **Cap:** `!fs-ro`
+  - **Description:** Three-state effective-ID execute-permission probe matching `sys-eaccess-x` (same `!fs-ro` capability, NUL-byte trap, and `wasm32`/`wasm32-wasi` compile-time rejection): returns `1` if the OS confirmed `X_OK`, `0` if execution was denied or the path is absent (`EACCES`, `ENOENT`, `noexec`, etc.), and `-1` if the probe syscall itself is unavailable (`-ENOSYS`/`-EPERM` seccomp on Linux, or Android where no syscall is issued). Note: `-1` means the preflight check was unavailable, not that execution was denied.
+- **[`sys-readlink`](../src/xa_air_rt_w1_sys_io.aln#L675):**
   - **Signature:** `(sys-readlink path)`
   - **Cap:** `!fs-ro`
   - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent.
-- **[`sys-getcwd`](../src/xa_air_rt_w1_sys_io.aln#L664):**
+- **[`sys-getcwd`](../src/xa_air_rt_w1_sys_io.aln#L681):**
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L749):**
+- **[`sys-readdir`](../src/xa_air_rt_w1_sys_io.aln#L766):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`.
-- **[`sys-mkdir`](../src/xa_air_rt_w1_sys_io.aln#L732):**
+- **[`sys-mkdir`](../src/xa_air_rt_w1_sys_io.aln#L749):**
   - **Signature:** `(sys-mkdir path)`
   - **Cap:** `!fs`
   - **Description:** Create directory `path`.
-- **[`sys-rename`](../src/xa_air_rt_w1_sys_io.aln#L740):**
+- **[`sys-rename`](../src/xa_air_rt_w1_sys_io.aln#L757):**
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L744):**
+- **[`sys-unlink`](../src/xa_air_rt_w1_sys_io.aln#L761):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
@@ -2600,35 +2608,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L892):**
+- **[`unix-listen`](../src/xa_air_rt_w1_sys_io.aln#L909):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L922):**
+- **[`unix-accept`](../src/xa_air_rt_w1_sys_io.aln#L939):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L913):**
+- **[`unix-connect`](../src/xa_air_rt_w1_sys_io.aln#L930):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L1023):**
+- **[`unix-read-line`](../src/xa_air_rt_w1_sys_io.aln#L1040):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1024):**
+- **[`unix-read-line-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1041):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L1030):**
+- **[`unix-write`](../src/xa_air_rt_w1_sys_io.aln#L1047):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1037):**
+- **[`unix-write-bounded`](../src/xa_air_rt_w1_sys_io.aln#L1054):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1051):**
+- **[`unix-close`](../src/xa_air_rt_w1_sys_io.aln#L1068):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.

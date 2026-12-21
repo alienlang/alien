@@ -1024,21 +1024,22 @@
     p
     (cat "./" p)))
 
-;; Verify via kernel eaccess (`test -x`, rejecting non-regular/0-exec-bit paths before forking) that the current user
-;; can execute `path`, respecting `noexec` mounts, over-mounts, POSIX ACLs, supplementary groups, and LSMs.
-(def- xac-exec-ok-st-p ((path str) (st any)) -> bool (!fs-ro !exec !try)
+;; Verify via kernel `sys-eaccess-x-status` (`faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)`, rejecting non-regular or
+;; 0-exec-bit paths via `st` first) that the current user can execute `path` with zero forks and zero procfs: returns
+;; `t` on `1` (executable), `nil` on `0` (kernel denied, e.g. `EACCES`/`noexec`), and `t` on `-1` (syscall unavailable
+;; via `ENOSYS`/`EPERM` seccomp or Android) so the actual `execve` launch decides without repeating the blocked syscall.
+(def- xac-exec-ok-st-p ((path str) (st any)) -> bool (!fs-ro !try)
   (if (or (null st)
           (nth 3 st)
           (not (fx= (fxand (nth 2 st) 61440) 32768))
           (fx= (fxand (nth 2 st) 73) 0))
     nil
-    (let ((rc (nth 0 (sys-exec (list "test" "-x" path) ""))))
-      (if (fx= rc 127)
-        (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0)
-        (fx= rc 0)))))
+    (let ((r (xa-try (lambda () (sys-eaccess-x-status path)))))
+      (and (eq (at r 0) 'ok)
+           (or (fx= (at r 1) 1) (fx= (at r 1) -1))))))
 
-;; Verify via kernel eaccess (`test -x`) that the current user can execute `path`.
-(def xac-exec-ok-p ((path str)) -> bool (!fs-ro !exec !try)
+;; Verify via kernel `sys-eaccess-x-status` (`faccessat2` + `sys-stat` regular-file check) that the current user can execute `path`.
+(def xac-exec-ok-p ((path str)) -> bool (!fs-ro !try)
   (xac-exec-ok-st-p path (xac-try-stat path)))
 
 ;; Resolve a helper tool binary from an explicit CLI override, sibling executable dir, or trusted PATH.

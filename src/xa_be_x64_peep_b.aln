@@ -39,12 +39,14 @@
 ;; Pick hottest eligible read-only spill offset (`count > min-c`) from `ks`, or `0`.
 (def- xa-be-x64-rosp-pick (ks st-m ld-m bad-m (bo i64) (bc i64))
   (if (null ks) bo (let* ((o (car ks)) (c (get ld-m o)) (ok (and (has st-m o) (not (has bad-m o)) (fx> c bc)))) (xa-be-x64-rosp-pick (cdr ks) st-m ld-m bad-m (if ok o bo) (if ok c bc)))))
-;; Cache one read-only entry-block spill (`off <= -56`, `>= 2` in-loop loads, `<= 4` calls) in unused `%r10` across loops.
-(def xa-be-x64-pp-ro-spill-r10 (ir no-mv-ret-p)
+;; Cache one read-only entry-block spill (`off <= -56`, `>= 2` in-loop loads, `<= 4` calls) in unused `%r10` across loops, reusing cached `pp-r2-scan` metadata `sc0`.
+(def xa-be-x64-pp-ro-spill-r10-cached (ir no-mv-ret-p sc0)
   (if (or (null ir) (not (fx= (car (car ir)) 0))) ir
-    (let* ((sc (xa-be-x64-pp-r2-scan ir 0 nil nil (map) (map) (map) (map) nil 0)) (pm (nth 3 sc))
-           (bk (if (fx= (map-len pm) 0) (map) (xa-be-x64-pp-bk-hdrs ir 0 pm (map)))) (off (if (fx= (map-len bk) 0) 0 (xa-be-x64-rosp-scan (cdr ir) bk t nil 0 (map) (map) (map)))))
+    (let* ((sc (if (null sc0) (xa-be-x64-pp-r2-scan ir 0 nil nil (map) (map) (map) (map) (map) nil 0) sc0))
+           (bk (nth 6 sc)) (off (if (fx= (map-len bk) 0) 0 (xa-be-x64-rosp-scan (cdr ir) bk t nil 0 (map) (map) (map)))))
       (if (fx= off 0) ir (xa-be-x64-rosp-rw ir off (nth 0 sc) no-mv-ret-p nil)))))
+;; Entry wrapper for `xa-be-x64-pp-ro-spill-r10-cached` without precomputed scan metadata.
+(def xa-be-x64-pp-ro-spill-r10 (ir no-mv-ret-p) (xa-be-x64-pp-ro-spill-r10-cached ir no-mv-ret-p nil))
 
 ;; `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 (def xa-be-x64-peep-arm-11-12 (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
@@ -2960,3 +2962,10 @@
                          (mode (if (and (not (null u1)) (equal u0 u1)) (xa-be-x64-st-pick-mode u0) nil)))
                     (if (null mode) nil
                       (list kind cnt lim idx-r copy-r want-st tgd (if (fx= nl 8) 2 1) base (car (car lds)) vs mode (xa-be-x64-avx-inv-reg-mask (nth 1 u0) 0)))))))))))))
+
+;; Update 4-bit opcode presence mask `opm` (1=op150, 2=jo/jno, 4=xmm/jb, 8=rbp-store) for `peephole-sv-ex2` gating.
+(def xa-be-x64-peep-opm-step (ins (op i64) (opm i64)) -> i64
+  (cond ((fx= op 150) (fxor opm 1))
+        ((or (fx= op 3) (fx= op 142)) (if (fx= (nth 1 ins) 5) (fxor opm 8) opm))
+        ((or (and (fx>= op 79) (fx<= op 119)) (and (fx>= op 151) (fx<= op 262))) (fxor opm 4))
+        (t opm)))

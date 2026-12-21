@@ -363,6 +363,8 @@
     (proc-read-line (values (xae-b-proc-read-line arg-vals genv) genv))
     (proc-wait (values (xae-b-proc-wait arg-vals genv) genv))
     (sys-random-bytes (values (xae-b-sys-random-bytes arg-vals genv) genv))
+    (sys-eaccess-x (values (xae-b-sys-eaccess-x arg-vals genv) genv))
+    (sys-eaccess-x-status (values (xae-b-sys-eaccess-x-status arg-vals genv) genv))
     (secret-slot-random (values (xae-b-secret-slot-random arg-vals genv) genv))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
 
@@ -426,7 +428,7 @@
       bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
       bytes-hmac-sha384-init bytes-hmac-sha384-mac bytes-aes128-ccm-star-seal bytes-aes128-ccm-star-open
       bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open
-      sys-random-bytes
+      sys-random-bytes sys-eaccess-x sys-eaccess-x-status
       secret-slot-from-bytes secret-slot-random secret-slot-len secret-slot-live-p
       secret-slot-slice secret-slot-concat secret-slot-wipe!
       secret-slot-aead-seal secret-slot-aead-open secret-slot-tls13-seal secret-slot-tls13-open
@@ -472,7 +474,7 @@
 
 ;; Canonical impure lazy builtins resolved on lookup outside `--pure` macro environments.
 (xae-def-lazy-bi-table xae-lazy-impure-bi
-  secret-slot-random sys-random-bytes
+  secret-slot-random sys-random-bytes sys-eaccess-x sys-eaccess-x-status
   ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
   ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-u16 ffi-write-u16 ffi-read-u64 ffi-write-u64 ffi-read-ptr ffi-write-ptr ffi-read-f64 ffi-write-f64
   ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be

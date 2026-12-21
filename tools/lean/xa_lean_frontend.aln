@@ -542,7 +542,7 @@
           (equal s "xa-write-elf-raw") (equal s "xa-try")
           (equal s "error") (equal s "return-val") (equal s "catch-return")
           (equal s "apply") (equal s "funcall") (equal s "map-fold")
-          (equal s "sys-argv") (equal s "sys-stat") (equal s "sys-lstat")
+          (equal s "sys-argv") (equal s "sys-stat") (equal s "sys-lstat") (equal s "sys-eaccess-x") (equal s "sys-eaccess-x-status")
           (equal s "sys-readlink") (equal s "sys-getcwd") (equal s "sys-mkdir")
           (equal s "sys-rename") (equal s "sys-unlink") (equal s "sys-time-ns") (equal s "sys-wall-seconds")
           (equal s "sys-readdir") (equal s "sys-exec")

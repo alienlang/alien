@@ -579,6 +579,14 @@
     (routine "rt_pal_sys_unlinkat" (($x7 dirfd path flags)) i64 (ret (call "rt_pal_unlink" path)))
     (routine "rt_pal_sys_renameat" (($x7 d1 src d2 dst)) i64 (ret (call "rt_pal_rename" src dst)))
     (routine "rt_pal_sys_readlinkat" (($x7 dirfd path buf buflen)) i64 (ret -38))
+    (parse-s "rt_pal_sys_faccessat2" (($x7 dirfd path mode flags)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_faccessat2\" (($x7 dirfd path mode flags)) i64 ($x8
+      (acc (or (if (!= (and mode 1) 0) 32 0) (or (if (!= (and mode 4) 0) 1 0) (if (!= (and mode 2) 0) 2 0)))
+       h (call-ext-raw \"CreateFileA\" 0 path acc 7 0 3 33554432 0))
+      ($x14 (== h -1) (call \"rt_pal_neg_errno\"))
+      (call-ext-raw-void \"CloseHandle\" 0 h) (ret 0)))")
+    (routine "rt_pal_sys_faccessat" (($x7 dirfd path mode flags)) i64
+      (tailcall "rt_pal_sys_faccessat2" dirfd path mode flags))
     (routine "rt_pal_sys_fchmod" (($x7 fd mode)) i64 (ret -38))
     (routine "rt_pal_sys_fchmodat" (($x7 dirfd path mode flags)) i64 (ret -38))
     (routine "rt_pal_sys_wait4" (($x7 pid st_ptr opts ru)) i64 (ret -38))
