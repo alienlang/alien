@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/check-lean-extraction.aln -- Fast zero-Lean parallel Lean extraction-drift gate.
+;;; check-lean-extraction.aln -- Fast zero-Lean parallel Lean extraction-drift gate.
 ;;; Runs all (or only file-targeted + transitive-import-affected) mechanical alien-lean / Alien-S /
 ;;; certificate / vector extraction-drift checks in parallel using only build/alien + build/alien-lean +
 ;;; build/alien-run (zero lean binary required). Supports --trusted-mode trust-boundary isolation,
@@ -653,7 +653,8 @@
 
 ;; True when path p modifies the global extraction manifest or runner spec itself.
 (def- spec-source-path-p ((p str)) -> bool
-  (or (equal p "tools/scripts/check-lean-extraction.aln")
+  (or (equal p "bench/verify/check-lean-extraction.aln")
+      (equal p "tools/scripts/check-lean-extraction.aln")
       (equal p "bench/verify/run_verify.aln")))
 
 ;; True when any path in ps modifies the global extraction manifest or runner spec.
@@ -709,6 +710,7 @@
               (s/ends-with lo "extraction.aln")
               (is-extraction-script-p p)
               (equal p "bench/verify/run_verify.aln")
+              (equal p "bench/verify/check-lean-extraction.aln")
               (equal p "tools/scripts/check-lean-extraction.aln"))
         t
         (any-manifest-trigger-p (cdr ps))))))
@@ -1239,6 +1241,21 @@
 (def- ast-collect-vec-strings ((v any) (i i64) (n i64) (m (map str bool))) -> (map str bool)
   (if (fx>= i n) m (ast-collect-vec-strings v (fx+ i 1) n (ast-collect-strings (at v i) m))))
 
+;; True when both canonical bench/verify/ and legacy tools/scripts/ check-lean-extraction.aln exist under root.
+(def- duplicate-orchestrator-p ((root str)) -> bool !fs-ro
+  (let ((p-new (sh/path-join root "bench/verify/check-lean-extraction.aln"))
+        (p-old (sh/path-join root "tools/scripts/check-lean-extraction.aln")))
+    (and (or (sh/exists-p p-new) (sh/symlink-p p-new))
+         (or (sh/exists-p p-old) (sh/symlink-p p-old)))))
+
+;; Read candidate check-lean-extraction.aln from bench/verify/ first; fall back to legacy tools/scripts/
+;; ONLY when bench/verify/check-lean-extraction.aln does not exist (never when empty, symlinked, or unreadable).
+(def- read-cand-manifest-text ((root str)) -> str (!fs-ro !try)
+  (let ((p-new (sh/path-join root "bench/verify/check-lean-extraction.aln")))
+    (if (or (sh/exists-p p-new) (sh/symlink-p p-new))
+      (read-repo-regular-file-or root "bench/verify/check-lean-extraction.aln" "")
+      (read-repo-regular-file-or root "tools/scripts/check-lean-extraction.aln" ""))))
+
 ;; Parse candidate check-lean-extraction.aln via One-Reader try-parse-lisp and return its active AST string-literal set.
 ;; Returns (parsed-ok? . string-set); unparseable candidate fails closed with empty set.
 (def- parse-cand-manifest-strings ((cand-mf-txt str)) -> (pair bool (map str bool))
@@ -1280,9 +1297,14 @@
   (if (null files)
     errs
     (let* ((f (car files))
-           (self-p (equal f "tools/scripts/check-lean-extraction.aln"))
+           (self-p (or (equal f "bench/verify/check-lean-extraction.aln")
+                       (equal f "tools/scripts/check-lean-extraction.aln")))
+           (dup-orch (and self-p (duplicate-orchestrator-p root)))
            (exists-p (sh/file-p (sh/path-join root f))))
       (cond
+        (dup-orch
+         (check-uncovered-scripts root (cdr files) scripts cand-mf
+           (cons (cat "duplicate check-lean-extraction.aln orchestrator (remove legacy tools/scripts/check-lean-extraction.aln): " f) errs)))
         ((or self-p (not exists-p) (has scripts f))
          (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
         ((cand-manifest-mentions-p cand-mf f)
@@ -1367,7 +1389,7 @@
          (exts (at idx 1))
          (scripts (at idx 2))
          (dups (at idx 4))
-         (cand-mf-txt (if cand-mf-edited (read-repo-regular-file-or root "tools/scripts/check-lean-extraction.aln" "") ""))
+         (cand-mf-txt (if cand-mf-edited (read-cand-manifest-text root) ""))
          (cand-mf (parse-cand-manifest-strings cand-mf-txt))
          (e0 (dup-id-errs dups nil))
          (e1 (check-manifest-paths-exist root entries cand-mf e0))
@@ -1964,8 +1986,11 @@
                          (verify-lean bool) (req-lean bool) (lean-opt (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((ext-src-p (and trusted-mode (any-extractor-source-p changed)))
          (spec-src-p (and trusted-mode (any-spec-source-p changed)))
-         (cand-mf-p (and trusted-mode (has (list->set changed (map)) "tools/scripts/check-lean-extraction.aln")))
-         (cand-mf-txt (if cand-mf-p (read-repo-regular-file-or target-root "tools/scripts/check-lean-extraction.aln" "") ""))
+         (chg-set (list->set changed (map)))
+         (cand-mf-p (and trusted-mode
+                         (or (has chg-set "bench/verify/check-lean-extraction.aln")
+                             (has chg-set "tools/scripts/check-lean-extraction.aln"))))
+         (cand-mf-txt (if cand-mf-p (read-cand-manifest-text target-root) ""))
          (cand-mf (parse-cand-manifest-strings cand-mf-txt))
          (_defer1 (if (and ext-src-p (not has-triggers-only))
                     (print "[TRUST-DEFER] tools/lean/** extractor-source changes require rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)")
