@@ -179,6 +179,16 @@
         (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
         (vec-ref c 20) nil (map) 0 (vec-ref c 24) nil nil nil))))
 
+;; Reset per-function lowering state and set `is-main`, `setq-names`, `root-fn`, and `dbg` in one allocation.
+(def xa-air-l-st-reset-fn-full (st fname arity retcnt used fn-caps ret-guards self-tgt pguards is-main sq root dbg)
+  (let ((c (vec-ref st 4)))
+    (vec 0 nil nil nil
+      (vec fname arity retcnt
+        (vec-ref c 3) (vec-ref c 4) (vec-ref c 5) (vec-ref c 6)
+        0 used nil 0 nil 0 fn-caps ret-guards (cons self-tgt pguards)
+        (vec-ref c 16) is-main (vec-ref c 18) (vec-ref c 19)
+        sq nil (map) 0 root nil dbg nil))))
+
 ;; Replace the currently open basic block header and instruction list in the lowering state.
 (def- xa-air-l-st-set-blk ((st vec) bname bparams binsts battrs)
   (let ((hdr (if (and (null bname) (null bparams) (null battrs)) nil (vec bname bparams battrs))))
@@ -214,13 +224,17 @@
 (def- xa-air-l-st-set-bid (st bid)
   (let ((c (vec-ref st 4))) (xa-air-l-st-with-cold st (vec-set c 7 bid))))
 
-;; Update three slots of the 27-slot cold lowering vector `c` via chained `vec-set` updates.
-(def- xa-air-l-cold-set3 ((c vec) (i0 i64) v0 (i1 i64) v1 (i2 i64) v2)
-  (vec-set (vec-set (vec-set c i0 v0) i1 v1) i2 v2))
-
-;; Update the module interned-data lookup table, reversed entry list, and next data ID counter.
+;; Update the module interned-data lookup table, reversed entry list, and next data ID counter in one allocation.
 (def xa-air-l-st-set-data (st data-tbl data-rev data-id)
-  (xa-air-l-st-with-cold st (xa-air-l-cold-set3 (vec-ref st 4) 4 data-tbl 5 data-rev 6 data-id)))
+  (let ((c (vec-ref st 4)))
+    (xa-air-l-st-with-cold st
+      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
+        data-tbl data-rev data-id (vec-ref c 7)
+        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
+        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
+        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
+        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23)
+        (vec-ref c 24) (vec-ref c 25) (vec-ref c 26) (vec-ref c 27)))))
 
 ;; Mark the current function as having a self-tail-call back-edge so its target block gets `loop-header`.
 (def xa-air-l-st-set-loophdr (st) (let ((c (vec-ref st 4))) (xa-air-l-st-with-cold st (vec-set c 9 t))))
@@ -245,18 +259,33 @@
       (xa-air-l-st-with-cold st (vec-set c 12 (fxor (vec-ref c 12) cap-bit))))))
 
 ;; Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
-;; and root function name.
+;; and root function name in one cold-vector allocation.
 (def xa-air-l-st-set-opts (st pure-clo-p is-main-p setq-names root-fn)
-  (xa-air-l-st-with-cold st
-    (vec-set (xa-air-l-cold-set3 (vec-ref st 4) 16 pure-clo-p 17 is-main-p 20 setq-names) 24 root-fn)))
+  (let ((c (vec-ref st 4)))
+    (xa-air-l-st-with-cold st
+      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
+        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
+        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
+        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
+        pure-clo-p is-main-p (vec-ref c 18) (vec-ref c 19)
+        setq-names (vec-ref c 21) (vec-ref c 22) (vec-ref c 23)
+        root-fn (vec-ref c 25) (vec-ref c 26) (vec-ref c 27)))))
 
 ;; Set the current function's FBIP linear-ownership SSA variable maps `(rlin mlin vlin)`.
 (def xa-air-l-st-set-fbip (st fbip-vars)
   (let ((c (vec-ref st 4))) (xa-air-l-st-with-cold st (vec-set c 25 fbip-vars))))
 
-;; Update the SSA mutable-variable threading state (key order, key-to-SSA map, and key counter).
+;; Update the SSA mutable-variable threading state (key order, key-to-SSA map, and key counter) in one allocation.
 (def xa-air-l-st-set-mut (st mut-keys mut-vals mut-id)
-  (xa-air-l-st-with-cold st (xa-air-l-cold-set3 (vec-ref st 4) 21 mut-keys 22 mut-vals 23 mut-id)))
+  (let ((c (vec-ref st 4)))
+    (xa-air-l-st-with-cold st
+      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
+        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
+        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
+        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
+        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
+        (vec-ref c 20) mut-keys mut-vals mut-id
+        (vec-ref c 24) (vec-ref c 25) (vec-ref c 26) (vec-ref c 27)))))
 
 ;; Construct a fresh per-function lowering state for a lifted `lambda` while sharing module data and
 ;; lambda counters.
@@ -270,12 +299,17 @@
         sq nil (map) 0 root0 nil (vec-ref c 26) nil))))
 
 ;; Restore the enclosing function's lowering state after compiling a lambda, merging back data,
-;; signatures, and lifted lambdas.
+;; signatures, and lifted lambdas in one cold-vector allocation.
 (def xa-air-l-st-restore-lam (st st-end fn-sigs1 nlifted)
-  (xa-air-l-st-with-cold st
-    (xa-air-l-cold-set3
-      (xa-air-l-cold-set3 (vec-ref st 4) 3 fn-sigs1 4 (xa-air-l-st-datatbl st-end) 5 (xa-air-l-st-datarev st-end))
-      6 (xa-air-l-st-dataid st-end) 18 (xa-air-l-st-lamid st-end) 19 nlifted)))
+  (let ((c (vec-ref st 4)) (ce (vec-ref st-end 4)))
+    (xa-air-l-st-with-cold st
+      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) fn-sigs1
+        (vec-ref ce 4) (vec-ref ce 5) (vec-ref ce 6) (vec-ref c 7)
+        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
+        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
+        (vec-ref c 16) (vec-ref c 17) (vec-ref ce 18) nlifted
+        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23)
+        (vec-ref c 24) (vec-ref c 25) (vec-ref c 26) (vec-ref c 27)))))
 
 ;; Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data).
 (def- xa-air-l-num-str-hi ((vid i64)) -> str
@@ -342,9 +376,18 @@
 ;; Allocate a fresh basic-block label and advance the lowering state's block counter.
 (def xa-air-l-fresh-blk (pfx st)
   (let* ((bid (xa-air-l-st-bid st))
-         (nm (cat pfx (number-to-string bid)))
+         (nm (cat pfx (xa-air-l-num-str bid)))
          (st1 (xa-air-l-st-set-bid st (fx+ bid 1))))
     (cons nm st1)))
+
+;; Allocate two consecutive basic-block labels (`pfx1`/`pfx2`) with one cold-vector `bid` update.
+(def xa-air-l-fresh-blk2 (pfx1 pfx2 st)
+  (let* ((bid (xa-air-l-st-bid st))
+         (b1 (fx+ bid 1))
+         (n1 (cat pfx1 (xa-air-l-num-str bid)))
+         (n2 (cat pfx2 (xa-air-l-num-str b1)))
+         (st1 (xa-air-l-st-set-bid st (fx+ bid 2))))
+    (list n1 n2 st1)))
 
 ;; Deduplicate a constant payload into module data, returning an existing label on hit or allocating a new entry.
 (def- xa-air-l-intern-data (pfx kind key payload st)
@@ -395,12 +438,13 @@
 
 ;; Finalize the open basic block with a terminator, reversing its instructions into program order.
 (def xa-air-l-close-blk (term st)
-  (let* ((d (xa-air-l-st-dbg st))
-         (fblk (list (xa-air-l-st-bname st)
-                     (xa-air-l-st-bparams st)
-                     (reverse (xa-air-l-st-binsts st))
+  (let* ((d (vec-ref (vec-ref st 4) 26))
+         (h (vec-ref st 2))
+         (fblk (list (if (null h) nil (vec-ref h 0))
+                     (if (null h) nil (vec-ref h 1))
+                     (reverse (vec-ref st 1))
                      (if (null d) term (xa-dws-l-stamp-term term d))
-                     (xa-air-l-st-battrs st))))
+                     (if (null h) nil (vec-ref h 2)))))
     (xa-air-l-st-add-fblk st fblk)))
 
 ;; Emit a single-result AIR instruction with a fresh SSA destination and no attributes.

@@ -316,11 +316,11 @@
     (xa-air-rr-chunk-vecs-loop res-vec (fx+ idx 1) (cons (xa-air-list-to-vec (nth 11 (at res-vec idx))) acc))))
 
 ;; Scan forward to the next space delimiter (byte 32) or `end` without calling `string-find`.
-(def- xa-comp-tmpl-skip-to-sp (s i end)
+(def- xa-comp-tmpl-skip-to-sp ((s str) (i i64) (end i64)) -> i64
   (if (or (fx>= i end) (fx= (char-code-at s i) 32)) i (xa-comp-tmpl-skip-to-sp s (fx+ i 1) end)))
 
 ;; Split line 0 of the template table into a label dictionary vector using SIMD `string-find` and O(W) bulk conversion.
-(def- xa-comp-tmpl-words (s i end acc)
+(def- xa-comp-tmpl-words ((s str) (i i64) (end i64) acc)
   (if (fx>= i end)
     (xa-air-list-to-vec (reverse acc))
     (let* ((sp (string-find s " " i))
@@ -328,7 +328,7 @@
       (xa-comp-tmpl-words s (fx+ j 1) end (cons (sub s i j) acc)))))
 
 ;; Decode the final 0..7 bytes `[i, j)` of a template base64 code run, enforcing identical corruption checks.
-(def- xa-comp-tmpl-run-tail (lut s i j acc)
+(def- xa-comp-tmpl-run-tail ((lut str) (s str) (i i64) (j i64) acc)
   (let ((nc (fx- j i)))
     (if (fx= nc 0)
       (cons 0 acc)
@@ -338,7 +338,7 @@
           (cons nb (cons (fxor (fxshl nb 56) w) acc)))))))
 
 ;; Single-pass base64 code-run decoder consuming 8 chars per step directly from `s` without pre-scanning for space.
-(def- xa-comp-tmpl-run-direct (lut s i end pos acc)
+(def- xa-comp-tmpl-run-direct ((lut str) (s str) (i i64) (end i64) (pos i64) acc)
   (if (fx<= (fx+ i 8) end)
     (let ((v0 (char-code-at lut (char-code-at s i)))
           (v1 (char-code-at lut (char-code-at s (fx+ i 1))))
@@ -363,14 +363,14 @@
       (list (fx+ j 1) (fx+ pos (car rt)) (cdr rt)))))
 
 ;; Decode line 1 reusable pool pieces in a single pass per piece into `(byte-len . fwd-words-list)` entries.
-(def- xa-comp-tmpl-pieces (lut s i end acc)
+(def- xa-comp-tmpl-pieces ((lut str) (s str) (i i64) (end i64) acc)
   (if (fx>= i end)
     (xa-air-list-to-vec (reverse acc))
     (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
-      (xa-comp-tmpl-pieces lut s (nth 0 r) end (cons (cons (nth 1 r) (reverse (nth 2 r))) acc)))))
+      (xa-comp-tmpl-pieces lut s (car r) end (cons (cons (cadr r) (reverse (car (cddr r)))) acc)))))
 
 ;; Fast two-character base64 dictionary/pool index decoder with inline LUT checks.
-(def- xa-comp-tmpl-idx2 (lut s i)
+(def- xa-comp-tmpl-idx2 ((lut str) (s str) (i i64)) -> i64
   (let ((a (char-code-at lut (char-code-at s i))) (b (char-code-at lut (char-code-at s (fx+ i 1)))))
     (if (fx> (fxor a b) 63) (xa-air-m4b-tmpl-corrupt) (fxor a (fxshl b 6)))))
 
@@ -421,7 +421,7 @@
   (xa-comp-tmpl-index-opts (xa-air-m4b-tmpl-lut 255 nil) texts 0 nil (map) (map) (map) o2-p t))
 
 ;; Record `#XX` pool piece indices in `[i, end)` into 129-word `!i64-vec` `bm` (0..127 = 32-bit masks, 128 = max idx or -2 for `'all`).
-(def- xa-comp-tmpl-scan-rec-pieces (lut s i end (bm !i64-vec)) -> !i64-vec
+(def- xa-comp-tmpl-scan-rec-pieces ((lut str) (s str) (i i64) (end i64) (bm !i64-vec)) -> !i64-vec
   (if (or (fx>= i end) (fx= (i64-vec-ref bm 128) -2))
     bm
     (let ((p (string-find s " #" i)))
@@ -517,7 +517,7 @@
        (xa-comp-tmpl-defs-direct lut s (fx+ j 1) end dict labels vbase pos gtbl1)))))
 
 ;; Direct-streaming template code decoder emitting relocations `(label . vbase + next)` and packed bytes straight onto `acc`.
-(def- xa-comp-tmpl-code-direct (lut s i end sdict pieces vbase pos labels acc)
+(def- xa-comp-tmpl-code-direct ((lut str) (s str) (i i64) (end i64) (sdict vec) (pieces vec) (vbase i64) (pos i64) labels acc)
   (if (fx>= i end)
     (cons pos acc)
     (let ((c (char-code-at s i)))
@@ -525,7 +525,7 @@
         ((fx= c 64)
          (let ((j (fx+ i 3)))
            (if (and (fx<= j end) (or (fx= j end) (fx= (char-code-at s j) 32)))
-             (let* ((g (at sdict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
+             (let* ((g (vec-ref sdict (xa-comp-tmpl-idx2 lut s (fx+ i 1))))
                     (label (if (null labels) g (let ((h (xa-sb-get-val g labels))) (if (null h) g h))))
                     (next (fx+ pos 4)))
                (xa-comp-tmpl-code-direct lut s (fx+ j 1) end sdict pieces vbase next labels (cons (cons label (fx+ vbase next)) acc)))
@@ -533,13 +533,13 @@
         ((fx= c 35)
          (let ((j (fx+ i 3)))
            (if (and (fx<= j end) (or (fx= j end) (fx= (char-code-at s j) 32)))
-             (let ((piece (at pieces (xa-comp-tmpl-idx2 lut s (fx+ i 1)))))
+             (let ((piece (vec-ref pieces (xa-comp-tmpl-idx2 lut s (fx+ i 1)))))
                (xa-comp-tmpl-code-direct lut s (fx+ j 1) end sdict pieces vbase (fx+ pos (car piece)) labels
                  (xa-rev-prepend (cdr piece) acc)))
              (xa-air-m4b-tmpl-corrupt))))
         (t
          (let ((r (xa-comp-tmpl-run-direct lut s i end pos acc)))
-           (xa-comp-tmpl-code-direct lut s (nth 0 r) end sdict pieces vbase (nth 1 r) labels (nth 2 r))))))))
+           (xa-comp-tmpl-code-direct lut s (car r) end sdict pieces vbase (cadr r) labels (car (cddr r)))))))))
 
 ;; Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc`, then tail-calling
 ;; `xa-comp-rt-stream-chunk-loop` for remaining starts with zero intermediate tuple allocation.
@@ -1587,7 +1587,11 @@
          (rt-bss-size (cadr rt-split))
          (rt-bss-base (if (fx= rt-bss-size 0) bssend (fx+ bssend (xa-align16-pad bssend))))
          (u-bss-size (cadr u-split))
-         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size))) (if (fx= u-bss-size 0) e (fx+ e (xa-align16-pad e))))))
+         (u-bss-4k-p (and (fx> u-bss-size 0) (not (null (xa-lbl-get-val "xa_qs_st_0" (cddr pud))))))
+         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size)))
+                       (cond ((fx= u-bss-size 0) e)
+                             (u-bss-4k-p (fxand (fx+ e 4095) -4096))
+                             (t (fx+ e (xa-align16-pad e)))))))
     (->> (xa-m4b-data-objs-walk (car prd) 0 datavaddr nil 0 nil)
       (xa-m4b-data-objs-walk (car pud) rtdsz datavaddr nil rtdsz)
       (xa-cl3 "xa_bss_base" (fx+ datavaddr bssbase) bsssize)
@@ -2325,7 +2329,7 @@
          (rt-fb-objs (reverse (xa-m4b-data-objs-walk (car prd) 0 datavaddr nil 0 nil)))
          (rt-bss-size (cadr rt-split))
          (rt-bss-lbls (xa-ffi-cb-params-2list (cddr rt-split) nil))
-         (rt-fb-bytes (xa-chunks-to-bytes (reverse (xa-pass2-raw-loop (car rt-split) 0 datavaddr tbl nil))))
+         (rt-fb-bytes (xa-chunks-to-bytes (reverse (xa-pass2-data-loop (car rt-split) 0 datavaddr tbl nil))))
          (rt-fb-sha (xa-m4b-sha256-hex rt-fb-bytes)))
     (list rt-fb-objs rtdsz rt-bss-size rt-bss-lbls core-roots err-roots fpre-names reenc
           rt-fb-sha stub-pin rt-reenc init-pin)))
