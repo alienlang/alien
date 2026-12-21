@@ -1,0 +1,199 @@
+;;; ext/ml/vlm/test_vlm_sm90_ptx.aln -- Pure-Alien Driver-API Hopper sm_90a FA3 + FP8 Numerical Oracle.
+;;;
+;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Exercises emitted PTX 8.5 kernels from lib/vlm_ptx_sm90.aln
+;;; (k_vlm_sm90_fa3_varlen_bf16_d128, k_vlm_bf16_to_fp8_rowwise, k_vlm_decode_gemv_fp8) against
+;;; sm_80 baselines (k_vlm_flash_varlen_bf16_d128, k_vlm_decode_gemv_bf16) on NVIDIA H100 (sm_90 / cc 9.x).
+;;; Exits cleanly with code 77 ([SKIP]) on non-Hopper GPUs.
+
+(module test_vlm_sm90_ptx
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_ptx_all :as vptx)
+
+  ;; Packs u64/u32/f32 kernel arguments into a caller-owned 320-byte karg scratch buffer.
+  (def- kset-u64 ((kb int) (idx i64) (val int)) -> i64 !ffi
+    (let ((vp (+ kb (fx* idx 8))) (pp (+ kb (fx+ 160 (fx* idx 8)))))
+      (ffi-write-u64 vp 0 val) (ffi-write-u64 pp 0 vp) 0))
+
+  (def- kset-u32 ((kb int) (idx i64) (val i64)) -> i64 !ffi
+    (let ((vp (+ kb (fx* idx 8))) (pp (+ kb (fx+ 160 (fx* idx 8)))))
+      (ffi-write-i32 vp 0 val) (ffi-write-u64 pp 0 vp) 0))
+
+  (def- kset-f32 ((kb int) (idx i64) (val f64)) -> i64 !ffi
+    (let ((vp (+ kb (fx* idx 8))) (pp (+ kb (fx+ 160 (fx* idx 8)))))
+      (ffi-write-f32 vp 0 val) (ffi-write-u64 pp 0 vp) 0))
+
+  ;; Safe free helpers that ignore null/zero handles so error paths never leak.
+  (def- free-host-if ((p int)) -> i64 !ffi (if (not (= p 0)) (cu/c-free p)) 0)
+  (def- free-dev-if ((pr (pair i64 int))) -> i64 !ffi
+    (if (and (fx= (car pr) 0) (not (= (cdr pr) 0))) (cu/cu-free (cdr pr))) 0)
+
+  ;; Deterministic nonuniform signed BF16 buffer generator: sin((i*17 + seed) * 0.13) * amp.
+  (def- fill-bf16-go ((buf int) (i i64) (n i64) (seed i64) (amp f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((x (* (cu/c-sin (* (f64 (fx+ (fx* i 17) seed)) 0.13)) amp))
+             (bf (cu/vlm-f32-bits->bf16-rne (cu/vlm-f32->u32 x))))
+        (ffi-write-u16 buf (fx* i 2) (if (fx< bf 0) 0 bf))
+        (fill-bf16-go buf (fx+ i 1) n seed amp))))
+
+  ;; Poisons BF16 elements [i..end) with quiet NaN (0x7FC0).
+  (def- poison-bf16-nan ((buf int) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end) 0
+      (progn (ffi-write-u16 buf (fx* i 2) 32704) (poison-bf16-nan buf (fx+ i 1) end))))
+
+  ;; Computes (vec dot aa bb max-abs nonfinite-count) comparing two BF16 buffers of length n.
+  (def- cmp-bf16-go ((a int) (b int) (i i64) (n i64) (dot f64) (aa f64) (bb f64) (ma f64) (nf i64)) -> (vec any) !ffi
+    (if (fx>= i n) (vec dot aa bb ma nf)
+      (let* ((ua (ffi-read-u16 a (fx* i 2))) (ub (ffi-read-u16 b (fx* i 2)))
+             (bad (or (fx= (fxand ua 32640) 32640) (fx= (fxand ub 32640) 32640)))
+             (fa (if bad 0.0 (cu/vlm-u32->f32 (fxshl ua 16))))
+             (fb (if bad 0.0 (cu/vlm-u32->f32 (fxshl ub 16))))
+             (df (- fa fb))
+             (adf (if (f64< df 0.0) (- 0.0 df) df)))
+        (cmp-bf16-go a b (fx+ i 1) n (+ dot (* fa fb)) (+ aa (* fa fa)) (+ bb (* fb fb))
+                     (if (f64> adf ma) adf ma) (if bad (fx+ nf 1) nf)))))
+
+  ;; Returns true iff BF16 outputs a and b are all-finite with cos >= min-cos and max_abs <= max-err.
+  (def- check-bf16-parity ((a int) (b int) (n i64) (min-cos f64) (max-err f64)) -> bool !ffi
+    (let* ((st (cmp-bf16-go a b 0 n 0.0 0.0 0.0 0.0 0))
+           (dot (at st 0)) (aa (at st 1)) (bb (at st 2)) (ma (at st 3)) (nf (at st 4))
+           (den (cu/c-sqrt (* aa bb)))
+           (cos-v (if (f64> den 0.0) (/ dot den) 0.0)))
+      (and (fx= nf 0) (not (f64< cos-v min-cos)) (not (f64> ma max-err)))))
+
+  ;; Runs FA3 vs FA2 differential parity and segment / causal future-row NaN V-isolation on Hopper.
+  ;; Mode: causal=0 poisons segment-1 V rows (verifies segment-0 isolation);
+  ;;       causal=1 poisons future V rows [32..s0) of seq 0 (verifies rows [0..32) causal isolation + L_PV_COLD).
+  (def- run-fa3-check ((m80 i64) (m90 i64) (stream int) (kb int) (causal i64)) -> bool !ffi
+    (let* ((s0 48) (s1 80) (ntot (fx+ s0 s1)) (nh 4) (nkv 2) (dh 128)
+           (q-el (fx* (fx* ntot nh) dh)) (kv-el (fx* (fx* (fx+ ntot 128) nkv) dh))
+           (hq (cu/c-calloc q-el 2)) (hk (cu/c-calloc kv-el 2)) (hv (cu/c-calloc kv-el 2))
+           (ho2 (cu/c-calloc q-el 2)) (ho3 (cu/c-calloc q-el 2)) (hcu (cu/c-calloc 4 4))
+           (tk (cu/c-alloc-aligned64 128)) (tv (cu/c-alloc-aligned64 128))
+           (dq (cu/cu-alloc (fx* q-el 2))) (dk (cu/cu-alloc (fx* kv-el 2))) (dv (cu/cu-alloc (fx* kv-el 2)))
+           (do2 (cu/cu-alloc (fx* q-el 2))) (do3 (cu/cu-alloc (fx* q-el 2))) (dcu (cu/cu-alloc 16))
+           (ok
+             (if (or (= hq 0) (= hk 0) (= hv 0) (= ho2 0) (= ho3 0) (= hcu 0) (= tk 0) (= tv 0)
+                     (not (fx= (car dq) 0)) (not (fx= (car dk) 0)) (not (fx= (car dv) 0))
+                     (not (fx= (car do2) 0)) (not (fx= (car do3) 0)) (not (fx= (car dcu) 0)))
+               nil
+               (progn
+                 (fill-bf16-go hq 0 q-el 1 0.5) (fill-bf16-go hk 0 (fx* (fx* ntot nkv) dh) 7 0.5)
+                 (fill-bf16-go hv 0 (fx* (fx* ntot nkv) dh) 13 0.5)
+                 (if (fx= causal 0)
+                   (poison-bf16-nan hv (fx* (fx* s0 nkv) dh) (fx* (fx* ntot nkv) dh))
+                   (poison-bf16-nan hv (fx* (fx* 32 nkv) dh) (fx* (fx* s0 nkv) dh)))
+                 (ffi-write-i32 hcu 0 0) (ffi-write-i32 hcu 4 s0) (ffi-write-i32 hcu 8 ntot)
+                 (let* ((h-ok (and (fx= (cu/cu-htod-async (cdr dq) hq (fx* q-el 2) stream) 0)
+                                   (fx= (cu/cu-htod-async (cdr dk) hk (fx* kv-el 2) stream) 0)
+                                   (fx= (cu/cu-htod-async (cdr dv) hv (fx* kv-el 2) stream) 0)
+                                   (fx= (cu/cu-htod-async (cdr dcu) hcu 12 stream) 0)))
+                        (tma-ok (and h-ok
+                                     (cu/cu-tma-bf16-2d tk (cdr dk) ntot (fx* nkv dh) 64 64)
+                                     (cu/cu-tma-bf16-2d tv (cdr dv) ntot (fx* nkv dh) 64 64)))
+                        (scale (/ 1.0 (cu/c-sqrt 128.0)))
+                        (p-fa2 (if (not tma-ok) -1
+                                 (progn
+                                   (kset-u64 kb 0 (cdr dq)) (kset-u64 kb 1 (cdr dk)) (kset-u64 kb 2 (cdr dv))
+                                   (kset-u64 kb 3 (cdr do2)) (kset-u64 kb 4 (cdr dcu)) (kset-u32 kb 5 2)
+                                   (kset-u32 kb 6 nh) (kset-u32 kb 7 nkv) (kset-f32 kb 8 scale)
+                                   (kset-u32 kb 9 causal) (kset-u64 kb 10 0)
+                                   (cu/vlm-drv-launch m80 "k_vlm_flash_varlen_bf16_d128" 1 nh 2 256 1 1 0 stream (+ kb 160)))))
+                        (p-fa3 (if (not (fx= p-fa2 0)) -1
+                                 (progn
+                                   ;; Exact sm_90a FA3 signature: (tmap_K[128], tmap_V[128], Q, V_raw, O, cu, nseq, nh, nkv, scale, causal)
+                                   (ffi-write-u64 (+ kb 160) 0 tk) (ffi-write-u64 (+ kb 168) 0 tv)
+                                   (kset-u64 kb 2 (cdr dq)) (kset-u64 kb 3 (cdr dv)) (kset-u64 kb 4 (cdr do3))
+                                   (kset-u64 kb 5 (cdr dcu)) (kset-u32 kb 6 2) (kset-u32 kb 7 nh)
+                                   (kset-u32 kb 8 nkv) (kset-f32 kb 9 scale) (kset-u32 kb 10 causal)
+                                   (cu/vlm-drv-launch m90 "k_vlm_sm90_fa3_varlen_bf16_d128" 1 nh 2 384 1 1 65600 stream (+ kb 160)))))
+                        (d-ok (and (fx= p-fa3 0)
+                                   (fx= (cu/cu-dtoh-async ho2 (cdr do2) (fx* q-el 2) stream) 0)
+                                   (fx= (cu/cu-dtoh-async ho3 (cdr do3) (fx* q-el 2) stream) 0)
+                                   (fx= (cu/cu-stream-sync stream) 0)))
+                        (chk-rows (if (fx= causal 0) s0 32)))
+                   (and d-ok
+                        (check-bf16-parity ho2 ho3 (fx* (fx* chk-rows nh) dh) 0.9999 0.01)
+                        (if (fx= causal 1)
+                          (check-bf16-parity (+ ho2 (fx* (fx* (fx* s0 nh) dh) 2))
+                                             (+ ho3 (fx* (fx* (fx* s0 nh) dh) 2))
+                                             (fx* (fx* s1 nh) dh) 0.9999 0.01)
+                          t)))))))
+      (free-dev-if dq) (free-dev-if dk) (free-dev-if dv) (free-dev-if do2) (free-dev-if do3) (free-dev-if dcu)
+      (free-host-if hq) (free-host-if hk) (free-host-if hv) (free-host-if ho2) (free-host-if ho3)
+      (free-host-if hcu) (free-host-if tk) (free-host-if tv)
+      ok))
+
+  ;; Runs Hopper FP8 E4M3 rowwise quantizer (+ zero fault_flag check) and FP8 vs BF16 decode GEMV oracle.
+  (def- run-fp8-check ((m80 i64) (m90 i64) (stream int) (kb int)) -> bool !ffi
+    (let* ((n 64) (k 256) (hx (cu/c-calloc k 2)) (hw (cu/c-calloc (fx* n k) 2))
+           (hyb (cu/c-calloc n 2)) (hyf (cu/c-calloc n 2)) (hff (cu/c-calloc 1 4))
+           (dx (cu/cu-alloc (fx* k 2))) (dw (cu/cu-alloc (fx* (fx* n k) 2)))
+           (dw8 (cu/cu-alloc (fx* n k))) (ds (cu/cu-alloc (fx* n 4)))
+           (dff (cu/cu-alloc 4)) (dyb (cu/cu-alloc (fx* n 2))) (dyf (cu/cu-alloc (fx* n 2)))
+           (ok
+             (if (or (= hx 0) (= hw 0) (= hyb 0) (= hyf 0) (= hff 0)
+                     (not (fx= (car dx) 0)) (not (fx= (car dw) 0)) (not (fx= (car dw8) 0))
+                     (not (fx= (car ds) 0)) (not (fx= (car dff) 0)) (not (fx= (car dyb) 0)) (not (fx= (car dyf) 0)))
+               nil
+               (progn
+                 (fill-bf16-go hx 0 k 3 0.7) (fill-bf16-go hw 0 (fx* n k) 19 0.4)
+                 (let* ((h-ok (and (fx= (cu/cu-htod-async (cdr dx) hx (fx* k 2) stream) 0)
+                                   (fx= (cu/cu-htod-async (cdr dw) hw (fx* (fx* n k) 2) stream) 0)
+                                   (fx= (cu/cu-memset-async (cdr dff) 0 4 stream) 0)))
+                        ;; Exact k_vlm_bf16_to_fp8_rowwise signature: (x, out_fp8, out_scale, fault_flag, M, K)
+                        (r0 (if (not h-ok) -1
+                              (progn
+                                (kset-u64 kb 0 (cdr dw)) (kset-u64 kb 1 (cdr dw8)) (kset-u64 kb 2 (cdr ds))
+                                (kset-u64 kb 3 (cdr dff)) (kset-u32 kb 4 n) (kset-u32 kb 5 k)
+                                (cu/vlm-drv-launch m90 "k_vlm_bf16_to_fp8_rowwise" n 1 1 256 1 1 0 stream (+ kb 160)))))
+                        (r1 (if (not (fx= r0 0)) -1
+                              (progn
+                                (kset-u64 kb 0 (cdr dx)) (kset-u64 kb 1 (cdr dw)) (kset-u64 kb 2 0) (kset-u64 kb 3 (cdr dyb))
+                                (kset-u32 kb 4 1) (kset-u32 kb 5 n) (kset-u32 kb 6 k) (kset-u32 kb 7 0)
+                                (cu/vlm-drv-launch m80 "k_vlm_decode_gemv_bf16" (fx/ n 8) 1 1 256 1 1 0 stream (+ kb 160)))))
+                        (r2 (if (not (fx= r1 0)) -1
+                              (progn
+                                (kset-u64 kb 0 (cdr dx)) (kset-u64 kb 1 (cdr dw8)) (kset-u64 kb 2 (cdr ds)) (kset-u64 kb 3 (cdr dyf))
+                                (kset-u32 kb 4 1) (kset-u32 kb 5 n) (kset-u32 kb 6 k) (kset-u32 kb 7 0)
+                                (cu/vlm-drv-launch m90 "k_vlm_decode_gemv_fp8" (fx/ n 8) 1 1 256 1 1 0 stream (+ kb 160)))))
+                        (d-ok (and (fx= r2 0)
+                                   (fx= (cu/cu-dtoh-async hyb (cdr dyb) (fx* n 2) stream) 0)
+                                   (fx= (cu/cu-dtoh-async hyf (cdr dyf) (fx* n 2) stream) 0)
+                                   (fx= (cu/cu-dtoh-async hff (cdr dff) 4 stream) 0)
+                                   (fx= (cu/cu-stream-sync stream) 0))))
+                   (and d-ok (fx= (ffi-read-u32 hff 0) 0)
+                        (check-bf16-parity hyb hyf n 0.995 0.25)))))))
+      (free-dev-if dx) (free-dev-if dw) (free-dev-if dw8) (free-dev-if ds)
+      (free-dev-if dff) (free-dev-if dyb) (free-dev-if dyf)
+      (free-host-if hx) (free-host-if hw) (free-host-if hyb) (free-host-if hyf) (free-host-if hff)
+      ok))
+
+  ;; Entrypoint: returns 0 on Hopper PASS, 77 ([SKIP]) on non-Hopper GPUs, 1 on failure.
+  (def vlm-sm90-verify-main () -> i64 (!io !ffi)
+    (if (not (fx= (cu/cu-init) 0)) (progn (print "[SKIP] CUDA driver unavailable") 77)
+      (let ((dr (cu/cu-dev-get 0)))
+        (if (not (fx= (car dr) 0)) (progn (print "[SKIP] No CUDA GPU") 77)
+          (let* ((dev (cdr dr)) (maj (cdr (cu/cu-dev-attr 75 dev))) (min (cdr (cu/cu-dev-attr 76 dev))))
+            (if (not (fx= maj 9))
+              (progn (print (cat "[SKIP] Hopper sm_90a (cc 9.x) required (found sm_" (str maj) "." (str min) ")")) 77)
+              (let* ((pr (cu/cu-prim-retain dev)) (ctx (cdr pr))
+                     (prc (if (fx= (car pr) 0) (cu/cu-ctx-push ctx) -1))
+                     (sr (if (fx= prc 0) (cu/cu-stream-new) (cons -1 0)))
+                     (stream (cdr sr)) (kb (cu/c-calloc 1 320)))
+                (if (or (not (fx= prc 0)) (not (fx= (car sr) 0)) (= kb 0))
+                  (progn
+                    (free-host-if kb)
+                    (if (fx= (car sr) 0) (cu/cu-stream-del stream))
+                    (if (fx= prc 0) (cu/cu-ctx-pop))
+                    (if (fx= (car pr) 0) (cu/cu-prim-release dev))
+                    1)
+                  (let* ((m80 (cu/vlm-drv-pin-mod 1 (vptx/vlm-sm80-ptx-str) stream))
+                         (m90 (cu/vlm-drv-pin-mod 2 (vptx/vlm-sm90-ptx-str) stream))
+                         (ok0 (and (fx> m80 0) (fx> m90 0) (run-fa3-check m80 m90 stream kb 0)))
+                         (ok1 (and ok0 (run-fa3-check m80 m90 stream kb 1)))
+                         (ok2 (and ok1 (run-fp8-check m80 m90 stream kb))))
+                    (cu/c-free kb) (cu/cu-stream-del stream) (cu/cu-ctx-pop) (cu/cu-prim-release dev)
+                    (if ok2 (progn (print "[PASS] VLM_SM90_PTX_ORACLE_OK") 0)
+                      (progn (print "[FAIL] VLM_SM90_PTX_ORACLE_FAIL") 1)))))))))))
+
+  (export-c "vlm_sm90_verify_main" vlm-sm90-verify-main () -> i64))

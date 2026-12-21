@@ -1,28 +1,44 @@
-NVCC      ?= nvcc
-CC        ?= gcc
-ALIEN     ?= ../../../build/alien
+# AlienVLM: 100% Pure-Alien .aln -> PTX 7.0 (sm_80) + PTX 8.5 (sm_90a) Engine (zero nvcc, zero libcudart)
+CUDA_ROOT ?= /usr/local/cuda
+PTXAS ?= $(CUDA_ROOT)/bin/ptxas
+CUDA_LIB ?= $(CUDA_ROOT)/lib64
+
+ALIEN ?= ../../../build/alien
 ALIEN_RUN ?= ../../../build/alien-run
 ALIEN_IR_VERIFY ?= ../../../build/alien-ir-verify
 ALIEN_LIB_DIR ?= ../../../lib
 LEAF_BUILDER ?= ../kernels/build_fs_leaf_obj.aln
-CUDA_INC  ?=
-CUDA_LIB  ?=
-BENCH_DIR := ../../../bench/ml/vlm
-NVCCFLAGS := -O3 -std=c++17 --shared -Xcompiler "-fPIC -ffp-contract=off -Wall -Wextra" \
-             -gencode arch=compute_80,code=sm_80 \
-             -gencode arch=compute_90a,code=sm_90a \
-             --ptxas-options=-v $(CUDA_INC)
-LIBS      := $(CUDA_LIB) -lcublasLt -lcuda -lcudart
-TEST_INC  := -I. $(CUDA_INC)
-TEST_LIBS := -L. -Xlinker -rpath,$(CURDIR) $(CUDA_LIB) -lalien_vlm_cuda -lcudart -lcublasLt -lcuda -ldl -lpthread -lm
+CC ?= cc
+EXTRA_LDFLAGS ?=
+CUDA_LIB_FLAGS ?= -lcuda -lcublasLt
+
+VLM_PTX_SRCS := $(ALIEN_LIB_DIR)/vlm_ptx_preproc.aln $(ALIEN_LIB_DIR)/vlm_ptx_ops.aln \
+	$(ALIEN_LIB_DIR)/vlm_ptx_rope.aln $(ALIEN_LIB_DIR)/vlm_ptx_flash.aln \
+	$(ALIEN_LIB_DIR)/vlm_ptx_siglip_flash.aln $(ALIEN_LIB_DIR)/vlm_ptx_decode.aln \
+	$(ALIEN_LIB_DIR)/vlm_ptx_sampler.aln $(ALIEN_LIB_DIR)/vlm_ptx_sm90.aln \
+	$(ALIEN_LIB_DIR)/vlm_ptx_all.aln
+VLM_ENGINE_SRCS := vlm_cuda_ffi.aln vlm_state.aln vlm_mrope.aln vlm_gemm.aln \
+	vlm_json_strict.aln vlm_safetensors.aln vlm_vit.aln vlm_decode.aln \
+	vlm_llm.aln vlm_engine.aln
 
 ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
 VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
 LEAF_TOOL_KEY := $(ALIEN_DEP)|$(VERIFIER_DEP)
 LEAF_TOOL_STAMP := .vlm_arena_leaves.tools
 
-.PHONY: all tests hopper-tests clean force-leaf-tools
-all: libalien_vlm_cuda.so
+.PHONY: all cuda ptx-check hopper-test clean force-leaf-tools
+
+all: cuda ptx-check
+
+cuda: libalien_vlm_cuda.so
+
+hopper-test: test_vlm_sm90_ptx.o vlm_cu_drv.o
+	printf 'extern long vlm_sm90_verify_main(void); int main(void){return (int)vlm_sm90_verify_main();}\n' | $(CC) -std=c11 -O2 -x c -c - -o test_vlm_sm90_main.o
+	$(CC) -O2 test_vlm_sm90_main.o test_vlm_sm90_ptx.o vlm_cu_drv.o $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -lcuda -lpthread -ldl -lm -o test_vlm_sm90_ptx
+
+test_vlm_sm90_ptx.o: test_vlm_sm90_ptx.aln vlm_cuda_ffi.aln $(VLM_PTX_SRCS)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix vlm_ --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" \
+	  --out-obj "$@" --file test_vlm_sm90_ptx.aln
 
 force-leaf-tools:
 
@@ -36,23 +52,34 @@ vlm_arena_leaves.o: vlm_arena_leaves.aln $(LEAF_BUILDER) $(ALIEN_DEP) $(VERIFIER
 	  --src vlm_arena_leaves.aln --quoted-def xa-vlm-arena-leaves-src --out "$@" \
 	  --alien "$(ALIEN_DEP)" --verifier "$(VERIFIER_DEP)"
 
-libalien_vlm_cuda.so: vlm_engine.cu vlm_arena_leaves.o *.h *.cuh
-	$(NVCC) $(NVCCFLAGS) vlm_engine.cu vlm_arena_leaves.o -o $@ $(LIBS)
+vlm_engine.o: $(VLM_ENGINE_SRCS) $(VLM_PTX_SRCS)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix vlm_ --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" \
+	  --out-obj "$@" --file vlm_engine.aln
 
-tests: libalien_vlm_cuda.so
-	$(NVCC) -O3 -std=c++17 -arch=sm_80 $(TEST_INC) $(BENCH_DIR)/test_vlm_gates.cu -o $(BENCH_DIR)/test_vlm_gates $(TEST_LIBS)
-	$(NVCC) -O3 -std=c++17 -arch=sm_80 $(TEST_INC) $(BENCH_DIR)/test_vlm_parity.cu -o $(BENCH_DIR)/test_vlm_parity $(TEST_LIBS)
-	$(NVCC) -O3 -std=c++17 -arch=sm_80 $(TEST_INC) $(BENCH_DIR)/test_gate_z.cu -o $(BENCH_DIR)/test_gate_z $(TEST_LIBS)
-	$(NVCC) -O3 -std=c++17 -arch=sm_80 $(TEST_INC) $(BENCH_DIR)/test_gate_m_race.cu -o $(BENCH_DIR)/test_gate_m_race $(TEST_LIBS)
-	$(NVCC) -O3 -std=c++17 -arch=sm_80 $(TEST_INC) $(BENCH_DIR)/bench_alien_vlm.cu -o $(BENCH_DIR)/bench_alien_vlm $(TEST_LIBS)
-	$(CC) -O2 -shared -fPIC $(BENCH_DIR)/gate_z_preload.c -o $(BENCH_DIR)/libgate_z_preload.so -ldl
+vlm_cu_drv.o: ../hopper/h100_cu_driver.c
+	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o "$@"
 
-hopper-tests: *.h *.cuh
-	$(NVCC) -O3 -std=c++17 -gencode arch=compute_90a,code=sm_90a --ptxas-options=-v $(TEST_INC) $(BENCH_DIR)/test_h100_hopper.cu -o $(BENCH_DIR)/test_h100_hopper $(CUDA_LIB) -lcudart -lcuda
+libalien_vlm_cuda.so: vlm_engine.o vlm_arena_leaves.o vlm_cu_drv.o vlm_exports.map
+	$(CC) -shared -Wl,-z,nodelete -Wl,-soname,libalien_vlm_cuda.so \
+	  -Wl,--version-script=vlm_exports.map \
+	  vlm_engine.o vlm_arena_leaves.o vlm_cu_drv.o \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) $(CUDA_LIB_FLAGS) -lpthread -ldl -lm -o "$@"
+
+ptx-check: emit_vlm_ptx.aln $(VLM_PTX_SRCS)
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_vlm_ptx.aln sm80 vlm_all_sm80.ptx
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_vlm_ptx.aln sm90 vlm_all_sm90.ptx
+	$(PTXAS) -O3 -arch=sm_80 -v vlm_all_sm80.ptx -o vlm_all_sm80.cubin > vlm_sm80.ptxas.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' vlm_sm80.ptxas.log)" -eq 38
+	$(PTXAS) -O3 -arch=sm_90a -v vlm_all_sm80.ptx -o vlm_all_sm80_90a.cubin > vlm_sm80_90a.ptxas.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' vlm_sm80_90a.ptxas.log)" -eq 38
+	$(PTXAS) -O3 -arch=sm_90a -v vlm_all_sm90.ptx -o vlm_all_sm90a.cubin > vlm_sm90a.ptxas.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' vlm_sm90a.ptxas.log)" -eq 3
+	rm -f vlm_sm80.ptxas.log vlm_sm80_90a.ptxas.log vlm_sm90a.ptxas.log
 
 clean:
-	rm -f libalien_vlm_cuda.so vlm_arena_leaves.o .vlm_arena_leaves.mir $(LEAF_TOOL_STAMP) \
-	      $(BENCH_DIR)/test_vlm_gates $(BENCH_DIR)/test_vlm_parity \
-	      $(BENCH_DIR)/test_gate_z $(BENCH_DIR)/test_gate_m_race \
-	      $(BENCH_DIR)/bench_alien_vlm $(BENCH_DIR)/test_h100_hopper \
-	      $(BENCH_DIR)/libgate_z_preload.so
+	rm -f libalien_vlm_cuda.so vlm_engine.o vlm_arena_leaves.o vlm_cu_drv.o \
+	      test_vlm_sm90_ptx.o test_vlm_sm90_main.o test_vlm_sm90_ptx \
+	      .vlm_arena_leaves.mir $(LEAF_TOOL_STAMP) \
+	      vlm_all_sm80.ptx vlm_all_sm90.ptx vlm_all_sm80.cubin vlm_all_sm80_90a.cubin vlm_all_sm90a.cubin \
+	      vlm_sm80.ptxas.log vlm_sm80_90a.ptxas.log vlm_sm90a.ptxas.log

@@ -1,0 +1,537 @@
+;;; lib/vlm_ptx_decode.aln -- Pure-Alien PTX 7.0 sm_80 Decode + Paged GQA + GEMV emitters (--caps none).
+;;; Emits 7 kernels: k_vlm_decode_embed, k_vlm_decode_rope3d_kv, k_vlm_paged_gqa_split,
+;;; k_vlm_paged_gqa_merge, k_vlm_decode_gemv_bf16, k_vlm_decode_gemv_res_bf16, k_vlm_decode_gu_swiglu_bf16.
+
+(module vlm_ptx_decode
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.ae_ptx_common :as ac)
+  (export emit-vlm-decode-ptx)
+
+  ;; Emits active-row ctrl guard: branches to lbl-inact if b >= active_B || finished[b] || row_fault[b]
+  ;; and optionally (when check-slots is true) seq_len[b] >= max_slots[b]. Sets %rd_cb = ctrl + b*4 and %u_slen.
+  (def- emit-active-guard ((lbl-inact str) (check-slots bool)) -> (list str)
+    (list
+      (cat "  ld.global.u32 %u_t, [%rd_ctrl]; setp.ge.u32 %p0, %u_b, %u_t; @%p0 bra " lbl-inact ";\n"
+           "  cvt.u64.u32 %rd_o, %u_b; shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_cb, %rd_ctrl, %rd_o;\n"
+           "  ld.global.u32 %u_t, [%rd_cb+200]; setp.ne.u32 %p0, %u_t, 0; @%p0 bra " lbl-inact ";\n"
+           "  ld.global.u32 %u_t, [%rd_cb+264]; setp.ne.u32 %p0, %u_t, 0; @%p0 bra " lbl-inact ";\n"
+           (if check-slots
+             (cat "  ld.global.u32 %u_slen, [%rd_cb+104]; ld.global.u32 %u_t, [%rd_cb+136];\n"
+                  "  setp.ge.u32 %p0, %u_slen, %u_t; @%p0 bra " lbl-inact ";")
+             ""))))
+
+  ;; Emits 8 BF16 FMAs from u32x4 pair (x0..x3, w0..w3) into %f_acc using %hz = 0.
+  (def- emit-bf16x8-fma ((xp str) (wp str) (acc str)) -> (list str)
+    (ac/emit-range 0 4 (lambda ((j i64))
+      (let ((js (str j)))
+        (list (cat "  mov.b32 {%h0, %h1}, %" xp js "; mov.b32 {%h2, %h3}, %" wp js ";\n"
+                   "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1}; mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3};\n"
+                   "  fma.rn.f32 " acc ", %f0, %f2, " acc "; fma.rn.f32 " acc ", %f1, %f3, " acc ";"))))))
+
+  ;; Emits 8 dual BF16 FMAs from u32x4 triple (x, g, u) into %f_ag and %f_au using %hz = 0.
+  (def- emit-bf16x8-dual-fma ((xp str) (gp str) (up str)) -> (list str)
+    (ac/emit-range 0 4 (lambda ((j i64))
+      (let ((js (str j)))
+        (list (cat "  mov.b32 {%h0, %h1}, %" xp js "; mov.b32 {%h2, %h3}, %" gp js "; mov.b32 {%h4, %h5}, %" up js ";\n"
+                   "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1};\n"
+                   "  mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3};\n"
+                   "  fma.rn.f32 %f_ag, %f0, %f2, %f_ag; fma.rn.f32 %f_ag, %f1, %f3, %f_ag;\n"
+                   "  mov.b32 %f2, {%hz, %h4}; mov.b32 %f3, {%hz, %h5};\n"
+                   "  fma.rn.f32 %f_au, %f0, %f2, %f_au; fma.rn.f32 %f_au, %f1, %f3, %f_au;"))))))
+
+  ;; Emits warp-level shfl.sync.down.b32 FP32 sum reduction (offsets 16, 8, 4, 2, 1).
+  (def- emit-warp-down-sum ((reg str) (tmp str)) -> (list str)
+    (list
+      (cat "  shfl.sync.down.b32 " tmp ", " reg ", 16, 31, 0xffffffff; add.f32 " reg ", " reg ", " tmp ";\n"
+           "  shfl.sync.down.b32 " tmp ", " reg ", 8, 31, 0xffffffff; add.f32 " reg ", " reg ", " tmp ";\n"
+           "  shfl.sync.down.b32 " tmp ", " reg ", 4, 31, 0xffffffff; add.f32 " reg ", " reg ", " tmp ";\n"
+           "  shfl.sync.down.b32 " tmp ", " reg ", 2, 31, 0xffffffff; add.f32 " reg ", " reg ", " tmp ";\n"
+           "  shfl.sync.down.b32 " tmp ", " reg ", 1, 31, 0xffffffff; add.f32 " reg ", " reg ", " tmp ";")))
+
+  ;; Emits k_vlm_decode_embed: active-row gather from BF16 embedding table or explicit zero write.
+  (def- emit-decode-embed () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat ".visible .entry k_vlm_decode_embed(\n"
+               "  .param .u64 ctrl, .param .u64 table, .param .u64 x_out,\n"
+               "  .param .u32 B_bucket, .param .u32 H) {\n"
+               "  .reg .pred %p0, %p1; .reg .u16 %h0; .reg .s32 %r_tok, %r_vs;\n"
+               "  .reg .u32 %u_b, %u_Bb, %u_H, %u_tid, %u_ntid, %u_d, %u_t, %u_slen;\n"
+               "  .reg .u64 %rd_ctrl, %rd_tab, %rd_xo, %rd_cb, %rd_dst, %rd_src, %rd_o, %rd_p;\n"
+               "  mov.u32 %u_b, %ctaid.x; ld.param.u32 %u_Bb, [B_bucket];\n"
+               "  setp.ge.s32 %p0, %u_b, %u_Bb; @%p0 bra DE_DN;\n"
+               "  ld.param.u64 %rd_ctrl, [ctrl]; ld.param.u64 %rd_tab, [table];\n"
+               "  ld.param.u64 %rd_xo, [x_out]; ld.param.u32 %u_H, [H];\n"
+               "  mov.u32 %u_tid, %tid.x; mov.u32 %u_ntid, %ntid.x;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_H; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_dst, %rd_xo, %rd_o;"))
+        (emit-active-guard "DE_ZR" nil)
+        (list
+          (cat "  ld.global.s32 %r_tok, [%rd_cb+72]; ld.global.s32 %r_vs, [%rd_ctrl+60];\n"
+               "  setp.lt.s32 %p0, %r_tok, 0; setp.ge.s32 %p1, %r_tok, %r_vs; or.pred %p0, %p0, %p1;\n"
+               "  selp.s32 %r_tok, 0, %r_tok, %p0;\n"
+               "  mul.wide.u32 %rd_o, %r_tok, %u_H; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_src, %rd_tab, %rd_o;\n"
+               "  mov.u32 %u_d, %u_tid;\n"
+               "DE_CP:\n"
+               "  setp.ge.s32 %p0, %u_d, %u_H; @%p0 bra DE_DN;\n"
+               "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1;\n"
+               "  add.u64 %rd_p, %rd_src, %rd_o; ld.global.u16 %h0, [%rd_p];\n"
+               "  add.u64 %rd_p, %rd_dst, %rd_o; st.global.u16 [%rd_p], %h0;\n"
+               "  add.u32 %u_d, %u_d, %u_ntid; bra DE_CP;\n"
+               "DE_ZR:\n"
+               "  mov.u32 %u_d, %u_tid;\n"
+               "DE_ZL:\n"
+               "  setp.ge.s32 %p0, %u_d, %u_H; @%p0 bra DE_DN;\n"
+               "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1;\n"
+               "  add.u64 %rd_p, %rd_dst, %rd_o; st.global.u16 [%rd_p], 0;\n"
+               "  add.u32 %u_d, %u_d, %u_ntid; bra DE_ZL;\n"
+               "DE_DN:\n  ret;\n}\n")))))
+
+  ;; Emits k_vlm_decode_rope3d_kv: fused bias-add + 3D M-RoPE on Q/K + paged KV-cache append.
+  (def- emit-decode-rope3d-kv () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat ".visible .entry k_vlm_decode_rope3d_kv(\n"
+               "  .param .u64 qkv, .param .u64 qkv_bias, .param .u64 rope3d_cs,\n"
+               "  .param .u64 ctrl, .param .u64 page_table, .param .u64 q_out, .param .u64 kv_cache,\n"
+               "  .param .u32 B_bucket, .param .u32 layer, .param .u32 n_h, .param .u32 n_kv,\n"
+               "  .param .u32 max_rope, .param .u32 max_pages) {\n"
+               "  .reg .pred %p0; .reg .b16 %hz, %h0, %h1, %h2, %h3;\n"
+               "  .reg .u32 %u_b, %u_Bb, %u_ly, %u_nh, %u_nkv, %u_mr, %u_mp, %u_H, %u_Kv, %u_QKV;\n"
+               "  .reg .u32 %u_tid, %u_ntid, %u_t, %u_slen, %u_pos, %u_pg, %u_slot, %u_idx, %u_nh64, %u_h, %u_d;\n"
+               "  .reg .u64 %rd_qkv, %rd_qb, %rd_cs, %rd_ctrl, %rd_pt, %rd_qo, %rd_kvc, %rd_cb;\n"
+               "  .reg .u64 %rd_r, %rd_kdst, %rd_vdst, %rd_cosp, %rd_sinp, %rd_khalf, %rd_Hb, %rd_HKvb, %rd_o, %rd_p, %rd_q, %rd_b;\n"
+               "  .reg .f32 %fc, %fs, %f0, %f1, %f2, %f3, %fa, %fb;\n"
+               "  mov.u32 %u_b, %ctaid.x; ld.param.u32 %u_Bb, [B_bucket];\n"
+               "  setp.ge.s32 %p0, %u_b, %u_Bb; @%p0 bra RK_DN;\n"
+               "  ld.param.u64 %rd_ctrl, [ctrl]; ld.param.u64 %rd_qo, [q_out];\n"
+               "  ld.param.u32 %u_nh, [n_h]; ld.param.u32 %u_nkv, [n_kv];\n"
+               "  mov.u32 %u_tid, %tid.x; mov.u32 %u_ntid, %ntid.x; mov.b16 %hz, 0;\n"
+               "  shl.b32 %u_H, %u_nh, 7; shl.b32 %u_Kv, %u_nkv, 7;\n"
+               "  shl.b32 %u_t, %u_Kv, 1; add.u32 %u_QKV, %u_H, %u_t;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_H; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_qo, %rd_qo, %rd_o;"))
+        (emit-active-guard "RK_ZR" t)
+        (list
+          (cat "  ld.param.u64 %rd_qkv, [qkv]; ld.param.u64 %rd_qb, [qkv_bias];\n"
+               "  ld.param.u64 %rd_cs, [rope3d_cs]; ld.param.u64 %rd_pt, [page_table];\n"
+               "  ld.param.u64 %rd_kvc, [kv_cache]; ld.param.u32 %u_ly, [layer];\n"
+               "  ld.param.u32 %u_mr, [max_rope]; ld.param.u32 %u_mp, [max_pages];\n"
+               "  ld.global.u32 %u_pos, [%rd_cb+168];\n"
+               "  shr.u32 %u_t, %u_slen, 4; and.b32 %u_slot, %u_slen, 15;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_mp; cvt.u64.u32 %rd_p, %u_t; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_p, %rd_pt, %rd_o; ld.global.u32 %u_pg, [%rd_p];\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_QKV; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_r, %rd_qkv, %rd_o;\n"
+               "  mul.wide.u32 %rd_khalf, %u_mp, %u_Kv; shl.b64 %rd_khalf, %rd_khalf, 5;\n"
+               "  shl.b64 %rd_o, %rd_khalf, 1; cvt.u64.u32 %rd_p, %u_ly; mul.lo.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  add.u64 %rd_kdst, %rd_kvc, %rd_o;\n"
+               "  cvt.u64.u32 %rd_o, %u_pg; shl.b64 %rd_o, %rd_o, 4; cvt.u64.u32 %rd_p, %u_slot;\n"
+               "  add.u64 %rd_o, %rd_o, %rd_p; cvt.u64.u32 %rd_p, %u_Kv; mul.lo.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_kdst, %rd_kdst, %rd_o; add.u64 %rd_vdst, %rd_kdst, %rd_khalf;\n"
+               "  cvt.u64.u32 %rd_o, %u_pos; shl.b64 %rd_o, %rd_o, 8; add.u64 %rd_cosp, %rd_cs, %rd_o;\n"
+               "  cvt.u64.u32 %rd_o, %u_mr; shl.b64 %rd_o, %rd_o, 8; add.u64 %rd_sinp, %rd_cosp, %rd_o;\n"
+               "  cvt.u64.u32 %rd_Hb, %u_H; shl.b64 %rd_Hb, %rd_Hb, 1;\n"
+               "  add.u32 %u_t, %u_H, %u_Kv; cvt.u64.u32 %rd_HKvb, %u_t; shl.b64 %rd_HKvb, %rd_HKvb, 1;\n"
+               "  shl.b32 %u_nh64, %u_nh, 6; mov.u32 %u_idx, %u_tid;\n"
+               "RK_LP:\n"
+               "  setp.ge.s32 %p0, %u_idx, %u_nh64; @%p0 bra RK_DN;\n"
+               "  shr.u32 %u_h, %u_idx, 6; and.b32 %u_d, %u_idx, 63;\n"
+               "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 2;\n"
+               "  add.u64 %rd_p, %rd_cosp, %rd_o; ld.global.f32 %fc, [%rd_p];\n"
+               "  add.u64 %rd_p, %rd_sinp, %rd_o; ld.global.f32 %fs, [%rd_p];\n"
+               "  shl.b32 %u_t, %u_h, 7; add.u32 %u_t, %u_t, %u_d; cvt.u64.u32 %rd_o, %u_t; shl.b64 %rd_o, %rd_o, 1;\n"
+               "  add.u64 %rd_p, %rd_r, %rd_o; add.u64 %rd_b, %rd_qb, %rd_o;\n"
+               "  ld.global.u16 %h0, [%rd_p]; ld.global.u16 %h1, [%rd_b];\n"
+               "  ld.global.u16 %h2, [%rd_p+128]; ld.global.u16 %h3, [%rd_b+128];\n"
+               "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1}; add.f32 %f0, %f0, %f1;\n"
+               "  mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3}; add.f32 %f2, %f2, %f3;\n"
+               "  mul.f32 %fa, %f0, %fc; mul.f32 %fb, %f2, %fs; sub.f32 %fa, %fa, %fb;\n"
+               "  mul.f32 %fb, %f2, %fc; fma.rn.f32 %fb, %f0, %fs, %fb;\n"
+               "  cvt.rn.bf16.f32 %h0, %fa; cvt.rn.bf16.f32 %h2, %fb;\n"
+               "  add.u64 %rd_q, %rd_qo, %rd_o; st.global.u16 [%rd_q], %h0; st.global.u16 [%rd_q+128], %h2;\n"
+               "  setp.ge.s32 %p0, %u_h, %u_nkv; @%p0 bra RK_NX;\n"
+               "  add.u64 %rd_p, %rd_r, %rd_Hb; add.u64 %rd_p, %rd_p, %rd_o;\n"
+               "  add.u64 %rd_b, %rd_qb, %rd_Hb; add.u64 %rd_b, %rd_b, %rd_o;\n"
+               "  ld.global.u16 %h0, [%rd_p]; ld.global.u16 %h1, [%rd_b];\n"
+               "  ld.global.u16 %h2, [%rd_p+128]; ld.global.u16 %h3, [%rd_b+128];\n"
+               "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1}; add.f32 %f0, %f0, %f1;\n"
+               "  mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3}; add.f32 %f2, %f2, %f3;\n"
+               "  mul.f32 %fa, %f0, %fc; mul.f32 %fb, %f2, %fs; sub.f32 %fa, %fa, %fb;\n"
+               "  mul.f32 %fb, %f2, %fc; fma.rn.f32 %fb, %f0, %fs, %fb;\n"
+               "  cvt.rn.bf16.f32 %h0, %fa; cvt.rn.bf16.f32 %h2, %fb;\n"
+               "  add.u64 %rd_q, %rd_kdst, %rd_o; st.global.u16 [%rd_q], %h0; st.global.u16 [%rd_q+128], %h2;\n"
+               "  add.u64 %rd_p, %rd_r, %rd_HKvb; add.u64 %rd_p, %rd_p, %rd_o;\n"
+               "  add.u64 %rd_b, %rd_qb, %rd_HKvb; add.u64 %rd_b, %rd_b, %rd_o;\n"
+               "  ld.global.u16 %h0, [%rd_p]; ld.global.u16 %h1, [%rd_b];\n"
+               "  ld.global.u16 %h2, [%rd_p+128]; ld.global.u16 %h3, [%rd_b+128];\n"
+               "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1}; add.f32 %f0, %f0, %f1;\n"
+               "  mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3}; add.f32 %f2, %f2, %f3;\n"
+               "  cvt.rn.bf16.f32 %h0, %f0; cvt.rn.bf16.f32 %h2, %f2;\n"
+               "  add.u64 %rd_q, %rd_vdst, %rd_o; st.global.u16 [%rd_q], %h0; st.global.u16 [%rd_q+128], %h2;\n"
+               "RK_NX:\n  add.u32 %u_idx, %u_idx, %u_ntid; bra RK_LP;\n"
+               "RK_ZR:\n  mov.u32 %u_d, %u_tid;\n"
+               "RK_ZL:\n"
+               "  setp.ge.s32 %p0, %u_d, %u_H; @%p0 bra RK_DN;\n"
+               "  cvt.u64.u32 %rd_o, %u_d; shl.b64 %rd_o, %rd_o, 1;\n"
+               "  add.u64 %rd_p, %rd_qo, %rd_o; st.global.u16 [%rd_p], 0;\n"
+               "  add.u32 %u_d, %u_d, %u_ntid; bra RK_ZL;\n"
+               "RK_DN:\n  ret;\n}\n")))))
+
+  ;; Emits k_vlm_paged_gqa_split: GQA-grouped SMEM-cached Split-KV Paged Flash-Decode.
+  (def- emit-paged-gqa-split () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat ".visible .entry k_vlm_paged_gqa_split(\n"
+               "  .param .u64 Q, .param .u64 kv_cache, .param .u64 page_table,\n"
+               "  .param .u64 ctrl, .param .u64 split_o, .param .u64 split_lse,\n"
+               "  .param .u32 B_bucket, .param .u32 layer, .param .u32 n_h, .param .u32 n_kv,\n"
+               "  .param .u32 max_pages, .param .f32 scale)\n"
+               ".maxntid 256, 1, 1 {\n"
+               "  .shared .align 16 .b8 sK[4096];\n"
+               "  .shared .align 16 .b8 sV[4096];\n"
+               "  .reg .pred %p0, %p1, %p2, %p_wg;\n"
+               "  .reg .b16 %hz, %h0, %h1, %h2, %h3;\n"
+               "  .reg .u32 %u_s, %u_kvh, %u_b, %u_Bb, %u_ly, %u_nh, %u_nkv, %u_mp, %u_t, %u_slen;\n"
+               "  .reg .u32 %u_L, %u_as, %u_ch, %u_ks, %u_ke, %u_G, %u_tid, %u_wid, %u_ln, %u_h, %u_Kv;\n"
+               "  .reg .u32 %u_tr, %u_tc8, %u_t0, %u_cnt, %u_pos, %u_pg, %u_slot, %u_r, %u_sa, %u_sb, %u_sK, %u_sV;\n"
+               "  .reg .u32 %u0, %u1, %u2, %u3;\n"
+               "  .reg .u64 %rd_Q, %rd_kvc, %rd_pt, %rd_ctrl, %rd_so, %rd_slse, %rd_cb, %rd_kl, %rd_vl, %rd_ptb, %rd_o, %rd_p;\n"
+               "  .reg .f32 %f_sc, %fq0, %fq1, %fq2, %fq3, %f_mi, %f_li, %fo0, %fo1, %fo2, %fo3;\n"
+               "  .reg .f32 %f0, %f1, %f2, %f3, %f_dot, %f_mn, %f_al, %f_p, %ft0, %ft1;\n"
+               "  mov.u32 %u_s, %ctaid.x; mov.u32 %u_kvh, %ctaid.y; mov.u32 %u_b, %ctaid.z;\n"
+               "  ld.param.u32 %u_Bb, [B_bucket]; ld.param.u32 %u_nkv, [n_kv];\n"
+               "  setp.ge.s32 %p0, %u_b, %u_Bb; setp.ge.s32 %p1, %u_kvh, %u_nkv; or.pred %p0, %p0, %p1;\n"
+               "  setp.ge.u32 %p1, %u_s, 32; or.pred %p0, %p0, %p1; @%p0 bra GS_DN;\n"
+               "  ld.param.u64 %rd_ctrl, [ctrl];"))
+        (emit-active-guard "GS_DN" t)
+        (list
+          (cat "  add.u32 %u_L, %u_slen, 1; add.u32 %u_as, %u_L, 63; shr.u32 %u_as, %u_as, 6;\n"
+               "  max.u32 %u_as, %u_as, 1; min.u32 %u_as, %u_as, 32;\n"
+               "  setp.ge.u32 %p0, %u_s, %u_as; @%p0 bra GS_DN;\n"
+               "  add.u32 %u_t, %u_L, %u_as; sub.u32 %u_t, %u_t, 1; div.u32 %u_ch, %u_t, %u_as;\n"
+               "  mul.lo.u32 %u_ks, %u_s, %u_ch; add.u32 %u_ke, %u_ks, %u_ch; min.u32 %u_ke, %u_ke, %u_L;\n"
+               "  setp.ge.u32 %p0, %u_ks, %u_ke; @%p0 bra GS_DN;\n"
+               "  ld.param.u64 %rd_Q, [Q]; ld.param.u64 %rd_kvc, [kv_cache]; ld.param.u64 %rd_pt, [page_table];\n"
+               "  ld.param.u64 %rd_so, [split_o]; ld.param.u64 %rd_slse, [split_lse];\n"
+               "  ld.param.u32 %u_ly, [layer]; ld.param.u32 %u_nh, [n_h]; ld.param.u32 %u_mp, [max_pages];\n"
+               "  ld.param.f32 %f_sc, [scale]; mov.b16 %hz, 0;\n"
+               "  div.u32 %u_G, %u_nh, %u_nkv; mov.u32 %u_tid, %tid.x;\n"
+               "  shr.u32 %u_wid, %u_tid, 5; and.b32 %u_ln, %u_tid, 31;\n"
+               "  mad.lo.u32 %u_h, %u_kvh, %u_G, %u_wid; shl.b32 %u_Kv, %u_nkv, 7;\n"
+               "  mul.wide.u32 %rd_o, %u_mp, %u_Kv; shl.b64 %rd_o, %rd_o, 5;\n"
+               "  shl.b64 %rd_p, %rd_o, 1; cvt.u64.u32 %rd_cb, %u_ly; mul.lo.u64 %rd_p, %rd_p, %rd_cb;\n"
+               "  add.u64 %rd_kl, %rd_kvc, %rd_p; add.u64 %rd_vl, %rd_kl, %rd_o;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_mp; shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_ptb, %rd_pt, %rd_o;\n"
+               "  setp.lt.u32 %p_wg, %u_wid, %u_G;\n"
+               "  mov.f32 %fq0, 0f00000000; mov.f32 %fq1, 0f00000000; mov.f32 %fq2, 0f00000000; mov.f32 %fq3, 0f00000000;\n"
+               "  @!%p_wg bra GS_INIT;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_nh; cvt.u64.u32 %rd_p, %u_h; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_o, %rd_o, 8; cvt.u64.u32 %rd_p, %u_ln; shl.b64 %rd_p, %rd_p, 3;\n"
+               "  add.u64 %rd_o, %rd_o, %rd_p; add.u64 %rd_p, %rd_Q, %rd_o;\n"
+               "  ld.global.nc.v2.u32 {%u0, %u1}, [%rd_p];\n"
+               "  mov.b32 {%h0, %h1}, %u0; mov.b32 {%h2, %h3}, %u1;\n"
+               "  mov.b32 %fq0, {%hz, %h0}; mov.b32 %fq1, {%hz, %h1}; mov.b32 %fq2, {%hz, %h2}; mov.b32 %fq3, {%hz, %h3};\n"
+               "  mul.f32 %f_sc, %f_sc, 0f3FB8AA3B;\n"
+               "  mul.f32 %fq0, %fq0, %f_sc; mul.f32 %fq1, %fq1, %f_sc; mul.f32 %fq2, %fq2, %f_sc; mul.f32 %fq3, %fq3, %f_sc;\n"
+               "GS_INIT:\n"
+               "  mov.u32 %u_sK, sK; mov.u32 %u_sV, sV;\n"
+               "  shr.u32 %u_tr, %u_tid, 4; and.b32 %u_tc8, %u_tid, 15;\n"
+               "  mov.f32 %f_mi, 0fFF800000; mov.f32 %f_li, 0f00000000;\n"
+               "  mov.f32 %fo0, 0f00000000; mov.f32 %fo1, 0f00000000; mov.f32 %fo2, 0f00000000; mov.f32 %fo3, 0f00000000;\n"
+               "  mov.u32 %u_t0, %u_ks;\n"
+               "GS_OUT:\n"
+               "  setp.ge.u32 %p0, %u_t0, %u_ke; @%p0 bra GS_EP;\n"
+               "  sub.u32 %u_cnt, %u_ke, %u_t0; min.u32 %u_cnt, %u_cnt, 16;\n"
+               "  setp.ge.u32 %p0, %u_tr, %u_cnt; @%p0 bra GS_B1;\n"
+               "  add.u32 %u_pos, %u_t0, %u_tr; shr.u32 %u_t, %u_pos, 4; and.b32 %u_slot, %u_pos, 15;\n"
+               "  cvt.u64.u32 %rd_o, %u_t; shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_p, %rd_ptb, %rd_o; ld.global.u32 %u_pg, [%rd_p];\n"
+               "  cvt.u64.u32 %rd_o, %u_pg; shl.b64 %rd_o, %rd_o, 4; cvt.u64.u32 %rd_p, %u_slot;\n"
+               "  add.u64 %rd_o, %rd_o, %rd_p; cvt.u64.u32 %rd_p, %u_Kv; mul.lo.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b32 %u_t, %u_kvh, 7; mad.lo.u32 %u_t, %u_tc8, 8, %u_t; cvt.u64.u32 %rd_p, %u_t;\n"
+               "  add.u64 %rd_o, %rd_o, %rd_p; shl.b64 %rd_o, %rd_o, 1;\n"
+               "  shl.b32 %u_sa, %u_tr, 8; mad.lo.u32 %u_sa, %u_tc8, 16, %u_sa;\n"
+               "  add.u64 %rd_p, %rd_kl, %rd_o; ld.global.nc.v4.u32 {%u0, %u1, %u2, %u3}, [%rd_p];\n"
+               "  add.u32 %u_sb, %u_sK, %u_sa; st.shared.v4.u32 [%u_sb], {%u0, %u1, %u2, %u3};\n"
+               "  add.u64 %rd_p, %rd_vl, %rd_o; ld.global.nc.v4.u32 {%u0, %u1, %u2, %u3}, [%rd_p];\n"
+               "  add.u32 %u_sb, %u_sV, %u_sa; st.shared.v4.u32 [%u_sb], {%u0, %u1, %u2, %u3};\n"
+               "GS_B1:\n  bar.sync 0;\n  @!%p_wg bra GS_B2;\n  mov.u32 %u_r, 0;\n"
+               "GS_IN:\n"
+               "  setp.ge.u32 %p0, %u_r, %u_cnt; @%p0 bra GS_B2;\n"
+               "  shl.b32 %u_sa, %u_r, 8; mad.lo.u32 %u_sa, %u_ln, 8, %u_sa;\n"
+               "  add.u32 %u_sb, %u_sK, %u_sa; ld.shared.v2.u32 {%u0, %u1}, [%u_sb];\n"
+               "  add.u32 %u_sb, %u_sV, %u_sa; ld.shared.v2.u32 {%u2, %u3}, [%u_sb];\n"
+               "  mov.b32 {%h0, %h1}, %u0; mov.b32 {%h2, %h3}, %u1;\n"
+               "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1}; mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3};\n"
+               "  mul.f32 %f_dot, %fq0, %f0; fma.rn.f32 %f_dot, %fq1, %f1, %f_dot;\n"
+               "  fma.rn.f32 %f_dot, %fq2, %f2, %f_dot; fma.rn.f32 %f_dot, %fq3, %f3, %f_dot;"))
+        (ac/emit-warp-sum "%f_dot" "%ft0")
+        (list
+          (cat "  max.NaN.f32 %f_mn, %f_mi, %f_dot;\n"
+               "  sub.f32 %ft0, %f_mi, %f_mn; ex2.approx.f32 %f_al, %ft0;\n"
+               "  setp.eq.f32 %p0, %f_mi, 0fFF800000; setp.nan.f32 %p1, %f_mn, %f_mn;\n"
+               "  selp.f32 %ft1, 0f7FC00000, 0f00000000, %p1; selp.f32 %f_al, %ft1, %f_al, %p0;\n"
+               "  sub.f32 %ft0, %f_dot, %f_mn; ex2.approx.f32 %f_p, %ft0;\n"
+               "  mov.b32 {%h0, %h1}, %u2; mov.b32 {%h2, %h3}, %u3;\n"
+               "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1}; mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3};\n"
+               "  mul.f32 %fo0, %fo0, %f_al; fma.rn.f32 %fo0, %f_p, %f0, %fo0;\n"
+               "  mul.f32 %fo1, %fo1, %f_al; fma.rn.f32 %fo1, %f_p, %f1, %fo1;\n"
+               "  mul.f32 %fo2, %fo2, %f_al; fma.rn.f32 %fo2, %f_p, %f2, %fo2;\n"
+               "  mul.f32 %fo3, %fo3, %f_al; fma.rn.f32 %fo3, %f_p, %f3, %fo3;\n"
+               "  fma.rn.f32 %f_li, %f_li, %f_al, %f_p; mov.f32 %f_mi, %f_mn;\n"
+               "  add.u32 %u_r, %u_r, 1; bra GS_IN;\n"
+               "GS_B2:\n  bar.sync 0; add.u32 %u_t0, %u_t0, 16; bra GS_OUT;\n"
+               "GS_EP:\n  @!%p_wg bra GS_DN;"))
+        (ac/emit-is-finite-f32 "%p0" "%f_li" "%u_t")
+        (list
+          (cat "  setp.gt.f32 %p1, %f_li, 0f00000000; and.pred %p2, %p0, %p1;\n"
+               "  rcp.rn.f32 %ft0, %f_li; selp.f32 %ft0, %ft0, 0f7FC00000, %p2;\n"
+               "  mul.f32 %fo0, %fo0, %ft0; mul.f32 %fo1, %fo1, %ft0;\n"
+               "  mul.f32 %fo2, %fo2, %ft0; mul.f32 %fo3, %fo3, %ft0;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_nh; cvt.u64.u32 %rd_p, %u_h; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_o, %rd_o, 5; cvt.u64.u32 %rd_p, %u_s; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_p, %rd_o, 9; cvt.u64.u32 %rd_cb, %u_ln; shl.b64 %rd_cb, %rd_cb, 4;\n"
+               "  add.u64 %rd_p, %rd_p, %rd_cb; add.u64 %rd_p, %rd_so, %rd_p;\n"
+               "  st.global.v4.f32 [%rd_p], {%fo0, %fo1, %fo2, %fo3};\n"
+               "  setp.ne.u32 %p0, %u_ln, 0; @%p0 bra GS_DN;\n"
+               "  lg2.approx.f32 %ft0, %f_li; mul.f32 %ft1, %f_mi, 0f3F317218;\n"
+               "  fma.rn.f32 %ft0, %ft0, 0f3F317218, %ft1; selp.f32 %ft0, %ft0, 0f7FC00000, %p2;\n"
+               "  shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_p, %rd_slse, %rd_o; st.global.f32 [%rd_p], %ft0;\n"
+               "GS_DN:\n  ret;\n}\n")))))
+
+  ;; Emits k_vlm_paged_gqa_merge: NaN-propagating LSE merge across active splits -> BF16 attn_o.
+  (def- emit-paged-gqa-merge () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat ".visible .entry k_vlm_paged_gqa_merge(\n"
+               "  .param .u64 split_o, .param .u64 split_lse, .param .u64 ctrl,\n"
+               "  .param .u64 attn_o, .param .u32 B_bucket, .param .u32 n_h)\n"
+               ".maxntid 128, 1, 1 {\n"
+               "  .reg .pred %p0, %p1, %p2; .reg .b16 %h0;\n"
+               "  .reg .u32 %u_h, %u_b, %u_Bb, %u_nh, %u_d, %u_t, %u_slen, %u_L, %u_as, %u_ch, %u_s, %u_sc;\n"
+               "  .reg .u64 %rd_so, %rd_slse, %rd_ctrl, %rd_ao, %rd_cb, %rd_dst, %rd_lb, %rd_ob, %rd_o, %rd_p;\n"
+               "  .reg .f32 %f_ml, %f_acc, %f_ws, %f_w, %ft0, %ft1;\n"
+               "  mov.u32 %u_h, %ctaid.x; mov.u32 %u_b, %ctaid.y;\n"
+               "  ld.param.u32 %u_Bb, [B_bucket]; ld.param.u32 %u_nh, [n_h];\n"
+               "  setp.ge.s32 %p0, %u_b, %u_Bb; setp.ge.s32 %p1, %u_h, %u_nh; or.pred %p0, %p0, %p1;\n"
+               "  @%p0 bra GM_DN;\n"
+               "  mov.u32 %u_d, %tid.x; ld.param.u64 %rd_ctrl, [ctrl]; ld.param.u64 %rd_ao, [attn_o];\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_nh; cvt.u64.u32 %rd_p, %u_h; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_p, %rd_o, 8; cvt.u64.u32 %rd_cb, %u_d; shl.b64 %rd_cb, %rd_cb, 1;\n"
+               "  add.u64 %rd_p, %rd_p, %rd_cb; add.u64 %rd_dst, %rd_ao, %rd_p;"))
+        (emit-active-guard "GM_ZR" t)
+        (list
+          (cat "  ld.param.u64 %rd_so, [split_o]; ld.param.u64 %rd_slse, [split_lse];\n"
+               "  add.u32 %u_L, %u_slen, 1; add.u32 %u_as, %u_L, 63; shr.u32 %u_as, %u_as, 6;\n"
+               "  max.u32 %u_as, %u_as, 1; min.u32 %u_as, %u_as, 32;\n"
+               "  add.u32 %u_t, %u_L, %u_as; sub.u32 %u_t, %u_t, 1; div.u32 %u_ch, %u_t, %u_as;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_nh; cvt.u64.u32 %rd_p, %u_h; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_p, %rd_o, 7; add.u64 %rd_lb, %rd_slse, %rd_p;\n"
+               "  shl.b64 %rd_p, %rd_o, 14; cvt.u64.u32 %rd_cb, %u_d; shl.b64 %rd_cb, %rd_cb, 2;\n"
+               "  add.u64 %rd_p, %rd_p, %rd_cb; add.u64 %rd_ob, %rd_so, %rd_p;\n"
+               "  mov.f32 %f_ml, 0fFF800000; mov.u32 %u_s, 0; mov.u32 %u_sc, 0;\n"
+               "GM_L1:\n"
+               "  setp.ge.u32 %p0, %u_s, %u_as; setp.ge.u32 %p1, %u_sc, %u_L; or.pred %p0, %p0, %p1; @%p0 bra GM_P2;\n"
+               "  cvt.u64.u32 %rd_o, %u_s; shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_p, %rd_lb, %rd_o;\n"
+               "  ld.global.f32 %ft0, [%rd_p]; max.NaN.f32 %f_ml, %f_ml, %ft0;\n"
+               "  add.u32 %u_s, %u_s, 1; add.u32 %u_sc, %u_sc, %u_ch; bra GM_L1;\n"
+               "GM_P2:\n"
+               "  mov.f32 %f_acc, 0f00000000; mov.f32 %f_ws, 0f00000000; mov.u32 %u_s, 0; mov.u32 %u_sc, 0;\n"
+               "GM_L2:\n"
+               "  setp.ge.u32 %p0, %u_s, %u_as; setp.ge.u32 %p1, %u_sc, %u_L; or.pred %p0, %p0, %p1; @%p0 bra GM_EP;\n"
+               "  cvt.u64.u32 %rd_o, %u_s; shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_p, %rd_lb, %rd_o;\n"
+               "  ld.global.f32 %ft0, [%rd_p]; sub.f32 %ft0, %ft0, %f_ml;\n"
+               "  mul.f32 %ft0, %ft0, 0f3FB8AA3B; ex2.approx.f32 %f_w, %ft0;\n"
+               "  cvt.u64.u32 %rd_o, %u_s; shl.b64 %rd_o, %rd_o, 9; add.u64 %rd_p, %rd_ob, %rd_o;\n"
+               "  ld.global.f32 %ft1, [%rd_p]; fma.rn.f32 %f_acc, %f_w, %ft1, %f_acc;\n"
+               "  add.f32 %f_ws, %f_ws, %f_w; add.u32 %u_s, %u_s, 1; add.u32 %u_sc, %u_sc, %u_ch; bra GM_L2;\n"
+               "GM_EP:"))
+        (ac/emit-is-finite-f32 "%p0" "%f_ws" "%u_t")
+        (list
+          (cat "  setp.gt.f32 %p1, %f_ws, 0f00000000; and.pred %p2, %p0, %p1;\n"
+               "  div.rn.f32 %ft0, %f_acc, %f_ws; selp.f32 %ft0, %ft0, 0f7FC00000, %p2;\n"
+               "  cvt.rn.bf16.f32 %h0, %ft0; st.global.u16 [%rd_dst], %h0; bra GM_DN;\n"
+               "GM_ZR:\n  st.global.u16 [%rd_dst], 0;\n"
+               "GM_DN:\n  ret;\n}\n")))))
+
+  ;; Emits shared 4x-unrolled ld.global.nc.v4.u32 BF16 GEMV dot loop + warp reduction (pfx unique per entry).
+  (def- emit-gemv-4x-core ((pfx str)) -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat "  shr.u32 %u_K8, %u_K, 3; mov.f32 %f_acc, 0f00000000; mov.u32 %u_i, %u_ln;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_K; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_xp, %rd_X, %rd_o;\n"
+               "  mul.wide.u32 %rd_o, %u_n, %u_K; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_wp, %rd_W, %rd_o;\n"
+               "  cvt.u64.u32 %rd_o, %u_ln; shl.b64 %rd_o, %rd_o, 4;\n"
+               "  add.u64 %rd_xp, %rd_xp, %rd_o; add.u64 %rd_wp, %rd_wp, %rd_o;\n"
+               pfx "_L4:\n"
+               "  add.u32 %u_t, %u_i, 96; setp.ge.u32 %p0, %u_t, %u_K8; @%p0 bra " pfx "_LT;\n"
+               "  ld.global.nc.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_xp];\n"
+               "  ld.global.nc.v4.u32 {%ux4, %ux5, %ux6, %ux7}, [%rd_xp+512];\n"
+               "  ld.global.nc.v4.u32 {%ux8, %ux9, %ux10, %ux11}, [%rd_xp+1024];\n"
+               "  ld.global.nc.v4.u32 {%ux12, %ux13, %ux14, %ux15}, [%rd_xp+1536];\n"
+               "  ld.global.nc.v4.u32 {%uw0, %uw1, %uw2, %uw3}, [%rd_wp];\n"
+               "  ld.global.nc.v4.u32 {%uw4, %uw5, %uw6, %uw7}, [%rd_wp+512];\n"
+               "  ld.global.nc.v4.u32 {%uw8, %uw9, %uw10, %uw11}, [%rd_wp+1024];\n"
+               "  ld.global.nc.v4.u32 {%uw12, %uw13, %uw14, %uw15}, [%rd_wp+1536];"))
+        (ac/emit-range 0 16 (lambda ((j i64))
+          (let ((js (str j)))
+            (list (cat "  mov.b32 {%h0, %h1}, %ux" js "; mov.b32 {%h2, %h3}, %uw" js ";\n"
+                       "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1}; mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3};\n"
+                       "  fma.rn.f32 %f_acc, %f0, %f2, %f_acc; fma.rn.f32 %f_acc, %f1, %f3, %f_acc;")))))
+        (list
+          (cat "  add.u32 %u_i, %u_i, 128; add.u64 %rd_xp, %rd_xp, 2048; add.u64 %rd_wp, %rd_wp, 2048; bra " pfx "_L4;\n"
+               pfx "_LT:\n"
+               "  setp.ge.u32 %p0, %u_i, %u_K8; @%p0 bra " pfx "_RD;\n"
+               "  ld.global.nc.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_xp];\n"
+               "  ld.global.nc.v4.u32 {%uw0, %uw1, %uw2, %uw3}, [%rd_wp];"))
+        (emit-bf16x8-fma "ux" "uw" "%f_acc")
+        (list
+          (cat "  add.u32 %u_i, %u_i, 32; add.u64 %rd_xp, %rd_xp, 512; add.u64 %rd_wp, %rd_wp, 512; bra " pfx "_LT;\n"
+               pfx "_RD:"))
+        (emit-warp-down-sum "%f_acc" "%f0"))))
+
+  ;; Emits k_vlm_decode_gemv_bf16 (optional bias, BF16 or FP32 output).
+  (def- emit-decode-gemv () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat ".visible .entry k_vlm_decode_gemv_bf16(\n"
+               "  .param .u64 X, .param .u64 W, .param .u64 bias, .param .u64 Y,\n"
+               "  .param .u32 B_bucket, .param .u32 N, .param .u32 K, .param .u32 out_fp32)\n"
+               ".maxntid 256, 1, 1 {\n"
+               "  .reg .pred %p0, %p1; .reg .b16 %hz, %h0, %h1, %h2, %h3;\n"
+               "  .reg .u32 %u_tid, %u_wid, %u_ln, %u_n, %u_b, %u_Bb, %u_N, %u_K, %u_fp, %u_K8, %u_i, %u_t;\n"
+               "  .reg .u32 %ux<16>, %uw<16>;\n"
+               "  .reg .u64 %rd_X, %rd_W, %rd_bs, %rd_Y, %rd_xp, %rd_wp, %rd_o, %rd_p;\n"
+               "  .reg .f32 %f_acc, %f0, %f1, %f2, %f3;\n"
+               "  mov.u32 %u_tid, %tid.x; shr.u32 %u_wid, %u_tid, 5; and.b32 %u_ln, %u_tid, 31;\n"
+               "  mov.u32 %u_t, %ctaid.x; mad.lo.u32 %u_n, %u_t, 8, %u_wid; mov.u32 %u_b, %ctaid.y;\n"
+               "  ld.param.u32 %u_Bb, [B_bucket]; ld.param.u32 %u_N, [N];\n"
+               "  setp.ge.s32 %p0, %u_n, %u_N; setp.ge.s32 %p1, %u_b, %u_Bb; or.pred %p0, %p0, %p1;\n"
+               "  @%p0 bra GV_DN;\n"
+               "  ld.param.u64 %rd_X, [X]; ld.param.u64 %rd_W, [W]; ld.param.u32 %u_K, [K]; mov.b16 %hz, 0;"))
+        (emit-gemv-4x-core "GV")
+        (list
+          (cat "  setp.ne.u32 %p0, %u_ln, 0; @%p0 bra GV_DN;\n"
+               "  ld.param.u64 %rd_bs, [bias]; ld.param.u64 %rd_Y, [Y]; ld.param.u32 %u_fp, [out_fp32];\n"
+               "  setp.eq.u64 %p0, %rd_bs, 0; @%p0 bra GV_ST;\n"
+               "  cvt.u64.u32 %rd_o, %u_n; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_p, %rd_bs, %rd_o;\n"
+               "  ld.global.nc.u16 %h0, [%rd_p]; mov.b32 %f0, {%hz, %h0}; add.f32 %f_acc, %f_acc, %f0;\n"
+               "GV_ST:\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_N; cvt.u64.u32 %rd_p, %u_n; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  setp.eq.u32 %p0, %u_fp, 0; @%p0 bra GV_BF;\n"
+               "  shl.b64 %rd_o, %rd_o, 2; add.u64 %rd_p, %rd_Y, %rd_o; st.global.f32 [%rd_p], %f_acc; bra GV_DN;\n"
+               "GV_BF:\n"
+               "  shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_p, %rd_Y, %rd_o;\n"
+               "  cvt.rn.bf16.f32 %h0, %f_acc; st.global.u16 [%rd_p], %h0;\n"
+               "GV_DN:\n  ret;\n}\n")))))
+
+  ;; Emits k_vlm_decode_gemv_res_bf16 (fused BF16 GEMV + residual add into dst).
+  (def- emit-decode-gemv-res () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat ".visible .entry k_vlm_decode_gemv_res_bf16(\n"
+               "  .param .u64 X, .param .u64 W, .param .u64 dst,\n"
+               "  .param .u32 B_bucket, .param .u32 N, .param .u32 K)\n"
+               ".maxntid 256, 1, 1 {\n"
+               "  .reg .pred %p0, %p1; .reg .b16 %hz, %h0, %h1, %h2, %h3;\n"
+               "  .reg .u32 %u_tid, %u_wid, %u_ln, %u_n, %u_b, %u_Bb, %u_N, %u_K, %u_K8, %u_i, %u_t;\n"
+               "  .reg .u32 %ux<16>, %uw<16>;\n"
+               "  .reg .u64 %rd_X, %rd_W, %rd_dst, %rd_xp, %rd_wp, %rd_o, %rd_p;\n"
+               "  .reg .f32 %f_acc, %f0, %f1, %f2, %f3;\n"
+               "  mov.u32 %u_tid, %tid.x; shr.u32 %u_wid, %u_tid, 5; and.b32 %u_ln, %u_tid, 31;\n"
+               "  mov.u32 %u_t, %ctaid.x; mad.lo.u32 %u_n, %u_t, 8, %u_wid; mov.u32 %u_b, %ctaid.y;\n"
+               "  ld.param.u32 %u_Bb, [B_bucket]; ld.param.u32 %u_N, [N];\n"
+               "  setp.ge.s32 %p0, %u_n, %u_N; setp.ge.s32 %p1, %u_b, %u_Bb; or.pred %p0, %p0, %p1;\n"
+               "  @%p0 bra GR_DN;\n"
+               "  ld.param.u64 %rd_X, [X]; ld.param.u64 %rd_W, [W]; ld.param.u32 %u_K, [K]; mov.b16 %hz, 0;"))
+        (emit-gemv-4x-core "GR")
+        (list
+          (cat "  setp.ne.u32 %p0, %u_ln, 0; @%p0 bra GR_DN;\n"
+               "  ld.param.u64 %rd_dst, [dst];\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_N; cvt.u64.u32 %rd_p, %u_n; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_p, %rd_dst, %rd_o;\n"
+               "  ld.global.u16 %h0, [%rd_p]; mov.b32 %f0, {%hz, %h0}; add.f32 %f_acc, %f0, %f_acc;\n"
+               "  cvt.rn.bf16.f32 %h0, %f_acc; st.global.u16 [%rd_p], %h0;\n"
+               "GR_DN:\n  ret;\n}\n")))))
+
+  ;; Emits k_vlm_decode_gu_swiglu_bf16 (2x-unrolled fused gate+up GEMV + SwiGLU).
+  (def- emit-decode-gu-swiglu () -> (list str)
+    (pu/cat-lines
+      (list
+        (list
+          (cat ".visible .entry k_vlm_decode_gu_swiglu_bf16(\n"
+               "  .param .u64 X, .param .u64 W_gu, .param .u64 out,\n"
+               "  .param .u32 B_bucket, .param .u32 I, .param .u32 K)\n"
+               ".maxntid 256, 1, 1 {\n"
+               "  .reg .pred %p0, %p1; .reg .b16 %hz, %h0, %h1, %h2, %h3, %h4, %h5;\n"
+               "  .reg .u32 %u_tid, %u_wid, %u_ln, %u_n, %u_b, %u_Bb, %u_I, %u_K, %u_K8, %u_i, %u_t;\n"
+               "  .reg .u32 %ux<8>, %ug<8>, %uu<8>;\n"
+               "  .reg .u64 %rd_X, %rd_W, %rd_out, %rd_xp, %rd_gp, %rd_up, %rd_o, %rd_p;\n"
+               "  .reg .f32 %f_ag, %f_au, %f0, %f1, %f2, %f3;\n"
+               "  mov.u32 %u_tid, %tid.x; shr.u32 %u_wid, %u_tid, 5; and.b32 %u_ln, %u_tid, 31;\n"
+               "  mov.u32 %u_t, %ctaid.x; mad.lo.u32 %u_n, %u_t, 8, %u_wid; mov.u32 %u_b, %ctaid.y;\n"
+               "  ld.param.u32 %u_Bb, [B_bucket]; ld.param.u32 %u_I, [I];\n"
+               "  setp.ge.s32 %p0, %u_n, %u_I; setp.ge.s32 %p1, %u_b, %u_Bb; or.pred %p0, %p0, %p1;\n"
+               "  @%p0 bra SW_DN;\n"
+               "  ld.param.u64 %rd_X, [X]; ld.param.u64 %rd_W, [W_gu]; ld.param.u32 %u_K, [K]; mov.b16 %hz, 0;\n"
+               "  shr.u32 %u_K8, %u_K, 3; mov.f32 %f_ag, 0f00000000; mov.f32 %f_au, 0f00000000; mov.u32 %u_i, %u_ln;\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_K; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_xp, %rd_X, %rd_o;\n"
+               "  mul.wide.u32 %rd_o, %u_n, %u_K; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_gp, %rd_W, %rd_o;\n"
+               "  add.u32 %u_t, %u_I, %u_n; mul.wide.u32 %rd_o, %u_t, %u_K; shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_up, %rd_W, %rd_o;\n"
+               "  cvt.u64.u32 %rd_o, %u_ln; shl.b64 %rd_o, %rd_o, 4;\n"
+               "  add.u64 %rd_xp, %rd_xp, %rd_o; add.u64 %rd_gp, %rd_gp, %rd_o; add.u64 %rd_up, %rd_up, %rd_o;\n"
+               "SW_L2:\n"
+               "  add.u32 %u_t, %u_i, 32; setp.ge.u32 %p0, %u_t, %u_K8; @%p0 bra SW_LT;\n"
+               "  ld.global.nc.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_xp];\n"
+               "  ld.global.nc.v4.u32 {%ux4, %ux5, %ux6, %ux7}, [%rd_xp+512];\n"
+               "  ld.global.nc.v4.u32 {%ug0, %ug1, %ug2, %ug3}, [%rd_gp];\n"
+               "  ld.global.nc.v4.u32 {%ug4, %ug5, %ug6, %ug7}, [%rd_gp+512];\n"
+               "  ld.global.nc.v4.u32 {%uu0, %uu1, %uu2, %uu3}, [%rd_up];\n"
+               "  ld.global.nc.v4.u32 {%uu4, %uu5, %uu6, %uu7}, [%rd_up+512];"))
+        (ac/emit-range 0 8 (lambda ((j i64))
+          (let ((js (str j)))
+            (list (cat "  mov.b32 {%h0, %h1}, %ux" js "; mov.b32 {%h2, %h3}, %ug" js "; mov.b32 {%h4, %h5}, %uu" js ";\n"
+                       "  mov.b32 %f0, {%hz, %h0}; mov.b32 %f1, {%hz, %h1};\n"
+                       "  mov.b32 %f2, {%hz, %h2}; mov.b32 %f3, {%hz, %h3};\n"
+                       "  fma.rn.f32 %f_ag, %f0, %f2, %f_ag; fma.rn.f32 %f_ag, %f1, %f3, %f_ag;\n"
+                       "  mov.b32 %f2, {%hz, %h4}; mov.b32 %f3, {%hz, %h5};\n"
+                       "  fma.rn.f32 %f_au, %f0, %f2, %f_au; fma.rn.f32 %f_au, %f1, %f3, %f_au;")))))
+        (list
+          (cat "  add.u32 %u_i, %u_i, 64; add.u64 %rd_xp, %rd_xp, 1024;\n"
+               "  add.u64 %rd_gp, %rd_gp, 1024; add.u64 %rd_up, %rd_up, 1024; bra SW_L2;\n"
+               "SW_LT:\n"
+               "  setp.ge.u32 %p0, %u_i, %u_K8; @%p0 bra SW_RD;\n"
+               "  ld.global.nc.v4.u32 {%ux0, %ux1, %ux2, %ux3}, [%rd_xp];\n"
+               "  ld.global.nc.v4.u32 {%ug0, %ug1, %ug2, %ug3}, [%rd_gp];\n"
+               "  ld.global.nc.v4.u32 {%uu0, %uu1, %uu2, %uu3}, [%rd_up];"))
+        (emit-bf16x8-dual-fma "ux" "ug" "uu")
+        (list
+          (cat "  add.u32 %u_i, %u_i, 32; add.u64 %rd_xp, %rd_xp, 512;\n"
+               "  add.u64 %rd_gp, %rd_gp, 512; add.u64 %rd_up, %rd_up, 512; bra SW_LT;\n"
+               "SW_RD:"))
+        (emit-warp-down-sum "%f_ag" "%f0")
+        (emit-warp-down-sum "%f_au" "%f0")
+        (list
+          (cat "  setp.ne.u32 %p0, %u_ln, 0; @%p0 bra SW_DN;\n"
+               "  neg.f32 %f0, %f_ag; mul.f32 %f0, %f0, 0f3FB8AA3B; ex2.approx.f32 %f0, %f0;\n"
+               "  add.f32 %f0, %f0, 0f3F800000; div.rn.f32 %f0, %f_ag, %f0; mul.f32 %f0, %f0, %f_au;\n"
+               "  ld.param.u64 %rd_out, [out];\n"
+               "  mul.wide.u32 %rd_o, %u_b, %u_I; cvt.u64.u32 %rd_p, %u_n; add.u64 %rd_o, %rd_o, %rd_p;\n"
+               "  shl.b64 %rd_o, %rd_o, 1; add.u64 %rd_p, %rd_out, %rd_o;\n"
+               "  cvt.rn.bf16.f32 %h0, %f0; st.global.u16 [%rd_p], %h0;\n"
+               "SW_DN:\n  ret;\n}\n")))))
+
+  ;; Returns PTX 7.0 sm_80 entry lines for all 7 AlienVLM decode kernels.
+  (def emit-vlm-decode-ptx () -> (list str)
+    (pu/cat-lines
+      (list (emit-decode-embed)
+            (emit-decode-rope3d-kv)
+            (emit-paged-gqa-split)
+            (emit-paged-gqa-merge)
+            (emit-decode-gemv)
+            (emit-decode-gemv-res)
+            (emit-decode-gu-swiglu)))))
