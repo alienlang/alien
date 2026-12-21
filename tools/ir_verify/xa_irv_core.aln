@@ -725,9 +725,12 @@
         (equal cc "b") (equal cc "be") (equal cc "a") (equal cc "ae")
         (equal cc "o") (equal cc "no") (equal cc "s") (equal cc "ns"))))
 
-;; Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_rt_*.aln;
-;; NEVER wildcard rt_sb_ or rt_sandbox_ because rt_sandbox_tick & rt_sb_chk_cap return normally!).
-;; Dispatches on byte 3 after confirming the "rt_" prefix for O(1) rejection of non-trap symbols.
+;; Exact membership test in a space-padded symbol table `tbl` (rejects spaces so forged names cannot span entries).
+(def xav-rt-in-set-p ((tbl str) (nm str)) -> bool
+  (and (fx> (len nm) 0) (not (xav-str-contains-p nm " ")) (xav-str-contains-p tbl (cat " " nm " "))))
+
+;; Non-returning trap/error/unwind labels in Alien runtime (audited against src/xa_air_rt_*.aln;
+;; NEVER wildcard rt_sb_, rt_sandbox_, or unknown rt_err_*!). Dispatches on byte 3 for O(1) rejection.
 (def xav-trap-label-p (lbl) -> bool
   (if (not (and (stringp lbl) (fx>= (len lbl) 6) (string-eq-at lbl 0 "rt_")))
     nil
@@ -736,7 +739,7 @@
               (equal lbl "rt_bytes_notstr") (equal lbl "rt_bad_ret")))
       (99 (or (equal lbl "rt_cap_err") (equal lbl "rt_contract_err")))
       (100 (equal lbl "rt_div_zero"))
-      (101 (and (string-eq-at lbl 0 "rt_err_") (not (equal lbl "rt_err_i64_msg"))))
+      (101 (xav-rt-in-set-p " rt_err_arena_depth rt_err_arity rt_err_catch_depth rt_err_depth rt_err_f32add_len rt_err_f64_int rt_err_i32add_len rt_err_i32_rng rt_err_i64_ovf rt_err_i64_r0 rt_err_i64_r1 rt_err_i64_r2 rt_err_i64_r3 rt_err_i64_r4 rt_err_i64_r5 rt_err_i64_r6 rt_err_i64_r7 rt_err_i64_r8 rt_err_i64_r9 rt_err_i64_r10 rt_err_i64_r11 rt_err_i64_r12 rt_err_i64_r13 rt_err_i64_r14 rt_err_i64_r15 rt_err_i64raw_ovf rt_err_i64_val rt_err_io rt_err_match_arity rt_err_match_fail rt_err_notfn rt_err_not_map rt_err_not_num rt_err_not_num_val rt_err_not_slice rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_nul rt_err_pair rt_err_pair_val rt_err_str_big rt_err_str_big_val rt_err_type rt_err_type_val rt_err_u8_rng rt_err_user rt_err_val " lbl))
       (102 (or (equal lbl "rt_fatal") (equal lbl "rt_fx_ovf")))
       (103 (equal lbl "rt_gc_oom"))
       (105 (equal lbl "rt_io_err"))

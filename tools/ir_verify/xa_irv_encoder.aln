@@ -2390,6 +2390,7 @@
               (xav-a64-neg-sa-ind-pub-q2 s64) (xav-a64-neg-sa-ind-pub-r s64) (xav-a64-neg-sa-ind-pub-r2 s64)
               (xav-a64-neg-sa-ind-pub-s s64) (xav-a64-neg-sa-ind-pub-t s64) (xav-a64-neg-sa-ind-pub-u s64)
               (xav-a64-neg-sa-ind-pub-v s64) (xav-a64-neg-sa-ind-pub-w) (xav-a64-neg-sa-ind-pub-x s64)
+              (xav-a64-neg-rt-arity-cases)
               (xav-a64-neg-sa-ind-pub-y s64) (xav-a64-neg-sa-ind-pub-z s64) (xav-a64-neg-sa-ind-pub-y2 s64)
               (xav-a64-neg-sa-ind-pub-y3 s64) (xav-a64-neg-sa-ind-pub-y4 s64) (xav-a64-neg-sa-ind-pub-y5 s64)
               (xav-a64-neg-sa-ind-pub-y6 s64))) (list
