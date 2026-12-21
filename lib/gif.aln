@@ -45,7 +45,7 @@
   (def gifanimation-loop-count ((a GifAnimation)) -> i64 (gd/gifanimation-loop-count a))
 
   ;; Folds composited frames in order without retaining them and returns (accumulator . loop count).
-  (def (gif-decode-fold a) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+  (def (gif-decode-fold a !e) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (gd/gif-decode-fold data lim init fold))
 
   ;; Retains frames only while their aggregate RGBA bytes fit the configured raster byte budget.
@@ -95,7 +95,7 @@
     (gd/gif-decode-opts-make lim transparent-bg))
 
   ;; Folds composited frames with GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
-  (def (gif-decode-fold-ex a) ((data str) (opts GifDecodeOpts) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+  (def (gif-decode-fold-ex a !e) ((data str) (opts GifDecodeOpts) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (gd/gif-decode-fold-ex data opts init fold))
 
   ;; Retains frames under GifDecodeOpts (limits + optional web/mobile transparent-bg mode).

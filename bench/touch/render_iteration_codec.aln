@@ -1,0 +1,814 @@
+;;; bench/touch/render_iteration_codec.aln -- Pure GIF89a palette quantization
+;;; (fixed 256-color platform LUT + unified 255-color median-cut & Lloyd palette),
+;;; dirty-rect transparent-delta GIF89a framing via lib/gif_lzw, and compact
+;;; delta-RLE panel compression for streaming dual-GIF compositing.
+
+(module render_iteration_codec
+  (export hist-make hist-clone-mut hist-add-rgb! hist-add-rgba-crop!
+          PalQuant make-palquant palquant-pal palquant-spal palquant-ncolors
+          palquant-nearest qcache-make quantize-rgb24-cached! quantize-rgb24-exact!
+          build-fixed-pal build-fixed-lut quantize-fixed!
+          build-unified-palette
+          color-dist-sq f64-pow-035
+          gif-header-bytes gif-comment-bytes gif-frame-lzw-bytes
+          gif-delta-opaque-frame! gif-delta-trans-frame!
+          rle-encode-delta rle-apply-delta!)
+
+  (import image_codec :as c)
+  (import gif_lzw :as lzw)
+  (import math_tabs :as mt)
+
+  ;; Built palette (256 packed 0xRRGGBB entries), R-sorted search table, and active color count.
+  (struct PalQuant (pal i64-vec) (spal i64-vec) (ncolors i64))
+
+  ;; Weighted perceptual squared RGB distance (2*dr^2 + 4*dg^2 + 3*db^2).
+  (def color-dist-sq ((r1 i64) (g1 i64) (b1 i64) (r2 i64) (g2 i64) (b2 i64)) -> i64
+    (let ((dr (fx- r1 r2)) (dg (fx- g1 g2)) (db (fx- b1 b2)))
+      (fx+ (fxshl (fx* dr dr) 1) (fx+ (fxshl (fx* dg dg) 2) (fx* 3 (fx* db db))))))
+
+  ;; Clamp integer x to [lo, hi].
+  (def- iclamp ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; Round finite f64 x to nearest fixnum (symmetric for positive and negative x).
+  (def- round-i64 ((x f64)) -> i64
+    (let ((v (f64->int (if (f64< x 0.0) (f64- x 0.5) (f64+ x 0.5)))))
+      (if (fixnump v) (fx+ v 0) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; IEEE-754 compensated double-double pow(x, 0.35) (< 5e-16 relative error)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Exact f64 TwoProd(a, b) via Veltkamp splitting (134217729.0 = 2^27 + 1).
+  (def- two-prod ((a f64) (b f64)) -> (values f64 f64)
+    (let* ((p (f64* a b))
+           (ca (f64* a 134217729.0)) (ah (f64- ca (f64- ca a))) (al (f64- a ah))
+           (cb (f64* b 134217729.0)) (bh (f64- cb (f64- cb b))) (bl (f64- b bh))
+           (err (f64+ (f64+ (f64+ (f64- (f64* ah bh) p) (f64* ah bl)) (f64* al bh)) (f64* al bl))))
+      (values p err)))
+
+  ;; Compute IEEE-754 x^0.35 via lib/math_tabs log-hilo + TwoProd + exp-parts (< 5e-16 rel err on [1, 10^9]).
+  (def f64-pow-035 ((x f64)) -> f64
+    (if (not (f64> x 0.0))
+      0.0
+      (bind ((lhi f64) (llo f64)) (mt/log-hilo x)
+        (bind ((phi f64) (plo f64)) (two-prod lhi 0.35)
+          (let* ((ylo (f64+ plo (f64* llo 0.35)))
+                 (yhi (f64+ phi ylo))
+                 (yrem (f64+ (f64- phi yhi) ylo)))
+            (bind ((sc f64) (tmp f64) (top i64)) (mt/exp-parts yhi)
+              (let ((scale (bits->f64 (fxshl (fx+ top 128) 52))))
+                (f64* (f64+ sc (f64* sc (f64+ tmp (f64+ yrem (f64* tmp yrem))))) scale))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; O(K) R-sorted palette construction + pruned outward nearest-neighbor lookup
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count red-channel frequencies in pal[i..n) into 256-bin counts vector.
+  (def- pal-rcount! ((pal &i64-vec) (n i64) (i i64) (bc !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      bc
+      (let ((r (fxand (fxshr (i64-vec-ref pal i) 16) 255)))
+        (pal-rcount! pal n (fx+ i 1) (i64-vec-set bc r (fx+ (i64-vec-ref bc r) 1))))))
+
+  ;; Convert 256-bin counts into exclusive prefix offsets in place.
+  (def- pal-rprefix! ((bc !i64-vec) (k i64) (acc i64)) -> !i64-vec
+    (if (fx>= k 256)
+      bc
+      (let ((c (i64-vec-ref bc k)))
+        (pal-rprefix! (i64-vec-set bc k acc) (fx+ k 1) (fx+ acc c)))))
+
+  ;; Scatter pal[i..n) into R-sorted spal[0..n) packing (orig_idx << 24) | 0xRRGGBB in O(n).
+  (def- pal-rscatter! ((pal &i64-vec) (n i64) (i i64) (bc !i64-vec) (spal !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      spal
+      (let* ((rgb (i64-vec-ref pal i))
+             (r (fxand (fxshr rgb 16) 255))
+             (pos (i64-vec-ref bc r))
+             (v (fxor (fxshl i 24) rgb)))
+        (pal-rscatter! pal n (fx+ i 1)
+                       (i64-vec-set bc r (fx+ pos 1))
+                       (i64-vec-set spal pos v)))))
+
+  ;; Build R-sorted palette vector spal[0..n) via O(n + 256) stable red-channel counting sort.
+  (def- build-sorted-pal ((pal &i64-vec) (n i64)) -> i64-vec
+    (let* (((bc0 !i64-vec) (pal-rcount! pal n 0 (i64-vec-make 256 0)))
+           ((bc1 !i64-vec) (pal-rprefix! bc0 0 0)))
+      (pal-rscatter! pal n 0 bc1 (i64-vec-make n 0))))
+
+  ;; Binary search in R-sorted spal[lo..hi) for first entry with R >= r.
+  (def- lower-bound-r ((spal i64-vec) (r i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (fxand (fxshr (i64-vec-ref spal mid) 16) 255) r)
+          (lower-bound-r spal r (fx+ mid 1) hi)
+          (lower-bound-r spal r lo mid)))))
+
+  ;; Outward pruned scan in R-sorted spal stopping once 2*(r - pr)^2 > best-dist.
+  (def- nearest-scan ((spal i64-vec) (r i64) (g i64) (b i64) (bw i64)
+                      (j i64) (lim i64) (step i64) (best i64) (bestd i64)) -> (values i64 i64)
+    (if (fx= j lim)
+      (values best bestd)
+      (let* ((v (i64-vec-ref spal j))
+             (dr (fx- r (fxand (fxshr v 16) 255)))
+             (d0 (fxshl (fx* dr dr) 1)))
+        (if (fx> d0 bestd)
+          (values best bestd)
+          (let* ((dg (fx- g (fxand (fxshr v 8) 255)))
+                 (db (fx- b (fxand v 255)))
+                 (d (fx+ d0 (fx+ (fxshl (fx* dg dg) 2) (fx* bw (fx* db db)))))
+                 (oi (fxshr v 24)))
+            (cond
+              ((fx= d 0) (values oi 0))
+              ((fx< d bestd) (nearest-scan spal r g b bw (fx+ j step) lim step oi d))
+              (t (nearest-scan spal r g b bw (fx+ j step) lim step best bestd))))))))
+
+  ;; Find nearest palette index in R-sorted spal[0..n) with blue weight bw (1 or 3).
+  (def- nearest-in-spal ((spal i64-vec) (n i64) (r i64) (g i64) (b i64) (bw i64)) -> i64
+    (if (fx<= n 0)
+      0
+      (let ((mid (lower-bound-r spal r 0 n)))
+        (bind ((b1 i64) (d1 i64)) (nearest-scan spal r g b bw mid n 1 0 1073741824)
+          (if (fx= d1 0)
+            b1
+            (bind ((b2 i64) (_d2 i64)) (nearest-scan spal r g b bw (fx- mid 1) -1 -1 b1 d1) b2))))))
+
+  ;; Public exact 24-bit nearest-color lookup in PalQuant (weighted 2*dr^2 + 4*dg^2 + 3*db^2).
+  (def palquant-nearest ((pq PalQuant) (r i64) (g i64) (b i64)) -> i64
+    (nearest-in-spal (palquant-spal pq) (palquant-ncolors pq) r g b 3))
+
+  ;; Allocate an empty 65,536-slot direct-mapped RGB24 quantization cache (512 KiB u8-vec, 8 B/slot).
+  ;; Each populated slot stores (1 << 32) | (rgb24 << 8) | best_idx via u8-vec-set-u56; empty slot is 0.
+  (def qcache-make () -> u8-vec
+    (u8-vec-make 524288 0))
+
+  ;; Quantize RGB24 pixels [i..npix) via 1-pixel RLE fast path + 65,536-slot exact RGB24 u8-vec cache.
+  (def- quant-cached-loop! ((rgb u8-vec) (spal i64-vec) (nc i64) (i i64) (p i64) (npix i64)
+                            (last-c i64) (last-b i64) (cache !u8-vec) (out !u8-vec))
+      -> (pair u8-vec u8-vec)
+    (if (fx>= i npix)
+      (cons out cache)
+      (let* ((r (u8-vec-ref rgb p))
+             (g (u8-vec-ref rgb (fx+ p 1)))
+             (b (u8-vec-ref rgb (fx+ p 2)))
+             (c24 (fxor (fxshl r 16) (fxor (fxshl g 8) b))))
+        (if (fx= c24 last-c)
+          (quant-cached-loop! rgb spal nc (fx+ i 1) (fx+ p 3) npix last-c last-b cache
+                              (u8-vec-set out i last-b))
+          (let* ((slot (fxshl (fxand (fxshr (fx* c24 2654435761) 16) 65535) 3))
+                 (ent (u8-vec-u56-at cache slot))
+                 (tag (fxor 4294967296 (fxshl c24 8))))
+            (if (fx= (fxand ent 72057594037927680) tag)
+              (let ((bi (fxand ent 255)))
+                (quant-cached-loop! rgb spal nc (fx+ i 1) (fx+ p 3) npix c24 bi cache
+                                    (u8-vec-set out i bi)))
+              (let* ((best (nearest-in-spal spal nc r g b 3))
+                     ((c1 !u8-vec) (u8-vec-set-u56 cache slot (fxor tag best))))
+                (quant-cached-loop! rgb spal nc (fx+ i 1) (fx+ p 3) npix c24 best c1
+                                    (u8-vec-set out i best)))))))))
+
+  ;; Exact 24-bit perceptual RGB24 quantization carrying a warm 65K-slot cache across frames; returns (idx . cache).
+  (def quantize-rgb24-cached! ((rgb u8-vec) (pq PalQuant) (npix i64) (cache u8-vec) (out !u8-vec))
+      -> (pair u8-vec u8-vec)
+    (let (((c0 !u8-vec) (u8-vec-copy (u8-vec-make 524288 0) 0 cache 0 524288)))
+      (quant-cached-loop! rgb (palquant-spal pq) (palquant-ncolors pq) 0 0 npix -1 0 c0 out)))
+
+  ;; Exact 24-bit perceptual RGB24 quantization against pq using a fresh 65K-slot exact RGB24 cache.
+  (def quantize-rgb24-exact! ((rgb u8-vec) (pq PalQuant) (npix i64) (out !u8-vec)) -> u8-vec
+    (car (quant-cached-loop! rgb (palquant-spal pq) (palquant-ncolors pq) 0 0 npix -1 0
+                             (u8-vec-make 524288 0) out)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fixed 256-color platform palette (6x6x6 cube + 40 UI accents) + 32^3 LUT
+  ;; ---------------------------------------------------------------------------
+
+  ;; 40 brand UI accent colors appended to indices 216..255 of the fixed platform palette.
+  (def- brand-colors () -> i64-vec
+    (i64-vec-from-list
+      (list 725280 988970 1976635 3359061 4674921 6583435 9741240 13358561
+            14870768 15857145 16317180 16777215 0 1120295 2042167 3621201
+            5195493 1920728 2450411 6333946 439988 2282478
+            292951 366185 1096065 3462041 7268279 15531509 413243
+            11817737 14251782 16096779 16498468 16708551
+            12131356 14753096 15680580 16281969 16704226 15357964)))
+
+  ;; Fill 6x6x6 color cube into pal[0..215].
+  (def- fill-cube-loop! ((pal !i64-vec) (r i64) (g i64) (b i64) (idx i64)) -> !i64-vec
+    (cond
+      ((fx>= r 6) pal)
+      ((fx>= g 6) (fill-cube-loop! pal (fx+ r 1) 0 0 idx))
+      ((fx>= b 6) (fill-cube-loop! pal r (fx+ g 1) 0 idx))
+      (t
+       (let ((rgb (fxor (fxshl (fx* r 51) 16) (fxor (fxshl (fx* g 51) 8) (fx* b 51)))))
+         (fill-cube-loop! (i64-vec-set pal idx rgb) r g (fx+ b 1) (fx+ idx 1))))))
+
+  ;; Copy the 40 UI brand colors into pal[216..255].
+  (def- fill-brand-loop! ((pal !i64-vec) (br i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i 40)
+      pal
+      (fill-brand-loop! (i64-vec-set pal (fx+ 216 i) (i64-vec-ref br i)) br (fx+ i 1))))
+
+  ;; Build the fixed 256-color platform palette (packed 0xRRGGBB i64-vec of length 256).
+  (def build-fixed-pal () -> i64-vec
+    (fill-brand-loop! (fill-cube-loop! (i64-vec-make 256 0) 0 0 0 0) (brand-colors) 0))
+
+  ;; Populate the 32^3 RGB555 LUT from R-sorted fixed palette spal.
+  (def- build-fixed-lut-loop! ((lut !u8-vec) (spal i64-vec) (idx i64)) -> u8-vec
+    (if (fx>= idx 32768)
+      lut
+      (let* ((r5 (fxshr idx 10))
+             (g5 (fxand (fxshr idx 5) 31))
+             (b5 (fxand idx 31))
+             (r (fx/ (fx+ (fx* r5 255) 15) 31))
+             (g (fx/ (fx+ (fx* g5 255) 15) 31))
+             (b (fx/ (fx+ (fx* b5 255) 15) 31))
+             (best (nearest-in-spal spal 256 r g b 1)))
+        (build-fixed-lut-loop! (u8-vec-set lut idx best) spal (fx+ idx 1)))))
+
+  ;; Build the 32,768-entry RGB555 lookup table for the fixed 256-color platform palette.
+  (def build-fixed-lut ((pal i64-vec)) -> u8-vec
+    (let ((spal (build-sorted-pal pal 256)))
+      (build-fixed-lut-loop! (u8-vec-make 32768 0) spal 0)))
+
+  ;; Quantize RGB24 buffer rgb (npix * 3 bytes) through 32^3 u8-vec LUT into affine out.
+  (def- quant-fixed-loop! ((rgb u8-vec) (lut u8-vec) (i i64) (p i64) (npix i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i npix)
+      out
+      (let* ((r (u8-vec-ref rgb p))
+             (g (u8-vec-ref rgb (fx+ p 1)))
+             (b (u8-vec-ref rgb (fx+ p 2)))
+             (k (fxor (fxshl (fxshr r 3) 10) (fxor (fxshl (fxshr g 3) 5) (fxshr b 3)))))
+        (quant-fixed-loop! rgb lut (fx+ i 1) (fx+ p 3) npix (u8-vec-set out i (u8-vec-ref lut k))))))
+
+  ;; Quantize an RGB24 buffer into affine index buffer out using the fixed 32^3 LUT.
+  (def quantize-fixed! ((rgb u8-vec) (lut u8-vec) (npix i64) (out !u8-vec)) -> !u8-vec
+    (quant-fixed-loop! rgb lut 0 0 npix out))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Unified 255-color palette builder (32,768-bin averaged RGB555 hist + median-cut + Lloyd)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocate an empty 32,768-bin RGB555 histogram backed by u8-vec (4 u56 lanes x 8 B = 32 B/bin = 1 MiB).
+  (def hist-make () -> !u8-vec
+    (u8-vec-make 1048576 0))
+
+  ;; Clone an immutable RGB555 histogram into an affine !u8-vec via a single SIMD u8-vec-copy.
+  (def hist-clone-mut ((h u8-vec)) -> !u8-vec
+    (u8-vec-copy (u8-vec-make 1048576 0) 0 h 0 1048576))
+
+  ;; Accumulate one weighted RGB sample into affine RGB555 histogram h (exact u56 channel sums per bin).
+  (def hist-add-rgb! ((h !u8-vec) (r i64) (g i64) (b i64) (w i64)) -> !u8-vec
+    (let* ((bi (fxor (fxshl (fxshr r 3) 10) (fxor (fxshl (fxshr g 3) 5) (fxshr b 3))))
+           (base (fxshl bi 5))
+           ((h1 !u8-vec) (u8-vec-set-u56 h base (fx+ (u8-vec-u56-at h base) w)))
+           ((h2 !u8-vec) (u8-vec-set-u56 h1 (fx+ base 8) (fx+ (u8-vec-u56-at h1 (fx+ base 8)) (fx* r w))))
+           ((h3 !u8-vec) (u8-vec-set-u56 h2 (fx+ base 16) (fx+ (u8-vec-u56-at h2 (fx+ base 16)) (fx* g w)))))
+      (u8-vec-set-u56 h3 (fx+ base 24) (fx+ (u8-vec-u56-at h3 (fx+ base 24)) (fx* b w)))))
+
+  ;; Accumulate sampled pixels along row y of an RGBA8 crop into affine histogram h.
+  (def- hist-crop-x! ((h !u8-vec) (src u8-vec) (row-base i64) (cx i64)
+                      (x i64) (cw i64) (stride-xy i64)) -> !u8-vec
+    (if (fx>= x cw)
+      h
+      (let* ((p (fx+ row-base (fxshl (fx+ cx x) 2)))
+             (r (u8-vec-ref src p))
+             (g (u8-vec-ref src (fx+ p 1)))
+             (b (u8-vec-ref src (fx+ p 2)))
+             (bi (fxor (fxshl (fxshr r 3) 10) (fxor (fxshl (fxshr g 3) 5) (fxshr b 3))))
+             (base (fxshl bi 5))
+             ((h1 !u8-vec) (u8-vec-set-u56 h base (fx+ (u8-vec-u56-at h base) 1)))
+             ((h2 !u8-vec) (u8-vec-set-u56 h1 (fx+ base 8) (fx+ (u8-vec-u56-at h1 (fx+ base 8)) r)))
+             ((h3 !u8-vec) (u8-vec-set-u56 h2 (fx+ base 16) (fx+ (u8-vec-u56-at h2 (fx+ base 16)) g)))
+             ((h4 !u8-vec) (u8-vec-set-u56 h3 (fx+ base 24) (fx+ (u8-vec-u56-at h3 (fx+ base 24)) b))))
+        (hist-crop-x! h4 src row-base cx (fx+ x stride-xy) cw stride-xy))))
+
+  ;; Outer y-loop sampling an RGBA8 crop into affine histogram h.
+  (def- hist-crop-y! ((h !u8-vec) (src u8-vec) (sw i64) (cx i64) (cy i64)
+                      (cw i64) (ch i64) (y i64) (stride-xy i64)) -> !u8-vec
+    (if (fx>= y ch)
+      h
+      (let (((h1 !u8-vec) (hist-crop-x! h src (fxshl (fx* (fx+ cy y) sw) 2) cx 0 cw stride-xy)))
+        (hist-crop-y! h1 src sw cx cy cw ch (fx+ y stride-xy) stride-xy))))
+
+  ;; Sample pixels from an RGBA8 crop (cx, cy, cw, ch) into affine RGB555 histogram h with step stride-xy.
+  (def hist-add-rgba-crop! ((h !u8-vec) (src u8-vec) (sw i64) (sh i64)
+                            (cx i64) (cy i64) (cw i64) (ch i64) (stride-xy i64)) -> !u8-vec
+    (let ((st (if (fx< stride-xy 1) 1 stride-xy)))
+      (if (or (fx< cx 0) (fx< cy 0) (fx<= cw 0) (fx<= ch 0)
+              (fx> (fx+ cx cw) sw) (fx> (fx+ cy ch) sh))
+        h
+        (hist-crop-y! h src sw cx cy cw ch 0 st))))
+
+  ;; Count occupied bins in 32,768-bin averaged RGB555 histogram h.
+  (def- hist-count-occ ((h u8-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i 1048576)
+      acc
+      (hist-count-occ h (fx+ i 32) (if (fx> (u8-vec-u56-at h i) 0) (fx+ acc 1) acc))))
+
+  ;; Compact occupied bins into averaged 0xRRGGBB colors (cols) and sqrt(cnt) weights (wts).
+  (def- hist-extract-loop ((h u8-vec) (i i64) (n i64)
+                           (cols !i64-vec) (wts !f64-vec)) -> (pair i64-vec f64-vec)
+    (if (fx>= i 1048576)
+      (cons cols wts)
+      (let ((cnt (u8-vec-u56-at h i)))
+        (if (fx<= cnt 0)
+          (hist-extract-loop h (fx+ i 32) n cols wts)
+          (let* ((half (fxshr cnt 1))
+                 (r (iclamp (fx/ (fx+ (u8-vec-u56-at h (fx+ i 8)) half) cnt) 0 255))
+                 (g (iclamp (fx/ (fx+ (u8-vec-u56-at h (fx+ i 16)) half) cnt) 0 255))
+                 (b (iclamp (fx/ (fx+ (u8-vec-u56-at h (fx+ i 24)) half) cnt) 0 255))
+                 (rgb (fxor (fxshl r 16) (fxor (fxshl g 8) b))))
+            (hist-extract-loop h (fx+ i 32) (fx+ n 1)
+                               (i64-vec-set cols n rgb)
+                               (f64-vec-set wts n (f64sqrt (f64 cnt)))))))))
+
+  ;; Compute (axis, score) for a box over indices order[start .. start+count) using exact wsum^0.35.
+  (def- box-stats-loop ((order &i64-vec) (cols i64-vec) (wts f64-vec) (i i64) (end i64)
+                        (r0 i64) (r1 i64) (g0 i64) (g1 i64) (b0 i64) (b1 i64) (ws f64))
+      -> (values i64 f64)
+    (if (fx>= i end)
+      (let* ((sr (f64* (f64 (fx- r1 r0)) 1.41421356))
+             (sg (f64* (f64 (fx- g1 g0)) 2.0))
+             (sb (f64* (f64 (fx- b1 b0)) 1.73205081))
+             (ax (cond ((and (f64> sg sr) (not (f64< sg sb))) 1) ((f64> sb sr) 2) (t 0)))
+             (sm (cond ((fx= ax 1) sg) ((fx= ax 2) sb) (t sr))))
+        (values ax (if (f64> sm 0.0) (f64* sm (f64-pow-035 ws)) 0.0)))
+      (let* ((ei (i64-vec-ref order i))
+             (rgb (i64-vec-ref cols ei))
+             (r (fxand (fxshr rgb 16) 255))
+             (g (fxand (fxshr rgb 8) 255))
+             (b (fxand rgb 255)))
+        (box-stats-loop order cols wts (fx+ i 1) end
+                        (if (fx< r r0) r r0) (if (fx> r r1) r r1)
+                        (if (fx< g g0) g g0) (if (fx> g g1) g g1)
+                        (if (fx< b b0) b b0) (if (fx> b b1) b b1)
+                        (f64+ ws (f64-vec-ref wts ei))))))
+
+  ;; Extract channel axis (0=R, 1=G, 2=B) from packed 0xRRGGBB color.
+  (def- chan-of ((rgb i64) (ax i64)) -> i64
+    (cond ((fx= ax 0) (fxand (fxshr rgb 16) 255))
+          ((fx= ax 1) (fxand (fxshr rgb 8) 255))
+          (t (fxand rgb 255))))
+
+  ;; Count channel occurrences in order[i..end) into 256-bin counts vector.
+  (def- csort-count! ((order &i64-vec) (cols i64-vec) (ax i64) (i i64) (end i64) (bc !i64-vec)) -> !i64-vec
+    (if (fx>= i end)
+      bc
+      (let ((k (chan-of (i64-vec-ref cols (i64-vec-ref order i)) ax)))
+        (csort-count! order cols ax (fx+ i 1) end (i64-vec-set bc k (fx+ (i64-vec-ref bc k) 1))))))
+
+  ;; Convert 256-bin counts into exclusive prefix offsets in place.
+  (def- csort-prefix! ((bc !i64-vec) (k i64) (acc i64)) -> !i64-vec
+    (if (fx>= k 256)
+      bc
+      (let ((c (i64-vec-ref bc k)))
+        (csort-prefix! (i64-vec-set bc k acc) (fx+ k 1) (fx+ acc c)))))
+
+  ;; Scatter order[i..end) into scratch tmp[0..count) sorted by channel ax in O(count).
+  (def- csort-scatter! ((order &i64-vec) (cols i64-vec) (ax i64) (i i64) (end i64)
+                        (bc !i64-vec) (tmp !i64-vec)) -> i64-vec
+    (if (fx>= i end)
+      tmp
+      (let* ((ei (i64-vec-ref order i))
+             (k (chan-of (i64-vec-ref cols ei) ax))
+             (pos (i64-vec-ref bc k)))
+        (csort-scatter! order cols ax (fx+ i 1) end
+                        (i64-vec-set bc k (fx+ pos 1))
+                        (i64-vec-set tmp pos ei)))))
+
+  ;; Copy sorted tmp[0..count) back into order[start..start+count).
+  (def- csort-copy-back! ((order !i64-vec) (tmp i64-vec) (start i64) (i i64) (cnt i64)) -> !i64-vec
+    (if (fx>= i cnt)
+      order
+      (csort-copy-back! (i64-vec-set order (fx+ start i) (i64-vec-ref tmp i)) tmp start (fx+ i 1) cnt)))
+
+  ;; Sort order[st .. st+cnt) in place by channel ax via O(cnt) 256-bin counting sort.
+  (def- csort-range! ((order !i64-vec) (cols i64-vec) (ax i64) (st i64) (cnt i64)) -> !i64-vec
+    (let* ((end (fx+ st cnt))
+           ((bc0 !i64-vec) (csort-count! order cols ax st end (i64-vec-make 256 0)))
+           ((bc1 !i64-vec) (csort-prefix! bc0 0 0))
+           (tmp (csort-scatter! order cols ax st end bc1 (i64-vec-make cnt 0)))
+           ((res !i64-vec) (csort-copy-back! order tmp st 0 cnt)))
+      res))
+
+  ;; Sum weights over order[i..end).
+  (def- sum-box-w ((order &i64-vec) (wts f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end)
+      acc
+      (sum-box-w order wts (fx+ i 1) end (f64+ acc (f64-vec-ref wts (i64-vec-ref order i))))))
+
+  ;; Find split index (1 .. count-1) reaching >= half-w cumulative weight.
+  (def- find-split-idx ((order &i64-vec) (wts f64-vec) (start i64) (i i64) (cnt i64)
+                        (acc f64) (half-w f64)) -> i64
+    (if (fx>= i (fx- cnt 1))
+      (fx- cnt 1)
+      (let ((a1 (f64+ acc (f64-vec-ref wts (i64-vec-ref order (fx+ start i))))))
+        (if (not (f64< a1 half-w))
+          (fx+ i 1)
+          (find-split-idx order wts start (fx+ i 1) cnt a1 half-w)))))
+
+  ;; Sift box index bi upward in binary max-heap ordered by bscore in O(log K).
+  (def- heap-sift-up! ((heap !i64-vec) (bscore &f64-vec) (idx i64) (bi i64) (sc f64)) -> !i64-vec
+    (if (fx<= idx 0)
+      (i64-vec-set heap 0 bi)
+      (let* ((par (fxshr (fx- idx 1) 1))
+             (pbi (i64-vec-ref heap par)))
+        (if (not (f64> sc (f64-vec-ref bscore pbi)))
+          (i64-vec-set heap idx bi)
+          (heap-sift-up! (i64-vec-set heap idx pbi) bscore par bi sc)))))
+
+  ;; Sift box index bi downward from idx in binary max-heap of size hsz in O(log K).
+  (def- heap-sift-down! ((heap !i64-vec) (bscore &f64-vec) (idx i64) (hsz i64) (bi i64) (sc f64)) -> !i64-vec
+    (let ((lc (fx+ (fxshl idx 1) 1)))
+      (if (fx>= lc hsz)
+        (i64-vec-set heap idx bi)
+        (let* ((rc (fx+ lc 1))
+               (lbi (i64-vec-ref heap lc))
+               (lsc (f64-vec-ref bscore lbi))
+               (use-r (and (fx< rc hsz) (f64> (f64-vec-ref bscore (i64-vec-ref heap rc)) lsc)))
+               (best-c (if use-r rc lc))
+               (best-bi (if use-r (i64-vec-ref heap rc) lbi))
+               (best-sc (if use-r (f64-vec-ref bscore best-bi) lsc)))
+          (if (not (f64> best-sc sc))
+            (i64-vec-set heap idx bi)
+            (heap-sift-down! (i64-vec-set heap idx best-bi) bscore best-c hsz bi sc))))))
+
+  ;; Median-cut splitting loop up to 255 boxes using O(log K) binary max-heap + O(n) counting sort.
+  (def- mcut-loop ((order !i64-vec) (cols i64-vec) (wts f64-vec)
+                   (bstart !i64-vec) (bcnt !i64-vec) (bax !i64-vec) (bscore !f64-vec)
+                   (heap !i64-vec) (hsz i64) (nb i64)) -> (values i64-vec i64-vec i64-vec i64)
+    (if (or (fx>= nb 255) (fx<= hsz 0))
+      (values order bstart bcnt nb)
+      (let* ((bi (i64-vec-ref heap 0))
+             (hsz0 (fx- hsz 1))
+             ((h-pop !i64-vec)
+              (if (fx> hsz0 0)
+                (let ((last-bi (i64-vec-ref heap hsz0)))
+                  (heap-sift-down! heap bscore 0 hsz0 last-bi (f64-vec-ref bscore last-bi)))
+                heap))
+             (st (i64-vec-ref bstart bi))
+             (cnt (i64-vec-ref bcnt bi))
+             (ax (i64-vec-ref bax bi))
+             (end (fx+ st cnt))
+             ((ord1 !i64-vec) (csort-range! order cols ax st cnt))
+             (tot-w (sum-box-w ord1 wts st end 0.0))
+             (sp (find-split-idx ord1 wts st 0 cnt 0.0 (f64* tot-w 0.5)))
+             (st2 (fx+ st sp))
+             (cnt2 (fx- cnt sp)))
+        (bind ((ax1 i64) (sc1 f64))
+          (if (fx> sp 1) (box-stats-loop ord1 cols wts st st2 255 0 255 0 255 0 0.0) (values 0 0.0))
+          (bind ((ax2 i64) (sc2 f64))
+            (if (fx> cnt2 1) (box-stats-loop ord1 cols wts st2 end 255 0 255 0 255 0 0.0) (values 0 0.0))
+            (let* (((bs1 !f64-vec) (f64-vec-set (f64-vec-set bscore bi sc1) nb sc2))
+                   ((h1 !i64-vec) (if (f64> sc1 0.0) (heap-sift-up! h-pop bs1 hsz0 bi sc1) h-pop))
+                   (hsz1 (if (f64> sc1 0.0) (fx+ hsz0 1) hsz0))
+                   ((h2 !i64-vec) (if (f64> sc2 0.0) (heap-sift-up! h1 bs1 hsz1 nb sc2) h1))
+                   (hsz2 (if (f64> sc2 0.0) (fx+ hsz1 1) hsz1)))
+              (mcut-loop ord1 cols wts
+                         (i64-vec-set bstart nb st2)
+                         (i64-vec-set (i64-vec-set bcnt bi sp) nb cnt2)
+                         (i64-vec-set (i64-vec-set bax bi ax1) nb ax2)
+                         bs1 h2 hsz2 (fx+ nb 1))))))))
+
+  ;; Compute weighted centroid RGB of one box order[i..end).
+  (def- box-centroid ((order i64-vec) (cols i64-vec) (wts f64-vec) (i i64) (end i64)
+                      (sr f64) (sg f64) (sb f64) (sw f64)) -> i64
+    (if (fx>= i end)
+      (if (f64> sw 0.0)
+        (let ((r (iclamp (round-i64 (f64/ sr sw)) 0 255))
+              (g (iclamp (round-i64 (f64/ sg sw)) 0 255))
+              (b (iclamp (round-i64 (f64/ sb sw)) 0 255)))
+          (fxor (fxshl r 16) (fxor (fxshl g 8) b)))
+        0)
+      (let* ((ei (i64-vec-ref order i))
+             (rgb (i64-vec-ref cols ei))
+             (w (f64-vec-ref wts ei)))
+        (box-centroid order cols wts (fx+ i 1) end
+                      (f64+ sr (f64* (f64 (fxand (fxshr rgb 16) 255)) w))
+                      (f64+ sg (f64* (f64 (fxand (fxshr rgb 8) 255)) w))
+                      (f64+ sb (f64* (f64 (fxand rgb 255)) w))
+                      (f64+ sw w)))))
+
+  ;; Fill initial palette centroids from all nb boxes.
+  (def- boxes-to-pal! ((order i64-vec) (cols i64-vec) (wts f64-vec) (bstart i64-vec)
+                      (bcnt i64-vec) (i i64) (nb i64) (pal !i64-vec)) -> !i64-vec
+    (if (fx>= i nb)
+      pal
+      (let* ((st (i64-vec-ref bstart i))
+             (c (box-centroid order cols wts st (fx+ st (i64-vec-ref bcnt i)) 0.0 0.0 0.0 0.0)))
+        (boxes-to-pal! order cols wts bstart bcnt (fx+ i 1) nb (i64-vec-set pal i c)))))
+
+  ;; Accumulate one Lloyd assignment pass using R-sorted pruned nearest-neighbor search.
+  (def- lloyd-assign! ((cols i64-vec) (wts f64-vec) (spal i64-vec) (nb i64) (i i64) (n i64)
+                       (sr !f64-vec) (sg !f64-vec) (sb !f64-vec) (sw !f64-vec)) -> (values f64-vec f64-vec f64-vec f64-vec)
+    (if (fx>= i n)
+      (values sr sg sb sw)
+      (let* ((rgb (i64-vec-ref cols i))
+             (r (fxand (fxshr rgb 16) 255))
+             (g (fxand (fxshr rgb 8) 255))
+             (b (fxand rgb 255))
+             (w (f64-vec-ref wts i))
+             (k (nearest-in-spal spal nb r g b 3)))
+        (lloyd-assign! cols wts spal nb (fx+ i 1) n
+                       (f64-vec-set sr k (f64+ (f64-vec-ref sr k) (f64* (f64 r) w)))
+                       (f64-vec-set sg k (f64+ (f64-vec-ref sg k) (f64* (f64 g) w)))
+                       (f64-vec-set sb k (f64+ (f64-vec-ref sb k) (f64* (f64 b) w)))
+                       (f64-vec-set sw k (f64+ (f64-vec-ref sw k) w))))))
+
+  ;; Update palette entries from Lloyd weighted sums.
+  (def- lloyd-update! ((pal !i64-vec) (sr f64-vec) (sg f64-vec) (sb f64-vec) (sw f64-vec)
+                       (k i64) (nb i64)) -> !i64-vec
+    (if (fx>= k nb)
+      pal
+      (let ((w (f64-vec-ref sw k)))
+        (if (f64> w 0.0)
+          (let* ((r (iclamp (round-i64 (f64/ (f64-vec-ref sr k) w)) 0 255))
+                 (g (iclamp (round-i64 (f64/ (f64-vec-ref sg k) w)) 0 255))
+                 (b (iclamp (round-i64 (f64/ (f64-vec-ref sb k) w)) 0 255))
+                 (rgb (fxor (fxshl r 16) (fxor (fxshl g 8) b))))
+            (lloyd-update! (i64-vec-set pal k rgb) sr sg sb sw (fx+ k 1) nb))
+          (lloyd-update! pal sr sg sb sw (fx+ k 1) nb)))))
+
+  ;; Run iters rounds of Lloyd k-means refinement on pal[0..nb).
+  (def- lloyd-iters! ((cols i64-vec) (wts f64-vec) (n i64) (nb i64) (rem i64) (pal !i64-vec)) -> i64-vec
+    (if (fx<= rem 0)
+      pal
+      (let ((spal (build-sorted-pal pal nb)))
+        (bind ((sr f64-vec) (sg f64-vec) (sb f64-vec) (sw f64-vec))
+          (lloyd-assign! cols wts spal nb 0 n
+                         (f64-vec-make nb 0.0) (f64-vec-make nb 0.0)
+                         (f64-vec-make nb 0.0) (f64-vec-make nb 0.0))
+          (lloyd-iters! cols wts n nb (fx- rem 1) (lloyd-update! pal sr sg sb sw 0 nb))))))
+
+  ;; Initialize identity index vector [0, 1, ..., n-1].
+  (def- init-iota! ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) v (init-iota! (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Copy cols[0..n) directly into pal[0..n) when <= 255 unique colors exist.
+  (def- copy-cols-to-pal! ((cols i64-vec) (i i64) (n i64) (pal !i64-vec)) -> i64-vec
+    (if (fx>= i n) pal (copy-cols-to-pal! cols (fx+ i 1) n (i64-vec-set pal i (i64-vec-ref cols i)))))
+
+  ;; Build up to 255 unified opaque colors in pal[0..254] (reserving index 255 for transparency).
+  (def build-unified-palette ((h u8-vec)) -> PalQuant
+    (let ((n (hist-count-occ h 0 0)))
+      (if (fx<= n 0)
+        (let ((pal (i64-vec-make 256 0)))
+          (make-palquant pal (i64-vec-make 1 0) 1))
+        (let* ((ext (hist-extract-loop h 0 0 (i64-vec-make n 0) (f64-vec-make n 0.0)))
+               (cols (car ext))
+               (wts (cdr ext)))
+          (if (fx<= n 255)
+            (let* ((pal (copy-cols-to-pal! cols 0 n (i64-vec-make 256 0)))
+                   (spal (build-sorted-pal pal n)))
+              (make-palquant pal spal n))
+            (let (((ord0 !i64-vec) (init-iota! (i64-vec-make n 0) 0 n)))
+              (bind ((ax0 i64) (sc0 f64))
+                (box-stats-loop ord0 cols wts 0 n 255 0 255 0 255 0 0.0)
+                (bind ((ord1 i64-vec) (bs i64-vec) (bc i64-vec) (nb i64))
+                  (mcut-loop ord0 cols wts
+                             (i64-vec-set (i64-vec-make 255 0) 0 0)
+                             (i64-vec-set (i64-vec-make 255 0) 0 n)
+                             (i64-vec-set (i64-vec-make 255 0) 0 ax0)
+                             (f64-vec-set (f64-vec-make 255 0.0) 0 sc0)
+                             (i64-vec-set (i64-vec-make 255 0) 0 0)
+                             (if (f64> sc0 0.0) 1 0) 1)
+                  (let* (((pal0 !i64-vec) (boxes-to-pal! ord1 cols wts bs bc 0 nb (i64-vec-make 256 0)))
+                         (iters (if (fx<= n 8192) 6 3))
+                         (pal (lloyd-iters! cols wts n nb iters pal0))
+                         (spal (build-sorted-pal pal nb)))
+                    (make-palquant pal spal nb))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GIF89a framing (reusing lib/gif_lzw for LZW compression)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Serialize 256 packed 0xRRGGBB palette entries into 768 RGB bytes in out.
+  (def- push-gct! ((out !strbuf) (pal i64-vec) (i i64)) -> !strbuf
+    (if (fx>= i 256)
+      out
+      (let* ((v (i64-vec-ref pal i))
+             ((o1 !strbuf) (strbuf-push-byte! out (fxand (fxshr v 16) 255)))
+             ((o2 !strbuf) (strbuf-push-byte! o1 (fxand (fxshr v 8) 255))))
+        (push-gct! (strbuf-push-byte! o2 (fxand v 255)) pal (fx+ i 1)))))
+
+  ;; Emit GIF89a header + Logical Screen Descriptor + 768-byte Global Color Table + NETSCAPE2.0 loop.
+  (def gif-header-bytes ((w i64) (h i64) (pal i64-vec) (bg-idx i64)) -> str
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 804) "GIF89a"))
+           ((s1 !strbuf) (c/push-u16le (c/push-u16le s0 w) h))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 247) bg-idx) 0))
+           ((s3 !strbuf) (push-gct! s2 pal 0))
+           ((s4 !strbuf) (strbuf-push-byte! (c/push-u16le s3 65313) 11))
+           ((s5 !strbuf) (c/push-u16le (strbuf-push-str! s4 "NETSCAPE2.0") 259)))
+      (strbuf-to-str (strbuf-push-byte! (c/push-u16le s5 0) 0))))
+
+  ;; Split raw bytes s[p..n) into GIF <= 255-byte sub-blocks plus 0x00 terminator.
+  (def- push-sub-blocks! ((out !strbuf) (s str) (p i64) (n i64)) -> !strbuf
+    (if (fx>= p n)
+      (strbuf-push-byte! out 0)
+      (let* ((rem (fx- n p))
+             (k (if (fx> rem 255) 255 rem))
+             (q (fx+ p k)))
+        (push-sub-blocks! (strbuf-push-slice! (strbuf-push-byte! out k) s p q) s q n))))
+
+  ;; Emit a GIF89a Comment Extension (0x21 0xFE) carrying txt, or "" if txt is empty.
+  (def gif-comment-bytes ((txt str)) -> str
+    (let ((n (len txt)))
+      (if (fx<= n 0)
+        ""
+        (let* (((s0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-new (fx+ n 16)) 33) 254))
+               ((s1 !strbuf) (push-sub-blocks! s0 txt 0 n)))
+          (strbuf-to-str s1)))))
+
+  ;; Copy rows [y..rh) of sub-rect (sx, sy, rw, rh) from buf (stride) into flat out.
+  (def- crop-idx-rows! ((out !u8-vec) (src u8-vec) (stride i64) (sx i64) (sy i64)
+                        (rw i64) (rh i64) (y i64)) -> u8-vec
+    (if (fx>= y rh)
+      out
+      (crop-idx-rows! (u8-vec-copy out (fx* y rw) src (fx+ (fx* (fx+ sy y) stride) sx) rw)
+                      src stride sx sy rw rh (fx+ y 1))))
+
+  ;; Encode one GIF89a GCE + Image Descriptor + LZW sub-blocks for sub-rect (sx, sy, rw, rh) placed at (dx, dy).
+  (def gif-frame-lzw-bytes ((buf u8-vec) (stride i64) (sx i64) (sy i64)
+                            (dx i64) (dy i64) (rw i64) (rh i64)
+                            (delay-cs i64) (has-trans bool) (trans-idx i64)) -> str
+    (if (or (fx<= rw 0) (fx<= rh 0) (fx<= stride 0))
+      ""
+      (let* ((d-cs (iclamp delay-cs 0 65535))
+             (rect (if (and (fx= sx 0) (fx= sy 0) (fx= rw stride) (fx= (u8-vec-len buf) (fx* rw rh)))
+                     buf
+                     (crop-idx-rows! (u8-vec-make (fx* rw rh) 0) buf stride sx sy rw rh 0)))
+             (raw (lzw/lzw-encode rect 8))
+             (rn (len raw))
+             (nb (fx/ (fx+ rn 254) 255))
+             ((s0 !strbuf) (strbuf-push-byte! (c/push-u16le (strbuf-new (fx+ rn (fx+ nb 24))) 63777) 4))
+             ((s1 !strbuf) (c/push-u16le (strbuf-push-byte! s0 (if has-trans 5 4)) d-cs))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s1 (if has-trans trans-idx 0)) 0))
+             ((s3 !strbuf) (c/push-u16le (c/push-u16le (strbuf-push-byte! s2 44) dx) dy))
+             ((s4 !strbuf) (strbuf-push-byte! (c/push-u16le (c/push-u16le s3 rw) rh) 0))
+             ((s5 !strbuf) (push-sub-blocks! (strbuf-push-byte! s4 8) raw 0 rn)))
+        (strbuf-to-str s5))))
+
+  ;; Tighten [x0..x1] bounds on one differing row y of identical-palette buffers.
+  (def- opaque-row-bounds ((cur u8-vec) (prev u8-vec) (off i64) (x i64) (w i64)
+                           (x0 i64) (x1 i64)) -> (values i64 i64)
+    (cond
+      ((fx>= x w) (values x0 x1))
+      ((fx= (u8-vec-ref cur (fx+ off x)) (u8-vec-ref prev (fx+ off x)))
+       (opaque-row-bounds cur prev off (fx+ x 1) w x0 x1))
+      (t
+       (opaque-row-bounds cur prev off (fx+ x 1) w
+                          (if (fx< x x0) x x0) (if (fx> x x1) x x1)))))
+
+  ;; Find minimal changed bounding box [x0..x1] x [y0..y1] using SIMD u8-vec-eq-range per row.
+  (def- opaque-bbox ((cur u8-vec) (prev u8-vec) (w i64) (h i64) (y i64)
+                     (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= y h)
+      (values x0 y0 x1 y1)
+      (let ((off (fx* y w)))
+        (if (u8-vec-eq-range cur off prev off w)
+          (opaque-bbox cur prev w h (fx+ y 1) x0 y0 x1 y1)
+          (bind ((nx0 i64) (nx1 i64)) (opaque-row-bounds cur prev off 0 w x0 x1)
+            (opaque-bbox cur prev w h (fx+ y 1) nx0 (if (fx< y y0) y y0) nx1 y))))))
+
+  ;; Emit opaque dirty-rect GIF frame for cur vs prev, returning (frame-bytes . new-prev).
+  (def gif-delta-opaque-frame! ((cur u8-vec) (prev u8-vec) (w i64) (h i64) (delay-cs i64)) -> (pair str u8-vec)
+    (bind ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) (opaque-bbox cur prev w h 0 w h -1 -1)
+      (let* ((bx0 (if (fx< x1 x0) 0 x0))
+             (by0 (if (fx< x1 x0) 0 y0))
+             (rw (if (fx< x1 x0) 1 (fx+ (fx- x1 x0) 1)))
+             (rh (if (fx< x1 x0) 1 (fx+ (fx- y1 y0) 1)))
+             (bs (gif-frame-lzw-bytes cur w bx0 by0 bx0 by0 rw rh delay-cs nil 0)))
+        (cons bs cur))))
+
+  ;; Snap pixels in cur[off..off+w) whose palette color distance to prev is <= diff-tol.
+  (def- snap-row-tol! ((cur !u8-vec) (prev u8-vec) (pal i64-vec) (off i64) (x i64) (w i64)
+                       (diff-tol i64)) -> !u8-vec
+    (if (fx>= x w)
+      cur
+      (let* ((p (fx+ off x))
+             (cv (u8-vec-ref cur p))
+             (pv (u8-vec-ref prev p)))
+        (if (fx= cv pv)
+          (snap-row-tol! cur prev pal off (fx+ x 1) w diff-tol)
+          (let* ((cp (i64-vec-ref pal cv))
+                 (pp (i64-vec-ref pal pv))
+                 (d (color-dist-sq (fxand (fxshr cp 16) 255) (fxand (fxshr cp 8) 255) (fxand cp 255)
+                                   (fxand (fxshr pp 16) 255) (fxand (fxshr pp 8) 255) (fxand pp 255))))
+            (snap-row-tol! (if (fx<= d diff-tol) (u8-vec-set cur p pv) cur)
+                           prev pal off (fx+ x 1) w diff-tol))))))
+
+  ;; Snap near-identical pixels across all rows when diff-tol > 0 (SIMD-skipping unchanged rows).
+  (def- snap-all-tol! ((cur !u8-vec) (prev u8-vec) (pal i64-vec) (w i64) (h i64)
+                       (diff-tol i64) (y i64)) -> u8-vec
+    (if (fx>= y h)
+      cur
+      (let ((off (fx* y w)))
+        (if (u8-vec-eq-range cur off prev off w)
+          (snap-all-tol! cur prev pal w h diff-tol (fx+ y 1))
+          (snap-all-tol! (snap-row-tol! cur prev pal off 0 w diff-tol) prev pal w h diff-tol (fx+ y 1))))))
+
+  ;; Fill one row of delta-buf with changed indices or 255 (transparent) by comparing cur against prev.
+  (def- fill-delta-row! ((cur u8-vec) (prev u8-vec) (dbuf !u8-vec) (coff i64) (doff i64)
+                         (i i64) (rw i64)) -> !u8-vec
+    (if (fx>= i rw)
+      dbuf
+      (let* ((cp (fx+ coff i))
+             (cv (u8-vec-ref cur cp)))
+        (fill-delta-row! cur prev
+                         (u8-vec-set dbuf (fx+ doff i) (if (fx= cv (u8-vec-ref prev cp)) 255 cv))
+                         coff doff (fx+ i 1) rw))))
+
+  ;; Fill all rows of delta-buf for bounding box (x0, y0, rw, rh).
+  (def- fill-delta-rect! ((cur u8-vec) (prev u8-vec) (dbuf !u8-vec) (w i64)
+                          (x0 i64) (y0 i64) (rw i64) (rh i64) (j i64)) -> u8-vec
+    (if (fx>= j rh)
+      dbuf
+      (let* ((coff (fx+ (fx* (fx+ y0 j) w) x0))
+             ((d1 !u8-vec) (fill-delta-row! cur prev dbuf coff (fx* j rw) 0 rw)))
+        (fill-delta-rect! cur prev d1 w x0 y0 rw rh (fx+ j 1)))))
+
+  ;; Emit transparent-delta GIF frame for cur vs prev (index 255 = transparent), returning (bytes . new-prev).
+  (def gif-delta-trans-frame! ((cur !u8-vec) (prev u8-vec) (pal i64-vec)
+                               (w i64) (h i64) (delay-cs i64) (diff-tol i64)) -> (pair str u8-vec)
+    (let ((c1 (if (fx> diff-tol 0) (snap-all-tol! cur prev pal w h diff-tol 0) cur)))
+      (bind ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) (opaque-bbox c1 prev w h 0 w h -1 -1)
+        (if (fx< x1 x0)
+          (cons (gif-frame-lzw-bytes (u8-vec-make 1 255) 1 0 0 0 0 1 1 delay-cs t 255) prev)
+          (let* ((rw (fx+ (fx- x1 x0) 1))
+                 (rh (fx+ (fx- y1 y0) 1))
+                 (dbuf (fill-delta-rect! c1 prev (u8-vec-make (fx* rw rh) 0) w x0 y0 rw rh 0))
+                 (bs (gif-frame-lzw-bytes dbuf rw 0 0 x0 y0 rw rh delay-cs t 255)))
+            (cons bs c1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compact delta-RLE for streaming dual-GIF panel caching (< 5 MB RAM)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Measure consecutive matching bytes starting at i between cur and prev (capped at 65535).
+  (def- rle-match-len ((cur u8-vec) (prev u8-vec) (i i64) (lim i64)) -> i64
+    (if (or (fx>= i lim) (not (fx= (u8-vec-ref cur i) (u8-vec-ref prev i))))
+      i
+      (rle-match-len cur prev (fx+ i 1) lim)))
+
+  ;; Measure consecutive differing bytes starting at i (capped at 127).
+  (def- rle-diff-len ((cur u8-vec) (prev u8-vec) (i i64) (lim i64)) -> i64
+    (if (or (fx>= i lim) (fx= (u8-vec-ref cur i) (u8-vec-ref prev i)))
+      i
+      (rle-diff-len cur prev (fx+ i 1) lim)))
+
+  ;; Append literal bytes cur[i..end) to out !strbuf.
+  (def- push-u8-slice! ((out !strbuf) (cur u8-vec) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end)
+      out
+      (push-u8-slice! (strbuf-push-byte! out (u8-vec-ref cur i)) cur (fx+ i 1) end)))
+
+  ;; Encode delta between cur and prev into a compact RLE byte string.
+  (def- rle-enc-loop! ((cur u8-vec) (prev u8-vec) (i i64) (n i64) (out !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str out))
+      ((fx= (u8-vec-ref cur i) (u8-vec-ref prev i))
+       (let* ((lim (if (fx< (fx+ i 65535) n) (fx+ i 65535) n))
+              (j (rle-match-len cur prev (fx+ i 1) lim))
+              (run (fx- j i)))
+         (if (fx<= run 128)
+           (rle-enc-loop! cur prev j n (strbuf-push-byte! out (fx- run 1)))
+           (rle-enc-loop! cur prev j n (c/push-u16le (strbuf-push-byte! out 128) run)))))
+      (t
+       (let* ((lim (if (fx< (fx+ i 127) n) (fx+ i 127) n))
+              (j (rle-diff-len cur prev (fx+ i 1) lim))
+              (run (fx- j i)))
+         (rle-enc-loop! cur prev j n (push-u8-slice! (strbuf-push-byte! out (fx+ 128 run)) cur i j))))))
+
+  ;; Compress byte-level diff cur vs prev into a compact delta-RLE string ("" when identical).
+  (def rle-encode-delta ((cur u8-vec) (prev u8-vec)) -> str
+    (let* ((n (u8-vec-len cur))
+           (first-diff (rle-match-len cur prev 0 n)))
+      (if (fx>= first-diff n)
+        ""
+        (rle-enc-loop! cur prev 0 n (strbuf-new 256)))))
+
+  ;; Copy run literal bytes from delta string s[si..] into affine buf[bi..].
+  (def- rle-copy-lit! ((buf !u8-vec) (bi i64) (s str) (si i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      buf
+      (rle-copy-lit! (u8-vec-set buf bi (byte s si)) (fx+ bi 1) s (fx+ si 1) (fx- rem 1))))
+
+  ;; Decode delta-RLE byte string onto affine buf in place.
+  (def- rle-dec-loop! ((buf !u8-vec) (bi i64) (s str) (si i64) (sn i64)) -> !u8-vec
+    (if (fx>= si sn)
+      buf
+      (let ((tag (byte s si)))
+        (cond
+          ((fx< tag 128) (rle-dec-loop! buf (fx+ bi (fx+ tag 1)) s (fx+ si 1) sn))
+          ((fx= tag 128)
+           (let ((skip (c/u16le s (fx+ si 1))))
+             (rle-dec-loop! buf (fx+ bi skip) s (fx+ si 3) sn)))
+          (t
+           (let ((run (fx- tag 128)))
+             (rle-dec-loop! (rle-copy-lit! buf bi s (fx+ si 1) run)
+                            (fx+ bi run) s (fx+ (fx+ si 1) run) sn)))))))
+
+  ;; Apply a delta-RLE string in place onto affine buffer buf.
+  (def rle-apply-delta! ((buf !u8-vec) (delta str)) -> !u8-vec
+    (rle-dec-loop! buf 0 delta 0 (len delta))))

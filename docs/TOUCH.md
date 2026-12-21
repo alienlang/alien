@@ -305,7 +305,7 @@ The [`examples/alienpic/alienpic.aln`](../examples/alienpic/alienpic.aln) editor
 
 </details>
 
-Reproduce and verify the committed 50 FPS GIFs, 60 FPS Full-HD compositor ([`bench/touch/render_iteration_video.c`](../bench/touch/render_iteration_video.c)), and JSON timings ([`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json)):
+Reproduce and verify the committed 50 FPS GIFs, 60 FPS Full-HD compositor ([`bench/touch/render_iteration_video.aln`](../bench/touch/render_iteration_video.aln)), and JSON timings ([`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json)):
 
 ```sh
 build/alien-run bench/touch/render_iteration_gif.aln --check
