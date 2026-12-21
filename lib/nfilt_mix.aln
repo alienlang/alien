@@ -1150,24 +1150,23 @@
                                        (or (f64< fl 0.0)
                                            (not (f64> (fabs rh) (f64+ (f64* 1.4210854715202004e-14 sa) fl)))))
                                 (chol-dd-cwise-ok? out p n i (fx+ j 1)) nil))))))))))))
-  ;; Exact single-rounded IEEE-754 quotient a / b via frexp scaling across normal and subnormal ranges.
-  (def- chol-div-exact ((a f64) (b f64)) -> f64
-    (mv-let (ma ea) (f64-frexp a)
-      (mv-let (mb eb) (f64-frexp b)
-        (let ((k (fx- ea eb)))
-          (cond ((fx>= k -1021) (ldexp-f64 (f64/ ma mb) k))
-                ((fx>= k -1076) (f64/ (ldexp-f64 ma (fx+ k 512)) (ldexp-f64 mb 512))) (t 0.0))))))
-  ;; Zero-cancellation off-diagonal recovery for certified factors (subnormal for n<=12, all finite for n>12) where prior products vanish.
-  (def- chol-zero-cancel-rec! ((p &f64-vec) (n i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx>= i n) out) ((fx>= j i) (chol-zero-cancel-rec! p n (fx+ i 1) 0 out))
+  ;; Off-diagonal recovery for certified factors: zero-cancel fast pass (full?=nil), or full 0-ULP chol-recover-off on |lh|<1e-288 (full?=t).
+  (def- chol-equil-rec! ((p &f64-vec) (lh &f64-vec) (n i64) (full? bool) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx>= i n) out) ((fx>= j i) (chol-equil-rec! p lh n full? (fx+ i 1) 0 out))
       (t (let* ((ir (fx* i n)) (jr (fx* j n)) (ij (fx+ ir j)) (pij (f64-vec-ref p ij)))
-           (if (and (f64= (f64-vec-ref out ij) 0.0) (not (f64= pij 0.0))
-                    (or (fx= j 0) (fx= (llt-entry-max-exp out ir jr 0 (fx- j 1) -10000) -10000)))
-             (let ((v (chol-div-exact pij (f64-vec-ref out (fx+ jr j)))))
-               (chol-zero-cancel-rec! p n i (fx+ j 1)
-                 (if (and (fin? v) (not (f64= v 0.0)) (or (fx> n 12) (f64< (fabs v) 2.2250738585072014e-308)))
-                   (f64-vec-set out ij v) out)))
-             (chol-zero-cancel-rec! p n i (fx+ j 1) out))))))
+           (cond
+             (full?
+              (if (and (f64< (fabs (f64-vec-ref lh ij)) 1.0e-288)
+                       (or (not (f64= pij 0.0)) (and (fx> j 0) (not (fx= (llt-entry-max-exp out ir jr 0 (fx- j 1) -10000) -10000)))))
+                (let ((v (chol-recover-off pij out ir jr j)))
+                  (chol-equil-rec! p lh n t i (fx+ j 1) (if (fin? v) (f64-vec-set out ij v) out)))
+                (chol-equil-rec! p lh n t i (fx+ j 1) out)))
+             ((and (f64= (f64-vec-ref out ij) 0.0) (not (f64= pij 0.0))
+                   (or (fx= j 0) (fx= (llt-entry-max-exp out ir jr 0 (fx- j 1) -10000) -10000)))
+              (let ((v (f64/ pij (f64-vec-ref out (fx+ jr j)))))
+                (chol-equil-rec! p lh n nil i (fx+ j 1)
+                  (if (and (fin? v) (not (f64= v 0.0)) (or (fx> n 12) (f64< (fabs v) 2.2250738585072014e-308))) (f64-vec-set out ij v) out))))
+             (t (chol-equil-rec! p lh n nil i (fx+ j 1) out)))))))
   ;; Bounded exact BigInt Bareiss fallback for n <= 12 under equilibrated exponent span cap max-span.
   (def- chol-big-fallback ((p &f64-vec) (hs &i64-vec) (n i64) (max-span i64)) -> f64-vec
     (if (fx> n 12) (f64-vec-make 0 0.0)
@@ -1209,10 +1208,11 @@
               (let (((lu !f64-vec) (chol-dd-unscale! lh hs n 0 0 (f64-vec-make nn 0.0))))
                 (cond
                   ((and (fx= (f64-vec-len lu) nn) (chol-pivots? lu n 0))
-                   (let ((lr (chol-zero-cancel-rec! p n 1 0 lu)))
+                   (let ((lr (chol-equil-rec! p lh n nil 1 0 lu)))
                      (cond ((chol-dd-cwise-ok? lr p n 0 0) lr)
                            ((fx<= n 12) (chol-big-fallback p hs n 2200))
-                           (t (f64-vec-make 0 0.0)))))
+                           (t (let ((lr2 (chol-equil-rec! p lh n t 1 0 (chol-dd-unscale! lh hs n 0 0 (f64-vec-make nn 0.0)))))
+                                (if (chol-dd-cwise-ok? lr2 p n 0 0) lr2 (f64-vec-make 0 0.0)))))))
                   ((fx<= n 12) (chol-big-fallback p hs n 2200))
                   (t (f64-vec-make 0 0.0))))
               (chol-big-fallback p hs n 256)))))))
@@ -1235,7 +1235,7 @@
             (if ok?
               (let (((lu !f64-vec) (chol-dd-unscale! ls hs n 0 0 (f64-vec-make nn 0.0))))
                 (if (and (fx= (f64-vec-len lu) nn) (chol-pivots? lu n 0))
-                  (let ((lr (chol-zero-cancel-rec! p n 1 0 lu)))
+                  (let ((lr (chol-equil-rec! p ls n nil 1 0 lu)))
                     (if (chol-dd-cwise-ok? lr p n 0 0) lr (chol-dd-run p n nn)))
                   (chol-dd-run p n nn)))
               (chol-dd-run p n nn)))))))
