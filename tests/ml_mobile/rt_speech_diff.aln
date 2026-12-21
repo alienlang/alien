@@ -7,13 +7,15 @@
   (import rt_mini_diff :as md)
   (export cmd-diff-ops)
 
+  (extern-c c-sp-wm "ampk_wb_sp_wm" ((m c-ptr)) -> c-ptr)
   (extern-c c-sp-exec-raw "ampk_wb_sp_exec_op" ((e c-ptr) (is-audio u32)) -> i32)
   (extern-c c-sp-cross-attn "ampk_wb_sp_cross_attn"
             ((e c-ptr) (v0 u32) (v1 u32) (sc u32) (nq u32)) -> i32)
-  (extern-c c-sp-set-wm "ampk_wb_sp_set_wm" ((e c-ptr) (f14 c-ptr) (langs c-ptr)) -> i32)
-  (extern-c c-sp-logit-rules "ampk_wb_sp_logit_rules" ((e c-ptr) (hlen u32)) -> i32)
-  (extern-c c-sp-grammar "ampk_wb_sp_grammar"
-            ((e c-ptr) (hist c-ptr) (hlen u32) (out-st c-ptr) (out-nots c-ptr) (out-acc c-ptr)) -> i32)
+  (extern-c c-exec-logit-rules "ampk_exec_logit_rules" ((m c-ptr) (hlen u32)) -> i32)
+  (extern-c c-grammar-state "ampk_whisper_grammar_state"
+            ((wm c-ptr) (hist c-ptr) (len u32) (out-hl c-ptr) (out-hn c-ptr)) -> u32)
+  (extern-c c-grammar-accept "ampk_whisper_grammar_accept"
+            ((wm c-ptr) (hist c-ptr) (cur-len u32) (add c-ptr) (n-add u32)) -> i32)
 
   ;; Pack one PLAN op record in Pure Alien and execute it via audio_encode or vad_step.
   (def- c-sp-exec-op ((e int) (is-audio i64) (op i64) (fl i64) (n-ops i64)
@@ -532,15 +534,55 @@
                 (fc/xfree wo)
                 ok)))))))
 
-  ;; Write the 14 u32 Whisper meta fields into native array f14[0..56).
-  (def- write-wm14 ((f14 int) (multi i64) (eot i64) (sot i64) (prev i64) (nots i64) (blank i64) (fts i64)
-                    (tr i64) (tl i64) (sb i64) (sn i64) (mit i64) (vocab i64) (nlang i64)) -> i64 (!ffi)
-    (progn
-      (ffi-write-i32 f14 0 multi) (ffi-write-i32 f14 4 eot) (ffi-write-i32 f14 8 sot)
-      (ffi-write-i32 f14 12 prev) (ffi-write-i32 f14 16 nots) (ffi-write-i32 f14 20 blank)
-      (ffi-write-i32 f14 24 fts) (ffi-write-i32 f14 28 tr) (ffi-write-i32 f14 32 tl)
-      (ffi-write-i32 f14 36 sb) (ffi-write-i32 f14 40 sn) (ffi-write-i32 f14 44 mit)
-      (ffi-write-i32 f14 48 vocab) (ffi-write-i32 f14 52 nlang) 0))
+  ;; Check every language token id in langs[0..nl) lies within [eot, fts).
+  (def- check-wm-langs-loop ((langs int) (i i64) (nl i64) (eot i64) (fts i64)) -> bool (!ffi)
+    (if (fx>= i nl)
+      t
+      (let ((lid (ffi-read-u32 langs (fx* i 4))))
+        (if (or (fx< lid eot) (fx>= lid fts))
+          nil
+          (check-wm-langs-loop langs (fx+ i 1) nl eot fts)))))
+
+  ;; Copy nl u32 language token ids into ampk_whisper_meta.langs[0..nl) at byte offset 72.
+  (def- copy-wm-langs-loop ((wm int) (langs int) (i i64) (nl i64)) -> i64 (!ffi)
+    (if (fx>= i nl)
+      0
+      (progn
+        (md/wr-u32 wm (fx+ 72 (fx* i 4)) (ffi-read-u32 langs (fx* i 4)))
+        (copy-wm-langs-loop wm langs (fx+ i 1) nl))))
+
+  ;; Validate and populate mini_env->m.wm (1096-byte ampk_whisper_meta pinned in speech_harness.c); returns 1 or 0.
+  (def- sp-set-wm ((e int) (multi i64) (eot i64) (sot i64) (prev i64) (nots i64) (blank i64) (fts i64)
+                   (tr i64) (tl i64) (sb i64) (sn i64) (mit i64) (vocab i64) (nl i64) (langs int)) -> i64 (!ffi)
+    (let ((wm (if (= e 0) 0 (c-sp-wm (md/mini-model e)))))
+      (if (or (= wm 0) (< vocab 1) (> vocab 65536) (< nl 0) (> nl 128) (and (> nl 0) (= langs 0))
+              (not (md/u32-p multi)) (not (md/u32-p tr)) (not (md/u32-p tl))
+              (not (md/u32-p sb)) (not (md/u32-p sn)) (< eot 0) (< blank 0) (< mit 0)
+              (not (and (< eot fts) (< fts vocab))) (>= blank vocab)
+              (< sot eot) (>= sot fts) (< prev eot) (>= prev fts) (< nots eot) (>= nots fts)
+              (>= (+ fts mit) vocab)
+              (and (not (= multi 0)) (or (< tr eot) (>= tr fts) (< tl eot) (>= tl fts)))
+              (not (check-wm-langs-loop langs 0 nl eot fts)))
+        0
+        (progn
+          (ffi-memset wm 0 1096)
+          (md/wr-u32 wm 0 1)
+          (md/wr-u32 wm 4 vocab)
+          (md/wr-u32 wm 8 multi)
+          (md/wr-u32 wm 12 eot)
+          (md/wr-u32 wm 16 sot)
+          (md/wr-u32 wm 20 prev)
+          (md/wr-u32 wm 24 nots)
+          (md/wr-u32 wm 28 blank)
+          (md/wr-u32 wm 32 fts)
+          (md/wr-u32 wm 36 tr)
+          (md/wr-u32 wm 40 tl)
+          (md/wr-u32 wm 52 sb)
+          (md/wr-u32 wm 56 sn)
+          (md/wr-u32 wm 60 mit)
+          (md/wr-u32 wm 64 nl)
+          (copy-wm-langs-loop wm langs 0 nl)
+          1))))
 
   ;; Differential LOGIT_RULES case: 15 u32s + exp_rc + langs + hist + logits + [want mask].
   (def- diff-logit-rules ((buf int) (blen i64) (cur int) (okp int) (e int)) -> bool (!io !ffi)
@@ -582,13 +624,12 @@
          (md/bad-bounds "LOGIT_RULES"))
         (t
          (let* ((mb (fx/ (fx+ vocab 7) 8))
-                (f14 (fc/xalloc 56))
                 (langs (fc/xalloc (fx* 4 (if (fx> nlang 0) nlang 1))))
                 (hist (fc/xalloc (fx* 4 (if (fx> hlen 0) hlen 1))))
                 (logits (fc/xalloc (fx* 4 vocab)))
                 (mask (fc/xalloc mb))
                 (want (fc/xalloc mb))
-                (ok (and (not (= f14 0)) (not (= langs 0)) (not (= hist 0))
+                (ok (and (not (= langs 0)) (not (= hist 0))
                          (not (= logits 0)) (not (= mask 0)) (not (= want 0))
                          (md/read-u32s buf blen cur okp langs nlang)
                          (md/read-i32s buf blen cur okp hist hlen)
@@ -597,17 +638,15 @@
                          (progn
                            (md/mini-init e)
                            (md/mini-meta32 e (m-vocab) vocab)
-                           (write-wm14 f14 multi eot sot prev nots blank fts tr tl sb sn mit vocab nlang)
                            (md/fill-bytes mask 165 mb)
-                           (if (fx= (c-sp-set-wm e f14 langs) 0)
+                           (if (fx= (sp-set-wm e multi eot sot prev nots blank fts tr tl sb sn mit vocab nlang langs) 0)
                              (md/bad-bounds "LOGIT_RULES")
                              (and (not (fx= (md/mini-set-role e (role-logits) logits (fx* 4 vocab)) 0))
                                   (not (fx= (md/mini-set-role e (role-hist) hist (fx* 4 hlen)) 0))
                                   (not (fx= (md/mini-set-role e (role-mask) mask mb) 0))
-                                  (let ((rc (c-sp-logit-rules e hlen)))
+                                  (let ((rc (c-exec-logit-rules (md/mini-model e) hlen)))
                                     (and (md/check-rc "LOGIT_RULES" rc exp-rc)
                                          (or (not (fx= exp-rc 0)) (md/check-u8-exact "LOGIT_RULES" mask want mb))))))))))
-           (fc/xfree f14)
            (fc/xfree langs)
            (fc/xfree hist)
            (fc/xfree logits)
@@ -652,36 +691,32 @@
         ((or (fx< vocab 1) (fx> vocab 65536) (fx> nlang 128) (fx> hlen 1024))
          (md/bad-bounds "GRAMMAR"))
         (t
-         (let* ((f14 (fc/xalloc 56))
-                (langs (fc/xalloc (fx* 4 (if (fx> nlang 0) nlang 1))))
+         (let* ((langs (fc/xalloc (fx* 4 (if (fx> nlang 0) nlang 1))))
                 (hist (fc/xalloc (fx* 4 (if (fx> hlen 0) hlen 1))))
-                (outs (fc/xalloc 12))
-                (ok (and (not (= f14 0)) (not (= langs 0)) (not (= hist 0)) (not (= outs 0))
+                (outs (fc/xalloc 8))
+                (ok (and (not (= langs 0)) (not (= hist 0)) (not (= outs 0))
                          (md/read-u32s buf blen cur okp langs nlang)
                          (md/read-i32s buf blen cur okp hist hlen)
                          (progn
                            (md/mini-init e)
-                           (write-wm14 f14 multi eot sot prev nots blank fts tr tl 0 0 0 vocab nlang)
-                           (if (fx= (c-sp-set-wm e f14 langs) 0)
+                           (if (fx= (sp-set-wm e multi eot sot prev nots blank fts tr tl 0 0 0 vocab nlang langs) 0)
                              (md/bad-bounds "GRAMMAR")
-                             (progn
-                               (ffi-write-i32 outs 0 -1)
-                               (ffi-write-i32 outs 4 -1)
-                               (ffi-write-i32 outs 8 -1)
-                               (let* ((ok-got (c-sp-grammar e hist hlen outs (ffi-ptr-add outs 4) (ffi-ptr-add outs 8)))
-                                      (st (ffi-read-u32 outs 0))
-                                      (hn (ffi-read-i32 outs 4))
-                                      (acc (ffi-read-i32 outs 8)))
-                                 (if (and (fx= ok-got exp-ok) (fx= acc exp-ok)
-                                          (or (fx= exp-ok 0) (and (fx= st exp-st) (fx= hn exp-nots))))
-                                   t
-                                   (progn
-                                     (print-err (bytes-concat (list "[FAIL] GRAMMAR got ok=" (str ok-got)
-                                                                    " st=" (str st) " nots=" (str hn)
-                                                                    " want ok=" (str exp-ok) " st=" (str exp-st)
-                                                                    " nots=" (str exp-nots))))
-                                     nil)))))))))
-           (fc/xfree f14)
+                             (let* ((wm (c-sp-wm (md/mini-model e)))
+                                    (_z0 (ffi-write-i32 outs 0 0))
+                                    (_z1 (ffi-write-i32 outs 4 0))
+                                    (st (c-grammar-state wm hist hlen outs (ffi-ptr-add outs 4)))
+                                    (hn (ffi-read-i32 outs 4))
+                                    (acc (c-grammar-accept wm hist 0 hist hlen))
+                                    (ok-got (if (fx= st 4294967295) 0 1)))
+                               (if (and (fx= ok-got exp-ok) (fx= acc exp-ok)
+                                        (or (fx= exp-ok 0) (and (fx= st exp-st) (fx= hn exp-nots))))
+                                 t
+                                 (progn
+                                   (print-err (bytes-concat (list "[FAIL] GRAMMAR got ok=" (str ok-got)
+                                                                  " st=" (str st) " nots=" (str hn)
+                                                                  " want ok=" (str exp-ok) " st=" (str exp-st)
+                                                                  " nots=" (str exp-nots))))
+                                   nil))))))))
            (fc/xfree langs)
            (fc/xfree hist)
            (fc/xfree outs)
