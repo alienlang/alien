@@ -2538,13 +2538,13 @@
         (let* ((bd (xa-air-uiv2-wl-build a-js alive pnm-by-j dep-m (map) (map) nil))
                (dead-m (xa-air-uiv2-wl-run (nth 2 bd) alive (nth 0 bd) (nth 1 bd))))
           (xa-air-uiv2-wl-emit bps 0 h body-set blocks idom nil valtbl fn alive dead-m av-m dep-m edv only-pos nil))))))
-;; Single-pass O(I + D*P) header candidate scan + fixpoint selection.
-(def- xa-air-uiv2-pick-hdr (bps (h i64) bn body-set all-ks (blocks vec) idom valtbl fn cm0 (only-pos i64) inc-m)
+;; Single-pass O(I + D*P) header candidate scan + fixpoint selection (`arith-only` leaves constant-state FSM params boxed).
+(def- xa-air-uiv2-pick-hdr (bps (h i64) bn body-set all-ks (blocks vec) idom valtbl fn cm0 (only-pos i64) inc-m arith-only)
   (if (fx= (map-len cm0) 0) nil
     (let* ((pnm-m (xa-air-uiv2-pnm-map bps 0 cm0 (map)))
            (vb-m (car (xa-air-uiv2-scan-vb all-ks blocks pnm-m (map) (map)))))
       (if (fx= (map-len vb-m) 0) nil
-        (let ((pays-m (xa-air-uiv2-scan-pays all-ks blocks vb-m (map))))
+        (let ((pays-m (xa-air-uiv2-scan-pays all-ks blocks vb-m arith-only (map))))
           (if (fx= (map-len pays-m) 0) nil
             (let* ((su (xa-air-uiv2-su-blks blocks 0 (vec-len blocks) bn body-set pnm-m cm0 (map) (map) (map)))
                    (edv (xa-air-uiv2-join-inc-v (get inc-m bn) (xa-list-len bps))))
@@ -2573,9 +2573,10 @@
          (let* ((lr (xa-air-uiv2-loop-bfs bes preds-m (put (map) h t) (list h)))
                 (body-set (car lr))
                 (body-ks (cdr lr))
-                (hot-gc (xa-air-uiv2-body-hot-gc-p body-ks blocks))
+                (raw-gc (xa-air-uiv2-body-hot-gc-p body-ks blocks))
+                (hot-gc (and raw-gc (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))))
                 (cm0 (if hot-gc (map) (xa-air-uiv2-cand-pos bps 0 frefs valtbl only-pos excl-m (map))))
-                (sel (xa-air-uiv2-pick-hdr bps h bn body-set all-ks blocks idom valtbl fn cm0 only-pos inc-m)))
+                (sel (xa-air-uiv2-pick-hdr bps h bn body-set all-ks blocks idom valtbl fn cm0 only-pos inc-m raw-gc)))
            (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m)
              (xa-air-uiv2-apply-hdr fn blocks h bn body-ks sel valtbl idom euler f60-m))))
         (is-join

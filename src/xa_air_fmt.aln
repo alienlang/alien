@@ -2861,7 +2861,9 @@
         (let ((ins (get def-m base)))
           (and (not (null ins))
                (let ((op (xa-r23-op ins)) (as (xa-air-inst-args ins)))
-                 (or (equal op "l.zext")
+                 (or (and (equal op "l.zext") (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
+                          (let ((st (xa-air-v-val-type (xa-air-v-op-arg1 (car as)) vt)))
+                            (or (equal st "i1") (equal st "i8") (equal st "i16") (equal st "i32"))))
                      (and (equal op "l.and") (xa-r23-2p as)
                           (let ((k (xa-r23-i (cadr as)))) (and (numberp k) (fx>= k 0) (fx<= k 1073741824)))))))))))
 ;; Refine range map `rm0` across a branch comparing two `(l.shl _ 3)` values.
