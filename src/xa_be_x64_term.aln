@@ -2290,18 +2290,19 @@
       (xa-be-x64-cold-ord-grow blks (fx+ i 1) n cm (if add (put out bn t) out)))))
 
 ;; Partition the RA block order so non-entry `cold` blocks (and pure error/trap-only stubs) are deferred after hot blocks.
-(def xa-be-x64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
-  (let* ((n (xa-air-v-nblks blks)) (cm (xa-be-x64-cold-ord-set blks n bjoin-m)))
-    (xa-be-x64-partition-cold-loop ord blks cm hot-acc cold-acc)))
-
-;; Linear partition of `ord` against cold-block set `cm`.
-(def- xa-be-x64-partition-cold-loop (ord blks cm hot-acc cold-acc)
-  (if (null ord)
-    (xa-append-fast (reverse hot-acc) (reverse cold-acc))
+(def xa-be-x64-partition-cold-pair (ord blks bjoin-m hot-acc cold-acc)
+  (xa-be-x64-partition-cold-pair-loop ord blks (xa-be-x64-cold-ord-set blks (xa-air-v-nblks blks) bjoin-m) hot-acc cold-acc))
+;; Split block order `ord` into `(hot-ord . cold-ord)` using cold block set `cm`.
+(def- xa-be-x64-partition-cold-pair-loop (ord blks cm hot-acc cold-acc)
+  (if (null ord) (cons (reverse hot-acc) (reverse cold-acc))
     (let* ((bid (car ord)) (blk (xa-air-v-blk-at blks bid)))
       (if (has cm (xa-air-blk-name blk))
-        (xa-be-x64-partition-cold-loop (cdr ord) blks cm hot-acc (cons bid cold-acc))
-        (xa-be-x64-partition-cold-loop (cdr ord) blks cm (cons bid hot-acc) cold-acc)))))
+        (xa-be-x64-partition-cold-pair-loop (cdr ord) blks cm hot-acc (cons bid cold-acc))
+        (xa-be-x64-partition-cold-pair-loop (cdr ord) blks cm (cons bid hot-acc) cold-acc)))))
+;; Partition `ord` into a flat list with all cold/trap blocks deferred to the tail.
+(def xa-be-x64-partition-cold-order-ex (ord blks bjoin-m hot-acc cold-acc)
+  (let ((pr (xa-be-x64-partition-cold-pair ord blks bjoin-m hot-acc cold-acc)))
+    (xa-append-fast (car pr) (cdr pr))))
 
 ;; Reserve one contiguous label range in block order, exactly as advancing xa-cmod-label once per block.
 (def xa-be-x64-reserve-blk-lbls (n cmod)
