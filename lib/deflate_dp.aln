@@ -33,7 +33,8 @@
   (defmacro utok-lit (b) `(fxor (fxshl ,b 23) 245760))
 
   ;; Computes 17-bit 4-byte hash slot in hp[65536..196607] (131K head -> 0.25 load factor, half collisions, 0-BCE!).
-  (defmacro h4-slot (w64) `(fx+ 65536 (u64-fx (u64-shr (u64* ,w64 (u64 11400714782827872256)) 47) 131071)))
+  (defmacro h4-slot (w64)
+    `(fx+ 65536 (fxand (u64-fx (u64-shr (u64* ,w64 (u64 11400714782827872256)) 47) 131071) 131071)))
 
   ;; Computes 13-bit 3-byte hash slot in hp3[32768..40959] (K=32768 -> 0-BCE).
   (defmacro h3-slot (k32) `(fx+ 32768 (fxand (fxshr (fx* (fxand ,k32 16777215) 2654435761) 19) 8191)))
@@ -69,7 +70,18 @@
             (__xv (if (u64= __x0 0) ,x1 __x0)))
        (fx+ __z (fxshr (i64-ctz __xv) 3))))
 
-  ;; Tiny 1-step u64 match length (4..11 inline at -O2 via AIR-H, shared leaf at -Os; calls ml4-long when >= 12).
+  ;; Inline 0-call 36B match length for confirmed >= 4B match at (p, q); uses distinct temp names to avoid caller shadowing.
+  (defmacro ml-in36 (s p q)
+    `(let* ((__mp ,p) (__mq ,q)
+            (__m0 (u64-xor (bytes-u64-at ,s (fx+ __mp 4)) (bytes-u64-at ,s (fx+ __mq 4))))
+            (__m1 (u64-xor (bytes-u64-at ,s (fx+ __mp 12)) (bytes-u64-at ,s (fx+ __mq 12)))))
+       (if (not (u64= (u64-or __m0 __m1) 0))
+         (fx+ 4 (ctz16 __m0 __m1))
+         (let* ((__m2 (u64-xor (bytes-u64-at ,s (fx+ __mp 20)) (bytes-u64-at ,s (fx+ __mq 20))))
+                (__m3 (u64-xor (bytes-u64-at ,s (fx+ __mp 28)) (bytes-u64-at ,s (fx+ __mq 28)))))
+           (if (not (u64= (u64-or __m2 __m3) 0)) (fx+ 20 (ctz16 __m2 __m3)) 36)))))
+
+  ;; Tiny 1-step u64 match length (used by cold binary/fallback paths).
   (def- ml4-lean ((s str) (p i64) (q i64)) -> i64
     (let ((x0 (u64-xor (bytes-u64-at s (fx+ p 4)) (bytes-u64-at s (fx+ q 4)))))
       (if (not (u64= x0 0))
@@ -176,8 +188,8 @@
              ((t1 !i32-vec) (i32-vec-set (i32-vec-set hp3 (fxand q 32767) o3) h3 v0)))
         (build-links-3! s t1 (fx+ q 1) bend))))
 
-  ;; 100% CALL-FREE, 0-BCE, 0-SPILL, 4x-unrolled MLP-pipelined tail-chain hit scanner over prev[0..65535] (hoists k32!).
-  ;; Overlaps prev[c-1] pointer chase with s[c-d1] match compare on EVERY hop (2x MLP!) and drops dead k32<0 guard.
+  ;; 100% CALL-FREE, 0-BCE, 0-SPILL, 4x-unrolled MLP-pipelined tail-chain hit scanner over prev[0..65535].
+  ;; Skips dead c5 load when d1-hops < 5120 (final chunk) and drops redundant 1048575 mask!
   (def- tj-scan-hit ((s str) (prev &i32-vec) (cand i64) (min-cand i64) (d1-hops i64) (k32 i64)) -> i64
     (if (fx< cand min-cand)
       0
@@ -196,12 +208,13 @@
                   (cond
                     ((fx= (bytes-u32-at s (fx- c3 d1)) k32) c3)
                     ((fx< c4 min-cand) 0)
+                    ((fx= (bytes-u32-at s (fx- c4 d1)) k32) c4)
+                    ((fx< d1-hops 5120) 0)
                     (t
                      (let ((c5 (i32-vec-ref prev (fxand (fx- c4 1) 65535))))
-                       (cond
-                         ((fx= (bytes-u32-at s (fx- c4 d1)) k32) c4)
-                         ((or (fx< c5 min-cand) (fx< d1-hops 5120)) 0)
-                         (t (tj-scan-hit s prev c5 min-cand (fxand (fx- d1-hops 4096) 1048575) k32)))))))))))))))
+                       (if (fx< c5 min-cand)
+                         0
+                         (tj-scan-hit s prev c5 min-cand (fx- d1-hops 4096) k32))))))))))))))
 
   ;; Lean 6-param NOGC fallback chain search on prev[0..65535] when tail anchor is RLE or at chunk boundary.
   (def- tj-fallback ((s str) (prev &i32-vec) (cand i64) (pos i64) (bc i64) (k32 i64)) -> i64
@@ -218,7 +231,7 @@
           (cond
             ((and (fx= (bytes-u32-at s (fx+ p off)) (bytes-u32-at s (fx+ pos off)))
                   (fx= (bytes-u32-at s p) k32))
-             (let* ((ml (ml4-lean s p pos))
+             (let* ((ml (ml-in36 s p pos))
                     (win (beats-m? ml d bl bd))
                     (bl1 (if win ml bl)) (bd1 (if win d bd)))
                (if (or (fx>= bl1 36) (fx<= hops 1) (fx< nxt min-c))
@@ -230,7 +243,7 @@
              (if (fx> bd 0) (fxor (fxshl bl 16) bd) 0))
             (t (tj-fallback s prev nxt pos (fx- bc 33554432) k32)))))))
 
-  ;; Lean 6-param hit-only refinement loop using ml4-lean (ONLY entered on real k32 hits; built >= pos+34 guarantees na in-bounds!).
+  ;; Lean 6-param hit-only refinement loop using ml-in36 (ONLY entered on real k32 hits; built >= pos+34 guarantees na in-bounds!).
   ;; bc = bd(0..15) | bl(16..24) | hops(25..34) | delta(35..43).
   (def- tj-on-hit ((s str) (prev &i32-vec) (hc i64) (pos i64) (bc i64) (k32 i64)) -> i64
     (let* ((delta (fxand (fxshr bc 35) 511))
@@ -244,7 +257,7 @@
            (c-next (i32-vec-ref prev (fxand pt 65535))))
       (cond
         ((and (not (fx= d bd)) (fx= (bytes-u32-at s pt) (bytes-u32-at s anc)))
-         (let* ((ml (ml4-lean s p pos))
+         (let* ((ml (ml-in36 s p pos))
                 (win (beats-m? ml d bl bd))
                 (bl1 (if win ml bl)) (bd1 (if win d bd)))
            (if (or (fx>= bl1 36) (fx<= hops 1))
@@ -291,22 +304,23 @@
              (fxor (fxshl __bl 16) __bd)
              (let* ((__d1 (fx+ __del 1))
                     (__c1 (i32-vec-ref ,prev (fxand (fx- __c0 1) 65535)))
-                    (__hit (if (fx= (bytes-u32-at ,s (fxand (fx- __c0 __d1) 536870911)) __k32)
+                    (__hit (if (fx= (bytes-u32-at ,s (fx- __c0 __d1)) __k32)
                              __c0
                              (if (fx< __c1 __mc) 0
-                               (let ((__c2 (i32-vec-ref ,prev (fxand (fx- __c1 1) 65535))))
-                                 (if (fx= (bytes-u32-at ,s (fxand (fx- __c1 __d1) 536870911)) __k32)
-                                   __c1
-                                   (if (or (fx< __c2 __mc) (fx<= __hops 2)) 0
-                                     (tj-scan-hit ,s ,prev __c2 __mc
-                                                  (fxor __d1 (fxshl (fx- __hops 2) 10)) __k32))))))))
+                               (if (fx= (bytes-u32-at ,s (fx- __c1 __d1)) __k32)
+                                 __c1
+                                 (if (fx<= __hops 2) 0
+                                   (let ((__c2 (i32-vec-ref ,prev (fxand (fx- __c1 1) 65535))))
+                                     (if (fx< __c2 __mc) 0
+                                       (tj-scan-hit ,s ,prev __c2 __mc
+                                                    (fxor __d1 (fxshl (fx- __hops 2) 10)) __k32)))))))))
                (if (fx= __hit 0)
                  (fxor (fxshl __bl 16) __bd)
                  (let* ((__pt (fx- __hit 1))
                         (__d (fx- __anc __pt))
                         (__cn (i32-vec-ref ,prev (fxand __pt 65535))))
-                   (if (and (not (fx= __d __bd)) (fx= (bytes-u32-at ,s (fxand __pt 536870911)) __t32))
-                     (let* ((__ml (ml4-lean ,s (fx- __pt __del) __pos))
+                   (if (and (not (fx= __d __bd)) (fx= (bytes-u32-at ,s __pt) __t32))
+                     (let* ((__ml (ml-in36 ,s (fx- __pt __del) __pos))
                             (__win (beats-m-nz? __ml __d __bl __bd))
                             (__bl1 (if __win __ml __bl)) (__bd1 (if __win __d __bd)))
                        (if (or (fx>= __bl1 36) (fx<= __hops 1))
@@ -380,18 +394,18 @@
        (if (fx< __c0 __mc) 0
          (let* ((__k (bytes-u32-at ,s __pos)) (__d1 (fx+ __del 1))
                 (__c1 (i32-vec-ref ,prev (fxand (fx- __c0 1) 65535)))
-                (__hc (if (fx= (bytes-u32-at ,s (fxand (fx- __c0 __d1) 536870911)) __k)
+                (__hc (if (fx= (bytes-u32-at ,s (fx- __c0 __d1)) __k)
                         __c0
                         (if (fx< __c1 __mc) 0
                           (let ((__c2 (i32-vec-ref ,prev (fxand (fx- __c1 1) 65535))))
-                            (if (fx= (bytes-u32-at ,s (fxand (fx- __c1 __d1) 536870911)) __k)
+                            (if (fx= (bytes-u32-at ,s (fx- __c1 __d1)) __k)
                               __c1
-                              (if (and (fx>= __c2 __mc) (fx= (bytes-u32-at ,s (fxand (fx- __c2 __d1) 536870911)) __k))
+                              (if (and (fx>= __c2 __mc) (fx= (bytes-u32-at ,s (fx- __c2 __d1)) __k))
                                 __c2 0)))))))
            (if (fx= __hc 0) 0
              (let ((__pt (fx- __hc 1)) (__p (fx- __hc __d1)))
-               (if (fx= (bytes-u32-at ,s (fxand __pt 536870911)) (bytes-u32-at ,s __anc))
-                 (let ((__ml (ml4-lean ,s __p __pos)) (__d (fx- __anc __pt)))
+               (if (fx= (bytes-u32-at ,s __pt) (bytes-u32-at ,s __anc))
+                 (let ((__ml (ml-in36 ,s __p __pos)) (__d (fx- __anc __pt)))
                    (if (beats-m-nz? __ml __d __pl ,pd) (fxor (fxshl __ml 16) __d) 0))
                  0)))))))
 
@@ -404,7 +418,7 @@
          (let ((__p (fx- __c0 (fx+ __del 1))))
            (if (and (fx= (bytes-u32-at ,s __p) (bytes-u32-at ,s __n2))
                     (fx= (bytes-u32-at ,s (fx- __c0 1)) (bytes-u32-at ,s __a2)))
-             (let ((__ml (ml4-lean ,s __p __n2)))
+             (let ((__ml (ml-in36 ,s __p __n2)))
                (if (fx>= __ml (fx+ ,pl 2)) (fxor (fxshl __ml 16) (fx- __n2 __p)) 0))
              0)))))
 
@@ -437,14 +451,21 @@
                  ;; Single-branch h0 resolution: computes (bl0 << 16) | bd0 directly with zero h0 spill or second h0 test!
                  (m0 (if (u64= (u64-and x0 4294967295) 0)
                        (let* ((x1 (u64-xor (bytes-u64-at s (fx+ p0 8)) (bytes-u64-at s (fx+ i 8))))
-                              (bl0 (if (not (u64= (u64-or x0 x1) 0)) (ctz16 x0 x1) (ml4-long s (fx+ p0 8) (fx+ i 8) 16))))
+                              (bl0 (if (not (u64= (u64-or x0 x1) 0))
+                                     (ctz16 x0 x1)
+                                     (let* ((x2 (u64-xor (bytes-u64-at s (fx+ p0 16)) (bytes-u64-at s (fx+ i 16))))
+                                            (x3 (u64-xor (bytes-u64-at s (fx+ p0 24)) (bytes-u64-at s (fx+ i 24)))))
+                                       (if (not (u64= (u64-or x2 x3) 0))
+                                         (fx+ 16 (ctz16 x2 x3))
+                                         (let ((x4 (fxxor (bytes-u32-at s (fx+ p0 32)) (bytes-u32-at s (fx+ i 32)))))
+                                           (if (fx= x4 0) 36 (fx+ 32 (fxshr (i64-ctz x4) 3)))))))))
                          (fxor (fxshl bl0 16) (fx- i p0)))
                        (let* ((c2 (i32-vec-ref prev (fxand p0 65535)))
                               (p1 (cond
                                     ((fx< c2 mc) -1)
                                     ((fx= (bytes-u32-at s (fxand (fx- c2 1) 536870911)) k32) (fx- c2 1))
-                                    (t (find-hit4 s prev (i32-vec-ref prev (fxand (fx- c2 1) 65535)) mc k32 14)))))
-                         (if (fx< p1 0) 0 (fxor (fxshl (ml4-lean s p1 i) 16) (fx- i p1)))))))
+                                    (t (find-hit4 s prev (i32-vec-ref prev (fxand (fx- c2 1) 65535)) (if (fx> i 32767) (fx- i 32767) 1) k32 14)))))
+                         (if (fx< p1 0) 0 (fxor (fxshl (ml-in36 s p1 i) 16) (fx- i p1)))))))
             (if (fx= m0 0)
               (scan-chunk-txt! s (i32-vec-set w (fxand ns 32767) (utok-lit (fxand k32 255)))
                                prev (fx+ i 1) (fx+ ns 1) bend)

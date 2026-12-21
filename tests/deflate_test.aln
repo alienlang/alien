@@ -3788,12 +3788,29 @@
                          (w8-rt-ok? (w8-edge-buf 65 193 60 1))
                          (w8-rt-ok? (w8-edge-buf 65 258 60 1))))
          (ok-mix (w8-rt-ok? (cat (w8-edge-buf 250 18 1800 12) (w8-edge-buf 200 144 350 1) (w8-edge-buf 6 6 2000 1))))
-         (ok-e0 (w8-e0-zero-reject?)))
+         (ok-e0 (w8-e0-zero-reject?))
+         (ok-l6-eof (w8-l6-eof-match-ok? 40 56))
+         (ok-l1-long (w8-rt-ok? (w8-edge-buf 120 48 600 14))))
     (->> tl
       (check "fused-inf w8 Mode-0 1x32B ymm ln<=min(31,dist) & overlap boundaries (>=512B fused entry)" ok-m0-edge)
       (check "fused-inf w8 Mode-1 10b 0-and shrx, db 17..64 clamp & 64..258B zmm boundaries (>=512B fused entry)" ok-m1-zmm)
       (check "fused-inf w8 Mode-0/1/2 multi-block combined roundtrip (str & into!)" ok-mix)
-      (check "fused-inf w8 tail-step! rejects incomplete secondary litlen e0==0 with st=7" ok-e0))))
+      (check "fused-inf w8 tail-step! rejects incomplete secondary litlen e0==0 with st=7" ok-e0)
+      (check "deflate l6 w8 >=32B match near EOF (n-56..n-40) str & into! roundtrip" ok-l6-eof)
+      (check "deflate l1 w8 scan-direct-run O(1) stack on long-match-heavy input" ok-l1-long))))
+
+;; Verifies L6 medium-repeat text with >=32B matches placed at every offset i = n - tail for tail in [lo..hi].
+(def- w8-l6-eof-match-ok? ((tail i64) (hi i64)) -> bool
+  (if (fx> tail hi) t
+    (let* ((base (w8-edge-buf 300 12 2400 10))
+           (pat "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+           (pad (sub base 0 (fx- tail 36)))
+           (s (cat (cat base pat) (cat "1234567890" (cat pat pad))))
+           (c6 (z/deflate-compress-level s 6))
+           ((o6 !u8-vec) (z/deflate-decompress-into! c6 (u8-vec-make (fx+ (len s) 328) 0) (fx+ (len s) 1024)))
+           (n6 (z/deflate-into-len o6))
+           (ok (and (ok-is (z/deflate-decompress c6) s) (fx= n6 (len s)) (equal (dh/tvec->str o6 n6) s))))
+      (if ok (w8-l6-eof-match-ok? (fx+ tail 1) hi) nil))))
 
 ;; Pure suite entry.
 (def main () -> str
