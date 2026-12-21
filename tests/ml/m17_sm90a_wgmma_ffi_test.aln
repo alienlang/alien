@@ -170,8 +170,8 @@
       nil)
     ok))
 
-;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and test_rt_sm90a_wgmma.
-(def- build-c-artifacts! ((cc str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and Pure-Alien m17_sm90a_wgmma_cabi_test.
+(def- build-c-artifacts! ((cc-cmd (list str)) (alien-bin str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
   (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
          (env-lib (if (stringp raw-lib) raw-lib ""))
          (reuse-lib (and (fx> (len env-lib) 0)
@@ -180,7 +180,8 @@
          (_mk (if reuse-lib nil (sh/exec-cmd (list "mkdir" "-p" lib-dir) "")))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join tmp "mock_libcuda.so"))
-         (test-bin (sh/path-join tmp "test_rt_sm90a_wgmma"))
+         (test-obj (sh/path-join tmp "m17_sm90a_wgmma_cabi_test.o"))
+         (test-bin (sh/path-join tmp "m17_sm90a_wgmma_cabi_test"))
          (ok-hsoc (if reuse-lib
                     t
                     (run-step! "emit Hopper SoC PTX overlay"
@@ -192,31 +193,162 @@
                 t
                 (and ok-hsoc
                      (run-step! "build libalien_ml_rt.so"
-                                (append (list cc "-O2")
-                                        (append (c-flags)
-                                                (append (list "-DALIEN_ML_WITH_HOPPER_SOC"
-                                                              "-DRT_HSOC_HAVE_GENERATED_PTX"
-                                                              "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                                              (cat "-I" ptx-dir) "-Iext/ml"
-                                                              "-fPIC" "-shared" "-fvisibility=hidden"
-                                                              "ext/ml/alien_ml_rt_lib.c"
-                                                              "ext/ml/rt_cuda_hopper_soc.c"
-                                                              "-o" so-path)
-                                                        (c-libs))))
+                                (append cc-cmd
+                                        (append (list "-O2")
+                                                (append (c-flags)
+                                                        (append (list "-DALIEN_ML_WITH_HOPPER_SOC"
+                                                                      "-DRT_HSOC_HAVE_GENERATED_PTX"
+                                                                      "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                                                      (cat "-I" ptx-dir) "-Iext/ml"
+                                                                      "-fPIC" "-shared" "-fvisibility=hidden"
+                                                                      "ext/ml/alien_ml_rt_lib.c"
+                                                                      "ext/ml/rt_cuda_hopper_soc.c"
+                                                                      "-o" so-path)
+                                                                (c-libs)))))
                                 nil nil))))
          (ok2 (run-step! "build mock_libcuda.so"
-                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
+                         (append cc-cmd
+                                 (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                       "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm"))
                          nil nil))
-         (ok3 (run-step! "build test_rt_sm90a_wgmma"
-                         (append (list cc "-O2")
-                                 (append (c-flags)
-                                         (append (list "-Iext/ml" "ext/ml/test_rt_sm90a_wgmma.c"
-                                                       "-L" lib-dir "-lalien_ml_rt"
-                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
-                                                 (c-libs))))
-                         nil nil)))
+         (ok3a (run-step! "compile Pure-Alien m17_sm90a_wgmma_cabi_test.aln"
+                          (list alien-bin "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/m17_sm90a_wgmma_cabi_test.aln"
+                                "--out-obj" test-obj)
+                          nil nil))
+         (ok3 (and ok3a
+                   (run-step! "link Pure-Alien m17_sm90a_wgmma_cabi_test"
+                              (append cc-cmd
+                                      (append (list test-obj "-L" lib-dir "-lalien_ml_rt"
+                                                    (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
+                                              (c-libs)))
+                              nil nil))))
     (cons (and ok1 ok2 ok3) (list lib-dir mock-cu test-bin))))
+
+;; Returns minimal C11 probe verifying static inline rt_cuda_sm90a_dense_bshd_attn_fwd host guards.
+(def- dense-bshd-guard-probe-src () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <math.h>"
+      "#include <stdbool.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#define ALIEN_ML_RT_COMMON_H"
+      "typedef int CUresult; typedef int CUdevice; typedef void *CUcontext;"
+      "typedef uint64_t CUdeviceptr; typedef void *CUmodule; typedef void *CUfunction; typedef void *CUstream;"
+      "#define CUDA_SUCCESS 0"
+      "typedef struct { bool is_cuda, poisoned; uint64_t cuda_launches;"
+      "  struct { bool loaded, is_mock, is_capturing, capture_stuck; CUdevice dev; CUcontext ctx;"
+      "    void *dl_handle; CUstream stream; void *sm90a_wgmma; CUmodule hsoc_rms_mod;"
+      "    CUfunction hsoc_rms_d8192, hsoc_rms_gen; int8_t hsoc_rms_state;"
+      "    uint64_t hsoc_rms_launches, hsoc_gg_launches, hsoc_fa3_bf16_launches, hsoc_fa3_fp8_launches;"
+      "    uint64_t legacy_gg_tma_launches, legacy_gg_fb_launches, legacy_fa3_bf16_launches, legacy_fa3_fp8_launches;"
+      "    CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);"
+      "    CUresult (*cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, void *, void **);"
+      "    CUresult (*cuModuleUnload)(CUmodule);"
+      "    CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *);"
+      "    CUresult (*cuFuncSetAttribute)(CUfunction, int, int);"
+      "    CUresult (*cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);"
+      "  } cu; } RtState;"
+      "#define RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE 1"
+      "static inline bool rt_cublas_defer_stuck_handle(void *h) { (void)h; return true; }"
+      "#include \"rt_cuda_sm90a_wgmma.h\""
+      "static int g_tmap = 0;"
+      "static CUresult fk_tmap(void *m,int dt,uint32_t rk,void *a,const uint64_t *gd,const uint64_t *gs,const uint32_t *bx,const uint32_t *es,int il,int sw,int l2,int oob){"
+      "  (void)m;(void)dt;(void)rk;(void)a;(void)gd;(void)gs;(void)bx;(void)es;(void)il;(void)sw;(void)l2;(void)oob; g_tmap++; return RT_SM90_CUDA_EINVAL; }"
+      "#define CK(c) do { if (!(c)) { fprintf(stderr, \"FAIL %d: %s\\n\", __LINE__, #c); return 1; } } while (0)"
+      "int main(void) {"
+      "  RtState st; RtSm90WgmmaState ws; memset(&st,0,sizeof(st)); memset(&ws,0,sizeof(ws));"
+      "  ws.initialized=true; ws.has_sm90a=true; ws.num_sms=132; ws.fn_tmap_encode=fk_tmap;"
+      "  CUdeviceptr q=0x10000ULL,k=0x20000ULL,v=0x30000ULL,o=0x40000ULL,l=0x50000ULL,n=0x60000ULL;"
+      "  g_tmap=0; CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1024,2097152,128,256,1,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE); CK(g_tmap==0);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1,2147483647LL,128,256,256,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,2,1073741823LL,128,128,128,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE); CK(g_tmap==0);"
+      "  (void)rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1,2147483520LL,128,128,128,0.08838835f,0); CK(g_tmap==1);"
+      "  g_tmap=0; CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1,2147483648LL,128,1,1,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1,128,2147483648LL,1,1,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,10000000000LL,10000000000LL,128,1,1,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1,128,128,8,1,NAN,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1,128,128,8,1,INFINITY,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o+1,l,n,1,128,128,8,1,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l+2,n,1,128,128,8,1,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE);"
+      "  CK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n+4,1,128,128,8,1,0.08838835f,0)==RT_SM90_CUDA_INELIGIBLE); CK(g_tmap==0);"
+      "  (void)rt_cuda_sm90a_dense_bshd_attn_fwd(&st,&ws,q,k,v,o,l,n,1,128,128,8,1,0.08838835f,0); CK(g_tmap==1);"
+      "  puts(\"[PASS] rt_cuda_sm90a_dense_bshd_attn_fwd host guards (nwork wrap, int64 ovf, scale, align)\"); return 0; }")
+    "\n"))
+
+;; Splits a POSIX shell-quoted flag string into words in O(N) via affine !strbuf
+;; (honoring '...', "...", \ escapes, and \<newline> line continuations).
+(def- split-sh-loop ((txt str) (i i64) (n i64) (q i64) (has-tok bool) (cur !strbuf) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (if has-tok (cons (strbuf-to-str cur) acc) acc))
+    (let ((ch (byte txt i)))
+      (cond
+        ((fx= q 1)
+         (if (fx= ch 39)
+           (split-sh-loop txt (fx+ i 1) n 0 t cur acc)
+           (split-sh-loop txt (fx+ i 1) n 1 t (strbuf-push-byte! cur ch) acc)))
+        ((fx= q 2)
+         (cond
+           ((fx= ch 34) (split-sh-loop txt (fx+ i 1) n 0 t cur acc))
+           ((and (fx= ch 92) (fx< (fx+ i 1) n))
+            (let ((nx (byte txt (fx+ i 1))))
+              (cond
+                ((fx= nx 10) (split-sh-loop txt (fx+ i 2) n 2 t cur acc))
+                ((or (fx= nx 34) (fx= nx 92) (fx= nx 36) (fx= nx 96))
+                 (split-sh-loop txt (fx+ i 2) n 2 t (strbuf-push-byte! cur nx) acc))
+                (t (split-sh-loop txt (fx+ i 1) n 2 t (strbuf-push-byte! cur ch) acc)))))
+           (t (split-sh-loop txt (fx+ i 1) n 2 t (strbuf-push-byte! cur ch) acc))))
+        ((or (fx= ch 32) (fx= ch 9) (fx= ch 10) (fx= ch 13))
+         (if has-tok
+           (let ((tok (strbuf-to-str cur))
+                 ((nsb !strbuf) (strbuf-new 32)))
+             (split-sh-loop txt (fx+ i 1) n 0 nil nsb (cons tok acc)))
+           (split-sh-loop txt (fx+ i 1) n 0 nil cur acc)))
+        ((fx= ch 39) (split-sh-loop txt (fx+ i 1) n 1 t cur acc))
+        ((fx= ch 34) (split-sh-loop txt (fx+ i 1) n 2 t cur acc))
+        ((and (fx= ch 92) (fx< (fx+ i 1) n))
+         (let ((nx (byte txt (fx+ i 1))))
+           (if (fx= nx 10)
+             (split-sh-loop txt (fx+ i 2) n 0 has-tok cur acc)
+             (split-sh-loop txt (fx+ i 2) n 0 t (strbuf-push-byte! cur nx) acc))))
+        (t (split-sh-loop txt (fx+ i 1) n 0 t (strbuf-push-byte! cur ch) acc))))))
+
+;; Tokenizes a shell-quoted compiler command or flag list in linear O(N) time.
+(def- split-shell-words ((txt str)) -> (list str)
+  (let (((sb !strbuf) (strbuf-new 32)))
+    (split-sh-loop txt 0 (len txt) 0 nil sb nil)))
+
+;; Splits an optional compiler flag string from env var key into a shell-unquoted token list.
+(def- env-flags ((key str)) -> (list str) (!io !exec)
+  (let ((v (sh/getenv key)))
+    (if (and (stringp v) (fx> (len (s/trim v)) 0)) (split-shell-words v) nil)))
+
+;; Compiles and runs the rt_cuda_sm90a_dense_bshd_attn_fwd static-inline host guard probe
+;; honoring multiword WGMMA_CC and WGMMA_{CPPFLAGS,CFLAGS,LDFLAGS,LDLIBS} for sanitizer parity.
+(def- run-dense-bshd-guard-probe! ((cc-cmd (list str)) (tmp str) (ptx-dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmp "dense_bshd_guards.c"))
+         (bin (sh/path-join tmp "dense_bshd_guards"))
+         (_w (write-file src (dense-bshd-guard-probe-src)))
+         (inc-ml (if (sh/file-p "rt_cuda_sm90a_wgmma.h") "-I." "-Iext/ml"))
+         (cppf (env-flags "WGMMA_CPPFLAGS"))
+         (cf (let ((e (env-flags "WGMMA_CFLAGS"))) (if (null e) (list "-O2") e)))
+         (ldf (env-flags "WGMMA_LDFLAGS"))
+         (ldlibs (env-flags "WGMMA_LDLIBS"))
+         (cmd (append cc-cmd
+                      (append cppf
+                              (append cf
+                                      (append (c-flags)
+                                              (append (list "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                                            (cat "-I" ptx-dir) inc-ml)
+                                                      (append ldf
+                                                              (append (list src "-o" bin "-lm")
+                                                                      ldlibs))))))))
+         (ok1 (run-step! "build dense_bshd_attn host guard probe" cmd nil nil)))
+    (and ok1 (run-step! "run dense_bshd_attn host guard probe" (list bin) nil t))))
 
 ;; Alien source for the --link-exe driver testing ml.cuda_sm90a_wgmma end-to-end.
 (def- alien-driver-source-p1 () -> (list str)
@@ -2224,7 +2356,7 @@
         "ALIEN_ML_ENABLE_SM90A_WGMMA="))
 
 ;; Compiles and executes the Alien --link-exe driver testing ml.cuda_sm90a_wgmma and the raw odd-N + jagged-attn guard probe.
-(def- run-alien-driver! ((cc str) (alien-bin str) (lib-dir str) (mock-cu str) (ptx-dir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- run-alien-driver! ((cc-cmd (list str)) (alien-bin str) (lib-dir str) (mock-cu str) (ptx-dir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmp "m17_sm90a_wgmma_ffi_driver.aln"))
          (bin (sh/path-join tmp "m17_sm90a_wgmma_ffi_driver"))
          (psrc (sh/path-join tmp "live_wgmma_unaligned_probe.c"))
@@ -2285,9 +2417,10 @@
                       eok)))
          (ok3 (and ok2b
                    (run-step! "build 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe"
-                              (list cc "-O2" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
-                                    psrc "-o" pbin "-L" lib-dir "-lalien_ml_rt"
-                                    (cat "-Wl,-rpath," lib-dir) "-ldl" "-lm" "-lpthread")
+                              (append cc-cmd
+                                      (list "-O2" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+                                            psrc "-o" pbin "-L" lib-dir "-lalien_ml_rt"
+                                            (cat "-Wl,-rpath," lib-dir) "-ldl" "-lm" "-lpthread"))
                               nil nil)))
          (ok4 (and ok3
                    (let* ((mr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
@@ -2339,15 +2472,25 @@
                lok))))
     ok5))
 
-;; Runs C + mock CUDA/gating/capture + Alien FFI WGMMA suites in an isolated temp directory.
+;; Runs dense_bshd host guard probe only when WGMMA_DENSE_PROBE_DIR is set,
+;; or C + mock CUDA/gating/capture + Alien FFI WGMMA suites in an isolated temp directory otherwise.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+  (let* ((env-cc (sh/getenv "WGMMA_CC"))
+         (cc-cmd (if (and (stringp env-cc) (fx> (len (s/trim env-cc)) 0))
+                   (split-shell-words env-cc)
+                   (let ((w (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+                     (if (stringp w) (list w) nil))))
+         (probe-dir (sh/getenv "WGMMA_DENSE_PROBE_DIR"))
          (env-alien (sh/getenv "ALIEN_BIN"))
          (alien-bin (if (and (stringp env-alien) (fx> (len env-alien) 0)) env-alien "build/alien")))
     (cond
-      ((null cc)
+      ((null cc-cmd)
        (tk/skip-suite! "m17_sm90a_wgmma_ffi_test" "no C compiler found")
        0)
+      ((and (stringp probe-dir) (fx> (len probe-dir) 0))
+       (let ((ok (run-dense-bshd-guard-probe! cc-cmd probe-dir probe-dir)))
+         (check! "dense_bshd_attn host guard probe failed" ok)
+         0))
       (t
        (sh/with-temp-dir
          "m17_sm90a_wgmma_ffi"
@@ -2360,18 +2503,20 @@
                                            "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
                                      (list (cons "TMPDIR" canon-tmp)) nil))
                   (_pin (if ok-ptx (ptx-nan-pin! ptx-dir) nil))
-                  (built (if ok-ptx (build-c-artifacts! cc tmp ptx-dir) (cons nil (list "" "" ""))))
+                  (built (if ok-ptx (build-c-artifacts! cc-cmd alien-bin tmp ptx-dir) (cons nil (list "" "" ""))))
                   (ok-build (car built))
                   (paths (cdr built))
                   (lib-dir (at paths 0))
                   (mock-cu (at paths 1))
                   (test-bin (at paths 2))
                   (ok-c (and ok-build
-                             (run-step! "run test_rt_sm90a_wgmma (CPU + Mock CUDA/gating/capture)"
+                             (run-step! "run Pure-Alien m17_sm90a_wgmma_cabi_test (CPU + Mock CUDA/gating/capture)"
                                         (list test-bin mock-cu)
-                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
+                                              (cons "WGMMA_TEST_TMPDIR" canon-tmp))
                                         t)))
-                  (ok-aln (and ok-build (run-alien-driver! cc alien-bin lib-dir mock-cu ptx-dir tmp))))
-             (check! "m17_sm90a_wgmma_ffi_test failed" (and ok-c ok-aln))
+                  (ok-grd (and ok-c (run-dense-bshd-guard-probe! cc-cmd tmp ptx-dir)))
+                  (ok-aln (and ok-grd (run-alien-driver! cc-cmd alien-bin lib-dir mock-cu ptx-dir tmp))))
+             (check! "m17_sm90a_wgmma_ffi_test failed" (and ok-c ok-grd ok-aln))
              (print "M17_SM90A_WGMMA_FFI_OK")
              0)))))))
