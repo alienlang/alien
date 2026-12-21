@@ -1173,14 +1173,14 @@
                              (ipg (car ir))
                              (p2 (cdr ir)))
                         (cond
-                          ((fx< ipg 0) -1)
+                          ((or (fx< ipg 0) (fx> ipg 65536)) -1)
                           ((fx= (fxand fl 1) 0)
                            (if (fx= p2 end) (sh-wasm-mem-go s end n ipg) -1))
                           (t
                            (let* ((mr (sh-uleb32-go s p2 end 0 0 0))
                                   (mpg (car mr))
                                   (p3 (cdr mr)))
-                             (if (or (fx< mpg 0) (not (fx= p3 end))) -1
+                             (if (or (fx< mpg ipg) (fx> mpg 65536) (not (fx= p3 end))) -1
                                (sh-wasm-mem-go s end n ipg))))))))))))))))))
 
 ;; Validate Wasm v1 binary Memory section and return initial memory bytes (init_pages * 65536) or -1 on format error.
@@ -1212,11 +1212,29 @@
 
 ;; --- Reader AI O(n) HTML stripper & extractive TF+lead-position summarizer ---
 
-;; Return true if idx is at EOF or a tag-name boundary byte (<= 32, '/', or '>').
+;; Return true iff byte b is HTML5 ASCII whitespace (TAB, LF, FF, CR, SPACE).
+(def- sh-html5-ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+;; Return true iff byte b is an ASCII letter A-Z or a-z.
+(def- sh-ascii-alpha? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+;; Return true iff byte b ends an HTML5 tag name (HTML5 whitespace, '/', or '>').
+(def- sh-html-tag-end? ((b i64)) -> bool
+  (or (sh-html5-ws? b) (fx= b 47) (fx= b 62)))
+
+;; Skip HTML5 ASCII whitespace bytes from i up to n.
+(def- sh-skip-html5-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (sh-html5-ws? (byte s i))) (sh-skip-html5-ws s (fx+ i 1) n) i))
+
+;; Walk back trailing HTML5 ASCII whitespace bytes down to lo.
+(def- sh-rskip-html5-ws ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (sh-html5-ws? (byte s (fx- hi 1)))) (sh-rskip-html5-ws s lo (fx- hi 1)) hi))
+
+;; Return true if idx is at EOF or an HTML5 tag-name boundary byte (TAB/LF/FF/CR/SPACE, '/', or '>').
 (def- sh-tag-bound? ((s str) (idx i64) (n i64)) -> bool
-  (if (fx>= idx n) t
-    (let ((b (lim/lim-b-at s idx)))
-      (or (fx<= b 32) (fx= b 47) (fx= b 62)))))
+  (or (fx>= idx n) (sh-html-tag-end? (byte s idx))))
 
 ;; Find next occurrence of byte ch in s[i..n), or -1 if absent.
 (def- sh-find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
@@ -1224,6 +1242,16 @@
     ((fx>= i n) -1)
     ((fx= (lim/lim-b-at s i) ch) i)
     (t (sh-find-byte s ch (fx+ i 1) n))))
+
+;; Find closing HTML end tag matching lowercase "</tag" followed by optional whitespace/slash and '>'; returns index after '>' or n.
+(def- sh-find-end-tag ((s str) (tag str) (i i64) (n i64)) -> i64
+  (let ((hit (sh-find-ci-lim s tag i n)))
+    (if (fx< hit 0) n
+      (let ((after (fx+ hit (len tag))))
+        (if (not (sh-tag-bound? s after n))
+          (sh-find-end-tag s tag after n)
+          (let ((gt (sh-find-byte s 62 after n)))
+            (if (fx< gt 0) n (fx+ gt 1))))))))
 
 ;; Linear O(n) HTML text extractor skipping <script>, <style>, and <...> tags while collapsing whitespace.
 (def- sh-strip-html-go ((s str) (i i64) (n i64) (prev-ws bool) (out-n i64) (sb !strbuf)) -> str
@@ -1235,12 +1263,12 @@
          ((fx= b 60)
           (cond
             ((and (sh-starts-ci? s "script" (fx+ i 1)) (sh-tag-bound? s (fx+ i 7) n))
-             (let ((e (sh-find-ci s "</script>" (fx+ i 7))))
-               (sh-strip-html-go s (if (fx< e 0) n (fx+ e 9)) n
+             (let ((nxt (sh-find-end-tag s "</script" (fx+ i 7) n)))
+               (sh-strip-html-go s nxt n
                  t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
             ((and (sh-starts-ci? s "style" (fx+ i 1)) (sh-tag-bound? s (fx+ i 6) n))
-             (let ((e (sh-find-ci s "</style>" (fx+ i 6))))
-               (sh-strip-html-go s (if (fx< e 0) n (fx+ e 8)) n
+             (let ((nxt (sh-find-end-tag s "</style" (fx+ i 6) n)))
+               (sh-strip-html-go s nxt n
                  t (if prev-ws out-n (fx+ out-n 1)) (if prev-ws sb (strbuf-push-byte! sb 32)))))
             (t
              (let ((gt (sh-find-byte s 62 (fx+ i 1) n)))
@@ -1443,22 +1471,47 @@
               (or (fx= (fx+ p 3) rn) (not (sh-word-byte? (lim/lim-b-at rest (fx+ p 3))))))))
       (t nil))))
 
+;; Return true iff idx is at EOF or not an ASCII word byte (matching regex \b after a word token).
+(def- sh-word-end? ((s str) (idx i64)) -> bool
+  (or (fx>= idx (len s)) (not (sh-word-byte? (byte s idx)))))
+
+;; Return true iff s[pos..] starts with exact case-sensitive prefix nd.
+(def- sh-starts-raw? ((s str) (nd str) (pos i64)) -> bool
+  (let ((m (len nd)))
+    (if (or (fx< pos 0) (fx> (fx+ pos m) (len s))) nil
+      (equal (sub s pos (fx+ pos m)) nd))))
+
+;; Scan uppercase Chromium/network error code suffix [A-Z0-9_]+ ending on a word boundary.
+(def- sh-upper-err-code? ((s str) (i i64) (n i64) (seen bool)) -> bool
+  (if (fx>= i n) seen
+    (let ((b (byte s i)))
+      (cond
+        ((or (sh-digit? b) (and (fx>= b 65) (fx<= b 90)) (fx= b 95))
+         (sh-upper-err-code? s (fx+ i 1) n t))
+        ((not (sh-word-byte? b)) seen)
+        (t nil)))))
+
 ;; Check whether a single Jina header line matches a line-anchored transport/upstream failure marker.
 (def- sh-jina-err-line? ((ln str)) -> bool
   (let* ((t0 (sh-trim ln))
+         (tn (len t0))
          (lo (sh-lower t0)))
     (cond
-      ((fx= (len lo) 0) nil)
+      ((fx= tn 0) nil)
       ((sh-starts-ci? lo "title:" 0)
-       (sh-jina-title-err? (sh-trim (sub lo 6 (len lo)))))
+       (sh-jina-title-err? (sh-trim (sub lo 6 tn))))
       ((sh-starts-ci? lo "warning:" 0)
-       (sh-starts-ci? (sh-trim (sub lo 8 (len lo))) "target url returned error" 0))
-      ((sh-starts-ci? lo "failed to fetch" 0) t)
+       (let ((w (sh-trim (sub lo 8 tn))))
+         (and (sh-starts-ci? w "target url returned error" 0) (sh-word-end? w 25))))
+      ((and (sh-starts-ci? lo "failed to fetch" 0) (sh-word-end? lo 15)) t)
       (t
-       (let ((r (if (sh-starts-ci? lo "error:" 0) (sh-trim (sub lo 6 (len lo))) lo)))
-         (or (sh-starts-ci? r "asyncsocketexception" 0)
-             (sh-starts-ci? r "err_" 0)
-             (sh-starts-ci? r "net::err_" 0)))))))
+       (let* ((has-ep (sh-starts-ci? lo "error:" 0))
+              (raw (if has-ep (sh-trim (sub t0 6 tn)) t0))
+              (rlo (sh-lower raw))
+              (rn (len raw)))
+         (or (and (sh-starts-ci? rlo "asyncsocketexception" 0) (sh-word-end? rlo 20))
+             (and (sh-starts-raw? raw "ERR_" 0) (sh-upper-err-code? raw 4 rn nil))
+             (and (sh-starts-raw? raw "net::ERR_" 0) (sh-upper-err-code? raw 9 rn nil))))))))
 
 ;; Scan newline-separated lines in Jina header slice[i..n) for an error line.
 (def- sh-jina-err-lines-go ((s str) (i i64) (n i64)) -> bool
@@ -1516,23 +1569,37 @@
                       (t head-len))))
              (if (sh-jina-err-lines-go head 0 hdr-end) 1 0))))))))
 
-;; Resolve a markdown link href against base-url; returns canonical http(s) URL or "".
+;; Return true iff byte b starts a CommonMark Markdown link title delimiter ('"', '\'', or '(').
+(def- sh-md-title-delim? ((b i64)) -> bool
+  (or (fx= b 34) (fx= b 39) (fx= b 40)))
+
+;; Resolve and SSRF-validate a markdown link href against base-url; returns canonical http(s) URL or "".
 (def- sh-resolve-md-href ((href str) (base-url str)) -> str
   (let* ((pol (u/make-urlpolicy t nil nil 0))
-         (sp (sh-find-byte href 32 0 (len href)))
-         (h0 (sh-trim (if (fx< sp 0) href (sub href 0 sp)))))
-    (cond
-      ((fx= (len h0) 0) "")
-      ((or (sh-starts-ci? h0 "https://" 0) (sh-starts-ci? h0 "http://" 0)) h0)
-      (t
-       (match (u/sec-url-parse base-url pol)
-         ((res/Err _) "")
-         ((res/Ok bu)
-          (match (u/sec-url-resolve bu h0 pol)
-            ((res/Err _) "")
-            ((res/Ok ru)
-             (let ((sc (u/safeurl-scheme ru)))
-               (if (or (lim/lim-se? sc "https") (lim/lim-se? sc "http")) (u/safeurl-canonical ru) ""))))))))))
+         (n0 (len href))
+         (a0 (sh-skip-html5-ws href 0 n0))
+         (b0 (sh-rskip-html5-ws href a0 n0))
+         (t0 (if (and (fx= a0 0) (fx= b0 n0)) href (sub href a0 b0)))
+         (tn (len t0))
+         (sp (sh-scan-nonws t0 0 tn))
+         (after (sh-skip-html5-ws t0 sp tn))
+         (tail-ok (or (fx>= after tn) (sh-md-title-delim? (byte t0 after))))
+         (h0 (if tail-ok (sub t0 0 sp) "")))
+    (if (fx= (len h0) 0) ""
+      (let ((res-u
+              (if (or (sh-starts-ci? h0 "https://" 0) (sh-starts-ci? h0 "http://" 0))
+                (u/sec-url-parse h0 pol)
+                (match (u/sec-url-parse base-url (u/make-urlpolicy t nil t 0))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok bu) (u/sec-url-resolve bu h0 pol))))))
+        (match res-u
+          ((res/Err _) "")
+          ((res/Ok ru)
+           (let ((sc (u/safeurl-scheme ru)))
+             (if (and (or (equal sc "https") (equal sc "http"))
+                      (not (sh-is-mdns-local? (u/origin-host (u/safeurl-origin ru)))))
+               (u/safeurl-canonical ru)
+               ""))))))))
 
 ;; Find next occurrence of two-byte sequence (b0, b1) in s[i..n), or -1.
 (def- sh-find-pair ((s str) (b0 i64) (b1 i64) (i i64) (n i64)) -> i64
@@ -1566,7 +1633,7 @@
              (let ((cp (sh-next-byte s 41 (fx+ cb 2) npa n)))
                (if (and (fx< cp n) (fx> cp (fx+ cb 1)))
                  (let* ((alt (sh-trim (sub s (fx+ i 2) cb)))
-                        (a60 (if (fx> (len alt) 60) (sub alt 0 60) alt))
+                        (a60 (if (fx> (len alt) 60) (sub alt 0 (sh-utf8-cut alt 60)) alt))
                         ((sb1 !strbuf) (if (fx> (len a60) 0)
                                          (strbuf-push-str! sb (cat (cat "<code>[img: " (sh-esc-html a60)) "]</code> ")) sb)))
                    (sh-inline-md-go s (fx+ cp 1) n base cb cp nbq nst sb1))
@@ -1897,27 +1964,222 @@
                     1)
                    (t 0)))))))))))
 
-;; Read quoted or unquoted HTML attribute value starting after '=' at pos up to end.
-(def- sh-attr-val ((s str) (pos i64) (end i64)) -> str
-  (let ((a (sh-skip-ws s pos end)))
-    (if (fx>= a end) ""
-      (let ((q (lim/lim-b-at s a)))
-        (if (or (fx= q 34) (fx= q 39))
-          (let ((e (sh-find-byte s q (fx+ a 1) end)))
-            (if (fx< e 0) "" (sh-trim (sub s (fx+ a 1) e))))
-          (let ((e (sh-scan-nonws s a end)))
-            (sh-trim (sub s a e))))))))
+;; Scan an HTML5 tag name starting at i up to HTML5 whitespace, '/', '>', or EOF.
+(def- sh-scan-tag-name ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((sh-html-tag-end? (byte s i)) i)
+    (t (sh-scan-tag-name s (fx+ i 1) n))))
 
-;; Find an HTML attribute's value inside tag[i..end) in bounded O(tag-len) time by lowercase attribute name.
-(def- sh-tag-attr ((s str) (i i64) (end i64) (attr str)) -> str
-  (let ((hit (sh-find-ci-lim s attr i end)))
-    (if (or (fx< hit 0) (fx>= hit end)) ""
-      (let* ((al (len attr))
-             (prev-ok (or (fx= hit i) (fx<= (lim/lim-b-at s (fx- hit 1)) 32)))
-             (eq (sh-skip-ws s (fx+ hit al) end)))
-        (if (and prev-ok (fx< eq end) (fx= (lim/lim-b-at s eq) 61))
-          (sh-attr-val s (fx+ eq 1) end)
-          (sh-tag-attr s (fx+ hit al) end attr))))))
+;; Scan the rest of an HTML5 attribute name (first byte already consumed) up to HTML5 ws, '=', '/', '>', or EOF.
+(def- sh-scan-attr-name-rest ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) n
+    (let ((b (byte s i)))
+      (if (or (sh-html5-ws? b) (fx= b 61) (fx= b 47) (fx= b 62))
+        i
+        (sh-scan-attr-name-rest s (fx+ i 1) n)))))
+
+;; Scan an unquoted HTML5 attribute value starting at i up to HTML5 whitespace, '>', or EOF.
+(def- sh-scan-unquoted-val ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) n
+    (let ((b (byte s i)))
+      (if (or (sh-html5-ws? b) (fx= b 62)) i (sh-scan-unquoted-val s (fx+ i 1) n)))))
+
+;; Parse HTML5 tag attributes from i to closing '>' (quote-aware, first-wins if want-meta); next-pos is -1 on EOF-in-tag.
+(def- sh-parse-tag-attrs ((s str) (i i64) (n i64) (want-meta bool)
+                          (has-he bool) (he str) (has-cv bool) (cv str))
+    -> (pair i64 (pair str str))
+  (let ((a (sh-skip-html5-ws s i n)))
+    (cond
+      ((fx>= a n) (cons -1 (cons "" "")))
+      ((fx= (byte s a) 62) (cons (fx+ a 1) (cons he cv)))
+      ((fx= (byte s a) 47)
+       (if (and (fx< (fx+ a 1) n) (fx= (byte s (fx+ a 1)) 62))
+         (cons (fx+ a 2) (cons he cv))
+         (sh-parse-tag-attrs s (fx+ a 1) n want-meta has-he he has-cv cv)))
+      (t
+       (let* ((ae (sh-scan-attr-name-rest s (fx+ a 1) n))
+              (p1 (sh-skip-html5-ws s ae n))
+              (is-he (and want-meta (not has-he) (fx= (fx- ae a) 10) (sh-starts-ci? s "http-equiv" a)))
+              (is-cv (and want-meta (not has-cv) (fx= (fx- ae a) 7) (sh-starts-ci? s "content" a))))
+         (cond
+           ((fx>= p1 n) (cons -1 (cons "" "")))
+           ((not (fx= (byte s p1) 61))
+            (sh-parse-tag-attrs s p1 n want-meta (or has-he is-he) he (or has-cv is-cv) cv))
+           (t
+            (let ((v0 (sh-skip-html5-ws s (fx+ p1 1) n)))
+              (cond
+                ((fx>= v0 n) (cons -1 (cons "" "")))
+                ((fx= (byte s v0) 62)
+                 (cons (fx+ v0 1) (cons (if is-he "" he) (if is-cv "" cv))))
+                ((or (fx= (byte s v0) 34) (fx= (byte s v0) 39))
+                 (let ((ve (sh-find-byte s (byte s v0) (fx+ v0 1) n)))
+                   (if (fx< ve 0)
+                     (cons -1 (cons "" ""))
+                     (let ((n-he (if is-he (sh-lower (sub s (fx+ v0 1) ve)) he))
+                           (n-cv (if is-cv (sub s (fx+ v0 1) ve) cv)))
+                       (sh-parse-tag-attrs s (fx+ ve 1) n want-meta
+                         (or has-he is-he) n-he (or has-cv is-cv) n-cv)))))
+                (t
+                 (let* ((ve (sh-scan-unquoted-val s v0 n))
+                        (n-he (if is-he (sh-lower (sub s v0 ve)) he))
+                        (n-cv (if is-cv (sub s v0 ve) cv)))
+                   (sh-parse-tag-attrs s ve n want-meta
+                     (or has-he is-he) n-he (or has-cv is-cv) n-cv))))))))))))
+
+;; Advance past an HTML5 comment body (Comment, Comment end dash, Comment end, Comment end bang states).
+(def- sh-skip-comment-go ((s str) (i i64) (n i64) (st i64)) -> i64
+  (if (fx>= i n) n
+    (let ((b (byte s i)))
+      (cond
+        ((fx= st 0)
+         (let ((d (sh-find-byte s 45 i n)))
+           (if (fx< d 0) n (sh-skip-comment-go s (fx+ d 1) n 1))))
+        ((fx= st 1)
+         (if (fx= b 45) (sh-skip-comment-go s (fx+ i 1) n 2) (sh-skip-comment-go s (fx+ i 1) n 0)))
+        ((fx= st 2)
+         (cond
+           ((fx= b 62) (fx+ i 1))
+           ((fx= b 33) (sh-skip-comment-go s (fx+ i 1) n 3))
+           ((fx= b 45) (sh-skip-comment-go s (fx+ i 1) n 2))
+           (t (sh-skip-comment-go s (fx+ i 1) n 0))))
+        (t
+         (cond
+           ((fx= b 62) (fx+ i 1))
+           ((fx= b 45) (sh-skip-comment-go s (fx+ i 1) n 1))
+           (t (sh-skip-comment-go s (fx+ i 1) n 0))))))))
+
+;; Advance past an HTML5 comment starting immediately after "<!--" (handles <!-->, <!--->, -->, and --!>).
+(def- sh-skip-comment ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 62) (fx+ i 1))
+    ((fx= (byte s i) 45)
+     (cond
+       ((fx>= (fx+ i 1) n) n)
+       ((fx= (byte s (fx+ i 1)) 62) (fx+ i 2))
+       ((fx= (byte s (fx+ i 1)) 45) (sh-skip-comment-go s (fx+ i 2) n 2))
+       (t (sh-skip-comment-go s (fx+ i 1) n 0))))
+    (t (sh-skip-comment-go s i n 0))))
+
+;; Skip an HTML5 bogus comment or DOCTYPE up to the byte after the first '>', or n if absent.
+(def- sh-skip-bogus-comment ((s str) (i i64) (n i64)) -> i64
+  (let ((gt (sh-find-byte s 62 i n)))
+    (if (fx< gt 0) n (fx+ gt 1))))
+
+;; Return true iff s[pos..] matches lowercase ASCII tag followed by an HTML5 tag-end byte (ws, '/', or '>').
+(def- sh-is-html-tag-match? ((s str) (tag str) (pos i64) (n i64)) -> bool
+  (let ((after (fx+ pos (len tag))))
+    (and (fx< after n) (sh-starts-ci? s tag pos) (sh-html-tag-end? (byte s after)))))
+
+;; Skip HTML5 RCDATA or RAWTEXT content until matching </tag ...> end tag (quote-aware on end-tag attrs), or n.
+(def- sh-skip-rawtext ((s str) (tag str) (i i64) (n i64)) -> i64
+  (let ((lt (sh-find-byte s 60 i n)))
+    (cond
+      ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) n)
+      ((fx= (byte s (fx+ lt 1)) 47)
+       (if (sh-is-html-tag-match? s tag (fx+ lt 2) n)
+         (let ((res (sh-parse-tag-attrs s (fx+ lt (fx+ 2 (len tag))) n nil nil "" nil "")))
+           (if (fx< (car res) 0) n (car res)))
+         (sh-skip-rawtext s tag (fx+ lt 2) n)))
+      (t (sh-skip-rawtext s tag (fx+ lt 1) n)))))
+
+;; Skip HTML5 <script> content using full Script Data, Escaped, and Double-Escaped states.
+(def- sh-skip-script ((s str) (i i64) (n i64) (st i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= st 0)
+     (let ((lt (sh-find-byte s 60 i n)))
+       (cond
+         ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) n)
+         ((fx= (byte s (fx+ lt 1)) 47)
+          (if (sh-is-html-tag-match? s "script" (fx+ lt 2) n)
+            (let ((res (sh-parse-tag-attrs s (fx+ lt 8) n nil nil "" nil "")))
+              (if (fx< (car res) 0) n (car res)))
+            (sh-skip-script s (fx+ lt 2) n 0)))
+         ((and (fx= (byte s (fx+ lt 1)) 33) (fx< (fx+ lt 3) n)
+               (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+          (sh-skip-script s (fx+ lt 4) n 3))
+         (t (sh-skip-script s (fx+ lt 1) n 0)))))
+    ((fx= st 1)
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 45) (sh-skip-script s (fx+ i 1) n 2))
+         ((fx= b 60)
+          (cond
+            ((fx>= (fx+ i 1) n) n)
+            ((fx= (byte s (fx+ i 1)) 47)
+             (if (sh-is-html-tag-match? s "script" (fx+ i 2) n)
+               (let ((res (sh-parse-tag-attrs s (fx+ i 8) n nil nil "" nil "")))
+                 (if (fx< (car res) 0) n (car res)))
+               (sh-skip-script s (fx+ i 2) n 1)))
+            ((sh-is-html-tag-match? s "script" (fx+ i 1) n)
+             (sh-skip-script s (fx+ i 8) n 4))
+            (t (sh-skip-script s (fx+ i 1) n 1))))
+         (t (sh-skip-script s (fx+ i 1) n 1)))))
+    ((fx= st 2)
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 45) (sh-skip-script s (fx+ i 1) n 3))
+         ((fx= b 60) (sh-skip-script s i n 1))
+         (t (sh-skip-script s (fx+ i 1) n 1)))))
+    ((fx= st 3)
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 45) (sh-skip-script s (fx+ i 1) n 3))
+         ((fx= b 62) (sh-skip-script s (fx+ i 1) n 0))
+         ((fx= b 60) (sh-skip-script s i n 1))
+         (t (sh-skip-script s (fx+ i 1) n 1)))))
+    ((fx= st 4)
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 45) (sh-skip-script s (fx+ i 1) n 5))
+         ((fx= b 60)
+          (cond
+            ((fx>= (fx+ i 1) n) n)
+            ((fx= (byte s (fx+ i 1)) 47)
+             (if (sh-is-html-tag-match? s "script" (fx+ i 2) n)
+               (sh-skip-script s (fx+ i 9) n 1)
+               (sh-skip-script s (fx+ i 2) n 4)))
+            (t (sh-skip-script s (fx+ i 1) n 4))))
+         (t (sh-skip-script s (fx+ i 1) n 4)))))
+    ((fx= st 5)
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 45) (sh-skip-script s (fx+ i 1) n 6))
+         ((fx= b 60) (sh-skip-script s i n 4))
+         (t (sh-skip-script s (fx+ i 1) n 4)))))
+    (t
+     (let ((b (byte s i)))
+       (cond
+         ((fx= b 45) (sh-skip-script s (fx+ i 1) n 6))
+         ((fx= b 62) (sh-skip-script s (fx+ i 1) n 0))
+         ((fx= b 60) (sh-skip-script s i n 4))
+         (t (sh-skip-script s (fx+ i 1) n 4)))))))
+
+;; Match tag name s[t0..te) against an exact lowercase ASCII literal tag (zero allocation).
+(def- sh-tag-eq? ((s str) (t0 i64) (te i64) (lit str)) -> bool
+  (and (fx= (fx- te t0) (len lit)) (sh-starts-ci? s lit t0)))
+
+;; Return lowercase RCDATA/RAWTEXT tag name for s[t0..te), or "" if not a raw-text element.
+(def- sh-rawtext-tag ((s str) (t0 i64) (te i64)) -> str
+  (let ((tl (fx- te t0)))
+    (cond
+      ((fx= tl 3) (if (sh-starts-ci? s "xmp" t0) "xmp" ""))
+      ((fx= tl 5)
+       (cond
+         ((sh-starts-ci? s "style" t0) "style")
+         ((sh-starts-ci? s "title" t0) "title")
+         (t "")))
+      ((fx= tl 6) (if (sh-starts-ci? s "iframe" t0) "iframe" ""))
+      ((fx= tl 7) (if (sh-starts-ci? s "noembed" t0) "noembed" ""))
+      ((fx= tl 8)
+       (cond
+         ((sh-starts-ci? s "textarea" t0) "textarea")
+         ((sh-starts-ci? s "noframes" t0) "noframes")
+         ((sh-starts-ci? s "noscript" t0) "noscript")
+         (t "")))
+      (t ""))))
 
 ;; Scan all occurrences of directive dir in seg[i..n) checking token boundaries (start/ws/';' before, EOF/ws/';' after).
 (def- sh-csp-has-dir-go ((seg str) (dir str) (i i64) (n i64)) -> bool
@@ -1947,21 +2209,51 @@
           (sh-push-csp-pols raw nxt n (strbuf-push-str! sb1 seg)))
         (sh-push-csp-pols raw nxt n sb)))))
 
-;; Scan HTML for <meta http-equiv="Content-Security-Policy" content="..."> tags in strict O(n) time.
+;; Scan HTML for <meta http-equiv="Content-Security-Policy" content="..."> tags using HTML5 tokenization in strict O(n) time.
 (def- sh-scan-meta-csp ((html str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-  (let ((hit (sh-find-ci html "<meta" i)))
-    (cond
-      ((or (fx< hit 0) (fx>= hit n)) sb)
-      ((not (sh-tag-bound? html (fx+ hit 5) n))
-       (sh-scan-meta-csp html (fx+ hit 5) n sb))
-      (t
-       (let ((gt (sh-find-byte html 62 (fx+ hit 5) n)))
-         (if (fx< gt 0) sb
-           (let ((he (sh-lower (sh-tag-attr html (fx+ hit 5) gt "http-equiv"))))
-             (if (lim/lim-se? he "content-security-policy")
-               (let ((cv (sh-tag-attr html (fx+ hit 5) gt "content")))
-                 (sh-scan-meta-csp html (fx+ gt 1) n (sh-push-csp-pols cv 0 (len cv) sb)))
-               (sh-scan-meta-csp html (fx+ gt 1) n sb)))))))))
+  (let ((lt (sh-find-byte html 60 i n)))
+    (if (or (fx< lt 0) (fx>= (fx+ lt 1) n))
+      sb
+      (let ((b1 (byte html (fx+ lt 1))))
+        (cond
+          ((fx= b1 33)
+           (if (and (fx<= (fx+ lt 4) n) (fx= (byte html (fx+ lt 2)) 45) (fx= (byte html (fx+ lt 3)) 45))
+             (sh-scan-meta-csp html (sh-skip-comment html (fx+ lt 4) n) n sb)
+             (sh-scan-meta-csp html (sh-skip-bogus-comment html (fx+ lt 2) n) n sb)))
+          ((fx= b1 63)
+           (sh-scan-meta-csp html (sh-skip-bogus-comment html (fx+ lt 2) n) n sb))
+          ((fx= b1 47)
+           (cond
+             ((fx>= (fx+ lt 2) n) sb)
+             ((sh-ascii-alpha? (byte html (fx+ lt 2)))
+              (let* ((te (sh-scan-tag-name html (fx+ lt 3) n))
+                     (res (sh-parse-tag-attrs html te n nil nil "" nil ""))
+                     (nxt (car res)))
+                (if (fx< nxt 0) sb (sh-scan-meta-csp html nxt n sb))))
+             (t
+              (sh-scan-meta-csp html (sh-skip-bogus-comment html (fx+ lt 2) n) n sb))))
+          ((sh-ascii-alpha? b1)
+           (let* ((t0 (fx+ lt 1))
+                  (te (sh-scan-tag-name html (fx+ t0 1) n))
+                  (is-meta (sh-tag-eq? html t0 te "meta"))
+                  (res (sh-parse-tag-attrs html te n is-meta nil "" nil ""))
+                  (nxt (car res)))
+             (cond
+               ((fx< nxt 0) sb)
+               (is-meta
+                (let ((he (car (cdr res))) (cv (cdr (cdr res))))
+                  (if (and (equal he "content-security-policy") (fx> (len cv) 0))
+                    (sh-scan-meta-csp html nxt n (sh-push-csp-pols cv 0 (len cv) sb))
+                    (sh-scan-meta-csp html nxt n sb))))
+               ((sh-tag-eq? html t0 te "script")
+                (sh-scan-meta-csp html (sh-skip-script html nxt n 0) n sb))
+               ((sh-tag-eq? html t0 te "plaintext") sb)
+               (t
+                (let ((rt (sh-rawtext-tag html t0 te)))
+                  (if (fx> (len rt) 0)
+                    (sh-scan-meta-csp html (sh-skip-rawtext html rt nxt n) n sb)
+                    (sh-scan-meta-csp html nxt n sb)))))))
+          (t (sh-scan-meta-csp html (fx+ lt 1) n sb)))))))
 
 ;; Combine response header CSP and HTML <meta> CSP policies into newline-delimited intersected policy string.
 (def browser-media-combine-csp ((hdr-ptr any) (hdr-len i64) (html-ptr any) (html-len i64)

@@ -332,7 +332,8 @@
         ((fx= kind 1) (values (f64- 0.0 (f64sqrt s)) 1.0))
         (t (values (f64* (f64- 0.0 shape) (gp-log1p (f64/ (f64* 0.5 s) shape))) 1.0)))
       (let ((k (f64* a (exp-neg arg))))
-        (if (f64= poly 1.0) k (f64* k poly)))))
+        (if (f64= poly 1.0) k
+          (let ((v (f64* k poly))) (if (f64> v a) a v))))))
 
   ;; Evaluates radial values and lengthscale derivatives from squared distances with a single shared exp-neg call.
   (def- radial ((s f64) (w f64) (kind i64) (v f64-vec) (q i64) (param i64)) -> f64
@@ -424,18 +425,25 @@
              (e5 (f64* e4 e4)) (e6 (f64* e5 e5)) (e7 (f64* e6 e6)) (e8 (f64* e7 e7)) (e9 (f64* e8 e8)))
         (v-pow512! (f64-vec-set out j (f64* a e9)) pv (fx+ j 1) n a))))
 
-  ;; Pass 3 of 8-wide %zmm Matern-5/2 kernel: kv[j] = ae[j] * (1 + sqrt(5*s[j]) + (5/3)*s[j]) (-> %zmm!).
-  (def- v-m52-kv! ((out !f64-vec) (sv &f64-vec) (ae &f64-vec) (j i64) (n i64)) -> !f64-vec
+  ;; Pass 3 of 8-wide %zmm Matern-5/2 kernel: kv[j] = min(a, ae[j] * (1 + sqrt(5*s[j]) + (5/3)*s[j])) (branchless -> %zmm!).
+  (def- v-m52-kv! ((out !f64-vec) (sv &f64-vec) (ae &f64-vec) (a f64) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n) out
-      (let* ((s (f64-vec-ref sv j)) (u (f64sqrt (f64* 5.0 s))))
-        (v-m52-kv! (f64-vec-set out j (f64* (f64-vec-ref ae j) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s))))
-          sv ae (fx+ j 1) n))))
+      (let* ((s (f64-vec-ref sv j))
+             (u (f64sqrt (f64* 5.0 s)))
+             (v (f64* (f64-vec-ref ae j) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
+        (v-m52-kv! (f64-vec-set out j (if (f64> v a) a v)) sv ae a (fx+ j 1) n))))
 
   ;; Auto-vectorizable max over sv[0..n) returning nil when any finite lane exceeds 50.0 (NaN propagates on both paths).
   (def- s-in-fast-band? ((sv &f64-vec) (j i64) (n i64) (mx f64)) -> bool
     (if (fx>= j n) (and (f64= (f64- mx mx) 0.0) (le mx 50.0))
       (let ((v (f64-vec-ref sv j)))
         (s-in-fast-band? sv (fx+ j 1) n (if (f64> v mx) v mx)))))
+
+  ;; Single-pass min/max check over sv[0..n) verifying all finite lanes lie in [1e-4, 50.0] (routes near-dups to exact exp-neg).
+  (def- s-in-d8-fast-band? ((sv &f64-vec) (j i64) (n i64) (mn f64) (mx f64)) -> bool
+    (if (fx>= j n) (and (f64= (f64- mx mx) 0.0) (le mx 50.0) (ge mn 1.0e-4))
+      (let ((v (f64-vec-ref sv j)))
+        (s-in-d8-fast-band? sv (fx+ j 1) n (if (f64< v mn) v mn) (if (f64> v mx) v mx)))))
 
   ;; Copies row slice src[0..m) into row out[off..off+m) (contiguous SIMD copy).
   (def- copy-row-to! ((out !f64-vec) (src &f64-vec) (off i64) (j i64) (m i64)) -> !f64-vec
@@ -451,7 +459,8 @@
   ;; Vectorized 4D Matern-5/2 rectangular Gram loop reusing SoA columns y0..y3 and scratch (sv, pv, ae, kv).
   (def- gram-m52-rect-d4-vec ((out !f64-vec) (a f64) (xs f64-vec) (ys f64-vec)
                               (y0 &f64-vec) (y1 &f64-vec) (y2 &f64-vec) (y3 &f64-vec)
-                              (sv !f64-vec) (pv !f64-vec) (ae !f64-vec) (kv !f64-vec) (n i64) (m i64) (i i64)) -> f64-vec
+                              (sv !f64-vec) (pv !f64-vec) (ae !f64-vec) (kv !f64-vec)
+                              (n i64) (m i64) (i i64)) -> f64-vec
     (if (fx>= i n) out
       (let* ((ix (fxshl i 2))
              (x0 (f64-vec-ref xs ix)) (x1 (f64-vec-ref xs (fx+ ix 1)))
@@ -460,7 +469,7 @@
         (if (s-in-fast-band? sv1 0 m 0.0)
           (let* (((pv1 !f64-vec) (v-m52-p6! pv sv1 0 m))
                  ((ae1 !f64-vec) (v-pow512! ae pv1 0 m a))
-                 ((kv1 !f64-vec) (v-m52-kv! kv sv1 ae1 0 m))
+                 ((kv1 !f64-vec) (v-m52-kv! kv sv1 ae1 a 0 m))
                  ((o1 !f64-vec) (copy-row-to! out kv1 (fx* i m) 0 m)))
             (gram-m52-rect-d4-vec o1 a xs ys y0 y1 y2 y3 sv1 pv1 ae1 kv1 n m (fx+ i 1)))
           (gram-m52-rect-d4-vec (gram-leaf-row out a 1.0 3 xs ys ix 4 0 m (fx* i m))
@@ -480,7 +489,7 @@
       (t
        (gram-m52-rect-d4 (gram-leaf-row out a 1.0 3 xs ys (fxshl i 2) 4 0 m (fx* i m)) a xs ys n m (fx+ i 1)))))
 
-  ;; Vectorized 8D Matern-5/2 self-Gram loop over SoA columns cols[0..7] using 8-wide %zmm v-sqdist4!/v-m52-p6!/v-pow512!/v-m52-kv!.
+  ;; Vectorized 8D Matern-5/2 self-Gram loop over SoA columns cols[0..7] using 8-wide %zmm expm1-doubling (< 1.9e-14 on [1e-4, 50]).
   (def- gram-m52-self-d8-vec ((out !f64-vec) (a f64) (xs f64-vec) (cols (vec f64-vec))
                               (s0 !f64-vec) (s1 !f64-vec) (sv !f64-vec) (pv !f64-vec) (ae !f64-vec) (kv !f64-vec)
                               (n i64) (i i64)) -> f64-vec
@@ -495,10 +504,10 @@
                  ((a0 !f64-vec) (v-sqdist4! s0 (at cols 0) (at cols 1) (at cols 2) (at cols 3) 0 i x0 x1 x2 x3))
                  ((a1 !f64-vec) (v-sqdist4! s1 (at cols 4) (at cols 5) (at cols 6) (at cols 7) 0 i x4 x5 x6 x7))
                  ((sv1 !f64-vec) (v-add-f64! sv a0 a1 0 i)))
-            (if (s-in-fast-band? sv1 0 i 0.0)
+            (if (s-in-d8-fast-band? sv1 0 i 1.0e300 0.0)
               (let* (((pv1 !f64-vec) (v-m52-p6! pv sv1 0 i))
                      ((ae1 !f64-vec) (v-pow512! ae pv1 0 i a))
-                     ((kv1 !f64-vec) (v-m52-kv! kv sv1 ae1 0 i))
+                     ((kv1 !f64-vec) (v-m52-kv! kv sv1 ae1 a 0 i))
                      ((o1 !f64-vec) (scatter-sym-row! out kv1 (fx* i n) n i 0 a)))
                 (gram-m52-self-d8-vec o1 a xs cols a0 a1 sv1 pv1 ae1 kv1 n (fx+ i 1)))
               (gram-m52-self-d8-vec (gram-leaf-self-row out a 1.0 3 xs ix n 8 i 0)
@@ -545,8 +554,8 @@
         (gram-leaf-self-row (f64-vec-set (f64-vec-set out (fx+ (fx* i n) j) v) (fx+ (fx* j n) i) v)
           a shape kind xs ix n d i (fx+ j 1)))))
 
-  ;; Estrin degree-7 exp(-u) = (poly7(-u/128))^128 for validated u in [0, 12.0] (< 8.1e-13 rel on [0, 8], < 2.1e-11 on [0, 12]).
-  (defmacro exp-neg-leaf-p7 (u)
+  ;; Branchless Estrin degree-7 exp(-u) = (poly7(-u/128))^128 for u <= 12.0 (7 squarings, 0 tables; <= 128 ULP near 8.3e-7 and < 4e-14 rel on [8.3e-7, 0.125] in paired dot with K <= a, < 8.1e-13 rel on (0.125, 8], < 2.1e-11 on (8, 12]).
+  (defmacro exp-neg-leaf-p7-mid (u)
     `(let* ((_z (f64* -0.0078125 ,u)) (_z2 (f64* _z _z)) (_z4 (f64* _z2 _z2))
             (_lo (f64+ (f64+ 1.0 _z) (f64* _z2 (f64+ 0.5 (f64* _z 0.16666666666666666)))))
             (_hi (f64+ (f64+ 0.041666666666666664 (f64* _z 0.008333333333333333))
@@ -556,11 +565,20 @@
             (_e4 (f64* _e3 _e3)) (_e5 (f64* _e4 _e4)) (_e6 (f64* _e5 _e5)))
        (f64* _e6 _e6)))
 
-  ;; Shared compact exp(-u) using exp-neg-leaf-p7 on u <= 12.0 and exact exp-neg beyond (keeps Wasm32 lean).
+  ;; Shared compact exp(-u): degree-10 Estrin for u <= 0.125 (< 2 ULP), exp-neg-leaf-p7-mid on (0.125, 12.0] (< 8.1e-13 rel on (0.125, 8], < 2.1e-11 on (8, 12]), exact exp-neg beyond.
   (def- exp-neg-fast ((u f64)) -> f64
-    (if (le u 12.0) (exp-neg-leaf-p7 u) (exp-neg (f64- 0.0 u))))
+    (cond
+      ((le u 0.125)
+       (let* ((z (f64- 0.0 u)) (z2 (f64* z z)) (z4 (f64* z2 z2)) (z8 (f64* z4 z4))
+              (lo (f64+ (f64+ 1.0 z) (f64* z2 (f64+ 0.5 (f64* z 0.16666666666666666)))))
+              (mi (f64+ (f64+ 0.041666666666666664 (f64* z 0.008333333333333333))
+                        (f64* z2 (f64+ 0.001388888888888889 (f64* z 0.0001984126984126984)))))
+              (hi (f64+ 2.48015873015873e-05 (f64* z (f64+ 2.7557319223985893e-06 (f64* z 2.755731922398589e-07))))))
+         (f64+ (f64+ lo (f64* z4 mi)) (f64* z8 hi))))
+      ((le u 12.0) (exp-neg-leaf-p7-mid u))
+      (t (exp-neg (f64- 0.0 u)))))
 
-  ;; Zero-call #505-BCE 2D Matern-5/2 auto-covariance row loop with pure-arithmetic exp-neg-fast.
+  ;; Zero-call #505-BCE 2D Matern-5/2 auto-covariance row loop with exp-neg-fast & Cauchy-Schwarz clamp.
   (def- gram-m52-self-d2-row ((out !f64-vec) (a f64) (x0 f64) (x1 f64) (xs f64-vec) (n i64) (ri i64) (i i64)
                               (j i64)) -> !f64-vec
     (if (fx>= j i) (f64-vec-set out (fx+ ri i) a)
@@ -569,7 +587,8 @@
              (h1 (f64- x1 (f64-vec-ref xs (fx+ jx 1))))
              (s (f64+ (f64* h0 h0) (f64* h1 h1)))
              (u (f64sqrt (f64* 5.0 s)))
-             (v (f64* (f64* a (exp-neg-fast u)) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
+             (v0 (f64* (f64* a (exp-neg-fast u)) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s))))
+             (v (if (f64> v0 a) a v0)))
         (gram-m52-self-d2-row (f64-vec-set (f64-vec-set out (fx+ ri j) v) (fx+ (fx* j n) i) v)
           a x0 x1 xs n ri i (fx+ j 1)))))
 
@@ -673,8 +692,9 @@
              (sa (f64* iv2-5 (f64+ (f64* ha0 ha0) (f64* ha1 ha1))))
              (sb (f64* iv2-5 (f64+ (f64* hb0 hb0) (f64* hb1 hb1))))
              (ua (f64sqrt sa)) (ub (f64sqrt sb))
-             (ka (f64* (f64* a (exp-neg-fast ua)) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
-             (kb (f64* (f64* a (exp-neg-fast ub)) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb))))
+             (ka0 (f64* (f64* a (exp-neg-fast ua)) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
+             (kb0 (f64* (f64* a (exp-neg-fast ub)) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb))))
+             (ka (if (f64> ka0 a) a ka0)) (kb (if (f64> kb0 a) a kb0))
              (o0 (fx+ off0 j)))
         (row2-m52-iso-2d (f64-vec-set (f64-vec-set out o0 ka) (fx+ o0 m) kb)
           a iv2-5 x0a x1a x0b x1b y off0 (fx+ j 1) m))))
@@ -702,7 +722,8 @@
              (h0 (f64- x0 (f64-vec-ref y iy))) (h1 (f64- x1 (f64-vec-ref y (fx+ iy 1))))
              (s5 (f64* iv2-5 (f64+ (f64* h0 h0) (f64* h1 h1))))
              (u (f64sqrt s5))
-             (kv (f64* (f64* a (exp-neg-fast u)) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s5)))))
+             (kv0 (f64* (f64* a (exp-neg-fast u)) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s5))))
+             (kv (if (f64> kv0 a) a kv0)))
         (row-m52-iso-2d (f64-vec-set out (fx+ off j) kv) a iv2-5 x0 x1 y off (fx+ j 1) m))))
 
   ;; Fast single-query row K(x, Y) without allocating a pre-scaled copy of Y.
@@ -811,7 +832,7 @@
                  ((a0 !f64-vec) (v-sqdist4! s0 (at cols 0) (at cols 1) (at cols 2) (at cols 3) 0 i x0 x1 x2 x3))
                  ((a1 !f64-vec) (v-sqdist4! s1 (at cols 4) (at cols 5) (at cols 6) (at cols 7) 0 i x4 x5 x6 x7))
                  ((sv1 !f64-vec) (v-add-f64! sv a0 a1 0 i)))
-            (if (s-in-fast-band? sv1 0 i 0.0)
+            (if (s-in-d8-fast-band? sv1 0 i 1.0e300 0.0)
               (let* (((pv1 !f64-vec) (v-m52-p6! pv sv1 0 i))
                      ((ae1 !f64-vec) (v-pow512! ae pv1 0 i a)))
                 (bind ((fac f64-vec) (kv f64-vec)) (v-m52-trace-fac! (f64-vec-make i 0.0) (f64-vec-make i 0.0) sv1 ae1 w ri 0 i)
@@ -884,10 +905,11 @@
 
   ;; Cold scalar Matern-5/2 kernel value for arbitrary scaled squared distance s > 144 (exact exp-neg fallback).
   (def- m52-iso-cold ((a f64) (s f64)) -> f64
-    (let ((u (f64sqrt s)))
-      (f64* (f64* a (exp-neg-fast u)) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s)))))
+    (let* ((u (f64sqrt s))
+           (v (f64* (f64* a (exp-neg-fast u)) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s)))))
+      (if (f64> v a) a v)))
 
-  ;; Fast 2D isotropic Matern-5/2 paired query + alpha-dot loop (inline leaf-p7 for sa,sb <= 144, exact fallback beyond).
+  ;; Fast 2D isotropic Matern-5/2 paired query + alpha-dot loop (inline p7-mid when sa,sb <= 144 and sa*sb > 1e-10; cold clamped path outside).
   (def- row2-m52-iso-2d-dot ((buf !f64-vec) (s0 f64) (s1 f64) (a f64) (iv2-5 f64) (x0a f64) (x1a f64)
                              (x0b f64) (x1b f64) (y f64-vec) (alpha f64-vec) (j i64) (n i64)) -> !f64-vec
     (if (fx>= j n)
@@ -900,10 +922,10 @@
              (sa (f64* iv2-5 (f64+ (f64* ha0 ha0) (f64* ha1 ha1))))
              (sb (f64* iv2-5 (f64+ (f64* hb0 hb0) (f64* hb1 hb1))))
              (w (f64-vec-ref alpha j)))
-        (if (and (le sa 144.0) (le sb 144.0))
+        (if (and (le sa 144.0) (le sb 144.0) (f64> (f64* sa sb) 1.0e-10))
           (let* ((ua (f64sqrt sa)) (ub (f64sqrt sb))
-                 (ka (f64* (f64* a (exp-neg-leaf-p7 ua)) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
-                 (kb (f64* (f64* a (exp-neg-leaf-p7 ub)) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb)))))
+                 (ka (f64* (f64* a (exp-neg-leaf-p7-mid ua)) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
+                 (kb (f64* (f64* a (exp-neg-leaf-p7-mid ub)) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb)))))
             (row2-m52-iso-2d-dot (f64-vec-set (f64-vec-set buf j ka) (fx+ n j) kb)
               (f64+ s0 (f64* ka w)) (f64+ s1 (f64* kb w)) a iv2-5 x0a x1a x0b x1b y alpha (fx+ j 1) n))
           (let ((ka (m52-iso-cold a sa)) (kb (m52-iso-cold a sb)))
