@@ -639,13 +639,29 @@
            (forward-y-wronsk (f64+ fv 2.0) dx (fx- left 2) yc (f64- (f64* (f64* (f64+ fv 1.0) dx) yc) yb) e v x u f k out))))
       (t (forward-y-wronsk (f64+ fv 1.0) dx (fx- left 1) yb (f64- (f64* (f64* fv dx) yb) ya) e v x u f k out))))
 
+  ;; 2-step contracted 1-div Steed CF1 for strictly-dominant b_k > 2.0 (a >= x): 4x fewer divsd than Lentz!
+  (def- cf1-jy-steed2 ((b f64) (dx f64) (d f64) (f f64) (q f64) (left i64)) -> f64
+    (let* ((b2 (f64+ b dx)) (m1 (f64- b d)) (m2 (f64- (f64* b2 m1) 1.0))
+           (im2 (f64/ 1.0 m2)) (step (f64* q (f64* b2 im2))) (ff (f64+ f step)))
+      (cond
+        ((f64< step (f64* 4.45e-16 ff)) ff)
+        ((fx<= left 0) (invalid))
+        (t (cf1-jy-steed2 (f64+ b2 dx) dx (f64* m1 im2) ff (f64* (f64* q im2) im2) (fx- left 1))))))
+
+  ;; Dispatches 2-step 1-div Steed CF1 when b0 > 2.05 (strictly positive denom guaranteed), else Modified Lentz.
+  (def- cf1-jy-fast ((b0 f64) (dx f64)) -> f64
+    (if (and (f64> b0 2.05) (f64< b0 1e140))
+      (let ((d0 (f64/ 1.0 b0)))
+        (cf1-jy-steed2 (f64+ b0 dx) dx d0 d0 (f64* d0 d0) 32767))
+      (cf1-jy-val b0 dx 1e-150 0.0 1e-150 65535)))
+
   ;; Dispatches cylindrical forward recurrence + optional Wronskian normalization into out[0..1] (fused J+Y path).
   (def- jy-finish-into ((v f64) (a f64) (x f64) (u f64) (j f64) (j1 f64) (y f64) (y1 f64)
                         (k i64) (out !f64-vec)) -> !f64-vec
     (let ((dx (f64/ 2.0 x)) (start (f64+ u 1.0)))
       (if (and (f64> x 2.0) (or (f64> x a) (f64= x a)))
         (forward-jy-direct start dx k j j1 y y1 v u k out)
-        (let ((f (cf1-jy-val (f64* dx (f64+ a 1.0)) dx 1e-150 0.0 1e-150 65535)))
+        (let ((f (cf1-jy-fast (f64* dx (f64+ a 1.0)) dx)))
           (forward-y-wronsk start dx k y y1 0 v x u f k out)))))
 
   ;; Zero-boxing Steed base evaluator for 2 < x < 18.5 tail-calling jy-finish-into.
@@ -836,7 +852,7 @@
       (k-forward-exp (f64+ u 1.0) (f64/ 2.0 x) ord-k b0
         (f64* b0 (f64+ 1.0 (f64/ (f64+ (f64+ 0.5 u) (f64* a0 ff)) x))) 0 x scaled)))
 
-  ;; 1-div low-register Thompson-Barnett CF2 for K_v combining (ap*r0 -> pr) and tail-calling cf2-ik-kv-finish.
+  ;; 1-div low-register Thompson-Barnett CF2 for K_v combining (ap*r0 -> pr) and tail-calling cf2-ik-kv-finish (exact x!).
   (def- cf2-ik-kv ((ki i64) (d f64) (del f64) (f f64) (pr f64) (r1 f64) (qsum f64) (s f64)
                    (u f64) (x f64) (ord-k i64) (scaled bool)) -> f64
     (let* ((tab (inv-k-tab)) (k (f64 ki)) (a0 (f64- (f64* u u) 0.25))
