@@ -1,0 +1,292 @@
+;;; ext/ml/vlm/vlm_json_strict.aln -- Pure-Alien Strict RFC-8259 JSON & UTF-8 Primitives.
+;;;
+;;; Pure (--caps none), zero FFI. Validates UTF-8 (rejecting overlongs, surrogates, >0x10FFFF),
+;;; decodes \uXXXX and UTF-16 surrogate pairs before key comparisons, and rejects control chars
+;;; < 0x20, leading zeros, trailing commas, missing values, depth > 32, and duplicate keys.
+
+(module vlm_json_strict
+  (export vlm-valid-utf8 vlm-skip-ws vlm-parse-json-str vlm-parse-json-u64 vlm-skip-json-val)
+
+  ;; Max positive Alien fixnum i64 (2^60 - 1) used for overflow-guarded integer parsing.
+  (def- max-i64 () -> i64 1152921504606846975)
+
+  ;; Returns true iff byte b is an ASCII decimal digit '0'..'9'.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Advances index i past RFC-8259 whitespace (space, tab, CR, LF).
+  (def- skip-ws-go ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10))
+          (skip-ws-go s (fx+ i 1) n)
+          i))))
+
+  ;; Skips RFC-8259 whitespace starting at byte index i in s.
+  (def vlm-skip-ws ((s str) (i i64)) -> i64
+    (skip-ws-go s i (len s)))
+
+  ;; Validates extra continuation bytes starting at i + k and folds into codepoint cp.
+  (def- utf8-cont ((s str) (i i64) (k i64) (extra i64) (cp i64)) -> i64
+    (if (fx> k extra) cp
+      (let ((b (byte s (fx+ i k))))
+        (if (not (fx= (fxand b 192) 128)) -1
+          (utf8-cont s i (fx+ k 1) extra (fxor (fxshl cp 6) (fxand b 63)))))))
+
+  ;; Loops over s checking strict UTF-8 encoding (no overlongs, surrogates, or > U+10FFFF).
+  (def- valid-utf8-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (fx< c 128)
+          (valid-utf8-go s (fx+ i 1) n)
+          (let ((extra (cond
+                         ((fx= (fxand c 224) 192) 1)
+                         ((fx= (fxand c 240) 224) 2)
+                         ((fx= (fxand c 248) 240) 3)
+                         (t 0)))
+                (cp0 (cond
+                       ((fx= (fxand c 224) 192) (fxand c 31))
+                       ((fx= (fxand c 240) 224) (fxand c 15))
+                       ((fx= (fxand c 248) 240) (fxand c 7))
+                       (t 0)))
+                (min-cp (cond
+                          ((fx= (fxand c 224) 192) 128)
+                          ((fx= (fxand c 240) 224) 2048)
+                          (t 65536))))
+            (if (or (fx= extra 0) (fx>= (fx+ i extra) n)) nil
+              (let ((cp (utf8-cont s i 1 extra cp0)))
+                (if (or (fx< cp min-cp) (fx> cp 1114111)
+                        (and (fx>= cp 55296) (fx<= cp 57343)))
+                  nil
+                  (valid-utf8-go s (fx+ i (fx+ extra 1)) n)))))))))
+
+  ;; Returns true iff raw byte string s is strictly valid UTF-8.
+  (def vlm-valid-utf8 ((s str)) -> bool
+    (valid-utf8-go s 0 (len s)))
+
+  ;; Decodes one ASCII hex digit byte to 0..15, or -1 if invalid.
+  (def- hex-digit ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Parses 4 hex digits at s[i..i+4); returns 0..65535 or -1 on error.
+  (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n) -1
+      (let ((d0 (hex-digit (byte s i)))
+            (d1 (hex-digit (byte s (fx+ i 1))))
+            (d2 (hex-digit (byte s (fx+ i 2))))
+            (d3 (hex-digit (byte s (fx+ i 3)))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0)) -1
+          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+
+  ;; Encodes Unicode scalar value cp into affine strbuf b as 1..4 UTF-8 bytes.
+  (def- push-utf8 ((b !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! b cp))
+      ((fx< cp 2048)
+       (strbuf-push-byte!
+         (strbuf-push-byte! b (fxor 192 (fxshr cp 6)))
+         (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte! b (fxor 224 (fxshr cp 12)))
+           (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))
+      (t
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte!
+             (strbuf-push-byte! b (fxor 240 (fxshr cp 18)))
+             (fxor 128 (fxand (fxshr cp 12) 63)))
+           (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))))
+
+  ;; Maps single-char JSON escape byte after '\' to decoded byte, or -1 if invalid.
+  (def- simple-esc ((e i64)) -> i64
+    (cond
+      ((fx= e 34) 34)
+      ((fx= e 92) 92)
+      ((fx= e 47) 47)
+      ((fx= e 98) 8)
+      ((fx= e 102) 12)
+      ((fx= e 110) 10)
+      ((fx= e 114) 13)
+      ((fx= e 116) 9)
+      (t -1)))
+
+  ;; Decodes a \uXXXX escape (including mandatory UTF-16 surrogate pairing); returns (values cp next-j) or (values -1 err-j).
+  (def- decode-u-esc ((s str) (j i64) (n i64)) -> (pair i64 i64)
+    (let ((u1 (parse-hex4 s j n)))
+      (if (fx< u1 0) (cons -1 j)
+        (let ((j3 (fx+ j 4)))
+          (cond
+            ((and (fx>= u1 56320) (fx<= u1 57343)) (cons -1 j3))
+            ((and (fx>= u1 55296) (fx<= u1 56319))
+             (if (or (fx> (fx+ j3 2) n)
+                     (not (fx= (byte s j3) 92))
+                     (not (fx= (byte s (fx+ j3 1)) 117)))
+               (cons -1 j3)
+               (let ((u2 (parse-hex4 s (fx+ j3 2) n)))
+                 (if (or (fx< u2 56320) (fx> u2 57343)) (cons -1 j3)
+                   (cons (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))
+                         (fx+ j3 6))))))
+            (t (cons u1 j3)))))))
+
+  ;; Parses characters inside a JSON string starting after opening '"' into affine strbuf b.
+  (def- parse-str-go ((s str) (j i64) (n i64) (b !strbuf)) -> (vec any)
+    (if (fx>= j n) (vec nil "" j)
+      (let ((c (byte s j)))
+        (cond
+          ((fx= c 34) (vec t (strbuf-to-str b) (fx+ j 1)))
+          ((fx< c 32) (vec nil "" j))
+          ((fx= c 92)
+           (let ((j1 (fx+ j 1)))
+             (if (fx>= j1 n) (vec nil "" j1)
+               (let ((e (byte s j1))
+                     (j2 (fx+ j1 1)))
+                 (if (fx= e 117)
+                   (let ((ur (decode-u-esc s j2 n)))
+                     (if (fx< (car ur) 0) (vec nil "" (cdr ur))
+                       (parse-str-go s (cdr ur) n (push-utf8 b (car ur)))))
+                   (let ((ch (simple-esc e)))
+                     (if (fx< ch 0) (vec nil "" j2)
+                       (parse-str-go s j2 n (strbuf-push-byte! b ch)))))))))
+          (t (parse-str-go s (fx+ j 1) n (strbuf-push-byte! b c)))))))
+
+  ;; Parses a strict RFC-8259 JSON string at index i; returns (vec ok-bool decoded-str next-i).
+  (def vlm-parse-json-str ((s str) (i i64)) -> (vec any)
+    (let ((i0 (vlm-skip-ws s i))
+          (n (len s)))
+      (if (or (fx>= i0 n) (not (fx= (byte s i0) 34)))
+        (vec nil "" i0)
+        (parse-str-go s (fx+ i0 1) n (strbuf-new 32)))))
+
+  ;; Accumulates unsigned base-10 digits with overflow guard up to max positive i64.
+  (def- parse-u64-go ((s str) (j i64) (n i64) (v i64)) -> (vec any)
+    (if (fx>= j n) (vec t v j)
+      (let ((c (byte s j)))
+        (if (not (digit? c)) (vec t v j)
+          (let ((d (fx- c 48)))
+            (if (fx> v (fx/ (fx- (max-i64) d) 10))
+              (vec nil 0 j)
+              (parse-u64-go s (fx+ j 1) n (fx+ (fx* v 10) d))))))))
+
+  ;; Parses a strict unsigned JSON integer at index i; returns (vec ok-bool val-i64 next-i).
+  (def vlm-parse-json-u64 ((s str) (i i64)) -> (vec any)
+    (let ((i0 (vlm-skip-ws s i))
+          (n (len s)))
+      (cond
+        ((or (fx>= i0 n) (not (digit? (byte s i0)))) (vec nil 0 i0))
+        ((and (fx= (byte s i0) 48)
+              (fx< (fx+ i0 1) n)
+              (digit? (byte s (fx+ i0 1))))
+         (vec nil 0 i0))
+        (t (parse-u64-go s i0 n 0)))))
+
+  ;; Scans zero or more ASCII digits starting at index i.
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (digit? (byte s i)))) i
+      (scan-digits s (fx+ i 1) n)))
+
+  ;; Skips a strict RFC-8259 JSON number starting at i0; returns (pair ok-bool next-i).
+  (def- skip-json-num ((s str) (i0 i64) (n i64)) -> (pair bool i64)
+    (let ((i1 (if (and (fx< i0 n) (fx= (byte s i0) 45)) (fx+ i0 1) i0)))
+      (if (or (fx>= i1 n) (not (digit? (byte s i1))))
+        (cons nil i1)
+        (let ((i2 (if (fx= (byte s i1) 48)
+                    (if (and (fx< (fx+ i1 1) n) (digit? (byte s (fx+ i1 1)))) -1 (fx+ i1 1))
+                    (scan-digits s i1 n))))
+          (if (fx< i2 0)
+            (cons nil i1)
+            (let ((i3 (if (and (fx< i2 n) (fx= (byte s i2) 46))
+                        (let ((f0 (fx+ i2 1)))
+                          (if (or (fx>= f0 n) (not (digit? (byte s f0)))) -1
+                            (scan-digits s f0 n)))
+                        i2)))
+              (cond
+                ((fx< i3 0) (cons nil i2))
+                ((and (fx< i3 n) (or (fx= (byte s i3) 101) (fx= (byte s i3) 69)))
+                 (let* ((e0 (fx+ i3 1))
+                        (e1 (if (and (fx< e0 n) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45)))
+                              (fx+ e0 1) e0)))
+                   (if (or (fx>= e1 n) (not (digit? (byte s e1))))
+                     (cons nil e1)
+                     (cons t (scan-digits s e1 n)))))
+                (t (cons t i3)))))))))
+
+  ;; Skips members of a non-empty JSON object enforcing O(1) unique key detection via map.
+  (def- skip-json-obj ((s str) (i i64) (n i64) (depth i64) (seen (map str bool))) -> (pair bool i64)
+    (let ((kr (vlm-parse-json-str s i)))
+      (if (or (not (at kr 0)) (map-has seen (at kr 1)))
+        (cons nil (at kr 2))
+        (let ((ic (skip-ws-go s (at kr 2) n)))
+          (if (or (fx>= ic n) (not (fx= (byte s ic) 58)))
+            (cons nil ic)
+            (let ((vr (vlm-skip-json-val s (fx+ ic 1) (fx+ depth 1))))
+              (if (not (car vr)) vr
+                (let ((ia (skip-ws-go s (cdr vr) n)))
+                  (cond
+                    ((fx>= ia n) (cons nil ia))
+                    ((fx= (byte s ia) 125) (cons t (fx+ ia 1)))
+                    ((fx= (byte s ia) 44)
+                     (skip-json-obj s (fx+ ia 1) n depth (put seen (at kr 1) t)))
+                    (t (cons nil ia)))))))))))
+
+  ;; Skips elements of a non-empty JSON array rejecting trailing commas and missing values.
+  (def- skip-json-arr ((s str) (i i64) (n i64) (depth i64)) -> (pair bool i64)
+    (let ((vr (vlm-skip-json-val s i (fx+ depth 1))))
+      (if (not (car vr)) vr
+        (let ((ia (skip-ws-go s (cdr vr) n)))
+          (cond
+            ((fx>= ia n) (cons nil ia))
+            ((fx= (byte s ia) 93) (cons t (fx+ ia 1)))
+            ((fx= (byte s ia) 44) (skip-json-arr s (fx+ ia 1) n depth))
+            (t (cons nil ia)))))))
+
+  ;; Matches 4-byte ASCII literal (true/null) at s[i..i+4).
+  (def- match4? ((s str) (i i64) (n i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool
+    (and (fx<= (fx+ i 4) n)
+         (fx= (byte s i) b0)
+         (fx= (byte s (fx+ i 1)) b1)
+         (fx= (byte s (fx+ i 2)) b2)
+         (fx= (byte s (fx+ i 3)) b3)))
+
+  ;; Matches 5-byte ASCII literal (false) at s[i..i+5).
+  (def- match5? ((s str) (i i64) (n i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> bool
+    (and (fx<= (fx+ i 5) n)
+         (fx= (byte s i) b0)
+         (fx= (byte s (fx+ i 1)) b1)
+         (fx= (byte s (fx+ i 2)) b2)
+         (fx= (byte s (fx+ i 3)) b3)
+         (fx= (byte s (fx+ i 4)) b4)))
+
+  ;; Strictly validates and skips one RFC-8259 JSON value at index i (max nesting depth 32).
+  (def vlm-skip-json-val ((s str) (i i64) (depth i64)) -> (pair bool i64)
+    (if (fx> depth 32) (cons nil i)
+      (let ((n (len s))
+            (i0 (vlm-skip-ws s i)))
+        (if (fx>= i0 n) (cons nil i0)
+          (let ((c (byte s i0)))
+            (cond
+              ((fx= c 34)
+               (let ((sr (vlm-parse-json-str s i0)))
+                 (cons (at sr 0) (at sr 2))))
+              ((fx= c 123)
+               (let ((i1 (skip-ws-go s (fx+ i0 1) n)))
+                 (if (and (fx< i1 n) (fx= (byte s i1) 125))
+                   (cons t (fx+ i1 1))
+                   (skip-json-obj s i1 n depth (map)))))
+              ((fx= c 91)
+               (let ((i1 (skip-ws-go s (fx+ i0 1) n)))
+                 (if (and (fx< i1 n) (fx= (byte s i1) 93))
+                   (cons t (fx+ i1 1))
+                   (skip-json-arr s i1 n depth))))
+              ((match4? s i0 n 116 114 117 101) (cons t (fx+ i0 4)))
+              ((match5? s i0 n 102 97 108 115 101) (cons t (fx+ i0 5)))
+              ((match4? s i0 n 110 117 108 108) (cons t (fx+ i0 4)))
+              ((or (fx= c 45) (digit? c)) (skip-json-num s i0 n))
+              (t (cons nil i0)))))))))

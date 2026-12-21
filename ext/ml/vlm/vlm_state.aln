@@ -1,0 +1,579 @@
+;;; ext/ml/vlm/vlm_state.aln -- AlienVLM Engine Layout, Slab Carving, RoPE Init, & Span Auth.
+
+(module vlm_state
+  (import vlm_cuda_ffi :as cu)
+  (export ENG_BYTES ENG_ID ENG_DEV ENG_LOADED ENG_CTX ENG_POISON ENG_CTX_LOST ENG_DMA_QUAR
+          ENG_GRAPHS_OK ENG_MODEL_GEN ENG_VIS_EPOCH ENG_STREAM ENG_LT_H ENG_SLAB ENG_WS
+          ENG_HSTAGE ENG_MOD80 ENG_MOD90 ENG_SEQ_GEN ENG_FREE_PGS ENG_NUM_EOS ENG_EOS_IDS
+          ENG_PAD_ID ENG_IMG_TOK ENG_VID_TOK ENG_HAS_PRIM ENG_MU ENG_CAPS ENG_CFG ENG_PLAN
+          ENG_VIS_MAN ENG_LT_TN ENG_LT_BIAS ENG_LT_GELU ENG_DGRAPHS ENG_DBUCKETS ENG_KARGS
+          ENG_TMAP_K ENG_TMAP_V
+          Q_PATCH_VID Q_PATCH_IMG Q_M_LN Q_M_W0 Q_M_B0 Q_M_W2 Q_M_B2 Q_EMBED Q_FINAL_NORM
+          Q_LM_HEAD D_KV_CACHE S_PATCH_W S_PATCH_B S_POS_EMB S_POST_LN_W S_POST_LN_B
+          S_PROBE S_HEAD_IN_W S_HEAD_IN_B S_HEAD_O_W S_HEAD_O_B S_HEAD_LN_W S_HEAD_LN_B
+          S_HEAD_FC1_W S_HEAD_FC1_B S_HEAD_FC2_W S_HEAD_FC2_B D_VIS_EMB D_ROPE3D D_ROPE2D
+          D_WIN_IDX D_REV_IDX D_CU_SEQ D_CU_WIN D_PRE_TOK D_PRE_P3D D_VIS_SCAT D_PAGE_TAB
+          D_OUT_TOKS D_CTRL D_SIG_MAP D_SIG_CU D_WORK
+          ENG_Q_VIT ENG_Q_LLM ENG_S_LAY ENG_FREE_STK ENG_LT_CACHE ENG_SEQS
+          SEQ_BYTES SEQ_LIVE SEQ_FAULTED SEQ_GEN SEQ_MGEN SEQ_MAX_SLOTS SEQ_NPAGES
+          SEQ_LEN SEQ_RPOS SEQ_RDELTA SEQ_PENDING SEQ_FIN SEQ_CTOK SEQ_SEED SEQ_RSTEP SEQ_PIDS
+          CTRL_BYTES CTRL_ACTB CTRL_CSTEP CTRL_IGEOS CTRL_NEOS CTRL_EOS CTRL_PAD CTRL_MGEN
+          CTRL_MPGS CTRL_VOCAB CTRL_TEMP CTRL_TOPP CTRL_CTOK CTRL_SLEN CTRL_MSLOT CTRL_RPOS
+          CTRL_FIN CTRL_OLENS CTRL_RFLT CTRL_SFLT CTRL_PFLT CTRL_SEED CTRL_RSTEP CTRL_PCU
+          CTRL_ENF CTRL_BTOK
+          CFG_FAMILY CFG_PREC CFG_VDEPTH CFG_VH CFG_VHEADS CFG_VHDIM CFG_VINT CFG_VINTP
+          CFG_LLAYERS CFG_LH CFG_LINT CFG_LHEADS CFG_LKV CFG_LHDIM CFG_VOCAB CFG_TIE
+          CFG_MPGS CFG_PGSZ CFG_MROPE CFG_MGRID CFG_MPATCH CFG_MVIS CFG_MPRE CFG_MBATCH
+          CFG_MGEN CFG_MMEDIA CFG_MAX_RGB CFG_MAX_HZ CFG_MAX_RS
+          vlm-seq-ptr vlm-qvit-ptr vlm-qllm-ptr vlm-slay-ptr vlm-lt-slot-ptr
+          vlm-dma-state vlm-drain-stream vlm-h2d-fail vlm-htod-drain vlm-carve-engine-slab vlm-init-rope-tables
+          vlm-spans-overlap vlm-validate-span vlm-karg-set-u64 vlm-karg-set-u32
+          vlm-karg-set-f32 vlm-klaunch)
+
+  ;; VlmEngine scalar/struct field offsets.
+  (def ENG_ID () -> i64 0)
+  (def ENG_DEV () -> i64 8)
+  (def ENG_LOADED () -> i64 12)
+  (def ENG_CTX () -> i64 16)
+  (def ENG_POISON () -> i64 24)
+  (def ENG_CTX_LOST () -> i64 28)
+  (def ENG_DMA_QUAR () -> i64 32)
+  (def ENG_GRAPHS_OK () -> i64 36)
+  (def ENG_MODEL_GEN () -> i64 40)
+  (def ENG_VIS_EPOCH () -> i64 48)
+  (def ENG_STREAM () -> i64 56)
+  (def ENG_LT_H () -> i64 64)
+  (def ENG_SLAB () -> i64 72)
+  (def ENG_WS () -> i64 80)
+  (def ENG_HSTAGE () -> i64 88)
+  (def ENG_MOD80 () -> i64 96)
+  (def ENG_MOD90 () -> i64 104)
+  (def ENG_SEQ_GEN () -> i64 112)
+  (def ENG_FREE_PGS () -> i64 120)
+  (def ENG_NUM_EOS () -> i64 124)
+  (def ENG_EOS_IDS () -> i64 128)
+  (def ENG_PAD_ID () -> i64 160)
+  (def ENG_IMG_TOK () -> i64 164)
+  (def ENG_VID_TOK () -> i64 168)
+  (def ENG_HAS_PRIM () -> i64 172)
+  (def ENG_MU () -> i64 176)
+  (def ENG_CAPS () -> i64 240)
+  (def ENG_CFG () -> i64 288)
+  (def ENG_PLAN () -> i64 448)
+  (def ENG_VIS_MAN () -> i64 592)
+  (def ENG_LT_TN () -> i64 2664)
+  (def ENG_LT_BIAS () -> i64 2672)
+  (def ENG_LT_GELU () -> i64 2680)
+  (def ENG_DGRAPHS () -> i64 2688)
+  (def ENG_DBUCKETS () -> i64 2720)
+  (def ENG_KARGS () -> i64 2736)
+  (def ENG_TMAP_K () -> i64 3136)
+  (def ENG_TMAP_V () -> i64 3264)
+
+  ;; Carved slab device pointer offsets inside VlmEngine.
+  (def Q_PATCH_VID () -> i64 3400)
+  (def Q_PATCH_IMG () -> i64 3408)
+  (def Q_M_LN () -> i64 3416)
+  (def Q_M_W0 () -> i64 3424)
+  (def Q_M_B0 () -> i64 3432)
+  (def Q_M_W2 () -> i64 3440)
+  (def Q_M_B2 () -> i64 3448)
+  (def Q_EMBED () -> i64 3456)
+  (def Q_FINAL_NORM () -> i64 3464)
+  (def Q_LM_HEAD () -> i64 3472)
+  (def D_KV_CACHE () -> i64 3480)
+  (def S_PATCH_W () -> i64 3488)
+  (def S_PATCH_B () -> i64 3496)
+  (def S_POS_EMB () -> i64 3504)
+  (def S_POST_LN_W () -> i64 3512)
+  (def S_POST_LN_B () -> i64 3520)
+  (def S_PROBE () -> i64 3528)
+  (def S_HEAD_IN_W () -> i64 3536)
+  (def S_HEAD_IN_B () -> i64 3544)
+  (def S_HEAD_O_W () -> i64 3552)
+  (def S_HEAD_O_B () -> i64 3560)
+  (def S_HEAD_LN_W () -> i64 3568)
+  (def S_HEAD_LN_B () -> i64 3576)
+  (def S_HEAD_FC1_W () -> i64 3584)
+  (def S_HEAD_FC1_B () -> i64 3592)
+  (def S_HEAD_FC2_W () -> i64 3600)
+  (def S_HEAD_FC2_B () -> i64 3608)
+  (def D_VIS_EMB () -> i64 3616)
+  (def D_ROPE3D () -> i64 3624)
+  (def D_ROPE2D () -> i64 3632)
+  (def D_WIN_IDX () -> i64 3640)
+  (def D_REV_IDX () -> i64 3648)
+  (def D_CU_SEQ () -> i64 3656)
+  (def D_CU_WIN () -> i64 3664)
+  (def D_PRE_TOK () -> i64 3672)
+  (def D_PRE_P3D () -> i64 3680)
+  (def D_VIS_SCAT () -> i64 3688)
+  (def D_PAGE_TAB () -> i64 3696)
+  (def D_OUT_TOKS () -> i64 3704)
+  (def D_CTRL () -> i64 3712)
+  (def D_SIG_MAP () -> i64 3720)
+  (def D_SIG_CU () -> i64 3728)
+  (def D_WORK () -> i64 3736)
+
+  ;; Fixed arrays inside VlmEngine.
+  (def ENG_Q_VIT () -> i64 3744)
+  (def ENG_Q_LLM () -> i64 6304)
+  (def ENG_S_LAY () -> i64 8320)
+  (def ENG_FREE_STK () -> i64 10912)
+  (def ENG_LT_CACHE () -> i64 19104)
+  (def ENG_SEQS () -> i64 29088)
+  (def ENG_BYTES () -> i64 558080)
+
+  ;; VlmSeqSlot offsets (8264 B per slot).
+  (def SEQ_LIVE () -> i64 0)
+  (def SEQ_FAULTED () -> i64 4)
+  (def SEQ_GEN () -> i64 8)
+  (def SEQ_MGEN () -> i64 16)
+  (def SEQ_MAX_SLOTS () -> i64 24)
+  (def SEQ_NPAGES () -> i64 28)
+  (def SEQ_LEN () -> i64 32)
+  (def SEQ_RPOS () -> i64 36)
+  (def SEQ_RDELTA () -> i64 40)
+  (def SEQ_PENDING () -> i64 44)
+  (def SEQ_FIN () -> i64 48)
+  (def SEQ_CTOK () -> i64 52)
+  (def SEQ_SEED () -> i64 56)
+  (def SEQ_RSTEP () -> i64 64)
+  (def SEQ_PIDS () -> i64 72)
+  (def SEQ_BYTES () -> i64 8264)
+
+  ;; VlmDeviceCtrl exact C11 offsets (536 B).
+  (def CTRL_BYTES () -> i64 536)
+  (def CTRL_ACTB () -> i64 0)
+  (def CTRL_CSTEP () -> i64 4)
+  (def CTRL_IGEOS () -> i64 8)
+  (def CTRL_NEOS () -> i64 12)
+  (def CTRL_EOS () -> i64 16)
+  (def CTRL_PAD () -> i64 48)
+  (def CTRL_MGEN () -> i64 52)
+  (def CTRL_MPGS () -> i64 56)
+  (def CTRL_VOCAB () -> i64 60)
+  (def CTRL_TEMP () -> i64 64)
+  (def CTRL_TOPP () -> i64 68)
+  (def CTRL_CTOK () -> i64 72)
+  (def CTRL_SLEN () -> i64 104)
+  (def CTRL_MSLOT () -> i64 136)
+  (def CTRL_RPOS () -> i64 168)
+  (def CTRL_FIN () -> i64 200)
+  (def CTRL_OLENS () -> i64 232)
+  (def CTRL_RFLT () -> i64 264)
+  (def CTRL_SFLT () -> i64 296)
+  (def CTRL_PFLT () -> i64 328)
+  (def CTRL_SEED () -> i64 360)
+  (def CTRL_RSTEP () -> i64 424)
+  (def CTRL_PCU () -> i64 488)
+  (def CTRL_ENF () -> i64 524)
+  (def CTRL_BTOK () -> i64 528)
+
+  ;; VlmModelConfig field offsets (40 x u32 = 160 B).
+  (def CFG_FAMILY () -> i64 8)
+  (def CFG_PREC () -> i64 12)
+  (def CFG_VDEPTH () -> i64 16)
+  (def CFG_VH () -> i64 20)
+  (def CFG_VHEADS () -> i64 24)
+  (def CFG_VHDIM () -> i64 28)
+  (def CFG_VINT () -> i64 32)
+  (def CFG_VINTP () -> i64 36)
+  (def CFG_LLAYERS () -> i64 56)
+  (def CFG_LH () -> i64 60)
+  (def CFG_LINT () -> i64 64)
+  (def CFG_LHEADS () -> i64 68)
+  (def CFG_LKV () -> i64 72)
+  (def CFG_LHDIM () -> i64 76)
+  (def CFG_VOCAB () -> i64 80)
+  (def CFG_TIE () -> i64 84)
+  (def CFG_MPGS () -> i64 88)
+  (def CFG_PGSZ () -> i64 92)
+  (def CFG_MROPE () -> i64 96)
+  (def CFG_MGRID () -> i64 100)
+  (def CFG_MPATCH () -> i64 104)
+  (def CFG_MVIS () -> i64 108)
+  (def CFG_MPRE () -> i64 112)
+  (def CFG_MBATCH () -> i64 116)
+  (def CFG_MGEN () -> i64 120)
+  (def CFG_MMEDIA () -> i64 124)
+  (def CFG_MAX_RGB () -> i64 136)
+  (def CFG_MAX_HZ () -> i64 140)
+  (def CFG_MAX_RS () -> i64 144)
+
+  ;; Pointer accessors into fixed tables inside VlmEngine.
+  (def vlm-seq-ptr ((eng int) (idx i64)) -> int (+ eng (fx+ (ENG_SEQS) (fx* idx (SEQ_BYTES)))))
+  (def vlm-qvit-ptr ((eng int) (l i64)) -> int (+ eng (fx+ (ENG_Q_VIT) (fx* l 80))))
+  (def vlm-qllm-ptr ((eng int) (l i64)) -> int (+ eng (fx+ (ENG_Q_LLM) (fx* l 56))))
+  (def vlm-slay-ptr ((eng int) (l i64)) -> int (+ eng (fx+ (ENG_S_LAY) (fx* l 96))))
+  (def vlm-lt-slot-ptr ((eng int) (idx i64)) -> int (+ eng (fx+ (ENG_LT_CACHE) (fx* idx 104))))
+
+  ;; Returns VLM_DMA_UNPROVEN_QUARANTINE if engine is quarantined, else VLM_DMA_DRAINED.
+  (def vlm-dma-state ((eng int)) -> i64 !ffi
+    (if (and (not (= eng 0)) (not (fx= (ffi-read-i32 eng (ENG_DMA_QUAR)) 0)))
+      (cu/VLM_DMA_UNPROVEN_QUARANTINE)
+      (cu/VLM_DMA_DRAINED)))
+
+  ;; Synchronizes engine stream; quarantines and poisons/marks context_lost on failure.
+  (def vlm-drain-stream ((eng int) (err int) (where str)) -> i64 !ffi
+    (let ((rc (cu/cu-stream-sync (ffi-read-u64 eng (ENG_STREAM)))))
+      (if (fx= rc 0) (cu/VLM_OK)
+        (progn
+          (ffi-write-i32 eng (ENG_DMA_QUAR) 1)
+          (if (cu/vlm-is-sticky-cu rc)
+            (progn
+              (ffi-write-i32 eng (ENG_CTX_LOST) 1)
+              (cu/vlm-set-err err (cu/VLM_ERR_CONTEXT_LOST) (cu/VLM_DMA_UNPROVEN_QUARANTINE)
+                              (cat where ": fatal CUDA context error")))
+            (progn
+              (ffi-write-i32 eng (ENG_POISON) 1)
+              (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_UNPROVEN_QUARANTINE)
+                              (cat where ": stream drain failed"))))))))
+
+  ;; Drains stream after a failed H2D enqueue; quarantines and classifies sticky CUresult.
+  (def vlm-h2d-fail ((eng int) (h2d-rc i64) (tag str) (err int)) -> i64 !ffi
+    (let ((drc (vlm-drain-stream eng err tag)))
+      (ffi-write-i32 eng (ENG_DMA_QUAR) 1)
+      (if (or (fx= drc (cu/VLM_ERR_CONTEXT_LOST)) (cu/vlm-is-sticky-cu h2d-rc))
+        (progn (ffi-write-i32 eng (ENG_CTX_LOST) 1)
+               (cu/vlm-set-err err (cu/VLM_ERR_CONTEXT_LOST) (cu/VLM_DMA_UNPROVEN_QUARANTINE) (cat tag ": H2D context lost")))
+        (progn (ffi-write-i32 eng (ENG_POISON) 1)
+               (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_UNPROVEN_QUARANTINE) (cat tag ": H2D enqueue failed"))))))
+
+  ;; Enqueues async H2D transfer on engine stream and drains; classifies sticky CUresult on failure.
+  (def vlm-htod-drain ((eng int) (dst int) (src int) (n i64) (tag str) (err int)) -> i64 !ffi
+    (let ((rc (cu/cu-htod-async dst src n (ffi-read-u64 eng (ENG_STREAM)))))
+      (if (fx= rc 0) (vlm-drain-stream eng err tag) (vlm-h2d-fail eng rc tag err))))
+
+  ;; Classifies an unexpected CUDA query error (sticky -> CONTEXT_LOST, else POISON/CUDA).
+  (def- cu-query-err ((eng int) (rc i64) (err int) (msg str)) -> i64 !ffi
+    (if (cu/vlm-is-sticky-cu rc)
+      (progn (ffi-write-i32 eng (ENG_CTX_LOST) 1)
+             (cu/vlm-set-err err (cu/VLM_ERR_CONTEXT_LOST) (vlm-dma-state eng) (cat msg ": context lost")))
+      (progn (ffi-write-i32 eng (ENG_POISON) 1)
+             (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (vlm-dma-state eng) msg))))
+
+  ;; Kernel argument packing helpers using ENG_KARGS scratch (zero per-launch allocation).
+  (def vlm-karg-set-u64 ((eng int) (idx i64) (val int)) -> i64 !ffi
+    (let* ((base (+ eng (ENG_KARGS)))
+           (vptr (+ base (fx* idx 8)))
+           (pptr (+ base (fx+ 192 (fx* idx 8)))))
+      (ffi-write-u64 vptr 0 val)
+      (ffi-write-u64 pptr 0 vptr)
+      0))
+
+  (def vlm-karg-set-u32 ((eng int) (idx i64) (val i64)) -> i64 !ffi
+    (let* ((base (+ eng (ENG_KARGS)))
+           (vptr (+ base (fx* idx 8)))
+           (pptr (+ base (fx+ 192 (fx* idx 8)))))
+      (ffi-write-i32 vptr 0 val)
+      (ffi-write-u64 pptr 0 vptr)
+      0))
+
+  (def vlm-karg-set-f32 ((eng int) (idx i64) (val f64)) -> i64 !ffi
+    (let* ((base (+ eng (ENG_KARGS)))
+           (vptr (+ base (fx* idx 8)))
+           (pptr (+ base (fx+ 192 (fx* idx 8)))))
+      (ffi-write-f32 vptr 0 val)
+      (ffi-write-u64 pptr 0 vptr)
+      0))
+
+  ;; Launches kernel fn-name from mod-tok (ENG_MOD80 or ENG_MOD90) with packed ENG_KARGS.
+  (def vlm-klaunch ((eng int) (mod-tok i64) (fn-name str)
+                    (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64)) -> i64 !ffi
+    (if (or (fx<= gx 0) (fx<= gy 0) (fx<= gz 0)) 0
+      (cu/vlm-drv-launch mod-tok fn-name gx gy gz bx by bz smem
+                         (ffi-read-u64 eng (ENG_STREAM))
+                         (+ eng (fx+ (ENG_KARGS) 192)))))
+
+  ;; Advances monotonic 256B-aligned slab cursor, storing pointer at (dst + off).
+  (def- carve-store ((dst int) (off i64) (cur int) (raw i64)) -> int !ffi
+    (ffi-write-u64 dst off cur)
+    (+ cur (cu/vlm-align256 raw)))
+
+  (def- carve-qvit-loop ((eng int) (l i64) (depth i64) (hv i64) (iv i64) (cur int)) -> int !ffi
+    (if (fx>= l depth) cur
+      (let* ((w (vlm-qvit-ptr eng l))
+             (c1 (carve-store w 0 cur (fx* hv 2)))
+             (c2 (carve-store w 8 c1 (fx* (fx* 3 hv) (fx* hv 2))))
+             (c3 (carve-store w 16 c2 (fx* 3 (fx* hv 2))))
+             (c4 (carve-store w 24 c3 (fx* hv (fx* hv 2))))
+             (c5 (carve-store w 32 c4 (fx* hv 2)))
+             (c6 (carve-store w 40 c5 (fx* hv 2)))
+             (c7 (carve-store w 48 c6 (fx* (fx* 2 iv) (fx* hv 2))))
+             (c8 (carve-store w 56 c7 (fx* (fx* 2 iv) 2)))
+             (c9 (carve-store w 64 c8 (fx* hv (fx* iv 2))))
+             (c10 (carve-store w 72 c9 (fx* hv 2))))
+        (carve-qvit-loop eng (fx+ l 1) depth hv iv c10))))
+
+  (def- carve-qllm-loop ((eng int) (l i64) (layers i64) (hl i64) (il i64) (kvl i64) (cur int)) -> int !ffi
+    (if (fx>= l layers) cur
+      (let* ((w (vlm-qllm-ptr eng l))
+             (qkv (fx+ hl (fx* 2 kvl)))
+             (c1 (carve-store w 0 cur (fx* hl 2)))
+             (c2 (carve-store w 8 c1 (fx* qkv (fx* hl 2))))
+             (c3 (carve-store w 16 c2 (fx* qkv 2)))
+             (c4 (carve-store w 24 c3 (fx* hl (fx* hl 2))))
+             (c5 (carve-store w 32 c4 (fx* hl 2)))
+             (c6 (carve-store w 40 c5 (fx* (fx* 2 il) (fx* hl 2))))
+             (c7 (carve-store w 48 c6 (fx* hl (fx* il 2)))))
+        (carve-qllm-loop eng (fx+ l 1) layers hl il kvl c7))))
+
+  (def- carve-slay-loop ((eng int) (l i64) (h i64) (iv i64) (cur int)) -> int !ffi
+    (if (fx>= l 27) cur
+      (let* ((w (vlm-slay-ptr eng l))
+             (c1 (carve-store w 0 cur (fx* h 2)))
+             (c2 (carve-store w 8 c1 (fx* h 2)))
+             (c3 (carve-store w 16 c2 (fx* (fx* 3 h) (fx* h 2))))
+             (c4 (carve-store w 24 c3 (fx* (fx* 3 h) 2)))
+             (c5 (carve-store w 32 c4 (fx* h (fx* h 2))))
+             (c6 (carve-store w 40 c5 (fx* h 2)))
+             (c7 (carve-store w 48 c6 (fx* h 2)))
+             (c8 (carve-store w 56 c7 (fx* h 2)))
+             (c9 (carve-store w 64 c8 (fx* iv (fx* h 2))))
+             (c10 (carve-store w 72 c9 (fx* iv 2)))
+             (c11 (carve-store w 80 c10 (fx* h (fx* iv 2))))
+             (c12 (carve-store w 88 c11 (fx* h 2))))
+        (carve-slay-loop eng (fx+ l 1) h iv c12))))
+
+  (def- carve-qwen-slab ((eng int) (c int) (cur0 int)) -> i64 !ffi
+    (let* ((hv (ffi-read-u32 c (CFG_VH)))
+           (iv (ffi-read-u32 c (CFG_VINTP)))
+           (hl (ffi-read-u32 c (CFG_LH)))
+           (il (ffi-read-u32 c (CFG_LINT)))
+           (kvl (fx* (ffi-read-u32 c (CFG_LKV)) (ffi-read-u32 c (CFG_LHDIM))))
+           (hm (fx* 4 hv))
+           (np (ffi-read-u32 c (CFG_MPATCH)))
+           (mv (ffi-read-u32 c (CFG_MVIS)))
+           (sp (ffi-read-u32 c (CFG_MPRE)))
+           (bm (ffi-read-u32 c (CFG_MBATCH)))
+           (v (ffi-read-u32 c (CFG_VOCAB)))
+           (c1 (carve-store eng (Q_PATCH_VID) cur0 (fx* hv 2352)))
+           (c2 (carve-store eng (Q_PATCH_IMG) c1 (fx* hv 1184)))
+           (c3 (carve-store eng (Q_M_LN) c2 (fx* hv 2)))
+           (c4 (carve-store eng (Q_M_W0) c3 (fx* hm (fx* hm 2))))
+           (c5 (carve-store eng (Q_M_B0) c4 (fx* hm 2)))
+           (c6 (carve-store eng (Q_M_W2) c5 (fx* hl (fx* hm 2))))
+           (c7 (carve-store eng (Q_M_B2) c6 (fx* hl 2)))
+           (c8 (carve-qvit-loop eng 0 (ffi-read-u32 c (CFG_VDEPTH)) hv iv c7))
+           (c9 (carve-store eng (Q_EMBED) c8 (fx* v (fx* hl 2))))
+           (c10 (carve-store eng (Q_FINAL_NORM) c9 (fx* hl 2)))
+           (c11 (if (not (fx= (ffi-read-u32 c (CFG_TIE)) 0))
+                  (progn (ffi-write-u64 eng (Q_LM_HEAD) (ffi-read-u64 eng (Q_EMBED))) c10)
+                  (carve-store eng (Q_LM_HEAD) c10 (fx* v (fx* hl 2)))))
+           (c12 (carve-qllm-loop eng 0 (ffi-read-u32 c (CFG_LLAYERS)) hl il kvl c11))
+           (kv-b (fx* (fx* (ffi-read-u32 c (CFG_LLAYERS)) 2)
+                      (fx* (fx* (ffi-read-u32 c (CFG_MPGS)) (ffi-read-u32 c (CFG_PGSZ))) (fx* kvl 2))))
+           (c13 (carve-store eng (D_KV_CACHE) c12 kv-b))
+           (c14 (carve-store eng (D_VIS_EMB) c13 (fx* mv (fx* hl 2))))
+           (c15 (carve-store eng (D_ROPE3D) c14 (fx* (fx* 2 (ffi-read-u32 c (CFG_MROPE))) (fx* (fxshr (ffi-read-u32 c (CFG_LHDIM)) 1) 4))))
+           (c16 (carve-store eng (D_ROPE2D) c15 (fx* (fx* 2 (ffi-read-u32 c (CFG_MGRID))) (fx* (fxshr (ffi-read-u32 c (CFG_VHDIM)) 2) 4))))
+           (c17 (carve-store eng (D_WIN_IDX) c16 (fx* mv 4)))
+           (c18 (carve-store eng (D_REV_IDX) c17 (fx* mv 4)))
+           (c19 (carve-store eng (D_CU_SEQ) c18 (fx* (fx+ (fxshr np 2) 1) 4)))
+           (c20 (carve-store eng (D_CU_WIN) c19 (fx* (fx+ (fxshr np 2) 1) 4)))
+           (c21 (carve-store eng (D_PRE_TOK) c20 (fx* sp 4)))
+           (c22 (carve-store eng (D_PRE_P3D) c21 (fx* (fx* 3 sp) 4)))
+           (c23 (carve-store eng (D_VIS_SCAT) c22 (fx* sp 8)))
+           (c24 (carve-store eng (D_PAGE_TAB) c23 (fx* (fx* bm (ffi-read-u32 c (CFG_MPGS))) 4)))
+           (c25 (carve-store eng (D_OUT_TOKS) c24 (fx* (fx* bm (ffi-read-u32 c (CFG_MGEN))) 4)))
+           (c26 (carve-store eng (D_CTRL) c25 8192)))
+      (ffi-write-u64 eng (D_WORK) c26)
+      0))
+
+  (def- carve-siglip-slab ((eng int) (c int) (cur0 int)) -> i64 !ffi
+    (let* ((h (ffi-read-u32 c (CFG_VH)))
+           (iv (ffi-read-u32 c (CFG_VINT)))
+           (bm (ffi-read-u32 c (CFG_MBATCH)))
+           (c1 (carve-store eng (S_PATCH_W) cur0 (fx* h 1184)))
+           (c2 (carve-store eng (S_PATCH_B) c1 (fx* h 2)))
+           (c3 (carve-store eng (S_POS_EMB) c2 (fx* 729 (fx* h 2))))
+           (c4 (carve-store eng (S_POST_LN_W) c3 (fx* h 2)))
+           (c5 (carve-store eng (S_POST_LN_B) c4 (fx* h 2)))
+           (c6 (carve-store eng (S_PROBE) c5 (fx* h 2)))
+           (c7 (carve-store eng (S_HEAD_IN_W) c6 (fx* (fx* 3 h) (fx* h 2))))
+           (c8 (carve-store eng (S_HEAD_IN_B) c7 (fx* (fx* 3 h) 2)))
+           (c9 (carve-store eng (S_HEAD_O_W) c8 (fx* h (fx* h 2))))
+           (c10 (carve-store eng (S_HEAD_O_B) c9 (fx* h 2)))
+           (c11 (carve-store eng (S_HEAD_LN_W) c10 (fx* h 2)))
+           (c12 (carve-store eng (S_HEAD_LN_B) c11 (fx* h 2)))
+           (c13 (carve-store eng (S_HEAD_FC1_W) c12 (fx* iv (fx* h 2))))
+           (c14 (carve-store eng (S_HEAD_FC1_B) c13 (fx* iv 2)))
+           (c15 (carve-store eng (S_HEAD_FC2_W) c14 (fx* h (fx* iv 2))))
+           (c16 (carve-store eng (S_HEAD_FC2_B) c15 (fx* h 2)))
+           (c17 (carve-slay-loop eng 0 h iv c16))
+           (c18 (carve-store eng (D_SIG_MAP) c17 (fx* bm (fx* h 2))))
+           (c19 (carve-store eng (D_SIG_CU) c18 (fx* (fx+ bm 1) 4))))
+      (ffi-write-u64 eng (D_WORK) c19)
+      0))
+
+  ;; Carves all monotonic 256-byte aligned pointers into ENG_SLAB (matching vlm_engine_slab.cuh).
+  (def vlm-carve-engine-slab ((eng int)) -> i64 !ffi
+    (let ((c (+ eng (ENG_CFG)))
+          (cur0 (ffi-read-u64 eng (ENG_SLAB))))
+      (if (fx= (ffi-read-u32 c (CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))
+        (carve-qwen-slab eng c cur0)
+        (carve-siglip-slab eng c cur0))))
+
+  ;; Fills precomputed RoPE cos/sin tables into pinned h_stage and uploads via engine stream.
+  (def- fill-rope-k ((buf int) (p i64) (k i64) (nk i64) (mr i64) (theta f64) (denom f64)) -> i64 !ffi
+    (if (fx>= k nk) 0
+      (let* ((ang (/ (f64 p) (cu/c-pow theta (/ (f64 (fx* 2 k)) denom))))
+             (off-c (fx* (fx+ (fx* p nk) k) 4))
+             (off-s (fx* (fx+ (fx* (fx+ mr p) nk) k) 4)))
+        (ffi-write-f32 buf off-c (cu/c-cos ang))
+        (ffi-write-f32 buf off-s (cu/c-sin ang))
+        (fill-rope-k buf p (fx+ k 1) nk mr theta denom))))
+
+  (def- fill-rope-p ((buf int) (p i64) (mr i64) (nk i64) (theta f64) (denom f64)) -> i64 !ffi
+    (if (fx>= p mr) 0
+      (progn (fill-rope-k buf p 0 nk mr theta denom) (fill-rope-p buf (fx+ p 1) mr nk theta denom))))
+
+  ;; Precomputes and uploads 3D M-RoPE and 2D Vision RoPE tables for Qwen2.5-VL.
+  (def vlm-init-rope-tables ((eng int) (err int)) -> i64 !ffi
+    (let ((c (+ eng (ENG_CFG))))
+      (if (not (fx= (ffi-read-u32 c (CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL)))
+        (vlm-drain-stream eng err "init_slab_zero")
+        (let* ((mr (ffi-read-u32 c (CFG_MROPE)))
+               (ms (ffi-read-u32 c (CFG_MGRID)))
+               (r3b (fx* (fx* 2 mr) 256))
+               (r2b (fx* (fx* 2 ms) 80))
+               (hs (ffi-read-u64 eng (ENG_HSTAGE))))
+          (if (or (fx> r3b (cu/VLM_HOST_STAGE_BYTES)) (fx> r2b (cu/VLM_HOST_STAGE_BYTES)))
+            (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "RoPE table exceeds host staging buffer")
+            (let ((d0 (vlm-drain-stream eng err "init_slab_zero")))
+              (if (not (fx= d0 0)) d0
+                (progn
+                  (fill-rope-p hs 0 mr 64 1000000.0 128.0)
+                  (let ((d1 (vlm-htod-drain eng (ffi-read-u64 eng (D_ROPE3D)) hs r3b "init_rope3d" err)))
+                    (if (not (fx= d1 0)) d1
+                      (progn
+                        (fill-rope-p hs 0 ms 20 10000.0 40.0)
+                        (vlm-htod-drain eng (ffi-read-u64 eng (D_ROPE2D)) hs r2b "init_rope2d" err))))))))))))
+
+  ;; True if two non-empty same-domain VlmBufSpans overlap in address space.
+  (def vlm-spans-overlap ((a int) (ab i64) (b int) (bb i64)) -> bool !ffi
+    (cond
+      ((or (= a 0) (= b 0) (fx<= ab 0) (fx<= bb 0)) nil)
+      ((not (fx= (ffi-read-u32 a 16) (ffi-read-u32 b 16))) nil)
+      (t
+       (let* ((a0 (ffi-read-u64 a 0))
+              (b0 (ffi-read-u64 b 0))
+              (a1 (+ a0 ab))
+              (b1 (+ b0 bb)))
+         (and (< a0 b1) (< b0 a1))))))
+
+  ;; Walks VMM granules within one mapped segment verifying READWRITE access (wraparound-safe).
+  (def- check-vmm-gran-loop ((eng int) (dev i64) (g int) (seg-end int) (gran i64) (err int)) -> i64 !ffi
+    (if (>= g seg-end) (cu/VLM_OK)
+      (let ((ar (cu/cu-vmm-access dev g)))
+        (cond
+          ((cu/vlm-is-sticky-cu (car ar)) (cu-query-err eng (car ar) err "cuMemGetAccess"))
+          ((or (not (fx= (car ar) 0)) (not (fx= (cdr ar) 3)))
+           (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "VMM input span lacks READWRITE at granule"))
+          ((> g (- 18446744073709551615 gran)) (cu/VLM_OK))
+          (t (check-vmm-gran-loop eng dev (+ g gran) seg-end gran err))))))
+
+  ;; Walks mapped VMM segments covering [cur, end) verifying containment and READWRITE access.
+  (def- check-vmm-seg-loop ((eng int) (dev i64) (cur int) (end int) (gran i64) (err int)) -> i64 !ffi
+    (if (>= cur end) (cu/VLM_OK)
+      (let* ((sr (cu/cu-ptr-attr-u64 11 cur)) (zr (cu/cu-ptr-attr-u64 12 cur)) (sb (cdr sr)) (ss (cdr zr)))
+        (cond
+          ((cu/vlm-is-sticky-cu (car sr)) (cu-query-err eng (car sr) err "cuPointerGetAttribute(RANGE_START)"))
+          ((cu/vlm-is-sticky-cu (car zr)) (cu-query-err eng (car zr) err "cuPointerGetAttribute(RANGE_SIZE)"))
+          ((or (not (fx= (car sr) 0)) (not (fx= (car zr) 0)) (<= ss 0) (< cur sb) (<= (+ sb ss) cur))
+           (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "VMM span unmapped or non-progressing"))
+          (t
+           (let* ((seg-end (if (< (+ sb ss) end) (+ sb ss) end)) (ar (cu/cu-vmm-access dev cur)))
+             (cond
+               ((cu/vlm-is-sticky-cu (car ar)) (cu-query-err eng (car ar) err "cuMemGetAccess"))
+               ((or (not (fx= (car ar) 0)) (not (fx= (cdr ar) 3)))
+                (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "VMM input span lacks READWRITE at start"))
+               (t
+                (let ((grc (if (<= cur (- 18446744073709551615 gran))
+                             (check-vmm-gran-loop eng dev (* (/ (+ cur gran) gran) gran) seg-end gran err)
+                             (cu/VLM_OK))))
+                  (if (not (fx= grc 0)) grc (check-vmm-seg-loop eng dev seg-end end gran err)))))))))))
+
+  ;; Validates device VlmBufSpan across cudaMalloc, cudaMallocAsync pool, and read-only VMM.
+  (def- validate-device-span ((eng int) (ptr int) (req-bytes i64) (writable bool) (err int)) -> i64 !ffi
+    (if (not (= (mod ptr 16) 0))
+      (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "device span not 16-byte aligned")
+      (let* ((dev (ffi-read-i32 eng (ENG_DEV)))
+             (mtr (cu/cu-ptr-attr-u32 2 ptr)) (dor (cu/cu-ptr-attr-u32 9 ptr)) (mgr (cu/cu-ptr-attr-u32 8 ptr)))
+        (cond
+          ((cu/vlm-is-sticky-cu (car mtr)) (cu-query-err eng (car mtr) err "cuPointerGetAttribute(MEMORY_TYPE)"))
+          ((cu/vlm-is-sticky-cu (car dor)) (cu-query-err eng (car dor) err "cuPointerGetAttribute(DEVICE_ORDINAL)"))
+          ((cu/vlm-is-sticky-cu (car mgr)) (cu-query-err eng (car mgr) err "cuPointerGetAttribute(IS_MANAGED)"))
+          ((or (not (fx= (car mtr) 0)) (not (fx= (cdr mtr) 2)) (not (fx= (car dor) 0)) (not (fx= (cdr dor) dev)))
+           (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "device span not on engine device"))
+          ((or (not (fx= (car mgr) 0)) (not (fx= (cdr mgr) 0)))
+           (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "managed or invalid device pointer"))
+          (t
+           (let* ((cr-ctx (cu/cu-ptr-attr-u64 1 ptr)) (cr-pool (cu/cu-ptr-attr-u64 17 ptr))
+                  (c-rc (car cr-ctx)) (pctx (cdr cr-ctx)) (p-rc (car cr-pool)) (pool (cdr cr-pool)))
+             (cond
+               ((cu/vlm-is-sticky-cu c-rc) (cu-query-err eng c-rc err "cuPointerGetAttribute(CONTEXT)"))
+               ((cu/vlm-is-sticky-cu p-rc) (cu-query-err eng p-rc err "cuPointerGetAttribute(MEMPOOL)"))
+               ((and (not (fx= c-rc 0)) (not (fx= c-rc 1))) (cu-query-err eng c-rc err "cuPointerGetAttribute(CONTEXT)"))
+               ((and (not (fx= p-rc 0)) (not (fx= p-rc 1))) (cu-query-err eng p-rc err "cuPointerGetAttribute(MEMPOOL)"))
+               ((and (not (= pctx 0)) (= pool 0))
+                (if (not (= pctx (ffi-read-u64 eng (ENG_CTX))))
+                  (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "device span owned by foreign context")
+                  (let* ((rng (cu/cu-mem-addr-range ptr)) (rrc (at rng 0)) (base (at rng 1)) (asz (at rng 2)))
+                    (cond
+                      ((cu/vlm-is-sticky-cu rrc) (cu-query-err eng rrc err "cuMemGetAddressRange"))
+                      ((or (not (fx= rrc 0)) (< ptr base) (> (+ (- ptr base) req-bytes) asz))
+                       (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "device span exceeds backing allocation"))
+                      (t (cu/VLM_OK))))))
+               ((not (= pool 0))
+                (let* ((rsr (cu/cu-ptr-attr-u64 11 ptr)) (rzr (cu/cu-ptr-attr-u64 12 ptr))
+                       (rstart (cdr rsr)) (rsize (cdr rzr)))
+                  (cond
+                    ((cu/vlm-is-sticky-cu (car rsr)) (cu-query-err eng (car rsr) err "cuPointerGetAttribute(POOL_START)"))
+                    ((cu/vlm-is-sticky-cu (car rzr)) (cu-query-err eng (car rzr) err "cuPointerGetAttribute(POOL_SIZE)"))
+                    ((or (not (fx= (car rsr) 0)) (not (fx= (car rzr) 0)) (< ptr rstart) (> (+ (- ptr rstart) req-bytes) rsize))
+                     (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "pool span exceeds UVA range"))
+                    (t (let ((par (cu/cu-pool-access pool dev)))
+                         (cond
+                           ((cu/vlm-is-sticky-cu (car par)) (cu-query-err eng (car par) err "cuMemPoolGetAccess"))
+                           ((or (not (fx= (car par) 0)) (not (fx= (cdr par) 3)))
+                            (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "pool span lacks READWRITE access"))
+                           (t (cu/VLM_OK))))))))
+               (writable
+                (cu/vlm-set-err err (cu/VLM_ERR_UNSUPPORTED) (cu/VLM_DMA_DRAINED)
+                                "writable VMM output spans unsupported in v1; use cudaMalloc, cudaMallocAsync, or VLM_MEM_HOST"))
+               (t
+                (let ((gr (cu/cu-vmm-granularity dev)))
+                  (cond
+                    ((cu/vlm-is-sticky-cu (car gr)) (cu-query-err eng (car gr) err "cuMemGetAllocationGranularity"))
+                    ((or (not (fx= (car gr) 0)) (fx<= (cdr gr) 0))
+                     (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "failed to query VMM granularity"))
+                    (t (check-vmm-seg-loop eng dev ptr (+ ptr req-bytes) (cdr gr) err))))))))))))
+
+  ;; Split allocation-kind VlmBufSpan validator (fail-closed on host CUDA query errors).
+  (def vlm-validate-span ((eng int) (sp int) (req-bytes i64) (writable bool) (err int)) -> i64 !ffi
+    (if (or (= sp 0) (fx< req-bytes 0) (not (fx= (ffi-read-u32 sp 20) 0)))
+      (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid VlmBufSpan descriptor")
+      (let ((dom (ffi-read-u32 sp 16)) (cap (ffi-read-u64 sp 8)) (ptr (ffi-read-u64 sp 0)))
+        (cond
+          ((and (not (fx= dom (cu/VLM_MEM_HOST))) (not (fx= dom (cu/VLM_MEM_DEVICE))))
+           (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "unsupported mem_domain"))
+          ((> req-bytes cap)
+           (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "span capacity < required bytes"))
+          ((fx= req-bytes 0) (cu/VLM_OK))
+          ((or (= ptr 0) (> ptr (- 18446744073709551615 req-bytes)))
+           (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "null or wrapping span pointer"))
+          ((fx= dom (cu/VLM_MEM_HOST))
+           (let* ((mtr (cu/cu-ptr-attr-u32 2 ptr)) (mgr (cu/cu-ptr-attr-u32 8 ptr))
+                  (mrc (car mtr)) (grc (car mgr)))
+             (cond
+               ((cu/vlm-is-sticky-cu mrc) (cu-query-err eng mrc err "host span MEMORY_TYPE query failed"))
+               ((cu/vlm-is-sticky-cu grc) (cu-query-err eng grc err "host span IS_MANAGED query failed"))
+               ((and (not (fx= mrc 0)) (not (fx= mrc 1))) (cu-query-err eng mrc err "host span MEMORY_TYPE query failed"))
+               ((and (not (fx= grc 0)) (not (fx= grc 1))) (cu-query-err eng grc err "host span IS_MANAGED query failed"))
+               ((or (and (fx= mrc 0) (or (fx= (cdr mtr) 2) (fx= (cdr mtr) 4)))
+                    (and (fx= grc 0) (not (fx= (cdr mgr) 0))))
+                (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "device or managed pointer tagged VLM_MEM_HOST"))
+               (t (cu/VLM_OK)))))
+          (t (validate-device-span eng ptr req-bytes writable err)))))))

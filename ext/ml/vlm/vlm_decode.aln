@@ -1,0 +1,427 @@
+;;; ext/ml/vlm/vlm_decode.aln -- Pure-Alien Single-Graph Decode Engine & Shared LLM Helpers.
+
+(module vlm_decode
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_state :as st)
+  (import vlm_mrope :as mr)
+  (export vlm-llm-fail-drain vlm-llm-rmsnorm vlm-llm-sample-step vlm-llm-dup-slot?
+          vlm-llm-init-ctrl vlm-llm-copy-pages vlm-capture-decode-graph vlm-run-decode)
+
+  ;; Poisons engine on CUDA failure, drains stream, and sets VlmError.
+  (def vlm-llm-fail-drain ((eng int) (err int) (frc i64) (where str) (msg str)) -> i64 !ffi
+    (if (fx= frc (cu/VLM_ERR_CUDA)) (ffi-write-i32 eng (st/ENG_POISON) 1))
+    (let ((drc (st/vlm-drain-stream eng err where)))
+      (if (not (fx= drc 0)) drc (cu/vlm-set-err err frc (cu/VLM_DMA_DRAINED) msg))))
+
+  ;; Launches k_vlm_rmsnorm on [n, h] BF16 tensor with eps=1e-6.
+  (def vlm-llm-rmsnorm ((eng int) (x int) (w int) (o int) (n i64) (h i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 x)
+    (st/vlm-karg-set-u64 eng 1 w)
+    (st/vlm-karg-set-u64 eng 2 o)
+    (st/vlm-karg-set-u32 eng 3 n)
+    (st/vlm-karg-set-u32 eng 4 h)
+    (st/vlm-karg-set-f32 eng 5 1e-6)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_rmsnorm" n 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Launches k_vlm_sample_step for prefill (is-pref=1) or decode (is-pref=0).
+  (def vlm-llm-sample-step ((eng int) (d-log int) (bb i64) (v i64) (is-pref i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 d-log)
+    (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/D_CTRL)))
+    (st/vlm-karg-set-u64 eng 2 (ffi-read-u64 eng (st/D_OUT_TOKS)))
+    (st/vlm-karg-set-u32 eng 3 bb)
+    (st/vlm-karg-set-u32 eng 4 v)
+    (st/vlm-karg-set-u32 eng 5 is-pref)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_sample_step" bb 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Checks whether slot pointer s already appears in slots[0..b-1].
+  (def vlm-llm-dup-slot? ((slots int) (s int) (p i64) (b i64)) -> bool !ffi
+    (cond
+      ((fx>= p b) nil)
+      ((= (ffi-read-u64 slots (fx* p 8)) s) t)
+      (t (vlm-llm-dup-slot? slots s (fx+ p 1) b))))
+
+  ;; Populates common header fields of VlmDeviceCtrl on host.
+  (def vlm-llm-init-ctrl ((eng int) (h-ctrl int) (nb i64) (ig-eos i64) (temp-u i64) (topp-u i64)) -> i64 !ffi
+    (let ((c (+ eng (st/ENG_CFG))))
+      (cu/c-memset h-ctrl 0 (st/CTRL_BYTES))
+      (ffi-write-i32 h-ctrl (st/CTRL_ACTB) nb)
+      (ffi-write-i32 h-ctrl (st/CTRL_IGEOS) ig-eos)
+      (ffi-write-i32 h-ctrl (st/CTRL_NEOS) (ffi-read-u32 eng (st/ENG_NUM_EOS)))
+      (cu/c-memcpy (+ h-ctrl (st/CTRL_EOS)) (+ eng (st/ENG_EOS_IDS)) 32)
+      (ffi-write-i32 h-ctrl (st/CTRL_PAD) (ffi-read-i32 eng (st/ENG_PAD_ID)))
+      (ffi-write-i32 h-ctrl (st/CTRL_MGEN) (ffi-read-u32 c (st/CFG_MGEN)))
+      (ffi-write-i32 h-ctrl (st/CTRL_MPGS) (ffi-read-u32 c (st/CFG_MPGS)))
+      (ffi-write-i32 h-ctrl (st/CTRL_VOCAB) (ffi-read-u32 c (st/CFG_VOCAB)))
+      (ffi-write-i32 h-ctrl (st/CTRL_TEMP) temp-u)
+      (ffi-write-i32 h-ctrl (st/CTRL_TOPP) topp-u)
+      0))
+
+  ;; Copies active page_ids into staging buffer dst at stride active_pages*4.
+  (def vlm-llm-copy-pages ((slots int) (rneed int) (dst int) (b i64) (nb i64) (ap i64)) -> i64 !ffi
+    (if (fx>= b nb) 0
+      (let ((rn (ffi-read-u32 rneed (fx* b 4))) (s (ffi-read-u64 slots (fx* b 8))))
+        (if (fx> rn 0) (cu/c-memcpy (+ dst (fx* (fx* b ap) 4)) (+ s (st/SEQ_PIDS)) (fx* rn 4)))
+        (vlm-llm-copy-pages slots rneed dst (fx+ b 1) nb ap))))
+
+  ;; Launches fused decode GEMV (k_vlm_decode_gemv_bf16).
+  (def- k-dec-gemv ((eng int) (x int) (w int) (y int) (bb i64) (n i64) (k i64) (of32 i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 x)
+    (st/vlm-karg-set-u64 eng 1 w)
+    (st/vlm-karg-set-u64 eng 2 0)
+    (st/vlm-karg-set-u64 eng 3 y)
+    (st/vlm-karg-set-u32 eng 4 bb)
+    (st/vlm-karg-set-u32 eng 5 n)
+    (st/vlm-karg-set-u32 eng 6 k)
+    (st/vlm-karg-set-u32 eng 7 of32)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_decode_gemv_bf16"
+                             (fx/ (fx+ n 7) 8) bb 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Launches fused decode GEMV + residual add (k_vlm_decode_gemv_res_bf16).
+  (def- k-dec-gemv-res ((eng int) (x int) (w int) (dst int) (bb i64) (n i64) (k i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 x)
+    (st/vlm-karg-set-u64 eng 1 w)
+    (st/vlm-karg-set-u64 eng 2 dst)
+    (st/vlm-karg-set-u32 eng 3 bb)
+    (st/vlm-karg-set-u32 eng 4 n)
+    (st/vlm-karg-set-u32 eng 5 k)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_decode_gemv_res_bf16"
+                             (fx/ (fx+ n 7) 8) bb 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Captures paged GQA split + merge kernels for one decode layer.
+  (def- capture-paged-gqa ((eng int) (l i64) (bb i64) (d-xn int) (d-so int) (d-sl int) (d-ao int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG))) (m80 (ffi-read-i64 eng (st/ENG_MOD80)))
+           (nh (ffi-read-u32 c (st/CFG_LHEADS))) (nkv (ffi-read-u32 c (st/CFG_LKV)))
+           (mpgs (ffi-read-u32 c (st/CFG_MPGS))))
+      (st/vlm-karg-set-u64 eng 0 d-xn)
+      (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/D_KV_CACHE)))
+      (st/vlm-karg-set-u64 eng 2 (ffi-read-u64 eng (st/D_PAGE_TAB)))
+      (st/vlm-karg-set-u64 eng 3 (ffi-read-u64 eng (st/D_CTRL)))
+      (st/vlm-karg-set-u64 eng 4 d-so)
+      (st/vlm-karg-set-u64 eng 5 d-sl)
+      (st/vlm-karg-set-u32 eng 6 bb)
+      (st/vlm-karg-set-u32 eng 7 l)
+      (st/vlm-karg-set-u32 eng 8 nh)
+      (st/vlm-karg-set-u32 eng 9 nkv)
+      (st/vlm-karg-set-u32 eng 10 mpgs)
+      (st/vlm-karg-set-f32 eng 11 (/ 1.0 (cu/c-sqrt 128.0)))
+      (if (not (fx= (st/vlm-klaunch eng m80 "k_vlm_paged_gqa_split" 32 nkv bb 256 1 1 0) 0)) (cu/VLM_ERR_CUDA)
+        (progn
+          (st/vlm-karg-set-u64 eng 0 d-so)
+          (st/vlm-karg-set-u64 eng 1 d-sl)
+          (st/vlm-karg-set-u64 eng 2 (ffi-read-u64 eng (st/D_CTRL)))
+          (st/vlm-karg-set-u64 eng 3 d-ao)
+          (st/vlm-karg-set-u32 eng 4 bb)
+          (st/vlm-karg-set-u32 eng 5 nh)
+          (if (fx= (st/vlm-klaunch eng m80 "k_vlm_paged_gqa_merge" nh bb 1 128 1 1 0) 0)
+            (cu/VLM_OK) (cu/VLM_ERR_CUDA))))))
+
+  ;; Captures all llm_layers decode step nodes inside CUDA Graph capture.
+  (def- capture-decode-layers ((eng int) (l i64) (nl i64) (bb i64) (hl i64) (il i64) (kvl i64) (ptrs (vec any))) -> i64 !ffi
+    (if (fx>= l nl) (cu/VLM_OK)
+      (let* ((c (+ eng (st/ENG_CFG))) (w (st/vlm-qllm-ptr eng l)) (m80 (ffi-read-i64 eng (st/ENG_MOD80)))
+             (d-x (at ptrs 0)) (d-xn (at ptrs 1)) (d-qkv (at ptrs 2)) (d-so (at ptrs 3))
+             (d-sl (at ptrs 4)) (d-ao (at ptrs 5)) (d-act (at ptrs 6))
+             (r0 (vlm-llm-rmsnorm eng d-x (ffi-read-u64 w 0) d-xn bb hl))
+             (r1 (if (fx= r0 0) (k-dec-gemv eng d-xn (ffi-read-u64 w 8) d-qkv bb (fx+ hl (fx* 2 kvl)) hl 0) r0)))
+        (if (not (fx= r1 0)) r1
+          (progn
+            (st/vlm-karg-set-u64 eng 0 d-qkv) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 w 16))
+            (st/vlm-karg-set-u64 eng 2 (ffi-read-u64 eng (st/D_ROPE3D)))
+            (st/vlm-karg-set-u64 eng 3 (ffi-read-u64 eng (st/D_CTRL)))
+            (st/vlm-karg-set-u64 eng 4 (ffi-read-u64 eng (st/D_PAGE_TAB)))
+            (st/vlm-karg-set-u64 eng 5 d-xn) (st/vlm-karg-set-u64 eng 6 (ffi-read-u64 eng (st/D_KV_CACHE)))
+            (st/vlm-karg-set-u32 eng 7 bb) (st/vlm-karg-set-u32 eng 8 l)
+            (st/vlm-karg-set-u32 eng 9 (ffi-read-u32 c (st/CFG_LHEADS)))
+            (st/vlm-karg-set-u32 eng 10 (ffi-read-u32 c (st/CFG_LKV)))
+            (st/vlm-karg-set-u32 eng 11 (ffi-read-u32 c (st/CFG_MROPE)))
+            (st/vlm-karg-set-u32 eng 12 (ffi-read-u32 c (st/CFG_MPGS)))
+            (if (not (fx= (st/vlm-klaunch eng m80 "k_vlm_decode_rope3d_kv" bb 1 1 256 1 1 0) 0)) (cu/VLM_ERR_CUDA)
+              (let* ((r2 (capture-paged-gqa eng l bb d-xn d-so d-sl d-ao))
+                     (r3 (if (fx= r2 0) (k-dec-gemv-res eng d-ao (ffi-read-u64 w 24) d-x bb hl hl) r2))
+                     (r4 (if (fx= r3 0) (vlm-llm-rmsnorm eng d-x (ffi-read-u64 w 32) d-xn bb hl) r3)))
+                (if (not (fx= r4 0)) r4
+                  (progn
+                    (st/vlm-karg-set-u64 eng 0 d-xn) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 w 40))
+                    (st/vlm-karg-set-u64 eng 2 d-act) (st/vlm-karg-set-u32 eng 3 bb)
+                    (st/vlm-karg-set-u32 eng 4 il) (st/vlm-karg-set-u32 eng 5 hl)
+                    (if (not (fx= (st/vlm-klaunch eng m80 "k_vlm_decode_gu_swiglu_bf16"
+                                                  (fx/ (fx+ il 7) 8) bb 1 256 1 1 0) 0))
+                      (cu/VLM_ERR_CUDA)
+                      (let ((r5 (k-dec-gemv-res eng d-act (ffi-read-u64 w 48) d-x bb hl il)))
+                        (if (not (fx= r5 0)) r5
+                          (capture-decode-layers eng (fx+ l 1) nl bb hl il kvl ptrs)))))))))))))
+
+  ;; Captures greedy stage1/2, stochastic sampler, and verdict commit nodes at end of decode graph.
+  (def- capture-decode-tail ((eng int) (bb i64) (v i64) (d-log int) (d-pv int)) -> i64 !ffi
+    (let ((m80 (ffi-read-i64 eng (st/ENG_MOD80))) (d-pi (+ d-pv 2048)) (d-pb (+ d-pv 4096)))
+      (st/vlm-karg-set-u64 eng 0 d-log) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/D_CTRL)))
+      (st/vlm-karg-set-u64 eng 2 d-pv) (st/vlm-karg-set-u64 eng 3 d-pi)
+      (st/vlm-karg-set-u64 eng 4 d-pb) (st/vlm-karg-set-u32 eng 5 bb) (st/vlm-karg-set-u32 eng 6 v)
+      (if (not (fx= (st/vlm-klaunch eng m80 "k_vlm_greedy_stage1" 64 bb 1 256 1 1 0) 0)) (cu/VLM_ERR_CUDA)
+        (progn
+          (st/vlm-karg-set-u64 eng 0 d-pv) (st/vlm-karg-set-u64 eng 1 d-pi)
+          (st/vlm-karg-set-u64 eng 2 d-pb) (st/vlm-karg-set-u64 eng 3 (ffi-read-u64 eng (st/D_CTRL)))
+          (st/vlm-karg-set-u64 eng 4 (ffi-read-u64 eng (st/D_OUT_TOKS))) (st/vlm-karg-set-u32 eng 5 bb)
+          (if (not (fx= (st/vlm-klaunch eng m80 "k_vlm_greedy_stage2" bb 1 1 64 1 1 0) 0)) (cu/VLM_ERR_CUDA)
+            (let ((r0 (vlm-llm-sample-step eng d-log bb v 0)))
+              (if (not (fx= r0 0)) r0
+                (progn
+                  (st/vlm-karg-set-u64 eng 0 (ffi-read-u64 eng (st/D_CTRL)))
+                  (st/vlm-karg-set-u32 eng 1 bb) (st/vlm-karg-set-u32 eng 2 1)
+                  (if (fx= (st/vlm-klaunch eng m80 "k_vlm_commit_row_verdict" 1 1 1 32 1 1 0) 0)
+                    (cu/VLM_OK) (cu/VLM_ERR_CUDA))))))))))
+
+  ;; Captures one decode step CUDA Graph G_decode[bidx] for bucket size bb in {1, 2, 4, 8}.
+  (def vlm-capture-decode-graph ((eng int) (bidx i64) (bb i64)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG))) (bm (ffi-read-u32 c (st/CFG_MBATCH)))
+           (hl (ffi-read-u32 c (st/CFG_LH))) (il (ffi-read-u32 c (st/CFG_LINT)))
+           (v (ffi-read-u32 c (st/CFG_VOCAB))) (nh (ffi-read-u32 c (st/CFG_LHEADS)))
+           (kvl (fx* (ffi-read-u32 c (st/CFG_LKV)) (ffi-read-u32 c (st/CFG_LHDIM))))
+           (d-x (ffi-read-u64 eng (st/D_WORK)))
+           (d-xn (+ d-x (cu/vlm-align256 (fx* (fx* bm hl) 2))))
+           (d-qkv (+ d-xn (cu/vlm-align256 (fx* (fx* bm hl) 2))))
+           (d-so (+ d-qkv (cu/vlm-align256 (fx* (fx* bm (fx+ hl (fx* 2 kvl))) 2))))
+           (d-sl (+ d-so (cu/vlm-align256 (fx* (fx* bm nh) 16384))))
+           (d-ao (+ d-sl (cu/vlm-align256 (fx* (fx* bm nh) 128))))
+           (d-act (+ (+ d-ao (cu/vlm-align256 (fx* (fx* bm hl) 2))) (cu/vlm-align256 (fx* (fx* bm (fx* 2 il)) 2))))
+           (d-log (+ d-act (cu/vlm-align256 (fx* (fx* bm il) 2))))
+           (d-pv (+ d-log (cu/vlm-align256 (fx* (fx* bm v) 4))))
+           (gslot (+ eng (fx+ (st/ENG_DGRAPHS) (fx* bidx 8))))
+           (old-ge (ffi-read-u64 gslot 0))
+           (stream (ffi-read-u64 eng (st/ENG_STREAM))))
+      (if (not (= old-ge 0)) (progn (cu/cu-graph-exec-del old-ge) (ffi-write-u64 gslot 0 0)))
+      (if (not (fx= (cu/cu-graph-begin stream) 0)) (cu/VLM_ERR_CUDA)
+        (progn
+          (st/vlm-karg-set-u64 eng 0 (ffi-read-u64 eng (st/D_CTRL)))
+          (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/Q_EMBED)))
+          (st/vlm-karg-set-u64 eng 2 d-x) (st/vlm-karg-set-u32 eng 3 bb) (st/vlm-karg-set-u32 eng 4 hl)
+          (let* ((r0 (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_decode_embed" bb 1 1 256 1 1 0) 0)
+                       (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+                 (r1 (if (fx= r0 0) (capture-decode-layers eng 0 (ffi-read-u32 c (st/CFG_LLAYERS)) bb hl il kvl
+                                                           (vec d-x d-xn d-qkv d-so d-sl d-ao d-act)) r0))
+                 (r2 (if (fx= r1 0) (vlm-llm-rmsnorm eng d-x (ffi-read-u64 eng (st/Q_FINAL_NORM)) d-xn bb hl) r1))
+                 (r3 (if (fx= r2 0) (k-dec-gemv eng d-xn (ffi-read-u64 eng (st/Q_LM_HEAD)) d-log bb v hl 1) r2))
+                 (r4 (if (fx= r3 0) (capture-decode-tail eng bb v d-log d-pv) r3))
+                 (er (cu/cu-graph-end stream)) (gr (cdr er)))
+            (if (or (not (fx= r4 0)) (not (fx= (car er) 0)) (= gr 0))
+              (progn (if (not (= gr 0)) (cu/cu-graph-del gr)) (cu/VLM_ERR_CUDA))
+              (let ((ir (cu/cu-graph-inst gr)))
+                (cu/cu-graph-del gr)
+                (if (not (fx= (car ir) 0)) (cu/VLM_ERR_CUDA)
+                  (let ((ge (cdr ir)))
+                    (if (not (fx= (cu/cu-graph-upload ge stream) 0))
+                      (progn (cu/cu-graph-exec-del ge) (cu/VLM_ERR_CUDA))
+                      (progn
+                        (ffi-write-u64 gslot 0 ge)
+                        (if (fx= (cu/cu-stream-sync stream) 0) (cu/VLM_OK) (cu/VLM_ERR_CUDA)))))))))))))
+
+  ;; Validates decode sequence handles and uniqueness into slots[0..nb-1].
+  (def- check-decode-slots ((eng int) (seqs int) (slots int) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb) (cu/VLM_OK)
+      (let ((s (mr/vlm-lookup-seq eng (ffi-read-u64 seqs (fx* b 8)) nil)))
+        (if (or (= s 0) (vlm-llm-dup-slot? slots s 0 b)) (cu/VLM_ERR_INVALID_ARG)
+          (progn (ffi-write-u64 slots (fx* b 8) s) (check-decode-slots eng seqs slots (fx+ b 1) nb))))))
+
+  ;; Checks pending token & slot/RoPE bounds for decode rows; returns (rc . any_active_int).
+  (def- check-decode-active ((eng int) (slots int) (r i64) (b i64) (nb i64) (any-a i64)) -> (pair i64 i64) !ffi
+    (if (fx>= b nb)
+      (cons (cu/VLM_OK) any-a)
+      (let ((s (ffi-read-u64 slots (fx* b 8))))
+        (cond
+          ((fx= (ffi-read-u32 s (st/SEQ_PENDING)) 0)
+           (cons (cu/VLM_ERR_INVALID_ARG) 0))
+          ((not (fx= (ffi-read-u32 s (st/SEQ_FIN)) 0))
+           (check-decode-active eng slots r (fx+ b 1) nb any-a))
+          (t
+           (let ((sl (ffi-read-u32 s (st/SEQ_LEN))) (ms (ffi-read-u32 s (st/SEQ_MAX_SLOTS)))
+                 (rp (ffi-read-u32 s (st/SEQ_RPOS))) (mr (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MROPE))))
+             (if (or (fx> sl ms) (fx> r (fx- ms sl)) (fx>= rp mr) (fx> r (fx- mr rp)))
+               (cons (cu/VLM_ERR_BOUNDS) 0)
+               (check-decode-active eng slots r (fx+ b 1) nb 1))))))))
+
+  ;; Fills array dst[0..n-1] with constant i32 val.
+  (def- fill-i32-const ((dst int) (val i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-i32 dst (fx* i 4) val) (fill-i32-const dst val (fx+ i 1) n))))
+
+  ;; Fills R==0 row statuses from slots[0..nb-1].
+  (def- fill-r0-status ((slots int) (rst int) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb) 0
+      (let ((fin (ffi-read-u32 (ffi-read-u64 slots (fx* b 8)) (st/SEQ_FIN))))
+        (ffi-write-i32 rst (fx* b 4) (if (not (fx= fin 0)) (cu/VLM_ROW_INACTIVE_PRIOR_EOS) (cu/VLM_ROW_OK)))
+        (fill-r0-status slots rst (fx+ b 1) nb))))
+
+  ;; Picks smallest decode bucket index bidx in 0..3 with decode_bucket_sizes[bidx] >= nb.
+  (def- pick-decode-bidx ((eng int) (nb i64) (bidx i64)) -> i64 !ffi
+    (if (or (fx>= bidx 3) (fx>= (ffi-read-u32 eng (fx+ (st/ENG_DBUCKETS) (fx* bidx 4))) nb)) bidx
+      (pick-decode-bidx eng nb (fx+ bidx 1))))
+
+  ;; Fills decode h_ctrl rows 0..bb-1, prior_fin, and row_need; returns active_pages.
+  (def- fill-decode-ctrl ((eng int) (slots int) (hs int) (pfin int) (rneed int)
+                          (b i64) (nb i64) (bb i64) (r i64) (ap i64)) -> i64 !ffi
+    (cond
+      ((fx>= b bb) ap)
+      ((fx>= b nb)
+       (progn
+         (ffi-write-i32 hs (fx+ (st/CTRL_FIN) (fx* b 4)) 1)
+         (ffi-write-i32 hs (fx+ (st/CTRL_CTOK) (fx* b 4)) (ffi-read-i32 eng (st/ENG_PAD_ID)))
+         (fill-decode-ctrl eng slots hs pfin rneed (fx+ b 1) nb bb r ap)))
+      (t
+       (let* ((s (ffi-read-u64 slots (fx* b 8))) (fin (ffi-read-u32 s (st/SEQ_FIN)))
+              (sl (ffi-read-u32 s (st/SEQ_LEN)))
+              (np0 (if (fx= fin 0) (fx/ (fx+ (fx+ sl r) 15) 16) 0))
+              (snp (ffi-read-u32 s (st/SEQ_NPAGES)))
+              (np (if (fx> np0 snp) snp np0)))
+         (ffi-write-i32 hs (fx+ (st/CTRL_CTOK) (fx* b 4)) (ffi-read-i32 s (st/SEQ_CTOK)))
+         (ffi-write-i32 hs (fx+ (st/CTRL_SLEN) (fx* b 4)) sl)
+         (ffi-write-i32 hs (fx+ (st/CTRL_MSLOT) (fx* b 4)) (ffi-read-u32 s (st/SEQ_MAX_SLOTS)))
+         (ffi-write-i32 hs (fx+ (st/CTRL_RPOS) (fx* b 4)) (ffi-read-u32 s (st/SEQ_RPOS)))
+         (ffi-write-i32 hs (fx+ (st/CTRL_FIN) (fx* b 4)) fin)
+         (ffi-write-u64 hs (fx+ (st/CTRL_SEED) (fx* b 8)) (ffi-read-u64 s (st/SEQ_SEED)))
+         (ffi-write-u64 hs (fx+ (st/CTRL_RSTEP) (fx* b 8)) (ffi-read-u64 s (st/SEQ_RSTEP)))
+         (ffi-write-i32 pfin (fx* b 4) fin)
+         (ffi-write-i32 rneed (fx* b 4) np)
+         (fill-decode-ctrl eng slots hs pfin rneed (fx+ b 1) nb bb r (if (fx> np ap) np ap))))))
+
+  ;; Launches pre-captured decode CUDA Graph R times sequentially on stream.
+  (def- replay-graph-loop ((ge int) (stream int) (s i64) (r i64)) -> i64 !ffi
+    (if (fx>= s r) 0
+      (let ((rc (cu/cu-graph-launch ge stream)))
+        (if (not (fx= rc 0)) rc (replay-graph-loop ge stream (fx+ s 1) r)))))
+
+  ;; Commits decode output control block into sequence slots; returns true if any row faulted.
+  (def- commit-decode-rows ((slots int) (pfin int) (octrl int) (zlens int) (rst int)
+                            (b i64) (nb i64) (any-f bool)) -> bool !ffi
+    (if (fx>= b nb) any-f
+      (let ((s (ffi-read-u64 slots (fx* b 8))))
+        (ffi-write-i32 zlens (fx* b 4) (ffi-read-u32 octrl (fx+ (st/CTRL_OLENS) (fx* b 4))))
+        (cond
+          ((not (fx= (ffi-read-u32 pfin (fx* b 4)) 0))
+           (ffi-write-i32 rst (fx* b 4) (cu/VLM_ROW_INACTIVE_PRIOR_EOS))
+           (commit-decode-rows slots pfin octrl zlens rst (fx+ b 1) nb any-f))
+          ((not (fx= (ffi-read-u32 octrl (fx+ (st/CTRL_RFLT) (fx* b 4))) 0))
+           (ffi-write-i32 s (st/SEQ_FAULTED) 1)
+           (ffi-write-i32 rst (fx* b 4) (cu/VLM_ROW_FAULT_NONFINITE))
+           (commit-decode-rows slots pfin octrl zlens rst (fx+ b 1) nb t))
+          (t
+           (let ((fn (ffi-read-u32 octrl (fx+ (st/CTRL_FIN) (fx* b 4)))))
+             (ffi-write-i32 s (st/SEQ_CTOK) (ffi-read-i32 octrl (fx+ (st/CTRL_CTOK) (fx* b 4))))
+             (ffi-write-i32 s (st/SEQ_LEN) (ffi-read-u32 octrl (fx+ (st/CTRL_SLEN) (fx* b 4))))
+             (ffi-write-i32 s (st/SEQ_RPOS) (ffi-read-u32 octrl (fx+ (st/CTRL_RPOS) (fx* b 4))))
+             (ffi-write-i32 s (st/SEQ_FIN) fn)
+             (ffi-write-u64 s (st/SEQ_RSTEP) (ffi-read-u64 octrl (fx+ (st/CTRL_RSTEP) (fx* b 8))))
+             (ffi-write-i32 rst (fx* b 4) (if (not (fx= fn 0)) (cu/VLM_ROW_EOS) (cu/VLM_ROW_OK)))
+             (commit-decode-rows slots pfin octrl zlens rst (fx+ b 1) nb any-f)))))))
+
+  ;; Runs active decode graph replay, compact export, readback, and commit.
+  (def- run-decode-active ((eng int) (req int) (slots int) (meta int) (nb i64) (r i64) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG)))
+           (hs (ffi-read-u64 eng (st/ENG_HSTAGE)))
+           (stream (ffi-read-u64 eng (st/ENG_STREAM)))
+           (zlens (+ meta 64))
+           (rst (+ meta 96))
+           (pfin (+ meta 128))
+           (rneed (+ meta 160))
+           (bidx (pick-decode-bidx eng nb 0))
+           (bb (ffi-read-u32 eng (fx+ (st/ENG_DBUCKETS) (fx* bidx 4))))
+           (ot-sp (ffi-read-u64 req 32))
+           (tok-b (fx* (fx* nb r) 4)))
+      (vlm-llm-init-ctrl eng hs nb (ffi-read-u32 req 8) (ffi-read-u32 req 16) (ffi-read-u32 req 20))
+      (let* ((ap (fill-decode-ctrl eng slots hs pfin rneed 0 nb bb r 0))
+             (b-pt (fx* (fx* nb ap) 4)))
+        (if (fx> b-pt 0) (progn (cu/c-memset (+ hs 544) 0 b-pt) (vlm-llm-copy-pages slots rneed (+ hs 544) 0 nb ap)))
+        (let* ((e0 (cu/cu-htod-async (ffi-read-u64 eng (st/D_CTRL)) hs (st/CTRL_BYTES) stream))
+               (e1 (if (and (fx= e0 0) (fx> ap 0))
+                     (cu/cu-memcpy2d-h2d-async (ffi-read-u64 eng (st/D_PAGE_TAB))
+                                               (fx* (ffi-read-u32 c (st/CFG_MPGS)) 4)
+                                               (+ hs 544) (fx* ap 4) (fx* ap 4) nb stream) e0)))
+          (cond
+            ((not (fx= e1 0)) (st/vlm-h2d-fail eng e1 "decode_setup_h2d" err))
+          ((not (fx= (replay-graph-loop (ffi-read-u64 eng (fx+ (st/ENG_DGRAPHS) (fx* bidx 8))) stream 0 r) 0))
+           (vlm-llm-fail-drain eng err (cu/VLM_ERR_CUDA) "decode_graph_launch" "decode_graph_launch failed"))
+          (t
+           (let ((d-cmp (if (fx= (ffi-read-u32 ot-sp 16) (cu/VLM_MEM_DEVICE))
+                          (ffi-read-u64 ot-sp 0) (ffi-read-u64 eng (st/D_WORK)))))
+             (st/vlm-karg-set-u64 eng 0 (ffi-read-u64 eng (st/D_OUT_TOKS)))
+             (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/D_CTRL)))
+             (st/vlm-karg-set-u64 eng 2 d-cmp)
+             (st/vlm-karg-set-u32 eng 3 nb)
+             (st/vlm-karg-set-u32 eng 4 r)
+             (st/vlm-karg-set-u32 eng 5 (ffi-read-u32 c (st/CFG_MGEN)))
+             (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_compact_out_tokens"
+                                           (fx/ (fx+ r 255) 256) nb 1 256 1 1 0) 0))
+               (vlm-llm-fail-drain eng err (cu/VLM_ERR_CUDA) "decode_compact_launch" "decode_compact_launch failed")
+               (let ((is-h (fx= (ffi-read-u32 ot-sp 16) (cu/VLM_MEM_HOST))))
+                 (if (or (not (fx= (cu/cu-dtoh-async hs (ffi-read-u64 eng (st/D_CTRL)) (st/CTRL_BYTES) stream) 0))
+                         (and is-h (not (fx= (cu/cu-dtoh-async (+ hs 544) d-cmp tok-b stream) 0))))
+                   (vlm-llm-fail-drain eng err (cu/VLM_ERR_CUDA) "decode_d2h" "decode_d2h failed")
+                   (let ((drc (st/vlm-drain-stream eng err "decode_finish")))
+                     (if (not (fx= drc 0))
+                       drc
+                       (progn
+                         (if is-h (cu/c-memcpy (ffi-read-u64 ot-sp 0) (+ hs 544) tok-b))
+                         (let* ((any-f (commit-decode-rows slots pfin hs zlens rst 0 nb nil))
+                                (w0 (mr/vlm-write-u32-span eng (ffi-read-u64 req 40) zlens nb err))
+                                (w1 (if (fx= w0 0) (mr/vlm-write-u32-span eng (ffi-read-u64 req 48) rst nb err) w0)))
+                           (cond
+                             ((not (fx= w1 0)) w1)
+                             (any-f
+                              (cu/vlm-set-err err (cu/VLM_ERR_NONFINITE) (cu/VLM_DMA_DRAINED) "decode nonfinite fault"))
+                             (t (cu/VLM_OK)))))))))))))))))
+
+  ;; Decode inner body with allocated meta buffer (freed unconditionally by caller).
+  (def- decode-body ((eng int) (req int) (nb i64) (r i64) (meta int) (err int)) -> i64 !ffi
+    (let* ((ot-sp (ffi-read-u64 req 32))
+           (ol-sp (ffi-read-u64 req 40))
+           (rs-sp (ffi-read-u64 req 48))
+           (tok-b (fx* (fx* nb r) 4))
+           (b4 (fx* nb 4))
+           (r0 (check-decode-slots eng (ffi-read-u64 req 24) meta 0 nb))
+           (r1 (if (fx= r0 0) (st/vlm-validate-span eng ot-sp tok-b t err) r0))
+           (r2 (if (fx= r1 0) (st/vlm-validate-span eng ol-sp b4 t err) r1))
+           (r3 (if (fx= r2 0) (st/vlm-validate-span eng rs-sp b4 t err) r2))
+           (r4 (if (and (fx= r3 0)
+                        (or (st/vlm-spans-overlap ot-sp tok-b ol-sp b4)
+                            (st/vlm-spans-overlap ot-sp tok-b rs-sp b4)
+                            (st/vlm-spans-overlap ol-sp b4 rs-sp b4)))
+                 (cu/VLM_ERR_INVALID_ARG) r3))
+           (r5 (if (fx= r4 0) (mr/vlm-validate-sampling-params (ffi-read-u32 req 16) (ffi-read-u32 req 20) err) r4)))
+      (if (not (fx= r5 0))
+        r5
+        (let ((zlens (+ meta 64))
+              (rst (+ meta 96)))
+          (if (fx= r 0)
+            (progn
+              (fill-r0-status meta rst 0 nb)
+              (let ((w0 (mr/vlm-write-u32-span eng ol-sp zlens nb err)))
+                (if (fx= w0 0) (mr/vlm-write-u32-span eng rs-sp rst nb err) w0)))
+            (let ((act (check-decode-active eng meta r 0 nb 0)))
+              (cond
+                ((not (fx= (car act) 0)) (car act))
+                ((fx= (cdr act) 0)
+                 (let ((pads (cu/c-calloc (fx* nb r) 4)))
+                   (if (= pads 0) (cu/VLM_ERR_CUDA)
+                     (progn
+                       (fill-i32-const pads (ffi-read-i32 eng (st/ENG_PAD_ID)) 0 (fx* nb r))
+                       (fill-i32-const rst (cu/VLM_ROW_INACTIVE_PRIOR_EOS) 0 nb)
+                       (let* ((w0 (mr/vlm-write-u32-span eng ot-sp pads (fx* nb r) err))
+                              (w1 (if (fx= w0 0) (mr/vlm-write-u32-span eng ol-sp zlens nb err) w0))
+                              (w2 (if (fx= w1 0) (mr/vlm-write-u32-span eng rs-sp rst nb err) w1)))
+                         (cu/c-free pads) w2)))))
+                (t (run-decode-active eng req meta meta nb r err)))))))))
+
+  ;; Executes batched R-step CUDA Graph decode replay (matching vlm_llm_decode.cuh).
+  (def vlm-run-decode ((eng int) (req int) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG))) (nb (ffi-read-u32 req 0)) (r (ffi-read-u32 req 4)))
+      (cond
+        ((or (fx<= nb 0) (fx> nb (ffi-read-u32 c (st/CFG_MBATCH))) (= (ffi-read-u64 req 24) 0))
+         (cu/VLM_ERR_INVALID_ARG))
+        ((fx> r (ffi-read-u32 c (st/CFG_MGEN))) (cu/VLM_ERR_BOUNDS))
+        (t
+         (let ((meta (cu/c-calloc 1 192)))
+           (if (= meta 0) (cu/VLM_ERR_CUDA)
+             (let ((rc (decode-body eng req nb r meta err)))
+               (cu/c-free meta) rc))))))))
