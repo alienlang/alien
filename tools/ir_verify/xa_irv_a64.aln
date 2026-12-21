@@ -169,7 +169,7 @@
                 (xav-a64-reg31-p (xav-i3 ins))
                 (not (fx= (xav-i1 ins) (xav-i2 ins))) (not (fx= (xav-i1 ins) (xav-i3 ins))))
          "" (cat fn-name "@" (str idx) ": invalid stlxr operand")))
-      ((add-r adds-r sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
+      ((add-r adds-r adc sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
               sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
               crc32cb crc32ch crc32cw crc32cx v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d v-tbl1-16b
               casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
@@ -507,7 +507,7 @@
       ;; the most frequent opcodes first (case tests its keys in order)
       ((add-i mov-rr movz adr-lbl-add sub-i ldur-x ldr-x and-bm ubfm sbfm add-r sub-r cset
               adr-ldr-x movk csel orr-r eor-r and-r mul adr-lbl add-i12 sub-i12 movn neg-r mvn-r
-              bic-r orr-bm eor-bm adds-i subs-i adds-r subs-r sdiv udiv)
+              bic-r orr-bm eor-bm adds-i subs-i adds-r subs-r adc sdiv udiv)
        (let ((r1 (xav-i1 ins))) (if (and (fixnump r1) (fx>= r1 0) (fx< r1 31)) (xav-bit r1) 0)))
       ((stp-off stur-x str-x lbl bcond cmp-i b cmp-r cbz cbnz tst-bm ret brk) 0)
       ((bl blr) (fxor 262143 (xav-bit 30)))
@@ -562,7 +562,7 @@
       ((movz adr-lbl-add lbl bl bcond ldur-x ldr-x ldp-off b ret cset adr-lbl adr-ldr-x ldp-post brk) 0)
       ((add-i mov-rr sub-i) (xav-a64-reg-bit (xav-i2 ins) t))
       ((and-bm ubfm sbfm orr-bm eor-bm mvn-r neg-r) (xav-a64-reg-bit (xav-i2 ins) nil))
-      ((add-r sub-r orr-r eor-r and-r bic-r mul csel adds-r subs-r)
+      ((add-r sub-r orr-r eor-r and-r bic-r mul csel adds-r subs-r adc)
        (fxor (xav-a64-reg-bit (xav-i2 ins) nil) (xav-a64-reg-bit (xav-i3 ins) nil)))
       (stp-off (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
       ((stur-x str-x msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is) (xav-a64-reg-bit (xav-i1 ins) nil))

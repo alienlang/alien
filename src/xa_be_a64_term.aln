@@ -1783,8 +1783,32 @@
              (->> s-ld (xa-be-a64-e3 'fmov-sx rd rs) (xa-be-a64-store-fpr dx rd fr))))
           (t nil))))))
 
+;; Fuse 4-instruction 128-bit carry-add idiom at `i..i+3` into AArch64 `adds` + `adc` directly on NZCV carry without
+;; `cset` (sharing target-neutral matching with x86-64 via `xa-be-match-addc-isel`); returns `(cons 4 st)` or nil.
+(def- xa-be-a64-try-addc-adc (insts i n ctx st)
+  (let ((m (xa-be-match-addc-isel insts i n (at ctx 8) t)))
+    (if (null m) nil
+      (let* ((data-map (at ctx 1)) (loc-map (at ctx 2)) (vmap (at ctx 3)) (fr (at ctx 4))
+             (s-xloc (xa-be-a64-vreg-loc (at m 0) loc-map vmap fr))
+             (hi-xloc (xa-be-a64-vreg-loc (xa-air-v-op-arg1 (at m 1)) loc-map vmap fr))
+             (phi-xloc (xa-be-a64-vreg-loc (xa-air-v-op-arg1 (at m 2)) loc-map vmap fr))
+             (h2-xloc (xa-be-a64-vreg-loc (at m 3) loc-map vmap fr))
+             (hg (xa-be-x64-op-gpr-id hi-xloc)) (pg (xa-be-x64-op-gpr-id phi-xloc))
+             (dg2 (xa-be-x64-op-gpr-id h2-xloc)))
+        (if (or (equal s-xloc hi-xloc) (equal s-xloc phi-xloc)) nil
+          (let* ((st1 (cdr (xa-be-a64-emit-alu-ovf-core 'add-c s-xloc nil nil (at m 4) (at m 5)
+                             loc-map vmap fr data-map st)))
+                 (st1m (xa-be-a64-ev-mark-fused ctx (fx+ i 3) (xa-be-a64-ev-mark-fused ctx (fx+ i 2) st1)))
+                 (r-hi (if (fx>= hg 0) hg 16))
+                 (st2 (if (fx>= hg 0) st1m (xa-be-a64-load-gpr hi-xloc 16 st1m)))
+                 (r-phi (if (fx>= pg 0) pg 17))
+                 (st3 (if (fx>= pg 0) st2 (xa-be-a64-load-gpr phi-xloc 17 st2)))
+                 (r-h2 (if (fx>= dg2 0) dg2 16))
+                 (st4 (xa-be-a64-e4 'adc r-h2 r-hi r-phi st3)))
+            (cons 4 (xa-be-a64-store-gpr h2-xloc r-h2 st4))))))))
+
 ;; Per-instruction entry of the block lowering loop: 3..5-instruction bit-op idioms (`try-rotate`, `try-var-rotate`,
-;; `try-bzhi`) first, then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
+;; `try-bzhi`, `try-addc-adc`) first, then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 (def- xa-be-a64-lower-blk-insts-op (insts i n bstart air-fn ctx st0 ins op0 c0)
   (let* ((st (xa-be-a64-ev-mark ctx i (xa-dws-x64-ckpt-at insts i st0)))
          (rem (fx- n i)))
@@ -1803,7 +1827,10 @@
                       ((and (fx>= rem 4) (equal op0 "l.sub")) (xa-be-a64-try-var-rotate insts i n op0 air-fn ctx st))
                       ((equal op0 "l.shl") (xa-be-a64-try-bzhi insts i n op0 ctx st))
                       (t nil))))
-                 (97 (if (and (fx>= rem 5) (equal op0 "l.and")) (xa-be-a64-try-var-rotate insts i n op0 air-fn ctx st) nil))
+                 (97 (cond
+                       ((and (fx>= rem 4) (equal op0 "l.add.c")) (xa-be-a64-try-addc-adc insts i n ctx st))
+                       ((and (fx>= rem 5) (equal op0 "l.and")) (xa-be-a64-try-var-rotate insts i n op0 air-fn ctx st))
+                       (t nil)))
                  (110 (if (and (fx>= rem 4) (equal op0 "l.neg")) (xa-be-a64-try-var-rotate insts i n op0 air-fn ctx st) nil))
                  (else nil))))
         (if (not (null mhit))
@@ -2322,7 +2349,7 @@
                   (not (fx= (nth 1 ins) (nth 3 ins))))
            errs
            (cons (cat "invalid stlxr operand at #" (str idx)) errs)))
-        ((add-r adds-r sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
+        ((add-r adds-r adc sub-r subs-r add-ext sub-ext and-r bic-r orr-r eor-r orn-r mul smulh umulh
                 sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s
                 crc32cb crc32ch crc32cw crc32cx v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1
                 casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
