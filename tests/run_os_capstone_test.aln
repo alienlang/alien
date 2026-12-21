@@ -270,8 +270,15 @@
                (list "build/alien-run" "--lib-dir" "lib" "tests/run_os_wave11c_8c_regress_test.aln") ""))
          (st5 (report (and (fx= (at r5 0) 0) (has-sub (at r5 1) "OS-WAVE11C-8C-REGRESS: passed=15 failed=0"))
                       "offline: run_os_wave11c_8c_regress_test.aln (dual-arch MIR + 15/15 leaf regression cases)"
-                      (if (fx= (at r5 0) 0) "" (why r5)))))
-    (list st1 st2 st3 st4 st5)))
+                      (if (fx= (at r5 0) 0) "" (why r5))))
+         (r6 (sh/exec-timeout 360 nil
+               (list "build/alien-run" "--lib-dir" "lib"
+                     "tests/run_os_wave19c_regress_test.aln") ""))
+         (st6 (report (and (fx= (at r6 0) 0)
+                           (has-sub (at r6 1) "OS-WAVE19C-REGRESS: pass=11 fail=0"))
+                      "offline: run_os_wave19c_regress_test.aln (MIR + 11/11 leaf cases)"
+                      (if (fx= (at r6 0) 0) "" (why r6)))))
+    (list st1 st2 st3 st4 st5 st6)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 

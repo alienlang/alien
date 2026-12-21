@@ -318,7 +318,7 @@
               (progn
                 (if (!= rc 0) (return (call-leaf ks2_done ctx -119 2 0)))
                 (if (!= (at ctx 240) 0) (return (call-leaf ks2_done ctx -1 -1 0)))
-                (if (or (!= (load-u64 ctx 296) 0) (u>= (+ (load-u64 ctx 288) 3) 16777216))
+                (if (or (!= (load-u64 ctx 296) 0) (u> (load-u64 ctx 288) 16777212))
                   (return (call-leaf ks2_done ctx -121 -1 0)))
                 (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (shl 3 32) 0))
                 (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 13) 1 0 0))))
@@ -352,7 +352,8 @@
             (if (!= rc 0) (return (call-leaf ks2_done ctx -119 2 (shl 16 32))))
             (let ((ng i64 (load-u64 ctx 960)) (bc i64 (load-u32 ctx 968))
                   (cg i64 (load-u64 ctx 248)) (cf i64 (load-u64 ctx 288)))
-              (if (or (!= (at ctx 240) 1) (!= (load-u64 ctx 296) 0) (!= ng (+ cg 1)) (u>= (+ cf bc) 16777216))
+              (if (or (!= (at ctx 240) 1) (!= (load-u64 ctx 296) 0) (= cg -1) (!= ng (+ cg 1))
+                      (u>= cf 16777216) (u>= bc (- 16777216 cf)))
                 (return (call-leaf ks2_done ctx -121 -1 (shl 16 32))))
               (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (bit-or (shl 5 32) bc) ng))
               (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 13) 1 0 0)))))
@@ -596,6 +597,7 @@
                   (put! st 96 1) (put! st 97 1) (put! st 98 1) (put! st 99 1)
                   (put-u64! pctx 8 0) (put-u64! pctx 0 3) (put-u64! pctx 64 0) (return 3)))
               (put-u64! pctx 8 0) (put-u64! pctx 0 2) (put-u64! pctx 64 0) (return 2)))
+          (if (u>= sl 2) (return 0))
           (if (= pc 2)
             (progn
               (if (= rc 0) (progn (put! st (+ 96 sl) 1) (put! st (+ 98 sl) 1)))
