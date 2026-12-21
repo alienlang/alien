@@ -1,0 +1,573 @@
+;;; ext/ml/kernels/emit_flash_det_bf16.aln -- Pure-Alien (--caps none) GIR emitter for
+;;; the 8 deterministic BF16 FlashAttention backward kernels:
+;;; flash_det_dq_bf16{,_bshd}_d{64,128} and flash_det_kv_bf16{,_bshd}_d{64,128}.
+
+(module emit_flash_det_bf16
+  (import ptx_emit_cabi :as cg)
+  (import emit_flash_attn_common :as c)
+  (export make-det-dq-bf16-kernel make-det-kv-bf16-kernel)
+
+  ;; 13-parameter C-ABI layout for flash_det_dq_bf16{,_bshd}_d{64,128}.
+  (def- dq-params () -> (list any)
+    (list (cg/cparam-ptr "q") (cg/cparam-ptr "k") (cg/cparam-ptr "v")
+          (cg/cparam-ptr "dout") (cg/cparam-ptr "norm") (cg/cparam-ptr "delta")
+          (cg/cparam-ptr "dq") (cg/cparam-scalar "sq" 'u32) (cg/cparam-scalar "sk" 'u32)
+          (cg/cparam-scalar "hq" 'u32) (cg/cparam-scalar "groups" 'u32)
+          (cg/cparam-scalar "scale" 'f32) (cg/cparam-scalar "causal" 'u32)))
+
+  ;; 14-parameter C-ABI layout for flash_det_kv_bf16{,_bshd}_d{64,128}.
+  (def- kv-params () -> (list any)
+    (list (cg/cparam-ptr "q") (cg/cparam-ptr "k") (cg/cparam-ptr "v")
+          (cg/cparam-ptr "dout") (cg/cparam-ptr "norm") (cg/cparam-ptr "delta")
+          (cg/cparam-ptr "dk") (cg/cparam-ptr "dv")
+          (cg/cparam-scalar "sq" 'u32) (cg/cparam-scalar "sk" 'u32)
+          (cg/cparam-scalar "hq" 'u32) (cg/cparam-scalar "groups" 'u32)
+          (cg/cparam-scalar "scale" 'f32) (cg/cparam-scalar "causal" 'u32)))
+
+  ;; Stages one 64-key K and V tile for tile index t-e into double-buffer slot buf-e.
+  (def- dq-stage-kv-stmts ((d i64) (t-e any) (buf-e any)) -> (list any)
+    (let ((tb (fx* (fx* 64 d) 2)))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-let "sk_k0" 'u32 (c/u-mul t-e (c/u32 64)))
+            (cg/c-let "sk_n" 'u32 (c/u-min (c/u32 64) (c/u-sub (c/vu "limit") (c/vu "sk_k0"))))
+            (cg/c-let "sk_sb" 'u32 (c/u-add (c/u-add (c/vu "s_base") (c/u32 (fx* 2 tb)))
+                                            (c/u-mul buf-e (c/u32 (fx* tb 2)))))
+            (cg/c-let "sk_go" 'u64 (c/u64-shl (c/u64-mulw (c/vu "sk_k0") (c/vu "kld")) (c/u32 1))))
+          (c/stage-tile-cp-async (c/vu "sk_sb") (c/u64-add (c/vu64 "kp") (c/vu64 "sk_go"))
+                                 (c/vu "sk_n") (c/vu "kld") d 64 128 2 (c/vu "tid"))
+          (c/stage-tile-cp-async (c/u-add (c/vu "sk_sb") (c/u32 tb)) (c/u64-add (c/vu64 "vp") (c/vu64 "sk_go"))
+                                 (c/vu "sk_n") (c/vu "kld") d 64 128 2 (c/vu "tid"))
+          (list (cg/c-cp-commit))))))
+
+  ;; Accumulates one 16x64 BF16 MMA (A * B^T) over kk = 0..D step 16 into out-ra[32].
+  (def- dq-dot64-loop-stmts ((d i64) (sa-e any) (sb-e any) (out-ra str)) -> (list any)
+    (list
+      (cg/c-for "kk" 'u32 (c/u32 0) (c/u32 d) (c/u32 16)
+        (c/flat-concat
+          (list
+            (c/load-a16-stmts sa-e d (c/vu "qr_s") (c/vu "kk") (c/vu "lane") '("a0" "a1" "a2" "a3"))
+            (c/unroll-stmts 0 8 2
+              (lambda ((n i64)) -> (list any)
+                (let ((b0 (fx* n 4)) (b1 (fx* (fx+ n 1) 4)))
+                  (c/flat-concat
+                    (list
+                      (c/load-b-pair-stmts sb-e d nil (c/u32 (fx* n 8)) (c/vu "kk") (c/vu "lane") '("b0" "b1" "b2" "b3"))
+                      (list
+                        (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                         (list (c/vu "b0") (c/vu "b1"))
+                                         (list (cg/c-ra-get 'f32 out-ra b0) (cg/c-ra-get 'f32 out-ra (fx+ b0 1))
+                                               (cg/c-ra-get 'f32 out-ra (fx+ b0 2)) (cg/c-ra-get 'f32 out-ra (fx+ b0 3)))
+                                         (list (cg/c-ra-slot out-ra b0) (cg/c-ra-slot out-ra (fx+ b0 1))
+                                               (cg/c-ra-slot out-ra (fx+ b0 2)) (cg/c-ra-slot out-ra (fx+ b0 3))))
+                        (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                         (list (c/vu "b2") (c/vu "b3"))
+                                         (list (cg/c-ra-get 'f32 out-ra b1) (cg/c-ra-get 'f32 out-ra (fx+ b1 1))
+                                               (cg/c-ra-get 'f32 out-ra (fx+ b1 2)) (cg/c-ra-get 'f32 out-ra (fx+ b1 3)))
+                                         (list (cg/c-ra-slot out-ra b1) (cg/c-ra-slot out-ra (fx+ b1 1))
+                                               (cg/c-ra-slot out-ra (fx+ b1 2)) (cg/c-ra-slot out-ra (fx+ b1 3)))))))))))))))
+
+  ;; Forms dS in sc[32] and accumulates dQ += dS * K into acc[D/8 * 4] for one 64-key tile.
+  (def- dq-ds-and-acc-stmts ((d i64)) -> (list any)
+    (let ((d8 (fx/ d 8)))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-let "full" 'bool
+                      (c/p-and (c/p-and (cg/c-cmp 'le 'u32 (c/u-add (c/vu "k0") (c/u32 64)) (c/vu "limit"))
+                                        (cg/c-cmp 'eq 'u32 (c/vu "nq") (c/u32 64)))
+                               (c/p-not (c/p-and (c/vp "caus_p")
+                                                 (cg/c-cmp 'gt 'u32 (c/u-add (c/vu "k0") (c/u32 63)) (c/vu "q0")))))))
+          (c/unroll-stmts 0 8 1
+            (lambda ((n i64)) -> (list any)
+              (c/unroll-stmts 0 4 1
+                (lambda ((e i64)) -> (list any)
+                  (let* ((idx (fx+ (fx* n 4) e))
+                         (r1 (fx>= e 2))
+                         (key-e (c/u-add (c/vu "k0") (c/u-add (c/u32 (fx+ (fx* n 8) (fxand e 1))) (c/u-shl (c/vu "qq") (c/u32 1)))))
+                         (qi-e (if r1 (c/u-add (c/vu "qr0") (c/u32 8)) (c/vu "qr0")))
+                         (mm-e (if r1 (c/vf "mm1") (c/vf "mm0")))
+                         (il-e (if r1 (c/vf "il1") (c/vf "il0")))
+                         (dl-e (if r1 (c/vf "dl1") (c/vf "dl0")))
+                         (ok-e (c/p-or (c/vp "full")
+                                       (c/p-and (c/p-and (cg/c-cmp 'lt 'u32 key-e (c/vu "sk"))
+                                                         (cg/c-cmp 'lt 'u32 qi-e (c/vu "sq")))
+                                                (c/p-or (c/p-not (c/vp "caus_p")) (cg/c-cmp 'le 'u32 key-e qi-e))))))
+                    (list
+                      (cg/c-ra-set "sc" 'f32 idx
+                                   (cg/c-select 'f32 ok-e
+                                                (c/f-mul (c/f-mul (c/f-exp2 (c/f-sub (c/f-mul (cg/c-ra-get 'f32 "sc" idx) (c/vf "sl2")) mm-e))
+                                                                  il-e)
+                                                         (c/f-sub (cg/c-ra-get 'f32 "dp" idx) dl-e))
+                                                (c/f-zero)))))))))
+          (c/unroll-stmts 0 4 1
+            (lambda ((j i64)) -> (list any)
+              (let ((s0 (fx* j 8)) (s1 (fx+ (fx* j 8) 4)))
+                (c/flat-concat
+                  (list
+                    (list
+                      (cg/c-set "a0" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "sc" s0) (cg/c-ra-get 'f32 "sc" (fx+ s0 1))))
+                      (cg/c-set "a1" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "sc" (fx+ s0 2)) (cg/c-ra-get 'f32 "sc" (fx+ s0 3))))
+                      (cg/c-set "a2" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "sc" s1) (cg/c-ra-get 'f32 "sc" (fx+ s1 1))))
+                      (cg/c-set "a3" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 "sc" (fx+ s1 2)) (cg/c-ra-get 'f32 "sc" (fx+ s1 3)))))
+                    (c/unroll-stmts 0 d8 2
+                      (lambda ((n i64)) -> (list any)
+                        (let ((a0 (fx* n 4)) (a1 (fx* (fx+ n 1) 4)))
+                          (c/flat-concat
+                            (list
+                              (c/load-b-pair-stmts (c/vu "s_k") d t (c/u32 (fx* j 16)) (c/u32 (fx* n 8)) (c/vu "lane") '("b0" "b1" "b2" "b3"))
+                              (list
+                                (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                                 (list (c/vu "b0") (c/vu "b1"))
+                                                 (list (cg/c-ra-get 'f32 "acc" a0) (cg/c-ra-get 'f32 "acc" (fx+ a0 1))
+                                                       (cg/c-ra-get 'f32 "acc" (fx+ a0 2)) (cg/c-ra-get 'f32 "acc" (fx+ a0 3)))
+                                                 (list (cg/c-ra-slot "acc" a0) (cg/c-ra-slot "acc" (fx+ a0 1))
+                                                       (cg/c-ra-slot "acc" (fx+ a0 2)) (cg/c-ra-slot "acc" (fx+ a0 3))))
+                                (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                                 (list (c/vu "b2") (c/vu "b3"))
+                                                 (list (cg/c-ra-get 'f32 "acc" a1) (cg/c-ra-get 'f32 "acc" (fx+ a1 1))
+                                                       (cg/c-ra-get 'f32 "acc" (fx+ a1 2)) (cg/c-ra-get 'f32 "acc" (fx+ a1 3)))
+                                                 (list (cg/c-ra-slot "acc" a1) (cg/c-ra-slot "acc" (fx+ a1 1))
+                                                       (cg/c-ra-slot "acc" (fx+ a1 2)) (cg/c-ra-slot "acc" (fx+ a1 3)))))))))))))))))))
+
+  ;; Emits the dq += scale * acc epilogue for flash_det_dq_bf16*.
+  (def- dq-epilogue-stmts ((d i64) (bshd bool)) -> (list any)
+    (let ((d8 (fx/ d 8)))
+      (append
+        (list
+          (cg/c-let "e_qb" 'u64 (c/head-base-static (cg/c-coord 'bid-y) (c/vu "hq") (c/vu "sq") d bshd))
+          (cg/c-let "e_qld" 'u32 (if bshd (c/u-mul (c/vu "hq") (c/u32 d)) (c/u32 d)))
+          (cg/c-let "e_dqp" 'u64 (c/u64-add (c/vu64 "dq") (c/u64-shl (c/vu64 "e_qb") (c/u32 2)))))
+        (c/unroll-stmts 0 2 1
+          (lambda ((r i64)) -> (list any)
+            (list
+              (cg/c-let "qi" 'u32 (c/u-add (c/vu "qr0") (c/u32 (fx* r 8))))
+              (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "qi") (c/vu "sq"))
+                (c/flat-concat
+                  (list
+                    (list
+                      (cg/c-let "dst" 'u64
+                                (c/u64-add (c/vu64 "e_dqp")
+                                           (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "qi") (c/vu "e_qld"))
+                                                                 (c/u64-u32 (c/u-shl (c/vu "qq") (c/u32 1))))
+                                                      (c/u32 2)))))
+                    (c/unroll-stmts 0 d8 1
+                      (lambda ((n i64)) -> (list any)
+                        (let ((p-e (c/u64-add (c/vu64 "dst") (c/u64 (fx* (fx* n 8) 4))))
+                              (idx (fx+ (fx* n 4) (fx* r 2))))
+                          (list
+                            (cg/c-ldv 'global 'f32 2 '("ox" "oy") p-e)
+                            (cg/c-stv 'global 'f32 2 p-e
+                                      (list (c/f-add (c/vf "ox") (c/f-mul (cg/c-ra-get 'f32 "acc" idx) (c/vf "scale")))
+                                            (c/f-add (c/vf "oy") (c/f-mul (cg/c-ra-get 'f32 "acc" (fx+ idx 1)) (c/vf "scale")))))))))))
+                nil)))))))
+
+  ;; Stages Q, dO, and initial K/V tile plus per-thread norm/delta scalars for fd_dq.
+  (def- dq-prologue-stmts ((d i64) (bshd bool)) -> (list any)
+    (let ((tb (fx* (fx* 64 d) 2)))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-let "bh" 'u32 (cg/c-coord 'bid-y))
+            (cg/c-let "qld" 'u32 (if bshd (c/u-mul (c/vu "hq") (c/u32 d)) (c/u32 d)))
+            (cg/c-let "dls" 'u32 (if bshd (c/vu "hq") (c/u32 1)))
+            (cg/c-let "qbase" 'u64 (c/head-base-static (c/vu "bh") (c/vu "hq") (c/vu "sq") d bshd))
+            (cg/c-let "dbase" 'u64
+                      (if bshd
+                        (c/u64-add (c/u64-mul (c/u64-mulw (c/u-div (c/vu "bh") (c/vu "hq")) (c/vu "sq")) (c/u64-u32 (c/vu "hq")))
+                                   (c/u64-u32 (c/u-rem (c/vu "bh") (c/vu "hq"))))
+                        (c/u64-mulw (c/vu "bh") (c/vu "sq"))))
+            (cg/c-let "nbase" 'u64 (c/u64-mulw (c/vu "bh") (c/vu "sq")))
+            (cg/c-let "qoff0" 'u64 (c/u64-shl (c/u64-add (c/vu64 "qbase") (c/u64-mulw (c/vu "q0") (c/vu "qld"))) (c/u32 1))))
+          (c/stage-tile-cp-async (c/vu "s_base") (c/u64-add (c/vu64 "q") (c/vu64 "qoff0")) (c/vu "nq") (c/vu "qld") d 64 128 2 (c/vu "tid"))
+          (c/stage-tile-cp-async (c/u-add (c/vu "s_base") (c/u32 tb)) (c/u64-add (c/vu64 "dout") (c/vu64 "qoff0")) (c/vu "nq") (c/vu "qld") d 64 128 2 (c/vu "tid"))
+          (list
+            (cg/c-if (cg/c-cmp 'gt 'u32 (c/vu "ntiles") (c/u32 0))
+              (dq-stage-kv-stmts d (c/u32 0) (c/u32 0))
+              (list (cg/c-cp-commit) (cg/c-cp-wait 0)))
+            (cg/c-let "ok0" 'bool (cg/c-cmp 'lt 'u32 (c/vu "qr0") (c/vu "sq")))
+            (cg/c-let "ni0" 'u64 (c/u64-add (c/vu64 "nbase") (c/u64-u32 (c/vu "qr0"))))
+            (cg/c-pred-ld (c/vp "ok0") "mm0" 'global 'f32 (c/u64-add (c/vu64 "norm") (c/u64-shl (c/vu64 "ni0") (c/u32 3))) (c/f-zero))
+            (cg/c-set "mm0" 'f32 (c/f-mul (c/vf "mm0") (c/f-log2e)))
+            (cg/c-pred-ld (c/vp "ok0") "il0" 'global 'f32 (c/u64-add (c/u64-add (c/vu64 "norm") (c/u64-shl (c/vu64 "ni0") (c/u32 3))) (c/u64 4)) (c/f-zero))
+            (cg/c-pred-ld (c/vp "ok0") "dl0" 'global 'f32
+                          (c/u64-add (c/vu64 "delta") (c/u64-shl (c/u64-add (c/vu64 "dbase") (c/u64-mulw (c/vu "qr0") (c/vu "dls"))) (c/u32 2)))
+                          (c/f-zero))
+            (cg/c-let "qr1" 'u32 (c/u-add (c/vu "qr0") (c/u32 8)))
+            (cg/c-let "ok1" 'bool (cg/c-cmp 'lt 'u32 (c/vu "qr1") (c/vu "sq")))
+            (cg/c-let "ni1" 'u64 (c/u64-add (c/vu64 "nbase") (c/u64-u32 (c/vu "qr1"))))
+            (cg/c-pred-ld (c/vp "ok1") "mm1" 'global 'f32 (c/u64-add (c/vu64 "norm") (c/u64-shl (c/vu64 "ni1") (c/u32 3))) (c/f-zero))
+            (cg/c-set "mm1" 'f32 (c/f-mul (c/vf "mm1") (c/f-log2e)))
+            (cg/c-pred-ld (c/vp "ok1") "il1" 'global 'f32 (c/u64-add (c/u64-add (c/vu64 "norm") (c/u64-shl (c/vu64 "ni1") (c/u32 3))) (c/u64 4)) (c/f-zero))
+            (cg/c-pred-ld (c/vp "ok1") "dl1" 'global 'f32
+                          (c/u64-add (c/vu64 "delta") (c/u64-shl (c/u64-add (c/vu64 "dbase") (c/u64-mulw (c/vu "qr1") (c/vu "dls"))) (c/u32 2)))
+                          (c/f-zero)))))))
+
+  ;; Builds deterministic Q-outer BF16 dQ kernel flash_det_dq_bf16{,_bshd}_d<D>.
+  (def make-det-dq-bf16-kernel ((d i64) (bshd bool)) -> any
+    (let* ((d8 (fx/ d 8))
+           (tb (fx* (fx* 64 d) 2))
+           (smem (fx* 6 tb))
+           (minn (if (fx= d 128) 1 2))
+           (nm (cat "flash_det_dq_bf16" (if bshd "_bshd" "") "_d" (str d))))
+      (cg/with-minnctapersm
+        (cg/make-cabikernel
+          nm (dq-params) 128 nil
+          (list (cg/csmem-extern "fb_smem" 128))
+          (c/flat-concat
+            (list
+              (list
+                (cg/c-pred-trap (cg/c-cmp 'lt 'u32 (cg/c-coord 'dynamic-smem-size) (c/u32 smem)))
+                (cg/c-reg-array "acc" 'f32 (fx* d8 4))
+                (cg/c-reg-array "sc" 'f32 32)
+                (cg/c-reg-array "dp" 'f32 32)
+                (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+                (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/u32 31)))
+                (cg/c-let "qq" 'u32 (c/u-and (c/vu "lane") (c/u32 3)))
+                (cg/c-let "qr_s" 'u32 (c/u-mul (c/u-shr (c/vu "tid") (c/u32 5)) (c/u32 16)))
+                (cg/c-let "q0" 'u32 (c/u-mul (c/u-sub (c/u-sub (cg/c-coord 'gdim-x) (c/u32 1)) (cg/c-coord 'bid-x)) (c/u32 64)))
+                (cg/c-let "nq" 'u32 (c/u-min (c/u32 64) (c/u-sub (c/vu "sq") (c/vu "q0"))))
+                (cg/c-let "caus_p" 'bool (cg/c-cmp 'ne 'u32 (c/vu "causal") (c/u32 0)))
+                (cg/c-let "qr0" 'u32 (c/u-add (c/u-add (c/vu "q0") (c/vu "qr_s")) (c/u-shr (c/vu "lane") (c/u32 2))))
+                (cg/c-let "limit" 'u32 (cg/c-select 'u32 (c/vp "caus_p")
+                                                    (c/u-min (c/vu "sk") (c/u-add (c/vu "q0") (c/vu "nq")))
+                                                    (c/vu "sk")))
+                (cg/c-let "ntiles" 'u32 (c/u-shr (c/u-add (c/vu "limit") (c/u32 63)) (c/u32 6)))
+                (cg/c-let "sl2" 'f32 (c/f-mul (c/vf "scale") (c/f-log2e)))
+                (cg/c-let "s_base" 'u32 (cg/c-smem-base "fb_smem"))
+                (cg/c-let "kld" 'u32 (if bshd (c/u-mul (c/u-div (c/vu "hq") (c/vu "groups")) (c/u32 d)) (c/u32 d)))
+                (cg/c-let "kp" 'u64 (c/u64 0))
+                (cg/c-let "vp" 'u64 (c/u64 0))
+                (cg/c-if (cg/c-lit 'bool t)
+                  (list
+                    (cg/c-let "bh" 'u32 (cg/c-coord 'bid-y))
+                    (cg/c-let "hk" 'u32 (c/u-div (c/vu "hq") (c/vu "groups")))
+                    (cg/c-let "kvh" 'u32 (c/u-add (c/u-mul (c/u-div (c/vu "bh") (c/vu "hq")) (c/vu "hk"))
+                                                  (c/u-div (c/u-rem (c/vu "bh") (c/vu "hq")) (c/vu "groups"))))
+                    (cg/c-let "kbo" 'u64 (c/u64-shl (c/head-base-static (c/vu "kvh") (c/vu "hk") (c/vu "sk") d bshd) (c/u32 1)))
+                    (cg/c-set "kp" 'u64 (c/u64-add (c/vu64 "k") (c/vu64 "kbo")))
+                    (cg/c-set "vp" 'u64 (c/u64-add (c/vu64 "v") (c/vu64 "kbo"))))
+                  nil)
+                (cg/c-let "mm0" 'f32 (c/f-zero)) (cg/c-let "il0" 'f32 (c/f-zero)) (cg/c-let "dl0" 'f32 (c/f-zero))
+                (cg/c-let "mm1" 'f32 (c/f-zero)) (cg/c-let "il1" 'f32 (c/f-zero)) (cg/c-let "dl1" 'f32 (c/f-zero))
+                (cg/c-let "a0" 'u32 (c/u32 0)) (cg/c-let "a1" 'u32 (c/u32 0))
+                (cg/c-let "a2" 'u32 (c/u32 0)) (cg/c-let "a3" 'u32 (c/u32 0))
+                (cg/c-let "b0" 'u32 (c/u32 0)) (cg/c-let "b1" 'u32 (c/u32 0))
+                (cg/c-let "b2" 'u32 (c/u32 0)) (cg/c-let "b3" 'u32 (c/u32 0))
+                (cg/c-let "ox" 'f32 (c/f-zero)) (cg/c-let "oy" 'f32 (c/f-zero)))
+              (list (cg/c-if (cg/c-lit 'bool t) (dq-prologue-stmts d bshd) nil))
+              (c/zero-ra-f32-stmts "acc" (fx* d8 4))
+              (list
+                (cg/c-for "tt" 'u32 (c/u32 0) (c/vu "ntiles") (c/u32 1)
+                  (c/flat-concat
+                    (list
+                      (list
+                        (cg/c-let "buf" 'u32 (c/u-and (c/vu "tt") (c/u32 1)))
+                        (cg/c-let "k0" 'u32 (c/u-mul (c/vu "tt") (c/u32 64)))
+                        (cg/c-if (cg/c-cmp 'lt 'u32 (c/u-add (c/vu "tt") (c/u32 1)) (c/vu "ntiles"))
+                          (append (dq-stage-kv-stmts d (c/u-add (c/vu "tt") (c/u32 1)) (c/u-xor (c/vu "buf") (c/u32 1)))
+                                  (list (cg/c-cp-wait 1)))
+                          (list (cg/c-cp-wait 0)))
+                        (cg/c-sync 0)
+                        (cg/c-let "s_k" 'u32 (c/u-add (c/u-add (c/vu "s_base") (c/u32 (fx* 2 tb)))
+                                                      (c/u-mul (c/vu "buf") (c/u32 (fx* tb 2))))))
+                      (c/zero-ra-f32-stmts "sc" 32)
+                      (dq-dot64-loop-stmts d (c/vu "s_base") (c/vu "s_k") "sc")
+                      (c/zero-ra-f32-stmts "dp" 32)
+                      (dq-dot64-loop-stmts d (c/u-add (c/vu "s_base") (c/u32 tb)) (c/u-add (c/vu "s_k") (c/u32 tb)) "dp")
+                      (dq-ds-and-acc-stmts d)
+                      (list (cg/c-sync 0))))))
+              (dq-epilogue-stmts d bshd))))
+        minn)))
+
+  ;; Stages one BM-row Q, dO, and stats tile into double-buffer slot buf-e for fd_kv.
+  (def- kv-stage-q-stmts ((d i64) (bm i64) (q0-e any) (buf-e any)) -> (list any)
+    (let* ((tb (fx* (fx* bm d) 2))
+           (s-qo-off (fx* (fx* 64 d) 4))
+           (s-st-off (fx+ s-qo-off (fx* tb 4))))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-let "sq_nq" 'u32 (c/u-min (c/u32 bm) (c/u-sub (c/vu "sq") q0-e)))
+            (cg/c-let "sq_sb" 'u32 (c/u-add (c/u-add (c/vu "s_k") (c/u32 s-qo-off))
+                                            (c/u-mul buf-e (c/u32 (fx* tb 2)))))
+            (cg/c-let "sq_go" 'u64 (c/u64-shl (c/u64-mulw q0-e (c/vu "qld")) (c/u32 1))))
+          (c/stage-tile-cp-async (c/vu "sq_sb") (c/u64-add (c/vu64 "qp") (c/vu64 "sq_go"))
+                                 (c/vu "sq_nq") (c/vu "qld") d bm 128 2 (c/vu "tid"))
+          (c/stage-tile-cp-async (c/u-add (c/vu "sq_sb") (c/u32 tb)) (c/u64-add (c/vu64 "dop") (c/vu64 "sq_go"))
+                                 (c/vu "sq_nq") (c/vu "qld") d bm 128 2 (c/vu "tid"))
+          (list
+            (cg/c-let "st_b" 'u32 (c/u-add (c/u-add (c/vu "s_k") (c/u32 s-st-off))
+                                           (c/u-mul buf-e (c/u32 (fx* (fx* 3 bm) 4)))))
+            (cg/c-for "si" 'u32 (c/vu "tid") (c/u32 (fx* 3 bm)) (c/u32 128)
+              (list
+                (cg/c-let "wh" 'u32 (c/u-div (c/vu "si") (c/u32 bm)))
+                (cg/c-let "rw" 'u32 (c/u-rem (c/vu "si") (c/u32 bm)))
+                (cg/c-let "ok" 'bool (cg/c-cmp 'lt 'u32 (c/vu "rw") (c/vu "sq_nq")))
+                (cg/c-let "qr" 'u32 (c/u-add q0-e (c/vu "rw")))
+                (cg/c-let "g_dl" 'u64
+                          (c/u64-add (c/vu64 "delta")
+                                     (c/u64-shl (c/u64-add (c/vu64 "dbase") (c/u64-mulw (c/vu "qr") (c/vu "dls"))) (c/u32 2))))
+                (cg/c-let "g_nm" 'u64
+                          (c/u64-add (c/vu64 "norm")
+                                     (c/u64-shl (c/u64-add (c/u64-shl (c/u64-add (c/vu64 "nbase") (c/u64-u32 (c/vu "qr"))) (c/u32 1))
+                                                           (c/u64-u32 (c/vu "wh")))
+                                                (c/u32 2))))
+                (cg/c-let "src" 'u64 (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 (c/vu "wh") (c/u32 2)) (c/vu64 "g_dl") (c/vu64 "g_nm")))
+                (cg/c-let "ga" 'u64 (cg/c-select 'u64 (c/vp "ok") (c/vu64 "src") (c/vu64 "norm")))
+                (cg/c-let "nb" 'u32 (cg/c-select 'u32 (c/vp "ok") (c/u32 4) (c/u32 0)))
+                (cg/c-cp-async 'ca 4 (c/u-add (c/vu "st_b") (c/u-shl (c/vu "si") (c/u32 2))) (c/vu64 "ga") (c/vu "nb"))))
+            (cg/c-cp-commit))))))
+
+  ;; Accumulates one 16xBM BF16 MMA (A * B^T) over kk = 0..D step 16 into out-ra[bm8 * 4].
+  (def- kv-dot-loop-stmts ((d i64) (bm8 i64) (sa-e any) (sb-e any) (out-ra str)) -> (list any)
+    (list
+      (cg/c-for "kk" 'u32 (c/u32 0) (c/u32 d) (c/u32 16)
+        (c/flat-concat
+          (list
+            (c/load-a16-stmts sa-e d (c/vu "kr0") (c/vu "kk") (c/vu "lane") '("a0" "a1" "a2" "a3"))
+            (c/unroll-stmts 0 bm8 2
+              (lambda ((t_ i64)) -> (list any)
+                (let ((s0 (fx* t_ 4)) (s1 (fx* (fx+ t_ 1) 4)))
+                  (c/flat-concat
+                    (list
+                      (c/load-b-pair-stmts sb-e d nil (c/u32 (fx* t_ 8)) (c/vu "kk") (c/vu "lane") '("b0" "b1" "b2" "b3"))
+                      (list
+                        (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                         (list (c/vu "b0") (c/vu "b1"))
+                                         (list (cg/c-ra-get 'f32 out-ra s0) (cg/c-ra-get 'f32 out-ra (fx+ s0 1))
+                                               (cg/c-ra-get 'f32 out-ra (fx+ s0 2)) (cg/c-ra-get 'f32 out-ra (fx+ s0 3)))
+                                         (list (cg/c-ra-slot out-ra s0) (cg/c-ra-slot out-ra (fx+ s0 1))
+                                               (cg/c-ra-slot out-ra (fx+ s0 2)) (cg/c-ra-slot out-ra (fx+ s0 3))))
+                        (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                         (list (c/vu "b2") (c/vu "b3"))
+                                         (list (cg/c-ra-get 'f32 out-ra s1) (cg/c-ra-get 'f32 out-ra (fx+ s1 1))
+                                               (cg/c-ra-get 'f32 out-ra (fx+ s1 2)) (cg/c-ra-get 'f32 out-ra (fx+ s1 3)))
+                                         (list (cg/c-ra-slot out-ra s1) (cg/c-ra-slot out-ra (fx+ s1 1))
+                                               (cg/c-ra-slot out-ra (fx+ s1 2)) (cg/c-ra-slot out-ra (fx+ s1 3)))))))))))))))
+
+  ;; Accumulates out-ra[D/8 * 4] += packed(src-ra) * sb-tile for j in [0, BM/16).
+  (def- kv-grad-mma-stmts ((d i64) (bm16 i64) (src-ra str) (sb-e any) (out-ra str)) -> (list any)
+    (let ((d8 (fx/ d 8)))
+      (c/unroll-stmts 0 bm16 1
+        (lambda ((j i64)) -> (list any)
+          (let ((s0 (fx* j 8)) (s1 (fx+ (fx* j 8) 4)))
+            (c/flat-concat
+              (list
+                (list
+                  (cg/c-set "a0" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src-ra s0) (cg/c-ra-get 'f32 src-ra (fx+ s0 1))))
+                  (cg/c-set "a1" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src-ra (fx+ s0 2)) (cg/c-ra-get 'f32 src-ra (fx+ s0 3))))
+                  (cg/c-set "a2" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src-ra s1) (cg/c-ra-get 'f32 src-ra (fx+ s1 1))))
+                  (cg/c-set "a3" 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src-ra (fx+ s1 2)) (cg/c-ra-get 'f32 src-ra (fx+ s1 3)))))
+                (c/unroll-stmts 0 d8 2
+                  (lambda ((n i64)) -> (list any)
+                    (let ((a0 (fx* n 4)) (a1 (fx* (fx+ n 1) 4)))
+                      (c/flat-concat
+                        (list
+                          (c/load-b-pair-stmts sb-e d t (c/u32 (fx* j 16)) (c/u32 (fx* n 8)) (c/vu "lane") '("b0" "b1" "b2" "b3"))
+                          (list
+                            (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                             (list (c/vu "b0") (c/vu "b1"))
+                                             (list (cg/c-ra-get 'f32 out-ra a0) (cg/c-ra-get 'f32 out-ra (fx+ a0 1))
+                                                   (cg/c-ra-get 'f32 out-ra (fx+ a0 2)) (cg/c-ra-get 'f32 out-ra (fx+ a0 3)))
+                                             (list (cg/c-ra-slot out-ra a0) (cg/c-ra-slot out-ra (fx+ a0 1))
+                                                   (cg/c-ra-slot out-ra (fx+ a0 2)) (cg/c-ra-slot out-ra (fx+ a0 3))))
+                            (c/mma-bf16-stmt (list (c/vu "a0") (c/vu "a1") (c/vu "a2") (c/vu "a3"))
+                                             (list (c/vu "b2") (c/vu "b3"))
+                                             (list (cg/c-ra-get 'f32 out-ra a1) (cg/c-ra-get 'f32 out-ra (fx+ a1 1))
+                                                   (cg/c-ra-get 'f32 out-ra (fx+ a1 2)) (cg/c-ra-get 'f32 out-ra (fx+ a1 3)))
+                                             (list (cg/c-ra-slot out-ra a1) (cg/c-ra-slot out-ra (fx+ a1 1))
+                                                   (cg/c-ra-slot out-ra (fx+ a1 2)) (cg/c-ra-slot out-ra (fx+ a1 3)))))))))))))))))
+
+  ;; Computes P^T / dS^T and accumulates dV += P^T dO, dK += dS^T Q in fd_kv.
+  (def- kv-softmax-and-acc-stmts ((d i64) (bm i64)) -> (list any)
+    (let ((bm8 (fx/ bm 8)) (bm16 (fx/ bm 16)))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-let "full" 'bool
+                      (c/p-and (c/p-and (cg/c-cmp 'eq 'u32 (c/vu "nq") (c/u32 bm))
+                                        (cg/c-cmp 'eq 'u32 (c/vu "nk") (c/u32 64)))
+                               (c/p-not (c/p-and (c/vp "caus_p")
+                                                 (cg/c-cmp 'gt 'u32 (c/u-add (c/vu "k0") (c/u32 63)) (c/vu "q0")))))))
+          (c/unroll-stmts 0 bm8 1
+            (lambda ((t_ i64)) -> (list any)
+              (c/flat-concat
+                (list
+                  (list
+                    (cg/c-let "ql0" 'u32 (c/u-add (c/u32 (fx* t_ 8)) (c/u-shl (c/vu "qq") (c/u32 1))))
+                    (cg/c-let "qob" 'u32 (c/u-shl (c/vu "ql0") (c/u32 2)))
+                    (cg/c-ldv 'shared 'f32 2 '("mm0" "mm1") (c/u-add (c/vu "st_m") (c/vu "qob")))
+                    (cg/c-set "mm0" 'f32 (c/f-mul (c/vf "mm0") (c/f-log2e)))
+                    (cg/c-set "mm1" 'f32 (c/f-mul (c/vf "mm1") (c/f-log2e)))
+                    (cg/c-ldv 'shared 'f32 2 '("il0" "il1") (c/u-add (c/u-add (c/vu "st_m") (c/u32 (fx* bm 4))) (c/vu "qob")))
+                    (cg/c-ldv 'shared 'f32 2 '("dl0" "dl1") (c/u-add (c/u-add (c/vu "st_m") (c/u32 (fx* bm 8))) (c/vu "qob"))))
+                  (c/unroll-stmts 0 4 1
+                    (lambda ((e i64)) -> (list any)
+                      (let* ((idx (fx+ (fx* t_ 4) e))
+                             (odd (fx= (fxand e 1) 1))
+                             (r1 (fx>= e 2))
+                             (mm-e (if odd (c/vf "mm1") (c/vf "mm0")))
+                             (il-e (if odd (c/vf "il1") (c/vf "il0")))
+                             (dl-e (if odd (c/vf "dl1") (c/vf "dl0")))
+                             (key-e (c/u-add (c/vu "k0") (c/u-add (c/vu "kr0") (c/u-add (c/u-shr (c/vu "lane") (c/u32 2)) (c/u32 (if r1 8 0))))))
+                             (ql-e (if odd (c/u-add (c/vu "ql0") (c/u32 1)) (c/vu "ql0")))
+                             (ok-e (c/p-or (c/vp "full")
+                                           (c/p-and (c/p-and (cg/c-cmp 'lt 'u32 ql-e (c/vu "nq"))
+                                                             (cg/c-cmp 'lt 'u32 key-e (c/vu "sk")))
+                                                    (c/p-or (c/p-not (c/vp "caus_p"))
+                                                            (cg/c-cmp 'le 'u32 key-e (c/u-add (c/vu "q0") ql-e)))))))
+                        (list
+                          (cg/c-set "pv" 'f32
+                                    (cg/c-select 'f32 ok-e
+                                                 (c/f-mul (c/f-exp2 (c/f-sub (c/f-mul (cg/c-ra-get 'f32 "sc" idx) (c/vf "sl2")) mm-e)) il-e)
+                                                 (c/f-zero)))
+                          (cg/c-set "dv_" 'f32
+                                    (cg/c-select 'f32 ok-e
+                                                 (c/f-mul (c/vf "pv") (c/f-sub (cg/c-ra-get 'f32 "dp" idx) dl-e))
+                                                 (c/f-zero)))
+                          (cg/c-ra-set "sc" 'f32 idx (c/vf "pv"))
+                          (cg/c-ra-set "dp" 'f32 idx (c/vf "dv_"))))))))))
+          (kv-grad-mma-stmts d bm16 "sc" (c/u-add (c/vu "s_q") (c/u32 (fx* (fx* bm d) 2))) "gv")
+          (kv-grad-mma-stmts d bm16 "dp" (c/vu "s_q") "gk")))))
+
+  ;; Emits the direct dK = scale * gk and dV = gv epilogue for flash_det_kv_bf16*.
+  (def- kv-epilogue-stmts ((d i64) (bshd bool)) -> (list any)
+    (let ((d8 (fx/ d 8)))
+      (append
+        (list
+          (cg/c-let "e_hk" 'u32 (c/u-div (c/vu "hq") (c/vu "groups")))
+          (cg/c-let "e_kld" 'u32 (if bshd (c/u-mul (c/vu "e_hk") (c/u32 d)) (c/u32 d)))
+          (cg/c-let "e_kb" 'u64 (c/head-base-static (cg/c-coord 'bid-x) (c/vu "e_hk") (c/vu "sk") d bshd))
+          (cg/c-let "e_gg" 'u32 (c/u-shr (c/vu "lane") (c/u32 2))))
+        (c/unroll-stmts 0 d8 1
+          (lambda ((n i64)) -> (list any)
+            (c/unroll-stmts 0 2 1
+              (lambda ((hr i64)) -> (list any)
+                (let ((col (c/u-add (c/u32 (fx* n 8)) (c/u-shl (c/vu "qq") (c/u32 1))))
+                      (rr (c/u-add (c/u-add (c/vu "kr0") (c/vu "e_gg")) (c/u32 (fx* hr 8))))
+                      (idx (fx+ (fx* n 4) (fx* hr 2))))
+                  (list
+                    (cg/c-if (cg/c-cmp 'lt 'u32 rr (c/vu "nk"))
+                      (list
+                        (cg/c-let "ko" 'u64
+                                  (c/u64-shl (c/u64-add (c/u64-add (c/vu64 "e_kb")
+                                                                   (c/u64-mulw (c/u-add (c/vu "k0") rr) (c/vu "e_kld")))
+                                                        (c/u64-u32 col))
+                                             (c/u32 2)))
+                        (cg/c-stv 'global 'f32 2 (c/u64-add (c/vu64 "dk") (c/vu64 "ko"))
+                                  (list (c/f-mul (cg/c-ra-get 'f32 "gk" idx) (c/vf "scale"))
+                                        (c/f-mul (cg/c-ra-get 'f32 "gk" (fx+ idx 1)) (c/vf "scale"))))
+                        (cg/c-stv 'global 'f32 2 (c/u64-add (c/vu64 "dv") (c/vu64 "ko"))
+                                  (list (cg/c-ra-get 'f32 "gv" idx)
+                                        (cg/c-ra-get 'f32 "gv" (fx+ idx 1)))))
+                      nil))))))))))
+
+  ;; Builds deterministic atomic-free BF16 dK/dV kernel flash_det_kv_bf16{,_bshd}_d<D>.
+  (def make-det-kv-bf16-kernel ((d i64) (bshd bool)) -> any
+    (let* ((bm (if (fx= d 128) 16 32))
+           (d8 (fx/ d 8))
+           (bm8 (fx/ bm 8))
+           (tb (fx* (fx* bm d) 2))
+           (s-kv-b (fx* (fx* 64 d) 2))
+           (s-qo-off (fx* s-kv-b 2))
+           (s-st-off (fx+ s-qo-off (fx* tb 4)))
+           (smem (fx+ s-st-off (fx* 24 bm)))
+           (minn (if (fx= d 128) 2 3))
+           (nm (cat "flash_det_kv_bf16" (if bshd "_bshd" "") "_d" (str d))))
+      (cg/with-minnctapersm
+        (cg/make-cabikernel
+          nm (kv-params) 128 nil
+          (list (cg/csmem-extern "fb_smem" 128))
+          (c/flat-concat
+            (list
+              (list
+                (cg/c-pred-trap (cg/c-cmp 'lt 'u32 (cg/c-coord 'dynamic-smem-size) (c/u32 smem)))
+                (cg/c-reg-array "gk" 'f32 (fx* d8 4))
+                (cg/c-reg-array "gv" 'f32 (fx* d8 4))
+                (cg/c-reg-array "sc" 'f32 (fx* bm8 4))
+                (cg/c-reg-array "dp" 'f32 (fx* bm8 4))
+                (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+                (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/u32 31)))
+                (cg/c-let "qq" 'u32 (c/u-and (c/vu "lane") (c/u32 3)))
+                (cg/c-let "kr0" 'u32 (c/u-mul (c/u-shr (c/vu "tid") (c/u32 5)) (c/u32 16)))
+                (cg/c-let "k0" 'u32 (c/u-mul (cg/c-coord 'bid-y) (c/u32 64)))
+                (cg/c-let "nk" 'u32 (c/u-min (c/u32 64) (c/u-sub (c/vu "sk") (c/vu "k0"))))
+                (cg/c-let "caus_p" 'bool (cg/c-cmp 'ne 'u32 (c/vu "causal") (c/u32 0)))
+                (cg/c-let "qld" 'u32 (if bshd (c/u-mul (c/vu "hq") (c/u32 d)) (c/u32 d)))
+                (cg/c-let "dls" 'u32 (if bshd (c/vu "hq") (c/u32 1)))
+                (cg/c-let "sl2" 'f32 (c/f-mul (c/vf "scale") (c/f-log2e)))
+                (cg/c-let "s_k" 'u32 (cg/c-smem-base "fb_smem"))
+                (cg/c-let "first" 'u32 (cg/c-select 'u32 (c/vp "caus_p") (c/vu "k0") (c/u32 0)))
+                (cg/c-let "a0" 'u32 (c/u32 0)) (cg/c-let "a1" 'u32 (c/u32 0))
+                (cg/c-let "a2" 'u32 (c/u32 0)) (cg/c-let "a3" 'u32 (c/u32 0))
+                (cg/c-let "b0" 'u32 (c/u32 0)) (cg/c-let "b1" 'u32 (c/u32 0))
+                (cg/c-let "b2" 'u32 (c/u32 0)) (cg/c-let "b3" 'u32 (c/u32 0))
+                (cg/c-let "mm0" 'f32 (c/f-zero)) (cg/c-let "mm1" 'f32 (c/f-zero))
+                (cg/c-let "il0" 'f32 (c/f-zero)) (cg/c-let "il1" 'f32 (c/f-zero))
+                (cg/c-let "dl0" 'f32 (c/f-zero)) (cg/c-let "dl1" 'f32 (c/f-zero))
+                (cg/c-let "pv" 'f32 (c/f-zero)) (cg/c-let "dv_" 'f32 (c/f-zero))
+                (cg/c-if (cg/c-lit 'bool t)
+                  (c/flat-concat
+                    (list
+                      (list
+                        (cg/c-let "hk" 'u32 (c/u-div (c/vu "hq") (c/vu "groups")))
+                        (cg/c-let "kld" 'u32 (if bshd (c/u-mul (c/vu "hk") (c/u32 d)) (c/u32 d)))
+                        (cg/c-let "kbase" 'u64 (c/head-base-static (cg/c-coord 'bid-x) (c/vu "hk") (c/vu "sk") d bshd))
+                        (cg/c-let "koff0" 'u64 (c/u64-shl (c/u64-add (c/vu64 "kbase") (c/u64-mulw (c/vu "k0") (c/vu "kld"))) (c/u32 1))))
+                      (c/stage-tile-cp-async (c/vu "s_k") (c/u64-add (c/vu64 "k") (c/vu64 "koff0")) (c/vu "nk") (c/vu "kld") d 64 128 2 (c/vu "tid"))
+                      (c/stage-tile-cp-async (c/u-add (c/vu "s_k") (c/u32 s-kv-b)) (c/u64-add (c/vu64 "v") (c/vu64 "koff0"))
+                                             (c/vu "nk") (c/vu "kld") d 64 128 2 (c/vu "tid"))))
+                  nil))
+              (c/zero-ra-f32-stmts "gk" (fx* d8 4))
+              (c/zero-ra-f32-stmts "gv" (fx* d8 4))
+              (list
+                (cg/c-for "gi" 'u32 (c/u32 0) (c/vu "groups") (c/u32 1)
+                  (list
+                    (cg/c-let "hk" 'u32 (c/u-div (c/vu "hq") (c/vu "groups")))
+                    (cg/c-let "b" 'u32 (c/u-div (cg/c-coord 'bid-x) (c/vu "hk")))
+                    (cg/c-let "h" 'u32 (c/u-add (c/u-mul (c/u-rem (cg/c-coord 'bid-x) (c/vu "hk")) (c/vu "groups")) (c/vu "gi")))
+                    (cg/c-let "bh" 'u32 (c/u-add (c/u-mul (c/vu "b") (c/vu "hq")) (c/vu "h")))
+                    (cg/c-let "qbase" 'u64 (c/head-base-static (c/vu "bh") (c/vu "hq") (c/vu "sq") d bshd))
+                    (cg/c-let "dbase" 'u64
+                              (if bshd (c/u64-add (c/u64-mul (c/u64-mulw (c/vu "b") (c/vu "sq")) (c/u64-u32 (c/vu "hq"))) (c/u64-u32 (c/vu "h")))
+                                (c/u64-mulw (c/vu "bh") (c/vu "sq"))))
+                    (cg/c-let "nbase" 'u64 (c/u64-mulw (c/vu "bh") (c/vu "sq")))
+                    (cg/c-let "qp" 'u64 (c/u64-add (c/vu64 "q") (c/u64-shl (c/vu64 "qbase") (c/u32 1))))
+                    (cg/c-let "dop" 'u64 (c/u64-add (c/vu64 "dout") (c/u64-shl (c/vu64 "qbase") (c/u32 1))))
+                    (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "first") (c/vu "sq"))
+                      (kv-stage-q-stmts d bm (c/vu "first") (c/u32 0))
+                      (list (cg/c-cp-commit) (cg/c-cp-wait 0)))
+                    (cg/c-let "buf" 'u32 (c/u32 0))
+                    (cg/c-for "q0" 'u32 (c/vu "first") (c/vu "sq") (c/u32 bm)
+                      (list
+                        (cg/c-let "nq" 'u32 (c/u-min (c/u32 bm) (c/u-sub (c/vu "sq") (c/vu "q0"))))
+                        (cg/c-if (cg/c-cmp 'lt 'u32 (c/u-add (c/vu "q0") (c/u32 bm)) (c/vu "sq"))
+                          (append (kv-stage-q-stmts d bm (c/u-add (c/vu "q0") (c/u32 bm)) (c/u-xor (c/vu "buf") (c/u32 1)))
+                                  (list (cg/c-cp-wait 1)))
+                          (list (cg/c-cp-wait 0)))
+                        (cg/c-sync 0)
+                        (cg/c-let "s_q" 'u32 (c/u-add (c/u-add (c/vu "s_k") (c/u32 s-qo-off))
+                                                      (c/u-mul (c/vu "buf") (c/u32 (fx* tb 2)))))
+                        (cg/c-let "st_m" 'u32 (c/u-add (c/u-add (c/vu "s_k") (c/u32 s-st-off))
+                                                       (c/u-mul (c/vu "buf") (c/u32 (fx* (fx* 3 bm) 4)))))
+                        (cg/c-let "dead" 'bool
+                                  (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "kr0") (c/vu "nk"))
+                                          (c/p-and (c/vp "caus_p")
+                                                   (cg/c-cmp 'gt 'u32 (c/u-add (c/vu "k0") (c/vu "kr0"))
+                                                             (c/u-sub (c/u-add (c/vu "q0") (c/vu "nq")) (c/u32 1))))))
+                        (cg/c-if (c/p-not (c/vp "dead"))
+                          (c/flat-concat
+                            (list
+                              (c/zero-ra-f32-stmts "sc" (fx* bm8 4))
+                              (kv-dot-loop-stmts d bm8 (c/vu "s_k") (c/vu "s_q") "sc")
+                              (c/zero-ra-f32-stmts "dp" (fx* bm8 4))
+                              (kv-dot-loop-stmts d bm8 (c/u-add (c/vu "s_k") (c/u32 s-kv-b))
+                                                 (c/u-add (c/vu "s_q") (c/u32 tb)) "dp")
+                              (kv-softmax-and-acc-stmts d bm)))
+                          nil)
+                        (cg/c-sync 0)
+                        (cg/c-set "buf" 'u32 (c/u-xor (c/vu "buf") (c/u32 1))))))))
+              (kv-epilogue-stmts d bshd))))
+        minn))))

@@ -1,0 +1,408 @@
+;;; ext/ml/kernels/emit_tts_codec.aln -- Pure-Alien (--caps none) GIR emitter for the 11
+;;; FP32 12 Hz codec decoder kernels in RT_TTS_PTX.
+
+(module emit_tts_codec
+  (import ptx_emit_cabi :as cg)
+  (import emit_tts_common :as c)
+  (export emit-tts-codec-kernels)
+
+  ;; Builds tts_rvq_dequant (7 params, .maxntid 256).
+  (def- make-rvq-dequant () -> any
+    (cg/make-cabikernel
+      "tts_rvq_dequant"
+      (list (cg/cparam-ptr "codes") (cg/cparam-scalar "ld_codes" 'i32)
+            (cg/cparam-ptr "cbf") (cg/cparam-ptr "cbr")
+            (cg/cparam-scalar "bins" 'i32) (cg/cparam-scalar "nq" 'i32)
+            (cg/cparam-ptr "out"))
+      256 nil nil
+      (list
+        (cg/c-let "t" 'u32 (cg/c-coord 'bid-x))
+        (cg/c-let "d" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "cr" 'u64 (c/iptr-u64 (c/v64 "codes") (c/u64-mulw (c/vu "t") (c/i2u (c/vi "ld_codes")))))
+        (cg/c-let "c0" 'i32 (c/clamp-i32-e (cg/c-ld 'i32 'global-nc (c/v64 "cr")) (c/vi "bins")))
+        (cg/c-let "ob" 'u64 (c/u64-shl (c/u64-u32 (c/vu "t")) 9))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "out") (c/u64-add (c/v64 "ob") (c/u64-u32 (c/vu "d"))))
+                 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "cbf")
+                                                      (c/u64-add (c/u64-shl (c/u64-u32 (c/i2u (c/vi "c0"))) 8) (c/u64-u32 (c/vu "d"))))))
+        (cg/c-let "s" 'f32 (c/f-zero))
+        (cg/c-for "q" 'i32 (c/li 0) (c/i-sub (c/vi "nq") (c/li 1)) (c/li 1)
+          (list
+            (cg/c-let "cc" 'i32 (c/clamp-i32-e (cg/c-ld 'i32 'global-nc (c/iptr-u64 (c/v64 "cr") (c/u64-u32 (c/i2u (c/i-add (c/vi "q") (c/li 1)))))) (c/vi "bins")))
+            (cg/c-let "idx" 'u64
+                      (c/u64-add (c/u64-shl (c/u64-add (c/u64-mulw (c/i2u (c/vi "q")) (c/i2u (c/vi "bins")))
+                                                       (c/u64-u32 (c/i2u (c/vi "cc")))) 8)
+                                 (c/u64-u32 (c/vu "d"))))
+            (cg/c-set "s" 'f32 (c/f-add (c/vf "s") (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "cbr") (c/v64 "idx")))))))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "out") (c/u64-add (c/u64-add (c/v64 "ob") (c/l64 256)) (c/u64-u32 (c/vu "d")))) (c/vf "s")))))
+
+  ;; Builds tts_im2col_f32 (9 params).
+  (def- make-im2col () -> any
+    (cg/make-cabikernel
+      "tts_im2col_f32"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "col")
+            (cg/cparam-scalar "T" 'i32) (cg/cparam-scalar "C" 'i32)
+            (cg/cparam-scalar "K" 'i32) (cg/cparam-scalar "dil" 'i32)
+            (cg/cparam-scalar "pad" 'i32) (cg/cparam-ptr "a") (cg/cparam-ptr "ib"))
+      nil nil nil
+      (append
+        (c/sin-scratch-decls)
+        (list
+          (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+          (cg/c-let "kc" 'u64 (c/u64-mulw (c/i2u (c/vi "K")) (c/i2u (c/vi "C"))))
+          (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mul (c/u64-u32 (c/i2u (c/vi "T"))) (c/v64 "kc"))) (list (cg/c-return)) nil)
+          (cg/c-let "t" 'u64 (c/u64-div (c/v64 "i") (c/v64 "kc")))
+          (cg/c-let "r" 'u64 (c/u64-rem (c/v64 "i") (c/v64 "kc")))
+          (cg/c-let "c64" 'u64 (c/u64-u32 (c/i2u (c/vi "C"))))
+          (cg/c-let "k" 'i64 (cg/c-cast 'i64 'u64 (c/u64-div (c/v64 "r") (c/v64 "c64"))))
+          (cg/c-let "cc" 'u64 (c/u64-rem (c/v64 "r") (c/v64 "c64")))
+          (cg/c-let "src" 'i64
+                    (cg/c-binop 'i64 'sub
+                                (cg/c-binop 'i64 'add (cg/c-cast 'i64 'u64 (c/v64 "t"))
+                                            (cg/c-binop 'i64 'mul (c/vi64 "k") (cg/c-cast 'i64 'i32 (c/vi "dil"))))
+                                (cg/c-cast 'i64 'i32 (c/vi "pad"))))
+          (cg/c-let "v" 'f32 (c/f-zero))
+          (cg/c-let "sv" 'f32 (c/f-zero))
+          (cg/c-if (c/p-and (cg/c-cmp 'ge 'i64 (c/vi64 "src") (c/li64 0))
+                            (cg/c-cmp 'lt 'i64 (c/vi64 "src") (cg/c-cast 'i64 'i32 (c/vi "T"))))
+            (list
+              (cg/c-set "v" 'f32
+                        (cg/c-ld 'f32 'global-nc
+                                 (c/fptr-u64 (c/v64 "x") (c/u64-add (c/u64-mul (cg/c-cast 'u64 'i64 (c/vi64 "src")) (c/v64 "c64")) (c/v64 "cc")))))
+              (cg/c-if (cg/c-cmp 'ne 'u64 (c/v64 "a") (c/l64 0))
+                (append
+                  (c/sin-f-stmts "sv" (c/f-mul (c/vf "v") (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "a") (c/v64 "cc")))))
+                  (list
+                    (cg/c-set "v" 'f32
+                              (c/f-add (c/vf "v")
+                                       (c/f-mul (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "ib") (c/v64 "cc")))
+                                                (c/f-mul (c/vf "sv") (c/vf "sv")))))))
+                nil))
+            nil)
+          (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "col") (c/v64 "i")) (c/vf "v"))))))
+
+  ;; Builds tts_rmsnorm_f32 (5 params, .maxntid 256, static smem 32 B).
+  (def- make-rmsnorm-f32 () -> any
+    (cg/make-cabikernel
+      "tts_rmsnorm_f32"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "w") (cg/cparam-ptr "out")
+            (cg/cparam-scalar "D" 'i32) (cg/cparam-scalar "eps" 'f32))
+      256 nil (list (cg/csmem-static "red" 4 32))
+      (list
+        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/lu 31)))
+        (cg/c-let "warp" 'u32 (c/u-shr (c/vu "tid") (c/lu 5)))
+        (cg/c-let "base" 'u64 (c/u64-mulw (cg/c-coord 'bid-x) (c/i2u (c/vi "D"))))
+        (cg/c-let "ss" 'f32 (c/f-zero))
+        (cg/c-for "d" 'i32 (c/u2i (c/vu "tid")) (c/vi "D") (c/li 256)
+          (list
+            (cg/c-let "a" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "x") (c/u64-add (c/v64 "base") (c/u64-u32 (c/i2u (c/vi "d")))))))
+            (cg/c-set "ss" 'f32 (c/f-add (c/vf "ss") (c/f-mul (c/vf "a") (c/vf "a"))))))
+        (cg/c-warp-sum-f32 "ss")
+        (cg/c-let "rb" 'u32 (cg/c-smem-base "red"))
+        (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0)) 'shared 'f32 (c/u-add (c/vu "rb") (c/u-shl (c/vu "warp") (c/lu 2))) (c/vf "ss"))
+        (cg/c-sync 0)
+        (cg/c-let "tt" 'f32 (c/f-zero))
+        (cg/c-for "rw" 'u32 (c/lu 0) (c/lu 8) (c/lu 1)
+          (list (cg/c-set "tt" 'f32 (c/f-add (c/vf "tt") (cg/c-ld 'f32 'shared (c/u-add (c/vu "rb") (c/u-shl (c/vu "rw") (c/lu 2))))))))
+        (cg/c-let "rr" 'f32 (c/f-div (c/f-one) (c/f-sqrt (c/f-add (c/f-div (c/vf "tt") (cg/c-cast 'f32 'i32 (c/vi "D"))) (c/vf "eps")))))
+        (cg/c-for "d2" 'i32 (c/u2i (c/vu "tid")) (c/vi "D") (c/li 256)
+          (list
+            (cg/c-let "idx" 'u64 (c/u64-add (c/v64 "base") (c/u64-u32 (c/i2u (c/vi "d2")))))
+            (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "out") (c/v64 "idx"))
+                     (c/f-mul (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "w") (c/u64-u32 (c/i2u (c/vi "d2")))))
+                              (c/f-mul (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "x") (c/v64 "idx"))) (c/vf "rr")))))))))
+
+  ;; Builds tts_rope_f32 (6 params).
+  (def- make-rope-f32 () -> any
+    (cg/make-cabikernel
+      "tts_rope_f32"
+      (list (cg/cparam-ptr "qkv") (cg/cparam-scalar "T" 'i32)
+            (cg/cparam-scalar "H" 'i32) (cg/cparam-scalar "half" 'i32)
+            (cg/cparam-ptr "cos_t") (cg/cparam-ptr "sin_t"))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-let "per" 'u64 (c/u64-mulw (c/i2u (c/vi "H")) (c/i2u (c/vi "half"))))
+        (cg/c-let "p2" 'u64 (c/u64-shl (c/v64 "per") 1))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mul (c/u64-u32 (c/i2u (c/vi "T"))) (c/v64 "p2"))) (list (cg/c-return)) nil)
+        (cg/c-let "t" 'u64 (c/u64-div (c/v64 "i") (c/v64 "p2")))
+        (cg/c-let "r" 'u64 (c/u64-rem (c/v64 "i") (c/v64 "p2")))
+        (cg/c-let "wh" 'u64 (c/u64-div (c/v64 "r") (c/v64 "per")))
+        (cg/c-let "hf" 'u64 (c/u64-rem (c/v64 "r") (c/v64 "per")))
+        (cg/c-let "hlf" 'u64 (c/u64-u32 (c/i2u (c/vi "half"))))
+        (cg/c-let "h" 'u64 (c/u64-div (c/v64 "hf") (c/v64 "hlf")))
+        (cg/c-let "f" 'u64 (c/u64-rem (c/v64 "hf") (c/v64 "hlf")))
+        (cg/c-let "hd" 'u64 (c/u64-shl (c/v64 "hlf") 1))
+        (cg/c-let "hhd" 'u64 (c/u64-mul (c/u64-u32 (c/i2u (c/vi "H"))) (c/v64 "hd")))
+        (cg/c-let "p" 'u64
+                  (c/fptr-u64 (c/v64 "qkv")
+                              (c/u64-add (c/u64-add (c/u64-mul (c/u64-mul (c/v64 "t") (c/l64 3)) (c/v64 "hhd"))
+                                                    (c/u64-mul (c/v64 "wh") (c/v64 "hhd")))
+                                         (c/u64-mul (c/v64 "h") (c/v64 "hd")))))
+        (cg/c-let "ti" 'u64 (c/u64-add (c/u64-mul (c/v64 "t") (c/v64 "hlf")) (c/v64 "f")))
+        (cg/c-let "cc" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "cos_t") (c/v64 "ti"))))
+        (cg/c-let "ss" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "sin_t") (c/v64 "ti"))))
+        (cg/c-let "p1" 'u64 (c/fptr-u64 (c/v64 "p") (c/v64 "f")))
+        (cg/c-let "p2_" 'u64 (c/fptr-u64 (c/v64 "p") (c/u64-add (c/v64 "f") (c/v64 "hlf"))))
+        (cg/c-let "x1" 'f32 (cg/c-ld 'f32 'global (c/v64 "p1")))
+        (cg/c-let "x2" 'f32 (cg/c-ld 'f32 'global (c/v64 "p2_")))
+        (cg/c-st 'global 'f32 (c/v64 "p1") (c/f-add (c/f-mul (c/vf "x1") (c/vf "cc")) (c/f-mul (cg/c-unop 'f32 'neg (c/vf "x2")) (c/vf "ss"))))
+        (cg/c-st 'global 'f32 (c/v64 "p2_") (c/f-add (c/f-mul (c/vf "x2") (c/vf "cc")) (c/f-mul (c/vf "x1") (c/vf "ss")))))))
+
+  ;; Builds tts_codec_attn_f32 (6 params, .maxntid 128).
+  (def- make-codec-attn () -> any
+    (cg/make-cabikernel
+      "tts_codec_attn_f32"
+      (list (cg/cparam-ptr "qkv") (cg/cparam-ptr "out")
+            (cg/cparam-scalar "T" 'i32) (cg/cparam-scalar "H" 'i32)
+            (cg/cparam-scalar "window" 'i32) (cg/cparam-scalar "scale" 'f32))
+      128 nil nil
+      (list
+        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/lu 31)))
+        (cg/c-let "wid" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 2) (c/u64-u32 (c/u-shr (c/vu "tid") (c/lu 5)))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "wid") (c/u64-mulw (c/i2u (c/vi "T")) (c/i2u (c/vi "H")))) (list (cg/c-return)) nil)
+        (cg/c-let "h64" 'u64 (c/u64-u32 (c/i2u (c/vi "H"))))
+        (cg/c-let "t" 'i32 (cg/c-cast 'i32 'u64 (c/u64-div (c/v64 "wid") (c/v64 "h64"))))
+        (cg/c-let "h" 'u64 (c/u64-rem (c/v64 "wid") (c/v64 "h64")))
+        (cg/c-let "h64s" 'u64 (c/u64-shl (c/v64 "h64") 6))
+        (cg/c-let "ld" 'u64 (c/u64-mul (c/v64 "h64s") (c/l64 3)))
+        (cg/c-let "ho" 'u64 (c/u64-add (c/u64-shl (c/v64 "h") 6) (c/u64-u32 (c/u-shl (c/vu "lane") (c/lu 1)))))
+        (cg/c-let "qp" 'u64 (c/fptr-u64 (c/v64 "qkv") (c/u64-add (c/u64-mul (c/u64-u32 (c/i2u (c/vi "t"))) (c/v64 "ld")) (c/v64 "ho"))))
+        (cg/c-let "q0" 'f32 (cg/c-ld 'f32 'global-nc (c/v64 "qp")))
+        (cg/c-let "q1" 'f32 (cg/c-ld 'f32 'global-nc (c/u64-add (c/v64 "qp") (c/l64 4))))
+        (cg/c-let "j0" 'i32 (c/i-add (c/i-sub (c/vi "t") (c/vi "window")) (c/li 1)))
+        (cg/c-if (cg/c-cmp 'lt 'i32 (c/vi "j0") (c/li 0)) (list (cg/c-set "j0" 'i32 (c/li 0))) nil)
+        (cg/c-let "mx" 'f32 (c/lf -3.0e38)) (cg/c-let "ll" 'f32 (c/f-zero))
+        (cg/c-let "a0" 'f32 (c/f-zero)) (cg/c-let "a1" 'f32 (c/f-zero))
+        (cg/c-for "j" 'i32 (c/vi "j0") (c/i-add (c/vi "t") (c/li 1)) (c/li 1)
+          (list
+            (cg/c-let "kp" 'u64
+                      (c/fptr-u64 (c/v64 "qkv")
+                                  (c/u64-add (c/u64-add (c/u64-mul (c/u64-u32 (c/i2u (c/vi "j"))) (c/v64 "ld")) (c/v64 "h64s")) (c/v64 "ho"))))
+            (cg/c-let "vp" 'u64 (c/fptr-u64 (c/v64 "kp") (c/v64 "h64s")))
+            (cg/c-let "sv" 'f32
+                      (c/f-add (c/f-mul (c/vf "q0") (cg/c-ld 'f32 'global-nc (c/v64 "kp")))
+                               (c/f-mul (c/vf "q1") (cg/c-ld 'f32 'global-nc (c/u64-add (c/v64 "kp") (c/l64 4))))))
+            (cg/c-warp-sum-f32 "sv")
+            (cg/c-set "sv" 'f32 (c/f-mul (c/vf "sv") (c/vf "scale")))
+            (cg/c-let "nm" 'f32 (c/f-max (c/vf "mx") (c/vf "sv")))
+            (cg/c-let "cr" 'f32 (cg/c-expf-ieee (c/f-sub (c/vf "mx") (c/vf "nm"))))
+            (cg/c-let "ee" 'f32 (cg/c-expf-ieee (c/f-sub (c/vf "sv") (c/vf "nm"))))
+            (cg/c-set "ll" 'f32 (c/f-add (c/f-mul (c/vf "ll") (c/vf "cr")) (c/vf "ee")))
+            (cg/c-set "a0" 'f32 (c/f-add (c/f-mul (c/vf "a0") (c/vf "cr")) (c/f-mul (c/vf "ee") (cg/c-ld 'f32 'global-nc (c/v64 "vp")))))
+            (cg/c-set "a1" 'f32 (c/f-add (c/f-mul (c/vf "a1") (c/vf "cr")) (c/f-mul (c/vf "ee") (cg/c-ld 'f32 'global-nc (c/u64-add (c/v64 "vp") (c/l64 4))))))
+            (cg/c-set "mx" 'f32 (c/vf "nm"))))
+        (cg/c-let "op" 'u64 (c/fptr-u64 (c/v64 "out") (c/u64-add (c/u64-mul (c/u64-u32 (c/i2u (c/vi "t"))) (c/v64 "h64s")) (c/v64 "ho"))))
+        (cg/c-st 'global 'f32 (c/v64 "op") (c/f-div (c/vf "a0") (c/vf "ll")))
+        (cg/c-st 'global 'f32 (c/u64-add (c/v64 "op") (c/l64 4)) (c/f-div (c/vf "a1") (c/vf "ll"))))))
+
+  ;; Builds tts_swiglu_f32 (4 params).
+  (def- make-swiglu-f32 () -> any
+    (cg/make-cabikernel
+      "tts_swiglu_f32"
+      (list (cg/cparam-ptr "gu") (cg/cparam-ptr "out") (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "N" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mulw (c/i2u (c/vi "M")) (c/i2u (c/vi "N")))) (list (cg/c-return)) nil)
+        (cg/c-let "n64" 'u64 (c/u64-u32 (c/i2u (c/vi "N"))))
+        (cg/c-let "m" 'u64 (c/u64-div (c/v64 "i") (c/v64 "n64")))
+        (cg/c-let "n" 'u64 (c/u64-rem (c/v64 "i") (c/v64 "n64")))
+        (cg/c-let "go" 'u64 (c/u64-add (c/u64-shl (c/u64-mul (c/v64 "m") (c/v64 "n64")) 1) (c/v64 "n")))
+        (cg/c-let "g" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "gu") (c/v64 "go"))))
+        (cg/c-let "u" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "gu") (c/u64-add (c/v64 "go") (c/v64 "n64")))))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "out") (c/v64 "i")) (c/f-mul (c/silu-e (c/vf "g")) (c/vf "u"))))))
+
+  ;; Builds tts_scale_add_f32 (5 params).
+  (def- make-scale-add () -> any
+    (cg/make-cabikernel
+      "tts_scale_add_f32"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "y") (cg/cparam-ptr "s")
+            (cg/cparam-scalar "n" 'u64) (cg/cparam-scalar "D" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/v64 "n")) (list (cg/c-return)) nil)
+        (cg/c-let "yv" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "y") (c/v64 "i"))))
+        (cg/c-if (cg/c-cmp 'ne 'u64 (c/v64 "s") (c/l64 0))
+          (list (cg/c-set "yv" 'f32 (c/f-mul (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "s") (c/u64-rem (c/v64 "i") (c/u64-u32 (c/i2u (c/vi "D"))))))
+                                             (c/vf "yv"))))
+          nil)
+        (cg/c-let "xp" 'u64 (c/fptr-u64 (c/v64 "x") (c/v64 "i")))
+        (cg/c-st 'global 'f32 (c/v64 "xp") (c/f-add (cg/c-ld 'f32 'global (c/v64 "xp")) (c/vf "yv"))))))
+
+  ;; Builds tts_gelu_f32 (2 params).
+  (def- make-gelu-f32 () -> any
+    (cg/make-cabikernel
+      "tts_gelu_f32"
+      (list (cg/cparam-ptr "x") (cg/cparam-scalar "n" 'u64))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/v64 "n")) (list (cg/c-return)) nil)
+        (cg/c-let "xp" 'u64 (c/fptr-u64 (c/v64 "x") (c/v64 "i")))
+        (cg/c-let "v" 'f32 (cg/c-ld 'f32 'global (c/v64 "xp")))
+        (cg/c-let "ef" 'f32 (c/f-zero))
+        (cg/c-erff-fast "ef" (c/f-mul (c/vf "v") (c/lf 0.70710678118654752440)))
+        (cg/c-st 'global 'f32 (c/v64 "xp") (c/f-mul (c/f-mul (c/vf "v") (c/lf 0.5)) (c/f-add (c/f-one) (c/vf "ef")))))))
+
+  ;; Builds tts_dwconv_ln_f32 (8 params, .maxntid 512, static smem 128 B).
+  (def- make-dwconv-ln () -> any
+    (cg/make-cabikernel
+      "tts_dwconv_ln_f32"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "out")
+            (cg/cparam-scalar "T" 'i32) (cg/cparam-scalar "C" 'i32)
+            (cg/cparam-ptr "w") (cg/cparam-ptr "b")
+            (cg/cparam-ptr "lw") (cg/cparam-ptr "lb"))
+      512 nil (list (cg/csmem-static "red" 4 128))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-reg-array "vv" 'f32 4)
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/lu 31)))
+            (cg/c-let "warp" 'u32 (c/u-shr (c/vu "tid") (c/lu 5)))
+            (cg/c-let "t" 'i32 (c/u2i (cg/c-coord 'bid-x)))
+            (cg/c-let "s" 'f32 (c/f-zero)))
+          (c/unroll-stmts 0 4 1
+            (lambda ((i i64)) -> (list any)
+              (list
+                (cg/c-let "cc" 'i32 (c/i-add (c/u2i (c/vu "tid")) (c/li (fx* i 512))))
+                (cg/c-let "av" 'f32 (c/f-zero))
+                (cg/c-if (cg/c-cmp 'lt 'i32 (c/vi "cc") (c/vi "C"))
+                  (list
+                    (cg/c-for "k" 'i32 (c/li 0) (c/li 7) (c/li 1)
+                      (list
+                        (cg/c-let "src" 'i32 (c/i-sub (c/i-add (c/vi "t") (c/vi "k")) (c/li 6)))
+                        (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi "src") (c/li 0))
+                          (list
+                            (cg/c-let "wi" 'u64 (c/u64-add (c/u64-mulw (c/i2u (c/vi "cc")) (c/lu 7)) (c/u64-u32 (c/i2u (c/vi "k")))))
+                            (cg/c-let "xi" 'u64 (c/u64-add (c/u64-mulw (c/i2u (c/vi "src")) (c/i2u (c/vi "C"))) (c/u64-u32 (c/i2u (c/vi "cc")))))
+                            (cg/c-set "av" 'f32 (c/f-fma (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "w") (c/v64 "wi")))
+                                                         (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "x") (c/v64 "xi")))
+                                                         (c/vf "av"))))
+                          nil)))
+                    (cg/c-set "av" 'f32 (c/f-add (c/vf "av") (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "b") (c/u64-u32 (c/i2u (c/vi "cc")))))))
+                    (cg/c-set "s" 'f32 (c/f-add (c/vf "s") (c/vf "av"))))
+                  nil)
+                (cg/c-ra-set "vv" 'f32 i (c/vf "av")))))
+          (list
+            (cg/c-warp-sum-f32 "s")
+            (cg/c-let "rb" 'u32 (cg/c-smem-base "red"))
+            (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0)) 'shared 'f32 (c/u-add (c/vu "rb") (c/u-shl (c/vu "warp") (c/lu 2))) (c/vf "s"))
+            (cg/c-sync 0)
+            (cg/c-let "mn" 'f32 (c/f-zero))
+            (cg/c-for "rw" 'u32 (c/lu 0) (c/lu 16) (c/lu 1)
+              (list (cg/c-set "mn" 'f32 (c/f-add (c/vf "mn") (cg/c-ld 'f32 'shared (c/u-add (c/vu "rb") (c/u-shl (c/vu "rw") (c/lu 2))))))))
+            (cg/c-set "mn" 'f32 (c/f-div (c/vf "mn") (cg/c-cast 'f32 'i32 (c/vi "C"))))
+            (cg/c-let "qq" 'f32 (c/f-zero)))
+          (c/unroll-stmts 0 4 1
+            (lambda ((i i64)) -> (list any)
+              (list
+                (cg/c-if (cg/c-cmp 'lt 'i32 (c/i-add (c/u2i (c/vu "tid")) (c/li (fx* i 512))) (c/vi "C"))
+                  (list
+                    (cg/c-let "df" 'f32 (c/f-sub (cg/c-ra-get 'f32 "vv" i) (c/vf "mn")))
+                    (cg/c-set "qq" 'f32 (c/f-add (c/vf "qq") (c/f-mul (c/vf "df") (c/vf "df")))))
+                  nil))))
+          (list
+            (cg/c-warp-sum-f32 "qq")
+            (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0)) 'shared 'f32
+                          (c/u-add (c/u-add (c/vu "rb") (c/lu 64)) (c/u-shl (c/vu "warp") (c/lu 2))) (c/vf "qq"))
+            (cg/c-sync 0)
+            (cg/c-let "vr" 'f32 (c/f-zero))
+            (cg/c-for "rw2" 'u32 (c/lu 0) (c/lu 16) (c/lu 1)
+              (list (cg/c-set "vr" 'f32 (c/f-add (c/vf "vr") (cg/c-ld 'f32 'shared (c/u-add (c/u-add (c/vu "rb") (c/lu 64)) (c/u-shl (c/vu "rw2") (c/lu 2))))))))
+            (cg/c-let "rs" 'f32 (c/f-div (c/f-one) (c/f-sqrt (c/f-add (c/f-div (c/vf "vr") (cg/c-cast 'f32 'i32 (c/vi "C"))) (c/lf 1.0e-6))))))
+          (c/unroll-stmts 0 4 1
+            (lambda ((i i64)) -> (list any)
+              (list
+                (cg/c-let "cc" 'i32 (c/i-add (c/u2i (c/vu "tid")) (c/li (fx* i 512))))
+                (cg/c-if (cg/c-cmp 'lt 'i32 (c/vi "cc") (c/vi "C"))
+                  (list
+                    (cg/c-let "c64" 'u64 (c/u64-u32 (c/i2u (c/vi "cc"))))
+                    (cg/c-let "oi" 'u64 (c/u64-add (c/u64-mulw (c/i2u (c/vi "t")) (c/i2u (c/vi "C"))) (c/v64 "c64")))
+                    (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "out") (c/v64 "oi"))
+                             (c/f-add (c/f-mul (c/f-mul (c/f-sub (cg/c-ra-get 'f32 "vv" i) (c/vf "mn")) (c/vf "rs"))
+                                               (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "lw") (c/v64 "c64"))))
+                                      (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "lb") (c/v64 "c64"))))))
+                  nil))))))))
+
+  ;; Builds tts_final_conv_f32 (8 params, .maxntid 256).
+  (def- make-final-conv () -> any
+    (cg/make-cabikernel
+      "tts_final_conv_f32"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "pcm")
+            (cg/cparam-scalar "T" 'i32) (cg/cparam-scalar "C" 'i32)
+            (cg/cparam-ptr "w") (cg/cparam-ptr "bias")
+            (cg/cparam-ptr "a") (cg/cparam-ptr "ib"))
+      256 nil nil
+      (append
+        (c/sin-scratch-decls)
+        (list
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/lu 31)))
+          (cg/c-let "t" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 3) (c/u64-u32 (c/u-shr (c/vu "tid") (c/lu 5)))))
+          (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "t") (c/u64-u32 (c/i2u (c/vi "T")))) (list (cg/c-return)) nil)
+          (cg/c-let "c64" 'u64 (c/u64-u32 (c/i2u (c/vi "C"))))
+          (cg/c-let "acc" 'f32 (c/f-zero))
+          (cg/c-let "sv" 'f32 (c/f-zero))
+          (cg/c-for "k" 'i32 (c/li 0) (c/li 7) (c/li 1)
+            (list
+              (cg/c-let "src" 'i64 (cg/c-binop 'i64 'sub (cg/c-binop 'i64 'add (cg/c-cast 'i64 'u64 (c/v64 "t")) (cg/c-cast 'i64 'i32 (c/vi "k"))) (c/li64 6)))
+              (cg/c-if (cg/c-cmp 'ge 'i64 (c/vi64 "src") (c/li64 0))
+                (list
+                  (cg/c-let "xr" 'u64 (c/fptr-u64 (c/v64 "x") (c/u64-mul (cg/c-cast 'u64 'i64 (c/vi64 "src")) (c/v64 "c64"))))
+                  (cg/c-for "cc" 'i32 (c/u2i (c/vu "lane")) (c/vi "C") (c/li 32)
+                    (append
+                      (list
+                        (cg/c-let "cu" 'u64 (c/u64-u32 (c/i2u (c/vi "cc"))))
+                        (cg/c-let "v" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "xr") (c/v64 "cu")))))
+                      (c/sin-f-stmts "sv" (c/f-mul (c/vf "v") (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "a") (c/v64 "cu")))))
+                      (list
+                        (cg/c-set "v" 'f32 (c/f-add (c/vf "v") (c/f-mul (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "ib") (c/v64 "cu")))
+                                                                        (c/f-mul (c/vf "sv") (c/vf "sv")))))
+                        (cg/c-let "wi" 'u64 (c/u64-add (c/u64-mulw (c/i2u (c/vi "cc")) (c/lu 7)) (c/u64-u32 (c/i2u (c/vi "k")))))
+                        (cg/c-set "acc" 'f32 (c/f-fma (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "w") (c/v64 "wi"))) (c/vf "v") (c/vf "acc")))))))
+                nil)))
+          (cg/c-warp-sum-f32 "acc")
+          (cg/c-set "acc" 'f32 (c/f-add (c/vf "acc") (cg/c-ld 'f32 'global-nc (c/v64 "bias"))))
+          (cg/c-if (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0))
+            (list
+              (cg/c-let "cl" 'f32
+                        (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 (c/vf "acc") (c/lf -1.0)) (c/lf -1.0)
+                                     (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (c/vf "acc") (c/lf 1.0)) (c/lf 1.0) (c/vf "acc"))))
+              (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "pcm") (c/v64 "t")) (c/vf "cl")))
+            nil)))))
+
+  ;; Builds tts_resample_24k_16k (5 params).
+  (def- make-resample () -> any
+    (cg/make-cabikernel
+      "tts_resample_24k_16k"
+      (list (cg/cparam-ptr "in") (cg/cparam-ptr "out")
+            (cg/cparam-scalar "n_in" 'i32) (cg/cparam-scalar "n_out" 'i32)
+            (cg/cparam-ptr "h"))
+      nil nil nil
+      (list
+        (cg/c-let "m" 'u32 (c/u-add (c/u-shl (cg/c-coord 'bid-x) (c/lu 8)) (cg/c-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "m") (c/i2u (c/vi "n_out"))) (list (cg/c-return)) nil)
+        (cg/c-let "j0" 'i32 (c/i-sub (c/u2i (c/u-shr (c/u-mul (c/vu "m") (c/lu 3)) (c/lu 1))) (c/li 31)))
+        (cg/c-let "hp" 'u64 (c/fptr-u64 (c/v64 "h") (c/u64-u32 (c/u-shl (c/u-and (c/vu "m") (c/lu 1)) (c/lu 6)))))
+        (cg/c-let "acc" 'f32 (c/f-zero))
+        (cg/c-for "i" 'i32 (c/li 0) (c/li 64) (c/li 1)
+          (list
+            (cg/c-let "j" 'i32 (c/i-add (c/vi "j0") (c/vi "i")))
+            (cg/c-if (c/p-and (cg/c-cmp 'ge 'i32 (c/vi "j") (c/li 0)) (cg/c-cmp 'lt 'i32 (c/vi "j") (c/vi "n_in")))
+              (list
+                (cg/c-set "acc" 'f32
+                          (c/f-fma (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "hp") (c/u64-u32 (c/i2u (c/vi "i")))))
+                                   (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "in") (c/u64-u32 (c/i2u (c/vi "j")))))
+                                   (c/vf "acc"))))
+              nil)))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "out") (c/u64-u32 (c/vu "m"))) (c/vf "acc")))))
+
+  ;; Returns all 11 FP32 12 Hz codec decoder CabiKernel definitions.
+  (def emit-tts-codec-kernels () -> (list any)
+    (list (make-rvq-dequant) (make-im2col) (make-rmsnorm-f32) (make-rope-f32)
+          (make-codec-attn) (make-swiglu-f32) (make-scale-add) (make-gelu-f32)
+          (make-dwconv-ln) (make-final-conv) (make-resample))))
