@@ -1911,7 +1911,7 @@
                     (run-all-checks repo tmp)))))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_TESTS_PASSED 118 checks")
+        (print "BENCH_HISTORY_TESTS_PASSED 119 checks")
         "BENCH_HISTORY_TESTS_PASSED")
       (progn
         (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop (reverse fails) t (strbuf-new 256))))
