@@ -1,0 +1,128 @@
+;; regress: modes=o1,o2,eval,a64
+;; Regression test for `sys-eaccess-x` (fail-closed `faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)`) and
+;; `sys-eaccess-x-status` (`1`=executable, `0`=denied, `-1`=syscall unavailable): verifies both supported-kernel
+;; execution checks and fail-closed behavior when `faccessat2` is unavailable (`ENOSYS`/`EPERM`/Android), plus
+;; non-executable files, directories, symlinks, missing/empty paths, embedded-NUL traps, and first-class closures.
+
+;; Helper returning true iff `path` is a regular file (`S_IFREG`) and executable by the effective user.
+(def- w4-reg-exec-p ((path str)) -> bool (!fs-ro)
+  (let ((st (sys-stat path)))
+    (and (not (null st))
+         (null (nth 3 st))
+         (fx= (fxand (nth 2 st) 61440) 32768)
+         (sys-eaccess-x path))))
+
+;; Helper returning true iff thunk raises an error under `xa-try`.
+(def- w4-traps-p (thk) -> bool (!try !dyn)
+  (eq (at (xa-try thk) 0) 'err))
+
+;; Cleanup helper unlinking a path if present, ignoring errors.
+(def- w4-rm ((p str)) -> bool (!fs !try)
+  (let ((_ (xa-try (lambda () (sys-unlink p))))) t))
+
+;; Exercise every `sys-eaccess-x` and `sys-eaccess-x-status` case with an explicit independent expectation (`avail`:
+;; `t` pins supported-kernel `1`/`0`/`t` behavior so a stub returning `-1`/`nil` fails; `nil` pins fail-closed
+;; unavailable-syscall `-1`/`nil` behavior under injected `ENOSYS`/`EPERM` or Android).
+(def- w4-run-eaccess-suite ((avail bool)) -> sym (!io !fs !exec !try !dyn)
+  (let* ((td (cat "/tmp/w4_eaccess_" (str (sys-time-ns))))
+         (f-exec (cat td "/run.sh"))
+         (f-noex (cat td "/data.txt"))
+         (l-exec (cat td "/link_exec"))
+         (l-noex (cat td "/link_noex"))
+         (l-dang (cat td "/link_dangling"))
+         (missing (cat td "/does_not_exist"))
+         (_mk (sys-mkdir td))
+         (_w1 (write-file f-exec "#!/bin/sh\nexit 0\n"))
+         (_w2 (write-file f-noex "plain\n"))
+         (_c1 (sys-exec (list "chmod" "0755" f-exec) ""))
+         (_c2 (sys-exec (list "chmod" "0644" f-noex) ""))
+         (_s1 (sys-exec (list "ln" "-s" f-exec l-exec) ""))
+         (_s2 (sys-exec (list "ln" "-s" f-noex l-noex) ""))
+         (_s3 (sys-exec (list "ln" "-s" missing l-dang) ""))
+         (f-clo sys-eaccess-x)
+         (s-clo sys-eaccess-x-status)
+         (exp-ok (if avail t nil))
+         (exp-st-ok (if avail 1 -1))
+         (exp-st-no (if avail 0 -1))
+         (ok-exec (and (eq (sys-eaccess-x f-exec) exp-ok)
+                       (fx= (sys-eaccess-x-status f-exec) exp-st-ok)))
+         (ok-reg-exec (eq (w4-reg-exec-p f-exec) exp-ok))
+         (ok-noex (and (null (sys-eaccess-x f-noex))
+                       (fx= (sys-eaccess-x-status f-noex) exp-st-no)))
+         (ok-reg-noex (null (w4-reg-exec-p f-noex)))
+         (ok-dir-x (and (eq (sys-eaccess-x td) exp-ok)
+                        (fx= (sys-eaccess-x-status td) exp-st-ok)))
+         (ok-dir-reg (null (w4-reg-exec-p td)))
+         (ok-lexec (and (eq (sys-eaccess-x l-exec) exp-ok)
+                        (fx= (sys-eaccess-x-status l-exec) exp-st-ok)))
+         (ok-reg-lexec (eq (w4-reg-exec-p l-exec) exp-ok))
+         (ok-lnoex (and (null (sys-eaccess-x l-noex))
+                        (fx= (sys-eaccess-x-status l-noex) exp-st-no)))
+         (ok-ldang (and (null (sys-eaccess-x l-dang))
+                        (fx= (sys-eaccess-x-status l-dang) exp-st-no)))
+         (ok-miss (and (null (sys-eaccess-x missing))
+                       (fx= (sys-eaccess-x-status missing) exp-st-no)))
+         (ok-empty (and (null (sys-eaccess-x ""))
+                        (fx= (sys-eaccess-x-status "") exp-st-no)))
+         (ok-nul (and (w4-traps-p (lambda () (sys-eaccess-x (cat f-exec (bytes-byte 0)))))
+                      (w4-traps-p (lambda () (sys-eaccess-x-status (cat f-exec (bytes-byte 0)))))))
+         (ok-clo (and (eq (funcall f-clo f-exec) exp-ok)
+                      (null (apply f-clo (list f-noex)))
+                      (fx= (funcall s-clo f-exec) exp-st-ok)
+                      (fx= (apply s-clo (list f-noex)) exp-st-no)))
+         (_u1 (w4-rm l-dang))
+         (_u2 (w4-rm l-noex))
+         (_u3 (w4-rm l-exec))
+         (_u4 (w4-rm f-noex))
+         (_u5 (w4-rm f-exec))
+         (_rd (sys-exec (list "rmdir" td) "")))
+    (if (and ok-exec ok-reg-exec ok-noex ok-reg-noex ok-dir-x ok-dir-reg
+             ok-lexec ok-reg-lexec ok-lnoex ok-ldang ok-miss ok-empty ok-nul ok-clo)
+      'ok
+      (error (cat "w4_sys_eaccess_x failed: "
+                  (format-sexp (list ok-exec ok-reg-exec ok-noex ok-reg-noex ok-dir-x ok-dir-reg
+                                     ok-lexec ok-reg-lexec ok-lnoex ok-ldang ok-miss ok-empty ok-nul ok-clo)))))))
+
+;; Parse a non-negative decimal integer prefix from `s` starting at `i`, returning `(cons value next-index)`.
+(def- w4-parse-nat ((s str) (i i64) (acc i64))
+  (if (fx>= i (len s))
+    (cons acc i)
+    (let ((c (char-code-at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (w4-parse-nat s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))
+        (cons acc i)))))
+
+;; Independent host check (never calling `sys-eaccess-x*`): returns `nil` when explicit test config
+;; `ALIEN_EXPECT_EACCESS_UNAVAIL=1` is set in `/proc/self/environ` OR when Linux `/proc/sys/kernel/osrelease`
+;; reports a kernel older than 5.8 (before `faccessat2` existed); otherwise returns `t` so broken stubs fail hard.
+(def- w4-host-expects-avail-p () -> bool (!fs-ro !try)
+  (let* ((er (xa-try (lambda () (read-file "/proc/self/environ"))))
+         (env-s (if (and (eq (at er 0) 'ok) (stringp (at er 1))) (at er 1) ""))
+         (key "ALIEN_EXPECT_EACCESS_UNAVAIL=1")
+         (kpos (string-find env-s key 0))
+         (env-off (and (fx>= kpos 0)
+                       (or (fx= kpos 0) (fx= (char-code-at env-s (fx- kpos 1)) 0))
+                       (let ((kend (fx+ kpos (len key))))
+                         (or (fx>= kend (len env-s)) (fx= (char-code-at env-s kend) 0))))))
+    (if env-off
+      nil
+      (let ((kr (xa-try (lambda () (read-file "/proc/sys/kernel/osrelease")))))
+        (if (and (eq (at kr 0) 'ok) (stringp (at kr 1)) (fx> (len (at kr 1)) 0))
+          (let* ((ks (at kr 1))
+                 (p1 (w4-parse-nat ks 0 0))
+                 (maj (car p1))
+                 (i1 (cdr p1))
+                 (min (if (and (fx< i1 (len ks)) (fx= (char-code-at ks i1) 46))
+                        (car (w4-parse-nat ks (fx+ i1 1) 0))
+                        0)))
+            (or (fx> maj 5) (and (fx= maj 5) (fx>= min 8))))
+          t)))))
+
+;; Default entry point pinning independent host expectation (`t` on Linux >= 5.8 / Darwin / Win64; `nil` on Linux < 5.8
+;; or when `ALIEN_EXPECT_EACCESS_UNAVAIL=1` is set for injected `ENOSYS`/`EPERM` seccomp testing).
+(def main () -> sym (!io !fs !exec !try !dyn)
+  (w4-run-eaccess-suite (w4-host-expects-avail-p)))
+
+;; Entry point pinning fail-closed unavailable-syscall `-1`/`nil` behavior (for `ENOSYS`/`EPERM` injection or Android).
+(def main-unavail () -> sym (!io !fs !exec !try !dyn)
+  (w4-run-eaccess-suite nil))

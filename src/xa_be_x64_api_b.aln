@@ -1436,9 +1436,9 @@
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blocks)))
     (if (fx= nb 0) nil
       (let* ((fparams (xa-air-fn-params fn))
-             (pm0 (xa-be-x64-r1w-fix-params fparams (map))))
+             ((pm0 !map) (xa-be-x64-r1w-fix-params fparams (map))))
         (if (or (fx= (map-len pm0) 0) (not (xa-be-x64-r1w-pneed-p blocks 0 nb 0))) nil
-          (let ((tm0 (xa-be-x64-r1w-pt-fix blocks nb fn (xa-be-x64-r1w-fix-params fparams (map)) (map))))
+          (let ((tm0 (xa-be-x64-r1w-pt-fix blocks nb fn pm0 (map))))
             (if (fx= (map-len tm0) 0) nil
               (let* ((blkidx (xa-air-fn-blkidx fn))
                      (loc-map (xa-air-ra-res-loc-map ra))
@@ -1448,7 +1448,6 @@
                               (let ((al (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs fn) nil)))
                                 (if (null al) nil (xa-be-x64-r1w-alias-map al (map))))
                               fn-lbl-map (xa-air-blk-name (vec-ref blocks 0)) (xa-be-x64-r1w-inc-edges blocks 0 nb (map))))
-                     (imm-pm0 (if (null (get inc-m (xa-air-blk-name (vec-ref blocks 0)))) pm0 (map)))
                      (ok-i64-0 (xa-be-x64-r1w-vk1-solve blocks nb fparams inc-m nil nil vmap loc-map raw-vids tm0 ipra-m 1))
                      (cap-p (eq ok-i64-0 'capped))
                      (nbs0 (if cap-p nil (xa-be-x64-r1w-strip-blks blocks 0 nb tm0 ok-i64-0 nil nil nil))))
@@ -1461,7 +1460,8 @@
                                 (xa-be-x64-r1w-vk1-solve blocks nb fparams inc-m nil nil vmap loc-map raw-vids tm0 ipra-m -1)
                                 nil nil nil)
                               nbs0)
-                            (let* ((ucm (xa-be-x64-count-fn-uses blocks nb vmap (vec-len (xa-air-ra-mfn-vregs mfn))))
+                            (let* ((imm-pm0 (if (null (get inc-m (xa-air-blk-name (vec-ref blocks 0)))) (xa-be-x64-r1w-fix-params fparams (map)) (map)))
+                                   (ucm (xa-be-x64-count-fn-uses blocks nb vmap (vec-len (xa-air-ra-mfn-vregs mfn))))
                                    (guards (xa-be-x64-r1w-all-guards blocks 0 nb blkidx imm-pm0 ucm vmap loc-map nil nil)))
                               (if (null guards)
                                 (if cap-p

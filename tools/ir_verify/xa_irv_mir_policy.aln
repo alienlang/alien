@@ -885,7 +885,7 @@
                 (equal nm "rt_b_string_length") (equal nm "rt_b_slice_len") (equal nm "rt_b_str")
                 (equal nm "rt_b_sym") (equal nm "rt_b_string_downcase") (equal nm "rt_b_string_to_symbol")
                 (equal nm "rt_b_symbol_to_string") (equal nm "rt_b_string_to_number") (equal nm "rt_b_sha256")
-                (equal nm "rt_b_sys_stat") (equal nm "rt_b_sys_lstat") (equal nm "rt_b_sys_readlink")
+                (equal nm "rt_b_sys_stat") (equal nm "rt_b_sys_lstat") (equal nm "rt_b_sys_eaccess_x") (equal nm "rt_b_sys_eaccess_x_status") (equal nm "rt_b_sys_readlink")
                 (equal nm "rt_b_sys_mkdir") (equal nm "rt_b_sys_unlink") (equal nm "rt_b_sys_readdir")
                 (equal nm "rt_b_slice_to_string") (equal nm "rt_b_slice_to_symbol")
                 (equal nm "rt_b_shm_ring_attach") (equal nm "rt_b_shm_ring_close") (equal nm "rt_b_strbuf_new")

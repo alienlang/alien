@@ -700,7 +700,7 @@
   (list "xa-jit-sandbox-isolated" "xa-write-elf-raw"
         "unix-listen" "unix-accept" "unix-connect"
         "unix-read-line" "unix-read-line-bounded" "unix-write" "unix-write-bounded" "unix-close"
-        "sys-argv" "sys-stat" "sys-lstat" "sys-readlink" "sys-getcwd" "sys-rename" "sys-unlink" "sys-exec" "sys-random-bytes"
+        "sys-argv" "sys-stat" "sys-lstat" "sys-eaccess-x" "sys-eaccess-x-status" "sys-readlink" "sys-getcwd" "sys-rename" "sys-unlink" "sys-exec" "sys-random-bytes"
         "proc-spawn" "proc-write" "proc-read-line" "proc-wait" "append-file" "write-stdout"))
 
 ;; Build the combined lookup set of Stage-0 VM primitives and native-only compiler builtins.
