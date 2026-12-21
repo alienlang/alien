@@ -2752,7 +2752,9 @@
               (mov-rr 9 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le") (ldur-x 17 9 12) (cbnz 17 ".Le")
               (movz 0 7 0) (movz 1 7 0) (adr-lbl-add 2 "xstr_0" 2) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
               (ldur-x 16 9 4) (blr 16) (movz 5 7 0) (str-x 5 0 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
-    (append (xav-a64-pos-sa-shared-store-cases) (append (xav-a64-pos-sa-cs-ctl-cases) (xav-a64-pos-sa-u0-cases)))))
+    (append (xav-a64-pos-sa-shared-store-cases)
+            (append (xav-a64-pos-sa-cs-ctl-cases)
+                    (append (xav-a64-pos-sa-u0-cases) (xav-a64-pos-rt-arity-cases))))))
 
 ;; Negative pins for TC `stp-off`/FP/9th-arg closure publication, main-pass & cross-arity `clo-oc` in escaped closures,
 ;; and Tier-A `rt_b_send` / `rt_ffi_state_set` closure publication.
