@@ -16,7 +16,7 @@
 (def xa-qs-min-cells () 4)
 
 ;; Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
-(def- xa-qs-prefault-p (ncells) (fx>= ncells 65536))
+(def xa-qs-prefault-p (ncells) (fx>= ncells 65536))
 
 ;; Direct-spine cons-cell counter for static quote eligibility: walks `x` with work stack `stk`, returning total cons
 ;; cells or -1 at the first vector/map/other non-encodable value without pushing nil/atom tails onto `stk`.
@@ -45,7 +45,7 @@
 
 ;; Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
 ;; numbers, strings, symbols); -1 at the first vector or map literal or other value.
-(def- xa-qs-cells-loop (stk n) (if (null stk) n (xa-qs-cells-walk (car stk) (cdr stk) n)))
+(def xa-qs-cells-loop (stk n) (if (null stk) n (xa-qs-cells-walk (car stk) (cdr stk) n)))
 
 ;; True when quoted datum `qv` ships as a lazily unpacked static image: an encodable pair of at least
 ;; `xa-qs-min-cells` cells.
@@ -75,7 +75,7 @@
       (xa-qs-rewrite-ir (cdr ir) lbls (cons ins (if hit (cons (list 9 "xa_qs_chk") acc) acc))))))
 
 ;; Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
-(def- xa-qs-atom-info (x qmod wide-m wide-rev nwide)
+(def xa-qs-atom-info (x qmod wide-m wide-rev nwide)
   (cond
     ((f64p x)
      (let* ((fk (cat "f64:" (str (xa-be-a64-f64-to-bits x)))) (hit (get wide-m fk)))
@@ -172,17 +172,24 @@
        (xa-qs-push-rec (fxor dh 62) (fxshr car-w 3) 2 dval dlen acc))
       (t (xa-qs-push-rec (fxor dh 63) car-w 3 dval dlen acc)))))
 
-;; Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
-;; (collision-free since `xa-qs-static-p` rejects vectors), collecting packed `(car<<24)|cdr` cells for frequency-ordered packing.
-(def- xa-qs-hc-u (sq roots-rev qid stk w-stk mark (src-m !map) (hc-f !map) (hc-s !map) (misc !vec) cells-rev (ncells i64))
+;; Shared fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes (monolithic `raw-p = nil` and
+;; sharded `raw-p = t`), using unique `(vec)` sentinel `mark` (collision-free since `xa-qs-static-p` rejects vectors)
+;; and specializing only shard transitions (`rest-shards`) and finalization (`raw-p`).
+(def xa-qs-hc-shared (sq rest-shards sres-acc roots-rev qid stk w-stk mark (src-m !map) (hc-f !map) (hc-s !map) (misc !vec) cells-rev (ncells i64) raw-p)
   (if (null stk)
     (let ((roots1 (cons (cons qid (fxshr (car w-stk) 3)) roots-rev)))
       (if (null sq)
-        (let ((pk (xa-qs-pack-v2b cells-rev (at misc 1) (at misc 2))))
-          (vec (reverse roots1)
-            (vec (at misc 0) src-m (car pk) (at misc 2) (at misc 3) (at misc 4) (at misc 5) hc-f hc-s (cdr pk) ncells)))
+        (if raw-p
+          (let ((sres1 (cons (list (reverse roots1) (reverse cells-rev) ncells) sres-acc)))
+            (if (null rest-shards)
+              (list (reverse sres1) (at misc 0) (at misc 1) (at misc 2) (at misc 4))
+              (let* ((sh (car rest-shards)) (ent (car sh)))
+                (xa-qs-hc-shared (cdr sh) (cdr rest-shards) sres1 nil (car ent) (list (cdr ent)) nil mark src-m (map) (map) misc nil 0 t))))
+          (let ((pk (xa-qs-pack-v2b cells-rev (at misc 1) (at misc 2))))
+            (vec (reverse roots1)
+              (vec (at misc 0) src-m (car pk) (at misc 2) (at misc 3) (at misc 4) (at misc 5) hc-f hc-s (cdr pk) ncells))))
         (let ((ent (car sq)))
-          (xa-qs-hc-u (cdr sq) roots1 (car ent) (list (cdr ent)) nil mark src-m hc-f hc-s misc cells-rev ncells))))
+          (xa-qs-hc-shared (cdr sq) rest-shards sres-acc roots1 (car ent) (list (cdr ent)) nil mark src-m hc-f hc-s misc cells-rev ncells raw-p))))
     (let ((top (car stk)) (rem (cdr stk)))
       (cond
         ((eq top mark)
@@ -194,18 +201,18 @@
                 (k (if fast-p (fxor (fxshl car-w 30) cdr-w) (+ (* car-w 4294967296) cdr-w)))
                 (hit (if fast-p (get hc-f k) (get hc-s k))))
            (if (not (null hit))
-             (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl hit 3) 1) w2) mark src-m hc-f hc-s misc cells-rev ncells)
+             (xa-qs-hc-shared sq rest-shards sres-acc roots-rev qid rem (cons (fxor (fxshl hit 3) 1) w2) mark src-m hc-f hc-s misc cells-rev ncells raw-p)
              (let ((_chk (if (fx>= ncells 2097152) (error "xa-qs-intern-pair: DAG cell index overflow") nil)))
-               (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl ncells 3) 1) w2) mark src-m
+               (xa-qs-hc-shared sq rest-shards sres-acc roots-rev qid rem (cons (fxor (fxshl ncells 3) 1) w2) mark src-m
                  (if fast-p (put hc-f k ncells) hc-f) (if fast-p hc-s (put hc-s k ncells)) misc
-                 (cons (fxor (fxshl car-w 24) cdr-w) cells-rev) (fx+ ncells 1))))))
+                 (cons (fxor (fxshl car-w 24) cdr-w) cells-rev) (fx+ ncells 1) raw-p)))))
         ((pairp top)
-         (xa-qs-hc-u sq roots-rev qid (cons (car top) (cons (cdr top) (cons mark rem))) w-stk mark src-m hc-f hc-s misc cells-rev ncells))
+         (xa-qs-hc-shared sq rest-shards sres-acc roots-rev qid (cons (car top) (cons (cdr top) (cons mark rem))) w-stk mark src-m hc-f hc-s misc cells-rev ncells raw-p))
         ((null top)
-         (xa-qs-hc-u sq roots-rev qid rem (cons 7 w-stk) mark src-m hc-f hc-s misc cells-rev ncells))
+         (xa-qs-hc-shared sq rest-shards sres-acc roots-rev qid rem (cons 7 w-stk) mark src-m hc-f hc-s misc cells-rev ncells raw-p))
         ((and (numberp top) (not (f64p top)) (>= top -1048576) (<= top 1048575))
          (let ((w0 (fx* top 8)))
-           (xa-qs-hc-u sq roots-rev qid rem (cons (if (fx< w0 0) (+ w0 16777216) w0) w-stk) mark src-m hc-f hc-s misc cells-rev ncells)))
+           (xa-qs-hc-shared sq rest-shards sres-acc roots-rev qid rem (cons (if (fx< w0 0) (+ w0 16777216) w0) w-stk) mark src-m hc-f hc-s misc cells-rev ncells raw-p)))
         (t
          (let* ((info (xa-qs-atom-info top (at misc 0) (at misc 3) (at misc 4) (at misc 5)))
                 (lbl (nth 0 info))
@@ -213,12 +220,12 @@
                 ((m1 !vec) (vec-set (vec-set (vec-set (vec-set misc 0 (nth 2 info)) 3 (nth 3 info)) 4 (nth 4 info)) 5 (nth 5 info)))
                 (hit (get src-m lbl)))
            (if (not (null hit))
-             (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl hit 3) tag) w-stk) mark src-m hc-f hc-s m1 cells-rev ncells)
+             (xa-qs-hc-shared sq rest-shards sres-acc roots-rev qid rem (cons (fxor (fxshl hit 3) tag) w-stk) mark src-m hc-f hc-s m1 cells-rev ncells raw-p)
              (let* ((idx (at m1 2))
                     (_chk (if (fx>= idx 2097152) (error "xa-qs-src-word: source table index overflow") nil))
                     ((m2 !vec) (vec-set (vec-set m1 1 (cons lbl (at m1 1))) 2 (fx+ idx 1))))
-               (xa-qs-hc-u sq roots-rev qid rem (cons (fxor (fxshl idx 3) tag) w-stk) mark
-                 (put src-m lbl idx) hc-f hc-s m2 cells-rev ncells)))))))))
+               (xa-qs-hc-shared sq rest-shards sres-acc roots-rev qid rem (cons (fxor (fxshl idx 3) tag) w-stk) mark
+                 (put src-m lbl idx) hc-f hc-s m2 cells-rev ncells raw-p)))))))))
 
 ;; Hash-cons every static quote of `sq` (`(qid . datum)` entries) into one shared DAG; returns `#(roots-fwd st)`.
 (def xa-qs-images-loop (sq roots-rev st)
@@ -232,7 +239,7 @@
            ((hc-f !map) (if (fx= (map-len s7) 0) (map) (xa-air-copy-to-umap (map-keys s7) s7 (map))))
            ((hc-s !map) (if (fx= (map-len s8) 0) (map) (xa-air-copy-to-umap (map-keys s8) s8 (map))))
            ((misc !vec) (vec (at st 0) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6))))
-      (xa-qs-hc-u (cdr sq) roots-rev (car ent) (list (cdr ent)) nil (vec) src-m hc-f hc-s misc (at st 9) (at st 10)))))
+      (xa-qs-hc-shared (cdr sq) nil nil roots-rev (car ent) (list (cdr ent)) nil (vec) src-m hc-f hc-s misc (at st 9) (at st 10) nil))))
 
 ;; Static quote entries of the emission-ordered quote list `rquos`, kept in order.
 (def xa-qs-static-quos (rquos acc)
@@ -251,108 +258,23 @@
     ((has sq-m (car (car rquos))) (xa-qs-eager-quos (cdr rquos) sq-m acc))
     (t (xa-qs-eager-quos (cdr rquos) sq-m (cons (car rquos) acc)))))
 
-;; Load `xa_qs_src[rax]` into `rax` (4B base-relative `movsxd + add` when `compact-p`, else 8B `mov-rx64`).
-(def- xa-qs-fix-src-load (compact-p acc)
-  (if compact-p (xa-asm acc (movsxd-rx32 0 8 0) (add-rr 0 8)) (xa-asm acc (mov-rx64 0 8 0))))
-
-;; Append full u24 fallback field unpack of `xa_qs_fix`: load u24 `[rdi]`, advance `rdi += 3`, decode tag 1 (DAG cell),
-;; 2 (source slot), 4 (static string), or sign-extended 24-bit fixnum/nil into `rax`, and jump to `done-lbl`.
-(def- xa-qs-fix-u24-ir (done-lbl sfx compact-p acc)
-  (let ((la (cat ".Lxa_qs_fa" sfx)) (lb (cat ".Lxa_qs_fb" sfx)) (lc (cat ".Lxa_qs_fc" sfx)))
-    (xa-asm acc
-      (mov-rm32 0 7 0) (add-ri 7 3) (and-ri 0 16777215)
-      (mov-rr 9 0) (and-ri 9 7) (cmp-ri 9 1) (jcc "ne" la)
-      (shr-ri 0 3) (imul-rri 0 0 24) (add-rr 0 6) (add-ri 0 1) (jmp done-lbl)
-      (label la) (cmp-ri 9 2) (jcc "ne" lb) (shr-ri 0 3) (xa-qs-fix-src-load compact-p) (mov-rm 0 0 0) (jmp done-lbl)
-      (label lb) (cmp-ri 9 4) (jcc "ne" lc) (shr-ri 0 3) (xa-qs-fix-src-load compact-p) (add-ri 0 2) (jmp done-lbl)
-      (label lc) (shl-ri 0 40) (sar-ri 0 40))))
-
 ;; Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` (`compact-p`: 4B `src` / 8B `roots`; `nil`: 8B / 16B for COFF).
-(def xa-qs-fix-ir-opts (a0 compact-p)
-  (let* ((a1 (xa-asm a0
-               (label "xa_qs_fix") (lea-rip 6 "xa_qs_cells") (mov-rr 2 6) (lea-rip 7 "xqp_all")
-               (mov-rm 1 3 24) (lea-rip 8 "xa_qs_src") (mov-ri 11 6152) (test-rr 1 1) (jcc "e" ".Lxa_qs_roots")
-               (label ".Lxa_qs_cell") (mov-mr 2 0 11)
-               (mov-rm32 10 7 0) (and-ri 10 255) (add-ri 7 1) (mov-rr 0 10) (and-ri 0 63)
-               (cmp-ri 0 31) (jcc "ae" ".Lxa_qs_c1")
-               (xa-qs-fix-src-load compact-p) (mov-rm 0 0 0) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c1") (cmp-ri 0 31) (jcc "ne" ".Lxa_qs_c1b")
-               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (imul-rri 0 0 24) (add-rr 0 6) (add-ri 0 1) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c1b") (cmp-ri 0 48) (jcc "ae" ".Lxa_qs_c2") (sub-ri 0 31)
-               (label ".Lxa_qs_cdel") (imul-rri 0 0 24) (mov-rr 9 2) (sub-rr 9 0) (mov-rr 0 9) (add-ri 0 1) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c2") (cmp-ri 0 58) (jcc "ae" ".Lxa_qs_c58p")
-               (cmp-ri 0 56) (jcc "ae" ".Lxa_qs_c56p") (sub-ri 0 48) (shl-ri 0 3) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c56p") (cmp-ri 0 56) (jcc "ne" ".Lxa_qs_c57") (mov-ri 0 7) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c57") (mov-rm32 0 7 0) (and-ri 0 255) (add-ri 7 1) (add-ri 0 31)
-               (xa-qs-fix-src-load compact-p) (mov-rm 0 0 0) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c58p") (cmp-ri 0 60) (jcc "ae" ".Lxa_qs_c60p")
-               (cmp-ri 0 58) (jcc "ne" ".Lxa_qs_c59")
-               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (xa-qs-fix-src-load compact-p) (mov-rm 0 0 0) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c59") (mov-rm32 0 7 0) (and-ri 0 255) (add-ri 7 1) (add-ri 0 17) (jmp ".Lxa_qs_cdel")
-               (label ".Lxa_qs_c60p") (cmp-ri 0 62) (jcc "ae" ".Lxa_qs_c62p")
-               (cmp-ri 0 60) (jcc "ne" ".Lxa_qs_c61")
-               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (add-ri 0 1) (jmp ".Lxa_qs_cdel")
-               (label ".Lxa_qs_c61") (mov-rm32 0 7 0) (add-ri 7 1) (shl-ri 0 56) (sar-ri 0 53) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c62p") (cmp-ri 0 62) (jcc "ne" ".Lxa_qs_c63")
-               (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (xa-qs-fix-src-load compact-p) (add-ri 0 2) (jmp ".Lxa_qs_cdone")
-               (label ".Lxa_qs_c63")))
-         (a2 (xa-qs-fix-u24-ir ".Lxa_qs_cdone" "a" compact-p a1))
-         (a3 (xa-asm a2
-               (label ".Lxa_qs_cdone") (mov-mr 2 8 0)
-               (shr-ri 10 6) (mov-rr 0 2) (sub-ri 0 23) (mov-ri 9 7)
-               (cmp-ri 10 1) (jcc "a" ".Lxa_qs_d2") (cmovcc "e" 0 9)
-               (label ".Lxa_qs_ddone") (mov-mr 2 16 0) (add-ri 2 24) (sub-ri 1 1) (jcc "ne" ".Lxa_qs_cell")))
-         (a3r (if compact-p
-                (xa-asm a3
-                  (label ".Lxa_qs_roots") (lea-rip 7 "xa_qs_roots") (mov-rr 8 7) (mov-rm 1 3 32) (test-rr 1 1) (jcc "e" ".Lxa_qs_done")
-                  (label ".Lxa_qs_rloop") (mov-rm32 0 7 0) (add-rr 0 6) (movsxd-rm32 9 7 4) (add-rr 9 8) (mov-mr 9 0 0)
-                  (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lxa_qs_rloop"))
-                (xa-asm a3
-                  (label ".Lxa_qs_roots") (lea-rip 7 "xa_qs_roots") (mov-rm 1 3 32) (test-rr 1 1) (jcc "e" ".Lxa_qs_done")
-                  (label ".Lxa_qs_rloop") (mov-rm 0 7 0) (add-rr 0 6) (mov-rm 9 7 8) (mov-mr 9 0 0)
-                  (add-ri 7 16) (sub-ri 1 1) (jcc "ne" ".Lxa_qs_rloop"))))
-         (a3b (xa-asm a3r
-                (label ".Lxa_qs_done") (ret)
-                (label ".Lxa_qs_d2") (cmp-ri 10 2) (jcc "ne" ".Lxa_qs_d3")
-                (mov-rm32 0 7 0) (and-ri 0 65535) (add-ri 7 2) (test-ri 0 32768) (jcc "ne" ".Lxa_qs_d2a")
-                (add-ri 0 1) (imul-rri 0 0 24) (mov-rr 9 2) (sub-rr 9 0) (mov-rr 0 9) (add-ri 0 1) (jmp ".Lxa_qs_ddone")
-                (label ".Lxa_qs_d2a") (and-ri 0 32767) (imul-rri 0 0 24) (add-rr 0 6) (add-ri 0 1) (jmp ".Lxa_qs_ddone")
-                (label ".Lxa_qs_d3")))
-         (a4 (xa-qs-fix-u24-ir ".Lxa_qs_ddone" "d" compact-p a3b)))
-    (reverse (xa-asm a4 (jmp ".Lxa_qs_ddone")))))
+(def xa-qs-fix-ir-opts (a0 compact-p) (xa-qs-fix-ir-mode a0 compact-p nil))
 
 ;; Relocatable-safe `xa_qs_fix` IR (8B `xa_qs_src`, 16B `xa_qs_roots`; used by Win64 COFF `.obj`).
-(def xa-qs-fix-ir (a0) (xa-qs-fix-ir-opts a0 nil))
+(def xa-qs-fix-ir (a0) (xa-qs-fix-ir-mode a0 nil nil))
 
 ;; Startup IR run first in `xa_init_program` when the global DAG has 64Ki+ cells: it calls `rt_w2s_qs_prefault`
 ;; over the `.bss` cell buffer `[xa_qs_cells, xa_qs_cells + bss_bytes)`.
-(def- xa-qs-prefault-ir ()
+(def xa-qs-prefault-ir ()
   (reverse
     (xa-asm nil (lea-rip 7 "xa_qs_state") (add-ri 7 16) (lea-rip 6 "xa_qs_cells") (mov-rm 2 7 24) (add-rr 2 6) (call "rt_w2s_qs_prefault"))))
 
 ;; `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
-;; (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are hash-consed into one compact global
-;; DAG unpacked lazily into `.bss` `xa_qs_cells`, while small quotes stay in `xa_init_program`.
+;; (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)` (delegating to `xa-air-m4b-compile-init-program-qs-full`).
 (def xa-air-m4b-compile-init-program-qs-opts (cmod top-fn sst bg-p)
-  (let* ((qmod0 (xa-cmod-upd cmod :code nil :cold nil))
-         (sq (xa-qs-static-quos (reverse (xa-cmod-xcmquos qmod0)) nil)))
-    (if (null sq)
-      (let* ((ipr (xa-air-m4b-init-program-core qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn sst nil))
-             (sst1 (if bg-p (xa-stream-add-ir (reverse (xa-qs-bg-kick-ir nil nil)) 4194304 (cdr ipr)) (cdr ipr))))
-        (cons (cons (car ipr) sst1) nil))
-      (let* ((st0 (vec qmod0 (map) nil 0 (map) nil 0 (map) (map) nil 0))
-             (ir (xa-qs-images-loop sq nil st0))
-             (st1 (at ir 1))
-             (qmod1 (at st1 0))
-             (ncells (at st1 10))
-             (pf-p (xa-qs-prefault-p ncells))
-             (pre-ir (if pf-p (xa-qs-prefault-ir) nil))
-             (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set sq (map)) nil))
-             (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir))
-             (qs-ir (if bg-p (xa-append-fast (xa-qs-routines-ir) (reverse (xa-qs-bg-kick-ir pf-p nil))) (xa-qs-routines-ir)))
-             (sst2 (xa-stream-add-ir qs-ir 4194304 (cdr ipr)))
-             (packed (bytes-concat (reverse (at st1 9)))))
-        (cons (cons (car ipr) sst2) (xa-qs-data-opts (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells qmod1 t))))))
+  (let ((r (xa-air-m4b-compile-init-program-qs-full cmod top-fn sst nil bg-p)))
+    (cons (cons (nth 0 r) (nth 1 r)) (nth 2 r))))
 
 ;; Compile `xa_init_program` and static-quote tables with background quote unpacking disabled.
 (def xa-air-m4b-compile-init-program-qs (cmod top-fn sst)
@@ -375,7 +297,7 @@
 
 ;; Init program body over the code-reset module `qmod0`, building the emission-ordered quotes `rquos`; the forward
 ;; IR `pre-ir` runs right after the prologue, before symbol interning.
-(def- xa-air-m4b-init-program-core (qmod0 rquos top-fn sst pre-ir)
+(def xa-air-m4b-init-program-core (qmod0 rquos top-fn sst pre-ir)
   (let* ((initregs (list 3 14 15))
          (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil)))
     (if (fx>= (xa-list-len rquos) 16)

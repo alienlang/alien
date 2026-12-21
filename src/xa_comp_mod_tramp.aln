@@ -1577,11 +1577,11 @@
         (xa-cl3 47 qlbl "xa_qs_roots" (xa-cl3 46 (fx+ (fx* cid 24) 1) 'u32 acc))))))
 
 ;; Dispatch `xa_qs_src` emission between 4B base-relative (`compact-p`) and 8B absolute entries.
-(def- xa-qs-src-items-mode (compact-p srcs acc)
+(def xa-qs-src-items-mode (compact-p srcs acc)
   (if compact-p (xa-qs-src-items-rel32 srcs acc) (xa-qs-src-items srcs acc)))
 
 ;; Dispatch `xa_qs_roots` emission between 8B compact `(u32, rel32)` (`compact-p`) and 16B entries.
-(def- xa-qs-root-items-mode (compact-p roots mod acc)
+(def xa-qs-root-items-mode (compact-p roots mod acc)
   (if compact-p (xa-qs-root-items-rel32 roots mod acc) (xa-be-wasm-qs-root-items roots mod acc)))
 
 ;; User-data records for the compact global DAG (`xa_qs_state`, wide fixnums, `xa_qs_src`, `xa_qs_roots`, `xqp_all`)

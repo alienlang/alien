@@ -374,9 +374,9 @@ cache-platform = _cc_ver=$$("$(DARWIN_CC)" --version 2>/dev/null) && \
 		$(call sh-quote,$(DARWIN_LINK) $(DARWIN_LDFLAGS)) "$${SDKROOT:-}" "$${DEVELOPER_DIR:-}" | _sha256)
 else
 define compiler-stages
-"$(BOOTSTRAP_BIN)" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage1"; \
-"$$stages/stage1" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage2"; \
-"$$stages/stage2" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage3"; \
+"$(BOOTSTRAP_BIN)" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage1" -- --compiler-host; \
+"$$stages/stage1" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage2" -- --compiler-host; \
+"$$stages/stage2" --call xa-compile-air-m4b-elf-packed --aln-file-arg "$<" --out-elf "$$stages/stage3" -- --compiler-host; \
 cmp "$$stages/stage2" "$$stages/stage3"; fixed_point="Fixed point verified"
 endef
 cache-platform = platform="$(HOST_OS)-$(HOST_ARCH)"
