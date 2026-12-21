@@ -225,9 +225,8 @@
 
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with pure-Alien host_codec_native.o).
 (def- dbm-core-srcs ((wd str)) -> (list str)
-  (list "ext/db_mobile/core/adm_crc32c_simd.c" "ext/db_mobile/core/adm_store_posix.c"
-        "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_store_conformance_test.c"
-        (sh/path-join wd "host_codec_native.o")))
+  (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c"
+        "tests/db_mobile/c_store_conformance_test.c" (sh/path-join wd "host_codec_native.o")))
 
 ;; Write the container, plan, runtime, tokenizer, speech and vision fixtures into
 ;; wd/mlm-{format,plan,runtime,tok,speech,vision};

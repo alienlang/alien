@@ -3,8 +3,8 @@
  * (profile_core_native, profile_search_native, profile_full_native) & Multi-Process
  * fork()/SIGKILL flock Exclusion + Crash-Recovery Test.
  *
- * Links ext/db_mobile/core/{adm_crc32c,adm_store_posix,adm_core}.c directly with
- * compiled lib/db_mobile/profile_{core,search,full}_native.o.
+ * Links ext/db_mobile/core/{adm_store_posix,adm_core}.c directly with
+ * compiled lib/db_mobile/host_codec_native.o and profile_{core,search,full}_native.o.
  *
  * Modes:
  *   - Default (profile 1 = core): full core E2E, undersized-buffer drain, close/reopen,
