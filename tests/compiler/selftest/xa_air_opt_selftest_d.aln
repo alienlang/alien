@@ -2897,6 +2897,111 @@
          (xa-air-r3a-run-fn-pass s-big xa-air-opt-imm-len-cse-fn "(i 2305843009213693952)" t)
          (xa-air-r3a-run-fn-pass s-big xa-air-opt-imm-len-cse-fn "(l.add a k)" t))))
 
+;; Build a 2-block AIR module `e -> dst` loading `v+off` in both blocks around `mid`.
+(def- xa-air-r3a-ho-m2 ((nm str) (ps str) (ef str) (v str) (off str) (mid str) (tl str)) -> str
+  (cat "(air-module " nm " (func f (" ps ") -> (i64) (attrs " ef " loop-opt) "
+       "(block e (" ps ") (= (a i64) (l.load (type i64) " v " (i " off "))) "
+       mid " (jump (dst))) "
+       "(block dst () (= (b i64) (l.load (type i64) " v " (i " off "))) " tl ")))"))
+
+;; Build a diamond AIR module loading `v+off` in both sibling branches `b1` and `b2`.
+(def- xa-air-r3a-ho-sib ((nm str) (p str) (v str) (off str)) -> str
+  (let ((ps (cat p " (c b1)")))
+    (cat "(air-module " nm " (func f (" ps ") -> (i64) "
+         "(attrs (effects read) loop-opt) (block e (" ps ") (br c (b1) (b2))) "
+         "(block b1 () (= (a i64) (l.load (type i64) " v " (i " off "))) "
+         "(= (r1 i64) (l.add a (i 1))) (ret r1)) "
+         "(block b2 () (= (b i64) (l.load (type i64) " v " (i " off "))) "
+         "(= (r2 i64) (l.add b (i 2))) (ret r2))))")))
+
+;; Verify `xa-air-ho-ep-map` maps only `val` params with pvec (+3) or str (+6) kinds.
+(def- xa-air-r3a-ho-ep-ok-p () -> bool
+  (let* ((p1 "(s ptr ((kind string))) (v ptr ((kind f64-vec))) (n i64) (u val) ")
+         (p2 "(q val ((kind string))) (w val ((kind i32-vec)))")
+         (src (cat "(air-module r3a_hoep (func f (" p1 p2 ") -> (i64) "
+                   "(attrs (effects read) loop-opt) "
+                   "(block e (" p1 p2 ") (ret n))))"))
+         (pr (xa-air-parse-str src)))
+    (if (null (car pr)) nil
+      (let* ((fn (car (xa-air-mod-funcs (cdr pr))))
+             (ep (xa-air-ho-ep-map
+                   (xa-air-blk-params (vec-ref (xa-air-fn-blocks fn) 0)) (map))))
+        (and (fx= (map-len ep) 2)
+             (equal (get ep "q") 6) (equal (get ep "w") 3)
+             (null (get ep "s")) (null (get ep "v"))
+             (null (get ep "n")) (null (get ep "u")))))))
+
+;; Verify `xa-air-opt-hoist-objlen-fn` rejects header-clobbering writes, calls,
+;; unchecked stores, block-0 backedges, and non-`val` (`ptr`) entry params while
+;; hoisting/CSEing provably safe string (+6) and packed-vec (+3) lengths.
+(def- xa-air-r3a-ho-ok-p () -> bool
+  (let* ((rw "(effects read write)")
+         (ab "(= (r i64) (l.add a b)) (ret r)")
+         (sv "(s val ((kind string)))")
+         (iv "(v val ((kind i32-vec)))")
+         (n-strw (xa-air-r3a-ho-m2 "r3a_how1" sv rw "s" "6"
+                   "(l.store (type i64) s (i 6) (i 2))"
+                   "(l.store (type i64) s (i 6) a) (ret b)"))
+         (n-pvw (xa-air-r3a-ho-m2 "r3a_how2" iv rw "v" "3"
+                  "(l.store (type i64) v (i 3) (i 2))"
+                  "(l.store (type i64) v (i 3) a) (ret b)"))
+         (n-pvw1 (xa-air-r3a-ho-m2 "r3a_how5" (cat iv " (b0 i8)") rw "v" "3"
+                   "(l.store (type i8) v (i 10) b0)" ab))
+         (n-s11 (xa-air-r3a-ho-m2 "r3a_how6" (cat sv " (w i32)") rw "s" "6"
+                  "(l.store (type i32) s (i 11) w)" ab))
+         (n-unck (xa-air-r3a-ho-m2 "r3a_how4" (cat iv " (w i32)") rw "v" "3"
+                   "(l.store (type i32) v (i 11) w)" ab))
+         (n-sxng (xa-air-r3a-ho-m2 "r3a_how7" "(v val ((kind i64-vec)))" rw "v" "3"
+                   "(l.storex (type i64) v (i -1) (i 8) (i 11) (i 2))" ab))
+         (n-ptr (xa-air-r3a-ho-m2 "r3a_how3" (cat sv " (p ptr)") rw "s" "6"
+                  "(l.store (type i64) p (i 0) (i 2))" ab))
+         (n-rt (xa-air-r3a-ho-m2 "r3a_hort" "(v val ((kind u8-vec)))" "(effects 127)"
+                 "v" "3" "(= (t1 val) (call.rt (sym rt_fbip_bytes_from_tvec) v (i 0) (i 1)))"
+                 ab))
+         (n-mset (xa-air-r3a-ho-m2 "r3a_homs" (cat sv " (p ptr)") rw "s" "6"
+                   "(l.memset p (i 0) (i 8))" ab))
+         (n-call (cat "(air-module r3a_hoc1 (func wr (" sv " (n i64)) -> (i64) "
+                      "(attrs " rw ") (block e (" sv " (n i64)) "
+                      "(l.store (type i64) s (i 6) n) (ret n))) "
+                      "(func f (" sv ") -> (i64) (attrs (effects read write trap) loop-opt) "
+                      "(block e (" sv ") (= (a i64) (l.load (type i64) s (i 6))) "
+                      "(= (t1 i64) (call (sym wr) s (i 2))) (jump (dst))) "
+                      "(block dst () (= (b i64) (l.load (type i64) s (i 6))) "
+                      "(= (t2 i64) (call (sym wr) s a)) (ret b))))"))
+         (n-b0bk (cat "(air-module r3a_hob0 (func f (" sv " (n i64)) -> (i64) "
+                      "(attrs (effects read div) loop-opt) (block e (" sv " (n i64)) "
+                      "(= (z b1) (l.le n (i 0))) (br z (done) (step))) "
+                      "(block step () (= (a i64) (l.load (type i64) s (i 6))) "
+                      "(= (n1 i64) (l.sub n (i 1))) (jump (e s n1))) "
+                      "(block done () (= (b i64) (l.load (type i64) s (i 6))) (ret b))))"))
+         (n-pstr (xa-air-r3a-ho-sib "r3a_hop4" "(s ptr ((kind string)))" "s" "6"))
+         (n-ppv (xa-air-r3a-ho-sib "r3a_hop5" "(v ptr ((kind f64-vec)))" "v" "3"))
+         (p-sib (xa-air-r3a-ho-sib "r3a_hop1" sv "s" "6"))
+         (p-psib (xa-air-r3a-ho-sib "r3a_hop3" "(v val ((kind f64-vec)))" "v" "3"))
+         (p-pvec (cat "(air-module r3a_hop2 (func f (" iv " (w i32)) -> (i64) "
+                      "(attrs " rw " loop-opt) (block e (" iv " (w i32)) "
+                      "(= (a i64) (l.load (type i64) v (i 3))) (= (ok b1) (l.ult (i 0) a)) "
+                      "(br ok (st) (out))) (block st () (l.store (type i32) v (i 11) w) "
+                      "(= (b i64) (l.load (type i64) v (i 3))) " ab ") "
+                      "(block out () (ret (i 0)))))")))
+    (and (xa-air-r3a-ho-ep-ok-p)
+         (xa-air-r3a-run-fn-pass n-strw xa-air-opt-hoist-objlen-fn "(ret b)" t)
+         (xa-air-r3a-run-fn-pass n-pvw xa-air-opt-hoist-objlen-fn "(ret b)" t)
+         (xa-air-r3a-run-fn-pass n-pvw1 xa-air-opt-hoist-objlen-fn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass n-s11 xa-air-opt-hoist-objlen-fn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass n-unck xa-air-opt-hoist-objlen-fn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass n-sxng xa-air-opt-hoist-objlen-fn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass n-ptr xa-air-opt-hoist-objlen-fn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass n-call xa-air-opt-hoist-objlen-fn "(ret b)" t)
+         (xa-air-r3a-run-fn-pass n-rt xa-air-opt-hoist-objlen-fn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass n-mset xa-air-opt-hoist-objlen-fn "(l.add a b)" t)
+         (xa-air-r3a-run-fn-pass n-b0bk xa-air-opt-hoist-objlen-fn "(ret b)" t)
+         (xa-air-r3a-run-fn-pass n-pstr xa-air-opt-hoist-objlen-fn "(l.add b (i 2))" t)
+         (xa-air-r3a-run-fn-pass n-ppv xa-air-opt-hoist-objlen-fn "(l.add b (i 2))" t)
+         (xa-air-r3a-run-fn-pass p-sib xa-air-opt-hoist-objlen-fn "(l.add a (i 2))" t)
+         (xa-air-r3a-run-fn-pass p-pvec xa-air-opt-hoist-objlen-fn "(l.add a a)" t)
+         (xa-air-r3a-run-fn-pass p-psib xa-air-opt-hoist-objlen-fn "(l.add a (i 2))" t))))
+
 ;; Find function named `nm` in `fns` or return nil.
 (def- xa-air-r3a-find-fn (fns (nm str))
   (cond ((null fns) nil)
@@ -3535,6 +3640,12 @@
          (xa-air-w14-r4-chk dn-ge-ok 'mlb t '("_mlf") nil)
          (xa-air-w14-r4-chk dn-lt-ok 'mlb t '("_mlf") nil))))
 
+;; Return t iff every `(name . ok)` entry in `xs` has `t` as its cdr.
+(def- xa-air-r3a-all-ok-p (xs) -> bool
+  (cond ((null xs) t)
+        ((eq (cdr (car xs)) t) (xa-air-r3a-all-ok-p (cdr xs)))
+        (t nil)))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -3542,6 +3653,7 @@
                   (cons "ifuse" (xa-air-r3a-ifuse-ok-p))
                   (cons "spb" (xa-air-r3a-spb-ok-p))
                   (cons "ilc" (xa-air-r3a-ilc-ok-p))
+                  (cons "ho" (xa-air-r3a-ho-ok-p))
                   (cons "gels" (xa-air-r3a-gels-ok-p))
                   (cons "crf" (xa-be-x64-vpack-r24-r18rf-selftest))
                   (cons "pwf-ro-callu" (xa-air-r3a-pwf-ro-callu-ok-p))
@@ -3553,15 +3665,7 @@
                   (cons "r3mb-lut-only" (xa-air-r3mb-lut-only-ok-p))
                   (cons "m4b-lvbce" (xa-air-m4b-lv-bce-fh-mask-ok-p))
                   (cons "r3mb-single-pred" (xa-air-r3mb-single-pred-ok-p)))))
-    (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t)
-             (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
-             (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t)
-             (eq (cdr (nth 6 rs)) t) (eq (cdr (nth 7 rs)) t)
-             (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t)
-             (eq (cdr (nth 10 rs)) t) (eq (cdr (nth 11 rs)) t)
-             (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t)
-             (eq (cdr (nth 14 rs)) t) (eq (cdr (nth 15 rs)) t))
-      t rs)))
+    (if (xa-air-r3a-all-ok-p rs) t rs)))
 
 ;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).
 (def- xa-air-opt-ipa-inc-norm-rlen (m)
