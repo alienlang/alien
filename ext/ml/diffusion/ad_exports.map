@@ -1,0 +1,24 @@
+{
+  global:
+    ad_ffi_create;
+    ad_ffi_destroy;
+    ad_ffi_get_model_config;
+    ad_ffi_prepare_run;
+    ad_ffi_encode_text;
+    ad_ffi_load_cond_safetensors;
+    ad_ffi_set_latents_host;
+    ad_ffi_set_class_ids;
+    ad_ffi_set_step_state;
+    ad_ffi_run_e2e;
+    ad_ffi_run_step;
+    ad_ffi_run_vae;
+    ad_ffi_copy_tensor_out;
+    ad_ffi_get_stat_i64;
+    ad_ffi_get_stat_f64;
+    ad_ffi_last_error;
+    ad_ffi_read_model_file;
+    ad_validate_slab_plan;
+    ad_validate_schedule;
+  local:
+    *;
+};

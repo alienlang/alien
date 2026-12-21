@@ -1,0 +1,388 @@
+;;; ext/ml/diffusion/ad_state.aln -- Pure-Alien AdEngine Layout, Handle Registry, & Stream/Fault Helpers.
+;;;
+;;; Flat zero-padding struct layout for AdEngine + thread-safe handle table (no C++ shared_ptr/mutex).
+
+(module ad_state
+  (import ad_cuda_ffi :as cu)
+  (export ST_UNPREPARED ST_READY ST_FAILED
+          ENG_BYTES ENG_MU ENG_STATE ENG_DESTROYED ENG_TEXT_LOADED ENG_STAGE_PENDING ENG_STAGE_QUAR
+          ENG_HAS_Z0 ENG_HAS_FLUX ENG_HAS_DIT ENG_HAS_STEP ENG_EXP_STEP ENG_DPM_STEP
+          ENG_SM_MAJ ENG_SM90_AVAIL ENG_VALID_SLOTS ENG_VRAM_BUDGET
+          ENG_D_WEIGHT ENG_WEIGHT_B ENG_D_WORK ENG_WORK_B ENG_H_STAGE ENG_H_STAGE_B
+          ENG_CTX ENG_DEV ENG_HAS_PRIM ENG_STREAM ENG_STREAM2
+          ENG_EV_FORK ENG_EV_JOIN ENG_EV_MOD ENG_STAGE_EV ENG_T_START ENG_T_END
+          ENG_G_E2E ENG_GE_E2E ENG_G_STEP ENG_GE_STEP ENG_G_VAE ENG_GE_VAE
+          ENG_N_E2E ENG_N_STEP ENG_N_VAE
+          ENG_MOD1 ENG_MOD2 ENG_MOD3 ENG_MOD4
+          ENG_LOAD_MS ENG_PLAN_MS ENG_GCAP_MS ENG_TEXT_MS ENG_STEP_MS ENG_DENOISE_MS ENG_VAE_MS ENG_E2E_MS
+          ENG_LT_H ENG_LT_DET ENG_LT_CLOB ENG_LT_AUTOTUNE ENG_LT_CNT ENG_LT_WS ENG_LT_WS_CAP
+          ENG_LT_F32 ENG_LT_F32_CAP ENG_CTX_SCR ENG_EV_SCR
+          ENG_MC ENG_RC ENG_PLAN ENG_SCHED ENG_REG_OFF ENG_REG_SZ ENG_KARGS ENG_ERR_BUF
+          ENG_WTAB ENG_LT_SCR ENG_LT_TAB ENG_LT_HEUR_SCR LT_SLOT_BYTES LT_MAX_SLOTS
+          ad-reg-insert ad-reg-acquire ad-reg-release ad-reg-claim-destroy
+          ad-cancel-disable ad-reg-restore-cancel
+          ad-reg-set-gerr ad-reg-read-gerr
+          ad-eng-set-err ad-eng-index-slab ad-reg-ptr ad-reg-bytes
+          ad-set-slot-valid ad-slot-valid? ad-invalidate-outputs ad-invalidate-dpm
+          ad-sync-all-streams ad-classify-cu-fault ad-destroy-graphs
+          ad-drain-staging ad-wait-stage-event
+          ad-karg-u64 ad-karg-u32 ad-karg-f32 ad-klaunch ad-clamp-i64 ad-clamp-cap)
+
+  ;; Engine lifecycle state enum.
+  (def ST_UNPREPARED () -> i64 0)
+  (def ST_READY () -> i64 1)
+  (def ST_FAILED () -> i64 2)
+
+  ;; Flat AdEngine byte offsets (all 8-byte aligned).
+  (def ENG_MU () -> i64 0) ;; 64B pthread_mutex_t
+  (def ENG_STATE () -> i64 64) ;; i32
+  (def ENG_DESTROYED () -> i64 68) ;; i32
+  (def ENG_TEXT_LOADED () -> i64 72) ;; i32
+  (def ENG_STAGE_PENDING () -> i64 76) ;; i32
+  (def ENG_STAGE_QUAR () -> i64 80) ;; i32
+  (def ENG_HAS_Z0 () -> i64 84) ;; i32
+  (def ENG_HAS_FLUX () -> i64 88) ;; i32
+  (def ENG_HAS_DIT () -> i64 92) ;; i32
+  (def ENG_HAS_STEP () -> i64 96) ;; i32
+  (def ENG_EXP_STEP () -> i64 100) ;; i32
+  (def ENG_DPM_STEP () -> i64 104) ;; i32
+  (def ENG_SM_MAJ () -> i64 108) ;; i32
+  (def ENG_SM90_AVAIL () -> i64 112) ;; i32
+  (def ENG_DEV () -> i64 116) ;; i32
+  (def ENG_HAS_PRIM () -> i64 120) ;; i32
+  (def ENG_VALID_SLOTS () -> i64 128) ;; u64
+  (def ENG_VRAM_BUDGET () -> i64 136) ;; i64
+  (def ENG_D_WEIGHT () -> i64 144) ;; u64
+  (def ENG_WEIGHT_B () -> i64 152) ;; i64
+  (def ENG_D_WORK () -> i64 160) ;; u64
+  (def ENG_WORK_B () -> i64 168) ;; i64
+  (def ENG_H_STAGE () -> i64 176) ;; u64
+  (def ENG_H_STAGE_B () -> i64 184) ;; i64
+  (def ENG_CTX () -> i64 192) ;; u64
+  (def ENG_STREAM () -> i64 200) ;; u64
+  (def ENG_STREAM2 () -> i64 208) ;; u64
+  (def ENG_EV_FORK () -> i64 216) ;; u64
+  (def ENG_EV_JOIN () -> i64 224) ;; u64
+  (def ENG_EV_MOD () -> i64 232) ;; u64
+  (def ENG_STAGE_EV () -> i64 240) ;; u64
+  (def ENG_T_START () -> i64 248) ;; u64
+  (def ENG_T_END () -> i64 256) ;; u64
+  (def ENG_G_E2E () -> i64 264) ;; u64
+  (def ENG_GE_E2E () -> i64 272) ;; u64
+  (def ENG_G_STEP () -> i64 280) ;; u64
+  (def ENG_GE_STEP () -> i64 288) ;; u64
+  (def ENG_G_VAE () -> i64 296) ;; u64
+  (def ENG_GE_VAE () -> i64 304) ;; u64
+  (def ENG_N_E2E () -> i64 312) ;; i64
+  (def ENG_N_STEP () -> i64 320) ;; i64
+  (def ENG_N_VAE () -> i64 328) ;; i64
+  (def ENG_MOD1 () -> i64 336) ;; i64 (core: norm+ops+sched)
+  (def ENG_MOD2 () -> i64 344) ;; i64 (vae+text)
+  (def ENG_MOD3 () -> i64 352) ;; i64 (sm80 flash)
+  (def ENG_MOD4 () -> i64 360) ;; i64 (sm90a FA3)
+  (def ENG_LOAD_MS () -> i64 368) ;; f64
+  (def ENG_PLAN_MS () -> i64 376) ;; f64
+  (def ENG_GCAP_MS () -> i64 384) ;; f64
+  (def ENG_TEXT_MS () -> i64 392) ;; f64
+  (def ENG_STEP_MS () -> i64 400) ;; f64
+  (def ENG_DENOISE_MS () -> i64 408) ;; f64
+  (def ENG_VAE_MS () -> i64 416) ;; f64
+  (def ENG_E2E_MS () -> i64 424) ;; f64
+  (def ENG_LT_H () -> i64 432) ;; u64
+  (def ENG_LT_DET () -> i64 440) ;; i32
+  (def ENG_LT_CLOB () -> i64 444) ;; i32
+  (def ENG_LT_AUTOTUNE () -> i64 448) ;; i64
+  (def ENG_LT_CNT () -> i64 456) ;; i32
+  (def ENG_LT_WS () -> i64 464) ;; u64
+  (def ENG_LT_WS_CAP () -> i64 472) ;; i64
+  (def ENG_LT_F32 () -> i64 480) ;; u64
+  (def ENG_LT_F32_CAP () -> i64 488) ;; i64
+  (def ENG_CTX_SCR () -> i64 496) ;; 8B zero-alloc cuCtxGetCurrent/Pop scratch (496..503)
+  (def ENG_EV_SCR () -> i64 504) ;; 8B zero-alloc cuEventElapsedTime / cuGraphEnd/Inst scratch (504..511)
+  (def ENG_MC () -> i64 512) ;; 224B AdModelConfig
+  (def ENG_RC () -> i64 736) ;; 56B AdRunConfig
+  (def ENG_PLAN () -> i64 800) ;; 1168B AdSlabPlan
+  (def ENG_SCHED () -> i64 1968) ;; 15384B AdScheduleTables (ends at 17352)
+  (def ENG_REG_OFF () -> i64 17360) ;; 43 * 8 = 344B
+  (def ENG_REG_SZ () -> i64 17712) ;; 43 * 8 = 344B
+  (def ENG_KARGS () -> i64 18064) ;; 384B kernel arg scratch (24 slots * 8B vals + 24 * 8B ptrs)
+  (def ENG_ERR_BUF () -> i64 18448) ;; 512B last_err C string
+  (def ENG_WTAB () -> i64 18960) ;; 32768B flat weight pointer table (4096 u64 slots)
+  (def ENG_LT_SCR () -> i64 51728) ;; 256B zero-alloc cuBLASLt matmul descriptor scratch
+  (def ENG_LT_TAB () -> i64 51984) ;; 512 * 176 = 90112B open-addressed O(1) cuBLASLt plan cache
+  (def ENG_LT_HEUR_SCR () -> i64 142096) ;; 1920B zero-alloc cuBLASLt heuristic query scratch (used in warmup & capture)
+  (def LT_SLOT_BYTES () -> i64 176)
+  (def LT_MAX_SLOTS () -> i64 512)
+  (def ENG_BYTES () -> i64 144016)
+
+  ;; Process-wide synchronized refcounted handle table inside per-DSO static BSS (8192B):
+  ;;   +0: u64 next_gen, +16..+527: char gerr[512], +528: 256 slots * 24B {u64 eng, u64 gen, i32 ref, i32 closing}.
+  (def- REG_GERR_OFF () -> i64 16)
+  (def- REG_SLOTS_OFF () -> i64 528)
+  (def- REG_MAX_SLOTS () -> i64 256)
+  (def- REG_SLOT_SZ () -> i64 24)
+
+  ;; Finds first free slot index (eng == 0 && ref == 0) in [i..255], or -1 when full.
+  (def- reg-find-free ((buf int) (i i64)) -> i64 !ffi
+    (if (fx>= i (REG_MAX_SLOTS)) -1
+      (let ((sl (+ buf (fx+ (REG_SLOTS_OFF) (fx* i (REG_SLOT_SZ))))))
+        (if (and (= (ffi-read-u64 sl 0) 0) (fx= (ffi-read-i32 sl 16) 0)) i
+          (reg-find-free buf (fx+ i 1))))))
+
+  ;; Copies NUL-terminated C string from src to dst[0..cap-1] with zero allocations.
+  (def- copy-cstr-buf ((dst int) (src int) (i i64) (lim i64)) -> i64 !ffi
+    (if (fx>= i lim) (progn (ffi-write-u8 dst i 0) i)
+      (let ((b (ffi-read-u8 src i)))
+        (ffi-write-u8 dst i b)
+        (if (fx= b 0) i (copy-cstr-buf dst src (fx+ i 1) lim)))))
+
+  ;; Waits on reg condvar until slot refcount drops to 0 (caller holds reg mutex).
+  (def- reg-wait-zero ((cv int) (mu int) (sl int)) -> i64 !ffi
+    (if (fx<= (ffi-read-i32 sl 16) 0) 0
+      (progn (cu/c-cond-wait cv mu) (reg-wait-zero cv mu sl))))
+
+  ;; Registers eng in process-wide refcounted handle table with cancellation masked BEFORE locking reg mutex.
+  (def ad-reg-insert ((eng int)) -> i64 !ffi
+    (let ((old-c (cu/c-cancel-off)) (mu (cu/ad-reg-mu)) (buf (cu/ad-reg-buf)))
+      (cu/c-mu-lock mu)
+      (let* ((idx (reg-find-free buf 0))
+             (hid
+               (if (fx< idx 0) 0
+                 (let* ((prev-g (ffi-read-i64-fx buf 0))
+                        (ng (if (fx>= prev-g 1125899906842623) 1 (fx+ prev-g 1)))
+                        (sl (+ buf (fx+ (REG_SLOTS_OFF) (fx* idx (REG_SLOT_SZ))))))
+                   (ffi-write-i64 buf 0 ng)
+                   (ffi-write-u64 sl 0 eng)
+                   (ffi-write-i64 sl 8 ng)
+                   (ffi-write-i32 sl 16 1)
+                   (ffi-write-i32 sl 20 0)
+                   (fxor (fxshl ng 8) idx)))))
+        (cu/c-mu-unlock mu)
+        (cu/c-cancel-on old-c) hid)))
+
+  ;; O(1) masks pthread cancellation (POSIX.1-2017 deferred-cancellation contract; library calls under
+  ;; PTHREAD_CANCEL_ASYNCHRONOUS are UB per POSIX) BEFORE locking reg mutex, acquires lifetime ref;
+  ;; returns (cons eng old-cancel) on success (cancel stays disabled) or (cons 0 0) on miss (cancel restored after unlock).
+  (def ad-reg-acquire ((id i64)) -> (pair int i64) !ffi
+    (if (fx< id 256) (cons 0 0)
+      (let ((idx (fxand id 255)) (wg (fxshr id 8)))
+        (if (or (fx< idx 0) (fx>= idx (REG_MAX_SLOTS)) (fx<= wg 0)) (cons 0 0)
+          (let ((old-c (cu/c-cancel-off)) (mu (cu/ad-reg-mu)) (buf (cu/ad-reg-buf)))
+            (cu/c-mu-lock mu)
+            (let* ((sl (+ buf (fx+ (REG_SLOTS_OFF) (fx* idx (REG_SLOT_SZ)))))
+                   (eng (ffi-read-u64 sl 0))
+                   (gen (ffi-read-i64-fx sl 8))
+                   (rc (ffi-read-i32 sl 16))
+                   (cl (ffi-read-i32 sl 20))
+                   (ok (and (not (= eng 0)) (fx= gen wg) (fx= cl 0) (fx> rc 0))))
+              (if ok
+                (progn
+                  (ffi-write-i32 sl 16 (fx+ rc 1))
+                  (cu/c-mu-unlock mu)
+                  (cons eng old-c))
+                (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old-c) (cons 0 0)))))))))
+
+  ;; Releases lifetime ref, wakes destroy waiter, unlocks reg mutex, THEN restores cancel state (POSIX stack oldstate).
+  (def ad-reg-release ((id i64) (old-cancel i64)) -> i64 !ffi
+    (let ((idx (fxand id 255)) (mu (cu/ad-reg-mu)) (cv (cu/ad-reg-cv)) (buf (cu/ad-reg-buf)))
+      (if (or (fx< id 256) (fx< idx 0) (fx>= idx (REG_MAX_SLOTS)))
+        (progn (cu/c-cancel-on old-cancel) 0)
+        (let ((sl (+ buf (fx+ (REG_SLOTS_OFF) (fx* idx (REG_SLOT_SZ))))))
+          (cu/c-mu-lock mu)
+          (let ((nr (fx- (ffi-read-i32 sl 16) 1)))
+            (ffi-write-i32 sl 16 nr)
+            (if (and (fx<= nr 0) (not (fx= (ffi-read-i32 sl 20) 0))) (cu/c-cond-bcast cv)))
+          (cu/c-mu-unlock mu)
+          (cu/c-cancel-on old-cancel) 0))))
+
+  ;; Disables/restores pthread cancellation using C-stack oldstate with zero locks held (PTHREAD_CANCEL_ASYNCHRONOUS safe).
+  (def ad-cancel-disable () -> i64 !ffi (cu/c-cancel-off))
+
+  (def ad-reg-restore-cancel ((old-cancel i64)) -> i64 !ffi (cu/c-cancel-on old-cancel))
+
+  ;; Masks cancellation BEFORE locking reg mutex, claims exclusive destruction, drains readers, clears slot.
+  ;; Returns (cons eng old-cancel) on success (cancel stays disabled) or (cons 0 0) on miss (cancel restored after unlock).
+  (def ad-reg-claim-destroy ((id i64)) -> (pair int i64) !ffi
+    (if (fx< id 256) (cons 0 0)
+      (let ((idx (fxand id 255)) (wg (fxshr id 8)))
+        (if (or (fx< idx 0) (fx>= idx (REG_MAX_SLOTS)) (fx<= wg 0)) (cons 0 0)
+          (let ((old-c (cu/c-cancel-off)) (mu (cu/ad-reg-mu)) (cv (cu/ad-reg-cv)) (buf (cu/ad-reg-buf)))
+            (cu/c-mu-lock mu)
+            (let* ((sl (+ buf (fx+ (REG_SLOTS_OFF) (fx* idx (REG_SLOT_SZ)))))
+                   (eng (ffi-read-u64 sl 0))
+                   (gen (ffi-read-i64-fx sl 8))
+                   (rc (ffi-read-i32 sl 16))
+                   (cl (ffi-read-i32 sl 20)))
+              (if (or (= eng 0) (not (fx= gen wg)) (not (fx= cl 0)) (fx<= rc 0))
+                (progn (cu/c-mu-unlock mu) (cu/c-cancel-on old-c) (cons 0 0))
+                (progn
+                  (ffi-write-i32 sl 20 1)
+                  (ffi-write-i32 sl 16 (fx- rc 1))
+                  (reg-wait-zero cv mu sl)
+                  (ffi-write-u64 sl 0 0)
+                  (ffi-write-i64 sl 8 0)
+                  (ffi-write-i32 sl 16 0)
+                  (ffi-write-i32 sl 20 0)
+                  (cu/c-mu-unlock mu)
+                  (cons eng old-c)))))))))
+
+  ;; Sets/reads process-global last error (for handle == 0) with cancellation masked BEFORE locking reg mutex.
+  (def ad-reg-set-gerr ((msg str)) -> i64 !ffi
+    (let ((old-c (cu/c-cancel-off)) (mu (cu/ad-reg-mu)) (buf (cu/ad-reg-buf)))
+      (cu/c-mu-lock mu)
+      (cu/c-write-cstr (+ buf (REG_GERR_OFF)) 512 msg)
+      (cu/c-mu-unlock mu)
+      (cu/c-cancel-on old-c) 0))
+
+  (def ad-reg-read-gerr ((dst int) (cap i64)) -> i64 !ffi
+    (let ((old-c (cu/c-cancel-off)) (mu (cu/ad-reg-mu)) (buf (cu/ad-reg-buf)))
+      (cu/c-mu-lock mu)
+      (if (and (not (= dst 0)) (fx> cap 0))
+        (copy-cstr-buf dst (+ buf (REG_GERR_OFF)) 0 (fx- cap 1)))
+      (cu/c-mu-unlock mu)
+      (cu/c-cancel-on old-c) (cu/AD_OK)))
+
+  ;; Records engine-scoped last error string.
+  (def ad-eng-set-err ((eng int) (msg str)) -> i64 !ffi
+    (cu/c-write-cstr (+ eng (ENG_ERR_BUF)) 512 msg) 0)
+
+  ;; Indexes AdSlabPlan regions[0..nr-1] into ENG_REG_OFF and ENG_REG_SZ.
+  (def- idx-slab-go ((eng int) (plan int) (i i64) (nr i64)) -> i64 !ffi
+    (if (fx>= i nr) 0
+      (let* ((rp (+ plan (fx+ 16 (fx* i 24)))) (rid (ffi-read-i32 rp 0)))
+        (if (and (fx>= rid 0) (fx< rid (cu/AD_REG_COUNT)))
+          (progn
+            (ffi-write-u64 eng (fx+ (ENG_REG_OFF) (fx* rid 8)) (ffi-read-u64 rp 8))
+            (ffi-write-u64 eng (fx+ (ENG_REG_SZ) (fx* rid 8)) (ffi-read-u64 rp 16))))
+        (idx-slab-go eng plan (fx+ i 1) nr))))
+
+  (def ad-eng-index-slab ((eng int) (plan int)) -> i64 !ffi
+    (cu/c-memset (+ eng (ENG_REG_OFF)) 0 (fx* (cu/AD_REG_COUNT) 8))
+    (cu/c-memset (+ eng (ENG_REG_SZ)) 0 (fx* (cu/AD_REG_COUNT) 8))
+    (idx-slab-go eng plan 0 (ffi-read-u32 plan 4)))
+
+  ;; Returns device pointer for slab region id (0 if size == 0).
+  (def ad-reg-ptr ((eng int) (rid i64)) -> int !ffi
+    (if (or (fx< rid 0) (fx>= rid (cu/AD_REG_COUNT))) 0
+      (let ((sz (ffi-read-u64 eng (fx+ (ENG_REG_SZ) (fx* rid 8)))))
+        (if (= sz 0) 0 (+ (ffi-read-u64 eng (ENG_D_WORK)) (ffi-read-u64 eng (fx+ (ENG_REG_OFF) (fx* rid 8))))))))
+
+  ;; Returns byte size for slab region id (full 61-bit fixnum, supports >2 GiB slabs cleanly).
+  (def ad-reg-bytes ((eng int) (rid i64)) -> i64 !ffi
+    (if (or (fx< rid 0) (fx>= rid (cu/AD_REG_COUNT))) 0
+      (ffi-read-i64-fx eng (fx+ (ENG_REG_SZ) (fx* rid 8)))))
+
+  ;; Slot validity bitmask helpers (8 slots -> fits in u32).
+  (def ad-set-slot-valid ((eng int) (slot i64) (v bool)) -> i64 !ffi
+    (let* ((m (ffi-read-u32 eng (ENG_VALID_SLOTS))) (bit (fxshl 1 slot))
+           (nm (if v (fxor m bit) (fxand m (fxxor bit -1)))))
+      (ffi-write-i32 eng (ENG_VALID_SLOTS) nm) 0))
+
+  (def ad-slot-valid? ((eng int) (slot i64)) -> bool !ffi
+    (not (fx= (fxand (ffi-read-u32 eng (ENG_VALID_SLOTS)) (fxshl 1 slot)) 0)))
+
+  (def ad-invalidate-outputs ((eng int)) -> i64 !ffi
+    (ad-set-slot-valid eng (cu/AD_SLOT_RAW_MODEL_OUT) nil)
+    (ad-set-slot-valid eng (cu/AD_SLOT_CFG_EPS) nil)
+    (ad-set-slot-valid eng (cu/AD_SLOT_VAE_F32) nil)
+    (ad-set-slot-valid eng (cu/AD_SLOT_RGB8) nil) 0)
+
+  (def ad-invalidate-dpm ((eng int)) -> i64 !ffi
+    (ffi-write-i32 eng (ENG_DPM_STEP) -1)
+    (ad-set-slot-valid eng (cu/AD_SLOT_DPM_PREV_X0) nil) 0)
+
+  ;; Synchronizes both primary and secondary streams; quarantines staging & marks FAILED on error.
+  (def ad-sync-all-streams ((eng int)) -> i64 !ffi
+    (let* ((e1 (cu/cu-stream-sync (ffi-read-u64 eng (ENG_STREAM))))
+           (e2 (cu/cu-stream-sync (ffi-read-u64 eng (ENG_STREAM2))))
+           (e (if (not (fx= e1 0)) e1 e2)))
+      (if (not (fx= e 0))
+        (progn (ffi-write-i32 eng (ENG_STAGE_QUAR) 1) (ffi-write-i32 eng (ENG_STATE) (ST_FAILED))))
+      e))
+
+  ;; Classifies a CUDA error, synchronizing streams and latching terminal FAILED on sticky faults.
+  (def ad-classify-cu-fault ((eng int) (rc i64)) -> i64 !ffi
+    (if (fx= rc 0) 0
+      (let ((se (ad-sync-all-streams eng)))
+        (if (or (cu/ad-is-sticky-cu rc) (not (fx= se 0))) (ffi-write-i32 eng (ENG_STATE) (ST_FAILED))) 0)))
+
+  ;; Destroys all captured CUDA graphs, clearing each handle slot ONLY on success so failed handles stay owned for retry/destroy.
+  (def ad-destroy-graphs ((eng int)) -> i64 !ffi
+    (let* ((r0 (cu/cu-graph-exec-del (ffi-read-u64 eng (ENG_GE_E2E))))
+           (_0 (if (fx= r0 0) (ffi-write-u64 eng (ENG_GE_E2E) 0)))
+           (r1 (cu/cu-graph-del (ffi-read-u64 eng (ENG_G_E2E))))
+           (_1 (if (fx= r1 0) (ffi-write-u64 eng (ENG_G_E2E) 0)))
+           (r2 (cu/cu-graph-exec-del (ffi-read-u64 eng (ENG_GE_STEP))))
+           (_2 (if (fx= r2 0) (ffi-write-u64 eng (ENG_GE_STEP) 0)))
+           (r3 (cu/cu-graph-del (ffi-read-u64 eng (ENG_G_STEP))))
+           (_3 (if (fx= r3 0) (ffi-write-u64 eng (ENG_G_STEP) 0)))
+           (r4 (cu/cu-graph-exec-del (ffi-read-u64 eng (ENG_GE_VAE))))
+           (_4 (if (fx= r4 0) (ffi-write-u64 eng (ENG_GE_VAE) 0)))
+           (r5 (cu/cu-graph-del (ffi-read-u64 eng (ENG_G_VAE))))
+           (_5 (if (fx= r5 0) (ffi-write-u64 eng (ENG_G_VAE) 0))))
+      (ffi-write-i64 eng (ENG_N_E2E) 0) (ffi-write-i64 eng (ENG_N_STEP) 0) (ffi-write-i64 eng (ENG_N_VAE) 0)
+      (cond ((not (fx= r0 0)) r0) ((not (fx= r1 0)) r1) ((not (fx= r2 0)) r2)
+            ((not (fx= r3 0)) r3) ((not (fx= r4 0)) r4) (t r5))))
+
+  ;; Ensures pinned host staging buffer is drained before reuse; fails closed if quarantined.
+  (def ad-drain-staging ((eng int)) -> i64 !ffi
+    (cond
+      ((not (fx= (ffi-read-i32 eng (ENG_STAGE_QUAR)) 0))
+       (ad-eng-set-err eng "host staging buffer quarantined after sync failure") (cu/AD_ERR_CUDA))
+      ((not (fx= (ffi-read-i32 eng (ENG_STAGE_PENDING)) 0))
+       (let ((rc (cu/cu-stream-sync (ffi-read-u64 eng (ENG_STREAM)))))
+         (if (not (fx= rc 0))
+           (progn (ffi-write-i32 eng (ENG_STAGE_QUAR) 1) (ffi-write-i32 eng (ENG_STATE) (ST_FAILED))
+                  (ad-eng-set-err eng "staging fallback stream sync failed") (cu/AD_ERR_CUDA))
+           (progn (ffi-write-i32 eng (ENG_STAGE_PENDING) 0) (cu/AD_OK)))))
+      (t (cu/AD_OK))))
+
+  ;; Records and waits on stage_ev after D2H staging copy; quarantines on failure.
+  (def ad-wait-stage-event ((eng int)) -> i64 !ffi
+    (let ((rc (cu/cu-ev-rec (ffi-read-u64 eng (ENG_STAGE_EV)) (ffi-read-u64 eng (ENG_STREAM)))))
+      (if (not (fx= rc 0))
+        (progn
+          (ffi-write-i32 eng (ENG_STAGE_PENDING) 1)
+          (let ((s2 (cu/cu-stream-sync (ffi-read-u64 eng (ENG_STREAM)))))
+            (if (not (fx= s2 0))
+              (progn (ffi-write-i32 eng (ENG_STAGE_QUAR) 1) (ffi-write-i32 eng (ENG_STATE) (ST_FAILED))
+                     (ad-eng-set-err eng "cuEventRecord + stream sync failed") (cu/AD_ERR_CUDA))
+              (progn (ffi-write-i32 eng (ENG_STAGE_PENDING) 0) (cu/AD_OK)))))
+        (let ((sr (cu/cu-ev-sync (ffi-read-u64 eng (ENG_STAGE_EV)))))
+          (if (not (fx= sr 0))
+            (progn (ffi-write-i32 eng (ENG_STAGE_QUAR) 1) (ffi-write-i32 eng (ENG_STATE) (ST_FAILED))
+                   (ad-eng-set-err eng "cuEventSynchronize failed") (cu/AD_ERR_CUDA))
+            (cu/AD_OK))))))
+
+  ;; Zero-alloc kernel argument packing into ENG_KARGS (24 value slots [0..191], 24 ptr slots [192..383]).
+  (def ad-karg-u64 ((eng int) (idx i64) (val int)) -> i64 !ffi
+    (let ((vp (+ eng (fx+ (ENG_KARGS) (fx* idx 8))))
+          (pp (+ eng (fx+ (ENG_KARGS) (fx+ 192 (fx* idx 8))))))
+      (ffi-write-u64 vp 0 val) (ffi-write-u64 pp 0 vp) 0))
+
+  (def ad-karg-u32 ((eng int) (idx i64) (val i64)) -> i64 !ffi
+    (let ((vp (+ eng (fx+ (ENG_KARGS) (fx* idx 8))))
+          (pp (+ eng (fx+ (ENG_KARGS) (fx+ 192 (fx* idx 8))))))
+      (ffi-write-i32 vp 0 val) (ffi-write-u64 pp 0 vp) 0))
+
+  (def ad-karg-f32 ((eng int) (idx i64) (val f64)) -> i64 !ffi
+    (let ((vp (+ eng (fx+ (ENG_KARGS) (fx* idx 8))))
+          (pp (+ eng (fx+ (ENG_KARGS) (fx+ 192 (fx* idx 8))))))
+      (ffi-write-f32 vp 0 val) (ffi-write-u64 pp 0 vp) 0))
+
+  ;; Launches PTX kernel fn from module token tok on stream st using ENG_KARGS.
+  (def ad-klaunch ((eng int) (tok i64) (fn str) (gx i64) (gy i64) (gz i64)
+                   (bx i64) (by i64) (bz i64) (sm i64) (st int)) -> i64 !ffi
+    (cu/ad-drv-launch tok fn gx gy gz bx by bz sm st (+ eng (fx+ (ENG_KARGS) 192))))
+
+  ;; Pure zero-alloc narrowing for full 64-bit C int64_t parameters (exact for all [0, 2^59]).
+  (def- narrow-int ((v int)) -> i64
+    (if (< v 1073741824) (f64->int (f64 v))
+      (let* ((lo (mod v 1073741824)) (hi (/ (- v lo) 1073741824)))
+        (fx+ (fx* (f64->int (f64 hi)) 1073741824) (f64->int (f64 lo))))))
+
+  (def ad-clamp-i64 ((v int)) -> i64
+    (if (or (>= v 9223372036854775808) (> v 576460752303423488)) -1 (narrow-int v)))
+
+  (def ad-clamp-cap ((v int) (hi i64)) -> i64
+    (cond ((>= v 9223372036854775808) -1) ((> v hi) hi) (t (narrow-int v)))))

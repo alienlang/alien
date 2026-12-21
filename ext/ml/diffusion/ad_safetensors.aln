@@ -1,0 +1,539 @@
+;;; ext/ml/diffusion/ad_safetensors.aln -- Pure-Alien Safetensors & Model Config Loader.
+;;;
+;;; Implements strict safetensors header parsing (exact contiguous payload tiling, rank <= 6,
+;;; string-only __metadata__, zero mmap), multi-shard *.index.json archives, and trusted
+;;; FLUX_1_V1 / DIT_XL_2_256_V1 descriptor validation (matching ad_safetensors.cuh).
+
+(module ad_safetensors
+  (import ad_cuda_ffi :as cu)
+  (import ad_json_strict :as js)
+  (import ad_validate :as vl)
+  (export ST_BF16 ST_F32 ST_F16 ST_I32 ST_I64 ST_U8
+          ad-read-buf->str ad-open-safetensors-in-dir ad-open-safetensors-standalone
+          ad-close-st-file ad-st-find ad-read-tensor-bytes
+          ad-open-component-archive ad-close-component-archive ad-ar-has? ad-ar-read-bf16
+          ad-load-validate-model-config-fd ad-load-validate-model-config)
+
+  ;; Safetensors dtype tags matching StDtype.
+  (def ST_BF16 () -> i64 0)
+  (def ST_F32 () -> i64 1)
+  (def ST_F16 () -> i64 2)
+  (def ST_I32 () -> i64 3)
+  (def ST_I64 () -> i64 4)
+  (def ST_U8 () -> i64 5)
+
+  ;; Copies n raw bytes from C buffer ptr into an Alien str in O(n) via strbuf.
+  (def- buf->str-go ((p int) (i i64) (n i64) (b any)) -> str !ffi
+    (if (fx>= i n) (strbuf-to-str b)
+      (buf->str-go p (fx+ i 1) n (strbuf-push-byte! b (ffi-read-u8 p i)))))
+
+  (def ad-read-buf->str ((p int) (n i64)) -> str !ffi (buf->str-go p 0 n (strbuf-new n)))
+
+  ;; Parses dtype string -> (vec ok tag itemsize).
+  (def- parse-dtype ((s str)) -> (vec any)
+    (cond
+      ((equal s "BF16") (vec t (ST_BF16) 2))
+      ((equal s "F32") (vec t (ST_F32) 4))
+      ((equal s "F16") (vec t (ST_F16) 2))
+      ((equal s "I32") (vec t (ST_I32) 4))
+      ((equal s "I64") (vec t (ST_I64) 8))
+      ((equal s "U8") (vec t (ST_U8) 1))
+      (t (vec nil 0 0))))
+
+  ;; Verifies __metadata__ object has string values only.
+  (def- meta-ok? ((ps (list any))) -> bool
+    (if (null ps) t
+      (let ((v (cdr (car ps))))
+        (if (and (pairp v) (eq (car v) 'jstr)) (meta-ok? (cdr ps)) nil))))
+
+  ;; Parses shape array -> (vec ok nelems dims-list), enforcing rank <= 6 and non-negative ints.
+  (def- parse-shape ((xs (list any)) (rank i64) (nel i64) (acc (list i64))) -> (vec any)
+    (cond
+      ((null xs) (vec t nel (reverse acc)))
+      ((fx>= rank 6) (vec nil 0 '()))
+      (t
+       (let ((d (car xs)))
+         (if (or (not (pairp d)) (not (eq (car d) 'jint)) (fx< (cdr d) 0)) (vec nil 0 '())
+           (let ((p (cu/ad-mul-u64-ok nel (cdr d))))
+             (if (not (car p)) (vec nil 0 '())
+               (parse-shape (cdr xs) (fx+ rank 1) (cdr p) (cons (cdr d) acc)))))))))
+
+  ;; O(T) 8-bit LSD radix sort + exact [0, psz) tiling check using flat C buffers (zero O(T log T) sort, zero stack growth).
+  ;; Partitions zero-length intervals (b == e) before non-zero intervals so stable radix passes on b place (b, b) before (b, e>b).
+  (def- iv-pack-part ((ivs (list any)) (dst int) (zi i64) (ni i64)) -> i64 !ffi
+    (if (null ivs) 0
+      (let* ((iv (car ivs)) (b (car iv)) (e (cdr iv)))
+        (if (fx= b e)
+          (progn (ffi-write-i64 dst (fx* zi 16) b) (ffi-write-i64 dst (fx+ (fx* zi 16) 8) e)
+                 (iv-pack-part (cdr ivs) dst (fx+ zi 1) ni))
+          (progn (ffi-write-i64 dst (fx* ni 16) b) (ffi-write-i64 dst (fx+ (fx* ni 16) 8) e)
+                 (iv-pack-part (cdr ivs) dst zi (fx+ ni 1)))))))
+
+  (def- iv-count-zero ((ivs (list any)) (z i64) (tot i64)) -> (pair i64 i64)
+    (if (null ivs) (cons z tot)
+      (let ((iv (car ivs)))
+        (iv-count-zero (cdr ivs) (if (fx= (car iv) (cdr iv)) (fx+ z 1) z) (fx+ tot 1)))))
+
+  (def- iv-radix-hist ((src int) (cnt int) (i i64) (n i64) (sh i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((b (ffi-read-i64 src (fx* i 16))) (bk (fxand (fxshr b sh) 255)) (off (fx* bk 8)))
+        (ffi-write-i64 cnt off (fx+ (ffi-read-i64 cnt off) 1))
+        (iv-radix-hist src cnt (fx+ i 1) n sh))))
+
+  (def- iv-radix-prefix ((cnt int) (i i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i 256) 0
+      (let* ((off (fx* i 8)) (c (ffi-read-i64 cnt off)))
+        (ffi-write-i64 cnt off acc)
+        (iv-radix-prefix cnt (fx+ i 1) (fx+ acc c)))))
+
+  (def- iv-radix-scatter ((src int) (dst int) (cnt int) (i i64) (n i64) (sh i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((so (fx* i 16)) (b (ffi-read-i64 src so)) (e (ffi-read-i64 src (fx+ so 8)))
+             (co (fx* (fxand (fxshr b sh) 255) 8)) (pos (ffi-read-i64 cnt co)) (do (fx* pos 16)))
+        (ffi-write-i64 cnt co (fx+ pos 1))
+        (ffi-write-i64 dst do b) (ffi-write-i64 dst (fx+ do 8) e)
+        (iv-radix-scatter src dst cnt (fx+ i 1) n sh))))
+
+  (def- iv-radix-passes ((src int) (dst int) (cnt int) (n i64) (sh i64) (maxv i64)) -> int !ffi
+    (if (or (fx>= sh 64) (and (fx> sh 0) (fx= (fxshr maxv sh) 0))) src
+      (progn
+        (cu/c-memset cnt 0 2048)
+        (iv-radix-hist src cnt 0 n sh)
+        (iv-radix-prefix cnt 0 0)
+        (iv-radix-scatter src dst cnt 0 n sh)
+        (iv-radix-passes dst src cnt n (fx+ sh 8) maxv))))
+
+  (def- check-tiling-arr ((arr int) (i i64) (n i64) (cur i64) (psz i64)) -> bool !ffi
+    (if (fx>= i n) (fx= cur psz)
+      (let* ((o (fx* i 16)) (b (ffi-read-i64 arr o)) (e (ffi-read-i64 arr (fx+ o 8))))
+        (if (not (fx= b cur)) nil (check-tiling-arr arr (fx+ i 1) n e psz)))))
+
+  ;; Verifies intervals tile [0, psz) with zero gaps/overlaps in O(T) time; returns (cons ok oom?).
+  (def- check-tiling-linear ((ivs (list any)) (psz i64)) -> (pair bool bool) !ffi
+    (let* ((ct (iv-count-zero ivs 0 0)) (nz (car ct)) (n (cdr ct)))
+      (cond
+        ((fx= n 0) (cons (fx= psz 0) nil))
+        ((fx= n 1) (let ((iv (car ivs))) (cons (and (fx= (car iv) 0) (fx= (cdr iv) psz)) nil)))
+        (t
+         (let ((a (cu/c-calloc n 16)) (b (cu/c-calloc n 16)) (cnt (cu/c-calloc 256 8)))
+           (if (or (= a 0) (= b 0) (= cnt 0))
+             (progn (cu/c-free a) (cu/c-free b) (cu/c-free cnt) (cons nil t))
+             (progn
+               (iv-pack-part ivs a 0 nz)
+               (let* ((res (iv-radix-passes a b cnt n 0 psz))
+                      (ok (check-tiling-arr res 0 n 0 psz)))
+                 (cu/c-free a) (cu/c-free b) (cu/c-free cnt) (cons ok nil)))))))))
+
+  ;; Walks parsed safetensors header entries -> (vec rc tensors-map intervals).
+  ;; Each entry in tensors-map is (vec name dtype itemsize shape-list data-begin data-end).
+  (def- parse-st-entries ((ps (list any)) (psz i64) (tmap (map str any)) (ivs (list any)) (err int) (cap i64)) -> (vec any) !ffi
+    (if (null ps) (vec (cu/AD_OK) tmap ivs)
+      (let* ((k (car (car ps))) (v (cdr (car ps))))
+        (cond
+          ((equal k "__metadata__")
+           (if (and (pairp v) (eq (car v) 'jobj) (meta-ok? (js/ad-jobj-pairs v)))
+             (parse-st-entries (cdr ps) psz tmap ivs err cap)
+             (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "invalid __metadata__") tmap '())))
+          ((or (not (pairp v)) (not (eq (car v) 'jobj)))
+           (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "tensor entry not object") tmap '()))
+          (t
+           (let ((jdt (js/ad-jobj-str v "dtype"))
+                 (jsh (js/ad-jobj-get v "shape"))
+                 (jof (js/ad-jobj-get v "data_offsets")))
+             (if (or (not (car jdt))
+                     (not (car jsh)) (not (pairp (cdr jsh))) (not (eq (car (cdr jsh)) 'jarr))
+                     (not (car jof)) (not (pairp (cdr jof))) (not (eq (car (cdr jof)) 'jarr))
+                     (not (fx= (len (cdr (cdr jof))) 2)))
+               (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "invalid entry: " k)) tmap '())
+               (let* ((dp (parse-dtype (cdr jdt)))
+                      (sp (if (at dp 0) (parse-shape (cdr (cdr jsh)) 0 1 '()) (vec nil 0 '())))
+                      (ofs (cdr (cdr jof))) (o0 (car ofs)) (o1 (car (cdr ofs))))
+                 (if (or (not (at dp 0)) (not (at sp 0))
+                         (not (pairp o0)) (not (eq (car o0) 'jint)) (fx< (cdr o0) 0)
+                         (not (pairp o1)) (not (eq (car o1) 'jint)) (fx< (cdr o1) 0))
+                   (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "bad dtype/shape/offsets: " k)) tmap '())
+                   (let* ((nbp (cu/ad-mul-u64-ok (at sp 1) (at dp 2)))
+                          (b (cdr o0)) (e (cdr o1)))
+                     (if (or (not (car nbp)) (fx> b e) (fx> e psz) (not (fx= (fx- e b) (cdr nbp))))
+                       (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "offset mismatch: " k)) tmap '())
+                       (parse-st-entries (cdr ps) psz
+                                         (map-put tmap k (vec k (at dp 1) (at dp 2) (at sp 2) b e))
+                                         (cons (cons b e) ivs) err cap))))))))))))
+
+  ;; Parses an open safetensors fd; returns (vec rc st-file).
+  ;; st-file = (vec fd file-size payload-offset payload-size tensors-map). Closes fd on error!
+  (def- parse-st-fd ((fd i64) (fsz i64) (err int) (cap i64)) -> (vec any) !ffi
+    (if (fx< fsz 10)
+      (progn (cu/c-close fd) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "safetensors too small") nil))
+      (let ((lb (cu/c-calloc 1 8)))
+        (if (= lb 0) (progn (cu/c-close fd) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM") nil))
+          (let ((r0 (vl/ad-pread-exact fd lb 8 0 err cap)))
+            (if (not (fx= r0 0)) (progn (cu/c-free lb) (cu/c-close fd) (vec r0 nil))
+              (let ((hlen (ffi-read-u64 lb 0)) (hl (ffi-read-i64 lb 0)))
+                (cu/c-free lb)
+                (if (or (< hlen 2) (> hlen 67108864) (> hlen (fx- fsz 8)))
+                  (progn (cu/c-close fd) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "bad header_len") nil))
+                  (let ((hb (cu/c-calloc 1 hl)))
+                    (if (= hb 0) (progn (cu/c-close fd) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM") nil))
+                      (let ((r1 (vl/ad-pread-exact fd hb hl 8 err cap)))
+                        (if (not (fx= r1 0)) (progn (cu/c-free hb) (cu/c-close fd) (vec r1 nil))
+                          (let* ((hs (ad-read-buf->str hb hl))
+                                 (_ (cu/c-free hb))
+                                 (jp (js/ad-json-parse hs)))
+                            (if (or (not (car jp)) (not (pairp (cdr jp))) (not (eq (car (cdr jp)) 'jobj)))
+                              (progn (cu/c-close fd)
+                                     (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "bad safetensors JSON") nil))
+                              (let* ((poff (fx+ 8 hl)) (psz (fx- fsz poff))
+                                     (er (parse-st-entries (js/ad-jobj-pairs (cdr jp)) psz (map) '() err cap)))
+                                (if (not (fx= (at er 0) 0))
+                                  (progn (cu/c-close fd) (vec (at er 0) nil))
+                                  (let ((tr (check-tiling-linear (at er 2) psz)))
+                                    (cond
+                                      ((cdr tr)
+                                       (cu/c-close fd)
+                                       (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM checking payload tiling") nil))
+                                      ((not (car tr))
+                                       (cu/c-close fd)
+                                       (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "non-contiguous payload") nil))
+                                      (t (vec (cu/AD_OK) (vec fd fsz poff psz (at er 1))))))))))))))))))))))
+
+  ;; Opens & validates a safetensors file inside dir_fd (O_NOFOLLOW).
+  (def ad-open-safetensors-in-dir ((dfd i64) (leaf str) (err int) (cap i64)) -> (vec any) !ffi
+    (let ((r (vl/ad-open-regfile-nofollow dfd leaf err cap)))
+      (if (not (fx= (at r 0) 0)) (vec (at r 0) nil) (parse-st-fd (at r 1) (at r 2) err cap))))
+
+  ;; Opens & validates a standalone safetensors file (O_NOFOLLOW).
+  (def ad-open-safetensors-standalone ((path str) (err int) (cap i64)) -> (vec any) !ffi
+    (let ((r (vl/ad-open-standalone-regfile path err cap)))
+      (if (not (fx= (at r 0) 0)) (vec (at r 0) nil) (parse-st-fd (at r 1) (at r 2) err cap))))
+
+  ;; Closes an opened st-file descriptor.
+  (def ad-close-st-file ((sf any)) -> i64 !ffi
+    (if (not (null sf)) (cu/c-close (at sf 0))) 0)
+
+  ;; Looks up tensor name in st-file -> (cons t entry) or (cons nil nil).
+  (def ad-st-find ((sf any) (name str)) -> (pair bool any)
+    (let ((m (at sf 4)))
+      (if (map-has m name) (cons t (map-get m name)) (cons nil nil))))
+
+  ;; Reads raw tensor bytes from st-file into C buffer dst.
+  (def ad-read-tensor-bytes ((sf any) (entry any) (dst int) (err int) (cap i64)) -> i64 !ffi
+    (let ((nb (fx- (at entry 5) (at entry 4))))
+      (if (fx= nb 0) (cu/AD_OK) (vl/ad-pread-exact (at sf 0) dst nb (fx+ (at sf 2) (at entry 4)) err cap))))
+
+  ;; Reads and strictly parses a JSON file inside dir_fd (max 16 MiB).
+  (def- read-json-in-dir ((dfd i64) (leaf str) (err int) (cap i64)) -> (vec any) !ffi
+    (let ((r (vl/ad-open-regfile-nofollow dfd leaf err cap)))
+      (if (not (fx= (at r 0) 0)) (vec (at r 0) nil)
+        (let ((fd (at r 1)) (fsz (at r 2)))
+          (if (or (fx= fsz 0) (fx> fsz 16777216))
+            (progn (cu/c-close fd) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "bad JSON size: " leaf)) nil))
+            (let ((b (cu/c-calloc 1 fsz)))
+              (if (= b 0) (progn (cu/c-close fd) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM") nil))
+                (let ((pr (vl/ad-pread-exact fd b fsz 0 err cap)))
+                  (cu/c-close fd)
+                  (if (not (fx= pr 0)) (progn (cu/c-free b) (vec pr nil))
+                    (let* ((s (ad-read-buf->str b fsz)) (_ (cu/c-free b)) (jp (js/ad-json-parse s)))
+                      (if (and (car jp) (pairp (cdr jp)) (eq (car (cdr jp)) 'jobj))
+                        (vec (cu/AD_OK) (cdr jp))
+                        (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "bad JSON: " leaf)) nil))))))))))))
+
+  ;; Collects weight_map entries & first-seen unique shard names in O(W) without sorting -> (vec rc wmap-pairs unique-names).
+  (def- parse-wmap-go ((ps (list any)) (wm (list any)) (sm (map str bool)) (uniq (list str)) (err int) (cap i64)) -> (vec any) !ffi
+    (if (null ps) (vec (cu/AD_OK) wm uniq)
+      (let* ((k (car (car ps))) (v (cdr (car ps))))
+        (if (or (not (pairp v)) (not (eq (car v) 'jstr)) (not (vl/ad-safe-basename? (cdr v))))
+          (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "unsafe shard filename in index") '() uniq)
+          (let* ((fn (cdr v)) (seen (map-has sm fn)))
+            (parse-wmap-go (cdr ps) (cons (cons k fn) wm)
+                           (if seen sm (map-put sm fn t)) (if seen uniq (cons fn uniq)) err cap))))))
+
+  ;; Opens all unique shards named in shard index JSON in O(S) -> (vec rc shard-map-by-name opened-list).
+  (def- open-shards-go ((dfd i64) (names (list str)) (acc (map str any)) (sfs (list any)) (err int) (cap i64)) -> (vec any) !ffi
+    (if (null names) (vec (cu/AD_OK) acc sfs)
+      (let ((sr (ad-open-safetensors-in-dir dfd (car names) err cap)))
+        (if (not (fx= (at sr 0) 0)) (vec (at sr 0) acc sfs)
+          (let ((sf (at sr 1)))
+            (open-shards-go dfd (cdr names) (map-put acc (car names) sf) (cons sf sfs) err cap))))))
+
+  ;; Closes all opened shards in a shard-map-by-name or archive.
+  (def- close-shard-list ((xs (list any))) -> i64 !ffi
+    (if (null xs) 0 (progn (ad-close-st-file (car xs)) (close-shard-list (cdr xs)))))
+
+  ;; Builds unified tensor index map (name -> (cons sf entry)) for a sharded component.
+  (def- build-sharded-idx ((wm (list any)) (smap (map str any)) (idx (map str any)) (err int) (cap i64)) -> (vec any) !ffi
+    (if (null wm) (vec (cu/AD_OK) idx)
+      (let* ((k (car (car wm))) (sn (cdr (car wm))) (sf (map-get smap sn)) (f (ad-st-find sf k)))
+        (if (not (car f))
+          (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "missing tensor in shard: " k)) idx)
+          (build-sharded-idx (cdr wm) smap (map-put idx k (cons sf (cdr f))) err cap)))))
+
+  ;; Opens a single-file or multi-shard ComponentArchive -> (vec rc (vec shard-list index-map single-sf-or-nil)).
+  ;; Single-file archives reuse sf's existing tensor map in O(1) without rebuilding or sorting keys.
+  (def ad-open-component-archive ((rfd i64) (sub str) (single str) (idx-leaf str) (err int) (cap i64)) -> (vec any) !ffi
+    (let ((sr (vl/ad-open-subdir-nofollow rfd sub err cap)))
+      (if (not (fx= (car sr) 0))
+        (vec (car sr) nil)
+        (let* ((cfd (cdr sr))
+               (sel (vl/ad-select-archive-unambiguous cfd sub single idx-leaf err cap)))
+          (cond
+            ((not (fx= (car sel) 0))
+             (progn (cu/c-close cfd) (vec (car sel) nil)))
+            ((cdr sel)
+             (let ((st (ad-open-safetensors-in-dir cfd single err cap)))
+               (cu/c-close cfd)
+               (if (not (fx= (at st 0) 0)) (vec (at st 0) nil)
+                 (let ((sf (at st 1)))
+                   (vec (cu/AD_OK) (vec (list sf) (at sf 4) sf))))))
+            (t
+             (let ((jr (read-json-in-dir cfd idx-leaf err cap)))
+               (if (not (fx= (at jr 0) 0)) (progn (cu/c-close cfd) (vec (at jr 0) nil))
+                 (let ((wmv (js/ad-jobj-get (at jr 1) "weight_map")))
+                   (if (or (not (car wmv)) (not (pairp (cdr wmv))) (not (eq (car (cdr wmv)) 'jobj)) (null (js/ad-jobj-pairs (cdr wmv))))
+                     (progn (cu/c-close cfd)
+                            (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "missing weight_map") nil))
+                     (let ((wr (parse-wmap-go (js/ad-jobj-pairs (cdr wmv)) '() (map) '() err cap)))
+                       (if (not (fx= (at wr 0) 0)) (progn (cu/c-close cfd) (vec (at wr 0) nil))
+                         (let ((os (open-shards-go cfd (at wr 2) (map) '() err cap)))
+                           (cu/c-close cfd)
+                           (if (not (fx= (at os 0) 0))
+                             (progn (close-shard-list (at os 2)) (vec (at os 0) nil))
+                             (let ((bi (build-sharded-idx (at wr 1) (at os 1) (map) err cap)))
+                               (if (not (fx= (at bi 0) 0))
+                                 (progn (close-shard-list (at os 2)) (vec (at bi 0) nil))
+                                 (vec (cu/AD_OK) (vec (at os 2) (at bi 1) nil))))))))))))))))))
+
+  ;; Closes all shard descriptors in a ComponentArchive.
+  (def ad-close-component-archive ((ar any)) -> i64 !ffi
+    (if (not (null ar)) (close-shard-list (at ar 0))) 0)
+
+  ;; True iff tensor name exists in archive ar.
+  (def ad-ar-has? ((ar any) (name str)) -> bool (map-has (at ar 1) name))
+
+  ;; Compares two integer shape lists for exact equality.
+  (def- shape-eq? ((a (list i64)) (b (list i64))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((not (fx= (car a) (car b))) nil)
+      (t (shape-eq? (cdr a) (cdr b)))))
+
+  ;; Converts n F32 elements from src to BF16 RNE in dst.
+  (def- f32->bf16-go ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-u16 dst (fx* i 2) (cu/ad-f32->bf16-rne (ffi-read-u32 src (fx* i 4))))
+        (f32->bf16-go src dst (fx+ i 1) n))))
+
+  ;; Reads tensor name (expected BF16 or F32) into caller-owned BF16 C buffer dst of exact shape.
+  (def ad-ar-read-bf16 ((ar any) (name str) (exp-shape (list i64)) (dst int) (nel i64) (err int) (cap i64)) -> i64 !ffi
+    (if (not (map-has (at ar 1) name))
+      (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "missing required tensor: " name))
+      (let* ((ssf (at ar 2))
+             (raw (map-get (at ar 1) name))
+             (sf (if (null ssf) (car raw) ssf))
+             (e (if (null ssf) (cdr raw) raw))
+             (dt (at e 1)))
+        (cond
+          ((not (shape-eq? (at e 3) exp-shape))
+           (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "tensor shape mismatch: " name)))
+          ((fx= dt (ST_BF16)) (ad-read-tensor-bytes sf e dst err cap))
+          ((fx= dt (ST_F32))
+           (let ((tmp (cu/c-calloc nel 4)))
+             (if (= tmp 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM reading F32 weight")
+               (let ((rc (ad-read-tensor-bytes sf e tmp err cap)))
+                 (if (fx= rc 0) (f32->bf16-go tmp dst 0 nel))
+                 (cu/c-free tmp) rc))))
+          (t (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "unsupported weight dtype: " name)))))))
+
+  ;; Extracts exact-length i32 array from JSON object key -> (pair bool (list i64)).
+  (def- parse-i32-arr ((xs (list any)) (acc (list i64))) -> (pair bool (list i64))
+    (if (null xs) (cons t (reverse acc))
+      (let ((v (car xs)))
+        (if (and (pairp v) (eq (car v) 'jint) (fx>= (cdr v) -2147483648) (fx<= (cdr v) 2147483647))
+          (parse-i32-arr (cdr xs) (cons (cdr v) acc))
+          (cons nil '())))))
+
+  (def- jobj-i32-arr ((obj any) (k str) (want-n i64)) -> (pair bool (list i64))
+    (let ((p (js/ad-jobj-get obj k)))
+      (if (and (car p) (pairp (cdr p)) (eq (car (cdr p)) 'jarr) (fx= (len (cdr (cdr p))) want-n))
+        (parse-i32-arr (cdr (cdr p)) '()) (cons nil '()))))
+
+  ;; Validates FLUX_1_V1 model configs (transformer, vae, scheduler, optional text_encoder/text_encoder_2) into mc.
+  (def- validate-flux-cfg ((rfd i64) (jxf any) (jvae any) (jsch any) (load-te i64) (mc int) (err int) (cap i64)) -> i64 !ffi
+    (let* ((nl (js/ad-jobj-i32 jxf "num_layers" t 0)) (nsl (js/ad-jobj-i32 jxf "num_single_layers" t 0))
+           (nh (js/ad-jobj-i32 jxf "num_attention_heads" t 0)) (hd (js/ad-jobj-i32 jxf "attention_head_dim" t 0))
+           (ic (js/ad-jobj-i32 jxf "in_channels" t 0)) (jd (js/ad-jobj-i32 jxf "joint_attention_dim" t 0))
+           (pd (js/ad-jobj-i32 jxf "pooled_projection_dim" t 0)) (ps (js/ad-jobj-i32 jxf "patch_size" nil 1))
+           (ge (js/ad-jobj-bool jxf "guidance_embeds" nil 0)) (rp (jobj-i32-arr jxf "axes_dims_rope" 3))
+           (vlc (js/ad-jobj-i32 jvae "latent_channels" t 0)) (vlp (js/ad-jobj-i32 jvae "layers_per_block" t 0))
+           (vgr (js/ad-jobj-i32 jvae "norm_num_groups" t 0)) (vpq (js/ad-jobj-bool jvae "use_post_quant_conv" nil 1))
+           (vsc (js/ad-jobj-f64 jvae "scaling_factor" nil 0.3611)) (vsh (js/ad-jobj-f64 jvae "shift_factor" nil 0.0))
+           (boc (jobj-i32-arr jvae "block_out_channels" 4))
+           (dyn (js/ad-jobj-bool jsch "use_dynamic_shifting" nil 0))
+           (bsq (js/ad-jobj-i32 jsch "base_image_seq_len" nil 256)) (msq (js/ad-jobj-i32 jsch "max_image_seq_len" nil 4096))
+           (ntr (js/ad-jobj-i32 jsch "num_train_timesteps" nil 1000))
+           (sh (js/ad-jobj-f64 jsch "shift" nil 1.0)) (bsh (js/ad-jobj-f64 jsch "base_shift" nil 0.5))
+           (msh (js/ad-jobj-f64 jsch "max_shift" nil 1.15)))
+      (cond
+        ((or (not (car nl)) (not (car nsl)) (not (car nh)) (not (car hd)) (not (car ic))
+             (not (car jd)) (not (car pd)) (not (car ps)) (not (car ge)) (not (car rp))
+             (fx< (cdr nl) 1) (fx> (cdr nl) 64) (fx< (cdr nsl) 0) (fx> (cdr nsl) 64)
+             (not (fx= (cdr nh) 24)) (not (fx= (cdr hd) 128)) (not (fx= (cdr ic) 64))
+             (not (fx= (cdr jd) 4096)) (not (fx= (cdr pd) 768)) (not (fx= (cdr ps) 1))
+             (not (shape-eq? (cdr rp) (list 16 56 56))))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "FLUX transformer/config.json mismatch"))
+        ((or (not (car vlc)) (not (car vlp)) (not (car vgr)) (not (car vpq)) (not (car vsc))
+             (not (car vsh)) (not (car boc)) (not (fx= (cdr vlc) 16)) (not (fx= (cdr vlp) 2))
+             (not (fx= (cdr vgr) 32)) (not (shape-eq? (cdr boc) (list 128 256 512 512)))
+             (not (cu/ad-f64->f32-ok (cdr vsc))) (not (cu/ad-f64->f32-ok (cdr vsh)))
+             (let ((vsc-f (cu/ad-u32->f32 (cu/ad-f32->u32 (cdr vsc)))))
+               (or (not (f64> vsc-f 0.0)) (not (cu/ad-f64->f32-ok (/ 1.0 vsc-f))))))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "FLUX vae/config.json mismatch"))
+        ((or (not (car dyn)) (not (car bsq)) (not (car msq)) (not (car ntr))
+             (not (car sh)) (not (car bsh)) (not (car msh))
+             (if (not (fx= (cdr dyn) 0)) (or (fx<= (cdr bsq) 0) (fx<= (cdr msq) (cdr bsq)))
+               (or (f64< (cdr sh) 1.0) (f64> (cdr sh) 64.0))))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "FLUX scheduler_config.json invalid"))
+        (t
+         (ffi-write-i32 mc 16 (cdr nl)) (ffi-write-i32 mc 20 (cdr nsl)) (ffi-write-i32 mc 24 24)
+         (ffi-write-i32 mc 28 128) (ffi-write-i32 mc 32 3072) (ffi-write-i32 mc 36 64)
+         (ffi-write-i32 mc 40 64) (ffi-write-i32 mc 44 1) (ffi-write-i32 mc 48 128)
+         (ffi-write-i32 mc 52 4096) (ffi-write-i32 mc 56 768)
+         (ffi-write-i32 mc 60 16) (ffi-write-i32 mc 64 56) (ffi-write-i32 mc 68 56)
+         (ffi-write-i32 mc 72 (cdr ge)) (ffi-write-i32 mc 76 0) (ffi-write-i32 mc 80 16)
+         (ffi-write-i32 mc 84 128) (ffi-write-i32 mc 88 256) (ffi-write-i32 mc 92 512) (ffi-write-i32 mc 96 512)
+         (ffi-write-i32 mc 100 2) (ffi-write-i32 mc 104 32) (ffi-write-i32 mc 108 (cdr vpq))
+         (ffi-write-i32 mc 112 49408) (ffi-write-i32 mc 116 768) (ffi-write-i32 mc 120 12)
+         (ffi-write-i32 mc 124 12) (ffi-write-i32 mc 128 77) (ffi-write-i32 mc 132 2)
+         (ffi-write-i32 mc 136 32128) (ffi-write-i32 mc 140 4096) (ffi-write-i32 mc 144 10240)
+         (ffi-write-i32 mc 148 24) (ffi-write-i32 mc 152 64) (ffi-write-i32 mc 156 32)
+         (ffi-write-i32 mc 160 (cdr dyn)) (ffi-write-i32 mc 164 (cdr bsq)) (ffi-write-i32 mc 168 (cdr msq))
+         (ffi-write-i32 mc 172 (cdr ntr)) (ffi-write-f32 mc 176 0.000001)
+         (ffi-write-f32 mc 180 (cdr vsc)) (ffi-write-f32 mc 184 (cdr vsh))
+         (ffi-write-f64 mc 192 (cdr sh)) (ffi-write-f64 mc 200 (cdr bsh)) (ffi-write-f64 mc 208 (cdr msh))
+         (if (fx= load-te 0) (cu/AD_OK)
+           (let ((t1 (vl/ad-open-subdir-nofollow rfd "text_encoder" err cap)))
+             (if (not (fx= (car t1) 0)) (car t1)
+               (let ((t2 (vl/ad-open-subdir-nofollow rfd "text_encoder_2" err cap)))
+                 (if (not (fx= (car t2) 0)) (progn (cu/c-close (cdr t1)) (car t2))
+                   (let ((j1 (read-json-in-dir (cdr t1) "config.json" err cap))
+                         (j2 (read-json-in-dir (cdr t2) "config.json" err cap)))
+                     (cu/c-close (cdr t1)) (cu/c-close (cdr t2))
+                     (cond
+                       ((not (fx= (at j1 0) 0)) (at j1 0))
+                       ((not (fx= (at j2 0) 0)) (at j2 0))
+                       (t
+                        (let ((cv (js/ad-jobj-i32 (at j1 1) "vocab_size" t 0))
+                              (ch (js/ad-jobj-i32 (at j1 1) "hidden_size" t 0))
+                              (cl (js/ad-jobj-i32 (at j1 1) "num_hidden_layers" t 0))
+                              (cn (js/ad-jobj-i32 (at j1 1) "num_attention_heads" t 0))
+                              (cm (js/ad-jobj-i32 (at j1 1) "max_position_embeddings" t 0))
+                              (ce (js/ad-jobj-i32 (at j1 1) "eos_token_id" nil 2))
+                              (tv (js/ad-jobj-i32 (at j2 1) "vocab_size" t 0))
+                              (td (js/ad-jobj-i32 (at j2 1) "d_model" t 0))
+                              (tf (js/ad-jobj-i32 (at j2 1) "d_ff" t 0))
+                              (tl (js/ad-jobj-i32 (at j2 1) "num_layers" t 0))
+                              (tn (js/ad-jobj-i32 (at j2 1) "num_heads" t 0))
+                              (tb (js/ad-jobj-i32 (at j2 1) "relative_attention_num_buckets" nil 32)))
+                          (if (or (not (car cv)) (not (fx= (cdr cv) 49408)) (not (car ch)) (not (fx= (cdr ch) 768))
+                                  (not (car cl)) (not (fx= (cdr cl) 12)) (not (car cn)) (not (fx= (cdr cn) 12))
+                                  (not (car cm)) (not (fx= (cdr cm) 77)) (not (car ce))
+                                  (not (car tv)) (not (fx= (cdr tv) 32128)) (not (car td)) (not (fx= (cdr td) 4096))
+                                  (not (car tf)) (not (fx= (cdr tf) 10240)) (not (car tl)) (not (fx= (cdr tl) 24))
+                                  (not (car tn)) (not (fx= (cdr tn) 64)) (not (car tb)) (not (fx= (cdr tb) 32)))
+                            (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "CLIP/T5 config mismatch")
+                            (progn (ffi-write-i32 mc 132 (cdr ce)) (cu/AD_OK))))))))))))))))
+
+  ;; Validates DIT_XL_2_256_V1 model configs into mc.
+  (def- validate-dit-cfg ((jxf any) (jvae any) (jsch any) (mc int) (err int) (cap i64)) -> i64 !ffi
+    (let* ((nl (js/ad-jobj-i32 jxf "num_layers" t 0)) (nh (js/ad-jobj-i32 jxf "num_attention_heads" t 0))
+           (hd (js/ad-jobj-i32 jxf "attention_head_dim" t 0)) (ic (js/ad-jobj-i32 jxf "in_channels" t 0))
+           (oc (js/ad-jobj-i32 jxf "out_channels" t 0)) (ps (js/ad-jobj-i32 jxf "patch_size" t 0))
+           (ss (js/ad-jobj-i32 jxf "sample_size" t 0)) (nc (js/ad-jobj-i32 jxf "num_embeds_ada_norm" t 0))
+           (eps (js/ad-jobj-f64 jxf "norm_eps" nil 0.00001))
+           (vlc (js/ad-jobj-i32 jvae "latent_channels" t 0)) (vlp (js/ad-jobj-i32 jvae "layers_per_block" t 0))
+           (vgr (js/ad-jobj-i32 jvae "norm_num_groups" t 0)) (vpq (js/ad-jobj-bool jvae "use_post_quant_conv" nil 1))
+           (vsc (js/ad-jobj-f64 jvae "scaling_factor" nil 0.18215)) (vsh (js/ad-jobj-f64 jvae "shift_factor" nil 0.0))
+           (boc (jobj-i32-arr jvae "block_out_channels" 4))
+           (ntr (js/ad-jobj-i32 jsch "num_train_timesteps" nil 1000)))
+      (cond
+        ((or (not (car nl)) (not (car nh)) (not (car hd)) (not (car ic)) (not (car oc))
+             (not (car ps)) (not (car ss)) (not (car nc)) (not (car eps))
+             (fx< (cdr nl) 1) (fx> (cdr nl) 64) (not (fx= (cdr nh) 16)) (not (fx= (cdr hd) 72))
+             (not (fx= (cdr ic) 4)) (not (fx= (cdr oc) 8)) (not (fx= (cdr ps) 2))
+             (not (fx= (cdr ss) 32)) (not (fx= (cdr nc) 1000)))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "DiT transformer/config.json mismatch"))
+        ((or (not (car vlc)) (not (car vlp)) (not (car vgr)) (not (car vpq)) (not (car vsc))
+             (not (car vsh)) (not (car boc)) (not (fx= (cdr vlc) 4)) (not (fx= (cdr vlp) 2))
+             (not (fx= (cdr vgr) 32)) (not (shape-eq? (cdr boc) (list 128 256 512 512)))
+             (not (cu/ad-f64->f32-ok (cdr eps))) (not (f64> (cu/ad-u32->f32 (cu/ad-f32->u32 (cdr eps))) 0.0))
+             (not (cu/ad-f64->f32-ok (cdr vsc))) (not (cu/ad-f64->f32-ok (cdr vsh)))
+             (let ((vsc-f (cu/ad-u32->f32 (cu/ad-f32->u32 (cdr vsc)))))
+               (or (not (f64> vsc-f 0.0)) (not (cu/ad-f64->f32-ok (/ 1.0 vsc-f))))))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "DiT vae/config.json mismatch"))
+        ((or (not (car ntr)) (not (fx= (cdr ntr) 1000)))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "DiT scheduler requires num_train_timesteps=1000"))
+        (t
+         (ffi-write-i32 mc 16 (cdr nl)) (ffi-write-i32 mc 20 0) (ffi-write-i32 mc 24 16)
+         (ffi-write-i32 mc 28 72) (ffi-write-i32 mc 32 1152) (ffi-write-i32 mc 36 4)
+         (ffi-write-i32 mc 40 8) (ffi-write-i32 mc 44 2) (ffi-write-i32 mc 48 32)
+         (ffi-write-i32 mc 76 1000) (ffi-write-i32 mc 80 4)
+         (ffi-write-i32 mc 84 128) (ffi-write-i32 mc 88 256) (ffi-write-i32 mc 92 512) (ffi-write-i32 mc 96 512)
+         (ffi-write-i32 mc 100 2) (ffi-write-i32 mc 104 32) (ffi-write-i32 mc 108 (cdr vpq))
+         (ffi-write-i32 mc 172 1000) (ffi-write-f32 mc 176 (cdr eps))
+         (ffi-write-f32 mc 180 (cdr vsc)) (ffi-write-f32 mc 184 (cdr vsh))
+         (ffi-write-f64 mc 192 1.0) (ffi-write-f64 mc 200 0.0) (ffi-write-f64 mc 208 0.0)
+         (cu/AD_OK)))))
+
+  ;; Loads & validates configs from an already-opened root dirfd rfd into AdModelConfig mc.
+  (def ad-load-validate-model-config-fd ((rfd i64) (arch i64) (qmode i64) (load-te i64) (mc int) (err int) (cap i64)) -> i64 !ffi
+    (cond
+      ((or (fx< rfd 0) (= mc 0)) (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "invalid root fd or out_cfg"))
+      ((and (not (fx= arch (cu/AD_ARCH_FLUX))) (not (fx= arch (cu/AD_ARCH_DIT))))
+       (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "unsupported arch"))
+      ((fx= qmode (cu/AD_QUANT_W4A16)) (cu/ad-set-err-buf err cap (cu/AD_ERR_UNSUPPORTED) "W4A16 deferred post-v1"))
+      ((not (fx= qmode (cu/AD_QUANT_BF16))) (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "unsupported quant_mode"))
+      ((and (not (fx= load-te 0)) (not (fx= load-te 1)))
+       (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "load_text_encoders must be 0 or 1"))
+      (t
+       (let* ((d1 (vl/ad-open-subdir-nofollow rfd "transformer" err cap))
+              (d2 (if (fx= (car d1) 0) (vl/ad-open-subdir-nofollow rfd "vae" err cap) (cons (car d1) -1)))
+              (d3 (if (fx= (car d2) 0) (vl/ad-open-subdir-nofollow rfd "scheduler" err cap) (cons (car d2) -1)))
+              (res
+                (if (not (fx= (car d3) 0)) (car d3)
+                  (let ((j1 (read-json-in-dir (cdr d1) "config.json" err cap))
+                        (j2 (read-json-in-dir (cdr d2) "config.json" err cap))
+                        (j3 (read-json-in-dir (cdr d3) "scheduler_config.json" err cap)))
+                    (cond
+                      ((not (fx= (at j1 0) 0)) (at j1 0))
+                      ((not (fx= (at j2 0) 0)) (at j2 0))
+                      ((not (fx= (at j3 0) 0)) (at j3 0))
+                      (t
+                       (cu/c-memset mc 0 224)
+                       (ffi-write-i32 mc 0 (cu/AD_ABI_VERSION))
+                       (ffi-write-i32 mc 4 arch) (ffi-write-i32 mc 8 qmode)
+                       (ffi-write-i32 mc 12 (if (fx= arch (cu/AD_ARCH_FLUX)) load-te 0))
+                       (if (fx= arch (cu/AD_ARCH_FLUX))
+                         (validate-flux-cfg rfd (at j1 1) (at j2 1) (at j3 1) load-te mc err cap)
+                         (validate-dit-cfg (at j1 1) (at j2 1) (at j3 1) mc err cap))))))))
+         (if (fx>= (cdr d3) 0) (cu/c-close (cdr d3)))
+         (if (fx>= (cdr d2) 0) (cu/c-close (cdr d2)))
+         (if (fx>= (cdr d1) 0) (cu/c-close (cdr d1)))
+         res))))
+
+  ;; Loads & validates transformer/vae/scheduler/(text_encoder*) JSON configs into AdModelConfig mc.
+  (def ad-load-validate-model-config ((mdir str) (arch i64) (qmode i64) (load-te i64) (mc int) (err int) (cap i64)) -> i64 !ffi
+    (cond
+      ((= mc 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "out_cfg is null"))
+      ((and (not (fx= arch (cu/AD_ARCH_FLUX))) (not (fx= arch (cu/AD_ARCH_DIT))))
+       (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "unsupported arch"))
+      ((fx= qmode (cu/AD_QUANT_W4A16)) (cu/ad-set-err-buf err cap (cu/AD_ERR_UNSUPPORTED) "W4A16 deferred post-v1"))
+      ((not (fx= qmode (cu/AD_QUANT_BF16))) (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "unsupported quant_mode"))
+      ((and (not (fx= load-te 0)) (not (fx= load-te 1)))
+       (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "load_text_encoders must be 0 or 1"))
+      (t
+       (let ((r0 (vl/ad-open-root-dir mdir err cap)))
+         (if (not (fx= (car r0) 0)) (car r0)
+           (let ((res (ad-load-validate-model-config-fd (cdr r0) arch qmode load-te mc err cap)))
+             (cu/c-close (cdr r0)) res)))))))
