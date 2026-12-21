@@ -38,7 +38,8 @@
           chacha20-poly1305-seal-sw chacha20-poly1305-open-sw
           x25519 x25519-base
           ed25519-public-key ed25519-sign ed25519-verify ed25519-point-status
-          Ed25519Key ed25519key-pub ed25519-expand-key ed25519-sign-expanded)
+          Ed25519Key ed25519key-pub ed25519-expand-key ed25519-sign-expanded
+          Ed25519PubBind ed25519-pub-bind ed25519-pub-bind-bytes ed25519-pub-bind-ct-eq ed25519-sign-pub-bind)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Constant-time comparison, low-level byte helpers and strict codecs
@@ -1331,6 +1332,53 @@
   ;; Sign msg with a precomputed key: the same signature as ed25519-sign with one base-point multiplication, not two.
   (def ed25519-sign-expanded ((k Ed25519Key) (msg str)) -> str
     (ed-sign-core (ed25519key-a k) (ed25519key-prefix k) (ed25519key-pub k) msg))
+
+  ;; Public-only binding of an Ed25519 public key to a keyed SHA-256 commitment over (salt32, seed32, pub32).
+  ;; Zero private key material is stored (neither seed, scalar a, nor nonce prefix); no constructor is exported,
+  ;; and committing pub alongside (salt, seed) prevents forged-vector pubkey-substitution attacks at the signing boundary.
+  (struct Ed25519PubBind (seed-commit str) (pub str))
+
+  ;; Fixed-length domain-separated SHA-256 commitment binding (salt32, seed32, pub32): 117 B (2 SHA-256 blocks).
+  (def- ed-bound-commit ((salt str) (seed str) (pub str)) -> str
+    (sha256 (cat "alien.ed25519.pub.v1" (bytes-byte 0) salt seed pub)))
+
+  ;; Derive an Ed25519 public key from a 32-byte seed and bind it cryptographically to (salt32, seed32, pub32).
+  (def ed25519-pub-bind ((salt str) (seed str)) -> (res/Result Ed25519PubBind str)
+    (cond
+      ((not (fx= (len salt) 32)) (res/Err "crypto: ed25519 bind salt must be 32 bytes"))
+      ((not (fx= (len seed) 32)) (res/Err "crypto: ed25519 seed must be 32 bytes"))
+      (t
+       (let* ((exp (ed-expand-seed seed))
+              (pub (ed-base-encode5 (car exp))))
+         (res/Ok (make-ed25519pubbind (ed-bound-commit salt seed pub) pub))))))
+
+  ;; Return the 32-byte public key stored in bp.
+  (def ed25519-pub-bind-bytes ((bp Ed25519PubBind)) -> str
+    (ed25519pubbind-pub bp))
+
+  ;; Constant-time equality over both fixed-width 32-byte fields (seed-commit and pub) without boundary shift or early exit.
+  (def ed25519-pub-bind-ct-eq ((a Ed25519PubBind) (b Ed25519PubBind)) -> bool
+    (let ((ca (ed25519pubbind-seed-commit a)) (cb (ed25519pubbind-seed-commit b))
+          (pa (ed25519pubbind-pub a)) (pb (ed25519pubbind-pub b)))
+      (if (and (fx= (len ca) 32) (fx= (len cb) 32) (fx= (len pa) 32) (fx= (len pb) 32))
+        (let ((eq-c (if (ct-eq ca cb) 1 0))
+              (eq-p (if (ct-eq pa pb) 1 0)))
+          (fx= (fxand eq-c eq-p) 1))
+        nil)))
+
+  ;; Sign msg with a 32-byte seed reusing its cryptographically bound public key bp (one base-point mul, not two).
+  ;; Fails closed in constant time if (salt, seed, pub) does not match bp's SHA-256 commitment.
+  (def ed25519-sign-pub-bind ((bp Ed25519PubBind) (salt str) (seed str) (msg str)) -> (res/Result str str)
+    (let ((pub (ed25519pubbind-pub bp)))
+      (cond
+        ((not (fx= (len salt) 32)) (res/Err "crypto: ed25519 bind salt must be 32 bytes"))
+        ((not (fx= (len seed) 32)) (res/Err "crypto: ed25519 seed must be 32 bytes"))
+        ((not (fx= (len pub) 32)) (res/Err "crypto: ed25519 bound public key mismatch"))
+        ((not (ct-eq (ed-bound-commit salt seed pub) (ed25519pubbind-seed-commit bp)))
+         (res/Err "crypto: ed25519 bound public key mismatch"))
+        (t
+         (let ((exp (ed-expand-seed seed)))
+           (res/Ok (ed-sign-core (car exp) (cdr exp) pub msg)))))))
 
   ;; Strictly verify an RFC 8032 Ed25519 signature, enforcing canonical S < L, canonical R/A, and non-torsion.
   (def ed25519-verify ((public-key str) (msg str) (signature str)) -> bool

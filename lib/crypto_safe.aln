@@ -30,17 +30,18 @@
   (import crypto_mldsa :as dsa)
   (import crypto_mlkem :as kem)
   (export Aead256Key GcmSiv256Key Aead256SlotKey GcmSiv256SlotKey Hmac256SlotKey RootSecretSlot
-          Ed25519SignKey Ed25519VerifyKey MlDsa65SignKey MlDsa65VerifyKey
+          Ed25519SignKey Ed25519VerifyKey Ed25519BoundPub MlDsa65SignKey MlDsa65VerifyKey
           HybridKemSecretKey HybridKemPublicKey AeadTx AeadRx AeadStream AeadOpenStream
           SafeKey key-ct-eq Subkey derive-subkey
           aead256-key gcm-siv256-key aead256-key-from-secret
           aead256-slot-key aead256-slot-key-derive aead256-slot-key-wipe!
           aead256-slot-stream-new aead256-slot-open-stream-new
-          gcm-siv256-slot-key gcm-siv256-slot-key-derive gcm-siv256-slot-seal gcm-siv256-slot-open gcm-siv256-slot-key-wipe!
+          gcm-siv256-slot-key gcm-siv256-slot-key-derive gcm-siv256-slot-seal gcm-siv256-slot-open gcm-siv256-slot-key-live-p gcm-siv256-slot-key-wipe!
           hmac256-slot-key hmac256-slot-key-derive hmac256-slot-tag-slot hmac256-slot-verify hmac256-slot-key-wipe!
           root-secret-slot root-secret-slot-from-kem root-secret-derive-aead256
           root-secret-derive-gcm-siv256 root-secret-derive-hmac256 root-secret-slot-wipe!
           ed25519-sign-key ed25519-verify-key ed25519-verify-key-of ed25519-verify-key-bytes sign-ed25519 verify-ed25519
+          ed25519-bind-pub ed25519-bound-pub-bytes sign-ed25519-bound
           mldsa65-sign-key mldsa65-verify-key mldsa65-verify-key-of mldsa65-verify-key-bytes sign-mldsa65 verify-mldsa65
           hybrid-kem-secret-key hybrid-kem-public-key hybrid-kem-public-key-of hybrid-kem-public-key-bytes
           hybrid-kem-encaps hybrid-kem-decaps
@@ -122,6 +123,8 @@
   (struct Ed25519SignKey (seed (fn () str)) (x (fn () c/Ed25519Key)))
   ;; A strictly decoded, non-torsion Ed25519 public key.
   (struct Ed25519VerifyKey (pub str))
+  ;; A public-only Ed25519 key bound via SHA-256 commitment to (salt32, seed32, pub32); zero private key material stored.
+  (struct Ed25519BoundPub (x c/Ed25519PubBind))
   ;; A FIPS 204 ML-DSA-65 signing key: its 32-byte seed xi and the pre-expanded key.
   (struct MlDsa65SignKey (xi (fn () str)) (x (fn () dsa/SigningKey)))
   ;; A length-checked, pre-expanded ML-DSA-65 public key.
@@ -145,6 +148,9 @@
   (impl (SafeKey Ed25519VerifyKey)
     (def key-ct-eq ((x Ed25519VerifyKey) (y Ed25519VerifyKey)) -> bool
       (c/ct-eq (ed25519verifykey-pub x) (ed25519verifykey-pub y))))
+  (impl (SafeKey Ed25519BoundPub)
+    (def key-ct-eq ((x Ed25519BoundPub) (y Ed25519BoundPub)) -> bool
+      (c/ed25519-pub-bind-ct-eq (ed25519boundpub-x x) (ed25519boundpub-x y))))
   (impl (SafeKey MlDsa65SignKey)
     (def key-ct-eq ((x MlDsa65SignKey) (y MlDsa65SignKey)) -> bool
       (c/ct-eq (funcall (mldsa65signkey-xi x)) (funcall (mldsa65signkey-xi y)))))
@@ -253,6 +259,20 @@
   ;; Strict RFC 8032 verification (canonical S, R and A, no torsion).
   (def verify-ed25519 ((vk Ed25519VerifyKey) (msg str) (sig str)) -> bool
     (c/ed25519-verify (ed25519verifykey-pub vk) msg sig))
+
+  ;; Derive an Ed25519 public key from a 32-byte seed and bind it via keyed SHA-256 to (salt32, seed32, pub32).
+  (def ed25519-bind-pub ((salt str) (seed str)) -> (res/Result Ed25519BoundPub str)
+    (match (c/ed25519-pub-bind salt seed)
+      ((res/Ok x) (res/Ok (make-ed25519boundpub x)))
+      ((res/Err e) (res/Err e))))
+
+  ;; The 32 public bytes of a cryptographically bound Ed25519 public key.
+  (def ed25519-bound-pub-bytes ((bp Ed25519BoundPub)) -> str
+    (c/ed25519-pub-bind-bytes (ed25519boundpub-x bp)))
+
+  ;; Deterministic RFC 8032 Ed25519 signature over msg using a 32-byte seed and its bound public key.
+  (def sign-ed25519-bound ((bp Ed25519BoundPub) (salt str) (seed str) (msg str)) -> (res/Result str str)
+    (c/ed25519-sign-pub-bind (ed25519boundpub-x bp) salt seed msg))
 
   ;; ML-DSA-65 signing key from a 32-byte seed xi.
   (def mldsa65-sign-key ((xi str)) -> (res/Result MlDsa65SignKey str)
@@ -471,6 +491,10 @@
         ((or (fx> n (siv-max)) (fx> (len aad) (siv-max))) (res/Err "aes256-gcm-siv: input exceeds 2^36 bytes"))
         (t (let ((pt (secret-slot-aead-open 4 (gcmsiv256slotkey-slot key) nonce aad ct-tag)))
              (if (stringp pt) (res/Ok pt) (res/Err "aes256-gcm-siv: authentication failed")))))))
+
+  ;; True iff k's underlying SecretSlot has not been wiped.
+  (def gcm-siv256-slot-key-live-p ((k GcmSiv256SlotKey)) -> bool
+    (and (fx> (gcmsiv256slotkey-slot k) 0) (secret-slot-live-p (gcmsiv256slotkey-slot k))))
 
   ;; Deterministically zeroize (store-rel + fence) and release a GcmSiv256SlotKey.
   (def gcm-siv256-slot-key-wipe! ((k GcmSiv256SlotKey)) -> bool
