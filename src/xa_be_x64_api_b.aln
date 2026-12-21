@@ -2758,6 +2758,12 @@
 ;; True when list `xs` has at least `n` elements in O(min(n, len)) bounded time (never walks the full tail).
 (def xa-list-has-n-p (xs (n i64)) -> bool
   (cond ((fx<= n 0) t) ((null xs) nil) (t (xa-list-has-n-p (cdr xs) (fx- n 1)))))
+;; Match optional `(1 rw rdst)` followed by `(34 rw shk)` at `xs`, returning `(list hmw rw rest)` or nil.
+(def xa-be-x64-lcf-match-shl (xs (rdst i64) (shk i64))
+  (let* ((hmw (and (pairp xs) (fx= (car (car xs)) 1) (fx= (nth 2 (car xs)) rdst)))
+         (rw (if hmw (nth 1 (car xs)) rdst)) (r (if hmw (cdr xs) xs)))
+    (if (and (pairp r) (fx= (car (car r)) 34) (fx= (nth 1 (car r)) rw) (equal (nth 2 (car r)) shk))
+      (list hmw rw (cdr r)) nil)))
 ;; Match cached-index sign-extending load `(120 ri A breg off) (22 ri lim) (5|6 "ae" _) [(0 _)*] (34 ri shk) (120 rv A ri disp)`.
 (def xa-be-x64-lcf-match-cld (xs)
   (if (not (xa-list-has-n-p xs 5)) nil
