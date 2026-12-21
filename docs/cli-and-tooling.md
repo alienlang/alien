@@ -69,7 +69,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make build/alien-compiler-selftest`:** Builds the on-demand Linux selftest compiler (`build/alien-compiler-selftest`) by combining [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) with the 19 compiler unit-selftest modules under [`tests/compiler/selftest/`](../tests/compiler/selftest/) (keeping selftest fixtures out of the shipped `build/alien-compiler` binary and Stage-1/2/3 bootstrap). Built automatically by `make test`, `make check`, Linux `make test-mt`, `alien-test`, and `tk/resolve-selftest-compiler` (override with `SELFTEST_COMPILER=/path/to/bin`; on macOS, selftests dispatch via [`tests/multi_target/darwin_portable_test.aln`](../tests/multi_target/darwin_portable_test.aln)).
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch.
 - **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 246 modules in `COMPILER_MODULES` (`226` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 247 modules in `COMPILER_MODULES` (`227` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core `alien-test` phases, core `lib/` suites, the full AlienDB runner, AlienDW, AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback `127.0.0.1` only, zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3 minutes wall time and ~1.5 GiB peak process RSS).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
@@ -522,6 +522,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--json`:** Emit machine-readable single-line JSON output and diagnostics.
 - **`--dry-run`:** Preview `--setup-git-diff` changes without writing Git config or `.gitattributes`.
 - **`--profile` / `--profile-json`:** Compile an instrumented ELF64 binary and pass `--profile` / `--profile-json` on run.
+- **`--pgo-profile <path>` (`--pgo-profile=<path>`):** Load a canonical `ALNPGO1` text profile or live `--profile-json` output (up to 4 MiB, fail closed on malformed, symlink, FIFO, or non-regular files and on non-PGO compilers) into an immutable out-of-band sidecar for `-O2` builds across x86-64, AArch64, and Wasm32 (`--bin`/`--out-elf`, `--run`, `--out-obj`, `--lib`, `--link-*`, `--emit-air-l`, `--acr`, `--verify-ir`). Drives AIR-H/M4b inlining priority, register-allocator spill weights, pre-Stage-3 Pettis-Hansen function ordering (before native codegen, plus Wasm32 user-only 3-tier shake ordering), and separate structural block-layout heuristics (native disjoint loop-triple ordering and Wasm32 SCFG Kahn tie-breaking) while guaranteeing `0 B` delta when unused or inactive; rejected without `-O2` and with `--profile*`, `--trace`, `--freestanding`, `--xao-cache`/`--auto-xao`, `--fast`/daemon, `--check-only`, `--sandbox`/`--safe-jit`, `--acr-coop`, `--acr --out-obj`, `--emit-air`, and `--emit-lib-rt` (see [`ALIEN-PGO-DESIGN.md`](ALIEN-PGO-DESIGN.md)).
+- **`--pgo-emit-marks <out>`:** Dedicated non-compile mode that captures structural FNV-1a-32 block marks (`b` records with unmeasured `-` weight slots, optionally preserving flat `f`/`c` records from `--pgo-profile`) and publishes atomically to `<out>` (mode `0600`, refusing symlinks, devices, and aliases to entry, imported, or profile inputs). Requires `--pgo-anchor <x64-m4b|a64|wasm32>` and `--file <src.aln>`; accepts optional `--lib-dir`, `--pgo-profile`, `--compiler`, `--no-macro-cache`, and `--json`.
+- **`--pgo-anchor <x64-m4b|a64|wasm32>`:** Select the production route anchor for `--pgo-emit-marks` (valid only with `--pgo-emit-marks`).
 - **`--trace <fn>`:** Trace calls to function `<fn>` (or `"*"` for all functions) during compiled execution.
 - **`--max-bytes <N>`:** Sandbox heap limit in bytes (defaults: `--eval-fast` `1048576`, `--sandbox`/`--safe-jit` `4194304`).
 - **`--max-steps <N>`:** Sandbox fuel/step limit (default: `1000000`).
@@ -685,7 +688,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod_mir.aln#L1265)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod_mir.aln#L1269)) accept the following runtime flags directly:
 
 - **`--call <fn>`:**
   - **Value / Range:** Exported function name
@@ -768,6 +771,30 @@ PATH="$PWD/build:$PATH" ./tools/scripts/alien-flamegraph.aln --check flame.svg -
 - **I/O and exit codes**:
   - `--in -` reads stdin (pipe into the binary printed by `build/alien-run --build-only tools/scripts/alien-flamegraph.aln`, since `alien-run` gives scripts empty stdin); `--out -` writes only SVG to stdout (incompatible with `--json`).
   - SVG and `--save` files write atomically and refuse symlinks. Exit codes: `0` success, `1` input/build/run error, `2` usage error.
+
+### Proof-Safe PGO Profile Tooling (`tools/scripts/alien-pgo-profile.aln`)
+
+[`tools/scripts/alien-pgo-profile.aln`](../tools/scripts/alien-pgo-profile.aln) is the zero-dependency pure-Alien converter, merger, strict `ALNPGO1` validator, and mark-emission wrapper for `--pgo-profile` (see [`ALIEN-PGO-DESIGN.md`](ALIEN-PGO-DESIGN.md)).
+
+```bash
+# Convert live --profile-json (including redirected stderr) or symbolized perf script to ALNPGO1
+PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --in run.prof.json --out app.alnpgo
+PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --bin build/app --in app.perf.script --out app.alnpgo
+
+# Merge same-unit raw runs linearly, normalize mixed units to unit=buckets, or bucket-max .alnpgo files
+PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --in run1.folded --in run2.folded --merge --out merged.alnpgo
+PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --in cyc.json --in calls.json --allow-mixed-units --out mix.alnpgo
+PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --in a.alnpgo --in b.alnpgo --approx-merge --out approx.alnpgo
+
+# Emit target-anchored structural block marks and strictly validate ALNPGO1 files
+PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --emit-marks app.aln --target x64-m4b --lib-dir lib --out marks.alnpgo
+PATH="$PWD/build:$PATH" ./tools/scripts/alien-pgo-profile.aln --validate marks.alnpgo
+```
+
+- **Supported inputs (`--in <path>`, repeatable):** Live `alien --profile-json` (including redirected stderr with `GC_COLLECTIONS=` or surrounding log lines, single document per file), `alien --profile`, `alien --trace`, folded stacks (`f` plus sampled co-occurrence `c` edges), `perf script` (symbolized via `--bin <elf>` `BTBL`/symtab), and `.alnpgo` (`--validate` and `--approx-merge`).
+- **Merging modes:** `--merge` performs saturating linear summation for matching units (failing closed on unit mismatch); `--allow-mixed-units` applies overflow-safe positive-preserving peak normalization emitting `unit=buckets`; `--approx-merge` performs commutative, associative bucket-max merging over `.alnpgo` files (retaining `b`/`e` records only when anchors and structural marks match).
+- **Mark emission (`--emit-marks <src.aln>`):** Delegates directly to `build/alien --pgo-emit-marks <out> --pgo-anchor <x64-m4b|a64|wasm32> --file <src.aln>` (forwarding `--lib-dir`, `--pgo-profile`, `--compiler`, and `--no-macro-cache`).
+- **Fail-closed I/O & publication:** Reads every input through a single `O_NOFOLLOW | O_NONBLOCK | REGONLY` descriptor enforcing `4 MiB` (`.alnpgo`/JSON/`--validate`), `64 MiB` (raw `perf script`/folded), and `256 MiB` (`--bin` ELF) caps while rejecting symlinks, FIFOs, control bytes, and mid-read size changes. Validates output against all `ALNPGO1` caps before publishing atomically (mode `0600`) and refuses symlinks, non-regular destinations, and aliases to any input or `--bin` ELF.
 
 ---
 
@@ -1228,6 +1255,9 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Parallelism & Tier Knobs:** `MEDIA_TIER=full`, `ALIEN_MEDIA_DEPS_DIR`
 - **`make test-browser`:**
   - **Runner / Behavior:** `tests/browser/run_browser_tests.aln` (security, corpus, fuzz, wasm32, live loopback)
+  - **Parallelism & Tier Knobs:** none
+- **`make test-pgo`:**
+  - **Runner / Behavior:** `tests/pgo/run_pgo_tests.aln` (Proof-Safe PGO T1-T6 verification suite covering zero-delta inactive and neutral controls, fail-closed Class A parser and CLI rejection plus mutation fuzzing, Layer 1/2A/2B/3 independent verification, runtime exclusion, consumer and Pettis-Hansen scaling, `--pgo-emit-marks` real AIR-L opcode buckets and Tier-1/2/3 binding, and `tools/scripts/alien-pgo-profile.aln` converter/security matrix)
   - **Parallelism & Tier Knobs:** none
 - **`make test-ml-cpu`:**
   - **Runner / Behavior:** `tests/ml/run_ml_tests.aln --fast cpu` (`m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode matrix; `pure_gpu` runs M31 lint fixtures, `gen_unicode_tables.aln --check`, and [`ext/ml/fsm`](../ext/ml/fsm/) `test test-adversarial fuzz`), then [`tests/ml/m15_model_detect_and_size_test.aln`](../tests/ml/m15_model_detect_and_size_test.aln) (the `lib/ml/model_detect.aln` model auto-detector and the size ratchet), `tools/scripts/check-ml-rt-size.aln --check` (per-header, embedded-PTX, and `alien-ml-rt` / `libalien_ml_rt.so` byte budgets: 12 MiB for packed-PTX builds, the legacy budget for unpacked ones; `--require-packed`, passed when `ML_RT_PACK_PTX=1`, fails an unpacked build; `--lib PATH` overrides the library path, and an artifact that is not built is a `[SKIP]`), and `tools/scripts/check-pure-aln-gpu.aln --check` (Pure-Alien GPU PTX retirement freeze & anti-smuggling lint gate; standalone `make check-pure-aln-gpu`)

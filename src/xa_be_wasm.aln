@@ -2511,18 +2511,18 @@
                (xa-be-wasm-fns-have-ffi-p (xa-air-mod-funcs l1)))
         (xa-air-opt-no-sb2-mod l1)
         l1))))
-
 ;; Dispatch Wasm32 function shaking, compact ordering, and `--wasm-compact` 2-pass ICF (with exact `-g` rows when `dbg` is set).
 ;; Returns `(list funcs remap dbg-rows dbg-lmaps name-remap)` so `--wasm-strip` only omits the custom `"name"` section.
-(def- xa-be-wasm-shake-dispatch (fs nimp shk-roots exp-fidxs all-nms dbg mc)
+(def- xa-be-wasm-shake-dispatch (fs nimp r0-end r1-end shk-roots exp-fidxs all-nms dbg mc)
   (cond
     ((xa-be-wasm-o mc "compact")
-     (xa-be-wasm-shake-compact-icf fs nimp shk-roots exp-fidxs all-nms (not (null dbg))))
+     (xa-be-wasm-shake-compact-icf-pgo fs nimp r0-end r1-end shk-roots exp-fidxs all-nms (not (null dbg)) (xa-cmod-pgo (get mc "cmod"))))
     ((not (null dbg))
-     (let ((r (xa-obj-wasm-pp-shake-dbg fs nimp shk-roots)))
+     (let ((r (xa-obj-wasm-pp-shake-dbg-pgo fs nimp r0-end r1-end shk-roots all-nms (xa-cmod-pgo (get mc "cmod")))))
        (list (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 1 r))))
-    (t (let ((r (xa-obj-wasm-pp-shake fs nimp shk-roots))) (list (car r) (cdr r) nil nil (cdr r))))))
-
+    (t
+     (let ((r (xa-obj-wasm-pp-shake-pgo fs nimp r0-end r1-end shk-roots all-nms (xa-cmod-pgo (get mc "cmod")))))
+       (list (car r) (cdr r) nil nil (cdr r))))))
 ;; Shake unreferenced globals when `shake-p` is set, unless DWARF debug rows need stable >128-global ULEB widths.
 (def xa-be-wasm-shake-globals (memlim ffi-base ffi-limit mc funcs exports dbg shake-p)
   (let ((gs (xa-be-wasm-globals memlim ffi-base ffi-limit mc)))
@@ -2554,8 +2554,8 @@
          (rfns (nth 0 rt-built)) (own-fns (nth 1 rt-built)) (rt-dm (nth 2 rt-built))
          (rt-lbl-map (nth 3 rt-built)) (rt-mod-data (nth 4 rt-built))
          (caps (nth 5 rt-built)) (bclo-refs1 (nth 6 rt-built))
-         (cmod1 (if (null rt-mod-data) cmod (xa-air-preintern-data-loop rt-mod-data cmod)))
-         (ufns (xa-air-mod-funcs lmod2))
+         (cmod1 (xa-pgo-cmod-with-noguard (if (null rt-mod-data) cmod (xa-air-preintern-data-loop rt-mod-data cmod)) (xa-air-mod-funcs lmod2)))
+         (ufns (xa-pgo-order-air-fns-pin (xa-air-mod-funcs lmod2) (xa-cmod-pgo cmod1) (if (xa-pgo-replay-p (xa-cmod-pgo cmod1)) (xa-pgo-invert-map (cdr wl-pr)) nil) top-fn))
          (otel-wasi-p (and wasi (xa-cmod-otel-p cmod)))
          ;; imports
          (wasi-imps (xa-be-wasm-wasi-imports wasi otel-wasi-p))
@@ -2651,7 +2651,7 @@
          (dbg (xa-be-wasm-o mc6 "dbg"))
          (shk-roots (xa-append-fast tslots root-fidxs))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
-         (shk (xa-be-wasm-shake-dispatch (nth 0 fin) nimp shk-roots exp-fidxs all-nms dbg mc6))
+         (shk (xa-be-wasm-shake-dispatch (nth 0 fin) nimp (cdr r0) (cdr r1) shk-roots exp-fidxs all-nms dbg mc6))
          (out-bytes (xa-be-wasm-emit-shaken-bin-tv imp-r shk exports0 tslots segs init-pages max-pages imp-mem
                       ffi-base ffi-limit nimp (cdr r0) (cdr r1) all-nms dbg cmod shake-p mc6 (eq check-p 'tv))))
     (xa-be-wasm-finish-tv out-bytes ufns mc6 segs amap ffi-base ffi-limit mmap-base init-pages max-pages

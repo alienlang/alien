@@ -2182,6 +2182,9 @@
 ;; after every dual-width `lv-avx2` arm is legalized into paired 2x128-bit NEON ops (xa-be-a64-neon-w256-fn, falling back
 ;; to xa-air-opt-lv-avx2-strip-fn on unsupported shapes) and the GC-root rule R1 legalization (xa-air-l-r1w-fn-ex 'a64).
 (def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on)
+  (xa-be-a64-ra-remat-nhr-ipra-pgo air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on nil))
+;; `xa-be-a64-ra-remat-nhr-ipra` with explicit pre-legalization `fn-pgo` hints (zero `fn-lbl-map` smuggling).
+(def- xa-be-a64-ra-remat-nhr-ipra-pgo (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on fn-pgo)
   (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
          (wr (xa-be-a64-neon-w256-fn-on air-fn00 on-p))
          (air-fn0 (xa-be-a64-neon-f32-quiet-fn (xa-be-a64-fmls-combine (xa-air-l-r1w-fn-ex (xa-on-v wr on-p) 'a64))))
@@ -2189,12 +2192,12 @@
          (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp air-fn target fn-lbl-map nhr-m csp-on) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
-                (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
+                (xa-air-ra-allocate-opts-pgo (nth 0 mir0) target check-p (xa-pgo-project-fn-pgo fn-pgo air-fn))))
          (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target)))
          (res (if (null fn1)
                 (list air-fn mir0 ra0)
                 (let* ((mir1 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp fn1 target fn-lbl-map nhr-m csp-on) fn1 ipra-m))
-                       (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
+                       (ra1 (xa-air-ra-allocate-opts-pgo (nth 0 mir1) target check-p (xa-pgo-project-fn-pgo fn-pgo fn1))))
                   (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
     (if on-p (list (nth 0 res) (nth 1 res) (nth 2 res) (xa-on-e wr on-p)) res)))
 
@@ -2270,12 +2273,14 @@
 
 ;; Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 (def- xa-be-a64-compile-air-fn-sv-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra ev-p)
-  (let* ((air-l-fn0a (if fast-ra-p air-l-fn0 (xa-be-a64-hoist-loop-consts air-l-fn0)))
+  (let* ((pgo (xa-cmod-pgo cmod))
+         (fn-pgo (if (not (xa-pgo-active-p pgo)) nil (xa-pgo-match-fn-blocks pgo air-l-fn0 "a64")))
+         (air-l-fn0a (if fast-ra-p air-l-fn0 (xa-be-a64-hoist-loop-consts air-l-fn0)))
          (air-l-fn0b (if fast-ra-p air-l-fn0a (xa-be-a64-mark-os-direct-allocs air-l-fn0a)))
          (ipra-m (if (null ipra) nil (vec-ref ipra 1)))
          (ipra-lbl-m (if (null ipra) nil (vec-ref ipra 2)))
-         (rm (xa-be-a64-ra-remat-nhr-ipra air-l-fn0b fast-ra-p check-p target fn-lbl-map
-               (xa-be-a64-nhr-resolve nhr air-l-fn0b cmod fast-ra-p) ipra-m (xa-be-a64-csp-mode-ok-p cmod fast-ra-p fn-lbl-map)))
+         (rm (xa-be-a64-ra-remat-nhr-ipra-pgo air-l-fn0b fast-ra-p check-p target fn-lbl-map
+               (xa-be-a64-nhr-resolve nhr air-l-fn0b cmod fast-ra-p) ipra-m (xa-be-a64-csp-mode-ok-p cmod fast-ra-p fn-lbl-map) fn-pgo))
          (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (nth 3 rm) nil))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
@@ -2305,8 +2310,11 @@
              (has-tr (if (fx> (xa-list-len fscan) 4) (nth 4 fscan) t))
              (bjoin-m0 (xa-be-a64-build-bool-joins blks 0 nblks use-cnt-m (map)))
              (bjoin-m (if (fx= (map-len bjoin-m0) 0) nil bjoin-m0))
-             (emit-ord0 (xa-be-a64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil))
-             (emit-ord (car (xa-air-opt-loop-layout emit-ord0 blks bmap nil nil)))
+             (cand-pgo (xa-pgo-project-fn-pgo fn-pgo air-l-fn))
+             (cpr (if (null cand-pgo) nil (xa-be-a64-partition-cold-pair (xa-air-ra-res-order ra-res) blks bjoin-m nil nil)))
+             (pgo-lo (if (null cpr) nil (xa-pgo-native-block-layout air-l-fn (car cpr) (cdr cpr) cand-pgo)))
+             (emit-ord (if (not (null pgo-lo)) (car (cdr pgo-lo))
+                         (car (xa-air-opt-loop-layout (xa-be-a64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil) blks bmap nil nil))))
              (leaf-plan (xa-be-leaf-c-abi-plan data-map))
              (leaf-cabi-p (not (null leaf-plan)))
              (fr0 (xa-be-a64-build-frame-with-scan air-l-fn mfn ra-res (nth 2 mir-res) fscan leaf-cabi-p))
@@ -2426,7 +2434,7 @@
 
 ;; Compile a list of AIR-L functions sequentially with a hoisted RA target while threading `cmod`.
 (def- xa-be-a64-compile-mod-loop-with-tgt (funcs fn-lbl-map data-map cmod fast-ra-p check-p target acc)
-  (xa-be-a64-compile-mod-loop-ipra funcs fn-lbl-map data-map cmod fast-ra-p check-p target
+  (xa-be-a64-compile-mod-loop-ipra funcs fn-lbl-map data-map (xa-pgo-cmod-with-noguard cmod funcs) fast-ra-p check-p target
     (xa-be-a64-ipra-init funcs) acc))
 
 ;; Compile a list of AIR-L functions sequentially while hoisting the AArch64 RA target once.
@@ -2492,7 +2500,7 @@
          (fast-ra-p (nth 5 task))
          (check-p (nth 6 task))
          (m0 (xa-be-a64-cmod-chunk-init cmod base-id)))
-    (xa-be-a64-compile-mod-loop-opts chunk-funcs fn-lbl-map data-map m0 fast-ra-p check-p nil)))
+    (xa-be-a64-compile-mod-loop-with-tgt chunk-funcs fn-lbl-map data-map m0 fast-ra-p check-p (xa-air-ra-target-a64) nil)))
 
 ;; Merge parallel worker IR lists and intern tables back into deterministic order.
 (def xa-be-a64-par-merge-res (res-vec idx nchunks cmod new-id irs-rev syms symord strs strord bigs bigord quos data)

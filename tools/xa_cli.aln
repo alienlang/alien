@@ -72,7 +72,7 @@
     "xa_air_opt_loop_slp.aln" "xa_air_opt_vec_alias.aln" "xa_air_opt_loop_bw.aln"
     "xa_air_opt_kb.aln"
     "xa_air_opt_airl_c.aln" "xa_air_opt_airl_b.aln"
-    "xa_air_opt_pwf.aln"
+    "xa_air_opt_pwf.aln" "xa_air_pgo.aln"
     "xa_air_ra.aln"
     "xa_air_ra_live.aln"
     "xa_air_ra_alloc.aln"
@@ -209,6 +209,42 @@
      "--annotate is only valid with --render")
     ((and (not (null (get opts "lean-module"))) (not (get opts "lean")))
      "--module/--lean-module is only valid with --lean")
+    ((and (not (null (get opts "pgo-anchor"))) (null (get opts "pgo-emit-marks")))
+     "--pgo-anchor is only valid with --pgo-emit-marks")
+    ((and (not (null (get opts "pgo-emit-marks")))
+          (not (or (equal (get opts "pgo-anchor") "x64-m4b")
+                   (equal (get opts "pgo-anchor") "a64")
+                   (equal (get opts "pgo-anchor") "wasm32"))))
+     "--pgo-emit-marks requires --pgo-anchor <x64-m4b|a64|wasm32>")
+    (t nil)))
+
+;; Whitelist option keys allowed with `--pgo-emit-marks`.
+(def- xac-pgo-emit-allowed-key-p ((k str)) -> bool
+  (or (equal k "pgo-emit-marks") (equal k "pgo-anchor") (equal k "file") (equal k "orig-file")
+      (equal k "lib-dir") (equal k "pgo-profile") (equal k "compiler") (equal k "no-macro-cache") (equal k "json")))
+
+;; Reject unsupported combinations with `--pgo-emit-marks` or `--pgo-profile` (Section 6.1).
+(def- xac-pgo-conflict-err ((opts xac-Opts)) -> any
+  (cond
+    ((not (null (get opts "pgo-emit-marks")))
+     (let ((badk (xac-find-bad-opt-key (map-keys opts) opts xac-pgo-emit-allowed-key-p)))
+       (if (null badk) nil (cons "pgo-emit-marks" (cat "--pgo-emit-marks cannot be combined with " (xac-flag-for-key opts badk))))))
+    ((null (get opts "pgo-profile")) nil)
+    ((or (get opts "emit-air") (get opts "emit-air-l")) nil)
+    ((not (null (xac-active-non-compile-flag opts)))
+     (cons "cli" (cat "--pgo-profile cannot be combined with " (xac-active-non-compile-flag opts))))
+    ((not (get opts "o2"))
+     (cons "compile" "--pgo-profile requires -O2"))
+    ((or (get opts "o0") (get opts "o1-set") (get opts "opt-size"))
+     (cons "compile" "--pgo-profile requires -O2 (not -O0, -O1, or -Os)"))
+    ((or (get opts "freestanding") (xac-freestanding-target-p opts) (get opts "emit-lib-rt"))
+     (cons "compile" "--pgo-profile is not supported with --freestanding or --emit-lib-rt"))
+    ((or (not (null (get opts "xao-cache"))) (get opts "auto-xao"))
+     (cons "compile" "--pgo-profile cannot be combined with --xao-cache or --auto-xao"))
+    ((or (get opts "profile") (not (null (get opts "trace"))) (get opts "fast") (get opts "check-only")
+         (get opts "sandbox") (get opts "safe-jit") (get opts "acr-coop")
+         (and (get opts "acr") (xac-obj-mode-p opts)))
+     (cons "compile" "--pgo-profile cannot be combined with --profile/--trace/--fast/--check-only/--sandbox/--safe-jit/--acr-coop/ACR --out-obj"))
     (t nil)))
 
 ;; Reject mutually exclusive or incompatible flag combinations with --fmt mode.
@@ -242,6 +278,7 @@
       (get opts "expand-macros")
       (get opts "emit-air")
       (get opts "emit-air-l")
+      (not (null (get opts "pgo-emit-marks")))
       (get opts "render")
       (get opts "fmt")))
 
@@ -344,6 +381,8 @@
      (xac-do-expand-macros opts self-dir t0))
     ((or (get opts "emit-air") (get opts "emit-air-l"))
      (xac-do-emit-air opts self-dir t0))
+    ((not (null (get opts "pgo-emit-marks")))
+     (xac-do-pgo-emit-marks opts self-dir t0))
     ((not (null (get opts "render")))
      (xac-do-render opts self-dir t0))
     ((get opts "fmt")
@@ -667,6 +706,7 @@
       ((get opts "no-shake") "--no-shake")
       ((and (get opts "shake") (not (equal mode "compile-daemon"))) "--shake")
       ((get opts "debug-info") "-g")
+      ((not (null (get opts "pgo-profile"))) "--pgo-profile")
       (t nil))))
 
 ;; Fail closed instead of silently dropping a capability restriction, contract checks, tracing, profiling, -O2, an
@@ -762,6 +802,7 @@
   (cond
     ((get opts "emit-air") "--emit-air")
     ((get opts "emit-air-l") "--emit-air-l")
+    ((not (null (get opts "pgo-emit-marks"))) "--pgo-emit-marks")
     ((get opts "lean") "--lean")
     ((not (null (get opts "render"))) "--render")
     ((get opts "fmt") "--fmt")
@@ -998,6 +1039,8 @@
                     (cons "cli" (xac-fmt-only-opt-err opts0)))
                    ((not (null (xac-mode-only-opt-err opts0)))
                     (cons "cli" (xac-mode-only-opt-err opts0)))
+                   ((not (null (xac-pgo-conflict-err opts0)))
+                    (xac-pgo-conflict-err opts0))
                    ((get opts0 "fmt")
                     (let ((ce (xac-fmt-conflict-err opts0)))
                       (if (null ce) nil (cons "fmt" ce))))

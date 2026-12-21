@@ -194,7 +194,7 @@
 
 ;; Compile AIR-L functions via 8-way `pmap-vec` parallelism when `>= 48` non-sandbox functions exist, else sequentially.
 (def xa-air-par-compile-fns (funcs mod-data labels data-map cmod fast-ra-p sst0)
-  (let ((n-air-fns (xa-list-len funcs)) (fn-lbl-map (xa-be-x64-fpx-label-map labels)))
+  (let ((cmod (xa-pgo-cmod-with-noguard cmod funcs)) (n-air-fns (xa-list-len funcs)) (fn-lbl-map (xa-be-x64-fpx-label-map labels)))
     (if (and (>= n-air-fns 48) (null (xa-cmod-sandbox-p cmod)))
       (let* ((cmodp (xa-cmod-prereg-quote-dm data-map (xa-air-preintern-data-loop mod-data cmod)))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
@@ -203,7 +203,7 @@
              (tgt0 (xa-air-ra-target-x64))
              (facts (if fast-ra-p (cons nil nil)
                       (cons (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs tgt0))))
-             (tasks (xa-air-split-chunks-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map fast-ra-p facts))
+             (tasks (xa-pgo-split-chunks-or-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map fast-ra-p facts (xa-cmod-pgo cmodp)))
              (res-vec (pmap-vec xa-air-par-compile-chunk tasks))
              (pos0 (car sst0))
              (pad0 (if (xa-cmod-o2-p cmodp) (xa-align64-pad pos0) (xa-align32-pad pos0)))
@@ -924,7 +924,10 @@
 ;; `rforms` holds raw forms or, from the template-only selection, routine names (mapped back to forms before lowering).
 ;; Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 (def xa-air-par-lower-compile-rt (rforms target-s sigs bclo-tbl mod-data fn-lbl-map data-map cmod sst0 tmpl)
-  (let ((n (xa-list-len rforms)))
+  (let* ((orig-pgo (xa-cmod-pgo cmod))
+         (cmod (if (null orig-pgo) cmod (xa-cmod-without-pgo cmod)))
+         (n (xa-list-len rforms))
+         (rt-out
     (if (and (>= n 1) (null (xa-cmod-sandbox-p cmod)))
       (let* ((cmodp (let ((cm0 (xa-air-preintern-data-loop mod-data cmod)))
                       (if (equal target-s "x86-64") (xa-be-x64-emit-rt-ro-raw-data mod-data cm0) cm0)))
@@ -991,6 +994,7 @@
              (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) (xa-air-rt-target-with-otel target-s (xa-cmod-otel-p cmod)) sigs1 bclo-tbl
                     flm1 dm1 cmod1 sst0 nil (xa-air-ra-target-x64) nil nil)))
         (list (car res) (nth 1 res) (nth 3 res))))))
+    (if (null orig-pgo) rt-out (list (xa-cmod-set-pgo (nth 0 rt-out) orig-pgo) (nth 1 rt-out) (nth 2 rt-out)))))
 
 ;; Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk with optional opt-notes (`on-p`).
 (def xa-air-par-vhl-list-on (fns data-kinds vctx acc on-p ev)

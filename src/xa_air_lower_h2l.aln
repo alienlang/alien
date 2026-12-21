@@ -1865,13 +1865,6 @@
     (let* ((e (car edges)) (s (car e)))
       (xa-air-opt-add-in-edges-u b (cdr edges)
         (put in-edges-m s (cons (cons b (cdr e)) (get in-edges-m s)))))))
-;; True when any candidate in `cand-map` has >= 2 return values (the only case `xa-air-opt-h-inline-post-slot-facts`
-;; queries `fn-fix-m`).
-(def xa-air-opt-h-mv-cands-p (ks cand-map) -> bool
-  (cond
-    ((null ks) nil)
-    ((let ((fn (get cand-map (car ks)))) (and (not (null fn)) (pairp (cdr (xa-air-fn-rets fn))))) t)
-    (t (xa-air-opt-h-mv-cands-p (cdr ks) cand-map))))
 ;; Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
 ;; affect multi-return slot fixpoint results.
 (def xa-air-opt-h-filter-mv-fns (funcs acc)

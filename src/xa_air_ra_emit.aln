@@ -1355,16 +1355,21 @@
                   (xa-air-ra-lx-recoal-loop (cdr ivs) cx (i64-vec-set lv2 vid r) loc-n occ2
                     used active spills wm pm))))))))))
 ;; Computes target-aware loop-depth + mandatory-spine spill weights, reusing precomputed `dv0` via single-pass `xa-air-ra-wv-blks-c`.
-(def xa-air-ra-compute-weights-impl-dv (order blks vregs target dv0)
+(def xa-air-ra-compute-weights-impl-dv-pgo (order blks vregs target dv0 cand-pgo)
   (let ((dv (if (null dv0) (xa-air-ra-loop-depths order blks) dv0))
         (n (if (vecp vregs) (xa-air-ra-w-dense-len vregs 0 (vec-len vregs) 0) -1)))
     (if (fx< n 0)
-      (xa-air-ra-w-blks order blks dv (map))
+      (if (null cand-pgo) (xa-air-ra-w-blks order blks dv (map)) (xa-pgo-ra-w-blks order blks dv cand-pgo (map)))
       (let* ((x64-p (and (not (null target)) (equal (xa-air-ra-tgt-name target) "x86-64")))
              (sp (if (or (not x64-p) (null dv) (fx< (vec-len blks) 12) (fx< n 20)) nil (xa-air-ra-loop-spine order blks)))
-             ((w0 !i64-vec) (xa-air-ra-wv-blks-c order blks dv sp x64-p nil 0 0 0 (i64-vec-make n 0) nil))
+             ((w0 !i64-vec) (if (null cand-pgo)
+                              (xa-air-ra-wv-blks-c order blks dv sp x64-p nil 0 0 0 (i64-vec-make n 0) nil)
+                              (xa-pgo-ra-wv-blks-c order blks dv sp x64-p cand-pgo nil 0 0 0 (i64-vec-make n 0) nil)))
              ((w1 !i64-vec) (if (not (null sp)) (xa-air-ra-wv-chain-blks order blks dv sp w0) w0)))
         (xa-air-ra-wv-depri-pwf vregs 0 (vec-len vregs) w1 (xa-air-ra-wide-x64-p x64-p vregs blks))))))
+;; Stock target-aware spill weights delegating to `xa-air-ra-compute-weights-impl-dv-pgo` with `cand-pgo = nil`.
+(def xa-air-ra-compute-weights-impl-dv (order blks vregs target dv0)
+  (xa-air-ra-compute-weights-impl-dv-pgo order blks vregs target dv0 nil))
 ;; Computes target-aware loop-depth spill weights (computes loop depths internally via `xa-air-ra-compute-weights-impl-dv`).
 (def xa-air-ra-compute-weights-impl (order blks vregs target) (xa-air-ra-compute-weights-impl-dv order blks vregs target nil))
 
