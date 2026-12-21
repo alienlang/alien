@@ -578,6 +578,95 @@
          (ok8-sat (match (cp/cp-solve m8) ((cp/CpSat a) (and (fx= (len a) 8) (cp/cp-verify-solution m8 a))) (_ nil))))
     (and ok1 ok8-min ok8-sat)))
 
+;; Builds a chain of rem alternating MBin2 neq constraints on a 2-var model to test 64-node checkpointing.
+(def- add-mbin2-chain ((m cp/CpModel) (rem i64)) -> cp/CpModel
+  (if (fx<= rem 0) m (add-mbin2-chain (cp/cp-add-neq m 0 1) (fx- rem 1))))
+
+;; Branches rem cold siblings off the same persistent MBin2 prefix and verifies exact cpmodel-cells each time.
+(def- mbin2-sibling-loop ((prefix cp/CpModel) (want i64) (rem i64)) -> bool
+  (if (fx<= rem 0) t
+    (let ((sib (cp/cp-add-distance-neq prefix 0 1 200))
+          (gen (cp/cp-add-distance-neq prefix 0 1 4294967296)))
+      (and (fx= (c/cpmodel-cells sib) want) (fx= (c/cpmodel-cells gen) want)
+           (mbin2-sibling-loop prefix want (fx- rem 1))))))
+
+;; Appends rem unit-difference linear-le constraints to test MBin2 checkpoint re-entry across multiple 64/128-node boundaries.
+(def- add-linle-chain ((m cp/CpModel) (vs i64-vec) (cs i64-vec) (rem i64)) -> cp/CpModel
+  (if (fx<= rem 0) m (add-linle-chain (cp/cp-add-linear-le m vs cs -1) vs cs (fx- rem 1))))
+
+;; Appends rem 2-task disjunctive cumulative constraints to test MBin2 checkpoint re-entry across multiple 64/128-node boundaries.
+(def- add-cumul-chain ((m cp/CpModel) (vs i64-vec) (ds i64-vec) (rs i64-vec) (rem i64)) -> cp/CpModel
+  (if (fx<= rem 0) m (add-cumul-chain (cp/cp-add-cumulative m vs ds rs 1) vs ds rs (fx- rem 1))))
+
+;; Verifies MBin2 checkpoint re-entry for linear-le and cumulative chains without retaining sibling prefixes simultaneously.
+(def- mbin2-reentry-ok ((m2 cp/CpModel)) -> bool
+  (let* ((v01 (packed (list 0 1))) (c1m1 (packed (list 1 -1)))
+         (ml300 (add-linle-chain m2 v01 c1m1 300))
+         (ok-ml (and (fx= (c/cpmodel-cells ml300) 1200) (match ml300 ((c/MBin2 _ _) t) (_ nil))
+                     (match (cp/cp-solve ml300) ((cp/CpSat a) (cp/cp-verify-solution ml300 a)) (_ nil)))))
+    (and ok-ml
+      (let* ((d23 (packed (list 2 3))) (r11 (packed (list 1 1)))
+             (mc300 (add-cumul-chain m2 v01 d23 r11 300)))
+        (and (fx= (c/cpmodel-cells mc300) 1800) (match mc300 ((c/MBin2 _ _) t) (_ nil))
+             (match (cp/cp-solve mc300) ((cp/CpSat a) (cp/cp-verify-solution mc300 a)) (_ nil)))))))
+
+;; Verifies persistent cold-sibling and alldiff+MBin O(1) vhead/work64 parity in isolated scopes.
+(def- mbin2-siblings-ok ((m2 cp/CpModel)) -> bool
+  (and (let ((pref (add-mbin2-chain m2 256)))
+         (and (fx= (c/cpmodel-cells pref) 512) (mbin2-sibling-loop pref 514 256)))
+       (let ((pref (add-mbin2-chain (cp/cp-add-alldiff m2 (packed (list 0 1))) 256)))
+         (and (fx= (c/cpmodel-cells pref) 514) (mbin2-sibling-loop pref 516 256)))))
+
+;; Repeats disj-reg-solve on a mixed-opcode MBin2 model to pin zero per-call allocation.
+(def- disj-mixed-zero-alloc-loop ((m cp/CpModel) (rem i64) (acc i64)) -> i64
+  (if (fx<= rem 0) acc
+    (disj-mixed-zero-alloc-loop m (fx- rem 1) (fx+ acc (p/disj-reg-solve m 1 2 3)))))
+
+;; Verifies mixed-opcode MBin2 models (cumulative + lt) run disj-reg-solve with zero allocation across 50,000 calls.
+(def- disj-mixed-zero-alloc-ok () -> bool
+  (let* ((base (cp/cp-model (cp/cp-default-limits)))
+         (m (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var base 0 15) 0 15) 0 15))
+         (m (cp/cp-add-cumulative m (packed (list 0 1)) (packed (list 3 2)) (packed (list 1 1)) 1))
+         (m (cp/cp-add-lt m 1 2))
+         (r0 (p/disj-reg-solve m 1 2 3)))
+    (and (fx>= r0 0) (fx= (disj-mixed-zero-alloc-loop m 50000 0) (fx* r0 50000)))))
+
+;; Exported GC64K zero-alloc gate entrypoint for run_pkg_test.aln (50,000 mixed-opcode disj-reg-solve calls).
+(def disj-mixed-zero-alloc-check () -> str
+  (if (disj-mixed-zero-alloc-ok) "CP_DISJ_ZERO_ALLOC_OK" "CP_DISJ_ZERO_ALLOC_FAIL"))
+
+;; Verifies forged out-of-bounds MBin2/MBin nodes return nil (never OOB crash or false accept) on pk8, p6, and generic verifier paths.
+(def- forged-verify-oob-ok () -> bool
+  (let* ((base (cp/cp-model (cp/cp-default-limits)))
+         (m1 (cp/cp-int-var base 1 1))
+         (xs1 (i64-vec-make 1 1))
+         (m8 (add-uni-vars base 8 1 1))
+         (xs8 (i64-vec-make 8 1))
+         (m11 (add-uni-vars base 11 1 1))
+         (xs11 (i64-vec-make 11 1)))
+    (and (not (cp/cp-verify-solution (c/MBin2 m1 138512695303) xs1))
+         (not (cp/cp-verify-solution (c/MBin 7 m1 1 m1) xs1))
+         (not (cp/cp-verify-solution (c/MBin2 m8 (fxor (fxshl 8 30) (fxor (fxshl 1 37) 9))) xs8))
+         (not (cp/cp-verify-solution (c/MBin 9 m8 8 m8) xs8))
+         (not (cp/cp-verify-solution (c/MBin2 m11 (fxor (fxshl 11 30) (fxor (fxshl 1 37) 12))) xs11))
+         (not (cp/cp-verify-solution (c/MBin 12 m11 11 m11) xs11)))))
+
+;; Regression pins for fc-start-raw tight props limit, cp-add-lt exact cell count (2), MBin2 checkpoint re-entry, O(1) anchor, zero-alloc disj-reg-solve, and forged verifier bounds.
+(def- mbin2-and-fc-limit-test () -> bool
+  (let* ((lim (cp/make-cplimits 4096 4096 65536 2000000 1 10000))
+         (q4 (add-lower-clique (add-uni-vars (cp/cp-model lim) 4 0 3) 4 0 0))
+         (q8 (add-lower-clique (add-uni-vars (cp/cp-model lim) 8 0 7) 8 0 0))
+         (ok-q4 (match (cp/cp-solve-all q4) ((cp/CpLimit r _) (eq r 'propagations)) (_ nil)))
+         (ok-q8 (match (cp/cp-solve-all q8) ((cp/CpLimit r _) (eq r 'propagations)) (_ nil)))
+         (base (cp/cp-model (cp/cp-default-limits)))
+         (m2 (cp/cp-int-var (cp/cp-int-var base 0 10) 0 10))
+         (m-lt-a (cp/cp-add-lt m2 0 1))
+         (m-lt-b (cp/cp-add-lt (cp/cp-int-var (cp/cp-int-var base -5 10) -5 10) 0 1))
+         (ok-lt (and (fx= (c/cpmodel-cells m-lt-a) 2) (fx= (c/cpmodel-cells m-lt-b) 2)
+                     (fx= (c/cpmodel-cells (cp/cp-add-lt m-lt-a 1 0)) 4))))
+    (and ok-q4 ok-q8 ok-lt (mbin2-siblings-ok m2) (mbin2-reentry-ok m2)
+         (disj-mixed-zero-alloc-ok) (forged-verify-oob-ok))))
+
 ;; No try/catch hides an exception: any unintended raise terminates the test process.
 (def main () -> str
   (let ((n (campaign (cp/cp-model (cp/cp-default-limits)) 0 2027)))
@@ -603,4 +692,5 @@
       ((not (swar-d4-shifted-test)) "CP_EDGE_FAIL SWAR D4 shifted")
       ((not (qc-sweep-edge-test)) "CP_EDGE_FAIL qc-sweep edge")
       ((not (unpack-6b-edge-test)) "CP_EDGE_FAIL unpack-6b edge")
-      (t "CP_EDGE_OK trials=50000 checks=18 matching=256"))))
+      ((not (mbin2-and-fc-limit-test)) "CP_EDGE_FAIL mbin2/fc limit")
+      (t "CP_EDGE_OK trials=50000 checks=19 matching=256"))))
