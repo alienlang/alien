@@ -1088,14 +1088,15 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 
 ;; Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 (def xa-acr-lib-td (td lib-p)
-  (let ((td0 (cond
-               ((and (xa-tgt-linux-p td) (xa-tgt-x64-p td)) (xa-tgt-lookup "x86-64-linux-android"))
-               ((and lib-p (xa-tgt-linux-p td)) (xa-tgt-lookup "aarch64-linux-android"))
-               (t td))))
+  (let* ((td0 (cond
+                ((and (xa-tgt-linux-p td) (xa-tgt-x64-p td)) (xa-tgt-lookup "x86-64-linux-android"))
+                ((and lib-p (xa-tgt-linux-p td)) (xa-tgt-lookup "aarch64-linux-android"))
+                (t td)))
+         (td1 (if (xa-tgt-hidden-p td) (xa-tgt-with-hidden td0) td0)))
     (if (not lib-p)
-      td0
-      (list (nth 0 td0) (nth 1 td0) (nth 2 td0) (nth 3 td0) (nth 4 td0) (nth 5 td0) (nth 6 td0)
-            (cons "acr-lib" (xa-tgt-impl-chain td0))))))
+      td1
+      (list (nth 0 td1) (nth 1 td1) (nth 2 td1) (nth 3 td1) (nth 4 td1) (nth 5 td1) (nth 6 td1)
+            (cons "acr-lib" (xa-tgt-impl-chain td1))))))
 
 ;; Optional-routine shake roots of a library: the shutdown gate, the failed-init rollback and the joinable spawn wrapper.
 (def xa-acr-lib-user-refs (lib-p refs)
@@ -1194,9 +1195,10 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 
 ;; Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
 (def- xa-acr-x64-obj-td (td0 lib-p)
-  (let ((base (if (and (xa-tgt-linux-p td0) (xa-tgt-x64-p td0))
-                (xa-tgt-lookup "x86-64-linux-android")
-                td0)))
+  (let* ((base0 (if (and (xa-tgt-linux-p td0) (xa-tgt-x64-p td0))
+                  (xa-tgt-lookup "x86-64-linux-android")
+                  td0))
+         (base (if (xa-tgt-hidden-p td0) (xa-tgt-with-hidden base0) base0)))
     (xa-acr-lib-td base lib-p)))
 
 ;; Check symbol/extern/debug-marker invariants and emit an x86-64 tc-r15 ACR ELF64 `.o` byte string.
@@ -1387,6 +1389,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (o2 (get opts "o2"))
          (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
                   (error "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")))
+         (_chk-elrt (if (and (get opts "hidden") (get opts "emit-lib-rt"))
+                      (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)")
+                      t))
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
          (_chk3 (if (not (null (get opts "lib-tc")))
@@ -1398,8 +1403,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (on-orig (get opts "opt-notes-origins"))
          (on-p (and (stringp on-raw) (fx> (len on-raw) 0)))
          (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off")))
-         (res0 (xa-acr-compile-x64-obj-td-fpc-on forms tgt o2 t lib-p lib-pfx
-                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt)) fpc on-p))
+         (td-arg (xa-obj-apply-hidden-td (xa-tgt-lookup tgt) opts))
+         (res0 (xa-acr-compile-x64-obj-td-fpc-on forms td-arg o2 t lib-p lib-pfx
+                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") td-arg) fpc on-p))
          (res (if on-p (nth 0 res0) res0)))
     (xa-acr-obj-write-outputs opts out-obj res)
     (if on-p
@@ -1426,8 +1432,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (_mchk (if (and has-mm (not has-hdr))
                   (error "acr-compile-obj: --emit-modulemap requires --emit-header <path>")
                   t))
+         (hdr-td (if (get opts "hidden") (xa-tgt-with-hidden (xa-tgt-lookup (get opts "target"))) nil))
          (hdr-text (if has-hdr
-                     (xa-ffi-emit-header-ext (if (pairp ffi) (cdr ffi) nil) (if (pairp ffi) (car ffi) nil) pfx)
+                     (xa-ffi-emit-header-for-tgt-opts (if (pairp ffi) (cdr ffi) nil) (if (pairp ffi) (car ffi) nil) pfx hdr-td (xa-ffi-tgt-has-eb-host-p hdr-td))
                      nil))
          (mm-text (if has-mm
                     (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr)

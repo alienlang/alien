@@ -1268,9 +1268,48 @@
              (_v (xa-fs-macho-chk-trap-r4s r4s rmap tbytes)))
         obj-bytes))))
 
+;; True when target descriptor `td` has `--hidden` object symbol visibility enabled.
+(def- xa-tgt-hidden-p (td)
+  (and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "hidden")))
+
+;; Return `td` tagged with `"hidden"` on its implementation chain so all defined globals emit hidden/private-extern.
+(def- xa-tgt-with-hidden (td)
+  (if (or (null td) (xa-tgt-hidden-p td))
+    td
+    (let* ((t1 (cdr td)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3))
+           (t5 (cdr t4)) (t6 (cdr t5)) (t7 (cdr t6)))
+      (cons (car td) (cons (car t1) (cons (car t2) (cons (car t3)
+        (cons (car t4) (cons (car t5) (cons (car t6) (cons (cons "hidden" (car t7)) (cdr t7))))))))))))
+
+;; Validate `--hidden` against target descriptor `td` (rejecting COFF/Wasm32/--emit-lib-rt) and attach `"hidden"` when requested.
+(def- xa-obj-apply-hidden-td (td opts)
+  (cond
+    ((null (get opts "hidden")) td)
+    ((not (null (get opts "emit-lib-rt")))
+     (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)"))
+    ((or (null td) (xa-tgt-wasm-p td) (xa-tgt-coff-p td))
+     (error (cat "Target error: --hidden is only supported on ELF64 and Mach-O64 targets, got "
+                 (if (null td) (str (get opts "target")) (xa-tgt-name td)))))
+    (t (xa-tgt-with-hidden td))))
+
+;; Mark every resolved ObjBundle global symbol tuple `(nm sec off sz kind)` with `'hidden` visibility.
+(def- xa-obj-mark-hidden-gdefs (gdefs acc)
+  (if (null gdefs)
+    (reverse acc)
+    (let ((g (car gdefs)))
+      (xa-obj-mark-hidden-gdefs (cdr gdefs)
+        (cons (if (and (pairp g) (fx>= (xa-list-len g) 5) (not (and (fx> (xa-list-len g) 5) (eq (nth 5 g) 'hidden))))
+                (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 3 g) (nth 4 g) 'hidden)
+                g)
+              acc)))))
+
+;; Apply `'hidden` visibility to resolved global symbol records when `td` carries `"hidden"`.
+(def- xa-obj-apply-hidden (td gdefs)
+  (if (xa-tgt-hidden-p td) (xa-obj-mark-hidden-gdefs gdefs nil) gdefs))
+
 ;; Emit and verify an ARM64 Mach-O64 relocatable `.o` for Typed Alien-S (`aarch64-apple-{none,darwin,ios,ios-sim}`).
-(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym gdefs leaf-align minos-v sdk-v)
-  (let* ((ldefs (if (null oob-off) nil (list (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func))))
+(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym ldefs0 gdefs leaf-align minos-v sdk-v)
+  (let* ((ldefs (if (null oob-off) ldefs0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func) ldefs0)))
          (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
          (b0 (xa-obj-mk-bundle "aarch64" (xa-tgt-os td) "macho64" nil "" minos-v sdk-v
                code-bytes "" 0 trelocs nil ldefs gdefs exts))

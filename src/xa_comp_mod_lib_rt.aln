@@ -1756,6 +1756,7 @@
                  "--emit-lib-rt does not support -g / --debug-* options")
                 ((and er (stringp mc) (fx> (len mc) 0)) "--emit-lib-rt does not support --mod-cache")
                 ((and er (stringp eh) (fx> (len eh) 0)) "--emit-lib-rt does not support --emit-header")
+                ((and er (not (null (get opts "hidden")))) "--emit-lib-rt does not accept --hidden (runtime exports are already hidden)")
                 ((and er (stringp em) (fx> (len em) 0)) "--emit-lib-rt does not support --emit-modulemap")
                 ((and er (stringp fp) (fx> (len fp) 0)) "--emit-lib-rt does not accept --file")
                 ((and er (stringp mp) (fx> (len mp) 0)) "--emit-lib-rt does not accept --aln-manifest")
