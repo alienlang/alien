@@ -1722,7 +1722,7 @@
           ((not (stringp vh)) acc)
           ((eq tag 'st) (xa-sb-put (xa-air-l-sacc-key vh) (nth 2 it) acc))
           ((eq tag 'vs) (xa-sb-put (xa-vlin-sv-vs-key vh) (nth 2 it) acc))
-          ((or (numberp tag) (eq tag 'opt)) (xa-sb-put vh (cons tag (nth 2 it)) acc))
+          ((or (numberp tag) (eq tag 'opt) (eq tag 'num)) (xa-sb-put vh (cons tag (nth 2 it)) acc))
           (t acc))))))
 
 ;; Map `(pname uniq base)` unique (`!T`) parameter entries through the entry environment to ownership entries at arena
