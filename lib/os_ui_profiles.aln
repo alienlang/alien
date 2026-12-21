@@ -169,39 +169,11 @@
       (and (fx>= n 1) (fx<= n 16) (printable-loop name 0 n)
            (not (fx= (byte name 0) 32)) (not (fx= (byte name (fx- n 1)) 32)))))
 
-  ;; True when needle occurs in hay at or after i.
-  (def- contains-from ((hay str) (needle str) (i i64)) -> bool
-    (cond
-      ((fx> (fx+ i (len needle)) (len hay)) nil)
-      ((equal (sub hay i (fx+ i (len needle))) needle) t)
-      (t (contains-from hay needle (fx+ i 1)))))
-
-  ;; Every word the TCB renders as a system label (the secure-mode kinds, Secure, Keys, System and the
-  ;; system-menu entries of Section 6.6).
-  (def os-ui-prof-tcb-words () -> (list str)
-    (list "Photo Picker" "Camera" "Microphone" "Install" "Unlock" "System" "Secure" "Keys" "Stop camera"
-          "Stop microphone" "Open Inspector" "Lock" "Release service" "Restart" "Power off" "Set time"))
-
-  ;; Tail-recursive skeleton mapper (O(1) stack on Wasm32).
-  (def- skeletons-of-loop ((ws (list str)) (acc (list str))) -> (list str)
-    (if (null ws) (reverse acc) (skeletons-of-loop (cdr ws) (cons (os-ui-prof-skeleton (car ws)) acc))))
-
-  ;; The skeletons of the words in ws.
-  (def- skeletons-of ((ws (list str))) -> (list str)
-    (skeletons-of-loop ws nil))
-
-  ;; Skeletons of every TCB system word.
-  (def- tcb-word-skeletons () -> (list str)
-    (skeletons-of (os-ui-prof-tcb-words)))
-
-  ;; True when skel is one of the strings in xs.
-  (def- member-str-p ((skel str) (xs (list str))) -> bool
-    (and (not (null xs)) (or (equal skel (car xs)) (member-str-p skel (cdr xs)))))
-
-  ;; TCB-reserved: the skeleton contains the skeleton of AlienOS, or equals a TCB system word's skeleton.
+  ;; TCB-reserved: the skeleton contains the skeleton of AlienOS ("allenos"), or equals a TCB system word's skeleton.
   (def os-ui-prof-tcb-reserved-p ((skel str)) -> bool
-    (or (contains-from skel (os-ui-prof-skeleton "AlienOS") 0)
-        (member-str-p skel (tcb-word-skeletons))))
+    (or (fx>= (string-find skel "allenos" 0) 0)
+        (and (fx> (len skel) 0) (fx< (string-find skel "|" 0) 0)
+             (fx>= (string-find "|photoplcker|camera|mlcrophone|lnstall|unlock|system|secure|keys|stopcamera|stopmlcrophone|openlnspector|lock|releaseservlce|restart|poweroff|settlme|" (cat "|" skel "|") 0) 0))))
 
   ;; A row name is allowed when valid and either not TCB-reserved or one of the two enumerated TCB pairs.
   (def os-ui-prof-name-allowed-p ((dom-id i64) (holder i64) (name str)) -> bool
@@ -362,14 +334,6 @@
          (fx= (uiceilrow-trust-class (car (cdr (cdr cs)))) 8)
          (ceil-ok-p (car cs) p) (ceil-ok-p (car (cdr cs)) p) (ceil-ok-p (car (cdr (cdr cs))) p)))
 
-  ;; Tail-recursive row counter (O(1) stack on Wasm32).
-  (def- row-count-loop ((rows (list UiDomRow)) (acc i64)) -> i64
-    (if (null rows) acc (row-count-loop (cdr rows) (fx+ acc 1))))
-
-  ;; Number of rows in rows.
-  (def- row-count ((rows (list UiDomRow))) -> i64
-    (row-count-loop rows 0))
-
   ;; Launch partition of one row (Section 4.1): one app-side credit and two TCB display-copy slots per surface
   ;; (3 x max_frame_bytes x max_surfaces); for APP rows UI-TILE-BUDGET (64 MiB) and UI-TILE-RESIDENT (32 MiB);
   ;; UI-AUDIO-STAGING (64 KiB) for a row with the speaker bit; and for every row but DISPLAY the endpoint its
@@ -398,11 +362,7 @@
              (d (fx+ (fx+ q (if (fx> r 0) 1 0)) 2)))
         (if (fx> d 32) d 32))))
 
-  ;; UI-TCB-RESERVE-BYTES derived from the mode and the platform (Section 4.1): two composed framebuffers, the
-  ;; strip scratch buffer, the picker's encoded tiles (64 MiB) and decoded bitmaps (64 x 192 x 192 x 4), decoder
-  ;; reply staging (1 MiB), media staging (80 MiB), scene-ring metadata (ring depth x 8 pairs x 16 B per 64 px
-  ;; tile, plus 1 MiB of per-surface records) and the certified takeover credits (none on T3-Wasm), then
-  ;; max(256 MiB, sum + 16 MiB).
+  ;; UI-TCB-RESERVE-BYTES derived from the mode and the platform (Section 4.1).
   (def os-ui-prof-tcb-reserve-bytes ((p UiProfParams) (plat UiPlatform)) -> i64
     (let* ((w (uiprofparams-screen-w p)) (h (uiprofparams-screen-h p))
            (fb (fx* 4 (fx* w h)))
@@ -425,13 +385,19 @@
              (and (fx= k 0) (fx= (uiplatform-resident-max plat) 2147483648))
              (and (fx= tier 1) (in-p k 1 2) (fx> (uiplatform-resident-max plat) 0))))))
 
+  ;; Every word the TCB renders as a system label (the secure-mode kinds, Secure, Keys, System and the
+  ;; system-menu entries of Section 6.6).
+  (def os-ui-prof-tcb-words () -> (list str)
+    (list "Photo Picker" "Camera" "Microphone" "Install" "Unlock" "System" "Secure" "Keys" "Stop camera"
+          "Stop microphone" "Open Inspector" "Lock" "Release service" "Restart" "Power off" "Set time"))
+
   ;; Validate a profile against Appendix B.2 on platform plat; any violation fails closed with ERR_CORRUPT.
   (def os-ui-prof-validate ((p UiProfParams) (rows (list UiDomRow)) (ceils (list UiCeilRow)) (plat UiPlatform))
     -> (res/Result bool str)
     (cond
       ((not (platform-ok-p plat)) (res/Err "ERR_CORRUPT: platform descriptor out of bounds"))
       ((not (params-ok-p p)) (res/Err "ERR_CORRUPT: AOSD1 parameter out of bounds"))
-      ((not (in-p (row-count rows) 1 60)) (res/Err "ERR_CORRUPT: AOSD1 dom_count out of bounds"))
+      ((not (in-p (len rows) 1 60)) (res/Err "ERR_CORRUPT: AOSD1 dom_count out of bounds"))
       ((not (rows-ok-loop rows 0 p)) (res/Err "ERR_CORRUPT: AOSD1 row invalid or out of order"))
       ((not (and (fx= (count-holder rows 0) 1) (fx= (count-holder rows 2) 1) (fx= (count-holder rows 4) 1)))
        (res/Err "ERR_CORRUPT: AOSD1 fixed role rows missing or duplicated"))
@@ -452,16 +418,13 @@
     (strbuf-push-byte! sb (fxand v 255)))
 
   ;; Append u16 little-endian.
-  (def- push-u16 ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u8 (push-u8 sb v) (fxshr v 8)))
+  (def- push-u16 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u16! sb v))
 
   ;; Append u32 little-endian.
-  (def- push-u32 ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u16 (push-u16 sb (fxand v 65535)) (fxand (fxshr v 16) 65535)))
+  (def- push-u32 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb v))
 
   ;; Append u64 little-endian of a non-negative id.
-  (def- push-u64 ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u32 (push-u32 sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+  (def- push-u64 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u64! sb v))
 
   ;; Append str(s) = u16_le(len) || bytes.
   (def- push-str ((sb !strbuf) (s str)) -> !strbuf
@@ -516,14 +479,6 @@
   (def- push-ceils ((sb !strbuf) (cs (list UiCeilRow))) -> !strbuf
     (if (null cs) sb (push-ceils (push-ceil sb (car cs)) (cdr cs))))
 
-  ;; Tail-recursive ceiling counter (O(1) stack on Wasm32).
-  (def- ceil-count-loop ((cs (list UiCeilRow)) (acc i64)) -> i64
-    (if (null cs) acc (ceil-count-loop (cdr cs) (fx+ acc 1))))
-
-  ;; Number of ceilings in cs.
-  (def- ceil-count ((cs (list UiCeilRow))) -> i64
-    (ceil-count-loop cs 0))
-
   ;; The canonical AOSD1 wire bytes of a profile, after Appendix B.2 validation on plat (ERR_CORRUPT on failure).
   (def os-ui-aosd1-bytes ((p UiProfParams) (rows (list UiDomRow)) (ceils (list UiCeilRow)) (plat UiPlatform))
     -> (res/Result str str)
@@ -531,8 +486,8 @@
       (if (res/err-p v)
         (res/Err (res/err-err v))
         (res/Ok (strbuf-to-str
-                  (push-ceils (push-u8 (push-rows (push-u16 (push-header (strbuf-new 1024) p) (row-count rows)) rows)
-                                       (ceil-count ceils))
+                  (push-ceils (push-u8 (push-rows (push-u16 (push-header (strbuf-new 1024) p) (len rows)) rows)
+                                       (len ceils))
                               ceils))))))
 
   ;; Encode one hex nibble 0..15 as a lowercase ASCII byte.

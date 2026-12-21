@@ -87,7 +87,7 @@
     uicompleteout-outcome UiResolveOut make-uiresolveout uiresolveout-p uiresolveout-ledger
     uiresolveout-outcome uiresolveout-child-ref uiresolveout-deferred-notice UiDecideOut
     make-uidecideout uidecideout-p uidecideout-ledger uidecideout-receipt rec-upd-overlay
-    lg-with-active os-consent-scanout-new os-consent-locked-p os-consent-quarantined-p
+    rec-set-f lg-set lg-upd-fence receipt-set-flags ticket-set-state lg-with-active os-consent-scanout-new os-consent-locked-p os-consent-quarantined-p
     os-consent-bump-lock-evidence-gen os-consent-enter-locking os-consent-ack-keystore-barrier
     os-consent-latch-lock-frame os-consent-commit-unlock-handoff os-consent-latch-neutral-frame
     os-consent-latch-framed-ro os-consent-elect-quarantine os-consent-finish-quarantine
@@ -100,7 +100,6 @@
   (import os_access :as acc)
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
-  (import os_display :as disp)
   (import os_input :as inp)
 
   ;; Consent kinds (Section 4.1).
@@ -398,17 +397,99 @@
       (consentrecord-outcome r) (consentrecord-minted-slot r) (consentrecord-notify-reserved r)
       unav (consentrecord-owner-handle r) (consentrecord-req-handle r)))
 
+  ;; Single-source 64-field ConsentRecord patcher for common consent-lifecycle transitions.
+  (def rec-set-f ((r ConsentRecord) (k i64) (v any)) -> ConsentRecord
+    (make-consentrecord
+      (consentrecord-consent-id r) (consentrecord-kind r) (consentrecord-req-class r)
+      (if (fx= k 0) v (consentrecord-state r)) (consentrecord-display-epoch r) (consentrecord-req-boot r)
+      (if (fx= k 1) v (consentrecord-req-dom r)) (if (fx= k 2) v (consentrecord-req-gen r))
+      (consentrecord-req-surface-id r) (consentrecord-req-surf-epoch r)
+      (if (fx= k 3) v (consentrecord-owner-dom r)) (if (fx= k 4) v (consentrecord-owner-gen r))
+      (consentrecord-egress-epoch r) (if (fx= k 5) v (consentrecord-arm-state r))
+      (consentrecord-sink r) (consentrecord-max-count r) (consentrecord-duration-ms r)
+      (consentrecord-stills r) (consentrecord-admitted-ms r) (consentrecord-deadline-ms r)
+      (consentrecord-presented-us r) (consentrecord-presented-input-seq r)
+      (consentrecord-presented-frame-seq r) (consentrecord-geom-ep r)
+      (if (fx= k 6) v (consentrecord-content-ep r)) (if (fx= k 7) v (consentrecord-presented-content-digest r))
+      (if (fx= k 8) v (consentrecord-parent-space-slot r)) (if (fx= k 9) v (consentrecord-parent-slot-epoch r))
+      (consentrecord-bound-space-id r) (consentrecord-bound-obj-id r) (consentrecord-bound-cid r)
+      (consentrecord-bound-policy-epoch r) (consentrecord-bound-type-bit r)
+      (consentrecord-bound-conf-cls r) (consentrecord-bound-allowed-sinks r)
+      (consentrecord-bound-origin-foreign r) (consentrecord-bound-owner-dom r)
+      (consentrecord-bound-label r) (consentrecord-bound-meta-rev r) (consentrecord-review-digest r)
+      (if (fx= k 10) v (consentrecord-confirm-ms r)) (if (fx= k 11) v (consentrecord-ticket-id r))
+      (consentrecord-sys-request-id r) (consentrecord-sys-action-digest r)
+      (if (fx= k 12) v (consentrecord-sys-row-decisions r))
+      (if (fx= k 13) v (consentrecord-confirm-control-version r))
+      (if (fx= k 14) v (consentrecord-confirm-evidence-id r))
+      (if (fx= k 15) v (consentrecord-confirm-content-digest r))
+      (if (fx= k 16) v (consentrecord-confirm-used r))
+      (consentrecord-sys-target-kind r) (consentrecord-sys-target-a r) (consentrecord-sys-target-b r)
+      (consentrecord-sys-target-c r) (consentrecord-sys-target-digest r)
+      (consentrecord-sys-consumer-dom r) (consentrecord-sys-consumer-epoch r)
+      (consentrecord-sys-receipt-slot r) (consentrecord-sys-issuing-display-epoch r)
+      (consentrecord-outcome r) (consentrecord-minted-slot r)
+      (if (fx= k 17) v (consentrecord-notify-reserved r)) (if (fx= k 18) v (consentrecord-unavailable r))
+      (if (fx= k 19) v (consentrecord-owner-handle r)) (consentrecord-req-handle r)))
+
+  ;; Single-source 21-field UiConsentLedger field patcher (tags 0..12) eliminating duplicate constructor codegen.
+  (def lg-set ((lg UiConsentLedger) (k i64) (v any)) -> UiConsentLedger
+    (make-uiconsentledger
+      (uiconsentledger-boot-id lg) (if (fx= k 5) v (uiconsentledger-display-epoch lg))
+      (uiconsentledger-cooldown-base-ms lg) (if (fx= k 9) v (uiconsentledger-next-consent-id lg))
+      (if (fx= k 10) v (uiconsentledger-next-ticket-id lg)) (if (fx= k 8) v (uiconsentledger-next-receipt-id lg))
+      (uiconsentledger-next-owner-handle lg) (uiconsentledger-next-ep-handles lg)
+      (if (fx= k 0) v (uiconsentledger-active lg)) (if (fx= k 6) v (uiconsentledger-tiles lg))
+      (if (fx= k 7) v (uiconsentledger-selected-tile lg)) (if (fx= k 1) v (uiconsentledger-tickets lg))
+      (if (fx= k 2) v (uiconsentledger-outcomes lg)) (if (fx= k 3) v (uiconsentledger-receipts lg))
+      (uiconsentledger-history lg) (uiconsentledger-cooldowns lg) (uiconsentledger-streaks lg)
+      (if (fx= k 11) v (uiconsentledger-recent-admits lg)) (if (fx= k 12) v (uiconsentledger-owner-handles lg))
+      (uiconsentledger-req-handles lg) (if (fx= k 4) v (uiconsentledger-scanout lg))))
+
+  ;; Shared ledger updater for lock/quarantine/display-restart fence transitions.
+  (def lg-upd-fence ((lg UiConsentLedger) (de i64) (tm (map i64 ConsentTicket))
+                     (rm (map i64 UiReceipt)) (sa ScanoutAuthority)) -> UiConsentLedger
+    (lg-set (lg-set (lg-set (lg-set lg 5 de) 1 tm) 3 rm) 4 sa))
+
+  ;; Update burned/revoked flags on an 18-field UiReceipt without duplicating the constructor.
+  (def receipt-set-flags ((r UiReceipt) (burned bool) (revoked bool)) -> UiReceipt
+    (make-uireceipt
+      (uireceipt-receipt-id r) (uireceipt-boot-id r) (uireceipt-consent-id r)
+      (uireceipt-kind r) (uireceipt-display-epoch r) (uireceipt-request-id r)
+      (uireceipt-action-digest r) (uireceipt-row-decisions r)
+      (uireceipt-target-kind r) (uireceipt-target-a r) (uireceipt-target-b r)
+      (uireceipt-target-c r) (uireceipt-target-digest r)
+      (uireceipt-consumer-dom r) (uireceipt-consumer-epoch r)
+      (uireceipt-expires-ms r) burned revoked))
+
+  ;; Update state and child-ref on a 16-field ConsentTicket without duplicating the constructor.
+  (def ticket-set-state ((tk ConsentTicket) (state i64) (cref i64)) -> ConsentTicket
+    (make-consentticket
+      (consentticket-ticket-id tk) (consentticket-boot-id tk) (consentticket-consent-id tk)
+      state (consentticket-expires-ms tk) (consentticket-req-dom tk)
+      (consentticket-req-gen tk) (consentticket-owner-dom tk) (consentticket-owner-gen tk)
+      (consentticket-parent-space-slot tk) (consentticket-parent-slot-epoch tk)
+      (consentticket-descriptor-digest tk) (consentticket-egress-epoch tk)
+      (consentticket-fence-gen tk) cref (consentticket-child-lease-exp tk)))
+
   ;; Helper: copy UiConsentLedger replacing active record only.
   (def lg-with-active ((lg UiConsentLedger) (rec (? ConsentRecord))) -> UiConsentLedger
-    (make-uiconsentledger
-      (uiconsentledger-boot-id lg) (uiconsentledger-display-epoch lg) (uiconsentledger-cooldown-base-ms lg)
-      (uiconsentledger-next-consent-id lg) (uiconsentledger-next-ticket-id lg)
-      (uiconsentledger-next-receipt-id lg) (uiconsentledger-next-owner-handle lg)
-      (uiconsentledger-next-ep-handles lg) rec (uiconsentledger-tiles lg)
-      (uiconsentledger-selected-tile lg) (uiconsentledger-tickets lg)
-      (uiconsentledger-outcomes lg) (uiconsentledger-receipts lg) (uiconsentledger-history lg)
-      (uiconsentledger-cooldowns lg) (uiconsentledger-streaks lg) (uiconsentledger-recent-admits lg)
-      (uiconsentledger-owner-handles lg) (uiconsentledger-req-handles lg) (uiconsentledger-scanout lg)))
+    (lg-set lg 0 rec))
+
+  ;; Shared ScanoutAuthority state updater keeping takeover fields unchanged unless clear-tk is true.
+  (def- sa-upd ((sa ScanoutAuthority) (ls i64) (eu bool) (qs i64) (fg i64) (sg i64) (clear-tk bool)
+                (fr bool) (baf i64) (lfl i64) (ht i64) (rt i64) (rd i64) (leg i64) (lleg i64)) -> ScanoutAuthority
+    (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2) ls eu qs fg sg
+      (if clear-tk 0 (scanoutauthority-takeover-reporter sa))
+      (if clear-tk (TAKEOVER-NONE) (scanoutauthority-takeover-kind sa))
+      (if clear-tk 0 (scanoutauthority-takeover-id-0 sa))
+      (if clear-tk 0 (scanoutauthority-takeover-id-1 sa))
+      (if clear-tk 0 (scanoutauthority-takeover-id-2 sa))
+      (if clear-tk 0 (scanoutauthority-takeover-id-3 sa))
+      (if clear-tk 0 (scanoutauthority-takeover-scanout-gen sa))
+      (if clear-tk 0 (scanoutauthority-takeover-evidence-gen sa))
+      (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
+      (scanoutauthority-recovery-retries sa) fr baf lfl ht rt rd leg lleg))
 
   ;; Construct initial ScanoutAuthority at boot (session starts NEVER-UNLOCKED(0), latched-lock-ev-gen=0).
   (def os-consent-scanout-new () -> ScanoutAuthority
@@ -425,46 +506,25 @@
 
   ;; Advance lock_evidence_gen on ScanoutAuthority (used by scheduling-gap prelude and revocations).
   (def os-consent-bump-lock-evidence-gen ((sa ScanoutAuthority)) -> ScanoutAuthority
-    (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                           (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
-                           (scanoutauthority-qstate sa) (scanoutauthority-fence-gen sa)
-                           (scanoutauthority-scanout-gen sa) (scanoutauthority-takeover-reporter sa)
-                           (scanoutauthority-takeover-kind sa) (scanoutauthority-takeover-id-0 sa)
-                           (scanoutauthority-takeover-id-1 sa) (scanoutauthority-takeover-id-2 sa)
-                           (scanoutauthority-takeover-id-3 sa) (scanoutauthority-takeover-scanout-gen sa)
-                           (scanoutauthority-takeover-evidence-gen sa) (scanoutauthority-finisher-token sa)
-                           (scanoutauthority-quarantine-episode sa) (scanoutauthority-recovery-retries sa)
-                           (scanoutauthority-framed-ro sa) (scanoutauthority-barrier-acked-fence sa)
-                           (scanoutauthority-lock-frame-latched-fence sa) (scanoutauthority-handoff-token sa)
-                           (scanoutauthority-recovery-token sa) (scanoutauthority-recovery-deadline-ms sa)
-                           (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0))
+    (sa-upd sa (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
+            (scanoutauthority-qstate sa) (scanoutauthority-fence-gen sa) (scanoutauthority-scanout-gen sa) nil
+            (scanoutauthority-framed-ro sa) (scanoutauthority-barrier-acked-fence sa)
+            (scanoutauthority-lock-frame-latched-fence sa) (scanoutauthority-handoff-token sa)
+            (scanoutauthority-recovery-token sa) (scanoutauthority-recovery-deadline-ms sa)
+            (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0))
 
   ;; First atomic step of LOCKING (Section 7.7): idempotent join if already LOCKING; otherwise
   ;; enters LOCKING, advances fence_gen, scanout_gen and lock_evidence_gen, clears handoff_token.
   (def os-consent-enter-locking ((sa ScanoutAuthority)) -> ScanoutAuthority
     (if (fx= (scanoutauthority-lock-state sa) (inp/SESSION-LOCKING))
       sa
-      (let* ((fg (fx+ (scanoutauthority-fence-gen sa) 1))
-             (sg (fx+ (scanoutauthority-scanout-gen sa) 1))
-             (leg (fx+ (scanoutauthority-lock-evidence-gen sa) 1))
-             (qs (if (fx= (scanoutauthority-qstate sa) (QSTATE-RECOVERING))
-                   (QSTATE-PENDING) (scanoutauthority-qstate sa)))
-             (clear-tk (fx= qs (QSTATE-QUARANTINED))))
-        (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                               (inp/SESSION-LOCKING) (scanoutauthority-ever-unlocked sa) qs fg sg
-                               (if clear-tk 0 (scanoutauthority-takeover-reporter sa))
-                               (if clear-tk (TAKEOVER-NONE) (scanoutauthority-takeover-kind sa))
-                               (if clear-tk 0 (scanoutauthority-takeover-id-0 sa))
-                               (if clear-tk 0 (scanoutauthority-takeover-id-1 sa))
-                               (if clear-tk 0 (scanoutauthority-takeover-id-2 sa))
-                               (if clear-tk 0 (scanoutauthority-takeover-id-3 sa))
-                               (if clear-tk 0 (scanoutauthority-takeover-scanout-gen sa))
-                               (if clear-tk 0 (scanoutauthority-takeover-evidence-gen sa))
-                               (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                               (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                               (scanoutauthority-barrier-acked-fence sa)
-                               (scanoutauthority-lock-frame-latched-fence sa)
-                               0 0 0 leg 0))))
+      (let* ((qs (if (fx= (scanoutauthority-qstate sa) (QSTATE-RECOVERING))
+                   (QSTATE-PENDING) (scanoutauthority-qstate sa))))
+        (sa-upd sa (inp/SESSION-LOCKING) (scanoutauthority-ever-unlocked sa) qs
+                (fx+ (scanoutauthority-fence-gen sa) 1) (fx+ (scanoutauthority-scanout-gen sa) 1)
+                (fx= qs (QSTATE-QUARANTINED)) (scanoutauthority-framed-ro sa)
+                (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
+                0 0 0 (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0))))
 
   ;; Complete LOCKING -> NEVER-UNLOCKED (if ever_unlocked=nil) or LOCKED (if ever_unlocked=t) when both
   ;; the keystore barrier and the lock/emergency frame latch match the live fence_gen.
@@ -473,19 +533,11 @@
       (if (and (fx= (scanoutauthority-lock-state sa) (inp/SESSION-LOCKING))
                (fx= (scanoutauthority-barrier-acked-fence sa) fg)
                (fx= (scanoutauthority-lock-frame-latched-fence sa) fg))
-        (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                               (if (scanoutauthority-ever-unlocked sa) (inp/SESSION-LOCKED) (inp/SESSION-NEVER-UNLOCKED))
-                               (scanoutauthority-ever-unlocked sa) (scanoutauthority-qstate sa)
-                               fg (scanoutauthority-scanout-gen sa)
-                               (scanoutauthority-takeover-reporter sa) (scanoutauthority-takeover-kind sa)
-                               (scanoutauthority-takeover-id-0 sa) (scanoutauthority-takeover-id-1 sa)
-                               (scanoutauthority-takeover-id-2 sa) (scanoutauthority-takeover-id-3 sa)
-                               (scanoutauthority-takeover-scanout-gen sa) (scanoutauthority-takeover-evidence-gen sa)
-                               (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                               (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                               fg fg (scanoutauthority-handoff-token sa) (scanoutauthority-recovery-token sa)
-                               (scanoutauthority-recovery-deadline-ms sa) (scanoutauthority-lock-evidence-gen sa)
-                               (scanoutauthority-lock-evidence-gen sa))
+        (sa-upd sa (if (scanoutauthority-ever-unlocked sa) (inp/SESSION-LOCKED) (inp/SESSION-NEVER-UNLOCKED))
+                (scanoutauthority-ever-unlocked sa) (scanoutauthority-qstate sa) fg (scanoutauthority-scanout-gen sa) nil
+                (scanoutauthority-framed-ro sa) fg fg (scanoutauthority-handoff-token sa)
+                (scanoutauthority-recovery-token sa) (scanoutauthority-recovery-deadline-ms sa)
+                (scanoutauthority-lock-evidence-gen sa) (scanoutauthority-lock-evidence-gen sa))
         sa)))
 
   ;; Record keystore lock-channel barrier acknowledgment for fence-gen.
@@ -494,19 +546,12 @@
       ((not (fx= (scanoutauthority-lock-state sa) (inp/SESSION-LOCKING))) (res/Err "ERR_STATE: not in LOCKING"))
       ((not (fx= fence-gen (scanoutauthority-fence-gen sa))) (res/Err "ERR_STALE: barrier fence_gen mismatch"))
       (t (res/Ok (maybe-finish-locking
-                   (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                          (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
-                                          (scanoutauthority-qstate sa) fence-gen (scanoutauthority-scanout-gen sa)
-                                          (scanoutauthority-takeover-reporter sa) (scanoutauthority-takeover-kind sa)
-                                          (scanoutauthority-takeover-id-0 sa) (scanoutauthority-takeover-id-1 sa)
-                                          (scanoutauthority-takeover-id-2 sa) (scanoutauthority-takeover-id-3 sa)
-                                          (scanoutauthority-takeover-scanout-gen sa) (scanoutauthority-takeover-evidence-gen sa)
-                                          (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                                          (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                                          fence-gen (scanoutauthority-lock-frame-latched-fence sa)
-                                          (scanoutauthority-handoff-token sa) (scanoutauthority-recovery-token sa)
-                                          (scanoutauthority-recovery-deadline-ms sa) (scanoutauthority-lock-evidence-gen sa)
-                                          (scanoutauthority-latched-lock-ev-gen sa)))))))
+                   (sa-upd sa (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
+                           (scanoutauthority-qstate sa) fence-gen (scanoutauthority-scanout-gen sa) nil
+                           (scanoutauthority-framed-ro sa) fence-gen (scanoutauthority-lock-frame-latched-fence sa)
+                           (scanoutauthority-handoff-token sa) (scanoutauthority-recovery-token sa)
+                           (scanoutauthority-recovery-deadline-ms sa) (scanoutauthority-lock-evidence-gen sa)
+                           (scanoutauthority-latched-lock-ev-gen sa)))))))
 
   ;; Record qualifying lock frame latch (accepts NEVER-UNLOCKED, LOCKED and LOCKING so initial lock
   ;; presentation establishes latched-lock-ev-gen before first unlock; Opus M-C).
@@ -521,20 +566,11 @@
              (not (fx= scanout-gen (scanoutauthority-scanout-gen sa))))
          (res/Err "ERR_STALE: lock frame generation mismatch"))
         (t (res/Ok (maybe-finish-locking
-                     (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                            ls (scanoutauthority-ever-unlocked sa)
-                                            (scanoutauthority-qstate sa) fence-gen scanout-gen
-                                            (scanoutauthority-takeover-reporter sa) (scanoutauthority-takeover-kind sa)
-                                            (scanoutauthority-takeover-id-0 sa) (scanoutauthority-takeover-id-1 sa)
-                                            (scanoutauthority-takeover-id-2 sa) (scanoutauthority-takeover-id-3 sa)
-                                            (scanoutauthority-takeover-scanout-gen sa) (scanoutauthority-takeover-evidence-gen sa)
-                                            (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                                            (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                                            (scanoutauthority-barrier-acked-fence sa) fence-gen
-                                            (scanoutauthority-handoff-token sa) (scanoutauthority-recovery-token sa)
-                                            (scanoutauthority-recovery-deadline-ms sa)
-                                            (scanoutauthority-lock-evidence-gen sa)
-                                            (scanoutauthority-lock-evidence-gen sa))))))))
+                     (sa-upd sa ls (scanoutauthority-ever-unlocked sa) (scanoutauthority-qstate sa) fence-gen scanout-gen nil
+                             (scanoutauthority-framed-ro sa) (scanoutauthority-barrier-acked-fence sa) fence-gen
+                             (scanoutauthority-handoff-token sa) (scanoutauthority-recovery-token sa)
+                             (scanoutauthority-recovery-deadline-ms sa)
+                             (scanoutauthority-lock-evidence-gen sa) (scanoutauthority-lock-evidence-gen sa))))))))
 
   ;; Commit an authenticated unlock from NEVER-UNLOCKED(0) or LOCKED(2) into UNLOCKING-DISPLAY(4).
   ;; Enforces that a lock frame has latched for the live lock_evidence_gen (Opus M-C).
@@ -547,17 +583,10 @@
                 (not (fx= (scanoutauthority-lock-state sa) (inp/SESSION-LOCKED))))
            (not (fx= (scanoutauthority-latched-lock-ev-gen sa) (scanoutauthority-lock-evidence-gen sa))))
        (res/Err "ERR_STATE: unlock commit refused (fenced, wrong state or lock frame not latched)"))
-      (t (res/Ok (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                        (inp/SESSION-UNLOCKING-DISPLAY) t (QSTATE-RUNNING)
-                                        (scanoutauthority-fence-gen sa) (fx+ (scanoutauthority-scanout-gen sa) 1)
-                                        (scanoutauthority-takeover-reporter sa) (scanoutauthority-takeover-kind sa)
-                                        (scanoutauthority-takeover-id-0 sa) (scanoutauthority-takeover-id-1 sa)
-                                        (scanoutauthority-takeover-id-2 sa) (scanoutauthority-takeover-id-3 sa)
-                                        (scanoutauthority-takeover-scanout-gen sa) (scanoutauthority-takeover-evidence-gen sa)
-                                        (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                                        (scanoutauthority-recovery-retries sa) nil
-                                        (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
-                                        handoff-token 0 0 (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0)))))
+      (t (res/Ok (sa-upd sa (inp/SESSION-UNLOCKING-DISPLAY) t (QSTATE-RUNNING)
+                         (scanoutauthority-fence-gen sa) (fx+ (scanoutauthority-scanout-gen sa) 1) nil nil
+                         (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
+                         handoff-token 0 0 (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0)))))
 
   ;; Complete UNLOCKING-DISPLAY -> UNLOCKED at the qualifying neutral frame latch matching handoff-token.
   (def os-consent-latch-neutral-frame ((sa ScanoutAuthority) (handoff-token i64) (scanout-gen i64))
@@ -569,34 +598,28 @@
       ((or (not (fx= handoff-token (scanoutauthority-handoff-token sa)))
            (not (fx= scanout-gen (scanoutauthority-scanout-gen sa))))
        (res/Err "ERR_STALE: neutral handoff token or scanout_gen mismatch"))
-      (t (res/Ok (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                        (inp/SESSION-UNLOCKED) t (QSTATE-RUNNING)
-                                        (scanoutauthority-fence-gen sa) (fx+ scanout-gen 1)
-                                        (scanoutauthority-takeover-reporter sa) (scanoutauthority-takeover-kind sa)
-                                        (scanoutauthority-takeover-id-0 sa) (scanoutauthority-takeover-id-1 sa)
-                                        (scanoutauthority-takeover-id-2 sa) (scanoutauthority-takeover-id-3 sa)
-                                        (scanoutauthority-takeover-scanout-gen sa) (scanoutauthority-takeover-evidence-gen sa)
-                                        (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                                        (scanoutauthority-recovery-retries sa) nil
-                                        (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
-                                        0 0 0 (scanoutauthority-lock-evidence-gen sa) 0)))))
+      (t (res/Ok (sa-upd sa (inp/SESSION-UNLOCKED) t (QSTATE-RUNNING)
+                         (scanoutauthority-fence-gen sa) (fx+ scanout-gen 1) nil nil
+                         (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
+                         0 0 0 (scanoutauthority-lock-evidence-gen sa) 0)))))
 
   ;; Sticky framed_ro latch (Section 10.1): if UNLOCKING-DISPLAY, atomically enters LOCKING.
   (def os-consent-latch-framed-ro ((sa ScanoutAuthority)) -> ScanoutAuthority
     (let ((sa0 (if (fx= (scanoutauthority-lock-state sa) (inp/SESSION-UNLOCKING-DISPLAY))
                  (os-consent-enter-locking sa) sa)))
-      (make-scanoutauthority (fx+ (scanoutauthority-seq sa0) 2)
-                             (scanoutauthority-lock-state sa0) (scanoutauthority-ever-unlocked sa0)
-                             (scanoutauthority-qstate sa0) (scanoutauthority-fence-gen sa0)
-                             (fx+ (scanoutauthority-scanout-gen sa0) 1)
-                             (scanoutauthority-takeover-reporter sa0) (scanoutauthority-takeover-kind sa0)
-                             (scanoutauthority-takeover-id-0 sa0) (scanoutauthority-takeover-id-1 sa0)
-                             (scanoutauthority-takeover-id-2 sa0) (scanoutauthority-takeover-id-3 sa0)
-                             (scanoutauthority-takeover-scanout-gen sa0) (scanoutauthority-takeover-evidence-gen sa0)
-                             (scanoutauthority-finisher-token sa0) (scanoutauthority-quarantine-episode sa0)
-                             (scanoutauthority-recovery-retries sa0) t
-                             (scanoutauthority-barrier-acked-fence sa0) (scanoutauthority-lock-frame-latched-fence sa0)
-                             0 0 0 (fx+ (scanoutauthority-lock-evidence-gen sa0) 1) 0)))
+      (sa-upd sa0 (scanoutauthority-lock-state sa0) (scanoutauthority-ever-unlocked sa0)
+              (scanoutauthority-qstate sa0) (scanoutauthority-fence-gen sa0)
+              (fx+ (scanoutauthority-scanout-gen sa0) 1) nil t
+              (scanoutauthority-barrier-acked-fence sa0) (scanoutauthority-lock-frame-latched-fence sa0)
+              0 0 0 (fx+ (scanoutauthority-lock-evidence-gen sa0) 1) 0)))
+
+  ;; Shared ScanoutAuthority updater for quarantine/recovery transitions setting takeover/finisher/episode/retries fields.
+  (def- sa-set-tk ((sa ScanoutAuthority) (qs i64) (sg i64) (rep i64) (tkk i64) (id0 i64) (id1 i64) (id2 i64) (id3 i64)
+                   (tsg i64) (tev i64) (ftok i64) (ep i64) (ret i64) (lfl i64) (ht i64) (rt i64) (rd i64) (leg i64)) -> ScanoutAuthority
+    (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2) (scanoutauthority-lock-state sa)
+      (scanoutauthority-ever-unlocked sa) qs (scanoutauthority-fence-gen sa) sg
+      rep tkk id0 id1 id2 id3 tsg tev ftok ep ret (scanoutauthority-framed-ro sa)
+      (scanoutauthority-barrier-acked-fence sa) lfl ht rt rd leg 0))
 
   ;; Single-owner quarantine election (Section 4.2): clears pre-election lock-frame-latched-fence so old
   ;; lock frames cannot satisfy LOCKING after quarantine election (Codex #10), while keeping handoff_token.
@@ -613,14 +636,9 @@
                (retries (if (fx= qs (QSTATE-RUNNING)) 0 (scanoutauthority-recovery-retries sa)))
                (keep-ht (if (fx= (scanoutauthority-lock-state sa) (inp/SESSION-UNLOCKING-DISPLAY))
                           (scanoutauthority-handoff-token sa) 0)))
-           (res/Ok (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                          (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
-                                          (QSTATE-PENDING) (scanoutauthority-fence-gen sa)
-                                          (fx+ (scanoutauthority-scanout-gen sa) 1)
-                                          0 (TAKEOVER-NONE) 0 0 0 0 0 0
-                                          finisher-token ep retries (scanoutauthority-framed-ro sa)
-                                          (scanoutauthority-barrier-acked-fence sa) 0
-                                          keep-ht 0 0 (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0)))))))
+           (res/Ok (sa-set-tk sa (QSTATE-PENDING) (fx+ (scanoutauthority-scanout-gen sa) 1)
+                              0 (TAKEOVER-NONE) 0 0 0 0 0 0 finisher-token ep retries 0
+                              keep-ht 0 0 (fx+ (scanoutauthority-lock-evidence-gen sa) 1))))))))
 
   ;; Finisher step: PENDING -> QUARANTINED. Satisfies LOCKING frame prerequisite ONLY with TAKEOVER-LATCH/BLANK.
   (def os-consent-finish-quarantine ((sa ScanoutAuthority) (finisher-token i64)
@@ -635,19 +653,14 @@
        (let* ((sg (fx+ (scanoutauthority-scanout-gen sa) 1))
               (has-tk (not (fx= tk-kind (TAKEOVER-NONE))))
               (latched-f (if (and has-tk (fx= (scanoutauthority-lock-state sa) (inp/SESSION-LOCKING)))
-                           (scanoutauthority-fence-gen sa) 0))
-              (sa1 (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                          (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
-                                          (QSTATE-QUARANTINED) (scanoutauthority-fence-gen sa) sg
-                                          (if has-tk reporter 0) tk-kind
-                                          (if has-tk id0 0) (if has-tk id1 0) (if has-tk id2 0) (if has-tk id3 0)
-                                          (if has-tk sg 0) (if has-tk evidence-gen 0)
-                                          finisher-token (scanoutauthority-quarantine-episode sa)
-                                          (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                                          (scanoutauthority-barrier-acked-fence sa) latched-f
-                                          (scanoutauthority-handoff-token sa) 0 0
-                                          (scanoutauthority-lock-evidence-gen sa) 0)))
-         (res/Ok (maybe-finish-locking sa1))))))
+                           (scanoutauthority-fence-gen sa) 0)))
+         (res/Ok (maybe-finish-locking
+                   (sa-set-tk sa (QSTATE-QUARANTINED) sg
+                              (if has-tk reporter 0) tk-kind (if has-tk id0 0) (if has-tk id1 0)
+                              (if has-tk id2 0) (if has-tk id3 0) (if has-tk sg 0) (if has-tk evidence-gen 0)
+                              finisher-token (scanoutauthority-quarantine-episode sa)
+                              (scanoutauthority-recovery-retries sa) latched-f
+                              (scanoutauthority-handoff-token sa) 0 0 (scanoutauthority-lock-evidence-gen sa))))))))
 
   ;; Republish takeover_complete while QUARANTINED; requires matching expected-scanout-gen (Codex #10).
   (def os-consent-republish-takeover ((sa ScanoutAuthority) (finisher-token i64) (expected-scanout-gen i64)
@@ -665,32 +678,22 @@
        (let* ((sg (scanoutauthority-scanout-gen sa))
               (latched-f (if (fx= (scanoutauthority-lock-state sa) (inp/SESSION-LOCKING))
                            (scanoutauthority-fence-gen sa)
-                           (scanoutauthority-lock-frame-latched-fence sa)))
-              (sa1 (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                          (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
-                                          (QSTATE-QUARANTINED) (scanoutauthority-fence-gen sa) sg
-                                          reporter tk-kind id0 id1 id2 id3 sg evidence-gen
-                                          finisher-token (scanoutauthority-quarantine-episode sa)
-                                          (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                                          (scanoutauthority-barrier-acked-fence sa) latched-f
-                                          (scanoutauthority-handoff-token sa) 0 0
-                                          (scanoutauthority-lock-evidence-gen sa) 0)))
-         (res/Ok (maybe-finish-locking sa1))))))
+                           (scanoutauthority-lock-frame-latched-fence sa))))
+         (res/Ok (maybe-finish-locking
+                   (sa-set-tk sa (QSTATE-QUARANTINED) sg reporter tk-kind id0 id1 id2 id3 sg evidence-gen
+                              finisher-token (scanoutauthority-quarantine-episode sa)
+                              (scanoutauthority-recovery-retries sa) latched-f
+                              (scanoutauthority-handoff-token sa) 0 0 (scanoutauthority-lock-evidence-gen sa))))))))
 
   ;; Invalidate takeover_complete and any uncompleted lock-frame latch on rejected latch/producer replace.
   (def os-consent-invalidate-takeover ((sa ScanoutAuthority)) -> ScanoutAuthority
     (let ((latched-f (if (fx= (scanoutauthority-lock-state sa) (inp/SESSION-LOCKING)) 0
                        (scanoutauthority-lock-frame-latched-fence sa))))
-      (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                             (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
-                             (scanoutauthority-qstate sa) (scanoutauthority-fence-gen sa)
-                             (fx+ (scanoutauthority-scanout-gen sa) 1)
-                             0 (TAKEOVER-NONE) 0 0 0 0 0 0
-                             (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                             (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                             (scanoutauthority-barrier-acked-fence sa) latched-f
-                             (scanoutauthority-handoff-token sa) 0 0
-                             (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0)))
+      (sa-upd sa (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
+              (scanoutauthority-qstate sa) (scanoutauthority-fence-gen sa)
+              (fx+ (scanoutauthority-scanout-gen sa) 1) t (scanoutauthority-framed-ro sa)
+              (scanoutauthority-barrier-acked-fence sa) latched-f (scanoutauthority-handoff-token sa)
+              0 0 (fx+ (scanoutauthority-lock-evidence-gen sa) 1) 0)))
 
   ;; T3-HW init-authorized QUARANTINED -> RECOVERING handoff (requires live takeover_complete and retries < 3).
   (def os-consent-begin-recovery ((sa ScanoutAuthority) (recovery-token i64) (now-ms i64))
@@ -702,18 +705,13 @@
       ((fx= (scanoutauthority-takeover-kind sa) (TAKEOVER-NONE)) (res/Err "ERR_STATE: no live takeover_complete"))
       ((fx>= (scanoutauthority-recovery-retries sa) (UI-RECOVERY-MAX-RETRIES))
        (res/Err "ERR_LIMIT: recovery retry ceiling reached"))
-      (t (res/Ok (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                        (scanoutauthority-lock-state sa) (scanoutauthority-ever-unlocked sa)
-                                        (QSTATE-RECOVERING) (scanoutauthority-fence-gen sa)
-                                        (fx+ (scanoutauthority-scanout-gen sa) 1)
-                                        0 (TAKEOVER-NONE) 0 0 0 0 0 0
-                                        (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                                        (fx+ (scanoutauthority-recovery-retries sa) 1)
-                                        (scanoutauthority-framed-ro sa)
-                                        (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
-                                        (scanoutauthority-handoff-token sa) recovery-token
-                                        (add-ts now-ms (UI-RECOVERY-LATCH-MS))
-                                        (scanoutauthority-lock-evidence-gen sa) 0)))))
+      (t (res/Ok (sa-set-tk sa (QSTATE-RECOVERING) (fx+ (scanoutauthority-scanout-gen sa) 1)
+                            0 (TAKEOVER-NONE) 0 0 0 0 0 0
+                            (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
+                            (fx+ (scanoutauthority-recovery-retries sa) 1)
+                            (scanoutauthority-lock-frame-latched-fence sa)
+                            (scanoutauthority-handoff-token sa) recovery-token
+                            (add-ts now-ms (UI-RECOVERY-LATCH-MS)) (scanoutauthority-lock-evidence-gen sa))))))
 
   ;; Complete RECOVERING -> RUNNING at the matching recovery frame latch within UI-RECOVERY-LATCH-MS.
   ;; In UNLOCKING-DISPLAY, requires non-zero committed handoff-token equality to complete unlock.
@@ -733,14 +731,10 @@
       (t
        (let ((ls (if (fx= (scanoutauthority-lock-state sa) (inp/SESSION-UNLOCKING-DISPLAY))
                    (inp/SESSION-UNLOCKED) (scanoutauthority-lock-state sa))))
-         (res/Ok (make-scanoutauthority (fx+ (scanoutauthority-seq sa) 2)
-                                        ls (scanoutauthority-ever-unlocked sa) (QSTATE-RUNNING)
-                                        (scanoutauthority-fence-gen sa) (fx+ scanout-gen 1)
-                                        0 (TAKEOVER-NONE) 0 0 0 0 0 0
-                                        (scanoutauthority-finisher-token sa) (scanoutauthority-quarantine-episode sa)
-                                        (scanoutauthority-recovery-retries sa) (scanoutauthority-framed-ro sa)
-                                        (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
-                                        0 0 0 (scanoutauthority-lock-evidence-gen sa) 0))))))
+         (res/Ok (sa-upd sa ls (scanoutauthority-ever-unlocked sa) (QSTATE-RUNNING)
+                         (scanoutauthority-fence-gen sa) (fx+ scanout-gen 1) t (scanoutauthority-framed-ro sa)
+                         (scanoutauthority-barrier-acked-fence sa) (scanoutauthority-lock-frame-latched-fence sa)
+                         0 0 0 (scanoutauthority-lock-evidence-gen sa) 0))))))
 
   ;; Sanitize one app-provided photo label to <= 32 printable ASCII bytes; non-printable -> '?'.
   (def- sanitize-bytes ((s str) (i i64) (limit i64) (acc str)) -> str

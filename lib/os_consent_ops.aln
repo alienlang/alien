@@ -16,7 +16,6 @@
   (import os_access :as acc)
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
-  (import os_display :as disp)
   (import os_input :as inp)
   (import os_ui_proto_sm :as psm)
 
@@ -29,7 +28,7 @@
     (let ((sa (st/uiconsentledger-scanout lg)))
       (cond
         ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
-         (res/Err "ERR_STATE: publication blocked by fence"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((or (not (ui/os-ui-valid-id-p ticket-id)) (not (ui/os-ui-valid-id-p child-ref))
              (not (ui/os-ui-valid-ts-p now-ms)))
          (res/Err "ERR_ARG: invalid ticket-publish parameters"))
@@ -54,37 +53,15 @@
                   (not (fx= live-egress-epoch (st/consentticket-egress-epoch tk))))
               (res/Err "ERR_STATE: ticket-publish guard mismatch, fence changed or expired"))
              (t
-              (let ((tk1 (st/make-consentticket
-                           (st/consentticket-ticket-id tk) (st/consentticket-boot-id tk) (st/consentticket-consent-id tk)
-                           (st/TICKET-PUBLISHED) (st/consentticket-expires-ms tk) (st/consentticket-req-dom tk)
-                           (st/consentticket-req-gen tk) (st/consentticket-owner-dom tk) (st/consentticket-owner-gen tk)
-                           (st/consentticket-parent-space-slot tk) (st/consentticket-parent-slot-epoch tk)
-                           (st/consentticket-descriptor-digest tk) (st/consentticket-egress-epoch tk)
-                           (st/consentticket-fence-gen tk) child-ref (st/consentticket-child-lease-exp tk))))
-                (res/Ok (st/make-uiconsentledger
-                          (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                          (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                          (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                          (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                          (st/uiconsentledger-active lg) (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                          (put (st/uiconsentledger-tickets lg) ticket-id tk1) (st/uiconsentledger-outcomes lg)
-                          (st/uiconsentledger-receipts lg) (st/uiconsentledger-history lg)
-                          (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
-                          (st/uiconsentledger-recent-admits lg) (st/uiconsentledger-owner-handles lg)
-                          (st/uiconsentledger-req-handles lg) sa))))))))))
+              (let ((tk1 (st/ticket-set-state tk (st/TICKET-PUBLISHED) child-ref)))
+                (res/Ok (st/lg-set lg 1 (put (st/uiconsentledger-tickets lg) ticket-id tk1)))))))))))
 
   ;; Cancel one ARMED ticket if still ARMED.
   (def- cancel-ticket-if-armed ((tm (map i64 st/ConsentTicket)) (tid i64)) -> (map i64 st/ConsentTicket)
     (if (not (has tm tid)) tm
       (let ((tk (get tm tid)))
         (if (not (fx= (st/consentticket-state tk) (st/TICKET-ARMED))) tm
-          (put tm tid (st/make-consentticket
-                        (st/consentticket-ticket-id tk) (st/consentticket-boot-id tk) (st/consentticket-consent-id tk)
-                        (st/TICKET-CANCELLED) (st/consentticket-expires-ms tk) (st/consentticket-req-dom tk)
-                        (st/consentticket-req-gen tk) (st/consentticket-owner-dom tk) (st/consentticket-owner-gen tk)
-                        (st/consentticket-parent-space-slot tk) (st/consentticket-parent-slot-epoch tk)
-                        (st/consentticket-descriptor-digest tk) (st/consentticket-egress-epoch tk)
-                        (st/consentticket-fence-gen tk) 0 (st/consentticket-child-lease-exp tk)))))))
+          (put tm tid (st/ticket-set-state tk (st/TICKET-CANCELLED) 0))))))
 
   ;; Cancel ALL ARMED tickets in map tm (atomic lock/quarantine fence transition; Opus M2).
   (def- cancel-all-armed-tickets ((ks (list i64)) (tm (map i64 st/ConsentTicket))) -> (map i64 st/ConsentTicket)
@@ -106,18 +83,8 @@
   (def os-consent-reclaim-tickets ((lg st/UiConsentLedger) (now-ms i64)) -> st/UiConsentLedger
     (let* ((rec (st/uiconsentledger-active lg))
            (atid (if (null rec) 0 (st/consentrecord-ticket-id rec))))
-      (st/make-uiconsentledger (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                            (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                            (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                            (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                            rec (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                            (reclaim-tickets-loop (map-keys (st/uiconsentledger-tickets lg))
-                                                  (st/uiconsentledger-tickets lg) atid now-ms)
-                            (st/uiconsentledger-outcomes lg) (st/uiconsentledger-receipts lg)
-                            (st/uiconsentledger-history lg) (st/uiconsentledger-cooldowns lg)
-                            (st/uiconsentledger-streaks lg) (st/uiconsentledger-recent-admits lg)
-                            (st/uiconsentledger-owner-handles lg) (st/uiconsentledger-req-handles lg)
-                            (st/uiconsentledger-scanout lg))))
+      (st/lg-set lg 1 (reclaim-tickets-loop (map-keys (st/uiconsentledger-tickets lg))
+                                            (st/uiconsentledger-tickets lg) atid now-ms))))
 
   ;; Enforce active consent deadlines (PENDING/PRESENTED deadline_ms, CONFIRMED owner timeout, MINTING ticket expiry)
   ;; before reclaiming tickets and expired outcomes (Opus M-B / Codex #11).
@@ -153,17 +120,7 @@
                 (out (if pub (st/OUTCOME-GRANTED) (st/OUTCOME-NOT-GRANTED)))
                 (cref (if pub (st/consentticket-child-ref (get tm1 tid)) 0))
                 (defer (st/os-consent-locked-p (st/uiconsentledger-scanout lg)))
-                (lg0 (st/make-uiconsentledger
-                       (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                       (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                       (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                       (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                       rec (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg) tm1
-                       (st/uiconsentledger-outcomes lg) (st/uiconsentledger-receipts lg)
-                       (st/uiconsentledger-history lg) (st/uiconsentledger-cooldowns lg)
-                       (st/uiconsentledger-streaks lg) (st/uiconsentledger-recent-admits lg)
-                       (st/uiconsentledger-owner-handles lg) (st/uiconsentledger-req-handles lg)
-                       (st/uiconsentledger-scanout lg)))
+                (lg0 (st/lg-set lg 1 tm1))
                 (lg1 (st/close-active lg0 rec out cref now-ms cooldown-base-ms defer)))
            (res/Ok (st/make-uiresolveout lg1 out cref (and pub defer))))))))
 
@@ -216,17 +173,7 @@
                             (st/consentrecord-sys-target-a rec) (st/consentrecord-sys-target-b rec)
                             (st/consentrecord-sys-target-c rec) (st/consentrecord-sys-target-digest rec)
                             live-consumer-dom live-consumer-epoch rexp nil nil))
-                    (lg0 (st/make-uiconsentledger
-                           (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                           (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                           (st/uiconsentledger-next-ticket-id lg) (fx+ rid 1)
-                           (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                           rec (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                           (st/uiconsentledger-tickets lg) (st/uiconsentledger-outcomes lg)
-                           (put (st/uiconsentledger-receipts lg) rid rcpt)
-                           (st/uiconsentledger-history lg) (st/uiconsentledger-cooldowns lg)
-                           (st/uiconsentledger-streaks lg) (st/uiconsentledger-recent-admits lg)
-                           (st/uiconsentledger-owner-handles lg) (st/uiconsentledger-req-handles lg) sa))
+                    (lg0 (st/lg-set (st/lg-set lg 8 (fx+ rid 1)) 3 (put (st/uiconsentledger-receipts lg) rid rcpt)))
                     (lg1 (st/close-active lg0 rec (st/OUTCOME-GRANTED) rid now-ms (st/uiconsentledger-cooldown-base-ms lg) nil)))
                (res/Ok (st/make-uidecideout lg1 rcpt)))))))))
 
@@ -239,7 +186,7 @@
     (let ((sa (st/uiconsentledger-scanout lg)))
       (cond
         ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
-         (res/Err "ERR_STATE: receipt-burn blocked by lock, framed_ro or quarantine"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((not (has (st/uiconsentledger-receipts lg) receipt-id)) (res/Err "ERR_PERM: unknown receipt_id"))
         (t
          (let* ((rcpt (get (st/uiconsentledger-receipts lg) receipt-id))
@@ -283,25 +230,8 @@
              ((not (fx= psm-ok 1))
               (res/Err "ERR_STATE: receipt-burn rejected by os_ui_proto_sm P8 gate"))
              (t
-              (let ((r1 (st/make-uireceipt
-                          (st/uireceipt-receipt-id rcpt) (st/uireceipt-boot-id rcpt) (st/uireceipt-consent-id rcpt)
-                          (st/uireceipt-kind rcpt) (st/uireceipt-display-epoch rcpt) (st/uireceipt-request-id rcpt)
-                          (st/uireceipt-action-digest rcpt) (st/uireceipt-row-decisions rcpt)
-                          (st/uireceipt-target-kind rcpt) (st/uireceipt-target-a rcpt) (st/uireceipt-target-b rcpt)
-                          (st/uireceipt-target-c rcpt) (st/uireceipt-target-digest rcpt)
-                          (st/uireceipt-consumer-dom rcpt) (st/uireceipt-consumer-epoch rcpt)
-                          (st/uireceipt-expires-ms rcpt) t nil)))
-                (res/Ok (st/make-uiconsentledger
-                          (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                          (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                          (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                          (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                          (st/uiconsentledger-active lg) (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                          (st/uiconsentledger-tickets lg) (st/uiconsentledger-outcomes lg)
-                          (put (st/uiconsentledger-receipts lg) receipt-id r1)
-                          (st/uiconsentledger-history lg) (st/uiconsentledger-cooldowns lg)
-                          (st/uiconsentledger-streaks lg) (st/uiconsentledger-recent-admits lg)
-                          (st/uiconsentledger-owner-handles lg) (st/uiconsentledger-req-handles lg) sa))))))))))
+              (let ((r1 (st/receipt-set-flags rcpt t nil)))
+                (res/Ok (st/lg-set lg 3 (put (st/uiconsentledger-receipts lg) receipt-id r1)))))))))))
 
   ;; Revoke all unburned receipts in map rm.
   (def- revoke-unburned-receipts ((ks (list i64)) (rm (map i64 st/UiReceipt))) -> (map i64 st/UiReceipt)
@@ -309,14 +239,7 @@
       (let* ((k (car ks)) (r (get rm k)))
         (revoke-unburned-receipts (cdr ks)
           (if (or (st/uireceipt-burned r) (st/uireceipt-revoked r)) rm
-            (put rm k (st/make-uireceipt
-                        (st/uireceipt-receipt-id r) (st/uireceipt-boot-id r) (st/uireceipt-consent-id r)
-                        (st/uireceipt-kind r) (st/uireceipt-display-epoch r) (st/uireceipt-request-id r)
-                        (st/uireceipt-action-digest r) (st/uireceipt-row-decisions r)
-                        (st/uireceipt-target-kind r) (st/uireceipt-target-a r) (st/uireceipt-target-b r)
-                        (st/uireceipt-target-c r) (st/uireceipt-target-digest r)
-                        (st/uireceipt-consumer-dom r) (st/uireceipt-consumer-epoch r)
-                        (st/uireceipt-expires-ms r) nil t)))))))
+            (put rm k (st/receipt-set-flags r nil t)))))))
 
   ;; Canonical cancellation of the active record (Section 7.1).
   (def os-consent-cancel ((lg st/UiConsentLedger) (now-ms i64) (cooldown-base-ms i64)) -> st/UiConsentLedger
@@ -335,16 +258,7 @@
     (let* ((sa1 (st/os-consent-enter-locking (st/uiconsentledger-scanout lg)))
            (tm1 (cancel-all-armed-tickets (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg)))
            (rm1 (revoke-unburned-receipts (map-keys (st/uiconsentledger-receipts lg)) (st/uiconsentledger-receipts lg)))
-           (lg0 (st/make-uiconsentledger
-                  (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                  (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                  (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                  (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                  (st/uiconsentledger-active lg) (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                  tm1 (st/uiconsentledger-outcomes lg) rm1 (st/uiconsentledger-history lg)
-                  (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
-                  (st/uiconsentledger-recent-admits lg) (st/uiconsentledger-owner-handles lg)
-                  (st/uiconsentledger-req-handles lg) sa1)))
+           (lg0 (st/lg-upd-fence lg (st/uiconsentledger-display-epoch lg) tm1 rm1 sa1)))
       (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg))))
 
   ;; Atomic ledger-level quarantine election (Opus M2): elects quarantine, cancels ALL ARMED tickets,
@@ -355,33 +269,14 @@
       (if (res/err-p rq) (res/Err (res/err-err rq))
         (let* ((tm1 (cancel-all-armed-tickets (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg)))
                (rm1 (revoke-unburned-receipts (map-keys (st/uiconsentledger-receipts lg)) (st/uiconsentledger-receipts lg)))
-               (lg0 (st/make-uiconsentledger
-                      (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                      (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                      (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                      (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                      (st/uiconsentledger-active lg) (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                      tm1 (st/uiconsentledger-outcomes lg) rm1 (st/uiconsentledger-history lg)
-                      (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
-                      (st/uiconsentledger-recent-admits lg) (st/uiconsentledger-owner-handles lg)
-                      (st/uiconsentledger-req-handles lg) (res/ok-val rq))))
+               (lg0 (st/lg-upd-fence lg (st/uiconsentledger-display-epoch lg) tm1 rm1 (res/ok-val rq))))
           (res/Ok (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg)))))))
 
   ;; Ledger-level scheduling-gap invalidation (Opus H3 / Neon #6): bumps lock_evidence_gen and cancels
   ;; any PRESENTED overlay as NOT-GRANTED.
   (def os-consent-ledger-bump-lock-evidence ((lg st/UiConsentLedger) (now-ms i64)) -> st/UiConsentLedger
     (let* ((sa1 (st/os-consent-bump-lock-evidence-gen (st/uiconsentledger-scanout lg)))
-           (lg0 (st/make-uiconsentledger
-                  (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                  (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                  (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                  (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                  (st/uiconsentledger-active lg) (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                  (st/uiconsentledger-tickets lg) (st/uiconsentledger-outcomes lg)
-                  (st/uiconsentledger-receipts lg) (st/uiconsentledger-history lg)
-                  (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
-                  (st/uiconsentledger-recent-admits lg) (st/uiconsentledger-owner-handles lg)
-                  (st/uiconsentledger-req-handles lg) sa1))
+           (lg0 (st/lg-set lg 4 sa1))
            (rec (st/uiconsentledger-active lg0)))
       (if (and (not (null rec)) (fx= (st/consentrecord-state rec) (st/LEDGER-PRESENTED)))
         (os-consent-cancel lg0 now-ms (st/uiconsentledger-cooldown-base-ms lg0))
@@ -392,16 +287,7 @@
                                       (now-ms i64) (cooldown-base-ms i64)) -> st/UiConsentLedger
     (let* ((tm1 (cancel-all-armed-tickets (map-keys (st/uiconsentledger-tickets lg)) (st/uiconsentledger-tickets lg)))
            (rm1 (revoke-unburned-receipts (map-keys (st/uiconsentledger-receipts lg)) (st/uiconsentledger-receipts lg)))
-           (lg0 (st/make-uiconsentledger
-                  (st/uiconsentledger-boot-id lg) new-display-epoch (st/uiconsentledger-cooldown-base-ms lg)
-                  (st/uiconsentledger-next-consent-id lg) (st/uiconsentledger-next-ticket-id lg)
-                  (st/uiconsentledger-next-receipt-id lg) (st/uiconsentledger-next-owner-handle lg)
-                  (st/uiconsentledger-next-ep-handles lg) (st/uiconsentledger-active lg)
-                  (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg) tm1
-                  (st/uiconsentledger-outcomes lg) rm1 (st/uiconsentledger-history lg)
-                  (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
-                  (st/uiconsentledger-recent-admits lg) (st/uiconsentledger-owner-handles lg)
-                  (st/uiconsentledger-req-handles lg) new-sa)))
+           (lg0 (st/lg-upd-fence lg new-display-epoch tm1 rm1 new-sa)))
       (os-consent-cancel lg0 now-ms cooldown-base-ms)))
 
   ;; Release deferred outcomes when session becomes UNLOCKED.
@@ -422,18 +308,9 @@
   ;; Flush deferred CapDelivered notices and start pollability clocks at unlock.
   (def os-consent-on-unlock-flush ((lg st/UiConsentLedger) (new-sa st/ScanoutAuthority) (now-ms i64))
       -> st/UiConsentLedger
-    (st/make-uiconsentledger (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                          (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                          (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                          (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                          (st/uiconsentledger-active lg) (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                          (st/uiconsentledger-tickets lg)
-                          (flush-outcomes-loop (map-keys (st/uiconsentledger-outcomes lg))
-                                               (st/uiconsentledger-outcomes lg) now-ms)
-                          (st/uiconsentledger-receipts lg) (st/uiconsentledger-history lg)
-                          (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
-                          (st/uiconsentledger-recent-admits lg) (st/uiconsentledger-owner-handles lg)
-                          (st/uiconsentledger-req-handles lg) new-sa))
+    (st/lg-set (st/lg-set lg 2 (flush-outcomes-loop (map-keys (st/uiconsentledger-outcomes lg))
+                                                    (st/uiconsentledger-outcomes lg) now-ms))
+               4 new-sa))
 
   ;; Reap retired outcome entries past 60s TTL or dead endpoint.
   (def- reap-outcomes-loop ((ks (list str)) (om (map str st/UiOutcomeEntry)) (dead-dom i64)
@@ -449,18 +326,8 @@
   ;; Public outcome-pool reaper.
   (def os-consent-reap-outcomes ((lg st/UiConsentLedger) (dead-dom i64) (dead-gen i64) (now-ms i64))
       -> st/UiConsentLedger
-    (st/make-uiconsentledger (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
-                          (st/uiconsentledger-cooldown-base-ms lg) (st/uiconsentledger-next-consent-id lg)
-                          (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
-                          (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
-                          (st/uiconsentledger-active lg) (st/uiconsentledger-tiles lg) (st/uiconsentledger-selected-tile lg)
-                          (st/uiconsentledger-tickets lg)
-                          (reap-outcomes-loop (map-keys (st/uiconsentledger-outcomes lg))
-                                              (st/uiconsentledger-outcomes lg) dead-dom dead-gen now-ms)
-                          (st/uiconsentledger-receipts lg) (st/uiconsentledger-history lg)
-                          (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
-                          (st/uiconsentledger-recent-admits lg) (st/uiconsentledger-owner-handles lg)
-                          (st/uiconsentledger-req-handles lg) (st/uiconsentledger-scanout lg)))
+    (st/lg-set lg 2 (reap-outcomes-loop (map-keys (st/uiconsentledger-outcomes lg))
+                                        (st/uiconsentledger-outcomes lg) dead-dom dead-gen now-ms)))
 
   ;; Non-destructive ui_consent_poll(handle) (Section 3.5, Appendix C):
   ;; ERR_PERM for foreign/unknown handle FIRST (whatever state), then ERR_STATE while fenced,
@@ -473,7 +340,7 @@
         ((not (has (st/uiconsentledger-req-handles lg) rk))
          (res/Err "ERR_PERM: unknown or foreign consent handle"))
         ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
-         (res/Err "ERR_STATE: poll fenced while locked, framed_ro or quarantined"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((not (has (st/uiconsentledger-outcomes lg) rk))
          (res/Err "ERR_STATE: consent outcome retired"))
         (t

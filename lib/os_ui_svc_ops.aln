@@ -20,11 +20,10 @@
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
   (import os_ui_profiles :as prof)
-  (import os_display :as disp)
   (import os_input :as inp)
   (import os_wm :as wm)
-  (import os_consent :as con)
-  (import os_media :as med)
+  (import os_consent_state :as con)
+  (import os_consent_ops :as cop)
 
   ;; Project one paginated, redacted inspector table page for dom=11.
   (def os-ui-svc-inspect-page ((st s/UiKernelState) (caller-dom i64) (table i64) (after i64)) -> (res/Result (map str any) str)
@@ -46,7 +45,7 @@
         (let ((did (res/ok-val rc)) (gen (y/principal-gen p))
               (sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))))
           (cond
-            ((not (null (member op (s/host-ingress-ops))))
+            ((s/host-ingress-op-p op)
              (os-ui-svc-host-prefilter st (y/principal-dom p) op args))
             ((and (not (fx= did 1)) (not (fx= did 2)) (not (fx= did 14)) (not (fx= did 16))
                   (not (s/os-ui-svc-op-allowed-p did op)))
@@ -54,10 +53,9 @@
             ((equal op "ui_decode_reply")
              (cond
                ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa) (con/os-consent-locked-p sa))
-                (s/comm-err st "ERR_STATE: ui_decode_reply fenced"))
+                (s/comm-err st "ERR_STATE: desktop fenced or locked"))
                ((not (fx= did 17)) (s/comm-err st "ERR_RIGHTS: ui_decode_reply is dom=17 only"))
-               ((or (not (fx= (vec-len args) 4)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))
-                    (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
+               ((or (not (fx= (vec-len args) 4)) (not (s/args-fx-p args 0 4)))
                 (s/comm-err st "ERR_ARG: ui_decode_reply requires (job_id w h byte_len)"))
                ((not (has (s/uikernelstate-tile-jobs st) (vec-ref args 0))) (s/comm-err st "ERR_STALE: unknown or retired decode job_id"))
                (t
@@ -70,12 +68,12 @@
                          (not (fx= bl (fx* (fx* w h) 4)))) (s/comm-err st "ERR_SIZE: decode reply dimensions or length invalid"))
                     (t
                      (let* ((j1 (s/make-uiobjecttilejob jid (s/uiobjecttilejob-dom j) (s/uiobjecttilejob-surface-id j) (s/uiobjecttilejob-space-slot j) (s/uiobjecttilejob-obj-id j) (s/uiobjecttilejob-x j) (s/uiobjecttilejob-y j) (s/uiobjecttilejob-w j) (s/uiobjecttilejob-h j) (s/uiobjecttilejob-admitted-ms j) (s/uiobjecttilejob-release-ms j) t))
-                            (st1 (s/st-upd-io st (s/uikernelstate-pub-slots st) (s/uikernelstate-pubs st) (s/uikernelstate-pub-ver-seq st) (s/uikernelstate-reservations st) (s/uikernelstate-next-ep-resv st) (s/uikernelstate-outbound st) (s/uikernelstate-preps st) (put (s/uikernelstate-tile-jobs st) jid j1) (s/uikernelstate-tile-resident st) (s/uikernelstate-next-id st))))
+                            (st1 (s/st-set-f st 12 (put (s/uikernelstate-tile-jobs st) jid j1))))
                        (s/ok-out st1 (map "reply_accepted" t)))))))))
             ((equal op "net_flow_export")
              (cond
-               ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa)) (s/comm-err st "ERR_STATE: net_flow_export fenced"))
-               ((or (not (fx= (vec-len args) 2)) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1)))) (s/comm-err st "ERR_ARG: net_flow_export requires (slot_id obj_id)"))
+               ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa)) (s/comm-err st "ERR_STATE: desktop fenced or locked"))
+               ((or (not (fx= (vec-len args) 2)) (not (s/args-fx-p args 0 2))) (s/comm-err st "ERR_ARG: net_flow_export requires (slot_id obj_id)"))
                ((not (has (s/uikernelstate-domains st) did)) (s/comm-err st "ERR_PRINCIPAL: caller not in domain table"))
                (t
                 (let* ((sk (cat "slot:" (str did) ":" (str gen) ":" (str (vec-ref args 0)))) (ds (get (s/uikernelstate-domains st) did)))
@@ -101,7 +99,7 @@
                          (t (s/ok-out (s/st-set-fs st (put (s/uikernelstate-fs-catalog st) sk (put sl "burned" t))) (map "exported" t "mode" "FLOW_ONLY" "obj_id" (vec-ref args 1))))))))))))
             ((equal op "ui_consent_poll")
              (let* ((h (if (and (fx> (vec-len args) 0) (fixnump (vec-ref args 0))) (vec-ref args 0) 0))
-                    (rp (con/os-consent-poll (s/uikernelstate-ledger st) did gen h (s/uikernelstate-now-ms st))))
+                    (rp (cop/os-consent-poll (s/uikernelstate-ledger st) did gen h (s/uikernelstate-now-ms st))))
                (if (res/err-p rp) (s/comm-err st (res/err-err rp))
                  (let ((e (res/ok-val rp))) (s/ok-out st (map "outcome" (con/uioutcomeentry-outcome e) "closed" (con/uioutcomeentry-closed e) "minted_slot" (con/uioutcomeentry-minted-slot e) "space_id" (con/uioutcomeentry-space-id e) "obj_id" (con/uioutcomeentry-obj-id e)))))))
             ((equal op "clock_now") (s/ok-out st (map "now_ms" (s/uikernelstate-now-ms st))))
@@ -110,8 +108,8 @@
              (let ((ds (if (has (s/uikernelstate-domains st) did) (get (s/uikernelstate-domains st) did) nil))
                    (bad-recip (and (equal op "cap_derive") (fx> (vec-len args) 1) (or (equal (vec-ref args 1) "sec-inspector") (equal (vec-ref args 1) "ui-decode") (and (fixnump (vec-ref args 1)) (or (fx= (vec-ref args 1) 11) (fx= (vec-ref args 1) 17)))))))
                (cond
-                 ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa)) (s/comm-err st "ERR_STATE: delegated op fenced by quarantine or framed_ro"))
-                 ((and (con/os-consent-locked-p sa) (not (s/bg-delegated-op-p op))) (s/comm-err st "ERR_STATE: non-background delegated op blocked while locked"))
+                 ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa)) (s/comm-err st "ERR_STATE: desktop fenced or locked"))
+                 ((and (con/os-consent-locked-p sa) (not (s/bg-delegated-op-p op))) (s/comm-err st "ERR_STATE: desktop fenced or locked"))
                  (bad-recip (s/comm-err st "ERR_RIGHTS: permanent confinement refuses cap_derive into dom=11 or dom=17"))
                  ((and (not (null ds)) (not (s/os-ui-svc-interim-delegated-ok-p ds op))) (s/comm-err st "ERR_RIGHTS: interim provenance rule denied delegated op"))
                  (t
@@ -126,16 +124,16 @@
             ((or (con/os-consent-quarantined-p sa) (con/scanoutauthority-framed-ro sa) (con/os-consent-locked-p sa))
              (s/comm-err st (if (and (equal op "ui_clip_read") (fx>= (vec-len args) 1) (fixnump (vec-ref args 0)) (fx= (vec-ref args 0) 1))
                               "ERR_STALE"
-                              "ERR_STATE: desktop fenced, locked or quarantined")))
+                              "ERR_STATE: desktop fenced or locked")))
             ((equal op "ui_buf_reserve")
-             (if (or (fx< (vec-len args) 4) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))) (not (fixnump (vec-ref args 2))) (not (fixnump (vec-ref args 3))))
+             (if (not (s/args-fx-p args 0 4))
                (s/comm-err st "ERR_ARG: ui_buf_reserve requires 4 integers")
                (let ((rr (io/os-ui-svc-buf-reserve st did gen (vec-ref args 0) (vec-ref args 1) (vec-ref args 2) (vec-ref args 3))))
                  (if (res/err-p rr) (s/comm-err st (res/err-err rr)) (let* ((pr (res/ok-val rr)) (rv (cdr pr))) (s/ok-out (car pr) (map "handle" (s/uireservation-handle rv) "move_id" (s/uireservation-move-id rv))))))))
-            ((not (null (member op '("ui_surface_create" "ui_surface_destroy" "ui_surface_revoke" "ui_surface_derive" "ui_surface_reserve_rects" "ui_surface_geometry" "ui_configure_ack" "ui_object_tile" "ui_commit"))))
+            ((s/in-pipe-set-p op "|ui_surface_create|ui_surface_destroy|ui_surface_revoke|ui_surface_derive|ui_surface_reserve_rects|ui_surface_geometry|ui_configure_ack|ui_object_tile|ui_commit|")
              (oui/dispatch-surface-ops st did gen op args))
-            ((not (null (member op '("ui_input_recv" "ui_media_place" "ui_media_close" "ui_media_recv" "ui_audio_play")))) (omed/dispatch-media-ops st did gen op args))
-            ((not (null (member op '("ui_inspect" "ui_inspect_revoke" "ui_sys_confirm_request" "ui_consent_request" "ui_tile_export" "ui_consent_complete" "ui_focus_request"))))
+            ((s/in-pipe-set-p op "|ui_input_recv|ui_media_place|ui_media_close|ui_media_recv|ui_audio_play|") (omed/dispatch-media-ops st did gen op args))
+            ((s/in-pipe-set-p op "|ui_inspect|ui_inspect_revoke|ui_sys_confirm_request|ui_consent_request|ui_tile_export|ui_consent_complete|ui_focus_request|")
              (omed/dispatch-consent-inspect-ops st did gen op args))
             ((v2/os-ui-v2-op-p op) (v2/os-ui-v2-dispatch st did gen op args))
             (t (cons st (s/make-uioutcome (s/UI-OUT-COMMITTED) "ERR_NOSYS" "ERR_NOSYS" (y/os-err "ERR_NOSYS" (cat "unimplemented or unknown op: " op))))))))))
