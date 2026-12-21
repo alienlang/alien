@@ -1,0 +1,244 @@
+;;; lib/gpu_o2_sm90a.aln -- Pure-Alien Hopper sm_90a Oracle 2 lowered-PTX structural verifier.
+;;;
+;;; Combines ml.ptx_verify_o2 CFG-level 5-state proxy and in-flight WGMMA live-register
+;;; verification with Hopper-specific directive, vector-arity, TMA rank, and ISA floor checks.
+;;; Pure --caps none, zero lambda/closures, zero FFI, zero C/Python/ptxas dependencies.
+
+(module gpu_o2_sm90a
+  (import ml.ptx_verify_o2 :as o2)
+
+  (export verify-lowered-sm90a-ptx)
+
+  ;; Returns t iff string s begins with prefix p.
+  (def- pfx-p ((s str) (p str)) -> bool
+    (let ((pl (len p))) (and (fx>= (len s) pl) (string-eq-at s 0 p))))
+  ;; Parses a non-empty unsigned decimal integer from s[i..n), returning -1 on invalid digits or overflow.
+  (def- parse-uint-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (if (fx= n 0) -1 acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57) (fx> acc 1000000000)) -1
+          (parse-uint-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
+  ;; Parses a canonical non-zero decimal integer (no leading zero) from s, returning -1 if malformed.
+  (def- parse-pos-canon ((s str)) -> i64
+    (let ((n (len s))) (if (or (fx= n 0) (fx= (byte s 0) 48)) -1 (parse-uint-go s 0 n 0))))
+  ;; Computes expected per-thread WGMMA accumulator register count for (shape, d-ty), or 0 if invalid.
+  (def- o2-wgmma-acc-count ((shape sym) (d-ty sym)) -> i64
+    (let* ((s (str shape))
+           (n (len s)))
+      (if (or (fx< n 6) (not (pfx-p s "m64n")))
+        0
+        (let ((kp (string-find s "k" 4)))
+          (if (or (fx<= kp 4) (fx>= (fx+ kp 1) n))
+            0
+            (let ((nv (parse-pos-canon (sub s 4 kp)))
+                  (kv (parse-pos-canon (sub s (fx+ kp 1) n))))
+              (cond
+                ((not (and (fx>= nv 8) (fx<= nv 256) (fx= (fxand nv 7) 0)
+                           (or (fx= kv 8) (fx= kv 16) (fx= kv 32))))
+                 0)
+                ((eq d-ty 'f32) (fx/ nv 2))
+                ((and (eq d-ty 'f16) (fx= (fxand nv 3) 0)) (fx/ nv 4))
+                (t 0))))))))
+  ;; Advances i by step (+1 or -1) past ASCII whitespace.
+  (def- skip-ws ((s str) (i i64) (lim i64) (step i64)) -> i64
+    (if (if (fx> step 0) (fx>= i lim) (fx<= i lim)) i
+      (let ((b (byte s (if (fx> step 0) i (fx- i 1)))))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ i step) lim step) i))))
+  ;; Trims leading and trailing ASCII whitespace from s.
+  (def- trim-s ((s str)) -> str
+    (let* ((n (len s)) (lo (skip-ws s 0 n 1)) (hi (skip-ws s n 0 -1)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+  ;; Scans forward to end of a PTX token delimited by whitespace or ';'.
+  (def- tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59)) i (tok-end s (fx+ i 1) n)))))
+  ;; Splits a single comment-stripped PTX line on ';' into statement strings.
+  (def- split-semi ((line str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n) acc
+      (let ((sc (string-find line ";" pos)))
+        (if (fx< sc 0)
+          (let ((tail (trim-s (sub line pos n)))) (if (fx> (len tail) 0) (cons tail acc) acc))
+          (split-semi line (fx+ sc 1) n (cons (cat (trim-s (sub line pos sc)) ";") acc))))))
+  ;; Splits PTX source text into trimmed, //-comment-stripped, ';'-split statement lines.
+  (def- split-ptx-lines ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx> pos n) (reverse acc)
+      (let* ((nl (string-find s "\n" pos)) (seg (sub s pos (if (fx< nl 0) n nl))) (cm (string-find seg "//" 0))
+             (line (trim-s (if (fx< cm 0) seg (sub seg 0 cm))))
+             (acc1 (if (fx> (len line) 0) (split-semi line 0 (len line) acc) acc)))
+        (if (fx< nl 0) (reverse acc1) (split-ptx-lines s (fx+ nl 1) n acc1)))))
+  ;; Parses PTX .version string "<maj>.<min>" into x10 integer code, or -1 if malformed.
+  (def- parse-ver-code ((vs str)) -> i64
+    (let* ((dot (string-find vs "." 0)) (maj (if (fx> dot 0) (parse-uint-go (sub vs 0 dot) 0 dot 0) -1))
+           (ms (if (and (fx> dot 0) (fx< (fx+ dot 1) (len vs))) (sub vs (fx+ dot 1) (len vs)) ""))
+           (mn (parse-uint-go ms 0 (len ms) 0)))
+      (if (or (fx< maj 0) (fx< mn 0) (fx>= mn 10)) -1 (fx+ (fx* maj 10) mn))))
+  ;; Returns t iff line starts with directive dir followed by end-of-line or space/tab.
+  (def- dir-match-p ((line str) (dir str)) -> bool
+    (let ((dl (len dir)) (ll (len line)))
+      (and (fx>= ll dl) (string-eq-at line 0 dir) (or (fx= ll dl) (fx= (byte line dl) 32) (fx= (byte line dl) 9)))))
+  ;; Parses comma-separated positive integers from .reqntid operands and returns their product, or -1.
+  (def- parse-reqntid-prod ((s str) (pos i64) (n i64) (prod i64)) -> i64
+    (let* ((c (string-find s "," pos)) (end (if (fx< c 0) n c))
+           (seg (trim-s (sub s pos end))) (v (parse-uint-go seg 0 (len seg) 0)))
+      (if (or (fx<= v 0) (fx> v 1024)) -1
+        (let ((p1 (fx* prod v))) (cond ((fx> p1 1024) -1) ((fx< c 0) p1) (t (parse-reqntid-prod s (fx+ c 1) n p1)))))))
+  ;; Splits top-level comma-separated operands outside matched {} and [] in s[i..n), or nil on error.
+  (def- split-top-ops ((s str) (i i64) (st i64) (n i64) (stk (list i64)) (acc (list str))) -> (list str)
+    (cond ((fx>= i n) (if (not (null stk)) nil (reverse (cons (trim-s (sub s st n)) acc))))
+          ((or (fx= (byte s i) 123) (fx= (byte s i) 91))
+           (split-top-ops s (fx+ i 1) st n (cons (byte s i) stk) acc))
+          ((fx= (byte s i) 125)
+           (if (or (null stk) (not (fx= (car stk) 123))) nil (split-top-ops s (fx+ i 1) st n (cdr stk) acc)))
+          ((fx= (byte s i) 93)
+           (if (or (null stk) (not (fx= (car stk) 91))) nil (split-top-ops s (fx+ i 1) st n (cdr stk) acc)))
+          ((and (fx= (byte s i) 44) (null stk))
+           (split-top-ops s (fx+ i 1) (fx+ i 1) n nil (cons (trim-s (sub s st i)) acc)))
+          (t (split-top-ops s (fx+ i 1) st n stk acc))))
+  ;; Extracts (opcode . operand-list) from a PTX statement line (stripping leading '@pred' and trailing ';').
+  (def- parse-line-op-and-args ((line str)) -> (pair str (list str))
+    (let* ((body (if (and (fx> (len line) 0) (fx= (byte line 0) 64))
+                   (trim-s (sub line (tok-end line 0 (len line)) (len line))) line))
+           (bn (len body))
+           (core (if (and (fx> bn 0) (fx= (byte body (fx- bn 1)) 59)) (trim-s (sub body 0 (fx- bn 1))) body))
+           (oe (tok-end core 0 (len core))) (op (sub core 0 oe))
+           (rest (trim-s (sub core oe (len core)))))
+      (cons op (if (fx= (len rest) 0) nil (split-top-ops rest 0 0 (len rest) nil nil)))))
+  ;; Counts comma-separated coordinates inside a "[tmap, {c0, ...}]" operand, or -1 if malformed.
+  (def- tmap-coord-count ((opnd str)) -> i64
+    (let ((lb (string-find opnd "{" 0)) (rb (string-find opnd "}" 0)))
+      (if (or (fx< lb 0) (fx<= rb lb)) -1
+        (let* ((inner (trim-s (sub opnd (fx+ lb 1) rb)))
+               (parts (if (fx= (len inner) 0) nil (split-top-ops inner 0 0 (len inner) nil nil))))
+          (if (null parts) -1 (length parts))))))
+  ;; Extracts numeric rank (1..5) from "cp.async.bulk.tensor.<N>d.*", or -1 if invalid.
+  (def- tma-op-rank ((op str)) -> i64
+    (let ((p (string-find op ".tensor." 0)))
+      (if (or (fx< p 0) (fx>= (fx+ p 9) (len op))) -1
+        (let ((c (byte op (fx+ p 8)))) (if (and (fx>= c 49) (fx<= c 53)) (fx- c 48) -1)))))
+  ;; Counts registers inside a braced PTX vector operand "{%r0, %r1, ...}", returning -1 if not a braced vector.
+  (def- braced-reg-count ((opnd str)) -> i64
+    (let ((n (len opnd)))
+      (if (or (fx< n 2) (not (fx= (byte opnd 0) 123)) (not (fx= (byte opnd (fx- n 1)) 125))) -1
+        (let* ((inner (trim-s (sub opnd 1 (fx- n 1))))
+               (parts (if (fx= (len inner) 0) nil (split-top-ops inner 0 0 (len inner) nil nil))))
+          (if (null parts) -1 (length parts))))))
+  ;; Extracts (shape-sym . d-ty-sym) from "wgmma.mma_async.sync.aligned.<shape>.<dty>.*", or nil.
+  (def- parse-wgmma-op-shape-dty ((op str)) -> any
+    (let ((p (string-find op ".m64n" 0)))
+      (if (fx< p 0) nil
+        (let* ((d1 (string-find op "." (fx+ p 1)))
+               (d2 (if (fx> d1 0) (string-find op "." (fx+ d1 1)) -1)))
+          (if (or (fx<= d1 p) (fx<= d2 d1)) nil
+            (cons (sym (sub op (fx+ p 1) d1)) (sym (sub op (fx+ d1 1) d2))))))))
+
+  ;; Per-module scan state for Hopper-specific Oracle 2 PTX directives, operand arity, and feature floors.
+  (struct Sm90PtxScan (depth i64) (reqntid i64) (has-maxnreg bool) (has-minnctapersm bool) (e-wgmma bool) (e-setreg bool)
+                      (any-wgmma bool) (any-fp8-wg bool) (any-tma bool) (any-st-async bool))
+  ;; Validates per-entry Hopper rules when closing an .entry body (depth 1 -> 0).
+  (def- finish-entry-check ((st Sm90PtxScan)) -> any
+    (cond ((and (or (sm90ptxscan-e-wgmma st) (sm90ptxscan-e-setreg st))
+                (or (fx<= (sm90ptxscan-reqntid st) 0) (not (fx= (fxand (sm90ptxscan-reqntid st) 127) 0))))
+           "sm90a-o2: .reqntid must be present and a multiple of 128 when wgmma or setmaxnreg is used")
+          ((and (sm90ptxscan-e-setreg st) (sm90ptxscan-has-maxnreg st))
+           "sm90a-o2: .maxnreg directive is forbidden when setmaxnreg is used")
+          ((and (sm90ptxscan-e-setreg st) (not (sm90ptxscan-has-minnctapersm st)))
+           "sm90a-o2: .minnctapersm directive is required when setmaxnreg is used")
+          (t nil)))
+  ;; Resets per-entry tracking fields while preserving module-wide feature flags.
+  (def- reset-entry-scan ((st Sm90PtxScan) (depth i64)) -> Sm90PtxScan
+    (make-sm90ptxscan depth 0 nil nil nil nil (sm90ptxscan-any-wgmma st) (sm90ptxscan-any-fp8-wg st)
+                      (sm90ptxscan-any-tma st) (sm90ptxscan-any-st-async st)))
+
+  ;; Scans one PTX instruction inside an .entry body for Hopper-specific operand arity, vector shapes, and feature floors.
+  (def- scan-sm90-insn ((ln str) (st Sm90PtxScan)) -> (pair sym any)
+    (let* ((pa (parse-line-op-and-args ln)) (op (car pa)) (args (cdr pa)) (nargs (length args)))
+      (cond
+        ((equal op "bra.uni") (cons 'err "sm90a-o2: bra.uni is forbidden on sm_90a"))
+        ((pfx-p op "setmaxnreg.") (cons 'ok (sm90ptxscan-with-e-setreg st t)))
+        ((pfx-p op "st.async.") (cons 'ok (sm90ptxscan-with-any-st-async st t)))
+        ((pfx-p op "cp.async.bulk.tensor")
+         (let* ((rk (tma-op-rank op))
+                (is-store (fx>= (string-find op ".bulk_group" 0) 0))
+                (tmap-op (cond (is-store (if (fx>= nargs 1) (nth 0 args) ""))
+                               ((fx>= nargs 2) (nth 1 args)) (t "")))
+                (cc (tmap-coord-count tmap-op)))
+           (cond ((or (fx< rk 1) (fx> rk 5) (not (fx= cc rk)))
+                  (cons 'err (cat "sm90a-o2: TMA tensor coordinate count does not match rank in " op)))
+                 ((and is-store (not (fx= nargs 2))) (cons 'err "sm90a-o2: TMA bulk store requires exactly 2 operands"))
+                 ((and (not is-store) (not (or (fx= nargs 3) (fx= nargs 4))))
+                  (cons 'err "sm90a-o2: TMA bulk load requires 3 or 4 operands"))
+                 (t (cons 'ok (sm90ptxscan-with-any-tma st t))))))
+        ((pfx-p op "wgmma.mma_async")
+         (let* ((fp8 (or (fx>= (string-find op ".e4m3" 0) 0) (fx>= (string-find op ".e5m2" 0) 0)))
+                (tf32 (fx>= (string-find op ".tf32" 0) 0))
+                (is-rs (and (fx>= nargs 2) (fx> (len (nth 1 args)) 0) (fx= (byte (nth 1 args) 0) 123)))
+                (want (cond ((or fp8 tf32) 6) (is-rs 7) (t 8)))
+                (sd (parse-wgmma-op-shape-dty op))
+                (want-acc (if (null sd) -1 (o2-wgmma-acc-count (car sd) (cdr sd))))
+                (got-acc (if (fx>= nargs 1) (braced-reg-count (nth 0 args)) -1))
+                (got-rs (if (and is-rs (fx>= nargs 2)) (braced-reg-count (nth 1 args)) 4)))
+           (cond ((not (fx= nargs want))
+                  (cons 'err (cat "sm90a-o2: wgmma.mma_async expected " (str want) " operands, got " (str nargs))))
+                 ((or (fx<= want-acc 0) (not (fx= got-acc want-acc)))
+                  (cons 'err (cat "sm90a-o2: wgmma.mma_async accumulator vector count mismatch (expected " (str want-acc) ")")))
+                 ((and is-rs (not (fx= got-rs 4)))
+                  (cons 'err "sm90a-o2: RS wgmma.mma_async operand A must be a 4-register braced vector"))
+                 (t (cons 'ok (make-sm90ptxscan (sm90ptxscan-depth st) (sm90ptxscan-reqntid st)
+                                (sm90ptxscan-has-maxnreg st) (sm90ptxscan-has-minnctapersm st) t (sm90ptxscan-e-setreg st) t
+                                (or (sm90ptxscan-any-fp8-wg st) fp8) (sm90ptxscan-any-tma st)
+                                (sm90ptxscan-any-st-async st)))))))
+        ((pfx-p op "wgmma.wait_group")
+         (let ((wn (if (fx= nargs 1) (parse-uint-go (nth 0 args) 0 (len (nth 0 args)) 0) -1)))
+           (if (or (fx< wn 0) (fx> wn 7))
+             (cons 'err "sm90a-o2: wgmma.wait_group count must be in [0, 7]")
+             (cons 'ok (sm90ptxscan-with-any-wgmma (sm90ptxscan-with-e-wgmma st t) t)))))
+        ((pfx-p op "wgmma.") (cons 'ok (sm90ptxscan-with-any-wgmma (sm90ptxscan-with-e-wgmma st t) t)))
+        (t (cons 'ok st)))))
+
+  ;; Scans all stripped PTX lines enforcing Hopper directives, zero .local/bra.uni, operand shapes, and ISA floors.
+  (def- scan-sm90-ptx ((lines (list str)) (st Sm90PtxScan)) -> (pair sym any)
+    (if (null lines) (cons 'ok st)
+      (let* ((ln (car lines)) (d (sm90ptxscan-depth st)))
+        (cond
+          ((fx>= (string-find ln ".local" 0) 0) (cons 'err "sm90a-o2: .local is forbidden on sm_90a"))
+          ((and (fx= d 0) (or (pfx-p ln ".visible .entry ") (pfx-p ln ".entry ")))
+           (scan-sm90-ptx (cdr lines) (reset-entry-scan st (if (fx= (byte ln (fx- (len ln) 1)) 123) 1 0))))
+          ((and (fx= d 0) (dir-match-p ln ".reqntid"))
+           (let* ((arg (trim-s (sub ln 8 (len ln)))) (p (parse-reqntid-prod arg 0 (len arg) 1)))
+             (if (fx<= p 0) (cons 'err (cat "sm90a-o2: invalid .reqntid: " ln))
+               (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-reqntid st p)))))
+          ((and (fx= d 0) (dir-match-p ln ".maxnreg")) (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-has-maxnreg st t)))
+          ((and (fx= d 0) (dir-match-p ln ".minnctapersm")) (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-has-minnctapersm st t)))
+          ((equal ln "{") (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-depth st (fx+ d 1))))
+          ((equal ln "}")
+           (let ((er (if (fx= d 1) (finish-entry-check st) nil)))
+             (if (not (null er)) (cons 'err er) (scan-sm90-ptx (cdr lines) (sm90ptxscan-with-depth st (fx- d 1))))))
+          ((or (fx= d 0) (pfx-p ln ".reg ") (pfx-p ln ".shared ") (pfx-p ln ".param ")
+               (pfx-p ln ".pragma ") (pfx-p ln ".loc ") (fx= (byte ln (fx- (len ln) 1)) 58))
+           (scan-sm90-ptx (cdr lines) st))
+          (t (let ((ri (scan-sm90-insn ln st)))
+               (if (eq (car ri) 'ok) (scan-sm90-ptx (cdr lines) (cdr ri)) ri)))))))
+
+  ;; Oracle 2 Hopper lowered-PTX structural, CFG proxy/WGMMA-reg-ownership, & operand-arity verifier.
+  (def verify-lowered-sm90a-ptx ((ptx-text str)) -> (pair sym any)
+    (if (or (not (stringp ptx-text)) (fx= (len ptx-text) 0))
+      (cons 'err "sm90a-o2: empty PTX text")
+      (let ((r0 (o2/verify-lowered-ptx-structure-sm90a ptx-text)))
+        (if (not (eq (car r0) 'ok)) r0
+          (let* ((info (cdr r0)) (tgt (get info "target")) (ver (get info "version")) (vc (parse-ver-code ver)))
+            (cond
+              ((not (equal tgt "sm_90a")) (cons 'err (cat "sm90a-o2: .target must be sm_90a, got " tgt)))
+              ((fx< vc 80) (cons 'err (cat "sm90a-o2: .version must be >= 8.0 for sm_90a, got " ver)))
+              (t (let* ((lines (split-ptx-lines ptx-text 0 (len ptx-text) nil))
+                        (rs (scan-sm90-ptx lines (make-sm90ptxscan 0 0 nil nil nil nil nil nil nil nil))))
+                   (if (not (eq (car rs) 'ok)) rs
+                     (let ((sc (cdr rs)))
+                       (cond
+                         ((and (or (sm90ptxscan-any-fp8-wg sc) (sm90ptxscan-any-tma sc)) (fx< vc 85))
+                          (cons 'err "sm90a-o2: FP8 WGMMA or cp.async.bulk.tensor requires .version >= 8.5"))
+                         ((and (sm90ptxscan-any-st-async sc) (fx< vc 81))
+                          (cons 'err "sm90a-o2: st.async.shared::cluster requires .version >= 8.1"))
+                         (t (cons 'ok (put (put (put info "sm90a-verified" t)
+                                                "has-wgmma" (sm90ptxscan-any-wgmma sc))
+                                           "has-tma" (sm90ptxscan-any-tma sc))))))))))))))))
