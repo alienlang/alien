@@ -270,4 +270,10 @@
     (def dhw_hal_r3_scrub ((stk (slice u8 mut)) (surf (slice u8 mut))) -> i64
       (let* ((_1 i64 (call-leaf dhw_hal_secure_zero stk))
              (_2 i64 (call-leaf dhw_hal_secure_zero surf)))
-        (return 0)))))
+        (return 0)))
+
+    ;; Dispatch DOM0 canary R/W (kind=3) or DOM0 4 KiB scrub (kind=4) on (stk, surf).
+    (def dhw_hal_dom0_op ((stk (slice u8 mut)) (surf (slice u8 mut)) (kind i64)) -> i64
+      (if (= kind 3) (return (call-leaf dhw_hal_dom0_canary_rw surf stk)))
+      (if (= kind 4) (return (call-leaf dhw_hal_r3_scrub stk surf)))
+      (return 0))))

@@ -56,6 +56,8 @@
         (if (= ti 15) (progn (set! b 0) (set! o 0) (set! l 0)))
         (if (= ti 16) (progn (set! b 0) (set! o (+ 2560 (* (bit-and pa 7) 1880))) (set! l 1880)))
         (if (= ti 17) (progn (set! b 9) (set! o 1728) (set! l lc)))
+        (if (= ti 18) (progn (set! b 0) (set! o 0) (set! l 22264)))
+        (if (= ti 19) (progn (set! b 12) (set! o 0) (set! l 6)))
         (put-u64! vm out b) (put-u64! vm (+ out 8) o) (put-u64! vm (+ out 16) l)
         (return 0)))
 
@@ -165,19 +167,117 @@
           (progn (put-u64! st 22112 (load-u64 vm 16)) (put-u64! vm 1712 0) (return 0)))
         (return 0)))))
 
-;; Wave-23C NetBroker top-level FSM step (knb5_fsm_step).
+;; Wave-23C/24C NetBroker control wrapper and top-level FSM step (knb5_ctl_step, knb5_fsm_step).
 (def xa-nb5-src-p3 ()
-  '(;; Top-level Wave-23C NetBroker FSM step over st[22264], kcs[336], vm[2240].
-    ;; Absorbs 3-level sub-FSM nesting, slice descriptor resolution, wb copyback, a3==32,
-    ;; act5/a0==2/8/10, and act6/a0==2/3/5 grant/zone/prov/rx state marshaling.
+  '(;; Handles netbroker_ctl(op=0..9) as fid=10..19, gate-finish fid=20, and gate-clear/load fid=21..22.
+    ;; Scratch slots: vm[2200]=stp, vm[2208]=saved_rc, vm[2216]=step_gate_active.
+    (def knb5_ctl_step ((st (slice u8 mut)) (vm (slice u8 mut))) -> i64
+      (let* ((fid i64 (load-u64 vm 0)) (op i64 (- fid 10)) (stp i64 (load-u64 vm 2200))
+             (a0 i64 (load-u64 vm 80)) (a1 i64 (load-u64 vm 88)) (a2 i64 (load-u64 vm 96)))
+        (if (= fid 20) (return 0))
+        (if (= fid 21) (progn (atomic-store-rel-u64! st 22232 0) (put-u64! vm 24 0) (return 0)))
+        (if (= fid 22)
+          (progn (put-u64! vm 24 (if (!= (atomic-load-acq-u64 st 22232) 0) 1 0)) (return 0)))
+        (if (= fid 23)
+          (progn
+            (if (= stp 0)
+              (progn (atomic-store-rel-u64! st 22232 1) (put-u64! vm 32 8) (put-u64! vm 2200 1) (return 5)))
+            (put-u64! vm 0 16) (put-u64! vm 2200 0) (return 99)))
+        (if (= op 0)
+          (progn
+            (if (= stp 0)
+              (progn
+                (put-u64! vm 1728 32) (put-u64! vm 2200 1)
+                (return (call-leaf knb5_emit3 vm (bit-or 18 (bit-or (shl 19 8) (shl 17 16))) 0 8))))
+            (if (= stp 1)
+              (progn (put-u64! vm 32 4) (put-u64! vm 40 -1) (put-u64! vm 2200 2) (return 5)))
+            (if (= stp 2)
+              (progn (put-u64! vm 32 8) (put-u64! vm 40 0) (put-u64! vm 48 0) (put-u64! vm 56 0)
+                     (put-u64! vm 2200 3) (return 8)))
+            (put-u64! vm 24 (load-u64 vm 16)) (return 0)))
+        (if (or (= op 1) (= op 2) (= op 3) (= op 5))
+          (progn
+            (if (and (= op 2) (= stp 0)) (progn (put-u64! vm 2200 1) (return 4)))
+            (if (or (and (= op 2) (= stp 1)) (and (!= op 2) (= stp 0)))
+              (let ((r i64 (call-leaf knb3_st_op st (if (= op 5) 6 op) a0
+                             (if (= op 2) (load-u64 vm 48) a1) 0)))
+                (put-u64! vm 24 r)
+                (if (!= op 3) (return 0))
+                (put-u64! vm 32 9) (put-u64! vm 40 256) (put-u64! vm 48 1) (put-u64! vm 56 0)
+                (put-u64! vm 2200 2) (return 8)))
+            (if (= stp 2)
+              (progn (atomic-store-rel-u64! st 22232 1) (put-u64! vm 32 8) (put-u64! vm 2200 3) (return 5)))
+            (return 0)))
+        (if (or (= op 4) (= op 9))
+          (progn
+            (if (= op 9)
+              (let ((old i64 (atomic-load-acq-u64 st 22256)))
+                (while (!= (atomic-cas-u64! st 22256 old (+ old 1)) old)
+                  (set! old (atomic-load-acq-u64 st 22256)))))
+            (put-u64! vm 0 (if (= op 4) 3 4))
+            (put-u64! vm 80 (if (= op 4) 1 a0))
+            (put-u64! vm 88 (if (= op 4) a0 (if (= a1 7) 1 0)))
+            (put-u64! vm 96 a2)
+            (return 99)))
+        (if (= op 6)
+          (progn
+            (if (= stp 1) (progn (put-u64! vm 24 0) (return 0)))
+            (if (= (atomic-load-acq-u64 st 22232) 0) (progn (put-u64! vm 24 0) (return 0)))
+            (if (!= (atomic-cas-u64! st 22240 0 1) 0) (progn (put-u64! vm 24 0) (return 0)))
+            (if (!= (atomic-cas-u64! st 22232 1 0) 1)
+              (progn
+                (atomic-store-rel-u64! st 22240 0)
+                (if (!= (atomic-load-acq-u64 st 22232) 0)
+                  (progn (put-u64! vm 32 8) (put-u64! vm 2200 1) (return 5)))
+                (put-u64! vm 24 0) (return 0)))
+            (put-u64! vm 0 6) (put-u64! vm 80 0) (put-u64! vm 88 0) (put-u64! vm 96 0)
+            (put-u64! vm 2216 1) (return 99)))
+        (if (or (= op 7) (= op 8))
+          (progn
+            (if (= stp 0) (progn (put-u64! vm 32 0) (put-u64! vm 40 0) (put-u64! vm 2200 1) (return 1)))
+            (if (= stp 1)
+              (progn
+                (put-u64! vm 2200 2)
+                (if (= op 7)
+                  (return (call-leaf knb5_emit3 vm (bit-or 0 (bit-or (shl 9 8) (shl 10 16))) 0 0)))
+                (put-u64! vm 1728 a0) (put-u64! vm 1736 -1) (put-u64! vm 1744 2)
+                (return (call-leaf knb5_emit3 vm (bit-or 0 (bit-or (shl 2 8) (shl 17 16))) 0 24))))
+            (if (= stp 2)
+              (let ((rc i64 (load-u64 vm 16)))
+                (put-u64! vm 2208 rc)
+                (if (and (= op 7) (< rc 0))
+                  (progn (put-u64! vm 32 9) (put-u64! vm 40 10) (put-u64! vm 48 0) (put-u64! vm 56 0)
+                         (put-u64! vm 2200 3) (return 8)))
+                (put-u64! vm 32 0) (put-u64! vm 40 0) (put-u64! vm 2200 4) (return 2)))
+            (if (= stp 3) (progn (put-u64! vm 32 0) (put-u64! vm 40 0) (put-u64! vm 2200 4) (return 2)))
+            (if (= stp 4)
+              (let ((rc i64 (load-u64 vm 2208)))
+                (if (or (and (= op 7) (!= rc 0)) (and (!= op 7) (= rc 1)))
+                  (progn (atomic-store-rel-u64! st 22232 1) (put-u64! vm 32 8) (put-u64! vm 2200 5) (return 5)))
+                (put-u64! vm 24 0) (return 0)))
+            (put-u64! vm 24 0) (return 0)))
+        (put-u64! vm 24 0) (return 0)))
+
+    ;; Top-level Wave-23C/24C NetBroker FSM step over st[22264], kcs[336], vm[2240].
+    ;; Absorbs netbroker_ctl(op=0..9), 3-level sub-FSM nesting, slice descriptor resolution, wb copyback,
+    ;; a3==32, act5/a0==2/8/10, and act6/a0==2/3/5 grant/zone/prov/rx state marshaling.
     (def knb5_fsm_step ((st (slice u8 mut)) (kcs (slice u8 mut)) (vm (slice u8 mut))) -> i64
       (if (or (< (len st) 22264) (< (len kcs) 336) (< (len vm) 2240)) (return 0))
+      (if (u>= (load-u64 vm 0) 10) (return (call-leaf knb5_ctl_step st vm)))
       (let ((sr i64 (call-leaf knb5_sub_resume st vm)))
         (if (!= sr 0) (return sr)))
       (let ((act i64 (call-leaf knb4_fsm_step st kcs vm)))
         (if (= act 0)
           (let ((dep i64 (load-u64 vm 1680)))
-            (if (= dep 0) (return 0))
+            (if (= dep 0)
+              (if (!= (load-u64 vm 2216) 0)
+                (progn
+                  (put-u64! vm 2216 0)
+                  (atomic-store-rel-u64! st 22240 0)
+                  (if (!= (atomic-load-acq-u64 st 22232) 0)
+                    (progn (put-u64! vm 0 20) (put-u64! vm 32 8) (return 5)))
+                  (return 0))
+                (return 0)))
             (let ((res i64 (load-u64 vm 24)) (src i64 (if (= dep 1) 560 1120)) (i i64 0))
               (while (< i 560) (put-u64! vm i (load-u64 vm (+ src i))) (set! i (+ i 8)))
               (put-u64! vm 16 res)

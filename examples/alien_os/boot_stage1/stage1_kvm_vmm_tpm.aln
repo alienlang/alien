@@ -7,9 +7,13 @@
           tpm-nv-counter-read-public tpm-nv-counter-read tpm-provision-ctr-boot
           tpm-process-raw nvram-load nvram-store nvram-delete)
 
-  (extern-c c-tpm-init "s1_tpm_init" () -> i32)
-  (extern-c c-tpm-term "s1_tpm_terminate" () -> void)
-  (extern-c c-tpm-process "s1_tpm_process" ((cmd c-ptr) (clen u32) (rsp c-ptr) (rcap u32)) -> i32)
+  (extern-c c-tpm-reg-cbs "s1_tpm_reg_cbs" () -> i32)
+  (extern-c c-tpm-choose-ver "TPMLIB_ChooseTPMVersion" ((ver i32)) -> u32)
+  (extern-c c-tpm-main-init "TPMLIB_MainInit" () -> u32)
+  (extern-c c-tpm-term "TPMLIB_Terminate" () -> void)
+  (extern-c c-tpm-process "TPMLIB_Process"
+    ((rsp-out c-ptr) (rlen-out c-ptr) (rbuf-out c-ptr) (cmd c-ptr) (clen u32)) -> u32)
+  (extern-c c-tpm-free "TPM_Free" ((buf c-ptr)) -> void)
   (extern-c c-nv-state "s1_nv_state" () -> c-ptr)
   (extern-c c-open-nv "s1_open_nv" ((path c-str) (flags i32) (mode u32)) -> i32)
   (extern-c c-errno-loc "__errno_location" () -> c-ptr)
@@ -163,7 +167,21 @@
 
   ;; Forward raw CRB command buffer to TPMLIB_Process; returns response byte count or -1.
   (def tpm-process-raw ((cmd int) (clen i64) (rsp int) (rcap i64)) -> i64 !ffi
-    (as-fx (c-tpm-process cmd clen rsp rcap)))
+    (if (or (= cmd 0) (fx<= clen 0) (= rsp 0) (fx<= rcap 0))
+      -1
+      (let ((out (ffi-alloc-buf 16)))
+        (if (= out 0)
+          -1
+          (progn
+            (ffi-zeroize! out 16)
+            (let* ((rc (as-fx (c-tpm-process out (ffi-ptr-add out 8) (ffi-ptr-add out 12) cmd clen)))
+                   (rp (ffi-read-u64 out 0))
+                   (rlen (as-fx (ffi-read-u32 out 8)))
+                   (ok (and (fx= rc 0) (not (= rp 0)) (fx<= rlen rcap))))
+              (if ok (c-memcpy rsp rp rlen) nil)
+              (if (not (= rp 0)) (c-tpm-free rp) nil)
+              (ffi-free-buf out 16)
+              (if ok rlen -1)))))))
 
   ;; Encode a 16-bit unsigned integer as 2 big-endian bytes.
   (def- be16 ((v i64)) -> str
@@ -206,7 +224,7 @@
           nil)
         (progn
           (ffi-write-bytes cbuf 64 cmd)
-          (let* ((rlen (c-tpm-process cbuf clen rbuf 256))
+          (let* ((rlen (tpm-process-raw cbuf clen rbuf 256))
                  (res (if (fx>= rlen 0) (ffi-read-str rbuf rlen) nil)))
             (ffi-free-buf cbuf 64)
             (ffi-free-buf rbuf 256)
@@ -239,7 +257,11 @@
           (ffi-write-u64 st 32 0))
         nil)
       (cond
-        ((not (fx= (c-tpm-init) 0)) nil)
+        ((or (not (fx= (as-fx (c-tpm-reg-cbs)) 0))
+             (not (fx= (as-fx (c-tpm-choose-ver 1)) 0)))
+         nil)
+        ((not (fx= (as-fx (c-tpm-main-init)) 0))
+         (progn (c-tpm-term) nil))
         ((tpm-startup-clear) t)
         (t (progn (c-tpm-term) nil)))))
 

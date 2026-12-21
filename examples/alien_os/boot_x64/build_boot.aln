@@ -6,6 +6,10 @@
 
 (import sh :as sh)
 (import str :as s)
+(import boot_el0_emit :as el0)
+(import boot_ring0_emit :as r0)
+(import boot_ud_emit :as ud0)
+(import boot_host_emit :as hb0)
 
 ;; Keeps the source path relative to the checkout, independent of the output directory.
 (def- boot-src () -> str
@@ -29,8 +33,8 @@
         "user-extra-leaves.x64.airdump" "user-extra-leaves.a64.mir" "user-extra-leaves.o"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
-        "rogue-fault.o" "rogue-fault.elf" "guest.o" "user-domain.o" "alienfs.o" "boot_entry.o"
-        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot_aln.o" "kvm_boot" "boot_probe"))
+        "rogue-fault.o" "rogue-fault.elf" "guest.o" "guest-core.o" "user-domain.o" "ud-core.o" "alienfs.o" "boot_entry.o"
+        "user-entry.o" "user-images.o" "kernel-leaves.o" "alienos-x64.elf" "kvm_boot_aln_raw.o" "kb_host_shim.o" "kvm_boot_aln.o" "kvm_boot" "boot_probe"))
 
 ;; Unlink symlinks as well as regular files and attempt every cleanup even if one is blocked.
 ;; sys-unlink returns t on success and nil on failure (rt_b_sys_unlink).
@@ -328,9 +332,12 @@
                 120))
 
 ;; Each program gets the same verified Alien-S leaf objects but its own ELF headers and entrypoint.
-(def- build-user-elf ((work str) (cc str) (ld str) (kind str) (name str)) -> bool (!fs-ro !io !exec)
+(def- build-user-elf ((work str) (ld str) (kind i64) (name str)) -> bool (!fs-ro !fs !io !exec)
   (let ((o (cat work "/" name ".o")))
-    (and (boot-cc cc "user_program.c" o (list (cat "-DUSER_KIND=" kind)))
+    (and (cond
+           ((fx= kind 0) (el0/emit-kv-svc-obj o))
+           ((fx= kind 1) (el0/emit-mover-obj o))
+           (t (el0/emit-rogue-obj o)))
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
                              "-T" (cat (boot-src) "user.ld") "-o" (cat work "/" name ".elf")
                              (cat work "/user-start.o") o (cat work "/user-leaves.o")
@@ -338,18 +345,18 @@
                        120))))
 
 ;; Build all three real freestanding ELF images before the kernel embeds them verbatim.
-(def- build-users ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !io !exec)
+(def- build-users ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
   (and (verify-dump verifier (cat work "/user-extra-leaves.x64.airdump") 8 "user-extra x86-64")
        (verify-dump verifier (cat work "/user-extra-leaves.a64.mir") 8 "user-extra AArch64")
        (boot-command (list cc "-m64" "-c" (cat (boot-src) "user_start.S") "-o" (cat work "/user-start.o")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-leaves.o") (cat work "/user-leaves.S")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-extra-leaves.o") (cat work "/user-extra-leaves.S")) 120)
-       (build-user-elf work cc ld "0" "kv-svc")
-       (build-user-elf work cc ld "1" "mover-worker")
-       (build-user-elf work cc ld "2" "rogue-fault")))
+       (build-user-elf work ld 0 "kv-svc")
+       (build-user-elf work ld 1 "mover-worker")
+       (build-user-elf work ld 2 "rogue-fault")))
 
 ;; Links assembly and freestanding C to the emitted Alien-S code at the checked virtual address.
-(def- build-guest ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !io !exec)
+(def- build-guest ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((src (boot-src))
          (guest (cat work "/guest.o"))
          (entry (cat work "/boot_entry.o"))
@@ -363,8 +370,10 @@
          (verify-dump-opts verifier (cat work "/boot-hal-isa.x64.airdump") nil 7 "HAL ISA x86-64")
          (verify-isa-unpriv-reject verifier (cat work "/boot-hal-isa.x64.airdump"))
          (boot-cc cc "guest.c" guest nil)
+         (r0/emit-guest-core-obj (cat work "/guest-core.o"))
          (boot-cc cc "user_domain.c" (cat work "/user-domain.o") nil)
-         (boot-cc cc "alienfs.c" (cat work "/alienfs.o") nil)
+         (ud0/emit-ud-core-obj (cat work "/ud-core.o"))
+         (el0/emit-alienfs-obj (cat work "/alienfs.o"))
          (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry) 120)
          (boot-command (list cc "-m64" "-c" (cat src "user_entry.S") "-o" (cat work "/user-entry.o")) 120)
          (boot-command (list as "--64" "-I" work "-o" (cat work "/user-images.o") (cat src "user_images.S")) 120)
@@ -373,18 +382,23 @@
          (boot-command (list as "--64" "-I" work "-o" hal (cat work "/boot-hal-isa.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" extra (cat work "/boot-extra-leaves.S")) 120)
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves isa hal extra
-                             (cat work "/user-entry.o") (cat work "/user-images.o")
-                             (cat work "/user-domain.o") (cat work "/alienfs.o"))
+                             "-T" (cat src "kernel.ld") "-o" out entry guest (cat work "/guest-core.o")
+                             leaves isa hal extra (cat work "/user-entry.o")
+                             (cat work "/user-images.o") (cat work "/user-domain.o")
+                             (cat work "/ud-core.o") (cat work "/alienfs.o"))
                        120))))
 
 ;; The launcher is a Pure-Alien host executable linked with thin KVM/syscall C shims;
 ;; the comparator emits a line and exits with raw syscalls.
-(def- build-host ((work str) (cc str)) -> bool (!fs-ro !exec !io)
-  (let ((aln-o (cat work "/kvm_boot_aln.o")))
+(def- build-host ((work str) (cc str) (ld str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((raw-o (cat work "/kvm_boot_aln_raw.o"))
+        (shim-o (cat work "/kb_host_shim.o"))
+        (aln-o (cat work "/kvm_boot_aln.o")))
     (and (boot-command (list "build/alien" "-O2" "--strict-types" "--lib-dir" (boot-src)
-                             "--out-obj" aln-o "--file" (cat (boot-src) "kvm_boot_main.aln"))
+                             "--out-obj" raw-o "--file" (cat (boot-src) "kvm_boot_main.aln"))
                        120)
+         (hb0/emit-kb-host-shim-obj shim-o)
+         (boot-command (list ld "-r" "-o" aln-o raw-o shim-o) 120)
          (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" aln-o
                              (cat (boot-src) "kvm_boot.c") "-lm" "-o" (cat work "/kvm_boot"))
                        120)
@@ -407,7 +421,7 @@
       ((not ld) (print "[SKIP] boot build: ld not found") 77)
       ((not (sh/sys-which "timeout")) (print "[SKIP] boot build: timeout not found") 77)
       ((and (build-emitter work) (mir-gate work verifier) (build-users work cc as ld verifier)
-            (build-guest work cc as ld verifier) (build-host work cc)) 0)
+            (build-guest work cc as ld verifier) (build-host work cc ld)) 0)
       (t (rm-stale work (boot-outputs) t) 1))))
 
 ;; Use absolute output paths when invoking the emitter or checking existing artifacts.

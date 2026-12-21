@@ -9,7 +9,7 @@
           vmm-start vmm-step vmm-finish-and-free)
 
   (extern-c c-ioctl "dhw_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
-  (extern-c c-install-sigalrm "dhw_install_sigalrm_noop" ((alrm-set c-ptr)) -> i32)
+  (extern-c c-install-sigalrm "dhw_install_sigalrm_noop" () -> i32)
   (extern-c c-signal "signal" ((sig i32) (handler u64)) -> u64)
   (extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
   (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
@@ -162,7 +162,8 @@
     (cond
       ((fx<= (c-ioctl kfd 44547 136) 0)
        (progn (print-err "desktop_hw_vmm: KVM_CAP_IMMEDIATE_EXIT unsupported") -1))
-      ((not (fx= (c-install-sigalrm (ffi-ptr-add ctx 56)) 0)) -1)
+      ((or (not (fx= (c-install-sigalrm) 0))
+           (not (fx= (c-sigmask 0 (ffi-ptr-add ctx 56) 0) 0))) -1)
       (t
        (let* ((cmask (ffi-alloc-buf 128))
               (kbuf (ffi-alloc-buf 16))

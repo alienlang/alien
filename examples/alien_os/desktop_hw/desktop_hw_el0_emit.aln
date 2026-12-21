@@ -1,0 +1,192 @@
+;;; examples/alien_os/desktop_hw/desktop_hw_el0_emit.aln -- Pure-Alien EM_X86_64 relocatable
+;;; object emitter for Ring-3 .user_text ring3_app_entry (0 SIMD/x87/SSE, 0 .rodata jump tables).
+
+(module desktop_hw_el0_emit
+  (export emit-r3-entry-obj)
+
+  ;; Encode a 16-bit little-endian integer as 2 bytes.
+  (def- u16le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encode a 32-bit little-endian integer as 4 bytes.
+  (def- u32le ((v i64)) -> str
+    (cat (u16le v) (u16le (fxshr v 16))))
+
+  ;; Encode a 64-bit little-endian integer as 8 bytes.
+  (def- u64le ((v i64)) -> str
+    (cat (u32le v) (u32le (fxshr v 32))))
+
+  ;; Build raw byte string from a list of byte integers 0..255.
+  (def- bs-loop ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (bs-loop (cdr xs) (cons (bytes-byte (fxand (car xs) 255)) acc))))
+
+  ;; Encode a list of byte values into a raw byte string.
+  (def- bs ((xs (list i64))) -> str (bs-loop xs nil))
+
+  ;; Binary-exponentiation zero-byte padding helper.
+  (def- rep-zero ((chunk str) (n i64) (acc str)) -> str
+    (cond
+      ((fx<= n 0) acc)
+      ((fx= (fxand n 1) 1) (rep-zero (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+      (t (rep-zero (cat chunk chunk) (fxshr n 1) acc))))
+
+  ;; Return a string of n zero bytes.
+  (def- zero-bytes ((n i64)) -> str (rep-zero (bytes-byte 0) n ""))
+
+  ;; Align byte offset up to a multiple of 8.
+  (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
+
+  ;; Encode one ELF64 section header (64 B).
+  (def- enc-shdr ((nm i64) (ty i64) (fl i64) (off i64) (sz i64)
+                  (lnk i64) (inf i64) (al i64) (es i64)) -> str
+    (bytes-concat (list (u32le nm) (u32le ty) (u64le fl) (u64le 0)
+                        (u64le off) (u64le sz) (u32le lnk) (u32le inf)
+                        (u64le al) (u64le es))))
+
+  ;; Encode one ELF64 symbol entry (24 B).
+  (def- enc-sym ((nm i64) (bind i64) (ty i64) (shndx i64) (val i64) (sz i64)) -> str
+    (bytes-concat (list (u32le nm) (bytes-byte (fxor (fxshl bind 4) ty)) (bytes-byte 0)
+                        (u16le shndx) (u64le val) (u64le sz))))
+
+  ;; Encode one ELF64 RELA entry (24 B).
+  (def- enc-rela ((off i64) (sym i64) (rtype i64) (add i64)) -> str
+    (bytes-concat (list (u64le off) (u64le (fxor (fxshl sym 32) rtype)) (u64le add))))
+
+  ;; Encode ELF64 relocatable header (64 B, EM_X86_64=62, ET_REL=1).
+  (def- enc-ehdr ((shoff i64) (shnum i64) (shstr i64)) -> str
+    (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1)
+                        (zero-bytes 9) (u16le 1) (u16le 62) (u32le 1)
+                        (u64le 0) (u64le 0) (u64le shoff) (u32le 0) (u16le 64)
+                        (u16le 0) (u16le 0) (u16le 64) (u16le shnum) (u16le shstr))))
+
+  ;; Build NUL-terminated string table bytes and return (bytes . offset-map).
+  (def- build-strtab-loop ((names (list str)) (off i64) (acc (list str))
+                           (m (map str i64))) -> (pair str (map str i64))
+    (if (null names) (cons (bytes-concat (reverse acc)) m)
+      (let ((nm (car names)))
+        (build-strtab-loop (cdr names) (fx+ off (fx+ (len nm) 1))
+                           (cons (cat nm (bytes-byte 0)) acc) (put m nm off)))))
+
+  ;; Build NUL-prefixed ELF string table from names.
+  (def- build-strtab ((names (list str))) -> (pair str (map str i64))
+    (build-strtab-loop names 1 (list (bytes-byte 0)) (map)))
+
+  ;; Pass 1 of mini-assembler: record byte offsets of all labels.
+  (def- asm-pass1 ((items (list any)) (off i64) (m (map str i64))) -> (map str i64)
+    (if (null items) m
+      (let ((it (car items)))
+        (cond
+          ((stringp it) (asm-pass1 (cdr items) (fx+ off (len it)) m))
+          ((eq (at it 0) 'lbl) (asm-pass1 (cdr items) off (put m (str (at it 1)) off)))
+          (t (asm-pass1 (cdr items) (fx+ off (fx+ (len (str (at it 1))) 4)) m))))))
+
+  ;; Pass 2 of mini-assembler: emit code bytes and collect RELA tuples.
+  (def- asm-pass2 ((items (list any)) (off i64) (lbls (map str i64))
+                   (acc (list str)) (relas (list (vec i64)))) -> (pair str (list (vec i64)))
+    (if (null items) (cons (bytes-concat (reverse acc)) (reverse relas))
+      (let ((it (car items)))
+        (cond
+          ((stringp it)
+           (asm-pass2 (cdr items) (fx+ off (len it)) lbls (cons it acc) relas))
+          ((eq (at it 0) 'lbl)
+           (asm-pass2 (cdr items) off lbls acc relas))
+          ((eq (at it 0) 'rel32)
+           (let* ((op (str (at it 1)))
+                  (next-off (fx+ off (fx+ (len op) 4)))
+                  (disp (fx- (get lbls (str (at it 2))) next-off)))
+             (asm-pass2 (cdr items) next-off lbls (cons (cat op (u32le disp)) acc) relas)))
+          (t
+           (let* ((pfx (str (at it 1)))
+                  (roff (fx+ off (len pfx)))
+                  (r (vec roff (int (at it 2)) (int (at it 3)) (int (at it 4)))))
+             (asm-pass2 (cdr items) (fx+ roff 4) lbls
+                        (cons (cat pfx (zero-bytes 4)) acc) (cons r relas))))))))
+
+  ;; Construct assembly stream items for labels, rel32 branches, and symbol calls.
+  (def- lbl ((nm str)) -> any (vec 'lbl nm))
+  (def- x-jmp ((dst str)) -> any (vec 'rel32 (bs (list 233)) dst))
+  (def- x-je ((dst str)) -> any (vec 'rel32 (bs (list 15 132)) dst))
+  (def- x-call-sym ((sidx i64)) -> any (vec 'sym (bs (list 232)) sidx 4 -4))
+
+  ;; Emit desktop_hw_r3_entry.o (.user_text defining ring3_app_entry calling dhw_r3_app_step).
+  (def emit-r3-entry-obj ((out-path str)) -> bool !fs
+    (let* ((insns (list
+                    ;; push %rbx; sub $64,%rsp; mov %rsp,%rbx (rsp aligned 0 mod 16)
+                    (bs (list 83 72 131 236 64 72 137 227))
+                    ;; out[0] = packed_arg >> 40; out[1,2,4,5,6,7] = 0
+                    (bs (list 72 137 248 72 193 232 40 72 137 3 49 192))
+                    (bs (list 72 137 67 8 72 137 67 16 72 137 67 32 72 137 67 40 72 137 67 48 72 137 67 56))
+                    ;; out[3] = packed_arg & 0xFFFFFFFFFF
+                    (bs (list 72 185 255 255 255 255 255 0 0 0 72 33 207 72 137 123 24))
+                    (lbl "loop")
+                    ;; dhw_r3_app_step(0x600000, 0x400000, 0x500000, 0x10000, out, 64)
+                    (cat (bytes-byte 191) (u32le 6291456))
+                    (cat (bytes-byte 190) (u32le 4194304))
+                    (cat (bytes-byte 186) (u32le 5242880))
+                    (cat (bytes-byte 185) (u32le 65536))
+                    (bs (list 73 137 216 65 185 64 0 0 0))
+                    (x-call-sym 2)
+                    ;; act == 0 -> done; 1 -> sys; 2 -> wr32; 3 -> #SS; 4 -> std+sys; 5 -> spin
+                    (bs (list 72 133 192)) (x-je "done")
+                    (bs (list 72 131 248 1)) (x-je "sys")
+                    (bs (list 72 131 248 2)) (x-je "wr")
+                    (bs (list 72 131 248 3)) (x-je "ss")
+                    (bs (list 72 131 248 4)) (x-je "std_sys")
+                    (bs (list 72 131 248 5)) (x-je "spin")
+                    (x-jmp "loop")
+                    (lbl "std_sys")
+                    (bs (list 253))
+                    (lbl "sys")
+                    ;; rax=out[2], rdi=out[3], rsi=out[4], rdx=out[5], r10=out[6]; int $0x80; out[2]=rax
+                    (bs (list 72 139 67 16 72 139 123 24 72 139 115 32 72 139 83 40 76 139 83 48 205 128 72 137 67 16))
+                    (x-jmp "loop")
+                    (lbl "wr")
+                    ;; *(volatile uint32_t *)out[2] = (uint32_t)out[3]
+                    (bs (list 72 139 75 16 139 67 24 137 1))
+                    (x-jmp "loop")
+                    (lbl "ss")
+                    ;; std; movabs $0x8000000000000000, %rsp; push %rax
+                    (bs (list 253 72 188 0 0 0 0 0 0 0 128 80))
+                    (x-jmp "loop")
+                    (lbl "spin")
+                    (bs (list 235 254))
+                    (lbl "done")
+                    (bs (list 72 131 196 64 91 195))))
+           (lbls (asm-pass1 insns 0 (map)))
+           (ap (asm-pass2 insns 0 lbls nil nil))
+           (text (car ap))
+           (r0 (car (cdr ap)))
+           (rela (enc-rela (at r0 0) (at r0 1) (at r0 2) (at r0 3)))
+           (sp (build-strtab (list "ring3_app_entry" "dhw_r3_app_step")))
+           (strtab (car sp))
+           (sm (cdr sp))
+           (symtab (bytes-concat (list (enc-sym 0 0 0 0 0 0)
+                                       (enc-sym (get sm "ring3_app_entry") 1 2 1 0 (len text))
+                                       (enc-sym (get sm "dhw_r3_app_step") 1 0 0 0 0))))
+           (shp (build-strtab (list ".user_text" ".rela.user_text" ".note.GNU-stack"
+                                    ".symtab" ".strtab" ".shstrtab")))
+           (shstr (car shp))
+           (shm (cdr shp))
+           (o-tx 64)
+           (o-rt (align8 (fx+ o-tx (len text))))
+           (o-sym (align8 (fx+ o-rt (len rela))))
+           (o-str (align8 (fx+ o-sym (len symtab))))
+           (o-shs (align8 (fx+ o-str (len strtab))))
+           (shoff (align8 (fx+ o-shs (len shstr))))
+           (body (bytes-concat
+                   (list (enc-ehdr shoff 7 6)
+                         text (zero-bytes (fx- o-rt (fx+ o-tx (len text))))
+                         rela (zero-bytes (fx- o-sym (fx+ o-rt (len rela))))
+                         symtab (zero-bytes (fx- o-str (fx+ o-sym (len symtab))))
+                         strtab (zero-bytes (fx- o-shs (fx+ o-str (len strtab))))
+                         shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
+                         (enc-shdr 0 0 0 0 0 0 0 0 0)
+                         (enc-shdr (get shm ".user_text") 1 6 o-tx (len text) 0 0 16 0)
+                         (enc-shdr (get shm ".rela.user_text") 4 64 o-rt (len rela) 4 1 8 24)
+                         (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
+                         (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 5 1 8 24)
+                         (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
+                         (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0)))))
+      (write-file out-path body)
+      t)))

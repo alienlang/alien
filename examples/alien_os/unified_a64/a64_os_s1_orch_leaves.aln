@@ -439,6 +439,30 @@
     (if (= cl 4224) (return (call-leaf aos_a64_sigblk_step a b c)))
     (return -1)))
 
+;; Plans 3 slice descriptors (t0,l0,t1,l1,t2,l2) into plan[48] for a64_s1_run acts 15/19/24.
+;; Tag encoding: ~0ULL=kstate, ~1ULL=keys_slice, ~2ULL=g_snaps, else byte offset inside s1/fbuf.
+(def aos_a64_s1_leaf3_plan ((s1 (slice u8)) (act i64) (plan (slice u8 mut))) -> i64
+  (if (or (< (len s1) 744) (< (len plan) 48)) (return -22))
+  (if (= act 15)
+    (progn
+      (put-u64! plan 0 -3) (put-u64! plan 8 1048640)
+      (put-u64! plan 16 0) (put-u64! plan 24 0)
+      (put-u64! plan 32 1408) (put-u64! plan 40 8)
+      (return 0)))
+  (if (= act 24)
+    (progn
+      (put-u64! plan 0 94392) (put-u64! plan 8 (load-u64 s1 568))
+      (put-u64! plan 16 -2) (put-u64! plan 24 96)
+      (put-u64! plan 32 2096) (put-u64! plan 40 4224)
+      (return 0)))
+  (if (= act 19)
+    (let ((c23 i64 (load-u64 s1 736)))
+      (put-u64! plan 0 (load-u64 s1 568)) (put-u64! plan 8 (load-u64 s1 576))
+      (put-u64! plan 16 (load-u64 s1 584)) (put-u64! plan 24 (load-u64 s1 592))
+      (put-u64! plan 32 (bit-and c23 4294967295)) (put-u64! plan 40 (shr c23 32))
+      (return 0)))
+  (return -22))
+
 ;; Top-level Stage-1/Floor/Hybrid-PQ orchestrator entrypoint called by a64_s1_exec in kernel_a64.c.
 (def aos_a64_s1_orch_step ((s1 (slice u8 mut)) (ks (slice u8 mut)) (doms (slice u8 mut))) -> i64
   (if (or (< (len s1) 744) (< (len ks) 208) (< (len doms) 20864)) (return 0))

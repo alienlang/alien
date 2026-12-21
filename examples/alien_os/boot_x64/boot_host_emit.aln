@@ -1,0 +1,200 @@
+;;; examples/alien_os/boot_x64/boot_host_emit.aln -- Pure-Alien EM_X86_64 relocatable object
+;;; emitter for host VMM boundary shims (kb_open3, kb_ioctl_u64, kb_fcntl, kb_host_tsc,
+;;; kb_stop_ctl + on_stop_signal, and async-signal-safe kb_fork_exec_child).
+
+(module boot_host_emit
+  (import boot_x64_asm :as a)
+  (export emit-kb-host-shim-obj)
+
+  ;; Build .rodata string table and return #(bytes offset-map).
+  (def- build-rodata-loop ((strs (list str)) (off i64) (acc (list str))
+                          (m (map str i64))) -> (vec any)
+    (if (null strs) (vec (bytes-concat (reverse acc)) m)
+      (let ((s (car strs)))
+        (build-rodata-loop (cdr strs) (fx+ off (fx+ (len s) 1))
+          (cons (cat s (bytes-byte 0)) acc) (put m s off)))))
+
+  ;; Build name -> symtab-index map starting at idx.
+  (def- build-sym-map ((names (list str)) (idx i64) (m (map str i64))) -> (map str i64)
+    (if (null names) m
+      (build-sym-map (cdr names) (fx+ idx 1) (put m (car names) idx))))
+
+  ;; Emit lea rodata+off(%rip), reg (sym 2 = .rodata).
+  (def- lea-ro ((rex i64) (modrm i64) (rm (map str i64)) (s str)) -> any
+    (a/x-lea-rip-sym-off rex modrm 2 (get rm s)))
+
+  ;; Emit lea bss+off(%rip), reg (sym 3 = .bss: g_stop_signal=0(4B), g_stop_run=8(8B)).
+  (def- lea-bss ((rex i64) (modrm i64) (off i64)) -> any
+    (a/x-lea-rip-sym-off rex modrm 3 off))
+
+  ;; Emit variadic syscall shims, RDTSC/CPUID invariant-TSC probe, and stop-signal handler.
+  (def- host-prim-insns ((sm (map str i64))) -> (list any)
+    (list ;; on_stop_signal(sig=edi) -- placed at offset 0 of .text (sym 1)!
+          (a/lbl "on_stop_signal")
+          (lea-bss 72 5 0) (a/bs (list 137 56))               ;; g_stop_signal = sig
+          (lea-bss 72 5 8) (a/bs (list 72 139 0 72 133 192))  ;; rax = g_stop_run
+          (a/x-je "oss_ret")
+          (a/bs (list 198 64 1 1))                            ;; run->immediate_exit = 1
+          (a/lbl "oss_ret") (a/bs (list 195))
+          ;; kb_open3(path, flags, mode)
+          (a/lbl "kb_open3")
+          (a/bs (list 49 192)) (a/x-jmp-sym (get sm "open"))
+          ;; kb_ioctl_u64(fd, req, arg)
+          (a/lbl "kb_ioctl_u64")
+          (a/bs (list 49 192)) (a/x-jmp-sym (get sm "ioctl"))
+          ;; kb_fcntl(fd, cmd, val)
+          (a/lbl "kb_fcntl")
+          (a/bs (list 49 192)) (a/x-jmp-sym (get sm "fcntl"))
+          ;; kb_host_tsc(want_inv=edi)
+          (a/lbl "kb_host_tsc")
+          (a/bs (list 133 255)) (a/x-jne "tsc_inv")
+          (a/bs (list 15 174 232 15 49 72 193 226 32 72 9 208 195)) ;; lfence; rdtsc; shl 32,rdx; or
+          (a/lbl "tsc_inv")
+          (a/bs (list 83))                                    ;; push rbx (clobbered by cpuid)
+          (a/x-mov-imm32 184 2147483648) (a/bs (list 15 162)) ;; cpuid(0x80000000)
+          (cat (bytes-byte 61) (a/u32le 2147483655)) (a/x-jb "tsc_0") ;; cmp $0x80000007, %eax
+          (a/x-mov-imm32 184 2147483655) (a/bs (list 15 162)) ;; cpuid(0x80000007)
+          (a/bs (list 193 234 8 131 226 1 137 208 91 195))    ;; (edx >> 8) & 1
+          (a/lbl "tsc_0") (a/bs (list 49 192 91 195))
+          ;; kb_stop_ctl(op=edi, val=rsi)
+          (a/lbl "kb_stop_ctl")
+          (a/bs (list 133 255)) (a/x-jne "sc_1")
+          (lea-bss 72 5 0) (a/bs (list 72 99 0 195))          ;; op==0: (u64)(int)g_stop_signal
+          (a/lbl "sc_1")
+          (a/bs (list 131 255 1)) (a/x-jne "sc_2")
+          (lea-bss 72 5 0) (a/bs (list 137 48 49 192 195))    ;; op==1: g_stop_signal = val; return 0
+          (a/lbl "sc_2")
+          (a/bs (list 131 255 2)) (a/x-jne "sc_3")
+          (lea-bss 72 5 8) (a/bs (list 72 139 0 195))         ;; op==2: return g_stop_run
+          (a/lbl "sc_3")
+          (a/bs (list 131 255 3)) (a/x-jne "sc_sig")
+          (lea-bss 72 5 8) (a/bs (list 72 137 48 49 192 195)) ;; op==3: g_stop_run = val; return 0
+          (a/lbl "sc_sig")
+          ;; Install sigaction((int)val, &sa, NULL) with sa_handler = on_stop_signal (.text+0)
+          (a/bs (list 72 129 236 168 0 0 0                    ;; sub $168, %rsp (152 B sa + align)
+                      72 137 231 49 192 185 19 0 0 0 243 72 171)) ;; zero 19 qwords = 152 B
+          (a/x-lea-rip-sym 72 5 1)                            ;; lea on_stop_signal(%rip), %rax
+          (a/bs (list 72 137 4 36 137 247 72 137 230 49 210)) ;; sa.sa_handler=rax; rdi=val; rsi=rsp; rdx=0
+          (a/x-call-sym (get sm "sigaction"))
+          (a/bs (list 133 192 72 199 193 255 255 255 255      ;; rcx = -1 (UINT64_MAX)
+                      49 192 72 15 69 193 72 129 196 168 0 0 0 195))))
+
+  ;; Emit async-signal-safe kb_fork_exec_child(base=rdi, use_ns=esi, write_fd=edx,
+  ;; umap=rcx, ulen=r8, gmap=r9, glen=[rsp+8]).
+  (def- fork-exec-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
+    ;; 6 pushes (48 B) -> [rsp+56] = glen; sub $120, %rsp -> rsp%16==0; [rsp+176] = glen
+    ;; Stack: [0..24)=paths[3], [24..48)=bufs[3], [48..72)=lens[3], [72..88)=argv[2], [88..96)=envp[1]
+    (list (a/lbl "kb_fork_exec_child")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 131 236 120))
+          (a/bs (list 72 137 251 137 245 65 137 212           ;; rbx=base; ebp=use_ns; r12d=write_fd
+                      73 137 205 77 137 198 77 137 207))      ;; r13=umap; r14=ulen; r15=gmap
+          (a/bs (list 72 137 92 36 72 72 199 68 36 80 0 0 0 0 ;; argv={base, NULL}
+                      72 199 68 36 88 0 0 0 0))               ;; envp={NULL}
+          (a/bs (list 133 237)) (a/x-je "fe_fork")
+          (a/x-mov-imm32 191 56) (a/x-mov-imm32 190 805437457) ;; SYS_clone, NEWUSER|NEWNS|NEWPID|SIGCHLD
+          (a/bs (list 49 210 49 201 69 49 192 69 49 201 49 192))
+          (a/x-call-sym (get sm "syscall")) (a/x-jmp "fe_chk")
+          (a/lbl "fe_fork")
+          (a/x-call-sym (get sm "fork")) (a/bs (list 72 99 192))
+          (a/lbl "fe_chk")
+          (a/bs (list 72 133 192)) (a/x-je "fe_child") (a/x-jg "fe_ret")
+          (a/x-call-sym (get sm "__errno_location"))
+          (a/bs (list 139 0 247 216))                         ;; return -(*errno)
+          (a/lbl "fe_ret")
+          (a/bs (list 72 131 196 120 65 95 65 94 65 93 65 92 93 91 195))
+          ;; Child process path (async-signal-safe syscalls only)
+          (a/lbl "fe_child")
+          (a/bs (list 133 237)) (a/x-je "fe_dup")
+          (lea-ro 72 5 rm "/proc/self/setgroups") (a/bs (list 72 137 4 36))
+          (lea-ro 72 5 rm "/proc/self/uid_map") (a/bs (list 72 137 68 36 8))
+          (lea-ro 72 5 rm "/proc/self/gid_map") (a/bs (list 72 137 68 36 16))
+          (lea-ro 72 5 rm "deny") (a/bs (list 72 137 68 36 24))
+          (a/bs (list 76 137 108 36 32 76 137 124 36 40       ;; bufs[1]=umap; bufs[2]=gmap
+                      72 199 68 36 48 4 0 0 0                 ;; lens[0]=4
+                      76 137 116 36 56))                      ;; lens[1]=ulen
+          (cat (a/bs (list 72 139 132 36)) (a/u32le 176))
+          (a/bs (list 72 137 68 36 64 49 237))                ;; lens[2]=glen; ebp=0 (i)
+          (a/lbl "fe_ns_lp")
+          (a/bs (list 72 131 253 3)) (a/x-jge "fe_dup")
+          (a/bs (list 72 139 68 236 48 72 133 192)) (a/x-je "fe_e125") ;; if (!lens[i]) _exit(125)
+          (a/bs (list 72 139 60 236)) (a/x-mov-imm32 190 524289)       ;; open(paths[i], O_WRONLY|O_CLOEXEC)
+          (a/bs (list 49 192)) (a/x-call-sym (get sm "open"))
+          (a/bs (list 133 192)) (a/x-jge "fe_wr")
+          (a/bs (list 72 133 237)) (a/x-jne "fe_e125")
+          (a/x-call-sym (get sm "__errno_location"))
+          (a/bs (list 131 56 2)) (a/x-jne "fe_e125")          ;; i==0 && errno==ENOENT -> continue
+          (a/bs (list 72 255 197)) (a/x-jmp "fe_ns_lp")
+          (a/lbl "fe_wr")
+          (a/bs (list 65 137 197))                            ;; r13d = fd
+          (a/lbl "fe_wr_lp")
+          (a/bs (list 68 137 239 72 139 116 236 24 72 139 84 236 48))
+          (a/x-call-sym (get sm "write"))
+          (a/bs (list 72 133 192)) (a/x-jge "fe_wr_dn")
+          (a/x-call-sym (get sm "__errno_location"))
+          (a/bs (list 131 56 4)) (a/x-je "fe_wr_lp")          ;; retry EINTR
+          (a/bs (list 72 199 192 255 255 255 255))
+          (a/lbl "fe_wr_dn")
+          (a/bs (list 73 137 198 68 137 239)) (a/x-call-sym (get sm "close"))
+          (a/bs (list 76 59 116 236 48)) (a/x-jne "fe_e125")
+          (a/bs (list 72 255 197)) (a/x-jmp "fe_ns_lp")
+          (a/lbl "fe_e125") (a/x-mov-imm32 191 125) (a/x-call-sym (get sm "_exit"))
+          (a/lbl "fe_dup")
+          (a/bs (list 65 131 252 1)) (a/x-jne "fe_dup2")
+          (a/x-mov-imm32 191 1) (a/x-mov-imm32 190 2) (a/bs (list 49 210 49 192))
+          (a/x-call-sym (get sm "fcntl")) (a/x-jmp "fe_dup_chk")
+          (a/lbl "fe_dup2")
+          (a/bs (list 68 137 231)) (a/x-mov-imm32 190 1) (a/x-call-sym (get sm "dup2"))
+          (a/lbl "fe_dup_chk")
+          (a/bs (list 133 192)) (a/x-jge "fe_exec")
+          (a/x-mov-imm32 191 126) (a/x-call-sym (get sm "_exit"))
+          (a/lbl "fe_exec")
+          (a/bs (list 72 137 223 72 141 116 36 72 72 141 84 36 88))
+          (a/x-call-sym (get sm "execve"))
+          (a/x-mov-imm32 191 127) (a/x-call-sym (get sm "_exit"))))
+
+  ;; Append undefined external symbol tuples onto acc.
+  (def- push-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null names) acc
+      (push-ext-syms (cdr names) (cons (vec (car names) 1 0 0 0 0) acc))))
+
+  ;; Find the smallest exported offset strictly greater than off, capped at tx-len.
+  (def- next-sym-off ((off i64) (all-names (list str)) (lm (map str i64)) (best i64)) -> i64
+    (if (null all-names) best
+      (let ((o (get lm (car all-names))))
+        (next-sym-off off (cdr all-names) lm (if (and (> o off) (< o best)) o best)))))
+
+  ;; Append exported global function symbol tuples with non-overlapping st_size.
+  (def- push-exp-loop ((names (list str)) (all-names (list str)) (lm (map str i64)) (tx-len i64)
+                       (acc (list (vec any)))) -> (list (vec any))
+    (if (null names) acc
+      (let* ((nm (car names)) (off (get lm nm))
+             (nxt (next-sym-off off all-names lm tx-len)))
+        (push-exp-loop (cdr names) all-names lm tx-len
+          (cons (vec nm 1 2 1 off (fx- nxt off)) acc)))))
+
+  ;; Append exported global function symbol tuples onto acc.
+  (def- push-exp-syms ((names (list str)) (lm (map str i64)) (tx-len i64)
+                       (acc (list (vec any)))) -> (list (vec any))
+    (push-exp-loop names names lm tx-len acc))
+
+  ;; Emit kb_host_shim.o: Pure-Alien host syscall/signal/RDTSC/fork+clone shims for kvm_boot.
+  (def emit-kb-host-shim-obj ((out-path str)) -> bool !fs
+    (let* ((ext (list "open" "ioctl" "fcntl" "sigaction" "syscall" "fork"
+                      "__errno_location" "write" "close" "dup2" "execve" "_exit"))
+           (sm (build-sym-map ext 4 (map)))
+           (ro-pr (build-rodata-loop
+                    (list "/proc/self/setgroups" "/proc/self/uid_map"
+                          "/proc/self/gid_map" "deny")
+                    0 nil (map)))
+           (ro (str (at ro-pr 0)))
+           (rm (at ro-pr 1))
+           (insns (append (host-prim-insns sm) (fork-exec-insns rm sm)))
+           (lnk (a/asm-link insns))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (exps (list "kb_open3" "kb_ioctl_u64" "kb_fcntl" "kb_host_tsc"
+                       "kb_stop_ctl" "kb_fork_exec_child"))
+           (s0 (list (vec "" 0 3 3 0 0) (vec "" 0 3 2 0 0)
+                     (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
+           (syms (reverse (push-exp-syms exps (at lnk 2) (len tx) (push-ext-syms ext s0)))))
+      (a/write-elf-obj out-path tx ro 16 8 ".bss.cold" 0 1 rt syms 4))))
