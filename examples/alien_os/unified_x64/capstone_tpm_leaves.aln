@@ -1181,7 +1181,7 @@
   (append (xa-tpm-stage1-src-p1) (xa-tpm-stage1-src-p2)
           (xa-tpm-stage1-src-p3) (xa-tpm-stage1-src-p4) (xa-tpm-stage1-src-p5)))
 
-;; Full Ring-0 TPM 2.0 Typed Alien-S leaf module (60 leaves).
+;; Full Ring-0 TPM 2.0 Typed Alien-S leaf module (61 leaves).
 (def xa-tpm-mod-src ()
   (append (xa-tpm-sha256-src) (xa-tpm-util-src) (xa-tpm-sha-stream-src) (xa-tpm-crypto-src)
           (xa-tpm-policy-src) (xa-tpm-hmac-wire-src) (xa-tpm-cmd-builders-src)

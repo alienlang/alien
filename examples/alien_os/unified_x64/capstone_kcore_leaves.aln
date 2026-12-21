@@ -1332,13 +1332,45 @@
         (if (= nr 3)
           (return (if (and (u< b 32) (!= b 8) (!= (bit-and mask r) 0)) 1 -1)))
         (if (= nr 4) (return 2))
-        (return -1)))))
+        (return -1)))
+
+    ;; Combined W^X kernel page-table fill (op=1) and verify (op=0) over kernel_pt, kernel_pd/mmio, and meta[104 B].
+    ;; For op=1: meta[0..72)=b[9]; for op=0: meta[0..48)=b[6], meta[48..104)=km[7] (pd_mmio passed in kpd[4096..8192) or separate).
+    ;; Actually wraps fill_kmaps + kern_util(4) when op=1, or check_kmaps_pt when op=0!
+    (def kcore_leaf_kmaps_fill_check ((kpt (slice u8 mut)) (kpd (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (< (len meta) 80) (return 0))
+      (let ((op i64 (load-u64 meta 72)))
+        (if (= op 1)
+          (return (if (= (call-leaf kcore_leaf_fill_kmaps kpt kpd meta) 0) 1 0)))
+        (return (if (= (call-leaf kcore_leaf_check_kmaps_pt kpt meta) 1) 1 0))))
+
+    ;; Combines kcore_leaf_tss_fill + kcore_leaf_gdt_fill in one leaf using meta[32 B]: rsp0@0 ist_base@8 ist_stride@16 tss_va@24.
+    (def kcore_leaf_gdt_tss_fill ((gdt (slice u8 mut)) (tss (slice u8 mut)) (meta (slice u8))) -> i64
+      (if (< (len meta) 32) (return -1))
+      (if (!= (call-leaf kcore_leaf_tss_fill tss (load-u64 meta 0) (load-u64 meta 8) (load-u64 meta 16)) 0)
+        (return -1))
+      (return (call-leaf kcore_leaf_gdt_fill gdt (load-u64 meta 24) (- (len tss) 1))))
+
+    ;; Combines kcore_leaf_ist_ok + kcore_leaf_sysret_selftest into one call: writes bit0=ist_ok, bit1=sysret_ok into f_tmp[0..176).
+    (def kcore_leaf_prot_all ((idt (slice u8)) (tss (slice u8)) (f_tmp (slice u8 mut))) -> i64
+      (if (< (len f_tmp) 176) (return 0))
+      (let* ((ib i64 (load-u64 f_tmp 0)) (nc i64 (load-u64 f_tmp 8))
+             (iok i64 (if (= (call-leaf kcore_leaf_ist_ok idt tss ib nc) 1) 1 0))
+             (sok i64 (if (= (call-leaf kcore_leaf_sysret_selftest f_tmp) 1) 2 0)))
+        (return (bit-or iok sok))))
+
+    ;; Unified VirtIO-GPU command builder: op < 0 runs gpu_seq_cmd(seq=-1-op, idx=a0) returning clen|(rlen<<16),
+    ;; op >= 0 runs gpu_build_cmd(op, a0, a1, a2) returning clen|(24<<16) or negative error.
+    (def kcore_leaf_gpu_cmd_all ((cmd (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+      (if (< op 0) (return (call-leaf kcore_leaf_gpu_seq_cmd cmd (- -1 op) a0)))
+      (let ((cl i64 (call-leaf kcore_leaf_gpu_build_cmd cmd op a0 a1 a2)))
+        (return (if (< cl 0) cl (bit-or cl (shl 24 16))))))))
 
 ;; Combined xa-kcore-w2-src Typed Alien-S leaf definitions.
 (def xa-kcore-w2-src ()
   (append (xa-kcore-w2-src-p1) (xa-kcore-w2-src-p2) (xa-kcore-w2-src-p3) (xa-kcore-w2-src-p4)))
 
-;; Full Unified Kernel Core Typed Alien-S leaf module (61 leaves).
+;; Full Unified Kernel Core Typed Alien-S leaf module (65 leaves).
 (def xa-kcore-mod-src ()
   (append (xa-kcore-gpu-elf-src) (xa-kcore-util-src) (xa-kcore-prot-src) (xa-kcore-fmt-src)
           (xa-kcore-shell-src) (xa-kcore-kern-src) (xa-kcore-dom-dev-src) (xa-kcore-w2-src)))
