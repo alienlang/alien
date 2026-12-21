@@ -3,7 +3,7 @@
 ;;; Request/Response Framing, Chunked Transfer-Coding, Anti-Request-Smuggling Validator,
 ;;; 61-Bit Fixnum Overflow Guards & Canonical Checked Encoders Lean 4.36.0 proof suite.
 ;;; Reads bench/verify/http1_checked/http1_roots.txt, positive-control checks unmutated
-;;; Http1CheckedProof.lean first, then injects 103 strictly non-equivalent planted faults
+;;; Http1CheckedProof.lean first, then injects 107 strictly non-equivalent planted faults
 ;;; directly into temp copies of lib/http1_checked.aln, re-extracts Http1CheckedExtracted
 ;;; via build/alien + build/alien-lean, verifies every mutated extraction compiles cleanly,
 ;;; and asserts Lean rejects the SPECIFIC pinned target theorem in
@@ -452,9 +452,24 @@
           "((and (not is-req) (status-no-body? status)) -10)")
     (list "H103_rsp_304_cl_cap_max_body" "http1_checked.aln" "http1_response_body_mode_rfc9112"
           "(parse-cl buf vs ve (if (and (not is-req) (= status 304)) (max-fixnum) max-body))"
-          "(parse-cl buf vs ve max-body)")))
+          "(parse-cl buf vs ve max-body)")
+    (list "H104_status_reject_no_sp" "http1_checked.aln" "http1_end_to_end_valid_messages"
+          "((= (- cr pos) 12) (+ (* ver 1000) code))"
+          "((= (- cr pos) 12) -5)")
+    (list "H105_status_non_sp_after_code" "http1_checked.aln"
+          "http1_target_host_and_chunk_ext_strict"
+          "((not (= (get-u8 buf (+ pos 12)) 32)) -5)"
+          "((not (= (get-u8 buf (+ pos 12)) 32)) (+ (* ver 1000) code))")
+    (list "H106_status_tab_after_ver" "http1_checked.aln"
+          "http1_target_host_and_chunk_ext_strict"
+          "((not (= (get-u8 buf (+ pos 8)) 32)) -5)"
+          "((not (or (= (get-u8 buf (+ pos 8)) 32) (= (get-u8 buf (+ pos 8)) 9))) -5)")
+    (list "H107_status_short_code" "http1_checked.aln"
+          "http1_target_host_and_chunk_ext_strict"
+          "((< (- cr pos) 12) -5)"
+          "((< (- cr pos) 12) -4)")))
 
-;; Full mutant catalog: 103 strictly non-equivalent planted faults across lib/http1_checked.aln.
+;; Full mutant catalog: 107 strictly non-equivalent planted faults for lib/http1_checked.aln.
 (def- http1-mutants () -> (list (list str))
   (append (http1-mutants-grammar)
           (append (http1-mutants-flags-meta)
@@ -464,7 +479,7 @@
                                           (http1-mutants-round1)))))))
 
 ;; Expected total mutant count across all catalog helper groups.
-(def- expected-mutant-count () -> i64 103)
+(def- expected-mutant-count () -> i64 107)
 
 ;; True when string x is present in xs.
 (def- str-in-list? ((x str) (xs (list str))) -> bool

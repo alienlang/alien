@@ -35,6 +35,14 @@
          ((m1 !i64-vec) (h1/http1-validate-request-into get-ok 0 ok-len 0 1024 64 4096 1048576 (h1/http1-meta-new)))
          (rsp-ok (u8-str "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Tag: v1\r\n\r\nhello"))
          ((m2 !i64-vec) (h1/http1-validate-response-into rsp-ok 0 (u8-vec-len rsp-ok) 0 64 4096 1048576 (h1/http1-meta-new)))
+         (rsp-nosp (u8-str "HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n"))
+         ((m2b !i64-vec)
+          (h1/http1-validate-response-into
+            rsp-nosp 0 (u8-vec-len rsp-nosp) 0 64 4096 1048576 (h1/http1-meta-new)))
+         (rsp-204n (u8-str "HTTP/1.1 204\r\n\r\n"))
+         ((m2c !i64-vec)
+          (h1/http1-validate-response-into
+            rsp-204n 0 (u8-vec-len rsp-204n) 0 64 4096 1048576 (h1/http1-meta-new)))
          (obs-hdr (u8-cat (u8-str "GET / HTTP/1.1\r\nHost: x\r\nX-Bin: ") (u8-of (list 128 255 13 10 13 10))))
          (ctl-hdr (u8-cat (u8-str "GET / HTTP/1.1\r\nHost: x\r\nX-Ctl: ") (u8-of (list 127 13 10 13 10))))
          (nul-hdr (u8-cat (u8-str "GET / HTTP/1.1\r\nHost: x\r\nX-Nul: ") (u8-of (list 0 13 10 13 10))))
@@ -55,6 +63,12 @@
          (fx= (h1/http1-meta-rc m2) 49) (fx= (h1/http1-meta-hdr-count m2) 2)
          (fx= (h1/http1-meta-body-mode m2) 1) (fx= (h1/http1-meta-content-length m2) 5)
          (fx= (h1/http1-meta-status-or-mlen m2) 200) (fx= (h1/http1-meta-body-start m2) 49)
+         ;; Valid RFC 9112 Sec. 4 no-SP response metadata recovery
+         (fx= (h1/http1-meta-rc m2b) 35) (fx= (h1/http1-meta-hdr-count m2b) 1)
+         (fx= (h1/http1-meta-body-mode m2b) 1) (fx= (h1/http1-meta-content-length m2b) 0)
+         (fx= (h1/http1-meta-status-or-mlen m2b) 200) (fx= (h1/http1-meta-body-start m2b) 35)
+         (fx= (h1/http1-meta-rc m2c) 16) (fx= (h1/http1-meta-hdr-count m2c) 0)
+         (fx= (h1/http1-meta-body-mode m2c) 0) (fx= (h1/http1-meta-status-or-mlen m2c) 204)
          ;; Flags / bounds / small meta -> -1
          (fx= (req-v "GET / HTTP/1.1\r\nHost: x\r\n\r\n" -1) -1) (fx= (req-v "GET / HTTP/1.1\r\nHost: x\r\n\r\n" 4) -1)
          (fx= (resp-v "HTTP/1.1 200 OK\r\n\r\n" -1) -1) (fx= (resp-v "HTTP/1.1 200 OK\r\n\r\n" 4) -1)
@@ -65,6 +79,17 @@
          (fx= (req-v "GET / HTTP/1.1\nHost: x\r\n\r\n" 0) -3) (fx= (req-v "GET / HTTP/1.1\rHost: x\r\n\r\n" 0) -3)
          (fx= (req-v "GET / HTTP/1.0\r\nHost: x\r\n\r\n" 0) -4) (fx= (req-v "GET / HTTP/2.0\r\nHost: x\r\n\r\n" 0) -4)
          (fx= (req-v "GET / HTTP/1.0\r\n\r\n" 1) 18) (fx= (resp-v "HTTP/1.0 204 \r\n\r\n" 1) 17)
+         ;; RFC 9112 Sec. 4 optional `[ SP [ reason-phrase ] ]` on status-line
+         (fx= (resp-v "HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n" 0) 35)
+         (fx= (resp-v "HTTP/1.1 204\r\n\r\n" 0) 16)
+         (fx= (resp-v "HTTP/1.1 304\r\n\r\n" 0) 16)
+         (fx= (resp-v "HTTP/1.0 200\r\n\r\n" 1) 16)
+         (fx= (resp-v "HTTP/1.1 200OK\r\n\r\n" 0) -5)
+         (fx= (resp-v "HTTP/1.1 200\tOK\r\n\r\n" 0) -5)
+         (fx= (resp-v "HTTP/1.1\t200\r\n\r\n" 0) -5)
+         (fx= (resp-v "HTTP/1.1 20\r\n\r\n" 0) -5)
+         (fx= (resp-v "HTTP/1.1 099\r\n\r\n" 0) -5)
+         (fx= (resp-v "HTTP/1.1 600\r\n\r\n" 0) -5)
          ;; Bad start-lines (-5), obs-text (-6 without flag, ok with flag 2), CTL always -6
          (fx= (req-v " / HTTP/1.1\r\nHost: x\r\n\r\n" 0) -5) (fx= (req-v "GET  / HTTP/1.1\r\nHost: x\r\n\r\n" 0) -5)
          (fx= (h1/http1-validate-request m65 0 (u8-vec-len m65) 0 1024 64 4096 1048576) -5)

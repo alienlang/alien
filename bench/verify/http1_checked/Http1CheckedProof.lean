@@ -856,7 +856,25 @@ theorem http1_end_to_end_valid_messages :
      http1_checked_http1_meta_hdr_count_typed m = 1 ∧
      http1_checked_http1_meta_body_mode_typed m = 2 ∧
      http1_checked_http1_meta_content_length_typed m = 11 ∧
-     http1_checked_http1_meta_status_or_mlen_typed m = 2) := by
+     http1_checked_http1_meta_status_or_mlen_typed m = 2) ∧
+    -- 7. RFC 9112 Sec. 4 responses omitting optional `[ SP [ reason-phrase ] ]`
+    (let b := bytesOfStr "HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n"
+     let m := http1_checked_http1_validate_response_into_typed
+       b 0 35 0 8 256 1024 http1_checked_http1_meta_new_typed
+     http1_checked_http1_meta_rc_typed m = 35 ∧
+     http1_checked_http1_meta_hdr_count_typed m = 1 ∧
+     http1_checked_http1_meta_body_mode_typed m = 1 ∧
+     http1_checked_http1_meta_content_length_typed m = 0 ∧
+     http1_checked_http1_meta_status_or_mlen_typed m = 200 ∧
+     http1_checked_http1_meta_body_start_typed m = 35) ∧
+    (let b := bytesOfStr "HTTP/1.1 204\r\n\r\n"
+     let m := http1_checked_http1_validate_response_into_typed
+       b 0 16 0 8 256 1024 http1_checked_http1_meta_new_typed
+     http1_checked_http1_meta_rc_typed m = 16 ∧
+     http1_checked_http1_meta_body_mode_typed m = 0 ∧
+     http1_checked_http1_meta_status_or_mlen_typed m = 204) ∧
+    http1_checked_http1_validate_response_typed
+      (bytesOfStr "HTTP/1.0 200\r\n\r\n") 0 16 1 8 256 1024 = 16 := by
   simp +ground [bytesOfStr, aU8VecLenTyped, aU8VecRefTyped, aU8VecSetTyped, aU8VecMakeTyped, aU8Wrap,
     aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped, aI64VecMakeTyped, http1_checked_meta_write_typed,
     http1_checked_validate_http_version_typed, http1_checked_match_cl_name_p_typed,
@@ -1805,8 +1823,35 @@ theorem http1_target_host_and_chunk_ext_strict :
      http1_checked_http1_validate_chunked_typed (bytesOfStr "1;foo=\"open\r\nA\r\n0\r\n\r\n") 0 21 0 64 1024 4 = -14 ∧
      http1_checked_http1_validate_chunked_typed (bytesOfStr "1;foo=\r\nA\r\n0\r\n\r\n") 0 16 0 64 1024 4 = -14 ∧
      http1_checked_http1_validate_chunked_typed (bytesOfStr "1 ;foo=bar\r\nA\r\n0\r\n\r\n") 0 20 0 64 1024 4 = 20 ∧
-     http1_checked_http1_validate_chunked_typed (bytesOfStr "1;a=\"b\\\"c\"\r\nA\r\n0\r\n\r\n") 0 20 0 64 1024 4 = 20) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+     http1_checked_http1_validate_chunked_typed
+       (bytesOfStr "1;a=\"b\\\"c\"\r\nA\r\n0\r\n\r\n") 0 20 0 64 1024 4 = 20) ∧
+    -- Universal RFC 9112 Sec. 4 status-line rules (omitted SP valid, non-SP/short -> -5)
+    (∀ buf pos cr flags,
+      let ver := http1_checked_validate_http_version_typed buf pos (pos + 8) flags
+      0 ≤ ver →
+      (8 ≤ cr - pos → cr - pos < 12 →
+        http1_checked_validate_status_line_typed buf pos cr flags = -5) ∧
+      (12 ≤ cr - pos → http1_checked_get_u8_typed buf (pos + 8) ≠ 32 →
+        http1_checked_validate_status_line_typed buf pos cr flags = -5) ∧
+      (cr - pos = 12 → http1_checked_get_u8_typed buf (pos + 8) = 32 →
+        let d0 := http1_checked_get_u8_typed buf (pos + 9)
+        let d1 := http1_checked_get_u8_typed buf (pos + 10)
+        let d2 := http1_checked_get_u8_typed buf (pos + 11)
+        49 ≤ d0 → d0 ≤ 53 → 48 ≤ d1 → d1 ≤ 57 → 48 ≤ d2 → d2 ≤ 57 →
+        http1_checked_validate_status_line_typed buf pos cr flags =
+          ver * 1000 + ((d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48))) ∧
+      (12 < cr - pos → http1_checked_get_u8_typed buf (pos + 12) ≠ 32 →
+        http1_checked_validate_status_line_typed buf pos cr flags = -5)) ∧
+    -- Concrete RFC 9112 Sec. 4 malformed status-line rejections (-5)
+    (http1_checked_http1_validate_response_typed
+       (bytesOfStr "HTTP/1.1 200OK\r\n\r\n") 0 18 0 8 256 1024 = -5 ∧
+     http1_checked_http1_validate_response_typed
+       (bytesOfStr "HTTP/1.1 200\tOK\r\n\r\n") 0 19 0 8 256 1024 = -5 ∧
+     http1_checked_http1_validate_response_typed
+       (bytesOfStr "HTTP/1.1\t200\r\n\r\n") 0 16 0 8 256 1024 = -5 ∧
+     http1_checked_http1_validate_response_typed
+       (bytesOfStr "HTTP/1.1 20\r\n\r\n") 0 15 0 8 256 1024 = -5) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro b
     unfold http1_checked_target_byte_p_typed http1_checked_http1_vchar_p_typed
     simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, ge_iff_le]
@@ -1860,6 +1905,55 @@ theorem http1_target_host_and_chunk_ext_strict :
       http1_checked_validate_chunk_ext_loop_typed, http1_checked_parse_chunk_size_typed,
       http1_checked_validate_trailers_loop_typed, http1_checked_validate_chunked_loop_typed,
       http1_checked_http1_validate_chunked_into_typed]
+  · intro buf pos cr flags ver hver
+    have hvn : ¬ (http1_checked_validate_http_version_typed buf pos (pos + 8) flags < 0) := by
+      dsimp only [ver] at hver; omega
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro h8 h12
+      unfold http1_checked_validate_status_line_typed
+      simp only [show ¬ (cr - pos < 8) by omega, hvn, h12, ↓reduceDIte]
+    · intro h12 hsp
+      unfold http1_checked_validate_status_line_typed
+      simp only [show ¬ (cr - pos < 8) by omega, hvn, show ¬ (cr - pos < 12) by omega,
+                 hsp, decide_false, Bool.not_false, ↓reduceDIte]
+    · intro heq hsp d0 d1 d2 hd0a hd0b hd1a hd1b hd2a hd2b
+      unfold http1_checked_validate_status_line_typed
+      have hbad : ((((((decide (http1_checked_get_u8_typed buf (pos + 9) < 49) ||
+          decide (http1_checked_get_u8_typed buf (pos + 9) > 53)) ||
+          decide (http1_checked_get_u8_typed buf (pos + 10) < 48)) ||
+          decide (http1_checked_get_u8_typed buf (pos + 10) > 57)) ||
+          decide (http1_checked_get_u8_typed buf (pos + 11) < 48)) ||
+          decide (http1_checked_get_u8_typed buf (pos + 11) > 57))) = false := by
+        dsimp only [d0, d1, d2] at hd0a hd0b hd1a hd1b hd2a hd2b
+        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+      simp only [heq, show ¬ ((12 : Int) < 8) by omega, hvn,
+                 show ¬ ((12 : Int) < 12) by omega, hsp, decide_true, Bool.not_true,
+                 Bool.false_eq_true, hbad, ↓reduceDIte]
+      rfl
+    · intro hgt hsp12
+      unfold http1_checked_validate_status_line_typed
+      simp only [show ¬ (cr - pos < 8) by omega, hvn, show ¬ (cr - pos < 12) by omega,
+                 ↓reduceDIte]
+      by_cases hsp8 : http1_checked_get_u8_typed buf (pos + 8) = 32
+      · simp only [hsp8, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
+        by_cases hdig : (((((decide (http1_checked_get_u8_typed buf (pos + 9) < 49) ||
+            decide (http1_checked_get_u8_typed buf (pos + 9) > 53)) ||
+            decide (http1_checked_get_u8_typed buf (pos + 10) < 48)) ||
+            decide (http1_checked_get_u8_typed buf (pos + 10) > 57)) ||
+            decide (http1_checked_get_u8_typed buf (pos + 11) < 48)) ||
+            decide (http1_checked_get_u8_typed buf (pos + 11) > 57)) = true
+        · simp only [hdig, ↓reduceDIte]
+        · simp only [hdig, show ¬ (cr - pos = 12) by omega, hsp12, decide_false,
+                     Bool.not_false, Bool.false_eq_true, ↓reduceDIte]
+      · simp only [hsp8, decide_false, Bool.not_false, ↓reduceDIte]
+  · refine ⟨?_, ?_, ?_, ?_⟩
+    all_goals simp +ground [bytesOfStr, aU8VecLenTyped, aU8VecRefTyped, aU8VecSetTyped,
+      aU8VecMakeTyped, aU8Wrap, aI64VecLenTyped, aI64VecRefTyped, aI64VecSetTyped,
+      aI64VecMakeTyped, http1_checked_meta_write_typed,
+      http1_checked_validate_http_version_typed, http1_checked_find_crlf_loop_typed,
+      http1_checked_all_fval_loop_typed, http1_checked_all_fval_p_typed,
+      http1_checked_validate_status_line_typed,
+      http1_checked_http1_validate_response_into_typed]
 
 /-- Predicate asserting two metadata vectors agree on all 8 HTTP/1.1 metadata slots. -/
 def MetaSlotsEq (m1 m2 : List Int) : Prop :=
