@@ -44,7 +44,7 @@
 (def xa-dhw-scens-prim-src ()
   (list
     '(def dhw_aln_fmt_u64 ((buf (slice u8 mut)) (pos i64) (val i64)) -> i64
-       (if (or (< pos 0) (> (+ pos 24) (len buf))) (return pos))
+       (if (or (< pos 0) (< (len buf) 24) (> pos (- (len buf) 24))) (return pos))
        (if (= val 0)
          (progn (put! buf pos 48) (return (+ pos 1))))
        (let* ((start i64 pos)
@@ -65,14 +65,14 @@
              (set! hi (- hi 1))))
          (return pos)))
     '(def dhw_aln_fmt_i64 ((buf (slice u8 mut)) (pos i64) (val i64)) -> i64
-       (if (or (< pos 0) (> (+ pos 25) (len buf))) (return pos))
+       (if (or (< pos 0) (< (len buf) 25) (> pos (- (len buf) 25))) (return pos))
        (if (< val 0)
          (progn
            (put! buf pos 45)
            (return (call-leaf dhw_aln_fmt_u64 buf (+ pos 1) (+ (- 0 (+ val 1)) 1))))
          (return (call-leaf dhw_aln_fmt_u64 buf pos val))))
     '(def dhw_aln_fmt_hex32 ((buf (slice u8 mut)) (pos i64) (val i64)) -> i64
-       (if (or (< pos 0) (> (+ pos 10) (len buf))) (return pos))
+       (if (or (< pos 0) (< (len buf) 10) (> pos (- (len buf) 10))) (return pos))
        (put! buf pos 48) (put! buf (+ pos 1) 120)
        (let* ((i i64 0))
          (while (< i 8)
@@ -83,7 +83,7 @@
        (return (+ pos 10)))
     (list 'def 'dhw_aln_passphrase_match_span
           '((buf (slice u8)) (scr (slice u8 mut)) (off i64) (n i64)) '-> 'i64
-          '(if (or (< (len scr) 640) (< off 0) (< n 0) (> (+ off n) (len buf))) (return 0))
+          '(if (or (< (len scr) 640) (< off 0) (< n 0) (> off (len buf)) (> n (- (len buf) off))) (return 0))
           (list 'let*
                 (list (list 'rc 'i64 '(call-leaf dhw_aln_sha256_span buf scr off n))
                       (list 'd 'i64

@@ -570,7 +570,7 @@
                         (vec 1 "" (res/err-err r-g4)))))
            (progn
              (sh/exec-timeout 10 nil
-               (list "rm" "-f" "--" ent-o g1-o g2-o g4-o aln-o galn-o hal-o isa-o
+               (list "rm" "-f" "--" ent-o g1-o g2-o g4-o aln-o hal-o isa-o
                      (cat out-dir "/desktop_hw_guest_leaves.elf.h")
                      (cat out-dir "/desktop_hw_hal_leaves.h") (cat out-dir "/desktop_hw_isa_leaves.h"))
                "")

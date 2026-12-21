@@ -82,6 +82,9 @@
          (has-sock (not (fx= (fxand fm 1024) 0)))
          (has-snap (not (fx= (fxand fm 2048) 0)))
          (arm-eintr (not (fx= (fxand fm 4096) 0)))
+         (has-sppm (not (fx= (fxand fm 16384) 0)))
+         (has-lppm (not (fx= (fxand fm 32768) 0)))
+         (has-uppm (not (fx= (fxand fm 65536) 0)))
          (ex (cli/ParseSt-extra parsed))
          (sock-dir (at ex 1))
          (sock-base (at ex 2))
@@ -94,7 +97,7 @@
          (_ (cli/init-guest-ram! ram (cli/ParseSt-binfo parsed)))
          (rc
            (cond
-             ((and is-int has-snap (fx= (len snap-dir) 0))
+             ((and has-snap (fx= (len snap-dir) 0))
               (progn (print-err "desktop_hw_vmm: unsafe --snap-dir ") 1))
              (is-int
               (let* ((script-path (cli/ParseSt-scr parsed))
@@ -128,8 +131,9 @@
                 (run-noninteractive-loop ctx m b tst ss ram t0 dl tsec mbuf tsbuf))))))
     (ffi-free-buf mbuf 40)
     (if (and (fx= rc 0)
-             (not (mmio/mmio-save-ppms! m (cli/ParseSt-sppm parsed)
-                                        (cli/ParseSt-lppm parsed) (cli/ParseSt-uppm parsed))))
+             (not (mmio/mmio-save-ppms! m has-sppm (cli/ParseSt-sppm parsed)
+                                        has-lppm (cli/ParseSt-lppm parsed)
+                                        has-uppm (cli/ParseSt-uppm parsed))))
       1
       rc)))
 
@@ -141,6 +145,9 @@
          (has-anc (not (fx= (fxand fm 4) 0)))
          (is-int (not (fx= (fxand fm 64) 0)))
          (has-scr (not (fx= (fxand fm 256) 0)))
+         (has-blk (not (fx= (fxand fm 8192) 0)))
+         (has-lppm (not (fx= (fxand fm 32768) 0)))
+         (has-uppm (not (fx= (fxand fm 65536) 0)))
          (rflr (not (fx= (fxand fm 8) 0)))
          (rtpm (not (fx= (fxand fm 16) 0)))
          (tini (not (fx= (fxand fm 32) 0)))
@@ -151,11 +158,10 @@
       ((not (tnv/init-tpm-state! tst has-nv has-anc rtpm tini))
        (progn (tnv/tpm-st-free tst) 1))
       (t
-       (let ((b (blk/blk-init! (cli/ParseSt-blk parsed))))
+       (let ((b (blk/blk-init! has-blk (cli/ParseSt-blk parsed))))
          (if (not (blk/BlkSt-ok b))
            (progn (tnv/tpm-st-free tst) 1)
-           (let ((m (mmio/mmio-new (fx> (len (cli/ParseSt-lppm parsed)) 0)
-                                   (fx> (len (cli/ParseSt-uppm parsed)) 0))))
+           (let ((m (mmio/mmio-new has-lppm has-uppm)))
              (mmio/mmio-set-wctr! m (cdr flr-res))
              (mmio/mmio-set-quiet! m is-int)
              (mmio/mmio-init-interactive! m is-int has-scr (fx= (fxand fm 512) 0))
@@ -167,16 +173,34 @@
                (tnv/tpm-st-free tst)
                rc))))))))
 
+;; Validate non-empty output PPM paths up front before opening KVM or booting the guest.
+(def- check-ppm-paths ((parsed cli/ParseSt)) -> bool !io
+  (let* ((fm (cli/ParseSt-flags parsed))
+         (bad-s (and (not (fx= (fxand fm 16384) 0)) (fx= (len (cli/ParseSt-sppm parsed)) 0)))
+         (bad-l (and (not (fx= (fxand fm 32768) 0)) (fx= (len (cli/ParseSt-lppm parsed)) 0)))
+         (bad-u (and (not (fx= (fxand fm 65536) 0)) (fx= (len (cli/ParseSt-uppm parsed)) 0))))
+    (cond
+      (bad-s (progn (print-err "desktop_hw_vmm: invalid --scanout-ppm ") nil))
+      (bad-l (progn (print-err "desktop_hw_vmm: invalid --lock-ppm ") nil))
+      (bad-u (progn (print-err "desktop_hw_vmm: invalid --unlock-ppm ") nil))
+      (t t))))
+
 ;; Main entry point for desktop_hw_vmm.
 (def main () -> i64 (!io !ffi)
   (let ((parsed (cli/parse-vmm-args (cdr (sys-argv)))))
     (if (not (cli/ParseSt-ok parsed))
       (progn (cli/print-usage) 2)
-      (let* ((ctx (kvm/ctx-new))
-             (krc (kvm/vmm-open-kvm ctx (at (cli/ParseSt-extra parsed) 0))))
-        (if (not (fx= krc 0))
-          (kvm/vmm-finish-and-free ctx krc)
-          (let ((entry (cli/load-elf64-into-ram (cli/ParseSt-kern parsed) (kvm/vmm-ram-ptr ctx))))
-            (if (< entry 0)
-              (kvm/vmm-finish-and-free ctx 1)
-              (kvm/vmm-finish-and-free ctx (start-and-run-vmm ctx entry parsed)))))))))
+      (let ((kdev (at (cli/ParseSt-extra parsed) 0)))
+        (cond
+          ((fx= (len kdev) 0)
+           (progn (print-err "desktop_hw_vmm: invalid --kvm-dev ") 1))
+          ((not (check-ppm-paths parsed)) 1)
+          (t
+           (let* ((ctx (kvm/ctx-new))
+                  (krc (kvm/vmm-open-kvm ctx kdev)))
+             (if (not (fx= krc 0))
+               (kvm/vmm-finish-and-free ctx krc)
+               (let ((entry (cli/load-elf64-into-ram (cli/ParseSt-kern parsed) (kvm/vmm-ram-ptr ctx))))
+                 (if (< entry 0)
+                   (kvm/vmm-finish-and-free ctx 1)
+                   (kvm/vmm-finish-and-free ctx (start-and-run-vmm ctx entry parsed))))))))))))
