@@ -204,8 +204,11 @@
       (mac/let-result (r/Ok r/Err)
         ((g (e/econ-cols-t-mul xt gbuf))
          (gram (cond
-                 ((fx= i 0) (let ((v (f64-vec-scale (e/econ-gram-cols xt n k) 0.25)))
-                              (if (m/f64-vec-all-finite-p v) (r/Ok v) (r/Err "econ: score cross product overflow"))))
+                 ((fx= i 0)
+                  (let ((v (f64-vec-scale (e/econ-gram-cols xt n k) 0.25)))
+                    (if (m/f64-vec-all-finite-p v) (r/Ok v)
+                      (c/econ-covariance-cols xt (f64-vec-make n 0.5) k n 'hc0 0
+                        (i64-vec-make 0 0) (i64-vec-make 0 0) (logitctx-lim ctx)))))
                  (w-is-sq (let ((v (e/econ-w2gram-cols xt w2buf n k)))
                             (if (m/f64-vec-all-finite-p v) (r/Ok v) (r/Err "econ: score cross product overflow"))))
                  (t (c/econ-covariance-cols xt w2buf k n 'hc0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (logitctx-lim ctx))))))
