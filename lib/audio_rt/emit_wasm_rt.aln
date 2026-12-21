@@ -9,6 +9,8 @@
     emit-reset-writes! emit-reset-writes-rle! emit-bank-state-resets! emit-apply-param!
     emit-validate-bank-stage! emit-validate-bank-slab! emit-bank-sched-addr
     emit-classify-unit! emit-drain!
+    has-nonin-wire-p all-blk-wirein-p emit-blk-in-bulk!
+    stmts-seg-pure-p match-ring-drain-body emit-const-out-fill! emit-ring-out0-copy!
     cnt-step-kind)
 
   (import audio_rt.ir :as ir)
@@ -704,4 +706,232 @@
            ((f2 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i64-c! (we/sb-lget! f1 l-malf) 0) (we/OP-I64-GT-S)) (we/WT-VOID)))
            ((f3 !strbuf) (we/sb-end! (emit-bump-stat! f2 p wml (sc/STAT-MALFORMED-EVENTS) l-malf 0)))
            ((f4 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i64-c! (we/sb-lget! f3 l-late) 0) (we/OP-I64-GT-S)) (we/WT-VOID))))
-      (we/sb-end! (emit-bump-stat! f4 p wml (sc/STAT-LATE-EVENTS) l-late 0)))))
+      (we/sb-end! (emit-bump-stat! f4 p wml (sc/STAT-LATE-EVENTS) l-late 0))))
+
+  ;; Lookup string key in `(list (pair str i64))`, returning -1 when absent.
+  (def- assoc-str-rt ((xs (list (pair str i64))) (k str)) -> i64
+    (cond ((null xs) -1) ((equal (car (car xs)) k) (cdr (car xs))) (t (assoc-str-rt (cdr xs) k))))
+
+  ;; True when any wire in `ws` is NOT a direct `(sc/WireIn _)`.
+  (def has-nonin-wire-p ((ws (list sc/Wire))) -> bool
+    (cond ((null ws) nil)
+          ((match (car ws) ((sc/WireIn _) nil) (_ t)) t)
+          (t (has-nonin-wire-p (cdr ws)))))
+
+  ;; True when no `SKBlock` step in `sts` has a non-`WireIn` input wire.
+  (def all-blk-wirein-p ((sts (list ir/Step)) (sws (list (list sc/Wire)))) -> bool
+    (cond
+      ((null sts) t)
+      ((match (ir/step-kind (car sts))
+         ((ir/SKBlock _) (has-nonin-wire-p (car sws)))
+         (_ nil))
+       nil)
+      (t (all-blk-wirein-p (cdr sts) (cdr sws)))))
+
+  ;; Emit 4-wide `v128` bulk copy (+ scalar tail) for direct `(sc/WireIn ch)` block buffers before the frame loop.
+  (def emit-blk-in-bulk! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rns (list str)) (ws (list sc/Wire))
+                          (l-segs i64) (l-seglen i64) (l-b0 i64) (l-foff i64)) -> !strbuf
+    (if (or (null rns) (null ws)) sb
+      (match (car ws)
+        ((sc/WireIn ch)
+         (let* ((src-a (wl/wasm-io-in-addr p wml ch))
+                (dst-a (wl/wasm-region-addr p wml (car rns)))
+                ((s0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) l-foff) (we/WT-VOID)) (we/WT-VOID)))
+                ((s1 !strbuf) (we/sb-br-if!
+                                (we/sb-op!
+                                  (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s0 l-foff) 4) (we/OP-I32-ADD)) l-seglen)
+                                  (we/OP-I32-GT-U))
+                                1))
+                ((s2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s1 l-b0) l-foff) (we/OP-I32-ADD)) 2)
+                                         (we/OP-I32-SHL)))
+                ((s3 !strbuf) (we/sb-v128-ld!
+                                (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s2 l-segs) l-foff) (we/OP-I32-ADD)) 2)
+                                           (we/OP-I32-SHL))
+                                2 src-a))
+                ((s4 !strbuf) (we/sb-v128-st! s3 2 dst-a))
+                ((s5 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br!
+                                (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s4 l-foff) 4) (we/OP-I32-ADD)) l-foff) 0))))
+                ((t0 !strbuf) (we/sb-loop! (we/sb-block! s5 (we/WT-VOID)) (we/WT-VOID)))
+                ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-foff) l-seglen) (we/OP-I32-GE-U)) 1))
+                ((t2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-b0) l-foff) (we/OP-I32-ADD)) 2)
+                                         (we/OP-I32-SHL)))
+                ((t3 !strbuf) (we/sb-f32-ld!
+                                (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t2 l-segs) l-foff) (we/OP-I32-ADD)) 2)
+                                           (we/OP-I32-SHL))
+                                2 src-a))
+                ((t4 !strbuf) (we/sb-f32-st! t3 2 dst-a))
+                ((t5 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br!
+                                (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t4 l-foff) 1) (we/OP-I32-ADD)) l-foff) 0)))))
+           (emit-blk-in-bulk! t5 p wml (cdr rns) (cdr ws) l-segs l-seglen l-b0 l-foff)))
+        (_ (emit-blk-in-bulk! sb p wml (cdr rns) (cdr ws) l-segs l-seglen l-b0 l-foff)))))
+
+  ;; True when expression `e` has no per-frame side effects/inputs/loads (pure over promoted locals/constants).
+  (def- expr-seg-pure-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 _) t) ((ir/XF64 _) t) ((ir/XInt _ _) t) ((ir/XVar _) t) ((ir/XIdx _) t)
+      ((ir/XFBin _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
+      ((ir/XFUn _ _ a) (expr-seg-pure-p a))
+      ((ir/XFma _ a b c) (and (expr-seg-pure-p a) (expr-seg-pure-p b) (expr-seg-pure-p c)))
+      ((ir/XFCmp _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
+      ((ir/XIBin _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
+      ((ir/XIUn _ _ a) (expr-seg-pure-p a))
+      ((ir/XICmp _ _ a b) (and (expr-seg-pure-p a) (expr-seg-pure-p b)))
+      ((ir/XSelect _ m a b) (and (expr-seg-pure-p m) (expr-seg-pure-p a) (expr-seg-pure-p b)))
+      ((ir/XGuard _ a r) (and (expr-seg-pure-p a) (expr-seg-pure-p r)))
+      ((ir/XCvt _ _ _ a) (expr-seg-pure-p a))
+      ((ir/XSplat _ a) (expr-seg-pure-p a))
+      ((ir/XExtract _ _ a) (expr-seg-pure-p a))
+      ((ir/XInsert _ _ a v) (and (expr-seg-pure-p a) (expr-seg-pure-p v)))
+      ((ir/XHadd _ a) (expr-seg-pure-p a))
+      (_ nil)))
+
+  ;; True when index expression `ix` references variable `vn`.
+  (def- idx-uses-var-p ((ix ir/IExpr) (vn str)) -> bool
+    (match ix
+      ((ir/IVar x) (equal x vn))
+      ((ir/IAdd a b) (or (idx-uses-var-p a vn) (idx-uses-var-p b vn)))
+      ((ir/IMulc _ a) (idx-uses-var-p a vn))
+      ((ir/IMask _ a) (idx-uses-var-p a vn))
+      ((ir/IClamp _ _ a) (idx-uses-var-p a vn))
+      (_ nil)))
+
+  ;; True when expression `e` references variable `vn` (directly or inside an index expression).
+  (def- expr-uses-var-p ((e ir/Expr) (vn str)) -> bool
+    (match e
+      ((ir/XVar x) (equal x vn))
+      ((ir/XIdx ix) (idx-uses-var-p ix vn))
+      ((ir/XLoad _ _ ix) (idx-uses-var-p ix vn))
+      ((ir/XDelayRead _ d) (expr-uses-var-p d vn))
+      ((ir/XBlockIn _ ix) (idx-uses-var-p ix vn))
+      ((ir/XFBin _ _ a b) (or (expr-uses-var-p a vn) (expr-uses-var-p b vn)))
+      ((ir/XFUn _ _ a) (expr-uses-var-p a vn))
+      ((ir/XFma _ a b c) (or (expr-uses-var-p a vn) (expr-uses-var-p b vn) (expr-uses-var-p c vn)))
+      ((ir/XFCmp _ _ a b) (or (expr-uses-var-p a vn) (expr-uses-var-p b vn)))
+      ((ir/XIBin _ _ a b) (or (expr-uses-var-p a vn) (expr-uses-var-p b vn)))
+      ((ir/XIUn _ _ a) (expr-uses-var-p a vn))
+      ((ir/XICmp _ _ a b) (or (expr-uses-var-p a vn) (expr-uses-var-p b vn)))
+      ((ir/XSelect _ m a b) (or (expr-uses-var-p m vn) (expr-uses-var-p a vn) (expr-uses-var-p b vn)))
+      ((ir/XGuard _ a r) (or (expr-uses-var-p a vn) (expr-uses-var-p r vn)))
+      ((ir/XCvt _ _ _ a) (expr-uses-var-p a vn))
+      ((ir/XSplat _ a) (expr-uses-var-p a vn))
+      ((ir/XExtract _ _ a) (expr-uses-var-p a vn))
+      ((ir/XInsert _ _ a v) (or (expr-uses-var-p a vn) (expr-uses-var-p v vn)))
+      ((ir/XHadd _ a) (expr-uses-var-p a vn))
+      (_ nil)))
+
+  ;; True when statements `ss` are pure segment-invariant computations + `SOut 0` writes (no loads/stores/delays/inputs).
+  (def stmts-seg-pure-p ((ss (list ir/Stmt))) -> bool
+    (if (null ss) t
+      (and (match (car ss)
+             ((ir/SLet _ _ e) (expr-seg-pure-p e))
+             ((ir/SSet _ e) (expr-seg-pure-p e))
+             ((ir/SOut 0 e) (expr-seg-pure-p e))
+             (_ nil))
+           (stmts-seg-pure-p (cdr ss)))))
+
+  ;; Match ring-drain `SKFrame` pattern (`ri = ks; out 0 = rn[clamp(0, B-1, ri)]; [optional cursor-independent pure out 1]; rn = ri+1; ks = rn<B ? rn : 0`).
+  ;; Returns `(cons (cons out-rn B) (cons l-ks (cons pre-stmts opt-out1-var)))` or `nil`.
+  (def match-ring-drain-body ((body (list ir/Stmt)) (henv (list (pair str i64)))) -> (? (pair (pair str i64) (pair i64 (pair (list ir/Stmt) str))))
+    (let* ((split-p
+             (match body
+               ((cons (ir/SLet vn (ir/TF32) ve) rest)
+                (if (expr-seg-pure-p ve)
+                  (cons (list (ir/SLet vn (ir/TF32) ve)) (cons (cons vn ve) rest))
+                  (cons nil (cons (cons "" (ir/XF32 0)) body))))
+               (_ (cons nil (cons (cons "" (ir/XF32 0)) body)))))
+           (pre (car split-p))
+           (v1 (car (car (cdr split-p))))
+           (v1-e (cdr (car (cdr split-p))))
+           (rest (cdr (cdr split-p))))
+      (match rest
+        ((cons (ir/SLet ri-n (ir/TI32) (ir/XVar ks-n))
+          (cons (ir/SOut 0 (ir/XLoad (ir/TF32) out-rn (ir/IClamp 0 b-m1 (ir/IVar ri-n2))))
+           tail0))
+          (let* ((o1-ok (or (equal v1 "") (and (not (equal v1 ks-n)) (not (expr-uses-var-p v1-e ks-n)))))
+                 (tail1
+                   (cond
+                     ((not o1-ok) (cons "BAD" nil))
+                     ((equal v1 "") (cons "" tail0))
+                     (t
+                      (match tail0
+                        ((cons (ir/SOut 1 (ir/XVar v1b)) t1) (if (equal v1 v1b) (cons v1 t1) (cons "BAD" nil)))
+                        (_ (cons "BAD" nil))))))
+                 (o1 (car tail1))
+                 (t2 (cdr tail1))
+                 (l-ks (assoc-str-rt henv ks-n)))
+            (if (or (equal o1 "BAD") (not (equal ri-n ri-n2)) (fx< l-ks 0) (fx< b-m1 0))
+              nil
+              (match t2
+                ((cons (ir/SLet rn-n (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar ri-n3) (ir/XInt (ir/TI32) 1)))
+                  (cons (ir/SSet ks-n2
+                          (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar rn-n2) (ir/XInt (ir/TI32) b-lim))
+                                      (ir/XVar rn-n3) (ir/XInt (ir/TI32) 0)))
+                   nil))
+                 (if (and (equal ri-n ri-n3) (equal rn-n rn-n2) (equal rn-n rn-n3)
+                          (equal ks-n ks-n2) (= b-lim (+ b-m1 1)))
+                   (cons (cons out-rn (fx+ b-m1 1)) (cons l-ks (cons pre o1)))
+                   nil))
+                (_ nil)))))
+        (_ nil))))
+
+  ;; Emit 4-wide `v128` splat fill (+ scalar tail) of `_adsp_io_out[ch][l-segs .. l-segs + l-seglen - 1]` with `l-val`.
+  (def emit-const-out-fill! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (lv i64) (ch i64)
+                             (l-val i64) (l-segs i64) (l-seglen i64) (l-foff i64)) -> !strbuf
+    (let* ((dst-a (wl/wasm-io-out-addr p wml ch))
+           ((s0 !strbuf) (we/sb-lset! (we/sb-simd! (we/sb-lget! sb l-val) (we/SIMD-F32X4-SPLAT)) lv))
+           ((s1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! s0 0) l-foff) (we/WT-VOID)) (we/WT-VOID)))
+           ((s2 !strbuf) (we/sb-br-if!
+                           (we/sb-op!
+                             (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 l-foff) 4) (we/OP-I32-ADD)) l-seglen)
+                             (we/OP-I32-GT-U))
+                           1))
+           ((s3 !strbuf) (we/sb-v128-st!
+                           (we/sb-lget!
+                             (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s2 l-segs) l-foff) (we/OP-I32-ADD)) 2)
+                                        (we/OP-I32-SHL))
+                             lv)
+                           2 dst-a))
+           ((s4 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br!
+                           (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s3 l-foff) 4) (we/OP-I32-ADD)) l-foff) 0))))
+           ((t0 !strbuf) (we/sb-loop! (we/sb-block! s4 (we/WT-VOID)) (we/WT-VOID)))
+           ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-foff) l-seglen) (we/OP-I32-GE-U)) 1))
+           ((t2 !strbuf) (we/sb-f32-st!
+                           (we/sb-lget!
+                             (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-segs) l-foff) (we/OP-I32-ADD)) 2)
+                                        (we/OP-I32-SHL))
+                             l-val)
+                           2 dst-a)))
+      (we/sb-end! (we/sb-end! (we/sb-br!
+        (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t2 l-foff) 1) (we/OP-I32-ADD)) l-foff) 0)))))
+
+  ;; Emit 4-wide `v128` bulk copy (+ scalar tail) of `out-rn[l-ks .. +l-seglen-1]` -> `_adsp_io_out[0][l-segs .. +l-seglen-1]`.
+  (def emit-ring-out0-copy! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (out-rn str)
+                             (l-ks i64) (l-segs i64) (l-seglen i64) (l-foff i64)) -> !strbuf
+    (let* ((src-a (wl/wasm-region-addr p wml out-rn))
+           (dst-a (wl/wasm-io-out-addr p wml 0))
+           ((s0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) l-foff) (we/WT-VOID)) (we/WT-VOID)))
+           ((s1 !strbuf) (we/sb-br-if!
+                           (we/sb-op!
+                             (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s0 l-foff) 4) (we/OP-I32-ADD)) l-seglen)
+                             (we/OP-I32-GT-U))
+                           1))
+           ((s2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s1 l-segs) l-foff) (we/OP-I32-ADD)) 2)
+                                    (we/OP-I32-SHL)))
+           ((s3 !strbuf) (we/sb-v128-ld!
+                           (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! s2 l-ks) l-foff) (we/OP-I32-ADD)) 2)
+                                      (we/OP-I32-SHL))
+                           2 src-a))
+           ((s4 !strbuf) (we/sb-v128-st! s3 2 dst-a))
+           ((s5 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br!
+                           (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s4 l-foff) 4) (we/OP-I32-ADD)) l-foff) 0))))
+           ((t0 !strbuf) (we/sb-loop! (we/sb-block! s5 (we/WT-VOID)) (we/WT-VOID)))
+           ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-foff) l-seglen) (we/OP-I32-GE-U)) 1))
+           ((t2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-segs) l-foff) (we/OP-I32-ADD)) 2)
+                                    (we/OP-I32-SHL)))
+           ((t3 !strbuf) (we/sb-f32-ld!
+                           (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t2 l-ks) l-foff) (we/OP-I32-ADD)) 2)
+                                      (we/OP-I32-SHL))
+                           2 src-a))
+           ((t4 !strbuf) (we/sb-f32-st! t3 2 dst-a)))
+      (we/sb-end! (we/sb-end! (we/sb-br!
+        (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t4 l-foff) 1) (we/OP-I32-ADD)) l-foff) 0))))))

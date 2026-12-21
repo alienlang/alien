@@ -29,13 +29,31 @@
   ;; Signed 32-bit integer constant expression.
   (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
 
-  ;; Guarded + denormal-flushed scalar f32 expression for §5.3 state stores.
+  ;; Guarded + denormal-flushed scalar f32 expression for Sec. 5.3 state stores.
   (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
 
-  ;; Fused/unfused multiply-add `a * b + c`.
+  ;; Broadcast scalar f64 constant into a `TF32x4` vector.
+  (def- kv4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+
+  ;; Guarded + denormal-flushed 4-wide `TF32x4` expression for Sec. 5.3 state stores.
+  (def- safe-v4 ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kv4 0.0))))
+
+  ;; Fused/unfused multiply-add `a * b + c` (scalar `TF32`).
   (def- fmac ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
     (if fused (ir/XFma (ir/TF32) a b c)
       (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
+
+  ;; Fused/unfused multiply-add `a * b + c` (4-wide `TF32x4`).
+  (def- fmac4 ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused (ir/XFma (ir/TF32x4) a b c)
+      (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XFBin (ir/FMul) (ir/TF32x4) a b) c)))
+
+  ;; Deterministic horizontal sum of all 4 lanes of `TF32x4` local `vn`.
+  (def- hsum4 ((vn str)) -> ir/Expr
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)))
+      (ir/XFBin (ir/FAdd) f32
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XVar vn)) (ir/XExtract v4 1 (ir/XVar vn)))
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 2 (ir/XVar vn)) (ir/XExtract v4 3 (ir/XVar vn))))))
 
   ;; Clamp f32 expression to `[lo, hi]` with NaN fallback `fb`.
   (def- clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
@@ -128,14 +146,40 @@
 
   ;; ---- 1. QuantileNoiseEstimator::Estimate ----
 
-  ;; Emit exact `QuantileNoiseEstimator::Estimate(ns_sig, ns_noise)`.
-  ;; State: `ns_q_dens[387]`, `ns_q_lq[387]`, `ns_q_val[129]`, `ns_q_cnt[4]` (`[0..2]` counters, `[3]` num_updates).
-  (def emit-quantile-estimate ((fused bool)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (jx (ir/IAdd (ir/IMulc 129 (ir/IVar "s")) (ir/IVar "i"))))
+  ;; Vectorized 4-wide `LogApproximation(x)` for `TF32x4` local `xv` (`1` vector guard + `1` `f32x4.pmax` + `4` bit-casts + vector mul/sub).
+  (def- emit-log-approx-v4 ((xv str) (out-v str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (c-lane (lambda ((ln i64)) -> ir/Expr
+                     (ir/XCvt (ir/CvtU) i32 f32
+                       (ir/XCvt (ir/BitsFI) f32 i32
+                         (ir/XFUn (ir/FCanon) f32 (ir/XExtract v4 ln (ir/XVar "lxp"))))))))
       (list
-        (ir/SFor "i" 129
-          (list (ir/SStore f32 "ns_log_sp" (ir/IVar "i") (safe-f (log-approx-expr (ir/XLoad f32 "ns_sig" (ir/IVar "i")))))))
+        (ir/SLet "lxp" v4 (ir/XFBin (ir/FPmax) v4 (ir/XGuard v4 (ir/XVar xv) (kv4 1.0e-30)) (kv4 1.0e-30)))
+        (ir/SLet "luf" v4
+                 (ir/XInsert v4 3
+                   (ir/XInsert v4 2
+                     (ir/XInsert v4 1
+                       (ir/XInsert v4 0 (kv4 0.0) (c-lane 0))
+                       (c-lane 1))
+                     (c-lane 2))
+                   (c-lane 3)))
+        (ir/SLet out-v v4
+                 (ir/XFBin (ir/FMul) v4
+                           (ir/XFBin (ir/FSub) v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "luf") (kv4 1.1920929e-7)) (kv4 126.942695))
+                           (kv4 0.69314718056))))))
+
+  ;; Emit WebRTC `QuantileNoiseEstimator::Estimate(ns_sig, ns_noise)` in 4-wide `TF32x4` SIMD (padded stride 132).
+  ;; State: `ns_q_dens[396]`, `ns_q_lq[396]`, `ns_q_val[132]`, `ns_q_cnt[4]` (`[0..2]` counters, `[3]` num_updates).
+  (def emit-quantile-estimate ((fused bool)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (q4 (ir/IMulc 4 (ir/IVar "q")))
+           (jx4 (ir/IAdd (ir/IMulc 132 (ir/IVar "s")) q4)))
+      (list
+        (ir/SFor "q" 33
+          (append
+            (list (ir/SLet "sgv" v4 (ir/XLoad v4 "ns_sig" q4)))
+            (append (emit-log-approx-v4 "sgv" "lgv")
+                    (list (ir/SStore v4 "ns_log_sp" q4 (ir/XVar "lgv"))))))
         (ir/SLet "qret" i32 (ki32 -1))
         (ir/SLet "qnu" i32 (ir/XLoad i32 "ns_q_cnt" (ir/IConst 3)))
         (ir/SFor "s" 3
@@ -143,36 +187,38 @@
             (ir/SLet "cs" i32 (ir/XLoad i32 "ns_q_cnt" (ir/IVar "s")))
             (ir/SLet "csf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "cs")))
             (ir/SLet "inv_c" f32 (ir/XFBin (ir/FDiv) f32 (kf32 1.0) (ir/XFBin (ir/FAdd) f32 (ir/XVar "csf") (kf32 1.0))))
-            (ir/SFor "i" 129
+            (ir/SLet "csfv" v4 (ir/XSplat v4 (ir/XVar "csf")))
+            (ir/SLet "invc_v" v4 (ir/XSplat v4 (ir/XVar "inv_c")))
+            (ir/SFor "q" 33
               (list
-                (ir/SLet "ls" f32 (ir/XLoad f32 "ns_log_sp" (ir/IVar "i")))
-                (ir/SLet "dn" f32 (ir/XLoad f32 "ns_q_dens" jx))
-                (ir/SLet "lq" f32 (ir/XLoad f32 "ns_q_lq" jx))
-                (ir/SLet "dl" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (kf32 1.0) (ir/XVar "dn"))
-                                              (ir/XFBin (ir/FDiv) f32 (kf32 40.0) (ir/XVar "dn")) (kf32 40.0)))
-                (ir/SLet "ml" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "dl") (ir/XVar "inv_c")))
-                (ir/SLet "lq1" f32
-                         (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "lq") (ir/XVar "ls"))
-                                     (fmac fused (kf32 0.25) (ir/XVar "ml") (ir/XVar "lq"))
-                                     (ir/XFBin (ir/FSub) f32 (ir/XVar "lq") (ir/XFBin (ir/FMul) f32 (kf32 0.75) (ir/XVar "ml")))))
-                (ir/SStore f32 "ns_q_lq" jx (safe-f (ir/XVar "lq1")))
-                (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XFUn (ir/FAbs) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "ls") (ir/XVar "lq1")))
-                                  (kf32 0.01))
-                  (list (ir/SStore f32 "ns_q_dens" jx
-                                   (safe-f (ir/XFBin (ir/FMul) f32 (fmac fused (ir/XVar "csf") (ir/XVar "dn") (kf32 50.0))
-                                                     (ir/XVar "inv_c")))))
-                  nil)))
+                (ir/SLet "ls" v4 (ir/XLoad v4 "ns_log_sp" q4))
+                (ir/SLet "dn" v4 (ir/XLoad v4 "ns_q_dens" jx4))
+                (ir/SLet "lq" v4 (ir/XLoad v4 "ns_q_lq" jx4))
+                (ir/SLet "dl" v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (kv4 1.0) (ir/XVar "dn"))
+                                             (ir/XFBin (ir/FDiv) v4 (kv4 40.0) (ir/XVar "dn")) (kv4 40.0)))
+                (ir/SLet "ml" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "dl") (ir/XVar "invc_v")))
+                (ir/SLet "lq1" v4
+                         (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "lq") (ir/XVar "ls"))
+                                     (fmac4 fused (kv4 0.25) (ir/XVar "ml") (ir/XVar "lq"))
+                                     (ir/XFBin (ir/FSub) v4 (ir/XVar "lq") (ir/XFBin (ir/FMul) v4 (kv4 0.75) (ir/XVar "ml")))))
+                (ir/SStore v4 "ns_q_lq" jx4 (safe-v4 (ir/XVar "lq1")))
+                (ir/SLet "dn1" v4 (ir/XFBin (ir/FMul) v4 (fmac4 fused (ir/XVar "csfv") (ir/XVar "dn") (kv4 50.0))
+                                            (ir/XVar "invc_v")))
+                (ir/SStore v4 "ns_q_dens" jx4
+                           (safe-v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XFUn (ir/FAbs) v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "ls") (ir/XVar "lq1")))
+                                                             (kv4 0.01))
+                                                (ir/XVar "dn1") (ir/XVar "dn"))))))
             (ir/SIf (ir/XICmp (ir/ILeS) i32 (ki32 200) (ir/XVar "cs"))
               (list
                 (ir/SSet "cs" (ki32 0))
                 (ir/SIf (ir/XICmp (ir/ILeS) i32 (ki32 200) (ir/XVar "qnu"))
-                  (list (ir/SSet "qret" (ir/XIBin (ir/IMulW) i32 (ir/XIdx (ir/IVar "s")) (ki32 129))))
+                  (list (ir/SSet "qret" (ir/XIBin (ir/IMulW) i32 (ir/XIdx (ir/IVar "s")) (ki32 132))))
                   nil))
               nil)
             (ir/SStore i32 "ns_q_cnt" (ir/IVar "s") (ir/XIBin (ir/IAddW) i32 (ir/XVar "cs") (ki32 1)))))
         (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "qnu") (ki32 200))
           (list
-            (ir/SSet "qret" (ki32 258))
+            (ir/SSet "qret" (ki32 264))
             (ir/SStore i32 "ns_q_cnt" (ir/IConst 3) (ir/XIBin (ir/IAddW) i32 (ir/XVar "qnu") (ki32 1))))
           nil)
         (ir/SIf (ir/XICmp (ir/ILeS) i32 (ki32 0) (ir/XVar "qret"))
@@ -180,16 +226,16 @@
             (ir/SFor "i" 129
               (append
                 (emit-exp-approx fused "qe"
-                  (ir/XLoad f32 "ns_q_lq" (ir/IClamp 0 386 (ir/IAdd (ir/IVar "qret") (ir/IVar "i"))))
+                  (ir/XLoad f32 "ns_q_lq" (ir/IClamp 0 395 (ir/IAdd (ir/IVar "qret") (ir/IVar "i"))))
                   "qev")
                 (list (ir/SStore f32 "ns_q_val" (ir/IVar "i") (safe-f (ir/XVar "qev")))))))
           nil)
-        (ir/SFor "i" 129
-          (list (ir/SStore f32 "ns_noise" (ir/IVar "i") (safe-f (ir/XLoad f32 "ns_q_val" (ir/IVar "i")))))))))
+        (ir/SFor "q" 33
+          (list (ir/SStore v4 "ns_noise" q4 (safe-v4 (ir/XLoad v4 "ns_q_val" q4))))))))
 
   ;; ---- 2. NoiseEstimator::PreUpdate & PostUpdate ----
 
-  ;; Emit exact `NoiseEstimator::PreUpdate` (quantile + white/pink startup regression for `nfr < 50`).
+  ;; Emit WebRTC `NoiseEstimator::PreUpdate` (quantile + white/pink startup regression for `nfr < 50`).
   ;; Scalar state `ns_ne_sc[0..3]`: `[0]=white_noise_level, [1]=pink_noise_numerator, [2]=pink_noise_exp`.
   (def emit-noise-pre-update ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
@@ -262,61 +308,67 @@
                                                (kf32 0.02)))))))
             nil)))))
 
-  ;; Emit exact `NoiseEstimator::PostUpdate` (preserving upstream cross-bin `gamma` carryover).
+  ;; Emit WebRTC `NoiseEstimator::PostUpdate` in 4-wide `TF32x4` SIMD (preserving cross-bin `gamma` carryover).
   (def emit-noise-post-update ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
       (list
-        (ir/SLet "gam" f32 (kf32 0.9))
-        (ir/SFor "i" 129
+        (ir/SLet "pgam" f32 (kf32 0.9))
+        (ir/SFor "q" 33
           (list
-            (ir/SLet "ps" f32 (ir/XLoad f32 "ns_sprob" (ir/IVar "i")))
-            (ir/SLet "pns" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "ps")))
-            (ir/SLet "pn" f32 (ir/XLoad f32 "ns_pnoise_prev" (ir/IVar "i")))
-            (ir/SLet "sg" f32 (ir/XLoad f32 "ns_sig" (ir/IVar "i")))
-            (ir/SLet "mix" f32 (fmac fused (ir/XVar "pns") (ir/XVar "sg") (ir/XFBin (ir/FMul) f32 (ir/XVar "ps") (ir/XVar "pn"))))
-            (ir/SLet "ntmp" f32 (fmac fused (ir/XVar "gam") (ir/XVar "pn")
-                                      (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "gam")) (ir/XVar "mix"))))
-            (ir/SLet "gold" f32 (ir/XVar "gam"))
-            (ir/SSet "gam" (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (kf32 0.2) (ir/XVar "ps")) (kf32 0.99) (kf32 0.9)))
-            (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar "ps") (kf32 0.2))
-              (list
-                (ir/SLet "cn" f32 (ir/XLoad f32 "ns_cnoise" (ir/IVar "i")))
-                (ir/SStore f32 "ns_cnoise" (ir/IVar "i")
-                           (safe-f (fmac fused (kf32 0.05) (ir/XFBin (ir/FSub) f32 (ir/XVar "sg") (ir/XVar "cn")) (ir/XVar "cn")))))
-              nil)
-            (ir/SIf (ir/XFCmp (ir/FEq) f32 (ir/XVar "gam") (ir/XVar "gold"))
-              (list (ir/SStore f32 "ns_noise" (ir/IVar "i") (safe-f (ir/XVar "ntmp"))))
-              (list
-                (ir/SLet "n2" f32 (fmac fused (ir/XVar "gam") (ir/XVar "pn")
-                                        (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "gam")) (ir/XVar "mix"))))
-                (ir/SStore f32 "ns_noise" (ir/IVar "i")
-                           (safe-f (ir/XFBin (ir/FPmin) f32 (ir/XVar "n2") (ir/XVar "ntmp")))))))))))
+            (ir/SLet "ps" v4 (ir/XLoad v4 "ns_sprob" q4))
+            (ir/SLet "pns" v4 (ir/XFBin (ir/FSub) v4 (kv4 1.0) (ir/XVar "ps")))
+            (ir/SLet "pn" v4 (ir/XLoad v4 "ns_pnoise_prev" q4))
+            (ir/SLet "sg" v4 (ir/XLoad v4 "ns_sig" q4))
+            (ir/SLet "mix" v4 (fmac4 fused (ir/XVar "pns") (ir/XVar "sg") (ir/XFBin (ir/FMul) v4 (ir/XVar "ps") (ir/XVar "pn"))))
+            (ir/SLet "gn" v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (kv4 0.2) (ir/XVar "ps")) (kv4 0.99) (kv4 0.9)))
+            (ir/SLet "go" v4
+                     (ir/XInsert v4 3
+                       (ir/XInsert v4 2
+                         (ir/XInsert v4 1
+                           (ir/XInsert v4 0 (kv4 0.9) (ir/XVar "pgam"))
+                           (ir/XExtract v4 0 (ir/XVar "gn")))
+                         (ir/XExtract v4 1 (ir/XVar "gn")))
+                       (ir/XExtract v4 2 (ir/XVar "gn"))))
+            (ir/SSet "pgam" (ir/XExtract v4 3 (ir/XVar "gn")))
+            (ir/SLet "ntmp" v4 (fmac4 fused (ir/XVar "go") (ir/XVar "pn")
+                                      (ir/XFBin (ir/FMul) v4 (ir/XFBin (ir/FSub) v4 (kv4 1.0) (ir/XVar "go")) (ir/XVar "mix"))))
+            (ir/SLet "n2" v4 (fmac4 fused (ir/XVar "gn") (ir/XVar "pn")
+                                    (ir/XFBin (ir/FMul) v4 (ir/XFBin (ir/FSub) v4 (kv4 1.0) (ir/XVar "gn")) (ir/XVar "mix"))))
+            (ir/SStore v4 "ns_noise" q4
+                       (safe-v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 (ir/XVar "gn") (ir/XVar "go"))
+                                            (ir/XVar "ntmp")
+                                            (ir/XFBin (ir/FPmin) v4 (ir/XVar "n2") (ir/XVar "ntmp")))))
+            (ir/SLet "cn" v4 (ir/XLoad v4 "ns_cnoise" q4))
+            (ir/SLet "cn1" v4 (fmac4 fused (kv4 0.05) (ir/XFBin (ir/FSub) v4 (ir/XVar "sg") (ir/XVar "cn")) (ir/XVar "cn")))
+            (ir/SStore v4 "ns_cnoise" q4
+                       (safe-v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "ps") (kv4 0.2))
+                                            (ir/XVar "cn1") (ir/XVar "cn")))))))))
 
   ;; ---- 3. ComputeSnr, SignalModelEstimator, PriorSignalModelEstimator, SpeechProbabilityEstimator ----
 
-  ;; Emit exact `ComputeSnr` -> `ns_prior_snr[0..128]`, `ns_post_snr[0..128]`.
+  ;; Emit WebRTC `ComputeSnr` -> `ns_prior_snr[0..131]`, `ns_post_snr[0..131]` in 4-wide `TF32x4` SIMD.
   (def emit-compute-snr ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
+    (let ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
       (list
-        (ir/SFor "i" 129
+        (ir/SFor "q" 33
           (list
-            (ir/SLet "pe" f32
-                     (ir/XFBin (ir/FMul) f32
-                               (ir/XFBin (ir/FDiv) f32 (ir/XLoad f32 "ns_prev_asig" (ir/IVar "i"))
-                                         (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ns_pnoise_prev" (ir/IVar "i")) (kf32 0.0001)))
-                               (ir/XLoad f32 "ns_wfilt" (ir/IVar "i"))))
-            (ir/SLet "sg" f32 (ir/XLoad f32 "ns_sig" (ir/IVar "i")))
-            (ir/SLet "ns" f32 (ir/XLoad f32 "ns_noise" (ir/IVar "i")))
-            (ir/SLet "po" f32
-                     (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ns") (ir/XVar "sg"))
-                                 (ir/XFBin (ir/FSub) f32
-                                           (ir/XFBin (ir/FDiv) f32 (ir/XVar "sg") (ir/XFBin (ir/FAdd) f32 (ir/XVar "ns") (kf32 0.0001)))
-                                           (kf32 1.0))
-                                 (kf32 0.0)))
-            (ir/SStore f32 "ns_post_snr" (ir/IVar "i") (safe-f (ir/XVar "po")))
-            (ir/SStore f32 "ns_prior_snr" (ir/IVar "i")
-                       (safe-f (fmac fused (kf32 0.98) (ir/XVar "pe")
-                                     (ir/XFBin (ir/FMul) f32 (kf32 0.02) (ir/XVar "po"))))))))))
+            (ir/SLet "pe" v4
+                     (ir/XFBin (ir/FMul) v4
+                               (ir/XFBin (ir/FDiv) v4 (ir/XLoad v4 "ns_prev_asig" q4)
+                                         (ir/XFBin (ir/FAdd) v4 (ir/XLoad v4 "ns_pnoise_prev" q4) (kv4 0.0001)))
+                               (ir/XLoad v4 "ns_wfilt" q4)))
+            (ir/SLet "sg" v4 (ir/XLoad v4 "ns_sig" q4))
+            (ir/SLet "ns" v4 (ir/XLoad v4 "ns_noise" q4))
+            (ir/SLet "po" v4
+                     (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "ns") (ir/XVar "sg"))
+                                 (ir/XFBin (ir/FSub) v4
+                                           (ir/XFBin (ir/FDiv) v4 (ir/XVar "sg") (ir/XFBin (ir/FAdd) v4 (ir/XVar "ns") (kv4 0.0001)))
+                                           (kv4 1.0))
+                                 (kv4 0.0)))
+            (ir/SStore v4 "ns_post_snr" q4 (ir/XVar "po"))
+            (ir/SStore v4 "ns_prior_snr" q4
+                       (fmac4 fused (kv4 0.98) (ir/XVar "pe")
+                              (ir/XFBin (ir/FMul) v4 (kv4 0.02) (ir/XVar "po")))))))))
 
   ;; Emit `PriorSignalModelEstimator::Update` (when `histogram_analysis_counter` reaches 0 every 500 frames).
   ;; `ns_pm[0..5]`: `[0]=lrt, [1]=flat_thr, [2]=diff_thr, [3]=lrt_w, [4]=flat_w, [5]=diff_w`.
@@ -402,29 +454,32 @@
                    (safe-f (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (kf32 0.5) (ir/XVar "u_sd")) (ir/XVar "inv_fs") (kf32 0.0))))
         (ir/SFor "i" 3000 (list (ir/SStore i32 "ns_h" (ir/IVar "i") (ki32 0)))))))
 
-  ;; Emit exact `SignalModelEstimator::Update` (flatness, spectral diff, histograms/prior update, spectral LRT).
+  ;; Emit WebRTC `SignalModelEstimator::Update` (flatness reusing `ns_log_sp`, SIMD spectral diff, histograms, SIMD LRT).
   ;; `ns_sm[0..5]`: `[0]=lrt, [1]=spectral_flatness, [2]=spectral_diff, [3]=diff_norm, [4]=sig_en_sum, [5]=prior_speech_prob`.
   ;; `ns_meta[0..3]`: `[0]=num_analyzed_frames, [1]=histogram_analysis_counter`.
   (def emit-signal-model-update ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
       (list
-        ;; UpdateSpectralFlatness
-        (ir/SLet "has_z" i32 (ki32 0))
-        (ir/SFor "i0" 128
-          (list (ir/SIf (ir/XFCmp (ir/FEq) f32 (ir/XLoad f32 "ns_sig" (ir/IAdd (ir/IVar "i0") (ir/IConst 1))) (kf32 0.0))
-                  (list (ir/SSet "has_z" (ki32 1))) nil)))
+        ;; UpdateSpectralFlatness: reuse `ns_log_sp[1..128]` (already computed in QuantileNoiseEstimator!) in 4-wide SIMD.
+        (ir/SLet "fnum_v" v4 (kv4 0.0))
+        (ir/SLet "min_sg" v4 (kv4 1.0))
+        (ir/SFor "q" 32
+          (let ((k1 (ir/IAdd (ir/IConst 1) q4)))
+            (list
+              (ir/SSet "fnum_v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "fnum_v") (ir/XLoad v4 "ns_log_sp" k1)))
+              (ir/SSet "min_sg" (ir/XFBin (ir/FPmin) v4 (ir/XVar "min_sg") (ir/XLoad v4 "ns_sig" k1))))))
+        (ir/SLet "m_sg" f32
+                 (ir/XFBin (ir/FPmin) f32
+                           (ir/XFBin (ir/FPmin) f32 (ir/XExtract v4 0 (ir/XVar "min_sg")) (ir/XExtract v4 1 (ir/XVar "min_sg")))
+                           (ir/XFBin (ir/FPmin) f32 (ir/XExtract v4 2 (ir/XVar "min_sg")) (ir/XExtract v4 3 (ir/XVar "min_sg")))))
         (ir/SLet "sf0" f32 (ir/XLoad f32 "ns_sm" (ir/IConst 1)))
-        (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "has_z"))
+        (ir/SIf (ir/XFCmp (ir/FLe) f32 (ir/XVar "m_sg") (kf32 0.0))
           (list (ir/SStore f32 "ns_sm" (ir/IConst 1) (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sf0") (kf32 0.7)))))
           (append
             (list
-              (ir/SLet "fnum" f32 (kf32 0.0))
-              (ir/SFor "i0" 128
-                (list (ir/SSet "fnum" (ir/XFBin (ir/FAdd) f32 (ir/XVar "fnum")
-                                                (log-approx-expr (ir/XLoad f32 "ns_sig" (ir/IAdd (ir/IVar "i0") (ir/IConst 1))))))))
               (ir/SLet "fden" f32 (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "sig_sum") (ir/XLoad f32 "ns_sig" (ir/IConst 0)))
                                             (kf32 (f64/ 1.0 129.0))))
-              (ir/SSet "fnum" (ir/XFBin (ir/FMul) f32 (ir/XVar "fnum") (kf32 (f64/ 1.0 129.0)))))
+              (ir/SLet "fnum" f32 (ir/XFBin (ir/FMul) f32 (hsum4 "fnum_v") (kf32 (f64/ 1.0 129.0)))))
             (append
               (emit-exp-approx fused "sf" (ir/XVar "fnum") "sf_e")
               (list
@@ -432,22 +487,27 @@
                 (ir/SLet "stmp" f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar "sf_e") (ir/XVar "fden_s")))
                 (ir/SStore f32 "ns_sm" (ir/IConst 1)
                            (safe-f (fmac fused (kf32 0.3) (ir/XFBin (ir/FSub) f32 (ir/XVar "stmp") (ir/XVar "sf0")) (ir/XVar "sf0"))))))))
-        ;; ComputeSpectralDiff
-        (ir/SLet "navg" f32 (kf32 0.0))
-        (ir/SFor "i" 129 (list (ir/SSet "navg" (ir/XFBin (ir/FAdd) f32 (ir/XVar "navg") (ir/XLoad f32 "ns_cnoise" (ir/IVar "i"))))))
-        (ir/SSet "navg" (ir/XFBin (ir/FMul) f32 (ir/XVar "navg") (kf32 (f64/ 1.0 129.0))))
+        ;; ComputeSpectralDiff in 4-wide SIMD
+        (ir/SLet "nav_v" v4 (kv4 0.0))
+        (ir/SFor "q" 32 (list (ir/SSet "nav_v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "nav_v") (ir/XLoad v4 "ns_cnoise" q4)))))
+        (ir/SLet "navg" f32 (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FAdd) f32 (hsum4 "nav_v") (ir/XLoad f32 "ns_cnoise" (ir/IConst 128)))
+                                      (kf32 (f64/ 1.0 129.0))))
         (ir/SLet "savg" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "sig_sum") (kf32 (f64/ 1.0 129.0))))
-        (ir/SLet "cov" f32 (kf32 0.0)) (ir/SLet "nvar" f32 (kf32 0.0)) (ir/SLet "svar" f32 (kf32 0.0))
-        (ir/SFor "i" 129
+        (ir/SLet "sav_v" v4 (ir/XSplat v4 (ir/XVar "savg")))
+        (ir/SLet "nav_s" v4 (ir/XSplat v4 (ir/XVar "navg")))
+        (ir/SLet "cov_v" v4 (kv4 0.0)) (ir/SLet "nva_v" v4 (kv4 0.0)) (ir/SLet "sva_v" v4 (kv4 0.0))
+        (ir/SFor "q" 32
           (list
-            (ir/SLet "sd" f32 (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "ns_sig" (ir/IVar "i")) (ir/XVar "savg")))
-            (ir/SLet "nd" f32 (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "ns_cnoise" (ir/IVar "i")) (ir/XVar "navg")))
-            (ir/SSet "cov" (fmac fused (ir/XVar "sd") (ir/XVar "nd") (ir/XVar "cov")))
-            (ir/SSet "nvar" (fmac fused (ir/XVar "nd") (ir/XVar "nd") (ir/XVar "nvar")))
-            (ir/SSet "svar" (fmac fused (ir/XVar "sd") (ir/XVar "sd") (ir/XVar "svar")))))
-        (ir/SSet "cov" (ir/XFBin (ir/FMul) f32 (ir/XVar "cov") (kf32 (f64/ 1.0 129.0))))
-        (ir/SSet "nvar" (ir/XFBin (ir/FMul) f32 (ir/XVar "nvar") (kf32 (f64/ 1.0 129.0))))
-        (ir/SSet "svar" (ir/XFBin (ir/FMul) f32 (ir/XVar "svar") (kf32 (f64/ 1.0 129.0))))
+            (ir/SLet "sd" v4 (ir/XFBin (ir/FSub) v4 (ir/XLoad v4 "ns_sig" q4) (ir/XVar "sav_v")))
+            (ir/SLet "nd" v4 (ir/XFBin (ir/FSub) v4 (ir/XLoad v4 "ns_cnoise" q4) (ir/XVar "nav_s")))
+            (ir/SSet "cov_v" (fmac4 fused (ir/XVar "sd") (ir/XVar "nd") (ir/XVar "cov_v")))
+            (ir/SSet "nva_v" (fmac4 fused (ir/XVar "nd") (ir/XVar "nd") (ir/XVar "nva_v")))
+            (ir/SSet "sva_v" (fmac4 fused (ir/XVar "sd") (ir/XVar "sd") (ir/XVar "sva_v")))))
+        (ir/SLet "sd128" f32 (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "ns_sig" (ir/IConst 128)) (ir/XVar "savg")))
+        (ir/SLet "nd128" f32 (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "ns_cnoise" (ir/IConst 128)) (ir/XVar "navg")))
+        (ir/SLet "cov" f32 (ir/XFBin (ir/FMul) f32 (fmac fused (ir/XVar "sd128") (ir/XVar "nd128") (hsum4 "cov_v")) (kf32 (f64/ 1.0 129.0))))
+        (ir/SLet "nvar" f32 (ir/XFBin (ir/FMul) f32 (fmac fused (ir/XVar "nd128") (ir/XVar "nd128") (hsum4 "nva_v")) (kf32 (f64/ 1.0 129.0))))
+        (ir/SLet "svar" f32 (ir/XFBin (ir/FMul) f32 (fmac fused (ir/XVar "sd128") (ir/XVar "sd128") (hsum4 "sva_v")) (kf32 (f64/ 1.0 129.0))))
         (ir/SLet "sdiff" f32
                  (ir/XFBin (ir/FDiv) f32
                            (ir/XFBin (ir/FSub) f32 (ir/XVar "svar")
@@ -484,27 +544,40 @@
                          (safe-f (ir/XFBin (ir/FMul) f32 (kf32 0.5)
                                            (ir/XFBin (ir/FAdd) f32 (ir/XVar "ses") (ir/XLoad f32 "ns_sm" (ir/IConst 3))))))
               (ir/SStore f32 "ns_sm" (ir/IConst 4) (kf32 0.0)))))
-        ;; UpdateSpectralLrt
-        (ir/SLet "lsum" f32 (kf32 0.0))
-        (ir/SFor "i" 129
-          (list
-            (ir/SLet "pr" f32 (ir/XLoad f32 "ns_prior_snr" (ir/IVar "i")))
-            (ir/SLet "po" f32 (ir/XLoad f32 "ns_post_snr" (ir/IVar "i")))
-            (ir/SLet "t1" f32 (fmac fused (kf32 2.0) (ir/XVar "pr") (kf32 1.0)))
-            (ir/SLet "t2" f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FMul) f32 (kf32 2.0) (ir/XVar "pr"))
-                                        (ir/XFBin (ir/FAdd) f32 (ir/XVar "t1") (kf32 0.0001))))
-            (ir/SLet "bt" f32 (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "po") (kf32 1.0)) (ir/XVar "t2")))
-            (ir/SLet "al" f32 (ir/XLoad f32 "ns_avg_lrt" (ir/IVar "i")))
-            (ir/SLet "al1" f32
-                     (safe-f (fmac fused (kf32 0.5)
-                                   (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "bt") (log-approx-expr (ir/XVar "t1")))
-                                             (ir/XVar "al"))
-                                   (ir/XVar "al"))))
-            (ir/SStore f32 "ns_avg_lrt" (ir/IVar "i") (ir/XVar "al1"))
-            (ir/SSet "lsum" (ir/XFBin (ir/FAdd) f32 (ir/XVar "lsum") (ir/XVar "al1")))))
-        (ir/SStore f32 "ns_sm" (ir/IConst 0) (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "lsum") (kf32 (f64/ 1.0 129.0))))))))
+        ;; UpdateSpectralLrt: 4-wide `TF32x4` division + FMA (`t1`, `t2`, `bt`) with 4-lane log-approx extract
+        (ir/SLet "lsum_v" v4 (kv4 0.0))
+        (ir/SFor "q" 32
+          (append
+            (list
+              (ir/SLet "pr" v4 (ir/XLoad v4 "ns_prior_snr" q4))
+              (ir/SLet "po" v4 (ir/XLoad v4 "ns_post_snr" q4))
+              (ir/SLet "t1" v4 (fmac4 fused (kv4 2.0) (ir/XVar "pr") (kv4 1.0)))
+              (ir/SLet "t2" v4 (ir/XFBin (ir/FDiv) v4 (ir/XFBin (ir/FMul) v4 (kv4 2.0) (ir/XVar "pr"))
+                                         (ir/XFBin (ir/FAdd) v4 (ir/XVar "t1") (kv4 0.0001))))
+              (ir/SLet "bt" v4 (ir/XFBin (ir/FMul) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "po") (kv4 1.0)) (ir/XVar "t2"))))
+            (append (emit-log-approx-v4 "t1" "lt1")
+              (list
+                (ir/SLet "al" v4 (ir/XLoad v4 "ns_avg_lrt" q4))
+                (ir/SLet "al1" v4 (safe-v4 (fmac4 fused (kv4 0.5)
+                                                  (ir/XFBin (ir/FSub) v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "bt") (ir/XVar "lt1")) (ir/XVar "al"))
+                                                  (ir/XVar "al"))))
+                (ir/SStore v4 "ns_avg_lrt" q4 (ir/XVar "al1"))
+                (ir/SSet "lsum_v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "lsum_v") (ir/XVar "al1")))))))
+        (ir/SLet "pr8" f32 (ir/XLoad f32 "ns_prior_snr" (ir/IConst 128)))
+        (ir/SLet "po8" f32 (ir/XLoad f32 "ns_post_snr" (ir/IConst 128)))
+        (ir/SLet "t18" f32 (fmac fused (kf32 2.0) (ir/XVar "pr8") (kf32 1.0)))
+        (ir/SLet "bt8" f32 (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "po8") (kf32 1.0))
+                                     (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FMul) f32 (kf32 2.0) (ir/XVar "pr8"))
+                                               (ir/XFBin (ir/FAdd) f32 (ir/XVar "t18") (kf32 0.0001)))))
+        (ir/SLet "al8" f32 (ir/XLoad f32 "ns_avg_lrt" (ir/IConst 128)))
+        (ir/SLet "al81" f32 (safe-f (fmac fused (kf32 0.5)
+                                          (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "bt8") (log-approx-expr (ir/XVar "t18"))) (ir/XVar "al8"))
+                                          (ir/XVar "al8"))))
+        (ir/SStore f32 "ns_avg_lrt" (ir/IConst 128) (ir/XVar "al81"))
+        (ir/SStore f32 "ns_sm" (ir/IConst 0)
+                   (safe-f (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FAdd) f32 (hsum4 "lsum_v") (ir/XVar "al81")) (kf32 (f64/ 1.0 129.0))))))))
 
-  ;; Emit exact `SpeechProbabilityEstimator::Update` -> `ns_sprob[0..128]` and `ns_sm[5]` (`prior_speech_prob`).
+  ;; Emit WebRTC `SpeechProbabilityEstimator::Update` -> `ns_sprob[0..128]` and `ns_sm[5]` (`prior_speech_prob`).
   (def emit-speech-prob-update ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (append
@@ -556,41 +629,73 @@
               (ir/SStore f32 "ns_sm" (ir/IConst 5) (safe-f (ir/XVar "psp1")))
               (ir/SLet "gpri" f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "psp1"))
                                             (ir/XFBin (ir/FAdd) f32 (ir/XVar "psp1") (kf32 0.0001))))
-              (ir/SFor "i" 129
-                (append
-                  (emit-exp-approx fused "il" (ir/XFUn (ir/FNeg) f32 (ir/XLoad f32 "ns_avg_lrt" (ir/IVar "i"))) "ilrt")
-                  (list (ir/SStore f32 "ns_sprob" (ir/IVar "i")
-                                   (safe-f (ir/XFBin (ir/FDiv) f32 (kf32 1.0)
-                                                     (fmac fused (ir/XVar "gpri") (ir/XVar "ilrt") (kf32 1.0)))))))))))))
+              (ir/SLet "gpri_v" (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XVar "gpri")))
+              (ir/SLet "l10_v" (ir/TF32x4) (ir/XSplat (ir/TF32x4) (fast-log2-10)))
+              ;; Vectorized 4-wide `sprob = 1 / (gpri * exp(-avg_lrt) + 1)` across 33 quads (bins 0..131).
+              (ir/SFor "q" 33
+                (let* ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q")))
+                       (fl-lane (lambda ((ln i64)) -> (list ir/Stmt)
+                                  (let ((vl (cat "vl" (str ln))) (kt (cat "kt" (str ln))) (kf (cat "kf" (str ln))) (sb (cat "sb" (str ln))))
+                                    (list
+                                      (ir/SLet vl f32 (ir/XExtract v4 ln (ir/XVar "vp4")))
+                                      (ir/SLet kt i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar vl)))
+                                      (ir/SLet kf i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar vl) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar kt)))
+                                                                  (ir/XIBin (ir/ISubW) i32 (ir/XVar kt) (ki32 1)) (ir/XVar kt)))
+                                      (ir/SLet sb i32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar kf) (ki32 127)) (ki32 23)))
+                                      (ir/SSet "kfv" (ir/XInsert v4 ln (ir/XVar "kfv") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar kf))))
+                                      (ir/SSet "sbv" (ir/XInsert v4 ln (ir/XVar "sbv")
+                                                                 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar sb)) (kf32 0.0)))))))))
+                  (append
+                    (list
+                      (ir/SLet "p04" v4 (ir/XFBin (ir/FMul) v4
+                                                  (ir/XFBin (ir/FMul) v4 (ir/XFUn (ir/FNeg) v4 (ir/XLoad v4 "ns_avg_lrt" q4)) (kv4 0.4342944819))
+                                                  (ir/XVar "l10_v")))
+                      (ir/SLet "vp4" v4 (ir/XFBin (ir/FPmin) v4 (ir/XFBin (ir/FPmax) v4 (ir/XGuard v4 (ir/XVar "p04") (kv4 0.0)) (kv4 -120.0)) (kv4 120.0)))
+                      (ir/SLet "kfv" v4 (kv4 0.0))
+                      (ir/SLet "sbv" v4 (kv4 0.0)))
+                    (append (fl-lane 0) (append (fl-lane 1) (append (fl-lane 2) (append (fl-lane 3)
+                      (list
+                        (ir/SLet "rf4" v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "vp4") (ir/XVar "kfv")))
+                        (ir/SLet "e14" v4 (fmac4 fused (ir/XVar "rf4") (kv4 1.8775767e-3) (kv4 8.9893397e-3)))
+                        (ir/SLet "e24" v4 (fmac4 fused (ir/XVar "rf4") (ir/XVar "e14") (kv4 5.5826318e-2)))
+                        (ir/SLet "e34" v4 (fmac4 fused (ir/XVar "rf4") (ir/XVar "e24") (kv4 2.40153617e-1)))
+                        (ir/SLet "e44" v4 (fmac4 fused (ir/XVar "rf4") (ir/XVar "e34") (kv4 6.93153073e-1)))
+                        (ir/SLet "e54" v4 (fmac4 fused (ir/XVar "rf4") (ir/XVar "e44") (kv4 0.999999925)))
+                        (ir/SLet "il4" v4 (ir/XGuard v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "sbv") (ir/XVar "e54")) (kv4 0.0)))
+                        (ir/SStore v4 "ns_sprob" q4
+                                   (safe-v4 (ir/XFBin (ir/FDiv) v4 (kv4 1.0)
+                                                      (fmac4 fused (ir/XVar "gpri_v") (ir/XVar "il4") (kv4 1.0))))))))))))))))))
 
   ;; ---- 4. WienerFilter::Update, ComputeOverallScalingFactor, ComputeUpperBandsGain ----
 
-  ;; Emit exact `WienerFilter::Update` -> `ns_wfilt[0..128]`.
+  ;; Emit WebRTC `WienerFilter::Update` -> `ns_wfilt[0..131]` in 4-wide `TF32x4` SIMD.
   (def emit-wiener-update ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
       (list
-        (ir/SFor "i" 129
+        (ir/SLet "ov_v" v4 (ir/XSplat v4 (ir/XVar "ov_sub")))
+        (ir/SLet "mg_v" v4 (ir/XSplat v4 (ir/XVar "min_g")))
+        (ir/SFor "q" 33
           (list
-            (ir/SLet "ptsa" f32
-                     (ir/XFBin (ir/FMul) f32
-                               (ir/XFBin (ir/FDiv) f32 (ir/XLoad f32 "ns_wprev" (ir/IVar "i"))
-                                         (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ns_pnoise_prev" (ir/IVar "i")) (kf32 0.0001)))
-                               (ir/XLoad f32 "ns_wfilt" (ir/IVar "i"))))
-            (ir/SLet "sg" f32 (ir/XLoad f32 "ns_sig" (ir/IVar "i")))
-            (ir/SLet "ns" f32 (ir/XLoad f32 "ns_noise" (ir/IVar "i")))
-            (ir/SLet "ctsa" f32
-                     (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ns") (ir/XVar "sg"))
-                                 (ir/XFBin (ir/FSub) f32
-                                           (ir/XFBin (ir/FDiv) f32 (ir/XVar "sg") (ir/XFBin (ir/FAdd) f32 (ir/XVar "ns") (kf32 0.0001)))
-                                           (kf32 1.0))
-                                 (kf32 0.0)))
-            (ir/SLet "spri" f32 (fmac fused (kf32 0.98) (ir/XVar "ptsa") (ir/XFBin (ir/FMul) f32 (kf32 0.02) (ir/XVar "ctsa"))))
-            (ir/SLet "wf" f32
-                     (ir/XGuard f32
-                       (ir/XFBin (ir/FDiv) f32 (ir/XVar "spri") (ir/XFBin (ir/FAdd) f32 (ir/XVar "ov_sub") (ir/XVar "spri")))
-                       (ir/XVar "min_g")))
-            (ir/SStore f32 "ns_wfilt" (ir/IVar "i")
-                       (safe-f (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FPmin) f32 (ir/XVar "wf") (kf32 1.0)) (ir/XVar "min_g"))))))
+            (ir/SLet "ptsa" v4
+                     (ir/XFBin (ir/FMul) v4
+                               (ir/XFBin (ir/FDiv) v4 (ir/XLoad v4 "ns_wprev" q4)
+                                         (ir/XFBin (ir/FAdd) v4 (ir/XLoad v4 "ns_pnoise_prev" q4) (kv4 0.0001)))
+                               (ir/XLoad v4 "ns_wfilt" q4)))
+            (ir/SLet "sg" v4 (ir/XLoad v4 "ns_sig" q4))
+            (ir/SLet "ns" v4 (ir/XLoad v4 "ns_noise" q4))
+            (ir/SLet "ctsa" v4
+                     (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "ns") (ir/XVar "sg"))
+                                 (ir/XFBin (ir/FSub) v4
+                                           (ir/XFBin (ir/FDiv) v4 (ir/XVar "sg") (ir/XFBin (ir/FAdd) v4 (ir/XVar "ns") (kv4 0.0001)))
+                                           (kv4 1.0))
+                                 (kv4 0.0)))
+            (ir/SLet "spri" v4 (fmac4 fused (kv4 0.98) (ir/XVar "ptsa") (ir/XFBin (ir/FMul) v4 (kv4 0.02) (ir/XVar "ctsa"))))
+            (ir/SLet "wf" v4
+                     (ir/XGuard v4
+                       (ir/XFBin (ir/FDiv) v4 (ir/XVar "spri") (ir/XFBin (ir/FAdd) v4 (ir/XVar "ov_v") (ir/XVar "spri")))
+                       (ir/XVar "mg_v")))
+            (ir/SStore v4 "ns_wfilt" q4
+                       (safe-v4 (ir/XFBin (ir/FPmax) v4 (ir/XFBin (ir/FPmin) v4 (ir/XVar "wf") (kv4 1.0)) (ir/XVar "mg_v"))))))
         (ir/SIf (ir/XICmp (ir/ILeS) i32 (ki32 0) (ir/XVar "nfr"))
           (list
             (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XVar "nfr") (ki32 50))
@@ -615,10 +720,10 @@
                                                  (kf32 0.02)))))))
               nil))
           nil)
-        (ir/SFor "i" 129
-          (list (ir/SStore f32 "ns_wprev" (ir/IVar "i") (safe-f (ir/XLoad f32 "ns_sig" (ir/IVar "i")))))))))
+        (ir/SFor "q" 33
+          (list (ir/SStore v4 "ns_wprev" q4 (safe-v4 (ir/XLoad v4 "ns_sig" q4))))))))
 
-  ;; Emit exact `WienerFilter::ComputeOverallScalingFactor` binding `"g_adj"`.
+  ;; Emit WebRTC `WienerFilter::ComputeOverallScalingFactor` binding `"g_adj"`.
   (def emit-overall-scale ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
@@ -654,7 +759,7 @@
               nil))
           nil))))
 
-  ;; Emit exact `ComputeUpperBandsGain` binding `"ub_gain"`.
+  ;; Emit WebRTC `ComputeUpperBandsGain` binding `"ub_gain"`.
   (def emit-upper-bands-gain ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)))
       (append

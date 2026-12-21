@@ -30,7 +30,7 @@
   ;; Signed 32-bit integer constant expression.
   (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
 
-  ;; Guarded + denormal-flushed scalar f32 expression for §5.3 state stores.
+  ;; Guarded + denormal-flushed scalar f32 expression for Sec. 5.3 state stores.
   (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
 
   ;; Guarded + denormal-flushed `TF32x4` vector expression.
@@ -181,192 +181,150 @@
        0.00994113  0.14989004 -0.01585778 -0.00173287
        0.00425496  0.16547118 -0.00496888 -0.00047749))
 
-  ;; 10 non-zero DCT modulation rows `[10][3]` flattened (`kDctModulation`).
-  (def- tb-dct-mod () -> (list f64)
-    (list
-       2.0  2.0  2.0
-       1.73205077  0.0 -1.73205077
-       1.0 -2.0  1.0
-      -1.0  2.0 -1.0
-      -1.73205077  0.0  1.73205077
-      -2.0 -2.0 -2.0
-      -1.73205077  0.0  1.73205077
-      -1.0  2.0 -1.0
-       1.0 -2.0  1.0
-       1.73205077  0.0 -1.73205077))
-
   ;; Convert f64 list to `ev/Val` f32 list.
   (def- vf-list ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
     (if (null xs) (reverse acc) (vf-list (cdr xs) (cons (ev/VF (fe/f32-round (car xs))) acc))))
 
-  ;; `KConst` regions for 48 kHz 3-band polyphase DCT filter bank (`tb_fc` 40 floats + `tb_dm` 30 floats = 280 B).
+  ;; `KConst` regions for 48 kHz 3-band polyphase DCT filter bank (`tb_fc` 40 floats = 160 B).
   (def ns-bands-const-regions ((sr i64)) -> (list ir/Region)
     (if (fx= sr 48000)
-      (list (ir/make-region "tb_fc" (ir/EF32) 40 16 (ir/KConst) "")
-            (ir/make-region "tb_dm" (ir/EF32) 30 16 (ir/KConst) ""))
+      (list (ir/make-region "tb_fc" (ir/EF32) 40 16 (ir/KConst) ""))
       nil))
 
   ;; `ConstInit` payloads matching `ns-bands-const-regions`.
   (def ns-bands-const-inits ((sr i64)) -> (list sc/ConstInit)
     (if (fx= sr 48000)
-      (list (sc/make-constinit "tb_fc" (vf-list (tb-filter-coeffs) nil))
-            (sc/make-constinit "tb_dm" (vf-list (tb-dct-mod) nil)))
+      (list (sc/make-constinit "tb_fc" (vf-list (tb-filter-coeffs) nil)))
       nil))
 
-  ;; `KState` regions needed for band splitting/merging at `sr` (`16000`, `32000`, or `48000`), owned by `owner`.
+  ;; `KState` + `KScratch` regions needed for band splitting/merging at `sr` (`16000`, `32000`, or `48000`).
+  ;; 48 kHz exploits DCT symmetry: all 10 analysis filters share 3 polyphase histories (`tb_an_st[48]`) and all 10
+  ;; synthesis filters share 3 modulated histories (`tb_sy_st[48]`) staged inside `ext[528]` (`3 x 176` scratch).
   (def ns-bands-state-regions ((sr i64) (owner str) (tmp-pfx str)) -> (list ir/Region)
     (case sr
       (32000 (list (ir/make-region "qmf_st" (ir/EI32) 24 16 (ir/KState) owner)))
       (48000
-        (list (ir/make-region "tb_an_st" (ir/EF32) 160 16 (ir/KState) owner)
-              (ir/make-region "tb_sy_st" (ir/EF32) 160 16 (ir/KState) owner)
-              (ir/make-region (cat tmp-pfx "_sub") (ir/EF32) 160 16 (ir/KScratch) owner)
-              (ir/make-region (cat tmp-pfx "_acc") (ir/EF32) 160 16 (ir/KScratch) owner)
-              (ir/make-region (cat tmp-pfx "_ext") (ir/EF32) 180 16 (ir/KScratch) owner)))
+        (list (ir/make-region "tb_an_st" (ir/EF32) 48 16 (ir/KState) owner)
+              (ir/make-region "tb_sy_st" (ir/EF32) 48 16 (ir/KState) owner)
+              (ir/make-region (cat tmp-pfx "_ext") (ir/EF32) 528 16 (ir/KScratch) owner)))
       (else nil)))
 
-  ;; Build 4-wide `TF32x4` aligned `FilterCore` FIR output expression using hoisted `TF32x4` locals `c0..c3`.
-  (def- tb-fir-v4-hoisted ((fused bool) (ext-rn str)) -> ir/Expr
-    (let* ((v4 (ir/TF32x4))
-           (q4 (ir/IMulc 4 (ir/IVar "q")))
-           (x0 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst 16))))
-           (x1 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst 12))))
-           (x2 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst 8))))
-           (x3 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst 4))))
-           (y0 (ir/XFBin (ir/FMul) v4 x0 (ir/XVar "c0")))
-           (y1 (fmac-t fused v4 x1 (ir/XVar "c1") y0))
-           (y2 (fmac-t fused v4 x2 (ir/XVar "c2") y1)))
-      (fmac-t fused v4 x3 (ir/XVar "c3") y2)))
-
-  ;; Hoist 4 filter taps (`c0..c3`) and 3 DCT modulation factors (`d0..d2`) for filter index `fi-v` (`0..9`).
-  (def- emit-tb-hoist-coeffs ((fi-v str)) -> (list ir/Stmt)
+  ;; Build 4-wide `TF32x4` `FilterCore` FIR output for filter `fi` (`0..9`) at shift `sh` (`0..3`) directly from
+  ;; `ext-rn[base .. base+175]` (`ext[0..15]` = state, `ext[16..175]` = 160 samples; zero staging shift copies!).
+  (def- tb-fir-v4 ((fused bool) (fi i64) (sh i64) (ext-rn str) (base i64)) -> ir/Expr
     (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
-           (fic (ir/IClamp 0 9 (ir/IVar fi-v)))
-           (fb (ir/IMulc 4 fic))
-           (db (ir/IMulc 3 fic)))
-      (list
-        (ir/SLet "c0" v4 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" fb)))
-        (ir/SLet "c1" v4 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" (ir/IAdd fb (ir/IConst 1)))))
-        (ir/SLet "c2" v4 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" (ir/IAdd fb (ir/IConst 2)))))
-        (ir/SLet "c3" v4 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" (ir/IAdd fb (ir/IConst 3)))))
-        (ir/SLet "d0" v4 (ir/XSplat v4 (ir/XLoad f32 "tb_dm" db)))
-        (ir/SLet "d1" v4 (ir/XSplat v4 (ir/XLoad f32 "tb_dm" (ir/IAdd db (ir/IConst 1)))))
-        (ir/SLet "d2" v4 (ir/XSplat v4 (ir/XLoad f32 "tb_dm" (ir/IAdd db (ir/IConst 2))))))))
+           (q4 (ir/IMulc 4 (ir/IVar "q")))
+           (fb (fx* fi 4))
+           (c0 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" (ir/IConst fb))))
+           (c1 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" (ir/IConst (fx+ fb 1)))))
+           (c2 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" (ir/IConst (fx+ fb 2)))))
+           (c3 (ir/XSplat v4 (ir/XLoad f32 "tb_fc" (ir/IConst (fx+ fb 3)))))
+           (x0 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst (fx+ base (fx- 16 sh))))))
+           (x1 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst (fx+ base (fx- 12 sh))))))
+           (x2 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst (fx+ base (fx- 8 sh))))))
+           (x3 (ir/XLoad v4 ext-rn (ir/IAdd q4 (ir/IConst (fx+ base (fx- 4 sh))))))
+           (y0 (ir/XFBin (ir/FMul) v4 x0 c0))
+           (y1 (fmac-t fused v4 x1 c1 y0))
+           (y2 (fmac-t fused v4 x2 c2 y1)))
+      (fmac-t fused v4 x3 c3 y2)))
 
-  ;; Stage filter `fi-v`'s 15-sample state (`st-rn[fi*16+1..+15]`) and 160-sample `in-rn` into `ext-rn` at shift `sh-v`.
-  (def- emit-tb-stage-ext-dyn ((fi-v str) (sh-v str) (in-rn str) (st-rn str) (ext-rn str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (st-base (ir/IMulc 16 (ir/IClamp 0 9 (ir/IVar fi-v))))
-           (sh-ix (ir/IVar sh-v)))
-      (list
-        (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XIdx sh-ix) (ki32 0))
-          (list
-            (ir/SFor "k" 4
-              (let ((k4 (ir/IMulc 4 (ir/IVar "k"))))
-                (list (ir/SStore v4 ext-rn k4 (ir/XLoad v4 st-rn (ir/IAdd st-base k4))))))
-            (ir/SFor "k" 40
-              (let ((k4 (ir/IMulc 4 (ir/IVar "k"))))
-                (list (ir/SStore v4 ext-rn (ir/IAdd (ir/IConst 16) k4) (ir/XLoad v4 in-rn k4))))))
-          (list
-            (ir/SFor "k" 15
-              (list (ir/SStore f32 ext-rn (ir/IAdd (ir/IAdd (ir/IConst 1) sh-ix) (ir/IVar "k"))
-                               (ir/XLoad f32 st-rn (ir/IAdd (ir/IAdd st-base (ir/IConst 1)) (ir/IVar "k"))))))
-            (ir/SFor "k" 160
-              (list (ir/SStore f32 ext-rn (ir/IAdd (ir/IAdd (ir/IConst 16) sh-ix) (ir/IVar "k"))
-                               (ir/XLoad f32 in-rn (ir/IVar "k"))))))))))
-
-  ;; Save filter `fi-v`'s state (`st-rn[fi*16..+15]`) from aligned `in-rn[144..159]` via 4 `TF32x4` `safe-v4` stores.
-  (def- emit-tb-save-st-dyn ((fi-v str) (in-rn str) (st-rn str)) -> ir/Stmt
-    (let ((v4 (ir/TF32x4)) (st-base (ir/IMulc 16 (ir/IClamp 0 9 (ir/IVar fi-v)))))
+  ;; Load `st-rn[0..47]` into `ext-rn[{0,176,352}..+15]` (3 x 4 `TF32x4` aligned copies).
+  (def- emit-tb-load-3st ((st-rn str) (ext-rn str)) -> ir/Stmt
+    (let ((v4 (ir/TF32x4)) (k4 (ir/IMulc 4 (ir/IVar "k"))))
       (ir/SFor "k" 4
-        (let ((k4 (ir/IMulc 4 (ir/IVar "k"))))
-          (list (ir/SStore v4 st-rn (ir/IAdd st-base k4)
-                           (safe-v4 (ir/XLoad v4 in-rn (ir/IAdd (ir/IConst 144) k4)))))))))
+        (list
+          (ir/SStore v4 ext-rn k4 (ir/XLoad v4 st-rn k4))
+          (ir/SStore v4 ext-rn (ir/IAdd (ir/IConst 176) k4) (ir/XLoad v4 st-rn (ir/IAdd (ir/IConst 16) k4)))
+          (ir/SStore v4 ext-rn (ir/IAdd (ir/IConst 352) k4) (ir/XLoad v4 st-rn (ir/IAdd (ir/IConst 32) k4)))))))
 
-  ;; Map active `(sub_idx, sh)` (`idx = sub + 3*sh`, excluding 3 and 9) to compact filter index `0..9`.
-  (def- tb-fi-expr ((idx-v str)) -> ir/Expr
-    (let ((i32 (ir/TI32)))
-      (ir/XIBin (ir/ISubW) i32
-                (ir/XIBin (ir/ISubW) i32 (ir/XVar idx-v)
-                          (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 3) (ir/XVar idx-v)) (ki32 1) (ki32 0)))
-                (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 9) (ir/XVar idx-v)) (ki32 1) (ki32 0)))))
+  ;; Save tails `ext-rn[{160,336,512}..+15]` into `st-rn[0..47]` with `safe-v4` guards.
+  (def- emit-tb-save-3st ((ext-rn str) (st-rn str)) -> ir/Stmt
+    (let ((v4 (ir/TF32x4)) (k4 (ir/IMulc 4 (ir/IVar "k"))))
+      (ir/SFor "k" 4
+        (list
+          (ir/SStore v4 st-rn k4 (safe-v4 (ir/XLoad v4 ext-rn (ir/IAdd (ir/IConst 160) k4))))
+          (ir/SStore v4 st-rn (ir/IAdd (ir/IConst 16) k4) (safe-v4 (ir/XLoad v4 ext-rn (ir/IAdd (ir/IConst 336) k4))))
+          (ir/SStore v4 st-rn (ir/IAdd (ir/IConst 32) k4) (safe-v4 (ir/XLoad v4 ext-rn (ir/IAdd (ir/IConst 512) k4))))))))
 
   ;; Emit 48 kHz `ThreeBandFilterBank::Analysis`: `full[0..479]` -> `b0`, `b1`, `b2` (`[0..159]` each).
+  ;; Single-pass deinterleave + 1 fused 4-wide SIMD DCT-factored loop (120 safe-v4 ops vs 1,640; zero staging copies).
   (def emit-split-analysis-48k ((fused bool) (full-rn str) (b0-rn str) (b1-rn str) (b2-rn str) (tmp-pfx str))
       -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-          (sub-rn (cat tmp-pfx "_sub")) (ext-rn (cat tmp-pfx "_ext"))
-          (q4 (ir/IMulc 4 (ir/IVar "q"))))
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           (ext-rn (cat tmp-pfx "_ext"))
+           (k3 (ir/IMulc 3 (ir/IVar "k")))
+           (q4 (ir/IMulc 4 (ir/IVar "q")))
+           (kv-s (kv4 1.73205077)))
       (list
-        (ir/SFor "q" 45 (list (ir/SStore v4 ext-rn q4 (kv4 0.0))))
-        (ir/SFor "q" 40
-          (list (ir/SStore v4 b0-rn q4 (kv4 0.0))
-                (ir/SStore v4 b1-rn q4 (kv4 0.0))
-                (ir/SStore v4 b2-rn q4 (kv4 0.0))))
-        (ir/SFor "ds" 3
+        (ir/SFor "q" 132 (list (ir/SStore v4 ext-rn q4 (kv4 0.0))))
+        (emit-tb-load-3st "tb_an_st" ext-rn)
+        (ir/SFor "k" 160
           (list
-            (ir/SFor "k" 160
-              (list (ir/SStore f32 sub-rn (ir/IVar "k")
-                               (ir/XLoad f32 full-rn
-                                         (ir/IAdd (ir/IAdd (ir/IConst 2) (ir/IMulc -1 (ir/IVar "ds")))
-                                                  (ir/IMulc 3 (ir/IVar "k")))))))
-            (ir/SFor "sh" 4
-              (list
-                (ir/SLet "idx" i32 (ir/XIdx (ir/IAdd (ir/IVar "ds") (ir/IMulc 3 (ir/IVar "sh")))))
-                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "idx") (ki32 3)) nil
-                  (list
-                    (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "idx") (ki32 9)) nil
-                      (append (list (ir/SLet "fi" i32 (tb-fi-expr "idx")))
-                        (append (emit-tb-stage-ext-dyn "fi" "sh" sub-rn "tb_an_st" ext-rn)
-                          (append (emit-tb-hoist-coeffs "fi")
-                            (list
-                              (ir/SFor "q" 40
-                                (list
-                                  (ir/SLet "yv" v4 (safe-v4 (tb-fir-v4-hoisted fused ext-rn)))
-                                  (ir/SStore v4 b0-rn q4 (safe-v4 (fmac-t fused v4 (ir/XVar "d0") (ir/XVar "yv") (ir/XLoad v4 b0-rn q4))))
-                                  (ir/SStore v4 b1-rn q4 (safe-v4 (fmac-t fused v4 (ir/XVar "d1") (ir/XVar "yv") (ir/XLoad v4 b1-rn q4))))
-                                  (ir/SStore v4 b2-rn q4 (safe-v4 (fmac-t fused v4 (ir/XVar "d2") (ir/XVar "yv") (ir/XLoad v4 b2-rn q4))))))
-                              (emit-tb-save-st-dyn "fi" sub-rn "tb_an_st")))))))))))))))
+            (ir/SStore f32 ext-rn (ir/IAdd (ir/IConst 368) (ir/IVar "k")) (ir/XLoad f32 full-rn k3))
+            (ir/SStore f32 ext-rn (ir/IAdd (ir/IConst 192) (ir/IVar "k")) (ir/XLoad f32 full-rn (ir/IAdd k3 (ir/IConst 1))))
+            (ir/SStore f32 ext-rn (ir/IAdd (ir/IConst 16) (ir/IVar "k")) (ir/XLoad f32 full-rn (ir/IAdd k3 (ir/IConst 2))))))
+        (emit-tb-save-3st ext-rn "tb_an_st")
+        (ir/SFor "q" 40
+          (list
+            (ir/SLet "a0" v4 (ir/XFBin (ir/FMul) v4 (kv4 2.0)
+                                       (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 0 0 ext-rn 0) (tb-fir-v4 fused 5 2 ext-rn 0))))
+            (ir/SLet "ts1" v4 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 1 0 ext-rn 176) (tb-fir-v4 fused 6 2 ext-rn 176)))
+            (ir/SLet "tc1" v4 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 8 3 ext-rn 176) (tb-fir-v4 fused 3 1 ext-rn 176)))
+            (ir/SLet "ts2" v4 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 9 3 ext-rn 352) (tb-fir-v4 fused 4 1 ext-rn 352)))
+            (ir/SLet "tc2" v4 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 2 0 ext-rn 352) (tb-fir-v4 fused 7 2 ext-rn 352)))
+            (ir/SLet "ts" v4 (ir/XFBin (ir/FMul) v4 kv-s (ir/XFBin (ir/FAdd) v4 (ir/XVar "ts1") (ir/XVar "ts2"))))
+            (ir/SLet "tc" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "tc1") (ir/XVar "tc2")))
+            (ir/SLet "ac" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0") (ir/XVar "tc")))
+            (ir/SStore v4 b0-rn q4 (safe-v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ac") (ir/XVar "ts"))))
+            (ir/SStore v4 b1-rn q4 (safe-v4 (fmac-t fused v4 (kv4 -2.0) (ir/XVar "tc") (ir/XVar "a0"))))
+            (ir/SStore v4 b2-rn q4 (safe-v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "ac") (ir/XVar "ts")))))))))
 
   ;; Emit 48 kHz `ThreeBandFilterBank::Synthesis`: `b0`, `b1`, `b2` (`[0..159]`) -> `full[0..479]`.
+  ;; Exploits 3-signal DCT modulation symmetry (`extA/B/C`, `safe-v4` isolated) + 1 fused 4-wide SIMD scatter loop.
   (def emit-split-synthesis-48k ((fused bool) (b0-rn str) (b1-rn str) (b2-rn str) (full-rn str) (tmp-pfx str))
       -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-          (sub-rn (cat tmp-pfx "_sub")) (acc-rn (cat tmp-pfx "_acc")) (ext-rn (cat tmp-pfx "_ext"))
-          (q4 (ir/IMulc 4 (ir/IVar "q")))
-          (b12 (ir/IAdd (ir/IVar "us") (ir/IMulc 12 (ir/IVar "q")))))
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           (ext-rn (cat tmp-pfx "_ext"))
+           (q4 (ir/IMulc 4 (ir/IVar "q")))
+           (q12 (ir/IMulc 12 (ir/IVar "q")))
+           (kv-s (kv4 1.73205077)))
       (list
-        (ir/SFor "q" 45 (list (ir/SStore v4 ext-rn q4 (kv4 0.0))))
-        (ir/SFor "us" 3
+        (ir/SFor "q" 132 (list (ir/SStore v4 ext-rn q4 (kv4 0.0))))
+        (emit-tb-load-3st "tb_sy_st" ext-rn)
+        (ir/SFor "q" 40
           (list
-            (ir/SFor "q" 40 (list (ir/SStore v4 acc-rn q4 (kv4 0.0))))
-            (ir/SFor "sh" 4
-              (list
-                (ir/SLet "idx" i32 (ir/XIdx (ir/IAdd (ir/IVar "us") (ir/IMulc 3 (ir/IVar "sh")))))
-                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "idx") (ki32 3)) nil
-                  (list
-                    (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "idx") (ki32 9)) nil
-                      (append (list (ir/SLet "fi" i32 (tb-fi-expr "idx")))
-                        (append (emit-tb-hoist-coeffs "fi")
-                          (append
-                            (list
-                              (ir/SFor "q" 40
-                                (list
-                                  (ir/SLet "m0" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "d0") (ir/XLoad v4 b0-rn q4)))
-                                  (ir/SLet "m1" v4 (fmac-t fused v4 (ir/XVar "d1") (ir/XLoad v4 b1-rn q4) (ir/XVar "m0")))
-                                  (ir/SStore v4 sub-rn q4 (safe-v4 (fmac-t fused v4 (ir/XVar "d2") (ir/XLoad v4 b2-rn q4) (ir/XVar "m1")))))))
-                            (append (emit-tb-stage-ext-dyn "fi" "sh" sub-rn "tb_sy_st" ext-rn)
-                              (list
-                                (ir/SFor "q" 40
-                                  (list
-                                    (ir/SStore v4 acc-rn q4
-                                               (safe-v4 (fmac-t fused v4 (kv4 3.0) (safe-v4 (tb-fir-v4-hoisted fused ext-rn))
-                                                       (ir/XLoad v4 acc-rn q4))))))
-                                (emit-tb-save-st-dyn "fi" sub-rn "tb_sy_st")))))))))))
-            (ir/SFor "q" 40
-              (list
-                (ir/SLet "av" v4 (ir/XLoad v4 acc-rn q4))
-                (ir/SStore f32 full-rn b12 (safe-f (ir/XExtract v4 0 (ir/XVar "av"))))
-                (ir/SStore f32 full-rn (ir/IAdd b12 (ir/IConst 3)) (safe-f (ir/XExtract v4 1 (ir/XVar "av"))))
-                (ir/SStore f32 full-rn (ir/IAdd b12 (ir/IConst 6)) (safe-f (ir/XExtract v4 2 (ir/XVar "av"))))
-                (ir/SStore f32 full-rn (ir/IAdd b12 (ir/IConst 9)) (safe-f (ir/XExtract v4 3 (ir/XVar "av"))))))))))))
+            (ir/SLet "v0" v4 (ir/XLoad v4 b0-rn q4))
+            (ir/SLet "v1" v4 (ir/XLoad v4 b1-rn q4))
+            (ir/SLet "v2" v4 (ir/XLoad v4 b2-rn q4))
+            (ir/SLet "p02" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "v0") (ir/XVar "v2")))
+            (ir/SStore v4 ext-rn (ir/IAdd (ir/IConst 16) q4)
+                       (safe-v4 (ir/XFBin (ir/FMul) v4 (kv4 2.0) (ir/XFBin (ir/FAdd) v4 (ir/XVar "p02") (ir/XVar "v1")))))
+            (ir/SStore v4 ext-rn (ir/IAdd (ir/IConst 192) q4)
+                       (safe-v4 (ir/XFBin (ir/FMul) v4 kv-s (ir/XFBin (ir/FSub) v4 (ir/XVar "v0") (ir/XVar "v2")))))
+            (ir/SStore v4 ext-rn (ir/IAdd (ir/IConst 368) q4)
+                       (safe-v4 (fmac-t fused v4 (kv4 -2.0) (ir/XVar "v1") (ir/XVar "p02"))))))
+        (emit-tb-save-3st ext-rn "tb_sy_st")
+        (ir/SFor "q" 40
+          (list
+            (ir/SLet "a0" v4 (ir/XFBin (ir/FMul) v4 (kv4 3.0)
+                                       (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 0 0 ext-rn 0) (tb-fir-v4 fused 5 2 ext-rn 0))))
+            (ir/SLet "a1" v4 (ir/XFBin (ir/FMul) v4 (kv4 3.0)
+                                       (ir/XFBin (ir/FAdd) v4
+                                                 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 1 0 ext-rn 176) (tb-fir-v4 fused 6 2 ext-rn 176))
+                                                 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 8 3 ext-rn 352) (tb-fir-v4 fused 3 1 ext-rn 352)))))
+            (ir/SLet "a2" v4 (ir/XFBin (ir/FMul) v4 (kv4 3.0)
+                                       (ir/XFBin (ir/FAdd) v4
+                                                 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 2 0 ext-rn 352) (tb-fir-v4 fused 7 2 ext-rn 352))
+                                                 (ir/XFBin (ir/FSub) v4 (tb-fir-v4 fused 9 3 ext-rn 176) (tb-fir-v4 fused 4 1 ext-rn 176)))))
+            (ir/SStore f32 full-rn q12 (safe-f (ir/XExtract v4 0 (ir/XVar "a0"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 1)) (safe-f (ir/XExtract v4 0 (ir/XVar "a1"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 2)) (safe-f (ir/XExtract v4 0 (ir/XVar "a2"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 3)) (safe-f (ir/XExtract v4 1 (ir/XVar "a0"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 4)) (safe-f (ir/XExtract v4 1 (ir/XVar "a1"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 5)) (safe-f (ir/XExtract v4 1 (ir/XVar "a2"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 6)) (safe-f (ir/XExtract v4 2 (ir/XVar "a0"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 7)) (safe-f (ir/XExtract v4 2 (ir/XVar "a1"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 8)) (safe-f (ir/XExtract v4 2 (ir/XVar "a2"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 9)) (safe-f (ir/XExtract v4 3 (ir/XVar "a0"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 10)) (safe-f (ir/XExtract v4 3 (ir/XVar "a1"))))
+            (ir/SStore f32 full-rn (ir/IAdd q12 (ir/IConst 11)) (safe-f (ir/XExtract v4 3 (ir/XVar "a2"))))))))))
