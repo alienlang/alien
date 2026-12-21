@@ -22,12 +22,15 @@
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
   (import os_ui_profiles :as prof)
-  (import os_display :as disp)
+  (import os_display_scene :as disp)
+  (import os_display_commit :as dcm)
   (import os_input :as inp)
   (import os_wm :as wm)
   (import os_shell :as sh)
-  (import os_consent :as con)
-  (import os_media :as med)
+  (import os_consent_state :as con)
+  (import os_consent_admit :as cad)
+  (import os_consent_ops :as cop)
+  (import os_media_state :as med)
 
   ;; Build row and domain maps from AOSD1 rows at boot.
   (def- index-rows ((rs (list prof/UiDomRow)) (rm (map i64 prof/UiDomRow)) (dm (map i64 acc/DomainState))
@@ -41,7 +44,7 @@
   (def os-ui-svc-new ((boot-id i64) (params prof/UiProfParams) (rows (list prof/UiDomRow)) (is-hw bool)
                       (takeover-qual bool) (cam-boot-off bool) (mic-boot-off bool) (now-ms i64))
       -> (res/Result s/UiKernelState str)
-    (let* ((rlg (con/os-consent-ledger-new boot-id 1))
+    (let* ((rlg (cad/os-consent-ledger-new boot-id 1))
            (rmb (med/os-media-broker-new boot-id 1 (if is-hw (med/LED-SOFTWARE) (med/LED-NONE))
                                          cam-boot-off mic-boot-off 1 1 is-hw 1 is-hw))
            (rsh (sh/os-shell-from-rows rows nil)))
@@ -57,7 +60,7 @@
            (res/Ok (s/make-uikernelstate
                      boot-id 1 now-ms now-ms now-ms now-ms t (s/make-uipresfacts 0 now-ms nil nil)
                      (vec-ref idx 0) (vec-ref idx 1) (vec-ref idx 2)
-                     (caps/os-ui-caps-empty) (disp/os-display-new params) (disp/os-display-ring-new 32)
+                     (caps/os-ui-caps-empty) (disp/os-display-new params) (dcm/os-display-ring-new 32)
                      (wm/os-wm-new (sh/UI-DOCK-H)) (res/ok-val rsh) (res/ok-val rlg) (res/ok-val rmb)
                      foc (map) (inp/os-input-gestures-new) (map) (map) (map) (map) (map) (map) (map)
                      (map) (map) (map) 1 nm opg nil nil 0 nil t nil is-hw takeover-qual (map))))))))
@@ -113,48 +116,19 @@
                 (ds1 (put (s/uikernelstate-domains st) tab-dom (acc/make-domainstate tab-dom tname 1 t 0 0 2 0)))
                 (dn1 (put (s/uikernelstate-dom-names st) tname tab-dom))
                 (fc1 (put (s/uikernelstate-fs-catalog st) (cat "sup_tab:" (str tab-dom)) (vec sup-dom sup-gen 0))))
-           (res/Ok (s/make-uikernelstate
-                     (s/uikernelstate-boot-id st) (s/uikernelstate-display-epoch st) (s/uikernelstate-now-ms st)
-                     (s/uikernelstate-watchdog-ms st) (s/uikernelstate-wall-ms st) (s/uikernelstate-watchdog-wall-ms st)
-                     (s/uikernelstate-page-visible st) (s/uikernelstate-pres-facts st) (s/uikernelstate-rows st) ds1
-                     (put (s/uikernelstate-egress-epochs st) tab-dom 1) (s/uikernelstate-caps st) (s/uikernelstate-display st)
-                     (s/uikernelstate-ring st) (s/uikernelstate-wm st) (s/uikernelstate-shell st) (s/uikernelstate-ledger st)
-                     (s/uikernelstate-media st) (s/uikernelstate-focus st) (s/uikernelstate-queues st) (s/uikernelstate-gestures st)
-                     (s/uikernelstate-pub-slots st) (s/uikernelstate-pubs st) (s/uikernelstate-pub-ver-seq st)
-                     (s/uikernelstate-reservations st) (s/uikernelstate-next-ep-resv st) (s/uikernelstate-outbound st)
-                     (s/uikernelstate-preps st) (s/uikernelstate-tile-jobs st) (s/uikernelstate-tile-resident st)
-                     (s/uikernelstate-inspector-grants st) (s/uikernelstate-next-id st) dn1 (s/uikernelstate-op-gens st)
-                     (s/uikernelstate-ref-state st) (s/uikernelstate-effects st) (s/uikernelstate-pending-draw-id st)
-                     (s/uikernelstate-pending-draw-written st) (s/uikernelstate-pending-draw-settled st)
-                     (s/uikernelstate-recompose-needed st) (s/uikernelstate-is-hw st) (s/uikernelstate-takeover-qual st) fc1)))))))
+           (res/Ok (s/st-set-fs (s/st-set-f (s/st-set-f (s/st-set-f st 10 ds1) 26 (put (s/uikernelstate-egress-epochs st) tab-dom 1)) 11 dn1) fc1)))))))
 
   ;; Attach a (OsDriver . state) pair for delegated microkernel routing, or nil to detach it.
   (def os-ui-svc-with-ref-state ((st s/UiKernelState) (rst any)) -> s/UiKernelState
-    (s/st-upd-meta st (s/uikernelstate-now-ms st) (s/uikernelstate-watchdog-ms st) (s/uikernelstate-wall-ms st)
-                   (s/uikernelstate-watchdog-wall-ms st) (s/uikernelstate-page-visible st) (s/uikernelstate-pres-facts st)
-                   (s/uikernelstate-egress-epochs st) (s/uikernelstate-inspector-grants st) (s/uikernelstate-next-id st)
-                   rst (s/uikernelstate-effects st) (s/uikernelstate-pending-draw-id st)
-                   (s/uikernelstate-pending-draw-written st) (s/uikernelstate-pending-draw-settled st)
-                   (s/uikernelstate-recompose-needed st)))
+    (s/st-set-f st 29 rst))
 
   ;; Advance monotonic clock and wall clock without touching watchdog references.
   (def os-ui-svc-set-time ((st s/UiKernelState) (now-ms i64) (wall-ms i64)) -> s/UiKernelState
-    (s/st-upd-meta st now-ms (s/uikernelstate-watchdog-ms st) wall-ms (s/uikernelstate-watchdog-wall-ms st)
-                   (s/uikernelstate-page-visible st) (s/uikernelstate-pres-facts st) (s/uikernelstate-egress-epochs st)
-                   (s/uikernelstate-inspector-grants st) (s/uikernelstate-next-id st) (s/uikernelstate-ref-state st)
-                   (s/uikernelstate-effects st) (s/uikernelstate-pending-draw-id st)
-                   (s/uikernelstate-pending-draw-written st) (s/uikernelstate-pending-draw-settled st)
-                   (s/uikernelstate-recompose-needed st)))
+    (s/st-set-clocks st now-ms (s/uikernelstate-watchdog-ms st) wall-ms (s/uikernelstate-watchdog-wall-ms st)))
 
   ;; Update authoritative PresentationFacts from a verified presentation latch/report.
   (def os-ui-svc-record-presentation ((st s/UiKernelState) (fseq i64) (pres-ms i64) (inds (list i64)) (ev-ok bool)) -> s/UiKernelState
-    (s/st-upd-meta st (s/uikernelstate-now-ms st) (s/uikernelstate-watchdog-ms st) (s/uikernelstate-wall-ms st)
-                   (s/uikernelstate-watchdog-wall-ms st) (s/uikernelstate-page-visible st)
-                   (s/make-uipresfacts fseq pres-ms inds ev-ok) (s/uikernelstate-egress-epochs st)
-                   (s/uikernelstate-inspector-grants st) (s/uikernelstate-next-id st) (s/uikernelstate-ref-state st)
-                   (s/uikernelstate-effects st) (s/uikernelstate-pending-draw-id st)
-                   (s/uikernelstate-pending-draw-written st) (s/uikernelstate-pending-draw-settled st)
-                   (s/uikernelstate-recompose-needed st)))
+    (s/st-set-f st 28 (s/make-uipresfacts fseq pres-ms inds ev-ok)))
 
   ;; Cancel PREPARED derivations for a domain whose live generation changed.
   (def- cancel-preps-by-sender ((ks (list i64)) (pm (map i64 s/UiPreparedDerive)) (dom i64) (old-gen i64)) -> (map i64 s/UiPreparedDerive)
@@ -174,26 +148,14 @@
            (st-p (if (and had-old (not (fx= old-gen (acc/domainstate-gen ds))))
                    (s/st-set-preps st (cancel-preps-by-sender (map-keys (s/uikernelstate-preps st)) (s/uikernelstate-preps st) did old-gen) (s/uikernelstate-next-id st))
                    st))
-           (st0 (s/st-upd st-p (put (s/uikernelstate-domains st-p) did ds) (s/uikernelstate-caps st-p) (s/uikernelstate-display st-p)
-                          (s/uikernelstate-ledger st-p) (s/uikernelstate-media st-p) (s/uikernelstate-focus st-p)
-                          (s/uikernelstate-queues st-p) (s/uikernelstate-gestures st-p) (s/uikernelstate-next-id st-p))))
-      (s/st-upd-meta st0 (s/uikernelstate-now-ms st0) (s/uikernelstate-watchdog-ms st0) (s/uikernelstate-wall-ms st0)
-                     (s/uikernelstate-watchdog-wall-ms st0) (s/uikernelstate-page-visible st0) (s/uikernelstate-pres-facts st0)
-                     (put (s/uikernelstate-egress-epochs st0) did egress-ep) (s/uikernelstate-inspector-grants st0)
-                     (s/uikernelstate-next-id st0) (s/uikernelstate-ref-state st0) (s/uikernelstate-effects st0)
-                     (s/uikernelstate-pending-draw-id st0) (s/uikernelstate-pending-draw-written st0)
-                     (s/uikernelstate-pending-draw-settled st0) (s/uikernelstate-recompose-needed st0))))
+           (st0 (s/st-set-f st-p 10 (put (s/uikernelstate-domains st-p) did ds))))
+      (s/st-set-f st0 26 (put (s/uikernelstate-egress-epochs st0) did egress-ep))))
 
   ;; Register a consent-minted AlienFS grant for Inspector visibility & revocation.
   (def os-ui-svc-register-grant ((st s/UiKernelState) (owner-dom i64) (space-id i64) (obj-id i64)
                                  (slot-id i64) (lease-exp i64)) -> s/UiKernelState
     (let* ((rid (s/uikernelstate-next-id st)) (g (s/make-uiinspectorgrant rid owner-dom space-id obj-id slot-id lease-exp t)))
-      (s/st-upd-meta st (s/uikernelstate-now-ms st) (s/uikernelstate-watchdog-ms st) (s/uikernelstate-wall-ms st)
-                     (s/uikernelstate-watchdog-wall-ms st) (s/uikernelstate-page-visible st) (s/uikernelstate-pres-facts st)
-                     (s/uikernelstate-egress-epochs st) (put (s/uikernelstate-inspector-grants st) rid g) (fx+ rid 1)
-                     (s/uikernelstate-ref-state st) (s/uikernelstate-effects st) (s/uikernelstate-pending-draw-id st)
-                     (s/uikernelstate-pending-draw-written st) (s/uikernelstate-pending-draw-settled st)
-                     (s/uikernelstate-recompose-needed st))))
+      (s/st-set-f (s/st-set-f st 7 (put (s/uikernelstate-inspector-grants st) rid g)) 20 (fx+ rid 1))))
 
   ;; Combined kernel unlock commit: transitions NEVER-UNLOCKED/LOCKED -> UNLOCKING-DISPLAY WITHOUT unlocking yet.
   (def os-ui-svc-unlock-commit ((st s/UiKernelState) (verified-ok bool) (bound-fence-gen i64)
@@ -215,7 +177,7 @@
            (rn (con/os-consent-latch-neutral-frame (con/uiconsentledger-scanout lg) handoff-token scanout-gen)))
       (if (res/err-p rn) (res/Err (res/err-err rn))
         (res/Ok (s/clear-secure-mode-if-idle
-                  (s/st-set-ledger st (con/os-consent-on-unlock-flush lg (res/ok-val rn) (s/uikernelstate-now-ms st))))))))
+                  (s/st-set-ledger st (cop/os-consent-on-unlock-flush lg (res/ok-val rn) (s/uikernelstate-now-ms st))))))))
 
   ;; Allocate DisplayCopySlot pair and SurfacePublication with NEVER-RESETTING pub-version.
   (def os-ui-svc-pub-init ((st s/UiKernelState) (surface-id i64) (surf-epoch i64) (cfg-seq i64)) -> s/UiKernelState
@@ -230,9 +192,9 @@
            (pub (s/make-surfacepublication surface-id surf-epoch (s/uikernelstate-display-epoch st) pv
                                            (vec s0id s1id) 0 0 desc 0 0 0 pv cfg-seq 0))
            (ps (put (put (s/uikernelstate-pub-slots st) s0id sl0) s1id sl1)))
-      (s/st-upd-io st ps (put (s/uikernelstate-pubs st) surface-id pub) (put (s/uikernelstate-pub-ver-seq st) surface-id pv)
-                   (s/uikernelstate-reservations st) (s/uikernelstate-next-ep-resv st) (s/uikernelstate-outbound st)
-                   (s/uikernelstate-preps st) (s/uikernelstate-tile-jobs st) (s/uikernelstate-tile-resident st) (fx+ s1id 1))))
+      (s/st-set-pub st ps (put (s/uikernelstate-pubs st) surface-id pub)
+                    (put (s/uikernelstate-pub-ver-seq st) surface-id pv)
+                    (s/uikernelstate-outbound st) (fx+ s1id 1))))
 
   ;; Atomic per-surface publication swap under PermitLock fence.
   (def os-ui-svc-pub-commit ((st s/UiKernelState) (surface-id i64) (expected-surf-ep i64) (expected-pub-ver i64)
@@ -242,7 +204,7 @@
     (let ((sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))))
       (cond
         ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
-         (res/Err "ERR_STATE: surface publication blocked by fence"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((not (has (s/uikernelstate-pubs st) surface-id)) (res/Err "ERR_PERM: unknown surface publication"))
         ((and (fx= fmt 2) (or (fx< w 1) (fx> w 16384) (fx< h 1) (fx> h 16384)
                               (not (fx= stride (fx* w 4))) (not (fx= (len payload) (fx* stride h)))))
@@ -279,10 +241,10 @@
                             (put (s/uikernelstate-outbound st) return-move-id
                                  (s/make-uioutboundmove return-move-id owner-dom owner-gen surface-id 1 (len payload) nil nil))
                             (s/uikernelstate-outbound st))))
-                (res/Ok (s/st-upd-io st (put (s/uikernelstate-pub-slots st) next-sl-id new-sl) (put (s/uikernelstate-pubs st) surface-id pub1)
-                                     (put (s/uikernelstate-pub-ver-seq st) surface-id pv1) (s/uikernelstate-reservations st)
-                                     (s/uikernelstate-next-ep-resv st) ob1 (s/uikernelstate-preps st)
-                                     (s/uikernelstate-tile-jobs st) (s/uikernelstate-tile-resident st) (fx+ cid 1)))))))))))
+                (res/Ok (s/st-set-pub st (put (s/uikernelstate-pub-slots st) next-sl-id new-sl)
+                                      (put (s/uikernelstate-pubs st) surface-id pub1)
+                                      (put (s/uikernelstate-pub-ver-seq st) surface-id pv1)
+                                      ob1 (fx+ cid 1)))))))))))
 
   ;; Reader-side seqlock validation (Section 3.3).
   (def os-ui-svc-pub-read-check ((st s/UiKernelState) (surface-id i64) (expected-surf-ep i64)
@@ -314,10 +276,9 @@
                            (s/make-displaycopyslot s0 (fx+ (s/displaycopyslot-slot-gen sl0) 2) 0 0 nil ""))
                       s1 (s/make-displaycopyslot s1 (fx+ (s/displaycopyslot-slot-gen sl1) 2) 0 0 nil "")))
              (pv1 (fx+ (s/surfacepublication-pub-version pub) 2)))
-        (s/st-upd-io st ps (del (s/uikernelstate-pubs st) surface-id) (put (s/uikernelstate-pub-ver-seq st) surface-id pv1)
-                     (s/uikernelstate-reservations st) (s/uikernelstate-next-ep-resv st) (s/uikernelstate-outbound st)
-                     (s/uikernelstate-preps st) (s/uikernelstate-tile-jobs st) (s/uikernelstate-tile-resident st)
-                     (s/uikernelstate-next-id st)))))
+        (s/st-set-pub st ps (del (s/uikernelstate-pubs st) surface-id)
+                      (put (s/uikernelstate-pub-ver-seq st) surface-id pv1)
+                      (s/uikernelstate-outbound st) (s/uikernelstate-next-id st)))))
 
   ;; Prepare an inaccessible cross-domain sub-surface derivation bound to custody-time provenance.
   (def os-ui-svc-derive-prepare ((st s/UiKernelState) (sender-dom i64) (sender-gen i64) (recv-dom i64) (recv-gen i64)
@@ -327,7 +288,7 @@
     (let ((sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))))
       (cond
         ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
-         (res/Err "ERR_STATE: derivation blocked by fence"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((or (not (fx= (fxand ver-parent 1) 0)) (not (fx= (fxand ver-surface 1) 0))
              (not (fx= (fxand ver-recv 1) 0)) (fx< (vec-len rect) 4)) (res/Err "ERR_STALE: updating version snapshot or invalid rect"))
         ((or (not (has (s/uikernelstate-domains st) sender-dom)) (not (has (s/uikernelstate-domains st) recv-dom)))
@@ -385,7 +346,7 @@
     (let ((sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))))
       (cond
         ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
-         (res/Err "ERR_STATE: derivation commit blocked by fence"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((not (has (s/uikernelstate-preps st) prep-id)) (res/Err "ERR_PERM: unknown derivation prep"))
         (t
          (let ((p (get (s/uikernelstate-preps st) prep-id)))
@@ -423,10 +384,7 @@
                                      (fxand merged 15) (fxand (fxshr merged 4) 15) (fxand (fxshr merged 8) 63)
                                      (acc/domainstate-slot-count rds)))
                              (p1 (s/prep-with-state p (s/DERIV-PUBLISHED)))
-                             (st1 (s/st-upd st (put (s/uikernelstate-domains st) (s/uipreparedderive-recv-dom p) rds1)
-                                            (s/uikernelstate-caps st) (s/uikernelstate-display st)
-                                            (s/uikernelstate-ledger st) (s/uikernelstate-media st) (s/uikernelstate-focus st)
-                                            (s/uikernelstate-queues st) (s/uikernelstate-gestures st) (s/uikernelstate-next-id st))))
+                             (st1 (s/st-set-f st 10 (put (s/uikernelstate-domains st) (s/uipreparedderive-recv-dom p) rds1))))
                         (res/Ok (s/st-set-preps st1 (put (s/uikernelstate-preps st1) prep-id p1) (s/uikernelstate-next-id st1)))))))))))))))
 
   ;; Cancel PREPARED derivations globally (surf-filter=0) or for one destroyed surface.
@@ -487,7 +445,7 @@
     (let ((sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))))
       (cond
         ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
-         (res/Err "ERR_STATE: reservation blocked by fence"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((or (and (not (fx= purpose (s/RESV-FRAME))) (not (fx= purpose (s/RESV-AUDIO))))
              (not (ui/os-ui-valid-id-p seq)) (fx< nbytes 1)) (res/Err "ERR_ARG: invalid reservation parameters"))
         ((not (has (s/uikernelstate-domains st) dom)) (res/Err "ERR_PRINCIPAL: unknown caller"))
@@ -526,10 +484,9 @@
                                                       (caps/uicaprecord-target-id cap) (caps/uicaprecord-target-epoch cap)
                                                       seq nbytes (s/uikernelstate-display-epoch st) (s/uikernelstate-now-ms st)
                                                       nil "" nil nil cseq sw sh))
-                             (st1 (s/st-upd-io st (s/uikernelstate-pub-slots st) (s/uikernelstate-pubs st) (s/uikernelstate-pub-ver-seq st)
-                                               (put (s/uikernelstate-reservations st) rk r) (put (s/uikernelstate-next-ep-resv st) ek (fx+ hid 1))
-                                               (s/uikernelstate-outbound st) (s/uikernelstate-preps st) (s/uikernelstate-tile-jobs st)
-                                               (s/uikernelstate-tile-resident st) (fx+ mid 1))))
+                             (st1 (s/st-set-f (s/st-set-f (s/st-set-resvs st (put (s/uikernelstate-reservations st) rk r))
+                                                          24 (put (s/uikernelstate-next-ep-resv st) ek (fx+ hid 1)))
+                                              20 (fx+ mid 1))))
                         (res/Ok (cons st1 r))))))))))))))
 
   ;; Accepted custody transition returning committed UiCustodyOut: ANY failure scrubs the reservation.
@@ -605,11 +562,9 @@
            (rm1 (reap-resv-loop (map-keys (s/uikernelstate-reservations st)) (s/uikernelstate-reservations st) now))
            (ob1 (reap-outbound-loop (map-keys (s/uikernelstate-outbound st)) (s/uikernelstate-outbound st)))
            (trp (reap-tiles-loop (map-keys (s/uikernelstate-tile-jobs st)) (s/uikernelstate-tile-jobs st) (s/uikernelstate-tile-resident st) now))
-           (lg1 (con/os-consent-reap-expired (s/uikernelstate-ledger st) now))
+           (lg1 (cop/os-consent-reap-expired (s/uikernelstate-ledger st) now))
            (st0 (s/clear-secure-mode-if-idle (s/st-set-ledger st lg1))))
-      (s/st-upd-io st0 (s/uikernelstate-pub-slots st0) (s/uikernelstate-pubs st0) (s/uikernelstate-pub-ver-seq st0)
-                   rm1 (s/uikernelstate-next-ep-resv st0) ob1 (s/uikernelstate-preps st0)
-                   (car trp) (cdr trp) (s/uikernelstate-next-id st0))))
+      (s/st-set-f (s/st-set-f (s/st-set-outbound (s/st-set-resvs st0 rm1) ob1) 12 (car trp)) 13 (cdr trp))))
 
   ;; Count active in-flight object-tile jobs for dom.
   (def- count-tiles-inflight ((ks (list i64)) (jm (map i64 s/UiObjectTileJob)) (dom i64) (now-ms i64) (acc i64)) -> i64
@@ -626,7 +581,7 @@
     (let ((sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))))
       (cond
         ((or (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) (con/scanoutauthority-framed-ro sa))
-         (res/Err "ERR_STATE: object tile blocked by fence"))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
         ((or (fx< x 0) (fx< y 0) (fx< w 1) (fx> w 512) (fx< h 1) (fx> h 512)
              (not (ui/os-ui-valid-id-p obj-id)) (not (ui/os-ui-valid-id-p space-slot))) (res/Err "ERR_ARG: invalid object tile geometry or id"))
         ((not (has (s/uikernelstate-domains st) dom)) (res/Err "ERR_PRINCIPAL: unknown caller"))
@@ -649,16 +604,14 @@
                  ((not (s/check-live-egress st cap ds (acc/SINK-UI-RENDER))) (res/Err "ERR_RIGHTS: surface cap lacks UI egress"))
                  ((or (not slot-durable) (not (fx= (fxand slot-op-mask (acc/OP-READ)) (acc/OP-READ)))
                       (not (fx= (fxand slot-sink-mask (acc/SINK-LOCAL)) (acc/SINK-LOCAL))))
-                  (res/Err "ERR_RIGHTS: object tile requires durable slot with OP-READ and SINK-LOCAL"))
+                  (res/Err "ERR_RIGHTS: space_slot rights"))
                  ((fx>= inflight (s/UI-TILE-INFLIGHT)) (res/Err "ERR_LIMIT: UI-TILE-INFLIGHT slots full"))
                  ((fx> (fx+ cur-res need-res) (s/UI-TILE-RESIDENT)) (res/Err "ERR_QUOTA: UI-TILE-RESIDENT bitmap budget exceeded"))
                  (t
                   (let* ((jid (s/uikernelstate-next-id st)) (now (s/uikernelstate-now-ms st))
                          (job (s/make-uiobjecttilejob jid dom (caps/uicaprecord-target-id cap) space-slot
                                                       obj-id x y w h now (fx+ now (s/UI-TILE-SLOT-MS)) nil))
-                         (st1 (s/st-upd-io st (s/uikernelstate-pub-slots st) (s/uikernelstate-pubs st) (s/uikernelstate-pub-ver-seq st)
-                                           (s/uikernelstate-reservations st) (s/uikernelstate-next-ep-resv st) (s/uikernelstate-outbound st)
-                                           (s/uikernelstate-preps st) (put (s/uikernelstate-tile-jobs st) jid job)
-                                           (put (s/uikernelstate-tile-resident st) dom (fx+ cur-res need-res))
-                                           (fx+ jid 1))))
+                         (st1 (s/st-set-f (s/st-set-f (s/st-set-f st 12 (put (s/uikernelstate-tile-jobs st) jid job))
+                                                      13 (put (s/uikernelstate-tile-resident st) dom (fx+ cur-res need-res)))
+                                          20 (fx+ jid 1))))
                     (res/Ok (cons st1 job)))))))))))))
