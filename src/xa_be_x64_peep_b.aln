@@ -369,6 +369,7 @@
       ((76 140 145) (fxshl 1 (nth 2 ins)))
       ((52) 4)
       ((63 64 65 66 238) 5)
+      (410 (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
       (else 65535))))
 
 ;; Clear bit `r` from a 16-bit GPR mask.
@@ -642,8 +643,8 @@
     ((3 39 72 73 74 136 144) (or (fx= (nth 1 ins) r) (fx= (nth 3 ins) r)))
     ((4 10 11 12 13 15 16 18 19 31 32 33 34 35 36 57 58 61 62 63 64 65 66 67 70 137 138 141 142 183 207 238 266 285 286)
      (fx= (nth 1 ins) r))
-    ((40 41 42 43 44 45 120 148 187 188 190 246 247 248 287 384 385 386 389 392)
-     (or (fx= (nth 1 ins) r) (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)))
+    ((40 41 42 43 44 45 120 148 187 188 190 246 247 248 287 384 385 386 389 392 410)
+     (or (and (fx= (car ins) 410) (fx= r 2)) (fx= (nth 1 ins) r) (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)))
     ((76 145) (or (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)))
     ((17 140) (fx= (nth 2 ins) r))
     (else t)))

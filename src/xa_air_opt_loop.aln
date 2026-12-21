@@ -2171,7 +2171,7 @@
     ((null bids) t)
     ((xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (car bids))) "cold") nil)
     (t (xa-air-opt-loop-no-cold-p (cdr bids) blocks))))
-;; Unroll factor of a canonical loop with induction record `iv`: 4, 2, or 0 when the loop is not a tiny pure loop.
+;; Unroll factor of a canonical loop with induction record `iv`: 8, 4, 2, or 0 when the loop is not a tiny pure loop.
 (def- xa-air-opt-loop-factor (lp iv fx)
   (let* ((blocks (vec-ref fx 0))
          (bids (vec-ref lp 2))

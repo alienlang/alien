@@ -1819,8 +1819,10 @@
                      (hi-xloc (xa-be-x64-vreg-loc (xa-air-v-dst-name hi-d) loc-map vmap fr)))
                 (if (equal lo-xloc hi-xloc)
                   (error "xa-be-x64-try-mul-mulh: fused lo/hi share location")
-                  (let ((mul-op (if (equal (if fwd-p op1 op0) "l.umulh") 63 64)))
-                    (xa-be-x64-emit-mul-wide mul-op x0 y0 lo-xloc hi-xloc loc-map vmap fr data-map st)))))))))))
+                  (let ((u-p (equal (if fwd-p op1 op0) "l.umulh")))
+                    (if (and u-p (xa-air-v-has-attr-p (xa-air-inst-attrs (if fwd-p ins1 ins0)) "bmi2"))
+                      (xa-be-x64-emit-mulx x0 y0 lo-xloc hi-xloc loc-map vmap fr data-map st)
+                      (xa-be-x64-emit-mul-wide (if u-p 63 64) x0 y0 lo-xloc hi-xloc loc-map vmap fr data-map st))))))))))))
 
 ;; Fuse `(= (t T) (l.trunc (type T) src))` + `(l.store|l.storex (type T) ... (var t))` (non-volatile only) when `t` has
 ;; 1 use, `T` is `i8`/`i16`/`i32`, and `src` lives in a GPR (never clobbered by store address materialization).
@@ -2338,8 +2340,8 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (< op 0) (> op 409) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..409 at #" (str idx)) errs))
+        ((or (< op 0) (> op 410) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..410 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2500,7 +2502,7 @@
             (cons (cat "invalid SIB read-modify-write operand at #" (str idx)) errs))
            ((fx= (nth 2 ins) 4) (cons (cat "illegal rsp SIB index at #" (str idx)) errs))
            (t errs)))
-    ((108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 384 385 386 392 406 407 408 409)
+    ((108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 384 385 386 392 406 407 408 409 410)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins)))
        errs (cons (cat "invalid 3-reg AVX operand at #" (str idx)) errs)))
     ((337 338 354 355 356 357 360)
@@ -2575,7 +2577,7 @@
   (if (null xs)
     (list has-guard has-push-rbp has-mov-rbp push-i-val defined-lbls ref-lbls errs uses-neg-rbp)
     (let* ((ins (car xs))
-           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 409)) (car ins) -1))
+           (op (if (and (pairp ins) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 410)) (car ins) -1))
            (e1 (xa-be-x64-chk-one-inst ins idx errs))
            (hg1 (or has-guard (xa-be-x64-chk-guard-at-p xs min-frame)))
            (hpr (or has-push-rbp (equal ins (list 18 5))))

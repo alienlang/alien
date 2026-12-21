@@ -2740,21 +2740,22 @@
       ((and add-p (xa-word-l-str-lt k1 k0 0 (len k1) (len k0))) (cat "a|" (cat k1 (cat "|" k0))))
       (t (cat (if add-p "a|" "s|") (cat k0 (cat "|" k1)))))))
 
-;; Zero-alloc scan: true when block vector contains any `l.add.c` or `l.sub.c` instruction.
-(def- xa-word-l-has-addc-insts-p ((insts vec) (i i64) (n i64))
+;; Zero-alloc scan: true when `insts[i..n)` contains `l.add.c` (or `l.sub.c` when `sub-ok` is true).
+(def xa-word-l-has-addc-insts-p ((insts vec) (i i64) (n i64) sub-ok)
   (if (fx>= i n)
     nil
     (let ((op (xa-air-inst-op (vec-ref insts i))))
-      (if (or (eq op 'l.add.c) (eq op 'l.sub.c)
-              (and (stringp op) (fx= (len op) 7) (fx= (at op 5) 46) (or (equal op "l.add.c") (equal op "l.sub.c"))))
+      (if (or (eq op 'l.add.c) (and sub-ok (eq op 'l.sub.c))
+              (and (stringp op) (fx= (len op) 7) (fx= (at op 5) 46)
+                   (or (equal op "l.add.c") (and sub-ok (equal op "l.sub.c")))))
         t
-        (xa-word-l-has-addc-insts-p insts (fx+ i 1) n)))))
+        (xa-word-l-has-addc-insts-p insts (fx+ i 1) n sub-ok)))))
 
 ;; Zero-alloc scan across blocks `b..nb-1` for any `l.add.c` or `l.sub.c` instruction.
 (def- xa-word-l-has-addc-blks-p ((blocks vec) (b i64) (nb i64))
   (cond
     ((fx>= b nb) nil)
-    ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-word-l-has-addc-insts-p is 0 (vec-len is))) t)
+    ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-word-l-has-addc-insts-p is 0 (vec-len is) t)) t)
     (t (xa-word-l-has-addc-blks-p blocks (fx+ b 1) nb))))
 
 ;; Scan one block `insts[i..n)` for redundant `l.add`/`l.add.c` and `l.sub`/`l.sub.c` pairs sharing operands.
@@ -2814,7 +2815,7 @@
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
            (ni (vec-len insts))
-           (sr (if (xa-word-l-has-addc-insts-p insts 0 ni)
+           (sr (if (xa-word-l-has-addc-insts-p insts 0 ni t)
                  (xa-word-l-cse-addc-scan insts 0 ni (map) (map) (map) (map) subst nil)
                  (list (map) (map) subst nil))))
       (if (nth 3 sr)
@@ -2824,18 +2825,18 @@
           (xa-word-l-cse-addc-blks blocks (fx+ b 1) nb (nth 2 sr) (cons nblk acc) t))
         (xa-word-l-cse-addc-blks blocks (fx+ b 1) nb subst (cons blk acc) chg)))))
 
-;; Function-level CSE pass eliminating duplicate `l.add`/`l.sub` paired with `l.add.c`/`l.sub.c` on the same operands.
+;; Function-level CSE + post-substitution carry-add canonicalization on functions containing `l.add.c`/`l.sub.c`.
 (def xa-word-l-cse-addc-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
     (if (not (xa-word-l-has-addc-blks-p blocks 0 nb))
       fn
-      (let ((r (xa-word-l-cse-addc-blks blocks 0 nb (map) nil nil)))
-        (if (not (nth 2 r))
-          fn
-          (let* ((bs0 (nth 0 r))
-                 (sub (nth 1 r))
-                 (bs1 (if (fx= (map-len sub) 0) bs0 (xa-air-opt-apply-subst-blks bs0 0 (vec-len bs0) sub nil))))
-            (xa-air-opt-rebuild-fn fn bs1)))))))
+      (let* ((r (xa-word-l-cse-addc-blks blocks 0 nb (map) nil nil))
+             (bs0 (if (nth 2 r)
+                    (let ((sub (nth 1 r)))
+                      (if (fx= (map-len sub) 0) (nth 0 r) (xa-air-opt-apply-subst-blks (nth 0 r) 0 (vec-len (nth 0 r)) sub nil)))
+                    blocks))
+             (cr (xa-word-l-canon-addc-blks bs0 0 (vec-len bs0) nil nil)))
+        (if (or (nth 2 r) (cdr cr)) (xa-air-opt-rebuild-fn fn (car cr)) fn)))))
 
 ;; Strength-reduce `l.umulh` on constant operands: exact constant fold, 0/1 -> 0, or 2^k (1..63) -> `l.shr x (64 - k)`.
 ;; Returns `(list 'const rv)`, `(list 'shr x-op shift)`, or nil.

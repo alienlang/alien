@@ -1041,7 +1041,7 @@
                    (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set r2 v2 a0 a1 a2 a3 a4 a5)
                      (xav-a64-sa-blk-step fctx s (fx+ i 1) e q0 q1 q2 q3 q4 q5 fp0 fp1 fph
                        spm1 tcm1 tc sp-sa sp-unk sr1 (xav-a64-sa-sh-load-mem r2 b (fx+ off 8) v2 sp-rel spm tcm sp-off (xav-a64-sa-sh-load-mem r1 b off v1 sp-rel spm tcm sp-off so1)) xk1 acc1))))))))
-        ((add-r sub-r adds-r subs-r orr-r eor-r and-r bic-r mul sdiv udiv lsl-r lsr-r asr-r
+        ((add-r sub-r adds-r subs-r adc orr-r eor-r and-r bic-r mul sdiv udiv lsl-r lsr-r asr-r
           add-r-lsl add-r-lsr add-r-asr sub-r-lsl orr-r-lsl add-ext sub-ext csel)
          (let ((d (xav-i1 ins)))
            (if (and (fixnump d) (fx>= d 0) (fx< d 30))
@@ -2279,12 +2279,12 @@
            (let* ((m8 (if (or (eq op 'orr-bm0) (eq op 'eor-bm0)) (xav-a64-gc-bm0-fix-p ir is) (xav-a64-gc-andbm-fix-p ir is)))
                   (is-pf (and m8 (xav-a64-gc-reg-pfix-p rn pfix))))
              (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil nil 0 -2)))))
-      ((or (eq op 'add-r) (eq op 'sub-r) (eq op 'adds-r) (eq op 'subs-r) (eq op 'eor-r) (eq op 'and-r) (eq op 'mul))
+      ((or (eq op 'add-r) (eq op 'sub-r) (eq op 'adds-r) (eq op 'subs-r) (eq op 'adc) (eq op 'eor-r) (eq op 'and-r) (eq op 'mul))
        (let ((rd (xav-i1 ins)) (r1 (xav-i2 ins)) (r2 (xav-i3 ins)))
          (if (not (and (fixnump rd) (fixnump r1) (fixnump r2))) st0
            (let* ((zero-id (and (or (eq op 'sub-r) (eq op 'eor-r)) (fx= r1 r2)))
                   (one-pf (or (xav-a64-gc-reg-pfix-p r1 pfix) (xav-a64-gc-reg-pfix-p r2 pfix)))
-                  (both-pf (and (xav-a64-gc-reg-pfix-p r1 pfix) (xav-a64-gc-reg-pfix-p r2 pfix)))
+                  (both-pf (and (not (eq op 'adc)) (xav-a64-gc-reg-pfix-p r1 pfix) (xav-a64-gc-reg-pfix-p r2 pfix)))
                   (is-pf (or zero-id both-pf (and (or (eq op 'and-r) (eq op 'mul)) one-pf)))
                   (fxv-addr (and (eq op 'add-r) (xav-a64-gc-fxv-addr-p om r1 r2)))
                   (s1 (xav-a64-gc-upd-gpr st0 rd is-pf nil is-pf nil (if zero-id 0 nil) 0 -2))
