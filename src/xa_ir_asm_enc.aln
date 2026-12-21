@@ -1229,29 +1229,36 @@
         ((eq mode 'rel32) (xa-cat3 "  .long " (xa-gas-lbl lbl) " - .\n"))
         ((stringp mode) (xa-cat5 "  .long " (xa-gas-lbl lbl) " - " (xa-gas-lbl mode) "\n"))
         (t (error (cat "xa-gas-inst: unknown data lbl32 mode: " (str mode))))))))
-;; Assembler pass 2: encode IR at its resolved vaddr, using one byte chunk per data word.
-(def xa-pass2-raw-loop (insts pos vbase lbls acc)
+;; Assembler pass 2 core: encode IR at its resolved vaddr; `data-p` zero-fills `align64` (267) in data, while code emits NOPs.
+(def- xa-pass2-raw-loop-ex (insts pos vbase lbls acc data-p)
   (if (null insts)
     acc
     (let* ((ins (car insts)) (rest (cdr insts)) (op (car ins)))
       (case op
-        (0 (xa-pass2-raw-loop rest pos vbase lbls acc))
-        (46 (if (pairp (cdr (cdr ins))) (xa-pass2-raw-loop rest (fx+ pos 4) vbase lbls (xa-push-data-u32-raw ins acc))
-              (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (car (cdr ins)) acc))))
-        (47 (if (pairp (cdr (cdr ins))) (xa-pass2-raw-loop rest (fx+ pos 4) vbase lbls (xa-push-data-lbl32-raw ins (fx+ vbase pos) lbls acc))
-              (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (xa-lookup-label (car (cdr ins)) lbls) acc))))
+        (0 (xa-pass2-raw-loop-ex rest pos vbase lbls acc data-p))
+        (46 (if (pairp (cdr (cdr ins))) (xa-pass2-raw-loop-ex rest (fx+ pos 4) vbase lbls (xa-push-data-u32-raw ins acc) data-p)
+              (xa-pass2-raw-loop-ex rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (car (cdr ins)) acc) data-p)))
+        (47 (if (pairp (cdr (cdr ins))) (xa-pass2-raw-loop-ex rest (fx+ pos 4) vbase lbls (xa-push-data-lbl32-raw ins (fx+ vbase pos) lbls acc) data-p)
+              (xa-pass2-raw-loop-ex rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (xa-lookup-label (car (cdr ins)) lbls) acc) data-p)))
         (48
          (let* ((s (car (cdr ins))) (n (len s)))
-           (xa-pass2-raw-loop rest (fx+ pos n) vbase lbls (if (fx= n 0) acc (cons s acc)))))
+           (xa-pass2-raw-loop-ex rest (fx+ pos n) vbase lbls (if (fx= n 0) acc (cons s acc)) data-p)))
         (49
          (let ((n (car (cdr ins))))
-           (xa-pass2-raw-loop rest (fx+ pos n) vbase lbls (xa-push-zeros-raw n acc))))
+           (xa-pass2-raw-loop-ex rest (fx+ pos n) vbase lbls (xa-push-zeros-raw n acc) data-p)))
         (50
          (let ((pad (xa-align8-pad pos)))
-           (xa-pass2-raw-loop rest (fx+ pos pad) vbase lbls (xa-push-zeros-raw (xa-align8-pad (fx+ vbase pos)) acc))))
+           (xa-pass2-raw-loop-ex rest (fx+ pos pad) vbase lbls (xa-push-zeros-raw (xa-align8-pad (fx+ vbase pos)) acc) data-p)))
         (else
-         (let* ((sz (xa-inst-size ins pos)) (va (fx+ vbase pos)) (nacc (xa-enc-inst-raw ins va lbls acc)))
-           (xa-pass2-raw-loop rest (fx+ pos sz) vbase lbls nacc)))))))
+         (if (and data-p (fx= op 267))
+           (let ((pad (xa-align-op-pad ins pos 63)))
+             (xa-pass2-raw-loop-ex rest (fx+ pos pad) vbase lbls (xa-push-zeros-raw pad acc) data-p))
+           (let* ((sz (xa-inst-size ins pos)) (va (fx+ vbase pos)) (nacc (xa-enc-inst-raw ins va lbls acc)))
+             (xa-pass2-raw-loop-ex rest (fx+ pos sz) vbase lbls nacc data-p))))))))
+;; Assembler pass 2 for `.text` IR: preserves executable NOPs and explicit branch-relaxation pad counts on `align64`.
+(def xa-pass2-raw-loop (insts pos vbase lbls acc) (xa-pass2-raw-loop-ex insts pos vbase lbls acc nil))
+;; Assembler pass 2 for `.data` IR: zero-fills `align64` (267) padding in data segments.
+(def xa-pass2-data-loop (insts pos vbase lbls acc) (xa-pass2-raw-loop-ex insts pos vbase lbls acc t))
 ;; Round a byte offset up to the next 4096-byte Linux ELF page boundary.
 (def- xa-page-align (n)
   (let ((rem (mod n 4096))) (if (equal rem 0) n (let ((diff (- 4096 rem))) (+ n diff)))))
@@ -1426,7 +1433,7 @@
          (r3 (xa-pass2-raw-loop rcode codeoff vbase tbl3 r2p))
          (padlen (- dataoff codeend))
          (r4 (xa-push-zeros-raw padlen r3))
-         (r5 (xa-pass2-raw-loop dnorm 0 datavaddr tbl3 r4))
+         (r5 (xa-pass2-data-loop dnorm 0 datavaddr tbl3 r4))
          (chunks (reverse r5))
          (totbytes (+ dataoff datasz))
          (codesz (- codeend codeoff)))
@@ -2168,7 +2175,7 @@
 (def- xa-rt-bss-next-label-p (forms label-op)
   (let ((op (caar forms)))
     (or (null forms) (eq op label-op)
-        (and (or (eq op 50) (eq op 51) (eq op 'align8) (eq op 'align16))
+        (and (or (eq op 50) (eq op 51) (eq op 267) (eq op 'align8) (eq op 'align16))
              (eq (car (cadr forms)) label-op)))))
 ;; Collect NOBITS offsets without encoding zero bytes. Only remove whole aligned-size runs,
 ;; so every remaining directive sees the same offset modulo the strongest data alignment (16).
@@ -2220,15 +2227,17 @@
          (rt-bss-size (cadr rt-split))
          (rt-bss-base (if (fx= rt-bss-size 0) bssend (fx+ bssend (xa-align16-pad bssend))))
          (u-bss-size (cadr u-split))
-         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size))) (if (fx= u-bss-size 0) e (fx+ e (xa-align16-pad e)))))
+         (u-bss-4k-p (and (fx> u-bss-size 0) (not (null (xa-lbl-get-val "xa_qs_st_0" tbl2)))))
+         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size)))
+                       (cond ((fx= u-bss-size 0) e) (u-bss-4k-p (xa-page-align e)) (t (fx+ e (xa-align16-pad e))))))
          (tbl3a (xa-rt-bss-bind-labels (cddr rt-split) (fx+ datavaddr rt-bss-base)
                   (xa-lbl-put "xa_bss_base" (fx+ datavaddr bssbase) tbl2)))
          (tbl3 (xa-rt-bss-bind-labels (cddr u-split) (fx+ datavaddr u-bss-base) tbl3a))
          (entry (xa-lookup-label "_start" tbl3))
          (dmemsz (fx+ u-bss-base u-bss-size))
          (padlen (- dataoff codeend))
-         (r5a (xa-pass2-raw-loop rtnorm 0 datavaddr tbl3 nil))
-         (r5 (xa-pass2-raw-loop unorm rtdsz datavaddr tbl3 r5a))
+         (r5a (xa-pass2-data-loop rtnorm 0 datavaddr tbl3 nil))
+         (r5 (xa-pass2-data-loop unorm rtdsz datavaddr tbl3 r5a))
          (datachunks (reverse r5))
          (bodychunks (xa-stream-resolve-all codeacc tbl3 (xa-push-zeros-raw padlen datachunks)))
          (note-p (not (null note-desc)))
@@ -2258,7 +2267,7 @@
          (geaddr (xa-lookup-label "xa_user_globals_end" tbl2))
          (padlen (- dataoff codeend))
          (r2 (xa-push-zeros-raw padlen codeacc))
-         (r3 (xa-pass2-raw-loop dnorm 0 datavaddr tbl2 r2))
+         (r3 (xa-pass2-data-loop dnorm 0 datavaddr tbl2 r2))
          (chunks (xa-stream-resolve-loop r3 tbl2 nil))
          (totbytes (+ dataoff datasz)))
     (list totbytes dataoff initaddr expaddr gsaddr geaddr chunks)))
@@ -2425,6 +2434,10 @@
              (xa-push-zeros-raw pad bytes-acc) rels-acc)))
         (51
          (let ((pad (xa-align16-pad pos)))
+           (xa-obj-x64-pass2-data (cdr insts) (fx+ pos pad) text-m data-m bss-m ext-m
+             (xa-push-zeros-raw pad bytes-acc) rels-acc)))
+        (267
+         (let ((pad (xa-align-op-pad ins pos 63)))
            (xa-obj-x64-pass2-data (cdr insts) (fx+ pos pad) text-m data-m bss-m ext-m
              (xa-push-zeros-raw pad bytes-acc) rels-acc)))
         (else (error (cat "xa-emit-x64-obj-bundle: unsupported .data opcode: " (str op))))))))

@@ -2668,7 +2668,7 @@
     (let* ((ent (car rfns)) (fn (car ent)) (nm (str (xa-air-fn-name fn))) (pi (if (and (not (null dirty)) (not (has dirty nm))) nil (get pris nm))))
       (if (null pi) (xa-air-ipa-hrel-round (cdr rfns) pris cands prng brng rel-m nprng nbrng nrel widen-p dirty ndirty chg)
         (let* ((nb (vec-len (xa-air-fn-blocks fn))) (dp (fx<= nb 256))
-               (r (xa-air-ipa-hrel-rpo fn (nth 0 pi) pi cands prng brng rel-m (if dp (xa-air-mk-vec-fill nb nil) (vec)) (if dp (xa-air-mk-vec-fill nb nil) (vec)) (map) nprng nbrng nrel widen-p nil))
+               (r (xa-air-ipa-hrel-rpo fn (nth 0 pi) pi cands prng brng rel-m (if dp (xa-air-opt-nil-vec nb) (vec)) (if dp (xa-air-opt-nil-vec nb) (vec)) (map) nprng nbrng nrel widen-p nil))
                (np1 (nth 0 r)) (nb1 (nth 1 r)) (nr1 (nth 2 r)) (rc (nth 3 r))
                (nd1 (if (not (eq nb1 nbrng)) (put ndirty nm t) ndirty)) (nd2 (if (or (not (eq np1 nprng)) (not (eq nr1 nrel))) (xa-obj-x64-str-set (cdr ent) nd1) nd1)))
           (xa-air-ipa-hrel-round (cdr rfns) pris cands prng brng rel-m np1 nb1 nr1 widen-p dirty nd2 (or chg rc)))))))
@@ -2733,8 +2733,10 @@
           (let* ((nb0 (if (cdr bp-r) (xa-air-mk-blk 0 (xa-air-blk-name b0) (car bp-r) (xa-air-blk-insts b0) (xa-air-blk-term b0) (xa-air-blk-attrs b0)) b0))
                  (nblks (if (cdr bp-r) (xa-air-opt-h-merge-blks blks 0 nb (put (map) 0 nb0) nil) blks))
                  (fn1 (if (or (cdr fp-r) (cdr bp-r))
-                        (xa-air-opt-rebuild-fn (xa-air-mk-fn (xa-air-fn-name fn) (car fp-r) (xa-air-fn-rets fn)
-                          (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (map) nil (map) (xa-air-fn-attrs fn)) nblks) fn))
+                        (let ((rb (if (cdr bp-r) (xa-air-opt-rebuild-fn-bi fn nblks (xa-air-fn-blkidx fn)) fn)))
+                          (if (not (cdr fp-r)) rb
+                            (xa-air-mk-fn (xa-air-fn-name rb) (car fp-r) (xa-air-fn-rets rb) (xa-air-fn-effects rb) (xa-air-fn-caps rb)
+                              (xa-air-fn-blocks rb) (xa-air-fn-valtbl rb) (xa-air-fn-valord rb) (xa-air-fn-blkidx rb) (xa-air-fn-attrs rb)))) fn))
                  (fn2 (if (fx> nb 1) (xa-air-ipa-hrel-stamp-loops fn1) fn1)))
             (cond
               (has-rel
@@ -2981,13 +2983,17 @@
   (cond ((fx>= i n) nil)
         ((let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)))
            (and (or (eq o 'l.trunc) (and (stringp o) (equal o "l.trunc")))
-                (let ((as (xa-air-inst-args ins)))
-                  (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
-                       (let ((di (get def-m (xa-air-v-op-arg1 (nth 1 as)))))
-                         (and (not (null di)) (let ((do (xa-air-inst-op di))) (or (eq do 'l.add) (and (stringp do) (equal do "l.add")))))))))) t)
+                (let ((as (xa-air-inst-args ins))) (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                  (let ((di (get def-m (xa-air-v-op-arg1 (nth 1 as))))) (and (not (null di)) (let ((do (xa-air-inst-op di))) (or (eq do 'l.add) (and (stringp do) (equal do "l.add")))))))))) t)
         (t (xa-air-r2h-has-add-i32-iv iv (fx+ i 1) n def-m))))
 ;; Fast O(I) check across `blks[b..nb)`: true iff any block contains an `l.trunc` on an `l.add` result.
 (def xa-air-r2h-has-add-i32-p ((blks vec) (b i64) (nb i64) def-m) -> bool
-  (cond ((fx>= b nb) nil)
-        ((let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r2h-has-add-i32-iv iv 0 (vec-len iv) def-m)) t)
-        (t (xa-air-r2h-has-add-i32-p blks (fx+ b 1) nb def-m))))
+  (cond ((fx>= b nb) nil) ((let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r2h-has-add-i32-iv iv 0 (vec-len iv) def-m)) t) (t (xa-air-r2h-has-add-i32-p blks (fx+ b 1) nb def-m))))
+;; Allocates a fresh unique nil-filled `!vec` of length `>= n` (zero-cons 8-slot literal for `n <= 8`, else `vec-make`).
+(def xa-air-opt-nil-vec ((n i64)) -> !vec (if (fx<= n 8) (vec nil nil nil nil nil nil nil nil) (vec-make n nil)))
+;; Parse canonical non-negative decimal integer in `nm[i..end)` strictly `< lim` (no leading zeros), else `-1`.
+(def- xa-air-opt-dce2-num ((nm str) (i i64) (end i64) (acc i64) (lim i64)) -> i64
+  (if (fx>= i end) (if (fx< acc lim) acc -1) (let ((d (fx- (byte nm i) 48))) (if (or (fx< d 0) (fx> d 9)) -1 (xa-air-opt-dce2-num nm (fx+ i 1) end (fx+ (fx* acc 10) d) lim)))))
+;; Parse canonical non-negative decimal integer in `nm[i..end)` strictly `< lim`, else `-1`.
+(def xa-air-opt-dce2-u ((nm str) (i i64) (end i64) (lim i64)) -> i64
+  (if (fx>= i end) -1 (let ((d0 (fx- (byte nm i) 48))) (cond ((or (fx< d0 0) (fx> d0 9)) -1) ((fx= d0 0) (if (fx= (fx+ i 1) end) 0 -1)) (t (xa-air-opt-dce2-num nm (fx+ i 1) end d0 lim))))))
