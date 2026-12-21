@@ -1312,10 +1312,91 @@
          (f16 (check-r9-regressions irv comp work))
          (f17 (check-r10-regressions alien irv comp qemu work))
          (f18 (check-mv-inline-regressions alien irv comp qemu work))
-         (f19 (check-w62-csp-ev-pins comp))
+         (f19 (fx+ (check-w62-csp-ev-pins comp) (check-csp-ev-far-pins comp)))
          (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 f19))))))))))))))))))))))))
     (print (if (fx= fails 0) "w13b_mv_f64_abi_test: PASS" (cat "w13b_mv_f64_abi_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))
+
+;; Helper calling `xa-be-a64-csp-ev-text` on MIR instruction sequence `body` inside `comp`.
+(def- csp-ev-run ((comp str) (body str)) -> vec (!io !exec)
+  (sh/exec-cmd (list comp "--call" "xa-be-a64-csp-ev-text" "--args"
+                     (cat "(#(" body "))")) ""))
+
+;; Pin far-frame `axb`/`xb-step`/`const` and full `gpr-clob-p` parity with `xav-a64`.
+(def- check-csp-ev-far-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((f-pro "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544) ")
+         (f-hdr "(movz 16 60 0) (movz 17 7 0) (stp-off 17 16 29 -2) ")
+         (f-pre (cat f-pro f-hdr "(sub-i 17 29 304) (stur-x 0 17 0) (stp-d-off 17 7 29 -6)"))
+         (f-mid " (bl \"rt_b_funcall\") (movz 16 7 0) (sub-i 17 29 304) (ldur-x 0 17 0) ")
+         (f-end " (stur-x 16 17 0) (ret)")
+         (r-fpd (csp-ev-run comp (cat f-pre f-mid "(ldp-d-off 17 7 29 -6)" f-end)))
+         (r-ldp (csp-ev-run comp (cat f-pre f-mid "(ldp-off 1 17 29 -4)" f-end)))
+         (r-lpo (csp-ev-run comp (cat f-pre f-mid "(ldp-post 1 17 31 2)" f-end)))
+         (r-stp (csp-ev-run comp (cat f-pre f-mid "(stp-pre 1 2 17 -2)" f-end)))
+         (r-atm (csp-ev-run comp (cat f-pre f-mid "(ldaddal-x 1 17 29)" f-end)))
+         (r-adr (csp-ev-run comp (cat f-pre f-mid "(adr-str-x 1 17 \"x\")" f-end)))
+         (r-hvc (csp-ev-run comp (cat f-pre f-mid "(hvc 0)" f-end)))
+         (r-umv (csp-ev-run comp (cat f-pre f-mid "(v-umov-d 17 0 0)" f-end)))
+         (r-x19 (csp-ev-run comp
+                  (cat f-pro f-hdr "(sub-i 19 29 304) (stur-x 0 19 0) "
+                       "(bl \"rt_b_funcall\") (sub-i 19 29 304) (ldur-x 0 19 0) "
+                       "(hvc 0) (movz 16 7 0) (stur-x 16 19 0) (ret)")))
+         (r-pxb (csp-ev-run comp
+                  (cat f-pro f-hdr "(sub-i 16 29 304) (v-dup-gpr 16 0 17) "
+                       "(stur-x 17 16 0) (ret)")))
+         (r-pcs (csp-ev-run comp
+                  (cat f-pro "(movz 16 5 0) (sub-i 16 29 16) (movz 17 7 0) "
+                       "(stp-off 17 16 29 -2) (ret)")))
+         (n-pre (cat "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) "
+                     "(movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 0 29 -16) "
+                     "(bl \"rt_b_funcall\") (movz 16 7 0) (ldur-x 0 29 -16) "))
+         (n-end " (stur-x 16 29 -16) (ret)")
+         (r-fmv (csp-ev-run comp (cat n-pre "(fmov-dd 16 0)" n-end)))
+         (r-dup (csp-ev-run comp (cat n-pre "(v-dup-gpr 16 0 17)" n-end)))
+         (r-cmp (csp-ev-run comp (cat n-pre "(cmp-i 16 0)" n-end)))
+         (r-str (csp-ev-run comp (cat n-pre "(str-rx 16 1 2 0)" n-end)))
+         (r-fxd (csp-ev-run comp (cat n-pre "(fmov-xd 16 0)" n-end)))
+         (ok-far (and (fx= (vec-ref r-fpd 0) 0)
+                      (s/contains (vec-ref r-fpd 1) "(\\\"x0\\\" val -304)")
+                      (s/contains (vec-ref r-fpd 1) "(\\\"d17\\\" fp -48)")
+                      (fx= (vec-ref r-ldp 0) 0)
+                      (not (s/contains (vec-ref r-ldp 1) "(\\\"x0\\\" val -304)"))
+                      (fx= (vec-ref r-lpo 0) 0)
+                      (not (s/contains (vec-ref r-lpo 1) "(\\\"x0\\\" val -304)"))
+                      (fx= (vec-ref r-stp 0) 0)
+                      (not (s/contains (vec-ref r-stp 1) "(\\\"x0\\\" val -304)"))
+                      (fx= (vec-ref r-atm 0) 0)
+                      (not (s/contains (vec-ref r-atm 1) "(\\\"x0\\\" val -304)"))
+                      (fx= (vec-ref r-adr 0) 0)
+                      (not (s/contains (vec-ref r-adr 1) "(\\\"x0\\\" val -304)"))
+                      (fx= (vec-ref r-hvc 0) 0)
+                      (not (s/contains (vec-ref r-hvc 1) "(\\\"x0\\\" val -304)"))
+                      (fx= (vec-ref r-umv 0) 0)
+                      (not (s/contains (vec-ref r-umv 1) "(\\\"x0\\\" val -304)"))
+                      (fx= (vec-ref r-x19 0) 0)
+                      (s/contains (vec-ref r-x19 1) "(\\\"x0\\\" val -304)")
+                      (fx= (vec-ref r-pxb 0) 0)
+                      (s/contains (vec-ref r-pxb 1) "(csp-v1 60 9 ")
+                      (fx= (vec-ref r-pcs 0) 0)
+                      (s/contains (vec-ref r-pcs 1) "(csp-v1 0 -1 ")))
+         (ok-nil (and (fx= (vec-ref r-fmv 0) 0)
+                      (s/contains (vec-ref r-fmv 1) "(\\\"x0\\\" val -16)")
+                      (fx= (vec-ref r-dup 0) 0)
+                      (s/contains (vec-ref r-dup 1) "(\\\"x0\\\" val -16)")
+                      (fx= (vec-ref r-cmp 0) 0)
+                      (s/contains (vec-ref r-cmp 1) "(\\\"x0\\\" val -16)")
+                      (fx= (vec-ref r-str 0) 0)
+                      (s/contains (vec-ref r-str 1) "(\\\"x0\\\" val -16)")
+                      (fx= (vec-ref r-fxd 0) 0)
+                      (not (s/contains (vec-ref r-fxd 1) "(\\\"x0\\\" val -16)")))))
+    (fx+ (ck ok-far
+           "A64 csp-v1 axb/xb-step/const: FP/x19 keep; ldp/stp/atomic/hvc/umov fail"
+           (cat (vec-ref r-fpd 1) " | " (vec-ref r-ldp 1) " | " (vec-ref r-stp 1)
+                " | " (vec-ref r-x19 1) " | " (vec-ref r-pxb 1) " | " (vec-ref r-pcs 1)))
+         (ck ok-nil
+           "A64 csp-v1 nil-src: fmov-dd/v-dup-gpr/cmp-i/str-rx keep x0; fmov-xd fails"
+           (cat (vec-ref r-fmv 1) " | " (vec-ref r-dup 1) " | " (vec-ref r-cmp 1)
+                " | " (vec-ref r-str 1) " | " (vec-ref r-fxd 1))))))
 
 ;; Wave 62 pins: AArch64 `xa-be-a64-csp-ev-nil-src-p` must ignore FP loads writing `d16` (`ldp-d-off 16 7`) while
 ;; failing closed on `ldp-off`, `stp-pre` base writeback, or GPR ALU clobbering `x16` before the nil scrub.
