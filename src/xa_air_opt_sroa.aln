@@ -2231,7 +2231,7 @@
                (f60-r (cond ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) (cons 'f57 pc))
                             ((and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) (cons t pc))
                             (t (let ((r (xa-air-uiv2-infer-f60-pc (vec-ref edv j) pn hbid body-set blocks idom pc valtbl fn)))
-                                 (cons (if (car r) 'f57 nil) (cdr r)))))))
+                                 (cons (if (car r) (if (xa-air-uiv2-all-align-p (vec-ref edv j) body-set blocks valtbl nil nil) 'f30 'f57) nil) (cdr r)))))))
           (xa-air-uiv2-wl-emit (cdr ps) (fx+ j 1) hbid body-set blocks idom (cdr f60-r) valtbl fn alive dead-m av-m dep-m edv only-pos
             (cons (list j pn any-v (car f60-r)) acc)))))))
 ;; Returns true when every incoming edge argument in `eds` is a `'var` operand.

@@ -2145,7 +2145,7 @@
           ((and (equal op "l.xor") (eq t0 'var) (not (null k1)) (eq (get r60 (xa-air-v-op-arg1 a0)) 'f57) (xa-air-opt-kb-word-p k1) (>= k1 0) (<= k1 144115188075855871)) (cons (put r61 d0 t) (put r60 d0 'f57)))
           ((and (or (equal op "l.add") (equal op "l.sub")) (eq t0 'var) (eq t1 'var) (eq (get r60 (xa-air-v-op-arg1 a0)) 'f57) (eq (get r60 (xa-air-v-op-arg1 a1)) 'f57)) (cons (put r61 d0 t) (put r60 d0 t)))
           ((and (or (equal op "l.add") (equal op "l.sub")) (not (has r61 d0)) (eq t0 'var) (not (null k1)) (has r60 (xa-air-v-op-arg1 a0)) (xa-air-opt-kb-word-p k1) (>= k1 -288230376151711743) (<= k1 288230376151711743)) (cons (put r61 d0 t) r60))
-          ((and (equal op "l.add") (not (has r61 d0)) (eq t1 'var) (not (null k0)) (has r60 (xa-air-v-op-arg1 a1)) (xa-air-opt-kb-word-p k0) (>= k0 -288230376151711743) (<= k0 288230376151711743)) (cons (put r61 d0 t) r60))
+          ((and (or (equal op "l.add") (equal op "l.sub")) (not (has r61 d0)) (eq t1 'var) (not (null k0)) (has r60 (xa-air-v-op-arg1 a1)) (xa-air-opt-kb-word-p k0) (>= k0 -288230376151711743) (<= k0 288230376151711743)) (cons (put r61 d0 t) r60))
           (t fp))))))
 
 ;; Return exact upper bound of `(l.zext x)` when `x` has strictly narrow integer type (`i1`/`i8`/`i16`/`i32`), else `-1`.
