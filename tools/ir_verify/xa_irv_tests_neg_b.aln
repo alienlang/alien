@@ -6,691 +6,369 @@
   (list
     ;; 272. Companion of 61, which the catch-chain rule now stops at its gs:[208] write: without catch-pointer provenance
     ;;      the h.catch-ret tail's rbp reload is an unauthorized rbp write
-    (xav-amir-neg "air-mir-neg-frame-n22-no-prov-rbp" "xfn_frame_n22_no_prov" 3 t
-      (list 0 "xfn_frame_n22_no_prov")
-      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-      (list 4 9 0)
-      (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
-      (list 2 5 9 8) (list 2 4 9 16) (list 2 11 9 24) (list 1 0 7) (list 60 11))
+    (xav-amir-neg-q "air-mir-neg-frame-n22-no-prov-rbp" "xfn_frame_n22_no_prov" 3 t
+      '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (4 9 0) (4 11 2) (71 216 11) (2 10 9 16) (71 224 10) (2 5 9 8)
+        (2 4 9 16) (2 11 9 24) (1 0 7) (60 11)))
     ;; 273. Companion of 62: ... nor after r9 is clobbered past the gs:[208] check
-    (xav-amir-neg "air-mir-neg-frame-n22-r9-clobbered-rbp" "xfn_frame_n22_r9_clobbered" 3 t
-      (list 0 "xfn_frame_n22_r9_clobbered")
-      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-      (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
-      (list 4 9 123)
-      (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
-      (list 2 5 9 8) (list 2 4 9 16) (list 2 11 9 24) (list 1 0 7) (list 60 11))
+    (xav-amir-neg-q "air-mir-neg-frame-n22-r9-clobbered-rbp" "xfn_frame_n22_r9_clobbered" 3 t
+      '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (70 9 208) (10 9 0) (5 "e" "rt_unwind_return") (4 9 123)
+        (4 11 2) (71 216 11) (2 10 9 16) (71 224 10) (2 5 9 8) (2 4 9 16) (2 11 9 24) (1 0 7) (60 11)))
     ;; 274. Companion of 63: ... nor at a join where one predecessor lacks the provenance
-    (xav-amir-neg "air-mir-neg-frame-n22-bad-merge-rbp" "xfn_frame_n22_bad_merge" 3 t
-      (list 0 "xfn_frame_n22_bad_merge")
-      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-      (list 10 7 0) (list 5 "e" ".Ln22_bad")
-      (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
-      (list 7 ".Ln22_join")
-      (list 0 ".Ln22_bad")
-      (list 4 9 0)
-      (list 0 ".Ln22_join")
-      (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
-      (list 2 5 9 8) (list 2 4 9 16) (list 2 11 9 24) (list 1 0 7) (list 60 11))
+    (xav-amir-neg-q "air-mir-neg-frame-n22-bad-merge-rbp" "xfn_frame_n22_bad_merge" 3 t
+      '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (10 7 0) (5 "e" ".Ln22_bad") (70 9 208) (10 9 0)
+        (5 "e" "rt_unwind_return") (7 ".Ln22_join") (0 ".Ln22_bad") (4 9 0) (0 ".Ln22_join") (4 11 2) (71 216 11)
+        (2 10 9 16) (71 224 10) (2 5 9 8) (2 4 9 16) (2 11 9 24) (1 0 7) (60 11)))
     ;; 275. rev-3 R30 HIGH-1: lock cmpxchg (74) leaves rax unchanged when [rdi+0]==rax, so frame provenance on rax must stay 'raw
-    (xav-amir-neg "air-mir-neg-r30-h1-cmpxchg-retaddr" "xfn_r30_h1_retaddr" 0 t
-      (list 0 "xfn_r30_h1_retaddr")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 1 0 5) (list 74 7 0 6) (list 3 0 8 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h1-cmpxchg-retaddr" "xfn_r30_h1_retaddr" 0 t '((1 0 5) (74 7 0 6) (3 0 8 7)))
     ;; 276. rev-3 R30 HIGH-1: ... and SIB store via rax after lock cmpxchg is rejected
-    (xav-amir-neg "air-mir-neg-r30-h1-cmpxchg-sib" "xfn_r30_h1_sib" 0 t
-      (list 0 "xfn_r30_h1_sib")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 1 0 5) (list 74 7 0 6) (list 45 0 2 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h1-cmpxchg-sib" "xfn_r30_h1_sib" 0 t '((1 0 5) (74 7 0 6) (45 0 2 7)))
     ;; 277. rev-3 R30 HIGH-1: ... and storing rax (still holding rbp) into a GC slot after lock cmpxchg is rejected
-    (xav-amir-neg "air-mir-neg-r30-h1-cmpxchg-gc-rbp" "xfn_r30_h1_gc_rbp" 1 t
-      (list 0 "xfn_r30_h1_gc_rbp")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
-      (list 1 0 5) (list 74 7 0 6) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h1-cmpxchg-gc-rbp" "xfn_r30_h1_gc_rbp" 1 t
+      '((20 7) (1 0 5) (74 7 0 6) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 278. rev-3 R30 HIGH-1: lock cmpxchg never downgrades non-frame raw rax (vk=2) to any (vk=3) for R1 rooting
-    (xav-amir-neg "air-mir-neg-r30-h1-cmpxchg-raw-r1" "xfn_r30_h1_raw_r1" 1 t
-      (list 0 "xfn_r30_h1_raw_r1")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
-      (list 4 0 1) (list 74 7 0 6) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h1-cmpxchg-raw-r1" "xfn_r30_h1_raw_r1" 1 t
+      '((20 7) (4 0 1) (74 7 0 6) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 279. rev-3 R30 HIGH-2: forging gs:[0] via op 71 cannot turn arbitrary memory into a trusted 'cslot for rbp escape
-    (xav-amir-neg "air-mir-neg-r30-h2-forge-gs0-reg" "xfn_r30_h2_gs0_reg" 0 t
-      (list 0 "xfn_r30_h2_gs0_reg")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 71 0 7) (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 2 1 7 8712) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h2-forge-gs0-reg" "xfn_r30_h2_gs0_reg" 0 t
+      '((71 0 7) (70 2 0) (11 2 8704) (3 2 8 5) (2 1 7 8712) (3 1 8 7)))
     ;; 280. rev-3 R30 HIGH-2: forging gs:[0] via op 150 immediate cannot defeat the gs:[208] catch-chain guard
-    (xav-amir-neg "air-mir-neg-r30-h2-forge-gs0-imm150" "xfn_r30_h2_gs0_imm" 0 t
-      (list 0 "xfn_r30_h2_gs0_imm")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 150 0 12345) (list 70 2 0) (list 11 2 8704) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h2-forge-gs0-imm150" "xfn_r30_h2_gs0_imm" 0 t
+      '((150 0 12345) (70 2 0) (11 2 8704) (71 208 2)))
     ;; 281. rev-3 R30 HIGH-2: unaligned gs:[4] write overlapping gs:[0..8) is rejected
-    (xav-amir-neg "air-mir-neg-r30-h2-unaligned-gs0" "xfn_r30_h2_gs0_unaligned" 0 t
-      (list 0 "xfn_r30_h2_gs0_unaligned")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 71 4 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h2-unaligned-gs0" "xfn_r30_h2_gs0_unaligned" 0 t '((71 4 7)))
     ;; 282. rev-3 R30 HIGH-2: unaligned gs:[204] write overlapping gs:[208..216) is rejected
-    (xav-amir-neg "air-mir-neg-r30-h2-unaligned-gs208" "xfn_r30_h2_gs208_unaligned" 0 t
-      (list 0 "xfn_r30_h2_gs208_unaligned")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 71 204 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h2-unaligned-gs208" "xfn_r30_h2_gs208_unaligned" 0 t '((71 204 7)))
     ;; 283. rev-3 R30 MED-1: running-count frame rejects uncounted GC-slot address formed by mov + sub
-    (xav-amir-neg "air-mir-neg-r30-m1-gcd-mov-sub" "xfn_r30_m1_mov_sub" 2 t
-      (list 0 "xfn_r30_m1_mov_sub")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32) (list 142 5 -24 7)
-      (list 1 6 5) (list 12 6 24) (list 4 7 1) (list 9 "rt_b_list")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-q "air-mir-neg-r30-m1-gcd-mov-sub" "xfn_r30_m1_mov_sub" 2 t
+      '((18 5) (1 5 4) (20 0) (12 4 32) (142 5 -24 7) (1 6 5) (12 6 24) (4 7 1) (9 "rt_b_list") (1 4 5) (19 5) (21)))
     ;; 284. rev-3 R30 MED-1: ... and by mov + sub + add back into the uncounted GC window
-    (xav-amir-neg "air-mir-neg-r30-m1-gcd-mov-add" "xfn_r30_m1_mov_add" 2 t
-      (list 0 "xfn_r30_m1_mov_add")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32) (list 142 5 -24 7)
-      (list 1 6 5) (list 12 6 32) (list 11 6 8) (list 4 7 1) (list 9 "rt_b_list")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-q "air-mir-neg-r30-m1-gcd-mov-add" "xfn_r30_m1_mov_add" 2 t
+      '((18 5) (1 5 4) (20 0) (12 4 32) (142 5 -24 7) (1 6 5) (12 6 32) (11 6 8) (4 7 1) (9 "rt_b_list") (1 4 5)
+        (19 5) (21)))
     ;; 285. rev-3 R30 MED-1: ... and by copying rsp directly when rsp points to an uncounted GC slot
-    (xav-amir-neg "air-mir-neg-r30-m1-gcd-mov-rsp" "xfn_r30_m1_mov_rsp" 2 t
-      (list 0 "xfn_r30_m1_mov_rsp")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16) (list 142 5 -24 7)
-      (list 1 6 4) (list 4 7 1) (list 9 "rt_b_list")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-q "air-mir-neg-r30-m1-gcd-mov-rsp" "xfn_r30_m1_mov_rsp" 2 t
+      '((18 5) (1 5 4) (20 0) (12 4 16) (142 5 -24 7) (1 6 4) (4 7 1) (9 "rt_b_list") (1 4 5) (19 5) (21)))
     ;; 286. rev-3 R30 MED-1: ... and by forming the address while counted then lowering the count before a GC call
-    (xav-amir-neg "air-mir-neg-r30-m1-gcd-lower-count" "xfn_r30_m1_lower_cnt" 2 t
-      (list 0 "xfn_r30_m1_lower_cnt")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-      (list 142 5 -16 7) (list 142 5 -24 7) (list 142 5 -8 2) (list 14 6 5 -24) (list 142 5 -8 0)
-      (list 4 7 1) (list 9 "rt_b_list")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-q "air-mir-neg-r30-m1-gcd-lower-count" "xfn_r30_m1_lower_cnt" 2 t
+      '((18 5) (1 5 4) (20 0) (12 4 32) (142 5 -16 7) (142 5 -24 7) (142 5 -8 2) (14 6 5 -24) (142 5 -8 0) (4 7 1)
+        (9 "rt_b_list") (1 4 5) (19 5) (21)))
     ;; 287. rev-3 R30 LOW-1: reloading rbp from [cslot+8] taints the destination 'raw
-    (xav-amir-neg "air-mir-neg-r30-l1-cslot-rbp-roundtrip" "xfn_r30_l1_cslot_rbp" 0 t
-      (list 0 "xfn_r30_l1_cslot_rbp")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 2 1 2 8) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-l1-cslot-rbp-roundtrip" "xfn_r30_l1_cslot_rbp" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 8 5) (2 1 2 8) (3 1 8 7)))
     ;; 288. rev-3 R30 LOW-1: reloading rsp from [cslot+16] taints the destination 'raw
-    (xav-amir-neg "air-mir-neg-r30-l1-cslot-rsp-roundtrip" "xfn_r30_l1_cslot_rsp" 0 t
-      (list 0 "xfn_r30_l1_cslot_rsp")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 16 4) (list 2 1 2 16) (list 3 1 16 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-l1-cslot-rsp-roundtrip" "xfn_r30_l1_cslot_rsp" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 16 4) (2 1 2 16)
+        (3 1 16 7)))
     ;; 289. rev-3 R30 LOW-1: reloading gs:[224] through a 'tcb base taints the destination 'raw
-    (xav-amir-neg "air-mir-neg-r30-l1-tcb-gs224-roundtrip" "xfn_r30_l1_tcb_224" 0 t
-      (list 0 "xfn_r30_l1_tcb_224")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 14 11 5 16) (list 71 224 11) (list 70 2 0) (list 2 1 2 224) (list 3 1 -8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-l1-tcb-gs224-roundtrip" "xfn_r30_l1_tcb_224" 0 t
+      '((14 11 5 16) (71 224 11) (70 2 0) (2 1 2 224) (3 1 -8 7)))
     ;; 290. rev-3 R30 LOW-1: reloading [tcb+8712] (catch slot 0 rbp) through 'tcb taints the destination 'raw
-    (xav-amir-neg "air-mir-neg-r30-l1-tcb-catch-slot-roundtrip" "xfn_r30_l1_tcb_8712" 0 t
-      (list 0 "xfn_r30_l1_tcb_8712")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 0 0) (list 1 2 0) (list 11 2 8704) (list 3 2 8 5) (list 2 1 0 8712) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r30-l1-tcb-catch-slot-roundtrip" "xfn_r30_l1_tcb_8712" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 0 0) (1 2 0) (11 2 8704) (3 2 8 5) (2 1 0 8712)
+        (3 1 8 7)))))
 
 ;; Negative suite group 21, suite entries 303-322 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-21 () -> list
   (list
     ;; 291. rev-3 R30 LOW-1: loading saved rbp from [cslot+8] into an XMM register is rejected as frame escape
-    (xav-amir-neg "air-mir-neg-r30-l1-cslot-xmm-roundtrip" "xfn_r30_l1_cslot_xmm" 0 t
-      (list 0 "xfn_r30_l1_cslot_xmm")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 95 0 2 8) (list 80 1 0) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-l1-cslot-xmm-roundtrip" "xfn_r30_l1_cslot_xmm" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 8 5) (95 0 2 8) (80 1 0)
+        (3 1 8 7)))
     ;; 292. rev-3 R30 MED-1: running-count frame rejects unknown-offset ALU frame address in arg reg at GC call
-    (xav-amir-neg "air-mir-neg-r30-m1-gcd-alu-sub" "xfn_r30_m1_alu_sub" 2 t
-      (list 0 "xfn_r30_m1_alu_sub")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32) (list 142 5 -24 7)
-      (list 1 6 5) (list 4 1 24) (list 24 6 1) (list 4 7 1) (list 9 "rt_b_list")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-q "air-mir-neg-r30-m1-gcd-alu-sub" "xfn_r30_m1_alu_sub" 2 t
+      '((18 5) (1 5 4) (20 0) (12 4 32) (142 5 -24 7) (1 6 5) (4 1 24) (24 6 1) (4 7 1) (9 "rt_b_list") (1 4 5)
+        (19 5) (21)))
     ;; 293. rev-3 R30 MED-1: ... and via lea-sib from rbp into arg reg at GC call while GC slots remain uncounted
-    (xav-amir-neg "air-mir-neg-r30-m1-gcd-lea-sib" "xfn_r30_m1_lea_sib" 2 t
-      (list 0 "xfn_r30_m1_lea_sib")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32) (list 142 5 -24 7)
-      (list 4 1 0) (list 148 6 5 1 1 -24) (list 4 7 1) (list 9 "rt_b_list")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-q "air-mir-neg-r30-m1-gcd-lea-sib" "xfn_r30_m1_lea_sib" 2 t
+      '((18 5) (1 5 4) (20 0) (12 4 32) (142 5 -24 7) (4 1 0) (148 6 5 1 1 -24) (4 7 1) (9 "rt_b_list") (1 4 5)
+        (19 5) (21)))
     ;; 294. rev-3 R33 HIGH-1: `add`-laundered TC base cannot forge gs:[0], escape rbp, overwrite the return address
-    (xav-amir-neg "air-mir-neg-r33-h1-add-gs0-retaddr" "xfn_r33_294" 0 t
-      (list 0 "xfn_r33_294")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 11 2 8) (list 3 2 -8 7) (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 2 1 7 8712) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-h1-add-gs0-retaddr" "xfn_r33_294" 0 t
+      '((70 2 0) (11 2 8) (3 2 -8 7) (70 2 0) (11 2 8704) (3 2 8 5) (2 1 7 8712) (3 1 8 7)))
     ;; 295. rev-3 R33 HIGH-1: ... nor install a forged catch record as gs:[208]
-    (xav-amir-neg "air-mir-neg-r33-h1-add-gs208-chain" "xfn_r33_295" 0 t
-      (list 0 "xfn_r33_295")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 11 2 8) (list 3 2 -8 7) (list 70 2 0) (list 11 2 8704) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-h1-add-gs208-chain" "xfn_r33_295" 0 t
+      '((70 2 0) (11 2 8) (3 2 -8 7) (70 2 0) (11 2 8704) (71 208 2)))
     ;; 296. rev-3 R33 HIGH-1: `tcb + 208` cannot write gs:[208] without touching gs:[0]
-    (xav-amir-neg "air-mir-neg-r33-h1-add-gs208-direct" "xfn_r33_296" 0 t
-      (list 0 "xfn_r33_296")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 11 2 208) (list 3 2 0 7) (list 70 2 208) (list 14 1 2 32) (list 3 1 8 5)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-h1-add-gs208-direct" "xfn_r33_296" 0 t
+      '((70 2 0) (11 2 208) (3 2 0 7) (70 2 208) (14 1 2 32) (3 1 8 5)))
     ;; 297. rev-3 R33 HIGH-1: `sub` keeps the exact TC offset, so `[tcb-16+16]` is still gs:[0]
-    (xav-amir-neg "air-mir-neg-r33-h1-sub-gs0" "xfn_r33_297" 0 t
-      (list 0 "xfn_r33_297")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 12 2 16) (list 3 2 16 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-h1-sub-gs0" "xfn_r33_297" 0 t '((70 2 0) (12 2 16) (3 2 16 7)))
     ;; 298. rev-3 R33 HIGH-1: `cmovcc` joins TC provenance, so a conditional copy of the TC base stays tracked
-    (xav-amir-neg "air-mir-neg-r33-h1-cmov-gs0" "xfn_r33_298" 0 t
-      (list 0 "xfn_r33_298")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 76 "e" 1 2) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-h1-cmov-gs0" "xfn_r33_298" 0 t '((70 2 0) (76 "e" 1 2) (3 1 0 7)))
     ;; 299. rev-3 R33 HIGH-1: `lea` moves the TC offset, so `[tcb+8-8]` is still gs:[0]
-    (xav-amir-neg "air-mir-neg-r33-h1-lea-gs0" "xfn_r33_299" 0 t
-      (list 0 "xfn_r33_299")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 14 1 2 8) (list 3 1 -8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-h1-lea-gs0" "xfn_r33_299" 0 t '((70 2 0) (14 1 2 8) (3 1 -8 7)))
     ;; 300. rev-3 R33 LOW-1: a saved rbp reloaded through a laundered `cslot + 8` pointer is a frame address
-    (xav-amir-neg "air-mir-neg-r33-l1-cslot-laundered-reload" "xfn_r33_300" 0 t
-      (list 0 "xfn_r33_300")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 11 2 8) (list 2 1 2 0) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-l1-cslot-laundered-reload" "xfn_r33_300" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 8 5) (11 2 8) (2 1 2 0)
+        (3 1 8 7)))
     ;; 301. a CFG join of the TC base with an untracked value is a TC pointer of unknown offset
-    (xav-amir-neg "air-mir-neg-r33-tc-join-launder" "xfn_r33_301" 0 t
-      (list 0 "xfn_r33_301")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 1 2 6) (list 10 7 0) (list 5 "e" 9) (list 70 2 0) (list 0 9) (list 3 2 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-join-launder" "xfn_r33_301" 0 t
+      '((1 2 6) (10 7 0) (5 "e" 9) (70 2 0) (0 9) (3 2 0 7)))
     ;; 302. reloading the TC self-pointer `[tcb+0]` yields a TC pointer, not an untracked word
-    (xav-amir-neg "air-mir-neg-r33-tc-self-ptr-reload" "xfn_r33_302" 0 t
-      (list 0 "xfn_r33_302")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 2 1 2 0) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-self-ptr-reload" "xfn_r33_302" 0 t '((70 2 0) (2 1 2 0) (3 1 0 7)))
     ;; 303. reloading the catch chain through `[tcb+208]` yields a TC pointer
-    (xav-amir-neg "air-mir-neg-r33-tc-gs208-reload-via-tcb" "xfn_r33_303" 0 t
-      (list 0 "xfn_r33_303")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 2 1 2 208) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-gs208-reload-via-tcb" "xfn_r33_303" 0 t '((70 2 0) (2 1 2 208) (3 1 8 7)))
     ;; 304. register-register ALU arithmetic on the TC base yields a TC pointer of unknown offset
-    (xav-amir-neg "air-mir-neg-r33-tc-alu-rr" "xfn_r33_304" 0 t
-      (list 0 "xfn_r33_304")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 4 1 8) (list 23 2 1) (list 3 2 -8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-alu-rr" "xfn_r33_304" 0 t '((70 2 0) (4 1 8) (23 2 1) (3 2 -8 7)))
     ;; 305. the TC base may not round-trip through an XMM register
-    (xav-amir-neg "air-mir-neg-r33-tc-xmm-roundtrip" "xfn_r33_305" 0 t
-      (list 0 "xfn_r33_305")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 79 0 2) (list 80 1 0) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-xmm-roundtrip" "xfn_r33_305" 0 t '((70 2 0) (79 0 2) (80 1 0) (3 1 0 7)))
     ;; 306. loading the TC self-pointer word into an XMM register is rejected
-    (xav-amir-neg "air-mir-neg-r33-tc-xmm-load-gs0" "xfn_r33_306" 0 t
-      (list 0 "xfn_r33_306")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 95 0 2 0) (list 80 1 0) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-xmm-load-gs0" "xfn_r33_306" 0 t '((70 2 0) (95 0 2 0) (80 1 0) (3 1 0 7)))
     ;; 307. an unaligned gs: load overlapping gs:[0] (rebuilt by a shift) is a TC pointer of unknown offset
-    (xav-amir-neg "air-mir-neg-r33-tc-unaligned-gs-load" "xfn_r33_307" 0 t
-      (list 0 "xfn_r33_307")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 1) (list 31 1 8) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-unaligned-gs-load" "xfn_r33_307" 0 t '((70 1 1) (31 1 8) (3 1 0 7)))
     ;; 308. a partial load of the TC self-pointer word is a TC pointer of unknown offset
-    (xav-amir-neg "air-mir-neg-r33-tc-partial-load" "xfn_r33_308" 0 t
-      (list 0 "xfn_r33_308")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 135 1 2 0) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-partial-load" "xfn_r33_308" 0 t '((70 2 0) (135 1 2 0) (3 1 0 7)))
     ;; 309. the TC base may not round-trip through a frame slot
-    (xav-amir-neg "air-mir-neg-r33-tc-spill-roundtrip" "xfn_r33_309" 0 t
-      (list 0 "xfn_r33_309")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 20 7) (list 70 2 0) (list 3 5 -16 2) (list 2 1 5 -16) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-spill-roundtrip" "xfn_r33_309" 0 t
+      '((20 7) (70 2 0) (3 5 -16 2) (2 1 5 -16) (3 1 0 7)))
     ;; 310. the TC base may not round-trip through push/pop
-    (xav-amir-neg "air-mir-neg-r33-tc-push-roundtrip" "xfn_r33_310" 0 t
-      (list 0 "xfn_r33_310")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 18 2) (list 19 1) (list 3 1 0 7)
-      (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-push-roundtrip" "xfn_r33_310" 0 t '((70 2 0) (18 2) (19 1) (3 1 0 7)))))
 
 ;; Negative suite group 22, suite entries 323-341 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-22 () -> list
   (list
     ;; 311. an indexed store through the TC base is rejected
-    (xav-amir-neg "air-mir-neg-r33-tc-sib-store" "xfn_r33_311" 0 t
-      (list 0 "xfn_r33_311")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 4 1 0) (list 45 2 1 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-sib-store" "xfn_r33_311" 0 t '((70 2 0) (4 1 0) (45 2 1 7)))
     ;; 312. a TC pointer may not be handed to a syscall
-    (xav-amir-neg "air-mir-neg-r33-tc-syscall-arg" "xfn_r33_312" 0 t
-      (list 0 "xfn_r33_312")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 6 0) (list 4 0 0) (list 4 7 0) (list 4 2 8) (list 53)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-syscall-arg" "xfn_r33_312" 0 t '((70 6 0) (4 0 0) (4 7 0) (4 2 8) (53)))
     ;; 313. `rep movs` may not copy out of the thread context
-    (xav-amir-neg "air-mir-neg-r33-tc-rep-movs" "xfn_r33_313" 0 t
-      (list 0 "xfn_r33_313")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 6 0) (list 4 7 4096) (list 4 1 1) (list 54)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-rep-movs" "xfn_r33_313" 0 t '((70 6 0) (4 7 4096) (4 1 1) (54)))
     ;; 314. `lock cmpxchg` keeps a TC-derived rax 'raw (it may stay unchanged)
-    (xav-amir-neg "air-mir-neg-r33-tc-cmpxchg-rax" "xfn_r33_314" 0 t
-      (list 0 "xfn_r33_314")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 0 0) (list 74 7 0 6) (list 3 0 0 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tc-cmpxchg-rax" "xfn_r33_314" 0 t '((70 0 0) (74 7 0 6) (3 0 0 7)))
     ;; 315. the free catch record may receive only rbp as its saved rbp
-    (xav-amir-neg "air-mir-neg-r33-cslot-forged-rbp" "xfn_r33_315" 0 t
-      (list 0 "xfn_r33_315")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 8 7) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-cslot-forged-rbp" "xfn_r33_315" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 8 7) (71 208 2)))
     ;; 316. ... and only rsp as its saved rsp
-    (xav-amir-neg "air-mir-neg-r33-cslot-forged-rsp" "xfn_r33_316" 0 t
-      (list 0 "xfn_r33_316")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 3 2 16 7) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-cslot-forged-rsp" "xfn_r33_316" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 8 5) (3 2 16 7) (71 208 2)))
     ;; 317. ... and only the exact catch chain top as its prev link
-    (xav-amir-neg "air-mir-neg-r33-cslot-forged-prev" "xfn_r33_317" 0 t
-      (list 0 "xfn_r33_317")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 7) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-cslot-forged-prev" "xfn_r33_317" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 7) (71 208 2)))
     ;; 318. a write below the free slot (into the active record) is rejected
-    (xav-amir-neg "air-mir-neg-r33-cslot-active-record" "xfn_r33_318" 0 t
-      (list 0 "xfn_r33_318")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 14 2 1 32) (list 3 2 -24 7)
-      (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-cslot-active-record" "xfn_r33_318" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (3 2 -24 7) (1 4 5) (19 5) (21) (0 9)))
     ;; 319. a write through the active catch record pointer is rejected
-    (xav-amir-neg "air-mir-neg-r33-ctop-write" "xfn_r33_319" 0 t
-      (list 0 "xfn_r33_319")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-ctop-write" "xfn_r33_319" 0 t '((70 1 208) (3 1 8 7)))
     ;; 320. a write into the catch-record stack through gs:[0] is rejected
-    (xav-amir-neg "air-mir-neg-r33-tcb-catch-stack-write" "xfn_r33_320" 0 t
-      (list 0 "xfn_r33_320")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 3 2 8712 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-tcb-catch-stack-write" "xfn_r33_320" 0 t '((70 2 0) (3 2 8712 7)))
     ;; 321. `tcb + 8704` is the free slot only on the zero edge of a gs:[208] test
-    (xav-amir-neg "air-mir-neg-r33-unproven-slot-install" "xfn_r33_321" 0 t
-      (list 0 "xfn_r33_321")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 2 0) (list 11 2 8704) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-unproven-slot-install" "xfn_r33_321" 0 t '((70 2 0) (11 2 8704) (71 208 2)))
     ;; 322. a saved rbp reloaded from the active catch record is a frame address
-    (xav-amir-neg "air-mir-neg-r33-ctop-saved-rbp-reload" "xfn_r33_322" 0 t
-      (list 0 "xfn_r33_322")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 2 2 1 8) (list 3 2 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-ctop-saved-rbp-reload" "xfn_r33_322" 0 t '((70 1 208) (2 2 1 8) (3 2 8 7)))
     ;; 323. after gs:[208] changes, an old chain top no longer yields the free slot `ctop + 32`
-    (xav-amir-neg "air-mir-neg-r33-stale-ctop-slot" "xfn_r33_323" 0 t
-      (list 0 "xfn_r33_323")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0)
-      (list 71 208 2) (list 14 8 1 32) (list 71 208 8)
-      (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r33-stale-ctop-slot" "xfn_r33_323" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1)
+        (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (14 8 1 32) (71 208 8) (1 4 5) (19 5) (21) (0 12)
+        (9 "rt_type_err")))
     ;; 324. after gs:[208] changes, a zero test of the old chain top no longer proves the chain empty
-    (xav-amir-neg "air-mir-neg-r33-stale-cempty-proof" "xfn_r33_324" 0 t
-      (list 0 "xfn_r33_324")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0)
-      (list 71 208 2) (list 10 1 0) (list 5 "e" 10) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5)
-      (list 19 5) (list 21) (list 0 10) (list 70 2 0)
-      (list 11 2 8704) (list 71 208 2) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r33-stale-cempty-proof" "xfn_r33_324" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1)
+        (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (10 1 0) (5 "e" 10) (70 11 208) (2 11 11 0) (71 208 11)
+        (1 4 5) (19 5) (21) (0 10) (70 2 0) (11 2 8704) (71 208 2) (1 4 5) (19 5) (21) (0 12) (9 "rt_type_err")))
     ;; 325. ... and only a local code label (lea-rip in the block) as its handler, never an arbitrary word
-    (xav-amir-neg "air-mir-neg-r33-cslot-forged-handler" "xfn_r33_325" 0 t
-      (list 0 "xfn_r33_325")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 3 2 24 7) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-cslot-forged-handler" "xfn_r33_325" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 24 7) (71 208 2)))
     ;; 326. ... nor another function's address, which no catch edge verifies
-    (xav-amir-neg "air-mir-neg-r33-cslot-handler-not-local" "xfn_r33_326" 0 t
-      (list 0 "xfn_r33_326")
-      (list 18 5) (list 1 5 4) (list 20 0)
-      (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9)
-      (list 70 2 0) (list 11 2 8704) (list 15 0 "xfn:other") (list 3 2 24 0) (list 71 208 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r33-cslot-handler-not-local" "xfn_r33_326" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (15 0 "xfn:other") (3 2 24 0)
+        (71 208 2)))
     ;; 327. rev-1 R48 HIGH-1: `sete dl` keeps bits 8..63 of a TC base (page aligned, so the value is unchanged), which
     ;;      stays a TC pointer: no gs:[0] forgery, rbp escape or return-address overwrite
-    (xav-amir-neg "air-mir-neg-r48-h1-setcc-tc-retaddr" "xfn_r48_327" 0 t
-      (list 0 "xfn_r48_327")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 28 2 2) (list 140 "e" 2) (list 3 2 0 7) (list 70 1 208)
-      (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704)
-      (list 3 2 8 5) (list 2 1 7 8712) (list 3 1 8 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-setcc-tc-retaddr" "xfn_r48_327" 0 t
+      '((70 2 0) (28 2 2) (140 "e" 2) (3 2 0 7) (70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0)
+        (11 2 8704) (3 2 8 5) (2 1 7 8712) (3 1 8 7)))
     ;; 328. ... nor does `sete dl` on an rbp copy plus bit tests and immediate adds rebuild an untracked rbp
-    (xav-amir-neg "air-mir-neg-r48-h1-setcc-frame-bits" "xfn_r48_328" 0 t
-      (list 0 "xfn_r48_328")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 1 2 5) (list 28 2 2) (list 140 "e" 2) (list 13 5 16) (list 5 "e" 10)
-      (list 11 2 16) (list 0 10) (list 13 5 32) (list 5 "e" 11) (list 11 2 32) (list 0 11) (list 13 5 64)
-      (list 5 "e" 12) (list 11 2 64) (list 0 12) (list 13 5 128) (list 5 "e" 13) (list 11 2 128) (list 0 13)
-      (list 3 2 8 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-setcc-frame-bits" "xfn_r48_328" 0 t
+      '((1 2 5) (28 2 2) (140 "e" 2) (13 5 16) (5 "e" 10) (11 2 16) (0 10) (13 5 32) (5 "e" 11) (11 2 32) (0 11)
+        (13 5 64) (5 "e" 12) (11 2 64) (0 12) (13 5 128) (5 "e" 13) (11 2 128) (0 13) (3 2 8 7)))
     ;; 329. ... nor launder the saved rbp reloaded from the free catch record
-    (xav-amir-neg "air-mir-neg-r48-h1-setcc-cslot-reload" "xfn_r48_329" 0 t
-      (list 0 "xfn_r48_329")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
-      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 8 5) (list 2 1 2 8) (list 28 1 1) (list 140 "e" 1)
-      (list 3 1 8 7) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-setcc-cslot-reload" "xfn_r48_329" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 8 5) (2 1 2 8) (28 1 1)
+        (140 "e" 1) (3 1 8 7)))))
 
 ;; Negative suite group 23, suite entries 342-362 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-23 () -> list
   (list
     ;; 330. setcc without the movzx of the same register leaves a TC pointer, so it cannot be spilled
-    (xav-amir-neg "air-mir-neg-r48-h1-setcc-tc-spill" "xfn_r48_330" 0 t
-      (list 0 "xfn_r48_330")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 20 7) (list 70 2 0) (list 10 7 0) (list 140 "e" 2) (list 3 5 -16 2)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-setcc-tc-spill" "xfn_r48_330" 0 t
+      '((20 7) (70 2 0) (10 7 0) (140 "e" 2) (3 5 -16 2)))
     ;; 331. ... and only an adjacent same-block `movzx` makes it 0/1 (a label in between keeps the TC provenance)
-    (xav-amir-neg "air-mir-neg-r48-h1-setcc-movzx-split" "xfn_r48_331" 0 t
-      (list 0 "xfn_r48_331")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 20 7) (list 70 2 0) (list 10 7 0) (list 140 "e" 2) (list 0 10)
-      (list 141 2) (list 3 5 -16 2) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-setcc-movzx-split" "xfn_r48_331" 0 t
+      '((20 7) (70 2 0) (10 7 0) (140 "e" 2) (0 10) (141 2) (3 5 -16 2)))
     ;; 332. bsf with a zero source leaves its destination unchanged: a TC base survives it
-    (xav-amir-neg "air-mir-neg-r48-h1-bsf-zero-keeps-tc" "xfn_r48_332" 0 t
-      (list 0 "xfn_r48_332")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 163 1 1) (list 78 2 1) (list 3 2 0 7) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-bsf-zero-keeps-tc" "xfn_r48_332" 0 t '((70 2 0) (163 1 1) (78 2 1) (3 2 0 7)))
     ;; 333. ... and so does an rbp copy through bsr
-    (xav-amir-neg "air-mir-neg-r48-h1-bsr-zero-keeps-rbp" "xfn_r48_333" 0 t
-      (list 0 "xfn_r48_333")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 1 2 5) (list 163 1 1) (list 139 2 1) (list 3 2 8 7) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-bsr-zero-keeps-rbp" "xfn_r48_333" 0 t
+      '((1 2 5) (163 1 1) (139 2 1) (3 2 8 7)))
     ;; 334. ... and `cmove d, d` after bsr overwrites nothing
-    (xav-amir-neg "air-mir-neg-r48-h1-bsr-cmove-self" "xfn_r48_334" 0 t
-      (list 0 "xfn_r48_334")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 163 1 1) (list 139 2 1) (list 76 "e" 2 2)
-      (list 3 2 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-bsr-cmove-self" "xfn_r48_334" 0 t
+      '((70 2 0) (163 1 1) (139 2 1) (76 "e" 2 2) (3 2 0 7)))
     ;; 335. ... nor does `cmovne` (it moves only when bsf/bsr wrote)
-    (xav-amir-neg "air-mir-neg-r48-h1-bsr-cmovne" "xfn_r48_335" 0 t
-      (list 0 "xfn_r48_335")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 163 1 1) (list 4 11 1) (list 139 2 1)
-      (list 76 "ne" 2 11) (list 3 2 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h1-bsr-cmovne" "xfn_r48_335" 0 t
+      '((70 2 0) (163 1 1) (4 11 1) (139 2 1) (76 "ne" 2 11) (3 2 0 7)))
     ;; 336. rev-1 R48 HIGH-2: a direct gs: store into the catch-record stack cannot forge a prev link and then
     ;;      gs:[208]
-    (xav-amir-neg "air-mir-neg-r48-h2-gs-catch-stack-chain" "xfn_r48_336" 0 t
-      (list 0 "xfn_r48_336")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
-      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 71 8704 7) (list 71 208 2) (list 70 1 208)
-      (list 2 1 1 0) (list 71 208 1) (list 70 1 208) (list 14 2 1 32) (list 3 2 8 5) (list 2 0 7 40) (list 3 0 8 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h2-gs-catch-stack-chain" "xfn_r48_336" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (71 8704 7) (71 208 2)
+        (70 1 208) (2 1 1 0) (71 208 1) (70 1 208) (14 2 1 32) (3 2 8 5) (2 0 7 40) (3 0 8 7)))
     ;; 337. ... nor overwrite an active record's saved rbp, rsp and handler
-    (xav-amir-neg "air-mir-neg-r48-h2-gs-catch-frame-hijack" "xfn_r48_337" 0 t
-      (list 0 "xfn_r48_337")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 71 8712 7) (list 71 8720 7) (list 71 8728 7) (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h2-gs-catch-frame-hijack" "xfn_r48_337" 0 t
+      '((71 8712 7) (71 8720 7) (71 8728 7)))
     ;; 338. ... nor write below the TC block
-    (xav-amir-neg "air-mir-neg-r48-h2-gs-below-tc" "xfn_r48_338" 0 t
-      (list 0 "xfn_r48_338")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 71 -16 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h2-gs-below-tc" "xfn_r48_338" 0 t '((71 -16 7)))
     ;; 339. ... nor (op 150) above it
-    (xav-amir-neg "air-mir-neg-r48-h2-gsi-above-tc" "xfn_r48_339" 0 t
-      (list 0 "xfn_r48_339")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200000 0) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h2-gsi-above-tc" "xfn_r48_339" 0 t '((150 200000 0)))
     ;; 340. ... nor into the runtime's overflow catch records gs:[66624..69632)
-    (xav-amir-neg "air-mir-neg-r48-h2-gs-overflow-records" "xfn_r48_340" 0 t
-      (list 0 "xfn_r48_340")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 71 66632 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h2-gs-overflow-records" "xfn_r48_340" 0 t '((71 66632 7)))
     ;; 341. rev-1 R48 HIGH-3: the saved rsp must be the rsp of the handler lea-rip whose catch edge verifies the
     ;;      handler
-    (xav-amir-neg "air-mir-neg-r48-h3-catch-rsp-desync" "xfn_r48_341" 0 t
-      (list 0 "xfn_r48_341")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
-      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 12 4 64) (list 15 0 12) (list 11 4 64) (list 3 2 0 1)
-      (list 3 2 8 5) (list 3 2 16 4) (list 3 2 24 0) (list 71 208 2) (list 9 "rt_type_err") (list 1 4 5) (list 19 5)
-      (list 21) (list 0 12) (list 3 4 16 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-catch-rsp-desync" "xfn_r48_341" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (12 4 64) (15 0 12) (11 4 64)
+        (3 2 0 1) (3 2 8 5) (3 2 16 4) (3 2 24 0) (71 208 2) (9 "rt_type_err") (1 4 5) (19 5) (21) (0 12) (3 4 16 7)))
     ;; 342. ... also when rsp moves between the rsp field and an adjacent lea-rip + handler store
-    (xav-amir-neg "air-mir-neg-r48-h3-catch-rsp-desync-adj" "xfn_r48_342" 0 t
-      (list 0 "xfn_r48_342")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
-      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 12 4 64)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 9 "rt_type_err") (list 1 4 5) (list 19 5) (list 21)
-      (list 0 12) (list 3 4 16 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-catch-rsp-desync-adj" "xfn_r48_342" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (12 4 64) (15 0 12) (3 2 24 0) (71 208 2) (9 "rt_type_err") (1 4 5) (19 5) (21) (0 12) (3 4 16 7)))
     ;; 343. ... and gs:[208] takes the free record only after its four fields were written
-    (xav-amir-neg "air-mir-neg-r48-h3-uninit-record-install" "xfn_r48_343" 0 t
-      (list 0 "xfn_r48_343")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
-      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 71 208 2) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-uninit-record-install" "xfn_r48_343" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (71 208 2)))
     ;; 344. ... the handler included
-    (xav-amir-neg "air-mir-neg-r48-h3-record-no-handler" "xfn_r48_344" 0 t
-      (list 0 "xfn_r48_344")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 1 4 5) (list 19 5)
-      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 71 208 2) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-record-no-handler" "xfn_r48_344" 0 t
+      '((70 1 208) (10 1 0) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (71 208 2)))
     ;; 345. a record may be written only into a slot proven inside the catch-record stack, and a push loop without the
     ;;      depth check, which would run into gs:[63392..), never pops what it pushes: the catch stack it installs
     ;;      differs at the loop head
-    (xav-amir-neg "air-mir-neg-r48-h3-catch-depth-loop" "xfn_r48_345" 0 t
-      (list 0 "xfn_r48_345")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 0 10) (list 70 1 208) (list 10 1 0) (list 5 "e" 11) (list 14 2 1 32)
-      (list 7 12) (list 0 11) (list 70 2 0) (list 11 2 8704) (list 0 12) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 13) (list 3 2 24 0) (list 71 208 2) (list 7 10) (list 0 13) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r48-h3-catch-depth-loop" "xfn_r48_345" 0 t
+      '((18 5) (1 5 4) (20 0) (0 10) (70 1 208) (10 1 0) (5 "e" 11) (14 2 1 32) (7 12) (0 11) (70 2 0) (11 2 8704)
+        (0 12) (3 2 0 1) (3 2 8 5) (3 2 16 4) (15 0 13) (3 2 24 0) (71 208 2) (7 10) (0 13) (9 "rt_type_err")))
     ;; 346. ... and so would one push from inside an actor (gs:[208] at the stack end): the non-empty edge of the
     ;;      emptiness test makes `ctop + 32` the free slot, but only the depth check proves it inside the stack
-    (xav-amir-neg "air-mir-neg-r48-h3-catch-depth-single" "xfn_r48_346" 0 t
-      (list 0 "xfn_r48_346")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 14) (list 14 2 1 32) (list 3 2 0 1)
-      (list 3 2 8 5) (list 3 2 16 4) (list 15 0 13) (list 3 2 24 0) (list 71 208 2) (list 9 "rt_type_err") (list 0 13)
-      (list 9 "rt_type_err") (list 0 14) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r48-h3-catch-depth-single" "xfn_r48_346" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 14) (14 2 1 32) (3 2 0 1) (3 2 8 5) (3 2 16 4) (15 0 13)
+        (3 2 24 0) (71 208 2) (9 "rt_type_err") (0 13) (9 "rt_type_err") (0 14) (9 "rt_type_err")))
     ;; 347. `ctop + 32` on the proven-empty edge is no free slot
-    (xav-amir-neg "air-mir-neg-r48-h3-ctop32-empty-chain" "xfn_r48_347" 0 t
-      (list 0 "xfn_r48_347")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "ne" 9) (list 14 2 1 32)
-      (list 3 2 0 1) (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-ctop32-empty-chain" "xfn_r48_347" 0 t
+      '((70 1 208) (10 1 0) (5 "ne" 9) (14 2 1 32) (3 2 0 1) (1 4 5) (19 5) (21) (0 9)))
     ;; 348. an unwind keeps rbx as the thrower left it: a TC base copied into rbx after the handler lea-rip is no
     ;;      untracked register in the handler
-    (xav-amir-neg "air-mir-neg-r48-h3-handler-rbx-tc" "xfn_r48_348" 1 t
-      (list 0 "xfn_r48_348")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 2 3 5 -16)
-      (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5)
-      (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 3 0) (list 9 "rt_type_err") (list 0 12)
-      (list 3 3 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-handler-rbx-tc" "xfn_r48_348" 1 t
+      '((18 3) (70 1 208) (10 1 0) (5 "e" 9) (2 3 5 -16) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1)
+        (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (70 3 0) (9 "rt_type_err") (0 12) (3 3 0 7) (2 3 5 -16)))
     ;; 349. ... nor an rbp copy
-    (xav-amir-neg "air-mir-neg-r48-h3-handler-rbx-rbp" "xfn_r48_349" 1 t
-      (list 0 "xfn_r48_349")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 18 3) (list 70 1 208) (list 10 1 0) (list 5 "e" 9) (list 2 3 5 -16)
-      (list 1 4 5) (list 19 5) (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5)
-      (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 1 3 5) (list 9 "rt_type_err") (list 0 12)
-      (list 3 3 8 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-handler-rbx-rbp" "xfn_r48_349" 1 t
+      '((18 3) (70 1 208) (10 1 0) (5 "e" 9) (2 3 5 -16) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1)
+        (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (1 3 5) (9 "rt_type_err") (0 12) (3 3 8 7) (2 3 5 -16)))
     ;; 350. ... and the handler may not root it across a GC call before reloading it
-    (xav-amir-neg "air-mir-neg-r48-h3-handler-rbx-root" "xfn_r48_350" 3 t
-      (list 0 "xfn_r48_350")
-      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 70 1 208) (list 10 1 0)
-      (list 5 "e" 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
-      (list 3 2 24 0) (list 71 208 2) (list 9 "rt_b_cons") (list 70 11 208) (list 2 11 11 0) (list 71 208 11)
-      (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32)
-      (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 2 14 5 -24)
-      (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-handler-rbx-root" "xfn_r48_350" 3 t
+      '((18 3) (18 14) (18 15) (70 1 208) (10 1 0) (5 "e" 9) (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5)
+        (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1) (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2)
+        (9 "rt_b_cons") (70 11 208) (2 11 11 0) (71 208 11) (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5)
+        (21) (0 12) (4 6 7) (9 "rt_b_cons") (2 3 5 -16) (2 14 5 -24) (2 15 5 -32)))))
 
 ;; Negative suite group 24, suite entries 363-388 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-24 () -> list
   (list
     ;; 351. ... nor return without restoring rbx/r14/r15
-    (xav-amir-neg "air-mir-neg-r48-h3-handler-ret-dirty" "xfn_r48_351" 3 t
-      (list 0 "xfn_r48_351")
-      (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15) (list 70 1 208) (list 10 1 0)
-      (list 5 "e" 9) (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32) (list 1 4 5) (list 19 5) (list 21)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
-      (list 3 2 24 0) (list 71 208 2) (list 9 "rt_b_cons") (list 70 11 208) (list 2 11 11 0) (list 71 208 11)
-      (list 2 3 5 -16) (list 2 14 5 -24) (list 2 15 5 -32)
-      (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h3-handler-ret-dirty" "xfn_r48_351" 3 t
+      '((18 3) (18 14) (18 15) (70 1 208) (10 1 0) (5 "e" 9) (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5)
+        (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1) (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2)
+        (9 "rt_b_cons") (70 11 208) (2 11 11 0) (71 208 11) (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5)
+        (21) (0 12)))
     ;; 352. rev-1 R48 HIGH-4: a mv-count write through the TC base forgets the multi-value proofs, so the cmovle clamp
     ;;      cannot retag raw rdx
-    (xav-amir-neg "air-mir-neg-r48-h4-tcb-mv-count" "xfn_r48_352" 2 t
-      (list 0 "xfn_r48_352")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64) (list 4 7 0) (list 9 "rt_b_funcall") (list 4 6 7)
-      (list 70 10 0) (list 142 10 216 4) (list 70 10 224) (list 22 10 4) (list 5 "ne" 9) (list 70 11 216)
-      (list 10 11 1) (list 76 "le" 2 6) (list 1 3 2) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h4-tcb-mv-count" "xfn_r48_352" 2 t
+      '((18 3) (20 7) (12 4 64) (4 7 0) (9 "rt_b_funcall") (4 6 7) (70 10 0) (142 10 216 4) (70 10 224) (22 10 4)
+        (5 "ne" 9) (70 11 216) (10 11 1) (76 "le" 2 6) (1 3 2) (9 "rt_b_cons") (0 9) (2 3 5 -16)))
     ;; 353. ... and so does an xchg into it
-    (xav-amir-neg "air-mir-neg-r48-h4-tcb-mv-xchg" "xfn_r48_353" 2 t
-      (list 0 "xfn_r48_353")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64) (list 4 7 0) (list 9 "rt_b_funcall") (list 4 6 7)
-      (list 70 10 0) (list 4 9 4) (list 73 10 216 9) (list 70 10 224) (list 22 10 4) (list 5 "ne" 9) (list 70 11 216)
-      (list 10 11 1) (list 76 "le" 2 6) (list 1 3 2) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h4-tcb-mv-xchg" "xfn_r48_353" 2 t
+      '((18 3) (20 7) (12 4 64) (4 7 0) (9 "rt_b_funcall") (4 6 7) (70 10 0) (4 9 4) (73 10 216 9) (70 10 224)
+        (22 10 4) (5 "ne" 9) (70 11 216) (10 11 1) (76 "le" 2 6) (1 3 2) (9 "rt_b_cons") (0 9) (2 3 5 -16)))
     ;; 354. rev-1 R48 HIGH-5: the xa-try / sandbox unwind record gs:[344..400) holds stack addresses: a loaded saved
     ;;      rbp is a frame address
-    (xav-amir-neg "air-mir-neg-r48-h5-load-sb-rbp" "xfn_r48_354" 0 t
-      (list 0 "xfn_r48_354")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 344) (list 3 1 8 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-load-sb-rbp" "xfn_r48_354" 0 t '((70 1 344) (3 1 8 7)))
     ;; 355. ... and so is the saved rsp read through the TC base
-    (xav-amir-neg "air-mir-neg-r48-h5-load-sb-rsp-tcb" "xfn_r48_355" 0 t
-      (list 0 "xfn_r48_355")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 2 1 2 352) (list 3 1 0 7) (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-load-sb-rsp-tcb" "xfn_r48_355" 0 t '((70 2 0) (2 1 2 352) (3 1 0 7)))
     ;; 356. ... which no TC-base store may overwrite
-    (xav-amir-neg "air-mir-neg-r48-h5-tcb-sb-record" "xfn_r48_356" 0 t
-      (list 0 "xfn_r48_356")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 3 2 344 7) (list 3 2 352 7) (list 3 2 360 7)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-tcb-sb-record" "xfn_r48_356" 0 t
+      '((70 2 0) (3 2 344 7) (3 2 352 7) (3 2 360 7)))
     ;; 357. ... nor a direct gs: store (the rt_sb_longjmp handler rip)
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-sb-handler" "xfn_r48_357" 0 t
-      (list 0 "xfn_r48_357")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 71 360 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-sb-handler" "xfn_r48_357" 0 t '((71 360 7)))
     ;; 358. ... whose saved rbx may hold a frame address too
-    (xav-amir-neg "air-mir-neg-r48-h5-load-sb-rbx" "xfn_r48_358" 0 t
-      (list 0 "xfn_r48_358")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 376) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-load-sb-rbx" "xfn_r48_358" 0 t '((70 1 376) (3 1 0 7)))
     ;; 359. ... nor an XMM store through the TC base
-    (xav-amir-neg "air-mir-neg-r48-h5-tcb-xmm-sb" "xfn_r48_359" 0 t
-      (list 0 "xfn_r48_359")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 96 2 344 0) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-tcb-xmm-sb" "xfn_r48_359" 0 t '((70 2 0) (96 2 344 0)))
     ;; 360. the capability mask gs:[496] is runtime state
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-caps-mask" "xfn_r48_360" 0 t
-      (list 0 "xfn_r48_360")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 496 -1) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-caps-mask" "xfn_r48_360" 0 t '((150 496 -1)))
     ;; 361. the stack limit gs:[504] is runtime state
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-stack-limit" "xfn_r48_361" 0 t
-      (list 0 "xfn_r48_361")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 504 0) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-stack-limit" "xfn_r48_361" 0 t '((150 504 0)))
     ;; 362. the sandbox mode gs:[320] is runtime state
-    (xav-amir-neg "air-mir-neg-r48-h5-tcb-sandbox-mode" "xfn_r48_362" 0 t
-      (list 0 "xfn_r48_362")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 142 2 320 0) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-tcb-sandbox-mode" "xfn_r48_362" 0 t '((70 2 0) (142 2 320 0)))
     ;; 363. the GC heap words are runtime state
-    (xav-amir-neg "air-mir-neg-r48-h5-tcb-nursery-start" "xfn_r48_363" 0 t
-      (list 0 "xfn_r48_363")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 3 2 16 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-tcb-nursery-start" "xfn_r48_363" 0 t '((70 2 0) (3 2 16 7)))
     ;; 364. the actor error hook gs:[63392] is runtime state
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-actor-hook" "xfn_r48_364" 0 t
-      (list 0 "xfn_r48_364")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 71 63392 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-actor-hook" "xfn_r48_364" 0 t '((71 63392 7)))
     ;; 365. gs:[264], just past mv-roots, is runtime state
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-past-mv-roots" "xfn_r48_365" 0 t
-      (list 0 "xfn_r48_365")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 71 264 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-past-mv-roots" "xfn_r48_365" 0 t '((71 264 7)))
     ;; 366. the FFI heap pointer gs:[70016] takes only r12
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-ffi-hp" "xfn_r48_366" 0 t
-      (list 0 "xfn_r48_366")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 71 70016 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-ffi-hp" "xfn_r48_366" 0 t '((71 70016 7)))
     ;; 367. ... and only as a direct gs: store
-    (xav-amir-neg "air-mir-neg-r48-h5-tcb-ffi-hp" "xfn_r48_367" 0 t
-      (list 0 "xfn_r48_367")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 3 2 70016 12) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-tcb-ffi-hp" "xfn_r48_367" 0 t '((70 2 0) (3 2 70016 12)))
     ;; 368. an overflow catch record's words (prev link, saved rbp and rsp) load as TC pointers and frame addresses of
     ;;      unknown offset
-    (xav-amir-neg "air-mir-neg-r48-h5-load-overflow-prev" "xfn_r48_368" 0 t
-      (list 0 "xfn_r48_368")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 66624) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-load-overflow-prev" "xfn_r48_368" 0 t '((70 1 66624) (3 1 0 7)))
     ;; 369. ... its saved rbp included
-    (xav-amir-neg "air-mir-neg-r48-h5-load-overflow-rbp" "xfn_r48_369" 0 t
-      (list 0 "xfn_r48_369")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 66632) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-load-overflow-rbp" "xfn_r48_369" 0 t '((70 1 66632) (3 1 0 7)))
     ;; 370. a gs: load past the TC block may read a stack address
-    (xav-amir-neg "air-mir-neg-r48-h5-load-past-tc" "xfn_r48_370" 0 t
-      (list 0 "xfn_r48_370")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 140000) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-load-past-tc" "xfn_r48_370" 0 t '((70 1 140000) (3 1 0 7)))
     ;; 371. extra-argc gs:[200] bounds the GC scan of gs:[512..): a count past 1024 would scan the catch records and
     ;;      beyond
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-argc-too-big" "xfn_r48_371" 0 t
-      (list 0 "xfn_r48_371")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200 1025) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-argc-too-big" "xfn_r48_371" 0 t '((150 200 1025) (9 "rt_b_cons")))
     ;; 372. ... so only an immediate count may set it, never a register
-    (xav-amir-neg "air-mir-neg-r48-h5-gs-argc-register" "xfn_r48_372" 0 t
-      (list 0 "xfn_r48_372")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 100000) (list 71 200 7) (list 9 "rt_b_cons") (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-gs-argc-register" "xfn_r48_372" 0 t
+      '((4 7 100000) (71 200 7) (9 "rt_b_cons")))
     ;; 373. ... also through the TC base
-    (xav-amir-neg "air-mir-neg-r48-h5-tcb-argc-register" "xfn_r48_373" 0 t
-      (list 0 "xfn_r48_373")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 4 7 100000) (list 3 2 200 7) (list 9 "rt_b_cons")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-tcb-argc-register" "xfn_r48_373" 0 t
+      '((70 2 0) (4 7 100000) (3 2 200 7) (9 "rt_b_cons")))
     ;; 374. ... and never a negative one
-    (xav-amir-neg "air-mir-neg-r48-h5-tcb-argc-negative" "xfn_r48_374" 0 t
-      (list 0 "xfn_r48_374")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 142 2 200 -1) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r48-h5-tcb-argc-negative" "xfn_r48_374" 0 t '((70 2 0) (142 2 200 -1)))
     ;; 375. neon-2 R34 HIGH-1: a TC load is plain data only inside the allowlist (xav-tc-clean-p): rt_arena_enter saves
     ;;      the caller's rbp in the arena stack gs:[63424 + 32*depth + 24], so its reload cannot reach the return address
-    (xav-amir-neg "air-mir-neg-r34-h1-arena-stack-rbp" "xfn_r34_375" 0 t
-      (list 0 "xfn_r34_375")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_arena_enter") (list 70 1 63448) (list 3 1 8 7) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-arena-stack-rbp" "xfn_r34_375" 0 t
+      '((9 "rt_arena_enter") (70 1 63448) (3 1 8 7)))
     ;; 376. ... nor through the TC base
-    (xav-amir-neg "air-mir-neg-r34-h1-arena-stack-rbp-tcb" "xfn_r34_376" 0 t
-      (list 0 "xfn_r34_376")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_arena_enter") (list 70 2 0) (list 2 1 2 63448) (list 3 1 8 7)
-      (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-arena-stack-rbp-tcb" "xfn_r34_376" 0 t
+      '((9 "rt_arena_enter") (70 2 0) (2 1 2 63448) (3 1 8 7)))))
 
 ;; Negative suite group 25, suite entries 389-411 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-25 () -> list
   (list
     ;; 377. ... and the arena stack's saved `catch-top << 1` shifted back is no untracked catch record either
-    (xav-amir-neg "air-mir-neg-r34-h1-arena-stack-ctop" "xfn_r34_377" 0 t
-      (list 0 "xfn_r34_377")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_arena_enter") (list 70 1 63440) (list 35 1 1) (list 3 1 8 7)
-      (list 3 1 24 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-arena-stack-ctop" "xfn_r34_377" 0 t
+      '((9 "rt_arena_enter") (70 1 63440) (35 1 1) (3 1 8 7) (3 1 24 7)))
     ;; 378. ... nor may an XMM load copy the saved rbp out of the arena stack
-    (xav-amir-neg "air-mir-neg-r34-h1-arena-stack-xmm" "xfn_r34_378" 0 t
-      (list 0 "xfn_r34_378")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_arena_enter") (list 70 2 0) (list 95 0 2 63448) (list 80 1 0)
-      (list 3 1 8 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-arena-stack-xmm" "xfn_r34_378" 0 t
+      '((9 "rt_arena_enter") (70 2 0) (95 0 2 63448) (80 1 0) (3 1 8 7)))
     ;; 379. the ACR saved-try pointer gs:[122920] points at a stack copy of the unwind record
-    (xav-amir-neg "air-mir-neg-r34-h1-acr-saved-try" "xfn_r34_379" 0 t
-      (list 0 "xfn_r34_379")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122920) (list 3 1 16 7) (list 2 2 1 0) (list 3 2 8 7) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-acr-saved-try" "xfn_r34_379" 0 t
+      '((70 1 122920) (3 1 16 7) (2 2 1 0) (3 2 8 7)))
     ;; 380. ... also when loaded into an XMM register through the TC base
-    (xav-amir-neg "air-mir-neg-r34-h1-acr-saved-try-xmm" "xfn_r34_380" 0 t
-      (list 0 "xfn_r34_380")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 95 0 2 122920) (list 80 1 0) (list 3 1 16 7)
-      (list 2 2 1 0) (list 3 2 8 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-acr-saved-try-xmm" "xfn_r34_380" 0 t
+      '((70 2 0) (95 0 2 122920) (80 1 0) (3 1 16 7) (2 2 1 0) (3 2 8 7)))
     ;; 381. the ACR green-actor stack base gs:[122952] is a stack address
-    (xav-amir-neg "air-mir-neg-r34-h1-acr-stack-base" "xfn_r34_381" 0 t
-      (list 0 "xfn_r34_381")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122952) (list 3 1 4096 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-acr-stack-base" "xfn_r34_381" 0 t '((70 1 122952) (3 1 4096 7)))
     ;; 382. the ACR TC free-list link gs:[122944] is a pointer to another thread context
-    (xav-amir-neg "air-mir-neg-r34-h1-acr-tc-freelist" "xfn_r34_382" 0 t
-      (list 0 "xfn_r34_382")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122944) (list 3 1 208 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-acr-tc-freelist" "xfn_r34_382" 0 t '((70 1 122944) (3 1 208 7)))
     ;; 383. the ACR dirty-I/O job gs:[122984] lives on the actor stack
-    (xav-amir-neg "air-mir-neg-r34-h1-acr-dirty-io-job" "xfn_r34_383" 0 t
-      (list 0 "xfn_r34_383")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122984) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-acr-dirty-io-job" "xfn_r34_383" 0 t '((70 1 122984) (3 1 0 7)))
     ;; 384. the JIT root range pointer gs:[280] names memory every collection scans as roots
-    (xav-amir-neg "air-mir-neg-r34-h1-jit-root-range" "xfn_r34_384" 0 t
-      (list 0 "xfn_r34_384")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 280) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-jit-root-range" "xfn_r34_384" 0 t '((70 1 280) (3 1 0 7)))
     ;; 385. the FFI host gs:[70032] is another thread-context base
-    (xav-amir-neg "air-mir-neg-r34-h1-ffi-host-gs" "xfn_r34_385" 0 t
-      (list 0 "xfn_r34_385")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 70032) (list 3 1 208 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-ffi-host-gs" "xfn_r34_385" 0 t '((70 1 70032) (3 1 208 7)))
     ;; 386. a load through the ACR actor TC pointer gs:[122888] (refused in this no-heap-regs leaf; S1-N72 twin)
-    (xav-amir-neg "air-mir-neg-r34-h1-acr-actor-two-hop" "xfn_r34_386" 0 t
-      (list 0 "xfn_r34_386")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122888) (list 2 2 1 32) (list 3 2 208 7) (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-acr-actor-two-hop" "xfn_r34_386" 0 t '((70 1 122888) (2 2 1 32) (3 2 208 7)))
     ;; 387. an unaligned load reaching past the plain sandbox words gs:[320..336) is not plain data
-    (xav-amir-neg "air-mir-neg-r34-h1-unaligned-past-clean" "xfn_r34_387" 0 t
-      (list 0 "xfn_r34_387")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 332) (list 3 1 0 7) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h1-unaligned-past-clean" "xfn_r34_387" 0 t '((70 1 332) (3 1 0 7)))
     ;; 388. neon-2 R34 HIGH-2: the inline catch-ret tail delivers rdi to the handler as rax: an rbp copy is refused
     (xav-amir-neg-segs "air-mir-neg-r34-h2-tail-rbp" "xfn_r34_388" 0 t
       (list (list 0 "xfn_r34_388") (list 18 5) (list 1 5 4) (list 20 0))
@@ -759,15 +437,9 @@
       (list (list 0 20))
       (xav-amir-catch-ret-tail-seq 2))
     ;; 398. mv-roots gs:[232..264) are GC roots that a multi-value receiver loads as tagged values: no raw word
-    (xav-amir-neg "air-mir-neg-r34-h2-mv-root-raw" "xfn_r34_398" 0 t
-      (list 0 "xfn_r34_398")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 1094795585) (list 71 232 7) (list 9 "rt_b_cons") (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h2-mv-root-raw" "xfn_r34_398" 0 t '((4 7 1094795585) (71 232 7) (9 "rt_b_cons")))
     ;; 399. ... nor an XMM word through the TC base
-    (xav-amir-neg "air-mir-neg-r34-h2-mv-root-xmm" "xfn_r34_399" 0 t
-      (list 0 "xfn_r34_399")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 2 0) (list 96 2 240 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
-      (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r34-h2-mv-root-xmm" "xfn_r34_399" 0 t '((70 2 0) (96 2 240 0) (9 "rt_b_cons")))))
 
 ;; Negative suite group 26, suite entries 412-428 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-26 () -> list
@@ -851,14 +523,9 @@
                   nil))
               (list "xfn_r34_410b" 0 80 t (list (list 0 "xfn_r34_410b") (list 21))))))
     ;; 411. ... nor a pop of a record the function did not install (its caller's)
-    (xav-amir-neg "air-mir-neg-r34-h3-pop-below-entry" "xfn_r34_411" 0 t
-      (list 0 "xfn_r34_411")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h3-pop-below-entry" "xfn_r34_411" 0 t '((70 11 208) (2 11 11 0) (71 208 11)))
     ;; 412. ... nor clearing the whole chain
-    (xav-amir-neg "air-mir-neg-r34-h3-chain-cleared" "xfn_r34_412" 0 t
-      (list 0 "xfn_r34_412")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 208 0) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-h3-chain-cleared" "xfn_r34_412" 0 t '((150 208 0)))
     ;; 413. the records a function installed must agree at every join
     (xav-amir-neg-segs "air-mir-neg-r34-h3-nesting-mismatch" "xfn_r34_413" 0 t
       (list (list 0 "xfn_r34_413") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 10 7 7) (list 5 "e" 20))
@@ -874,17 +541,13 @@
       (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
     ;; 415. neon-2 R34 HIGH-4: `ctop + 32` is the free slot only on the non-empty edge of a gs:[208] test: on an empty
     ;;      chain it is 0x20, a NULL-page record the depth check passes
-    (xav-amir-neg "air-mir-neg-r34-h4-ctop32-null-record" "xfn_r34_415" 0 t
-      (list 0 "xfn_r34_415")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 14 2 1 32) (list 70 8 0) (list 11 8 63392)
-      (list 22 2 8) (list 5 "ae" "rt_type_err") (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
-      (list 3 2 24 0) (list 71 208 2) (list 9 "rt_type_err") (list 0 12) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r34-h4-ctop32-null-record" "xfn_r34_415" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (14 2 1 32) (70 8 0) (11 8 63392) (22 2 8) (5 "ae" "rt_type_err") (3 2 0 1)
+        (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (9 "rt_type_err") (0 12) (9 "rt_type_err")))
     ;; 416. ... also when an immediate add forms it
-    (xav-amir-neg "air-mir-neg-r34-h4-ctop32-add-null-record" "xfn_r34_416" 0 t
-      (list 0 "xfn_r34_416")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 70 2 208) (list 11 2 32) (list 70 8 0) (list 11 8 63392)
-      (list 22 2 8) (list 5 "ae" "rt_type_err") (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
-      (list 3 2 24 0) (list 71 208 2) (list 9 "rt_type_err") (list 0 12) (list 9 "rt_type_err"))))
+    (xav-amir-neg-q "air-mir-neg-r34-h4-ctop32-add-null-record" "xfn_r34_416" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (70 2 208) (11 2 32) (70 8 0) (11 8 63392) (22 2 8) (5 "ae" "rt_type_err")
+        (3 2 0 1) (3 2 8 5) (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (9 "rt_type_err") (0 12) (9 "rt_type_err")))))
 
 ;; Negative suite group 27, suite entries 429-444 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-27 () -> list
@@ -905,26 +568,18 @@
                 (list (list 0 "xfn_r34_417b") (list 150 224 0) (list 4 7 7) (list 7 "rt_unwind_return"))))))
     ;; 418. a local code label materialized by lea-rip is verified as a handler even if no record ever names it (an
     ;;      indirect jump could reach it), here from the state at the lea-rip
-    (xav-amir-neg "air-mir-neg-r34-h3-uninstalled-handler-checked" "xfn_r34_418" 0 t
-      (list 0 "xfn_r34_418")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 12) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 3 5 8 7)
-      (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r34-h3-uninstalled-handler-checked" "xfn_r34_418" 0 t
+      '((18 5) (1 5 4) (20 0) (15 11 12) (1 4 5) (19 5) (21) (0 12) (3 5 8 7) (9 "rt_type_err")))
     ;; 419. every collection scans extra-args gs:[512 .. 512 + 8*gs:[200]) as roots and the callee loads them as values:
     ;;      no raw word
-    (xav-amir-neg "air-mir-neg-r34-extra-arg-raw" "xfn_r34_419" 0 t
-      (list 0 "xfn_r34_419")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200 1) (list 4 7 1094795585) (list 71 512 7) (list 9 "rt_b_cons")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-extra-arg-raw" "xfn_r34_419" 0 t
+      '((150 200 1) (4 7 1094795585) (71 512 7) (9 "rt_b_cons")))
     ;; 420. ... also through the TC base
-    (xav-amir-neg "air-mir-neg-r34-extra-arg-tcb-raw" "xfn_r34_420" 0 t
-      (list 0 "xfn_r34_420")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200 1) (list 70 2 0) (list 4 7 1094795585) (list 3 2 512 7)
-      (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-extra-arg-tcb-raw" "xfn_r34_420" 0 t
+      '((150 200 1) (70 2 0) (4 7 1094795585) (3 2 512 7) (9 "rt_b_cons")))
     ;; 421. ... and no XMM word
-    (xav-amir-neg "air-mir-neg-r34-extra-arg-xmm" "xfn_r34_421" 0 t
-      (list 0 "xfn_r34_421")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 150 200 1) (list 70 2 0) (list 96 2 512 0) (list 9 "rt_b_cons")
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r34-extra-arg-xmm" "xfn_r34_421" 0 t
+      '((150 200 1) (70 2 0) (96 2 512 0) (9 "rt_b_cons")))
     ;; 422. neon-1 R35 HIGH-1: flag 2048 (r9-catch-ptr) must clear on gs:[208] writes (h.catch.exit): stale r9 in
     ;;      catch-ret-tail cannot jump to a popped local handler with r8 == rbp
     (xav-amir-neg-segs "air-mir-neg-r35-h1-pop-rbp-retaddr" "xfn_r35_422" 0 t
@@ -987,79 +642,50 @@
       (list (list 0 12) (list 2 0 5 -64) (list 3 0 8 7) (list 9 "rt_type_err")))
     ;; 428. neon-1 R35 HIGH-2: 'tcb-based loads outside xav-tc-value-off-p load raw (2): gs:[328] sandbox fuel (W7-4: the
     ;;      budget the runtime set, since guest code may now only tick it down)
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-raw" "xfn_r35_428" 1 t
-      (list 0 "xfn_r35_428")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 328) (list 12 1 1)
-      (list 70 2 0) (list 2 0 2 328) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-328-raw" "xfn_r35_428" 1 t
+      '((12 4 8) (142 5 -16 7) (70 1 328) (12 1 1) (70 2 0) (2 0 2 328) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 429. ... also via lea [tcb+320] + disp 8
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-320-plus-8-raw" "xfn_r35_429" 1 t
-      (list 0 "xfn_r35_429")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 328) (list 12 1 1)
-      (list 70 2 0) (list 14 2 2 320) (list 2 0 2 8) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-320-plus-8-raw" "xfn_r35_429" 1 t
+      '((12 4 8) (142 5 -16 7) (70 1 328) (12 1 1) (70 2 0) (14 2 2 320) (2 0 2 8) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 430. ... and mv-count gs:[216]
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-216-raw" "xfn_r35_430" 1 t
-      (list 0 "xfn_r35_430")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
-      (list 70 2 0) (list 2 0 2 216) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-216-raw" "xfn_r35_430" 1 t
+      '((12 4 8) (142 5 -16 7) (4 1 1094795585) (71 216 1) (70 2 0) (2 0 2 216) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 431. ... and unaligned slice inside mv-roots [tcb+233]
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-233-unaligned" "xfn_r35_431" 1 t
-      (list 0 "xfn_r35_431")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 2 0) (list 2 0 2 233)
-      (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-233-unaligned" "xfn_r35_431" 1 t
+      '((12 4 8) (142 5 -16 7) (70 2 0) (2 0 2 233) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 432. ... and unaligned slice inside extra-args [tcb+513]
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-513-unaligned" "xfn_r35_432" 1 t
-      (list 0 "xfn_r35_432")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 2 0) (list 2 0 2 513)
-      (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-513-unaligned" "xfn_r35_432" 1 t
+      '((12 4 8) (142 5 -16 7) (70 2 0) (2 0 2 513) (3 5 -16 0) (9 "rt_b_cons")))))
 
 ;; Negative suite group 28, suite entries 445-461 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-28 () -> list
   (list
     ;; 433. ... and nursery-start [tcb+16]
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-16-nursery" "xfn_r35_433" 1 t
-      (list 0 "xfn_r35_433")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 2 0) (list 2 0 2 16)
-      (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-16-nursery" "xfn_r35_433" 1 t
+      '((12 4 8) (142 5 -16 7) (70 2 0) (2 0 2 16) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 434. ... and FFI heap pointer [tcb+70016]
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-70016-ffi-hp" "xfn_r35_434" 1 t
-      (list 0 "xfn_r35_434")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 2 0) (list 2 0 2 70016)
-      (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-70016-ffi-hp" "xfn_r35_434" 1 t
+      '((12 4 8) (142 5 -16 7) (70 2 0) (2 0 2 70016) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 435. ... and lock xchg (op 73) on a raw TC word (W7-4: the mv-count [tcb+216]; [tcb+328] is no longer writable)
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-xchg" "xfn_r35_435" 1 t
-      (list 0 "xfn_r35_435")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
-      (list 70 2 0) (list 4 0 7) (list 73 2 216 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-328-xchg" "xfn_r35_435" 1 t
+      '((12 4 8) (142 5 -16 7) (4 1 1094795585) (71 216 1) (70 2 0) (4 0 7) (73 2 216 0) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 436. ... and lock cmpxchg (op 74) on the raw mv-count [tcb+216] (W7-4)
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-cmpxchg" "xfn_r35_436" 1 t
-      (list 0 "xfn_r35_436")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
-      (list 70 2 0) (list 4 0 7) (list 4 1 7) (list 74 2 216 1) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-328-cmpxchg" "xfn_r35_436" 1 t
+      '((12 4 8) (142 5 -16 7) (4 1 1094795585) (71 216 1) (70 2 0) (4 0 7) (4 1 7) (74 2 216 1) (3 5 -16 0)
+        (9 "rt_b_cons")))
     ;; 437. ... and header-untag laundering from [tcb+328]
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-untag" "xfn_r35_437" 1 t
-      (list 0 "xfn_r35_437")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 328) (list 12 1 1)
-      (list 70 2 0) (list 2 0 2 328) (list 14 0 0 -1) (list 2 0 0 0) (list 35 0 8) (list 12 0 8) (list 3 5 -16 0)
-      (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-328-untag" "xfn_r35_437" 1 t
+      '((12 4 8) (142 5 -16 7) (70 1 328) (12 1 1) (70 2 0) (2 0 2 328) (14 0 0 -1) (2 0 0 0) (35 0 8) (12 0 8)
+        (3 5 -16 0) (9 "rt_b_cons")))
     ;; 438. HIGH-2 sibling: catch-record handler pointer [ctop+24] loads raw (2), never "any"
-    (xav-amir-neg "air-mir-neg-r35-h2-ctop24-handler-r1" "xfn_r35_438" 1 t
-      (list 0 "xfn_r35_438")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 208) (list 2 0 1 24)
-      (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-ctop24-handler-r1" "xfn_r35_438" 1 t
+      '((12 4 8) (142 5 -16 7) (70 1 208) (2 0 1 24) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 439. HIGH-2 sibling: lock xadd (op 72) on the raw mv-count [tcb+216] loads raw (2) (W7-4)
-    (xav-amir-neg "air-mir-neg-r35-h2-tcb-328-xadd" "xfn_r35_439" 1 t
-      (list 0 "xfn_r35_439")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
-      (list 70 2 0) (list 4 0 0) (list 72 2 216 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-tcb-328-xadd" "xfn_r35_439" 1 t
+      '((12 4 8) (142 5 -16 7) (4 1 1094795585) (71 216 1) (70 2 0) (4 0 0) (72 2 216 0) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 440. HIGH-2 sibling: op 44 SIB load with frame-derived index (a frame link: R1 twin link-adr-sib-fp-idx-reg)
-    (xav-amir-neg "air-mir-neg-r35-h2-sib-fp-idx-r1" "xfn_r35_440" 1 t
-      (list 0 "xfn_r35_440")
-      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 0) (list 1 2 5) (list 44 0 1 2)
-      (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h2-sib-fp-idx-r1" "xfn_r35_440" 1 t
+      '((12 4 8) (142 5 -16 7) (4 1 0) (1 2 5) (44 0 1 2) (3 5 -16 0) (9 "rt_b_cons")))
     ;; 441. neon-1 R35 HIGH-3: lea-rip of rt_unwind_return for indirect call-r with rbp is forbidden
     (xav-amir-neg-segs "air-mir-neg-r35-h3-callr-unwind-rbp" "xfn_r35_441" 0 t
       (list (list 0 "xfn_r35_441") (list 18 5) (list 1 5 4) (list 20 0))
@@ -1135,27 +761,20 @@
       (xav-amir-catch-exit-seq)
       (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err")))
     ;; 448. HIGH-3 sibling: direct call to internal runtime unwind trampoline rt_sb_longjmp
-    (xav-amir-neg "air-mir-neg-r35-h3-call-sb-longjmp" "xfn_r35_448" 0 t
-      (list 0 "xfn_r35_448")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 1 7 5) (list 9 "rt_sb_longjmp") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-h3-call-sb-longjmp" "xfn_r35_448" 0 t '((1 7 5) (9 "rt_sb_longjmp")))
     ;; 449. HIGH-3 sibling: direct call to internal runtime barrier trampoline rt_catch_barrier
-    (xav-amir-neg "air-mir-neg-r35-h3-call-catch-barrier" "xfn_r35_449" 0 t
-      (list 0 "xfn_r35_449")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_catch_barrier") (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r35-h3-call-catch-barrier" "xfn_r35_449" 0 t '((9 "rt_catch_barrier")))))
 
 ;; Negative suite group 29, suite entries 462-478 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-29 () -> list
   (list
     ;; 450. HIGH-3 sibling: indirect call-r to a non-entry local handler label
-    (xav-amir-neg "air-mir-neg-r35-h3-local-lbl-callr" "xfn_r35_450" 0 t
-      (list 0 "xfn_r35_450")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 12) (list 1 0 5) (list 59 11) (list 1 4 5) (list 19 5) (list 21)
-      (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r35-h3-local-lbl-callr" "xfn_r35_450" 0 t
+      '((18 5) (1 5 4) (20 0) (15 11 12) (1 0 5) (59 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6)
+        (9 "rt_type_err")))
     ;; 451. HIGH-3 sibling: indirect jmp-r to a non-entry local handler label
-    (xav-amir-neg "air-mir-neg-r35-h3-local-lbl-jmpr" "xfn_r35_451" 0 t
-      (list 0 "xfn_r35_451")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 12) (list 1 0 5) (list 1 4 5) (list 19 5) (list 60 11)
-      (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r35-h3-local-lbl-jmpr" "xfn_r35_451" 0 t
+      '((18 5) (1 5 4) (20 0) (15 11 12) (1 0 5) (1 4 5) (19 5) (60 11) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 452. HIGH-3 sibling: reloading a catch-record handler [ctop+24] for indirect call-r
     (xav-amir-neg-segs "air-mir-neg-r35-h3-ctop24-reload-callr" "xfn_r35_452" 0 t
       (list (list 0 "xfn_r35_452") (list 18 5) (list 1 5 4) (list 20 0))
@@ -1189,137 +808,108 @@
       (list (list 12 4 32) (list 142 5 -48 7) (list 142 5 -56 7) (list 142 5 -8 6) (list 4 7 7)
             (list 9 "rt_unwind_return") (list 0 12) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 9 "rt_type_err")))
     ;; 457. ... and add rsp raising rsp above -8*(nhi+2) before a running-count GC call
-    (xav-amir-neg "air-mir-neg-r35-h5-rc-add-rsp-hi-above-rsp" "xfn_r35_457" 6 t
-      (list 0 "xfn_r35_457")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32) (list 142 5 -16 7) (list 142 5 -24 7) (list 142 5 -32 7)
-      (list 142 5 -40 7) (list 142 5 -8 4) (list 10 7 7) (list 5 "e" 20) (list 12 4 32) (list 142 5 -48 7)
-      (list 142 5 -56 7) (list 142 5 -8 6) (list 11 4 32) (list 0 20) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-q "air-mir-neg-r35-h5-rc-add-rsp-hi-above-rsp" "xfn_r35_457" 6 t
+      '((18 5) (1 5 4) (20 0) (12 4 32) (142 5 -16 7) (142 5 -24 7) (142 5 -32 7) (142 5 -40 7) (142 5 -8 4)
+        (10 7 7) (5 "e" 20) (12 4 32) (142 5 -48 7) (142 5 -56 7) (142 5 -8 6) (11 4 32) (0 20) (9 "rt_b_cons")
+        (1 4 5) (19 5) (21)))
     ;; 458. HIGH-5 sibling: pop raising rsp above -8*(nhi+2) before a running-count GC call
-    (xav-amir-neg "air-mir-neg-r35-h5-rc-pop-hi-above-rsp" "xfn_r35_458" 6 t
-      (list 0 "xfn_r35_458")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32) (list 142 5 -16 7) (list 142 5 -24 7) (list 142 5 -32 7)
-      (list 142 5 -40 7) (list 142 5 -8 4) (list 10 7 7) (list 5 "e" 20) (list 12 4 32) (list 142 5 -48 7)
-      (list 142 5 -56 7) (list 142 5 -8 6) (list 19 0) (list 19 0) (list 19 0) (list 19 0) (list 0 20)
-      (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-q "air-mir-neg-r35-h5-rc-pop-hi-above-rsp" "xfn_r35_458" 6 t
+      '((18 5) (1 5 4) (20 0) (12 4 32) (142 5 -16 7) (142 5 -24 7) (142 5 -32 7) (142 5 -40 7) (142 5 -8 4)
+        (10 7 7) (5 "e" 20) (12 4 32) (142 5 -48 7) (142 5 -56 7) (142 5 -8 6) (19 0) (19 0) (19 0) (19 0) (0 20)
+        (9 "rt_b_cons") (1 4 5) (19 5) (21)))
     ;; 459. Wave-25 interaction guard: cmp ctop, 64 (non-zero fixnum constant) must NOT set 'cempty in xav-amir-cempty-blk
-    (xav-amir-neg "air-mir-neg-r35-cempty-nonzero-fixconst" "xfn_r35_459" 0 t
-      (list 0 "xfn_r35_459")
-      (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 64) (list 5 "e" 9) (list 1 4 5) (list 19 5)
-      (list 21) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 3 2 0 1) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r35-cempty-nonzero-fixconst" "xfn_r35_459" 0 t
+      '((70 1 208) (10 1 64) (5 "e" 9) (1 4 5) (19 5) (21) (0 9) (70 2 0) (11 2 8704) (3 2 0 1)))
     ;; 460. opus-2 R28 HIGH-1 (pocD): a catch handler is entered with r11 = its own address; call r11 re-enters it
     ;;     with rax == rbp
-    (xav-amir-neg "air-mir-neg-r28-h1-handler-recurse-retaddr" "xfn_r28_460" 0 t
-      (list 0 "xfn_r28_460") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 4 7 7) (list 9 "rt_b_cons") (list 70 11 208)
-      (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6)
-      (list 1 0 5) (list 59 11) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h1-handler-recurse-retaddr" "xfn_r28_460" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (4 7 7) (9 "rt_b_cons") (70 11 208) (2 11 11 0) (71 208 11) (1 4 5) (19 5)
+        (21) (0 12) (4 6 7) (3 0 8 6) (1 0 5) (59 11) (9 "rt_type_err")))
     ;; 461. ... and r11 keeps its local-code-label mark across a runtime call (a callee may leave r11 as it was)
-    (xav-amir-neg "air-mir-neg-r28-h1-handler-recurse-after-call" "xfn_r28_461" 1 t
-      (list 0 "xfn_r28_461") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 208)
-      (list 10 1 0) (list 5 "e" 9) (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0)
-      (list 5 "ae" "rt_err_catch_depth") (list 7 11) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11)
-      (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 4 7 7)
-      (list 9 "rt_b_cons") (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21)
-      (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 4 0 1094795585) (list 59 11) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h1-handler-recurse-after-call" "xfn_r28_461" 1 t
+      '((18 5) (1 5 4) (20 1) (12 4 8) (142 5 -16 7) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392)
+        (22 2 0) (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5)
+        (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (4 7 7) (9 "rt_b_cons") (70 11 208) (2 11 11 0) (71 208 11)
+        (1 4 5) (19 5) (21) (0 12) (4 7 7) (4 6 7) (3 5 -16 0) (9 "rt_b_cons") (4 0 1094795585) (59 11)
+        (9 "rt_type_err")))
     ;; 462. ... minimal shape: call r11 inside the handler
-    (xav-amir-neg "air-mir-neg-r28-h1-handler-r11-callr" "xfn_r28_462" 0 t
-      (list 0 "xfn_r28_462") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 4 7 7) (list 9 "rt_b_cons") (list 70 11 208)
-      (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 1 0 5) (list 59 11)
-      (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h1-handler-r11-callr" "xfn_r28_462" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (4 7 7) (9 "rt_b_cons") (70 11 208) (2 11 11 0) (71 208 11) (1 4 5) (19 5)
+        (21) (0 12) (1 0 5) (59 11) (9 "rt_type_err")))
     ;; 463. ... and through a copy mov r10, r11
-    (xav-amir-neg "air-mir-neg-r28-h1-handler-r11-copy-callr" "xfn_r28_463" 0 t
-      (list 0 "xfn_r28_463") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 4 7 7) (list 9 "rt_b_cons") (list 70 11 208)
-      (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 1 10 11) (list 1 0 5)
-      (list 59 10) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h1-handler-r11-copy-callr" "xfn_r28_463" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (4 7 7) (9 "rt_b_cons") (70 11 208) (2 11 11 0) (71 208 11) (1 4 5) (19 5)
+        (21) (0 12) (1 10 11) (1 0 5) (59 10) (9 "rt_type_err")))
     ;; 464. opus-2 R28 HIGH-2 (PoC C): movsd of the handler word [ctop+24] + movq launders the handler address
-    (xav-amir-neg "air-mir-neg-r28-h2-xmm-handler-retaddr" "xfn_r28_464" 0 t
-      (list 0 "xfn_r28_464") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 1 208) (list 95 15 1 24) (list 80 11 15) (list 1 0 5)
-      (list 59 11) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12)
-      (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h2-xmm-handler-retaddr" "xfn_r28_464" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (70 1 208) (95 15 1 24) (80 11 15) (1 0 5) (59 11) (70 11 208) (2 11 11 0)
+        (71 208 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 465. ... (PoC B2) entering the handler with a raw rax rooted in a GC slot
-    (xav-amir-neg "air-mir-neg-r28-h2-xmm-handler-r1" "xfn_r28_465" 1 t
-      (list 0 "xfn_r28_465") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 70 1 208)
-      (list 10 1 0) (list 5 "e" 9) (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0)
-      (list 5 "ae" "rt_err_catch_depth") (list 7 11) (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11)
-      (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 1 208)
-      (list 95 15 1 24) (list 80 11 15) (list 4 0 1094795585) (list 59 11) (list 70 11 208) (list 2 11 11 0)
-      (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons")
-      (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h2-xmm-handler-r1" "xfn_r28_465" 1 t
+      '((18 5) (1 5 4) (20 1) (12 4 8) (142 5 -16 7) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392)
+        (22 2 0) (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5)
+        (3 2 16 4) (15 0 12) (3 2 24 0) (71 208 2) (70 1 208) (95 15 1 24) (80 11 15) (4 0 1094795585) (59 11)
+        (70 11 208) (2 11 11 0) (71 208 11) (1 4 5) (19 5) (21) (0 12) (4 7 7) (4 6 7) (3 5 -16 0) (9 "rt_b_cons")
+        (9 "rt_type_err")))
     ;; 466. ... minimal movsd [ctop+24] round trip
-    (xav-amir-neg "air-mir-neg-r28-h2-movsd-ctop24-callr" "xfn_r28_466" 0 t
-      (list 0 "xfn_r28_466") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 1 208) (list 95 15 1 24) (list 80 11 15) (list 1 0 5)
-      (list 59 11) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12)
-      (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))))
+    (xav-amir-neg-q "air-mir-neg-r28-h2-movsd-ctop24-callr" "xfn_r28_466" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (70 1 208) (95 15 1 24) (80 11 15) (1 0 5) (59 11) (70 11 208) (2 11 11 0)
+        (71 208 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))))
 
 ;; Negative suite group 30, suite entries 479-499 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-30 () -> list
   (list
     ;; 467. ... through vbroadcastsd (op 111)
-    (xav-amir-neg "air-mir-neg-r28-h2-vbroadcastsd-ctop24" "xfn_r28_467" 0 t
-      (list 0 "xfn_r28_467") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 1 208) (list 111 15 1 24) (list 80 11 15) (list 1 0 5)
-      (list 59 11) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12)
-      (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h2-vbroadcastsd-ctop24" "xfn_r28_467" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (70 1 208) (111 15 1 24) (80 11 15) (1 0 5) (59 11) (70 11 208) (2 11 11 0)
+        (71 208 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 468. ... through the 4-byte movss (op 114)
-    (xav-amir-neg "air-mir-neg-r28-h2-movss-ctop24" "xfn_r28_468" 0 t
-      (list 0 "xfn_r28_468") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 1 208) (list 114 15 1 24) (list 80 11 15) (list 1 0 5)
-      (list 59 11) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12)
-      (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h2-movss-ctop24" "xfn_r28_468" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (70 1 208) (114 15 1 24) (80 11 15) (1 0 5) (59 11) (70 11 208) (2 11 11 0)
+        (71 208 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 469. opus-2 R28 HIGH-3: a (47 L) quad-label data word naming a non-entry local block label
-    (xav-amir-neg "air-mir-neg-r28-h3-quad-label-callr" "xfn_r28_469" 0 t
-      (list 0 "xfn_r28_469") (list 18 5) (list 1 5 4) (list 20 0) (list 7 30) (list 0 ".Ldat_d") (list 47 12)
-      (list 9 "rt_type_err") (list 0 30) (list 15 11 ".Ldat_d") (list 2 11 11 0) (list 1 0 5) (list 59 11) (list 1 4 5)
-      (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h3-quad-label-callr" "xfn_r28_469" 0 t
+      '((18 5) (1 5 4) (20 0) (7 30) (0 ".Ldat_d") (47 12) (9 "rt_type_err") (0 30) (15 11 ".Ldat_d") (2 11 11 0)
+        (1 0 5) (59 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 470. ... the same through an inline xjtbl_* table
-    (xav-amir-neg "air-mir-neg-r28-h3-inline-jtbl-callr" "xfn_r28_470" 0 t
-      (list 0 "xfn_r28_470") (list 18 5) (list 1 5 4) (list 20 0) (list 7 33) (list 0 "xjtbl_6") (list 47 12)
-      (list 9 "rt_type_err") (list 0 33) (list 4 1 0) (list 15 10 "xjtbl_6") (list 44 11 10 1) (list 1 0 5)
-      (list 59 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h3-inline-jtbl-callr" "xfn_r28_470" 0 t
+      '((18 5) (1 5 4) (20 0) (7 33) (0 "xjtbl_6") (47 12) (9 "rt_type_err") (0 33) (4 1 0) (15 10 "xjtbl_6")
+        (44 11 10 1) (1 0 5) (59 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 471. opus-2 R28 HIGH-4: jmp rt_tail_guard is an indirect jump through r11 holding a local code label
-    (xav-amir-neg "air-mir-neg-r28-h4-tailguard-local" "xfn_r28_471" 0 t
-      (list 0 "xfn_r28_471") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5) (list 15 11 12)
-      (list 4 0 8) (list 7 "rt_tail_guard") (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-tailguard-local" "xfn_r28_471" 0 t
+      '((18 5) (1 5 4) (20 0) (1 4 5) (19 5) (15 11 12) (4 0 8) (7 "rt_tail_guard") (0 12) (4 6 7) (3 0 8 6)
+        (9 "rt_type_err")))
     ;; 472. ... (PoC E) the label materialized while rax was nil, the trampoline reached with rax == rbp
-    (xav-amir-neg "air-mir-neg-r28-h4-tailguard-state-mismatch" "xfn_r28_472" 0 t
-      (list 0 "xfn_r28_472") (list 18 5) (list 1 5 4) (list 20 0) (list 4 0 7) (list 15 11 12) (list 1 4 5)
-      (list 19 5) (list 1 0 5) (list 7 "rt_tail_guard") (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-tailguard-state-mismatch" "xfn_r28_472" 0 t
+      '((18 5) (1 5 4) (20 0) (4 0 7) (15 11 12) (1 4 5) (19 5) (1 0 5) (7 "rt_tail_guard") (0 12) (4 6 7) (3 0 8 6)
+        (9 "rt_type_err")))
     ;; 473. ... (PoC F) with r11 taken from a (47 L) data word
-    (xav-amir-neg "air-mir-neg-r28-h4-quad-tailguard" "xfn_r28_473" 0 t
-      (list 0 "xfn_r28_473") (list 18 5) (list 1 5 4) (list 20 0) (list 7 30) (list 0 ".Ldat_f") (list 47 12)
-      (list 9 "rt_type_err") (list 0 30) (list 15 11 ".Ldat_f") (list 2 11 11 0) (list 1 4 5) (list 19 5) (list 1 0 5)
-      (list 7 "rt_tail_guard") (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-quad-tailguard" "xfn_r28_473" 0 t
+      '((18 5) (1 5 4) (20 0) (7 30) (0 ".Ldat_f") (47 12) (9 "rt_type_err") (0 30) (15 11 ".Ldat_f") (2 11 11 0)
+        (1 4 5) (19 5) (1 0 5) (7 "rt_tail_guard") (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 474. HIGH-1 sibling: a block entered only by its lea-rip registration edge also starts with r11 marked
-    (xav-amir-neg "air-mir-neg-r28-h1-registration-edge-r11" "xfn_r28_474" 0 t
-      (list 0 "xfn_r28_474") (list 18 5) (list 1 5 4) (list 20 0) (list 15 10 12) (list 1 4 5) (list 19 5) (list 21)
-      (list 0 12) (list 1 0 5) (list 59 11) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h1-registration-edge-r11" "xfn_r28_474" 0 t
+      '((18 5) (1 5 4) (20 0) (15 10 12) (1 4 5) (19 5) (21) (0 12) (1 0 5) (59 11) (9 "rt_type_err")))
     ;; 475. HIGH-2 sibling: movsd of the previous record handler word [cprev+24]
-    (xav-amir-neg "air-mir-neg-r28-h2-movsd-cprev24" "xfn_r28_475" 0 t
-      (list 0 "xfn_r28_475") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
-      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
-      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4)
-      (list 15 0 12) (list 3 2 24 0) (list 71 208 2) (list 70 1 208) (list 2 1 1 0) (list 95 15 1 24) (list 80 11 15)
-      (list 1 0 5) (list 59 11) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5) (list 19 5) (list 21)
-      (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h2-movsd-cprev24" "xfn_r28_475" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (10 1 0) (5 "e" 9) (14 2 1 32) (70 0 0) (11 0 63392) (22 2 0)
+        (5 "ae" "rt_err_catch_depth") (7 11) (0 9) (70 2 0) (11 2 8704) (0 11) (3 2 0 1) (3 2 8 5) (3 2 16 4)
+        (15 0 12) (3 2 24 0) (71 208 2) (70 1 208) (2 1 1 0) (95 15 1 24) (80 11 15) (1 0 5) (59 11) (70 11 208)
+        (2 11 11 0) (71 208 11) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 476. HIGH-3 sibling: a word of a metadata jump table loaded through its lea-rip base reaches call-r
     (xav-amir-neg-jtbl "air-mir-neg-r28-h3-jtbl-word-callr" "xfn_r28_476" 0 t
       '(("xjtbl_9" "xjta_9"))
@@ -1370,45 +960,37 @@
                 (list (list 0 "xfn_r28_482b") (list 18 5) (list 1 5 4) (list 20 0) (list 4 0 7) (list 1 4 5)
                       (list 19 5) (list 21) (list 0 113) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))))))
     ;; 483. HIGH-3 sibling: a reachable data pseudo-op executes bytes the analysis never sees
-    (xav-amir-neg "air-mir-neg-r28-h3-reachable-data" "xfn_r28_483" 0 t
-      (list 0 "xfn_r28_483") (list 18 5) (list 1 5 4) (list 20 0) (list 46 609544269334614160) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r28-h3-reachable-data" "xfn_r28_483" 0 t '((46 609544269334614160)))
     ;; 484. HIGH-3 sibling: syscall leaves the next instruction address in rcx; call rcx re-enters mid-block
-    (xav-amir-neg "air-mir-neg-r28-h3-syscall-rcx-callr" "xfn_r28_484" 0 t
-      (list 0 "xfn_r28_484") (list 18 5) (list 1 5 4) (list 20 0) (list 4 0 39) (list 53) (list 59 1) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r28-h3-syscall-rcx-callr" "xfn_r28_484" 0 t '((4 0 39) (53) (59 1)))
     ;; 485. ... and a local code label may not be passed to a syscall
-    (xav-amir-neg "air-mir-neg-r28-h3-syscall-label-arg" "xfn_r28_485" 0 t
-      (list 0 "xfn_r28_485") (list 18 5) (list 1 5 4) (list 20 0) (list 15 6 12) (list 4 0 1) (list 4 7 1)
-      (list 4 2 8) (list 53) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6)
-      (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h3-syscall-label-arg" "xfn_r28_485" 0 t
+      '((18 5) (1 5 4) (20 0) (15 6 12) (4 0 1) (4 7 1) (4 2 8) (53) (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6)
+        (9 "rt_type_err")))
     ;; 486. HIGH-4 sibling: call rt_tail_guard (op 9) with r11 holding a local code label
-    (xav-amir-neg "air-mir-neg-r28-h4-call-tailguard" "xfn_r28_486" 0 t
-      (list 0 "xfn_r28_486") (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 12) (list 4 0 8)
-      (list 9 "rt_tail_guard") (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6)
-      (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-call-tailguard" "xfn_r28_486" 0 t
+      '((18 5) (1 5 4) (20 0) (15 11 12) (4 0 8) (9 "rt_tail_guard") (1 4 5) (19 5) (21) (0 12) (4 6 7) (3 0 8 6)
+        (9 "rt_type_err")))
     ;; 487. ... and jmp-s rt_tail_guard (op 8)
-    (xav-amir-neg "air-mir-neg-r28-h4-jmps-tailguard" "xfn_r28_487" 0 t
-      (list 0 "xfn_r28_487") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5) (list 15 11 12)
-      (list 4 0 8) (list 8 "rt_tail_guard") (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-jmps-tailguard" "xfn_r28_487" 0 t
+      '((18 5) (1 5 4) (20 0) (1 4 5) (19 5) (15 11 12) (4 0 8) (8 "rt_tail_guard") (0 12) (4 6 7) (3 0 8 6)
+        (9 "rt_type_err")))))
 
 ;; Negative suite group 31, suite entries 500-517 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 (def- xav-air-neg-group-31 () -> list
   (list
     ;; 488. HIGH-4 sibling: rt_clone_thread calls the entry passed in rdi
-    (xav-amir-neg "air-mir-neg-r28-h4-clone-thread-local" "xfn_r28_488" 0 t
-      (list 0 "xfn_r28_488") (list 18 5) (list 1 5 4) (list 20 0) (list 15 7 12) (list 4 6 0) (list 4 2 0)
-      (list 4 1 0) (list 9 "rt_clone_thread") (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7)
-      (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-clone-thread-local" "xfn_r28_488" 0 t
+      '((18 5) (1 5 4) (20 0) (15 7 12) (4 6 0) (4 2 0) (4 1 0) (9 "rt_clone_thread") (1 4 5) (19 5) (21) (0 12)
+        (4 6 7) (3 0 8 6) (9 "rt_type_err")))
     ;; 489. ... so its address may not be materialized for a call-r around that check
-    (xav-amir-neg "air-mir-neg-r28-h4-lrip-clone-thread" "xfn_r28_489" 0 t
-      (list 0 "xfn_r28_489") (list 18 5) (list 1 5 4) (list 20 0) (list 15 11 "rt_clone_thread") (list 15 7 12)
-      (list 59 11) (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-lrip-clone-thread" "xfn_r28_489" 0 t
+      '((18 5) (1 5 4) (20 0) (15 11 "rt_clone_thread") (15 7 12) (59 11) (1 4 5) (19 5) (21) (0 12) (4 6 7)
+        (3 0 8 6) (9 "rt_type_err")))
     ;; 490. ... and rt_jit_invoke_tramp jumps to the entry passed in rdi
-    (xav-amir-neg "air-mir-neg-r28-h4-jit-tramp-local" "xfn_r28_490" 0 t
-      (list 0 "xfn_r28_490") (list 18 5) (list 1 5 4) (list 20 0) (list 15 7 12) (list 4 6 0) (list 4 1 0)
-      (list 9 "rt_jit_invoke_tramp") (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6)
-      (list 9 "rt_type_err"))
+    (xav-amir-neg-q "air-mir-neg-r28-h4-jit-tramp-local" "xfn_r28_490" 0 t
+      '((18 5) (1 5 4) (20 0) (15 7 12) (4 6 0) (4 1 0) (9 "rt_jit_invoke_tramp") (1 4 5) (19 5) (21) (0 12) (4 6 7)
+        (3 0 8 6) (9 "rt_type_err")))
     ;; 491. a function whose first label is not its own name leaves the code under that name unverified
     (cons "air-mir-neg-r28-entry-label-mismatch"
       (list 'xa-air-mir-dump "neg" nil nil
@@ -1442,9 +1024,8 @@
       (xav-amir-catch-exit-seq)
       (list (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err")))
     ;; 495. ... (A4) through lea [ctop-8] into r11 for jmp rt_tail_guard
-    (xav-amir-neg "air-mir-neg-r30-h1-lea-ctop-m8-tailguard" "xfn_r30_495" 0 t
-      (list 0 "xfn_r30_495") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 14 10 1 -8) (list 2 11 10 0)
-      (list 1 4 5) (list 19 5) (list 7 "rt_tail_guard"))
+    (xav-amir-neg-q "air-mir-neg-r30-h1-lea-ctop-m8-tailguard" "xfn_r30_495" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 208) (14 10 1 -8) (2 11 10 0) (1 4 5) (19 5) (7 "rt_tail_guard")))
     ;; 496. ... (A5) entering the handler with a forged raw rax rooted in its GC slot
     (xav-amir-neg-segs "air-mir-neg-r30-h1-cslot-m8-r1-gc" "xfn_r30_496" 1 t
       (list (list 0 "xfn_r30_496") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7))
@@ -1505,27 +1086,19 @@
       (list 9 "rt_type_err") (list 0 12) (list 4 7 7) (list 4 6 7) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 9 "rt_type_err"))
     ;; 502. opus-2 R30 HIGH-3 (B1): gs:[360] holds rt_try_catch / rt_sb_catch inside xa-try or a sandbox; a TC word
     ;;      outside the code-free allowlist loads as a local code label
-    (xav-amir-neg "air-mir-neg-r30-h3-gs360-callr" "xfn_r30_502" 0 t
-      (list 0 "xfn_r30_502") (list 18 5) (list 1 5 4) (list 20 0) (list 70 11 360) (list 59 11) (list 1 4 5) (list 19 5)
-      (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h3-gs360-callr" "xfn_r30_502" 0 t '((70 11 360) (59 11)))
     ;; 503. ... (B2) through the TC base
-    (xav-amir-neg "air-mir-neg-r30-h3-tcb360-callr" "xfn_r30_503" 0 t
-      (list 0 "xfn_r30_503") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 0) (list 2 11 1 360) (list 59 11)
-      (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h3-tcb360-callr" "xfn_r30_503" 0 t '((70 1 0) (2 11 1 360) (59 11)))
     ;; 504. ... (B3) the actor catch hook gs:[63392] (rt_w2p_actor_catch / rt_acr_actor_catch)
-    (xav-amir-neg "air-mir-neg-r30-h3-gs63392-callr" "xfn_r30_504" 0 t
-      (list 0 "xfn_r30_504") (list 18 5) (list 1 5 4) (list 20 0) (list 70 11 63392) (list 59 11) (list 1 4 5)
-      (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-r30-h3-gs63392-callr" "xfn_r30_504" 0 t '((70 11 63392) (59 11)))
     ;; 505. ... (B4) handed to rt_tail_guard in r11
-    (xav-amir-neg "air-mir-neg-r30-h3-tcb360-tailguard" "xfn_r30_505" 0 t
-      (list 0 "xfn_r30_505") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 0) (list 2 11 1 360) (list 1 4 5)
-      (list 19 5) (list 7 "rt_tail_guard"))
+    (xav-amir-neg-q "air-mir-neg-r30-h3-tcb360-tailguard" "xfn_r30_505" 0 t
+      '((18 5) (1 5 4) (20 0) (70 1 0) (2 11 1 360) (1 4 5) (19 5) (7 "rt_tail_guard")))
     ;; 506. Wave S7 P1: forged raw tag-5 pointer passed in rdi to rt_err_val must be rejected
-    (xav-amir-neg "air-mir-neg-s7-err-val-raw" "xfn_s7_506" 0 t
-      (list 0 "xfn_s7_506") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194309) (list 9 "rt_err_val"))
+    (xav-amir-neg-q "air-mir-neg-s7-err-val-raw" "xfn_s7_506" 0 t
+      '((18 5) (1 5 4) (20 0) (4 7 4194309) (9 "rt_err_val")))
     ;; 507. Wave S7 P1: raw thread-context pointer passed in rdi to rt_err_val must be rejected
-    (xav-amir-neg "air-mir-neg-s7-err-val-tc" "xfn_s7_507" 0 t
-      (list 0 "xfn_s7_507") (list 18 5) (list 1 5 4) (list 20 0) (list 70 7 0) (list 9 "rt_err_val"))))
+    (xav-amir-neg-q "air-mir-neg-s7-err-val-tc" "xfn_s7_507" 0 t '((18 5) (1 5 4) (20 0) (70 7 0) (9 "rt_err_val")))))
 
 ;; Build one frameless callee-save push negative test case: `drv` passes an untagged `rbx` pointer to `cal` (plus optional `extra` fns).
 (def- xav-pol-fl-neg-case ((nm str) (cal str) (ngc i64) (cinsts list) (extra list)) -> list
