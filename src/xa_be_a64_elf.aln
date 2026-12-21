@@ -1055,7 +1055,7 @@
          (xa-be-a64-mv-prescan (cdr xs) t))
         ((case op
            ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12) (equal (nth 2 ins) 28))
-           ((add-r sub-r adds-r subs-r add-ext sub-ext add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr)
+           ((add-r sub-r adds-r subs-r adc add-ext sub-ext add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr)
             (or (equal (nth 2 ins) 28) (equal (nth 3 ins) 28)))
            ((str-x stur-x) (and (equal (nth 1 ins) 28) (not (equal (nth 2 ins) 29))))
            (else nil))

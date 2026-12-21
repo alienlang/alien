@@ -311,7 +311,7 @@
              (ok-m2 (any-fn-matches-p fns '(",4)," "vpmuludq" "vpbroadcastq" "vzeroupper") '("vmovdqu")))
              (ok-m3 (any-fn-matches-p fns '("vinserti128" "vpaddq" "vzeroupper") '("add    $0xc0," ",4)," "vmovdqu")))
              (ok-m4 (any-fn-matches-p fns '("0xe(" "0x16(" "0x1e(" "0x26(" "add    $0x20,") '("vmovdqu")))
-             (ok-m5h (any-fn-matches-p fns '("vpmullq" "vprolq" "vmovdqu" "vpmuludq" "vextracti128" "ror    $0x21" "vzeroupper") '()))
+             (ok-m5h (any-fn-matches-p fns '("vpmullq" "vmovdqu" "vpmuludq" "vextracti128" "ror    $0x21" "imul" "vzeroupper") '("vprolq")))
              (ok-m5p (any-fn-matches-p fns '("vmovdqu" "vinserti128" "vpaddq" "vextracti128" "vzeroupper") '("vpmuludq"))))
         (fx+ (ck ok-avx "x86-64 --out-obj emits first-class 256-bit AVX2 ymm opcodes + vzeroupper (zero legacy pmuludq/pshufb)"
                  (if ok-avx "" "missing expected 256-bit AVX2 ymm instructions or found legacy SSE"))
@@ -802,8 +802,8 @@
          (ok-pd (and (s/contains pd "add    $0xc0,") (s/contains pd "sub    $0xc0,") (s/contains pd "jo     ")
                      (s/contains pd "vpsrlq") (s/contains pd "vpor") (s/contains pd "vzeroupper") (not (s/contains pd "vmovdqu")) t))
          (ok-h64 (and (s/contains h64 "vmovdqu 0xe(") (s/contains h64 "vmovdqu 0x4e(")))
-         (ok-p2 (and (s/contains p2 "vpmullq") (s/contains p2 "vprolq") (s/contains p2 "vmovdqu 0xe(") (s/contains p2 "vmovdqu 0x2e(") (s/contains p2 "vmovdqu 0x4e(")))
-         (ok-xr (and (s/contains xr "vpmullq") (s/contains xr "vprolq") (s/contains xr "vmovdqu 0x4e(")))
+         (ok-p2 (and (s/contains p2 "vpmullq") (not (s/contains p2 "vprolq")) (s/contains p2 "ror    $0x21") (s/contains p2 "vmovdqu 0xe(") (s/contains p2 "vmovdqu 0x2e(") (s/contains p2 "vmovdqu 0x4e(")))
+         (ok-xr (and (s/contains xr "vpmullq") (not (s/contains xr "vprolq")) (s/contains xr "ror    $0x21") (s/contains xr "vmovdqu 0x4e(")))
          (esc-mov (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-fn-ok" "--args" "(((1 9 5)) -80 -1000000000 t)") ""))
          (esc-st (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-fn-ok" "--args" "(((3 5 -24 5)) -80 -1000000000 t)") ""))
          (esc-ok (sh/exec-cmd (list comp "--call" "xa-be-x64-lr-fn-ok" "--args" "(((2 0 5 -88) (3 5 -96 1)) -80 -1000000000 t)") "")))
@@ -812,7 +812,7 @@
              (cat (cdr r1) (cat " / " (cdr r2))))
          (fx+ (if (null fns) (progn (print "[SKIP] pipelined pin disassembly: objdump not found") 0)
                 (fx+ (ck (and ok-h64 ok-p2 ok-xr)
-                         "x86-64 pipelined pins fired: Mode 4 64 B hybrid (jl-i), Mode 5 AVX-512VL+DQ (vpmullq/vprolq) + Mode 5H ns=2 fallback, raw-spill dead-slot proof"
+                         "x86-64 pipelined pins fired: Mode 4 64 B hybrid (jl-i), Mode 5H Hybrid EVEX (vpmullq prep + scalar ror/imul, zero vprolq) + AVX2 fallback, raw-spill dead-slot proof"
                          (cat (if ok-h64 "h64=OK " "h64=MISS ") (cat (if ok-p2 "p2=OK " "p2=MISS ") (if ok-xr "raw=OK" "raw=MISS"))))
                      (ck (and ok-m4p ok-m4j ok-pd)
                          "x86-64 Mode 4 scalar byte-IV sc32 (jl-r + jl-i, <=2 prep muls) and Mode 1 dynamic jl-r (8s+16v) disassembly pins fired"
@@ -1198,6 +1198,224 @@
                               (cat "x86-64 live Mode-5H reuse-lim disassembly: vpmullq + vmovdqu 0x4e + bound reg " lreg " sub/cmp (fail-closed objdump)")
                               (if rl-dis-ok "ok" "MISS")))))))))
 
+;; Read little-endian unsigned 32-bit word at byte offset `i` in `bin`.
+(def- a64-rd32 ((bin str) (i i64)) -> i64
+  (fxor (char-code-at bin i)
+    (fxor (fxshl (char-code-at bin (fx+ i 1)) 8)
+      (fxor (fxshl (char-code-at bin (fx+ i 2)) 16) (fxshl (char-code-at bin (fx+ i 3)) 24)))))
+
+;; True when 32-bit AArch64 instruction `w` is an unsigned/unscaled 64-bit `ldr`/`str`/`ldur`/`stur` (flag-preserving, non-branch).
+(def- a64-flag-pres-ldst-p ((w i64)) -> bool
+  (or (fx= (fxand w 4290772992) 4177526784) (fx= (fxand w 4290772992) 4181721088)
+      (fx= (fxand w 4292873216) 4160749568) (fx= (fxand w 4292873216) 4164943872)))
+
+;; Count AArch64 `adds` (`0xAB000000`/`0xB1000000`) -> `adc` (`0x9A000000`) carry pairs in `bin[i..end)` allowing only
+;; flag-preserving non-branch 64-bit `ldr`/`str`/`ldur`/`stur` in a <=2-insn gap (any flag-clobber/branch resets gap).
+(def- a64-count-adds-adc ((bin str) (i i64) (end i64) (gap i64) (acc i64)) -> i64
+  (if (fx>= (fx+ i 3) end) acc
+    (let* ((w (a64-rd32 bin i))
+           (is-adds (or (fx= (fxand w 4292934656) 2868903936) (fx= (fxand w 4278190080) 2969567232)))
+           (is-adc (fx= (fxand w 4292934656) 2583691264)))
+      (cond
+        (is-adds (a64-count-adds-adc bin (fx+ i 4) end 3 acc))
+        ((and is-adc (fx> gap 0)) (a64-count-adds-adc bin (fx+ i 4) end 0 (fx+ acc 1)))
+        ((and (fx> gap 1) (a64-flag-pres-ldst-p w)) (a64-count-adds-adc bin (fx+ i 4) end (fx- gap 1) acc))
+        (t (a64-count-adds-adc bin (fx+ i 4) end 0 acc))))))
+
+;; True when `objdump -d` lines `ls` have a strictly consecutive `\tadd ` -> `\tadc ` pair within `rem` lines (no jumps).
+(def- x64-has-add-adc-near-p ((ls (list str)) (rem i64)) -> bool
+  (if (or (fx<= rem 0) (null ls) (null (cdr ls))) nil
+    (let ((l0 (car ls)))
+      (cond
+        ((and (s/contains l0 "\tadd ") (s/contains (cadr ls) "\tadc ")) t)
+        ((or (s/contains l0 "\tj") (s/contains l0 "\tret") (s/contains l0 "\tcall")) nil)
+        (t (x64-has-add-adc-near-p (cdr ls) (fx- rem 1)))))))
+
+;; True when `objdump -d` lines `ls` contain `p0` preceding a strictly consecutive `\tadd ` -> `\tadc ` carry pair (<=4 lines).
+(def- x64-has-seq3-p ((ls (list str)) (p0 str)) -> bool
+  (cond
+    ((or (null ls) (null (cdr ls)) (null (cddr ls))) nil)
+    ((and (s/contains (car ls) p0) (x64-has-add-adc-near-p (cdr ls) 4)) t)
+    (t (x64-has-seq3-p (cdr ls) p0))))
+
+;; Parse one hex string `s` to i64 (returns -1 on empty/invalid input).
+(def- parse-hex-u ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) (if (fx= n 0) -1 acc)
+    (let* ((c (char-code-at s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (parse-hex-u s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+;; Find `(vaddr . size)` of symbol `sym` from `nm -S` output lines `ls` (`"<hex16> <hex16> <type> <sym>"`), or nil.
+(def- find-nm-sym ((ls (list str)) (sym str))
+  (if (null ls) nil
+    (let* ((ln (s/trim (car ls))) (sfx (cat " " sym)))
+      (if (and (fx>= (len ln) 36) (s/ends-with ln sfx))
+        (cons (parse-hex-u (sub ln 0 16) 0 16 0) (parse-hex-u (sub ln 17 33) 0 16 0))
+        (find-nm-sym (cdr ls) sym)))))
+
+;; Count lines in `ls` containing `sub`.
+(def- count-lines-sub ((ls (list str)) (sub str) (acc i64)) -> i64
+  (if (null ls) acc (count-lines-sub (cdr ls) sub (if (s/contains (car ls) sub) (fx+ acc 1) acc))))
+
+;; First whitespace token after `pat` in `s`, or "" if absent.
+(def- tok-after ((s str) (pat str)) -> str
+  (let ((i (s/index-of s pat)))
+    (if (fx< i 0) ""
+      (let ((ws (s/split-ws (sub s (fx+ i (len pat)) (len s)))))
+        (if (null ws) "" (car ws))))))
+
+;; Extract `# <hex>` address of `rt_has_sse41` stored by `m4b_detect_sse41`.
+(def- find-sse41-addr ((ls (list str))) -> str
+  (if (null ls) ""
+    (let ((ln (car ls)))
+      (if (and (s/contains ln "\tmov ") (s/contains ln "%rax,") (s/contains ln "(%rip)") (s/contains ln "# "))
+        (tok-after ln "# ")
+        (find-sse41-addr (cdr ls))))))
+
+;; Count lines in `ls` whose `# <hex>` objdump comment matches `addr` exactly.
+(def- count-lines-addr ((ls (list str)) (addr str) (acc i64)) -> i64
+  (if (null ls) acc
+    (count-lines-addr (cdr ls) addr (if (equal (tok-after (car ls) "# ") addr) (fx+ acc 1) acc))))
+
+;; Split `ls` at the first line whose leading address token equals `lbl` (e.g. "40ddaf:").
+;; Returns `(fallthrough-lines . taken-lines)`, with `taken-lines` nil when `lbl` is absent.
+(def- split-at-addr ((ls (list str)) (lbl str) (acc (list str))) -> (pair (list str) (list str))
+  (if (null ls) (cons (reverse acc) nil)
+    (let ((ws (s/split-ws (car ls))))
+      (if (and (pairp ws) (equal (car ws) lbl))
+        (cons (reverse acc) ls)
+        (split-at-addr (cdr ls) lbl (cons (car ls) acc))))))
+
+;; Verify `s41-only-mul` entry dispatch loads `rt_has_sse41` (`s41-addr`), tests `%rax`,
+;; and branches (`jne <tgt>`) before the first `pshufb` to distinct fallback vs clone bodies:
+;; - fallthrough (`jne`..<tgt>) locally reloads `rt_has_sse41` (>= 2), with >= 2 `pshufb`, >= 2 `mul`, 0 `mulx`;
+;; - taken clone (<tgt>..end) has 0 local `rt_has_sse41` reloads, >= 2 unguarded `pshufb`, >= 2 `mul`, 0 `mulx`.
+(def- s41-clone-dispatch-ok-p ((ls (list str)) (s41-addr str)) -> bool
+  (cond
+    ((or (fx= (len s41-addr) 0) (null ls) (null (cdr ls)) (null (cdr (cdr ls)))) nil)
+    ((s/contains (car ls) "\tpshufb ") nil)
+    ((and (s/contains (car ls) "\tmov ")
+          (s/contains (car ls) "(%rip),%rax")
+          (equal (tok-after (car ls) "# ") s41-addr)
+          (s/contains (car (cdr ls)) "\ttest   %rax,%rax")
+          (s/contains (car (cdr (cdr ls))) "\tjne "))
+     (let* ((tgt (tok-after (car (cdr (cdr ls))) "\tjne "))
+            (sp (if (fx> (len tgt) 0)
+                  (split-at-addr (cdr (cdr (cdr ls))) (cat tgt ":") nil)
+                  (cons nil nil)))
+            (fall (car sp))
+            (taken (cdr sp)))
+       (and (pairp taken)
+            (fx>= (count-lines-addr fall s41-addr 0) 2)
+            (fx>= (count-lines-sub fall "\tpshufb " 0) 2)
+            (fx>= (count-lines-sub fall "\tmul " 0) 2)
+            (fx= (count-lines-sub fall "\tmulx " 0) 0)
+            (fx= (count-lines-addr taken s41-addr 0) 0)
+            (fx>= (count-lines-sub taken "\tpshufb " 0) 2)
+            (fx>= (count-lines-sub taken "\tmul " 0) 2)
+            (fx= (count-lines-sub taken "\tmulx " 0) 0))))
+    (t (s41-clone-dispatch-ok-p (cdr ls) s41-addr))))
+
+;; Pin named `mulx-rrr` IR opcode dispatch, 128-bit carry-add canonicalization (`l.shr` hoisted before `l.add.c`),
+;; x86-64 `mulx`+`add`+`adc` + `ALIEN_NO_BMI2=1` fallback parity, cold straight-line & SSE4.1-only clone guards,
+;; AArch64 `adds`->`adc` pairs inside `mul128-pin`, and Wasm32 build parity.
+(def- check-mul128-addc-pins ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path dir "mul128_pin.aln"))
+         (b1 (join-path dir "m128_o1")) (b2 (join-path dir "m128_o2"))
+         (ba (join-path dir "m128_a64")) (bw (join-path dir "m128_w32.wasm"))
+         ;; Independently computed via exact arbitrary-precision 128-bit reference (100003 iters + cold-mul-noclone + s41-only-mul).
+         (gold "18066753923855045680 29003587 29000151")
+         (mx-id (sh/exec-cmd (list comp "--call" "xa-op-id" "--args" "(\"mulx-rrr\")") ""))
+         (mx-nm (sh/exec-cmd (list comp "--call" "xa-norm-insts" "--args" "(((\"mulx-rrr\" 8 9 10)))") ""))
+         (mx-gs (sh/exec-cmd (list comp "--call" "xa-gas-inst" "--args" "((410 8 9 10))") ""))
+         (ok-mx-asm (and (fx= (at mx-id 0) 0) (equal (s/trim (at mx-id 1)) "410")
+                         (fx= (at mx-nm 0) 0) (equal (s/trim (at mx-nm 1)) "((410 8 9 10))")
+                         (fx= (at mx-gs 0) 0) (s/contains (at mx-gs 1) "mulx r8, r9, r10")))
+         (code (cat "(def- mul128-pin ((i i64) (n i64) (a int) (b int) (lo int) (hi int)) -> int\n"
+                    "  (if (fx>= i n) (u64-xor lo hi)\n"
+                    "    (let* ((plo (u64* a b)) (phi (u64-mulhi a b)) (nlo (u64+ lo plo)))\n"
+                    "      (mul128-pin (fx+ i 1) n (u64+ a 11400714819323198485) (u64-xor b 13787848793156543929)\n"
+                    "        nlo (u64+ (u64+ hi phi) (u64-add-carry lo plo))))))\n"
+                    "(def- cold-mul-noclone-lp ((i i64) (n i64) (acc i64)) -> i64\n"
+                    "  (if (fx>= i n) acc (cold-mul-noclone-lp (fx+ i 1) n (fx+ acc (fxand i 7)))))\n"
+                    "(def cold-mul-noclone ((a i64) (b i64) (n i64)) -> int\n"
+                    "  (let* ((ua (u64 a)) (ub (u64 b))\n"
+                    "         (p0 (u64* ua ub)) (h0 (u64-mulhi ua ub))\n"
+                    "         (p1 (u64* h0 ua)) (h1 (u64-mulhi h0 ua))\n"
+                    "         (p2 (u64* h1 ub)) (h2 (u64-mulhi h1 ub))\n"
+                    "         (s (u64+ (u64+ p0 p1) (u64+ p2 h2))))\n"
+                    "    (u64+ s (u64 (cold-mul-noclone-lp 0 n 0)))))\n"
+                    "(def s41-only-mul ((out !u8-vec) (src &u8-vec) (i i64) (n i64) (a i64) (b i64)) -> int\n"
+                    "  (if (or (fx>= i n) (fx> (fx+ i 16) (u8-vec-len out)) (fx> (fx+ i 16) (u8-vec-len src)))\n"
+                    "    (let* ((k (u8-vec-len out)) (ua (u64 a)) (ub (u64 b))\n"
+                    "           (p0 (u64* ua ub)) (h0 (u64-mulhi ua ub)))\n"
+                    "      (u64+ (u64+ p0 h0) (u64 k)))\n"
+                    "    (s41-only-mul (u8-vec-swizzle16 out i src i \"\\t\\n\\r\\t\\n\\r\\t\\n\\r\\t\\n\\r\\t\\n\\r \" 0) src (fx+ i 16) n a b)))\n"
+                    "(def xa-cli-main () -> i64 !io\n"
+                    "  (let* ((src (u8-vec-make 64 7)) ((out !u8-vec) (u8-vec-make 64 0)))\n"
+                    "    (print (cat (str (mul128-pin 0 100003 (u64 1) (u64 2) (u64 0) (u64 0)))\n"
+                    "                (cat \" \" (cat (str (cold-mul-noclone 1000003 29 1000))\n"
+                    "                              (cat \" \" (str (s41-only-mul out src 0 64 1000003 29))))))) 0))\n"))
+         (_w (write-file src code))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" src "--bin" b2) ""))
+         (ca (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--target" "aarch64-linux" "--verify-ir" "--file" src "--bin" ba) ""))
+         (cw (sh/exec-cmd (list alien "--compiler" comp "-O2" "--target" "wasm32" "--out-obj" bw "--file" src) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1)) (cons nil "no b1")))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2)) (cons nil "no b2")))
+         (r2nb (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_BMI2=1" b2)) (cons nil "no b2nb")))
+         (r2ns (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_SSE41=1" b2)) (cons nil "no b2ns")))
+         (qbin (sh/which "qemu-aarch64"))
+         (has-q (and (stringp qbin) (fx> (len qbin) 0)))
+         (qa (if (and (stringp qbin) (fx> (len qbin) 0) (fx= (at ca 0) 0)) (run-cmd (list qbin ba)) (cons nil "no qemu")))
+         (od (sh/which "objdump")) (has-od (and (stringp od) (fx> (len od) 0)))
+         (nm (sh/which "nm")) (has-nm (and (stringp nm) (fx> (len nm) 0)))
+         (od-fns (if (and (stringp od) (fx> (len od) 0) (fx= (at c2 0) 0))
+                   (split-objdump-fns (at (sh/exec-cmd (list od "-d" b2) "") 1)) nil))
+         (fn2 (if (null od-fns) "" (fn-chunk od-fns "mul128-pin")))
+         (fn-nc (if (null od-fns) "" (fn-chunk od-fns "cold-mul-noclone")))
+         (fn-s41 (if (null od-fns) "" (fn-chunk od-fns "s41-only-mul")))
+         (s41-addr (if (null od-fns) "" (find-sse41-addr (s/split-lines (fn-chunk od-fns "m4b_detect_sse41")))))
+         (fn2-ls (s/split-lines fn2))
+         (fn-s41-ls (s/split-lines fn-s41))
+         (ok-x64 (and (fx> (len fn2) 0) (x64-has-seq3-p fn2-ls "\tmulx ") (x64-has-seq3-p fn2-ls "\tshr    $0x3f")))
+         (ok-nc (and (fx> (len fn-nc) 0) (s/contains fn-nc "\tmul ") (not (s/contains fn-nc "\tmulx "))))
+         (ok-s41 (and (fx> (len fn-s41) 0) (s41-clone-dispatch-ok-p fn-s41-ls s41-addr)
+                      (not (s/contains fn-s41 "\tmulx "))))
+         (abin (if (fx= (at ca 0) 0) (read-file ba) ""))
+         (sym-a (if (and (stringp nm) (fx> (len nm) 0) (fx= (at ca 0) 0))
+                  (find-nm-sym (s/split-lines (at (sh/exec-cmd (list nm "-S" ba) "") 1)) "mul128-pin") nil))
+         (a-off (if (and (pairp sym-a) (fx>= (car sym-a) 4194304)) (fx- (car sym-a) 4194304) -1))
+         (a-sz (if (pairp sym-a) (cdr sym-a) 0))
+         (a64-pairs (if (and (fx>= a-off 0) (fx> a-sz 0) (fx<= (fx+ a-off a-sz) (len abin)))
+                      (a64-count-adds-adc abin a-off (fx+ a-off a-sz) 0 0) -1)))
+    (fx+ (ck ok-mx-asm "IR-unit: named mulx-rrr resolves via xa-op-id=410, xa-norm-insts, and xa-gas-inst"
+             (cat (at mx-id 1) (cat "/" (cat (at mx-nm 1) (cat "/" (at mx-gs 1))))))
+         (fx+ (ck (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at ca 0) 0) (fx= (at cw 0) 0)
+                       (car r1) (equal (cdr r1) gold)
+                       (car r2) (equal (cdr r2) gold)
+                       (car r2nb) (equal (cdr r2nb) gold)
+                       (car r2ns) (equal (cdr r2ns) gold))
+                  "mul128 addc+adc/mulx x86-64 -O1 == -O2 == NO_BMI2 == NO_SSE41 == golden & AArch64/Wasm32 build parity (100003 iters)"
+                  (cat (cdr r1) (cat "/" (cat (cdr r2) (cat "/" (cat (cdr r2nb) (cat "/" (cdr r2ns))))))))
+              (fx+ (if (not has-q)
+                     (progn (print "[SKIP] mul128 AArch64 qemu-aarch64 live parity: qemu-aarch64 not found") 0)
+                     (ck (and (car qa) (equal (cdr qa) gold))
+                         "mul128 AArch64 qemu-aarch64 live execution parity" (cdr qa)))
+                   (fx+ (if (not has-od)
+                          (progn (print "[SKIP] x86-64 mul128-pin disassembly: objdump not found") 0)
+                          (fx+ (ck ok-x64 "x86-64 mul128-pin disassembly emits BMI2 mulx + fused add/adc + hoisted shr $0x3f" fn2)
+                               (fx+ (ck ok-nc "x86-64 cold-mul-noclone does NOT trigger BMI2 mulx cloning outside loop" fn-nc)
+                                    (ck ok-s41 "x86-64 s41-only-mul entry rt_has_sse41 dispatch splits guarded fallthrough vs unguarded SSE4.1 clone with ZERO mulx" fn-s41))))
+                        (if (not has-nm)
+                          (progn (print "[SKIP] AArch64 mul128-pin carry-pair check: nm not found") 0)
+                          (ck (fx>= a64-pairs 8)
+                              (cat "AArch64 mul128-pin function range emits native adds->adc carry pairs (pairs=" (cat (str a64-pairs) ")"))
+                              (cat "off=" (cat (str a-off) (cat " sz=" (cat (str a-sz) (cat " pairs=" (str a64-pairs))))))))))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -1254,7 +1472,8 @@
                             (fx+ (check-lr-escapes comp)
                                  (fx+ (check-lf-rot-and-pre alien comp irv dir)
                                       (fx+ (check-u8-copy-avx2 alien comp dir)
-                                           (check-w57-pins alien comp dir))))))))
+                                           (fx+ (check-w57-pins alien comp dir)
+                                                (check-mul128-addc-pins alien comp dir)))))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_avx2_u64_loop_vec_test: ALL PASSED") 0)

@@ -1385,6 +1385,12 @@
              (xa-word-l-fold-sar-insts insts (fx+ i 1) n xnm max-c idx0 (put add-m dn c) (cons ins acc) chg)
              (xa-word-l-fold-sar-insts insts (fx+ i 1) n xnm max-c idx0 add-m (cons ins acc) chg))))
         (t (xa-word-l-fold-sar-insts insts (fx+ i 1) n xnm max-c idx0 add-m (cons ins acc) chg))))))
+;; Zero-alloc scan over loop block list `bids` for any `l.add.c` instruction (reuses `xa-word-l-has-addc-insts-p`).
+(def- xa-air-opt-lu-bids-has-addc-p (bids (blocks vec)) -> bool
+  (cond ((null bids) nil)
+        ((let ((is (xa-air-blk-insts (vec-ref blocks (car bids))))) (xa-word-l-has-addc-insts-p is 0 (vec-len is) nil)) t)
+        (t (xa-air-opt-lu-bids-has-addc-p (cdr bids) blocks))))
+
 ;; Unroll factor of a canonical call/store/trap-free loop.
 (def xa-word-loop-unroll-factor (bids blocks (n i64) sum lp fx)
   (let ((nb (xa-list-len bids)))
@@ -1392,6 +1398,7 @@
       ((or (fx> nb 4) (nth 0 sum) (nth 1 sum) (nth 2 sum)) 0)
       ((not (xa-air-opt-loop-no-cold-p bids blocks)) 0)
       ((not (xa-air-opt-loop-closed-p bids (vec-ref lp 0) (vec-ref lp 1) blocks (vec-ref fx 1))) 0)
+      ((and (fx<= nb 2) (fx<= n 12) (xa-air-opt-lu-bids-has-addc-p bids blocks)) 8)
       ((or (fx<= n 10) (and (fx<= nb 2) (fx<= n 12))) 4)
       ((or (fx<= n 16) (and (fx<= nb 2) (fx<= n 36))) 2)
       (t 0))))
