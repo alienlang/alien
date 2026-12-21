@@ -1423,17 +1423,16 @@
     ((or (has rg-set b) (has covered b)) (xa-air-opt-loop-uncovered-clean-p blocks (fx+ b 1) nb rg-set covered defs))
     ((fx> (map-len (xa-air-opt-loop-out-uses blocks b (fx+ b 1) rg-set defs (map))) 0) nil)
     (t (xa-air-opt-loop-uncovered-clean-p blocks (fx+ b 1) nb rg-set covered defs))))
-;; Repair all dedicated exits in `exits` (`((ei . pi) ...)`), accumulating `(rm . taken)` or returning `'no`.
-(def- xa-air-opt-loop-lcssa-multi-step (exits lp (fx vec) rg-set defs covered rm taken)
+;; Repair all dedicated exits in `exits` (`mp-ok` allows multi-pred all-in-region exits for post-DSB LUT-BCE).
+(def- xa-air-opt-loop-lcssa-multi-step (exits lp (fx vec) rg-set defs covered rm taken (mp-ok bool))
   (if (null exits)
     (if (xa-air-opt-loop-uncovered-clean-p (vec-ref fx 0) 0 (vec-len (vec-ref fx 0)) rg-set covered defs)
       (cons rm taken)
       'no)
     (let* ((blocks (vec-ref fx 0))
-           (ei (car (car exits)))
-           (pi (cdr (car exits)))
+           (ei (car (car exits))) (pi (cdr (car exits)))
            (eps (get (vec-ref fx 3) ei)))
-      (if (not (and (pairp eps) (null (cdr eps)) (fx= (car eps) pi) (has rg-set pi)))
+      (if (not (and (pairp eps) (if mp-ok (xa-air-opt-loop-preds-in-set-p eps rg-set) (and (null (cdr eps)) (fx= (car eps) pi) (has rg-set pi)))))
         'no
         (let ((reach (xa-air-opt-loop-exit-reach (list ei) rg-set blocks (vec-ref fx 1) defs covered (map))))
           (if (eq reach 'fail)
@@ -1442,22 +1441,23 @@
                    (cov2 (xa-obj-x64-str-set rbids covered))
                    (us (map-keys (xa-air-opt-loop-uses-in-bids rbids blocks rg-set defs (map)))))
               (cond
-                ((null us) (xa-air-opt-loop-lcssa-multi-step (cdr exits) lp fx rg-set defs cov2 rm taken))
-                ((not (xa-air-opt-loop-all-in-p us pi lp fx)) 'no)
+                ((null us) (xa-air-opt-loop-lcssa-multi-step (cdr exits) lp fx rg-set defs cov2 rm taken mp-ok))
+                ((not (xa-air-opt-loop-all-in-preds-p us eps lp fx)) 'no)
                 (t
                  (let* ((ep (xa-air-opt-loop-exit-params us fx taken nil (map)))
                         (rm1 (xa-air-opt-loop-subst-bids rbids blocks (nth 1 ep) rm))
                         (e2 (get rm1 ei))
                         (en (xa-air-blk-name e2))
-                        (pblk (if (has rm1 pi) (get rm1 pi) (vec-ref blocks pi)))
-                        (rm2 (put (put rm1 ei (xa-air-mk-blk (xa-air-blk-id e2) en (append (xa-air-blk-params e2) (nth 0 ep))
-                                                (xa-air-blk-insts e2) (xa-air-blk-term e2) (xa-air-blk-attrs e2)))
-                                  pi (xa-air-opt-loop-retarget pblk (map) en (xa-air-opt-loop-name-vars us nil)))))
-                   (xa-air-opt-loop-lcssa-multi-step (cdr exits) lp fx rg-set defs cov2 rm2 (nth 2 ep))))))))))))
-;; Multi-exit LCSSA driver for loops with multiple dedicated single-pred exits (e.g. early-exit search loops).
-(def xa-air-opt-loop-lcssa-multi (lp fx rg defs taken)
+                        (rm1a (xa-air-opt-loop-retarget-preds eps blocks en (xa-air-opt-loop-name-vars us nil) (map) rm1))
+                        (rm2 (put rm1a ei (xa-air-mk-blk (xa-air-blk-id e2) en (append (xa-air-blk-params e2) (nth 0 ep))
+                                            (xa-air-blk-insts e2) (xa-air-blk-term e2) (xa-air-blk-attrs e2)))))
+                   (xa-air-opt-loop-lcssa-multi-step (cdr exits) lp fx rg-set defs cov2 rm2 (nth 2 ep) mp-ok)))))))))))
+;; Multi-exit LCSSA driver (`mp-ok` enables multi-pred all-in-region exits for post-DSB LUT-BCE).
+(def xa-air-opt-loop-lcssa-multi-ex (lp fx rg defs taken (mp-ok bool))
   (let* ((exits (xa-air-opt-loop-exits-blks (cdr rg) (car rg) (vec-ref fx 0) (vec-ref fx 1) defs (map) nil)))
-    (if (null exits) 'no (xa-air-opt-loop-lcssa-multi-step exits lp fx (car rg) defs (map) (map) taken))))
+    (if (null exits) 'no (xa-air-opt-loop-lcssa-multi-step exits lp fx (car rg) defs (map) (map) taken mp-ok))))
+;; Multi-exit LCSSA driver for loops with multiple dedicated single-pred exits (used by pre-uiv2 loop versioning).
+(def xa-air-opt-loop-lcssa-multi (lp fx rg defs taken) (xa-air-opt-loop-lcssa-multi-ex lp fx rg defs taken nil))
 ;; True when every successor of the region blocks `bids` but the guard block `g` lies in the region `set` or is a
 ;; terminal block reading no region value `defs` (a shared trap, which both copies may then enter).
 (def- xa-air-opt-loop-shut-p (bids (g i64) set blocks blkidx defs)

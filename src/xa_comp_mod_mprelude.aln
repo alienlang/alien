@@ -2059,13 +2059,14 @@
 ;; Parallel worker running fused AIR-H -> H2L -> KD -> AIR-L pre-opt over one LPT bucket (`on-p = t`).
 (def- xa-air-opt-hl-par-chunk-on (task) (let ((sh (cdr task))) (xa-air-opt-hl-par-loop-core (car task) (nth 0 sh) (nth 1 sh) nil t (nth 2 sh))))
 
-;; True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
-;; (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+;; True when function `fn` carries an attribute or worker name incompatible with Proven-Writable / RGP twin wrapping
+;; (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body`/`wproof-calls`, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
 (def xa-air-ptw-forbid-attr-p (fn)
   (let ((attrs (xa-air-fn-attrs fn)) (fname (xa-air-fn-name fn)))
     (or (xa-air-v-has-attr-p attrs "raw-f64-v2")
         (xa-air-v-has-attr-p attrs "raw-mv")
         (xa-air-v-has-attr-p attrs "wproof-body")
+        (xa-air-v-has-attr-p attrs "wproof-calls")
         (xa-air-v-has-attr-p attrs "no-tc")
         (xa-air-v-has-attr-p attrs "isr")
         (xa-air-v-has-attr-p attrs "noguard")
