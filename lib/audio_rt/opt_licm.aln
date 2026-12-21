@@ -16,6 +16,7 @@
     step-split-licm-budget
     excl-kstate-rns
     step-promote-kstate
+    step-promote-kstate-ro
     SForInterPlan sfi-vn sfi-n sfi-accs sfi-vg-hoist sfi-fr-body sfi-vg-flush sfi-tail-outs
     step-match-sfor-interchange
     CascadeChan cc-in-port cc-out-port cc-x-var cc-vn cc-n cc-inv-hoist cc-state-pre cc-st-hoist cc-fr-body cc-st-flush
@@ -726,22 +727,25 @@
         (scan-ks-stmts k excl sc1 (cdr ss)))))
 
   ;; Build promotion map `slot-key -> local-name`, pre-loop `SLet`s, and post-loop `SStore`s (up to `max-slots`).
+  ;; When `prom-ro` is true, read-only `KState` slots are also promoted (with no post-loop flush).
   (def- build-promos ((slots (list (pair (pair str i64) ir/Ty))) (bad (list str)) (dirty (list str))
-                      (pfx str) (id i64) (max-slots i64)
+                      (prom-ro bool) (pfx str) (id i64) (max-slots i64)
                       (pmap (map str str)) (pre (list ir/Stmt)) (post (list ir/Stmt)))
       -> (pair (map str str) (pair (list ir/Stmt) (list ir/Stmt)))
     (if (or (null slots) (fx>= id max-slots))
       (cons pmap (cons (reverse pre) (reverse post)))
       (let* ((it (car slots))
              (rn (car (car it))) (c (cdr (car it))) (ty (cdr it))
-             (sk (slot-key rn c)))
-        (if (or (not (null (member rn bad))) (null (member sk dirty)))
-          (build-promos (cdr slots) bad dirty pfx id max-slots pmap pre post)
+             (sk (slot-key rn c))
+             (is-dirty (not (null (member sk dirty)))))
+        (if (or (not (null (member rn bad))) (and (not prom-ro) (not is-dirty)))
+          (build-promos (cdr slots) bad dirty prom-ro pfx id max-slots pmap pre post)
           (let* ((nm (cat pfx (str id)))
                  (ld (ir/SLet nm ty (ir/XLoad ty rn (ir/IConst c))))
-                 (st (ir/SStore ty rn (ir/IConst c) (ir/XVar nm))))
-            (build-promos (cdr slots) bad dirty pfx (fx+ id 1) max-slots
-                          (map-put pmap sk nm) (cons ld pre) (cons st post)))))))
+                 (post1 (if (not is-dirty) post
+                          (cons (ir/SStore ty rn (ir/IConst c) (ir/XVar nm)) post))))
+            (build-promos (cdr slots) bad dirty prom-ro pfx (fx+ id 1) max-slots
+                          (map-put pmap sk nm) (cons ld pre) post1))))))
 
   ;; Rewrite promoted `XLoad`s in `e` to `XVar`.
   (def- rw-ks-expr ((pmap (map str str)) (e ir/Expr)) -> ir/Expr
@@ -790,22 +794,32 @@
                   ((ir/SDelayWrite ln v) (ir/SDelayWrite ln (rw-ks-expr pmap v))))))
         (rw-ks-stmts pmap (cdr ss) (cons s1 acc)))))
 
-  ;; Promote eligible constant-index `KState` slots inside `body` into segment-scoped locals (up to `max-slots`).
-  ;; Returns `(pair pre-loads (pair rewritten-body post-stores))`.
-  (def step-promote-kstate ((k ir/Kernel) (excl-rns (list str)) (hoist (list ir/Stmt)) (body (list ir/Stmt))
-                            (max-slots i64)) -> (pair (list ir/Stmt) (pair (list ir/Stmt) (list ir/Stmt)))
+  ;; Internal core of `step-promote-kstate` with optional read-only slot promotion `prom-ro`.
+  (def- step-promote-kstate-core ((k ir/Kernel) (excl-rns (list str)) (hoist (list ir/Stmt)) (body (list ir/Stmt))
+                                  (max-slots i64) (prom-ro bool))
+      -> (pair (list ir/Stmt) (pair (list ir/Stmt) (list ir/Stmt)))
     (if (fx<= max-slots 0)
       (cons nil (cons body nil))
       (let* ((sc (scan-ks-stmts k excl-rns (make-KsScan nil (map) nil nil) body))
              (pfx (fresh-prefix (append hoist body) "%ks_"))
              (pr (build-promos (reverse (KsScan-slots sc)) (KsScan-bad sc) (KsScan-dirty sc)
-                               pfx 0 max-slots (map) nil nil))
+                               prom-ro pfx 0 max-slots (map) nil nil))
              (pmap (car pr))
              (pre (car (cdr pr)))
              (post (cdr (cdr pr))))
         (if (null pre)
           (cons nil (cons body nil))
           (cons pre (cons (rw-ks-stmts pmap body nil) post))))))
+
+  ;; Promote eligible dirty constant-index `KState` slots inside `body` into segment-scoped locals (up to `max-slots`).
+  (def step-promote-kstate ((k ir/Kernel) (excl-rns (list str)) (hoist (list ir/Stmt)) (body (list ir/Stmt))
+                            (max-slots i64)) -> (pair (list ir/Stmt) (pair (list ir/Stmt) (list ir/Stmt)))
+    (step-promote-kstate-core k excl-rns hoist body max-slots nil))
+
+  ;; Promote eligible dirty AND read-only constant-index `KState` slots inside `body` (for Wasm32 unlimited locals).
+  (def step-promote-kstate-ro ((k ir/Kernel) (excl-rns (list str)) (hoist (list ir/Stmt)) (body (list ir/Stmt))
+                               (max-slots i64)) -> (pair (list ir/Stmt) (pair (list ir/Stmt) (list ir/Stmt)))
+    (step-promote-kstate-core k excl-rns hoist body max-slots t))
 
   ;; ---- Independent-Group `SFor` Segment Interchange (exact left-to-right IEEE-754 fold) ----
 
@@ -1252,28 +1266,30 @@
         ((ir/XDelayRead la d1) (match b ((ir/XDelayRead lb d2) (and (equal la lb) (expr-bit-eq-p d1 d2))) (_ nil)))
         ((ir/XBlockIn pa ja) (match b ((ir/XBlockIn pb jb) (and (fx= pa pb) (iexpr-bit-eq-p ja jb))) (_ nil))))))
 
-  ;; True when scalar `TF32` expression `e` is statically guaranteed never to evaluate to NaN given `nn` non-NaN var map.
+  ;; True when `e` (`TF32` or `TF32x4`) is statically guaranteed non-NaN given `nn` (immutable non-NaN `TF32`/`TF32x4` vars).
   (def expr-nonnan-f32-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (match e
       ((ir/XF32 bits) (fx<= (fxand bits 2147483647) 2139095040))
       ((ir/XVar nm) (map-has nn nm))
-      ((ir/XGuard ty _ r) (and (equal ty (ir/TF32)) (expr-nonnan-f32-p nn r)))
+      ((ir/XSplat ty a) (and (equal ty (ir/TF32x4)) (expr-nonnan-f32-p nn a)))
+      ((ir/XExtract ty _ a) (and (equal ty (ir/TF32x4)) (expr-nonnan-f32-p nn a)))
+      ((ir/XGuard ty _ r) (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))) (expr-nonnan-f32-p nn r)))
       ((ir/XFUn op ty a)
-       (and (equal ty (ir/TF32))
+       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
             (or (equal op (ir/FFlush)) (equal op (ir/FNeg)) (equal op (ir/FAbs)))
             (expr-nonnan-f32-p nn a)))
       ((ir/XFBin op ty a b)
-       (and (equal ty (ir/TF32))
+       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
             (or (equal op (ir/FPmin)) (equal op (ir/FPmax)))
             (expr-nonnan-f32-p nn a)
             (expr-nonnan-f32-p nn b)))
       ((ir/XSelect ty m a b)
-       (and (equal ty (ir/TF32))
+       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
             (or (and (expr-nonnan-f32-p nn a) (expr-nonnan-f32-p nn b))
                 (and (expr-nonnan-f32-p nn b)
                      (match m
                        ((ir/XFCmp op cty ca cb)
-                        (and (equal op (ir/FEq)) (equal cty (ir/TF32)) (expr-bit-eq-p ca cb) (expr-bit-eq-p ca a)))
+                        (and (equal op (ir/FEq)) (equal cty ty) (expr-bit-eq-p ca cb) (expr-bit-eq-p ca a)))
                        (_ nil))))))
       ((ir/XCvt op _ to _)
        (and (equal to (ir/TF32)) (or (equal op (ir/CvtS)) (equal op (ir/CvtU)))))

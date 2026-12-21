@@ -1336,7 +1336,7 @@
        (let* ((ap (pool-alloc pl (ir-ty-to-wt ty)))
               (idx (car ap))
               (nn0 (PoolRec-nn-f32 pl))
-              (nn1 (if (and (equal ty (ir/TF32)) (opt/expr-nonnan-f32-p nn0 e))
+              (nn1 (if (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))) (opt/expr-nonnan-f32-p nn0 e))
                      (map-put nn0 n t)
                      (map-del nn0 n)))
               (bf0 (PoolRec-bfin pl))
