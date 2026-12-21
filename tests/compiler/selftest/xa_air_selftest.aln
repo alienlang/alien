@@ -1649,3 +1649,16 @@
              (fx< (string-find tw "lv-avx2-vz" 0) 0) (fx< (string-find tw "(call (sym ex8)" 0) 0)
              (fx>= (string-find t4 "lv-avx2-sl" 0) 0) (fx< (string-find t4 "lvf_vt" 0) 0) (fx< (string-find tw0 "lv-avx2-sl" 0) 0)
              (fx< (string-find t7 "lv-avx2-sl" 0) 0) (fx>= (string-find t9 "lv-avx2" 0) 0) (fx< (string-find t9 "lv-avx2-sl" 0) 0) (xa-air-opt-lvf-w4d-uok-p))))))
+
+;; Apply `xa-air-l-r1w-fn` to each function in `fns`.
+(def- xa-air-l-r1w-map-fns (fns acc)
+  (if (null fns) (reverse acc) (xa-air-l-r1w-map-fns (cdr fns) (cons (xa-air-l-r1w-fn (car fns)) acc))))
+
+;; Parse an AIR-L module from `in-path`, run `xa-air-l-r1w-fn` on every function + `xa-air-verify-mod`, and write to `out-path`.
+(def xa-air-l-r1w-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
+  (let ((pr (xa-air-parse-str (read-file in-path))))
+    (if (xa-air-err-p pr) (error (cat "parse-err: " (str (cdr pr))))
+      (let* ((m0 (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-l-r1w-map-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
+             (v1 (xa-air-verify-mod m1)))
+        (if (null (car v1)) (error (cat "verify-err: " (str (nth 1 v1)))) (progn (write-file out-path (xa-air-print-mod m1)) "OK"))))))
