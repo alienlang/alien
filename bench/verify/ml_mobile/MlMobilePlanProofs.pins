@@ -1,0 +1,29 @@
+;;; bench/verify/ml_mobile/MlMobilePlanProofs.pins -- Model pin for MlMobilePlanProofs.lean
+;;; Pins the exact Lean 4 toolchain version, the SHA-256 of the entire normalized LF contents of
+;;; `bench/verify/ml_mobile/MlMobilePlanProofs.lean` (stored under `prefix-sha256` for schema
+;;; compatibility with `AlienWebWave7Safety.pins`, as this file has no generated vector marker),
+;;; live constants derived from `lib/ml_mobile/{ampk_check,ampk_defs,ampk_plan_check,ref_sample,verify_plan}.aln`,
+;;; and C/model-only constants checked against the Lean source text by `check-ml-mobile-vectors.aln`.
+;;; Update only in a reviewed diff.
+
+(ml-mobile-pin
+  (lean-version "4.36.0")
+  (prefix-sha256 "a5451d14565fc65d1b254da8739a93a668c3a9ded75626e41f0056da341c24d4")
+  (lean-file "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
+  (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+  (pinned-constants
+    (value-limit 281474976710656)
+    (align-min 64)
+    (align-max 65536)
+    (text-kind-programs 1)
+    (whisper-kind-programs 3)
+    (vad-kind-programs 4)
+    (vision-kind-programs 8)
+    (err-ok 0)
+    (err-nonfinite 5)
+    (err-masked 9)
+    (tok-scratch-role-size 1572864)
+    (vad-prob-role-size 4))
+  (model-constants
+    (attn-tile-len 64 "min 64 (L - 64 * t)")
+    (i8mm-stack-cap 8192 "i8mmPathStack frame p <= 8192")))

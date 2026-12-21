@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-pins: bench/verify/ml_mobile/MlMobilePlanProofs.pins
 /-
   bench/verify/ml_mobile/MlMobilePlanProofs.lean -- Wave 1 Init-only Lean 4 proofs for
   PLAN/MEMPLAN validation, buffer non-aliasing, latest-writer initialization coverage,
