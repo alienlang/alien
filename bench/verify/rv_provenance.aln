@@ -1,0 +1,2079 @@
+;;; bench/verify/rv_provenance.aln -- Hardened 3-Tier Lean 4 Proof Provenance Checker, Auditor & Ratchet
+;;; Sibling module imported by `bench/verify/run_verify.aln`.
+;;; Enforces `-- @alien-proof: extracted | pinned-model | design-spec` via a single-pass lexical scanner,
+;;; fail-closed trusted tool resolution, O(W + P) tokenized exact-path wiring, symlink-safe traversal,
+;;; faithful `git read-tree` + `checkout-index` `--head` snapshots, and a complete O(P + F) reverse index.
+
+(module rv_provenance
+  (import str :as s)
+  (import sh :as sh)
+  (import crypto :as crypto)
+  (import rv_mk_wiring :as mkw)
+  (export check-provenance-file
+          run-provenance-check
+          run-provenance-audit
+          run-provenance-ratchet
+          run-provenance-selftest)
+
+  ;; Normalize CRLF ("\r\n") to LF ("\n") in O(N).
+  (def- norm-lf-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> str
+    (let ((hit (string-find txt "\r\n" pos)))
+      (if (fx< hit 0)
+        (bytes-concat (reverse (cons (sub txt pos n) acc)))
+        (norm-lf-loop txt (fx+ hit 2) n (cons "\n" (cons (sub txt pos hit) acc))))))
+
+  ;; Normalize CRLF line endings to LF.
+  (def- norm-lf ((txt str)) -> str
+    (norm-lf-loop txt 0 (len txt) nil))
+
+  ;; Return t iff byte c is an ASCII identifier byte [A-Za-z0-9_].
+  (def- id-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 95)))
+
+  ;; Return t iff byte c can precede a Lean identifier prime `'` (ASCII ident, prime `'`, or UTF-8 >= 128).
+  (def- lean-ident-prev-p ((c i64)) -> bool
+    (or (id-byte-p c) (fx= c 39) (fx>= c 128)))
+
+  ;; Return t iff byte c can belong to a repo-relative path token [A-Za-z0-9_./-].
+  (def- path-byte-p ((c i64)) -> bool
+    (or (id-byte-p c) (fx= c 47) (fx= c 46) (fx= c 45)))
+
+  ;; Scan end of current path-byte run starting at txt[i..n).
+  (def- scan-path-end ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (path-byte-p (byte txt i)))
+      (scan-path-end txt (fx+ i 1) n)
+      i))
+
+  ;; Skip non-path bytes starting at txt[i..n).
+  (def- skip-non-path ((txt str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (path-byte-p (byte txt i))))
+      (skip-non-path txt (fx+ i 1) n)
+      i))
+
+  ;; Tokenize all path-like tokens (containing '/' or ending in .lean/.aln/.pins) in O(W) into a hash set.
+  (def- tokenize-paths-loop ((txt str) (i i64) (n i64) (pset (map str bool))) -> (map str bool)
+    (let ((st (skip-non-path txt i n)))
+      (if (fx>= st n)
+        pset
+        (let* ((ed (scan-path-end txt st n))
+               (raw-tok (sub txt st ed))
+               (tok (if (s/starts-with raw-tok "./") (sub raw-tok 2 (len raw-tok)) raw-tok))
+               (keep (or (s/contains tok "/")
+                         (s/ends-with tok ".lean")
+                         (s/ends-with tok ".aln")
+                         (s/ends-with tok ".pins"))))
+          (tokenize-paths-loop txt ed n (if keep (put pset tok t) pset))))))
+
+  ;; Tokenize text into a path hash set in O(W).
+  (def- tokenize-paths ((txt str)) -> (map str bool)
+    (tokenize-paths-loop txt 0 (len txt) (map)))
+
+  ;; O(1) exact path-token membership check.
+  (def- has-path-tok ((pset (map str bool)) (rel str)) -> bool
+    (has pset rel))
+
+  ;; Exact path-bounded substring search for single small file checks.
+  (def- path-contains-loop ((hay str) (needle str) (pos i64) (hn i64) (nn i64)) -> bool
+    (if (fx= nn 0)
+      nil
+      (let ((hit (string-find hay needle pos)))
+        (if (fx< hit 0)
+          nil
+          (let* ((ed (fx+ hit nn))
+                 (lo-ok (or (fx= hit 0) (not (path-byte-p (byte hay (fx- hit 1))))))
+                 (hi-ok (or (fx>= ed hn) (not (path-byte-p (byte hay ed))))))
+            (if (and lo-ok hi-ok) t (path-contains-loop hay needle (fx+ hit 1) hn nn)))))))
+
+  ;; Exact path-bounded repo-relative path check.
+  (def- path-contains ((hay str) (needle str)) -> bool
+    (path-contains-loop hay needle 0 (len hay) (len needle)))
+
+  ;; Strip line comments (starting with comment-byte '#' or ';') while respecting string literals.
+  (def- strip-line-comments ((txt str) (cbyte i64) (i i64) (n i64) (mode i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte txt i)))
+        (cond
+          ((fx= mode 1)
+           (if (fx= c 10)
+             (strip-line-comments txt cbyte (fx+ i 1) n 0 (cons "\n" acc))
+             (strip-line-comments txt cbyte (fx+ i 1) n 1 acc)))
+          ((fx= mode 2)
+           (cond
+             ((and (fx= c 92) (fx< (fx+ i 1) n))
+              (strip-line-comments txt cbyte (fx+ i 2) n 2 (cons (sub txt i (fx+ i 2)) acc)))
+             ((fx= c 34) (strip-line-comments txt cbyte (fx+ i 1) n 0 (cons "\"" acc)))
+             (t (strip-line-comments txt cbyte (fx+ i 1) n 2 (cons (sub txt i (fx+ i 1)) acc)))))
+          ((fx= c cbyte) (strip-line-comments txt cbyte (fx+ i 1) n 1 acc))
+          ((fx= c 34) (strip-line-comments txt cbyte (fx+ i 1) n 2 (cons "\"" acc)))
+          (t (strip-line-comments txt cbyte (fx+ i 1) n 0 (cons (sub txt i (fx+ i 1)) acc)))))))
+
+  ;; Return t iff string txt contains a NUL byte.
+  (def- has-nul-p ((txt str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((fx= (byte txt i) 0) t)
+          (t (has-nul-p txt (fx+ i 1) n))))
+
+  ;; Return t iff path segments contain "", ".", or "..".
+  (def- has-bad-seg-p ((segs (list str))) -> bool
+    (cond ((null segs) nil)
+          ((or (equal (car segs) "") (equal (car segs) ".") (equal (car segs) "..")) t)
+          (t (has-bad-seg-p (cdr segs)))))
+
+  ;; Check that every path prefix under root has no symlink component (rejects in-repo symlinks too).
+  (def- no-symlink-components-p ((cur str) (segs (list str))) -> bool !fs-ro
+    (if (null segs)
+      t
+      (let ((nxt (sh/path-join cur (car segs))))
+        (if (sh/symlink-p nxt)
+          nil
+          (no-symlink-components-p nxt (cdr segs))))))
+
+  ;; Validate canonical repo-relative file path rel stays inside cached root-rp without ".", "..", "//", trailing "/", or symlinks.
+  (def- safe-repo-path-rp ((root str) (root-rp (? str)) (rel str)) (!fs-ro !exec)
+    (cond
+      ((or (fx= (len rel) 0) (has-nul-p rel 0 (len rel)))
+       (cons 'err "empty or NUL-containing path"))
+      ((s/starts-with rel "/")
+       (cons 'err (cat "absolute paths are forbidden: " rel)))
+      ((has-bad-seg-p (s/split-char rel 47))
+       (cons 'err (cat "non-canonical path segment ('.', '..', '//', or trailing '/') is forbidden: " rel)))
+      ((null root-rp)
+       (cons 'err "cannot resolve canonical repository root"))
+      ((not (no-symlink-components-p root (s/split-char rel 47)))
+       (cons 'err (cat "symlink path component is forbidden: " rel)))
+      (t
+       (let ((cand (sh/path-join root rel)))
+         (if (not (sh/file-p cand))
+           (cons 'err (cat "missing file inside repository root: " rel))
+           (let ((cand-rp (sh/realpath cand)))
+             (cond
+               ((null cand-rp) (cons 'err (cat "cannot resolve canonical path: " rel)))
+               ((not (or (equal cand-rp root-rp) (s/starts-with cand-rp (cat root-rp "/"))))
+                (cons 'err (cat "path escapes repository root via symlink: " rel)))
+               (t (cons 'ok cand-rp)))))))))
+
+  ;; Validate repo-relative directory path stays canonically inside root-rp with zero symlink components.
+  (def- safe-repo-dir-rp ((root str) (root-rp (? str)) (rel-dir str)) -> (? str) (!fs-ro !exec)
+    (let* ((cand (sh/path-join root rel-dir))
+           (cand-rp (if (sh/dir-p cand) (sh/realpath cand) nil)))
+      (if (and (not (null root-rp))
+               (not (null cand-rp))
+               (no-symlink-components-p root (s/split-char rel-dir 47))
+               (s/starts-with cand-rp (cat root-rp "/")))
+        cand-rp
+        nil)))
+
+  ;; Convert canonical path inside root-rp to normalized repo-relative path.
+  (def- canonical-rel ((root-rp (? str)) (cand-rp str)) -> (? str)
+    (cond
+      ((or (null root-rp) (fx= (len cand-rp) 0)) nil)
+      ((s/starts-with cand-rp (cat root-rp "/"))
+       (sub cand-rp (fx+ (len root-rp) 1) (len cand-rp)))
+      (t nil)))
+
+  ;; Split NUL-delimited output (`git diff -z` / `git ls-files -z`) into non-empty path strings.
+  (def- split-nul-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((hit (bytes-find-byte txt pos 0)))
+        (if (fx< hit 0)
+          (let ((tail (sub txt pos n)))
+            (reverse (if (fx> (len tail) 0) (cons tail acc) acc)))
+          (let ((seg (sub txt pos hit)))
+            (split-nul-loop txt (fx+ hit 1) n (if (fx> (len seg) 0) (cons seg acc) acc)))))))
+
+  ;; Split a NUL-delimited string into a list of non-empty entries.
+  (def- split-nul ((txt str)) -> (list str)
+    (split-nul-loop txt 0 (len txt) nil))
+
+  ;; Explicit repo-relative manifest of the 14 negative-test and mutant-refutation Lean fixtures.
+  (def- negative-fixture-manifest () -> (list str)
+    (list "bench/verify/t15_record_neg_dupkey.lean"
+          "bench/verify/t15_record_neg_extra.lean"
+          "bench/verify/t15_record_neg_missing.lean"
+          "bench/verify/t18_neg_list_bad_elem.lean"
+          "bench/verify/t18_neg_open_extra_absent.lean"
+          "bench/verify/t18_neg_record_port_zero.lean"
+          "bench/verify/t18_neg_vec_set_bad_elem.lean"
+          "bench/verify/t18a_neg_closed_skip.lean"
+          "bench/verify/t18a_neg_fix61_bigint.lean"
+          "bench/verify/t18a_neg_trap_default.lean"
+          "bench/verify/tv/TvCheckAllocNeg.lean"
+          "bench/verify/tv/TvCheckReshapeNeg.lean"
+          "bench/verify/tv/TvMutantsNeg.lean"
+          "bench/verify/tv/x86/X64MutantsNeg.lean"))
+
+  ;; Explicit repo-relative manifest of static preludes, emitted certificates, and mechanical contract outputs.
+  (def- generated-static-manifest () -> (list str)
+    (list "bench/verify/AlienPrelude.lean"
+          "bench/verify/alien_extracted.lean"
+          "bench/verify/alien_s/AlienSModel.lean"
+          "bench/verify/audio_rt/AdspCertificates.lean"
+          "bench/verify/contracts_demo.lean"
+          "bench/verify/ml_mobile/MlMobileLayoutContracts.lean"
+          "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
+          "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
+          "bench/verify/os/AlienOsAccessCert.lean"
+          "bench/verify/os/AlienOsBootCert.lean"
+          "bench/verify/os/AlienOsDesktopCert.lean"
+          "bench/verify/os/AlienOsDevCert.lean"
+          "bench/verify/os/AlienOsNetCert.lean"
+          "bench/verify/os/AlienOsWholeSystemCert.lean"
+          "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
+          "bench/verify/os/extract/ExtractedS1.lean"
+          "bench/verify/os/extract/ExtractedUnified.lean"
+          "bench/verify/privacy/AlienPicPrivacyCert.lean"
+          "bench/verify/vault/OsVaultExtExtracted.lean"
+          "bench/verify/vault/OsVaultSmExtracted.lean"
+          "bench/verify/vault/OsVaultV2SmExtracted.lean"))
+
+  ;; True iff rel is one of the 14 explicit negative-test / mutant-refutation fixtures.
+  (def- negative-fixture-p ((rel str)) -> bool
+    (not (null (member rel (negative-fixture-manifest)))))
+
+  ;; True iff top-level `--` line comment starts with a canonical mechanical generator banner (never `-- NOT Generated`).
+  (def- exact-gen-banner-cmt-p ((cmt str)) -> bool
+    (or (s/starts-with cmt "-- Generated by alien-lean")
+        (s/starts-with cmt "-- Mechanically extracted from pure Alien")
+        (s/starts-with cmt "-- Mechanically emitted")
+        (s/starts-with cmt "-- Auto-generated per-app Lean 4 privacy certificate")
+        (s/starts-with cmt "-- GENERATED FILE, do not edit")
+        (s/starts-with cmt "-- AUTO-GENERATED")))
+
+  ;; Count consecutive '#' bytes starting at txt[i..n).
+  (def- count-hashes ((txt str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (fx= (byte txt i) 35))
+      (count-hashes txt (fx+ i 1) n (fx+ acc 1))
+      acc))
+
+  ;; True iff txt[i..n) starts with `"` followed by >= k '#' bytes (handles `r"..."` and `r#"..."#`).
+  (def- raw-str-end-p ((txt str) (i i64) (n i64) (k i64)) -> bool
+    (and (fx< (fx+ i k) n)
+         (fx= (byte txt i) 34)
+         (fx>= (count-hashes txt (fx+ i 1) n 0) k)))
+
+  ;; Scan Lean source in one O(N) lexical pass tracking block comments, strings, raw strings `r"..."`/`r#"..."#`,
+  ;; `«...»` guillemets, single-line char literals, top-level line-1..10 generator banners, and all provenance tags.
+  (def- scan-lean-loop ((txt str) (i i64) (n i64) (line i64) (bdepth i64) (mode i64) (rk i64) (code-acc (list str)) (proof-tags (list (pair i64 str))) (pin-tags (list (pair i64 str))) (dh-tags (list (pair i64 str))) (ec-tags (list (pair i64 str))) (begins (list i64)) (ends (list i64)) (gen-ban bool))
+    (if (fx>= i n)
+      (vec (reverse proof-tags) (reverse pin-tags) (reverse dh-tags) (reverse ec-tags)
+           (reverse begins) (reverse ends) (bytes-concat (reverse code-acc)) gen-ban)
+      (let ((c (byte txt i))
+            (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+        (cond
+          ((fx> bdepth 0)
+           (cond
+             ((and (fx= c 47) (fx= c1 45))
+              (scan-lean-loop txt (fx+ i 2) n line (fx+ bdepth 1) 0 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             ((and (fx= c 45) (fx= c1 47))
+              (scan-lean-loop txt (fx+ i 2) n line (fx- bdepth 1) 0 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             ((fx= c 10)
+              (scan-lean-loop txt (fx+ i 1) n (fx+ line 1) bdepth 0 0 (cons "\n" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             (t
+              (scan-lean-loop txt (fx+ i 1) n line bdepth 0 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))))
+          ((fx= mode 2)
+           (cond
+             ((and (fx= c 92) (fx< (fx+ i 1) n))
+              (let ((nl (if (fx= c1 10) (fx+ line 1) line)))
+                (scan-lean-loop txt (fx+ i 2) n nl 0 2 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban)))
+             ((fx= c 34)
+              (scan-lean-loop txt (fx+ i 1) n line 0 0 0 (cons "\"\"" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             ((fx= c 10)
+              (scan-lean-loop txt (fx+ i 1) n (fx+ line 1) 0 2 0 (cons "\n" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             (t
+              (scan-lean-loop txt (fx+ i 1) n line 0 2 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))))
+          ((fx= mode 3)
+           (cond
+             ((and (fx= c 92) (fx< (fx+ i 1) n))
+              (scan-lean-loop txt (fx+ i 2) n line 0 3 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             ((fx= c 39)
+              (scan-lean-loop txt (fx+ i 1) n line 0 0 0 (cons "''" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             ((fx= c 10)
+              (scan-lean-loop txt (fx+ i 1) n (fx+ line 1) 0 0 0 (cons "\n" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             (t
+              (scan-lean-loop txt (fx+ i 1) n line 0 3 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))))
+          ((fx= mode 4)
+           (cond
+             ((and (fx= c 194) (fx= c1 187))
+              (scan-lean-loop txt (fx+ i 2) n line 0 0 0 (cons " _ " code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             ((fx= c 10)
+              (scan-lean-loop txt (fx+ i 1) n (fx+ line 1) 0 4 0 (cons "\n" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             (t
+              (scan-lean-loop txt (fx+ i 1) n line 0 4 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))))
+          ((fx= mode 5)
+           (cond
+             ((raw-str-end-p txt i n rk)
+              (scan-lean-loop txt (fx+ i (fx+ rk 1)) n line 0 0 0 (cons "\"\"" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             ((fx= c 10)
+              (scan-lean-loop txt (fx+ i 1) n (fx+ line 1) 0 5 rk (cons "\n" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+             (t
+              (scan-lean-loop txt (fx+ i 1) n line 0 5 rk code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))))
+          ((and (fx= c 45) (fx= c1 45))
+           (let* ((nl (bytes-find-byte txt i 10))
+                  (ed (if (fx< nl 0) n nl))
+                  (cmt (s/trim (sub txt i ed)))
+                  (gb2 (or gen-ban (and (fx<= line 10) (exact-gen-banner-cmt-p cmt))))
+                  (pt2 (if (s/starts-with cmt "-- @alien-proof:")
+                         (cons (cons line (s/trim (sub cmt 16 (len cmt)))) proof-tags)
+                         proof-tags))
+                  (pn2 (if (s/starts-with cmt "-- @alien-pins:")
+                         (cons (cons line (s/trim (sub cmt 15 (len cmt)))) pin-tags)
+                         pin-tags))
+                  (dh2 (if (s/starts-with cmt "-- @alien-diff-harness:")
+                         (cons (cons line (s/trim (sub cmt 23 (len cmt)))) dh-tags)
+                         dh-tags))
+                  (ec2 (if (s/starts-with cmt "-- @alien-extraction-check:")
+                         (cons (cons line (s/trim (sub cmt 27 (len cmt)))) ec-tags)
+                         ec-tags))
+                  (bg2 (if (s/starts-with cmt "-- BEGIN EXTRACTED") (cons line begins) begins))
+                  (en2 (if (s/starts-with cmt "-- END EXTRACTED") (cons line ends) ends))
+                  (nxt (if (fx< nl 0) n (fx+ nl 1)))
+                  (nl2 (if (fx< nl 0) line (fx+ line 1)))
+                  (ca2 (if (fx< nl 0) code-acc (cons "\n" code-acc))))
+             (scan-lean-loop txt nxt n nl2 0 0 0 ca2 pt2 pn2 dh2 ec2 bg2 en2 gb2)))
+          ((and (fx= c 47) (fx= c1 45))
+           (scan-lean-loop txt (fx+ i 2) n line 1 0 0 (cons " " code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+          ((and (fx= c 194) (fx= c1 171))
+           (scan-lean-loop txt (fx+ i 2) n line 0 4 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+          ((and (fx= c 114)
+                (or (fx= i 0) (not (lean-ident-prev-p (byte txt (fx- i 1)))))
+                (let ((k (count-hashes txt (fx+ i 1) n 0)))
+                  (and (fx< (fx+ i (fx+ k 1)) n) (fx= (byte txt (fx+ i (fx+ k 1))) 34))))
+           (let ((k (count-hashes txt (fx+ i 1) n 0)))
+             (scan-lean-loop txt (fx+ i (fx+ k 2)) n line 0 5 k code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban)))
+          ((fx= c 34)
+           (scan-lean-loop txt (fx+ i 1) n line 0 2 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+          ((and (fx= c 39) (or (fx= i 0) (not (lean-ident-prev-p (byte txt (fx- i 1))))))
+           (scan-lean-loop txt (fx+ i 1) n line 0 3 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+          ((fx= c 10)
+           (scan-lean-loop txt (fx+ i 1) n (fx+ line 1) 0 0 0 (cons "\n" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+          (t
+           (scan-lean-loop txt (fx+ i 1) n line 0 0 0 (cons (sub txt i (fx+ i 1)) code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))))))
+
+  ;; Extract top-section `import <Mod>` statements only (stops at first non-blank, non-import code line).
+  (def- collect-top-imports ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let ((ln (s/trim (car lines))))
+        (cond
+          ((fx= (len ln) 0) (collect-top-imports (cdr lines) acc))
+          ((s/starts-with ln "import ")
+           (let ((toks (s/split-ws (s/trim (sub ln 7 (len ln))))))
+             (collect-top-imports (cdr lines) (if (pairp toks) (cons (car toks) acc) acc))))
+          (t (reverse acc))))))
+
+  ;; Build persistent vector of 1-based code lines from comment-stripped Lean code string.
+  (def- lines-to-pvec ((lines (list str)) (pv any))
+    (if (null lines) pv (lines-to-pvec (cdr lines) (pvec-push pv (car lines)))))
+
+  ;; True iff at least one line in 1-based interval (b .. e) has non-empty, non-whitespace Lean code.
+  (def- span-has-code-p ((cvec any) (ln i64) (end-ln i64)) -> bool
+    (cond
+      ((or (fx>= ln end-ln) (fx> ln (pvec-len cvec))) nil)
+      ((fx> (len (s/trim (pvec-ref cvec (fx- ln 1)))) 0) t)
+      (t (span-has-code-p cvec (fx+ ln 1) end-ln))))
+
+  ;; True iff begins and ends form >= 1 strictly ordered, balanced, non-empty `-- BEGIN/END EXTRACTED` code blocks.
+  (def- balanced-extracted-pairs-p ((begins (list i64)) (ends (list i64)) (cvec any) (seen bool)) -> bool
+    (cond
+      ((and (null begins) (null ends)) seen)
+      ((or (null begins) (null ends)) nil)
+      ((fx>= (car begins) (car ends)) nil)
+      ((and (pairp (cdr begins)) (fx<= (car (cdr begins)) (car ends))) nil)
+      ((not (span-has-code-p cvec (fx+ (car begins) 1) (car ends))) nil)
+      (t (balanced-extracted-pairs-p (cdr begins) (cdr ends) cvec t))))
+
+  ;; Scan LF-normalized Lean text into #(proof-tags pin-tags dh-tags ec-tags begins ends top-imports gen-banner-p inline-ok).
+  (def- scan-lean-file ((norm str)) -> (vec any)
+    (let* ((sc (scan-lean-loop norm 0 (len norm) 1 0 0 0 nil nil nil nil nil nil nil nil))
+           (clines (s/split-lines (at sc 6)))
+           (imps (collect-top-imports clines nil))
+           (begins (at sc 4))
+           (ends (at sc 5))
+           (inl-ok (if (pairp begins)
+                     (balanced-extracted-pairs-p begins ends (lines-to-pvec clines (pvec-empty)) nil)
+                     nil)))
+      (vec (at sc 0) (at sc 1) (at sc 2) (at sc 3) begins ends imps (at sc 7) inl-ok)))
+
+  ;; True iff tier is one of the 3 canonical provenance tiers.
+  (def- valid-tier-p ((tier str)) -> bool
+    (or (equal tier "extracted") (equal tier "pinned-model") (equal tier "design-spec")))
+
+  ;; Validate evidence tag list `(line . val)` has zero entries after line 30; return ('ok . vals) or ('err . msg).
+  (def- validate-evidence-tags ((tags (list (pair i64 str))) (label str) (rel str) (acc (list str)))
+    (if (null tags)
+      (cons 'ok (reverse acc))
+      (let ((ln (car (car tags)))
+            (v (cdr (car tags))))
+        (if (fx> ln 30)
+          (cons 'err (cat rel ": '" label "' at line " (str ln) " must appear in lines 1..30"))
+          (validate-evidence-tags (cdr tags) label rel (cons v acc))))))
+
+  ;; Validate all `-- @alien-proof:` and evidence tags across the entire file.
+  (def- validate-all-headers ((sc (vec any)) (rel str))
+    (let ((tags (at sc 0))
+          (ep (validate-evidence-tags (at sc 1) "-- @alien-pins:" rel nil))
+          (ed (validate-evidence-tags (at sc 2) "-- @alien-diff-harness:" rel nil))
+          (ec (validate-evidence-tags (at sc 3) "-- @alien-extraction-check:" rel nil)))
+      (cond
+        ((eq (car ep) 'err) ep)
+        ((eq (car ed) 'err) ed)
+        ((eq (car ec) 'err) ec)
+        ((null tags) (cons 'none nil))
+        ((fx> (length tags) 1)
+         (cons 'err (cat rel ": duplicate '-- @alien-proof:' headers found (lines "
+                         (str (car (car tags))) " and " (str (car (car (cdr tags)))) ")")))
+        (t
+         (let ((ln (car (car tags)))
+               (tier (cdr (car tags))))
+           (cond
+             ((fx> ln 30)
+              (cons 'err (cat rel ": '-- @alien-proof:' at line " (str ln) " must appear in lines 1..30")))
+             ((not (valid-tier-p tier))
+              (cons 'err (cat rel ": invalid '-- @alien-proof:' tier '" tier
+                              "' (expected extracted, pinned-model, or design-spec)")))
+             (t (cons 'ok tier))))))))
+
+  ;; Strip comments and read file if present, returning empty string when absent.
+  (def- read-stripped-if-file ((p str) (cbyte i64)) -> str !fs-ro
+    (if (not (sh/file-p p))
+      ""
+      (let ((raw (read-file p)))
+        (strip-line-comments raw cbyte 0 (len raw) 0 nil))))
+
+  ;; Collect comment-stripped contents AND paths of WIRED `check-*-extraction.aln` and `os_spec_extract.aln`.
+  (def- collect-wired-extract-scripts ((root-rp str) (abs-dir str) (rel-pfx str) (entries (list str)) (wset (map str bool)) (depth i64) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !exec)
+    (if (or (null entries) (fx> depth 16))
+      acc
+      (let* ((e (car entries))
+             (cabs (sh/path-join abs-dir e))
+             (crel (cat rel-pfx "/" e)))
+        (cond
+          ((or (equal e ".") (equal e "..") (s/starts-with e ".") (sh/symlink-p cabs))
+           (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth acc))
+          ((sh/dir-p cabs)
+           (let ((crp (sh/realpath cabs)))
+             (if (and (not (null crp)) (s/starts-with crp (cat root-rp "/")))
+               (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth
+                 (collect-wired-extract-scripts root-rp crp crel (sys-readdir crp) wset (fx+ depth 1) acc))
+               (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth acc))))
+          ((and (or (and (s/starts-with e "check-") (s/ends-with e "-extraction.aln"))
+                    (equal e "os_spec_extract.aln"))
+                (has-path-tok wset crel))
+           (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth
+             (cons (cons crel (read-stripped-if-file cabs 59)) acc)))
+          (t (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth acc))))))
+
+  ;; Read wired test-runner scripts whose exact repo-relative paths appear in base-wset, returning `(path . body)` pairs.
+  (def- read-wired-runners ((root str) (rels (list str)) (base-wset (map str bool)) (acc (list (pair str str)))) -> (list (pair str str)) !fs-ro
+    (if (null rels)
+      (reverse acc)
+      (let ((r (car rels)))
+        (if (has-path-tok base-wset r)
+          (read-wired-runners root (cdr rels) base-wset
+            (cons (cons r (read-stripped-if-file (sh/path-join root r) 59)) acc))
+          (read-wired-runners root (cdr rels) base-wset acc)))))
+
+  ;; Filter allowlisted Make command segments strictly to genuine extractor invocations (never plain `lean ...`).
+  (def- filter-mk-extract-lines ((segs (list str)) (acc (list str))) -> (list str)
+    (if (null segs)
+      (reverse acc)
+      (let* ((seg (car segs))
+             (cmd (mkw/mkw-first-exec-cmd (s/split-ws seg)))
+             (c (if (s/starts-with cmd "./") (sub cmd 2 (len cmd)) cmd))
+             (is-ext (or (equal c "alien-lean") (equal c "build/alien-lean") (equal c "$(ALIEN_LEAN)")
+                         (s/contains seg "os_lean_extract.aln") (s/contains seg "os_unified_extract.aln")
+                         (s/contains seg "os_whole_audit.aln") (s/contains seg "gen_certs.aln")
+                         (s/contains seg "os_privacy_cert.aln") (s/contains seg "check-lean-extraction.aln")
+                         (s/contains seg "-extraction.aln") (s/contains seg "_extraction.aln")
+                         (s/contains seg "os_spec_extract.aln")
+                         (and (s/contains seg "run_verify.aln")
+                              (or (s/contains seg "--crypto-extract")
+                                  (s/contains seg "--check-crypto-extraction"))))))
+        (filter-mk-extract-lines (cdr segs) (if is-ext (cons seg acc) acc)))))
+
+  ;; Explicit allowlist of the live top-level extraction registry defs in bench/verify/run_verify.aln (never arbitrary unused defs).
+  (def- rv-live-registry-defs () -> (list sym)
+    (list 'rv-alien-s-suite
+          'rv-crypto-modules-core
+          'rv-tls-quic-extraction
+          'rv-tls-sansio-extraction
+          'rv-noise-extraction
+          'rv-db-extraction
+          'rv-db-mobile-extraction
+          'rv-media-extraction
+          'rv-touch-extraction
+          'rv-touch-kit-extraction
+          'rv-game-extraction))
+
+  ;; Return the last element (single return expression) of a non-empty proper list.
+  (def- last-form ((xs any))
+    (cond
+      ((not (pairp xs)) nil)
+      ((null (cdr xs)) (car xs))
+      (t (last-form (cdr xs)))))
+
+  ;; Walk direct arguments of `(list ...)`, `(append ...)`, or `(cons ...)` flat literal registry constructors.
+  (def- collect-rv-flat-list ((xs any) (defs (map str any)) (live (list sym)) (vis (map str bool)) (m (map str bool))) -> (map str bool)
+    (if (not (pairp xs))
+      m
+      (collect-rv-flat-list (cdr xs) defs live vis (collect-rv-flat-expr (car xs) defs live vis m))))
+
+  ;; Walk ONLY flat literal registry constructors `(vec ...)`, `(list ...)`, `(append ...)`, `(cons ...)`
+  ;; and 0-arg calls `(callee)` into allowlisted `rv-live-registry-defs` reachable from `rv-crypto-modules`
+  ;; (NEVER dead code like `(if nil ...)` or uncalled registry defs!).
+  (def- collect-rv-flat-expr ((node any) (defs (map str any)) (live (list sym)) (vis (map str bool)) (m (map str bool))) -> (map str bool)
+    (if (not (pairp node))
+      m
+      (let ((hd (car node)))
+        (cond
+          ((eq hd 'vec)
+           (if (and (pairp (cdr node))
+                    (stringp (car (cdr node)))
+                    (pairp (cdr (cdr node)))
+                    (let ((kf (car (cdr (cdr node)))))
+                      (and (pairp kf) (eq (car kf) 'quote) (pairp (cdr kf))
+                           (symbolp (car (cdr kf)))
+                           (not (null (member (car (cdr kf)) '(extracted alien-s-extracted prelude alien-s-prelude))))))
+                    (pairp (cdr (cdr (cdr node))))
+                    (stringp (car (cdr (cdr (cdr node))))))
+             (put m (car (cdr (cdr (cdr node)))) t)
+             m))
+          ((or (eq hd 'list) (eq hd 'append) (eq hd 'cons))
+           (collect-rv-flat-list (cdr node) defs live vis m))
+          ((and (symbolp hd) (null (cdr node)) (not (null (member hd live))))
+           (let ((k (str hd)))
+             (if (and (has defs k) (not (has vis k)))
+               (collect-rv-flat-expr (get defs k) defs live (put vis k t) m)
+               m)))
+          (t m)))))
+
+  ;; Index return expressions of top-level 0-arg `(def <name> () <expr>)` forms in allowed registry defs.
+  (def- index-rv-registry-defs ((forms any) (allowed (list sym)) (defs (map str any))) -> (map str any)
+    (if (not (pairp forms))
+      defs
+      (let ((f (car forms)))
+        (if (and (pairp f)
+                 (or (eq (car f) 'def) (eq (car f) 'def-))
+                 (pairp (cdr f))
+                 (symbolp (car (cdr f)))
+                 (not (null (member (car (cdr f)) allowed)))
+                 (pairp (cdr (cdr f)))
+                 (null (car (cdr (cdr f))))
+                 (pairp (cdr (cdr (cdr f)))))
+          (index-rv-registry-defs (cdr forms) allowed (put defs (str (car (cdr f))) (last-form (cdr (cdr (cdr f))))))
+          (index-rv-registry-defs (cdr forms) allowed defs)))))
+
+  ;; Parse Alien S-expressions from run_verify.aln and return exact-path set reachable from live `rv-crypto-modules`.
+  (def- parse-rv-extract-set ((rv-txt str)) -> (map str bool)
+    (if (fx= (len (s/trim rv-txt)) 0)
+      (map)
+      (let ((pr (try-parse-lisp rv-txt)))
+        (if (not (eq (at pr 0) 'ok))
+          (map)
+          (let* ((live (rv-live-registry-defs))
+                 (defs (index-rv-registry-defs (at pr 1) (cons 'rv-crypto-modules live) (map))))
+            (if (has defs "rv-crypto-modules")
+              (collect-rv-flat-expr (get defs "rv-crypto-modules") defs live (put (map) "rv-crypto-modules" t) (map))
+              (map)))))))
+
+  ;; Merge all keys of hash set src into dst.
+  (def- merge-bool-sets ((ks (list str)) (dst (map str bool))) -> (map str bool)
+    (if (null ks) dst (merge-bool-sets (cdr ks) (put dst (car ks) t))))
+
+  ;; Extract cdr strings from `(path . text)` pairs.
+  (def- pair-cdrs ((ps (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc) (pair-cdrs (cdr ps) (cons (cdr (car ps)) acc))))
+
+  ;; Insert all car paths from `(path . text)` pairs into hash set m.
+  (def- add-pair-cars-set ((ps (list (pair str str))) (m (map str bool))) -> (map str bool)
+    (if (null ps) m (add-pair-cars-set (cdr ps) (put m (car (car ps)) t))))
+
+  ;; Build cached repository context ONCE per audit/ratchet run: #(root-rp wiring-set ext-set global-wiring-files rv-ext-set).
+  ;; rv-ext-set is parsed strictly from run_verify.aln live registry defs; ext-set adds positively validated Make extractor wiring.
+  (def- load-repo-ctx ((root str)) (!fs-ro !exec)
+    (let* ((root-rp (sh/realpath root))
+           (mk-path (sh/path-join root "Makefile"))
+           (mk-orig (if (sh/file-p mk-path) (read-file mk-path) ""))
+           (mk-rec-lines (mkw/mkw-extract-recipe-lines root mk-orig))
+           (mk (string-join mk-rec-lines "\n"))
+           (mk-ext (string-join (filter-mk-extract-lines mk-rec-lines nil) "\n"))
+           (rv-raw (let ((rp (sh/path-join root "bench/verify/run_verify.aln")))
+                     (if (sh/file-p rp) (read-file rp) "")))
+           (rv-ext-set (parse-rv-extract-set rv-raw))
+           (rv (strip-line-comments rv-raw 59 0 (len rv-raw) 0 nil))
+           (vt (read-stripped-if-file (sh/path-join root "bench/verify/verif_targets.aln") 59))
+           (ce (read-stripped-if-file (sh/path-join root "bench/verify/check-lean-extraction.aln") 59))
+           (base-w (bytes-concat (list mk "\n" rv "\n" vt "\n" ce "\n")))
+           (base-wset (tokenize-paths base-w))
+           (runners (list "tests/crypto/run_verify_crypto.aln"
+                          "tests/audio_rt/run_audio_rt_tests.aln"
+                          "tests/run_os_formal_test.aln"
+                          "tests/run_os_extract_lean_test.aln"
+                          "tests/run_os_unified_extract_test.aln"
+                          "tests/run_os_capstone_verify_test.aln"
+                          "tests/run_os_net_access_test.aln"
+                          "tests/run_os_net_freestanding_test.aln"
+                          "tests/run_os_vault_access_test.aln"
+                          "tests/run_interlock_verify_test.aln"))
+           (r-pairs (read-wired-runners root runners base-wset nil))
+           (r-txts (pair-cdrs r-pairs nil))
+           (wiring (string-join (cons base-w r-txts) "\n"))
+           (wset (tokenize-paths wiring))
+           (bv-rp (safe-repo-dir-rp root root-rp "bench/verify"))
+           (sc-pairs (if (or (null root-rp) (null bv-rp))
+                       nil
+                       (collect-wired-extract-scripts root-rp bv-rp "bench/verify" (sys-readdir bv-rp) wset 0 nil)))
+           (sc-txts (pair-cdrs sc-pairs nil))
+           (ext-base (string-join (append (list mk-ext ce) sc-txts) "\n"))
+           (ext-set (merge-bool-sets (map-keys rv-ext-set) (tokenize-paths ext-base)))
+           (gw0 (put (put (put (put (map) "Makefile" t) "bench/verify/run_verify.aln" t)
+                          "bench/verify/verif_targets.aln" t)
+                     "bench/verify/check-lean-extraction.aln" t))
+           (gw1 (add-pair-cars-set sc-pairs (add-pair-cars-set r-pairs gw0))))
+      (vec root-rp wset ext-set gw1 rv-ext-set mk-rec-lines)))
+
+  ;; True iff rel is a genuine mechanically generated extraction output, prelude, or emitted certificate:
+  ;; strictly in generated-static-manifest OR registered via run_verify.aln S-expr `(vec _ 'extracted|'alien-s-extracted|'prelude rel ...)` + top-level banner.
+  (def- generated-lean-p ((rel str) (gen-ban bool) (begins any) (rv-ext-set (map str bool))) -> bool
+    (cond
+      ((pairp begins) nil)
+      ((not (null (member rel (generated-static-manifest)))) t)
+      (gen-ban (has rv-ext-set rel))
+      (t nil)))
+
+  ;; True iff module name names an extracted Lean module.
+  (def- extracted-mod-name-p ((mod str)) -> bool
+    (or (s/contains mod "Extracted") (equal mod "alien_extracted")))
+
+  ;; Filter imports to extracted module names only.
+  (def- filter-extracted-imports ((imps (list str)) (acc (list str))) -> (list str)
+    (if (null imps)
+      (reverse acc)
+      (filter-extracted-imports (cdr imps)
+        (if (extracted-mod-name-p (car imps)) (cons (car imps) acc) acc))))
+
+  ;; Subsystem-scoped search directories for resolving an imported extracted module (zero global search).
+  (def- scoped-search-dirs ((rel str)) -> (list str)
+    (let ((d (sh/dirname rel)))
+      (cond
+        ((or (s/starts-with rel "bench/verify/os/")
+             (s/starts-with rel "bench/verify/vault/")
+             (s/starts-with rel "bench/verify/whole_v2/")
+             (s/starts-with rel "bench/verify/whole_v3/")
+             (s/starts-with rel "bench/verify/whole_v4/"))
+         (list d "bench/verify/os" "bench/verify/os/extract" "bench/verify/vault" "bench/verify/whole_v4"))
+        ((equal rel "bench/verify/alien_proofs.lean")
+         (list "bench/verify"))
+        (t (list d)))))
+
+  ;; Resolve imported module name to a repo-relative path within dirs, or nil.
+  (def- resolve-mod-rel ((root str) (root-rp (? str)) (dirs (list str)) (mrel str)) -> (? str) (!fs-ro !exec)
+    (if (null dirs)
+      nil
+      (let* ((cand-rel (if (equal (car dirs) ".") mrel (cat (car dirs) "/" mrel)))
+             (sp (safe-repo-path-rp root root-rp cand-rel)))
+        (if (eq (car sp) 'ok) cand-rel (resolve-mod-rel root root-rp (cdr dirs) mrel)))))
+
+  ;; Validate explicit `-- @alien-extraction-check:` paths (must be wired `.aln` script referencing exact target-rel;
+  ;; for `run_verify.aln`, strictly checks S-expr parsed `rv-ext-set` of `'extracted`/`'alien-s-extracted`/`'prelude` entries).
+  (def- verify-explicit-extract-checks ((root str) (root-rp (? str)) (checks (list str)) (target-rel str) (wset (map str bool)) (rv-ext-set (map str bool))) (!fs-ro !exec)
+    (if (null checks)
+      (cons 'ok nil)
+      (let* ((p (car checks))
+             (base (sh/basename p))
+             (sp (safe-repo-path-rp root root-rp p)))
+        (cond
+          ((not (eq (car sp) 'ok)) (cons 'err (cat "-- @alien-extraction-check: " (cdr sp))))
+          ((not (s/ends-with p ".aln"))
+           (cons 'err (cat "-- @alien-extraction-check: must be an .aln extraction script: " p)))
+          ((not (or (equal p "bench/verify/run_verify.aln")
+                    (equal base "os_spec_extract.aln")
+                    (and (s/starts-with base "check-") (s/ends-with base "-extraction.aln"))))
+           (cons 'err (cat "-- @alien-extraction-check: must be run_verify.aln, os_spec_extract.aln, or check-*-extraction.aln: " p)))
+          ((and (not (equal p "bench/verify/run_verify.aln"))
+                (not (has-path-tok wset p)))
+           (cons 'err (cat "-- @alien-extraction-check: script is not wired in Makefile/run_verify/verif_targets: " p)))
+          ((equal p "bench/verify/run_verify.aln")
+           (if (has rv-ext-set target-rel)
+             (verify-explicit-extract-checks root root-rp (cdr checks) target-rel wset rv-ext-set)
+             (cons 'err (cat "-- @alien-extraction-check: " p " has no 'extracted/'alien-s-extracted/'prelude entry for '" target-rel "'"))))
+          (t
+           (let ((body (read-stripped-if-file (cdr sp) 59)))
+             (if (path-contains body target-rel)
+               (verify-explicit-extract-checks root root-rp (cdr checks) target-rel wset rv-ext-set)
+               (cons 'err (cat "-- @alien-extraction-check: " p " does not reference exact path '" target-rel "'")))))))))
+
+  ;; Verify every imported `*Extracted*` module exists in subsystem scope and has exact-path live wiring.
+  (def- verify-extracted-imports ((root str) (root-rp (? str)) (rel str) (mods (list str)) (ec-vals (list str)) (wset (map str bool)) (ext-set (map str bool)) (rv-ext-set (map str bool))) (!fs-ro !exec)
+    (if (null mods)
+      (cons 'ok nil)
+      (let* ((m (car mods))
+             (mrel (cat (s/replace-all m "." "/") ".lean"))
+             (found (resolve-mod-rel root root-rp (scoped-search-dirs rel) mrel)))
+        (cond
+          ((null found)
+           (cons 'err (cat "extracted tier imports module outside subsystem or missing: " m)))
+          ((pairp ec-vals)
+           (let ((r (verify-explicit-extract-checks root root-rp ec-vals found wset rv-ext-set)))
+             (if (eq (car r) 'ok) (verify-extracted-imports root root-rp rel (cdr mods) ec-vals wset ext-set rv-ext-set) r)))
+          ((or (has-path-tok ext-set found)
+               (not (null (member found (generated-static-manifest)))))
+           (verify-extracted-imports root root-rp rel (cdr mods) ec-vals wset ext-set rv-ext-set))
+          (t (cons 'err (cat "extracted module '" found "' has no exact-path live extraction check wiring")))))))
+
+  ;; Fail-closed trusted tool root resolution from ALIEN_TRUSTED_TOOL_ROOT or ALIEN_SCRIPT_PATH (never silent fallback to candidate tree).
+  (def- resolve-trusted-tool-root () (!fs-ro !exec)
+    (let ((env-tr (sh/getenv "ALIEN_TRUSTED_TOOL_ROOT"))
+          (sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+      (cond
+        ((and (not (null env-tr)) (fx> (len env-tr) 0))
+         (if (and (sh/exec-p (sh/path-join env-tr "build/alien-run"))
+                  (sh/dir-p (sh/path-join env-tr "lib"))
+                  (sh/file-p (sh/path-join env-tr "bench/verify/check-lean-pins.aln")))
+           (cons 'ok env-tr)
+           (cons 'err (cat "ALIEN_TRUSTED_TOOL_ROOT missing build/alien-run, lib/, or check-lean-pins.aln: " env-tr))))
+        ((and (not (null sp)) (fx> (len sp) 0))
+         (let* ((rp (or (sh/realpath sp) sp))
+                (tr (sh/dirname (sh/dirname (sh/dirname rp)))))
+           (if (and (sh/exec-p (sh/path-join tr "build/alien-run"))
+                    (sh/dir-p (sh/path-join tr "lib"))
+                    (sh/file-p (sh/path-join tr "bench/verify/check-lean-pins.aln")))
+             (cons 'ok tr)
+             (cons 'err (cat "trusted tool root from ALIEN_SCRIPT_PATH missing check-lean-pins.aln or build/alien-run: " tr)))))
+        (t (cons 'err "cannot determine trusted tool root (ALIEN_SCRIPT_PATH and ALIEN_TRUSTED_TOOL_ROOT unset)")))))
+
+  ;; Invoke trusted `check-lean-pins.aln --root <root> [--expect-lean-file <rel>] <pins-rel>`.
+  (def- exec-pins-check ((root str) (root-rp (? str)) (rel (? str)) (pins-rel str)) (!fs-ro !exec)
+    (let ((sp (safe-repo-path-rp root root-rp pins-rel)))
+      (cond
+        ((not (s/ends-with pins-rel ".pins"))
+         (cons 'err (cat "-- @alien-pins: path must end with '.pins': " pins-rel)))
+        ((not (eq (car sp) 'ok))
+         (cons 'err (cat "-- @alien-pins: " (cdr sp))))
+        ((fx= (len (s/trim (read-file (cdr sp)))) 0)
+         (cons 'err (cat "-- @alien-pins: empty manifest: " pins-rel)))
+        (t
+         (let ((tr (resolve-trusted-tool-root)))
+           (if (not (eq (car tr) 'ok))
+             tr
+             (let* ((troot (cdr tr))
+                    (arun (sh/path-join troot "build/alien-run"))
+                    (ldir (sh/path-join troot "lib"))
+                    (pchk (sh/path-join troot "bench/verify/check-lean-pins.aln"))
+                    (argv (if (null rel)
+                            (list arun "--lib-dir" ldir pchk "--root" root pins-rel)
+                            (list arun "--lib-dir" ldir pchk "--root" root "--expect-lean-file" rel pins-rel)))
+                    (r (sh/exec-cmd argv "")))
+               (if (fx= (at r 0) 0)
+                 (cons 'ok nil)
+                 (cons 'err (cat "check-lean-pins rejected " pins-rel ": " (s/trim (cat (at r 1) " " (at r 2)))))))))))))
+
+  ;; Verify all explicit `-- @alien-pins:` manifests via trusted `check-lean-pins.aln`.
+  (def- verify-all-pins-tags ((root str) (root-rp (? str)) (rel str) (pins (list str))) (!fs-ro !exec)
+    (if (null pins)
+      (cons 'ok nil)
+      (let ((r (exec-pins-check root root-rp rel (car pins))))
+        (if (eq (car r) 'ok) (verify-all-pins-tags root root-rp rel (cdr pins)) r))))
+
+  ;; Verify all explicit `-- @alien-diff-harness:` paths: dedicated `.aln`/`.lean` (never self, never run_verify/Makefile),
+  ;; directly invoked in an unconditional Makefile recipe (shared closed-world allowlist + `+x` check for direct `.aln`).
+  (def- verify-diff-harness-tags ((root str) (root-rp (? str)) (rel str) (dhs (list str)) (mk-lines (list str))) (!fs-ro !exec)
+    (if (null dhs)
+      (cons 'ok nil)
+      (let* ((p (car dhs))
+             (sp (safe-repo-path-rp root root-rp p))
+             (is-lean (s/ends-with p ".lean")))
+        (cond
+          ((or (equal p "Makefile") (equal p "bench/verify/run_verify.aln"))
+           (cons 'err (cat "-- @alien-diff-harness: must be a dedicated harness, not " p)))
+          ((equal p rel)
+           (cons 'err (cat "-- @alien-diff-harness: proof file cannot be its own diff-harness: " p)))
+          ((not (or (s/ends-with p ".aln") is-lean))
+           (cons 'err (cat "-- @alien-diff-harness: must be a .aln or .lean file: " p)))
+          ((not (eq (car sp) 'ok)) (cons 'err (cat "-- @alien-diff-harness: " (cdr sp))))
+          ((not (sh/file-p (sh/path-join root "Makefile")))
+           (cons 'err (cat "-- @alien-diff-harness: Makefile is required to verify wiring: " p)))
+          (t
+           (let ((mode (mkw/mkw-harness-invocation-mode mk-lines p is-lean)))
+             (cond
+               ((eq mode 'none)
+                (cons 'err (cat "-- @alien-diff-harness: not directly invoked in an unconditional Makefile recipe: " p)))
+               ((and (not is-lean) (eq mode 'direct) (not (sh/exec-p (cdr sp))))
+                (cons 'err (cat "-- @alien-diff-harness: directly invoked .aln harness is not executable (+x): " p)))
+               (is-lean
+                (let* ((lnorm (norm-lf (read-file (cdr sp))))
+                       (lsc (scan-lean-file lnorm))
+                       (base (sh/basename rel))
+                       (stem (if (s/ends-with base ".lean") (sub base 0 (fx- (len base) 5)) base)))
+                  (cond
+                    ((not (equal (sh/dirname p) (sh/dirname rel)))
+                     (cons 'err (cat "-- @alien-diff-harness: Lean harness '" p "' must reside in same directory as '" rel "'")))
+                    ((null (member stem (at lsc 6)))
+                     (cons 'err (cat "-- @alien-diff-harness: Lean harness '" p "' does not import module '" stem "'")))
+                    (t (verify-diff-harness-tags root root-rp rel (cdr dhs) mk-lines)))))
+               (t
+                (let ((body (read-stripped-if-file (cdr sp) 59)))
+                  (cond
+                    ((fx= (len (s/trim body)) 0)
+                     (cons 'err (cat "-- @alien-diff-harness: file has no active code: " p)))
+                    ((not (path-contains body rel))
+                     (cons 'err (cat "-- @alien-diff-harness: " p " does not reference exact path '" rel "'")))
+                    (t (verify-diff-harness-tags root root-rp rel (cdr dhs) mk-lines))))))))))))
+
+  ;; Check whether an untagged legacy file has a live sibling `.pins` or wired differential/manifest harness.
+  (def- legacy-pinned-p ((root str) (root-rp (? str)) (rel str) (wset (map str bool))) -> bool (!fs-ro !exec)
+    (let* ((dir (sh/dirname rel))
+           (base (sh/basename rel))
+           (stem (if (s/ends-with base ".lean") (sub base 0 (fx- (len base) 5)) base))
+           (stem-pins (if (s/ends-with rel ".lean") (cat (sub rel 0 (fx- (len rel) 5)) ".pins") ""))
+           (dpc (cat dir "/diff_planner_check.lean"))
+           (vlm-c (cat dir "/check_vlm_conformance.aln"))
+           (mlm-c (cat dir "/check_manifest.aln"))
+           (mlm-t (cat dir "/theorems.txt"))
+           (fj-c (cat dir "/run_flash_journal_model_check.aln")))
+      (or (and (fx> (len stem-pins) 0) (eq (car (safe-repo-path-rp root root-rp stem-pins)) 'ok))
+          (equal base "diff_planner_check.lean")
+          (and (eq (car (safe-repo-path-rp root root-rp dpc)) 'ok)
+               (let ((dtxt (read-file (sh/path-join root dpc))))
+                 (or (not (null (member stem (at (scan-lean-file (norm-lf dtxt)) 6))))
+                     (and (equal dir "bench/verify/train")
+                          (or (equal base "TrainArenaProofs.lean") (equal base "TrainLoraGrpoProofs.lean"))))))
+          (and (eq (car (safe-repo-path-rp root root-rp vlm-c)) 'ok)
+               (has-path-tok wset vlm-c)
+               (or (equal base "VlmArenaProofs.lean") (equal base "VlmGeometryProofs.lean")))
+          (and (eq (car (safe-repo-path-rp root root-rp mlm-c)) 'ok)
+               (eq (car (safe-repo-path-rp root root-rp mlm-t)) 'ok)
+               (path-contains (read-file (sh/path-join root mlm-t)) rel))
+          (and (equal base "OsFsFlashJournalSafety.lean")
+               (eq (car (safe-repo-path-rp root root-rp fj-c)) 'ok)))))
+
+  ;; Extract bare values from `(line . val)` tag pairs.
+  (def- tag-vals ((pairs (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (null pairs) (reverse acc) (tag-vals (cdr pairs) (cons (cdr (car pairs)) acc))))
+
+  ;; Verify tier-specific invariants using pre-scanned metadata `sc` and cached repo context `ctx`.
+  (def- verify-tier-invariants ((root str) (rel str) (tier str) (sc (vec any)) (ctx (vec any))) (!fs-ro !exec)
+    (let ((root-rp (at ctx 0))
+          (wset (at ctx 1))
+          (ext-set (at ctx 2))
+          (rv-ext-set (at ctx 4))
+          (pin-vals (tag-vals (at sc 1) nil))
+          (dh-vals (tag-vals (at sc 2) nil))
+          (ec-vals (tag-vals (at sc 3) nil))
+          (begins (at sc 4))
+          (ends (at sc 5))
+          (imps (at sc 6))
+          (gen-ban (at sc 7))
+          (inline-ok (at sc 8)))
+      (cond
+        ((equal tier "extracted")
+         (let ((ext-imps (filter-extracted-imports imps nil)))
+           (cond
+             ((and (or (pairp begins) (pairp ends)) (not inline-ok))
+              (cons 'err "extracted tier has unbalanced or empty/comment-only -- BEGIN/END EXTRACTED block"))
+             ((and (null ext-imps) (not inline-ok))
+              (cons 'err "extracted tier requires a top-section *Extracted*.lean import or balanced non-empty -- BEGIN/END EXTRACTED code block"))
+             ((pairp ext-imps)
+              (let ((r (verify-extracted-imports root root-rp rel ext-imps ec-vals wset ext-set rv-ext-set)))
+                (if (eq (car r) 'ok) (cons 'ok "extracted") r)))
+             (t
+              (let ((r
+                      (cond
+                        ((pairp ec-vals)
+                         (verify-explicit-extract-checks root root-rp ec-vals rel wset rv-ext-set))
+                        ((has-path-tok ext-set rel) (cons 'ok nil))
+                        (t
+                         (cons 'err "extracted tier inline block has no exact-path live extraction check wiring")))))
+                (if (eq (car r) 'ok) (cons 'ok "extracted (inline)") r))))))
+        ((equal tier "pinned-model")
+         (let* ((stem-pins (if (s/ends-with rel ".lean") (cat (sub rel 0 (fx- (len rel) 5)) ".pins") ""))
+                (sib-pins (if (and (null pin-vals) (fx> (len stem-pins) 0)
+                                   (eq (car (safe-repo-path-rp root root-rp stem-pins)) 'ok))
+                            (list stem-pins)
+                            nil))
+                (all-pins (append pin-vals sib-pins))
+                (p-ok (verify-all-pins-tags root root-rp rel all-pins))
+                (d-ok (verify-diff-harness-tags root root-rp rel dh-vals (at ctx 5))))
+           (cond
+             ((not (eq (car p-ok) 'ok)) p-ok)
+             ((not (eq (car d-ok) 'ok)) d-ok)
+             ((and (null all-pins) (null dh-vals))
+              (cons 'err "pinned-model tier requires a verified .pins manifest (-- @alien-pins: or sibling <stem>.pins) or wired -- @alien-diff-harness:"))
+             (t (cons 'ok "pinned-model")))))
+        ((equal tier "design-spec")
+         (cond
+           ((pairp begins)
+            (cons 'err "design-spec tier must not contain '-- BEGIN EXTRACTED' generated blocks"))
+           (gen-ban
+            (cons 'err "design-spec tier must not carry a mechanical extraction generator header"))
+           (t (cons 'ok "design-spec"))))
+        (t (cons 'err (cat "invalid provenance tier: " tier))))))
+
+  ;; Validate one Lean file's provenance header and tier invariants using cached repo context `ctx`.
+  (def- check-provenance-with-ctx ((root str) (file-arg str) (ctx (vec any))) (!fs-ro !exec)
+    (let* ((root-rp (at ctx 0))
+           (sp (safe-repo-path-rp root root-rp file-arg)))
+      (if (not (eq (car sp) 'ok))
+        (cons 'err (cat file-arg ": " (cdr sp)))
+        (let* ((rel (or (canonical-rel root-rp (cdr sp)) file-arg))
+               (norm (norm-lf (read-file (cdr sp))))
+               (sc (scan-lean-file norm))
+               (tag-r (validate-all-headers sc rel)))
+          (cond
+            ((eq (car tag-r) 'err) tag-r)
+            ((negative-fixture-p rel) (cons 'ok "exempt:negative-fixture"))
+            ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4)) (cons 'ok "exempt:generated"))
+            ((eq (car tag-r) 'none)
+             (cons 'err (cat rel ": missing '-- @alien-proof: extracted | pinned-model | design-spec' header in lines 1..30")))
+            (t
+             (let ((inv (verify-tier-invariants root rel (cdr tag-r) sc ctx)))
+               (if (eq (car inv) 'ok)
+                 (cons 'ok (cdr tag-r))
+                 (cons 'err (cat rel ": " (cdr inv)))))))))))
+
+  ;; Validate one Lean file's `-- @alien-proof:` header and tier invariants; returns ('ok . status) or ('err . msg).
+  (def check-provenance-file ((root str) (file-arg str)) (!fs-ro !exec)
+    (check-provenance-with-ctx root file-arg (load-repo-ctx root)))
+
+  ;; CLI entry for `--provenance-check <file.lean>`: exit 0 on pass, 1 on violation.
+  (def run-provenance-check ((root str) (file-arg str)) -> i64 (!io !fs-ro !exec)
+    (let ((r (check-provenance-file root file-arg)))
+      (if (eq (car r) 'ok)
+        (progn (print (cat "[PASS] provenance-check: " file-arg " (" (cdr r) ")")) 0)
+        (progn (print-err (cat "[FAIL] provenance-check: " (cdr r))) 1))))
+
+  ;; Recursively collect `.lean` files under abs-dir, skipping symlinks, verifying canonical root containment, depth <= 32.
+  (def- walk-lean-entries ((root-rp str) (abs-dir str) (rel-pfx str) (entries (list str)) (depth i64) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (or (null entries) (fx> depth 32))
+      acc
+      (let* ((e (car entries))
+             (cabs (sh/path-join abs-dir e))
+             (crel (cat rel-pfx "/" e)))
+        (cond
+          ((or (equal e ".") (equal e "..") (s/starts-with e ".") (sh/symlink-p cabs))
+           (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))
+          ((sh/dir-p cabs)
+           (let ((crp (sh/realpath cabs)))
+             (if (and (not (null crp)) (s/starts-with crp (cat root-rp "/")))
+               (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth
+                 (walk-lean-entries root-rp crp crel (sys-readdir crp) (fx+ depth 1) acc))
+               (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))))
+          ((s/ends-with e ".lean")
+           (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth (cons crel acc)))
+          (t (walk-lean-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))))))
+
+  ;; Collect all `.lean` files recursively under bench/verify/ and lib/ using cached root-rp.
+  (def- collect-all-lean-files ((root str) (root-rp (? str))) -> (list str) (!fs-ro !exec)
+    (let* ((bv-rp (safe-repo-dir-rp root root-rp "bench/verify"))
+           (lb-rp (safe-repo-dir-rp root root-rp "lib"))
+           (a (if (or (null root-rp) (null bv-rp))
+                nil
+                (walk-lean-entries root-rp bv-rp "bench/verify" (sys-readdir bv-rp) 0 nil)))
+           (b (if (or (null root-rp) (null lb-rp))
+                nil
+                (walk-lean-entries root-rp lb-rp "lib" (sys-readdir lb-rp) 0 nil))))
+      (s/sort-strings (append a b))))
+
+  ;; Classify one untagged legacy proof file using the exact same O(1) extraction-wiring and pin predicates as --provenance-check.
+  (def- classify-legacy-kind ((root str) (rel str) (sc (vec any)) (ctx (vec any))) -> str (!fs-ro !exec)
+    (let ((root-rp (at ctx 0))
+          (wset (at ctx 1))
+          (ext-set (at ctx 2))
+          (rv-ext-set (at ctx 4))
+          (ext-imps (filter-extracted-imports (at sc 6) nil))
+          (inline-ok (at sc 8)))
+      (cond
+        ((and (pairp ext-imps) (eq (car (verify-extracted-imports root root-rp rel ext-imps nil wset ext-set rv-ext-set)) 'ok))
+         "legacy-extracted")
+        ((and inline-ok (has-path-tok ext-set rel)) "legacy-extracted")
+        ((legacy-pinned-p root root-rp rel wset) "legacy-pinned-model")
+        (t "legacy-unpinned"))))
+
+  ;; Return counter value for key k in map m, defaulting to 0 when absent.
+  (def- map-count ((m (map str i64)) (k str)) -> i64
+    (if (has m k) (get m k) 0))
+
+  ;; Increment counter key k in map m by 1.
+  (def- bump-count ((m (map str i64)) (k str)) -> (map str i64)
+    (put m k (fx+ (map-count m k) 1)))
+
+  ;; Audit all Lean files with cached O(W+P) repo context `ctx`, accumulating counts and invalid-tag errors.
+  (def- audit-files-loop ((root str) (files (list str)) (ctx (vec any)) (cnts (map str i64)) (errs (list str))) (!fs-ro !exec)
+    (if (null files)
+      (cons cnts (reverse errs))
+      (let* ((rel (car files))
+             (abs (sh/path-join root rel))
+             (norm (norm-lf (read-file abs)))
+             (sc (scan-lean-file norm))
+             (tag-r (validate-all-headers sc rel)))
+        (cond
+          ((eq (car tag-r) 'err)
+           (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag") (cons (cdr tag-r) errs)))
+          ((negative-fixture-p rel)
+           (audit-files-loop root (cdr files) ctx (bump-count cnts "negative-fixture") errs))
+          ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4))
+           (audit-files-loop root (cdr files) ctx (bump-count cnts "generated") errs))
+          ((eq (car tag-r) 'none)
+           (let* ((lk (classify-legacy-kind root rel sc ctx))
+                  (c1 (bump-count (bump-count cnts "untagged-legacy") lk)))
+             (audit-files-loop root (cdr files) ctx c1 errs)))
+          (t
+           (let ((inv (verify-tier-invariants root rel (cdr tag-r) sc ctx)))
+             (if (eq (car inv) 'ok)
+               (audit-files-loop root (cdr files) ctx (bump-count cnts (cdr tag-r)) errs)
+               (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag")
+                 (cons (cat rel ": " (cdr inv)) errs)))))))))
+
+  ;; Print any invalid-tag error lines to stderr.
+  (def- print-errs-loop ((errs (list str))) -> i64 !io
+    (if (null errs) 0 (progn (print-err (cat "  [ERR] " (car errs))) (print-errs-loop (cdr errs)))))
+
+  ;; CLI entry for `--provenance-audit`: scans bench/verify/ and lib/, emits human + JSON summary.
+  (def run-provenance-audit ((root str)) -> i64 (!io !fs-ro !exec)
+    (let* ((ctx (load-repo-ctx root))
+           (files (collect-all-lean-files root (at ctx 0)))
+           (res (audit-files-loop root files ctx (map) nil))
+           (cnts (car res))
+           (errs (cdr res))
+           (tot (length files))
+           (gen (map-count cnts "generated"))
+           (neg (map-count cnts "negative-fixture"))
+           (t-ext (map-count cnts "extracted"))
+           (t-pin (map-count cnts "pinned-model"))
+           (t-dsn (map-count cnts "design-spec"))
+           (ul (map-count cnts "untagged-legacy"))
+           (ul-ext (map-count cnts "legacy-extracted"))
+           (ul-pin (map-count cnts "legacy-pinned-model"))
+           (ul-unp (map-count cnts "legacy-unpinned"))
+           (inv (map-count cnts "invalid-tag"))
+           (proofs (fx- (fx- tot gen) neg)))
+      (progn
+        (print "=== Alien Lean 4 Proof Provenance Audit ===")
+        (print (cat "  total .lean files:       " (str tot)))
+        (print (cat "  generated / preludes:    " (str gen)))
+        (print (cat "  negative test fixtures:  " (str neg)))
+        (print (cat "  proof files audited:     " (str proofs)))
+        (print (cat "  tagged extracted:        " (str t-ext)))
+        (print (cat "  tagged pinned-model:     " (str t-pin)))
+        (print (cat "  tagged design-spec:      " (str t-dsn)))
+        (print (cat "  untagged-legacy:         " (str ul)
+                    " (extracted=" (str ul-ext) ", pinned-model=" (str ul-pin) ", unpinned=" (str ul-unp) ")"))
+        (print (cat "  invalid / broken tags:   " (str inv)))
+        (print (cat "PROVENANCE_AUDIT_JSON={\"total\":" (str tot)
+                    ",\"generated\":" (str gen)
+                    ",\"negative_fixtures\":" (str neg)
+                    ",\"proof_files\":" (str proofs)
+                    ",\"extracted\":" (str t-ext)
+                    ",\"pinned_model\":" (str t-pin)
+                    ",\"design_spec\":" (str t-dsn)
+                    ",\"untagged_legacy\":" (str ul)
+                    ",\"legacy_extracted\":" (str ul-ext)
+                    ",\"legacy_pinned_model\":" (str ul-pin)
+                    ",\"legacy_unpinned\":" (str ul-unp)
+                    ",\"invalid_tags\":" (str inv) "}"))
+        (if (fx> inv 0) (progn (print-errs-loop errs) 1) 0))))
+
+  ;; True iff rel is a `.lean` path under bench/verify/ or lib/.
+  (def- tracked-lean-path-p ((rel str)) -> bool
+    (and (s/ends-with rel ".lean")
+         (or (s/starts-with rel "bench/verify/") (s/starts-with rel "lib/"))))
+
+  ;; True iff rel is a `.pins` path under bench/verify/ or lib/.
+  (def- tracked-pins-path-p ((rel str)) -> bool
+    (and (s/ends-with rel ".pins")
+         (or (s/starts-with rel "bench/verify/") (s/starts-with rel "lib/"))))
+
+  ;; Deduplicate strings into a sorted list (optionally filtered by kind: 'lean, 'pins, or 'all).
+  (def- filter-paths ((xs (list str)) (kind sym) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (s/sort-strings acc)
+      (let* ((p (car xs))
+             (keep (cond ((eq kind 'lean) (tracked-lean-path-p p))
+                         ((eq kind 'pins) (tracked-pins-path-p p))
+                         (t t))))
+        (if (and keep (not (has seen p)))
+          (filter-paths (cdr xs) kind (put seen p t) (cons p acc))
+          (filter-paths (cdr xs) kind seen acc)))))
+
+  ;; Resolve a git commit ref safely (rejects leading '-' and non-commit objects like trees/blobs).
+  (def- resolve-commit-sha ((root str) (ref str)) (!exec)
+    (cond
+      ((or (fx= (len ref) 0) (s/starts-with ref "-"))
+       (cons 'err (cat "invalid git ref (empty or starts with '-'): " ref)))
+      (t
+       (let ((r (sh/exec-cmd (list "git" "-C" root "rev-parse" "--verify" "--quiet" "--end-of-options" (cat ref "^{commit}")) "")))
+         (if (fx= (at r 0) 0)
+           (cons 'ok (s/trim (at r 1)))
+           (cons 'err (cat "git ref does not resolve to a commit: " ref)))))))
+
+  ;; Materialize an ALWAYS-isolated raw-blob immutable snapshot for head-sha via a temp GIT_DIR with
+  ;; `info/attributes` overriding ALL repo `.gitattributes` (`* -text -eol -filter -ident -working-tree-encoding`)
+  ;; so committed raw blob bytes are preserved byte-for-byte (never mutating the real repository's .git!).
+  (def- prepare-head-snapshot ((root str) (head-sha (? str))) (!fs !exec)
+    (if (null head-sha)
+      (cons 'ok (vec root nil))
+      (let ((obj-r (sh/exec-cmd (list "git" "-C" root "rev-parse" "--path-format=absolute" "--git-path" "objects") "")))
+        (if (not (fx= (at obj-r 0) 0))
+          (cons 'err (cat "git rev-parse --git-path objects failed: " (s/trim (at obj-r 2))))
+          (let ((snap (sh/mktemp-dir "prov_head_snap"))
+                (objdir (s/trim (at obj-r 1))))
+            (if (null snap)
+              (cons 'err "failed to allocate temp snapshot dir for --head")
+              (let* ((tgit (cat snap ".gitdir"))
+                     (_d1 (sh/mkdir-p (sh/path-join tgit "objects/info")))
+                     (_d2 (sh/mkdir-p (sh/path-join tgit "info")))
+                     (_d3 (sh/mkdir-p (sh/path-join tgit "refs")))
+                     (_w1 (write-file (sh/path-join tgit "HEAD") (cat head-sha "\n")))
+                     (_w2 (write-file (sh/path-join tgit "objects/info/alternates") (cat objdir "\n")))
+                     (_w3 (write-file (sh/path-join tgit "info/attributes")
+                            "* -text -eol -filter -ident -working-tree-encoding\n"))
+                     (idx-p (sh/path-join tgit "index"))
+                     (env (list (cons "GIT_DIR" tgit) (cons "GIT_INDEX_FILE" idx-p)))
+                     (r1 (sh/exec-in-dir root env (list "git" "read-tree" head-sha) "")))
+                (if (not (fx= (at r1 0) 0))
+                  (progn (sh/rm-rf snap) (sh/rm-rf tgit)
+                         (cons 'err (cat "git read-tree failed for " head-sha ": " (s/trim (at r1 2)))))
+                  (let ((r2 (sh/exec-in-dir root env
+                              (list "git" "-c" "core.autocrlf=false" "-c" "core.eol=lf"
+                                    "-c" "core.attributesFile=/dev/null"
+                                    "checkout-index" "--all" "--force" (cat "--prefix=" snap "/")) "")))
+                    (progn
+                      (sh/rm-rf tgit)
+                      (if (fx= (at r2 0) 0)
+                        (cons 'ok (vec snap t))
+                        (progn (sh/rm-rf snap)
+                               (cons 'err (cat "git checkout-index failed for " head-sha ": " (s/trim (at r2 2))))))))))))))))
+
+  ;; Extract referenced source/harness/lean paths from S-expression `(lean-pins ...)` or `(ml-mobile-pin ...)` clauses.
+  (def- extract-sexp-pins-deps ((clauses (list any)) (acc (list str))) -> (list str)
+    (if (null clauses)
+      acc
+      (let ((c (car clauses)))
+        (if (and (pairp c) (symbolp (car c)) (pairp (cdr c)) (stringp (car (cdr c))))
+          (let ((tag (car c))
+                (a0 (car (cdr c))))
+            (if (or (eq tag 'const) (eq tag 'struct-offset) (eq tag 'enum-tag)
+                    (eq tag 'sha256) (eq tag 'diff-harness) (eq tag 'vector-harness) (eq tag 'lean-file))
+              (extract-sexp-pins-deps (cdr clauses) (cons a0 acc))
+              (extract-sexp-pins-deps (cdr clauses) acc)))
+          (extract-sexp-pins-deps (cdr clauses) acc)))))
+
+  ;; Extract referenced source/harness/lean paths from `key = value` `.pins` lines (including 4-field KV target!).
+  (def- extract-kv-pins-deps ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      acc
+      (let* ((ln (s/trim (car lines)))
+             (eqp (string-find ln "=" 0)))
+        (if (or (fx<= eqp 0) (s/starts-with ln "#") (s/starts-with ln ";"))
+          (extract-kv-pins-deps (cdr lines) acc)
+          (let ((key (s/trim (sub ln 0 eqp)))
+                (ts (s/split-ws (s/trim (sub ln (fx+ eqp 1) (len ln))))))
+            (cond
+              ((and (pairp ts) (or (equal key "const") (equal key "struct-offset") (equal key "enum-tag")))
+               (let ((a2 (if (fx= (length ts) 4)
+                           (cons (car (cdr (cdr ts))) (cons (car ts) acc))
+                           (cons (car ts) acc))))
+                 (extract-kv-pins-deps (cdr lines) a2)))
+              ((and (pairp ts) (or (equal key "sha256") (equal key "diff-harness") (equal key "lean-file")))
+               (extract-kv-pins-deps (cdr lines) (cons (car ts) acc)))
+              (t (extract-kv-pins-deps (cdr lines) acc))))))))
+
+  ;; Source and harness files pinned by `(db-mobile-pin ...)` for reverse-dependency ratchet indexing.
+  (def- db-mobile-pin-deps () -> (list str)
+    (list "lib/db_mobile/registers.aln"
+          "lib/db_mobile/sync_tree.aln"
+          "lib/db_mobile/sync.aln"
+          "lib/db_mobile/log.aln"
+          "lib/db_mobile/proto.aln"
+          "lib/db_mobile/admit.aln"
+          "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
+
+  ;; Extract all transitive source/harness paths referenced inside `.pins` manifests, caching parses in pcache.
+  (def- collect-pins-source-deps ((snap str) (root-rp (? str)) (pins-rels (list str)) (pcache (map str (list str))) (acc (list str))) (!fs-ro !exec)
+    (if (null pins-rels)
+      (vec acc pcache)
+      (let ((pr-rel (car pins-rels)))
+        (if (has pcache pr-rel)
+          (collect-pins-source-deps snap root-rp (cdr pins-rels) pcache (append (get pcache pr-rel) acc))
+          (let ((sp (safe-repo-path-rp snap root-rp pr-rel)))
+            (if (not (eq (car sp) 'ok))
+              (collect-pins-source-deps snap root-rp (cdr pins-rels) (put pcache pr-rel nil) acc)
+              (let* ((raw (read-file (cdr sp)))
+                     (pr (try-parse-lisp raw))
+                     (hd (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (pairp (car (at pr 1))))
+                           (car (car (at pr 1)))
+                           nil))
+                     (sub-deps (cond
+                                 ((eq hd 'db-mobile-pin) (db-mobile-pin-deps))
+                                 ((or (eq hd 'lean-pins) (eq hd 'ml-mobile-pin))
+                                  (extract-sexp-pins-deps (cdr (car (at pr 1))) nil))
+                                 (t (extract-kv-pins-deps (s/split-lines (norm-lf raw)) nil)))))
+                (collect-pins-source-deps snap root-rp (cdr pins-rels) (put pcache pr-rel sub-deps)
+                  (append sub-deps acc)))))))))
+
+  ;; Build all candidate scoped paths for an imported module (ensures deleted `*Extracted*.lean` still maps to proof!).
+  (def- candidate-mod-paths ((dirs (list str)) (mrel str) (acc (list str))) -> (list str)
+    (if (null dirs)
+      acc
+      (let ((c (if (equal (car dirs) ".") mrel (cat (car dirs) "/" mrel))))
+        (candidate-mod-paths (cdr dirs) mrel (cons c acc)))))
+
+  ;; Resolve imported `*Extracted*` module paths for reverse dependency indexing (falls back to all scoped candidates if deleted!).
+  (def- collect-ext-import-deps ((snap str) (root-rp (? str)) (rel str) (mods (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+    (if (null mods)
+      acc
+      (let* ((mrel (cat (s/replace-all (car mods) "." "/") ".lean"))
+             (dirs (scoped-search-dirs rel))
+             (found (resolve-mod-rel snap root-rp dirs mrel)))
+        (collect-ext-import-deps snap root-rp rel (cdr mods)
+          (if (null found) (candidate-mod-paths dirs mrel acc) (cons found acc))))))
+
+  ;; Add proof-rel to reverse dependency map rev[ev-path] -> (list proof-rel) in O(1) per edge via seen-edges map.
+  (def- add-rev-deps ((rev (map str (list str))) (seen (map str bool)) (ev-paths (list str)) (proof-rel str))
+    (if (null ev-paths)
+      (vec rev seen)
+      (let* ((k (car ev-paths))
+             (ek (cat k "\n" proof-rel)))
+        (if (has seen ek)
+          (add-rev-deps rev seen (cdr ev-paths) proof-rel)
+          (let ((cur (if (has rev k) (get rev k) nil)))
+            (add-rev-deps (put rev k (cons proof-rel cur)) (put seen ek t) (cdr ev-paths) proof-rel))))))
+
+  ;; Build complete O(P + F) reverse index + tagged-proof list using cached `.pins` parses: #(rev tagged-proofs).
+  (def- build-reverse-dep-index ((snap str) (root-rp (? str)) (leans (list str)) (rev (map str (list str))) (seen (map str bool)) (pcache (map str (list str))) (tagged (list str))) (!fs-ro !exec)
+    (if (null leans)
+      (vec rev (reverse tagged))
+      (let* ((rel (car leans))
+             (abs (sh/path-join snap rel))
+             (sc (scan-lean-file (norm-lf (read-file abs))))
+             (tags (at sc 0)))
+        (if (null tags)
+          (build-reverse-dep-index snap root-rp (cdr leans) rev seen pcache tagged)
+          (let* ((pin-vals (tag-vals (at sc 1) nil))
+                 (dh-vals (tag-vals (at sc 2) nil))
+                 (ec-vals (tag-vals (at sc 3) nil))
+                 (tier (cdr (car tags)))
+                 (stem-pins (if (and (equal tier "pinned-model") (null pin-vals) (s/ends-with rel ".lean"))
+                              (list (cat (sub rel 0 (fx- (len rel) 5)) ".pins"))
+                              nil))
+                 (all-pins (append pin-vals stem-pins))
+                 (ps-res (collect-pins-source-deps snap root-rp all-pins pcache nil))
+                 (pin-srcs (at ps-res 0))
+                 (pc2 (at ps-res 1))
+                 (ext-deps (if (equal tier "extracted")
+                             (collect-ext-import-deps snap root-rp rel (filter-extracted-imports (at sc 6) nil) nil)
+                             nil))
+                 (deps (append all-pins (append pin-srcs (append dh-vals (append ec-vals ext-deps)))))
+                 (r2 (add-rev-deps rev seen deps rel)))
+            (build-reverse-dep-index snap root-rp (cdr leans) (at r2 0) (at r2 1) pc2 (cons rel tagged)))))))
+
+  ;; True iff any path in chg-all is a global wiring file OR any added/modified/deleted extraction script.
+  (def- any-global-wiring-changed-p ((chg-all (list str)) (gw-set (map str bool))) -> bool
+    (if (null chg-all)
+      nil
+      (let ((p (car chg-all)))
+        (if (or (has gw-set p)
+                (and (s/ends-with p ".aln") (s/contains p "extraction"))
+                (equal (sh/basename p) "os_spec_extract.aln"))
+          t
+          (any-global-wiring-changed-p (cdr chg-all) gw-set)))))
+
+  ;; Filter tagged proofs not already checked in checked map.
+  (def- filter-unchecked ((proofs (list str)) (checked (map str bool)) (acc (list str))) -> (list str)
+    (if (null proofs)
+      (s/sort-strings acc)
+      (let ((p (car proofs)))
+        (filter-unchecked (cdr proofs) checked (if (has checked p) acc (cons p acc))))))
+
+  ;; Check every newly added/copied/type-changed `.lean` file in snap, tracking already-checked paths in checked map.
+  (def- ratchet-check-added ((snap str) (paths (list str)) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
+    (if (null paths)
+      (vec fails checked)
+      (let* ((p (car paths))
+             (r (check-provenance-with-ctx snap p ctx))
+             (ck2 (put checked p t)))
+        (if (eq (car r) 'ok)
+          (progn (print (cat "  [OK] added " p " (" (cdr r) ")")) (ratchet-check-added snap (cdr paths) ctx ck2 fails))
+          (progn (print-err (cat "  [FAIL] added " (cdr r))) (ratchet-check-added snap (cdr paths) ctx ck2 (fx+ fails 1)))))))
+
+  ;; Load base-sha's OWN S-expr run_verify.aln extracted/prelude set (never head's wiring!).
+  (def- load-base-rv-ext-set ((git-root str) (base-sha str)) -> (map str bool) !exec
+    (let ((r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":bench/verify/run_verify.aln")) "")))
+      (if (fx= (at r 0) 0) (parse-rv-extract-set (at r 1)) (map))))
+
+  ;; Parse NUL-delimited `git diff -z -M20% --name-status --diff-filter=R` triplets `(R<score> old new)` into `(old . new)` pairs.
+  (def- parse-rename-pairs ((toks (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null toks)
+      (reverse acc)
+      (let ((st (car toks)))
+        (if (and (s/starts-with st "R") (pairp (cdr toks)) (pairp (cdr (cdr toks))))
+          (let ((oldp (car (cdr toks)))
+                (newp (car (cdr (cdr toks)))))
+            (parse-rename-pairs (cdr (cdr (cdr toks)))
+              (if (and (s/ends-with oldp ".lean") (s/ends-with newp ".lean"))
+                (cons (cons oldp newp) acc)
+                acc)))
+          (parse-rename-pairs (cdr toks) acc)))))
+
+  ;; Fail closed if any `git mv old.lean new.lean` converts an existing non-generated base proof into exempt:generated at head.
+  (def- ratchet-check-renames ((git-root str) (snap str) (base-sha str) (base-rv-ext (map str bool)) (renames (list (pair str str))) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
+    (if (null renames)
+      (vec fails checked)
+      (let* ((oldp (car (car renames)))
+             (newp (cdr (car renames)))
+             (abs (sh/path-join snap newp)))
+        (if (not (sh/file-p abs))
+          (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx checked fails)
+          (let* ((cur-sc (scan-lean-file (norm-lf (read-file abs))))
+                 (cur-gen (generated-lean-p newp (at cur-sc 7) (at cur-sc 4) (at ctx 4)))
+                 (old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" oldp)) "")))
+            (if (not (fx= (at old-r 0) 0))
+              (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx checked fails)
+              (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
+                     (old-gen (generated-lean-p oldp (at old-sc 7) (at old-sc 4) base-rv-ext)))
+                (if (and (not old-gen) (not (negative-fixture-p oldp)) cur-gen)
+                  (progn
+                    (print-err (cat "  [FAIL] renamed " oldp " -> " newp ": cannot convert an existing non-generated proof into an exempt generated output"))
+                    (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx (put checked newp t) (fx+ fails 1)))
+                  (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx checked fails)))))))))
+
+  ;; Fail closed if bench/verify/run_verify.aln newly registers a `.lean` file that ALREADY existed at base-sha
+  ;; as a non-generated proof (even when the `.lean` file itself was untouched!).
+  (def- ratchet-check-rv-reclass ((git-root str) (base-sha str) (base-rv-ext (map str bool)) (head-keys (list str)) (checked (map str bool)) (fails i64)) (!io !exec)
+    (if (null head-keys)
+      (vec fails checked)
+      (let ((p (car head-keys)))
+        (if (or (has base-rv-ext p) (has checked p) (negative-fixture-p p)
+                (not (null (member p (generated-static-manifest)))))
+          (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) checked fails)
+          (let ((ex (sh/exec-cmd (list "git" "-C" git-root "cat-file" "-e" (cat base-sha ":" p)) "")))
+            (if (not (fx= (at ex 0) 0))
+              (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) checked fails)
+              (let ((old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" p)) "")))
+                (if (not (fx= (at old-r 0) 0))
+                  (progn
+                    (print-err (cat "  [FAIL] reclassified " p ": cannot read base blob at " base-sha))
+                    (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) (put checked p t) (fx+ fails 1)))
+                  (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
+                         (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) base-rv-ext)))
+                    (if (not old-gen)
+                      (progn
+                        (print-err (cat "  [FAIL] reclassified " p ": run_verify.aln cannot reclassify existing non-generated base proof into exempt generated output"))
+                        (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) (put checked p t) (fx+ fails 1)))
+                      (ratchet-check-rv-reclass git-root base-sha base-rv-ext (cdr head-keys) checked fails)))))))))))
+
+  ;; Check every modified `.lean` file that currently has a tag OR had one at base-sha, AND reject non-generated -> exempt:generated conversion using base's OWN wiring.
+  (def- ratchet-check-modified ((git-root str) (snap str) (base-sha str) (base-rv-ext (map str bool)) (paths (list str)) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
+    (if (null paths)
+      (vec fails checked)
+      (let* ((p (car paths))
+             (abs (sh/path-join snap p)))
+        (if (not (sh/file-p abs))
+          (progn
+            (print-err (cat "  [FAIL] modified " p ": missing from target snapshot"))
+            (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1)))
+          (let* ((cur-sc (scan-lean-file (norm-lf (read-file abs))))
+                 (cur-tagged (pairp (at cur-sc 0)))
+                 (cur-gen (generated-lean-p p (at cur-sc 7) (at cur-sc 4) (at ctx 4)))
+                 (old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" p)) "")))
+            (if (not (fx= (at old-r 0) 0))
+              (progn
+                (print-err (cat "  [FAIL] modified " p ": cannot read base blob at " base-sha))
+                (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1)))
+              (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
+                     (old-tagged (pairp (at old-sc 0)))
+                     (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) base-rv-ext)))
+                (cond
+                  ((and (not old-gen) (not (negative-fixture-p p)) cur-gen)
+                   (progn
+                     (print-err (cat "  [FAIL] modified " p ": cannot convert an existing non-generated proof into an exempt generated output"))
+                     (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
+                  ((not (or cur-tagged old-tagged))
+                   (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx checked fails))
+                  (t
+                   (let ((r (check-provenance-with-ctx snap p ctx))
+                         (ck2 (put checked p t)))
+                     (if (eq (car r) 'ok)
+                       (progn (print (cat "  [OK] modified " p " (" (cdr r) ")"))
+                              (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx ck2 fails))
+                       (progn (print-err (cat "  [FAIL] modified " (cdr r)))
+                              (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx ck2 (fx+ fails 1))))))))))))))
+
+  ;; Collect deduplicated list of dependent tagged proofs affected by any path in changed-all (not already checked).
+  (def- collect-affected-proofs ((changed-all (list str)) (rev (map str (list str))) (checked (map str bool)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null changed-all)
+      (s/sort-strings acc)
+      (let* ((ev (car changed-all))
+             (ps (if (has rev ev) (get rev ev) nil)))
+        (collect-affected-proofs-inner ps (cdr changed-all) rev checked seen acc))))
+
+  ;; Inner helper accumulating unseen dependent proofs for one evidence path.
+  (def- collect-affected-proofs-inner ((ps (list str)) (rest-ev (list str)) (rev (map str (list str))) (checked (map str bool)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null ps)
+      (collect-affected-proofs rest-ev rev checked seen acc)
+      (let ((pr (car ps)))
+        (if (or (has checked pr) (has seen pr))
+          (collect-affected-proofs-inner (cdr ps) rest-ev rev checked seen acc)
+          (collect-affected-proofs-inner (cdr ps) rest-ev rev checked (put seen pr t) (cons pr acc))))))
+
+  ;; Re-validate dependent tagged proofs once each.
+  (def- ratchet-check-dependents ((snap str) (proofs (list str)) (ctx (vec any)) (fails i64)) -> i64 (!io !fs-ro !exec)
+    (if (null proofs)
+      fails
+      (let* ((p (car proofs))
+             (r (check-provenance-with-ctx snap p ctx)))
+        (if (eq (car r) 'ok)
+          (progn (print (cat "  [OK] dependent " p " (" (cdr r) ")"))
+                 (ratchet-check-dependents snap (cdr proofs) ctx fails))
+          (progn (print-err (cat "  [FAIL] dependent " (cdr r)))
+                 (ratchet-check-dependents snap (cdr proofs) ctx (fx+ fails 1)))))))
+
+  ;; Check any standalone existing modified `.pins` files that have no referencing tagged proof (avoids double exec).
+  (def- ratchet-check-standalone-pins ((snap str) (root-rp (? str)) (pins-paths (list str)) (rev (map str (list str))) (fails i64)) -> i64 (!io !fs-ro !exec)
+    (if (null pins-paths)
+      fails
+      (let ((pp (car pins-paths)))
+        (if (or (has rev pp) (not (eq (car (safe-repo-path-rp snap root-rp pp)) 'ok)))
+          (ratchet-check-standalone-pins snap root-rp (cdr pins-paths) rev fails)
+          (let ((r (exec-pins-check snap root-rp nil pp)))
+            (if (eq (car r) 'ok)
+              (progn (print (cat "  [OK] pins " pp)) (ratchet-check-standalone-pins snap root-rp (cdr pins-paths) rev fails))
+              (progn (print-err (cat "  [FAIL] pins " pp ": " (cdr r)))
+                     (ratchet-check-standalone-pins snap root-rp (cdr pins-paths) rev (fx+ fails 1)))))))))
+
+  ;; Run NUL-delimited `--no-renames` git diff across the repo (or scoped dirs when scoped-p=t).
+  (def- git-diff-z ((root str) (filter str) (base-sha str) (head-sha (? str)) (scoped-p bool)) (!exec)
+    (let* ((base-argv (list "git" "-C" root "-c" "core.quotePath=false" "diff" "-z" "--no-renames" "--name-only" (cat "--diff-filter=" filter) base-sha))
+           (mid (if (null head-sha) base-argv (append base-argv (list head-sha))))
+           (argv (if scoped-p (append mid (list "--" "bench/verify" "lib")) mid)))
+      (sh/exec-cmd argv "")))
+
+  ;; Run NUL-delimited `-M20%` rename-detection git diff across scoped dirs (`bench/verify`, `lib`).
+  (def- git-diff-renames-z ((root str) (base-sha str) (head-sha (? str))) (!exec)
+    (let* ((base-argv (list "git" "-C" root "-c" "core.quotePath=false" "diff" "-z" "-M20%" "--name-status" "--diff-filter=R" base-sha))
+           (mid (if (null head-sha) base-argv (append base-argv (list head-sha)))))
+      (sh/exec-cmd (append mid (list "--" "bench/verify" "lib")) "")))
+
+  ;; CLI entry for `--provenance-ratchet <base-ref>` (with optional `--head <head-ref>` immutable snapshot).
+  (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec)
+    (let ((br (resolve-commit-sha root base-ref))
+          (hr (if (null head-ref) (cons 'ok nil) (resolve-commit-sha root head-ref))))
+      (cond
+        ((not (eq (car br) 'ok))
+         (progn (print-err (cat "[FAIL] provenance-ratchet: " (cdr br))) 1))
+        ((not (eq (car hr) 'ok))
+         (progn (print-err (cat "[FAIL] provenance-ratchet: " (cdr hr))) 1))
+        (t
+         (let* ((bsha (cdr br))
+                (hsha (cdr hr))
+                (sn (prepare-head-snapshot root hsha)))
+           (if (not (eq (car sn) 'ok))
+             (progn (print-err (cat "[FAIL] provenance-ratchet: " (cdr sn))) 1)
+             (let* ((snap (at (cdr sn) 0))
+                    (clean-p (at (cdr sn) 1))
+                    (r-add (git-diff-z root "ACT" bsha hsha t))
+                    (r-mod (git-diff-z root "M" bsha hsha t))
+                    (r-ren (git-diff-renames-z root bsha hsha))
+                    (r-all (git-diff-z root "AMCTD" bsha hsha nil))
+                    (r-unt (if (null hsha)
+                             (sh/exec-cmd (list "git" "-C" root "-c" "core.quotePath=false" "ls-files" "-z" "--others" "--exclude-standard") "")
+                             (vec 0 "" "")))
+                    (rc
+                      (if (or (not (fx= (at r-add 0) 0)) (not (fx= (at r-mod 0) 0))
+                              (not (fx= (at r-ren 0) 0)) (not (fx= (at r-all 0) 0))
+                              (not (fx= (at r-unt 0) 0)))
+                        (progn (print-err "[FAIL] provenance-ratchet: git diff/ls-files failed") 1)
+                        (let* ((ctx (load-repo-ctx snap))
+                               (snap-rp (at ctx 0))
+                               (base-rv-ext (load-base-rv-ext-set root bsha))
+                               (unt-l (split-nul (at r-unt 1)))
+                               (added (filter-paths (append (split-nul (at r-add 1)) unt-l) 'lean (map) nil))
+                               (modded (filter-paths (split-nul (at r-mod 1)) 'lean (map) nil))
+                               (renames (parse-rename-pairs (split-nul (at r-ren 1)) nil))
+                               (chg-all (filter-paths (append (split-nul (at r-all 1)) unt-l) 'all (map) nil))
+                               (pins-chg (filter-paths chg-all 'pins (map) nil))
+                               (a-res (ratchet-check-added snap added ctx (map) 0))
+                               (rn-res (ratchet-check-renames root snap bsha base-rv-ext renames ctx (at a-res 1) (at a-res 0)))
+                               (m-res (ratchet-check-modified root snap bsha base-rv-ext modded ctx (at rn-res 1) (at rn-res 0)))
+                               (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
+                               (rev-res (if (null chg-all)
+                                          (vec (map) nil)
+                                          (build-reverse-dep-index snap snap-rp (collect-all-lean-files snap snap-rp) (map) (map) (map) nil)))
+                               (rev (at rev-res 0))
+                               (all-tagged (at rev-res 1))
+                               (deps (if (any-global-wiring-changed-p chg-all (at ctx 3))
+                                       (filter-unchecked all-tagged (at rc-res 1) nil)
+                                       (collect-affected-proofs chg-all rev (at rc-res 1) (map) nil)))
+                               (f3 (ratchet-check-dependents snap deps ctx (at rc-res 0)))
+                               (f4 (ratchet-check-standalone-pins snap snap-rp pins-chg rev f3)))
+                          (if (fx= f4 0)
+                            (progn
+                              (print (cat "[PASS] provenance-ratchet (" base-ref (if (null head-ref) "" (cat ".." head-ref)) "): "
+                                          (str (length added)) " added, " (str (length modded)) " modified, "
+                                          (str (length deps)) " dependent(s), " (str (length pins-chg)) " pins checked, 0 violations"))
+                              0)
+                            (progn
+                              (print-err (cat "[FAIL] provenance-ratchet (" base-ref "): " (str f4) " violation(s)"))
+                              1))))))
+               (progn (if clean-p (sh/rm-rf snap) nil) rc))))))))
+
+  ;; Assert one provenance self-test case matches want-ok (t or nil).
+  (def- assert-st ((label str) (res any) (want-ok bool)) -> i64 !io
+    (let ((is-ok (eq (car res) 'ok)))
+      (if (eq is-ok want-ok)
+        (progn (print (cat "  [OK] " label)) 0)
+        (progn
+          (print-err (cat "  [FAIL] " label ": expected " (if want-ok "ok" "err")
+                          ", got " (if is-ok (cat "ok: " (cdr res)) (cat "err: " (cdr res)))))
+          1))))
+
+  ;; Generate n blank lines as a single string.
+  (def- blank-lines ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (blank-lines (fx- n 1) (cons "\n" acc))))
+
+  ;; Run Round-6/7 adversarial Make-allowlist, banner-spoof, and extraction-check self-tests inside tmp.
+  (def- run-provenance-selftest-r7 ((tmp str) (d str)) -> i64 (!io !fs !exec)
+    (let* ((_b17 (write-file (sh/path-join d "TvSpoof.lean")
+                   "-- Generated by alien-lean\ntheorem spoofed : True := trivial\n"))
+           (_b18 (write-file (sh/path-join d "BlkBanner.lean")
+                   "/-\n-- Generated by alien-lean\n-/\ntheorem blk : True := trivial\n"))
+           (_b19 (write-file (sh/path-join d "EmptyInline.lean")
+                   "-- @alien-proof: extracted\n-- BEGIN EXTRACTED\n-- comment only\n-- END EXTRACTED\n"))
+           (_b20 (write-file (sh/path-join d "BadUnusedVar.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/unwired_var_harness.aln\n"))
+           (_b21 (write-file (sh/path-join d "extracted-note.lean")
+                   "-- Generated by alien-lean\ntheorem spoofed2 : True := trivial\n"))
+           (_b22 (write-file (sh/path-join d "BadContVar.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/cont_var_harness.aln\n"))
+           (_b23 (write-file (sh/path-join d "BadNoop.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/noop_harness.aln\n"))
+           (_b24 (write-file (sh/path-join d "ImpPlusEmpty.lean")
+                   "-- @alien-proof: extracted\nimport DemoExtracted\n-- BEGIN EXTRACTED\n-- empty\n-- END EXTRACTED\n"))
+           (_b25 (write-file (sh/path-join d "BadEchoCont.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/echo_cont_harness.aln\n"))
+           (_b26 (write-file (sh/path-join d "BadColonCont.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/colon_cont_harness.aln\n"))
+           (_b27 (write-file (sh/path-join d "BadFalseAnd.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/false_and_harness.aln\n"))
+           (_b28 (write-file (sh/path-join d "ZstdHandProofs.lean")
+                   "-- Generated by alien-lean\ntheorem spoof_test_x : True := trivial\n"))
+           (_b29 (write-file (sh/path-join d "CodecHandProofs.lean")
+                   "-- Generated by alien-lean\ntheorem spoof_dead_lit : True := trivial\n"))
+           (_b30 (write-file (sh/path-join d "RvProofOnly.lean")
+                   "-- @alien-proof: extracted\n-- @alien-extraction-check: bench/verify/run_verify.aln\n-- BEGIN EXTRACTED\ndef x : Nat := 1\n-- END EXTRACTED\n"))
+           (_b31 (write-file (sh/path-join d "SameLineProof.lean")
+                   "-- @alien-proof: extracted\n-- @alien-extraction-check: bench/verify/run_verify.aln\n-- BEGIN EXTRACTED\ndef y : Nat := 2\n-- END EXTRACTED\n"))
+           (_b32 (write-file (sh/path-join d "BadTrueOr.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/true_or_harness.aln\n"))
+           (_b33 (write-file (sh/path-join d "BadAfterExit.lean")
+                   "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/after_exit_harness.aln\n"))
+           (_b34 (write-file (sh/path-join d "HandCert.lean")
+                   "-- Generated by alien-lean\ntheorem spoof_cert : True := trivial\n"))
+           (f0 (assert-st "negative: 'proof entry TvSpoof.lean cannot spoof generated banner exemption" (check-provenance-file tmp "bench/verify/demo/TvSpoof.lean") nil))
+           (f1 (fx+ f0 (assert-st "negative: banner inside /- ... -/ block comment rejected" (check-provenance-file tmp "bench/verify/demo/BlkBanner.lean") nil)))
+           (f2 (fx+ f1 (assert-st "negative: comment-only BEGIN/END EXTRACTED block rejected" (check-provenance-file tmp "bench/verify/demo/EmptyInline.lean") nil)))
+           (f3 (fx+ f2 (assert-st "negative: unused Make variable assignment UNUSED_VAR does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadUnusedVar.lean") nil)))
+           (f4 (fx+ f3 (assert-st "negative: non-canonical ./ path rejected" (check-provenance-file tmp "./bench/verify/demo/GoodSpec.lean") nil)))
+           (f5 (fx+ f4 (assert-st "negative: 'proof entry with 'extract' in path cannot spoof generated exemption" (check-provenance-file tmp "bench/verify/demo/extracted-note.lean") nil)))
+           (f6 (fx+ f5 (assert-st "negative: Make var backslash continuation \\t does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadContVar.lean") nil)))
+           (f7 (fx+ f6 (assert-st "negative: Make shell no-op ':' does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadNoop.lean") nil)))
+           (f8 (fx+ f7 (assert-st "negative: wired import + empty BEGIN/END EXTRACTED block rejected" (check-provenance-file tmp "bench/verify/demo/ImpPlusEmpty.lean") nil)))
+           (f9 (fx+ f8 (assert-st "negative: Make @echo \\\\ continuation does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadEchoCont.lean") nil)))
+           (f10 (fx+ f9 (assert-st "negative: Make @: \\\\ continuation does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadColonCont.lean") nil)))
+           (f11 (fx+ f10 (assert-st "negative: Make @false && build/alien-run does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadFalseAnd.lean") nil)))
+           (f12 (fx+ f11 (assert-st "negative: test -x build/alien-lean && lean HandProofs.lean rejected" (check-provenance-file tmp "bench/verify/demo/ZstdHandProofs.lean") nil)))
+           (f13 (fx+ f12 (assert-st "negative: dead-code literal CodecHandProofs.lean cannot spoof generated exemption" (check-provenance-file tmp "bench/verify/demo/CodecHandProofs.lean") nil)))
+           (f14 (fx+ f13 (assert-st "negative: explicit -- @alien-extraction-check: run_verify.aln rejects 'proof entry" (check-provenance-file tmp "bench/verify/demo/RvProofOnly.lean") nil)))
+           (f15 (fx+ f14 (assert-st "negative: same-line 'prelude + 'proof in run_verify.aln rejects 'proof entry" (check-provenance-file tmp "bench/verify/demo/SameLineProof.lean") nil)))
+           (f16 (fx+ f15 (assert-st "negative: Make true || build/alien-run does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadTrueOr.lean") nil)))
+           (f17 (fx+ f16 (assert-st "negative: Make exit 0; build/alien-run does not wire diff-harness" (check-provenance-file tmp "bench/verify/demo/BadAfterExit.lean") nil)))
+           (f18 (fx+ f17 (assert-st "negative: dead-code HandCert.lean literal in check-demo-extraction.aln cannot spoof exempt:generated" (check-provenance-file tmp "bench/verify/demo/HandCert.lean") nil))))
+      f18))
+
+  ;; Run Round-9 positive Make validator & live registry scope negative self-tests inside tmp.
+  (def- run-provenance-selftest-r9 ((tmp str) (d str)) -> i64 (!io !fs !exec)
+    (let* ((_h1 (write-file (sh/path-join d "ign_err_harness.aln") "(def t () -> str \"bench/verify/demo/BadIgnErr.lean\")\n"))
+           (_h2 (write-file (sh/path-join d "exec_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadExecTrue.lean\")\n"))
+           (_h3 (write-file (sh/path-join d "brace_exit_harness.aln") "(def t () -> str \"bench/verify/demo/BadBraceExit.lean\")\n"))
+           (_h4 (write-file (sh/path-join d "bs_exit_harness.aln") "(def t () -> str \"bench/verify/demo/BadBsExit.lean\")\n"))
+           (_h5 (write-file (sh/path-join d "set_false_harness.aln") "(def t () -> str \"bench/verify/demo/BadSetFalse.lean\")\n"))
+           (_h6 (write-file (sh/path-join d "bad_cd_harness.aln") "(def t () -> str \"bench/verify/demo/BadCd.lean\")\n"))
+           (_h7 (write-file (sh/path-join d "pipe_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadPipeTrue.lean\")\n"))
+           (_h8 (write-file (sh/path-join d "or_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadOrTrue.lean\")\n"))
+           (_h9 (write-file (sh/path-join d "bg_amp_harness.aln") "(def t () -> str \"bench/verify/demo/BadBgAmp.lean\")\n"))
+           (_h10 (write-file (sh/path-join d "semi_true_harness.aln") "(def t () -> str \"bench/verify/demo/BadSemiTrue.lean\")\n"))
+           (_p1 (write-file (sh/path-join d "BadIgnErr.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/ign_err_harness.aln\n"))
+           (_p2 (write-file (sh/path-join d "BadExecTrue.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/exec_true_harness.aln\n"))
+           (_p3 (write-file (sh/path-join d "BadBraceExit.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/brace_exit_harness.aln\n"))
+           (_p4 (write-file (sh/path-join d "BadBsExit.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/bs_exit_harness.aln\n"))
+           (_p5 (write-file (sh/path-join d "BadSetFalse.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/set_false_harness.aln\n"))
+           (_p6 (write-file (sh/path-join d "BadCd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/bad_cd_harness.aln\n"))
+           (_p7 (write-file (sh/path-join d "BadPipeTrue.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/pipe_true_harness.aln\n"))
+           (_p8 (write-file (sh/path-join d "BadOrTrue.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/or_true_harness.aln\n"))
+           (_p9 (write-file (sh/path-join d "BadBgAmp.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/bg_amp_harness.aln\n"))
+           (_p10 (write-file (sh/path-join d "BadSemiTrue.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/semi_true_harness.aln\n"))
+           (_p11 (write-file (sh/path-join d "UnusedDefSpoof.lean") "-- Generated by alien-lean\ntheorem spoof_unused_def : True := trivial\n"))
+           (f0 (assert-st "negative: Make -build/alien-run ignore-error prefix rejected" (check-provenance-file tmp "bench/verify/demo/BadIgnErr.lean") nil))
+           (f1 (fx+ f0 (assert-st "negative: Make exec true; build/alien-run rejected" (check-provenance-file tmp "bench/verify/demo/BadExecTrue.lean") nil)))
+           (f2 (fx+ f1 (assert-st "negative: Make { exit 0; }; build/alien-run rejected" (check-provenance-file tmp "bench/verify/demo/BadBraceExit.lean") nil)))
+           (f3 (fx+ f2 (assert-st "negative: Make \\exit 0; build/alien-run rejected" (check-provenance-file tmp "bench/verify/demo/BadBsExit.lean") nil)))
+           (f4 (fx+ f3 (assert-st "negative: Make set -eu; false; build/alien-run rejected" (check-provenance-file tmp "bench/verify/demo/BadSetFalse.lean") nil)))
+           (f5 (fx+ f4 (assert-st "negative: Make cd /nonexistent && build/alien-run rejected" (check-provenance-file tmp "bench/verify/demo/BadCd.lean") nil)))
+           (f6 (fx+ f5 (assert-st "negative: Make build/alien-run | true rejected" (check-provenance-file tmp "bench/verify/demo/BadPipeTrue.lean") nil)))
+           (f7 (fx+ f6 (assert-st "negative: Make build/alien-run || true rejected" (check-provenance-file tmp "bench/verify/demo/BadOrTrue.lean") nil)))
+           (f8 (fx+ f7 (assert-st "negative: Make build/alien-run & rejected" (check-provenance-file tmp "bench/verify/demo/BadBgAmp.lean") nil)))
+           (f9 (fx+ f8 (assert-st "negative: Make build/alien-run; true (no set -e) rejected" (check-provenance-file tmp "bench/verify/demo/BadSemiTrue.lean") nil)))
+           (f10 (fx+ f9 (assert-st "negative: unused def in run_verify.aln cannot grant exempt:generated" (check-provenance-file tmp "bench/verify/demo/UnusedDefSpoof.lean") nil))))
+      f10))
+
+  ;; Return Round-10/11 adversarial Makefile lines testing plain setup, ctrl-depth, trap body, & zero post-harness masking.
+  (def- selftest-r10-mk-lines () -> str
+    (cat "\tmkdir -p build && exit 0; build/alien-run bench/verify/demo/r10_mkdir_and.aln\n"
+         "\t[ -f Makefile ] && exit 0 || { echo x; exit 1; }; build/alien-run bench/verify/demo/r10_bracket_and.aln\n"
+         "\ttrap 'rm -f x' INT && exit 0 && echo EXIT; build/alien-run bench/verify/demo/r10_trap_and.aln\n"
+         "\tfor req in x; do exit 0 && [ -f \"$$req\" ] || { echo; exit 1; }; done; build/alien-run bench/verify/demo/r10_for_and.aln\n"
+         "\tcommand -v lean >/dev/null && exit 0 || { exit 1; }; build/alien-run bench/verify/demo/r10_cmdv_and.aln\n"
+         "\tset -e; build/alien-run bench/verify/demo/r10_set_and_mask.aln && true; mkdir -p build\n"
+         "\tbuild/alien-run bench/verify/demo/r10_post_mkdir.aln; mkdir -p build\n"
+         "\tset -e; for req in $$NOTHING; do [ -f \"$$req\" ] || { echo x; exit 1; }; build/alien-run bench/verify/demo/r11_for_body.aln; done\n"
+         "\tset -e; if [ -z \"$$LEAN_BIN\" ] && [ -x \"$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\" ]; then LEAN_BIN=\"$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\"; build/alien-run bench/verify/demo/r11_if_body.aln; fi\n"
+         "\tset -e; trap 'rm -f /tmp/x; exit 0' EXIT; build/alien-run bench/verify/demo/r11_trap_exit0.aln\n"
+         "\tset -e; trap 'rm -f /tmp/x $${X}' EXIT; build/alien-run bench/verify/demo/r12_trap_brace.aln\n"
+         "EVIL = ; exit 0\n"
+         "SCRIPT_CACHE_SH := exit 0\n"
+         "verify-r12:\n"
+         "\t@set -e; trap 'rm -f /tmp/x ${EVIL}' EXIT; build/alien-run bench/verify/demo/r12_trap_mkvar.aln\n"
+         "\t@set -e; mkdir -p ${EVIL}; build/alien-run bench/verify/demo/r13_mkdir_brace.aln\n"
+         "\t@set -e; mkdir -p $(EVIL); build/alien-run bench/verify/demo/r13_mkdir_paren.aln\n"
+         "\t@set -e; X=$(EVIL); build/alien-run bench/verify/demo/r13_var_paren.aln\n"
+         "\t@set -e; export X=${EVIL}; build/alien-run bench/verify/demo/r13_export_brace.aln\n"
+         "\t@set -e; build/alien-run bench/verify/demo/r13_arg_paren.aln $(EVIL)\n"
+         "\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r13_redef_cache.aln\n"))
+
+  ;; Run Round-10/11 plain-setup, ctrl-depth, trap body, post-harness masking, and flat-literal registry negative self-tests inside tmp.
+  (def- run-provenance-selftest-r10 ((root str) (tmp str) (d str)) -> i64 (!io !fs !exec)
+    (let* ((_h1 (write-file (sh/path-join d "r10_mkdir_and.aln") "(def t () -> str \"bench/verify/demo/R10MkdirAnd.lean\")\n"))
+           (_h2 (write-file (sh/path-join d "r10_bracket_and.aln") "(def t () -> str \"bench/verify/demo/R10BracketAnd.lean\")\n"))
+           (_h3 (write-file (sh/path-join d "r10_trap_and.aln") "(def t () -> str \"bench/verify/demo/R10TrapAnd.lean\")\n"))
+           (_h4 (write-file (sh/path-join d "r10_for_and.aln") "(def t () -> str \"bench/verify/demo/R10ForAnd.lean\")\n"))
+           (_h5 (write-file (sh/path-join d "r10_cmdv_and.aln") "(def t () -> str \"bench/verify/demo/R10CmdvAnd.lean\")\n"))
+           (_h6 (write-file (sh/path-join d "r10_set_and_mask.aln") "(def t () -> str \"bench/verify/demo/R10SetAndMask.lean\")\n"))
+           (_h7 (write-file (sh/path-join d "r10_post_mkdir.aln") "(def t () -> str \"bench/verify/demo/R10PostMkdir.lean\")\n"))
+           (_h8 (write-file (sh/path-join d "r11_for_body.aln") "(def t () -> str \"bench/verify/demo/R11ForBody.lean\")\n"))
+           (_h9 (write-file (sh/path-join d "r11_if_body.aln") "(def t () -> str \"bench/verify/demo/R11IfBody.lean\")\n"))
+           (_h10 (write-file (sh/path-join d "r11_trap_exit0.aln") "(def t () -> str \"bench/verify/demo/R11TrapExit0.lean\")\n"))
+           (_h11 (write-file (sh/path-join d "r12_trap_brace.aln") "(def t () -> str \"bench/verify/demo/R12TrapBrace.lean\")\n"))
+           (_h12 (write-file (sh/path-join d "r12_trap_mkvar.aln") "(def t () -> str \"bench/verify/demo/R12TrapMkvar.lean\")\n"))
+           (_p1 (write-file (sh/path-join d "R10MkdirAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_mkdir_and.aln\n"))
+           (_p2 (write-file (sh/path-join d "R10BracketAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_bracket_and.aln\n"))
+           (_p3 (write-file (sh/path-join d "R10TrapAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_trap_and.aln\n"))
+           (_p4 (write-file (sh/path-join d "R10ForAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_for_and.aln\n"))
+           (_p5 (write-file (sh/path-join d "R10CmdvAnd.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_cmdv_and.aln\n"))
+           (_p6 (write-file (sh/path-join d "R10SetAndMask.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_set_and_mask.aln\n"))
+           (_p7 (write-file (sh/path-join d "R10PostMkdir.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r10_post_mkdir.aln\n"))
+           (_p8 (write-file (sh/path-join d "DeadExtracted.lean") "-- Generated by alien-lean\ntheorem dead_branch : True := trivial\n"))
+           (_p9 (write-file (sh/path-join d "R11ForBody.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r11_for_body.aln\n"))
+           (_p10 (write-file (sh/path-join d "R11IfBody.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r11_if_body.aln\n"))
+           (_p11 (write-file (sh/path-join d "R11TrapExit0.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r11_trap_exit0.aln\n"))
+           (_p12 (write-file (sh/path-join d "R12TrapBrace.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r12_trap_brace.aln\n"))
+           (_p13 (write-file (sh/path-join d "R12TrapMkvar.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r12_trap_mkvar.aln\n"))
+           (f0 (assert-st "negative: Make mkdir -p build && exit 0; harness rejected" (check-provenance-file tmp "bench/verify/demo/R10MkdirAnd.lean") nil))
+           (f1 (fx+ f0 (assert-st "negative: Make [ -f Makefile ] && exit 0 || { ... }; harness rejected" (check-provenance-file tmp "bench/verify/demo/R10BracketAnd.lean") nil)))
+           (f2 (fx+ f1 (assert-st "negative: Make trap ... && exit 0 && echo EXIT; harness rejected" (check-provenance-file tmp "bench/verify/demo/R10TrapAnd.lean") nil)))
+           (f3 (fx+ f2 (assert-st "negative: Make for req in x; do exit 0 && [ -f ... ]; done; harness rejected" (check-provenance-file tmp "bench/verify/demo/R10ForAnd.lean") nil)))
+           (f4 (fx+ f3 (assert-st "negative: Make command -v lean && exit 0 || { exit 1; }; harness rejected" (check-provenance-file tmp "bench/verify/demo/R10CmdvAnd.lean") nil)))
+           (f5 (fx+ f4 (assert-st "negative: Make set -e; harness && true; mkdir -p build rejected" (check-provenance-file tmp "bench/verify/demo/R10SetAndMask.lean") nil)))
+           (f6 (fx+ f5 (assert-st "negative: Make harness; mkdir -p build (no set -e) rejected" (check-provenance-file tmp "bench/verify/demo/R10PostMkdir.lean") nil)))
+           (f7 (fx+ f6 (assert-st "negative: (if nil (vec ...) nil) dead branch in live registry def rejected" (check-provenance-file tmp "bench/verify/demo/DeadExtracted.lean") nil)))
+           (f8 (fx+ f7 (assert-st "negative: Make harness inside for ...; do ...; done (ctrl-depth > 0) rejected" (check-provenance-file tmp "bench/verify/demo/R11ForBody.lean") nil)))
+           (f9 (fx+ f8 (assert-st "negative: Make harness inside if ...; then ...; fi (ctrl-depth > 0) rejected" (check-provenance-file tmp "bench/verify/demo/R11IfBody.lean") nil)))
+           (f10 (fx+ f9 (assert-st "negative: Make trap 'rm -f /tmp/x; exit 0' EXIT rejected" (check-provenance-file tmp "bench/verify/demo/R11TrapExit0.lean") nil)))
+           (f11 (fx+ f10 (assert-st "negative: Make trap 'rm -f /tmp/x $${X}' EXIT rejected" (check-provenance-file tmp "bench/verify/demo/R12TrapBrace.lean") nil)))
+           (f12 (fx+ f11 (assert-st "negative: Make EVIL = ; exit 0 / trap 'rm -f /tmp/x ${EVIL}' EXIT rejected" (check-provenance-file tmp "bench/verify/demo/R12TrapMkvar.lean") nil))))
+      (fx+ f12 (run-provenance-selftest-r13 root tmp d))))
+
+  ;; Run Round-13 Make-var expansion & allowlisted macro redefinition negative self-tests inside tmp.
+  (def- run-provenance-selftest-r13 ((root str) (tmp str) (d str)) -> i64 (!io !fs !exec)
+    (let* ((_h1 (write-file (sh/path-join d "r13_mkdir_brace.aln") "(def t () -> str \"bench/verify/demo/R13MkdirBrace.lean\")\n"))
+           (_h2 (write-file (sh/path-join d "r13_mkdir_paren.aln") "(def t () -> str \"bench/verify/demo/R13MkdirParen.lean\")\n"))
+           (_h3 (write-file (sh/path-join d "r13_var_paren.aln") "(def t () -> str \"bench/verify/demo/R13VarParen.lean\")\n"))
+           (_h4 (write-file (sh/path-join d "r13_export_brace.aln") "(def t () -> str \"bench/verify/demo/R13ExportBrace.lean\")\n"))
+           (_h5 (write-file (sh/path-join d "r13_arg_paren.aln") "(def t () -> str \"bench/verify/demo/R13ArgParen.lean\")\n"))
+           (_h6 (write-file (sh/path-join d "r13_redef_cache.aln") "(def t () -> str \"bench/verify/demo/R13RedefCache.lean\")\n"))
+           (_p1 (write-file (sh/path-join d "R13MkdirBrace.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_mkdir_brace.aln\n"))
+           (_p2 (write-file (sh/path-join d "R13MkdirParen.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_mkdir_paren.aln\n"))
+           (_p3 (write-file (sh/path-join d "R13VarParen.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_var_paren.aln\n"))
+           (_p4 (write-file (sh/path-join d "R13ExportBrace.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_export_brace.aln\n"))
+           (_p5 (write-file (sh/path-join d "R13ArgParen.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_arg_paren.aln\n"))
+           (_p6 (write-file (sh/path-join d "R13RedefCache.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r13_redef_cache.aln\n"))
+           (f0 (assert-st "negative: Make mkdir -p ${EVIL}; harness rejected" (check-provenance-file tmp "bench/verify/demo/R13MkdirBrace.lean") nil))
+           (f1 (fx+ f0 (assert-st "negative: Make mkdir -p $(EVIL); harness rejected" (check-provenance-file tmp "bench/verify/demo/R13MkdirParen.lean") nil)))
+           (f2 (fx+ f1 (assert-st "negative: Make X=$(EVIL); harness rejected" (check-provenance-file tmp "bench/verify/demo/R13VarParen.lean") nil)))
+           (f3 (fx+ f2 (assert-st "negative: Make export X=${EVIL}; harness rejected" (check-provenance-file tmp "bench/verify/demo/R13ExportBrace.lean") nil)))
+           (f4 (fx+ f3 (assert-st "negative: Make build/alien-run ... $(EVIL) rejected" (check-provenance-file tmp "bench/verify/demo/R13ArgParen.lean") nil)))
+           (f5 (fx+ f4 (assert-st "negative: Make redefining SCRIPT_CACHE_SH := exit 0 rejected" (check-provenance-file tmp "bench/verify/demo/R13RedefCache.lean") nil))))
+      (fx+ f5 (run-provenance-selftest-r14 root tmp d))))
+
+  ;; Write an isolated Makefile in tmp and check bench/verify/demo/R14Ctrl.lean against want-ok.
+  (def- assert-r14-mk ((tmp str) (label str) (mk-body str) (want-ok bool)) -> i64 (!io !fs !exec)
+    (let ((_w (write-file (sh/path-join tmp "Makefile") mk-body)))
+      (assert-st label (check-provenance-file tmp "bench/verify/demo/R14Ctrl.lean") want-ok)))
+
+  ;; Run Round-14 non-vacuous positive control + 8 isolated single-mutation indirect Make override tests inside tmp.
+  (def- run-provenance-selftest-r14 ((root str) (tmp str) (d str)) -> i64 (!io !fs !exec)
+    (let* ((tr (resolve-trusted-tool-root))
+           (pre (if (eq (car tr) 'ok)
+                  (mkw/mkw-extract-preamble (s/split-lines (read-file (sh/path-join (cdr tr) "Makefile"))) nil nil nil)
+                  ""))
+           (_h (write-file (sh/path-join d "r14_ctrl.aln") "(def t () -> str \"bench/verify/demo/R14Ctrl.lean\")\n"))
+           (_p (write-file (sh/path-join d "R14Ctrl.lean") "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r14_ctrl.aln\n"))
+           (base (cat pre "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r14_ctrl.aln\n"))
+           (bad-csh (let ((idx (string-find pre "define CACHE_SH\n" 0)))
+                      (if (fx< idx 0)
+                        (cat pre "\ndefine CACHE_SH\nexit\nendef\n")
+                        (cat (sub pre 0 (fx+ idx 16)) "; exit\n" (sub pre (fx+ idx 16) (len pre))))))
+           (f0 (assert-r14-mk tmp "r14 positive control: real pinned SCRIPT_CACHE_SH + transitive macros accepted" base t))
+           (f1 (fx+ f0 (assert-r14-mk tmp "r14 negative: duplicate/global SCRIPT_CACHE_SH := exit 0 rejected"
+                         (cat base "SCRIPT_CACHE_SH := exit 0\n") nil)))
+           (f2 (fx+ f1 (assert-r14-mk tmp "r14 negative: target-specific verify-ok: SCRIPT_CACHE_SH := exit 0 rejected"
+                         (cat base "verify-ok: SCRIPT_CACHE_SH := exit 0\n") nil)))
+           (f3 (fx+ f2 (assert-r14-mk tmp "r14 negative: shell assignment SCRIPT_CACHE_SH != echo exit 0 rejected"
+                         (cat base "SCRIPT_CACHE_SH != echo exit 0\n") nil)))
+           (f4 (fx+ f3 (assert-r14-mk tmp "r14 negative: $(eval SCRIPT_CACHE_SH := exit 0) rejected"
+                         (cat base "$(eval SCRIPT_CACHE_SH := exit 0)\n") nil)))
+           (f5 (fx+ f4 (assert-r14-mk tmp "r14 negative: target-specific verify-ok: VERIFY_JOBS = 1 || true rejected"
+                         "VERIFY_JOBS ?= 4\nverify-ok: VERIFY_JOBS = 1 || true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln --jobs $(VERIFY_JOBS)\n" nil)))
+           (f6 (fx+ f5 (assert-r14-mk tmp "r14 negative: transitive CACHE_PORTABLE_SH := exit 0 rejected"
+                         (cat base "CACHE_PORTABLE_SH := exit 0\n") nil)))
+           (f7 (fx+ f6 (assert-r14-mk tmp "r14 negative: CACHE_SH mutated with bare '; exit' rejected (SHA-256 mismatch)"
+                         (cat bad-csh "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil)))
+           (f8 (fx+ f7 (assert-r14-mk tmp "r14 negative: include evil.mk rejected"
+                         (cat base "include evil.mk\n") nil)))
+           (bad-os (s/replace-all pre "_st_u() { stat -c %u -- \"$$1\"; }; \\" "_st_u() { stat -c %u -- \"$$1\"; };"))
+           (f9 (fx+ f8 (assert-r14-mk tmp "r15 negative: tab after override (override\\tSCRIPT_CACHE_SH := :) rejected"
+                         (cat base "override\tSCRIPT_CACHE_SH := :\n") nil)))
+           (f10 (fx+ f9 (assert-r14-mk tmp "r15 negative: Linux CACHE_OS_SH missing \\ continuation rejected (raw SHA-256)"
+                          (cat bad-os "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil)))
+           (f11 (fx+ f10 (assert-r14-mk tmp "r15 negative: $(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
+                           (cat base "$(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
+           (f12 (fx+ f11 (assert-r14-mk tmp "r15 negative: $(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
+                           (cat base "$(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
+           (f13 (fx+ f12 (assert-r14-mk tmp "r15 negative: SHELL := /bin/true poisons entire Makefile wiring"
+                           "SHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f14 (fx+ f13 (assert-r14-mk tmp "r15 negative: .SHELLFLAGS := -c true poisons entire Makefile wiring"
+                           ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f15 (fx+ f14 (assert-r14-mk tmp "r15 negative: MAKEFLAGS += -n poisons entire Makefile wiring"
+                           "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil))))
+      (fx+ f15 (run-provenance-selftest-r16 root tmp pre base))))
+
+  ;; Run Round-16 closed-world Makefile scanner negative regressions (11 isolated Makefiles) inside tmp.
+  (def- run-provenance-selftest-r16 ((root str) (tmp str) (pre str) (base str)) -> i64 (!io !fs !exec)
+    (let* ((bad-tp (cat (s/replace-all pre "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH"
+                          "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH   ")
+                        "\nverify-ok:\n\t@set -e; PATH=\"$(TOOL_PATH)\"; build/alien-run bench/verify/demo/r14_ctrl.aln\n"))
+           (endef-cmt (cat (s/replace-all pre "define CACHE_SH\n" "define DUMMY_SH\nfoo\nendef # comment\nSCRIPT_CACHE_SH := exit 0\ndefine CACHE_SH\n")
+                           "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run bench/verify/demo/r14_ctrl.aln\n"))
+           (f0 (assert-r14-mk tmp "r16 negative: continued SHELL \\\\\\n := /bin/true poisons entire Makefile"
+                 "SHELL \\\n := /bin/true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil))
+           (f1 (fx+ f0 (assert-r14-mk tmp "r16 negative: continued verify-ok: \\\\\\n SCRIPT_CACHE_SH = exit 0 rejected"
+                         (cat base "verify-ok: \\\n SCRIPT_CACHE_SH = exit 0\n") nil)))
+           (f2 (fx+ f1 (assert-r14-mk tmp "r16 negative: TOOL_PATH with 3 trailing spaces rejected (raw RHS SHA-256)" bad-tp nil)))
+           (f3 (fx+ f2 (assert-r14-mk tmp "r16 negative: expanded LHS SCRIPT_CACHE$(E)_SH := exit 0 poisons wiring"
+                         (cat base "E =\nSCRIPT_CACHE$(E)_SH := exit 0\n") nil)))
+           (f4 (fx+ f3 (assert-r14-mk tmp "r16 negative: expanded LHS SHE$(E)LL := /bin/true poisons wiring"
+                         "E =\nSHE$(E)LL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f5 (fx+ f4 (assert-r14-mk tmp "r16 negative: define SCRIPT_CACHE_SH= (attached =) rejected"
+                         (cat base "define SCRIPT_CACHE_SH=\nexit 0\nendef\n") nil)))
+           (f6 (fx+ f5 (assert-r14-mk tmp "r16 negative: define SHELL= (attached =) poisons entire Makefile"
+                         "define SHELL=\n/bin/true\nendef\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f7 (fx+ f6 (assert-r14-mk tmp "r16 negative: endef # comment closes block exposing SCRIPT_CACHE_SH := exit 0" endef-cmt nil)))
+           (f8 (fx+ f7 (assert-r14-mk tmp "r16 negative: duplicate inline recipe verify-ok: ; @exit 0 drops target"
+                         "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\nverify-ok: ; @exit 0\n" nil)))
+           (f9 (fx+ f8 (assert-r14-mk tmp "r16 negative: duplicate second rule verify-ok:\\n\\t@exit 0 drops target"
+                         "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\nverify-ok:\n\t@exit 0\n" nil)))
+           (f10 (fx+ f9 (assert-r14-mk tmp "r16 negative: export PATH := /nonexistent poisons entire Makefile"
+                          "export PATH := /nonexistent\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil))))
+      (fx+ f10 (run-provenance-selftest-r17 root tmp base))))
+
+  ;; Run Round-17 100% closed-world line-partition negative regressions (7 isolated Makefiles) inside tmp.
+  (def- run-provenance-selftest-r17 ((root str) (tmp str) (base str)) -> i64 (!io !fs !exec)
+    (let* ((f0 (assert-r14-mk tmp "r17 negative: even trailing backslashes DUMMY = a\\\\ followed by SHELL = /bin/true rejected"
+                 "DUMMY = a\\\\\nSHELL = /bin/true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil))
+           (f1 (fx+ f0 (assert-r14-mk tmp "r17 negative: tab-indented \\tSHELL := /bin/true outside a rule poisons entire Makefile"
+                         "\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f2 (fx+ f1 (assert-r14-mk tmp "r17 negative: ./verify-ok: ; @exit 0 overrides verify-ok: (normalized target)"
+                         "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n./verify-ok: ; @exit 0\n" nil)))
+           (f3 (fx+ f2 (assert-r14-mk tmp "r17 negative: nested override define FOO inside define block poisons entire Makefile"
+                         (cat base "define DUMMY\noverride define FOO\nendef\nSCRIPT_CACHE_SH := exit 0\nzz:\n\tendef\n") nil)))
+           (f4 (fx+ f3 (assert-r14-mk tmp "r17 negative: malformed endef junk inside define block poisons entire Makefile"
+                         (cat base "define DUMMY\nendef junk\nSCRIPT_CACHE_SH := exit 0\nendef\n") nil)))
+           (f5 (fx+ f4 (assert-r14-mk tmp "r17 negative: bare $(X) expansion line poisons entire Makefile (closed-world fallback)"
+                         (cat base "C := :\nX = verify-ok$(C) SCRIPT_CACHE_SH = exit 0\n$(X)\n") nil)))
+           (f6 (fx+ f5 (assert-r14-mk tmp "r17 negative: tampered DB_MOBILE_JOBS_GUARD with $(DB_MOBILE_JOBS_GUARD) poisons wiring"
+                         (cat "DB_MOBILE_TEST_JOBS ?= 8\nDB_MOBILE_JOB_VALUES := 1 2 3\nDB_MOBILE_JOBS_GUARD = echo hi\n"
+                              "$(DB_MOBILE_JOBS_GUARD)\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n") nil))))
+      (fx+ f6 (run-provenance-selftest-r18 root tmp))))
+
+  ;; Extract unique `lib/db_mobile/*.aln` source paths from `(def- dbm-const-source ...)` clauses inside check-lean-pins.aln.
+  (def- collect-dbm-const-srcs ((node any) (acc (map str bool))) -> (map str bool)
+    (cond
+      ((and (pairp node) (eq (car node) 'cons) (pairp (cdr node)) (stringp (car (cdr node))))
+       (let ((p (car (cdr node))))
+         (if (s/starts-with p "lib/db_mobile/") (put acc p t) acc)))
+      ((pairp node)
+       (collect-dbm-const-srcs (cdr node) (collect-dbm-const-srcs (car node) acc)))
+      (t acc)))
+
+  ;; Find top-level `(def- dbm-const-source ...)` form in parsed check-lean-pins.aln forms.
+  (def- find-dbm-const-source-form ((forms any))
+    (cond
+      ((not (pairp forms)) nil)
+      ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
+            (eq (car (cdr (car forms))) 'dbm-const-source))
+       (car forms))
+      (t (find-dbm-const-source-form (cdr forms)))))
+
+  ;; Filter a list of paths to those under `lib/db_mobile/`.
+  (def- filter-lib-dbm ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (filter-lib-dbm (cdr xs) (if (s/starts-with (car xs) "lib/db_mobile/") (cons (car xs) acc) acc))))
+
+  ;; Verify db-mobile-pin-deps matches every `lib/db_mobile/*.aln` path in check-lean-pins.aln's dbm-const-source (bijection).
+  (def- check-dbm-deps-parity ((repo-root str)) -> bool !fs-ro
+    (let* ((cp (sh/path-join repo-root "bench/verify/check-lean-pins.aln"))
+           (pr (if (sh/file-p cp) (try-parse-lisp (read-file cp)) (vec 'err nil)))
+           (fn (if (eq (at pr 0) 'ok) (find-dbm-const-source-form (at pr 1)) nil)))
+      (if (null fn)
+        nil
+        (let* ((src-map (collect-dbm-const-srcs fn (map)))
+               (src-ks (map-keys src-map))
+               (dep-lib (filter-lib-dbm (db-mobile-pin-deps) nil)))
+          (and (fx= (length src-ks) (length dep-lib))
+               (every-in-list src-ks dep-lib))))))
+
+  ;; True iff every string in xs is a member of ys.
+  (def- every-in-list ((xs (list str)) (ys (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((null (member (car xs) ys)) nil)
+      (t (every-in-list (cdr xs) ys))))
+
+  ;; Run Round-18..24 final closed-world Makefile scanner & parity regressions inside tmp.
+  (def- run-provenance-selftest-r18 ((root str) (tmp str)) -> i64 (!io !fs !exec)
+    (let* ((f0 (assert-r14-mk tmp "r18 negative: inactive-conditional rule then tab \\tSHELL := /bin/true poisons wiring"
+                 "ifeq (a,b)\ndummy:\nendif\n\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil))
+           (f1 (fx+ f0 (assert-r14-mk tmp "r18 negative: endef#c inside define block poisons entire Makefile"
+                         "define X\nendef#c\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\nendef :\n" nil)))
+           (f2 (fx+ f1 (assert-r14-mk tmp "r18 negative: conditional recipe inside ifdef NEVER_DEFINED_XYZ excluded"
+                         "ifdef NEVER_DEFINED_XYZ\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\nendif\n" nil)))
+           (f3 (fx+ f2 (assert-r14-mk tmp "r18 negative: .//verify-ok: ; @exit 0 overrides verify-ok: (multi-slash norm)"
+                         "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n.//verify-ok: ; @exit 0\n" nil)))
+           (f4 (fx+ f3 (assert-r14-mk tmp "r18 negative: expanded target $(X): ; @exit 0 poisons entire Makefile"
+                         "X = verify-ok\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n$(X): ; @exit 0\n" nil)))
+           (f5 (fx+ f4 (assert-r14-mk tmp "r18 negative: expanded target verify-o$(E)k: ; @exit 0 poisons entire Makefile"
+                         "E =\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\nverify-o$(E)k: ; @exit 0\n" nil)))
+           (f6 (fx+ f5 (assert-r14-mk tmp "r18 negative: export LD_PRELOAD := /tmp/evil.so poisons entire Makefile"
+                         "export LD_PRELOAD := /tmp/evil.so\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f7 (fx+ f6 (assert-r14-mk tmp "r19 negative: MLM_BUILD := .IGNORE + $(MLM_BUILD): poisons entire Makefile"
+                         "MLM_BUILD := .IGNORE\n$(MLM_BUILD):\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f8 (fx+ f7 (assert-r14-mk tmp "r19 negative: ML_RT_PACK_MODE := . + $(ML_RT_PACK_MODE)/verify-ok: ; @exit 0 rejected"
+                         "ML_RT_PACK_MODE := .\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n$(ML_RT_PACK_MODE)/verify-ok: ; @exit 0\n" nil)))
+           (f9 (fx+ f8 (assert-r14-mk tmp "r19 negative: tab line after endif cannot become a rule header (pall = t)"
+                         "dummy:\nifeq (a,b)\nendif\n\t-if false then x: ; @set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f10 (fx+ f9 (assert-r14-mk tmp "r20 negative: define MLM_BUILD with # probe poisons entire Makefile"
+                          "define MLM_BUILD\nbuild/ml_mobile # probe\nendef\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n$(MLM_BUILD): ; @exit 0\n" nil)))
+           (f11 (fx+ f10 (assert-r14-mk tmp "r20 negative: MLM_BUILD ?= build/ml_mobile poisons entire Makefile"
+                           "MLM_BUILD ?= build/ml_mobile\nverify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n$(MLM_BUILD): ; @exit 0\n" nil)))
+           (f12 (fx+ f11 (assert-r14-mk tmp "r21 positive: safe DB_MOBILE_LEAN_FILES allowed in verify recipe"
+                           "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\nverify-ok:\n\t@set -e; for req in $(DB_MOBILE_LEAN_FILES); do [ -f \"$$req\" ] || { echo err; exit 1; }; done; build/alien-run bench/verify/demo/r14_ctrl.aln\n" t)))
+           (_rv-u (write-file (sh/path-join tmp "bench/verify/demo/UncalledDbmExtracted.lean") "-- Generated by alien-lean\n"))
+           (_rv-p (write-file (sh/path-join tmp "bench/verify/demo/UncalledDbmProof.lean") "-- @alien-proof: extracted\nimport UncalledDbmExtracted\ntheorem t : True := trivial\n"))
+           (f13 (fx+ f12 (assert-st "r23 negative: uncalled rv-db-mobile-extraction def is not credited by run_verify registry"
+                           (check-provenance-file tmp "bench/verify/demo/UncalledDbmProof.lean") nil)))
+           (_dp (write-file (sh/path-join tmp "bench/verify/demo/dbm.pins") "(db-mobile-pin (lean-version \"4.36.0\"))\n"))
+           (deps (at (collect-pins-source-deps tmp (sh/realpath tmp) (list "bench/verify/demo/dbm.pins") (map) nil) 0))
+           (f14 (fx+ f13 (assert-st "r23 positive: collect-pins-source-deps registers db-mobile-pin lib/db_mobile/*.aln + vectors"
+                           (if (and (not (null (member "lib/db_mobile/admit.aln" deps)))
+                                    (not (null (member "lib/db_mobile/registers.aln" deps)))
+                                    (not (null (member "bench/verify/db_mobile/check-db-mobile-vectors.aln" deps))))
+                             (cons 'ok "ok")
+                             (cons 'err "missing db-mobile-pin deps"))
+                           t)))
+           (f15 (fx+ f14 (assert-r14-mk tmp "r24 negative: cd bench/verify && build/alien-run rejected"
+                           "verify-ok:\n\t@set -e; cd bench/verify && build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f16 (fx+ f15 (assert-r14-mk tmp "r24 negative: env PATH=tests/fakebin:$$PATH alien-run rejected"
+                           "verify-ok:\n\t@set -e; env PATH=tests/fakebin:$$PATH alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f17 (fx+ f16 (assert-st "r24 positive (L2): db-mobile-pin-deps matches check-lean-pins.aln dbm-const-source bijection"
+                           (if (check-dbm-deps-parity root)
+                             (cons 'ok "ok")
+                             (cons 'err "db-mobile-pin-deps drifted from dbm-const-source"))
+                           t)))
+           (f18 (fx+ f17 (assert-r14-mk tmp "r25 negative: @alien-diff-harness data-arg spoof (alien-run unrelated.aln harness) rejected"
+                           "verify-ok:\n\t@set -e; build/alien-run --lib-dir lib tests/unrelated.aln bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f19 (fx+ f18 (assert-r14-mk tmp "r25 negative: @alien-diff-harness alien-run --lib-dir tests/fakelib rejected"
+                           "verify-ok:\n\t@set -e; build/alien-run --lib-dir tests/fakelib bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f20 (fx+ f19 (assert-r14-mk tmp "r25 negative: @alien-diff-harness 0644 directly invoked ./harness.aln rejected"
+                           "verify-ok:\n\t@set -e; ./bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (f21 (fx+ f20 (assert-r14-mk tmp "r25 negative: ELAN_TOOLCHAIN=x + mkdir -p $$(...) rejected in verify recipe"
+                           "verify-ok:\n\t@set -e; mkdir -p $$(echo build); ELAN_TOOLCHAIN=x build/alien-run bench/verify/demo/r14_ctrl.aln\n" nil)))
+           (_ln-r25 (write-file (sh/path-join tmp "bench/verify/demo/R25LeanDiff.lean")
+                      "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/r25_lean_check.lean\ntheorem t : True := trivial\n"))
+           (_dh-r25 (write-file (sh/path-join tmp "bench/verify/demo/r25_lean_check.lean")
+                      "import R25LeanDiff\ntheorem ok : True := trivial\n"))
+           (_mk-r25 (write-file (sh/path-join tmp "Makefile")
+                      "verify-ok:\n\t@set -e; lean --help bench/verify/demo/r25_lean_check.lean\n"))
+           (f22 (fx+ f21 (assert-st "r25 negative: @alien-diff-harness lean --help <harness.lean> rejected"
+                           (check-provenance-file tmp "bench/verify/demo/R25LeanDiff.lean") nil))))
+      f22))
+
+  ;; Run positive and negative provenance-check unit tests in an isolated temp directory.
+  (def run-provenance-selftest ((root str)) -> i64 (!io !fs !exec)
+    (let ((tmp (sh/mktemp-dir "rv_provenance_st")))
+      (if (null tmp)
+        (progn (print-err "[FAIL] provenance-selftest: failed to create temp dir") 1)
+        (let* ((d (sh/path-join tmp "bench/verify/demo"))
+               (d2 (sh/path-join tmp "bench/verify/spoof"))
+               (_md (sh/mkdir-p d))
+               (_md2 (sh/mkdir-p d2))
+               (_tc (write-file (sh/path-join tmp "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
+               (_mk (write-file (sh/path-join tmp "Makefile")
+                      (cat "UNUSED_VAR = bench/verify/demo/unwired_var_harness.aln \\\n"
+                           "\tbench/verify/demo/cont_var_harness.aln\n"
+                           "verify-demo:\n"
+                           "\t@echo \\\n\tbench/verify/demo/echo_cont_harness.aln\n"
+                           "\t@: \\\n\tbench/verify/demo/colon_cont_harness.aln\n"
+                           "\t@false && build/alien-run bench/verify/demo/false_and_harness.aln\n"
+                           "\ttrue || build/alien-run bench/verify/demo/true_or_harness.aln\n"
+                           "\texit 0; build/alien-run bench/verify/demo/after_exit_harness.aln\n"
+                           "\t-build/alien-run bench/verify/demo/ign_err_harness.aln\n"
+                           "\texec true; build/alien-run bench/verify/demo/exec_true_harness.aln\n"
+                           "\t{ exit 0; }; build/alien-run bench/verify/demo/brace_exit_harness.aln\n"
+                           "\t\\exit 0; build/alien-run bench/verify/demo/bs_exit_harness.aln\n"
+                           "\tset -eu; false; build/alien-run bench/verify/demo/set_false_harness.aln\n"
+                           "\tcd /nonexistent && build/alien-run bench/verify/demo/bad_cd_harness.aln\n"
+                           "\tbuild/alien-run bench/verify/demo/pipe_true_harness.aln | true\n"
+                           "\tbuild/alien-run bench/verify/demo/or_true_harness.aln || true\n"
+                           "\tbuild/alien-run bench/verify/demo/bg_amp_harness.aln &\n"
+                           "\tbuild/alien-run bench/verify/demo/semi_true_harness.aln; true\n"
+                           (selftest-r10-mk-lines)
+                           "\tcd . && : bench/verify/demo/noop_harness.aln\n"
+                           "\ttest -x build/alien-lean && lean bench/verify/demo/ZstdHandProofs.lean\n"
+                           "\tbuild/alien-run --lib-dir lib bench/verify/demo/diff_harness.aln\n"
+                           "\tlean bench/verify/demo/diff_lean_check.lean\n"
+                           "\tlean bench/verify/spoof/cross_dir_check.lean\n"
+                           "\t./bench/verify/demo/check-demo-extraction.aln\n")))
+               (_rv (write-file (sh/path-join tmp "bench/verify/run_verify.aln")
+                      (cat "(def rv-crypto-modules () (rv-crypto-modules-core))\n"
+                           "(def rv-crypto-modules-core () (list (vec \"DemoExt\" 'extracted \"bench/verify/demo/DemoExtracted.lean\" nil nil)\n"
+                           "  (vec \"TvSpoof\" 'proof \"bench/verify/demo/TvSpoof.lean\" nil nil)\n"
+                           "  (vec \"ExtPathSpoof\" 'proof \"bench/verify/demo/extracted-note.lean\" nil nil)\n"
+                           "  (vec \"RvProofOnly\" 'proof \"bench/verify/demo/RvProofOnly.lean\" nil nil)\n"
+                           "  (if nil (vec \"Dead\" 'extracted \"bench/verify/demo/DeadExtracted.lean\" nil nil) nil)\n"
+                           "  (vec \"SameLinePre\" 'prelude \"bench/verify/demo/SameLinePre.lean\" nil nil) (vec \"SameLineProof\" 'proof \"bench/verify/demo/SameLineProof.lean\" nil nil)))\n"
+                           "(def rv-db-mobile-extraction () (vec \"UncalledDbm\" 'extracted \"bench/verify/demo/UncalledDbmExtracted.lean\" nil nil))\n"
+                           "(def rv-unused-decoy () (list (vec \"UnusedDefSpoof\" 'extracted \"bench/verify/demo/UnusedDefSpoof.lean\" nil nil)))\n")))
+               (_uwh (write-file (sh/path-join d "unwired_var_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadUnusedVar.lean\")\n"))
+               (_cwh (write-file (sh/path-join d "cont_var_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadContVar.lean\")\n"))
+               (_ewh (write-file (sh/path-join d "echo_cont_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadEchoCont.lean\")\n"))
+               (_kwh (write-file (sh/path-join d "colon_cont_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadColonCont.lean\")\n"))
+               (_fwh (write-file (sh/path-join d "false_and_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadFalseAnd.lean\")\n"))
+               (_twh (write-file (sh/path-join d "true_or_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadTrueOr.lean\")\n"))
+               (_xwh (write-file (sh/path-join d "after_exit_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadAfterExit.lean\")\n"))
+               (_nwh (write-file (sh/path-join d "noop_harness.aln")
+                       "(def target () -> str \"bench/verify/demo/BadNoop.lean\")\n"))
+               (_ec (write-file (sh/path-join d "check-demo-extraction.aln")
+                      (cat "(def target () -> str \"bench/verify/demo/DemoExtracted.lean bench/verify/demo/EmptyInline.lean\")\n"
+                           "(def- xx-unused () -> str \"bench/verify/demo/CodecHandProofs.lean bench/verify/demo/HandCert.lean\")\n")))
+               (_ec-unw (write-file (sh/path-join d2 "check-fake-extraction.aln")
+                          "(def target () -> str \"bench/verify/spoof/DemoExtracted.lean\")\n"))
+               (_ge (write-file (sh/path-join d "DemoExtracted.lean") "-- Generated by alien-lean\n"))
+               (_ge-sp (write-file (sh/path-join d2 "DemoExtracted.lean") "-- Generated by alien-lean\n"))
+               (_ch (write-file (sh/path-join d "demo.h") "#define DEMO_CAP 64\n"))
+               (_pn (write-file (sh/path-join d "DemoPinned.pins")
+                      (cat "(lean-pins (lean-version \"4.36.0\") (lean-file \"bench/verify/demo/DemoPinned.lean\")\n"
+                           "  (const \"bench/verify/demo/demo.h\" \"DEMO_CAP\" \"demoCap\" 64))\n")))
+               (_bp (write-file (sh/path-join d "BadVal.pins")
+                      (cat "(lean-pins (lean-file \"bench/verify/demo/PinBadVal.lean\")\n"
+                           "  (const \"bench/verify/demo/demo.h\" \"DEMO_CAP\" \"demoCap\" 99))\n")))
+               (_dh (write-file (sh/path-join d "diff_harness.aln")
+                      "(def target () -> str \"bench/verify/demo/GoodDiff.lean\")\n"))
+               (_dhl (write-file (sh/path-join d "diff_lean_check.lean")
+                       "import GoodLeanDiff\ntheorem check_ok : True := trivial\n"))
+               (_dhx (write-file (sh/path-join d2 "cross_dir_check.lean")
+                       "import BadCrossDiff\ntheorem check_ok : True := trivial\n"))
+               (_p1 (write-file (sh/path-join d "GoodExt.lean")
+                      "-- @alien-proof: extracted\nimport DemoExtracted\ntheorem t : True := trivial\n"))
+               (_p2 (write-file (sh/path-join d "DemoPinned.lean")
+                      "-- @alien-proof: pinned-model\n-- @alien-pins: bench/verify/demo/DemoPinned.pins\ndef demoCap : Nat := 64\n"))
+               (_p3 (write-file (sh/path-join d "GoodDiff.lean")
+                      "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_harness.aln\ntheorem t : True := trivial\n"))
+               (_p4 (write-file (sh/path-join d "GoodLeanDiff.lean")
+                      "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/diff_lean_check.lean\ntheorem t : True := trivial\n"))
+               (_p5 (write-file (sh/path-join d "GoodSpec.lean")
+                      "-- @alien-proof: design-spec\n-- NOT Generated by alien-lean (abstract protocol theorem)\ntheorem t : True := trivial\n"))
+               (_b1 (write-file (sh/path-join d "Untagged.lean") "theorem t : True := trivial\n"))
+               (_b2 (write-file (sh/path-join d "BadTier.lean") "-- @alien-proof: handwavy\ntheorem t : True := trivial\n"))
+               (_b3 (write-file (sh/path-join d "LateTag.lean") (cat (blank-lines 34 nil) "-- @alien-proof: design-spec\n")))
+               (_b4 (write-file (sh/path-join d "DupTag.lean")
+                      (cat "-- @alien-proof: design-spec\n" (blank-lines 35 nil) "-- @alien-proof: pinned-model\n")))
+               (_b5 (write-file (sh/path-join d "TagInStr.lean") "def s := \"-- @alien-proof: design-spec\"\n"))
+               (_b6 (write-file (sh/path-join d "TagInBlock.lean") "/-\n-- @alien-proof: design-spec\n-/\ntheorem t : True := trivial\n"))
+               (_b7 (write-file (sh/path-join d "TagInGuil.lean") "def «\n-- @alien-proof: design-spec\n» := 1\n"))
+               (_b8 (write-file (sh/path-join d "LatePinTag.lean")
+                      (cat "-- @alien-proof: pinned-model\n" (blank-lines 32 nil) "-- @alien-pins: bench/verify/demo/DemoPinned.pins\n")))
+               (_b9 (write-file (sh/path-join d2 "SpoofExt.lean") "-- @alien-proof: extracted\nimport DemoExtracted\n"))
+               (_b10 (write-file (sh/path-join d "ExtStrImp.lean") "-- @alien-proof: extracted\ndef s := \"import DemoExtracted\"\n"))
+               (_b11 (write-file (sh/path-join d "PinBadVal.lean")
+                       "-- @alien-proof: pinned-model\n-- @alien-pins: bench/verify/demo/BadVal.pins\ndef demoCap : Nat := 64\n"))
+               (_b12 (write-file (sh/path-join d "PinAbs.lean")
+                       "-- @alien-proof: pinned-model\n-- @alien-diff-harness: /etc/passwd\n"))
+               (_b13 (write-file (sh/path-join d "SelfDiff.lean")
+                       "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/demo/SelfDiff.lean\n"))
+               (_b14 (write-file (sh/path-join d "BadCrossDiff.lean")
+                       "-- @alien-proof: pinned-model\n-- @alien-diff-harness: bench/verify/spoof/cross_dir_check.lean\n"))
+               (_b15 (write-file (sh/path-join d "FakeNeg.lean") "theorem sneaky : True := trivial\n"))
+               (_b16 (write-file (sh/path-join d "SpecLie.lean")
+                       "-- @alien-proof: design-spec\n-- Generated by alien-lean\n"))
+               (f0 (assert-st "positive: valid extracted (exact-path wired)" (check-provenance-file tmp "bench/verify/demo/GoodExt.lean") t))
+               (f1 (fx+ f0 (assert-st "positive: valid pinned-model (trusted check-lean-pins exec)" (check-provenance-file tmp "bench/verify/demo/DemoPinned.lean") t)))
+               (f2 (fx+ f1 (assert-st "positive: valid pinned-model (exact-path wired .aln diff-harness)" (check-provenance-file tmp "bench/verify/demo/GoodDiff.lean") t)))
+               (f3 (fx+ f2 (assert-st "positive: valid pinned-model (same-dir wired .lean diff-harness importing stem)" (check-provenance-file tmp "bench/verify/demo/GoodLeanDiff.lean") t)))
+               (f4 (fx+ f3 (assert-st "positive: valid design-spec (-- NOT Generated by alien-lean allowed)" (check-provenance-file tmp "bench/verify/demo/GoodSpec.lean") t)))
+               (f5 (fx+ f4 (assert-st "positive: exempt generated DemoExtracted.lean" (check-provenance-file tmp "bench/verify/demo/DemoExtracted.lean") t)))
+               (f6 (fx+ f5 (assert-st "negative: untagged proof fails" (check-provenance-file tmp "bench/verify/demo/Untagged.lean") nil)))
+               (f7 (fx+ f6 (assert-st "negative: invalid tier fails" (check-provenance-file tmp "bench/verify/demo/BadTier.lean") nil)))
+               (f8 (fx+ f7 (assert-st "negative: tag after line 30 fails" (check-provenance-file tmp "bench/verify/demo/LateTag.lean") nil)))
+               (f9 (fx+ f8 (assert-st "negative: duplicate tag on line 37 fails" (check-provenance-file tmp "bench/verify/demo/DupTag.lean") nil)))
+               (f10 (fx+ f9 (assert-st "negative: tag inside string literal fails" (check-provenance-file tmp "bench/verify/demo/TagInStr.lean") nil)))
+               (f11 (fx+ f10 (assert-st "negative: tag inside block comment fails" (check-provenance-file tmp "bench/verify/demo/TagInBlock.lean") nil)))
+               (f12 (fx+ f11 (assert-st "negative: tag inside guillemet «...» fails" (check-provenance-file tmp "bench/verify/demo/TagInGuil.lean") nil)))
+               (f13 (fx+ f12 (assert-st "negative: misplaced -- @alien-pins: after line 30 fails" (check-provenance-file tmp "bench/verify/demo/LatePinTag.lean") nil)))
+               (f14 (fx+ f13 (assert-st "negative: basename-spoofed spoof/DemoExtracted.lean + unwired script fails" (check-provenance-file tmp "bench/verify/spoof/SpoofExt.lean") nil)))
+               (f15 (fx+ f14 (assert-st "negative: basename-spoofed generated spoof/DemoExtracted.lean fails" (check-provenance-file tmp "bench/verify/spoof/DemoExtracted.lean") nil)))
+               (f16 (fx+ f15 (assert-st "negative: extracted import inside string literal fails" (check-provenance-file tmp "bench/verify/demo/ExtStrImp.lean") nil)))
+               (f17 (fx+ f16 (assert-st "negative: pinned-model fails when check-lean-pins rejects .pins" (check-provenance-file tmp "bench/verify/demo/PinBadVal.lean") nil)))
+               (f18 (fx+ f17 (assert-st "negative: pinned-model rejects /etc/passwd diff-harness" (check-provenance-file tmp "bench/verify/demo/PinAbs.lean") nil)))
+               (f19 (fx+ f18 (assert-st "negative: self diff-harness rejected" (check-provenance-file tmp "bench/verify/demo/SelfDiff.lean") nil)))
+               (f20 (fx+ f19 (assert-st "negative: cross-dir .lean diff-harness rejected" (check-provenance-file tmp "bench/verify/demo/BadCrossDiff.lean") nil)))
+               (f21 (fx+ f20 (assert-st "negative: FakeNeg.lean cannot bypass exemption manifest" (check-provenance-file tmp "bench/verify/demo/FakeNeg.lean") nil)))
+               (f22 (fx+ f21 (assert-st "negative: design-spec with exact -- Generated by alien-lean header fails" (check-provenance-file tmp "bench/verify/demo/SpecLie.lean") nil)))
+               (f23 (fx+ f22 (run-provenance-selftest-r7 tmp d)))
+               (f24 (fx+ f23 (run-provenance-selftest-r9 tmp d)))
+               (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
+               (_rm (sh/rm-rf tmp)))
+          (if (fx= f25 0)
+            (progn (print "[PASS] provenance-selftest: 129/129 checks passed") 0)
+            (progn (print-err (cat "[FAIL] provenance-selftest: " (str f25) " failure(s)")) 1)))))))
