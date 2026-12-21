@@ -11,9 +11,10 @@
 
 (module deflate_huff
   (export imin imax rev15 bit-len len-base len-extra dist-base dist-extra cl-order
-          len-code dist-code match-sym match-sym-u8 level-cfg match-len
+          len-code dist-code match-sym match-sym-u8 near-match-tok level-cfg match-len
           zero-range! copy-range! huff-plan! huff-plan-u8! huff-plan-tallied-u8! huff-plan-utoks-u8!
           ensure-u8! ensure-u8-pad! u8-put-hdr! u8-written u8-next-bb u8-next-bc tvec->str
+          append-suffix-u8! finish-u8-chunks
           emit-stored-u8! emit-planned-u8! emit-planned-utoks-u8! emit-hdr-u8! emit-eob-u8! stored-cap
           emit-planned-block! block-next-bits emit-stored! finish-chunks)
 
@@ -97,6 +98,16 @@
            (di (if dsm dv (fx+ (fx+ (fxshl de 1) 2) (fxand (fxshr dv de) 1))))
            (dex (if dsm 0 (fxand dv (fx- (fxshl 1 de) 1)))))
       (fx+ (fxshl (fx- li 255) 23) (fxor (fxshl lex 18) (fxor (fxshl di 13) dex)))))
+
+  ;; Packs a match (ln, dist) into a unified signed 32-bit token (auto-inlined at -O2, shared leaf at -Os!).
+  (def near-match-tok ((ln i64) (dist i64)) -> i64
+    (if (fx<= ln 10)
+      (let* ((v (fx- dist 1)) (small (fx< v 4))
+             (e (if small 0 (fx- 62 (i64-clz v))))
+             (di (if small v (fx+ (fx+ (fxshl e 1) 2) (fxand (fxshr v e) 1))))
+             (extra (if small 0 (fxand v (fx- (fxshl 1 e) 1)))))
+        (fx+ (fxshl (fx- (fx- ln 3) 255) 23) (fxor (fxshl di 13) extra)))
+      (match-sym-u8 ln dist)))
 
   ;; 4-param 32B/8B/1B u64-xor prefix scanner over s[p..] vs s[q..] for at most rem bytes; returns unmatched tail length.
   (def- match-len-rem ((s str) (p i64) (q i64) (rem i64)) -> i64
@@ -1232,6 +1243,22 @@
                         (lk (fxand le 31))
                         (lb (fxor (fxshr le 9) (fxshl (fxand (fxshr v 18) 31) (fxand (fxshr le 5) 15)))))
                    (tail-back s w (fx- j 1) (fxor lb (fxshl a1 lk)) (fx+ h1 lk) need bb bc)))))))))
+
+  ;; Appends framing suffix (Adler-32 or gzip trailer) onto an encoder !u8-vec and updates its trailer header.
+  (def append-suffix-u8! ((out !u8-vec) (suffix str)) -> !u8-vec
+    (let ((sl (len suffix)))
+      (if (fx= sl 0) out
+        (let* ((op (u8-written out)) (bb (u8-next-bb out)) (bc (u8-next-bc out))
+               ((o1 !u8-vec) (ensure-u8-pad! out op sl 12))
+               ((o2 !u8-vec) (u8-vec-copy-str o1 op suffix)))
+          (u8-put-hdr! o2 (fx+ op sl) bb bc)))))
+
+  ;; Appends suffix to final chunk !u8-vec out, freezes via zero-copy FBIP tvec->str, and joins any prior chunks.
+  (def finish-u8-chunks ((out !u8-vec) (chunks (list str)) (suffix str)) -> str
+    (let* (((o1 !u8-vec) (append-suffix-u8! out suffix))
+           (wr (u8-written o1))
+           (tail (tvec->str o1 wr)))
+      (if (null chunks) tail (bytes-concat (reverse (cons tail chunks))))))
 
   ;; Returns exact (next-bb next-bc) carried past the legacy planned block when fin=nil, or (0 0) for stored/final blocks.
   (def block-next-bits ((s str) (w &i32-vec) (bb i64) (bc i64)) -> (values i64 i64)
