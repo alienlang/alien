@@ -344,7 +344,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Unboxed CSR `CompactSeg` prefix + MaxScore BM25: **35x-18,799x** faster than SQLite3 FTS5 on 100k keystrokes.
   - Direct C-API durable POSIX OLTP vs SQLite3 WAL: PK read **0.66** vs `3.42 us` (**5.18x**), 50-row range **10.11** vs `22.54 us` (**2.23x**), and 1k-row batch commit **6.92** vs `15.13 ms` (**2.19x**).
   - Persistent `ADMH-v1` HNSW: **17.4x-18.7x** faster reopen than rebuild; zero-copy `mmap` `VectorSegView` reopens in **2.14 ms** (**22.2x** faster than `admv_heap` `47.53 ms`) at **2,100 KiB** anon RAM (**39.5x** lower), and certified SIMD mode (`ext-bytes-f32-dot-batch` 4-row AVX2+FMA / NEON + exact top-k `f64` rescore) runs 10k x 384D ANN in **0.161 ms** p50 / **0.230 ms** p99 (**6.91x** faster than uncertified serial `f64`, `99.2%` Recall@10, `2,108 KiB` anon RAM).
-  - Wasm32 `-O1` profiles: **189.3-395.4 KiB** gz9.
+  - Wasm32 `-O1` profiles: **144.3-301.0 KiB** gz9.
 
 ### AlienWeb and AlienMVC ([`ALIEN-WEB-GUIDE.md`](ALIEN-WEB-GUIDE.md), [`ALIEN-MVC-GUIDE.md`](ALIEN-MVC-GUIDE.md))
 
