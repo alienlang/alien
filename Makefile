@@ -2817,7 +2817,7 @@ LEAN_EXTRACT_ARGS ?=
 check-lean-extraction: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); \
 	_ej="$${JOBS:-$(VERIFY_JOBS)}"; \
-	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check-lean-extraction.aln --jobs "$$_ej" $(LEAN_EXTRACT_ARGS)
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/verify/check-lean-extraction.aln --jobs "$$_ej" $(LEAN_EXTRACT_ARGS)
 
 # Pure-Alien fail-closed pre-commit & pre-push gate (`origin/main..HEAD`; also invoked by `.githooks/pre-commit` & `.githooks/pre-push`).
 PRE_PUSH_BASE ?= origin/main
