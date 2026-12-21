@@ -1452,3 +1452,470 @@
                                               (cons t (cat "validators PASS: " (cdr r1) " + " (cdr r2) " + " (cdr r3)
                                                            " + " (cdr r4) " + " (cdr r5) " + " (cdr r6) " + " (cdr r7)
                                                            " + " (cdr r8) " + " (cdr r9) " + " (cdr r10) " + " (cdr r11))))))))))))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; AArch64 rt_* arity, [A-CSP] fix-vec fa/argv, cold edge-stub & x64 [str+6] pins
+;; ---------------------------------------------------------------------------
+
+;; Build a framed AArch64 dump that clobbers x1..x17 via `rt_w1d_u64_to_val`, populates
+;; `x0..x(k-1)` with 0 (or makes `x0` dead via `(mov-rr 0 1)` when `k < 0`), then calls `tgt`.
+(def- xav-a64-rt-arity-dump ((tgt str) (k i64)) -> list
+  (let* ((fill (lambda ((r i64) (acc list) (self any)) -> list
+                 (if (fx< r 0)
+                   acc
+                   (funcall self (fx- r 1) (cons (list 'movz r 0 0) acc) self))))
+         (tail (list (list 'bl tgt) '(movz 0 7 0) '(mov-rr 31 29)
+                     '(ldp-post 29 30 31 2) '(ret)))
+         (body (if (fx< k 0)
+                 (cons '(mov-rr 0 1) tail)
+                 (funcall fill (fx- k 1) tail fill))))
+    (->> body
+      (append '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (movz 0 0 0) (bl "rt_w1d_u64_to_val")))
+      (list "xfn_d")
+      list
+      xav-a64-v2-sa-mv-dump)))
+
+;; Build a `-v2` AArch64 dump pinning `xav-a64-csp-fv-call-arity` and `fa` frame-arg tracking:
+;; loads `xq_fv` into `xq-reg`, reads `ev` (spilled raw at `-32`), runs `setup` + `(bl tgt)`.
+(def- xav-a64-csp-fv-custom-dump ((fname str) (tgt str) (xq-reg i64) (setup list)
+                                  (post list) (extra-fns list) (extra-air list)) -> list
+  (let* ((ns (xav-list-len setup))
+         (np (xav-list-len post))
+         (cidx (fx+ 17 ns))
+         (ret0 (fx+ (fx+ cidx 1) np))
+         (tidx (fx+ ret0 6))
+         (minss (append
+                  (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                        '(sub-i 31 31 64) '(movz 16 3 0) '(stp-off 19 16 29 -2)
+                        '(movz 16 7 0) '(stp-off 16 16 29 -4) '(mov-rr 19 0) '(movz 0 0 0)
+                        (list 'adr-ldr-x xq-reg "xq_fv") (list 'ldur-x 3 xq-reg 3)
+                        '(cmp-r-lsl 0 3 3) '(bcond "cs" ".Loob")
+                        (list 'add-i 16 xq-reg 11) '(ldr-rx 0 16 0 0) '(stur-x 0 29 -40))
+                  setup
+                  (list (list 'bl tgt))
+                  post
+                  (list '(ldur-x 0 29 -40) '(ldur-x 19 29 -16) '(mov-rr 31 29)
+                        '(ldp-post 29 30 31 2) '(ret)
+                        '(lbl ".Loob") '(bl "rt_prim_oob") '(brk 0))))
+         (t2 '(tier2-v1 (sig (params val) (rets val) legacy)
+                (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))
+         (air-call (if (equal tgt "rt_b_list")
+                     (list 'call.rt '(sym rt_b_list) 'a)
+                     (list 'call.rt (list 'sym (string-to-symbol tgt)) 'a 'a))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-fv-rt-arity" nil
+      (append (list 'air-module 'm (list 'data 'vec_fv 'vec (vec 1 2 3 4)))
+              (list (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+                      '(block entry ((a val))
+                         (= (z val) (h.const (i 0))) (= (l0 i64) (l.val.bits z))
+                         (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                         (= (ln i64) (l.load (type i64) fv (i 3)))
+                         (= (l8 i64) (l.shl ln (i 3)))
+                         (= (ok b1) (l.ult l0 l8)) (br ok bin boob))
+                      '(block bin ()
+                         (= (ev val) (l.loadx (type val) fv l0 (i 1) (i 11))) (jump bcold))
+                      (list 'block 'bcold '() '(attrs cold)
+                            (list '= '(r val) air-call) '(ret ev))
+                      '(block boob () (attrs cold) (trap (sym bounds)))))
+              extra-air)
+      (append
+        (list (list fname 3 64 t minss nil
+                (list 'ev 1
+                  (list 'csp-v1 3 7
+                    (list 'imap (list 'fn fname) '(-1 -1 (pro) 1 9)
+                          '(0 0 main 9 10) '(0 1 main 10 10) '(0 2 main 10 11)
+                          '(0 3 main 11 12) '(0 4 main 12 12) '(0 5 main 12 12)
+                          '(0 6 main 12 14) '(1 0 main 14 16) '(1 1 main 16 16)
+                          (list 2 0 'main 16 ret0) (list 2 1 'main ret0 (fx+ ret0 5))
+                          (list 3 0 'main (fx+ ret0 5) (fx+ ret0 8)))
+                    (list 'def '("a" ((main -2 0)) "x19") '("z" ((main 9 0)) "x0")
+                          (list "fv" '((main 10 0)) (cat "x" (str xq-reg)))
+                          '("ev" ((main 15 0)) "x0")
+                          (list "r" (list (list 'main cidx 0)) "x0"))
+                    '(use)
+                    (list 'calls (list cidx '(air 2 0 main) 1) (list tidx '(rt trap) 0))
+                    (list 'site cidx '(plan ("x0" raw -40))))
+                  (list 'air-fn fname) t2)))
+        extra-fns))))
+
+;; Standard `xav-a64-csp-fv-rt-arity-dump` wrapper keeping `xq_fv` in `xq-reg` (`x4` or `x1`).
+(def- xav-a64-csp-fv-rt-arity-dump ((fname str) (tgt str) (xq-reg i64)) -> list
+  (let ((setup (if (fx= xq-reg 1)
+                 '((movz 0 8 0) (mov-rr 2 1) (movz 5 0 0) (movz 6 0 0) (movz 7 0 0))
+                 '((movz 0 8 0) (movz 1 0 0) (movz 2 0 0)
+                   (movz 5 0 0) (movz 6 0 0) (movz 7 0 0)))))
+    (xav-a64-csp-fv-custom-dump fname tgt xq-reg setup nil nil nil)))
+
+;; Build an `[A-CSP]` dump testing `rt_alloc_clo` with `xq_fv` in `xq-reg` (`x4` vs `x3`).
+(def- xav-a64-csp-fv-alloc-clo-dump ((fname str) (xq-reg i64)) -> list
+  (let* ((cb (cat fname "_cb"))
+         (setup (if (fx= xq-reg 3)
+                  (list (list 'adr-lbl 0 cb) '(movz 1 0 0) '(movz 2 0 0) '(mov-rr 3 4))
+                  (list (list 'adr-lbl 0 cb) '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0))))
+         (t2cb '(tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0
+                  (entry-copy 0 0) (calls)))
+         (cb-air (list 'func (string-to-symbol cb) '() '-> '(val) '(attrs)
+                   '(block entry () (= (z val) (h.const (i 0))) (ret z))))
+         (cb-mir (list cb 0 16 t (list (list 'lbl cb) '(movz 0 0 0) '(ret)) nil
+                   (list 'ev 1
+                     (list 'csp-v1 0 -1
+                       (list 'imap (list 'fn cb) '(0 0 main 1 2) '(0 1 main 2 3))
+                       '(def ("z" ((main 1 0)) "x0")) '(use) '(calls))
+                     (list 'air-fn cb) t2cb))))
+    (xav-a64-csp-fv-custom-dump fname "rt_alloc_clo" 4 setup nil (list cb-mir) (list cb-air))))
+
+;; Build a 3-fn `[A-CSP]` dump testing `rt_call_clo` (dead `x4`, `x1` leak, or `argv[1]` leak)
+;; in helper `fname_h` so whole-module `fix-vecs` preservation/eviction is pinned on `fname`.
+(def- xav-a64-csp-fv-call-clo-dump ((fname str) (mode sym)) -> list
+  (let* ((cb (cat fname "_cb"))
+         (hnm (cat fname "_h"))
+         (t2cb '(tier2-v1 (sig (params val val) (rets val) legacy)
+                  (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))
+         (cb-air (list 'func (string-to-symbol cb) '((x val) (y val)) '-> '(val) '(attrs)
+                   '(block entry ((x val) (y val)) (ret x))))
+         (cb-mir (list cb 0 16 t (list (list 'lbl cb) '(ret)) nil
+                   (list 'ev 1 (list 'csp-v1 0 -1 (list 'imap (list 'fn cb) '(0 0 main 1 2))
+                                     '(def ("x" ((main -2 0)) "x0") ("y" ((main -2 0)) "x1"))
+                                     '(use) '(calls))
+                         (list 'air-fn cb) t2cb)))
+         (h-body (cond
+                   ((eq mode 'argv-leak)
+                    (list '(adr-ldr-x 4 "xq_fv") '(stur-x 4 29 -24) '(movz 4 0 0)
+                          (list 'adr-lbl 0 cb) '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0)
+                          '(bl "rt_alloc_clo") '(movz 16 7 0) '(stur-x 16 29 -32)
+                          '(movz 1 2 0) '(sub-i 2 29 32) '(bl "rt_call_clo")))
+                   ((eq mode 'x4-ok)
+                    (list (list 'adr-lbl 0 cb) '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0)
+                          '(bl "rt_alloc_clo") '(adr-ldr-x 4 "xq_fv")
+                          '(movz 1 2 0) '(sub-i 2 29 32) '(bl "rt_call_clo")))
+                   (t
+                    (list (list 'adr-lbl 0 cb) '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0)
+                          '(bl "rt_alloc_clo") '(adr-ldr-x 4 "xq_fv")
+                          '(mov-rr 1 4) '(sub-i 2 29 32) '(bl "rt_call_clo")))))
+         (ai (if (eq mode 'argv-leak) 15 12))
+         (ci (if (eq mode 'argv-leak) 20 16))
+         (h-ins (append
+                  (list (list 'lbl hnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                        '(sub-i 31 31 48) '(movz 16 3 0) '(movz 17 7 0)
+                        '(stp-off 17 16 29 -2) '(stp-off 17 17 29 -4))
+                  h-body
+                  (list '(movz 16 7 0) '(stp-off 16 16 29 -4)
+                        '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (t2h '(tier2-v1 (sig (params val) (rets val) legacy)
+                 (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))
+         (h-air (if (eq mode 'argv-leak)
+                  (list 'func (string-to-symbol hnm) '((a val)) '-> '(val) '(attrs)
+                    '(block entry ((a val))
+                       (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                       (= (cl val) (call.rt (sym rt_alloc_clo) a a))
+                       (= (r val) (call.rt (sym rt_call_clo) cl a))
+                       (ret r)))
+                  (list 'func (string-to-symbol hnm) '((a val)) '-> '(val) '(attrs)
+                    '(block entry ((a val))
+                       (= (cl val) (call.rt (sym rt_alloc_clo) a a))
+                       (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                       (= (r val) (call.rt (sym rt_call_clo) cl a))
+                       (ret r)))))
+         (h-imap (if (eq mode 'argv-leak)
+                   (list 'imap (list 'fn hnm) '(-1 -1 (pro) 1 8)
+                         '(0 0 main 8 9) '(0 1 main 9 16) '(0 2 main 16 23) '(0 3 main 23 26))
+                   (list 'imap (list 'fn hnm) '(-1 -1 (pro) 1 8)
+                         '(0 0 main 8 13) '(0 1 main 13 14)
+                         '(0 2 main 14 19) '(0 3 main 19 22))))
+         (h-calls (if (eq mode 'argv-leak)
+                    (list 'calls (list ai '(air 0 1 main) 1) (list ci '(air 0 2 main) 1))
+                    (list 'calls (list ai '(air 0 0 main) 1) (list ci '(air 0 2 main) 1))))
+         (fvi (if (eq mode 'argv-leak) 8 13))
+         (h-mir (list hnm 3 48 t h-ins nil
+                  (list 'ev 1
+                    (list 'csp-v1 3 7 h-imap
+                      (list 'def '("a" ((main -2 0)) "x0")
+                            (list "fv" (list (list 'main fvi 0)) "x4")
+                            (list "cl" (list (list 'main ai 0)) "x0")
+                            (list "r" (list (list 'main ci 0)) "x0"))
+                      '(use) h-calls)
+                    (list 'air-fn hnm) t2h))))
+    (xav-a64-csp-fv-custom-dump fname "rt_b_i32_vec_make" 4
+      '((movz 0 8 0) (movz 1 0 0)) nil (list h-mir cb-mir) (list h-air cb-air))))
+
+;; Build a `-v2` AArch64 `[A-CSP]` dump testing cold-range rejoin via an edge-copy stub
+;; (`mode` in `'ok`, `'non-succ`, `'bad-op`, `'noparam`).
+(def- xav-a64-csp-cold-stub-dump ((fname str) (mode sym)) -> list
+  (let* ((nop (eq mode 'noparam))
+         (nsuc (eq mode 'non-succ))
+         (stub-ins (if (eq mode 'bad-op) '(add-i 2 10 8) '(mov-rr 2 10)))
+         (minss (list (list 'lbl fname) '(mov-rr 10 0) '(sub-i 0 10 5) '(cbz 0 ".Lcold")
+                      '(movz 1 1 0) '(cbz 1 ".Lstub") '(lbl ".Lcont")
+                      '(cmp-i 10 0) '(bcond "eq" ".Lstub") '(mov-rr 0 10) '(ret)
+                      '(lbl ".Lstub") stub-ins '(lbl ".Lsucc") '(mov-rr 0 2) '(ret)
+                      '(lbl ".Lcold") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                      '(sub-i 31 31 16) '(stur-x 10 29 -16) '(bl "rt_w1d_vec_writable")
+                      '(ldur-x 10 29 -16) '(mov-rr 1 0) '(mov-rr 31 29)
+                      '(ldp-post 29 30 31 2) '(cbnz 1 ".Lcont") '(b ".Lstub")))
+         (b0-br (cond
+                  (nsuc '(br oc bmid bmid))
+                  (nop '(br oc bmid bsucc))
+                  (t '(br oc bmid (bsucc a)))))
+         (b1-br (if nop '(br c1 bsucc bret) '(br c1 (bsucc a) bret)))
+         (bs-blk (if nop '(block bsucc () (ret a)) '(block bsucc ((p val)) (ret p))))
+         (t2 '(tier2-v1 (sig (params val) (rets val) legacy)
+                (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-csp-stub" nil
+      (list 'air-module 'm
+        (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
+          (list 'block 'entry '((a val))
+                '(= (vb i64) (l.val.bits a)) '(= (ob i64) (l.sub vb (i 5)))
+                '(= (ow i64) (call.rt (sym rt_w1d_vec_writable) ob))
+                '(= (oc b1) (l.ne ow (i 0))) b0-br)
+          (list 'block 'bmid '() '(= (c1 b1) (l.eq vb (i 0))) b1-br)
+          '(block bret () (ret a))
+          bs-blk))
+      (list
+        (list fname 0 32 nil minss nil
+          (list 'ev 1
+            (list 'csp-v1 0 -1
+              (list 'imap (list 'fn fname) '(-1 -1 (pro) 1 2)
+                    '(0 0 main 2 2) '(0 1 main 2 3) '(0 2 main 3 7)
+                    '(0 3 main 7 7) '(0 4 main 7 7)
+                    '(1 0 main 7 8) '(1 1 main 8 9)
+                    '(2 0 main 9 13) '(3 0 main 13 16)
+                    '(0 2 (rt-cold 0) 16 28))
+              '(def ("a" ((main -2 0)) "x10") ("vb" ((main -1 0)) "=a")
+                    ("ob" ((main 2 0)) "x0") ("ow" (((rt-cold 0) 21 0)) "x0"))
+              '(use) '(calls (21 (air 0 2 (rt-cold 0)) 0)))
+            (list 'air-fn fname) t2))))))
+
+;; Positive x86-64 MIR tests pinning `[str + 6]` raw string-length load classification.
+(def xav-pol-pos-str6-cases () -> list
+  (list
+    ;; `[rdi + 6]` (string length) -> `lea rcx, [rdx - 1]` -> `sub 1` -> `shl 3` -> val.
+    (list "x64-pos-str-len6-sub1-shl3" nil
+      (xav-pol-dump "xfn_s6p1" 2
+        '((0 "xfn_s6p1") (18 5) (1 5 4) (20 0) (12 4 8)
+          (2 2 7 6) (14 1 2 -1) (12 1 1) (34 1 3) (1 6 1) (9 "rt_b_char_code_at")
+          (1 4 5) (19 5) (21))))
+    ;; Raw interior pointer `lea rdx, [rdi + 5]` (`vk = 2`): `[rdx + 6]` stays `any`.
+    (list "x64-pos-raw-base-off6-stays-any" nil
+      (xav-pol-dump "xfn_s6p2" 2
+        '((0 "xfn_s6p2") (18 5) (1 5 4) (20 0) (12 4 8)
+          (14 2 7 5) (2 6 2 6) (9 "rt_b_char_code_at")
+          (1 4 5) (19 5) (21))))))
+
+;; Negative x86-64 MIR tests pinning `[str + 6]` unshifted raw string-length rejection.
+(def xav-pol-neg-str6-cases () -> list
+  (list
+    (list "x64-neg-str-len6-unshifted-val" nil
+      (xav-pol-dump "xfn_s6n1" 2
+        '((0 "xfn_s6n1") (18 5) (1 5 4) (20 0) (12 4 8)
+          (2 6 7 6) (9 "rt_b_char_code_at") (1 4 5) (19 5) (21)))
+      "raw/unboxed value passed in rsi to rt_b_char_code_at")))
+
+;; Build a 2-fn `[A-CSP]` dump where helper `fname_h` calls `nogc-tgt` (`rt_w1d_hash_seed`)
+;; with `xq_fv` in `x0`, testing whole-module `fix-vecs` preservation on `fname`.
+(def- xav-a64-csp-fv-nogc-helper-dump ((fname str) (nogc-tgt str) (xq-reg i64)) -> list
+  (let* ((hnm (cat fname "_h"))
+         (t2h '(tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0
+                 (entry-copy 0 0) (calls)))
+         (h-air (list 'func (string-to-symbol hnm) '() '-> '(val) '(attrs)
+                  (list 'block 'entry '()
+                        '(= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
+                        (list '= '(r i64)
+                              (list 'call.rt (list 'sym (string-to-symbol nogc-tgt))))
+                        '(= (z val) (h.const (i 0))) '(ret z))))
+         (h-mir (list hnm 0 16 t
+                  (list (list 'lbl hnm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                        (list 'adr-ldr-x xq-reg "xq_fv") (list 'bl nogc-tgt)
+                        '(movz 0 0 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+                  nil
+                  (list 'ev 1
+                    (list 'csp-v1 0 -1
+                      (list 'imap (list 'fn hnm) '(-1 -1 (pro) 1 3)
+                            '(0 0 main 3 4) '(0 1 main 4 5) '(0 2 main 5 6) '(0 3 main 6 9))
+                      (list 'def (list "fv" '((main 3 0)) (cat "x" (str xq-reg)))
+                            '("r" ((main 4 0)) "x0") '("z" ((main 5 0)) "x0"))
+                      '(use) '(calls (4 (air 0 1 main) 0)))
+                    (list 'air-fn hnm) t2h))))
+    (xav-a64-csp-fv-custom-dump fname "rt_b_i32_vec_make" 4
+      '((movz 0 8 0) (movz 1 0 0)) nil (list h-mir) (list h-air))))
+
+;; Positive AArch64 MIR tests pinning exact `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/arity,
+;; and `[A-CSP]` cold-range rejoin via successor edge-copy stubs.
+(def xav-a64-pos-rt-arity-cases () -> list
+  (list
+    (list "a64-pos-rt-arity-u8-set-u64-dead-x3" t
+      (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 3))
+    (list "a64-pos-rt-arity-deinterleave-dead-x7" t
+      (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 7))
+    (list "a64-pos-rt-arity-hash-seed-dead-x0" t
+      (xav-a64-rt-arity-dump "rt_w1d_hash_seed" -1))
+    (list "a64-pos-rt-arity-soft-round-dead-x0" t
+      (xav-a64-rt-arity-dump "rt_soft_f64_round" -1))
+    (list "a64-csp-pos-fv-rt-arity-dead-x4" nil
+      (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_p1" "rt_b_i32_vec_make" 4))
+    (list "a64-csp-pos-fv-rt-arity-hash-seed-x0" nil
+      (xav-a64-csp-fv-nogc-helper-dump "xfn_fvar_p2" "rt_w1d_hash_seed" 0))
+    (list "a64-csp-pos-fv-rt-arity-alloc-clo-x4" nil
+      (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_p3" 4))
+    (list "a64-csp-pos-fv-rt-arity-call-clo-x4" nil
+      (xav-a64-csp-fv-call-clo-dump "xfn_fvar_p4" 'x4-ok))
+    (list "a64-csp-pos-fv-spill-above-argv-ok" nil
+      (xav-a64-csp-fv-custom-dump "xfn_fvar_p5" "rt_b_list" 4
+        '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32)
+          (movz 0 1 0) (sub-i 1 29 32))
+        '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
+    (list "a64-csp-pos-fv-argv-zero-argc-ok" nil
+      (xav-a64-csp-fv-custom-dump "xfn_fvar_p6" "rt_b_list" 4
+        '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 0 0) (sub-i 1 29 24))
+        '((movz 16 7 0) (stur-x 16 29 -24)) nil nil))
+    (list "a64-csp-pos-cold-rejoin-edge-stub" nil
+      (xav-a64-csp-cold-stub-dump "xfn_cstub_p1" 'ok))))
+
+;; Negative AArch64 MIR tests pinning `xav-amir-rt-arity`, `[A-CSP]` fix-vec `fa`/staged-`argv`
+;; leak rejection, and `[A-CSP]` cold-range edge-stub soundness.
+(def xav-a64-neg-rt-arity-cases () -> list
+  (let ((fv-err "val ev live across a cold safepoint is in no root register or GC slot")
+        (cs-err "cold range neither rejoins its owner's hot range"))
+    (list
+      (list "a64-neg-rt-arity-u8-set-u64-dead-x2" t
+        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 2)
+        "call-clobbered dead register passed in x2 to rt_fbip_u8_vec_set_u64")
+      (list "a64-neg-rt-arity-cms3-sum-dead-x3" t
+        (xav-a64-rt-arity-dump "rt_b_i32_vec_cms3_sum" 3)
+        "call-clobbered dead register passed in x3 to rt_b_i32_vec_cms3_sum")
+      (list "a64-neg-rt-arity-cms3-add-dead-x4" t
+        (xav-a64-rt-arity-dump "rt_fbip_i32_vec_cms3_add" 4)
+        "call-clobbered dead register passed in x4 to rt_fbip_i32_vec_cms3_add")
+      (list "a64-neg-rt-arity-vp8l-xform-dead-x5" t
+        (xav-a64-rt-arity-dump "rt_b_i32_vec_vp8l_xform" 5)
+        "call-clobbered dead register passed in x5 to rt_b_i32_vec_vp8l_xform")
+      (list "a64-neg-rt-arity-deinterleave-dead-x6" t
+        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 6)
+        "call-clobbered dead register passed in x6 to rt_fbip_u8_vec_deinterleave")
+      (list "a64-neg-rt-arity-byte-op-dead-x7" t
+        (xav-a64-rt-arity-dump "rt_fbip_u8_vec_byte_op" 7)
+        "call-clobbered dead register passed in x7 to rt_fbip_u8_vec_byte_op")
+      (list "a64-neg-rt-arity-r5-png-dead-x7" t
+        (xav-a64-rt-arity-dump "rt_b_r5_png_core" 7)
+        "call-clobbered dead register passed in x7 to rt_b_r5_png_core")
+      (list "a64-neg-rt-arity-unknown-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_b_unknown_future_helper")
+      (list "a64-neg-rt-arity-unknown-i32v-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_i32_vec_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_b_i32_vec_unknown_future_helper")
+      (list "a64-neg-rt-arity-unknown-f64-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_f64_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_b_f64_unknown_future_helper")
+      (list "a64-neg-rt-arity-unknown-sb-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_strbuf_push_unknown_future" 7)
+        "call-clobbered dead register passed in x7 to rt_b_strbuf_push_unknown_future")
+      (list "a64-neg-rt-arity-unknown-err-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_err_unknown_future_helper" 7)
+        "call-clobbered dead register passed in x7 to rt_err_unknown_future_helper")
+      (list "a64-neg-rt-arity-space-forged-fail-closed-x7" t
+        (xav-a64-rt-arity-dump "rt_b_f64_add rt_b_f64_beam_pop" 7)
+        "call-clobbered dead register passed in x7 to rt_b_f64_add rt_b_f64_beam_pop")
+      (list "a64-csp-neg-fv-rt-arity-arg1-leak" nil
+        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n1" "rt_b_i32_vec_make" 1) fv-err)
+      (list "a64-csp-neg-fv-rt-arity-unknown-x4-leak" nil
+        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n2" "rt_b_unknown_future_helper" 4) fv-err)
+      (list "a64-csp-neg-fv-rt-arity-bogus-fbip-leak" nil
+        (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n3" "rt_fbip_make_map" 4) fv-err)
+      (list "a64-csp-neg-fv-rt-arity-alloc-clo-x3" nil
+        (xav-a64-csp-fv-alloc-clo-dump "xfn_fvar_n4" 3) fv-err)
+      (list "a64-csp-neg-fv-argv-list-leak" nil
+        (xav-a64-csp-fv-custom-dump "xfn_fvar_n5" "rt_b_list" 4
+          '((stur-x 4 29 -24) (movz 4 0 0) (movz 0 1 0) (sub-i 1 29 24))
+          '((movz 16 7 0) (stur-x 16 29 -24)) nil nil)
+        fv-err)
+      (list "a64-csp-neg-fv-argv-call-clo-leak" nil
+        (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n6" 'argv-leak) fv-err)
+      (list "a64-csp-neg-fv-argv-dyn-argc-leak" nil
+        (xav-a64-csp-fv-custom-dump "xfn_fvar_n7" "rt_b_list" 4
+          '((stur-x 4 29 -24) (movz 4 0 0) (movz 16 7 0) (stur-x 16 29 -32)
+            (movz 5 1 0) (mov-rr 0 5) (sub-i 1 29 32))
+          '((movz 16 7 0) (stur-x 16 29 -24)) nil nil)
+        fv-err)
+      (list "a64-csp-neg-fv-rt-arity-call-clo-x1" nil
+        (xav-a64-csp-fv-call-clo-dump "xfn_fvar_n8" 'x1-leak) fv-err)
+      (list "a64-csp-neg-cold-rejoin-non-succ-stub" nil
+        (xav-a64-csp-cold-stub-dump "xfn_cstub_n1" 'non-succ) cs-err)
+      (list "a64-csp-neg-cold-rejoin-bad-op-stub" nil
+        (xav-a64-csp-cold-stub-dump "xfn_cstub_n2" 'bad-op) cs-err)
+      (list "a64-csp-neg-cold-rejoin-noparam-stub" nil
+        (xav-a64-csp-cold-stub-dump "xfn_cstub_n3" 'noparam) cs-err))))
+
+;; Verify `xav-a64-rt-arg-err`, `xav-a64-gc-val-arg-bad-reg` (`rt_otel_*` fail-closed to 8),
+;; and `xav-a64-fv-call-bm` (`fo=99999900`, non-`argv` `fa`, `blr`, and `rt_arena_unwind_to`).
+(def- xav-a64-otel-fail-closed-ok-p () -> bool
+  (let* ((st (put (xav-a64-entry-st) 33 128))
+         (ctx (vec nil nil nil nil nil nil 0 nil nil nil nil nil nil))
+         (e-unk (xav-a64-rt-arg-err "rt_otel_unknown_future" st ctx "xfn_ot" 1))
+         (e-ok (xav-a64-rt-arg-err "rt_otel_ctx_get" st ctx "xfn_ot" 1))
+         (gc-unk (xav-a64-gc-val-arg-bad-reg "rt_otel_unknown_future" (vec 0 0 0 0 128)))
+         (gc-ok (xav-a64-gc-val-arg-bad-reg "rt_otel_ctx_get" (vec 0 0 0 0 128)))
+         (sm (put (map) -24 (put (map) "xq_fv" t)))
+         (im (vec '(movz 0 1 0) '(bl "rt_b_i32_vec_make")))
+         (bm-na (xav-a64-fv-call-bm im 1 '(bl "rt_b_i32_vec_make") (map) (map) sm
+                  (put (map) 0 -32) (map) (map) 1 (map) nil))
+         (bm-unk (xav-a64-fv-call-bm im 1 '(bl "rt_b_list") (map) (map) sm
+                   (put (map) 1 99999900) (map) (map) 1 (map) nil))
+         (bm-blr (xav-a64-fv-call-bm im 1 '(blr 16) (map) (map) sm
+                   (put (map) 0 -32) (map) (map) 1 (map) nil))
+         (bm-au (xav-a64-fv-call-bm im 1 '(bl "rt_arena_unwind_to")
+                  (put (map) 4 (put (map) "xq_fv" t)) (map) (map) (map)
+                  (map) (map) 1 (map) nil))
+         (im-cc (vec '(movz 1 1 0) '(bl "rt_call_clo")))
+         (bm-cc-ok (xav-a64-fv-call-bm im-cc 1 '(bl "rt_call_clo") (map) (map) sm
+                     (put (map) 2 -32) (map) (map) 1 (map) nil)))
+    (and (equal e-unk
+           (cat "xfn_ot@1: call-clobbered dead register passed in x7 to "
+                "rt_otel_unknown_future"))
+         (equal e-ok "")
+         (fx= gc-unk 7)
+         (fx= gc-ok -1)
+         (has bm-na "xq_fv")
+         (has bm-unk "xq_fv")
+         (has bm-blr "xq_fv")
+         (not (has bm-au "xq_fv"))
+         (not (has bm-cc-ok "xq_fv")))))
+
+;; Verify one real AArch64 regression source file at both `-O1` and `-O2`.
+(def- xav-a64-verify-real-pair ((comp str) (td str) (rt-a list) (path str) (tag str))
+  -> (values bool i64 i64 (? str)) (!fs !exec !try)
+  (if (not (xav-file-exists-p path))
+    (values nil 0 0 (cat "missing real AArch64 self-test source file: " path))
+    (bind (ok1 m1 _a1 f1 i1) (xav-a64-verify-lisp-rt comp path td (cat tag "_o1") nil rt-a)
+      (if (null ok1)
+        (values nil 0 0 (cat "A64 real dump " path " -O1 failed: " m1))
+        (bind (ok2 m2 _a2 f2 i2) (xav-a64-verify-lisp-rt comp path td (cat tag "_o2") t rt-a)
+          (if (null ok2)
+            (values nil 0 0 (cat "A64 real dump " path " -O2 failed: " m2))
+            (values t (fx+ f1 f2) (fx+ i1 i2) nil)))))))
+
+;; Verifies real AArch64 `-O1`/`-O2` and x86-64 `-O2` regression dumps + unknown-`rt_otel_*`
+;; fail-closed pins during `--self-test`.
+(def xav-a64-verify-u8-u64-real ((comp str) (td str) (rt-a list))
+  -> (values bool i64 i64 (? str)) (!fs !exec !try)
+  (if (not (xav-a64-otel-fail-closed-ok-p))
+    (values nil 0 0 "unknown rt_otel_* fail-closed unit pin failed")
+    (bind (ok1 f1 i1 m1)
+      (xav-a64-verify-real-pair comp td rt-a
+        "tests/regress/a64_o1_u8_vec_set_u64_irv_test.aln" "st_a64_u64")
+      (if (null ok1) (values nil 0 0 m1)
+        (bind (ok2 f2 i2 m2)
+          (xav-a64-verify-real-pair comp td rt-a
+            "tests/regress/a64_o2_acsp_fixvec_rt_arity_test.aln" "st_a64_fv")
+          (if (null ok2) (values nil 0 0 m2)
+            (bind (ok3 f3 i3 m3)
+              (xav-a64-verify-real-pair comp td rt-a
+                "tests/regress/a64_o2_acsp_cold_edge_stub_test.aln" "st_a64_cstub")
+              (if (null ok3) (values nil 0 0 m3)
+                (let ((p4 "tests/regress/x64_o2_str_len_sub1_irv_test.aln"))
+                  (if (not (xav-file-exists-p p4))
+                    (values nil 0 0 (cat "missing real x64 self-test source file: " p4))
+                    (bind (ok4 m4 _a4 _f4 _i4)
+                      (xav-verify-lisp-air-o2-rt comp p4 td "st_x64_str6_o2" rt-a)
+                      (if (null ok4)
+                        (values nil 0 0 (cat "x64 real dump " p4 " -O2 failed: " m4))
+                        (values t (fx+ f1 (fx+ f2 f3)) (fx+ i1 (fx+ i2 i3)) nil)))))))))))))

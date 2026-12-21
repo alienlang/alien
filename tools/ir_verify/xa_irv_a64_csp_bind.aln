@@ -174,8 +174,24 @@
       ((and falls-p (not (xav-a64-csp-br-p last))) nil)
       (t (cat "@" (str (fx- e 1)) ": cold range neither rejoins its owner's hot range nor ends in a noreturn trap")))))
 
-;; True when branch target index `ti` is at the start (ignoring leading labels) of a direct AIR successor block of the
-;; owner block encoded in `ok`.
+;; True when `v[i, e)` is a pure straight-line block-parameter edge-copy stub (labels, GPR/FP
+;; moves, constant materializations, and `x29`/`sp`-based slot moves; zero branches or calls).
+(def- xav-a64-csp-edge-stub-p ((v vec) (i i64) (e i64)) -> bool
+  (if (fx>= i e)
+    t
+    (let* ((ins (at v i)) (op (car ins)))
+      (and (case op
+             ((lbl mov-rr fmov-dd fmov-ss v-mov-q movz movn movk) t)
+             ((ldur-x ldr-x stur-x str-x ldur-d ldr-d stur-d str-d
+               ldur-s ldr-s stur-s str-s ldur-q ldr-q stur-q str-q)
+              (or (equal (xav-i2 ins) 29) (equal (xav-i2 ins) 31)))
+             ((ldp-off stp-off ldp-d-off stp-d-off ldp-q-off stp-q-off)
+              (or (equal (xav-i3 ins) 29) (equal (xav-i3 ins) 31)))
+             (else nil))
+           (xav-a64-csp-edge-stub-p v (fx+ i 1) e)))))
+
+;; True when `ti` is at the start (ignoring labels) of a direct AIR successor block of `ok`'s
+;; owner block, or at a pure edge-copy stub falling straight through into one.
 (def- xav-a64-csp-cold-rejoin-succ-p ((af vec) (v vec) (hm map) (ti i64) (ok i64)) -> bool
   (let ((ob (fx- (fxshr ok 16) 1)))
     (if (or (fx< ob 0) (fx>= ob (at af 6)))
@@ -185,7 +201,12 @@
           (if hit
             t
             (let ((h (get-or hm (xav-a64-csp-pk (car e) 0) nil)))
-              (and (pairp h) (fx>= ti (nth 0 h)) (fx<= ti (nth 1 h)) (xav-a64-csp-nocode-p v (nth 0 h) ti)))))
+              (and (pairp h)
+                   (or (and (fx>= ti (nth 0 h)) (fx<= ti (nth 1 h))
+                            (xav-a64-csp-nocode-p v (nth 0 h) ti))
+                       (and (pairp (cdr e)) (fx> ti 0) (fx< ti (nth 0 h))
+                            (eq (car (at v ti)) 'lbl)
+                            (xav-a64-csp-edge-stub-p v (fx+ ti 1) (nth 0 h))))))))
         nil (at (at af 7) ob)))))
 
 ;; Diagnostic for a prologue-owned cold range v[s, e) (stack-guard, fuel and shrink-wrap stub code), or nil: it holds
