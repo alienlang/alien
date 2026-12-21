@@ -1,0 +1,247 @@
+;;; ext/ml/kernels/emit_video_dit_util.aln -- Shared GIR helpers, struct offsets,
+;;; bf16 pack/unpack, warp/CTA reductions, and arithmetic builders for Video DiT/VAE kernels.
+
+(module emit_video_dit_util
+  (import ptx_emit_cabi :as cg)
+  (export
+    ;; Literal and variable helpers
+    l-u32 l-i32 l-u64 l-i64 l-f32 l-f64 l-u16
+    v-u32 v-i32 v-u64 v-i64 v-f32 v-f64 v-u16 v-b
+    ;; Arithmetic and bit-op helpers
+    u32+ u32- u32* u32-div u32% u32& u32| u32^ u32<< u32>>
+    i32+ i32- i32* i32& i32<< i32>>
+    u64+ u64- u64* u64-div u64% u64<<
+    i64+ i64- i64*
+    f32+ f32- f32* f32-div f32-fma f32-min f32-max
+    f64+ f64- f64*
+    ;; Unrolling and reg-array helpers
+    map-range flat-map-range ra-name-idx
+    ;; Video DiT numeric and bf16x8 helpers
+    vd-rbf vd-silu vd-silu-fast
+    vd-unpack8-to-ra vd-pack8-from-ra vd-load-bf16x8-ra vd-store-bf16x8-ra
+    vd-warp-sum vd-warp-max vd-block128-sum
+    ;; Struct parameter helpers
+    vd-uni-param vd-conv-param p-u32 p-i32 p-f32)
+
+  ;; Typed literal constructors.
+  (def l-u32 ((v i64)) -> any (cg/c-lit 'u32 v))
+  ;; Typed i32 literal.
+  (def l-i32 ((v i64)) -> any (cg/c-lit 'i32 v))
+  ;; Typed u64 literal.
+  (def l-u64 ((v i64)) -> any (cg/c-lit 'u64 v))
+  ;; Typed i64 literal.
+  (def l-i64 ((v i64)) -> any (cg/c-lit 'i64 v))
+  ;; Typed f32 literal.
+  (def l-f32 ((v f64)) -> any (cg/c-lit 'f32 v))
+  ;; Typed f64 literal.
+  (def l-f64 ((v f64)) -> any (cg/c-lit 'f64 v))
+  ;; Typed u16 literal.
+  (def l-u16 ((v i64)) -> any (cg/c-lit 'u16 v))
+
+  ;; Typed variable reference constructors.
+  (def v-u32 ((s str)) -> any (cg/c-var 'u32 s))
+  ;; Typed i32 variable reference.
+  (def v-i32 ((s str)) -> any (cg/c-var 'i32 s))
+  ;; Typed u64 variable reference.
+  (def v-u64 ((s str)) -> any (cg/c-var 'u64 s))
+  ;; Typed i64 variable reference.
+  (def v-i64 ((s str)) -> any (cg/c-var 'i64 s))
+  ;; Typed f32 variable reference.
+  (def v-f32 ((s str)) -> any (cg/c-var 'f32 s))
+  ;; Typed f64 variable reference.
+  (def v-f64 ((s str)) -> any (cg/c-var 'f64 s))
+  ;; Typed u16 variable reference.
+  (def v-u16 ((s str)) -> any (cg/c-var 'u16 s))
+  ;; Typed bool variable reference.
+  (def v-b ((s str)) -> any (cg/c-var 'bool s))
+
+  ;; Unsigned 32-bit add.
+  (def u32+ ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Unsigned 32-bit sub.
+  (def u32- ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Unsigned 32-bit mul.
+  (def u32* ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Unsigned 32-bit div.
+  (def u32-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  ;; Unsigned 32-bit rem.
+  (def u32% ((a any) (b any)) -> any (cg/c-binop 'u32 'rem a b))
+  ;; Unsigned 32-bit bit-and.
+  (def u32& ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Unsigned 32-bit bit-or.
+  (def u32| ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Unsigned 32-bit bit-xor.
+  (def u32^ ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Unsigned 32-bit left shift.
+  (def u32<< ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Unsigned 32-bit right shift.
+  (def u32>> ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+
+  ;; Signed 32-bit add.
+  (def i32+ ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Signed 32-bit sub.
+  (def i32- ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Signed 32-bit mul.
+  (def i32* ((a any) (b any)) -> any (cg/c-binop 'i32 'mul a b))
+  ;; Signed 32-bit bit-and.
+  (def i32& ((a any) (b any)) -> any (cg/c-binop 'i32 'bit-and a b))
+  ;; Signed 32-bit left shift.
+  (def i32<< ((a any) (b any)) -> any (cg/c-binop 'i32 'shl a b))
+  ;; Signed 32-bit right shift.
+  (def i32>> ((a any) (b any)) -> any (cg/c-binop 'i32 'shr a b))
+
+  ;; Unsigned 64-bit add.
+  (def u64+ ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Unsigned 64-bit sub.
+  (def u64- ((a any) (b any)) -> any (cg/c-binop 'u64 'sub a b))
+  ;; Unsigned 64-bit mul.
+  (def u64* ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Unsigned 64-bit div.
+  (def u64-div ((a any) (b any)) -> any (cg/c-binop 'u64 'div a b))
+  ;; Unsigned 64-bit rem.
+  (def u64% ((a any) (b any)) -> any (cg/c-binop 'u64 'rem a b))
+  ;; Unsigned 64-bit left shift.
+  (def u64<< ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+
+  ;; Signed 64-bit add.
+  (def i64+ ((a any) (b any)) -> any (cg/c-binop 'i64 'add a b))
+  ;; Signed 64-bit sub.
+  (def i64- ((a any) (b any)) -> any (cg/c-binop 'i64 'sub a b))
+  ;; Signed 64-bit mul.
+  (def i64* ((a any) (b any)) -> any (cg/c-binop 'i64 'mul a b))
+
+  ;; Single-precision floating-point add.rn.f32.
+  (def f32+ ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Single-precision floating-point sub.rn.f32.
+  (def f32- ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Single-precision floating-point mul.rn.f32.
+  (def f32* ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Single-precision floating-point div.rn.f32.
+  (def f32-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  ;; Single-precision floating-point fma.rn.f32.
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+  ;; Single-precision floating-point min.f32.
+  (def f32-min ((a any) (b any)) -> any (cg/c-binop 'f32 'min a b))
+  ;; Single-precision floating-point max.f32.
+  (def f32-max ((a any) (b any)) -> any (cg/c-binop 'f32 'max a b))
+
+  ;; Double-precision floating-point add.rn.f64.
+  (def f64+ ((a any) (b any)) -> any (cg/c-binop 'f64 'add a b))
+  ;; Double-precision floating-point sub.rn.f64.
+  (def f64- ((a any) (b any)) -> any (cg/c-binop 'f64 'sub a b))
+  ;; Double-precision floating-point mul.rn.f64.
+  (def f64* ((a any) (b any)) -> any (cg/c-binop 'f64 'mul a b))
+
+  ;; Maps f over integer range [lo, hi) stepping by step.
+  (def map-range ((lo i64) (hi i64) (step i64) (f any)) -> (list any)
+    (let ((go (lambda (self i acc)
+                (if (fx>= i hi) (reverse acc) (self self (fx+ i step) (cons (funcall f i) acc))))))
+      (go go lo nil)))
+
+  ;; Flat-maps list-returning f over integer range [lo, hi) stepping by step in O(N) time.
+  (def flat-map-range ((lo i64) (hi i64) (step i64) (f any)) -> (list any)
+    (let ((go (lambda (self i acc)
+                (if (fx>= i hi) (reverse acc) (self self (fx+ i step) (append (reverse (funcall f i)) acc))))))
+      (go go lo nil)))
+
+  ;; Computes flattened index row * stride + col for 2D/3D reg arrays.
+  (def ra-name-idx ((row i64) (stride i64) (col i64)) -> i64 (fx+ (fx* row stride) col))
+
+  ;; Rounds f32 value to bf16 and widens back to f32 (matches eager bf16 rounding vd_rbf).
+  (def vd-rbf ((x any)) -> any (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 x)))
+
+  ;; Exact division-based SiLU matching vd_silu(x) = x / (1 + ex2(-x * log2(e))).
+  (def vd-silu ((x any)) -> any
+    (f32-div x (f32+ (l-f32 1.0)
+                  (cg/c-math 'ex2-approx (f32* (cg/c-unop 'f32 'neg x) (l-f32 1.4426950408889634))))))
+
+  ;; Approximate-reciprocal SiLU matching vd_silu_fast(x) = x * rcp.approx(1 + ex2(-x * log2(e))).
+  (def vd-silu-fast ((x any)) -> any
+    (f32* x (cg/c-math 'rcp-approx
+                       (f32+ (l-f32 1.0)
+                             (cg/c-math 'ex2-approx (f32* (cg/c-unop 'f32 'neg x) (l-f32 1.4426950408889634)))))))
+
+  ;; Unpacks four u32 words (w0..w3) of packed bf16x2 into 8 f32 slots of reg-array dst at base offset.
+  (def vd-unpack8-to-ra ((w0 str) (w1 str) (w2 str) (w3 str) (dst str) (base i64)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-ra-set dst 'f32 (fx+ base 0) (cg/c-bf16x2-lo-f32 (v-u32 w0)))
+        (cg/c-ra-set dst 'f32 (fx+ base 1) (cg/c-bf16x2-hi-f32 (v-u32 w0)))
+        (cg/c-ra-set dst 'f32 (fx+ base 2) (cg/c-bf16x2-lo-f32 (v-u32 w1)))
+        (cg/c-ra-set dst 'f32 (fx+ base 3) (cg/c-bf16x2-hi-f32 (v-u32 w1)))
+        (cg/c-ra-set dst 'f32 (fx+ base 4) (cg/c-bf16x2-lo-f32 (v-u32 w2)))
+        (cg/c-ra-set dst 'f32 (fx+ base 5) (cg/c-bf16x2-hi-f32 (v-u32 w2)))
+        (cg/c-ra-set dst 'f32 (fx+ base 6) (cg/c-bf16x2-lo-f32 (v-u32 w3)))
+        (cg/c-ra-set dst 'f32 (fx+ base 7) (cg/c-bf16x2-hi-f32 (v-u32 w3))))))
+
+  ;; Packs 8 f32 slots of reg-array src at base offset into four u32 variables (w0..w3).
+  (def vd-pack8-from-ra ((src str) (base i64) (w0 str) (w1 str) (w2 str) (w3 str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-set w0 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 0)) (cg/c-ra-get 'f32 src (fx+ base 1))))
+        (cg/c-set w1 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 2)) (cg/c-ra-get 'f32 src (fx+ base 3))))
+        (cg/c-set w2 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 4)) (cg/c-ra-get 'f32 src (fx+ base 5))))
+        (cg/c-set w3 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 src (fx+ base 6)) (cg/c-ra-get 'f32 src (fx+ base 7)))))))
+
+  ;; Loads 16 bytes (8 bf16) from global addr-e via v4.u32 and unpacks into reg-array dst[base..base+7].
+  (def vd-load-bf16x8-ra ((addr-e any) (dst str) (base i64)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__q0" 'u32 (l-u32 0)) (cg/c-let "__q1" 'u32 (l-u32 0))
+        (cg/c-let "__q2" 'u32 (l-u32 0)) (cg/c-let "__q3" 'u32 (l-u32 0))
+        (cg/c-ldv 'global 'u32 4 (list "__q0" "__q1" "__q2" "__q3") addr-e)
+        (vd-unpack8-to-ra "__q0" "__q1" "__q2" "__q3" dst base))))
+
+  ;; Packs reg-array src[base..base+7] into 8 bf16 and stores 16 bytes to global addr-e via v4.u32.
+  (def vd-store-bf16x8-ra ((addr-e any) (src str) (base i64)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__p0" 'u32 (l-u32 0)) (cg/c-let "__p1" 'u32 (l-u32 0))
+        (cg/c-let "__p2" 'u32 (l-u32 0)) (cg/c-let "__p3" 'u32 (l-u32 0))
+        (vd-pack8-from-ra src base "__p0" "__p1" "__p2" "__p3")
+        (cg/c-stv 'global 'u32 4 addr-e (list (v-u32 "__p0") (v-u32 "__p1") (v-u32 "__p2") (v-u32 "__p3"))))))
+
+  ;; Warp butterfly sum reduction of f32 variable vname across 32 lanes.
+  (def vd-warp-sum ((vname str)) -> (list any) (cg/c-warp-sum-f32 vname))
+
+  ;; Warp butterfly max.f32 reduction of f32 variable vname across 32 lanes (matches vd_warp_max).
+  (def vd-warp-max ((vname str)) -> (list any)
+    (let ((v (v-f32 vname)) (m (l-u32 4294967295)) (c (l-u32 31)))
+      (cg/c-seq
+        (list
+          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 16) c m)))
+          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 8) c m)))
+          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 4) c m)))
+          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 2) c m)))
+          (cg/c-set vname 'f32 (f32-max v (cg/c-shfl 'f32 'bfly v (l-u32 1) c m)))))))
+
+  ;; 128-thread CTA sum reduction storing result into dst-var using 4-float shared buffer smem-base.
+  (def vd-block128-sum ((in-var str) (smem-base any) (tid-e any) (dst-var str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__bs" 'f32 (v-f32 in-var))
+        (vd-warp-sum "__bs")
+        (cg/c-sync 0)
+        (cg/c-if (cg/c-cmp 'eq 'u32 (u32& tid-e (l-u32 31)) (l-u32 0))
+          (list (cg/c-st 'shared 'f32 (u32+ smem-base (u32<< (u32>> tid-e (l-u32 5)) (l-u32 2))) (v-f32 "__bs")))
+          nil)
+        (cg/c-sync 0)
+        (cg/c-let "__r0" 'f32 (cg/c-ld 'f32 'shared smem-base))
+        (cg/c-let "__r1" 'f32 (cg/c-ld 'f32 'shared (u32+ smem-base (l-u32 4))))
+        (cg/c-let "__r2" 'f32 (cg/c-ld 'f32 'shared (u32+ smem-base (l-u32 8))))
+        (cg/c-let "__r3" 'f32 (cg/c-ld 'f32 'shared (u32+ smem-base (l-u32 12))))
+        (cg/c-set dst-var 'f32 (f32+ (f32+ (f32+ (v-f32 "__r0") (v-f32 "__r1")) (v-f32 "__r2")) (v-f32 "__r3"))))))
+
+  ;; Returns CabiParam for VdUni struct (align 4, 64 bytes).
+  (def vd-uni-param () -> cg/CabiParam (cg/cparam-struct "u" 4 64))
+
+  ;; Returns CabiParam for VdConv struct (align 4, 76 bytes).
+  (def vd-conv-param () -> cg/CabiParam (cg/cparam-struct "p" 4 76))
+
+  ;; Loads a u32 field at byte offset off from named struct parameter pname.
+  (def p-u32 ((pname str) (off i64)) -> any (cg/c-param-ld 'u32 pname off))
+
+  ;; Loads an i32 field at byte offset off from named struct parameter pname.
+  (def p-i32 ((pname str) (off i64)) -> any (cg/c-param-ld 'i32 pname off))
+
+  ;; Loads an f32 field at byte offset off from named struct parameter pname.
+  (def p-f32 ((pname str) (off i64)) -> any (cg/c-param-ld 'f32 pname off)))

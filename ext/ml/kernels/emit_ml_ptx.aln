@@ -7,7 +7,9 @@
 ;;;   NAME in: all (default), sym, fp8, swish-ln, jagged-bmm-attn, sm90a,
 ;;;            nccl-p2p, dist-shm-dma, cublaslt-silu, dist-oneshot, 8gpu-scale,
 ;;;            cuda-kernels, recsys-v2, recsys, lora, paged-attn, plan-ops,
-;;;            conv1d-direct, nvfp4, flash-attn, jagged-attn
+;;;            conv1d-direct, nvfp4, flash-attn, jagged-attn,
+;;;            serve-ext, tts, pretrain, vit-fused, xform-ops, video-dit,
+;;;            vision-vit, qwen3-moe, flux, flash-b128, flash-det, ann
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -29,6 +31,18 @@
 (import emit_nvfp4 :as nvfp4)
 (import emit_flash_attn :as fa)
 (import emit_jagged_attn :as jga)
+(import emit_serve_ext :as sv)
+(import emit_tts :as tts)
+(import emit_pretrain :as pt)
+(import emit_vit_fused :as vitf)
+(import emit_xform_ops :as xfo)
+(import emit_video_dit :as vdit)
+(import emit_vision_vit :as vvit)
+(import emit_qwen3_moe :as q3m)
+(import emit_flux :as flx)
+(import emit_flash_b128 :as fb128)
+(import emit_flash_det :as fdet)
+(import emit_ann :as ann)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
 (import sh :as sh)
@@ -206,6 +220,18 @@
         (list "nvfp4" "rt_cuda_nvfp4_ptx.h" (lambda () -> str (nvfp4/emit-nvfp4-ptx-header)))
         (list "flash-attn" "rt_cuda_flash_attn_ptx.h" (lambda () -> str (fa/emit-flash-attn-ptx-header)))
         (list "jagged-attn" "rt_cuda_jagged_attn_ptx.h" (lambda () -> str (jga/emit-jagged-attn-ptx-header)))
+        (list "serve-ext" "rt_cuda_serve_ext_ptx.h" (lambda () -> str (sv/emit-serve-ext-ptx-header)))
+        (list "tts" "rt_cuda_tts_ptx.h" (lambda () -> str (tts/emit-tts-ptx-header)))
+        (list "pretrain" "rt_cuda_pretrain_ptx.h" (lambda () -> str (pt/emit-pretrain-ptx-header)))
+        (list "vit-fused" "rt_cuda_vit_fused_ptx.h" (lambda () -> str (vitf/emit-vit-fused-ptx-header)))
+        (list "xform-ops" "rt_cuda_xform_ops_ptx.h" (lambda () -> str (xfo/emit-xform-ops-ptx-header)))
+        (list "video-dit" "rt_cuda_video_dit_ptx.h" (lambda () -> str (vdit/emit-video-dit-ptx-header)))
+        (list "vision-vit" "rt_cuda_vision_vit_ptx.h" (lambda () -> str (vvit/emit-vision-vit-ptx-header)))
+        (list "qwen3-moe" "rt_cuda_qwen3_moe_ptx.h" (lambda () -> str (q3m/emit-qwen3-moe-ptx-header)))
+        (list "flux" "rt_cuda_flux_ptx.h" (lambda () -> str (flx/emit-flux-ptx-header)))
+        (list "flash-b128" "rt_cuda_flash_b128_ptx.h" (lambda () -> str (fb128/emit-flash-b128-ptx-header)))
+        (list "flash-det" "rt_cuda_flash_det_ptx.h" (lambda () -> str (fdet/emit-flash-det-ptx-header)))
+        (list "ann" "rt_cuda_ann_ptx.h" (lambda () -> str (ann/emit-ann-ptx-header)))
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 

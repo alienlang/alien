@@ -1,0 +1,232 @@
+;;; ext/ml/kernels/emit_vision_vit_util.aln -- Shared GIR helpers, parameterized f16/bf16
+;;; conversion and pack/unpack ops, 256-thread CTA sum, and erf/tanh approximations for Vision ViT.
+
+(module emit_vision_vit_util
+  (import ptx_emit_cabi :as cg)
+  (export
+    ;; Literal and variable helpers
+    l-u32 l-i32 l-u64 l-f32 l-u16
+    v-u32 v-i32 v-u64 v-f32 v-u16 v-b
+    ;; Arithmetic and bit-op helpers
+    u32+ u32- u32* u32-div u32& u32| u32^ u32<< u32>>
+    i32+ i32- i32*
+    u64+ u64- u64* u64<<
+    f32+ f32- f32* f32-div f32-fma f32-max
+    ;; Unrolling helpers
+    map-range flat-map-range
+    ;; Parameterized f16/bf16 and ViT math helpers
+    vt-to-f32 vt-from-f32 vt-pack2
+    vt-unpack8-to-ra vt-pack8-from-ra vt-load8-ra vt-store8-ra
+    vt-expf vt-block-sum-256 vt-erff-approx vt-tanh-approx)
+
+  ;; Typed literal constructors.
+  (def l-u32 ((v i64)) -> any (cg/c-lit 'u32 v))
+  ;; Typed i32 literal.
+  (def l-i32 ((v i64)) -> any (cg/c-lit 'i32 v))
+  ;; Typed u64 literal.
+  (def l-u64 ((v i64)) -> any (cg/c-lit 'u64 v))
+  ;; Typed f32 literal.
+  (def l-f32 ((v f64)) -> any (cg/c-lit 'f32 v))
+  ;; Typed u16 literal.
+  (def l-u16 ((v i64)) -> any (cg/c-lit 'u16 v))
+
+  ;; Typed variable reference constructors.
+  (def v-u32 ((s str)) -> any (cg/c-var 'u32 s))
+  ;; Typed i32 variable reference.
+  (def v-i32 ((s str)) -> any (cg/c-var 'i32 s))
+  ;; Typed u64 variable reference.
+  (def v-u64 ((s str)) -> any (cg/c-var 'u64 s))
+  ;; Typed f32 variable reference.
+  (def v-f32 ((s str)) -> any (cg/c-var 'f32 s))
+  ;; Typed u16 variable reference.
+  (def v-u16 ((s str)) -> any (cg/c-var 'u16 s))
+  ;; Typed bool variable reference.
+  (def v-b ((s str)) -> any (cg/c-var 'bool s))
+
+  ;; Unsigned 32-bit add.
+  (def u32+ ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Unsigned 32-bit sub.
+  (def u32- ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Unsigned 32-bit mul.
+  (def u32* ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Unsigned 32-bit div.
+  (def u32-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  ;; Unsigned 32-bit bit-and.
+  (def u32& ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Unsigned 32-bit bit-or.
+  (def u32| ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Unsigned 32-bit bit-xor.
+  (def u32^ ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Unsigned 32-bit left shift.
+  (def u32<< ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Unsigned 32-bit right shift.
+  (def u32>> ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+
+  ;; Signed 32-bit add.
+  (def i32+ ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Signed 32-bit sub.
+  (def i32- ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Signed 32-bit mul.
+  (def i32* ((a any) (b any)) -> any (cg/c-binop 'i32 'mul a b))
+
+  ;; Unsigned 64-bit add.
+  (def u64+ ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Unsigned 64-bit sub.
+  (def u64- ((a any) (b any)) -> any (cg/c-binop 'u64 'sub a b))
+  ;; Unsigned 64-bit mul.
+  (def u64* ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Unsigned 64-bit left shift.
+  (def u64<< ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+
+  ;; Single-precision float add.rn.f32.
+  (def f32+ ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Single-precision float sub.rn.f32.
+  (def f32- ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Single-precision float mul.rn.f32.
+  (def f32* ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Single-precision float div.rn.f32.
+  (def f32-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  ;; Single-precision float fma.rn.f32.
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+  ;; Single-precision float max.f32.
+  (def f32-max ((a any) (b any)) -> any (cg/c-binop 'f32 'max a b))
+
+  ;; Maps f over integer range [lo, hi) stepping by step.
+  (def map-range ((lo i64) (hi i64) (step i64) (f any)) -> (list any)
+    (let ((go (lambda (self i acc)
+                (if (fx>= i hi) (reverse acc) (self self (fx+ i step) (cons (funcall f i) acc))))))
+      (go go lo nil)))
+
+  ;; Flat-maps list-returning f over integer range [lo, hi) stepping by step in O(N) time.
+  (def flat-map-range ((lo i64) (hi i64) (step i64) (f any)) -> (list any)
+    (let ((go (lambda (self i acc)
+                (if (fx>= i hi) (reverse acc) (self self (fx+ i step) (append (reverse (funcall f i)) acc))))))
+      (go go lo nil)))
+
+  ;; Converts u16 bf16 (when bf16-p) or f16 (when nil) value to f32.
+  (def vt-to-f32 ((bf16-p bool) (h any)) -> any
+    (if bf16-p (cg/c-bf16-to-f32 h) (cg/c-f16-to-f32 h)))
+
+  ;; Converts f32 value to u16 bf16 (when bf16-p) or f16 (when nil).
+  (def vt-from-f32 ((bf16-p bool) (x any)) -> any
+    (if bf16-p (cg/c-f32-to-bf16 x) (cg/c-f32-to-f16 x)))
+
+  ;; Packs two f32 values (a, b) into one u32 containing bf16x2 or f16x2.
+  (def vt-pack2 ((bf16-p bool) (a any) (b any)) -> any
+    (if bf16-p
+      (cg/c-pack-bf16x2 a b)
+      (u32| (cg/c-cast 'u32 'u16 (cg/c-f32-to-f16 a))
+            (u32<< (cg/c-cast 'u32 'u16 (cg/c-f32-to-f16 b)) (l-u32 16)))))
+
+  ;; Unpacks low half of packed u32 (bf16x2 or f16x2) to f32.
+  (def- unpack-lo ((bf16-p bool) (w any)) -> any
+    (if bf16-p
+      (cg/c-bf16x2-lo-f32 w)
+      (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (u32& w (l-u32 65535))))))
+
+  ;; Unpacks high half of packed u32 (bf16x2 or f16x2) to f32.
+  (def- unpack-hi ((bf16-p bool) (w any)) -> any
+    (if bf16-p
+      (cg/c-bf16x2-hi-f32 w)
+      (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (u32>> w (l-u32 16))))))
+
+  ;; Unpacks four u32 words (w0..w3) of bf16x2/f16x2 into reg-array dst[0..7].
+  (def vt-unpack8-to-ra ((bf16-p bool) (w0 str) (w1 str) (w2 str) (w3 str) (dst str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-ra-set dst 'f32 0 (unpack-lo bf16-p (v-u32 w0)))
+        (cg/c-ra-set dst 'f32 1 (unpack-hi bf16-p (v-u32 w0)))
+        (cg/c-ra-set dst 'f32 2 (unpack-lo bf16-p (v-u32 w1)))
+        (cg/c-ra-set dst 'f32 3 (unpack-hi bf16-p (v-u32 w1)))
+        (cg/c-ra-set dst 'f32 4 (unpack-lo bf16-p (v-u32 w2)))
+        (cg/c-ra-set dst 'f32 5 (unpack-hi bf16-p (v-u32 w2)))
+        (cg/c-ra-set dst 'f32 6 (unpack-lo bf16-p (v-u32 w3)))
+        (cg/c-ra-set dst 'f32 7 (unpack-hi bf16-p (v-u32 w3))))))
+
+  ;; Packs reg-array src[0..7] into four u32 variables (w0..w3) as bf16x2/f16x2.
+  (def vt-pack8-from-ra ((bf16-p bool) (src str) (w0 str) (w1 str) (w2 str) (w3 str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-set w0 'u32 (vt-pack2 bf16-p (cg/c-ra-get 'f32 src 0) (cg/c-ra-get 'f32 src 1)))
+        (cg/c-set w1 'u32 (vt-pack2 bf16-p (cg/c-ra-get 'f32 src 2) (cg/c-ra-get 'f32 src 3)))
+        (cg/c-set w2 'u32 (vt-pack2 bf16-p (cg/c-ra-get 'f32 src 4) (cg/c-ra-get 'f32 src 5)))
+        (cg/c-set w3 'u32 (vt-pack2 bf16-p (cg/c-ra-get 'f32 src 6) (cg/c-ra-get 'f32 src 7))))))
+
+  ;; Loads 16 bytes (8 half/bf16) from global addr-e via v4.u32 and unpacks into reg-array dst[0..7].
+  (def vt-load8-ra ((bf16-p bool) (addr-e any) (dst str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__q0" 'u32 (l-u32 0)) (cg/c-let "__q1" 'u32 (l-u32 0))
+        (cg/c-let "__q2" 'u32 (l-u32 0)) (cg/c-let "__q3" 'u32 (l-u32 0))
+        (cg/c-ldv 'global 'u32 4 (list "__q0" "__q1" "__q2" "__q3") addr-e)
+        (vt-unpack8-to-ra bf16-p "__q0" "__q1" "__q2" "__q3" dst))))
+
+  ;; Packs reg-array src[0..7] into 8 half/bf16 and stores 16 bytes to global addr-e via v4.u32.
+  (def vt-store8-ra ((bf16-p bool) (addr-e any) (src str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__p0" 'u32 (l-u32 0)) (cg/c-let "__p1" 'u32 (l-u32 0))
+        (cg/c-let "__p2" 'u32 (l-u32 0)) (cg/c-let "__p3" 'u32 (l-u32 0))
+        (vt-pack8-from-ra bf16-p src "__p0" "__p1" "__p2" "__p3")
+        (cg/c-stv 'global 'u32 4 addr-e (list (v-u32 "__p0") (v-u32 "__p1") (v-u32 "__p2") (v-u32 "__p3"))))))
+
+  ;; Non-FTZ expf(x) = ex2.approx.f32(x * log2(e)) matching vt_expf.
+  (def vt-expf ((x any)) -> any
+    (cg/c-math 'ex2-approx (f32* x (l-f32 1.4426950408889634))))
+
+  ;; 256-thread CTA sum reduction matching vt_block_sum_256 using 8-float smem-base.
+  (def vt-block-sum-256 ((in-var str) (smem-base any) (tid-e any) (dst-var str)) -> (list any)
+    (let ((m (l-u32 4294967295)) (c (l-u32 31)))
+      (cg/c-seq
+        (list
+          (cg/c-let "__bs" 'f32 (v-f32 in-var))
+          (cg/c-warp-sum-f32 "__bs")
+          (cg/c-if (cg/c-cmp 'eq 'u32 (u32& tid-e (l-u32 31)) (l-u32 0))
+            (list (cg/c-st 'shared 'f32 (u32+ smem-base (u32<< (u32>> tid-e (l-u32 5)) (l-u32 2))) (v-f32 "__bs")))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-let "__s0" 'f32 (l-f32 0.0))
+          (cg/c-pred-ld (cg/c-cmp 'lt 'u32 tid-e (l-u32 8)) "__s0" 'shared 'f32
+                        (u32+ smem-base (u32<< tid-e (l-u32 2))) (l-f32 0.0))
+          (cg/c-if (cg/c-cmp 'lt 'u32 tid-e (l-u32 32))
+            (list
+              (cg/c-set "__s0" 'f32 (f32+ (v-f32 "__s0") (cg/c-shfl 'f32 'bfly (v-f32 "__s0") (l-u32 4) c m)))
+              (cg/c-set "__s0" 'f32 (f32+ (v-f32 "__s0") (cg/c-shfl 'f32 'bfly (v-f32 "__s0") (l-u32 2) c m)))
+              (cg/c-set "__s0" 'f32 (f32+ (v-f32 "__s0") (cg/c-shfl 'f32 'bfly (v-f32 "__s0") (l-u32 1) c m)))
+              (cg/c-if (cg/c-cmp 'eq 'u32 tid-e (l-u32 0))
+                (list (cg/c-st 'shared 'f32 smem-base (v-f32 "__s0")))
+                nil))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-set dst-var 'f32 (cg/c-ld 'f32 'shared smem-base))))))
+
+  ;; Abramowitz-Stegun 7.1.26 erff approximation matching vt_erff_approx (uses div.rn and ex2.approx).
+  (def vt-erff-approx ((dst-var str) (x-e any)) -> (list any)
+    (let ((xv (v-f32 "__er_x")) (ax (v-f32 "__er_ax")) (tv (v-f32 "__er_t")) (pv (v-f32 "__er_p")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__er_x" 'f32 x-e)
+          (cg/c-let "__er_ax" 'f32 (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 xv (l-f32 0.0))
+                                                (cg/c-unop 'f32 'neg xv) xv))
+          (cg/c-let "__er_t" 'f32 (f32-div (l-f32 1.0) (f32+ (l-f32 1.0) (f32* (l-f32 0.3275911) ax))))
+          (cg/c-let "__er_p" 'f32 (f32- (f32* (l-f32 1.061405429) tv) (l-f32 1.453152027)))
+          (cg/c-set "__er_p" 'f32 (f32+ (f32* pv tv) (l-f32 1.421413741)))
+          (cg/c-set "__er_p" 'f32 (f32- (f32* pv tv) (l-f32 0.284496736)))
+          (cg/c-set "__er_p" 'f32 (f32* (f32+ (f32* pv tv) (l-f32 0.254829592)) tv))
+          (cg/c-let "__er_r" 'f32 (f32- (l-f32 1.0) (f32* pv (vt-expf (cg/c-unop 'f32 'neg (f32* ax ax))))))
+          (cg/c-set dst-var 'f32 (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 xv (l-f32 0.0))
+                                              (cg/c-unop 'f32 'neg (v-f32 "__er_r")) (v-f32 "__er_r")))))))
+
+  ;; Clamped exp2-based tanh approximation matching vt_tanh_approx.
+  (def vt-tanh-approx ((dst-var str) (x-e any)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__th_x" 'f32 x-e)
+        (cg/c-let "__th_c" 'f32
+                  (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (v-f32 "__th_x") (l-f32 10.0))
+                               (l-f32 10.0)
+                               (cg/c-select 'f32 (cg/c-cmp 'lt 'f32 (v-f32 "__th_x") (l-f32 -10.0))
+                                            (l-f32 -10.0) (v-f32 "__th_x"))))
+        (cg/c-let "__th_e" 'f32 (vt-expf (f32* (l-f32 2.0) (v-f32 "__th_c"))))
+        (cg/c-set dst-var 'f32 (f32-div (f32- (v-f32 "__th_e") (l-f32 1.0))
+                                        (f32+ (v-f32 "__th_e") (l-f32 1.0))))))))

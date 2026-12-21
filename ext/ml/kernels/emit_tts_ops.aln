@@ -1,0 +1,337 @@
+;;; ext/ml/kernels/emit_tts_ops.aln -- Pure-Alien (--caps none) GIR emitter for the 13
+;;; BF16 prefill/decode helper and load-time weight-prep kernels in RT_TTS_PTX.
+
+(module emit_tts_ops
+  (import ptx_emit_cabi :as cg)
+  (import emit_tts_common :as c)
+  (export emit-tts-prefill-kernels emit-tts-wprep-kernels)
+
+  ;; Builds tts_frame_embed (11 params, .maxntid 256).
+  (def- make-frame-embed () -> any
+    (cg/make-cabikernel
+      "tts_frame_embed"
+      (list (cg/cparam-ptr "codes") (cg/cparam-ptr "cemb") (cg/cparam-scalar "cv" 'i32)
+            (cg/cparam-ptr "cpemb") (cg/cparam-scalar "pv" 'i32) (cg/cparam-ptr "pad")
+            (cg/cparam-ptr "out") (cg/cparam-scalar "D" 'i32) (cg/cparam-ptr "hist")
+            (cg/cparam-scalar "max_frames" 'i32) (cg/cparam-ptr "ctl"))
+      256 nil nil
+      (list
+        (c/ctl-skip-stmt (c/v64 "ctl"))
+        (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+        (cg/c-let "bx" 'u32 (cg/c-coord 'bid-x))
+        (cg/c-let "b" 'u32 (cg/c-coord 'bid-y))
+        (cg/c-let "d" 'i32 (c/u2i (c/u-add (c/u-shl (c/vu "bx") (c/lu 8)) (c/vu "tid"))))
+        (cg/c-let "cr" 'u64 (c/iptr-u64 (c/v64 "codes") (c/u64-shl (c/u64-u32 (c/vu "b")) 4)))
+        (cg/c-if (cg/c-cmp 'lt 'i32 (c/vi "d") (c/vi "D"))
+          (list
+            (cg/c-let "c0" 'i32 (c/clamp-i32-e (cg/c-ld 'i32 'global-nc (c/v64 "cr")) (c/vi "cv")))
+            (cg/c-let "s" 'f32
+                      (c/bf2f-e (cg/c-ld 'u16 'global-nc
+                                         (c/hptr-u64 (c/v64 "cemb")
+                                                     (c/u64-add (c/u64-mulw (c/i2u (c/vi "c0")) (c/i2u (c/vi "D")))
+                                                                (c/u64-u32 (c/i2u (c/vi "d"))))))))
+            (cg/c-for "g" 'u32 (c/lu 0) (c/lu 15) (c/lu 1)
+              (list
+                (cg/c-let "cc" 'i32
+                          (c/clamp-i32-e (cg/c-ld 'i32 'global-nc (c/iptr-u64 (c/v64 "cr") (c/u64-u32 (c/u-add (c/vu "g") (c/lu 1)))))
+                                         (c/vi "pv")))
+                (cg/c-let "idx" 'u64
+                          (c/u64-add (c/u64-mul (c/u64-add (c/u64-mulw (c/vu "g") (c/i2u (c/vi "pv"))) (c/u64-u32 (c/i2u (c/vi "cc"))))
+                                                (c/u64-u32 (c/i2u (c/vi "D"))))
+                                     (c/u64-u32 (c/i2u (c/vi "d")))))
+                (cg/c-set "s" 'f32 (c/f-add (c/vf "s") (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "cpemb") (c/v64 "idx"))))))))
+            (cg/c-let "pv_" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "pad") (c/u64-u32 (c/i2u (c/vi "d")))))))
+            (cg/c-st 'global 'u16
+                     (c/hptr-u64 (c/v64 "out") (c/u64-add (c/u64-mulw (c/vu "b") (c/i2u (c/vi "D"))) (c/u64-u32 (c/i2u (c/vi "d")))))
+                     (c/f2bf-e (c/f-add (c/rbf-e (c/vf "s")) (c/vf "pv_")))))
+          nil)
+        (cg/c-if (c/p-and (cg/c-cmp 'ne 'u64 (c/v64 "hist") (c/l64 0))
+                          (c/p-and (cg/c-cmp 'eq 'u32 (c/vu "bx") (c/lu 0))
+                                   (cg/c-cmp 'lt 'u32 (c/vu "tid") (c/lu 16))))
+          (list
+            (cg/c-let "st" 'i32 (c/li 0))
+            (cg/c-if (cg/c-cmp 'ne 'u64 (c/v64 "ctl") (c/l64 0))
+              (list (cg/c-set "st" 'i32 (cg/c-ld 'i32 'global (c/v64 "ctl"))))
+              nil)
+            (cg/c-if (c/p-and (cg/c-cmp 'ge 'i32 (c/vi "st") (c/li 0))
+                              (cg/c-cmp 'lt 'i32 (c/vi "st") (c/vi "max_frames")))
+              (list
+                (cg/c-let "ho" 'u64
+                          (c/u64-add (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "b") (c/i2u (c/vi "max_frames")))
+                                                           (c/u64-u32 (c/i2u (c/vi "st")))) 4)
+                                     (c/u64-u32 (c/vu "tid"))))
+                (cg/c-st 'global 'i32 (c/iptr-u64 (c/v64 "hist") (c/v64 "ho"))
+                         (cg/c-ld 'i32 'global-nc (c/iptr-u64 (c/v64 "cr") (c/u64-u32 (c/vu "tid"))))))
+              nil))
+          nil))))
+
+  ;; Builds tts_advance (3 params).
+  (def- make-advance () -> any
+    (cg/make-cabikernel
+      "tts_advance"
+      (list (cg/cparam-ptr "ctl") (cg/cparam-ptr "pos") (cg/cparam-scalar "B" 'i32))
+      nil nil nil
+      (list
+        (c/ctl-skip-stmt (c/v64 "ctl"))
+        (cg/c-let "t" 'i32 (c/u2i (cg/c-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'lt 'i32 (c/vi "t") (c/vi "B"))
+          (list
+            (cg/c-let "pp" 'u64 (c/iptr-u64 (c/v64 "pos") (c/u64-u32 (c/i2u (c/vi "t")))))
+            (cg/c-st 'global 'i32 (c/v64 "pp") (c/i-add (cg/c-ld 'i32 'global (c/v64 "pp")) (c/li 1))))
+          nil)
+        (cg/c-if (cg/c-cmp 'eq 'i32 (c/vi "t") (c/li 0))
+          (list (cg/c-st 'global 'i32 (c/v64 "ctl") (c/i-add (cg/c-ld 'i32 'global (c/v64 "ctl")) (c/li 1))))
+          nil))))
+
+  ;; Builds tts_gather_bf16 (5 params).
+  (def- make-gather-bf16 () -> any
+    (cg/make-cabikernel
+      "tts_gather_bf16"
+      (list (cg/cparam-ptr "table") (cg/cparam-ptr "idx") (cg/cparam-scalar "rows" 'i32)
+            (cg/cparam-ptr "out") (cg/cparam-scalar "D" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "m" 'u32 (cg/c-coord 'bid-y))
+        (cg/c-let "d" 'i32 (c/u2i (c/u-add (c/u-shl (cg/c-coord 'bid-x) (c/lu 8)) (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi "d") (c/vi "D")) (list (cg/c-return)) nil)
+        (cg/c-let "r" 'i32 (c/clamp-i32-e (cg/c-ld 'i32 'global-nc (c/iptr-u64 (c/v64 "idx") (c/u64-u32 (c/vu "m")))) (c/vi "rows")))
+        (cg/c-st 'global 'u16
+                 (c/hptr-u64 (c/v64 "out") (c/u64-add (c/u64-mulw (c/vu "m") (c/i2u (c/vi "D"))) (c/u64-u32 (c/i2u (c/vi "d")))))
+                 (cg/c-ld 'u16 'global-nc
+                          (c/hptr-u64 (c/v64 "table") (c/u64-add (c/u64-mulw (c/i2u (c/vi "r")) (c/i2u (c/vi "D")))
+                                                                 (c/u64-u32 (c/i2u (c/vi "d"))))))))))
+
+  ;; Builds tts_silu_bf16 (2 params).
+  (def- make-silu-bf16 () -> any
+    (cg/make-cabikernel
+      "tts_silu_bf16"
+      (list (cg/cparam-ptr "x") (cg/cparam-scalar "n" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u32 (c/u-add (c/u-shl (cg/c-coord 'bid-x) (c/lu 8)) (cg/c-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "i") (c/i2u (c/vi "n")))
+          (list
+            (cg/c-let "p" 'u64 (c/hptr-u64 (c/v64 "x") (c/u64-u32 (c/vu "i"))))
+            (cg/c-st 'global 'u16 (c/v64 "p") (c/f2bf-e (c/silu-e (c/bf2f-e (cg/c-ld 'u16 'global (c/v64 "p")))))))
+          nil))))
+
+  ;; Builds tts_add_rows_bf16 (5 params).
+  (def- make-add-rows-bf16 () -> any
+    (cg/make-cabikernel
+      "tts_add_rows_bf16"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "table") (cg/cparam-ptr "idx")
+            (cg/cparam-scalar "rows" 'i32) (cg/cparam-scalar "D" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "m" 'u32 (cg/c-coord 'bid-y))
+        (cg/c-let "d" 'i32 (c/u2i (c/u-add (c/u-shl (cg/c-coord 'bid-x) (c/lu 8)) (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi "d") (c/vi "D")) (list (cg/c-return)) nil)
+        (cg/c-let "r" 'i32 (cg/c-ld 'i32 'global-nc (c/iptr-u64 (c/v64 "idx") (c/u64-u32 (c/vu "m")))))
+        (cg/c-if (c/p-or (cg/c-cmp 'lt 'i32 (c/vi "r") (c/li 0)) (cg/c-cmp 'ge 'i32 (c/vi "r") (c/vi "rows")))
+          (list (cg/c-return)) nil)
+        (cg/c-let "p" 'u64 (c/hptr-u64 (c/v64 "x") (c/u64-add (c/u64-mulw (c/vu "m") (c/i2u (c/vi "D"))) (c/u64-u32 (c/i2u (c/vi "d"))))))
+        (cg/c-let "tv" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global-nc
+                                               (c/hptr-u64 (c/v64 "table")
+                                                           (c/u64-add (c/u64-mulw (c/i2u (c/vi "r")) (c/i2u (c/vi "D")))
+                                                                      (c/u64-u32 (c/i2u (c/vi "d"))))))))
+        (cg/c-st 'global 'u16 (c/v64 "p") (c/f2bf-e (c/f-add (c/bf2f-e (cg/c-ld 'u16 'global (c/v64 "p"))) (c/vf "tv")))))))
+
+  ;; Builds tts_add_rmsnorm_bf16 (6 params, .maxntid 256, static smem 32 B).
+  (def- make-add-rmsnorm-bf16 () -> any
+    (cg/make-cabikernel
+      "tts_add_rmsnorm_bf16"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "y") (cg/cparam-ptr "w")
+            (cg/cparam-ptr "xn") (cg/cparam-scalar "D" 'i32) (cg/cparam-scalar "eps" 'f32))
+      256 nil (list (cg/csmem-static "red" 4 32))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-reg-array "vv" 'f32 16)
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/lu 31)))
+            (cg/c-let "warp" 'u32 (c/u-shr (c/vu "tid") (c/lu 5)))
+            (cg/c-let "base" 'u64 (c/u64-mulw (cg/c-coord 'bid-x) (c/i2u (c/vi "D"))))
+            (cg/c-let "has_y" 'bool (cg/c-cmp 'ne 'u64 (c/v64 "y") (c/l64 0)))
+            (cg/c-let "ss" 'f32 (c/f-zero)))
+          (c/unroll-stmts 0 16 1
+            (lambda ((i i64)) -> (list any)
+              (list
+                (cg/c-let "dd" 'i32 (c/i-add (c/u2i (c/vu "tid")) (c/li (fx* i 256))))
+                (cg/c-let "av" 'f32 (c/f-zero))
+                (cg/c-if (cg/c-cmp 'lt 'i32 (c/vi "dd") (c/vi "D"))
+                  (list
+                    (cg/c-let "idx" 'u64 (c/u64-add (c/v64 "base") (c/u64-u32 (c/i2u (c/vi "dd")))))
+                    (cg/c-set "av" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global (c/hptr-u64 (c/v64 "x") (c/v64 "idx")))))
+                    (cg/c-if (c/vp "has_y")
+                      (list
+                        (cg/c-set "av" 'f32 (c/rbf-e (c/f-add (c/vf "av") (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "y") (c/v64 "idx")))))))
+                        (cg/c-st 'global 'u16 (c/hptr-u64 (c/v64 "x") (c/v64 "idx")) (c/f2bf-e (c/vf "av"))))
+                      nil)
+                    (cg/c-set "ss" 'f32 (c/f-add (c/vf "ss") (c/f-mul (c/vf "av") (c/vf "av")))))
+                  nil)
+                (cg/c-ra-set "vv" 'f32 i (c/vf "av")))))
+          (list
+            (cg/c-warp-sum-f32 "ss")
+            (cg/c-let "rb" 'u32 (cg/c-smem-base "red"))
+            (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0)) 'shared 'f32 (c/u-add (c/vu "rb") (c/u-shl (c/vu "warp") (c/lu 2))) (c/vf "ss"))
+            (cg/c-sync 0)
+            (cg/c-let "tt" 'f32 (c/f-zero))
+            (cg/c-for "rw" 'u32 (c/lu 0) (c/lu 8) (c/lu 1)
+              (list (cg/c-set "tt" 'f32 (c/f-add (c/vf "tt") (cg/c-ld 'f32 'shared (c/u-add (c/vu "rb") (c/u-shl (c/vu "rw") (c/lu 2))))))))
+            (cg/c-let "rr" 'f32 (c/f-div (c/f-one) (c/f-sqrt (c/f-add (c/f-div (c/vf "tt") (cg/c-cast 'f32 'i32 (c/vi "D"))) (c/vf "eps"))))))
+          (c/unroll-stmts 0 16 1
+            (lambda ((i i64)) -> (list any)
+              (list
+                (cg/c-let "dd" 'i32 (c/i-add (c/u2i (c/vu "tid")) (c/li (fx* i 256))))
+                (cg/c-if (cg/c-cmp 'lt 'i32 (c/vi "dd") (c/vi "D"))
+                  (list
+                    (cg/c-let "wv" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "w") (c/u64-u32 (c/i2u (c/vi "dd")))))))
+                    (cg/c-st 'global 'u16
+                             (c/hptr-u64 (c/v64 "xn") (c/u64-add (c/v64 "base") (c/u64-u32 (c/i2u (c/vi "dd")))))
+                             (c/f2bf-e (c/f-mul (c/vf "wv") (c/rbf-e (c/f-mul (cg/c-ra-get 'f32 "vv" i) (c/vf "rr")))))))
+                  nil))))))))
+
+  ;; Builds tts_swiglu_bf16 (4 params).
+  (def- make-swiglu-bf16 () -> any
+    (cg/make-cabikernel
+      "tts_swiglu_bf16"
+      (list (cg/cparam-ptr "gu") (cg/cparam-ptr "out") (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "N" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mulw (c/i2u (c/vi "M")) (c/i2u (c/vi "N")))) (list (cg/c-return)) nil)
+        (cg/c-let "n64" 'u64 (c/u64-u32 (c/i2u (c/vi "N"))))
+        (cg/c-let "m" 'u64 (c/u64-div (c/v64 "i") (c/v64 "n64")))
+        (cg/c-let "n" 'u64 (c/u64-rem (c/v64 "i") (c/v64 "n64")))
+        (cg/c-let "go" 'u64 (c/u64-add (c/u64-shl (c/u64-mul (c/v64 "m") (c/v64 "n64")) 1) (c/v64 "n")))
+        (cg/c-let "g" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "gu") (c/v64 "go")))))
+        (cg/c-let "u" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "gu") (c/u64-add (c/v64 "go") (c/v64 "n64"))))))
+        (cg/c-st 'global 'u16 (c/hptr-u64 (c/v64 "out") (c/v64 "i")) (c/f2bf-e (c/f-mul (c/rbf-e (c/silu-e (c/vf "g"))) (c/vf "u")))))))
+
+  ;; Builds tts_conv_wprep (5 params).
+  (def- make-conv-wprep () -> any
+    (cg/make-cabikernel
+      "tts_conv_wprep"
+      (list (cg/cparam-ptr "w") (cg/cparam-ptr "o")
+            (cg/cparam-scalar "Co" 'i32) (cg/cparam-scalar "Ci" 'i32) (cg/cparam-scalar "K" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-let "cik" 'u64 (c/u64-mulw (c/i2u (c/vi "Ci")) (c/i2u (c/vi "K"))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mul (c/u64-u32 (c/i2u (c/vi "Co"))) (c/v64 "cik"))) (list (cg/c-return)) nil)
+        (cg/c-let "co" 'u64 (c/u64-div (c/v64 "i") (c/v64 "cik")))
+        (cg/c-let "r" 'u64 (c/u64-rem (c/v64 "i") (c/v64 "cik")))
+        (cg/c-let "k64" 'u64 (c/u64-u32 (c/i2u (c/vi "K"))))
+        (cg/c-let "ci" 'u64 (c/u64-div (c/v64 "r") (c/v64 "k64")))
+        (cg/c-let "k" 'u64 (c/u64-rem (c/v64 "r") (c/v64 "k64")))
+        (cg/c-let "dst" 'u64 (c/u64-add (c/u64-add (c/u64-mul (c/v64 "co") (c/v64 "cik"))
+                                                   (c/u64-mul (c/v64 "k") (c/u64-u32 (c/i2u (c/vi "Ci")))))
+                                        (c/v64 "ci")))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "o") (c/v64 "dst")) (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "w") (c/v64 "i")))))))
+
+  ;; Builds tts_tconv_wprep (8 params).
+  (def- make-tconv-wprep () -> any
+    (cg/make-cabikernel
+      "tts_tconv_wprep"
+      (list (cg/cparam-ptr "w") (cg/cparam-ptr "b") (cg/cparam-ptr "o") (cg/cparam-ptr "ob")
+            (cg/cparam-scalar "Ci" 'i32) (cg/cparam-scalar "Co" 'i32)
+            (cg/cparam-scalar "s" 'i32) (cg/cparam-scalar "taps" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-let "sco" 'u64 (c/u64-mulw (c/i2u (c/vi "s")) (c/i2u (c/vi "Co"))))
+        (cg/c-let "tci" 'u64 (c/u64-mulw (c/i2u (c/vi "taps")) (c/i2u (c/vi "Ci"))))
+        (cg/c-if (cg/c-cmp 'lt 'u64 (c/v64 "i") (c/v64 "sco"))
+          (list (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "ob") (c/v64 "i"))
+                         (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "b") (c/u64-rem (c/v64 "i") (c/u64-u32 (c/i2u (c/vi "Co"))))))))
+          nil)
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mul (c/v64 "sco") (c/v64 "tci"))) (list (cg/c-return)) nil)
+        (cg/c-let "row" 'u64 (c/u64-div (c/v64 "i") (c/v64 "tci")))
+        (cg/c-let "col" 'u64 (c/u64-rem (c/v64 "i") (c/v64 "tci")))
+        (cg/c-let "co64" 'u64 (c/u64-u32 (c/i2u (c/vi "Co"))))
+        (cg/c-let "ci64" 'u64 (c/u64-u32 (c/i2u (c/vi "Ci"))))
+        (cg/c-let "p" 'u32 (cg/c-cast 'u32 'u64 (c/u64-div (c/v64 "row") (c/v64 "co64"))))
+        (cg/c-let "co" 'u32 (cg/c-cast 'u32 'u64 (c/u64-rem (c/v64 "row") (c/v64 "co64"))))
+        (cg/c-let "tau" 'u32 (cg/c-cast 'u32 'u64 (c/u64-div (c/v64 "col") (c/v64 "ci64"))))
+        (cg/c-let "ci" 'u32 (cg/c-cast 'u32 'u64 (c/u64-rem (c/v64 "col") (c/v64 "ci64"))))
+        (cg/c-let "kt" 'u32 (c/u-add (c/vu "p") (c/u-mul (c/u-sub (c/u-sub (c/i2u (c/vi "taps")) (c/lu 1)) (c/vu "tau")) (c/i2u (c/vi "s")))))
+        (cg/c-let "src" 'u64
+                  (c/u64-add (c/u64-mul (c/u64-add (c/u64-mulw (c/vu "ci") (c/i2u (c/vi "Co"))) (c/u64-u32 (c/vu "co")))
+                                        (c/u64-mulw (c/i2u (c/vi "taps")) (c/i2u (c/vi "s"))))
+                             (c/u64-u32 (c/vu "kt"))))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "o") (c/v64 "i")) (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "w") (c/v64 "src")))))))
+
+  ;; Builds tts_cb_norm (6 params).
+  (def- make-cb-norm () -> any
+    (cg/make-cabikernel
+      "tts_cb_norm"
+      (list (cg/cparam-ptr "sum") (cg/cparam-ptr "usage") (cg/cparam-ptr "cb")
+            (cg/cparam-scalar "rows" 'i32) (cg/cparam-scalar "D" 'i32) (cg/cparam-scalar "eps" 'f32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mulw (c/i2u (c/vi "rows")) (c/i2u (c/vi "D")))) (list (cg/c-return)) nil)
+        (cg/c-let "u" 'f32 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "usage") (c/u64-div (c/v64 "i") (c/u64-u32 (c/i2u (c/vi "D")))))))
+        (cg/c-let "dn" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (c/vf "u") (c/vf "eps")) (c/vf "u") (c/vf "eps")))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "cb") (c/v64 "i"))
+                 (c/f-div (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "sum") (c/v64 "i"))) (c/vf "dn"))))))
+
+  ;; Builds tts_snake_prep (5 params).
+  (def- make-snake-prep () -> any
+    (cg/make-cabikernel
+      "tts_snake_prep"
+      (list (cg/cparam-ptr "alpha") (cg/cparam-ptr "beta") (cg/cparam-ptr "a")
+            (cg/cparam-ptr "ib") (cg/cparam-scalar "C" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u32 (c/u-add (c/u-shl (cg/c-coord 'bid-x) (c/lu 8)) (cg/c-coord 'tid-x)))
+        (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "i") (c/i2u (c/vi "C"))) (list (cg/c-return)) nil)
+        (cg/c-let "i64" 'u64 (c/u64-u32 (c/vu "i")))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "a") (c/v64 "i64"))
+                 (cg/c-expf-ieee (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "alpha") (c/v64 "i64")))))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "ib") (c/v64 "i64"))
+                 (c/f-div (c/f-one) (c/f-add (cg/c-expf-ieee (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "beta") (c/v64 "i64"))))
+                                             (c/lf 1.0e-9)))))))
+
+  ;; Builds tts_copy_cols_f32 (6 params).
+  (def- make-copy-cols () -> any
+    (cg/make-cabikernel
+      "tts_copy_cols_f32"
+      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst")
+            (cg/cparam-scalar "rows" 'i32) (cg/cparam-scalar "cols" 'i32)
+            (cg/cparam-scalar "dst_ld" 'i32) (cg/cparam-scalar "off" 'i32))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'u64 (c/v64 "i") (c/u64-mulw (c/i2u (c/vi "rows")) (c/i2u (c/vi "cols")))) (list (cg/c-return)) nil)
+        (cg/c-let "c64" 'u64 (c/u64-u32 (c/i2u (c/vi "cols"))))
+        (cg/c-let "r" 'u64 (c/u64-div (c/v64 "i") (c/v64 "c64")))
+        (cg/c-let "cc" 'u64 (c/u64-rem (c/v64 "i") (c/v64 "c64")))
+        (cg/c-let "di" 'u64 (c/u64-add (c/u64-add (c/u64-mul (c/v64 "r") (c/u64-u32 (c/i2u (c/vi "dst_ld"))))
+                                                  (c/u64-u32 (c/i2u (c/vi "off"))))
+                                       (c/v64 "cc")))
+        (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "dst") (c/v64 "di"))
+                 (cg/c-ld 'f32 'global-nc (c/fptr-u64 (c/v64 "src") (c/v64 "i")))))))
+
+  ;; Builds tts_bf16_to_f32 (3 params).
+  (def- make-bf16-to-f32 () -> any
+    (cg/make-cabikernel
+      "tts_bf16_to_f32"
+      (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst") (cg/cparam-scalar "n" 'u64))
+      nil nil nil
+      (list
+        (cg/c-let "i" 'u64 (c/u64-add (c/u64-shl (c/u64-u32 (cg/c-coord 'bid-x)) 8) (c/u64-u32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'lt 'u64 (c/v64 "i") (c/v64 "n"))
+          (list (cg/c-st 'global 'f32 (c/fptr-u64 (c/v64 "dst") (c/v64 "i"))
+                         (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "src") (c/v64 "i"))))))
+          nil))))
+
+  ;; Returns the 7 BF16 prefill/decode helper kernels.
+  (def emit-tts-prefill-kernels () -> (list any)
+    (list (make-frame-embed) (make-advance) (make-gather-bf16) (make-silu-bf16)
+          (make-add-rows-bf16) (make-add-rmsnorm-bf16) (make-swiglu-bf16)))
+
+  ;; Returns the 6 weight-preparation and utility kernels.
+  (def emit-tts-wprep-kernels () -> (list any)
+    (list (make-conv-wprep) (make-tconv-wprep) (make-cb-norm)
+          (make-snake-prep) (make-copy-cols) (make-bf16-to-f32))))
