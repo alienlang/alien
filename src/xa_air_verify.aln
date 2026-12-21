@@ -254,9 +254,9 @@
       ((xa-air-v-unique-alloc-op-p def-op) t)
       ((and (equal def-op "call.rt") (not (null blocks)))
        (let ((b (nth 3 e)) (i (nth 4 e)))
-         (if (and (fx>= b 0) (fx< b (xa-air-v-nblks blocks)))
+         (if (and (numberp b) (not (f64p b)) (fx>= b 0) (fx< b (xa-air-v-nblks blocks)))
            (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks b))))
-             (if (and (fx>= i 0) (fx< i (xa-air-v-ninsts insts)))
+             (if (and (numberp i) (not (f64p i)) (fx>= i 0) (fx< i (xa-air-v-ninsts insts)))
                (let ((ins (xa-air-v-inst-at insts i)))
                  (xa-air-v-unique-alloc-inst-p def-op (xa-air-inst-args ins) (xa-air-inst-attrs ins)))
                nil))
@@ -278,7 +278,7 @@
                  (xa-air-v-push-err errs fn-name nil nil
                    (xa-cat3 "Illegal unique fact on " def-op (cat " value " (str vn))))))
               ((equal def-op "param")
-               (if (fx<= (nth 3 e) 0)
+               (if (or (not (numberp (nth 3 e))) (f64p (nth 3 e)) (fx<= (nth 3 e) 0))
                  (xa-air-v-check-unique-const-valtbl-blks (cdr vnames) valtbl blocks fn-name
                    (xa-air-v-push-err errs fn-name nil nil
                      (cat "Illegal unique fact on param value " (str vn))))
@@ -1842,10 +1842,14 @@
                ((null ve)
                 (xa-air-v-push-err e2u fn-name blk-name nil
                   (cat "Block param missing from valtbl: " (str nm))))
-               ((and (or (not (xa-air-type-valid-p ty)) (not (xa-air-type-valid-p (nth 1 ve)))
+               ((and (pairp ve)
+                     (numberp (nth 3 ve)) (not (f64p (nth 3 ve)))
+                     (numberp (nth 4 ve)) (not (f64p (nth 4 ve)))
+                     (or (not (xa-air-type-valid-p ty)) (not (xa-air-type-valid-p (nth 1 ve)))
                          (xa-air-type-eq-p ty (nth 1 ve)))
                      (fx= (nth 3 ve) b)
-                     (or (fx< (nth 4 ve) 0) (equal (str (nth 5 ve)) "param")))
+                     (fx= (nth 4 ve) -1)
+                     (equal (str (nth 5 ve)) "param"))
                 e2u)
                (t
                 (xa-air-v-push-err e2u fn-name blk-name nil
@@ -1878,7 +1882,10 @@
                ((null ve)
                 (xa-air-v-push-err e1 fn-name blk-name src
                   (cat "Dst variable missing from valtbl: " (str nm))))
-               ((and (or (not (xa-air-type-valid-p ty)) (not (xa-air-type-valid-p (nth 1 ve)))
+               ((and (pairp ve)
+                     (numberp (nth 3 ve)) (not (f64p (nth 3 ve)))
+                     (numberp (nth 4 ve)) (not (f64p (nth 4 ve)))
+                     (or (not (xa-air-type-valid-p ty)) (not (xa-air-type-valid-p (nth 1 ve)))
                          (xa-air-type-eq-p ty (nth 1 ve)))
                      (fx= (nth 3 ve) b)
                      (fx= (nth 4 ve) i))

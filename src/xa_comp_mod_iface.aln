@@ -41,18 +41,20 @@
         (t (xa-cli-acr-loop rest mode))))))
 ;; Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
 (def xa-cli-acr-mode () (!io !try) (xa-cli-acr-loop (xa-cli-argv-after-dd) nil))
-;; Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
+;; Build `n` synthetic `val` parameter specs `((xp0 "val" nil) ...)` and populate canonical 6-tuple `valtbl`/`valord`
+;; entries `(vid ty facts def-blk def-inst def-op)` for an external AIR stub.
 (def- xa-xao-acr-stub-params (i n ps vt vo)
   (if (fx>= i n)
     (list (reverse ps) vt (reverse vo))
     (let ((pnm (cat "xp" (str i))))
-      (xa-xao-acr-stub-params (fx+ i 1) n (cons (list pnm "val") ps) (put vt pnm (list "val" "param")) (cons pnm vo)))))
+      (xa-xao-acr-stub-params (fx+ i 1) n (cons (list pnm "val" nil) ps)
+        (put vt pnm (list i "val" nil 0 -1 "param")) (cons pnm vo)))))
 ;; Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
 (def- xa-xao-acr-stub-rets (n tys ops)
   (if (fx<= n 0) (cons tys ops) (xa-xao-acr-stub-rets (fx- n 1) (cons "val" tys) (cons (list 'imm-nil) ops))))
 ;; Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
 ;; `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
-(def- xa-xao-acr-stub-fn (nm sig)
+(def xa-xao-acr-stub-fn (nm sig)
   (let* ((ar (nth 0 sig))
          (rc (nth 1 sig))
          (cmask (nth 2 sig))
