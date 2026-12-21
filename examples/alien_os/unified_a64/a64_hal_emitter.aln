@@ -262,13 +262,17 @@
       (xa-hal-sym-offs-loop (cdr names) lbls total-sz vbase
         (cat acc name " " (str off) " " (str (- end off)) "\n")))))
 
-;; Reads and parses top-level Typed Alien-S forms from the 4 unified_a64 OS auxiliary leaf modules.
+;; Reads and parses top-level Typed Alien-S forms from the unified_a64 OS auxiliary leaf modules.
 (def xa-hal-load-os-aux-src () !fs-ro
   (let* ((p "examples/alien_os/unified_a64/")
          (s (cat (read-file (cat p "a64_os_user_leaves.aln")) "\n"
                  (read-file (cat p "a64_os_stage1_leaves.aln")) "\n"
                  (read-file (cat p "a64_os_ipc_leaves.aln")) "\n"
-                 (read-file (cat p "a64_os_virtio_leaves.aln")) "\n")))
+                 (read-file (cat p "a64_os_virtio_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_s1_orch_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_kernel2_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_virtio2_leaves.aln")) "\n"
+                 (read-file (cat p "a64_os_mmu_leaves.aln")) "\n")))
     (parse-lisp s)))
 
 ;; Runs build/alien-ir-verify --strict-unpriv on dump-path; fails closed with error on non-zero exit.

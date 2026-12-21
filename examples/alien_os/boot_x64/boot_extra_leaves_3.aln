@@ -568,10 +568,10 @@
 ;; Explicit-op user-domain subsystem dispatchers (zero length-sniffing, const-correct slices).
 (def xa-boot-ud3-c-src ()
   (list
-    ;; Explicit-op per-process PT & owners dispatcher (exact 48B args):
+    ;; Explicit-op per-process PT & owners dispatcher (args >= 48B):
     ;; args[40]: 0=user_span, 1=alloc_page, 2=service_clean, 3=verify_rx_guards.
     '(def ud_aln_pt_op ((pt (slice u8 mut)) (owners (slice u8 mut)) (args (slice u8 mut))) -> i64
-       (if (or (!= (len args) 48) (< (len pt) 4096) (< (len owners) 64)) (return -1))
+       (if (or (< (len args) 48) (< (len pt) 4096) (< (len owners) 64)) (return -1))
        (let* ((op i64 (load-u64 args 40)))
          (if (= op 0) (return (call-leaf ud_aln_user_span pt owners args)))
          (if (= op 1) (return (call-leaf ud_aln_alloc_page pt owners args)))
@@ -579,10 +579,10 @@
          (if (= op 3) (return (call-leaf ud_aln_verify_rx_guards pt owners args)))
          (return -1)))
 
-    ;; Explicit-op cross-process page-table move dispatcher (exact 48B args, 64 KiB tables):
+    ;; Explicit-op cross-process page-table move dispatcher (args >= 48B, 64 KiB tables):
     ;; args[40]: 0=move_page, 1=verify_move_bounds.
     '(def ud_aln_tbl_op ((tables (slice u8 mut)) (owners (slice u8 mut)) (args (slice u8 mut))) -> i64
-       (if (or (!= (len args) 48) (< (len tables) 65536) (< (len owners) 64)) (return -1))
+       (if (or (< (len args) 48) (< (len tables) 65536) (< (len owners) 64)) (return -1))
        (let* ((op i64 (load-u64 args 40)))
          (if (= op 0) (return (call-leaf ud_aln_move_page tables owners args)))
          (if (= op 1) (return (call-leaf ud_aln_verify_move_bounds tables owners args)))
@@ -617,18 +617,6 @@
          (if (= op 6)
            (if (< (len procs) 480) (return 0)
              (return (if (and (= (load-u64 procs 440) 3) (= (load-u64 procs 424) 264)) 1 0))))
-         (return -1)))
-
-    ;; Explicit-op user-command & KV-reply dispatcher (in is const): meta = op | (arg << 8).
-    ;; op: 0=classify_cmd(arg=has_args), 1=rogue_plan(arg=rmeta), 2=ucmd_msg(arg=idc|(ok<<8)),
-    ;;     3=kv_reply_ok(arg=kv_op).
-    '(def ud_aln_cmd_op ((in (slice u8)) (out (slice u8 mut)) (meta i64)) -> i64
-       (let* ((op i64 (bit-and meta 255))
-              (arg i64 (shr meta 8)))
-         (if (= op 0) (return (call-leaf ud_aln_classify_cmd in arg)))
-         (if (= op 1) (return (call-leaf ud_aln_rogue_plan in out arg)))
-         (if (= op 2) (return (call-leaf ud_aln_ucmd_msg out (bit-and arg 255) (shr arg 8))))
-         (if (= op 3) (return (call-leaf ud_aln_kv_reply_ok in out arg)))
          (return -1)))))
 
 ;; Combined extra3 leaf source list.
@@ -647,4 +635,4 @@
     "guest_aln_init_idt_v2" "guest_aln_exc_gates_v2" "guest_aln_debug_gate_ok"
     "guest_aln_io_op"
     "ud_aln_arch_check_fmt_v2" "ud_aln_load_tables_alloc" "ud_aln_retire_trap_fmt"
-    "ud_aln_pt_op" "ud_aln_tbl_op" "ud_aln_proc_op" "ud_aln_cmd_op"))
+    "ud_aln_pt_op" "ud_aln_tbl_op" "ud_aln_proc_op"))

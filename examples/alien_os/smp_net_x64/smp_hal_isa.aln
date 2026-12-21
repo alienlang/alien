@@ -1,22 +1,26 @@
 ;;; examples/alien_os/smp_net_x64/smp_hal_isa.aln -- Privileged x86-64 ISA HAL leaves for
-;;; smp_kernel.c: COM1 LSR/RBR port-IO primitives, ACPI poweroff/halt, CPUID + IA32_APIC_BASE,
+;;; smp_kernel.c: polled COM1 UART LSR/RX, ACPI poweroff/halt, CPUID + IA32_APIC_BASE,
 ;;; serialized RDTSC, MSR access, GS_BASE setup, and io-test port probes.
 ;;;
 ;;; Linked into both smpnet-aos.elf and smpnet-c.elf (.text.alien_hal), gated in build_smp_net.aln
 ;;; by BOTH non-strict alien-ir-verify PASS (exact mir_fns) AND --strict-unpriv REJECT.
 
-;; Privileged x86-64 ISA HAL leaf module source (8 non-spinning leaves; caller loops with PAUSE).
+;; Privileged x86-64 ISA HAL leaf module source (8 leaves).
 (def xa-sk-hal-isa-src ()
-  '(;; Read COM1 Line Status Register (0x3fd) once so caller can poll with PAUSE.
+  '(;; Read COM1 Line Status Register (0x3fd) for batched rep-outsb THRE/TEMT polling.
     (def hal_com1_status () -> i64
       (return (x64-in8 1021)))
 
-    ;; Read one byte from COM1 Receive Buffer Register (0x3f8) after caller saw LSR DR.
-    (def hal_com1_getc_now () -> i64
+    ;; Wait for COM1 LSR DR (0x01) and return one byte from RBR (0x3f8).
+    (def hal_uart_getc () -> i64
+      (while (= (bit-and (x64-in8 1021) 1) 0)
+        (fence-acq))
       (return (x64-in8 1016)))
 
-    ;; Signal ACPI shutdown on port 0x604 (after caller drained COM1 TEMT with PAUSE) and halt forever.
+    ;; Drain COM1 TEMT (0x40), signal ACPI shutdown on port 0x604, and halt forever.
     (def hal_poweroff ((failure i64)) -> i64
+      (while (= (bit-and (x64-in8 1021) 64) 0)
+        (fence-acq))
       (x64-out16! 1540 (if (!= failure 0) 8193 8192))
       (while (= 1 1)
         (x64-hlt))
@@ -54,8 +58,10 @@
           (return 0))
         (return (x64-rdmsr msr))))
 
-    ;; Execute single port-IO policy test `which` (0,1,2,4) after caller drained COM1 TEMT with PAUSE.
+    ;; Drain COM1 TEMT and execute port-IO policy test `which` (0,1,2,4); returns 1 if caller needs rep insb.
     (def hal_io_test ((which i64)) -> i64
+      (while (= (bit-and (x64-in8 1021) 64) 0)
+        (fence-acq))
       (if (= which 0) (return (x64-in8 128)))
       (if (= which 1) (return (x64-in16 1016)))
       (if (= which 2) (return (x64-in8 1540)))
@@ -63,7 +69,7 @@
       (if (= which 4) (x64-out8! 1021 0))
       (return 0))
 
-    ;; Execute non-spinning BSP ISA ops (1=out8 6=rdtsc 9=cpuid_apic 20=io_test after TEMT wait).
+    ;; Execute BSP ISA ops (1=out8 3=uart_getc 4=poweroff 6=rdtsc 9=cpuid_apic 20=io_test).
     ;; Writes return value to ctx[448]; returns 1 if handled, 2 if io_test==3 needs rep insb, 0 otherwise.
     (def hal_bsp_op ((ctx (slice u8 mut))) -> i64
       (if (< (len ctx) 744) (return 0))
@@ -72,12 +78,19 @@
              (a1 i64 (load-u64 ctx 416)))
         (if (= op 1)
           (progn (x64-out8! a0 (bit-and a1 255)) (put-u64! ctx 448 0) (return 1)))
+        (if (= op 3)
+          (progn (put-u64! ctx 448 (call-leaf hal_uart_getc)) (return 1)))
+        (if (= op 4)
+          (return (call-leaf hal_poweroff a0)))
         (if (= op 6)
           (progn (put-u64! ctx 448 (call-leaf hal_rdtsc)) (return 1)))
         (if (= op 9)
           (progn (put-u64! ctx 448 (call-leaf hal_cpuid_apic ctx)) (return 1)))
         (if (= op 20)
-          (if (= a0 3) (return 2)
+          (if (= a0 3)
+            (progn
+              (while (= (bit-and (x64-in8 1021) 64) 0) (fence-acq))
+              (return 2))
             (progn
               (let* ((_t i64 (call-leaf hal_io_test a0))) (set! _t 0))
               (put-u64! ctx 448 0)
@@ -86,7 +99,7 @@
 
 ;; Public exported ABI symbols of smp-hal-isa.o called from smp_kernel.c.
 (def xa-sk-hal-isa-exports ()
-  '("hal_com1_status" "hal_com1_getc_now" "hal_poweroff" "hal_rdtsc" "hal_msr_op" "hal_bsp_op"))
+  '("hal_com1_status" "hal_poweroff" "hal_rdtsc" "hal_msr_op" "hal_bsp_op"))
 
 ;; Compiles, AIR-verifies (privileged), optimizes, and emits smp-hal-isa.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-hal (raw wrapper dump) !fs-rw

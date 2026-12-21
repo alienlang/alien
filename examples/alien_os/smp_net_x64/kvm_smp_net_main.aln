@@ -5,8 +5,15 @@
 
 (import kvm_smp_net_cli :as cli)
 (import kvm_smp_net_kvm :as kvm)
+(import kvm_smp_net_threads :as thr)
 (import kvm_smp_net_vmm :as vmm)
 (import kvm_smp_net_wire :as wire)
+
+(export-c "ksn_aln_main" aln-main ((argc i32) (argv c-ptr)) -> i32)
+(export-c "ksn_aln_vm_finish" aln-vm-finish ((code i32) (why c-ptr)) -> void)
+(export-c "ksn_aln_com1_io" aln-com1-io ((port i32) (out i32) (data c-ptr) (size u32) (count u32)) -> i32)
+(export-c "ksn_aln_shutdown_io" aln-shutdown-io ((data c-ptr)) -> i32)
+(export-c "ksn_aln_thr_entry" aln-thr-entry ((tag i64)) -> void)
 
 (extern-c c-socketpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
 (extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len u32)) -> i32)
@@ -18,21 +25,27 @@
 (extern-c c-pthread-join "pthread_join" ((t u64) (ret c-ptr)) -> i32)
 (extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
 (extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
-(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
-(extern-c c-errno-loc "__errno_location" () -> c-ptr)
 (extern-c c-vm-ctrl "vmm_aln_vm_ctrl" ((st c-ptr) (sn i64) (op i64) (arg i64)) -> i64)
 
 ;; Convert int to fixnum i64 safely.
 (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-;; Write all n bytes from buf to fd, retrying on EINTR.
-(def- write-all-loop ((fd i64) (buf int) (off i64) (n i64)) -> bool !ffi
-  (if (fx>= off n) t
-    (let ((w (as-fx (c-write fd (ffi-ptr-add buf off) (fx- n off)))))
-      (cond
-        ((fx> w 0) (write-all-loop fd buf (fx+ off w) n))
-        ((and (fx< w 0) (fx= (as-fx (ffi-read-i32 (c-errno-loc) 0)) 4)) (write-all-loop fd buf off n))
-        (t nil)))))
+;; C-ABI wrappers forwarding to kvm_smp_net_threads.
+(def aln-vm-finish ((code i64) (why int)) -> bool !ffi (thr/vm-finish code why))
+;; C-ABI wrapper forwarding COM1 I/O to kvm_smp_net_threads.
+(def aln-com1-io ((port i64) (out i64) (data int) (size i64) (count i64)) -> i64 !ffi
+  (thr/com1-io port out data size count))
+;; C-ABI wrapper forwarding shutdown port write to kvm_smp_net_threads.
+(def aln-shutdown-io ((data int)) -> i64 !ffi (thr/shutdown-io data))
+;; C-ABI wrapper forwarding unified pthread entry (0..3=vCPU, 4=rx, 5=poll, 6=watchdog).
+(def aln-thr-entry ((tag i64)) -> bool (!io !ffi) (thr/thr-entry tag))
+
+;; Build argument list from C argv[i..argc-1].
+(def- argv-to-list ((argv int) (i i64) (argc i64) (acc (list str))) -> (list str) !ffi
+  (if (fx>= i argc) (reverse acc)
+    (let* ((p (ffi-read-u64 argv (fx* i 8)))
+           (s (if (= p 0) "" (ffi-read-cstr p 65536))))
+      (argv-to-list argv (fx+ i 1) argc (cons (if (stringp s) s "") acc)))))
 
 ;; Spawn vCPU pthreads 0..ncpu-1 into threads[0..ncpu).
 (def- spawn-vcpus-loop ((threads int) (vcpu-fn int) (i i64) (ncpu i64)) -> bool (!io !ffi)
@@ -75,22 +88,22 @@
                   (c-setsockopt fd1 1 8 bsz 4)
                   (c-init-vnet sv)
                   (c-get-ptrs ptrs)
-                  (let ((bar-p (ffi-read-u64 ptrs 64))
+                  (let ((opt-p (ffi-read-u64 ptrs 8))
+                        (bar-p (ffi-read-u64 ptrs 64))
                         (vths (ffi-read-u64 ptrs 72))
-                        (dev-fn (ffi-read-u64 ptrs 112))
-                        (vcpu-fn (ffi-read-u64 ptrs 120))
-                        (wd-fn (ffi-read-u64 ptrs 128)))
-                    (cond
-                      ((not (fx= (as-fx (c-pthread-create tids 0 dev-fn 0)) 0))
-                       (print-err "kvm_smp_net: pthread_create dev failed") (vec -1 0 0))
-                      ((not (fx= (as-fx (c-barrier-init bar-p 0 (fx+ ncpu 1))) 0))
-                       (print-err "kvm_smp_net: pthread_barrier_init failed") (vec -1 0 0))
-                      ((not (spawn-vcpus-loop vths vcpu-fn 0 ncpu)) (vec -1 0 0))
-                      (t
-                       (c-barrier-wait bar-p)
-                       (if (not (fx= (as-fx (c-pthread-create (ffi-ptr-add tids 8) 0 wd-fn 0)) 0))
-                         (progn (print-err "kvm_smp_net: pthread_create watchdog failed") (vec -1 0 0))
-                         (vec fd1 (ffi-read-u64 tids 0) (ffi-read-u64 tids 8))))))))))
+                        (thr-fn (ffi-read-u64 ptrs 112)))
+                    (let ((dev-tag (if (fx= (as-fx (ffi-read-i32 opt-p 24)) 0) 4 5)))
+                      (cond
+                        ((not (fx= (as-fx (c-pthread-create tids 0 thr-fn dev-tag)) 0))
+                         (print-err "kvm_smp_net: pthread_create dev failed") (vec -1 0 0))
+                        ((not (fx= (as-fx (c-barrier-init bar-p 0 (fx+ ncpu 1))) 0))
+                         (print-err "kvm_smp_net: pthread_barrier_init failed") (vec -1 0 0))
+                        ((not (spawn-vcpus-loop vths thr-fn 0 ncpu)) (vec -1 0 0))
+                        (t
+                         (c-barrier-wait bar-p)
+                         (if (not (fx= (as-fx (c-pthread-create (ffi-ptr-add tids 8) 0 thr-fn 6)) 0))
+                           (progn (print-err "kvm_smp_net: pthread_create watchdog failed") (vec -1 0 0))
+                           (vec fd1 (ffi-read-u64 tids 0) (ffi-read-u64 tids 8)))))))))))
         (ffi-free-buf sv 8)
         (ffi-free-buf bsz 4)
         (ffi-free-buf ptrs 136)
@@ -118,7 +131,7 @@
           (let ((llen (as-fx (ffi-read-u64 st-p 8)))
                 (quiet (fxand (as-fx (u64-shr (ffi-read-u64 st-p 0) 57)) 1)))
             (if (and (fx= quiet 0) (fx> llen 0))
-              (write-all-loop 1 line-p 0 llen)
+              (thr/write-all-loop 1 line-p 0 llen)
               nil)
             (ffi-write-u64 st-p 8 0))
           (c-mutex-unlock lock-p)
@@ -138,10 +151,9 @@
               (wire/WireRes-failures wr) (wire/WireRes-last-err wr)
               tx rx drops notifies)))))))
 
-;; Main entry point for kvm_smp_net.
-(def main () -> i64 (!io !ffi)
-  (let* ((argv (sys-argv))
-         (args (if (pairp argv) (cdr argv) nil))
+;; Main entry point for kvm_smp_net invoked from thin C main() after alien_lib_init().
+(def aln-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let* ((args (if (fx> argc 1) (argv-to-list argv 1 argc nil) nil))
          (cfg (cli/parse-smp-args args)))
     (if (not (cli/SmpCfg-ok cfg))
       (progn (cli/print-usage) 2)

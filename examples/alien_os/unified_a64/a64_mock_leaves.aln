@@ -90,3 +90,12 @@
             (put-u64! mc 24 (+ (load-u64 mc 24) 1))
             (return 0)))))
     (return -1)))
+
+;; Host-test-only mock GICv3 CPU-interface and EL0/idle trampoline stubs (never linked into EL1).
+(def hal_a64_gic_cpu_init () -> i64 (return 0))
+(def hal_a64_gic_send_sgi0 ((m i64)) -> i64 (return 0))
+(def hal_a64_gic_ack () -> i64 (return 1023))
+(def hal_a64_gic_eoi ((id i64)) -> i64 (return 0))
+(def hal_a64_gic_mpidr_aff () -> i64 (return 0))
+(def a64_enter_el0 ((e i64) (sp i64)) -> i64 (return 0))
+(def a64_idle_el1_trampoline () -> i64 (return 0))

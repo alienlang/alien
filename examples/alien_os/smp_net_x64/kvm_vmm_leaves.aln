@@ -343,6 +343,11 @@
         (put! buf pos 0)
         (return rc)))
 
+    ;; Atomically increment aligned 64-bit counter at buf + off; returns previous value or -1 on OOB.
+    (def vmm_aln_inc_u64 ((buf (slice u8 mut)) (off i64)) -> i64
+      (if (or (< off 0) (!= (bit-and off 7) 0) (u> off (len buf)) (u> 8 (- (len buf) off))) (return -1))
+      (return (atomic-xadd-u64! buf off 1)))
+
     ;; Classify kvm_run exit_reason (off 8) and validate VirtIO-MMIO aperture (phys_addr off 32, is_write off 52).
     ;; Returns: 0=INTR 1=IO 2=valid_vnet_MMIO -1=bad_MMIO -2=SHUTDOWN -3=unexpected.
     (def vmm_aln_vcpu_exit ((run (slice u8))) -> i64
@@ -367,7 +372,8 @@
 (def xa-vmm-exports ()
   '("vmm_aln_com1_out" "vmm_aln_com1_in" "vmm_aln_patch_cpuid"
     "vmm_aln_bsp_regs" "vmm_aln_fnv1a" "vmm_aln_memcmp"
-    "vmm_aln_vm_ctrl" "vmm_aln_fmt_vcpu" "vmm_aln_fmt_why" "vmm_aln_vcpu_exit"))
+    "vmm_aln_vm_ctrl" "vmm_aln_fmt_vcpu" "vmm_aln_fmt_why" "vmm_aln_vcpu_exit"
+    "vmm_aln_inc_u64"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits kvm-vmm-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-vmm (raw wrapper dump) !fs-rw
@@ -392,3 +398,7 @@
              ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))
     "ok"))
+
+;; Dumps the same host VMM leaf module through the AArch64 Typed Alien-S MIR path for --strict-unpriv.
+(def xa-sn-emit-vmm-a64 (out) (!fs-rw !jit !io !try)
+  (xa-dump-air-a64-s-mir-to (xa-vmm-leaves-src) out))
