@@ -14,7 +14,27 @@
           mkw-first-exec-cmd
           mkw-harness-invocation-mode)
 
-  ;; Strip line comments beginning with ch (35='#') outside double/single quotes.
+  ;; Strip GNU Make non-recipe `#` comments (quotes do NOT protect `#`; exact odd/even `\` parity for `\\` / `\#`).
+  (def- strip-mk-lc ((txt str) (i i64) (n i64) (in-cmt bool) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (byte txt i)))
+        (cond
+          (in-cmt
+           (if (fx= b 10)
+             (strip-mk-lc txt (fx+ i 1) n nil (cons "\n" acc))
+             (strip-mk-lc txt (fx+ i 1) n t acc)))
+          ((and (fx= b 92) (fx< (fx+ i 1) n)
+                (or (fx= (byte txt (fx+ i 1)) 92) (fx= (byte txt (fx+ i 1)) 35)))
+           (strip-mk-lc txt (fx+ i 2) n nil (cons (sub txt i (fx+ i 2)) acc)))
+          ((fx= b 35) (strip-mk-lc txt (fx+ i 1) n t acc))
+          (t (strip-mk-lc txt (fx+ i 1) n nil (cons (sub txt i (fx+ i 1)) acc)))))))
+
+  ;; True iff byte b is a POSIX shell word boundary after which `#` begins a comment.
+  (def- sh-cmt-boundary-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 59) (fx= b 38) (fx= b 124) (fx= b 40) (fx= b 41)))
+
+  ;; Strip POSIX shell recipe comments beginning with ch (35='#') ONLY at word start outside quotes (preserving `\\` / `\#` parity and mid-word `#`).
   (def- strip-lc ((txt str) (ch i64) (i i64) (n i64) (st i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
@@ -22,9 +42,13 @@
         (cond
           ((fx= st 0)
            (cond
+             ((and (fx= b 92) (fx< (fx+ i 1) n)
+                   (or (fx= (byte txt (fx+ i 1)) 92) (fx= (byte txt (fx+ i 1)) ch)))
+              (strip-lc txt ch (fx+ i 2) n 0 (cons (sub txt i (fx+ i 2)) acc)))
              ((fx= b 34) (strip-lc txt ch (fx+ i 1) n 1 (cons (sub txt i (fx+ i 1)) acc)))
              ((fx= b 39) (strip-lc txt ch (fx+ i 1) n 2 (cons (sub txt i (fx+ i 1)) acc)))
-             ((fx= b ch) (strip-lc txt ch (fx+ i 1) n 3 acc))
+             ((and (fx= b ch) (or (fx= i 0) (sh-cmt-boundary-p (byte txt (fx- i 1)))))
+              (strip-lc txt ch (fx+ i 1) n 3 acc))
              (t (strip-lc txt ch (fx+ i 1) n 0 (cons (sub txt i (fx+ i 1)) acc)))))
           ((fx= st 1)
            (cond
@@ -103,11 +127,28 @@
         (s/trim (sub s klen (len s)))
         nil)))
 
+  ;; True iff s carries an `export` GNU Make variable qualifier among its leading qualifiers (inspected BEFORE stripping).
+  (def- has-export-qual-p ((s str)) -> bool
+    (let ((s0 (s/trim s)))
+      (if (not (null (strip-kw-ws s0 "export")))
+        t
+        (let ((r (or (strip-kw-ws s0 "override") (strip-kw-ws s0 "private") (strip-kw-ws s0 "unexport"))))
+          (if (null r) nil (has-export-qual-p r))))))
+
   ;; Strip any leading GNU Make variable qualifiers (`override`, `export`, `private`, `unexport`) with space OR tab.
   (def- strip-mk-qualifiers ((s str)) -> str
     (let ((r (or (strip-kw-ws s "override") (strip-kw-ws s "export")
                  (strip-kw-ws s "private") (strip-kw-ws s "unexport"))))
       (if (null r) s (strip-mk-qualifiers r))))
+
+  ;; True iff nm is one of the 6 exact benign Makefile variables allowed to carry a top-level `export` qualifier.
+  (def- allowed-export-var-p ((nm str)) -> bool
+    (or (equal nm "DERIVED_CACHE_DIR")
+        (equal nm "ALIENFS_MODULARITY_BASE_REF_RAW")
+        (equal nm "BPK_MODULARITY_BASE_REF_RAW")
+        (equal nm "PRE_PUSH_BASE")
+        (equal nm "ALIEN_DERIVED_CACHE")
+        (equal nm "ALIEN_NO_MACRO_CACHE")))
 
   ;; True iff nm is a GNU Make special or env-injection variable/target that can alter recipe execution globally.
   (def- special-poison-name-p ((nm str)) -> bool
@@ -118,7 +159,7 @@
         (equal nm ".DEFAULT_GOAL") (equal nm "VPATH")
         (equal nm "LD_PRELOAD") (equal nm "LD_LIBRARY_PATH") (equal nm "BASH_ENV")
         (equal nm "ENV") (equal nm "LEAN_PATH") (equal nm "ELAN_HOME")
-        (equal nm ".EXPORT_ALL_VARIABLES")))
+        (equal nm "LEAN_BIN") (equal nm ".EXPORT_ALL_VARIABLES")))
 
   ;; True iff any token in toks is a GNU Make special target/variable name.
   (def- any-special-tok-p ((toks (list str))) -> bool
@@ -204,6 +245,32 @@
        (safe-fname-p (sub clean 15 (len clean))))
       (t nil)))
 
+  ;; True iff s ends with ASCII space (32) or tab (9).
+  (def- ends-with-ws-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 32) (fx= (byte s (fx- n 1)) 9)))))
+
+  ;; True iff s[i..n) contains any ASCII control byte < 32 (rejects \0, \t, \n, \v, \f, \r, etc.).
+  (def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx< (byte s i) 32) t)
+      (t (has-ctrl-byte-p s (fx+ i 1) n))))
+
+  ;; Fold physical lines of a non-recipe Make RHS in GNU Make order (collapse `\`-newline + leading space/tab into single space).
+  (def- fold-cont-rhs-loop ((raws (list str)) (first bool) (acc (list str))) -> str
+    (if (null raws)
+      (string-join (reverse acc) " ")
+      (let* ((ln0 (car raws))
+             (ln (if first ln0 (ltrim-ws ln0 0 (len ln0))))
+             (piece (if (odd-trailing-bs-p ln) (sub ln 0 (fx- (len ln) 1)) ln)))
+        (fold-cont-rhs-loop (cdr raws) nil (cons piece acc)))))
+
+  ;; Apply GNU Make non-recipe RHS folding BEFORE stripping `#` comments (handles `# comment \` continuation accurately).
+  (def- fold-mk-rhs ((raw-rhs str)) -> str
+    (let ((folded (fold-cont-rhs-loop (s/split-lines raw-rhs) t nil)))
+      (strip-mk-lc folded 0 (len folded) nil nil)))
+
   ;; True iff a Makefile variable definition RHS is safe (EXACT raw SHA-256 preserving \n, \, and trailing whitespace for shell/PATH macros).
   (def- var-def-safe-p ((nm str) (kind sym) (raw-rhs str)) -> bool
     (let* ((is-hash (or (eq kind 'tool-path) (eq kind 'sh-script-cache) (eq kind 'cache-sh)
@@ -211,9 +278,8 @@
                         (eq kind 'sh-tv-lean) (eq kind 'sh-contracts)
                         (eq kind 'db-jobs-guard) (eq kind 'db-job-values)))
            (h (if is-hash (crypto/sha256-hex raw-rhs) ""))
-           (clean (if is-hash
-                    ""
-                    (string-join (s/split-ws (s/replace-all (strip-lc raw-rhs 35 0 (len raw-rhs) 0 nil) "\\\n" " ")) " "))))
+           (unfolded (if is-hash "" (fold-mk-rhs raw-rhs)))
+           (clean (if is-hash "" (string-join (s/split-ws unfolded) " "))))
       (cond
         ((or (eq kind 'jobs) (eq kind 'no-cache)) (and (fx> (len clean) 0) (digits-p clean 0 (len clean))))
         ((eq kind 'lean-files) (all-safe-paths-p (s/split-ws clean)))
@@ -234,7 +300,10 @@
         ((eq kind 'sh-contracts) (equal h "6ef23da21fc30b5b544204db705ea06d12349285d8aef3bb52cab5f40899d908"))
         ((eq kind 'db-jobs-guard) (equal h "08cd4d584a7c1f8986c3e366ba1393110101bc20c8a47566927608c504b626da"))
         ((eq kind 'db-job-values) (equal h "3b495827ef06b360cc69c6b4254cb1013b1cfd102f535628c81e4d3978269682"))
-        ((eq kind 'ml-target-path) (ml-var-rhs-safe-p nm clean))
+        ((eq kind 'ml-target-path)
+         (and (not (has-ctrl-byte-p unfolded 0 (len unfolded)))
+              (not (ends-with-ws-p unfolded))
+              (ml-var-rhs-safe-p nm clean)))
         (t nil))))
 
   ;; Bracket-typed GNU Make reference skipper: `$(` counts ONLY `(`/`)`, `${` counts ONLY `{`/`}`; returns idx after close or -1.
@@ -263,20 +332,21 @@
           ((and (fx= c 58) (fx< col-p 0)) (scan-top-ops s (fx+ i 1) n eq-p i))
           (t (scan-top-ops s (fx+ i 1) n eq-p col-p))))))
 
-  ;; Scan after a rule's first top-level `:` skipping typed refs; returns (vec semi-pos has-top-eq unclosed-p).
-  (def- scan-after-colon ((s str) (i i64) (n i64) (semi-p i64) (has-eq bool))
+  ;; Scan after a rule's first top-level `:` (after optional `::`) skipping typed refs; returns (vec semi-p has-eq has-col unclosed-p).
+  (def- scan-after-colon ((s str) (i i64) (n i64) (semi-p i64) (has-eq bool) (has-col bool))
     (if (fx>= i n)
-      (vec semi-p has-eq nil)
+      (vec semi-p has-eq has-col nil)
       (let ((c (byte s i))
             (c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
         (cond
-          ((and (fx= c 36) (fx= c1 36)) (scan-after-colon s (fx+ i 2) n semi-p has-eq))
+          ((and (fx= c 36) (fx= c1 36)) (scan-after-colon s (fx+ i 2) n semi-p has-eq has-col))
           ((and (fx= c 36) (or (fx= c1 40) (fx= c1 123)))
            (let ((nxt (skip-mk-ref s (fx+ i 2) n c1 (if (fx= c1 40) 41 125) 1)))
-             (if (fx< nxt 0) (vec -1 has-eq t) (scan-after-colon s nxt n semi-p has-eq))))
-          ((and (fx= c 59) (fx< semi-p 0)) (vec i has-eq nil))
-          ((and (fx= c 61) (fx< semi-p 0)) (scan-after-colon s (fx+ i 1) n semi-p t))
-          (t (scan-after-colon s (fx+ i 1) n semi-p has-eq))))))
+             (if (fx< nxt 0) (vec -1 has-eq has-col t) (scan-after-colon s nxt n semi-p has-eq has-col))))
+          ((and (fx= c 59) (fx< semi-p 0)) (vec i has-eq has-col nil))
+          ((and (fx= c 61) (fx< semi-p 0)) (scan-after-colon s (fx+ i 1) n semi-p t has-col))
+          ((and (fx= c 58) (fx< semi-p 0)) (scan-after-colon s (fx+ i 1) n semi-p has-eq t))
+          (t (scan-after-colon s (fx+ i 1) n semi-p has-eq has-col))))))
 
   ;; True iff byte b is an ASCII identifier char `[A-Za-z0-9_-]`.
   (def- kw-ident-byte-p ((b i64)) -> bool
@@ -287,7 +357,7 @@
   (def- exact-endef-line-p ((ln str)) -> bool
     (and (s/starts-with ln "endef")
          (or (fx= (len ln) 5) (fx= (byte ln 5) 32) (fx= (byte ln 5) 9))
-         (equal (s/trim (strip-lc ln 35 0 (len ln) 0 nil)) "endef")))
+         (equal (s/trim (strip-mk-lc ln 0 (len ln) nil nil)) "endef")))
 
   ;; True iff a line inside a `define` body contains any nested/qualified/malformed `define` or `endef` token (including `endef#c`).
   (def- def-poison-body-line-p ((ln str)) -> bool
@@ -297,10 +367,37 @@
           (and (s/starts-with w "define") (fx> n 6) (not (kw-ident-byte-p (byte w 6))))
           (and (s/starts-with w "endef") (fx> n 5) (not (kw-ident-byte-p (byte w 5)))))))
 
+  ;; Split a raw non-recipe Make logical line into (vec hdr-stripped inline-raw-or-nil):
+  ;; preserves the raw inline shell recipe after a rule's top-level `;` (BEFORE Make `#` stripping) so mid-word `#` in shell commands is never truncated.
+  (def- split-mk-inline-hdr ((s str) (i i64) (n i64) (seen-col bool))
+    (if (fx>= i n)
+      (vec (strip-mk-lc s 0 n nil nil) nil)
+      (let ((c (byte s i))
+            (c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+        (cond
+          ((and (fx= c 92) (fx< (fx+ i 1) n) (or (fx= c1 92) (fx= c1 35)))
+           (split-mk-inline-hdr s (fx+ i 2) n seen-col))
+          ((fx= c 35) (vec (strip-mk-lc s 0 n nil nil) nil))
+          ((and (fx= c 36) (fx= c1 36)) (split-mk-inline-hdr s (fx+ i 2) n seen-col))
+          ((and (fx= c 36) (or (fx= c1 40) (fx= c1 123)))
+           (let ((nxt (skip-mk-ref s (fx+ i 2) n c1 (if (fx= c1 40) 41 125) 1)))
+             (if (fx< nxt 0) (vec (strip-mk-lc s 0 n nil nil) nil) (split-mk-inline-hdr s nxt n seen-col))))
+          ((fx= c 61) (vec (strip-mk-lc s 0 n nil nil) nil))
+          ((and (fx= c 58) (not seen-col))
+           (cond
+             ((fx= c1 61) (vec (strip-mk-lc s 0 n nil nil) nil))
+             ((and (fx= c1 58) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) 61))
+              (vec (strip-mk-lc s 0 n nil nil) nil))
+             ((fx= c1 58) (split-mk-inline-hdr s (fx+ i 2) n t))
+             (t (split-mk-inline-hdr s (fx+ i 1) n t))))
+          ((and (fx= c 59) seen-col) (vec (sub s 0 i) (sub s (fx+ i 1) n)))
+          (t (split-mk-inline-hdr s (fx+ i 1) n seen-col))))))
+
   ;; Parse a GNU Make `define` header (supports space/tab qualifiers AND attached/spaced `=`, `:=`, `::=`, `?=`, `+=`, `!=`).
-  ;; Returns nil if not a `define` line, else (vec name is-poison).
+  ;; Returns nil if not a `define` line, else (vec name is-poison). Poisons ANY `export define`.
   (def- parse-define-hdr ((ln str))
-    (let* ((lc (strip-lc ln 35 0 (len ln) 0 nil))
+    (let* ((lc (strip-mk-lc ln 0 (len ln) nil nil))
+           (is-exp (has-export-qual-p lc))
            (rest (strip-kw-ws (strip-mk-qualifiers (s/trim lc)) "define")))
       (if (null rest)
         nil
@@ -315,7 +412,7 @@
                                 (sub rest 0 (fx- eq-i 1)))
                               (sub rest 0 eq-i)))))
                (nm (s/trim lhs-raw))
-               (bad (or is-bang (not (valid-mk-var-name-p nm)) (special-poison-name-p nm)
+               (bad (or is-exp is-bang (not (valid-mk-var-name-p nm)) (special-poison-name-p nm)
                         (eq (allowed-var-kind nm) 'ml-target-path))))
           (vec nm bad)))))
 
@@ -436,10 +533,14 @@
                    nil
                    (resolve-rule-targets (cdr tgts) ml-defs (append (reverse ex) acc)))))))))))
 
-  ;; True iff t0 is a bare `export <PLAIN_IDENT>` directive (not a special poison name).
+  ;; True iff t0 is one of the 4 exact benign top-level `export <VAR>` directives permitted in Makefile.
   (def- safe-bare-export-p ((t0 str)) -> bool
     (let ((ex (strip-kw-ws t0 "export")))
-      (and (not (null ex)) (valid-mk-var-name-p ex) (not (special-poison-name-p ex)))))
+      (and (not (null ex))
+           (or (equal ex "DERIVED_CACHE_DIR")
+               (equal ex "ALIENFS_MODULARITY_BASE_REF_RAW")
+               (equal ex "BPK_MODULARITY_BASE_REF_RAW")
+               (equal ex "PRE_PUSH_BASE")))))
 
   ;; Increment recipe-block count for every target in targets inside tcounts map.
   (def- inc-target-counts ((targets (list str)) (tcounts (map str i64))) -> (map str i64)
@@ -457,7 +558,9 @@
       (t (any-dup-target-p (cdr targets) tcounts))))
 
   ;; Record one variable definition into (vec seen-counts bad-map ml-defs poison-all).
-  (def- record-mk-def ((nm str) (raw-rhs str) (cond-depth i64) (seen (map str i64)) (bad (map str bool)) (ml-defs (map str str)) (pall bool))
+  ;; For eager `:=`/`::=` `'ml-target-path` definitions, require all referenced ML vars to be already defined in ml-defs.
+  ;; Marks `'lean-files` and `'ml-target-path` bad on `?=`/`+=` or conditional (`cond-depth != 0`) definitions.
+  (def- record-mk-def ((nm str) (raw-rhs str) (is-eager bool) (is-qeq-peq bool) (cond-depth i64) (seen (map str i64)) (bad (map str bool)) (ml-defs (map str str)) (pall bool))
     (if (special-poison-name-p nm)
       (vec seen bad ml-defs t)
       (let ((k (allowed-var-kind nm)))
@@ -465,13 +568,185 @@
           (vec seen bad ml-defs pall)
           (let* ((cnt (fx+ (if (has seen nm) (get seen nm) 0) 1))
                  (max-d (if (or (eq k 'cache-os-sh) (eq k 'base-args)) 2 1))
-                 (ok (and (fx<= cnt max-d) (var-def-safe-p nm k raw-rhs)
-                          (or (not (eq k 'ml-target-path)) (fx= cond-depth 0))))
-                 (ml1 (if (and ok (eq k 'ml-target-path))
-                        (put ml-defs nm (string-join (s/split-ws (s/replace-all (strip-lc raw-rhs 35 0 (len raw-rhs) 0 nil) "\\\n" " ")) " "))
-                        ml-defs))
+                 (unfolded (if (eq k 'ml-target-path) (fold-mk-rhs raw-rhs) ""))
+                 (clean (if (eq k 'ml-target-path) (string-join (s/split-ws unfolded) " ") ""))
+                 (eager-ok (or (not (eq k 'ml-target-path)) (not is-eager)
+                               (not (null (expand-ml-val clean ml-defs 0)))))
+                 (is-pvar (or (eq k 'ml-target-path) (eq k 'lean-files)))
+                 (ok (and (fx<= cnt max-d) (var-def-safe-p nm k raw-rhs) eager-ok
+                          (or (not is-pvar) (and (fx= cond-depth 0) (not is-qeq-peq)))))
+                 (ml1 (if (and ok (eq k 'ml-target-path)) (put ml-defs nm clean) ml-defs))
                  (pa1 (or pall (and (eq k 'ml-target-path) (not ok)))))
             (vec (put seen nm cnt) (if ok bad (put bad nm t)) ml1 pa1))))))
+
+  ;; Sanitize a Make prerequisite slice in O(N): truncate at first top-level `|` (order-only),
+  ;; and replace every whole `$(...)`/`${...}` span (via skip-mk-ref) with `$` so no interior tokens leak.
+  (def- sanitize-prereq-slice ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i))
+            (c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+        (cond
+          ((fx= c 124) (bytes-concat (reverse acc)))
+          ((and (fx= c 36) (fx= c1 36))
+           (sanitize-prereq-slice s (fx+ i 2) n (cons "$$" acc)))
+          ((and (fx= c 36) (or (fx= c1 40) (fx= c1 123)))
+           (let ((nxt (skip-mk-ref s (fx+ i 2) n c1 (if (fx= c1 40) 41 125) 1)))
+             (if (fx< nxt 0)
+               (bytes-concat (reverse acc))
+               (sanitize-prereq-slice s nxt n (cons "$" acc)))))
+          (t (sanitize-prereq-slice s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+
+  ;; Filter plain normalized prerequisite tokens (dropping any token containing `$`).
+  (def- filter-rule-prereqs ((toks (list str)) (acc (list str))) -> (list str)
+    (if (null toks)
+      acc
+      (let ((tk (car toks)))
+        (if (s/contains tk "$")
+          (filter-rule-prereqs (cdr toks) acc)
+          (filter-rule-prereqs (cdr toks) (cons (norm-mk-target tk) acc))))))
+
+  ;; Extract plain normalized normal (non-order-only, non-`$`) prerequisites from a rule header slice.
+  (def- extract-rule-prereqs ((s str)) -> (list str)
+    (let* ((s1 (if (s/starts-with s ":") (sub s 1 (len s)) s))
+           (clean (sanitize-prereq-slice s1 0 (len s1) nil)))
+      (filter-rule-prereqs (s/split-ws clean) nil)))
+
+  ;; Insert every string in xs into bool set m.
+  (def- add-str-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (add-str-set (cdr xs) (put m (car xs) t))))
+
+  ;; Index each target in tgts -> rid in O(|tgts|) inside tgt-rids map.
+  (def- add-tgt-rid ((tgts (list str)) (rid i64) (tgt-rids (map str (list i64)))) -> (map str (list i64))
+    (if (null tgts)
+      tgt-rids
+      (let* ((tg (car tgts))
+             (cur (if (has tgt-rids tg) (get tgt-rids tg) nil)))
+        (add-tgt-rid (cdr tgts) rid (put tgt-rids tg (cons rid cur))))))
+
+  ;; True iff any target in tgts is `.PHONY` or a canonical verify target name.
+  (def- any-verify-or-phony-p ((tgts (list str))) -> bool
+    (cond
+      ((null tgts) nil)
+      ((or (equal (car tgts) ".PHONY") (verify-target-name-p (car tgts))) t)
+      (t (any-verify-or-phony-p (cdr tgts)))))
+
+  ;; True iff s[i..n) contains backslash `\` (92) or any ASCII control byte < 32 other than tab (9).
+  (def- has-ctrl-or-bs-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx= b 92) (and (fx< b 32) (not (fx= b 9))))
+          t
+          (has-ctrl-or-bs-p s (fx+ i 1) n)))))
+
+  ;; True iff s[i..n) contains backslash `\` (92) or control byte < 32 (other than tab 9) anywhere,
+  ;; OR literal archive-member `(` (40) / `)` (41) outside Make `$(...)`/`${...}` references.
+  (def- has-bad-rule-byte-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i))
+            (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+        (cond
+          ((or (fx= b 92) (and (fx< b 32) (not (fx= b 9)))) t)
+          ((and (fx= b 36) (fx= b1 36)) (has-bad-rule-byte-p s (fx+ i 2) n))
+          ((and (fx= b 36) (or (fx= b1 40) (fx= b1 123)))
+           (let ((nxt (skip-mk-ref s (fx+ i 2) n b1 (if (fx= b1 40) 41 125) 1)))
+             (if (or (fx< nxt 0) (has-ctrl-or-bs-p s (fx+ i 2) (fx- nxt 1)))
+               t
+               (has-bad-rule-byte-p s nxt n))))
+          ((or (fx= b 40) (fx= b 41)) t)
+          (t (has-bad-rule-byte-p s (fx+ i 1) n))))))
+
+  ;; Strict prerequisite slice validator for `.PHONY` and `verify*` rules:
+  ;; rejects ANY backslash `\` and ANY `$` except already-defined, validated unconditional `$(VAR)` ('lean-files / 'ml-target-path).
+  (def- strict-verify-prereq-p ((s str) (i i64) (n i64) (seen (map str i64)) (bad (map str bool))) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 92) nil)
+          ((fx= c 36)
+           (if (not (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 40)))
+             nil
+             (let ((rp (find-rparen s (fx+ i 2) n)))
+               (if (fx< rp (fx+ i 3))
+                 nil
+                 (let* ((nm (sub s (fx+ i 2) rp))
+                        (k (if (safe-ident-p nm 0 (len nm)) (allowed-var-kind nm) 'none)))
+                   (if (and (or (eq k 'lean-files) (eq k 'ml-target-path))
+                            (has seen nm) (not (has bad nm)))
+                     (strict-verify-prereq-p s (fx+ rp 1) n seen bad)
+                     nil))))))
+          (t (strict-verify-prereq-p s (fx+ i 1) n seen bad))))))
+
+  ;; Record one unconditional rule in O(|tgts| + |prereqs|): stores rule-tgts[rid], and when record-edges is true,
+  ;; stores rule-prereqs[rid] and indexes tgts -> rid. Returns (vec rid new-rg).
+  (def- record-rule-graph ((tgts (list str)) (prereqs (list str)) (record-edges bool) (rg (vec any))) -> (vec any)
+    (let* ((rid (at rg 0))
+           (rp (if record-edges (put (at rg 1) rid prereqs) (at rg 1)))
+           (tr (if record-edges (add-tgt-rid tgts rid (at rg 2)) (at rg 2)))
+           (rt (put (at rg 3) rid tgts)))
+      (vec rid (vec (fx+ rid 1) rp tr rt))))
+
+  ;; Push unvisited .PHONY verify* neighbor targets onto worklist and mark visited in O(deg).
+  (def- push-unvisited-phony ((nbrs (list str)) (phony-set (map str bool)) (vis (map str bool)) (wl (list str)))
+    (if (null nbrs)
+      (vec vis wl)
+      (let ((nb (car nbrs)))
+        (if (or (has vis nb) (not (has phony-set nb)) (not (verify-target-name-p nb)))
+          (push-unvisited-phony (cdr nbrs) phony-set vis wl)
+          (push-unvisited-phony (cdr nbrs) phony-set (put vis nb t) (cons nb wl))))))
+
+  ;; Expand all unvisited rule IDs for one .PHONY target, scanning each rule's prereqs at most once.
+  (def- expand-target-rids ((rids (list i64)) (rule-prereqs (map i64 (list str))) (phony-set (map str bool))
+                            (vis-rids (map i64 bool)) (vis-tgts (map str bool)) (wl (list str)))
+    (if (null rids)
+      (vec vis-rids vis-tgts wl)
+      (let ((rid (car rids)))
+        (if (has vis-rids rid)
+          (expand-target-rids (cdr rids) rule-prereqs phony-set vis-rids vis-tgts wl)
+          (let* ((vr1 (put vis-rids rid t))
+                 (nbrs (if (has rule-prereqs rid) (get rule-prereqs rid) nil))
+                 (st (push-unvisited-phony nbrs phony-set vis-tgts wl)))
+            (expand-target-rids (cdr rids) rule-prereqs phony-set vr1 (at st 0) (at st 1)))))))
+
+  ;; Compute O(T + P) transitive reachability closure from .PHONY `verify` traversing ONLY .PHONY targets.
+  (def- compute-reachable-loop ((rule-prereqs (map i64 (list str))) (tgt-rids (map str (list i64)))
+                                (phony-set (map str bool)) (vis-rids (map i64 bool))
+                                (vis-tgts (map str bool)) (wl (list str))) -> (map str bool)
+    (if (null wl)
+      vis-tgts
+      (let* ((u (car wl))
+             (rids (if (and (has phony-set u) (has tgt-rids u)) (get tgt-rids u) nil))
+             (st (expand-target-rids rids rule-prereqs phony-set vis-rids vis-tgts (cdr wl))))
+        (compute-reachable-loop rule-prereqs tgt-rids phony-set (at st 0) (at st 1) (at st 2)))))
+
+  ;; Compute all .PHONY Make targets transitively reachable from .PHONY `verify` via normal non-order-only prerequisites.
+  (def- compute-verify-reachable ((rule-prereqs (map i64 (list str))) (tgt-rids (map str (list i64))) (phony-set (map str bool))) -> (map str bool)
+    (compute-reachable-loop rule-prereqs tgt-rids phony-set (map) (put (map) "verify" t) (list "verify")))
+
+  ;; True iff tg is a canonical verification target name (`verify`, `verify-*`, or `crypto-extract`).
+  (def- verify-target-name-p ((tg str)) -> bool
+    (or (equal tg "verify") (s/starts-with tg "verify-") (equal tg "crypto-extract")))
+
+  ;; True iff at least one target in tgts is reachable from `verify`, unconditionally `.PHONY`, and a verify target name.
+  (def- targets-credited-p ((tgts (list str)) (reach (map str bool)) (phony-set (map str bool))) -> bool
+    (cond
+      ((null tgts) nil)
+      ((let ((tg (car tgts)))
+         (and (has reach tg) (has phony-set tg) (verify-target-name-p tg)))
+       t)
+      (t (targets-credited-p (cdr tgts) reach phony-set))))
+
+  ;; Precompute eligible rule IDs ONCE in O(T) across all rules (reachable from .PHONY verify, .PHONY verify*, and not dup-overridden).
+  (def- build-eligible-rids ((rid i64) (n-rids i64) (rule-tgts (map i64 (list str))) (tcounts (map str i64))
+                             (reach (map str bool)) (phony (map str bool)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= rid n-rids)
+      acc
+      (let* ((tgts (if (has rule-tgts rid) (get rule-tgts rid) nil))
+             (ok (and (pairp tgts) (targets-credited-p tgts reach phony) (not (any-dup-target-p tgts tcounts)))))
+        (build-eligible-rids (fx+ rid 1) n-rids rule-tgts tcounts reach phony (if ok (put acc rid t) acc)))))
 
   ;; Extract exact raw RHS from raw-block after the first `=` (trimming ONLY leading space/tab, preserving trailing bytes & \n/\).
   (def- extract-raw-rhs ((raw-block str)) -> str
@@ -487,17 +762,17 @@
              (and (fx= eq-p (fx+ col-p 2)) (fx= (byte s (fx+ col-p 1)) 58)))))
 
   ;; Walk ALL raw physical Makefile lines in ONE 100% closed-world pass (ZERO silently ignored lines):
-  ;; - Tracks in-def (strict define/endef), cond-depth (conditional recipes excluded; in-rule reset on conditionals), and in-rule.
+  ;; - Tracks in-def (strict define/endef), cond-depth (conditional recipes excluded; conditional verify: poisons; in-rule reset on conditionals), and in-rule.
   ;; - Any tab-prefixed line when (not in-rule) immediately sets pall = t (never parsed as a rule header).
-  ;; - Expands allowed `$(ML_VAR)` targets via recorded ml-defs before special-name & duplicate-target checks.
-  ;; Returns (vec seen bad pvars pall used-dbg tcounts recipes).
+  ;; - Expands allowed `$(ML_VAR)` targets via recorded ml-defs before special-name, duplicate-target, .PHONY, and O(T+P+R) rule-graph checks.
+  ;; Returns (vec seen bad pvars pall used-dbg tcounts recs rgraph phony-set).
   (def- scan-makefile ((lines (list str)) (in-def bool) (def-nm (? str)) (def-ps (list str))
-                       (cond-depth i64) (in-rule bool) (cur-tgts (list str)) (cur-has-rec bool)
+                       (cond-depth i64) (in-rule bool) (cur-tgts (list str)) (cur-rid i64) (cur-has-rec bool)
                        (seen (map str i64)) (bad (map str bool)) (ml-defs (map str str))
                        (pvars bool) (pall bool) (used-dbg bool)
-                       (tcounts (map str i64)) (recs (list any)))
+                       (tcounts (map str i64)) (recs (list any)) (rg (vec any)) (phony (map str bool)))
     (if (null lines)
-      (vec seen bad pvars (or pall in-def (not (fx= cond-depth 0))) used-dbg tcounts (reverse recs))
+      (vec seen bad pvars (or pall in-def (not (fx= cond-depth 0))) used-dbg tcounts (reverse recs) rg phony)
       (let* ((ln (car lines))
              (has-eval (or (s/contains ln "$(eval") (s/contains ln "${eval")))
              (pa1 (or pall has-eval)))
@@ -507,14 +782,14 @@
              ((exact-endef-line-p ln)
               (let ((r (if (null def-nm)
                          (vec seen bad ml-defs pa1)
-                         (record-mk-def def-nm (string-join (reverse def-ps) "\n") cond-depth seen bad ml-defs pa1))))
-                (scan-makefile (cdr lines) nil nil nil cond-depth nil nil nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs)))
+                         (record-mk-def def-nm (string-join (reverse def-ps) "\n") nil nil cond-depth seen bad ml-defs pa1))))
+                (scan-makefile (cdr lines) nil nil nil cond-depth nil nil -1 nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs rg phony)))
              ((def-poison-body-line-p ln)
-              (scan-makefile (cdr lines) t def-nm (cons ln def-ps) cond-depth nil nil nil seen bad ml-defs t t used-dbg tcounts recs))
-             (t (scan-makefile (cdr lines) t def-nm (cons ln def-ps) cond-depth nil nil nil seen bad ml-defs pvars pa1 used-dbg tcounts recs))))
+              (scan-makefile (cdr lines) t def-nm (cons ln def-ps) cond-depth nil nil -1 nil seen bad ml-defs t t used-dbg tcounts recs rg phony))
+             (t (scan-makefile (cdr lines) t def-nm (cons ln def-ps) cond-depth nil nil -1 nil seen bad ml-defs pvars pa1 used-dbg tcounts recs rg phony))))
           ((and (fx> (len ln) 0) (fx= (byte ln 0) 9))
            (if (not in-rule)
-             (scan-makefile (cdr lines) nil nil nil cond-depth nil nil nil seen bad ml-defs t t used-dbg tcounts recs)
+             (scan-makefile (cdr lines) nil nil nil cond-depth nil nil -1 nil seen bad ml-defs t t used-dbg tcounts recs rg phony)
              (let* ((blk (take-cont-block lines nil))
                     (raws (at blk 0))
                     (rest (at blk 1))
@@ -523,8 +798,8 @@
                     (tc1 (if (and (pairp cur-tgts) (not cur-has-rec))
                            (inc-target-counts cur-tgts tcounts)
                            tcounts))
-                    (recs1 (if (fx= cond-depth 0) (cons (vec cur-tgts full-rec) recs) recs)))
-               (scan-makefile rest nil nil nil cond-depth t cur-tgts t seen bad ml-defs pvars ev2 used-dbg tc1 recs1))))
+                    (recs1 (if (and (fx= cond-depth 0) (fx>= cur-rid 0)) (cons (vec cur-rid full-rec) recs) recs)))
+               (scan-makefile rest nil nil nil cond-depth t cur-tgts cur-rid t seen bad ml-defs pvars ev2 used-dbg tc1 recs1 rg phony))))
           (t
            (let* ((blk (take-cont-block lines nil))
                   (raws (at blk 0))
@@ -532,25 +807,27 @@
                   (raw-block (string-join raws "\n"))
                   (logical (fold-cont-logical raws nil))
                   (ev2 (or pa1 (s/contains logical "$(eval") (s/contains logical "${eval")))
-                  (lc (strip-lc logical 35 0 (len logical) 0 nil))
+                  (spl (split-mk-inline-hdr logical 0 (len logical) nil))
+                  (lc (at spl 0))
+                  (inline-raw (at spl 1))
                   (t0 (s/trim lc))
                   (cd-kind (classify-cond-dir t0)))
              (cond
                ((equal t0 "")
-                (scan-makefile rest nil nil nil cond-depth in-rule cur-tgts cur-has-rec seen bad ml-defs pvars ev2 used-dbg tcounts recs))
+                (scan-makefile rest nil nil nil cond-depth in-rule cur-tgts cur-rid cur-has-rec seen bad ml-defs pvars ev2 used-dbg tcounts recs rg phony))
                ((eq cd-kind 'open)
-                (scan-makefile rest nil nil nil (fx+ cond-depth 1) nil nil nil seen bad ml-defs pvars ev2 used-dbg tcounts recs))
+                (scan-makefile rest nil nil nil (fx+ cond-depth 1) nil nil -1 nil seen bad ml-defs pvars ev2 used-dbg tcounts recs rg phony))
                ((eq cd-kind 'else)
-                (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs pvars (or ev2 (fx= cond-depth 0)) used-dbg tcounts recs))
+                (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs pvars (or ev2 (fx= cond-depth 0)) used-dbg tcounts recs rg phony))
                ((eq cd-kind 'endif)
-                (scan-makefile rest nil nil nil (if (fx> cond-depth 0) (fx- cond-depth 1) 0) nil nil nil
-                  seen bad ml-defs pvars (or ev2 (fx<= cond-depth 0)) used-dbg tcounts recs))
+                (scan-makefile rest nil nil nil (if (fx> cond-depth 0) (fx- cond-depth 1) 0) nil nil -1 nil
+                  seen bad ml-defs pvars (or ev2 (fx<= cond-depth 0)) used-dbg tcounts recs rg phony))
                ((or (include-line-p t0)
                     (not (null (strip-kw-ws (strip-mk-qualifiers t0) "undefine"))))
-                (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs t t used-dbg tcounts recs))
+                (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs t t used-dbg tcounts recs rg phony))
                ((not (null (parse-define-hdr lc)))
                 (let ((dh (parse-define-hdr lc)))
-                  (scan-makefile rest t (at dh 0) nil cond-depth nil nil nil seen bad ml-defs pvars (or ev2 (at dh 1)) used-dbg tcounts recs)))
+                  (scan-makefile rest t (at dh 0) nil cond-depth nil nil -1 nil seen bad ml-defs pvars (or ev2 (at dh 1)) used-dbg tcounts recs rg phony)))
                (t
                 (let* ((ops (scan-top-ops t0 0 (len t0) -1 -1))
                        (eq-p (at ops 0))
@@ -558,47 +835,69 @@
                        (uncl (at ops 2)))
                   (cond
                     (uncl
-                     (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs t t used-dbg tcounts recs))
+                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs t t used-dbg tcounts recs rg phony))
                     ((is-assign-op-p t0 eq-p col-p)
                      (let* ((prev (byte t0 (fx- eq-p 1)))
                             (is-bang (fx= prev 33))
                             (is-qeq (fx= prev 63))
+                            (is-peq (fx= prev 43))
+                            (is-eager (fx= prev 58))
                             (lhs-end (if (or (fx= prev 58) (fx= prev 63) (fx= prev 43) (fx= prev 33))
                                        (if (and (fx>= eq-p 2) (fx= prev 58) (fx= (byte t0 (fx- eq-p 2)) 58))
                                          (fx- eq-p 2)
                                          (fx- eq-p 1))
                                        eq-p))
-                            (nm (strip-mk-qualifiers (s/trim (sub t0 0 lhs-end)))))
+                            (lhs-raw (s/trim (sub t0 0 lhs-end)))
+                            (is-exp (has-export-qual-p lhs-raw))
+                            (nm (strip-mk-qualifiers lhs-raw)))
                        (if (or is-bang (not (valid-mk-var-name-p nm))
-                               (and is-qeq (eq (allowed-var-kind nm) 'ml-target-path)))
-                         (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs t t used-dbg tcounts recs)
+                               (and is-exp (not (allowed-export-var-p nm)))
+                               (and (or is-qeq is-peq) (eq (allowed-var-kind nm) 'ml-target-path)))
+                         (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs t t used-dbg tcounts recs rg phony)
                          (let* ((raw-rhs (extract-raw-rhs raw-block))
-                                (r (record-mk-def nm raw-rhs cond-depth seen bad ml-defs ev2)))
-                           (scan-makefile rest nil nil nil cond-depth nil nil nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs)))))
+                                (r (record-mk-def nm raw-rhs is-eager (or is-qeq is-peq) cond-depth seen bad ml-defs ev2)))
+                           (scan-makefile rest nil nil nil cond-depth nil nil -1 nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs rg phony)))))
                     ((fx>= col-p 0)
-                     (let* ((raw-tgts (s/split-ws (sub t0 0 col-p)))
+                     (let* ((is-grouped (and (fx> col-p 0) (fx= (byte t0 (fx- col-p 1)) 38)))
+                            (tgt-slice (sub t0 0 (if is-grouped (fx- col-p 1) col-p)))
+                            (raw-tgts (s/split-ws tgt-slice))
                             (tgts (resolve-rule-targets raw-tgts ml-defs nil))
-                            (bad-t (or (null tgts) (any-special-tok-p tgts)))
-                            (ac (scan-after-colon t0 (fx+ col-p 1) (len t0) -1 nil))
-                            (semi-p (at ac 0))
+                            (pstart (if (and (fx< (fx+ col-p 1) (len t0)) (fx= (byte t0 (fx+ col-p 1)) 58))
+                                      (fx+ col-p 2)
+                                      (fx+ col-p 1)))
+                            (ac (scan-after-colon t0 pstart (len t0) -1 nil nil))
                             (has-eq (at ac 1))
-                            (u2 (at ac 2)))
-                       (cond
-                         ((or bad-t has-eq u2)
-                          (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs t t used-dbg tcounts recs))
-                         ((fx>= semi-p 0)
-                          (let* ((inline-body (cat "\t" (s/trim (sub t0 (fx+ semi-p 1) (len t0)))))
-                                 (tc1 (inc-target-counts tgts tcounts))
-                                 (recs1 (if (fx= cond-depth 0) (cons (vec tgts inline-body) recs) recs)))
-                            (scan-makefile rest nil nil nil cond-depth t tgts t seen bad ml-defs pvars ev2 used-dbg tc1 recs1)))
-                         (t
-                          (scan-makefile rest nil nil nil cond-depth t tgts nil seen bad ml-defs pvars ev2 used-dbg tcounts recs)))))
+                            (has-col (at ac 2))
+                            (u2 (at ac 3))
+                            (pslice (sub t0 pstart (len t0)))
+                            (bad-bytes (or (has-bad-rule-byte-p tgt-slice 0 (len tgt-slice))
+                                           (has-bad-rule-byte-p pslice 0 (len pslice))))
+                            (is-vp (and (not (null tgts)) (any-verify-or-phony-p tgts)))
+                            (bad-t (or (null tgts) (any-special-tok-p tgts) has-eq u2 bad-bytes
+                                       (and (not (fx= cond-depth 0)) (not (null (member "verify" tgts))))
+                                       (and is-vp (or is-grouped has-col (not (strict-verify-prereq-p pslice 0 (len pslice) seen bad)))))))
+                       (if bad-t
+                         (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs t t used-dbg tcounts recs rg phony)
+                         (let* ((has-inl (not (null inline-raw)))
+                                (rec-edges (and (not is-grouped) (not has-col)))
+                                (prereqs (if rec-edges (extract-rule-prereqs pslice) nil))
+                                (rr (if (fx= cond-depth 0) (record-rule-graph tgts prereqs rec-edges rg) (vec -1 rg)))
+                                (rid (if rec-edges (at rr 0) -1))
+                                (rg1 (at rr 1))
+                                (tc1 (if has-inl (inc-target-counts tgts tcounts) tcounts))
+                                (recs1 (if (and has-inl (fx= cond-depth 0) (fx>= rid 0))
+                                         (cons (vec rid (cat "\t" (s/trim inline-raw))) recs)
+                                         recs))
+                                (ph1 (if (and (not has-inl) (fx= cond-depth 0) rec-edges (not (null (member ".PHONY" tgts))))
+                                       (add-str-set prereqs phony)
+                                       phony)))
+                           (scan-makefile rest nil nil nil cond-depth t tgts rid has-inl seen bad ml-defs pvars ev2 used-dbg tc1 recs1 rg1 ph1)))))
                     ((equal t0 "$(DB_MOBILE_JOBS_GUARD)")
-                     (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs pvars ev2 t tcounts recs))
+                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs pvars ev2 t tcounts recs rg phony))
                     ((safe-bare-export-p t0)
-                     (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs pvars ev2 used-dbg tcounts recs))
+                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs pvars ev2 used-dbg tcounts recs rg phony))
                     (t
-                     (scan-makefile rest nil nil nil cond-depth nil nil nil seen bad ml-defs t t used-dbg tcounts recs))))))))))))
+                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-defs t t used-dbg tcounts recs rg phony))))))))))))
 
   ;; Keep allowlisted names that are not marked bad (requiring explicit safe def for shell/PATH macros).
   (def- filter-safe-vars ((names (list str)) (seen (map str i64)) (bad (map str bool)) (acc (map str bool))) -> (map str bool)
@@ -731,7 +1030,7 @@
       ((or (s/contains rhs "$$(") (s/contains rhs "`")) nil)
       ((equal lhs "PATH") (or (equal rhs "\"$(TOOL_PATH)\"") (equal rhs "$(TOOL_PATH)")))
       ((equal lhs "LEAN_BIN")
-       (or (equal rhs "\"$${LEAN_BIN:-}\"") (equal rhs "\"$$LEAN_BIN\"")
+       (or (equal rhs "\"\"") (equal rhs "\"$${LEAN_BIN:-}\"") (equal rhs "\"$$LEAN_BIN\"")
            (equal rhs "\"$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\"")))
       ((equal lhs "LEAN") (or (equal rhs "$(LEAN)") (safe-var-rhs-bytes-p rhs 0 (len rhs))))
       ((equal lhs "UPDATE_BENCH_DOCS")
@@ -776,24 +1075,34 @@
       ((pure-var-assign-p (car toks)) (all-var-assigns-p (cdr toks)))
       (t nil)))
 
-  ;; Return the first executable command token (skipping leading `VAR=val` assignments and `env`).
-  (def- first-exec-cmd ((toks (list str))) -> str
+  ;; Return the first executable command token (skipping leading allowlisted `VAR=val` assignments, and `env` only when allow-env is true).
+  (def- first-exec-cmd-opts ((toks (list str)) (allow-env bool)) -> str
     (if (null toks)
       ""
       (let ((tk (car toks)))
         (cond
-          ((equal tk "env") (first-exec-cmd (cdr toks)))
-          ((pure-var-assign-p tk) (first-exec-cmd (cdr toks)))
+          ((and allow-env (equal tk "env")) (first-exec-cmd-opts (cdr toks) t))
+          ((pure-var-assign-p tk) (first-exec-cmd-opts (cdr toks) allow-env))
           (t tk)))))
 
+  ;; Return the first executable command token (skipping leading `VAR=val` assignments and `env`).
+  (def- first-exec-cmd ((toks (list str))) -> str
+    (first-exec-cmd-opts toks t))
+
   ;; Allowlist of executable commands permitted to wire proof harnesses / extractors in Makefile recipes.
-  (def- allowed-cmd-p ((cmd str)) -> bool
+  ;; After `export PATH="$$(dirname "$$LEAN_BIN"):$$PATH"`, credit ONLY explicit path-qualified `build/alien*`
+  ;; (rejecting bare commands, `env`, direct `./foo.aln` shebangs that resolve via PATH, and `$$LEAN_BIN`).
+  ;; Even without PATH mutation, `"$$LEAN_BIN"` / `$$LEAN_BIN` requires trusted non-caller-env discovery (`lean-st >= 3`).
+  (def- allowed-cmd-p ((cmd str) (path-mut bool) (lean-st i64)) -> bool
     (let ((c (if (s/starts-with cmd "./") (sub cmd 2 (len cmd)) cmd)))
-      (or (equal c "build/alien-run") (equal c "build/alien") (equal c "build/alien-lean")
-          (equal c "build/alien-ir-verify") (equal c "alien-run") (equal c "alien")
-          (equal c "alien-lean") (equal c "alien-ir-verify")
-          (equal c "$(ALIEN_LEAN)") (equal c "lean") (equal c "\"$$LEAN_BIN\"")
-          (equal c "$$LEAN_BIN") (s/ends-with c ".aln"))))
+      (if path-mut
+        (or (equal c "build/alien-run") (equal c "build/alien") (equal c "build/alien-lean")
+            (equal c "build/alien-ir-verify"))
+        (or (equal c "build/alien-run") (equal c "build/alien") (equal c "build/alien-lean")
+            (equal c "build/alien-ir-verify") (equal c "alien-run") (equal c "alien")
+            (equal c "alien-lean") (equal c "alien-ir-verify")
+            (equal c "$(ALIEN_LEAN)") (equal c "lean") (s/ends-with c ".aln")
+            (and (fx>= lean-st 3) (or (equal c "\"$$LEAN_BIN\"") (equal c "$$LEAN_BIN")))))))
 
   ;; True iff `cd <dir>` strictly targets `.` (forbids `cd <subdir>` that could redirect relative harness paths).
   (def- safe-cd-dir-p ((root str) (toks (list str))) -> bool !fs-ro
@@ -880,7 +1189,8 @@
               (not (has-pipe-or-bg-p stmt 0 (len stmt) nil nil nil))
               (not (has-and-or-p stmt 0 (len stmt) nil nil nil)))
          'open)
-        ((equal stmt "if [ -z \"$$LEAN_BIN\" ] && [ -x \"$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\" ]")
+        ((or (equal stmt "if [ -z \"$$LEAN_BIN\" ] && [ -x \"$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\" ]")
+             (equal stmt "if [ -x \"$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean\" ]"))
          'open)
         ((or (equal stmt "done") (equal stmt "fi")) 'close)
         ((or (and (pairp toks) (equal (car toks) "then")
@@ -895,6 +1205,7 @@
              'body
              'none)))
         ((or (valid-exit1-or-guard-p stmt)
+             (equal stmt "LEAN_BIN=\"$$(command -v lean || true)\"")
              (equal stmt "[ -n \"$$LEAN_BIN\" ] || LEAN_BIN=\"$$(command -v lean || true)\""))
          'flat)
         (t 'none))))
@@ -916,17 +1227,17 @@
              (split-and-chain s (fx+ i 2) n nil nil nil nil (if (fx> (len seg) 0) (cons seg acc) acc))))
           (t (split-and-chain s (fx+ i 1) n in-sq in-dq nil (cons (sub s i (fx+ i 1)) cur) acc))))))
 
-  ;; Validate EVERY element of an `&&`-chain is allowlisted cmd, safe `cd`, or `mkdir`.
-  (def- validate-and-chain ((root str) (parts (list str)) (acc (list str))) !fs-ro
+  ;; Validate EVERY element of an `&&`-chain is allowlisted cmd, safe `cd`, or `mkdir` (never strips `env` after PATH mutation).
+  (def- validate-and-chain ((root str) (path-mut bool) (lean-st i64) (parts (list str)) (acc (list str))) !fs-ro
     (if (null parts)
       (if (pairp acc) (cons 'ok (reverse acc)) (cons 'err nil))
       (let* ((p (car parts))
              (toks (s/split-ws p))
-             (cmd (first-exec-cmd toks)))
+             (cmd (first-exec-cmd-opts toks (not path-mut))))
         (cond
-          ((allowed-cmd-p cmd) (validate-and-chain root (cdr parts) (cons p acc)))
+          ((allowed-cmd-p cmd path-mut lean-st) (validate-and-chain root path-mut lean-st (cdr parts) (cons p acc)))
           ((or (safe-cd-dir-p root toks) (safe-mkdir-stmt-p toks))
-           (validate-and-chain root (cdr parts) acc))
+           (validate-and-chain root path-mut lean-st (cdr parts) acc))
           (t (cons 'err nil))))))
 
   ;; Find index of closing `)` starting at i, or -1 if absent.
@@ -954,43 +1265,58 @@
                t)))))
       (t t)))
 
-  ;; POSIX-sound positive whole-line statement validator with ctrl-depth + Make-var allowlist verification.
-  (def- validate-mk-stmts ((root str) (safe-vars (map str bool)) (stmts (list str)) (has-set-e bool) (seen-cmd bool) (ctrl-depth i64) (acc (list str))) -> (list str) !fs-ro
+  ;; Advance per-recipe LEAN_BIN discovery state ONLY from clean non-caller-env initialization
+  ;; (`LEAN_BIN=""` always resets to 1, invalidating prior discovery; `command -v lean` -> 2; exit-1 guard -> 3; `LEAN_BIN="$${LEAN_BIN:-}"` resets to 0).
+  (def- next-lean-state ((st str) (cur i64)) -> i64
+    (cond
+      ((equal st "LEAN_BIN=\"\"") 1)
+      ((equal st "LEAN_BIN=\"$${LEAN_BIN:-}\"") 0)
+      ((equal st "LEAN_BIN=\"$$(command -v lean || true)\"") 2)
+      ((and (fx= cur 1) (equal st "[ -n \"$$LEAN_BIN\" ] || LEAN_BIN=\"$$(command -v lean || true)\"")) 2)
+      ((and (fx= cur 2) (s/starts-with st "[ -n \"$$LEAN_BIN\" ] || { ") (valid-exit1-or-guard-p st)) 3)
+      (t cur)))
+
+  ;; POSIX-sound positive whole-line statement validator with ctrl-depth, LEAN_BIN PATH-mutation guard, & Make-var allowlist verification.
+  (def- validate-mk-stmts ((root str) (safe-vars (map str bool)) (stmts (list str)) (has-set-e bool) (seen-cmd bool) (ctrl-depth i64) (lean-st i64) (path-mut bool) (acc (list str))) -> (list str) !fs-ro
     (if (null stmts)
       (if (fx= ctrl-depth 0) (reverse acc) nil)
-      (let ((st (car stmts))
-            (is-last (null (cdr stmts)))
-            (pf (classify-preflight (car stmts))))
+      (let* ((st (car stmts))
+             (is-last (null (cdr stmts)))
+             (pf (classify-preflight st))
+             (ls1 (next-lean-state st lean-st)))
         (cond
           ((has-unallowed-make-var-p st 0 (len st) safe-vars)
            (if (and has-set-e (fx= ctrl-depth 0)) (reverse acc) nil))
           ((and (not seen-cmd) (fx= ctrl-depth 0)
                 (or (equal st "set -e") (equal st "set -eu") (equal st "set -euo pipefail")))
-           (validate-mk-stmts root safe-vars (cdr stmts) t nil 0 acc))
+           (validate-mk-stmts root safe-vars (cdr stmts) t nil 0 ls1 path-mut acc))
+          ((and (not seen-cmd) (fx= ctrl-depth 0) (fx>= lean-st 3) (not path-mut)
+                (equal st "export PATH=\"$$(dirname \"$$LEAN_BIN\"):$$PATH\""))
+           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil 0 ls1 t acc))
           ((and (not seen-cmd) (fx= ctrl-depth 0) (safe-prefix-stmt-p root st))
-           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil 0 acc))
+           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil 0 ls1 path-mut acc))
           ((and (not seen-cmd) (eq pf 'open))
-           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil (fx+ ctrl-depth 1) acc))
+           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil (fx+ ctrl-depth 1) ls1 path-mut acc))
           ((and (not seen-cmd) (eq pf 'close))
            (if (fx> ctrl-depth 0)
-             (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil (fx- ctrl-depth 1) acc)
+             (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil (fx- ctrl-depth 1) ls1 path-mut acc)
              nil))
           ((and (not seen-cmd) (eq pf 'body) (fx> ctrl-depth 0))
-           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil ctrl-depth acc))
+           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil ctrl-depth ls1 path-mut acc))
           ((and (not seen-cmd) (eq pf 'flat) (fx= ctrl-depth 0))
-           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil 0 acc))
+           (validate-mk-stmts root safe-vars (cdr stmts) has-set-e nil 0 ls1 path-mut acc))
           ((not (fx= ctrl-depth 0)) nil)
           ((has-pipe-or-bg-p st 0 (len st) nil nil nil)
            (if has-set-e (reverse acc) nil))
           (t
            (let* ((parts (split-and-chain st 0 (len st) nil nil nil nil nil))
-                  (vr (validate-and-chain root parts nil)))
+                  (vr (validate-and-chain root path-mut ls1 parts nil)))
              (cond
                ((not (eq (car vr) 'ok)) (if has-set-e (reverse acc) nil))
                ((and (fx> (length parts) 1) (not is-last))
                 (if has-set-e (reverse acc) nil))
                ((and (not has-set-e) (not is-last)) nil)
-               (t (validate-mk-stmts root safe-vars (cdr stmts) has-set-e t 0 (append (reverse (cdr vr)) acc))))))))))
+               (t (validate-mk-stmts root safe-vars (cdr stmts) has-set-e t 0 ls1 path-mut (append (reverse (cdr vr)) acc))))))))))
 
   ;; Normalize leading `./` on repo-relative path tokens inside an allowlisted command segment.
   (def- norm-dot-slash-toks ((toks (list str)) (acc (list str))) -> (list str)
@@ -1005,25 +1331,25 @@
       acc
       (norm-dot-slash-segs (cdr segs) (cons (string-join (norm-dot-slash-toks (s/split-ws (car segs)) nil) " ") acc))))
 
-  ;; Validate recorded non-overridden recipes from scan-makefile into a list of allowlisted command segments.
-  (def- filter-recorded-recipes ((root str) (svars (map str bool)) (tcounts (map str i64)) (recs (list any)) (acc (list str))) -> (list str) !fs-ro
+  ;; Validate recorded non-overridden verify-credited recipes in O(R) via precomputed eligible-rids set.
+  (def- filter-recorded-recipes ((root str) (svars (map str bool)) (eligible-rids (map i64 bool)) (recs (list any)) (acc (list str))) -> (list str) !fs-ro
     (if (null recs)
       (reverse acc)
       (let* ((rec (car recs))
-             (tgts (at rec 0))
+             (rid (at rec 0))
              (ln (at rec 1)))
-        (if (or (any-dup-target-p tgts tcounts) (mk-ignore-err-pfx-p ln 0 (len ln)))
-          (filter-recorded-recipes root svars tcounts (cdr recs) acc)
+        (if (or (not (has eligible-rids rid)) (mk-ignore-err-pfx-p ln 0 (len ln)))
+          (filter-recorded-recipes root svars eligible-rids (cdr recs) acc)
           (let* ((body (strip-mk-recipe-pfx ln 0 (len ln)))
                  (bc (strip-lc body 35 0 (len body) 0 nil))
                  (stmts (split-top-semi bc 0 (len bc) nil nil nil 0 nil nil))
-                 (kept (validate-mk-stmts root svars stmts nil nil 0 nil)))
-            (filter-recorded-recipes root svars tcounts (cdr recs) (append (reverse kept) acc)))))))
+                 (kept (validate-mk-stmts root svars stmts nil nil 0 0 nil nil)))
+            (filter-recorded-recipes root svars eligible-rids (cdr recs) (append (reverse kept) acc)))))))
 
-  ;; Public API: parse raw Makefile content and return validated unconditional allowlisted command segments.
+  ;; Public API: parse raw Makefile content and return validated unconditional allowlisted command segments reachable from .PHONY `verify`.
   (def mkw-extract-recipe-lines ((root str) (mtxt str)) -> (list str) !fs-ro
     (let* ((raw-lines (s/split-lines (s/replace-all mtxt "\r\n" "\n")))
-           (res (scan-makefile raw-lines nil nil nil 0 nil nil nil (map) (map) (map) nil nil nil (map) nil))
+           (res (scan-makefile raw-lines nil nil nil 0 nil nil -1 nil (map) (map) (map) nil nil nil (map) nil (vec 0 (map) (map) (map)) (map)))
            (seen (at res 0))
            (bad (at res 1))
            (pvars (at res 2))
@@ -1031,14 +1357,23 @@
            (used-dbg (at res 4))
            (tcounts (at res 5))
            (recs (at res 6))
+           (rg (at res 7))
+           (phony (at res 8))
+           (n-rids (at rg 0))
+           (rule-prereqs (at rg 1))
+           (tgt-rids (at rg 2))
+           (rule-tgts (at rg 3))
+           (has-verify (and (has tgt-rids "verify") (has phony "verify")))
            (dbg-bad (and used-dbg
                          (or (not (has seen "DB_MOBILE_JOBS_GUARD")) (has bad "DB_MOBILE_JOBS_GUARD")
                              (not (has seen "DB_MOBILE_JOB_VALUES")) (has bad "DB_MOBILE_JOB_VALUES")
                              (not (has seen "DB_MOBILE_TEST_JOBS")) (has bad "DB_MOBILE_TEST_JOBS")))))
-      (if (or pall dbg-bad)
+      (if (or pall dbg-bad (not has-verify))
         nil
-        (let ((svars (build-safe-vars seen bad pvars nil)))
-          (filter-recorded-recipes root svars tcounts recs nil)))))
+        (let* ((svars (build-safe-vars seen bad pvars nil))
+               (reach (compute-verify-reachable rule-prereqs tgt-rids phony))
+               (eligible (build-eligible-rids 0 n-rids rule-tgts tcounts reach phony (map))))
+          (filter-recorded-recipes root svars eligible recs nil)))))
 
   ;; Public API: return newline-joined normalized (`./`-stripped) validated Makefile recipe segments.
   (def mkw-extract-recipe-text ((root str) (mtxt str)) -> str !fs-ro

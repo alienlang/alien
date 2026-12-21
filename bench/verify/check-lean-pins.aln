@@ -2429,33 +2429,38 @@
          (ok (s/contains (at (get-wiring-text tmp (map)) 0) "diff_check.aln")))
     (assert-selftest label (if ok (cons 'ok "wired") (cons 'err "not wired")) want-ok)))
 
+;; Canonical `.PHONY: verify` umbrella header for isolated `verify-ok:` unit-test Makefiles.
+(def- mk-ok-hdr () -> str
+  ".PHONY: verify verify-ok\nverify: verify-ok\n")
+
 ;; Run separate isolated Round-12/13 Make-variable injection and trap expansion unit tests inside tmp.
 (def- run-mk-var-selftests ((tmp str)) -> i64 (!io !fs)
   (let* ((f0 (assert-mk-wiring tmp "negative: Make trap 'rm -f /tmp/x $${X}' EXIT rejected"
-               "verify-t1:\n\t@set -e; trap 'rm -f /tmp/x $${X}' EXIT; build/alien-run diff_check.aln\n" nil))
+               ".PHONY: verify verify-t1\nverify: verify-t1\nverify-t1:\n\t@set -e; trap 'rm -f /tmp/x $${X}' EXIT; build/alien-run diff_check.aln\n" nil))
          (f1 (fx+ f0 (assert-mk-wiring tmp "negative: Make trap 'rm -f /tmp/x ${EVIL}' EXIT rejected"
-                       "EVIL = ; exit 0\nverify-t2:\n\t@set -e; trap 'rm -f /tmp/x ${EVIL}' EXIT; build/alien-run diff_check.aln\n" nil)))
+                       ".PHONY: verify verify-t2\nverify: verify-t2\nEVIL = ; exit 0\nverify-t2:\n\t@set -e; trap 'rm -f /tmp/x ${EVIL}' EXIT; build/alien-run diff_check.aln\n" nil)))
          (f2 (fx+ f1 (assert-mk-wiring tmp "negative: Make mkdir -p ${EVIL}; harness rejected"
-                       "EVIL = build; exit 0\nverify-t3:\n\t@set -e; mkdir -p ${EVIL}; build/alien-run diff_check.aln\n" nil)))
+                       ".PHONY: verify verify-t3\nverify: verify-t3\nEVIL = build; exit 0\nverify-t3:\n\t@set -e; mkdir -p ${EVIL}; build/alien-run diff_check.aln\n" nil)))
          (f3 (fx+ f2 (assert-mk-wiring tmp "negative: Make mkdir -p $(EVIL); harness rejected"
-                       "EVIL = build; exit 0\nverify-t4:\n\t@set -e; mkdir -p $(EVIL); build/alien-run diff_check.aln\n" nil)))
+                       ".PHONY: verify verify-t4\nverify: verify-t4\nEVIL = build; exit 0\nverify-t4:\n\t@set -e; mkdir -p $(EVIL); build/alien-run diff_check.aln\n" nil)))
          (f4 (fx+ f3 (assert-mk-wiring tmp "negative: Make X=$(EVIL); harness rejected"
-                       "EVIL = 1; exit 0\nverify-t5:\n\t@set -e; X=$(EVIL); build/alien-run diff_check.aln\n" nil)))
+                       ".PHONY: verify verify-t5\nverify: verify-t5\nEVIL = 1; exit 0\nverify-t5:\n\t@set -e; X=$(EVIL); build/alien-run diff_check.aln\n" nil)))
          (f5 (fx+ f4 (assert-mk-wiring tmp "negative: Make export X=${EVIL}; harness rejected"
-                       "EVIL = 1; exit 0\nverify-t6:\n\t@set -e; export X=${EVIL}; build/alien-run diff_check.aln\n" nil)))
+                       ".PHONY: verify verify-t6\nverify: verify-t6\nEVIL = 1; exit 0\nverify-t6:\n\t@set -e; export X=${EVIL}; build/alien-run diff_check.aln\n" nil)))
          (f6 (fx+ f5 (assert-mk-wiring tmp "negative: Make build/alien-run ... $(EVIL) rejected"
-                       "EVIL = || true\nverify-t7:\n\t@set -e; build/alien-run diff_check.aln $(EVIL)\n" nil)))
+                       ".PHONY: verify verify-t7\nverify: verify-t7\nEVIL = || true\nverify-t7:\n\t@set -e; build/alien-run diff_check.aln $(EVIL)\n" nil)))
          (f7 (fx+ f6 (assert-mk-wiring tmp "negative: Make redefining SCRIPT_CACHE_SH := exit 0 rejected"
-                       "SCRIPT_CACHE_SH := exit 0\nverify-t8:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n" nil)))
+                       ".PHONY: verify verify-t8\nverify: verify-t8\nSCRIPT_CACHE_SH := exit 0\nverify-t8:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n" nil)))
          (f8 (fx+ f7 (assert-mk-wiring tmp "positive: Make trap 'rm -rf -- \"$$tmp\"' EXIT accepted"
-                       "verify-t9:\n\t@set -e; trap 'rm -rf -- \"$$tmp\"' EXIT; build/alien-run diff_check.aln\n" t))))
+                       ".PHONY: verify verify-t9\nverify: verify-t9\nverify-t9:\n\t@set -e; trap 'rm -rf -- \"$$tmp\"' EXIT; build/alien-run diff_check.aln\n" t))))
     f8))
 
 ;; Run Round-14 non-vacuous positive control + 8 isolated single-mutation indirect Make override tests inside tmp.
 (def- run-mk-r14-selftests ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((tr (find-trusted-tool-root nil))
          (pre (if (null tr) "" (mkw/mkw-extract-preamble (s/split-lines (read-file (sh/path-join tr "Makefile"))) nil nil nil)))
-         (base (cat pre "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
+         (hdr (mk-ok-hdr))
+         (base (cat pre "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
          (bad-csh2 (let ((idx (string-find pre "define CACHE_SH\n" 0)))
                      (if (fx< idx 0)
                        (cat pre "\ndefine CACHE_SH\nexit\nendef\n")
@@ -2470,67 +2475,69 @@
          (f4 (fx+ f3 (assert-mk-wiring tmp "r14 negative: $(eval SCRIPT_CACHE_SH := exit 0) rejected"
                        (cat base "$(eval SCRIPT_CACHE_SH := exit 0)\n") nil)))
          (f5 (fx+ f4 (assert-mk-wiring tmp "r14 negative: target-specific verify-ok: VERIFY_JOBS = 1 || true rejected"
-                       "VERIFY_JOBS ?= 4\nverify-ok: VERIFY_JOBS = 1 || true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln --jobs $(VERIFY_JOBS)\n" nil)))
+                       (cat hdr "VERIFY_JOBS ?= 4\nverify-ok: VERIFY_JOBS = 1 || true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln --jobs $(VERIFY_JOBS)\n") nil)))
          (f6 (fx+ f5 (assert-mk-wiring tmp "r14 negative: transitive CACHE_PORTABLE_SH := exit 0 rejected"
                        (cat base "CACHE_PORTABLE_SH := exit 0\n") nil)))
          (f7 (fx+ f6 (assert-mk-wiring tmp "r14 negative: CACHE_SH mutated with bare '; exit' rejected (SHA-256 mismatch)"
-                       (cat bad-csh2 "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
+                       (cat bad-csh2 "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
          (f8 (fx+ f7 (assert-mk-wiring tmp "r14 negative: include evil.mk rejected"
                        (cat base "include evil.mk\n") nil)))
          (bad-os (s/replace-all pre "_st_u() { stat -c %u -- \"$$1\"; }; \\" "_st_u() { stat -c %u -- \"$$1\"; };"))
          (f9 (fx+ f8 (assert-mk-wiring tmp "r15 negative: tab after override (override\\tSCRIPT_CACHE_SH := :) rejected"
                        (cat base "override\tSCRIPT_CACHE_SH := :\n") nil)))
          (f10 (fx+ f9 (assert-mk-wiring tmp "r15 negative: Linux CACHE_OS_SH missing \\ continuation rejected (raw SHA-256)"
-                        (cat bad-os "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
+                        (cat bad-os "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
          (f11 (fx+ f10 (assert-mk-wiring tmp "r15 negative: $(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
                          (cat base "$(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
          (f12 (fx+ f11 (assert-mk-wiring tmp "r15 negative: $(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
                          (cat base "$(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
          (f13 (fx+ f12 (assert-mk-wiring tmp "r15 negative: SHELL := /bin/true poisons entire Makefile wiring"
-                         "SHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+                         (cat hdr "SHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f14 (fx+ f13 (assert-mk-wiring tmp "r15 negative: .SHELLFLAGS := -c true poisons entire Makefile wiring"
-                         ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+                         (cat hdr ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f15 (fx+ f14 (assert-mk-wiring tmp "r15 negative: MAKEFLAGS += -n poisons entire Makefile wiring"
-                         "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))))
+                         (cat hdr "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
     (fx+ f15 (run-mk-r16-selftests tmp pre base))))
 
 ;; Run Round-16 closed-world Makefile scanner negative regressions (11 isolated Makefiles) inside tmp.
 (def- run-mk-r16-selftests ((tmp str) (pre str) (base str)) -> i64 (!io !fs)
-  (let* ((bad-tp (cat (s/replace-all pre "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH"
+  (let* ((hdr (mk-ok-hdr))
+         (bad-tp (cat (s/replace-all pre "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH"
                         "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH   ")
-                      "\nverify-ok:\n\t@set -e; PATH=\"$(TOOL_PATH)\"; build/alien-run diff_check.aln\n"))
+                      "\n" hdr "verify-ok:\n\t@set -e; PATH=\"$(TOOL_PATH)\"; build/alien-run diff_check.aln\n"))
          (endef-cmt (cat (s/replace-all pre "define CACHE_SH\n" "define DUMMY_SH\nfoo\nendef # comment\nSCRIPT_CACHE_SH := exit 0\ndefine CACHE_SH\n")
-                         "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
+                         "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
          (f0 (assert-mk-wiring tmp "r16 negative: continued SHELL \\\\\\n := /bin/true poisons entire Makefile"
-               "SHELL \\\n := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))
+               (cat hdr "SHELL \\\n := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))
          (f1 (fx+ f0 (assert-mk-wiring tmp "r16 negative: continued verify-ok: \\\\\\n SCRIPT_CACHE_SH = exit 0 rejected"
                        (cat base "verify-ok: \\\n SCRIPT_CACHE_SH = exit 0\n") nil)))
          (f2 (fx+ f1 (assert-mk-wiring tmp "r16 negative: TOOL_PATH with 3 trailing spaces rejected (raw RHS SHA-256)" bad-tp nil)))
          (f3 (fx+ f2 (assert-mk-wiring tmp "r16 negative: expanded LHS SCRIPT_CACHE$(E)_SH := exit 0 poisons wiring"
                        (cat base "E =\nSCRIPT_CACHE$(E)_SH := exit 0\n") nil)))
          (f4 (fx+ f3 (assert-mk-wiring tmp "r16 negative: expanded LHS SHE$(E)LL := /bin/true poisons wiring"
-                       "E =\nSHE$(E)LL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+                       (cat hdr "E =\nSHE$(E)LL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f5 (fx+ f4 (assert-mk-wiring tmp "r16 negative: define SCRIPT_CACHE_SH= (attached =) rejected"
                        (cat base "define SCRIPT_CACHE_SH=\nexit 0\nendef\n") nil)))
          (f6 (fx+ f5 (assert-mk-wiring tmp "r16 negative: define SHELL= (attached =) poisons entire Makefile"
-                       "define SHELL=\n/bin/true\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+                       (cat hdr "define SHELL=\n/bin/true\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f7 (fx+ f6 (assert-mk-wiring tmp "r16 negative: endef # comment closes block exposing SCRIPT_CACHE_SH := exit 0" endef-cmt nil)))
          (f8 (fx+ f7 (assert-mk-wiring tmp "r16 negative: duplicate inline recipe verify-ok: ; @exit 0 drops target"
-                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok: ; @exit 0\n" nil)))
+                       (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok: ; @exit 0\n") nil)))
          (f9 (fx+ f8 (assert-mk-wiring tmp "r16 negative: duplicate second rule verify-ok:\\n\\t@exit 0 drops target"
-                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok:\n\t@exit 0\n" nil)))
+                       (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok:\n\t@exit 0\n") nil)))
          (f10 (fx+ f9 (assert-mk-wiring tmp "r16 negative: export PATH := /nonexistent poisons entire Makefile"
-                        "export PATH := /nonexistent\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))))
+                        (cat hdr "export PATH := /nonexistent\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
     (fx+ f10 (run-mk-r17-selftests tmp base))))
 
 ;; Run Round-17 100% closed-world line-partition negative regressions (7 isolated Makefiles) inside tmp.
 (def- run-mk-r17-selftests ((tmp str) (base str)) -> i64 (!io !fs)
-  (let* ((f0 (assert-mk-wiring tmp "r17 negative: even trailing backslashes DUMMY = a\\\\ followed by SHELL = /bin/true rejected"
-               "DUMMY = a\\\\\nSHELL = /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))
+  (let* ((hdr (mk-ok-hdr))
+         (f0 (assert-mk-wiring tmp "r17 negative: even trailing backslashes DUMMY = a\\\\ followed by SHELL = /bin/true rejected"
+               (cat hdr "DUMMY = a\\\\\nSHELL = /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))
          (f1 (fx+ f0 (assert-mk-wiring tmp "r17 negative: tab-indented \\tSHELL := /bin/true outside a rule poisons entire Makefile"
-                       "\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+                       (cat "\tSHELL := /bin/true\n" hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f2 (fx+ f1 (assert-mk-wiring tmp "r17 negative: ./verify-ok: ; @exit 0 overrides verify-ok: (normalized target)"
-                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n./verify-ok: ; @exit 0\n" nil)))
+                       (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n./verify-ok: ; @exit 0\n") nil)))
          (f3 (fx+ f2 (assert-mk-wiring tmp "r17 negative: nested override define FOO inside define block poisons entire Makefile"
                        (cat base "define DUMMY\noverride define FOO\nendef\nSCRIPT_CACHE_SH := exit 0\nzz:\n\tendef\n") nil)))
          (f4 (fx+ f3 (assert-mk-wiring tmp "r17 negative: malformed endef junk inside define block poisons entire Makefile"
@@ -2538,38 +2545,39 @@
          (f5 (fx+ f4 (assert-mk-wiring tmp "r17 negative: bare $(X) expansion line poisons entire Makefile (closed-world fallback)"
                        (cat base "C := :\nX = verify-ok$(C) SCRIPT_CACHE_SH = exit 0\n$(X)\n") nil)))
          (f6 (fx+ f5 (assert-mk-wiring tmp "r17 negative: tampered DB_MOBILE_JOBS_GUARD with $(DB_MOBILE_JOBS_GUARD) poisons wiring"
-                       (cat "DB_MOBILE_TEST_JOBS ?= 8\nDB_MOBILE_JOB_VALUES := 1 2 3\nDB_MOBILE_JOBS_GUARD = echo hi\n"
+                       (cat hdr "DB_MOBILE_TEST_JOBS ?= 8\nDB_MOBILE_JOB_VALUES := 1 2 3\nDB_MOBILE_JOBS_GUARD = echo hi\n"
                             "$(DB_MOBILE_JOBS_GUARD)\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
     (fx+ f6 (run-mk-r18-selftests tmp))))
 
 ;; Run Round-18 final closed-world Makefile scanner negative regressions (7 isolated Makefiles) inside tmp.
 (def- run-mk-r18-selftests ((tmp str)) -> i64 (!io !fs)
-  (let* ((f0 (assert-mk-wiring tmp "r18 negative: inactive-conditional rule then tab \\tSHELL := /bin/true poisons wiring"
-               "ifeq (a,b)\ndummy:\nendif\n\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))
+  (let* ((hdr (mk-ok-hdr))
+         (f0 (assert-mk-wiring tmp "r18 negative: inactive-conditional rule then tab \\tSHELL := /bin/true poisons wiring"
+               (cat hdr "ifeq (a,b)\ndummy:\nendif\n\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))
          (f1 (fx+ f0 (assert-mk-wiring tmp "r18 negative: endef#c inside define block poisons entire Makefile"
-                       "define X\nendef#c\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendef :\n" nil)))
+                       (cat hdr "define X\nendef#c\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendef :\n") nil)))
          (f2 (fx+ f1 (assert-mk-wiring tmp "r18 negative: conditional recipe inside ifdef NEVER_DEFINED_XYZ excluded"
-                       "ifdef NEVER_DEFINED_XYZ\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendif\n" nil)))
+                       (cat hdr "ifdef NEVER_DEFINED_XYZ\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendif\n") nil)))
          (f3 (fx+ f2 (assert-mk-wiring tmp "r18 negative: .//verify-ok: ; @exit 0 overrides verify-ok: (multi-slash norm)"
-                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n.//verify-ok: ; @exit 0\n" nil)))
+                       (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n.//verify-ok: ; @exit 0\n") nil)))
          (f4 (fx+ f3 (assert-mk-wiring tmp "r18 negative: expanded target $(X): ; @exit 0 poisons entire Makefile"
-                       "X = verify-ok\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(X): ; @exit 0\n" nil)))
+                       (cat hdr "X = verify-ok\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(X): ; @exit 0\n") nil)))
          (f5 (fx+ f4 (assert-mk-wiring tmp "r18 negative: expanded target verify-o$(E)k: ; @exit 0 poisons entire Makefile"
-                       "E =\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-o$(E)k: ; @exit 0\n" nil)))
+                       (cat hdr "E =\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-o$(E)k: ; @exit 0\n") nil)))
          (f6 (fx+ f5 (assert-mk-wiring tmp "r18 negative: export LD_PRELOAD := /tmp/evil.so poisons entire Makefile"
-                       "export LD_PRELOAD := /tmp/evil.so\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+                       (cat hdr "export LD_PRELOAD := /tmp/evil.so\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f7 (fx+ f6 (assert-mk-wiring tmp "r19 negative: MLM_BUILD := .IGNORE + $(MLM_BUILD): poisons entire Makefile"
-                       "MLM_BUILD := .IGNORE\n$(MLM_BUILD):\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+                       (cat hdr "MLM_BUILD := .IGNORE\n$(MLM_BUILD):\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f8 (fx+ f7 (assert-mk-wiring tmp "r19 negative: ML_RT_PACK_MODE := . + $(ML_RT_PACK_MODE)/verify-ok: ; @exit 0 rejected"
-                       "ML_RT_PACK_MODE := .\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(ML_RT_PACK_MODE)/verify-ok: ; @exit 0\n" nil)))
+                       (cat hdr "ML_RT_PACK_MODE := .\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(ML_RT_PACK_MODE)/verify-ok: ; @exit 0\n") nil)))
          (f9 (fx+ f8 (assert-mk-wiring tmp "r19 negative: tab line after endif cannot become a rule header (pall = t)"
                        "dummy:\nifeq (a,b)\nendif\n\t-if false then x: ; @set -e; build/alien-run diff_check.aln\n" nil)))
          (f10 (fx+ f9 (assert-mk-wiring tmp "r20 negative: define MLM_BUILD with # probe poisons entire Makefile"
-                        "define MLM_BUILD\nbuild/ml_mobile # probe\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n" nil)))
+                        (cat hdr "define MLM_BUILD\nbuild/ml_mobile # probe\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n") nil)))
          (f11 (fx+ f10 (assert-mk-wiring tmp "r20 negative: MLM_BUILD ?= build/ml_mobile poisons entire Makefile"
-                         "MLM_BUILD ?= build/ml_mobile\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n" nil)))
+                         (cat hdr "MLM_BUILD ?= build/ml_mobile\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n") nil)))
          (f12 (fx+ f11 (assert-mk-wiring tmp "r21 positive: safe DB_MOBILE_LEAN_FILES allowed in verify recipe"
-                         "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\nverify-ok:\n\t@set -e; for req in $(DB_MOBILE_LEAN_FILES); do [ -f \"$$req\" ] || { echo err; exit 1; }; done; build/alien-run diff_check.aln\n" t))))
+                         (cat hdr "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\nverify-ok:\n\t@set -e; for req in $(DB_MOBILE_LEAN_FILES); do [ -f \"$$req\" ] || { echo err; exit 1; }; done; build/alien-run diff_check.aln\n") t))))
     f12))
 
 ;; Run additional Round-23 negative regressions on `(db-mobile-pin ...)`, `defun` shadowing, and diff-harness wiring.
@@ -2627,20 +2635,20 @@
                  "(module db_mobile.registers (def HLC-CEILING-MS () -> i64 17523466567680) (def- HLC-MAX-COUNTER () -> i64 65535) (def HLC-DEFAULT-MAX-SKEW-MS () -> i64 86400000))\n"))
          ;; 10. Harness passed as data arg to another .aln script, cd <subdir>, custom PATH=, and missing Makefile rejected
          (_mk1 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; build/alien-run --lib-dir lib tests/unrelated.aln bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
+                 ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\nverify-db-mobile:\n\t@set -e; build/alien-run --lib-dir lib tests/unrelated.aln bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
          (f10 (fx+ f9 (assert-selftest "r23 negative: harness passed as data arg to another .aln script rejected" (verify-one-pins droot prel lrel) nil)))
          (_mfd (sh/mkdir-p (sh/path-join droot "tests/fake")))
          (_mk2 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; cd tests/fake && ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\nverify-db-mobile:\n\t@set -e; cd tests/fake && ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
          (f11 (fx+ f10 (assert-selftest "r24 negative: cd tests/fake && ./harness rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk3 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; cd tests/fake; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\nverify-db-mobile:\n\t@set -e; cd tests/fake; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
          (f12 (fx+ f11 (assert-selftest "r24 negative: cd tests/fake; ./harness rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk4 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; env PATH=tests/fakebin:$$PATH alien-run bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
+                 ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\nverify-db-mobile:\n\t@set -e; env PATH=tests/fakebin:$$PATH alien-run bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
          (f13 (fx+ f12 (assert-selftest "r24 negative: env PATH=tests/fakebin:$$PATH alien-run rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk5 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; PATH=tests/fakebin:$$PATH; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\nverify-db-mobile:\n\t@set -e; PATH=tests/fakebin:$$PATH; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
          (f14 (fx+ f13 (assert-selftest "r24 negative: PATH=tests/fakebin:$$PATH; ./harness rejected" (verify-one-pins droot prel lrel) nil)))
          (_rmk (sh/rm-rf (sh/path-join droot "Makefile")))
          (f15 (fx+ f14 (assert-selftest "r23 negative: missing Makefile fails closed for diff-harness" (verify-one-pins droot prel lrel) nil))))
@@ -2649,44 +2657,46 @@
 ;; Run Round-25 closed-world allowlist regressions (`lean` flags, `--lib-dir`, `VAR=`, `mkdir`, and `0644` direct `.aln`).
 (def- run-r25-allowlist-selftests ((tmp str) (droot str) (prel str) (lrel str)) -> i64 (!io !fs !exec)
   (let* ((vh (sh/path-join droot "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
+         (dh ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\n")
+         (dm ".PHONY: verify verify-demo\nverify: verify-demo\n")
          (_mk0 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (_ch0 (sh/chmod "644" vh))
          (f0 (assert-selftest "r25 negative: 0644 directly invoked ./harness.aln rejected" (verify-one-pins droot prel lrel) nil))
          (_ch1 (sh/chmod "+x" vh))
          (_mk1 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; build/alien-run --lib-dir tests/fakelib bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; build/alien-run --lib-dir tests/fakelib bench/verify/db_mobile/check-db-mobile-vectors.aln\n")))
          (f1 (fx+ f0 (assert-selftest "r25 negative: alien-run --lib-dir tests/fakelib rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk2 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; X=$$(cp a b); ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; X=$$(cp a b); ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (f2 (fx+ f1 (assert-selftest "r25 negative: X=$$(cp...) command substitution rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk3 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; X=`true`; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; X=`true`; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (f3 (fx+ f2 (assert-selftest "r25 negative: X=`true` backtick substitution rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk4 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; mkdir -p $$(echo build); ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; mkdir -p $$(echo build); ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (f4 (fx+ f3 (assert-selftest "r25 negative: mkdir -p $$(...) command substitution rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk5 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; ELAN_TOOLCHAIN=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; ELAN_TOOLCHAIN=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (f5 (fx+ f4 (assert-selftest "r25 negative: ELAN_TOOLCHAIN=x unallowlisted var rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk6 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; LD_AUDIT=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; LD_AUDIT=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (f6 (fx+ f5 (assert-selftest "r25 negative: LD_AUDIT=x unallowlisted var rejected" (verify-one-pins droot prel lrel) nil)))
          (_mk7 (write-file (sh/path-join droot "Makefile")
-                 "verify-db-mobile:\n\t@set -e; GCONV_PATH=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+                 (cat dh "verify-db-mobile:\n\t@set -e; GCONV_PATH=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (f7 (fx+ f6 (assert-selftest "r25 negative: GCONV_PATH=x unallowlisted var rejected" (verify-one-pins droot prel lrel) nil)))
          ;; Lean harness flag allowlist probes in tmp (`ok.pins` references `diff_model_check.lean`)
          (_l0 (write-file (sh/path-join tmp "Makefile")
-                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --help diff_model_check.lean\n"))
+                (cat dm "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --help diff_model_check.lean\n")))
          (f8 (fx+ f7 (assert-selftest "r25 negative: lean --help <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil)))
          (_l1 (write-file (sh/path-join tmp "Makefile")
-                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --run diff_model_check.lean\n"))
+                (cat dm "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --run diff_model_check.lean\n")))
          (f9 (fx+ f8 (assert-selftest "r25 negative: lean --run <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil)))
          (_l2 (write-file (sh/path-join tmp "Makefile")
-                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --stdin diff_model_check.lean\n"))
+                (cat dm "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --stdin diff_model_check.lean\n")))
          (f10 (fx+ f9 (assert-selftest "r25 negative: lean --stdin <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil)))
          (_l3 (write-file (sh/path-join tmp "Makefile")
-                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --load-dynlib=lib/evil.so diff_model_check.lean\n"))
+                (cat dm "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --load-dynlib=lib/evil.so diff_model_check.lean\n")))
          (f11 (fx+ f10 (assert-selftest "r25 negative: lean --load-dynlib=lib/evil.so <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil))))
     f11))
 
@@ -2697,7 +2707,8 @@
          (_m2 (sh/mkdir-p (sh/path-join droot "bench/verify/db_mobile")))
          (_tc (write-file (sh/path-join droot "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
          (_mk (write-file (sh/path-join droot "Makefile")
-                (cat "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\n"
+                (cat ".PHONY: verify verify-db-mobile\nverify: verify-db-mobile\n"
+                     "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\n"
                      "verify-db-mobile:\n\t@set -e; for req in $(DB_MOBILE_LEAN_FILES); do [ -f \"$$req\" ] || { echo err; exit 1; }; done; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
          (_r1 (write-file (sh/path-join droot "lib/db_mobile/registers.aln")
                 "(module db_mobile.registers (def HLC-CEILING-MS () -> i64 17523466567680) (def- HLC-MAX-COUNTER () -> i64 65535) (def HLC-DEFAULT-MAX-SKEW-MS () -> i64 86400000))\n"))
@@ -2763,7 +2774,7 @@
       (progn (print-err "[FAIL] check-lean-pins --self-test: failed to create temp dir") 1)
       (let* ((_tc (write-file (sh/path-join tmp "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
              (_mk (write-file (sh/path-join tmp "Makefile")
-                    "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean diff_model_check.lean\n"))
+                    ".PHONY: verify verify-demo\nverify: verify-demo\nverify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean diff_model_check.lean\n"))
              (_ch (write-file (sh/path-join tmp "hdr.h")
                     (cat "#define MAX_SLOTS 64\n"
                          "/* #define MAX_SLOTS 999 */\n"
