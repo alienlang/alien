@@ -2267,7 +2267,8 @@
                   (fx= (xa-air-opt-st-count-callee fc "lp_fix") 1))))
     (append (xa-air-opt-licm-st-fails
               (list (xa-air-opt-licm-st-check ok "c3-sl-fix-imm-loop-guards")
-                    (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4c-ok-p) "lvf-w4c-hoist-cap-multimask-slim-a64-wasm-tagged"))
+                    (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4c-ok-p) "lvf-w4c-hoist-cap-multimask-slim-a64-wasm-tagged")
+                    (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4d-ok-p) "lvf-w4d-invload-exact8-inline-a64-wasm"))
               nil)
       (append (xa-air-opt-core-guards-selftest) (xa-air-opt-r2-selftest)))))
 
@@ -2864,10 +2865,8 @@
                          "rt_fma_soft_f32" '(4)) "rt_fma_soft_f64" '(5))))
     (put (put (map) "nogc" (map)) "fns" infos)))
 
-;; [Wave-4C] Verify single-arm 256-bit `lv-avx2` (no `_lp2`/`_vb2`), 4-mask shared-load `v.movemask`,
-;; preheader splat hoisting capped at <= 8 with left-to-right tie stability (`tie9!`), untyped tagged-fixnum
-;; `lim=56` + `lvf_b3` shift fold, non-silent zero x86-64 wide-SIMD fallback (`xa-be-x64-ra-remat-ipra-on`) on
-;; high-pressure 10-param multi-broadcast (`splat10hi!` & `cap10!`), and zero-fallback AArch64 + Wasm32 2x128 legalization.
+;; [Wave-4C] Verify single-arm 256-bit `lv-avx2`, 4-mask shared-load `v.movemask`, <=8 splat hoist (`tie9!`),
+;; tagged-fixnum `lim=56` fold, and zero wide-SIMD fallback across x86-64 (`splat10hi!`/`cap10!`), AArch64, and Wasm32.
 (def xa-air-opt-lvf-w4c-ok-p () -> bool
   (let* ((src (cat
                 "(def m4! ((i i64) (n i64) (a &f32-vec) (out !i64-vec) (m0 i64) (m1 i64) (m2 i64) (m3 i64)\n"

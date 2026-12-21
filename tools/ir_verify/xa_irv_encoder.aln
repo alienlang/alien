@@ -458,7 +458,7 @@
       (xav-gen-cross 276 (list r r r '(0 1 85 170 255)))
       (xav-gen-cross 277 rrr)
       (xav-gen-cross 278 (list r r r '(0 7 8 15)))
-      ;; Wave-4B f32/f64 cmp/blend/movemask opcodes 393..404 (SSE/AVX2/AVX-512)
+      ;; Wave-4B/4D f32/f64 cmp/blend/movemask/vfmadd132 opcodes 393..404, 406..409 (SSE/AVX2/AVX-512)
       (xav-gen-cross 393 (list r r r '(0 1 2 14 31)))
       (xav-gen-cross 394 (list r r r '(0 7 8 15)))
       (xav-gen-cross 395 (list r r r '(0 7 8 15)))
@@ -468,7 +468,7 @@
       (xav-gen-cross 399 (list r r '(0 1 14 31)))
       (xav-gen-cross 400 (list r r '(0 1 14 31)))
       (xav-gen-cross 401 (list r)) (xav-gen-cross 402 (list r))
-      (xav-gen-cross 403 (list r)) (xav-gen-cross 404 (list r))
+      (xav-gen-cross 403 (list r)) (xav-gen-cross 404 (list r)) (xav-gen-cross 406 rrr) (xav-gen-cross 407 rrr) (xav-gen-cross 408 rrr) (xav-gen-cross 409 rrr)
       (append '((227) (228) (229) (230) (231) (232) (233) (234) (237) (243) (244))))))
 
 ;; Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
