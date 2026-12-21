@@ -1140,62 +1140,62 @@
                (ne (list (car ls) (cdr ls) nhi (if (null old) (list b) (cons b (nth 3 old))))))
           (xa-air-opt-l-lut-collect (cdr bids) h body largs fx av-m (put grp gk ne)))))))
 ;; Versions one natural loop header `h` for KnownBits/mask-bounded LUT/mutvec bounds checks, returning `new-fn` or nil.
-(def- xa-air-opt-l-lut-try-hdr (h fn (fx vec) av-m)
+(def- xa-air-opt-l-lut-try-hdr (h fn (fx vec) av-m (cold-fb bool))
   (let* ((blocks (vec-ref fx 0)) (preds-m (vec-ref fx 3)) (latches (get (vec-ref fx 6) h))
          (body (xa-air-opt-licm-body-wl latches (put (map) h t) preds-m (vec-ref fx 7)))
          (bids (xa-air-opt-licm-body-order (vec-ref fx 4) body nil))
          (outs (xa-air-opt-licm-outside-preds (get preds-m h) body nil)) (hname (xa-air-blk-name (vec-ref blocks h)))
-         (pre (if (and (pairp outs) (null (cdr outs))) (car outs) nil)))
-    (if (or (null pre) (fx> (xa-list-len bids) 160) (fx>= (string-find hname "_lut" 0) 0)
-            (not (xa-air-opt-l-lut-body-safe-p bids blocks body fx av-m (xa-air-opt-fn-raw-call-p fn)))) nil
+         (pre (if (and (pairp outs) (null (cdr outs))) (car outs) nil))
+         (ge0-m (if (null pre) nil (xa-air-opt-l-lut-hdr-ge0 h body fx 12 (map)))))
+    (if (or (null pre) (fx> (xa-list-len bids) (if cold-fb 320 160)) (fx>= (string-find hname "_lut" 0) 0)
+            (not (xa-air-opt-l-lut-body-safe-p bids blocks body fx av-m ge0-m (xa-air-opt-fn-raw-call-p fn)))) nil
       (let* ((lp (vec h body bids (car latches) pre hname nil nil)) (rg (xa-air-opt-loop-region lp fx))
              (defs (xa-air-opt-loop-defs (cdr rg) blocks (map)))
-             (out-us (map-keys (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (car rg) defs (map)))))
-        (if (not (null out-us)) nil
+             (out-us (map-keys (xa-air-opt-loop-out-uses blocks 0 (vec-len blocks) (car rg) defs (map))))
+             (lc (cond ((null out-us) (cons (map) (map))) (cold-fb (xa-air-opt-loop-lcssa-multi-ex lp fx rg defs (map) t)) (t 'no))))
+        (if (eq lc 'no) nil
           (let* ((largs (xa-air-opt-licm-edge-args latches blocks hname nil))
                  (grp (xa-air-opt-l-lut-collect bids h body largs fx av-m (map)))
                  (sm-p (and (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
                             (fx<= (xa-list-len bids) 16) (xa-air-opt-l-lut-small-p bids blocks 0 120)))
                  (gs (xa-air-opt-l-lut-pick-groups (map-keys grp) grp nil 0 0 2 (if sm-p 2 3))))
             (if (null gs) nil
-              (let* ((ck-bids (xa-air-opt-l-lut-all-bids gs nil)) (dk (xa-air-opt-loop-disp lp fx (map)))
+              (let* ((rm (car lc)) (ck-bids (xa-air-opt-l-lut-all-bids gs nil)) (dk (xa-air-opt-loop-disp lp fx (cdr lc)))
                      (am (vec-ref dk 2)) (ms0 (xa-air-opt-loop-ms (vec-ref dk 3)))
                      (ok (xa-air-opt-l-lut-emit-conds gs am ms0 nil fx))
-                     (cl (xa-air-opt-loop-clone (xa-air-opt-loop-cur-blks (cdr rg) (map) blocks nil) fx "_lut" (vec-ref (cdr ok) 1)))
+                     (cl (xa-air-opt-loop-clone (xa-air-opt-loop-cur-blks (cdr rg) rm blocks nil) fx "_lut" (vec-ref (cdr ok) 1)))
                      (bmap (vec-ref cl 1)) (cblks (xa-air-opt-loop-force (vec-ref cl 0) ck-bids blocks bmap 1))
                      (fh (get bmap hname)) (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil))
-                     (dterm (xa-air-mk-term "br"
-                              (list (car ok) (xa-air-bref fh dps) (xa-air-bref hname dps)) nil nil))
+                     (dterm (xa-air-mk-term "br" (list (car ok) (xa-air-bref fh dps) (xa-air-bref hname dps)) nil nil))
                      (dblk (xa-air-opt-loop-disp-blk dk (cdr ok) dterm))
-                     (nfn (xa-air-opt-loop-assemble fn fx lp (map) (cons dblk cblks) (vec-ref dk 0))))
+                     (nfn (xa-air-opt-loop-assemble fn fx lp (if cold-fb (xa-air-opt-l-lut-mark-cold bids blocks rm) rm) (cons dblk cblks) (vec-ref dk 0))))
                 (if (xa-air-opt-loop-fn-ok-p nfn) nfn nil)))))))))
 ;; Walks loop headers trying LUT versioning; canonicalizes an entry header (block 0) on demand.
-(def- xa-air-opt-l-lut-loop-hdrs (hdrs fn fx av-m)
+(def- xa-air-opt-l-lut-loop-hdrs (hdrs fn fx av-m (cold-fb bool))
   (if (null hdrs) nil
     (let ((h (car hdrs)))
       (if (fx= h 0)
         (let* ((fn1 (xa-air-opt-loop-canon-entry fn fx)) (fx1 (xa-air-opt-loop-fcx fn1)))
           (if (null fx1) nil
             (let* ((av1 (xa-air-opt-l-run-kb-av (vec-ref fx1 0) (vec-ref fx1 1) (vec-ref fx1 2)))
-                   (r (xa-air-opt-l-lut-try-hdr 1 fn1 fx1 av1)))
-              (if (not (null r)) r (xa-air-opt-l-lut-loop-hdrs (cdr hdrs) fn fx av-m)))))
-        (let ((r (xa-air-opt-l-lut-try-hdr h fn fx av-m)))
-          (if (not (null r)) r (xa-air-opt-l-lut-loop-hdrs (cdr hdrs) fn fx av-m)))))))
-;; `-O2` KnownBits-bounded LUT loop versioning.
-(def xa-air-opt-l-lut-bce-fn (fn)
+                   (r (xa-air-opt-l-lut-try-hdr 1 fn1 fx1 av1 cold-fb)))
+              (if (not (null r)) r (xa-air-opt-l-lut-loop-hdrs (cdr hdrs) fn fx av-m cold-fb)))))
+        (let ((r (xa-air-opt-l-lut-try-hdr h fn fx av-m cold-fb)))
+          (if (not (null r)) r (xa-air-opt-l-lut-loop-hdrs (cdr hdrs) fn fx av-m cold-fb)))))))
+;; `-O2` KnownBits-bounded LUT loop versioning (`cold-fb` marks original slow fallback blocks cold for post-DSB loops).
+(def xa-air-opt-l-lut-bce-ex-fn (fn (cold-fb bool))
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)))
-    (if (or (fx< nb 3) (fx> nb 250) (null blkidx) (not (xa-air-opt-loop-enabled-p fn))
-            (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
-            (xa-air-opt-has-handler-p blocks 0 nb)
+    (if (or (fx< nb 3) (fx> nb (if cold-fb 384 250)) (null blkidx) (not (xa-air-opt-loop-enabled-p fn))
+            (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) (xa-air-opt-has-handler-p blocks 0 nb)
             (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks)
             (not (xa-air-opt-bw-has-checks-p blocks 0 (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size") 3 2))))
       fn
-      (let ((fx (xa-air-opt-loop-fcx fn)))
-        (if (null fx) fn
-          (let* ((av-m (xa-air-opt-l-run-kb-av (vec-ref fx 0) (vec-ref fx 1) (vec-ref fx 2)))
-                 (hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil))
-                 (r (xa-air-opt-l-lut-loop-hdrs hdrs fn fx av-m)))
-            (if (null r) fn (xa-air-opt-l-fn-core r))))))))
+      (let* ((fx (xa-air-opt-loop-fcx fn))
+             (r (if (null fx) nil (xa-air-opt-l-lut-loop-hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx
+                                    (xa-air-opt-l-run-kb-av (vec-ref fx 0) (vec-ref fx 1) (vec-ref fx 2)) cold-fb))))
+        (if (null r) fn (xa-air-opt-l-fn-core r))))))
+;; Default `-O2` KnownBits-bounded LUT loop versioning wrapper.
+(def xa-air-opt-l-lut-bce-fn (fn) (xa-air-opt-l-lut-bce-ex-fn fn nil))
 ;; Pre-loop `-O2` AIR-L passes (branchless `f64-abs`, KB double-bounds-check fusion, KB LUT loop versioning).
 (def xa-air-opt-l-o2-pre (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
