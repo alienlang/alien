@@ -115,6 +115,7 @@
     (u8-vec-set-u16 t)
     (u8-vec-set-u32 t)
     (u8-vec-set-u56 t)
+    (u8-vec-set-u64 t)
     (u8-vec-copy t)
     (u8-vec-fill t)
     (u8-vec-eq-range t)

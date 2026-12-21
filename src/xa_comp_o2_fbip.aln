@@ -287,7 +287,7 @@
                          ((equal hn "reverse") (fxor m1 16))
                          ((or (equal hn "i64-vec-set") (equal hn "vec-set") (equal hn "f64-vec-set")
                             (equal hn "f32-vec-set") (equal hn "i32-vec-set") (equal hn "u8-vec-set")
-                            (equal hn "u8-vec-set-u16") (equal hn "u8-vec-set-u32") (equal hn "u8-vec-set-u56")
+                            (equal hn "u8-vec-set-u16") (equal hn "u8-vec-set-u32") (equal hn "u8-vec-set-u56") (equal hn "u8-vec-set-u64")
                             (equal hn "f64-vec-axpy"))
                           (fxor m1 4))
                          (t m1))))
@@ -458,7 +458,7 @@
               ((equal argc 3)
                (xa-str-in hn "i64-vec-set" "vec-set" "f64-vec-set" "f64-vec-axpy"
                  "f32-vec-set" "i32-vec-set" "u8-vec-set"
-                 "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"))
+                 "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56" "u8-vec-set-u64"))
               (t nil))))))))
 
 ;; Validates and pushes `cond` tests (non-tail) and clause bodies onto the FBIP flat-vector linearity stack.
@@ -550,7 +550,7 @@
          ((not (equal (xa-list-len args) 3)) nil)
          ((or (equal op "i64-vec-set") (equal op "vec-set") (equal op "f64-vec-set")
             (equal op "f32-vec-set") (equal op "i32-vec-set") (equal op "u8-vec-set") (equal op "u8-vec-set-u16")
-            (equal op "u8-vec-set-u32") (equal op "u8-vec-set-u56"))
+            (equal op "u8-vec-set-u32") (equal op "u8-vec-set-u56") (equal op "u8-vec-set-u64"))
           (let ((tgt (car args)) (a1 (nth 1 args)) (a2 (nth 2 args)))
             (if (xa-o2-is-var-p tgt active)
               (list 1 (list a1 a2) no-act)
@@ -590,7 +590,7 @@
            (if (and (symbolp hd)
                     (or (equal (str hd) fname)
                         (xa-str-in (xa-bi-name (str hd)) "vec-set" "i64-vec-set" "f64-vec-set" "f32-vec-set"
-                          "i32-vec-set" "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
+                          "i32-vec-set" "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56" "u8-vec-set-u64"
                           "f64-vec-axpy" "put")))
              nil
              (xa-o2-vlin-term-exit-ok-p (xa-append-fast (cdr e) (if (pairp hd) (cons hd rem) rem)) fname))))))))

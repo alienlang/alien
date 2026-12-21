@@ -2402,7 +2402,7 @@
            (un (cat "uiv2_" pn)) (sn (cat "uiv2s_" pn))
            (i1 (xa-air-mk-i2 sn "i64" "l.shl" (xa-air-vop un) '(imm-i 3))))
       (xa-air-uiv2-build-sel (cdr sel) (put pos-m pos (cons pn un)) (put nm-m pn un) (put shl-m pn sn) (cons i1 prep)
-        (if is60 (put f60-m un is60) f60-m)))))
+        (put f60-m un (if is60 is60 'f61))))))
 ;; Replaces selected `val (fix)` parameters in header parameter list `ps` with unboxed `i64` params.
 (def- xa-air-uiv2-rw-ps (ps (j i64) sel-pos acc)
   (if (null ps) (reverse acc)
@@ -2437,7 +2437,7 @@
            (f1 (xa-air-opt-fresh-var "uiv2xs_" tid valtbl)) (sn (car f1))
            (f2 (xa-air-opt-fresh-var "uiv2xv_" (cdr f1) valtbl)) (vn (car f2))
            (i1 (xa-air-mk-i2 sn "i64" "l.shl" (xa-air-vop un) '(imm-i 3)))
-           (i2 (xa-air-mk-inst (list (list vn "val")) "l.fix.word" (list (xa-air-vop sn)) nil nil (list (list "tag0" t)))))
+           (i2 (xa-air-mk-inst (list (list vn "val")) "l.fix.word" (list (xa-air-vop sn)) (list "fix") nil (list (list "tag0" t)))))
       (xa-air-uiv2-blk-mat (cdr used-ls) sel-nm valtbl (cdr f2) (cons i2 (cons i1 prep)) (put lsub pn (xa-air-vop vn))))))
 ;; Applies local substitution map `lsub` to every instruction in list `insts`.
 (def- xa-air-uiv2-subst-ilist (insts lsub acc)
@@ -2614,11 +2614,11 @@
 (def- xa-air-r8-build-rm (ps (idx i64) (blks vec) (nb i64) self lpres in-m prep rm)
   (if (null ps) rm
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (ok (xa-air-r8-fixed-pvec-p (xa-air-v-param-facts p)))
-           (pr (if (and ok (null prep)) (xa-air-r8-gfp-prep blks nb self lpres in-m) prep)))
-      (if (and (not (null pr)) (null (nth 0 pr)) (null (nth 1 pr))) rm
-        (let* ((cm (if ok (xa-air-r8-gfp-loop (nth 0 pr) (nth 1 pr) (nth 3 pr) (put (nth 2 pr) pn t) idx 32) nil))
-               (rm1 (if (and (not (null cm)) (fx> (map-len cm) 1)) (xa-air-r8-fill-rm (map-keys cm) pn rm) rm)))
-          (xa-air-r8-build-rm (cdr ps) (fx+ idx 1) blks nb self lpres in-m pr rm1))))))
+           (pr (if (and ok (null prep)) (xa-air-r8-gfp-prep blks nb self lpres in-m) prep)) (rm0 (if ok (put rm pn pn) rm))
+           (rm1 (if (or (not ok) (null pr) (and (null (nth 0 pr)) (null (nth 1 pr)))) rm0
+                  (let ((cm (xa-air-r8-gfp-loop (nth 0 pr) (nth 1 pr) (nth 3 pr) (put (nth 2 pr) pn t) idx 32)))
+                    (if (and (not (null cm)) (fx> (map-len cm) 1)) (xa-air-r8-fill-rm (map-keys cm) pn rm0) rm0)))))
+      (xa-air-r8-build-rm (cdr ps) (fx+ idx 1) blks nb self lpres in-m pr rm1))))
 ;; Count `(l.load i64 v 3)` occurrences per root `R` (`rm[v] == R`) and track derived (`v != R`) roots.
 (def- xa-air-r8-lrcse-cnt-blks ((blks vec) (b i64) (nb i64) (i i64) rm cnt-m drv-m)
   (if (fx>= b nb) (cons cnt-m drv-m)
