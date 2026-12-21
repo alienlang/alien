@@ -1461,10 +1461,14 @@
                                          (and (not (equal (str (car rets)) "i128"))
                                               (not (equal (str (car rets)) "u128")))))
                           'sr1 sr0))
-                    (ir-pp0 (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
-                              (and (not has-sw) no-eh)
-                              o2-reloc
-                              (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks)))))
+                    (ir-pp0a (xa-be-x64-pp-r2-pass-ex5 ir-clean0 sr
+                               (and (not has-sw) no-eh)
+                               o2-reloc
+                               (and noguard-p (xa-be-x64-fn-has-vol-p blks 0 (xa-air-v-nblks blks)))))
+                    (sysv-o2-p (and no-eh (xa-cmod-o2-p cmod1) (not leaf-cabi-p) (not (xa-tgt-win64-abi-p target))))
+                    (fp-cnt (if sysv-o2-p (xa-be-x64-cnt-fp-params (xa-air-fn-params air-l-fn) 0) 99))
+                    (ir-pp0b (if (and sysv-o2-p (fx<= fp-cnt 3)) (xa-be-x64-pp-f64init-vec ir-pp0a) ir-pp0a))
+                    (ir-pp0 (if (and sysv-o2-p (fx<= fp-cnt 5)) (xa-be-x64-pp-pshufb-splat ir-pp0b) ir-pp0b))
                     (ir-pp1 (if (or isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc")
                                     (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "noguard"))
                               ir-pp0

@@ -1,0 +1,100 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: r3wg byte-scaled f64-vec adjacent-pair coalescing, l.sub hoist-and-CSE,
+;; hoist-objlen, PTW constant-bounds & n==len(s) guards (including short-vec/mismatch slow fallbacks),
+;; dominated high-offset l.ult folding, header shl3 sinking, and 56-bit SWAR shl-factor.
+
+;; Sum adjacent f64 pairs along a stride-2 index walk in a loop-header function (exercises r3wg span=8 on len<<3).
+(def- sum-f64-pairs ((v &f64-vec) (idx &i32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((k (i32-vec-ref idx i))
+           (a (f64-vec-ref v k))
+           (b (f64-vec-ref v (fx+ k 1))))
+      (sum-f64-pairs v idx (fx+ i 1) n (f64+ acc (f64+ a b))))))
+
+;; Copy u32 words across a u8-vec loop exercising hoisted (l.sub len 3) bounds checks.
+(def- copy-u32-loop ((buf !u8-vec) (src i64) (dst i64) (i i64) (cnt i64)) -> !u8-vec
+  (if (fx>= i cnt)
+    buf
+    (let* ((o (fxshl i 2))
+           (w (u8-vec-u32-at buf (fx+ src o))))
+      (copy-u32-loop (u8-vec-set-u32 buf (fx+ dst o) w) src dst (fx+ i 1) cnt))))
+
+;; Sum `cnt` u32 words starting at byte offset `off` inside `buf`.
+(def- sum-u32-loop ((buf &u8-vec) (off i64) (i i64) (cnt i64) (acc i64)) -> i64
+  (if (fx>= i cnt)
+    acc
+    (sum-u32-loop buf off (fx+ i 1) cnt (fx+ acc (u8-vec-u32-at buf (fx+ off (fxshl i 2)))))))
+
+;; PTW FSM scanning string `s` up to `n` while updating constant header slots and high-offset-first pair records in `mem`.
+(def- scan-fsm ((s str) (n i64) (pos i64) (st i64) (mem !u8-vec)) -> !u8-vec
+  (if (fx>= pos n)
+    (u8-vec-set-u32 mem 0 pos)
+    (let ((ch (byte s pos)))
+      (cond
+        ((fx= st 0)
+         (let* ((cnt (u8-vec-u32-at mem 4))
+                (o (fx+ 32 (fxshl cnt 3)))
+                ((m1 !u8-vec) (u8-vec-set-u32 mem (fx+ o 4) ch))
+                ((m2 !u8-vec) (u8-vec-set-u32 m1 o pos))
+                ((m3 !u8-vec) (u8-vec-set-u32 m2 4 (fx+ cnt 1)))
+                ((m4 !u8-vec) (u8-vec-set-u32 m3 8 (fx+ (u8-vec-u32-at m3 8) ch)))
+                ((m5 !u8-vec) (u8-vec-set-u32 m4 12 (fx+ (u8-vec-u32-at m4 12) 1))))
+           (scan-fsm s n (fx+ pos 1) (if (fx= ch 44) 1 0) m5)))
+        (t
+         (let* (((m1 !u8-vec) (u8-vec-set-u32 mem 16 (fx+ (u8-vec-u32-at mem 16) ch)))
+                ((m2 !u8-vec) (u8-vec-set-u32 m1 20 (fx+ (u8-vec-u32-at m1 20) 1))))
+           (scan-fsm s n (fx+ pos 1) 0 m2)))))))
+
+;; Exercise 56-bit SWAR `bytes-u56-at` + `fx-` + `i64-ctz` shift factoring on strings with/without quotes.
+(def- swar7-quote-idx ((s str) (p i64)) -> i64
+  (let* ((w (bytes-u56-at s p))
+         (x1 (fxxor w 9607679205057058))
+         (x2 (fxxor w 25997249613683804))
+         (bad (fxand (fxor (fxor w (fx- w 9042521604759584))
+                           (fxor (fx- x1 282578800148737) (fx- x2 282578800148737)))
+                     36170086419038336)))
+    (if (fx= bad 0) -1 (fxshr (i64-ctz bad) 3))))
+
+;; Build a 6-element f64-vec `(1.0 2.0 3.0 4.0 5.0 6.0)`.
+(def- make-f6 () -> f64-vec
+  (let* (((v0 !f64-vec) (f64-vec-make 6 0.0))
+         ((v1 !f64-vec) (f64-vec-set v0 0 1.0))
+         ((v2 !f64-vec) (f64-vec-set v1 1 2.0))
+         ((v3 !f64-vec) (f64-vec-set v2 2 3.0))
+         ((v4 !f64-vec) (f64-vec-set v3 3 4.0))
+         ((v5 !f64-vec) (f64-vec-set v4 4 5.0)))
+    (f64-vec-set v5 5 6.0)))
+
+;; Verify normal pairs, negative wraparound, boundary OOB traps, hoisted u32 checks, PTW slow fallbacks, and SWAR7.
+(def main () -> any !try
+  (let* ((fv (make-f6))
+         ((ix0 !i32-vec) (i32-vec-make 3 0))
+         ((ix1 !i32-vec) (i32-vec-set ix0 0 0))
+         ((ix2 !i32-vec) (i32-vec-set ix1 1 2))
+         (ix-ok (i32-vec-set ix2 2 -2))
+         (r-ok (sum-f64-pairs fv ix-ok 0 3 0.0))
+         (ib0 (i32-vec-make 1 5))
+         (r-oob1 (at (xa-try (lambda () (sum-f64-pairs fv ib0 0 1 0.0))) 0))
+         (f1 (f64-vec-make 1 9.0))
+         (ib1 (i32-vec-make 1 0))
+         (r-oob2 (at (xa-try (lambda () (sum-f64-pairs f1 ib1 0 1 0.0))) 0))
+         ((b0 !u8-vec) (u8-vec-make 32 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 100))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 200))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 300))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 400))
+         (b5 (copy-u32-loop b4 0 16 0 4))
+         (u-sum (sum-u32-loop b5 16 0 4 0))
+         (u-oob1 (at (xa-try (lambda () (sum-u32-loop (u8-vec-make 3 0) 0 0 1 0))) 0))
+         (u-oob2 (at (xa-try (lambda () (sum-u32-loop b5 29 0 1 0))) 0))
+         (fs1 (scan-fsm "a,b,c" 5 0 0 (u8-vec-make 128 0)))
+         (fs-ok (list (u8-vec-u32-at fs1 0) (u8-vec-u32-at fs1 4) (u8-vec-u32-at fs1 16)))
+         (fs2 (scan-fsm "a,b,c" 2 0 0 (u8-vec-make 128 0)))
+         (fs-sub (u8-vec-u32-at fs2 4))
+         (fs-empty (u8-vec-u32-at (scan-fsm "abc" 0 0 0 (u8-vec-make 8 0)) 0))
+         (fs-oob-n (at (xa-try (lambda () (scan-fsm "ab" 5 0 0 (u8-vec-make 128 0)))) 0))
+         (fs-oob-m (at (xa-try (lambda () (scan-fsm "a,b" 3 0 0 (u8-vec-make 16 0)))) 0))
+         (sw1 (swar7-quote-idx "ab\"defg" 0))
+         (sw2 (swar7-quote-idx "abcdefg" 0)))
+    (list r-ok r-oob1 r-oob2 u-sum u-oob1 u-oob2 fs-ok fs-sub fs-empty fs-oob-n fs-oob-m sw1 sw2)))
