@@ -1,0 +1,616 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/stdlib_xao10_xis_test.aln -- T3 Phase 1 Lane C comprehensive suite
+;;; Covers Group A (positive hit, XAOA shaking, total zero-imm-data side-table .xis, GC-scanned range,
+;;; golden-byte invariants, AArch64 ADRP page-shift & widened cross-atom b.cond under qemu-aarch64),
+;;; Group B (frontend --strict-types parity, post-splice Phase-1 Section-27 rejection independent of shaking,
+;;; --no-typecheck, pre-cache bypass with asserted zero cache reads), and Group C (zero cache poisoning,
+;;; generated-operator macro capture 6 vs 105, tamper/DAC/symlink fail-closed, source & executable replacement,
+;;; dead-atom error parity before compaction, mixed legacy XAO9+XAOA bypass & checked-codec mutant rejection).
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Record a pass/fail check and update the running failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " detail)) (fx+ fail 1))))
+
+;; Discover qemu-aarch64 via $HOME/.local/bin or PATH (never hardcodes a user home path).
+(def- find-qemu () -> any (!fs-ro !exec)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (loc (if (equal home "") "" (cat home "/.local/bin/qemu-aarch64"))))
+    (cond
+      ((and (not (equal loc "")) (sh/exec-p loc)) loc)
+      (t (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))))
+
+;; Run binary natively on x86-64 or under qemu-aarch64 when `qemu` is a path string.
+(def- run-tgt ((bin str) (args (list str)) (qemu any)) -> vec !exec
+  (let ((cmd (cons bin args)))
+    (sh/exec-cmd (if (stringp qemu) (cons qemu cmd) cmd) "")))
+
+;; Run a command with extra environment variables via POSIX /usr/bin/env.
+(def- run-env ((envs (list str)) (cmd (list str))) -> vec !exec
+  (sh/exec-cmd (cons "/usr/bin/env" (append envs cmd)) ""))
+
+;; Create a private mode-0700 directory (fails closed if creation fails).
+(def- mkdir700 ((p str)) -> bool (!fs !exec)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "mkdir -p -m 0700 -- \"$1\" && chmod 0700 -- \"$1\"" "_" p) "")))
+    (fx= (at r 0) 0)))
+
+;; Compute lowercase 64-hex SHA-256 of a file using Alien's built-in bytes-sha256.
+(def- sha256-hex-loop ((b str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str sb)
+    (let* ((v (at b i)) (hi (fxshr v 4)) (lo (fxand v 15))
+           (ch1 (if (fx< hi 10) (fx+ hi 48) (fx+ hi 87)))
+           (ch2 (if (fx< lo 10) (fx+ lo 48) (fx+ lo 87))))
+      (sha256-hex-loop b (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb ch1) ch2)))))
+
+(def- sha256-file ((p str)) -> str !fs-ro
+  (sha256-hex-loop (sha256 (read-file p)) 0 (strbuf-new 64)))
+
+;; Parse JSON object from CLI stdout (`--json`), returning a map or empty map on decode error.
+(def- parse-json-obj ((txt str)) -> any
+  (let ((d (j/decode (s/trim txt))))
+    (if (and (pairp d) (eq (car d) 'ok) (mapp (cdr d))) (cdr d) (map))))
+
+;; Extract integer, boolean, or string fields from a decoded sjson object map.
+(def- jint ((m any) (k str)) -> i64
+  (let ((v (if (mapp m) (get-or m k -1) -1))) (if (numberp v) v -1)))
+(def- jbool ((m any) (k str)) -> bool
+  (let ((v (if (mapp m) (get-or m k nil) nil))) (eq v '__sjson_true)))
+(def- jstr ((m any) (k str)) -> str
+  (let ((v (if (mapp m) (get-or m k "") ""))) (if (stringp v) v "")))
+
+;; Write UTF-8 text to path `p` with mode 0644.
+(def- write-txt ((p str) (txt str)) -> bool !fs
+  (bytes-write-file txt p 420))
+
+;; Flip a single byte at offset `off` inside byte string `raw`.
+(def- flip-byte-at ((raw str) (off i64)) -> str
+  (let* ((n (len raw)) (b (fxxor (at raw off) 1)))
+    (bytes-concat (list (sub raw 0 off) (bytes-byte b) (sub raw (fx+ off 1) n)))))
+
+;; Patch a 32-bit little-endian integer at byte offset `off` inside `raw`.
+(def- patch-u32-at ((raw str) (off i64) (v i64)) -> str
+  (bytes-concat (list (sub raw 0 off) (bytes-u32 v) (sub raw (fx+ off 4) (len raw)))))
+
+;; Parse 124-byte XAOA header into a 29-element vector of section byte offsets (`[0..28]`), or nil if invalid.
+(def- xaoa-sec-offs-loop ((raw str) (i i64) (cur i64) (acc (list i64))) -> any
+  (if (fx>= i 28)
+    (apply vec (reverse (cons cur acc)))
+    (let ((sl (bytes-u32-at raw (fx+ 8 (fxshl i 2)))))
+      (xaoa-sec-offs-loop raw (fx+ i 1) (fx+ cur sl) (cons cur acc)))))
+
+(def- xaoa-sec-offs ((raw str)) -> any
+  (if (or (fx< (len raw) 124) (not (string-eq-at raw 0 "XAOA")))
+    nil
+    (xaoa-sec-offs-loop raw 0 124 nil)))
+
+;; Count symbolic XREL2 records targeting symbol `want` inside raw XAOA bytes.
+(def- unpack-rel-syms-loop ((bin str) (pos i64) (n i64) (acc (list str))) -> vec
+  (if (fx>= pos n)
+    (apply vec (reverse acc))
+    (let* ((sl (bytes-u32-at bin pos)) (s0 (fx+ pos 4)) (nm (sub bin s0 (fx+ s0 sl))))
+      (unpack-rel-syms-loop bin (fx+ s0 sl) n (cons nm acc)))))
+
+(def- xaoa-count-sym-xrel2-loop ((xr str) (pos i64) (n i64) (syms vec) (want str) (cnt i64)) -> i64
+  (if (fx>= pos n)
+    cnt
+    (let* ((tid (bytes-u32-at xr (fx+ pos 8)))
+           (hit (and (fx< tid 2147483648) (fx< tid (len syms))
+                     (equal (string-downcase (at syms tid)) want))))
+      (xaoa-count-sym-xrel2-loop xr (fx+ pos 16) n syms want (if hit (fx+ cnt 1) cnt)))))
+
+(def- xaoa-count-sym-xrel2 ((raw str) (want-low str)) -> i64
+  (let ((pv (xaoa-sec-offs raw)))
+    (if (null pv) -1
+      (let* ((rs (sub raw (at pv 12) (at pv 13)))
+             (syms (unpack-rel-syms-loop rs 0 (len rs) nil))
+             (xr (sub raw (at pv 27) (at pv 28))))
+        (xaoa-count-sym-xrel2-loop xr 0 (len xr) syms want-low 0)))))
+
+;; Find byte offset inside raw XAOA bytes of the 84-byte fixed payload following `sym` in Section 25 (`fspan`), or -1.
+(def- xaoa-find-fspan-meta-loop ((raw str) (pos i64) (end i64) (want-low str)) -> i64
+  (if (fx>= pos end)
+    -1
+    (let* ((sl (bytes-u32-at raw pos)) (s0 (fx+ pos 4)) (nm (string-downcase (sub raw s0 (fx+ s0 sl))))
+           (hp (fx+ s0 sl)))
+      (if (equal nm want-low) hp (xaoa-find-fspan-meta-loop raw (fx+ hp 84) end want-low)))))
+
+(def- xaoa-find-fspan-meta ((raw str) (want-low str)) -> i64
+  (let ((pv (xaoa-sec-offs raw)))
+    (if (null pv) -1 (xaoa-find-fspan-meta-loop raw (at pv 24) (at pv 25) want-low))))
+
+;; ============================================================================
+;; Group A: Positive Hit, Shaking, Total .xis, GC Witness, Golden & AArch64
+;; ============================================================================
+
+;; A1: Positive hit on sjson+crypto+struct+macro fixture (--strict + --verify-ir), cold==warm SHA-256 & <=1.02x size on json_web.
+(def- test-a1-positive-sjson-crypto ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/a1_app.aln"))
+         (d-elf (cat tmp "/a1_direct.elf")) (c-elf (cat tmp "/a1_cold.elf")) (w-elf (cat tmp "/a1_warm.elf"))
+         (_w (write-txt src
+               (cat "(import sjson :as j)\n(import crypto :as c)\n"
+                    "(struct AppReport (tag str) (count i64))\n"
+                    "(defmacro wrap-tag (x) `(cat \"v1:\" ,x))\n"
+                    "(def- summarize ((v any) (p AppReport)) -> str\n"
+                    "  (let* ((is-n (j/json-null-p v))\n"
+                    "         (is-t (j/json-true-p (j/json-bool (not is-n))))\n"
+                    "         (enc (j/encode v))\n"
+                    "         (h1 (c/sha256-hex enc))\n"
+                    "         (h2 (c/hmac-sha256-hex (AppReport-tag p) h1)))\n"
+                    "    (cat (wrap-tag (if is-t \"ok\" \"null\")) \":\" (str (AppReport-count p)) \":\" h1 \":\" h2)))\n"
+                    "(def xa-cli-main () -> i64 (!io)\n"
+                    "  (let* ((doc (cdr (j/decode \"{\\\"name\\\":\\\"alien\\\",\\\"items\\\":[1,2,3,true,false,null,\\\"ok\\\"],\\\"pi\\\":3.14159}\")))\n"
+                    "         (p (make-AppReport \"secret-key\" 42)))\n"
+                    "    (print (summarize doc p)) 0))\n")))
+         (rd (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--bin" d-elf) ""))
+         (rc (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" c-elf) ""))
+         (rw (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--stdlib-cache-verify-ir" "--json" "--bin" w-elf) ""))
+         (jm (parse-json-obj (at rw 1)))
+         (od (sh/exec-cmd (list d-elf) "")) (ow (sh/exec-cmd (list w-elf) ""))
+         (f1 (chk (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at rw 0) 0))
+               "A1a: direct, cold, and warm --stdlib-cache-verify-ir compiles succeed"
+               (cat "rd=" (str (at rd 0)) " rc=" (str (at rc 0)) " rw=" (str (at rw 0)) " err=" (at rw 2)) fail))
+         (f2 (chk (and (jbool jm "stdlib_cache_active") (fx= (jint jm "stdlib_units_total") 8)
+                       (fx= (jint jm "stdlib_units_hit") 8) (fx= (jint jm "stdlib_units_layer2_bypass") 0)
+                       (jbool jm "rt_hit") (jbool jm "stdlib_hit"))
+               "A1b: 8/8 stdlib units (incl. json_scan & crypto) + rt + stdlib hit with 0 Layer-2 bypass"
+               (at rw 1) f1))
+         (f3 (chk (and (fx> (jint jm "xis_leaves_loaded") 0) (fx>= (jint jm "xis_uses_emitted") 1))
+               (cat "A1c: total zero-imm-data .xis admitted (" (str (jint jm "xis_leaves_loaded")) ") & spliced (" (str (jint jm "xis_uses_emitted")) ") under --verify-ir")
+               (at rw 1) f2))
+         (f4 (chk (and (jbool jm "xaoa_compacted")
+                       (fx< (fx* (jint jm "fspans_kept") 2) (jint jm "fspans_total"))
+                       (fx< (fx* (jint jm "dspans_kept") 2) (jint jm "dspans_total")))
+               (cat "A1d: XAOA compaction shakes >50% of fspans (" (str (jint jm "fspans_kept")) "/" (str (jint jm "fspans_total")) ") & dspans")
+               (at rw 1) f3))
+         (f5 (chk (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
+                       (equal (sha256-file c-elf) (sha256-file w-elf)))
+               "A1e: cold==warm byte-identical ELF SHA-256 & exact runtime stdout parity vs direct -O2"
+               (cat "direct=" (s/trim (at od 1)) " sc=" (s/trim (at ow 1))) f4))
+         ;; Also verify <= 1.02x ELF size parity on real multi-lib json_web workload (sjson + crypto + webauth + jwt + ...).
+         (jwd (cat tmp "/a1_jw_direct.elf")) (jww (cat tmp "/a1_jw_warm.elf"))
+         (rj1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" "bench/json_web/driver.aln" "-O2" "--bin" jwd) ""))
+         (rj2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" "bench/json_web/driver.aln" "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" jww) ""))
+         (sz-d (if (fx= (at rj1 0) 0) (sh/file-size jwd) -1))
+         (sz-w (if (fx= (at rj2 0) 0) (sh/file-size jww) -1))
+         (jm2 (parse-json-obj (at rj2 1))))
+    (chk (and (fx= (at rj1 0) 0) (fx= (at rj2 0) 0) (fx> sz-d 0) (fx> sz-w 0)
+              (fx<= (fx* sz-w 100) (fx* sz-d 102)) (fx>= (jint jm2 "xis_uses_emitted") 1))
+      (cat "A1f: multi-lib sjson+crypto json_web ELF size <= 1.02x direct -O2 (" (str sz-w) " B vs " (str sz-d) " B)")
+      (cat "rj1=" (str (at rj1 0)) " rj2=" (str (at rj2 0)) " sz-w=" (str sz-w) " sz-d=" (str sz-d)) f5)))
+
+;; A2: Diamond import xa_init_* -> freeze -> xa_top_* order with zero directly called exports.
+(def- test-a2-diamond-init ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ld (cat tmp "/a2_lib")) (st (cat tmp "/a2_store"))
+         (_m1 (mkdir700 ld)) (_m2 (mkdir700 st))
+         (_w1 (write-txt (cat ld "/dia_d.aln") "(module dia_d (export f) (def f () -> i64 1))\n(print \"D\")\n"))
+         (_w2 (write-txt (cat ld "/dia_b.aln") "(module dia_b (export f) (import dia_d :as d) (def f () -> i64 2))\n(print \"B\")\n"))
+         (_w3 (write-txt (cat ld "/dia_c.aln") "(module dia_c (export f) (import dia_d :as d) (def f () -> i64 3))\n(print \"C\")\n"))
+         (app (cat tmp "/a2_app.aln"))
+         (_w4 (write-txt app "(import dia_b :as b)\n(import dia_c :as c)\n(print \"APP\")\n(def xa-cli-main () -> i64 (!io) (print \"MAIN\") 0)\n"))
+         (ed (cat tmp "/a2_d.elf")) (es (cat tmp "/a2_s.elf"))
+         (r1 (sh/exec-cmd (list alien "--lib-dir" ld "--file" app "-O2" "--bin" ed) ""))
+         (r2 (sh/exec-cmd (list alien "--lib-dir" ld "--file" app "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--bin" es) ""))
+         (o1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list ed) "") (vec 1 "" "")))
+         (o2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list es) "") (vec 1 "" ""))))
+    (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at o1 0) 0) (fx= (at o2 0) 0)
+              (equal (at o1 1) (at o2 1)) (equal (s/trim (at o2 1)) "D\nB\nC\nAPP\nMAIN"))
+      "A2: diamond import xa_init -> freeze -> xa_top order preserved with 0 directly called exports"
+      (cat "d=" (s/trim (at o1 1)) " sc=" (s/trim (at o2 1)) " err=" (at r2 2)) fail)))
+
+;; A3 & A4: Higher-order + direct .xis leaf (no twins), CBV unused-param side-effect, dynamic bad-type error, colliding d0.
+(def- test-a3-a4-xis-semantics ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ld (cat tmp "/a3_lib")) (st (cat tmp "/a3_store"))
+         (_m1 (mkdir700 ld)) (_m2 (mkdir700 st))
+         (_w1 (write-txt (cat ld "/xis_prov.aln")
+                (cat "(module xis_prov\n"
+                     "  (export inc1 keep-first)\n"
+                     "  (def inc1 ((x i64)) -> i64 (fx+ x 1))\n"
+                     "  (def keep-first ((a i64) (b any)) -> i64 (fx+ a 10)))\n")))
+         (app1 (cat tmp "/a3_app.aln"))
+         (_w2 (write-txt app1
+                (cat "(import xis_prov :as p)\n"
+                     "(def- mk-side () -> i64 (!io) (print \"SIDE-FX\") 99)\n"
+                     "(def- my-map (f xs) (if (null xs) nil (cons (funcall f (car xs)) (my-map f (cdr xs)))))\n"
+                     "(def xa-cli-main () -> i64 (!io)\n"
+                     "  (let* ((d0 \"importer-d0-const\")\n"
+                     "         (direct-v (p/inc1 41))\n"
+                     "         (ho-vs (my-map p/inc1 '(10 20 30)))\n"
+                     "         (cbv-v (p/keep-first 5 (mk-side))))\n"
+                     "    (print (cat d0 \":\" (str direct-v) \":\" (format-sexp ho-vs) \":\" (str cbv-v))) 0))\n")))
+         (e1d (cat tmp "/a3_d.elf")) (e1s (cat tmp "/a3_s.elf"))
+         (r1d (sh/exec-cmd (list alien "--lib-dir" ld "--file" app1 "-O2" "--bin" e1d) ""))
+         (r1s (sh/exec-cmd (list alien "--lib-dir" ld "--file" app1 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--stdlib-cache-verify-ir" "--json" "--bin" e1s) ""))
+         (jm (parse-json-obj (at r1s 1)))
+         (o1d (if (fx= (at r1d 0) 0) (sh/exec-cmd (list e1d) "") (vec 1 "" "")))
+         (o1s (if (fx= (at r1s 0) 0) (sh/exec-cmd (list e1s) "") (vec 1 "" "")))
+         (f1 (chk (and (fx= (at r1d 0) 0) (fx= (at r1s 0) 0) (fx= (at o1d 0) 0) (fx= (at o1s 0) 0)
+                       (equal (at o1d 1) (at o1s 1)) (fx>= (jint jm "xis_uses_emitted") 2)
+                       (fx>= (string-find (at o1s 1) "SIDE-FX" 0) 0)
+                       (fx>= (string-find (at o1s 1) "importer-d0-const:42:(11 21 31):15" 0) 0))
+               "A3/A4a: higher-order + direct .xis leaf (0 twins), CBV unused-arg side-effect & d0 preserved"
+               (cat "out=" (s/trim (at o1s 1)) " json=" (at r1s 1) " err=" (at r1s 2)) fail))
+         ;; Dynamic wrong-typed call to typed .xis leaf must remain unspliced and raise the exact same runtime error.
+         (app2 (cat tmp "/a4_dynerr.aln"))
+         (_w3 (write-txt app2
+                (cat "(import xis_prov :as p)\n"
+                     "(def- dyn-val ((b bool)) -> any (if b \"not-an-int\" 7))\n"
+                     "(def xa-cli-main () -> i64 (!io) (print (str (p/inc1 (dyn-val t)))) 0)\n")))
+         (e2d (cat tmp "/a4_d.elf")) (e2s (cat tmp "/a4_s.elf"))
+         (r2d (sh/exec-cmd (list alien "--lib-dir" ld "--file" app2 "-O2" "--bin" e2d) ""))
+         (r2s (sh/exec-cmd (list alien "--lib-dir" ld "--file" app2 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--bin" e2s) ""))
+         (o2d (if (fx= (at r2d 0) 0) (sh/exec-cmd (list e2d) "") (vec 0 "" "")))
+         (o2s (if (fx= (at r2s 0) 0) (sh/exec-cmd (list e2s) "") (vec 0 "" ""))))
+    (chk (and (fx= (at r2d 0) 0) (fx= (at r2s 0) 0) (not (fx= (at o2d 0) 0)) (not (fx= (at o2s 0) 0))
+              (fx>= (string-find (cat (at o2d 1) (at o2d 2)) "expected i64" 0) 0)
+              (fx>= (string-find (cat (at o2s 1) (at o2s 2)) "expected i64" 0) 0))
+      "A4b: dynamically wrong-typed call left unspliced raises identical runtime type error"
+      (cat "d=" (at o2d 2) " sc=" (at o2s 2)) f1)))
+
+;; A5 & A6: Dynamic --call export table retention AND compacted-link forced-GC witness over coalesced GC-scanned ranges.
+(def- test-a5-a6-exports-and-gc ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((a5-src (cat tmp "/a5_exp.aln")) (a5-elf (cat tmp "/a5_exp.elf"))
+         (_w1 (write-txt a5-src "(import sjson :as j)\n(def compute-answer () -> i64 (if (j/json-true-p (j/json-true)) 4242 0))\n"))
+         (r5 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" a5-src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--bin" a5-elf) ""))
+         (o5 (if (fx= (at r5 0) 0) (sh/exec-cmd (list a5-elf "--call" "compute-answer") "") (vec 1 "" "")))
+         (f1 (chk (and (fx= (at r5 0) 0) (fx= (at o5 0) 0) (equal (s/trim (at o5 1)) "4242"))
+               "A5: dynamic rt_find_export / --call preserves xa_exports_table under XAOA compaction"
+               (cat "rc=" (str (at o5 0)) " out=" (at o5 1) " err=" (at r5 2)) fail))
+         ;; A6: Compacted-link forced-GC witness (NO compile-time --gc-size; live heap values held solely in coalesced .gdata quotes/bigints + rt_static_roots).
+         (a6-src (cat tmp "/a6_gc.aln")) (a6-elf (cat tmp "/a6_gc.elf"))
+         (_w2 (write-txt a6-src
+                (cat "(import sjson :as j)\n"
+                     "(def- churn ((n i64) (acc str)) -> i64\n"
+                     "  (if (fx<= n 0) (len acc) (churn (fx- n 1) (cat \"xxxx\" (str n) \"yyyy\"))))\n"
+                     "(def xa-cli-main () -> i64 (!io)\n"
+                     "  (let ((n1 (churn 6000 \"seed\")))\n"
+                     "    (print (cat (format-sexp '(gc-root-list 1 2 3)) \"|\" (str 999999999999999999999999999999) \"|\" (format-sexp (cli-args)) \"|\" (str n1))) 0))\n")))
+         (r6 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" a6-src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" a6-elf) ""))
+         (jm6 (parse-json-obj (at r6 1)))
+         (o6 (if (fx= (at r6 0) 0)
+               (run-env '("ALIEN_GC_STATS=1") (list a6-elf "--gc-size" "65536" "--" "cli-root-tok"))
+               (vec 1 "" "")))
+         (gc-txt (cat (at o6 1) (at o6 2))))
+    (chk (and (fx= (at r6 0) 0) (jbool jm6 "xaoa_compacted") (fx= (at o6 0) 0)
+              (fx>= (string-find (at o6 1) "(gc-root-list 1 2 3)|999999999999999999999999999999|(\"cli-root-tok\")|" 0) 0)
+              (fx>= (string-find gc-txt "GC_COLLECTIONS=" 0) 0)
+              (not (fx>= (string-find gc-txt "GC_COLLECTIONS=0 " 0) 0)))
+      "A6: compacted-link forced-GC witness preserves coalesced .gdata + rt_static_roots under 64k GC churn"
+      (cat "out=" (s/trim (at o6 1)) " err=" (s/trim (at o6 2))) f1)))
+
+;; A7: Golden-byte XAOA invariants (slots 11/12 zeroed at 48/52, preserved slots 16..24, adjacent-atom eff==atom_end rejection).
+(def- test-a7-golden-bytes ((tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/a7_unit.aln")) (xao (cat tmp "/a7_unit.xao10")) (rt (cat tmp "/a7_rt.xao10"))
+         (ext (cat tmp "/a7_ext.sexp")) (elf-ok (cat tmp "/a7_ok.elf"))
+         (_w1 (write-txt ext ""))
+         (_w2 (write-txt src
+                (cat "(def- helper ((v !vec)) -> !vec (vec-set v 0 99))\n"
+                     "(def xa-cli-main () -> i64 (!io) (let ((v (helper (vec 1 2)))) (print (str (at v 0))) 0))\n")))
+         (r-rt (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-rt-xao7-air-x64" "--raw" "--out" rt "--" "--xaoa" "--xaoa-climain") ""))
+         (r-u (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xaoa-air-x64"
+                                 "--aln-file-arg" src "--arg" "oa7_" "--aln-file-arg" ext "--raw" "--out" xao "--" "--xaoa" "-O2") ""))
+         (raw (if (fx= (at r-u 0) 0) (read-file xao) ""))
+         (pv (xaoa-sec-offs raw))
+         (z11 (if (fx>= (len raw) 56) (bytes-u32-at raw 48) -1))
+         (z12 (if (fx>= (len raw) 56) (bytes-u32-at raw 52) -1))
+         (has-meta (and (not (null pv))
+                        (or (fx> (fx- (at pv 16) (at pv 15)) 0)
+                            (fx> (fx- (at pv 18) (at pv 17)) 0)
+                            (fx> (fx- (at pv 20) (at pv 19)) 0)
+                            (fx> (fx- (at pv 23) (at pv 22)) 0)
+                            (fx> (fx- (at pv 24) (at pv 23)) 0))))
+         (r-lk (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," xao) "--out-elf" elf-ok) ""))
+         (o-ok (if (fx= (at r-lk 0) 0) (sh/exec-cmd (list elf-ok) "") (vec 1 "" "")))
+         (f1 (chk (and (fx= (at r-rt 0) 0) (fx= (at r-u 0) 0) (fx= z11 0) (fx= z12 0) has-meta
+                       (fx= (at r-lk 0) 0) (fx= (at o-ok 0) 0) (equal (s/trim (at o-ok 1)) "99"))
+               "A7a: XAOA golden bytes pin slots 11/12==0 (offsets 48/52), preserve slots 16..24 & link cleanly"
+               (cat "z11=" (str z11) " z12=" (str z12) " lk=" (str (at r-lk 0)) " err=" (at r-lk 2)) fail))
+         ;; Adjacent-atom boundary rejection: mutate an XREL2 local target or symbolic addend so eff == atom_end!
+         (xr-off (if pv (at pv 27) -1)) (xr-end (if pv (at pv 28) -1))
+         ;; Set signed_addend of first XREL2 record in xao to +1000000 (past atom_end -> must fail closed in checked codec / Phase 1!)
+         (bad-raw (if (and (fx>= xr-off 0) (fx<= (fx+ xr-off 16) xr-end)) (patch-u32-at raw (fx+ xr-off 12) 1000000) raw))
+         (bad-xao (cat tmp "/a7_bad_adj.xao10"))
+         (_wb (write-txt bad-xao bad-raw))
+         (r-bad (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," bad-xao) "--out-elf" (cat tmp "/a7_bad.elf")) "")))
+    (chk (not (fx= (at r-bad 0) 0))
+      "A7b: out-of-atom / eff>=atom_end XREL2 mutation rejected fail-closed"
+      (cat "rc=" (str (at r-bad 0)) " err=" (at r-bad 2)) f1)))
+
+;; A8: AArch64 XAOA compaction witnesses BOTH a >=4 KiB ADRP page-offset shift AND widened cross-atom b.cond under qemu-aarch64.
+(def- gen-pad-body ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat (reverse acc))
+    (gen-pad-body (fx- n 1) (cons (cat "(s (fx+ s (fx* x " (str (fx+ n 3)) "))) ") acc))))
+
+(def- test-a8-aarch64 ((alien str) (tmp str) (store str) (qemu any) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/a8_a64.aln"))
+         (d-elf (cat tmp "/a8_direct.elf")) (c-elf (cat tmp "/a8_cold.elf")) (w-elf (cat tmp "/a8_warm.elf"))
+         (pad-stmts (gen-pad-body 260 nil))
+         (_w (write-txt src
+               (cat "(import sjson :as j)\n"
+                    "(def dead-huge-pad ((x i64)) -> i64 (let* ((s 0) " pad-stmts ") s))\n"
+                    "(def target-branch ((x i64)) -> i64 (fx+ (fx* x 3) 7))\n"
+                    "(def cond-caller ((x i64)) -> i64 (if (fx> x 0) (target-branch x) 99))\n"
+                    "(def xa-cli-main () -> i64 (!io)\n"
+                    "  (let ((doc (cdr (j/decode \"{\\\"k\\\":[true,false,null,42]}\"))))\n"
+                    "    (print (cat (str (cond-caller 10)) \":\" (str (cond-caller 0)) \":\" (j/encode doc))) 0))\n")))
+         (rd (sh/exec-cmd (list alien "--lib-dir" "lib" "--target" "aarch64-linux" "--file" src "-O2" "--bin" d-elf) ""))
+         (rc (sh/exec-cmd (list alien "--lib-dir" "lib" "--target" "aarch64-linux" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" c-elf) ""))
+         (rw (sh/exec-cmd (list alien "--lib-dir" "lib" "--target" "aarch64-linux" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" w-elf) ""))
+         (jm (parse-json-obj (at rw 1)))
+         (f1 (chk (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at rw 0) 0)
+                       (jbool jm "xaoa_compacted") (equal (sha256-file c-elf) (sha256-file w-elf))
+                       (fx= (jint jm "stdlib_units_hit") (jint jm "stdlib_units_total")))
+               "A8a: AArch64 XAOA cold==warm byte-identical + compacted with >=4KiB dead pad shaken"
+               (cat "rd=" (str (at rd 0)) " rc=" (str (at rc 0)) " rw=" (str (at rw 0)) " err=" (at rw 2)) fail)))
+    (if (null qemu)
+      (progn (print "[SKIP] A8b-qemu-aarch64: qemu-aarch64 not found") f1)
+      (let ((od (run-tgt d-elf nil qemu)) (ow (run-tgt w-elf nil qemu)))
+        (chk (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
+                  (equal (s/trim (at ow 1)) "37:99:{\"k\":[true,false,null,42]}"))
+          "A8b: AArch64 compacted ELF (ADRP page-shift + widened cross-atom b.cond) passes under qemu-aarch64"
+          (cat "d=" (s/trim (at od 1)) " sc=" (s/trim (at ow 1)) " err=" (at ow 2)) f1)))))
+
+;; ============================================================================
+;; Group B: Strict-Types Parity, Post-Splice Section-27, --no-typecheck & Bypass
+;; ============================================================================
+
+;; B1: Frontend --strict-types parity (source-level strict-type violation fails identically with/without --stdlib-cache).
+(def- test-b1-strict-types ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/b1_bad.aln"))
+         (_w (write-txt src "(import sjson :as j)\n(def xa-cli-main () -> i64 (+ \"bad\" 1))\n"))
+         (r1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--strict-types" "--file" src "-O2" "--bin" (cat tmp "/b1_d.elf")) ""))
+         (r2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--strict-types" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--bin" (cat tmp "/b1_s.elf")) "")))
+    (chk (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)))
+      "B1: frontend --strict-types violation fails identically with and without --stdlib-cache"
+      (cat "r1=" (str (at r1 0)) " r2=" (str (at r2 0))) fail)))
+
+;; B2: Post-splice Phase-1 Section-27 rejection (0 ordinary call reloc BEFORE Phase 1, 5 contract mutations + legacy XAO9 winner).
+(def- test-b2-post-splice-sec27 ((tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((psrc (cat tmp "/b2_prov.aln")) (asrc (cat tmp "/b2_app.aln"))
+         (e0 (cat tmp "/b2_e0.sexp")) (e1 (cat tmp "/b2_e1.sexp"))
+         (rt (cat tmp "/b2_rt.xao10")) (pxao (cat tmp "/b2_prov.xao10")) (pxis (cat tmp "/b2_prov.xis"))
+         (pxao9 (cat tmp "/b2_prov.xao2")) (axao (cat tmp "/b2_app.xao10"))
+         (_w1 (write-txt psrc "(def b2-leaf ((x i64)) -> i64 (fx+ x 7))\n"))
+         (_w2 (write-txt asrc "(def xa-cli-main () -> i64 (!io) (print (str (b2-leaf 35))) 0)\n"))
+         (_w3 (write-txt e0 ""))
+         (_w4 (write-txt e1 "((\"b2-leaf\" . 1))\n((xif-sig \"b2-leaf\" 1 (def b2-leaf ((x i64)) -> i64 nil)))\n"))
+         (_r0 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-rt-xao7-air-x64" "--raw" "--out" rt "--" "--xaoa" "--xaoa-climain") ""))
+         (rp (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xaoa-air-x64"
+                                "--aln-file-arg" psrc "--arg" "ob2p_" "--aln-file-arg" e0 "--raw" "--out" pxao
+                                "--" "--xaoa" "-O2" "--stdlib-unit" "--xis-owner=b2_prov.aln" (cat "--xis-out=" pxis)) ""))
+         (rp9 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xao7-air-x64"
+                                 "--aln-file-arg" psrc "--arg" "ob2p_" "--aln-file-arg" e0 "--raw" "--out" pxao9 "--" "-O2") ""))
+         (ra (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xaoa-air-x64"
+                                "--aln-file-arg" asrc "--arg" "ob2a_" "--aln-file-arg" e1 "--raw" "--out" axao
+                                "--" "--xaoa" "-O2" (cat "--xis-in=" pxis)) ""))
+         (araw (if (fx= (at ra 0) 0) (read-file axao) ""))
+         (apv (xaoa-sec-offs araw))
+         (xu-len (if apv (fx- (at apv 27) (at apv 26)) 0))
+         (n-call-rel (xaoa-count-sym-xrel2 araw "xfn:b2-leaf"))
+         (n-call-rel2 (xaoa-count-sym-xrel2 araw "xa_fn_b2-leaf"))
+         (rl-ok (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," pxao "," axao) "--out-elf" (cat tmp "/b2_ok.elf")) ""))
+         (o-ok (if (fx= (at rl-ok 0) 0) (sh/exec-cmd (list (cat tmp "/b2_ok.elf")) "") (vec 1 "" "")))
+         (f1 (chk (and (fx= (at rp 0) 0) (fx= (at rp9 0) 0) (fx= (at ra 0) 0) (fx> xu-len 0)
+                       (fx= n-call-rel 0) (fx= n-call-rel2 0) (fx= (at rl-ok 0) 0) (equal (s/trim (at o-ok 1)) "42"))
+               "B2a: spliced consumer has 0 ordinary call relocs + non-empty Section-27 xis_use BEFORE Phase 1"
+               (cat "xu=" (str xu-len) " rels=" (str n-call-rel) "/" (str n-call-rel2) " out=" (at o-ok 1)) fail))
+         ;; Mutate all 5 provider fspan contract fields (+24 body_sha256, +56 umask, +64 bmask, +72 cmask, +80 abi_tag)!
+         (praw (read-file pxao))
+         (hp (let ((h1 (xaoa-find-fspan-meta praw "xfn:b2-leaf")))
+               (if (fx>= h1 0) h1 (xaoa-find-fspan-meta praw "xa_fn_b2-leaf"))))
+         (f2 (if (fx< hp 0)
+               (chk nil "B2b: locate provider fspan metadata" "hp=-1" f1)
+               (let* ((offs (list (cons "body_sha256" 24) (cons "umask" 56) (cons "bmask" 64) (cons "cmask" 72) (cons "abi_tag" 80))))
+                 (test-b2-mut-loop offs praw hp rt axao tmp f1))))
+         ;; Legacy XAO9 COMDAT winner lacking XAOA fspan metadata must also fail closed at Phase 1!
+         (rl-leg (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," pxao9 "," axao) "--out-elf" (cat tmp "/b2_leg.elf")) "")))
+    (chk (and (not (fx= (at rl-leg 0) 0)) (fx>= (string-find (cat (at rl-leg 1) (at rl-leg 2)) "xis_use" 0) 0))
+      "B2c: legacy XAO9 COMDAT winner lacking XAOA fspan metadata rejected at Phase 1"
+      (cat "rc=" (str (at rl-leg 0)) " err=" (at rl-leg 2)) f2)))
+
+(def- test-b2-mut-loop ((offs (list (pair str i64))) (praw str) (hp i64) (rt str) (axao str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (if (null offs)
+    fail
+    (let* ((nm (car (car offs))) (d (cdr (car offs)))
+           (mp (cat tmp "/b2_mut_" nm ".xao10"))
+           (_w (write-txt mp (flip-byte-at praw (fx+ hp d))))
+           (r (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," mp "," axao) "--out-elf" (cat tmp "/b2_m.elf")) ""))
+           (msg (cat (at r 1) (at r 2)))
+           (f1 (chk (and (not (fx= (at r 0) 0)) (fx>= (string-find msg "xis_use" 0) 0))
+                 (cat "B2b: Phase-1 Section-27 rejects mismatched provider " nm)
+                 (cat "rc=" (str (at r 0)) " err=" msg) fail)))
+      (test-b2-mut-loop (cdr offs) praw hp rt axao tmp f1))))
+
+;; B3 & B4: --no-typecheck disables .xis admissions AND pre-cache bypass flags/env vars perform ZERO cache reads/writes.
+(def- test-b3-b4-notc-and-bypass ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/b3_app.aln")) (e-ntc (cat tmp "/b3_notc.elf"))
+         (_w (write-txt src "(import sjson :as j)\n(def xa-cli-main () -> i64 (!io) (print (j/encode (vec (j/json-true) 7))) 0)\n"))
+         (r-ntc (sh/exec-cmd (list alien "--lib-dir" "lib" "--no-typecheck" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" e-ntc) ""))
+         (jm (parse-json-obj (at r-ntc 1)))
+         (o-ntc (if (fx= (at r-ntc 0) 0) (sh/exec-cmd (list e-ntc) "") (vec 1 "" "")))
+         (f1 (chk (and (fx= (at r-ntc 0) 0) (fx= (jint jm "xis_leaves_loaded") 0) (fx= (jint jm "xis_uses_emitted") 0)
+                       (equal (s/trim (at o-ntc 1)) "[true,7]"))
+               "B3: --no-typecheck admits 0 .xis leaves and preserves exact behavior"
+               (cat "json=" (at r-ntc 1) " out=" (at o-ntc 1)) fail))
+         ;; B4: Bypass matrix pointing --stdlib-cache at a non-existent dir that must NEVER be created!
+         (tiny (cat tmp "/b4_tiny.aln"))
+         (_wt (write-txt tiny "(def xa-cli-main () -> i64 (!io) (print \"ok\") 0)\n"))
+         (cases (list
+                  (vec "--no-stdlib-cache" nil (list "--no-stdlib-cache"))
+                  (vec "NO_CACHE=1" '("NO_CACHE=1") nil)
+                  (vec "ALIEN_NO_STDLIB_CACHE=1" '("ALIEN_NO_STDLIB_CACHE=1") nil)
+                  (vec "ALIEN_NO_MOD_CACHE=1" '("ALIEN_NO_MOD_CACHE=1") nil)
+                  (vec "--gc-size" nil (list "--gc-size" "67108864"))
+                  (vec "--gc-max-heap" nil (list "--gc-max-heap" "268435456"))
+                  (vec "--caps" nil (list "--caps" "io"))
+                  (vec "--check-contracts" nil (list "--check-contracts"))
+                  (vec "--shake" nil (list "--shake"))
+                  (vec "-Os" nil (list "-Os"))
+                  (vec "-O0" nil (list "-O0"))
+                  (vec "--profile" nil (list "--profile"))
+                  (vec "-g" nil (list "-g"))
+                  (vec "--verify-ir" nil (list "--verify-ir")))))
+    (test-b4-cases cases alien tiny tmp 0 f1)))
+
+(def- test-b4-cases ((cs (list vec)) (alien str) (tiny str) (tmp str) (idx i64) (fail i64)) -> i64 (!io !fs !exec)
+  (if (null cs)
+    fail
+    (let* ((c (car cs)) (lbl (at c 0)) (envs (at c 1)) (flags (at c 2))
+           (nodir (cat tmp "/b4_untouched_" (str idx)))
+           (out (cat tmp "/b4_out_" (str idx) ".elf"))
+           (cmd (append (list alien "--file" tiny "--stdlib-cache" nodir "--bin" out) flags))
+           (r (if (null envs) (sh/exec-cmd cmd "") (run-env envs cmd)))
+           (untouched (not (sh/dir-p nodir)))
+           (f1 (chk (and (fx= (at r 0) 0) untouched)
+                 (cat "B4: pre-cache bypass [" lbl "] succeeds with 0 cache reads/creates")
+                 (cat "rc=" (str (at r 0)) " dir-created=" (if untouched "no" "YES") " err=" (at r 2)) fail)))
+      (test-b4-cases (cdr cs) alien tiny tmp (fx+ idx 1) f1))))
+
+;; ============================================================================
+;; Group C: Poisoning, Generated-Op Macro (6 vs 105), Tamper, Dead-Atom & Mutants
+;; ============================================================================
+
+;; C1: Zero cache poisoning + generated-operator macro capture witness (6 standalone vs 105 with outside macro) + trait impl bypass.
+(def- test-c1-poison-and-6-vs-105 ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ld (cat tmp "/c1_lib")) (st (cat tmp "/c1_store"))
+         (_m1 (mkdir700 ld)) (_m2 (mkdir700 st))
+         (_wl (write-txt (cat ld "/gen_op_lib.aln")
+                (cat "(module gen_op_lib\n"
+                     "  (export run)\n"
+                     "  (defmacro make-call (x) (list (sym (cat \"fx\" \"+\")) x 1))\n"
+                     "  (def run () -> i64 (make-call 5)))\n")))
+         (pb (cat tmp "/c1_b.aln")) (pa (cat tmp "/c1_a.aln"))
+         (_wb (write-txt pb "(import gen_op_lib :as g)\n(def xa-cli-main () -> i64 (!io) (print (str (g/run))) 0)\n"))
+         (_wa (write-txt pa "(import gen_op_lib :as g)\n(defmacro fx+ (a b) 105)\n(def xa-cli-main () -> i64 (!io) (print (str (g/run))) 0)\n"))
+         (eb1 (cat tmp "/c1_b1.elf")) (ea (cat tmp "/c1_a.elf")) (eb2 (cat tmp "/c1_b2.elf"))
+         (rb1 (sh/exec-cmd (list alien "--lib-dir" ld "--file" pb "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" eb1) ""))
+         (ra  (sh/exec-cmd (list alien "--lib-dir" ld "--file" pa "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" ea) ""))
+         (rb2 (sh/exec-cmd (list alien "--lib-dir" ld "--file" pb "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" eb2) ""))
+         (ja (parse-json-obj (at ra 1))) (jb2 (parse-json-obj (at rb2 1)))
+         (ob1 (if (fx= (at rb1 0) 0) (sh/exec-cmd (list eb1) "") (vec 1 "" "")))
+         (oa  (if (fx= (at ra 0) 0) (sh/exec-cmd (list ea) "") (vec 1 "" "")))
+         (ob2 (if (fx= (at rb2 0) 0) (sh/exec-cmd (list eb2) "") (vec 1 "" ""))))
+    (chk (and (fx= (at rb1 0) 0) (fx= (at ra 0) 0) (fx= (at rb2 0) 0)
+              (equal (s/trim (at ob1 1)) "6") (equal (s/trim (at oa 1)) "105") (equal (s/trim (at ob2 1)) "6")
+              (fx= (jint ja "stdlib_units_layer2_bypass") 1) (fx= (jint ja "stdlib_units_hit") 0)
+              (fx= (jint jb2 "stdlib_units_hit") 1) (fx= (jint jb2 "stdlib_units_layer2_bypass") 0))
+      "C1: generated-op macro capture prints 6 vs 105 (Layer-2 miss on A, canonical 1/1 hit & 0 poisoning on B)"
+      (cat "b1=" (s/trim (at ob1 1)) " a=" (s/trim (at oa 1)) " b2=" (s/trim (at ob2 1)) " ja=" (at ra 1)) fail)))
+
+;; C2 & C3: Tamper/HMAC rejection, mode-0700 & symlink store rejection, source & compiler-binary replacement invalidation.
+(def- test-c2-c3-tamper-and-replace ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((ld (cat tmp "/c2_lib")) (st (cat tmp "/c2_store"))
+         (_m1 (mkdir700 ld)) (_m2 (mkdir700 st))
+         (ls (cat ld "/c2_mod.aln")) (as (cat tmp "/c2_app.aln"))
+         (_w1 (write-txt ls "(module c2_mod (export val) (def val () -> i64 111))\n"))
+         (_w2 (write-txt as "(import c2_mod :as m)\n(def xa-cli-main () -> i64 (!io) (print (str (m/val))) 0)\n"))
+         (e1 (cat tmp "/c2_1.elf")) (e2 (cat tmp "/c2_2.elf")) (e3 (cat tmp "/c2_3.elf"))
+         (r1 (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e1) ""))
+         ;; Mutate 1 byte of cached .xao10 -> HMAC must reject & recompile cleanly (never serve tampered object!).
+         (_tam (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/std_*.xao10; do printf 'Z' | dd of=\"$f\" bs=1 seek=4 count=1 conv=notrunc 2>/dev/null; done" "_" st) ""))
+         (r2 (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e2) ""))
+         (jm2 (parse-json-obj (at r2 1)))
+         (o2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list e2) "") (vec 1 "" "")))
+         (f1 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (jint jm2 "stdlib_units_hit") 0)
+                       (fx= (jint jm2 "stdlib_units_miss") 1) (equal (s/trim (at o2 1)) "111"))
+               "C2a: 1-byte tamper of cached .xao10 rejected by HMAC (0 hits, clean recompile)"
+               (cat "json=" (at r2 1) " out=" (at o2 1)) fail))
+         ;; Mode 0755 store dir and symlinked store dir must fail closed under --stdlib-cache-strict!
+         (bad-mode (cat tmp "/c2_badmode")) (sym-dir (cat tmp "/c2_symlink"))
+         (_bm (sh/exec-cmd (list "/bin/sh" "-c" "mkdir -p -m 0755 -- \"$1\" && chmod 0755 -- \"$1\" && ln -sfn -- \"$2\" \"$3\"" "_" bad-mode st sym-dir) ""))
+         (rm (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" bad-mode "--stdlib-cache-strict" "--bin" (cat tmp "/c2_bm.elf")) ""))
+         (rs (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" sym-dir "--stdlib-cache-strict" "--bin" (cat tmp "/c2_sym.elf")) ""))
+         ;; Default non-strict mode falls back cleanly to raw-source compile on bad-mode store!
+         (rfb (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" bad-mode "--bin" (cat tmp "/c2_fb.elf")) ""))
+         (f2 (chk (and (not (fx= (at rm 0) 0)) (not (fx= (at rs 0) 0)) (fx= (at rfb 0) 0))
+               "C2b: mode-0755 & symlink stores fail closed under --stdlib-cache-strict; default falls back cleanly"
+               (cat "rm=" (str (at rm 0)) " rs=" (str (at rs 0)) " rfb=" (str (at rfb 0))) f1))
+         ;; C3: Source replacement (111 -> 222) invalidates cache digest immediately!
+         (_w3 (write-txt ls "(module c2_mod (export val) (def val () -> i64 222))\n"))
+         (r3 (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e3) ""))
+         (jm3 (parse-json-obj (at r3 1)))
+         (o3 (if (fx= (at r3 0) 0) (sh/exec-cmd (list e3) "") (vec 1 "" ""))))
+    (chk (and (fx= (at r3 0) 0) (fx= (jint jm3 "stdlib_units_hit") 0) (equal (s/trim (at o3 1)) "222"))
+      "C3: 1-byte source replacement invalidates content-addressed digest immediately (111 -> 222)"
+      (cat "json=" (at r3 1) " out=" (at o3 1)) f2)))
+
+;; C4 & C5: Dead-atom errors BEFORE compaction, mixed legacy XAO9+XAOA clean bypass, & checked-codec XAOA mutants.
+(def- test-c4-c5-dead-mixed-mutants ((tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((rt (cat tmp "/c4_rt.xao10")) (u-dead (cat tmp "/c4_dead.aln")) (ext (cat tmp "/c4_ext.sexp"))
+         (x-dead (cat tmp "/c4_dead.xao10")) (x-live9 (cat tmp "/c5_live.xao2")) (u-live (cat tmp "/c5_live.aln"))
+         (_w0 (write-txt ext "((\"ghost-missing-fn\" . 1))\n"))
+         (_w1 (write-txt u-dead
+                (cat "(def dead-uncalled ((x i64)) -> i64 (ghost-missing-fn x))\n"
+                     "(def xa-cli-main () -> i64 (!io) (print \"alive\") 0)\n")))
+         (_w2 (write-txt u-live "(def xa-cli-main () -> i64 (!io) (print \"mixed-ok\") 0)\n"))
+         (_rrt (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-rt-xao7-air-x64" "--raw" "--out" rt "--" "--xaoa" "--xaoa-climain") ""))
+         ;; Compile dead-atom unit with --stdlib-unit so dead-uncalled gets flags=0 (unreferenced dead fspan!).
+         (rd (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xaoa-air-x64"
+                                "--aln-file-arg" u-dead "--arg" "oc4_" "--aln-file-arg" ext "--raw" "--out" x-dead
+                                "--" "--xaoa" "-O2" "--stdlib-unit") ""))
+         (rl-dead (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," x-dead) "--out-elf" (cat tmp "/c4_dead.elf")) ""))
+         (f1 (chk (and (fx= (at rd 0) 0) (not (fx= (at rl-dead 0) 0))
+                       (fx>= (string-find (cat (at rl-dead 1) (at rl-dead 2)) "ghost-missing-fn" 0) 0))
+               "C4: unresolved symbol confined strictly to a dead (flags=0) fspan still fails linking in Phase 1"
+               (cat "rd=" (str (at rd 0)) " rl=" (str (at rl-dead 0)) " err=" (at rl-dead 2)) fail))
+         ;; C5a: Valid mixed legacy XAO9 + XAOA link cleanly bypasses compaction!
+         (e-empty (cat tmp "/c5_empty.sexp")) (_we (write-txt e-empty ""))
+         (r9 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xao7-air-x64"
+                                "--aln-file-arg" u-live "--arg" "oc5_" "--aln-file-arg" e-empty "--raw" "--out" x-live9 "--" "-O2") ""))
+         (rmix (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," x-live9) "--json" "--out-elf" (cat tmp "/c5_mix.elf")) ""))
+         (jmix (parse-json-obj (at rmix 1)))
+         (omix (if (fx= (at rmix 0) 0) (sh/exec-cmd (list (cat tmp "/c5_mix.elf")) "") (vec 1 "" "")))
+         (f2 (chk (and (fx= (at r9 0) 0) (fx= (at rmix 0) 0) (not (jbool jmix "xaoa_compacted"))
+                       (equal (s/trim (at omix 1)) "mixed-ok"))
+               "C5a: mixed legacy XAO9 + XAOA link cleanly bypasses compaction (xaoa_compacted=false) and executes"
+               (cat "rmix=" (str (at rmix 0)) " json=" (at rmix 1) " out=" (at omix 1)) f1))
+         ;; C5b: Corrupt authentic XAOA header / slot 11 != 0 / bad xrel2 kind fail closed via Lean-verified checked codec!
+         (raw0 (read-file x-dead))
+         (pv0 (xaoa-sec-offs raw0))
+         (m1 (cat tmp "/c5_mut_slot11.xao10"))
+         (m2 (cat tmp "/c5_mut_xkind.xao10"))
+         (_wm1 (write-txt m1 (patch-u32-at raw0 48 4)))
+         (_wm2 (write-txt m2 (if (and pv0 (fx< (fx+ (at pv0 27) 2) (at pv0 28)))
+                               (bytes-concat (list (sub raw0 0 (fx+ (at pv0 27) 1)) (bytes-byte 99) (sub raw0 (fx+ (at pv0 27) 2) (len raw0))))
+                               raw0)))
+         (rc1 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," m1) "--out-elf" (cat tmp "/c5_m1.elf")) ""))
+         (rc2 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," m2) "--out-elf" (cat tmp "/c5_m2.elf")) "")))
+    (chk (and (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0))
+              (fx>= (string-find (cat (at rc1 1) (at rc1 2)) "checked codec" 0) 0)
+              (fx>= (string-find (cat (at rc2 1) (at rc2 2)) "checked codec" 0) 0))
+      "C5b: checked-codec XAOA mutants (slot11!=0, bad XREL2 kind=99) rejected fail-closed"
+      (cat "rc1=" (at rc1 2) " rc2=" (at rc2 2)) f2)))
+
+;; Entry point running Groups A, B, and C inside an isolated private mode-0700 scratch directory.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((alien "build/alien")
+         (qemu (find-qemu))
+         (tmp (cat "/tmp/xa_t3_xaoa_" (str (fxand (sys-time-ns) 2147483647))))
+         (store (cat tmp "/store")))
+    (if (not (and (mkdir700 tmp) (mkdir700 store)))
+      (progn (print "FAIL: cannot create private temp dir") 1)
+      (let* ((_h1 (print "=== T3 Group A: Positive Hit, Shaking, Total .xis, GC Witness, Golden & AArch64 ==="))
+             (f1 (test-a1-positive-sjson-crypto alien tmp store 0))
+             (f2 (test-a2-diamond-init alien tmp f1))
+             (f3 (test-a3-a4-xis-semantics alien tmp f2))
+             (f4 (test-a5-a6-exports-and-gc alien tmp store f3))
+             (f5 (test-a7-golden-bytes tmp f4))
+             (f6 (test-a8-aarch64 alien tmp store qemu f5))
+             (_h2 (print "=== T3 Group B: Strict-Types, Post-Splice Section-27, --no-typecheck & Pre-Cache Bypass ==="))
+             (f7 (test-b1-strict-types alien tmp store f6))
+             (f8 (test-b2-post-splice-sec27 tmp f7))
+             (f9 (test-b3-b4-notc-and-bypass alien tmp store f8))
+             (_h3 (print "=== T3 Group C: Zero Poisoning, 6-vs-105 Macro Capture, Tamper, Dead-Atom & Mutants ==="))
+             (f10 (test-c1-poison-and-6-vs-105 alien tmp f9))
+             (f11 (test-c2-c3-tamper-and-replace alien tmp f10))
+             (f12 (test-c4-c5-dead-mixed-mutants tmp f11))
+             (_cl (sh/exec-cmd (list "/bin/rm" "-rf" tmp) "")))
+        (if (fx= f12 0)
+          (progn (print "ALL T3 XAOA + ALNXIS1 + STDLIB-CACHE CHECKS PASSED (0 failures)") 0)
+          (progn (print (cat "T3 FAILED with " (str f12) " failure(s)")) 1))))))

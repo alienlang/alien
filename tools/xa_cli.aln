@@ -130,7 +130,7 @@
     "xa_comp_rec_ty.aln"
     "xa_comp_mty.aln"
     "xa_comp_mod.aln" "xa_comp_mod_b.aln"
-    "xa_comp_mod_xao.aln"
+    "xa_comp_mod_xao.aln" "xa_comp_mod_xis.aln"
     "xa_comp_mod_iface.aln"
     "xa_comp_mod_macro.aln"
     "xa_comp_mod_mprelude.aln"

@@ -261,9 +261,8 @@
           (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
           (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
           (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp))))))
-;; Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, optional -O2 / ACR passes,
-;; AIR lowering/opt, AIR x86-64 codegen for the portable or ACR runtime) into `XAO1` text or `XAO7` binary.
-(def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
+;; Pure core compiling one x86-64 incremental module into `XAO1`, `XAO7`, or `(cons XAOA xis-bytes)`.
+(def- xa-compile-xao-air-x64-core-ex (forms0 objid extalist forcehooks ifitems xao7-p xme-p xaoa-p xis-tbl) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
          (unit (xa-nt-unit forms0 xme-p))
          (mforms (xa-expand-program-if (car unit) ifm))
@@ -302,7 +301,11 @@
          (fn-lbl-map-ext (xa-xao-a64-ext-lbls-loop extalist1 local-set (map)))
          (top-fn (xa-air-pick-top-fn-pfx (xa-cmod-xcmfuns mod1ty) fn-lbl-map-ext (cat "xa_top_" objid) 0))
          (lr (xa-air-l-lower-mod-cmod-opts mod1ty top-fn (list (cat "xao_" objid) t ext-sigs)))
-         (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) mod1ty))
+         (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) mod1ty))
+         (xis-ex (if xaoa-p (xa-xis-export-hmod hmod0 mod1ty (or (xa-cli-xis-owner) objid) nil o2 strict-tc no-tc) (cons "" (map))))
+         (xis-sp (if xaoa-p (xa-xis-splice-hmod hmod0 xis-tbl local-set o2 no-tc) (cons hmod0 nil)))
+         (hmod (car xis-sp))
+         (xis-uses (cdr xis-sp))
          (mod-data (xa-air-mod-data hmod))
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
@@ -342,10 +345,17 @@
          (mod5 (car ipr))
          (init-ir (cdr ipr))
          (code-forms (reverse (xa-rev-prepend init-ir (xa-rev-prepend hook-ir (car t-flat)))))
-         (tres0 (if xao7-p (xa-xao-enc-text-bin code-forms) (xa-xao-enc-text code-forms)))
+         (tres0 (cond
+                  ((and xaoa-p (not acr-mode))
+                   (xa-xaoa-enc-text-x64
+                     (xa-xaoa-unit-specs u-irs (car f-sp) t-irs (cdr f-sp) fn-lbl-map hook-ir init-ir initlbl objid bt-end-lbl mod5 nil)))
+                  (xao7-p (xa-xao-enc-text-bin code-forms))
+                  (t (xa-xao-enc-text code-forms))))
          (ute-pr (xa-xao-extract-user-text-end (nth 2 tres0) bt-end-lbl nil))
          (user-text-end (car ute-pr))
-         (tres (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0)))
+         (tres (if (and xaoa-p (not acr-mode))
+                 (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0) (nth 4 tres0))
+                 (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0))))
          (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord mod5)) mod5 nil))
          (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod5)) mod5 g2))
          (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord mod5)) mod5 g3))
@@ -360,10 +370,24 @@
                (xa-emit-data-fnclos (xa-cmod-xcmfunord mod5) mod5 c4)))
          (cres (if xao7-p (xa-xao-enc-data-bin (reverse c5)) (xa-xao-enc-data (reverse c5))))
          (expnames (xa-export-names-for mod5)))
-    (xa-xao-abi-desc-emit mod5 lmod xao7-p
-      (if xao7-p
-        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
-        (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
+    (if (and xaoa-p (not acr-mode))
+      (cons (xa-xaoa-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end (cdr xis-ex) xis-uses)
+            (car xis-ex))
+      (xa-xao-abi-desc-emit mod5 lmod xao7-p
+        (if xao7-p
+          (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
+          (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end))))))
+
+;; Compile one x86-64 incremental module through the AIR pipeline into `XAO1`, `XAO7`, or `XAOA`.
+(def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
+  (let ((xaoa-p (and xao7-p (xa-cli-xaoa-p))))
+    (if xaoa-p
+      (car (xa-compile-xao-air-x64-core-ex forms0 objid extalist forcehooks ifitems t xme-p t (map)))
+      (xa-compile-xao-air-x64-core-ex forms0 objid extalist forcehooks ifitems xao7-p xme-p nil (map)))))
+
+;; Pure XAOA x86-64 entrypoint returning `(cons xaoa-bytes xis-bytes)` for the thin `!fs` CLI wrapper.
+(def xa-compile-xao-air-x64-core-xaoa (forms0 objid extalist forcehooks ifitems xme-p xis-tbl) (!jit !io !try)
+  (xa-compile-xao-air-x64-core-ex forms0 objid extalist forcehooks ifitems t xme-p t xis-tbl))
 ;; Compile one x86-64 AIR module into text-format `XAO1`.
 (def- xa-compile-xao-air-x64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems nil nil))
@@ -391,7 +415,14 @@
          (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
          (cmod2 (car ipr))
          (init-ir (cdr ipr))
-         (tramp-code (xa-append-fast (xa-air-m4b-trampoline-ir-mask (if otel-p 261118 195582)) (xa-air-m4b-jit-compat-ir)))
+         (xaoa-p (and xao7-p (xa-cli-xaoa-p)))
+         (jit-p (if xaoa-p (xa-cli-xaoa-jit-p) t))
+         (cm-p (and xaoa-p (not jit-p) (xa-cli-xaoa-climain-p)))
+         (tmask (if (and xaoa-p (not jit-p))
+                  (fxor (if cm-p 1 0) (if otel-p 260846 195310))
+                  (if otel-p 261118 195582)))
+         (tramp-base (xa-air-m4b-trampoline-ir-mask tmask))
+         (tramp-code (xa-append-fast tramp-base (xa-air-m4b-jit-compat-ir)))
          (rt-code0 (xa-air-xao-x64-flatten-irs rt-irs cmod2 (xa-rev-prepend tramp-code nil)))
          (rt-code (reverse (if need-init (xa-rev-prepend init-ir rt-code0) rt-code0)))
          (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) otel-p))
@@ -405,9 +436,15 @@
          (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs nil otel-p) extra-c))
          (def-lbls (xa-air-m4b-collect-data-lbls rt-code
                      (xa-air-m4b-collect-data-lbls rt-data0 (xa-lbl-put "xa_bss_base" t nil))))
-         (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil))
+         (jit-syms (if jit-p (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil) nil))
          (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs jit-syms otel-p) extra-c))
-         (tres (if xao7-p (xa-xao-enc-text-bin rt-code) (xa-xao-enc-text rt-code)))
+         (tres (cond
+                 (xaoa-p (xa-xaoa-enc-text-x64
+                           (xa-append-fast
+                             (xa-xaoa-rt-specs tramp-base rt-irs (xa-air-mod-funcs rt-mod) (if need-init init-ir nil) nil jit-p (xa-cli-xaoa-nopar-p) cmod2)
+                             (xa-air-m4b-hw-leaf-spans))))
+                 (xao7-p (xa-xao-enc-text-bin rt-code))
+                 (t (xa-xao-enc-text rt-code))))
          (gres
            (cond
              ((null g4) (list 0 "" nil nil))
@@ -415,9 +452,10 @@
              (t (xa-xao-enc-data (reverse g4)))))
          (mres (list 0 "" nil nil))
          (cres (if xao7-p (xa-xao-enc-data-bin rt-data) (xa-xao-enc-data rt-data))))
-    (if xao7-p
-      (xa-xao7-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres cres nil (xa-cmod-new) nil 0)
-      (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0))))
+    (cond
+      (xaoa-p (xa-xaoa-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres cres nil (xa-cmod-new) nil 0 (map) nil))
+      (xao7-p (xa-xao7-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres cres nil (xa-cmod-new) nil 0))
+      (t (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0)))))
 ;; Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
 (def xa-compile-rt-xao-air-x64 () (!io !try) (xa-compile-rt-xao-air-x64-fmt nil))
 ;; Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.

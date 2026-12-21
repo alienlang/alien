@@ -1,0 +1,76 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/check-xaoa-extraction.aln -- Pure-Alien zero-drift extraction check for
+;;; `tools/xao_linker/xa_xao_checked.aln` -> `bench/verify/xaoa_checked_proof.lean`.
+(import sh :as sh)
+(import str :as s)
+
+;; Ordered 28 Lean-extracted roots from tools/xao_linker/xa_xao_checked.aln.
+(def- xaoa-roots () -> str
+  (cat "xaoa-chk-span-ok,xaoa-chk-u8,xaoa-chk-u16le,xaoa-chk-u32le,xaoa-chk-i32le,"
+       "xaoa-chk-pow2-align-p,xaoa-chk-sec-len-ok-p,xaoa-chk-magic-p,xaoa-chk-flags-ok-p,"
+       "xaoa-chk-header-sum,xaoa-chk-header-rc,xaoa-chk-fspan-one,xaoa-chk-fspan-step,"
+       "xaoa-chk-fspan-rc,xaoa-chk-dspan-flags-ok-p,xaoa-chk-dsec-len,xaoa-chk-dsec-gaps-empty-p,"
+       "xaoa-chk-dspan-one,xaoa-chk-dspan-step,xaoa-chk-dspan-rc,xaoa-chk-xis-use-one,"
+       "xaoa-chk-xis-use-step,xaoa-chk-xis-use-rc,xaoa-chk-patch-site-size,"
+       "xaoa-chk-patch-kind-ok-p,xaoa-chk-xrel2-rec-rc,xaoa-chk-span-xrel2-site-ok,"
+       "xaoa-chk-sym-target-rc"))
+
+;; Slice the text strictly between `-- BEGIN EXTRACTED XAOA_CHECKED\n` and `-- END EXTRACTED XAOA_CHECKED`.
+(def- extract-checked-in-block ((raw str)) -> (? str)
+  (let* ((bmark "-- BEGIN EXTRACTED XAOA_CHECKED\n")
+         (emark "-- END EXTRACTED XAOA_CHECKED")
+         (bpos (string-find raw bmark 0)))
+    (if (fx< bpos 0)
+      nil
+      (let* ((start (fx+ bpos (len bmark)))
+             (epos (string-find raw emark start)))
+        (if (fx< epos 0) nil (sub raw start epos))))))
+
+;; Compare fresh `build/alien-lean` extraction against `bench/verify/xaoa_checked_proof.lean` (or update with `--update`).
+(def- run-check ((lean-bin str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
+  (let* ((src "tools/xao_linker/xa_xao_checked.aln")
+         (proof "bench/verify/xaoa_checked_proof.lean")
+         (out (sh/path-join dir "fresh_xaoa.lean"))
+         (r (sh/exec-cmd (list lean-bin "--file" src "--roots" (xaoa-roots)
+                               "--module" "XaoaCheckedProof" "--import-prelude" "--out" out) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] alien-lean on " src ": " (at r 1) (at r 2))) 1)
+      (let ((fresh (if (sh/file-p out) (sh/read-file-or out "") ""))
+            (raw (if (sh/file-p proof) (sh/read-file-or proof "") "")))
+        (cond
+          ((fx= (len fresh) 0)
+           (progn (print-err "[FAIL] fresh alien-lean extraction is empty") 1))
+          ((fx= (len raw) 0)
+           (progn (print-err (cat "[FAIL] missing or empty " proof)) 1))
+          (t
+           (let ((old-blk (extract-checked-in-block raw)))
+             (cond
+               ((null old-blk)
+                (progn (print-err (cat "[FAIL] " proof " missing BEGIN/END EXTRACTED XAOA_CHECKED markers")) 1))
+               (update
+                (let* ((bmark "-- BEGIN EXTRACTED XAOA_CHECKED\n")
+                       (emark "-- END EXTRACTED XAOA_CHECKED")
+                       (bpos (string-find raw bmark 0))
+                       (start (fx+ bpos (len bmark)))
+                       (epos (string-find raw emark start))
+                       (rebuilt (cat (sub raw 0 start) fresh (sub raw epos (len raw)))))
+                  (if (sh/write-atomic proof rebuilt 420)
+                    (progn (print (cat "Updated " proof)) 0)
+                    (progn (print-err (cat "[FAIL] cannot write " proof)) 1))))
+               ((equal old-blk fresh)
+                (progn (print (cat "[PASS] " proof " extracted block is byte-identical to fresh alien-lean output")) 0))
+               (else
+                (progn (print-err (cat "[FAIL] " proof " extracted block drifted from " src " (rerun with --update)")) 1))))))))))
+
+;; CLI entry point (`--check` or `--update`).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (update (equal args (list "--update")))
+         (lean-bin (sh/abs-path "build/alien-lean")))
+    (cond
+      ((and (not update) (not (null args)) (not (equal args (list "--check"))))
+       (progn (print-err "usage: check-xaoa-extraction.aln [--check|--update]") 2))
+      ((not (sh/file-p lean-bin))
+       (progn (print-err "[FAIL] missing build/alien-lean") 1))
+      (else
+       (sh/with-temp-dir "xaoa-ext" (lambda ((dir str)) (run-check lean-bin dir update)))))))

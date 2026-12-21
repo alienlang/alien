@@ -1031,6 +1031,140 @@
         "rt_fatal_str" "rt_restore_heap_regs" "rt_err_notfn" "rt_err_arity"
         "rt_err_type" "rt_err_i64_val" "rt_err_catch_depth"))
 
+;; Build a map of compact core runtime root names (`_start` + `xa-air-rt-compact-core-roots`) for `_runtime.xao10` `fspan` flags.
+(def- xa-air-rt-list-to-set (xs m)
+  (if (null xs) m (xa-air-rt-list-to-set (cdr xs) (put m (car xs) t))))
+(def xa-air-rt-core-root-set ()
+  (xa-air-rt-list-to-set (cons "_start" (xa-air-rt-compact-core-roots)) (map)))
+
+;; Unconditional non-JIT, non-profile `_runtime.xao10` target aliases matching direct `-O2`.
+(def- xa-air-rt-pairs-to-map (ps m)
+  (if (null ps) m (xa-air-rt-pairs-to-map (cdr ps) (put m (car (car ps)) (cdr (car ps))))))
+(def xa-air-rt-nonjit-xaoa-alias-map ()
+  (xa-air-rt-pairs-to-map
+    (xa-append-fast
+      '(("rt_sandbox_worker_main" . "rt_aot_jit_unwind")
+        ("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon")
+        ("rt_cli_run_repl" . "rt_err_arity")
+        ("rt_jit_invoke_tramp" . "rt_aot_jit_unwind")
+        ("rt_sb_longjmp" . "rt_aot_jit_unwind")
+        ("rt_print_profile" . "rt_print_profile_empty")
+        ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
+        ("rt_w1s_helper_reap" . "rt_aot_jit_unwind")
+        ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
+        ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
+        ("rt_w1s_prefault_nursery" . "rt_freeze_noop")
+        ("rt_w1s_gc_scan_major_loop_sbin" . "rt_w1s_gc_scan_major_loop_sbin_diet")
+        ("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet")
+        ("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop")
+        ("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad")
+        ("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64"))
+      (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-nonjit-sb-alts)))
+    (map)))
+
+;; True iff `lbl` starts an independent non-root x86-64 trampoline section safe to split into its own `fspan`.
+(def- xa-xaoa-tramp-cut-p (lbl)
+  (and (stringp lbl)
+       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_call_clo_vec rt_tail_guard rt_x64_wr_slow rt_catch_barrier rt_clone_thread rt_crc32c_hw rt_x64_sys_time_ns rt_x64_u8_copy_avx512 rt_x64_detect_sse41 ")))
+
+;; Split x86-64 `tramp-ir` at independent top-level trampoline boundaries so unused trampolines shake out cleanly.
+(def- xa-xaoa-split-tramp-x64 (ir cur-sym cur-fl cur-acc out)
+  (if (null ir)
+    (reverse (if (null cur-acc) out (cons (list cur-sym (reverse cur-acc) 1 cur-fl) out)))
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)) (xa-xaoa-tramp-cut-p (nth 1 ins)))
+        (xa-xaoa-split-tramp-x64 (cdr ir) (nth 1 ins) 0 (list ins)
+          (if (null cur-acc) out (cons (list cur-sym (reverse cur-acc) 1 cur-fl) out)))
+        (xa-xaoa-split-tramp-x64 (cdr ir) cur-sym cur-fl (cons ins cur-acc) out)))))
+
+;; Extra single-threaded non-JIT/non-par/non-FFI `_runtime.xao10` aliases (100% GC-safe, matching direct `-O2`).
+(def xa-air-rt-nopar-xaoa-alias-map (base-am)
+  (xa-air-rt-pairs-to-map
+    '(("rt_freeze_const_globals" . "rt_freeze_soft_init")
+      ("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
+      ("rt_w1s_exit_detach" . "rt_freeze_noop")
+      ("rt_w1s_gc_scan_mod_list_minor" . "rt_freeze_noop")
+      ("rt_w1s_gc_scan_mod_list_2gen" . "rt_freeze_noop")
+      ("rt_w1s_acr_arena_unspill" . "rt_lib_stop_threads_nopar")
+      ("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
+      ("rt_ffi_slab_free" . "rt_ffi_slab_free_none")
+      ("rt_ext_bytes_prescan_no_host" . "rt_pal_futex_table_destroy")
+      ("rt_ext_bytes_prescan_no_host_chk" . "rt_lib_stop_threads_nopar")
+      ("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
+      ("rt_w2p_sbin_drop" . "rt_w1s_los_drop")
+      ("rt_w2p_sbin_release_all_tc" . "rt_w1s_los_release_all_tc")
+      ("rt_w1s_rem_grow_and_push" . "rt_w1s_rem_grow_and_push_nomut")
+      ("rt_rem_slot" . "rt_rem_slot_nomut")
+      ("rt_w1d_eq_rec_pack" . "rt_lib_stop_threads_nopar")
+      ("rt_w1d_hash_d_pack" . "rt_lib_stop_threads_nopar")
+      ("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar")
+      ("rt_w1d_fmt_cold" . "rt_w1d_fmt_obj_str")
+      ("rt_err_arity_clo" . "rt_err_arity")
+      ("rt_intern_buf" . "rt_st_intern_buf_ptr")
+      ("rt_intern_buf_ptr" . "rt_st_intern_buf_ptr")
+      ("rt_b_string_to_symbol" . "rt_st_string_to_symbol")
+      ("rt_sym_cache_clr" . "rt_freeze_noop")
+      ("rt_w1s_compile_run_p" . "rt_lib_stop_threads_nopar")
+      ("rt_w2p_pfold_chunk_entry" . "rt_lib_attach_tc")
+      ("rt_w2p_pmap_chunk_entry" . "rt_lib_thread_detach"))
+    (xa-air-rt-pairs-to-map (xa-air-rt-no-fut-elf-alts) base-am)))
+
+;; Build ordered `_runtime.xao10` span specs: split trampoline `fspan`s, per-routine `fspan`s, optional `init`.
+(def xa-xaoa-rt-specs (tramp-ir rt-irs rt-fns init-ir is-a64 jit-p nopar-p mod)
+  (let* ((rset (xa-air-rt-core-root-set))
+         (am0 (if jit-p nil (xa-air-rt-nonjit-xaoa-alias-map)))
+         (am (if (and (not jit-p) nopar-p) (xa-air-rt-nopar-xaoa-alias-map am0) am0))
+         (tir (cond ((null am) tramp-ir)
+                    (is-a64 (xa-air-rt-a64-rewrite-ir-aliases tramp-ir am nil))
+                    (t (xa-air-rt-x64-rewrite-ir-aliases tramp-ir am nil))))
+         (aln (if is-a64 4 1))
+         (s0 (if is-a64 (list (list "_start" tir 4 8)) (xa-xaoa-split-tramp-x64 tir "_start" 8 nil nil)))
+         (rspecs (xa-xaoa-rt-fn-specs rt-irs rt-fns rset am is-a64 mod nil))
+         (s-init (if (null init-ir) nil (list (list "xa_init__rt_" init-ir aln 1)))))
+    (xa-append-fast s0 (xa-append-fast rspecs s-init))))
+
+(def- xa-xaoa-rt-fn-specs (irs fns rset am is-a64 mod acc)
+  (if (or (null irs) (null fns))
+    (reverse acc)
+    (let* ((ir0 (car irs)) (ir1 (if is-a64 ir0 (xa-peephole-for-mod ir0 mod)))
+           (ir (cond ((null am) ir1)
+                     (is-a64 (xa-air-rt-a64-rewrite-ir-aliases ir1 am nil))
+                     (t (xa-air-rt-x64-rewrite-ir-aliases ir1 am nil))))
+           (nm (xa-air-fn-name (car fns))))
+      (xa-xaoa-rt-fn-specs (cdr irs) (cdr fns) rset am is-a64 mod
+        (cons (list nm ir (if is-a64 4 1) (if (has rset nm) 8 0)) acc)))))
+
+;; Rewrite x86-64 IR jump/call/jcc target labels through alias map `am` for non-JIT `_runtime.xao10`.
+(def xa-air-rt-x64-rewrite-ir-aliases (ir am acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir)) (op (if (pairp ins) (car ins) -1)))
+      (xa-air-rt-x64-rewrite-ir-aliases (cdr ir) am
+        (cons
+          (cond
+            ((and (or (equal op 7) (equal op 8) (equal op 9)) (pairp (cdr ins)) (stringp (nth 1 ins)) (has am (nth 1 ins)))
+             (list op (get am (nth 1 ins))))
+            ((and (or (equal op 5) (equal op 6)) (pairp (cdr (cdr ins))) (stringp (nth 2 ins)) (has am (nth 2 ins)))
+             (list op (nth 1 ins) (get am (nth 2 ins))))
+            (t ins))
+          acc)))))
+
+;; Rewrite AArch64 IR branch/call target labels through alias map `am` for non-JIT `_runtime.xao10`.
+(def xa-air-rt-a64-rewrite-ir-aliases (ir am acc)
+  (if (null ir)
+    (reverse acc)
+    (let* ((ins (car ir)) (op (if (pairp ins) (car ins) nil)))
+      (xa-air-rt-a64-rewrite-ir-aliases (cdr ir) am
+        (cons
+          (cond
+            ((and (or (eq op 'b) (eq op 'bl)) (pairp (cdr ins)) (stringp (nth 1 ins)) (has am (nth 1 ins)))
+             (list op (get am (nth 1 ins))))
+            ((and (or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far))
+                  (pairp (cdr (cdr ins))) (stringp (nth 2 ins)) (has am (nth 2 ins)))
+             (list op (nth 1 ins) (get am (nth 2 ins))))
+            (t ins))
+          acc)))))
+
 ;; Minimal core roots for compact shaken builds: GC, allocation, and symbol interning stay live only when reached.
 (def xa-air-rt-compact-core-roots ()
   (list "rt_restore_heap_regs" "rt_err_notfn" "rt_err_arity" "rt_err_type" "rt_sb_stack_err" "rt_prim_oob"))

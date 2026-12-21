@@ -1,0 +1,474 @@
+;;; tools/xao_linker/xa_xao_checked.aln -- Pure checked XAOA (124-byte / 28-section) wire validator.
+;;; Top-level typed pure defs extracted mechanically by `alien-lean` into
+;;; `bench/verify/xaoa_checked_proof.lean` (`-- @alien-proof: extracted`, Init-only Lean 4.36.0),
+;;; plus `O(R log S)` production adapters invoked directly by `xa_xao_objects.aln` / `xa_xao_shake.aln`.
+
+;; ============================================================================
+;; 1. Bounded Little-Endian Wire Primitives (Lean-Extracted Pure Core)
+;; ============================================================================
+
+;; Overflow-free bounded slice check: `0 <= pos <= n` and `0 <= k <= n - pos`.
+(def xaoa-chk-span-ok ((n i64) (pos i64) (k i64)) -> bool
+  (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+;; Safe byte read from `u8-vec`, returning `0` when out of bounds.
+(def xaoa-chk-u8 ((buf u8-vec) (pos i64)) -> i64
+  (if (and (>= pos 0) (< pos (u8-vec-len buf))) (u8-vec-ref buf pos) 0))
+
+;; Safe little-endian unsigned 16-bit integer read from `buf[pos..pos+2)`.
+(def xaoa-chk-u16le ((buf u8-vec) (pos i64)) -> i64
+  (if (xaoa-chk-span-ok (u8-vec-len buf) pos 2)
+    (+ (xaoa-chk-u8 buf pos) (* (xaoa-chk-u8 buf (+ pos 1)) 256))
+    0))
+
+;; Safe little-endian unsigned 32-bit integer read from `buf[pos..pos+4)`.
+(def xaoa-chk-u32le ((buf u8-vec) (pos i64)) -> i64
+  (if (xaoa-chk-span-ok (u8-vec-len buf) pos 4)
+    (+ (+ (+ (xaoa-chk-u8 buf pos)
+             (* (xaoa-chk-u8 buf (+ pos 1)) 256))
+          (* (xaoa-chk-u8 buf (+ pos 2)) 65536))
+       (* (xaoa-chk-u8 buf (+ pos 3)) 16777216))
+    0))
+
+;; Safe little-endian signed 32-bit integer read from `buf[pos..pos+4)`.
+(def xaoa-chk-i32le ((buf u8-vec) (pos i64)) -> i64
+  (let ((u (xaoa-chk-u32le buf pos)))
+    (if (>= u 2147483648) (- u 4294967296) u)))
+
+;; True iff `a` is a permitted power-of-two span alignment in `{1, 2, 4, 8, 16, 32, 64}`.
+(def xaoa-chk-pow2-align-p ((a i64)) -> bool
+  (or (= a 1) (= a 2) (= a 4) (= a 8) (= a 16) (= a 32) (= a 64)))
+
+;; True iff section byte length `v` is within `[0, 256 MiB]`.
+(def xaoa-chk-sec-len-ok-p ((v i64)) -> bool
+  (and (>= v 0) (<= v 268435456)))
+
+;; ============================================================================
+;; 2. XAOA 124-Byte / 28-Section Header Validator
+;; ============================================================================
+
+;; True iff `hdr` has at least 124 bytes and starts with ASCII magic `"XAOA"`.
+(def xaoa-chk-magic-p ((hdr u8-vec)) -> bool
+  (and (>= (u8-vec-len hdr) 124)
+       (= (xaoa-chk-u8 hdr 0) 88)
+       (= (xaoa-chk-u8 hdr 1) 65)
+       (= (xaoa-chk-u8 hdr 2) 79)
+       (= (xaoa-chk-u8 hdr 3) 65)))
+
+;; True iff XAOA `flags` sets only defined bits 0..5 (bits 6..31 reserved 0).
+(def xaoa-chk-flags-ok-p ((flags i64)) -> bool
+  (and (>= flags 0) (<= flags 63)))
+
+;; Sum all 28 u32 section lengths at `hdr[8 + 4*idx]` (`idx` from `0` to `28`), failing with `-1` on cap overflow.
+(def xaoa-chk-header-sum ((hdr u8-vec) (idx i64) (acc i64) (rem i64)) -> i64
+  (requires (>= rem 0))
+  (decreases rem)
+  (cond
+    ((= idx 28) acc)
+    ((<= rem 0) -1)
+    ((or (< idx 0) (> idx 28)) -1)
+    (t
+     (let ((sl (xaoa-chk-u32le hdr (+ 8 (* idx 4)))))
+       (if (and (xaoa-chk-sec-len-ok-p sl) (<= sl (- 536870912 acc)))
+         (xaoa-chk-header-sum hdr (+ idx 1) (+ acc sl) (- rem 1))
+         -1)))))
+
+;; Validate the 124-byte XAOA header against `total-len`:
+;; returns 0 on success, or exact error code:
+;; -1 bad magic/truncated, -2 bad flags, -3 nonzero legacy reloc slots 11/12 (offsets 48/52),
+;; -4 empty obj_id or misaligned text/dspan/xrel2 lengths, -5 payload sum/cap mismatch, -6 bad user_text_end.
+(def xaoa-chk-header-rc ((hdr u8-vec) (total-len i64)) -> i64
+  (if (or (< total-len 124) (not (xaoa-chk-magic-p hdr)))
+    -1
+    (let* ((flags (xaoa-chk-u32le hdr 4))
+           (l-obj (xaoa-chk-u32le hdr 8))
+           (l-text (xaoa-chk-u32le hdr 16))
+           (l-tr32 (xaoa-chk-u32le hdr 48))
+           (l-cr64 (xaoa-chk-u32le hdr 52))
+           (l-dspan (xaoa-chk-u32le hdr 108))
+           (l-xrel2 (xaoa-chk-u32le hdr 116))
+           (ute (xaoa-chk-u32le hdr 120))
+           (is-a64 (= (mod (/ flags 16) 2) 1))
+           (sum (xaoa-chk-header-sum hdr 0 0 28)))
+      (cond
+        ((not (xaoa-chk-flags-ok-p flags)) -2)
+        ((or (not (= l-tr32 0)) (not (= l-cr64 0))) -3)
+        ((or (= l-obj 0)
+             (and is-a64 (not (= (mod l-text 4) 0)))
+             (not (= (mod l-dspan 25) 0))
+             (not (= (mod l-xrel2 16) 0)))
+         -4)
+        ((or (< sum 0) (not (= (+ 124 sum) total-len))) -5)
+        ((and (not (= ute 4294967295))
+              (or (> ute l-text) (and is-a64 (not (= (mod ute 4) 0)))))
+         -6)
+        (t 0)))))
+
+;; ============================================================================
+;; 3. Section 25 (`fspan`), Section 26 (`dspan`), and Section 27 (`xis_use`)
+;; ============================================================================
+
+;; Validate one Section 25 `fspan` record at `pos`; returns next byte offset `> pos` on success, or negative error code
+;; (`-12` truncated/bad sym_len, `-13` span bounds/order, `-14` alignment, `-15` reserved flags, `-16` xrel2 range).
+(def xaoa-chk-fspan-one ((buf u8-vec) (pos i64) (n i64) (cur-off i64) (text-len i64)
+                         (n-xrel2 i64) (is-a64 bool)) -> i64
+  (if (not (xaoa-chk-span-ok n pos 4))
+    -12
+    (let* ((slen (xaoa-chk-u32le buf pos))
+           (hdr-pos (+ pos (+ 4 slen))))
+      (if (or (<= slen 0) (> slen 268435456) (not (xaoa-chk-span-ok n (+ pos 4) (+ slen 84))))
+        -12
+        (let* ((off (xaoa-chk-u32le buf hdr-pos))
+               (tlen (xaoa-chk-u32le buf (+ hdr-pos 4)))
+               (aln (xaoa-chk-u32le buf (+ hdr-pos 8)))
+               (xr0 (xaoa-chk-u32le buf (+ hdr-pos 12)))
+               (xrc (xaoa-chk-u32le buf (+ hdr-pos 16)))
+               (fl (xaoa-chk-u32le buf (+ hdr-pos 20))))
+          (cond
+            ((or (not (= off cur-off)) (= tlen 0) (> tlen (- text-len off))) -13)
+            ((or (not (xaoa-chk-pow2-align-p aln))
+                 (and is-a64 (or (not (= (mod off 4) 0)) (not (= (mod tlen 4) 0)) (< aln 4))))
+             -14)
+            ((> fl 63) -15)
+            ((or (> xr0 n-xrel2) (> xrc (- n-xrel2 xr0))) -16)
+            (t (+ hdr-pos 84))))))))
+
+;; Validate sorted contiguous Section 25 `fspan` records partitioning `[0, text-len)` (`0` ok, `-11..-16` err).
+(def xaoa-chk-fspan-step ((buf u8-vec) (pos i64) (n i64) (cur-off i64) (text-len i64)
+                          (n-xrel2 i64) (is-a64 bool) (rem i64)) -> i64
+  (requires (>= rem 0))
+  (decreases rem)
+  (cond
+    ((= pos n) (if (= cur-off text-len) 0 -11))
+    ((<= rem 0) -11)
+    ((or (< pos 0) (> pos n)) -11)
+    (t
+     (let ((nxt (xaoa-chk-fspan-one buf pos n cur-off text-len n-xrel2 is-a64)))
+       (if (< nxt 0)
+         nxt
+         (let ((tlen (xaoa-chk-u32le buf (- nxt 80))))
+           (xaoa-chk-fspan-step buf nxt n (+ cur-off tlen) text-len n-xrel2 is-a64 (- rem 1))))))))
+
+;; Entry point validating Section 25 `fspan` bytes against `(text-len, n-xrel2, is-a64)`.
+(def xaoa-chk-fspan-rc ((buf u8-vec) (text-len i64) (n-xrel2 i64) (is-a64 bool)) -> i64
+  (if (or (< text-len 0) (< n-xrel2 0))
+    -11
+    (let ((n (u8-vec-len buf)))
+      (xaoa-chk-fspan-step buf 0 n 0 text-len n-xrel2 is-a64 n))))
+
+;; True iff Section 26 `dspan` flags set only bit 4 (`is_always_keep = 16`) and bit 5 (`is_gc_scanned_range = 32`).
+(def xaoa-chk-dspan-flags-ok-p ((fl i64)) -> bool
+  (or (= fl 0) (= fl 16) (= fl 32) (= fl 48)))
+
+;; Return declared byte length of data section `sec` (`1=.cdata`, `2=.gdata`, `3=.mdata`), or `-1`.
+(def xaoa-chk-dsec-len ((sec i64) (clen i64) (glen i64) (mlen i64)) -> i64
+  (cond ((= sec 1) clen) ((= sec 2) glen) ((= sec 3) mlen) (t -1)))
+
+;; Validate that every skipped section between `prev-sec` and `next-sec` has byte length `0`.
+(def xaoa-chk-dsec-gaps-empty-p ((prev-sec i64) (next-sec i64) (clen i64) (glen i64) (mlen i64)) -> bool
+  (and (or (not (and (< prev-sec 1) (< 1 next-sec))) (= clen 0))
+       (or (not (and (< prev-sec 2) (< 2 next-sec))) (= glen 0))
+       (or (not (and (< prev-sec 3) (< 3 next-sec))) (= mlen 0))))
+
+;; Validate one 25-byte Section 26 `dspan` record at `pos`; returns `0` ok or negative error code (`-21..-26`).
+(def xaoa-chk-dspan-one ((buf u8-vec) (pos i64) (n i64) (cur-sec i64) (cur-off i64)
+                         (clen i64) (glen i64) (mlen i64) (n-xrel2 i64)) -> i64
+  (if (not (xaoa-chk-span-ok n pos 25))
+    -21
+    (let* ((sec (xaoa-chk-u8 buf pos))
+           (off (xaoa-chk-u32le buf (+ pos 1)))
+           (dlen (xaoa-chk-u32le buf (+ pos 5)))
+           (aln (xaoa-chk-u32le buf (+ pos 9)))
+           (xr0 (xaoa-chk-u32le buf (+ pos 13)))
+           (xrc (xaoa-chk-u32le buf (+ pos 17)))
+           (fl (xaoa-chk-u32le buf (+ pos 21)))
+           (slen (xaoa-chk-dsec-len sec clen glen mlen))
+           (same-sec (= sec cur-sec))
+           (prev-done (if (= cur-sec 0) t (= cur-off (xaoa-chk-dsec-len cur-sec clen glen mlen))))
+           (expect-off (if same-sec cur-off 0)))
+      (cond
+        ((or (< sec 1) (> sec 3) (< sec cur-sec)) -22)
+        ((and (not same-sec) (or (not prev-done) (not (xaoa-chk-dsec-gaps-empty-p cur-sec sec clen glen mlen)))) -23)
+        ((or (not (= off expect-off)) (= dlen 0) (> dlen (- slen off))) -23)
+        ((not (xaoa-chk-pow2-align-p aln)) -24)
+        ((not (xaoa-chk-dspan-flags-ok-p fl)) -25)
+        ((or (> xr0 n-xrel2) (> xrc (- n-xrel2 xr0))) -26)
+        (t 0)))))
+
+;; Validate sorted contiguous Section 26 `dspan` 25-byte records partitioning `.cdata`(1), `.gdata`(2), `.mdata`(3).
+(def xaoa-chk-dspan-step ((buf u8-vec) (pos i64) (n i64) (cur-sec i64) (cur-off i64)
+                          (clen i64) (glen i64) (mlen i64) (n-xrel2 i64) (rem i64)) -> i64
+  (requires (>= rem 0))
+  (decreases rem)
+  (cond
+    ((= pos n)
+     (let ((need (if (= cur-sec 0) 0 (xaoa-chk-dsec-len cur-sec clen glen mlen))))
+       (if (and (= cur-off need) (xaoa-chk-dsec-gaps-empty-p cur-sec 4 clen glen mlen)) 0 -21)))
+    ((<= rem 0) -21)
+    ((or (< pos 0) (> pos n)) -21)
+    (t
+     (let ((rc (xaoa-chk-dspan-one buf pos n cur-sec cur-off clen glen mlen n-xrel2)))
+       (if (< rc 0)
+         rc
+         (let ((sec (xaoa-chk-u8 buf pos))
+               (off (xaoa-chk-u32le buf (+ pos 1)))
+               (dlen (xaoa-chk-u32le buf (+ pos 5))))
+           (xaoa-chk-dspan-step buf (+ pos 25) n sec (+ off dlen) clen glen mlen n-xrel2 (- rem 1))))))))
+
+;; Entry point validating Section 26 `dspan` bytes against `(clen, glen, mlen, n-xrel2)`.
+(def xaoa-chk-dspan-rc ((buf u8-vec) (clen i64) (glen i64) (mlen i64) (n-xrel2 i64)) -> i64
+  (let ((n (u8-vec-len buf)))
+    (if (or (< clen 0) (< glen 0) (< mlen 0) (< n-xrel2 0) (not (= (mod n 25) 0)))
+      -21
+      (xaoa-chk-dspan-step buf 0 n 0 0 clen glen mlen n-xrel2 (/ n 25)))))
+
+;; Validate one Section 27 `xis_use` record at `pos`; returns next byte offset `> pos`, or `-31`/`-32`.
+(def xaoa-chk-xis-use-one ((buf u8-vec) (pos i64) (n i64)) -> i64
+  (if (not (xaoa-chk-span-ok n pos 4))
+    -31
+    (let ((mlen (xaoa-chk-u32le buf pos)))
+      (if (or (<= mlen 0) (> mlen 268435456) (not (xaoa-chk-span-ok n (+ pos 4) (+ mlen 4))))
+        -32
+        (let* ((spos (+ pos (+ 4 mlen)))
+               (slen (xaoa-chk-u32le buf spos)))
+          (if (or (<= slen 0) (> slen 268435456) (not (xaoa-chk-span-ok n (+ spos 4) (+ slen 60))))
+            -32
+            (+ spos (+ 4 (+ slen 60)))))))))
+
+;; Validate Section 27 `xis_use` obligation record framing (`[u32 mod_len, mod, u32 sym_len, sym, 60B tail]*`).
+(def xaoa-chk-xis-use-step ((buf u8-vec) (pos i64) (n i64) (rem i64)) -> i64
+  (requires (>= rem 0))
+  (decreases rem)
+  (cond
+    ((= pos n) 0)
+    ((<= rem 0) -31)
+    ((or (< pos 0) (> pos n)) -31)
+    (t
+     (let ((nxt (xaoa-chk-xis-use-one buf pos n)))
+       (if (< nxt 0) nxt (xaoa-chk-xis-use-step buf nxt n (- rem 1)))))))
+
+;; Entry point validating Section 27 `xis_use` bytes.
+(def xaoa-chk-xis-use-rc ((buf u8-vec)) -> i64
+  (let ((n (u8-vec-len buf)))
+    (xaoa-chk-xis-use-step buf 0 n n)))
+
+;; ============================================================================
+;; 4. Section 28 (`xrel2`) Patch-Site, Kind & Strict Half-Open Intra-Atom Checks
+;; ============================================================================
+
+;; Patched byte width for XREL2 `patch_kind` (`0,1,3,4 -> 4`; `2,5 -> 8`; else `-1`).
+(def xaoa-chk-patch-site-size ((pkind i64)) -> i64
+  (cond
+    ((or (= pkind 0) (= pkind 1) (= pkind 3) (= pkind 4)) 4)
+    ((or (= pkind 2) (= pkind 5)) 8)
+    (t -1)))
+
+;; True iff `(psec, pkind, poff)` is legal for target architecture `is-a64`.
+(def xaoa-chk-patch-kind-ok-p ((psec i64) (pkind i64) (poff i64) (is-a64 bool)) -> bool
+  (cond
+    ((or (< psec 0) (> psec 3) (< poff 0)) nil)
+    ((= pkind 2) t)
+    ((not is-a64) (and (= psec 0) (or (= pkind 0) (= pkind 1))))
+    (t (and (= psec 0) (= (mod poff 4) 0) (or (= pkind 3) (= pkind 4) (= pkind 5))))))
+
+;; Validate one Section 28 `xrel2` 16-byte record against section lengths, `nsyms`, and resolved local atom `[atom-off, atom-off+atom-len)`.
+;; Enforces strictly half-open `atom-off <= raw_off + addend < atom-off + atom-len` on ALL local raw records (`eff == atom_end` -> `-47`).
+(def xaoa-chk-xrel2-rec-rc ((psec i64) (pkind i64) (flags i64) (poff i64) (tid i64) (addend i64)
+                            (psec-len i64) (is-a64 bool) (nsyms i64)
+                            (tsec-len i64) (atom-off i64) (atom-len i64)) -> i64
+  (let ((sz (xaoa-chk-patch-site-size pkind)))
+    (cond
+      ((not (= flags 0)) -41)
+      ((or (< psec 0) (> psec 3)) -42)
+      ((or (< sz 0) (not (xaoa-chk-patch-kind-ok-p psec pkind poff is-a64))) -43)
+      ((not (xaoa-chk-span-ok psec-len poff sz)) -44)
+      ((< tid 2147483648)
+       (if (and (>= tid 0) (< tid nsyms)) 0 -45))
+      (t
+       (let* ((raw-off (mod tid 536870912))
+              (eff (+ raw-off addend)))
+         (cond
+           ((or (< raw-off 0) (>= raw-off tsec-len) (<= atom-len 0)
+                (< atom-off 0) (< raw-off atom-off) (>= raw-off (+ atom-off atom-len)))
+            -46)
+           ((or (< eff atom-off) (>= eff (+ atom-off atom-len))) -47)
+           (t 0)))))))
+
+;; True iff an XREL2 record at `(psec, pkind, poff)` fits strictly inside owning span `(span-sec, span-off, span-len)`.
+(def xaoa-chk-span-xrel2-site-ok ((psec i64) (pkind i64) (poff i64)
+                                  (span-sec i64) (span-off i64) (span-len i64)) -> bool
+  (let ((sz (xaoa-chk-patch-site-size pkind)))
+    (and (= psec span-sec)
+         (> sz 0)
+         (>= span-off 0)
+         (> span-len 0)
+         (>= poff span-off)
+         (<= sz (- (+ span-off span-len) poff)))))
+
+;; Validate a symbolic XREL2 target (`bit 31 == 0`) in Phase 1:
+;; - Address-only end-marker sentinels (`is-end-sentinel = t`) require `addend == 0` AND address-taking kind `{1, 2, 5}` (else `-48`).
+;; - All ordinary / executable / dereference targets require strictly half-open `0 <= addend < atom-len` (else `-49`).
+(def xaoa-chk-sym-target-rc ((pkind i64) (addend i64) (atom-len i64) (is-end-sentinel bool)) -> i64
+  (if is-end-sentinel
+    (if (and (= addend 0) (or (= pkind 1) (= pkind 2) (= pkind 5))) 0 -48)
+    (if (and (> atom-len 0) (>= addend 0) (< addend atom-len)) 0 -49)))
+
+;; ============================================================================
+;; 5. Production Linker Adapter (O(R log S) Binary-Search Atom Lookup)
+;; ============================================================================
+
+;; Copy `str` slice `[start, end)` into a `u8-vec` via `u8-vec-copy-str` for zero-loop C-speed handoff.
+(def xal-xaoa-slice-to-u8v ((s str) (start i64) (end i64)) -> u8-vec
+  (let ((n (fx- end start)))
+    (if (fx<= n 0)
+      (u8-vec-make 0 0)
+      (let (((v !u8-vec) (u8-vec-make n 0)))
+        (u8-vec-copy-str v 0 (sub s start end))))))
+
+;; Extract sorted `(offs-vec . lens-vec)` parallel `i64-vec` tables from validated Section 25 `fspan` bytes.
+(def- xal-xaoa-index-fspan-loop ((raw str) (pos i64) (end i64) (offs (list i64)) (lens (list i64)) (xr-s (list i64)) (xr-c (list i64)))
+  (if (fx>= pos end)
+    (vec (i64-vec-from-list (reverse offs)) (i64-vec-from-list (reverse lens))
+         (i64-vec-from-list (reverse xr-s)) (i64-vec-from-list (reverse xr-c)))
+    (let* ((slen (bytes-u32-at raw pos))
+           (hp (fx+ pos (fx+ 4 slen)))
+           (off (bytes-u32-at raw hp))
+           (tlen (bytes-u32-at raw (fx+ hp 4)))
+           (xr0 (bytes-u32-at raw (fx+ hp 12)))
+           (xrc (bytes-u32-at raw (fx+ hp 16))))
+      (xal-xaoa-index-fspan-loop raw (fx+ hp 84) end (cons off offs) (cons tlen lens) (cons xr0 xr-s) (cons xrc xr-c)))))
+
+;; Extract per-section sorted `(offs, lens, xr0, xrc)` vectors for Section 26 `dspan` (`1=.cdata, 2=.gdata, 3=.mdata`).
+(def- xal-xaoa-index-dspan-sec ((raw str) (pos i64) (end i64) (want-sec i64) (offs (list i64)) (lens (list i64)) (xr-s (list i64)) (xr-c (list i64)))
+  (if (fx>= pos end)
+    (vec (i64-vec-from-list (reverse offs)) (i64-vec-from-list (reverse lens))
+         (i64-vec-from-list (reverse xr-s)) (i64-vec-from-list (reverse xr-c)))
+    (let ((sec (at raw pos)))
+      (if (fx= sec want-sec)
+        (xal-xaoa-index-dspan-sec raw (fx+ pos 25) end want-sec
+          (cons (bytes-u32-at raw (fx+ pos 1)) offs)
+          (cons (bytes-u32-at raw (fx+ pos 5)) lens)
+          (cons (bytes-u32-at raw (fx+ pos 13)) xr-s)
+          (cons (bytes-u32-at raw (fx+ pos 17)) xr-c))
+        (xal-xaoa-index-dspan-sec raw (fx+ pos 25) end want-sec offs lens xr-s xr-c)))))
+
+;; Binary-search sorted span starts `offs[lo..hi)` for the unique span covering `target-off`, returning index or `-1`.
+(def- xal-xaoa-find-span-bsearch ((offs i64-vec) (lens i64-vec) (target-off i64) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi)
+    -1
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (so (i64-vec-ref offs mid))
+           (sl (i64-vec-ref lens mid)))
+      (cond
+        ((fx< target-off so) (xal-xaoa-find-span-bsearch offs lens target-off lo mid))
+        ((fx>= target-off (fx+ so sl)) (xal-xaoa-find-span-bsearch offs lens target-off (fx+ mid 1) hi))
+        (t mid)))))
+
+;; Validate every Section 28 `xrel2` record `i..n-1` via `xaoa-chk-xrel2-rec-rc` using `O(log S)` atom lookup.
+(def- xal-xaoa-validate-xrel2-loop ((raw str) (xr-base i64) (i i64) (n i64) (sec-lens (vec i64))
+                                    (span-idx vec) (is-a64 bool) (nsyms i64)) -> i64
+  (if (fx>= i n)
+    0
+    (let* ((p (fx+ xr-base (fxshl i 4)))
+           (psec (at raw p))
+           (pkind (at raw (fx+ p 1)))
+           (fl (fxor (at raw (fx+ p 2)) (fxshl (at raw (fx+ p 3)) 8)))
+           (poff (bytes-u32-at raw (fx+ p 4)))
+           (tid (bytes-u32-at raw (fx+ p 8)))
+           (add-u (bytes-u32-at raw (fx+ p 12)))
+           (addend (if (fx>= add-u 2147483648) (fx- add-u 4294967296) add-u))
+           (psec-len (if (and (fx>= psec 0) (fx<= psec 3)) (at sec-lens psec) 0))
+           (is-loc (fx>= tid 2147483648))
+           (tsec (if is-loc (fxand (fxshr tid 29) 3) 0))
+           (tsec-len (if is-loc (at sec-lens tsec) 0))
+           (raw-off (if is-loc (fxand tid 536870911) 0))
+           (sp (if is-loc (at span-idx tsec) nil))
+           (offs (if is-loc (at sp 0) nil))
+           (lens (if is-loc (at sp 1) nil))
+           (si (if is-loc (xal-xaoa-find-span-bsearch offs lens raw-off 0 (i64-vec-len offs)) -1))
+           (aoff (if (fx>= si 0) (i64-vec-ref offs si) 0))
+           (alen (if (fx>= si 0) (i64-vec-ref lens si) 0))
+           (rc (xaoa-chk-xrel2-rec-rc psec pkind fl poff tid addend psec-len is-a64 nsyms tsec-len aoff alen)))
+      (if (not (fx= rc 0))
+        rc
+        (xal-xaoa-validate-xrel2-loop raw xr-base (fx+ i 1) n sec-lens span-idx is-a64 nsyms)))))
+
+;; Verify every XREL2 record in `[xr0, xr0 + xrc)` fits strictly inside owning span `(span-sec, so, sl)`.
+(def- xal-xaoa-chk-span-sites-one ((raw str) (xr-base i64) (j i64) (end i64) (span-sec i64) (so i64) (sl i64)) -> bool
+  (if (fx>= j end)
+    t
+    (let* ((p (fx+ xr-base (fxshl j 4)))
+           (psec (at raw p))
+           (pkind (at raw (fx+ p 1)))
+           (poff (bytes-u32-at raw (fx+ p 4))))
+      (and (xaoa-chk-span-xrel2-site-ok psec pkind poff span-sec so sl)
+           (xal-xaoa-chk-span-sites-one raw xr-base (fx+ j 1) end span-sec so sl)))))
+
+;; Mark XREL2 record indices `[j, end)` as owned in `!u8-vec` `used`, setting sentinel byte `n` to 1 on overlap.
+(def- xal-xaoa-mark-xr-used ((j i64) (end i64) (n i64) (used !u8-vec)) -> !u8-vec
+  (if (fx>= j end)
+    used
+    (if (not (fx= (u8-vec-ref used j) 0))
+      (u8-vec-set used n 1)
+      (xal-xaoa-mark-xr-used (fx+ j 1) end n (u8-vec-set used j 1)))))
+
+;; Verify span ownership of XREL2 records across spans `si..ns-1` of section `span-sec`, setting `used[n]=1` on error.
+(def- xal-xaoa-chk-sec-sites-loop ((raw str) (xr-base i64) (span-sec i64) (sp vec) (si i64) (ns i64) (n i64) (used !u8-vec)) -> !u8-vec
+  (cond
+    ((not (fx= (u8-vec-ref used n) 0)) used)
+    ((fx>= si ns) used)
+    (t
+     (let* ((so (i64-vec-ref (at sp 0) si))
+            (sl (i64-vec-ref (at sp 1) si))
+            (xr0 (i64-vec-ref (at sp 2) si))
+            (xrc (i64-vec-ref (at sp 3) si)))
+       (if (not (xal-xaoa-chk-span-sites-one raw xr-base xr0 (fx+ xr0 xrc) span-sec so sl))
+         (u8-vec-set used n 1)
+         (xal-xaoa-chk-sec-sites-loop raw xr-base span-sec sp (fx+ si 1) ns n
+           (xal-xaoa-mark-xr-used xr0 (fx+ xr0 xrc) n used)))))))
+
+;; True iff every XREL2 record index `i..n-1` is owned by exactly one span (`used[i] == 1`).
+(def- xal-xaoa-all-xr-used-p ((used &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref used i) 0) nil)
+    (t (xal-xaoa-all-xr-used-p used (fx+ i 1) n))))
+
+;; Full production checked XAOA validation over raw file bytes and precomputed 29-element section offset vector `pv`.
+;; Returns `0` when completely valid, else a negative checked error code (`-1..-52`).
+(def xal-xaoa-validate-sections-rc ((raw str) (pv vec) (is-a64 bool) (nsyms i64)) -> i64
+  (let* ((n (len raw))
+         (hdr-rc (xaoa-chk-header-rc (xal-xaoa-slice-to-u8v raw 0 (if (fx< n 124) n 124)) n)))
+    (if (not (fx= hdr-rc 0))
+      hdr-rc
+      (let* ((l-text (fx- (at pv 3) (at pv 2)))
+             (l-gdata (fx- (at pv 4) (at pv 3)))
+             (l-mdata (fx- (at pv 5) (at pv 4)))
+             (l-cdata (fx- (at pv 6) (at pv 5)))
+             (n-xrel2 (fxshr (fx- (at pv 28) (at pv 27)) 4))
+             (fs-rc (xaoa-chk-fspan-rc (xal-xaoa-slice-to-u8v raw (at pv 24) (at pv 25)) l-text n-xrel2 is-a64))
+             (ds-rc (if (fx= fs-rc 0)
+                      (xaoa-chk-dspan-rc (xal-xaoa-slice-to-u8v raw (at pv 25) (at pv 26)) l-cdata l-gdata l-mdata n-xrel2)
+                      fs-rc))
+             (xu-rc (if (fx= ds-rc 0)
+                      (xaoa-chk-xis-use-rc (xal-xaoa-slice-to-u8v raw (at pv 26) (at pv 27)))
+                      ds-rc)))
+        (if (not (fx= xu-rc 0))
+          xu-rc
+          (let* ((sp0 (xal-xaoa-index-fspan-loop raw (at pv 24) (at pv 25) nil nil nil nil))
+                 (sp1 (xal-xaoa-index-dspan-sec raw (at pv 25) (at pv 26) 1 nil nil nil nil))
+                 (sp2 (xal-xaoa-index-dspan-sec raw (at pv 25) (at pv 26) 2 nil nil nil nil))
+                 (sp3 (xal-xaoa-index-dspan-sec raw (at pv 25) (at pv 26) 3 nil nil nil nil))
+                 (span-idx (vec sp0 sp1 sp2 sp3))
+                 (sec-lens (vec l-text l-cdata l-gdata l-mdata))
+                 (xr-rc (xal-xaoa-validate-xrel2-loop raw (at pv 27) 0 n-xrel2 sec-lens span-idx is-a64 nsyms)))
+            (if (not (fx= xr-rc 0))
+              xr-rc
+              (let* (((u0 !u8-vec) (xal-xaoa-chk-sec-sites-loop raw (at pv 27) 0 sp0 0 (i64-vec-len (at sp0 0)) n-xrel2 (u8-vec-make (fx+ n-xrel2 1) 0)))
+                     ((u1 !u8-vec) (xal-xaoa-chk-sec-sites-loop raw (at pv 27) 1 sp1 0 (i64-vec-len (at sp1 0)) n-xrel2 u0))
+                     ((u2 !u8-vec) (xal-xaoa-chk-sec-sites-loop raw (at pv 27) 2 sp2 0 (i64-vec-len (at sp2 0)) n-xrel2 u1))
+                     ((u3 !u8-vec) (xal-xaoa-chk-sec-sites-loop raw (at pv 27) 3 sp3 0 (i64-vec-len (at sp3 0)) n-xrel2 u2)))
+                (cond
+                  ((not (fx= (u8-vec-ref u3 n-xrel2) 0)) -51)
+                  ((not (xal-xaoa-all-xr-used-p u3 0 n-xrel2)) -52)
+                  (t 0))))))))))

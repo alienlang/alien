@@ -205,7 +205,12 @@
       (list "bench/verify/uri_checked/UriCheckedExtracted.lean")
       (list "lib/uri_checked.aln" "bench/verify/uri_checked/uri_roots.txt")
       (list "bench/verify/uri_checked/UriCheckedProof.lean")
-      "./bench/verify/uri_checked/check-uri-extraction.aln --update")))
+      "./bench/verify/uri_checked/check-uri-extraction.aln --update")
+    (script-entry "xaoa-checked" "bench/verify/check-xaoa-extraction.aln" (list "--check")
+      (list "bench/verify/xaoa_checked_proof.lean")
+      (list "tools/xao_linker/xa_xao_checked.aln")
+      (list "bench/verify/xaoa_checked_proof.lean")
+      "./bench/verify/check-xaoa-extraction.aln --check")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)

@@ -156,8 +156,34 @@
               (if (and ok (fx>= b 0) (fx<= b 268435456))
                 (xal-parse-cli (cdr rem) (put opts 5 b))
                 (values nil (cat "Invalid --bss-size (must be 0..268435456): " (car rem)))))))
-         (t
-          (values nil (cat "Unknown argument: " flag))))))))
+         (t (xal-parse-cli-sc-flag flag rem opts)))))))
+
+;; Handle Lane-C `--xaoa` / `--stdlib-cache` / `--prebuild-stdlib` / `--link-xao-files` flags without bloating `xal-parse-cli`.
+(def- xal-parse-cli-sc-flag ((flag str) (rem xal-StrList) (opts vec))
+  (cond
+    ((or (equal flag "--xaoa") (equal flag "--xao10"))
+     (xal-parse-cli rem (put opts 9 (cat (at opts 9) "+xaoa"))))
+    ((equal flag "--stdlib-cache-strict")
+     (xal-parse-cli rem (put opts 9 (cat (at opts 9) "+stdstrict"))))
+    ((equal flag "--stdlib-cache-verify-ir")
+     (xal-parse-cli rem (put opts 9 (cat (at opts 9) "+stdverir"))))
+    ((equal flag "--prebuild-stdlib")
+     (let ((o1 (put (put opts 0 "__prebuild_stdlib__") 1 "__prebuild_stdlib__")))
+       (xal-parse-cli rem (put o1 9 (cat (at o1 9) "+stdprebuild")))))
+    ((equal flag "--stdlib-cache")
+     (if (null rem) (values nil "Missing value for --stdlib-cache")
+       (xal-parse-cli (cdr rem) (put (put opts 3 (car rem)) 9 (cat (at opts 9) "+stdcache")))))
+    ((equal flag "--stdlib-root")
+     (if (null rem) (values nil "Missing value for --stdlib-root")
+       (xal-parse-cli (cdr rem) (put opts 9 (cat (at opts 9) "+stdroot:" (xal-hex-encode-loop (car rem) 0 (len (car rem)) nil))))))
+    ((equal flag "--cli-bin")
+     (if (null rem) (values nil "Missing value for --cli-bin")
+       (xal-parse-cli (cdr rem) (put opts 9 (cat (at opts 9) "+clibin:" (xal-hex-encode-loop (car rem) 0 (len (car rem)) nil))))))
+    ((equal flag "--link-xao-files")
+     (if (null rem) (values nil "Missing value for --link-xao-files")
+       (let ((o1 (put (put opts 0 "__link_xao__") 2 "__link_xao__")))
+         (xal-parse-cli (cdr rem) (put o1 9 (cat (at o1 9) "+linkxao:" (xal-hex-encode-loop (car rem) 0 (len (car rem)) nil)))))))
+    (t (values nil (cat "Unknown argument: " flag)))))
 
 ;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte for JSON escaping.
 (def xalj-hex-nibble ((v i64)) -> str
@@ -252,10 +278,44 @@
       (equal tgt "aarch64-apple-ios-sim")
       (equal tgt "x86_64-pc-windows-msvc")))
 
-;; Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux).
+;; Format Component C3 `--stdlib-cache` / `--link-xao-files` structured JSON summary.
+(def- xal-print-stdlib-cache-json ((st vec) (sc vec)) !io
+  (print
+    (bytes-concat
+      (list
+        "{\n"
+        "  \"out_elf\": " (xal-json-str (at st 0)) ",\n"
+        "  \"cache_dir\": " (xal-json-str (at st 3)) ",\n"
+        "  \"stdlib_cache_active\": " (xal-json-bool (at sc 0)) ",\n"
+        "  \"stdlib_cache_bypass_reason\": " (xal-json-str (at sc 1)) ",\n"
+        "  \"stdlib_units_total\": " (str (at sc 2)) ",\n"
+        "  \"stdlib_units_hit\": " (str (at sc 3)) ",\n"
+        "  \"stdlib_units_miss\": " (str (at sc 4)) ",\n"
+        "  \"stdlib_units_layer2_bypass\": " (str (at sc 5)) ",\n"
+        "  \"xis_leaves_loaded\": " (str (at sc 6)) ",\n"
+        "  \"xis_uses_emitted\": " (str (at sc 7)) ",\n"
+        "  \"xaoa_compacted\": " (xal-json-bool (at sc 8)) ",\n"
+        "  \"fspans_kept\": " (str (at sc 9)) ",\n"
+        "  \"fspans_total\": " (str (at sc 10)) ",\n"
+        "  \"dspans_kept\": " (str (at sc 11)) ",\n"
+        "  \"dspans_total\": " (str (at sc 12)) ",\n"
+        "  \"rt_hit\": " (xal-json-bool (at st 11)) ",\n"
+        "  \"stdlib_hit\": " (xal-json-bool (at st 12)) ",\n"
+        "  \"scan_ms\": " (xal-fmt-ms10 (at st 13)) ",\n"
+        "  \"compile_ms\": " (xal-fmt-ms10 (at st 14)) ",\n"
+        "  \"link_ms\": " (xal-fmt-ms10 (at st 16)) ",\n"
+        "  \"total_ms\": " (xal-fmt-ms10 (at st 17)) ",\n"
+        "  \"elf_bytes\": " (str (at st 18)) ",\n"
+        "  \"code_bytes\": " (str (at st 19)) ",\n"
+        "  \"data_bytes\": " (str (at st 20)) "\n"
+        "}"))))
+
+;; Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, stdlib-cache, or XAO ELF for Linux).
 (def xal-print-build-json ((st vec)) !io
   (let ((tgt (vec-get-or st 25 "")))
     (cond
+      ((equal tgt "stdlib-cache")
+       (xal-print-stdlib-cache-json st (at st 26)))
       ((equal tgt "linux-dbg-elf")
        (print
          (bytes-concat
@@ -335,6 +395,16 @@
 (def xal-print-build-text ((st vec)) !io
   (let ((tgt (vec-get-or st 25 "")))
     (cond
+      ((equal tgt "stdlib-cache")
+       (let ((sc (at st 26)))
+         (print
+           (bytes-concat
+             (list
+               "Built " (at st 0) " (" (str (at st 18)) " B, stdlib "
+               (str (at sc 3)) "/" (str (at sc 2)) " hits, xis_uses=" (str (at sc 7))
+               ", fspans=" (str (at sc 9)) "/" (str (at sc 10))
+               ") in " (xal-fmt-ms10 (at st 17)) " ms (compile=" (xal-fmt-ms10 (at st 14))
+               ", link=" (xal-fmt-ms10 (at st 16)) ")")))))
       ((equal tgt "linux-dbg-elf")
        (print
          (bytes-concat
