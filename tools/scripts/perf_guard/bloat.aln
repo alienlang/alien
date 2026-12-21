@@ -240,7 +240,9 @@
         (equal norm "rt_cuda_swish_ln_ptx.h") (equal norm "rt_cuda_jagged_bmm_attn_ptx.h") (equal norm "rt_cuda_sm90a_wgmma_ptx.h") (equal norm "rt_nccl_p2p_ptx.h")
         (equal norm "rt_dist_shm_dma_ptx.h") (equal norm "rt_cublaslt_silu_ptx.h") (equal norm "rt_dist_oneshot_mm_ptx.h") (equal norm "rt_cuda_8gpu_scale_ptx.h")
         (equal norm "rt_cuda_kernels_ptx.h") (equal norm "rt_cuda_recsys_v2_ptx.h") (equal norm "rt_cuda_recsys_ptx.h") (equal norm "rt_cuda_lora_ptx.h")
-        (equal norm "rt_cuda_paged_attn_ptx.h") (equal norm "rt_cuda_plan_ops_ptx.h") (equal norm "rt_vulkan_spirv_gen.h") (equal norm "rt_metal_msl_gen.h")))
+        (equal norm "rt_cuda_paged_attn_ptx.h") (equal norm "rt_cuda_plan_ops_ptx.h") (equal norm "rt_cuda_conv1d_direct_ptx.h")
+        (equal norm "rt_cuda_nvfp4_ptx.h") (equal norm "rt_cuda_flash_attn_ptx.h") (equal norm "rt_cuda_jagged_attn_ptx.h")
+        (equal norm "rt_vulkan_spirv_gen.h") (equal norm "rt_metal_msl_gen.h")))
   ;; Pre-validates the entire ml-dir tree in one O(N) openat/fstatat kernel walk (`find -P`): fails closed immediately on any unreadable subdir (EACCES) or any symlink (dir/file/broken/loop) or special file (FIFO/socket/device).
   (def- verify-ml-tree-clean ((ml-dir str)) -> (vec any) (!io !fs-ro !exec !try) (let* ((darg (pgf/find-dir-arg ml-dir))
            (argv (list "find" "-P" darg "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-not" "-type" "f" ")" ")" "-print0"))
