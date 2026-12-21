@@ -147,19 +147,6 @@ _Static_assert(sizeof(struct cap_ipc_env) == 72 && sizeof(struct dom_ident_out) 
                    DOM_PROBE == 9u && DOM_ALIEN_AI == 13u && DOM_DISPLAY == 14u &&
                    DOM_BLK_DRV == 40u && DOM_NIC_DRV == 46u,
                "Ring-3 ABI constants mismatch with capstone_uapp/usvc/disp_leaves.aln");
-extern i64 uapp_leaf_build_ipc_env(u8 *pg, i64 pglen, const u8 *pl, i64 plen, const u8 *hdr, i64 hlen);
-extern i64 uapp_leaf_ident_check(const u8 *id, i64 ilen, i64 target_dom, i64 mode);
-extern i64 uapp_leaf_files_enc_commit_sp(u8 *o, i64 olen, const u8 *sp3, i64 slen, const u8 *pm, i64 plen);
-extern i64 uapp_leaf_files_parse_sb(const u8 *sb, i64 slen, u8 *out, i64 olen);
-extern i64 uapp_leaf_files_replay_check(const u8 *frame, i64 flen, u8 *st, i64 slen, u8 *ckpt, i64 clen);
-extern i64 uapp_leaf_files_check_policy_hdr(const u8 *pi, i64 pilen, const u8 *digs, i64 dlen, const u8 *hashes, i64 hlen);
-extern i64 uapp_leaf_files_pack_mut_plan(u8 *plan, i64 plen, const u8 *meta, i64 mlen, const u8 *rep, i64 rlen);
-extern i64 uapp_leaf_files_check_sealed(const u8 *meta, i64 mlen, const u8 *row, i64 rlen);
-extern i64 uapp_leaf_files_verify_core(const u8 *core, i64 clen, const u8 *rows, i64 rlen, i64 nrows);
-extern i64 uapp_leaf_fill_svc_obs(u8 *obs, i64 olen, const u8 *id, i64 ilen, const u8 *extra32, i64 elen);
-extern i64 uapp_leaf_err_map(i64 kind, i64 code, i64 outcome);
-extern i64 uapp_leaf_files_eval_obj(const u8 *core, i64 clen, const u8 *meta, i64 mlen, u8 *io, i64 iolen);
-
 typedef i64 (*uapp_step_fn)(u8 *st, i64 sl, u8 *io, i64 il, u8 *mem, i64 ml);
 
 /* Fail-closed Ring-3 pointer allowlist: state buffer, U_HEAP, U_DMA, or kernel-received U_MOVE slot. */
@@ -236,14 +223,6 @@ static inline i64 uapp_run_machine(uapp_step_fn step, u8 *st, i64 sl, u64 a0, u6
             return AOS_EINVAL;
         }
     }
-}
-
-static inline u64 uapp_fill_ipc_env(u64 page_va, const struct dom_ident_out *id, u16 op, u16 err, u16 is_rep,
-                                    u64 cap32_h, u64 arg0, u64 arg1, u64 arg3, const u8 *pl, u16 plen) {
-    u64 hdr[7] = {(u64)op | ((u64)err << 16) | ((u64)is_rep << 32), (u32)id->dom_id, id->dom_gen, cap32_h, arg0, arg1, arg3};
-    i64 r = uapp_leaf_build_ipc_env((u8 *)(uintptr_t)page_va, 4096, pl ? pl : (const u8 *)hdr,
-                                    pl ? (i64)plen : 0, (const u8 *)hdr, sizeof hdr);
-    return r < 0 ? 0ull : (u64)r;
 }
 
 #endif

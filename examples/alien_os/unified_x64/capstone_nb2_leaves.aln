@@ -275,11 +275,11 @@
 (def xa-nb2-src ()
   (append (xa-nb2-ipc-src) (xa-nb2-step-src)))
 
-;; Emits combined NetBroker release leaves (capstone_nb_leaves + capstone_nb2_leaves).
+;; Emits combined NetBroker release leaves (capstone_nb_leaves + capstone_nb2_leaves + capstone_nb3_leaves).
 (def xa-nb-all-emit (raw wrapper dump) !fs-rw
-  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (append (xa-nb-mod-src) (xa-nb2-src)))
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (append (xa-nb-mod-src) (append (xa-nb2-src) (xa-nb3-src))))
                         "capstone_nb_leaves" ".alien.kern" raw wrapper dump))
 
 ;; Emits combined NetBroker AArch64 MIR dump for dual-arch --strict-unpriv verification.
 (def xa-nb-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
-  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (append (xa-nb-mod-src) (xa-nb2-src))) out))
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (append (xa-nb-mod-src) (append (xa-nb2-src) (xa-nb3-src)))) out))
