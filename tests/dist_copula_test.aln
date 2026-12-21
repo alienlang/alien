@@ -408,6 +408,19 @@
          (pt (estimate-value (ok (d/dist-mvt-cdf z3 h3 z3 cov3 5.0 256 4 7 lim)))))
     (cat "MVN_NARROW_LAST:" (bits (close "mvn all-narrow box" pn 8.979356106258323e-23 1e-36)) ":" (bits pt))))
 
+;; Verifies EVT/copula hot math kernels across the |h| < 0.006 near-zero log1p band and clamp-f boundary inputs.
+(def- review-dist-math-parity () -> str
+  (let* ((a (close "log1p(-0.0010214)" (q/log1p -0.001021428092809281) -0.0010219501059798893 5e-19))
+         (b (close "log1p(0.0024009)" (q/log1p 0.002400894218843769) 0.0023980166771805046 1e-18))
+         (c0 (close "clamp-f mid" (q/clamp-f 16384.5 0.0 32767.999999999996) 16384.5 1e-18))
+         (c1 (close "clamp-f nan" (q/clamp-f (q/nan) 0.0 32767.999999999996) 0.0 1e-18))
+         (c2 (close "clamp-f lo>hi" (q/clamp-f 5.0 2.0 1.0) 1.0 1e-18))
+         (gev0 (ok (e/dist-gev-logpdf 0.2005 0.20 0.85 0.15)))
+         (gpd0 (ok (e/dist-gpd-logpdf 0.001 0.0 1.10 0.20))))
+    (if (and (q/finite? gev0) (q/finite? gpd0))
+      (cat "DIST_MATH_PARITY:" (bits a) ":" (bits b) ":" (bits c0) ":" (bits c1) ":" (bits c2) ":" (bits gev0) ":" (bits gpd0))
+      (error "dist math parity check failed"))))
+
 ;; Returns a compact, exactly reproducible transcript with real numerical bits.
 (def main () -> str
   (cat "DIST_ORACLES " (sobol) " " (exact-boxes) " " (symmetry) " "
@@ -427,4 +440,5 @@
     (recovery 'gaussian 0.58 0.0) " " (recovery 'clayton 1.4 0.0) " " (recovery 'gumbel 1.85 0.0) " "
     (review-t-boundary) " " (review-evt-tail) " " (review-evt-support) " " (review-copula-high-theta) " "
     (review-elliptical-deep-tail) " " (review-elliptical-seals) " " (review-copula-fit-recovery) " "
-    (review-evt-rounded) " " (review-evt-mvn-paths) " " (review-mvn-narrow-last) " ALL_TESTS_PASSED"))
+    (review-evt-rounded) " " (review-evt-mvn-paths) " " (review-mvn-narrow-last) " "
+    (review-dist-math-parity) " ALL_TESTS_PASSED"))
