@@ -198,7 +198,7 @@
 ;; nursery under budget pressure), drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and
 ;; lazily initialize the 2-gen old-gen on the first GC.
 (def- xa-air-rt-w1s-rt-gc-run-preamble-stmts (acr-pool-p)
-  (cons '(impl (apple (if (!= (call "rt_pal_darwin_reuse_all") 0) (progn (tc-store is-major (if (and (> maj_req 0) (!= os 0) (== (tc-load remset-buf) 0)) 1 0)) (call-void "rt_gc_oom") (ret)))))
+  (cons '(impl (apple (if (!= (call "rt_pal_darwin_reuse_all") 0) (progn (tc-store is-major (if (< (tc-load remset-cap) 0) 1 0)) (call-void "rt_gc_oom") (ret)))))
     (cons '(let ((scp ptr (i64->ptr (+ tc 73712))))
             (if (!= (or (load i64 scp 0) (load i64 scp 8)) 0) (call-void "rt_sym_cache_clr" tc))
             (impl (wasm32 (progn))
@@ -249,7 +249,7 @@
                         (store i64 (i64->ptr (+ tc 122992)) 0 nsz)))
                     (ret))))))))
       nil)
-    '((tc-store is-major (if (and (> maj_req 0) (!= os 0) (== (tc-load remset-buf) 0)) 1 0))
+    '((tc-store is-major (if (< (tc-load remset-cap) 0) 1 0))
       (if (and (!= (and alt_s 1) 0) (or (== os 0) (== (call "rt_w1s_ring_ok" ns) 0)))
         (progn (call-void "rt_w1s_ring_leave" os oe) (set! alt_s 0) (set! alt_e 0)))
       (if (and (== maj_req 0) (!= ns 0))
@@ -477,7 +477,7 @@
                   (lt i64 (if (u> live_t 281474976710655) 281474976710655 live_t))
                   (nv i64 (or (if (u< lt im) lt im) (and ir -9223372036854775808))))
              (if (!= ir nv) (store i64 (i64->ptr (+ tc 73800)) 0 nv)))))
-       (tc-store is-major 0) (tc-store remset-count 0) (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1))
+       (tc-store is-major 0) (tc-store remset-count 0) (if (< (tc-load remset-cap) 0) (tc-store remset-cap 0)) (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1))
        (if (and (!= alt_s 0) (== ring_keep 0) (!= alt_s os) (u> alt_e alt_s))
          (if (and (!= ns 0) (u> (- alt_e alt_s) nsz))
            (progn
