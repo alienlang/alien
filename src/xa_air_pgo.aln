@@ -2349,3 +2349,27 @@
                (xa-air-opt-loop-iv-needs-disp-p iv 0 (vec-len iv)))
         t
         (xa-air-opt-loop-needs-disp-p (cdr bs))))))
+
+;; True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
+(def xa-air-sroa-bytes-rt-name-p (rn ext-p)
+  (and (stringp rn) (fx>= (len rn) 15) (fx= (at rn 5) 98) (string-eq-at rn 0 "rt_b_bytes_")
+       (or (xa-word-rt-f64-p rn) (equal rn "rt_b_bytes_u64_at") (equal rn "rt_b_bytes_i64_at")
+           (and ext-p (xa-word-rt-fix-p rn)))))
+
+;; True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
+(def- xa-air-sroa-insts-bytes-rt-p ((insts vec) (i i64) (n i64) ext-p)
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
+      (if (and (equal op "call.rt") (xa-air-sroa-bytes-rt-name-p (xa-air-v-callee-name (xa-air-inst-args ins)) ext-p))
+        t
+        (xa-air-sroa-insts-bytes-rt-p insts (fx+ i 1) n ext-p)))))
+
+;; True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper (with optional `ext-p` for u16/u32/u56).
+(def xa-air-sroa-has-bytes-rt-ex-p ((blocks vec) (b i64) (nb i64) ext-p)
+  (if (fx>= b nb) nil
+    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
+      (if (xa-air-sroa-insts-bytes-rt-p iv 0 (vec-len iv) ext-p) t
+        (xa-air-sroa-has-bytes-rt-ex-p blocks (fx+ b 1) nb ext-p)))))
+
+;; Public helper: true when any block in `blocks[b..nb)` calls any compact read-only `bytes-*-at` helper.
+(def xa-air-sroa-has-bytes-rt-p ((blocks vec) (b i64) (nb i64)) (xa-air-sroa-has-bytes-rt-ex-p blocks b nb t))

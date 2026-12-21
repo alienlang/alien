@@ -1169,8 +1169,8 @@
           (xa-cl4 2 10 5 outer-off) (xa-cl2 0 l-epi-er)
           (xa-be-x64-tramp-emit-const "2 11 10 144;71 73904 11"))))))
 
-;; Return t when `params`/`ret-ty` qualify for the inline scalar register-direct Tier-0 fast path (0..6 GPR scalar params,
-;; scalar/void return).
+;; Return t when `params`/`ret-ty` qualify for the inline scalar fast path (0..6 GPR scalar params,
+;; scalar/void return, both `gs:` and `r15` TC modes).
 (def- xa-be-x64-tramp-fast-sig-p (params ret-ty n)
   (if (null params)
     (or (equal ret-ty "i64") (equal ret-ty "int") (equal ret-ty "u64") (equal ret-ty "c-ptr")
@@ -1181,37 +1181,6 @@
                (equal fty "i32") (equal fty "u32") (equal fty "bool"))
            (xa-be-x64-tramp-fast-sig-p (cdr params) ret-ty (fx+ n 1))))))
 
-;; Emit non-destructive in-place fixnum range checks for 0..6 scalar GPR args (branching to `l-sl` on overflow
-;; before modifying any incoming C argument register).
-(def- xa-be-x64-tramp-fast-chk-args (params idx l-sl acc)
-  (if (null params)
-    acc
-    (let ((fty (xa-be-x64-param-fty (car params)))
-          (reg (nth idx '(7 6 2 1 8 9))))
-      (xa-be-x64-tramp-fast-chk-args (cdr params) (fx+ idx 1) l-sl
-        (cond
-          ((or (equal fty "u64") (equal fty "c-ptr"))
-           (->> acc (xa-cl3 1 11 reg) (xa-be-x64-tramp-emit-const "35 11 60;28 11 11") (xa-cl3 5 "ne" l-sl)))
-          ((or (equal fty "i64") (equal fty "int"))
-           (->> acc (xa-cl3 1 11 reg) (xa-be-x64-tramp-emit-const "34 11 3;36 11 3")
-                (xa-cl3 22 reg 11) (xa-cl3 5 "ne" l-sl)))
-          (t acc))))))
-
-;; Tag 0..6 validated scalar GPR args in-place in SysV registers `rdi..r9` (zero stack spills/reloads).
-(def- xa-be-x64-tramp-fast-tag-args (params idx acc)
-  (if (null params)
-    acc
-    (let ((fty (xa-be-x64-param-fty (car params)))
-          (reg (nth idx '(7 6 2 1 8 9))))
-      (xa-be-x64-tramp-fast-tag-args (cdr params) (fx+ idx 1)
-        (cond
-          ((or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr")) (xa-cl3 34 reg 3 acc))
-          ((equal fty "i32") (->> acc (xa-cl4 145 32 reg reg) (xa-cl3 34 reg 3)))
-          ((equal fty "u32") (->> acc (xa-cl3 56 reg reg) (xa-cl3 34 reg 3)))
-          ((equal fty "bool")
-           (->> acc (xa-cl3 31 reg 255) (xa-cl3 28 reg reg) (xa-be-x64-tramp-emit-const "4 11 7;16 10 rt_val_t;76 ne 11 10") (xa-cl3 1 reg 11)))
-          (t acc))))))
-
 ;; Return t when `params` contains any 64-bit integer/pointer type that can overflow 61/60-bit fixnum range.
 (def- xa-be-x64-tramp-has-ovf-arg-p (params)
   (if (null params)
@@ -1219,12 +1188,6 @@
     (let ((fty (xa-be-x64-param-fty (car params))))
       (or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr")
           (xa-be-x64-tramp-has-ovf-arg-p (cdr params))))))
-
-;; Load 0..6 saved C GPR args from `[r10 + i*8]` directly into `rdi..r9` onto reversed `acc`.
-(def- xa-be-x64-tramp-fast-load-cargs (i n acc)
-  (if (fx>= i n)
-    acc
-    (xa-be-x64-tramp-fast-load-cargs (fx+ i 1) n (xa-cl4 2 (nth i '(7 6 2 1 8 9)) 10 (fx* i 8) acc))))
 
 ;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional outlined cold helpers (`out-p`).
 ;; Single unified frame (`rbp+216`) for exact DWARF CFI across all normal/catch paths; 0..6 scalar GPR exports skip
@@ -1270,9 +1233,7 @@
          (a6 (if sc-fast-p
                (->> a4
                  (xa-cl4 2 10 5 outer-off)
-                 (xa-be-x64-tramp-fast-load-cargs 0 nparams)
-                 (xa-be-x64-tramp-fast-chk-args params 0 l-msl)
-                 (xa-be-x64-tramp-fast-tag-args params 0)
+                 (xa-be-x64-tramp-fast-args-12 params nparams l-msl)
                  (xa-cl2 0 l-go))
                (let ((a5 (xa-be-x64-tramp-marshal-args-sysv params 0 0 0 0 outer-off c-sym a4)))
                  (xa-be-x64-tramp-load-alien-args 0
@@ -1295,7 +1256,7 @@
              (->> (xa-cl4 142 5 -8 m-slots (xa-cl2 0 l-msl a14))
                (xa-be-x64-tramp-nil-slots 0 m-slots)
                (xa-be-x64-tramp-marshal-args-sysv params 0 0 0 0 outer-off c-sym)
-               (xa-be-x64-tramp-load-alien-args 0 (fx- nparams 1))
+               (xa-be-x64-tramp-load-alien-args 0 (if (and (fx> nparams 0) (fx<= nparams 6)) (fx- nparams 1) nparams))
                (xa-cl2 7 l-go))
              a14))
          (a17 (xa-be-x64-tramp-sysv-catch-onto-opt c-sym tc-offs base-off outer-off tc-r15-p out-p otel-p a15))
