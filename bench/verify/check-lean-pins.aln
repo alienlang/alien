@@ -1,0 +1,2852 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/check-lean-pins.aln -- Hardened Pure-Alien .pins manifest verifier
+;;; Verifies Lean 4 pinned-model manifests: repo containment, trusted toolchain pin, non-empty
+;;; prefix SHA-256 pins, live constant/struct-offset/enum-tag parity across .aln/.h/.c/.lean
+;;; with C include guards, lexical masking, width bounds, O(N+K) symbol indexing, and wired harnesses.
+
+(import str :as s)
+(import sh :as sh)
+(import crypto :as crypto)
+(import rv_mk_wiring :as mkw)
+
+;; Canonical pinned Lean 4 toolchain specification.
+(def- canonical-lean-toolchain () -> str
+  "leanprover/lean4:v4.36.0")
+
+;; Return repository root containing Makefile and bench/verify, walking upward from dir.
+(def- find-repo-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/dir-p (sh/path-join dir "bench/verify")))
+     dir)
+    (t
+     (let ((p (sh/dirname dir)))
+       (if (or (equal p dir) (equal p "")) nil (find-repo-root p))))))
+
+;; Resolve the trusted tool repository root from ALIEN_SCRIPT_PATH (never an untrusted candidate tree).
+(def- find-trusted-tool-root ((fallback (? str))) -> (? str) (!fs-ro !exec)
+  (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (if (and (not (null sp)) (fx> (len sp) 0))
+      (let* ((rp (or (sh/realpath sp) sp))
+             (tr (sh/dirname (sh/dirname (sh/dirname rp)))))
+        (if (sh/file-p (sh/path-join tr "bench/verify/check-lean-pins.aln")) tr fallback))
+      fallback)))
+
+;; Normalize CRLF ("\r\n") line endings to LF ("\n") in O(N).
+(def- normalize-lf-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> str
+  (let ((hit (string-find txt "\r\n" pos)))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub txt pos n) acc)))
+      (normalize-lf-loop txt (fx+ hit 2) n (cons "\n" (cons (sub txt pos hit) acc))))))
+
+;; Normalize CRLF line endings to LF.
+(def- normalize-lf ((txt str)) -> str
+  (normalize-lf-loop txt 0 (len txt) nil))
+
+;; Return t iff string txt contains a NUL byte.
+(def- has-nul-p ((txt str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil)
+        ((fx= (byte txt i) 0) t)
+        (t (has-nul-p txt (fx+ i 1) n))))
+
+;; Return t iff path segments contain "", ".", or "..".
+(def- has-bad-seg-p ((segs (list str))) -> bool
+  (cond ((null segs) nil)
+        ((or (equal (car segs) "") (equal (car segs) ".") (equal (car segs) "..")) t)
+        (t (has-bad-seg-p (cdr segs)))))
+
+;; Verify no path component of rel under root is a symlink (rejects in-repo symlinks too).
+(def- no-symlink-components-p ((cur str) (segs (list str))) -> bool !fs-ro
+  (if (null segs)
+    t
+    (let ((nxt (sh/path-join cur (car segs))))
+      (if (sh/symlink-p nxt) nil (no-symlink-components-p nxt (cdr segs))))))
+
+;; Validate canonical repo-relative path rel stays inside root-rp without ".", "..", "//", trailing "/", or symlinks.
+(def- safe-repo-path-rp ((root str) (root-rp (? str)) (rel str)) (!fs-ro !exec)
+  (cond
+    ((or (fx= (len rel) 0) (has-nul-p rel 0 (len rel)))
+     (cons 'err "empty or NUL-containing path"))
+    ((s/starts-with rel "/")
+     (cons 'err (cat "absolute paths are forbidden in .pins manifests: " rel)))
+    ((has-bad-seg-p (s/split-char rel 47))
+     (cons 'err (cat "non-canonical path segment ('.', '..', '//', or trailing '/') is forbidden: " rel)))
+    ((null root-rp)
+     (cons 'err "cannot resolve canonical repository root"))
+    ((not (no-symlink-components-p root (s/split-char rel 47)))
+     (cons 'err (cat "symlink path component is forbidden: " rel)))
+    (t
+     (let* ((cand (sh/path-join root rel))
+            (cand-rp (if (sh/file-p cand) (sh/realpath cand) nil)))
+       (cond
+         ((not (sh/file-p cand))
+          (cons 'err (cat "missing file inside repository root: " rel)))
+         ((null cand-rp)
+          (cons 'err (cat "cannot resolve canonical path: " rel)))
+         ((not (or (equal cand-rp root-rp) (s/starts-with cand-rp (cat root-rp "/"))))
+          (cons 'err (cat "path escapes repository root via symlink: " rel)))
+         (t (cons 'ok cand-rp)))))))
+
+;; Convenience wrapper resolving root-rp once when not pre-cached.
+(def- safe-repo-path ((root str) (rel str)) (!fs-ro !exec)
+  (safe-repo-path-rp root (sh/realpath root) rel))
+
+;; Convert canonical absolute path inside root-rp to normalized repo-relative path.
+(def- canonical-rel ((root-rp (? str)) (abs-path str)) -> (? str) (!fs-ro !exec)
+  (let ((file-rp (sh/realpath abs-path)))
+    (cond
+      ((or (null root-rp) (null file-rp)) nil)
+      ((s/starts-with file-rp (cat root-rp "/"))
+       (sub file-rp (fx+ (len root-rp) 1) (len file-rp)))
+      (t nil))))
+
+;; Read and LF-normalize a repo-relative file once, caching content in fcache under key `raw:<rel>`.
+(def- read-cached ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+  (let ((k (cat "raw:" rel)))
+    (if (has fcache k)
+      (vec 'ok (get fcache k) fcache)
+      (let ((sp (safe-repo-path-rp root root-rp rel)))
+        (if (not (eq (car sp) 'ok))
+          (vec 'err (cdr sp) fcache)
+          (let ((norm (normalize-lf (read-file (cdr sp)))))
+            (vec 'ok norm (put fcache k norm))))))))
+
+;; Return t iff byte c is an ASCII identifier byte [A-Za-z0-9_].
+(def- id-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)))
+
+;; Return t iff byte c can precede a Lean identifier prime `'` (ASCII ident, prime `'`, or UTF-8 >= 128).
+(def- lean-ident-prev-p ((c i64)) -> bool
+  (or (id-byte-p c) (fx= c 39) (fx>= c 128)))
+
+;; Return hex digit value 0..15 for byte c, or -1 if not a hex digit.
+(def- hex-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+    ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+    (t -1)))
+
+;; Strip ASCII '_' digit separators from string raw in O(N).
+(def- strip-underscores ((raw str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (byte raw i)))
+      (strip-underscores raw (fx+ i 1) n (if (fx= c 95) acc (cons (sub raw i (fx+ i 1)) acc))))))
+
+;; Parse unsigned arbitrary-precision integer in base radix (2, 8, 10, 16) from txt[i..n).
+(def- parse-radix-loop ((txt str) (i i64) (n i64) (radix i64) (acc int) (got bool))
+  (if (fx>= i n)
+    (if got (cons 'ok acc) (cons 'err (cat "empty integer literal: " txt)))
+    (let ((d (hex-val (byte txt i))))
+      (if (or (fx< d 0) (fx>= d radix))
+        (cons 'err (cat "invalid base-" (str radix) " integer: " txt))
+        (parse-radix-loop txt (fx+ i 1) n radix (+ (* acc radix) d) t)))))
+
+;; Compute arbitrary-precision integer power `a * 2^b` for 0 <= b <= 128.
+(def- int-shl ((a int) (b int))
+  (cond
+    ((or (< b 0) (> b 128)) (cons 'err (cat "shift count out of range [0..128]: " (str b))))
+    ((= b 0) (cons 'ok a))
+    (t (int-shl (* a 2) (- b 1)))))
+
+;; Compute 2^bits as arbitrary-precision int.
+(def- pow2 ((bits i64) (acc int)) -> int
+  (if (fx<= bits 0) acc (pow2 (fx- bits 1) (* acc 2))))
+
+;; Check whether parentheses in tr[0..n) close ONLY at index n-1 (balanced outer wrapper).
+(def- outer-parens-balanced-p ((tr str) (i i64) (n i64) (depth i64)) -> bool
+  (if (fx>= i n)
+    (fx= depth 0)
+    (let* ((c (byte tr i))
+           (d2 (cond ((fx= c 40) (fx+ depth 1))
+                     ((fx= c 41) (fx- depth 1))
+                     (t depth))))
+      (cond
+        ((fx< d2 0) nil)
+        ((and (fx= d2 0) (fx< i (fx- n 1))) nil)
+        (t (outer-parens-balanced-p tr (fx+ i 1) n d2))))))
+
+;; Find top-level " : " type annotation separator inside expr (at paren depth 0), or -1.
+(def- find-top-colon ((tr str) (i i64) (n i64) (depth i64)) -> i64
+  (if (fx>= (fx+ i 2) n)
+    -1
+    (let ((c (byte tr i)))
+      (cond
+        ((fx= c 40) (find-top-colon tr (fx+ i 1) n (fx+ depth 1)))
+        ((fx= c 41) (find-top-colon tr (fx+ i 1) n (fx- depth 1)))
+        ((and (fx= depth 0) (fx= c 32) (fx= (byte tr (fx+ i 1)) 58) (fx= (byte tr (fx+ i 2)) 32)) i)
+        (t (find-top-colon tr (fx+ i 1) n depth))))))
+
+;; Unwrap balanced outer parentheses and optional Lean top-level ` : Type` annotation, returning #(expr opt-type).
+(def- unwrap-typed-expr ((raw str) (ty (? str)))
+  (let ((tr (s/trim raw)))
+    (if (and (fx>= (len tr) 2)
+             (fx= (byte tr 0) 40)
+             (fx= (byte tr (fx- (len tr) 1)) 41)
+             (outer-parens-balanced-p tr 0 (len tr) 0))
+      (let* ((inner (s/trim (sub tr 1 (fx- (len tr) 1))))
+             (col (find-top-colon inner 0 (len inner) 0)))
+        (if (fx>= col 0)
+          (unwrap-typed-expr (s/trim (sub inner 0 col)) (s/trim (sub inner (fx+ col 3) (len inner))))
+          (unwrap-typed-expr inner ty)))
+      (vec tr ty))))
+
+;; Parse trailing C integer suffixes (U, L, UL, ULL, LL, LU, LLU), returning #(stem unsigned-p long-cnt err).
+(def- parse-c-suffix ((txt str) (unsigned-p bool) (lcnt i64))
+  (let ((n (len txt)))
+    (if (fx= n 0)
+      (vec txt unsigned-p lcnt nil)
+      (let ((c (byte txt (fx- n 1))))
+        (cond
+          ((or (fx= c 117) (fx= c 85))
+           (if unsigned-p
+             (vec txt unsigned-p lcnt (cat "duplicate U suffix: " txt))
+             (parse-c-suffix (sub txt 0 (fx- n 1)) t lcnt)))
+          ((or (fx= c 108) (fx= c 76))
+           (if (fx>= lcnt 2)
+             (vec txt unsigned-p lcnt (cat "invalid L suffix count: " txt))
+             (parse-c-suffix (sub txt 0 (fx- n 1)) unsigned-p (fx+ lcnt 1))))
+          (t (vec txt unsigned-p lcnt nil)))))))
+
+;; Determine C99/LP64 promoted #(eff-unsigned eff-long-cnt err) for unsigned magnitude mag, radix, and suffixes.
+(def- c99-literal-type ((mag int) (radix i64) (uns bool) (lcnt i64) (raw str))
+  (let ((p31 (pow2 31 1))
+        (p32 (pow2 32 1))
+        (p63 (pow2 63 1))
+        (p64 (pow2 64 1)))
+    (cond
+      ((>= mag p64) (vec uns lcnt (cat "C integer literal exceeds 64-bit width: " raw)))
+      (uns
+       (if (fx= lcnt 0)
+         (if (< mag p32) (vec t 0 nil) (vec t 1 nil))
+         (vec t lcnt nil)))
+      ((fx> lcnt 0)
+       (cond
+         ((< mag p63) (vec nil lcnt nil))
+         ((fx= radix 10)
+          (vec nil lcnt (cat "signed decimal C literal exceeds 64-bit signed range: " raw)))
+         (t (vec t lcnt nil))))
+      ((< mag p31) (vec nil 0 nil))
+      ((fx= radix 10)
+       (if (< mag p63)
+         (vec nil 1 nil)
+         (vec nil 1 (cat "unsuffixed decimal C literal exceeds signed 64-bit LP64 range: " raw))))
+      ((< mag p32) (vec t 0 nil))
+      ((< mag p63) (vec nil 1 nil))
+      (t (vec t 1 nil)))))
+
+;; Parse one C integer literal respecting octal, C99/LP64 literal type promotion, and unsigned-negation safety.
+(def- parse-c-int-atom ((raw str))
+  (let* ((u0 (at (unwrap-typed-expr raw nil) 0))
+         (neg (s/starts-with u0 "-"))
+         (u1 (if neg (s/trim (sub u0 1 (len u0))) u0))
+         (sf (parse-c-suffix u1 nil 0))
+         (stem (at sf 0))
+         (uns (at sf 1))
+         (lcnt (at sf 2))
+         (serr (at sf 3)))
+    (cond
+      ((not (null serr)) (cons 'err serr))
+      ((and neg uns)
+       (cons 'err (cat "negative unary minus on unsigned C integer literal is forbidden: " raw)))
+      ((fx= (len stem) 0) (cons 'err (cat "empty C integer literal: " raw)))
+      (t
+       (let* ((radix (cond
+                       ((or (s/starts-with stem "0x") (s/starts-with stem "0X")) 16)
+                       ((or (s/starts-with stem "0b") (s/starts-with stem "0B")) 2)
+                       ((and (fx> (len stem) 1) (fx= (byte stem 0) 48)) 8)
+                       (t 10)))
+              (start (cond ((or (fx= radix 16) (fx= radix 2)) 2)
+                           ((fx= radix 8) 1)
+                           (t 0)))
+              (res (parse-radix-loop stem start (len stem) radix 0 nil)))
+         (if (not (eq (car res) 'ok))
+           res
+           (let* ((mag (cdr res))
+                  (lt (c99-literal-type mag radix uns lcnt raw))
+                  (eff-uns (at lt 0))
+                  (eff-lcnt (at lt 1))
+                  (lerr (at lt 2)))
+             (cond
+               ((not (null lerr)) (cons 'err lerr))
+               ((and neg eff-uns)
+                (cons 'err (cat "negative unary minus on unsigned-promoted C literal is forbidden: " raw)))
+               (t (cons 'ok (vec (if neg (- 0 mag) mag) eff-uns eff-lcnt)))))))))))
+
+;; Parse a C integer expression including `a << b` enforcing C integer promotion (32-bit int vs 64-bit long/LL).
+(def- parse-c-int-expr ((raw str))
+  (let* ((u (at (unwrap-typed-expr raw nil) 0))
+         (sh2 (string-find u "<<" 0)))
+    (if (fx> sh2 0)
+      (let ((a (parse-c-int-atom (sub u 0 sh2)))
+            (b (parse-c-int-atom (sub u (fx+ sh2 2) (len u)))))
+        (if (or (not (eq (car a) 'ok)) (not (eq (car b) 'ok)))
+          (cons 'err (cat "cannot parse C shift expr: " raw))
+          (let* ((av (at (cdr a) 0))
+                 (a-uns (at (cdr a) 1))
+                 (a-lcnt (at (cdr a) 2))
+                 (bv (at (cdr b) 0))
+                 (wbits (cond ((and a-uns (fx= a-lcnt 0)) 32)
+                              (a-uns 64)
+                              ((fx= a-lcnt 0) 31)
+                              (t 63))))
+            (cond
+              ((or (< av 0) (< bv 0) (>= bv wbits))
+               (cons 'err (cat "C shift out of promoted width bounds (" (str wbits) "-bit): " raw)))
+              (t
+               (let ((sr (int-shl av bv)))
+                 (cond
+                   ((not (eq (car sr) 'ok)) sr)
+                   ((>= (cdr sr) (pow2 wbits 1))
+                    (cons 'err (cat "C shift overflows promoted target width: " raw)))
+                   (t sr))))))))
+      (let ((a (parse-c-int-atom u)))
+        (if (eq (car a) 'ok) (cons 'ok (at (cdr a) 0)) a)))))
+
+;; Filter C storage/qualifier keywords from LHS declaration tokens before the symbol name.
+(def- c-type-tokens ((toks (list str)) (acc (list str))) -> (list str)
+  (if (or (null toks) (null (cdr toks)))
+    (reverse acc)
+    (let ((w (car toks)))
+      (if (or (equal w "static") (equal w "const") (equal w "constexpr")
+              (equal w "inline") (equal w "extern") (equal w "volatile") (equal w "register"))
+        (c-type-tokens (cdr toks) acc)
+        (c-type-tokens (cdr toks) (cons w acc))))))
+
+;; Count C integer type specifiers into #(uns sgn chr sht intc lng other).
+(def- tally-c-type-specs ((toks (list str)) (u i64) (sg i64) (ch i64) (sh i64) (it i64) (lg i64) (oth (list str)))
+  (if (null toks)
+    (vec u sg ch sh it lg (reverse oth))
+    (let ((w (car toks)))
+      (cond
+        ((equal w "unsigned") (tally-c-type-specs (cdr toks) (fx+ u 1) sg ch sh it lg oth))
+        ((equal w "signed") (tally-c-type-specs (cdr toks) u (fx+ sg 1) ch sh it lg oth))
+        ((equal w "char") (tally-c-type-specs (cdr toks) u sg (fx+ ch 1) sh it lg oth))
+        ((equal w "short") (tally-c-type-specs (cdr toks) u sg ch (fx+ sh 1) it lg oth))
+        ((equal w "int") (tally-c-type-specs (cdr toks) u sg ch sh (fx+ it 1) lg oth))
+        ((equal w "long") (tally-c-type-specs (cdr toks) u sg ch sh it (fx+ lg 1) oth))
+        (t (tally-c-type-specs (cdr toks) u sg ch sh it lg (cons w oth)))))))
+
+;; Normalize arbitrary-order C integer type specifiers to canonical tag (`u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`) or nil.
+(def- normalize-c-int-type ((ty-toks (list str))) -> (? str)
+  (let* ((tly (tally-c-type-specs ty-toks 0 0 0 0 0 0 nil))
+         (u (at tly 0))
+         (sg (at tly 1))
+         (ch (at tly 2))
+         (sh (at tly 3))
+         (it (at tly 4))
+         (lg (at tly 5))
+         (oth (at tly 6)))
+    (cond
+      ((pairp oth)
+       (if (and (null (cdr oth)) (fx= (fx+ u (fx+ sg (fx+ ch (fx+ sh (fx+ it lg))))) 0))
+         (let ((t0 (car oth)))
+           (cond ((equal t0 "uint8_t") "u8")
+                 ((equal t0 "int8_t") "i8")
+                 ((equal t0 "uint16_t") "u16")
+                 ((equal t0 "int16_t") "i16")
+                 ((equal t0 "uint32_t") "u32")
+                 ((equal t0 "int32_t") "i32")
+                 ((or (equal t0 "uint64_t") (equal t0 "size_t") (equal t0 "uintptr_t")) "u64")
+                 ((or (equal t0 "int64_t") (equal t0 "ssize_t") (equal t0 "ptrdiff_t") (equal t0 "intptr_t")) "i64")
+                 (t nil)))
+         nil))
+      ((or (and (fx> u 0) (fx> sg 0)) (fx> u 1) (fx> sg 1) (fx> ch 1) (fx> sh 1) (fx> it 1) (fx> lg 2)) nil)
+      ((fx> ch 0)
+       (cond ((or (fx> sh 0) (fx> it 0) (fx> lg 0)) nil)
+             ((fx= u 1) "u8")
+             ((fx= sg 1) "i8")
+             (t nil)))
+      ((fx> sh 0)
+       (cond
+         ((fx> lg 0) nil)
+         ((fx= u 1) "u16")
+         (t "i16")))
+      ((fx> lg 0) (if (fx= u 1) "u64" "i64"))
+      ((or (fx> it 0) (fx> u 0) (fx> sg 0)) (if (fx= u 1) "u32" "i32"))
+      (t nil))))
+
+;; Enforce declared C integer type range (fail-closed on unrecognized/ambiguous C declaration types).
+(def- check-c-decl-bounds ((v int) (lhs-toks (list str)) (raw str))
+  (let* ((ty-toks (c-type-tokens lhs-toks nil))
+         (norm (normalize-c-int-type ty-toks))
+         (label (string-join ty-toks " ")))
+    (cond
+      ((null norm) (cons 'err (cat "unsupported C integer declaration type '" label "': " raw)))
+      ((equal norm "u8")
+       (if (and (>= v 0) (< v 256)) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw))))
+      ((equal norm "i8")
+       (if (and (>= v -128) (< v 128)) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw))))
+      ((equal norm "u16")
+       (if (and (>= v 0) (< v 65536)) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw))))
+      ((equal norm "i16")
+       (if (and (>= v -32768) (< v 32768)) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw))))
+      ((equal norm "u32")
+       (if (and (>= v 0) (< v (pow2 32 1))) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw))))
+      ((equal norm "i32")
+       (if (and (>= v (- 0 (pow2 31 1))) (< v (pow2 31 1))) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw))))
+      ((equal norm "u64")
+       (if (and (>= v 0) (< v (pow2 64 1))) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw))))
+      (t
+       (if (and (>= v (- 0 (pow2 63 1))) (< v (pow2 63 1))) (cons 'ok v) (cons 'err (cat "C " label " overflow: " raw)))))))
+
+;; Validate integer value v against an optional Lean type annotation (Nat/Int/UInt8/16/32/64/USize/Int8..64).
+(def- check-lean-int-bounds ((v int) (ty (? str)) (raw str))
+  (cond
+    ((or (null ty) (equal ty "") (equal ty "Int")) (cons 'ok v))
+    ((equal ty "Nat")
+     (if (>= v 0) (cons 'ok v) (cons 'err (cat "Lean Nat underflow (< 0): " raw))))
+    ((equal ty "UInt8")
+     (if (and (>= v 0) (< v 256)) (cons 'ok v) (cons 'err (cat "Lean UInt8 overflow: " raw))))
+    ((equal ty "UInt16")
+     (if (and (>= v 0) (< v 65536)) (cons 'ok v) (cons 'err (cat "Lean UInt16 overflow: " raw))))
+    ((equal ty "UInt32")
+     (if (and (>= v 0) (< v (pow2 32 1))) (cons 'ok v) (cons 'err (cat "Lean UInt32 overflow: " raw))))
+    ((or (equal ty "UInt64") (equal ty "USize"))
+     (if (and (>= v 0) (< v (pow2 64 1))) (cons 'ok v) (cons 'err (cat "Lean " ty " overflow: " raw))))
+    ((equal ty "Int8")
+     (if (and (>= v -128) (< v 128)) (cons 'ok v) (cons 'err (cat "Lean Int8 overflow: " raw))))
+    ((equal ty "Int16")
+     (if (and (>= v -32768) (< v 32768)) (cons 'ok v) (cons 'err (cat "Lean Int16 overflow: " raw))))
+    ((equal ty "Int32")
+     (if (and (>= v (- 0 (pow2 31 1))) (< v (pow2 31 1))) (cons 'ok v) (cons 'err (cat "Lean Int32 overflow: " raw))))
+    ((equal ty "Int64")
+     (if (and (>= v (- 0 (pow2 63 1))) (< v (pow2 63 1))) (cons 'ok v) (cons 'err (cat "Lean Int64 overflow: " raw))))
+    (t (cons 'err (cat "unsupported Lean integer type annotation '" ty "': " raw)))))
+
+;; Parse one Lean integer atom, propagating inner `(val : Type)` width checks and returning ('ok . #(val opt-ty)).
+(def- parse-lean-int-atom ((raw str))
+  (let* ((ut (unwrap-typed-expr raw nil))
+         (u0 (at ut 0))
+         (inner-ty (at ut 1))
+         (neg (s/starts-with u0 "-"))
+         (u1 (if neg (s/trim (sub u0 1 (len u0))) u0))
+         (u2 (strip-underscores u1 0 (len u1) nil))
+         (res (cond
+                ((or (s/starts-with u2 "0x") (s/starts-with u2 "0X"))
+                 (parse-radix-loop u2 2 (len u2) 16 0 nil))
+                ((or (s/starts-with u2 "0b") (s/starts-with u2 "0B"))
+                 (parse-radix-loop u2 2 (len u2) 2 0 nil))
+                ((or (s/starts-with u2 "0o") (s/starts-with u2 "0O"))
+                 (parse-radix-loop u2 2 (len u2) 8 0 nil))
+                (t (parse-radix-loop u2 0 (len u2) 10 0 nil)))))
+    (if (not (eq (car res) 'ok))
+      res
+      (let* ((v (if neg (- 0 (cdr res)) (cdr res)))
+             (chk (check-lean-int-bounds v inner-ty raw)))
+        (if (eq (car chk) 'ok) (cons 'ok (vec v inner-ty)) chk)))))
+
+;; Parse a Lean integer expression including `a <<< b` with inner + declared type width checking.
+(def- parse-lean-int-expr ((raw str) (decl-ty (? str)))
+  (let* ((ut (unwrap-typed-expr raw decl-ty))
+         (u (at ut 0))
+         (eff-ty (or (at ut 1) decl-ty))
+         (sh3 (string-find u "<<<" 0)))
+    (if (fx> sh3 0)
+      (let ((a (parse-lean-int-atom (sub u 0 sh3)))
+            (b (parse-lean-int-atom (sub u (fx+ sh3 3) (len u)))))
+        (cond
+          ((not (eq (car a) 'ok)) a)
+          ((not (eq (car b) 'ok)) b)
+          (t
+           (let ((sr (int-shl (at (cdr a) 0) (at (cdr b) 0)))
+                 (a-ty (at (cdr a) 1)))
+             (if (not (eq (car sr) 'ok))
+               sr
+               (let ((c1 (check-lean-int-bounds (cdr sr) a-ty raw)))
+                 (if (not (eq (car c1) 'ok))
+                   c1
+                   (check-lean-int-bounds (cdr sr) eff-ty raw))))))))
+      (let ((a (parse-lean-int-atom u)))
+        (if (not (eq (car a) 'ok))
+          a
+          (check-lean-int-bounds (at (cdr a) 0) eff-ty raw))))))
+
+;; Parse a C constant value (string literal or C integer expr) into ('int . v) or ('str . s).
+(def- parse-c-const-val ((raw str))
+  (let ((tr (s/trim raw)))
+    (cond
+      ((fx= (len tr) 0) (cons 'err "empty C constant value"))
+      ((and (fx>= (len tr) 2) (fx= (byte tr 0) 34) (fx= (byte tr (fx- (len tr) 1)) 34))
+       (cons 'str (sub tr 1 (fx- (len tr) 1))))
+      (t
+       (let ((iv (parse-c-int-expr tr)))
+         (if (eq (car iv) 'ok) (cons 'int (cdr iv)) iv))))))
+
+;; Parse a Lean constant value (string literal or width-checked Lean integer expr).
+(def- parse-lean-const-val ((raw str) (decl-ty (? str)))
+  (let ((tr (s/trim raw)))
+    (cond
+      ((fx= (len tr) 0) (cons 'err "empty Lean constant value"))
+      ((and (fx>= (len tr) 2) (fx= (byte tr 0) 34) (fx= (byte tr (fx- (len tr) 1)) 34))
+       (if (or (null decl-ty) (equal decl-ty "") (equal decl-ty "String"))
+         (cons 'str (sub tr 1 (fx- (len tr) 1)))
+         (cons 'err (cat "Lean string literal assigned to non-String type " decl-ty))))
+      (t
+       (let ((iv (parse-lean-int-expr tr decl-ty)))
+         (if (eq (car iv) 'ok) (cons 'int (cdr iv)) iv))))))
+
+;; Render a parsed constant value as human-readable text.
+(def- fmt-const-val (v) -> str
+  (if (eq (car v) 'int) (str (cdr v)) (cat "\"" (cdr v) "\"")))
+
+;; Join C backslash-newline continuations (`\\\n`) in O(N) (C translation phase 2).
+(def- c-join-cont-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> str
+  (let ((hit (string-find txt "\\\n" pos)))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub txt pos n) acc)))
+      (c-join-cont-loop txt (fx+ hit 2) n (cons (sub txt pos hit) acc)))))
+
+;; Strip C comments respecting `"..."` strings and single-line `'...'` char literals (never crossing `\n`).
+(def- strip-c-loop ((txt str) (i i64) (n i64) (mode i64) (mask-lit bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (byte txt i))
+          (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+      (cond
+        ((fx= mode 0)
+         (cond
+           ((and (fx= c 47) (fx= c1 47)) (strip-c-loop txt (fx+ i 2) n 1 mask-lit acc))
+           ((and (fx= c 47) (fx= c1 42)) (strip-c-loop txt (fx+ i 2) n 2 mask-lit (cons " " acc)))
+           ((fx= c 34) (strip-c-loop txt (fx+ i 1) n 3 mask-lit (cons "\"" acc)))
+           ((fx= c 39) (strip-c-loop txt (fx+ i 1) n 4 mask-lit (cons "'" acc)))
+           (t (strip-c-loop txt (fx+ i 1) n 0 mask-lit (cons (sub txt i (fx+ i 1)) acc)))))
+        ((fx= mode 1)
+         (if (fx= c 10)
+           (strip-c-loop txt (fx+ i 1) n 0 mask-lit (cons "\n" acc))
+           (strip-c-loop txt (fx+ i 1) n 1 mask-lit acc)))
+        ((fx= mode 2)
+         (cond
+           ((and (fx= c 42) (fx= c1 47)) (strip-c-loop txt (fx+ i 2) n 0 mask-lit acc))
+           ((fx= c 10) (strip-c-loop txt (fx+ i 1) n 2 mask-lit (cons "\n" acc)))
+           (t (strip-c-loop txt (fx+ i 1) n 2 mask-lit acc))))
+        ((fx= mode 3)
+         (cond
+           ((fx= c 10) (strip-c-loop txt (fx+ i 1) n 0 mask-lit (cons "\n" acc)))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (strip-c-loop txt (fx+ i 2) n 3 mask-lit (cons (if mask-lit "  " (sub txt i (fx+ i 2))) acc)))
+           ((fx= c 34) (strip-c-loop txt (fx+ i 1) n 0 mask-lit (cons "\"" acc)))
+           (t (strip-c-loop txt (fx+ i 1) n 3 mask-lit (cons (if mask-lit " " (sub txt i (fx+ i 1))) acc)))))
+        (t
+         (cond
+           ((fx= c 10) (strip-c-loop txt (fx+ i 1) n 0 mask-lit (cons "\n" acc)))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (strip-c-loop txt (fx+ i 2) n 4 mask-lit (cons (if mask-lit "  " (sub txt i (fx+ i 2))) acc)))
+           ((fx= c 39) (strip-c-loop txt (fx+ i 1) n 0 mask-lit (cons "'" acc)))
+           (t (strip-c-loop txt (fx+ i 1) n 4 mask-lit (cons (if mask-lit " " (sub txt i (fx+ i 1))) acc)))))))))
+
+;; Blank out all preprocessor directive (`#...`) lines in masked C text while preserving exact line count.
+(def- strip-c-pp-lines ((lines (list str)) (acc (list str))) -> str
+  (if (null lines)
+    (string-join (reverse acc) "\n")
+    (let ((ln (car lines)))
+      (strip-c-pp-lines (cdr lines)
+        (cons (if (s/starts-with (s/trim ln) "#") "" ln) acc)))))
+
+;; Count consecutive '#' bytes starting at txt[i..n).
+(def- count-hashes ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (and (fx< i n) (fx= (byte txt i) 35))
+    (count-hashes txt (fx+ i 1) n (fx+ acc 1))
+    acc))
+
+;; True iff txt[i..n) starts with a `"` followed by exact k '#' bytes (works for k >= 0 including `r"..."`).
+(def- raw-str-end-p ((txt str) (i i64) (n i64) (k i64)) -> bool
+  (and (fx< (fx+ i k) n)
+       (fx= (byte txt i) 34)
+       (fx>= (count-hashes txt (fx+ i 1) n 0) k)))
+
+;; Return t iff string literal starting at byte after `"` (index i) closes on the same line (before '\n').
+(def- single-line-str-p ((txt str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((c (byte txt i)))
+      (cond
+        ((fx= c 10) nil)
+        ((fx= c 34) t)
+        ((and (fx= c 92) (fx< (fx+ i 1) n)) (single-line-str-p txt (fx+ i 2) n))
+        (t (single-line-str-p txt (fx+ i 1) n))))))
+
+;; Return t iff `«...»` guillemet identifier starting at byte after `«` closes on the same line (before '\n').
+(def- single-line-guil-p ((txt str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((c (byte txt i))
+          (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+      (cond
+        ((fx= c 10) nil)
+        ((and (fx= c 194) (fx= c1 187)) t)
+        (t (single-line-guil-p txt (fx+ i 1) n))))))
+
+;; Mask Lean comments, `«...»` guillemets (preserving single-line tokens for `namespace «Hidden»`),
+;; raw strings `r"..."`/`r#"..."#`, multi-line strings, and single-line char literals.
+(def- mask-lean-loop ((txt str) (i i64) (n i64) (depth i64) (mode i64) (rk i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (byte txt i))
+          (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+      (cond
+        ;; mode 1: `--` line comment
+        ((fx= mode 1)
+         (if (fx= c 10)
+           (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons "\n" acc))
+           (mask-lean-loop txt (fx+ i 1) n 0 1 0 acc)))
+        ;; nested `/- ... -/` block comment
+        ((fx> depth 0)
+         (cond
+           ((and (fx= c 47) (fx= c1 45)) (mask-lean-loop txt (fx+ i 2) n (fx+ depth 1) 0 0 acc))
+           ((and (fx= c 45) (fx= c1 47)) (mask-lean-loop txt (fx+ i 2) n (fx- depth 1) 0 0 acc))
+           ((fx= c 10) (mask-lean-loop txt (fx+ i 1) n depth 0 0 (cons "\n" acc)))
+           (t (mask-lean-loop txt (fx+ i 1) n depth 0 0 acc))))
+        ;; mode 2: single-line string literal (preserved for String constants)
+        ((fx= mode 2)
+         (cond
+           ((fx= c 10) (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons "\n" acc)))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (mask-lean-loop txt (fx+ i 2) n 0 2 0 (cons (sub txt i (fx+ i 2)) acc)))
+           ((fx= c 34) (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons "\"" acc)))
+           (t (mask-lean-loop txt (fx+ i 1) n 0 2 0 (cons (sub txt i (fx+ i 1)) acc)))))
+        ;; mode 3: multi-line string literal (masked to spaces, preserving '\n')
+        ((fx= mode 3)
+         (cond
+           ((fx= c 10) (mask-lean-loop txt (fx+ i 1) n 0 3 0 (cons "\n" acc)))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (mask-lean-loop txt (fx+ i 2) n 0 3 0 (cons "  " acc)))
+           ((fx= c 34) (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons " " acc)))
+           (t (mask-lean-loop txt (fx+ i 1) n 0 3 0 (cons " " acc)))))
+        ;; mode 4: single-line char literal (never crosses '\n')
+        ((fx= mode 4)
+         (cond
+           ((fx= c 10) (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons "\n" acc)))
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (mask-lean-loop txt (fx+ i 2) n 0 4 0 (cons "  " acc)))
+           ((fx= c 39) (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons "'" acc)))
+           (t (mask-lean-loop txt (fx+ i 1) n 0 4 0 (cons " " acc)))))
+        ;; mode 5: multi-line `«...»` guillemet identifier (masked to spaces, preserving '\n')
+        ((fx= mode 5)
+         (cond
+           ((and (fx= c 194) (fx= c1 187))
+            (mask-lean-loop txt (fx+ i 2) n 0 0 0 (cons " " acc)))
+           ((fx= c 10) (mask-lean-loop txt (fx+ i 1) n 0 5 0 (cons "\n" acc)))
+           (t (mask-lean-loop txt (fx+ i 1) n 0 5 0 (cons " " acc)))))
+        ;; mode 7: single-line `«...»` guillemet identifier (preserved as single token with spaces -> '_')
+        ((fx= mode 7)
+         (cond
+           ((and (fx= c 194) (fx= c1 187))
+            (mask-lean-loop txt (fx+ i 2) n 0 0 0 (cons (sub txt i (fx+ i 2)) acc)))
+           ((fx= c 10) (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons "\n" acc)))
+           ((or (fx= c 32) (fx= c 9)) (mask-lean-loop txt (fx+ i 1) n 0 7 0 (cons "_" acc)))
+           (t (mask-lean-loop txt (fx+ i 1) n 0 7 0 (cons (sub txt i (fx+ i 1)) acc)))))
+        ;; mode 6: raw string `r"..."` or `r#"..."#` (masked to spaces, preserving '\n')
+        ((fx= mode 6)
+         (cond
+           ((raw-str-end-p txt i n rk)
+            (mask-lean-loop txt (fx+ i (fx+ rk 1)) n 0 0 0 (cons " " acc)))
+           ((fx= c 10) (mask-lean-loop txt (fx+ i 1) n 0 6 rk (cons "\n" acc)))
+           (t (mask-lean-loop txt (fx+ i 1) n 0 6 rk (cons " " acc)))))
+        ;; Normal code mode
+        ((and (fx= c 45) (fx= c1 45)) (mask-lean-loop txt (fx+ i 2) n 0 1 0 acc))
+        ((and (fx= c 47) (fx= c1 45)) (mask-lean-loop txt (fx+ i 2) n 1 0 0 (cons " " acc)))
+        ((and (fx= c 194) (fx= c1 171))
+         (if (single-line-guil-p txt (fx+ i 2) n)
+           (mask-lean-loop txt (fx+ i 2) n 0 7 0 (cons (sub txt i (fx+ i 2)) acc))
+           (mask-lean-loop txt (fx+ i 2) n 0 5 0 (cons " " acc))))
+        ((and (fx= c 114)
+              (or (fx= i 0) (not (lean-ident-prev-p (byte txt (fx- i 1)))))
+              (let ((k (count-hashes txt (fx+ i 1) n 0)))
+                (and (fx< (fx+ i (fx+ k 1)) n) (fx= (byte txt (fx+ i (fx+ k 1))) 34))))
+         (let ((k (count-hashes txt (fx+ i 1) n 0)))
+           (mask-lean-loop txt (fx+ i (fx+ k 2)) n 0 6 k (cons " " acc))))
+        ((fx= c 34)
+         (if (single-line-str-p txt (fx+ i 1) n)
+           (mask-lean-loop txt (fx+ i 1) n 0 2 0 (cons "\"" acc))
+           (mask-lean-loop txt (fx+ i 1) n 0 3 0 (cons " " acc))))
+        ((and (fx= c 39) (or (fx= i 0) (not (lean-ident-prev-p (byte txt (fx- i 1))))))
+         (mask-lean-loop txt (fx+ i 1) n 0 4 0 (cons "'" acc)))
+        (t (mask-lean-loop txt (fx+ i 1) n 0 0 0 (cons (sub txt i (fx+ i 1)) acc)))))))
+
+;; Merge two extraction hits for the same symbol, failing closed on conflicting values.
+(def- merge-hit (cur next sym file)
+  (cond
+    ((null cur) next)
+    ((eq (car cur) 'err) cur)
+    ((eq (car next) 'err) next)
+    ((equal cur next) cur)
+    (t (cons 'err (cat file ": conflicting definitions for '" sym "': "
+                       (fmt-const-val cur) " vs " (fmt-const-val next))))))
+
+;; Insert or merge symbol entry into map m.
+(def- put-sym-hit ((m (map str any)) (sym str) (val any) (file str)) -> (map str any)
+  (let ((cur (if (has m sym) (get m sym) nil)))
+    (put m sym (merge-hit cur val sym file))))
+
+;; Scan leading ASCII identifier bytes [A-Za-z0-9_] from rest[i..n) and return end index.
+(def- scan-ident-end ((rest str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (id-byte-p (byte rest i)))
+    (scan-ident-end rest (fx+ i 1) n)
+    i))
+
+;; Split leading preprocessor directive `# <word><rest>` (handles `#if(0)` as well as `#if 0`) into #(word rest) or nil.
+(def- parse-pp-dir ((ln str))
+  (if (not (s/starts-with ln "#"))
+    nil
+    (let* ((rest (s/trim (sub ln 1 (len ln))))
+           (cut (scan-ident-end rest 0 (len rest))))
+      (if (fx= cut 0)
+        nil
+        (vec (sub rest 0 cut) (s/trim (sub rest cut (len rest))))))))
+
+;; Verify remaining lines after `#ifndef TAG` / `#define TAG` close cleanly with final `#endif` (no depth-1 `#else`/`#elif`).
+(def- guard-tail-ok-p ((lines (list str)) (d i64) (closed bool)) -> bool
+  (if (null lines)
+    (and closed (fx= d 0))
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((fx= (len ln) 0) (guard-tail-ok-p (cdr lines) d closed))
+        (closed nil)
+        (t
+         (let ((pp (parse-pp-dir ln)))
+           (if (null pp)
+             (guard-tail-ok-p (cdr lines) d nil)
+             (let ((kw (at pp 0)))
+               (cond
+                 ((or (equal kw "if") (equal kw "ifdef") (equal kw "ifndef"))
+                  (guard-tail-ok-p (cdr lines) (fx+ d 1) nil))
+                 ((and (fx= d 1) (or (equal kw "else") (equal kw "elif"))) nil)
+                 ((equal kw "endif")
+                  (if (fx= d 1)
+                    (guard-tail-ok-p (cdr lines) 0 t)
+                    (guard-tail-ok-p (cdr lines) (fx- d 1) nil)))
+                 (t (guard-tail-ok-p (cdr lines) d nil)))))))))))
+
+;; Helper for detect-c-include-guard: match immediately following `#define TAG` and validate closing `#endif`.
+(def- detect-c-guard-def ((lines (list str)) (tag str))
+  (cond
+    ((null lines) (vec 0 ""))
+    ((fx= (len (s/trim (car lines))) 0) (detect-c-guard-def (cdr lines) tag))
+    (t
+     (let ((pp2 (parse-pp-dir (s/trim (car lines)))))
+       (if (and (not (null pp2))
+                (equal (at pp2 0) "define")
+                (equal (s/trim (at pp2 1)) tag)
+                (guard-tail-ok-p (cdr lines) 1 nil))
+         (vec 1 tag)
+         (vec 0 ""))))))
+
+;; Detect a standard whole-file C include guard (`#ifndef TAG` / `#define TAG` ... `#endif`), returning #(guard-depth tag).
+(def- detect-c-include-guard ((lines (list str)))
+  (cond
+    ((null lines) (vec 0 ""))
+    ((fx= (len (s/trim (car lines))) 0) (detect-c-include-guard (cdr lines)))
+    (t
+     (let ((pp1 (parse-pp-dir (s/trim (car lines)))))
+       (if (or (null pp1) (not (equal (at pp1 0) "ifndef")))
+         (vec 0 "")
+         (let ((t1 (s/split-ws (at pp1 1))))
+           (if (not (fx= (length t1) 1))
+             (vec 0 "")
+             (detect-c-guard-def (cdr lines) (car t1)))))))))
+
+;; Index C `#define`/`#undef`/`const`/`constexpr` into const-map while recording per-line conditional depth.
+(def- index-c-lines-loop ((lines (list str)) (file str) (gdepth i64) (gtag str) (cdepth i64) (cmap (map str any)) (dvec any))
+  (if (null lines)
+    (vec cmap dvec)
+    (let* ((ln (s/trim (car lines)))
+           (pp (parse-pp-dir ln)))
+      (if (not (null pp))
+        (let ((kw (at pp 0))
+              (body (at pp 1)))
+          (cond
+            ((or (equal kw "if") (equal kw "ifdef") (equal kw "ifndef"))
+             (let ((nd (fx+ cdepth 1)))
+               (index-c-lines-loop (cdr lines) file gdepth gtag nd cmap (pvec-push dvec nd))))
+            ((equal kw "endif")
+             (let ((nd (if (fx> cdepth 0) (fx- cdepth 1) 0)))
+               (index-c-lines-loop (cdr lines) file gdepth gtag nd cmap (pvec-push dvec cdepth))))
+            ((equal kw "undef")
+             (let* ((toks (s/split-ws body))
+                    (nm (if (pairp toks) (car toks) ""))
+                    (cm2 (if (fx> (len nm) 0)
+                           (put cmap nm (cons 'err (cat file ": '#undef " nm "' invalidates pinned constant")))
+                           cmap)))
+               (index-c-lines-loop (cdr lines) file gdepth gtag cdepth cm2 (pvec-push dvec cdepth))))
+            ((equal kw "define")
+             (let* ((sp (string-find body " " 0))
+                    (tb (string-find body "\t" 0))
+                    (cut (cond ((and (fx>= sp 0) (fx>= tb 0)) (if (fx< sp tb) sp tb))
+                               ((fx>= sp 0) sp)
+                               ((fx>= tb 0) tb)
+                               (t (len body))))
+                    (nm (sub body 0 cut))
+                    (rhs (s/trim (sub body cut (len body))))
+                    (is-guard (and (fx= cdepth gdepth) (equal nm gtag) (fx= (len rhs) 0)))
+                    (is-fn (s/contains nm "("))
+                    (cm2 (cond
+                           ((or is-guard is-fn (fx= (len nm) 0)) cmap)
+                           ((fx> cdepth gdepth)
+                            (put-sym-hit cmap nm
+                              (cons 'err (cat file ": '#define " nm "' inside conditional #if/#ifdef block is forbidden"))
+                              file))
+                           ((fx= (len rhs) 0) cmap)
+                           (t (put-sym-hit cmap nm (parse-c-const-val rhs) file)))))
+               (index-c-lines-loop (cdr lines) file gdepth gtag cdepth cm2 (pvec-push dvec cdepth))))
+            (t (index-c-lines-loop (cdr lines) file gdepth gtag cdepth cmap (pvec-push dvec cdepth)))))
+        (let ((cm2
+                (if (and (or (s/starts-with ln "static ") (s/starts-with ln "const ") (s/starts-with ln "constexpr "))
+                         (s/contains ln "="))
+                  (let* ((eqp (string-find ln "=" 0))
+                         (lhs (s/trim (sub ln 0 eqp)))
+                         (toks (s/split-ws lhs))
+                         (nm (if (null toks) "" (car (reverse toks)))))
+                    (cond
+                      ((or (fx= (len nm) 0) (s/contains nm "(") (s/contains nm "["))
+                       cmap)
+                      ((fx> cdepth gdepth)
+                       (put-sym-hit cmap nm
+                         (cons 'err (cat file ": const '" nm "' inside conditional #if block is forbidden"))
+                         file))
+                      (t
+                       (let* ((rhs0 (s/trim (sub ln (fx+ eqp 1) (len ln))))
+                              (semi (string-find rhs0 ";" 0)))
+                         (if (fx< semi 0)
+                           (put-sym-hit cmap nm
+                             (cons 'err (cat file ": multi-line C const '" nm "' missing terminating ';' on line is unsupported"))
+                             file)
+                           (let* ((rhs (s/trim (sub rhs0 0 semi)))
+                                  (pv (parse-c-const-val rhs))
+                                  (pv2 (if (eq (car pv) 'int)
+                                         (let ((bd (check-c-decl-bounds (cdr pv) toks rhs)))
+                                           (if (eq (car bd) 'ok) pv bd))
+                                         pv)))
+                             (put-sym-hit cmap nm pv2 file)))))))
+                  cmap)))
+          (index-c-lines-loop (cdr lines) file gdepth gtag cdepth cm2 (pvec-push dvec cdepth)))))))
+
+;; Count newlines in txt[lo..hi) in O(hi - lo).
+(def- count-nl-span ((txt str) (i i64) (hi i64) (acc i64)) -> i64
+  (if (fx>= i hi)
+    acc
+    (count-nl-span txt (fx+ i 1) hi (if (fx= (byte txt i) 10) (fx+ acc 1) acc))))
+
+;; Return t iff any line index in [l0..l1] has conditional depth > gdepth.
+(def- span-conditional-p ((depths any) (l0 i64) (l1 i64) (gdepth i64)) -> bool
+  (cond
+    ((or (fx> l0 l1) (fx>= l0 (pvec-len depths))) nil)
+    ((fx> (pvec-ref depths l0) gdepth) t)
+    (t (span-conditional-p depths (fx+ l0 1) l1 gdepth))))
+
+;; Index comma-separated C enum entries into emap (BigInt auto-increment + poison on unparseable RHS or cond-p).
+(def- index-enum-entries ((items (list str)) (next-val (? int)) (cond-p bool) (file str) (emap (map str any))) -> (map str any)
+  (if (null items)
+    emap
+    (let ((it (s/trim (car items))))
+      (if (fx= (len it) 0)
+        (index-enum-entries (cdr items) next-val cond-p file emap)
+        (let ((eqp (string-find it "=" 0)))
+          (cond
+            ((fx>= eqp 0)
+             (let* ((nm (s/trim (sub it 0 eqp)))
+                    (rhs (s/trim (sub it (fx+ eqp 1) (len it))))
+                    (pv (parse-c-int-expr rhs)))
+               (cond
+                 (cond-p
+                  (index-enum-entries (cdr items) nil t file
+                    (put-sym-hit emap nm (cons 'err (cat file ": enum tag '" nm "' inside conditional #if block is forbidden")) file)))
+                 ((eq (car pv) 'ok)
+                  (let ((v (cdr pv)))
+                    (index-enum-entries (cdr items) (+ v 1) nil file (put-sym-hit emap nm (cons 'int v) file))))
+                 (t
+                  (index-enum-entries (cdr items) nil nil file
+                    (put-sym-hit emap nm (cons 'err (cat file ": unparseable enum value for " nm ": " rhs)) file))))))
+            (cond-p
+             (index-enum-entries (cdr items) nil t file
+               (put-sym-hit emap it (cons 'err (cat file ": enum tag '" it "' inside conditional #if block is forbidden")) file)))
+            ((null next-val)
+             (index-enum-entries (cdr items) nil nil file
+               (put-sym-hit emap it (cons 'err (cat file ": enum tag '" it "' follows unparseable enumerator")) file)))
+            (t
+             (index-enum-entries (cdr items) (+ next-val 1) nil file
+               (put-sym-hit emap it (cons 'int next-val) file)))))))))
+
+;; Bounded O(1)-amortized forward scan from after `enum` to `{`, stopping immediately at `;`, `(`, `)`, `=`, `,`.
+;; Returns #(brace-idx-or-neg1 next-scan-pos).
+(def- scan-enum-open-brace ((txt str) (i i64) (n i64))
+  (if (fx>= i n)
+    (vec -1 n)
+    (let ((c (byte txt i)))
+      (cond
+        ((fx= c 123) (vec i (fx+ i 1)))
+        ((or (fx= c 59) (fx= c 40) (fx= c 41) (fx= c 61) (fx= c 44)) (vec -1 (fx+ i 1)))
+        (t (scan-enum-open-brace txt (fx+ i 1) n))))))
+
+;; Strictly O(N) single-pass C enum indexer respecting per-line conditional depths.
+(def- index-c-enums ((txt str) (pos i64) (cur-ln i64) (n i64) (depths any) (gdepth i64) (file str) (emap (map str any))) -> (map str any)
+  (let ((ep (string-find txt "enum" pos)))
+    (if (fx< ep 0)
+      emap
+      (let* ((ep-ln (fx+ cur-ln (count-nl-span txt pos ep 0)))
+             (lo-ok (or (fx= ep 0) (not (id-byte-p (byte txt (fx- ep 1))))))
+             (hi-ok (or (fx>= (fx+ ep 4) n) (not (id-byte-p (byte txt (fx+ ep 4)))))))
+        (if (not (and lo-ok hi-ok))
+          (index-c-enums txt (fx+ ep 4) ep-ln n depths gdepth file emap)
+          (let* ((br (scan-enum-open-brace txt (fx+ ep 4) n))
+                 (lb (at br 0))
+                 (nxt (at br 1)))
+            (if (fx< lb 0)
+              (index-c-enums txt nxt (fx+ ep-ln (count-nl-span txt ep nxt 0)) n depths gdepth file emap)
+              (let ((rb (string-find txt "}" (fx+ lb 1))))
+                (if (fx< rb 0)
+                  emap
+                  (let* ((rb-ln (fx+ ep-ln (count-nl-span txt ep rb 0)))
+                         (cond-p (span-conditional-p depths ep-ln rb-ln gdepth))
+                         (body (sub txt (fx+ lb 1) rb))
+                         (em2 (index-enum-entries (s/split-char body 44) 0 cond-p file emap)))
+                    (index-c-enums txt (fx+ rb 1) rb-ln n depths gdepth file em2)))))))))))
+
+;; Advance index i past ASCII whitespace in txt[i..n).
+(def- skip-ws-at ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((c (byte txt i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+    (skip-ws-at txt (fx+ i 1) n)
+    i))
+
+;; Find next `static_assert` or `_Static_assert` in ONE O(N) linear scan.
+(def- find-next-sa ((txt str) (pos i64) (n i64)) -> i64
+  (let ((hit (string-find txt "tatic_assert" pos)))
+    (cond
+      ((fx< hit 0) -1)
+      ((and (fx>= hit 2) (fx= (byte txt (fx- hit 2)) 95) (fx= (byte txt (fx- hit 1)) 83))
+       (fx- hit 2))
+      ((and (fx>= hit 1) (fx= (byte txt (fx- hit 1)) 115))
+       (fx- hit 1))
+      (t (find-next-sa txt (fx+ hit 12) n)))))
+
+;; Single-pass O(N) C `static_assert(offsetof(ST, FLD) == VAL)` indexer respecting conditional depths.
+(def- index-c-offsetof ((txt str) (pos i64) (cur-ln i64) (n i64) (depths any) (gdepth i64) (file str) (omap (map str any))) -> (map str any)
+  (let ((sp (find-next-sa txt pos n)))
+    (if (fx< sp 0)
+      omap
+      (let* ((sp-ln (fx+ cur-ln (count-nl-span txt pos sp 0)))
+             (kw-len (if (fx= (byte txt sp) 95) 14 13))
+             (lo-ok (or (fx= sp 0) (not (id-byte-p (byte txt (fx- sp 1))))))
+             (p0 (skip-ws-at txt (fx+ sp kw-len) n)))
+        (if (not (and lo-ok (fx< p0 n) (fx= (byte txt p0) 40)))
+          (index-c-offsetof txt (fx+ sp kw-len) sp-ln n depths gdepth file omap)
+          (let ((p1 (skip-ws-at txt (fx+ p0 1) n)))
+            (if (not (string-eq-at txt p1 "offsetof"))
+              (index-c-offsetof txt (fx+ p0 1) (fx+ sp-ln (count-nl-span txt sp (fx+ p0 1) 0)) n depths gdepth file omap)
+              (let* ((lp (skip-ws-at txt (fx+ p1 8) n))
+                     (rp (if (and (fx< lp n) (fx= (byte txt lp) 40)) (string-find txt ")" (fx+ lp 1)) -1)))
+                (if (fx< rp 0)
+                  (index-c-offsetof txt (fx+ p1 8) (fx+ sp-ln (count-nl-span txt sp (fx+ p1 8) 0)) n depths gdepth file omap)
+                  (let* ((args (s/split-char (sub txt (fx+ lp 1) rp) 44))
+                         (a0 (if (pairp args) (s/trim (car args)) ""))
+                         (a1 (if (and (pairp args) (pairp (cdr args))) (s/trim (car (cdr args))) ""))
+                         (p2 (skip-ws-at txt (fx+ rp 1) n))
+                         (nxt-ln (fx+ sp-ln (count-nl-span txt sp (fx+ rp 1) 0))))
+                    (if (and (fx> (len a0) 0) (fx> (len a1) 0) (string-eq-at txt p2 "=="))
+                      (let* ((v0 (skip-ws-at txt (fx+ p2 2) n))
+                             (sc (string-find txt "," v0))
+                             (sr (string-find txt ")" v0))
+                             (vend (cond ((and (fx>= sc 0) (fx>= sr 0)) (if (fx< sc sr) sc sr))
+                                         ((fx>= sc 0) sc)
+                                         (t sr)))
+                             (end-ln (if (fx> vend sp) (fx+ sp-ln (count-nl-span txt sp vend 0)) nxt-ln))
+                             (cond-p (span-conditional-p depths sp-ln end-ln gdepth))
+                             (key (cat a0 "." a1))
+                             (om2 (cond
+                                    ((fx<= vend v0) omap)
+                                    (cond-p
+                                     (put-sym-hit omap key
+                                       (cons 'err (cat file ": offsetof(" key ") inside conditional #if block is forbidden"))
+                                       file))
+                                    (t (put-sym-hit omap key (parse-c-const-val (sub txt v0 vend)) file)))))
+                        (index-c-offsetof txt (fx+ rp 1) nxt-ln n depths gdepth file om2))
+                      (index-c-offsetof txt (fx+ rp 1) nxt-ln n depths gdepth file omap))))))))))))
+
+;; Build and cache O(N) C symbol index #(const-map enum-map off-map) in fcache (blanks `#...` lines before enum/offsetof).
+(def- get-c-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+  (let ((k (cat "cidx:" rel)))
+    (if (has fcache k)
+      (vec 'ok (get fcache k) fcache)
+      (let ((rd (read-cached root root-rp rel fcache)))
+        (if (not (eq (at rd 0) 'ok))
+          rd
+          (let* ((txt (at rd 1))
+                 (fc1 (at rd 2))
+                 (joined (c-join-cont-loop txt 0 (len txt) nil))
+                 (clean (strip-c-loop joined 0 (len joined) 0 nil nil))
+                 (masked0 (strip-c-loop joined 0 (len joined) 0 t nil))
+                 (masked (strip-c-pp-lines (s/split-lines masked0) nil))
+                 (lines (s/split-lines clean))
+                 (gd (detect-c-include-guard lines))
+                 (gdepth (at gd 0))
+                 (gtag (at gd 1))
+                 (lr (index-c-lines-loop lines rel gdepth gtag 0 (map) (pvec-empty)))
+                 (cmap (at lr 0))
+                 (depths (at lr 1))
+                 (emap (index-c-enums masked 0 0 (len masked) depths gdepth rel (map)))
+                 (omap (index-c-offsetof masked 0 0 (len masked) depths gdepth rel (map)))
+                 (idx (vec cmap emap omap)))
+            (vec 'ok idx (put fc1 k idx))))))))
+
+;; Look up C symbol strictly by kind (`const`, `enum-tag`, or `struct-offset`) in O(1).
+(def- lookup-c-symbol ((idx (vec any)) (kind str) (sym str) (file str))
+  (let* ((cmap (at idx 0))
+         (emap (at idx 1))
+         (omap (at idx 2))
+         (hit (cond
+                ((equal kind "enum-tag")
+                 (if (has emap sym) (get emap sym) nil))
+                ((equal kind "struct-offset")
+                 (let* ((dot (string-find sym "." 0))
+                        (h1 (if (has omap sym) (get omap sym) nil))
+                        (alt (if (fx> dot 0) (cat (sub sym 0 dot) "_" (sub sym (fx+ dot 1) (len sym)) "_OFF") ""))
+                        (h2 (if (and (fx> (len alt) 0) (has cmap alt)) (get cmap alt) nil)))
+                   (cond ((null h2) h1)
+                         ((null h1) h2)
+                         (t (merge-hit h1 h2 sym file)))))
+                (t
+                 (if (has cmap sym) (get cmap sym) nil)))))
+    (if (null hit)
+      (cons 'err (cat file ": C symbol '" sym "' (" kind ") not found"))
+      hit)))
+
+;; Extract literal integer or string body from one exact constant Alien form (`const`/`defconst` or 0-arg `def`/`def-`/`defun`/`defun-local`).
+(def- aln-form-val (form)
+  (let* ((hd (car form))
+         (n (if (proper-list-p form) (length form) 0))
+         (body (cond
+                 ((and (or (eq hd 'const) (eq hd 'defconst)) (fx= n 3)) (car (cdr (cdr form))))
+                 ((and (or (eq hd 'def) (eq hd 'def-) (eq hd 'defun) (eq hd 'defun-local))
+                       (fx>= n 4) (null (car (cdr (cdr form)))))
+                  (let ((r3 (cdr (cdr (cdr form)))))
+                    (cond
+                      ((fx= n 4) (car r3))
+                      ((and (fx= n 6) (eq (car r3) '->)) (car (cdr (cdr r3))))
+                      ((and (fx= n 7) (eq (car r3) '->) (pairp (car (cdr (cdr r3)))))
+                       (car (cdr (cdr (cdr r3)))))
+                      (t 'invalid-body))))
+                 (t 'invalid-body))))
+    (cond
+      ((eq body 'invalid-body) (cons 'err "non-constant Alien definition body"))
+      ((and (numberp body) (not (f64p body))) (cons 'int body))
+      ((stringp body) (cons 'str body))
+      (t (cons 'err "non-constant Alien definition body")))))
+
+;; Single-pass O(N) Alien top-level S-expression indexer (records non-constant/parameterized defs too so decoy shadowing fails closed).
+(def- index-aln-forms ((forms (list any)) (file str) (amap (map str any))) -> (map str any)
+  (if (null forms)
+    amap
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (pairp (cdr (cdr f))))
+         (index-aln-forms (append (cdr (cdr f)) (cdr forms)) file amap))
+        ((and (pairp f)
+              (or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'defun) (eq (car f) 'defun-local)
+                  (eq (car f) 'const) (eq (car f) 'defconst))
+              (pairp (cdr f))
+              (symbolp (car (cdr f))))
+         (let ((nm (str (car (cdr f)))))
+           (index-aln-forms (cdr forms) file (put-sym-hit amap nm (aln-form-val f) file))))
+        (t (index-aln-forms (cdr forms) file amap))))))
+
+;; Build and cache O(N) Alien symbol index in fcache.
+(def- get-aln-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+  (let ((k (cat "aidx:" rel)))
+    (if (has fcache k)
+      (vec 'ok (get fcache k) fcache)
+      (let ((rd (read-cached root root-rp rel fcache)))
+        (if (not (eq (at rd 0) 'ok))
+          rd
+          (let ((pr (try-parse-lisp (at rd 1)))
+                (fc1 (at rd 2)))
+            (if (not (eq (at pr 0) 'ok))
+              (vec 'err (cat rel ": failed to parse Alien source: " (at pr 1)) fc1)
+              (let ((idx (index-aln-forms (at pr 1) rel (map))))
+                (vec 'ok idx (put fc1 k idx))))))))))
+
+;; Look up Alien symbol in O(1) from cached index (strictly `const` kind only).
+(def- lookup-aln-symbol ((amap (map str any)) (sym str) (file str))
+  (if (has amap sym)
+    (get amap sym)
+    (cons 'err (cat file ": Alien symbol '" sym "' (const) not found"))))
+
+;; True iff tr begins with Lean keyword kw followed by a word boundary (EOF, space, tab, '(', ':', '[', or '{').
+(def- lean-kw-start-p ((tr str) (kw str)) -> bool
+  (and (s/starts-with tr kw)
+       (let ((klen (len kw)))
+         (or (fx= (len tr) klen)
+             (let ((b (byte tr klen)))
+               (or (fx= b 32) (fx= b 9) (fx= b 40) (fx= b 58) (fx= b 91) (fx= b 123)))))))
+
+;; True iff trimmed Lean line begins a recognized top-level Lean declaration or command (word-bounded).
+(def- lean-decl-start-p ((tr str)) -> bool
+  (or (lean-kw-start-p tr "def") (lean-kw-start-p tr "abbrev") (lean-kw-start-p tr "theorem")
+      (lean-kw-start-p tr "lemma") (lean-kw-start-p tr "private") (lean-kw-start-p tr "protected")
+      (lean-kw-start-p tr "noncomputable") (lean-kw-start-p tr "partial") (lean-kw-start-p tr "unsafe")
+      (lean-kw-start-p tr "opaque") (lean-kw-start-p tr "axiom") (lean-kw-start-p tr "constant")
+      (lean-kw-start-p tr "namespace") (lean-kw-start-p tr "section") (lean-kw-start-p tr "mutual")
+      (lean-kw-start-p tr "end") (lean-kw-start-p tr "structure") (lean-kw-start-p tr "inductive")
+      (lean-kw-start-p tr "class") (lean-kw-start-p tr "instance") (lean-kw-start-p tr "import")
+      (lean-kw-start-p tr "open") (lean-kw-start-p tr "export") (lean-kw-start-p tr "variable")
+      (lean-kw-start-p tr "universe") (lean-kw-start-p tr "attribute") (lean-kw-start-p tr "set_option")
+      (lean-kw-start-p tr "deriving") (lean-kw-start-p tr "local") (lean-kw-start-p tr "scoped")
+      (lean-kw-start-p tr "macro") (lean-kw-start-p tr "syntax") (lean-kw-start-p tr "elab")
+      (lean-kw-start-p tr "declare_syntax_cat") (s/starts-with tr "#") (s/starts-with tr "@[")))
+
+;; Inverted continuation check: skip blank lines and reject ANY next non-blank line not starting a Lean command.
+(def- lean-rhs-continues-p ((rest (list str))) -> bool
+  (if (null rest)
+    nil
+    (let ((tr (s/trim (car rest))))
+      (cond
+        ((fx= (len tr) 0) (lean-rhs-continues-p (cdr rest)))
+        ((lean-decl-start-p tr) nil)
+        (t t)))))
+
+;; Return the first non-blank line and its tail as #(line tail), or nil.
+(def- next-nonblank-line ((rest (list str)))
+  (cond
+    ((null rest) nil)
+    ((fx= (len (s/trim (car rest))) 0) (next-nonblank-line (cdr rest)))
+    (t (vec (car rest) (cdr rest)))))
+
+;; Return active cached namespace prefix string from top of scope stack in O(1).
+(def- stack-ns-prefix ((stack (list any))) -> str
+  (if (null stack) "" (at (car stack) 2)))
+
+;; Push one or more dotted namespace segments (e.g. `A.B` -> `'ns "A"`, `'ns "B"`) maintaining O(1) prefix.
+(def- push-ns-segs ((stack (list any)) (segs (list str))) -> (list any)
+  (if (null segs)
+    stack
+    (let* ((seg (car segs))
+           (cur (stack-ns-prefix stack))
+           (nxt (if (fx= (len cur) 0) seg (cat cur "." seg))))
+      (push-ns-segs (cons (vec 'ns seg nxt) stack) (cdr segs)))))
+
+;; Pop one or more dotted segments in reverse order (e.g. `end A.B` pops `"B"` then `"A"`).
+(def- pop-scope-segs ((stack (list any)) (rev-segs (list str))) -> (list any)
+  (cond
+    ((or (null stack) (null rev-segs)) stack)
+    ((equal (at (car stack) 1) (car rev-segs))
+     (pop-scope-segs (cdr stack) (cdr rev-segs)))
+    (t stack)))
+
+;; Pop one scope entry (for bare `end`) or matching dotted name segments (for `end Name`).
+(def- pop-scope ((stack (list any)) (end-nm str)) -> (list any)
+  (cond
+    ((null stack) nil)
+    ((equal end-nm "") (cdr stack))
+    (t (pop-scope-segs stack (reverse (s/split-char end-nm 46))))))
+
+;; Qualify Lean identifier nm in O(1) using top frame's cached namespace prefix.
+(def- qualify-lean-name ((stack (list any)) (nm str)) -> str
+  (let ((pfx (stack-ns-prefix stack)))
+    (if (fx= (len pfx) 0) nm (cat pfx "." nm))))
+
+;; Parse zero-argument `(private )?(def|abbrev) NM [: TYPE] := RHS` into #(full-nm val) or nil.
+(def- parse-lean-def-entry ((ln str) (rest (list str)) (stack (list any)) (file str))
+  (let* ((t0 (s/trim ln))
+         (t1 (if (s/starts-with t0 "private ") (s/trim (sub t0 8 (len t0))) t0))
+         (t2 (cond
+               ((s/starts-with t1 "def ") (s/trim (sub t1 4 (len t1))))
+               ((s/starts-with t1 "abbrev ") (s/trim (sub t1 7 (len t1))))
+               (t ""))))
+    (if (fx= (len t2) 0)
+      nil
+      (let ((ae (string-find t2 ":=" 0)))
+        (if (fx< ae 0)
+          nil
+          (let* ((lhs (s/trim (sub t2 0 ae)))
+                 (col (string-find lhs ":" 0))
+                 (head (if (fx>= col 0) (s/trim (sub lhs 0 col)) lhs))
+                 (decl-ty (if (fx>= col 0) (s/trim (sub lhs (fx+ col 1) (len lhs))) nil))
+                 (head-toks (s/split-ws head)))
+            (if (not (fx= (length head-toks) 1))
+              nil
+              (let* ((full-nm (qualify-lean-name stack (car head-toks)))
+                     (rhs (s/trim (sub t2 (fx+ ae 2) (len t2)))))
+                (vec full-nm
+                     (cond
+                       ((fx= (len rhs) 0)
+                        (let ((nb (next-nonblank-line rest)))
+                          (cond
+                            ((null nb) (cons 'err (cat file ": empty Lean RHS for '" full-nm "'")))
+                            ((lean-rhs-continues-p (at nb 1))
+                             (cons 'err (cat file ": multi-line compound Lean RHS unsupported for '" full-nm "'")))
+                            (t (parse-lean-const-val (s/trim (at nb 0)) decl-ty)))))
+                       ((lean-rhs-continues-p rest)
+                        (cons 'err (cat file ": multi-line compound Lean RHS unsupported for '" full-nm "'")))
+                       (t (parse-lean-const-val rhs decl-ty))))))))))))
+
+;; Single-pass O(N) Lean symbol indexer tracking `namespace`/`section`/`mutual`/`end` stack with O(1) prefix.
+(def- index-lean-lines ((lines (list str)) (stack (list any)) (file str) (lmap (map str any))) -> (map str any)
+  (if (null lines)
+    lmap
+    (let* ((ln (car lines))
+           (tr (s/trim ln))
+           (cur-pfx (stack-ns-prefix stack))
+           (st2 (cond
+                  ((s/starts-with tr "namespace ")
+                   (let ((toks (s/split-ws (s/trim (sub tr 10 (len tr))))))
+                     (if (pairp toks) (push-ns-segs stack (s/split-char (car toks) 46)) stack)))
+                  ((equal tr "section") (cons (vec 'sec "" cur-pfx) stack))
+                  ((s/starts-with tr "section ")
+                   (let ((toks (s/split-ws (s/trim (sub tr 8 (len tr))))))
+                     (cons (vec 'sec (if (pairp toks) (car toks) "") cur-pfx) stack)))
+                  ((or (equal tr "mutual") (s/starts-with tr "mutual "))
+                   (cons (vec 'mut "" cur-pfx) stack))
+                  ((equal tr "end") (pop-scope stack ""))
+                  ((s/starts-with tr "end ")
+                   (let ((toks (s/split-ws (s/trim (sub tr 4 (len tr))))))
+                     (if (pairp toks) (pop-scope stack (car toks)) stack)))
+                  (t stack)))
+           (entry (parse-lean-def-entry ln (cdr lines) st2 file))
+           (lm2 (if (null entry) lmap (put-sym-hit lmap (at entry 0) (at entry 1) file))))
+      (index-lean-lines (cdr lines) st2 file lm2))))
+
+;; Build and cache O(N) Lean symbol index in fcache.
+(def- get-lean-index ((root str) (root-rp str) (rel str) (fcache (map str any))) (!fs-ro !exec)
+  (let ((k (cat "lidx:" rel)))
+    (if (has fcache k)
+      (vec 'ok (get fcache k) fcache)
+      (let ((rd (read-cached root root-rp rel fcache)))
+        (if (not (eq (at rd 0) 'ok))
+          rd
+          (let* ((masked (mask-lean-loop (at rd 1) 0 (len (at rd 1)) 0 0 0 nil))
+                 (idx (index-lean-lines (s/split-lines masked) nil rel (map))))
+            (vec 'ok idx (put (at rd 2) k idx))))))))
+
+;; Look up Lean symbol in O(1) from cached index.
+(def- lookup-lean-symbol ((lmap (map str any)) (sym str) (file str))
+  (if (has lmap sym)
+    (get lmap sym)
+    (cons 'err (cat file ": Lean symbol '" sym "' not found"))))
+
+;; Extract implementation source symbol using cached O(N) per-file symbol index (forbids .lean as source!).
+(def- lookup-source-cached ((root str) (root-rp str) (rel str) (kind str) (sym str) (fcache (map str any))) (!fs-ro !exec)
+  (cond
+    ((s/ends-with rel ".lean")
+     (vec 'err (cat rel ": .lean files are forbidden as the source side of symbol pins (bind implementation .c/.h/.cu/.cuh/.aln -> .lean)") fcache))
+    ((s/ends-with rel ".aln")
+     (if (not (equal kind "const"))
+       (vec 'err (cat rel ": clause kind '" kind "' is only valid for C/C++ source files, not .aln") fcache)
+       (let ((r (get-aln-index root root-rp rel fcache)))
+         (if (not (eq (at r 0) 'ok))
+           r
+           (let ((v (lookup-aln-symbol (at r 1) sym rel)))
+             (vec (if (eq (car v) 'err) 'err 'ok) (if (eq (car v) 'err) (cdr v) v) (at r 2)))))))
+    (t
+     (let ((r (get-c-index root root-rp rel fcache)))
+       (if (not (eq (at r 0) 'ok))
+         r
+         (let ((v (lookup-c-symbol (at r 1) kind sym rel)))
+           (vec (if (eq (car v) 'err) 'err 'ok) (if (eq (car v) 'err) (cdr v) v) (at r 2))))))))
+
+;; Extract version string after `:v` from a toolchain specification (`leanprover/lean4:v4.36.0` -> `4.36.0`).
+(def- toolchain-spec-ver ((spec str)) -> str
+  (let ((vp (string-find spec ":v" 0)))
+    (if (fx>= vp 0) (sub spec (fx+ vp 2) (len spec)) spec)))
+
+;; Read trusted toolchain spec from trusted tool root (or canonical pin if absent).
+(def- read-trusted-toolchain ((troot (? str))) -> str !fs-ro
+  (let ((tc (if (null troot) nil (sh/path-join troot "lean-toolchain"))))
+    (if (and (not (null tc)) (sh/file-p tc))
+      (s/trim (read-file tc))
+      (canonical-lean-toolchain))))
+
+;; Extract exact version token from `Lean (version X.Y.Z, ...)` output line.
+(def- parse-lean-ver-token ((vline str)) -> (? str)
+  (let ((vp (string-find vline "version " 0)))
+    (if (fx< vp 0)
+      nil
+      (let* ((rest (sub vline (fx+ vp 8) (len vline)))
+             (cm (string-find rest "," 0))
+             (sp (string-find rest " " 0))
+             (cut (cond ((and (fx>= cm 0) (fx>= sp 0)) (if (fx< cm sp) cm sp))
+                        ((fx>= cm 0) cm)
+                        ((fx>= sp 0) sp)
+                        (t (len rest)))))
+        (sub rest 0 cut)))))
+
+;; Verify exact Lean version against candidate lean-toolchain, trusted lean-toolchain, and cached live `lean --version`
+;; (fail-closed if trusted tool root cannot be resolved; executes strictly inside trusted tool root with ELAN_TOOLCHAIN pinned).
+(def- check-lean-version ((root str) (want-ver str) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+  (let* ((troot (find-trusted-tool-root nil))
+         (trust-tc (read-trusted-toolchain troot))
+         (trust-ver (toolchain-spec-ver trust-tc))
+         (cand-tc-p (sh/path-join root "lean-toolchain"))
+         (cand-tc (if (sh/file-p cand-tc-p) (s/trim (read-file cand-tc-p)) nil))
+         (ck (cat "lv:" want-ver ":" (if req-lean "1" "0"))))
+    (cond
+      ((null troot)
+       (vec 'err "fail-closed: cannot resolve trusted tool root (set ALIEN_SCRIPT_PATH)" fcache))
+      ((and (not (null cand-tc)) (not (equal cand-tc trust-tc)))
+       (vec 'err (cat "untrusted candidate lean-toolchain '" cand-tc "' does not match trusted pin '" trust-tc "'") fcache))
+      ((not (equal want-ver trust-ver))
+       (vec 'err (cat "lean-version mismatch: .pins requires " want-ver ", trusted toolchain pins " trust-ver) fcache))
+      ((has fcache ck)
+       (let ((cached (get fcache ck)))
+         (vec (car cached) (cdr cached) fcache)))
+      (t
+       (let ((lean-bin (sh/find-lean)))
+         (cond
+           ((null lean-bin)
+            (if req-lean
+              (let ((e (cons 'err "fail-closed (--require-lean): 'lean' binary not found in PATH or ~/.elan/bin")))
+                (vec 'err (cdr e) (put fcache ck e)))
+              (progn
+                (print "[SKIP] check-lean-pins: 'lean' binary not found; skipped live lean --version check (pass --require-lean to fail closed)")
+                (vec 'ok nil (put fcache ck (cons 'ok nil))))))
+           (t
+            (let* ((env (list (cons "ELAN_TOOLCHAIN" trust-tc)))
+                   (vr (sh/exec-in-dir troot env (list lean-bin "--version") ""))
+                   (vlines (s/split-lines (at vr 1)))
+                   (vline (if (pairp vlines) (car vlines) ""))
+                   (got-ver (parse-lean-ver-token vline)))
+              (if (and (fx= (at vr 0) 0) (equal got-ver want-ver))
+                (vec 'ok nil (put fcache ck (cons 'ok nil)))
+                (let ((e (cons 'err (cat "live lean --version mismatch: expected exact '" want-ver "', got '" (or got-ver vline) "'"))))
+                  (vec 'err (cdr e) (put fcache ck e))))))))))))
+
+;; Find all 0-based line indices equal to marker exactly.
+(def- find-marker-lines ((lines (list str)) (marker str) (idx i64) (acc (list i64))) -> (list i64)
+  (if (null lines)
+    (reverse acc)
+    (find-marker-lines (cdr lines) marker (fx+ idx 1)
+                       (if (equal (car lines) marker) (cons idx acc) acc))))
+
+;; Return the first k lines joined with LF plus trailing LF (empty string when k == 0).
+(def- take-prefix-lines ((lines (list str)) (k i64) (acc (list str))) -> str
+  (cond
+    ((or (fx<= k 0) (null lines))
+     (if (null acc) "" (cat (string-join (reverse acc) "\n") "\n")))
+    (t (take-prefix-lines (cdr lines) (fx- k 1) (cons (car lines) acc)))))
+
+;; Drop the first k lines from lines and return the remaining tail.
+(def- drop-lines ((lines (list str)) (k i64)) -> (list str)
+  (if (or (fx<= k 0) (null lines)) lines (drop-lines (cdr lines) (fx- k 1))))
+
+;; True iff every line in lines is empty.
+(def- all-empty-lines-p ((lines (list str))) -> bool
+  (cond ((null lines) t)
+        ((fx= (len (car lines)) 0) (all-empty-lines-p (cdr lines)))
+        (t nil)))
+
+;; Verify exact marker framing, non-empty proof prefix, and SHA-256 of the normalized LF prefix.
+(def- check-prefix-sha256 ((root str) (root-rp str) (lean-rel str) (begin-m str) (end-m str) (want-sha str) (fcache (map str any))) (!fs-ro !exec)
+  (let ((rd (read-cached root root-rp lean-rel fcache)))
+    (if (not (eq (at rd 0) 'ok))
+      (vec 'err (at rd 1) (at rd 2))
+      (let* ((norm (at rd 1))
+             (fc2 (at rd 2))
+             (lines (s/split-lines norm))
+             (bs (find-marker-lines lines begin-m 0 nil))
+             (es (find-marker-lines lines end-m 0 nil)))
+        (cond
+          ((not (fx= (length bs) 1))
+           (vec 'err (cat lean-rel ": expected 1 '" begin-m "' marker, found " (str (length bs))) fc2))
+          ((not (fx= (length es) 1))
+           (vec 'err (cat lean-rel ": expected 1 '" end-m "' marker, found " (str (length es))) fc2))
+          ((fx>= (car bs) (car es))
+           (vec 'err (cat lean-rel ": prefix markers out of order") fc2))
+          (t
+           (let* ((after (drop-lines lines (fx+ (car es) 1)))
+                  (pfx-txt (take-prefix-lines lines (car bs) nil))
+                  (pfx-code (mask-lean-loop pfx-txt 0 (len pfx-txt) 0 0 0 nil)))
+             (cond
+               ((fx= (len (s/trim pfx-code)) 0)
+                (vec 'err (cat lean-rel ": prefix-pin requires >= 1 non-comment, non-whitespace Lean line before '" begin-m "'") fc2))
+               ((not (all-empty-lines-p after))
+                (vec 'err (cat lean-rel ": unexpected non-empty content after '" end-m "'") fc2))
+               ((fx> (length after) 1)
+                (vec 'err (cat lean-rel ": unexpected extra trailing blank line(s) after '" end-m "'") fc2))
+               (t
+                (let ((got-sha (crypto/sha256-hex pfx-txt)))
+                  (if (equal got-sha want-sha)
+                    (vec 'ok nil fc2)
+                    (vec 'err (cat lean-rel ": prefix SHA-256 mismatch: expected " want-sha ", got " got-sha) fc2))))))))))))
+
+;; Lookup `(key "val")` inside a Wave 7/8 S-expression field list.
+(def- sexp-str-field (fields key)
+  (cond
+    ((null fields) nil)
+    ((and (pairp (car fields)) (fx= (length (car fields)) 2)
+          (eq (car (car fields)) key) (stringp (car (cdr (car fields)))))
+     (car (cdr (car fields))))
+    (t (sexp-str-field (cdr fields) key))))
+
+;; Lookup `(key ...)` clause tail inside an S-expression field list.
+(def- sexp-clause-tail (fields key)
+  (cond
+    ((null fields) nil)
+    ((and (pairp (car fields)) (eq (car (car fields)) key)) (cdr (car fields)))
+    (t (sexp-clause-tail (cdr fields) key))))
+
+;; Validate `(pinned-constants (sym int) ...)` entries are well-formed and non-empty.
+(def- validate-ml-pinned-consts ((entries (list any)) (cnt i64))
+  (if (null entries)
+    (if (fx> cnt 0) (cons 'ok cnt) (cons 'err "pinned-constants must be non-empty"))
+    (let ((e (car entries)))
+      (if (and (pairp e) (fx= (length e) 2) (symbolp (car e))
+               (numberp (car (cdr e))) (not (f64p (car (cdr e)))))
+        (validate-ml-pinned-consts (cdr entries) (fx+ cnt 1))
+        (cons 'err "malformed entry in pinned-constants (expected (sym int))")))))
+
+;; Validate `(model-constants (sym int "snippet") ...)` entries exist verbatim in lean-norm.
+(def- validate-ml-model-consts ((entries (list any)) (lean-norm str) (cnt i64))
+  (if (null entries)
+    (if (fx> cnt 0) (cons 'ok cnt) (cons 'err "model-constants must be non-empty"))
+    (let ((e (car entries)))
+      (if (and (pairp e) (fx= (length e) 3) (symbolp (car e))
+               (numberp (car (cdr e))) (not (f64p (car (cdr e))))
+               (stringp (car (cdr (cdr e)))))
+        (let ((snip (car (cdr (cdr e)))))
+          (if (and (fx> (len snip) 0) (s/contains lean-norm snip))
+            (validate-ml-model-consts (cdr entries) lean-norm (fx+ cnt 1))
+            (cons 'err (cat "model-constants snippet missing from Lean file: " snip))))
+        (cons 'err "malformed entry in model-constants (expected (sym int \"snippet\"))")))))
+
+;; Verify `(ml-mobile-pin ...)` manifest (toolchain, whole-file LF SHA-256, wired vector-harness, pinned/model constants).
+(def- verify-ml-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+  (let* ((lver (sexp-str-field fields 'lean-version))
+         (psha (sexp-str-field fields 'prefix-sha256))
+         (lfile (sexp-str-field fields 'lean-file))
+         (vharn (sexp-str-field fields 'vector-harness))
+         (pconsts (sexp-clause-tail fields 'pinned-constants))
+         (mconsts (sexp-clause-tail fields 'model-constants)))
+    (cond
+      ((or (null lver) (fx= (len lver) 0)) (vec 'err (cat pins-rel ": missing lean-version") fcache))
+      ((or (null psha) (not (fx= (len psha) 64))) (vec 'err (cat pins-rel ": missing 64-hex prefix-sha256") fcache))
+      ((or (null lfile) (fx= (len lfile) 0)) (vec 'err (cat pins-rel ": missing lean-file") fcache))
+      ((or (null vharn) (fx= (len vharn) 0)) (vec 'err (cat pins-rel ": missing vector-harness") fcache))
+      ((and (not (null expect-lean)) (not (equal lfile expect-lean)))
+       (vec 'err (cat pins-rel ": lean-file '" lfile "' does not match expected '" expect-lean "'") fcache))
+      (t
+       (let ((vr (check-lean-version root lver req-lean fcache)))
+         (if (not (eq (at vr 0) 'ok))
+           vr
+           (let ((rd (read-cached root root-rp lfile (at vr 2))))
+             (if (not (eq (at rd 0) 'ok))
+               rd
+               (let* ((norm (at rd 1))
+                      (fc1 (at rd 2))
+                      (code (mask-lean-loop norm 0 (len norm) 0 0 0 nil))
+                      (got-sha (crypto/sha256-hex norm)))
+                 (cond
+                   ((fx= (len (s/trim code)) 0)
+                    (vec 'err (cat pins-rel ": target Lean file has no active proof code: " lfile) fc1))
+                   ((not (equal got-sha psha))
+                    (vec 'err (cat pins-rel ": whole-file LF SHA-256 mismatch for " lfile ": expected " psha ", got " got-sha) fc1))
+                   (t
+                    (let ((dr (verify-diff-harness root root-rp vharn lfile fc1)))
+                      (if (not (eq (at dr 0) 'ok))
+                        (vec 'err (cat pins-rel ": " (at dr 1)) (at dr 2))
+                        (let ((pc (validate-ml-pinned-consts pconsts 0))
+                              (mc (validate-ml-model-consts mconsts norm 0)))
+                          (cond
+                            ((not (eq (car pc) 'ok)) (vec 'err (cat pins-rel ": " (cdr pc)) (at dr 2)))
+                            ((not (eq (car mc) 'ok)) (vec 'err (cat pins-rel ": " (cdr mc)) (at dr 2)))
+                            (t (vec 'ok (fx+ 3 (fx+ (cdr pc) (cdr mc))) (at dr 2))))))))))))))))))
+
+;; True iff s is a strict 64-char lowercase hexadecimal string.
+(def- hex64-lower-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((not (fx= n 64)) nil)
+    ((fx>= i n) t)
+    (t
+     (let ((c (byte s i)))
+       (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+         (hex64-lower-p s (fx+ i 1) n)
+         nil)))))
+
+;; Convert ASCII lowercase letters in s to uppercase (matches Lean uppercase `def NAME` after Lisp symbol folding).
+(def- ascii-upper-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (byte s i)))
+      (ascii-upper-loop s (fx+ i 1) n
+        (cons (if (and (fx>= b 97) (fx<= b 122))
+                (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZ" (fx- b 97) (fx- b 96))
+                (sub s i (fx+ i 1)))
+              acc)))))
+
+(def- ascii-upper ((s str)) -> str
+  (ascii-upper-loop s 0 (len s) nil))
+
+;; Map a `(db-mobile-pin ...)` `(constants ...)` key to `(src-rel . sym-name)` or nil if unknown.
+(def- dbm-const-source ((k str))
+  (cond
+    ((equal k "hlc-ceiling-ms") (cons "lib/db_mobile/registers.aln" "hlc-ceiling-ms"))
+    ((equal k "hlc-max-counter") (cons "lib/db_mobile/registers.aln" "hlc-max-counter"))
+    ((equal k "hlc-default-max-skew-ms") (cons "lib/db_mobile/registers.aln" "hlc-default-max-skew-ms"))
+    ((equal k "fpt-leaf-max") (cons "lib/db_mobile/sync_tree.aln" "fpt-leaf-max"))
+    ((equal k "fpt-merge-max") (cons "lib/db_mobile/sync_tree.aln" "fpt-merge-max"))
+    ((equal k "fpt-max-depth") (cons "lib/db_mobile/sync_tree.aln" "fpt-max-depth"))
+    ((equal k "sync-max-fp-keys") (cons "lib/db_mobile/sync.aln" "sync-max-fp-keys"))
+    ((equal k "sync-max-slice-keys") (cons "lib/db_mobile/sync.aln" "sync-max-slice-keys"))
+    ((equal k "sync-max-tables") (cons "lib/db_mobile/sync.aln" "sync-max-tables"))
+    ((equal k "sync-max-msg-rows") (cons "lib/db_mobile/sync.aln" "sync-max-msg-rows"))
+    ((equal k "sync-max-row-bytes") (cons "lib/db_mobile/sync.aln" "sync-max-row-bytes"))
+    ((equal k "adml-header-bytes") (cons "lib/db_mobile/log.aln" "adml-header-bytes"))
+    ((equal k "adml-frame-overhead") (cons "lib/db_mobile/log.aln" "adml-frame-overhead"))
+    ((equal k "adml-max-frame-bytes") (cons "lib/db_mobile/log.aln" "adml-max-frame-bytes"))
+    ((equal k "adml-max-log-bytes") (cons "lib/db_mobile/log.aln" "adml-max-log-bytes"))
+    ((equal k "admp-min-bytes") (cons "lib/db_mobile/proto.aln" "admp-min-bytes"))
+    ((equal k "admq-max-bytes") (cons "lib/db_mobile/proto.aln" "admq-max-bytes"))
+    ((equal k "admr-max-bytes") (cons "lib/db_mobile/proto.aln" "admr-max-bytes"))
+    ((equal k "admp-max-list-items") (cons "lib/db_mobile/proto.aln" "admp-max-list-items"))
+    ((equal k "admp-wasm-total-cap") (cons "lib/db_mobile/proto.aln" "admp-wasm-total-cap"))
+    ((equal k "admit-max-op-logs") (cons "lib/db_mobile/admit.aln" "admit-max-op-logs"))
+    ((equal k "admit-max-total-logs") (cons "lib/db_mobile/admit.aln" "admit-max-total-logs"))
+    ((equal k "admit-max-segs") (cons "lib/db_mobile/admit.aln" "admit-max-segs"))
+    ((equal k "admit-manifest-slot-bytes") (cons "lib/db_mobile/admit.aln" "admit-manifest-slot-bytes"))
+    (t nil)))
+
+;; Exact 13 required Lean model constant names for DbMobileProofs.pins.
+(def- dbm-req-model-const-p ((nm str)) -> bool
+  (or (equal nm "HLC_CEILING_MS") (equal nm "HLC_MAX_COUNTER") (equal nm "ADML_HEADER_BYTES")
+      (equal nm "ADML_FRAME_HDR_BYTES") (equal nm "ADML_FRAME_TRL_BYTES") (equal nm "ADMN_SLOT_BYTES")
+      (equal nm "ADMN_MAX_SEGS") (equal nm "ADMN_MAX_LOGS") (equal nm "OP_MAX_LISTED_LOGS")
+      (equal nm "ADMN_MAX_LISTED_LOGS") (equal nm "ADMQ_MIN_BYTES") (equal nm "ADMQ_MAX_LIST_ITEMS")
+      (equal nm "ADMC_MAX_ITEMS")))
+
+;; True iff s[i..n) is a valid single Lean identifier token for `#print axioms <ident>`.
+(def- dbm-axiom-ident-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    (t (let ((c (byte s i)))
+         (if (if (fx= i 0)
+               (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+               (or (id-byte-p c) (fx= c 46) (fx= c 39)))
+           (dbm-axiom-ident-p s (fx+ i 1) n)
+           nil)))))
+
+;; Validate every suffix line after `-- Axiom audits` is blank, `--` comment, `#print axioms <ident>`, or `end DbMobileProofs`.
+(def- dbm-suffix-valid-p ((lines (list str)) (saw-end bool)) -> bool
+  (if (null lines)
+    t
+    (let ((tr (s/trim (car lines))))
+      (cond
+        ((or (fx= (len tr) 0) (s/starts-with tr "--")) (dbm-suffix-valid-p (cdr lines) saw-end))
+        ((and (not saw-end) (equal tr "end DbMobileProofs")) (dbm-suffix-valid-p (cdr lines) t))
+        ((and (not saw-end) (s/starts-with tr "#print axioms "))
+         (let ((id (s/trim (sub tr 14 (len tr)))))
+           (if (dbm-axiom-ident-p id 0 (len id)) (dbm-suffix-valid-p (cdr lines) saw-end) nil)))
+        (t nil)))))
+
+;; Locate top-level `\n-- Axiom audits` strictly outside Lean comments/strings/raw-strings/guillemets/chars; returns #(count pos).
+(def- find-dbm-axiom-marker ((txt str) (i i64) (n i64) (depth i64) (mode i64) (rk i64) (hit i64) (cnt i64))
+  (if (fx>= i n)
+    (vec cnt hit)
+    (let ((c (byte txt i))
+          (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+      (cond
+        ((fx= mode 1)
+         (find-dbm-axiom-marker txt (fx+ i 1) n 0 (if (fx= c 10) 0 1) 0 hit cnt))
+        ((fx> depth 0)
+         (cond
+           ((and (fx= c 47) (fx= c1 45)) (find-dbm-axiom-marker txt (fx+ i 2) n (fx+ depth 1) 0 0 hit cnt))
+           ((and (fx= c 45) (fx= c1 47)) (find-dbm-axiom-marker txt (fx+ i 2) n (fx- depth 1) 0 0 hit cnt))
+           (t (find-dbm-axiom-marker txt (fx+ i 1) n depth 0 0 hit cnt))))
+        ((fx= mode 2)
+         (cond
+           ((and (fx= c 92) (fx< (fx+ i 1) n)) (find-dbm-axiom-marker txt (fx+ i 2) n 0 2 0 hit cnt))
+           ((fx= c 34) (find-dbm-axiom-marker txt (fx+ i 1) n 0 0 0 hit cnt))
+           (t (find-dbm-axiom-marker txt (fx+ i 1) n 0 2 0 hit cnt))))
+        ((fx= mode 4)
+         (cond
+           ((fx= c 10) (find-dbm-axiom-marker txt (fx+ i 1) n 0 0 0 hit cnt))
+           ((and (fx= c 92) (fx< (fx+ i 1) n)) (find-dbm-axiom-marker txt (fx+ i 2) n 0 4 0 hit cnt))
+           ((fx= c 39) (find-dbm-axiom-marker txt (fx+ i 1) n 0 0 0 hit cnt))
+           (t (find-dbm-axiom-marker txt (fx+ i 1) n 0 4 0 hit cnt))))
+        ((fx= mode 5)
+         (if (and (fx= c 194) (fx= c1 187))
+           (find-dbm-axiom-marker txt (fx+ i 2) n 0 0 0 hit cnt)
+           (find-dbm-axiom-marker txt (fx+ i 1) n 0 5 0 hit cnt)))
+        ((fx= mode 6)
+         (if (raw-str-end-p txt i n rk)
+           (find-dbm-axiom-marker txt (fx+ i (fx+ rk 1)) n 0 0 0 hit cnt)
+           (find-dbm-axiom-marker txt (fx+ i 1) n 0 6 rk hit cnt)))
+        ((and (fx= c 45) (fx= c1 45))
+         (if (and (fx> i 0) (fx= (byte txt (fx- i 1)) 10) (fx<= (fx+ i 15) n)
+                  (equal (sub txt i (fx+ i 15)) "-- Axiom audits"))
+           (find-dbm-axiom-marker txt (fx+ i 15) n 0 1 0 (if (fx= cnt 0) (fx- i 1) hit) (fx+ cnt 1))
+           (find-dbm-axiom-marker txt (fx+ i 2) n 0 1 0 hit cnt)))
+        ((and (fx= c 47) (fx= c1 45)) (find-dbm-axiom-marker txt (fx+ i 2) n 1 0 0 hit cnt))
+        ((and (fx= c 194) (fx= c1 171)) (find-dbm-axiom-marker txt (fx+ i 2) n 0 5 0 hit cnt))
+        ((and (fx= c 114) (or (fx= i 0) (not (lean-ident-prev-p (byte txt (fx- i 1)))))
+              (let ((k (count-hashes txt (fx+ i 1) n 0)))
+                (and (fx< (fx+ i (fx+ k 1)) n) (fx= (byte txt (fx+ i (fx+ k 1))) 34))))
+         (let ((k (count-hashes txt (fx+ i 1) n 0)))
+           (find-dbm-axiom-marker txt (fx+ i (fx+ k 2)) n 0 6 k hit cnt)))
+        ((fx= c 34) (find-dbm-axiom-marker txt (fx+ i 1) n 0 2 0 hit cnt))
+        ((and (fx= c 39) (or (fx= i 0) (not (lean-ident-prev-p (byte txt (fx- i 1))))))
+         (find-dbm-axiom-marker txt (fx+ i 1) n 0 4 0 hit cnt))
+        (t (find-dbm-axiom-marker txt (fx+ i 1) n 0 0 0 hit cnt))))))
+
+;; Verify all 12 model-to-live boundary parity invariants matching `check-db-mobile-vectors.aln`.
+(def- check-dbm-model-live-parity ((mdl (map str i64)) (live (map str i64)))
+  (cond
+    ((not (fx= (get mdl "HLC_CEILING_MS") (get live "hlc-ceiling-ms")))
+     (cons 'err "db-mobile-pin model/live mismatch: HLC_CEILING_MS vs hlc-ceiling-ms"))
+    ((not (fx= (get mdl "HLC_MAX_COUNTER") (get live "hlc-max-counter")))
+     (cons 'err "db-mobile-pin model/live mismatch: HLC_MAX_COUNTER vs hlc-max-counter"))
+    ((not (fx= (get mdl "ADML_HEADER_BYTES") (get live "adml-header-bytes")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADML_HEADER_BYTES vs adml-header-bytes"))
+    ((not (= (+ (get mdl "ADML_FRAME_HDR_BYTES") (get mdl "ADML_FRAME_TRL_BYTES"))
+             (get live "adml-frame-overhead")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADML_FRAME_HDR_BYTES + ADML_FRAME_TRL_BYTES vs adml-frame-overhead"))
+    ((not (fx= (get mdl "ADMN_SLOT_BYTES") (get live "admit-manifest-slot-bytes")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADMN_SLOT_BYTES vs admit-manifest-slot-bytes"))
+    ((not (fx= (get mdl "ADMN_MAX_SEGS") (get live "admit-max-segs")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADMN_MAX_SEGS vs admit-max-segs"))
+    ((not (fx= (get mdl "ADMN_MAX_LOGS") (get live "admit-max-total-logs")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADMN_MAX_LOGS vs admit-max-total-logs"))
+    ((not (fx= (get mdl "OP_MAX_LISTED_LOGS") (get live "admit-max-op-logs")))
+     (cons 'err "db-mobile-pin model/live mismatch: OP_MAX_LISTED_LOGS vs admit-max-op-logs"))
+    ((not (fx= (get mdl "ADMN_MAX_LISTED_LOGS") (get live "admit-max-total-logs")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADMN_MAX_LISTED_LOGS vs admit-max-total-logs"))
+    ((not (fx= (get mdl "ADMQ_MIN_BYTES") (get live "admp-min-bytes")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADMQ_MIN_BYTES vs admp-min-bytes"))
+    ((not (fx= (get mdl "ADMQ_MAX_LIST_ITEMS") (get live "admp-max-list-items")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADMQ_MAX_LIST_ITEMS vs admp-max-list-items"))
+    ((not (fx= (get mdl "ADMC_MAX_ITEMS") (get live "sync-max-fp-keys")))
+     (cons 'err "db-mobile-pin model/live mismatch: ADMC_MAX_ITEMS vs sync-max-fp-keys"))
+    (t (cons 'ok t))))
+
+;; True iff xs is a nil-terminated proper list (rejects dotted pairs).
+(def- proper-list-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((pairp xs) (proper-list-p (cdr xs)))
+    (t nil)))
+
+;; Parse strict 4-field `(db-mobile-pin ...)` schema (lean-version, prefix-sha256, constants, model-constants); rejects duplicates/unknowns.
+(def- parse-dbm-fields ((fields any) (acc (map str any)))
+  (cond
+    ((null fields)
+     (if (and (fx= (len acc) 4) (has acc "lean-version") (has acc "prefix-sha256")
+              (has acc "constants") (has acc "model-constants"))
+       (cons 'ok acc)
+       (cons 'err "db-mobile-pin must define exact 4 fields: lean-version, prefix-sha256, constants, model-constants")))
+    ((not (pairp fields)) (cons 'err "db-mobile-pin has dotted tail"))
+    (t
+     (let ((f (car fields)))
+       (if (not (and (pairp f) (symbolp (car f)) (proper-list-p f)))
+         (cons 'err "db-mobile-pin contains malformed field")
+         (let ((k (str (car f))))
+           (cond
+             ((not (or (equal k "lean-version") (equal k "prefix-sha256")
+                       (equal k "constants") (equal k "model-constants")))
+              (cons 'err (cat "db-mobile-pin unknown field '" k "'")))
+             ((has acc k) (cons 'err (cat "db-mobile-pin duplicate field '" k "'")))
+             ((or (equal k "lean-version") (equal k "prefix-sha256"))
+              (if (and (fx= (length f) 2) (stringp (car (cdr f))))
+                (parse-dbm-fields (cdr fields) (put acc k (car (cdr f))))
+                (cons 'err (cat "db-mobile-pin field '" k "' must be (key \"str\")"))))
+             (t (parse-dbm-fields (cdr fields) (put acc k (cdr f)))))))))))
+
+;; Verify exact 13 required `(model-constants (NAME VAL) ...)` strictly under `DbMobileProofs.<NAME>` in prefix index.
+(def- verify-dbm-model-consts ((entries any) (lmap (map str any)) (lean-rel str) (seen (map str i64)) (cnt i64))
+  (cond
+    ((null entries)
+     (if (fx= cnt 13)
+       (vec 'ok seen cnt)
+       (vec 'err (cat "db-mobile-pin model-constants expected 13 entries, got " (str cnt)) 0)))
+    ((not (pairp entries)) (vec 'err "db-mobile-pin model-constants has dotted tail" 0))
+    (t
+     (let ((e (car entries)))
+       (if (not (and (pairp e) (proper-list-p e) (fx= (length e) 2) (symbolp (car e)) (fixnump (car (cdr e)))))
+         (vec 'err "db-mobile-pin malformed model-constants entry (expected (sym fixnum))" 0)
+         (let ((nm (ascii-upper (str (car e))))
+               (want (car (cdr e))))
+           (cond
+             ((not (dbm-req-model-const-p nm))
+              (vec 'err (cat "db-mobile-pin unknown model-constant '" nm "'") 0))
+             ((has seen nm)
+              (vec 'err (cat "db-mobile-pin duplicate model-constant '" nm "'") 0))
+             (t
+              (let* ((qnm (cat "DbMobileProofs." nm))
+                     (lv (lookup-lean-symbol lmap qnm lean-rel)))
+                (cond
+                  ((eq (car lv) 'err) (vec 'err (cdr lv) 0))
+                  ((not (equal lv (cons 'int want)))
+                   (vec 'err (cat "db-mobile-pin model-constant mismatch for " nm ": pinned=" (str want)
+                                  ", live=" (fmt-const-val lv)) 0))
+                  (t (verify-dbm-model-consts (cdr entries) lmap lean-rel (put seen nm want) (fx+ cnt 1)))))))))))))
+
+;; Verify all 24 `(constants (key val) ...)` entries live against `lib/db_mobile/*.aln`; returns #(ok lvals-map count fcache).
+(def- verify-dbm-live-consts ((root str) (root-rp str) (entries any) (lvals (map str i64)) (cnt i64) (fcache (map str any))) (!fs-ro !exec)
+  (cond
+    ((null entries)
+     (if (fx= cnt 24)
+       (vec 'ok lvals cnt fcache)
+       (vec 'err (cat "db-mobile-pin constants expected 24 entries, got " (str cnt)) 0 fcache)))
+    ((not (pairp entries)) (vec 'err "db-mobile-pin constants has dotted tail" 0 fcache))
+    (t
+     (let ((e (car entries)))
+       (if (not (and (pairp e) (proper-list-p e) (fx= (length e) 2) (symbolp (car e)) (fixnump (car (cdr e)))))
+         (vec 'err "db-mobile-pin malformed constants entry (expected (sym fixnum))" 0 fcache)
+         (let* ((k (str (car e)))
+                (want (car (cdr e)))
+                (src (dbm-const-source k)))
+           (cond
+             ((null src) (vec 'err (cat "db-mobile-pin unknown constant '" k "'") 0 fcache))
+             ((has lvals k) (vec 'err (cat "db-mobile-pin duplicate constant '" k "'") 0 fcache))
+             (t
+              (let ((r (lookup-source-cached root root-rp (car src) "const" (cdr src) fcache)))
+                (cond
+                  ((not (eq (at r 0) 'ok)) (vec 'err (at r 1) 0 (at r 2)))
+                  ((not (equal (at r 1) (cons 'int want)))
+                   (vec 'err (cat "db-mobile-pin live constant drift for '" k "' (" (car src) ":" (cdr src)
+                                  "): pinned=" (str want) ", live=" (fmt-const-val (at r 1))) 0 (at r 2)))
+                  (t (verify-dbm-live-consts root root-rp (cdr entries) (put lvals k want) (fx+ cnt 1) (at r 2)))))))))))))
+
+;; Verify `(db-mobile-pin ...)` manifest strictly on `bench/verify/db_mobile/DbMobileProofs.pins`.
+(def- verify-db-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+  (if (not (equal pins-rel "bench/verify/db_mobile/DbMobileProofs.pins"))
+    (vec 'err (cat pins-rel ": db-mobile-pin is restricted to bench/verify/db_mobile/DbMobileProofs.pins") fcache)
+    (let* ((pf (parse-dbm-fields fields (map)))
+           (base-lean "bench/verify/db_mobile/DbMobileProofs.lean")
+           (vharn "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
+      (cond
+        ((not (eq (car pf) 'ok)) (vec 'err (cat pins-rel ": " (cdr pf)) fcache))
+        ((and (not (null expect-lean)) (not (equal base-lean expect-lean)))
+         (vec 'err (cat pins-rel ": pins target '" base-lean "' does not match expected '" expect-lean "'") fcache))
+        (t
+         (let* ((fmap (cdr pf))
+                (lver (get fmap "lean-version"))
+                (psha (get fmap "prefix-sha256")))
+           (cond
+             ((fx= (len lver) 0) (vec 'err (cat pins-rel ": empty lean-version") fcache))
+             ((not (hex64-lower-p psha 0 (len psha)))
+              (vec 'err (cat pins-rel ": prefix-sha256 must be 64 lowercase hex chars") fcache))
+             (t
+              (let ((vr (check-lean-version root lver req-lean fcache)))
+                (if (not (eq (at vr 0) 'ok))
+                  vr
+                  (let ((rd (read-cached root root-rp base-lean (at vr 2))))
+                    (if (not (eq (at rd 0) 'ok))
+                      rd
+                      (let* ((norm (at rd 1))
+                             (fc1 (at rd 2))
+                             (mk (find-dbm-axiom-marker norm 0 (len norm) 0 0 0 -1 0))
+                             (mcnt (at mk 0))
+                             (mpos (at mk 1))
+                             (raw1 (s/index-of norm "\n-- Axiom audits"))
+                             (raw2 (if (fx>= raw1 0) (string-find norm "\n-- Axiom audits" (fx+ raw1 1)) -1)))
+                        (cond
+                          ((not (fx= mcnt 1))
+                           (vec 'err (cat pins-rel ": " base-lean " must have exact 1 top-level '-- Axiom audits' marker outside comments/strings") fc1))
+                          ((or (not (fx= mpos raw1)) (fx>= raw2 0))
+                           (vec 'err (cat pins-rel ": " base-lean " contains ambiguous/duplicate '-- Axiom audits' marker") fc1))
+                          ((not (dbm-suffix-valid-p (s/split-lines (sub norm (fx+ mpos 1) (len norm))) nil))
+                           (vec 'err (cat pins-rel ": " base-lean " contains disallowed non-audit code after '-- Axiom audits'") fc1))
+                          (t
+                           (let* ((pfx (sub norm 0 mpos))
+                                  (pcode (mask-lean-loop pfx 0 (len pfx) 0 0 0 nil))
+                                  (got-sha (crypto/sha256-hex pfx)))
+                             (cond
+                               ((fx= (len (s/trim pcode)) 0)
+                                (vec 'err (cat pins-rel ": " base-lean " has no active Lean code before '-- Axiom audits'") fc1))
+                               ((not (equal got-sha psha))
+                                (vec 'err (cat pins-rel ": prefix SHA-256 mismatch for " base-lean ": expected " psha ", got " got-sha) fc1))
+                               (t
+                                (let ((dr (verify-diff-harness root root-rp vharn base-lean fc1)))
+                                  (if (not (eq (at dr 0) 'ok))
+                                    (vec 'err (cat pins-rel ": " (at dr 1)) (at dr 2))
+                                    (let* ((fc2 (at dr 2))
+                                           (lmap (index-lean-lines (s/split-lines pcode) nil base-lean (map)))
+                                           (mc (verify-dbm-model-consts (get fmap "model-constants") lmap base-lean (map) 0)))
+                                      (if (not (eq (at mc 0) 'ok))
+                                        (vec 'err (cat pins-rel ": " (at mc 1)) fc2)
+                                        (let ((lc (verify-dbm-live-consts root root-rp (get fmap "constants") (map) 0 fc2)))
+                                          (if (not (eq (at lc 0) 'ok))
+                                            (vec 'err (cat pins-rel ": " (at lc 1)) (at lc 3))
+                                            (let ((par (check-dbm-model-live-parity (at mc 1) (at lc 1))))
+                                              (if (not (eq (car par) 'ok))
+                                                (vec 'err (cat pins-rel ": " (cdr par)) (at lc 3))
+                                                (vec 'ok (fx+ 3 (fx+ (at mc 2) (at lc 2))) (at lc 3))))))))))))))))))))))))))))
+
+;; Verify legacy Wave 7 / Wave 8 `(w7-pin ...)` / `(w8-pin ...)` manifest against sibling .lean file.
+(def- verify-wave-pin ((root str) (root-rp str) (pins-rel str) (tag sym) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+  (if (not (s/ends-with pins-rel ".pins"))
+    (vec 'err (cat pins-rel ": Wave 7/8 manifest path must end with '.pins'") fcache)
+    (let* ((lver (sexp-str-field fields 'lean-version))
+           (psha (sexp-str-field fields 'prefix-sha256))
+           (base-lean (cat (sub pins-rel 0 (fx- (len pins-rel) 5)) ".lean"))
+           (bm (if (eq tag 'w7-pin) "-- BEGIN GENERATED W7 VECTORS" "-- BEGIN GENERATED W8 VECTORS"))
+           (em (if (eq tag 'w7-pin) "-- END GENERATED W7 VECTORS" "-- END GENERATED W8 VECTORS")))
+      (cond
+        ((and (not (null expect-lean)) (not (equal base-lean expect-lean)))
+         (vec 'err (cat pins-rel ": pins target '" base-lean "' does not match expected '" expect-lean "'") fcache))
+        ((or (null lver) (fx= (len lver) 0)) (vec 'err (cat pins-rel ": missing lean-version") fcache))
+        ((or (null psha) (not (fx= (len psha) 64))) (vec 'err (cat pins-rel ": missing 64-hex prefix-sha256") fcache))
+        (t
+         (let ((vr (check-lean-version root lver req-lean fcache)))
+           (if (not (eq (at vr 0) 'ok))
+             vr
+             (let ((pr (check-prefix-sha256 root root-rp base-lean bm em psha (at vr 2))))
+               (if (eq (at pr 0) 'ok) (vec 'ok 2 (at pr 2)) (vec 'err (at pr 1) (at pr 2)))))))))))
+
+;; Verify one symbol pin entry in O(1) via cached per-file symbol indexes (forbids .lean src & tautological pins).
+(def- verify-symbol-pin ((root str) (root-rp str) (entry (vec any)) (fcache (map str any))) (!fs-ro !exec)
+  (let* ((kind (at entry 0))
+         (src-rel (at entry 1))
+         (src-sym (at entry 2))
+         (lean-rel (at entry 3))
+         (lean-sym (at entry 4))
+         (opt-exp (at entry 5))
+         (sp-src (safe-repo-path-rp root root-rp src-rel))
+         (sp-lean (safe-repo-path-rp root root-rp lean-rel)))
+    (cond
+      ((not (eq (car sp-src) 'ok)) (vec 'err (cdr sp-src) fcache))
+      ((not (eq (car sp-lean) 'ok)) (vec 'err (cdr sp-lean) fcache))
+      ((or (equal src-rel lean-rel) (equal (cdr sp-src) (cdr sp-lean)))
+       (vec 'err (cat "tautological pin forbidden: source file '" src-rel "' cannot be the Lean proof file itself") fcache))
+      (t
+       (let ((r-src (lookup-source-cached root root-rp src-rel kind src-sym fcache)))
+         (if (not (eq (at r-src 0) 'ok))
+           (vec 'err (at r-src 1) (at r-src 2))
+           (let ((r-lean (get-lean-index root root-rp lean-rel (at r-src 2))))
+             (if (not (eq (at r-lean 0) 'ok))
+               (vec 'err (at r-lean 1) (at r-lean 2))
+               (let* ((sv (at r-src 1))
+                      (fc2 (at r-lean 2))
+                      (lv (lookup-lean-symbol (at r-lean 1) lean-sym lean-rel)))
+                 (cond
+                   ((eq (car lv) 'err) (vec 'err (cdr lv) fc2))
+                   ((not (equal sv lv))
+                    (vec 'err (cat kind " mismatch for " src-rel ":" src-sym " (" (fmt-const-val sv)
+                                   ") vs " lean-rel ":" lean-sym " (" (fmt-const-val lv) ")") fc2))
+                   ((and (not (null opt-exp)) (not (equal sv opt-exp)))
+                    (vec 'err (cat kind " pinned-value mismatch for " src-rel ":" src-sym
+                                   ": live=" (fmt-const-val sv) ", pinned=" (fmt-const-val opt-exp)) fc2))
+                   (t (vec 'ok nil fc2))))))))))))
+
+;; Strip line comments (starting with comment-byte '#' or ';') from wiring files while respecting strings.
+(def- strip-line-comments ((txt str) (cbyte i64) (i i64) (n i64) (mode i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (byte txt i)))
+      (cond
+        ((fx= mode 1)
+         (if (fx= c 10)
+           (strip-line-comments txt cbyte (fx+ i 1) n 0 (cons "\n" acc))
+           (strip-line-comments txt cbyte (fx+ i 1) n 1 acc)))
+        ((fx= mode 2)
+         (cond
+           ((and (fx= c 92) (fx< (fx+ i 1) n))
+            (strip-line-comments txt cbyte (fx+ i 2) n 2 (cons (sub txt i (fx+ i 2)) acc)))
+           ((fx= c 34) (strip-line-comments txt cbyte (fx+ i 1) n 0 (cons "\"" acc)))
+           (t (strip-line-comments txt cbyte (fx+ i 1) n 2 (cons (sub txt i (fx+ i 1)) acc)))))
+        ((fx= c cbyte) (strip-line-comments txt cbyte (fx+ i 1) n 1 acc))
+        ((fx= c 34) (strip-line-comments txt cbyte (fx+ i 1) n 2 (cons "\"" acc)))
+        (t (strip-line-comments txt cbyte (fx+ i 1) n 0 (cons (sub txt i (fx+ i 1)) acc)))))))
+
+;; Return t iff path byte c can belong to a path token [A-Za-z0-9_./-].
+(def- path-byte-p ((c i64)) -> bool
+  (or (id-byte-p c) (fx= c 47) (fx= c 46) (fx= c 45)))
+
+;; True iff exact path token needle appears path-bounded inside haystack.
+(def- path-contains-loop ((hay str) (needle str) (pos i64) (hn i64) (nn i64)) -> bool
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((ed (fx+ hit nn))
+             (lo-ok (or (fx= hit 0) (not (path-byte-p (byte hay (fx- hit 1))))))
+             (hi-ok (or (fx>= ed hn) (not (path-byte-p (byte hay ed))))))
+        (if (and lo-ok hi-ok) t (path-contains-loop hay needle (fx+ hit 1) hn nn))))))
+
+;; Extract top-section Lean imports from masked Lean lines.
+(def- collect-lean-top-imports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((fx= (len ln) 0) (collect-lean-top-imports (cdr lines) acc))
+        ((s/starts-with ln "import ")
+         (let ((toks (s/split-ws (s/trim (sub ln 7 (len ln))))))
+           (collect-lean-top-imports (cdr lines) (if (pairp toks) (cons (car toks) acc) acc))))
+        (t (reverse acc))))))
+
+;; Load and cache executable wiring text (allowlisted Makefile recipe segments + run_verify.aln + verif_targets.aln).
+(def- get-wiring-text ((root str) (fcache (map str any))) !fs-ro
+  (let ((k "wiring:text"))
+    (if (has fcache k)
+      (vec (get fcache k) fcache)
+      (let* ((mk (sh/path-join root "Makefile"))
+             (rv (sh/path-join root "bench/verify/run_verify.aln"))
+             (vt (sh/path-join root "bench/verify/verif_targets.aln"))
+             (mtxt (if (sh/file-p mk) (read-file mk) ""))
+             (mrec (mkw/mkw-extract-recipe-text root mtxt))
+             (rtxt (if (sh/file-p rv) (read-file rv) ""))
+             (vtxt (if (sh/file-p vt) (read-file vt) ""))
+             (w (cat mrec "\n"
+                     (strip-line-comments rtxt 59 0 (len rtxt) 0 nil) "\n"
+                     (strip-line-comments vtxt 59 0 (len vtxt) 0 nil))))
+        (vec w (put fcache k w))))))
+
+;; Load and cache validated Makefile recipe command segments.
+(def- get-mk-wiring-lines ((root str) (fcache (map str any))) !fs-ro
+  (let ((k "wiring:mk-lines"))
+    (if (has fcache k)
+      (vec (get fcache k) fcache)
+      (let* ((mk (sh/path-join root "Makefile"))
+             (mtxt (if (sh/file-p mk) (read-file mk) ""))
+             (segs (mkw/mkw-extract-recipe-lines root mtxt)))
+        (vec segs (put fcache k segs))))))
+
+;; Verify diff-harness is a dedicated wired `.aln`/`.lean` file (not self, not run_verify/Makefile) invoked by Makefile.
+(def- verify-diff-harness ((root str) (root-rp str) (dh-rel str) (def-lean str) (fcache (map str any))) (!fs-ro !exec)
+  (cond
+    ((or (equal dh-rel "Makefile") (equal dh-rel "bench/verify/run_verify.aln"))
+     (vec 'err (cat "diff-harness must be a dedicated harness, not " dh-rel) fcache))
+    ((and (fx> (len def-lean) 0) (equal dh-rel def-lean))
+     (vec 'err (cat "diff-harness cannot be the proof file itself: " dh-rel) fcache))
+    ((not (or (s/ends-with dh-rel ".aln") (s/ends-with dh-rel ".lean")))
+     (vec 'err (cat "diff-harness must be a .aln or .lean file: " dh-rel) fcache))
+    (t
+     (let ((sp (safe-repo-path-rp root root-rp dh-rel)))
+       (if (not (eq (car sp) 'ok))
+         (vec 'err (cdr sp) fcache)
+         (let* ((raw (normalize-lf (read-file (cdr sp))))
+                (is-lean (s/ends-with dh-rel ".lean"))
+                (body (if is-lean
+                        (mask-lean-loop raw 0 (len raw) 0 0 0 nil)
+                        (strip-line-comments raw 59 0 (len raw) 0 nil)))
+                (ref-ok (cond
+                          ((fx= (len def-lean) 0) t)
+                          (is-lean
+                           (let* ((base (sh/basename def-lean))
+                                  (stem (if (s/ends-with base ".lean") (sub base 0 (fx- (len base) 5)) base))
+                                  (imps (collect-lean-top-imports (s/split-lines body) nil)))
+                             (and (equal (sh/dirname dh-rel) (sh/dirname def-lean))
+                                  (not (null (member stem imps))))))
+                          (t (path-contains-loop body def-lean 0 (len body) (len def-lean))))))
+           (cond
+             ((fx= (len (s/trim body)) 0)
+              (vec 'err (cat "diff-harness file has no active code: " dh-rel) fcache))
+             ((not ref-ok)
+              (vec 'err (if is-lean
+                          (cat "Lean diff-harness '" dh-rel "' must live in same dir and import '" def-lean "'")
+                          (cat "diff-harness '" dh-rel "' does not reference proof path '" def-lean "'")) fcache))
+             ((not (sh/file-p (sh/path-join root "Makefile")))
+              (vec 'err (cat "Makefile is required to verify diff-harness wiring: " dh-rel) fcache))
+             (t
+              (let* ((wr (get-mk-wiring-lines root fcache))
+                     (segs (at wr 0))
+                     (fc2 (at wr 1))
+                     (mode (mkw/mkw-harness-invocation-mode segs dh-rel is-lean)))
+                (cond
+                  ((eq mode 'none)
+                   (vec 'err (cat "diff-harness is not directly invoked in an unconditional Makefile recipe: " dh-rel) fc2))
+                  ((and (not is-lean) (eq mode 'direct) (not (sh/exec-p (cdr sp))))
+                   (vec 'err (cat "directly invoked .aln diff-harness is not executable (+x): " dh-rel) fc2))
+                  (t (vec 'ok nil fc2))))))))))))
+
+;; Parse optional 4th expected literal in S-expression `(const src ssym lsym [expected])`.
+(def- parse-sexp-opt-expected (rest)
+  (cond
+    ((null rest) (cons 'ok nil))
+    ((not (null (cdr rest))) (cons 'err "too many fields in symbol pin form"))
+    ((and (numberp (car rest)) (not (f64p (car rest)))) (cons 'ok (cons 'int (car rest))))
+    ((stringp (car rest)) (cons 'ok (cons 'str (car rest))))
+    (t (cons 'err "expected integer or string literal for explicit pin value"))))
+
+;; Always check live lean version (or emit explicit [SKIP] when lean is absent without --require-lean)
+;; even when a manifest omits an explicit `(lean-version ...)` clause.
+(def- enforce-req-lean-if-needed ((root str) (req-lean bool) (saw-ver bool) (tot i64) (fcache (map str any))) (!io !fs-ro !exec)
+  (if saw-ver
+    (vec 'ok tot fcache)
+    (let* ((troot (find-trusted-tool-root nil))
+           (want (toolchain-spec-ver (read-trusted-toolchain troot)))
+           (r (check-lean-version root want req-lean fcache)))
+      (if (eq (at r 0) 'ok) (vec 'ok tot (at r 2)) r))))
+
+;; Verify each clause inside `(lean-pins ...)`, requiring >= 1 proof-binding clause for expect-lean.
+(def- verify-sexp-clauses ((root str) (root-rp str) (pins-rel str) (def-lean str) (expect-lean (? str)) (req-lean bool) (clauses (list any)) (tot i64) (subst i64) (bound-exp bool) (saw-ver bool) (fcache (map str any))) (!io !fs-ro !exec)
+  (if (null clauses)
+    (cond
+      ((fx= subst 0)
+       (vec 'err (cat pins-rel ": manifest requires >= 1 substantive pin clause beyond lean-version") fcache))
+      ((and (not (null expect-lean)) (not bound-exp))
+       (vec 'err (cat pins-rel ": manifest has no proof-binding clause (const/struct-offset/enum-tag/prefix-pin) checking '" expect-lean "'") fcache))
+      (t (enforce-req-lean-if-needed root req-lean saw-ver tot fcache)))
+    (let ((c (car clauses)))
+      (if (not (and (pairp c) (symbolp (car c))))
+        (vec 'err (cat pins-rel ": malformed clause in (lean-pins ...)") fcache)
+        (let ((tag (car c))
+              (args (cdr c)))
+          (cond
+            ((eq tag 'lean-file)
+             (if (and (fx= (length args) 1) (stringp (car args)))
+               (let ((sp (safe-repo-path-rp root root-rp (car args))))
+                 (if (not (eq (car sp) 'ok))
+                   (vec 'err (cat pins-rel ": " (cdr sp)) fcache)
+                   (verify-sexp-clauses root root-rp pins-rel (car args) expect-lean req-lean (cdr clauses) tot subst bound-exp saw-ver fcache)))
+               (vec 'err (cat pins-rel ": (lean-file \"path\") expects 1 string") fcache)))
+            ((eq tag 'lean-version)
+             (if (and (fx= (length args) 1) (stringp (car args)))
+               (let ((r (check-lean-version root (car args) req-lean fcache)))
+                 (if (eq (at r 0) 'ok)
+                   (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean (cdr clauses) (fx+ tot 1) subst bound-exp t (at r 2))
+                   r))
+               (vec 'err (cat pins-rel ": (lean-version \"ver\") expects 1 string") fcache)))
+            ((eq tag 'diff-harness)
+             (if (and (fx= (length args) 1) (stringp (car args)))
+               (let ((r (verify-diff-harness root root-rp (car args) def-lean fcache)))
+                 (if (eq (at r 0) 'ok)
+                   (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean (cdr clauses) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver (at r 2))
+                   (vec 'err (cat pins-rel ": " (at r 1)) (at r 2))))
+               (vec 'err (cat pins-rel ": (diff-harness \"path\") expects 1 string") fcache)))
+            ((eq tag 'sha256)
+             (if (and (fx= (length args) 2) (stringp (car args)) (stringp (car (cdr args))))
+               (let ((sp (safe-repo-path-rp root root-rp (car args))))
+                 (if (not (eq (car sp) 'ok))
+                   (vec 'err (cat pins-rel ": " (cdr sp)) fcache)
+                   (let ((got (crypto/sha256-hex (read-file (cdr sp)))))
+                     (if (equal got (car (cdr args)))
+                       (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean (cdr clauses) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver fcache)
+                       (vec 'err (cat pins-rel ": sha256 mismatch for " (car args) ": expected " (car (cdr args)) ", got " got) fcache)))))
+               (vec 'err (cat pins-rel ": (sha256 \"path\" \"hex\") expects 2 strings") fcache)))
+            ((eq tag 'prefix-pin)
+             (if (and (fx= (length args) 3) (stringp (car args))
+                      (stringp (car (cdr args))) (stringp (car (cdr (cdr args)))))
+               (let ((r (check-prefix-sha256 root root-rp def-lean (car args) (car (cdr args)) (car (cdr (cdr args))) fcache)))
+                 (if (eq (at r 0) 'ok)
+                   (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean (cdr clauses) (fx+ tot 1) (fx+ subst 1)
+                     (or bound-exp (equal def-lean expect-lean)) saw-ver (at r 2))
+                   (vec 'err (at r 1) (at r 2))))
+               (vec 'err (cat pins-rel ": (prefix-pin \"begin\" \"end\" \"sha256\") expects 3 strings") fcache)))
+            ((or (eq tag 'const) (eq tag 'struct-offset) (eq tag 'enum-tag))
+             (if (and (fx>= (length args) 3) (stringp (car args))
+                      (stringp (car (cdr args))) (stringp (car (cdr (cdr args)))))
+               (let ((oe (parse-sexp-opt-expected (cdr (cdr (cdr args))))))
+                 (if (not (eq (car oe) 'ok))
+                   (vec 'err (cat pins-rel ": " (cdr oe)) fcache)
+                   (let ((r (verify-symbol-pin root root-rp (vec (str tag) (car args) (car (cdr args))
+                                                                 def-lean (car (cdr (cdr args))) (cdr oe)) fcache)))
+                     (if (eq (at r 0) 'ok)
+                       (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean (cdr clauses) (fx+ tot 1) (fx+ subst 1)
+                         (or bound-exp (equal def-lean expect-lean)) saw-ver (at r 2))
+                       (vec 'err (at r 1) (at r 2))))))
+               (vec 'err (cat pins-rel ": (" (str tag) " \"src\" \"src-sym\" \"lean-sym\" [val]) invalid") fcache)))
+            (t (vec 'err (cat pins-rel ": unknown (lean-pins ...) clause '" (str tag) "'") fcache))))))))
+
+;; Verify line-oriented `key = value` `.pins` manifest clauses with O(N+K) indexing & proof-binding guard.
+(def- verify-kv-lines ((root str) (root-rp str) (pins-rel str) (def-lean str) (expect-lean (? str)) (req-lean bool) (lines (list str)) (tot i64) (subst i64) (bound-exp bool) (saw-ver bool) (fcache (map str any))) (!io !fs-ro !exec)
+  (if (null lines)
+    (cond
+      ((fx= subst 0)
+       (vec 'err (cat pins-rel ": manifest requires >= 1 substantive pin entry beyond lean-version") fcache))
+      ((and (not (null expect-lean)) (not bound-exp))
+       (vec 'err (cat pins-rel ": manifest has no proof-binding clause checking '" expect-lean "'") fcache))
+      (t (enforce-req-lean-if-needed root req-lean saw-ver tot fcache)))
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((or (fx= (len ln) 0) (s/starts-with ln "#") (s/starts-with ln ";"))
+         (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) tot subst bound-exp saw-ver fcache))
+        (t
+         (let ((eqp (string-find ln "=" 0)))
+           (if (fx<= eqp 0)
+             (vec 'err (cat pins-rel ": malformed line (expected key = value): " ln) fcache)
+             (let ((key (s/trim (sub ln 0 eqp)))
+                   (val (s/trim (sub ln (fx+ eqp 1) (len ln)))))
+               (cond
+                 ((equal key "lean-file")
+                  (let ((sp (safe-repo-path-rp root root-rp val)))
+                    (if (not (eq (car sp) 'ok))
+                      (vec 'err (cat pins-rel ": " (cdr sp)) fcache)
+                      (verify-kv-lines root root-rp pins-rel val expect-lean req-lean (cdr lines) tot subst bound-exp saw-ver fcache))))
+                 ((equal key "lean-version")
+                  (let ((r (check-lean-version root val req-lean fcache)))
+                    (if (eq (at r 0) 'ok)
+                      (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) (fx+ tot 1) subst bound-exp t (at r 2))
+                      r)))
+                 ((equal key "diff-harness")
+                  (let ((r (verify-diff-harness root root-rp val def-lean fcache)))
+                    (if (eq (at r 0) 'ok)
+                      (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver (at r 2))
+                      (vec 'err (cat pins-rel ": " (at r 1)) (at r 2)))))
+                 ((equal key "sha256")
+                  (let ((ts (s/split-ws val)))
+                    (if (not (fx= (length ts) 2))
+                      (vec 'err (cat pins-rel ": sha256 expects '<path> <hex>'") fcache)
+                      (let ((sp (safe-repo-path-rp root root-rp (car ts))))
+                        (if (not (eq (car sp) 'ok))
+                          (vec 'err (cat pins-rel ": " (cdr sp)) fcache)
+                          (let ((got (crypto/sha256-hex (read-file (cdr sp)))))
+                            (if (equal got (car (cdr ts)))
+                              (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) (fx+ tot 1) (fx+ subst 1) bound-exp saw-ver fcache)
+                              (vec 'err (cat pins-rel ": sha256 mismatch for " (car ts)) fcache))))))))
+                 ((or (equal key "const") (equal key "struct-offset") (equal key "enum-tag"))
+                  (let ((ts (s/split-ws val)))
+                    (cond
+                      ((fx= (length ts) 3)
+                       (let ((r (verify-symbol-pin root root-rp (vec key (car ts) (car (cdr ts))
+                                                                     def-lean (car (cdr (cdr ts))) nil) fcache)))
+                         (if (eq (at r 0) 'ok)
+                           (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) (fx+ tot 1) (fx+ subst 1)
+                             (or bound-exp (equal def-lean expect-lean)) saw-ver (at r 2))
+                           (vec 'err (at r 1) (at r 2)))))
+                      ((fx= (length ts) 4)
+                       (let* ((ltgt (car (cdr (cdr ts))))
+                              (r (verify-symbol-pin root root-rp (vec key (car ts) (car (cdr ts))
+                                                                      ltgt (car (cdr (cdr (cdr ts)))) nil) fcache)))
+                         (if (eq (at r 0) 'ok)
+                           (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean (cdr lines) (fx+ tot 1) (fx+ subst 1)
+                             (or bound-exp (equal ltgt expect-lean)) saw-ver (at r 2))
+                           (vec 'err (at r 1) (at r 2)))))
+                      (t (vec 'err (cat pins-rel ": " key " expects '<src> <src-sym> [lean-file] <lean-sym>'") fcache)))))
+                 (t (vec 'err (cat pins-rel ": unknown key '" key "'") fcache)))))))))))
+
+;; True iff the first non-blank, non-comment line starts with '(' (S-expression manifest).
+(def- sexp-manifest-p ((lines (list str))) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((or (fx= (len ln) 0) (s/starts-with ln ";") (s/starts-with ln "#"))
+         (sexp-manifest-p (cdr lines)))
+        (t (s/starts-with ln "("))))))
+
+;; Verify one `.pins` manifest inside root sharing cached indexes, wiring, and lean --version across calls.
+(def- verify-one-pins-cached ((root str) (root-rp str) (pins-arg str) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
+  (let ((sp (safe-repo-path-rp root root-rp pins-arg)))
+    (if (not (eq (car sp) 'ok))
+      (vec 'err (cat pins-arg ": " (cdr sp)) fcache)
+      (let* ((pins-rel (or (canonical-rel root-rp (cdr sp)) pins-arg))
+             (raw (read-file (cdr sp)))
+             (lines (s/split-lines (normalize-lf raw)))
+             (def-lean (if (s/ends-with pins-rel ".pins")
+                         (cat (sub pins-rel 0 (fx- (len pins-rel) 5)) ".lean")
+                         "")))
+        (if (sexp-manifest-p lines)
+          (let ((pr (try-parse-lisp raw)))
+            (if (not (eq (at pr 0) 'ok))
+              (vec 'err (cat pins-rel ": failed to parse S-expression manifest: " (at pr 1)) fcache)
+              (let ((forms (at pr 1)))
+                (if (not (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (symbolp (car (car forms)))))
+                  (vec 'err (cat pins-rel ": S-expression .pins must contain a single top-level form") fcache)
+                  (let ((tag (car (car forms)))
+                        (body (cdr (car forms))))
+                    (cond
+                      ((or (eq tag 'w7-pin) (eq tag 'w8-pin))
+                       (verify-wave-pin root root-rp pins-rel tag body expect-lean req-lean fcache))
+                      ((eq tag 'ml-mobile-pin)
+                       (verify-ml-mobile-pin root root-rp pins-rel body expect-lean req-lean fcache))
+                      ((eq tag 'db-mobile-pin)
+                       (verify-db-mobile-pin root root-rp pins-rel body expect-lean req-lean fcache))
+                      ((eq tag 'lean-pins)
+                       (verify-sexp-clauses root root-rp pins-rel def-lean expect-lean req-lean body 0 0 nil nil fcache))
+                      (t (vec 'err (cat pins-rel ": unknown manifest tag '" (str tag) "'") fcache))))))))
+          (verify-kv-lines root root-rp pins-rel def-lean expect-lean req-lean lines 0 0 nil nil fcache))))))
+
+;; Verify one `.pins` manifest standalone (used by self-tests).
+(def- verify-one-pins ((root str) (pins-arg str) (expect-lean (? str))) (!io !fs-ro !exec)
+  (let ((root-rp (sh/realpath root)))
+    (if (null root-rp)
+      (cons 'err (cat pins-arg ": cannot resolve repository root"))
+      (let ((r (verify-one-pins-cached root root-rp pins-arg expect-lean nil (map))))
+        (cons (at r 0) (at r 1))))))
+
+;; Recursively collect `.pins` files under abs-dir, skipping symlinks and capping depth at 32.
+(def- walk-pins-entries ((root-rp str) (abs-dir str) (rel-pfx str) (entries (list str)) (depth i64) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (or (null entries) (fx> depth 32))
+    acc
+    (let* ((e (car entries))
+           (cabs (sh/path-join abs-dir e))
+           (crel (cat rel-pfx "/" e)))
+      (cond
+        ((or (equal e ".") (equal e "..") (s/starts-with e ".") (sh/symlink-p cabs))
+         (walk-pins-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))
+        ((sh/dir-p cabs)
+         (let ((crp (sh/realpath cabs)))
+           (if (and (not (null crp)) (s/starts-with crp (cat root-rp "/")))
+             (walk-pins-entries root-rp abs-dir rel-pfx (cdr entries) depth
+               (walk-pins-entries root-rp crp crel (sys-readdir crp) (fx+ depth 1) acc))
+             (walk-pins-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))))
+        ((s/ends-with e ".pins")
+         (walk-pins-entries root-rp abs-dir rel-pfx (cdr entries) depth (cons crel acc)))
+        (t (walk-pins-entries root-rp abs-dir rel-pfx (cdr entries) depth acc))))))
+
+;; Collect all `.pins` files under bench/verify/ and lib/ (verifying canonical root containment).
+(def- discover-all-pins ((root str)) -> (list str) (!fs-ro !exec)
+  (let* ((root-rp (sh/realpath root))
+         (bv (sh/path-join root "bench/verify"))
+         (lb (sh/path-join root "lib"))
+         (bv-rp (if (sh/dir-p bv) (sh/realpath bv) nil))
+         (lb-rp (if (sh/dir-p lb) (sh/realpath lb) nil))
+         (a (if (and (not (null root-rp)) (not (null bv-rp)) (not (sh/symlink-p bv))
+                     (s/starts-with bv-rp (cat root-rp "/")))
+              (walk-pins-entries root-rp bv-rp "bench/verify" (sys-readdir bv-rp) 0 nil)
+              nil))
+         (b (if (and (not (null root-rp)) (not (null lb-rp)) (not (sh/symlink-p lb))
+                     (s/starts-with lb-rp (cat root-rp "/")))
+              (walk-pins-entries root-rp lb-rp "lib" (sys-readdir lb-rp) 0 nil)
+              nil)))
+    (s/sort-strings (append a b))))
+
+;; Run verification over a list of `.pins` manifest paths, sharing root-rp + fcache (incl. lean --version!).
+(def- verify-pins-list ((root str) (root-rp str) (paths (list str)) (expect-lean (? str)) (req-lean bool) (fcache (map str any)) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null paths)
+    fails
+    (let* ((p (car paths))
+           (r (verify-one-pins-cached root root-rp p expect-lean req-lean fcache))
+           (fc2 (at r 2)))
+      (if (eq (at r 0) 'ok)
+        (progn
+          (print (cat "[PASS] check-lean-pins: " p " (" (str (at r 1)) " check(s) verified)"))
+          (verify-pins-list root root-rp (cdr paths) expect-lean req-lean fc2 fails))
+        (progn
+          (print-err (cat "[FAIL] check-lean-pins: " p ": " (at r 1)))
+          (verify-pins-list root root-rp (cdr paths) expect-lean req-lean fc2 (fx+ fails 1)))))))
+
+;; Assert one self-test case expects ok (want-ok=t) or err (want-ok=nil).
+(def- assert-selftest ((label str) (res any) (want-ok bool)) -> i64 !io
+  (let ((is-ok (eq (car res) 'ok)))
+    (if (eq is-ok want-ok)
+      (progn (print (cat "  [OK] " label)) 0)
+      (progn
+        (print-err (cat "  [FAIL] " label ": expected " (if want-ok "ok" "err")
+                        ", got " (if is-ok "ok" (cat "err: " (cdr res)))))
+        1))))
+
+;; Run Round-4 C & Lean adversarial extractor self-tests inside temp directory tmp.
+(def- run-edge-selftests-r4 ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((_h4 (write-file (sh/path-join tmp "r4.h")
+                (cat "#ifndef R4_H\n#define R4_H\n"
+                     "#define OK_EIGHT 8\n"
+                     "#if(0)\n#define IN_IF_PAREN 8\n#endif\n"
+                     "#define UNUSED_SA static_assert(offsetof(FakeS, f) == 8, \"x\");\n"
+                     "static const short unsigned int BAD_U16 = 65544;\n"
+                     "static const double BAD_DBL = 8;\n"
+                     "#define BAD_SH31 (1 << 31)\n"
+                     "#define BAD_SH40 (1 << 40)\n"
+                     "#define OK_SH40 (1LL << 40)\n"
+                     "#endif\n")))
+         (_l4 (write-file (sh/path-join tmp "R4.lean")
+                (cat "def h₁'' : Nat := 1\n"
+                     "def rstr : String := r\"\\\"\n"
+                     "def okEight : Nat := 8\n"
+                     "def okSh40 : Nat := (1 <<< 40)\n"
+                     "def badPow : Nat := 2\n^ 3\n"
+                     "namespace «Hidden»\n  def secret : Nat := 8\nend «Hidden»\n"
+                     "namespace A.B\n  mutual\n    def m1 : Nat := 1\n  end\n  def inAB : Nat := 8\nend B\ndef inA : Nat := 8\nend A\n")))
+         (_p1 (write-file (sh/path-join tmp "r4_ok.pins")
+                (cat "(lean-pins (lean-file \"R4.lean\")\n"
+                     "  (const \"r4.h\" \"OK_EIGHT\" \"okEight\" 8)\n"
+                     "  (const \"r4.h\" \"OK_SH40\" \"okSh40\")\n"
+                     "  (const \"r4.h\" \"OK_EIGHT\" \"A.B.inAB\" 8)\n"
+                     "  (const \"r4.h\" \"OK_EIGHT\" \"A.inA\" 8))\n")))
+         (_p2 (write-file (sh/path-join tmp "r4_ifp.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r4.h\" \"IN_IF_PAREN\" \"okEight\"))\n"))
+         (_p3 (write-file (sh/path-join tmp "r4_msa.pins") "(lean-pins (lean-file \"R4.lean\") (struct-offset \"r4.h\" \"FakeS.f\" \"okEight\"))\n"))
+         (_p4 (write-file (sh/path-join tmp "r4_u16.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r4.h\" \"BAD_U16\" \"okEight\"))\n"))
+         (_p5 (write-file (sh/path-join tmp "r4_dbl.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r4.h\" \"BAD_DBL\" \"okEight\"))\n"))
+         (_p6 (write-file (sh/path-join tmp "r4_sh31.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r4.h\" \"BAD_SH31\" \"okEight\"))\n"))
+         (_p7 (write-file (sh/path-join tmp "r4_sh40.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r4.h\" \"BAD_SH40\" \"okEight\"))\n"))
+         (_p8 (write-file (sh/path-join tmp "r4_pow.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r4.h\" \"OK_EIGHT\" \"badPow\"))\n"))
+         (_p9 (write-file (sh/path-join tmp "r4_hid.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r4.h\" \"OK_EIGHT\" \"secret\"))\n"))
+         (_p10 (write-file (sh/path-join tmp "r4_taut.pins") "(lean-pins (lean-file \"R4.lean\") (const \"R4.lean\" \"okEight\" \"okEight\"))\n"))
+         (_p11 (write-file (sh/path-join tmp "r4_aknd.pins") "(lean-pins (lean-file \"R4.lean\") (struct-offset \"mod.aln\" \"hdr.flags\" \"okEight\"))\n"))
+         (_l5 (write-file (sh/path-join tmp "EmptyPfx.lean") "-- BEGIN GENERATED W7 VECTORS\n-- END GENERATED W7 VECTORS\n"))
+         (_p12 (write-file (sh/path-join tmp "r4_epfx.pins")
+                 (cat "(lean-pins (lean-file \"EmptyPfx.lean\") (prefix-pin \"-- BEGIN GENERATED W7 VECTORS\" \"-- END GENERATED W7 VECTORS\" \""
+                      (crypto/sha256-hex "") "\"))\n")))
+         (f0 (assert-selftest "r4 positive: h₁'', r\"\\\", 1LL<<40, namespace A.B + mutual..end + end B" (verify-one-pins tmp "r4_ok.pins" "R4.lean") t))
+         (f1 (fx+ f0 (assert-selftest "r4 negative: C #if(0) rejected" (verify-one-pins tmp "r4_ifp.pins" nil) nil)))
+         (f2 (fx+ f1 (assert-selftest "r4 negative: C #define UNUSED static_assert ignored" (verify-one-pins tmp "r4_msa.pins" nil) nil)))
+         (f3 (fx+ f2 (assert-selftest "r4 negative: C short unsigned int = 65544 overflow rejected" (verify-one-pins tmp "r4_u16.pins" nil) nil)))
+         (f4 (fx+ f3 (assert-selftest "r4 negative: C unrecognized type double rejected" (verify-one-pins tmp "r4_dbl.pins" nil) nil)))
+         (f5 (fx+ f4 (assert-selftest "r4 negative: C 1 << 31 int shift overflow rejected" (verify-one-pins tmp "r4_sh31.pins" nil) nil)))
+         (f6 (fx+ f5 (assert-selftest "r4 negative: C 1 << 40 int shift overflow rejected" (verify-one-pins tmp "r4_sh40.pins" nil) nil)))
+         (f7 (fx+ f6 (assert-selftest "r4 negative: Lean def x := 2\\n^ 3 rejected" (verify-one-pins tmp "r4_pow.pins" nil) nil)))
+         (f8 (fx+ f7 (assert-selftest "r4 negative: Lean namespace «Hidden» keeps secret scoped" (verify-one-pins tmp "r4_hid.pins" nil) nil)))
+         (f9 (fx+ f8 (assert-selftest "r4 negative: tautological src == lean-file rejected" (verify-one-pins tmp "r4_taut.pins" nil) nil)))
+         (f10 (fx+ f9 (assert-selftest "r4 negative: struct-offset on .aln file rejected" (verify-one-pins tmp "r4_aknd.pins" nil) nil)))
+         (f11 (fx+ f10 (assert-selftest "r4 negative: empty prefix-pin rejected" (verify-one-pins tmp "r4_epfx.pins" "EmptyPfx.lean") nil)))
+         ;; Round-5 micro-edge checks: ./ alias, .lean src, comment-only prefix-pin, multi-line C const without ';',
+         ;; C99/LP64 (-0xffffffff) rejected & (2147483648 << 1) accepted, Lean endPlus 6 continuation rejected!
+         (_h5 (write-file (sh/path-join tmp "r5.h")
+                (cat "static const int ML_NO_SEMI = 8\n + 4;\n"
+                     "#define NEG_HEX_U (-0xffffffff)\n"
+                     "#define DEC_LP64_SH (2147483648 << 1)\n")))
+         (_l5b (write-file (sh/path-join tmp "R5.lean")
+                 (cat "def decLp64 : Nat := 4294967296\n"
+                      "def badEndPlus : Nat := 2\nendPlus 6\n")))
+         (_l5c (write-file (sh/path-join tmp "CmtPfx.lean")
+                 "-- only a comment before marker\n-- BEGIN GENERATED W7 VECTORS\n-- END GENERATED W7 VECTORS\n"))
+         (_l5o (write-file (sh/path-join tmp "Other.lean") "def x : Nat := 8\n"))
+         (_p5a (write-file (sh/path-join tmp "r5_ok.pins") "(lean-pins (lean-file \"R5.lean\") (const \"r5.h\" \"DEC_LP64_SH\" \"decLp64\" 4294967296))\n"))
+         (_p5b (write-file (sh/path-join tmp "r5_dot.pins") "(lean-pins (lean-file \"./R5.lean\") (const \"r5.h\" \"DEC_LP64_SH\" \"decLp64\"))\n"))
+         (_p5c (write-file (sh/path-join tmp "r5_lsrc.pins") "(lean-pins (lean-file \"R4.lean\") (const \"Other.lean\" \"x\" \"okEight\"))\n"))
+         (_p5d (write-file (sh/path-join tmp "r5_cpfx.pins")
+                 (cat "(lean-pins (lean-file \"CmtPfx.lean\") (prefix-pin \"-- BEGIN GENERATED W7 VECTORS\" \"-- END GENERATED W7 VECTORS\" \""
+                      (crypto/sha256-hex "-- only a comment before marker\n") "\"))\n")))
+         (_p5e (write-file (sh/path-join tmp "r5_semi.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r5.h\" \"ML_NO_SEMI\" \"okEight\"))\n"))
+         (_p5f (write-file (sh/path-join tmp "r5_nhu.pins") "(lean-pins (lean-file \"R4.lean\") (const \"r5.h\" \"NEG_HEX_U\" \"okEight\"))\n"))
+         (_p5g (write-file (sh/path-join tmp "r5_ep.pins") "(lean-pins (lean-file \"R5.lean\") (const \"r4.h\" \"OK_EIGHT\" \"badEndPlus\"))\n"))
+         (f12 (fx+ f11 (assert-selftest "r5 positive: C99/LP64 2147483648 << 1 accepted" (verify-one-pins tmp "r5_ok.pins" "R5.lean") t)))
+         (f13 (fx+ f12 (assert-selftest "r5 negative: non-canonical ./R5.lean rejected" (verify-one-pins tmp "r5_dot.pins" nil) nil)))
+         (f14 (fx+ f13 (assert-selftest "r5 negative: .lean file as const source rejected" (verify-one-pins tmp "r5_lsrc.pins" nil) nil)))
+         (f15 (fx+ f14 (assert-selftest "r5 negative: comment-only prefix-pin rejected" (verify-one-pins tmp "r5_cpfx.pins" "CmtPfx.lean") nil)))
+         (f16 (fx+ f15 (assert-selftest "r5 negative: C static const missing ';' on line rejected" (verify-one-pins tmp "r5_semi.pins" nil) nil)))
+         (f17 (fx+ f16 (assert-selftest "r5 negative: C (-0xffffffff) unsigned-promoted negation rejected" (verify-one-pins tmp "r5_nhu.pins" nil) nil)))
+         (f18 (fx+ f17 (assert-selftest "r5 negative: Lean def x := 2\\nendPlus 6 continuation rejected" (verify-one-pins tmp "r5_ep.pins" nil) nil))))
+    f18))
+
+;; Run Round-2 & Round-3 C/Lean adversarial extractor edge-case tests inside temp directory tmp.
+(def- run-edge-selftests ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((_gh (write-file (sh/path-join tmp "guarded.h")
+                (cat "/* real C header with include guard */\n"
+                     "#ifndef GUARDED_H\n#define GUARDED_H\n"
+                     "char q = '\"';\n"
+                     "#define\tOCT_VAL\t010\n"
+                     "#define BIG_SHIFT (1ULL << 63)\n"
+                     "#define BAD_NEG_U -0x1u\n"
+                     "#define BAD_U32_SH (0x80000000u << 1)\n"
+                     "#define UNDEF_ME 5\n#undef UNDEF_ME\n"
+                     "static constexpr unsigned char BAD_U8C = 256;\n"
+                     "#if 0\n#define IN_IF 9\nenum CondE { CE_HIDDEN = 8 };\nstatic_assert(offsetof(CondS, f) == 8, \"c\");\n#endif\n"
+                     "enum E { E_BIG = (1ULL << 63), E_NEXT };\n"
+                     "enum BadE { BE_X = UNKNOWN_EXPR, BE_AFTER };\n"
+                     "static_assert(!(offsetof(NegS, f) == 4), \"neg\");\n"
+                     "#endif\n")))
+         (_l (write-file (sh/path-join tmp "Edge.lean")
+               (cat "-- Unicode prime h₁' and guillemet identifier\n"
+                    "def h₁' : Nat := 1\n"
+                    "def «fake\ndef cap : Nat := 8\n» : Nat := 2\n"
+                    "def mstr : String := \"line1\ndef fakeStr : Nat := 8\n\"\n"
+                    "def octVal : Nat := 8\n"
+                    "def bigShift : Nat := (1 <<< 63)\n"
+                    "def bigNext : Nat := 9223372036854775809\n"
+                    "def badParen : Nat := ((64) : Nat) + (999)\n"
+                    "def badMulti : Nat := 8\n\n  + 4\n"
+                    "def badU8 : UInt8 := 256\n"
+                    "def badInnerU8 : Nat := (256 : UInt8) <<< 0\n"
+                    "def badShiftU8 : Nat := (1 : UInt8) <<< 8\n"
+                    "def badParam (n : Nat) : Nat := 64\n"
+                    "namespace Unused\n  section\n  end\n  def cap : Nat := 8\nend Unused\n")))
+         (_p1 (write-file (sh/path-join tmp "e_ok.pins")
+                (cat "(lean-pins (lean-file \"Edge.lean\")\n"
+                     "  (const \"guarded.h\" \"OCT_VAL\" \"octVal\" 8)\n"
+                     "  (const \"guarded.h\" \"BIG_SHIFT\" \"bigShift\")\n"
+                     "  (enum-tag \"guarded.h\" \"E_NEXT\" \"bigNext\"))\n")))
+         (_p2 (write-file (sh/path-join tmp "e_negu.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"BAD_NEG_U\" \"octVal\"))\n"))
+         (_p3 (write-file (sh/path-join tmp "e_u32.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"BAD_U32_SH\" \"octVal\"))\n"))
+         (_p4 (write-file (sh/path-join tmp "e_und.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"UNDEF_ME\" \"octVal\"))\n"))
+         (_p5 (write-file (sh/path-join tmp "e_if.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"IN_IF\" \"octVal\"))\n"))
+         (_p6 (write-file (sh/path-join tmp "e_enum.pins") "(lean-pins (lean-file \"Edge.lean\") (enum-tag \"guarded.h\" \"BE_AFTER\" \"octVal\"))\n"))
+         (_p7 (write-file (sh/path-join tmp "e_off.pins") "(lean-pins (lean-file \"Edge.lean\") (struct-offset \"guarded.h\" \"NegS.f\" \"octVal\"))\n"))
+         (_p8 (write-file (sh/path-join tmp "e_par.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"badParen\"))\n"))
+         (_p9 (write-file (sh/path-join tmp "e_mul.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"badMulti\"))\n"))
+         (_p10 (write-file (sh/path-join tmp "e_u8.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"badU8\"))\n"))
+         (_p11 (write-file (sh/path-join tmp "e_iu8.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"badInnerU8\"))\n"))
+         (_p12 (write-file (sh/path-join tmp "e_su8.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"badShiftU8\"))\n"))
+         (_p13 (write-file (sh/path-join tmp "e_u8c.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"BAD_U8C\" \"octVal\"))\n"))
+         (_p14 (write-file (sh/path-join tmp "e_ce.pins") "(lean-pins (lean-file \"Edge.lean\") (enum-tag \"guarded.h\" \"CE_HIDDEN\" \"octVal\"))\n"))
+         (_p15 (write-file (sh/path-join tmp "e_co.pins") "(lean-pins (lean-file \"Edge.lean\") (struct-offset \"guarded.h\" \"CondS.f\" \"octVal\"))\n"))
+         (_p16 (write-file (sh/path-join tmp "e_prm.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"badParam\"))\n"))
+         (_p17 (write-file (sh/path-join tmp "e_ns.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"cap\"))\n"))
+         (_p18 (write-file (sh/path-join tmp "e_mstr.pins") "(lean-pins (lean-file \"Edge.lean\") (const \"guarded.h\" \"OCT_VAL\" \"fakeStr\"))\n"))
+         (_p19 (write-file (sh/path-join tmp "e_kind.pins") "(lean-pins (lean-file \"Edge.lean\") (enum-tag \"guarded.h\" \"OCT_VAL\" \"octVal\"))\n"))
+         (shag (crypto/sha256-hex (read-file (sh/path-join tmp "guarded.h"))))
+         (_p20 (write-file (sh/path-join tmp "e_triv.pins") (cat "(lean-pins (lean-file \"Edge.lean\") (sha256 \"guarded.h\" \"" shag "\"))\n")))
+         (f0 (assert-selftest "edge positive: #ifndef include guard, char quote, tab #define, octal 010, 1ULL<<63, h₁', guillemet" (verify-one-pins tmp "e_ok.pins" "Edge.lean") t))
+         (f1 (fx+ f0 (assert-selftest "edge negative: C -0x1u rejected" (verify-one-pins tmp "e_negu.pins" nil) nil)))
+         (f2 (fx+ f1 (assert-selftest "edge negative: C 0x80000000u<<1 overflow rejected" (verify-one-pins tmp "e_u32.pins" nil) nil)))
+         (f3 (fx+ f2 (assert-selftest "edge negative: C #undef rejected" (verify-one-pins tmp "e_und.pins" nil) nil)))
+         (f4 (fx+ f3 (assert-selftest "edge negative: C #if 0 conditional #define rejected" (verify-one-pins tmp "e_if.pins" nil) nil)))
+         (f5 (fx+ f4 (assert-selftest "edge negative: C enum after unparseable RHS poisoned" (verify-one-pins tmp "e_enum.pins" nil) nil)))
+         (f6 (fx+ f5 (assert-selftest "edge negative: C negated static_assert(offsetof) rejected" (verify-one-pins tmp "e_off.pins" nil) nil)))
+         (f7 (fx+ f6 (assert-selftest "edge negative: C constexpr unsigned char = 256 overflow rejected" (verify-one-pins tmp "e_u8c.pins" nil) nil)))
+         (f8 (fx+ f7 (assert-selftest "edge negative: C #if 0 enum rejected" (verify-one-pins tmp "e_ce.pins" nil) nil)))
+         (f9 (fx+ f8 (assert-selftest "edge negative: C #if 0 offsetof rejected" (verify-one-pins tmp "e_co.pins" nil) nil)))
+         (f10 (fx+ f9 (assert-selftest "edge negative: Lean ((64):Nat)+(999) rejected" (verify-one-pins tmp "e_par.pins" nil) nil)))
+         (f11 (fx+ f10 (assert-selftest "edge negative: Lean blank-line multiline 8\\n\\n + 4 rejected" (verify-one-pins tmp "e_mul.pins" nil) nil)))
+         (f12 (fx+ f11 (assert-selftest "edge negative: Lean UInt8 := 256 overflow rejected" (verify-one-pins tmp "e_u8.pins" nil) nil)))
+         (f13 (fx+ f12 (assert-selftest "edge negative: Lean inner (256 : UInt8) <<< 0 rejected" (verify-one-pins tmp "e_iu8.pins" nil) nil)))
+         (f14 (fx+ f13 (assert-selftest "edge negative: Lean inner (1 : UInt8) <<< 8 overflow rejected" (verify-one-pins tmp "e_su8.pins" nil) nil)))
+         (f15 (fx+ f14 (assert-selftest "edge negative: Lean parameterized def rejected" (verify-one-pins tmp "e_prm.pins" nil) nil)))
+         (f16 (fx+ f15 (assert-selftest "edge negative: Lean namespace/section/end keeps cap in Unused + masks guillemet" (verify-one-pins tmp "e_ns.pins" nil) nil)))
+         (f17 (fx+ f16 (assert-selftest "edge negative: Lean fake def inside multi-line string masked" (verify-one-pins tmp "e_mstr.pins" nil) nil)))
+         (f18 (fx+ f17 (assert-selftest "edge negative: clause kind mismatch (enum-tag on #define) rejected" (verify-one-pins tmp "e_kind.pins" nil) nil)))
+         (f19 (fx+ f18 (assert-selftest "edge negative: sha256-only manifest rejected for --expect-lean-file" (verify-one-pins tmp "e_triv.pins" "Edge.lean") nil))))
+    (fx+ f19 (run-edge-selftests-r4 tmp))))
+
+;; Helper to test one isolated Makefile snippet in tmp against get-wiring-text.
+(def- assert-mk-wiring ((tmp str) (label str) (mk-body str) (want-ok bool)) -> i64 (!io !fs)
+  (let* ((_w (write-file (sh/path-join tmp "Makefile") mk-body))
+         (ok (s/contains (at (get-wiring-text tmp (map)) 0) "diff_check.aln")))
+    (assert-selftest label (if ok (cons 'ok "wired") (cons 'err "not wired")) want-ok)))
+
+;; Run separate isolated Round-12/13 Make-variable injection and trap expansion unit tests inside tmp.
+(def- run-mk-var-selftests ((tmp str)) -> i64 (!io !fs)
+  (let* ((f0 (assert-mk-wiring tmp "negative: Make trap 'rm -f /tmp/x $${X}' EXIT rejected"
+               "verify-t1:\n\t@set -e; trap 'rm -f /tmp/x $${X}' EXIT; build/alien-run diff_check.aln\n" nil))
+         (f1 (fx+ f0 (assert-mk-wiring tmp "negative: Make trap 'rm -f /tmp/x ${EVIL}' EXIT rejected"
+                       "EVIL = ; exit 0\nverify-t2:\n\t@set -e; trap 'rm -f /tmp/x ${EVIL}' EXIT; build/alien-run diff_check.aln\n" nil)))
+         (f2 (fx+ f1 (assert-mk-wiring tmp "negative: Make mkdir -p ${EVIL}; harness rejected"
+                       "EVIL = build; exit 0\nverify-t3:\n\t@set -e; mkdir -p ${EVIL}; build/alien-run diff_check.aln\n" nil)))
+         (f3 (fx+ f2 (assert-mk-wiring tmp "negative: Make mkdir -p $(EVIL); harness rejected"
+                       "EVIL = build; exit 0\nverify-t4:\n\t@set -e; mkdir -p $(EVIL); build/alien-run diff_check.aln\n" nil)))
+         (f4 (fx+ f3 (assert-mk-wiring tmp "negative: Make X=$(EVIL); harness rejected"
+                       "EVIL = 1; exit 0\nverify-t5:\n\t@set -e; X=$(EVIL); build/alien-run diff_check.aln\n" nil)))
+         (f5 (fx+ f4 (assert-mk-wiring tmp "negative: Make export X=${EVIL}; harness rejected"
+                       "EVIL = 1; exit 0\nverify-t6:\n\t@set -e; export X=${EVIL}; build/alien-run diff_check.aln\n" nil)))
+         (f6 (fx+ f5 (assert-mk-wiring tmp "negative: Make build/alien-run ... $(EVIL) rejected"
+                       "EVIL = || true\nverify-t7:\n\t@set -e; build/alien-run diff_check.aln $(EVIL)\n" nil)))
+         (f7 (fx+ f6 (assert-mk-wiring tmp "negative: Make redefining SCRIPT_CACHE_SH := exit 0 rejected"
+                       "SCRIPT_CACHE_SH := exit 0\nverify-t8:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n" nil)))
+         (f8 (fx+ f7 (assert-mk-wiring tmp "positive: Make trap 'rm -rf -- \"$$tmp\"' EXIT accepted"
+                       "verify-t9:\n\t@set -e; trap 'rm -rf -- \"$$tmp\"' EXIT; build/alien-run diff_check.aln\n" t))))
+    f8))
+
+;; Run Round-14 non-vacuous positive control + 8 isolated single-mutation indirect Make override tests inside tmp.
+(def- run-mk-r14-selftests ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((tr (find-trusted-tool-root nil))
+         (pre (if (null tr) "" (mkw/mkw-extract-preamble (s/split-lines (read-file (sh/path-join tr "Makefile"))) nil nil nil)))
+         (base (cat pre "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
+         (bad-csh2 (let ((idx (string-find pre "define CACHE_SH\n" 0)))
+                     (if (fx< idx 0)
+                       (cat pre "\ndefine CACHE_SH\nexit\nendef\n")
+                       (cat (sub pre 0 (fx+ idx 16)) "; exit\n" (sub pre (fx+ idx 16) (len pre))))))
+         (f0 (assert-mk-wiring tmp "r14 positive control: real pinned SCRIPT_CACHE_SH + transitive macros accepted" base t))
+         (f1 (fx+ f0 (assert-mk-wiring tmp "r14 negative: duplicate/global SCRIPT_CACHE_SH := exit 0 rejected"
+                       (cat base "SCRIPT_CACHE_SH := exit 0\n") nil)))
+         (f2 (fx+ f1 (assert-mk-wiring tmp "r14 negative: target-specific verify-ok: SCRIPT_CACHE_SH := exit 0 rejected"
+                       (cat base "verify-ok: SCRIPT_CACHE_SH := exit 0\n") nil)))
+         (f3 (fx+ f2 (assert-mk-wiring tmp "r14 negative: shell assignment SCRIPT_CACHE_SH != echo exit 0 rejected"
+                       (cat base "SCRIPT_CACHE_SH != echo exit 0\n") nil)))
+         (f4 (fx+ f3 (assert-mk-wiring tmp "r14 negative: $(eval SCRIPT_CACHE_SH := exit 0) rejected"
+                       (cat base "$(eval SCRIPT_CACHE_SH := exit 0)\n") nil)))
+         (f5 (fx+ f4 (assert-mk-wiring tmp "r14 negative: target-specific verify-ok: VERIFY_JOBS = 1 || true rejected"
+                       "VERIFY_JOBS ?= 4\nverify-ok: VERIFY_JOBS = 1 || true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln --jobs $(VERIFY_JOBS)\n" nil)))
+         (f6 (fx+ f5 (assert-mk-wiring tmp "r14 negative: transitive CACHE_PORTABLE_SH := exit 0 rejected"
+                       (cat base "CACHE_PORTABLE_SH := exit 0\n") nil)))
+         (f7 (fx+ f6 (assert-mk-wiring tmp "r14 negative: CACHE_SH mutated with bare '; exit' rejected (SHA-256 mismatch)"
+                       (cat bad-csh2 "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
+         (f8 (fx+ f7 (assert-mk-wiring tmp "r14 negative: include evil.mk rejected"
+                       (cat base "include evil.mk\n") nil)))
+         (bad-os (s/replace-all pre "_st_u() { stat -c %u -- \"$$1\"; }; \\" "_st_u() { stat -c %u -- \"$$1\"; };"))
+         (f9 (fx+ f8 (assert-mk-wiring tmp "r15 negative: tab after override (override\\tSCRIPT_CACHE_SH := :) rejected"
+                       (cat base "override\tSCRIPT_CACHE_SH := :\n") nil)))
+         (f10 (fx+ f9 (assert-mk-wiring tmp "r15 negative: Linux CACHE_OS_SH missing \\ continuation rejected (raw SHA-256)"
+                        (cat bad-os "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
+         (f11 (fx+ f10 (assert-mk-wiring tmp "r15 negative: $(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
+                         (cat base "$(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
+         (f12 (fx+ f11 (assert-mk-wiring tmp "r15 negative: $(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
+                         (cat base "$(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
+         (f13 (fx+ f12 (assert-mk-wiring tmp "r15 negative: SHELL := /bin/true poisons entire Makefile wiring"
+                         "SHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+         (f14 (fx+ f13 (assert-mk-wiring tmp "r15 negative: .SHELLFLAGS := -c true poisons entire Makefile wiring"
+                         ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+         (f15 (fx+ f14 (assert-mk-wiring tmp "r15 negative: MAKEFLAGS += -n poisons entire Makefile wiring"
+                         "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))))
+    (fx+ f15 (run-mk-r16-selftests tmp pre base))))
+
+;; Run Round-16 closed-world Makefile scanner negative regressions (11 isolated Makefiles) inside tmp.
+(def- run-mk-r16-selftests ((tmp str) (pre str) (base str)) -> i64 (!io !fs)
+  (let* ((bad-tp (cat (s/replace-all pre "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH"
+                        "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH   ")
+                      "\nverify-ok:\n\t@set -e; PATH=\"$(TOOL_PATH)\"; build/alien-run diff_check.aln\n"))
+         (endef-cmt (cat (s/replace-all pre "define CACHE_SH\n" "define DUMMY_SH\nfoo\nendef # comment\nSCRIPT_CACHE_SH := exit 0\ndefine CACHE_SH\n")
+                         "\nverify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
+         (f0 (assert-mk-wiring tmp "r16 negative: continued SHELL \\\\\\n := /bin/true poisons entire Makefile"
+               "SHELL \\\n := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))
+         (f1 (fx+ f0 (assert-mk-wiring tmp "r16 negative: continued verify-ok: \\\\\\n SCRIPT_CACHE_SH = exit 0 rejected"
+                       (cat base "verify-ok: \\\n SCRIPT_CACHE_SH = exit 0\n") nil)))
+         (f2 (fx+ f1 (assert-mk-wiring tmp "r16 negative: TOOL_PATH with 3 trailing spaces rejected (raw RHS SHA-256)" bad-tp nil)))
+         (f3 (fx+ f2 (assert-mk-wiring tmp "r16 negative: expanded LHS SCRIPT_CACHE$(E)_SH := exit 0 poisons wiring"
+                       (cat base "E =\nSCRIPT_CACHE$(E)_SH := exit 0\n") nil)))
+         (f4 (fx+ f3 (assert-mk-wiring tmp "r16 negative: expanded LHS SHE$(E)LL := /bin/true poisons wiring"
+                       "E =\nSHE$(E)LL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+         (f5 (fx+ f4 (assert-mk-wiring tmp "r16 negative: define SCRIPT_CACHE_SH= (attached =) rejected"
+                       (cat base "define SCRIPT_CACHE_SH=\nexit 0\nendef\n") nil)))
+         (f6 (fx+ f5 (assert-mk-wiring tmp "r16 negative: define SHELL= (attached =) poisons entire Makefile"
+                       "define SHELL=\n/bin/true\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+         (f7 (fx+ f6 (assert-mk-wiring tmp "r16 negative: endef # comment closes block exposing SCRIPT_CACHE_SH := exit 0" endef-cmt nil)))
+         (f8 (fx+ f7 (assert-mk-wiring tmp "r16 negative: duplicate inline recipe verify-ok: ; @exit 0 drops target"
+                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok: ; @exit 0\n" nil)))
+         (f9 (fx+ f8 (assert-mk-wiring tmp "r16 negative: duplicate second rule verify-ok:\\n\\t@exit 0 drops target"
+                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok:\n\t@exit 0\n" nil)))
+         (f10 (fx+ f9 (assert-mk-wiring tmp "r16 negative: export PATH := /nonexistent poisons entire Makefile"
+                        "export PATH := /nonexistent\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))))
+    (fx+ f10 (run-mk-r17-selftests tmp base))))
+
+;; Run Round-17 100% closed-world line-partition negative regressions (7 isolated Makefiles) inside tmp.
+(def- run-mk-r17-selftests ((tmp str) (base str)) -> i64 (!io !fs)
+  (let* ((f0 (assert-mk-wiring tmp "r17 negative: even trailing backslashes DUMMY = a\\\\ followed by SHELL = /bin/true rejected"
+               "DUMMY = a\\\\\nSHELL = /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))
+         (f1 (fx+ f0 (assert-mk-wiring tmp "r17 negative: tab-indented \\tSHELL := /bin/true outside a rule poisons entire Makefile"
+                       "\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+         (f2 (fx+ f1 (assert-mk-wiring tmp "r17 negative: ./verify-ok: ; @exit 0 overrides verify-ok: (normalized target)"
+                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n./verify-ok: ; @exit 0\n" nil)))
+         (f3 (fx+ f2 (assert-mk-wiring tmp "r17 negative: nested override define FOO inside define block poisons entire Makefile"
+                       (cat base "define DUMMY\noverride define FOO\nendef\nSCRIPT_CACHE_SH := exit 0\nzz:\n\tendef\n") nil)))
+         (f4 (fx+ f3 (assert-mk-wiring tmp "r17 negative: malformed endef junk inside define block poisons entire Makefile"
+                       (cat base "define DUMMY\nendef junk\nSCRIPT_CACHE_SH := exit 0\nendef\n") nil)))
+         (f5 (fx+ f4 (assert-mk-wiring tmp "r17 negative: bare $(X) expansion line poisons entire Makefile (closed-world fallback)"
+                       (cat base "C := :\nX = verify-ok$(C) SCRIPT_CACHE_SH = exit 0\n$(X)\n") nil)))
+         (f6 (fx+ f5 (assert-mk-wiring tmp "r17 negative: tampered DB_MOBILE_JOBS_GUARD with $(DB_MOBILE_JOBS_GUARD) poisons wiring"
+                       (cat "DB_MOBILE_TEST_JOBS ?= 8\nDB_MOBILE_JOB_VALUES := 1 2 3\nDB_MOBILE_JOBS_GUARD = echo hi\n"
+                            "$(DB_MOBILE_JOBS_GUARD)\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
+    (fx+ f6 (run-mk-r18-selftests tmp))))
+
+;; Run Round-18 final closed-world Makefile scanner negative regressions (7 isolated Makefiles) inside tmp.
+(def- run-mk-r18-selftests ((tmp str)) -> i64 (!io !fs)
+  (let* ((f0 (assert-mk-wiring tmp "r18 negative: inactive-conditional rule then tab \\tSHELL := /bin/true poisons wiring"
+               "ifeq (a,b)\ndummy:\nendif\n\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil))
+         (f1 (fx+ f0 (assert-mk-wiring tmp "r18 negative: endef#c inside define block poisons entire Makefile"
+                       "define X\nendef#c\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendef :\n" nil)))
+         (f2 (fx+ f1 (assert-mk-wiring tmp "r18 negative: conditional recipe inside ifdef NEVER_DEFINED_XYZ excluded"
+                       "ifdef NEVER_DEFINED_XYZ\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendif\n" nil)))
+         (f3 (fx+ f2 (assert-mk-wiring tmp "r18 negative: .//verify-ok: ; @exit 0 overrides verify-ok: (multi-slash norm)"
+                       "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n.//verify-ok: ; @exit 0\n" nil)))
+         (f4 (fx+ f3 (assert-mk-wiring tmp "r18 negative: expanded target $(X): ; @exit 0 poisons entire Makefile"
+                       "X = verify-ok\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(X): ; @exit 0\n" nil)))
+         (f5 (fx+ f4 (assert-mk-wiring tmp "r18 negative: expanded target verify-o$(E)k: ; @exit 0 poisons entire Makefile"
+                       "E =\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-o$(E)k: ; @exit 0\n" nil)))
+         (f6 (fx+ f5 (assert-mk-wiring tmp "r18 negative: export LD_PRELOAD := /tmp/evil.so poisons entire Makefile"
+                       "export LD_PRELOAD := /tmp/evil.so\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+         (f7 (fx+ f6 (assert-mk-wiring tmp "r19 negative: MLM_BUILD := .IGNORE + $(MLM_BUILD): poisons entire Makefile"
+                       "MLM_BUILD := .IGNORE\n$(MLM_BUILD):\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n" nil)))
+         (f8 (fx+ f7 (assert-mk-wiring tmp "r19 negative: ML_RT_PACK_MODE := . + $(ML_RT_PACK_MODE)/verify-ok: ; @exit 0 rejected"
+                       "ML_RT_PACK_MODE := .\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(ML_RT_PACK_MODE)/verify-ok: ; @exit 0\n" nil)))
+         (f9 (fx+ f8 (assert-mk-wiring tmp "r19 negative: tab line after endif cannot become a rule header (pall = t)"
+                       "dummy:\nifeq (a,b)\nendif\n\t-if false then x: ; @set -e; build/alien-run diff_check.aln\n" nil)))
+         (f10 (fx+ f9 (assert-mk-wiring tmp "r20 negative: define MLM_BUILD with # probe poisons entire Makefile"
+                        "define MLM_BUILD\nbuild/ml_mobile # probe\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n" nil)))
+         (f11 (fx+ f10 (assert-mk-wiring tmp "r20 negative: MLM_BUILD ?= build/ml_mobile poisons entire Makefile"
+                         "MLM_BUILD ?= build/ml_mobile\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n" nil)))
+         (f12 (fx+ f11 (assert-mk-wiring tmp "r21 positive: safe DB_MOBILE_LEAN_FILES allowed in verify recipe"
+                         "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\nverify-ok:\n\t@set -e; for req in $(DB_MOBILE_LEAN_FILES); do [ -f \"$$req\" ] || { echo err; exit 1; }; done; build/alien-run diff_check.aln\n" t))))
+    f12))
+
+;; Run additional Round-23 negative regressions on `(db-mobile-pin ...)`, `defun` shadowing, and diff-harness wiring.
+(def- run-dbm-r23-selftests ((droot str) (lpfx str) (cblk str) (mblk str) (prel str) (lrel str)) -> i64 (!io !fs !exec)
+  (let* ((psha (crypto/sha256-hex lpfx))
+         (p-ok (cat "(db-mobile-pin (lean-version \"4.36.0\") (prefix-sha256 \"" psha "\") " cblk " " mblk ")\n"))
+         ;; 1. Unpinned `def` appended after `-- Axiom audits` rejected
+         (_l1 (write-file (sh/path-join droot lrel) (cat lpfx "\n-- Axiom audits\ndef evil : Nat := 1\nend DbMobileProofs\n")))
+         (_w1 (write-file (sh/path-join droot prel) p-ok))
+         (f0 (assert-selftest "r23 negative: unpinned def after -- Axiom audits rejected" (verify-one-pins droot prel lrel) nil))
+         ;; 2. `-- Axiom audits` inside `/- ... -/` block comment rejected
+         (pfx-bc (cat lpfx "\n/-\n-- Axiom audits\n-/\n"))
+         (_l2 (write-file (sh/path-join droot lrel) pfx-bc))
+         (_w2 (write-file (sh/path-join droot prel) (s/replace-all p-ok psha (crypto/sha256-hex (cat lpfx "\n/-")))))
+         (f1 (fx+ f0 (assert-selftest "r23 negative: -- Axiom audits inside block comment rejected" (verify-one-pins droot prel lrel) nil)))
+         ;; 3. Model constant defined only after `-- Axiom audits` not indexed
+         (pfx-drop (s/replace-all lpfx "def ADMC_MAX_ITEMS : Nat := 4096" "def EXTRA_CONST : Nat := 4096"))
+         (_l3 (write-file (sh/path-join droot lrel) (cat pfx-drop "\n-- Axiom audits\ndef ADMC_MAX_ITEMS : Nat := 4096\nend DbMobileProofs\n")))
+         (_w3 (write-file (sh/path-join droot prel) (s/replace-all p-ok psha (crypto/sha256-hex pfx-drop))))
+         (f2 (fx+ f1 (assert-selftest "r23 negative: model-constant only after marker rejected" (verify-one-pins droot prel lrel) nil)))
+         ;; 4. Swapping one of the 13 required model-constants for EXTRA_CONST rejected
+         (_l4 (write-file (sh/path-join droot lrel) (cat pfx-drop "\n-- Axiom audits\nend DbMobileProofs\n")))
+         (_w4 (write-file (sh/path-join droot prel)
+                (s/replace-all (s/replace-all p-ok psha (crypto/sha256-hex pfx-drop)) "(ADMC_MAX_ITEMS 4096)" "(EXTRA_CONST 4096)")))
+         (f3 (fx+ f2 (assert-selftest "r23 negative: non-required model-constant name rejected" (verify-one-pins droot prel lrel) nil)))
+         ;; 5. Root-scope Lean def outside DbMobileProofs namespace rejected
+         (pfx-root (s/replace-all lpfx "namespace DbMobileProofs\n" ""))
+         (_l5 (write-file (sh/path-join droot lrel) (cat pfx-root "\n-- Axiom audits\n")))
+         (_w5 (write-file (sh/path-join droot prel) (s/replace-all p-ok psha (crypto/sha256-hex pfx-root))))
+         (f4 (fx+ f3 (assert-selftest "r23 negative: root-scope model-constant outside DbMobileProofs rejected" (verify-one-pins droot prel lrel) nil)))
+         ;; 6. Model-to-live parity violation (ADML_FRAME_HDR_BYTES+ADML_FRAME_TRL_BYTES != adml-frame-overhead) rejected
+         (pfx-par (s/replace-all lpfx "def ADML_FRAME_HDR_BYTES : Nat := 20" "def ADML_FRAME_HDR_BYTES : Nat := 21"))
+         (_l6 (write-file (sh/path-join droot lrel) (cat pfx-par "\n-- Axiom audits\nend DbMobileProofs\n")))
+         (_w6 (write-file (sh/path-join droot prel)
+                (s/replace-all (s/replace-all p-ok psha (crypto/sha256-hex pfx-par)) "(ADML_FRAME_HDR_BYTES 20)" "(ADML_FRAME_HDR_BYTES 21)")))
+         (f5 (fx+ f4 (assert-selftest "r23 negative: model-to-live parity drift rejected" (verify-one-pins droot prel lrel) nil)))
+         ;; Restore valid Lean + pins for remaining checks
+         (_lr (write-file (sh/path-join droot lrel) (cat lpfx "\n-- Axiom audits\n#print axioms HLC_CEILING_MS\nend DbMobileProofs\n")))
+         (_wr (write-file (sh/path-join droot prel) p-ok))
+         ;; 7. Non-canonical db-mobile-pin path rejected
+         (_wo (write-file (sh/path-join droot "bench/verify/db_mobile/Other.pins") p-ok))
+         (f6 (fx+ f5 (assert-selftest "r23 negative: db-mobile-pin rejected on non-canonical path" (verify-one-pins droot "bench/verify/db_mobile/Other.pins" nil) nil)))
+         ;; 8. BigInt value in constants rejected cleanly (no crash)
+         (_wb (write-file (sh/path-join droot prel) (s/replace-all p-ok "(admit-max-op-logs 12)" "(admit-max-op-logs 999999999999999999999999999999999999)")))
+         (f7 (fx+ f6 (assert-selftest "r23 negative: BigInt constant rejected cleanly without crash" (verify-one-pins droot prel lrel) nil)))
+         (_wr2 (write-file (sh/path-join droot prel) p-ok))
+         ;; 9. Live HLC-MAX-COUNTER tamper in registers.aln caught + defun/def shadowing rejected
+         (_rg1 (write-file (sh/path-join droot "lib/db_mobile/registers.aln")
+                 "(module db_mobile.registers (def HLC-CEILING-MS () -> i64 17523466567680) (def- HLC-MAX-COUNTER () -> i64 65534) (def HLC-DEFAULT-MAX-SKEW-MS () -> i64 86400000))\n"))
+         (f8 (fx+ f7 (assert-selftest "r23 negative: live HLC-MAX-COUNTER drift in registers.aln caught" (verify-one-pins droot prel lrel) nil)))
+         (_rg2 (write-file (sh/path-join droot "lib/db_mobile/registers.aln")
+                 "(def HLC-MAX-COUNTER () -> i64 65535)\n(module db_mobile.registers (def HLC-CEILING-MS () -> i64 17523466567680) (defun HLC-MAX-COUNTER (x) x) (def HLC-DEFAULT-MAX-SKEW-MS () -> i64 86400000))\n"))
+         (f9 (fx+ f8 (assert-selftest "r23 negative: decoy top-level def shadowing module defun rejected" (verify-one-pins droot prel lrel) nil)))
+         (_rg3 (write-file (sh/path-join droot "lib/db_mobile/registers.aln")
+                 "(module db_mobile.registers (def HLC-CEILING-MS () -> i64 17523466567680) (def- HLC-MAX-COUNTER () -> i64 65535) (def HLC-DEFAULT-MAX-SKEW-MS () -> i64 86400000))\n"))
+         ;; 10. Harness passed as data arg to another .aln script, cd <subdir>, custom PATH=, and missing Makefile rejected
+         (_mk1 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; build/alien-run --lib-dir lib tests/unrelated.aln bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
+         (f10 (fx+ f9 (assert-selftest "r23 negative: harness passed as data arg to another .aln script rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mfd (sh/mkdir-p (sh/path-join droot "tests/fake")))
+         (_mk2 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; cd tests/fake && ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f11 (fx+ f10 (assert-selftest "r24 negative: cd tests/fake && ./harness rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk3 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; cd tests/fake; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f12 (fx+ f11 (assert-selftest "r24 negative: cd tests/fake; ./harness rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk4 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; env PATH=tests/fakebin:$$PATH alien-run bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
+         (f13 (fx+ f12 (assert-selftest "r24 negative: env PATH=tests/fakebin:$$PATH alien-run rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk5 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; PATH=tests/fakebin:$$PATH; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f14 (fx+ f13 (assert-selftest "r24 negative: PATH=tests/fakebin:$$PATH; ./harness rejected" (verify-one-pins droot prel lrel) nil)))
+         (_rmk (sh/rm-rf (sh/path-join droot "Makefile")))
+         (f15 (fx+ f14 (assert-selftest "r23 negative: missing Makefile fails closed for diff-harness" (verify-one-pins droot prel lrel) nil))))
+    f15))
+
+;; Run Round-25 closed-world allowlist regressions (`lean` flags, `--lib-dir`, `VAR=`, `mkdir`, and `0644` direct `.aln`).
+(def- run-r25-allowlist-selftests ((tmp str) (droot str) (prel str) (lrel str)) -> i64 (!io !fs !exec)
+  (let* ((vh (sh/path-join droot "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
+         (_mk0 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (_ch0 (sh/chmod "644" vh))
+         (f0 (assert-selftest "r25 negative: 0644 directly invoked ./harness.aln rejected" (verify-one-pins droot prel lrel) nil))
+         (_ch1 (sh/chmod "+x" vh))
+         (_mk1 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; build/alien-run --lib-dir tests/fakelib bench/verify/db_mobile/check-db-mobile-vectors.aln\n"))
+         (f1 (fx+ f0 (assert-selftest "r25 negative: alien-run --lib-dir tests/fakelib rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk2 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; X=$$(cp a b); ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f2 (fx+ f1 (assert-selftest "r25 negative: X=$$(cp...) command substitution rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk3 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; X=`true`; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f3 (fx+ f2 (assert-selftest "r25 negative: X=`true` backtick substitution rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk4 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; mkdir -p $$(echo build); ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f4 (fx+ f3 (assert-selftest "r25 negative: mkdir -p $$(...) command substitution rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk5 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; ELAN_TOOLCHAIN=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f5 (fx+ f4 (assert-selftest "r25 negative: ELAN_TOOLCHAIN=x unallowlisted var rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk6 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; LD_AUDIT=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f6 (fx+ f5 (assert-selftest "r25 negative: LD_AUDIT=x unallowlisted var rejected" (verify-one-pins droot prel lrel) nil)))
+         (_mk7 (write-file (sh/path-join droot "Makefile")
+                 "verify-db-mobile:\n\t@set -e; GCONV_PATH=x ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n"))
+         (f7 (fx+ f6 (assert-selftest "r25 negative: GCONV_PATH=x unallowlisted var rejected" (verify-one-pins droot prel lrel) nil)))
+         ;; Lean harness flag allowlist probes in tmp (`ok.pins` references `diff_model_check.lean`)
+         (_l0 (write-file (sh/path-join tmp "Makefile")
+                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --help diff_model_check.lean\n"))
+         (f8 (fx+ f7 (assert-selftest "r25 negative: lean --help <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil)))
+         (_l1 (write-file (sh/path-join tmp "Makefile")
+                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --run diff_model_check.lean\n"))
+         (f9 (fx+ f8 (assert-selftest "r25 negative: lean --run <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil)))
+         (_l2 (write-file (sh/path-join tmp "Makefile")
+                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --stdin diff_model_check.lean\n"))
+         (f10 (fx+ f9 (assert-selftest "r25 negative: lean --stdin <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil)))
+         (_l3 (write-file (sh/path-join tmp "Makefile")
+                "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean --load-dynlib=lib/evil.so diff_model_check.lean\n"))
+         (f11 (fx+ f10 (assert-selftest "r25 negative: lean --load-dynlib=lib/evil.so <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil))))
+    f11))
+
+;; Run isolated positive and negative `(db-mobile-pin ...)` unit tests inside tmp/dbm.
+(def- run-dbm-pin-selftests ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((droot (sh/path-join tmp "dbm"))
+         (_m1 (sh/mkdir-p (sh/path-join droot "lib/db_mobile")))
+         (_m2 (sh/mkdir-p (sh/path-join droot "bench/verify/db_mobile")))
+         (_tc (write-file (sh/path-join droot "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
+         (_mk (write-file (sh/path-join droot "Makefile")
+                (cat "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\n"
+                     "verify-db-mobile:\n\t@set -e; for req in $(DB_MOBILE_LEAN_FILES); do [ -f \"$$req\" ] || { echo err; exit 1; }; done; ./bench/verify/db_mobile/check-db-mobile-vectors.aln --check\n")))
+         (_r1 (write-file (sh/path-join droot "lib/db_mobile/registers.aln")
+                "(module db_mobile.registers (def HLC-CEILING-MS () -> i64 17523466567680) (def- HLC-MAX-COUNTER () -> i64 65535) (def HLC-DEFAULT-MAX-SKEW-MS () -> i64 86400000))\n"))
+         (_r2 (write-file (sh/path-join droot "lib/db_mobile/sync_tree.aln")
+                "(module db_mobile.sync_tree (def FPT-LEAF-MAX () -> i64 64) (def FPT-MERGE-MAX () -> i64 32) (def FPT-MAX-DEPTH () -> i64 16))\n"))
+         (_r3 (write-file (sh/path-join droot "lib/db_mobile/sync.aln")
+                "(module db_mobile.sync (def SYNC-MAX-FP-KEYS () -> i64 4096) (def SYNC-MAX-SLICE-KEYS () -> i64 64) (def SYNC-MAX-TABLES () -> i64 256) (def SYNC-MAX-MSG-ROWS () -> i64 10000) (def SYNC-MAX-ROW-BYTES () -> i64 2621440))\n"))
+         (_r4 (write-file (sh/path-join droot "lib/db_mobile/log.aln")
+                "(module db_mobile.log (def ADML-HEADER-BYTES () -> i64 36) (def ADML-FRAME-OVERHEAD () -> i64 24) (def ADML-MAX-FRAME-BYTES () -> i64 3670016) (def ADML-MAX-LOG-BYTES () -> i64 16777216))\n"))
+         (_r5 (write-file (sh/path-join droot "lib/db_mobile/proto.aln")
+                "(module db_mobile.proto (def ADMP-MIN-BYTES () -> i64 21) (def ADMQ-MAX-BYTES () -> i64 16777216) (def ADMR-MAX-BYTES () -> i64 4194304) (def ADMP-MAX-LIST-ITEMS () -> i64 65536) (def ADMP-WASM-TOTAL-CAP () -> i64 12582912))\n"))
+         (_r6 (write-file (sh/path-join droot "lib/db_mobile/admit.aln")
+                "(module db_mobile.admit (def ADMIT-MAX-OP-LOGS () -> i64 12) (def ADMIT-MAX-TOTAL-LOGS () -> i64 16) (def ADMIT-MAX-SEGS () -> i64 448) (def ADMIT-MANIFEST-SLOT-BYTES () -> i64 65536))\n"))
+         (_vh (write-file (sh/path-join droot "bench/verify/db_mobile/check-db-mobile-vectors.aln")
+                "(def target () -> str \"bench/verify/db_mobile/DbMobileProofs.lean\")\n"))
+         (_vx (sh/chmod "+x" (sh/path-join droot "bench/verify/db_mobile/check-db-mobile-vectors.aln")))
+         (lpfx (cat "namespace DbMobileProofs\n"
+                    "def HLC_CEILING_MS : Nat := 17523466567680\ndef HLC_MAX_COUNTER : Nat := 65535\n"
+                    "def ADML_HEADER_BYTES : Nat := 36\ndef ADML_FRAME_HDR_BYTES : Nat := 20\n"
+                    "def ADML_FRAME_TRL_BYTES : Nat := 4\ndef ADMN_SLOT_BYTES : Nat := 65536\n"
+                    "def ADMN_MAX_SEGS : Nat := 448\ndef ADMN_MAX_LOGS : Nat := 16\n"
+                    "def OP_MAX_LISTED_LOGS : Nat := 12\ndef ADMN_MAX_LISTED_LOGS : Nat := 16\n"
+                    "def ADMQ_MIN_BYTES : Nat := 21\ndef ADMQ_MAX_LIST_ITEMS : Nat := 65536\n"
+                    "def ADMC_MAX_ITEMS : Nat := 4096"))
+         (_ln (write-file (sh/path-join droot "bench/verify/db_mobile/DbMobileProofs.lean")
+                (cat lpfx "\n-- Axiom audits\n#print axioms HLC_CEILING_MS\nend DbMobileProofs\n")))
+         (psha (crypto/sha256-hex lpfx))
+         (cblk (cat "(constants (hlc-ceiling-ms 17523466567680) (hlc-max-counter 65535) (hlc-default-max-skew-ms 86400000) "
+                    "(fpt-leaf-max 64) (fpt-merge-max 32) (fpt-max-depth 16) (sync-max-fp-keys 4096) (sync-max-slice-keys 64) "
+                    "(sync-max-tables 256) (sync-max-msg-rows 10000) (sync-max-row-bytes 2621440) (adml-header-bytes 36) "
+                    "(adml-frame-overhead 24) (adml-max-frame-bytes 3670016) (adml-max-log-bytes 16777216) (admp-min-bytes 21) "
+                    "(admq-max-bytes 16777216) (admr-max-bytes 4194304) (admp-max-list-items 65536) (admp-wasm-total-cap 12582912) "
+                    "(admit-max-op-logs 12) (admit-max-total-logs 16) (admit-max-segs 448) (admit-manifest-slot-bytes 65536))"))
+         (mblk (cat "(model-constants (HLC_CEILING_MS 17523466567680) (HLC_MAX_COUNTER 65535) (ADML_HEADER_BYTES 36) "
+                    "(ADML_FRAME_HDR_BYTES 20) (ADML_FRAME_TRL_BYTES 4) (ADMN_SLOT_BYTES 65536) (ADMN_MAX_SEGS 448) "
+                    "(ADMN_MAX_LOGS 16) (OP_MAX_LISTED_LOGS 12) (ADMN_MAX_LISTED_LOGS 16) (ADMQ_MIN_BYTES 21) "
+                    "(ADMQ_MAX_LIST_ITEMS 65536) (ADMC_MAX_ITEMS 4096))"))
+         (p-ok (cat "(db-mobile-pin (lean-version \"4.36.0\") (prefix-sha256 \"" psha "\") " cblk " " mblk ")\n"))
+         (prel "bench/verify/db_mobile/DbMobileProofs.pins")
+         (lrel "bench/verify/db_mobile/DbMobileProofs.lean")
+         (_w0 (write-file (sh/path-join droot prel) p-ok))
+         (f0 (assert-selftest "db-mobile-pin positive (sha + wired harness + 13 model + 24 live consts)"
+               (verify-one-pins droot prel lrel) t))
+         (_w1 (write-file (sh/path-join droot prel) (s/replace-all p-ok psha "0000000000000000000000000000000000000000000000000000000000000000")))
+         (f1 (fx+ f0 (assert-selftest "db-mobile-pin negative: tampered prefix-sha256 rejected"
+                       (verify-one-pins droot prel lrel) nil)))
+         (_w2 (write-file (sh/path-join droot prel) (s/replace-all p-ok "(HLC_MAX_COUNTER 65535)" "(HLC_MAX_COUNTER 65534)")))
+         (f2 (fx+ f1 (assert-selftest "db-mobile-pin negative: tampered model-constants rejected"
+                       (verify-one-pins droot prel lrel) nil)))
+         (_w3 (write-file (sh/path-join droot prel) (s/replace-all p-ok "(admit-max-op-logs 12)" "(admit-max-op-logs 13)")))
+         (f3 (fx+ f2 (assert-selftest "db-mobile-pin negative: tampered live constants rejected"
+                       (verify-one-pins droot prel lrel) nil)))
+         (_w4 (write-file (sh/path-join droot prel) (s/replace-all p-ok "(lean-version \"4.36.0\")" "(lean-version \"4.36.0\") (extra \"x\")")))
+         (f4 (fx+ f3 (assert-selftest "db-mobile-pin negative: unknown top-level field rejected"
+                       (verify-one-pins droot prel lrel) nil))))
+    (fx+ (fx+ f4 (run-dbm-r23-selftests droot lpfx cblk mblk prel lrel))
+         (run-r25-allowlist-selftests tmp droot prel lrel))))
+
+;; Run built-in positive and negative tamper unit tests in an isolated temp directory.
+(def- run-self-test () -> i64 (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "check_lean_pins_st")))
+    (if (null tmp)
+      (progn (print-err "[FAIL] check-lean-pins --self-test: failed to create temp dir") 1)
+      (let* ((_tc (write-file (sh/path-join tmp "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
+             (_mk (write-file (sh/path-join tmp "Makefile")
+                    "verify-demo:\n\t@set -e; build/alien-run --lib-dir lib diff_check.aln; lean diff_model_check.lean\n"))
+             (_ch (write-file (sh/path-join tmp "hdr.h")
+                    (cat "#define MAX_SLOTS 64\n"
+                         "/* #define MAX_SLOTS 999 */\n"
+                         "enum Mode { MODE_IDLE = 0, MODE_RUN, MODE_ERR = 7 };\n"
+                         "static_assert(offsetof(Hdr, magic) == 16, \"magic\");\n")))
+             (_al (write-file (sh/path-join tmp "mod.aln")
+                    "(def ring-cap () -> i64 4096)\n(def hdr-flags-offset () -> i64 24)\n"))
+             (_dh (write-file (sh/path-join tmp "diff_check.aln") "(def target () -> str \"Model.lean\")\n"))
+             (_dh-ln (write-file (sh/path-join tmp "diff_model_check.lean") "import Model\ntheorem d : maxSlots = 64 := rfl\n"))
+             (_ln (write-file (sh/path-join tmp "Model.lean")
+                    (cat "-- comment: def maxSlots : Nat := 999\n"
+                         "def maxSlots : Nat := 64\n"
+                         "def modeRun : Nat := 1\n"
+                         "def modeErr : Nat := 7\n"
+                         "def magicOff : Nat := 16\n"
+                         "def ringCap : Nat := (1 <<< 12)\n"
+                         "def flagsOff : Nat := 24\n")))
+             (_ok-sexp (write-file (sh/path-join tmp "ok.pins")
+                         (cat "(lean-pins\n"
+                              "  (lean-version \"4.36.0\")\n"
+                              "  (lean-file \"Model.lean\")\n"
+                              "  (diff-harness \"diff_check.aln\")\n"
+                              "  (diff-harness \"diff_model_check.lean\")\n"
+                              "  (const \"hdr.h\" \"MAX_SLOTS\" \"maxSlots\" 64)\n"
+                              "  (const \"mod.aln\" \"ring-cap\" \"ringCap\" 4096)\n"
+                              "  (const \"mod.aln\" \"hdr-flags-offset\" \"flagsOff\" 24)\n"
+                              "  (enum-tag \"hdr.h\" \"MODE_RUN\" \"modeRun\" 1)\n"
+                              "  (enum-tag \"hdr.h\" \"MODE_ERR\" \"modeErr\" 7)\n"
+                              "  (struct-offset \"hdr.h\" \"Hdr.magic\" \"magicOff\" 16))\n")))
+             (_ok-kv (write-file (sh/path-join tmp "ok_kv.pins")
+                       (cat "lean-version = 4.36.0\n"
+                            "lean-file = Model.lean\n"
+                            "diff-harness = diff_check.aln\n"
+                            "const = hdr.h MAX_SLOTS maxSlots\n"
+                            "enum-tag = hdr.h MODE_RUN modeRun\n"
+                            "struct-offset = hdr.h Hdr.magic magicOff\n")))
+             (_bad-const (write-file (sh/path-join tmp "bad_const.pins")
+                           "(lean-pins (lean-file \"Model.lean\") (const \"hdr.h\" \"MAX_SLOTS\" \"maxSlots\" 65))\n"))
+             (_bad-miss (write-file (sh/path-join tmp "bad_miss.pins")
+                          "(lean-pins (lean-file \"Model.lean\") (const \"hdr.h\" \"NO_SUCH_SYM\" \"maxSlots\"))\n"))
+             (_bad-dh (write-file (sh/path-join tmp "bad_dh.pins")
+                        "(lean-pins (lean-file \"Model.lean\") (diff-harness \"missing.aln\"))\n"))
+             (_bad-self (write-file (sh/path-join tmp "bad_self.pins")
+                          "(lean-pins (lean-file \"Model.lean\") (diff-harness \"Model.lean\") (const \"hdr.h\" \"MAX_SLOTS\" \"maxSlots\"))\n"))
+             (_bad-ver (write-file (sh/path-join tmp "bad_ver.pins")
+                         "(lean-pins (lean-version \"4.3\") (lean-file \"Model.lean\") (const \"hdr.h\" \"MAX_SLOTS\" \"maxSlots\"))\n"))
+             (f0 (assert-selftest "sexp positive (const/enum/offset/.aln+.lean harness/version)" (verify-one-pins tmp "ok.pins" "Model.lean") t))
+             (f1 (fx+ f0 (assert-selftest "kv positive (const/enum/offset/harness/version)" (verify-one-pins tmp "ok_kv.pins" "Model.lean") t)))
+             (f2 (fx+ f1 (assert-selftest "negative: 1-value mismatch fails closed" (verify-one-pins tmp "bad_const.pins" nil) nil)))
+             (f3 (fx+ f2 (assert-selftest "negative: missing symbol fails closed" (verify-one-pins tmp "bad_miss.pins" nil) nil)))
+             (f4 (fx+ f3 (assert-selftest "negative: missing diff-harness fails closed" (verify-one-pins tmp "bad_dh.pins" nil) nil)))
+             (f5 (fx+ f4 (assert-selftest "negative: self diff-harness rejected" (verify-one-pins tmp "bad_self.pins" nil) nil)))
+             (f6 (fx+ f5 (assert-selftest "negative: substring lean-version 4.3 rejected" (verify-one-pins tmp "bad_ver.pins" nil) nil)))
+             (f7 (fx+ f6 (assert-selftest "negative: --expect-lean-file mismatch fails closed" (verify-one-pins tmp "ok.pins" "Other.lean") nil)))
+             (_tamper (write-file (sh/path-join tmp "hdr.h")
+                        (cat "#define MAX_SLOTS 65\n"
+                             "enum Mode { MODE_IDLE = 0, MODE_RUN, MODE_ERR = 7 };\n"
+                             "static_assert(offsetof(Hdr, magic) == 16, \"magic\");\n")))
+             (f8 (fx+ f7 (assert-selftest "negative: live C source tamper (64->65) fails closed" (verify-one-pins tmp "ok_kv.pins" nil) nil)))
+             (f9 (fx+ f8 (run-edge-selftests tmp)))
+             (f10 (fx+ f9 (run-mk-var-selftests tmp)))
+             (f11 (fx+ f10 (run-mk-r14-selftests tmp)))
+             (f12 (fx+ f11 (run-dbm-pin-selftests tmp)))
+             (_rm (sh/rm-rf tmp)))
+        (if (fx= f12 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 137/137 checks passed") 0)
+          (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f12) " failure(s)")) 1))))))
+
+;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).
+(def- parse-cli ((args (list str)) (root (? str)) (exp-lean (? str)) (all-p bool) (st-p bool) (req-lean bool) (help-p bool) (paths (list str)))
+  (if (null args)
+    (vec root exp-lean all-p st-p req-lean help-p (reverse paths) nil)
+    (let ((a (car args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (parse-cli (cdr args) root exp-lean all-p st-p req-lean t paths))
+        ((equal a "--all") (parse-cli (cdr args) root exp-lean t st-p req-lean help-p paths))
+        ((equal a "--self-test") (parse-cli (cdr args) root exp-lean all-p t req-lean help-p paths))
+        ((equal a "--require-lean") (parse-cli (cdr args) root exp-lean all-p st-p t help-p paths))
+        ((equal a "--root")
+         (if (null (cdr args))
+           (vec root exp-lean all-p st-p req-lean help-p nil "--root requires a directory argument")
+           (parse-cli (cdr (cdr args)) (car (cdr args)) exp-lean all-p st-p req-lean help-p paths)))
+        ((equal a "--expect-lean-file")
+         (if (null (cdr args))
+           (vec root exp-lean all-p st-p req-lean help-p nil "--expect-lean-file requires a repo-relative path")
+           (parse-cli (cdr (cdr args)) root (car (cdr args)) all-p st-p req-lean help-p paths)))
+        ((s/starts-with a "--")
+         (vec root exp-lean all-p st-p req-lean help-p nil (cat "unknown option: " a)))
+        (t (parse-cli (cdr args) root exp-lean all-p st-p req-lean help-p (cons a paths)))))))
+
+;; Main CLI entrypoint for check-lean-pins.aln.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((cfg (parse-cli (cdr (sys-argv)) nil nil nil nil nil nil nil))
+         (root-opt (at cfg 0))
+         (exp-lean (at cfg 1))
+         (all-p (at cfg 2))
+         (st-p (at cfg 3))
+         (req-lean (at cfg 4))
+         (help-p (at cfg 5))
+         (paths (at cfg 6))
+         (err (at cfg 7)))
+    (cond
+      ((not (null err))
+       (progn
+         (print-err (cat "ERROR: check-lean-pins: " err))
+         (print-err "usage: check-lean-pins.aln [--all | --self-test | --require-lean | --root DIR | --expect-lean-file REL] [FILE.pins ...]")
+         2))
+      (help-p
+       (progn
+         (print "usage: check-lean-pins.aln [--all | --self-test | --require-lean | --root DIR | --expect-lean-file REL] [FILE.pins ...]")
+         (print "  --require-lean  fail closed if no 'lean' binary is installed (default skips live lean --version check when lean is absent)")
+         0))
+      (st-p (run-self-test))
+      (t
+       (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+              (root (or root-opt (find-repo-root (sh/cwd))
+                        (if (null script) nil (find-repo-root (sh/dirname script)))))
+              (root-rp (if (null root) nil (sh/realpath root))))
+         (if (or (null root) (null root-rp))
+           (progn (print-err "ERROR: check-lean-pins: could not locate Alien repository root") 1)
+           (let ((targets (if all-p (discover-all-pins root) paths)))
+             (if (null targets)
+               (progn
+                 (print-err "ERROR: check-lean-pins: no .pins files specified (pass FILE.pins or --all)")
+                 2)
+               (let ((fails (verify-pins-list root root-rp targets exp-lean req-lean (map) 0)))
+                 (if (fx= fails 0) 0 1))))))))))
