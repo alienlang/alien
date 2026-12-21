@@ -1,6 +1,7 @@
-;;; AlienDB Mobile standalone C-ABI host codec & validator library (--lib --lib-prefix adm_hc_).
-;;; Replaces the ADMK/ADMT/ADMD/ADMF/ADMN codecs and name/edition/boot-id/engine-filename validators
-;;; previously in ext/db_mobile/core/adm_crc32c.c by reusing lib/db_mobile/{store,segment}.aln.
+;;; AlienDB Mobile standalone C-ABI host codec, validator & HW CRC32C library (--lib --lib-prefix adm_hc_).
+;;; Replaces the ADMK/ADMT/ADMD/ADMF/ADMN codecs, validators, and Castagnoli CRC32C leaves
+;;; previously in ext/db_mobile/core/adm_crc32c_simd.c by reusing lib/db_mobile/{store,segment}.aln
+;;; and Alien's hardware-accelerated ffi-crc32c / ffi-crc32c-update builtins.
 ;;; Intentional strictness: ADMK/ADMT/ADMD/ADMF decoders delegate to db_mobile.store and reject
 ;;; embedded NUL bytes inside wire name/id fields (preventing C-string truncation mismatch).
 ;;; Every C-ABI export carries a fail-closed :on-error sentinel (including true/1 on
@@ -25,41 +26,25 @@
 
 ;; Scan NUL terminator within [0..max-len] without reading past NUL; returns index or -1 if > max-len.
 (def- cstr-len-bounded ((ptr int) (i i64) (max-len i64)) -> i64 !ffi
-  (cond
-    ((fx> i max-len) -1)
-    ((fx= (ffi-read-u8 ptr i) 0) i)
-    (t (cstr-len-bounded ptr (fx+ i 1) max-len))))
+  (cond ((fx> i max-len) -1) ((fx= (ffi-read-u8 ptr i) 0) i) (t (cstr-len-bounded ptr (fx+ i 1) max-len))))
 
 ;; Read a NUL-terminated C string up to max-len bytes, or nil if ptr is NULL or strlen > max-len.
 (def- read-cstr-max ((ptr int) (max-len i64)) -> (? str) !ffi
-  (if (ffi-ptr-null? ptr)
-    nil
+  (if (ffi-ptr-null? ptr) nil
     (let ((n (cstr-len-bounded ptr 0 max-len)))
-      (cond
-        ((fx< n 0) nil)
-        ((fx= n 0) "")
-        (t (ffi-read-str ptr n))))))
+      (cond ((fx< n 0) nil) ((fx= n 0) "") (t (ffi-read-str ptr n))))))
 
 ;; Write Alien string s plus a trailing NUL byte into dst[0..cap); returns true on fit, false otherwise.
 (def- write-cstr-fit ((dst int) (cap int) (s str)) -> bool !ffi
   (let ((n (len s)))
-    (cond
-      ((ffi-ptr-null? dst) nil)
-      ((< cap (fx+ n 1)) nil)
-      (t (progn
-           (if (fx> n 0) (ffi-write-bytes dst n s) nil)
-           (ffi-write-u8 dst n 0)
-           t)))))
+    (if (or (ffi-ptr-null? dst) (< cap (fx+ n 1))) nil
+      (progn (if (fx> n 0) (ffi-write-bytes dst n s) nil) (ffi-write-u8 dst n 0) t))))
 
 ;; Write raw bytes s into out[0..out-cap) and store len(s) into *out-len; returns ADM_OK or ADM_ERR_BAD_ARG.
 (def- write-rec-out ((out int) (out-cap int) (out-len int) (s str)) -> i64 !ffi
   (let ((n (len s)))
-    (if (or (ffi-ptr-null? out) (ffi-ptr-null? out-len) (< out-cap n))
-      (HC-ERR-BAD-ARG)
-      (progn
-        (if (fx> n 0) (ffi-write-bytes out n s) nil)
-        (ffi-write-u64 out-len 0 n)
-        (HC-OK)))))
+    (if (or (ffi-ptr-null? out) (ffi-ptr-null? out-len) (< out-cap n)) (HC-ERR-BAD-ARG)
+      (progn (if (fx> n 0) (ffi-write-bytes out n s) nil) (ffi-write-u64 out-len 0 n) (HC-OK)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Validators & Name Encoding (Reusing db_mobile.store & db_mobile.segment)
@@ -668,9 +653,33 @@
                (ffi-write-u64 out 24 mb) (ffi-write-i32 out 32 fl)
                (if (fx> il 0) (ffi-memcpy (ffi-ptr-add out 36) imp il) nil) (fx+ 36 il))))))
 
+;; Direct hardware-accelerated streaming Castagnoli CRC32C leaf (non-NULL, 0 <= len <= 256 MiB).
+(def hc-crc32c-update-hw ((crc i64) (p int) (n int)) -> i64 !ffi (ffi-crc32c-update crc p n))
+
+;; Direct hardware-accelerated unseeded Castagnoli CRC32C leaf (non-NULL, 0 <= len <= 256 MiB).
+(def hc-crc32c-hw ((p int) (n int)) -> i64 !ffi (ffi-crc32c p n))
+
+;; Tail-recursive chunked Castagnoli CRC32C over non-NULL foreign span p[0..n) (handles > 256 MiB).
+(def- hc-crc32c-chunks ((crc i64) (p int) (n int)) -> i64 !ffi
+  (if (> n 268435456)
+    (hc-crc32c-chunks (ffi-crc32c-update crc p 268435456) (ffi-ptr-add p 268435456) (- n 268435456))
+    (ffi-crc32c-update crc p n)))
+
+;; Null-safe streaming Castagnoli CRC32C C-ABI symbol (returns low 32 bits of crc when data == NULL or len == 0).
+(def hc-crc32c-update ((crc i64) (p int) (n int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? p) (<= n 0)) (fxand crc 4294967295) (hc-crc32c-chunks crc p n)))
+
+;; Null-safe unseeded Castagnoli CRC32C C-ABI symbol (returns 0 when data == NULL or len == 0).
+(def hc-crc32c ((p int) (n int)) -> i64 !ffi (hc-crc32c-update 0 p n))
+
 ;; ---------------------------------------------------------------------------
 ;; C-ABI Exports (Exact Prototypes Matching ext/db_mobile/core/adm_types.h)
 ;; ---------------------------------------------------------------------------
+
+(export-c "adm_hc_crc32c_update_hw" hc-crc32c-update-hw ((crc u32) (data c-ptr) (len i64)) -> u32 :on-error 0)
+(export-c "adm_hc_crc32c_hw" hc-crc32c-hw ((data c-ptr) (len i64)) -> u32 :on-error 0)
+(export-c "adm_crc32c_update" hc-crc32c-update ((crc u32) (data c-ptr) (len u64)) -> u32 :on-error 0)
+(export-c "adm_crc32c" hc-crc32c ((data c-ptr) (len u64)) -> u32 :on-error 0)
 
 (export-c "adm_durability_valid" hc-durability-valid ((mode u32) (cls u32)) -> bool)
 (export-c "adm_edition_id_valid" hc-edition-id-valid ((ed-id c-ptr)) -> bool)

@@ -531,7 +531,6 @@
                           (rc2 (if (fx= (at rc1b 0) 0)
                                  (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                                     (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                                    (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                                                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                                     (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                                     (sh/path-join root "bench/db_mobile/bench_r2_vector.c")
