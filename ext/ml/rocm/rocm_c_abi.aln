@@ -1,0 +1,646 @@
+;;; rocm_c_abi.aln -- Pure-Alien Checked Neutral C-ABI Shared Library Entrypoint.
+;;;
+;;; Exports the checked neutral C-ABI for ROCm 7.0 / HIP (Tier-1, AlienFSM, AlienEmbed,
+;;; AlienServe) with zero .c, .h, .cu, or .cuh files. Links freestanding Typed Alien-S
+;;; leaves (rocm_leaves.o) for unsigned 64-bit span/overlap/FSM validation, uses the
+;;; zero-alloc unified launch path (rocm-launch-begin!/kp/commit/abort!), and enforces
+;;; overflow-safe capacity (up to INT64_MAX), alignment, disjointness, and HIP gridDim limits.
+
+(module rocm_c_abi
+  (import rocm_abi :as rabi)
+  (import rocm_drv :as drv)
+  (export
+    rocm-fsm-apply-mask-fp32 rocm-fsm-apply-mask-fp16 rocm-fsm-apply-mask-bf16
+    rocm-fsm-argmax-fp16
+    rocm-embed-rmsnorm-bf16 rocm-embed-flash-varlen-bf16 rocm-embed-pool-bf16
+    rocm-serve-embed-lookup rocm-serve-rmsnorm rocm-serve-gemv-bf16
+    rocm-serve-decode-attn-bf16)
+
+  ;; ---- Freestanding Typed Alien-S Leaf Bindings (rocm_leaves.o) ----
+  (extern-c leaf-span-valid "rocm_s_span_valid" ((base u64) (off u64) (nbytes u64)) -> i64)
+  (extern-c leaf-span-overlaps "rocm_s_span_overlaps" ((lo1 u64) (hi1 u64) (lo2 u64) (hi2 u64)) -> i64)
+  (extern-c leaf-fsm-validate-dims "rocm_s_fsm_validate_dims"
+            ((batch i64) (vocab i64) (mask-words i64) (logits-cap i64) (mask-cap i64)) -> i64)
+  (extern-c leaf-fsm-validate-ptrs "rocm_s_fsm_validate_ptrs"
+            ((logits-ptr u64) (elem-align i64) (mask-ptr u64)) -> i64)
+
+  ;; ---- Overflow-Safe Span, Capacity, Alignment, Disjointness & Launch Helpers ----
+
+  ;; Overflow-safe positive i64 multiplication capped at 2^59 - 1; returns -1 on non-positive or overflow.
+  (def- safe-mul-i64 ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx<= a 0) (fx<= b 0)) -1)
+      ((fx> a (fx/ 576460752303423487 b)) -1)
+      (t (fx* a b))))
+
+  ;; Casts a fixnum-verified int to i64 after range or (fixnump x) guard.
+  (def- as-i64 ((x any)) -> i64 x)
+
+  ;; Returns t iff element capacity cap (up to INT64_MAX) is non-negative and >= need.
+  (def- cap-ok? ((need i64) (cap int)) -> bool
+    (and (>= cap 0) (>= cap need)))
+
+  ;; Clamps arbitrary i64/BigInt capacity cap into [-1, 2^59 - 1] for fixnum leaf calls.
+  (def- clamp-cap-fx ((cap int)) -> i64
+    (cond
+      ((< cap 0) -1)
+      ((> cap 576460752303423487) 576460752303423487)
+      (t (as-i64 cap))))
+
+  ;; Validates non-null ptr, positive nbytes, unsigned 64-bit wrap via leaf, fixnum range, and alignment.
+  (def- check-span ((ptr int) (nbytes i64) (align i64)) -> i64 (!ffi)
+    (cond
+      ((or (= ptr 0) (fx<= nbytes 0) (fx<= align 0)) (rabi/ROCM-ERR-INVALID))
+      ((not (fx= (leaf-span-valid ptr 0 nbytes) 1)) (rabi/ROCM-ERR-OOB))
+      ((not (fixnump ptr)) (rabi/ROCM-ERR-OOB))
+      ((not (fx= (fxand (as-i64 ptr) (fx- align 1)) 0)) (rabi/ROCM-ERR-ALIGN))
+      (t (rabi/ROCM-OK))))
+
+  ;; Returns t iff validated non-wrapping spans [a, a+al) and [b, b+bl) are disjoint via freestanding leaf.
+  (def- spans-disjoint? ((a int) (al i64) (b int) (bl i64)) -> bool (!ffi)
+    (fx= (leaf-span-overlaps a (+ a al) b (+ b bl)) 0))
+
+  ;; Maps rocm_s_fsm_validate_dims return code to authoritative ROCm error codes.
+  (def- map-fsm-dims-rc ((rc i64)) -> i64
+    (cond
+      ((fx= rc 0) (rabi/ROCM-OK))
+      ((fx= rc -3) (rabi/ROCM-ERR-OOB))
+      (t (rabi/ROCM-ERR-INVALID))))
+
+  ;; Maps rocm_s_fsm_validate_ptrs return code to authoritative ROCm error codes.
+  (def- map-fsm-ptrs-rc ((rc i64)) -> i64
+    (cond
+      ((fx= rc 0) (rabi/ROCM-OK))
+      ((fx= rc -2) (rabi/ROCM-ERR-ALIGN))
+      (t (rabi/ROCM-ERR-INVALID))))
+
+  ;; Returns first non-OK status among two status codes.
+  (def- first-err2 ((r0 i64) (r1 i64)) -> i64
+    (if (fx= r0 (rabi/ROCM-OK)) r1 r0))
+
+  ;; Returns first non-OK status among three status codes.
+  (def- first-err3 ((r0 i64) (r1 i64) (r2 i64)) -> i64
+    (first-err2 (first-err2 r0 r1) r2))
+
+  ;; Returns first non-OK status among five status codes.
+  (def- first-err5 ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)) -> i64
+    (first-err2 (first-err3 r0 r1 r2) (first-err2 r3 r4)))
+
+  ;; Validates FSM mask dimensions, capacities (up to INT64_MAX), pointers, spans, and disjointness.
+  (def- validate-fsm-mask ((d-logits int) (logits-cap int) (elem-bytes i64)
+                           (d-bitmask int) (bitmask-cap int)
+                           (batch i64) (vocab i64) (mask-words i64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= batch 0) (fx> batch 65535)
+           (fx<= vocab 0) (fx> vocab 262144)
+           (fx< mask-words (fxshr (fx+ vocab 31) 5)) (fx> mask-words 8192))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let ((drc (map-fsm-dims-rc (leaf-fsm-validate-dims batch vocab mask-words
+                                                           (clamp-cap-fx logits-cap)
+                                                           (clamp-cap-fx bitmask-cap)))))
+         (if (not (fx= drc (rabi/ROCM-OK)))
+           drc
+           (let ((prc (map-fsm-ptrs-rc (leaf-fsm-validate-ptrs d-logits elem-bytes d-bitmask))))
+             (if (not (fx= prc (rabi/ROCM-OK)))
+               prc
+               (let* ((tot-logits (safe-mul-i64 batch vocab))
+                      (logits-bytes (safe-mul-i64 tot-logits elem-bytes))
+                      (tot-mask (safe-mul-i64 batch mask-words))
+                      (mask-bytes (safe-mul-i64 tot-mask 4)))
+                 (cond
+                   ((or (fx<= logits-bytes 0) (fx<= mask-bytes 0)
+                        (not (cap-ok? tot-logits logits-cap))
+                        (not (cap-ok? tot-mask bitmask-cap)))
+                    (rabi/ROCM-ERR-OOB))
+                   (t
+                    (let ((s-rc (first-err2 (check-span d-logits logits-bytes elem-bytes)
+                                            (check-span d-bitmask mask-bytes 4))))
+                      (cond
+                        ((not (fx= s-rc (rabi/ROCM-OK))) s-rc)
+                        ((not (spans-disjoint? d-logits logits-bytes d-bitmask mask-bytes))
+                         (rabi/ROCM-ERR-OVERLAP))
+                        (t (rabi/ROCM-OK))))))))))))))
+
+  ;; Launches a checked FSM bitmask kernel (slot 8=fp32, 9=fp16, 10=bf16) via zero-alloc path.
+  (def- launch-fsm-mask ((slot i64) (elem-bytes i64) (vec-elems i64)
+                         (d-logits int) (logits-cap int) (d-bitmask int) (bitmask-cap int)
+                         (batch i64) (vocab i64) (mask-words i64) (stream int)) -> i64 (!ffi)
+    (let ((vrc (validate-fsm-mask d-logits logits-cap elem-bytes d-bitmask bitmask-cap
+                                  batch vocab mask-words stream)))
+      (if (not (fx= vrc (rabi/ROCM-OK)))
+        vrc
+        (let* ((st (as-i64 stream))
+               (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-FSM) slot st)))
+          (if (fx<= gs 0)
+            gs
+            (let* ((nvec (fx/ (fx+ vocab (fx- vec-elems 1)) vec-elems))
+                   (bx (fx/ (fx+ nvec 255) 256))
+                   (krc (first-err5 (drv/rocm-kp-u64! gs 0 0 (as-i64 d-logits))
+                                    (drv/rocm-kp-u64! gs 1 8 (as-i64 d-bitmask))
+                                    (drv/rocm-kp-u32! gs 2 16 batch)
+                                    (drv/rocm-kp-u32! gs 3 24 vocab)
+                                    (drv/rocm-kp-u32! gs 4 32 mask-words))))
+              (if (not (fx= krc (rabi/ROCM-OK)))
+                (drv/rocm-launch-abort! gs krc)
+                (drv/rocm-launch-commit! gs 0 slot bx batch 1 256 1 1 0 st))))))))
+
+  ;; ---- Backend Identity & Runtime Control Exports ----
+
+  ;; Returns neutral ROCm backend identifier (2).
+  (def- c-rocm-backend-id () -> i64
+    (rabi/ROCM-BACKEND-ROCM))
+  (export-c "alien_rocm_backend_id" c-rocm-backend-id () -> i32)
+
+  ;; Returns neutral ROCm device type identifier (10).
+  (def- c-rocm-device-type () -> i64
+    (rabi/ROCM-DEVICE-TYPE))
+  (export-c "alien_rocm_device_type" c-rocm-device-type () -> i32)
+
+  ;; Initializes ROCm device dev and enforces ROCm 7.0 version and Wave64 gfx942/gfx950 admission.
+  (def- c-rocm-init-device ((dev i64)) -> i64 (!ffi)
+    (drv/rocm-init-device! dev))
+  (export-c "alien_rocm_init_device" c-rocm-init-device ((dev i32)) -> i32 :on-error -1)
+
+  ;; Returns 1 if stream is actively capturing, 0 if not, or negative error code (zero-alloc).
+  (def- c-rocm-thread-is-capturing ((stream int)) -> i64 (!ffi)
+    (if (not (fixnump stream))
+      (rabi/ROCM-ERR-INVALID)
+      (drv/rocm-thread-is-capturing (as-i64 stream))))
+  (export-c "alien_rocm_thread_is_capturing" c-rocm-thread-is-capturing ((stream c-ptr)) -> i32 :on-error -1)
+
+  ;; ---- AlienFSM Checked C-ABI Exports ----
+
+  ;; Returns AlienFSM GPU backend identifier (2 for ROCm).
+  (def- c-fsm-backend-id () -> i64
+    (rabi/ROCM-BACKEND-ROCM))
+  (export-c "alien_fsm_gpu_backend_id" c-fsm-backend-id () -> i32)
+
+  ;; Applies bitmask to FP32 logits in place with IEEE -Inf.
+  (def rocm-fsm-apply-mask-fp32 ((d-logits int) (logits-cap int) (d-bitmask int) (bitmask-cap int)
+                                 (batch i64) (vocab i64) (mask-words i64) (stream int)) -> i64 (!ffi)
+    (launch-fsm-mask 8 4 4 d-logits logits-cap d-bitmask bitmask-cap batch vocab mask-words stream))
+  (export-c "alien_fsm_gpu_apply_mask_fp32" rocm-fsm-apply-mask-fp32
+            ((d-logits c-ptr) (logits-cap i64) (d-bitmask c-ptr) (bitmask-cap i64)
+             (batch i32) (vocab i32) (mask-words i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Applies bitmask to FP16 logits in place with IEEE -Inf (0xFC00).
+  (def rocm-fsm-apply-mask-fp16 ((d-logits int) (logits-cap int) (d-bitmask int) (bitmask-cap int)
+                                 (batch i64) (vocab i64) (mask-words i64) (stream int)) -> i64 (!ffi)
+    (launch-fsm-mask 9 2 8 d-logits logits-cap d-bitmask bitmask-cap batch vocab mask-words stream))
+  (export-c "alien_fsm_gpu_apply_mask_fp16" rocm-fsm-apply-mask-fp16
+            ((d-logits c-ptr) (logits-cap i64) (d-bitmask c-ptr) (bitmask-cap i64)
+             (batch i32) (vocab i32) (mask-words i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Applies bitmask to BF16 logits in place with IEEE -Inf (0xFF80).
+  (def rocm-fsm-apply-mask-bf16 ((d-logits int) (logits-cap int) (d-bitmask int) (bitmask-cap int)
+                                 (batch i64) (vocab i64) (mask-words i64) (stream int)) -> i64 (!ffi)
+    (launch-fsm-mask 10 2 8 d-logits logits-cap d-bitmask bitmask-cap batch vocab mask-words stream))
+  (export-c "alien_fsm_gpu_apply_mask_bf16" rocm-fsm-apply-mask-bf16
+            ((d-logits c-ptr) (logits-cap i64) (d-bitmask c-ptr) (bitmask-cap i64)
+             (batch i32) (vocab i32) (mask-words i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Runs Wave64 FP16 argmax with deterministic lowest-index tie-breaking via zero-alloc path.
+  (def rocm-fsm-argmax-fp16 ((d-logits int) (logits-cap int) (d-out int) (out-cap int)
+                             (batch i64) (vocab i64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= batch 0) (fx> batch 65535) (fx<= vocab 0) (fx> vocab 262144))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let* ((tot-logits (safe-mul-i64 batch vocab))
+              (logits-bytes (safe-mul-i64 tot-logits 2))
+              (out-bytes (safe-mul-i64 batch 4)))
+         (cond
+           ((or (fx<= logits-bytes 0) (fx<= out-bytes 0)
+                (not (cap-ok? tot-logits logits-cap))
+                (not (cap-ok? batch out-cap)))
+            (rabi/ROCM-ERR-OOB))
+           (t
+            (let ((src (first-err2 (check-span d-logits logits-bytes 2)
+                                   (check-span d-out out-bytes 4))))
+              (cond
+                ((not (fx= src (rabi/ROCM-OK))) src)
+                ((not (spans-disjoint? d-logits logits-bytes d-out out-bytes))
+                 (rabi/ROCM-ERR-OVERLAP))
+                (t
+                 (let* ((st (as-i64 stream))
+                        (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-FSM) 11 st)))
+                   (if (fx<= gs 0)
+                     gs
+                     (let ((krc (first-err2 (first-err2 (drv/rocm-kp-u64! gs 0 0 (as-i64 d-logits))
+                                                        (drv/rocm-kp-u32! gs 1 8 batch))
+                                            (first-err2 (drv/rocm-kp-u32! gs 2 16 vocab)
+                                                        (drv/rocm-kp-u64! gs 3 24 (as-i64 d-out))))))
+                       (if (not (fx= krc (rabi/ROCM-OK)))
+                         (drv/rocm-launch-abort! gs krc)
+                         (drv/rocm-launch-commit! gs 0 11 batch 1 1 256 1 1 0 st))))))))))))))
+  (export-c "alien_fsm_gpu_argmax_fp16" rocm-fsm-argmax-fp16
+            ((d-logits c-ptr) (logits-cap i64) (d-out c-ptr) (out-cap i64)
+             (batch i32) (vocab i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; ---- AlienEmbed Checked C-ABI Exports ----
+
+  ;; Launches Wave64 BF16 RMSNorm for AlienEmbed with capacity, span, overlap, and gridDim validation.
+  (def rocm-embed-rmsnorm-bf16 ((x int) (x-cap int) (gamma int) (w-cap int) (out int) (out-cap int)
+                                (t-rows i64) (d-dim i64) (eps f64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= t-rows 0) (fx> t-rows 16777215)
+           (fx<= d-dim 0) (fx> d-dim 16384))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let* ((tot (safe-mul-i64 t-rows d-dim))
+              (x-bytes (safe-mul-i64 tot 2))
+              (w-bytes (safe-mul-i64 d-dim 2)))
+         (if (or (fx<= x-bytes 0) (fx<= w-bytes 0)
+                 (not (cap-ok? tot x-cap))
+                 (not (cap-ok? d-dim w-cap))
+                 (not (cap-ok? tot out-cap)))
+           (rabi/ROCM-ERR-OOB)
+           (let ((src (first-err3 (check-span x x-bytes 2)
+                                  (check-span gamma w-bytes 2)
+                                  (check-span out x-bytes 2))))
+             (cond
+               ((not (fx= src (rabi/ROCM-OK))) src)
+               ((or (not (spans-disjoint? out x-bytes x x-bytes))
+                    (not (spans-disjoint? out x-bytes gamma w-bytes)))
+                (rabi/ROCM-ERR-OVERLAP))
+               (t
+                (let* ((st (as-i64 stream))
+                       (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-EMBED) 12 st)))
+                  (if (fx<= gs 0)
+                    gs
+                    (let ((krc (first-err2
+                                 (first-err3 (drv/rocm-kp-u64! gs 0 0 (as-i64 x))
+                                             (drv/rocm-kp-u64! gs 1 8 (as-i64 gamma))
+                                             (drv/rocm-kp-u64! gs 2 16 (as-i64 out)))
+                                 (first-err3 (drv/rocm-kp-u32! gs 3 24 t-rows)
+                                             (drv/rocm-kp-u32! gs 4 32 d-dim)
+                                             (drv/rocm-kp-u32! gs 5 40 (f64->f32-bits eps))))))
+                      (if (not (fx= krc (rabi/ROCM-OK)))
+                        (drv/rocm-launch-abort! gs krc)
+                        (drv/rocm-launch-commit! gs 0 12 t-rows 1 1 256 1 1 0 st)))))))))))))
+  (export-c "alien_embed_hip_rmsnorm_bf16" rocm-embed-rmsnorm-bf16
+            ((x c-ptr) (x-cap i64) (gamma c-ptr) (w-cap i64) (out c-ptr) (out-cap i64)
+             (t-rows u32) (d-dim u32) (eps f32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Validates AlienEmbed varlen FlashAttention dimensions, capacities, gridDim, spans, err-flag, causal, and disjointness.
+  (def- validate-embed-flash ((q int) (k int) (v int) (qkv-cap int) (o int) (out-cap int)
+                              (cu-seqlens int) (cu-cap int) (err-flag int)
+                              (b i64) (h i64) (max-seqlen i64) (total-tokens i64)
+                              (d i64) (causal i64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= b 0) (fx> b 65535) (fx<= h 0) (fx> h 65535)
+           (fx<= d 0) (fx> d 128) (fx<= max-seqlen 0) (fx> max-seqlen 268435440)
+           (fx<= total-tokens 0) (fx> total-tokens 2147483647)
+           (fx< causal 0) (fx> causal 1))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let* ((qkv-elems (safe-mul-i64 (safe-mul-i64 total-tokens h) d))
+              (qkv-bytes (safe-mul-i64 qkv-elems 2))
+              (cu-elems (fx+ b 1))
+              (cu-bytes (safe-mul-i64 cu-elems 4)))
+         (if (or (fx<= qkv-bytes 0) (fx<= cu-bytes 0)
+                 (not (cap-ok? qkv-elems qkv-cap))
+                 (not (cap-ok? cu-elems cu-cap))
+                 (not (cap-ok? qkv-elems out-cap)))
+           (rabi/ROCM-ERR-OOB)
+           (let ((src (first-err2
+                        (first-err5 (check-span q qkv-bytes 2)
+                                    (check-span k qkv-bytes 2)
+                                    (check-span v qkv-bytes 2)
+                                    (check-span o qkv-bytes 2)
+                                    (check-span cu-seqlens cu-bytes 4))
+                        (check-span err-flag 4 4))))
+             (cond
+               ((not (fx= src (rabi/ROCM-OK))) src)
+               ((or (not (spans-disjoint? o qkv-bytes q qkv-bytes))
+                    (not (spans-disjoint? o qkv-bytes k qkv-bytes))
+                    (not (spans-disjoint? o qkv-bytes v qkv-bytes))
+                    (not (spans-disjoint? o qkv-bytes cu-seqlens cu-bytes))
+                    (not (spans-disjoint? err-flag 4 q qkv-bytes))
+                    (not (spans-disjoint? err-flag 4 k qkv-bytes))
+                    (not (spans-disjoint? err-flag 4 v qkv-bytes))
+                    (not (spans-disjoint? err-flag 4 o qkv-bytes))
+                    (not (spans-disjoint? err-flag 4 cu-seqlens cu-bytes)))
+                (rabi/ROCM-ERR-OVERLAP))
+               (t (rabi/ROCM-OK)))))))))
+
+  ;; Enqueues 1-block O(B) Wave64 cu_seqlens validator (module 2, slot 15) on stream writing caller-owned err-flag.
+  (def- launch-embed-validate-cu ((cu-seqlens i64) (b i64) (total-tokens i64)
+                                  (max-seqlen i64) (err-flag i64) (st i64)) -> i64 (!ffi)
+    (let ((gs (drv/rocm-launch-begin! (drv/ROCM-MOD-EMBED) 15 st)))
+      (if (fx<= gs 0)
+        gs
+        (let ((krc (first-err5 (drv/rocm-kp-u64! gs 0 0 cu-seqlens)
+                               (drv/rocm-kp-u32! gs 1 8 b)
+                               (drv/rocm-kp-u32! gs 2 16 total-tokens)
+                               (drv/rocm-kp-u32! gs 3 24 max-seqlen)
+                               (drv/rocm-kp-u64! gs 4 32 err-flag))))
+          (if (not (fx= krc (rabi/ROCM-OK)))
+            (drv/rocm-launch-abort! gs krc)
+            (drv/rocm-launch-commit! gs 0 15 1 1 1 64 1 1 0 st))))))
+
+  ;; Launches Wave64 ragged/varlen online-softmax BF16 FlashAttention (head_dim <= 128) with caller-owned err-flag.
+  ;; Callers must pass a dedicated 4-byte device err-flag per independently in-flight call or hipGraph replay
+  ;; (never shared across concurrent host submissions). Because the validator kernel is enqueued before the
+  ;; attention kernel on stream, cu_seqlens and err-flag must remain live until stream/graph completion even
+  ;; if the second launch returns ROCM-ERR-HIP or ROCM-ERR-TAINTED.
+  (def rocm-embed-flash-varlen-bf16 ((q int) (k int) (v int) (qkv-cap int) (o int) (out-cap int)
+                                     (cu-seqlens int) (cu-cap int) (err-flag int)
+                                     (b i64) (h i64) (max-seqlen i64) (total-tokens i64)
+                                     (d i64) (scale f64) (causal i64) (stream int)) -> i64 (!ffi)
+    (let ((vrc (validate-embed-flash q k v qkv-cap o out-cap cu-seqlens cu-cap err-flag
+                                     b h max-seqlen total-tokens d causal stream)))
+      (if (not (fx= vrc (rabi/ROCM-OK)))
+        vrc
+        (let* ((st (as-i64 stream))
+               (d-flag (as-i64 err-flag))
+               (v2rc (launch-embed-validate-cu (as-i64 cu-seqlens) b total-tokens max-seqlen d-flag st)))
+          (if (not (fx= v2rc (rabi/ROCM-OK)))
+            v2rc
+            (let ((gs (drv/rocm-launch-begin! (drv/ROCM-MOD-EMBED) 13 st)))
+              (if (fx<= gs 0)
+                gs
+                (let* ((qblks (fx/ (fx+ max-seqlen 15) 16))
+                       (k0 (first-err5 (drv/rocm-kp-u64! gs 0 0 (as-i64 q))
+                                       (drv/rocm-kp-u64! gs 1 8 (as-i64 k))
+                                       (drv/rocm-kp-u64! gs 2 16 (as-i64 v))
+                                       (drv/rocm-kp-u64! gs 3 24 (as-i64 o))
+                                       (drv/rocm-kp-u64! gs 4 32 (as-i64 cu-seqlens))))
+                       (k1 (first-err5 (drv/rocm-kp-u32! gs 5 40 b)
+                                       (drv/rocm-kp-u32! gs 6 48 h)
+                                       (drv/rocm-kp-u32! gs 7 56 max-seqlen)
+                                       (drv/rocm-kp-u32! gs 8 64 total-tokens)
+                                       (drv/rocm-kp-u32! gs 9 72 d)))
+                       (k2 (first-err3 (drv/rocm-kp-u32! gs 10 80 (f64->f32-bits scale))
+                                       (drv/rocm-kp-u32! gs 11 88 causal)
+                                       (drv/rocm-kp-u64! gs 12 96 d-flag)))
+                       (krc (first-err3 k0 k1 k2)))
+                  (if (not (fx= krc (rabi/ROCM-OK)))
+                    (drv/rocm-launch-abort! gs krc)
+                    (drv/rocm-launch-commit! gs 0 13 qblks h b 256 1 1 0 st))))))))))
+  ;; C-ABI wrapper for alien_embed_hip_flash_varlen_bf16 (16-arg C-ABI limit; uses canonical 1/sqrt(d) scale).
+  (def- c-embed-flash-varlen-bf16 ((q int) (k int) (v int) (qkv-cap int) (o int) (out-cap int)
+                                   (cu-seqlens int) (cu-cap int) (err-flag int)
+                                   (b i64) (h i64) (max-seqlen i64) (total-tokens i64)
+                                   (d i64) (causal i64) (stream int)) -> i64 (!ffi)
+    (let ((scale (if (fx> d 0) (f64/ 1.0 (f64sqrt (f64 d))) 0.0)))
+      (rocm-embed-flash-varlen-bf16 q k v qkv-cap o out-cap cu-seqlens cu-cap err-flag
+                                    b h max-seqlen total-tokens d scale causal stream)))
+  (export-c "alien_embed_hip_flash_varlen_bf16" c-embed-flash-varlen-bf16
+            ((q c-ptr) (k c-ptr) (v c-ptr) (qkv-cap i64) (o c-ptr) (out-cap i64)
+             (cu-seqlens c-ptr) (cu-cap i64) (err-flag c-ptr)
+             (b i32) (h i32) (max-seqlen i32) (total-tokens i32)
+             (d i32) (causal i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Launches Wave64 mean/last/cls L2-normalized pooling over BF16 hidden states with capacity guards.
+  (def rocm-embed-pool-bf16 ((hidden int) (hidden-cap int) (cu-seqlens int) (cu-cap int)
+                             (out int) (out-cap int) (total-tokens i64)
+                             (b i64) (d i64) (mode i64) (l2-norm i64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= total-tokens 0) (fx> total-tokens 2147483647)
+           (fx<= b 0) (fx> b 16777215)
+           (fx<= d 0) (fx> d 16384) (fx< mode 0) (fx> mode 2) (fx< l2-norm 0) (fx> l2-norm 1))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let* ((hid-elems (safe-mul-i64 total-tokens d))
+              (hid-bytes (safe-mul-i64 hid-elems 2))
+              (cu-elems (fx+ b 1))
+              (cu-bytes (safe-mul-i64 cu-elems 4))
+              (out-elems (safe-mul-i64 b d))
+              (out-bytes (safe-mul-i64 out-elems 4)))
+         (if (or (fx<= hid-bytes 0) (fx<= cu-bytes 0) (fx<= out-bytes 0)
+                 (not (cap-ok? hid-elems hidden-cap))
+                 (not (cap-ok? cu-elems cu-cap))
+                 (not (cap-ok? out-elems out-cap)))
+           (rabi/ROCM-ERR-OOB)
+           (let ((src (first-err3 (check-span hidden hid-bytes 2)
+                                  (check-span cu-seqlens cu-bytes 4)
+                                  (check-span out out-bytes 4))))
+             (cond
+               ((not (fx= src (rabi/ROCM-OK))) src)
+               ((or (not (spans-disjoint? out out-bytes hidden hid-bytes))
+                    (not (spans-disjoint? out out-bytes cu-seqlens cu-bytes)))
+                (rabi/ROCM-ERR-OVERLAP))
+               (t
+                (let* ((st (as-i64 stream))
+                       (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-EMBED) 14 st)))
+                  (if (fx<= gs 0)
+                    gs
+                    (let* ((k0 (first-err5 (drv/rocm-kp-u64! gs 0 0 (as-i64 hidden))
+                                           (drv/rocm-kp-u64! gs 1 8 (as-i64 cu-seqlens))
+                                           (drv/rocm-kp-u64! gs 2 16 (as-i64 out))
+                                           (drv/rocm-kp-u32! gs 3 24 total-tokens)
+                                           (drv/rocm-kp-u32! gs 4 32 b)))
+                           (k1 (first-err3 (drv/rocm-kp-u32! gs 5 40 d)
+                                           (drv/rocm-kp-u32! gs 6 48 mode)
+                                           (drv/rocm-kp-u32! gs 7 56 l2-norm)))
+                           (krc (first-err2 k0 k1)))
+                      (if (not (fx= krc (rabi/ROCM-OK)))
+                        (drv/rocm-launch-abort! gs krc)
+                        (drv/rocm-launch-commit! gs 0 14 b 1 1 256 1 1 0 st)))))))))))))
+  (export-c "alien_embed_hip_pool_bf16" rocm-embed-pool-bf16
+            ((hidden c-ptr) (hidden-cap i64) (cu-seqlens c-ptr) (cu-cap i64)
+             (out c-ptr) (out-cap i64) (total-tokens i32)
+             (b i32) (d i32) (mode i32) (l2-norm i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; ---- AlienServe Checked C-ABI Exports ----
+
+  ;; Launches bounds-checked BF16 token embedding lookup with capacity and gridDim guards.
+  (def rocm-serve-embed-lookup ((token-ids int) (ids-cap int) (embed-table int) (table-cap int)
+                                (out int) (out-cap int) (n-tokens i64) (hidden-size i64)
+                                (vocab-size i64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= n-tokens 0) (fx> n-tokens 16777215)
+           (fx<= vocab-size 0) (fx> vocab-size 2147483647)
+           (fx<= hidden-size 0) (fx> hidden-size 16384))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let* ((table-elems (safe-mul-i64 vocab-size hidden-size))
+              (table-bytes (safe-mul-i64 table-elems 2))
+              (ids-bytes (safe-mul-i64 n-tokens 4))
+              (out-elems (safe-mul-i64 n-tokens hidden-size))
+              (out-bytes (safe-mul-i64 out-elems 2)))
+         (if (or (fx<= table-bytes 0) (fx<= ids-bytes 0) (fx<= out-bytes 0)
+                 (not (cap-ok? table-elems table-cap))
+                 (not (cap-ok? n-tokens ids-cap))
+                 (not (cap-ok? out-elems out-cap)))
+           (rabi/ROCM-ERR-OOB)
+           (let ((src (first-err3 (check-span token-ids ids-bytes 4)
+                                  (check-span embed-table table-bytes 2)
+                                  (check-span out out-bytes 2))))
+             (cond
+               ((not (fx= src (rabi/ROCM-OK))) src)
+               ((or (not (spans-disjoint? out out-bytes embed-table table-bytes))
+                    (not (spans-disjoint? out out-bytes token-ids ids-bytes)))
+                (rabi/ROCM-ERR-OVERLAP))
+               (t
+                (let* ((st (as-i64 stream))
+                       (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-SERVE) 16 st)))
+                  (if (fx<= gs 0)
+                    gs
+                    (let ((krc (first-err2
+                                 (first-err3 (drv/rocm-kp-u64! gs 0 0 (as-i64 token-ids))
+                                             (drv/rocm-kp-u64! gs 1 8 (as-i64 embed-table))
+                                             (drv/rocm-kp-u64! gs 2 16 (as-i64 out)))
+                                 (first-err3 (drv/rocm-kp-u32! gs 3 24 n-tokens)
+                                             (drv/rocm-kp-u32! gs 4 32 hidden-size)
+                                             (drv/rocm-kp-u32! gs 5 40 vocab-size)))))
+                      (if (not (fx= krc (rabi/ROCM-OK)))
+                        (drv/rocm-launch-abort! gs krc)
+                        (drv/rocm-launch-commit! gs 0 16 n-tokens 1 1 256 1 1 0 st)))))))))))))
+  (export-c "alien_serve_hip_embed_lookup" rocm-serve-embed-lookup
+            ((token-ids c-ptr) (ids-cap i64) (embed-table c-ptr) (table-cap i64)
+             (out c-ptr) (out-cap i64)
+             (n-tokens i32) (hidden-size i32) (vocab-size i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Launches Wave64 BF16 RMSNorm for AlienServe with capacity and gridDim guards.
+  (def rocm-serve-rmsnorm ((x int) (x-cap int) (w int) (w-cap int) (y int) (out-cap int)
+                           (rows i64) (cols i64) (eps f64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= rows 0) (fx> rows 16777215)
+           (fx<= cols 0) (fx> cols 16384))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let* ((tot (safe-mul-i64 rows cols))
+              (x-bytes (safe-mul-i64 tot 2))
+              (w-bytes (safe-mul-i64 cols 2)))
+         (if (or (fx<= x-bytes 0) (fx<= w-bytes 0)
+                 (not (cap-ok? tot x-cap))
+                 (not (cap-ok? cols w-cap))
+                 (not (cap-ok? tot out-cap)))
+           (rabi/ROCM-ERR-OOB)
+           (let ((src (first-err3 (check-span x x-bytes 2)
+                                  (check-span w w-bytes 2)
+                                  (check-span y x-bytes 2))))
+             (cond
+               ((not (fx= src (rabi/ROCM-OK))) src)
+               ((or (not (spans-disjoint? y x-bytes x x-bytes))
+                    (not (spans-disjoint? y x-bytes w w-bytes)))
+                (rabi/ROCM-ERR-OVERLAP))
+               (t
+                (let* ((st (as-i64 stream))
+                       (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-SERVE) 17 st)))
+                  (if (fx<= gs 0)
+                    gs
+                    (let ((krc (first-err2
+                                 (first-err3 (drv/rocm-kp-u64! gs 0 0 (as-i64 x))
+                                             (drv/rocm-kp-u64! gs 1 8 (as-i64 w))
+                                             (drv/rocm-kp-u64! gs 2 16 (as-i64 y)))
+                                 (first-err3 (drv/rocm-kp-u32! gs 3 24 rows)
+                                             (drv/rocm-kp-u32! gs 4 32 cols)
+                                             (drv/rocm-kp-u32! gs 5 40 (f64->f32-bits eps))))))
+                      (if (not (fx= krc (rabi/ROCM-OK)))
+                        (drv/rocm-launch-abort! gs krc)
+                        (drv/rocm-launch-commit! gs 0 17 rows 1 1 256 1 1 0 st)))))))))))))
+  (export-c "alien_serve_hip_rmsnorm" rocm-serve-rmsnorm
+            ((x c-ptr) (x-cap i64) (w c-ptr) (w-cap i64) (y c-ptr) (out-cap i64)
+             (rows i32) (cols i32) (eps f32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Launches Wave64 vectorized BF16 GEMV (Y[N] = X[K] @ W[N, K]^T) with capacity and gridDim guards.
+  (def rocm-serve-gemv-bf16 ((x int) (x-cap int) (w int) (w-cap int) (y int) (y-cap int)
+                             (n i64) (k i64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= n 0) (fx> (fx/ (fx+ n 3) 4) 16777215)
+           (fx<= k 0) (fx> k 2147483647))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let* ((w-elems (safe-mul-i64 n k))
+              (w-bytes (safe-mul-i64 w-elems 2))
+              (x-bytes (safe-mul-i64 k 2))
+              (y-bytes (safe-mul-i64 n 2)))
+         (if (or (fx<= w-bytes 0) (fx<= x-bytes 0) (fx<= y-bytes 0)
+                 (not (cap-ok? w-elems w-cap))
+                 (not (cap-ok? k x-cap))
+                 (not (cap-ok? n y-cap)))
+           (rabi/ROCM-ERR-OOB)
+           (let ((src (first-err3 (check-span x x-bytes 2)
+                                  (check-span w w-bytes 2)
+                                  (check-span y y-bytes 2))))
+             (cond
+               ((not (fx= src (rabi/ROCM-OK))) src)
+               ((or (not (spans-disjoint? y y-bytes w w-bytes))
+                    (not (spans-disjoint? y y-bytes x x-bytes)))
+                (rabi/ROCM-ERR-OVERLAP))
+               (t
+                (let* ((st (as-i64 stream))
+                       (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-SERVE) 18 st)))
+                  (if (fx<= gs 0)
+                    gs
+                    (let* ((gx (fx/ (fx+ n 3) 4))
+                           (krc (first-err5 (drv/rocm-kp-u64! gs 0 0 (as-i64 x))
+                                            (drv/rocm-kp-u64! gs 1 8 (as-i64 w))
+                                            (drv/rocm-kp-u64! gs 2 16 (as-i64 y))
+                                            (drv/rocm-kp-u32! gs 3 24 n)
+                                            (drv/rocm-kp-u32! gs 4 32 k))))
+                      (if (not (fx= krc (rabi/ROCM-OK)))
+                        (drv/rocm-launch-abort! gs krc)
+                        (drv/rocm-launch-commit! gs 0 18 gx 1 1 256 1 1 0 st)))))))))))))
+  (export-c "alien_serve_hip_gemv_bf16" rocm-serve-gemv-bf16
+            ((x c-ptr) (x-cap i64) (w c-ptr) (w-cap i64) (y c-ptr) (y-cap i64)
+             (n i32) (k i32) (stream c-ptr)) -> i32 :on-error -1)
+
+  ;; Validates AlienServe GQA decode attention dimensions, capacities, gridDim.x <= 16777215, spans, and disjointness.
+  (def- validate-serve-decode ((q int) (q-cap int) (k int) (v int) (kv-cap int)
+                               (o int) (out-cap int)
+                               (b i64) (hq i64) (hkv i64) (sk i64) (d i64) (stream int)) -> i64 (!ffi)
+    (cond
+      ((or (not (fixnump stream)) (fx<= b 0) (fx<= hq 0) (fx<= hkv 0)
+           (not (fx= (fxmod hq hkv) 0)) (fx<= sk 0) (fx> sk 2147483647) (fx<= d 0) (fx> d 128))
+       (rabi/ROCM-ERR-INVALID))
+      (t
+       (let ((gx (safe-mul-i64 b hq)))
+         (if (or (fx<= gx 0) (fx> gx 16777215))
+           (rabi/ROCM-ERR-INVALID)
+           (let* ((q-elems (safe-mul-i64 gx d))
+                  (q-bytes (safe-mul-i64 q-elems 2))
+                  (kv-elems (safe-mul-i64 (safe-mul-i64 (safe-mul-i64 b hkv) sk) d))
+                  (kv-bytes (safe-mul-i64 kv-elems 2)))
+             (if (or (fx<= q-bytes 0) (fx<= kv-bytes 0)
+                     (not (cap-ok? q-elems q-cap))
+                     (not (cap-ok? kv-elems kv-cap))
+                     (not (cap-ok? q-elems out-cap)))
+               (rabi/ROCM-ERR-OOB)
+               (let ((src (first-err2 (first-err2 (check-span q q-bytes 2)
+                                                  (check-span k kv-bytes 2))
+                                      (first-err2 (check-span v kv-bytes 2)
+                                                  (check-span o q-bytes 2)))))
+                 (cond
+                   ((not (fx= src (rabi/ROCM-OK))) src)
+                   ((or (not (spans-disjoint? o q-bytes q q-bytes))
+                        (not (spans-disjoint? o q-bytes k kv-bytes))
+                        (not (spans-disjoint? o q-bytes v kv-bytes)))
+                    (rabi/ROCM-ERR-OVERLAP))
+                   (t (rabi/ROCM-OK)))))))))))
+
+  ;; Launches Wave64 GQA flash-decode attention (BF16) via zero-alloc path.
+  (def rocm-serve-decode-attn-bf16 ((q int) (q-cap int) (k int) (v int) (kv-cap int)
+                                    (o int) (out-cap int)
+                                    (b i64) (hq i64) (hkv i64) (sk i64) (d i64)
+                                    (scale f64) (stream int)) -> i64 (!ffi)
+    (let ((vrc (validate-serve-decode q q-cap k v kv-cap o out-cap b hq hkv sk d stream)))
+      (if (not (fx= vrc (rabi/ROCM-OK)))
+        vrc
+        (let* ((st (as-i64 stream))
+               (gs (drv/rocm-launch-begin! (drv/ROCM-MOD-SERVE) 19 st)))
+          (if (fx<= gs 0)
+            gs
+            (let* ((gx (fx* b hq))
+                   (k0 (first-err5 (drv/rocm-kp-u64! gs 0 0 (as-i64 q))
+                                   (drv/rocm-kp-u64! gs 1 8 (as-i64 k))
+                                   (drv/rocm-kp-u64! gs 2 16 (as-i64 v))
+                                   (drv/rocm-kp-u64! gs 3 24 (as-i64 o))
+                                   (drv/rocm-kp-u32! gs 4 32 b)))
+                   (k1 (first-err5 (drv/rocm-kp-u32! gs 5 40 hq)
+                                   (drv/rocm-kp-u32! gs 6 48 hkv)
+                                   (drv/rocm-kp-u32! gs 7 56 sk)
+                                   (drv/rocm-kp-u32! gs 8 64 d)
+                                   (drv/rocm-kp-u32! gs 9 72 (f64->f32-bits scale))))
+                   (krc (first-err2 k0 k1)))
+              (if (not (fx= krc (rabi/ROCM-OK)))
+                (drv/rocm-launch-abort! gs krc)
+                (drv/rocm-launch-commit! gs 0 19 gx 1 1 256 1 1 0 st))))))))
+  (export-c "alien_serve_hip_decode_attn_bf16" rocm-serve-decode-attn-bf16
+            ((q c-ptr) (q-cap i64) (k c-ptr) (v c-ptr) (kv-cap i64)
+             (o c-ptr) (out-cap i64)
+             (b i32) (hq i32) (hkv i32) (sk i32) (d i32) (scale f32) (stream c-ptr)) -> i32 :on-error -1))

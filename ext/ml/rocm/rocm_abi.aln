@@ -1,0 +1,857 @@
+;;; ext/ml/rocm/rocm_abi.aln -- Pure-Alien ROCm 7.0 / HIP ABI constants, version/arch admission,
+;;; and 96-verb default-deny wire manifest with zero-allocation O(log V) decision trees.
+;;; Compiles cleanly with `--caps none`.
+
+(module rocm_abi
+  (export
+    ROCM-DEVICE-TYPE
+    ROCM-BACKEND-CPU ROCM-BACKEND-CUDA ROCM-BACKEND-ROCM ROCM-BACKEND-METAL ROCM-BACKEND-VULKAN
+    HIP-R-32F HIP-R-64F HIP-R-16F HIP-R-8I HIP-R-16BF
+    HIP-R-8F-E4M3 HIP-R-8F-E5M2 HIP-R-8F-E4M3-FNUZ HIP-R-8F-E5M2-FNUZ
+    HIPBLAS-OP-N HIPBLAS-OP-T HIPBLAS-OP-C
+    HIPBLAS-COMPUTE-16F HIPBLAS-COMPUTE-32F HIPBLAS-COMPUTE-32F-FAST-16F
+    HIPBLAS-COMPUTE-32F-FAST-16BF HIPBLAS-COMPUTE-32F-FAST-TF32
+    HIPBLAS-COMPUTE-64F HIPBLAS-COMPUTE-32I
+    HIPBLAS-GEMM-DEFAULT
+    HIPBLASLT-EPILOGUE-DEFAULT HIPBLASLT-EPILOGUE-RELU HIPBLASLT-EPILOGUE-BIAS
+    HIPBLASLT-EPILOGUE-RELU-BIAS HIPBLASLT-EPILOGUE-GELU HIPBLASLT-EPILOGUE-GELU-BIAS
+    HIP-DEVPROP-MIN-SIZE HIP-DEVPROP-WARPSIZE-OFF HIP-DEVPROP-GCN-ARCH-OFF
+    HIP-LT-ALGO-SIZE HIP-LT-HEUR-SIZE ROCM-WAVE-SIZE
+    ROCM-DISP-DENY ROCM-DISP-CAPTURE ROCM-DISP-EAGER ROCM-DISP-CONTROL ROCM-DISP-CONTAINER
+    ROCM-OK ROCM-ERR-INVALID ROCM-ERR-HIP ROCM-ERR-OOM ROCM-ERR-BUSY ROCM-ERR-OVERLAP
+    ROCM-ERR-UNSUPPORTED ROCM-ERR-INIT ROCM-ERR-DTYPE ROCM-ERR-POISONED
+    ROCM-ERR-CAPTURE-UNPREPARED ROCM-ERR-FORKED ROCM-ERR-TAINTED ROCM-ERR-SPILL
+    ROCM-ERR-CAPTURING ROCM-ERR-OOB ROCM-ERR-ALIGN
+    ROCM-MIN-HIP-VER ROCM-MAX-HIP-VER ROCM-HIPRTC-MAJOR ROCM-HIPRTC-MINOR
+    rocm-hip-ver-ok? rocm-hiprtc-ver-ok? rocm-hipblaslt-ver-ok? rocm-rocblas-ver-ok? rocm-rccl-ver-ok?
+    rocm-arch-admitted? rocm-arch-uses-fnuz?
+    rocm-verb-count rocm-verb-name-at rocm-verb-disp-at rocm-verb-wired-at
+    rocm-manifest-sorted? rocm-verb-lookup rocm-verb-wired? rocm-verb-allowed-in-capture?)
+
+  ;; ---- Device & backend tags ----
+
+  ;; DLPack kDLROCM device type identifier (10).
+  (def ROCM-DEVICE-TYPE () -> i64 10)
+
+  ;; Neutral backend tag for CPU execution.
+  (def ROCM-BACKEND-CPU () -> i64 0)
+
+  ;; Neutral backend tag for CUDA execution.
+  (def ROCM-BACKEND-CUDA () -> i64 1)
+
+  ;; Neutral backend tag for AMD ROCm / HIP execution.
+  (def ROCM-BACKEND-ROCM () -> i64 2)
+
+  ;; Neutral backend tag for Apple Metal execution.
+  (def ROCM-BACKEND-METAL () -> i64 3)
+
+  ;; Neutral backend tag for Vulkan compute execution.
+  (def ROCM-BACKEND-VULKAN () -> i64 4)
+
+  ;; ---- ROCm 7.0 hipDataType constants ----
+
+  ;; hipDataType: IEEE binary32 float (HIP_R_32F).
+  (def HIP-R-32F () -> i64 0)
+
+  ;; hipDataType: IEEE binary64 float (HIP_R_64F).
+  (def HIP-R-64F () -> i64 1)
+
+  ;; hipDataType: IEEE binary16 float (HIP_R_16F).
+  (def HIP-R-16F () -> i64 2)
+
+  ;; hipDataType: signed 8-bit integer (HIP_R_8I).
+  (def HIP-R-8I () -> i64 3)
+
+  ;; hipDataType: bfloat16 (HIP_R_16BF).
+  (def HIP-R-16BF () -> i64 14)
+
+  ;; hipDataType: OCP FP8 E4M3FN (HIP_R_8F_E4M3).
+  (def HIP-R-8F-E4M3 () -> i64 28)
+
+  ;; hipDataType: OCP FP8 E5M2 (HIP_R_8F_E5M2).
+  (def HIP-R-8F-E5M2 () -> i64 29)
+
+  ;; hipDataType: CDNA3 FNUZ FP8 E4M3 (HIP_R_8F_E4M3_FNUZ).
+  (def HIP-R-8F-E4M3-FNUZ () -> i64 1000)
+
+  ;; hipDataType: CDNA3 FNUZ FP8 E5M2 (HIP_R_8F_E5M2_FNUZ).
+  (def HIP-R-8F-E5M2-FNUZ () -> i64 1001)
+
+  ;; ---- ROCm 7.0 hipBLAS / hipBLASLt constants ----
+
+  ;; hipblasOperation_t: non-transposed operand (HIPBLAS_OP_N).
+  (def HIPBLAS-OP-N () -> i64 111)
+
+  ;; hipblasOperation_t: transposed operand (HIPBLAS_OP_T).
+  (def HIPBLAS-OP-T () -> i64 112)
+
+  ;; hipblasOperation_t: conjugate-transposed operand (HIPBLAS_OP_C).
+  (def HIPBLAS-OP-C () -> i64 113)
+
+  ;; hipblasComputeType_t: FP16 accumulation.
+  (def HIPBLAS-COMPUTE-16F () -> i64 0)
+
+  ;; hipblasComputeType_t: FP32 accumulation.
+  (def HIPBLAS-COMPUTE-32F () -> i64 2)
+
+  ;; hipblasComputeType_t: FP32 fast FP16 tensor-core accumulation.
+  (def HIPBLAS-COMPUTE-32F-FAST-16F () -> i64 4)
+
+  ;; hipblasComputeType_t: FP32 fast BF16 tensor-core accumulation.
+  (def HIPBLAS-COMPUTE-32F-FAST-16BF () -> i64 5)
+
+  ;; hipblasComputeType_t: FP32 fast TF32 accumulation.
+  (def HIPBLAS-COMPUTE-32F-FAST-TF32 () -> i64 6)
+
+  ;; hipblasComputeType_t: FP64 accumulation.
+  (def HIPBLAS-COMPUTE-64F () -> i64 7)
+
+  ;; hipblasComputeType_t: INT32 accumulation.
+  (def HIPBLAS-COMPUTE-32I () -> i64 9)
+
+  ;; hipblasGemmAlgo_t: default GEMM algorithm selector (HIPBLAS_GEMM_DEFAULT).
+  (def HIPBLAS-GEMM-DEFAULT () -> i64 160)
+
+  ;; hipblasLtEpilogue_t: identity epilogue.
+  (def HIPBLASLT-EPILOGUE-DEFAULT () -> i64 1)
+
+  ;; hipblasLtEpilogue_t: ReLU activation epilogue.
+  (def HIPBLASLT-EPILOGUE-RELU () -> i64 2)
+
+  ;; hipblasLtEpilogue_t: bias addition epilogue.
+  (def HIPBLASLT-EPILOGUE-BIAS () -> i64 4)
+
+  ;; hipblasLtEpilogue_t: fused ReLU + bias epilogue.
+  (def HIPBLASLT-EPILOGUE-RELU-BIAS () -> i64 6)
+
+  ;; hipblasLtEpilogue_t: GELU activation epilogue.
+  (def HIPBLASLT-EPILOGUE-GELU () -> i64 32)
+
+  ;; hipblasLtEpilogue_t: fused GELU + bias epilogue.
+  (def HIPBLASLT-EPILOGUE-GELU-BIAS () -> i64 36)
+
+  ;; ---- Live-probed ROCm 7.0 struct layout & hardware constants ----
+
+  ;; Minimum size in bytes of hipDeviceProp_tR0600 on ROCm 7.0.
+  (def HIP-DEVPROP-MIN-SIZE () -> i64 1472)
+
+  ;; Byte offset of warpSize in hipDeviceProp_tR0600.
+  (def HIP-DEVPROP-WARPSIZE-OFF () -> i64 308)
+
+  ;; Byte offset of gcnArchName in hipDeviceProp_tR0600.
+  (def HIP-DEVPROP-GCN-ARCH-OFF () -> i64 1160)
+
+  ;; Exact byte size of hipblasLtMatmulAlgo_t on ROCm 7.0.
+  (def HIP-LT-ALGO-SIZE () -> i64 24)
+
+  ;; Exact byte size of hipblasLtMatmulHeuristicResult_t on ROCm 7.0.
+  (def HIP-LT-HEUR-SIZE () -> i64 56)
+
+  ;; Wavefront width on admitted CDNA3/CDNA4 GPUs (gfx942/gfx950).
+  (def ROCM-WAVE-SIZE () -> i64 64)
+
+  ;; ---- Wire verb disposition tags ----
+
+  ;; Verb disposition: absent from manifest (default-deny).
+  (def ROCM-DISP-DENY () -> i64 0)
+
+  ;; Verb disposition: allowed eager and inside active hipGraph capture.
+  (def ROCM-DISP-CAPTURE () -> i64 1)
+
+  ;; Verb disposition: eager-only; refused during active hipGraph capture.
+  (def ROCM-DISP-EAGER () -> i64 2)
+
+  ;; Verb disposition: capture control verb (CGRAPH_BEGIN / CGRAPH_END).
+  (def ROCM-DISP-CONTROL () -> i64 3)
+
+  ;; Verb disposition: container verb (BATCH_* / PLAN_* / EXT_MULTI).
+  (def ROCM-DISP-CONTAINER () -> i64 4)
+
+  ;; ---- Authoritative disjoint ROCm error & status codes (0..-16) ----
+
+  ;; Operation succeeded.
+  (def ROCM-OK () -> i64 0)
+
+  ;; Invalid argument or dimension.
+  (def ROCM-ERR-INVALID () -> i64 -1)
+
+  ;; Underlying HIP / GPU runtime failure.
+  (def ROCM-ERR-HIP () -> i64 -2)
+
+  ;; Device or host memory allocation failed (out of memory).
+  (def ROCM-ERR-OOM () -> i64 -3)
+
+  ;; Resource busy or asynchronous event not ready.
+  (def ROCM-ERR-BUSY () -> i64 -4)
+
+  ;; Overlapping span or conflicting asynchronous memory loan.
+  (def ROCM-ERR-OVERLAP () -> i64 -5)
+
+  ;; Operation, dtype, or epilogue unsupported on this backend.
+  (def ROCM-ERR-UNSUPPORTED () -> i64 -6)
+
+  ;; Backend or runtime library failed initialization.
+  (def ROCM-ERR-INIT () -> i64 -7)
+
+  ;; Unsupported or mismatched tensor data type.
+  (def ROCM-ERR-DTYPE () -> i64 -8)
+
+  ;; Session poisoned after unrecoverable GPU/capture fault.
+  (def ROCM-ERR-POISONED () -> i64 -9)
+
+  ;; Capture-time heuristic or workspace miss (unprepared before capture).
+  (def ROCM-ERR-CAPTURE-UNPREPARED () -> i64 -10)
+
+  ;; Process forked after HIP context initialization.
+  (def ROCM-ERR-FORKED () -> i64 -11)
+
+  ;; Driver state tainted after unrecoverable runtime error.
+  (def ROCM-ERR-TAINTED () -> i64 -12)
+
+  ;; Compiled kernel exceeded zero local-memory spill budget.
+  (def ROCM-ERR-SPILL () -> i64 -13)
+
+  ;; Operation forbidden while stream capture is active.
+  (def ROCM-ERR-CAPTURING () -> i64 -14)
+
+  ;; Buffer capacity or address-range out-of-bounds violation.
+  (def ROCM-ERR-OOB () -> i64 -15)
+
+  ;; Pointer or stride alignment violation.
+  (def ROCM-ERR-ALIGN () -> i64 -16)
+
+  ;; ---- Version & architecture admission validators ----
+
+  ;; Minimum admitted ROCm 7.0.x HIP runtime version.
+  (def ROCM-MIN-HIP-VER () -> i64 70000000)
+
+  ;; Maximum admitted ROCm 7.0.x HIP runtime version (rejects HIP 7.1+).
+  (def ROCM-MAX-HIP-VER () -> i64 70099999)
+
+  ;; Expected hipRTC API compatibility major version on ROCm 7.0.x (NVRTC 9.0 compat).
+  (def ROCM-HIPRTC-MAJOR () -> i64 9)
+
+  ;; Expected hipRTC API compatibility minor version on ROCm 7.0.x (NVRTC 9.0 compat).
+  (def ROCM-HIPRTC-MINOR () -> i64 0)
+
+  ;; Returns t iff HIP runtime version lies in the admitted ROCm 7.0.x window [70000000, 70099999].
+  (def rocm-hip-ver-ok? ((ver i64)) -> bool
+    (and (fx>= ver (ROCM-MIN-HIP-VER)) (fx<= ver (ROCM-MAX-HIP-VER))))
+
+  ;; Returns t iff hipRTC API version is 9.0 (NVRTC compat on ROCm 7.0.x; HIP runtime pins ROCm 7.0.x).
+  (def rocm-hiprtc-ver-ok? ((maj i64) (min i64)) -> bool
+    (and (fx= maj 9) (fx= min 0)))
+
+  ;; Returns t iff hipBLASLt version lies in the admitted ROCm 7.0 window [100000, 199999].
+  (def rocm-hipblaslt-ver-ok? ((ver i64)) -> bool
+    (and (fx>= ver 100000) (fx<= ver 199999)))
+
+  ;; Returns t iff rocBLAS version string starts with the admitted ROCm 7.0 prefix "5.0.".
+  (def rocm-rocblas-ver-ok? ((ver-str str)) -> bool
+    (and (fx>= (len ver-str) 4) (string-eq-at ver-str 0 "5.0.")))
+
+  ;; Returns t iff RCCL version lies in the admitted ROCm 7.0 window [22600, 22699].
+  (def rocm-rccl-ver-ok? ((ver i64)) -> bool
+    (and (fx>= ver 22600) (fx<= ver 22699)))
+
+  ;; Returns t iff gcn-arch equals prefix or starts with prefix followed by ':' (58).
+  (def- arch-prefix-ok? ((gcn-arch str) (prefix str)) -> bool
+    (let ((na (len gcn-arch))
+          (np (len prefix)))
+      (and (fx>= na np)
+           (string-eq-at gcn-arch 0 prefix)
+           (or (fx= na np) (fx= (byte gcn-arch np) 58)))))
+
+  ;; Returns t iff gcn-arch is gfx942 or gfx950 (with optional :features) and warp-size == 64.
+  (def rocm-arch-admitted? ((gcn-arch str) (warp-size i64)) -> bool
+    (and (fx= warp-size (ROCM-WAVE-SIZE))
+         (or (arch-prefix-ok? gcn-arch "gfx942")
+             (arch-prefix-ok? gcn-arch "gfx950"))))
+
+  ;; Returns t iff gcn-arch requires CDNA3 FNUZ FP8 encoding (gfx942 -> t, gfx950 -> nil).
+  (def rocm-arch-uses-fnuz? ((gcn-arch str)) -> bool
+    (arch-prefix-ok? gcn-arch "gfx942"))
+
+  ;; ---- Zero-allocation O(log V) 96-verb decision trees ----
+
+  ;; Tail-recursive lexicographical byte comparison returning -1 (a < b), 0 (a == b), or 1 (a > b).
+  (def- str-cmp-at ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) 0)
+      ((fx>= i na) -1)
+      ((fx>= i nb) 1)
+      (t
+       (let ((ca (byte a i))
+             (cb (byte b i)))
+         (cond
+           ((fx< ca cb) -1)
+           ((fx> ca cb) 1)
+           (t (str-cmp-at a b (fx+ i 1) na nb)))))))
+
+  ;; Lexicographical byte comparison wrapper over two strings.
+  (def- str-cmp ((a str) (b str)) -> i64
+    (str-cmp-at a b 0 (len a) (len b)))
+
+  ;; Balanced BST lookup for verb indices 0..11, returning index or -1.
+  (def- verb-idx-0-11 ((v str)) -> i64
+    (let ((c (str-cmp v "BLOB_ALLOC")))
+      (cond
+        ((fx= c 0) 5)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "BATCH_INLINE")))
+           (cond
+             ((fx= c1 0) 2)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "ARANGE")))
+                (cond ((fx= c2 0) 1) ((fx< c2 0) (if (fx= (str-cmp v "ALLOC") 0) 0 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "BATCH_RUN")))
+                (cond ((fx= c2 0) 3) ((fx> c2 0) (if (fx= (str-cmp v "BLOB_ACK") 0) 4 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "CAST")))
+           (cond
+             ((fx= c1 0) 8)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "BMM")))
+                (cond ((fx= c2 0) 6) ((fx> c2 0) (if (fx= (str-cmp v "BMM_EX") 0) 7 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "CGRAPH_END")))
+                (cond
+                  ((fx= c2 0) 10)
+                  ((fx< c2 0) (if (fx= (str-cmp v "CGRAPH_BEGIN") 0) 9 -1))
+                  (t (if (fx= (str-cmp v "CGRAPH_FREE") 0) 11 -1)))))))))))
+
+  ;; Balanced BST lookup for verb indices 12..23, returning index or -1.
+  (def- verb-idx-12-23 ((v str)) -> i64
+    (let ((c (str-cmp v "CUDA_BF16_GEMV")))
+      (cond
+        ((fx= c 0) 17)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "CONCAT2")))
+           (cond
+             ((fx= c1 0) 14)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "CGRAPH_RUN")))
+                (cond ((fx= c2 0) 12) ((fx> c2 0) (if (fx= (str-cmp v "CGRAPH_RUN_MANY") 0) 13 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "COPY_STRIDED")))
+                (cond ((fx= c2 0) 15) ((fx> c2 0) (if (fx= (str-cmp v "CUDA_BF16_GATE_UP_SWIGLU") 0) 16 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "CUDA_REDUCE_ROW_F32")))
+           (cond
+             ((fx= c1 0) 20)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "CUDA_COPY_STRIDED_F32")))
+                (cond ((fx= c2 0) 18) ((fx> c2 0) (if (fx= (str-cmp v "CUDA_COPY_STRIDED_INTO_F32") 0) 19 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "CUDA_SOFTMAX_ROW_F32")))
+                (cond
+                  ((fx= c2 0) 22)
+                  ((fx< c2 0) (if (fx= (str-cmp v "CUDA_RMS_NORM_RESIDUAL") 0) 21 -1))
+                  (t (if (fx= (str-cmp v "CUDA_TRIL_MASK") 0) 23 -1)))))))))))
+
+  ;; Balanced BST lookup for verb indices 24..35, returning index or -1.
+  (def- verb-idx-24-35 ((v str)) -> i64
+    (let ((c (str-cmp v "CU_POOL_TRIM")))
+      (cond
+        ((fx= c 0) 29)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "CUDA_VEC_UNARY")))
+           (cond
+             ((fx= c1 0) 26)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "CUDA_VEC_BCAST")))
+                (cond ((fx= c2 0) 24) ((fx> c2 0) (if (fx= (str-cmp v "CUDA_VEC_BIN") 0) 25 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "CU_POOL_CAP")))
+                (cond ((fx= c2 0) 27) ((fx> c2 0) (if (fx= (str-cmp v "CU_POOL_STATS") 0) 28 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "DIST_BARRIER")))
+           (cond
+             ((fx= c1 0) 32)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "DIST_ALLGATHER")))
+                (cond ((fx= c2 0) 30) ((fx> c2 0) (if (fx= (str-cmp v "DIST_ALLREDUCE") 0) 31 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "DIST_DESTROY")))
+                (cond
+                  ((fx= c2 0) 34)
+                  ((fx< c2 0) (if (fx= (str-cmp v "DIST_BROADCAST") 0) 33 -1))
+                  (t (if (fx= (str-cmp v "DIST_INIT") 0) 35 -1)))))))))))
+
+  ;; Balanced BST lookup for verb indices 36..47, returning index or -1.
+  (def- verb-idx-36-47 ((v str)) -> i64
+    (let ((c (str-cmp v "EPOCH_POP")))
+      (cond
+        ((fx= c 0) 41)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "DOWNLOAD_INLINE")))
+           (cond
+             ((fx= c1 0) 38)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "DIST_REDUCESCATTER")))
+                (cond ((fx= c2 0) 36) ((fx> c2 0) (if (fx= (str-cmp v "DOWNLOAD") 0) 37 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "DOWNLOAD_MULTI")))
+                (cond ((fx= c2 0) 39) ((fx> c2 0) (if (fx= (str-cmp v "EPOCH_KEEP") 0) 40 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "EVENT_ELAPSED_MS")))
+           (cond
+             ((fx= c1 0) 44)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "EPOCH_PUSH")))
+                (cond ((fx= c2 0) 42) ((fx> c2 0) (if (fx= (str-cmp v "EVENT_CREATE") 0) 43 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "EVENT_RECORD")))
+                (cond
+                  ((fx= c2 0) 46)
+                  ((fx< c2 0) (if (fx= (str-cmp v "EVENT_FREE") 0) 45 -1))
+                  (t (if (fx= (str-cmp v "EVENT_SYNC") 0) 47 -1)))))))))))
+
+  ;; Balanced BST lookup for verb indices 48..59, returning index or -1.
+  (def- verb-idx-48-59 ((v str)) -> i64
+    (let ((c (str-cmp v "FILL")))
+      (cond
+        ((fx= c 0) 53)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "EW_TERNARY")))
+           (cond
+             ((fx= c1 0) 50)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "EW_BINARY")))
+                (cond ((fx= c2 0) 48) ((fx> c2 0) (if (fx= (str-cmp v "EW_CHAIN") 0) 49 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "EW_UNARY")))
+                (cond ((fx= c2 0) 51) ((fx> c2 0) (if (fx= (str-cmp v "EXT_MULTI") 0) 52 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "FP8_LT_PREPARE")))
+           (cond
+             ((fx= c1 0) 56)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "FLASH_ATTN_FWD")))
+                (cond ((fx= c2 0) 54) ((fx> c2 0) (if (fx= (str-cmp v "FP8_LT_GEMM") 0) 55 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "FP8_RESIDUAL_RMSNORM_BF16")))
+                (cond
+                  ((fx= c2 0) 58)
+                  ((fx< c2 0) (if (fx= (str-cmp v "FP8_QUANT_BF16") 0) 57 -1))
+                  (t (if (fx= (str-cmp v "FP8_SWIGLU_BF16") 0) 59 -1)))))))))))
+
+  ;; Balanced BST lookup for verb indices 60..71, returning index or -1.
+  (def- verb-idx-60-71 ((v str)) -> i64
+    (let ((c (str-cmp v "INFO")))
+      (cond
+        ((fx= c 0) 65)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "GEMM")))
+           (cond
+             ((fx= c1 0) 62)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "FREE")))
+                (cond ((fx= c2 0) 60) ((fx> c2 0) (if (fx= (str-cmp v "GATHER") 0) 61 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "GEMM_EPI")))
+                (cond ((fx= c2 0) 63) ((fx> c2 0) (if (fx= (str-cmp v "GEMV_ROWS") 0) 64 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "PLAN_CG_PATCH")))
+           (cond
+             ((fx= c1 0) 68)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "LAYERNORM_FWD")))
+                (cond ((fx= c2 0) 66) ((fx> c2 0) (if (fx= (str-cmp v "PING") 0) 67 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "PLAN_CREATE_INLINE")))
+                (cond
+                  ((fx= c2 0) 70)
+                  ((fx< c2 0) (if (fx= (str-cmp v "PLAN_CREATE") 0) 69 -1))
+                  (t (if (fx= (str-cmp v "PLAN_FREE") 0) 71 -1)))))))))))
+
+  ;; Balanced BST lookup for verb indices 72..83, returning index or -1.
+  (def- verb-idx-72-83 ((v str)) -> i64
+    (let ((c (str-cmp v "SET_DETERMINISTIC")))
+      (cond
+        ((fx= c 0) 77)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "REDUCE_AXIS")))
+           (cond
+             ((fx= c1 0) 74)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "PLAN_INFO")))
+                (cond ((fx= c2 0) 72) ((fx> c2 0) (if (fx= (str-cmp v "PLAN_RUN") 0) 73 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "RESET_PEAK")))
+                (cond ((fx= c2 0) 75) ((fx> c2 0) (if (fx= (str-cmp v "SCATTER_ADD") 0) 76 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "SHUTDOWN")))
+           (cond
+             ((fx= c1 0) 80)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "SET_PLAN_CGRAPH")))
+                (cond ((fx= c2 0) 78) ((fx> c2 0) (if (fx= (str-cmp v "SET_TF32") 0) 79 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "STREAM_CREATE")))
+                (cond
+                  ((fx= c2 0) 82)
+                  ((fx< c2 0) (if (fx= (str-cmp v "SLOT_INFO") 0) 81 -1))
+                  (t (if (fx= (str-cmp v "STREAM_FREE") 0) 83 -1)))))))))))
+
+  ;; Balanced BST lookup for verb indices 84..95, returning index or -1.
+  (def- verb-idx-84-95 ((v str)) -> i64
+    (let ((c (str-cmp v "UPLOAD")))
+      (cond
+        ((fx= c 0) 89)
+        ((fx< c 0)
+         (let ((c1 (str-cmp v "STREAM_SYNC")))
+           (cond
+             ((fx= c1 0) 86)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "STREAM_GET")))
+                (cond ((fx= c2 0) 84) ((fx> c2 0) (if (fx= (str-cmp v "STREAM_SET") 0) 85 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "STREAM_WAIT_EVENT")))
+                (cond ((fx= c2 0) 87) ((fx> c2 0) (if (fx= (str-cmp v "SYNC") 0) 88 -1)) (t -1)))))))
+        (t
+         (let ((c1 (str-cmp v "UPLOAD_MULTI_INTO")))
+           (cond
+             ((fx= c1 0) 92)
+             ((fx< c1 0)
+              (let ((c2 (str-cmp v "UPLOAD_INLINE")))
+                (cond ((fx= c2 0) 90) ((fx> c2 0) (if (fx= (str-cmp v "UPLOAD_MULTI") 0) 91 -1)) (t -1))))
+             (t
+              (let ((c2 (str-cmp v "XFORM_ROPE_FWD")))
+                (cond
+                  ((fx= c2 0) 94)
+                  ((fx< c2 0) (if (fx= (str-cmp v "XFORM_NORM_FWD") 0) 93 -1))
+                  (t (if (fx= (str-cmp v "XFORM_SWIGLU_FWD") 0) 95 -1)))))))))))
+
+  ;; Balanced BST dispatch for verb indices 0..47, returning index or -1.
+  (def- verb-idx-0-47 ((v str)) -> i64
+    (cond
+      ((fx< (str-cmp v "CUDA_VEC_BCAST") 0)
+       (if (fx< (str-cmp v "CGRAPH_RUN") 0)
+         (verb-idx-0-11 v)
+         (verb-idx-12-23 v)))
+      ((fx< (str-cmp v "DIST_REDUCESCATTER") 0) (verb-idx-24-35 v))
+      (t (verb-idx-36-47 v))))
+
+  ;; Balanced BST dispatch for verb indices 48..95, returning index or -1.
+  (def- verb-idx-48-95 ((v str)) -> i64
+    (cond
+      ((fx< (str-cmp v "PLAN_INFO") 0)
+       (if (fx< (str-cmp v "FREE") 0)
+         (verb-idx-48-59 v)
+         (verb-idx-60-71 v)))
+      ((fx< (str-cmp v "STREAM_GET") 0) (verb-idx-72-83 v))
+      (t (verb-idx-84-95 v))))
+
+  ;; Zero-allocation O(log V) lookup returning manifest index 0..95 or -1 if absent.
+  (def- verb-idx ((v str)) -> i64
+    (if (fx< (str-cmp v "EW_BINARY") 0)
+      (verb-idx-0-47 v)
+      (verb-idx-48-95 v)))
+
+  ;; Returns manifest verb name for indices 0..23 via balanced binary splits (depth <= 7 overall).
+  (def- verb-name-0-23 ((idx i64)) -> str
+    (cond
+      ((fx< idx 12)
+       (cond
+         ((fx< idx 6)
+          (cond
+            ((fx< idx 3)
+             (cond
+               ((fx< idx 1) "ALLOC")
+               ((fx< idx 2) "ARANGE")
+               (t "BATCH_INLINE")))
+            ((fx< idx 4) "BATCH_RUN")
+            ((fx< idx 5) "BLOB_ACK")
+            (t "BLOB_ALLOC")))
+         ((fx< idx 9)
+          (cond
+            ((fx< idx 7) "BMM")
+            ((fx< idx 8) "BMM_EX")
+            (t "CAST")))
+         ((fx< idx 10) "CGRAPH_BEGIN")
+         ((fx< idx 11) "CGRAPH_END")
+         (t "CGRAPH_FREE")))
+      ((fx< idx 18)
+       (cond
+         ((fx< idx 15)
+          (cond
+            ((fx< idx 13) "CGRAPH_RUN")
+            ((fx< idx 14) "CGRAPH_RUN_MANY")
+            (t "CONCAT2")))
+         ((fx< idx 16) "COPY_STRIDED")
+         ((fx< idx 17) "CUDA_BF16_GATE_UP_SWIGLU")
+         (t "CUDA_BF16_GEMV")))
+      ((fx< idx 21)
+       (cond
+         ((fx< idx 19) "CUDA_COPY_STRIDED_F32")
+         ((fx< idx 20) "CUDA_COPY_STRIDED_INTO_F32")
+         (t "CUDA_REDUCE_ROW_F32")))
+      ((fx< idx 22) "CUDA_RMS_NORM_RESIDUAL")
+      ((fx< idx 23) "CUDA_SOFTMAX_ROW_F32")
+      (t "CUDA_TRIL_MASK")))
+
+  ;; Returns manifest verb name for indices 24..47 via balanced binary splits (depth <= 7 overall).
+  (def- verb-name-24-47 ((idx i64)) -> str
+    (cond
+      ((fx< idx 36)
+       (cond
+         ((fx< idx 30)
+          (cond
+            ((fx< idx 27)
+             (cond
+               ((fx< idx 25) "CUDA_VEC_BCAST")
+               ((fx< idx 26) "CUDA_VEC_BIN")
+               (t "CUDA_VEC_UNARY")))
+            ((fx< idx 28) "CU_POOL_CAP")
+            ((fx< idx 29) "CU_POOL_STATS")
+            (t "CU_POOL_TRIM")))
+         ((fx< idx 33)
+          (cond
+            ((fx< idx 31) "DIST_ALLGATHER")
+            ((fx< idx 32) "DIST_ALLREDUCE")
+            (t "DIST_BARRIER")))
+         ((fx< idx 34) "DIST_BROADCAST")
+         ((fx< idx 35) "DIST_DESTROY")
+         (t "DIST_INIT")))
+      ((fx< idx 42)
+       (cond
+         ((fx< idx 39)
+          (cond
+            ((fx< idx 37) "DIST_REDUCESCATTER")
+            ((fx< idx 38) "DOWNLOAD")
+            (t "DOWNLOAD_INLINE")))
+         ((fx< idx 40) "DOWNLOAD_MULTI")
+         ((fx< idx 41) "EPOCH_KEEP")
+         (t "EPOCH_POP")))
+      ((fx< idx 45)
+       (cond
+         ((fx< idx 43) "EPOCH_PUSH")
+         ((fx< idx 44) "EVENT_CREATE")
+         (t "EVENT_ELAPSED_MS")))
+      ((fx< idx 46) "EVENT_FREE")
+      ((fx< idx 47) "EVENT_RECORD")
+      (t "EVENT_SYNC")))
+
+  ;; Returns manifest verb name for indices 48..71 via balanced binary splits (depth <= 7 overall).
+  (def- verb-name-48-71 ((idx i64)) -> str
+    (cond
+      ((fx< idx 60)
+       (cond
+         ((fx< idx 54)
+          (cond
+            ((fx< idx 51)
+             (cond
+               ((fx< idx 49) "EW_BINARY")
+               ((fx< idx 50) "EW_CHAIN")
+               (t "EW_TERNARY")))
+            ((fx< idx 52) "EW_UNARY")
+            ((fx< idx 53) "EXT_MULTI")
+            (t "FILL")))
+         ((fx< idx 57)
+          (cond
+            ((fx< idx 55) "FLASH_ATTN_FWD")
+            ((fx< idx 56) "FP8_LT_GEMM")
+            (t "FP8_LT_PREPARE")))
+         ((fx< idx 58) "FP8_QUANT_BF16")
+         ((fx< idx 59) "FP8_RESIDUAL_RMSNORM_BF16")
+         (t "FP8_SWIGLU_BF16")))
+      ((fx< idx 66)
+       (cond
+         ((fx< idx 63)
+          (cond
+            ((fx< idx 61) "FREE")
+            ((fx< idx 62) "GATHER")
+            (t "GEMM")))
+         ((fx< idx 64) "GEMM_EPI")
+         ((fx< idx 65) "GEMV_ROWS")
+         (t "INFO")))
+      ((fx< idx 69)
+       (cond
+         ((fx< idx 67) "LAYERNORM_FWD")
+         ((fx< idx 68) "PING")
+         (t "PLAN_CG_PATCH")))
+      ((fx< idx 70) "PLAN_CREATE")
+      ((fx< idx 71) "PLAN_CREATE_INLINE")
+      (t "PLAN_FREE")))
+
+  ;; Returns manifest verb name for indices 72..95 via balanced binary splits (depth <= 7 overall).
+  (def- verb-name-72-95 ((idx i64)) -> str
+    (cond
+      ((fx< idx 84)
+       (cond
+         ((fx< idx 78)
+          (cond
+            ((fx< idx 75)
+             (cond
+               ((fx< idx 73) "PLAN_INFO")
+               ((fx< idx 74) "PLAN_RUN")
+               (t "REDUCE_AXIS")))
+            ((fx< idx 76) "RESET_PEAK")
+            ((fx< idx 77) "SCATTER_ADD")
+            (t "SET_DETERMINISTIC")))
+         ((fx< idx 81)
+          (cond
+            ((fx< idx 79) "SET_PLAN_CGRAPH")
+            ((fx< idx 80) "SET_TF32")
+            (t "SHUTDOWN")))
+         ((fx< idx 82) "SLOT_INFO")
+         ((fx< idx 83) "STREAM_CREATE")
+         (t "STREAM_FREE")))
+      ((fx< idx 90)
+       (cond
+         ((fx< idx 87)
+          (cond
+            ((fx< idx 85) "STREAM_GET")
+            ((fx< idx 86) "STREAM_SET")
+            (t "STREAM_SYNC")))
+         ((fx< idx 88) "STREAM_WAIT_EVENT")
+         ((fx< idx 89) "SYNC")
+         (t "UPLOAD")))
+      ((fx< idx 93)
+       (cond
+         ((fx< idx 91) "UPLOAD_INLINE")
+         ((fx< idx 92) "UPLOAD_MULTI")
+         (t "UPLOAD_MULTI_INTO")))
+      ((fx< idx 94) "XFORM_NORM_FWD")
+      ((fx< idx 95) "XFORM_ROPE_FWD")
+      (t "XFORM_SWIGLU_FWD")))
+
+  ;; Returns the manifest verb name at index 0..95, or "" if out of range.
+  (def rocm-verb-name-at ((idx i64)) -> str
+    (cond
+      ((or (fx< idx 0) (fx>= idx 96)) "")
+      ((fx< idx 48)
+       (if (fx< idx 24) (verb-name-0-23 idx) (verb-name-24-47 idx)))
+      (t
+       (if (fx< idx 72) (verb-name-48-71 idx) (verb-name-72-95 idx)))))
+
+  ;; Balanced fx</fx= disposition lookup for indices 0..47 (1=CAPTURE, 2=EAGER, 3=CONTROL, 4=CONTAINER).
+  (def- verb-disp-0-47 ((idx i64)) -> i64
+    (cond
+      ((fx< idx 24)
+       (cond
+         ((fx< idx 12)
+          (cond
+            ((fx< idx 6)
+             (cond
+               ((fx< idx 2) 1)
+               ((fx< idx 4) 4)
+               (t 2)))
+            ((fx< idx 9) 1)
+            ((fx< idx 11) 3)
+            (t 2)))
+         ((fx< idx 14) 2)
+         (t 1)))
+      ((fx< idx 40)
+       (cond
+         ((fx< idx 27) 1)
+         ((fx= idx 28) 1)
+         (t 2)))
+      ((fx< idx 43) (if (fx= idx 41) 2 1))
+      ((fx= idx 46) 1)
+      (t 2)))
+
+  ;; Balanced fx</fx= disposition lookup for indices 48..95 (1=CAPTURE, 2=EAGER, 3=CONTROL, 4=CONTAINER).
+  (def- verb-disp-48-95 ((idx i64)) -> i64
+    (cond
+      ((fx< idx 72)
+       (cond
+         ((fx< idx 60)
+          (cond
+            ((fx< idx 52) 1)
+            ((fx= idx 52) 4)
+            ((fx= idx 56) 2)
+            (t 1)))
+         ((fx< idx 68) (if (fx= idx 60) 2 1))
+         ((or (fx= idx 69) (fx= idx 70)) 4)
+         (t 2)))
+      ((fx< idx 84)
+       (cond
+         ((fx< idx 76)
+          (cond
+            ((fx= idx 73) 4)
+            ((fx= idx 74) 1)
+            (t 2)))
+         ((or (fx= idx 76) (fx= idx 81)) 1)
+         (t 2)))
+      ((fx< idx 93) (if (or (fx= idx 85) (fx= idx 87)) 1 2))
+      (t 1)))
+
+  ;; Returns the ROCM-DISP-* tag for manifest index 0..95 without heap allocation.
+  (def rocm-verb-disp-at ((idx i64)) -> i64
+    (cond
+      ((or (fx< idx 0) (fx>= idx 96)) (ROCM-DISP-DENY))
+      ((fx< idx 48) (verb-disp-0-47 idx))
+      (t (verb-disp-48-95 idx))))
+
+  ;; Balanced fx</fx= wired status lookup for indices 0..47.
+  (def- verb-wired-0-47 ((idx i64)) -> bool
+    (cond
+      ((fx< idx 24)
+       (if (fx< idx 9)
+         (or (fx= idx 0) (fx= idx 6))
+         (fx< idx 14)))
+      ((fx< idx 37) (fx>= idx 27))
+      (t (and (fx>= idx 40) (fx< idx 43)))))
+
+  ;; Balanced fx</fx= wired status lookup for indices 48..95 (depth <= 6 overall).
+  (def- verb-wired-48-95 ((idx i64)) -> bool
+    (cond
+      ((fx< idx 72)
+       (cond
+         ((fx< idx 60) nil)
+         ((fx< idx 65) (or (fx= idx 60) (fx= idx 62)))
+         (t (or (fx= idx 65) (fx= idx 67)))))
+      ((fx< idx 84)
+       (if (fx< idx 77)
+         (fx= idx 75)
+         (fx< idx 82)))
+      (t (fx= idx 88))))
+
+  ;; Reports the Wave 1 manifest-planned live-vs-deferred table at index 0..95 (server RPC dispatcher wiring is Wave 2).
+  (def rocm-verb-wired-at ((idx i64)) -> bool
+    (cond
+      ((or (fx< idx 0) (fx>= idx 96)) nil)
+      ((fx< idx 48) (verb-wired-0-47 idx))
+      (t (verb-wired-48-95 idx))))
+
+  ;; Returns the exact number of verbs in the authoritative ROCm wire manifest (96).
+  (def rocm-verb-count () -> i64 96)
+
+  ;; Tail-recursive helper verifying strict lexicographical ordering across rocm-verb-name-at[i..95].
+  (def- manifest-sorted-loop ((i i64)) -> bool
+    (if (fx>= i 95)
+      (fx> (len (rocm-verb-name-at 95)) 0)
+      (let ((a (rocm-verb-name-at i))
+            (b (rocm-verb-name-at (fx+ i 1))))
+        (if (and (fx> (len a) 0) (fx< (str-cmp a b) 0))
+          (manifest-sorted-loop (fx+ i 1))
+          nil))))
+
+  ;; Returns t iff all 96 verbs in the manifest are non-empty and strictly sorted lexicographically.
+  (def rocm-manifest-sorted? () -> bool
+    (manifest-sorted-loop 0))
+
+  ;; Looks up verb in O(log V) time with zero heap allocation, returning its ROCM-DISP-* tag or 0.
+  (def rocm-verb-lookup ((verb str)) -> i64
+    (if (fx= (len verb) 0)
+      (ROCM-DISP-DENY)
+      (let ((idx (verb-idx verb)))
+        (if (fx< idx 0)
+          (ROCM-DISP-DENY)
+          (rocm-verb-disp-at idx)))))
+
+  ;; Reports the Wave 1 manifest-planned live-vs-deferred table for verb (server RPC dispatcher wiring is Wave 2; zero-alloc).
+  (def rocm-verb-wired? ((verb str)) -> bool
+    (if (fx= (len verb) 0)
+      nil
+      (let ((idx (verb-idx verb)))
+        (and (fx>= idx 0) (rocm-verb-wired-at idx)))))
+
+  ;; Returns t iff verb is permitted while an active hipGraph stream capture is in progress.
+  (def rocm-verb-allowed-in-capture? ((verb str)) -> bool
+    (let ((disp (rocm-verb-lookup verb)))
+      (and (not (fx= disp (ROCM-DISP-DENY)))
+           (not (fx= disp (ROCM-DISP-EAGER)))))))
