@@ -290,7 +290,7 @@
 
   ;; Pass-4: pre-tags CALL_SWITCH (op=22 -> 86 pair-loop / 150 sep-loop) and PEEK_SET+CALL_SWITCH (op=54 -> 118 sep-loop)
   ;; so all flat list/map loops enter via ONE single call site in case 22 with ZERO overhead on Arith or other grammars.
-  (def- fuse-loop-entries ((code !i32-vec) (pc i64) (end i64)) -> i32-vec
+  (def- fuse-loop-entries ((code !i32-vec) (pc i64) (end i64)) -> !i32-vec
     (if (fx>= pc end) code
       (let* ((op (i32-vec-ref code pc))
              (ca (i32-vec-ref code (fx+ pc 1)))
@@ -319,6 +319,146 @@
            (fuse-loop-entries (i32-vec-set code pc 86) (fx+ pc 4) end))
           (t (fuse-loop-entries code (fx+ pc 4) end))))))
 
+  ;; Compact 4-field instruction check helper keeping lr2 fusion Wasm32 code size tiny.
+  (def- lr2-eq4? ((code &i32-vec) (pc i64) (op i64) (a i64) (b i64) (c i64)) -> bool
+    (and (fx= (i32-vec-ref code pc) op) (fx= (i32-vec-ref code (fx+ pc 1)) a)
+         (fx= (i32-vec-ref code (fx+ pc 2)) b) (fx= (i32-vec-ref code (fx+ pc 3)) c)))
+
+  ;; Verifies an atom LUT mlb maps only u-ch -> unary, o-ch -> group(add-pc), and [lo..hi] -> leaf; join-pc < 0 checks RET mode.
+  ;; pk0 = lo:8 | hi:8 | lcid:10 | uch:8 | ucid:10 | och:8 | cch:8 (same 60-bit packing as flr-fast-loop c0).
+  (def- lr2-check-lut? ((code &i32-vec) (luts &i32-vec) (end i64) (mlb i64) (u-lb i64) (add-pc i64)
+                        (join-pc i64) (leaf-op i64) (pk0 i64) (b i64)) -> bool
+    (if (fx>= b 256) t
+      (let* ((tpc (i32-vec-ref luts (fx+ mlb b))) (is-ret (fx< join-pc 0))
+             (lo (fxand pk0 255)) (hi (fxand (fxshr pk0 8) 255)) (lcid (fxand (fxshr pk0 16) 1023))
+             (u-ch (fxand (fxshr pk0 26) 255)) (u-cid (fxand (fxshr pk0 34) 1023))
+             (o-ch (fxand (fxshr pk0 44) 255)) (c-ch (fxand (fxshr pk0 52) 255)))
+        (and
+          (cond
+            ((fx= b u-ch)
+             (and (fx>= tpc 0) (fx< (fx+ tpc 15) end)
+                  (lr2-eq4? code tpc 27 0 1 (fxor u-ch (fxor 768 (fxshl (fx+ u-cid 1) 10))))
+                  (lr2-eq4? code (fx+ tpc 8) 22 u-lb (fx+ tpc 12) 1)
+                  (lr2-eq4? code (fx+ tpc 12) 25 u-cid (if is-ret -2 join-pc) 0)))
+            ((fx= b o-ch)
+             (and (fx>= tpc 0) (fx< (fx+ tpc 15) end)
+                  (lr2-eq4? code tpc 27 0 1 (fxor o-ch 768))
+                  (lr2-eq4? code (fx+ tpc 4) 22 add-pc (fx+ tpc 8) 0)
+                  (lr2-eq4? code (fx+ tpc 8) 27 0 1 c-ch)
+                  (if is-ret (fx= (i32-vec-ref code (fx+ tpc 12)) 23)
+                    (and (fx= (i32-vec-ref code (fx+ tpc 12)) 14) (fx= (i32-vec-ref code (fx+ tpc 13)) join-pc)))))
+            ((and (fx>= b lo) (fx<= b hi))
+             (and (fx>= tpc 0) (fx< (fx+ tpc 3) end) (or is-ret (fx= (fx+ tpc 4) join-pc))
+                  (lr2-eq4? code tpc leaf-op (if is-ret (fxor lo 256) lo) hi (fx+ lcid 1))))
+            (t (fx< tpc 0)))
+          (lr2-check-lut? code luts end mlb u-lb add-pc join-pc leaf-op pk0 (fx+ b 1))))))
+
+  ;; Unified level-0 (lvl=0) / level-1 (lvl=1) binary operator LUT scanner storing count (>=1) or -1 at out[meta].
+  (def- lr2-fill-ops! ((code &i32-vec) (luts &i32-vec) (end i64) (lvl i64) (lb i64) (ret-pc i64)
+                       (sub-or-ulb i64) (add-pc i64) (pk0 i64) (out !i32-vec) (off0 i64) (meta i64) (b i64) (cnt i64)) -> !i32-vec
+    (if (fx>= b 256) (i32-vec-set out meta (if (fx> cnt 0) cnt -1))
+      (let ((tpc (i32-vec-ref luts (fx+ lb b))) (off (if (fx= lvl 0) off0 (fx+ off0 256))))
+        (if (fx< tpc 0)
+          (lr2-fill-ops! code luts end lvl lb ret-pc sub-or-ulb add-pc pk0 (i32-vec-set out (fx+ off b) -1) off0 meta (fx+ b 1) cnt)
+          (let* ((wpc (if (fx= lvl 0) (fx+ tpc 4) (fx+ tpc 44)))
+                 (ok-len (fx< (fx+ wpc 3) end))
+                 (wop (if ok-len (i32-vec-ref code wpc) 0))
+                 (ok-arm
+                  (and ok-len (fx= (fxand wop 31) 29) (fx> (fxshr wop 5) 0) (fx<= (fxshr wop 5) 1024)
+                       (lr2-eq4? code wpc wop 9 (fxor lb 5) ret-pc)
+                       (if (fx= lvl 0)
+                         (lr2-eq4? code tpc 22 sub-or-ulb wpc 1)
+                         (let ((mlb (i32-vec-ref code (fx+ tpc 1))))
+                           (and (fx< (i32-vec-ref out (fx+ off0 b)) 0)
+                                (fx= (i32-vec-ref code tpc) 13) (fx= (i32-vec-ref code (fx+ tpc 2)) -1)
+                                (fx>= mlb 0) (fx<= (fx+ mlb 256) (i32-vec-len luts))
+                                (lr2-check-lut? code luts end mlb sub-or-ulb add-pc wpc 8 pk0 0)))))))
+            (if ok-arm
+              (lr2-fill-ops! code luts end lvl lb ret-pc sub-or-ulb add-pc pk0
+                (i32-vec-set out (fx+ off b) (fx- (fxshr wop 5) 1)) off0 meta (fx+ b 1) (fx+ cnt 1))
+              (i32-vec-set out meta -1)))))))
+
+  ;; Finds first byte in [b..255] of luts[sub-lb..] whose target has want-op (want-oc: -1=any, 0=oc==0, 1=oc>0), or -1.
+  (def- lr2-find-ch ((code &i32-vec) (luts &i32-vec) (end i64) (sub-lb i64) (want-op i64) (want-oc i64) (b i64)) -> i64
+    (if (fx>= b 256) -1
+      (let ((tpc (i32-vec-ref luts (fx+ sub-lb b))))
+        (if (and (fx>= tpc 0) (fx< (fx+ tpc 3) end) (fx= (i32-vec-ref code tpc) want-op)
+                 (cond ((fx< want-oc 0) t)
+                       ((fx= want-oc 0) (fx= (fxshr (i32-vec-ref code (fx+ tpc 3)) 10) 0))
+                       (t (fx> (fxshr (i32-vec-ref code (fx+ tpc 3)) 10) 0))))
+          b
+          (lr2-find-ch code luts end sub-lb want-op want-oc (fx+ b 1))))))
+
+  ;; Rewrites CALL(a=add-pc, c=0) sites in code[pc..end) to op=182 with c=meta-off.
+  (def- lr2-tag-calls! ((code !i32-vec) (pc i64) (end i64) (add-pc i64) (meta-off i64)) -> i32-vec
+    (cond
+      ((fx>= pc end) code)
+      ((and (fx= (i32-vec-ref code pc) 22) (fx= (i32-vec-ref code (fx+ pc 1)) add-pc) (fx= (i32-vec-ref code (fx+ pc 3)) 0))
+       (lr2-tag-calls! (i32-vec-set (i32-vec-set code pc 182) (fx+ pc 3) meta-off) (fx+ pc 4) end add-pc meta-off))
+      (t (lr2-tag-calls! code (fx+ pc 4) end add-pc meta-off))))
+
+  ;; Detects a verified 2-level direct-LR precedence rule at add-pc; returns expanded luts with meta at end, or luts unchanged.
+  (def- try-fuse-lr2-luts ((code &i32-vec) (luts i32-vec) (end i64) (add-pc i64)) -> i32-vec
+    (let ((llen (i32-vec-len luts)))
+      (if (not (and (fx<= (fx+ llen 516) 262144) (fx>= add-pc 8) (fx< (fx+ add-pc 7) end)
+                    (lr2-eq4? code add-pc 22 (i32-vec-ref code (fx+ add-pc 1)) (fx+ add-pc 4) 1)
+                    (fx= (i32-vec-ref code (fx+ add-pc 4)) 29) (fx= (i32-vec-ref code (fx+ add-pc 5)) 9)
+                    (fx= (fxand (i32-vec-ref code (fx+ add-pc 6)) 7) 4)))
+        luts
+        (let* ((sub-lb (i32-vec-ref code (fx+ add-pc 1)))
+               (lb0 (fxand (i32-vec-ref code (fx+ add-pc 6)) -256))
+               (add-ret (i32-vec-ref code (fx+ add-pc 7)))
+               (lb-ok (and (fx>= sub-lb 0) (fx<= (fx+ sub-lb 256) llen) (fx>= lb0 0) (fx<= (fx+ lb0 256) llen)
+                           (fx>= add-ret 0) (fx< add-ret end) (fx= (i32-vec-ref code add-ret) 23)))
+               (lch (if lb-ok (lr2-find-ch code luts end sub-lb 104 -1 0) -1))
+               (uch (if lb-ok (lr2-find-ch code luts end sub-lb 27 1 0) -1))
+               (och (if lb-ok (lr2-find-ch code luts end sub-lb 27 0 0) -1)))
+          (if (or (fx< lch 0) (fx< uch 0) (fx< och 0) (fx= uch och))
+            luts
+            (let* ((lpc (i32-vec-ref luts (fx+ sub-lb lch)))
+                   (upc (i32-vec-ref luts (fx+ sub-lb uch)))
+                   (gpc (i32-vec-ref luts (fx+ sub-lb och)))
+                   (msw (fx+ lpc 4)))
+              (if (not (and (fx< (fx+ upc 15) end) (fx< (fx+ gpc 15) end) (fx< (fx+ msw 3) end)))
+                luts
+                (let* ((lo (i32-vec-ref code (fx+ lpc 1))) (hi (i32-vec-ref code (fx+ lpc 2)))
+                       (lcid (fx- (i32-vec-ref code (fx+ lpc 3)) 1))
+                       (ucid (fx- (fxshr (i32-vec-ref code (fx+ upc 3)) 10) 1))
+                       (ulb (i32-vec-ref code (fx+ upc 9))) (cch (i32-vec-ref code (fx+ gpc 11)))
+                       (mret (i32-vec-ref code (fx+ msw 3))) (lb1 (fxand (i32-vec-ref code (fx+ msw 2)) -256))
+                       (m0 (fxor lo (fxor (fxshl hi 8) (fxshl lcid 16))))
+                       (m1 (fxor uch (fxor (fxshl ucid 8) (fxshl och 18))))
+                       (pk0 (fxor m0 (fxor (fxshl m1 26) (fxshl cch 52)))))
+                  (if (and (fx>= lo 0) (fx<= lo hi) (fx<= hi 255) (fx>= lcid 0) (fx< lcid 1024)
+                           (fx>= ucid 0) (fx< ucid 1024) (fx>= cch 0) (fx<= cch 255)
+                           (or (fx< uch lo) (fx> uch hi)) (or (fx< och lo) (fx> och hi))
+                           (fx>= ulb 0) (fx<= (fx+ ulb 256) llen)
+                           (fx= (i32-vec-ref code msw) 29) (fx= (i32-vec-ref code (fx+ msw 1)) 9)
+                           (fx= (fxand (i32-vec-ref code (fx+ msw 2)) 7) 4)
+                           (fx>= lb1 0) (fx<= (fx+ lb1 256) llen) (fx>= mret 0) (fx< mret end) (fx= (i32-vec-ref code mret) 23)
+                           (lr2-check-lut? code luts end ulb ulb add-pc -1 8 pk0 0)
+                           (lr2-check-lut? code luts end sub-lb ulb add-pc msw 104 pk0 0))
+                    (let* ((meta (fx+ llen 512))
+                           ((nl0 !i32-vec) (fcopy-i32 (i32-vec-make (fx+ llen 516) -1) luts 0 llen))
+                           ((nl1 !i32-vec) (lr2-fill-ops! code luts end 0 lb0 add-ret sub-lb add-pc pk0 nl0 llen meta 0 0)))
+                      (if (fx<= (i32-vec-ref nl1 meta) 0)
+                        luts
+                        (let (((nl2 !i32-vec) (lr2-fill-ops! code luts end 1 lb1 mret ulb add-pc pk0 nl1 llen meta 0 0)))
+                          (if (fx<= (i32-vec-ref nl2 meta) 0)
+                            luts
+                            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set nl2 meta m0) (fx+ meta 1) m1) (fx+ meta 2) cch) (fx+ meta 3) llen)))))
+                    luts)))))))))
+
+  ;; Scans rule-pcs[i..n) for the first verified 2-level direct-LR precedence rule when has-lr is set.
+  (def- fuse-lr2-rules ((code !i32-vec) (luts i32-vec) (rpcs i32-vec) (end i64) (i i64) (n i64)) -> (pair i32-vec i32-vec)
+    (if (fx>= i n) (cons code luts)
+      (let* ((add-pc (i32-vec-ref rpcs i))
+             (llen0 (i32-vec-len luts))
+             (nluts (try-fuse-lr2-luts code luts end add-pc)))
+        (if (fx> (i32-vec-len nluts) llen0)
+          (cons (lr2-tag-calls! code 8 end add-pc (fx+ llen0 512)) nluts)
+          (fuse-lr2-rules code luts rpcs end (fx+ i 1) n)))))
+
   ;; Runs jump-target-safe peephole and superinstruction fusion on a compiled FastPlan (unchanged on malformed code).
   (def optimize-fastplan ((fp opt/FastPlan)) -> opt/FastPlan
     (let* ((code0 (opt/fastplan-code fp))
@@ -326,17 +466,20 @@
       (if (or (fx< end 8) (not (fx= (fxand end 3) 0)))
         fp
         (let* ((rpcs (opt/fastplan-rule-pcs fp))
-               (luts (opt/fastplan-luts fp))
+               (luts0 (opt/fastplan-luts fp))
                (bsets (opt/fastplan-bsets fp))
                ((c1 !i32-vec) (fcopy-i32 (i32-vec-make end 0) code0 0 end))
                ((c2 !i32-vec) (peephole-fcode c1 8 end))
                ((t0 !u8-vec) (mark-vec-tgts rpcs 0 (i32-vec-len rpcs) end (u8-vec-make end 0)))
-               ((t1 !u8-vec) (mark-vec-tgts luts 0 (i32-vec-len luts) end t0))
+               ((t1 !u8-vec) (mark-vec-tgts luts0 0 (i32-vec-len luts0) end t0))
                (tgts (mark-code-tgts c2 0 end t1))
-               ((c3 !i32-vec) (fuse-fcode c2 tgts bsets luts 8 end))
+               ((c3 !i32-vec) (fuse-fcode c2 tgts bsets luts0 8 end))
                ((c4 !i32-vec) (fuse-close-sptc c3 8 end))
-               (code1 (fuse-loop-entries c4 8 end)))
-          (opt/make-fastplan code1 bsets luts (opt/fastplan-lits fp)
+               ((c5 !i32-vec) (fuse-loop-entries c4 8 end))
+               (lr (if (opt/fastplan-has-lr fp)
+                     (fuse-lr2-rules c5 luts0 rpcs end 0 (i32-vec-len rpcs))
+                     (cons c5 luts0))))
+          (opt/make-fastplan (car lr) bsets (cdr lr) (opt/fastplan-lits fp)
             (opt/fastplan-cap-names fp) rpcs (opt/fastplan-start-rule fp) (opt/fastplan-has-lr fp))))))
 
   ;; ---------------------------------------------------------------------------
@@ -372,7 +515,7 @@
     `(let ((jb# (byte ,inp ,p)))
        (if (or (fx= jb# 34) (fx= jb# 92) (fx< jb# 32) (fx> jb# 127)) ,p ,next)))
 
-  ;; Flat unrolled 12-byte fast JSON-string body scanner (2 compares/byte, catches keys & 11B values with zero SIMD calls),
+  ;; Flat unrolled 12-byte fast JSON-string body scanner (catches keys & 11B values with zero SIMD calls),
   ;; handing off longer strings immediately to 64-byte SIMD bytes-find-json-special.
   (def- fscan-jstr ((inp str) (pos i64) (n i64)) -> i64
     (if (fx<= (fx+ pos 12) n)
@@ -467,28 +610,129 @@
 
   ;; Inline little-endian word comparison for 2..7 byte literals without table lookups or runtime calls.
   (def- flit-inline-eq? ((inp str) (n i64) (pos i64) (mlen i64) (lo i64) (hi i64)) -> bool
-    (if (fx> (fx+ pos mlen) n)
-      nil
-      (case mlen
-        (4 (fx= (bytes-u32-at inp pos) (fxand lo 4294967295)))
-        (5 (and (fx= (bytes-u32-at inp pos) (fxand lo 4294967295))
-                (fx= (byte inp (fx+ pos 4)) (fxand hi 255))))
-        (2 (fx= (bytes-u16-at inp pos) (fxand lo 65535)))
-        (3 (and (fx= (bytes-u16-at inp pos) (fxand lo 65535))
-                (fx= (byte inp (fx+ pos 2)) (fxand (fxshr lo 16) 255))))
-        (6 (and (fx= (bytes-u32-at inp pos) (fxand lo 4294967295))
-                (fx= (bytes-u16-at inp (fx+ pos 4)) (fxand hi 65535))))
-        (else (and (fx= (bytes-u32-at inp pos) (fxand lo 4294967295))
-                   (fx= (bytes-u16-at inp (fx+ pos 4)) (fxand hi 65535))
-                   (fx= (byte inp (fx+ pos 6)) (fxand (fxshr hi 16) 255)))))))
+    (cond
+      ((fx> (fx+ pos mlen) n) nil)
+      ((fx>= mlen 4)
+       (and (fx= (bytes-u32-at inp pos) (fxand lo 4294967295))
+            (case mlen
+              (4 t)
+              (5 (fx= (byte inp (fx+ pos 4)) (fxand hi 255)))
+              (6 (fx= (bytes-u16-at inp (fx+ pos 4)) (fxand hi 65535)))
+              (else (and (fx= (bytes-u16-at inp (fx+ pos 4)) (fxand hi 65535))
+                         (fx= (byte inp (fx+ pos 6)) (fxand (fxshr hi 16) 255)))))))
+      (t (and (fx= (bytes-u16-at inp pos) (fxand lo 65535))
+              (or (fx= mlen 2) (fx= (byte inp (fx+ pos 2)) (fxand (fxshr lo 16) 255)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lean 9-param zero-stack self-loop scanner for flat lists & key:val maps
   ;; ---------------------------------------------------------------------------
 
-  ;; Stores exit (pos, clen, kind) in cap[0..2] (0=sep-miss, 1=non-flat-val, 2=limit) and returns cap.
+  ;; Stores exit (pos, clen, kind) in cap[0..2], preserving upper lr-fail-hi watermark bits [4..58] of cap[2].
   (def- fflat-exit ((cap !i64-vec) (pos i64) (clen i64) (kind i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set cap 0 pos) 1 clen) 2 kind))
+    (let ((w2 (fxor (fxand (i64-vec-ref cap 2) -16) kind)))
+      (i64-vec-set (i64-vec-set (i64-vec-set cap 0 pos) 1 clen) 2 w2)))
+
+  ;; Lean 9-parameter L1i-resident direct 2-level LR precedence parser using cap's top end as a downward frame stack.
+  ;; c0 = lo:8 | hi:8 | lcid:10 | uch:8 | ucid:10 | och:8 | cch:8; c1 = lb0:18 | lb1:18 | st-floor:24; stph = st<<2 | ph.
+  ;; Frame word: tag:2 (0=add, 1=mul, 2=unary, 3=paren) | cid1:11 | spos:27. Bails cleanly (kind=1) on any mismatch/limit.
+  (def- flr-fast-loop ((luts i32-vec) (inp str) (c0 i64) (c1 i64) (lim i64)
+                       (pos i64) (clen i64) (stph i64) (cap !i64-vec)) -> !i64-vec
+    (let* ((n (string-length inp))
+           (caplen (i64-vec-len cap))
+           (st (fxshr stph 2))
+           (ph (fxand stph 3))
+           (flr (fxshr c1 36)))
+      (cond
+        ((or (fx>= clen lim) (fx>= (fx+ clen 8) st) (fx<= st flr))
+         (fflat-exit cap pos clen 1))
+        ((fx= ph 0)
+         (if (fx>= pos n)
+           (fflat-exit cap pos clen 1)
+           (let* ((ch (byte inp pos)) (lo (fxand c0 255)) (hi (fxand (fxshr c0 8) 255)))
+             (cond
+               ((fx<= (fxand (fx- ch lo) 511) (fx- hi lo))
+                (let* ((ep (fspan-range-fast! inp n (fx+ pos 1) lo hi))
+                       (spn (fx- ep pos)))
+                  (if (fx> spn 65535)
+                    (fflat-exit cap pos clen 1)
+                    (let (((c2 !i64-vec) (i64-vec-set cap clen (mk-ev-leaf pos spn (fxand (fxshr c0 16) 1023)))))
+                      (flr-fast-loop luts inp c0 c1 lim ep (fx+ clen 1) (fxor (fxshl st 2) 1) c2)))))
+               ((fx= ch (fxand (fxshr c0 26) 255))
+                (let* ((ucid (fxand (fxshr c0 34) 1023)) (nst (fx- st 1))
+                       ((c2 !i64-vec) (i64-vec-set (i64-vec-set cap clen (mk-ev-open pos ucid))
+                                        nst (fxor 2 (fxor (fxshl ucid 2) (fxshl pos 14))))))
+                  (flr-fast-loop luts inp c0 c1 lim (fskip-ws inp n (fx+ pos 1)) (fx+ clen 1) (fxshl nst 2) c2)))
+               ((fx= ch (fxand (fxshr c0 44) 255))
+                (let* ((p1 (fskip-ws inp n (fx+ pos 1))) (nst (fx- st 3))
+                       ((c2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cap (fx- st 1) (fxor 3 (fxshl pos 14)))
+                                                     (fx- st 2) (fxshl p1 14))
+                                        nst (fxor 1 (fxshl p1 14)))))
+                  (flr-fast-loop luts inp c0 c1 lim p1 clen (fxshl nst 2) c2)))
+               (t (fflat-exit cap pos clen 1))))))
+        (t
+         (let* ((fr (i64-vec-ref cap st))
+                (tag (fxand fr 3)))
+           (if (fx= tag 2)
+             (let (((c2 !i64-vec) (i64-vec-set cap clen (mk-ev-close pos (fxand (fxshr fr 2) 2047)))))
+               (flr-fast-loop luts inp c0 c1 lim pos (fx+ clen 1) (fxor (fxshl (fx+ st 1) 2) 1) c2))
+             ;; tag == 1 (Mul frame): emit pending Mul wrap, peek Mul op, else inline Add frame using same p1!
+             (let* ((mc1 (fxand (fxshr fr 2) 2047))
+                    (msp (fxshr fr 14))
+                    (mspan (fx- pos msp)))
+               (if (and (fx> mc1 0) (fx> mspan 65535))
+                 (fflat-exit cap pos clen 1)
+                 (let* (((c2 !i64-vec) (if (fx> mc1 0) (i64-vec-set cap clen (mk-ev-wrap2 msp mspan (fx- mc1 1))) cap))
+                        (cl2 (if (fx> mc1 0) (fx+ clen 1) clen))
+                        (p1 (fskip-ws-in! inp n pos))
+                        (lb1 (fxand (fxshr c1 18) 262143))
+                        (mcid (if (fx< p1 n) (i32-vec-ref luts (fx+ lb1 (byte inp p1))) -1)))
+                   (if (fx>= mcid 0)
+                     (let (((c3 !i64-vec) (i64-vec-set c2 st (fxor 1 (fxor (fxshl (fx+ mcid 1) 2) (fxshl msp 14))))))
+                       (flr-fast-loop luts inp c0 c1 lim (fskip-ws-in! inp n (fx+ p1 1)) cl2 (fxshl st 2) c3))
+                     (let* ((afr (i64-vec-ref c2 (fx+ st 1)))
+                            (ac1 (fxand (fxshr afr 2) 2047))
+                            (asp (fxshr afr 14))
+                            (aspan (fx- pos asp)))
+                       (if (and (fx> ac1 0) (fx> aspan 65535))
+                         (fflat-exit c2 pos cl2 1)
+                         (let* (((c3 !i64-vec) (if (fx> ac1 0) (i64-vec-set c2 cl2 (mk-ev-wrap2 asp aspan (fx- ac1 1))) c2))
+                                (cl3 (if (fx> ac1 0) (fx+ cl2 1) cl2))
+                                (lb0 (fxand c1 262143))
+                                (acid (if (fx< p1 n) (i32-vec-ref luts (fx+ lb0 (byte inp p1))) -1)))
+                           (if (fx>= acid 0)
+                             (let* ((p2 (fskip-ws-in! inp n (fx+ p1 1)))
+                                    ((c4 !i64-vec) (i64-vec-set (i64-vec-set c3 (fx+ st 1) (fxor (fxshl (fx+ acid 1) 2) (fxshl asp 14)))
+                                                     st (fxor 1 (fxshl p2 14)))))
+                               (flr-fast-loop luts inp c0 c1 lim p2 cl3 (fxshl st 2) c4))
+                             (let ((nst (fx+ st 2)))
+                               (cond
+                                 ((fx>= nst caplen) (fflat-exit c3 pos cl3 0))
+                                 ((and (fx< p1 n) (fx= (byte inp p1) (fxand (fxshr c0 52) 255)))
+                                  (flr-fast-loop luts inp c0 c1 lim (fx+ p1 1) cl3 (fxor (fxshl (fx+ nst 1) 2) 1) c3))
+                                 (t (fflat-exit c3 pos cl3 1))))))))))))))))))
+
+  ;; Out-of-line 6-arg entry wrapper launching flr-fast-loop (keeps vm-fast-loop L1i/Wasm32 compact & MIR reg-clean).
+  ;; cc-mdep = cc | (min(max-stk - sp, 8192) << 24); pos-clen = pos | (clen << 27).
+  ;; Conservative stack floor md = ((mdep - 4) * 3) >> 2 ensures 4 + 4*g + u <= mdep - 2 < mdep (exact VM stack-limit parity).
+  (def- flr-enter! ((luts i32-vec) (inp str) (cc-mdep i64) (pos-clen i64) (rem i64) (cap !i64-vec)) -> !i64-vec
+    (if (fx< rem -99)
+      (flr-enter! luts inp cc-mdep pos-clen 0 cap)
+      (let* ((cc (fxand cc-mdep 16777215)) (mdep (fxshr (fxshr cc-mdep 24) 1))
+             (pos (fxand pos-clen 134217727)) (clen (fxshr pos-clen 27))
+             (caplen (i64-vec-len cap))
+             (la (fx- caplen 8)) (lb (fx+ clen (fxshr rem 4)))
+             (lim (if (fx< la lb) la lb))
+             (md (fxshr (fx* (fx- mdep 4) 3) 2)))
+        (if (or (fx< rem 256) (fx< md 4) (fx>= (fx+ clen 16) caplen))
+          (fflat-exit cap pos clen 1)
+          (let* ((m0 (i32-vec-ref luts cc)) (m1 (i32-vec-ref luts (fx+ cc 1)))
+                 (cch (i32-vec-ref luts (fx+ cc 2))) (lb0 (i32-vec-ref luts (fx+ cc 3)))
+                 (c0 (fxor m0 (fxor (fxshl m1 26) (fxshl cch 52))))
+                 (flr0 (fx- caplen md)) (flr (if (fx> flr0 8) flr0 8))
+                 (c1 (fxor lb0 (fxor (fxshl (fx+ lb0 256) 18) (fxshl flr 36))))
+                 (st0 (fx- caplen 2))
+                 ((c0v !i64-vec) (i64-vec-set (i64-vec-set cap (fx- caplen 1) (fxshl pos 14)) st0 (fxor 1 (fxshl pos 14)))))
+            (flr-fast-loop luts inp c0 c1 lim pos clen (fxshl st0 2) c0v))))))
 
   ;; Lean 9-parameter self-tail-recursive flat value + separator (+ pair close/open/key:) loop.
   ;; cfg = lbase:18 | cc_id:12 | oc_id:12 | kcid:12 | is_pair:1; chlim = sep:8 | c1:8 | c2:8 | nc:8 | tr:1 | lim:24.
@@ -1010,6 +1254,20 @@
             (if (fx< tpc 0)
               (vm-fast-loop ,code ,sets ,luts ,inp ,aux cc ,pos ,sp ,clen (fx- ,rem 1) ,stk ,cap)
               (fpush2-go! ,code ,sets ,luts ,inp ,aux tpc ,pos ,sp ,clen (fx- ,rem 3) (mk-stk-w0 4 rpc ,pos) ,clen ,stk ,cap))))
+         ((fx= cf 5)
+          ;; Direct 2-level LR precedence fast loop via compact 6-arg flr-enter! with O(N) monotonic bailout watermark in cap[2]>>4.
+          (if (fx< ,pos (fxshr (i64-vec-ref ,cap 2) 4))
+            (fpush2-go! ,code ,sets ,luts ,inp ,aux ca ,pos ,sp ,clen (fx- ,rem 1) (mk-stk-w0 4 rpc ,pos) ,clen ,stk ,cap)
+            (let* ((md0 (fx- (fastaux-max-stk ,aux) ,sp))
+                   (md1 (if (fx> md0 8192) 8192 (if (fx< md0 0) 0 md0)))
+                   ((c1v !i64-vec) (flr-enter! ,luts ,inp (fxor cc (fxshl md1 24)) (fxor ,pos (fxshl ,clen 27)) ,rem ,cap))
+                   (ep (i64-vec-ref c1v 0)) (ecl (i64-vec-ref c1v 1)) (w2 (i64-vec-ref c1v 2)) (ek (fxand w2 15)))
+              (if (fx= ek 0)
+                (let ((nr (fx- ,rem (fx+ (fx+ 2 (fx- ep ,pos)) (fxshl (fx- ecl ,clen) 1)))))
+                  (vm-fast-loop ,code ,sets ,luts ,inp ,aux rpc ep ,sp ecl nr ,stk c1v))
+                (let* ((ohi (fxshr w2 4)) (nhi (fx+ ep 1))
+                       ((c2v !i64-vec) (if (fx> nhi ohi) (i64-vec-set c1v 2 (fxshl nhi 4)) c1v)))
+                  (fpush2-go! ,code ,sets ,luts ,inp ,aux ca ,pos ,sp ,clen (fx- ,rem 1) (mk-stk-w0 4 rpc ,pos) ,clen ,stk c2v))))))
          (t
           ;; Unified SINGLE entry into 9-param fsep-fast-loop for cf=2 (pair), cf=3 (peek+sep), cf=4 (sep)!
           (let ((vt0 (if (fx< ,pos ,n) (i32-vec-ref ,luts (fx+ ca (byte ,inp ,pos))) (if (fx= cf 3) -1 (fx- cc 2)))))
@@ -1038,7 +1296,7 @@
                                 (fxor (fxand rpk 255) (fxshl (fxand (fxshr rpk 8) 1) 32))))
                          (lim (syn/min-i64 (syn/min-i64 (fx- (i64-vec-len ,cap) 4) (fx+ ,clen (fxshr ,rem 4))) 16777215))
                          ((c1 !i64-vec) (fsep-fast-loop ,code ,sets ,luts ,inp cfg (fxor chs (fxshl (syn/max-i64 lim 0) 33)) ,pos ,clen ,cap))
-                         (ep (i64-vec-ref c1 0)) (ecl (i64-vec-ref c1 1)) (ek (i64-vec-ref c1 2))
+                         (ep (i64-vec-ref c1 0)) (ecl (i64-vec-ref c1 1)) (ek (fxand (i64-vec-ref c1 2) 15))
                          (nr (fx- ,rem (fx+ (fx+ 2 (fx- ep ,pos)) (fxshl (fx- ecl ,clen) 1)))))
                     (if (fx= ek 1)
                       (let ((vt (if (fx< ep ,n) (i32-vec-ref ,luts (fx+ ca (byte ,inp ep))) -1)))
@@ -1185,17 +1443,11 @@
            ((np (!vec syn/PegNode)) (copy-node-slice (vec-make nc (syn/make-pegnode "" 0 0 "" emp)) 0 kp 0 (syn/min-i64 idx cur))))
       (vec-set np idx nd)))
 
-  ;; Extracts children kpool[kbase..kbase+nkids) for nkids >= 3 into a fresh immutable child vector (inline up to 8 kids).
+  ;; Extracts children kpool[kbase..kbase+nkids) for nkids >= 3 into a fresh immutable child vector (specializes 3, 4, 8).
   (def- take-kids-3p ((kp (&vec syn/PegNode)) (kbase i64) (nkids i64) (emp (vec syn/PegNode))) -> (vec syn/PegNode)
     (case nkids
       (3 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2))))
       (4 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3))))
-      (5 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3))
-              (vec-ref kp (fx+ kbase 4))))
-      (6 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3))
-              (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5))))
-      (7 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3))
-              (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6))))
       (8 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3))
               (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6)) (vec-ref kp (fx+ kbase 7))))
       (else (copy-node-slice (vec-make nkids (syn/make-pegnode "" 0 0 "" emp)) 0 kp kbase nkids))))
@@ -1360,9 +1612,10 @@
                          (a3 (fxand e3 134217727))
                          (h1 (intern-leaf-in! inp inplen a1 sp1 sck))
                          (h2 (intern-leaf-in! inp inplen a2 sp2 sck)))
-                    (if (and (fx>= h1 0) (fx>= h2 0))
+                    (if (and (fx>= h1 0) (fx>= h2 -2))
                       (let* ((n1 (syn/make-pegnode r1 a1 (fx+ a1 sp1) (vec-ref sc h1) emp))
-                             (n2 (syn/make-pegnode r2 a2 (fx+ a2 sp2) (vec-ref sc h2) emp))
+                             (t2 (cond ((fx>= h2 0) (vec-ref sc h2)) ((fx= h2 -1) "") (t (sub inp a2 (fx+ a2 sp2)))))
+                             (n2 (syn/make-pegnode r2 a2 (fx+ a2 sp2) t2 emp))
                              (nd (syn/make-pegnode (vec-ref cnames cid) a a3 "" (vec n1 n2)))
                              ((kp2 (!vec syn/PegNode)) (kput! kpool kdep nd emp)))
                         (build-leaf-loop cnames emp cap inp cd (fx+ idx 4) (fx+ fk 1) fstk kp2 hpool sck sc (fx+ dn 3)))
@@ -1431,7 +1684,7 @@
             (fx<= clen 16777215) (fx<= max-d 262144))
        (let* ((emp (vec))
               (dummy (syn/make-pegnode "" 0 0 "" emp))
-              (init-kp (syn/min-i64 (syn/max-i64 256 (fxshr clen 6)) (syn/max-i64 256 max-n)))
+              (init-kp (syn/min-i64 (syn/max-i64 256 (fx+ (fxshr clen 6) (fxshr clen 8))) (syn/max-i64 256 max-n)))
               (cd (fxor clen (fxor (fxshl max-d 28) (if has-lr 72057594037927936 0))))
               ((hp !i32-vec) (i32-vec-make (if has-lr init-kp 0) 0))
               (res (build-leaf-loop cnames emp cap inp cd 3 0 (i32-vec-make 256 0)

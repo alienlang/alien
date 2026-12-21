@@ -615,8 +615,8 @@
         (let* ((nb (fxshr (fx+ m 15) 4)) (mpad (fxshl nb 4)) (mp1 (fx+ mpad 1)))
           (cond
             ((and (fx<= mpad 254) (fx<= ns 254)
-                  (fx<= (fx+ (fx+ ns mpad) 25) cap)
-                  (fx<= (fx+ (fx* 3 mp1) 16) cap)
+                  (fx<= (fx+ (fx+ ns mpad) 27) cap)
+                  (fx<= (fx+ (fx* 3 mp1) 17) cap)
                   (gb-linear-safe? (ssanetwork-kind net) (ssanetwork-rate net) 0 m)
                   (gb-fast-packable? (ssanetwork-stoich-off net) (ssanetwork-stoich-dv net)
                                      (ssanetwork-dep-off net) (ssanetwork-rate net) 0 m)
@@ -817,21 +817,26 @@
        (gb-fast-packable? soff sdv doff rate (fx+ i 1) m))
       (t nil)))
 
-  ;; Validates every dependency edge in drxn[d..d1) targets a distinct first-order reaction in [0, m).
-  (def- gb-dep-ids? ((kd u8-vec) (drxn i64-vec) (d i64) (d1 i64) (i i64) (m i64)) -> bool
+  ;; Validates every dependency edge in drxn[d..d1) targets a distinct first-order reaction in [0, m) with reactant sp.
+  (def- gb-dep-ids? ((kd u8-vec) (rs1 i64-vec) (drxn i64-vec) (d i64) (d1 i64) (i i64) (sp i64) (m i64)) -> bool
     (or (fx>= d d1)
         (let ((r (i64-vec-ref drxn d)))
-          (and (fx>= r 0) (fx< r m) (not (fx= r i)) (fx= (u8-vec-ref kd r) 1) (gb-dep-ids? kd drxn (fx+ d 1) d1 i m)))))
+          (and (fx>= r 0) (fx< r m) (not (fx= r i)) (fx= (u8-vec-ref kd r) 1) (fx= (i64-vec-ref rs1 r) sp)
+               (gb-dep-ids? kd rs1 drxn (fx+ d 1) d1 i sp m)))))
 
   ;; Validates all packed species, reactant, and dependency indices in net against [0, ns) and [0, m) to block forged fields.
   (def- gb-fast-ids? ((net SsaNetwork) (ns i64) (i i64) (m i64)) -> bool
     (or (fx>= i m)
-        (let* ((kd (ssanetwork-kind net)) (ssp (ssanetwork-stoich-sp net)) (doff (ssanetwork-dep-off net))
-               (s1 (i64-vec-ref (ssanetwork-r-s1 net) i)) (d0 (i64-vec-ref doff i)) (d1 (i64-vec-ref doff (fx+ i 1))))
-          (and (fx< i (i64-vec-len ssp)) (fx>= (i64-vec-ref ssp i) 0) (fx< (i64-vec-ref ssp i) ns)
-               (or (fx= (u8-vec-ref kd i) 0) (and (fx>= s1 0) (fx< s1 ns)))
-               (fx>= d0 0) (fx<= d1 (i64-vec-len (ssanetwork-dep-rxn net)))
-               (gb-dep-ids? kd (ssanetwork-dep-rxn net) d0 d1 i m) (gb-fast-ids? net ns (fx+ i 1) m)))))
+        (let* ((kd (ssanetwork-kind net)) (rs1 (ssanetwork-r-s1 net)) (ssp (ssanetwork-stoich-sp net))
+               (doff (ssanetwork-dep-off net)) (s1 (i64-vec-ref rs1 i))
+               (d0 (i64-vec-ref doff i)) (d1 (i64-vec-ref doff (fx+ i 1))))
+          (and (fx< i (i64-vec-len ssp))
+               (let ((sp (i64-vec-ref ssp i)))
+                 (and (fx>= sp 0) (fx< sp ns)
+                      (or (fx= (u8-vec-ref kd i) 0) (and (fx>= s1 0) (fx< s1 ns)))
+                      (fx>= d0 0) (fx<= d1 (i64-vec-len (ssanetwork-dep-rxn net)))
+                      (gb-dep-ids? kd rs1 (ssanetwork-dep-rxn net) d0 d1 i sp m)
+                      (gb-fast-ids? net ns (fx+ i 1) m)))))))
 
   ;; Packs reaction metadata (s1 | ssp<<8 | (sdv+128)<<16 | dep0<<24 | dep1<<32) with missing deps mapped to dummy slot dum.
   (def- pack-rmeta16! ((net SsaNetwork) (off i64) (dum i64) (i i64) (m i64) (iw !i64-vec)) -> !i64-vec
@@ -848,29 +853,28 @@
 
   ;; Cold helper updating brxn[b] in iw (borrowing fw) when a cross-block (b != bwin) dependent reaction r changes tau.
   (def- gb-f16-upd-b-iw! ((fw &f64-vec) (iw !i64-vec) (r i64) (b i64) (ns i64) (boff i64)) -> !i64-vec
-    (let* ((bri (fx+ (fx+ ns 6) b)) (tf (f64-vec-ref fw r))
+    (let* ((bri (fx+ (fx+ ns 5) b)) (tf (f64-vec-ref fw r))
            (bt (f64-vec-ref fw (fx+ boff b))) (br (i64-vec-ref iw bri)))
       (cond
         ((or (f64< tf bt) (and (f64= tf bt) (fx< r br))) (i64-vec-set iw bri r))
         ((fx= r br) (i64-vec-set iw bri (blk-scan16 fw (fxshl b 4))))
         (t iw))))
 
-  ;; Cold helper stepping RNG into iw[ns+5] when a dependent reaction wakes from zero propensity (0.1% path).
+  ;; Cold helper stepping RNG into iw[ns+4] when a dependent reaction wakes from zero propensity (0.1% path).
   (def- gb-f16-wake-tf ((iw &i64-vec) (ns i64) (t-next f64) (anew f64)) -> f64
-    (let ((u (f64* (f64 (fx+ (i64-vec-ref iw (fx+ ns 5)) 1)) 1.1102230246251565e-16)))
+    (let ((u (f64* (f64 (fx+ (i64-vec-ref iw (fx+ ns 4)) 1)) 1.1102230246251565e-16)))
       (f64+ t-next (f64/ (f64- 0.0 (ssa-log-u01 u (ssa-ltab-lit))) anew))))
 
-  ;; Straight-line zero-mispredict dependent reaction update (dummy slot mpad executes the exact same hot path!).
-  (defmacro gb-f16-dep (fw iw r bwin ns mpad poff roff boff t-next inf fvar wvar body)
-    `(let* ((s1# (fxand (i64-vec-ref ,iw (fx+ (fx+ ,ns 22) ,r)) 255))
-            (x1# (i64-vec-ref ,iw s1#))
+  ;; Straight-line zero-mispredict dependent reaction update using verified reactant count nv (0 rmeta/pop loads!).
+  (defmacro gb-f16-dep (fw iw r nv bwin ns mpad poff roff boff t-next inf fvar wvar body)
+    `(let* ((x1# (if (fx= ,r ,mpad) 1 ,nv))
             (rt# (f64-vec-ref ,fw (fx+ ,roff ,r)))
             (anew# (if (fx<= x1# 0) 0.0 (f64* rt# (f64 x1#))))
             (aold# (f64-vec-ref ,fw (fx+ ,poff ,r)))
             (told# (f64-vec-ref ,fw ,r))
             (fast# (and (f64> anew# 0.0) (f64> aold# 0.0) (f64< told# ,inf)))
             (wake# (and (not fast#) (f64> anew# 0.0)))
-            ((w0# !i64-vec) (if wake# (iw-rng64-step! ,iw (fx+ ,ns 1)) ,iw))
+            ((w0# !i64-vec) (if wake# (iw-rng64-step! ,iw ,ns) ,iw))
             (tf# (cond
                    (fast#
                     (let* ((rem# (f64- told# ,t-next))
@@ -883,63 +887,89 @@
             (xblk# (not (fx= b# ,bwin)))
             ((,wvar !i64-vec) (if xblk# (gb-f16-upd-b-iw! f0# w0# ,r b# ,ns ,boff) w0#))
             ((,fvar !f64-vec) (if xblk#
-                                (f64-vec-set f0# (fx+ ,boff b#) (f64-vec-ref f0# (i64-vec-ref ,wvar (fx+ (fx+ ,ns 6) b#))))
+                                (f64-vec-set f0# (fx+ ,boff b#) (f64-vec-ref f0# (i64-vec-ref ,wvar (fx+ (fx+ ,ns 5) b#))))
                                 f0#)))
        ,body))
 
-  ;; Straight-line 2-vector (5 GPR + 2 XMM, zero BlkCfg, zero 50/50 branch misses) 16-block Gibson-Bruck SSA engine.
-  ;; fw: [0..mpad)=tau, [mpad]=dum-tau(0.0), [poff..poff+mpad]=prop+dum(1.0), [roff..roff+mpad]=rate+dum(1.0), [boff..boff+15]=bmin.
-  ;; iw: [0..ns-1]=pop, [ns]=1(dum-pop), [ns+1..ns+4]=u64 RNG, [ns+5]=u53, [ns+6..ns+21]=brxn, [ns+22..ns+22+mpad]=rmeta, [+1]=max-ev, [+2]=m.
-  (def- gb-run-fast16 ((fw !f64-vec) (iw !i64-vec) (rem-ev i64) (ns i64) (mpad i64) (t-cur f64) (t-end f64))
-      -> (r/Result SsaResult str)
-    (let* ((mp1 (fx+ mpad 1)) (poff mp1) (roff (fxshl mp1 1)) (boff (fx+ roff mp1))
+  ;; Cold exit packer storing (code, rem-ev, t-cur bits) into iw[rbase+2..4] outside the hot loop.
+  (def- gb-f16-exit! ((iw !i64-vec) (rbase i64) (code i64) (rem-ev i64) (t-cur f64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set iw (fx+ rbase 2) code) (fx+ rbase 3) rem-ev)
+                 (fx+ rbase 4) (u64->i64 (f64->bits t-cur))))
+
+  ;; Zero-alloc unboxed-f64 5-param 16-block Gibson-Bruck SSA inner loop (zero f64 heap boxing, zero GC, direct-reg RNG, 0 dep rmeta loads).
+  ;; fw: [0..mpad)=tau, [mpad]=dum(0.0), [poff..+mpad]=prop, [roff..+mpad]=rate, [boff..+15]=bmin, [boff+16]=t-end.
+  ;; iw: [0..ns-1]=pop, [ns..ns+3]=u64 RNG, [ns+4]=u53, [ns+5..+20]=brxn, [ns+21..+mpad]=rmeta, [rbase..+4]=meta.
+  (def- gb-fast16-loop ((fw !f64-vec) (iw !i64-vec) (rem-ev i64) (ns-mpad i64) (t-cur f64)) -> !i64-vec
+    (let* ((ns (fxand ns-mpad 255)) (mpad (fxshr ns-mpad 16))
+           (mp1 (fx+ mpad 1)) (poff mp1) (roff (fxshl mp1 1)) (boff (fx+ roff mp1))
+           (t-end (f64-vec-ref fw (fx+ boff 16)))
            (bwin (fx- (blk-scan16 fw boff) boff))
-           (bri (fx+ (fx+ ns 6) bwin))
+           (bri (fx+ (fx+ ns 5) bwin))
            (mu (i64-vec-ref iw bri))
            (t-next (f64-vec-ref fw mu)))
       (cond
         ((and (f64le? t-next t-end) (fx> rem-ev 0))
-         (let* ((rm (i64-vec-ref iw (fx+ (fx+ ns 22) mu)))
+         (let* ((rm (i64-vec-ref iw (fx+ (fx+ ns 21) mu)))
                 (sp (fxand (fxshr rm 8) 255))
                 (dv (fx- (fxand (fxshr rm 16) 255) 128))
                 (nv (fx+ (i64-vec-ref iw sp) dv)))
            (if (or (fx< nv 0) (fx> nv 1000000000000000))
-             (r/Err "ssa: species population overflow or negative count")
+             (gb-f16-exit! iw (fx+ (fx+ ns 21) mp1) 0 rem-ev t-cur)
              (let* (((ws !i64-vec) (i64-vec-set iw sp nv))
                     (rs1 (fxand rm 255)) (rt (f64-vec-ref fw (fx+ roff mu)))
                     (anew (if (fx< rs1 255)
                             (let ((x1 (i64-vec-ref ws rs1))) (if (fx<= x1 0) 0.0 (f64* rt (f64 x1))))
                             rt))
                     (pos (f64> anew 0.0)) (inf (f64/ 1.0 0.0))
-                    ((w0 !i64-vec) (if pos (iw-rng64-step! ws (fx+ ns 1)) ws))
-                    (tn (if pos
-                          (let ((u (f64* (f64 (fx+ (i64-vec-ref w0 (fx+ ns 5)) 1)) 1.1102230246251565e-16)))
-                            (f64+ t-next (f64/ (f64- 0.0 (ssa-log-u01 u (ssa-ltab-lit))) anew)))
-                          inf))
-                    ((f0 !f64-vec) (f64-vec-set (f64-vec-set fw mu tn) (fx+ poff mu) (if pos anew 0.0)))
                     (dep0 (fxand (fxshr rm 24) 255)) (dep1 (fxand (fxshr rm 32) 255)))
-               (gb-f16-dep f0 w0 dep0 bwin ns mpad poff roff boff t-next inf f1 w1
-                 (gb-f16-dep f1 w1 dep1 bwin ns mpad poff roff boff t-next inf f2 w2
-                   (let* ((nr (blk-scan16 f2 (fxshl bwin 4))) (nt (f64-vec-ref f2 nr)))
-                     (gb-run-fast16 (f64-vec-set f2 (fx+ boff bwin) nt) (i64-vec-set w2 bri nr)
-                                    (fx- rem-ev 1) ns mpad t-next t-end))))))))
+               (if pos
+                 (ssa-rng64-bind ws ns w0 u53
+                   (let* ((u (f64* (f64 (fx+ u53 1)) 1.1102230246251565e-16))
+                          (tn (f64+ t-next (f64/ (f64- 0.0 (ssa-log-u01 u (ssa-ltab-lit))) anew)))
+                          ((f0 !f64-vec) (f64-vec-set (f64-vec-set fw mu tn) (fx+ poff mu) anew)))
+                     (gb-f16-dep f0 w0 dep0 nv bwin ns mpad poff roff boff t-next inf f1 w1
+                       (gb-f16-dep f1 w1 dep1 nv bwin ns mpad poff roff boff t-next inf f2 w2
+                         (let* ((nr (blk-scan16 f2 (fxshl bwin 4))) (nt (f64-vec-ref f2 nr)))
+                           (gb-fast16-loop (f64-vec-set f2 (fx+ boff bwin) nt) (i64-vec-set w2 bri nr)
+                                           (fx- rem-ev 1) ns-mpad t-next))))))
+                 (let (((f0 !f64-vec) (f64-vec-set (f64-vec-set fw mu inf) (fx+ poff mu) 0.0)))
+                   (gb-f16-dep f0 ws dep0 nv bwin ns mpad poff roff boff t-next inf f1 w1
+                     (gb-f16-dep f1 w1 dep1 nv bwin ns mpad poff roff boff t-next inf f2 w2
+                       (let* ((nr (blk-scan16 f2 (fxshl bwin 4))) (nt (f64-vec-ref f2 nr)))
+                         (gb-fast16-loop (f64-vec-set f2 (fx+ boff bwin) nt) (i64-vec-set w2 bri nr)
+                                         (fx- rem-ev 1) ns-mpad t-next))))))))))
         (t
-         (let* ((rbase (fx+ (fx+ ns 22) mp1))
-                (events (fx- (i64-vec-ref iw rbase) rem-ev))
-                (m (i64-vec-ref iw (fx+ rbase 1))))
-           (cond
-             ((not (f64= (f64- t-next t-next) 0.0))
-              (gb-finish iw 0 ns t-end events (not (gb-any-active? fw poff m 0)) nil))
-             ((f64> t-next t-end) (gb-finish iw 0 ns t-end events nil nil))
-             (t (gb-finish iw 0 ns t-cur events nil t))))))))
+         (let* ((rbase (fx+ (fx+ ns 21) mp1))
+                (m (i64-vec-ref iw (fx+ rbase 1)))
+                (code (cond
+                        ((not (f64= (f64- t-next t-next) 0.0)) (if (gb-any-active? fw poff m 0) 2 1))
+                        ((f64> t-next t-end) 3)
+                        (t 4))))
+           (gb-f16-exit! iw rbase code rem-ev t-cur))))))
 
-  ;; Initializes 16-reaction block minima into fw[boff..boff+nb) and brxn into iw[ns+6..ns+6+nb), then enters gb-run-fast16.
+  ;; Runs the zero-alloc 16-block fast path and packages the final SsaResult outside the hot loop.
+  (def- gb-run-fast16 ((fw !f64-vec) (iw !i64-vec) (rem-ev i64) (ns i64) (mpad i64) (t-cur f64) (t-end f64))
+      -> (r/Result SsaResult str)
+    (let* ((mp1 (fx+ mpad 1)) (boff (fx+ (fxshl mp1 1) mp1))
+           (rbase (fx+ (fx+ ns 21) mp1))
+           (iwf (gb-fast16-loop (f64-vec-set fw (fx+ boff 16) t-end) iw rem-ev (fxor ns (fxshl mpad 16)) t-cur))
+           (code (i64-vec-ref iwf (fx+ rbase 2)))
+           (events (fx- (i64-vec-ref iwf rbase) (i64-vec-ref iwf (fx+ rbase 3))))
+           (t-out (bits->f64 (u64 (i64-vec-ref iwf (fx+ rbase 4))))))
+      (cond
+        ((fx= code 0) (r/Err "ssa: species population overflow or negative count"))
+        ((fx= code 1) (gb-finish iwf 0 ns t-end events t nil))
+        ((fx= code 2) (gb-finish iwf 0 ns t-end events nil nil))
+        ((fx= code 3) (gb-finish iwf 0 ns t-end events nil nil))
+        (t (gb-finish iwf 0 ns t-out events nil t)))))
+
+  ;; Initializes 16-reaction block minima into fw[boff..boff+nb) and brxn into iw[ns+5..ns+5+nb), then enters gb-run-fast16.
   (def- gb-f16-init-bmin ((fw !f64-vec) (iw !i64-vec) (b i64) (nb i64) (ns i64) (mpad i64) (boff i64) (max-ev i64) (t-end f64))
       -> (r/Result SsaResult str)
     (if (fx>= b nb)
       (gb-run-fast16 fw iw max-ev ns mpad 0.0 t-end)
       (let* ((br (blk-scan16 fw (fxshl b 4))) (bt (f64-vec-ref fw br)))
-        (gb-f16-init-bmin (f64-vec-set fw (fx+ boff b) bt) (i64-vec-set iw (fx+ (fx+ ns 6) b) br)
+        (gb-f16-init-bmin (f64-vec-set fw (fx+ boff b) bt) (i64-vec-set iw (fx+ (fx+ ns 5) b) br)
                           (fx+ b 1) nb ns mpad boff max-ev t-end))))
 
   ;; Launches the straight-line 2-vector 16-block fast path with dummy slot mpad (0 50/50 branch misses, 0 BlkCfg overhead).
@@ -947,18 +977,16 @@
                           (iw !i64-vec) (fw !f64-vec)) -> (r/Result SsaResult str)
     (let* ((inf (f64/ 1.0 0.0)) (mp1 (fx+ mpad 1)) (poff mp1) (roff (fxshl mp1 1)) (boff (fx+ roff mp1))
            (pop-off (fxshl m 1))
-           ((fw0 !f64-vec) (copy-f64-span fw 0 0 0 m (f64-vec-make (fx+ boff 16) inf)))
+           ((fw0 !f64-vec) (copy-f64-span fw 0 0 0 m (f64-vec-make (fx+ boff 17) inf)))
            ((fw1 !f64-vec) (f64-vec-set fw0 mpad 0.0))
            ((fw2 !f64-vec) (f64-vec-set (copy-f64-span fw m poff 0 m fw1) (fx+ poff mpad) 1.0))
            ((fw3 !f64-vec) (f64-vec-set (copy-f64-span (ssanetwork-rate net) 0 roff 0 m fw2) (fx+ roff mpad) 1.0))
-           ((iw0 !i64-vec) (copy-span-i64! (i64-vec-make (fx+ (fx+ ns mpad) 25) 0) iw pop-off 0 ns))
-           ((iw1 !i64-vec) (i64-vec-set iw0 ns 1))
-           ((iw2 !i64-vec) (pack-rng64-from! iw1 iw (fx+ pop-off ns) (fx+ ns 1) 0))
-           ((iw3 !i64-vec) (pack-rmeta16! net (fx+ ns 22) mpad 0 m iw2))
-           ((iw4 !i64-vec) (i64-vec-set iw3 (fx+ (fx+ ns 22) mpad) ns))
-           (rbase (fx+ (fx+ ns 22) mp1))
-           ((iw5 !i64-vec) (i64-vec-set (i64-vec-set iw4 rbase max-ev) (fx+ rbase 1) m)))
-      (gb-f16-init-bmin fw3 iw5 0 nb ns mpad boff max-ev t-end)))
+           ((iw0 !i64-vec) (copy-span-i64! (i64-vec-make (fx+ (fx+ ns mpad) 27) 0) iw pop-off 0 ns))
+           ((iw1 !i64-vec) (pack-rng64-from! iw0 iw (fx+ pop-off ns) ns 0))
+           ((iw2 !i64-vec) (pack-rmeta16! net (fx+ ns 21) mpad 0 m iw1))
+           (rbase (fx+ (fx+ ns 21) mp1))
+           ((iw3 !i64-vec) (i64-vec-set (i64-vec-set iw2 rbase max-ev) (fx+ rbase 1) m)))
+      (gb-f16-init-bmin fw3 iw3 0 nb ns mpad boff max-ev t-end)))
 
   ;; Initializes 16-reaction block minima into fw[boff..boff+nb) and brxn into iw[ns+5..ns+5+nb), then enters gb-run-blk.
   (def- blk-init-loop ((fw !f64-vec) (iw !i64-vec) (b i64) (nb i64) (cfg BlkCfg)) -> (r/Result SsaResult str)
