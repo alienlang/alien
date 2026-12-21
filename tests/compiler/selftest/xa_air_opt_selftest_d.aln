@@ -3261,6 +3261,115 @@
          (xa-air-w14-r4-chk sl-lut 'mll t '("_r3l") "_mlf")
          (xa-air-w14-r4-chk sl-lut 'pbce t '("_r3l") "_mlf"))))
 
+;; Verify `xa-air-m4b-l-scan-mask-loop` sets bit 2 for `"lv-bce-fh"` and `q18` gates `sink-single-use` on `loop-header`
+;; across all block positions (first, middle, last) and acyclic headers so `xa-air-m4b-opt-l-fn-post-ro` matches `xa-air-opt-l-fn-post-ro`.
+(def- xa-air-m4b-lv-bce-fh-mask-ok-p () -> bool
+  (let* ((b9 "(= (t0 i64) (l.add i (i 3))) (= (t1 i64) (l.mul i (i 5))) (= (t2 i64) (l.xor t1 (i 7))) (= (t3 i64) (l.add t2 (i 11))) (= (t4 i64) (l.mul t3 (i 13))) (= (t5 i64) (l.add t4 t0)) (= (acc1 i64) (l.add acc t5)) ")
+         (mk-fn
+           (lambda (attr big-p)
+             (let ((src
+                     (if big-p
+                       (cat "(air-module m (func f ((n i64) (p0 val (fix))) -> (i64) (attrs (effects div) loop-opt) "
+                            "(block entry ((n i64) (p0 val (fix))) (jump fh (i 0) p0 (i 0))) "
+                            "(block fh ((i i64) (p val (fix)) (acc i64)) "
+                            (if (equal attr "") "" (cat "(attrs " attr ") "))
+                            "(= (b i64) (l.val.bits p)) (= (s i64) (l.sar b (i 3))) (= (c b1) (l.lt i n)) (br c body exit)) "
+                            "(block body () " b9 "(= (i1 i64) (l.add i (i 1))) (= (b1 i64) (l.add b (i 8))) "
+                            "(= (p1 val) (l.fix.word b1) (facts fix)) (jump fh i1 p1 acc1)) "
+                            "(block exit () (= (r i64) (l.add s acc)) (ret r))))")
+                       (cat "(air-module m (func f ((n i64) (p0 val (fix))) -> (i64) (attrs (effects div) loop-opt) "
+                            "(block entry ((n i64) (p0 val (fix))) (jump fh (i 0) p0)) "
+                            "(block fh ((i i64) (p val (fix))) "
+                            (if (equal attr "") "" (cat "(attrs " attr ") "))
+                            "(= (b i64) (l.val.bits p)) (= (s i64) (l.sar b (i 3))) (= (c b1) (l.lt i n)) (br c body exit)) "
+                            "(block body () (= (i1 i64) (l.add i (i 1))) (= (b1 i64) (l.add b (i 8))) "
+                            "(= (p1 val) (l.fix.word b1) (facts fix)) (jump fh i1 p1)) (block exit () (ret s))))"))))
+               (car (xa-air-mod-funcs (cdr (xa-air-parse-str src)))))))
+         (parse1 (lambda (s) (car (xa-air-mod-funcs (cdr (xa-air-parse-str s))))))
+         (flv (funcall mk-fn "lv-bce-fh" nil))
+         (flh (funcall mk-fn "loop-header" nil))
+         (fpl (funcall mk-fn "" nil))
+         (flv2 (funcall mk-fn "lv-bce-fh" t))
+         (flh2 (funcall mk-fn "loop-header" t))
+         (fpl2 (funcall mk-fn "" t))
+         ;; Header-first (block 0), header-last (block n-1), and acyclic loop-header witnesses for q18 scan-range & cyc-free parity.
+         (fhf (funcall parse1
+                (cat "(air-module m (func f ((n i64) (p val (fix)) (i i64) (acc i64)) -> (i64) (attrs (effects div) loop-opt) "
+                     "(block fh ((n i64) (p val (fix)) (i i64) (acc i64)) (attrs loop-header) "
+                     "(= (b i64) (l.val.bits p)) (= (s i64) (l.sar b (i 3))) (= (c b1) (l.lt i n)) (br c body exit)) "
+                     "(block body () " b9 "(= (i1 i64) (l.add i (i 1))) (= (b1 i64) (l.add b (i 8))) "
+                     "(= (p1 val) (l.fix.word b1) (facts fix)) (jump fh n p1 i1 acc1)) "
+                     "(block exit () (= (r i64) (l.add s acc)) (ret r))))")))
+         (fhl (funcall parse1
+                (cat "(air-module m (func f ((n i64) (p0 val (fix))) -> (i64) (attrs (effects div) loop-opt) "
+                     "(block entry ((n i64) (p0 val (fix))) (jump fh (i 0) p0 (i 0))) "
+                     "(block body () " b9 "(= (i1 i64) (l.add i (i 1))) (= (b1 i64) (l.add b (i 8))) "
+                     "(= (p1 val) (l.fix.word b1) (facts fix)) (jump fh i1 p1 acc1)) "
+                     "(block exit () (= (r i64) (l.add s acc)) (ret r)) "
+                     "(block fh ((i i64) (p val (fix)) (acc i64)) (attrs loop-header) "
+                     "(= (b i64) (l.val.bits p)) (= (s i64) (l.sar b (i 3))) (= (c b1) (l.lt i n)) (br c body exit))))")))
+         (fac (funcall parse1
+                (cat "(air-module m (func f ((n i64) (p0 val (fix))) -> (i64) (attrs (effects div) loop-opt) "
+                     "(block entry ((n i64) (p0 val (fix))) (jump fh (i 0) p0 (i 0))) "
+                     "(block fh ((i i64) (p val (fix)) (acc i64)) (attrs loop-header) "
+                     "(= (b i64) (l.val.bits p)) (= (s i64) (l.sar b (i 3))) (= (c b1) (l.lt i n)) (br c body exit)) "
+                     "(block body () " b9 "(= (r1 i64) (l.add s acc1)) (ret r1)) "
+                     "(block exit () (= (r i64) (l.add s acc)) (ret r))))")))
+         (mlv (xa-air-m4b-l-scan-mask-loop (xa-air-fn-blocks flv) 0 (vec-len (xa-air-fn-blocks flv)) 0))
+         (mlh (xa-air-m4b-l-scan-mask-loop (xa-air-fn-blocks flh) 0 (vec-len (xa-air-fn-blocks flh)) 0))
+         (mpl (xa-air-m4b-l-scan-mask-loop (xa-air-fn-blocks fpl) 0 (vec-len (xa-air-fn-blocks fpl)) 0))
+         (rlv-m4b (xa-air-m4b-opt-l-fn-post-ro flv nil))
+         (plv-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro flv nil)))
+         (plv-m4b (xa-air-print-fn rlv-m4b))
+         (plh-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro flh nil)))
+         (plh-m4b (xa-air-print-fn (xa-air-m4b-opt-l-fn-post-ro flh nil)))
+         (ppl-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro fpl nil)))
+         (ppl-m4b (xa-air-print-fn (xa-air-m4b-opt-l-fn-post-ro fpl nil)))
+         (rlv2-m4b (xa-air-m4b-opt-l-fn-post-ro flv2 nil))
+         (plv2-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro flv2 nil)))
+         (plv2-m4b (xa-air-print-fn rlv2-m4b))
+         (plh2-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro flh2 nil)))
+         (plh2-m4b (xa-air-print-fn (xa-air-m4b-opt-l-fn-post-ro flh2 nil)))
+         (ppl2-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro fpl2 nil)))
+         (ppl2-m4b (xa-air-print-fn (xa-air-m4b-opt-l-fn-post-ro fpl2 nil)))
+         (rhf-m4b (xa-air-m4b-opt-l-fn-post-ro fhf nil))
+         (phf-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro fhf nil)))
+         (phf-m4b (xa-air-print-fn rhf-m4b))
+         (rhl-m4b (xa-air-m4b-opt-l-fn-post-ro fhl nil))
+         (phl-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro fhl nil)))
+         (phl-m4b (xa-air-print-fn rhl-m4b))
+         (rac-m4b (xa-air-m4b-opt-l-fn-post-ro fac nil))
+         (pac-ref (xa-air-print-fn (xa-air-opt-l-fn-post-ro fac nil)))
+         (pac-m4b (xa-air-print-fn rac-m4b)))
+    (and (fx= (fxand mlv 2) 2)
+         (fx= (fxand mlh 2) 2)
+         (fx= (fxand mpl 2) 0)
+         (equal plv-ref plv-m4b)
+         (not (fx< (string-find plv-m4b "p_raw" 0) 0))
+         (car (xa-air-verify-mod (xa-air-mk-mod "tlv" nil (list rlv-m4b) nil)))
+         (equal plh-ref plh-m4b)
+         (not (fx< (string-find plh-m4b "p_raw" 0) 0))
+         (equal ppl-ref ppl-m4b)
+         (fx< (string-find ppl-m4b "p_raw" 0) 0)
+         (equal plv2-ref plv2-m4b)
+         (not (fx< (string-find plv2-m4b "p_raw" 0) 0))
+         (fx< (string-find plv2-m4b "(t0 " 0) (string-find plv2-m4b "(t4 " 0))
+         (car (xa-air-verify-mod (xa-air-mk-mod "tlv2" nil (list rlv2-m4b) nil)))
+         (equal plh2-ref plh2-m4b)
+         (not (fx< (string-find plh2-m4b "p_raw" 0) 0))
+         (fx> (string-find plh2-m4b "(t0 " 0) (string-find plh2-m4b "(t4 " 0))
+         (equal ppl2-ref ppl2-m4b)
+         (fx< (string-find ppl2-m4b "p_raw" 0) 0)
+         (equal phf-ref phf-m4b)
+         (fx> (string-find phf-m4b "(t0 " 0) (string-find phf-m4b "(t4 " 0))
+         (car (xa-air-verify-mod (xa-air-mk-mod "thf" nil (list rhf-m4b) nil)))
+         (equal phl-ref phl-m4b)
+         (fx> (string-find phl-m4b "(t0 " 0) (string-find phl-m4b "(t4 " 0))
+         (car (xa-air-verify-mod (xa-air-mk-mod "thl" nil (list rhl-m4b) nil)))
+         (equal pac-ref pac-m4b)
+         (fx> (string-find pac-m4b "(t0 " 0) (string-find pac-m4b "(t4 " 0))
+         (car (xa-air-verify-mod (xa-air-mk-mod "tac" nil (list rac-m4b) nil))))))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -3276,11 +3385,12 @@
                   (cons "wdisp-sab" (xa-air-r49-wdisp-sab-ok-p))
                   (cons "r5-ou" (xa-air-r5-ou-audit-ok-p))
                   (cons "w14r4s" (xa-air-w14-r4-sound-ok-p))
-                  (cons "r3mb-lut-only" (xa-air-r3mb-lut-only-ok-p)))))
+                  (cons "r3mb-lut-only" (xa-air-r3mb-lut-only-ok-p))
+                  (cons "m4b-lvbce" (xa-air-m4b-lv-bce-fh-mask-ok-p)))))
     (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t) (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
              (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t) (eq (cdr (nth 6 rs)) t) (eq (cdr (nth 7 rs)) t)
              (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t) (eq (cdr (nth 10 rs)) t) (eq (cdr (nth 11 rs)) t)
-             (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t))
+             (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t) (eq (cdr (nth 14 rs)) t))
       t rs)))
 
 ;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).

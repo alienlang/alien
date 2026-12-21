@@ -57,7 +57,7 @@
   (list
     ;; Match NUL-terminated PVH cmdline at ram[co..co+rem): returns 10=packed+defer, 8=defer, 0=none.
     (list 'def 'guest_aln_check_pvh_cmd_at '((ram (slice u8)) (co i64) (rem i64)) '-> 'i64
-      '(if (or (< co 0) (< rem 0) (> (+ co rem) (len ram))) (return 0))
+      '(if (or (< co 0) (< rem 0) (> co (len ram)) (> rem (- (len ram) co))) (return 0))
       (list 'if (list 'and '(>= rem 34)
                       (xa-s-eq-span-acc 'ram 'co "alienfs.defer alienos.packed-com1" 0 nil)
                       '(= (at ram (+ co 33)) 0))
@@ -148,7 +148,7 @@
 
     ;; Classify command span line[start..start+n) into opcode 1..25 (0 = defer to user/unknown).
     (list 'def 'guest_aln_classify_at '((line (slice u8)) (start i64) (n i64)) '-> 'i64
-      '(if (or (< start 0) (< n 0) (> (+ start n) (len line))) (return 0))
+      '(if (or (< start 0) (< n 0) (> start (len line)) (> n (- (len line) start))) (return 0))
       (xa-s-span-dispatch-acc 'line 'start 'n
         '(("warm-dirty-probe" . 1) ("spawn" . 2) ("send" . 3) ("revoke" . 4)
           ("fault" . 5) ("kfault" . 6) ("blk-write" . 7) ("blk-read" . 8)
@@ -162,7 +162,7 @@
     ;; Classify fault/kfault subcommand span line[start..start+n): 0=empty 14=pf 13=gp 6=ud 8=df -1=bad.
     (list 'def 'guest_aln_sub_at '((line (slice u8)) (start i64) (n i64)) '-> 'i64
       '(if (= n 0) (return 0))
-      '(if (or (< start 0) (< n 0) (> (+ start n) (len line))) (return -1))
+      '(if (or (< start 0) (< n 0) (> start (len line)) (> n (- (len line) start))) (return -1))
       (list 'if (xa-s-eq-span 'line 'start 'n "pf") '(return 14))
       (list 'if (xa-s-eq-span 'line 'start 'n "gp") '(return 13))
       (list 'if (xa-s-eq-span 'line 'start 'n "ud") '(return 6))
@@ -414,7 +414,9 @@
                     (doff i64 (+ 72 (shl slot 5)))
                     (pos i64 0)
                     (i i64 0))
-        '(if (or (u>= slot 8) (u>= frame 8) (<= nl 0) (>= nl 24) (> (+ ns nl) (len line))) (return -1))
+        '(if (or (u>= slot 8) (u>= frame 8) (<= nl 0) (>= nl 24)
+                 (< ns 0) (> ns (len line)) (> nl (- (len line) ns)))
+           (return -1))
         '(put-u32! gst doff 1)
         '(put-u32! gst (+ doff 4) frame)
         '(while (< i nl) (put! gst (+ (+ doff 8) i) (at line (+ ns i))) (set! i (+ i 1)))
@@ -477,6 +479,7 @@
       (list 'if '(!= rc 0) (xa-s-ctx-err 'ctx "block I/O failed"))
       (list 'if '(!= wr 0) (xa-s-ctx-msg 'ctx 0 "blk-write ok\n"))
       (list 'let* '((plen i64 (len payload)) (pos i64 0) (i i64 0))
+        '(if (u> plen (- (len ctx) 395)) (return -1))
         (xa-s-put-str-at-acc 'ctx 384 'pos "blk-read: " 0 nil)
         '(while (< i plen)
            (let* ((b i64 (at payload i)))
@@ -562,6 +565,10 @@
             '(return (- 0 pos))))
         (list 'if '(<= mode 2)
           (list 'progn
+            (list 'if '(or (< cs 0) (< cl 0) (> cl 4000) (> cs (len line)) (> cl (- (len line) cs)))
+              (list 'progn
+                (xa-s-put-str-at-acc 'ctx 384 'pos "error: invalid storage command\n" 0 nil)
+                '(return (- 0 pos))))
             '(while (< i cl) (put! ctx (+ 384 i) (at line (+ cs i))) (set! i (+ i 1)))
             '(set! pos cl)
             (list 'if '(= mode 0)
@@ -719,6 +726,16 @@
               (nd i64 (load-u64 pbuf 984))
               (cnt i64 0)
               (d i64 0))
+         (if (or (< nd 0) (> nd 33)) (return -1))
+         (while (< d nd)
+           (let* ((off i64 (+ 1024 (* d 24)))
+                  (d0 i64 (load-u64 pbuf off))
+                  (va i64 (load-u64 pbuf (+ off 16))))
+             (if (!= (bit-and (shr d0 40) 1) 0)
+               (let* ((pa i64 (+ pages_base (shl (bit-and d0 255) 12))))
+                 (if (or (u>= (shr pa 12) 2048) (u< va 1073741824) (u>= va 1073872896)) (return -1)))))
+           (set! d (+ d 1)))
+         (set! d 0)
          (while (< d nd)
            (let* ((off i64 (+ 1024 (* d 24)))
                   (d0 i64 (load-u64 pbuf off))
@@ -726,9 +743,9 @@
              (if (!= (bit-and (shr d0 40) 1) 0)
                (let* ((pa i64 (+ pages_base (shl (bit-and d0 255) 12)))
                       (koff i64 (shl (shr pa 12) 3))
+                      (poff i64 (shl (shr (- va 1073741824) 12) 3))
                       (old i64 (load-u64 kpt koff))
-                      (upd i64 (bit-and old (bit-xor -1 2)))
-                      (poff i64 (shl (shr (- va 1073741824) 12) 3)))
+                      (upd i64 (bit-and old (bit-xor -1 2))))
                  (if (!= old upd)
                    (progn
                      (put-u64! kpt koff upd)

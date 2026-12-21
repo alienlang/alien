@@ -8,7 +8,8 @@
           parse-vmm-args init-guest-ram! load-elf64-into-ram print-usage)
 
   ;; Typed CLI parse result (flags bits: 1=flr 2=tnv 4=tanc 8=rflr 16=rtpm 32=tini 64=isint
-  ;; 128=kern 256=has-scr 512=ptr-auth-off 1024=has-sock 2048=has-snap 4096=test-eintr).
+  ;; 128=kern 256=has-scr 512=ptr-auth-off 1024=has-sock 2048=has-snap 4096=test-eintr
+  ;; 8192=has-blk 16384=has-sppm 32768=has-lppm 65536=has-uppm).
   ;; binfo = #(scenario quiet-ms sealed-wctr blk-op interactive-flags timeout-sec).
   ;; extra = #(kvm-dev sock-dir sock-base snap-dir).
   (struct ParseSt (ok bool) (kern str) (flags i64) (scr str) (flr str) (tnv str) (tanc str)
@@ -208,13 +209,13 @@
         ((equal fl "--tpm-anchor")
          (make-ParseSt t kern (fxor fm 4) scr flr tnv v blk sppm lppm uppm ec evs bi ex))
         ((equal fl "--blk-image")
-         (make-ParseSt t kern fm scr flr tnv tanc v sppm lppm uppm ec evs bi ex))
+         (make-ParseSt t kern (fxor fm 8192) scr flr tnv tanc v sppm lppm uppm ec evs bi ex))
         ((or (equal fl "--scanout-ppm") (equal fl "--scanout-out"))
-         (make-ParseSt t kern fm scr flr tnv tanc blk v lppm uppm ec evs bi ex))
+         (make-ParseSt t kern (fxor fm 16384) scr flr tnv tanc blk v lppm uppm ec evs bi ex))
         ((equal fl "--lock-ppm")
-         (make-ParseSt t kern fm scr flr tnv tanc blk sppm v uppm ec evs bi ex))
+         (make-ParseSt t kern (fxor fm 32768) scr flr tnv tanc blk sppm v uppm ec evs bi ex))
         ((equal fl "--unlock-ppm")
-         (make-ParseSt t kern fm scr flr tnv tanc blk sppm lppm v ec evs bi ex))
+         (make-ParseSt t kern (fxor fm 65536) scr flr tnv tanc blk sppm lppm v ec evs bi ex))
         ((equal fl "--interactive-sock")
          (let ((sp (split-sock-path v)))
            (st-with-extra (st-with-extra st 1 (car sp) 1088) 2 (cdr sp) 0)))
@@ -228,7 +229,7 @@
              ((fx= pa 0)
               (make-ParseSt t kern (fxor fm 512) scr flr tnv tanc blk sppm lppm uppm ec evs bi ex))
              (t
-              (make-ParseSt t kern (fxand fm (fx- 8191 512)) scr flr tnv tanc blk sppm lppm uppm ec evs bi ex)))))
+              (make-ParseSt t kern (fx- fm (fxand fm 512)) scr flr tnv tanc blk sppm lppm uppm ec evs bi ex)))))
         ((equal fl "--blk-op")
          (let ((op (blk-op-code v)))
            (if (fx= op 0) (st-with-ok st nil) (st-with-binfo st 3 op))))
