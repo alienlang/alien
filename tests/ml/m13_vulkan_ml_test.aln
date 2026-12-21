@@ -2,6 +2,7 @@
 ;;; Verifies the zero-dependency dlopen Vulkan 1.1 compute backend: emitted SPIR-V kernels, the SPIR-V
 ;;; verifier and CPU interpreter vs FP64, strict gcc/clang/UBSan/AArch64/NDK builds, spirv-val, live GPU.
 
+(import fs_safe :as fs_safe)
 (import sh :as sh)
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
@@ -407,8 +408,10 @@
       ((and (null gcc) (null clang)) (print "[SKIP] Vulkan C builds and SPIR-V interpreter checks: gcc and clang not found"))
       (t
        (sh/with-temp-dir "m13-vulkan"
-         (lambda ((dir str))
-           (let ((gen-flags (gen-spirv-flags! dir (str timer))))
+         (lambda ((raw-dir str))
+           (let* ((cr (fs_safe/realpath-m raw-dir))
+                  (dir (if (car cr) (cdr cr) (error (cat "m13_vulkan_ml_test: canonicalize temp dir failed: " (cdr cr)))))
+                  (gen-flags (gen-spirv-flags! dir (str timer))))
              (run-native-builds! dir gcc clang gen-flags (str timer))
              (verify-no-spirv-unavailable! dir (if (null gcc) clang gcc) (str timer))
              (verify-leaf-builder-rejects-reloc! dir (if (null gcc) clang gcc) (str timer))
