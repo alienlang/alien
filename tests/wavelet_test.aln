@@ -766,6 +766,139 @@
       (assert! (f64< ea 1.0e-12) (cat "12k alternating (Nyquist) CWT vs direct DFT oracle: " (f64->str ea))))
     t))
 
+;; Checks that Result is Err containing expected substring sub.
+(def- assert-err-has ((r (res/Result f64-vec str)) (sub str) (ctx str)) -> bool
+  (match r
+    ((res/Ok _) (error (cat "expected Err for " ctx)))
+    ((res/Err msg)
+     (if (fx>= (string-find msg sub 0) 0)
+       t
+       (error (cat ctx ": unexpected Err=" msg ", want=" sub))))))
+
+;; Checks that Wavedec1d Result is Err containing expected substring sub.
+(def- assert-wdec-err-has ((r (res/Result wd/Wavedec1d str)) (sub str) (ctx str)) -> bool
+  (match r
+    ((res/Ok _) (error (cat "expected Err for " ctx)))
+    ((res/Err msg)
+     (if (fx>= (string-find msg sub 0) 0)
+       t
+       (error (cat ctx ": unexpected Err=" msg ", want=" sub))))))
+
+;; Checks non-finite injection at idx in x for wavedec-1d fast path (kills missed-lane or wrong-message mutants).
+(def- check-dwt8-nonfin-at ((base f64-vec) (idx i64) (bad f64) (mode sym)) -> bool
+  (let* (((x !f64-vec) (wf/wavelet-copy-f64-range base 0 (f64-vec-len base)))
+         (xb (f64-vec-set x idx bad)))
+    (assert-wdec-err-has (wd/wavedec-1d xb 'db4 4 mode) "non-finite" (cat "wavedec-nonfin@" (str idx)))))
+
+;; Checks non-finite injection at idx in detail level lv of a Wavedec1d (kills waverec post-check mutants).
+(def- check-waverec8-bad-detail ((dec wd/Wavedec1d) (lv i64) (idx i64) (bad f64)) -> bool
+  (let* ((ds (wd/wavedec1d-details dec))
+         (d0 (vec-ref ds lv))
+         ((d1 !f64-vec) (wf/wavelet-copy-f64-range d0 0 (f64-vec-len d0)))
+         (d2 (f64-vec-set d1 idx bad))
+         (ds2 (vec-set ds lv d2))
+         (dec2 (wd/make-wavedec1d (wd/wavedec1d-ca dec) ds2 (wd/wavedec1d-lengths dec)
+                                  (wd/wavedec1d-orig-len dec) (wd/wavedec1d-wavelet dec) (wd/wavedec1d-mode dec))))
+    (assert-err-has (wd/waverec-1d dec2) "detail contains non-finite" (cat "waverec-cd@" (str lv) ":" (str idx)))))
+
+;; Verifies wavelet-opt optimizations: fused deint-eo/interleave + 64B-aligned db, post-check finiteness &
+;; overflow error parity, f64-vec-dot norm-safe?, 4-step forward rfft, dirty-psi non-monotonic scales & omega0,
+;; L1D-hot tb tile2k/half4/q13, nb=16 serpentine & non-multiple parallel parity, and wavelet-cwt-br-small-stages OOB.
+(def- check-wavelet-opt-regressions () -> bool
+  (let* ((nan (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+         ;; 1. wavelet-vec-norm-safe? (f64-vec-dot v v) edge cases: empty, finite, NaN, +/-Inf, +/-1e200 non-cancellation.
+         (_ns0 (assert! (wf/wavelet-vec-norm-safe? (f64-vec-make 0 0.0)) "norm-safe empty"))
+         (_ns1 (assert! (wf/wavelet-vec-norm-safe? (f64-vec-from-list (list -1.5 0.0 2.5))) "norm-safe finite"))
+         (_ns2 (assert! (not (wf/wavelet-vec-norm-safe? (f64-vec-from-list (list 1.0 nan 2.0)))) "norm-safe NaN"))
+         (_ns3 (assert! (not (wf/wavelet-vec-norm-safe? (f64-vec-from-list (list 0.0 pinf)))) "norm-safe +Inf"))
+         (_ns4 (assert! (not (wf/wavelet-vec-norm-safe? (f64-vec-from-list (list ninf 0.0)))) "norm-safe -Inf"))
+         (_ns5 (assert! (not (wf/wavelet-vec-norm-safe? (f64-vec-from-list (list -1.0e200 1.0e200)))) "norm-safe 1e200"))
+         ;; Near-DBL_MAX parity across n=4,8,9,10: matches baseline vec-ssq-8 + sequential tail on x86-64 & AArch64.
+         (ns6-l (list 1.3407807929942591e154 2.094044001341481e146 2.078945252297793e146 2.6069478082044206e146))
+         (ns7-l (list 1.3407807929942594e154 1.7460054023961112e146 1.3314063999977541e146 1.0586952457892723e146))
+         (_ns6 (assert! (wf/wavelet-vec-norm-safe? (f64-vec-from-list ns6-l)) "norm-safe n=4 finite boundary"))
+         (_ns7 (assert! (not (wf/wavelet-vec-norm-safe? (f64-vec-from-list ns7-l))) "norm-safe n=4 overflow boundary"))
+         (_ns8 (assert! (not (wf/wavelet-vec-norm-safe? (f64-vec-from-list (append ns6-l (list 0.0 0.0 0.0 0.0)))))
+                        "norm-safe n=8 tree-sum overflow"))
+         (_ns9 (assert! (wf/wavelet-vec-norm-safe? (f64-vec-from-list (append ns7-l (list 0.0 0.0 0.0 0.0))))
+                        "norm-safe n=8 tree-sum finite"))
+         (_ns10 (assert! (not (wf/wavelet-vec-norm-safe? (f64-vec-from-list (append ns6-l (list 0.0 0.0 0.0 0.0 0.0)))))
+                         "norm-safe n=9 tree-sum overflow"))
+         (_ns11 (assert! (wf/wavelet-vec-norm-safe? (f64-vec-from-list (append ns7-l (list 0.0 0.0 0.0 0.0 0.0 0.0))))
+                         "norm-safe n=10 tree-sum finite"))
+         ;; 2. 8-tap ortho wavedec/waverec fast path: tile/mod-8 boundaries + non-finite injection + overflow distinction.
+         (_b2 (check-r821-dwt-bounds (list 128 129 135 136 520 1024 1031 1033 2048 2049)))
+         (x1033 (make-sig 1033 1033))
+         (_nf0 (check-dwt8-nonfin-at x1033 0 nan 'symmetric))
+         (_nf1 (check-dwt8-nonfin-at x1033 1 pinf 'zero))
+         (_nf2 (check-dwt8-nonfin-at x1033 517 ninf 'constant))
+         (_nf3 (check-dwt8-nonfin-at x1033 1032 nan 'symmetric))
+         (dec4 (ok-wdec1 (wd/wavedec-1d x1033 'db4 4 'symmetric) "opt-dec4"))
+         (ca4 (wd/wavedec1d-ca dec4))
+         (ca-bad (f64-vec-set (wf/wavelet-copy-f64-range ca4 0 (f64-vec-len ca4)) (fx- (f64-vec-len ca4) 1) nan))
+         (dec-ca-bad (wd/make-wavedec1d ca-bad (wd/wavedec1d-details dec4) (wd/wavedec1d-lengths dec4)
+                                        (wd/wavedec1d-orig-len dec4) 'db4 'symmetric))
+         (_wca (assert-err-has (wd/waverec-1d dec-ca-bad) "approximation invalid or non-finite" "waverec-ca-nan"))
+         (_wcd0 (check-waverec8-bad-detail dec4 0 0 nan))
+         (_wcd1 (check-waverec8-bad-detail dec4 0 (fx- (f64-vec-len (vec-ref (wd/wavedec1d-details dec4) 0)) 1) pinf))
+         (_wcd3 (check-waverec8-bad-detail dec4 3 1 ninf))
+         (xhuge (f64-vec-make 256 1.5e308))
+         (_wovf (assert-wdec-err-has (wd/wavedec-1d xhuge 'db4 3 'symmetric) "overflow" "wavedec-huge-overflow"))
+         ;; 2b. waverec-1d cold-path error precedence (coarser non-finite detail beats finer dim/len tamper & same-level max-work).
+         (dec128 (ok-wdec1 (wd/wavedec-1d (make-sig 128 128) 'db4 2 'symmetric) "prec-dec128"))
+         (ds128 (wd/wavedec1d-details dec128))
+         (ds128-bad (vec (f64-vec-make 66 0.0) (f64-vec-make (f64-vec-len (vec-ref ds128 1)) nan)))
+         (dec128-gpt (wd/make-wavedec1d (wd/wavedec1d-ca dec128) ds128-bad (wd/wavedec1d-lengths dec128) 128 'db4 'symmetric))
+         (_pr1 (assert-err-has (wd/waverec-1d dec128-gpt) "detail contains non-finite" "repro-waverec-coarse-nan-vs-fine-len"))
+         (dec128-3 (ok-wdec1 (wd/wavedec-1d (make-sig 128 129) 'db4 3 'symmetric) "prec-dec128-3"))
+         (ds3 (wd/wavedec1d-details dec128-3))
+         (lens3 (wd/wavedec1d-lengths dec128-3))
+         (lens3-bad (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 (i64-vec-ref lens3 0)) 1 1) 2 (i64-vec-ref lens3 2)))
+         (ds3-c2nan (vec-set ds3 2 (f64-vec-make (f64-vec-len (vec-ref ds3 2)) nan)))
+         (dec3-c2 (wd/make-wavedec1d (wd/wavedec1d-ca dec128-3) ds3-c2nan lens3-bad 128 'db4 'symmetric))
+         (_pr2 (assert-err-has (wd/waverec-1d dec3-c2) "detail contains non-finite" "repro-waverec-coarse-nan-vs-lens1-tamper"))
+         (ds3-c1nan (vec-set ds3 1 (f64-vec-make (f64-vec-len (vec-ref ds3 1)) nan)))
+         (dec3-c1 (wd/make-wavedec1d (wd/wavedec1d-ca dec128-3) ds3-c1nan lens3-bad 128 'db4 'symmetric))
+         (_pr3 (assert-err-has (wd/waverec-1d dec3-c1) "stored level length mismatch" "repro-waverec-same-lv-len-beats-nan"))
+         (dec3-wk (wd/make-wavedec1d (wd/wavedec1d-ca dec128-3) ds3-c1nan lens3 128 'db4 'symmetric))
+         (lim-wk (wf/make-waveletlimits 33554432 33554432 30 4096 500))
+         (_pr4 (assert-err-has (wd/waverec-1d-with-limits dec3-wk lim-wk) "detail contains non-finite" "repro-waverec-same-lv-nan-beats-max-work"))
+         ;; 3. Dirty-psi non-monotonic scales + omega0=15.0 (k-lo-m > 1) + omega0=2.0 (large adm) at m=16384 vs direct DFT oracle.
+         (sig16k (make-sig 16384 202612))
+         (xh16 (match (fft/rfft sig16k) ((res/Ok v) v) ((res/Err e) (error e))))
+         (ts16 (list 0 1 7 127 128 511 512 4095 4096 8192 16383))
+         (sc-nm (f64-vec-from-list (list 2.0 128.0 2.5 96.0 4.0 64.0 1.0 180.0)))
+         (sc-w15 (f64-vec-from-list (list 12.0 8.0 18.0 6.0 128.0 96.0 5.5 180.0)))
+         (cm-nm (ok-cwtc (w2/cwt-morlet sig16k sc-nm 6.0) "nm-6"))
+         (cm-nmp (ok-cwtc (w2/cwt-morlet-par sig16k sc-nm 6.0) "nm-6p"))
+         (cm-w15 (ok-cwtc (w2/cwt-morlet sig16k sc-w15 15.0) "nm-15"))
+         (cm-w2 (ok-cwtc (w2/cwt-morlet sig16k sc-nm 2.0) "nm-2"))
+         (e-nm (direct-oracle cm-nm (fft/complexvec-re xh16) (fft/complexvec-im xh16) sc-nm 0 8 16384 16384 6.0 ts16 0.0))
+         (e-w15 (direct-oracle cm-w15 (fft/complexvec-re xh16) (fft/complexvec-im xh16) sc-w15 0 8 16384 16384 15.0 ts16 0.0))
+         (e-w2 (direct-oracle cm-w2 (fft/complexvec-re xh16) (fft/complexvec-im xh16) sc-nm 0 8 16384 16384 2.0 ts16 0.0))
+         ;; 4. nb=16 serpentine (ns=64,32) and non-multiple (ns=37) bit-exact serial==par at n=4096 (even-r 4-step rfft!).
+         (sig4k (make-sig 4096 409616))
+         (sc64 (make-log-scales (f64-vec-make 64 0.0) 0 64 2.0 (f64/ (mp/log 64.0) 63.0)))
+         (sc37 (make-log-scales (f64-vec-make 37 0.0) 0 37 2.0 (f64/ (mp/log 64.0) 36.0)))
+         (c64s (ok-cwtc (w2/cwt-morlet sig4k sc64 6.0) "c64s"))
+         (c64p (ok-cwtc (w2/cwt-morlet-par sig4k sc64 6.0) "c64p"))
+         (c37s (ok-cwtc (w2/cwt-morlet sig4k sc37 6.0) "c37s"))
+         (c37p (ok-cwtc (w2/cwt-morlet-par sig4k sc37 6.0) "c37p"))
+         ;; 5. Public wavelet-cwt-br-small-stages OOB fail-closed guard (zero raises).
+         (ab0 (f64-vec-make 8 3.25))
+         (ab1 (wf/wavelet-cwt-br-small-stages ab0 ab0 (vec 0 999) ab0 ab0 64 32 (f64-vec-make 8 3.25))))
+    (assert! (vec-bits-eq? (w2/cwtcomplex-re cm-nm) (w2/cwtcomplex-re cm-nmp) 0 (fx* 8 16384)) "nm-6 re ser!=par")
+    (assert! (vec-bits-eq? (w2/cwtcomplex-im cm-nm) (w2/cwtcomplex-im cm-nmp) 0 (fx* 8 16384)) "nm-6 im ser!=par")
+    (assert! (f64< e-nm 1.0e-12) (cat "non-monotonic dirty-psi w0=6 oracle err: " (f64->str e-nm)))
+    (assert! (f64< e-w15 1.0e-12) (cat "dirty-psi w0=15 oracle err: " (f64->str e-w15)))
+    (assert! (f64< e-w2 1.0e-12) (cat "dirty-psi w0=2 (large adm) oracle err: " (f64->str e-w2)))
+    (assert! (vec-bits-eq? (w2/cwtcomplex-re c64s) (w2/cwtcomplex-re c64p) 0 (fx* 64 4096)) "nb=16 serp64 re ser!=par")
+    (assert! (vec-bits-eq? (w2/cwtcomplex-im c64s) (w2/cwtcomplex-im c64p) 0 (fx* 64 4096)) "nb=16 serp64 im ser!=par")
+    (assert! (vec-bits-eq? (w2/cwtcomplex-re c37s) (w2/cwtcomplex-re c37p) 0 (fx* 37 4096)) "nb=16 nonmult37 re ser!=par")
+    (assert! (vec-bits-eq? (w2/cwtcomplex-im c37s) (w2/cwtcomplex-im c37p) 0 (fx* 37 4096)) "nb=16 nonmult37 im ser!=par")
+    (assert! (f64= (f64-vec-ref ab1 0) 3.25) "br-small-stages OOB must be no-op")
+    t))
+
 ;; Full pure zero-capability test entry point verifying every oracle and printing the deterministic SHA-256 marker.
 (def main () -> str
   (let* ((ws (wf/wavelet-names))
@@ -786,6 +919,7 @@
          (_rev (check-review-regressions))
          (_r4s (check-4step-and-large-regressions))
          (_r821 (check-r821-wavelet-edges))
+         (_wopt (check-wavelet-opt-regressions))
          (dig (main-digest))
          (worst (fmax (fmax (fmax e-flt e-pr1) (fmax e-mlev e-pars)) (fmax (fmax e-l1 e-l2) (fmax e-swt e-d2)))))
     (assert! (f64< worst 1.0e-13) (cat "overall worst error >= 1e-13: " (f64->str worst)))
