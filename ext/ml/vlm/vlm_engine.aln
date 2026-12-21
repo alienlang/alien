@@ -1,0 +1,591 @@
+;;; ext/ml/vlm/vlm_engine.aln -- Pure-Alien C11 ABI Engine Entrypoints for libalien_vlm_cuda.so.
+
+(module vlm_engine
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_state :as st)
+  (import vlm_mrope :as mr)
+  (import vlm_vit :as vit)
+  (import vlm_llm :as llm)
+  (import vlm_safetensors :as stf)
+  (import vlm_ptx_all :as vptx)
+
+  (extern-c x-getrandom "getrandom" ((buf c-ptr) (n u64) (flags u32)) -> i64)
+
+  ;; Generates a thread-safe non-zero 64-bit unique engine_id for foreign-handle isolation.
+  (def- next-engine-id ((eng int)) -> int !ffi
+    (let* ((b (cu/c-calloc 1 8))
+           (r (if (= b 0) 0 (x-getrandom b 8 0)))
+           (v (if (and (not (= b 0)) (fx= r 8)) (ffi-read-u64 b 0) eng)))
+      (if (not (= b 0)) (cu/c-free b))
+      (if (= v 0) 1 v)))
+
+  ;; Exact IEEE/Python half-to-even integer division round(n / f).
+  (def- round-half-even-div ((n i64) (f i64)) -> i64
+    (let* ((q (fx/ n f)) (r (fxmod n f)) (r2 (fx* r 2)))
+      (cond
+        ((fx< r2 f) q)
+        ((fx> r2 f) (fx+ q 1))
+        ((not (fx= (fxand q 1) 0)) (fx+ q 1))
+        (t q))))
+
+  ;; Runs body-fn under non-blocking trylock mutex ENG_MU (no unsynchronized DMA reads on BUSY).
+  (def- with-vlm-busy ((eng int) (err int) (body-fn (fn () i64 (!ffi !try)))) -> i64 (!ffi !try)
+    (if (not (fx= (cu/c-mu-trylock (+ eng (st/ENG_MU))) 0))
+      (cu/vlm-set-err err (cu/VLM_ERR_BUSY) (cu/VLM_DMA_UNPROVEN_QUARANTINE) "engine busy")
+      (let ((res (xa-try body-fn)))
+        (if (eq (at res 0) 'ok)
+          (progn (cu/c-mu-unlock (+ eng (st/ENG_MU))) (at res 1))
+          (progn
+            (ffi-write-i32 eng (st/ENG_POISON) 1)
+            (ffi-write-i32 eng (st/ENG_DMA_QUAR) 1)
+            (cu/c-mu-unlock (+ eng (st/ENG_MU)))
+            (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_UNPROVEN_QUARANTINE) "internal runtime error; engine poisoned"))))))
+
+  ;; Runs body-fn with ENG_CTX pushed; drains BEFORE popping on exception and preserves CONTEXT_LOST.
+  (def- with-vlm-ctx ((eng int) (err int) (body-fn (fn () i64 (!ffi !try)))) -> i64 (!ffi !try)
+    (let* ((cur-r (cu/cu-ctx-get)) (grc (car cur-r)) (tgt (ffi-read-u64 eng (st/ENG_CTX)))
+           (need-push (and (fx= grc 0) (not (= (cdr cur-r) tgt))))
+           (prc (if (and (fx= grc 0) need-push) (cu/cu-ctx-push tgt) 0))
+           (bind-rc (if (not (fx= grc 0)) grc prc)))
+      (if (not (fx= bind-rc 0))
+        (if (cu/vlm-is-sticky-cu bind-rc)
+          (progn (ffi-write-i32 eng (st/ENG_CTX_LOST) 1)
+                 (cu/vlm-set-err err (cu/VLM_ERR_CONTEXT_LOST) (st/vlm-dma-state eng) "CUDA context bind lost"))
+          (progn (ffi-write-i32 eng (st/ENG_POISON) 1)
+                 (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (st/vlm-dma-state eng) "CUDA context bind failed")))
+        (let* ((res (xa-try body-fn))
+               (body-rc (if (eq (at res 0) 'ok) (at res 1)
+                          (let ((drc (st/vlm-drain-stream eng err "ctx_exception_drain")))
+                            (ffi-write-i32 eng (st/ENG_POISON) 1)
+                            (if (not (fx= drc 0)) drc
+                              (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (st/vlm-dma-state eng) "internal runtime error; engine poisoned")))))
+               (pop-rc (if need-push (cu/cu-ctx-pop) 0)))
+          (if (fx= pop-rc 0) body-rc
+            (let ((lost (or (not (fx= (ffi-read-i32 eng (st/ENG_CTX_LOST)) 0))
+                            (cu/vlm-is-sticky-cu pop-rc)
+                            (fx= body-rc (cu/VLM_ERR_CONTEXT_LOST)))))
+              (if lost (ffi-write-i32 eng (st/ENG_CTX_LOST) 1) (ffi-write-i32 eng (st/ENG_POISON) 1))
+              (cu/vlm-set-err err (if lost (cu/VLM_ERR_CONTEXT_LOST) (cu/VLM_ERR_CUDA))
+                              (st/vlm-dma-state eng) "cuCtxPopCurrent failed; engine poisoned")))))))
+
+  ;; Acquires ENG_MU, validates caller args under lock (zero unsync DMA read), checks readiness, then binds context.
+  (def- with-vlm-checked ((eng int) (need-w bool) (bad-arg bool) (bad-msg str) (err int) (body-fn (fn () i64 (!ffi !try)))) -> i64 (!ffi !try)
+    (if (= eng 0) (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) bad-msg)
+      (with-vlm-busy eng err
+        (lambda ()
+          (if bad-arg (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (st/vlm-dma-state eng) bad-msg)
+            (let ((rdy (check-engine-ready eng need-w err)))
+              (if (not (fx= rdy 0)) rdy (with-vlm-ctx eng err body-fn))))))))
+
+  ;; Finalizes call status, poisons on CUDA failure, and preserves dma_quarantined in VlmError.
+  (def- finalize-call ((eng int) (rc i64) (err int) (op str)) -> i64 !ffi
+    (if (and (fx= rc (cu/VLM_ERR_CUDA)) (not (= eng 0))) (ffi-write-i32 eng (st/ENG_POISON) 1))
+    (if (and (not (fx= rc 0)) (not (= err 0)))
+      (let ((dma (st/vlm-dma-state eng)))
+        (cond
+          ((not (fx= (ffi-read-i32 err 0) rc)) (cu/vlm-set-err err rc dma (cat op " failed")))
+          ((fx= dma (cu/VLM_DMA_UNPROVEN_QUARANTINE)) (ffi-write-i32 err 4 (cu/VLM_DMA_UNPROVEN_QUARANTINE))))))
+    rc)
+
+  ;; Checks engine health (context_lost, poisoned, and optional weights_loaded).
+  (def- check-engine-ready ((eng int) (need-w bool) (err int)) -> i64 !ffi
+    (let ((dma (st/vlm-dma-state eng)))
+      (cond
+        ((not (fx= (ffi-read-i32 eng (st/ENG_CTX_LOST)) 0))
+         (cu/vlm-set-err err (cu/VLM_ERR_CONTEXT_LOST) dma "engine context lost"))
+        ((not (fx= (ffi-read-i32 eng (st/ENG_POISON)) 0))
+         (cu/vlm-set-err err (cu/VLM_ERR_POISONED) dma "engine poisoned"))
+        ((and need-w (fx= (ffi-read-i32 eng (st/ENG_LOADED)) 0))
+         (cu/vlm-set-err err (cu/VLM_ERR_NOT_LOADED) dma "weights not loaded"))
+        (t (cu/VLM_OK)))))
+
+  ;; Returns true if any sequence slot in seq_registry[0..63] is currently live.
+  (def- any-live-seq? ((eng int) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i (cu/VLM_MAX_SEQS)) nil)
+      ((not (fx= (ffi-read-u32 (st/vlm-seq-ptr eng i) (st/SEQ_LIVE)) 0)) t)
+      (t (any-live-seq? eng (fx+ i 1)))))
+
+  ;; Finds first free sequence slot index in [0, 64), or -1 if full.
+  (def- find-free-seq-slot ((eng int) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i (cu/VLM_MAX_SEQS)) -1)
+      ((fx= (ffi-read-u32 (st/vlm-seq-ptr eng i) (st/SEQ_LIVE)) 0) i)
+      (t (find-free-seq-slot eng (fx+ i 1)))))
+
+  ;; Initializes free page stack for Qwen2.5-VL in descending order.
+  (def- init-free-pages ((eng int) (i i64) (mp i64)) -> i64 !ffi
+    (if (or (fx>= i mp) (fx>= i (cu/VLM_QWEN_MAX_PAGES_CAP))) 0
+      (progn
+        (ffi-write-i32 eng (fx+ (st/ENG_FREE_STK) (fx* i 4)) (fx- (fx- mp 1) i))
+        (init-free-pages eng (fx+ i 1) mp))))
+
+  ;; Pops need physical KV pages from ENG_FREE_STK into seq slot page_ids[0..need-1].
+  (def- pop-seq-pages ((eng int) (s int) (i i64) (need i64)) -> i64 !ffi
+    (if (fx>= i need) 0
+      (let ((fp (fx- (ffi-read-u32 eng (st/ENG_FREE_PGS)) 1)))
+        (ffi-write-i32 eng (st/ENG_FREE_PGS) fp)
+        (ffi-write-i32 s (fx+ (st/SEQ_PIDS) (fx* i 4)) (ffi-read-u32 eng (fx+ (st/ENG_FREE_STK) (fx* fp 4))))
+        (pop-seq-pages eng s (fx+ i 1) need))))
+
+  ;; Pushes num-pages physical KV pages from seq slot back onto ENG_FREE_STK.
+  (def- push-seq-pages ((eng int) (s int) (i i64) (np i64)) -> i64 !ffi
+    (if (fx>= i np) 0
+      (let ((fp (ffi-read-u32 eng (st/ENG_FREE_PGS))))
+        (ffi-write-i32 eng (fx+ (st/ENG_FREE_STK) (fx* fp 4)) (ffi-read-u32 s (fx+ (st/SEQ_PIDS) (fx* i 4))))
+        (ffi-write-i32 eng (st/ENG_FREE_PGS) (fx+ fp 1))
+        (push-seq-pages eng s (fx+ i 1) np))))
+
+  ;; Destroys the 4 decode CUDA Graph exec handles stored in ENG_DGRAPHS.
+  (def- destroy-graphs-loop ((eng int) (i i64)) -> i64 !ffi
+    (if (fx>= i (cu/VLM_MAX_BUCKETS)) 0
+      (let ((ge (ffi-read-u64 eng (fx+ (st/ENG_DGRAPHS) (fx* i 8)))))
+        (if (not (= ge 0)) (cu/cu-graph-exec-del ge))
+        (destroy-graphs-loop eng (fx+ i 1)))))
+
+  ;; Destroys engine resources (honoring context_lost & dma_quarantined), mutex, and struct.
+  (def destroy-engine-impl ((eng int)) -> i64 !ffi
+    (if (= eng 0) 0
+      (progn
+        (if (and (fx= (ffi-read-i32 eng (st/ENG_CTX_LOST)) 0) (fx= (ffi-read-i32 eng (st/ENG_DMA_QUAR)) 0))
+          (let ((ctx (ffi-read-u64 eng (st/ENG_CTX))))
+            (if (not (= ctx 0))
+              (let* ((cur-r (cu/cu-ctx-get))
+                     (need-push (and (fx= (car cur-r) 0) (not (= (cdr cur-r) ctx))))
+                     (bound (and (fx= (car cur-r) 0) (or (not need-push) (fx= (cu/cu-ctx-push ctx) 0)))))
+                (if bound
+                  (progn
+                    (destroy-graphs-loop eng 0)
+                    (cu/c-lt-desc-del (ffi-read-u64 eng (st/ENG_LT_GELU)))
+                    (cu/c-lt-desc-del (ffi-read-u64 eng (st/ENG_LT_BIAS)))
+                    (cu/c-lt-desc-del (ffi-read-u64 eng (st/ENG_LT_TN)))
+                    (cu/c-lt-destroy (ffi-read-u64 eng (st/ENG_LT_H)))
+                    (cu/cu-stream-del (ffi-read-u64 eng (st/ENG_STREAM)))
+                    (cu/cu-free (ffi-read-u64 eng (st/ENG_WS)))
+                    (cu/cu-free (ffi-read-u64 eng (st/ENG_SLAB)))
+                    (cu/cu-free-host (ffi-read-u64 eng (st/ENG_HSTAGE)))
+                    (if need-push (cu/cu-ctx-pop))))))
+            (if (not (fx= (ffi-read-i32 eng (st/ENG_HAS_PRIM)) 0))
+              (cu/cu-prim-release (ffi-read-i32 eng (st/ENG_DEV))))))
+        (cu/c-mu-destroy (+ eng (st/ENG_MU)))
+        (cu/c-free eng)
+        0)))
+
+  ;; Queries CUDA Driver device capabilities into VlmDeviceCaps struct out-caps.
+  (def- query-caps-impl ((dev i64) (out-caps int) (err int)) -> i64 !ffi
+    (if (= out-caps 0) (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "null out_caps")
+      (progn
+        (cu/cu-init)
+        (let ((dr (cu/cu-dev-get dev)))
+          (if (not (fx= (car dr) 0))
+            (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid CUDA device")
+            (let* ((cd (cdr dr))
+                   (r-maj (cu/cu-dev-attr 75 cd)) (r-min (cu/cu-dev-attr 76 cd))
+                   (r-sm (cu/cu-dev-attr 16 cd)) (r-opt (cu/cu-dev-attr 97 cd))
+                   (r-mem (cu/cu-dev-total-mem cd)))
+              (if (or (not (fx= (car r-maj) 0)) (not (fx= (car r-min) 0))
+                      (not (fx= (car r-sm) 0)) (not (fx= (car r-opt) 0)) (not (fx= (car r-mem) 0)))
+                (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "failed to query device attrs")
+                (let* ((maj (cdr r-maj)) (min (cdr r-min)) (ltv (cu/c-lt-version))
+                       (is90 (and (fx= maj 9) (fx= min 0))))
+                  (cu/c-memset out-caps 0 48)
+                  (ffi-write-i32 out-caps 0 dev) (ffi-write-i32 out-caps 4 maj)
+                  (ffi-write-i32 out-caps 8 min) (ffi-write-i32 out-caps 12 (cdr r-sm))
+                  (ffi-write-u64 out-caps 16 (cdr r-opt)) (ffi-write-u64 out-caps 24 (cdr r-mem))
+                  (ffi-write-i32 out-caps 32 ltv)
+                  (ffi-write-i32 out-caps 36 (if (and is90 (fx>= ltv 120900)) 1 0))
+                  (ffi-write-i32 out-caps 40 (if is90 1 0))
+                  (cu/VLM_OK)))))))))
+
+  ;; Configures TRANSA=T, TRANSB=N, and BIAS/GELU_BIAS epilogues on the 3 cuBLASLt matmul descs.
+  (def- init-lt-descs ((eng int)) -> i64 !ffi
+    (let ((b (cu/c-calloc 1 24))
+          (d0 (ffi-read-u64 eng (st/ENG_LT_TN)))
+          (d1 (ffi-read-u64 eng (st/ENG_LT_BIAS)))
+          (d2 (ffi-read-u64 eng (st/ENG_LT_GELU))))
+      (if (= b 0) (cu/VLM_ERR_CUDA)
+        (progn
+          (ffi-write-i32 b 0 1) (ffi-write-i32 b 4 0) (ffi-write-i32 b 8 4)
+          (ffi-write-i32 b 12 36) (ffi-write-i32 b 16 14)
+          (let ((ok (and (fx= (cu/c-lt-desc-set d0 3 b 4) 0) (fx= (cu/c-lt-desc-set d0 4 (+ b 4) 4) 0)
+                         (fx= (cu/c-lt-desc-set d1 3 b 4) 0) (fx= (cu/c-lt-desc-set d1 4 (+ b 4) 4) 0)
+                         (fx= (cu/c-lt-desc-set d1 7 (+ b 8) 4) 0) (fx= (cu/c-lt-desc-set d1 26 (+ b 16) 4) 0)
+                         (fx= (cu/c-lt-desc-set d2 3 b 4) 0) (fx= (cu/c-lt-desc-set d2 4 (+ b 4) 4) 0)
+                         (fx= (cu/c-lt-desc-set d2 7 (+ b 12) 4) 0) (fx= (cu/c-lt-desc-set d2 26 (+ b 16) 4) 0))))
+            (cu/c-free b)
+            (if ok (cu/VLM_OK) (cu/VLM_ERR_CUDA)))))))
+
+  ;; Captures the 4 clamped decode CUDA Graphs for bucket sizes {1, 2, 4, 8}.
+  (def- capture-all-graphs ((eng int) (i i64) (mb i64)) -> i64 !ffi
+    (if (fx>= i 4) (cu/VLM_OK)
+      (let* ((base (cond ((fx= i 0) 1) ((fx= i 1) 2) ((fx= i 2) 4) (t 8)))
+             (bsz (if (fx> base mb) mb base)))
+        (ffi-write-i32 eng (fx+ (st/ENG_DBUCKETS) (fx* i 4)) bsz)
+        (let ((rc (llm/vlm-capture-decode-graph eng i bsz)))
+          (if (not (fx= rc 0)) rc (capture-all-graphs eng (fx+ i 1) mb))))))
+
+  ;; Allocates stream, cuBLASLt, VRAM slab/workspace, pinned host stage, PTX modules, RoPE, & graphs.
+  (def- init-engine-gpu ((eng int) (err int)) -> i64 !ffi
+    (let* ((st-r (cu/cu-stream-new))
+           (lt-r (cu/c-lt-create))
+           (d0-r (cu/c-lt-desc-new 68 0))
+           (d1-r (cu/c-lt-desc-new 68 0))
+           (d2-r (cu/c-lt-desc-new 68 0))
+           (slab-b (ffi-read-i64 eng (fx+ (st/ENG_PLAN) 112)))
+           (ws-b (ffi-read-i64 eng (fx+ (st/ENG_PLAN) 120)))
+           (hs-b (ffi-read-i64 eng (fx+ (st/ENG_PLAN) 136)))
+           (sl-r (cu/cu-alloc slab-b))
+           (ws-r (cu/cu-alloc ws-b))
+           (hs-r (cu/cu-alloc-host hs-b)))
+      (if (fx= (car st-r) 0) (ffi-write-u64 eng (st/ENG_STREAM) (cdr st-r)))
+      (if (fx= (car lt-r) 0) (ffi-write-u64 eng (st/ENG_LT_H) (cdr lt-r)))
+      (if (fx= (car d0-r) 0) (ffi-write-u64 eng (st/ENG_LT_TN) (cdr d0-r)))
+      (if (fx= (car d1-r) 0) (ffi-write-u64 eng (st/ENG_LT_BIAS) (cdr d1-r)))
+      (if (fx= (car d2-r) 0) (ffi-write-u64 eng (st/ENG_LT_GELU) (cdr d2-r)))
+      (if (fx= (car sl-r) 0) (ffi-write-u64 eng (st/ENG_SLAB) (cdr sl-r)))
+      (if (fx= (car ws-r) 0) (ffi-write-u64 eng (st/ENG_WS) (cdr ws-r)))
+      (if (fx= (car hs-r) 0) (ffi-write-u64 eng (st/ENG_HSTAGE) (cdr hs-r)))
+      (if (or (not (fx= (car st-r) 0)) (not (fx= (car lt-r) 0)) (not (fx= (car d0-r) 0))
+              (not (fx= (car d1-r) 0)) (not (fx= (car d2-r) 0)) (not (fx= (car sl-r) 0))
+              (not (fx= (car ws-r) 0)) (not (fx= (car hs-r) 0)) (not (fx= (init-lt-descs eng) 0)))
+        (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_DRAINED) "VRAM slab or host staging allocation failed")
+        (let* ((stream (ffi-read-u64 eng (st/ENG_STREAM)))
+               (m80 (cu/vlm-drv-pin-mod 1 (vptx/vlm-sm80-ptx-str) stream))
+               (fa3 (not (fx= (ffi-read-i32 eng (fx+ (st/ENG_CAPS) 40)) 0)))
+               (m90 (if (and (fx> m80 0) fa3) (cu/vlm-drv-pin-mod 2 (vptx/vlm-sm90-ptx-str) stream) 0)))
+          (ffi-write-i64 eng (st/ENG_MOD80) m80)
+          (ffi-write-i64 eng (st/ENG_MOD90) m90)
+          (cond
+            ((or (fx<= m80 0) (and fa3 (fx<= m90 0)))
+             (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_DRAINED) "PTX module load failed"))
+            ((not (fx= (cu/cu-memset-async (ffi-read-u64 eng (st/ENG_SLAB)) 0 slab-b stream) 0))
+             (let ((drc (st/vlm-drain-stream eng err "init_slab_memset_abort")))
+               (if (not (fx= drc 0)) drc
+                 (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_DRAINED) "cuMemsetD8Async(d_slab) failed"))))
+            (t
+             (progn
+               (st/vlm-carve-engine-slab eng)
+               (let ((rrc (st/vlm-init-rope-tables eng err)))
+                 (if (not (fx= rrc 0)) rrc
+                   (let ((c (+ eng (st/ENG_CFG))))
+                     (if (not (fx= (ffi-read-u32 c (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))) (cu/VLM_OK)
+                       (let ((grc (capture-all-graphs eng 0 (ffi-read-u32 c (st/CFG_MBATCH)))))
+                         (if (not (fx= grc 0))
+                           (let ((drc (st/vlm-drain-stream eng err "decode_graph_capture_abort")))
+                             (if (not (fx= drc 0)) drc
+                               (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_DRAINED) "decode CUDA graph capture failed")))
+                           (progn (ffi-write-i32 eng (st/ENG_GRAPHS_OK) 1) (cu/VLM_OK)))))))))))))))
+
+  ;; Restores caller CUDA context on create failure, prioritizing sticky context-loss over fallback rc.
+  (def- create-restore-err ((pop? bool) (cdev i64) (rel? bool) (prev-ctx int) (fb-rc i64) (msg str) (err int)) -> i64 !ffi
+    (let* ((pop-rc (if pop? (cu/cu-ctx-pop) 0))
+           (r0 (if rel? (cu/cu-prim-release cdev) 0))
+           (set-rc (cu/cu-ctx-set prev-ctx))
+           (lost (or (cu/vlm-is-sticky-cu pop-rc) (cu/vlm-is-sticky-cu set-rc) (cu/vlm-is-sticky-cu r0)
+                     (fx= fb-rc (cu/VLM_ERR_CONTEXT_LOST)))))
+      (cu/vlm-set-err err (if lost (cu/VLM_ERR_CONTEXT_LOST) fb-rc) (cu/VLM_DMA_DRAINED)
+                      (if lost (cat msg "; context lost during restore") msg))))
+
+  ;; Retains primary context, allocates 64B-aligned VlmEngine, initializes GPU, and verifies caller context restore.
+  (def- create-engine-on-dev ((dev i64) (cfg int) (plan int) (caps int) (out-eng int) (err int)) -> i64 !ffi
+    (let ((prev-r (cu/cu-ctx-get)))
+      (if (not (fx= (car prev-r) 0))
+        (cu/vlm-set-err err (if (cu/vlm-is-sticky-cu (car prev-r)) (cu/VLM_ERR_CONTEXT_LOST) (cu/VLM_ERR_CUDA))
+                        (cu/VLM_DMA_DRAINED) "cuCtxGetCurrent failed")
+        (let* ((prev-ctx (cdr prev-r)) (dr (cu/cu-dev-get dev)) (cdev (cdr dr))
+               (pr (if (fx= (car dr) 0) (cu/cu-prim-retain cdev) (cons (car dr) 0))) (ctx (cdr pr))
+               (prc (if (and (fx= (car pr) 0) (not (= ctx 0))) (cu/cu-ctx-push ctx) (car pr))))
+          (if (or (not (fx= (car pr) 0)) (= ctx 0) (not (fx= prc 0)))
+            (create-restore-err nil cdev (and (fx= (car pr) 0) (not (= ctx 0))) prev-ctx
+                                (if (cu/vlm-is-sticky-cu prc) (cu/VLM_ERR_CONTEXT_LOST) (cu/VLM_ERR_CUDA))
+                                "primary context retain/push failed" err)
+            (let ((eng (cu/c-alloc-aligned64 (st/ENG_BYTES))))
+              (if (= eng 0)
+                (create-restore-err t cdev t prev-ctx (cu/VLM_ERR_CUDA) "OOM allocating VlmEngine" err)
+                (progn
+                  (ffi-write-u64 eng (st/ENG_ID) (next-engine-id eng))
+                  (ffi-write-i32 eng (st/ENG_DEV) cdev) (ffi-write-u64 eng (st/ENG_CTX) ctx)
+                  (ffi-write-i32 eng (st/ENG_HAS_PRIM) 1) (cu/c-mu-init (+ eng (st/ENG_MU)) 0)
+                  (cu/c-memcpy (+ eng (st/ENG_CAPS)) caps 48) (cu/c-memcpy (+ eng (st/ENG_CFG)) cfg 160)
+                  (cu/c-memcpy (+ eng (st/ENG_PLAN)) plan 144)
+                  (if (fx= (ffi-read-u32 cfg (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))
+                    (let ((mp (ffi-read-u32 cfg (st/CFG_MPGS))))
+                      (ffi-write-i32 eng (st/ENG_FREE_PGS) mp) (init-free-pages eng 0 mp)))
+                  (ffi-write-i32 eng (st/ENG_IMG_TOK) 151655) (ffi-write-i32 eng (st/ENG_VID_TOK) 151656)
+                  (let* ((irc (init-engine-gpu eng err))
+                         (pop-rc (cu/cu-ctx-pop))
+                         (set-rc (cu/cu-ctx-set prev-ctx))
+                         (rest-lost (or (cu/vlm-is-sticky-cu pop-rc) (cu/vlm-is-sticky-cu set-rc)))
+                         (rest-rc (if (not (fx= pop-rc 0)) pop-rc set-rc)))
+                    (cond
+                      ((and (not (fx= irc 0)) rest-lost (not (fx= irc (cu/VLM_ERR_CONTEXT_LOST))))
+                       (let ((dma (st/vlm-dma-state eng)))
+                         (ffi-write-i32 eng (st/ENG_CTX_LOST) 1) (destroy-engine-impl eng)
+                         (cu/vlm-set-err err (cu/VLM_ERR_CONTEXT_LOST) dma "context lost during create cleanup")))
+                      ((not (fx= irc 0)) (destroy-engine-impl eng) irc)
+                      ((not (fx= rest-rc 0))
+                       (let ((dma (st/vlm-dma-state eng)))
+                         (if rest-lost (ffi-write-i32 eng (st/ENG_CTX_LOST) 1) (ffi-write-i32 eng (st/ENG_POISON) 1))
+                         (destroy-engine-impl eng)
+                         (cu/vlm-set-err err (if rest-lost (cu/VLM_ERR_CONTEXT_LOST) (cu/VLM_ERR_CUDA))
+                                         dma "failed to restore caller CUDA context")))
+                      (t (ffi-write-u64 out-eng 0 eng) (cu/VLM_OK))))))))))))
+
+  ;; Validates and copies manifest eos_ids[0..n-1] into eng->eos_ids, zeroing unused slots [n..8).
+  (def- copy-manifest-eos ((eng int) (man int) (i i64) (n i64) (v i64)) -> bool !ffi
+    (cond
+      ((fx>= i 8) t)
+      ((fx>= i n) (ffi-write-i32 eng (fx+ (st/ENG_EOS_IDS) (fx* i 4)) 0) (copy-manifest-eos eng man (fx+ i 1) n v))
+      (t (let ((id (ffi-read-i32 man (fx+ 36 (fx* i 4)))))
+           (if (or (fx< id 0) (fx>= id v)) nil
+             (progn (ffi-write-i32 eng (fx+ (st/ENG_EOS_IDS) (fx* i 4)) id)
+                    (copy-manifest-eos eng man (fx+ i 1) n v)))))))
+
+  ;; Retires prior model generation, visual epoch, and loaded flag before checkpoint reload.
+  (def- retire-for-reload ((eng int)) -> i64 !ffi
+    (ffi-write-u64 eng (st/ENG_MODEL_GEN) (+ (ffi-read-u64 eng (st/ENG_MODEL_GEN)) 1))
+    (ffi-write-u64 (+ eng (st/ENG_VIS_MAN)) 8 0)
+    (ffi-write-i32 eng (st/ENG_LOADED) 0)
+    0)
+
+  ;; Validates Qwen2.5-VL media descriptors for required_encode_bytes; returns (rc . total_patches).
+  (def- req-bytes-qwen-loop ((c int) (media int) (m i64) (nm i64) (tot-p i64) (dma i64) (err int)) -> (pair i64 i64) !ffi
+    (if (fx>= m nm) (cons (cu/VLM_OK) tot-p)
+      (let* ((md (+ media (fx* m 32))) (mk (ffi-read-u32 md 0)) (hi (ffi-read-u32 md 4)) (wi (ffi-read-u32 md 8))
+             (ho (ffi-read-u32 md 12)) (wo (ffi-read-u32 md 16))
+             (tf (ffi-read-u32 md 20)) (spu (ffi-read-u32 md 24)) (res (ffi-read-u32 md 28)))
+        (cond
+          ((or (fx> mk (cu/VLM_MEDIA_VIDEO)) (not (fx= res 0)) (fx<= hi 0) (fx<= wi 0)
+               (fx<= ho 0) (fx<= wo 0) (not (fx= (fxmod ho 28) 0)) (not (fx= (fxmod wo 28) 0)))
+           (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) dma "invalid media geometry") 0))
+          ((or (fx> (fx/ ho 14) (ffi-read-u32 c (st/CFG_MGRID))) (fx> (fx/ wo 14) (ffi-read-u32 c (st/CFG_MGRID))))
+           (cons (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) dma "grid exceeds max_grid_side") 0))
+          ((and (fx= mk (cu/VLM_MEDIA_IMAGE)) (not (fx= tf 1)))
+           (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) dma "image t_frames must be 1") 0))
+          ((and (fx= mk (cu/VLM_MEDIA_VIDEO))
+                (or (fx<= tf 0) (fx> tf 8192) (not (cu/vlm-f32-finite? spu)) (not (f64> (cu/vlm-u32->f32 spu) 0.0))))
+           (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) dma "invalid video desc") 0))
+          (t
+           (let* ((gt (if (fx= mk (cu/VLM_MEDIA_IMAGE)) 1 (fxshr (fx+ tf 1) 1)))
+                  (pm (cu/vlm-mul3-u64-ok gt (fx/ ho 14) (fx/ wo 14)))
+                  (tp (if (car pm) (cu/vlm-add-u64-ok tot-p (cdr pm)) (cons nil 0))))
+             (if (or (not (car tp)) (fx> (cdr tp) (ffi-read-u32 c (st/CFG_MPATCH))))
+               (cons (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) dma "patches > max") 0)
+               (req-bytes-qwen-loop c media (fx+ m 1) nm (cdr tp) dma err))))))))
+
+  ;; Validates SigLIP media descriptors for required_encode_bytes.
+  (def- req-bytes-siglip-loop ((media int) (m i64) (nm i64) (dma i64) (err int)) -> i64 !ffi
+    (if (fx>= m nm) (cu/VLM_OK)
+      (let ((md (+ media (fx* m 32))))
+        (if (or (not (fx= (ffi-read-u32 md 0) (cu/VLM_MEDIA_IMAGE))) (not (fx= (ffi-read-u32 md 20) 1))
+                (fx<= (ffi-read-u32 md 4) 0) (fx<= (ffi-read-u32 md 8) 0)
+                (not (fx= (ffi-read-u32 md 12) 384)) (not (fx= (ffi-read-u32 md 16) 384))
+                (not (fx= (ffi-read-u32 md 28) 0)))
+          (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) dma "invalid SigLIP media desc")
+          (req-bytes-siglip-loop media (fx+ m 1) nm dma err)))))
+
+  ;; Computes Qwen2.5-VL 28-multiple smart_resize dimensions with half-even rounding.
+  (def exp-smart-resize ((hi i64) (wi i64) (minp i64) (maxp i64) (ho int) (wo int)) -> i64 !ffi
+    (if (or (= ho 0) (= wo 0) (fx<= hi 0) (fx<= wi 0) (fx<= minp 0) (fx< maxp minp))
+      (cu/VLM_ERR_INVALID_ARG)
+      (let ((mn (if (fx< hi wi) hi wi)) (mx (if (fx> hi wi) hi wi)))
+        (if (> mx (* 200 mn)) (cu/VLM_ERR_INVALID_ARG)
+          (let* ((hb0 (fx* (round-half-even-div hi 28) 28)) (wb0 (fx* (round-half-even-div wi 28) 28))
+                 (area (* hb0 wb0)) (hf (f64 hi)) (wf (f64 wi)))
+            (cond
+              ((> area maxp)
+               (let* ((beta (cu/c-sqrt (/ (* hf wf) (f64 maxp))))
+                      (hb1 (fx* (f64->int (cu/c-floor (/ (/ hf beta) 28.0))) 28))
+                      (wb1 (fx* (f64->int (cu/c-floor (/ (/ wf beta) 28.0))) 28)))
+                 (ffi-write-i32 ho 0 (if (fx< hb1 28) 28 hb1))
+                 (ffi-write-i32 wo 0 (if (fx< wb1 28) 28 wb1)) (cu/VLM_OK)))
+              ((< area minp)
+               (let* ((beta (cu/c-sqrt (/ (f64 minp) (* hf wf))))
+                      (hb1 (fx* (f64->int (cu/c-ceil (/ (* hf beta) 28.0))) 28))
+                      (wb1 (fx* (f64->int (cu/c-ceil (/ (* wf beta) 28.0))) 28)))
+                 (ffi-write-i32 ho 0 hb1) (ffi-write-i32 wo 0 wb1) (cu/VLM_OK)))
+              (t (ffi-write-i32 ho 0 hb0) (ffi-write-i32 wo 0 wb0) (cu/VLM_OK))))))))
+
+  ;; Queries CUDA device compute capability, SM count, opt-in SMEM, VRAM, and cuBLASLt version.
+  (def exp-query-caps ((dev i64) (out-caps int) (err int)) -> i64 !ffi
+    (cu/vlm-clear-err err) (query-caps-impl dev out-caps err))
+
+  ;; Creates a static-arena AlienVLM engine preserving and restoring the caller CUDA context.
+  (def exp-engine-create ((dev i64) (cfg int) (exp-plan int) (out-eng int) (err int)) -> i64 !ffi
+    (cu/vlm-clear-err err)
+    (if (or (= cfg 0) (= out-eng 0))
+      (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "null cfg or out_eng")
+      (progn
+        (ffi-write-u64 out-eng 0 0)
+        (if (and (fx= (ffi-read-u32 cfg 0) 160) (fx= (ffi-read-u32 cfg 4) (cu/VLM_ARENA_ABI_VERSION))
+                 (not (fx= (ffi-read-u32 cfg (st/CFG_PREC)) (cu/VLM_PREC_BF16)))
+                 (fx<= (ffi-read-u32 cfg (st/CFG_PREC)) (cu/VLM_PREC_FP8_DUAL)))
+          (cu/vlm-set-err err (cu/VLM_ERR_UNSUPPORTED) (cu/VLM_DMA_DRAINED) "end-to-end engine currently supports BF16 only")
+          (let ((tmp (cu/c-calloc 1 192)))
+            (if (= tmp 0) (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_DRAINED) "OOM allocating plan scratch")
+              (let* ((plan tmp) (caps (+ tmp 144))
+                     (rc (cond
+                           ((not (cu/vlm-as-arena-plan cfg plan))
+                            (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "vlm_validate_config failed"))
+                           ((and (not (= exp-plan 0)) (not (cu/vlm-as-plan-eq plan exp-plan)))
+                            (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "expected VlmArenaPlan mismatch"))
+                           (t (let ((qrc (query-caps-impl dev caps err)))
+                                (if (not (fx= qrc 0)) qrc
+                                  (let ((maj (ffi-read-i32 caps 4)) (min (ffi-read-i32 caps 8)))
+                                    (if (and (not (and (fx= maj 8) (fx= min 0))) (not (and (fx= maj 9) (fx= min 0))))
+                                      (cu/vlm-set-err err (cu/VLM_ERR_UNSUPPORTED) (cu/VLM_DMA_DRAINED) "unsupported SM architecture")
+                                      (create-engine-on-dev dev cfg plan caps out-eng err)))))))))
+                (cu/c-free tmp) rc)))))))
+
+  ;; Loads safetensors weights from a model directory (plus required generation_config.json for Qwen).
+  (def exp-load-model-dir ((eng int) (model-dir int) (err int)) -> i64 (!ffi !try)
+    (cu/vlm-clear-err err)
+    (with-vlm-checked eng nil (= model-dir 0) "null arg" err
+      (lambda ()
+        (if (any-live-seq? eng 0)
+          (cu/vlm-set-err err (cu/VLM_ERR_BUSY) (st/vlm-dma-state eng) "active sequences exist")
+          (let ((dir (cu/c-cstr->str model-dir)))
+            (retire-for-reload eng)
+            (ffi-write-i32 eng (st/ENG_IMG_TOK) 151655) (ffi-write-i32 eng (st/ENG_VID_TOK) 151656)
+            (ffi-write-i32 eng (st/ENG_NUM_EOS) 0) (ffi-write-i32 eng (st/ENG_PAD_ID) -1)
+            (let ((grc (if (fx= (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))
+                         (stf/vlm-parse-generation-config dir eng err) (cu/VLM_OK))))
+              (if (not (fx= grc 0)) grc
+                (let ((dp (cu/c-opendir dir)))
+                  (if (= dp 0)
+                    (cu/vlm-set-err err (cu/VLM_ERR_IO) (st/vlm-dma-state eng) "cannot open model_dir")
+                    (let ((shards (mr/vlm-sort-str-list (mr/vlm-collect-shards dp dir '()))))
+                      (cu/c-closedir dp)
+                      (if (null shards)
+                        (cu/vlm-set-err err (cu/VLM_ERR_IO) (st/vlm-dma-state eng) "no .safetensors shards in model_dir")
+                        (finalize-call eng (stf/vlm-load-shards-locked eng shards 0 err) err "load_model_dir"))))))))))))
+
+  ;; Loads safetensors weights from an explicit VlmWeightManifest descriptor.
+  (def exp-load-safetensors ((eng int) (man int) (err int)) -> i64 (!ffi !try)
+    (cu/vlm-clear-err err)
+    (let ((bad (or (= man 0) (not (fx= (ffi-read-u32 man 0) 88))
+                   (not (fx= (ffi-read-u32 man 4) (cu/VLM_ARENA_ABI_VERSION)))
+                   (not (fx= (ffi-read-u32 man 80) 0)) (fx<= (ffi-read-u32 man 8) 0) (= (ffi-read-u64 man 16) 0))))
+      (with-vlm-checked eng nil bad "invalid VlmWeightManifest" err
+        (lambda ()
+          (if (any-live-seq? eng 0)
+            (cu/vlm-set-err err (cu/VLM_ERR_BUSY) (st/vlm-dma-state eng) "active sequences exist")
+            (let ((sp (mr/vlm-collect-manifest-shards (ffi-read-u64 man 16) (fx- (ffi-read-u32 man 8) 1) '())))
+              (if (not (car sp))
+                (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (st/vlm-dma-state eng) "null/empty shard_paths entry")
+                (let ((c (+ eng (st/ENG_CFG))))
+                  (retire-for-reload eng)
+                  (if (not (fx= (ffi-read-u32 c (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL)))
+                    (finalize-call eng (stf/vlm-load-shards-locked eng (cdr sp) man err) err "load_safetensors")
+                    (let ((neos (ffi-read-u32 man 32)) (pad (ffi-read-i32 man 68))
+                          (img (ffi-read-i32 man 72)) (vid (ffi-read-i32 man 76)) (v (ffi-read-u32 c (st/CFG_VOCAB))))
+                      (cond
+                        ((or (fx<= neos 0) (fx> neos 8) (fx< pad 0) (fx>= pad v) (not (copy-manifest-eos eng man 0 neos v)))
+                         (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (st/vlm-dma-state eng) "invalid manifest eos/pad token ids"))
+                        ((or (fx< img 0) (fx>= img v) (fx< vid 0) (fx>= vid v) (fx= img vid))
+                         (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (st/vlm-dma-state eng) "invalid manifest image/video token id"))
+                        (t
+                         (ffi-write-i32 eng (st/ENG_NUM_EOS) neos) (ffi-write-i32 eng (st/ENG_PAD_ID) pad)
+                         (ffi-write-i32 eng (st/ENG_IMG_TOK) img) (ffi-write-i32 eng (st/ENG_VID_TOK) vid)
+                         (finalize-call eng (stf/vlm-load-shards-locked eng (cdr sp) man err) err "load_safetensors")))))))))))))
+
+  ;; Allocates a sequence slot and eagerly reserves full physical KV-cache pages.
+  (def exp-seq-alloc ((eng int) (max-slots i64) (rng-seed int) (out-h int) (err int)) -> i64 (!ffi !try)
+    (cu/vlm-clear-err err)
+    (if (= eng 0) (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid vlm_seq_alloc args")
+      (with-vlm-busy eng err
+        (lambda ()
+          (if (or (= out-h 0) (fx<= max-slots 0)
+                  (not (fx= (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))))
+            (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (st/vlm-dma-state eng) "invalid vlm_seq_alloc args")
+            (let ((rdy (check-engine-ready eng nil err)))
+              (if (not (fx= rdy 0)) rdy
+                (let ((need (fx/ (fx+ max-slots 15) 16)) (slot-idx (find-free-seq-slot eng 0)))
+                  (cond
+                    ((fx> max-slots (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MROPE)))
+                     (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (st/vlm-dma-state eng) "max_slots exceeds max_rope_pos"))
+                    ((or (fx<= need 0) (fx> need (ffi-read-u32 eng (st/ENG_FREE_PGS))))
+                     (cu/vlm-set-err err (cu/VLM_ERR_OOM_KV) (st/vlm-dma-state eng) "OOM KV pages"))
+                    ((fx< slot-idx 0)
+                     (cu/vlm-set-err err (cu/VLM_ERR_OOM_KV) (st/vlm-dma-state eng) "max sequences reached"))
+                    (t
+                     (let ((s (st/vlm-seq-ptr eng slot-idx)) (sg (+ (ffi-read-u64 eng (st/ENG_SEQ_GEN)) 1)))
+                       (cu/c-memset s 0 (st/SEQ_BYTES)) (pop-seq-pages eng s 0 need)
+                       (ffi-write-u64 eng (st/ENG_SEQ_GEN) sg) (ffi-write-i32 s (st/SEQ_LIVE) 1)
+                       (ffi-write-u64 s (st/SEQ_GEN) sg) (ffi-write-u64 s (st/SEQ_MGEN) (ffi-read-u64 eng (st/ENG_MODEL_GEN)))
+                       (ffi-write-i32 s (st/SEQ_MAX_SLOTS) max-slots) (ffi-write-i32 s (st/SEQ_NPAGES) need)
+                       (ffi-write-u64 s (st/SEQ_SEED) rng-seed)
+                       (ffi-write-u64 out-h 0 (ffi-read-u64 eng (st/ENG_ID))) (ffi-write-u64 out-h 8 sg)
+                       (ffi-write-i32 out-h 16 slot-idx) (ffi-write-i32 out-h 20 0) (cu/VLM_OK))))))))))))
+
+  ;; Frees a sequence slot (even if faulted) and returns its physical KV pages to ENG_FREE_STK.
+  (def exp-seq-free ((eng int) (handle int) (err int)) -> i64 (!ffi !try)
+    (cu/vlm-clear-err err)
+    (if (= eng 0) (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "null arg")
+      (with-vlm-busy eng err
+        (lambda ()
+          (if (= handle 0) (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (st/vlm-dma-state eng) "null arg")
+            (let ((s (mr/vlm-lookup-seq eng handle t)))
+              (if (= s 0)
+                (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (st/vlm-dma-state eng) "invalid/foreign seq handle")
+                (progn
+                  (push-seq-pages eng s 0 (ffi-read-u32 s (st/SEQ_NPAGES)))
+                  (ffi-write-i32 s (st/SEQ_LIVE) 0) (ffi-write-i32 s (st/SEQ_FAULTED) 0)
+                  (ffi-write-i32 s (st/SEQ_NPAGES) 0) (cu/VLM_OK)))))))))
+
+  ;; Computes exact output visual embedding byte count (const-engine pure config query, zero DMA state read).
+  (def exp-req-enc-bytes ((eng int) (num-media i64) (media int) (out-b int) (err int)) -> i64 !ffi
+    (cu/vlm-clear-err err)
+    (let ((dma (cu/VLM_DMA_DRAINED)))
+      (if (or (= eng 0) (= media 0) (= out-b 0) (fx<= num-media 0)
+              (fx> num-media (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MMEDIA))))
+        (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) dma "invalid required_encode_bytes argument")
+        (let ((c (+ eng (st/ENG_CFG))))
+          (if (fx= (ffi-read-u32 c (st/CFG_FAMILY)) (cu/VLM_FAMILY_SIGLIP))
+            (let ((rc (req-bytes-siglip-loop media 0 num-media dma err)))
+              (if (fx= rc 0) (ffi-write-u64 out-b 0 (fx* num-media 2304))) rc)
+            (let ((pr (req-bytes-qwen-loop c media 0 num-media 0 dma err)))
+              (if (fx= (car pr) 0)
+                (ffi-write-u64 out-b 0 (fx* (fx* (fxshr (cdr pr) 2) (ffi-read-u32 c (st/CFG_LH))) 2)))
+              (car pr)))))))
+
+  ;; Encodes images or videos via Qwen2.5-VL NaViT or SigLIP-SO400M-384 vision encoder.
+  (def exp-encode-images ((eng int) (req int) (out-man int) (err int)) -> i64 (!ffi !try)
+    (cu/vlm-clear-err err)
+    (let ((bad (or (= eng 0) (= req 0) (= (ffi-read-u64 req 8) 0) (fx<= (ffi-read-u32 req 0) 0)
+                   (fx> (ffi-read-u32 req 0) (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MMEDIA))))))
+      (with-vlm-checked eng t bad "invalid encode_images argument" err
+        (lambda ()
+          (let ((rc (if (fx= (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))
+                      (vit/vlm-run-encode-qwen eng req out-man err)
+                      (vit/vlm-run-encode-siglip eng req out-man err))))
+            (finalize-call eng rc err "encode_images"))))))
+
+  ;; Runs batched multimodal LLM prefill on Qwen2.5-VL.
+  (def exp-prefill ((eng int) (req int) (err int)) -> i64 (!ffi !try)
+    (cu/vlm-clear-err err)
+    (let ((bad (or (= eng 0) (= req 0)
+                   (not (fx= (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))))))
+      (with-vlm-checked eng t bad "invalid prefill argument" err
+        (lambda () (finalize-call eng (llm/vlm-run-prefill eng req err) err "prefill")))))
+
+  ;; Runs batched R-step CUDA Graph decode replay on Qwen2.5-VL.
+  (def exp-decode ((eng int) (req int) (err int)) -> i64 (!ffi !try)
+    (cu/vlm-clear-err err)
+    (let ((bad (or (= eng 0) (= req 0)
+                   (not (fx= (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_FAMILY)) (cu/VLM_FAMILY_QWEN25_VL))))))
+      (with-vlm-checked eng t bad "invalid decode argument" err
+        (lambda () (finalize-call eng (llm/vlm-run-decode eng req err) err "decode")))))
+
+  (export-c "vlm_smart_resize" exp-smart-resize ((hi u32) (wi u32) (minp u32) (maxp u32) (ho c-ptr) (wo c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_query_device_caps" exp-query-caps ((dev i32) (out-caps c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_engine_create" exp-engine-create ((dev i32) (cfg c-ptr) (exp-plan c-ptr) (out-eng c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_engine_destroy" destroy-engine-impl ((eng c-ptr)) -> void)
+  (export-c "vlm_engine_load_model_dir" exp-load-model-dir ((eng c-ptr) (model-dir c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_engine_load_safetensors" exp-load-safetensors ((eng c-ptr) (man c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_seq_alloc" exp-seq-alloc ((eng c-ptr) (max-slots u32) (rng-seed u64) (out-h c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_seq_free" exp-seq-free ((eng c-ptr) (handle c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_engine_required_encode_bytes" exp-req-enc-bytes ((eng c-ptr) (num-media u32) (media c-ptr) (out-b c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_engine_encode_images" exp-encode-images ((eng c-ptr) (req c-ptr) (out-man c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_engine_prefill" exp-prefill ((eng c-ptr) (req c-ptr) (err c-ptr)) -> i32 :on-error -1)
+  (export-c "vlm_engine_decode" exp-decode ((eng c-ptr) (req c-ptr) (err c-ptr)) -> i32 :on-error -1))

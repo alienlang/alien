@@ -1,0 +1,225 @@
+;;; ext/ml/vlm/vlm_gemm.aln -- Pre-Qualified cuBLASLt BF16 GEMM & Pure-Alien PTX Fallback.
+
+(module vlm_gemm
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_state :as st)
+  (export vlm-pick-qwen-mpad vlm-pick-small-mpad vlm-gemm-bf16-ex
+          vlm-gemm-bf16-checked vlm-chunked-gemm-bf16)
+
+  ;; Picks power-of-two Qwen M_pad bucket in {64, 128, 256, 512, 1024, 2048, 4096}.
+  (def vlm-pick-qwen-mpad ((m i64)) -> i64
+    (cond
+      ((fx<= m 64) 64) ((fx<= m 128) 128) ((fx<= m 256) 256) ((fx<= m 512) 512)
+      ((fx<= m 1024) 1024) ((fx<= m 2048) 2048) ((fx<= m 4096) 4096) (t m)))
+
+  ;; Picks small-batch M_pad bucket in {1, 2, 4, 8, 16} <= max-b.
+  (def vlm-pick-small-mpad ((m i64) (max-b i64)) -> i64
+    (cond
+      ((and (fx<= m 1) (fx<= 1 max-b)) 1)
+      ((and (fx<= m 2) (fx<= 2 max-b)) 2)
+      ((and (fx<= m 4) (fx<= 4 max-b)) 4)
+      ((and (fx<= m 8) (fx<= 8 max-b)) 8)
+      ((and (fx<= m 16) (fx<= 16 max-b)) 16)
+      (t m)))
+
+  ;; Linear lookup in 96-slot pre-qualified cuBLASLt algo cache (returns algo ptr or 0).
+  (def- find-lt-slot ((eng int) (i i64) (mp i64) (n i64) (k i64) (of32 i64) (epi i64) (ares i64)) -> int !ffi
+    (if (fx>= i 96) 0
+      (let ((sl (st/vlm-lt-slot-ptr eng i)))
+        (if (and (not (fx= (ffi-read-i32 sl 24) 0))
+                 (fx= (ffi-read-i32 sl 0) mp) (fx= (ffi-read-i32 sl 4) n)
+                 (fx= (ffi-read-i32 sl 8) k) (fx= (ffi-read-i32 sl 12) of32)
+                 (fx= (ffi-read-i32 sl 16) epi) (fx= (ffi-read-i32 sl 20) ares))
+          (+ sl 32)
+          (find-lt-slot eng (fx+ i 1) mp n k of32 epi ares)))))
+
+  (def- store-lt-slot ((eng int) (i i64) (mp i64) (n i64) (k i64) (of32 i64) (epi i64) (ares i64) (algo int)) -> int !ffi
+    (if (fx>= i 96) 0
+      (let ((sl (st/vlm-lt-slot-ptr eng i)))
+        (if (fx= (ffi-read-i32 sl 24) 0)
+          (progn
+            (ffi-write-i32 sl 0 mp) (ffi-write-i32 sl 4 n) (ffi-write-i32 sl 8 k)
+            (ffi-write-i32 sl 12 of32) (ffi-write-i32 sl 16 epi) (ffi-write-i32 sl 20 ares)
+            (cu/c-memcpy (+ sl 32) algo 64)
+            (ffi-write-i32 sl 24 1)
+            (+ sl 32))
+          (store-lt-slot eng (fx+ i 1) mp n k of32 epi ares algo)))))
+
+  ;; Benchmarks candidate cuBLASLt heuristic algos when M_pad >= 512, !add_res, and not capturing.
+  (def- bench-lt-reps ((h int) (op int) (ab int) (pb int) (ad int) (pa int) (bd int) (pc int) (cd int)
+                      (algo int) (ws int) (stream int) (r i64)) -> i64 !ffi
+    (if (fx<= r 0) 0
+      (progn
+        (cu/c-lt-matmul h op ab pb ad pa bd (+ ab 4) pc cd pc cd algo ws (cu/VLM_CUBLASLT_WS_BYTES) stream)
+        (bench-lt-reps h op ab pb ad pa bd pc cd algo ws stream (fx- r 1)))))
+
+  (def- bench-lt-loop ((h int) (op int) (ad int) (bd int) (cd int) (pa int) (pb int) (pc int)
+                      (ws int) (stream int) (res int) (ret i64) (c i64) (best i64) (best-ms f64)
+                      (e0 int) (e1 int) (ab int)) -> i64 !ffi
+    (if (fx>= c ret) best
+      (let* ((ent (+ res (fx* c 96)))
+             (st-c (ffi-read-i32 ent 72)))
+        (if (not (fx= st-c 0))
+          (bench-lt-loop h op ad bd cd pa pb pc ws stream res ret (fx+ c 1) best best-ms e0 e1 ab)
+          (let ((rc0 (cu/c-lt-matmul h op ab pb ad pa bd (+ ab 4) pc cd pc cd ent ws (cu/VLM_CUBLASLT_WS_BYTES) stream)))
+            (if (not (fx= rc0 0))
+              (bench-lt-loop h op ad bd cd pa pb pc ws stream res ret (fx+ c 1) best best-ms e0 e1 ab)
+              (progn
+                (cu/cu-ev-rec e0 stream)
+                (bench-lt-reps h op ab pb ad pa bd pc cd ent ws stream 3)
+                (cu/cu-ev-rec e1 stream)
+                (cu/cu-ev-sync e1)
+                (let ((ms (cu/cu-ev-ms e0 e1)))
+                  (if (f64< ms best-ms)
+                    (bench-lt-loop h op ad bd cd pa pb pc ws stream res ret (fx+ c 1) c ms e0 e1 ab)
+                    (bench-lt-loop h op ad bd cd pa pb pc ws stream res ret (fx+ c 1) best best-ms e0 e1 ab))))))))))
+
+  ;; Looks up or queries/autotunes cuBLASLt algo for (M_pad, N, K, out_fp32, epilogue, add_res).
+  (def- lookup-or-query-lt ((eng int) (op int) (ad int) (bd int) (cd int) (pa int) (pb int) (pc int)
+                            (mp i64) (n i64) (k i64) (of32 i64) (epi i64) (ares i64)) -> int !ffi
+    (let ((hit (find-lt-slot eng 0 mp n k of32 epi ares)))
+      (if (not (= hit 0)) hit
+        (let ((pr (cu/c-lt-pref-new)))
+          (if (not (fx= (car pr) 0)) 0
+            (let* ((pref (cdr pr))
+                   (wb (cu/c-calloc 1 16))
+                   (res (cu/c-calloc 8 96))
+                   (h (ffi-read-u64 eng (st/ENG_LT_H)))
+                   (ws (ffi-read-u64 eng (st/ENG_WS)))
+                   (stream (ffi-read-u64 eng (st/ENG_STREAM))))
+              (if (or (= wb 0) (= res 0))
+                (progn (cu/c-lt-pref-del pref) (if (not (= res 0)) (cu/c-free res)) (if (not (= wb 0)) (cu/c-free wb)) 0)
+                (progn
+                  (ffi-write-u64 wb 0 (cu/VLM_CUBLASLT_WS_BYTES))
+                  (cu/c-lt-pref-set pref 1 wb 8)
+                  (let* ((hrc (cu/c-lt-heur h op ad bd cd cd pref 8 res (+ wb 8)))
+                         (ret (ffi-read-i32 wb 8)))
+                    (cu/c-lt-pref-del pref)
+                    (let ((algo-out
+                            (if (or (not (fx= hrc 0)) (fx<= ret 0)) 0
+                              (let ((best
+                                      (if (and (fx> ret 1) (fx>= mp 512) (fx= ares 0) (not (cu/cu-stream-capturing? stream)))
+                                        (let ((er0 (cu/cu-ev-new)) (er1 (cu/cu-ev-new)))
+                                          (if (and (fx= (car er0) 0) (fx= (car er1) 0))
+                                            (let ((ab (cu/c-calloc 1 8)))
+                                              (if (= ab 0)
+                                                (progn (cu/cu-ev-del (cdr er0)) (cu/cu-ev-del (cdr er1)) 0)
+                                                (progn
+                                                  (ffi-write-f32 ab 0 1.0)
+                                                  (ffi-write-f32 ab 4 0.0)
+                                                  (let ((bi (bench-lt-loop h op ad bd cd pa pb pc ws stream res ret 0 0 1e30 (cdr er0) (cdr er1) ab)))
+                                                    (cu/c-free ab) (cu/cu-ev-del (cdr er0)) (cu/cu-ev-del (cdr er1)) bi))))
+                                            (progn
+                                              (if (fx= (car er0) 0) (cu/cu-ev-del (cdr er0)))
+                                              (if (fx= (car er1) 0) (cu/cu-ev-del (cdr er1)))
+                                              0)))
+                                        0)))
+                                (store-lt-slot eng 0 mp n k of32 epi ares (+ res (fx* best 96)))))))
+                      (cu/c-free res) (cu/c-free wb) algo-out))))))))))
+
+  ;; Zeroes tail rows [M..M_pad) of A via k_vlm_zero_tail_rows before padded cuBLASLt GEMM.
+  (def- launch-zero-tail ((eng int) (a-ptr int) (m i64) (mp i64) (k i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 a-ptr)
+    (st/vlm-karg-set-u32 eng 1 m)
+    (st/vlm-karg-set-u32 eng 2 mp)
+    (st/vlm-karg-set-u32 eng 3 k)
+    (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_zero_tail_rows"
+                    (fx- mp m) 1 1 256 1 1 0))
+
+  ;; Launches native Pure-Alien PTX BF16 GEMM fallback when cuBLASLt cannot run.
+  (def- launch-native-gemm ((eng int) (pa int) (pb int) (bias int) (pc int)
+                            (m i64) (n i64) (k i64) (of32 i64) (epi i64) (ares i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 pa)
+    (st/vlm-karg-set-u64 eng 1 pb)
+    (st/vlm-karg-set-u64 eng 2 bias)
+    (st/vlm-karg-set-u64 eng 3 pc)
+    (st/vlm-karg-set-u32 eng 4 m)
+    (st/vlm-karg-set-u32 eng 5 n)
+    (st/vlm-karg-set-u32 eng 6 k)
+    (st/vlm-karg-set-u32 eng 7 of32)
+    (st/vlm-karg-set-u32 eng 8 epi)
+    (st/vlm-karg-set-u32 eng 9 ares)
+    (let ((rc (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_native_gemm_bf16"
+                              (fx/ (fx+ n 15) 16) (fx/ (fx+ m 15) 16) 1 16 16 1 0)))
+      (if (fx= rc 0) (cu/VLM_OK) (cu/VLM_ERR_CUDA))))
+
+  ;; Executes cuBLASLt BF16 GEMM with optional BIAS/GELU_BIAS epilogue & residual add; returns true on success.
+  (def- run-lt-gemm ((eng int) (op int) (pa int) (pb int) (bias int) (pc int)
+                     (m i64) (mp i64) (n i64) (k i64) (of32 i64) (epi i64) (ares i64)) -> bool !ffi
+    (let ((zrc (if (fx> mp m) (launch-zero-tail eng pa m mp k) 0)))
+      (if (not (fx= zrc 0)) nil
+        (let ((sb (cu/c-calloc 1 16)))
+          (if (= sb 0) nil
+            (let ((brc (if (and (not (fx= epi (cu/VLM_EPI_NONE))) (not (= bias 0)))
+                         (progn (ffi-write-u64 sb 0 bias) (cu/c-lt-desc-set op 8 sb 8))
+                         0)))
+              (if (not (fx= brc 0))
+                (progn (cu/c-free sb) nil)
+                (let* ((la (cu/c-lt-lay-new 14 k n k))
+                       (lb (cu/c-lt-lay-new 14 k mp k))
+                       (lc (cu/c-lt-lay-new (if (fx= of32 0) 14 0) n mp n))
+                       (ok (and (fx= (car la) 0) (fx= (car lb) 0) (fx= (car lc) 0)))
+                       (ran (if (not ok) nil
+                              (let ((algo (lookup-or-query-lt eng op (cdr la) (cdr lb) (cdr lc) pa pb pc mp n k of32 epi ares)))
+                                (if (= algo 0) nil
+                                  (progn
+                                    (ffi-write-f32 sb 0 1.0)
+                                    (ffi-write-f32 sb 4 (if (fx= ares 0) 0.0 1.0))
+                                    (fx= (cu/c-lt-matmul (ffi-read-u64 eng (st/ENG_LT_H)) op sb pb (cdr la) pa (cdr lb)
+                                                         (+ sb 4) pc (cdr lc) pc (cdr lc) algo
+                                                         (ffi-read-u64 eng (st/ENG_WS)) (cu/VLM_CUBLASLT_WS_BYTES)
+                                                         (ffi-read-u64 eng (st/ENG_STREAM)))
+                                         0)))))))
+                  (if (fx= (car lc) 0) (cu/c-lt-lay-del (cdr lc)))
+                  (if (fx= (car lb) 0) (cu/c-lt-lay-del (cdr lb)))
+                  (if (fx= (car la) 0) (cu/c-lt-lay-del (cdr la)))
+                  (cu/c-free sb)
+                  ran))))))))
+
+  ;; Fused BF16 GEMM with strict row-capacity bounds check (matching vlm_gemm_bf16_ex).
+  (def vlm-gemm-bf16-ex ((eng int) (a-base int) (a-rbase i64) (a-rcap i64)
+                         (b-w int) (bias int) (c-base int) (c-rbase i64) (c-rcap i64)
+                         (m i64) (mp i64) (n i64) (k i64) (of32 i64) (epi i64) (ares i64)) -> i64 !ffi
+    (cond
+      ((or (fx<= m 0) (fx<= n 0) (fx<= k 0)) (cu/VLM_ERR_INVALID_ARG))
+      ((or (fx> a-rbase a-rcap) (fx> c-rbase c-rcap)) (cu/VLM_ERR_BOUNDS))
+      (t
+       (let* ((op (cond
+                    ((fx= epi (cu/VLM_EPI_GELU_BIAS)) (ffi-read-u64 eng (st/ENG_LT_GELU)))
+                    ((fx= epi (cu/VLM_EPI_BIAS)) (ffi-read-u64 eng (st/ENG_LT_BIAS)))
+                    (t (ffi-read-u64 eng (st/ENG_LT_TN)))))
+              (pa (+ a-base (fx* (fx* a-rbase k) 2)))
+              (pc (+ c-base (fx* (fx* c-rbase n) (if (fx= of32 0) 2 4))))
+              (use-lt (and (fx>= mp m)
+                           (fx<= mp (fx- a-rcap a-rbase))
+                           (fx<= mp (fx- c-rcap c-rbase))
+                           (not (= (ffi-read-u64 eng (st/ENG_LT_H)) 0))
+                           (not (= op 0)))))
+         (cond
+           ((and use-lt (run-lt-gemm eng op pa b-w bias pc m mp n k of32 epi ares))
+            (cu/VLM_OK))
+           ((or (fx> m (fx- a-rcap a-rbase)) (fx> m (fx- c-rcap c-rbase)))
+            (cu/VLM_ERR_BOUNDS))
+           (t (launch-native-gemm eng pa b-w bias pc m n k of32 epi ares)))))))
+
+  ;; Convenience wrapper for VLM_EPI_NONE, add_res=0.
+  (def vlm-gemm-bf16-checked ((eng int) (a-base int) (a-rbase i64) (a-rcap i64) (b-w int)
+                              (c-base int) (c-rbase i64) (c-rcap i64)
+                              (m i64) (mp i64) (n i64) (k i64) (of32 i64)) -> i64 !ffi
+    (vlm-gemm-bf16-ex eng a-base a-rbase a-rcap b-w 0 c-base c-rbase c-rcap m mp n k of32 (cu/VLM_EPI_NONE) 0))
+
+  ;; Chunked BF16 GEMM loop (matching vlm_chunked_gemm_bf16).
+  (def- chunked-loop ((eng int) (a-base int) (a-rcap i64) (b-w int) (c-base int) (c-rcap i64)
+                      (live i64) (n i64) (k i64) (cmax i64) (pad-q bool) (c-scr bool) (start i64)) -> i64 !ffi
+    (if (fx>= start live) (cu/VLM_OK)
+      (let* ((rem (fx- live start))
+             (m (if (fx< rem cmax) rem cmax))
+             (mp (if (and pad-q (fx= (fx+ start m) live)) (vlm-pick-qwen-mpad m) m))
+             (c-rb (if c-scr 0 start))
+             (rc (vlm-gemm-bf16-ex eng a-base start a-rcap b-w 0 c-base c-rb c-rcap m mp n k 0 (cu/VLM_EPI_NONE) 0)))
+        (if (not (fx= rc 0)) rc
+          (chunked-loop eng a-base a-rcap b-w c-base c-rcap live n k cmax pad-q c-scr (fx+ start cmax))))))
+
+  (def vlm-chunked-gemm-bf16 ((eng int) (a-base int) (a-rcap i64) (b-w int) (c-base int) (c-rcap i64)
+                              (live i64) (n i64) (k i64) (cmax i64) (pad-q bool) (c-scr bool)) -> i64 !ffi
+    (chunked-loop eng a-base a-rcap b-w c-base c-rcap live n k cmax pad-q c-scr 0)))

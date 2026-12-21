@@ -1,0 +1,26 @@
+{
+  global:
+    vlm_smart_resize;
+    vlm_query_device_caps;
+    vlm_engine_create;
+    vlm_engine_destroy;
+    vlm_engine_load_safetensors;
+    vlm_engine_load_model_dir;
+    vlm_seq_alloc;
+    vlm_seq_free;
+    vlm_engine_required_encode_bytes;
+    vlm_engine_encode_images;
+    vlm_engine_prefill;
+    vlm_engine_decode;
+    vlm_as_add_u64;
+    vlm_as_mul_u64;
+    vlm_as_align256_u64;
+    vlm_as_validate_config;
+    vlm_as_compute_siglip_work_layout;
+    vlm_as_compute_arena_plan;
+    vlm_as_arena_plan_eq;
+    vlm_as_preset_qwen25;
+    vlm_as_preset_siglip;
+  local:
+    *;
+};

@@ -1,0 +1,434 @@
+;;; ext/ml/vlm/vlm_llm.aln -- Pure-Alien Multimodal LLM Prefill & Unified LLM Exports.
+
+(module vlm_llm
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_state :as st)
+  (import vlm_mrope :as mr)
+  (import vlm_gemm :as gm)
+  (import vlm_vit :as vit)
+  (import vlm_decode :as dec)
+  (export vlm-run-prefill vlm-capture-decode-graph vlm-run-decode)
+
+  ;; Captures one decode step CUDA Graph G_decode[bidx] (delegates to vlm_decode).
+  (def vlm-capture-decode-graph ((eng int) (bidx i64) (bb i64)) -> i64 !ffi
+    (dec/vlm-capture-decode-graph eng bidx bb))
+
+  ;; Executes batched R-step CUDA Graph decode replay (delegates to vlm_decode).
+  (def vlm-run-decode ((eng int) (req int) (err int)) -> i64 !ffi
+    (dec/vlm-run-decode eng req err))
+
+  ;; Launches k_vlm_add_bias_res with null bias on [n, h] BF16 tensor.
+  (def- k-add-res ((eng int) (dst int) (in-p int) (n i64) (h i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 dst)
+    (st/vlm-karg-set-u64 eng 1 in-p)
+    (st/vlm-karg-set-u64 eng 2 0)
+    (st/vlm-karg-set-u32 eng 3 n)
+    (st/vlm-karg-set-u32 eng 4 h)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_add_bias_res" n 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Validates prefill row handles, uniqueness, and S_total <= max_prefill; returns (rc . S_total).
+  (def- check-prefill-rows ((eng int) (rows int) (slots int) (b i64) (nb i64) (stotal i64) (err int)) -> (pair i64 i64) !ffi
+    (if (fx>= b nb) (cons (cu/VLM_OK) stotal)
+      (let* ((row (+ rows (fx* b 32)))
+             (s (mr/vlm-lookup-seq eng (ffi-read-u64 row 0) nil))
+             (slen (ffi-read-u32 row 8)))
+        (cond
+          ((or (= s 0) (not (fx= (ffi-read-u32 s (st/SEQ_LEN)) 0))
+               (not (fx= (ffi-read-u32 s (st/SEQ_PENDING)) 0)))
+           (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid/non-fresh seq handle") 0))
+          ((dec/vlm-llm-dup-slot? slots s 0 b) (cons (cu/VLM_ERR_INVALID_ARG) 0))
+          ((or (fx<= slen 0) (fx> slen (ffi-read-u32 s (st/SEQ_MAX_SLOTS)))) (cons (cu/VLM_ERR_BOUNDS) 0))
+          ((fx> (fx+ stotal slen) (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MPRE))) (cons (cu/VLM_ERR_BOUNDS) 0))
+          (t
+           (ffi-write-u64 slots (fx* b 8) s)
+           (check-prefill-rows eng rows slots (fx+ b 1) nb (fx+ stotal slen) err))))))
+
+  ;; Returns true if any row in rows[0..nb-1] has media_count != 0.
+  (def- any-row-media? ((rows int) (b i64) (nb i64)) -> bool !ffi
+    (cond
+      ((fx>= b nb) nil)
+      ((not (fx= (ffi-read-u32 (+ rows (fx* b 32)) 16) 0)) t)
+      (t (any-row-media? rows (fx+ b 1) nb))))
+
+  ;; Validates prefill I/O spans, visual override/manifest, and pairwise non-overlap.
+  ;; Returns #(rc man check_exp vis_dev override_vb).
+  (def- validate-prefill-spans ((eng int) (req int) (nb i64) (stotal i64) (snap-man int) (err int)) -> (vec any) !ffi
+    (let* ((c (+ eng (st/ENG_CFG)))
+           (in-sp (ffi-read-u64 req 56))
+           (ft-sp (ffi-read-u64 req 64))
+           (lg-sp (ffi-read-u64 req 72))
+           (rs-sp (ffi-read-u64 req 80))
+           (vo-sp (ffi-read-u64 req 32))
+           (vo-man (ffi-read-u64 req 40))
+           (id-b (fx* stotal 4))
+           (b4 (fx* nb 4))
+           (lb (fx* (fx* nb (ffi-read-u32 c (st/CFG_VOCAB))) 4))
+           (r0 (st/vlm-validate-span eng in-sp id-b nil err))
+           (r1 (if (fx= r0 0) (st/vlm-validate-span eng rs-sp b4 t err) r0))
+           (r2 (if (and (fx= r1 0) (st/vlm-spans-overlap in-sp id-b rs-sp b4)) (cu/VLM_ERR_INVALID_ARG) r1))
+           (r3
+             (if (or (not (fx= r2 0)) (= ft-sp 0))
+               r2
+               (let ((v (st/vlm-validate-span eng ft-sp b4 t err)))
+                 (cond
+                   ((not (fx= v 0)) v)
+                   ((or (st/vlm-spans-overlap ft-sp b4 rs-sp b4) (st/vlm-spans-overlap ft-sp b4 in-sp id-b))
+                    (cu/VLM_ERR_INVALID_ARG))
+                   (t (cu/VLM_OK))))))
+           (r4
+             (if (or (not (fx= r3 0)) (= lg-sp 0))
+               r3
+               (let ((v (st/vlm-validate-span eng lg-sp lb t err)))
+                 (cond
+                   ((not (fx= v 0)) v)
+                   ((or (st/vlm-spans-overlap lg-sp lb rs-sp b4) (st/vlm-spans-overlap lg-sp lb in-sp id-b)
+                        (and (not (= ft-sp 0)) (st/vlm-spans-overlap lg-sp lb ft-sp b4)))
+                    (cu/VLM_ERR_INVALID_ARG))
+                   (t (cu/VLM_OK)))))))
+      (cond
+        ((not (fx= r4 0)) (vec r4 0 0 0 0))
+        ((not (= vo-sp 0))
+         (if (= vo-man 0) (vec (cu/VLM_ERR_INVALID_ARG) 0 0 0 0)
+           (progn
+             (cu/c-memcpy snap-man vo-man 2072)
+             (let* ((nm (ffi-read-u32 snap-man 16)) (tv (ffi-read-u32 snap-man 20))
+                    (rb (fx* (ffi-read-u32 c (st/CFG_LH)) 2)) (cap (ffi-read-u64 vo-sp 8))
+                    (vb (fx* tv rb)))
+               (cond
+                 ((or (fx> nm (ffi-read-u32 c (st/CFG_MMEDIA))) (fx> nm (cu/VLM_QWEN_MAX_MEDIA_CAP)))
+                  (vec (cu/VLM_ERR_BOUNDS) 0 0 0 0))
+                 ((> tv (/ cap rb)) (vec (cu/VLM_ERR_BOUNDS) 0 0 0 0))
+                 (t
+                  (let ((vr (st/vlm-validate-span eng vo-sp vb nil err)))
+                    (cond
+                      ((not (fx= vr 0)) (vec vr 0 0 0 0))
+                      ((or (st/vlm-spans-overlap vo-sp vb rs-sp b4)
+                           (and (not (= ft-sp 0)) (st/vlm-spans-overlap vo-sp vb ft-sp b4))
+                           (and (not (= lg-sp 0)) (st/vlm-spans-overlap vo-sp vb lg-sp lb)))
+                       (vec (cu/VLM_ERR_INVALID_ARG) 0 0 0 0))
+                      ((fx= (ffi-read-u32 vo-sp 16) (cu/VLM_MEM_DEVICE))
+                       (vec (cu/VLM_OK) snap-man 0 (ffi-read-u64 vo-sp 0) vb))
+                      ((fx> vb (fx* (ffi-read-u32 c (st/CFG_MVIS)) rb)) (vec (cu/VLM_ERR_BOUNDS) 0 0 0 0))
+                      (t (vec (cu/VLM_OK) snap-man 0 (ffi-read-u64 eng (st/D_VIS_EMB)) vb))))))))))
+        ((not (= vo-man 0)) (vec (cu/VLM_ERR_INVALID_ARG) 0 0 0 0))
+        ((not (any-row-media? (ffi-read-u64 req 48) 0 nb))
+         (vec (cu/VLM_OK) 0 0 (ffi-read-u64 eng (st/D_VIS_EMB)) 0))
+        (t
+         (let ((em (+ eng (st/ENG_VIS_MAN))))
+           (if (or (= (ffi-read-u64 em 8) 0)
+                   (not (= (ffi-read-u64 em 0) (ffi-read-u64 eng (st/ENG_MODEL_GEN))))
+                   (not (= (ffi-read-u64 req 24) (ffi-read-u64 em 8))))
+             (vec (cu/VLM_ERR_INVALID_ARG) 0 0 0 0)
+             (vec (cu/VLM_OK) em 1 (ffi-read-u64 eng (st/D_VIS_EMB)) 0)))))))
+
+  ;; Validates all host-side input token IDs lie in [0, vocab_size).
+  (def- check-host-ids ((h-ids int) (i i64) (n i64) (v i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let ((id (ffi-read-i32 h-ids (fx* i 4))))
+        (if (or (fx< id 0) (fx>= id v)) nil (check-host-ids h-ids (fx+ i 1) n v)))))
+
+  ;; Snapshots input_ids (HOST or DEVICE) into h_ids and validates [0, V).
+  (def- snapshot-input-ids ((eng int) (in-sp int) (h-ids int) (stotal i64) (v i64) (err int)) -> i64 !ffi
+    (let ((id-b (fx* stotal 4)))
+      (if (fx= (ffi-read-u32 in-sp 16) (cu/VLM_MEM_HOST))
+        (progn
+          (cu/c-memcpy h-ids (ffi-read-u64 in-sp 0) id-b)
+          (if (check-host-ids h-ids 0 stotal v) (cu/VLM_OK) (cu/VLM_ERR_INVALID_ARG)))
+        (let ((d-tok (ffi-read-u64 eng (st/D_PRE_TOK)))
+              (d-bt (+ (ffi-read-u64 eng (st/D_CTRL)) (st/CTRL_BTOK)))
+              (hs (ffi-read-u64 eng (st/ENG_HSTAGE)))
+              (stream (ffi-read-u64 eng (st/ENG_STREAM))))
+          (st/vlm-karg-set-u64 eng 0 d-tok)
+          (st/vlm-karg-set-u32 eng 1 stotal)
+          (st/vlm-karg-set-u32 eng 2 v)
+          (st/vlm-karg-set-u64 eng 3 d-bt)
+          (if (or (not (fx= (cu/cu-dtod-async d-tok (ffi-read-u64 in-sp 0) id-b stream) 0))
+                  (not (fx= (cu/cu-memset-async d-bt 0 4 stream) 0))
+                  (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_validate_token_ids"
+                                            (fx/ (fx+ stotal 255) 256) 1 1 256 1 1 0) 0))
+                  (not (fx= (cu/cu-dtoh-async hs d-tok id-b stream) 0))
+                  (not (fx= (cu/cu-dtoh-async (+ hs id-b) d-bt 4 stream) 0)))
+            (dec/vlm-llm-fail-drain eng err (cu/VLM_ERR_CUDA) "prefill_abort" "prefill aborted")
+            (let ((drc (st/vlm-drain-stream eng err "prefill_tok_validate")))
+              (cond
+                ((not (fx= drc 0)) drc)
+                ((not (fx= (ffi-read-u32 (+ hs id-b) 0) 0))
+                 (cu/VLM_ERR_INVALID_ARG))
+                (t (progn (cu/c-memcpy h-ids hs id-b) (cu/VLM_OK))))))))))
+
+  ;; Plans 3D M-RoPE across prefill rows 0..nb-1; returns (rc . max_row_len).
+  (def- plan-prefill-rows ((eng int) (rows int) (slots int) (h-ids int) (stotal i64) (man int) (chk-exp bool)
+                           (h-ctrl int) (pos3d int) (scat-b int) (scat-n int) (dec-b int)
+                           (b i64) (nb i64) (toff i64) (max-l i64) (err int)) -> (pair i64 i64) !ffi
+    (if (fx>= b nb)
+      (progn (ffi-write-i32 h-ctrl (fx+ (st/CTRL_PCU) (fx* nb 4)) toff) (cons (cu/VLM_OK) max-l))
+      (let* ((row (+ rows (fx* b 32))) (s (ffi-read-u64 slots (fx* b 8))) (sb (ffi-read-u32 row 8)))
+        (ffi-write-i32 h-ctrl (fx+ (st/CTRL_PCU) (fx* b 4)) toff)
+        (ffi-write-u64 h-ctrl (fx+ (st/CTRL_SEED) (fx* b 8)) (ffi-read-u64 s (st/SEQ_SEED)))
+        (ffi-write-u64 h-ctrl (fx+ (st/CTRL_RSTEP) (fx* b 8)) (ffi-read-u64 s (st/SEQ_RSTEP)))
+        (let ((pr (mr/vlm-plan-row-mrope eng (+ h-ids (fx* toff 4)) sb toff row man chk-exp
+                                         (+ pos3d (fx* toff 4)) (+ pos3d (fx* (fx+ stotal toff) 4))
+                                         (+ pos3d (fx* (fx+ (fx* 2 stotal) toff) 4)) scat-b scat-n err)))
+          (if (not (fx= (car pr) 0)) (cons (car pr) 0)
+            (progn
+              (ffi-write-i32 dec-b (fx* b 4) (cdr pr))
+              (plan-prefill-rows eng rows slots h-ids stotal man chk-exp h-ctrl pos3d scat-b scat-n dec-b
+                                 (fx+ b 1) nb (fx+ toff sb) (if (fx> sb max-l) sb max-l) err)))))))
+
+  ;; Computes per-row needed page counts for prefill; returns active_pages.
+  (def- prefill-page-needs ((slots int) (rows int) (rneed int) (b i64) (nb i64) (ap i64)) -> i64 !ffi
+    (if (fx>= b nb) ap
+      (let* ((s (ffi-read-u64 slots (fx* b 8))) (sl (ffi-read-u32 (+ rows (fx* b 32)) 8))
+             (np0 (fx/ (fx+ (fx+ (ffi-read-u32 s (st/SEQ_LEN)) sl) 15) 16))
+             (snp (ffi-read-u32 s (st/SEQ_NPAGES)))
+             (np (if (fx> np0 snp) snp np0)))
+        (ffi-write-i32 rneed (fx* b 4) np)
+        (prefill-page-needs slots rows rneed (fx+ b 1) nb (if (fx> np ap) np ap)))))
+
+  ;; Chunked SwiGLU MLP loop (M_llm_chunk = 2048) for one prefill LLM layer.
+  (def- prefill-mlp-loop ((eng int) (w int) (d-xn int) (d-gu int) (d-act int) (d-ao int)
+                          (s i64) (sp i64) (hl i64) (il i64) (start i64)) -> i64 !ffi
+    (if (fx>= start s) (cu/VLM_OK)
+      (let* ((mc (if (fx< (fx- s start) 2048) (fx- s start) 2048))
+             (mp (if (fx= (fx+ start mc) s) (gm/vlm-pick-qwen-mpad mc) mc))
+             (r0 (gm/vlm-gemm-bf16-checked eng d-xn start sp (ffi-read-u64 w 40) d-gu 0 2048 mc mp (fx* 2 il) hl 0)))
+        (if (not (fx= r0 0)) r0
+          (progn
+            (st/vlm-karg-set-u64 eng 0 d-gu) (st/vlm-karg-set-u64 eng 1 0)
+            (st/vlm-karg-set-u64 eng 2 d-act) (st/vlm-karg-set-u32 eng 3 mc) (st/vlm-karg-set-u32 eng 4 il)
+            (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_swiglu" mc 1 1 256 1 1 0) 0))
+              (cu/VLM_ERR_CUDA)
+              (let ((r1 (gm/vlm-gemm-bf16-checked eng d-act 0 2048 (ffi-read-u64 w 48) d-ao start sp mc mp hl il 0)))
+                (if (not (fx= r1 0)) r1 (prefill-mlp-loop eng w d-xn d-gu d-act d-ao s sp hl il (fx+ start 2048))))))))))
+
+  ;; Runs all llm_layers transformer blocks during prefill.
+  (def- prefill-layers-loop ((eng int) (opt-flags i64) (l i64) (nl i64) (s i64) (sp i64) (nb i64)
+                            (max-l i64) (hl i64) (il i64) (kvl i64) (ptrs (vec any))) -> i64 !ffi
+    (if (fx>= l nl) (cu/VLM_OK)
+      (let* ((c (+ eng (st/ENG_CFG))) (w (st/vlm-qllm-ptr eng l))
+             (d-x (at ptrs 0)) (d-xn (at ptrs 1)) (d-qkv (at ptrs 2)) (d-qr (at ptrs 3))
+             (d-kc (at ptrs 4)) (d-vc (at ptrs 5)) (d-ao (at ptrs 6)) (d-gu (at ptrs 7)) (d-act (at ptrs 8))
+             (nh (ffi-read-u32 c (st/CFG_LHEADS))) (nkv (ffi-read-u32 c (st/CFG_LKV)))
+             (dc (ffi-read-u64 eng (st/D_CTRL)))
+             (r0 (dec/vlm-llm-rmsnorm eng d-x (ffi-read-u64 w 0) d-xn s hl))
+             (r1 (if (fx= r0 0) (gm/vlm-chunked-gemm-bf16 eng d-xn sp (ffi-read-u64 w 8) d-qkv sp s (fx+ hl (fx* 2 kvl)) hl 4096 t nil) r0)))
+        (if (not (fx= r1 0)) r1
+          (progn
+            (st/vlm-karg-set-u64 eng 0 d-qkv) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 w 16))
+            (st/vlm-karg-set-u64 eng 2 (ffi-read-u64 eng (st/D_PRE_P3D)))
+            (st/vlm-karg-set-u64 eng 3 (ffi-read-u64 eng (st/D_ROPE3D)))
+            (st/vlm-karg-set-u64 eng 4 dc) (st/vlm-karg-set-u64 eng 5 (ffi-read-u64 eng (st/D_PAGE_TAB)))
+            (st/vlm-karg-set-u64 eng 6 d-qr) (st/vlm-karg-set-u64 eng 7 d-kc) (st/vlm-karg-set-u64 eng 8 d-vc)
+            (st/vlm-karg-set-u64 eng 9 (ffi-read-u64 eng (st/D_KV_CACHE)))
+            (st/vlm-karg-set-u64 eng 10 (+ dc (st/CTRL_PFLT)))
+            (st/vlm-karg-set-u32 eng 11 s) (st/vlm-karg-set-u32 eng 12 l)
+            (st/vlm-karg-set-u32 eng 13 nh) (st/vlm-karg-set-u32 eng 14 nkv)
+            (st/vlm-karg-set-u32 eng 15 (ffi-read-u32 c (st/CFG_MROPE)))
+            (st/vlm-karg-set-u32 eng 16 (ffi-read-u32 c (st/CFG_MPGS))) (st/vlm-karg-set-u32 eng 17 nb)
+            (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_prefill_rope3d_kv" s 1 1 256 1 1 0) 0))
+              (cu/VLM_ERR_CUDA)
+              (let* ((r2 (vit/vlm-dispatch-varlen-attn eng opt-flags d-qr d-kc d-vc d-ao (+ dc (st/CTRL_PCU))
+                                                       nb max-l nh nkv 128 (/ 1.0 (cu/c-sqrt 128.0)) 1 s 0 0))
+                     (r3 (if (fx= r2 0) (gm/vlm-chunked-gemm-bf16 eng d-ao sp (ffi-read-u64 w 24) d-xn sp s hl hl 4096 t nil) r2))
+                     (r4 (if (fx= r3 0) (k-add-res eng d-x d-xn s hl) r3))
+                     (r5 (if (fx= r4 0) (dec/vlm-llm-rmsnorm eng d-x (ffi-read-u64 w 32) d-xn s hl) r4))
+                     (r6 (if (fx= r5 0) (prefill-mlp-loop eng w d-xn d-gu d-act d-ao s sp hl il 0) r5))
+                     (r7 (if (fx= r6 0) (k-add-res eng d-x d-ao s hl) r6)))
+                (if (not (fx= r7 0)) r7
+                  (prefill-layers-loop eng opt-flags (fx+ l 1) nl s sp nb max-l hl il kvl ptrs)))))))))
+
+  ;; Runs final RMSNorm on the last token of each prompt row b=0..nb-1.
+  (def- prefill-last-norms ((eng int) (h-ctrl int) (d-x int) (d-xn int) (hl i64) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx>= b nb) (cu/VLM_OK)
+      (let* ((lt (fx- (ffi-read-i32 h-ctrl (fx+ (st/CTRL_PCU) (fx* (fx+ b 1) 4))) 1))
+             (rc (dec/vlm-llm-rmsnorm eng (+ d-x (fx* (fx* lt hl) 2)) (ffi-read-u64 eng (st/Q_FINAL_NORM))
+                                      (+ d-xn (fx* (fx* b hl) 2)) 1 hl)))
+        (if (not (fx= rc 0)) rc (prefill-last-norms eng h-ctrl d-x d-xn hl (fx+ b 1) nb)))))
+
+  ;; Commits prefill sequence state and populates row_st and first_toks; returns true if any row faulted.
+  (def- commit-prefill-rows ((slots int) (rows int) (dec-b int) (octrl int) (emit i64)
+                             (row-st int) (ftoks int) (b i64) (nb i64) (any-f bool)) -> bool !ffi
+    (if (fx>= b nb) any-f
+      (let ((s (ffi-read-u64 slots (fx* b 8))))
+        (if (not (fx= (ffi-read-u32 octrl (fx+ (st/CTRL_PFLT) (fx* b 4))) 0))
+          (progn
+            (ffi-write-i32 s (st/SEQ_FAULTED) 1)
+            (ffi-write-i32 row-st (fx* b 4) (cu/VLM_ROW_FAULT_NONFINITE))
+            (commit-prefill-rows slots rows dec-b octrl emit row-st ftoks (fx+ b 1) nb t))
+          (let* ((sl (ffi-read-u32 (+ rows (fx* b 32)) 8)) (db (ffi-read-u32 dec-b (fx* b 4)))
+                 (ct (if (not (fx= emit 0)) (ffi-read-i32 octrl (fx+ (st/CTRL_CTOK) (fx* b 4))) 0))
+                 (fn (if (not (fx= emit 0)) (ffi-read-u32 octrl (fx+ (st/CTRL_FIN) (fx* b 4))) 0)))
+            (ffi-write-i32 s (st/SEQ_LEN) sl) (ffi-write-i32 s (st/SEQ_RPOS) db)
+            (ffi-write-i32 s (st/SEQ_RDELTA) (fx- db sl))
+            (ffi-write-i32 s (st/SEQ_PENDING) (if (not (fx= emit 0)) 1 0))
+            (ffi-write-i32 s (st/SEQ_CTOK) ct)
+            (ffi-write-u64 s (st/SEQ_RSTEP) (ffi-read-u64 octrl (fx+ (st/CTRL_RSTEP) (fx* b 8))))
+            (ffi-write-i32 s (st/SEQ_FIN) fn)
+            (ffi-write-i32 row-st (fx* b 4) (if (not (fx= fn 0)) (cu/VLM_ROW_EOS) (cu/VLM_ROW_OK)))
+            (ffi-write-i32 ftoks (fx* b 4) ct)
+            (commit-prefill-rows slots rows dec-b octrl emit row-st ftoks (fx+ b 1) nb any-f))))))
+
+  ;; Uploads host-domain vis_override and input_ids after all host validation succeeds.
+  (def- prefill-host-h2d ((eng int) (req int) (h-ids int) (stotal i64) (ov-vb i64) (err int)) -> i64 !ffi
+    (let* ((hs (ffi-read-u64 eng (st/ENG_HSTAGE)))
+           (vo-sp (ffi-read-u64 req 32)) (in-sp (ffi-read-u64 req 56))
+           (r0 (if (and (not (= vo-sp 0)) (fx= (ffi-read-u32 vo-sp 16) (cu/VLM_MEM_HOST)))
+                 (progn
+                   (ffi-write-u64 (+ eng (st/ENG_VIS_MAN)) 8 0)
+                   (if (fx<= ov-vb 0) (cu/VLM_OK)
+                     (progn
+                       (cu/c-memcpy hs (ffi-read-u64 vo-sp 0) ov-vb)
+                       (st/vlm-htod-drain eng (ffi-read-u64 eng (st/D_VIS_EMB)) hs ov-vb "prefill_vis_override_h2d" err))))
+                 (cu/VLM_OK))))
+      (if (or (not (fx= r0 0)) (not (fx= (ffi-read-u32 in-sp 16) (cu/VLM_MEM_HOST)))) r0
+        (let ((id-b (fx* stotal 4)))
+          (cu/c-memcpy hs h-ids id-b)
+          (st/vlm-htod-drain eng (ffi-read-u64 eng (st/D_PRE_TOK)) hs id-b "prefill_ids_h2d" err)))))
+
+  ;; Runs prefill GPU execution, D2H readback, and sequence state commit.
+  (def- run-prefill-exec ((eng int) (req int) (slots int) (meta int) (h-ctrl int) (pos3d int) (scat-b int)
+                          (nb i64) (stotal i64) (max-l i64) (npairs i64) (vis-dev int) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG)))
+           (hs (ffi-read-u64 eng (st/ENG_HSTAGE)))
+           (stream (ffi-read-u64 eng (st/ENG_STREAM)))
+           (dec-b (+ meta 64))
+           (rneed (+ meta 96))
+           (row-st (+ meta 128))
+           (ftoks (+ meta 160))
+           (ap (prefill-page-needs slots (ffi-read-u64 req 48) rneed 0 nb 0))
+           (b-p3 (fx* stotal 12))
+           (o-pt (fxand (fx+ (fx+ 544 b-p3) 15) -16))
+           (b-pt (fx* (fx* nb ap) 4))
+           (o-sc (fxand (fx+ (fx+ o-pt b-pt) 15) -16))
+           (b-sc (fx* npairs 8)))
+      (cu/c-memcpy hs h-ctrl (st/CTRL_BYTES))
+      (cu/c-memcpy (+ hs 544) pos3d b-p3)
+      (if (fx> b-pt 0) (progn (cu/c-memset (+ hs o-pt) 0 b-pt) (dec/vlm-llm-copy-pages slots rneed (+ hs o-pt) 0 nb ap)))
+      (if (fx> npairs 0) (cu/c-memcpy (+ hs o-sc) scat-b b-sc))
+      (let* ((e0 (cu/cu-htod-async (ffi-read-u64 eng (st/D_CTRL)) hs (st/CTRL_BYTES) stream))
+             (e1 (if (fx= e0 0) (cu/cu-htod-async (ffi-read-u64 eng (st/D_PRE_P3D)) (+ hs 544) b-p3 stream) e0))
+             (e2 (if (and (fx= e1 0) (fx> ap 0))
+                   (cu/cu-memcpy2d-h2d-async (ffi-read-u64 eng (st/D_PAGE_TAB))
+                                             (fx* (ffi-read-u32 c (st/CFG_MPGS)) 4)
+                                             (+ hs o-pt) (fx* ap 4) (fx* ap 4) nb stream) e1))
+             (e3 (if (and (fx= e2 0) (fx> npairs 0))
+                   (cu/cu-htod-async (ffi-read-u64 eng (st/D_VIS_SCAT)) (+ hs o-sc) b-sc stream) e2)))
+        (if (not (fx= e3 0))
+          (st/vlm-h2d-fail eng e3 "prefill_setup_h2d" err)
+        (let* ((sp (ffi-read-u32 c (st/CFG_MPRE)))
+               (hl (ffi-read-u32 c (st/CFG_LH)))
+               (il (ffi-read-u32 c (st/CFG_LINT)))
+               (v (ffi-read-u32 c (st/CFG_VOCAB)))
+               (kvl (fx* (ffi-read-u32 c (st/CFG_LKV)) (ffi-read-u32 c (st/CFG_LHDIM))))
+               (d-x (ffi-read-u64 eng (st/D_WORK)))
+               (d-xn (+ d-x (cu/vlm-align256 (fx* (fx* sp hl) 2))))
+               (d-qkv (+ d-xn (cu/vlm-align256 (fx* (fx* sp hl) 2))))
+               (d-qr (+ d-qkv (cu/vlm-align256 (fx* (fx* sp (fx+ hl (fx* 2 kvl))) 2))))
+               (d-kc (+ d-qr (cu/vlm-align256 (fx* (fx* (fx+ sp (cu/VLM_TMA_GUARD_ROWS)) hl) 2))))
+               (d-vc (+ d-kc (cu/vlm-align256 (fx* (fx* (fx+ sp (cu/VLM_TMA_GUARD_ROWS)) kvl) 2))))
+               (d-ao (+ d-vc (cu/vlm-align256 (fx* (fx* (fx+ sp (cu/VLM_TMA_GUARD_ROWS)) kvl) 2))))
+               (d-gu (+ d-ao (cu/vlm-align256 (fx* (fx* sp hl) 2))))
+               (d-act (+ d-gu (cu/vlm-align256 (fx* (fx* 2048 (fx* 2 il)) 2))))
+               (d-log (+ d-act (cu/vlm-align256 (fx* (fx* 2048 il) 2))))
+               (m80 (ffi-read-i64 eng (st/ENG_MOD80))))
+          (st/vlm-karg-set-u64 eng 0 (ffi-read-u64 eng (st/D_PRE_TOK)))
+          (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/Q_EMBED)))
+          (st/vlm-karg-set-u64 eng 2 d-x)
+          (st/vlm-karg-set-u32 eng 3 stotal)
+          (st/vlm-karg-set-u32 eng 4 hl)
+          (st/vlm-karg-set-u32 eng 5 v)
+          (let* ((r0 (if (fx= (st/vlm-klaunch eng m80 "k_vlm_embed_gather" stotal 1 1 256 1 1 0) 0) (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+                 (r1 (if (or (not (fx= r0 0)) (fx<= npairs 0)) r0
+                       (progn
+                         (st/vlm-karg-set-u64 eng 0 vis-dev) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/D_VIS_SCAT)))
+                         (st/vlm-karg-set-u64 eng 2 d-x) (st/vlm-karg-set-u32 eng 3 npairs) (st/vlm-karg-set-u32 eng 4 hl)
+                         (if (fx= (st/vlm-klaunch eng m80 "k_vlm_vis_scatter" npairs 1 1 256 1 1 0) 0) (cu/VLM_OK) (cu/VLM_ERR_CUDA)))))
+                 (ptrs (vec d-x d-xn d-qkv d-qr d-kc d-vc d-ao d-gu d-act))
+                 (r2 (if (fx= r1 0)
+                       (prefill-layers-loop eng (ffi-read-u32 req 12) 0 (ffi-read-u32 c (st/CFG_LLAYERS))
+                                            stotal sp nb max-l hl il kvl ptrs) r1))
+                 (r3 (if (fx= r2 0) (prefill-last-norms eng h-ctrl d-x d-xn hl 0 nb) r2))
+                 (bpad (gm/vlm-pick-small-mpad nb (ffi-read-u32 c (st/CFG_MBATCH))))
+                 (r4 (if (fx= r3 0)
+                       (gm/vlm-gemm-bf16-checked eng d-xn 0 sp (ffi-read-u64 eng (st/Q_LM_HEAD))
+                                                 d-log 0 (ffi-read-u32 c (st/CFG_MBATCH)) nb bpad v hl 1) r3))
+                 (emit (ffi-read-u32 req 4))
+                 (r5
+                   (cond
+                     ((not (fx= r4 0)) r4)
+                     ((not (fx= emit 0))
+                      (dec/vlm-llm-sample-step eng d-log nb v 1))
+                     (t
+                      (progn
+                        (st/vlm-karg-set-u64 eng 0 d-log) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/D_CTRL)))
+                        (st/vlm-karg-set-u32 eng 2 nb) (st/vlm-karg-set-u32 eng 3 v)
+                        (if (fx= (st/vlm-klaunch eng m80 "k_vlm_check_logits_finite_fp32" nb 1 1 256 1 1 0) 0)
+                          (cu/VLM_OK) (cu/VLM_ERR_CUDA)))))))
+            (if (not (fx= r5 0))
+              (dec/vlm-llm-fail-drain eng err r5 "prefill_abort" "prefill aborted")
+              (let* ((lg-sp (ffi-read-u64 req 72))
+                     (lb (fx* (fx* nb v) 4))
+                     (lrc
+                       (cond
+                         ((= lg-sp 0) 0)
+                         ((fx= (ffi-read-u32 lg-sp 16) (cu/VLM_MEM_DEVICE))
+                          (cu/cu-dtod-async (ffi-read-u64 lg-sp 0) d-log lb stream))
+                         (t (cu/cu-dtoh-async hs d-log lb stream))))
+                     (cdst (+ hs 33554432)))
+                (if (or (not (fx= lrc 0)) (not (fx= (cu/cu-dtoh-async cdst (ffi-read-u64 eng (st/D_CTRL)) (st/CTRL_BYTES) stream) 0)))
+                  (dec/vlm-llm-fail-drain eng err (cu/VLM_ERR_CUDA) "prefill_abort" "prefill aborted")
+                  (let ((drc (st/vlm-drain-stream eng err "prefill_finish")))
+                    (if (not (fx= drc 0))
+                      drc
+                      (progn
+                        (if (and (not (= lg-sp 0)) (fx= (ffi-read-u32 lg-sp 16) (cu/VLM_MEM_HOST)))
+                          (cu/c-memcpy (ffi-read-u64 lg-sp 0) hs lb))
+                        (let* ((any-f (commit-prefill-rows slots (ffi-read-u64 req 48) dec-b cdst emit row-st ftoks 0 nb nil))
+                               (w0 (mr/vlm-write-u32-span eng (ffi-read-u64 req 80) row-st nb err))
+                               (ft-sp (ffi-read-u64 req 64))
+                               (w1 (if (and (fx= w0 0) (not (fx= emit 0)) (not (= ft-sp 0)))
+                                     (mr/vlm-write-u32-span eng ft-sp ftoks nb err) w0)))
+                          (cond
+                            ((not (fx= w1 0)) w1)
+                            (any-f
+                             (cu/vlm-set-err err (cu/VLM_ERR_NONFINITE) (cu/VLM_DMA_DRAINED) "prefill nonfinite fault"))
+                            (t (cu/VLM_OK))))))))))))))))
+
+  ;; Prefill inner body with allocated meta+snap_man buffer (freed unconditionally by caller).
+  (def- prefill-body ((eng int) (req int) (nb i64) (meta int) (snap-man int) (err int)) -> i64 !ffi
+    (let ((rp (check-prefill-rows eng (ffi-read-u64 req 48) meta 0 nb 0 err)))
+      (if (not (fx= (car rp) 0)) (car rp)
+        (let* ((stotal (cdr rp)) (c (+ eng (st/ENG_CFG)))
+               (vs (validate-prefill-spans eng req nb stotal snap-man err)))
+          (if (not (fx= (at vs 0) 0)) (at vs 0)
+            (let* ((b-ctrl (st/CTRL_BYTES)) (b-ids (fx* stotal 4)) (b-p3 (fx* stotal 12)) (b-sc (fx* stotal 8))
+                   (scr (cu/c-calloc 1 (fx+ (fx+ b-ctrl 8) (fx+ b-ids (fx+ b-p3 b-sc))))))
+              (if (= scr 0) (cu/VLM_ERR_CUDA)
+                (let* ((h-ctrl scr) (scat-n (+ h-ctrl b-ctrl)) (h-ids (+ scat-n 8))
+                       (pos3d (+ h-ids b-ids)) (scat-b (+ pos3d b-p3))
+                       (rc (let ((r0 (snapshot-input-ids eng (ffi-read-u64 req 56) h-ids stotal (ffi-read-u32 c (st/CFG_VOCAB)) err)))
+                             (if (not (fx= r0 0)) r0
+                               (progn
+                                 (dec/vlm-llm-init-ctrl eng h-ctrl nb (ffi-read-u32 req 8) (ffi-read-u32 req 16) (ffi-read-u32 req 20))
+                                 (let ((pl (plan-prefill-rows eng (ffi-read-u64 req 48) meta h-ids stotal (at vs 1)
+                                                              (not (fx= (at vs 2) 0)) h-ctrl pos3d scat-b scat-n (+ meta 64) 0 nb 0 0 err)))
+                                   (if (not (fx= (car pl) 0)) (car pl)
+                                     (let ((np (ffi-read-i64 scat-n 0)))
+                                       (if (fx> np (ffi-read-u32 c (st/CFG_MPRE))) (cu/VLM_ERR_BOUNDS)
+                                         (let ((hr (prefill-host-h2d eng req h-ids stotal (at vs 4) err)))
+                                           (if (not (fx= hr 0)) hr
+                                             (run-prefill-exec eng req meta meta h-ctrl pos3d scat-b nb stotal (cdr pl) np (at vs 3) err))))))))))))
+                  (cu/c-free scr) rc))))))))
+
+  ;; Executes batched multimodal LLM prefill (matching vlm_llm_engine.cuh).
+  (def vlm-run-prefill ((eng int) (req int) (err int)) -> i64 !ffi
+    (let ((nb (ffi-read-u32 req 0)) (rows (ffi-read-u64 req 48))
+          (bm (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MBATCH))))
+      (if (or (fx<= nb 0) (fx> nb bm) (= rows 0)) (cu/VLM_ERR_INVALID_ARG)
+        (let ((sr (mr/vlm-validate-sampling-params (ffi-read-u32 req 16) (ffi-read-u32 req 20) err)))
+          (if (not (fx= sr 0)) sr
+            (let ((buf (cu/c-calloc 1 2264)))
+              (if (= buf 0) (cu/VLM_ERR_CUDA)
+                (let ((rc (prefill-body eng req nb buf (+ buf 192) err)))
+                  (cu/c-free buf) rc)))))))))
