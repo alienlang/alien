@@ -358,7 +358,7 @@
       ((equal s "%nctaid.x") 'nctaid-x)
       ((equal s "%nctaid.y") 'nctaid-y)
       ((equal s "%nctaid.z") 'nctaid-z)
-      ((equal s "%laneid") 'laneid)
+      ((equal s "%laneid") 'laneid) ((equal s "%dynamic_smem_size") 'dynamic-smem-size)
       ((equal s "%cluster_ctarank") 'cluster-ctarank)
       ((equal s "%cluster_nctarank") 'cluster-nctarank)
       (t nil)))

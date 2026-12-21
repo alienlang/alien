@@ -6,7 +6,8 @@
 ;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx.aln --out-dir DIR [--only NAME]
 ;;;   NAME in: all (default), sym, fp8, swish-ln, jagged-bmm-attn, sm90a,
 ;;;            nccl-p2p, dist-shm-dma, cublaslt-silu, dist-oneshot, 8gpu-scale,
-;;;            cuda-kernels, recsys-v2, recsys, lora, paged-attn, plan-ops
+;;;            cuda-kernels, recsys-v2, recsys, lora, paged-attn, plan-ops,
+;;;            conv1d-direct, nvfp4, flash-attn, jagged-attn
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -24,6 +25,10 @@
 (import emit_lora :as lora)
 (import emit_paged_attn :as pa)
 (import emit_plan_ops :as pops)
+(import emit_conv1d_direct :as c1d)
+(import emit_nvfp4 :as nvfp4)
+(import emit_flash_attn :as fa)
+(import emit_jagged_attn :as jga)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
 (import sh :as sh)
@@ -197,6 +202,10 @@
         (list "lora" "rt_cuda_lora_ptx.h" (lambda () -> str (lora/emit-lora-ptx-header)))
         (list "paged-attn" "rt_cuda_paged_attn_ptx.h" (lambda () -> str (pa/emit-paged-attn-ptx-header)))
         (list "plan-ops" "rt_cuda_plan_ops_ptx.h" (lambda () -> str (pops/emit-plan-ops-ptx-header)))
+        (list "conv1d-direct" "rt_cuda_conv1d_direct_ptx.h" (lambda () -> str (c1d/emit-conv1d-direct-ptx-header)))
+        (list "nvfp4" "rt_cuda_nvfp4_ptx.h" (lambda () -> str (nvfp4/emit-nvfp4-ptx-header)))
+        (list "flash-attn" "rt_cuda_flash_attn_ptx.h" (lambda () -> str (fa/emit-flash-attn-ptx-header)))
+        (list "jagged-attn" "rt_cuda_jagged_attn_ptx.h" (lambda () -> str (jga/emit-jagged-attn-ptx-header)))
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 
