@@ -1852,10 +1852,9 @@
          (f38 (run "AlienPic embedded AlienDB (db.store) + ADML v1 WAL crash recovery"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/alienpic/mvc/test_alienpic_db.aln")))
          (f39 (varlist-prim-e2e-suite s4))
-         (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                      "tests/touch/test_native_codegen_parity.aln" (cat s4 "/native_codegen")))))
-    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 f40)))))))))))))))))))))))
+         (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_native_codegen_parity.aln" (cat s4 "/native_codegen"))))
+         (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_render_iteration_gif_video.aln"))))
+    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 f41))))))))))))))))))))))))
 
 ;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)

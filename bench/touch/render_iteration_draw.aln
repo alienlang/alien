@@ -1,0 +1,1031 @@
+;;; bench/touch/render_iteration_draw.aln -- Shared pure RGB24/RGBA8 drawing,
+;;; 5x7 bitmap font, fast separable Q12 area/bilinear resamplers, number
+;;; formatting, and strict JSON/CLI parsing for AlienTouch GIF & video renderers.
+
+(module render_iteration_draw
+  (export RgbImg make-rgbimg rgbimg-w rgbimg-h rgbimg-rgb
+          AreaPlan make-areaplan areaplan-dw areaplan-dh
+          hex-r hex-g hex-b imin imax iclamp f64-round-i64 f64-sin
+          fmt-f0 fmt-f1 fmt-f2
+          parse-int-range parse-f64-strict proc-fsize-limit read-file-bounded
+          decode-png-rgb
+          json-parse-obj json-section json-req-pos json-opt-f64
+          fill-rect! blend-rect! fill-round-rect! stroke-rect!
+          draw-touch-ring! draw-touch-ring-aa!
+          draw-text! draw-text-centered!
+          blit-exact-rgb! blit-resized-box! blit-resized-bilinear!
+          area-plan-make blit-area-rgba-crop!)
+
+  (import result :as res)
+  (import sjson :as sj)
+  (import image :as img)
+  (import png :as png)
+
+  ;; Contiguous 8-bit RGB24 image buffer (3 * w * h bytes).
+  (struct RgbImg (w i64) (h i64) (rgb u8-vec))
+
+  ;; Precomputed separable Q12 area-resampling tables for a fixed crop->dest geometry.
+  (struct AreaPlan
+    (cx i64) (cy i64) (cw i64) (ch i64)
+    (dw i64) (dh i64)
+    (fast-x bool) (fast-y bool)
+    (xtab i64-vec) (ytab i64-vec))
+
+  ;; Extract red channel (0..255) from packed 0xRRGGBB hex integer.
+  (def hex-r ((hex i64)) -> i64 (fxand (fxshr hex 16) 255))
+
+  ;; Extract green channel (0..255) from packed 0xRRGGBB hex integer.
+  (def hex-g ((hex i64)) -> i64 (fxand (fxshr hex 8) 255))
+
+  ;; Extract blue channel (0..255) from packed 0xRRGGBB hex integer.
+  (def hex-b ((hex i64)) -> i64 (fxand hex 255))
+
+  ;; Smaller of two fixnums.
+  (def imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Clamp fixnum x into [lo, hi].
+  (def iclamp ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; Round finite f64 x to nearest fixnum (half away from zero).
+  (def f64-round-i64 ((x f64)) -> i64
+    (let ((v (f64->int (if (not (f64< x 0.0)) (f64+ x 0.5) (f64- x 0.5)))))
+      (if (fixnump v) (fx+ v 0) 0)))
+
+  ;; Pure f64 sine via range reduction to [-pi/2, pi/2] and degree-11 minimax Taylor polynomial.
+  (def f64-sin ((x f64)) -> f64
+    (let* ((pi 3.141592653589793)
+           (two-pi 6.283185307179586)
+           (k (f64-floor (f64/ (f64+ x pi) two-pi)))
+           (r0 (f64- x (f64* k two-pi)))
+           (r (cond
+                ((f64> r0 1.5707963267948966) (f64- pi r0))
+                ((f64< r0 -1.5707963267948966) (f64- (f64- 0.0 pi) r0))
+                (t r0)))
+           (r2 (f64* r r)))
+      (f64* r
+        (f64+ 1.0
+          (f64* r2
+            (f64+ -0.16666666666666666
+              (f64* r2
+                (f64+ 0.008333333333333333
+                  (f64* r2
+                    (f64+ -0.0001984126984126984
+                      (f64* r2
+                        (f64+ 2.7557319223985893e-6
+                          (f64* r2 -2.505210838544172e-8)))))))))))))
+
+  ;; Format non-negative f64 rounded to 0 decimal places (matches %.0f).
+  (def fmt-f0 ((x f64)) -> str
+    (let* ((neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (n (f64-round-i64 ax)))
+      (if (and neg (fx> n 0)) (cat "-" (str n)) (str n))))
+
+  ;; Format f64 rounded to 1 decimal place (matches %.1f).
+  (def fmt-f1 ((x f64)) -> str
+    (let* ((neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (scaled (f64-round-i64 (f64* ax 10.0)))
+           (ip (fx/ scaled 10))
+           (fp (fx- scaled (fx* ip 10))))
+      (cat (if (and neg (fx> scaled 0)) "-" "") (str ip) "." (str fp))))
+
+  ;; Format f64 rounded to 2 decimal places (matches %.2f).
+  (def fmt-f2 ((x f64)) -> str
+    (let* ((neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (scaled (f64-round-i64 (f64* ax 100.0)))
+           (ip (fx/ scaled 100))
+           (fp (fx- scaled (fx* ip 100)))
+           (fstr (if (fx< fp 10) (cat "0" (str fp)) (str fp))))
+      (cat (if (and neg (fx> scaled 0)) "-" "") (str ip) "." fstr)))
+
+  ;; Verify s[i..n) consists only of ASCII decimal digits 0-9.
+  (def- digits-only-loop ((txt str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte txt i))) (and (fx>= b 48) (fx<= b 57)))
+       (digits-only-loop txt (fx+ i 1) n))
+      (t nil)))
+
+  ;; Strictly parse an ASCII base-10 integer in [lo, hi] (rejecting leading whitespace or trailing chars).
+  (def parse-int-range ((txt str) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (let ((n (len txt)))
+      (cond
+        ((fx= n 0) (res/Err "empty integer"))
+        ((fx> n 18) (res/Err "integer out of range"))
+        ((fx= (byte txt 0) 45)
+         (if (or (fx= n 1) (not (digits-only-loop txt 1 n)))
+           (res/Err "invalid integer")
+           (let ((v (int txt)))
+             (if (and (fixnump v) (fx>= (fx+ v 0) lo) (fx<= (fx+ v 0) hi))
+               (res/Ok (fx+ v 0))
+               (res/Err "integer out of range")))))
+        ((not (digits-only-loop txt 0 n)) (res/Err "invalid integer"))
+        (t
+         (let ((v (int txt)))
+           (if (and (fixnump v) (fx>= (fx+ v 0) lo) (fx<= (fx+ v 0) hi))
+             (res/Ok (fx+ v 0))
+             (res/Err "integer out of range")))))))
+
+  ;; Validate exponent digits [+-]?[0-9]+ starting at index i.
+  (def- f64-exp-ok ((txt str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((ch (byte txt i))
+             (s (if (or (fx= ch 43) (fx= ch 45)) (fx+ i 1) i)))
+        (and (fx< s n) (digits-only-loop txt s n)))))
+
+  ;; Validate decimal float grammar [-]?[0-9]+(.[0-9]+)?([eE][+-]?[0-9]+)?.
+  (def- f64-chars-ok ((txt str) (i i64) (n i64) (digits i64) (dots i64)) -> bool
+    (if (fx>= i n)
+      (fx> digits 0)
+      (let ((ch (byte txt i)))
+        (cond
+          ((and (fx>= ch 48) (fx<= ch 57)) (f64-chars-ok txt (fx+ i 1) n (fx+ digits 1) dots))
+          ((and (fx= ch 46) (fx= dots 0)) (f64-chars-ok txt (fx+ i 1) n digits 1))
+          ((and (or (fx= ch 101) (fx= ch 69)) (fx> digits 0))
+           (f64-exp-ok txt (fx+ i 1) n))
+          (t nil)))))
+
+  ;; Strictly parse a finite decimal f64 string (no NaN, Inf, hex, or trailing junk).
+  (def parse-f64-strict ((txt str)) -> (res/Result f64 str)
+    (let ((n (len txt)))
+      (if (or (fx= n 0) (fx> n 64))
+        (res/Err "invalid float")
+        (let* ((start (if (fx= (byte txt 0) 45) 1 0))
+               (ok (f64-chars-ok txt start n 0 0)))
+          (if (not ok)
+            (res/Err "invalid float")
+            (let* ((v (f64 txt))
+                   (d (f64- v v)))
+              (if (f64= d d) (res/Ok v) (res/Err "non-finite float"))))))))
+
+  ;; Decode raw PNG bytes into a contiguous 8-bit RGB24 RgbImg via lib/png + lib/image.
+  (def decode-png-rgb ((raw str)) -> (res/Result RgbImg str)
+    (let ((lim (img/image-limits-i64 8192 8192 67108864 268435456)))
+      (match (png/png-decode-image-opts raw lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok im0)
+         (match (img/image-to-8bit im0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok im8)
+            (match (img/image-to-rgb im8)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rgb)
+               (if (img/image-chunked-p rgb)
+                 (res/Err "png: image too large for contiguous buffer")
+                 (res/Ok (make-rgbimg (img/image-width rgb) (img/image-height rgb)
+                                      (img/image-bytes rgb))))))))))))
+
+  ;; Parse strict RFC 8259 JSON text and require a top-level object map.
+  (def json-parse-obj ((txt str)) -> (res/Result (map str any) str)
+    (let ((dr (sj/decode txt)))
+      (if (not (eq (car dr) 'ok))
+        (res/Err (cat "invalid json: " (str (cdr dr))))
+        (let ((v (cdr dr)))
+          (if (mapp v)
+            (res/Ok v)
+            (res/Err "expected top-level JSON object"))))))
+
+  ;; Extract a nested JSON object section by key.
+  (def json-section ((obj (map str any)) (sec str)) -> (res/Result (map str any) str)
+    (let ((sub-m (sj/jget-map obj sec nil)))
+      (if (null sub-m)
+        (res/Err (cat "missing JSON section '" sec "'"))
+        (res/Ok sub-m))))
+
+  ;; Extract a finite JSON number (int or f64) as an f64 if present, else return -1.0.
+  (def json-opt-f64 ((obj (map str any)) (key str)) -> f64
+    (sj/jget-f64 obj key -1.0))
+
+  ;; Extract a strictly positive (> 0.0) finite JSON numeric field from obj.
+  (def json-req-pos ((obj (map str any)) (key str)) -> (res/Result f64 str)
+    (let ((v (sj/jget-f64 obj key -1.0)))
+      (if (f64> v 0.0)
+        (res/Ok v)
+        (res/Err (cat "missing/invalid positive field '" key "'")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Drawing primitives on affine RGB24 !u8-vec canvases
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fill one horizontal RGB24 span [x0..x1) at byte offset off with (r, g, b).
+  (def- fill-row-rgb! ((rgb !u8-vec) (off i64) (rem i64) (r i64) (g i64) (b i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      rgb
+      (let* (((v1 !u8-vec) (u8-vec-set rgb off r))
+             ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) g))
+             ((v3 !u8-vec) (u8-vec-set v2 (fx+ off 2) b)))
+        (fill-row-rgb! v3 (fx+ off 3) (fx- rem 1) r g b))))
+
+  ;; Replicate a filled RGB24 span across rows [y..y1) via bulk u8-vec-copy.
+  (def- dup-rect-rows! ((rgb !u8-vec) (src-off i64) (y i64) (y1 i64) (x0 i64)
+                        (cw i64) (span-b i64)) -> !u8-vec
+    (if (fx>= y y1)
+      rgb
+      (let ((dst-off (fx* (fx+ (fx* y cw) x0) 3)))
+        (dup-rect-rows! (u8-vec-copy rgb dst-off rgb src-off span-b)
+                        src-off (fx+ y 1) y1 x0 cw span-b))))
+
+  ;; Fill axis-aligned clipped rectangle (x, y, rw, rh) with packed 0xRRGGBB color.
+  (def fill-rect! ((rgb !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (rw i64) (rh i64) (hex i64)) -> !u8-vec
+    (let ((x0 (imax 0 x))
+          (y0 (imax 0 y))
+          (x1 (imin cw (fx+ x rw)))
+          (y1 (imin ch (fx+ y rh))))
+      (if (or (fx>= x0 x1) (fx>= y0 y1))
+        rgb
+        (let* ((wpx (fx- x1 x0))
+               (span-b (fx* wpx 3))
+               (off0 (fx* (fx+ (fx* y0 cw) x0) 3))
+               ((r1 !u8-vec) (fill-row-rgb! rgb off0 wpx (hex-r hex) (hex-g hex) (hex-b hex))))
+          (dup-rect-rows! r1 off0 (fx+ y0 1) y1 x0 cw span-b)))))
+
+  ;; Alpha-blend one horizontal RGB24 span of rem pixels with (r, g, b, a, inv).
+  (def- blend-row-rgb! ((rgb !u8-vec) (off i64) (rem i64) (ra i64) (ga i64) (ba i64) (inv i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      rgb
+      (let* ((nr (fx/ (fx+ (fx* (u8-vec-ref rgb off) inv) ra) 255))
+             (ng (fx/ (fx+ (fx* (u8-vec-ref rgb (fx+ off 1)) inv) ga) 255))
+             (nb (fx/ (fx+ (fx* (u8-vec-ref rgb (fx+ off 2)) inv) ba) 255))
+             ((v1 !u8-vec) (u8-vec-set rgb off nr))
+             ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) ng))
+             ((v3 !u8-vec) (u8-vec-set v2 (fx+ off 2) nb)))
+        (blend-row-rgb! v3 (fx+ off 3) (fx- rem 1) ra ga ba inv))))
+
+  ;; Alpha-blend rows [y..y1) over columns [x0..x1) with pre-multiplied (ra, ga, ba) and inv = 255 - a.
+  (def- blend-rows-loop! ((rgb !u8-vec) (cw i64) (x0 i64) (wpx i64) (y i64) (y1 i64)
+                          (ra i64) (ga i64) (ba i64) (inv i64)) -> !u8-vec
+    (if (fx>= y y1)
+      rgb
+      (let* ((off (fx* (fx+ (fx* y cw) x0) 3))
+             ((r1 !u8-vec) (blend-row-rgb! rgb off wpx ra ga ba inv)))
+        (blend-rows-loop! r1 cw x0 wpx (fx+ y 1) y1 ra ga ba inv))))
+
+  ;; Alpha-blend clipped rectangle (x, y, rw, rh) with color hex and alpha a in 0..255.
+  (def blend-rect! ((rgb !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (rw i64) (rh i64)
+                    (hex i64) (a i64)) -> !u8-vec
+    (let ((x0 (imax 0 x))
+          (y0 (imax 0 y))
+          (x1 (imin cw (fx+ x rw)))
+          (y1 (imin ch (fx+ y rh))))
+      (if (or (fx>= x0 x1) (fx>= y0 y1))
+        rgb
+        (let ((inv (fx- 255 a)))
+          (blend-rows-loop! rgb cw x0 (fx- x1 x0) y0 y1
+                            (fx* (hex-r hex) a) (fx* (hex-g hex) a) (fx* (hex-b hex) a) inv)))))
+
+  ;; Compute exact O(1) horizontal inset for corner row distance dy (1..rad) with radius rad.
+  (def- round-row-inset ((rad i64) (dy i64) (rad2 i64)) -> i64
+    (let ((rem (fx- rad2 (fx* dy dy))))
+      (if (fx<= rem 0)
+        rad
+        (let* ((sv (f64->int (f64-floor (f64sqrt (f64 rem)))))
+               (d0 (if (fixnump sv) (fx+ sv 0) 0))
+               (d1 (cond
+                     ((fx<= (fx* (fx+ d0 1) (fx+ d0 1)) rem) (fx+ d0 1))
+                     ((fx> (fx* d0 d0) rem) (fx- d0 1))
+                     (t d0))))
+          (imax 0 (fx- rad d1))))))
+
+  ;; Fill row-by-row spans of a rounded rectangle using exact circle corner checks.
+  (def- fill-round-rows! ((rgb !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (rw i64) (rh i64)
+                          (rad i64) (rad2 i64) (j i64) (hex i64)) -> !u8-vec
+    (if (fx>= j rh)
+      rgb
+      (let* ((ty (fx+ y j)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (fill-round-rows! rgb cw ch x y rw rh rad rad2 (fx+ j 1) hex)
+          (let* ((dy (cond
+                       ((fx< j rad) (fx- rad j))
+                       ((fx>= j (fx- rh rad)) (fx- j (fx- (fx- rh rad) 1)))
+                       (t 0)))
+                 (inset (if (fx= dy 0) 0 (round-row-inset rad dy rad2)))
+                 (x0 (imax 0 (fx+ x inset)))
+                 (x1 (imin cw (fx- (fx+ x rw) inset)))
+                 ((r1 !u8-vec)
+                  (if (fx< x0 x1)
+                    (fill-row-rgb! rgb (fx* (fx+ (fx* ty cw) x0) 3) (fx- x1 x0)
+                                   (hex-r hex) (hex-g hex) (hex-b hex))
+                    rgb)))
+            (fill-round-rows! r1 cw ch x y rw rh rad rad2 (fx+ j 1) hex))))))
+
+  ;; Fill a rounded rectangle (x, y, rw, rh) with corner radius rad and color hex.
+  (def fill-round-rect! ((rgb !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (rw i64) (rh i64)
+                         (rad i64) (hex i64)) -> !u8-vec
+    (if (or (fx<= rw 0) (fx<= rh 0))
+      rgb
+      (let ((r (imin rad (imin (fxshr rw 1) (fxshr rh 1)))))
+        (fill-round-rows! rgb cw ch x y rw rh r (fx* r r) 0 hex))))
+
+  ;; Draw a 4-edge rectangle stroke of thickness thick inside (x, y, rw, rh).
+  (def stroke-rect! ((rgb !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (rw i64) (rh i64)
+                     (thick i64) (hex i64)) -> !u8-vec
+    (let* (((r1 !u8-vec) (fill-rect! rgb cw ch x y rw thick hex))
+           ((r2 !u8-vec) (fill-rect! r1 cw ch x (fx- (fx+ y rh) thick) rw thick hex))
+           ((r3 !u8-vec) (fill-rect! r2 cw ch x y thick rh hex)))
+      (fill-rect! r3 cw ch (fx- (fx+ x rw) thick) y thick rh hex)))
+
+  ;; Blend one pixel at byte offset off with (r, g, b) at alpha a (0..255).
+  (def- blend-px! ((rgb !u8-vec) (off i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+    (let* ((inv (fx- 255 a))
+           (nr (fx/ (fx+ (fx* (u8-vec-ref rgb off) inv) (fx* r a)) 255))
+           (ng (fx/ (fx+ (fx* (u8-vec-ref rgb (fx+ off 1)) inv) (fx* g a)) 255))
+           (nb (fx/ (fx+ (fx* (u8-vec-ref rgb (fx+ off 2)) inv) (fx* b a)) 255))
+           ((v1 !u8-vec) (u8-vec-set rgb off nr))
+           ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) ng)))
+      (u8-vec-set v2 (fx+ off 2) nb)))
+
+  ;; Inner x-loop for integer-distance translucent finger-touch ring (GIF renderer).
+  (def- touch-ring-x! ((rgb !u8-vec) (cw i64) (cx i64) (ty i64) (dy2 i64) (dx i64) (r-out i64)
+                       (in2 i64) (rad2 i64) (fr i64) (fg i64) (fb i64)
+                       (rr i64) (rg i64) (rb i64)) -> !u8-vec
+    (if (fx> dx r-out)
+      rgb
+      (let ((tx (fx+ cx dx)))
+        (if (or (fx< tx 0) (fx>= tx cw))
+          (touch-ring-x! rgb cw cx ty dy2 (fx+ dx 1) r-out in2 rad2 fr fg fb rr rg rb)
+          (let* ((d2 (fx+ (fx* dx dx) dy2))
+                 (off (fx* (fx+ (fx* ty cw) tx) 3))
+                 ((r1 !u8-vec)
+                  (cond
+                    ((fx<= d2 in2) (blend-px! rgb off fr fg fb 105))
+                    ((fx<= d2 rad2) (blend-px! rgb off rr rg rb 230))
+                    (t rgb))))
+            (touch-ring-x! r1 cw cx ty dy2 (fx+ dx 1) r-out in2 rad2 fr fg fb rr rg rb))))))
+
+  ;; Outer y-loop for integer-distance translucent finger-touch ring.
+  (def- touch-ring-y! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (dy i64) (r-out i64)
+                       (in2 i64) (rad2 i64) (fr i64) (fg i64) (fb i64)
+                       (rr i64) (rg i64) (rb i64)) -> !u8-vec
+    (if (fx> dy r-out)
+      rgb
+      (let ((ty (fx+ cy dy)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (touch-ring-y! rgb cw ch cx cy (fx+ dy 1) r-out in2 rad2 fr fg fb rr rg rb)
+          (let (((r1 !u8-vec)
+                 (touch-ring-x! rgb cw cx ty (fx* dy dy) (fx- 0 r-out) r-out in2 rad2 fr fg fb rr rg rb)))
+            (touch-ring-y! r1 cw ch cx cy (fx+ dy 1) r-out in2 rad2 fr fg fb rr rg rb))))))
+
+  ;; Draw a crisp translucent finger-touch ring (fill_hex inside rad-2, ring_hex on rim).
+  (def draw-touch-ring! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (rad i64)
+                         (fill-hex i64) (ring-hex i64)) -> !u8-vec
+    (let ((r-in (imax 0 (fx- rad 2))))
+      (touch-ring-y! rgb cw ch cx cy (fx- 0 (fx+ rad 2)) (fx+ rad 2) (fx* r-in r-in) (fx* rad rad)
+                     (hex-r fill-hex) (hex-g fill-hex) (hex-b fill-hex)
+                     (hex-r ring-hex) (hex-g ring-hex) (hex-b ring-hex))))
+
+  ;; Inner x-loop for anti-aliased alpha-scaled touch ring (60 FPS Full-HD video).
+  (def- touch-ring-aa-x! ((rgb !u8-vec) (cw i64) (cx i64) (ty i64) (dy2 i64) (dx i64) (ro i64)
+                          (radf f64) (ascale f64) (fr i64) (fg i64) (fb i64)
+                          (rr i64) (rg i64) (rb i64)) -> !u8-vec
+    (if (fx> dx ro)
+      rgb
+      (let ((tx (fx+ cx dx)))
+        (if (or (fx< tx 0) (fx>= tx cw))
+          (touch-ring-aa-x! rgb cw cx ty dy2 (fx+ dx 1) ro radf ascale fr fg fb rr rg rb)
+          (let* ((d (f64sqrt (f64 (fx+ (fx* dx dx) dy2))))
+                 (off (fx* (fx+ (fx* ty cw) tx) 3))
+                 ((r1 !u8-vec)
+                  (cond
+                    ((f64< d (f64- radf 3.0))
+                     (let ((a (iclamp (f64-round-i64 (f64* 95.0 ascale)) 0 255)))
+                       (if (fx> a 0) (blend-px! rgb off fr fg fb a) rgb)))
+                    ((not (f64> d (f64+ radf 1.5)))
+                     (let* ((diff (f64- d (f64- radf 1.0)))
+                            (ad (if (f64< diff 0.0) (f64- 0.0 diff) diff))
+                            (edge0 (f64- 1.0 (f64/ ad 2.5)))
+                            (edge (if (f64< edge0 0.0) 0.0 edge0))
+                            (a (iclamp (f64-round-i64 (f64* (f64* 235.0 edge) ascale)) 0 255)))
+                       (if (fx> a 0) (blend-px! rgb off rr rg rb a) rgb)))
+                    (t rgb))))
+            (touch-ring-aa-x! r1 cw cx ty dy2 (fx+ dx 1) ro radf ascale fr fg fb rr rg rb))))))
+
+  ;; Outer y-loop for anti-aliased alpha-scaled touch ring.
+  (def- touch-ring-aa-y! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (dy i64) (ro i64)
+                          (radf f64) (ascale f64) (fr i64) (fg i64) (fb i64)
+                          (rr i64) (rg i64) (rb i64)) -> !u8-vec
+    (if (fx> dy ro)
+      rgb
+      (let ((ty (fx+ cy dy)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (touch-ring-aa-y! rgb cw ch cx cy (fx+ dy 1) ro radf ascale fr fg fb rr rg rb)
+          (let (((r1 !u8-vec)
+                 (touch-ring-aa-x! rgb cw cx ty (fx* dy dy) (fx- 0 ro) ro radf ascale
+                                   fr fg fb rr rg rb)))
+            (touch-ring-aa-y! r1 cw ch cx cy (fx+ dy 1) ro radf ascale fr fg fb rr rg rb))))))
+
+  ;; Draw an anti-aliased translucent touch ring with alpha multiplier alpha-scale in [0, 1].
+  (def draw-touch-ring-aa! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (rad i64)
+                            (fill-hex i64) (ring-hex i64) (alpha-scale f64)) -> !u8-vec
+    (let ((ro (fx+ rad 3)))
+      (touch-ring-aa-y! rgb cw ch cx cy (fx- 0 ro) ro (f64 rad) alpha-scale
+                        (hex-r fill-hex) (hex-g fill-hex) (hex-b fill-hex)
+                        (hex-r ring-hex) (hex-g ring-hex) (hex-b ring-hex))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Crisp 5x7 uppercase ASCII bitmap font (packed 35-bit fixnums, 7 rows x 5 cols)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pack 7 5-bit bitmap rows (top=r0 .. bottom=r6) into a single 35-bit fixnum.
+  (def- p7 ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64) (r5 i64) (r6 i64)) -> i64
+    (fxor (fxshl r0 30)
+      (fxor (fxshl r1 25)
+        (fxor (fxshl r2 20)
+          (fxor (fxshl r3 15)
+            (fxor (fxshl r4 10)
+              (fxor (fxshl r5 5) r6)))))))
+
+  ;; Packed 5x7 glyph bits for uppercase ASCII letters A..Z (bytes 65..90).
+  (def- glyph-alpha ((b i64)) -> i64
+    (case b
+      (65 (p7 14 17 17 31 17 17 17)) (66 (p7 30 17 17 30 17 17 30))
+      (67 (p7 14 17 16 16 16 17 14)) (68 (p7 28 18 17 17 17 18 28))
+      (69 (p7 31 16 16 30 16 16 31)) (70 (p7 31 16 16 30 16 16 16))
+      (71 (p7 14 17 16 23 17 17 15)) (72 (p7 17 17 17 31 17 17 17))
+      (73 (p7 14 4 4 4 4 4 14))      (74 (p7 7 2 2 2 18 18 12))
+      (75 (p7 17 18 20 24 20 18 17)) (76 (p7 16 16 16 16 16 16 31))
+      (77 (p7 17 27 21 21 17 17 17)) (78 (p7 17 25 21 19 17 17 17))
+      (79 (p7 14 17 17 17 17 17 14)) (80 (p7 30 17 17 30 16 16 16))
+      (81 (p7 14 17 17 17 21 18 13)) (82 (p7 30 17 17 30 20 18 17))
+      (83 (p7 15 16 16 14 1 1 30))   (84 (p7 31 4 4 4 4 4 4))
+      (85 (p7 17 17 17 17 17 17 14)) (86 (p7 17 17 17 17 17 10 4))
+      (87 (p7 17 17 17 21 21 27 17)) (88 (p7 17 17 10 4 10 17 17))
+      (89 (p7 17 17 10 4 4 4 4))     (90 (p7 31 1 2 4 8 16 31))
+      (else 0)))
+
+  ;; Packed 5x7 glyph bits for digits 0..9 and UI punctuation.
+  (def- glyph-sym ((b i64)) -> i64
+    (case b
+      (48 (p7 14 17 19 21 25 17 14)) (49 (p7 4 12 4 4 4 4 14))
+      (50 (p7 14 17 1 6 8 16 31))    (51 (p7 30 1 1 14 1 1 30))
+      (52 (p7 2 6 10 18 31 2 2))     (53 (p7 31 16 30 1 1 17 14))
+      (54 (p7 6 8 16 30 17 17 14))   (55 (p7 31 1 2 4 8 8 8))
+      (56 (p7 14 17 17 14 17 17 14)) (57 (p7 14 17 17 15 1 2 12))
+      (45 (p7 0 0 0 31 0 0 0))       (43 (p7 0 4 4 31 4 4 0))
+      (46 (p7 0 0 0 0 0 6 6))        (58 (p7 0 6 6 0 6 6 0))
+      (124 (p7 4 4 4 4 4 4 4))       (40 (p7 2 4 8 8 8 4 2))
+      (41 (p7 8 4 2 2 2 4 8))        (47 (p7 1 2 2 4 8 8 16))
+      (35 (p7 10 10 31 10 31 10 10)) (62 (p7 16 8 4 2 4 8 16))
+      (60 (p7 2 4 8 16 8 4 2))       (33 (p7 4 4 4 4 4 0 4))
+      (44 (p7 0 0 0 0 4 4 8))        (61 (p7 0 0 31 0 31 0 0))
+      (95 (p7 0 0 0 0 0 0 31))       (38 (p7 12 18 20 8 21 18 13))
+      (else 0)))
+
+  ;; Lookup packed 5x7 bitmap for ASCII byte b (automatically uppercasing a..z).
+  (def- glyph-5x7 ((b i64)) -> i64
+    (let ((u (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b)))
+      (if (and (fx>= u 65) (fx<= u 90)) (glyph-alpha u) (glyph-sym u))))
+
+  ;; Draw one column loop of one row of a 5x7 glyph at (cx, py) with scale sc.
+  (def- draw-glyph-cols! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (py i64) (sc i64)
+                          (row-bits i64) (col i64) (hex i64)) -> !u8-vec
+    (if (fx>= col 5)
+      rgb
+      (let (((r1 !u8-vec)
+             (if (fx= (fxand row-bits (fxshl 1 (fx- 4 col))) 0)
+               rgb
+               (fill-rect! rgb cw ch (fx+ cx (fx* col sc)) py sc sc hex))))
+        (draw-glyph-cols! r1 cw ch cx py sc row-bits (fx+ col 1) hex))))
+
+  ;; Draw all 7 rows of packed 5x7 glyph bits at (cx, y) with scale sc.
+  (def- draw-glyph-rows! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (y i64) (sc i64)
+                          (bits i64) (row i64) (hex i64)) -> !u8-vec
+    (if (fx>= row 7)
+      rgb
+      (let* ((rb (fxand (fxshr bits (fx* (fx- 6 row) 5)) 31))
+             ((r1 !u8-vec)
+              (if (fx= rb 0)
+                rgb
+                (draw-glyph-cols! rgb cw ch cx (fx+ y (fx* row sc)) sc rb 0 hex))))
+        (draw-glyph-rows! r1 cw ch cx y sc bits (fx+ row 1) hex))))
+
+  ;; Loop over string characters drawing each 5x7 glyph horizontally.
+  (def- draw-text-loop! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (y i64) (sc i64)
+                         (hex i64) (txt str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      rgb
+      (let* ((bits (glyph-5x7 (byte txt i)))
+             ((r1 !u8-vec)
+              (if (fx= bits 0) rgb (draw-glyph-rows! rgb cw ch cx y sc bits 0 hex))))
+        (draw-text-loop! r1 cw ch (fx+ cx (fx* 6 sc)) y sc hex txt (fx+ i 1) n))))
+
+  ;; Render ASCII string txt in the 5x7 uppercase bitmap font at (x, y) with integer scale sc.
+  (def draw-text! ((rgb !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (sc i64)
+                   (hex i64) (txt str)) -> !u8-vec
+    (draw-text-loop! rgb cw ch x y sc hex txt 0 (len txt)))
+
+  ;; Render ASCII string txt horizontally centered around cx at vertical offset y.
+  (def draw-text-centered! ((rgb !u8-vec) (cw i64) (ch i64) (cx i64) (y i64) (sc i64)
+                            (hex i64) (txt str)) -> !u8-vec
+    (let* ((n (len txt))
+           (tw (if (fx> n 0) (fx* (fx- (fx* n 6) 1) sc) 0)))
+      (draw-text! rgb cw ch (fx- cx (fxshr tw 1)) y sc hex txt)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RGB24 exact blit, box-average resizer, and bilinear resizer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copy rows [y..sh) from RGB24 src into clipped RGB24 dst at (dx, dy) via u8-vec-copy.
+  (def- blit-exact-loop! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (sh i64)
+                          (dx i64) (dy i64) (x0 i64) (span-b i64) (y i64)) -> !u8-vec
+    (if (fx>= y sh)
+      dst
+      (let ((ty (fx+ dy y)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (blit-exact-loop! dst cw ch src sw sh dx dy x0 span-b (fx+ y 1))
+          (let ((doff (fx* (fx+ (fx* ty cw) (fx+ dx x0)) 3))
+                (soff (fx* (fx+ (fx* y sw) x0) 3)))
+            (blit-exact-loop! (u8-vec-copy dst doff src soff span-b)
+                              cw ch src sw sh dx dy x0 span-b (fx+ y 1)))))))
+
+  ;; Blit RGB24 src (sw x sh) verbatim onto dst (cw x ch) at (dx, dy).
+  (def blit-exact-rgb! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (sh i64)
+                        (dx i64) (dy i64)) -> !u8-vec
+    (let ((x0 (imax 0 (fx- 0 dx)))
+          (x1 (imin sw (fx- cw dx))))
+      (if (fx>= x0 x1)
+        dst
+        (blit-exact-loop! dst cw ch src sw sh dx dy x0 (fx* (fx- x1 x0) 3) 0))))
+
+  ;; Accumulate RGB box sum over x in [ix0..ix1) on row sy.
+  (def- box-sum-x ((src u8-vec) (row-off i64) (sx i64) (ix1 i64)
+                   (sr i64) (sg i64) (sb i64) (cnt i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= sx ix1)
+      (values sr sg sb cnt)
+      (let ((p (fx+ row-off (fx* sx 3))))
+        (box-sum-x src row-off (fx+ sx 1) ix1
+                   (fx+ sr (u8-vec-ref src p))
+                   (fx+ sg (u8-vec-ref src (fx+ p 1)))
+                   (fx+ sb (u8-vec-ref src (fx+ p 2)))
+                   (fx+ cnt 1)))))
+
+  ;; Accumulate RGB box sum over rows [iy0..iy1) x [ix0..ix1).
+  (def- box-sum-y ((src u8-vec) (sw i64) (sy i64) (iy1 i64) (ix0 i64) (ix1 i64)
+                   (sr i64) (sg i64) (sb i64) (cnt i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= sy iy1)
+      (values sr sg sb cnt)
+      (bind ((r1 i64) (g1 i64) (b1 i64) (c1 i64))
+        (box-sum-x src (fx* (fx* sy sw) 3) ix0 ix1 sr sg sb cnt)
+        (box-sum-y src sw (fx+ sy 1) iy1 ix0 ix1 r1 g1 b1 c1))))
+
+  ;; Render one row of box-averaged RGB24 pixels into dst at ty.
+  (def- box-row! ((dst !u8-vec) (cw i64) (src u8-vec) (sw i64) (dx i64) (dw i64)
+                  (ty i64) (iy0 i64) (iy1 i64) (x i64)) -> !u8-vec
+    (if (fx>= x dw)
+      dst
+      (let ((tx (fx+ dx x)))
+        (if (or (fx< tx 0) (fx>= tx cw))
+          (box-row! dst cw src sw dx dw ty iy0 iy1 (fx+ x 1))
+          (let* ((ix0 (iclamp (fx/ (fx* x sw) dw) 0 (fx- sw 1)))
+                 (ix10 (fx/ (fx+ (fx* (fx+ x 1) sw) (fx- dw 1)) dw))
+                 (ix1 (imax (fx+ ix0 1) (imin sw ix10))))
+            (bind ((sr i64) (sg i64) (sb i64) (cnt i64))
+              (box-sum-y src sw iy0 iy1 ix0 ix1 0 0 0 0)
+              (let* ((doff (fx* (fx+ (fx* ty cw) tx) 3))
+                     ((d1 !u8-vec) (u8-vec-set dst doff (fx/ sr cnt)))
+                     ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (fx/ sg cnt)))
+                     ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (fx/ sb cnt))))
+                (box-row! d3 cw src sw dx dw ty iy0 iy1 (fx+ x 1)))))))))
+
+  ;; Loop over output rows y in [0..dh) for box-averaged resize.
+  (def- box-rows! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (sh i64)
+                   (dx i64) (dy i64) (dw i64) (dh i64) (y i64)) -> !u8-vec
+    (if (fx>= y dh)
+      dst
+      (let ((ty (fx+ dy y)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (box-rows! dst cw ch src sw sh dx dy dw dh (fx+ y 1))
+          (let* ((iy0 (iclamp (fx/ (fx* y sh) dh) 0 (fx- sh 1)))
+                 (iy10 (fx/ (fx+ (fx* (fx+ y 1) sh) (fx- dh 1)) dh))
+                 (iy1 (imax (fx+ iy0 1) (imin sh iy10)))
+                 ((d1 !u8-vec) (box-row! dst cw src sw dx dw ty iy0 iy1 0)))
+            (box-rows! d1 cw ch src sw sh dx dy dw dh (fx+ y 1)))))))
+
+  ;; Box-average RGB24 src (sw x sh) into dst (cw x ch) at (dx, dy, dw, dh).
+  (def blit-resized-box! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (sh i64)
+                          (dx i64) (dy i64) (dw i64) (dh i64)) -> !u8-vec
+    (cond
+      ((or (fx<= dw 0) (fx<= dh 0) (fx<= sw 0) (fx<= sh 0)) dst)
+      ((and (fx= sw dw) (fx= sh dh)) (blit-exact-rgb! dst cw ch src sw sh dx dy))
+      (t (box-rows! dst cw ch src sw sh dx dy dw dh 0))))
+
+  ;; Precompute bilinear X table: 3 entries per output x [sx0, sx1, wx_q12].
+  (def- build-bilin-xtab ((sw i64) (dw i64) (x i64) (tab !i64-vec)) -> i64-vec
+    (if (fx>= x dw)
+      tab
+      (let* ((sxf0 (f64- (f64/ (f64* (f64+ (f64 x) 0.5) (f64 sw)) (f64 dw)) 0.5))
+             (sxf (if (f64< sxf0 0.0) 0.0 sxf0))
+             (sx0i (f64->int sxf))
+             (sx0 (iclamp (if (fixnump sx0i) (fx+ sx0i 0) 0) 0 (fx- sw 1)))
+             (sx1 (imin (fx- sw 1) (fx+ sx0 1)))
+             (wx0 (f64- sxf (f64 sx0)))
+             (wx (iclamp (f64-round-i64 (f64* (if (f64< wx0 0.0) 0.0 wx0) 4096.0)) 0 4096))
+             (base (fx* x 3))
+             ((t1 !i64-vec) (i64-vec-set tab base (fx* sx0 3)))
+             ((t2 !i64-vec) (i64-vec-set t1 (fx+ base 1) (fx* sx1 3)))
+             ((t3 !i64-vec) (i64-vec-set t2 (fx+ base 2) wx)))
+        (build-bilin-xtab sw dw (fx+ x 1) t3))))
+
+  ;; Bilinear-interpolate one row ty from source rows r0 and r1 with Q12 vertical weight wy.
+  (def- bilin-row! ((dst !u8-vec) (doff i64) (src u8-vec) (r0 i64) (r1 i64)
+                    (xtab i64-vec) (x i64) (x1 i64) (wy i64) (iwy i64)) -> !u8-vec
+    (if (fx>= x x1)
+      dst
+      (let* ((tb (fx* x 3))
+             (ox0 (i64-vec-ref xtab tb))
+             (ox1 (i64-vec-ref xtab (fx+ tb 1)))
+             (wx (i64-vec-ref xtab (fx+ tb 2)))
+             (iwx (fx- 4096 wx))
+             (p00 (fx+ r0 ox0)) (p10 (fx+ r0 ox1))
+             (p01 (fx+ r1 ox0)) (p11 (fx+ r1 ox1))
+             (tr (fx+ (fx* (u8-vec-ref src p00) iwx) (fx* (u8-vec-ref src p10) wx)))
+             (br (fx+ (fx* (u8-vec-ref src p01) iwx) (fx* (u8-vec-ref src p11) wx)))
+             (vr (fxshr (fx+ (fx+ (fx* tr iwy) (fx* br wy)) 8388608) 24))
+             (tg (fx+ (fx* (u8-vec-ref src (fx+ p00 1)) iwx) (fx* (u8-vec-ref src (fx+ p10 1)) wx)))
+             (bg (fx+ (fx* (u8-vec-ref src (fx+ p01 1)) iwx) (fx* (u8-vec-ref src (fx+ p11 1)) wx)))
+             (vg (fxshr (fx+ (fx+ (fx* tg iwy) (fx* bg wy)) 8388608) 24))
+             (tb0 (fx+ (fx* (u8-vec-ref src (fx+ p00 2)) iwx) (fx* (u8-vec-ref src (fx+ p10 2)) wx)))
+             (bb0 (fx+ (fx* (u8-vec-ref src (fx+ p01 2)) iwx) (fx* (u8-vec-ref src (fx+ p11 2)) wx)))
+             (vb (fxshr (fx+ (fx+ (fx* tb0 iwy) (fx* bb0 wy)) 8388608) 24))
+             ((d1 !u8-vec) (u8-vec-set dst doff vr))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) vg))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) vb)))
+        (bilin-row! d3 (fx+ doff 3) src r0 r1 xtab (fx+ x 1) x1 wy iwy))))
+
+  ;; Outer y-loop for Q12 bilinear RGB24 resizer.
+  (def- bilin-rows! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (sh i64)
+                     (dx i64) (dy i64) (dh i64) (x0 i64) (x1 i64) (xtab i64-vec) (y i64)) -> !u8-vec
+    (if (fx>= y dh)
+      dst
+      (let ((ty (fx+ dy y)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (bilin-rows! dst cw ch src sw sh dx dy dh x0 x1 xtab (fx+ y 1))
+          (let* ((syf0 (f64- (f64/ (f64* (f64+ (f64 y) 0.5) (f64 sh)) (f64 dh)) 0.5))
+                 (syf (if (f64< syf0 0.0) 0.0 syf0))
+                 (sy0i (f64->int syf))
+                 (sy0 (iclamp (if (fixnump sy0i) (fx+ sy0i 0) 0) 0 (fx- sh 1)))
+                 (sy1 (imin (fx- sh 1) (fx+ sy0 1)))
+                 (wy0 (f64- syf (f64 sy0)))
+                 (wy (iclamp (f64-round-i64 (f64* (if (f64< wy0 0.0) 0.0 wy0) 4096.0)) 0 4096))
+                 (r0 (fx* (fx* sy0 sw) 3))
+                 (r1 (fx* (fx* sy1 sw) 3))
+                 (doff (fx* (fx+ (fx* ty cw) (fx+ dx x0)) 3))
+                 ((d1 !u8-vec) (bilin-row! dst doff src r0 r1 xtab x0 x1 wy (fx- 4096 wy))))
+            (bilin-rows! d1 cw ch src sw sh dx dy dh x0 x1 xtab (fx+ y 1)))))))
+
+  ;; Bilinear-resize RGB24 src (sw x sh) into dst (cw x ch) at (dx, dy, dw, dh).
+  (def blit-resized-bilinear! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (sh i64)
+                               (dx i64) (dy i64) (dw i64) (dh i64)) -> !u8-vec
+    (cond
+      ((or (fx<= dw 0) (fx<= dh 0) (fx<= sw 0) (fx<= sh 0)) dst)
+      ((and (fx= sw dw) (fx= sh dh)) (blit-exact-rgb! dst cw ch src sw sh dx dy))
+      (t
+       (let ((x0 (imax 0 (fx- 0 dx)))
+             (x1 (imin dw (fx- cw dx))))
+         (if (fx>= x0 x1)
+           dst
+           (let ((xtab (build-bilin-xtab sw dw 0 (i64-vec-make (fx* dw 3) 0))))
+             (bilin-rows! dst cw ch src sw sh dx dy dh x0 x1 xtab 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fast separable Q12 area resampler from RGBA8 crop -> RGB24 destination
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute exact Q12 overlap weight of source pixel k with interval [f0, f1] (normalized by inv).
+  (def- area-weight-q12 ((k i64) (f0 f64) (f1 f64) (inv f64)) -> i64
+    (let* ((kf (f64 k))
+           (lo (if (f64> kf f0) kf f0))
+           (hi (if (f64< (f64+ kf 1.0) f1) (f64+ kf 1.0) f1))
+           (ov (f64- hi lo)))
+      (if (not (f64> ov 0.0)) 0 (f64-round-i64 (f64* (f64* ov inv) 4096.0)))))
+
+  ;; Build 4-lane Q12 table [s0, w0, w1, w2] for fast <= 3-tap separable axis (scale <= 2.0).
+  (def- build-area-fast-tab ((sn i64) (dn i64) (i i64) (tab !i64-vec)) -> i64-vec
+    (if (fx>= i dn)
+      tab
+      (let* ((sc (f64/ (f64 sn) (f64 dn)))
+             (f0 (f64* (f64 i) sc))
+             (f1 (f64* (f64 (fx+ i 1)) sc))
+             (inv (f64/ 1.0 (f64- f1 f0)))
+             (i0v (f64->int (f64-floor f0)))
+             (s0 (iclamp (if (fixnump i0v) (fx+ i0v 0) 0) 0 (fx- sn 1)))
+             (s1 (imin (fx- sn 1) (fx+ s0 1)))
+             (s2 (imin (fx- sn 1) (fx+ s0 2)))
+             (w0 (area-weight-q12 s0 f0 f1 inv))
+             (w1 (if (fx> s1 s0) (area-weight-q12 s1 f0 f1 inv) 0))
+             (w2 (if (fx> s2 s1) (area-weight-q12 s2 f0 f1 inv) 0))
+             (tot (fx+ w0 (fx+ w1 w2)))
+             (w0n (fx+ w0 (fx- 4096 tot)))
+             (base (fxshl i 2))
+             ((t1 !i64-vec) (i64-vec-set tab base s0))
+             ((t2 !i64-vec) (i64-vec-set t1 (fx+ base 1) w0n))
+             ((t3 !i64-vec) (i64-vec-set t2 (fx+ base 2) w1))
+             ((t4 !i64-vec) (i64-vec-set t3 (fx+ base 3) w2)))
+        (build-area-fast-tab sn dn (fx+ i 1) t4))))
+
+  ;; Precompute an AreaPlan for resampling RGBA8 crop (cx, cy, cw, ch) to (dw, dh).
+  (def area-plan-make ((cx i64) (cy i64) (cw i64) (ch i64) (dw i64) (dh i64)) -> AreaPlan
+    (let* ((fx-ok (and (fx> cw 0) (fx> dw 0) (fx<= cw (fxshl dw 1))))
+           (fy-ok (and (fx> ch 0) (fx> dh 0) (fx<= ch (fxshl dh 1))))
+           (xtab (if fx-ok (build-area-fast-tab cw dw 0 (i64-vec-make (fxshl dw 2) 0)) (i64-vec-make 0 0)))
+           (ytab (if fy-ok (build-area-fast-tab ch dh 0 (i64-vec-make (fxshl dh 2) 0)) (i64-vec-make 0 0))))
+      (make-areaplan cx cy cw ch dw dh fx-ok fy-ok xtab ytab)))
+
+  ;; Copy one RGBA8 crop row directly into RGB24 dst (when cw == dw and ch == dh).
+  (def- copy-rgba-to-rgb-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      dst
+      (let* (((d1 !u8-vec) (u8-vec-set dst doff (u8-vec-ref src soff)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (u8-vec-ref src (fx+ soff 1))))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (u8-vec-ref src (fx+ soff 2)))))
+        (copy-rgba-to-rgb-row! d3 (fx+ doff 3) src (fx+ soff 4) (fx- rem 1)))))
+
+  ;; Copy RGBA8 crop verbatim into RGB24 dst when cw == dw and ch == dh.
+  (def- blit-rgba-exact-rows! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64)
+                               (cx i64) (cy i64) (dx i64) (dy i64) (x0 i64) (wpx i64)
+                               (dh i64) (y i64)) -> !u8-vec
+    (if (fx>= y dh)
+      dst
+      (let ((ty (fx+ dy y)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (blit-rgba-exact-rows! dst cw ch src sw cx cy dx dy x0 wpx dh (fx+ y 1))
+          (let* ((soff (fxshl (fx+ (fx* (fx+ cy y) sw) (fx+ cx x0)) 2))
+                 (doff (fx* (fx+ (fx* ty cw) (fx+ dx x0)) 3))
+                 ((d1 !u8-vec) (copy-rgba-to-rgb-row! dst doff src soff wpx)))
+            (blit-rgba-exact-rows! d1 cw ch src sw cx cy dx dy x0 wpx dh (fx+ y 1)))))))
+
+  ;; Horizontally resample one RGBA8 source row into Q12 RGB triples in hbuf[slot_off ..].
+  (def- area-h-fast-row! ((hbuf !i64-vec) (hoff i64) (src u8-vec) (row-base i64)
+                          (cw-lim i64) (xtab i64-vec) (x i64) (dw i64)) -> !i64-vec
+    (if (fx>= x dw)
+      hbuf
+      (let* ((tb (fxshl x 2))
+             (s0 (i64-vec-ref xtab tb))
+             (w0 (i64-vec-ref xtab (fx+ tb 1)))
+             (w1 (i64-vec-ref xtab (fx+ tb 2)))
+             (w2 (i64-vec-ref xtab (fx+ tb 3)))
+             (p0 (fx+ row-base (fxshl s0 2)))
+             (p1 (if (fx> w1 0) (fx+ row-base (fxshl (imin cw-lim (fx+ s0 1)) 2)) p0))
+             (p2 (if (fx> w2 0) (fx+ row-base (fxshl (imin cw-lim (fx+ s0 2)) 2)) p1))
+             (hr (fxshr (fx+ (fx+ (fx* (u8-vec-ref src p0) w0)
+                                  (fx+ (fx* (u8-vec-ref src p1) w1)
+                                       (fx* (u8-vec-ref src p2) w2))) 2048) 12))
+             (hg (fxshr (fx+ (fx+ (fx* (u8-vec-ref src (fx+ p0 1)) w0)
+                                  (fx+ (fx* (u8-vec-ref src (fx+ p1 1)) w1)
+                                       (fx* (u8-vec-ref src (fx+ p2 1)) w2))) 2048) 12))
+             (hb (fxshr (fx+ (fx+ (fx* (u8-vec-ref src (fx+ p0 2)) w0)
+                                  (fx+ (fx* (u8-vec-ref src (fx+ p1 2)) w1)
+                                       (fx* (u8-vec-ref src (fx+ p2 2)) w2))) 2048) 12))
+             ((h1 !i64-vec) (i64-vec-set hbuf hoff hr))
+             ((h2 !i64-vec) (i64-vec-set h1 (fx+ hoff 1) hg))
+             ((h3 !i64-vec) (i64-vec-set h2 (fx+ hoff 2) hb)))
+        (area-h-fast-row! h3 (fx+ hoff 3) src row-base cw-lim xtab (fx+ x 1) dw))))
+
+  ;; Vertically blend 3 cached horizontal rows (offsets o0, o1, o2 in hbuf) into RGB24 dst.
+  (def- area-v-fast-row! ((dst !u8-vec) (doff i64) (hbuf &i64-vec) (o0 i64) (o1 i64) (o2 i64)
+                          (wy0 i64) (wy1 i64) (wy2 i64) (x i64) (x1 i64)) -> !u8-vec
+    (if (fx>= x x1)
+      dst
+      (let* ((k (fx* x 3))
+             (vr (fxshr (fx+ (fx+ (fx* (i64-vec-ref hbuf (fx+ o0 k)) wy0)
+                                  (fx+ (fx* (i64-vec-ref hbuf (fx+ o1 k)) wy1)
+                                       (fx* (i64-vec-ref hbuf (fx+ o2 k)) wy2))) 2048) 12))
+             (vg (fxshr (fx+ (fx+ (fx* (i64-vec-ref hbuf (fx+ (fx+ o0 k) 1)) wy0)
+                                  (fx+ (fx* (i64-vec-ref hbuf (fx+ (fx+ o1 k) 1)) wy1)
+                                       (fx* (i64-vec-ref hbuf (fx+ (fx+ o2 k) 1)) wy2))) 2048) 12))
+             (vb (fxshr (fx+ (fx+ (fx* (i64-vec-ref hbuf (fx+ (fx+ o0 k) 2)) wy0)
+                                  (fx+ (fx* (i64-vec-ref hbuf (fx+ (fx+ o1 k) 2)) wy1)
+                                       (fx* (i64-vec-ref hbuf (fx+ (fx+ o2 k) 2)) wy2))) 2048) 12))
+             ((d1 !u8-vec) (u8-vec-set dst doff (iclamp vr 0 255)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (iclamp vg 0 255)))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (iclamp vb 0 255))))
+        (area-v-fast-row! d3 (fx+ doff 3) hbuf o0 o1 o2 wy0 wy1 wy2 (fx+ x 1) x1))))
+
+  ;; Ensure source row sy (0..ch-1) is computed in its 3-row ring slot (sy % 3) of hbuf
+  ;; (where hbuf[3*rstride + slot] holds the cached source row index for that slot).
+  (def- ensure-h-slot! ((hbuf !i64-vec) (tbase i64) (sy i64) (src u8-vec) (sw i64)
+                        (cx i64) (cy i64) (cw-lim i64) (dw i64) (rstride i64)
+                        (xtab i64-vec)) -> !i64-vec
+    (let ((slot (fxmod sy 3)))
+      (if (fx= (i64-vec-ref hbuf (fx+ tbase slot)) sy)
+        hbuf
+        (let* ((row-base (fxshl (fx+ (fx* (fx+ cy sy) sw) cx) 2))
+               ((h1 !i64-vec) (area-h-fast-row! hbuf (fx* slot rstride) src row-base cw-lim xtab 0 dw)))
+          (i64-vec-set h1 (fx+ tbase slot) sy)))))
+
+  ;; Outer y-loop for fast 3-tap separable Q12 area resampler with 3-row ring cache.
+  (def- area-fast-rows! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (plan AreaPlan)
+                         (dx i64) (dy i64) (x0 i64) (x1 i64) (rstride i64) (tbase i64)
+                         (hbuf !i64-vec) (y i64)) -> !u8-vec
+    (let ((dh (areaplan-dh plan)))
+      (if (fx>= y dh)
+        dst
+        (let ((ty (fx+ dy y)))
+          (if (or (fx< ty 0) (fx>= ty ch))
+            (area-fast-rows! dst cw ch src sw plan dx dy x0 x1 rstride tbase hbuf (fx+ y 1))
+            (let* ((ytab (areaplan-ytab plan))
+                   (xtab (areaplan-xtab plan))
+                   (cx (areaplan-cx plan)) (cy (areaplan-cy plan))
+                   (cw-lim (fx- (areaplan-cw plan) 1))
+                   (ch-lim (fx- (areaplan-ch plan) 1))
+                   (dw (areaplan-dw plan))
+                   (tb (fxshl y 2))
+                   (s0 (i64-vec-ref ytab tb))
+                   (wy0 (i64-vec-ref ytab (fx+ tb 1)))
+                   (wy1 (i64-vec-ref ytab (fx+ tb 2)))
+                   (wy2 (i64-vec-ref ytab (fx+ tb 3)))
+                   (s1 (if (fx> wy1 0) (imin ch-lim (fx+ s0 1)) s0))
+                   (s2 (if (fx> wy2 0) (imin ch-lim (fx+ s0 2)) s1))
+                   ((h1 !i64-vec) (ensure-h-slot! hbuf tbase s0 src sw cx cy cw-lim dw rstride xtab))
+                   ((h2 !i64-vec) (ensure-h-slot! h1 tbase s1 src sw cx cy cw-lim dw rstride xtab))
+                   ((h3 !i64-vec) (ensure-h-slot! h2 tbase s2 src sw cx cy cw-lim dw rstride xtab))
+                   (o0 (fx* (fxmod s0 3) rstride))
+                   (o1 (fx* (fxmod s1 3) rstride))
+                   (o2 (fx* (fxmod s2 3) rstride))
+                   (doff (fx* (fx+ (fx* ty cw) (fx+ dx x0)) 3))
+                   ((d1 !u8-vec) (area-v-fast-row! dst doff h3 o0 o1 o2 wy0 wy1 wy2 x0 x1)))
+              (area-fast-rows! d1 cw ch src sw plan dx dy x0 x1 rstride tbase h3 (fx+ y 1))))))))
+
+  ;; Fallback general exact fractional area sum for one destination pixel (downscale > 2x).
+  (def- area-gen-x ((src u8-vec) (row-base i64) (cx i64) (sx i64) (ix1 i64)
+                    (fx0 f64) (fx1 f64) (wy f64)
+                    (sr f64) (sg f64) (sb f64) (ws f64)) -> (values f64 f64 f64 f64)
+    (if (fx>= sx ix1)
+      (values sr sg sb ws)
+      (let* ((sxf (f64 sx))
+             (lo (if (f64> sxf fx0) sxf fx0))
+             (hi (if (f64< (f64+ sxf 1.0) fx1) (f64+ sxf 1.0) fx1))
+             (wx (f64- hi lo)))
+        (if (not (f64> wx 0.0))
+          (area-gen-x src row-base cx (fx+ sx 1) ix1 fx0 fx1 wy sr sg sb ws)
+          (let* ((w (f64* wx wy))
+                 (p (fx+ row-base (fxshl (fx+ cx sx) 2))))
+            (area-gen-x src row-base cx (fx+ sx 1) ix1 fx0 fx1 wy
+                        (f64+ sr (f64* (f64 (u8-vec-ref src p)) w))
+                        (f64+ sg (f64* (f64 (u8-vec-ref src (fx+ p 1))) w))
+                        (f64+ sb (f64* (f64 (u8-vec-ref src (fx+ p 2))) w))
+                        (f64+ ws w)))))))
+
+  ;; Fallback general vertical area accumulator over source rows [sy..iy1).
+  (def- area-gen-y ((src u8-vec) (sw i64) (cx i64) (cy i64) (sy i64) (iy1 i64)
+                    (ix0 i64) (ix1 i64) (fx0 f64) (fx1 f64) (fy0 f64) (fy1 f64)
+                    (sr f64) (sg f64) (sb f64) (ws f64)) -> (values f64 f64 f64 f64)
+    (if (fx>= sy iy1)
+      (values sr sg sb ws)
+      (let* ((syf (f64 sy))
+             (lo (if (f64> syf fy0) syf fy0))
+             (hi (if (f64< (f64+ syf 1.0) fy1) (f64+ syf 1.0) fy1))
+             (wy (f64- hi lo)))
+        (if (not (f64> wy 0.0))
+          (area-gen-y src sw cx cy (fx+ sy 1) iy1 ix0 ix1 fx0 fx1 fy0 fy1 sr sg sb ws)
+          (bind ((r1 f64) (g1 f64) (b1 f64) (w1 f64))
+            (area-gen-x src (fxshl (fx* (fx+ cy sy) sw) 2) cx ix0 ix1 fx0 fx1 wy sr sg sb ws)
+            (area-gen-y src sw cx cy (fx+ sy 1) iy1 ix0 ix1 fx0 fx1 fy0 fy1 r1 g1 b1 w1))))))
+
+  ;; Fallback general area-resampler x-loop for one row ty.
+  (def- area-gen-row! ((dst !u8-vec) (cw i64) (src u8-vec) (sw i64) (plan AreaPlan)
+                       (dx i64) (ty i64) (x i64) (x1 i64)
+                       (iy0 i64) (iy1 i64) (fy0 f64) (fy1 f64)) -> !u8-vec
+    (if (fx>= x x1)
+      dst
+      (let* ((sx-sc (f64/ (f64 (areaplan-cw plan)) (f64 (areaplan-dw plan))))
+             (fx0 (f64* (f64 x) sx-sc))
+             (fx1 (f64* (f64 (fx+ x 1)) sx-sc))
+             (ix0v (f64->int (f64-floor fx0)))
+             (ix1v (f64->int (f64-ceil fx1)))
+             (ix0 (imax 0 (if (fixnump ix0v) (fx+ ix0v 0) 0)))
+             (ix1 (imin (areaplan-cw plan) (if (fixnump ix1v) (fx+ ix1v 0) (areaplan-cw plan)))))
+        (bind ((sr f64) (sg f64) (sb f64) (ws f64))
+          (area-gen-y src sw (areaplan-cx plan) (areaplan-cy plan) iy0 iy1
+                      ix0 ix1 fx0 fx1 fy0 fy1 0.0 0.0 0.0 0.0)
+          (let* ((doff (fx* (fx+ (fx* ty cw) (fx+ dx x)) 3))
+                 ((d1 !u8-vec)
+                  (if (f64> ws 0.0)
+                    (let* (((a1 !u8-vec) (u8-vec-set dst doff (iclamp (f64-round-i64 (f64/ sr ws)) 0 255)))
+                           ((a2 !u8-vec) (u8-vec-set a1 (fx+ doff 1) (iclamp (f64-round-i64 (f64/ sg ws)) 0 255))))
+                      (u8-vec-set a2 (fx+ doff 2) (iclamp (f64-round-i64 (f64/ sb ws)) 0 255)))
+                    dst)))
+            (area-gen-row! d1 cw src sw plan dx ty (fx+ x 1) x1 iy0 iy1 fy0 fy1))))))
+
+  ;; Fallback general area-resampler outer y-loop.
+  (def- area-gen-rows! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (plan AreaPlan)
+                        (dx i64) (dy i64) (x0 i64) (x1 i64) (y i64)) -> !u8-vec
+    (if (fx>= y (areaplan-dh plan))
+      dst
+      (let ((ty (fx+ dy y)))
+        (if (or (fx< ty 0) (fx>= ty ch))
+          (area-gen-rows! dst cw ch src sw plan dx dy x0 x1 (fx+ y 1))
+          (let* ((sy-sc (f64/ (f64 (areaplan-ch plan)) (f64 (areaplan-dh plan))))
+                 (fy0 (f64* (f64 y) sy-sc))
+                 (fy1 (f64* (f64 (fx+ y 1)) sy-sc))
+                 (iy0v (f64->int (f64-floor fy0)))
+                 (iy1v (f64->int (f64-ceil fy1)))
+                 (iy0 (imax 0 (if (fixnump iy0v) (fx+ iy0v 0) 0)))
+                 (iy1 (imin (areaplan-ch plan) (if (fixnump iy1v) (fx+ iy1v 0) (areaplan-ch plan))))
+                 ((d1 !u8-vec) (area-gen-row! dst cw src sw plan dx ty x0 x1 iy0 iy1 fy0 fy1)))
+            (area-gen-rows! d1 cw ch src sw plan dx dy x0 x1 (fx+ y 1)))))))
+
+  ;; Area-resample an RGBA8 crop (via precomputed AreaPlan) into RGB24 dst at (dx, dy).
+  (def blit-area-rgba-crop! ((dst !u8-vec) (cw i64) (ch i64) (src u8-vec) (sw i64) (sh i64)
+                             (plan AreaPlan) (dx i64) (dy i64)) -> !u8-vec
+    (let ((cx (areaplan-cx plan))
+          (cy (areaplan-cy plan))
+          (pcw (areaplan-cw plan))
+          (pch (areaplan-ch plan))
+          (dw (areaplan-dw plan))
+          (dh (areaplan-dh plan)))
+      (cond
+        ((or (fx<= dw 0) (fx<= dh 0) (fx<= pcw 0) (fx<= pch 0)
+             (fx< cx 0) (fx< cy 0) (fx> (fx+ cx pcw) sw) (fx> (fx+ cy pch) sh))
+         dst)
+        (t
+         (let ((x0 (imax 0 (fx- 0 dx)))
+               (x1 (imin dw (fx- cw dx))))
+           (cond
+             ((fx>= x0 x1) dst)
+             ((and (fx= pcw dw) (fx= pch dh))
+              (blit-rgba-exact-rows! dst cw ch src sw cx cy dx dy x0 (fx- x1 x0) dh 0))
+             ((and (areaplan-fast-x plan) (areaplan-fast-y plan))
+              (let* ((rstride (fx* dw 3))
+                     (tbase (fx* rstride 3))
+                     ((hb0 !i64-vec) (i64-vec-make (fx+ tbase 3) 0))
+                     ((hb1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set hb0 tbase -1) (fx+ tbase 1) -1) (fx+ tbase 2) -1)))
+                (area-fast-rows! dst cw ch src sw plan dx dy x0 x1 rstride tbase hb1 0)))
+             (t (area-gen-rows! dst cw ch src sw plan dx dy x0 x1 0))))))))
+
+  ;; Skip ASCII spaces/tabs starting at i in s[0..n).
+  (def- skip-ws-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (skip-ws-at s (fx+ i 1) n)
+      i))
+
+  ;; Parse non-negative base-10 integer prefix of s[i..n); returns -1 if non-numeric (e.g. "unlimited").
+  (def- parse-u64-prefix ((s str) (i i64) (n i64) (acc i64) (has-d bool)) -> i64
+    (if (fx>= i n)
+      (if has-d acc -1)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (let ((d (fx- c 48)))
+             (if (fx> acc 57646075230342348)
+               -1
+               (parse-u64-prefix s (fx+ i 1) n (fx+ (fx* acc 10) d) t))))
+          ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+           (if has-d acc -1))
+          (t -1)))))
+
+  ;; Read process RLIMIT_FSIZE soft limit in bytes from /proc/self/limits (-1 if unlimited or unavailable).
+  (def proc-fsize-limit () -> i64 (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> str (read-file "/proc/self/limits")))))
+      (if (not (eq (at tr 0) 'ok))
+        -1
+        (let* ((txt (at tr 1))
+               (pos (string-find txt "Max file size" 0)))
+          (if (fx< pos 0)
+            -1
+            (let* ((n (len txt))
+                   (i (skip-ws-at txt (fx+ pos 13) n)))
+              (parse-u64-prefix txt i n 0 nil)))))))
+
+  ;; Read remaining bytes [off..sz) from open fd via fd-pread into strbuf sb; returns (ok . str).
+  (def- pread-all-sb ((fd i64) (off i64) (sz i64) (sb !strbuf)) -> (pair bool str) (!fs-ro !try)
+    (if (fx>= off sz)
+      (cons t (strbuf-to-str sb))
+      (let* ((want (imin 1048576 (fx- sz off)))
+             (tr (xa-try (lambda () -> str (fd-pread fd want off)))))
+        (if (not (eq (at tr 0) 'ok))
+          (cons nil "")
+          (let* ((chunk (at tr 1)) (got (len chunk)))
+            (if (fx<= got 0)
+              (cons nil "")
+              (pread-all-sb fd (fx+ off got) sz (strbuf-push-str! sb chunk))))))))
+
+  ;; Open a regular file non-blocking (O_RDONLY|O_NONBLOCK|REGONLY = 384) and read only if fd-size <= max-bytes.
+  (def read-file-bounded ((path str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !fs !try)
+    (let ((fd-r (xa-try (lambda () -> i64 (fd-open path 384 0)))))
+      (if (or (not (eq (at fd-r 0) 'ok)) (fx< (at fd-r 1) 0))
+        (res/Err (cat "cannot open regular file: " path))
+        (let* ((fd (at fd-r 1))
+               (sz-r (xa-try (lambda () -> i64 (fd-size fd))))
+               (out
+                 (if (not (eq (at sz-r 0) 'ok))
+                   (res/Err (cat "cannot stat " path))
+                   (let ((sz (at sz-r 1)))
+                     (cond
+                       ((fx< sz 0) (res/Err (cat "cannot stat " path)))
+                       ((fx> sz max-bytes)
+                        (res/Err (cat "file size " (str sz) " exceeds " (str max-bytes) " byte limit: " path)))
+                       ((fx= sz 0) (res/Ok ""))
+                       (t
+                        (let ((pr (pread-all-sb fd 0 sz (strbuf-new sz))))
+                          (if (car pr)
+                            (res/Ok (cdr pr))
+                            (res/Err (cat "short read on " path))))))))))
+          (xa-try (lambda () -> i64 (fd-close fd)))
+          out)))))
