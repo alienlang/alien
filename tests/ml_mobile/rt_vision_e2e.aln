@@ -1,20 +1,56 @@
 ;;; tests/ml_mobile/rt_vision_e2e.aln -- Pure-Alien hosted vision E2E & NaN-fault test binary.
 ;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2` and linked against libampk
-;;; plus the minimal white-box bridge (`-DAMPK_VISION_WB_BRIDGE` in vision_harness.c) and optional
-;;; `alloc_interpose.c`. Replaces all hosted subcommands (`diff-ops`, `vision-e2e`, `vision-fault`).
+;;; plus the minimal white-box bridge (vision_harness.c) and optional `alloc_interpose.c`.
+;;; Replaces all hosted subcommands (`diff-ops`, `vision-e2e`, `vision-fault`).
 
 (import rt_ffi_common :as fc)
+(import rt_mini_diff :as md)
 (import rt_vision_diff :as vdiff)
 
-;; C API declarations mirrored from ext/ml_mobile/ampk.h and vision_harness.c (-DAMPK_VISION_WB_BRIDGE).
+;; C API declarations mirrored from ext/ml_mobile/ampk.h and shared mlm_mini_env.h.
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
 (extern-c c-image-embed "ampk_image_embed" ((m c-ptr) (rgb c-ptr) (len u64) (w i32) (h i32) (stride i32) (out-e c-ptr) (out-d c-ptr) (err c-ptr)) -> i32)
-(extern-c wb-vis-image-size "ampk_wb_vis_image_size" ((m c-ptr)) -> u32)
-(extern-c wb-vis-emb-zero "ampk_wb_vis_emb_zero" ((m c-ptr)) -> i32)
-(extern-c wb-vis-emb-poison "ampk_wb_vis_emb_poison" ((m c-ptr)) -> i32)
-(extern-c wb-interpose-enabled "ampk_wb_interpose_enabled" () -> i32)
-(extern-c wb-interpose-arm "ampk_wb_interpose_arm" ((on i32)) -> void)
-(extern-c wb-interpose-total "ampk_wb_interpose_total" ((ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
+
+;; Read AMPK_M_IMAGE_SIZE (byte offset 96, pinned in vision_harness.c) from model META.
+(def- wb-vis-image-size ((m int)) -> i64 (!ffi) (md/model-meta32 m 96))
+
+;; Verify all n binary32 words in EMBEDDING_OUT are bitwise +0.0 (0x00000000).
+(def- emb-zero-loop ((eo int) (i i64) (n i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u32 eo (fx* i 4)) 0) (emb-zero-loop eo (fx+ i 1) n))
+    (t nil)))
+
+;; Write binary32 1.0f (0x3F800000 = 1065353216) into all n words of EMBEDDING_OUT.
+(def- emb-poison-loop ((eo int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    1
+    (progn
+      (ffi-write-i32 eo (fx* i 4) 1065353216)
+      (emb-poison-loop eo (fx+ i 1) n))))
+
+;; Return 1 iff EMBEDDING_OUT (role 5, count at META+100) is present, non-empty, and all bitwise zero (zero C/libc heap alloc).
+(def- wb-vis-emb-zero ((m int)) -> i64 (!ffi)
+  (let* ((eo (md/model-role m 5))
+         (sz (md/model-role-size m 5))
+         (n (md/model-meta32 m 100)))
+    (if (and (not (= eo 0)) (fx> n 0) (<= (* n 4) sz) (emb-zero-loop eo 0 n)) 1 0)))
+
+;; Poison every binary32 word of EMBEDDING_OUT (role 5, count at META+100) with 1.0f (zero C/libc heap alloc); returns 1 or 0.
+(def- wb-vis-emb-poison ((m int)) -> i64 (!ffi)
+  (let* ((eo (md/model-role m 5))
+         (sz (md/model-role-size m 5))
+         (n (md/model-meta32 m 100)))
+    (if (and (not (= eo 0)) (fx> n 0) (<= (* n 4) sz)) (emb-poison-loop eo 0 n) 0)))
+
+;; Return 1 when alloc_interpose is compiled into this binary, else 0.
+(def- wb-interpose-enabled () -> i64 (!ffi) (md/ip-enabled))
+
+;; Arm (on=1) or disarm (on=0) the hot-interval allocation interposer.
+(def- wb-interpose-arm ((on i64)) -> i64 (!ffi) (md/ip-arm on))
+
+;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
+(def- wb-interpose-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
 
 ;; Mirrored from ext/ml_mobile/ampk.h and ext/ml_mobile/ampk_vision_abi.h (pinned in test_vision.aln & vision_harness.c).
 (def- k-ok () -> i64 0)
