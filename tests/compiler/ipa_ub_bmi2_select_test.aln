@@ -409,12 +409,16 @@
       (check-rem-slot-nomut-image comp irv dir))))
 
 ;; Builds an AIR-L module testing parallel PTW subset IPA escape & wproof-partner handling (`extra-fn` is "" or a fn).
+;; `ub_leaf` (in `hits`) calls `victim` so `victim` enters the bounded `m3 = callees(hits) U m2` subgraph while `extra-fn` stays outside.
 (def- ptw-ipa-fixture ((extra-fn str)) -> str
   (cat
     "(air-module m_ptw\n"
     "  (func ub_leaf ((v val ((kind u8-vec))) (n val (fix))) -> (val)\n"
     "    (attrs loop-opt)\n"
-    "    (block entry ((v val ((kind u8-vec))) (n val (fix))) (ret n)))\n"
+    "    (block entry ((v val ((kind u8-vec))) (n val (fix)))\n"
+    "      (= (c5 val) (h.const (i 5)) (facts fix))\n"
+    "      (= (r2 val) (call (sym victim) c5))\n"
+    "      (ret r2)))\n"
     "  (func victim ((x val (fix))) -> (val)\n"
     "    (attrs loop-opt)\n"
     "    (block entry ((x val (fix))) (ret x)))\n"
@@ -429,9 +433,7 @@
     "      (br ok b_go b_no))\n"
     "    (block b_go ()\n"
     "      (= (r1 val) (call (sym ub_leaf) v n))\n"
-    "      (= (c5 val) (h.const (i 5)) (facts fix))\n"
-    "      (= (r2 val) (call (sym victim) c5))\n"
-    "      (ret r2))\n"
+    "      (ret r1))\n"
     "    (block b_no () (ret n)))\n"
     extra-fn
     ")\n"))
