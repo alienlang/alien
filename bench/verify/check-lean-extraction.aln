@@ -1270,7 +1270,7 @@
 (def- cand-manifest-mentions-p ((cand-mf (pair bool (map str bool))) (f str)) -> bool
   (and (car cand-mf) (has (cdr cand-mf) f)))
 
-;; Scan all .lean files and report any mechanically generated or *Extracted.lean file missing from exts set.
+;; Scan all .lean files and report any forbidden symlink or mechanically generated / *Extracted.lean file missing from exts set.
 (def- check-uncovered-lean ((root str) (files (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
                             (errs (list str))) -> (list str) (!io !fs-ro !try)
   (if (null files)
@@ -1278,11 +1278,15 @@
     (let* ((f (car files))
            (lo (ascii-lower f))
            (full (sh/path-join root f))
-           (exists-p (sh/file-p full))
+           (is-sym (path-has-symlink-component-p root f))
+           (exists-p (and (not is-sym) (sh/file-p full)))
            (is-ext-name (and (s/ends-with lo "extracted.lean")
                              (not (s/ends-with lo "extractedproof.lean"))))
            (is-gen (and exists-p (or is-ext-name (lean-file-generated-p root f)))))
       (cond
+        (is-sym
+         (check-uncovered-lean root (cdr files) exts cand-mf
+           (cons (cat "forbidden symlink on Lean file: " f) errs)))
         ((or (not is-gen) (has exts f)) (check-uncovered-lean root (cdr files) exts cand-mf errs))
         ((cand-manifest-mentions-p cand-mf f)
          (print (cat "[TRUST-DEFER] newly registered Lean file in candidate check-lean-extraction.aln: " f))
@@ -1291,7 +1295,7 @@
          (check-uncovered-lean root (cdr files) exts cand-mf
            (cons (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " f) errs)))))))
 
-;; Report any check*extraction.aln script (other than this orchestrator) missing from manifest watched/script set.
+;; Report any forbidden symlink or check*extraction.aln script (other than this orchestrator) missing from manifest watched/script set.
 (def- check-uncovered-scripts ((root str) (files (list str)) (scripts (map str bool)) (cand-mf (pair bool (map str bool)))
                                (errs (list str))) -> (list str) (!io !fs-ro !try)
   (if (null files)
@@ -1300,11 +1304,15 @@
            (self-p (or (equal f "bench/verify/check-lean-extraction.aln")
                        (equal f "tools/scripts/check-lean-extraction.aln")))
            (dup-orch (and self-p (duplicate-orchestrator-p root)))
-           (exists-p (sh/file-p (sh/path-join root f))))
+           (is-sym (path-has-symlink-component-p root f))
+           (exists-p (and (not is-sym) (sh/file-p (sh/path-join root f)))))
       (cond
         (dup-orch
          (check-uncovered-scripts root (cdr files) scripts cand-mf
            (cons (cat "duplicate check-lean-extraction.aln orchestrator (remove legacy tools/scripts/check-lean-extraction.aln): " f) errs)))
+        (is-sym
+         (check-uncovered-scripts root (cdr files) scripts cand-mf
+           (cons (cat "forbidden symlink on extraction check script: " f) errs)))
         ((or self-p (not exists-p) (has scripts f))
          (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
         ((cand-manifest-mentions-p cand-mf f)
