@@ -661,11 +661,11 @@
   (append (xa-ks2-util-src) (xa-ks2-ops-a-src) (xa-ks2-ops-b-src) (xa-ks2-ops-b2-src)
           (xa-ks2-ops-c-src) (xa-ks2-ops-c2-src) (xa-ks2-entry-src)))
 
-;; Emits combined Ring-0 Keystore leaf blob (capstone_ks_leaves + capstone_ks2_leaves).
+;; Emits combined Ring-0 Keystore leaf blob (capstone_ks_leaves + capstone_ks2_leaves + capstone_ks3_leaves).
 (def xa-ks-all-emit (raw wrapper dump) !fs-rw
-  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (append (xa-ks-mod-src) (xa-ks2-src)))
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (append (xa-ks-mod-src) (append (xa-ks2-src) (xa-ks3-src))))
                         "capstone_ks_leaves" ".alien.kern" raw wrapper dump))
 
 ;; Emits combined Ring-0 Keystore AArch64 MIR dump for dual-arch --strict-unpriv verification.
 (def xa-ks-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
-  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (append (xa-ks-mod-src) (xa-ks2-src))) out))
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (append (xa-ks-mod-src) (append (xa-ks2-src) (xa-ks3-src)))) out))
