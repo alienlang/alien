@@ -1,0 +1,163 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for coupled f64-vec-axpy time-tiling (`xa-air-opt-lv-cax-try` + `rt_w1d_f64_axpy_coupled`),
+;; AVX-512 f64-vec affine-IV init vectorization (`xa-be-x64-pp-f64init-vec`), `rt_w1d_fill64_zmm`,
+;; SSSE3 `pshufb` 16-byte broadcast versioning, and x86-64 peepholes (Rules 30..34 + `ro-spill-r10`).
+
+;; Initialize f64-vec with affine masked IV (`f64+` arm).
+(def- init-a ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (init-a (f64-vec-set v i (f64+ (f64* (f64 (fxand i 1023)) 0.0009765625) 1.0)) (fx+ i 1) n)))
+
+;; Initialize f64-vec with stepped affine masked IV (`f64-` arm).
+(def- init-b ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (init-b (f64-vec-set v i (f64- (f64* (f64 (fxand (fx+ (fx* i 7) 3) 1023)) 0.0009765625) 0.5)) (fx+ i 1) n)))
+
+;; Exact sequential sum of y[i] + x[i] for bit-exact checksum verification.
+(def- sum-xy ((y &f64-vec) (x &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (sum-xy y x (fx+ i 1) n (f64+ acc (f64+ (f64-vec-ref y i) (f64-vec-ref x i))))))
+
+;; Sum a single f64-vec sequentially.
+(def- sum-one ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-one v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+;; Coupled alternating f64-vec-axpy loop with constant exact-binary scalars.
+(def- coupled-const ((y !f64-vec) (x !f64-vec) (r i64) (reps i64) (n i64)) -> f64
+  (cond
+    ((fx>= r reps) (sum-xy y x 0 n 0.0))
+    ((fx= (fxand r 1) 0)
+     (let (((y1 !f64-vec) (f64-vec-axpy 0.0625 x y)))
+       (coupled-const y1 x (fx+ r 1) reps n)))
+    (t
+     (let (((x1 !f64-vec) (f64-vec-axpy -0.03125 y x)))
+       (coupled-const y x1 (fx+ r 1) reps n)))))
+
+;; Coupled alternating f64-vec-axpy loop with parameterized non-power-of-2 scalars.
+(def- coupled-param ((y !f64-vec) (x !f64-vec) (a0 f64) (a1 f64) (r i64) (reps i64) (n i64)) -> f64
+  (cond
+    ((fx>= r reps) (sum-xy y x 0 n 0.0))
+    ((fx= (fxand r 1) 0)
+     (let (((y1 !f64-vec) (f64-vec-axpy a0 x y)))
+       (coupled-param y1 x a0 a1 (fx+ r 1) reps n)))
+    (t
+     (let (((x1 !f64-vec) (f64-vec-axpy a1 y x)))
+       (coupled-param y x1 a0 a1 (fx+ r 1) reps n)))))
+
+;; Reference non-alternating loop (single vector self-alias fallback).
+(def- coupled-alias ((y !f64-vec) (r i64) (reps i64) (n i64)) -> f64
+  (if (fx>= r reps)
+    (sum-xy y y 0 n 0.0)
+    (let (((y1 !f64-vec) (f64-vec-axpy 0.125 y y)))
+      (coupled-alias y1 (fx+ r 1) reps n))))
+
+;; Convert f64 to its exact 64-bit IEEE-754 integer bit pattern.
+(def- f64-tag ((x f64)) -> int
+  (f64->bits x))
+
+;; Cold helper used to test read-only spill reload across calls.
+(def- cold-bump ((k i64)) -> i64
+  (fx+ (fx* k 3) 1))
+
+;; Exercise 16-byte u8 broadcast (`pshufb`), bit-test `bt`, 32-bit SIB load, and `shl+add` folding.
+(def- scan-ctrl-loop ((ctrl &u8-vec) (occ &u8-vec) (kv &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((pos (fxand (fx* i 16) 240))
+           (tag (fxand (fx+ i 5) 127))
+           (m (u8-vec-eq16-mask ctrl pos tag))
+           (b (fxand (fxshr (u8-vec-ref occ (fxand i 31)) (fxand i 7)) 1))
+           (v32 (fxand (i64-vec-ref kv (fxand i 63)) 4294967295))
+           (extra (if (fx= (fxand i 63) 61) (cold-bump i) 0)))
+      (scan-ctrl-loop ctrl occ kv (fx+ i 1) n (fx+ acc (fx+ (fx+ m b) (fx+ (fxshl v32 3) extra)))))))
+
+;; Fill deterministic ctrl u8-vec.
+(def- fill-ctrl ((v !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i 272) v (fill-ctrl (u8-vec-set v i (fxand (fx+ (fx* i 13) 5) 127)) (fx+ i 1))))
+
+;; Fill deterministic occ u8-vec.
+(def- fill-occ ((v !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i 32) v (fill-occ (u8-vec-set v i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1))))
+
+;; Fill deterministic kv i64-vec.
+(def- fill-kv ((v !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 64) v (fill-kv (i64-vec-set v i (fx+ (fxshl i 32) (fx+ (fx* i 17) 9))) (fx+ i 1))))
+
+;; Build deterministic ctrl/occ/kv vectors and run `scan-ctrl-loop`.
+(def- test-peeps () -> i64
+  (let ((ctrl (fill-ctrl (u8-vec-make 272 0) 0))
+        (occ (fill-occ (u8-vec-make 32 0) 0))
+        (kv (fill-kv (i64-vec-make 64 0) 0)))
+    (scan-ctrl-loop ctrl occ kv 0 128 0)))
+
+;; Constant-bound (`n = 80`) f64-vec affine-IV init loop (triggers `xa-be-x64-pp-f64init-vec` AVX-512 path).
+(def- init-c80-up ((v !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i 80) v
+    (init-c80-up (f64-vec-set v i (f64+ (f64* (f64 (fxand i 1023)) 0.0009765625) 1.0)) (fx+ i 1))))
+
+;; Constant-bound (`n = 80`) two-IV countdown init loop (regression for C1: `sub c2, 8` must negate step, never drop to 0).
+(def- init-c80-down ((v !f64-vec) (i i64) (j i64)) -> !f64-vec
+  (if (fx>= i 80) v
+    (init-c80-down (f64-vec-set v i (f64+ (f64* (f64 (fxand (fx- j i) 1023)) 1.0) 0.5)) (fx+ i 1) (fx- j 1))))
+
+;; Untiled 2-step reference loop (avoids coupled matcher so host FMA/SSE2 rounding matches on every CPU).
+(def- ref-param-loop ((y !f64-vec) (x !f64-vec) (a0 f64) (a1 f64) (r i64) (reps i64) (n i64)) -> f64
+  (if (fx>= r reps)
+    (sum-xy y x 0 n 0.0)
+    (let* (((y1 !f64-vec) (f64-vec-axpy a0 x y))
+           ((x1 !f64-vec) (f64-vec-axpy a1 y1 x)))
+      (ref-param-loop y1 x1 a0 a1 (fx+ r 2) reps n))))
+
+;; Test `pshufb-splat` preserves 6th float arg (`xmm5` on SysV) across looped 16B `u8-vec-eq16-mask`.
+(def- pshufb-6fp ((ctrl &u8-vec) (i i64) (n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (acc i64)) -> f64
+  (if (fx>= i n) (f64+ a5 (f64 (fxand acc 15)))
+    (let ((m (u8-vec-eq16-mask ctrl (fxand (fx* i 16) 240) (fxand (fx+ i 5) 127))))
+      (pshufb-6fp ctrl (fx+ i 1) n a0 a1 a2 a3 a4 a5 (fx+ acc m)))))
+
+;; Test `ro-spill-r10` diamond bypass: slot written only on one arm before loop must never read uninitialized `%r10`.
+(def- diamond-spill-loop ((v &i64-vec) (flag i64) (i i64) (n i64) (acc i64)) -> i64
+  (let ((x (if (fx= flag 1) (cold-bump n) nil)))
+    (diamond-spill-go v x i n acc)))
+(def- diamond-spill-go ((v &i64-vec) (x any) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) (fx+ acc (if (null x) 777 x))
+    (let ((e (i64-vec-ref v (fxand i 63))))
+      (diamond-spill-go v x (fx+ i 1) n (fx+ acc (fx+ e (if (null x) 1 x)))))))
+
+;; Sum bytes of a u8-vec.
+(def- sum-u8 ((v &u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-u8 v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+;; Test fill64_zmm large f64/u8 vector fills (`>= 512B`) and constant-bound up/down affine-IV init loops.
+(def- test-fill-init () -> (list int)
+  (let* ((f (f64-vec-make 307 1.25))
+         (a (init-a (f64-vec-make 519 0.0) 0 519))
+         (b (init-b (f64-vec-make 519 0.0) 0 519))
+         (cu (init-c80-up (f64-vec-make 80 0.0) 0))
+         (cd (init-c80-down (f64-vec-make 80 0.0) 0 100))
+         (u0 (u8-vec-make 600 0))
+         (u1 (u8-vec-make 600 73)))
+    (list (f64-tag (sum-one f 0 307 0.0)) (f64-tag (sum-xy a b 0 519 0.0))
+          (f64-tag (sum-one cu 0 80 0.0)) (f64-tag (sum-one cd 0 80 0.0))
+          (sum-u8 u0 0 600 0) (sum-u8 u1 0 600 0))))
+
+;; Run all coupled-axpy edge cases (even/odd r0, odd reps, negative r0, non-pow2, short, alias, mismatch trap) + peephole regressions.
+(def- main () -> (list any) !try
+  (let* ((r-even (coupled-const (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 0 20 103))
+         (r-odd0 (coupled-const (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 1 17 103))
+         (r-odd1 (coupled-const (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 0 15 103))
+         (r-neg (coupled-const (init-a (f64-vec-make 45 0.0) 0 45) (init-b (f64-vec-make 45 0.0) 0 45) -5 6 45))
+         (r-np2 (coupled-param (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 0.3 -0.7 0 12 103))
+         (r-np2-ref (ref-param-loop (init-a (f64-vec-make 103 0.0) 0 103) (init-b (f64-vec-make 103 0.0) 0 103) 0.3 -0.7 0 12 103))
+         (r-np2-eq (if (equal (f64-tag r-np2) (f64-tag r-np2-ref)) 1 0))
+         (r-short (coupled-const (init-a (f64-vec-make 5 0.0) 0 5) (init-b (f64-vec-make 5 0.0) 0 5) 0 10 5))
+         (r-1rep (coupled-const (init-a (f64-vec-make 33 0.0) 0 33) (init-b (f64-vec-make 33 0.0) 0 33) 0 1 33))
+         (r-alias (coupled-alias (init-a (f64-vec-make 35 0.0) 0 35) 0 6 35))
+         (err-len (let ((res (xa-try (lambda () (coupled-const (f64-vec-make 16 1.0) (f64-vec-make 12 1.0) 0 4 12)))))
+                    (if (and (vecp res) (eq (vec-ref res 0) 'err)) 1 0)))
+         (ctrl (fill-ctrl (u8-vec-make 272 0) 0))
+         (kv (fill-kv (i64-vec-make 64 0) 0))
+         (r-6fp (f64-tag (pshufb-6fp ctrl 0 64 1.0 2.0 3.0 4.0 5.0 42.5 0)))
+         (r-dia (list (diamond-spill-loop kv 0 0 16 0) (diamond-spill-loop kv 1 0 16 0))))
+    (list (f64-tag r-even) (f64-tag r-odd0) (f64-tag r-odd1) (f64-tag r-neg) r-np2-eq
+          (f64-tag r-short) (f64-tag r-1rep) (f64-tag r-alias) err-len (test-fill-init) (test-peeps) r-6fp r-dia)))
+
+(print (main))
