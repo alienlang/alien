@@ -13,6 +13,7 @@
 (import result :as res)
 (import os_ui_profiles :as prof)
 (import t3_hw_profile_vector :as profv)
+(import desktop_hw_el0_emit :as el0)
 
 ;; Required bare-metal artifacts emitted into the output directory.
 (def- required-artifacts () -> (list str)
@@ -339,11 +340,11 @@
                         (oa (at va 1)))
                    (if (and (fx= (at va 0) 0)
                             (fx>= (string-find ox "IR-VERIFY PASS" 0) 0)
-                            (fx>= (string-find ox "mir_fns=23 " 0) 0)
+                            (fx>= (string-find ox "mir_fns=24 " 0) 0)
                             (fx>= (string-find oa "IR-VERIFY PASS" 0) 0)
-                            (fx>= (string-find oa "mir_fns=23 " 0) 0))
+                            (fx>= (string-find oa "mir_fns=24 " 0) 0))
                      va
-                     (vec 1 (cat ox oa) (cat "hal-leaves dual-arch MIR gate mismatch (expected mir_fns=23): " (at va 2))))))
+                     (vec 1 (cat ox oa) (cat "hal-leaves dual-arch MIR gate mismatch (expected mir_fns=24): " (at va 2))))))
                r1a)))
     (sh/exec-timeout 10 nil (list "rm" "-f" "--" dump a64-obj a64-dump) "")
     (if (fx= (at r2 0) 0)
@@ -512,9 +513,9 @@
                          (out (at vr 1)))
                     (if (and (fx= (at vr 0) 0)
                              (fx>= (string-find out "IR-VERIFY PASS" 0) 0)
-                             (fx>= (string-find out "mir_fns=73 " 0) 0))
+                             (fx>= (string-find out "mir_fns=74 " 0) 0))
                       vr
-                      (vec 1 out (cat "guest-leaves MIR gate mismatch (expected mir_fns=73): " (at vr 2))))))
+                      (vec 1 out (cat "guest-leaves MIR gate mismatch (expected mir_fns=74): " (at vr 2))))))
                 r5b))
          (r6 (if (fx= (at r5c 0) 0)
                (sh/exec-timeout 60 nil
@@ -592,7 +593,7 @@
             (ent-o (cat out-dir "/desktop_hw_entry.o"))
             (g1-o (cat out-dir "/desktop_hw_guest.o"))
             (g2-o (cat out-dir "/desktop_hw_guest_r3.o"))
-            (g4-o (cat out-dir "/desktop_hw_guest_scens.o"))
+            (r3e-o (cat out-dir "/desktop_hw_r3_entry.o"))
             (gst-out (cat out-dir "/desktop_hw_guest.elf"))
             (r-vmm-atom (build-vmm-atomics-obj out-dir))
             (vmm-atom-o (if (res/ok-p r-vmm-atom) (res/ok-val r-vmm-atom) ""))
@@ -624,21 +625,21 @@
                 (r-ent (if (res/ok-p r-r3) (compile-guest-unit (cat src-dir "/desktop_hw_entry.S") ent-o out-dir) r-r3))
                 (r-g1 (if (res/ok-p r-ent) (compile-guest-unit (cat src-dir "/desktop_hw_guest.c") g1-o out-dir) r-ent))
                 (r-g2 (if (res/ok-p r-g1) (compile-guest-unit (cat src-dir "/desktop_hw_guest_r3.c") g2-o out-dir) r-g1))
-                (r-g4 (if (res/ok-p r-g2) (compile-guest-unit (cat src-dir "/desktop_hw_guest_scens.c") g4-o out-dir) r-g2))
+                (_r3e (if (res/ok-p r-g2) (el0/emit-r3-entry-obj r3e-o) nil))
                 (aln-o (if (res/ok-p r-aln) (at (res/ok-val r-aln) 0) ""))
                 (galn-o (if (res/ok-p r-aln) (at (res/ok-val r-aln) 1) ""))
                 (hal-o (if (res/ok-p r-hal) (res/ok-val r-hal) ""))
                 (isa-o (if (res/ok-p r-isa) (res/ok-val r-isa) ""))
                 (r3-o (if (res/ok-p r-r3) (res/ok-val r-r3) ""))
-                (r-ld (if (res/ok-p r-g4)
+                (r-ld (if (res/ok-p r-g2)
                         (sh/exec-timeout 60 nil
                           (list "ld" "-nostdlib" "-T" (cat src-dir "/desktop_hw_guest.ld")
-                                ent-o g1-o g2-o g4-o aln-o galn-o hal-o isa-o r3-o "-o" gst-out)
+                                ent-o g1-o g2-o r3e-o aln-o galn-o hal-o isa-o r3-o "-o" gst-out)
                           "")
-                        (vec 1 "" (res/err-err r-g4)))))
+                        (vec 1 "" (res/err-err r-g2)))))
            (progn
              (sh/exec-timeout 10 nil
-               (list "rm" "-f" "--" ent-o g1-o g2-o g4-o aln-o hal-o isa-o r3-o
+               (list "rm" "-f" "--" ent-o g1-o g2-o r3e-o aln-o hal-o isa-o r3-o
                      (cat out-dir "/desktop_hw_guest_leaves.elf.h")
                      (cat out-dir "/desktop_hw_hal_leaves.h") (cat out-dir "/desktop_hw_isa_leaves.h")
                      (cat out-dir "/desktop_hw_r3_leaves.h"))

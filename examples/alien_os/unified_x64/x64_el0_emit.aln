@@ -329,16 +329,110 @@
       (lbl "epilogue")
       (bs (list 72 129 196 160 0 0 0 65 94 65 93 65 92 93 91 195))))
 
-  ;; Emit shared x64_uapp_rt.o exporting uapp_run_machine (linked into the 7 Ring-3 services).
+  ;; Build Ring-3 syscall and scalar memory/LE-load-store helpers for x64_uapp_rt.o (0 SIMD/x87).
+  ;; Calls uapp2_mem_op (sym 3) via tail-jump for u_memset/u_memcpy/u_memeq.
+  (def- uapp-rt-files-helpers () -> (list any)
+    (list
+      ;; sys6(rdi=n, rsi=a, rdx=b, rcx=c, r8=d, r9=e)
+      (lbl "sys6")
+      (bs (list 72 137 248 72 137 247 72 137 214 72 137 202
+                77 137 194 77 137 200 69 49 201 15 5 195))
+      ;; cap_sys_send(cap, msg, va, rtok, out_tok)
+      (lbl "cap_sys_send")
+      (bs (list 65 80 184 6 0 0 0 73 137 202 69 49 192 69 49 201 15 5
+                89 72 133 201 116 3 72 137 17 195))
+      ;; cap_sys_send_desc(cap, msg, va, rtok, desc)
+      (lbl "cap_sys_send_desc")
+      (bs (list 184 6 0 0 0 73 137 202 69 49 201 15 5 195))
+      ;; cap_sys_keystore(ks_cap, op, buf_va, buf_len, out_outcome)
+      (lbl "cap_sys_keystore")
+      (bs (list 65 80 184 27 0 0 0 73 137 208 73 137 201 49 210 69 49 210 15 5
+                89 72 133 201 116 3 72 137 17 195))
+      ;; cap_sys_recv(wait, out_rdx, out_page, out_src_gen, out_rtok)
+      (lbl "cap_sys_recv")
+      (bs (list 86 82 81 65 80 184 7 0 0 0 185 8 0 0 0 133 255 15 69 193
+                191 8 0 0 0 49 210 69 49 192 69 49 201 69 49 210 15 5
+                89 72 133 201 116 3 76 137 17
+                89 72 133 201 116 3 76 137 9
+                89 72 133 201 116 3 76 137 1
+                89 72 133 201 116 3 72 137 17 195))
+      ;; u_g16/u_g32/u_g64/u_p16/u_p32/u_p64
+      (lbl "u_g16") (bs (list 15 183 4 55 195))
+      (lbl "u_g32") (bs (list 139 4 55 195))
+      (lbl "u_g64") (bs (list 72 139 4 55 195))
+      (lbl "u_p16") (bs (list 102 137 20 55 195))
+      (lbl "u_p32") (bs (list 137 20 55 195))
+      (lbl "u_p64") (bs (list 72 137 20 55 195))
+      ;; u_memset(d, v, n) -> uapp2_mem_op(d, n, 0, 0, ((u8)v) << 8)
+      (lbl "u_memset")
+      (bs (list 68 15 182 198 65 193 224 8 72 137 214 49 210 49 201))
+      (x-jmp-sym 3)
+      ;; u_memcpy(d, s, n) -> uapp2_mem_op(d, n, s, n, 1)
+      (lbl "u_memcpy")
+      (bs (list 72 137 209 72 137 242 72 137 206 65 184 1 0 0 0))
+      (x-jmp-sym 3)
+      ;; u_memeq(a, b, n) -> uapp2_mem_op(a, n, b, n, 2)
+      (lbl "u_memeq")
+      (bs (list 72 137 209 72 137 242 72 137 206 65 184 2 0 0 0))
+      (x-jmp-sym 3)
+      ;; uapp_files_sys(rdi=act, rsi=io, rdx=rep): dispatches files_fsm act 1/2/6 in Ring-3.
+      (lbl "uapp_files_sys")
+      (bs (list 83 72 137 243 72 131 255 1)) (x-jne "fs_a2")
+      ;; act 1: sys6(io[0..5]) -> io[6]
+      (bs (list 72 139 59 72 139 115 8 72 139 83 16 72 139 75 24 76 139 67 32 76 139 75 40))
+      (rel32 (list 232) "sys6")
+      (bs (list 72 137 67 48 91 195))
+      (lbl "fs_a2")
+      (bs (list 72 131 255 2)) (x-jne "fs_a6")
+      ;; act 2: cap_sys_recv(1, &io[7], &io[8], &io[9], &io[10]) -> io[6]
+      (x-mov-imm32-r 191 1)
+      (bs (list 72 141 115 56 72 141 83 64 72 141 75 72 76 141 67 80))
+      (rel32 (list 232) "cap_sys_recv")
+      (bs (list 72 137 67 48 91 195))
+      (lbl "fs_a6")
+      ;; act 6: if (rep && io[3]>0) u_memcpy(U_HEAP+12360, rep, io[3]); cap_sys_send_desc(0, io[0], U_HEAP+12288, io[1], io[2])
+      (bs (list 72 133 210)) (x-je "fs_a6s")
+      (bs (list 72 139 67 24 72 133 192)) (x-je "fs_a6s")
+      (x-mov-imm32-r 191 1074802760)
+      (bs (list 72 137 214 72 137 194))
+      (rel32 (list 232) "u_memcpy")
+      (lbl "fs_a6s")
+      (bs (list 49 255 72 139 51))
+      (x-mov-imm32-r 186 1074802688)
+      (bs (list 72 139 75 8 76 139 67 16))
+      (rel32 (list 232) "cap_sys_send_desc")
+      (bs (list 72 137 67 48 91 195))
+      (lbl "rt_end")))
+
+  ;; Build ELF64 function symbol entries from ordered label names and pass-1 offset map.
+  (def- fn-syms-from-lbls ((names (list str)) (lbls (map str i64)) (acc (list (vec any)))) -> (list (vec any))
+    (if (or (null names) (null (cdr names))) (reverse acc)
+      (let* ((nm (car names))
+             (nx (car (cdr names)))
+             (off (get lbls nm))
+             (sz (fx- (get lbls nx) off)))
+        (fn-syms-from-lbls (cdr names) lbls (cons (vec nm 1 2 1 off sz) acc)))))
+
+  ;; Emit shared x64_uapp_rt.o exporting uapp_run_machine + Ring-3 syscall/mem helpers.
   (def emit-uapp-rt-obj ((out-path str)) -> bool !fs
-    (let* ((built (asm-link (append (uapp-rt-head) (uapp-rt-body))))
-           (text (car built))
-           (r-tx (cdr built))
-           (st-pr (build-strtab (list "uapp_run_machine" "uapp2_rt_guard" "uapp2_mem_op")))
-           (syms (list (vec "" 0 0 0 0 0)
-                       (vec "uapp_run_machine" 1 2 1 0 (len text))
-                       (vec "uapp2_rt_guard" 1 2 0 0 0)
-                       (vec "uapp2_mem_op" 1 2 0 0 0)))
+    (let* ((items (append (cons (lbl "uapp_run_machine") (uapp-rt-head))
+                          (append (uapp-rt-body) (uapp-rt-files-helpers))))
+           (lbls (asm-pass1 items 0 (map)))
+           (res (asm-pass2 items 0 lbls nil nil))
+           (text (car res))
+           (r-tx (encode-relas (cdr res) nil))
+           (fn-names (list "uapp_run_machine" "sys6" "cap_sys_send" "cap_sys_send_desc"
+                           "cap_sys_keystore" "cap_sys_recv" "u_g16" "u_g32" "u_g64"
+                           "u_p16" "u_p32" "u_p64" "u_memset" "u_memcpy" "u_memeq"
+                           "uapp_files_sys"))
+           (st-pr (build-strtab (append (list "uapp_run_machine" "uapp2_rt_guard" "uapp2_mem_op")
+                                        (cdr fn-names))))
+           (fn-syms (fn-syms-from-lbls (append fn-names (list "rt_end")) lbls nil))
+           (syms (append (list (vec "" 0 0 0 0 0)
+                               (car fn-syms)
+                               (vec "uapp2_rt_guard" 1 2 0 0 0)
+                               (vec "uapp2_mem_op" 1 2 0 0 0))
+                         (cdr fn-syms)))
            (symtab (encode-syms syms (cdr st-pr) nil)))
       (write-rel-obj out-path text "" 0 r-tx symtab 1 (car st-pr))))
 

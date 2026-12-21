@@ -21,13 +21,10 @@ struct tpm_pub {
 };
 extern u8 g_tpm_io[8160];
 #define g_tpm_pub (*(struct tpm_pub *)(g_tpm_io + 8032))
-#define g_tpm_cdi_auth (g_tpm_pub.cdi_auth)
 #define g_tpm_kek_root (g_tpm_pub.kek_root)
-#define g_tpm_svn_base (g_tpm_pub.svn_base)
 #define g_tpm_effective_svn (g_tpm_pub.effective_svn)
 #define g_tpm_nv_write_count (g_tpm_pub.nv_write_count)
 #define g_tpm_frozen (g_tpm_pub.frozen)
-#define g_tpm_pcr12_closed (g_tpm_pub.pcr12_closed)
 
 /* Stage-1 V2.1 TPM lifecycle: Startup -> S0..S6 prefix lattice -> cleanup/provision ->
  * SVN anti-rollback -> PolicyPCR12+Unseal -> HKDF(CDI_auth, KEK_root) -> PCR 12/13 closure.

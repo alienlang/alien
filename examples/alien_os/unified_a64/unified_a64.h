@@ -9,7 +9,11 @@
 /* Architectural address map & TCR/MAIR constants (anchors verified by
  * run_os_hal_capstone_a64_test). */
 #define A64_PHYS_MAP_BASE 0xffff000000000000ULL
+/* clang-format off */
 #define A64_KERNEL_VA_BASE   0xffff000040000000ULL
+#define A64_GICR_STRIDE_V4   0x00040000ULL
+#define A64_GICR_REGION_LEN  ((uint64_t)A64_MAX_CPUS * A64_GICR_STRIDE_V4)
+/* clang-format on */
 #define A64_RAM_PA_BASE 0x0000000040000000ULL
 #define A64_BOOT_INFO_GPA 0x0000000043fff000ULL
 #define A64_DMA_PA_BASE 0x0000000044000000ULL
@@ -21,25 +25,19 @@
 #define A64_U_HI 0x0000000000600000ULL
 #define A64_IPC_SRC_DOM_MASK 0xfffULL
 #define A64_IPC_SRC_GEN_SHIFT 12U
-
 #ifdef A64_HOST_TEST
 #define A64_PA_TO_KVA(pa) ((uint64_t)(pa))
 #else
 #define A64_PA_TO_KVA(pa) (A64_PHYS_MAP_BASE | ((uint64_t)(pa)))
 #endif
-
 #define A64_MAIR_VALUE 0x00000000004400FFULL
 #define A64_TCR_VALUE                                                                              \
   ((16ULL << 0) | (1ULL << 8) | (1ULL << 10) | (3ULL << 12) | (16ULL << 16) | (1ULL << 24) |       \
    (1ULL << 26) | (3ULL << 28) | (2ULL << 30))
 #define A64_SPSR_EL1H_PAN (0x5ULL | (1ULL << 22))
-
-/* Pinned QEMU virt-8.2 MMIO & GICv3 INTIDs (INTID = 32 + SPI). */
 #define A64_GICD_BASE 0x08000000ULL
 #define A64_GICR_BASE 0x080a0000ULL
 #define A64_GICR_STRIDE 0x00020000ULL
-#define A64_GICR_STRIDE_V4   0x00040000ULL
-#define A64_GICR_REGION_LEN  ((uint64_t)A64_MAX_CPUS * A64_GICR_STRIDE_V4)
 #define A64_VIRTIO_BASE 0x0a000000ULL
 #define A64_VIRTIO_STRIDE 0x00000200ULL
 #define A64_VIRTIO_SLOTS 3U
@@ -51,7 +49,6 @@
 #define A64_DMA_NET_PA 0x44100000ULL
 #define A64_DMA_FLOOR_PA 0x44200000ULL
 #define A64_DMA_STAGE1_PA 0x44300000ULL
-
 #define A64_MAX_SNAPS 4U
 #define A64_MAX_ELF_BYTES 262144U
 #define A64_PG_SZ 4096ULL
@@ -62,17 +59,13 @@
 #define A64_MAX_DOM_GEN ((1ULL << 52) - 1ULL)
 #define G_A64_BOOT_INFO_FLAG_CAPSTONE (1ULL << 0)
 #define HEALTH_LIVE 1U
-#define HEALTH_ADVANCING 3U
 #define A64_MLDSA65_PK_BYTES 1952ULL
 #define A64_MLDSA65_SCRATCH_MIN 16384ULL
 #define A64_MLDSA65_SCRATCH_BYTES 65536ULL
-
-/* Hybrid PQ SigBlock framing constants (Section 2.5). */
 #define A64_SIGBLK_STMT_BYTES 40ULL
 #define A64_SIGBLK_PQ_INPUT_BYTES 3353ULL
 #define CAP_A64_AOST1_KEYS_SLICE (a64_os_keys_rodata + A64_MLDSA65_PK_BYTES)
 
-/* Unified 8-byte-aligned kernel atomic state & spinlocks operated on by Typed Alien-S atomics. */
 typedef struct {
   uint64_t sched_lock, permit_lock, frame_lock, vio_blk_lock;
   uint64_t health_state, health_dirty, next_dom_gen, boot_flags;
@@ -81,29 +74,6 @@ typedef struct {
   uint64_t host_cpu_id, host_ipc_wait_blocked, host_release_resets, host_inject_reset_fail;
   uint64_t host_mmio_count, floor_valid, floor_active_mirror, floor_st_seq, floor_ver, _reserved;
 } a64_kstate_t;
-
-_Static_assert(
-    sizeof(a64_kstate_t) == 208U && A64_MAX_CPUS == 4U &&
-        offsetof(a64_kstate_t, sched_lock) == 0U && offsetof(a64_kstate_t, permit_lock) == 8U &&
-        offsetof(a64_kstate_t, frame_lock) == 16U && offsetof(a64_kstate_t, vio_blk_lock) == 24U &&
-        offsetof(a64_kstate_t, health_state) == 32U &&
-        offsetof(a64_kstate_t, health_dirty) == 40U &&
-        offsetof(a64_kstate_t, next_dom_gen) == 48U && offsetof(a64_kstate_t, boot_flags) == 56U &&
-        offsetof(a64_kstate_t, kernel_snapshot_valid) == 64U &&
-        offsetof(a64_kstate_t, stage1_dma_quarantined) == 72U &&
-        offsetof(a64_kstate_t, virtio_topology_ok) == 80U &&
-        offsetof(a64_kstate_t, floor_advance_busy) == 88U &&
-        offsetof(a64_kstate_t, floor_seq) == 96U && offsetof(a64_kstate_t, aosu1_svn) == 104U &&
-        offsetof(a64_kstate_t, blk_cand_cnt) == 112U && offsetof(a64_kstate_t, gic_ready) == 120U &&
-        offsetof(a64_kstate_t, host_cpu_id) == 128U &&
-        offsetof(a64_kstate_t, host_ipc_wait_blocked) == 136U &&
-        offsetof(a64_kstate_t, host_release_resets) == 144U &&
-        offsetof(a64_kstate_t, host_inject_reset_fail) == 152U &&
-        offsetof(a64_kstate_t, host_mmio_count) == 160U &&
-        offsetof(a64_kstate_t, floor_valid) == 168U &&
-        offsetof(a64_kstate_t, floor_active_mirror) == 176U &&
-        offsetof(a64_kstate_t, floor_st_seq) == 184U && offsetof(a64_kstate_t, floor_ver) == 192U,
-    "a64_kstate_t offsets must match a64_os_{ipc,stage1,virtio}_leaves.aln");
 
 typedef struct {
   uint8_t magic[8];
@@ -130,8 +100,7 @@ typedef struct {
   uint32_t used, d_state, dom_id, critical, ipc_closed, quarantined;
   uint32_t move_inflight_cnt, ring_reserved, ready_ver, snap_idx;
   uint16_t asid, mapped_pages;
-  uint64_t dom_gen, loaded_cpu_mask, ttbr0_pa, entry_va, stack_va;
-  uint64_t *l3_pt;
+  uint64_t dom_gen, loaded_cpu_mask, ttbr0_pa, entry_va, stack_va, *l3_pt;
   uint32_t move_slot_state[8];
   uint64_t move_slot_owner_gen[8], move_slot_pa[8], move_slot_va[8];
   uint32_t ipc_q_head, ipc_q_cnt;
@@ -171,8 +140,6 @@ typedef struct {
   uint64_t kernel_dma_pa;
 } a64_kblk_ring_t;
 
-/* Contiguous VirtIO-MMIO state block operated on by Typed Alien-S leaves
- * (a64_os_virtio_leaves.aln). */
 typedef struct {
   uint8_t sys_blk_bounce[A64_PG_SZ];
   a64_virtio_slot_t vslots[A64_VIRTIO_SLOTS];
@@ -186,7 +153,27 @@ typedef struct {
 } a64_floor_state_t;
 
 _Static_assert(
-    sizeof(a64_boot_info_t) == 56U && offsetof(a64_boot_info_t, magic) == 0U &&
+    sizeof(a64_kstate_t) == 208U && A64_MAX_CPUS == 4U &&
+        offsetof(a64_kstate_t, sched_lock) == 0U && offsetof(a64_kstate_t, permit_lock) == 8U &&
+        offsetof(a64_kstate_t, frame_lock) == 16U && offsetof(a64_kstate_t, vio_blk_lock) == 24U &&
+        offsetof(a64_kstate_t, health_state) == 32U &&
+        offsetof(a64_kstate_t, health_dirty) == 40U &&
+        offsetof(a64_kstate_t, next_dom_gen) == 48U && offsetof(a64_kstate_t, boot_flags) == 56U &&
+        offsetof(a64_kstate_t, kernel_snapshot_valid) == 64U &&
+        offsetof(a64_kstate_t, stage1_dma_quarantined) == 72U &&
+        offsetof(a64_kstate_t, virtio_topology_ok) == 80U &&
+        offsetof(a64_kstate_t, floor_advance_busy) == 88U &&
+        offsetof(a64_kstate_t, floor_seq) == 96U && offsetof(a64_kstate_t, aosu1_svn) == 104U &&
+        offsetof(a64_kstate_t, blk_cand_cnt) == 112U && offsetof(a64_kstate_t, gic_ready) == 120U &&
+        offsetof(a64_kstate_t, host_cpu_id) == 128U &&
+        offsetof(a64_kstate_t, host_ipc_wait_blocked) == 136U &&
+        offsetof(a64_kstate_t, host_release_resets) == 144U &&
+        offsetof(a64_kstate_t, host_inject_reset_fail) == 152U &&
+        offsetof(a64_kstate_t, host_mmio_count) == 160U &&
+        offsetof(a64_kstate_t, floor_valid) == 168U &&
+        offsetof(a64_kstate_t, floor_active_mirror) == 176U &&
+        offsetof(a64_kstate_t, floor_st_seq) == 184U && offsetof(a64_kstate_t, floor_ver) == 192U &&
+        sizeof(a64_boot_info_t) == 56U && offsetof(a64_boot_info_t, magic) == 0U &&
         offsetof(a64_boot_info_t, version) == 8U && offsetof(a64_boot_info_t, flags) == 16U &&
         offsetof(a64_boot_info_t, kernel_sha256) == 24U && sizeof(a64_trap_frame_t) == 272U &&
         offsetof(a64_trap_frame_t, x) == 0U && offsetof(a64_trap_frame_t, sp_el0) == 248U &&
@@ -200,8 +187,11 @@ _Static_assert(
         offsetof(a64_percpu_t, in_dom_syscall) == 16U && sizeof(a64_floor_state_t) == 24U &&
         offsetof(a64_floor_state_t, valid) == 0U &&
         offsetof(a64_floor_state_t, active_mirror) == 4U &&
-        offsetof(a64_floor_state_t, seq) == 8U && offsetof(a64_floor_state_t, floor_ver) == 16U,
-    "Boot/trap/fault/percpu/floor struct layouts must match Typed Alien-S leaves");
+        offsetof(a64_floor_state_t, seq) == 8U && offsetof(a64_floor_state_t, floor_ver) == 16U &&
+        A64_DMA_BLK_PA == 0x44000000ULL && A64_DMA_NET_PA == 0x44100000ULL &&
+        A64_DMA_FLOOR_PA == 0x44200000ULL && A64_DMA_STAGE1_PA == 0x44300000ULL &&
+        A64_OWNER_KERNEL == -1 && A64_OWNER_NONE == -2,
+    "Kernel struct layouts and DMA/owner constants must match Typed Alien-S leaves");
 
 extern a64_kstate_t g_kstate;
 extern a64_dom_t g_doms[ST_ND];
@@ -213,18 +203,6 @@ extern const uint8_t a64_os_keys_rodata[2048];
 extern const uint8_t CAP_A64_AOST1_ML_PK[1952];
 extern const uint8_t CAP_A64_AOST1_PLAT_KEY_ID[32];
 
-/* Shared Typed Alien-S atomic kstate helper (a64_os_ipc_leaves.aln). */
-extern int64_t aos_a64_kstate_op(uint8_t *ks, uint64_t klen, int64_t op, int64_t off, int64_t val);
-
-static inline uint64_t a64_kva_to_pa(const void *p) {
-  uint64_t va = (uint64_t)(uintptr_t)p;
-  if (va >= A64_KERNEL_VA_BASE) {
-    va -= (A64_KERNEL_VA_BASE - A64_RAM_PA_BASE);
-  }
-  return va & 0x0000fffffffff000ULL;
-}
-
-/* Compiled Typed Alien-S Tier-2 Capstone, Platform & HW-HAL AArch64 leaves. */
 extern int64_t cap_sha256(const uint8_t *m, uint64_t ml, uint8_t *o, uint64_t ol, uint8_t *s,
                           uint64_t sl);
 extern int64_t cap_crc32c(const uint8_t *b, uint64_t bl, int64_t n);
@@ -245,7 +223,6 @@ extern int64_t elf_hdr_check_a64(const uint8_t *img, uint64_t ilen);
 extern int64_t a64_pte_encode(int64_t phys, int64_t flags);
 extern int64_t a64_pte_tombstone(void);
 extern int64_t a64_pte_classify(int64_t pte);
-
 extern int64_t hal_a64_gic_redist_wake(uint8_t *p, uint64_t l, int64_t aff32);
 extern int64_t hal_a64_gic_dist_enable(uint8_t *p, uint64_t l);
 extern int64_t hal_a64_gic_spi_enable(uint8_t *p, uint64_t l, int64_t intid);
@@ -260,20 +237,8 @@ extern int64_t hal_a64_virtio_role_classify(int64_t magic_le);
 extern int64_t hal_a64_virtio_reset_slot(uint8_t *p, uint64_t l);
 extern int64_t hal_a64_virtio_io_admit(int64_t cs, int64_t op, int64_t mb, int64_t os, int64_t q);
 
-/* Named operation codes shared across C boundaries and Typed Alien-S orchestrators. */
-enum {
-  A64_GIC_OP_RESET = 0,
-  A64_GIC_OP_SET_READY = 1,
-  A64_GIC_OP_SET_OWNER = 2,
-  A64_GIC_OP_GET_READY = 3
-};
-enum { A64_MMU_OP_MAP = 0, A64_MMU_OP_TOMB = 1, A64_MMU_OP_CLASSIFY = 2 };
-enum {
-  A64_S1_OP_FLOOR_READ = 1,
-  A64_S1_OP_FLOOR_ADV = 2,
-  A64_S1_OP_HYBRID_PQ = 3,
-  A64_S1_OP_STAGE1 = 4
-};
+enum { A64_MMU_OP_MAP = 0, A64_MMU_OP_TOMB = 1 };
+enum { A64_S1_OP_FLOOR_READ = 1, A64_S1_OP_FLOOR_ADV = 2, A64_S1_OP_STAGE1 = 4 };
 enum {
   A64_KOP_SPAWN = 1,
   A64_KOP_REAP = 2,
@@ -281,40 +246,28 @@ enum {
   A64_KOP_EL0_SYNC = 4,
   A64_KOP_BOOT = 8
 };
-enum {
-  A64_VIO_RUN_PROBE = 1,
-  A64_VIO_RUN_BIND = 2,
-  A64_VIO_RUN_BIND_OWNER = 3,
-  A64_VIO_RUN_HANDOFF = 4,
-  A64_VIO_RUN_BLK_XFER = 5,
-  A64_VIO_RUN_SYS_BLK = 6
-};
 
-static inline uint32_t a64_cpu_id_raw(void) {
+static inline uint64_t a64_kva_to_pa(const void *p) {
+  uint64_t va = (uint64_t)(uintptr_t)p;
+  if (va >= A64_KERNEL_VA_BASE)
+    va -= (A64_KERNEL_VA_BASE - A64_RAM_PA_BASE);
+  return va & 0x0000fffffffff000ULL;
+}
+
+static inline uint32_t a64_cpu_id(int halt) {
 #ifdef A64_HOST_TEST
+  (void)halt;
   return (g_kstate.host_cpu_id < A64_MAX_CPUS) ? (uint32_t)g_kstate.host_cpu_id : 0U;
 #else
   uint64_t id = 0ULL;
   __asm__ volatile("mrs %0, tpidr_el1" : "=r"(id));
+  if (id >= A64_MAX_CPUS && halt)
+    for (;;)
+      __asm__ volatile("wfe");
   return (id < A64_MAX_CPUS) ? (uint32_t)id : (uint32_t)A64_MAX_CPUS;
 #endif
 }
 
-static inline uint32_t a64_cpu_id(void) {
-#ifdef A64_HOST_TEST
-  return a64_cpu_id_raw();
-#else
-  uint32_t id = a64_cpu_id_raw();
-  if (id >= A64_MAX_CPUS) {
-    for (;;) {
-      __asm__ volatile("wfe");
-    }
-  }
-  return id;
-#endif
-}
-
-/* MMU, GICv3, VirtIO-MMIO, EL0 trampolines, and kernel entry points. */
 void a64_el1_init_cpu_id(void);
 void a64_el1_enable_irq_pan(void);
 void a64_el1_wfi(void);
@@ -327,17 +280,16 @@ void a64_tlbi_asid(uint32_t slot);
 int64_t a64_mmu_pte_op(uint64_t *l3_pt, uint64_t op, uint64_t va, uint32_t asid, uint64_t phys,
                        int64_t flags);
 int a64_mmu_init_dom_tables(uint32_t slot, uint64_t *out_l0_pa, uint64_t **out_l3_pt);
-void a64_mmu_clear_dom_tables(uint32_t slot, int do_tlbi);
 void a64_enter_el0(uint64_t entry_va, uint64_t sp_el0);
 void a64_idle_el1_trampoline(void);
 void a64_el1_psci_system_off(void);
 void a64_el1_wfe_halt(void);
 int a64_gicv3_init(void);
 int a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot);
-void a64_gicv3_send_sgi0(uint64_t target_mask);
-uint32_t a64_gicv3_ack(void);
-void a64_gicv3_eoi(uint32_t intid);
 int a64_gicv3_intid_allowed(uint32_t caller_slot, uint32_t intid);
+void a64_gicv3_send_sgi0(uint64_t target_mask);
+void a64_gicv3_eoi(uint32_t intid);
+uint32_t a64_gicv3_ack(void);
 int64_t a64_vio_run(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                     uint64_t a5, uint8_t *xbuf);
 int64_t a64_kern_run(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -351,5 +303,4 @@ int64_t a64_host_blk_xfer(uint32_t mode, uint32_t slot, uint32_t op, uint64_t se
                           uint32_t len);
 const a64_boot_info_t *a64_host_event(uint32_t ev);
 #endif
-
 #endif /* ALIEN_OS_UNIFIED_A64_H */

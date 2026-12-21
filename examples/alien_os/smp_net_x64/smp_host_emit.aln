@@ -1,0 +1,134 @@
+;;; examples/alien_os/smp_net_x64/smp_host_emit.aln -- Pure-Alien EM_X86_64 relocatable object
+;;; emitters for host shims of leaf_bench (leaf_bench_shim.o: rdtsc timing + indirect calls)
+;;; and kvm_smp_net (ksn_host_shim.o: syscall/signal/thread/entry/ptr-table shims).
+
+(module smp_host_emit
+  (import smp_x64_asm :as a)
+  (export emit-leaf-bench-shim-obj emit-ksn-host-shim-obj)
+
+  ;; Emit leaf_bench_shim.o: lb_timed_call5, lb_call5, lb_call6, lb_c_fn.
+  (def emit-leaf-bench-shim-obj ((out-path str)) -> bool !fs
+    (let* ((ext (list "net_poll" "sched_tick" "obj_init" "cap_mint"))
+           (sm (a/build-sym-map ext 1 (map)))
+           ;; lb_timed_call5(fn=rdi, a0=rsi, a1=rdx, a2=rcx, a3=r8, a4=r9, out_ret=[rsp+8])
+           ;; 6 pushes (48 B) + sub $24 -> rsp%16==0; [rsp+0]=a4, [rsp+8]=t0, [rsp+80]=out_ret
+           (insns (list (a/lbl "lb_timed_call5")
+                        (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 131 236 24
+                                    72 137 251 73 137 244 73 137 213 73 137 206 77 137 199
+                                    76 137 12 36 72 139 108 36 80))  ;; rbp = out_ret
+                        (a/bs (list 15 174 232 15 49 15 174 232 72 193 226 32 72 9 208
+                                    72 137 68 36 8))                  ;; [rsp+8] = t0
+                        (a/bs (list 76 137 231 76 137 238 76 137 242 76 137 249 76 139 4 36
+                                    255 211 72 137 69 0))             ;; *out_ret = fn(a0..a4)
+                        (a/bs (list 15 174 232 15 49 15 174 232 72 193 226 32 72 9 208
+                                    72 43 68 36 8                     ;; rax = t1 - t0
+                                    72 131 196 24 65 95 65 94 65 93 65 92 93 91 195))
+                        ;; lb_call5(fn=rdi, a0..a4=rsi..r9)
+                        (a/lbl "lb_call5")
+                        (a/bs (list 72 137 248 72 137 247 72 137 214 72 137 202
+                                    76 137 193 77 137 200 255 224))
+                        ;; lb_call6(fn=rdi, a0..a4=rsi..r9, a5=[rsp+8])
+                        (a/lbl "lb_call6")
+                        (a/bs (list 72 137 248 72 137 247 72 137 214 72 137 202
+                                    76 137 193 77 137 200 76 139 76 36 8 255 224))
+                        ;; lb_c_fn(which=edi)
+                        (a/lbl "lb_c_fn")
+                        (a/bs (list 133 255)) (a/x-jne "lcf_1")
+                        (a/x-lea-rip-sym 72 5 (get sm "net_poll")) (a/bs (list 195))
+                        (a/lbl "lcf_1") (a/bs (list 131 255 1)) (a/x-jne "lcf_2")
+                        (a/x-lea-rip-sym 72 5 (get sm "sched_tick")) (a/bs (list 195))
+                        (a/lbl "lcf_2") (a/bs (list 131 255 2)) (a/x-jne "lcf_3")
+                        (a/x-lea-rip-sym 72 5 (get sm "obj_init")) (a/bs (list 195))
+                        (a/lbl "lcf_3")
+                        (a/x-lea-rip-sym 72 5 (get sm "cap_mint")) (a/bs (list 195))))
+           (lnk (a/asm-link insns))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (exps (list "lb_timed_call5" "lb_call5" "lb_call6" "lb_c_fn"))
+           (s0 (list (vec "" 0 0 0 0 0)))
+           (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
+      (a/write-elf-obj out-path tx "" 0 1 rt syms 1)))
+
+  ;; Emit ksn_host_shim.o: non-anchored syscall, signal, atomic, pthread, ptr-table, and main shims.
+  (def emit-ksn-host-shim-obj ((out-path str)) -> bool !fs
+    (let* ((ext (list "open" "ioctl" "sigaction"
+                      "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+                      "ksn_aln_main" "ksn_aln_thr_entry"
+                      "vm" "opt" "com1" "kimg" "vnet"))
+           (sm (a/build-sym-map ext 2 (map)))
+           ;; sym 1 = .text section (on_kick at +0, ksn_thr_entry via label)
+           (insns (list ;; on_kick(sig) at .text+0
+                        (a/lbl "on_kick") (a/bs (list 195))
+                        ;; ksn_open2(path, flags)
+                        (a/lbl "ksn_open2") (a/bs (list 49 192)) (a/x-jmp-sym (get sm "open"))
+                        ;; ksn_ioctl_u64 / ksn_ioctl_ptr
+                        (a/lbl "ksn_ioctl_u64") (a/lbl "ksn_ioctl_ptr")
+                        (a/bs (list 49 192)) (a/x-jmp-sym (get sm "ioctl"))
+                        ;; ksn_pause()
+                        (a/lbl "ksn_pause") (a/bs (list 243 144 195))
+                        ;; ksn_set_imex(i=edi)
+                        (a/lbl "ksn_set_imex")
+                        (a/bs (list 131 255 4)) (a/x-jae "sim_r")
+                        (a/bs (list 137 255))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vm") 24)
+                        (a/bs (list 72 139 4 248 72 133 192)) (a/x-je "sim_r")
+                        (a/bs (list 198 64 1 1))
+                        (a/lbl "sim_r") (a/bs (list 195))
+                        ;; ksn_vnet_flag(which=edi): 0 -> broken(+192), nonzero -> tx_pending(+200)
+                        (a/lbl "ksn_vnet_flag")
+                        (a/bs (list 133 255)) (a/x-jne "vf_tx")
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vnet") 192) (a/bs (list 139 0 195))
+                        (a/lbl "vf_tx")
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vnet") 200) (a/bs (list 139 0 195))
+                        ;; ksn_init_signals(): sigaction(SIGUSR1=10, &sa, NULL) != 0
+                        (a/lbl "ksn_init_signals")
+                        (a/bs (list 72 129 236 168 0 0 0 72 137 231 49 192
+                                    185 19 0 0 0 243 72 171))
+                        (a/x-lea-rip-sym 72 5 1)              ;; on_kick at .text+0
+                        (a/bs (list 72 137 4 36 191 10 0 0 0 72 137 230 49 210))
+                        (a/x-call-sym (get sm "sigaction"))
+                        (a/bs (list 133 192 15 149 192 15 182 192 72 129 196 168 0 0 0 195))
+                        ;; ksn_thr_entry(a=rdi)
+                        (a/lbl "ksn_thr_entry")
+                        (a/bs (list 72 131 236 8))
+                        (a/x-call-sym (get sm "ksn_aln_thr_entry"))
+                        (a/x-call-sym (get sm "alien_lib_thread_detach"))
+                        (a/bs (list 49 192 72 131 196 8 195))
+                        ;; ksn_get_ptrs(out=rdi): fill 15 u64 slots
+                        (a/lbl "ksn_get_ptrs")
+                        (a/x-lea-rip-sym 72 5 (get sm "vm")) (a/bs (list 72 137 7))
+                        (a/x-lea-rip-sym 72 5 (get sm "opt")) (a/bs (list 72 137 71 8))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "com1") 64) (a/bs (list 72 137 71 16))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "com1") 40) (a/bs (list 72 137 71 24))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "kimg") 24) (a/bs (list 72 137 71 32))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "kimg") 16)
+                        (a/bs (list 139 0 72 137 71 40))      ;; (u64)kimg.nspans
+                        (a/x-lea-rip-sym 72 5 (get sm "com1")) (a/bs (list 72 137 71 48))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "com1") 192) (a/bs (list 72 137 71 56))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vm") 104) (a/bs (list 72 137 71 64))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vm") 72) (a/bs (list 72 137 71 72))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vm") 136) (a/bs (list 72 137 71 80))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vnet") 192) (a/bs (list 72 137 71 88))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vnet") 368) (a/bs (list 72 137 71 96))
+                        (a/x-lea-rip-sym-off 72 5 (get sm "vnet") 204) (a/bs (list 72 137 71 104))
+                        (a/rel32 (list 72 141 5) "ksn_thr_entry") (a/bs (list 72 137 71 112 195))
+                        ;; main(argc=edi, argv=rsi)
+                        (a/lbl "main")
+                        (a/bs (list 83 85 72 131 236 8 137 251 72 137 245))
+                        (a/x-call-sym (get sm "alien_lib_init"))
+                        (a/bs (list 133 192)) (a/x-jne "m_e1")
+                        (a/bs (list 137 223 72 137 238))
+                        (a/x-call-sym (get sm "ksn_aln_main")) (a/bs (list 137 195))
+                        (a/x-call-sym (get sm "alien_lib_shutdown"))
+                        (a/bs (list 137 216 72 131 196 8 93 91 195))
+                        (a/lbl "m_e1")
+                        (a/x-mov-imm32 184 1) (a/bs (list 72 131 196 8 93 91 195))))
+           (lnk (a/asm-link insns))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (exps (list "ksn_open2" "ksn_ioctl_u64" "ksn_ioctl_ptr" "ksn_pause"
+                       "ksn_set_imex" "ksn_vnet_flag" "ksn_init_signals"
+                       "ksn_get_ptrs" "main"))
+           (s0 (list (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
+           (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
+      (a/write-elf-obj out-path tx "" 0 1 rt syms 2))))

@@ -9,6 +9,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import smp_ring0_emit :as sr0)
+(import smp_host_emit :as sh0)
 
 ;; Keeps source paths relative to the checkout, independent of the output directory.
 (def- src ((name str)) -> str
@@ -42,8 +44,8 @@
         "kvm-vmm-leaves.x64.airdump" "kvm-vmm-leaves.a64.airdump" "kvm-vmm-leaves.o"
         "vmm-vnet-leaves.elf" "vmm-vnet-leaves.elf.map" "vmm-vnet-leaves.S"
         "vmm-vnet-leaves.x64.airdump" "vmm-vnet-leaves.a64.airdump" "vmm-vnet-leaves.o"
-        "smp_kernel.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf"
-        "kvm_smp_net_aln.o" "kvm_smp_net" "net_linux"
+        "smp_kernel.o" "smp-kcore.o" "net_c.o" "smp_entry.o" "smpnet-aos.elf" "smpnet-c.elf"
+        "kvm_smp_net_aln.o" "ksn_host_shim.o" "kvm_smp_net" "net_linux"
         "leaf_bench_aln.o" "leaf_bench_shim.o" "leaf_bench_aln"))
 
 ;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat, so a dangling link is seen),
@@ -344,7 +346,7 @@
         "-fno-asynchronous-unwind-tables"))
 
 ;; Links the same entry stubs and kernel glue against the Alien-S blob and against the C twin.
-(def- build-guests ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
+(def- build-guests ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((lds (src "kernel.ld"))
          (base (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"))
          (sk-err (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves.x64.airdump") t 68 "sk x86-64"))
@@ -360,6 +362,7 @@
       (progn (print-err (cat "FAIL: sk/hal MIR gate: " hal-err)) nil)
       (and (run-ok (append (list cc "-O2") (kflags) (list "-c" (src "smp_kernel.c") "-o" (cat work "/smp_kernel.o")))
                    120)
+           (sr0/emit-smp-kcore-obj (cat work "/smp-kcore.o"))
            (run-ok (append (list cc "-O3") (kflags) (list "-c" (src "net_c.c") "-o" (cat work "/net_c.o"))) 120)
            (run-ok (list cc "-m64" "-c" (src "smp_entry.S") "-o" (cat work "/smp_entry.o")) 120)
            (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-net-leaves.o") (cat work "/smp-net-leaves.S")) 120)
@@ -370,19 +373,22 @@
                          (cat work "/smp-kernel-leaves-2.S")) 120)
            (run-ok (list as "--64" "-I" work "-o" (cat work "/smp-hal-isa.o") (cat work "/smp-hal-isa.S")) 120)
            (run-ok (append base (list "-T" lds "-o" (cat work "/smpnet-aos.elf") (cat work "/smp_entry.o")
-                                      (cat work "/smp_kernel.o") (cat work "/smp-net-leaves.o")
-                                      (cat work "/smp-isa.o") (cat work "/smp-kernel-leaves.o")
+                                      (cat work "/smp_kernel.o") (cat work "/smp-kcore.o")
+                                      (cat work "/smp-net-leaves.o") (cat work "/smp-isa.o")
+                                      (cat work "/smp-kernel-leaves.o")
                                       (cat work "/smp-kernel-leaves-2.o") (cat work "/smp-hal-isa.o")))
                    120)
            (run-ok (append base (list "--defsym=__alien_leaves_vma=0x4000c0" "-T" lds "-o" (cat work "/smpnet-c.elf")
-                                      (cat work "/smp_entry.o") (cat work "/smp_kernel.o") (cat work "/net_c.o")
+                                      (cat work "/smp_entry.o") (cat work "/smp_kernel.o")
+                                      (cat work "/smp-kcore.o") (cat work "/net_c.o")
                                       (cat work "/smp-isa.o") (cat work "/smp-kernel-leaves.o")
                                       (cat work "/smp-kernel-leaves-2.o") (cat work "/smp-hal-isa.o")))
                    120)))))
 
 ;; Host programs: the multi-vCPU Pure-Alien VMM + freestanding VMM/VirtIO leaves + thin C shims and Linux baselines.
-(def- build-host ((work str) (cc str) (as str)) -> bool (!fs-ro !io !exec)
+(def- build-host ((work str) (cc str) (as str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((aln-o (cat work "/kvm_smp_net_aln.o"))
+         (ksn-shim-o (cat work "/ksn_host_shim.o"))
          (vmm-o (cat work "/kvm-vmm-leaves.o"))
          (vnet-o (cat work "/vmm-vnet-leaves.o"))
          (vmm-err (verify-dump "build/alien-ir-verify" (cat work "/kvm-vmm-leaves.x64.airdump") t 14 "vmm x86-64"))
@@ -399,8 +405,9 @@
            (run-ok (list "build/alien" "--lib" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
                          "--out-obj" aln-o "--file" (src "kvm_smp_net_main.aln"))
                    120)
-           (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o vmm-o vnet-o
-                         (src "kvm_smp_net.c") "-lm" "-o" (cat work "/kvm_smp_net"))
+           (sh0/emit-ksn-host-shim-obj ksn-shim-o)
+           (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o ksn-shim-o
+                         vmm-o vnet-o (src "kvm_smp_net.c") "-lm" "-o" (cat work "/kvm_smp_net"))
                    120)
            (run-ok (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread" (src "net_linux.c")
                          "-o" (cat work "/net_linux"))
@@ -408,10 +415,7 @@
            (run-ok (list "build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
                          "--out-obj" (cat work "/leaf_bench_aln.o") "--file" (src "leaf_bench_main.aln"))
                    120)
-           (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie"
-                         "-DALIEN_OS_LEAF_BENCH_SHIM" "-c" (src "leaf_bench.c") "-o"
-                         (cat work "/leaf_bench_shim.o"))
-                   120)
+           (sh0/emit-leaf-bench-shim-obj (cat work "/leaf_bench_shim.o"))
            (run-ok (list cc "-no-pie" (cat work "/leaf_bench_aln.o") (cat work "/leaf_bench_shim.o")
                          (cat work "/net_c.o") vmm-o "-pthread" "-lm" "-o" (cat work "/leaf_bench_aln"))
                    120)))))

@@ -1,0 +1,570 @@
+;;; examples/alien_os/smp_net_x64/smp_ring0_emit.aln -- Pure-Alien EM_X86_64 relocatable object
+;;; emitter for Ring-0 smp-kcore.o (replacing uart_write, panic, record_cpu_prot, cpu_init,
+;;; start_timer, sched_step, trap_dispatch, ap_main, exec_core_leaf, exec_net_poll_loop,
+;;; sk_run_bsp, and kernel_main of smp_kernel.c), with 0 SIMD/x87 instructions.
+
+(module smp_ring0_emit
+  (import smp_x64_asm :as a)
+  (export emit-smp-kcore-obj)
+
+  ;; Emit lea rodata+off(%rip), %rdi (sym 1 = .rodata).
+  (def- lea-ro-rdi ((rm (map str i64)) (s str)) -> any
+    (a/x-lea-rip-sym-off 72 61 1 (get rm s)))
+
+  ;; External symbols imported by smp-kcore.o from smp_kernel.c, smp_entry.S, and leaf blobs.
+  (def- sk-ext-names () -> (list str)
+    (list "vnet_init" "net_poll" "vnet_reset" "csum_add" "csum_fold"
+          "sched_tick" "sched_fault" "lapic_eoi" "lapic_timer" "ipi_send"
+          "tlb_unmap" "tlb_map" "tlb_shoot" "tlb_wait" "tlb_ack"
+          "pte_encode" "obj_init" "obj_revoke_all" "cap_mint" "cap_check"
+          "smp_leaves_name"
+          "sk_aln_init_idt" "sk_aln_init_cpu_tables" "sk_aln_lapic_op"
+          "sk_aln_record_cpu_prot" "sk_aln_trap_classify" "sk_aln_fmt_trap"
+          "sk_aln_ctrl_step" "sk_aln_sync_op" "sk_aln_exec_atomic"
+          "sk_aln_sched_pre" "sk_aln_sched_unlock" "sk_aln_sched_done"
+          "sk_aln_shoot_prep" "sk2_aln_percpu_op" "sk2_aln_sched_finish"
+          "sk2_aln_ksync_op" "sk2_aln_ctx_op" "sk2_aln_net_step"
+          "sk2_aln_init_kctx" "sk2_aln_panic_fmt"
+          "hal_com1_status" "hal_poweroff" "hal_rdtsc" "hal_msr_op" "hal_bsp_op"
+          "isr_exc_tbl" "isr_misc_tbl" "kboot_syms" "kboot_uvas"
+          "kernel_pml4" "kernel_pdpt" "kernel_pd" "kernel_pd_mmio" "boot_info"
+          "memcpy" "sk_pause" "sk_spin_lock" "sk_load_cpu_hw"
+          "sk_percpu" "sk_kernel_pt0" "sk_kernel_pt2" "sk_gdt" "sk_tss" "sk_idt"
+          "sk_rsp0_stacks" "sk_irq_stacks" "sk_df_stacks" "sk_nmi_stacks"
+          "sk_st" "sk_mbox" "sk_kmem" "sk_ksync" "sk_kout" "sk_kline"
+          "sk_kfull" "sk_kipi" "sk_kctx"))
+
+  ;; Emit check_entry_flags, uart_write, panic, record_cpu_prot, cpu_init, start_timer.
+  (def- sk-init-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
+    (list ;; check_entry_flags()
+          (a/lbl "check_entry_flags")
+          (a/bs (list 156 88 72 169 0 4 4 0))                 ;; pushfq; pop rax; test $0x40400, rax
+          (a/x-je "cef_ok")
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/bs (list 49 210 49 201)) (a/x-jmp-sym (get sm "sk2_aln_ksync_op"))
+          (a/lbl "cef_ok") (a/bs (list 195))
+          ;; uart_write(s=rdi, n=rsi)
+          (a/lbl "uart_write")
+          (a/bs (list 83 85 65 84 72 137 251 72 137 245))     ;; push rbx,rbp,r12 -> rsp%16==0; rbx=s; rbp=n
+          (a/lbl "uw_lp")
+          (a/bs (list 72 133 237)) (a/x-je "uw_dn")
+          (a/x-mov-imm32 184 16)
+          (a/bs (list 72 131 253 16 72 15 66 197 73 137 196 72 41 197)) ;; r12=min(n,16); n-=r12
+          (a/lbl "uw_w")
+          (a/x-call-sym (get sm "hal_com1_status"))
+          (a/bs (list 168 32)) (a/x-jne "uw_tx")
+          (a/x-call-sym (get sm "sk_pause")) (a/x-jmp "uw_w")
+          (a/lbl "uw_tx")
+          (a/bs (list 72 137 222 76 137 225 102 186 248 3 243 110 72 137 243))
+          (a/x-jmp "uw_lp")
+          (a/lbl "uw_dn") (a/bs (list 65 92 93 91 195))
+          ;; panic(why=rdi)
+          (a/lbl "panic")
+          (a/bs (list 83 72 129 236 224 0 0 0 72 137 251))    ;; push rbx; sub $224,%rsp (rsp%16==0)
+          (a/x-mov-imm32 191 1) (a/x-call-sym (get sm "sk_spin_lock"))
+          (a/bs (list 72 137 231)) (a/x-mov-imm32 190 224)
+          (a/bs (list 72 137 218)) (a/x-mov-imm32 185 200)
+          (a/x-call-sym (get sm "sk2_aln_panic_fmt"))
+          (a/bs (list 72 133 192)) (a/x-jle "pan_po")
+          (a/bs (list 72 137 231 72 137 198)) (a/rel32 (list 232) "uart_write")
+          (a/lbl "pan_po")
+          (a/x-mov-imm32 191 1) (a/x-call-sym (get sm "hal_poweroff")) (a/bs (list 15 11))
+          ;; record_cpu_prot(c=edi)
+          (a/lbl "record_cpu_prot")
+          (a/bs (list 83 85 72 131 236 72 137 251))           ;; 2 pushes + sub $72 -> rsp%16==0; pregs[7]=56 B
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 216 73 193 224 4 73 131 200 2    ;; r8 = (c<<4)|2
+                      73 199 193 255 255 255 255))            ;; r9 = -1
+          (a/x-call-sym (get sm "sk_aln_sync_op"))
+          (a/bs (list 72 137 197 72 133 192)) (a/x-jl "rcp_ret")
+          (a/bs (list 15 32 192 72 137 4 36                   ;; pregs[0]=cr0
+                      15 32 224 72 137 68 36 8                ;; pregs[1]=cr4
+                      15 32 216 72 137 68 36 24))             ;; pregs[3]=cr3
+          (a/x-mov-imm32 191 3221225600) (a/bs (list 72 199 198 255 255 255 255))
+          (a/x-call-sym (get sm "hal_msr_op")) (a/bs (list 72 137 68 36 16)) ;; pregs[2]=EFER
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-mov-imm32 186 1) (a/bs (list 49 201))
+          (a/x-call-sym (get sm "sk2_aln_ksync_op")) (a/bs (list 72 137 68 36 32)) ;; pregs[4]=cr4_mask
+          (a/x-lea-rip-sym 72 5 (get sm "kernel_pml4")) (a/bs (list 72 137 68 36 40))
+          (a/x-lea-rip-sym 72 5 (get sm "sk_kernel_pt0")) (a/bs (list 72 139 0 72 137 68 36 48))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_percpu")) (a/x-mov-imm32 190 768)
+          (a/bs (list 72 137 226 185 56 0 0 0 73 137 216))
+          (a/x-call-sym (get sm "sk_aln_record_cpu_prot"))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 216 73 193 224 4 73 131 200 2 73 137 233))
+          (a/x-call-sym (get sm "sk_aln_sync_op"))
+          (a/lbl "rcp_ret") (a/bs (list 72 131 196 72 93 91 195))
+          ;; cpu_init(c=edi)
+          (a/lbl "cpu_init")
+          (a/bs (list 83 85 65 84 72 131 236 48 137 251))     ;; 3 pushes + sub $48 -> rsp%16==0; targs[5]=40 B
+          (a/bs (list 72 105 235 192 0 0 0))                  ;; rbp = c * 192
+          (a/x-lea-rip-sym 72 5 (get sm "sk_percpu")) (a/bs (list 72 1 197)) ;; rbp = &percpu[c]
+          (a/x-lea-rip-sym 72 61 (get sm "sk_percpu")) (a/x-mov-imm32 190 768)
+          (a/bs (list 72 137 218 72 137 233 69 49 192 69 49 201))
+          (a/x-call-sym (get sm "sk2_aln_percpu_op"))
+          ;; targs[0]=&tss[c], [1]=rsp0_top, [2]=df_top, [3]=irq_top, [4]=nmi_top
+          (a/bs (list 72 105 195 104 0 0 0)) (a/x-lea-rip-sym 76 37 (get sm "sk_tss"))
+          (a/bs (list 73 1 196 76 137 36 36))                 ;; r12 = &tss[c]; targs[0]=r12
+          (a/bs (list 72 141 67 1 72 193 224 14)) (a/x-lea-rip-sym 72 13 (get sm "sk_rsp0_stacks"))
+          (a/bs (list 72 1 200 72 137 68 36 8))
+          (a/bs (list 72 141 67 1 72 193 224 12)) (a/x-lea-rip-sym 72 13 (get sm "sk_df_stacks"))
+          (a/bs (list 72 1 200 72 137 68 36 16))
+          (a/bs (list 72 141 67 1 72 193 224 13)) (a/x-lea-rip-sym 72 13 (get sm "sk_irq_stacks"))
+          (a/bs (list 72 1 200 72 137 68 36 24))
+          (a/bs (list 72 141 67 1 72 193 224 12)) (a/x-lea-rip-sym 72 13 (get sm "sk_nmi_stacks"))
+          (a/bs (list 72 1 200 72 137 68 36 32))
+          (a/bs (list 72 137 216 72 193 224 6)) (a/x-lea-rip-sym 72 61 (get sm "sk_gdt"))
+          (a/bs (list 72 1 199)) (a/x-mov-imm32 190 64)
+          (a/bs (list 76 137 226)) (a/x-mov-imm32 185 104)
+          (a/bs (list 73 137 224 65 185 40 0 0 0))
+          (a/x-call-sym (get sm "sk_aln_init_cpu_tables"))
+          (a/bs (list 72 133 192)) (a/x-je "ci_hw")
+          (lea-ro-rdi rm "init cpu tables") (a/x-jmp "panic")
+          (a/lbl "ci_hw")
+          (a/bs (list 137 223)) (a/x-call-sym (get sm "sk_load_cpu_hw"))
+          (a/bs (list 49 255 72 137 238)) (a/x-call-sym (get sm "hal_msr_op"))
+          (a/x-mov-imm32 191 4276092928) (a/x-mov-imm32 190 4096)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 216)) (a/x-lea-rip-sym 76 13 (get sm "kernel_pml4"))
+          (a/x-call-sym (get sm "sk_aln_lapic_op"))
+          (a/bs (list 72 133 192)) (a/x-je "ci_gs")
+          (lea-ro-rdi rm "lapic_init") (a/x-jmp "panic")
+          (a/lbl "ci_gs")
+          (a/bs (list 101 76 139 4 37 0 0 0 0                 ;; mov %gs:0, %r8
+                      101 76 139 12 37 8 0 0 0))              ;; mov %gs:8, %r9
+          (a/x-lea-rip-sym 72 61 (get sm "sk_percpu")) (a/x-mov-imm32 190 768)
+          (a/bs (list 72 137 218 72 131 202 4 72 137 233))    ;; cmd=c|4, a0=paddr
+          (a/x-call-sym (get sm "sk2_aln_percpu_op"))
+          (a/bs (list 72 131 196 48 65 92 93 91 195))
+          ;; start_timer(c=edi, count=rsi, mode=rdx)
+          (a/lbl "start_timer")
+          (a/bs (list 83 85 65 84 137 251 72 137 213))        ;; rbx=c; rbp=mode
+          (a/bs (list 72 133 246)) (a/x-je "st_bad")
+          (a/bs (list 72 137 240 72 193 232 32 72 133 192)) (a/x-jne "st_bad")
+          (a/x-mov-imm32 191 4276092928) (a/bs (list 72 137 241)) (a/x-mov-imm32 190 4096)
+          (a/x-mov-imm32 186 131120) (a/x-call-sym (get sm "lapic_timer"))
+          (a/bs (list 72 133 192)) (a/x-je "st_ok")
+          (a/lbl "st_bad") (lea-ro-rdi rm "cannot start LAPIC timer") (a/x-jmp "panic")
+          (a/lbl "st_ok")
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 216 73 193 224 4 73 131 200 1 73 137 233))
+          (a/x-call-sym (get sm "sk_aln_sync_op"))
+          (a/bs (list 65 92 93 91 195))))
+
+  ;; Emit sched_step, trap_dispatch, and ap_main.
+  (def- sk-trap-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
+    ;; sched_step(f=rdi, eoi=esi, is_fault=edx, vec=rcx)
+    ;; Stack (6 pushes + sub $40 -> rsp%16==0): [0]=f, [8]=eoi, [16]=is_fault, [24]=vec, [32]=cr3
+    (list (a/lbl "sched_step")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 131 236 40
+                      72 137 60 36 137 116 36 8 137 84 36 16 72 137 76 36 24))
+          (a/bs (list 49 237 133 210)) (a/x-jne "ss_c")       ;; rbp=t0=0 if is_fault
+          (a/x-call-sym (get sm "hal_rdtsc")) (a/bs (list 72 137 197))
+          (a/lbl "ss_c")
+          (a/bs (list 101 72 139 28 37 8 0 0 0                ;; rbx = cpu_id (%gs:8)
+                      69 49 228 131 124 36 16 0)) (a/x-je "ss_lk") ;; r12 = cr2 = 0
+          (a/bs (list 15 32 208 73 137 196))                  ;; r12 = cr2
+          (a/lbl "ss_lk")
+          (a/bs (list 49 255)) (a/x-call-sym (get sm "sk_spin_lock"))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_st")) (a/x-mov-imm32 185 8192)
+          (a/bs (list 139 68 36 16 193 224 2 73 137 216 73 9 192 ;; r8 = c | (is_fault<<2)
+                      73 137 233 131 124 36 16 0)) (a/x-je "ss_pre")
+          (a/bs (list 77 137 225))                            ;; r9 = cr2
+          (a/lbl "ss_pre")
+          (a/x-call-sym (get sm "sk_aln_sched_pre"))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_st")) (a/x-mov-imm32 190 8192)
+          (a/bs (list 72 139 20 36)) (a/x-mov-imm32 185 176) (a/bs (list 73 137 216))
+          (a/bs (list 131 124 36 16 0)) (a/x-je "ss_tk")
+          (a/bs (list 76 139 76 36 24)) (a/x-call-sym (get sm "sched_fault")) (a/x-jmp "ss_ul")
+          (a/lbl "ss_tk")
+          (a/x-call-sym (get sm "sched_tick"))
+          (a/lbl "ss_ul")
+          (a/bs (list 73 137 197))                            ;; r13 = next
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_st")) (a/x-mov-imm32 185 8192)
+          (a/bs (list 77 137 232)) (a/x-lea-rip-sym 76 13 (get sm "kernel_pml4"))
+          (a/x-call-sym (get sm "sk_aln_sched_unlock"))
+          (a/bs (list 73 137 198 73 131 253 255)) (a/x-jge "ss_fin") ;; r14=cr3; next < -1 -> panic
+          (lea-ro-rdi rm "sched leaf rejected the scheduler table") (a/x-jmp "panic")
+          (a/lbl "ss_fin")
+          (a/x-lea-rip-sym 72 61 (get sm "sk_st")) (a/x-mov-imm32 190 8192)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 77 137 232 73 193 224 2 73 9 216 77 137 241)) ;; r8=(next<<2)|c; r9=cr3
+          (a/x-call-sym (get sm "sk2_aln_sched_finish"))
+          (a/bs (list 73 137 199 168 2)) (a/x-je "ss_cr3")    ;; r15 = fin
+          (a/x-mov-imm32 191 4276092928) (a/x-mov-imm32 190 4096)
+          (a/x-mov-imm32 186 65584) (a/bs (list 49 201)) (a/x-call-sym (get sm "lapic_timer"))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_percpu")) (a/x-mov-imm32 190 768)
+          (a/bs (list 72 137 218 72 131 202 16 49 201)) (a/x-call-sym (get sm "sk_aln_sched_done"))
+          (a/lbl "ss_cr3")
+          (a/bs (list 65 246 199 1)) (a/x-je "ss_eoi")
+          (a/bs (list 76 137 240 15 34 216))                  ;; mov r14, rax; mov rax, cr3
+          (a/lbl "ss_eoi")
+          (a/bs (list 131 124 36 8 0)) (a/x-je "ss_dt")
+          (a/x-mov-imm32 191 4276092928) (a/x-mov-imm32 190 4096)
+          (a/x-call-sym (get sm "lapic_eoi"))
+          (a/lbl "ss_dt")
+          (a/bs (list 49 201 131 124 36 16 0)) (a/x-jne "ss_dn")
+          (a/x-call-sym (get sm "hal_rdtsc")) (a/bs (list 72 41 232 72 137 193)) ;; dt = rdtsc - t0
+          (a/lbl "ss_dn")
+          (a/bs (list 139 68 36 16 193 224 2 72 137 218 72 9 194
+                      76 137 248 72 193 232 1 72 193 224 3 72 9 194)) ;; rdx=c|(is_fault<<2)|((fin>>1)<<3)
+          (a/x-lea-rip-sym 72 61 (get sm "sk_percpu")) (a/x-mov-imm32 190 768)
+          (a/x-call-sym (get sm "sk_aln_sched_done"))
+          (a/bs (list 72 131 196 40 65 95 65 94 65 93 65 92 93 91 195))
+          ;; trap_dispatch(f=rdi)
+          (a/lbl "trap_dispatch")
+          (a/bs (list 83 85 65 84 72 137 251))                ;; 3 pushes -> rsp%16==0; rbx=f
+          (a/rel32 (list 232) "check_entry_flags")
+          (a/bs (list 101 72 139 44 37 8 0 0 0                ;; rbp = cpu_id
+                      72 137 223)) (a/x-mov-imm32 190 176)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 232)) (a/x-call-sym (get sm "sk_aln_trap_classify"))
+          (a/x-cmp-r64-i8 72 248 1) (a/x-jne "td_6")
+          (a/bs (list 72 137 223 190 1 0 0 0 49 210 49 201))
+          (a/rel32 (list 232) "sched_step") (a/x-jmp "td_ret")
+          (a/lbl "td_6")
+          (a/x-cmp-r64-i8 72 248 6) (a/x-jne "td_2")
+          (a/x-mov-imm32 191 4276092928) (a/x-mov-imm32 190 4096)
+          (a/x-call-sym (get sm "lapic_eoi")) (a/x-jmp "td_ret")
+          (a/lbl "td_2")
+          (a/x-cmp-r64-i8 72 248 2) (a/x-jne "td_37")
+          (a/x-lea-rip-sym 72 61 (get sm "sk_mbox")) (a/x-mov-imm32 190 512)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 232)) (a/x-call-sym (get sm "sk_aln_shoot_prep"))
+          (a/bs (list 73 137 196))                            ;; r12 = seq
+          (a/x-lea-rip-sym 72 61 (get sm "sk_percpu")) (a/x-mov-imm32 190 768)
+          (a/bs (list 72 137 234 72 131 202 8 49 201 69 49 192 69 49 201))
+          (a/x-call-sym (get sm "sk2_aln_percpu_op"))
+          (a/bs (list 15 1 56))                               ;; invlpg (%rax)
+          (a/x-lea-rip-sym 72 61 (get sm "sk_mbox")) (a/x-mov-imm32 190 512)
+          (a/x-mov-imm32 186 4276092928) (a/x-mov-imm32 185 4096)
+          (a/bs (list 73 137 232 77 137 225)) (a/x-call-sym (get sm "tlb_ack")) (a/x-jmp "td_ret")
+          (a/lbl "td_37")
+          (a/x-cmp-r64-i8 72 248 3) (a/x-je "td_37do")
+          (a/x-cmp-r64-i8 72 248 7) (a/x-jne "td_4")
+          (a/lbl "td_37do")
+          (a/bs (list 73 137 196 137 239)) (a/rel32 (list 232) "record_cpu_prot")
+          (a/x-mov-imm32 191 4276092928) (a/x-mov-imm32 190 4096) (a/x-call-sym (get sm "lapic_eoi"))
+          (a/bs (list 73 131 252 7)) (a/x-jne "td_ret")
+          (a/bs (list 72 137 223 49 246 49 210 49 201))
+          (a/rel32 (list 232) "sched_step") (a/x-jmp "td_ret")
+          (a/lbl "td_4")
+          (a/x-cmp-r64-i8 72 248 4) (a/x-jne "td_5")
+          (a/bs (list 72 137 223 49 246 186 1 0 0 0 72 139 75 120)) ;; rcx = f[15]
+          (a/rel32 (list 232) "sched_step") (a/x-jmp "td_ret")
+          (a/lbl "td_5")
+          (a/x-cmp-r64-i8 72 248 5) (a/x-jne "td_ret")
+          (a/x-mov-imm32 191 1) (a/x-call-sym (get sm "sk_spin_lock"))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_kout")) (a/x-mov-imm32 190 4096)
+          (a/bs (list 72 137 218)) (a/x-mov-imm32 185 176)
+          (a/bs (list 15 32 208 73 137 192 73 137 233))       ;; r8=cr2; r9=cpu
+          (a/x-call-sym (get sm "sk_aln_fmt_trap"))
+          (a/bs (list 72 133 192)) (a/x-jle "td_5po")
+          (a/x-mov-imm32 185 4096) (a/bs (list 72 57 200 72 15 71 193 72 137 198))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_kout")) (a/rel32 (list 232) "uart_write")
+          (a/lbl "td_5po")
+          (a/x-mov-imm32 191 1) (a/x-call-sym (get sm "hal_poweroff"))
+          (a/lbl "td_ret") (a/bs (list 65 92 93 91 195))
+          ;; ap_main(apic=rdi)
+          (a/lbl "ap_main")
+          (a/bs (list 83 72 137 251))                         ;; push rbx -> rsp%16==0
+          (a/rel32 (list 232) "check_entry_flags")
+          (a/bs (list 72 133 219)) (a/x-je "ap_bad")
+          (a/x-cmp-r64-i8 72 251 4) (a/x-jb "ap_ok")
+          (a/lbl "ap_bad") (lea-ro-rdi rm "AP APIC id out of range") (a/x-jmp "panic")
+          (a/lbl "ap_ok")
+          (a/bs (list 137 223)) (a/rel32 (list 232) "cpu_init")
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 216 73 193 224 4 73 131 200 1 69 49 201))
+          (a/x-call-sym (get sm "sk_aln_sync_op"))
+          (a/lbl "ap_lp")
+          (a/bs (list 251 244 250))                           ;; sti; hlt; cli
+          (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+          (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+          (a/bs (list 73 137 216 73 193 224 4 73 131 200 1 65 185 1 0 0 0))
+          (a/x-call-sym (get sm "sk_aln_sync_op"))
+          (a/bs (list 72 133 192)) (a/x-je "ap_lp") (a/x-jl "ap_tbad")
+          (a/bs (list 137 223 72 137 198 186 2 0 0 0)) (a/rel32 (list 232) "start_timer")
+          (a/x-jmp "ap_lp")
+          (a/lbl "ap_tbad") (lea-ro-rdi rm "AP timer count out of range") (a/x-jmp "panic")))
+
+  ;; Emit exec_core_leaf(lid=rdi, a1=rsi, a2=rdx, a3=rcx, a4=r8) and exec_net_poll_loop().
+  (def- sk-leaf-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
+    (list (a/lbl "exec_core_leaf")
+          ;; Compute objs->r10, caps->r11 based on a1 != 0
+          (a/bs (list 72 133 246)) (a/x-je "ecl_km")
+          (a/x-mov-imm32 184 25166592) (a/bs (list 73 137 194)) ;; r10 = G_NET+768
+          (a/x-mov-imm32 184 25166336) (a/bs (list 73 137 195)) ;; r11 = G_NET+512
+          (a/x-jmp "ecl_d")
+          (a/lbl "ecl_km")
+          (a/x-lea-rip-sym-off 76 21 (get sm "sk_kmem") 256)    ;; r10 = kmem+256
+          (a/x-lea-rip-sym 76 29 (get sm "sk_kmem"))            ;; r11 = kmem
+          (a/lbl "ecl_d")
+          (a/bs (list 72 133 255)) (a/x-jne "ecl_1")
+          (a/x-mov-imm32 191 3489660928) (a/x-mov-imm32 190 512)
+          (a/x-mov-imm32 186 25165824) (a/x-mov-imm32 185 274432)
+          (a/x-jmp-sym (get sm "vnet_init"))
+          (a/lbl "ecl_1") (a/x-cmp-r64-i8 72 255 1) (a/x-jne "ecl_2")
+          (a/x-mov-imm32 191 3489660928) (a/x-mov-imm32 190 512)
+          (a/x-jmp-sym (get sm "vnet_reset"))
+          (a/lbl "ecl_2") (a/x-cmp-r64-i8 72 255 2) (a/x-jne "ecl_3")
+          (a/bs (list 72 131 236 8))
+          (a/x-mov-imm32 191 25165824) (a/x-mov-imm32 190 64)
+          (a/x-mov-imm32 186 60) (a/x-mov-imm32 185 8) (a/bs (list 69 49 192))
+          (a/x-call-sym (get sm "csum_add"))
+          (a/bs (list 72 137 199 72 131 196 8)) (a/x-jmp-sym (get sm "csum_fold"))
+          (a/lbl "ecl_3") (a/x-cmp-r64-i8 72 255 3) (a/x-jne "ecl_4")
+          (a/bs (list 72 137 209 72 137 242)) (a/x-mov-imm32 191 4276092928) (a/x-mov-imm32 190 4096)
+          (a/x-jmp-sym (get sm "lapic_timer"))
+          (a/lbl "ecl_4") (a/x-cmp-r64-i8 72 255 4) (a/x-jne "ecl_56")
+          (a/bs (list 72 137 209 72 137 242)) (a/x-mov-imm32 191 4276092928) (a/x-mov-imm32 190 4096)
+          (a/x-jmp-sym (get sm "ipi_send"))
+          (a/lbl "ecl_56")
+          (a/x-cmp-r64-i8 72 255 5) (a/x-je "ecl_56do")
+          (a/x-cmp-r64-i8 72 255 6) (a/x-jne "ecl_7")
+          (a/lbl "ecl_56do")
+          (a/x-cmp-r64-i8 72 254 16) (a/x-jb "ecl_56ok")
+          (lea-ro-rdi rm "exec_core_leaf dom out of range") (a/x-jmp "panic")
+          (a/lbl "ecl_56ok")
+          (a/bs (list 72 137 248 72 193 230 15)) (a/x-mov-imm32 191 16789504) ;; 0x1000000 + 0x3000
+          (a/bs (list 72 1 247)) (a/x-mov-imm32 190 4096)
+          (a/x-cmp-r64-i8 72 248 5) (a/x-je "ecl_5") (a/x-jmp-sym (get sm "tlb_unmap"))
+          (a/lbl "ecl_5") (a/x-jmp-sym (get sm "tlb_map"))
+          (a/lbl "ecl_7") (a/x-cmp-r64-i8 72 255 7) (a/x-jne "ecl_8")
+          (a/bs (list 73 137 240 73 137 209))
+          (a/x-lea-rip-sym 72 61 (get sm "sk_mbox")) (a/x-mov-imm32 190 512)
+          (a/x-mov-imm32 186 4276092928) (a/x-mov-imm32 185 4096)
+          (a/x-jmp-sym (get sm "tlb_shoot"))
+          (a/lbl "ecl_8") (a/x-cmp-r64-i8 72 255 8) (a/x-jne "ecl_9")
+          (a/bs (list 73 137 200 72 137 209 72 137 242))      ;; r8=a3, rcx=a2, rdx=a1
+          (a/x-lea-rip-sym 72 61 (get sm "sk_mbox")) (a/x-mov-imm32 190 512)
+          (a/x-jmp-sym (get sm "tlb_wait"))
+          (a/lbl "ecl_9") (a/x-cmp-r64-i8 72 255 9) (a/x-jne "ecl_10")
+          (a/bs (list 72 137 247 72 137 214 72 137 202)) (a/x-jmp-sym (get sm "pte_encode"))
+          (a/lbl "ecl_10") (a/x-cmp-r64-i8 72 255 10) (a/x-jne "ecl_11")
+          (a/bs (list 76 137 215)) (a/x-mov-imm32 190 128) (a/x-jmp-sym (get sm "obj_init"))
+          (a/lbl "ecl_11") (a/x-cmp-r64-i8 72 255 11) (a/x-jne "ecl_12")
+          (a/bs (list 76 137 215)) (a/x-mov-imm32 190 128) (a/x-jmp-sym (get sm "obj_revoke_all"))
+          (a/lbl "ecl_12") (a/x-cmp-r64-i8 72 255 12) (a/x-jne "ecl_13")
+          (a/bs (list 73 137 208 73 137 201 76 137 223 76 137 210))
+          (a/x-mov-imm32 190 256) (a/x-mov-imm32 185 128) (a/x-jmp-sym (get sm "cap_mint"))
+          (a/lbl "ecl_13") (a/x-cmp-r64-i8 72 255 13) (a/x-jne "ecl_m1")
+          (a/bs (list 73 137 208 73 137 201 76 137 223 76 137 210))
+          (a/x-mov-imm32 190 256) (a/x-mov-imm32 185 128) (a/x-jmp-sym (get sm "cap_check"))
+          (a/lbl "ecl_m1") (a/bs (list 72 199 192 255 255 255 255 195))
+          ;; exec_net_poll_loop()
+          (a/lbl "exec_net_poll_loop")
+          (a/bs (list 83 85 65 84))                           ;; 3 pushes -> rsp%16==0
+          (a/x-lea-rip-sym 72 61 (get sm "sk_kctx")) (a/x-mov-imm32 190 1088)
+          (a/bs (list 49 210 49 201 69 49 192 69 49 201))
+          (a/x-call-sym (get sm "sk2_aln_ctx_op"))
+          (a/lbl "npl_lp")
+          (a/x-call-sym (get sm "hal_rdtsc")) (a/bs (list 72 137 195)) ;; rbx = t0
+          (a/x-mov-imm32 191 3489660928) (a/x-mov-imm32 190 512)
+          (a/x-mov-imm32 186 25165824) (a/x-mov-imm32 185 274432) (a/bs (list 65 184 32 0 0 0))
+          (a/x-call-sym (get sm "net_poll"))
+          (a/bs (list 72 137 197 72 133 192)) (a/x-jl "npl_ret")       ;; rbp = n
+          (a/bs (list 69 49 228 72 133 192)) (a/x-jle "npl_st")
+          (a/x-call-sym (get sm "hal_rdtsc")) (a/bs (list 72 41 216 73 137 196)) ;; r12 = dt
+          (a/lbl "npl_st")
+          (a/x-lea-rip-sym 72 61 (get sm "sk_kctx")) (a/x-mov-imm32 190 1088)
+          (a/x-mov-imm32 186 25165824) (a/x-mov-imm32 185 274432)
+          (a/bs (list 73 137 232 77 137 225)) (a/x-call-sym (get sm "sk2_aln_net_step"))
+          (a/bs (list 72 133 192)) (a/x-je "npl_ps")
+          (a/x-lea-rip-sym-off 72 5 (get sm "sk_kctx") 448) (a/bs (list 72 139 0)) (a/x-jmp "npl_ret")
+          (a/lbl "npl_ps")
+          (a/bs (list 72 133 237)) (a/x-jne "npl_lp")
+          (a/x-call-sym (get sm "sk_pause")) (a/x-jmp "npl_lp")
+          (a/lbl "npl_ret") (a/bs (list 65 92 93 91 195))))
+
+  ;; Emit stack store of one {ptr, size} pair into bufs[idx] at [rsp + idx*16].
+  (def- set-buf-sym ((sm (map str i64)) (idx i64) (sym str) (sz i64)) -> (list any)
+    (let ((disp (fx* idx 16)))
+      (list (a/x-lea-rip-sym 72 5 (get sm sym))
+            (cat (a/bs (list 72 137 132 36)) (a/u32le disp))
+            (cat (a/bs (list 72 199 132 36)) (a/u32le (fx+ disp 8)) (a/u32le sz)))))
+
+  ;; Emit stack store of one constant physical address {addr, size} into bufs[idx].
+  (def- set-buf-addr ((idx i64) (addr i64) (sz i64)) -> (list any)
+    (let ((disp (fx* idx 16)))
+      (list (a/x-mov-imm32 184 addr)
+            (cat (a/bs (list 72 137 132 36)) (a/u32le disp))
+            (cat (a/bs (list 72 199 132 36)) (a/u32le (fx+ disp 8)) (a/u32le sz)))))
+
+  ;; Emit sk_run_bsp() setup + bufs[18] table + main dispatch loop + kernel_main().
+  (def- sk-bsp-insns ((rm (map str i64)) (sm (map str i64))) -> (list any)
+    ;; Stack (sub $312, %rsp; rsp%16==0 after entry rsp%16==8 -> wait: sk_run_bsp called/jumped):
+    ;; Push rbx,rbp,r12,r13 (4 pushes) + sub $312 -> rsp%16==0! [0..288)=bufs[18], [288..304)=rep insb tmp
+    (append
+      (list (a/lbl "sk_run_bsp")
+            (a/bs (list 83 85 65 84 65 85 72 129 236 56 1 0 0)))
+      (set-buf-sym sm 0 "sk_kout" 4096)
+      (set-buf-sym sm 1 "sk_st" 8192)
+      (set-buf-sym sm 2 "sk_percpu" 768)
+      (set-buf-addr 3 16777216 528384)
+      (set-buf-addr 4 25165824 274432)
+      (set-buf-addr 5 4276092928 4096)
+      (set-buf-sym sm 6 "sk_kernel_pt0" 4096)
+      (set-buf-sym sm 7 "sk_kernel_pt2" 4096)
+      (set-buf-sym sm 8 "kernel_pd" 4096)
+      (set-buf-sym sm 9 "kernel_pd_mmio" 4096)
+      (set-buf-sym sm 10 "sk_idt" 4096)
+      (set-buf-sym sm 11 "sk_tss" 416)
+      (set-buf-sym sm 12 "sk_mbox" 512)
+      (set-buf-sym sm 13 "sk_kfull" 4096)
+      (set-buf-sym sm 14 "sk_kipi" 4096)
+      (set-buf-sym sm 15 "sk_kline" 256)
+      (set-buf-addr 16 4096 24576)
+      (set-buf-sym sm 17 "sk_kmem" 384)
+      (list (a/x-lea-rip-sym 76 37 (get sm "sk_kctx"))       ;; r12 = &sk_kctx
+            (a/bs (list 49 219 49 237))                      ;; rbx=b0=0; rbp=b1=0
+            (a/lbl "bsp_lp")
+            (a/bs (list 76 137 231)) (a/x-mov-imm32 190 1088)
+            (a/bs (list 72 137 216 72 193 224 4 72 139 20 4 72 139 76 4 8    ;; rdx,rcx=bufs[b0]
+                        72 137 232 72 193 224 4 76 139 4 4 76 139 76 4 8))   ;; r8,r9=bufs[b1]
+            (a/x-call-sym (get sm "sk_aln_ctrl_step"))
+            (a/bs (list 72 133 192)) (a/x-je "bsp_st")
+            (lea-ro-rdi rm "ctrl_step") (a/x-jmp "panic")
+            (a/lbl "bsp_st")
+            (cat (a/bs (list 73 139 156 36)) (a/u32le 392))  ;; rbx = kctx[49]
+            (a/x-cmp-r64-i8 72 251 17) (a/x-jb "bsp_b1") (a/bs (list 49 219))
+            (a/lbl "bsp_b1")
+            (cat (a/bs (list 73 139 172 36)) (a/u32le 400))  ;; rbp = kctx[50]
+            (a/x-cmp-r64-i8 72 253 17) (a/x-jb "bsp_hal") (a/bs (list 49 237))
+            (a/lbl "bsp_hal")
+            (a/bs (list 76 137 231)) (a/x-mov-imm32 190 1088)
+            (a/x-call-sym (get sm "hal_bsp_op"))
+            (a/x-cmp-r64-i8 72 248 1) (a/x-je "bsp_lp")
+            (a/x-cmp-r64-i8 72 248 2) (a/x-jne "bsp_ops")
+            ;; hrc == 2: rep insb 2 bytes on 0x3f8
+            (cat (a/bs (list 72 141 188 36)) (a/u32le 288))
+            (a/bs (list 185 2 0 0 0 102 186 248 3 243 108))
+            (cat (a/bs (list 73 199 132 36)) (a/u32le 448) (a/u32le 0))
+            (a/x-jmp "bsp_lp")
+            (a/lbl "bsp_ops")
+            (cat (a/bs (list 73 139 132 36)) (a/u32le 384))  ;; rax = op = kctx[48]
+            (cat (a/bs (list 77 139 172 36)) (a/u32le 408))  ;; r13 = a0 = kctx[51]
+            (a/x-cmp-r64-i8 72 248 2) (a/x-jne "bsp_o5")
+            (a/x-mov-imm32 184 4096) (a/bs (list 73 57 197 76 15 71 232 76 137 238))
+            (a/x-lea-rip-sym 72 61 (get sm "sk_kout")) (a/rel32 (list 232) "uart_write")
+            (a/bs (list 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o5") (a/x-cmp-r64-i8 72 248 5) (a/x-jne "bsp_o7")
+            (a/x-mov-imm32 191 1) (a/x-call-sym (get sm "sk_spin_lock"))
+            (a/x-mov-imm32 184 4096) (a/bs (list 73 57 197 76 15 71 232 76 137 238))
+            (a/x-lea-rip-sym 72 61 (get sm "sk_kout")) (a/rel32 (list 232) "uart_write")
+            (a/x-mov-imm32 191 1) (a/x-call-sym (get sm "hal_poweroff"))
+            (a/lbl "bsp_o7") (a/x-cmp-r64-i8 72 248 7) (a/x-jne "bsp_o8")
+            (a/x-call-sym (get sm "sk_pause")) (a/bs (list 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o8") (a/x-cmp-r64-i8 72 248 8) (a/x-jne "bsp_o10")
+            (a/bs (list 251 244 250 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o10") (a/x-cmp-r64-i8 72 248 10) (a/x-jne "bsp_o11")
+            (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+            (a/x-mov-imm32 186 2) (a/bs (list 76 137 233)) (a/x-call-sym (get sm "sk2_aln_ksync_op"))
+            (a/bs (list 15 32 224 72 137 193 72 129 225 127 255 255 255
+                        15 34 225 15 34 224))                ;; cr4 &= ~0x80; cr4 = old
+            (a/x-lea-rip-sym 72 5 (get sm "kernel_pml4")) (a/bs (list 15 34 216 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o11") (a/x-cmp-r64-i8 72 248 11) (a/x-jne "bsp_o12")
+            (a/bs (list 49 255)) (a/rel32 (list 232) "cpu_init")
+            (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+            (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+            (a/bs (list 65 184 1 0 0 0 69 49 201)) (a/x-call-sym (get sm "sk_aln_sync_op"))
+            (a/bs (list 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o12") (a/x-cmp-r64-i8 72 248 12) (a/x-jne "bsp_o13")
+            (a/bs (list 49 255)) (a/rel32 (list 232) "record_cpu_prot")
+            (a/x-lea-rip-sym 72 61 (get sm "sk_kctx")) (a/x-mov-imm32 190 1088) (a/x-mov-imm32 186 1)
+            (a/x-lea-rip-sym 72 5 (get sm "kernel_pml4")) (a/bs (list 72 139 8))
+            (a/x-lea-rip-sym 72 5 (get sm "kernel_pdpt"))
+            (a/bs (list 76 139 0 76 139 72 24))
+            (a/x-call-sym (get sm "sk2_aln_ctx_op")) (a/bs (list 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o13") (a/x-cmp-r64-i8 72 248 13) (a/x-jne "bsp_o14")
+            (a/bs (list 15 32 224)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o14") (a/x-cmp-r64-i8 72 248 14) (a/x-jne "bsp_o15")
+            (a/bs (list 49 255 76 137 238 186 3 0 0 0)) (a/rel32 (list 232) "start_timer")
+            (a/bs (list 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o15") (a/x-cmp-r64-i8 72 248 15) (a/x-jne "bsp_o16")
+            (a/bs (list 77 133 237)) (a/x-je "bsp_o15u")
+            (a/bs (list 49 255)) (a/x-call-sym (get sm "sk_spin_lock"))
+            (a/bs (list 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o15u")
+            (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+            (a/x-lea-rip-sym 72 21 (get sm "sk_percpu")) (a/x-mov-imm32 185 768)
+            (a/bs (list 69 49 192 69 49 201)) (a/x-call-sym (get sm "sk_aln_sync_op"))
+            (a/bs (list 49 192)) (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o16") (a/x-cmp-r64-i8 72 248 16) (a/x-jne "bsp_o17")
+            (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+            (a/x-mov-imm32 186 3) (a/bs (list 76 137 233)) (a/x-call-sym (get sm "sk2_aln_ksync_op"))
+            (a/bs (list 72 193 224 4 72 139 20 4 72 139 76 4 8))
+            (a/x-lea-rip-sym 72 61 (get sm "sk_ksync")) (a/x-mov-imm32 190 64)
+            (a/bs (list 77 137 224 65 185 64 4 0 0)) (a/x-call-sym (get sm "sk_aln_exec_atomic"))
+            (a/bs (list 72 133 192)) (a/x-je "bsp_lp")
+            (lea-ro-rdi rm "exec_atomic") (a/x-jmp "panic")
+            (a/lbl "bsp_o17") (a/x-cmp-r64-i8 72 248 17) (a/x-jne "bsp_o18")
+            (a/bs (list 76 137 239))
+            (cat (a/bs (list 73 139 180 36)) (a/u32le 416))
+            (cat (a/bs (list 73 139 148 36)) (a/u32le 424))
+            (cat (a/bs (list 73 139 140 36)) (a/u32le 432))
+            (cat (a/bs (list 77 139 132 36)) (a/u32le 440))
+            (a/rel32 (list 232) "exec_core_leaf") (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o18") (a/x-cmp-r64-i8 72 248 18) (a/x-jne "bsp_o19")
+            (a/rel32 (list 232) "exec_net_poll_loop") (a/x-jmp "bsp_wr")
+            (a/lbl "bsp_o19") (a/x-cmp-r64-i8 72 248 19) (a/x-jne "bsp_z")
+            (a/bs (list 205 2))
+            (a/lbl "bsp_z") (a/bs (list 49 192))
+            (a/lbl "bsp_wr")
+            (cat (a/bs (list 73 137 132 36)) (a/u32le 448)) (a/x-jmp "bsp_lp")
+            ;; kernel_main()
+            (a/lbl "kernel_main")
+            (a/bs (list 72 131 236 72))                      ;; sub $72,%rsp (rsp%16==0; misc[7]=56 B)
+            (a/rel32 (list 232) "check_entry_flags")
+            (a/x-lea-rip-sym 72 61 (get sm "sk_idt")) (a/x-mov-imm32 190 4096)
+            (a/x-lea-rip-sym 72 21 (get sm "isr_exc_tbl")) (a/x-mov-imm32 185 256)
+            (a/x-lea-rip-sym 76 5 (get sm "isr_misc_tbl")) (a/bs (list 65 185 40 0 0 0))
+            (a/x-call-sym (get sm "sk_aln_init_idt"))
+            (a/bs (list 72 133 192)) (a/x-je "km_m")
+            (lea-ro-rdi rm "init IDT") (a/x-jmp "panic")
+            (a/lbl "km_m")
+            (a/x-lea-rip-sym 72 5 (get sm "sk_kernel_pt0")) (a/bs (list 72 137 4 36))
+            (a/x-lea-rip-sym 72 5 (get sm "sk_kernel_pt2")) (a/bs (list 72 137 68 36 8))
+            (a/x-lea-rip-sym-off 72 5 (get sm "sk_nmi_stacks") 4096) (a/bs (list 72 137 68 36 16))
+            (a/x-lea-rip-sym 72 5 (get sm "kernel_pdpt"))
+            (a/bs (list 72 139 8 72 137 76 36 24 72 139 72 24 72 137 76 36 32))
+            (a/x-lea-rip-sym 72 5 (get sm "smp_leaves_name"))
+            (a/bs (list 128 56 97 15 148 192 15 182 192 72 137 68 36 40))
+            (a/sym-rel (list 139 5) (get sm "boot_info") 2 -4) (a/bs (list 72 137 68 36 48))
+            (a/x-lea-rip-sym 72 61 (get sm "sk_kctx")) (a/x-mov-imm32 190 1088)
+            (a/x-lea-rip-sym 72 21 (get sm "kboot_syms")) (a/x-mov-imm32 185 80)
+            (a/bs (list 73 137 224 65 185 56 0 0 0)) (a/x-call-sym (get sm "sk2_aln_init_kctx"))
+            (a/x-lea-rip-sym-off 72 61 (get sm "sk_kctx") 592)
+            (a/x-lea-rip-sym 72 53 (get sm "kboot_uvas")) (a/x-mov-imm32 186 56)
+            (a/x-call-sym (get sm "memcpy"))
+            (a/rel32 (list 232) "sk_run_bsp") (a/bs (list 15 11)))))
+
+  ;; Emit smp-kcore.o: full Ring-0 SMP kernel runtime linked with smp_kernel.c.
+  (def emit-smp-kcore-obj ((out-path str)) -> bool !fs
+    (let* ((ext (sk-ext-names))
+           (sm (a/build-sym-map ext 2 (map)))
+           (ro-pr (a/build-rodata
+                    (list "init cpu tables" "lapic_init" "cannot start LAPIC timer"
+                          "sched leaf rejected the scheduler table"
+                          "AP APIC id out of range" "AP timer count out of range"
+                          "exec_core_leaf dom out of range" "ctrl_step"
+                          "exec_atomic" "init IDT")))
+           (ro (str (at ro-pr 0)))
+           (rm (at ro-pr 1))
+           (insns (append (sk-init-insns rm sm)
+                          (sk-trap-insns rm sm)
+                          (sk-leaf-insns rm sm)
+                          (sk-bsp-insns rm sm)))
+           (lnk (a/asm-link insns))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (exps (list "trap_dispatch" "ap_main" "kernel_main"))
+           (s0 (list (vec "" 0 3 2 0 0) (vec "" 0 0 0 0 0)))
+           (syms (reverse (a/push-exp-syms exps (at lnk 2) (len tx) (a/push-ext-syms ext s0)))))
+      (a/write-elf-obj out-path tx ro 0 1 rt syms 2))))
