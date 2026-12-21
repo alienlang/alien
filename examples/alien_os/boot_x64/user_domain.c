@@ -206,6 +206,10 @@ static int load(unsigned pid, unsigned roles, uint64_t arg) {
     }
     int64_t icnt = ud_aln_load_rx_protect((uint8_t *)table[pid][3], sizeof(table[0][3]),
                                           (uint8_t *)kernel_pt, sizeof kernel_pt, pbuf, sizeof pbuf);
+    if (icnt < 0) {
+        release_pages(pid);
+        return 0;
+    }
     for (int64_t i = 0; i < icnt; ++i) {
         uint64_t pa;
         memcpy(&pa, pbuf + (size_t)i * 8, sizeof pa);

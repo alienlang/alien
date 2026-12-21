@@ -95,7 +95,7 @@
 
     ;; Compute reflected IEEE 802.3 CRC-32 over buf[off..off+n) using table in st[48..1072).
     (def afs_aln_crc32_at ((buf (slice u8)) (st (slice u8)) (off i64) (n i64)) -> i64
-      (if (or (< off 0) (< n 0) (> (+ off n) (len buf)) (< (len st) 2096)) (return 0))
+      (if (or (< off 0) (< n 0) (> off (len buf)) (> n (- (len buf) off)) (< (len st) 2096)) (return 0))
       (let* ((crc i64 4294967295)
              (i i64 0))
         (while (< i n)
@@ -106,7 +106,7 @@
 
     ;; Compute reflected IEEE 802.3 CRC-32 over st[off..off+n) using st[48..1072) without slice aliasing.
     (def afs_aln_crc32_in ((st (slice u8)) (off i64) (n i64)) -> i64
-      (if (or (< off 0) (< n 0) (> (+ off n) (len st)) (< (len st) 2096)) (return 0))
+      (if (or (< off 0) (< n 0) (> off (len st)) (> n (- (len st) off)) (< (len st) 2096)) (return 0))
       (let* ((crc i64 4294967295)
              (i i64 0))
         (while (< i n)
@@ -128,10 +128,10 @@
 
     ;; Return 1 iff buf[off..off+n) are all zero bytes.
     (def afs_aln_zero_bytes ((buf (slice u8)) (off i64) (n i64)) -> i64
-      (if (or (< off 0) (< n 0) (> (+ off n) (len buf))) (return 0))
+      (if (or (< off 0) (< n 0) (> off (len buf)) (> n (- (len buf) off))) (return 0))
       (let* ((i i64 off)
              (end i64 (+ off n)))
-        (while (<= (+ i 8) end)
+        (while (>= (- end i) 8)
           (if (!= (load-u64 buf i) 0) (return 0))
           (set! i (+ i 8)))
         (while (< i end)
@@ -152,7 +152,7 @@
 
     ;; Return 1 iff key[off..off+klen) is a valid 1..32B AlienFS key (portable chars, not "." or "..").
     (def afs_aln_valid_key ((buf (slice u8)) (off i64) (klen i64)) -> i64
-      (if (or (< off 0) (<= klen 0) (> klen 32) (> (+ off klen) (len buf))) (return 0))
+      (if (or (< off 0) (<= klen 0) (> klen 32) (> off (len buf)) (> klen (- (len buf) off))) (return 0))
       (if (and (= (at buf off) 46)
                (or (= klen 1) (and (= klen 2) (= (at buf (+ off 1)) 46))))
         (return 0))
@@ -168,7 +168,7 @@
 
     ;; Return 1 iff buf[off..off+512) is a structurally valid AlienFS v1 log record for `sector`.
     (def afs_aln_valid_record_at ((buf (slice u8)) (off i64) (sector i64)) -> i64
-      (if (or (< off 0) (> (+ off 512) (len buf))) (return 0))
+      (if (or (< off 0) (< (len buf) 512) (> off (- (len buf) 512))) (return 0))
       (let* ((klen i64 (at buf (+ off 9)))
              (vlen i64 (bit-or (at buf (+ off 10)) (shl (at buf (+ off 11)) 8)))
              (op i64 (at buf (+ off 8)))
@@ -186,7 +186,7 @@
 (def xa-boot-afs-tbl-src ()
   '(;; Compute 8-bit FNV-1a key tag over buf[off..off+klen).
     (def afs_aln_key_tag ((buf (slice u8)) (off i64) (klen i64)) -> i64
-      (if (or (< off 0) (< klen 0) (> (+ off klen) (len buf))) (return 0))
+      (if (or (< off 0) (< klen 0) (> off (len buf)) (> klen (- (len buf) off))) (return 0))
       (let* ((h i64 2166136261)
              (i i64 0))
         (while (< i klen)
@@ -261,7 +261,7 @@
 
     ;; Mutate one checked ELF field in buf for fault id 0..15 matching enum elf_fault.
     (def ud_aln_mutate_elf ((buf (slice u8 mut)) (fault i64) (phoff i64) (size i64)) -> i64
-      (if (or (< (len buf) 176) (< phoff 64) (> (+ phoff 112) (len buf))) (return -1))
+      (if (or (< (len buf) 176) (< phoff 64) (> phoff (- (len buf) 112))) (return -1))
       (let* ((p0 i64 phoff)
              (p1 i64 (+ phoff 56)))
         (if (= fault 0) (put-u64! buf (+ p0 40) -1))
@@ -438,7 +438,7 @@
                  (ist_byte i64 (at idt (+ (shl v 4) 4)))
                  (tss_ist i64 (load-u64 tss (+ 36 (shl i 3)))))
             (if (or (!= ist_byte (+ i 1)) (!= tss_ist top)
-                    (!= (bit-and top 15) 0) (u< top (+ prior 4096)))
+                    (!= (bit-and top 15) 0) (u< top prior) (u< (- top prior) 4096))
               (return 0))
             (set! prior top))
           (set! i (+ i 1)))
@@ -554,7 +554,7 @@
 (def xa-boot-ud-proc-src ()
   '(;; Find active capability slot 0..7 with handle h starting at procs[cbase..cbase+256); -1 if absent.
     (def ud_aln_cap_find_at ((procs (slice u8)) (cbase i64) (h i64)) -> i64
-      (if (or (< cbase 0) (> (+ cbase 256) (len procs))) (return -1))
+      (if (or (< cbase 0) (< (len procs) 256) (> cbase (- (len procs) 256))) (return -1))
       (let* ((i i64 0))
         (while (< i 8)
           (let* ((slot i64 (+ cbase (shl i 5))))
@@ -565,7 +565,7 @@
 
     ;; Revoke target_h (>= 2) and transitive descendants in procs[cbase..cbase+256).
     (def ud_aln_cap_revoke_at ((procs (slice u8 mut)) (cbase i64) (parent_h i64) (target_h i64)) -> i64
-      (if (or (< cbase 0) (> (+ cbase 256) (len procs)) (u< target_h 2)) (return -13))
+      (if (u< target_h 2) (return -13))
       (let* ((ci i64 (call-leaf ud_aln_cap_find_at procs cbase target_h)))
         (if (< ci 0) (return -13))
         (let* ((ai i64 (call-leaf ud_aln_cap_find_at procs cbase (load-u64 procs (+ (+ cbase (shl ci 5)) 8))))
@@ -765,7 +765,7 @@
 
     ;; Zero every allocated frame in pages[262144] and copy ELF segment bytes per pbuf[1024..) descriptors.
     (def ud_aln_load_copy_pages ((pages (slice u8 mut)) (elf (slice u8)) (pbuf (slice u8))) -> i64
-      (if (or (< (len pages) 262144) (< (len pbuf) 2048)) (return -1))
+      (if (or (< (len pages) 262144) (< (len elf) 0) (< (len pbuf) 2048)) (return -1))
       (let* ((nd i64 (load-u64 pbuf 984))
              (d i64 0))
         (if (or (< nd 0) (> nd 33)) (return -1))
@@ -778,7 +778,9 @@
                  (take i64 (bit-and (shr pk 24) 65535))
                  (pbase i64 (shl fi 12))
                  (j i64 0))
-            (if (or (>= fi 64) (> (+ poff take) 4096) (u> (+ foff take) (len elf))) (return -1))
+            (if (or (>= fi 64) (> (+ poff take) 4096)
+                    (u> foff (len elf)) (u> take (- (len elf) foff)))
+              (return -1))
             (while (< j 4096) (put-u64! pages (+ pbase j) 0) (set! j (+ j 8)))
             (set! j 0)
             (while (< j take) (put! pages (+ (+ pbase poff) j) (at elf (+ foff j))) (set! j (+ j 1))))
