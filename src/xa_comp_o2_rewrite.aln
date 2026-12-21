@@ -2899,28 +2899,34 @@
                   (put sar-m (xa-air-v-op-arg1 (car as)) t) sar-m)))
       (xa-air-sf-ss3-scan iv (fx+ i 1) n vt dm1 sm1))))
 
-;; Walk blocks rewriting `select-sar3` patterns in O(I), threading lazy `fit61` cache `fc`.
+;; Walk blocks rewriting `select-sar3` patterns in O(I), threading lazy `fit61` cache `fc` (zero-alloc skip when no `i64 l.select`).
 (def- xa-air-sf-ss3-blks (fn (blks vec) (b i64) (nb i64) vt fc (tid i64) sub-m acc chg)
   (if (fx>= b nb) (list (if chg (xa-air-list-to-vec (reverse acc)) blks) chg sub-m)
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
-           (sc (xa-air-sf-ss3-scan iv 0 ni vt (map) (map))))
-      (if (fx= (map-len (cdr sc)) 0)
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
+      (if (not (xa-air-sf-ss3-blk-has-sel-p iv 0 ni))
         (xa-air-sf-ss3-blks fn blks (fx+ b 1) nb vt fc tid sub-m (cons blk acc) chg)
-        (let ((r (xa-air-sf-ss3-rw-iv iv 0 ni (car sc) (cdr sc) fn blks nb vt fc tid (map) sub-m nil nil)))
-          (xa-air-sf-ss3-blks fn blks (fx+ b 1) nb vt (nth 4 r) (nth 1 r) (nth 3 r)
-            (cons (if (nth 2 r) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk) acc)
-            (or chg (nth 2 r))))))))
+        (let ((sc (xa-air-sf-ss3-scan iv 0 ni vt (map) (map))))
+          (if (fx= (map-len (cdr sc)) 0)
+            (xa-air-sf-ss3-blks fn blks (fx+ b 1) nb vt fc tid sub-m (cons blk acc) chg)
+            (let ((r (xa-air-sf-ss3-rw-iv iv 0 ni (car sc) (cdr sc) fn blks nb vt fc tid (map) sub-m nil nil)))
+              (xa-air-sf-ss3-blks fn blks (fx+ b 1) nb vt (nth 4 r) (nth 1 r) (nth 3 r)
+                (cons (if (nth 2 r) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk) acc)
+                (or chg (nth 2 r))))))))))
 
-;; Factor wrap-free `(l.sar (l.select c (l.sub (l.shl x 3) 8*K) 8*C) 3)` and narrow `(l.trunc i32/16/8 (l.sar (l.shl x k) k))`.
+;; Factor wrap-free `(l.sar (l.select c (l.sub (l.shl x 3) 8*K) 8*C) 3)` and narrow `(l.trunc i32/16/8 (l.sar (l.shl x k) k))` (-O2 only).
 (def xa-air-opt-sf-sel-sar3-fn (fn)
-  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
-    (if (fx< nb 2) fn
-      (let* ((fc0 (list (map) 'uninit 'uninit 'uninit))
-             (r (xa-air-sf-ss3-blks fn blks 0 nb (xa-air-fn-valtbl fn) fc0 0 (map) nil nil))
-             (b1 (nth 0 r)) (sm (nth 2 r))
-             (b2 (if (fx= (map-len sm) 0) b1 (xa-air-opt-apply-subst-blks b1 0 (vec-len b1) sm nil)))
-             (tr (xa-air-sf-tsh-apply b2 nb)))
-        (if (and (not (nth 1 r)) (not (cdr tr))) fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (car tr))))))))
+  (let* ((at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (or (fx< nb 2) (not (xa-air-opt-loop-enabled-p fn))
+            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact"))
+      fn
+      (let ((m (xa-air-sf-ss3-mask-blks blks 0 nb 0)))
+        (if (fx= m 0) fn
+          (let* ((r (if (fx= (fxand m 1) 0) (list blks nil (map))
+                      (xa-air-sf-ss3-blks fn blks 0 nb (xa-air-fn-valtbl fn) (list (map) 'uninit 'uninit 'uninit) 0 (map) nil nil)))
+                 (b1 (nth 0 r)) (sm (nth 2 r))
+                 (b2 (if (fx= (map-len sm) 0) b1 (xa-air-opt-apply-subst-blks b1 0 (vec-len b1) sm nil)))
+                 (tr (if (fx= (fxand m 2) 0) (cons b2 nil) (xa-air-sf-tsh-apply b2 nb))))
+            (if (and (not (nth 1 r)) (not (cdr tr))) fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (car tr))))))))))
 
 ;; Record non-neg `i64` mask, tag-7 mask, `i32` sext, `nil` const, and boolean `(l.select cond t-val nil)` facts in `sub-m`.
 (def xa-air-ipa-ub-scan-sm1 ((op str) d0 (al i64) as vt sm0)
