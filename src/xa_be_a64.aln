@@ -1999,7 +1999,7 @@
   (let* ((cinfo (xa-be-a64-layout-code-fixpoint code-forms 0 0))
          (text-lbls (nth 1 cinfo))
          (wcode (nth 2 cinfo))
-         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
+         (resolved-globals (xa-obj-apply-hidden tgt-desc (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil)))
          (root-offs (if (and gc-sec-p (not apple-p))
                       (i64-vec-from-list
                         (xa-macho-sort-ints-asc
