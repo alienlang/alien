@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Regression tests for general-purpose AIR-L optimizations:
 ;;;   1. uiv2 + ipa-ub unboxing of multi-latch loop-carried fixnums (including negative end8/ocap guards).
-;;;   2. Mode 3C bounded-index LUT preheader BCE (K + (x >>> 49) and K + (x & M) with K + M > 65536),
+;;;   2. Mode 3C bounded-index LUT preheader BCE (K + (x >>> 50) and K + (x & M) with u <= 32768),
 ;;;      plus exact off-by-one OOB trap preservation on undersized vectors.
 ;;;   3. Signed i32-vec-set boundary traps (2147483647/-2147483648 pass; 2147483648/-2147483649 trap).
 ;;;   4. x > 0 => x - 1 >= 0 fit61 subtraction + 61-bit wraparound parity and (!i32-vec 7168) parity.
@@ -57,13 +57,13 @@
     "           (ocap (fx- (u8-vec-len out) 328))\n"
     "           ((o1 !u8-vec) (inf-like! src 0 (fx- (len src) 8) out 0 ocap t1)))\n"
     "      (fx+ (u8-vec-ref o1 0) (fx+ (u8-vec-ref o1 1) (u8-vec-ref o1 2)))))\n"
-    "  ;; 2. Mode 3C >65536 LUT BCE: w[38148 + (hash >>> 49)] (umax=70915) and w[103684 + (x & 8191)] (umax=111875).\n"
+    "  ;; 2. Mode 3C LUT BCE (u <= 32768): w[15108 + (hash >>> 50)] (umax=31491) and w[16384 + (x & 8191)] (umax=24575).\n"
     "  (def- lut-scan! ((s str) (w !i32-vec) (i i64) (lim i64)) -> !i32-vec\n"
     "    (if (or (fx< i 0) (fx>= i lim))\n"
     "      w\n"
     "      (let* ((w64 (bytes-u64-at s i))\n"
-    "             (h5 (fx+ 38148 (u64-fx-m (u64-shr (u64* (u64-and w64 1099511627775) (u64 704602925438635313)) 49) 32767)))\n"
-    "             (h3 (fx+ 103684 (fxand (fx* (fxand (u64-fx-m w64 16777215) 16777215) 2654435761) 8191)))\n"
+    "             (h5 (fx+ 15108 (u64-fx-m (u64-shr (u64* (u64-and w64 1099511627775) (u64 704602925438635313)) 50) 16383)))\n"
+    "             (h3 (fx+ 16384 (fxand (fx* (fxand (u64-fx-m w64 16777215) 16777215) 2654435761) 8191)))\n"
     "             (c5 (i32-vec-ref w h5))\n"
     "             ((w1 !i32-vec) (i32-vec-set w h5 (fxand (fx+ i 1) 134217727)))\n"
     "             ((w2 !i32-vec) (i32-vec-set w1 h3 (fxand (fx+ i 2) 134217727)))\n"
@@ -83,7 +83,7 @@
     "      (i32-vec-ref w 0)))\n"
     "  (def trap-lut-oob () -> i64\n"
     "    (let* ((s \"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789\")\n"
-    "           ((w !i32-vec) (lut-scan! s (i32-vec-make 70915 0) 0 16)))\n"
+    "           ((w !i32-vec) (lut-scan! s (i32-vec-make 16384 0) 0 16)))\n"
     "      (i32-vec-ref w 0)))\n"
     "  (def trap-i32-hi () -> i64 (store-i32 2147483648))\n"
     "  (def trap-i32-lo () -> i64 (store-i32 -2147483649))\n"
@@ -95,20 +95,30 @@
     "    (let* (((w !i32-vec) (i32-vec-set (i32-vec-make 4 0) 0 -2147483648))\n"
     "           ((w1 !i32-vec) (i32-vec-set w 1 (fx- (i32-vec-ref w 0) 1))))\n"
     "      (i32-vec-ref w1 1)))\n"
+    "  ;; 6. LICM-hoisted 60-bit masked bit-buffer loop (exercises xa-air-opt-sf-track-f61-v / xa-air-opt-sf-ge0-v).\n"
+    "  (def- bb-mask-loop ((s str) (i i64) (lim i64) (bb i64) (bc i64)) -> i64\n"
+    "    (if (fx>= i lim) (fxand bb 65535)\n"
+    "      (let* ((w (bytes-u64-at s i))\n"
+    "             (bb1 (if (fx= (fxand bc 1) 0)\n"
+    "                    (u64-fx-m (u64-or (u64 bb) (u64-shl w (fxand bc 31))) 1152921504606846975)\n"
+    "                    (u64-fx-m (u64-or (u64 bb) (u64-shl (u64-shr w 1) (fxand bc 31))) 1152921504606846975)))\n"
+    "             (nb (fxand (fxshr bb1 3) 7)))\n"
+    "        (bb-mask-loop s (fx+ i 1) lim (fxshr bb1 nb) (fxand (fx+ bc 11) 31)))))\n"
     "  (def main () -> i64\n"
     "    (let* ((s \"the quick brown fox jumps over the lazy dog 0123456789 the quick brown fox!\")\n"
     "           (r1 (run-inf s 512))\n"
     "           (r2 (run-inf \"short\" 512))\n"
     "           (r3 (run-inf s 64))\n"
-    "           ((w !i32-vec) (lut-scan! s (i32-vec-make 111876 0) 0 (fx- (len s) 16)))\n"
+    "           ((w !i32-vec) (lut-scan! s (i32-vec-make 31492 0) 0 (fx- (len s) 16)))\n"
     "           (r4 (fx+ (i32-vec-ref w 0) (fx+ (i32-vec-ref w 10) (i32-vec-ref w 40))))\n"
     "           ((w7 (!i32-vec 7168)) (fill-7168 (i32-vec-make 7168 0) 0 7168))\n"
     "           (r5 (fx+ (i32-vec-ref w7 0) (fx+ (i32-vec-ref w7 1234) (i32-vec-ref w7 7167))))\n"
     "           (r6 (fx+ (store-i32 2147483647) (store-i32 -2147483648)))\n"
-    "           (r7 (wrap61-sub -1152921504606846976 1)))\n"
-    "      (fxxor r1 (fxxor r2 (fxxor r3 (fxxor r4 (fxxor r5 (fxxor r6 (fxand r7 65535))))))))))\n"))
+    "           (r7 (wrap61-sub -1152921504606846976 1))\n"
+    "           (r8 (bb-mask-loop s 0 (fx- (len s) 8) 0 0)))\n"
+    "      (fxxor r1 (fxxor r2 (fxxor r3 (fxxor r4 (fxxor r5 (fxxor r6 (fxxor (fxand r7 65535) r8))))))))))\n"))
 
-;; Checks AIR-L emission proves Mode 3C LUT BCE hoisted 111875 < len(w), uiv2 unboxed lut-scan!/fill-7168, and PWF specialized (!i32-vec 7168).
+;; Checks AIR-L emission proves Mode 3C LUT BCE hoisted 31491 < len(w), uiv2 unboxed lut-scan!/fill-7168/bb-mask-loop, and PWF specialized (!i32-vec 7168).
 (def- check-airl ((alien str) (src-path str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((airl (cat dir "/c2_opt_reg.airl"))
          (r (run-out (list alien "-O2" "--emit-air-l" "--file" src-path "--out" airl) "emit-air-l")))
@@ -117,7 +127,8 @@
       (let ((txt (read-file airl)))
         (cond
           ((fx< (string-find txt "uiv2_i_lh0_r3l0_" 0) 0) (fail "AIR-L missing uiv2_i_lh0_r3l0_ in lut-scan!"))
-          ((fx< (string-find txt "(l.ult (i 111875) " 0) 0) (fail "AIR-L missing Mode 3C LUT preheader guard 111875"))
+          ((fx< (string-find txt "uiv2_bb_lh0" 0) 0) (fail "AIR-L missing uiv2_bb_lh0 in bb-mask-loop"))
+          ((fx< (string-find txt "(l.ult (i 31491) " 0) 0) (fail "AIR-L missing Mode 3C LUT preheader guard 31491"))
           ((fx< (string-find txt "c2_opt_reg/fill-7168__pwf" 0) 0) (fail "AIR-L missing fill-7168__pwf for (!i32-vec 7168)"))
           (t 0))))))
 
