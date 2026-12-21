@@ -1,0 +1,107 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;;; Regression suite for tools/scripts/check-oss-hygiene.aln CommonMark/GFM table scanner:
+;;; case-sensitive Type 5 <![CDATA[, CommonMark 5.2 empty list item closing on blank line,
+;;; and CommonMark 4.7 link reference definitions before failed delimiter rows.
+
+;; Assert cond-p is truthy or raise a descriptive error naming label and detail.
+(def- oh-assert ((cond-p bool) (label str) (detail str)) -> bool
+  (if cond-p t (error (cat "oss_hygiene_table_scanner_test FAIL [" label "]: " detail))))
+
+;; Run command argv via sys-exec and return (list rc stdout stderr).
+(def- oh-exec ((argv (list str))) -> (list any) !exec
+  (sys-exec argv ""))
+
+;; Strip trailing LF/CR bytes from s.
+(def- oh-rstrip ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (oh-rstrip (sub s 0 (fx- n 1)))
+      s)))
+
+;; Run git inside repo dir and assert exit status 0.
+(def- oh-git ((repo str) (args (list str)) (label str)) -> str !exec
+  (let ((r (oh-exec (append (list "git" "-C" repo) args))))
+    (oh-assert (fx= (nth 0 r) 0) label (cat (nth 1 r) (nth 2 r)))
+    (oh-rstrip (nth 1 r))))
+
+;; Commit one Markdown fixture on a fresh branch from base-sha and verify check-oss-hygiene.aln exit code.
+(def- oh-check-case ((root str) (repo str) (base-sha str) (name str) (md str) (want-rc i64)) -> bool (!fs !exec)
+  (let* ((_co (oh-git repo (list "checkout" "-q" "-B" (cat "c-" name) base-sha) (cat "co " name)))
+         (_wf (write-file (cat repo "/doc.md") md))
+         (_ad (oh-git repo (list "add" "doc.md") (cat "add " name)))
+         (_cm (oh-git repo (list "commit" "-q" "-m" (cat "case " name)) (cat "commit " name)))
+         (runner (cat root "/build/alien-run"))
+         (libdir (cat root "/lib"))
+         (script (cat root "/tools/scripts/check-oss-hygiene.aln"))
+         (rng (cat base-sha "..HEAD"))
+         (r (oh-exec (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\" --lib-dir \"$3\" \"$4\" \"$5\""
+                           "_" repo runner libdir script rng)))
+         (got (nth 0 r)))
+    (oh-assert (fx= got want-rc) name
+      (cat "want rc=" (str want-rc) " got rc=" (str got) " out=" (nth 1 r) " err=" (nth 2 r)))))
+
+;; Exercise all CommonMark Type 5 CDATA, empty-list-item, and link-reference-definition regressions.
+(def- run-all-cases ((root str) (repo str) (base str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (libdir (cat root "/lib"))
+         (script (cat root "/tools/scripts/check-oss-hygiene.aln"))
+         (rst (oh-exec (list runner "--lib-dir" libdir script "--selftest")))
+         (_0 (oh-assert (fx= (nth 0 rst) 0) "check-oss-hygiene --selftest" (cat (nth 1 rst) (nth 2 rst)))))
+    ;; Bug 1A: CommonMark Type 5 HTML block requires strictly uppercase <![CDATA[.
+    (oh-check-case root repo base "cdata-lower-html" "<![cdata[\n<table><tr><td>x</td></tr></table>\n" 1)
+    (oh-check-case root repo base "cdata-mixed-html" "<![Cdata[\n<table><tr><td>x</td></tr></table>\n" 1)
+    (oh-check-case root repo base "cdata-lower-gfm" "<![cdata[\n\n| a | b |\n| - | - |\n| 1 | 2 |\n" 1)
+    (oh-check-case root repo base "cdata-upper-ok" "<![CDATA[\n<table><tr><td>x</td></tr></table>\n]]>\n" 0)
+    ;; Bug 1B: CommonMark 5.2 Example 278 empty list item closes on blank line.
+    (oh-check-case root repo base "empty-list-dash-gfm" "-\n\n    ```\n  | a | b |\n  | - | - |\n  | 1 | 2 |\n" 1)
+    (oh-check-case root repo base "empty-list-star-html" "*\n\n    ```\n  <table><tr><td>x</td></tr></table>\n" 1)
+    (oh-check-case root repo base "empty-list-ord-gfm" "1.\n\n     ```\n   | a | b |\n   | - | - |\n" 1)
+    (oh-check-case root repo base "empty-list-bq-gfm" "> -\n>\n>     ```\n>   | a | b |\n>   | - | - |\n" 1)
+    (oh-check-case root repo base "empty-list-valid-fence" "-\n  ```\n  | a | b |\n  | - | - |\n  ```\n" 0)
+    (oh-check-case root repo base "nested-empty-list-ok" "-\n  -\n\n    ```\n  | a | b |\n  | - | - |\n  ```\n" 0)
+    ;; Bug 1C: CommonMark 4.7 link reference definitions do not start a paragraph or poison tbl-visited.
+    (oh-check-case root repo base "linkref-gfm" "[foo]: /url\n--- | ---\n| a | b |\n| - | - |\n| 1 | 2 |\n" 1)
+    (oh-check-case root repo base "linkref-title-gfm" "[foo]: /url \"title\"\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-sq-title-gfm" "[foo]: /url 'title'\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-paren-title-gfm" "[foo]: /url (title)\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-angle-gfm" "[foo]: <https://example.com>\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-multiline-gfm" "[foo]:\n  /url\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-nextline-title-gfm" "[foo]: /url\n\"title\"\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-not-header" "[foo]: /url\n| - |\n" 0)
+    (oh-check-case root repo base "linkref-bad-tail-table" "[foo]: /url junk <table><tr><td>x</td></tr></table>\n" 1)
+    (oh-check-case root repo base "linkref-in-para-no-interrupt" "Intro\n[foo]: /url\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    (oh-check-case root repo base "linkref-nested-lb-bad" "[a[b]: /url\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    (oh-check-case root repo base "linkref-esc-lbl-ok" "[a\\]b]: /url\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-blank-lbl-bad" "[  ]: /url\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    (oh-check-case root repo base "linkref-angle-lt-bad" "[foo]: <a<\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    (oh-check-case root repo base "linkref-angle-esc-ok" "[foo]: <a\\>b>\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-bare-paren-ok" "[foo]: /u(a)\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-bare-unbal-rp-bad" "[foo]: /u)a\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    (oh-check-case root repo base "linkref-bare-esc-rp-ok" "[foo]: /u\\)a\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-tit-esc-dq-ok" "[foo]: /url \"a\\\"b\"\n--- | ---\n| a | b |\n| - | - |\n" 1)
+    (oh-check-case root repo base "linkref-tit-nest-lp-bad" "[foo]: /url (a(b)\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    (oh-check-case root repo base "linkref-angle-nows-tit-bad" "[foo]: </url>\"t\"\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    (oh-check-case root repo base "linkref-tit-trail-junk-bad" "[foo]: /url \"t\" junk\n--- | ---\n| a | b |\n| - | - |\n" 0)
+    t))
+
+;; Run all check-oss-hygiene.aln table-scanner regression checks inside a private scratch git repo.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (mk (oh-exec (list "mktemp" "-d" "/tmp/oss_hygiene_tbl.XXXXXXXX")))
+         (_m0 (oh-assert (fx= (nth 0 mk) 0) "mktemp" (nth 2 mk)))
+         (repo (oh-rstrip (nth 1 mk)))
+         (tr (xa-try
+               (lambda ()
+                 (oh-git repo (list "init" "-q") "git init")
+                 (oh-git repo (list "config" "user.email" "t@example.com") "git email")
+                 (oh-git repo (list "config" "user.name" "Test") "git name")
+                 (write-file (cat repo "/init.txt") "seed\n")
+                 (oh-git repo (list "add" "init.txt") "git add seed")
+                 (oh-git repo (list "commit" "-q" "-m" "seed") "git commit seed")
+                 (let ((base (oh-git repo (list "rev-parse" "HEAD") "rev-parse")))
+                   (run-all-cases root repo base)
+                   "OSS_HYGIENE_TABLE_SCANNER_OK"))))
+         (_rm (oh-exec (list "rm" "-rf" "--" repo))))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (error (str (at tr 1))))))

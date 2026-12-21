@@ -1914,7 +1914,7 @@
     ((and (<= (+ pos 4) n) (= (byte s (+ pos 1)) 33)
           (= (byte s (+ pos 2)) 45) (= (byte s (+ pos 3)) 45)) 2)
     ((and (<= (+ pos 2) n) (= (byte s (+ pos 1)) 63)) 3)
-    ((and (<= (+ pos 9) n) (match-ci-at? s pos n "<![cdata[" 0 9)) 5)
+    ((and (<= (+ pos 9) n) (match-exact-at s pos "<![CDATA[" 0 9)) 5)
     ((and (<= (+ pos 3) n) (= (byte s (+ pos 1)) 33)
           (let ((c2 (byte s (+ pos 2))))
             (or (and (>= c2 65) (<= c2 90)) (and (>= c2 97) (<= c2 122))))) 4)
@@ -2062,11 +2062,110 @@
           (and (>= r 1) (only-ws-at? ln (+ pos r) n)))
         nil))))
 
+;; Drop the final element of container stack `stk` in O(len).
+(def drop-last-frame (stk acc)
+  (if (or (null stk) (null (cdr stk)))
+    (reverse acc)
+    (drop-last-frame (cdr stk) (cons (car stk) acc))))
+
+;; Return true if container stack `stk` ends with a list-item frame (`kind == 2`).
+(def stk-ends-list? (stk)
+  (cond
+    ((null stk) nil)
+    ((null (cdr stk)) (= (at (car stk) 0) 2))
+    (t (stk-ends-list? (cdr stk)))))
+
+;; Scan CommonMark 4.7 link label after `[` at `i`; return index after `]:` or -1.
+(def scan-lrd-label (s i n cnt nonws esc)
+  (cond
+    ((or (>= i n) (> cnt 999)) -1)
+    (esc (let ((c (byte s i)))
+           (scan-lrd-label s (+ i 1) n (+ cnt 1) (or nonws (and (not (= c 32)) (not (= c 9)))) nil)))
+    (t (let ((c (byte s i)))
+         (cond
+           ((= c 92) (scan-lrd-label s (+ i 1) n (+ cnt 1) t t))
+           ((= c 91) -1)
+           ((= c 93) (if (and nonws (< (+ i 1) n) (= (byte s (+ i 1)) 58)) (+ i 2) -1))
+           (t (scan-lrd-label s (+ i 1) n (+ cnt 1) (or nonws (and (not (= c 32)) (not (= c 9)))) nil)))))))
+
+;; Scan angle-bracket link destination `<...>` after `<` at `i`; return index after `>` or -1.
+(def scan-lrd-angle-dest (s i n esc)
+  (cond
+    ((>= i n) -1)
+    (esc (scan-lrd-angle-dest s (+ i 1) n nil))
+    (t (let ((c (byte s i)))
+         (cond ((= c 92) (scan-lrd-angle-dest s (+ i 1) n t)) ((= c 60) -1) ((= c 62) (+ i 1))
+               (t (scan-lrd-angle-dest s (+ i 1) n nil)))))))
+
+;; Scan bare link destination starting at `i` with balanced unescaped parens; return end index or -1.
+(def scan-lrd-bare-dest (s start i n dep esc)
+  (cond
+    ((>= i n) (if (and (> i start) (= dep 0)) i -1))
+    (esc (let ((c (byte s i)))
+           (if (or (<= c 32) (= c 127)) -1 (scan-lrd-bare-dest s start (+ i 1) n dep nil))))
+    (t (let ((c (byte s i)))
+         (cond
+           ((or (= c 32) (= c 9)) (if (and (> i start) (= dep 0)) i -1))
+           ((or (< c 32) (= c 127)) -1)
+           ((= c 92) (scan-lrd-bare-dest s start (+ i 1) n dep t))
+           ((= c 40) (scan-lrd-bare-dest s start (+ i 1) n (+ dep 1) nil))
+           ((= c 41) (if (= dep 0) -1 (scan-lrd-bare-dest s start (+ i 1) n (- dep 1) nil)))
+           (t (scan-lrd-bare-dest s start (+ i 1) n dep nil)))))))
+
+;; Scan CommonMark 4.7 link title after opening quote/paren at `i` until `close-ch`; return index after closer or -1.
+(def scan-lrd-title (s i n close-ch esc)
+  (cond
+    ((>= i n) -1)
+    (esc (scan-lrd-title s (+ i 1) n close-ch nil))
+    (t (let ((c (byte s i)))
+         (cond
+           ((= c 92) (scan-lrd-title s (+ i 1) n close-ch t))
+           ((= c close-ch) (+ i 1))
+           ((and (= close-ch 41) (= c 40)) -1)
+           (t (scan-lrd-title s (+ i 1) n close-ch nil)))))))
+
+;; Return closing delimiter byte for CommonMark 4.7 link title opener `tc` (`"`, `'`, `(`), or 0.
+(def lrd-title-closer (tc)
+  (cond ((= tc 34) 34) ((= tc 39) 39) ((= tc 40) 41) (t 0)))
+
+;; Parse link destination (+ optional title) from `s[i..n)`. Returns 0 (invalid), 2 (dest+title), or 3 (dest only).
+(def parse-lrd-dest-and-title (s i n)
+  (let ((p (skip-ws-fwd s i n)))
+    (if (>= p n)
+      0
+      (let ((de (if (= (byte s p) 60)
+                  (scan-lrd-angle-dest s (+ p 1) n nil)
+                  (scan-lrd-bare-dest s p p n 0 nil))))
+        (if (< de 0)
+          0
+          (let ((q (skip-ws-fwd s de n)))
+            (cond
+              ((>= q n) 3)
+              ((= q de) 0)
+              (t (let* ((cl (lrd-title-closer (byte s q)))
+                        (te (if (> cl 0) (scan-lrd-title s (+ q 1) n cl nil) -1)))
+                   (if (and (> te 0) (only-ws-at? s te n)) 2 0))))))))))
+
+;; Return true if `s[i..n)` is a valid standalone link-ref title line (`"..."`, `'...'`, or `(...)`).
+(def is-lrd-standalone-title? (s i n)
+  (if (>= i n)
+    nil
+    (let* ((cl (lrd-title-closer (byte s i)))
+           (te (if (> cl 0) (scan-lrd-title s (+ i 1) n cl nil) -1)))
+      (and (> te 0) (only-ws-at? s te n)))))
+
+;; Classify a line starting with `[` at `pos` as CommonMark 4.7 link ref def: 0=no, 1=label-only, 2=complete, 3=dest-only.
+(def classify-lrd-line (s pos n)
+  (let ((after-lbl (scan-lrd-label s (+ pos 1) n 0 nil nil)))
+    (if (< after-lbl 0)
+      0
+      (let ((q (skip-ws-fwd s after-lbl n)))
+        (if (>= q n) 1 (parse-lrd-dest-and-title s q n))))))
+
 ;; Tail-recursive CommonMark container-stack + HTML-block + paragraph-aware Markdown scanner.
-;; Tracks exact outer-to-inner nesting of blockquotes + list items (`active-stk`/`open-stk`)
-;; plus cached last blockquote index (`active-lbq`/`open-lbq`, -1 if none) so both bare blank lines
-;; and quoted blank lines (`>`) match trailing list suffixes in O(1) without O(D^2) re-walking.
-(def scan-md-blob-tables (xs fence-ch fence-len in-html-cmt html-blk in-para in-table tbl-visited active-stk active-lbq open-stk open-lbq prev-tr prev-content blk-buf acc)
+;; `md-st`: 0=normal, 1=innermost list item began blank (closes on next blank line, CommonMark 5.2 Ex 278),
+;;          2=pending multiline link-ref destination, 3=optional next-line link-ref title (CommonMark 4.7).
+(def scan-md-blob-tables (xs fence-ch fence-len md-st html-blk in-para in-table tbl-visited active-stk active-lbq open-stk open-lbq prev-tr prev-content blk-buf acc)
   (if (null xs)
     (if (> html-blk 0) (flush-raw-buf blk-buf acc) (flush-para-buf blk-buf acc))
     (let* ((ln (car xs))
@@ -2074,43 +2173,31 @@
            (blank-line (only-ws-at? ln 0 n))
            (tr (if blank-line "" (str/trim ln))))
       (cond
-        ;; Inside multi-line HTML comment (Type 2): verify EVERY enclosing container in exact nesting order!
-        (in-html-cmt
-         (if (and blank-line (< active-lbq 0))
-           (scan-md-blob-tables (cdr xs) 0 0 t 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)
-           (let ((m (match-containers ln 0 0 0 n active-stk active-stk 0 active-lbq nil -1)))
-             (if (not (at m 0))
-               (scan-md-blob-tables xs 0 0 nil 0 nil nil nil nil -1 (at m 1) (at m 5) "" "" nil acc)
-               (let* ((pos (at m 2))
-                      (end-idx (find-html-comment-end ln pos n)))
-                 (if (< end-idx 0)
-                   (scan-md-blob-tables (cdr xs) 0 0 t 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)
-                   (let ((acc1 (if (has-raw-html-table? (sub ln (+ end-idx 3) n)) (cons tr acc) acc)))
-                     (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 active-stk active-lbq "" "" nil acc1))))))))
-        ;; Inside non-comment HTML block (Types 1, 3, 4, 5, 6, 7): accumulate lines and scan on close.
+        ;; Inside HTML block (Types 1..7): accumulate lines and scan on close.
         ((> html-blk 0)
          (if (and blank-line (< active-lbq 0))
            (if (>= html-blk 6)
-             (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 active-stk active-lbq "" "" nil (flush-raw-buf blk-buf acc))
-             (scan-md-blob-tables (cdr xs) 0 0 nil html-blk nil nil nil active-stk active-lbq active-stk active-lbq "" "" (cons "" blk-buf) acc))
+             (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 active-stk active-lbq "" "" nil (flush-raw-buf blk-buf acc))
+             (scan-md-blob-tables (cdr xs) 0 0 0 html-blk nil nil nil active-stk active-lbq active-stk active-lbq "" "" (cons "" blk-buf) acc))
            (let ((m (match-containers ln 0 0 0 n active-stk active-stk 0 active-lbq nil -1)))
              (if (not (at m 0))
-               (scan-md-blob-tables xs 0 0 nil 0 nil nil nil nil -1 (at m 1) (at m 5) "" "" nil (flush-raw-buf blk-buf acc))
+               (scan-md-blob-tables xs 0 0 0 0 nil nil nil nil -1 (at m 1) (at m 5) "" "" nil (flush-raw-buf blk-buf acc))
                (let* ((ws (scan-ws-at ln (at m 2) (at m 3) n))
                       (pos (at ws 0)))
                  (if (and (>= html-blk 6) (>= pos n))
-                   (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 active-stk active-lbq "" "" nil (flush-raw-buf blk-buf acc))
+                   (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 active-stk active-lbq "" "" nil (flush-raw-buf blk-buf acc))
                    (let* ((raw-line (sub ln (at m 2) n))
                           (rbuf1 (cons raw-line blk-buf))
                           (closes (html-block-closes-on-line? html-blk ln pos n)))
                      (if closes
-                       (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 active-stk active-lbq "" "" nil (flush-raw-buf rbuf1 acc))
-                       (scan-md-blob-tables (cdr xs) 0 0 nil html-blk nil nil nil active-stk active-lbq active-stk active-lbq "" "" rbuf1 acc)))))))))
+                       (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 active-stk active-lbq "" "" nil (flush-raw-buf rbuf1 acc))
+                       (scan-md-blob-tables (cdr xs) 0 0 0 html-blk nil nil nil active-stk active-lbq active-stk active-lbq "" "" rbuf1 acc)))))))))
         ;; Outside fenced code block and HTML block:
         ((= fence-ch 0)
          (if (and blank-line (< open-lbq 0))
-           (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 open-stk open-lbq "" "" nil
-                                (if in-para (flush-para-buf blk-buf acc) acc))
+           (let ((nstk (if (= md-st 1) (drop-last-frame open-stk nil) open-stk)))
+             (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 nstk open-lbq "" "" nil
+                                  (if in-para (flush-para-buf blk-buf acc) acc)))
            (let* ((m (match-containers ln 0 0 0 n open-stk open-stk 0 open-lbq nil -1))
                   (all-matched (at m 0))
                   (matched-stk (at m 1))
@@ -2125,7 +2212,7 @@
                                 (not (can-interrupt-para? ln rem-pos rem-ind rem-col n hr-info)))))
              (if is-lazy
                (let ((content (str/trim (sub ln rem-pos n))))
-                 (scan-md-blob-tables (cdr xs) 0 0 nil 0 t nil tbl-visited nil -1 open-stk open-lbq tr content (cons content blk-buf) acc))
+                 (scan-md-blob-tables (cdr xs) 0 0 0 0 t nil tbl-visited nil -1 open-stk open-lbq tr content (cons content blk-buf) acc))
                (let* ((para-here (and all-matched in-para))
                       (tbl-here (and all-matched in-table))
                       (vis-here (and all-matched tbl-visited))
@@ -2139,22 +2226,26 @@
                       (base-col (at nc 3))
                       (opened-new (at nc 4))
                       (eff-lbq (at nc 5))
+                      (eff-md-st (if (and all-matched (not opened-new)) md-st 0))
                       (eff-in-para (if opened-new nil para-here))
                       (eff-in-table (if opened-new nil tbl-here))
                       (eff-tbl-visited (if (and eff-in-para (not opened-new)) vis-here nil))
                       (acc0 (if (and (not eff-in-para) (not (null blk-buf))) (flush-para-buf blk-buf acc) acc))
                       (pbuf0 (if eff-in-para blk-buf nil)))
                  (if (>= cpos n)
-                   (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil (flush-para-buf pbuf0 acc0))
-                   (scan-md-nonblank-outside xs ln tr n cpos ccol base-col eff-stk eff-lbq
+                   (let* ((close-empty (and (= eff-md-st 1) (not opened-new)))
+                          (nstk (if close-empty (drop-last-frame eff-stk nil) eff-stk))
+                          (next-st (if (and opened-new (stk-ends-list? eff-stk)) 1 0)))
+                     (scan-md-blob-tables (cdr xs) 0 0 next-st 0 nil nil nil nil -1 nstk eff-lbq "" "" nil (flush-para-buf pbuf0 acc0)))
+                   (scan-md-nonblank-outside xs ln tr n cpos ccol base-col eff-stk eff-lbq eff-md-st
                                              eff-in-para eff-in-table eff-tbl-visited prev-tr prev-content pbuf0 acc0 hr-info)))))))
         ;; Inside fenced code block: verify EVERY enclosing container in exact nesting order!
         (t
          (if (and blank-line (< active-lbq 0))
-           (scan-md-blob-tables (cdr xs) fence-ch fence-len nil 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)
+           (scan-md-blob-tables (cdr xs) fence-ch fence-len 0 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)
            (let ((m (match-containers ln 0 0 0 n active-stk active-stk 0 active-lbq nil -1)))
              (if (not (at m 0))
-               (scan-md-blob-tables xs 0 0 nil 0 nil nil nil nil -1 (at m 1) (at m 5) "" "" nil acc)
+               (scan-md-blob-tables xs 0 0 0 0 nil nil nil nil -1 (at m 1) (at m 5) "" "" nil acc)
                (let* ((ws (scan-ws-at ln (at m 2) (at m 3) n))
                       (pos (at ws 0))
                       (col (at ws 1))
@@ -2162,11 +2253,11 @@
                       (fc (if (and (<= rel-ind 3) (>= rel-ind 0) (< pos n)) (byte ln pos) 0))
                       (flen (if (= fc fence-ch) (count-run-at ln pos n fc 0) 0)))
                  (if (and (= fc fence-ch) (>= flen fence-len) (only-ws-at? ln (+ pos flen) n))
-                   (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 active-stk active-lbq "" "" nil acc)
-                   (scan-md-blob-tables (cdr xs) fence-ch fence-len nil 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)))))))))))
+                   (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 active-stk active-lbq "" "" nil acc)
+                   (scan-md-blob-tables (cdr xs) fence-ch fence-len 0 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)))))))))))
 
 ;; Dispatch a non-blank Markdown line outside fenced and HTML blocks (kept separate for <=150 LOC cap).
-(def scan-md-nonblank-outside (xs ln tr n cpos ccol base-col eff-stk eff-lbq eff-in-para eff-in-table eff-tbl-visited prev-tr prev-content pbuf0 acc0 hr-info)
+(def scan-md-nonblank-outside (xs ln tr n cpos ccol base-col eff-stk eff-lbq eff-md-st eff-in-para eff-in-table eff-tbl-visited prev-tr prev-content pbuf0 acc0 hr-info)
   (let* ((rel-ind (- ccol base-col))
          (fc (if (and (<= rel-ind 3) (>= rel-ind 0) (< cpos n)) (byte ln cpos) 0))
          (is-fchar (or (= fc 96) (= fc 126)))
@@ -2180,42 +2271,55 @@
               (rbuf1 (cons raw-line nil))
               (closes (html-block-closes-on-line? hb ln cpos n)))
          (if closes
-           (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil (flush-raw-buf rbuf1 acc-p))
-           (scan-md-blob-tables (cdr xs) 0 0 nil hb nil nil nil eff-stk eff-lbq eff-stk eff-lbq "" "" rbuf1 acc-p))))
+           (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil (flush-raw-buf rbuf1 acc-p))
+           (scan-md-blob-tables (cdr xs) 0 0 0 hb nil nil nil eff-stk eff-lbq eff-stk eff-lbq "" "" rbuf1 acc-p))))
       ((and (>= flen 3) (or (= fc 126) (not (has-byte-at? ln (+ cpos flen) n 96))))
-       (scan-md-blob-tables (cdr xs) fc flen nil 0 nil nil nil eff-stk eff-lbq eff-stk eff-lbq "" "" nil (flush-para-buf pbuf0 acc0)))
+       (scan-md-blob-tables (cdr xs) fc flen 0 0 nil nil nil eff-stk eff-lbq eff-stk eff-lbq "" "" nil (flush-para-buf pbuf0 acc0)))
       ((and (not eff-in-para) (>= rel-ind 4))
-       (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil (flush-para-buf pbuf0 acc0)))
+       (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil (flush-para-buf pbuf0 acc0)))
       (t
        (let* ((content (str/trim (sub ln cpos n)))
               (is-setext (is-setext-underline? ln cpos rel-ind n eff-in-para))
               (is-atx (is-atx-heading? ln cpos rel-ind n))
               (is-hr (is-thematic-break-fast? ln cpos rel-ind n hr-info))
               (is-hdr-or-hr (or is-setext is-atx is-hr))
-              (dcols (if (and eff-in-para (not eff-tbl-visited) (not is-hdr-or-hr) (<= rel-ind 3))
-                       (count-gfm-delim-cells content) 0))
-              (valid-tbl-start (and (> dcols 0) (= dcols (count-gfm-header-cells prev-content))))
-              (hit-key (if valid-tbl-start (cat prev-tr "\n" tr) tr))
-              (next-table (and (not is-hdr-or-hr) (or eff-in-table valid-tbl-start)))
-              (acc-p (cond
-                       (is-hdr-or-hr
-                        (let ((a1 (flush-para-buf pbuf0 acc0)))
-                          (if (and is-atx (has-inline-html-table? content)) (cons tr a1) a1)))
-                       (valid-tbl-start
-                        (flush-para-buf (if (null pbuf0) nil (cdr pbuf0)) acc0))
-                       (t acc0)))
-              (acc1 (if next-table (cons hit-key acc-p) acc-p))
-              (next-para (and (not next-table) (not is-hdr-or-hr)))
-              (next-pbuf (if next-para (cons content pbuf0) nil))
-              (failed-delim (and eff-in-para (> dcols 0) (not valid-tbl-start)))
-              (next-tbl-visited (and next-para (or eff-tbl-visited failed-delim)))
-              (next-hdr (if (and next-para (not next-tbl-visited)) content "")))
-         (scan-md-blob-tables (cdr xs) 0 0 nil 0 next-para next-table next-tbl-visited
-                              nil -1 eff-stk eff-lbq tr next-hdr next-pbuf acc1))))))
+              (can-lrd (and (not eff-in-para) (not eff-in-table) (not is-hdr-or-hr) (<= rel-ind 3)))
+              (lrd-dt (if (and can-lrd (= eff-md-st 2)) (parse-lrd-dest-and-title ln cpos n) 0))
+              (lrd-tit (and can-lrd (= eff-md-st 3) (is-lrd-standalone-title? ln cpos n)))
+              (lrd-new (if (and can-lrd (= lrd-dt 0) (not lrd-tit) (= (byte ln cpos) 91))
+                         (classify-lrd-line ln cpos n) 0)))
+         (cond
+           ((> lrd-dt 0)
+            (scan-md-blob-tables (cdr xs) 0 0 (if (= lrd-dt 3) 3 0) 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil acc0))
+           (lrd-tit
+            (scan-md-blob-tables (cdr xs) 0 0 0 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil acc0))
+           ((> lrd-new 0)
+            (scan-md-blob-tables (cdr xs) 0 0 (cond ((= lrd-new 1) 2) ((= lrd-new 3) 3) (t 0)) 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil acc0))
+           (t
+            (let* ((dcols (if (and eff-in-para (not eff-tbl-visited) (not is-hdr-or-hr) (<= rel-ind 3))
+                            (count-gfm-delim-cells content) 0))
+                   (valid-tbl-start (and (> dcols 0) (= dcols (count-gfm-header-cells prev-content))))
+                   (hit-key (if valid-tbl-start (cat prev-tr "\n" tr) tr))
+                   (next-table (and (not is-hdr-or-hr) (or eff-in-table valid-tbl-start)))
+                   (acc-p (cond
+                            (is-hdr-or-hr
+                             (let ((a1 (flush-para-buf pbuf0 acc0)))
+                               (if (and is-atx (has-inline-html-table? content)) (cons tr a1) a1)))
+                            (valid-tbl-start
+                             (flush-para-buf (if (null pbuf0) nil (cdr pbuf0)) acc0))
+                            (t acc0)))
+                   (acc1 (if next-table (cons hit-key acc-p) acc-p))
+                   (next-para (and (not next-table) (not is-hdr-or-hr)))
+                   (next-pbuf (if next-para (cons content pbuf0) nil))
+                   (failed-delim (and eff-in-para (> dcols 0) (not valid-tbl-start)))
+                   (next-tbl-visited (and next-para (or eff-tbl-visited failed-delim)))
+                   (next-hdr (if (and next-para (not next-tbl-visited)) content "")))
+              (scan-md-blob-tables (cdr xs) 0 0 0 0 next-para next-table next-tbl-visited
+                                   nil -1 eff-stk eff-lbq tr next-hdr next-pbuf acc1)))))))))
 
 ;; Scan a list of CommonMark lines for rendered GFM or HTML tables.
 (def scan-md-lines (lines)
-  (scan-md-blob-tables lines 0 0 nil 0 nil nil nil nil -1 nil -1 "" "" nil nil))
+  (scan-md-blob-tables lines 0 0 0 0 nil nil nil nil -1 nil -1 "" "" nil nil))
 
 ;; O(|B|) frequency map builder for rendered table occurrences.
 (def build-freq-map (xs m)
@@ -2729,6 +2833,7 @@
             (run-gfm-golden-case "> x\n2. y | z\n   -|-\n" 1)
             (if (= (len (extract-raw-html-tables (cat (str/repeat "<div></div>" 4000) "<table><tr><td>v</td></tr></table>"))) 1) 0 1)
             (run-gfm-golden-case (cat "Inline <table" (str/hex-to-bytes "0c") "border=\"1\"><tr><td>x</td></tr></table> here.") 1)
+            (if (and (stk-ends-list? (list (list 1 0) (list 2 2))) (not (stk-ends-list? (list (list 2 2) (list 1 0))))) 0 1)
             (run-gfm-golden-case (cat "<table" (str/hex-to-bytes "0c") ">\n<tr><td>y</td></tr>\n</table>") 1)))
 
 ;; Deterministic unit check: custom tag `<form#N>` never satisfies exact `html5-form-key` lookup.
@@ -2755,7 +2860,7 @@
 (def run-gfm-selftest () (!io)
   (let ((fails (+ (+ (run-gfm-selftest-part1) (run-gfm-selftest-part2)) (run-gfm-selftest-part3))))
     (if (= fails 0)
-      (progn (print "[PASS] check-oss-hygiene.aln GFM golden selftest (241/241)") 0)
+      (progn (print "[PASS] check-oss-hygiene.aln GFM golden selftest (242/242)") 0)
       (progn (print (cat "[FAIL] check-oss-hygiene.aln GFM golden selftest fails=" (str fails))) 1))))
 
 ;; Entry point: verify git range (default origin/main...HEAD) for pure-OSS hygiene, or `--selftest`.
