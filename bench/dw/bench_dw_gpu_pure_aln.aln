@@ -1,0 +1,1502 @@
+;;; Pure-Alien AlienDW-GPU 28-Cell Benchmark Driver (Dual-Arch A100 sm_80 & H100 sm_90).
+;;; Brackets every measured iteration on CUDA stream 0 with cuEventElapsedTime + 256 MiB L2 flush.
+
+(import str :as s)
+(import crypto :as cr)
+(import result :as res)
+(import ml.runtime_ffi :as rtf)
+(import dw.gpu_dlpack_slab :as slab)
+(import dw_gpu_ptx_exec :as gexec)
+(import dw_gpu_ptx_rel_scan :as rscan)
+(import dw_gpu_ptx_rel_agg :as ragg)
+(import dw_gpu_ptx_vec :as rvec)
+
+(extern-c c-cu-dev-get "cuDeviceGet" ((out-dev c-ptr) (ord i32)) -> i32)
+(extern-c c-cu-pctx-retain "cuDevicePrimaryCtxRetain" ((out-ctx c-ptr) (dev i32)) -> i32)
+(extern-c c-cu-ctx-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+(extern-c c-cu-mem-alloc "cuMemAlloc_v2" ((out-dptr c-ptr) (nbytes u64)) -> i32)
+(extern-c c-cu-memset-d32 "cuMemsetD32_v2" ((dptr u64) (val u32) (n u64)) -> i32)
+(extern-c c-cu-mem-free "cuMemFree_v2" ((dptr u64)) -> i32)
+(extern-c c-cu-ev-create "cuEventCreate" ((out-ev c-ptr) (flags u32)) -> i32)
+(extern-c c-cu-ev-record "cuEventRecord" ((ev u64) (stream u64)) -> i32)
+(extern-c c-cu-ev-sync "cuEventSynchronize" ((ev u64)) -> i32)
+(extern-c c-cu-ev-elapsed "cuEventElapsedTime" ((out-ms c-ptr) (e0 u64) (e1 u64)) -> i32)
+(extern-c c-cu-ev-destroy "cuEventDestroy_v2" ((ev u64)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((fp c-ptr)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+(extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-rt-ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+
+(def- file-exists? ((path str)) -> bool !ffi
+  ;; O_RDONLY | O_NONBLOCK (2048 on Linux x86-64) so a FIFO with no writer never blocks.
+  (let ((fd (c-open path 2048 0)))
+    (if (fx< fd 0) nil (progn (c-close fd) t))))
+
+(def- read-exact-fd! ((fd i64) (buf i64) (off i64) (nbytes i64)) -> i64 !ffi
+  (if (fx>= off nbytes)
+    off
+    (let ((got (c-read fd (fx+ buf off) (fx- nbytes off))))
+      (if (fx<= got 0) -1 (read-exact-fd! fd buf (fx+ off got) nbytes)))))
+
+;; Single-open regular-file reader: opens with O_RDONLY | O_NONBLOCK (never blocks on FIFO),
+;; asserts S_ISREG + st_size == nbytes on the same fd via fstat, reads exact nbytes, and proves clean EOF (trail == 0).
+(def- read-reg-buf! ((path str) (nbytes i64)) -> i64 !ffi
+  (let ((fd (c-open path 2048 0)))
+    (if (fx< fd 0) (error (cat "open failed: " path))
+      (let ((st (c-malloc 144)))
+        (if (fx= st 0) (progn (c-close fd) (error (cat "fstat malloc failed: " path)))
+          (let* ((rc (c-fstat fd st))
+                 (mode (if (fx= rc 0)
+                         (fx+ (ffi-read-u8 st 24)
+                              (fx+ (fxshl (ffi-read-u8 st 25) 8)
+                                   (fx+ (fxshl (ffi-read-u8 st 26) 16)
+                                        (fxshl (ffi-read-u8 st 27) 24)))) 0))
+                 (fsz (if (fx= rc 0) (ffi-read-i64 st 48) -1))
+                 (_fs (c-free st)))
+            (if (or (not (fx= rc 0)) (not (fx= (fxand mode 61440) 32768)) (not (fx= fsz nbytes)))
+              (progn (c-close fd)
+                     (error (cat "read-reg-buf! invalid regular file " path
+                                 " rc=" (str rc) " mode=" (str mode) " sz=" (str fsz) " want=" (str nbytes))))
+              (let* ((buf (c-malloc (if (fx> nbytes 0) nbytes 1)))
+                     (extra (c-malloc 1)))
+                (if (or (fx= buf 0) (fx= extra 0))
+                  (progn (if (not (fx= buf 0)) (c-free buf) nil)
+                         (if (not (fx= extra 0)) (c-free extra) nil)
+                         (c-close fd) (error (cat "malloc failed: " path)))
+                  (let* ((got (if (fx> nbytes 0) (read-exact-fd! fd buf 0 nbytes) 0))
+                         ;; Trailing c-read distinguishes clean EOF (0) from read error (< 0) or trailing bytes (> 0).
+                         (trail (if (fx= got nbytes) (c-read fd extra 1) -2))
+                         (_cl (c-close fd))
+                         (_fe (c-free extra)))
+                    (if (and (fx= got nbytes) (fx= trail 0)) buf
+                      (progn (c-free buf)
+                             (error (cat "read-reg-buf! clean EOF check failed " path
+                                         " got=" (str got) " trail=" (str trail)))))))))))))))
+
+(def- upload-cptr-and-free! ((sess rtf/RtFfiSession) (dt-code i64) (numel i64) (buf i64) (tag str)) -> i64 !ffi
+  (let ((out (c-malloc 8)))
+    (if (fx= out 0)
+      (progn (c-free buf) (error (cat "upload-cptr malloc failed: " tag)))
+      (let* ((rc (c-rt-ffi-upload (rtf/rtffisession-st sess) dt-code buf numel out))
+             (h (if (fx= rc 0) (ffi-read-i64 out 0) 0))
+             (_f1 (c-free buf)) (_f2 (c-free out)))
+        (if (fx= rc 0) h (error (cat "upload-cptr failed: " tag " rc=" (str rc))))))))
+
+(def- upload-bin-file! ((sess rtf/RtFfiSession) (dt-code i64) (numel i64) (nbytes i64) (path str)) -> i64 !ffi
+  (let ((buf (read-reg-buf! path nbytes)))
+    (upload-cptr-and-free! sess dt-code numel buf path)))
+
+;; Hardware SHA-NI chunked Merkle SHA-256 over the exact in-memory C buffer (16 MiB chunks, zero TOCTOU).
+(def- hash-buf-chunks-go ((buf i64) (off i64) (nbytes i64) (acc str)) -> str !ffi
+  (if (fx>= off nbytes)
+    (cr/hex-encode (sha256 acc))
+    (let* ((rem (fx- nbytes off))
+           (take (if (fx> rem 16777216) 16777216 rem))
+           (raw (ffi-read-str (fx+ buf off) take)))
+      (hash-buf-chunks-go buf (fx+ off take) nbytes (cat acc (sha256 raw))))))
+
+(def- free-buf-recs! ((recs (list (list any)))) -> bool !ffi
+  (if (null recs) t
+    (progn (c-free (at (car recs) 4)) (free-buf-recs! (cdr recs)))))
+
+;; Reads all bundle files ONCE into C buffers, hashes THOSE EXACT BUFFERS, asserts exact match to CLI --vec-digest,
+;; frees everything and aborts on mismatch before any GPU upload, and uploads THOSE EXACT BUFFERS on match.
+(def- load-bundle-read-go ((vdir str) (specs (list (list any))) (acc (list (list any))) (mstr str)) -> (pair (list (list any)) str) !ffi
+  (if (null specs)
+    (cons (reverse acc) mstr)
+    (let* ((sp (car specs))
+           (bn (at sp 0)) (dt (at sp 1)) (ne (at sp 2)) (nb (at sp 3))
+           (buf (read-reg-buf! (cat vdir "/" bn) nb))
+           (fhex (hash-buf-chunks-go buf 0 nb "")))
+      (load-bundle-read-go vdir (cdr specs)
+        (cons (list bn dt ne nb buf) acc)
+        (cat mstr bn ":" fhex "\n")))))
+
+(def- upload-bundle-recs! ((sess rtf/RtFfiSession) (recs (list (list any))) (acc (list i64))) -> (list i64) !ffi
+  (if (null recs)
+    (reverse acc)
+    (let* ((r (car recs))
+           (h (upload-cptr-and-free! sess (at r 1) (at r 2) (at r 4) (at r 0))))
+      (upload-bundle-recs! sess (cdr recs) (cons h acc)))))
+
+(def- load-verified-bundle! ((sess rtf/RtFfiSession) (vdir str) (exp-digest str) (tag str) (specs (list (list any)))) -> (list i64) !ffi
+  (if (not (fx= (len exp-digest) 64))
+    (error (cat "Vector bundle " tag " requires 64-hex --vec-digest, got len=" (str (len exp-digest))))
+    (let* ((res (load-bundle-read-go vdir specs nil ""))
+           (recs (car res))
+           (got (cr/hex-encode (sha256 (cdr res)))))
+      (if (not (equal (string-downcase got) (string-downcase exp-digest)))
+        (progn (free-buf-recs! recs)
+               (error (cat "Vector bundle digest mismatch for " tag ": got=" got " expected=" exp-digest)))
+        (upload-bundle-recs! sess recs nil)))))
+
+(def- read-f64-0 ((sess rtf/RtFfiSession) (h i64)) -> f64 !ffi
+  (f64-vec-ref (ok! (rtf/rtf-download-f64 sess h) "dl-f64") 0))
+
+(def- read-u64-f64 ((sess rtf/RtFfiSession) (h i64)) -> f64 !ffi
+  (let* ((b (ok! (rtf/rtf-download-bytes sess h) "dl-u64"))
+         (lo (fx+ (byte b 0) (fx+ (fxshl (byte b 1) 8) (fx+ (fxshl (byte b 2) 16) (fxshl (byte b 3) 24)))))
+         (hi (fx+ (byte b 4) (fx+ (fxshl (byte b 5) 8) (fx+ (fxshl (byte b 6) 16) (fxshl (byte b 7) 24))))))
+    (f64+ (f64 lo) (f64* (f64 hi) 4294967296.0))))
+
+(def- ok! ((r (pair sym any)) (tag str)) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat tag ": " (str (cdr r))))))
+
+(def- res-ok! ((r any) (tag str)) -> any
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat tag ": " (str e))))))
+
+(def- free-all! ((sess rtf/RtFfiSession) (hs (list i64))) -> bool !ffi
+  (if (null hs) t (progn (rtf/rtf-free sess (car hs)) (free-all! sess (cdr hs)))))
+
+(def- init-cu-ctx! ((dev-id i64)) -> bool !ffi
+  (let ((dp (c-malloc 8)) (cp (c-malloc 8)))
+    (let* ((r1 (c-cu-dev-get dp dev-id))
+           (dev (if (fx= r1 0) (fx+ (ffi-read-u8 dp 0) (fx* (ffi-read-u8 dp 1) 256)) 0))
+           (r2 (if (fx= r1 0) (c-cu-pctx-retain cp dev) r1))
+           (ctx (if (fx= r2 0) (ffi-read-i64 cp 0) 0))
+           (r3 (if (fx= r2 0) (c-cu-ctx-set ctx) r2))
+           (_1 (c-free dp)) (_2 (c-free cp)))
+      (if (fx= r3 0) t (error (cat "init-cu-ctx! rc=" (str r3)))))))
+
+(def- cu-alloc! ((nbytes i64)) -> i64 !ffi
+  (let* ((p (c-malloc 8))
+         (rc (c-cu-mem-alloc p nbytes))
+         (dptr (if (fx= rc 0) (ffi-read-i64 p 0) 0))
+         (_ (c-free p)))
+    (if (fx= rc 0) dptr (error (cat "cuMemAlloc_v2 rc=" (str rc))))))
+
+(def- cu-ev-new! () -> i64 !ffi
+  (let* ((p (c-malloc 8))
+         (rc (c-cu-ev-create p 0))
+         (ev (if (fx= rc 0) (ffi-read-i64 p 0) 0))
+         (_ (c-free p)))
+    (if (fx= rc 0) ev (error (cat "cuEventCreate rc=" (str rc))))))
+
+(def- read-u32-ptr ((p c-ptr)) -> i64 !ffi
+  (fx+ (ffi-read-u8 p 0)
+       (fx+ (fx* (ffi-read-u8 p 1) 256)
+            (fx+ (fx* (ffi-read-u8 p 2) 65536) (fx* (ffi-read-u8 p 3) 16777216)))))
+
+(def- pow2-f64 ((e i64) (acc f64)) -> f64
+  (cond ((fx= e 0) acc)
+        ((fx> e 0) (pow2-f64 (fx- e 1) (f64* acc 2.0)))
+        (t (pow2-f64 (fx+ e 1) (f64* acc 0.5)))))
+
+(def- f32-bits-to-f64 ((bits i64)) -> f64
+  (let* ((exp (fxand (fxshr bits 23) 255))
+         (man (fxand bits 8388607)))
+    (if (and (fx= exp 0) (fx= man 0)) 0.0
+      (let* ((m (f64+ 1.0 (f64/ (f64 man) 8388608.0)))
+             (v (pow2-f64 (fx- exp 127) m)))
+        (if (fx= (fxand (fxshr bits 31) 1) 1) (f64- 0.0 v) v)))))
+
+(def- cu-ev-ms! ((e0 i64) (e1 i64)) -> f64 !ffi
+  (let* ((p (c-malloc 4))
+         (rc (c-cu-ev-elapsed p e0 e1))
+         (bits (if (fx= rc 0) (read-u32-ptr p) 0))
+         (_ (c-free p)))
+    (if (fx= rc 0) (f32-bits-to-f64 bits) (error (cat "cuEventElapsedTime rc=" (str rc))))))
+
+;; --- Tiny GPU Data-Gen PTX Kernels ---
+(def- ptx-init-u32-mod ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (string-join (list
+      ".version 8.0" (cat ".target " tstr) ".address_size 64"
+      ".visible .entry dw_init_u32_mod("
+      "  .param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_mod, .param .u32 s_mul, .param .u32 s_add) {"
+      "  .reg .pred %p<2>; .reg .b32 %r<10>; .reg .b64 %rd<6>;"
+      "  ld.param.u64 %rd1, [p_out]; ld.param.u32 %r1, [s_n]; ld.param.u32 %r2, [s_mod];"
+      "  ld.param.u32 %r3, [s_mul]; ld.param.u32 %r4, [s_add];"
+      "  mov.u32 %r5, %ctaid.x; mov.u32 %r6, %ntid.x; mov.u32 %r7, %tid.x; mad.lo.u32 %r5, %r5, %r6, %r7;"
+      "  setp.ge.u32 %p0, %r5, %r1; @%p0 bra L_d;"
+      "  mad.lo.u32 %r8, %r5, %r3, %r4; setp.eq.u32 %p1, %r2, 0; @%p1 bra L_st;"
+      "  rem.u32 %r8, %r8, %r2;"
+      "L_st: mul.wide.u32 %rd2, %r5, 4; add.u64 %rd2, %rd1, %rd2; st.global.u32 [%rd2], %r8;"
+      "L_d: ret; }") "\n")))
+
+(def- ptx-init-u64-seq ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (string-join (list
+      ".version 8.0" (cat ".target " tstr) ".address_size 64"
+      ".visible .entry dw_init_u64_seq("
+      "  .param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_stride, .param .u32 s_mul, .param .u32 s_mod) {"
+      "  .reg .pred %p<3>; .reg .b32 %r<10>; .reg .b64 %rd<8>;"
+      "  ld.param.u64 %rd1, [p_out]; ld.param.u32 %r1, [s_n]; ld.param.u32 %r2, [s_stride];"
+      "  ld.param.u32 %r3, [s_mul]; ld.param.u32 %r7, [s_mod];"
+      "  mov.u32 %r4, %ctaid.x; mov.u32 %r5, %ntid.x; mov.u32 %r6, %tid.x; mad.lo.u32 %r4, %r4, %r5, %r6;"
+      "  setp.ge.u32 %p0, %r4, %r1; @%p0 bra L_d;"
+      "  setp.eq.u32 %p2, %r7, 4294967295; @%p2 bra L_ff;"
+      "  mul.wide.u32 %rd2, %r4, %r2; mul.wide.u32 %rd3, %r4, %r3; xor.b64 %rd2, %rd2, %rd3;"
+      "  setp.eq.u32 %p1, %r7, 0; @%p1 bra L_st;"
+      "  cvt.u64.u32 %rd5, %r7; rem.u64 %rd2, %rd2, %rd5; bra L_st;"
+      "L_ff: mov.u64 %rd2, 0xffffffffffffffff;"
+      "L_st: mul.wide.u32 %rd4, %r4, 8; add.u64 %rd4, %rd1, %rd4; st.global.u64 [%rd4], %rd2;"
+      "L_d: ret; }") "\n")))
+
+(def- ptx-init-f64-pat ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (string-join (list
+      ".version 8.0" (cat ".target " tstr) ".address_size 64"
+      ".visible .entry dw_init_f64_pat("
+      "  .param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_mod, .param .f64 s_scale, .param .f64 s_base) {"
+      "  .reg .pred %p<2>; .reg .b32 %r<8>; .reg .b64 %rd<6>; .reg .f64 %fd<4>;"
+      "  ld.param.u64 %rd1, [p_out]; ld.param.u32 %r1, [s_n]; ld.param.u32 %r2, [s_mod];"
+      "  ld.param.f64 %fd1, [s_scale]; ld.param.f64 %fd2, [s_base];"
+      "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %tid.x; mad.lo.u32 %r3, %r3, %r4, %r5;"
+      "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra L_d;"
+      "  rem.u32 %r6, %r3, %r2; cvt.rn.f64.u32 %fd0, %r6; fma.rn.f64 %fd0, %fd0, %fd1, %fd2;"
+      "  mul.wide.u32 %rd2, %r3, 8; add.u64 %rd2, %rd1, %rd2; st.global.f64 [%rd2], %fd0;"
+      "L_d: ret; }") "\n")))
+
+(def- ptx-init-f32-pat ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (string-join (list
+      ".version 8.0" (cat ".target " tstr) ".address_size 64"
+      ".visible .entry dw_init_f32_pat("
+      "  .param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_mod) {"
+      "  .reg .pred %p<2>; .reg .b32 %r<8>; .reg .b64 %rd<6>; .reg .f32 %f<4>;"
+      "  ld.param.u64 %rd1, [p_out]; ld.param.u32 %r1, [s_n]; ld.param.u32 %r2, [s_mod];"
+      "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %ntid.x; mov.u32 %r5, %tid.x; mad.lo.u32 %r3, %r3, %r4, %r5;"
+      "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra L_d;"
+      "  mul.lo.u32 %r6, %r3, 2654435761; rem.u32 %r6, %r6, %r2; cvt.rn.f32.u32 %f0, %r6; mul.f32 %f0, %f0, 0f3B800000;"
+      "  mul.wide.u32 %rd2, %r3, 4; add.u64 %rd2, %rd1, %rd2; st.global.f32 [%rd2], %f0;"
+      "L_d: ret; }") "\n")))
+
+;; --- Pure Data-Driven Launch Step Runner (0 closures, 0 mutation) ---
+(def- l1 ((k i64) (gx i64) (bx i64) (args (list str))) -> (list any) (list 'l1 k gx bx args))
+(def- l2 ((k i64) (gx i64) (gy i64) (bx i64) (args (list str))) -> (list any) (list 'l2 k gx gy bx args))
+(def- lp ((pid i64) (bin any) (bou any) (fl i64)) -> (list any) (list 'lp pid bin bou fl))
+
+(def- exec-step! ((sess rtf/RtFfiSession) (st (list any))) -> bool !ffi
+  (let ((tag (car st)))
+    (cond
+      ((eq tag 'l1) (progn (ok! (gexec/dw-gpu-launch! sess (at st 1) (at st 2) (at st 3) (at st 4)) "l1") t))
+      ((eq tag 'l2) (progn (ok! (gexec/dw-gpu-launch2d! sess (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)) "l2") t))
+      ((eq tag 'lp) (progn (ok! (gexec/dw-gpu-plan-run-ptrs! sess (at st 1) (at st 2) (at st 3) (at st 4)) "lp") t))
+      ((eq tag 'r4-sa)
+       (let* ((kfor (at st 1)) (hfl (at st 8)) (hfa (at st 9)) (ng (at st 12))
+              (_or (ok! (gexec/dw-gpu-launch! sess kfor 1 256 (list (cat "r:u32:" (str hfl)) (cat "w:u32:" (str hfa)) (cat "s:u32:" (str ng)))) "r4-fl-or"))
+              (need (res-ok! (gexec/dw-gpu-r4-needs-superacc! sess hfa 1) "r4-sa-chk")))
+         (if need
+           (let ((hacc (ok! (rtf/rtf-fill sess "u64" (fx* ng 64) 0) "r4-sa-acc")))
+             (ok! (gexec/dw-gpu-r4-superacc-run! sess (at st 2) (at st 3) (at st 4) (at st 5)
+                    (at st 6) (at st 7) hfl hacc (at st 10) (at st 11) ng 0) "r4-sa-run")
+             (exec-step! sess (at st 13))
+             (rtf/rtf-free sess hacc)
+             t)
+           t)))
+      (t (error "unknown step")))))
+
+(def- exec-steps! ((sess rtf/RtFfiSession) (steps (list (list any)))) -> bool !ffi
+  (if (null steps) t (progn (exec-step! sess (car steps)) (exec-steps! sess (cdr steps)))))
+
+(def- warmup-loop! ((sess rtf/RtFfiSession) (i i64) (n i64) (steps (list (list any)))) -> bool !ffi
+  (if (fx>= i n) t (progn (exec-steps! sess steps) (warmup-loop! sess (fx+ i 1) n steps))))
+
+(def- measure-loop! ((sess rtf/RtFfiSession) (i i64) (n i64) (l2p i64) (l2on bool)
+                     (e0 i64) (e1 i64) (steps (list (list any))) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n) (reverse acc)
+    (progn
+      (if l2on (c-cu-memset-d32 l2p (fxand i 255) 67108864) 0)
+      (c-cu-ev-record e0 0)
+      (exec-steps! sess steps)
+      (c-cu-ev-record e1 0)
+      (c-cu-ev-sync e1)
+      (measure-loop! sess (fx+ i 1) n l2p l2on e0 e1 steps (cons (cu-ev-ms! e0 e1) acc)))))
+
+(def- bench-steps! ((sess rtf/RtFfiSession) (l2p i64) (l2on bool) (wu i64) (it i64)
+                    (steps (list (list any)))) -> (list f64) !ffi
+  (let ((e0 (cu-ev-new!)) (e1 (cu-ev-new!)))
+    (warmup-loop! sess 0 wu steps)
+    (c-cu-ev-record e0 0) (c-cu-ev-sync e0)
+    (let ((samples (measure-loop! sess 0 it l2p l2on e0 e1 steps nil)))
+      (c-cu-ev-destroy e0) (c-cu-ev-destroy e1)
+      samples)))
+
+;; --- Stats (O(n log n) merge sort) & JSON + Persistent --serve Protocol ---
+(def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
+  (if (null xs) (cons a b) (split-f64 (cdr xs) b (cons (car xs) a))))
+
+(def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+  (cond ((null a) (append (reverse acc) b))
+        ((null b) (append (reverse acc) a))
+        ((not (f64< (car b) (car a))) (merge-f64 (cdr a) b (cons (car a) acc)))
+        (t (merge-f64 a (cdr b) (cons (car b) acc)))))
+
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (or (null xs) (null (cdr xs))) xs
+    (let ((p (split-f64 xs nil nil)))
+      (merge-f64 (sort-f64 (car p)) (sort-f64 (cdr p)) nil))))
+
+(def- nth-f64 ((xs (list f64)) (k i64)) -> f64
+  (if (fx<= k 0) (car xs) (nth-f64 (cdr xs) (fx- k 1))))
+
+(def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+(def- fmt4 ((v f64)) -> str (str v))
+
+(def- fmt-f64-list ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ", ") "]")
+    (fmt-f64-list (cdr xs) (cons (fmt4 (car xs)) acc))))
+
+(def- serve-body-json ((samples (list f64)) (has-par bool) (par f64)) -> str
+  (cat "{"
+       (if has-par (cat "\"parity\": " (fmt4 par) ", ") "")
+       "\"samples_ms\": " (fmt-f64-list samples nil) "}"))
+
+(def- cell-body-json ((samples (list f64)) (has-par bool) (par f64)) -> str
+  (let* ((ss (sort-f64 samples)) (n (len ss))
+         (med (nth-f64 ss (fxshr n 1)))
+         (mn (f64/ (sum-f64 ss 0.0) (f64 n))))
+    (cat "{\"median_ms\": " (fmt4 med) ", \"mean_ms\": " (fmt4 mn)
+         (if has-par (cat ", \"parity\": " (fmt4 par)) "")
+         ", \"samples_ms\": " (fmt-f64-list samples nil) "}")))
+
+(def- cell-json ((cid str) (samples (list f64)) (has-par bool) (par f64)) -> str
+  (cat "    \"" cid "\": " (cell-body-json samples has-par par)))
+
+(def- eval-par! ((sess rtf/RtFfiSession) (pspec (list any))) -> (pair bool f64) (!ffi !fs)
+  (let ((tag (car pspec)))
+    (cond
+      ((eq tag 'none) (cons nil 0.0))
+      ((eq tag 'u32) (cons t (f64 (ok! (gexec/dw-gpu-read-u32 sess (at pspec 1)) "par-u32"))))
+      ((eq tag 'u64) (cons t (read-u64-f64 sess (at pspec 1))))
+      ((eq tag 'f64) (cons t (read-f64-0 sess (at pspec 1))))
+      ((eq tag 'step-f64)
+       (progn (exec-step! sess (at pspec 1)) (ok! (rtf/rtf-sync sess) "psync")
+              (cons t (read-f64-0 sess (at pspec 2)))))
+      ((eq tag 'step-f64-ovf)
+       (progn (res-ok! (gexec/dw-gpu-check-r4d-overflow! sess (at pspec 3) (at pspec 4)) "r4d-measured-ovf")
+              (exec-step! sess (at pspec 1)) (ok! (rtf/rtf-sync sess) "psync")
+              (cons t (read-f64-0 sess (at pspec 2)))))
+      ((eq tag 'ids-file)
+       (let ((p (at pspec 1)) (h (at pspec 2)))
+         (if (not (equal p ""))
+           (progn (ok! (rtf/rtf-sync sess) "idsync")
+                  (write-file p (ok! (rtf/rtf-download-bytes sess h) "ids-dl")))
+           nil)
+         (cons nil 0.0)))
+      (t (cons nil 0.0)))))
+
+(def- parse-run-k ((line str)) -> i64
+  (let ((n (len line)))
+    (if (and (fx>= n 4) (equal (sub line 0 4) "RUN "))
+      (let ((r (s/trim (sub line 4 n)))) (if (equal r "") 1 (parse-u64 r)))
+      0)))
+
+(def- serve-loop! ((sess rtf/RtFfiSession) (l2p i64) (l2on bool) (e0 i64) (e1 i64)
+                   (steps (list (list any))) (pspec (list any))) -> bool (!io !ffi !fs)
+  (let ((line (read-line)))
+    (if (null line) t
+      (let ((tr (s/trim line)))
+        (cond
+          ((equal tr "QUIT") t)
+          ((fx> (parse-run-k tr) 0)
+           (let* ((k (parse-run-k tr))
+                  (samples (measure-loop! sess 0 k l2p l2on e0 e1 steps nil))
+                  (pr (eval-par! sess pspec)))
+             (print (serve-body-json samples (car pr) (cdr pr)))
+             (c-fflush 0)
+             (serve-loop! sess l2p l2on e0 e1 steps pspec)))
+          (t (serve-loop! sess l2p l2on e0 e1 steps pspec)))))))
+
+(def- run-cell! ((sess rtf/RtFfiSession) (cid str) (l2p i64) (l2on bool) (wu i64) (it i64)
+                 (serve? bool) (steps (list (list any))) (pspec (list any))) -> (list str) (!io !ffi !fs)
+  (if serve?
+    (let ((e0 (cu-ev-new!)) (e1 (cu-ev-new!)))
+      (warmup-loop! sess 0 wu steps)
+      (c-cu-ev-record e0 0) (c-cu-ev-sync e0)
+      (print "READY") (c-fflush 0)
+      (serve-loop! sess l2p l2on e0 e1 steps pspec)
+      (c-cu-ev-destroy e0) (c-cu-ev-destroy e1)
+      nil)
+    (let* ((samples (bench-steps! sess l2p l2on wu it steps))
+           (pr (eval-par! sess pspec)))
+      (list (cell-json cid samples (car pr) (cdr pr))))))
+
+(def- want-cell? ((filter-csv str) (cid str)) -> bool
+  (if (or (equal filter-csv "") (equal filter-csv "all")) t
+    (s/contains (cat "," filter-csv ",") (cat "," cid ","))))
+
+(def- ceil-div ((a i64) (b i64)) -> i64 (/ (fx+ a (fx- b 1)) b))
+
+;; --- Tiny Helper PTX Kernels (Resets, Parity Reductions, Exact Dataset Inits) ---
+(def- ptx-zero-f64 ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_zero_f64(.param .u64 p_a, .param .u64 n_a, .param .u32 s_n) {\n"
+         "  .reg .pred %p0; .reg .u32 %r<4>; .reg .u64 %rd<3>;\n"
+         "  ld.param.u64 %rd0, [p_a]; ld.param.u32 %r0, [s_n];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3;\n"
+         "  setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  mul.wide.u32 %rd1, %r1, 8; add.u64 %rd1, %rd0, %rd1; st.global.u64 [%rd1], 0;\n"
+         "L_d: ret; }\n")))
+
+(def- ptx-zero-u32 ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_zero_u32(.param .u64 p_a, .param .u64 n_a, .param .u32 s_n) {\n"
+         "  .reg .pred %p0; .reg .u32 %r<4>; .reg .u64 %rd<3>;\n"
+         "  ld.param.u64 %rd0, [p_a]; ld.param.u32 %r0, [s_n];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3;\n"
+         "  setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  mul.wide.u32 %rd1, %r1, 4; add.u64 %rd1, %rd0, %rd1; st.global.u32 [%rd1], 0;\n"
+         "L_d: ret; }\n")))
+
+(def- ptx-zero-r4-f64 ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_zero_r4_f64(.param .u64 p_c, .param .u64 n_c, .param .u64 p_n, .param .u64 n_n,"
+         " .param .u64 p_s, .param .u64 n_s, .param .u64 p_a, .param .u64 n_a, .param .u64 p_mn, .param .u64 n_mn,"
+         " .param .u64 p_mx, .param .u64 n_mx, .param .u64 p_fl, .param .u64 n_fl, .param .u32 s_ng) {\n"
+         "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<12>;\n"
+         "  ld.param.u64 %rd0, [p_c]; ld.param.u64 %rd1, [p_n]; ld.param.u64 %rd2, [p_s]; ld.param.u64 %rd3, [p_a];\n"
+         "  ld.param.u64 %rd4, [p_mn]; ld.param.u64 %rd5, [p_mx]; ld.param.u64 %rd6, [p_fl]; ld.param.u64 %rd10, [n_fl]; ld.param.u32 %r0, [s_ng];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3;\n"
+         "  setp.eq.u32 %p1, %r1, 0; @!%p1 bra L_m; cvt.u64.u32 %rd11, %r0; setp.gt.u64 %p1, %rd10, %rd11; @!%p1 bra L_m;\n"
+         "  shl.b64 %rd11, %rd11, 2; add.u64 %rd11, %rd6, %rd11; st.global.u32 [%rd11], 0;\n"
+         "L_m: setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  mul.wide.u32 %rd7, %r1, 8; mul.wide.u32 %rd8, %r1, 4;\n"
+         "  add.u64 %rd9, %rd0, %rd7; st.global.u64 [%rd9], 0; add.u64 %rd9, %rd1, %rd7; st.global.u64 [%rd9], 0;\n"
+         "  add.u64 %rd9, %rd2, %rd7; st.global.u64 [%rd9], 0; add.u64 %rd9, %rd3, %rd7; st.global.u64 [%rd9], 0;\n"
+         "  add.u64 %rd9, %rd4, %rd7; st.global.u64 [%rd9], 0xffffffffffffffff;\n"
+         "  add.u64 %rd9, %rd5, %rd7; st.global.u64 [%rd9], 0; add.u64 %rd9, %rd6, %rd8; st.global.u32 [%rd9], 0;\n"
+         "L_d: ret; }\n")))
+
+(def- ptx-zero-r4-i64 ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_zero_r4_i64(.param .u64 p_c, .param .u64 n_c, .param .u64 p_lo, .param .u64 n_lo,"
+         " .param .u64 p_hi, .param .u64 n_hi, .param .u64 p_mn, .param .u64 n_mn, .param .u64 p_mx, .param .u64 n_mx, .param .u32 s_ng) {\n"
+         "  .reg .pred %p0; .reg .u32 %r<4>; .reg .u64 %rd<10>;\n"
+         "  ld.param.u64 %rd0, [p_c]; ld.param.u64 %rd1, [p_lo]; ld.param.u64 %rd2, [p_hi];\n"
+         "  ld.param.u64 %rd3, [p_mn]; ld.param.u64 %rd4, [p_mx]; ld.param.u32 %r0, [s_ng];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3;\n"
+         "  setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  mul.wide.u32 %rd5, %r1, 8;\n"
+         "  add.u64 %rd6, %rd0, %rd5; st.global.u64 [%rd6], 0; add.u64 %rd6, %rd1, %rd5; st.global.u64 [%rd6], 0;\n"
+         "  add.u64 %rd6, %rd2, %rd5; st.global.u64 [%rd6], 0;\n"
+         "  add.u64 %rd6, %rd3, %rd5; st.global.u64 [%rd6], 0x7fffffffffffffff;\n"
+         "  add.u64 %rd6, %rd4, %rd5; st.global.u64 [%rd6], 0x8000000000000000;\n"
+         "L_d: ret; }\n")))
+
+;; Order- and payload-sensitive full-array sort parity verifier (R2a u32, R2b u64, R2c f32).
+;; Checks monotonic non-decreasing order across all N-1 adjacent pairs (outputs -1.0 on any inversion)
+;; and computes exact 48-bit position-weighted key^val checksum matching CUB 1-for-1.
+(def- ptx-par-sort-chk ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_par_sort_chk(.param .u64 p_k, .param .u64 n_k, .param .u64 p_v, .param .u64 n_v, .param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_mode) {\n"
+         "  .shared .align 8 .u64 sm_h[256]; .shared .align 4 .u32 sm_inv;\n"
+         "  .reg .pred %p<6>; .reg .u32 %r<16>; .reg .u64 %rd<16>; .reg .f32 %f<3>; .reg .f64 %fd0;\n"
+         "  ld.param.u64 %rd0, [p_k]; ld.param.u64 %rd1, [p_v]; ld.param.u64 %rd2, [p_out]; ld.param.u32 %r0, [s_n]; ld.param.u32 %r1, [s_mode];\n"
+         "  mov.u32 %r2, %tid.x; setp.eq.u32 %p0, %r2, 0; @%p0 st.shared.u32 [sm_inv], 0; bar.sync 0;\n"
+         "  mov.u64 %rd3, 0; mov.u32 %r3, %r2; sub.u32 %r4, %r0, 1;\n"
+         "L_lp: setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_rd;\n"
+         "  setp.eq.u32 %p1, %r1, 1; @%p1 bra L_u64; setp.eq.u32 %p2, %r1, 2; @%p2 bra L_f32;\n"
+         "  mul.wide.u32 %rd4, %r3, 4; add.u64 %rd5, %rd0, %rd4; ld.global.nc.u32 %r5, [%rd5];\n"
+         "  add.u64 %rd6, %rd1, %rd4; ld.global.nc.u32 %r6, [%rd6];\n"
+         "  setp.lt.u32 %p3, %r3, %r4; @!%p3 bra L_ac; ld.global.nc.u32 %r7, [%rd5 + 4];\n"
+         "  setp.gt.u32 %p4, %r5, %r7; @%p4 st.shared.u32 [sm_inv], 1; bra L_ac;\n"
+         "L_u64: mul.wide.u32 %rd4, %r3, 8; add.u64 %rd5, %rd0, %rd4; ld.global.nc.u64 %rd7, [%rd5];\n"
+         "  add.u64 %rd6, %rd1, %rd4; ld.global.nc.u64 %rd8, [%rd6];\n"
+         "  cvt.u32.u64 %r5, %rd7; shr.u64 %rd12, %rd7, 32; cvt.u32.u64 %r7, %rd12; mul.lo.u32 %r7, %r7, 2654435761; xor.b32 %r5, %r5, %r7;\n"
+         "  cvt.u32.u64 %r6, %rd8; shr.u64 %rd12, %rd8, 32; cvt.u32.u64 %r7, %rd12; mul.lo.u32 %r7, %r7, 2246822519; xor.b32 %r6, %r6, %r7;\n"
+         "  setp.lt.u32 %p3, %r3, %r4; @!%p3 bra L_ac; ld.global.nc.u64 %rd9, [%rd5 + 8];\n"
+         "  setp.gt.u64 %p4, %rd7, %rd9; @%p4 st.shared.u32 [sm_inv], 1; bra L_ac;\n"
+         "L_f32: mul.wide.u32 %rd4, %r3, 4; add.u64 %rd5, %rd0, %rd4; ld.global.nc.f32 %f0, [%rd5]; mov.b32 %r5, %f0;\n"
+         "  add.u64 %rd6, %rd1, %rd4; ld.global.nc.u32 %r6, [%rd6];\n"
+         "  setp.lt.u32 %p3, %r3, %r4; @!%p3 bra L_ac; ld.global.nc.f32 %f1, [%rd5 + 4];\n"
+         "  setp.gt.f32 %p4, %f0, %f1; @%p4 st.shared.u32 [sm_inv], 1;\n"
+         "L_ac: xor.b32 %r8, %r5, %r6; mul.lo.u32 %r9, %r3, 131; add.u32 %r9, %r9, 1;\n"
+         "  mul.wide.u32 %rd10, %r9, %r8; add.u64 %rd3, %rd3, %rd10; add.u32 %r3, %r3, 256; bra L_lp;\n"
+         "L_rd: shl.b32 %r10, %r2, 3; mov.u32 %r11, sm_h; add.u32 %r11, %r11, %r10; st.shared.u64 [%r11], %rd3; bar.sync 0;\n"
+         "  mov.u32 %r12, 128;\n"
+         "L_tr: setp.eq.u32 %p0, %r12, 0; @%p0 bra L_wr; setp.lt.u32 %p1, %r2, %r12; @!%p1 bra L_tb;\n"
+         "  add.u32 %r13, %r2, %r12; shl.b32 %r13, %r13, 3; mov.u32 %r14, sm_h; add.u32 %r14, %r14, %r13; ld.shared.u64 %rd11, [%r14];\n"
+         "  add.u64 %rd3, %rd3, %rd11; st.shared.u64 [%r11], %rd3;\n"
+         "L_tb: bar.sync 0; shr.u32 %r12, %r12, 1; bra L_tr;\n"
+         "L_wr: setp.eq.u32 %p0, %r2, 0; @!%p0 bra L_d;\n"
+         "  ld.shared.u32 %r15, [sm_inv]; setp.ne.u32 %p5, %r15, 0; @%p5 bra L_bad;\n"
+         "  and.b64 %rd3, %rd3, 0xffffffffffff; cvt.rn.f64.u64 %fd0, %rd3; st.global.f64 [%rd2], %fd0; bra L_d;\n"
+         "L_bad: mov.f64 %fd0, 0dBFF0000000000000; st.global.f64 [%rd2], %fd0;\nL_d: ret; }\n")))
+
+;; Exact materialized row/pair parity verifier for R1 (filter out_ids) and R3 (join out_p, out_b).
+;; Packs exact 53-bit integer: ((cnt & 0xFFFFFFF) << 25) | (H & 0x1FFFFFF).
+;; Full 32-bit avalanche mixing before 25-bit fold: pm = mix32(p) & 0x1FFFFFF, bm = mix32(b) & 0x1FFFFFF.
+;; For s_has_b=0: H = sum(pm). For s_has_b=1: H = sum((((pm|1)*(bm|1)) ^ (pm<<7) ^ (bm<<3)) & 0x1FFFFFF).
+(def- ptx-par-pair-chk ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_par_pair_chk(.param .u64 p_cnt, .param .u64 n_cnt, .param .u64 p_a, .param .u64 n_a, .param .u64 p_b, .param .u64 n_b, .param .u64 p_out, .param .u64 n_out, .param .u32 s_cnt64, .param .u32 s_has_b) {\n"
+         "  .shared .align 8 .u64 sm_h[256];\n"
+         "  .reg .pred %p<4>; .reg .u32 %r<16>; .reg .u64 %rd<16>; .reg .f64 %fd0;\n"
+         "  ld.param.u64 %rd0, [p_cnt]; ld.param.u64 %rd1, [p_a]; ld.param.u64 %rd2, [p_b]; ld.param.u64 %rd3, [p_out];\n"
+         "  ld.param.u32 %r0, [s_cnt64]; ld.param.u32 %r1, [s_has_b];\n"
+         "  setp.ne.u32 %p0, %r0, 0; @%p0 bra L_c64; ld.global.nc.u32 %r2, [%rd0]; cvt.u64.u32 %rd4, %r2; bra L_cok;\n"
+         "L_c64: ld.global.nc.u64 %rd4, [%rd0];\n"
+         "L_cok: mov.u32 %r3, %tid.x; cvt.u64.u32 %rd5, %r3; mov.u64 %rd6, 0;\n"
+         "L_lp: setp.ge.u64 %p1, %rd5, %rd4; @%p1 bra L_rd;\n"
+         "  shl.b64 %rd7, %rd5, 2; add.u64 %rd8, %rd1, %rd7; ld.global.nc.u32 %r4, [%rd8];\n"
+         "  shr.u32 %r11, %r4, 16; xor.b32 %r11, %r4, %r11; mul.lo.u32 %r11, %r11, 2654435761;\n"
+         "  shr.u32 %r12, %r11, 13; xor.b32 %r11, %r11, %r12; and.b32 %r11, %r11, 0x1ffffff;\n"
+         "  cvt.u64.u32 %rd9, %r11;\n"
+         "  setp.ne.u32 %p2, %r1, 0; @!%p2 bra L_nb;\n"
+         "  add.u64 %rd8, %rd2, %rd7; ld.global.nc.u32 %r5, [%rd8];\n"
+         "  shr.u32 %r13, %r5, 16; xor.b32 %r13, %r5, %r13; mul.lo.u32 %r13, %r13, 2246822519;\n"
+         "  shr.u32 %r14, %r13, 13; xor.b32 %r13, %r13, %r14; and.b32 %r13, %r13, 0x1ffffff;\n"
+         "  or.b32 %r12, %r11, 1; or.b32 %r14, %r13, 1; mul.wide.u32 %rd10, %r12, %r14;\n"
+         "  shl.b64 %rd13, %rd9, 7; cvt.u64.u32 %rd14, %r13; shl.b64 %rd14, %rd14, 3;\n"
+         "  xor.b64 %rd9, %rd10, %rd13; xor.b64 %rd9, %rd9, %rd14; and.b64 %rd9, %rd9, 0x1ffffff;\n"
+         "L_nb: add.u64 %rd6, %rd6, %rd9; add.u64 %rd5, %rd5, 256; bra L_lp;\n"
+         "L_rd: shl.b32 %r6, %r3, 3; mov.u32 %r7, sm_h; add.u32 %r7, %r7, %r6; st.shared.u64 [%r7], %rd6; bar.sync 0;\n"
+         "  mov.u32 %r8, 128;\n"
+         "L_tr: setp.eq.u32 %p0, %r8, 0; @%p0 bra L_wr; setp.lt.u32 %p1, %r3, %r8; @!%p1 bra L_tb;\n"
+         "  add.u32 %r9, %r3, %r8; shl.b32 %r9, %r9, 3; mov.u32 %r10, sm_h; add.u32 %r10, %r10, %r9; ld.shared.u64 %rd11, [%r10];\n"
+         "  add.u64 %rd6, %rd6, %rd11; st.shared.u64 [%r7], %rd6;\n"
+         "L_tb: bar.sync 0; shr.u32 %r8, %r8, 1; bra L_tr;\n"
+         "L_wr: setp.eq.u32 %p0, %r3, 0; @!%p0 bra L_d;\n"
+         "  and.b64 %rd4, %rd4, 0xfffffff; shl.b64 %rd4, %rd4, 25; and.b64 %rd6, %rd6, 0x1ffffff; or.b64 %rd12, %rd4, %rd6;\n"
+         "  cvt.rn.f64.u64 %fd0, %rd12; st.global.f64 [%rd3], %fd0;\nL_d: ret; }\n")))
+
+;; Exact full-array position-weighted 48-bit checksum for i64 outputs (R5d, all 16M elements, all 64 bits).
+(def- ptx-par-i64-pos-chk ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_par_i64_pos_chk(.param .u64 p_in, .param .u64 n_in, .param .u64 p_out, .param .u64 n_out, .param .u32 s_n) {\n"
+         "  .shared .align 8 .u64 sm[256]; .reg .pred %p<3>; .reg .u32 %r<12>; .reg .u64 %rd<10>; .reg .f64 %fd0;\n"
+         "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [s_n];\n"
+         "  mov.u32 %r1, %tid.x; mov.u64 %rd2, 0; mov.u32 %r2, %r1;\n"
+         "L_lp: setp.ge.u32 %p0, %r2, %r0; @%p0 bra L_rd;\n"
+         "  mul.wide.u32 %rd3, %r2, 8; add.u64 %rd3, %rd0, %rd3; ld.global.nc.u64 %rd4, [%rd3];\n"
+         "  cvt.u32.u64 %r3, %rd4; shr.u64 %rd5, %rd4, 32; cvt.u32.u64 %r4, %rd5; mul.lo.u32 %r4, %r4, 2654435761; xor.b32 %r3, %r3, %r4;\n"
+         "  mul.lo.u32 %r5, %r2, 131; add.u32 %r5, %r5, 1; mul.lo.u32 %r3, %r3, %r5;\n"
+         "  cvt.u64.u32 %rd6, %r3; add.u64 %rd2, %rd2, %rd6; add.u32 %r2, %r2, 256; bra L_lp;\n"
+         "L_rd: shl.b32 %r6, %r1, 3; mov.u32 %r7, sm; add.u32 %r7, %r7, %r6; st.shared.u64 [%r7], %rd2; bar.sync 0;\n"
+         "  mov.u32 %r8, 128;\n"
+         "L_tr: setp.eq.u32 %p0, %r8, 0; @%p0 bra L_wr; setp.lt.u32 %p1, %r1, %r8; @!%p1 bra L_tb;\n"
+         "  add.u32 %r9, %r1, %r8; shl.b32 %r9, %r9, 3; mov.u32 %r10, sm; add.u32 %r10, %r10, %r9; ld.shared.u64 %rd7, [%r10];\n"
+         "  add.u64 %rd2, %rd2, %rd7; st.shared.u64 [%r7], %rd2;\n"
+         "L_tb: bar.sync 0; shr.u32 %r8, %r8, 1; bra L_tr;\n"
+         "L_wr: setp.eq.u32 %p0, %r1, 0; @!%p0 bra L_d;\n"
+         "  and.b64 %rd2, %rd2, 0xffffffffffff; cvt.rn.f64.u64 %fd0, %rd2; st.global.f64 [%rd1], %fd0;\nL_d: ret; }\n")))
+
+;; Unconditional GPU OR-reduction of u32 flags[0..min(s_n, n_in)-1] into out[0] (bounds-clamped, zero stale state).
+(def- ptx-flag-or-any ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_flag_or_any(.param .u64 p_in, .param .u64 n_in, .param .u64 p_out, .param .u64 n_out, .param .u32 s_n) {\n"
+         "  .shared .align 4 .u32 sm[256]; .reg .pred %p<3>; .reg .u32 %r<12>; .reg .u64 %rd<6>;\n"
+         "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd3, [n_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [s_n];\n"
+         "  cvt.u64.u32 %rd4, %r0; min.u64 %rd4, %rd4, %rd3; cvt.u32.u64 %r0, %rd4;\n"
+         "  mov.u32 %r1, %tid.x; mov.u32 %r2, 0; mov.u32 %r3, %r1;\n"
+         "L_lp: setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_rd;\n"
+         "  mul.wide.u32 %rd2, %r3, 4; add.u64 %rd2, %rd0, %rd2; ld.global.nc.u32 %r4, [%rd2]; or.b32 %r2, %r2, %r4;\n"
+         "  add.u32 %r3, %r3, 256; bra L_lp;\n"
+         "L_rd: shl.b32 %r5, %r1, 2; mov.u32 %r6, sm; add.u32 %r6, %r6, %r5; st.shared.u32 [%r6], %r2; bar.sync 0;\n"
+         "  mov.u32 %r7, 128;\n"
+         "L_tr: setp.eq.u32 %p0, %r7, 0; @%p0 bra L_wr; setp.lt.u32 %p1, %r1, %r7; @!%p1 bra L_tb;\n"
+         "  add.u32 %r8, %r1, %r7; shl.b32 %r8, %r8, 2; mov.u32 %r9, sm; add.u32 %r9, %r9, %r8; ld.shared.u32 %r10, [%r9];\n"
+         "  or.b32 %r2, %r2, %r10; st.shared.u32 [%r6], %r2;\n"
+         "L_tb: bar.sync 0; shr.u32 %r7, %r7, 1; bra L_tr;\n"
+         "L_wr: setp.eq.u32 %p0, %r1, 0; @!%p0 bra L_d; st.global.u32 [%rd1], %r2;\nL_d: ret; }\n")))
+
+(def- ptx-par-sum ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_par_sum(.param .u64 p_in, .param .u64 n_in, .param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_stride, .param .u32 s_off, .param .u32 s_mode) {\n"
+         "  .shared .align 8 .f64 sm[256]; .reg .pred %p<6>; .reg .u32 %r<12>; .reg .u64 %rd<6>; .reg .f32 %f0; .reg .f64 %fd<4>;\n"
+         "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [s_n];\n"
+         "  ld.param.u32 %r1, [s_stride]; ld.param.u32 %r2, [s_off]; ld.param.u32 %r3, [s_mode];\n"
+         "  mov.u32 %r4, %tid.x; mov.f64 %fd0, 0d0000000000000000; mov.u32 %r5, %r4;\n"
+         "L_lp: setp.ge.u32 %p0, %r5, %r0; @%p0 bra L_rd;\n"
+         "  mad.lo.u32 %r6, %r5, %r1, %r2;\n"
+         "  setp.eq.u32 %p1, %r3, 1; @%p1 bra L_f32; setp.eq.u32 %p2, %r3, 2; @%p2 bra L_i64;\n"
+         "  setp.eq.u32 %p3, %r3, 3; @%p3 bra L_wf64; setp.eq.u32 %p4, %r3, 4; @%p4 bra L_wi64; setp.eq.u32 %p5, %r3, 5; @%p5 bra L_wf32;\n"
+         "  mul.wide.u32 %rd2, %r6, 8; add.u64 %rd2, %rd0, %rd2; ld.global.f64 %fd1, [%rd2]; bra L_ac;\n"
+         "L_f32: mul.wide.u32 %rd2, %r6, 4; add.u64 %rd2, %rd0, %rd2; ld.global.f32 %f0, [%rd2]; cvt.f64.f32 %fd1, %f0; bra L_ac;\n"
+         "L_i64: mul.wide.u32 %rd2, %r6, 8; add.u64 %rd2, %rd0, %rd2; ld.global.s64 %rd3, [%rd2]; cvt.rn.f64.s64 %fd1, %rd3; bra L_ac;\n"
+         "L_wf64: mul.wide.u32 %rd2, %r6, 8; add.u64 %rd2, %rd0, %rd2; ld.global.f64 %fd1, [%rd2];\n"
+         "  and.b32 %r10, %r5, 1023; add.u32 %r10, %r10, 1; cvt.rn.f64.u32 %fd2, %r10; mul.rn.f64 %fd1, %fd1, %fd2; bra L_ac;\n"
+         "L_wi64: mul.wide.u32 %rd2, %r6, 8; add.u64 %rd2, %rd0, %rd2; ld.global.s64 %rd3, [%rd2];\n"
+         "  add.u32 %r10, %r5, 1; cvt.u64.u32 %rd4, %r10; mul.lo.s64 %rd3, %rd3, %rd4; cvt.rn.f64.s64 %fd1, %rd3; bra L_ac;\n"
+         "L_wf32: mul.wide.u32 %rd2, %r6, 4; add.u64 %rd2, %rd0, %rd2; ld.global.u32 %r10, [%rd2];\n"
+         "  mul.lo.u32 %r11, %r5, 2654435761; rem.u32 %r11, %r11, 1021; cvt.rn.f32.u32 %f0, %r11;\n"
+         "  mul.rn.f32 %f0, %f0, 0f3B800000; sub.rn.f32 %f0, %f0, 0f3F000000; mul.rn.f32 %f0, %f0, 0f3FA00000;\n"
+         "  mov.b32 %r11, %f0; setp.eq.u32 %p5, %r10, %r11; selp.f64 %fd1, 0d3FF0000000000000, 0d0000000000000000, %p5;\n"
+         "L_ac: add.rn.f64 %fd0, %fd0, %fd1; add.u32 %r5, %r5, 256; bra L_lp;\n"
+         "L_rd: shl.b32 %r7, %r4, 3; mov.u32 %r8, sm; add.u32 %r8, %r8, %r7; st.shared.f64 [%r8], %fd0; bar.sync 0;\n"
+         "  mov.u32 %r9, 128;\n"
+         "L_tr: setp.eq.u32 %p0, %r9, 0; @%p0 bra L_wr; setp.lt.u32 %p1, %r4, %r9; @!%p1 bra L_tb;\n"
+         "  add.u32 %r6, %r4, %r9; shl.b32 %r6, %r6, 3; mov.u32 %r7, sm; add.u32 %r7, %r7, %r6; ld.shared.f64 %fd1, [%r7];\n"
+         "  add.rn.f64 %fd0, %fd0, %fd1; st.shared.f64 [%r8], %fd0;\n"
+         "L_tb: bar.sync 0; shr.u32 %r9, %r9, 1; bra L_tr;\n"
+         "L_wr: setp.eq.u32 %p0, %r4, 0; @!%p0 bra L_d; st.global.f64 [%rd1], %fd0;\nL_d: ret; }\n")))
+
+;; Group-weighted all-6-aggregate Q1 parity verifier: sum_{g=0..5} (g+1) * (sum_qty+base+disc_p+chg+disc + count).
+(def- ptx-par-q1 ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_par_q1(.param .u64 p_of, .param .u64 n_of, .param .u64 p_oc, .param .u64 n_oc, .param .u64 p_out, .param .u64 n_out) {\n"
+         "  .reg .pred %p<2>; .reg .u32 %r<4>; .reg .u64 %rd<8>; .reg .f64 %fd<8>;\n"
+         "  mov.u32 %r0, %tid.x; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_d;\n"
+         "  ld.param.u64 %rd0, [p_of]; ld.param.u64 %rd1, [p_oc]; ld.param.u64 %rd2, [p_out];\n"
+         "  mov.f64 %fd0, 0d0000000000000000; mov.u32 %r1, 0;\n"
+         "L_g: setp.ge.u32 %p1, %r1, 6; @%p1 bra L_st;\n"
+         "  mul.wide.u32 %rd3, %r1, 40; add.u64 %rd3, %rd0, %rd3;\n"
+         "  ld.global.f64 %fd1, [%rd3]; ld.global.f64 %fd2, [%rd3 + 8]; add.rn.f64 %fd1, %fd1, %fd2;\n"
+         "  ld.global.f64 %fd2, [%rd3 + 16]; add.rn.f64 %fd1, %fd1, %fd2; ld.global.f64 %fd2, [%rd3 + 24]; add.rn.f64 %fd1, %fd1, %fd2;\n"
+         "  ld.global.f64 %fd2, [%rd3 + 32]; add.rn.f64 %fd1, %fd1, %fd2;\n"
+         "  mul.wide.u32 %rd4, %r1, 8; add.u64 %rd4, %rd1, %rd4; ld.global.u64 %rd5, [%rd4]; cvt.rn.f64.u64 %fd2, %rd5; add.rn.f64 %fd1, %fd1, %fd2;\n"
+         "  add.u32 %r2, %r1, 1; cvt.rn.f64.u32 %fd3, %r2; fma.rn.f64 %fd0, %fd1, %fd3, %fd0;\n"
+         "  add.u32 %r1, %r1, 1; bra L_g;\n"
+         "L_st: st.global.f64 [%rd2], %fd0;\nL_d: ret; }\n")))
+
+;; --- Family 1: R1 Filter/Scan (4 cells, 8192-row tiles + exact materialized row-ID parity) ---
+(def- bench-r1 ((sess rtf/RtFfiSession) (arch sym) (ki32 i64) (kf64 i64) (kpair i64)
+                (l2p i64) (l2on bool) (wu i64) (it i64) (fcsv str) (serve? bool)) -> (list str) (!io !ffi !fs)
+  (let* ((km32 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r1_mask_count_i32" 256 0 (rscan/dw-ptx-r1-mask-count arch 'i32 nil)) "km32"))
+         (km64 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r1_mask_count_f64" 256 0 (rscan/dw-ptx-r1-mask-count arch 'f64 nil)) "km64"))
+         (kmnu (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r1_mask_count_i32_null" 256 0 (rscan/dw-ptx-r1-mask-count arch 'i32 t)) "kmnu"))
+         (ksc  (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r1_scan_tiles" 256 0 (rscan/dw-ptx-r1-scan-tiles arch)) "ksc"))
+         (kct  (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r1_scatter_mask" 256 0 (rscan/dw-ptx-r1-scatter-mask arch)) "kct"))
+         (hpar (ok! (rtf/rtf-fill sess "f64" 1 0) "r1par"))
+         (ab (if (or (want-cell? fcsv "R1a_Filter_i32_100M_50pct") (want-cell? fcsv "R1b_Filter_i32_100M_10pct"))
+               (let* ((n 100000000) (nt (ceil-div n 8192))
+                      (hin (ok! (rtf/rtf-fill sess "i32" n 0) "r1in"))
+                      (hmk (ok! (rtf/rtf-fill sess "u32" (fx* nt 256) 0) "r1mk"))
+                      (hcn (ok! (rtf/rtf-fill sess "u32" nt 0) "r1cn"))
+                      (hof (ok! (rtf/rtf-fill sess "u32" (fx+ nt 1) 0) "r1of"))
+                      (hto (ok! (rtf/rtf-fill sess "u32" 1 0) "r1to"))
+                      (hou (ok! (rtf/rtf-fill sess "u32" n 0) "r1ou"))
+                      (_ (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div n 256) 256 (list (cat "w:i32:" (str hin)) (cat "s:u32:" (str n)) "s:u32:100" "s:u32:1" "s:u32:0")) "i1"))
+                      (_c1 (progn (ok! (gexec/dw-gpu-launch! sess km32 nt 256 (list (cat "r:i32:" (str hin)) (cat "w:u32:" (str hmk)) (cat "w:u32:" (str hcn)) (cat "s:u32:" (str n)) "s:u32:2" "s:i32:50" "s:i32:0")) "p1m")
+                                  (ok! (gexec/dw-gpu-launch! sess ksc 1 256 (list (cat "r:u32:" (str hcn)) (cat "w:u32:" (str hof)) (cat "w:u32:" (str hto)) (cat "s:u32:" (str nt)))) "p1s")
+                                  (res-ok! (gexec/dw-gpu-check-out-capacity! sess hto 0 nil n) "r1ab-cap")))
+                      (ps (list 'step-f64 (l1 kpair 1 256 (list (cat "r:u32:" (str hto)) (cat "r:u32:" (str hou)) (cat "r:u32:" (str hou)) (cat "w:f64:" (str hpar)) "s:u32:0" "s:u32:0")) hpar))
+                      (ra (if (want-cell? fcsv "R1a_Filter_i32_100M_50pct")
+                            (run-cell! sess "R1a_Filter_i32_100M_50pct" l2p l2on wu it serve? (list
+                              (l1 km32 nt 256 (list (cat "r:i32:" (str hin)) (cat "w:u32:" (str hmk)) (cat "w:u32:" (str hcn)) (cat "s:u32:" (str n)) "s:u32:2" "s:i32:50" "s:i32:0"))
+                              (l1 ksc 1 256 (list (cat "r:u32:" (str hcn)) (cat "w:u32:" (str hof)) (cat "w:u32:" (str hto)) (cat "s:u32:" (str nt))))
+                              (l1 kct nt 256 (list (cat "r:u32:" (str hmk)) (cat "r:u32:" (str hof)) (cat "w:u32:" (str hou)) (cat "s:u32:" (str nt))))) ps) nil))
+                      (rb (if (want-cell? fcsv "R1b_Filter_i32_100M_10pct")
+                            (run-cell! sess "R1b_Filter_i32_100M_10pct" l2p l2on wu it serve? (list
+                              (l1 km32 nt 256 (list (cat "r:i32:" (str hin)) (cat "w:u32:" (str hmk)) (cat "w:u32:" (str hcn)) (cat "s:u32:" (str n)) "s:u32:2" "s:i32:10" "s:i32:0"))
+                              (l1 ksc 1 256 (list (cat "r:u32:" (str hcn)) (cat "w:u32:" (str hof)) (cat "w:u32:" (str hto)) (cat "s:u32:" (str nt))))
+                              (l1 kct nt 256 (list (cat "r:u32:" (str hmk)) (cat "r:u32:" (str hof)) (cat "w:u32:" (str hou)) (cat "s:u32:" (str nt))))) ps) nil)))
+                 (free-all! sess (list hin hmk hcn hof hto hou))
+                 (append ra rb)) nil))
+         (rc (if (want-cell? fcsv "R1c_Filter_f64_50M_50pct")
+               (let* ((n 50000000) (nt (ceil-div n 8192))
+                      (hin (ok! (rtf/rtf-fill sess "f64" n 0) "r1cin"))
+                      (hmk (ok! (rtf/rtf-fill sess "u32" (fx* nt 256) 0) "r1cmk"))
+                      (hcn (ok! (rtf/rtf-fill sess "u32" nt 0) "r1ccn"))
+                      (hof (ok! (rtf/rtf-fill sess "u32" (fx+ nt 1) 0) "r1cof"))
+                      (hto (ok! (rtf/rtf-fill sess "u32" 1 0) "r1cto"))
+                      (hou (ok! (rtf/rtf-fill sess "u32" n 0) "r1cou"))
+                      (_ (ok! (gexec/dw-gpu-launch! sess kf64 (ceil-div n 256) 256 (list (cat "w:f64:" (str hin)) (cat "s:u32:" (str n)) "s:u32:100" "s:f64:1.0" "s:f64:0.0")) "i1c"))
+                      (_cc (progn (ok! (gexec/dw-gpu-launch! sess km64 nt 256 (list (cat "r:f64:" (str hin)) (cat "w:u32:" (str hmk)) (cat "w:u32:" (str hcn)) (cat "s:u32:" (str n)) "s:u32:2" "s:f64:50.0" "s:f64:0.0")) "p1cm")
+                                  (ok! (gexec/dw-gpu-launch! sess ksc 1 256 (list (cat "r:u32:" (str hcn)) (cat "w:u32:" (str hof)) (cat "w:u32:" (str hto)) (cat "s:u32:" (str nt)))) "p1cs")
+                                  (res-ok! (gexec/dw-gpu-check-out-capacity! sess hto 0 nil n) "r1c-cap")))
+                      (ps (list 'step-f64 (l1 kpair 1 256 (list (cat "r:u32:" (str hto)) (cat "r:u32:" (str hou)) (cat "r:u32:" (str hou)) (cat "w:f64:" (str hpar)) "s:u32:0" "s:u32:0")) hpar))
+                      (r3 (run-cell! sess "R1c_Filter_f64_50M_50pct" l2p l2on wu it serve? (list
+                            (l1 km64 nt 256 (list (cat "r:f64:" (str hin)) (cat "w:u32:" (str hmk)) (cat "w:u32:" (str hcn)) (cat "s:u32:" (str n)) "s:u32:2" "s:f64:50.0" "s:f64:0.0"))
+                            (l1 ksc 1 256 (list (cat "r:u32:" (str hcn)) (cat "w:u32:" (str hof)) (cat "w:u32:" (str hto)) (cat "s:u32:" (str nt))))
+                            (l1 kct nt 256 (list (cat "r:u32:" (str hmk)) (cat "r:u32:" (str hof)) (cat "w:u32:" (str hou)) (cat "s:u32:" (str nt))))) ps)))
+                 (free-all! sess (list hin hmk hcn hof hto hou)) r3) nil))
+         (rd (if (want-cell? fcsv "R1d_Filter_i32_Null3VL_50M")
+               (let* ((n 50000000) (nt (ceil-div n 8192))
+                      (hin (ok! (rtf/rtf-fill sess "i32" n 0) "r1din"))
+                      (hvl (ok! (rtf/rtf-fill sess "u32" (ceil-div n 32) 1431655765) "r1dvl"))
+                      (hmk (ok! (rtf/rtf-fill sess "u32" (fx* nt 256) 0) "r1dmk"))
+                      (hcn (ok! (rtf/rtf-fill sess "u32" nt 0) "r1dcn"))
+                      (hof (ok! (rtf/rtf-fill sess "u32" (fx+ nt 1) 0) "r1dof"))
+                      (hto (ok! (rtf/rtf-fill sess "u32" 1 0) "r1dto"))
+                      (hou (ok! (rtf/rtf-fill sess "u32" n 0) "r1dou"))
+                      (_ (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div n 256) 256 (list (cat "w:i32:" (str hin)) (cat "s:u32:" (str n)) "s:u32:100" "s:u32:1" "s:u32:0")) "i1d"))
+                      (_cd (progn (ok! (gexec/dw-gpu-launch! sess kmnu nt 256 (list (cat "r:i32:" (str hin)) (cat "r:u32:" (str hvl)) (cat "w:u32:" (str hmk)) (cat "w:u32:" (str hcn)) (cat "s:u32:" (str n)) "s:u32:2" "s:i32:50" "s:i32:0")) "p1dm")
+                                  (ok! (gexec/dw-gpu-launch! sess ksc 1 256 (list (cat "r:u32:" (str hcn)) (cat "w:u32:" (str hof)) (cat "w:u32:" (str hto)) (cat "s:u32:" (str nt)))) "p1ds")
+                                  (res-ok! (gexec/dw-gpu-check-out-capacity! sess hto 0 nil n) "r1d-cap")))
+                      (ps (list 'step-f64 (l1 kpair 1 256 (list (cat "r:u32:" (str hto)) (cat "r:u32:" (str hou)) (cat "r:u32:" (str hou)) (cat "w:f64:" (str hpar)) "s:u32:0" "s:u32:0")) hpar))
+                      (r4 (run-cell! sess "R1d_Filter_i32_Null3VL_50M" l2p l2on wu it serve? (list
+                            (l1 kmnu nt 256 (list (cat "r:i32:" (str hin)) (cat "r:u32:" (str hvl)) (cat "w:u32:" (str hmk)) (cat "w:u32:" (str hcn)) (cat "s:u32:" (str n)) "s:u32:2" "s:i32:50" "s:i32:0"))
+                            (l1 ksc 1 256 (list (cat "r:u32:" (str hcn)) (cat "w:u32:" (str hof)) (cat "w:u32:" (str hto)) (cat "s:u32:" (str nt))))
+                            (l1 kct nt 256 (list (cat "r:u32:" (str hmk)) (cat "r:u32:" (str hof)) (cat "w:u32:" (str hou)) (cat "s:u32:" (str nt))))) ps)))
+                 (free-all! sess (list hin hvl hmk hcn hof hto hou)) r4) nil)))
+    (rtf/rtf-free sess hpar)
+    (append ab (append rc rd))))
+
+;; --- Family 2: R2 8-Bit Onesweep Radix Sort + R2d Top-K (4 cells) ---
+(def- r2-os-pass-steps ((kos i64) (dt str) (isf bool) (bx i64)
+                        (kin i64) (vin i64) (k0 i64) (v0 i64) (k1 i64) (v1 i64)
+                        (hgo i64) (htc i64) (hlb i64) (n i64) (nt i64) (p i64) (np i64)) -> (list (list any))
+  (if (fx>= p np)
+    nil
+    (let* ((vdt (if (equal dt "u64") "u64" "u32"))
+           (ki
+             (cond
+               ((fx= p 0) kin)
+               ((fx= (fxand p 1) 1) k1)
+               (t k0)))
+           (vi
+             (cond
+               ((fx= p 0) vin)
+               ((fx= (fxand p 1) 1) v1)
+               (t v0)))
+           (ko (if (fx= (fxand p 1) 0) k1 k0))
+           (vo (if (fx= (fxand p 1) 0) v1 v0))
+           (osa (append (list (cat "r:" dt ":" (str ki)) (cat "r:" vdt ":" (str vi)) (cat "w:" dt ":" (str ko)) (cat "w:" vdt ":" (str vo))
+                              (cat "r:u32:" (str hgo)) (cat "w:u32:" (str htc)) (cat "w:u32:" (str hlb))
+                              (cat "s:u32:" (str n)) (cat "s:u32:" (str nt)) (cat "s:u32:" (str p)))
+                        (if isf '("s:u32:1") nil))))
+      (cons (l1 kos nt bx osa) (r2-os-pass-steps kos dt isf bx kin vin k0 v0 k1 v1 hgo htc hlb n nt (fx+ p 1) np)))))
+
+(def- r2-build-steps ((kha i64) (khs i64) (kos i64) (dt str) (isf bool) (bx i64)
+                      (kin i64) (vin i64) (k0 i64) (v0 i64) (k1 i64) (v1 i64)
+                      (hgh i64) (hgo i64) (htc i64) (hlb i64) (n i64) (nt i64) (np i64)) -> (list (list any))
+  (let* ((vdt (if (equal dt "u64") "u64" "u32"))
+         (g-ha (if (fx< nt 432) nt 432))
+         (ha-a (append (list (cat "r:" dt ":" (str kin)) (cat "r:" vdt ":" (str vin))
+                             (cat "w:" dt ":" (str k1)) (cat "w:" vdt ":" (str v1))
+                             (cat "w:u32:" (str hgh)) (cat "s:u32:" (str n))) (if isf '("s:u32:1") nil)))
+         (hs-a (list (cat "w:u32:" (str hgh)) (cat "w:u32:" (str hgo)) (cat "w:u32:" (str htc)) (cat "w:u32:" (str hlb)) (cat "s:u32:" (str np)) (cat "s:u32:" (str nt)))))
+    (cons (l1 kha g-ha 256 ha-a)
+          (cons (l1 khs 432 256 hs-a)
+                (r2-os-pass-steps kos dt isf bx kin vin k0 v0 k1 v1 hgo htc hlb n nt 0 np)))))
+
+(def- ptx-init-r2-u32-full ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (string-join (list
+      ".version 8.0" (cat ".target " tstr) ".address_size 64"
+      ".visible .entry dw_init_r2_u32_full(.param .u64 p_out, .param .u64 n_out, .param .u32 s_n) {"
+      "  .reg .pred %p<2>; .reg .b32 %r<6>; .reg .b64 %rd<6>;"
+      "  ld.param.u64 %rd1, [p_out]; ld.param.u32 %r1, [s_n];"
+      "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r2, %r2, %r3, %r4;"
+      "  setp.ge.u32 %p0, %r2, %r1; @%p0 bra L_d;"
+      "  cvt.u64.u32 %rd2, %r2; mul.lo.u64 %rd2, %rd2, 6364136223846793005; add.u64 %rd2, %rd2, 1442695040888963407;"
+      "  shr.u64 %rd2, %rd2, 32; cvt.u32.u64 %r5, %rd2;"
+      "  mul.wide.u32 %rd4, %r2, 4; add.u64 %rd4, %rd1, %rd4; st.global.u32 [%rd4], %r5;"
+      "L_d: ret; }") "\n")))
+
+(def- ptx-init-r2-u64-full ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (string-join (list
+      ".version 8.0" (cat ".target " tstr) ".address_size 64"
+      ".visible .entry dw_init_r2_u64_full(.param .u64 p_out, .param .u64 n_out, .param .u32 s_n) {"
+      "  .reg .pred %p<2>; .reg .b32 %r<6>; .reg .b64 %rd<6>;"
+      "  ld.param.u64 %rd1, [p_out]; ld.param.u32 %r1, [s_n];"
+      "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r2, %r2, %r3, %r4;"
+      "  setp.ge.u32 %p0, %r2, %r1; @%p0 bra L_d;"
+      "  cvt.u64.u32 %rd2, %r2; mul.lo.u64 %rd2, %rd2, 6364136223846793005; add.u64 %rd2, %rd2, 1442695040888963407;"
+      "  shr.u64 %rd3, %rd2, 33; xor.b64 %rd2, %rd2, %rd3; mul.lo.u64 %rd2, %rd2, 0xff51afd7ed558ccd;"
+      "  mul.wide.u32 %rd4, %r2, 8; add.u64 %rd4, %rd1, %rd4; st.global.u64 [%rd4], %rd2;"
+      "L_d: ret; }") "\n")))
+
+(def- ptx-init-r2-f32-full ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (string-join (list
+      ".version 8.0" (cat ".target " tstr) ".address_size 64"
+      ".visible .entry dw_init_r2_f32_full(.param .u64 p_out, .param .u64 n_out, .param .u32 s_n) {"
+      "  .reg .pred %p<2>; .reg .b32 %r<8>; .reg .b64 %rd<6>; .reg .f32 %f<2>;"
+      "  ld.param.u64 %rd1, [p_out]; ld.param.u32 %r1, [s_n];"
+      "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r2, %r2, %r3, %r4;"
+      "  setp.ge.u32 %p0, %r2, %r1; @%p0 bra L_d;"
+      "  cvt.u64.u32 %rd2, %r2; mul.lo.u64 %rd2, %rd2, 6364136223846793005; add.u64 %rd2, %rd2, 1442695040888963407;"
+      "  shr.u64 %rd2, %rd2, 40; cvt.s32.u64 %r5, %rd2; sub.s32 %r5, %r5, 8388608; cvt.rn.f32.s32 %f0, %r5; mul.f32 %f0, %f0, 0f3A83126F;"
+      "  mul.wide.u32 %rd4, %r2, 4; add.u64 %rd4, %rd1, %rd4; st.global.f32 [%rd4], %f0;"
+      "L_d: ret; }") "\n")))
+
+(def- bench-r2 ((sess rtf/RtFfiSession) (arch sym) (ki32 i64) (ku64 i64) (kf32 i64) (kend i64) (ksum i64)
+                (l2p i64) (l2on bool) (wu i64) (it i64) (fcsv str) (serve? bool)) -> (list str) (!io !ffi !fs)
+  (let* ((khs (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2_hist_scan" 256 0 (rscan/dw-ptx-r2-hist-scan arch)) "khs"))
+         (hpar (ok! (rtf/rtf-fill sess "f64" 1 0) "r2par"))
+         (ra (if (want-cell? fcsv "R2a_RadixSort_u32_u32_50M")
+               (let* ((n 50000000) (nt (ceil-div n 6912))
+                      (kgen32 (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_r2_u32_full" 256 0 (ptx-init-r2-u32-full arch)) "kgen32"))
+                      (kha (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2_hist_all_u32" 256 0 (rscan/dw-ptx-r2-hist-all arch 'u32)) "kha32"))
+                      (kos (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2_onesweep_u32" 384 0 (rscan/dw-ptx-r2-onesweep arch 'u32)) "kos32"))
+                      (kin (ok! (rtf/rtf-fill sess "u32" n 0) "kin")) (vin (ok! (rtf/rtf-fill sess "u32" n 0) "vin"))
+                      (k0 (ok! (rtf/rtf-fill sess "u32" n 0) "k0")) (v0 (ok! (rtf/rtf-fill sess "u32" n 0) "v0"))
+                      (k1 (ok! (rtf/rtf-fill sess "u32" n 0) "k1")) (v1 (ok! (rtf/rtf-fill sess "u32" n 0) "v1"))
+                      (hgh (ok! (rtf/rtf-fill sess "u32" 1024 0) "gh")) (hgo (ok! (rtf/rtf-fill sess "u32" 1024 0) "go"))
+                      (htc (ok! (rtf/rtf-fill sess "u32" 4 0) "tc")) (hlb (ok! (rtf/rtf-fill sess "u32" (fx* 4 (fx* nt 256)) 0) "lb"))
+                      (_0 (res-ok! (gexec/dw-gpu-check-r2-pingpong! sess n kin vin k0 v0 k1 v1) "r2a-chk"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess kgen32 (ceil-div n 256) 256 (list (cat "w:u32:" (str kin)) (cat "s:u32:" (str n)))) "ik0"))
+                      (_2 (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div n 256) 256 (list (cat "w:u32:" (str vin)) (cat "s:u32:" (str n)) "s:u32:0" "s:u32:1" "s:u32:0")) "iv0"))
+                      (ps (list 'step-f64 (l1 kend 1 256 (list (cat "r:u32:" (str k0)) (cat "r:u32:" (str v0)) (cat "w:f64:" (str hpar)) (cat "s:u32:" (str n)) "s:u32:0")) hpar))
+                      (r1 (run-cell! sess "R2a_RadixSort_u32_u32_50M" l2p l2on wu it serve? (r2-build-steps kha khs kos "u32" nil 384 kin vin k0 v0 k1 v1 hgh hgo htc hlb n nt 4) ps)))
+                 (free-all! sess (list kin vin k0 v0 k1 v1 hgh hgo htc hlb)) r1) nil))
+         (rb (if (want-cell? fcsv "R2b_RadixSort_u64_u64_25M")
+               (let* ((n 25000000) (nt (ceil-div n 4608))
+                      (kgen64 (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_r2_u64_full" 256 0 (ptx-init-r2-u64-full arch)) "kgen64"))
+                      (kha (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2_hist_all_u64" 256 0 (rscan/dw-ptx-r2-hist-all arch 'u64)) "kha64"))
+                      (kos (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2_onesweep_u64" 512 0 (rscan/dw-ptx-r2-onesweep arch 'u64)) "kos64"))
+                      (kin (ok! (rtf/rtf-fill sess "u64" n 0) "kin")) (vin (ok! (rtf/rtf-fill sess "u64" n 0) "vin"))
+                      (k0 (ok! (rtf/rtf-fill sess "u64" n 0) "k0")) (v0 (ok! (rtf/rtf-fill sess "u64" n 0) "v0"))
+                      (k1 (ok! (rtf/rtf-fill sess "u64" n 0) "k1")) (v1 (ok! (rtf/rtf-fill sess "u64" n 0) "v1"))
+                      (hgh (ok! (rtf/rtf-fill sess "u32" 2048 0) "gh")) (hgo (ok! (rtf/rtf-fill sess "u32" 2048 0) "go"))
+                      (htc (ok! (rtf/rtf-fill sess "u32" 8 0) "tc")) (hlb (ok! (rtf/rtf-fill sess "u32" (fx* 8 (fx* nt 256)) 0) "lb"))
+                      (_0 (res-ok! (gexec/dw-gpu-check-r2-pingpong! sess n kin vin k0 v0 k1 v1) "r2b-chk"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess kgen64 (ceil-div n 256) 256 (list (cat "w:u64:" (str kin)) (cat "s:u32:" (str n)))) "ik64"))
+                      (_2 (ok! (gexec/dw-gpu-launch! sess ku64 (ceil-div n 256) 256 (list (cat "w:u64:" (str vin)) (cat "s:u32:" (str n)) "s:u32:2654435761" "s:u32:2246822519" "s:u32:0")) "iv64"))
+                      (ps (list 'step-f64 (l1 kend 1 256 (list (cat "r:u64:" (str k0)) (cat "r:u64:" (str v0)) (cat "w:f64:" (str hpar)) (cat "s:u32:" (str n)) "s:u32:1")) hpar))
+                      (r2 (run-cell! sess "R2b_RadixSort_u64_u64_25M" l2p l2on wu it serve? (r2-build-steps kha khs kos "u64" nil 512 kin vin k0 v0 k1 v1 hgh hgo htc hlb n nt 8) ps)))
+                 (free-all! sess (list kin vin k0 v0 k1 v1 hgh hgo htc hlb)) r2) nil))
+         (rc (if (want-cell? fcsv "R2c_RadixSort_f32_u32_50M")
+               (let* ((n 50000000) (nt (ceil-div n 6912))
+                      (kgenf (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_r2_f32_full" 256 0 (ptx-init-r2-f32-full arch)) "kgenf"))
+                      (kha (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2_hist_all_f32" 256 0 (rscan/dw-ptx-r2-hist-all arch 'f32)) "khaf32"))
+                      (kos (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2_onesweep_f32" 384 0 (rscan/dw-ptx-r2-onesweep arch 'f32)) "kosf32"))
+                      (kin (ok! (rtf/rtf-fill sess "f32" n 0) "kin")) (vin (ok! (rtf/rtf-fill sess "u32" n 0) "vin"))
+                      (k0 (ok! (rtf/rtf-fill sess "f32" n 0) "k0")) (v0 (ok! (rtf/rtf-fill sess "u32" n 0) "v0"))
+                      (k1 (ok! (rtf/rtf-fill sess "f32" n 0) "k1")) (v1 (ok! (rtf/rtf-fill sess "u32" n 0) "v1"))
+                      (hgh (ok! (rtf/rtf-fill sess "u32" 1024 0) "gh")) (hgo (ok! (rtf/rtf-fill sess "u32" 1024 0) "go"))
+                      (htc (ok! (rtf/rtf-fill sess "u32" 4 0) "tc")) (hlb (ok! (rtf/rtf-fill sess "u32" (fx* 4 (fx* nt 256)) 0) "lb"))
+                      (_0 (res-ok! (gexec/dw-gpu-check-r2-pingpong! sess n kin vin k0 v0 k1 v1) "r2c-chk"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess kgenf (ceil-div n 256) 256 (list (cat "w:f32:" (str kin)) (cat "s:u32:" (str n)))) "ikf"))
+                      (_2 (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div n 256) 256 (list (cat "w:u32:" (str vin)) (cat "s:u32:" (str n)) "s:u32:0" "s:u32:1" "s:u32:0")) "ivf"))
+                      (ps (list 'step-f64 (l1 kend 1 256 (list (cat "r:f32:" (str k0)) (cat "r:u32:" (str v0)) (cat "w:f64:" (str hpar)) (cat "s:u32:" (str n)) "s:u32:2")) hpar))
+                      (r3 (run-cell! sess "R2c_RadixSort_f32_u32_50M" l2p l2on wu it serve? (r2-build-steps kha khs kos "f32" t 384 kin vin k0 v0 k1 v1 hgh hgo htc hlb n nt 4) ps)))
+                 (free-all! sess (list kin vin k0 v0 k1 v1 hgh hgo htc hlb)) r3) nil))
+         (rd (if (want-cell? fcsv "R2d_BitonicTopK_f32_10M_K64")
+               (let* ((n 10000000) (sp 256)
+                      (ksp (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2d_topk_split" 256 0 (rscan/dw-ptx-r2d-topk-split arch)) "ktsp"))
+                      (kmg (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r2d_topk_merge" 256 0 (rscan/dw-ptx-r2d-topk-merge arch)) "ktmg"))
+                      (hin (ok! (rtf/rtf-fill sess "f32" n 0) "tin"))
+                      (hsv (ok! (rtf/rtf-fill sess "f32" (fx* sp 64) 0) "tsv")) (hsi (ok! (rtf/rtf-fill sess "u32" (fx* sp 64) 0) "tsi"))
+                      (hov (ok! (rtf/rtf-fill sess "f32" 64 0) "tov")) (hoi (ok! (rtf/rtf-fill sess "u32" 64 0) "toi"))
+                      (_ (ok! (gexec/dw-gpu-launch! sess kf32 (ceil-div n 256) 256 (list (cat "w:f32:" (str hin)) (cat "s:u32:" (str n)) "s:u32:1000000")) "itk"))
+                      (ps (list 'step-f64 (l1 ksum 1 256 (list (cat "r:f32:" (str hov)) (cat "w:f64:" (str hpar)) "s:u32:64" "s:u32:1" "s:u32:0" "s:u32:1")) hpar))
+                      (r4 (run-cell! sess "R2d_BitonicTopK_f32_10M_K64" l2p l2on wu it serve? (list
+                            (l1 ksp sp 256 (list (cat "r:f32:" (str hin)) (cat "w:f32:" (str hsv)) (cat "w:u32:" (str hsi)) (cat "s:u32:" (str n)) "s:u32:64" "s:u32:1"))
+                            (l1 kmg 1 256 (list (cat "r:f32:" (str hsv)) (cat "r:u32:" (str hsi)) (cat "w:f32:" (str hov)) (cat "w:u32:" (str hoi)) (cat "s:u32:" (str sp)) "s:u32:64" "s:u32:64" "s:u32:1"))) ps)))
+                 (free-all! sess (list hin hsv hsi hov hoi)) r4) nil)))
+    (rtf/rtf-free sess hpar)
+    (append ra (append rb (append rc rd)))))
+
+;; --- Family 3: R3 Hash Join (4 cells, exact count + materialized pair-hash parity) ---
+(def- bench-r3-one ((sess rtf/RtFfiSession) (cid str) (ku64 i64) (kpair i64) (kbd i64) (kbc i64)
+                     (kpc1 i64) (kpe1 i64) (kpck i64) (kpek i64) (is-semi bool)
+                     (ksc i64) (kst i64) (ksb i64) (ksa i64)
+                     (nb i64) (np i64) (htcap i64) (l2p i64) (l2on bool) (wu i64) (it i64) (serve? bool)) -> (list str) (!io !ffi !fs)
+  (let* ((mask (fx- htcap 1))
+         (nt (ceil-div np 4096))
+         (hbk (ok! (rtf/rtf-fill sess "u64" nb 0) "bk"))
+         (hpk (ok! (rtf/rtf-fill sess "u64" np 0) "pk"))
+         (htk (ok! (rtf/rtf-fill sess "u64" (fx+ htcap 1) 0) "htk"))
+         (htv (ok! (rtf/rtf-fill sess "u32" (fx+ htcap 1) 0) "htv"))
+         (htc (ok! (rtf/rtf-fill sess "u32" (fx+ htcap 2) 0) "htc"))
+         (hko (ok! (rtf/rtf-fill sess "u64" (fx+ htcap 2) 0) "hko"))
+         (hcu (ok! (rtf/rtf-fill sess "u32" (fx+ htcap 1) 0) "hcu"))
+         (hri (ok! (rtf/rtf-fill sess "u32" nb 0) "hri"))
+         (hdp (ok! (rtf/rtf-fill sess "u32" 1 0) "hdp"))
+         (hmc (ok! (rtf/rtf-fill sess "u32" np 0) "hmc"))
+         (hsl (ok! (rtf/rtf-fill sess "u32" np 0) "hsl"))
+         (hoo (ok! (rtf/rtf-fill sess "u64" (fx+ np 1) 0) "hoo"))
+         (hts (ok! (rtf/rtf-fill sess "u64" nt 0) "hts"))
+         (htb (ok! (rtf/rtf-fill sess "u64" (fx+ nt 1) 0) "htb"))
+         (hto (ok! (rtf/rtf-fill sess "u64" 1 0) "hto"))
+         (hop (ok! (rtf/rtf-fill sess "u32" np 0) "hop"))
+         (hob (ok! (rtf/rtf-fill sess "u32" np 0) "hob"))
+         (hpar (ok! (rtf/rtf-fill sess "f64" 1 0) "r3par"))
+         (gb (ceil-div nb 256))
+         (gp (ceil-div np 256))
+         (_0 (ok! (gexec/dw-gpu-launch! sess ku64 (ceil-div (fx+ htcap 1) 256) 256 (list (cat "w:u64:" (str htk)) (cat "s:u32:" (str (fx+ htcap 1))) "s:u32:0" "s:u32:0" "s:u32:4294967295")) "ihtk"))
+         (_1 (ok! (gexec/dw-gpu-launch! sess ku64 gb 256 (list (cat "w:u64:" (str hbk)) (cat "s:u32:" (str nb)) "s:u32:1" "s:u32:0" "s:u32:0")) "ibk"))
+         (_2 (ok! (gexec/dw-gpu-launch! sess ku64 gp 256 (list (cat "w:u64:" (str hpk)) (cat "s:u32:" (str np)) "s:u32:2654435761" "s:u32:0" (cat "s:u32:" (str (fx+ nb (fxshr nb 2)))))) "ipk"))
+         (_3 (ok! (gexec/dw-gpu-launch! sess kbd gb 256 (list (cat "r:u64:" (str hbk)) (cat "w:u64:" (str htk)) (cat "w:u32:" (str htv)) (cat "w:u32:" (str htc)) (cat "w:u32:" (str hdp)) (cat "s:u32:" (str nb)) (cat "s:u32:" (str mask)))) "bd"))
+         (_ovf (res-ok! (gexec/dw-gpu-check-out-capacity! sess htc (fx+ htcap 1) nil 0) "r3-ht-ovf"))
+         (dpb (ok! (rtf/rtf-download-bytes sess hdp) "dpb"))
+         (dup0 (and (fx>= (len dpb) 4) (fx= (byte dpb 0) 0) (fx= (byte dpb 1) 0) (fx= (byte dpb 2) 0) (fx= (byte dpb 3) 0)))
+         (_4 (if dup0 0 (progn
+               (ok! (gexec/dw-gpu-launch! sess ksc 1 256 (list (cat "r:u32:" (str htc)) (cat "w:u64:" (str hko)) (cat "w:u64:" (str hto)) (cat "s:u32:" (str (fx+ htcap 1))))) "sc0")
+               (ok! (gexec/dw-gpu-launch! sess kbc gb 256 (list (cat "r:u64:" (str hbk)) (cat "r:u64:" (str htk)) (cat "r:u64:" (str hko)) (cat "w:u32:" (str hcu)) (cat "w:u32:" (str hri)) (cat "s:u32:" (str nb)) (cat "s:u32:" (str mask)))) "bc") 0)))
+         (use1 (or is-semi dup0))
+         (kpc (if use1 kpc1 kpck))
+         (kpe (if use1 kpe1 kpek))
+         (s3arg
+           (cond
+             (is-semi (cat "r:u32:" (str htc)))
+             (dup0 (cat "r:u32:" (str htv)))
+             (t (cat "r:u64:" (str hko)))))
+         (pc-step (l1 kpc gp 256 (list (cat "r:u64:" (str hpk)) (cat "r:u64:" (str htk)) s3arg (cat "w:u32:" (str hmc)) (cat "w:u32:" (str hsl)) (cat "s:u32:" (str np)) (cat "s:u32:" (str mask)))))
+         (_cap (progn (exec-step! sess pc-step)
+                      (ok! (gexec/dw-gpu-launch! sess kst nt 256 (list (cat "r:u32:" (str hmc)) (cat "w:u64:" (str hts)) (cat "s:u32:" (str np)))) "r3pt")
+                      (ok! (gexec/dw-gpu-launch! sess ksb 1 256 (list (cat "r:u64:" (str hts)) (cat "w:u64:" (str htb)) (cat "w:u64:" (str hto)) (cat "s:u32:" (str nt)))) "r3pb")
+                      (res-ok! (gexec/dw-gpu-check-out-capacity! sess hto 0 t np) "r3-out-cap")))
+         (ps (list 'step-f64 (l1 kpair 1 256 (list (cat "r:u64:" (str hto)) (cat "r:u32:" (str hop)) (cat "r:u32:" (str hob)) (cat "w:f64:" (str hpar)) "s:u32:1" (if is-semi "s:u32:0" "s:u32:1"))) hpar))
+         (res (run-cell! sess cid l2p l2on wu it serve? (list
+                pc-step
+                (l1 kst nt 256 (list (cat "r:u32:" (str hmc)) (cat "w:u64:" (str hts)) (cat "s:u32:" (str np))))
+                (l1 ksb 1 256 (list (cat "r:u64:" (str hts)) (cat "w:u64:" (str htb)) (cat "w:u64:" (str hto)) (cat "s:u32:" (str nt))))
+                (l1 ksa nt 256 (list (cat "r:u32:" (str hmc)) (cat "r:u64:" (str htb)) (cat "w:u64:" (str hoo)) (cat "s:u32:" (str np))))
+                (l1 kpe gp 256 (list (cat "r:u32:" (str hsl)) (cat "r:u64:" (str hko)) (cat "r:u32:" (str hri)) (cat "r:u64:" (str hoo)) (cat "w:u32:" (str hop)) (cat "w:u32:" (str hob)) (cat "s:u32:" (str np)) (cat "s:u64:" (str np))))) ps)))
+    (free-all! sess (list hbk hpk htk htv htc hko hcu hri hdp hmc hsl hoo hts htb hto hop hob hpar))
+    res))
+
+(def- bench-r3 ((sess rtf/RtFfiSession) (arch sym) (ku64 i64) (kpair i64)
+                (l2p i64) (l2on bool) (wu i64) (it i64) (fcsv str) (serve? bool)) -> (list str) (!io !ffi !fs)
+  (let* ((kbd (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_build_dedup" 256 0 (ragg/dw-ptx-r3-build-dedup arch)) "kbd"))
+         (kbc (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_build_csr" 256 0 (ragg/dw-ptx-r3-build-csr arch)) "kbc"))
+         (ksc (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_scan_u64" 256 0 (ragg/dw-ptx-r3-scan-u64 arch)) "ksc"))
+         (kst (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_scan_tile_u64" 256 0 (ragg/dw-ptx-r3-scan-tile-u64 arch)) "kst"))
+         (ksb (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_scan_tbase_u64" 256 0 (ragg/dw-ptx-r3-scan-tbase-u64 arch)) "ksb"))
+         (ksa (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_scan_add_u64" 256 0 (ragg/dw-ptx-r3-scan-add-u64 arch)) "ksa"))
+         (kpci1 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_count_slot_inner_1to1" 256 0 (ragg/dw-ptx-r3-probe-count-slot arch 'inner_1to1)) "kpci1"))
+         (kpei1 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_emit_slot_inner_1to1" 256 0 (ragg/dw-ptx-r3-probe-emit-slot arch 'inner_1to1)) "kpei1"))
+         (kpcik (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_count_slot_inner_koff" 256 0 (ragg/dw-ptx-r3-probe-count-slot arch 'inner_koff)) "kpcik"))
+         (kpeik (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_emit_slot_inner_koff" 256 0 (ragg/dw-ptx-r3-probe-emit-slot arch 'inner_koff)) "kpeik"))
+         (kpcl1 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_count_slot_left_1to1" 256 0 (ragg/dw-ptx-r3-probe-count-slot arch 'left_1to1)) "kpcl1"))
+         (kpel1 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_emit_slot_left_1to1" 256 0 (ragg/dw-ptx-r3-probe-emit-slot arch 'left_1to1)) "kpel1"))
+         (kpclk (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_count_slot_left_koff" 256 0 (ragg/dw-ptx-r3-probe-count-slot arch 'left_koff)) "kpclk"))
+         (kpelk (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_emit_slot_left_koff" 256 0 (ragg/dw-ptx-r3-probe-emit-slot arch 'left_koff)) "kpelk"))
+         (kpcs (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_count_slot_semi" 256 0 (ragg/dw-ptx-r3-probe-count-slot arch 'semi)) "kpcs"))
+         (kpes (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_probe_emit_slot_semi" 256 0 (ragg/dw-ptx-r3-probe-emit-slot arch 'semi)) "kpes"))
+         (ra (if (want-cell? fcsv "R3a_HashJoin_Inner_60Mx1M_4B") (bench-r3-one sess "R3a_HashJoin_Inner_60Mx1M_4B" ku64 kpair kbd kbc kpci1 kpei1 kpcik kpeik nil ksc kst ksb ksa 1000000 60000000 2097152 l2p l2on wu it serve?) nil))
+         (rb (if (want-cell? fcsv "R3b_HashJoin_LeftOuter_60Mx1M_4B") (bench-r3-one sess "R3b_HashJoin_LeftOuter_60Mx1M_4B" ku64 kpair kbd kbc kpcl1 kpel1 kpclk kpelk nil ksc kst ksb ksa 1000000 60000000 2097152 l2p l2on wu it serve?) nil))
+         (rc (if (want-cell? fcsv "R3c_HashJoin_Semi_60Mx1M_4B") (bench-r3-one sess "R3c_HashJoin_Semi_60Mx1M_4B" ku64 kpair kbd kbc kpcs kpes kpcs kpes t ksc kst ksb ksa 1000000 60000000 2097152 l2p l2on wu it serve?) nil))
+         (rd (if (want-cell? fcsv "R3d_HashJoin_Inner_60Mx15M_TierB") (bench-r3-one sess "R3d_HashJoin_Inner_60Mx15M_TierB" ku64 kpair kbd kbc kpci1 kpei1 kpcik kpeik nil ksc kst ksb ksa 15000000 60000000 33554432 l2p l2on wu it serve?) nil)))
+    (append ra (append rb (append rc rd)))))
+
+;; --- Family 4: R4 Group-By Aggregate (4 cells, exact hash-permuted Zipf + per-iter reset + parity) ---
+(def- ptx-init-r4-zipf ((arch sym)) -> str
+  (let ((t-str (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " t-str "\n.address_size 64\n"
+         ".visible .entry dw_bench_init_r4_zipf(\n"
+         "  .param .u64 p_g, .param .u64 n_g, .param .u64 p_v, .param .u64 n_v, .param .u32 s_n, .param .u32 s_ng, .param .f32 s_lg2, .param .u32 s_i64) {\n"
+         "  .reg .pred %p<3>; .reg .u32 %r<10>; .reg .s32 %rs<2>; .reg .u64 %rd<6>; .reg .f32 %f<4>; .reg .f64 %fd<3>;\n"
+         "  ld.param.u64 %rd0, [p_g]; ld.param.u64 %rd1, [p_v]; ld.param.u32 %r0, [s_n];\n"
+         "  ld.param.u32 %r1, [s_ng]; ld.param.f32 %f2, [s_lg2]; ld.param.u32 %r9, [s_i64];\n"
+         "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x;\n"
+         "  mad.lo.u32 %r2, %r2, %r3, %r4; setp.ge.u32 %p0, %r2, %r0; @%p0 bra L_zd;\n"
+         "  mul.lo.u32 %r5, %r2, 2654435761; xor.b32 %r5, %r5, 1640531527;\n"
+         "  cvt.rn.f32.u32 %f0, %r5; mul.rn.f32 %f0, %f0, 0f2F800000; mul.rn.f32 %f0, %f0, %f2;\n"
+         "  ex2.approx.f32 %f0, %f0; sub.rn.f32 %f0, %f0, 0f3F800000; cvt.rzi.s32.f32 %rs0, %f0;\n"
+         "  max.s32 %rs0, %rs0, 0; sub.u32 %r6, %r1, 1; mov.b32 %r7, %rs0; min.u32 %r7, %r7, %r6;\n"
+         "  mul.wide.u32 %rd2, %r7, 100003; add.u64 %rd2, %rd2, 12345; cvt.u64.u32 %rd3, %r1; rem.u64 %rd2, %rd2, %rd3; cvt.u32.u64 %r7, %rd2;\n"
+         "  mul.wide.u32 %rd2, %r2, 4; add.u64 %rd2, %rd0, %rd2; st.global.u32 [%rd2], %r7;\n"
+         "  shr.u32 %r8, %r5, 8; and.b32 %r8, %r8, 255; mul.wide.u32 %rd3, %r2, 8; add.u64 %rd3, %rd1, %rd3;\n"
+         "  setp.ne.u32 %p1, %r9, 0; @%p1 bra L_zi;\n"
+         "  cvt.rn.f64.u32 %fd0, %r8; fma.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B, 0d3FF0000000000000; st.global.f64 [%rd3], %fd0; bra L_zd;\n"
+         "L_zi: add.u32 %r8, %r8, 1; cvt.u64.u32 %rd4, %r8; st.global.s64 [%rd3], %rd4;\n"
+         "L_zd: ret; }\n")))
+
+(def- bench-r4-f64 ((sess rtf/RtFfiSession) (cid str) (kzipf i64) (kz4 i64) (ksum i64)
+                     (kagg i64) (kfin i64) (ksas i64) (ksaf i64) (kfor i64)
+                     (n i64) (ng i64) (lg2-s str) (l2p i64) (l2on bool) (wu i64) (it i64) (serve? bool)) -> (list str) (!io !ffi !fs)
+  (let* ((hg (ok! (rtf/rtf-fill sess "u32" n 0) "g")) (hv (ok! (rtf/rtf-fill sess "f64" n 0) "v"))
+         (hc (ok! (rtf/rtf-fill sess "u64" ng 0) "c")) (hn (ok! (rtf/rtf-fill sess "u64" ng 0) "n"))
+         (hs (ok! (rtf/rtf-fill sess "f64" ng 0) "s")) (ha (ok! (rtf/rtf-fill sess "f64" ng 0) "a"))
+         (hmn (ok! (rtf/rtf-fill sess "u64" ng 0) "mn")) (hmx (ok! (rtf/rtf-fill sess "u64" ng 0) "mx"))
+         (hfl (ok! (rtf/rtf-fill sess "u32" ng 0) "fl")) (hfa (ok! (rtf/rtf-fill sess "u32" 1 0) "fa"))
+         (hoc (ok! (rtf/rtf-fill sess "u64" ng 0) "oc")) (hos (ok! (rtf/rtf-fill sess "f64" ng 0) "os"))
+         (hoa (ok! (rtf/rtf-fill sess "f64" ng 0) "oa")) (homn (ok! (rtf/rtf-fill sess "f64" ng 0) "omn"))
+         (homx (ok! (rtf/rtf-fill sess "f64" ng 0) "omx")) (hov (ok! (rtf/rtf-fill sess "u32" ng 0) "ov"))
+         (hpar (ok! (rtf/rtf-fill sess "f64" 1 0) "r4par"))
+         (grid (if (fx> (ceil-div n 4096) 2048) 2048 (ceil-div n 4096)))
+         (ngg (ceil-div ng 256))
+         (gfn (if (fx> ng 2048) 2048 ng))
+         (_1 (ok! (gexec/dw-gpu-launch! sess kzipf (ceil-div n 256) 256 (list (cat "w:u32:" (str hg)) (cat "w:f64:" (str hv)) (cat "s:u32:" (str n)) (cat "s:u32:" (str ng)) (cat "s:f32:" lg2-s) "s:u32:0")) "ig4z"))
+         (fin-step (l1 kfin ngg 256 (list (cat "r:u64:" (str hc)) (cat "r:u64:" (str hn)) (cat "r:f64:" (str hs)) (cat "r:u64:" (str hmn)) (cat "r:u64:" (str hmx)) (cat "w:u32:" (str hfl)) (cat "w:u64:" (str hoc)) (cat "w:f64:" (str hos)) (cat "w:f64:" (str hoa)) (cat "w:f64:" (str homn)) (cat "w:f64:" (str homx)) (cat "w:u32:" (str hov)) (cat "s:u32:" (str ng)) "s:u32:0")))
+         (sa-step (list 'r4-sa kfor ksas ksaf grid gfn hg hv hfl hfa hs n ng fin-step))
+         ;; Group-ID-weighted parity (s_mode=3): sum_{g} (1 + (g & 1023)) * os[g]
+         (ps (list 'step-f64 (l1 ksum 1 256 (list (cat "r:f64:" (str hos)) (cat "w:f64:" (str hpar)) (cat "s:u32:" (str ng)) "s:u32:1" "s:u32:0" "s:u32:3")) hpar))
+         (res (run-cell! sess cid l2p l2on wu it serve? (list
+                (l1 kz4 ngg 256 (list (cat "w:u64:" (str hc)) (cat "w:u64:" (str hn)) (cat "w:f64:" (str hs)) (cat "w:f64:" (str ha)) (cat "w:u64:" (str hmn)) (cat "w:u64:" (str hmx)) (cat "w:u32:" (str hfl)) (cat "s:u32:" (str ng))))
+                (l1 kagg grid 256 (list (cat "r:u32:" (str hg)) (cat "r:f64:" (str hv)) (cat "w:u64:" (str hc)) (cat "w:u64:" (str hn)) (cat "w:f64:" (str hs)) (cat "w:f64:" (str ha)) (cat "w:u64:" (str hmn)) (cat "w:u64:" (str hmx)) (cat "w:u32:" (str hfl)) (cat "s:u32:" (str n)) (cat "s:u32:" (str ng))))
+                fin-step sa-step) ps)))
+    (free-all! sess (list hg hv hc hn hs ha hmn hmx hfl hfa hoc hos hoa homn homx hov hpar))
+    res))
+
+(def- bench-r4 ((sess rtf/RtFfiSession) (arch sym) (ksum i64) (kz4 i64) (kz4i i64)
+                (l2p i64) (l2on bool) (wu i64) (it i64) (fcsv str) (serve? bool)) -> (list str) (!io !ffi !fs)
+  (let* ((kzipf (ok! (gexec/dw-gpu-load-ptx! sess "dw_bench_init_r4_zipf" 256 0 (ptx-init-r4-zipf arch)) "kzpf"))
+         (k4a (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r4a_lowcard_f64" 256 0 (ragg/dw-ptx-r4a-lowcard-f64 arch)) "k4a"))
+         (k4b (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r4b_zipf_f64" 256 0 (ragg/dw-ptx-r4b-zipf-f64 arch)) "k4b"))
+         (kfn (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r4a_finalize_f64" 256 0 (ragg/dw-ptx-r4a-finalize-f64 arch)) "kfn"))
+         (ksas (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r4_superacc_scatter" 256 0 (ragg/dw-ptx-r4-superacc-scatter arch)) "ksas"))
+         (ksaf (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r4_superacc_fin" 256 0 (ragg/dw-ptx-r4-superacc-fin arch)) "ksaf"))
+         (kfor (ok! (gexec/dw-gpu-load-ptx! sess "dw_flag_or_any" 256 0 (ptx-flag-or-any arch)) "kfor"))
+         (k4d (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r4d_multiagg_i64" 256 0 (ragg/dw-ptx-r4d-multiagg-i64 arch)) "k4d"))
+         (k4df (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r4d_finalize_i64" 256 0 (ragg/dw-ptx-r4d-finalize-i64 arch)) "k4df"))
+         (ra (if (want-cell? fcsv "R4a_GroupBy_100M_16g_f64") (bench-r4-f64 sess "R4a_GroupBy_100M_16g_f64" kzipf kz4 ksum k4a kfn ksas ksaf kfor 100000000 16 "4.08746284" l2p l2on wu it serve?) nil))
+         (rb (if (want-cell? fcsv "R4b_GroupBy_100M_100Kg_Zipf") (bench-r4-f64 sess "R4b_GroupBy_100M_100Kg_Zipf" kzipf kz4 ksum k4b kfn ksas ksaf kfor 100000000 100000 "16.6096549" l2p l2on wu it serve?) nil))
+         (rc (if (want-cell? fcsv "R4c_GroupBy_50M_10Mg_HighCard") (bench-r4-f64 sess "R4c_GroupBy_50M_10Mg_HighCard" kzipf kz4 ksum k4b kfn ksas ksaf kfor 50000000 10000000 "23.2534968" l2p l2on wu it serve?) nil))
+         (rd (if (want-cell? fcsv "R4d_GroupBy_50M_16g_MultiAgg_i64")
+               (let* ((n 50000000) (ng 16)
+                      (hg (ok! (rtf/rtf-fill sess "u32" n 0) "g4d")) (hv (ok! (rtf/rtf-fill sess "i64" n 0) "v4d"))
+                      (hc (ok! (rtf/rtf-fill sess "u64" ng 0) "c4d")) (hlo (ok! (rtf/rtf-fill sess "u64" ng 0) "lo4d"))
+                      (hhi (ok! (rtf/rtf-fill sess "u64" ng 0) "hi4d")) (hmn (ok! (rtf/rtf-fill sess "i64" ng 0) "mn4d"))
+                      (hmx (ok! (rtf/rtf-fill sess "i64" ng 0) "mx4d"))
+                      (hoc (ok! (rtf/rtf-fill sess "u64" ng 0) "oc4d")) (hos (ok! (rtf/rtf-fill sess "i64" ng 0) "os4d"))
+                      (homn (ok! (rtf/rtf-fill sess "i64" ng 0) "omn4d")) (homx (ok! (rtf/rtf-fill sess "i64" ng 0) "omx4d"))
+                      (hov (ok! (rtf/rtf-fill sess "u32" ng 0) "ov4d")) (hofl (ok! (rtf/rtf-fill sess "u32" ng 0) "ofl4d"))
+                      (hpar (ok! (rtf/rtf-fill sess "f64" 1 0) "r4dpar"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess kzipf (ceil-div n 256) 256 (list (cat "w:u32:" (str hg)) (cat "w:i64:" (str hv)) (cat "s:u32:" (str n)) "s:u32:16" "s:f32:4.08746284" "s:u32:1")) "ig4d"))
+                      (_bc (res-ok! (gexec/dw-gpu-check-r4d-bufs! sess ng hc hlo hhi hmn hmx hoc hos homn homx hov hofl) "r4d-bufs-ok"))
+                      ;; Checks all-group overflow on the MEASURED hofl buffer right before returning parity!
+                      (ps (list 'step-f64-ovf (l1 ksum 1 256 (list (cat "r:i64:" (str hos)) (cat "w:f64:" (str hpar)) "s:u32:16" "s:u32:1" "s:u32:0" "s:u32:4")) hpar hofl ng))
+                      (r4 (run-cell! sess "R4d_GroupBy_50M_16g_MultiAgg_i64" l2p l2on wu it serve? (list
+                            (l1 kz4i 1 256 (list (cat "w:u64:" (str hc)) (cat "w:u64:" (str hlo)) (cat "w:u64:" (str hhi)) (cat "w:i64:" (str hmn)) (cat "w:i64:" (str hmx)) "s:u32:16"))
+                            (l1 k4d 2048 256 (list (cat "r:u32:" (str hg)) (cat "r:i64:" (str hv)) (cat "w:u64:" (str hc)) (cat "w:u64:" (str hlo)) (cat "w:u64:" (str hhi)) (cat "w:i64:" (str hmn)) (cat "w:i64:" (str hmx)) (cat "s:u32:" (str n)) "s:u32:16"))
+                            (l1 k4df 1 256 (list (cat "r:u64:" (str hc)) (cat "r:u64:" (str hlo)) (cat "r:u64:" (str hhi)) (cat "r:i64:" (str hmn)) (cat "r:i64:" (str hmx)) (cat "w:u64:" (str hoc)) (cat "w:i64:" (str hos)) (cat "w:i64:" (str homn)) (cat "w:i64:" (str homx)) (cat "w:u32:" (str hov)) (cat "w:u32:" (str hofl)) "s:u32:16"))) ps)))
+                 (free-all! sess (list hg hv hc hlo hhi hmn hmx hoc hos homn homx hov hofl hpar)) r4) nil)))
+    (append ra (append rb (append rc rd)))))
+
+;; --- Family 5: R5 TPC-H Q6/Q1/Q9 + Jagged DW + DLPack Zero-Copy (5 cells, exact formulas + resets + parity) ---
+(def- ptx-init-q6 ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_init_q6(.param .u64 p_sd, .param .u64 n_sd, .param .u64 p_di, .param .u64 n_di, .param .u64 p_qt, .param .u64 n_qt, .param .u64 p_ep, .param .u64 n_ep, .param .u32 s_n) {\n"
+         "  .reg .pred %p0; .reg .u32 %r<5>; .reg .u64 %rd<12>; .reg .f64 %fd<3>;\n"
+         "  ld.param.u64 %rd0, [p_sd]; ld.param.u64 %rd1, [p_di]; ld.param.u64 %rd2, [p_qt]; ld.param.u64 %rd3, [p_ep]; ld.param.u32 %r0, [s_n];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3; setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  cvt.u64.u32 %rd4, %r1; mul.lo.u64 %rd4, %rd4, 2654435761;\n"
+         "  rem.u64 %rd5, %rd4, 50000; cvt.u32.u64 %r4, %rd5; add.s32 %r4, %r4, 19930101;\n"
+         "  mul.wide.u32 %rd6, %r1, 4; add.u64 %rd6, %rd0, %rd6; st.global.s32 [%rd6], %r4;\n"
+         "  mul.wide.u32 %rd7, %r1, 8;\n"
+         "  shr.u64 %rd5, %rd4, 16; rem.u64 %rd5, %rd5, 11; cvt.rn.f64.u64 %fd0, %rd5; mul.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B; add.u64 %rd8, %rd1, %rd7; st.global.f64 [%rd8], %fd0;\n"
+         "  shr.u64 %rd5, %rd4, 24; rem.u64 %rd5, %rd5, 50; add.u64 %rd5, %rd5, 1; cvt.rn.f64.u64 %fd0, %rd5; add.u64 %rd8, %rd2, %rd7; st.global.f64 [%rd8], %fd0;\n"
+         "  shr.u64 %rd5, %rd4, 32; rem.u64 %rd5, %rd5, 10000; cvt.rn.f64.u64 %fd0, %rd5; fma.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B, 0d4059000000000000; add.u64 %rd8, %rd3, %rd7; st.global.f64 [%rd8], %fd0;\n"
+         "L_d: ret; }\n")))
+
+(def- ptx-init-q1 ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_init_q1(.param .u64 p_sd, .param .u64 n_sd, .param .u64 p_rf, .param .u64 n_rf, .param .u64 p_ls, .param .u64 n_ls,"
+         " .param .u64 p_qt, .param .u64 n_qt, .param .u64 p_ep, .param .u64 n_ep, .param .u64 p_di, .param .u64 n_di, .param .u64 p_tx, .param .u64 n_tx, .param .u32 s_n) {\n"
+         "  .reg .pred %p0; .reg .u32 %r<9>; .reg .u64 %rd<12>; .reg .f64 %fd<2>;\n"
+         "  ld.param.u64 %rd0, [p_sd]; ld.param.u64 %rd1, [p_rf]; ld.param.u64 %rd2, [p_ls]; ld.param.u64 %rd3, [p_qt];\n"
+         "  ld.param.u64 %rd4, [p_ep]; ld.param.u64 %rd5, [p_di]; ld.param.u64 %rd6, [p_tx]; ld.param.u32 %r0, [s_n];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3; setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  mul.lo.u32 %r4, %r1, 2654435761; rem.u32 %r5, %r4, 70000; add.s32 %r5, %r5, 19920101;\n"
+         "  mul.wide.u32 %rd7, %r1, 4; add.u64 %rd7, %rd0, %rd7; st.global.s32 [%rd7], %r5;\n"
+         "  shr.u32 %r5, %r4, 16; rem.u32 %r5, %r5, 6; shr.u32 %r6, %r5, 1; and.b32 %r7, %r5, 1;\n"
+         "  cvt.u64.u32 %rd8, %r1; add.u64 %rd9, %rd1, %rd8; st.global.u8 [%rd9], %r6; add.u64 %rd9, %rd2, %rd8; st.global.u8 [%rd9], %r7;\n"
+         "  mul.wide.u32 %rd7, %r1, 8;\n"
+         "  shr.u32 %r5, %r4, 8; rem.u32 %r5, %r5, 50; add.u32 %r5, %r5, 1; cvt.rn.f64.u32 %fd0, %r5; add.u64 %rd9, %rd3, %rd7; st.global.f64 [%rd9], %fd0;\n"
+         "  shr.u32 %r5, %r4, 12; rem.u32 %r5, %r5, 10000; cvt.rn.f64.u32 %fd0, %r5; fma.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B, 0d4059000000000000; add.u64 %rd9, %rd4, %rd7; st.global.f64 [%rd9], %fd0;\n"
+         "  shr.u32 %r5, %r4, 20; rem.u32 %r5, %r5, 11; cvt.rn.f64.u32 %fd0, %r5; mul.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B; add.u64 %rd9, %rd5, %rd7; st.global.f64 [%rd9], %fd0;\n"
+         "  shr.u32 %r5, %r4, 24; rem.u32 %r5, %r5, 9; cvt.rn.f64.u32 %fd0, %r5; mul.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B; add.u64 %rd9, %rd6, %rd7; st.global.f64 [%rd9], %fd0;\n"
+         "L_d: ret; }\n")))
+
+(def- ptx-init-q9-ls ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_init_q9_ls(.param .u64 p_pk, .param .u64 n_pk, .param .u64 p_sk, .param .u64 n_sk, .param .u64 p_ok, .param .u64 n_ok,"
+         " .param .u64 p_qt, .param .u64 n_qt, .param .u64 p_ep, .param .u64 n_ep, .param .u64 p_di, .param .u64 n_di, .param .u32 s_n) {\n"
+         "  .reg .pred %p0; .reg .u32 %r<9>; .reg .u64 %rd<10>; .reg .f64 %fd<2>;\n"
+         "  ld.param.u64 %rd0, [p_pk]; ld.param.u64 %rd1, [p_sk]; ld.param.u64 %rd2, [p_ok];\n"
+         "  ld.param.u64 %rd3, [p_qt]; ld.param.u64 %rd4, [p_ep]; ld.param.u64 %rd5, [p_di]; ld.param.u32 %r0, [s_n];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3; setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  mul.lo.u32 %r4, %r1, 2654435761; rem.u32 %r5, %r4, 200000;\n"
+         "  shr.u32 %r6, %r4, 20; and.b32 %r6, %r6, 3; mul.lo.u32 %r6, %r6, 2500; mad.lo.u32 %r6, %r5, 7, %r6; rem.u32 %r6, %r6, 10000;\n"
+         "  shr.u32 %r7, %r4, 4; add.u32 %r7, %r7, %r1; rem.u32 %r7, %r7, 15000000;\n"
+         "  mul.wide.u32 %rd6, %r1, 4;\n"
+         "  add.u64 %rd7, %rd0, %rd6; st.global.u32 [%rd7], %r5; add.u64 %rd7, %rd1, %rd6; st.global.u32 [%rd7], %r6; add.u64 %rd7, %rd2, %rd6; st.global.u32 [%rd7], %r7;\n"
+         "  mul.wide.u32 %rd6, %r1, 8;\n"
+         "  shr.u32 %r5, %r4, 12; rem.u32 %r5, %r5, 50; add.u32 %r5, %r5, 1; cvt.rn.f64.u32 %fd0, %r5; add.u64 %rd7, %rd3, %rd6; st.global.f64 [%rd7], %fd0;\n"
+         "  shr.u32 %r5, %r4, 8; rem.u32 %r5, %r5, 10000; cvt.rn.f64.u32 %fd0, %r5; fma.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B, 0d4059000000000000; add.u64 %rd7, %rd4, %rd6; st.global.f64 [%rd7], %fd0;\n"
+         "  shr.u32 %r5, %r4, 16; rem.u32 %r5, %r5, 11; cvt.rn.f64.u32 %fd0, %r5; mul.rn.f64 %fd0, %fd0, 0d3F847AE147AE147B; add.u64 %rd7, %rd5, %rd6; st.global.f64 [%rd7], %fd0;\n"
+         "L_d: ret; }\n")))
+
+(def- ptx-init-q9-dims ((arch sym)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry dw_init_q9_dims(.param .u64 p_pm, .param .u64 n_pm, .param .u64 p_sn, .param .u64 n_sn, .param .u64 p_oy, .param .u64 n_oy, .param .u64 p_ps, .param .u64 n_ps) {\n"
+         "  .reg .pred %p<5>; .reg .u32 %r<8>; .reg .u64 %rd<10>;\n"
+         "  ld.param.u64 %rd0, [p_pm]; ld.param.u64 %rd1, [p_sn]; ld.param.u64 %rd2, [p_oy]; ld.param.u64 %rd3, [p_ps];\n"
+         "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r0, %r0, %r1, %r2;\n"
+         "  mul.lo.u32 %r3, %r0, 2654435761;\n"
+         "  setp.lt.u32 %p0, %r0, 200000; @!%p0 bra L_sn;\n"
+         "  and.b32 %r4, %r3, 1; xor.b32 %r4, %r4, 1; cvt.u64.u32 %rd4, %r0; add.u64 %rd4, %rd0, %rd4; st.global.u8 [%rd4], %r4;\n"
+         "L_sn: setp.lt.u32 %p1, %r0, 10000; @!%p1 bra L_ps;\n"
+         "  rem.u32 %r4, %r3, 25; mul.wide.u32 %rd4, %r0, 4; add.u64 %rd4, %rd1, %rd4; st.global.u32 [%rd4], %r4;\n"
+         "L_ps: setp.lt.u32 %p2, %r0, 800000; @!%p2 bra L_oy;\n"
+         "  shr.u32 %r4, %r0, 2; and.b32 %r5, %r0, 3; mul.lo.u32 %r5, %r5, 2500; mad.lo.u32 %r5, %r4, 7, %r5; rem.u32 %r5, %r5, 10000;\n"
+         "  mov.b64 %rd5, {%r5, %r4}; mul.wide.u32 %rd4, %r0, 8; add.u64 %rd4, %rd3, %rd4; st.global.u64 [%rd4], %rd5;\n"
+         "L_oy: setp.lt.u32 %p3, %r0, 15000000; @!%p3 bra L_d;\n"
+         "  rem.u32 %r4, %r3, 7; add.u32 %r4, %r4, 1; cvt.u64.u32 %rd4, %r0; add.u64 %rd4, %rd2, %rd4; st.global.u8 [%rd4], %r4;\n"
+         "L_d: ret; }\n")))
+
+(def- bench-r5 ((sess rtf/RtFfiSession) (arch sym) (ku64 i64) (kf32 i64) (kz64 i64) (kz32 i64) (ksum i64)
+                (l2p i64) (l2on bool) (wu i64) (it i64) (fcsv str) (serve? bool)) -> (list str) (!io !ffi !fs)
+  (let* ((hpar (ok! (rtf/rtf-fill sess "f64" 1 0) "r5par"))
+         (ra (if (want-cell? fcsv "R5a_TPCH_Q6_60M")
+               (let* ((n 60000000)
+                      (kq6i (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_q6" 256 0 (ptx-init-q6 arch)) "kq6i"))
+                      (kq6 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r5a_tpch_q6" 256 0 (ragg/dw-ptx-r5a-tpch-q6 arch)) "kq6"))
+                      (hsd (ok! (rtf/rtf-fill sess "i32" n 0) "sd")) (hdi (ok! (rtf/rtf-fill sess "f64" n 0) "di"))
+                      (hqt (ok! (rtf/rtf-fill sess "f64" n 0) "qt")) (hep (ok! (rtf/rtf-fill sess "f64" n 0) "ep"))
+                      (hou (ok! (rtf/rtf-fill sess "f64" 1 0) "ou"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess kq6i (ceil-div n 256) 256 (list (cat "w:i32:" (str hsd)) (cat "w:f64:" (str hdi)) (cat "w:f64:" (str hqt)) (cat "w:f64:" (str hep)) (cat "s:u32:" (str n)))) "iq6"))
+                      (r1 (run-cell! sess "R5a_TPCH_Q6_60M" l2p l2on wu it serve? (list
+                            (l1 kz64 1 256 (list (cat "w:f64:" (str hou)) "s:u32:1"))
+                            (l1 kq6 2048 256 (list (cat "r:i32:" (str hsd)) (cat "r:f64:" (str hdi)) (cat "r:f64:" (str hqt)) (cat "r:f64:" (str hep)) (cat "w:f64:" (str hou)) (cat "s:u32:" (str n)) "s:i32:19940101" "s:i32:19950101" "s:f64:0.05" "s:f64:0.07" "s:f64:24.0"))) (list 'f64 hou))))
+                 (free-all! sess (list hsd hdi hqt hep hou)) r1) nil))
+         (rb (if (want-cell? fcsv "R5b_TPCH_Q1_60M")
+               (let* ((n 60000000)
+                      (kq1i (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_q1" 256 0 (ptx-init-q1 arch)) "kq1i"))
+                      (kq1 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r5b_tpch_q1" 256 0 (ragg/dw-ptx-r5b-tpch-q1 arch)) "kq1"))
+                      (kq1p (ok! (gexec/dw-gpu-load-ptx! sess "dw_par_q1" 256 0 (ptx-par-q1 arch)) "kq1p"))
+                      (hsd (ok! (rtf/rtf-fill sess "i32" n 0) "q1sd")) (hrf (ok! (rtf/rtf-fill sess "u8" n 0) "q1rf"))
+                      (hls (ok! (rtf/rtf-fill sess "u8" n 0) "q1ls")) (hqt (ok! (rtf/rtf-fill sess "f64" n 0) "q1qt"))
+                      (hep (ok! (rtf/rtf-fill sess "f64" n 0) "q1ep")) (hdi (ok! (rtf/rtf-fill sess "f64" n 0) "q1di"))
+                      (htx (ok! (rtf/rtf-fill sess "f64" n 0) "q1tx"))
+                      (hof (ok! (rtf/rtf-fill sess "f64" 36 0) "q1of")) (hoc (ok! (rtf/rtf-fill sess "u64" 6 0) "q1oc"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess kq1i (ceil-div n 256) 256 (list (cat "w:i32:" (str hsd)) (cat "w:u8:" (str hrf)) (cat "w:u8:" (str hls)) (cat "w:f64:" (str hqt)) (cat "w:f64:" (str hep)) (cat "w:f64:" (str hdi)) (cat "w:f64:" (str htx)) (cat "s:u32:" (str n)))) "iq1"))
+                      (ps (list 'step-f64 (l1 kq1p 1 256 (list (cat "r:f64:" (str hof)) (cat "r:u64:" (str hoc)) (cat "w:f64:" (str hpar)))) hpar))
+                      (r2 (run-cell! sess "R5b_TPCH_Q1_60M" l2p l2on wu it serve? (list
+                            (l1 kz64 1 256 (list (cat "w:f64:" (str hof)) "s:u32:36"))
+                            (l1 kz64 1 256 (list (cat "w:u64:" (str hoc)) "s:u32:6"))
+                            (l1 kq1 2048 256 (list (cat "r:i32:" (str hsd)) (cat "r:u8:" (str hrf)) (cat "r:u8:" (str hls)) (cat "r:f64:" (str hqt)) (cat "r:f64:" (str hep)) (cat "r:f64:" (str hdi)) (cat "r:f64:" (str htx)) (cat "w:f64:" (str hof)) (cat "w:u64:" (str hoc)) (cat "s:u32:" (str n)) "s:i32:19980902"))) ps)))
+                 (free-all! sess (list hsd hrf hls hqt hep hdi htx hof hoc)) r2) nil))
+         (rc (if (want-cell? fcsv "R5c_TPCH_Q9_60M")
+               (let* ((n 60000000) (htcap 2097152) (mask 2097151)
+                      (kq9ls (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_q9_ls" 256 0 (ptx-init-q9-ls arch)) "kq9ls"))
+                      (kq9dm (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_q9_dims" 256 0 (ptx-init-q9-dims arch)) "kq9dm"))
+                      (kbd (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r3_build_dedup" 256 0 (ragg/dw-ptx-r3-build-dedup arch)) "kbd9"))
+                      (kq9 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r5c_tpch_q9" 256 0 (ragg/dw-ptx-r5c-tpch-q9 arch)) "kq9"))
+                      (hlpk (ok! (rtf/rtf-fill sess "u32" n 0) "lpk")) (hlsk (ok! (rtf/rtf-fill sess "u32" n 0) "lsk"))
+                      (hlok (ok! (rtf/rtf-fill sess "u32" n 0) "lok")) (hlqt (ok! (rtf/rtf-fill sess "f64" n 0) "lqt"))
+                      (hlep (ok! (rtf/rtf-fill sess "f64" n 0) "lep")) (hldi (ok! (rtf/rtf-fill sess "f64" n 0) "ldi"))
+                      (hpm (ok! (rtf/rtf-fill sess "u8" 200000 0) "pm")) (hsn (ok! (rtf/rtf-fill sess "u32" 10000 0) "sn"))
+                      (hoy (ok! (rtf/rtf-fill sess "u8" 15000000 0) "oy")) (hpsbk (ok! (rtf/rtf-fill sess "u64" 800000 0) "psbk"))
+                      (hpsk (ok! (rtf/rtf-fill sess "u64" (fx+ htcap 1) 0) "psk"))
+                      (hpsv (ok! (rtf/rtf-fill sess "u32" (fx+ htcap 1) 0) "psv")) (hpsc0 (ok! (rtf/rtf-fill sess "u32" (fx+ htcap 2) 0) "psc0"))
+                      (hpsd (ok! (rtf/rtf-fill sess "u32" 1 0) "psd"))
+                      (hpsc (ok! (rtf/rtf-fill sess "f64" (fx+ htcap 1) 50.0) "psc"))
+                      (hop (ok! (rtf/rtf-fill sess "f64" 175 0) "q9p")) (hoc (ok! (rtf/rtf-fill sess "u64" 175 0) "q9c"))
+                      (_0 (ok! (gexec/dw-gpu-launch! sess ku64 (ceil-div (fx+ htcap 1) 256) 256 (list (cat "w:u64:" (str hpsk)) (cat "s:u32:" (str (fx+ htcap 1))) "s:u32:0" "s:u32:0" "s:u32:4294967295")) "i9ht"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess kq9ls (ceil-div n 256) 256 (list (cat "w:u32:" (str hlpk)) (cat "w:u32:" (str hlsk)) (cat "w:u32:" (str hlok)) (cat "w:f64:" (str hlqt)) (cat "w:f64:" (str hlep)) (cat "w:f64:" (str hldi)) (cat "s:u32:" (str n)))) "i9ls"))
+                      (_2 (ok! (gexec/dw-gpu-launch! sess kq9dm (ceil-div 15000000 256) 256 (list (cat "w:u8:" (str hpm)) (cat "w:u32:" (str hsn)) (cat "w:u8:" (str hoy)) (cat "w:u64:" (str hpsbk)))) "i9dm"))
+                      (_3 (ok! (gexec/dw-gpu-launch! sess kbd (ceil-div 800000 256) 256 (list (cat "r:u64:" (str hpsbk)) (cat "w:u64:" (str hpsk)) (cat "w:u32:" (str hpsv)) (cat "w:u32:" (str hpsc0)) (cat "w:u32:" (str hpsd)) "s:u32:800000" (cat "s:u32:" (str mask)))) "i9bd"))
+                      (ps (list 'step-f64 (l1 ksum 1 256 (list (cat "r:f64:" (str hop)) (cat "w:f64:" (str hpar)) "s:u32:175" "s:u32:1" "s:u32:0" "s:u32:0")) hpar))
+                      (r3 (run-cell! sess "R5c_TPCH_Q9_60M" l2p l2on wu it serve? (list
+                            (l1 kz64 1 256 (list (cat "w:f64:" (str hop)) "s:u32:175"))
+                            (l1 kz64 1 256 (list (cat "w:u64:" (str hoc)) "s:u32:175"))
+                            (l1 kq9 2048 256 (list (cat "r:u32:" (str hlpk)) (cat "r:u32:" (str hlsk)) (cat "r:u32:" (str hlok)) (cat "r:f64:" (str hlqt)) (cat "r:f64:" (str hlep)) (cat "r:f64:" (str hldi)) (cat "r:u8:" (str hpm)) (cat "r:u32:" (str hsn)) (cat "r:u8:" (str hoy)) (cat "r:u64:" (str hpsk)) (cat "r:f64:" (str hpsc)) (cat "w:f64:" (str hop)) (cat "w:u64:" (str hoc)) (cat "s:u32:" (str n)) (cat "s:u32:" (str mask)) "s:u32:7" "s:u32:175"))) ps)))
+                 (free-all! sess (list hlpk hlsk hlok hlqt hlep hldi hpm hsn hoy hpsbk hpsk hpsv hpsc0 hpsd hpsc hop hoc)) r3) nil))
+         (rd (if (want-cell? fcsv "R5d_Jagged_DW_Preproc_1M")
+               (let* ((b 1000000) (l 16) (nnz (fx* b l))
+                      (kv (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r5d_validate_offsets" 256 0 (rscan/dw-ptx-r5d-validate-offsets arch)) "kv"))
+                      (kp (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r5d_jagged_pipe" 256 0 (rscan/dw-ptx-r5d-jagged-pipe arch)) "kp"))
+                      (ki64c (ok! (gexec/dw-gpu-load-ptx! sess "dw_par_i64_pos_chk" 256 0 (ptx-par-i64-pos-chk arch)) "ki64c"))
+                      (hof (ok! (rtf/rtf-fill sess "i64" (fx+ b 1) 0) "jof")) (hvl (ok! (rtf/rtf-fill sess "i64" nnz 0) "jvl"))
+                      (hou (ok! (rtf/rtf-fill sess "i64" nnz 0) "jou")) (hln (ok! (rtf/rtf-fill sess "i64" b 0) "jln"))
+                      (her (ok! (rtf/rtf-fill sess "u32" 1 0) "jer"))
+                      (_1 (ok! (gexec/dw-gpu-launch! sess ku64 (ceil-div (fx+ b 1) 256) 256 (list (cat "w:i64:" (str hof)) (cat "s:u32:" (str (fx+ b 1))) "s:u32:16" "s:u32:0" "s:u32:0")) "ijof"))
+                      (_2 (ok! (gexec/dw-gpu-launch! sess ku64 (ceil-div nnz 256) 256 (list (cat "w:i64:" (str hvl)) (cat "s:u32:" (str nnz)) "s:u32:2654435761" "s:u32:0" "s:u32:0")) "ijvl"))
+                      (_3 (progn (ok! (gexec/dw-gpu-launch! sess kz32 1 256 (list (cat "w:u32:" (str her)) "s:u32:1")) "p5dz")
+                                 (ok! (gexec/dw-gpu-launch! sess kv (ceil-div b 256) 256 (list (cat "r:i64:" (str hof)) (cat "r:i64:" (str hvl)) (cat "w:u32:" (str her)) (cat "s:i64:" (str b)))) "p5dv")
+                                 (res-ok! (gexec/dw-gpu-check-csr-status! sess her) "r5d-csr-ok")))
+                      ;; Full 16M-element position-weighted 48-bit checksum across all 64 bits of hou!
+                      (ps (list 'step-f64 (l1 ki64c 1 256 (list (cat "r:i64:" (str hou)) (cat "w:f64:" (str hpar)) (cat "s:u32:" (str nnz)))) hpar))
+                      (r4 (run-cell! sess "R5d_Jagged_DW_Preproc_1M" l2p l2on wu it serve? (list
+                            (l1 kz32 1 256 (list (cat "w:u32:" (str her)) "s:u32:1"))
+                            (l1 kv (ceil-div b 256) 256 (list (cat "r:i64:" (str hof)) (cat "r:i64:" (str hvl)) (cat "w:u32:" (str her)) (cat "s:i64:" (str b))))
+                            (l1 kp (ceil-div b 256) 256 (list (cat "r:i64:" (str hof)) (cat "r:i64:" (str hvl)) (cat "w:i64:" (str hou)) (cat "w:i64:" (str hln)) (cat "s:i64:" (str b)) (cat "s:i64:" (str nnz)) "s:i64:16" "s:i64:0" "s:i32:0" "s:u64:12345" "s:u64:2654435761" "s:u64:100003" "s:i64:100003" "s:i64:0"))) ps)))
+                 (free-all! sess (list hof hvl hou hln her)) r4) nil))
+         (re (if (want-cell? fcsv "R5e_DLPack_ZeroCopy_Slab_Pipe")
+               (let* ((n 16000000) (nbytes (fx* n 4))
+                      (kfn (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_r5e_feat_norm" 256 0 (ragg/dw-ptx-r5e-feat-norm arch)) "kfn"))
+                      (ops (list (cat "ALLOC f32 " (str n) " UNINIT")
+                                 (gexec/dw-gpu-launch-line kfn (ceil-div n 1024) 1 1 256 1 1 nil
+                                   (list "r:f32:p:0" "w:f32:r:0" (cat "s:u32:" (str n)) "s:f32:0.5" "s:f32:1.25") 0)))
+                      (pid (ok! (rtf/rtf-plan-create sess 1 (list 0) ops) "r5epl"))
+                      (sp (res-ok! (slab/dw-gpu-slab-plan 16000 1000 0 nil (fx* nbytes 4)) "r5esp"))
+                      (d-in (cu-alloc! nbytes)) (d-out (cu-alloc! nbytes))
+                      (hwin (ok! (gexec/dw-gpu-wrap-cuda! sess 0 d-in n) "r5ewi"))
+                      (_zi (ok! (gexec/dw-gpu-launch! sess kf32 (ceil-div n 256) 256 (list (cat "w:f32:" (str hwin)) (cat "s:u32:" (str n)) "s:u32:1021")) "ir5ex"))
+                      (_z1 (c-cu-memset-d32 d-out 0 n))
+                      (bin (res-ok! (slab/dw-gpu-slab-bind sp d-in) "r5ebi"))
+                      (bou (res-ok! (slab/dw-gpu-slab-bind sp d-out) "r5ebo"))
+                      (hwout (ok! (gexec/dw-gpu-wrap-cuda! sess 0 d-out n) "r5ewo"))
+                      ;; Untimed bit-exact elementwise check over all 16,000,000 outputs (returns exact match count 16000000, s_mode=5)!
+                      (ps5e (list 'step-f64 (l1 ksum 1 256 (list (cat "r:f32:" (str hwout)) (cat "w:f64:" (str hpar)) (cat "s:u32:" (str n)) "s:u32:1" "s:u32:0" "s:u32:5")) hpar))
+                      (r5 (run-cell! sess "R5e_DLPack_ZeroCopy_Slab_Pipe" l2p l2on wu it serve? (list (lp pid bin bou (gexec/dw-dlpack-run-cg-patch))) ps5e)))
+                 (rtf/rtf-free sess hwin) (rtf/rtf-free sess hwout) (rtf/rtf-plan-free sess pid) (c-cu-mem-free d-in) (c-cu-mem-free d-out) r5) nil)))
+    (rtf/rtf-free sess hpar)
+    (append ra (append rb (append rc (append rd re))))))
+
+;; --- Family 6: V1/V2/V3 Vector Search (7 cells, dynamic splits, non-degenerate f16/bf16, --vec-dir FAISS index loader) ---
+(def- ptx-init-lp16 ((arch sym) (bf16? bool)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80"))
+        (nm (if bf16? "dw_init_bf16_rand" "dw_init_f16_rand"))
+        (conv (if bf16? "mov.b32 %r5, %f0; shr.u32 %r5, %r5, 16; cvt.u16.u32 %h0, %r5;" "cvt.rn.f16.f32 %h0, %f0;")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry " nm "(.param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_seed) {\n"
+         "  .reg .pred %p0; .reg .b16 %h0; .reg .u32 %r<7>; .reg .u64 %rd<3>; .reg .f32 %f0;\n"
+         "  ld.param.u64 %rd0, [p_out]; ld.param.u32 %r0, [s_n]; ld.param.u32 %r6, [s_seed];\n"
+         "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x; mad.lo.u32 %r1, %r1, %r2, %r3; setp.ge.u32 %p0, %r1, %r0; @%p0 bra L_d;\n"
+         "  mad.lo.u32 %r4, %r1, 2654435761, %r6; and.b32 %r4, %r4, 1023; cvt.rn.f32.u32 %f0, %r4; fma.rn.f32 %f0, %f0, 0f3B000000, 0fBF800000;\n"
+         "  " conv "\n  mul.wide.u32 %rd1, %r1, 2; add.u64 %rd1, %rd0, %rd1; st.global.b16 [%rd1], %h0;\nL_d: ret; }\n")))
+
+(def- ptx-norm2-lp16 ((arch sym) (bf16? bool)) -> str
+  (let ((tstr (if (eq arch 'sm_90) "sm_90" "sm_80"))
+        (nm (if bf16? "dw_norm2_bf16" "dw_norm2_f16"))
+        (conv (if bf16? "cvt.u32.u16 %r7, %h0; shl.b32 %r7, %r7, 16; mov.b32 %f1, %r7;" "cvt.f32.f16 %f1, %h0;")))
+    (cat ".version 8.0\n.target " tstr "\n.address_size 64\n"
+         ".visible .entry " nm "(.param .u64 p_x, .param .u64 n_x, .param .u64 p_out, .param .u64 n_out, .param .u32 s_n, .param .u32 s_d) {\n"
+         "  .reg .pred %p0; .reg .b16 %h0; .reg .u32 %r<9>; .reg .u64 %rd<4>; .reg .f32 %f<2>;\n"
+         "  ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [s_n]; ld.param.u32 %r1, [s_d];\n"
+         "  mov.u32 %r2, %ctaid.x; mov.u32 %r3, %ntid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r2, %r2, %r3, %r4; setp.ge.u32 %p0, %r2, %r0; @%p0 bra L_d;\n"
+         "  mul.wide.u32 %rd2, %r2, %r1; shl.b64 %rd2, %rd2, 1; add.u64 %rd2, %rd0, %rd2; mov.f32 %f0, 0f00000000; mov.u32 %r5, 0;\n"
+         "L_lp: setp.ge.u32 %p0, %r5, %r1; @%p0 bra L_st; mul.wide.u32 %rd3, %r5, 2; add.u64 %rd3, %rd2, %rd3; ld.global.nc.b16 %h0, [%rd3];\n"
+         "  " conv " fma.rn.f32 %f0, %f1, %f1, %f0; add.u32 %r5, %r5, 1; bra L_lp;\n"
+         "L_st: mul.wide.u32 %rd3, %r2, 4; add.u64 %rd3, %rd1, %rd3; st.global.f32 [%rd3], %f0;\nL_d: ret; }\n")))
+
+(def- bench-vec ((sess rtf/RtFfiSession) (arch sym) (sm-cnt i64) (ki32 i64) (kf32 i64)
+                 (l2p i64) (l2on bool) (wu i64) (it i64) (fcsv str) (vdir str) (vdig str) (serve? bool)) -> (list str) (!io !ffi !fs !try)
+  (let* ((kn2 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v1_norm2_f32" 256 0 (rvec/dw-ptx-v1-norm2-f32 arch)) "kn2"))
+         (kl2 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v1_l2_split_f32" 256 0 (rvec/dw-ptx-v1-l2-split-f32 arch)) "kl2"))
+         (ktc16 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v1_l2_tc_fp16" 256 0 (rvec/dw-ptx-v1-l2-tc-fp16 arch)) "ktc16"))
+         (ktcbf (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v1_cos_tc_bf16" 256 0 (rvec/dw-ptx-v1-cos-tc-bf16 arch)) "ktcbf"))
+         (kmrg (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v1_topk_merge_f64" 256 0 (rvec/dw-ptx-v1-topk-merge-f64 arch)) "kmrg"))
+         (kvc (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v2_coarse_l2" 256 0 (rvec/dw-ptx-v2-coarse-l2 arch)) "kvc"))
+         (kvcip (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v2_coarse_ip" 256 0 (rvec/dw-ptx-v2-coarse-ip arch)) "kvcip"))
+         (kvl (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v2a_adc_lut" 256 0 (rvec/dw-ptx-v2a-adc-lut arch)) "kvl"))
+         (kvs (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v2a_scan_topk" 256 0 (rvec/dw-ptx-v2a-scan-topk arch)) "kvs"))
+         (kvb (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v2b_opq_scan_topk" 256 0 (rvec/dw-ptx-v2b-opq-scan-topk arch)) "kvb"))
+         (kv3 (ok! (gexec/dw-gpu-load-ptx! sess "dw_ptx_v3a_cagra_search" 256 0 (rvec/dw-ptx-v3a-cagra-search arch)) "kv3"))
+         (sp-base (gexec/dw-gpu-vec-splits arch sm-cnt))
+         (has-vd (not (equal vdir "")))
+         (v1ab (if (or (want-cell? fcsv "V1a_Exact_L2_FP32_1Mx128_Q1") (want-cell? fcsv "V1b_Exact_L2_FP32_1Mx128_Q64"))
+                 (let* ((n 1000000) (d 128) (sp sp-base)
+                        (v1xb (if (and has-vd (file-exists? (cat vdir "/v1_xb.bin"))) (cat vdir "/v1_xb.bin") ""))
+                        (hx (if (not (equal v1xb ""))
+                              (upload-bin-file! sess 0 (fx* n d) (fx* (fx* n d) 4) v1xb)
+                              (let ((h (ok! (rtf/rtf-fill sess "f32" (fx* n d) 0) "v1x")))
+                                (ok! (gexec/dw-gpu-launch! sess kf32 (ceil-div (fx* n d) 256) 256 (list (cat "w:f32:" (str h)) (cat "s:u32:" (str (fx* n d))) "s:u32:1024")) "iv1x") h)))
+                        (hxn (ok! (rtf/rtf-fill sess "f32" n 0) "v1xn")) (hxf (ok! (rtf/rtf-fill sess "u32" n 0) "v1xf"))
+                        (_2 (ok! (gexec/dw-gpu-launch! sess kn2 (ceil-div n 256) 256 (list (cat "r:f32:" (str hx)) (cat "w:f32:" (str hxn)) (cat "w:u32:" (str hxf)) (cat "s:u32:" (str n)) "s:u32:128")) "in2x"))
+                        (ra (if (want-cell? fcsv "V1a_Exact_L2_FP32_1Mx128_Q1")
+                              (let* ((v1aq (if (and has-vd (file-exists? (cat vdir "/v1a_xq.bin"))) (cat vdir "/v1a_xq.bin") ""))
+                                     (hq (if (not (equal v1aq "")) (upload-bin-file! sess 0 d (fx* d 4) v1aq) (ok! (rtf/rtf-fill sess "f32" d 0.5) "q1")))
+                                     (hqn (ok! (rtf/rtf-fill sess "f32" 1 0.0) "qn1")) (hqf (ok! (rtf/rtf-fill sess "u32" 1 0) "qf1"))
+                                     (hsd (ok! (rtf/rtf-fill sess "f64" (fx* sp 10) 0) "sd1")) (hsi (ok! (rtf/rtf-fill sess "u32" (fx* sp 10) 0) "si1"))
+                                     (ho3 (ok! (rtf/rtf-fill sess "f32" 10 0) "o31")) (ho6 (ok! (rtf/rtf-fill sess "f64" 10 0) "o61")) (hoi (ok! (rtf/rtf-fill sess "u32" 10 0) "oi1"))
+                                     (idp (if (not (equal v1aq "")) (cat vdir "/v1a_alien_ids.bin") ""))
+                                     (r1 (run-cell! sess "V1a_Exact_L2_FP32_1Mx128_Q1" l2p l2on wu it serve? (list
+                                           (l1 kn2 1 256 (list (cat "r:f32:" (str hq)) (cat "w:f32:" (str hqn)) (cat "w:u32:" (str hqf)) "s:u32:1" "s:u32:128"))
+                                           (l2 kl2 sp 1 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hx)) (cat "r:f32:" (str hqn)) (cat "r:f32:" (str hxn)) (cat "w:f64:" (str hsd)) (cat "w:u32:" (str hsi)) "s:u32:1" (cat "s:u32:" (str n)) "s:u32:128" "s:u32:10"))
+                                           (l1 kmrg 1 256 (list (cat "r:f64:" (str hsd)) (cat "r:u32:" (str hsi)) (cat "w:f32:" (str ho3)) (cat "w:f64:" (str ho6)) (cat "w:u32:" (str hoi)) "s:u32:1" (cat "s:u32:" (str sp)) "s:u32:10" "s:u32:0"))) (list 'ids-file idp hoi))))
+                                (free-all! sess (list hq hqn hqf hsd hsi ho3 ho6 hoi)) r1) nil))
+                        (rb (if (want-cell? fcsv "V1b_Exact_L2_FP32_1Mx128_Q64")
+                              (let* ((qn 64) (spb (if (fx> (fxshr sp-base 2) 64) (fxshr sp-base 2) 64))
+                                     (v1bq (if (and has-vd (file-exists? (cat vdir "/v1b_xq.bin"))) (cat vdir "/v1b_xq.bin") ""))
+                                     (hq (if (not (equal v1bq "")) (upload-bin-file! sess 0 (fx* qn d) (fx* (fx* qn d) 4) v1bq) (ok! (rtf/rtf-fill sess "f32" (fx* qn d) 0.5) "q64")))
+                                     (hqn (ok! (rtf/rtf-fill sess "f32" qn 0.0) "qn64")) (hqf (ok! (rtf/rtf-fill sess "u32" qn 0) "qf64"))
+                                     (hsd (ok! (rtf/rtf-fill sess "f64" (fx* qn (fx* spb 10)) 0) "sd64")) (hsi (ok! (rtf/rtf-fill sess "u32" (fx* qn (fx* spb 10)) 0) "si64"))
+                                     (ho3 (ok! (rtf/rtf-fill sess "f32" (fx* qn 10) 0) "o364")) (ho6 (ok! (rtf/rtf-fill sess "f64" (fx* qn 10) 0) "o664")) (hoi (ok! (rtf/rtf-fill sess "u32" (fx* qn 10) 0) "oi64"))
+                                     (idp (if (not (equal v1bq "")) (cat vdir "/v1b_alien_ids.bin") ""))
+                                     (r2 (run-cell! sess "V1b_Exact_L2_FP32_1Mx128_Q64" l2p l2on wu it serve? (list
+                                           (l1 kn2 8 256 (list (cat "r:f32:" (str hq)) (cat "w:f32:" (str hqn)) (cat "w:u32:" (str hqf)) "s:u32:64" "s:u32:128"))
+                                           (l2 kl2 spb 4 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hx)) (cat "r:f32:" (str hqn)) (cat "r:f32:" (str hxn)) (cat "w:f64:" (str hsd)) (cat "w:u32:" (str hsi)) "s:u32:64" (cat "s:u32:" (str n)) "s:u32:128" "s:u32:10"))
+                                           (l1 kmrg qn 256 (list (cat "r:f64:" (str hsd)) (cat "r:u32:" (str hsi)) (cat "w:f32:" (str ho3)) (cat "w:f64:" (str ho6)) (cat "w:u32:" (str hoi)) "s:u32:64" (cat "s:u32:" (str spb)) "s:u32:10" "s:u32:0"))) (list 'ids-file idp hoi))))
+                                (free-all! sess (list hq hqn hqf hsd hsi ho3 ho6 hoi)) r2) nil)))
+                   (free-all! sess (list hx hxn hxf))
+                   (append ra rb)) nil))
+         (v1c (if (want-cell? fcsv "V1c_Exact_L2_FP16_1Mx128_Q1024")
+                (let* ((n 1000000) (d 128) (qn 1024) (spc (if (fx> (fxshr sp-base 3) 32) (fxshr sp-base 3) 32))
+                       (ki16 (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_f16_rand" 256 0 (ptx-init-lp16 arch nil)) "ki16"))
+                       (kn16 (ok! (gexec/dw-gpu-load-ptx! sess "dw_norm2_f16" 256 0 (ptx-norm2-lp16 arch nil)) "kn16"))
+                       (has1c (and has-vd (file-exists? (cat vdir "/v1c_xb.bin")) (file-exists? (cat vdir "/v1c_xq.bin"))))
+                       (hq (if has1c (upload-bin-file! sess 7 (fx* qn d) (fx* (fx* qn d) 2) (cat vdir "/v1c_xq.bin"))
+                             (let ((h (ok! (rtf/rtf-fill sess "f16" (fx* qn d) 0) "q16")))
+                               (ok! (gexec/dw-gpu-launch! sess ki16 (ceil-div (fx* qn d) 256) 256 (list (cat "w:f16:" (str h)) (cat "s:u32:" (str (fx* qn d))) "s:u32:17")) "iq16") h)))
+                       (hx (if has1c (upload-bin-file! sess 7 (fx* n d) (fx* (fx* n d) 2) (cat vdir "/v1c_xb.bin"))
+                             (let ((h (ok! (rtf/rtf-fill sess "f16" (fx* n d) 0) "x16")))
+                               (ok! (gexec/dw-gpu-launch! sess ki16 (ceil-div (fx* n d) 256) 256 (list (cat "w:f16:" (str h)) (cat "s:u32:" (str (fx* n d))) "s:u32:99")) "ix16") h)))
+                       (hqn (ok! (rtf/rtf-fill sess "f32" qn 0) "qn16")) (hxn (ok! (rtf/rtf-fill sess "f32" n 0) "xn16"))
+                       (hsd (ok! (rtf/rtf-fill sess "f64" (fx* qn (fx* spc 10)) 0) "sd16")) (hsi (ok! (rtf/rtf-fill sess "u32" (fx* qn (fx* spc 10)) 0) "si16"))
+                       (ho3 (ok! (rtf/rtf-fill sess "f32" (fx* qn 10) 0) "o316")) (ho6 (ok! (rtf/rtf-fill sess "f64" (fx* qn 10) 0) "o616")) (hoi (ok! (rtf/rtf-fill sess "u32" (fx* qn 10) 0) "oi16"))
+                       (_3 (ok! (gexec/dw-gpu-launch! sess kn16 (ceil-div qn 256) 256 (list (cat "r:f16:" (str hq)) (cat "w:f32:" (str hqn)) (cat "s:u32:" (str qn)) "s:u32:128")) "inq16"))
+                       (_4 (ok! (gexec/dw-gpu-launch! sess kn16 (ceil-div n 256) 256 (list (cat "r:f16:" (str hx)) (cat "w:f32:" (str hxn)) (cat "s:u32:" (str n)) "s:u32:128")) "inx16"))
+                       (idp (if has1c (cat vdir "/v1c_alien_ids.bin") ""))
+                       (r3 (run-cell! sess "V1c_Exact_L2_FP16_1Mx128_Q1024" l2p l2on wu it serve? (list
+                             (l2 ktc16 spc (ceil-div qn 32) 256 (list (cat "r:f16:" (str hq)) (cat "r:f16:" (str hx)) (cat "r:f32:" (str hqn)) (cat "r:f32:" (str hxn)) (cat "w:f64:" (str hsd)) (cat "w:u32:" (str hsi)) (cat "s:u32:" (str qn)) (cat "s:u32:" (str n)) "s:u32:128" "s:u32:10"))
+                             (l1 kmrg qn 256 (list (cat "r:f64:" (str hsd)) (cat "r:u32:" (str hsi)) (cat "w:f32:" (str ho3)) (cat "w:f64:" (str ho6)) (cat "w:u32:" (str hoi)) (cat "s:u32:" (str qn)) (cat "s:u32:" (str spc)) "s:u32:10" "s:u32:0"))) (list 'ids-file idp hoi))))
+                  (free-all! sess (list hq hx hqn hxn hsd hsi ho3 ho6 hoi)) r3) nil))
+         (v1d (if (want-cell? fcsv "V1d_Exact_Cosine_BF16_980Kx768_Q64")
+                (let* ((n 980000) (d 768) (qn 64) (spd (if (fx> (fx* sm-cnt 2) 216) (fx* sm-cnt 2) 216))
+                       (kibf (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_bf16_rand" 256 0 (ptx-init-lp16 arch t)) "kibf"))
+                       (knbf (ok! (gexec/dw-gpu-load-ptx! sess "dw_norm2_bf16" 256 0 (ptx-norm2-lp16 arch t)) "knbf"))
+                       (has1d (and has-vd (file-exists? (cat vdir "/v1d_xb.bin")) (file-exists? (cat vdir "/v1d_xq.bin"))))
+                       (hq (if has1d (upload-bin-file! sess 8 (fx* qn d) (fx* (fx* qn d) 2) (cat vdir "/v1d_xq.bin"))
+                             (let ((h (ok! (rtf/rtf-fill sess "bf16" (fx* qn d) 0) "qbf")))
+                               (ok! (gexec/dw-gpu-launch! sess kibf (ceil-div (fx* qn d) 256) 256 (list (cat "w:bf16:" (str h)) (cat "s:u32:" (str (fx* qn d))) "s:u32:23")) "iqbf") h)))
+                       (hx (if has1d (upload-bin-file! sess 8 (fx* n d) (fx* (fx* n d) 2) (cat vdir "/v1d_xb.bin"))
+                             (let ((h (ok! (rtf/rtf-fill sess "bf16" (fx* n d) 0) "xbf")))
+                               (ok! (gexec/dw-gpu-launch! sess kibf (ceil-div (fx* n d) 256) 256 (list (cat "w:bf16:" (str h)) (cat "s:u32:" (str (fx* n d))) "s:u32:71")) "ixbf") h)))
+                       (hqn (ok! (rtf/rtf-fill sess "f32" qn 0) "qnbf")) (hxn (ok! (rtf/rtf-fill sess "f32" n 0) "xnbf"))
+                       (hsd (ok! (rtf/rtf-fill sess "f64" (fx* qn (fx* spd 10)) 0) "sdbf")) (hsi (ok! (rtf/rtf-fill sess "u32" (fx* qn (fx* spd 10)) 0) "sibf"))
+                       (ho3 (ok! (rtf/rtf-fill sess "f32" (fx* qn 10) 0) "o3bf")) (ho6 (ok! (rtf/rtf-fill sess "f64" (fx* qn 10) 0) "o6bf")) (hoi (ok! (rtf/rtf-fill sess "u32" (fx* qn 10) 0) "oibf"))
+                       (_3 (ok! (gexec/dw-gpu-launch! sess knbf (ceil-div qn 256) 256 (list (cat "r:bf16:" (str hq)) (cat "w:f32:" (str hqn)) (cat "s:u32:" (str qn)) "s:u32:768")) "inqbf"))
+                       (_4 (ok! (gexec/dw-gpu-launch! sess knbf (ceil-div n 256) 256 (list (cat "r:bf16:" (str hx)) (cat "w:f32:" (str hxn)) (cat "s:u32:" (str n)) "s:u32:768")) "inxbf"))
+                       (idp (if has1d (cat vdir "/v1d_alien_ids.bin") ""))
+                       (r4 (run-cell! sess "V1d_Exact_Cosine_BF16_980Kx768_Q64" l2p l2on wu it serve? (list
+                             (l2 ktcbf spd (ceil-div qn 32) 256 (list (cat "r:bf16:" (str hq)) (cat "r:bf16:" (str hx)) (cat "r:f32:" (str hqn)) (cat "r:f32:" (str hxn)) (cat "w:f64:" (str hsd)) (cat "w:u32:" (str hsi)) (cat "s:u32:" (str qn)) (cat "s:u32:" (str n)) "s:u32:768" "s:u32:10"))
+                             (l1 kmrg qn 256 (list (cat "r:f64:" (str hsd)) (cat "r:u32:" (str hsi)) (cat "w:f32:" (str ho3)) (cat "w:f64:" (str ho6)) (cat "w:u32:" (str hoi)) (cat "s:u32:" (str qn)) (cat "s:u32:" (str spd)) "s:u32:10" "s:u32:1"))) (list 'ids-file idp hoi))))
+                  (free-all! sess (list hq hx hqn hxn hsd hsi ho3 ho6 hoi)) r4) nil))
+         (v2a (if (want-cell? fcsv "V2a_IVFPQ_L2_1Mx128_Q64")
+                (let* ((n 1000000) (d 128) (nl 4096) (ms 32) (np 32) (qn 64)
+                       (b2a (if has-vd
+                              (load-verified-bundle! sess vdir vdig "v2a" (list
+                                (list "v2a_cent.bin" 0 (fx* nl d) (fx* (fx* nl d) 4))
+                                (list "v2a_cb.bin" 0 (fx* ms (fx* 256 4)) (fx* (fx* ms (fx* 256 4)) 4))
+                                (list "v2a_precomp.bin" 0 (fx* nl (fx* ms 256)) (fx* (fx* nl (fx* ms 256)) 4))
+                                (list "v2a_lo.bin" 3 (fx+ nl 1) (fx* (fx+ nl 1) 4))
+                                (list "v2a_ids.bin" 3 n (fx* n 4))
+                                (list "v2a_codes.bin" 9 (fx* n ms) (fx* n ms))
+                                (list "v2a_xq.bin" 0 (fx* qn d) (fx* (fx* qn d) 4))))
+                              nil))
+                       (hc (if has-vd (at b2a 0) (ok! (rtf/rtf-fill sess "f32" (fx* nl d) 0.5) "v2c")))
+                       (hcb (if has-vd (at b2a 1) (ok! (rtf/rtf-fill sess "f32" (fx* ms (fx* 256 4)) 0.25) "v2cb")))
+                       (hpre (if has-vd (at b2a 2) (ok! (rtf/rtf-fill sess "f32" (fx* nl (fx* ms 256)) 0.1) "v2pr")))
+                       (hlo (if has-vd (at b2a 3)
+                              (let ((h (ok! (rtf/rtf-fill sess "u32" (fx+ nl 1) 0) "v2lo")))
+                                (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div (fx+ nl 1) 256) 256 (list (cat "w:u32:" (str h)) (cat "s:u32:" (str (fx+ nl 1))) "s:u32:0" "s:u32:244" "s:u32:0")) "iv2lo") h)))
+                       (hids (if has-vd (at b2a 4)
+                               (let ((h (ok! (rtf/rtf-fill sess "u32" n 0) "v2id")))
+                                 (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div n 256) 256 (list (cat "w:u32:" (str h)) (cat "s:u32:" (str n)) "s:u32:0" "s:u32:1" "s:u32:0")) "iv2id") h)))
+                       (hcod (if has-vd (at b2a 5) (ok! (rtf/rtf-fill sess "u8" (fx* n ms) 1) "v2co")))
+                       (hq (if has-vd (at b2a 6) (ok! (rtf/rtf-fill sess "f32" (fx* qn d) 0.5) "v2aq")))
+                       (hcd (ok! (rtf/rtf-fill sess "f32" (fx* qn np) 0) "v2acd")) (hci (ok! (rtf/rtf-fill sess "u32" (fx* qn np) 0) "v2aci"))
+                       (hlut (ok! (rtf/rtf-fill sess "f32" (fx* qn (fx* ms 256)) 0) "v2alu"))
+                       (hod (ok! (rtf/rtf-fill sess "f32" (fx* qn 10) 0) "v2aod")) (hoi (ok! (rtf/rtf-fill sess "u32" (fx* qn 10) 0) "v2aoi"))
+                       (idp (if has-vd (cat vdir "/v2a_alien_ids.bin") ""))
+                       (r5 (run-cell! sess "V2a_IVFPQ_L2_1Mx128_Q64" l2p l2on wu it serve? (list
+                             (l1 kvc qn 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hc)) (cat "w:f32:" (str hcd)) (cat "w:u32:" (str hci)) "s:u32:64" "s:u32:4096" "s:u32:128" "s:u32:32"))
+                             (l2 kvl ms qn 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hcb)) (cat "r:f32:" (str hpre)) (cat "r:u32:" (str hci)) (cat "w:f32:" (str hlut)) "s:u32:64" "s:u32:32" "s:u32:4" "s:u32:32" "s:f32:-2.0"))
+                             (l1 kvs qn 256 (list (cat "r:f32:" (str hlut)) (cat "r:f32:" (str hpre)) (cat "r:u32:" (str hci)) (cat "r:f32:" (str hcd)) (cat "r:u32:" (str hlo)) (cat "r:u8:" (str hcod)) (cat "r:u32:" (str hids)) (cat "w:f32:" (str hod)) (cat "w:u32:" (str hoi)) "s:u32:64" "s:u32:32" "s:u32:32" "s:u32:10" "s:u32:0"))) (list 'ids-file idp hoi))))
+                  (free-all! sess (list hc hcb hpre hlo hcod hids hq hcd hci hlut hod hoi)) r5) nil))
+         (v2b (if (want-cell? fcsv "V2b_IVFPQ_IP_1Mx128_Q1024")
+                (let* ((n 1000000) (d 128) (nl 4096) (ms 32) (np 32) (qn 1024)
+                       (b2b (if has-vd
+                              (load-verified-bundle! sess vdir vdig "v2b" (list
+                                (list "v2b_cent.bin" 0 (fx* nl d) (fx* (fx* nl d) 4))
+                                (list "v2b_cb.bin" 0 (fx* ms (fx* 256 4)) (fx* (fx* ms (fx* 256 4)) 4))
+                                (list "v2b_lo.bin" 3 (fx+ nl 1) (fx* (fx+ nl 1) 4))
+                                (list "v2b_ids.bin" 3 n (fx* n 4))
+                                (list "v2b_codes.bin" 9 (fx* n ms) (fx* n ms))
+                                (list "v2b_xq.bin" 0 (fx* qn d) (fx* (fx* qn d) 4))))
+                              nil))
+                       (hc (if has-vd (at b2b 0) (ok! (rtf/rtf-fill sess "f32" (fx* nl d) 0.5) "v2bc")))
+                       (hcb (if has-vd (at b2b 1) (ok! (rtf/rtf-fill sess "f32" (fx* ms (fx* 256 4)) 0.25) "v2bcb")))
+                       (hpre (ok! (rtf/rtf-fill sess "f32" 1 0) "v2bpr"))
+                       (hlo (if has-vd (at b2b 2)
+                              (let ((h (ok! (rtf/rtf-fill sess "u32" (fx+ nl 1) 0) "v2blo")))
+                                (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div (fx+ nl 1) 256) 256 (list (cat "w:u32:" (str h)) (cat "s:u32:" (str (fx+ nl 1))) "s:u32:0" "s:u32:244" "s:u32:0")) "iv2blo") h)))
+                       (hids (if has-vd (at b2b 3)
+                               (let ((h (ok! (rtf/rtf-fill sess "u32" n 0) "v2bid")))
+                                 (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div n 256) 256 (list (cat "w:u32:" (str h)) (cat "s:u32:" (str n)) "s:u32:0" "s:u32:1" "s:u32:0")) "iv2bid") h)))
+                       (hcod (if has-vd (at b2b 4) (ok! (rtf/rtf-fill sess "u8" (fx* n ms) 1) "v2bco")))
+                       (hq (if has-vd (at b2b 5) (ok! (rtf/rtf-fill sess "f32" (fx* qn d) 0.5) "v2bq")))
+                       (hcd (ok! (rtf/rtf-fill sess "f32" (fx* qn np) 0) "v2bcd")) (hci (ok! (rtf/rtf-fill sess "u32" (fx* qn np) 0) "v2bci"))
+                       (hlut (ok! (rtf/rtf-fill sess "f32" (fx* qn (fx* ms 256)) 0) "v2blu"))
+                       (hod (ok! (rtf/rtf-fill sess "f32" (fx* qn 10) 0) "v2bod")) (hoi (ok! (rtf/rtf-fill sess "u32" (fx* qn 10) 0) "v2boi"))
+                       (idp (if has-vd (cat vdir "/v2b_alien_ids.bin") ""))
+                       (r6 (run-cell! sess "V2b_IVFPQ_IP_1Mx128_Q1024" l2p l2on wu it serve? (list
+                             (l1 kvcip qn 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hc)) (cat "w:f32:" (str hcd)) (cat "w:u32:" (str hci)) "s:u32:1024" "s:u32:4096" "s:u32:128" "s:u32:32"))
+                             (l2 kvl ms qn 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hcb)) (cat "r:f32:" (str hpre)) (cat "r:u32:" (str hci)) (cat "w:f32:" (str hlut)) "s:u32:1024" "s:u32:32" "s:u32:4" "s:u32:32" "s:f32:1.0"))
+                             (l1 kvb qn 256 (list (cat "r:f32:" (str hlut)) (cat "r:f32:" (str hpre)) (cat "r:u32:" (str hci)) (cat "r:f32:" (str hcd)) (cat "r:u32:" (str hlo)) (cat "r:u8:" (str hcod)) (cat "r:u32:" (str hids)) (cat "w:f32:" (str hod)) (cat "w:u32:" (str hoi)) "s:u32:1024" "s:u32:32" "s:u32:32" "s:u32:10" "s:u32:1"))) (list 'ids-file idp hoi))))
+                  (free-all! sess (list hc hcb hpre hlo hcod hids hq hcd hci hlut hod hoi)) r6) nil))
+         (v3a (if (want-cell? fcsv "V3a_GraphANN_CAGRA_HNSW_1Mx128_Q64")
+                (let* ((n 1000000) (d 128) (deg 32) (qn 64)
+                       (b3a (if has-vd
+                              (load-verified-bundle! sess vdir vdig "v3a" (list
+                                (list "v3a_xb.bin" 0 (fx* n d) (fx* (fx* n d) 4))
+                                (list "v3a_xq.bin" 0 (fx* qn d) (fx* (fx* qn d) 4))
+                                (list "v3a_graph.bin" 3 (fx* n deg) (fx* (fx* n deg) 4))
+                                (list "v3a_seeds.bin" 3 (fx* qn 32) (fx* (fx* qn 32) 4))))
+                              nil))
+                       (hx (if has-vd (at b3a 0)
+                             (let ((h (ok! (rtf/rtf-fill sess "f32" (fx* n d) 0) "v3x")))
+                               (ok! (gexec/dw-gpu-launch! sess kf32 (ceil-div (fx* n d) 256) 256 (list (cat "w:f32:" (str h)) (cat "s:u32:" (str (fx* n d))) "s:u32:1024")) "iv3x") h)))
+                       (hq (if has-vd (at b3a 1) (ok! (rtf/rtf-fill sess "f32" (fx* qn d) 0.5) "v3q")))
+                       (hg (if has-vd (at b3a 2)
+                             (let ((h (ok! (rtf/rtf-fill sess "u32" (fx* n deg) 0) "v3g")))
+                               (ok! (gexec/dw-gpu-launch! sess ki32 (ceil-div (fx* n deg) 256) 256 (list (cat "w:u32:" (str h)) (cat "s:u32:" (str (fx* n deg))) (cat "s:u32:" (str n)) "s:u32:2654435761" "s:u32:17")) "iv3g") h)))
+                       (hsd (if has-vd (at b3a 3) (ok! (rtf/rtf-fill sess "u32" 32 1) "v3sd")))
+                       (hod (ok! (rtf/rtf-fill sess "f32" (fx* qn 10) 0) "v3od")) (hoi (ok! (rtf/rtf-fill sess "u32" (fx* qn 10) 0) "v3oi"))
+                       (idp (if has-vd (cat vdir "/v3a_alien_ids.bin") ""))
+                       (r7 (run-cell! sess "V3a_GraphANN_CAGRA_HNSW_1Mx128_Q64" l2p l2on wu it serve? (list
+                             (l1 kv3 qn 256 (list (cat "r:f32:" (str hq)) (cat "r:f32:" (str hx)) (cat "r:u32:" (str hg)) (cat "r:u32:" (str hsd)) (cat "w:f32:" (str hod)) (cat "w:u32:" (str hoi)) "s:u32:64" (cat "s:u32:" (str n)) "s:u32:128" "s:u32:32" "s:u32:64" "s:u32:10" "s:u32:128" "s:u32:32" "s:u32:0"))) (list 'ids-file idp hoi))))
+                  (free-all! sess (list hq hx hg hsd hod hoi)) r7) nil)))
+    (append v1ab (append v1c (append v1d (append v2a (append v2b v3a)))))))
+
+;; --- CLI Parsing & Main ---
+(def- arg-val ((args (list str)) (flag str) (dflt str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) dflt)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (arg-val (cdr args) flag dflt))))
+
+(def- parse-u64-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-u64-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+(def- parse-u64 ((s str)) -> i64 (parse-u64-go s 0 (len s) 0))
+
+(def main () -> i64 (!io !ffi !fs !try)
+  (let* ((raw (cli-args))
+         (args (if (null raw) (let ((sa (sys-argv))) (if (null sa) nil (cdr sa))) raw))
+         (wu (parse-u64 (arg-val args "--warmup" "10")))
+         (it (parse-u64 (arg-val args "--iters" "30")))
+         (sv (arg-val args "--serve" ""))
+         (serve? (not (equal sv "")))
+         (fcsv (if serve? sv (arg-val args "--cells" "all")))
+         (vdir (arg-val args "--vec-dir" ""))
+         (vdig (arg-val args "--vec-digest" ""))
+         (l2on (not (equal (arg-val args "--l2-flush" "1") "0")))
+         (sess (ok! (rtf/rtf-start "cuda" 1) "rtf-start"))
+         (info (ok! (gexec/dw-gpu-query-device-info sess) "gpu-info"))
+         (arch (gexec/dwgpudeviceinfo-sm-arch info))
+         (sm-cnt (gexec/dwgpudeviceinfo-sm-count info)))
+    (init-cu-ctx! (gexec/dwgpudeviceinfo-device-id info))
+    (ok! (gexec/dw-gpu-set-stream! sess 0) "set-stream0")
+    (let* ((l2p (cu-alloc! 268435456))
+           (ki32 (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_u32_mod" 256 0 (ptx-init-u32-mod arch)) "ki32"))
+           (ku64 (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_u64_seq" 256 0 (ptx-init-u64-seq arch)) "ku64"))
+           (kf64 (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_f64_pat" 256 0 (ptx-init-f64-pat arch)) "kf64"))
+           (kf32 (ok! (gexec/dw-gpu-load-ptx! sess "dw_init_f32_pat" 256 0 (ptx-init-f32-pat arch)) "kf32"))
+           (kz64 (ok! (gexec/dw-gpu-load-ptx! sess "dw_zero_f64" 256 0 (ptx-zero-f64 arch)) "kz64"))
+           (kz32 (ok! (gexec/dw-gpu-load-ptx! sess "dw_zero_u32" 256 0 (ptx-zero-u32 arch)) "kz32"))
+           (kz4  (ok! (gexec/dw-gpu-load-ptx! sess "dw_zero_r4_f64" 256 0 (ptx-zero-r4-f64 arch)) "kz4"))
+           (kz4i (ok! (gexec/dw-gpu-load-ptx! sess "dw_zero_r4_i64" 256 0 (ptx-zero-r4-i64 arch)) "kz4i"))
+           (kend (ok! (gexec/dw-gpu-load-ptx! sess "dw_par_sort_chk" 256 0 (ptx-par-sort-chk arch)) "kend"))
+           (kpair (ok! (gexec/dw-gpu-load-ptx! sess "dw_par_pair_chk" 256 0 (ptx-par-pair-chk arch)) "kpair"))
+           (ksum (ok! (gexec/dw-gpu-load-ptx! sess "dw_par_sum" 256 0 (ptx-par-sum arch)) "ksum"))
+           (r1 (bench-r1 sess arch ki32 kf64 kpair l2p l2on wu it fcsv serve?))
+           (r2 (bench-r2 sess arch ki32 ku64 kf32 kend ksum l2p l2on wu it fcsv serve?))
+           (r3 (bench-r3 sess arch ku64 kpair l2p l2on wu it fcsv serve?))
+           (r4 (bench-r4 sess arch ksum kz4 kz4i l2p l2on wu it fcsv serve?))
+           (r5 (bench-r5 sess arch ku64 kf32 kz64 kz32 ksum l2p l2on wu it fcsv serve?))
+           (r6 (bench-vec sess arch sm-cnt ki32 kf32 l2p l2on wu it fcsv vdir vdig serve?))
+           (all-rows (append r1 (append r2 (append r3 (append r4 (append r5 r6)))))))
+      (c-cu-mem-free l2p)
+      (if (not (fx= (rtf/rtf-active-handles sess) 0))
+        (error (cat "Leaked handles: " (str (rtf/rtf-active-handles sess)))) nil)
+      (rtf/rtf-stop sess)
+      (if serve? 0
+        (progn
+          (print (cat "{\n"
+                      "  \"gpu\": \"" (gexec/dwgpudeviceinfo-device-name info) "\",\n"
+                      "  \"arch\": \"" (str arch) "\",\n"
+                      "  \"sm_count\": " (str sm-cnt) ",\n"
+                      "  \"l2_bytes\": " (str (gexec/dwgpudeviceinfo-l2-bytes info)) ",\n"
+                      "  \"cells\": {\n"
+                      (string-join all-rows ",\n")
+                      "\n  }\n}\n"))
+          0)))))
+
+(def xa-cli-main () -> i64 (!io !ffi !fs !try) (main))
