@@ -80,7 +80,7 @@
        "extern int32_t power_budget_alien_lib_init(void);\n"
        "extern int64_t power_duty_limit(int64_t, int64_t);\n"
        "extern int64_t power_budget_admit(int64_t, int64_t, int64_t);\n"
-       "void _start(void) {\n"
+       "void bare_main(void) {\n"
        "  if (dsp_signal_alien_abi_version() != 1) sys_exit(1);\n"
        "  if (dsp_clamp(5, 0, 10) != 0 || !dsp_signal_alien_last_error()) sys_exit(2);\n"
        "  if (dsp_signal_alien_lib_init() != 0 || dsp_signal_alien_last_error() != 0) sys_exit(3);\n"
@@ -113,9 +113,11 @@
       (let* ((src (cat work "/bare_x64.c"))
              (bin (cat work "/bare_x64"))
              (hdr (cat "static inline void sys_exit(int c) { register int rdi __asm__(\"rdi\")=c; register int rax __asm__(\"rax\")=60;"
-                       " __asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi):\"rcx\",\"r11\",\"memory\"); __builtin_unreachable(); }\n"))
+                       " __asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi):\"rcx\",\"r11\",\"memory\"); __builtin_unreachable(); }\n"
+                       "extern void bare_main(void);\n"
+                       "__asm__(\".text\\n.globl _start\\n.type _start,@function\\n_start:\\n  andq $-16, %rsp\\n  call bare_main\\n  ud2\\n\");\n"))
              (_ (write-file src (cat hdr (bare-body-c))))
-             (lr (sh/exec-cmd (list cc "-O2" "-ffreestanding" "-nostdlib" "-fno-builtin" "-static" src
+             (lr (sh/exec-cmd (list cc "-O2" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-fno-builtin" "-static" src
                                     (cat work "/dsp_signal_x64.o") (cat work "/interlock_fsm_x64.o")
                                     (cat work "/crc8_frame_x64.o") (cat work "/power_budget_x64.o") "-o" bin) "")))
         (if (not (fx= (at lr 0) 0))
@@ -135,9 +137,10 @@
       (let* ((src (cat work "/bare_a64.c"))
              (bin (cat work "/bare_a64"))
              (hdr (cat "static inline void sys_exit(int c) { register int x0 __asm__(\"x0\")=c; register int x8 __asm__(\"x8\")=93;"
-                       " __asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\"); __builtin_unreachable(); }\n"))
+                       " __asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\"); __builtin_unreachable(); }\n"
+                       "extern void bare_main(void);\nvoid _start(void) { bare_main(); }\n"))
              (_ (write-file src (cat hdr (bare-body-c))))
-             (lr (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fuse-ld=lld"
+             (lr (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-fuse-ld=lld"
                                     "-O2" "-nostdlib" "-fno-builtin" "-static" src
                                     (cat work "/dsp_signal_a64.o") (cat work "/interlock_fsm_a64.o")
                                     (cat work "/crc8_frame_a64.o") (cat work "/power_budget_a64.o") "-o" bin) "")))
@@ -263,7 +266,7 @@
                                    "  sys_exit(0);\n"
                                    "}\n")))
              (rl (if (fx= (at ra 0) 0)
-                   (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fuse-ld=lld"
+                   (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-fuse-ld=lld"
                                       "-O2" "-nostdlib" "-fno-builtin" "-static" f-ca f-oa "-o" f-ba) "")
                    ra))
              (rr (if (fx= (at rl 0) 0) (sh/exec-cmd (list qemu f-ba) "") rl)))
@@ -6441,7 +6444,7 @@
                                  "  if (add2_loop(10, 5) != 60) sys_exit(5);\n"
                                  "  sys_exit(0);\n}\n")))
          (lr (if can-run
-               (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fuse-ld=lld"
+               (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-fuse-ld=lld"
                                   "-O2" "-nostdlib" "-fno-builtin" "-static" f-c f-o "-o" f-bin) "")
                (list 0 "" "")))
          (rr (if (and can-run (fx= (at lr 0) 0)) (sh/exec-cmd (list qemu f-bin) "") (list 0 "" "")))
