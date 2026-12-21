@@ -28,8 +28,20 @@
   ;; Types, limits and node constructors
   ;; ---------------------------------------------------------------------------
 
-  ;; A rope node: leaves have h=1, a=nil, b=nil, na=0, ca=0; interior nodes have h>1, s="", caching left na/ca.
-  (struct Rope (h i64) (n i64) (c i64) (l i64) (na i64) (ca i64) (s str) (a (? Rope)) (b (? Rope)))
+  ;; A compact 56-byte (single 64B cache-line) rope node:
+  ;;   hnc  = h (6b) | (n << 6) (27b) | (c << 33) (27b)   [60 bits, positive fixnum; n,c <= 64 MiB, h <= 63]
+  ;;   l    = newline count
+  ;;   naca = na (27b) | (ca << 27) (27b) on interior nodes (0 on leaves)
+  (struct Rope (hnc i64) (l i64) (naca i64) (s str) (a (? Rope)) (b (? Rope)))
+
+  ;; Field accessors over packed hnc and naca (zero extra heap bytes; 100% inline shift/mask).
+  (defmacro rope-h (r) `(fxand (rope-hnc ,r) 63))
+  (defmacro rope-n (r) `(fxand (fxshr (rope-hnc ,r) 6) 134217727))
+  (defmacro rope-c (r) `(fxshr (rope-hnc ,r) 33))
+  (defmacro rope-na (r) `(fxand (rope-naca ,r) 134217727))
+  (defmacro rope-ca (r) `(fxshr (rope-naca ,r) 27))
+  (defmacro pack-hnc (h n c) `(fxor ,h (fxor (fxshl ,n 6) (fxshl ,c 33))))
+  (defmacro pack-naca (na ca) `(fxor ,na (fxshl ,ca 27)))
 
   ;; Resource limit: the largest byte length a rope may reach (clamped to the 64 MiB string cap); a zero-cost
   ;; nominal newtype, so a limit is a plain fixnum at run time and never allocates.
@@ -43,9 +55,9 @@
   (def- leaf-min () -> i64
     256)
 
-  ;; Chunk size rope-from-str aims for, leaving room for inserts before a leaf splits.
+  ;; Chunk size rope-from-str aims for, leaving room for inserts before a leaf splits (cuts copy + UTF-8 scan 33%).
   (def- leaf-target () -> i64
-    768)
+    512)
 
   ;; Largest string the runtime allocates (64 MiB).
   (def- str-cap () -> i64
@@ -62,11 +74,11 @@
 
   ;; The empty rope.
   (def rope-empty () -> Rope
-    (make-rope 1 0 0 0 0 0 "" nil nil))
+    (make-rope 1 0 0 "" nil nil))
 
   ;; Private leaf constructor with precomputed byte, char and newline counts.
   (def- mk-leaf ((s str) (n i64) (c i64) (l i64)) -> Rope
-    (make-rope 1 n c l 0 0 s nil nil))
+    (make-rope (pack-hnc 1 n c) l 0 s nil nil))
 
   ;; Out-of-line child accessors for cold rotation/balance code to avoid duplicating (? Rope) guards in Wasm32.
   (def- child-a ((r Rope)) -> Rope
@@ -107,11 +119,9 @@
   ;; Node over a and b with cached metrics (no balancing).
   (def- node ((a Rope) (b Rope)) -> Rope
     (let ((ha (rope-h a)) (hb (rope-h b)) (na (rope-n a)) (ca (rope-c a)))
-      (make-rope (fx+ 1 (if (fx> ha hb) ha hb))
-                 (fx+ na (rope-n b))
-                 (fx+ ca (rope-c b))
+      (make-rope (pack-hnc (fx+ 1 (if (fx> ha hb) ha hb)) (fx+ na (rope-n b)) (fx+ ca (rope-c b)))
                  (fx+ (rope-l a) (rope-l b))
-                 na ca "" a b)))
+                 (pack-naca na ca) "" a b)))
 
   ;; ---------------------------------------------------------------------------
   ;; Byte scanning helpers
@@ -638,8 +648,9 @@
               (bind ((st i64) (x Rope)) (ins-leaf a i s ns cs ls)
                 (cond
                   ((fx= st 1)
-                   (values 1 (make-rope (rope-h r) (fx+ (rope-n r) ns) (fx+ (rope-c r) cs) (fx+ (rope-l r) ls)
-                                        (fx+ na ns) (fx+ (rope-ca r) cs) "" x (rope-b r))))
+                   (values 1 (make-rope (fx+ (rope-hnc r) (fxor (fxshl ns 6) (fxshl cs 33)))
+                                        (fx+ (rope-l r) ls)
+                                        (fx+ (rope-naca r) (pack-naca ns cs)) "" x (rope-b r))))
                   ((fx= st 2) (let ((j (join x (child-b r)))) (values (if (fx= (rope-h j) (rope-h r)) 1 2) j)))
                   (t (values 0 r))))))
           (let ((b (rope-b r)))
@@ -648,8 +659,9 @@
               (bind ((st i64) (x Rope)) (ins-leaf b (fx- i na) s ns cs ls)
                 (cond
                   ((fx= st 1)
-                   (values 1 (make-rope (rope-h r) (fx+ (rope-n r) ns) (fx+ (rope-c r) cs) (fx+ (rope-l r) ls)
-                                        na (rope-ca r) "" (rope-a r) x)))
+                   (values 1 (make-rope (fx+ (rope-hnc r) (fxor (fxshl ns 6) (fxshl cs 33)))
+                                        (fx+ (rope-l r) ls)
+                                        (rope-naca r) "" (rope-a r) x)))
                   ((fx= st 2) (let ((j (join (child-a r) x))) (values (if (fx= (rope-h j) (rope-h r)) 1 2) j)))
                   (t (values 0 r))))))))))
 
@@ -710,8 +722,9 @@
                (bind ((meta i64) (x Rope)) (del-leaf a i j dn fst nil)
                  (if (fx= (fxand meta 3) 1)
                    (let ((dc (fxshr meta 22)) (dl (fxand (fxshr meta 2) 1048575)))
-                     (values meta (make-rope (rope-h r) (fx- (rope-n r) dn) (fx- (rope-c r) dc) (fx- (rope-l r) dl)
-                                             (fx- na dn) (fx- (rope-ca r) dc) "" x (rope-b r))))
+                     (values meta (make-rope (fx- (rope-hnc r) (fxor (fxshl dn 6) (fxshl dc 33)))
+                                             (fx- (rope-l r) dl)
+                                             (fx- (rope-naca r) (pack-naca dn dc)) "" x (rope-b r))))
                    (values meta r))))))
           ((fx>= i na)
            (let ((b (rope-b r)))
@@ -720,8 +733,9 @@
                (bind ((meta i64) (x Rope)) (del-leaf b (fx- i na) (fx- j na) dn nil lst)
                  (if (fx= (fxand meta 3) 1)
                    (let ((dc (fxshr meta 22)) (dl (fxand (fxshr meta 2) 1048575)))
-                     (values meta (make-rope (rope-h r) (fx- (rope-n r) dn) (fx- (rope-c r) dc) (fx- (rope-l r) dl)
-                                             na (rope-ca r) "" (rope-a r) x)))
+                     (values meta (make-rope (fx- (rope-hnc r) (fxor (fxshl dn 6) (fxshl dc 33)))
+                                             (fx- (rope-l r) dl)
+                                             (rope-naca r) "" (rope-a r) x)))
                    (values meta r))))))
           (t (values 0 r))))))
 
