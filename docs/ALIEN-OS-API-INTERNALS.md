@@ -20,7 +20,7 @@ This technical appendix holds the low-level module layout, `os_sys` ABI conventi
 - **[`lib/os_ref.aln`](../lib/os_ref.aln), [`lib/os_ref_index.aln`](../lib/os_ref_index.aln), [`lib/os_ref_ipc.aln`](../lib/os_ref_ipc.aln), [`lib/os_ref_life.aln`](../lib/os_ref_life.aln)** *(driver · caps `none`)*:
   - Reference microkernel: manifest boot, principals, slots, unified capability index (`ci/slot-valid-p`), one-shot caps, shifted 64-entry audit ring (`ref-audit` via `vec-tail`/`vec-push`), and first-byte op-family trap dispatch.
   - Affine vector IPC queues with single-pass sorted `evq-merge`, direct and staged IPC with sequence reservation and ceiling quarantine, frame tombstones, per-domain frame quota, per-sender reservation cap, effect-free recovery hydration, `framed_ro`, effects, and launcher.
-  - The 100-cycle crash, reclaim, and rehydration simulator in [`bench/alien_os/results.json`](../bench/alien_os/results.json) runs in **0.816 ms** native and **12.007 ms** on Wasm32.
+  - The 100-cycle crash, reclaim, and rehydration simulator in [`bench/alien_os/results.json`](../bench/alien_os/results.json) runs in **0.724 ms** native and **7.416 ms** on Wasm32.
 - **[`lib/os_service.aln`](../lib/os_service.aln)** *(service · caps `none`)*: Pure stateful dispatcher behind `os_k_boot` / `os_k_exec` / `os_k_read`, paginated snapshots.
 - **[`lib/os_host.aln`](../lib/os_host.aln)** *(adapter · caps `!fs-ro !fs !try`)*: Loads a scoped host directory into the reference kernel, runs an app, commits its VFS writes back.
 - **[`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln)** *(driver · caps `none`)*: Trap binding for the AlienOS Layer-1 demo kernel (`os_kernel.aln`) and its launcher.
