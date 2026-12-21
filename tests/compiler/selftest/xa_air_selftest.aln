@@ -1420,3 +1420,101 @@
 ;; Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
 (def xa-air-st-zeros (n acc)
   (if (fx<= n 0) (bytes-concat acc) (xa-air-st-zeros (fx- n 1) (cons (bytes-byte 0) acc))))
+
+;; Verify partial PTW elision across all 4 nested `lv-wdisp` combinations (none, outer-only, inner-only, both) plus
+;; retained dispatches carrying `h.catch.enter` and `h.case` instruction edges reaching a separate proven fast header.
+(def xa-air-opt-ptw-partial-rev-checks ()
+  (let* ((s-nest (cat "(air-module cg_ptw_rev\n"
+                      "  (func f ((dst val ((kind f64-vec))) (cell val ((kind f64-vec))) (i i64) (n i64)) -> (val)\n"
+                      "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                      "    (block outer_disp ((dst val ((kind f64-vec))) (cell val ((kind f64-vec))) (i i64) (n i64))\n"
+                      "      (attrs lv-wdisp)\n"
+                      "      (= (b0 i64) (l.val.bits dst)) (= (p0 i64) (l.sub b0 (i 5)))\n"
+                      "      (= (w0 i64) (call.rt (sym rt_w1d_vec_writable) p0)) (= (c0 b1) (l.ne w0 (i 0)))\n"
+                      "      (br c0 inner_disp (orig_hdr i)))\n"
+                      "    (block inner_disp ()\n"
+                      "      (attrs lv-cp-disp lv-wdisp)\n"
+                      "      (= (b1 i64) (l.val.bits cell)) (= (p1 i64) (l.sub b1 (i 5)))\n"
+                      "      (= (w1 i64) (call.rt (sym rt_w1d_vec_writable) p1)) (= (c1 b1) (l.ne w1 (i 0)))\n"
+                      "      (br c1 (inner_fh i) (outer_fh i)))\n"
+                      "    (block outer_fh ((j i64)) (attrs lv-bce-fh lv-wfh loop-header)\n"
+                      "      (= (co b1) (l.lt j n)) (br co outer_bd done))\n"
+                      "    (block outer_bd () (= (j1 i64) (l.add j (i 1))) (jump (outer_fh j1)))\n"
+                      "    (block inner_fh ((k i64)) (attrs lv-cp-fh lv-wfh loop-header)\n"
+                      "      (= (ci b1) (l.lt k n)) (br ci inner_bd done))\n"
+                      "    (block inner_bd () (= (k1 i64) (l.add k (i 1))) (jump (inner_fh k1)))\n"
+                      "    (block orig_hdr ((m i64)) (attrs loop-header)\n"
+                      "      (= (cm b1) (l.lt m n)) (br cm orig_bd done))\n"
+                      "    (block orig_bd () (= (m1 i64) (l.add m (i 1))) (jump (orig_hdr m1)))\n"
+                      "    (block done () (ret dst))))\n"))
+         (mk-edge (lambda ((ins str) (hblk str) (d2ex str))
+                    (cat "(air-module cg_ptw_ie\n"
+                         "  (func f ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (tag val) (i i64) (n i64)) -> (val)\n"
+                         "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                         "    (block d1 ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (tag val) (i i64) (n i64))\n"
+                         "      (attrs lv-wdisp)\n"
+                         "      " ins "\n"
+                         "      (= (ba i64) (l.val.bits a)) (= (pa i64) (l.sub ba (i 5)))\n"
+                         "      (= (wa i64) (call.rt (sym rt_w1d_vec_writable) pa)) (= (ca b1) (l.ne wa (i 0)))\n"
+                         "      (br ca (fh1 i) (orig1 i)))\n"
+                         "    (block fh1 ((j i64)) (attrs lv-cp-fh lv-wfh loop-header)\n"
+                         "      (= (c1 b1) (l.lt j n)) (br c1 bd1 done))\n"
+                         "    (block bd1 () (= (j1 i64) (l.add j (i 1))) (jump (fh1 j1)))\n"
+                         "    (block orig1 ((m i64)) (attrs loop-header)\n"
+                         "      (= (cm b1) (l.lt m n)) (br cm obd1 done))\n"
+                         "    (block obd1 () (= (m1 i64) (l.add m (i 1))) (jump (orig1 m1)))\n"
+                         "    " hblk "\n"
+                         "    (block d2 () (attrs lv-wdisp)\n"
+                         "      (= (bb i64) (l.val.bits b)) (= (pb i64) (l.sub bb (i 5)))\n"
+                         "      (= (wb i64) (call.rt (sym rt_w1d_vec_writable) pb)) (= (cb b1) (l.ne wb (i 0)))\n"
+                         "      (br cb (fh2 i) (orig2 i)))\n"
+                         "    (block fh2 ((k i64)) (attrs lv-bce-fh lv-wfh loop-header)\n"
+                         "      (= (c2 b1) (l.lt k n)) (br c2 bd2 done2))\n"
+                         "    (block bd2 () (= (k1 i64) (l.add k (i 1))) (jump (fh2 k1)))\n"
+                         "    (block orig2 ((q i64)) (attrs loop-header)\n"
+                         "      (= (cq b1) (l.lt q n)) (br cq obd2 done2))\n"
+                         "    (block obd2 () (= (q1 i64) (l.add q (i 1))) (jump (orig2 q1)))\n"
+                         "    (block done () " d2ex " (ret a))\n"
+                         "    (block done2 () (ret b))))\n")))
+         (run-case (lambda ((src str) nst)
+                     (let* ((pr (xa-air-parse-str src))
+                            (f0 (if (xa-air-err-p pr) nil (car (xa-air-mod-funcs (cdr pr)))))
+                            (bs0 (if (null f0) nil (xa-air-fn-blocks f0)))
+                            (bs1 (if (null bs0) nil (xa-air-ptw-elide-lv-wdisp bs0 0 (vec-len bs0) nst nil)))
+                            (f1 (if (null bs1) nil (xa-air-opt-rebuild-fn f0 bs1)))
+                            (f2 (if (null f1) nil (xa-air-opt-loop-unforce-fn f1)))
+                            (vr (if (null f2) nil (xa-air-verify-mod (xa-air-mk-mod "cg_ptw" nil (list f2) nil)))))
+                       (if (and (not (null f1)) (not (null f2)) (not (null vr)) (not (null (car vr))))
+                         (list (xa-air-fn-blocks f1) (xa-air-fn-blocks f2)) nil))))
+         (st-d (put (map) "dst" t)) (st-c (put (map) "cell" t)) (st-dc (put st-d "cell" t))
+         (st-b (put (map) "b" t))
+         (r0 (funcall run-case s-nest (map)))
+         (r1 (funcall run-case s-nest (put (put (map) "outer_disp" st-d) "inner_disp" st-d)))
+         (r2 (funcall run-case s-nest (put (put (map) "outer_disp" st-c) "inner_disp" st-c)))
+         (r3 (funcall run-case s-nest (put (put (map) "outer_disp" st-dc) "inner_disp" st-dc)))
+         (rc (funcall run-case (funcall mk-edge "(h.catch.enter (blk h))" "(block h () (attrs handler) (jump d2))" "(h.catch.exit)")
+               (put (map) "d2" st-b)))
+         (rs (funcall run-case (funcall mk-edge "(h.case tag (foo (d2)) (default (d2)))" "" "")
+               (put (map) "d2" st-b)))
+         (ok-r0 (and (not (null r0))
+                     (not (xa-air-opt-loop-attr-any-p (nth 1 r0) 0 (vec-len (nth 1 r0)) "lv-wfh"))
+                     (not (xa-air-opt-loop-attr-any-p (nth 1 r0) 0 (vec-len (nth 1 r0)) "lv-bce-fh"))))
+         (ok-r1 (and (not (null r1))
+                     (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref (nth 0 r1) 2)) "lv-wfh"))
+                     (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref (nth 0 r1) 4)) "lv-wfh")
+                     (not (xa-air-opt-loop-attr-any-p (nth 1 r1) 0 (vec-len (nth 1 r1)) "lv-wfh"))
+                     (xa-air-opt-loop-attr-any-p (nth 1 r1) 0 (vec-len (nth 1 r1)) "lv-bce-fh")))
+         (ok-r2 (and (not (null r2))
+                     (not (xa-air-opt-loop-attr-any-p (nth 1 r2) 0 (vec-len (nth 1 r2)) "lv-wfh"))
+                     (not (xa-air-opt-loop-attr-any-p (nth 1 r2) 0 (vec-len (nth 1 r2)) "lv-bce-fh"))))
+         (ok-r3 (and (not (null r3))
+                     (not (xa-air-opt-loop-attr-any-p (nth 0 r3) 0 (vec-len (nth 0 r3)) "lv-wfh"))
+                     (xa-air-opt-loop-attr-any-p (nth 1 r3) 0 (vec-len (nth 1 r3)) "lv-cp-fh")))
+         (ok-rc (and (not (null rc))
+                     (not (xa-air-opt-loop-attr-any-p (nth 1 rc) 0 (vec-len (nth 1 rc)) "lv-wfh"))
+                     (xa-air-opt-loop-attr-any-p (nth 1 rc) 0 (vec-len (nth 1 rc)) "lv-bce-fh")))
+         (ok-rs (and (not (null rs))
+                     (not (xa-air-opt-loop-attr-any-p (nth 1 rs) 0 (vec-len (nth 1 rs)) "lv-wfh"))
+                     (xa-air-opt-loop-attr-any-p (nth 1 rs) 0 (vec-len (nth 1 rs)) "lv-bce-fh"))))
+    (list (xa-air-opt-licm-st-check (and ok-r0 ok-r1 ok-r2 ok-r3) "vec-alias-ptw-partial-4cases-acr-revocable")
+          (xa-air-opt-licm-st-check (and ok-rc ok-rs) "vec-alias-ptw-partial-inst-edges-acr-revocable"))))

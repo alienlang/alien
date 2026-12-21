@@ -2696,7 +2696,8 @@
       (append (xa-air-opt-bigo-r4-ra-checks)
         (append (xa-air-opt-bigo-order-checks)
           (append (xa-air-opt-bigo-brs-checks)
-            (append (xa-air-opt-gvn-legacy-av-checks) (xa-air-opt-w2-fev-gvn-checks))))))
+            (append (xa-air-opt-gvn-legacy-av-checks)
+              (append (xa-air-opt-w2-fev-gvn-checks) (xa-air-opt-ptw-partial-rev-checks)))))))
     nil))
 
 ;; Handler-free `h.case` arm entering a join reachable via normal edges: R3 pred-st-fwd must NOT rewrite the join
