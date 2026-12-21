@@ -970,21 +970,6 @@
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
         "ext/ml_mobile/ampk_metal_meta.c"))
 
-;; Build white-box C11 _Atomic pool-audit harness (links only ampk_pool.c, ampk_fenv.c, and runtime_harness.c).
-(def- build-native-harness ((cc str) (opt str) (extra (list str)) (dir str) (tag str))
-  -> (pair bool str) (!io !fs-ro !exec)
-  (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
-         (fenv-o (cat dir (cat "/pfenv_" (cat tag ".o"))))
-         (bin (cat dir (cat "/rt_pool_" tag)))
-         (srcs (cons "ext/ml_mobile/ampk_pool.c" (inputs-of "harness")))
-         (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) ""))
-         (c1 (if (fx= (at c0 0) 0)
-               (sh/exec-cmd (cons cc (append base (append srcs (list fenv-o "-pthread" "-o" bin)))) "")
-               c0)))
-    (if (fx= (at c1 0) 0)
-      (cons t bin)
-      (progn (print-err (cat "[FAIL] pool-audit build " (cat tag (cat ": " (at c1 2))))) (cons nil "")))))
-
 ;; Compile one pure-Alien harness file to a host target object file; returns path or "".
 (def- compile-alien-obj ((label str) (caps str) (src str) (obj str) (tgt str)) -> str (!io !fs-ro !exec)
   (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
@@ -993,8 +978,9 @@
       obj
       (progn (print-err (cat "[FAIL] " (cat label (cat " object build: " (cat (at r 1) (at r 2)))))) ""))))
 
-;; Build a pure-Alien runtime harness binary linked against runtime C units (and optional GNU ld --wrap interposer).
-(def- build-alien-rt-harness ((cc str) (opt str) (extra (list str)) (wrap bool) (aobj str) (dir str) (tag str))
+;; Build a pure-Alien runtime harness binary linked against runtime C units, extra C bridges, and optional --wrap interposer.
+(def- build-alien-rt-harness ((cc str) (opt str) (extra (list str)) (extra-srcs (list str)) (wrap bool)
+                              (aobj str) (dir str) (tag str))
   -> (pair bool str) (!io !fs-ro !exec)
   (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
          (fenv-o (cat dir (cat "/afenv_" (cat tag ".o"))))
@@ -1017,7 +1003,8 @@
                    "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
                    "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create")
              nil))
-         (srcs (if wrap (append (runtime-c-units) (inputs-of "interpose")) (runtime-c-units)))
+         (base-srcs (append (runtime-c-units) extra-srcs))
+         (srcs (if wrap (append base-srcs (inputs-of "interpose")) base-srcs))
          (c3 (if (fx= (at c2b 0) 0)
                (sh/exec-cmd (cons cc (append base (append wrap-flags (append srcs
                                     (append (list aobj dp-o i8-o fenv-o) (append (tc/host-link-libs) (list "-o" bin))))))) "")
@@ -1036,8 +1023,10 @@
                                       (list sbin "--state" tiny pkg))
                        (fx+ (check-neg-cmd "rt_runtime_state missing nan" 1 "[FAIL] state: NaN open failed"
                                            (list sbin "--state" pkg (cat dir "/no_such_nan.ampk")))
-                            (check-neg-cmd "rt_runtime_state bad arity" 2 "usage: rt_runtime_state"
-                                           (list sbin "--state" pkg))))))
+                            (fx+ (check-neg-cmd "rt_runtime_state bad arity" 2 "usage: rt_runtime_state"
+                                                (list sbin "--state" pkg))
+                                 (check-neg-cmd "rt_runtime_state pool-audit bad arity" 2 "usage: rt_runtime_state"
+                                                (list sbin "--pool-audit" "extra")))))))
          (fh (if (equal hbin "")
                0
                (fx+ (check-neg-cmd "rt_hot_alloc missing file" 1 "[FAIL] hot-alloc COPY budget failed"
@@ -1451,9 +1440,9 @@
 
 ;; Check -O0, -O3, and -Os Clang optimization-level bit-exact parity against the -O2 reference signature.
 (def- run-opt-level-parity ((cl str) (aobj str) (dir str) (llama-p str) (sig-a str)) -> i64 (!io !fs-ro !exec)
-  (let* ((bo0 (build-alien-rt-harness cl "-O0" nil nil aobj dir "clang_o0"))
-         (bo3 (build-alien-rt-harness cl "-O3" nil nil aobj dir "clang_o3"))
-         (bos (build-alien-rt-harness cl "-Os" nil nil aobj dir "clang_os")))
+  (let* ((bo0 (build-alien-rt-harness cl "-O0" nil nil nil aobj dir "clang_o0"))
+         (bo3 (build-alien-rt-harness cl "-O3" nil nil nil aobj dir "clang_o3"))
+         (bos (build-alien-rt-harness cl "-Os" nil nil nil aobj dir "clang_os")))
     (if (and (car bo0) (car bo3) (car bos))
       (let ((fo (fx+ (check-e2e-sig "llama clang-O0" (list (cdr bo0) "--e2e" llama-p "2" "0" "path") sig-a)
                      (fx+ (check-e2e-sig "llama clang-O3" (list (cdr bo3) "--e2e" llama-p "2" "0" "path") sig-a)
@@ -1499,28 +1488,25 @@
               (gcc-opt (sh/sys-which "gcc"))
               (cl (if (null cl-opt) "" cl-opt))
               (ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
-              (b-cl (if (equal cl "") (cons nil "") (build-native-harness cl "-O2" nil dir "clang_o2")))
-              (b-ub (if (equal cl "") (cons nil "") (build-native-harness cl "-O2" ub-extra dir "clang_ubsan")))
               (aobj (if (or (equal cl "") (equal tgt "")) ""
                       (compile-alien-obj "rt_runtime_alien" "ffi,io,fs-ro,actors" (input-of "rt-al") (cat dir "/rt_runtime_alien.o") tgt)))
               (sobj (if (or (equal cl "") (equal tgt "")) ""
                       (compile-alien-obj "rt_runtime_state" "ffi,io,fs" (input-of "rt-st") (cat dir "/rt_runtime_state.o") tgt)))
               (hobj (if (or (not is-linux) (equal cl "") (equal tgt "")) ""
                       (compile-alien-obj "rt_hot_alloc" "ffi,io,fs-ro" (input-of "rt-hot") (cat dir "/rt_hot_alloc.o") tgt)))
-              (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil aobj dir "clang_o2")))
-              (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil aobj dir "clang_ubsan")))
-              (ba-gcc (if (or (null gcc-opt) (equal aobj "")) (cons nil "") (build-alien-rt-harness gcc-opt "-O2" nil nil aobj dir "gcc_o2")))
-              (bs-cl (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil sobj dir "st_clang_o2")))
-              (bs-ub (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil sobj dir "st_clang_ubsan")))
-              (bh-cl (if (equal hobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil t hobj dir "hot_clang_o2"))))
-         (if (or (not (car b-cl)) (not (car b-ub))
+              (pa-srcs (inputs-of "harness"))
+              (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir "clang_o2")))
+              (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil nil aobj dir "clang_ubsan")))
+              (ba-gcc (if (or (null gcc-opt) (equal aobj "")) (cons nil "") (build-alien-rt-harness gcc-opt "-O2" nil nil nil aobj dir "gcc_o2")))
+              (bs-cl (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil pa-srcs nil sobj dir "st_clang_o2")))
+              (bs-ub (if (equal sobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra pa-srcs nil sobj dir "st_clang_ubsan")))
+              (bh-cl (if (equal hobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil t hobj dir "hot_clang_o2"))))
+         (if (or (equal cl "")
                  (and (not (equal tgt ""))
                       (or (not (car ba-cl)) (not (car ba-ub)) (not (car bs-cl)) (not (car bs-ub))
                           (and is-linux (not (car bh-cl))))))
            1
-           (let* ((bin (cdr b-cl))
-                  (ubin (cdr b-ub))
-                  (abin (cdr ba-cl))
+           (let* ((abin (cdr ba-cl))
                   (aubin (cdr ba-ub))
                   (sbin (cdr bs-cl))
                   (subin (cdr bs-ub))
@@ -1528,21 +1514,22 @@
                   (has-al (not (equal abin "")))
                   (has-hot (and is-linux (not (equal hbin ""))))
                   (fw2 (run-rt-ffi-checks cl dir nv q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p samp-p))
-                  (r-st (if has-al (run-expect-pass "state machine" (list sbin "--state" llama-p nan-p)) (cons t "")))
-                  (r-st-ub (if has-al (run-expect-pass "state machine ubsan" (list subin "--state" llama-p nan-p)) (cons t "")))
+                  (r-st (if has-al (run-expect-marker "state machine" "[PASS] state machine:" (list sbin "--state" llama-p nan-p)) (cons t "")))
+                  (r-st-ub (if has-al (run-expect-marker "state machine ubsan" "[PASS] state machine:" (list subin "--state" llama-p nan-p)) (cons t "")))
                   (f-tail (fx+ (check-tail-mirror btail-p bwkey-p) (check-sampler-hostile)))
-                  (r-adm (if has-al (run-expect-pass "admission" (list sbin "--admission" llama-p)) (cons t "")))
-                  (r-adm-ub (if has-al (run-expect-pass "admission ubsan" (list subin "--admission" llama-p)) (cons t "")))
-                  (r-hot (if has-hot (run-expect-pass "hot-alloc" (list hbin "--hot-alloc" llama-p)) (cons t "")))
+                  (r-adm (if has-al (run-expect-marker "admission" "[PASS] admission:" (list sbin "--admission" llama-p)) (cons t "")))
+                  (r-adm-ub (if has-al (run-expect-marker "admission ubsan" "[PASS] admission:" (list subin "--admission" llama-p)) (cons t "")))
+                  (r-hot (if has-hot (run-expect-marker "hot-alloc" "[PASS] hot-interval zero-alloc:" (list hbin "--hot-alloc" llama-p)) (cons t "")))
                   (f-hot-skip (cond
                                 (has-hot 0)
                                 ((not is-linux) (tc/skip "hot-interval zero-alloc: GNU ld --wrap not available on this OS"))
                                 (t (tc/skip "hot-interval zero-alloc: unsupported host target for Alien native object link"))))
-                  (f-al-skip (if has-al 0 (tc/skip "state machine, admission, runtime E2E, opt-level, gqa5, AArch64, evidence, cgroup & negatives: unsupported host target for Alien native object link")))
+                  (f-al-skip (if has-al 0 (tc/skip "state machine, admission, pool-audit, runtime E2E, opt-level, gqa5, AArch64, evidence, cgroup & negatives: unsupported host target for Alien native object link")))
                   (rt-hdr (read-file "ext/ml_mobile/ampk_rt_internal.h"))
                   (fmt-hdr (read-file "ext/ml_mobile/ampk_format.h"))
                   (f-touch (fx+ (tc/check-header-constants "runtime stack touch" rt-hdr
-                                                           (list (cons "AMPK_STACK_TOUCH_BYTES" 16384)) nil)
+                                                           (list (cons "AMPK_STACK_TOUCH_BYTES" 16384)
+                                                                 (cons "AMPK_MIN_WORKER_STACK" 65536)) nil)
                                 (fx+ (tc/check-header-constants "runtime prefix" fmt-hdr
                                                                 (list (cons "AMPK_PREFIX_BYTES" 1152)) nil)
                                      (if (s/contains (cat "\n" rt-hdr) "\n#define AMPK_MARGIN_FLOOR (32ull * 1024ull * 1024ull)\n")
@@ -1553,12 +1540,12 @@
                             (fx+ (check-alien-rt-negatives abin llama-p dir)
                                  (check-state-hot-negatives sbin hbin llama-p dir))
                             0))
-                  (r-pa (run-expect-pass "pool-audit" (list bin "pool-audit")))
-                  (r-pa-ub (run-expect-pass "pool-audit ubsan" (list ubin "pool-audit")))
+                  (r-pa (if has-al (run-expect-marker "pool-audit" "[PASS] pool-audit:" (list sbin "--pool-audit")) (cons t "")))
+                  (r-pa-ub (if has-al (run-expect-marker "pool-audit ubsan" "[PASS] pool-audit:" (list subin "--pool-audit")) (cons t "")))
                   (_p3 (if (and has-al (car r-st)) (print (cdr r-st)) nil))
                   (_p4 (if (and has-al (car r-adm)) (print (cdr r-adm)) nil))
                   (_p5 (if (and has-hot (car r-hot)) (print (cdr r-hot)) nil))
-                  (_p6b (if (car r-pa) (print (cdr r-pa)) nil))
+                  (_p6b (if (and has-al (car r-pa)) (print (cdr r-pa)) nil))
                   (r-ea (if has-al (run-expect-pass "e2e llama ref" (list abin "--e2e" llama-p "1" "0" "path")) (cons t "")))
                   (r-eb (if has-al (run-expect-pass "e2e q8kv ref" (list abin "--e2e" q8kv-p "1" "0" "path")) (cons t "")))
                   (r-ek (if has-al (run-expect-pass "e2e kquant l0 ref" (list abin "--e2e" kq0-p "1" "0" "path")) (cons t "")))

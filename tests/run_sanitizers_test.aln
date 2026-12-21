@@ -124,9 +124,9 @@
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
         "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
 
-;; The ml_mobile white-box pool-audit harness sources (Section 7.4).
-(def- mlm-runtime-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_pool.c" "tests/ml_mobile/runtime_harness.c"))
+;; The ml_mobile rt_runtime_state C sources (includes minimal C11 _Atomic pool-audit callback bridge).
+(def- mlm-rt-state-srcs () -> (list str)
+  (append (mlm-rt-common-srcs) (list "tests/ml_mobile/runtime_harness.c")))
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
 (def- mlm-speech-srcs () -> (list str)
@@ -280,8 +280,7 @@
 
 ;; The run checks of one tier's format, runtime, tokenizer, speech and vision harnesses.
 (def- mlm-format-checks ((wd str) (t0 Tier)) -> (list Check)
-  (let ((rt (art wd t0 "ampk_runtime_harness"))
-        (rdir (cat wd "/mlm-runtime")))
+  (let ((rdir (cat wd "/mlm-runtime")))
     (append
       (list (make-check (vec (cat (tier-name t0) " ml_mobile format_harness (format)")
                              (list (art wd t0 "ampk_format_harness") (cat wd "/mlm-format/format_fixtures.bin") (cat wd "/mlm-format/format_expected.txt"))
@@ -322,8 +321,8 @@
             (make-check (vec (cat (tier-name t0) " ml_mobile rt_runtime_alien (ffi)")
                              (list (art wd t0 "ampk_rt_runtime_alien") "--ffi" (cat rdir "/synth_llama.ampk")) (san-env) nil 120)
                         "[PASS] ffi handle-table")
-            (make-check (vec (cat (tier-name t0) " ml_mobile runtime_harness (pool-audit)")
-                             (list rt "pool-audit") (san-env) nil 120)
+            (make-check (vec (cat (tier-name t0) " ml_mobile rt_runtime_state (pool-audit)")
+                             (list (art wd t0 "ampk_rt_runtime_state") "--pool-audit") (san-env) nil 120)
                         "[PASS] pool-audit")
             (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
                              (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
@@ -556,7 +555,12 @@
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99"
                                  (art wd trap "ampk_rt_runtime_state") "--admission" (cat wd "/mlm-runtime/synth_llama.ampk"))
                            nil nil 300)
-                      "[PASS] admission"))))
+                      "[PASS] admission")
+          (make-check (vec "Valgrind ml_mobile rt_runtime_state (pool-audit)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" "--error-exitcode=99"
+                                 (art wd trap "ampk_rt_runtime_state") "--pool-audit")
+                           nil nil 300)
+                      "[PASS] pool-audit"))))
 
 ;; Print the last 12 lines of a failing job's output so the diagnostic stays readable.
 (def- print-tail ((ls (list str)) (skip i64)) -> bool !io
@@ -644,12 +648,8 @@
                                       (list (sh/path-join wd "mlm_rt_runtime_alien.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_runtime_alien")))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_runtime_state build")
-                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-rt-common-srcs)
+                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-rt-state-srcs)
                                       (list (sh/path-join wd "mlm_rt_runtime_state.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_runtime_state")))))))
-                              nil nil 300)
-                   (cons (vec (cat (tier-name t0) " ml_mobile runtime_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-runtime-srcs)
-                                      (list (art wd t0 "ampk_fenv.o") "-pthread" "-o" (art wd t0 "ampk_runtime_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_speech_e2e build")
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_SPEECH_WB_BRIDGE" (append (mlm-isa "") (append (mlm-speech-srcs)
@@ -665,7 +665,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil))))))))))))))
+                         (link-specs wd t0 (touch-harnesses) nil)))))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
