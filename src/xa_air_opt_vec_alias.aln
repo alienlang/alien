@@ -1093,7 +1093,7 @@
                      (lm (if (null lm0) (xa-air-r2h-vlen-rpo rpo blocks def-m vt (map)) lm0))
                      (hit (if (fx= (map-len lm) 0) nil
                             (xa-air-r2hb-try-hdrs hdrs fn blocks nb preds-m hm bi idom
-                              (xa-air-opt-build-rpo-num rpo 0 (map)) (map) def-m lm vt))))
+                              (xa-air-opt-build-rpo-num rpo 0 (map)) (map) def-m (xa-air-r2hb-ext-lm-rpo rpo blocks def-m lm lm) vt))))
                 (if (null hit) (list fn pri def-m lm) (xa-air-r2hb-rounds-ex hit (fx- rem 1) nil nil nil))))))))))
 
 ;; Combined R5 sat_sub + Opt 4 + Inner-Loop Extraction + Opt 1+2 driver reusing `(pri def-m lm cx)` across passes.
@@ -1109,7 +1109,7 @@
                      ((and (not (eq f2 f1)) (fx<= (vec-len (xa-air-fn-blocks f2)) 400)) (xa-air-opt-r3-win-guard-post-fn f2))
                      (t f2)))
            (f4 (if (and (not (eq f3 f2)) (let ((b3 (xa-air-fn-blocks f3))) (xa-air-r2h-has-blk-add-tr-p b3 0 (vec-len b3)))) (xa-air-opt-r2h-i32-elide-fn f3) f3)))
-      (xa-air-opt-r3-interval-fuse-fn f4))))
+      (xa-air-opt-r3-interval-fuse-fn (if (eq f4 fn) f4 (xa-air-opt-r5-i32-range-fuse-only-fn f4))))))
 
 ;; Public Opt 4 entry: version downward/upward counted & invariant-check loops (`0 < len`, `ei < e-end`, `w >= 16`).
 (def xa-air-opt-r2h-loop-bce-fn (fn) (if (not (xa-air-opt-loop-enabled-p fn)) fn (nth 0 (xa-air-r2hb-rounds-ex fn 8 nil nil nil))))
@@ -1606,14 +1606,18 @@
                                   (not (fx= tbid h)) (pairp tps) (null (cdr tps)) (equal (car tps) h))
                            (xa-air-v-op-arg1 (nth 0 cas)) nil))
                     (ip (if (null idx) -1 (xa-air-r2hb-pidx hps idx 0)))
-                    (bd (if (and (fx>= ip 0) (not (has inv-ps idx))) (xa-air-r2hb-to-dp (nth 1 cas) hp-m inv-ps h idom nb vt) nil)))
+                    (bd (if (and (fx>= ip 0) (not (has inv-ps idx))) (xa-air-r2hb-base-dp (nth 1 cas) hp-m inv-ps h idom nb def-m vt) nil))
+                    (bd-vb (and (pairp bd) (eq (car bd) 'vbits))))
                (cond
                  ((null bd) nil)
-                 ((and (or (and t-in (equal cop "l.lt")) (and f-in (equal cop "l.ge")))
+                 ((and (not bd-vb) (or (and t-in (equal cop "l.lt")) (and f-in (equal cop "l.ge")))
                        (xa-air-r2hb-top-backs backs hnm 'up idx ip tbid blocks idom nb def-m nil)) (list 'up idx bd t tbid))
-                 ((and (or (and t-in (equal cop "l.ge")) (and f-in (equal cop "l.lt")))
+                 ((and (not bd-vb) (or (and t-in (equal cop "l.ge")) (and f-in (equal cop "l.lt")))
                        (or (not (eq (xa-air-v-op-tag bd) 'imm-i)) (and (xa-air-s3-fixnum-p (xa-air-v-op-arg1 bd)) (fx>= (xa-air-v-op-arg1 bd) 0)))
                        (xa-air-r2hb-top-backs backs hnm 'down idx ip tbid blocks idom nb def-m nil)) (list 'down idx bd t tbid))
+                 ((and (or (and t-in (equal cop "l.gt")) (and f-in (equal cop "l.le")))
+                       (or bd-vb (not (eq (xa-air-v-op-tag bd) 'imm-i)) (and (xa-air-s3-fixnum-p (xa-air-v-op-arg1 bd)) (fx>= (xa-air-v-op-arg1 bd) 0))))
+                  (let ((st (xa-air-r2hb-down-step backs hnm idx ip tbid blocks idom nb def-m 0))) (if (fx> st 0) (list 'down-gt idx bd st tbid) nil)))
                  (t nil))))))
     (if (not (null top-hit)) top-hit
       (xa-air-r2hb-find-bot hps 0 hnm (xa-air-r2hb-pack-backs backs hnm blocks nil) blocks def-m hp-m inv-ps h idom nb vt))))
