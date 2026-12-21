@@ -50,24 +50,6 @@
               (progn (put-u32! out p 1684103712) (put! out (+ p 4) 10) (return (+ p 5))))))
         (return p)))
 
-    ;; Formats tpl into out substituting %d (signed i64), %x (0x16hex), %o (ok/bad), %c (clean/leak) from vals.
-    (def uprog_leaf_fmt ((out (slice u8 mut)) (tpl (slice u8)) (vals (slice u8))) -> i64
-      (let ((ol i64 (len out)) (tl i64 (len tpl)) (vl i64 (len vals)) (p i64 0) (i i64 0) (vi i64 0))
-        (while (and (< i tl) (< p ol))
-          (let ((c i64 (at tpl i)))
-            (if (and (= c 37) (< (+ i 1) tl) (<= (+ vi 8) vl))
-              (let ((sp i64 (at tpl (+ i 1))) (v i64 (load-u64 vals vi)))
-                (set! vi (+ vi 8)) (set! i (+ i 2))
-                (if (= sp 100) (set! p (call-leaf uprog_put_dec out p v))
-                  (if (= sp 120) (set! p (call-leaf uprog_put_hex out p v))
-                    (if (= sp 111)
-                      (if (!= v 0)
-                        (if (<= (+ p 2) ol) (progn (put! out p 111) (put! out (+ p 1) 107) (set! p (+ p 2))))
-                        (if (<= (+ p 3) ol) (progn (put! out p 98) (put! out (+ p 1) 97) (put! out (+ p 2) 100) (set! p (+ p 3)))))
-                      (if (= sp 99) (set! p (call-leaf uprog_put_tag out p v 1)))))))
-              (progn (put! out p c) (set! p (+ p 1)) (set! i (+ i 1))))))
-        (return p)))
-
     ;; Encodes ACT_SYS6(nr, a0, a1, a2, a3, a4) into io[0..48) and returns 1.
     (def uprog_emit_sys ((io (slice u8 mut)) (nr i64) (a0 i64) (a1 i64)) -> i64
       (put-u64! io 0 nr) (put-u64! io 8 a0) (put-u64! io 16 a1)
@@ -646,19 +628,50 @@
         (if (= (load-u64 st 1080) 0) (progn (put-u64! io 0 4) (return 0)))
         (return 4)))
 
-    ;; Top-level Ring-3 test program coroutine step dispatching KIND_FPU..KIND_MOVER (kinds 1..5).
+    ;; Executes KIND_BENCH (kind=0) state machine: exit 42 (mode 3), special loops/faults (ACT 6), or syscall bench (ACT 7).
+    (def uprog_step_bench ((st (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (let ((pc i64 (load-u64 st 1024)) (mode i64 (load-u64 st 1040)) (n0 i64 (load-u64 st 1048)))
+        (if (= pc 0)
+          (progn
+            (if (= mode 3) (progn (put-u64! io 0 42) (return 0)))
+            (if (or (<= mode 2) (and (>= mode 10) (<= mode 13)))
+              (progn (put-u64! io 0 mode) (return 6)))
+            (let ((n i64 (if (or (= n0 0) (u> n0 10000000)) 100000 n0)))
+              (put-u64! st 1048 n) (put-u64! st 1024 1) (put-u64! io 0 n) (return 7))))
+        (if (= pc 1)
+          (let ((p i64 768))
+            (put-u64! st p 8751374133627872610) (put-u64! st (+ p 8) 4426511133798654835)
+            (set! p (call-leaf uprog_put_dec st (+ p 16) (load-u64 st 1048)))
+            (put-u64! st p 8243118247964664608) (put-u32! st (+ p 8) 1818321759) (put-u16! st (+ p 12) 15724)
+            (set! p (call-leaf uprog_put_dec st (+ p 14) (load-u64 io 48)))
+            (put! st p 10) (put-u64! st 1024 2)
+            (put-u64! io 0 768) (put-u64! io 8 (- (+ p 1) 768)) (return 3)))
+        (put-u64! io 0 0) (return 0)))
+
+    ;; Executes KIND_ROGUE (kind=6) mode validation (1..12 -> ACT 8 fault trigger, else exit 3; post-fault exit 0/2).
+    (def uprog_step_rogue ((st (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (let ((pc i64 (load-u64 st 1024)) (mode i64 (load-u64 st 1040)))
+        (if (= pc 0)
+          (if (or (< mode 1) (> mode 12))
+            (progn (put-u64! io 0 3) (return 0))
+            (progn (put-u64! st 1024 1) (put-u64! io 0 mode) (return 8))))
+        (put-u64! io 0 (if (= mode 12) 0 2)) (return 0)))
+
+    ;; Top-level Ring-3 test program coroutine step dispatching KIND_BENCH..KIND_ROGUE (kinds 0..6).
     (def uprog_leaf_step ((st (slice u8 mut)) (io (slice u8 mut)) (mem (slice u8 mut))) -> i64
       (if (or (< (len st) 1280) (< (len io) 96)) (progn (put-u64! io 0 99) (return 0)))
-      (if (= (load-u64 st 1032) 0)
+      (if (= (load-u64 st 1016) 0)
         (progn
-          (put-u64! st 1024 0) (put-u64! st 1032 (load-u64 io 0))
+          (put-u64! st 1016 1) (put-u64! st 1024 0) (put-u64! st 1032 (load-u64 io 0))
           (put-u64! st 1040 (load-u64 io 8)) (put-u64! st 1048 (load-u64 io 16))
           (put-u64! st 1056 (load-u64 io 24))))
       (let ((kind i64 (load-u64 st 1032)))
+        (if (= kind 0) (return (call-leaf uprog_step_bench st io)))
         (if (= kind 1) (return (call-leaf uprog_step_fpu st io mem)))
         (if (or (= kind 2) (= kind 3)) (return (call-leaf uprog_step_spawn_child st io)))
         (if (= kind 4) (return (call-leaf uprog_step_irqio st io mem)))
         (if (= kind 5) (return (call-leaf uprog_step_mover st io mem)))
+        (if (= kind 6) (return (call-leaf uprog_step_rogue st io)))
         (put-u64! io 0 98) (return 0)))))
 
 ;; Full Ring-3 Test Program Typed Alien-S leaf module (20 leaves).
