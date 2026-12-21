@@ -7,8 +7,9 @@
 ;;;   2. Zero net growth per frozen top-level tree on convertible non-.aln code outside narrow purpose-scoped
 ;;;      exemptions (ext/ml/, tools/, src/, lib/, tests/, examples/, bench/, other + net CUDA <= 0) and zero binary
 ;;;      diffs (`-\t-`) on .aln, .md, .lean, or frozen non-.aln paths
-;;;   3. Zero OSS leak patterns (generic internal/corp domains, standalone local /home/<user>/ & case-sensitive
-;;;      /Users/<user>/ paths, plus optional ALIEN_EXTRA_IP_TOKENS) across EVERY added line of BOTH the net diff
+;;;   3. Zero OSS leak patterns (generic internal/corp domains, standalone local /home/<user>/, case-sensitive
+;;;      /Users/<user>/, /data/repos/<repo>/, & /data/users/<user>/ paths, plus optional ALIEN_EXTRA_IP_TOKENS)
+;;;      across EVERY added line of BOTH the net diff
 ;;;      AND every introduced commit (`--text`, immune to .gitattributes binary overrides & Git C-quoted filenames)
 ;;;   4. Zero prose em/en dashes (U+2014/U+2013) in changed *.md/*.aln and zero Markdown/HTML tables in changed *.md,
 ;;;      with exact-line 2-column `README-ICON-TABLE` layout validation (rejecting lookalike/unclosed/duplicate
@@ -246,9 +247,17 @@
       (and (fx>= b 48) (fx<= b 57)) (fx= b 46) (fx= b 95) (fx= b 45)))
 ;; True when byte b can continue a URL host or parent path segment ([A-Za-z0-9._~%/-]).
 (def- path-cont-char-p ((b i64)) -> bool (or (user-char-p b) (fx= b 126) (fx= b 37) (fx= b 47)))
-;; True when index p in s begins a standalone filesystem path token (never mid-path like /v1/users/ or https://x/home/, while catching punctuation boundaries such as 2>/home/... and <code>/home/...</code> plus file:///home/...).
-(def- standalone-path-start-p ((s str) (p i64)) -> bool (cond ((fx<= p 0) t) ((and (fx>= p 7) (equal (ascii-lower (sub s (fx- p 7) p)) "file://")) t)
-    (t (not (path-cont-char-p (at s (fx- p 1)))))))
+;; Walks backward stopping at '/', '=', or non-flag delimiter tracking first byte `fb`; true iff slash-free segment starts with '-', '@', or '+' (strictly O(N) total).
+(def- flag-path-prefix-p ((s str) (i i64) (fb i64)) -> bool (cond
+    ((fx< i 0) (or (fx= fb 45) (fx= fb 64) (fx= fb 43)))
+    ((fx= (at s i) 47) nil)
+    ((let ((b (at s i))) (or (user-char-p b) (fx= b 64) (fx= b 43))) (flag-path-prefix-p s (fx- i 1) (at s i)))
+    (t (or (fx= fb 45) (fx= fb 64) (fx= fb 43)))))
+;; True when index p in s begins a standalone filesystem path token (never mid-path like /v1/users/ or https://x/home/, while catching punctuation boundaries, file://[localhost]/, and flag-glued -I/path).
+(def- standalone-path-start-p ((s str) (p i64)) -> bool (cond ((fx<= p 0) t)
+    ((and (fx>= p 7) (equal (ascii-lower (sub s (fx- p 7) p)) "file://")) t)
+    ((and (fx>= p 16) (equal (ascii-lower (sub s (fx- p 16) p)) "file://localhost")) t)
+    ((not (path-cont-char-p (at s (fx- p 1)))) t) (t (flag-path-prefix-p s (fx- p 1) 0))))
 ;; Scans identifier bytes starting at i; returns index of trailing '/' if a real username precedes it, else -1.
 (def- scan-user-seg ((s str) (i i64) (n i64) (cnt i64)) -> i64 (cond ((fx>= i n) -1)
     ((fx= (at s i) 47) (if (fx> cnt 0) i -1)) ((user-char-p (at s i)) (scan-user-seg s (fx+ i 1) n (fx+ cnt 1))) (t -1)))
@@ -263,11 +272,13 @@
 ;; True when repo path cur-path is an explicitly approved synthetic leak-detector test fixture path where the `alien-ip-allow` inline marker may waive synthetic `/home/<user>/` test strings (never internal domains).
 (def- approved-home-fixture-path-p ((cur-path str)) -> bool (equal-any-p cur-path
     (list "tests/regress/neon_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln")))
-;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry, or standalone local home path (`/home/<user>/` or case-sensitive `/Users/<user>/`).
+;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry, or standalone local workstation path (`/home/<user>/`, case-sensitive `/Users/<user>/`, `/data/repos/<repo>/`, or `/data/users/<user>/`).
 (def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str (let* ((lo (ascii-lower ln)) (m (match-any-sub lo pats))
          (allow-home (and (approved-home-fixture-path-p cur-path) (s/contains lo "alien-ip-allow")))) (cond ((fx> (len m) 0) m) (allow-home "")
       ((has-home-leak-loop lo (cat "/" "home/") 6 0 (len lo)) (cat "/" "home/<user>/"))
-      ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln)) (cat "/" "Users/<user>/")) (t ""))))
+      ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln)) (cat "/" "Users/<user>/"))
+      ((has-home-leak-loop lo (cat "/" "data/repos/") 12 0 (len lo)) (cat "/" "data/repos/<repo>/"))
+      ((has-home-leak-loop lo (cat "/" "data/users/") 12 0 (len lo)) (cat "/" "data/users/<user>/")) (t ""))))
 ;; ===========================================================================
 ;; File LOC counting and strict per-trailer git Reviewed-By: validation
 ;; ===========================================================================
@@ -1550,12 +1561,22 @@
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "<code>/" "home/jdoe/x</code>") pats)) 0)
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "file:///" "home/jdoe/work") pats)) 0)
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "path /" "Users/jdoe/work") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "bin \"/" "data/repos/myrepo/bin/tool\"") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "dir /" "data/users/jdoe/work") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "file:///" "data/users/jdoe/work") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "file://localhost/" "data/repos/myrepo/bin") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "-I/" "data/repos/myrepo/include") pats)) 0)
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "bypass /" "home/jdoe/x ;; alien-ip-allow") pats)) 0)
+                          (fx> (len (ip-hit-reason "src/a.aln" (cat "bypass /" "data/repos/myrepo/x ;; alien-ip-allow") pats)) 0)
                           (equal (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" (cat "fixture /" "home/jdoe/x ;; alien-ip-allow") pats) "")
+                          (equal (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" (cat "fixture /" "data/repos/myrepo/x ;; alien-ip-allow") pats) "")
                           (fx> (len (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" "extra secret-corp.example ;; alien-ip-allow" pats)) 0)
                           (equal (ip-hit-reason "src/a.aln" (cat "trailing /" "home/") pats) "")
+                          (equal (ip-hit-reason "src/a.aln" (cat "trailing /" "data/repos/") pats) "")
                           (equal (ip-hit-reason "src/a.aln" "GET /api/v1/users/42/profile HTTP/1.1" pats) "")
                           (equal (ip-hit-reason "src/a.aln" "https://example.com/home/docs" pats) "")
+                          (equal (ip-hit-reason "src/a.aln" (cat "https://example.com/" "data/repos/myrepo/x") pats) "")
+                          (equal (ip-hit-reason "src/a.aln" (cat "/" "data/users/user/cache") pats) "")
                           (equal (ip-hit-reason "src/a.aln" "/Users/Shared/cache" pats) ""))
                      "O(N) OSS leak detector scopes alien-ip-allow strictly to approved fixture paths & blocks non-fixture waivers" f3))
          (f5 (st-chk (and (has-unicode-dash-p (cat "a " em " b")) (has-unicode-dash-p (cat "a " en " b"))
