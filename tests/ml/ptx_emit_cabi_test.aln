@@ -503,6 +503,425 @@
                  (fx= bad-rhs -2)
                  (fx= bad-st -2)))))
 
+;; Helper emitting one single-entry sm_80 kernel for soundness checks.
+(def- emit-one ((name str) (ps (list any)) (body (list any))) -> (pair sym any)
+  (cg/emit-cabi-module 'sm_80 (list (cg/make-cabikernel name ps 32 nil nil body))))
+
+;; Verifies every (label want-sub result) failed closed with an err containing want-sub.
+(def- check-err-sub! ((xs (list any))) -> bool !io
+  (if (null xs) t
+    (let* ((it (car xs)) (lbl (nth 0 it)) (sub (nth 1 it)) (r (nth 2 it)))
+      (check! (cat "rejects " lbl)
+              (and (eq (car r) 'err) (s/contains (str (cdr r)) sub)))
+      (check-err-sub! (cdr xs)))))
+
+;; Checks fail-closed rejection of illegal unary, binary, bitcast, shfl, and param ops.
+(def- test-soundness-expr-guards () -> bool !io
+  (let* ((ps1 (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'u32)))
+         (ps-s (list (cg/cparam-struct "p" 8 16) (cg/cparam-ptr "out")))
+         (ps-f (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'f32)))
+         (ps-f64 (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'f64)))
+         (ps-b (list (cg/cparam-ptr "out") (cg/cparam-scalar "b" 'bool)))
+         (ps-u64 (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'u64)))
+         (ps-u16 (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'u16)))
+         (vb (cg/c-var 'bool "b")) (vx (cg/c-var 'u32 "x"))
+         (vf (cg/c-var 'f32 "x")) (vf64 (cg/c-var 'f64 "x"))
+         (vu64 (cg/c-var 'u64 "x")) (vu16 (cg/c-var 'u16 "x"))
+         (u1 (cg/c-lit 'u32 1)) (u31 (cg/c-lit 'u32 31))
+         (um (cg/c-lit 'u32 4294967295))
+         (ld-s8 (cg/c-param-ld 's8 "p" 0)) (ld-b8 (cg/c-param-ld 'b8 "p" 0))
+         (ld-f16 (cg/c-param-ld 'f16 "p" 0)) (ld-bf16 (cg/c-param-ld 'bf16 "p" 0))
+         (cases
+           (list
+             (list "neg bool" "illegal neg type" (emit-one "k" ps-b
+               (list (cg/c-let "r" 'bool (cg/c-unop 'bool 'neg vb)))))
+             (list "neg u8" "illegal neg type" (emit-one "k" ps1
+               (list (cg/c-let "a" 'u8 (cg/c-lit 'u8 1))
+                     (cg/c-let "r" 'u8 (cg/c-unop 'u8 'neg (cg/c-var 'u8 "a"))))))
+             (list "neg s8" "illegal neg type" (emit-one "k" ps-s
+               (list (cg/c-let "a" 's8 ld-s8)
+                     (cg/c-let "r" 's8 (cg/c-unop 's8 'neg (cg/c-var 's8 "a"))))))
+             (list "neg b8" "illegal neg type" (emit-one "k" ps-s
+               (list (cg/c-let "a" 'b8 ld-b8)
+                     (cg/c-let "r" 'b8 (cg/c-unop 'b8 'neg (cg/c-var 'b8 "a"))))))
+             (list "abs u32" "illegal abs type" (emit-one "k" ps1
+               (list (cg/c-let "r" 'u32 (cg/c-unop 'u32 'abs vx)))))
+             (list "not u32" "illegal not type" (emit-one "k" ps1
+               (list (cg/c-let "r" 'u32 (cg/c-unop 'u32 'not vx)))))
+             (list "bit-not bool" "illegal bit-not type" (emit-one "k" ps-b
+               (list (cg/c-let "r" 'bool (cg/c-unop 'bool 'bit-not vb)))))
+             (list "bit-not u8" "illegal bit-not type" (emit-one "k" ps1
+               (list (cg/c-let "r" 'u8 (cg/c-unop 'u8 'bit-not (cg/c-lit 'u8 1))))))
+             (list "binop u8" "illegal 8-bit binop" (emit-one "k" ps1
+               (list (cg/c-let "a" 'u8 (cg/c-lit 'u8 1))
+                     (cg/c-let "r" 'u8
+                       (cg/c-binop 'u8 'add (cg/c-var 'u8 "a") (cg/c-lit 'u8 1))))))
+             (list "binop s8" "illegal 8-bit binop" (emit-one "k" ps-s
+               (list (cg/c-let "a" 's8 ld-s8)
+                     (cg/c-let "r" 's8
+                       (cg/c-binop 's8 'add (cg/c-var 's8 "a") (cg/c-var 's8 "a"))))))
+             (list "binop b8" "illegal 8-bit binop" (emit-one "k" ps-s
+               (list (cg/c-let "a" 'b8 ld-b8)
+                     (cg/c-let "r" 'b8
+                       (cg/c-binop 'b8 'add (cg/c-var 'b8 "a") (cg/c-var 'b8 "a"))))))
+             (list "binop bool add" "illegal bool binop" (emit-one "k" ps-b
+               (list (cg/c-let "r" 'bool (cg/c-binop 'bool 'add vb vb)))))
+             (list "binop bool shl" "illegal bool binop" (emit-one "k" ps-b
+               (list (cg/c-let "r" 'bool (cg/c-binop 'bool 'shl vb u1)))))
+             (list "rem f32" "illegal float rem" (emit-one "k" ps-f
+               (list (cg/c-let "r" 'f32 (cg/c-binop 'f32 'rem vf (cg/c-lit 'f32 2.0))))))
+             (list "rem f64" "illegal float rem" (emit-one "k" ps-f64
+               (list (cg/c-let "r" 'f64
+                       (cg/c-binop 'f64 'rem vf64 (cg/c-lit 'f64 2.0))))))
+             (list "rem f16" "illegal float rem" (emit-one "k" ps-s
+               (list (cg/c-let "h" 'f16 ld-f16)
+                     (cg/c-let "r" 'f16
+                       (cg/c-binop 'f16 'rem (cg/c-var 'f16 "h") (cg/c-var 'f16 "h"))))))
+             (list "rem bf16" "illegal float rem" (emit-one "k" ps-s
+               (list (cg/c-let "h" 'bf16 ld-bf16)
+                     (cg/c-let "r" 'bf16
+                       (cg/c-binop 'bf16 'rem (cg/c-var 'bf16 "h")
+                                   (cg/c-var 'bf16 "h"))))))
+             (list "min-nan u32" "illegal NaN min/max" (emit-one "k" ps1
+               (list (cg/c-let "r" 'u32 (cg/c-binop 'u32 'min-nan vx u1)))))
+             (list "max-nan u32" "illegal NaN min/max" (emit-one "k" ps1
+               (list (cg/c-let "r" 'u32 (cg/c-binop 'u32 'max-nan vx u1)))))
+             (list "min-nan f64" "illegal NaN min/max" (emit-one "k" ps-f64
+               (list (cg/c-let "r" 'f64 (cg/c-binop 'f64 'min-nan vf64 vf64)))))
+             (list "max-nan f64" "illegal NaN min/max" (emit-one "k" ps-f64
+               (list (cg/c-let "r" 'f64 (cg/c-binop 'f64 'max-nan vf64 vf64)))))
+             (list "e2m1 lane -1" "out of range" (emit-one "k" ps1
+               (list (cg/c-let "r" 'f32 (cg/c-e2m1-lane vx -1)))))
+             (list "e2m1 lane 8" "out of range" (emit-one "k" ps1
+               (list (cg/c-let "r" 'f32 (cg/c-e2m1-lane vx 8)))))
+             (list "bitcast u64->f32" "illegal c-bitcast" (emit-one "k" ps-u64
+               (list (cg/c-let "r" 'f32 (cg/c-bitcast 'f32 'u64 vu64)))))
+             (list "bitcast u32->u64" "illegal c-bitcast" (emit-one "k" ps1
+               (list (cg/c-let "r" 'u64 (cg/c-bitcast 'u64 'u32 vx)))))
+             (list "bitcast u16->u32" "illegal c-bitcast" (emit-one "k" ps-u16
+               (list (cg/c-let "r" 'u32 (cg/c-bitcast 'u32 'u16 vu16)))))
+             (list "bitcast bool" "illegal c-bitcast" (emit-one "k" ps-b
+               (list (cg/c-let "r" 'bool (cg/c-bitcast 'bool 'bool vb)))))
+             (list "param-ld neg" "out of bounds" (emit-one "k" ps-s
+               (list (cg/c-let "r" 'u32 (cg/c-param-ld 'u32 "p" -4)))))
+             (list "param-ld u8 oob 16" "out of bounds" (emit-one "k" ps-s
+               (list (cg/c-let "r" 'u8 (cg/c-param-ld 'u8 "p" 16)))))
+             (list "param-ld u16 oob 15" "out of bounds" (emit-one "k" ps-s
+               (list (cg/c-let "r" 'u16 (cg/c-param-ld 'u16 "p" 15)))))
+             (list "param-ld u32 oob 13" "out of bounds" (emit-one "k" ps-s
+               (list (cg/c-let "r" 'u32 (cg/c-param-ld 'u32 "p" 13)))))
+             (list "param-ld u64 oob 9" "out of bounds" (emit-one "k" ps-s
+               (list (cg/c-let "r" 'u64 (cg/c-param-ld 'u64 "p" 9)))))
+             (list "param-ld bool" "illegal struct param" (emit-one "k" ps-s
+               (list (cg/c-let "r" 'bool (cg/c-param-ld 'bool "p" 0)))))
+             (list "param-ld-dyn bool" "illegal struct param" (emit-one "k" ps-s
+               (list (cg/c-let "r" 'bool
+                       (cg/c-param-ld-dyn 'bool "p" (cg/c-lit 'u64 0))))))
+             (list "shfl u64" "c-shfl requires 32-bit" (emit-one "k" ps-u64
+               (list (cg/c-let "r" 'u64 (cg/c-shfl 'u64 'bfly vu64 u1 u31 um)))))
+             (list "shfl u16" "c-shfl requires 32-bit" (emit-one "k" ps-u16
+               (list (cg/c-let "r" 'u16 (cg/c-shfl 'u16 'bfly vu16 u1 u31 um)))))
+             (list "shfl bool" "c-shfl requires 32-bit" (emit-one "k" ps-b
+               (list (cg/c-let "r" 'bool (cg/c-shfl 'bool 'bfly vb u1 u31 um))))))))
+    (check-err-sub! cases)))
+
+;; Checks fail-closed statement guards across c-set, reg-arrays, vector ld/st, and red/atom.
+(def- test-soundness-stmt-guards () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "out") (cg/cparam-scalar "u" 'u32)
+                   (cg/cparam-scalar "s" 's32) (cg/cparam-scalar "f" 'f32)
+                   (cg/cparam-scalar "u64" 'u64) (cg/cparam-scalar "s64" 's64)
+                   (cg/cparam-scalar "f64" 'f64) (cg/cparam-scalar "u16" 'u16)
+                   (cg/cparam-scalar "b" 'bool)))
+         (outp (cg/c-var 'u64 "out")) (vu (cg/c-var 'u32 "u"))
+         (vs (cg/c-var 's32 "s")) (vf (cg/c-var 'f32 "f"))
+         (vu64 (cg/c-var 'u64 "u64")) (vs64 (cg/c-var 's64 "s64"))
+         (vf64 (cg/c-var 'f64 "f64")) (vb (cg/c-var 'bool "b"))
+         (u0 (cg/c-lit 'u32 0)) (u1 (cg/c-lit 'u32 1)) (u2 (cg/c-lit 'u32 2))
+         (neg-cases
+           (list
+             (list "c-set u32<-f32" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'u32 u0) (cg/c-set "a" 'f32 vf))))
+             (list "c-set s32<-f32" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 's32 vs) (cg/c-set "a" 'f32 vf))))
+             (list "c-set f32<-u32" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'f32 vf) (cg/c-set "a" 'u32 vu))))
+             (list "c-set f32<-s32" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'f32 vf) (cg/c-set "a" 's32 vs))))
+             (list "c-set u64<-f64" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'u64 vu64) (cg/c-set "a" 'f64 vf64))))
+             (list "c-set s64<-f64" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 's64 vs64) (cg/c-set "a" 'f64 vf64))))
+             (list "c-set f64<-u64" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'f64 vf64) (cg/c-set "a" 'u64 vu64))))
+             (list "c-set f64<-s64" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'f64 vf64) (cg/c-set "a" 's64 vs64))))
+             (list "c-set u32<-u64" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'u32 u0) (cg/c-set "a" 'u64 vu64))))
+             (list "c-set u16<-u32" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'u16 (cg/c-var 'u16 "u16")) (cg/c-set "a" 'u32 vu))))
+             (list "c-set u32<-bool" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'u32 u0) (cg/c-set "a" 'bool vb))))
+             (list "c-set u16<-bool" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'u16 (cg/c-var 'u16 "u16")) (cg/c-set "a" 'bool vb))))
+             (list "c-set u64<-bool" "type mismatch" (emit-one "k" ps
+               (list (cg/c-let "a" 'u64 vu64) (cg/c-set "a" 'bool vb))))
+             (list "c-ra-set u32<-f32" "invalid reg-array set" (emit-one "k" ps
+               (list (cg/c-reg-array "a" 'u32 2) (cg/c-ra-set "a" 'f32 0 vf))))
+             (list "c-ra-get f32<-u32" "invalid reg-array access" (emit-one "k" ps
+               (list (cg/c-reg-array "a" 'u32 2)
+                     (cg/c-let "r" 'f32 (cg/c-ra-get 'f32 "a" 0)))))
+             (list "ldv arity" "illegal vector load" (emit-one "k" ps
+               (list (cg/c-let "a" 'u32 u0) (cg/c-let "c" 'u32 u0)
+                     (cg/c-ldv 'global 'u32 4 (list "a" "c") outp))))
+             (list "ldv bool" "illegal vector load" (emit-one "k" ps
+               (list (cg/c-let "a" 'bool vb) (cg/c-let "c" 'bool vb)
+                     (cg/c-ldv 'global 'bool 2 (list "a" "c") outp))))
+             (list "stv arity" "illegal vector store" (emit-one "k" ps
+               (list (cg/c-stv 'global 'u32 4 outp (list u1 u2)))))
+             (list "stv bool" "illegal vector store" (emit-one "k" ps
+               (list (cg/c-stv 'global 'bool 2 outp (list vb vb)))))
+             (list "pred-ldv arity" "illegal predicated vector load" (emit-one "k" ps
+               (list (cg/c-let "a" 'u32 u0)
+                     (cg/c-pred-ldv vb 'global 'u32 2 (list "a") outp))))
+             (list "pred-ldv bool" "illegal predicated vector load" (emit-one "k" ps
+               (list (cg/c-let "a" 'bool vb) (cg/c-let "c" 'bool vb)
+                     (cg/c-pred-ldv vb 'global 'bool 2 (list "a" "c") outp))))
+             (list "pred-stv arity" "illegal predicated vector store" (emit-one "k" ps
+               (list (cg/c-pred-stv vb 'global 'u32 4 outp (list u1 u2)))))
+             (list "pred-stv bool" "illegal predicated vector store" (emit-one "k" ps
+               (list (cg/c-pred-stv vb 'global 'bool 2 outp (list vb vb)))))
+             (list "red sub f32" "illegal reduction" (emit-one "k" ps
+               (list (cg/c-red 'sub 'f32 outp vf))))
+             (list "red exch b32" "illegal reduction" (emit-one "k" ps
+               (list (cg/c-red 'exch 'b32 outp (cg/c-lit 'b32 1)))))
+             (list "red and u32" "illegal reduction" (emit-one "k" ps
+               (list (cg/c-red 'and 'u32 outp vu))))
+             (list "red inc u64" "illegal reduction" (emit-one "k" ps
+               (list (cg/c-red 'inc 'u64 outp vu64))))
+             (list "red dec u64" "illegal reduction" (emit-one "k" ps
+               (list (cg/c-red 'dec 'u64 outp vu64))))
+             (list "red min f32" "illegal reduction" (emit-one "k" ps
+               (list (cg/c-red 'min 'f32 outp vf))))
+             (list "red add s64" "illegal reduction" (emit-one "k" ps
+               (list (cg/c-red 'add 's64 outp vs64))))
+             (list "red-scoped exch b32" "illegal scoped reduction" (emit-one "k" ps
+               (list (cg/c-red-scoped 'release-gpu 'exch 'b32 outp (cg/c-lit 'b32 1)))))
+             (list "red-scoped sub f32" "illegal scoped reduction" (emit-one "k" ps
+               (list (cg/c-red-scoped 'release-gpu 'sub 'f32 outp vf))))
+             (list "atom sub f32" "illegal atomic op" (emit-one "k" ps
+               (list (cg/c-atom "" 'global 'sub 'f32 outp vf))))
+             (list "atom exch u32" "illegal atomic op" (emit-one "k" ps
+               (list (cg/c-atom "" 'global 'exch 'u32 outp vu))))
+             (list "atom bad space" "illegal atomic space" (emit-one "k" ps
+               (list (cg/c-atom "" 'bogus 'add 'u32 outp vu)))))))
+    (check-err-sub! neg-cases)))
+
+;; Checks legal exprs: abs, bit-not, u64 neg, NaN min/max, float bitwise, shfl, param-ld.
+(def- test-soundness-legal-exprs () -> bool !io
+  (let* ((ps (list (cg/cparam-struct "p" 8 16) (cg/cparam-ptr "out")
+                   (cg/cparam-scalar "b" 'bool)))
+         (outp (cg/c-var 'u64 "out")) (vb (cg/c-var 'bool "b"))
+         (u1 (cg/c-lit 'u32 1)) (u31 (cg/c-lit 'u32 31))
+         (um (cg/c-lit 'u32 4294967295))
+         (r
+           (emit-one "k_expr_ok" ps
+             (list
+               ;; Exact-boundary struct param loads for all 18 ty-mem-bytes entries.
+               (cg/c-let "lu8" 'u8 (cg/c-param-ld 'u8 "p" 15))
+               (cg/c-let "ls8" 's8 (cg/c-param-ld 's8 "p" 15))
+               (cg/c-let "lb8" 'b8 (cg/c-param-ld 'b8 "p" 15))
+               (cg/c-let "lu16" 'u16 (cg/c-param-ld 'u16 "p" 14))
+               (cg/c-let "ls16" 's16 (cg/c-param-ld 's16 "p" 14))
+               (cg/c-let "lb16" 'b16 (cg/c-param-ld 'b16 "p" 14))
+               (cg/c-let "lbf16" 'bf16 (cg/c-param-ld 'bf16 "p" 14))
+               (cg/c-let "lf16" 'f16 (cg/c-param-ld 'f16 "p" 14))
+               (cg/c-let "li32" 'i32 (cg/c-param-ld 'i32 "p" 12))
+               (cg/c-let "ls32" 's32 (cg/c-param-ld 's32 "p" 12))
+               (cg/c-let "lu32" 'u32 (cg/c-param-ld 'u32 "p" 12))
+               (cg/c-let "lb32" 'b32 (cg/c-param-ld 'b32 "p" 12))
+               (cg/c-let "lf32" 'f32 (cg/c-param-ld 'f32 "p" 12))
+               (cg/c-let "li64" 'i64 (cg/c-param-ld 'i64 "p" 8))
+               (cg/c-let "ls64" 's64 (cg/c-param-ld 's64 "p" 8))
+               (cg/c-let "lu64" 'u64 (cg/c-param-ld 'u64 "p" 8))
+               (cg/c-let "lb64" 'b64 (cg/c-param-ld 'b64 "p" 8))
+               (cg/c-let "lf64" 'f64 (cg/c-param-ld 'f64 "p" 8))
+               (cg/c-let "ldyn" 'u32 (cg/c-param-ld-dyn 'u32 "p" (cg/c-lit 'u64 4)))
+               (cg/c-let "pf16x2" 'f16x2 (cg/c-bitcast 'f16x2 'b32 (cg/c-var 'b32 "lb32")))
+               (cg/c-let "pbf16x2" 'bf16x2
+                 (cg/c-bitcast 'bf16x2 'b32 (cg/c-var 'b32 "lb32")))
+               ;; All 9 legal abs types.
+               (cg/c-let "ai32" 'i32 (cg/c-unop 'i32 'abs (cg/c-var 'i32 "li32")))
+               (cg/c-let "as32" 's32 (cg/c-unop 's32 'abs (cg/c-var 's32 "ls32")))
+               (cg/c-let "ai64" 'i64 (cg/c-unop 'i64 'abs (cg/c-var 'i64 "li64")))
+               (cg/c-let "as64" 's64 (cg/c-unop 's64 'abs (cg/c-var 's64 "ls64")))
+               (cg/c-let "as16" 's16 (cg/c-unop 's16 'abs (cg/c-var 's16 "ls16")))
+               (cg/c-let "af32" 'f32 (cg/c-unop 'f32 'abs (cg/c-var 'f32 "lf32")))
+               (cg/c-let "af64" 'f64 (cg/c-unop 'f64 'abs (cg/c-var 'f64 "lf64")))
+               (cg/c-let "af16" 'f16 (cg/c-unop 'f16 'abs (cg/c-var 'f16 "lf16")))
+               (cg/c-let "abf16" 'bf16 (cg/c-unop 'bf16 'abs (cg/c-var 'bf16 "lbf16")))
+               ;; All 17 legal bit-not types (covers every ty-bits entry).
+               (cg/c-let "nu16" 'u16 (cg/c-unop 'u16 'bit-not (cg/c-var 'u16 "lu16")))
+               (cg/c-let "ns16" 's16 (cg/c-unop 's16 'bit-not (cg/c-var 's16 "ls16")))
+               (cg/c-let "nb16" 'b16 (cg/c-unop 'b16 'bit-not (cg/c-var 'b16 "lb16")))
+               (cg/c-let "nbf16" 'bf16 (cg/c-unop 'bf16 'bit-not (cg/c-var 'bf16 "lbf16")))
+               (cg/c-let "nf16" 'f16 (cg/c-unop 'f16 'bit-not (cg/c-var 'f16 "lf16")))
+               (cg/c-let "ni32" 'i32 (cg/c-unop 'i32 'bit-not (cg/c-var 'i32 "li32")))
+               (cg/c-let "ns32" 's32 (cg/c-unop 's32 'bit-not (cg/c-var 's32 "ls32")))
+               (cg/c-let "nu32" 'u32 (cg/c-unop 'u32 'bit-not (cg/c-var 'u32 "lu32")))
+               (cg/c-let "nb32" 'b32 (cg/c-unop 'b32 'bit-not (cg/c-var 'b32 "lb32")))
+               (cg/c-let "nf32" 'f32 (cg/c-unop 'f32 'bit-not (cg/c-var 'f32 "lf32")))
+               (cg/c-let "nf16x2" 'f16x2
+                 (cg/c-unop 'f16x2 'bit-not (cg/c-var 'f16x2 "pf16x2")))
+               (cg/c-let "nbf16x2" 'bf16x2
+                 (cg/c-unop 'bf16x2 'bit-not (cg/c-var 'bf16x2 "pbf16x2")))
+               (cg/c-let "ni64" 'i64 (cg/c-unop 'i64 'bit-not (cg/c-var 'i64 "li64")))
+               (cg/c-let "ns64" 's64 (cg/c-unop 's64 'bit-not (cg/c-var 's64 "ls64")))
+               (cg/c-let "nu64" 'u64 (cg/c-unop 'u64 'bit-not (cg/c-var 'u64 "lu64")))
+               (cg/c-let "nb64" 'b64 (cg/c-unop 'b64 'bit-not (cg/c-var 'b64 "lb64")))
+               (cg/c-let "nf64" 'f64 (cg/c-unop 'f64 'bit-not (cg/c-var 'f64 "lf64")))
+               ;; Unsigned neg -> sub.u32 / sub.u64, bool not, e2m1 0..7, rem, bitcast.
+               (cg/c-let "ngu32" 'u32 (cg/c-unop 'u32 'neg (cg/c-var 'u32 "nu32")))
+               (cg/c-let "ngu64" 'u64 (cg/c-unop 'u64 'neg (cg/c-var 'u64 "nu64")))
+               (cg/c-let "np" 'bool (cg/c-unop 'bool 'not vb))
+               (cg/c-let "e0" 'f32 (cg/c-e2m1-lane (cg/c-var 'u32 "ngu32") 0))
+               (cg/c-let "e7" 'f32 (cg/c-e2m1-lane (cg/c-var 'u32 "ldyn") 7))
+               (cg/c-let "rm" 'u32
+                 (cg/c-binop 'u32 'rem (cg/c-var 'u32 "ngu32") (cg/c-lit 'u32 3)))
+               (cg/c-let "bc64" 'f64 (cg/c-bitcast 'f64 'u64 (cg/c-var 'u64 "ngu64")))
+               ;; NaN min/max on f32, f16, bf16.
+               (cg/c-let "mnf32" 'f32
+                 (cg/c-binop 'f32 'min-nan (cg/c-var 'f32 "e0") (cg/c-var 'f32 "e7")))
+               (cg/c-let "mxf32" 'f32
+                 (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "mnf32") (cg/c-var 'f32 "af32")))
+               (cg/c-let "mnf16" 'f16
+                 (cg/c-binop 'f16 'min-nan (cg/c-var 'f16 "af16") (cg/c-var 'f16 "nf16")))
+               (cg/c-let "mxf16" 'f16
+                 (cg/c-binop 'f16 'max-nan (cg/c-var 'f16 "mnf16") (cg/c-var 'f16 "lf16")))
+               (cg/c-let "mnbf" 'bf16
+                 (cg/c-binop 'bf16 'min-nan (cg/c-var 'bf16 "abf16")
+                             (cg/c-var 'bf16 "nbf16")))
+               (cg/c-let "mxbf" 'bf16
+                 (cg/c-binop 'bf16 'max-nan (cg/c-var 'bf16 "mnbf")
+                             (cg/c-var 'bf16 "lbf16")))
+               ;; Float bitwise/shift (f32 and f64) and bool bitwise (and/or/xor).
+               (cg/c-let "fa" 'f32
+                 (cg/c-binop 'f32 'bit-and (cg/c-var 'f32 "mxf32") (cg/c-var 'f32 "nf32")))
+               (cg/c-let "fo" 'f32
+                 (cg/c-binop 'f32 'bit-or (cg/c-var 'f32 "fa") (cg/c-var 'f32 "lf32")))
+               (cg/c-let "fx" 'f32
+                 (cg/c-binop 'f32 'bit-xor (cg/c-var 'f32 "fo") (cg/c-var 'f32 "e0")))
+               (cg/c-let "fl" 'f32 (cg/c-binop 'f32 'shl (cg/c-var 'f32 "fx") u1))
+               (cg/c-let "fr" 'f32 (cg/c-binop 'f32 'shr (cg/c-var 'f32 "fl") u1))
+               (cg/c-let "da" 'f64
+                 (cg/c-binop 'f64 'bit-and (cg/c-var 'f64 "bc64") (cg/c-var 'f64 "nf64")))
+               (cg/c-let "dl" 'f64 (cg/c-binop 'f64 'shl (cg/c-var 'f64 "da") u1))
+               (cg/c-let "dr" 'f64 (cg/c-binop 'f64 'shr (cg/c-var 'f64 "dl") u1))
+               (cg/c-let "ba" 'bool (cg/c-binop 'bool 'bit-and vb (cg/c-var 'bool "np")))
+               (cg/c-let "bo" 'bool (cg/c-binop 'bool 'bit-or (cg/c-var 'bool "ba") vb))
+               (cg/c-let "bx" 'bool (cg/c-binop 'bool 'bit-xor (cg/c-var 'bool "bo") vb))
+               ;; All 9 legal c-shfl types.
+               (cg/c-let "sf32" 'f32
+                 (cg/c-shfl 'f32 'bfly (cg/c-var 'f32 "fr") u1 u31 um))
+               (cg/c-let "si32" 'i32
+                 (cg/c-shfl 'i32 'bfly (cg/c-var 'i32 "ai32") u1 u31 um))
+               (cg/c-let "ss32" 's32
+                 (cg/c-shfl 's32 'bfly (cg/c-var 's32 "as32") u1 u31 um))
+               (cg/c-let "su32" 'u32
+                 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "rm") u1 u31 um))
+               (cg/c-let "sb32" 'b32
+                 (cg/c-shfl 'b32 'bfly (cg/c-var 'b32 "nb32") u1 u31 um))
+               (cg/c-let "sf16x2" 'f16x2
+                 (cg/c-shfl 'f16x2 'bfly (cg/c-var 'f16x2 "nf16x2") u1 u31 um))
+               (cg/c-let "sbf16x2" 'bf16x2
+                 (cg/c-shfl 'bf16x2 'bfly (cg/c-var 'bf16x2 "nbf16x2") u1 u31 um))
+               (cg/c-let "su8" 'u8
+                 (cg/c-shfl 'u8 'bfly (cg/c-var 'u8 "lu8") u1 u31 um))
+               (cg/c-let "ss8" 's8
+                 (cg/c-shfl 's8 'bfly (cg/c-var 's8 "ls8") u1 u31 um))
+               (cg/c-st 'global 'f32 outp (cg/c-var 'f32 "sf32"))
+               (cg/c-st 'global 'f64 outp (cg/c-var 'f64 "dr"))
+               (cg/c-if (cg/c-var 'bool "bx")
+                 (list (cg/c-st 'global 'u32 outp (cg/c-var 'u32 "su32"))) nil)))))
+    (check! "legal expr soundness kernel compiles" (eq (car r) 'ok))
+    (let ((ptx (cdr r)))
+      (check! "legal expr soundness PTX verifies"
+              (equal (cg/verify-cabi-ptx ptx) '(ok . 1)))
+      (check! "u32 and u64 neg lower to sub.u32 and sub.u64"
+              (and (s/contains ptx "sub.u32 ") (s/contains ptx "sub.u64 "))))))
+
+;; Checks all legal statement forms: compatible cross-type moves and full red/atom op table.
+(def- test-soundness-legal-stmts () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "out") (cg/cparam-scalar "u" 'u32)
+                   (cg/cparam-scalar "s" 's32) (cg/cparam-scalar "f" 'f32)
+                   (cg/cparam-scalar "u64" 'u64) (cg/cparam-scalar "s64" 's64)
+                   (cg/cparam-scalar "f64" 'f64) (cg/cparam-scalar "u16" 'u16)
+                   (cg/cparam-scalar "b" 'bool)))
+         (outp (cg/c-var 'u64 "out")) (vu (cg/c-var 'u32 "u"))
+         (vs (cg/c-var 's32 "s")) (vf (cg/c-var 'f32 "f"))
+         (vu64 (cg/c-var 'u64 "u64")) (vs64 (cg/c-var 's64 "s64"))
+         (vf64 (cg/c-var 'f64 "f64")) (vu16 (cg/c-var 'u16 "u16"))
+         (vb (cg/c-var 'bool "b"))
+         (r
+           (emit-one "k_stmt_ok" ps
+             (list
+               ;; Compatible same-width moves (c-set, c-ra-set, c-ra-get).
+               (cg/c-let "a32" 'u32 vu) (cg/c-set "a32" 's32 vs)
+               (cg/c-let "s32v" 's32 vs) (cg/c-set "s32v" 'u32 vu)
+               (cg/c-let "b32v" 'b32 (cg/c-lit 'b32 1))
+               (cg/c-set "b32v" 'f32 vf)
+               (cg/c-let "f32v" 'f32 vf)
+               (cg/c-set "f32v" 'b32 (cg/c-var 'b32 "b32v"))
+               (cg/c-let "h2v" 'f16x2 (cg/c-bitcast 'f16x2 'b32 (cg/c-var 'b32 "b32v")))
+               (cg/c-let "bf2v" 'bf16x2
+                 (cg/c-bitcast 'bf16x2 'b32 (cg/c-var 'b32 "b32v")))
+               (cg/c-set "f32v" 'f16x2 (cg/c-var 'f16x2 "h2v"))
+               (cg/c-set "f32v" 'bf16x2 (cg/c-var 'bf16x2 "bf2v"))
+               (cg/c-let "a64" 'u64 vu64) (cg/c-set "a64" 's64 vs64)
+               (cg/c-let "b64v" 'b64 (cg/c-lit 'b64 1))
+               (cg/c-set "b64v" 'f64 vf64)
+               (cg/c-let "f64v" 'f64 vf64)
+               (cg/c-set "f64v" 'b64 (cg/c-var 'b64 "b64v"))
+               (cg/c-let "a16" 'u16 vu16)
+               (cg/c-let "b16v" 'b16 (cg/c-lit 'b16 1))
+               (cg/c-set "a16" 'b16 (cg/c-var 'b16 "b16v"))
+               (cg/c-set "b16v" 'u16 vu16)
+               (cg/c-let "bv" 'bool vb) (cg/c-set "bv" 'bool vb)
+               (cg/c-reg-array "ra32" 'u32 2)
+               (cg/c-ra-set "ra32" 's32 0 vs)
+               (cg/c-let "rg32" 's32 (cg/c-ra-get 's32 "ra32" 0))
+               (cg/c-reg-array "rab" 'b32 2)
+               (cg/c-ra-set "rab" 'f32 0 vf)
+               (cg/c-let "rgb" 'f32 (cg/c-ra-get 'f32 "rab" 0))
+               ;; Full atom-op-ok-p allowlist across c-red, c-red-scoped, c-atom.
+               (cg/c-red 'and 'b32 outp (cg/c-lit 'b32 1))
+               (cg/c-red 'or 'b64 outp (cg/c-lit 'b64 1))
+               (cg/c-red 'xor 'b32 outp (cg/c-lit 'b32 1))
+               (cg/c-red 'inc 'u32 outp vu)
+               (cg/c-red 'dec 'u32 outp vu)
+               (cg/c-red 'add 'u32 outp vu)
+               (cg/c-red 'add 's32 outp vs)
+               (cg/c-red 'add 'i32 outp (cg/c-lit 'i32 1))
+               (cg/c-red 'add 'u64 outp vu64)
+               (cg/c-red 'add 'f32 outp vf)
+               (cg/c-red 'add 'f64 outp vf64)
+               (cg/c-red 'min 'u32 outp vu)
+               (cg/c-red 'min 's32 outp vs)
+               (cg/c-red 'min 'i32 outp (cg/c-lit 'i32 1))
+               (cg/c-red 'max 'u64 outp vu64)
+               (cg/c-red 'max 's64 outp vs64)
+               (cg/c-red 'max 'i64 outp (cg/c-lit 'i64 1))
+               (cg/c-red-scoped 'release-cta 'add 'u32 outp vu)
+               (cg/c-atom "" 'global 'exch 'b32 outp (cg/c-lit 'b32 2))
+               (cg/c-atom "" 'global 'exch 'b64 outp (cg/c-lit 'b64 2))
+               (cg/c-st 'global 's32 outp (cg/c-var 's32 "rg32"))
+               (cg/c-st 'global 'f32 outp (cg/c-var 'f32 "rgb"))))))
+    (check! "legal stmt soundness kernel compiles" (eq (car r) 'ok))
+    (let ((ptx (cdr r)))
+      (check! "legal stmt soundness PTX verifies"
+              (equal (cg/verify-cabi-ptx ptx) '(ok . 1)))
+      (check! "f16x2/bf16x2 set into f32 uses mov.b32 (not mov.u32)"
+              (not (s/contains ptx "mov.u32 %vf"))))))
+
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
 (def xa-cli-main () -> i64 !io
   (test-shadowing)
@@ -515,5 +934,9 @@
   (test-logf-ieee-regression)
   (test-gelu-overflow-safety)
   (test-negative-validation)
+  (test-soundness-expr-guards)
+  (test-soundness-stmt-guards)
+  (test-soundness-legal-exprs)
+  (test-soundness-legal-stmts)
   (print "PTX_EMIT_CABI_TEST_ALL_PASSED")
   0)
