@@ -8985,11 +8985,20 @@
 ;; on AArch64, and the C baseline of bench/tsdb under the sanitizers.
 (def run-tsdb ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "tsdb_gorilla" "tsdb_index" "tsdb_query" "tsdb"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "tsdb_bits" "tsdb_gorilla" "tsdb_index" "tsdb_query" "tsdb"))
+    (run-marker-check repo-dir "tsdb hot kernels -O2 --opt-notes --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+            "--opt-notes-fn" "tsdb_bits/gorilla-enc-raw-u8-loop" "--opt-notes-fn" "tsdb_bits/gorilla-enc-vec-u8-loop"
+            "--opt-notes-fn" "tsdb_bits/gorilla-enc-raw-u8-cold" "--opt-notes-fn" "tsdb_bits/gorilla-enc-vec-u8-cold"
+            "--opt-notes-fn" "tsdb_bits/gorilla-enc-raw-u8-val" "--opt-notes-fn" "tsdb_bits/gorilla-enc-vec-u8-val"
+            "--opt-notes-fn" "tsdb_bits/gorilla-dec-go" "--opt-notes-fn" "tsdb_query/bkt-scan-fx!"
+            "--opt-notes-fn" "tsdb_query/steps-fast-fx" "--opt-notes-fn" "tsdb_query/range-summary"
+            "--lib-dir" "lib" "--file" "tests/tsdb_test.aln")
+      nil nil)
     (run-modes repo-dir alien "tsdb bit-exact codec + engine model --strict-types --caps none" "tests/tsdb_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "tsdb" "tests/tsdb_test.aln")
-    (run-modes repo-dir alien "tsdb_regress review regressions (C1-C4, H1-H3, M1-M3, L1)" "tests/tsdb_regress_test.aln"
+    (run-modes repo-dir alien "tsdb_regress review regressions (C1-C4, H1-H3, M1-M3, L1, W4-W10)" "tests/tsdb_regress_test.aln"
       (list "--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "tsdb_regress" "tests/tsdb_regress_test.aln" "io,try")
     (run-modes repo-dir alien "tsdb_hostile crafted cases + 150,000 mutants (no raise, < 50 ms each)" "tests/tsdb_hostile_test.aln"
