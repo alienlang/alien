@@ -306,20 +306,7 @@
 
   ;; Returns t iff expression e has GIR scalar result type compatible with declared type want.
   (def- expr-type-ok-p ((e any) (want sym)) -> bool
-    (if (not (gj90/node-p e))
-      nil
-      (let ((tag (car e)) (ty (if (fx>= (length e) 2) (nth 1 e) nil)))
-        (cond
-          ((gj90/mem-sym-p tag '(e-lit e-var e-unop e-binop e-cast e-load-global e-load-shared
-                                 e-atomic-add e-ld-mem e-atom-mem e-reg-array-get
-                                 e-shfl-sync e-vote-sync e-redux-sync e-cvt-fp8x2))
-           (eq ty want))
-          ((eq tag 'e-coord) (gj90/mem-sym-p want '(i32 u32 i64 u64)))
-          ((eq tag 'e-slice-len) (gj90/mem-sym-p want '(i64 u64 i32 u32)))
-          ((eq tag 'e-wgmma-desc) (gj90/mem-sym-p want '(u64 i64)))
-          ((eq tag 'e-elect-sync) (eq want 'bool))
-          ((eq tag 'e-mapa-cluster) (gj90/mem-sym-p want '(u32 i32 u64)))
-          (t t)))))
+    (gb90/sm90a-expr-ty-compat-p e want))
 
   ;; Checks producer-side proxy handoff for SMEM array sn using both smem-proxy-can-async-read-p and verify-proxy-handoff-p.
   (def- check-smem-proxy-read-p ((pm any) (sn str)) -> bool
@@ -442,6 +429,19 @@
              (rank-perm-xor-k (nth 3 e) st))
             (t -1))))))
 
+  ;; Returns t iff e is a proven bijective 1-bit CTA mask: 1 << (cluster_ctarank ^ K).
+  (def- tma-mcast-perm-mask-p ((e any) (st Sm90State)) -> bool
+    (if (not (gj90/node-p e))
+      nil
+      (let ((tag (car e)) (n (length e)))
+        (cond
+          ((and (eq tag 'e-binop) (fx= n 5) (eq (nth 2 e) 'shl))
+           (let ((v (lit-int (nth 3 e))))
+             (and (not (null v)) (= v 1) (fx> (rank-perm-xor-k (nth 4 e) st) 0))))
+          ((and (eq tag 'e-cast) (fx= n 4) (gb90/sm90a-tma-mcast-ty-ok-p (nth 1 e)))
+           (tma-mcast-perm-mask-p (nth 3 e) st))
+          (t nil)))))
+
   ;; ---------------------------------------------------------------------------
   ;; Expression verification & provenance extraction
   ;; ---------------------------------------------------------------------------
@@ -480,10 +480,16 @@
         (if (eq kids 'bad) (cons 'err (cat "sm90a: malformed or unknown expression " (str tag)))
           (let ((wg-act (or (fx> (sm90state-wg-uncomm st) 0) (fx> (sm90state-wg-comm st) 0))))
             (cond
+              ((not (gb90/sm90a-expr-ops-ok-p e))
+               (cons 'err (cat "sm90a: illegal operator or operand types in " (str tag))))
               ((eq tag 'e-var)
-               (let ((nm (nth 2 e)))
+               (let* ((nm (nth 2 e))
+                      (dty (if (stringp nm) (get-or (sm90state-decl-vars st) nm nil) nil)))
                  (cond
                    ((not (stringp nm)) (cons 'err "sm90a: malformed e-var name"))
+                   ((null dty) (cons 'err (cat "sm90a: read of undeclared variable '" nm "'")))
+                   ((not (gb90/sm90a-ty-eq-p (nth 1 e) dty))
+                    (cons 'err (cat "sm90a: e-var type mismatch for '" nm "'")))
                    ((and wg-act (has (sm90state-wg-if-acc st) nm))
                     (cons 'err (cat "sm90a: ordinary read of in-flight WGMMA accumulator '" nm "' before wait_group")))
                    ((and wg-act (has (sm90state-wg-if-rs st) nm))
@@ -493,21 +499,36 @@
                         (cons 'ok (sm90-thread st (sm90state-with-wg-fenced wf)
                                     (sm90state-with-ord-dirty (put (sm90state-ord-dirty st) nm t)))))))))
               ((gj90/mem-sym-p tag '(e-load-global e-ld-mem))
-               (let ((gn (if (eq tag 'e-load-global) (nth 2 e) (nth 4 e))))
-                 (if (not (and (stringp gn) (has (sm90ctx-pmap cx) gn)))
-                   (cons 'err (cat "sm90a: " (str tag) " references undeclared global slice"))
-                   (sm90-check-exprs kids cx st))))
-              ((gj90/mem-sym-p tag '(e-atomic-add e-atom-mem))
-               (let* ((gn (if (eq tag 'e-atomic-add) (nth 2 e) (nth 5 e)))
+               (let* ((gn (if (eq tag 'e-load-global) (nth 2 e) (nth 4 e)))
                       (pi (if (stringp gn) (get-or (sm90ctx-pmap cx) gn nil) nil)))
-                 (if (or (null pi) (not (eq (car pi) 'slice-mut)))
-                   (cons 'err (cat "sm90a: " (str tag) " targets read-only or undeclared global slice '" (str gn) "'"))
-                   (sm90-check-exprs kids cx st))))
+                 (cond
+                   ((or (null pi) (not (gj90/mem-sym-p (car pi) '(slice-ro slice-mut))))
+                    (cons 'err (cat "sm90a: " (str tag) " undeclared global slice")))
+                   ((not (gb90/sm90a-ty-eq-p (nth 1 e) (cdr pi)))
+                    (cons 'err (cat "sm90a: " (str tag) " type mismatch on slice '" gn "'")))
+                   (t (sm90-check-exprs kids cx st)))))
+              ((gj90/mem-sym-p tag '(e-atomic-add e-atom-mem))
+               (let* ((is-aa (eq tag 'e-atomic-add))
+                      (ty (nth 1 e))
+                      (gn (if is-aa (nth 2 e) (nth 5 e)))
+                      (ve (if is-aa (nth 4 e) (nth 7 e)))
+                      (pi (if (stringp gn) (get-or (sm90ctx-pmap cx) gn nil) nil)))
+                 (cond
+                   ((or (null pi) (not (eq (car pi) 'slice-mut)))
+                    (cons 'err (cat "sm90a: " (str tag)
+                                    " targets read-only or undeclared slice '"
+                                    (str gn) "'")))
+                   ((or (not (gb90/sm90a-ty-eq-p ty (cdr pi))) (not (expr-type-ok-p ve ty)))
+                    (cons 'err (cat "sm90a: " (str tag) " type mismatch on slice '" gn "'")))
+                   (t (sm90-check-exprs kids cx st)))))
               ((eq tag 'e-reg-array-get)
                (let* ((an (nth 2 e)) (cnt (if (stringp an) (get-or (sm90state-reg-arrs st) an 0) 0))
+                      (rty (if (stringp an) (get-or (sm90state-reg-arr-tys st) an nil) nil))
                       (idx (gv2/static-reg-idx (nth 3 e)))
                       (slot (if (and (stringp an) (not (null idx))) (cat an "_" (str idx)) "")))
                  (cond ((fx<= cnt 0) (cons 'err "sm90a: e-reg-array-get references undeclared reg-array"))
+                       ((not (gb90/sm90a-ty-eq-p (nth 1 e) rty))
+                        (cons 'err "sm90a: e-reg-array-get type mismatch with reg-array"))
                        ((or (null idx) (fx< idx 0) (fx>= idx cnt))
                         (cons 'err "sm90a: e-reg-array-get index must be a static integer in bounds"))
                        ((and wg-act (has (sm90state-wg-if-acc st) slot))
@@ -813,6 +834,14 @@
                ((or (not (gj90/int-p rank)) (< rank 1) (> rank 5)) (cons 'err "sm90a: TMA load rank must be in [1, 5]"))
                ((not (and (gj90/plist-p coords) (fx= (length coords) rank)))
                 (cons 'err "sm90a: TMA load coordinate count must match rank"))
+               ((not (gb90/sm90a-tma-coords-ok-p coords))
+                (cons 'err "sm90a: TMA load coordinates must have integer types"))
+               ((and (not (null mc))
+                     (or (not (tma-mcast-perm-mask-p mc st))
+                         (fx> (sm90state-cta-cluster-div st) 0)
+                         (fx< (sm90state-cluster-bars st) 1)))
+                (cons 'err
+                      "sm90a: TMA multicast requires 1<<(ctarank^K), sym CF, & entry bar"))
                ((not (and (stringp tm) (has (sm90state-tma-params st) tm)))
                 (cons 'err "sm90a: TMA load references undeclared tensor map param"))
                ((not (and (stringp sn) (has (sm90state-smem-map st) sn)))
@@ -846,6 +875,10 @@
                                     (sm90state-with-mbar-map (put (sm90state-mbar-map s1) mk mi1))
                                     (sm90state-with-tma-ld-dst ld1)
                                     (sm90state-with-smem-wr-arm (put (sm90state-smem-wr-arm s1) sn t))
+                                    (sm90state-with-dsm-used
+                                      (or (sm90state-dsm-used s1) (not (null mc))))
+                                    (sm90state-with-dsm-exited
+                                      (if (not (null mc)) nil (sm90state-dsm-exited s1)))
                                     (sm90state-with-used-tma t)))))))))))
         ((eq tag 's-tma-store)
          (if (not (fx= n 6)) (cons 'err "sm90a: malformed s-tma-store")
@@ -855,6 +888,8 @@
                ((or (not (gj90/int-p rank)) (< rank 1) (> rank 5)) (cons 'err "sm90a: TMA store rank must be in [1, 5]"))
                ((not (and (gj90/plist-p coords) (fx= (length coords) rank)))
                 (cons 'err "sm90a: TMA store coordinate count must match rank"))
+               ((not (gb90/sm90a-tma-coords-ok-p coords))
+                (cons 'err "sm90a: TMA store coordinates must have integer types"))
                ((not (and (stringp tm) (has (sm90state-tma-params st) tm)))
                 (cons 'err "sm90a: TMA store references undeclared tensor map param"))
                ((not (and (stringp sn) (has (sm90state-smem-map st) sn)))
@@ -1341,7 +1376,7 @@
                ((and (gj90/node-p b) (eq (car b) 'e-coord) (eq (nth 2 b) 'tid-x))
                 (let ((v (lit-int a))) (if (and (not (null v)) (fx>= v 0) (fx< v (sm90ctx-ntid cx))) v -1)))
                (t -1))))
-          ((and (eq tag 'e-binop) (fx= (length ce) 5) (gj90/mem-sym-p (nth 2 ce) '(bit-and log-and and)))
+          ((and (eq tag 'e-binop) (fx= (length ce) 5) (eq (nth 2 ce) 'bit-and))
            (let ((a (nth 3 ce)) (b (nth 4 ce)))
              (let ((l1 (single-lane-cond-id a cx st)) (l2 (single-lane-cond-id b cx st)))
                (cond
@@ -1362,6 +1397,8 @@
         (cond
           ((and (not is-let) (not (has (sm90state-decl-vars st) nm)))
            (cons 'err (cat "sm90a: s-set to undeclared variable '" nm "'")))
+          ((and (not is-let) (not (gb90/sm90a-ty-eq-p ty (get (sm90state-decl-vars st) nm))))
+           (cons 'err (cat "sm90a: s-set type mismatch for declared variable '" nm "'")))
           ((not (expr-type-ok-p rhs ty))
            (cons 'err (cat "sm90a: T1 " (str (car s)) " value type mismatch for '" nm "'")))
           ((and (not is-let) wg-act (has (sm90state-wg-if-acc st) nm))
@@ -1488,9 +1525,12 @@
 
   ;; Checks s-if with separate branch-exclusivity (cu-this) vs enclosing divergence, exact lane IDs, & shadow restore.
   (def- sm90-check-if ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
-    (if (not (and (fx= (length s) 5) (gj90/plist-p (nth 2 s)) (gj90/plist-p (nth 3 s))))
-      (cons 'err "sm90a: malformed s-if")
-      (let ((rc (sm90-check-expr (nth 1 s) cx st)))
+    (cond
+      ((not (and (fx= (length s) 5) (gj90/plist-p (nth 2 s)) (gj90/plist-p (nth 3 s))))
+       (cons 'err "sm90a: malformed s-if"))
+      ((not (expr-type-ok-p (nth 1 s) 'bool))
+       (cons 'err "sm90a: s-if condition must have type bool"))
+      (t (let ((rc (sm90-check-expr (nth 1 s) cx st)))
         (if (not (eq (car rc) 'ok)) rc
           (let* ((s0 (cdr rc))
                  (cu-this (expr-cta-unif-p (nth 1 s) (sm90state-unif-vars s0)))
@@ -1532,7 +1572,7 @@
                                      (sm90state-with-smem-wr-arm (gj90/set-union (sm90state-smem-wr-arm s0) (sm90state-smem-wr-arm j)))
                                      (sm90state-with-smem-rd-arm (gj90/set-union (sm90state-smem-rd-arm s0) (sm90state-smem-rd-arm j)))
                                      (sm90state-with-bar-sync-inc bsi1)
-                                     (sm90state-with-bar-arr-claims bac1)))))))))))))))
+                                     (sm90state-with-bar-arr-claims bac1))))))))))))))))
 
   ;; Returns t iff every hazard, provenance, and uniformity fact consumed across a loop back edge matches.
   (def- while-state-eq-p ((a Sm90State) (b Sm90State)) -> bool
@@ -1606,6 +1646,8 @@
   (def- sm90-check-while ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
     (cond
       ((not (and (fx= (length s) 4) (gj90/plist-p (nth 2 s)))) (cons 'err "sm90a: malformed s-while"))
+      ((not (expr-type-ok-p (nth 1 s) 'bool))
+       (cons 'err "sm90a: s-while condition must have type bool"))
       ((fx>= (sm90state-loop-depth st) 32) (cons 'err "sm90a: loop nesting depth exceeds limit (32)"))
       (t (sm90-while-fix (nth 1 s) (nth 2 s) cx st st 8))))
 
@@ -1614,11 +1656,15 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Checks mutable global slice write statements (s-store-global, s-st-mem, s-atomic-add-void) against pmap.
-  (def- sm90-check-global-write ((sn any) (es (list any)) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+  (def- sm90-check-global-write ((sn any) (ty sym) (es (list any)) (cx Sm90Ctx) (st Sm90State))
+        -> (pair sym any)
     (let ((pi (if (stringp sn) (get-or (sm90ctx-pmap cx) sn nil) nil)))
-      (if (or (null pi) (not (eq (car pi) 'slice-mut)))
-        (cons 'err (cat "sm90a: write to read-only or undeclared global slice '" (str sn) "'"))
-        (sm90-check-exprs es cx st))))
+      (cond
+        ((or (null pi) (not (eq (car pi) 'slice-mut)))
+         (cons 'err (cat "sm90a: write to read-only or undeclared slice '" (str sn) "'")))
+        ((not (gb90/sm90a-ty-eq-p ty (cdr pi)))
+         (cons 'err (cat "sm90a: global write type mismatch on slice '" sn "'")))
+        (t (sm90-check-exprs es cx st)))))
 
   ;; Checks legacy cp.async v1/v2 statements (generic proxy dirtying, active mbarrier protection, commit/wait drain).
   (def- sm90-check-cp-async ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
@@ -1704,6 +1750,8 @@
               (let ((hz (if (and (fx= n 5) (stringp (nth 1 s))) (check-smem-write-hazard (nth 1 s) st) nil)))
                 (cond ((or (not (fx= n 5)) (not (stringp (nth 1 s))) (not (has (sm90state-smem-map st) (nth 1 s))))
                        (cons 'err "sm90a: s-store-shared targets undeclared shared memory"))
+                      ((not (and (symbolp (nth 2 s)) (expr-type-ok-p (nth 4 s) (nth 2 s))))
+                       (cons 'err "sm90a: s-store-shared value type mismatch"))
                       ((not (null hz)) (cons 'err hz))
                       (t (let ((re (sm90-check-exprs (list (nth 3 s) (nth 4 s)) cx st)))
                            (if (not (eq (car re) 'ok)) re
@@ -1744,24 +1792,38 @@
              ((eq tag 's-if) (sm90-check-if s cx st))
              ((eq tag 's-while) (sm90-check-while s cx st))
              ((gj90/mem-sym-p tag '(s-store-global s-atomic-add-void))
-              (if (fx= n 5) (sm90-check-global-write (nth 1 s) (list (nth 3 s) (nth 4 s)) cx st)
-                (cons 'err (cat "sm90a: malformed " (str tag)))))
+              (cond
+                ((not (fx= n 5)) (cons 'err (cat "sm90a: malformed " (str tag))))
+                ((not (and (symbolp (nth 2 s)) (expr-type-ok-p (nth 4 s) (nth 2 s))))
+                 (cons 'err (cat "sm90a: " (str tag) " value type mismatch")))
+                (t (sm90-check-global-write (nth 1 s) (nth 2 s)
+                     (list (nth 3 s) (nth 4 s)) cx st))))
              ((eq tag 's-st-mem)
-              (if (fx= n 7) (sm90-check-global-write (nth 4 s) (list (nth 5 s) (nth 6 s)) cx st)
-                (cons 'err "sm90a: malformed s-st-mem")))
+              (cond
+                ((not (fx= n 7)) (cons 'err "sm90a: malformed s-st-mem"))
+                ((not (and (symbolp (nth 3 s)) (expr-type-ok-p (nth 6 s) (nth 3 s))))
+                 (cons 'err "sm90a: s-st-mem value type mismatch"))
+                (t (sm90-check-global-write (nth 4 s) (nth 3 s)
+                     (list (nth 5 s) (nth 6 s)) cx st))))
              ((gj90/mem-sym-p tag '(s-cp-async s-cp-async-v2 s-cp-async-commit s-cp-async-wait s-cp-async-wait-all))
               (sm90-check-cp-async s cx st))
              ((eq tag 's-reg-array)
-              (if (and (fx= n 4) (stringp (nth 1 s)) (symbolp (nth 2 s)) (gj90/int-p (nth 3 s)) (> (nth 3 s) 0))
+              (if (and (fx= n 4) (stringp (nth 1 s)) (symbolp (nth 2 s))
+                       (gb90/sm90a-reg-array-ty-ok-p (nth 2 s))
+                       (gj90/int-p (nth 3 s)) (> (nth 3 s) 0) (<= (nth 3 s) 256))
                 (cons 'ok (sm90-thread st
                             (sm90state-with-reg-arrs (put (sm90state-reg-arrs st) (nth 1 s) (nth 3 s)))
                             (sm90state-with-reg-arr-tys (put (sm90state-reg-arr-tys st) (nth 1 s) (nth 2 s)))))
-                (cons 'err "sm90a: malformed s-reg-array")))
+                (cons 'err "sm90a: malformed s-reg-array or illegal element type")))
              ((eq tag 's-reg-array-set)
               (let* ((an (if (fx= n 5) (nth 1 s) nil)) (cnt (if (stringp an) (get-or (sm90state-reg-arrs st) an 0) 0))
+                     (rty (if (stringp an) (get-or (sm90state-reg-arr-tys st) an nil) nil))
                      (idx (if (fx= n 5) (gv2/static-reg-idx (nth 3 s)) nil))
                      (slot (if (and (stringp an) (not (null idx))) (cat an "_" (str idx)) "")))
                 (cond ((or (not (fx= n 5)) (fx<= cnt 0)) (cons 'err "sm90a: malformed or undeclared s-reg-array-set"))
+                      ((or (not (symbolp (nth 2 s))) (not (gb90/sm90a-ty-eq-p (nth 2 s) rty))
+                           (not (expr-type-ok-p (nth 4 s) rty)))
+                       (cons 'err "sm90a: s-reg-array-set value type mismatch"))
                       ((or (null idx) (fx< idx 0) (fx>= idx cnt))
                        (cons 'err "sm90a: s-reg-array-set index must be a static integer in bounds"))
                       (t (let ((rw (check-ord-reg-write slot st)))
@@ -1812,16 +1874,14 @@
                (sm90-init-params (cdr ps) (put pm nm (cons kd et))
                                  (if (eq kd 'scalar) (put dm nm et) dm) (if (eq kd 'scalar) (put uv nm t) uv))))))
 
-  ;; Returns byte size of a GIR shared-memory element type, or 0 if invalid.
-  (def- smem-elem-bytes ((ty sym)) -> i64
-    (cond ((gj90/mem-sym-p ty '(u8 i8 e4m3 e5m2)) 1) ((gj90/mem-sym-p ty '(u16 i16 f16 bf16)) 2)
-          ((gj90/mem-sym-p ty '(u32 i32 f32 tf32)) 4) ((gj90/mem-sym-p ty '(u64 i64 f64)) 8) (t 0)))
-
   ;; Builds (smem-set smem-bytes-map aligned-total-bytes) from GirSmem list with 1024B alignment matching emitter, or nil.
   (def- sm90-init-smems ((ss any) (smap any) (bmap any) (tot i64)) -> any
     (cond ((null ss) (list smap bmap tot))
           ((not (and (pairp ss) (ir/girsmem-p (car ss)) (stringp (ir/girsmem-name (car ss))))) nil)
-          (t (let* ((m (car ss)) (eb (smem-elem-bytes (ir/girsmem-elem-ty m))) (cnt (ir/girsmem-count m))
+          ((has smap (ir/girsmem-name (car ss))) nil)
+          (t (let* ((m (car ss)) (ty (ir/girsmem-elem-ty m))
+                    (eb (ir/ty-bytes ty))
+                    (cnt (ir/girsmem-count m))
                     (raw (fx* eb cnt)) (aln (fx* (fx/ (fx+ raw 1023) 1024) 1024)))
                (if (or (fx<= eb 0) (fx<= cnt 0)) nil
                  (sm90-init-smems (cdr ss) (put smap (ir/girsmem-name m) t)

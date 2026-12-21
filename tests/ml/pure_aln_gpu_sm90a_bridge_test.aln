@@ -1909,6 +1909,668 @@
 (def- flatten-checks ((groups (list (list (pair bool str)))) (acc (list (pair bool str)))) -> (list (pair bool str))
   (if (null groups) acc (flatten-checks (cdr groups) (append acc (car groups)))))
 
+;; Returns t iff kernel k passes verify-sm90a-kernel on sm_90a PTX 8.5.
+(def- ok-sm90a-p ((k ir/GirKernel)) -> bool
+  (eq (car (gv90/verify-sm90a-kernel k 'sm_90a 85)) 'ok))
+
+;; Returns t iff kernel k fails verify-sm90a-kernel with error containing sub.
+(def- err-sub-sm90a-p ((k ir/GirKernel) (sub str)) -> bool
+  (let ((r (gv90/verify-sm90a-kernel k 'sm_90a 85)))
+    (and (eq (car r) 'err) (has-sub-p (cdr r) sub))))
+
+;; Builds a canonical literal of scalar or packed GIR type ty (n=0 -> 1, n>0 -> 2).
+(def- ty-lit ((ty sym) (n i64)) -> any
+  (cond ((eq ty 'bool) (ir/e-lit 'bool (fx> n 0)))
+        ((eq ty 'f32) (ir/e-lit 'f32 (if (fx> n 0) 2.0 1.0)))
+        ((eq ty 'f64) (ir/e-lit 'f64 (if (fx> n 0) 2.0 1.0)))
+        ((eq ty 'f16) (ir/e-lit 'f16 (if (fx> n 0) 16384 15360)))
+        ((eq ty 'bf16) (ir/e-lit 'bf16 (if (fx> n 0) 16384 16256)))
+        (t (ir/e-lit ty (if (fx> n 0) 2 1)))))
+
+;; Builds a safe bijective 1-bit TMA multicast mask: 1 << (cluster_ctarank ^ k).
+(def- mk-safe-mc-u32 ((k i64)) -> any
+  (ir/e-binop 'u32 'shl (ir/e-lit 'u32 1)
+    (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (ir/e-lit 'u32 k))))
+
+;; Builds a Hopper TMA multicast kernel with optional cluster hints and entry/exit barriers.
+(def- mk-pos-tma-mcast ((with-hints bool) (with-entry bool) (with-exit bool) (mc-e any))
+      -> ir/GirKernel
+  (let* ((smems (list (ir/make-girsmem "tile" 'f16 512) (ir/make-girsmem "mb" 'u64 4)))
+         (p0 (if with-hints (list (ir/s-sm90a-hints 1 2) (ir/s-tma-param "tm"))
+               (list (ir/s-tma-param "tm"))))
+         (p1 (append p0 (mk-tma-init-seq 1)))
+         (p2 (if with-entry (append p1 (list (ir/s-cluster-arrive) (ir/s-cluster-wait))) p1))
+         (p3 (append p2
+               (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                  (ir/s-tma-load 2 "tile" (u0) "tm" (list (i0) (i0))
+                                                 "mb" (u0) 1024 mc-e)))
+                     (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-sync)
+                     (if-t0 (list (ir/s-mbar-inval "mb" (u0)))))))
+         (p4 (if with-exit (append p3 (list (ir/s-cluster-arrive) (ir/s-cluster-wait))) p3)))
+    (mk-k "k_tma_mcast" nil 128 smems p4)))
+
+;; Builds a valid Hopper WGMMA RS kernel using f16x2 or bf16x2 register arrays.
+(def- mk-pos-packed-ra-wgmma ((name str) (d-ty sym) (ab-ty sym) (ra-ty sym)) -> ir/GirKernel
+  (let* ((sm-b (ir/make-girsmem "sb" ab-ty 2048))
+         (acc-ty (if (eq d-ty 'f16) 'f16x2 'f32))
+         (acc-n (if (eq d-ty 'f16) 2 4))
+         (z-acc (if (eq d-ty 'f16) (ir/e-lit 'f16x2 0) (ir/e-lit 'f32 0.0)))
+         (acc-nms (if (eq d-ty 'f16) (list "acc_0" "acc_1")
+                    (list "acc_0" "acc_1" "acc_2" "acc_3")))
+         (acc-sets (if (eq d-ty 'f16)
+                     (list (ir/s-reg-array-set "acc" acc-ty (i0) z-acc)
+                           (ir/s-reg-array-set "acc" acc-ty (i32 1) z-acc))
+                     (list (ir/s-reg-array-set "acc" acc-ty (i0) z-acc)
+                           (ir/s-reg-array-set "acc" acc-ty (i32 1) z-acc)
+                           (ir/s-reg-array-set "acc" acc-ty (i32 2) z-acc)
+                           (ir/s-reg-array-set "acc" acc-ty (i32 3) z-acc)))))
+    (mk-k name nil 128 (list sm-b)
+      (append (list (ir/s-reg-array "acc" acc-ty acc-n) (ir/s-reg-array "ra" ra-ty 4))
+        (append acc-sets
+          (list (ir/s-reg-array-set "ra" ra-ty (i0) (ir/e-lit ra-ty 0))
+                (ir/s-reg-array-set "ra" ra-ty (i32 1) (ir/e-lit ra-ty 0))
+                (ir/s-reg-array-set "ra" ra-ty (i32 2) (ir/e-lit ra-ty 0))
+                (ir/s-reg-array-set "ra" ra-ty (i32 3) (ir/e-lit ra-ty 0))
+                (ir/s-wgmma-fence)
+                (ir/s-wgmma-mma-async 'rs 'm64n8k16 d-ty ab-ty ab-ty acc-nms
+                  (list "ra_0" "ra_1" "ra_2" "ra_3")
+                  (ir/e-wgmma-desc "sb" (u0) 256 256 'sw32) 1 1 1 0 0)
+                (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))))
+
+;; Builds a valid Hopper 16-bit & typed-memory kernel verifying PTX 8.5 ops & NaN parity.
+(def- mk-pos-16bit-ops-parity () -> ir/GirKernel
+  (let* ((p-u (ir/make-girparam "out_u" 'slice-mut 'u32))
+         (p-in (ir/make-girparam "in_f" 'slice-ro 'f32))
+         (h1 (ir/e-lit 'f16 15360)) (h2 (ir/e-lit 'f16 16384))
+         (b1 (ir/e-lit 'bf16 16256)) (b2 (ir/e-lit 'bf16 16384)))
+    (mk-k "k_pos_16bit_ops_parity" (list p-u p-in) 128 nil
+      (list (ir/s-nanosleep (ir/e-lit 'u32 8))
+            (ir/s-let "a" 'u16 (ir/e-lit 'u16 15))
+            (ir/s-let "bn" 'u16 (ir/e-unop 'u16 'bit-not (ir/e-var 'u16 "a")))
+            (ir/s-let "ba" 'u16 (ir/e-binop 'u16 'bit-and (ir/e-var 'u16 "a")
+                                            (ir/e-var 'u16 "bn")))
+            (ir/s-let "un" 'u16 (ir/e-unop 'u16 'neg (ir/e-var 'u16 "a")))
+            (ir/s-let "ua" 'u16 (ir/e-unop 'u16 'abs (ir/e-var 'u16 "un")))
+            (ir/s-let "hm" 'f16 (ir/e-binop 'f16 'mul h1 h2))
+            (ir/s-let "bm" 'bf16 (ir/e-binop 'bf16 'mul b1 b2))
+            (ir/s-let "hn" 'bool (ir/e-binop 'bool 'ne h1 h2))
+            (ir/s-let "bn2" 'bool (ir/e-binop 'bool 'ne b1 b2))
+            (ir/s-let "hmn" 'f16 (ir/e-binop 'f16 'min h1 h2))
+            (ir/s-let "bmx" 'bf16 (ir/e-binop 'bf16 'max b1 b2))
+            (ir/s-let "hf" 'f16 (ir/e-fma 'f16 h1 h2 h1))
+            (ir/s-let "bf" 'bf16 (ir/e-fma 'bf16 b1 b2 b1))
+            (ir/s-let "cu1" 'bool (ir/e-binop 'bool 'lt (ir/e-coord 'tid-x) (u32 10)))
+            (ir/s-let "cu2" 'bool (ir/e-binop 'bool 'lt (u32 10) (ir/e-coord 'tid-x)))
+            (ir/s-let "lf" 'f32 (ir/e-load-global 'f32 "in_f" (i0)))
+            (ir/s-let "lm" 'f32 (ir/e-ld-mem 'f32 'relaxed 'gpu "in_f" (i0)))
+            (ir/s-st-mem 'relaxed 'gpu 'u32 "out_u" (i0) (u32 7))
+            (ir/s-let "oa" 'u32 (ir/e-atomic-add 'u32 "out_u" (i0) (u32 1)))
+            (ir/s-let "om" 'u32 (ir/e-atom-mem 'u32 'relaxed 'gpu 'add "out_u" (i0)
+                                               (u32 1)))))))
+
+;; Returns t iff symbol x is in list xs.
+(def- sym-in-l ((x sym) (xs (list sym))) -> bool
+  (cond ((null xs) nil) ((eq x (car xs)) t) (t (sym-in-l x (cdr xs)))))
+
+;; Checks one unary op across all candidate types (admitted, forbidden, wrong dst/src).
+(def- check-unop-one ((op sym) (good (list sym)) (dst-ovr any) (all (list sym))) -> bool
+  (cond
+    ((null all)
+     (let* ((s0 (car good))
+            (d0 (if (null dst-ovr) s0 dst-ovr))
+            (bad-d (if (eq d0 'f64) 'u64 'f64))
+            (bad-s (if (eq s0 'f64) 'u8 'f64))
+            (ns (ir/s-nanosleep (u32 4)))
+            (k-bd (mk-k "u_bd" nil 128 nil
+                    (list ns (ir/s-let "r" bad-d (ir/e-unop bad-d op (ty-lit s0 0))))))
+            (k-bs (mk-k "u_bs" nil 128 nil
+                    (list ns (ir/s-let "r" d0 (ir/e-unop d0 op (ty-lit bad-s 0)))))))
+       (and (rejected-sm90a-p k-bd) (rejected-sm90a-p k-bs))))
+    (t (let* ((ty (car all))
+              (d (if (null dst-ovr) ty dst-ovr))
+              (want (sym-in-l ty good))
+              (k (mk-k "u_m" nil 128 nil
+                   (list (ir/s-nanosleep (u32 4))
+                         (ir/s-let "r" d (ir/e-unop d op (ty-lit ty 0)))))))
+         (and (eq (ok-sm90a-p k) want)
+              (check-unop-one op good dst-ovr (cdr all)))))))
+
+;; Checks every row of sm90a-unop-ok-p across all types plus unknown op fallthrough.
+(def- check-unop-matrix () -> bool
+  (let* ((all '(bool u8 u16 s16 b16 f16 bf16 i32 s32 u32 b32 f32 i64 u64 b64 f64))
+         (neg-t '(u16 s16 f16 bf16 i32 s32 u32 f32 i64 u64 f64))
+         (bnot-t '(u16 s16 b16 i32 s32 u32 b32 i64 u64 b64))
+         (k-unk (mk-k "u_unk" nil 128 nil
+                  (list (ir/s-nanosleep (u32 4))
+                        (ir/s-let "r" 'f32 (ir/e-unop 'f32 'bogus-uop (ir/e-lit 'f32 1.0)))))))
+    (and (check-unop-one 'not '(bool) nil all)
+         (check-unop-one 'rsqrt-approx '(f32) nil all)
+         (check-unop-one 'exp2-approx '(f32) nil all)
+         (check-unop-one 'log2-approx '(f32) nil all)
+         (check-unop-one 'sqrt '(f32 f64) nil all)
+         (check-unop-one 'neg neg-t nil all)
+         (check-unop-one 'abs neg-t nil all)
+         (check-unop-one 'bit-not bnot-t nil all)
+         (check-unop-one 'f32-to-bf16-u32 '(f32) 'u32 all)
+         (check-unop-one 'f32-to-f16-u32 '(f32) 'u32 all)
+         (check-unop-one 'f16-u32-to-f32 '(u32 b32) 'f32 all)
+         (check-unop-one 'bf16-u32-to-f32 '(u32 b32) 'f32 all)
+         (rejected-sm90a-p k-unk))))
+
+;; Checks one binary op across all candidate types plus wrong result type.
+(def- check-binop-one ((op sym) (good (list sym)) (is-cmp bool) (all (list sym))) -> bool
+  (cond
+    ((null all)
+     (let* ((s0 (car good))
+            (bad-d
+              (cond
+                (is-cmp 'i32)
+                ((eq s0 'f64) 'u64)
+                (t 'f64)))
+            (k-bd (mk-k "b_bd" nil 128 nil
+                    (list (ir/s-nanosleep (u32 4))
+                          (ir/s-let "r" bad-d
+                            (ir/e-binop bad-d op (ty-lit s0 0) (ty-lit s0 1)))))))
+       (rejected-sm90a-p k-bd)))
+    (t (let* ((ty (car all))
+              (d (if is-cmp 'bool ty))
+              (want (sym-in-l ty good))
+              (k (mk-k "b_m" nil 128 nil
+                   (list (ir/s-nanosleep (u32 4))
+                         (ir/s-let "r" d
+                           (ir/e-binop d op (ty-lit ty 0) (ty-lit ty 1)))))))
+         (and (eq (ok-sm90a-p k) want)
+              (check-binop-one op good is-cmp (cdr all)))))))
+
+;; Checks every row of sm90a-binop-ok-p, i32/s32 parity, e-coord+u32, and unknown op.
+(def- check-binop-matrix () -> bool
+  (let* ((all '(bool u8 u16 s16 b16 f16 bf16 i32 s32 u32 b32 f32 i64 u64 b64 f64))
+         (num-t '(u16 s16 f16 bf16 i32 s32 u32 f32 i64 u64 f64))
+         (eq-t (cons 'bool num-t))
+         (div-t '(u16 s16 i32 s32 u32 f32 i64 u64 f64))
+         (rem-t '(u16 s16 i32 s32 u32 i64 u64))
+         (bit-t '(bool u16 s16 b16 i32 s32 u32 b32 i64 u64 b64))
+         (sh-t '(i32 s32 u32 b32 i64 u64 b64))
+         (ns (ir/s-nanosleep (u32 4)))
+         (k-is (mk-k "b_is" nil 128 nil
+                 (list ns (ir/s-let "r" 'i32 (ir/e-binop 'i32 'add (i32 1) (ir/e-lit 's32 2)))
+                       (ir/s-let "q" 's32 (ir/e-binop 's32 'add (ir/e-lit 's32 1) (i32 2))))))
+         (k-cu (mk-k "b_cu" nil 128 nil
+                 (list ns
+                       (ir/s-let "a" 'u32
+                         (ir/e-binop 'u32 'add (ir/e-coord 'tid-x) (u32 1)))
+                       (ir/s-let "b" 'u32
+                         (ir/e-binop 'u32 'add (u32 1) (ir/e-coord 'tid-x))))))
+         (k-unk (mk-k "b_unk" nil 128 nil
+                  (list ns (ir/s-let "r" 'i32 (ir/e-binop 'i32 'bogus-bop (i32 1) (i32 2)))))))
+    (and (check-binop-one 'eq eq-t t all) (check-binop-one 'ne eq-t t all)
+         (check-binop-one 'lt num-t t all) (check-binop-one 'le num-t t all)
+         (check-binop-one 'gt num-t t all) (check-binop-one 'ge num-t t all)
+         (check-binop-one 'add num-t nil all) (check-binop-one 'sub num-t nil all)
+         (check-binop-one 'mul num-t nil all) (check-binop-one 'min num-t nil all)
+         (check-binop-one 'max num-t nil all) (check-binop-one 'div div-t nil all)
+         (check-binop-one 'rem rem-t nil all) (check-binop-one 'div-ceil rem-t nil all)
+         (check-binop-one 'bit-and bit-t nil all) (check-binop-one 'bit-or bit-t nil all)
+         (check-binop-one 'bit-xor bit-t nil all) (check-binop-one 'shl sh-t nil all)
+         (check-binop-one 'shr sh-t nil all)
+         (ok-sm90a-p k-is) (ok-sm90a-p k-cu) (rejected-sm90a-p k-unk))))
+
+;; Checks reg-array types, TMA coord types, TMA mcast cast types, and intrinsic compat widths.
+(def- check-tma-and-compat-matrix () -> bool
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-t (ir/make-girsmem "tile" 'f16 512)) (sm-m (ir/make-girsmem "mb" 'u64 4))
+         (ra-ok '(f32 f64 i32 s32 u32 i64 u64 b32 b64 b16 u16 bool f16x2 bf16x2))
+         (ra-bad '(u8 s8 f16 bf16 bogus_ty))
+         (tc-ok '(i32 s32 u32 u16 s16 i64 u64 u8 s8 b32))
+         (tc-bad '(f32 f16 bool b64))
+         (mc-ok (list (ir/e-cast 'u16 'u32 (mk-safe-mc-u32 1))
+                      (ir/e-cast 'b16 'u16 (ir/e-cast 'u16 'u32 (mk-safe-mc-u32 1)))
+                      (mk-safe-mc-u32 1)
+                      (ir/e-cast 'i32 'u32 (mk-safe-mc-u32 1))
+                      (ir/e-cast 's32 'u32 (mk-safe-mc-u32 1))
+                      (ir/e-cast 'u64 'u32 (mk-safe-mc-u32 1))
+                      (ir/e-cast 'i64 'u32 (mk-safe-mc-u32 1))))
+         (mc-bad (list (ir/e-cast 'u8 'u32 (mk-safe-mc-u32 1))
+                       (ir/e-cast 's8 'u32 (mk-safe-mc-u32 1))
+                       (ir/e-cast 'f32 'u32 (mk-safe-mc-u32 1))
+                       (ir/e-cast 'b32 'u32 (mk-safe-mc-u32 1))
+                       (ir/e-cast 'bool 'u32 (mk-safe-mc-u32 1))))
+         (k-compat-ok
+           (mk-k "k_compat_ok" (list p-out) 128 (list sm-t sm-m)
+             (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+               (list (ir/s-cluster-arrive) (ir/s-cluster-wait)
+                     (ir/s-let "c1" 'i32 (ir/e-coord 'tid-x))
+                     (ir/s-let "c2" 's32 (ir/e-coord 'tid-x))
+                     (ir/s-let "c3" 'u32 (ir/e-coord 'tid-x))
+                     (ir/s-let "l1" 'i64 (ir/e-slice-len "out"))
+                     (ir/s-let "l2" 'u64 (ir/e-slice-len "out"))
+                     (ir/s-let "d1" 'u64 (ir/e-wgmma-desc "tile" (u0) 128 128 'none))
+                     (ir/s-let "d2" 'i64 (ir/e-wgmma-desc "tile" (u0) 128 128 'none))
+                     (ir/s-let "d3" 'b64 (ir/e-wgmma-desc "tile" (u0) 128 128 'none))
+                     (ir/s-let "e1" 'bool (ir/e-elect-sync (u32 4294967295)))
+                     (ir/s-let "pr" 'u32 (ir/e-binop 'u32 'bit-xor
+                                           (ir/e-coord 'cluster-ctarank) (u32 1)))
+                     (ir/s-let "m1" 'u32 (ir/e-mapa-cluster "tile" (u0) (ir/e-var 'u32 "pr")))
+                     (ir/s-let "m2" 'i32 (ir/e-mapa-cluster "tile" (u0) (ir/e-var 'u32 "pr")))
+                     (ir/s-let "m3" 's32 (ir/e-mapa-cluster "tile" (u0) (ir/e-var 'u32 "pr")))
+                     (if-t0 (list (ir/s-mbar-inval "mb" (u0))))
+                     (ir/s-cluster-arrive) (ir/s-cluster-wait)))))
+         (k-desc-bad (mk-k "k_desc_b" nil 128 (list sm-t)
+                       (list (ir/s-let "d" 'u32 (ir/e-wgmma-desc "tile" (u0) 128 128 'none)))))
+         (k-el-bad (mk-k "k_el_b" nil 128 nil
+                     (list (ir/s-let "e" 'u32 (ir/e-elect-sync (u32 4294967295))))))
+         (k-mp-bad (mk-k "k_mp_b" nil 128 (list sm-t sm-m)
+                     (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+                       (list (ir/s-cluster-arrive) (ir/s-cluster-wait)
+                             (ir/s-let "pr" 'u32 (ir/e-binop 'u32 'bit-xor
+                                                   (ir/e-coord 'cluster-ctarank) (u32 1)))
+                             (ir/s-let "m" 'u64
+                               (ir/e-mapa-cluster "tile" (u0) (ir/e-var 'u32 "pr")))
+                             (if-t0 (list (ir/s-mbar-inval "mb" (u0))))
+                             (ir/s-cluster-arrive) (ir/s-cluster-wait))))))
+    (and (ok-sm90a-p k-compat-ok) (rejected-sm90a-p k-desc-bad)
+         (rejected-sm90a-p k-el-bad) (rejected-sm90a-p k-mp-bad)
+         (check-ra-tys-go ra-ok t) (check-ra-tys-go ra-bad nil)
+         (check-tc-tys-go tc-ok t) (check-tc-tys-go tc-bad nil)
+         (check-mc-exprs-go mc-ok t) (check-mc-exprs-go mc-bad nil))))
+
+;; Helper: verifies s-reg-array acceptance/rejection for each type in tys.
+(def- check-ra-tys-go ((tys (list sym)) (want bool)) -> bool
+  (if (null tys) t
+    (let ((k (mk-k "ra_t" nil 128 nil
+               (list (ir/s-nanosleep (u32 4)) (ir/s-reg-array "ra" (car tys) 1)))))
+      (and (eq (ok-sm90a-p k) want) (check-ra-tys-go (cdr tys) want)))))
+
+;; Helper: verifies s-tma-load coordinate type acceptance/rejection for each type in tys.
+(def- check-tc-tys-go ((tys (list sym)) (want bool)) -> bool
+  (if (null tys) t
+    (let ((k (mk-k "tc_t" nil 128
+               (list (ir/make-girsmem "tile" 'f16 512) (ir/make-girsmem "mb" 'u64 4))
+               (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                 (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                    (ir/s-tma-load 2 "tile" (u0) "tm"
+                                      (list (ty-lit (car tys) 0) (i0))
+                                      "mb" (u0) 1024 nil)))
+                       (mbar-end0))))))
+      (and (eq (ok-sm90a-p k) want) (check-tc-tys-go (cdr tys) want)))))
+
+;; Helper: verifies TMA multicast mask expression acceptance/rejection for each expr in es.
+(def- check-mc-exprs-go ((es (list any)) (want bool)) -> bool
+  (if (null es) t
+    (and (eq (ok-sm90a-p (mk-pos-tma-mcast t t t (car es))) want)
+         (check-mc-exprs-go (cdr es) want))))
+
+;; Helper: verifies forged intrinsic node rejections across binop/unop/let/tma/load sites.
+(def- check-forged-intrinsics () -> bool
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-t (ir/make-girsmem "tile" 'f16 512)) (sm-m (ir/make-girsmem "mb" 'u64 4))
+         (ns (ir/s-nanosleep (u32 4)))
+         (fc (list 'e-coord 'u64 'tid-x))
+         (fs (list 'e-slice-len 'i32 "out"))
+         (fd (list 'e-wgmma-desc 'i32 "tile" (u0) 128 128 'none))
+         (fe (list 'e-elect-sync 'i32 (u32 4294967295)))
+         (fm (list 'e-mapa-cluster 'u64 "tile" (u0) (ir/e-var 'u32 "pr")))
+         (k-bc1 (mk-k "f_bc1" nil 128 nil
+                  (list ns (ir/s-let "x" 'u64 (ir/e-binop 'u64 'add fc (ir/e-lit 'u64 1))))))
+         (k-bc2 (mk-k "f_bc2" nil 128 nil
+                  (list ns (ir/s-let "x" 'u64 (ir/e-binop 'u64 'add (ir/e-lit 'u64 1) fc)))))
+         (k-bs (mk-k "f_bs" (list p-out) 128 nil
+                 (list ns (ir/s-let "x" 'i32 (ir/e-binop 'i32 'add fs (i32 1))))))
+         (k-us (mk-k "f_us" (list p-out) 128 nil
+                 (list ns (ir/s-let "x" 'i32 (ir/e-unop 'i32 'neg fs)))))
+         (k-lc (mk-k "f_lc" nil 128 nil (list ns (ir/s-let "x" 'i32 fc))))
+         (k-ld (mk-k "f_ld" (list p-out) 128 nil
+                 (list ns (ir/s-let "v" 'f32 (ir/e-load-global 'f32 "out" fc)))))
+         (k-td (mk-k "f_td" nil 128 (list sm-t) (list ns (ir/s-let "d" 'u64 fd))))
+         (k-te (mk-k "f_te" nil 128 nil (list ns (ir/s-let "e" 'i32 fe))))
+         (k-tm (mk-k "f_tm" nil 128 (list sm-t sm-m)
+                 (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+                   (list (ir/s-cluster-arrive) (ir/s-cluster-wait)
+                         (ir/s-let "pr" 'u32 (ir/e-binop 'u32 'bit-xor
+                                               (ir/e-coord 'cluster-ctarank) (u32 1)))
+                         (ir/s-let "m" 'u32 fm)
+                         (if-t0 (list (ir/s-mbar-inval "mb" (u0))))
+                         (ir/s-cluster-arrive) (ir/s-cluster-wait)))))
+         (k-tc (mk-k "f_tc" nil 128 (list sm-t sm-m)
+                 (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                   (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                      (ir/s-tma-load 2 "tile" (u0) "tm" (list fc (i0))
+                                                     "mb" (u0) 1024 nil)))
+                         (mbar-end0))))))
+    (and (err-sub-sm90a-p k-bc1 "in e-binop") (err-sub-sm90a-p k-bc2 "in e-binop")
+         (err-sub-sm90a-p k-bs "in e-binop") (err-sub-sm90a-p k-us "in e-unop")
+         (err-sub-sm90a-p k-lc "value type mismatch") (err-sub-sm90a-p k-ld "in e-coord")
+         (err-sub-sm90a-p k-td "value type mismatch")
+         (err-sub-sm90a-p k-te "value type mismatch")
+         (err-sub-sm90a-p k-tm "value type mismatch")
+         (err-sub-sm90a-p k-tc "TMA load coordinates"))))
+
+;; Builds a valid Hopper kernel combining TMA multicast + non-mcast TMA load + RS WGMMA.
+(def- mk-pos-tma-mcast-wgmma () -> ir/GirKernel
+  (let* ((smems (list (ir/make-girsmem "tile" 'f16 512)
+                      (ir/make-girsmem "sb" 'f16 2048)
+                      (ir/make-girsmem "mb" 'u64 4)))
+         (pre (append (list (ir/s-sm90a-hints 1 2) (ir/s-tma-param "tm"))
+                      (mk-tma-init-seq 1))))
+    (mk-k "k_tma_mcast_wgmma" nil 128 smems
+      (append pre
+        (list (ir/s-cluster-arrive) (ir/s-cluster-wait)
+              (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                           (ir/s-tma-load 2 "tile" (u0) "tm" (list (i0) (i0))
+                                          "mb" (u0) 512 (mk-safe-mc-u32 1))
+                           (ir/s-tma-load 2 "tile" (u32 512) "tm" (list (i0) (i0))
+                                          "mb" (u0) 512 nil)))
+              (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-sync)
+              (ir/s-reg-array "acc" 'f16x2 2) (ir/s-reg-array "ra" 'f16x2 4)
+              (ir/s-reg-array-set "acc" 'f16x2 (i0) (ir/e-lit 'f16x2 0))
+              (ir/s-reg-array-set "acc" 'f16x2 (i32 1) (ir/e-lit 'f16x2 0))
+              (ir/s-reg-array-set "ra" 'f16x2 (i0) (ir/e-lit 'f16x2 0))
+              (ir/s-reg-array-set "ra" 'f16x2 (i32 1) (ir/e-lit 'f16x2 0))
+              (ir/s-reg-array-set "ra" 'f16x2 (i32 2) (ir/e-lit 'f16x2 0))
+              (ir/s-reg-array-set "ra" 'f16x2 (i32 3) (ir/e-lit 'f16x2 0))
+              (ir/s-wgmma-fence)
+              (ir/s-wgmma-mma-async 'rs 'm64n8k16 'f16 'f16 'f16 (list "acc_0" "acc_1")
+                (list "ra_0" "ra_1" "ra_2" "ra_3")
+                (ir/e-wgmma-desc "sb" (u0) 256 256 'sw32) 1 1 1 0 0)
+              (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+              (if-t0 (list (ir/s-mbar-inval "mb" (u0))))
+              (ir/s-cluster-arrive) (ir/s-cluster-wait))))))
+
+;; Returns t iff Oracle 2 fails on ptx with an error message containing sub.
+(def- o2-err-sub-p ((ptx str) (sub str)) -> bool
+  (let ((r (gv90/verify-lowered-sm90a-ptx ptx)))
+    (and (eq (car r) 'err) (has-sub-p (cdr r) sub))))
+
+;; Helper: verifies M90 TMA multicast cluster soundness, unsafe masks, and Oracle 2 rules.
+(def- check-m90-mcast ((ptx-mc str) (ptx-mw str) (ptx-k4 str)) -> bool
+  (let* ((mc-ok (mk-safe-mc-u32 1))
+         (k-mc-no-h (mk-pos-tma-mcast nil nil nil mc-ok))
+         (k-mc-no-en (mk-pos-tma-mcast t nil t mc-ok))
+         (k-mc-no-ex (mk-pos-tma-mcast t t nil mc-ok))
+         (mc-pre (cons (ir/s-sm90a-hints 1 2)
+                       (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))))
+         (k-mc-div
+           (mk-k "m90_mc_div" nil 128
+             (list (ir/make-girsmem "tile" 'f16 512) (ir/make-girsmem "mb" 'u64 4))
+             (append mc-pre
+               (list (ir/s-cluster-arrive) (ir/s-cluster-wait)
+                     (ir/s-if (ir/e-binop 'bool 'eq (ir/e-coord 'cluster-ctarank) (u0))
+                       (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                          (ir/s-tma-load 2 "tile" (u0) "tm" (list (i0) (i0))
+                                                         "mb" (u0) 1024 mc-ok))))
+                       (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                          (ir/s-tma-load 2 "tile" (u0) "tm" (list (i0) (i0))
+                                                         "mb" (u0) 1024 nil))))
+                       t)
+                     (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-sync)
+                     (if-t0 (list (ir/s-mbar-inval "mb" (u0))))
+                     (ir/s-cluster-arrive) (ir/s-cluster-wait)))))
+         (bad-mcs
+           (list (ir/e-lit 'u16 0) (ir/e-lit 'u16 2) (ir/e-lit 'u16 3)
+                 (ir/e-lit 'u16 65535) (ir/e-coord 'tid-x) (ir/e-coord 'cluster-ctarank)
+                 (ir/e-wgmma-desc "tile" (u0) 128 128 'none) (ir/e-lit 'f32 1.0)
+                 (ir/e-binop 'u32 'shl (u32 3)
+                   (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (u32 1)))
+                 (mk-safe-mc-u32 2) (mk-safe-mc-u32 0)
+                 (ir/e-binop 'u32 'shr (u32 1)
+                   (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (u32 1)))
+                 (list 'e-binop 'u32 'shl) 42))
+         (ptx-no-rc (replace-first ptx-mc ".reqnctapercluster 2, 1, 1" ""))
+         (ptx-rc1 (replace-first ptx-mc ".reqnctapercluster 2, 1, 1"
+                                 ".reqnctapercluster 1, 1, 1"))
+         (ptx-rc1025 (replace-first ptx-mc ".reqnctapercluster 2, 1, 1"
+                                    ".reqnctapercluster 1025, 1, 1"))
+         (ptx-rc17 (replace-first ptx-mc ".reqnctapercluster 2, 1, 1"
+                                  ".reqnctapercluster 17, 1, 1"))
+         (ptx-bad-op (replace-first ptx-mc ".multicast::cluster" ""))
+         (ptx-3op-mc (replace-first ptx-k4 ".mbarrier::complete_tx::bytes ["
+                       ".mbarrier::complete_tx::bytes.multicast::cluster ["))
+         (ptx-st-mc
+           (replace-first
+             (replace-first ptx-k4 ".reqntid 128, 1, 1"
+                            ".reqntid 128, 1, 1\n.reqnctapercluster 2, 1, 1")
+             ".shared::cta.bulk_group ["
+             ".shared::cta.multicast::cluster.bulk_group ["))
+         (ptx-mw-norc (replace-first ptx-mw ".reqnctapercluster 2, 1, 1" "")))
+    (and (rejected-sm90a-p k-mc-no-h) (rejected-sm90a-p k-mc-no-en)
+         (rejected-sm90a-p k-mc-no-ex) (rejected-sm90a-p k-mc-div)
+         (check-mc-exprs-go bad-mcs nil)
+         (o2-err-sub-p ptx-no-rc ".reqnctapercluster >= 2")
+         (o2-err-sub-p ptx-rc1 ".reqnctapercluster >= 2")
+         (o2-err-sub-p ptx-rc1025 "invalid .reqnctapercluster")
+         (o2-err-sub-p ptx-rc17 "invalid .reqnctapercluster")
+         (o2-err-sub-p ptx-bad-op "operand count mismatches")
+         (o2-err-sub-p ptx-3op-mc "operand count mismatches")
+         (o2-err-sub-p ptx-st-mc "no multicast")
+         (o2-err-sub-p ptx-mw-norc ".reqnctapercluster >= 2"))))
+
+;; Collects negative mutants M90-M92 (TMA multicast soundness/O2, MED-3 typing, op legality).
+(def- collect-mutants-m90-m92 ((ptx-mc str) (ptx-mw str) (ptx-k4 str))
+      -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (p-u32 (ir/make-girparam "out_u" 'slice-mut 'u32))
+         (p-sc (ir/make-girparam "n" 'scalar 'i32))
+         (ns (ir/s-nanosleep (u32 8)))
+         (k-set-u64 (mk-k "m91_set_u64" nil 128 nil
+                      (list ns (ir/s-let "x" 'f32 (ir/e-lit 'f32 1.0))
+                            (ir/s-set "x" 'u64 (ir/e-lit 'u64 42)))))
+         (k-set-bool (mk-k "m91_set_bool" nil 128 nil
+                       (list ns (ir/s-let "x" 'f32 (ir/e-lit 'f32 1.0))
+                             (ir/s-set "x" 'bool (ir/e-lit 'bool t)))))
+         (k-evar-u (mk-k "m91_evar_u" nil 128 nil
+                     (list ns (ir/s-let "y" 'f32 (ir/e-var 'f32 "undef")))))
+         (k-evar-b (mk-k "m91_evar_b" nil 128 nil
+                     (list ns (ir/s-let "x" 'f32 (ir/e-lit 'f32 1.0))
+                           (ir/s-let "y" 'u64 (ir/e-var 'u64 "x")))))
+         (k-coord-u64 (mk-k "m91_coord_u64" nil 128 nil
+                        (list ns (ir/s-let "x" 'u64 (ir/e-coord 'tid-x)))))
+         (k-slen-i32 (mk-k "m91_slen_i32" (list p-out) 128 nil
+                       (list ns (ir/s-let "n" 'i32 (ir/e-slice-len "out")))))
+         (k-stm-u (mk-k "m91_stm_u" (list p-u32) 128 nil
+                    (list ns (ir/s-st-mem 'relaxed 'gpu 'u32 "out_u" (i0)
+                                          (ir/e-lit 'u64 4294967297)))))
+         (k-stm-f (mk-k "m91_stm_f" (list p-out) 128 nil
+                    (list ns (ir/s-st-mem 'relaxed 'gpu 'f32 "out" (i0) (ir/e-lit 'u64 1)))))
+         (k-stm-sl (mk-k "m91_stm_sl" (list p-out) 128 nil
+                     (list ns (ir/s-st-mem 'relaxed 'gpu 'u64 "out" (i0) (ir/e-lit 'u64 1)))))
+         (k-aa-v (mk-k "m91_aa_v" (list p-u32) 128 nil
+                   (list ns (ir/s-let "r" 'u32
+                              (ir/e-atomic-add 'u32 "out_u" (i0) (ir/e-lit 'u64 1))))))
+         (k-aa-s (mk-k "m91_aa_s" (list p-out) 128 nil
+                   (list ns (ir/s-let "r" 'u32 (ir/e-atomic-add 'u32 "out" (i0) (u32 1))))))
+         (k-am-v (mk-k "m91_am_v" (list p-u32) 128 nil
+                   (list ns (ir/s-let "r" 'u32
+                              (ir/e-atom-mem 'u32 'relaxed 'gpu 'add "out_u" (i0)
+                                             (ir/e-lit 'u64 1))))))
+         (k-am-s (mk-k "m91_am_s" (list p-out) 128 nil
+                   (list ns (ir/s-let "r" 'u32
+                              (ir/e-atom-mem 'u32 'relaxed 'gpu 'add "out" (i0) (u32 1))))))
+         (k-stg-s (mk-k "m91_stg_s" (list p-out) 128 nil
+                    (list ns (ir/s-store-global "out" 'u64 (i0) (ir/e-lit 'u64 1)))))
+         (k-aav-v (mk-k "m91_aav_v" (list p-u32) 128 nil
+                    (list ns (ir/s-atomic-add-void "out_u" 'u32 (i0) (ir/e-lit 'u64 1)))))
+         (k-ldg-s (mk-k "m91_ldg_s" (list p-out) 128 nil
+                    (list ns (ir/s-let "v" 'u64 (ir/e-load-global 'u64 "out" (i0))))))
+         (k-ldg-sc (mk-k "m91_ldg_sc" (list p-sc) 128 nil
+                     (list ns (ir/s-let "v" 'i32 (ir/e-load-global 'i32 "n" (i0))))))
+         (k-ldm-s (mk-k "m91_ldm_s" (list p-out) 128 nil
+                    (list ns (ir/s-let "v" 'u64 (ir/e-ld-mem 'u64 'relaxed 'gpu "out" (i0))))))
+         (k-cast-b (mk-k "m91_cast_b" nil 128 nil
+                     (list ns (ir/s-let "v" 'f32
+                                (ir/e-cast 'f32 'u32 (ir/e-lit 'u64 1)))))))
+    (list
+      (cons (check-m90-mcast ptx-mc ptx-mw ptx-k4)
+            "Mutant M90: TMA multicast unsafe masks, cluster CF, & O2 cluster rules rejected")
+      (cons (and (rejected-sm90a-p k-set-u64) (rejected-sm90a-p k-set-bool)
+                 (rejected-sm90a-p k-evar-u) (rejected-sm90a-p k-evar-b)
+                 (rejected-sm90a-p k-coord-u64) (rejected-sm90a-p k-slen-i32)
+                 (rejected-sm90a-p k-stm-u) (rejected-sm90a-p k-stm-f)
+                 (rejected-sm90a-p k-stm-sl) (rejected-sm90a-p k-aa-v)
+                 (rejected-sm90a-p k-aa-s) (rejected-sm90a-p k-am-v)
+                 (rejected-sm90a-p k-am-s) (rejected-sm90a-p k-stg-s)
+                 (rejected-sm90a-p k-aav-v) (rejected-sm90a-p k-ldg-s)
+                 (rejected-sm90a-p k-ldg-sc) (rejected-sm90a-p k-ldm-s)
+                 (rejected-sm90a-p k-cast-b) (check-forged-intrinsics))
+            "Mutant M91: s-set/e-var/s-st-mem/atomic/slice/cast & forged node types rejected")
+      (cons (and (check-unop-matrix) (check-binop-matrix))
+            "Mutant M92: full PTX 8.5 unop/binop legality matrix & i32/s32/e-coord parity"))))
+
+;; Collects negative mutants M93-M96 (fma/select/if/while/store/reg-array/TMA/tile-bytes).
+(def- collect-mutants-m93-m96 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-f (ir/make-girsmem "sm" 'f32 64))
+         (ns4 (list (ir/s-nanosleep (u32 4))))
+         (ns8 (ir/s-nanosleep (u32 8)))
+         (f1 (ir/e-lit 'f32 1.0)) (f2 (ir/e-lit 'f32 2.0)) (f3 (ir/e-lit 'f32 3.0))
+         (k-fma-ok (mk-k "m93_fma_ok" nil 128 nil
+                     (list ns8 (ir/s-let "a" 'f16 (ir/e-fma 'f16 (ty-lit 'f16 0)
+                                                    (ty-lit 'f16 1) (ty-lit 'f16 0)))
+                           (ir/s-let "b" 'bf16 (ir/e-fma 'bf16 (ty-lit 'bf16 0)
+                                                 (ty-lit 'bf16 1) (ty-lit 'bf16 0)))
+                           (ir/s-let "c" 'f32 (ir/e-fma 'f32 f1 f2 f3))
+                           (ir/s-let "d" 'f64 (ir/e-fma 'f64 (ty-lit 'f64 0)
+                                                (ty-lit 'f64 1) (ty-lit 'f64 0))))))
+         (k-fma-i32 (mk-k "m93_fma_i" nil 128 nil
+                      (list ns8 (ir/s-let "x" 'i32 (ir/e-fma 'i32 (i32 1) (i32 2) (i32 3))))))
+         (k-fma-a (mk-k "m93_fma_a" nil 128 nil
+                    (list ns8 (ir/s-let "x" 'f32 (ir/e-fma 'f32 (i32 1) f2 f3)))))
+         (k-fma-b (mk-k "m93_fma_b" nil 128 nil
+                    (list ns8 (ir/s-let "x" 'f32 (ir/e-fma 'f32 f1 (i32 2) f3)))))
+         (k-fma-c (mk-k "m93_fma_c" nil 128 nil
+                    (list ns8 (ir/s-let "x" 'f32 (ir/e-fma 'f32 f1 f2 (i32 3))))))
+         (bt (ir/e-lit 'bool t))
+         (k-sel-ok (mk-k "m93_sel_ok" nil 128 nil
+                     (list ns8 (ir/s-let "x" 'f32 (ir/e-select 'f32 bt f2 f3)))))
+         (k-sel-c (mk-k "m93_sel_c" nil 128 nil
+                    (list ns8 (ir/s-let "x" 'f32 (ir/e-select 'f32 (i32 1) f2 f3)))))
+         (k-sel-a (mk-k "m93_sel_a" nil 128 nil
+                    (list ns8 (ir/s-let "x" 'f32 (ir/e-select 'f32 bt (i32 1) f3)))))
+         (k-sel-b (mk-k "m93_sel_b" nil 128 nil
+                    (list ns8 (ir/s-let "x" 'f32 (ir/e-select 'f32 bt f2 (i32 1))))))
+         (k-if-f32 (mk-k "m93_if_f32" nil 128 nil (list ns8 (ir/s-if f1 ns4 nil t))))
+         (k-wh-f32 (mk-k "m93_wh_f32" nil 128 nil (list ns8 (ir/s-while f1 ns4 t))))
+         (k-stg (mk-k "m94_stg_ty" (list p-out) 128 nil
+                  (list ns8 (ir/s-store-global "out" 'f32 (i0) (ir/e-lit 'u64 42)))))
+         (k-sts (mk-k "m94_sts_ty" nil 128 (list sm-f)
+                  (list ns8 (ir/s-store-shared "sm" 'f32 (i0) (ir/e-lit 'u64 42)))))
+         (k-ra-s1 (mk-k "m94_ra_s1" nil 128 nil
+                    (list ns8 (ir/s-reg-array "ra" 'f32 4)
+                          (ir/s-reg-array-set "ra" 'f32 (i0) (ir/e-lit 'u64 9)))))
+         (k-ra-s2 (mk-k "m94_ra_s2" nil 128 nil
+                    (list ns8 (ir/s-reg-array "ra" 'f32 4)
+                          (ir/s-reg-array-set "ra" 'u64 (i0) f1))))
+         (k-ra-g (mk-k "m94_ra_get" nil 128 nil
+                   (list ns8 (ir/s-reg-array "ra" 'f32 4)
+                         (ir/s-let "y" 'u64 (ir/e-reg-array-get 'u64 "ra" (i0))))))
+         (k-ra-256 (mk-k "m94_ra_256" nil 128 nil (list ns8 (ir/s-reg-array "ra" 'f32 256))))
+         (k-ra-257 (mk-k "m94_ra_257" nil 128 nil (list ns8 (ir/s-reg-array "ra" 'f32 257))))
+         (k-dup-sm (mk-k "m94_dup_sm" nil 128
+                     (list (ir/make-girsmem "b" 'u8 16) (ir/make-girsmem "b" 'u8 2048))
+                     (list ns8)))
+         (k-tma-st-c
+           (mk-k "m95_tma_st_c" nil 128 (list (ir/make-girsmem "tile" 'f16 512))
+             (list (ir/s-tma-param "tm") (mk-is-t0)
+                   (if-t0 (list (ir/s-tma-store 2 "tm" (list f1 (i0)) "tile" (u0))
+                                (ir/s-tma-commit) (ir/s-tma-wait 0))))))
+         (k-el-la (mk-k "m95_log_and" nil 128 (list (ir/make-girsmem "mb" 'u64 4))
+                    (list (ir/s-let "el" 'bool (ir/e-elect-sync (u32 4294967295)))
+                          (ir/s-if (ir/e-binop 'bool 'log-and (tid-eq 0) (ir/e-var 'bool "el"))
+                            (list (ir/s-mbar-init "mb" (u0) 1) (ir/s-mbar-fence-init)
+                                  (ir/s-mbar-inval "mb" (u0))) nil nil))))
+         (tb1 (gb90/wgmma-tile-bytes 64 32 1 t 128 1024 'none))
+         (tb2 (gb90/wgmma-tile-bytes 64 8 4 t 256 128 'none))
+         (tb3 (gb90/wgmma-tile-bytes 16 32 1 t 128 1024 'none))
+         (tb4 (gb90/wgmma-tile-bytes 24 32 1 t 128 1024 'none))
+         (tb5 (gb90/wgmma-tile-bytes 64 8 2 t 128 1024 'none))
+         (tb6 (gb90/wgmma-tile-bytes 64 9 2 t 128 1024 'none))
+         (tb7 (gb90/wgmma-tile-bytes 64 8 2 t 128 1024 'sw32))
+         (tb8 (gb90/wgmma-tile-bytes 64 9 2 t 128 1024 'sw32)))
+    (list
+      (cons (and (ok-sm90a-p k-fma-ok) (rejected-sm90a-p k-fma-i32)
+                 (rejected-sm90a-p k-fma-a) (rejected-sm90a-p k-fma-b)
+                 (rejected-sm90a-p k-fma-c) (ok-sm90a-p k-sel-ok)
+                 (rejected-sm90a-p k-sel-c) (rejected-sm90a-p k-sel-a)
+                 (rejected-sm90a-p k-sel-b) (rejected-sm90a-p k-if-f32)
+                 (rejected-sm90a-p k-wh-f32))
+            "Mutant M93: e-fma/e-select operand & type parity and bool s-if/s-while enforced")
+      (cons (and (rejected-sm90a-p k-stg) (rejected-sm90a-p k-sts)
+                 (rejected-sm90a-p k-ra-s1) (rejected-sm90a-p k-ra-s2)
+                 (rejected-sm90a-p k-ra-g) (ok-sm90a-p k-ra-256)
+                 (rejected-sm90a-p k-ra-257) (rejected-sm90a-p k-dup-sm))
+            "Mutant M94: store/reg-array type & 256-cap checks & dup SMEM rejected")
+      (cons (and (check-tma-and-compat-matrix)
+                 (err-sub-sm90a-p k-tma-st-c "TMA store coordinates")
+                 (rejected-sm90a-p k-el-la))
+            "Mutant M95: reg-array/TMA coord/mcast/compat matrices & log-and verified")
+      (cons (and (eq (car tb1) 'ok) (fx= (cdr tb1) 3584)
+                 (eq (car tb2) 'ok) (fx= (cdr tb2) 3968)
+                 (eq (car tb3) 'ok) (fx= (cdr tb3) 3200)
+                 (eq (car tb4) 'ok) (fx= (cdr tb4) 3328)
+                 (eq (car tb5) 'ok) (fx= (cdr tb5) 1024)
+                 (eq (car tb6) 'ok) (fx= (cdr tb6) 2048)
+                 (eq (car tb7) 'ok) (fx= (cdr tb7) 1024)
+                 (eq (car tb8) 'ok) (fx= (cdr tb8) 1664))
+            "Mutant M96: MN wgmma-tile-bytes exact across eb=1/2/4, rows=16/24, kv=8/9"))))
+
+;; Collects Reg 12-14 positive kernels (safe TMA multicast, f16x2/bf16x2 RA, 16-bit parity).
+(def- collect-pos-sm90a-hardening ((ptx-k4 str))
+      -> (pair (list (pair bool str)) (list (pair str str)))
+  (let* ((k-mc (mk-pos-tma-mcast t t t (ir/e-cast 'u16 'u32 (mk-safe-mc-u32 1))))
+         (r-mc-v (gv90/verify-sm90a-kernel k-mc 'sm_90a 85))
+         (r-mc-e (pe/emit-ptx-sm90a k-mc 'sm_90a nil))
+         (ptx-mc (if (eq (car r-mc-e) 'ok) (cdr r-mc-e) ""))
+         (r-mc-o2 (if (fx> (len ptx-mc) 0) (gv90/verify-lowered-sm90a-ptx ptx-mc)
+                    (cons 'err "emit")))
+         (k-mw (mk-pos-tma-mcast-wgmma))
+         (r-mw-e (pe/emit-ptx-sm90a k-mw 'sm_90a nil))
+         (ptx-mw (if (eq (car r-mw-e) 'ok) (cdr r-mw-e) ""))
+         (r-mw-o2 (if (fx> (len ptx-mw) 0) (gv90/verify-lowered-sm90a-ptx ptx-mw)
+                    (cons 'err "emit")))
+         (ptx-rc16 (replace-first ptx-mc ".reqnctapercluster 2, 1, 1"
+                                  ".reqnctapercluster 16, 1, 1"))
+         (ptx-nomc-rc1 (replace-first ptx-k4 ".reqntid 128, 1, 1"
+                                      ".reqntid 128, 1, 1\n.reqnctapercluster 1, 1, 1"))
+         (k-f16ra (mk-pos-packed-ra-wgmma "k_pos_f16x2_ra_wgmma" 'f16 'f16 'f16x2))
+         (r-f16-e (pe/emit-ptx-sm90a k-f16ra 'sm_90a nil))
+         (ptx-f16 (if (eq (car r-f16-e) 'ok) (cdr r-f16-e) ""))
+         (r-f16-o2 (if (fx> (len ptx-f16) 0) (gv90/verify-lowered-sm90a-ptx ptx-f16)
+                     (cons 'err "emit")))
+         (k-bf16ra (mk-pos-packed-ra-wgmma "k_pos_bf16x2_ra_wgmma" 'f32 'bf16 'bf16x2))
+         (r-bf16-e (pe/emit-ptx-sm90a k-bf16ra 'sm_90a nil))
+         (ptx-bf16 (if (eq (car r-bf16-e) 'ok) (cdr r-bf16-e) ""))
+         (r-bf16-o2 (if (fx> (len ptx-bf16) 0) (gv90/verify-lowered-sm90a-ptx ptx-bf16)
+                      (cons 'err "emit")))
+         (k-16b (mk-pos-16bit-ops-parity))
+         (r-16b-e (pe/emit-ptx-sm90a k-16b 'sm_90a nil))
+         (ptx-16b (if (eq (car r-16b-e) 'ok) (cdr r-16b-e) ""))
+         (r-16b-o2 (if (fx> (len ptx-16b) 0) (gv90/verify-lowered-sm90a-ptx ptx-16b)
+                     (cons 'err "emit"))))
+    (cons
+      (list
+        (cons (and (eq (car r-mc-v) 'ok) (eq (car r-mc-e) 'ok) (eq (car r-mc-o2) 'ok)
+                   (eq (car r-mw-e) 'ok) (eq (car r-mw-o2) 'ok)
+                   (eq (car (gv90/verify-lowered-sm90a-ptx ptx-rc16)) 'ok)
+                   (eq (car (gv90/verify-lowered-sm90a-ptx ptx-nomc-rc1)) 'ok)
+                   (has-sub-p ptx-mc ".reqnctapercluster 2, 1, 1")
+                   (has-sub-p ptx-mc ".multicast::cluster"))
+              "Regress 12: safe 1-to-1 TMA multicast emits .reqnctapercluster & passes O2")
+        (cons (and (eq (car r-f16-e) 'ok) (eq (car r-f16-o2) 'ok)
+                   (eq (car r-bf16-e) 'ok) (eq (car r-bf16-o2) 'ok)
+                   (has-sub-p ptx-f16 ".reg .b32 %ra_acc_0;")
+                   (has-sub-p ptx-bf16 ".reg .b32 %ra_ra_0;"))
+              "Regress 13: WGMMA f16x2 & bf16x2 reg-arrays lower to .b32 & pass O2")
+        (cons (and (eq (car r-16b-e) 'ok) (eq (car r-16b-o2) 'ok)
+                   (has-sub-p ptx-16b "not.b16 ") (has-sub-p ptx-16b "and.b16 ")
+                   (has-sub-p ptx-16b "sub.u16 ") (has-sub-p ptx-16b "mov.u16 ")
+                   (has-sub-p ptx-16b "mul.rn.f16 ") (has-sub-p ptx-16b "mul.rn.bf16 ")
+                   (has-sub-p ptx-16b "setp.neu.f16 ") (has-sub-p ptx-16b "setp.neu.bf16 ")
+                   (has-sub-p ptx-16b "min.NaN.f16 ") (has-sub-p ptx-16b "max.NaN.bf16 ")
+                   (has-sub-p ptx-16b "setp.lt.u32 ") (not (has-sub-p ptx-16b "setp.lt.s32 ")))
+              "Regress 14: 16-bit ops, u16 neg/abs, f16/bf16 mul/NaN parity pass O2"))
+      (list (cons "k_tma_mcast" ptx-mc) (cons "k_tma_mcast_wgmma" ptx-mw)
+            (cons "k_f16x2_ra_wgmma" ptx-f16) (cons "k_bf16x2_ra_wgmma" ptx-bf16)
+            (cons "k_16bit_ops_parity" ptx-16b)))))
+
 ;; Runs all verification sections, prints exact pass/fail summary, and emits the final marker.
 (def- run-all-suites! ((fxs (list any)) (lvals any) (has-lean bool)
                        (actual-lean-ver str) (with-ptxas bool)) -> i64 (!io !fs !exec)
@@ -1926,19 +2588,25 @@
          (t3 (run-checks! (car pos-pair) t2))
          (ptx-k1 (cdr (nth 0 pos-mods))) (ptx-k3 (cdr (nth 2 pos-mods)))
          (ptx-k4 (cdr (nth 3 pos-mods))) (ptx-k5 (cdr (nth 4 pos-mods))) (ptx-k6 (cdr (nth 5 pos-mods)))
+         (hard-pair (collect-pos-sm90a-hardening ptx-k4))
+         (ptx-mc (cdr (nth 0 (cdr hard-pair))))
+         (ptx-mw (cdr (nth 1 (cdr hard-pair))))
          (all-m (flatten-checks
                   (list (collect-mutants-m1-m10) (collect-mutants-m11-m19) (collect-mutants-m20 ptx-k1 ptx-k5)
                         (collect-mutants-m21-m28) (collect-mutants-m29-m36) (collect-mutants-m37-m40 ptx-k1 ptx-k3 ptx-k4)
                         (collect-mutants-m41-m48) (collect-mutants-m49-m57) (collect-mutants-m58-m62 ptx-k1 ptx-k6)
                         (collect-mutants-m63-m67) (collect-mutants-m68-m71) (collect-mutants-m72-m76)
                         (collect-mutants-m77-m80) (collect-mutants-m81 ptx-k1 ptx-k5)
-                        (collect-mutants-m82-m86) (collect-mutants-m87-m89))
+                        (collect-mutants-m82-m86) (collect-mutants-m87-m89)
+                        (collect-mutants-m90-m92 ptx-mc ptx-mw ptx-k4)
+                        (collect-mutants-m93-m96))
                   nil))
          (t4 (run-checks! all-m t3))
          (reg-pair (collect-extra-regressions (mk-k1-bf16-ss) ptx-k1 ptx-k3 ptx-k6))
-         (reg-cs (car reg-pair))
+         (reg-cs (append (car reg-pair) (car hard-pair)))
          (t5 (run-checks! reg-cs t4))
-         (ptxas-cs (if with-ptxas (run-optional-ptxas! (append pos-mods (cdr reg-pair))) nil))
+         (ptxas-mods (append pos-mods (append (cdr reg-pair) (cdr hard-pair))))
+         (ptxas-cs (if with-ptxas (run-optional-ptxas! ptxas-mods) nil))
          (t6 (run-checks! ptxas-cs t5))
          (p (car t6)) (f (cdr t6)))
     (print (cat "=== Hopper sm_90a Bridge Summary: " (str p) " passed, " (str f) " failed "
