@@ -521,104 +521,102 @@
           j
           (sdh-home-seg-end hay (fx+ j 1) n)))))
 
-  ;; Walks backward from index i to find the start of the enclosing non-delimiter token.
-  (def- sdh-url-tok-start ((hay str) (i i64)) -> i64
+  ;; Walks backward from i down to floor to find enclosing URL/param start (stopping at delimiter, '?', '&', or '=' => strictly O(N) & never masks query flags).
+  (def- sdh-url-tok-start ((hay str) (i i64) (floor i64)) -> i64
     (cond
-      ((fx< i 0) 0)
-      ((sdh-home-delim-byte-p (byte hay i)) (fx+ i 1))
-      (t (sdh-url-tok-start hay (fx- i 1)))))
+      ((fx< i floor) floor)
+      ((let ((b (byte hay i))) (or (sdh-home-delim-byte-p b) (fx= b 63) (fx= b 38) (fx= b 61))) (fx+ i 1))
+      (t (sdh-url-tok-start hay (fx- i 1) floor))))
 
-  ;; Returns t when /home/ at hit sits inside a non-file:// URL token (such as http:// or https://).
-  (def- sdh-preceded-by-http-url-p ((hay str) (hit i64)) -> bool
-    (let* ((ts (sdh-url-tok-start hay (fx- hit 1)))
-           (pfx (sdh-ascii-lower (sub hay ts hit))))
-      (and (fx>= (string-find pfx "://" 0) 0)
-           (not (s/contains pfx "file://")))))
+  ;; Returns t when hit sits inside a non-file:// URL scheme (never suppressing PATH ':' or query/file:// entries; O(N) via floor).
+  (def- sdh-preceded-by-http-url-p ((hay str) (hit i64) (floor i64)) -> bool
+    (if (or (and (fx> hit 0) (let ((p (byte hay (fx- hit 1)))) (or (fx= p 58) (fx= p 61) (fx= p 63) (fx= p 38))))
+            (and (fx>= hit 7) (sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))
+            (and (fx>= hit 16) (sdh-ci-match-at hay (fx- hit 16) "file://localhost" 0 16)))
+      nil
+      (let* ((ts (sdh-url-tok-start hay (fx- hit 1) floor))
+             (pfx (sdh-ascii-lower (sub hay ts hit)))
+             (sc (string-find pfx "://" 0)))
+        (and (fx>= sc 0) (not (s/contains pfx "file://"))))))
 
-  ;; Matches generic placeholder or web-route segments allowed under /home/<seg>/<subpath>.
+  ;; Walks forward from i to the end of the current URL segment (stopping at delimiter, '=', '?', '&', or PATH-style ':/' / ':file://' colon) for O(N) skipping.
+  (def- sdh-url-seg-end ((hay str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte hay i)))
+        (if (or (sdh-home-delim-byte-p b) (fx= b 61) (fx= b 63) (fx= b 38)
+                (and (fx= b 58)
+                     (or (and (fx< (fx+ i 1) n) (fx= (byte hay (fx+ i 1)) 47))
+                         (and (fx<= (fx+ i 8) n) (sdh-ci-match-at hay (fx+ i 1) "file://" 0 7)))))
+          i (sdh-url-seg-end hay (fx+ i 1) n)))))
+
+  ;; Matches generic placeholder or web-route segments allowed under /home/, /Users/, /data/repos/, or /data/users/.
   (def- sdh-home-placeholder-p ((lseg str)) -> bool
-    (or (equal lseg "<user>")
-        (equal lseg "<name>")
-        (equal lseg "{user}")
-        (equal lseg "user")
-        (equal lseg "alice")
-        (equal lseg "bob")
-        (equal lseg "ubuntu")
-        (equal lseg "runner")
-        (equal lseg "app")
-        (equal lseg "workspace")
-        (equal lseg "docs")
-        (equal lseg "feed")
-        (equal lseg "page")
+    (or (equal lseg "<user>") (equal lseg "<name>") (equal lseg "{user}") (equal lseg "<repo>") (equal lseg "{repo}")
+        (equal lseg "user") (equal lseg "alice") (equal lseg "bob") (equal lseg "ubuntu") (equal lseg "runner")
+        (equal lseg "app") (equal lseg "workspace") (equal lseg "docs") (equal lseg "feed") (equal lseg "page")
         (equal lseg "index")))
 
-  ;; Inspects every case-insensitive /home/ occurrence in hay[pos..n) for local developer home-path leaks.
-  (def- sdh-has-local-home-leak-loop ((hay str) (pos i64) (n i64)) -> bool
-    (let ((hit (sdh-ci-find-from hay pos "/home/")))
-      (if (fx< hit 0)
-        nil
-        (let ((s0 (fx+ hit 6)))
-          (if (fx>= s0 n)
-            nil
-            (let* ((s1 (if (fx= (byte hay s0) 60)
-                         (sdh-home-angle-end hay (fx+ s0 1) n)
-                         (sdh-home-seg-end hay s0 n)))
+  ;; Inspects every case-insensitive occurrence of local path prefix pfx (len plen) in hay[pos..n) in strictly O(N) via floor.
+  (def- sdh-has-local-pfx-leak-loop ((hay str) (pos i64) (floor i64) (n i64) (pfx str) (plen i64)) -> bool
+    (let ((hit (sdh-ci-find-from hay pos pfx)))
+      (if (fx< hit 0) nil
+        (let ((s0 (fx+ hit plen)))
+          (if (fx>= s0 n) nil
+            (let* ((s1 (if (fx= (byte hay s0) 60) (sdh-home-angle-end hay (fx+ s0 1) n) (sdh-home-seg-end hay s0 n)))
                    (lseg (if (fx> s1 s0) (sdh-ascii-lower (sub hay s0 s1)) "")))
               (cond
-                ((fx<= s1 s0) (sdh-has-local-home-leak-loop hay s0 n))
-                ((sdh-preceded-by-http-url-p hay hit)
-                 (sdh-has-local-home-leak-loop hay s0 n))
-                ((and (fx< s1 n)
-                      (fx= (byte hay s1) 47)
-                      (fx< (fx+ s1 1) n)
-                      (not (sdh-home-delim-byte-p (byte hay (fx+ s1 1))))
-                      (not (sdh-home-placeholder-p lseg)))
+                ((or (fx<= s1 s0) (and (fx> plen 6) (not (sdh-users-boundary-p hay hit))))
+                 (sdh-has-local-pfx-leak-loop hay s0 floor n pfx plen))
+                ((sdh-preceded-by-http-url-p hay hit floor)
+                 (let ((nxt (sdh-url-seg-end hay s0 n))) (sdh-has-local-pfx-leak-loop hay nxt nxt n pfx plen)))
+                ((and (fx< s1 n) (fx= (byte hay s1) 47) (fx< (fx+ s1 1) n)
+                      (not (sdh-home-delim-byte-p (byte hay (fx+ s1 1)))) (not (sdh-home-placeholder-p lseg)))
                  t)
-                (t (sdh-has-local-home-leak-loop hay s0 n)))))))))
+                (t (sdh-has-local-pfx-leak-loop hay s0 s0 n pfx plen)))))))))
 
   ;; Returns t when hay contains a leaked local /home/<user>/<subpath> path outside HTTP URLs and generic placeholders.
   (def sdh-has-local-home-leak-p ((hay str)) -> bool
-    (sdh-has-local-home-leak-loop hay 0 (len hay)))
+    (sdh-has-local-pfx-leak-loop hay 0 0 (len hay) "/home/" 6))
 
-  ;; Checks whether byte before a case-sensitive /Users/ root starts a standalone path token (or file:// URI).
+  ;; Walks backward stopping at '/', '=', or delimiter tracking first byte fb; true iff slash-free flag starts with '-', '@', or '+' (strictly O(N) total).
+  (def- sdh-flag-prefix-loop ((hay str) (i i64) (fb i64)) -> bool
+    (cond
+      ((fx< i 0) (or (fx= fb 45) (fx= fb 64) (fx= fb 43)))
+      ((fx= (byte hay i) 47) nil)
+      ((let ((b (byte hay i))) (or (sdh-home-delim-byte-p b) (fx= b 61) (fx= b 63) (fx= b 38)))
+       (or (fx= fb 45) (fx= fb 64) (fx= fb 43)))
+      (t (sdh-flag-prefix-loop hay (fx- i 1) (byte hay i)))))
+
+  ;; Checks whether byte before a root path starts a standalone path token, file://[localhost]/, or flag-glued -I/path.
   (def- sdh-users-boundary-p ((hay str) (hit i64)) -> bool
-    (if (fx= hit 0)
-      t
+    (if (fx= hit 0) t
       (let ((prev (byte hay (fx- hit 1))))
-        (or (sdh-home-delim-byte-p prev)
-            (fx= prev 61)
-            (fx= prev 58)
-            (and (fx>= hit 7) (sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))))))
+        (or (sdh-home-delim-byte-p prev) (fx= prev 61) (fx= prev 58)
+            (and (fx>= hit 7) (sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))
+            (and (fx>= hit 16) (sdh-ci-match-at hay (fx- hit 16) "file://localhost" 0 16))
+            (sdh-flag-prefix-loop hay (fx- hit 1) 0)))))
 
-  ;; Inspects every case-sensitive /Users/ occurrence in hay[pos..n) for macOS developer home-path leaks (allowing /Users/Shared/ and generic placeholders).
-  (def- sdh-has-local-users-leak-loop ((hay str) (pos i64) (n i64)) -> bool
+  ;; Inspects every case-sensitive /Users/ occurrence in hay[pos..n) for macOS developer home-path leaks (strictly O(N) via floor).
+  (def- sdh-has-local-users-leak-loop ((hay str) (pos i64) (floor i64) (n i64)) -> bool
     (let ((hit (string-find hay "/Users/" pos)))
-      (if (fx< hit 0)
-        nil
+      (if (fx< hit 0) nil
         (let ((s0 (fx+ hit 7)))
-          (if (fx>= s0 n)
-            nil
-            (let* ((s1 (if (fx= (byte hay s0) 60)
-                         (sdh-home-angle-end hay (fx+ s0 1) n)
-                         (sdh-home-seg-end hay s0 n)))
+          (if (fx>= s0 n) nil
+            (let* ((s1 (if (fx= (byte hay s0) 60) (sdh-home-angle-end hay (fx+ s0 1) n) (sdh-home-seg-end hay s0 n)))
                    (lseg (if (fx> s1 s0) (sdh-ascii-lower (sub hay s0 s1)) "")))
               (cond
-                ((fx<= s1 s0) (sdh-has-local-users-leak-loop hay s0 n))
-                ((or (not (sdh-users-boundary-p hay hit))
-                     (sdh-preceded-by-http-url-p hay hit))
-                 (sdh-has-local-users-leak-loop hay s0 n))
-                ((and (fx< s1 n)
-                      (fx= (byte hay s1) 47)
-                      (fx< (fx+ s1 1) n)
+                ((or (fx<= s1 s0) (not (sdh-users-boundary-p hay hit))) (sdh-has-local-users-leak-loop hay s0 floor n))
+                ((sdh-preceded-by-http-url-p hay hit floor)
+                 (let ((nxt (sdh-url-seg-end hay s0 n))) (sdh-has-local-users-leak-loop hay nxt nxt n)))
+                ((and (fx< s1 n) (fx= (byte hay s1) 47) (fx< (fx+ s1 1) n)
                       (not (sdh-home-delim-byte-p (byte hay (fx+ s1 1))))
-                      (not (sdh-home-placeholder-p lseg))
-                      (not (equal lseg "shared")))
+                      (not (sdh-home-placeholder-p lseg)) (not (equal lseg "shared")))
                  t)
-                (t (sdh-has-local-users-leak-loop hay s0 n)))))))))
+                (t (sdh-has-local-users-leak-loop hay s0 s0 n)))))))))
 
   ;; Returns t when hay contains a leaked macOS /Users/<user>/<subpath> path outside HTTP URLs and generic placeholders.
   (def sdh-has-local-users-leak-p ((hay str)) -> bool
-    (sdh-has-local-users-leak-loop hay 0 (len hay)))
+    (sdh-has-local-users-leak-loop hay 0 0 (len hay)))
 
   ;; Generic internal-domain tokens disallowed across public Markdown docs and benchmark JSON files.
   (def- sdh-md-ip-tokens () -> (list str)
@@ -647,16 +645,15 @@
                    errs-rev)))
         (sdh-check-ip-tokens-loop rel ln line (cdr toks) e2))))
 
-  ;; Runs blunt OSS IP token checks and structured /home/ and /Users/ leak detection on one line.
+  ;; Runs blunt OSS IP token checks and structured /home/, /Users/, /data/repos/, and /data/users/ leak detection on one line.
   (def- sdh-check-ip-line ((rel str) (ln i64) (line str) (toks (list str))
                            (errs-rev (list str))) -> (list str)
     (let* ((e1 (sdh-check-ip-tokens-loop rel ln line toks errs-rev))
-           (e2 (if (sdh-has-local-home-leak-p line)
-                 (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/home/'") e1)
-                 e1)))
-      (if (sdh-has-local-users-leak-p line)
-        (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/Users/'") e2)
-        e2)))
+           (e2 (if (sdh-has-local-home-leak-p line) (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/home/'") e1) e1))
+           (e3 (if (sdh-has-local-users-leak-p line) (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/Users/'") e2) e2))
+           (e4 (if (sdh-has-local-pfx-leak-loop line 0 0 (len line) (cat "/" "data/repos/") 12) (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/data/repos/'") e3) e3)))
+      (if (sdh-has-local-pfx-leak-loop line 0 0 (len line) (cat "/" "data/users/") 12)
+        (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/data/users/'") e4) e4)))
 
   ;; Identifies the 4 canonical Repository Layout Migration bullet rows in AGENTS.md by exact trimmed match.
   (def- sdh-agents-migration-row-p ((doc-rel str) (line str)) -> bool
