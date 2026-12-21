@@ -1165,6 +1165,52 @@
       (ck-ok-ents "zip ignores S_IFDIR on non-Unix MVS without trailing slash"
         (list (arc/archive-file-meta "mvsf" "" 420 315532800)) (arc/zip-unpack (funcall mk "mvsf" 2836 conf-dir-zero))))))
 
+;; Builds a 16 KiB payload via repeated doubling so large-archive tests hit n >> 14 >= 256 -> tar-pow2-cap 1024 slots.
+(def- mk-16k-pay ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (mk-16k-pay (cat s s) (fx- k 1))))
+
+;; Builds n distinct archive file entries with shared payload pay for testing open-addressing hash-table capacities across 256/512/1024 boundaries.
+(def- mk-tar-entries-n ((i i64) (n i64) (pay str) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (mk-tar-entries-n (fx+ i 1) n pay (cons (arc/archive-file (cat "dir/f-" (str i) ".txt") pay) acc))))
+
+;; Unpacks raw reps times, verifying every unpack succeeds with exactly want entries.
+(def- tar-ht-probe-loop ((raw str) (reps i64) (want i64)) -> bool
+  (if (fx<= reps 0) t
+    (let ((r (arc/tar-unpack raw)))
+      (if (and (res/ok-p r) (fx= (len (res/ok-val r)) want))
+        (tar-ht-probe-loop raw (fx- reps 1) want)
+        nil))))
+
+;; --gc-stats probe (1 unpack of 300x16 KiB = 5.07 MiB archive; n >> 14 = 309 -> 1024-slot dup table with 0 rehash).
+(def tar-ht-1024-probe-1 () -> str
+  (let* ((pay (mk-16k-pay "a" 14))
+         (raw (unwrap-str (arc/tar-pack (mk-tar-entries-n 0 300 pay nil)))))
+    (if (tar-ht-probe-loop raw 1 300) "TAR_HT_1024_PROBE_OK" "TAR_HT_1024_PROBE_FAIL")))
+
+;; --gc-stats probe (11 unpacks of 300x16 KiB = 5.07 MiB archive; delta vs probe-1 isolates 10x unpack ALLOC_BYTES).
+(def tar-ht-1024-probe-11 () -> str
+  (let* ((pay (mk-16k-pay "a" 14))
+         (raw (unwrap-str (arc/tar-pack (mk-tar-entries-n 0 300 pay nil)))))
+    (if (tar-ht-probe-loop raw 11 300) "TAR_HT_1024_PROBE_OK" "TAR_HT_1024_PROBE_FAIL")))
+
+;; Verifies tar-pow2-cap 1024-slot open-addressing table across 300-entry (~5.07 MiB, n>>14=309, no rehash) and 520-entry (~8.79 MiB, rehash 1024->2048) archives.
+(def- t-tar-ht-1024-boundaries ((tl Tally)) -> Tally
+  (let* ((pay (mk-16k-pay "a" 14))
+         (e300 (mk-tar-entries-n 0 300 pay nil))
+         (r300 (unwrap-str (arc/tar-pack e300)))
+         (e300-dup (append e300 (list (arc/archive-file "dir/f-255.txt" "dup"))))
+         (r300-dup (unwrap-str (arc/tar-pack e300-dup)))
+         (e520 (mk-tar-entries-n 0 520 pay nil))
+         (r520 (unwrap-str (arc/tar-pack e520)))
+         (e520-dup (append e520 (list (arc/archive-file "dir/f-0.txt" "dup"))))
+         (r520-dup (unwrap-str (arc/tar-pack e520-dup))))
+    (->> tl
+      (ck-ok-ents "tar 300-entry 16 KiB roundtrip across 1024-slot open-addressing table" e300 (arc/tar-unpack r300))
+      (ck-err-ents "tar 300-entry 16 KiB duplicate at index 255 rejected" "duplicate path" (arc/tar-unpack r300-dup))
+      (ck-ok-ents "tar 520-entry 16 KiB roundtrip triggers 1024->2048 rehash cleanly" e520 (arc/tar-unpack r520))
+      (ck-err-ents "tar 520-entry 16 KiB duplicate at index 0 rejected after rehash" "duplicate path" (arc/tar-unpack r520-dup)))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (make-tally 0 nil))
@@ -1182,7 +1228,8 @@
                (t-tar-stack-safety)
                (t-multi-entry-reuse-and-swar)
                (t-tar-swar-boundaries)
-               (t-zip-attr-conflict))))
+               (t-zip-attr-conflict)
+               (t-tar-ht-1024-boundaries))))
     (if (null (tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (tally-n t1)))
       (cat "FAIL (" (str (length (tally-fails t1))) "/" (str (tally-n t1)) "): "
