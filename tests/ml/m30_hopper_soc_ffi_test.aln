@@ -1,0 +1,185 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m30_hopper_soc_ffi_test.aln
+;;; Alien FFI runner for tests/ml/m30_hopper_soc_cabi_test.aln (ext/ml/rt_cuda_hopper_soc.c).
+;;; Replaces ext/ml/test_rt_hopper_soc.c; honors multiword HSOC_CC/CC and quoted compiler flags
+;;; under both ext/ml/Makefile (test-hopper-soc) and standalone execution via ml.cabi_harness.
+
+(import sh :as sh)
+(import ml.cabi_harness :as ch)
+
+;; Thin fake-CUDA callback shim bridging rt_cuda_hopper_soc.c + rt_cuda_sm90a_wgmma.h to Alien.
+(def- hsoc-abi-shim-src () -> str
+  (string-join
+    (list
+      "#include \"rt_common.h\""
+      "#include <math.h>"
+      "#include <stdbool.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "static void *g_def[32]; static int g_def_n;"
+      "#define RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE 1"
+      "static inline bool rt_cublas_defer_stuck_handle(void *h) { if (h && g_def_n < 32) { g_def[g_def_n++] = h; } return true; }"
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic push"
+      "#pragma GCC diagnostic ignored \"-Wunused-function\""
+      "#endif"
+      "#include \"rt_cuda_sm90a_wgmma.h\""
+      "#if defined(__GNUC__) || defined(__clang__)"
+      "#pragma GCC diagnostic pop"
+      "#endif"
+      "static int g_maj = 9, g_min = 0, g_sms = 132, g_ml, g_mu, g_gf, g_sa, g_lc, g_tma_o = -1, g_tm_n;"
+      "static CUresult g_lrc = CUDA_SUCCESS; static const char *g_ptx; static CUfunction g_lfn;"
+      "static unsigned g_gx, g_bx;"
+      "typedef struct { uint32_t rank; uint64_t gdim[4], gstr[3]; uint32_t box[4]; } TRec;"
+      "static TRec g_tm[8]; static RtState g_st; static RtHopperSoc90a g_s; static RtSm90WgmmaState g_ws;"
+      "static CUfunction g_sv_fp8, g_sv_bf16; static CUmodule g_defer_mod;"
+      "static CUresult f_attr(int *pi, int a, CUdevice d) { (void)d; if (a == 75) { *pi = g_maj; return 0; } if (a == 76) { *pi = g_min; return 0; } if (a == RT_CU_DEV_ATTR_MULTIPROC_COUNT) { *pi = g_sms; return 0; } return 1; }"
+      "static CUresult f_mload(CUmodule *m, const void *img, unsigned n, CUjit_option *o, void **v) { (void)n;(void)o;(void)v; ++g_ml; g_ptx = (const char *)img; *m = (CUmodule)(uintptr_t)(0x1000u + (uintptr_t)g_ml * 16u); return 0; }"
+      "static CUresult f_munload(CUmodule m) { (void)m; ++g_mu; return 0; }"
+      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *nm) { (void)m; ++g_gf; *f = (CUfunction)(uintptr_t)nm; return 0; }"
+      "static CUresult f_setattr(CUfunction f, int a, int v) { (void)f;(void)a;(void)v; ++g_sa; return 0; }"
+      "static CUresult f_tmap(void *t, int dt, uint32_t rk, void *ad, const uint64_t *gd, const uint64_t *gs, const uint32_t *bx, const uint32_t *es, int il, int sw, int l2, int oob) {"
+      "  (void)dt;(void)ad;(void)es;(void)il;(void)sw;(void)l2;(void)oob; int idx = g_tm_n++;"
+      "  if (idx < 8) { g_tm[idx].rank = rk; for (uint32_t i = 0; i < rk && i < 4u; ++i) { g_tm[idx].gdim[i] = gd[i]; g_tm[idx].box[i] = bx[i]; } for (uint32_t i = 0; i + 1u < rk && i < 3u; ++i) { g_tm[idx].gstr[i] = gs[i]; } }"
+      "  memset(t, 0, 128u); return 0; }"
+      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **a, void **e) {"
+      "  (void)gy;(void)gz;(void)by;(void)bz;(void)sm;(void)s;(void)e; ++g_lc; g_lfn = f; g_gx = gx; g_bx = bx;"
+      "  if (a && f) { const char *nm = (const char *)f; if (!strcmp(nm, \"alien_hopper_fa3_bf16_s2q2\") || !strcmp(nm, \"alien_hopper_fa3_fp8_bc128\")) { g_tma_o = *(const int32_t *)a[14]; } } return g_lrc; }"
+      "void hs_reset(void) { g_maj = 9; g_min = 0; g_sms = 132; g_ml = g_mu = g_gf = g_sa = g_lc = g_tm_n = g_def_n = 0; g_lrc = 0; g_ptx = NULL; g_lfn = NULL; g_defer_mod = NULL; g_gx = g_bx = 0; g_tma_o = -1; memset(g_tm, 0, sizeof(g_tm)); memset(g_def, 0, sizeof(g_def)); memset(&g_s, 0, sizeof(g_s)); }"
+      "void hs_reset_counts(void) { g_tm_n = 0; g_lc = 0; memset(g_tm, 0, sizeof(g_tm)); }"
+      "void hs_init_st(void) { memset(&g_st, 0, sizeof(g_st)); g_st.is_cuda = true; g_st.cu.loaded = true; g_st.cu.stream = (CUstream)(uintptr_t)0x5555u; g_st.cu.cuDeviceGetAttribute = f_attr; g_st.cu.cuModuleLoadDataEx = f_mload; g_st.cu.cuModuleUnload = f_munload; g_st.cu.cuModuleGetFunction = f_getfn; g_st.cu.cuFuncSetAttribute = f_setattr; g_st.cu.cuLaunchKernel = f_launch; }"
+      "int32_t hs_init_ws(void) {"
+      "  memset(&g_ws, 0, sizeof(g_ws)); g_ws.cc_major = 9; g_ws.num_sms = 132; g_ws.has_sm90a = g_ws.has_sm89 = g_ws.initialized = true;"
+      "  g_ws.fn_tmap_encode = f_tmap; g_ws.fn_set_attr = f_setattr;"
+      "  g_ws.fn_attn_90a[0][1] = (CUfunction)(uintptr_t)\"alien_sm90a_jag_attn_fwd_bf16_bf16_d128\";"
+      "  g_ws.fn_attn_90a[1][1] = (CUfunction)(uintptr_t)\"alien_sm90a_jag_attn_fwd_e4m3_bf16_d128\";"
+      "  g_ws.fn_ggemm_90a[0] = (CUfunction)(uintptr_t)\"alien_sm90a_grouped_gemm_bf16_bf16\";"
+      "  g_ws.fn_ggemm_90a[2] = (CUfunction)(uintptr_t)\"alien_sm90a_grouped_gemm_e4m3_bf16\";"
+      "  g_ws.fn_ggemm_fb[0] = (CUfunction)(uintptr_t)\"alien_fb_grouped_gemm_bf16_bf16_sm_89\";"
+      "  g_ws.fn_ggemm_fb[2] = (CUfunction)(uintptr_t)\"alien_fb_grouped_gemm_e4m3_bf16_sm_89\";"
+      "  rt_hopper_soc_90a_init(&g_st, &g_ws.hsoc, f_setattr); g_st.cu.sm90a_wgmma = &g_ws;"
+      "  g_sv_fp8 = g_ws.hsoc.fn_gg_fp8_c1; g_sv_bf16 = g_ws.hsoc.fn_gg_bf16_c1; return g_ws.hsoc.ready ? 1 : 0; }"
+      "void hs_free_ws(void) { g_st.cu.sm90a_wgmma = NULL; rt_cuda_sm90a_wgmma_free(&g_st, &g_ws); }"
+      "const char *hs_last_ptx(void) { return g_ptx; }"
+      "const char *hs_last_fn(void) { return (const char *)g_lfn; }"
+      "uint64_t hs_deferred(int32_t i) { return (i >= 0 && i < 32) ? (uint64_t)(uintptr_t)g_def[i] : 0; }"
+      "void hs_set_cc(int32_t ma, int32_t mi) { g_maj = ma; g_min = mi; }"
+      "void hs_set_launch_rc(int32_t rc) { g_lrc = (CUresult)rc; }"
+      "void hs_set_st_flags(int32_t p, int32_t c, int32_t s, int32_t l, int32_t nl) { g_st.poisoned = p != 0; g_st.cu.is_capturing = c != 0; g_st.cu.capture_stuck = s != 0; g_st.cu.loaded = l != 0; g_st.cu.cuLaunchKernel = nl ? NULL : f_launch; }"
+      "int32_t hs_init_90a(int32_t ps) { rt_hopper_soc_90a_init(&g_st, ps ? &g_s : NULL, f_setattr); return ps ? (g_s.ready ? 1 : 0) : 0; }"
+      "int32_t hs_guard_bf16(int32_t na, int32_t rd, int32_t nf, int32_t gx) {"
+      "  RtCuTensorMap d; memset(&d, 0, sizeof(d)); bool sr = g_s.ready; CUfunction sf = g_s.fn_fa3_bf16_s2q2;"
+      "  g_s.ready = rd != 0; if (nf) { g_s.fn_fa3_bf16_s2q2 = NULL; }"
+      "  int32_t rc = (int32_t)rt_hopper_soc_fa3_bf16_launch(na==1?NULL:&g_st, na==2?NULL:&g_s, na==3?NULL:&d, na==4?NULL:&d, na==5?NULL:&d, na==6?NULL:&d, 0x1000,0,0,1,128,128,1,1,0.1f,0,1,(unsigned)gx);"
+      "  g_s.ready = sr; g_s.fn_fa3_bf16_s2q2 = sf; return rc; }"
+      "int32_t hs_guard_fp8(int32_t na, int32_t rd, int32_t nf, int32_t gx) {"
+      "  RtCuTensorMap d; memset(&d, 0, sizeof(d)); bool sr = g_s.ready; CUfunction sf = g_s.fn_fa3_fp8_bc128;"
+      "  g_s.ready = rd != 0; if (nf) { g_s.fn_fa3_fp8_bc128 = NULL; }"
+      "  int32_t rc = (int32_t)rt_hopper_soc_fa3_fp8_launch(na==1?NULL:&g_st, na==2?NULL:&g_s, na==3?NULL:&d, na==4?NULL:&d, na==5?NULL:&d, na==6?NULL:&d, 0x1000,0,1,128,128,1,1,0.1f,1.f,0,1,(unsigned)gx);"
+      "  g_s.ready = sr; g_s.fn_fa3_fp8_bc128 = sf; return rc; }"
+      "int32_t hs_guard_gg(int32_t na, int32_t fp8, int32_t rd, int32_t nf, int32_t gx) {"
+      "  RtCuTensorMap d; memset(&d, 0, sizeof(d)); bool sr = g_s.ready; CUfunction sf = fp8 ? g_s.fn_gg_fp8_c1 : g_s.fn_gg_bf16_c1;"
+      "  g_s.ready = rd != 0; if (nf) { if (fp8) { g_s.fn_gg_fp8_c1 = NULL; } else { g_s.fn_gg_bf16_c1 = NULL; } }"
+      "  int32_t rc = (int32_t)rt_hopper_soc_ggemm_launch(na==1?NULL:&g_st, na==2?NULL:&g_s, fp8!=0, na==3?NULL:&d, na==4?NULL:&d, na==5?NULL:&d, 0,0,0,0x1000,1,128,128,128,1.f,1.f,0,0,1,(unsigned)gx);"
+      "  g_s.ready = sr; if (fp8) { g_s.fn_gg_fp8_c1 = sf; } else { g_s.fn_gg_bf16_c1 = sf; } return rc; }"
+      "int32_t hs_free_90a(int32_t reset_dm) { CUmodule orig = g_s.mod; if (reset_dm) { g_defer_mod = NULL; } rt_hopper_soc_90a_free_ex(&g_st, &g_s, &g_defer_mod); return (g_defer_mod && g_defer_mod == orig) ? 1 : (g_defer_mod == NULL ? 0 : -1); }"
+      "int32_t hs_wgmma_init(void) { RtSm90WgmmaState w; char eb[128]={0}; return rt_cuda_sm90a_wgmma_init(&g_st, &w, eb, sizeof(eb)) ? 1 : 0; }"
+      "void hs_test_wgmma_defer(void) {"
+      "  RtSm90WgmmaState w; memset(&w, 0, sizeof(w));"
+      "  w.mod_sm90a = (CUmodule)(uintptr_t)0x3001u; w.mod_fb = (CUmodule)(uintptr_t)0x3002u;"
+      "  w.hsoc.mod = (CUmodule)(uintptr_t)0x3003u; w.hsoc.ready = true; w.cu_lib = (void *)(uintptr_t)0x3004u;"
+      "  g_mu = 0; g_def_n = 0; g_st.cu.capture_stuck = true; rt_cuda_sm90a_wgmma_free(&g_st, &w); g_st.cu.capture_stuck = false; }"
+      "int32_t hs_rms_call(uint64_t x, uint64_t r, uint64_t w, uint64_t xs, uint64_t y, int64_t m, int64_t d, int32_t ek, int32_t cap, uint8_t *cf, char *co, size_t csz) {"
+      "  float eps = (ek == 0) ? 1e-6f : (ek == 1) ? -1e-6f : (ek == 2) ? NAN : (ek == 3) ? INFINITY : 0.0f;"
+      "  bool cfb = false; char ec[64] = {0}, eb[128] = {0};"
+      "  int rc = rt_hopper_soc_res_rmsnorm_bf16(&g_st, x, r, w, xs, y, m, d, eps, cap != 0, &cfb, ec, eb, sizeof(eb));"
+      "  if (cf) { *cf = cfb ? 1 : 0; } if (co && csz) { snprintf(co, csz, \"%s\", ec); } return rc; }"
+      "void hs_rms_clear(void) { rt_hopper_soc_rms_clear_host(&g_st); }"
+      "int32_t hs_rms_state(void) { return (int32_t)g_st.cu.hsoc_rms_state; }"
+      "int32_t hs_fa3_bf16(int64_t b, int64_t sq, int64_t sk, int64_t hq, int64_t hkv, int32_t hn, int32_t c) { return (int32_t)rt_cuda_sm90a_dense_bshd_attn_fwd(&g_st, &g_ws, 0x10000,0x20000,0x30000,0x40000,0x50000, hn?0x60000:0, b, sq, sk, hq, hkv, 0.088388f, c); }"
+      "int32_t hs_fa3_fp8(int64_t b, int64_t sq, int64_t sk, int64_t hq, int64_t hkv, int32_t c) { return (int32_t)rt_cuda_sm90a_dense_bshd_attn_fp8_fwd(&g_st, &g_ws, 0x10000,0x20000,0x30000,0x40000,0x50000, b, sq, sk, hq, hkv, 0.088388f, 1.0f, c != 0); }"
+      "int32_t hs_dense_fp8_gemm(int64_t m, int64_t n, int64_t k) { return (int32_t)rt_cuda_sm90a_dense_fp8_gemm(&g_st, 0x10000,0x20000,0x40000,0x50000,0x60000, m, n, k, 1.0f); }"
+      "int32_t hs_grouped_gemm(int32_t fp8) { return (int32_t)rt_cuda_sm90a_grouped_gemm(&g_st, &g_ws, fp8?RT_SM90_DT_E4M3:RT_SM90_DT_BF16, RT_SM90_DT_BF16, false, 0x10000,0x20000,0x50000,0,0,0x40000, 2,128,128,128,1.f,1.f, RT_SM90_EP_NONE); }"
+      "void hs_set_ws_fn(int32_t w, int32_t nl) { if (w == 0) { g_ws.hsoc.fn_gg_fp8_c1 = nl ? NULL : g_sv_fp8; } else if (w == 1) { g_ws.hsoc.fn_gg_bf16_c1 = nl ? NULL : g_sv_bf16; } else if (w == 2) { g_ws.fn_tmap_encode = nl ? NULL : f_tmap; } }"
+      "uint64_t hs_tmap_info(int32_t idx, int32_t f) {"
+      "  if (idx < 0 || idx >= 8) { return 0; } const TRec *r = &g_tm[idx];"
+      "  if (f == 0) { return r->rank; } if (f >= 1 && f <= 4) { return r->gdim[f-1]; } if (f >= 5 && f <= 7) { return r->gstr[f-5]; } if (f >= 8 && f <= 11) { return r->box[f-8]; } return 0; }"
+      "int64_t hs_stat(int32_t w) {"
+      "  switch (w) { case 0: return g_ml; case 1: return g_mu; case 2: return g_gf; case 3: return g_sa; case 4: return g_lc; case 5: return g_gx; case 6: return g_bx; case 7: return g_tma_o; case 8: return g_tm_n; case 9: return g_def_n;"
+      "    case 10: return (int64_t)g_st.cu.hsoc_rms_launches; case 11: return (int64_t)g_st.cuda_launches; case 12: return (int64_t)g_st.cu.hsoc_fa3_bf16_launches; case 13: return (int64_t)g_st.cu.legacy_fa3_bf16_launches;"
+      "    case 14: return (int64_t)g_st.cu.hsoc_fa3_fp8_launches; case 15: return (int64_t)g_st.cu.legacy_fa3_fp8_launches; case 16: return (int64_t)g_st.cu.hsoc_gg_launches; case 17: return (int64_t)g_st.cu.legacy_gg_tma_launches;"
+      "    case 18: return g_s.mod == NULL ? 1 : 0; case 19: return g_s.ready ? 1 : 0; case 20: return g_st.cu.hsoc_rms_mod == NULL ? 1 : 0; default: return -1; } }")
+    "\n"))
+
+;; Compiles and executes m30_hopper_soc_cabi_test inside raw-tmp (canonicalized for PTX emission).
+(def- run-suite! ((cc-cmd (list str)) (alien str) (arun str)
+                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (raw-tmp str))
+    -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tmp (ch/canonical-temp-dir raw-tmp)))
+    (if (null tmp)
+      (progn (print-err (cat "[FAIL] m30_hopper_soc_ffi_test: cannot canonicalize temp dir: " raw-tmp)) nil)
+      (let* ((in-ext (sh/file-p "rt_cuda_hopper_soc.c"))
+             (root (if in-ext "../.." "."))
+             (lib-dir (sh/path-join root "lib"))
+             (inc-ml (if in-ext "-I." "-Iext/ml"))
+             (hsoc-c (if in-ext "rt_cuda_hopper_soc.c" "ext/ml/rt_cuda_hopper_soc.c"))
+             (cabi-aln (sh/path-join root "tests/ml/m30_hopper_soc_cabi_test.aln"))
+             (emit-hsoc (sh/path-join root "ext/ml/hopper/emit_hopper_soc_ptx.aln"))
+             (emit-ml (sh/path-join root "ext/ml/kernels/emit_ml_ptx.aln"))
+             (env-ptx (or (sh/getenv "HSOC_PTX_DIR") ""))
+             (has-ptx (fx> (len env-ptx) 0))
+             (ptx-dir (if has-ptx env-ptx (sh/path-join tmp "ptx")))
+             (ok-ptx (if has-ptx
+                       t
+                       (and (sh/mkdir-p ptx-dir)
+                            (let ((r1 (sh/exec-env (list (cons "TMPDIR" tmp))
+                                                   (list arun "--lib-dir" lib-dir emit-hsoc "--emit-c"
+                                                         (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c")) "")))
+                              (if (fx= (at r1 0) 0) t (progn (print-err (cat "[FAIL] emit Hopper SoC PTX: " (at r1 2))) nil)))
+                            (let ((r2 (sh/exec-env (list (cons "TMPDIR" tmp))
+                                                   (list arun "--lib-dir" lib-dir emit-ml "--out-dir" ptx-dir "--only" "sm90a") "")))
+                              (if (fx= (at r2 0) 0) t (progn (print-err (cat "[FAIL] emit sm90a PTX: " (at r2 2))) nil))))))
+             (shim-c (sh/path-join tmp "hsoc_abi.c"))
+             (shim-o (sh/path-join tmp "hsoc_abi.o"))
+             (hsoc-o (sh/path-join tmp "rt_cuda_hopper_soc.o"))
+             (test-o (sh/path-join tmp "m30_hopper_soc_cabi_test.o"))
+             (test-bin (sh/path-join tmp "m30_hopper_soc_cabi_test"))
+             (_w (write-file shim-c (hsoc-abi-shim-src)))
+             (eff-cf (if (null cf) (list "-O2") cf))
+             (c-defs (list "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
+                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) inc-ml))
+             (hsoc-cmd (append cc-cmd
+                               (append cppf
+                                       (append eff-cf
+                                               (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                             "-Wall" "-Wextra" "-Werror")
+                                                       (append c-defs (list "-c" hsoc-c "-o" hsoc-o)))))))
+             (ok-build (and ok-ptx
+                            (ch/run-step! "compile rt_cuda_hopper_soc.c" hsoc-cmd)
+                            (ch/compile-and-link-cabi!
+                              cc-cmd alien lib-dir shim-c shim-o cabi-aln test-o test-bin
+                              cppf cf ldf ldlibs c-defs (list hsoc-o) (list "-pthread" "-ldl" "-lm")))))
+        (if (not ok-build)
+          nil
+          (let* ((run (sh/exec-cmd (list test-bin) ""))
+                 (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
+            (and (fx= (at run 0) 0) io-ok)))))))
+
+;; Entrypoint: runs the Hopper SoC white-box & dispatch test suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (ch/resolve-cc-cmd "HSOC")
+    ((ch/CcErr msg) (print-err (cat "[FAIL] m30_hopper_soc_ffi_test: " msg)) 1)
+    ((ch/CcMissing reason) (print (cat "[SKIP] m30_hopper_soc_ffi_test: " reason)) 0)
+    ((ch/CcOk cc-cmd)
+     (match (ch/resolve-flag-quad "HSOC")
+       ((ch/FlagsErr msg) (print-err (cat "[FAIL] m30_hopper_soc_ffi_test: " msg)) 1)
+       ((ch/FlagsOk cppf cf ldf ldlibs)
+        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+              (arun (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+          (if (or (null alien) (null arun))
+            (progn (print "[SKIP] m30_hopper_soc_ffi_test: alien/alien-run not found") 0)
+            (let ((ok (sh/with-temp-dir "alien_m30_hsoc_"
+                                        (lambda (tmp) (run-suite! cc-cmd alien arun cppf cf ldf ldlibs tmp)))))
+              (if ok 0 1)))))))))
