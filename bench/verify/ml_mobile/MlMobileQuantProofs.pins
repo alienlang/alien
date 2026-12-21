@@ -1,0 +1,32 @@
+;;; bench/verify/ml_mobile/MlMobileQuantProofs.pins -- Model pin for MlMobileQuantProofs.lean
+;;; Pins the exact Lean 4 toolchain version, the SHA-256 of the entire normalized LF contents of
+;;; `bench/verify/ml_mobile/MlMobileQuantProofs.lean` (stored under `prefix-sha256` for schema
+;;; compatibility with `AlienWebWave7Safety.pins`, as this file has no generated vector marker),
+;;; live constants derived from `lib/ml_mobile/{ref_numerics,kernels_q8,ref_layout,ampk_defs}.aln`,
+;;; and model-only bounds checked against the Lean source text by `check-ml-mobile-vectors.aln`.
+;;; Update only in a reviewed diff.
+
+(ml-mobile-pin
+  (lean-version "4.36.0")
+  (prefix-sha256 "d6bd4ee6ad0b16b9050c8c8104d8e322438b09c9dc2fd3ad5ed76d979171ef78")
+  (lean-file "bench/verify/ml_mobile/MlMobileQuantProofs.lean")
+  (vector-harness "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+  (pinned-constants
+    (q8-0-block-elems 32)
+    (q8-0-block-bytes 34)
+    (a8-32-block-bytes 36)
+    (q4-0-block-elems 32)
+    (q4-0-block-bytes 18)
+    (q4-0-xor-mask 136)
+    (q4-k-block-elems 256)
+    (q4-k-block-bytes 144)
+    (q6-k-block-elems 256)
+    (q6-k-block-bytes 210)
+    (a8-256-block-bytes 276)
+    (q8-0-dot-max 520192)
+    (q4-0-dot-max 32512)
+    (a8-bsum-max 4064))
+  (model-constants
+    (q6-k-superblock-max 133169152 "-133169152 <= sumInt 16 (fun k => scales k * q6kSubblockDot q qa k)")
+    (q4-k-superblock-max 30723840 "-30723840 <= sumInt 8 (fun i => sc i * isum i)")
+    (q4-k-min-max 2048256 "-2048256 <= sumInt 8 (fun i => m i * bsum i)")))
