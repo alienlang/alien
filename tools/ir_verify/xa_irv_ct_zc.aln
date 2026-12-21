@@ -141,10 +141,12 @@
 (def xct-and-raw (a b (keep-ptr bool))
   (let* ((hz (or (xct-hz a) (xct-hz b)))
          (nfx (or (and (xct-nn a) (xct-fx a)) (and (xct-nn b) (xct-fx b))))
+         (f60 (or hz (and (xct-nn a) (xct-f60 a)) (and (xct-nn b) (xct-f60 b)) (and (xct-f60 a) (xct-f60 b))))
          (rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)))
          (rs (if (or (null rs0) keep-ptr) rs0 (xct-rs-add-unk rs0)))
-         (r (xct-mk (or (xct-s a) (xct-s b)) (fxor (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b)) hz
-                    (or hz nfx (and (xct-fx a) (xct-fx b))) rs nil))
+         (r0 (xct-mk (or (xct-s a) (xct-s b)) (fxor (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b)) hz
+                     (or hz nfx (and (xct-fx a) (xct-fx b))) rs nil))
+         (r (if f60 (put r0 14 t) r0))
          (r1 (if (or (xct-nn a) (xct-nn b)) (xct-with-nn r) r))
          (ua (if (and (xct-nn a) (xct-scalar-p a) (xct-scalar-p b)) (xct-uub a) nil))
          (ub (if (and (xct-nn b) (xct-scalar-p a) (xct-scalar-p b)) (xct-uub b) nil))
@@ -908,6 +910,7 @@
             (fx= (xct-ko a) (xct-ko b))
             (eq (not (null (xct-hz a))) (not (null (xct-hz b))))
             (eq (not (null (xct-fx a))) (not (null (xct-fx b))))
+            (eq (not (null (xct-f60 a))) (not (null (xct-f60 b))))
             (eq (not (null (xct-nn a))) (not (null (xct-nn b))))
             (eq (not (null (xct-sm a))) (not (null (xct-sm b))))
             (equal (xct-so a) (xct-so b))
