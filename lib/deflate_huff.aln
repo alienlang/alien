@@ -98,41 +98,39 @@
            (dex (if dsm 0 (fxand dv (fx- (fxshl 1 de) 1)))))
       (fx+ (fxshl (fx- li 255) 23) (fxor (fxshl lex 18) (fxor (fxshl di 13) dex)))))
 
-  ;; 4-param NOGC-leaf 32B/iter u64-xor prefix scanner advancing p and q by 32 until mismatch or q > end32.
-  (def- match-len-32 ((s str) (p i64) (q i64) (end32 i64)) -> i64
-    (if (fx> q end32)
-      q
-      (let ((x0 (u64-xor (bytes-u64-at s p) (bytes-u64-at s q))))
-        (if (not (u64= x0 0)) (fx+ q (fxshr (i64-ctz x0) 3))
-          (let ((x1 (u64-xor (bytes-u64-at s (fx+ p 8)) (bytes-u64-at s (fx+ q 8)))))
-            (if (not (u64= x1 0)) (fx+ (fx+ q 8) (fxshr (i64-ctz x1) 3))
-              (let ((x2 (u64-xor (bytes-u64-at s (fx+ p 16)) (bytes-u64-at s (fx+ q 16)))))
-                (if (not (u64= x2 0)) (fx+ (fx+ q 16) (fxshr (i64-ctz x2) 3))
-                  (let ((x3 (u64-xor (bytes-u64-at s (fx+ p 24)) (bytes-u64-at s (fx+ q 24)))))
-                    (if (not (u64= x3 0)) (fx+ (fx+ q 24) (fxshr (i64-ctz x3) 3))
-                      (match-len-32 s (fx+ p 32) (fx+ q 32) end32)))))))))))
-
-  ;; Tail prefix scanner for the final < 32 bytes of match-len.
-  (def- match-len-tail ((s str) (a i64) (b i64) (k i64) (mx i64)) -> i64
+  ;; 4-param 32B/8B/1B u64-xor prefix scanner over s[p..] vs s[q..] for at most rem bytes; returns unmatched tail length.
+  (def- match-len-rem ((s str) (p i64) (q i64) (rem i64)) -> i64
     (cond
-      ((fx<= (fx+ k 8) mx)
-       (let ((x (u64-xor (bytes-u64-at s (fx+ a k)) (bytes-u64-at s (fx+ b k)))))
-         (if (u64= x 0) (match-len-tail s a b (fx+ k 8) mx) (fx+ k (fxshr (i64-ctz x) 3)))))
-      ((fx<= (fx+ k 4) mx)
-       (let ((x (fxxor (bytes-u32-at s (fx+ a k)) (bytes-u32-at s (fx+ b k)))))
-         (if (fx= x 0) (match-len-tail s a b (fx+ k 4) mx) (fx+ k (fxshr (i64-ctz x) 3)))))
-      ((fx>= k mx) mx)
-      ((fx= (byte s (fx+ a k)) (byte s (fx+ b k))) (match-len-tail s a b (fx+ k 1) mx))
-      (t k)))
+      ((fx>= rem 32)
+       (let ((x0 (u64-xor (bytes-u64-at s p) (bytes-u64-at s q))))
+         (if (u64= x0 0)
+           (let ((x1 (u64-xor (bytes-u64-at s (fx+ p 8)) (bytes-u64-at s (fx+ q 8)))))
+             (if (u64= x1 0)
+               (let ((x2 (u64-xor (bytes-u64-at s (fx+ p 16)) (bytes-u64-at s (fx+ q 16)))))
+                 (if (u64= x2 0)
+                   (let ((x3 (u64-xor (bytes-u64-at s (fx+ p 24)) (bytes-u64-at s (fx+ q 24)))))
+                     (if (u64= x3 0)
+                       (match-len-rem s (fx+ p 32) (fx+ q 32) (fx- rem 32))
+                       (fx- (fx- rem 24) (fxshr (i64-ctz x3) 3))))
+                   (fx- (fx- rem 16) (fxshr (i64-ctz x2) 3))))
+               (fx- (fx- rem 8) (fxshr (i64-ctz x1) 3))))
+           (fx- rem (fxshr (i64-ctz x0) 3)))))
+      ((fx>= rem 8)
+       (let ((x (u64-xor (bytes-u64-at s p) (bytes-u64-at s q))))
+         (if (u64= x 0) (match-len-rem s (fx+ p 8) (fx+ q 8) (fx- rem 8)) (fx- rem (fxshr (i64-ctz x) 3)))))
+      ((fx<= rem 0) 0)
+      ((fx= (byte s p) (byte s q)) (match-len-rem s (fx+ p 1) (fx+ q 1) (fx- rem 1)))
+      (t rem)))
 
-  ;; Common prefix length of s[a..] and s[b..] from k up to mx via 32B/iter NOGC-leaf u64-xor + ctz.
+  ;; Common prefix length of s[a..] and s[b..] from k up to mx: 8B fast path + 4-param 32B/iter scanner.
   (def match-len ((s str) (a i64) (b i64) (k i64) (mx i64)) -> i64
-    (if (fx<= (fx+ k 32) mx)
-      (let* ((end32 (fx- (fx+ b mx) 32))
-             (q1 (match-len-32 s (fx+ a k) (fx+ b k) end32))
-             (k1 (fx- q1 b)))
-        (if (and (fx> q1 end32) (fx= (fxand (fx- k1 k) 31) 0)) (match-len-tail s a b k1 mx) k1))
-      (match-len-tail s a b k mx)))
+    (let ((rem (fx- mx k)))
+      (if (fx>= rem 8)
+        (let ((x0 (u64-xor (bytes-u64-at s (fx+ a k)) (bytes-u64-at s (fx+ b k)))))
+          (if (u64= x0 0)
+            (fx- mx (match-len-rem s (fx+ a (fx+ k 8)) (fx+ b (fx+ k 8)) (fx- rem 8)))
+            (fx+ k (fxshr (i64-ctz x0) 3))))
+        (fx- mx (match-len-rem s (fx+ a k) (fx+ b k) rem)))))
 
   ;; Narrows a masked small u64 value (< 2^60) to i64 with zero runtime overhead under --strict-types.
   (defmacro u64->fx (x)
