@@ -283,9 +283,9 @@
     (StepErr (msg str)))
 
   ;; Packages a checked raster and folds it immediately, deferring disposal-2 clearing until the next frame.
-  (def- (accept-frame a) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
+  (def- (accept-frame a !e) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
                         (before (res/Option u8-vec)) (after u8-vec) (tile Tile) (keep i64) (acc a)
-                        (fold (fn (a GifFrame) a))) -> (Step a)
+                        (fold (fn (a GifFrame) a !e))) -> (Step a) !e
     (match (img/image-make (header-width h) (header-height h) 4 8 after)
       ((res/Err e) (StepErr e))
       ((res/Ok im)
@@ -348,11 +348,11 @@
               (res/None))))))))
 
   ;; Lazily initializes or clones the working canvas, applies deferred disposal-2 clears in place, and paints.
-  (def- (paint-and-accept a) ((h Header) (q i64) (rem-budget i64) (ctl Control) (count i64) (loop-count i64)
+  (def- (paint-and-accept a !e) ((h Header) (q i64) (rem-budget i64) (ctl Control) (count i64) (loop-count i64)
                               (base (res/Option u8-vec)) (pending (res/Option PendingClear))
                               (uni-bg (res/Option i64)) (raw &u8-vec) (n i64)
                               (ptab u8-vec) (pn i64) (tile Tile) (interlace bool) (keep i64) (acc a)
-                              (fold (fn (a GifFrame) a))) -> (Step a)
+                              (fold (fn (a GifFrame) a !e))) -> (Step a) !e
     (let* ((stride (fxshl (header-width h) 2)) (bytes (header-bytes h))
            (trans0 (control-trans ctl))
            (has-ptab (fx= (u8-vec-len ptab) 1024))
@@ -398,9 +398,9 @@
                          (accept-frame h q rem-budget ctl count loop-count base after tile keep acc fold))))))))))))))
 
   ;; Reads and validates a frame rectangle, optional local palette, and bounded LZW sub-block stream.
-  (def- (parse-image a) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
+  (def- (parse-image a !e) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
                         (base (res/Option u8-vec)) (pending (res/Option PendingClear)) (keep i64) (acc a)
-                        (fold (fn (a GifFrame) a))) -> (Step a)
+                        (fold (fn (a GifFrame) a !e))) -> (Step a) !e
     (let ((s (header-s h))
           (end (header-end h)))
       (if (or (fx>= (fx+ p 10) end) (fx>= count (c/codeclimits-max-frames (header-limits h)))
@@ -459,9 +459,9 @@
                           base pending acc))))))))
 
   ;; Dispatches the three GIF block types with a monotonic input cursor in O(1) Wasm32 stack.
-  (def- (parse-loop a) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
+  (def- (parse-loop a !e) ((h Header) (p i64) (budget i64) (ctl Control) (count i64) (loop-count i64)
                        (base (res/Option u8-vec)) (pending (res/Option PendingClear)) (keep i64) (acc a)
-                       (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+                       (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (if (fx>= p (header-end h)) (res/Err "gif: missing trailer")
       (let ((tag (byte (header-s h) p)))
         (cond
@@ -536,7 +536,7 @@
             (t (res/Err "gif: unknown block")))))))
 
   ;; Validates the logical screen and starts decoding with spec GIF89a lazy canvas initialization.
-  (def- (start-decode a) ((data str) (lim c/CodecLimits) (keep i64) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+  (def- (start-decode a !e) ((data str) (lim c/CodecLimits) (keep i64) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (match (read-header data lim)
       ((res/Err e) (res/Err e))
       ((res/Ok h)
@@ -550,7 +550,7 @@
                         0 -1 (res/None) (res/None) keep init fold)))))))
 
   ;; Folds composited frames in order without retaining them and returns (accumulator . loop count).
-  (def (gif-decode-fold a) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+  (def (gif-decode-fold a !e) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (start-decode data lim 0 init fold))
 
   ;; Prepends one frame to the bounded retained-animation accumulator.
@@ -569,7 +569,7 @@
     (gif-decode-frames-opts data (c/codec-default-limits)))
 
   ;; Single-frame decode entrypoint (omits animation precheck-stream so single-frame builds stay lean).
-  (def- (start-decode-one a) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+  (def- (start-decode-one a !e) ((data str) (lim c/CodecLimits) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (match (read-header data lim)
       ((res/Err e) (res/Err e))
       ((res/Ok h)
@@ -619,8 +619,8 @@
                    (header-palette h) (header-ptab h) 0 -1 (header-first h) (header-fold-budget h) (header-limits h))))
 
   ;; Runs decode with optional web/mobile transparent-bg canvas initialization and disposal-2 clearing.
-  (def- (start-decode-ex a) ((data str) (opts GifDecodeOpts) (keep i64) (init a)
-                             (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+  (def- (start-decode-ex a !e) ((data str) (opts GifDecodeOpts) (keep i64) (init a)
+                             (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (let ((lim (gifdecodeopts-limits opts))
           (tbg (gifdecodeopts-transparent-bg opts)))
       (match (read-header data lim)
@@ -637,7 +637,7 @@
                             0 -1 (res/None) (res/None) keep init fold)))))))))
 
   ;; Folds composited frames with GifDecodeOpts (limits + optional web/mobile transparent-bg mode).
-  (def (gif-decode-fold-ex a) ((data str) (opts GifDecodeOpts) (init a) (fold (fn (a GifFrame) a))) -> (res/Result (pair a i64) str)
+  (def (gif-decode-fold-ex a !e) ((data str) (opts GifDecodeOpts) (init a) (fold (fn (a GifFrame) a !e))) -> (res/Result (pair a i64) str) !e
     (start-decode-ex data opts 0 init fold))
 
   ;; Retains frames under GifDecodeOpts (limits + optional web/mobile transparent-bg mode).

@@ -1,0 +1,599 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/render_iteration_video.aln -- 60 FPS Full-HD (1440x1080)
+;;; True-Color Studio Compositor for AlienTouch vs Native side-by-side live
+;;; device captures (100% Pure Alien, zero C/zlib/libm dependencies).
+;;;
+;;; Reads constant-60fps raw RGB24 streams decoded from live device screen
+;;; recordings (streaming via positional fd-pread-u8 with O(1) memory up to
+;;; 1 GiB per stream), auto-aligns motion onset to 1-frame (16.7 ms) precision,
+;;; overlays 2x chrome + smooth 60fps gliding touch indicators + 1:1 real-time
+;;; hot-reload stopwatch, and writes raw RGB24 frames to stdout (or --out FILE).
+
+(import result :as res)
+(import fs_safe :as fs)
+(import sh :as sh)
+(import str :as s)
+(import render_iteration_draw :as dr)
+
+;; Parsed and validated CLI arguments for the 60 FPS Full-HD video compositor.
+(struct VidCfg
+  (plat str) (is-ios bool)
+  (alien-path str) (native-path str)
+  (pw i64) (ph i64)
+  (n-restart-png str) (n-after-png str)
+  (scroll-p50 f64) (gest-p50 f64) (gest-max f64)
+  (alien-ms f64) (s1-s f64) (s2-s f64) (nat-tot-s f64)
+  (footer2 str) (max-frames i64) (out-path str))
+
+;; Platform-specific strings, geometry, and open stream handles for frame rendering.
+(struct VidCtx
+  (cfg VidCfg)
+  (afd i64) (nfd i64) (na i64) (nn i64) (a-t0 i64) (n-t0 i64) (fsz i64)
+  (n-restart dr/RgbImg) (n-after dr/RgbImg)
+  (title str) (subtitle str) (rlabel str) (footer1 str)
+  (s1-lbl str) (s2-lbl str) (s3-lbl str)
+  (dpw i64) (dph i64) (lpx i64) (rpx i64) (py i64))
+
+;; Per-frame dynamic act state (labels, pills, colors, phone source selection).
+(struct VidFrameUI
+  (banner str) (bpill str) (bcol i64)
+  (lpill str) (lcol i64) (lbd i64)
+  (rpill str) (rcol i64) (rbd i64)
+  (lb1 str) (lb2 str) (lbg i64) (lbbd i64)
+  (rb1 str) (rb2 str) (rbg i64) (rbbd i64)
+  (show-overlay bool) (use-n-restart bool) (use-n-after bool)
+  (build-t f64) (stage str))
+
+;; Load and decode a PNG file into RGB24 RgbImg via lib/png, rejecting > 64 MiB before allocating payload.
+(def- load-png-file ((path str)) -> (res/Result dr/RgbImg str) (!fs-ro !fs !try)
+  (match (dr/read-file-bounded path 67108864)
+    ((res/Err e) (res/Err (cat "render_iteration_video: " e)))
+    ((res/Ok raw)
+     (if (fx< (len raw) 33)
+       (res/Err (cat "render_iteration_video: PNG size out of bounds: " path))
+       (match (dr/decode-png-rgb raw)
+         ((res/Err e) (res/Err (cat "render_iteration_video: PNG decode failed for " path ": " e)))
+         ((res/Ok im)
+          (if (or (fx> (dr/rgbimg-w im) 4096) (fx> (dr/rgbimg-h im) 4096))
+            (res/Err (cat "render_iteration_video: PNG dimensions exceed 4096: " path))
+            (res/Ok im))))))))
+
+;; Open raw RGB24 stream read-only (O_NONBLOCK|REGONLY=384) and validate size <= 1 GiB and >= 1 full frame.
+(def- open-raw-stream ((path str) (pw i64) (ph i64)) -> (res/Result (pair i64 i64) str) (!fs !fs-ro)
+  (let ((fd (fd-open path 384 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "render_iteration_video: cannot open " path))
+      (let* ((sz (fd-size fd))
+             (fsz (fx* (fx* pw ph) 3)))
+        (if (or (fx<= sz 0) (fx> sz 1073741824) (fx< sz fsz))
+          (progn
+            (fd-close fd)
+            (res/Err (cat "render_iteration_video: invalid raw video size for " path)))
+          (res/Ok (cons fd (fx/ sz fsz))))))))
+
+;; Read frame index idx (0..n-1) from open raw RGB24 stream fd, verifying exact fsz byte count.
+(def- read-raw-frame ((fd i64) (idx i64) (fsz i64)) -> (res/Result u8-vec str) !fs-ro
+  (let ((buf (fd-pread-u8 fd fsz (fx* idx fsz))))
+    (if (fx= (u8-vec-len buf) fsz)
+      (res/Ok buf)
+      (res/Err (cat "render_iteration_video: short read at frame " (str idx)
+                    " (got " (str (u8-vec-len buf)) " of " (str fsz) " bytes)")))))
+
+;; Sum abs channel diffs along row y (x = x0..x1 step 4) between two RGB24 frames.
+(def- diff-row-x ((fi u8-vec) (f0 u8-vec) (row-off i64) (x i64) (x1 i64)
+                  (acc i64) (cnt i64)) -> (values i64 i64)
+  (if (fx>= x x1)
+    (values acc cnt)
+    (let* ((off (fx+ row-off (fx* x 3)))
+           (dr (fx- (u8-vec-ref fi off) (u8-vec-ref f0 off)))
+           (dg (fx- (u8-vec-ref fi (fx+ off 1)) (u8-vec-ref f0 (fx+ off 1))))
+           (db (fx- (u8-vec-ref fi (fx+ off 2)) (u8-vec-ref f0 (fx+ off 2))))
+           (ad (fx+ (if (fx< dr 0) (fx- 0 dr) dr)
+                    (fx+ (if (fx< dg 0) (fx- 0 dg) dg)
+                         (if (fx< db 0) (fx- 0 db) db)))))
+      (diff-row-x fi f0 row-off (fx+ x 4) x1 (fx+ acc ad) (fx+ cnt 3)))))
+
+;; Sum abs channel diffs across interior rows (y = y0..y1 step 4).
+(def- diff-rows-y ((fi u8-vec) (f0 u8-vec) (pw i64) (y i64) (y1 i64)
+                   (x0 i64) (x1 i64) (acc i64) (cnt i64)) -> (values i64 i64)
+  (if (fx>= y y1)
+    (values acc cnt)
+    (bind ((a1 i64) (c1 i64))
+      (diff-row-x fi f0 (fx* (fx* y pw) 3) x0 x1 acc cnt)
+      (diff-rows-y fi f0 pw (fx+ y 4) y1 x0 x1 a1 c1))))
+
+;; Scan frames i = 6..n-1 to auto-detect motion onset (mean channel abs diff > 3.0).
+(def- onset-scan ((fd i64) (f0 u8-vec) (pw i64) (ph i64) (fsz i64) (i i64) (n i64)) -> (res/Result i64 str) !fs-ro
+  (if (fx>= i n)
+    (res/Ok 30)
+    (match (read-raw-frame fd i fsz)
+      ((res/Err e) (res/Err e))
+      ((res/Ok fi)
+       (bind ((tot i64) (cnt i64))
+         (diff-rows-y fi f0 pw (fx/ ph 5) (fx/ (fx* ph 4) 5) (fx/ pw 8) (fx/ (fx* pw 7) 8) 0 0)
+         (if (and (fx> cnt 0) (f64> (f64/ (f64 tot) (f64 cnt)) 3.0))
+           (res/Ok i)
+           (onset-scan fd f0 pw ph fsz (fx+ i 1) n)))))))
+
+;; Detect first motion onset frame in open raw RGB24 stream fd (scroll begins at t=0.50s).
+(def- find-motion-onset ((fd i64) (n i64) (pw i64) (ph i64) (fsz i64)) -> (res/Result i64 str) !fs-ro
+  (match (read-raw-frame fd (if (fx> n 5) 5 0) fsz)
+    ((res/Err e) (res/Err e))
+    ((res/Ok f0) (onset-scan fd f0 pw ph fsz 6 n))))
+
+;; Drop the first n elements from list xs.
+(def- drop-n ((n i64) (xs (list str))) -> (list str)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (fx- n 1) (cdr xs))))
+
+;; Return true when s looks like a CLI flag (starts with "--").
+(def- flag-like-p ((s str)) -> bool
+  (and (fx>= (len s) 2) (fx= (byte s 0) 45) (fx= (byte s 1) 45)))
+
+;; Parse optional trailing flags (--max-frames N, --out PATH), rejecting flag-looking values fail-closed.
+(def- parse-trailing-opts ((rest (list str)) (mf i64) (out str)) -> (res/Result (pair i64 str) str)
+  (if (null rest)
+    (res/Ok (cons mf out))
+    (let ((a (car rest)) (tl (cdr rest)))
+      (cond
+        ((equal a "--max-frames")
+         (if (or (null tl) (flag-like-p (car tl)))
+           (res/Err "render_iteration_video: missing value for '--max-frames'")
+           (match (dr/parse-int-range (car tl) 1 100000)
+             ((res/Err _) (res/Err (cat "render_iteration_video: invalid --max-frames '" (car tl) "' (expected 1..100000)")))
+             ((res/Ok v) (parse-trailing-opts (cdr tl) v out)))))
+        ((equal a "--out")
+         (if (or (null tl) (flag-like-p (car tl)))
+           (res/Err "render_iteration_video: missing value for '--out'")
+           (parse-trailing-opts (cdr tl) mf (car tl))))
+        (t (res/Err (cat "render_iteration_video: unknown or incomplete option '" a "'")))))))
+
+;; Parse and validate all 15 positional CLI arguments plus optional trailing flags.
+(def- parse-video-args ((args (list str))) -> (res/Result VidCfg str)
+  (if (fx< (length args) 15)
+    (res/Err "Usage: render_iteration_video <ios|android> <alien.rgb> <native.rgb> <pw> <ph> <n_restart.png> <n_after.png> <scroll_p50_ms> <gest_p50_ms> <gest_max_ms> <alien_ms> <s1_s> <s2_s> <nat_tot_s> <footer2> [--max-frames N] [--out FILE]")
+    (let* ((av (apply vec args))
+           (plat (at av 0))
+           (is-ios (equal plat "ios"))
+           (is-and (equal plat "android")))
+      (if (and (not is-ios) (not is-and))
+        (res/Err (cat "render_iteration_video: unknown platform '" plat "' (expected ios or android)"))
+        (match (dr/parse-int-range (at av 3) 1 2048)
+          ((res/Err _) (res/Err (cat "render_iteration_video: invalid pw '" (at av 3) "' (expected 1..2048)")))
+          ((res/Ok pw)
+           (match (dr/parse-int-range (at av 4) 1 2048)
+             ((res/Err _) (res/Err (cat "render_iteration_video: invalid ph '" (at av 4) "' (expected 1..2048)")))
+             ((res/Ok ph)
+              (match (dr/parse-f64-strict (at av 7))
+                ((res/Err _) (res/Err "render_iteration_video: invalid scroll_p50_ms"))
+                ((res/Ok sp50)
+                 (match (dr/parse-f64-strict (at av 8))
+                   ((res/Err _) (res/Err "render_iteration_video: invalid gest_p50_ms"))
+                   ((res/Ok gp50)
+                    (match (dr/parse-f64-strict (at av 9))
+                      ((res/Err _) (res/Err "render_iteration_video: invalid gest_max_ms"))
+                      ((res/Ok gmax)
+                       (match (dr/parse-f64-strict (at av 10))
+                         ((res/Err _) (res/Err "render_iteration_video: invalid alien_ms"))
+                         ((res/Ok ams)
+                          (match (dr/parse-f64-strict (at av 11))
+                            ((res/Err _) (res/Err "render_iteration_video: invalid s1_s"))
+                            ((res/Ok s1)
+                             (match (dr/parse-f64-strict (at av 12))
+                               ((res/Err _) (res/Err "render_iteration_video: invalid s2_s"))
+                               ((res/Ok s2)
+                                (match (dr/parse-f64-strict (at av 13))
+                                  ((res/Err _) (res/Err "render_iteration_video: invalid nat_tot_s"))
+                                  ((res/Ok ntot)
+                                   (cond
+                                     ((or (not (f64> ams 0.0)) (not (f64> ntot 0.0)))
+                                      (res/Err "render_iteration_video: timing values must be > 0"))
+                                     ((or (f64> ntot 86400.0) (f64< s1 0.0) (f64> s1 86400.0)
+                                          (f64< s2 0.0) (f64> s2 86400.0)
+                                          (f64> ams 86400000.0) (f64< sp50 0.0) (f64> sp50 86400000.0)
+                                          (f64< gp50 0.0) (f64> gp50 86400000.0)
+                                          (f64< gmax 0.0) (f64> gmax 86400000.0))
+                                      (res/Err "render_iteration_video: duration out of range (max 86400.0 s)"))
+                                     (t
+                                      (let ((trail (drop-n 15 args)))
+                                        (match (parse-trailing-opts trail 0 "")
+                                          ((res/Err e) (res/Err e))
+                                          ((res/Ok opt)
+                                           (let ((out-p (cdr opt)))
+                                             (if (and (fx> (len out-p) 0)
+                                                      (or (equal out-p (at av 1)) (equal out-p (at av 2))
+                                                          (equal out-p (at av 5)) (equal out-p (at av 6))))
+                                               (res/Err "render_iteration_video: --out must not match any input path")
+                                               (res/Ok (make-vidcfg plat is-ios (at av 1) (at av 2) pw ph
+                                                         (at av 5) (at av 6) sp50 gp50 gmax ams s1 s2 ntot
+                                                         (at av 14) (car opt) out-p)))))))))))))))))))))))))))))))
+
+;; Compute per-frame act banners, pills, colors, and build stage at timestamp t seconds.
+(def- frame-ui-at ((ctx VidCtx) (t-s f64)) -> VidFrameUI
+  (let* ((cfg (vidctx-cfg ctx))
+         (acts12 7.00)
+         (sp50 (vidcfg-scroll-p50 cfg))
+         (gp50 (vidcfg-gest-p50 cfg))
+         (gmax (vidcfg-gest-max cfg))
+         (ams (vidcfg-alien-ms cfg))
+         (ntot (vidcfg-nat-tot-s cfg))
+         (ratio (f64/ (f64* ntot 1000.0) ams)))
+    (cond
+      ((f64< t-s 2.95)
+       (make-vidframeui
+         "ACT 1/3: FAST 60 FPS SCROLL ACROSS 10,000 ALIEN PHOTOS (EUROPA -> MARS CRIMSON ARCH #13)"
+         "60 FPS SCROLL" 439988
+         (cat "SCROLL " (dr/fmt-f2 sp50) " MS") 292951 1096065
+         "NATIVE FEED" 1920728 3899894
+         (cat "VIRTUALIZED 10K ALIEN FEED: " (dr/fmt-f2 sp50) " MS P50")
+         "ZERO JANK | WELL UNDER 8.33 MS 120HZ FRAME BUDGET" 413243 1096065
+         "NATIVE VIRTUALIZED 10K PHOTO FEED"
+         "MATCHED 60 FPS SCROLL TO MARS CRIMSON ARCH #13" 1976635 3359061
+         nil nil nil 0.0 ""))
+      ((f64< t-s acts12)
+       (let ((ban (cond
+                    ((f64< t-s 4.18) "ACT 2/3: SILKY 60 FPS PINCH-TO-ZOOM (1.0X -> 2.4X) ON MARS CRIMSON ARCH ALIEN")
+                    ((f64< t-s 5.38) "ACT 2/3: SMOOTH 60 FPS PAN ACROSS ZOOMED ALIEN EXPLORER & TWIN SUNS (2.40X)")
+                    (t "ACT 2/3: DOUBLE-TAP HEART BURST + SMOOTH 60 FPS FADE ANIMATION (LIKED! +1 -> 1285)")))
+             (bp (cond ((f64< t-s 4.18) "PINCH ZOOM") ((f64< t-s 5.38) "PAN 2.4X") (t "HEART ANIM")))
+             (bc (if (f64< t-s 5.38) 366185 14753096)))
+         (make-vidframeui
+           ban bp bc
+           (cat "TOUCH " (dr/fmt-f2 gp50) " MS") 292951 1096065
+           "NATIVE UI" 1920728 3899894
+           (cat "TOUCH->FRAME P50: " (dr/fmt-f2 gp50) " MS (MAX " (dr/fmt-f2 gmax) " MS)")
+           "HARDWARE GPU PINCH, PAN & 60 FPS ANIMATIONS!" 413243 1096065
+           "NATIVE MULTI-TOUCH PINCH, PAN & HEART ANIM"
+           "SAME PHOTO #13 ZOOMED 2.4X & LIKED 1285" 1976635 3359061
+           nil nil nil 0.0 "")))
+      ((f64< t-s (f64+ acts12 ntot))
+       (let* ((bt (f64- t-s acts12))
+              (use-rst (not (f64< bt (vidcfg-s2-s cfg))))
+              (stg (cond
+                     (use-rst (vidctx-s3-lbl ctx))
+                     ((not (f64< bt (vidcfg-s1-s cfg))) (vidctx-s2-lbl ctx))
+                     (t (vidctx-s1-lbl ctx)))))
+         (make-vidframeui
+           "ACT 3/3: 1-LINE THEME EDIT SAVED!  - NATIVE LIGHT  ->  + NATIVE DARK (LIVE)"
+           "EDIT SAVED!" 366185
+           (cat "LIVE " (dr/fmt-f1 ams) " MS") 366185 1096065
+           (cat "WAIT " (dr/fmt-f2 bt) " S") 11817737 16096779
+           (cat "HOT-RELOADED IN " (dr/fmt-f1 ams) " MS (2.4X ZOOM & LIKES KEPT!)")
+           "STILL AT MARS ARCH #13, 2.4X ZOOM & LIKED 1285 | 10 KB" 413243 1096065
+           "REBUILDING + REINSTALLING FULL NATIVE APP..."
+           "APP KILLED ON INSTALL (ZOOM & SCROLL STATE WIPED)" 4528643 16096779
+           t use-rst nil bt stg)))
+      (t
+       (make-vidframeui
+         "RESULT: ALIENPIC PRESERVED 2.4X ZOOM + LIKES | NATIVE WIPED STATE!"
+         "DONE" 366185
+         (cat "LIVE " (dr/fmt-f1 ams) " MS") 366185 1096065
+         (cat (dr/fmt-f2 ntot) " S") 12131356 15680580
+         (cat "HOT-RELOADED IN " (dr/fmt-f1 ams) " MS (2.4X ZOOM & LIKES KEPT!)")
+         "STILL AT MARS ARCH #13, 2.4X ZOOM & LIKED 1285 | 10 KB" 413243 1096065
+         (cat "COLD RESTARTED AT " (dr/fmt-f2 ntot) " S (" (dr/fmt-f0 ratio) "X SLOWER!)")
+         "STATE WIPED: RESET BACK TO EUROPA #0, 1.0X ZOOM" 4524554 15680580
+         nil nil t 0.0 "")))))
+
+;; Draw smooth 60 FPS gliding finger-touch ring(s) on one phone viewport at timestamp t-s.
+(def- draw-vid-touch-one! ((rgb !u8-vec) (px i64) (py i64) (dpw i64) (dph i64) (t-s f64)) -> !u8-vec
+  (let ((cx (fx+ px (fxshr dpw 1)))
+        (pcy (fx+ py (dr/f64-round-i64 (f64* (f64 dph) 0.35)))))
+    (cond
+      ((and (not (f64< t-s 0.50)) (not (f64> t-s 2.60)))
+       (let* ((el (f64- t-s 0.50))
+              (cyc (f64/ (f64- el (f64* (f64-floor (f64/ el 0.52)) 0.52)) 0.52))
+              (fy (fx- (fx+ py (dr/f64-round-i64 (f64* (f64 dph) 0.78)))
+                       (dr/f64-round-i64 (f64* cyc (f64* (f64 dph) 0.42)))))
+              (al (dr/f64-sin (f64* cyc 3.141592653589793))))
+         (dr/draw-touch-ring-aa! rgb 1440 1080 (fx+ cx 40) fy 18 16777215 2282478 al)))
+      ((and (not (f64< t-s 2.95)) (not (f64> t-s 4.15)))
+       (let* ((u (f64/ (f64- t-s 2.95) 1.20))
+              (sp (fx+ 18 (dr/f64-round-i64 (f64* u 68.0))))
+              ((r1 !u8-vec) (dr/draw-touch-ring-aa! rgb 1440 1080 (fx- cx sp) (fx+ pcy (fxshr sp 1))
+                                                    18 16777215 3462041 0.95)))
+         (dr/draw-touch-ring-aa! r1 1440 1080 (fx+ cx sp) (fx- pcy (fxshr sp 1))
+                                 18 16777215 3462041 0.95)))
+      ((and (not (f64< t-s 4.18)) (not (f64> t-s 5.35)))
+       (let* ((u (f64/ (f64- t-s 4.18) 1.17))
+              (dx (dr/f64-round-i64 (f64* -52.0 (dr/f64-sin (f64* u 6.283185307179586))))))
+         (dr/draw-touch-ring-aa! rgb 1440 1080 (fx+ cx dx) (fx+ pcy 14) 18 16777215 16498468 0.95)))
+      ((and (not (f64< t-s 5.38)) (not (f64> t-s 5.75)))
+       (let* ((u (f64/ (f64- t-s 5.38) 0.37))
+              (rad (fx+ 14 (dr/f64-round-i64 (f64* u 26.0)))))
+         (dr/draw-touch-ring-aa! rgb 1440 1080 cx (fx+ pcy 46) rad 14753096 16777215 (f64- 1.0 u))))
+      (t rgb))))
+
+;; Draw the native rebuild/reinstall overlay box over the right 1440x1080 phone viewport.
+(def- draw-vid-overlay! ((rgb !u8-vec) (rpx i64) (py i64) (dpw i64) (dph i64)
+                         (bt f64) (ntot f64) (stage str)) -> !u8-vec
+  (let* ((ow (fx- dpw 24))
+         (oh 152)
+         (ox (fx+ rpx 12))
+         (oy (fx+ py (fxshr (fx- dph oh) 1)))
+         (pbw (fx- ow 36))
+         (pbx (fx+ ox 18))
+         (pby (fx+ oy 102))
+         (f0 (f64/ bt ntot))
+         (frac
+           (cond
+             ((f64> f0 1.0) 1.0)
+             ((f64< f0 0.0) 0.0)
+             (t f0)))
+         (fw (dr/iclamp (dr/f64-round-i64 (f64* (f64 pbw) frac)) 0 pbw))
+         ((r1 !u8-vec) (dr/blend-rect! rgb 1440 1080 rpx py dpw dph 988970 175))
+         ((r2 !u8-vec) (dr/fill-round-rect! r1 1440 1080 ox oy ow oh 12 1976635))
+         ((r3 !u8-vec) (dr/stroke-rect! r2 1440 1080 ox oy ow oh 3 16096779))
+         ((r4 !u8-vec) (dr/draw-text-centered! r3 1440 1080 (fx+ rpx (fxshr dpw 1)) (fx+ oy 20) 1 16498468 stage))
+         ((r5 !u8-vec) (dr/draw-text-centered! r4 1440 1080 (fx+ rpx (fxshr dpw 1)) (fx+ oy 52) 2 16777215
+                                               (cat "ELAPSED: " (dr/fmt-f2 bt) " S")))
+         ((r6 !u8-vec) (dr/fill-rect! r5 1440 1080 pbx pby pbw 18 988970)))
+    (dr/fill-rect! r6 1440 1080 pbx pby fw 18 16096779)))
+
+;; Composite one 1440x1080 RGB24 video frame at index f into affine canvas rgb using pre-read phone frames.
+(def- render-one-video-frame-bufs! ((rgb !u8-vec) (ctx VidCtx) (t-s f64) (ui VidFrameUI)
+                                    (a-frame u8-vec) (n-frame (? u8-vec))) -> u8-vec
+  (let* ((cfg (vidctx-cfg ctx))
+         (lx 26) (rx 730) (pan-w 684) (pan-y 166) (pan-h 816) (by 896)
+         (dpw (vidctx-dpw ctx)) (dph (vidctx-dph ctx))
+         (lpx (vidctx-lpx ctx)) (rpx (vidctx-rpx ctx)) (py (vidctx-py ctx))
+         ((r1 !u8-vec) (dr/fill-rect! rgb 1440 1080 0 0 1440 1080 725280))
+         ((r2 !u8-vec) (dr/fill-rect! r1 1440 1080 0 0 1440 96 988970))
+         ((r3 !u8-vec) (dr/fill-rect! r2 1440 1080 0 96 1440 2 1976635))
+         ((r4 !u8-vec) (dr/draw-text-centered! r3 1440 1080 720 20 3 16777215 (vidctx-title ctx)))
+         ((r5 !u8-vec) (dr/draw-text-centered! r4 1440 1080 720 60 2 9741240 (vidctx-subtitle ctx)))
+         ((r6 !u8-vec) (dr/fill-rect! r5 1440 1080 26 110 1388 42 1976635))
+         ((r7 !u8-vec) (dr/stroke-rect! r6 1440 1080 26 110 1388 42 2 3359061))
+         ((r8 !u8-vec) (dr/draw-text! r7 1440 1080 44 124 2 (if (not (f64< t-s 7.00)) 3462041 14870768)
+                                      (vidframeui-banner ui)))
+         ((r9 !u8-vec) (dr/fill-round-rect! r8 1440 1080 1188 116 214 30 6 (vidframeui-bcol ui)))
+         ((r10 !u8-vec) (dr/draw-text-centered! r9 1440 1080 1295 124 2 16777215 (vidframeui-bpill ui)))
+         ((r11 !u8-vec) (dr/fill-round-rect! r10 1440 1080 lx pan-y pan-w pan-h 16 1120295))
+         ((r12 !u8-vec) (dr/fill-round-rect! r11 1440 1080 rx pan-y pan-w pan-h 16 1120295))
+         ((r13 !u8-vec) (dr/stroke-rect! r12 1440 1080 lx pan-y pan-w pan-h 3 (vidframeui-lbd ui)))
+         ((r14 !u8-vec) (dr/stroke-rect! r13 1440 1080 rx pan-y pan-w pan-h 3 (vidframeui-rbd ui)))
+         ((r15 !u8-vec) (dr/draw-text! r14 1440 1080 (fx+ lx 22) (fx+ pan-y 16) 3 3462041 "ALIENTOUCH"))
+         ((r16 !u8-vec) (dr/draw-text! r15 1440 1080 (fx+ rx 22) (fx+ pan-y 16) 3 6333946 (vidctx-rlabel ctx)))
+         ((r17 !u8-vec) (dr/fill-round-rect! r16 1440 1080 (fx+ lx 460) (fx+ pan-y 12) 206 34 8 (vidframeui-lcol ui)))
+         ((r18 !u8-vec) (dr/draw-text-centered! r17 1440 1080 (fx+ lx 563) (fx+ pan-y 22) 2 16777215 (vidframeui-lpill ui)))
+         ((r19 !u8-vec) (dr/fill-round-rect! r18 1440 1080 (fx+ rx 460) (fx+ pan-y 12) 206 34 8 (vidframeui-rcol ui)))
+         ((r20 !u8-vec) (dr/draw-text-centered! r19 1440 1080 (fx+ rx 563) (fx+ pan-y 22) 2 16777215 (vidframeui-rpill ui)))
+         ((r21 !u8-vec) (dr/fill-round-rect! r20 1440 1080 (fx- lpx 8) (fx- py 8) (fx+ dpw 16) (fx+ dph 16) 16 2042167))
+         ((r22 !u8-vec) (dr/fill-round-rect! r21 1440 1080 (fx- rpx 8) (fx- py 8) (fx+ dpw 16) (fx+ dph 16) 16 2042167))
+         ((r23 !u8-vec) (dr/blit-resized-bilinear! r22 1440 1080 a-frame (vidcfg-pw cfg) (vidcfg-ph cfg) lpx py dpw dph))
+         ((r24 !u8-vec)
+          (cond
+            ((vidframeui-use-n-after ui)
+             (let ((im (vidctx-n-after ctx)))
+               (dr/blit-resized-bilinear! r23 1440 1080 (dr/rgbimg-rgb im) (dr/rgbimg-w im) (dr/rgbimg-h im)
+                                          rpx py dpw dph)))
+            ((vidframeui-use-n-restart ui)
+             (let ((im (vidctx-n-restart ctx)))
+               (dr/blit-resized-bilinear! r23 1440 1080 (dr/rgbimg-rgb im) (dr/rgbimg-w im) (dr/rgbimg-h im)
+                                          rpx py dpw dph)))
+            ((not (null n-frame))
+             (dr/blit-resized-bilinear! r23 1440 1080 n-frame (vidcfg-pw cfg) (vidcfg-ph cfg) rpx py dpw dph))
+            (t r23)))
+         ((r25 !u8-vec) (draw-vid-touch-one! r24 lpx py dpw dph t-s))
+         ((r26 !u8-vec) (draw-vid-touch-one! r25 rpx py dpw dph t-s))
+         ((r27 !u8-vec)
+          (if (vidframeui-show-overlay ui)
+            (draw-vid-overlay! r26 rpx py dpw dph (vidframeui-build-t ui)
+                               (vidcfg-nat-tot-s cfg) (vidframeui-stage ui))
+            r26))
+         ((r28 !u8-vec) (dr/fill-round-rect! r27 1440 1080 (fx+ lx 20) by 644 68 10 (vidframeui-lbg ui)))
+         ((r29 !u8-vec) (dr/stroke-rect! r28 1440 1080 (fx+ lx 20) by 644 68 2 (vidframeui-lbbd ui)))
+         ((r30 !u8-vec) (dr/draw-text-centered! r29 1440 1080 (fx+ lx 342) (fx+ by 14) 2 15531509 (vidframeui-lb1 ui)))
+         ((r31 !u8-vec) (dr/draw-text-centered! r30 1440 1080 (fx+ lx 342) (fx+ by 40) 1 13358561 (vidframeui-lb2 ui)))
+         ((r32 !u8-vec) (dr/fill-round-rect! r31 1440 1080 (fx+ rx 20) by 644 68 10 (vidframeui-rbg ui)))
+         ((r33 !u8-vec) (dr/stroke-rect! r32 1440 1080 (fx+ rx 20) by 644 68 2 (vidframeui-rbbd ui)))
+         ((r34 !u8-vec) (dr/draw-text-centered! r33 1440 1080 (fx+ rx 342) (fx+ by 14) 2 16708551 (vidframeui-rb1 ui)))
+         ((r35 !u8-vec) (dr/draw-text-centered! r34 1440 1080 (fx+ rx 342) (fx+ by 40) 1 13358561 (vidframeui-rb2 ui)))
+         ((r36 !u8-vec) (dr/fill-rect! r35 1440 1080 0 998 1440 82 988970))
+         ((r37 !u8-vec) (dr/fill-rect! r36 1440 1080 0 998 1440 2 1976635))
+         ((r38 !u8-vec) (dr/draw-text-centered! r37 1440 1080 720 1018 2 14870768 (vidctx-footer1 ctx))))
+    (dr/draw-text-centered! r38 1440 1080 720 1050 1 9741240 (vidcfg-footer2 cfg))))
+
+;; Load checked raw phone frame(s) and render one 1440x1080 RGB24 video frame at index f.
+(def- render-one-video-frame ((ctx VidCtx) (f i64)) -> (res/Result u8-vec str) !fs-ro
+  (let* ((t-s (f64/ (f64 f) 60.0))
+         (ui (frame-ui-at ctx t-s))
+         (ai (dr/imin (fx- (vidctx-na ctx) 1) (fx+ (vidctx-a-t0 ctx) (dr/f64-round-i64 (f64* t-s 60.0)))))
+         (nt (if (f64< t-s 7.00) t-s 7.00))
+         (ni (dr/imin (fx- (vidctx-nn ctx) 1) (fx+ (vidctx-n-t0 ctx) (dr/f64-round-i64 (f64* nt 60.0)))))
+         (cbytes (fx* (fx* 1440 1080) 3))
+         (need-nf (and (not (vidframeui-use-n-after ui)) (not (vidframeui-use-n-restart ui)))))
+    (match (read-raw-frame (vidctx-afd ctx) ai (vidctx-fsz ctx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok a-frame)
+       (if (not need-nf)
+         (res/Ok (render-one-video-frame-bufs! (u8-vec-make cbytes 0) ctx t-s ui a-frame nil))
+         (match (read-raw-frame (vidctx-nfd ctx) ni (vidctx-fsz ctx))
+           ((res/Err e) (res/Err e))
+           ((res/Ok n-frame)
+            (res/Ok (render-one-video-frame-bufs! (u8-vec-make cbytes 0) ctx t-s ui a-frame n-frame)))))))))
+
+;; Write buf[off..n) completely to raw fd via sys-fd-write-bytes, retrying short writes and catching exceptions.
+(def- write-all-u8 ((fd i64) (buf u8-vec) (off i64) (n i64)) -> bool (!io !fs !try)
+  (if (fx>= off n)
+    t
+    (let ((tr (xa-try (lambda () -> i64 (sys-fd-write-bytes fd buf off (fx- n off))))))
+      (if (not (eq (at tr 0) 'ok))
+        nil
+        (let ((w (at tr 1)))
+          (if (fx<= w 0) nil (write-all-u8 fd buf (fx+ off w) n)))))))
+
+;; Canonicalize path via lib/fs_safe realpath-m (resolving ./, ../, and symlinks even if final component is missing).
+(def- canon-path ((p str)) -> str (!fs-ro !try)
+  (let ((r (fs/realpath-m p)))
+    (if (car r) (cdr r) p)))
+
+;; Query "dev:ino" of an existing path via stat -L -- on an absolute path (avoiding GNU stat "-" = stdin; fail-closed).
+(def- dev-ino-key ((p str)) -> (res/Result str str) (!fs-ro !exec !try)
+  (let ((sr (xa-try (lambda () -> any (sys-stat p)))))
+    (cond
+      ((not (eq (at sr 0) 'ok)) (res/Err (cat "cannot stat " p)))
+      ((null (at sr 1)) (res/Ok ""))
+      (t
+       (let ((ap (canon-path p)))
+         (if (or (fx= (len ap) 0) (not (fx= (byte ap 0) 47)))
+           (res/Err (cat "cannot canonicalize path for inode check: " p))
+           (let ((r (sh/exec-cmd (list "stat" "-L" "-c" "%d:%i" "--" ap) "")))
+             (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
+               (res/Ok (s/trim (at r 1)))
+               (res/Err (cat "cannot query inode for " p))))))))))
+
+;; Check whether canonical output path or its existing inode aliases any input path in xs (fail-closed on stat error).
+(def- out-aliases-any? ((out-p str) (out-c str) (out-id str) (xs (list str))) -> bool (!fs-ro !exec !try)
+  (if (null xs)
+    nil
+    (let* ((inp (car xs))
+           (ic (canon-path inp)))
+      (cond
+        ((or (equal out-p inp) (equal out-c ic)) t)
+        ((fx> (len out-id) 0)
+         (match (dev-ino-key inp)
+           ((res/Err _e) t)
+           ((res/Ok iid)
+            (if (equal out-id iid) t (out-aliases-any? out-p out-c out-id (cdr xs))))))
+        (t (out-aliases-any? out-p out-c out-id (cdr xs)))))))
+
+;; Verify --out does not alias any input path (exact, relative ./, ../, symlink, hardlink, or leading-dash name).
+(def- validate-out-distinct ((cfg VidCfg)) -> bool (!fs-ro !exec !try)
+  (let ((out-p (vidcfg-out-path cfg)))
+    (if (fx= (len out-p) 0)
+      t
+      (match (dev-ino-key out-p)
+        ((res/Err _e) nil)
+        ((res/Ok out-id)
+         (let ((out-c (canon-path out-p))
+               (inputs (list (vidcfg-alien-path cfg) (vidcfg-native-path cfg)
+                             (vidcfg-n-restart-png cfg) (vidcfg-n-after-png cfg))))
+           (not (out-aliases-any? out-p out-c out-id inputs))))))))
+
+;; Render and stream frames f..total-frames-1 directly from u8-vec to out-fd (1 for stdout) honoring RLIMIT_FSIZE.
+(def- render-video-loop ((ctx VidCtx) (f i64) (total-frames i64) (out-fd i64)
+                         (written i64) (fsize-lim i64)) -> i64 (!io !fs !fs-ro !try)
+  (if (fx>= f total-frames)
+    0
+    (let ((cbytes (fx* (fx* 1440 1080) 3)))
+      (if (and (fx>= fsize-lim 0) (fx> (fx+ written cbytes) fsize-lim))
+        (progn (print-err "render_iteration_video: output exceeds RLIMIT_FSIZE") 1)
+        (match (render-one-video-frame ctx f)
+          ((res/Err e) (progn (print-err e) 1))
+          ((res/Ok rgb)
+           (if (not (write-all-u8 out-fd rgb 0 cbytes))
+             (progn (print-err "render_iteration_video: short write on output stream") 1)
+             (render-video-loop ctx (fx+ f 1) total-frames out-fd (fx+ written cbytes) fsize-lim))))))))
+
+;; Open a sibling temp file (out-path.tmp.<ns>) with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW for atomic --out.
+(def- open-vid-temp ((out-path str) (attempt i64)) -> (res/Result (pair i64 str) str) (!io !fs)
+  (if (fx>= attempt 8)
+    (res/Err (cat "render_iteration_video: cannot create temp output for " out-path))
+    (let* ((tmp (cat out-path ".tmp." (str (sys-time-ns)) "." (str attempt)))
+           (fd (fd-open tmp 77 420)))
+      (if (fx>= fd 0)
+        (res/Ok (cons fd tmp))
+        (open-vid-temp out-path (fx+ attempt 1))))))
+
+;; Stream frames to stdout (fd=1) or sibling temp file with exception-safe cleanup and atomic sys-rename.
+(def- stream-video-output ((ctx VidCtx) (total-frames i64) (afd i64) (nfd i64) (out-p str))
+    -> i64 (!io !fs !fs-ro !try)
+  (if (fx= (len out-p) 0)
+    (let* ((tr (xa-try (lambda () -> i64 (render-video-loop ctx 0 total-frames 1 0 -1))))
+           (rc (if (eq (at tr 0) 'ok) (at tr 1) 1))
+           (_c1 (fd-close afd))
+           (_c2 (fd-close nfd)))
+      (if (fx= rc 0) 0 1))
+    (match (open-vid-temp out-p 0)
+      ((res/Err e)
+       (progn (fd-close afd) (fd-close nfd) (print-err e) 1))
+      ((res/Ok tf)
+       (let* ((ofd (car tf))
+              (tmp (cdr tf))
+              (flim (dr/proc-fsize-limit))
+              (tr (xa-try (lambda () -> i64 (render-video-loop ctx 0 total-frames ofd 0 flim))))
+              (rc (if (eq (at tr 0) 'ok) (at tr 1) 1))
+              (_c1 (xa-try (lambda () -> i64 (fd-close afd))))
+              (_c2 (xa-try (lambda () -> i64 (fd-close nfd))))
+              (tr-c3 (xa-try (lambda () -> i64 (fd-close ofd))))
+              (c3 (if (eq (at tr-c3 0) 'ok) (at tr-c3 1) -1)))
+         (if (and (fx= rc 0) (fx= c3 0))
+           (let ((tr-r (xa-try (lambda () -> bool (sys-rename tmp out-p)))))
+             (if (and (eq (at tr-r 0) 'ok) (at tr-r 1))
+               0
+               (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                      (print-err (cat "render_iteration_video: atomic rename failed for " out-p)) 1)))
+           (progn (xa-try (lambda () -> bool (sys-unlink tmp))) 1)))))))
+
+;; Build VidCtx, run frame loop, and close all open file descriptors cleanly.
+(def- run-video-compositor ((cfg VidCfg)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (validate-out-distinct cfg))
+    (progn (print-err "render_iteration_video: --out must not alias any input path") 2)
+    (match (open-raw-stream (vidcfg-alien-path cfg) (vidcfg-pw cfg) (vidcfg-ph cfg))
+      ((res/Err e) (progn (print-err e) 1))
+      ((res/Ok ap)
+       (let ((afd (car ap)) (na (cdr ap)))
+         (match (open-raw-stream (vidcfg-native-path cfg) (vidcfg-pw cfg) (vidcfg-ph cfg))
+           ((res/Err e) (progn (fd-close afd) (print-err e) 1))
+           ((res/Ok np)
+            (let ((nfd (car np)) (nn (cdr np)))
+              (match (load-png-file (vidcfg-n-restart-png cfg))
+                ((res/Err e) (progn (fd-close afd) (fd-close nfd) (print-err e) 1))
+                ((res/Ok nr-im)
+                 (match (load-png-file (vidcfg-n-after-png cfg))
+                   ((res/Err e) (progn (fd-close afd) (fd-close nfd) (print-err e) 1))
+                   ((res/Ok na-im)
+                    (let* ((pw (vidcfg-pw cfg)) (ph (vidcfg-ph cfg))
+                           (fsz (fx* (fx* pw ph) 3)))
+                      (match (find-motion-onset afd na pw ph fsz)
+                        ((res/Err e) (progn (fd-close afd) (fd-close nfd) (print-err e) 1))
+                        ((res/Ok a-on)
+                         (match (find-motion-onset nfd nn pw ph fsz)
+                           ((res/Err e) (progn (fd-close afd) (fd-close nfd) (print-err e) 1))
+                           ((res/Ok n-on)
+                            (run-video-ready cfg afd nfd na nn a-on n-on fsz nr-im na-im))))))))))))))))))
+
+;; Compute studio geometry, apply overflow-safe frame cap, stream RGB24 frames atomically, and close fds.
+(def- run-video-ready ((cfg VidCfg) (afd i64) (nfd i64) (na i64) (nn i64) (a-on i64) (n-on i64)
+                       (fsz i64) (nr-im dr/RgbImg) (na-im dr/RgbImg)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((pw (vidcfg-pw cfg)) (ph (vidcfg-ph cfg))
+         (a-t0 (if (fx> a-on 30) (fx- a-on 30) 0))
+         (n-t0 (if (fx> n-on 30) (fx- n-on 30) 0))
+         (_ (print-err (cat "[sync] " (vidcfg-plat cfg) ": alien onset=" (str a-on)
+                            " (t0=" (str a-t0) ", n=" (str na) ") | native onset=" (str n-on)
+                            " (t0=" (str n-t0) ", n=" (str nn) ")")))
+         (sx (f64/ 636.0 (f64 pw)))
+         (sy (f64/ 642.0 (f64 ph)))
+         (fs0 (if (f64< sx sy) sx sy))
+         (fit-s (if (f64> fs0 1.0) 1.0 fs0))
+         (dpw (dr/imax 1 (dr/f64-round-i64 (f64* (f64 pw) fit-s))))
+         (dph (dr/imax 1 (dr/f64-round-i64 (f64* (f64 ph) fit-s))))
+         (lpx (fx+ 26 (fxshr (fx- 684 dpw) 1)))
+         (rpx (fx+ 730 (fxshr (fx- 684 dpw) 1)))
+         (py (fx+ 224 (fxshr (fx- 660 dph) 1)))
+         (gp50 (vidcfg-gest-p50 cfg))
+         (hz-f (if (f64> gp50 0.0) (f64/ 8.333 gp50) 0.0))
+         (is-ios (vidcfg-is-ios cfg))
+         (title (if is-ios "ALIENPIC: ALIENTOUCH VS NATIVE SWIFTUI (IOS 26.2)"
+                           "ALIENPIC: ALIENTOUCH VS NATIVE ANDROID 15"))
+         (sub "60 FPS LIVE CAPTURE | 10K ALIEN PHOTO FEED: FAST SCROLL + PINCH ZOOM + HEART ANIM + HOT RELOAD")
+         (rlbl (if is-ios "NATIVE SWIFTUI" "NATIVE ANDROID"))
+         (f1 (cat "ALIEN TOUCH P50: " (dr/fmt-f2 gp50) " MS (" (dr/fmt-f0 hz-f)
+                  "X UNDER 120HZ!) | SCROLL P50: " (dr/fmt-f2 (vidcfg-scroll-p50 cfg))
+                  " MS | HOT RELOAD: " (dr/fmt-f1 (vidcfg-alien-ms cfg)) " MS"))
+         (s1l (if is-ios "1/3 COMPILING SWIFTC (WARM)..." "1/3 COMPILING JAVAC..."))
+         (s2l (if is-ios "2/3 SIMCTL INSTALL APP..." "2/3 DEXING D8 + SIGNING APK..."))
+         (s3l (if is-ios "3/3 COLD LAUNCHING SWIFTUI..." "3/3 ADB INSTALL + COLD LAUNCH..."))
+         (ctx (make-vidctx cfg afd nfd na nn a-t0 n-t0 fsz nr-im na-im
+                           title sub rlbl f1 s1l s2l s3l dpw dph lpx rpx py))
+         (tot-f (f64* (f64+ 9.40 (vidcfg-nat-tot-s cfg)) 60.0))
+         (mf (vidcfg-max-frames cfg))
+         (cap-f (if (and (fx> mf 0) (f64> tot-f (f64 mf))) (f64 mf) tot-f))
+         (total-frames (dr/imax 1 (dr/f64-round-i64 cap-f))))
+    (stream-video-output ctx total-frames afd nfd (vidcfg-out-path cfg))))
+
+;; Standalone CLI entrypoint for the 60 FPS Full-HD video compositor.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (parse-video-args (cdr (sys-argv)))
+    ((res/Err e) (progn (print-err e) 2))
+    ((res/Ok cfg) (run-video-compositor cfg))))

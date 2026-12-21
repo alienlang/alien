@@ -1,0 +1,697 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/render_iteration_gif_core.aln -- Compiled Pure-Alien 3-Act
+;;; side-by-side 1:1 real-time mobile GIF89a renderer & dual-GIF combiner.
+;;;
+;;; Usage:
+;;;   render_iteration_gif_core --platform <ios|android> \
+;;;     --timings <timings.json> --frames-dir <dir> --out <output.gif>
+;;;   render_iteration_gif_core --combine <ios.gif> <android.gif> --out <output.gif> \
+;;;     [--layout <3pane|stack>] [--stack] [--timings-ios <json>] [--timings-android <json>] \
+;;;     [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>] [--comment <str>]
+
+(import result :as res)
+(import sh :as sh)
+(import render_iteration_draw :as dr)
+(import render_iteration_codec :as cd)
+(import render_iteration_combine :as cb)
+
+;; Specification for rendering one platform GIF (3-Act PhotoGram or classic 6-frame fallback).
+(struct DemoSpec
+  (photo-mode bool)
+  (title str) (subtitle str)
+  (left-label str) (right-label str)
+  (alien-done-badge str) (alien-sub-badge str)
+  (native-done-badge str) (native-sub-badge str)
+  (footer1 str) (footer2 str)
+  (stage1-label str) (stage2-label str) (stage3-label str)
+  (alien-done-s f64)
+  (native-stage1-end f64) (native-stage2-end f64) (native-total-s f64)
+  (scroll-p50-ms f64) (gesture-p50-ms f64) (gesture-max-ms f64)
+  (a-scroll (vec dr/RgbImg)) (a-gest (vec dr/RgbImg)) (a-after dr/RgbImg)
+  (n-scroll (vec dr/RgbImg)) (n-gest (vec dr/RgbImg)) (n-restart dr/RgbImg) (n-after dr/RgbImg))
+
+;; Per-frame chrome and overlay state for draw-chrome-and-phones!.
+(struct FrameState
+  (act i64)
+  (limg dr/RgbImg) (rimg dr/RgbImg)
+  (banner-text str) (banner-pill str) (banner-pill-col i64)
+  (l-pill str) (l-pill-col i64)
+  (r-pill str) (r-pill-col i64)
+  (l-border i64) (r-border i64)
+  (l-badge1 str) (l-badge2 str) (l-badge-bg i64) (l-badge-bd i64)
+  (r-badge1 str) (r-badge2 str) (r-badge-bg i64) (r-badge-bd i64)
+  (touch-mode i64) (touch-param i64)
+  (show-build-overlay bool) (build-elapsed-s f64) (build-stage str))
+
+;; Accumulated platform GIF rendering state across emitted frames.
+(struct EmitSt (first bool) (prev u8-vec) (chunks (list str)))
+
+;; Parsed CLI options for render_iteration_gif_core.
+(struct CliOpts
+  (combine-mode bool) (layout-stack bool) (has-width bool) (has-gap bool)
+  (top-gif str) (bot-gif str)
+  (timings-ios str) (timings-and str) (comment str)
+  (step i64) (target-w i64) (gap i64) (diff-tol i64)
+  (platform str) (timings str) (frames-dir str) (out-path str))
+
+;; Load and decode one PNG file inside dir/name into an RGB24 RgbImg (bounded to 64 MiB before read).
+(def- load-png-path ((dir str) (name str)) -> (res/Result dr/RgbImg str) (!fs-ro !fs !try)
+  (let ((path (sh/path-join dir name)))
+    (match (dr/read-file-bounded path 67108864)
+      ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+      ((res/Ok raw)
+       (match (dr/decode-png-rgb raw)
+         ((res/Err e) (res/Err (cat "render_iteration_gif: invalid PNG " path ": " e)))
+         ((res/Ok im) (res/Ok im)))))))
+
+;; Load a sequence of 8 numbered PNG frames (prefix0.png .. prefix7.png) from dir.
+(def- load-seq8 ((dir str) (pfx str) (i i64) (acc (list dr/RgbImg)))
+    -> (res/Result (vec dr/RgbImg) str) (!fs-ro !fs !try)
+  (if (fx>= i 8)
+    (res/Ok (apply vec (reverse acc)))
+    (match (load-png-path dir (cat pfx (str i) ".png"))
+      ((res/Err e) (res/Err e))
+      ((res/Ok im) (load-seq8 dir pfx (fx+ i 1) (cons im acc))))))
+
+;; Load all required PNG frames for 3-Act PhotoGram mode (8 scroll + 8 gesture per side + 3 reload).
+(def- load-photo-frames ((dir str)) -> (res/Result (vec any) str) (!fs-ro !fs !try)
+  (match (load-seq8 dir "a_s" 0 nil)
+    ((res/Err e) (res/Err e))
+    ((res/Ok as)
+     (match (load-seq8 dir "n_s" 0 nil)
+       ((res/Err e) (res/Err e))
+       ((res/Ok ns)
+        (match (load-seq8 dir "a_g" 0 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ag)
+           (match (load-seq8 dir "n_g" 0 nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ng)
+              (match (load-png-path dir "a_after.png")
+                ((res/Err e) (res/Err e))
+                ((res/Ok aa)
+                 (match (load-png-path dir "n_restart.png")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok nr)
+                    (match (load-png-path dir "n_after.png")
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok na) (res/Ok (vec as ns ag ng aa nr na)))))))))))))))))
+
+;; Load classic 6-frame fallback PNGs mapped into the unified DemoSpec frame slots.
+(def- load-classic-frames ((dir str) (is-ios bool)) -> (res/Result (vec any) str) (!fs-ro !fs !try)
+  (let ((fa0 (if is-ios "ios_alien_before.png" "alien_before.png"))
+        (fa1 (if is-ios "ios_alien_after.png" "alien_after.png"))
+        (fa2 (if is-ios "ios_alien_after_tap.png" "alien_after_tap.png"))
+        (fn0 (if is-ios "ios_swiftui_before.png" "native_before.png"))
+        (fn1 (if is-ios "ios_swiftui_restarting.png" "native_restarting.png"))
+        (fn2 (if is-ios "ios_swiftui_after.png" "native_after.png")))
+    (match (load-png-path dir fa0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ab)
+       (match (load-png-path dir fa1)
+         ((res/Err e) (res/Err e))
+         ((res/Ok aa)
+          (match (load-png-path dir fa2)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _at)
+             (match (load-png-path dir fn0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok nb)
+                (match (load-png-path dir fn1)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok nr)
+                   (match (load-png-path dir fn2)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok na)
+                      (res/Ok (vec (vec ab) (vec nb) (vec ab) (vec nb) aa nr na))))))))))))))))
+
+;; Build Android-specific text, stage timings, and loaded frames into DemoSpec.
+(def- build-android-spec ((root (map str any)) (asec (map str any)) (dir str)
+                          (compile-ms f64) (apply-ms f64) (edit-ms f64) (ambc-b f64)
+                          (sp50-ms f64) (gp50-ms f64) (gmax-ms f64) (photo-mode bool))
+    -> (res/Result DemoSpec str) (!fs-ro !fs !try)
+  (match (dr/json-section root "native")
+    ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+    ((res/Ok nsec)
+     (let ((adb-tot (dr/json-opt-f64 asec "total_over_adb_ms"))
+           (javac (dr/json-opt-f64 nsec "javac_ms"))
+           (d8 (dr/json-opt-f64 nsec "d8_ms"))
+           (sign (dr/json-opt-f64 nsec "apk_sign_ms"))
+           (build-only (dr/json-opt-f64 nsec "build_only_ms"))
+           (inst (dr/json-opt-f64 nsec "adb_install_ms"))
+           (launch (dr/json-opt-f64 nsec "cold_launch_ms"))
+           (tot (dr/json-opt-f64 nsec "total_ms")))
+       (if (not (and (f64> adb-tot 0.0) (f64> javac 0.0) (f64> d8 0.0) (f64> sign 0.0)
+                     (f64> build-only 0.0) (f64> inst 0.0) (f64> launch 0.0)
+                     (f64> tot 0.0) (not (f64> tot 60000.0))))
+         (res/Err "render_iteration_gif: missing/invalid positive Android timing fields")
+         (match (if photo-mode (load-photo-frames dir) (load-classic-frames dir nil))
+           ((res/Err e) (res/Err e))
+           ((res/Ok frs)
+            (let* ((ratio (f64/ tot edit-ms))
+                   (sub (if photo-mode
+                          "ALIENPIC 10K ALIEN FEED: SCROLL + PINCH ZOOM + HEART ANIM + HOT RELOAD"
+                          "LIVE 1-LINE EDIT ON ANDROID 15 CUTTLEFISH (SDK 35) | 1:1 REAL-TIME"))
+                   (f1 (if photo-mode
+                         (cat "ALIEN TOUCH P50: " (dr/fmt-f2 gp50-ms) " MS (120HZ=8.33MS) | SCROLL: "
+                              (dr/fmt-f2 sp50-ms) " MS | HOT RELOAD: " (dr/fmt-f1 edit-ms) " MS ("
+                              (dr/fmt-f0 adb-tot) " MS ADB)")
+                         (cat "ALIEN: " (dr/fmt-f1 compile-ms) " MS COMPILE + " (dr/fmt-f1 apply-ms)
+                              " MS LIVE APPLY = " (dr/fmt-f1 edit-ms) " MS (" (dr/fmt-f0 adb-tot) " MS OVER ADB)")))
+                   (f2 (cat "NATIVE DIRECT SDK (NO GRADLE): JAVAC " (dr/fmt-f2 (f64/ javac 1000.0))
+                            "S + D8 " (dr/fmt-f2 (f64/ d8 1000.0)) "S + SIGN " (dr/fmt-f2 (f64/ sign 1000.0))
+                            "S + LAUNCH " (dr/fmt-f2 (f64/ (f64+ inst launch) 1000.0)) "S = "
+                            (dr/fmt-f2 (f64/ tot 1000.0)) "S")))
+              (res/Ok
+                (make-demospec photo-mode "ALIENTOUCH VS NATIVE ANDROID 15" sub "ALIENTOUCH" "NATIVE ANDROID"
+                  (cat "HOT-RELOADED IN " (dr/fmt-f1 edit-ms) " MS (ZOOM & LIKES KEPT!)")
+                  (cat "STILL AT #13, 2.4X ZOOM & LIKED 1285 | " (dr/fmt-f1 (f64/ ambc-b 1024.0)) " KB")
+                  (cat "COLD RESTARTED AT " (dr/fmt-f2 (f64/ tot 1000.0)) " S (" (dr/fmt-f0 ratio) "X SLOWER!)")
+                  "STATE WIPED: RESET TO PHOTO #0, 1.0X ZOOM"
+                  f1 f2
+                  "1/3 COMPILING JAVAC..." "2/3 DEXING D8 + SIGNING APK..." "3/3 ADB INSTALL + COLD LAUNCH..."
+                  (f64/ edit-ms 1000.0) (f64/ javac 1000.0) (f64/ build-only 1000.0) (f64/ tot 1000.0)
+                  sp50-ms gp50-ms gmax-ms
+                  (at frs 0) (at frs 2) (at frs 4) (at frs 1) (at frs 3) (at frs 5) (at frs 6)))))))))))
+
+;; Build iOS-specific text, stage timings, and loaded frames into DemoSpec.
+(def- build-ios-spec ((root (map str any)) (asec (map str any)) (dir str)
+                      (compile-ms f64) (apply-ms f64) (edit-ms f64) (ambc-b f64)
+                      (sp50-ms f64) (gp50-ms f64) (gmax-ms f64) (photo-mode bool))
+    -> (res/Result DemoSpec str) (!fs-ro !fs !try)
+  (match (dr/json-section root "swiftui")
+    ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+    ((res/Ok ssec)
+     (let ((poll-ms (dr/json-opt-f64 asec "poll_roundtrip_ms"))
+           (swiftc (dr/json-opt-f64 ssec "swiftc_warm_ms"))
+           (inst (dr/json-opt-f64 ssec "simctl_install_ms"))
+           (launch (dr/json-opt-f64 ssec "cold_launch_ms"))
+           (tot (dr/json-opt-f64 ssec "total_ms")))
+       (if (not (and (f64> poll-ms 0.0) (f64> swiftc 0.0) (f64> inst 0.0) (f64> launch 0.0)
+                     (f64> tot 0.0) (not (f64> tot 60000.0))))
+         (res/Err "render_iteration_gif: missing/invalid positive iOS timing fields")
+         (match (if photo-mode (load-photo-frames dir) (load-classic-frames dir t))
+           ((res/Err e) (res/Err e))
+           ((res/Ok frs)
+            (let* ((ratio (f64/ tot edit-ms))
+                   (sub (if photo-mode
+                          "ALIENPIC 10K ALIEN FEED: SCROLL + PINCH ZOOM + HEART ANIM + HOT RELOAD"
+                          "LIVE 1-LINE EDIT ON IPHONE 17 PRO M1 SIMULATOR | 1:1 REAL-TIME"))
+                   (f1 (if photo-mode
+                         (cat "ALIEN TOUCH P50: " (dr/fmt-f2 gp50-ms) " MS (40X UNDER 120HZ!) | SCROLL: "
+                              (dr/fmt-f2 sp50-ms) " MS | HOT RELOAD: " (dr/fmt-f1 edit-ms) " MS")
+                         (cat "ALIEN: " (dr/fmt-f1 compile-ms) " MS COMPILE + " (dr/fmt-f1 apply-ms)
+                              " MS LIVE UIKIT APPLY = " (dr/fmt-f1 edit-ms) " MS (" (dr/fmt-f0 poll-ms) " MS FILE WATCH)")))
+                   (f2 (cat "SWIFTUI DIRECT SWIFTC (WARM CACHE, NO XCODE): " (dr/fmt-f2 (f64/ swiftc 1000.0))
+                            "S COMPILE + " (dr/fmt-f2 (f64/ inst 1000.0)) "S INSTALL + "
+                            (dr/fmt-f2 (f64/ launch 1000.0)) "S LAUNCH = " (dr/fmt-f2 (f64/ tot 1000.0)) "S")))
+              (res/Ok
+                (make-demospec photo-mode "ALIENTOUCH VS NATIVE SWIFTUI (IOS 26.2)" sub "ALIENTOUCH" "NATIVE SWIFTUI"
+                  (cat "HOT-RELOADED IN " (dr/fmt-f1 edit-ms) " MS (ZOOM & LIKES KEPT!)")
+                  (cat "STILL AT #13, 2.4X ZOOM & LIKED 1285 | " (dr/fmt-f1 (f64/ ambc-b 1024.0)) " KB")
+                  (cat "COLD RESTARTED AT " (dr/fmt-f2 (f64/ tot 1000.0)) " S (" (dr/fmt-f0 ratio) "X SLOWER!)")
+                  "STATE WIPED: RESET TO PHOTO #0, 1.0X ZOOM"
+                  f1 f2
+                  "1/3 COMPILING SWIFTC (WARM)..." "2/3 SIMCTL INSTALL APP..." "3/3 COLD LAUNCHING SWIFTUI..."
+                  (f64/ edit-ms 1000.0) (f64/ swiftc 1000.0) (f64/ (f64+ swiftc inst) 1000.0) (f64/ tot 1000.0)
+                  sp50-ms gp50-ms gmax-ms
+                  (at frs 0) (at frs 2) (at frs 4) (at frs 1) (at frs 3) (at frs 5) (at frs 6)))))))))))
+
+;; Parse timing JSON and load platform frames for ios or android (bounded to 1 MiB JSON before read).
+(def- build-spec ((platform str) (json-path str) (dir str)) -> (res/Result DemoSpec str) (!fs-ro !fs !try)
+  (match (dr/read-file-bounded json-path 1048576)
+    ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+    ((res/Ok txt)
+     (match (dr/json-parse-obj txt)
+       ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+       ((res/Ok root)
+        (match (dr/json-section root "alien")
+          ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+          ((res/Ok asec)
+           (let ((c-ms (dr/json-opt-f64 asec "compile_ambc_ms"))
+                 (a-ms (dr/json-opt-f64 asec "device_apply_ms"))
+                 (e-ms (dr/json-opt-f64 asec "edit_to_patch_ms"))
+                 (ab (dr/json-opt-f64 asec "ambc_bytes"))
+                 (sp50 (dr/json-opt-f64 asec "scroll_p50_us"))
+                 (gp50 (dr/json-opt-f64 asec "gesture_p50_us"))
+                 (gmax (dr/json-opt-f64 asec "gesture_max_us")))
+             (if (not (and (f64> c-ms 0.0) (f64> a-ms 0.0) (f64> e-ms 0.0) (f64> ab 0.0)))
+               (res/Err "render_iteration_gif: missing/invalid positive alien timing fields")
+               (let ((pm (and (sh/file-p (sh/path-join dir "a_s0.png")) (f64> sp50 0.0) (f64> gp50 0.0)))
+                     (sp-ms (if (f64> sp50 0.0) (f64/ sp50 1000.0) 0.0))
+                     (gp-ms (if (f64> gp50 0.0) (f64/ gp50 1000.0) 0.0))
+                     (gm-ms (if (f64> gmax 0.0) (f64/ gmax 1000.0) 0.0)))
+                 (cond
+                   ((equal platform "android")
+                    (build-android-spec root asec dir c-ms a-ms e-ms ab sp-ms gp-ms gm-ms pm))
+                   ((equal platform "ios")
+                    (build-ios-spec root asec dir c-ms a-ms e-ms ab sp-ms gp-ms gm-ms pm))
+                   (t (res/Err (cat "render_iteration_gif: unknown platform '" platform "' (expected ios or android)"))))))))))))))
+
+;; Draw finger-touch indicator on one phone viewport at (px, py, phone-w, box-h).
+(def- draw-phone-touch! ((rgb !u8-vec) (px i64) (py i64) (pw i64) (bh i64)
+                         (tmode i64) (tparam i64)) -> !u8-vec
+  (let ((cx (fx+ px (fxshr pw 1)))
+        (pcy (fx+ py (dr/f64-round-i64 (f64* (f64 bh) 0.34)))))
+    (cond
+      ((fx= tmode 1)
+       (let ((fy (fx- (fx+ py (dr/f64-round-i64 (f64* (f64 bh) 0.72))) (fx* tparam 22))))
+         (dr/draw-touch-ring! rgb 860 700 (fx+ cx 24) fy 12 16777215 2282478)))
+      ((fx= tmode 2)
+       (let* ((sp (fx+ 14 (fx* tparam 14)))
+              ((r1 !u8-vec) (dr/draw-touch-ring! rgb 860 700 (fx- cx sp) (fx+ pcy (fxshr sp 1)) 12 16777215 3462041)))
+         (dr/draw-touch-ring! r1 860 700 (fx+ cx sp) (fx- pcy (fxshr sp 1)) 12 16777215 3462041)))
+      ((fx= tmode 3)
+       (dr/draw-touch-ring! rgb 860 700 (fx+ cx tparam) pcy 12 16777215 16498468))
+      ((fx= tmode 4)
+       (dr/draw-touch-ring! rgb 860 700 cx (fx+ pcy 28) 14 14753096 16777215))
+      (t rgb))))
+
+;; Draw the native rebuild/reinstall progress overlay on the right phone viewport.
+(def- draw-build-overlay! ((rgb !u8-vec) (rpx i64) (py i64) (pw i64) (bh i64)
+                           (elapsed f64) (tot-s f64) (stage str)) -> !u8-vec
+  (let* ((ow (fx- pw 20))
+         (oh 96)
+         (ox (fx+ rpx 10))
+         (oy (fx+ py (fxshr (fx- bh oh) 1)))
+         (pbw (fx- ow 24))
+         (pbx (fx+ ox 12))
+         (pby (fx+ oy 62))
+         (f0 (f64/ elapsed tot-s))
+         (frac
+           (cond
+             ((f64> f0 1.0) 1.0)
+             ((f64< f0 0.0) 0.0)
+             (t f0)))
+         (fillw (dr/iclamp (dr/f64-round-i64 (f64* (f64 pbw) frac)) 0 pbw))
+         ((r1 !u8-vec) (dr/blend-rect! rgb 860 700 rpx py pw bh 988970 175))
+         ((r2 !u8-vec) (dr/fill-round-rect! r1 860 700 ox oy ow oh 8 1976635))
+         ((r3 !u8-vec) (dr/stroke-rect! r2 860 700 ox oy ow oh 2 16096779))
+         ((r4 !u8-vec) (dr/draw-text-centered! r3 860 700 (fx+ rpx (fxshr pw 1)) (fx+ oy 14) 1 16498468 stage))
+         ((r5 !u8-vec) (dr/draw-text-centered! r4 860 700 (fx+ rpx (fxshr pw 1)) (fx+ oy 32) 2 16777215
+                                               (cat "ELAPSED: " (dr/fmt-f2 elapsed) " S")))
+         ((r6 !u8-vec) (dr/fill-rect! r5 860 700 pbx pby pbw 12 988970)))
+    (dr/fill-rect! r6 860 700 pbx pby fillw 12 16096779)))
+
+;; Draw header, act bar, both panel frames, phones, touch rings, overlay, badges, and footer on 860x700 RGB24.
+(def- draw-chrome-and-phones! ((rgb !u8-vec) (d DemoSpec) (fs FrameState)) -> u8-vec
+  (let* ((w 860) (h 700) (pan-w 404) (pan-y 112) (pan-h 524) (lx 20) (rx 436)
+         (lim (framestate-limg fs)) (rim (framestate-rimg fs))
+         (lw (dr/rgbimg-w lim)) (lh (dr/rgbimg-h lim))
+         (pw0 (dr/f64-round-i64 (f64/ (f64* 416.0 (f64 lw)) (f64 lh))))
+         (phone-w (if (fx> pw0 340) 340 (dr/imax 1 pw0)))
+         (box-h (if (fx> pw0 340) (dr/imax 1 (dr/f64-round-i64 (f64/ (f64* (f64 phone-w) (f64 lh)) (f64 lw)))) 416))
+         (py (fx+ (fx+ pan-y 42) (fxshr (fx- 416 box-h) 1)))
+         (lpx (fx+ lx (fxshr (fx- pan-w phone-w) 1)))
+         (rpx (fx+ rx (fxshr (fx- pan-w phone-w) 1)))
+         (by (fx- (fx+ pan-y pan-h) 54))
+         ((r1 !u8-vec) (dr/fill-rect! rgb w h 0 0 w h 725280))
+         ((r2 !u8-vec) (dr/fill-rect! r1 w h 0 0 w 64 988970))
+         ((r3 !u8-vec) (dr/fill-rect! r2 w h 0 64 w 2 1976635))
+         ((r4 !u8-vec) (dr/draw-text-centered! r3 w h 430 14 2 16777215 (demospec-title d)))
+         ((r5 !u8-vec) (dr/draw-text-centered! r4 w h 430 40 1 9741240 (demospec-subtitle d)))
+         ((r6 !u8-vec) (dr/fill-rect! r5 w h 20 74 820 28 1976635))
+         ((r7 !u8-vec) (dr/stroke-rect! r6 w h 20 74 820 28 1 3359061))
+         ((r8 !u8-vec) (dr/draw-text! r7 w h 34 84 1 (if (fx= (framestate-act fs) 3) 3462041 14870768)
+                                      (framestate-banner-text fs)))
+         ((r9 !u8-vec) (dr/fill-round-rect! r8 w h 672 78 160 20 4 (framestate-banner-pill-col fs)))
+         ((r10 !u8-vec) (dr/draw-text-centered! r9 w h 752 84 1 16777215 (framestate-banner-pill fs)))
+         ((r11 !u8-vec) (dr/fill-round-rect! r10 w h lx pan-y pan-w pan-h 12 1120295))
+         ((r12 !u8-vec) (dr/fill-round-rect! r11 w h rx pan-y pan-w pan-h 12 1120295))
+         ((r13 !u8-vec) (dr/stroke-rect! r12 w h lx pan-y pan-w pan-h 2 (framestate-l-border fs)))
+         ((r14 !u8-vec) (dr/stroke-rect! r13 w h rx pan-y pan-w pan-h 2 (framestate-r-border fs)))
+         ((r15 !u8-vec) (dr/draw-text! r14 w h (fx+ lx 14) (fx+ pan-y 12) 2 3462041 (demospec-left-label d)))
+         ((r16 !u8-vec) (dr/draw-text! r15 w h (fx+ rx 14) (fx+ pan-y 12) 2 6333946 (demospec-right-label d)))
+         ((r17 !u8-vec) (dr/fill-round-rect! r16 w h (fx+ lx 270) (fx+ pan-y 8) 122 24 6 (framestate-l-pill-col fs)))
+         ((r18 !u8-vec) (dr/draw-text-centered! r17 w h (fx+ lx 331) (fx+ pan-y 14) 1 16777215 (framestate-l-pill fs)))
+         ((r19 !u8-vec) (dr/fill-round-rect! r18 w h (fx+ rx 270) (fx+ pan-y 8) 122 24 6 (framestate-r-pill-col fs)))
+         ((r20 !u8-vec) (dr/draw-text-centered! r19 w h (fx+ rx 331) (fx+ pan-y 14) 1 16777215 (framestate-r-pill fs)))
+         ((r21 !u8-vec) (dr/fill-round-rect! r20 w h (fx- lpx 6) (fx- py 6) (fx+ phone-w 12) (fx+ box-h 12) 12 2042167))
+         ((r22 !u8-vec) (dr/fill-round-rect! r21 w h (fx- rpx 6) (fx- py 6) (fx+ phone-w 12) (fx+ box-h 12) 12 2042167))
+         ((r23 !u8-vec) (dr/blit-resized-box! r22 w h (dr/rgbimg-rgb lim) lw lh lpx py phone-w box-h))
+         ((r24 !u8-vec) (dr/blit-resized-box! r23 w h (dr/rgbimg-rgb rim) (dr/rgbimg-w rim) (dr/rgbimg-h rim)
+                                              rpx py phone-w box-h))
+         ((r25 !u8-vec)
+          (if (not (fx= (framestate-touch-mode fs) 0))
+            (let (((ta !u8-vec) (draw-phone-touch! r24 lpx py phone-w box-h
+                                                   (framestate-touch-mode fs) (framestate-touch-param fs))))
+              (draw-phone-touch! ta rpx py phone-w box-h
+                                 (framestate-touch-mode fs) (framestate-touch-param fs)))
+            r24))
+         ((r26 !u8-vec)
+          (if (framestate-show-build-overlay fs)
+            (draw-build-overlay! r25 rpx py phone-w box-h
+                                 (framestate-build-elapsed-s fs) (demospec-native-total-s d)
+                                 (framestate-build-stage fs))
+            r25))
+         ((r27 !u8-vec) (dr/fill-round-rect! r26 w h (fx+ lx 14) by 376 42 6 (framestate-l-badge-bg fs)))
+         ((r28 !u8-vec) (dr/stroke-rect! r27 w h (fx+ lx 14) by 376 42 1 (framestate-l-badge-bd fs)))
+         ((r29 !u8-vec) (dr/draw-text-centered! r28 w h (fx+ lx 202) (fx+ by 8) 1 15531509 (framestate-l-badge1 fs)))
+         ((r30 !u8-vec) (dr/draw-text-centered! r29 w h (fx+ lx 202) (fx+ by 24) 1 13358561 (framestate-l-badge2 fs)))
+         ((r31 !u8-vec) (dr/fill-round-rect! r30 w h (fx+ rx 14) by 376 42 6 (framestate-r-badge-bg fs)))
+         ((r32 !u8-vec) (dr/stroke-rect! r31 w h (fx+ rx 14) by 376 42 1 (framestate-r-badge-bd fs)))
+         ((r33 !u8-vec) (dr/draw-text-centered! r32 w h (fx+ rx 202) (fx+ by 8) 1 16708551 (framestate-r-badge1 fs)))
+         ((r34 !u8-vec) (dr/draw-text-centered! r33 w h (fx+ rx 202) (fx+ by 24) 1 13358561 (framestate-r-badge2 fs)))
+         ((r35 !u8-vec) (dr/fill-rect! r34 w h 0 648 w 52 988970))
+         ((r36 !u8-vec) (dr/fill-rect! r35 w h 0 648 w 2 1976635))
+         ((r37 !u8-vec) (dr/draw-text-centered! r36 w h 430 660 1 14870768 (demospec-footer1 d))))
+    (dr/draw-text-centered! r37 w h 430 678 1 9741240 (demospec-footer2 d))))
+
+;; Render one frame, quantize through fixed 32^3 LUT, and append LZW frame bytes to EmitSt.
+(def- emit-step ((st EmitSt) (lut u8-vec) (d DemoSpec) (fs FrameState) (delay-cs i64)) -> EmitSt
+  (let* ((npix (fx* 860 700))
+         (rgb (draw-chrome-and-phones! (u8-vec-make (fx* npix 3) 0) d fs))
+         (cur (cd/quantize-fixed! rgb lut npix (u8-vec-make npix 0))))
+    (if (emitst-first st)
+      (make-emitst nil cur (cons (cd/gif-frame-lzw-bytes cur 860 0 0 0 0 860 700 delay-cs nil 0) (emitst-chunks st)))
+      (let ((pr (cd/gif-delta-opaque-frame! cur (emitst-prev st) 860 700 delay-cs)))
+        (make-emitst nil (cdr pr) (cons (car pr) (emitst-chunks st)))))))
+
+;; Emit Act 1 (8 virtualized 10K feed scroll frames).
+(def- emit-act1 ((st EmitSt) (lut u8-vec) (d DemoSpec) (i i64)) -> EmitSt
+  (if (fx>= i 8)
+    st
+    (let* ((lp (cat "SCROLL " (dr/fmt-f2 (demospec-scroll-p50-ms d)) " MS"))
+           (lb1 (cat "VIRTUALIZED 10K PHOTO FEED: " (dr/fmt-f2 (demospec-scroll-p50-ms d)) " MS P50"))
+           (fs (make-framestate 1 (at (demospec-a-scroll d) i) (at (demospec-n-scroll d) i)
+                 "ACT 1/3: FAST SCROLLING 10,000-PHOTO FEED (PHOTO #0 -> #13)"
+                 "FAST SCROLL" 439988 lp 292951 "NATIVE FEED" 1920728 1096065 3899894
+                 lb1 "ZERO JANK | WELL UNDER 8.33 MS 120HZ BUDGET" 413243 1096065
+                 "NATIVE VIRTUALIZED PHOTO FEED" "MATCHED 10K FEED SCROLLING TO PHOTO #13" 1976635 3359061
+                 (if (and (fx> i 0) (fx< i 7)) 1 0) i nil 0.0 ""))
+           (dly (if (or (fx= i 0) (fx= i 7)) 35 18)))
+      (emit-act1 (emit-step st lut d fs dly) lut d (fx+ i 1)))))
+
+;; Lookup Act 2 banner text by gesture frame index 0..7.
+(def- gest-banner ((i i64)) -> str
+  (case i
+    (0 "ACT 2/3: TWO-FINGER PINCH-TO-ZOOM (1.35X) ON MARS CRIMSON ARCH ALIEN")
+    (1 "ACT 2/3: PINCHING DEEPER (1.85X) - ZERO JS BRIDGE JANK!")
+    (2 "ACT 2/3: FULL MACRO PINCH ZOOM (2.40X) - HARDWARE GPU TRANSFORM")
+    (3 "ACT 2/3: SMOOTH PAN LEFT ACROSS MARS CRIMSON ARCH ALIEN (2.40X)")
+    (4 "ACT 2/3: SMOOTH PAN RIGHT ACROSS TWIN SUNS & ALIEN EXPLORER (2.40X)")
+    (5 "ACT 2/3: DOUBLE-TAP HEART BURST ANIMATION (LIKED! +1 -> 1285)")
+    (6 "ACT 2/3: SMOOTH ANIMATED HEART OVERLAY FADE-OUT")
+    (else "ACT 2/3: GESTURES COMPLETE - ZOOMED 2.4X & LIKED 1285!")))
+
+;; Emit Act 2 (8 pinch-to-zoom, pan, and double-tap heart burst frames).
+(def- emit-act2 ((st EmitSt) (lut u8-vec) (d DemoSpec) (i i64)) -> EmitSt
+  (if (fx>= i 8)
+    st
+    (let* ((tmodes (vec 2 2 2 3 3 4 0 0))
+           (tparams (vec 1 2 3 -32 28 0 0 0))
+           (delays (vec 26 26 36 32 32 42 24 36))
+           (lp (cat "TOUCH " (dr/fmt-f2 (demospec-gesture-p50-ms d)) " MS"))
+           (lb1 (cat "TOUCH->FRAME P50: " (dr/fmt-f2 (demospec-gesture-p50-ms d))
+                     " MS (MAX " (dr/fmt-f2 (demospec-gesture-max-ms d)) " MS)"))
+           (bpill (cond ((or (fx= i 5) (fx= i 6)) "HEART ANIM")
+                        ((or (fx= i 3) (fx= i 4)) "PAN 2.4X")
+                        (t "PINCH ZOOM")))
+           (bcol (if (or (fx= i 5) (fx= i 6)) 14753096 366185))
+           (fs (make-framestate 2 (at (demospec-a-gest d) i) (at (demospec-n-gest d) i)
+                 (gest-banner i) bpill bcol lp 366185 "NATIVE UI" 1920728 1096065 3899894
+                 lb1 "NATIVE SPEED PINCH, PAN & HEART ANIMATIONS!" 413243 1096065
+                 "NATIVE MULTI-TOUCH PINCH & HEART ANIM" "SAME PHOTO #13 ZOOMED 2.4X & LIKED 1285"
+                 1976635 3359061 (at tmodes i) (at tparams i) nil 0.0 "")))
+      (emit-act2 (emit-step st lut d fs (at delays i)) lut d (fx+ i 1)))))
+
+;; Emit Act 3 real-time 1:1 stopwatch race frames while native rebuilds & restarts.
+(def- emit-act3-race ((st EmitSt) (lut u8-vec) (d DemoSpec) (n-pre dr/RgbImg) (t-s f64)) -> EmitSt
+  (if (not (f64< t-s (demospec-native-total-s d)))
+    st
+    (let* ((lp (cat "LIVE " (dr/fmt-f1 (f64* (demospec-alien-done-s d) 1000.0)) " MS"))
+           (rp (cat "WAIT " (dr/fmt-f2 t-s) " S"))
+           (rimg (if (not (f64< t-s (demospec-native-stage2-end d))) (demospec-n-restart d) n-pre))
+           (stg (cond
+                  ((not (f64< t-s (demospec-native-stage2-end d))) (demospec-stage3-label d))
+                  ((not (f64< t-s (demospec-native-stage1-end d))) (demospec-stage2-label d))
+                  (t (demospec-stage1-label d))))
+           (cs (if (f64> (f64+ t-s 0.14) (demospec-native-total-s d))
+                 (dr/imax 3 (dr/f64-round-i64 (f64* (f64- (demospec-native-total-s d) t-s) 100.0)))
+                 14))
+           (fs (make-framestate 3 (demospec-a-after d) rimg
+                 "ACT 3/3: 1-LINE THEME EDIT SAVED!  - INDIGO V1  ->  + EMERALD V2"
+                 "EDIT SAVED!" 366185 lp 366185 rp 11817737 1096065 16096779
+                 (demospec-alien-done-badge d) (demospec-alien-sub-badge d) 413243 1096065
+                 "REBUILDING + REINSTALLING FULL APP..." "APP KILLED ON INSTALL (ZOOM & STATE LOST)"
+                 4528643 16096779 0 0 t t-s stg)))
+      (emit-act3-race (emit-step st lut d fs cs) lut d n-pre (f64+ t-s 0.14)))))
+
+;; Write all bytes of string s[off..n) to open fd via sys-fd-write-bytes; returns bytes written or -1 on error/exception.
+(def- write-str-all ((fd i64) (s str) (off i64) (n i64)) -> i64 (!io !fs !try)
+  (if (fx>= off n)
+    n
+    (let ((tr (xa-try (lambda () -> i64 (sys-fd-write-bytes fd s off (fx- n off))))))
+      (if (not (eq (at tr 0) 'ok))
+        -1
+        (let ((w (at tr 1)))
+          (if (fx<= w 0) -1 (write-str-all fd s (fx+ off w) n)))))))
+
+;; Write ordered byte chunks to open fd honoring RLIMIT_FSIZE; returns total bytes written or -1 on error.
+(def- write-file-chunks-loop ((fd i64) (chunks (list str)) (tot i64) (fsize-lim i64)) -> i64 (!io !fs !try)
+  (if (null chunks)
+    tot
+    (let* ((s (car chunks)) (n (len s)))
+      (cond
+        ((fx= n 0) (write-file-chunks-loop fd (cdr chunks) tot fsize-lim))
+        ((and (fx>= fsize-lim 0) (fx> (fx+ tot n) fsize-lim)) -1)
+        (t
+         (let ((w (write-str-all fd s 0 n)))
+           (if (fx< w 0) -1 (write-file-chunks-loop fd (cdr chunks) (fx+ tot w) fsize-lim))))))))
+
+;; Open a sibling temp file (out-path.tmp.<ns>) with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW.
+(def- open-plat-temp ((out-path str) (attempt i64)) -> (res/Result (pair i64 str) str) (!io !fs)
+  (if (fx>= attempt 8)
+    (res/Err (cat "render_iteration_gif: cannot create temp output for " out-path))
+    (let* ((tmp (cat out-path ".tmp." (str (sys-time-ns)) "." (str attempt)))
+           (fd (fd-open tmp 77 420)))
+      (if (fx>= fd 0)
+        (res/Ok (cons fd tmp))
+        (open-plat-temp out-path (fx+ attempt 1))))))
+
+;; Atomically render complete platform GIF89a to out-path via sibling temp file + sys-rename.
+(def- write-platform-gif ((d DemoSpec) (out-path str)) -> (res/Result i64 str) (!io !fs !fs-ro !try)
+  (let* ((pal (cd/build-fixed-pal))
+         (lut (cd/build-fixed-lut pal))
+         (st0 (make-emitst t (u8-vec-make 0 0) nil))
+         (st1 (if (demospec-photo-mode d)
+                (emit-act2 (emit-act1 st0 lut d 0) lut d 0)
+                (let ((fs (make-framestate 2 (at (demospec-a-scroll d) 0) (at (demospec-n-scroll d) 0)
+                            "1-LINE UI EDIT READY: V1 -> V2 LIVE" "SAVING SOON" 3359061
+                            "0.00 S" 1976635 "0.00 S" 1976635 3359061 3359061
+                            "V1 RUNNING WITH LIVE STATE" "WAITING FOR 1-LINE EDIT..." 1976635 3359061
+                            "V1 RUNNING WITH LIVE STATE" "WAITING FOR 1-LINE EDIT..." 1976635 3359061
+                            0 0 nil 0.0 "")))
+                  (emit-step st0 lut d fs 110))))
+         (n-pre (if (demospec-photo-mode d) (at (demospec-n-gest d) 7) (at (demospec-n-scroll d) 0)))
+         (st2 (emit-act3-race st1 lut d n-pre 0.08))
+         (lp (cat "LIVE " (dr/fmt-f1 (f64* (demospec-alien-done-s d) 1000.0)) " MS"))
+         (rp (cat (dr/fmt-f2 (demospec-native-total-s d)) " S"))
+         (fs-end (make-framestate 3 (demospec-a-after d) (demospec-n-after d)
+                   "RESULT: ALIENPIC PRESERVED 2.4X ZOOM + LIKES | NATIVE WIPED STATE!"
+                   "DONE" 366185 lp 366185 rp 12131356 1096065 15680580
+                   (demospec-alien-done-badge d) (demospec-alien-sub-badge d) 413243 1096065
+                   (demospec-native-done-badge d) (demospec-native-sub-badge d) 4524554 15680580
+                   0 0 nil 0.0 ""))
+         (st3 (emit-step st2 lut d fs-end 280))
+         (hdr (cd/gif-header-bytes 860 700 pal 0))
+         (all-chunks (cons hdr (append (reverse (emitst-chunks st3)) (list ";")))))
+    (match (open-plat-temp out-path 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tf)
+        (let* ((fd (car tf))
+               (tmp (cdr tf))
+               (flim (dr/proc-fsize-limit))
+               (tr-w (xa-try (lambda () -> i64 (write-file-chunks-loop fd all-chunks 0 flim))))
+               (tot (if (eq (at tr-w 0) 'ok) (at tr-w 1) -1))
+               (tr-c (xa-try (lambda () -> i64 (fd-close fd))))
+               (crc (if (eq (at tr-c 0) 'ok) (at tr-c 1) -1)))
+          (cond
+            ((or (fx< tot 0) (not (fx= crc 0)))
+             (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                    (res/Err (cat "render_iteration_gif: write failed for " out-path))))
+            ((let ((tr-r (xa-try (lambda () -> bool (sys-rename tmp out-path)))))
+               (and (eq (at tr-r 0) 'ok) (at tr-r 1)))
+             (res/Ok tot))
+            (t
+             (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                    (res/Err (cat "render_iteration_gif: atomic rename failed for " out-path))))))))))
+
+;; Default CliOpts matching C main() defaults.
+(def- default-cli-opts () -> CliOpts
+  (make-cliopts nil nil nil nil "" "" "" "" "" 2 0 4 0 "" "" "" ""))
+
+;; Parse one valued flag pair (flag val) into updated CliOpts or error message.
+(def- parse-kv-opt ((flag str) (val str) (o CliOpts)) -> (res/Result CliOpts str)
+  (cond
+    ((equal flag "--platform")
+     (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+               (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+               (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+               val (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+    ((equal flag "--timings")
+     (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+               (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+               (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+               (cliopts-platform o) val (cliopts-frames-dir o) (cliopts-out-path o))))
+    ((equal flag "--timings-ios")
+     (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+               (cliopts-top-gif o) (cliopts-bot-gif o) val (cliopts-timings-and o) (cliopts-comment o)
+               (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+               (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+    ((equal flag "--timings-android")
+     (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+               (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) val (cliopts-comment o)
+               (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+               (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+    ((equal flag "--frames-dir")
+     (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+               (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+               (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+               (cliopts-platform o) (cliopts-timings o) val (cliopts-out-path o))))
+    ((equal flag "--out")
+     (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+               (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+               (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+               (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) val)))
+    ((equal flag "--comment")
+     (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+               (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) val
+               (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+               (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+    ((equal flag "--layout")
+     (cond
+       ((equal val "3pane")
+        (res/Ok (make-cliopts (cliopts-combine-mode o) nil (cliopts-has-width o) (cliopts-has-gap o)
+                  (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                  (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+                  (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+       ((equal val "stack")
+        (res/Ok (make-cliopts (cliopts-combine-mode o) t (cliopts-has-width o) (cliopts-has-gap o)
+                  (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                  (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+                  (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+       (t (res/Err (cat "render_iteration_gif: invalid --layout '" val "' (expected 3pane or stack)")))))
+    ((equal flag "--step")
+     (match (dr/parse-int-range val 1 10000)
+       ((res/Err _) (res/Err (cat "render_iteration_gif: invalid --step '" val "' (expected 1..10000)")))
+       ((res/Ok v)
+        (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+                  (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                  v (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+                  (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))))
+    ((equal flag "--width")
+     (match (dr/parse-int-range val 1 8192)
+       ((res/Err _) (res/Err (cat "render_iteration_gif: invalid --width '" val "' (expected 1..8192)")))
+       ((res/Ok v)
+        (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) t (cliopts-has-gap o)
+                  (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                  (cliopts-step o) v (cliopts-gap o) (cliopts-diff-tol o)
+                  (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))))
+    ((equal flag "--gap")
+     (match (dr/parse-int-range val 0 8192)
+       ((res/Err _) (res/Err (cat "render_iteration_gif: invalid --gap '" val "' (expected 0..8192)")))
+       ((res/Ok v)
+        (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) t
+                  (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                  (cliopts-step o) (cliopts-target-w o) v (cliopts-diff-tol o)
+                  (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))))
+    ((equal flag "--diff-tol")
+     (match (dr/parse-int-range val 0 1000000)
+       ((res/Err _) (res/Err (cat "render_iteration_gif: invalid --diff-tol '" val "' (expected 0..1000000)")))
+       ((res/Ok v)
+        (res/Ok (make-cliopts (cliopts-combine-mode o) (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+                  (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                  (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) v
+                  (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))))
+    (t (res/Err (cat "render_iteration_gif: unknown option '" flag "'")))))
+
+;; Return true when s looks like a CLI flag (starts with "--").
+(def- flag-like-p ((s str)) -> bool
+  (and (fx>= (len s) 2) (fx= (byte s 0) 45) (fx= (byte s 1) 45)))
+
+;; Return true when flag is a recognized valued option of render_iteration_gif_core.
+(def- known-kv-flag-p ((flag str)) -> bool
+  (or (equal flag "--platform") (equal flag "--timings") (equal flag "--timings-ios")
+      (equal flag "--timings-android") (equal flag "--frames-dir") (equal flag "--out")
+      (equal flag "--comment") (equal flag "--layout") (equal flag "--step")
+      (equal flag "--width") (equal flag "--gap") (equal flag "--diff-tol")))
+
+;; Parse argv list into validated CliOpts, rejecting unknown options and flag-looking values fail-closed.
+(def- parse-cli ((args (list str)) (o CliOpts)) -> (res/Result CliOpts str)
+  (if (null args)
+    (res/Ok o)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((equal a "--combine")
+         (cond
+           ((or (null rest) (null (cdr rest)))
+            (res/Err "render_iteration_gif: --combine requires two GIF paths"))
+           ((or (flag-like-p (car rest)) (flag-like-p (car (cdr rest))))
+            (res/Err "render_iteration_gif: --combine requires two GIF paths (got flag)"))
+           (t
+            (let ((o1 (make-cliopts t (cliopts-layout-stack o) (cliopts-has-width o) (cliopts-has-gap o)
+                        (car rest) (car (cdr rest)) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                        (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+                        (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+              (parse-cli (cdr (cdr rest)) o1)))))
+        ((equal a "--stack")
+         (let ((o1 (make-cliopts (cliopts-combine-mode o) t (cliopts-has-width o) (cliopts-has-gap o)
+                     (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-timings-ios o) (cliopts-timings-and o) (cliopts-comment o)
+                     (cliopts-step o) (cliopts-target-w o) (cliopts-gap o) (cliopts-diff-tol o)
+                     (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o) (cliopts-out-path o))))
+           (parse-cli rest o1)))
+        ((not (known-kv-flag-p a))
+         (res/Err (cat "render_iteration_gif: unknown option '" a "'")))
+        ((or (null rest) (flag-like-p (car rest)))
+         (res/Err (cat "render_iteration_gif: missing value for '" a "'")))
+        (t
+         (match (parse-kv-opt a (car rest) o)
+           ((res/Err e) (res/Err e))
+           ((res/Ok o1) (parse-cli (cdr rest) o1))))))))
+
+;; Execute validated --combine mode (stack or 3pane).
+(def- exec-combine ((o CliOpts)) -> i64 (!io !fs-ro !fs !try)
+  (cond
+    ((or (fx= (len (cliopts-top-gif o)) 0) (fx= (len (cliopts-bot-gif o)) 0) (fx= (len (cliopts-out-path o)) 0))
+     (progn (print-err "Usage: render_iteration_gif_core --combine <ios.gif> <android.gif> --out <gif> [--layout <3pane|stack>] [--stack] [--timings-ios <json>] [--timings-android <json>] [--step <N>] [--width <W>] [--gap <px>] [--diff-tol <T>] [--comment <str>]") 2))
+    ((and (not (cliopts-layout-stack o)) (or (cliopts-has-width o) (cliopts-has-gap o)))
+     (progn (print-err "render_iteration_gif: --width and --gap are only supported with --layout stack") 2))
+    ((and (not (cliopts-layout-stack o))
+          (or (fx= (len (cliopts-timings-ios o)) 0) (fx= (len (cliopts-timings-and o)) 0)))
+     (progn (print-err "render_iteration_gif: --layout 3pane requires --timings-ios and --timings-android") 2))
+    (t
+     (let ((r (if (cliopts-layout-stack o)
+                (cb/run-combine-stack (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-out-path o)
+                                      (cliopts-step o) (cliopts-target-w o) (cliopts-gap o)
+                                      (cliopts-diff-tol o) (cliopts-comment o))
+                (cb/run-combine-3pane (cliopts-top-gif o) (cliopts-bot-gif o) (cliopts-out-path o)
+                                      (cliopts-timings-ios o) (cliopts-timings-and o)
+                                      (cliopts-step o) (cliopts-diff-tol o) (cliopts-comment o)))))
+       (match r
+         ((res/Err e) (progn (print-err e) 1))
+         ((res/Ok msg) (progn (print msg) 0)))))))
+
+;; Execute validated --platform mode (ios or android).
+(def- exec-platform ((o CliOpts)) -> i64 (!io !fs-ro !fs !try)
+  (if (or (fx= (len (cliopts-platform o)) 0) (fx= (len (cliopts-timings o)) 0)
+          (fx= (len (cliopts-frames-dir o)) 0) (fx= (len (cliopts-out-path o)) 0))
+    (progn
+      (print-err "Usage: render_iteration_gif_core --platform <ios|android> --timings <json> --frames-dir <dir> --out <gif>")
+      2)
+    (match (build-spec (cliopts-platform o) (cliopts-timings o) (cliopts-frames-dir o))
+      ((res/Err e) (progn (print-err e) 1))
+      ((res/Ok spec)
+       (match (write-platform-gif spec (cliopts-out-path o))
+         ((res/Err e) (progn (print-err e) 1))
+         ((res/Ok _)
+          (progn
+            (print (cat "[OK] rendered " (cliopts-out-path o) " (" (cliopts-platform o) ")"))
+            0)))))))
+
+;; Standalone CLI entrypoint for compiled Pure-Alien GIF renderer and combiner.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !try)
+  (match (parse-cli (cdr (sys-argv)) (default-cli-opts))
+    ((res/Err e) (progn (print-err e) 2))
+    ((res/Ok o)
+     (if (cliopts-combine-mode o) (exec-combine o) (exec-platform o)))))
