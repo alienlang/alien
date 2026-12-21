@@ -43,47 +43,6 @@ structure ZstdHuffHuff where
 @[simp] def zstd_huff_huff_meta2 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsOpt (aIsU8VecLen 2048) __xal_ret) __xal_ret __xal_ret))
 @[simp] def zstd_huff_huff_with_meta2 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/huff" 4) v) v (aGuardTy (aIsOpt (aIsU8VecLen 2048) nv) nv (aVecSet v (AVal.int 4) nv))
 
-structure ZstdHuffQuadend where
-  a : Int
-  c : Int
-  d : Int
-  e : Int
-  end_v : Int
-  lbase : Int
-  left : Int
-  last : Int
-  depth : Int
-  mask : Int
-  orig : List Int
-  deriving Repr, DecidableEq
-
-@[simp] def zstd_huff_make_quadend (__xal_var_a : AVal) (__xal_var_c : AVal) (__xal_var_d : AVal) (__xal_var_e : AVal) (__xal_var_end : AVal) (__xal_var_lbase : AVal) (__xal_var_left : AVal) (__xal_var_last : AVal) (__xal_var_depth : AVal) (__xal_var_mask : AVal) (__xal_var_orig : AVal) : AVal := (aGuard (aIn61 __xal_var_a) (aGuard (aIn61 __xal_var_c) (aGuard (aIn61 __xal_var_d) (aGuard (aIn61 __xal_var_e) (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_lbase) (aGuard (aIn61 __xal_var_left) (aGuard (aIn61 __xal_var_last) (aGuard (aIn61 __xal_var_depth) (aGuard (aIn61 __xal_var_mask) (aGuardTy ((aIsI32VecLen 2048) __xal_var_orig) __xal_var_orig (AVal.vec [AVal.sym "__struct_zstd_huff/quadend", __xal_var_a, __xal_var_c, __xal_var_d, __xal_var_e, __xal_var_end, __xal_var_lbase, __xal_var_left, __xal_var_last, __xal_var_depth, __xal_var_mask, __xal_var_orig]))))))))))))
-@[simp] def zstd_huff_quadend_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_zstd_huff/quadend", _, _, _, _, _, _, _, _, _, _, _] => aTrue
-  | _ => AVal.nil
-@[simp] def zstd_huff_quadend_a (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 1)))
-@[simp] def zstd_huff_quadend_with_a (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
-@[simp] def zstd_huff_quadend_c (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 2)))
-@[simp] def zstd_huff_quadend_with_c (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 2) nv))
-@[simp] def zstd_huff_quadend_d (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 3)))
-@[simp] def zstd_huff_quadend_with_d (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
-@[simp] def zstd_huff_quadend_e (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 4)))
-@[simp] def zstd_huff_quadend_with_e (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 4) nv))
-@[simp] def zstd_huff_quadend_end (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 5)))
-@[simp] def zstd_huff_quadend_with_end (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 5) nv))
-@[simp] def zstd_huff_quadend_lbase (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 6) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 6)))
-@[simp] def zstd_huff_quadend_with_lbase (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 6) nv))
-@[simp] def zstd_huff_quadend_left (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 7) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 7)))
-@[simp] def zstd_huff_quadend_with_left (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 7) nv))
-@[simp] def zstd_huff_quadend_last (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 8) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 8)))
-@[simp] def zstd_huff_quadend_with_last (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 8) nv))
-@[simp] def zstd_huff_quadend_depth (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 9) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 9)))
-@[simp] def zstd_huff_quadend_with_depth (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 9) nv))
-@[simp] def zstd_huff_quadend_mask (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 10) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aRet61 (aVecRef v (AVal.int 10)))
-@[simp] def zstd_huff_quadend_with_mask (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 10) nv))
-@[simp] def zstd_huff_quadend_orig (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 11) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (let __xal_ret := (aVecRef v (AVal.int 11)); (aGuardTy ((aIsI32VecLen 2048) __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_huff_quadend_with_orig (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_huff/quadend" 11) v) v (aGuardTy ((aIsI32VecLen 2048) nv) nv (aVecSet v (AVal.int 11) nv))
-
 /-- Alien type: (entry : Int) -> Int -/
 def zstd_fse_fse_symbol (__xal_var_entry : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_entry) (aRet61 (aFxAnd __xal_var_entry (AVal.int 255))))
