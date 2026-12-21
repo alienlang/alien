@@ -1329,16 +1329,10 @@
 ;;; `<callee>__pwf`, and running full AIR-L GVN/KB/LICM cleanup.
 
 (def xa-air-ptw-kind-ok-p (k) (or (eq k 'i64) (eq k 'f64) (eq k 'i32) (eq k 'f32) (eq k 'u8) (eq k 'strbuf)))
-
 (def xa-air-ptw-kind-str (k)
   (cond
-    ((eq k 'i64) "i64-vec")
-    ((eq k 'f64) "f64-vec")
-    ((eq k 'i32) "i32-vec")
-    ((eq k 'f32) "f32-vec")
-    ((eq k 'u8) "u8-vec")
-    ((eq k 'strbuf) "strbuf")
-    (t nil)))
+    ((eq k 'i64) "i64-vec") ((eq k 'f64) "f64-vec") ((eq k 'i32) "i32-vec")
+    ((eq k 'f32) "f32-vec") ((eq k 'u8) "u8-vec") ((eq k 'strbuf) "strbuf") (t nil)))
 
 (def xa-air-ptw-trap-rt-p (rtn)
   (and (stringp rtn) (not (equal rtn "rt_err_i64_msg"))
@@ -1381,45 +1375,63 @@
     (let* ((s (car sites)) (f (nth 3 s)) (es (get preds f)))
       (xa-air-ptw-collect-deadf (cdr sites) preds
         (if (and (pairp es) (xa-air-ptw-fpreds-all-guards-p es (nth 6 s))) (put acc f t) acc)))))
-;; Collect all paramless cold 4-inst fbox blocks across `blocks[b..nb)` (verified strictly in `xa-air-ptw-xfer-insts`).
+;; Collect all paramless cold fbox (4-inst f64/f32 or 2-inst u64) blocks across `blocks[b..nb)` (verified strictly).
 (def- xa-air-ptw-collect-fbox-blks (blocks (b i64) (nb i64) uses acc)
   (if (fx>= b nb)
     acc
     (let* ((blk (vec-ref blocks b))
            (m (if (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (null (xa-air-blk-params blk)))
                 (xa-air-ptw-match-fbox-cold blk) nil))
-           (ok (and (not (null m)) (fx= (xa-air-ipa-get-cnt uses (nth 7 m)) 2) (fx= (xa-air-ipa-get-cnt uses (nth 8 m)) 1))))
+           (ok (and (not (null m))
+                    (if (eq (nth 0 m) 'u8)
+                      (fx= (xa-air-ipa-get-cnt uses (nth 8 m)) 1)
+                      (and (fx= (xa-air-ipa-get-cnt uses (nth 7 m)) 2) (fx= (xa-air-ipa-get-cnt uses (nth 8 m)) 1))))))
       (xa-air-ptw-collect-fbox-blks blocks (fx+ b 1) nb uses (if ok (put acc b t) acc)))))
 
+;; True when `op` is a trapping overflow-checked integer ALU instruction safe to preserve across PTW roots.
 (def xa-air-ptw-ovf-alu-p (op) (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")))
-
+;; Match a paramless cold boxing block (2-inst u64 or 4-inst f64/f32) jumping to a single join; returns descriptor or nil.
 (def- xa-air-ptw-match-fbox-cold (blk)
   (let* ((insts (xa-air-blk-insts blk))
+         (ni (xa-air-v-ninsts insts))
          (term (xa-air-blk-term blk))
          (targs (if (null term) nil (xa-air-term-args term))))
-    (if (not (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (null (xa-air-blk-params blk))
-                  (fx= (xa-air-v-ninsts insts) 4) (not (null term)) (equal (str (xa-air-term-op term)) "jump")
-                  (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'blk-ref)))
-      nil
-      (let* ((i0 (xa-air-v-inst-at insts 0))
-             (i1 (xa-air-v-inst-at insts 1))
-             (i2 (xa-air-v-inst-at insts 2))
-             (i3 (xa-air-v-inst-at insts 3))
-             (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1))
-             (a2 (xa-air-inst-args i2)) (a3 (xa-air-inst-args i3))
-             (p0 (xa-air-pwf-dst i0)) (bx (xa-air-pwf-dst i2)) (dst (xa-air-pwf-dst i3))
-             (rtn (if (and (equal (xa-air-pwf-op i3) "call.rt") (fx= (xa-list-len a3) 4) (not (null dst)))
-                    (xa-air-v-callee-name a3) nil))
-             (kind (cond ((equal rtn "rt_fbip_f64_vec_set") 'f64) ((equal rtn "rt_fbip_f32_vec_set") 'f32) (t nil))))
-        (if (and (not (null kind)) (not (null p0)) (not (null bx)) (null (xa-air-inst-attrs i0))
-                 (null (xa-air-inst-attrs i1)) (null (xa-air-inst-attrs i2)) (null (xa-air-inst-attrs i3))
-                 (equal (xa-air-pwf-op i0) "l.alloc") (equal a0 '((imm-i 16) (imm-i 4312)))
-                 (equal (xa-air-pwf-op i1) "l.store") (fx= (xa-list-len a1) 4) (equal (nth 0 a1) '(imm-type "f64"))
-                 (equal (xa-air-pwf-var (nth 1 a1)) p0) (equal (nth 2 a1) '(imm-i 8))
-                 (equal (xa-air-pwf-op i2) "l.tag") (fx= (xa-list-len a2) 2) (equal (xa-air-pwf-var (nth 0 a2)) p0)
-                 (equal (nth 1 a2) '(imm-i 5)) (equal (xa-air-pwf-var (nth 3 a3)) bx))
-          (list kind (nth 1 a3) (nth 2 a3) (nth 3 a1) dst (xa-air-v-op-arg1 (car targs)) (xa-air-v-op-arg2 (car targs)) p0 bx)
-          nil)))))
+    (cond
+      ((not (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (null (xa-air-blk-params blk))
+                 (not (null term)) (equal (str (xa-air-term-op term)) "jump")
+                 (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'blk-ref)))
+       nil)
+      ((fx= ni 2)
+       (let* ((i0 (xa-air-v-inst-at insts 0)) (i1 (xa-air-v-inst-at insts 1))
+              (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1))
+              (bx (xa-air-pwf-dst i0)) (dst (xa-air-pwf-dst i1)))
+         (if (and (not (null bx)) (not (null dst)) (null (xa-air-inst-attrs i0)) (null (xa-air-inst-attrs i1))
+                  (equal (xa-air-pwf-op i0) "call.rt") (fx= (xa-list-len a0) 2)
+                  (equal (xa-air-v-callee-name a0) "rt_w1d_u64_to_val")
+                  (equal (xa-air-pwf-op i1) "call.rt") (fx= (xa-list-len a1) 4)
+                  (equal (xa-air-v-callee-name a1) "rt_fbip_u8_vec_set_u64")
+                  (equal (xa-air-pwf-var (nth 3 a1)) bx))
+           (list 'u8 (nth 1 a1) (nth 2 a1) (nth 1 a0) dst (xa-air-v-op-arg1 (car targs)) (xa-air-v-op-arg2 (car targs)) nil bx)
+           nil)))
+      ((fx= ni 4)
+       (let* ((i0 (xa-air-v-inst-at insts 0)) (i1 (xa-air-v-inst-at insts 1))
+              (i2 (xa-air-v-inst-at insts 2)) (i3 (xa-air-v-inst-at insts 3))
+              (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1))
+              (a2 (xa-air-inst-args i2)) (a3 (xa-air-inst-args i3))
+              (p0 (xa-air-pwf-dst i0)) (bx (xa-air-pwf-dst i2)) (dst (xa-air-pwf-dst i3))
+              (rtn (if (and (equal (xa-air-pwf-op i3) "call.rt") (fx= (xa-list-len a3) 4) (not (null dst)))
+                     (xa-air-v-callee-name a3) nil))
+              (kind (cond ((equal rtn "rt_fbip_f64_vec_set") 'f64) ((equal rtn "rt_fbip_f32_vec_set") 'f32) (t nil))))
+         (if (and (not (null kind)) (not (null p0)) (not (null bx)) (null (xa-air-inst-attrs i0))
+                  (null (xa-air-inst-attrs i1)) (null (xa-air-inst-attrs i2)) (null (xa-air-inst-attrs i3))
+                  (equal (xa-air-pwf-op i0) "l.alloc") (equal a0 '((imm-i 16) (imm-i 4312)))
+                  (equal (xa-air-pwf-op i1) "l.store") (fx= (xa-list-len a1) 4) (equal (nth 0 a1) '(imm-type "f64"))
+                  (equal (xa-air-pwf-var (nth 1 a1)) p0) (equal (nth 2 a1) '(imm-i 8))
+                  (equal (xa-air-pwf-op i2) "l.tag") (fx= (xa-list-len a2) 2) (equal (xa-air-pwf-var (nth 0 a2)) p0)
+                  (equal (nth 1 a2) '(imm-i 5)) (equal (xa-air-pwf-var (nth 3 a3)) bx))
+           (list kind (nth 1 a3) (nth 2 a3) (nth 3 a1) dst (xa-air-v-op-arg1 (car targs)) (xa-air-v-op-arg2 (car targs)) p0 bx)
+           nil)))
+      (t nil))))
 ;; Scan instructions of one block for strict no-alloc/no-GC/no-sandbox eligibility; returns (ok . callees).
 ;; Direct calls are tagged `'call`; tailcalls are tagged `'tc` in `xa-air-ptw-scan-blks`.
 (def- xa-air-ptw-scan-insts (insts i n callees)
@@ -1874,9 +1886,11 @@
             (cons b0 (list b1 b2 b2b b3 b4 b5 b6 b7 b8 b9))))))))
 
 (def- xa-air-ptw-expand-cold-fbox (blk b b-st uses)
-  (let* ((m (xa-air-ptw-match-fbox-cold blk)) (vnm (if (null m) nil (xa-air-pwf-var (nth 1 m)))))
+  (let* ((m (xa-air-ptw-match-fbox-cold blk)) (vnm (if (null m) nil (xa-air-pwf-var (nth 1 m))))
+         (is-u8 (and (not (null m)) (eq (nth 0 m) 'u8))))
     (if (or (null m) (null vnm) (null b-st) (not (eq (xa-air-ptw-vk (get b-st vnm)) (nth 0 m)))
-            (not (fx= (xa-air-ipa-get-cnt uses (nth 7 m)) 2)) (not (fx= (xa-air-ipa-get-cnt uses (nth 8 m)) 1))
+            (not (if is-u8 (fx= (xa-air-ipa-get-cnt uses (nth 8 m)) 1)
+                   (and (fx= (xa-air-ipa-get-cnt uses (nth 7 m)) 2) (fx= (xa-air-ipa-get-cnt uses (nth 8 m)) 1))))
             (not (fx= (xa-air-ipa-get-cnt uses (nth 4 m)) (xa-air-ptw-count-var-ops (nth 6 m) (nth 4 m) 0))))
       nil
       (let* ((is-f64 (eq (nth 0 m) 'f64))
@@ -1896,36 +1910,50 @@
                      (xa-air-mki2 (list (list v-iok "b1")) "l.eq" (xa-air-vop v-itg) (xa-air-iop 0) nil nil nil)))
                    (xa-air-mkt3 "br" (xa-air-vop v-iok) (list 'blk-ref b-idx nil) (list 'blk-ref b-oob nil) nil nil)
                    (list "cold")))
-             (b1 (xa-air-mk-blk 0 b-idx nil
-                   (xa-air-list-to-vec (list
-                     (xa-air-mki2 (list (list v-i "i64")) "l.sar" (xa-air-vop v-wi) (xa-air-iop 3) nil nil nil)
-                     (xa-air-mki3 (list (list v-n "i64")) "l.load" (list 'imm-type "i64") v-op (xa-air-iop 3) nil nil nil)
-                     (xa-air-mki2 (list (list v-ic "b1")) "l.ult" (xa-air-vop v-i) (xa-air-vop v-n) nil nil nil)))
-                   (xa-air-mkt3 "br" (xa-air-vop v-ic) (list 'blk-ref b-st (list (xa-air-vop v-i))) (list 'blk-ref b-neg nil) nil nil)
-                   (list "cold")))
-             (b2 (xa-air-mk-blk 0 b-neg nil
-                   (xa-air-list-to-vec (list
-                     (xa-air-mki2 (list (list v-lt0 "b1")) "l.lt" (xa-air-vop v-i) (xa-air-iop 0) nil nil nil)))
-                   (xa-air-mkt3 "br" (xa-air-vop v-lt0) (list 'blk-ref b-ng2 nil) (list 'blk-ref b-oob nil) nil nil)
-                   (list "cold")))
-             (b2b (xa-air-mk-blk 0 b-ng2 nil
-                    (xa-air-list-to-vec (list
-                      (xa-air-mki2 (list (list v-i2 "i64")) "l.add" (xa-air-vop v-i) (xa-air-vop v-n) nil nil nil)
-                      (xa-air-mki2 (list (list v-u2 "b1")) "l.ult" (xa-air-vop v-i2) (xa-air-vop v-n) nil nil nil)))
-                    (xa-air-mkt3 "br" (xa-air-vop v-u2) (list 'blk-ref b-st (list (xa-air-vop v-i2))) (list 'blk-ref b-oob nil) nil nil)
-                    (list "cold")))
-             (b3 (xa-air-mk-blk 0 b-st (list (list v-bi "i64" nil))
-                   (xa-air-list-to-vec
-                     (if is-f64
-                       (list (xa-air-mk-inst nil "l.storex" (list (list 'imm-type "f64") v-op (xa-air-vop v-bi) (xa-air-iop 8) (xa-air-iop 11) fv-op) nil nil nil))
-                       (list
-                         (xa-air-mki1 (list (list v-f32 "f32")) "l.cvt.f32.f64" fv-op nil nil nil)
-                         (xa-air-mk-inst nil "l.storex" (list (list 'imm-type "f32") v-op (xa-air-vop v-bi) (xa-air-iop 4) (xa-air-iop 11) (xa-air-vop v-f32)) nil nil nil))))
-                   (xa-air-mkt1 "jump" (list 'blk-ref jbn jargs) nil nil)
-                   (list "cold")))
              (b4 (xa-air-mk-blk 0 b-oob nil (xa-air-list-to-vec nil)
                    (xa-air-mkt1 "trap" (list 'imm-sym "bounds") nil nil) (list "cold"))))
-        (cons b0 (list b1 b2 b2b b3 b4))))))
+        (if is-u8
+          (let ((b1 (xa-air-mk-blk 0 b-idx nil (xa-air-list-to-vec (list
+                      (xa-air-mki2 (list (list v-i "i64")) "l.sar" (xa-air-vop v-wi) (xa-air-iop 3) nil nil nil)
+                      (xa-air-mki3 (list (list v-n "i64")) "l.load" (list 'imm-type "i64") v-op (xa-air-iop 3) nil nil nil)
+                      (xa-air-mki2 (list (list v-ic "b1")) "l.ule" (xa-air-iop 7) (xa-air-vop v-n) nil nil nil)))
+                      (xa-air-mkt3 "br" (xa-air-vop v-ic) (list 'blk-ref b-neg nil) (list 'blk-ref b-oob nil) nil nil) (list "cold")))
+                (b2 (xa-air-mk-blk 0 b-neg nil (xa-air-list-to-vec (list
+                      (xa-air-mki2 (list (list v-i2 "i64")) "l.sub" (xa-air-vop v-n) (xa-air-iop 7) nil nil nil)
+                      (xa-air-mki2 (list (list v-u2 "b1")) "l.ult" (xa-air-vop v-i) (xa-air-vop v-i2) nil nil nil)))
+                      (xa-air-mkt3 "br" (xa-air-vop v-u2) (list 'blk-ref b-st nil) (list 'blk-ref b-oob nil) nil nil) (list "cold")))
+                (b3 (xa-air-mk-blk 0 b-st nil (xa-air-list-to-vec (list
+                      (xa-air-mk-inst nil "l.storex" (list (list 'imm-type "i64") v-op (xa-air-vop v-i) (xa-air-iop 1) (xa-air-iop 11) fv-op) nil nil nil)))
+                      (xa-air-mkt1 "jump" (list 'blk-ref jbn jargs) nil nil) (list "cold"))))
+            (cons b0 (list b1 b2 b3 b4)))
+          (let ((b1 (xa-air-mk-blk 0 b-idx nil
+                      (xa-air-list-to-vec (list
+                        (xa-air-mki2 (list (list v-i "i64")) "l.sar" (xa-air-vop v-wi) (xa-air-iop 3) nil nil nil)
+                        (xa-air-mki3 (list (list v-n "i64")) "l.load" (list 'imm-type "i64") v-op (xa-air-iop 3) nil nil nil)
+                        (xa-air-mki2 (list (list v-ic "b1")) "l.ult" (xa-air-vop v-i) (xa-air-vop v-n) nil nil nil)))
+                      (xa-air-mkt3 "br" (xa-air-vop v-ic) (list 'blk-ref b-st (list (xa-air-vop v-i))) (list 'blk-ref b-neg nil) nil nil)
+                      (list "cold")))
+                (b2 (xa-air-mk-blk 0 b-neg nil
+                      (xa-air-list-to-vec (list
+                        (xa-air-mki2 (list (list v-lt0 "b1")) "l.lt" (xa-air-vop v-i) (xa-air-iop 0) nil nil nil)))
+                      (xa-air-mkt3 "br" (xa-air-vop v-lt0) (list 'blk-ref b-ng2 nil) (list 'blk-ref b-oob nil) nil nil)
+                      (list "cold")))
+                (b2b (xa-air-mk-blk 0 b-ng2 nil
+                       (xa-air-list-to-vec (list
+                         (xa-air-mki2 (list (list v-i2 "i64")) "l.add" (xa-air-vop v-i) (xa-air-vop v-n) nil nil nil)
+                         (xa-air-mki2 (list (list v-u2 "b1")) "l.ult" (xa-air-vop v-i2) (xa-air-vop v-n) nil nil nil)))
+                       (xa-air-mkt3 "br" (xa-air-vop v-u2) (list 'blk-ref b-st (list (xa-air-vop v-i2))) (list 'blk-ref b-oob nil) nil nil)
+                       (list "cold")))
+                (b3 (xa-air-mk-blk 0 b-st (list (list v-bi "i64" nil))
+                      (xa-air-list-to-vec
+                        (if is-f64
+                          (list (xa-air-mk-inst nil "l.storex" (list (list 'imm-type "f64") v-op (xa-air-vop v-bi) (xa-air-iop 8) (xa-air-iop 11) fv-op) nil nil nil))
+                          (list
+                            (xa-air-mki1 (list (list v-f32 "f32")) "l.cvt.f32.f64" fv-op nil nil nil)
+                            (xa-air-mk-inst nil "l.storex" (list (list 'imm-type "f32") v-op (xa-air-vop v-bi) (xa-air-iop 4) (xa-air-iop 11) (xa-air-vop v-f32)) nil nil nil))))
+                      (xa-air-mkt1 "jump" (list 'blk-ref jbn jargs) nil nil)
+                      (list "cold"))))
+            (cons b0 (list b1 b2 b2b b3 b4))))))))
 ;; Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
 ;; AIR-L matching `rt_w1f_u8_set_word` bit-for-bit (unsigned bounds -> `bounds` trap, non-fixnum val -> `int` trap).
 (def- xa-air-ptw-u8w-store-insts (width v-op v-bi v-iv fs)

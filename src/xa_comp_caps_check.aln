@@ -587,7 +587,7 @@
     ((or (equal hn "f64-vec-set") (equal hn "f64-vec-axpy") (equal hn "ffi-read-f64-vec-into!")) "f64-vec")
     ((equal hn "f32-vec-set") "f32-vec")
     ((or (equal hn "i32-vec-set") (equal hn "ffi-read-i32-vec-into!")) "i32-vec")
-    ((xa-str-in hn "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
+    ((xa-str-in hn "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56" "u8-vec-set-u64"
                    "u8-vec-copy-str" "u8-vec-copy-str-2d" "u8-vec-fill" "ffi-read-bytes-into!") "u8-vec")
     ((equal hn "vec-set") "vec")
     ((or (equal hn "map-put") (equal hn "map-del") (equal hn "del")) "map")
@@ -602,7 +602,7 @@
     ((or
        (and (equal argc 3)
          (xa-set-has hn
-           " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "))
+           " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-set-u64 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "))
        (and (equal argc 4) (equal hn "u8-vec-fill"))
        (and (equal argc 5) (equal hn "u8-vec-copy-str-2d"))
        (and (equal argc 2) (or (equal hn "map-del") (equal hn "del"))))

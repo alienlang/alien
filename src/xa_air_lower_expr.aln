@@ -545,7 +545,7 @@
     ((>= (xa-air-l-ro-upd-idx bn argc) 0) (xa-air-l-ro-upd-idx bn argc))
     ((and (fx= argc 3)
           (xa-set-has bn
-            " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "))
+            " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-set-u64 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "))
      0)
     ((and (fx= argc 4) (equal bn "u8-vec-fill")) 0)
     ((and (fx= argc 5) (equal bn "u8-vec-copy-str-2d")) 0)
@@ -623,7 +623,7 @@
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_copy_str_2d" nil))
       ((equal bn "u8-vec-fill")
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_fill" nil))
-      ((or (equal bn "u8-vec-set-u16") (equal bn "u8-vec-set-u32") (equal bn "u8-vec-set-u56"))
+      ((or (equal bn "u8-vec-set-u16") (equal bn "u8-vec-set-u32") (equal bn "u8-vec-set-u56") (equal bn "u8-vec-set-u64"))
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec")
          (cat "rt_fbip_" (sub (nth 1 (xa-builtin-info bn)) 5 (len (nth 1 (xa-builtin-info bn)))))
          nil))

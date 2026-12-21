@@ -2027,17 +2027,37 @@
       (mov-rr 0 9) (xor-rr 2 2) (div-r 11) (mov-rr 9 2)
       (mov-rr 2 1) (cmp-ri 2 0) (jcc "ne" 6))))
 
+;; Emit the AVX-512 VNNI 64B/iter (2-stream 128B/iter `vpdpbusd`) body of `rt_adler32_hw` (label 10 entry, len % 64 == 0).
+;; Uses 4 independent `vpdpbusd` chains (zmm0/zmm6 sums, zmm1/zmm7 weighted) and chunks <= 48*64 = 3072 B (< 2^31).
+(def- xa-md-adler-vnni-onto (acc)
+  (let* ((a0 (->> (xa-md-store-u32s (xa-asm acc (label 10)) 0 0
+                    '(1027489600 960117564 892745528 825373492 758001456 690629420 623257384 555885348
+                      488513312 421141276 353769240 286397204 219025168 151653132 84281096 16909060))
+               (xa-sbx-mem t nil 4 4 0) (xa-sbx-bcast t 5 16843009)))
+         (a1 (xa-asm a0 (label 11) (mov-rr 10 2) (shr-ri 10 6) (mov-ri 11 48) (cmp-rr 10 11) (cmovcc "a" 10 11)
+               (mov-rr 11 10) (shl-ri 11 6) (sub-rr 2 11)))
+         (a2 (xa-asm (xa-sbx-rs t "1 0 0 239 0 0;1 0 2 239 2 2;1 0 7 239 7 7"
+                       (xa-md-vex (xa-md-vex a1 1 1 0 0 110 6 8 -1) 1 1 0 0 110 1 9 -1))
+               (cmp-ri 10 2) (jcc "b" 13) (label 12)))
+         (a3 (->> a2 (xa-sbx-mem t nil 3 6 0) (xa-sbx-rs t "1 0 2 254 2 0;1 0 2 254 2 6;2 0 3 80 0 5;2 0 3 80 1 4")
+               (xa-sbx-mem t nil 3 6 1) (xa-sbx-rs t "2 0 3 80 6 5;2 0 3 80 7 4")))
+         (a4 (xa-asm (->> (xa-asm (xa-sbx-rs t "1 0 2 114 6 2 1;1 0 2 254 2 0;1 0 0 254 0 6"
+                                    (xa-asm a3 (add-ri 6 128) (sub-ri 10 2) (cmp-ri 10 2) (jcc "ae" 12) (label 13)))
+                            (cmp-ri 10 0) (jcc "e" 14))
+                       (xa-sbx-mem t nil 3 6 0) (xa-sbx-rs t "1 0 2 254 2 0;2 0 3 80 0 5;2 0 3 80 1 4"))
+               (add-ri 6 64) (label 14)))
+         (a5 (xa-md-adler-avx-hsum (xa-asm (xa-sbx-rs t "1 0 1 254 1 7;1 0 2 114 6 2 6;1 0 1 254 1 2;3 1 0 59 0 7 1" a4) (vpaddd-yyy 0 0 7)) 0 8))
+         (a6 (xa-md-adler-avx-hsum (xa-asm (xa-sbx-rs t "3 1 0 59 1 7 1" a5) (vpaddd-yyy 1 1 7)) 1 9)))
+    (xa-asm a6 (mov-rr 1 2) (mov-ri 11 65521) (mov-rr 0 8) (xor-rr 2 2) (div-r 11) (mov-rr 8 2)
+      (mov-rr 0 9) (xor-rr 2 2) (div-r 11) (mov-rr 9 2) (mov-rr 2 1) (cmp-ri 2 0) (jcc "ne" 11) (vzeroupper) (jmp 9))))
+
 ;; Emit `rt_adler32_hw(rdi=state_u32, rsi=ptr, rdx=len, rcx=mode) -> rax=state_u32`.
-;; mode == 2 runs AVX2 32B/iter (len % 32 == 0, len >= 32); mode == 1 runs SSSE3 16B/iter (len % 16 == 0, len >= 16).
+;; mode == 3 runs AVX-512 VNNI 64B/iter (len % 64 == 0, len >= 64); mode == 2 runs AVX2 32B/iter; mode == 1 runs SSSE3 16B/iter.
 (def- xa-rt-adler32-x64-ir ()
-  (let* ((a0 (xa-asm nil
-               (label "rt_adler32_hw")
-               (sub-ri 4 40)
-               (mov-rr 8 7) (and-ri 8 65535)
-               (mov-rr 9 7) (shr-ri 9 16) (and-ri 9 65535)
-               (cmp-ri 1 2) (jcc "ne" 5)))
-         (a1 (xa-md-adler-ssse3-onto (xa-md-adler-avx-onto a0))))
-    (reverse (xa-asm a1 (label 9) (shl-ri 9 16) (or-rr 9 8) (mov-rr 0 9) (add-ri 4 40) (ret)))))
+  (let* ((a0 (xa-asm nil (label "rt_adler32_hw") (sub-ri 4 72) (mov-rr 8 7) (and-ri 8 65535)
+               (mov-rr 9 7) (shr-ri 9 16) (and-ri 9 65535) (cmp-ri 1 3) (jcc "e" 10) (cmp-ri 1 2) (jcc "ne" 5)))
+         (a1 (xa-md-adler-ssse3-onto (xa-md-adler-vnni-onto (xa-md-adler-avx-onto a0)))))
+    (reverse (xa-asm a1 (label 9) (shl-ri 9 16) (or-rr 9 8) (mov-rr 0 9) (add-ri 4 72) (ret)))))
 
 ;; --- Hand-assembled x86-64 AVX-512F+DQ / AVX2 SIMD Batch Leaf (`rt_simd_batch_hw`) ---
 ;; Parse unsigned decimal integer in `s[i..e)`.
