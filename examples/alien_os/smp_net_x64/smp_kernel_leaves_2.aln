@@ -1,0 +1,101 @@
+;;; examples/alien_os/smp_net_x64/smp_kernel_leaves_2.aln -- Freestanding dual-arch (x86-64 + AArch64)
+;;; --strict-unpriv Typed Alien-S leaves for smp_kernel.c: per-CPU table accessors, acquire-ordered
+;;; scheduler stop/CR3 decision, atomic flag-leak & CR4 mask sync, and BSP context helpers.
+
+;; Freestanding dual-arch --strict-unpriv auxiliary kernel leaves (5 leaves).
+(def xa-sk2-leaves-src ()
+  '(;; Per-CPU table op: c = cmd & 3, op = cmd >> 2.
+    ;; op 0: set percpu[c].self = a0; op 1: set gs_ok = (a1==a0 && a2==c); op 2: return percpu[c].scratch[1].
+    (def sk2_aln_percpu_op ((pcs (slice u8 mut)) (cmd i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+      (let* ((c i64 (bit-and cmd 3))
+             (op i64 (shr cmd 2))
+             (off i64 (* c 192)))
+        (if (or (< (len pcs) 768) (u>= c 4)) (return 0))
+        (if (= op 0) (progn (put-u64! pcs off a0) (return 0)))
+        (if (= op 1) (progn (put-u64! pcs (+ off 56) (if (and (= a1 a0) (= a2 c)) 1 0)) (return 0)))
+        (if (= op 2) (return (load-u64 pcs (+ off 176))))
+        (return 0)))
+
+    ;; Acquire-ordered post-scheduler decision: returns bit 0 = need_cr3_write, bit 1 = stopping.
+    ;; c_next = (next << 2) | c; caller masks LVT before clearing timer_on and writes CR3 before updating percpu[c].cr3.
+    (def sk2_aln_sched_finish ((st (slice u8)) (pcs (slice u8 mut)) (c_next i64) (cr3 i64)) -> i64
+      (if (or (< (len st) 8192) (< (len pcs) 768)) (return 0))
+      (let* ((c i64 (bit-and c_next 3))
+             (next i64 (sar c_next 2))
+             (off i64 (* c 192))
+             (stopping i64 (if (and (= next -1)
+                                    (!= (atomic-load-acq-u64 st 6144) 0)
+                                    (!= (atomic-load-acq-u64 pcs (+ off 40)) 0))
+                             1 0))
+             (need_cr3 i64 (if (!= (load-u64 pcs (+ off 24)) cr3) 1 0)))
+        (return (bit-or need_cr3 (shl stopping 1)))))
+
+    ;; Kernel sync op on ksync[0..64):
+    ;; op 0: atomic-inc flag_leaks (ksync[6]); op 1: read cr4_mask (ksync[7]);
+    ;; op 2: write cr4_mask (ksync[7] = val, full 64-bit unsigned); op 3: map BSP op=16 a0 to bufs[0..17] index.
+    (def sk2_aln_ksync_op ((ksync (slice u8 mut)) (op i64) (val i64)) -> i64
+      (if (< (len ksync) 64) (return -1))
+      (if (= op 0) (return (atomic-xadd-u64! ksync 48 1)))
+      (if (= op 1) (return (load-u64 ksync 56)))
+      (if (= op 2) (progn (put-u64! ksync 56 val) (return val)))
+      (if (= op 3)
+        (progn
+          (if (= val 9) (return 1))
+          (if (= val 12) (return 3))
+          (if (= val 13) (return 17))
+          (return 2)))
+      (return -1))
+
+    ;; BSP kctx[0..1088) state update:
+    ;; op 0: init kctx net_poll counters (busy=0, frames=0, batches=0);
+    ;; op 1: store pml4[0] (a0), pdpt[0] (a1), pdpt[3] (a2).
+    (def sk2_aln_ctx_op ((ctx (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+      (if (< (len ctx) 1088) (return -1))
+      (if (= op 0)
+        (progn (put-u64! ctx 456 0) (put-u64! ctx 968 0) (put-u64! ctx 448 0) (return 0)))
+      (if (= op 1)
+        (progn (put-u64! ctx 768 a0) (put-u64! ctx 560 a1) (put-u64! ctx 568 a2) (return 0)))
+      (return -1))
+
+    ;; Accumulate one net_poll batch (n frames, dt cycles) into kctx and test NETP+H_STOP (acquire).
+    ;; Returns 1 if H_STOP is set (kctx[56]=batches, kctx[57]=busy, kctx[121]=frames ready), 0 to continue.
+    (def sk2_aln_net_step ((ctx (slice u8 mut)) (net (slice u8)) (n i64) (dt i64)) -> i64
+      (if (or (< (len ctx) 1088) (< (len net) 72)) (return 1))
+      (if (> n 0)
+        (progn
+          (put-u64! ctx 456 (+ (load-u64 ctx 456) dt))
+          (put-u64! ctx 968 (+ (load-u64 ctx 968) n))
+          (put-u64! ctx 448 (+ (load-u64 ctx 448) 1))))
+      (if (!= (atomic-load-acq-u64 net 64) 0) (return 1) (return 0)))))
+
+;; Public exported ABI symbols of smp-kernel-leaves-2.o.
+(def xa-sk2-exports ()
+  '("sk2_aln_percpu_op" "sk2_aln_sched_finish" "sk2_aln_ksync_op" "sk2_aln_ctx_op" "sk2_aln_net_step"))
+
+;; Compiles, AIR-verifies, optimizes, and emits smp-kernel-leaves-2.elf, wrapper, map, and x86-64 MIR dump.
+(def xa-sn-emit-sk2 (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-sk2-leaves-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 sk2 text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "smp_kernel_leaves_2 needs no constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-sn-asm-symbols-at (xa-sk2-exports) "smp_kernel_leaves_2" tbl base size
+        (cat ".section .text.alien_sk2,\"ax\",@progbits\n.balign 16\nsmp_kernel_leaves_2:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Dumps the same auxiliary kernel leaf module through the AArch64 Typed Alien-S MIR path for --strict-unpriv.
+(def xa-sn-emit-sk2-a64 (out) (!fs-rw !jit !io !try)
+  (xa-dump-air-a64-s-mir-to (xa-sk2-leaves-src) out))

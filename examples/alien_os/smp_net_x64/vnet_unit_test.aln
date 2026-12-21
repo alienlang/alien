@@ -1,28 +1,161 @@
 ;;; Pure-Alien host unit tests for vmm_vnet.h VirtIO-MMIO v2 protocol, ring placement,
 ;;; DMA aperture isolation, backpressure recovery, and descriptor validation.
 
-(extern-c c-vnet-new "vnet_abi_new" () -> c-ptr)
-(extern-c c-vnet-free "vnet_abi_free" ((v c-ptr)) -> void)
-(extern-c c-vnet-init-dev "vnet_abi_init_dev"
+(extern-c c-vnet-bind "vnet_abi_bind" ((reg-fn u64) (ring-fn u64)) -> void)
+(extern-c c-vnet-init-dev "vnet_init_dev"
   ((v c-ptr) (dma c-ptr) (base u64) (sz u64) (fd i32) (poll i32)) -> void)
-(extern-c c-vnet-init-net "vnet_abi_init_net_region"
+(extern-c c-vnet-init-net "vnet_init_net_region"
   ((v c-ptr) (net c-ptr) (gpa u64) (fd i32) (poll i32)) -> void)
-(extern-c c-vnet-destroy "vnet_abi_destroy" ((v c-ptr)) -> void)
-(extern-c c-wr "vnet_abi_wr" ((v c-ptr) (off u64) (val u32)) -> i32)
-(extern-c c-rd "vnet_abi_rd" ((v c-ptr) (off u64)) -> u32)
+(extern-c c-vnet-mmio "vnet_mmio" ((v c-ptr) (off u64) (is-wr i32) (data c-ptr) (len u32)) -> i32)
 (extern-c c-tx-drain "vnet_abi_tx_drain" ((v c-ptr)) -> i32)
-(extern-c c-rx-deliver "vnet_abi_rx_deliver" ((v c-ptr) (frame c-ptr) (n u64)) -> i32)
-(extern-c c-gpa "vnet_abi_gpa" ((v c-ptr) (a u64) (n u64)) -> u64)
-(extern-c c-field "vnet_abi_field" ((v c-ptr) (which i32)) -> u64)
-(extern-c c-set-q "vnet_abi_set_q" ((v c-ptr) (qi i32) (la u32) (ui u32)) -> void)
-(extern-c c-set-tx-pending "vnet_abi_set_tx_pending" ((v c-ptr) (val i32)) -> void)
+(extern-c c-rx-deliver "vnet_rx_deliver" ((v c-ptr) (frame c-ptr) (n u64)) -> i32)
+(extern-c c-gpa "vnet_gpa" ((v c-ptr) (a u64) (n u64)) -> u64)
 (extern-c c-store-u16-rel "vnet_abi_store_u16_rel" ((p c-ptr) (val u32)) -> void)
 (extern-c c-load-u16-acq "vnet_abi_load_u16_acq" ((p c-ptr)) -> u32)
-(extern-c c-sockpair "vnet_abi_sockpair" ((fds c-ptr)) -> i32)
-(extern-c c-sock-small "vnet_abi_sock_small_bufs" ((fd0 i32) (fd1 i32) (sz i32)) -> void)
-(extern-c c-send-nb "vnet_abi_send_nb" ((fd i32) (buf c-ptr) (n u64)) -> i64)
-(extern-c c-recv-nb "vnet_abi_recv_nb" ((fd i32) (buf c-ptr) (cap u64)) -> i64)
-(extern-c c-close "vnet_abi_close" ((fd i32)) -> void)
+(extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+(extern-c c-raw-sockpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
+(extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len u32)) -> i32)
+(extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+(extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+
+;; Convert int to fixnum i64 safely.
+(def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; Allocate and zero a 400-byte Vnet struct buffer.
+(def- c-vnet-new () -> int !ffi
+  (let ((v (ffi-alloc-buf 400)))
+    (if (not (= v 0)) (ffi-memset v 0 400) nil)
+    v))
+
+;; Free a 400-byte Vnet struct buffer.
+(def- c-vnet-free ((v int)) -> bool !ffi
+  (ffi-free-buf v 400)
+  t)
+
+;; Destroy the Vnet mutex at offset 0.
+(def- c-vnet-destroy ((v int)) -> bool !ffi
+  (c-mutex-destroy v)
+  t)
+
+;; Issue one 4-byte MMIO write to Vnet register off.
+(def- c-wr ((v int) (off i64) (val i64)) -> i64 !ffi
+  (let ((d (ffi-alloc-buf 4)))
+    (ffi-write-i32 d 0 val)
+    (let ((rc (as-fx (c-vnet-mmio v off 1 d 4))))
+      (ffi-free-buf d 4)
+      rc)))
+
+;; Issue one 4-byte MMIO read from Vnet register off.
+(def- c-rd ((v int) (off i64)) -> i64 !ffi
+  (let ((d (ffi-alloc-buf 4)))
+    (ffi-write-i32 d 0 0)
+    (c-vnet-mmio v off 0 d 4)
+    (let ((val (ffi-read-u32 d 0)))
+      (ffi-free-buf d 4)
+      val)))
+
+;; Read Vnet test-inspected fields matching Vnet struct offsets (sizeof=400).
+(def- c-field ((v int) (which i64)) -> int !ffi
+  (cond
+    ((fx= which 0) (ffi-read-u32 v 192))
+    ((fx= which 1) (ffi-read-u32 v 200))
+    ((fx= which 2) (ffi-read-u64 v 368))
+    ((fx= which 3) (ffi-read-u64 v 376))
+    ((fx= which 4) (ffi-read-u64 v 384))
+    ((fx= which 5) (ffi-read-u16 v 136))
+    ((fx= which 6) (ffi-read-u16 v 138))
+    ((fx= which 7) (ffi-read-u16 v 176))
+    ((fx= which 8) (ffi-read-u16 v 178))
+    (t 0)))
+
+;; Set queue qi last_avail and used_idx directly in Vnet.
+(def- c-set-q ((v int) (qi i64) (la i64) (ui i64)) -> bool !ffi
+  (if (or (fx< qi 0) (fx>= qi 2)) nil
+    (let ((qoff (fx+ 104 (fx* qi 40))))
+      (ffi-write-u16 v (fx+ qoff 32) la)
+      (ffi-write-u16 v (fx+ qoff 34) ui)
+      t)))
+
+;; Set Vnet tx_pending field (offset 200) directly.
+(def- c-set-tx-pending ((v int) (val i64)) -> bool !ffi
+  (ffi-write-i32 v 200 val)
+  t)
+
+;; Create AF_UNIX SOCK_DGRAM | SOCK_CLOEXEC socketpair into fds[0..8).
+(def- c-sockpair ((fds int)) -> i64 !ffi
+  (as-fx (c-raw-sockpair 1 524290 0 fds)))
+
+;; Shrink SO_SNDBUF on fd0 and SO_RCVBUF on fd1 to sz bytes.
+(def- c-sock-small ((fd0 i64) (fd1 i64) (sz i64)) -> bool !ffi
+  (let ((b (ffi-alloc-buf 4)))
+    (ffi-write-i32 b 0 sz)
+    (c-setsockopt fd0 1 7 b 4)
+    (c-setsockopt fd1 1 8 b 4)
+    (ffi-free-buf b 4)
+    t))
+
+;; Non-blocking send; returns -1 on EAGAIN/ENOBUFS, -2 on other error/zero, else bytes sent.
+(def- c-send-nb ((fd i64) (buf int) (n i64)) -> i64 !ffi
+  (let ((r (as-fx (c-send fd buf n 64))))
+    (cond
+      ((fx< r 0)
+       (let ((e (as-fx (ffi-read-i32 (c-errno-loc) 0))))
+         (if (or (fx= e 11) (fx= e 105)) -1 -2)))
+      ((fx= r 0) -2)
+      (t r))))
+
+;; Non-blocking recv of up to cap bytes into buf.
+(def- c-recv-nb ((fd i64) (buf int) (cap i64)) -> i64 !ffi
+  (as-fx (c-recv fd buf cap 64)))
+
+;; Find the last '/' index in path, or -1 if absent.
+(def- last-slash ((s str) (i i64) (last i64)) -> i64
+  (let ((p (string-find s "/" i)))
+    (if (fx< p 0) last (last-slash s (fx+ p 1) p))))
+
+;; Parse decimal digits starting at i in s up to a non-digit character; returns -1 if empty.
+(def- parse-dec-at ((s str) (i i64) (n i64) (acc i64) (got bool)) -> i64
+  (if (fx>= i n)
+    (if got acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (got acc)
+        (t -1)))))
+
+;; Parse integer immediately following marker `pat` in wrapper text `w`, or -1 if absent.
+(def- parse-after ((w str) (pat str)) -> i64
+  (let ((p (string-find w pat 0)))
+    (if (fx< p 0) -1 (parse-dec-at w (fx+ p (len pat)) (len w) 0 nil))))
+
+;; Map <work>/vmm-vnet-leaves.elf executable and bind vnet_aln_reg_op and vnet_aln_ring_op.
+(def- bind-vnet-leaves () -> bool (!fs-ro !io !ffi)
+  (let* ((exe (car (sys-argv)))
+         (sl (last-slash exe 0 -1))
+         (dir (if (fx> sl 0) (sub exe 0 sl) "."))
+         (w (read-file (cat dir "/vmm-vnet-leaves.S")))
+         (elf (read-file (cat dir "/vmm-vnet-leaves.elf")))
+         (base (parse-after w ".incbin \"vmm-vnet-leaves.elf\","))
+         (reg-off (parse-after w ".set vnet_aln_reg_op, vmm_vnet_leaves+"))
+         (ring-off (parse-after w ".set vnet_aln_ring_op, vmm_vnet_leaves+"))
+         (sz (len elf)))
+    (if (or (fx< base 0) (fx< reg-off 0) (fx< ring-off 0) (fx<= sz base))
+      (progn (print-err "VNET-UNIT: missing or malformed vmm-vnet-leaves artifacts") nil)
+      (let ((mm (c-mmap 0 sz 3 34 -1 0)))
+        (if (or (= mm 0) (= mm -1) (= mm 18446744073709551615))
+          (progn (print-err "VNET-UNIT: cannot mmap vmm-vnet-leaves.elf") nil)
+          (progn
+            (ffi-write-bytes mm sz elf)
+            (if (not (fx= (as-fx (c-mprotect mm sz 5)) 0))
+              (progn (print-err "VNET-UNIT: cannot mprotect vmm-vnet-leaves.elf") nil)
+              (let ((code (ffi-ptr-add mm base)))
+                (c-vnet-bind (ffi-ptr-add code reg-off) (ffi-ptr-add code ring-off))
+                t))))))))
 
 ;; Guest RAM test window size (0x40000 = 256 KiB).
 (def- ram-sz () -> i64 262144)
@@ -563,26 +696,27 @@
     f))
 
 ;; Entry point running all 7 vmm_vnet.h unit test groups and printing VNET-UNIT PASS.
-(def main () -> i64 (!io !ffi)
-  (let* ((ram (ffi-alloc-buf (ram-sz)))
-         (fds (ffi-alloc-buf 16))
-         (v (c-vnet-new)))
-    (if (not (fx= (c-sockpair fds) 0))
-      (progn (c-vnet-free v) (ffi-free-buf fds 16) (ffi-free-buf ram (ram-sz)) 2)
-      (let* ((sv0 (read-u32-le fds 0))
-             (sv1 (read-u32-le fds 4))
-             (f (test-status-and-queues v ram sv0 0))
-             (f (test-tx-backpressure v ram f))
-             (f (test-tx-descriptors v ram sv0 sv1 f))
-             (f (test-rx-descriptors v ram sv0 f))
-             (f (test-aperture-and-wrap v ram sv0 f))
-             (f (test-control-page-exclusion v sv0 sv1 f))
-             (f (test-driver-ok-gate v ram sv0 sv1 f)))
-        (c-close sv0)
-        (c-close sv1)
-        (c-vnet-free v)
-        (ffi-free-buf fds 16)
-        (ffi-free-buf ram (ram-sz))
-        (if (fx> f 0)
-          (progn (print-err (cat "VNET-UNIT: " (str f) " failures")) 1)
-          (progn (print "VNET-UNIT PASS") 0))))))
+(def main () -> i64 (!fs-ro !io !ffi)
+  (if (not (bind-vnet-leaves)) 2
+    (let* ((ram (ffi-alloc-buf (ram-sz)))
+           (fds (ffi-alloc-buf 16))
+           (v (c-vnet-new)))
+      (if (not (fx= (c-sockpair fds) 0))
+        (progn (c-vnet-free v) (ffi-free-buf fds 16) (ffi-free-buf ram (ram-sz)) 2)
+        (let* ((sv0 (read-u32-le fds 0))
+               (sv1 (read-u32-le fds 4))
+               (f (test-status-and-queues v ram sv0 0))
+               (f (test-tx-backpressure v ram f))
+               (f (test-tx-descriptors v ram sv0 sv1 f))
+               (f (test-rx-descriptors v ram sv0 f))
+               (f (test-aperture-and-wrap v ram sv0 f))
+               (f (test-control-page-exclusion v sv0 sv1 f))
+               (f (test-driver-ok-gate v ram sv0 sv1 f)))
+          (c-close sv0)
+          (c-close sv1)
+          (c-vnet-free v)
+          (ffi-free-buf fds 16)
+          (ffi-free-buf ram (ram-sz))
+          (if (fx> f 0)
+            (progn (print-err (cat "VNET-UNIT: " (str f) " failures")) 1)
+            (progn (print "VNET-UNIT PASS") 0)))))))

@@ -345,6 +345,29 @@ u_umip:
 user_code_end:
 .balign 4096
 
+.section .rodata,"a",@progbits
+.balign 8
+.global isr_exc_tbl, isr_misc_tbl, kboot_syms, kboot_uvas
+isr_exc_tbl:
+    .quad isr_0, isr_1, isr_2, isr_3, isr_4, isr_5, isr_6, isr_7
+    .quad isr_8, isr_9, isr_10, isr_11, isr_12, isr_13, isr_14, isr_15
+    .quad isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23
+    .quad isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
+isr_misc_tbl:
+    .quad isr_other, isr_48, isr_64, isr_65, isr_255
+kboot_syms:
+    .quad __kernel_text_start, __kernel_text_end, __kernel_ro_end
+    .quad __alien_leaves_vma, __alien_leaves_end
+    .quad kernel_pml4, kernel_pdpt, kernel_pd, kernel_pd_mmio, user_code_start
+kboot_uvas:
+    .quad 0x40000000 + (u_spin - user_code_start)
+    .quad 0x40000000 + (u_count - user_code_start)
+    .quad 0x40000000 + (u_probe - user_code_start)
+    .quad 0x40000000 + (u_dirty_ud - user_code_start)
+    .quad 0x40000000 + (u_dirty_pf - user_code_start)
+    .quad 0x40000000 + (u_dirty_gp - user_code_start)
+    .quad 0x40000000 + (u_umip - user_code_start)
+
 .section .data,"aw",@progbits
 .balign 8
 boot_gdt:

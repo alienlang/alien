@@ -293,18 +293,20 @@
 
 ;; Freestanding Typed Alien-S KV reply validator leaf.
 (def xa-boot-ud-cap-src ()
-  '(;; Validate fixed-size kv_request reply snapshot against req for syscall op (SYS_FS_*).
-    (def ud_aln_kv_reply_ok ((req (slice u8)) (rep (slice u8)) (op i64)) -> i64
-      (if (or (< (len req) 32) (< (len rep) 32)) (return 0))
-      (let* ((rk i64 (load-u64 req 0)) (rv i64 (load-u64 req 8)) (rc i64 (load-u64 req 16))
-             (pk i64 (load-u64 rep 0)) (pv i64 (load-u64 rep 8)) (pc i64 (load-u64 rep 16))
-             (pr i64 (load-u64 rep 24)))
-        (if (or (u> pk 32) (u> pv 256) (!= pk rk) (!= pv rv)) (return 0))
-        (let* ((lim i64 (if (or (= op 8) (= op 9)) 256 0)))
-          (if (> pr lim) (return 0))
-          (if (or (!= op 9) (< pr 0))
-            (if (= pc rc) (return 1) (return 0)))
-          (if (or (= pc 0) (and (> pr 0) (u> pc rc) (u< pc 127))) (return 1) (return 0)))))))
+  '(;; Validate fixed-size kv_request reply at buf[rep_off..+32) against buf[req_off..+32) for SYS_FS_*.
+    (def ud_aln_kv_reply_ok ((buf (slice u8)) (req_off i64) (rep_off i64) (op i64)) -> i64
+      (let* ((blen i64 (len buf)))
+        (if (or (< req_off 0) (< rep_off 0) (> (+ req_off 32) blen) (> (+ rep_off 32) blen)) (return 0))
+        (let* ((rk i64 (load-u64 buf req_off)) (rv i64 (load-u64 buf (+ req_off 8)))
+               (rc i64 (load-u64 buf (+ req_off 16)))
+               (pk i64 (load-u64 buf rep_off)) (pv i64 (load-u64 buf (+ rep_off 8)))
+               (pc i64 (load-u64 buf (+ rep_off 16))) (pr i64 (load-u64 buf (+ rep_off 24))))
+          (if (or (u> pk 32) (u> pv 256) (!= pk rk) (!= pv rv)) (return 0))
+          (let* ((lim i64 (if (or (= op 8) (= op 9)) 256 0)))
+            (if (> pr lim) (return 0))
+            (if (or (!= op 9) (< pr 0))
+              (if (= pc rc) (return 1) (return 0)))
+            (if (or (= pc 0) (and (> pr 0) (u> pc rc) (u< pc 127))) (return 1) (return 0))))))))
 
 ;; Freestanding Typed Alien-S kernel W^X page-table and KV-bounds leaves.
 (def xa-boot-ud-pt-src ()
@@ -367,35 +369,39 @@
         (if (= (call-leaf ud_aln_kernel_span_ok kpt p0 p1 nx 2) 0) (return 0))
         (return (call-leaf ud_aln_kernel_span_ok kpt l0 l1 0 0))))
 
-    ;; Exercise all 12 kv_reply_ok positive/negative boundary cases using 64-byte scratch req/rep buffer.
-    (def ud_aln_verify_kv_bounds ((req (slice u8 mut)) (rep (slice u8 mut))) -> i64
-      (if (or (< (len req) 32) (< (len rep) 32)) (return 0))
-      (let* ((i i64 0))
-        (while (< i 32) (put-u64! req i 0) (put-u64! rep i 0) (set! i (+ i 8)))
-        (if (= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
-        (put-u64! rep 24 256)
-        (if (= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
-        (put-u64! rep 24 257)
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
-        (put-u64! rep 24 (bit-not (shl 1 63)))
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
-        (put-u64! rep 24 0) (put-u64! rep 0 33)
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
-        (put-u64! rep 0 0) (put-u64! rep 8 257)
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 8) 0) (return 0))
-        (put-u64! rep 8 0) (put-u64! rep 24 1)
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 12) 0) (return 0))
-        (put-u64! rep 24 0)
-        (if (= (call-leaf ud_aln_kv_reply_ok req rep 7) 0) (return 0))
-        (put-u64! req 16 3) (put-u64! rep 16 4) (put-u64! rep 24 1)
-        (if (= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
-        (put-u64! rep 16 3)
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
-        (put-u64! rep 16 4) (put-u64! rep 24 0)
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
-        (put-u64! rep 16 127) (put-u64! rep 24 1)
-        (if (!= (call-leaf ud_aln_kv_reply_ok req rep 9) 0) (return 0))
-        (return 1)))))
+    ;; Exercise all 12 kv_reply_ok positive/negative boundary cases using buf[req_off..+32) and buf[rep_off..+32).
+    (def ud_aln_verify_kv_bounds ((buf (slice u8 mut)) (req_off i64) (rep_off i64)) -> i64
+      (let* ((blen i64 (len buf)))
+        (if (or (< req_off 0) (< rep_off 0) (> (+ req_off 32) blen) (> (+ rep_off 32) blen)) (return 0))
+        (let* ((i i64 0))
+          (while (< i 32)
+            (put-u64! buf (+ req_off i) 0)
+            (put-u64! buf (+ rep_off i) 0)
+            (set! i (+ i 8)))
+          (if (= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 8) 0) (return 0))
+          (put-u64! buf (+ rep_off 24) 256)
+          (if (= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 8) 0) (return 0))
+          (put-u64! buf (+ rep_off 24) 257)
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 8) 0) (return 0))
+          (put-u64! buf (+ rep_off 24) (bit-not (shl 1 63)))
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 9) 0) (return 0))
+          (put-u64! buf (+ rep_off 24) 0) (put-u64! buf rep_off 33)
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 8) 0) (return 0))
+          (put-u64! buf rep_off 0) (put-u64! buf (+ rep_off 8) 257)
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 8) 0) (return 0))
+          (put-u64! buf (+ rep_off 8) 0) (put-u64! buf (+ rep_off 24) 1)
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 12) 0) (return 0))
+          (put-u64! buf (+ rep_off 24) 0)
+          (if (= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 7) 0) (return 0))
+          (put-u64! buf (+ req_off 16) 3) (put-u64! buf (+ rep_off 16) 4) (put-u64! buf (+ rep_off 24) 1)
+          (if (= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 9) 0) (return 0))
+          (put-u64! buf (+ rep_off 16) 3)
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 9) 0) (return 0))
+          (put-u64! buf (+ rep_off 16) 4) (put-u64! buf (+ rep_off 24) 0)
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 9) 0) (return 0))
+          (put-u64! buf (+ rep_off 16) 127) (put-u64! buf (+ rep_off 24) 1)
+          (if (!= (call-leaf ud_aln_kv_reply_ok buf req_off rep_off 9) 0) (return 0))
+          (return 1))))))
 
 ;; Freestanding Typed Alien-S TSS64, IDT256, and 32-exception gate validator leaves.
 (def xa-boot-trap-src ()
@@ -654,7 +660,9 @@
         (if (= op 1)
           (if (< (call-leaf ud_aln_authorize procs pid h 1 1) 0)
             (progn (put-u64! regs 0 -13) (return 0))
-            (return 1)))
+            (if (u> rdx 256)
+              (progn (put-u64! regs 0 -14) (return 0))
+              (return 1))))
         (if (= op 2)
           (let* ((ar i64 (call-leaf ud_aln_authorize procs pid h 2 0)))
             (if (< ar 0)
@@ -1080,16 +1088,19 @@
                                                                                                                           (append (xa-boot-guest-fmt-src)
                                                                                                                                   (append (xa-boot-guest-cmd-src)
                                                                                                                                           (append (xa-boot-extra2-src)
-                                                                                                                                                  (xa-boot-extra3-src))))))))))))))))))))
+                                                                                                                                                  (append (xa-boot-extra3-src)
+                                                                                                                                                          (append (xa-boot-extra4-src)
+                                                                                                                                                                  (xa-boot-extra5-src))))))))))))))))))))))
 
-;; Public exported ABI symbols of boot-extra-leaves.o (every symbol is directly called from C).
+;; Public exported ABI symbols of boot-extra-leaves.o (every symbol is directly called or audited).
 (def xa-boot-extra-exports ()
-  (append '("guest_aln_cmd" "guest_aln_init_tss" "guest_aln_check_boot_info"
+  (append '("guest_aln_init_tss" "guest_aln_check_boot_info"
             "guest_aln_fault_classify" "guest_aln_fmt"
             "ud_aln_protect_kernel" "ud_aln_release_scan" "ud_aln_load_rx_protect"
             "ud_aln_rx_alias_ok" "ud_aln_elf_plan" "ud_aln_load_copy_pages"
             "ud_aln_elf_neg_test" "ud_aln_verify_kv_bounds")
-          (xa-boot-extra3-exports)))
+          (append (xa-boot-extra3-exports)
+                  (append (xa-boot-extra4-exports) (xa-boot-extra5-exports)))))
 
 ;; Map each AIR-L function name in fns to its `xfn_` MIR entry label.
 (def xa-boot-extra-mir-defs (fns acc)
@@ -1097,9 +1108,10 @@
     (let ((nm (xa-air-fn-name (car fns))))
       (xa-boot-extra-mir-defs (cdr fns) (put acc nm (cat "xfn_" nm))))))
 
-;; Compiles, AIR-verifies, optimizes, and emits boot-extra-leaves.elf, wrapper, map, and x86-64 MIR dump.
-(def xa-boot-emit-extra (raw wrapper mir-x64) !fs-rw
-  (let* ((routines (xa-air-rt-s-expand-mod (xa-boot-extra-src)))
+;; Compiles, AIR-verifies, optimizes, and emits boot-extra-leaves.elf, wrapper, map, and x64+AArch64 MIR dumps.
+(def xa-boot-emit-extra (raw wrapper mir-x64 mir-a64) !fs-rw
+  (let* ((src (xa-boot-extra-src))
+         (routines (xa-air-rt-s-expand-mod src))
          (m (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))
          (opt (xa-air-opt-l-mod m))
          (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
@@ -1122,6 +1134,7 @@
         (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs
           (xa-boot-extra-mir-defs (xa-air-mod-funcs lmod) (map)) (cons "(\n" nil))
         ")\n"))
+    (xa-dump-air-a64-s-mir-to src mir-a64)
     (write-file wrapper
       (xa-boot-asm-symbols-at (xa-boot-extra-exports) "boot_extra_leaves" tbl base size
         (cat ".section .text.alien_extra,\"ax\",@progbits\n.balign 16\nboot_extra_leaves:\n"
