@@ -1,6 +1,7 @@
-/* Shared white-box in-memory ampk_model builder bridge for pure-Alien single-op differential
- * harnesses (rt_speech_diff.aln and rt_vision_diff.aln). Single-TU bridge: include once per binary
- * (only in -DAMPK_*_WB_BRIDGE builds). */
+/* Minimal white-box in-memory ampk_model slab and LP64 ABI pin header for Pure-Alien single-op
+ * differential harnesses (tests/ml_mobile/rt_mini_diff.aln, rt_speech_diff.aln, rt_vision_diff.aln).
+ * All META, tensor, memplan, view, and op byte-packing lives in Pure Alien rt_mini_diff.aln via the
+ * hdr[11] descriptor at offset 0 of mini_env. Single-TU bridge: include once per binary. */
 #ifndef MLM_MINI_ENV_H
 #define MLM_MINI_ENV_H
 
@@ -21,15 +22,27 @@
 #define MLM_MINI_MAX_BUF  8u
 #define MLM_MINI_MAX_VIEW 16u
 
+/* Compile-time LP64 enum, capacity, & section byte-layout pins verified against tests/ml_mobile/rt_mini_diff.aln. */
 _Static_assert(AMPK_VIEW_TENSOR == 0x80000000u && AMPK_DT_F32 == 0 && AMPK_DT_F16 == 1 && AMPK_DT_Q8_0 == 8 &&
-               AMPK_A8_32_BYTES == 36u && AMPK_Q8_0_BYTES == 34u && AMPK_KIND_VISION == 4 && AMPK_ROLE_MAX == 13u,
-               "mini_env shared enum ABI pin");
-_Static_assert(AMPK_TENSORS_HEADER == 16u && AMPK_PLAN_HEADER == 16u && AMPK_MEMPLAN_HEADER == 16u &&
-               AMPK_OP_SLOTS == 6u &&
+               AMPK_A8_32_BYTES == 36u && AMPK_Q8_0_BYTES == 34u && AMPK_KIND_VISION == 4 && AMPK_ROLE_MAX == 13u &&
+               AMPK_OP_MAX == 34u && AMPK_ROWS_CONST == 0 && AMPK_ROWS_ONE == 2 && AMPK_ERR_ARG == 1 &&
+               MLM_MINI_R2_BYTES == 1048576u && MLM_MINI_W_BYTES == 1048576u && MLM_MINI_MAX_TEN == 8u &&
+               MLM_MINI_MAX_BUF == 8u && MLM_MINI_MAX_VIEW == 16u,
+               "mini_env shared enum and capacity ABI pin");
+_Static_assert(AMPK_TENSORS_HEADER == 16u && AMPK_TENSOR_ENTRY == 64u && AMPK_PLAN_HEADER == 16u &&
+               AMPK_PROGRAM_ENTRY == 16u && AMPK_VIEW_ENTRY == 32u && AMPK_OP_ENTRY == 64u &&
+               AMPK_MEMPLAN_HEADER == 16u && AMPK_BUFFER_ENTRY == 32u && AMPK_OP_SLOTS == 6u &&
+               AMPK_P_PROGRAMS == 0u && AMPK_P_OPS == 4u && AMPK_P_VIEWS == 8u &&
+               AMPK_B_OFFSET == 8u && AMPK_B_SIZE == 16u && AMPK_V_TARGET == 0u && AMPK_V_MODE == 4u &&
+               AMPK_V_OFFSET == 8u && AMPK_V_STRIDE == 16u && AMPK_V_ROW_BYTES == 20u && AMPK_V_ROWS == 24u &&
+               AMPK_O_OPCODE == 0u && AMPK_O_FLAGS == 2u && AMPK_O_OPERANDS == 4u && AMPK_O_VIEWS == 8u &&
+               AMPK_O_INTS == 32u && AMPK_O_F32 == 56u &&
                sizeof(((ampk_model *)0)->role_ptr) / sizeof(((ampk_model *)0)->role_ptr[0]) == AMPK_ROLE_MAX + 1u,
-               "mini_env section header and role_ptr pin");
+               "mini_env section/record stride and byte-offset ABI pin");
 
+/* hdr[0..5] = {meta, tensors, plan, memplan, r2, weights}; hdr[6..10] = {n_ten, n_buf, n_view, r2_cur, w_cur}. */
 typedef struct {
+    uint64_t hdr[11];
     ampk_model m;
     uint8_t meta[256];
     uint8_t tensors[16 + MLM_MINI_MAX_TEN * 64];
@@ -38,37 +51,19 @@ typedef struct {
     uint8_t r2[MLM_MINI_R2_BYTES];
     uint8_t r4[MLM_MINI_R4_BYTES];
     uint8_t weights[MLM_MINI_W_BYTES];
-    uint32_t n_ten, n_buf, n_view;
-    uint64_t r2_cur, w_cur;
 } mini_env;
 
-static inline void w_u16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)(v >> 8); }
-static inline void w_u32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-static inline void w_u64(uint8_t *p, uint64_t v) { w_u32(p, (uint32_t)v); w_u32(p + 4, (uint32_t)(v >> 32)); }
+_Static_assert(offsetof(mini_env, hdr) == 0u && sizeof(((mini_env *)0)->hdr) == 88u &&
+               sizeof(((mini_env *)0)->meta) == 256u && sizeof(((mini_env *)0)->tensors) == 528u &&
+               sizeof(((mini_env *)0)->plan) == 608u && sizeof(((mini_env *)0)->memplan) == 272u &&
+               sizeof(((mini_env *)0)->r2) == 1048576u && sizeof(((mini_env *)0)->weights) == 1048576u &&
+               sizeof(uintptr_t) == 8u,
+               "mini_env hdr and slab extent LP64 layout pin");
 
-static inline int mini_write_op(mini_env *e, uint16_t op, uint16_t fl, uint8_t n_ops, const uint32_t *vs,
-                                const uint32_t *ints, uint32_t f0_bits) {
-    if (!e || n_ops > AMPK_OP_SLOTS || e->n_view > MLM_MINI_MAX_VIEW || (n_ops > 0u && !vs)) return 0;
-    for (uint8_t k = 0u; k < n_ops; k++) {
-        if (vs[k] >= e->n_view) return 0;
-    }
-    w_u32(e->plan + AMPK_P_VIEWS, e->n_view);
-    w_u32(e->plan + AMPK_P_OPS, 1u);
-    uint8_t *o = e->plan + AMPK_PLAN_HEADER + 16u + 32u * e->n_view;
-    memset(o, 0, 64u);
-    w_u16(o + AMPK_O_OPCODE, op);
-    w_u16(o + AMPK_O_FLAGS, fl);
-    o[AMPK_O_OPERANDS] = n_ops;
-    for (uint8_t k = 0u; k < n_ops; k++) w_u32(o + AMPK_O_VIEWS + 4u * k, vs[k]);
-    if (ints) {
-        for (uint32_t k = 0u; k < 6u; k++) w_u32(o + AMPK_O_INTS + 4u * k, ints[k]);
-    }
-    w_u32(o + AMPK_O_F32, f0_bits);
-    return 1;
-}
+void *ampk_wb_mini_new(void);
+void ampk_wb_mini_free(void *vp);
+void ampk_wb_mini_init(void *vp);
+int32_t ampk_wb_mini_set_role(void *vp, uint32_t role, uint8_t *ptr, uint64_t sz);
 
 void *ampk_wb_mini_new(void) { return calloc(1u, sizeof(mini_env)); }
 void ampk_wb_mini_free(void *vp) { free(vp); }
@@ -77,6 +72,12 @@ void ampk_wb_mini_init(void *vp) {
     mini_env *e = (mini_env *)vp;
     if (!e) return;
     memset(e, 0, sizeof(*e));
+    e->hdr[0] = (uint64_t)(uintptr_t)e->meta;
+    e->hdr[1] = (uint64_t)(uintptr_t)e->tensors;
+    e->hdr[2] = (uint64_t)(uintptr_t)e->plan;
+    e->hdr[3] = (uint64_t)(uintptr_t)e->memplan;
+    e->hdr[4] = (uint64_t)(uintptr_t)e->r2;
+    e->hdr[5] = (uint64_t)(uintptr_t)e->weights;
     e->m.meta_sec = e->meta;
     e->m.pi.meta = e->meta;
     e->m.tensors_sec = e->tensors;
@@ -89,67 +90,6 @@ void ampk_wb_mini_init(void *vp) {
     e->m.weights_size = sizeof(e->weights);
     e->m.tier = ampk_find_tier("scalar");
     e->m.eff_threads = 1u;
-    w_u32(e->plan + AMPK_P_PROGRAMS, 1u);
-}
-
-int32_t ampk_wb_mini_meta32(void *vp, uint32_t off, uint32_t v) {
-    mini_env *e = (mini_env *)vp;
-    if (!e || off > sizeof(e->meta) - 4u) return 0;
-    w_u32(e->meta + off, v);
-    return 1;
-}
-
-int32_t ampk_wb_mini_add_buf(void *vp, uint64_t bytes, uint8_t **out_ptr) {
-    mini_env *e = (mini_env *)vp;
-    if (!e || e->n_buf >= MLM_MINI_MAX_BUF || bytes > sizeof(e->r2)) return -1;
-    uint64_t off = (e->r2_cur + 63u) & ~(uint64_t)63u;
-    uint64_t sz = (bytes + 63u) & ~(uint64_t)63u;
-    if (off > sizeof(e->r2) || sz > sizeof(e->r2) - off) return -1;
-    uint32_t bid = e->n_buf++;
-    uint8_t *b = e->memplan + AMPK_MEMPLAN_HEADER + 32u * bid;
-    w_u64(b + AMPK_B_OFFSET, off);
-    w_u64(b + AMPK_B_SIZE, sz);
-    e->r2_cur = off + sz;
-    memset(e->r2 + off, 0xA5, (size_t)sz);
-    if (out_ptr) *out_ptr = e->r2 + off;
-    return (int32_t)bid;
-}
-
-int32_t ampk_wb_mini_add_ten(void *vp, uint32_t dt, uint32_t d0, uint32_t rows, uint64_t bytes, uint8_t **out_ptr) {
-    mini_env *e = (mini_env *)vp;
-    if (!e || e->n_ten >= MLM_MINI_MAX_TEN || bytes > sizeof(e->weights)) return -1;
-    uint64_t off = (e->w_cur + 63u) & ~(uint64_t)63u;
-    uint64_t sz = (bytes + 63u) & ~(uint64_t)63u;
-    if (off > sizeof(e->weights) || sz > sizeof(e->weights) - off) return -1;
-    uint32_t tid = e->n_ten++;
-    uint8_t *t = e->tensors + AMPK_TENSORS_HEADER + 64u * tid;
-    w_u32(t + 0u, tid);
-    w_u16(t + 4u, (uint16_t)dt);
-    w_u16(t + 6u, 0u);
-    w_u16(t + 8u, rows > 1u ? 2u : 1u);
-    w_u32(t + 16u, d0);
-    w_u32(t + 20u, rows);
-    w_u64(t + 32u, off);
-    w_u64(t + 40u, bytes);
-    e->w_cur = off + sz;
-    if (out_ptr) *out_ptr = e->weights + off;
-    return (int32_t)tid;
-}
-
-int32_t ampk_wb_mini_add_view(void *vp, uint32_t target, uint32_t rows, uint32_t stride, uint32_t rb) {
-    mini_env *e = (mini_env *)vp;
-    if (!e || e->n_view >= MLM_MINI_MAX_VIEW) return -1;
-    uint32_t tid = target & ~AMPK_VIEW_TENSOR;
-    if ((target & AMPK_VIEW_TENSOR) ? (tid >= e->n_ten) : (tid >= e->n_buf)) return -1;
-    uint32_t vid = e->n_view++;
-    uint8_t *v = e->plan + AMPK_PLAN_HEADER + 16u + 32u * vid;
-    w_u32(v + AMPK_V_TARGET, target);
-    w_u32(v + AMPK_V_MODE, (rows == 1u && !(target & AMPK_VIEW_TENSOR)) ? AMPK_ROWS_ONE : AMPK_ROWS_CONST);
-    w_u64(v + AMPK_V_OFFSET, 0u);
-    w_u32(v + AMPK_V_STRIDE, stride);
-    w_u32(v + AMPK_V_ROW_BYTES, rb);
-    w_u32(v + AMPK_V_ROWS, rows);
-    return (int32_t)vid;
 }
 
 int32_t ampk_wb_mini_set_role(void *vp, uint32_t role, uint8_t *ptr, uint64_t sz) {

@@ -97,13 +97,9 @@ static const uint8_t *wb_vis_row_cb(void *ctx, uint32_t y, uint8_t *scratch) {
     return r->base + (uint64_t)y * r->stride;
 }
 
-int32_t ampk_wb_vis_exec_op(void *vp, uint32_t op, uint32_t fl, uint32_t n_ops,
-                            const uint32_t *vs, const uint32_t *ints, uint32_t f0_bits) {
+int32_t ampk_wb_vis_exec_op(void *vp) {
     mini_env *e = (mini_env *)vp;
-    if (op > AMPK_OP_MAX || fl > 0xFFFFu || n_ops > AMPK_OP_SLOTS ||
-        !mini_write_op(e, (uint16_t)op, (uint16_t)fl, (uint8_t)n_ops, vs, ints, f0_bits)) {
-        return AMPK_ERR_ARG;
-    }
+    if (!e || !e->m.plan_sec) return AMPK_ERR_ARG;
     e->m.image_first_op = 0u;
     e->m.image_op_count = 1u;
     return ampk_exec_image_encode(&e->m);

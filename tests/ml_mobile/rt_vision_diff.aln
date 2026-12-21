@@ -7,10 +7,15 @@
   (import rt_mini_diff :as md)
   (export cmd-diff-ops)
 
-  (extern-c c-vis-exec-op "ampk_wb_vis_exec_op"
-            ((e c-ptr) (op u32) (fl u32) (n-ops u32) (vs c-ptr) (ints c-ptr) (f0 u32)) -> i32)
+  (extern-c c-vis-exec-raw "ampk_wb_vis_exec_op" ((e c-ptr)) -> i32)
   (extern-c c-vis-resize "ampk_wb_vis_resize"
             ((arch u32) (s u32) (rgb c-ptr) (w u32) (h u32) (stride u32) (out c-ptr)) -> i32)
+
+  ;; Pack one PLAN op record in Pure Alien and execute it via image_encode.
+  (def- c-vis-exec-op ((e int) (op i64) (fl i64) (n-ops i64) (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)
+    (if (not (fx= (md/mini-write-op e op fl n-ops vs ints f0-bits) 0))
+      (c-vis-exec-raw e)
+      (md/k-err-arg)))
 
   ;; Mirrored vision diff-ops opcodes, flags, and META offsets (pinned in vision_harness.c).
   ;; AMPK_OP_LAYERNORM opcode (3).
@@ -498,6 +503,8 @@
                    (let* ((hdr (md/tok-next-word buf blen cur))
                           (cnt (md/tok-next-i32 buf blen cur okp)))
                      (cond
+                       ((not (md/mini-builder-selftest env vs))
+                        (progn (print-err "[FAIL] mini_env Pure-Alien builder selftest failed") 1))
                        ((or (not (equal hdr "COUNT")) (not (md/ok-p okp)) (fx<= cnt 0))
                         (progn (print-err "[FAIL] vision diff-ops invalid COUNT header") 1))
                        ((run-cases-loop 0 cnt buf blen cur okp env vs ints pp)
