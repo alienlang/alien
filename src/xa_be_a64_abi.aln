@@ -1936,8 +1936,70 @@
            (equal lbl "rt_sb_stack_err") (equal lbl "rt_sandbox_fuel_err") (equal lbl "rt_sb_cap_err")
            (equal lbl "rt_gc_oom") (equal lbl "rt_fatal_str"))))
 
-;; Constant held by GPR `r` at index `k` from a `movz`/`movk` chain in v[i, k) of a prologue region (xzr is 0), or -1
-;; when unknown; an `add`/`sub` into `r` forgets it.
+;; True when AArch64 MIR opcode `op` writes no GPR: matches the zero-write opcodes of
+;; `xav-a64-gpr-write-mask` (`tools/ir_verify/xa_irv_a64.aln`) plus the encoder's
+;; zero-write far-branch pseudos (`b-far`, `bcond-far`, `cbz-far`, `cbnz-far`, `tbz-far`,
+;; `tbnz-far`).
+(def- xa-be-a64-csp-ev-nogpr-op-p (op)
+  (case op
+    ((stp-off stur-x str-x lbl bcond cmp-i b cmp-r cbz cbnz tst-bm ret brk
+      b-far bcond-far cbz-far cbnz-far tbz tbz-far tbnz tbnz-far br nop align32
+      dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
+      msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is
+      msr-daifset msr-daifclr cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr
+      cmp-i12 cmn-i cmn-i12 ccmp-i tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm0
+      str-w str-h str-b str-d str-s str-q stur-w stur-h stur-b stur-d stur-s stur-q
+      str-rx str-rw str-rh str-rb str-rd str-rs str-rq
+      stp-d-off stp-q-off stlr-x stlr-w stlr-h stlr-b
+      ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
+      fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d
+      fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx
+      fcvt-ds fcvt-sd fcvt-sh fcvt-hs cnt-8b addv-8b
+      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt
+      v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
+      v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-sshr v-shl
+      v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d
+      v-movi0 v-movi-b16 fmov-di v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4
+      v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d
+      v-tbl1-16b v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-rev32
+      v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2
+      v-sha256su0 v-sha256su1) t)
+    (else nil)))
+
+;; True when AArch64 MIR instruction `ins` may write GPR `r` (0..30): models writeback
+;; `stp-pre`/`ldp-post`, pair/atomic/PC-rel `nth 2` destinations, call caller-saved ranges,
+;; and zero-write opcodes (`xa-be-a64-csp-ev-nogpr-op-p`, matching `xav-a64-gpr-write-mask`
+;; plus the encoder's zero-write far-branch pseudos).
+(def- xa-be-a64-csp-ev-gpr-clob-p (ins r)
+  (if (or (not (numberp r)) (fx< r 0) (fx>= r 31))
+    nil
+    (let ((op (car ins)))
+      (cond
+        ((eq op 'stp-pre) (equal (nth 3 ins) r))
+        ((eq op 'ldp-post)
+         (or (equal (nth 1 ins) r) (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
+        ((eq op 'ldp-off) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
+        ((or (eq op 'bl) (eq op 'blr)) (or (fx<= r 17) (fx= r 30)))
+        ((or (eq op 'hvc) (eq op 'smc)) (fx<= r 17))
+        ((case op ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl
+                    ldaddal-x ldaddal-w ldaddal-h ldaddal-b
+                    swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w
+                    ldclral-x ldclral-w) t) (else nil))
+         (equal (nth 2 ins) r))
+        ((xa-be-a64-csp-ev-nogpr-op-p op) nil)
+        (t (equal (nth 1 ins) r))))))
+
+;; Drop every `(reg . off)` from `xb` whose GPR `reg` may be written by `ins` (order kept).
+(def- xa-be-a64-csp-ev-xb-clob (ins xb acc)
+  (cond
+    ((null xb) (reverse acc))
+    ((xa-be-a64-csp-ev-gpr-clob-p ins (car (car xb)))
+     (xa-be-a64-csp-ev-xb-clob ins (cdr xb) acc))
+    (t (xa-be-a64-csp-ev-xb-clob ins (cdr xb) (cons (car xb) acc)))))
+
+;; Constant held by GPR `r` at index `k` from a `movz`/`movk` chain in v[i, k) of a prologue
+;; region (xzr is 0), or -1 when unknown; any other GPR write to `r` forgets it.
 (def- xa-be-a64-csp-ev-const (v i k r acc)
   (cond
     ((fx= r 31) 0)
@@ -1946,10 +2008,12 @@
      (let ((ins (at v i)))
        (xa-be-a64-csp-ev-const v (fx+ i 1) k r
          (cond
-           ((and (eq (car ins) 'movz) (equal (nth 1 ins) r)) (fxshl (nth 2 ins) (fx* 16 (nth 3 ins))))
+           ((and (eq (car ins) 'movz) (equal (nth 1 ins) r))
+            (fxshl (nth 2 ins) (fx* 16 (nth 3 ins))))
            ((and (eq (car ins) 'movk) (equal (nth 1 ins) r) (fx>= acc 0))
-            (fxor (fx- acc (fxand acc (fxshl 65535 (fx* 16 (nth 3 ins))))) (fxshl (nth 2 ins) (fx* 16 (nth 3 ins)))))
-           ((and (or (eq (car ins) 'add-i) (eq (car ins) 'sub-i) (eq (car ins) 'sub-i12)) (equal (nth 1 ins) r)) -1)
+            (fxor (fx- acc (fxand acc (fxshl 65535 (fx* 16 (nth 3 ins)))))
+              (fxshl (nth 2 ins) (fx* 16 (nth 3 ins)))))
+           ((xa-be-a64-csp-ev-gpr-clob-p ins r) -1)
            (t acc)))))))
 
 ;; Index of the first `(stp-pre 29 30 31 -2)` frame push in v[i, n), or -1.
@@ -1999,13 +2063,13 @@
          (b (cond ((not (numberp (nth 2 ins))) nil) ((fx= (nth 2 ins) 29) 0)
                   (t (let ((h (xa-air-h2l-trap-find (nth 2 ins) xb))) (if (pairp h) (cdr h) nil))))))
     (cond
-      ((not (or (equal d 16) (equal d 17))) xb)
-      ((and (not (null b)) (or (eq op 'add-i) (eq op 'add-i12)))
+      ((and (or (equal d 16) (equal d 17)) (not (null b))
+            (or (eq op 'add-i) (eq op 'add-i12)))
        (cons (cons d (fx+ b (fx* sc (nth 3 ins)))) (xa-be-a64-csp-ev-xb-drop d xb)))
-      ((and (not (null b)) (or (eq op 'sub-i) (eq op 'sub-i12)))
+      ((and (or (equal d 16) (equal d 17)) (not (null b))
+            (or (eq op 'sub-i) (eq op 'sub-i12)))
        (cons (cons d (fx- b (fx* sc (nth 3 ins)))) (xa-be-a64-csp-ev-xb-drop d xb)))
-      ((pairp (xa-be-a64-csp-ev-st-span ins)) xb)
-      (t (xa-be-a64-csp-ev-xb-drop d xb)))))
+      (t (if (null xb) nil (xa-be-a64-csp-ev-xb-clob ins xb nil))))))
 
 ;; True when vector register `r` holds a nil vector at `j`: its last `v-dup-gpr` in v(p, j] reads a GPR holding 7.
 (def- xa-be-a64-csp-ev-vnil-p (v p j r)
@@ -2188,13 +2252,12 @@
     (cond
       ((eq op 'lbl) nil)
       ((or (eq op 'bl) (eq op 'blr)) nil)
-      ((and (numberp d) (fx< d 29) (not (null b)) (or (eq op 'mov-rr) (eq op 'add-i) (eq op 'add-i12)))
+      ((and (numberp d) (fx< d 29) (not (null b))
+            (or (eq op 'mov-rr) (eq op 'add-i) (eq op 'add-i12)))
        (cons (cons d (fx+ b k)) (xa-be-a64-csp-ev-xb-drop d xb)))
       ((and (numberp d) (fx< d 29) (not (null b)) (or (eq op 'sub-i) (eq op 'sub-i12)))
        (cons (cons d (fx- b k)) (xa-be-a64-csp-ev-xb-drop d xb)))
-      ((and (numberp d) (pairp (xa-air-h2l-trap-find d xb)) (not (pairp (xa-be-a64-csp-ev-st-span ins))))
-       (xa-be-a64-csp-ev-xb-drop d xb))
-      (t xb))))
+      (t (if (null xb) nil (xa-be-a64-csp-ev-xb-clob ins xb nil))))))
 
 ;; Frame span vectors `(vec stores loads)` of v[j, n): `stores[j] = (lo . hi)` and `loads[j] = (off . width)` for the
 ;; frame accesses through x29 or an adjacent x29-relative address register (alien-ir-verify recognizes the same spans).
@@ -2315,25 +2378,8 @@
       (t (let ((r (xa-be-a64-csp-ev-word-src v sp sc off)))
            (and (or (equal r 16) (equal r 17)) (xa-be-a64-csp-ev-nil-src-p v (fx- sc 1) k r)))))))
 
-;; True when AArch64 MIR instruction `ins` may write GPR `r` (matching `xav-a64-gpr-write-mask` in
-;; `tools/ir_verify/xa_irv_a64.aln`: checks writeback `stp-pre`/`ldp-post`, pair/atomic/PC-rel `nth 2` dsts,
-;; and call clobbers before exempting non-writeback stores and FP/SIMD loads).
-(def- xa-be-a64-csp-ev-gpr-clob-p (ins r)
-  (let ((op (car ins)))
-    (cond
-      ((eq op 'stp-pre) (equal (nth 3 ins) r))
-      ((eq op 'ldp-post) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
-      ((eq op 'ldp-off) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r)))
-      ((case op ((bl blr hvc smc) t) (else nil)) t)
-      ((case op ((adr-str-x ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
-                  ldsetal-x ldsetal-w ldclral-x ldclral-w) t) (else nil))
-       (equal (nth 2 ins) r))
-      ((pairp (xa-be-a64-csp-ev-st-span ins)) nil)
-      ((case op ((ldr-d ldur-d ldp-d-off ldr-q ldur-q ldp-q-off ldr-s ldur-s ldr-rd ldr-rs ldr-rq) t) (else nil)) nil)
-      (t (equal (nth 1 ins) r)))))
-
-;; True when GPR `r` holds nil at the scrub store after `lo` (the call): scanning back from `j`, a `(movz r 7 0)` comes before any
-;; instruction other than a store, FP/SIMD load, or non-clobbering op (matching `alien-ir-verify`'s GPR write mask).
+;; True when GPR `r` holds nil at the scrub store after `lo` (the call): scanning back from
+;; `j`, `(movz r 7 0)` precedes any GPR write to `r` (`xa-be-a64-csp-ev-gpr-clob-p`).
 (def- xa-be-a64-csp-ev-nil-src-p (v j lo r)
   (cond
     ((fx<= j lo) nil)

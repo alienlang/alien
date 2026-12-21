@@ -536,7 +536,7 @@
             v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
       ((hvc smc) 262143)
-      (adr-str-x
+      ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)
        (let ((r2 (xav-i2 ins))) (if (fx< r2 31) (xav-bit r2) 0)))
       ((casal-x casal-w casal-h casal-b)
        (let ((rs (xav-i1 ins))) (if (fx< rs 31) (xav-bit rs) 0)))
@@ -602,8 +602,9 @@
          (fxor (xav-a64-reg-bit (xav-i3 ins) nil) (xav-a64-reg-bit (xav-i4 ins) nil))))
       ((cmp-r cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr)
        (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
-      ((ccmp-i tst-bm tst-bm0 cbz cbnz tbz tbnz br blr adr-str-x
-                str-w str-h str-b stur-w stur-h stur-b stlr-x stlr-w stlr-h stlr-b
+      ((ccmp-i tst-bm tst-bm0 cbz cbnz tbz tbnz br blr
+               adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl
+               str-w str-h str-b stur-w stur-h stur-b stlr-x stlr-w stlr-h stlr-b
                str-rx str-rw str-rh str-rb)
        (xav-a64-reg-bit (xav-i1 ins) nil))
       ((stp-pre)
