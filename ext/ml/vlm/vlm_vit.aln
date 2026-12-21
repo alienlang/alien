@@ -1,0 +1,579 @@
+;;; ext/ml/vlm/vlm_vit.aln -- Pure-Alien Varlen FlashAttention Dispatcher & ViT Encoders (Qwen2.5-VL + SigLIP).
+
+(module vlm_vit
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_state :as st)
+  (import vlm_mrope :as mr)
+  (import vlm_gemm :as gm)
+  (export vlm-dispatch-varlen-attn vlm-run-encode-qwen vlm-run-encode-siglip)
+
+  ;; Launches Hopper sm_90a TMA+WGMMA FA3 (Dh=128) or Ampere/Hopper sm_80 MMA FA2 varlen attention.
+  (def vlm-dispatch-varlen-attn ((eng int) (opt-flags i64)
+                                 (q-ptr int) (k-ptr int) (v-ptr int) (o-ptr int)
+                                 (cu-ptr int) (num-seqs i64) (max-seqlen i64)
+                                 (n-h i64) (n-kv i64) (dh i64) (scale f64) (causal i64)
+                                 (n-total-live i64) (tile-map int) (num-tiles i64)) -> i64 !ffi
+    (let* ((fa3-ok (not (fx= (ffi-read-i32 eng (fx+ (st/ENG_CAPS) 40)) 0)))
+           (mod90 (ffi-read-i64 eng (st/ENG_MOD90)))
+           (q-tiles (fx/ (fx+ max-seqlen 127) 128))
+           (try-fa3 (and fa3-ok (fx= (fxand opt-flags (cu/VLM_OPT_FORCE_FA2)) 0)
+                         (fx= dh 128) (fx> n-total-live 0) (fx> mod90 0)
+                         (fx> q-tiles 0) (fx> num-seqs 0)))
+           (fa3-res
+             (if (not try-fa3) 0
+               (let ((tk (+ eng (st/ENG_TMAP_K)))
+                     (tv (+ eng (st/ENG_TMAP_V)))
+                     (kvc (fx* n-kv dh)))
+                 (if (and (cu/cu-tma-bf16-2d tk k-ptr n-total-live kvc 64 64)
+                          (cu/cu-tma-bf16-2d tv v-ptr n-total-live kvc 64 64))
+                   (progn
+                     (ffi-write-u64 (+ eng (fx+ (st/ENG_KARGS) 192)) 0 tk)
+                     (ffi-write-u64 (+ eng (fx+ (st/ENG_KARGS) 200)) 0 tv)
+                     (st/vlm-karg-set-u64 eng 2 q-ptr) (st/vlm-karg-set-u64 eng 3 v-ptr)
+                     (st/vlm-karg-set-u64 eng 4 o-ptr) (st/vlm-karg-set-u64 eng 5 cu-ptr)
+                     (st/vlm-karg-set-u32 eng 6 num-seqs) (st/vlm-karg-set-u32 eng 7 n-h)
+                     (st/vlm-karg-set-u32 eng 8 n-kv) (st/vlm-karg-set-f32 eng 9 scale)
+                     (st/vlm-karg-set-u32 eng 10 causal)
+                     (let ((rc (st/vlm-klaunch eng mod90 "k_vlm_sm90_fa3_varlen_bf16_d128"
+                                               q-tiles n-h num-seqs 384 1 1 65600)))
+                       (if (fx= rc 0) 1 -1)))
+                   0)))))
+      (cond
+        ((fx= fa3-res 1) (cu/VLM_OK))
+        ((fx< fa3-res 0) (cu/VLM_ERR_CUDA))
+        (t
+         (let ((gx (if (not (= tile-map 0)) num-tiles q-tiles)))
+           (if (or (fx<= gx 0) (fx<= num-seqs 0)) (cu/VLM_OK)
+             (progn
+               (st/vlm-karg-set-u64 eng 0 q-ptr) (st/vlm-karg-set-u64 eng 1 k-ptr)
+               (st/vlm-karg-set-u64 eng 2 v-ptr) (st/vlm-karg-set-u64 eng 3 o-ptr)
+               (st/vlm-karg-set-u64 eng 4 cu-ptr) (st/vlm-karg-set-u32 eng 5 num-seqs)
+               (st/vlm-karg-set-u32 eng 6 n-h) (st/vlm-karg-set-u32 eng 7 n-kv)
+               (st/vlm-karg-set-f32 eng 8 scale) (st/vlm-karg-set-u32 eng 9 causal)
+               (st/vlm-karg-set-u64 eng 10 tile-map)
+               (let* ((fn (if (fx= dh 80) "k_vlm_flash_varlen_bf16_d80" "k_vlm_flash_varlen_bf16_d128"))
+                      (gz (if (not (= tile-map 0)) 1 num-seqs))
+                      (rc (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) fn gx n-h gz 256 1 1 0)))
+                 (if (fx= rc 0) (cu/VLM_OK) (cu/VLM_ERR_CUDA))))))))))
+
+  ;; Poisons engine on CUDA failure, drains stream, and populates VlmError.
+  (def- fail-drain ((eng int) (err int) (frc i64) (where str) (msg str)) -> i64 !ffi
+    (if (fx= frc (cu/VLM_ERR_CUDA)) (ffi-write-i32 eng (st/ENG_POISON) 1))
+    (let ((drc (st/vlm-drain-stream eng err where)))
+      (if (not (fx= drc 0)) drc (cu/vlm-set-err err frc (cu/VLM_DMA_DRAINED) msg))))
+
+  ;; Uploads a host RGB span to device scratch and drains stream (no-op for DEVICE spans).
+  (def- upload-rgb-span ((eng int) (rgb-sp int) (d-rgb int) (bytes i64) (err int) (tag str)) -> i64 !ffi
+    (if (not (fx= (ffi-read-u32 rgb-sp 16) (cu/VLM_MEM_HOST))) (cu/VLM_OK)
+      (let ((hs (ffi-read-u64 eng (st/ENG_HSTAGE))))
+        (cu/c-memcpy hs (ffi-read-u64 rgb-sp 0) bytes)
+        (st/vlm-htod-drain eng d-rgb hs bytes tag err))))
+
+  ;; Launches two-pass horizontal+vertical Catmull-Rom bicubic resize kernels.
+  (def- launch-bicubic ((eng int) (src int) (horiz int) (dst int)
+                        (hi i64) (wi i64) (ho i64) (wo i64)) -> i64 !ffi
+    (let ((m80 (ffi-read-i64 eng (st/ENG_MOD80)))
+          (gx (fx/ (fx+ wo 15) 16)))
+      (st/vlm-karg-set-u64 eng 0 src) (st/vlm-karg-set-u64 eng 1 horiz)
+      (st/vlm-karg-set-u32 eng 2 hi) (st/vlm-karg-set-u32 eng 3 wi) (st/vlm-karg-set-u32 eng 4 wo)
+      (if (not (fx= (st/vlm-klaunch eng m80 "k_vlm_bicubic_horiz_u8" gx (fx/ (fx+ hi 15) 16) 1 16 16 1 0) 0))
+        (cu/VLM_ERR_CUDA)
+        (progn
+          (st/vlm-karg-set-u64 eng 0 horiz) (st/vlm-karg-set-u64 eng 1 dst)
+          (st/vlm-karg-set-u32 eng 2 hi) (st/vlm-karg-set-u32 eng 3 ho) (st/vlm-karg-set-u32 eng 4 wo)
+          (if (fx= (st/vlm-klaunch eng m80 "k_vlm_bicubic_vert_u8" gx (fx/ (fx+ ho 15) 16) 1 16 16 1 0) 0)
+            (cu/VLM_OK) (cu/VLM_ERR_CUDA))))))
+
+  ;; Launches k_vlm_rmsnorm on [n, h] BF16 tensor with eps=1e-6.
+  (def- k-rmsnorm ((eng int) (x int) (w int) (o int) (n i64) (h i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 x) (st/vlm-karg-set-u64 eng 1 w) (st/vlm-karg-set-u64 eng 2 o)
+    (st/vlm-karg-set-u32 eng 3 n) (st/vlm-karg-set-u32 eng 4 h) (st/vlm-karg-set-f32 eng 5 1e-6)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_rmsnorm" n 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Launches k_vlm_layernorm on [n, h] BF16 tensor with eps=1e-6.
+  (def- k-layernorm ((eng int) (x int) (w int) (b int) (o int) (n i64) (h i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 x) (st/vlm-karg-set-u64 eng 1 w) (st/vlm-karg-set-u64 eng 2 b)
+    (st/vlm-karg-set-u64 eng 3 o) (st/vlm-karg-set-u32 eng 4 n) (st/vlm-karg-set-u32 eng 5 h)
+    (st/vlm-karg-set-f32 eng 6 1e-6)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_layernorm" n 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Launches k_vlm_add_bias_res on [n, h] BF16 tensor.
+  (def- k-add-bias-res ((eng int) (dst int) (in-p int) (bias int) (n i64) (h i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 dst) (st/vlm-karg-set-u64 eng 1 in-p) (st/vlm-karg-set-u64 eng 2 bias)
+    (st/vlm-karg-set-u32 eng 3 n) (st/vlm-karg-set-u32 eng 4 h)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_add_bias_res" n 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Launches k_vlm_add_bias_inplace on [n, h] BF16 tensor.
+  (def- k-add-bias-inp ((eng int) (x int) (bias int) (n i64) (h i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 x) (st/vlm-karg-set-u64 eng 1 bias)
+    (st/vlm-karg-set-u32 eng 2 n) (st/vlm-karg-set-u32 eng 3 h)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_add_bias_inplace" n 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Launches k_vlm_gelu_inplace on [n, h] BF16 tensor (use-tanh=0 erf, 1 tanh).
+  (def- k-gelu-inp ((eng int) (x int) (bias int) (n i64) (h i64) (use-tanh i64)) -> i64 !ffi
+    (st/vlm-karg-set-u64 eng 0 x) (st/vlm-karg-set-u64 eng 1 bias)
+    (st/vlm-karg-set-u32 eng 2 n) (st/vlm-karg-set-u32 eng 3 h) (st/vlm-karg-set-u32 eng 4 use-tanh)
+    (if (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_gelu_inplace" n 1 1 256 1 1 0) 0)
+      (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+
+  ;; Exports a device buffer to an optional HOST or DEVICE VlmBufSpan.
+  (def- export-vis-span ((eng int) (out-sp int) (src-dev int) (bytes i64) (err int) (tag str)) -> i64 !ffi
+    (if (= out-sp 0)
+      (cu/VLM_OK)
+      (let ((stream (ffi-read-u64 eng (st/ENG_STREAM)))
+            (hs (ffi-read-u64 eng (st/ENG_HSTAGE)))
+            (dst (ffi-read-u64 out-sp 0)))
+        (cond
+          ((fx= (ffi-read-u32 out-sp 16) (cu/VLM_MEM_DEVICE))
+           (if (not (fx= (cu/cu-dtod-async dst src-dev bytes stream) 0))
+             (fail-drain eng err (cu/VLM_ERR_CUDA) (cat tag "_d2d_abort") (cat tag " D2D failed"))
+             (st/vlm-drain-stream eng err (cat tag "_d2d"))))
+          ((not (fx= (cu/cu-dtoh-async hs src-dev bytes stream) 0))
+           (fail-drain eng err (cu/VLM_ERR_CUDA) (cat tag "_d2h_abort") (cat tag " D2H failed")))
+          (t
+           (let ((rc (st/vlm-drain-stream eng err (cat tag "_d2h"))))
+             (if (fx= rc 0) (cu/c-memcpy dst hs bytes))
+             rc))))))
+
+  ;; Validates one Qwen2.5-VL media descriptor; returns #(rc next_rgb next_patches).
+  (def- check-qwen-item ((c int) (md int) (tot-rgb i64) (tot-p i64) (err int)) -> (vec any) !ffi
+    (let ((mk (ffi-read-u32 md 0)) (hi (ffi-read-u32 md 4)) (wi (ffi-read-u32 md 8))
+          (ho (ffi-read-u32 md 12)) (wo (ffi-read-u32 md 16))
+          (tf (ffi-read-u32 md 20)) (spu (ffi-read-u32 md 24)) (res (ffi-read-u32 md 28)))
+      (cond
+        ((or (fx<= hi 0) (fx<= wi 0) (fx<= tf 0) (fx> mk (cu/VLM_MEDIA_VIDEO)) (not (fx= res 0)))
+         (vec (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid media dim/kind") 0 0))
+        ((and (fx= mk (cu/VLM_MEDIA_IMAGE)) (not (fx= tf 1))) (vec (cu/VLM_ERR_INVALID_ARG) 0 0))
+        ((and (fx= mk (cu/VLM_MEDIA_VIDEO)) (or (not (cu/vlm-f32-finite? spu)) (not (f64> (cu/vlm-u32->f32 spu) 0.0))))
+         (vec (cu/VLM_ERR_INVALID_ARG) 0 0))
+        ((or (fx< ho 28) (fx< wo 28) (not (fx= (fxmod ho 28) 0)) (not (fx= (fxmod wo 28) 0)))
+         (vec (cu/VLM_ERR_INVALID_ARG) 0 0))
+        ((or (fx> (fx/ ho 14) (ffi-read-u32 c (st/CFG_MGRID))) (fx> (fx/ wo 14) (ffi-read-u32 c (st/CFG_MGRID))))
+         (vec (cu/VLM_ERR_BOUNDS) 0 0))
+        (t
+         (let* ((p-in (cu/vlm-mul3-u64-ok tf hi (fx* wi 3)))
+                (p-rgb (if (car p-in) (cu/vlm-add-u64-ok tot-rgb (cdr p-in)) (cons nil 0)))
+                (need-rs (or (not (fx= hi ho)) (not (fx= wi wo))))
+                (p-hz (if need-rs (cu/vlm-mul-u64-ok hi (fx* wo 3)) (cons t 0)))
+                (p-rs (if need-rs (cu/vlm-mul-u64-ok ho (fx* wo 3)) (cons t 0)))
+                (gt (if (fx= mk (cu/VLM_MEDIA_IMAGE)) 1 (fxshr (fx+ tf (fxand tf 1)) 1)))
+                (p-pm (cu/vlm-mul3-u64-ok gt (fx/ ho 14) (fx/ wo 14)))
+                (p-tp (if (car p-pm) (cu/vlm-add-u64-ok tot-p (cdr p-pm)) (cons nil 0))))
+           (cond
+             ((or (not (car p-rgb)) (fx> (cdr p-rgb) (ffi-read-u32 c (st/CFG_MAX_RGB))))
+              (vec (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "RGB input exceeds max_input_rgb_bytes") 0 0))
+             ((and need-rs (or (not (car p-hz)) (fx> (cdr p-hz) (ffi-read-u32 c (st/CFG_MAX_HZ)))
+                               (not (car p-rs)) (fx> (cdr p-rs) (ffi-read-u32 c (st/CFG_MAX_RS)))))
+              (vec (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "resize scratch exceeded") 0 0))
+             ((or (not (car p-tp)) (fx> (cdr p-tp) (ffi-read-u32 c (st/CFG_MPATCH))))
+              (vec (cu/VLM_ERR_BOUNDS) 0 0))
+             (t (vec (cu/VLM_OK) (cdr p-rgb) (cdr p-tp)))))))))
+
+  ;; Loops admission check across Qwen2.5-VL media[0..nm-1].
+  (def- admit-qwen-media ((c int) (media int) (m i64) (nm i64) (tot-rgb i64) (tot-p i64) (err int)) -> (vec any) !ffi
+    (if (fx>= m nm) (vec (cu/VLM_OK) tot-rgb tot-p)
+      (let ((r (check-qwen-item c (+ media (fx* m 32)) tot-rgb tot-p err)))
+        (if (not (fx= (at r 0) 0)) r
+          (admit-qwen-media c media (fx+ m 1) nm (at r 1) (at r 2) err)))))
+
+  ;; Runs bicubic resize + window-ordered patchify for frames f..tf-1 of one Qwen media item.
+  (def- qwen-patch-frames ((eng int) (md int) (eoff i64) (rgb-dev int) (rgb-off i64)
+                           (d-hz int) (d-rs int) (d-pat int) (f i64) (tf i64)) -> (pair i64 i64) !ffi
+    (if (fx>= f tf) (cons (cu/VLM_OK) rgb-off)
+      (let* ((mk (ffi-read-u32 md 0)) (hi (ffi-read-u32 md 4)) (wi (ffi-read-u32 md 8))
+             (ho (ffi-read-u32 md 12)) (wo (ffi-read-u32 md 16))
+             (f-ptr (+ rgb-dev rgb-off))
+             (next-off (fx+ rgb-off (fx* (fx* hi wi) 3)))
+             (need-rs (or (not (fx= hi ho)) (not (fx= wi wo))))
+             (rrc (if need-rs (launch-bicubic eng f-ptr d-hz d-rs hi wi ho wo) (cu/VLM_OK))))
+        (if (not (fx= rrc 0)) (cons rrc next-off)
+          (let ((t-idx (if (fx= mk (cu/VLM_MEDIA_IMAGE)) 0 (fxshr f 1)))
+                (t-slot (cond
+                          ((fx= mk (cu/VLM_MEDIA_IMAGE)) 2)
+                          ((and (fx= (fx+ f 1) tf) (not (fx= (fxand tf 1) 0))) 2)
+                          (t (fxand f 1)))))
+            (st/vlm-karg-set-u64 eng 0 (if need-rs d-rs f-ptr)) (st/vlm-karg-set-u64 eng 1 d-pat)
+            (st/vlm-karg-set-u64 eng 2 (ffi-read-u64 eng (st/D_REV_IDX)))
+            (st/vlm-karg-set-u32 eng 3 ho) (st/vlm-karg-set-u32 eng 4 wo)
+            (st/vlm-karg-set-u32 eng 5 eoff) (st/vlm-karg-set-u32 eng 6 t-idx) (st/vlm-karg-set-u32 eng 7 t-slot)
+            (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_qwen_patchify_frame"
+                                          (fx* (fx/ ho 14) (fx/ wo 14)) 1 1 256 1 1 0) 0))
+              (cons (cu/VLM_ERR_CUDA) next-off)
+              (qwen-patch-frames eng md eoff rgb-dev next-off d-hz d-rs d-pat (fx+ f 1) tf)))))))
+
+  ;; Loops over all media items for Qwen2.5-VL resize + patchify.
+  (def- qwen-patch-media ((eng int) (media int) (man int) (m i64) (nm i64) (rgb-dev int) (rgb-off i64)
+                          (d-hz int) (d-rs int) (d-pat int)) -> i64 !ffi
+    (if (fx>= m nm) (cu/VLM_OK)
+      (let* ((md (+ media (fx* m 32))) (me (+ man (fx+ 24 (fx* m 32))))
+             (pr (qwen-patch-frames eng md (ffi-read-u32 me 20) rgb-dev rgb-off d-hz d-rs d-pat 0 (ffi-read-u32 md 20))))
+        (if (not (fx= (car pr) 0)) (car pr)
+          (qwen-patch-media eng media man (fx+ m 1) nm rgb-dev (cdr pr) d-hz d-rs d-pat)))))
+
+  ;; Chunked SwiGLU MLP loop (M_vit_chunk = 4096) for one Qwen2.5-VL ViT block.
+  (def- qwen-vit-mlp-loop ((eng int) (w int) (d-xn int) (d-gu int) (d-act int) (d-ao int)
+                           (n i64) (np i64) (hv i64) (iv i64) (start i64)) -> i64 !ffi
+    (if (fx>= start n) (cu/VLM_OK)
+      (let* ((mc (if (fx< (fx- n start) 4096) (fx- n start) 4096))
+             (mp (if (fx= (fx+ start mc) n) (gm/vlm-pick-qwen-mpad mc) mc))
+             (rc0 (gm/vlm-gemm-bf16-checked eng d-xn start np (ffi-read-u64 w 48) d-gu 0 4096 mc mp (fx* 2 iv) hv 0)))
+        (if (not (fx= rc0 0)) rc0
+          (progn
+            (st/vlm-karg-set-u64 eng 0 d-gu) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 w 56))
+            (st/vlm-karg-set-u64 eng 2 d-act) (st/vlm-karg-set-u32 eng 3 mc) (st/vlm-karg-set-u32 eng 4 iv)
+            (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_swiglu" mc 1 1 256 1 1 0) 0))
+              (cu/VLM_ERR_CUDA)
+              (let ((rc1 (gm/vlm-gemm-bf16-checked eng d-act 0 4096 (ffi-read-u64 w 64) d-ao start np mc mp hv iv 0)))
+                (if (not (fx= rc1 0)) rc1 (qwen-vit-mlp-loop eng w d-xn d-gu d-act d-ao n np hv iv (fx+ start 4096))))))))))
+
+  ;; Runs all vit_depth NaViT ViT blocks for Qwen2.5-VL.
+  (def- qwen-vit-blocks ((eng int) (opt-flags i64) (l i64) (depth i64) (n i64) (np i64) (hv i64) (iv i64)
+                         (ptrs (vec any)) (meta (vec any))) -> i64 !ffi
+    (if (fx>= l depth) (cu/VLM_OK)
+      (let* ((w (st/vlm-qvit-ptr eng l))
+             (d-x (at ptrs 0)) (d-xn (at ptrs 1)) (d-qkv (at ptrs 2)) (d-q (at ptrs 3)) (d-k (at ptrs 4))
+             (d-v (at ptrs 5)) (d-ao (at ptrs 6)) (d-gu (at ptrs 7)) (d-act (at ptrs 8)) (d-pos (at ptrs 9))
+             (r0 (k-rmsnorm eng d-x (ffi-read-u64 w 0) d-xn n hv))
+             (r1 (if (fx= r0 0) (gm/vlm-chunked-gemm-bf16 eng d-xn np (ffi-read-u64 w 8) d-qkv np n (fx* 3 hv) hv 4096 t nil) r0)))
+        (if (not (fx= r1 0)) r1
+          (progn
+            (st/vlm-karg-set-u64 eng 0 d-qkv) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 w 16))
+            (st/vlm-karg-set-u64 eng 2 d-pos) (st/vlm-karg-set-u64 eng 3 (ffi-read-u64 eng (st/D_ROPE2D)))
+            (st/vlm-karg-set-u64 eng 4 d-q) (st/vlm-karg-set-u64 eng 5 d-k) (st/vlm-karg-set-u64 eng 6 d-v)
+            (st/vlm-karg-set-u32 eng 7 n) (st/vlm-karg-set-u32 eng 8 (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MGRID)))
+            (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_vit_qkv_rope2d" n 1 1 256 1 1 0) 0))
+              (cu/VLM_ERR_CUDA)
+              (let* ((full? (or (fx= l 7) (fx= l 15) (fx= l 23) (fx= l 31)))
+                     (cu-p (if full? (ffi-read-u64 eng (st/D_CU_SEQ)) (ffi-read-u64 eng (st/D_CU_WIN))))
+                     (r2 (vlm-dispatch-varlen-attn eng opt-flags d-q d-k d-v d-ao cu-p
+                                                   (at meta (if full? 0 1)) (at meta (if full? 2 3))
+                                                   16 16 80 (/ 1.0 (cu/c-sqrt 80.0)) 0 0
+                                                   (at meta (if full? 4 5)) (at meta (if full? 6 7))))
+                     (r3 (if (fx= r2 0) (gm/vlm-chunked-gemm-bf16 eng d-ao np (ffi-read-u64 w 24) d-xn np n hv hv 4096 t nil) r2))
+                     (r4 (if (fx= r3 0) (k-add-bias-res eng d-x d-xn (ffi-read-u64 w 32) n hv) r3))
+                     (r5 (if (fx= r4 0) (k-rmsnorm eng d-x (ffi-read-u64 w 40) d-xn n hv) r4))
+                     (r6 (if (fx= r5 0) (qwen-vit-mlp-loop eng w d-xn d-gu d-act d-ao n np hv iv 0) r5))
+                     (r7 (if (fx= r6 0) (k-add-bias-res eng d-x d-ao (ffi-read-u64 w 72) n hv) r6)))
+                (if (not (fx= r7 0)) r7 (qwen-vit-blocks eng opt-flags (fx+ l 1) depth n np hv iv ptrs meta)))))))))
+
+  ;; Stages NaViT index/position/tile tables from temporary host scratch into device arena and drains.
+  (def- stage-qwen-tables ((eng int) (err int) (n i64) (m i64) (nm i64) (media int) (d-pos int) (next-man int)) -> (vec any) !ffi
+    (let* ((mc (if (fx> m 0) m 1)) (bm (fx* mc 4)) (bc (fx* (fx+ mc 1) 4)) (bp (fx* n 8))
+           (tmp (cu/c-calloc 1 (fx+ (fx* 2 bm) (fx+ (fx* 4 bc) (fx* 2 bp))))))
+      (if (= tmp 0) (vec (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_DRAINED) "OOM allocating NaViT scratch") 0 0 0 0 0 0 0 0)
+        (let* ((win-b tmp) (rev-b (+ win-b bm)) (cus-b (+ rev-b bm)) (cuw-b (+ cus-b bc))
+               (pos-b (+ cuw-b bc)) (ras-b (+ pos-b bp)) (tf-b (+ ras-b bp)) (tw-b (+ tf-b bc))
+               (plan (mr/vlm-build-navit-plan nm media win-b rev-b cus-b cuw-b pos-b ras-b next-man))
+               (cus-n (at plan 1)) (cuw-n (at plan 2))
+               (n-tf (mr/vlm-build-tile-map cus-b cus-n tf-b))
+               (n-tw (mr/vlm-build-tile-map cuw-b cuw-n tw-b))
+               (d-tf (+ d-pos bp)) (d-tw (+ d-tf (fx* n-tf 4)))
+               (hs (ffi-read-u64 eng (st/ENG_HSTAGE))) (stream (ffi-read-u64 eng (st/ENG_STREAM)))
+               (bw (fx* m 4)) (bcs (fx* cus-n 4)) (bcw (fx* cuw-n 4)) (btf (fx* n-tf 4)) (btw (fx* n-tw 4))
+               (o-r bw) (o-cs (fx+ o-r bw)) (o-cw (fx+ o-cs bcs)) (o-p (fx+ o-cw bcw))
+               (o-tf (fx+ o-p bp)) (o-tw (fx+ o-tf btf)))
+          (cu/c-memcpy hs win-b bw) (cu/c-memcpy (+ hs o-r) rev-b bw)
+          (cu/c-memcpy (+ hs o-cs) cus-b bcs) (cu/c-memcpy (+ hs o-cw) cuw-b bcw)
+          (cu/c-memcpy (+ hs o-p) pos-b bp)
+          (if (fx> btf 0) (cu/c-memcpy (+ hs o-tf) tf-b btf))
+          (if (fx> btw 0) (cu/c-memcpy (+ hs o-tw) tw-b btw))
+          (cu/c-free tmp)
+          (let* ((e0 (cu/cu-htod-async (ffi-read-u64 eng (st/D_WIN_IDX)) hs bw stream))
+                 (e1 (if (fx= e0 0) (cu/cu-htod-async (ffi-read-u64 eng (st/D_REV_IDX)) (+ hs o-r) bw stream) e0))
+                 (e2 (if (fx= e1 0) (cu/cu-htod-async (ffi-read-u64 eng (st/D_CU_SEQ)) (+ hs o-cs) bcs stream) e1))
+                 (e3 (if (fx= e2 0) (cu/cu-htod-async (ffi-read-u64 eng (st/D_CU_WIN)) (+ hs o-cw) bcw stream) e2))
+                 (e4 (if (fx= e3 0) (cu/cu-htod-async d-pos (+ hs o-p) bp stream) e3))
+                 (e5 (if (and (fx= e4 0) (fx> btf 0)) (cu/cu-htod-async d-tf (+ hs o-tf) btf stream) e4))
+                 (e6 (if (and (fx= e5 0) (fx> btw 0)) (cu/cu-htod-async d-tw (+ hs o-tw) btw stream) e5))
+                 (e7 (if (fx= e6 0) (cu/cu-memset-async (+ (ffi-read-u64 eng (st/D_CTRL)) (st/CTRL_ENF)) 0 4 stream) e6)))
+            (if (not (fx= e7 0))
+              (vec (st/vlm-h2d-fail eng e7 "encode_tables_h2d" err) 0 0 0 0 0 0 0 0)
+              (vec (st/vlm-drain-stream eng err "encode_tables_h2d")
+                   (fx- cus-n 1) (fx- cuw-n 1) (at plan 3) (at plan 4) d-tf d-tw n-tf n-tw)))))))
+
+  ;; Executes Qwen2.5-VL merger, finiteness check, optional export, and manifest publication.
+  (def- qwen-merger-and-publish ((eng int) (req int) (out-man int) (next-man int) (err int)
+                                 (n i64) (m i64) (mv i64) (hv i64) (hm i64) (hl i64)
+                                 (d-x int) (d-xn int) (d-mh int) (d-vw int) (out-vis-b i64)) -> i64 !ffi
+    (let* ((mp (gm/vlm-pick-qwen-mpad m))
+           (r0 (k-rmsnorm eng d-x (ffi-read-u64 eng (st/Q_M_LN)) d-xn n hv))
+           (r1 (if (fx= r0 0) (gm/vlm-gemm-bf16-checked eng d-xn 0 mv (ffi-read-u64 eng (st/Q_M_W0)) d-mh 0 mv m mp hm hm 0) r0))
+           (r2 (if (fx= r1 0) (k-gelu-inp eng d-mh (ffi-read-u64 eng (st/Q_M_B0)) m hm 0) r1))
+           (r3 (if (fx= r2 0) (gm/vlm-gemm-bf16-checked eng d-mh 0 mv (ffi-read-u64 eng (st/Q_M_W2)) d-vw 0 mv m mp hl hm 0) r2))
+           (r4 (if (fx= r3 0) (k-add-bias-inp eng d-vw (ffi-read-u64 eng (st/Q_M_B2)) m hl) r3)))
+      (if (not (fx= r4 0)) (fail-drain eng err r4 "encode_qwen_abort" "Qwen2.5-VL encode aborted")
+        (let ((enf (+ (ffi-read-u64 eng (st/D_CTRL)) (st/CTRL_ENF)))
+              (vis (ffi-read-u64 eng (st/D_VIS_EMB)))
+              (hs (ffi-read-u64 eng (st/ENG_HSTAGE))) (stream (ffi-read-u64 eng (st/ENG_STREAM))))
+          (st/vlm-karg-set-u64 eng 0 d-vw) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/D_REV_IDX)))
+          (st/vlm-karg-set-u64 eng 2 vis) (st/vlm-karg-set-u64 eng 3 enf)
+          (st/vlm-karg-set-u32 eng 4 m) (st/vlm-karg-set-u32 eng 5 hl)
+          (if (or (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_unpermute_to_persist" m 1 1 256 1 1 0) 0))
+                  (not (fx= (cu/cu-dtoh-async hs enf 4 stream) 0)))
+            (fail-drain eng err (cu/VLM_ERR_CUDA) "encode_qwen_abort" "Qwen2.5-VL encode aborted")
+            (let ((drc (st/vlm-drain-stream eng err "encode_qwen_finish")))
+              (cond
+                ((not (fx= drc 0)) drc)
+                ((not (fx= (ffi-read-u32 hs 0) 0))
+                 (cu/vlm-set-err err (cu/VLM_ERR_NONFINITE) (cu/VLM_DMA_DRAINED) "nonfinite visual embedding detected; publication aborted"))
+                (t
+                 (let ((erc (export-vis-span eng (ffi-read-u64 req 24) vis out-vis-b err "encode_export")))
+                   (if (not (fx= erc 0)) erc
+                     (let ((ep (fx+ (ffi-read-i64 eng (st/ENG_VIS_EPOCH)) 1)))
+                       (ffi-write-i64 eng (st/ENG_VIS_EPOCH) ep)
+                       (ffi-write-u64 next-man 0 (ffi-read-u64 eng (st/ENG_MODEL_GEN)))
+                       (ffi-write-u64 next-man 8 ep)
+                       (cu/c-memcpy (+ eng (st/ENG_VIS_MAN)) next-man 2072)
+                       (if (not (= out-man 0)) (cu/c-memcpy out-man next-man 2072))
+                       (cu/VLM_OK))))))))))))
+
+  ;; Runs Qwen2.5-VL NaViT body given allocated next-man buffer (always freed by caller).
+  (def- run-qwen-body ((eng int) (req int) (out-man int) (next-man int) (err int)
+                       (tot-rgb i64) (tot-p i64) (out-vis-b i64)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG)))
+           (np (ffi-read-u32 c (st/CFG_MPATCH))) (hv (ffi-read-u32 c (st/CFG_VH)))
+           (iv (ffi-read-u32 c (st/CFG_VINTP))) (mv (ffi-read-u32 c (st/CFG_MVIS)))
+           (hm (fx* 4 hv)) (hl (ffi-read-u32 c (st/CFG_LH)))
+           (d-rgb (ffi-read-u64 eng (st/D_WORK)))
+           (d-hz (+ d-rgb (cu/vlm-align256 (ffi-read-u32 c (st/CFG_MAX_RGB)))))
+           (d-rs (+ d-hz (cu/vlm-align256 (ffi-read-u32 c (st/CFG_MAX_HZ)))))
+           (d-pat (+ d-rs (cu/vlm-align256 (ffi-read-u32 c (st/CFG_MAX_RS)))))
+           (d-x (+ d-pat (cu/vlm-align256 (fx* np 2352))))
+           (d-xn (+ d-x (cu/vlm-align256 (fx* (fx* np hv) 2))))
+           (d-qkv (+ d-xn (cu/vlm-align256 (fx* (fx* np hv) 2))))
+           (d-sq (+ d-qkv (cu/vlm-align256 (fx* (fx* np (fx* 3 hv)) 2))))
+           (d-ao (+ d-sq (cu/vlm-align256 (fx* (fx* 3 (fx+ np (cu/VLM_TMA_GUARD_ROWS))) (fx* hv 2)))))
+           (d-gu (+ d-ao (cu/vlm-align256 (fx* (fx* np hv) 2))))
+           (d-act (+ d-gu (cu/vlm-align256 (fx* (fx* 4096 (fx* 2 iv)) 2))))
+           (d-mh (+ d-act (cu/vlm-align256 (fx* (fx* 4096 iv) 2))))
+           (d-vw (+ d-mh (cu/vlm-align256 (fx* (fx* mv hm) 2))))
+           (sq-st (fx* (fx+ np (cu/VLM_TMA_GUARD_ROWS)) (fx* hv 2)))
+           (rgb-sp (ffi-read-u64 req 16))
+           (rgb-dev (if (fx= (ffi-read-u32 rgb-sp 16) (cu/VLM_MEM_HOST)) d-rgb (ffi-read-u64 rgb-sp 0)))
+           (n tot-p) (m (fxshr tot-p 2)))
+      (ffi-write-u64 (+ eng (st/ENG_VIS_MAN)) 8 0)
+      (ffi-write-i32 (+ eng (st/ENG_VIS_MAN)) 16 0)
+      (ffi-write-i32 (+ eng (st/ENG_VIS_MAN)) 20 0)
+      (let ((hrc (upload-rgb-span eng rgb-sp d-rgb tot-rgb err "encode_rgb_h2d")))
+        (if (not (fx= hrc 0)) hrc
+          (let ((tr (stage-qwen-tables eng err n m (ffi-read-u32 req 0) (ffi-read-u64 req 8) d-mh next-man)))
+            (if (not (fx= (at tr 0) 0)) (at tr 0)
+              (let* ((r0 (qwen-patch-media eng (ffi-read-u64 req 8) next-man 0 (ffi-read-u32 req 0) rgb-dev 0 d-hz d-rs d-pat))
+                     (r1 (if (fx= r0 0) (gm/vlm-chunked-gemm-bf16 eng d-pat np (ffi-read-u64 eng (st/Q_PATCH_VID)) d-x np n hv 1176 4096 t nil) r0))
+                     (ptrs (vec d-x d-xn d-qkv d-sq (+ d-sq sq-st) (+ d-sq (fx* 2 sq-st)) d-ao d-gu d-act d-mh))
+                     (meta (vec (at tr 1) (at tr 2) (at tr 3) (at tr 4) (at tr 5) (at tr 6) (at tr 7) (at tr 8)))
+                     (r2 (if (fx= r1 0) (qwen-vit-blocks eng (ffi-read-u32 req 4) 0 (ffi-read-u32 c (st/CFG_VDEPTH)) n np hv iv ptrs meta) r1)))
+                (if (not (fx= r2 0)) (fail-drain eng err r2 "encode_qwen_abort" "Qwen2.5-VL encode aborted")
+                  (qwen-merger-and-publish eng req out-man next-man err n m mv hv hm hl d-x d-xn d-mh d-vw out-vis-b)))))))))
+
+  ;; Encodes Qwen2.5-VL images/videos into A_persist.vis_embed_buf (matching vlm_vit_engine.cuh).
+  (def vlm-run-encode-qwen ((eng int) (req int) (out-man int) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG)))
+           (adm (admit-qwen-media c (ffi-read-u64 req 8) 0 (ffi-read-u32 req 0) 0 0 err)))
+      (if (not (fx= (at adm 0) 0))
+        (at adm 0)
+        (let* ((tot-rgb (at adm 1))
+               (tot-p (at adm 2))
+               (rgb-sp (ffi-read-u64 req 16))
+               (out-sp (ffi-read-u64 req 24))
+               (out-b (fx* (fx* (fxshr tot-p 2) (ffi-read-u32 c (st/CFG_LH))) 2))
+               (r0 (st/vlm-validate-span eng rgb-sp tot-rgb nil err))
+               (r1
+                 (if (or (not (fx= r0 0)) (= out-sp 0))
+                   r0
+                   (let ((vrc (st/vlm-validate-span eng out-sp out-b t err)))
+                     (cond
+                       ((not (fx= vrc 0)) vrc)
+                       ((st/vlm-spans-overlap rgb-sp tot-rgb out-sp out-b)
+                        (cu/VLM_ERR_INVALID_ARG))
+                       (t (cu/VLM_OK)))))))
+          (if (not (fx= r1 0)) r1
+            (let ((next-man (cu/c-calloc 1 2072)))
+              (if (= next-man 0) (cu/vlm-set-err err (cu/VLM_ERR_CUDA) (cu/VLM_DMA_DRAINED) "OOM allocating manifest")
+                (let ((rc (run-qwen-body eng req out-man next-man err tot-rgb tot-p out-b)))
+                  (cu/c-free next-man) rc))))))))
+
+  ;; Validates SigLIP-SO400M-384 media descriptors; returns (rc . total_rgb).
+  (def- admit-siglip-media ((c int) (media int) (b i64) (nb i64) (tot-rgb i64)) -> (pair i64 i64) !ffi
+    (if (fx>= b nb) (cons (cu/VLM_OK) tot-rgb)
+      (let* ((md (+ media (fx* b 32)))
+             (mk (ffi-read-u32 md 0)) (hi (ffi-read-u32 md 4)) (wi (ffi-read-u32 md 8))
+             (ho (ffi-read-u32 md 12)) (wo (ffi-read-u32 md 16))
+             (tf (ffi-read-u32 md 20)) (res (ffi-read-u32 md 28))
+             (p-in (cu/vlm-mul-u64-ok hi (fx* wi 3)))
+             (p-rgb (if (car p-in) (cu/vlm-add-u64-ok tot-rgb (cdr p-in)) (cons nil 0)))
+             (need-rs (or (not (fx= hi 384)) (not (fx= wi 384))))
+             (p-hz (if need-rs (cu/vlm-mul-u64-ok hi 1152) (cons t 0))))
+        (cond
+          ((or (not (fx= mk (cu/VLM_MEDIA_IMAGE))) (not (fx= tf 1))
+               (fx<= hi 0) (fx<= wi 0) (not (fx= ho 384)) (not (fx= wo 384)) (not (fx= res 0)))
+           (cons (cu/VLM_ERR_INVALID_ARG) 0))
+          ((or (not (car p-rgb)) (fx> (cdr p-rgb) (ffi-read-u32 c (st/CFG_MAX_RGB)))) (cons (cu/VLM_ERR_BOUNDS) 0))
+          ((and need-rs (or (not (car p-hz)) (fx> (cdr p-hz) (ffi-read-u32 c (st/CFG_MAX_HZ)))
+                            (fx> 442368 (ffi-read-u32 c (st/CFG_MAX_RS)))))
+           (cons (cu/VLM_ERR_BOUNDS) 0))
+          (t (admit-siglip-media c media (fx+ b 1) nb (cdr p-rgb)))))))
+
+  ;; Runs bicubic resize (if needed) + SigLIP patchify for images b..nb-1.
+  (def- siglip-patch-loop ((eng int) (media int) (b i64) (nb i64) (rgb-dev int) (rgb-off i64)
+                           (d-hz int) (d-rs int) (d-pat int)) -> i64 !ffi
+    (if (fx>= b nb) (cu/VLM_OK)
+      (let* ((md (+ media (fx* b 32))) (hi (ffi-read-u32 md 4)) (wi (ffi-read-u32 md 8))
+             (f-ptr (+ rgb-dev rgb-off)) (next-off (fx+ rgb-off (fx* (fx* hi wi) 3)))
+             (need-rs (or (not (fx= hi 384)) (not (fx= wi 384))))
+             (rrc (if need-rs (launch-bicubic eng f-ptr d-hz d-rs hi wi 384 384) (cu/VLM_OK))))
+        (if (not (fx= rrc 0)) rrc
+          (progn
+            (st/vlm-karg-set-u64 eng 0 (if need-rs d-rs f-ptr))
+            (st/vlm-karg-set-u64 eng 1 d-pat) (st/vlm-karg-set-u32 eng 2 b)
+            (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_siglip_patchify_img" 729 1 1 256 1 1 0) 0))
+              (cu/VLM_ERR_CUDA)
+              (siglip-patch-loop eng media (fx+ b 1) nb rgb-dev next-off d-hz d-rs d-pat)))))))
+
+  ;; Runs all 27 SigLIP-SO400M transformer encoder blocks.
+  (def- siglip-blocks-loop ((eng int) (l i64) (nb i64) (n i64) (nmax i64)
+                            (d-x int) (d-xn int) (d-qkv int) (d-ao int) (d-mf int)) -> i64 !ffi
+    (if (fx>= l 27) (cu/VLM_OK)
+      (let* ((w (st/vlm-slay-ptr eng l))
+             (r0 (k-layernorm eng d-x (ffi-read-u64 w 0) (ffi-read-u64 w 8) d-xn n 1152))
+             (r1 (if (fx= r0 0) (gm/vlm-gemm-bf16-ex eng d-xn 0 nmax (ffi-read-u64 w 16) (ffi-read-u64 w 24)
+                                                     d-qkv 0 nmax n n 3456 1152 0 (cu/VLM_EPI_BIAS) 0) r0)))
+        (if (not (fx= r1 0)) r1
+          (progn
+            (st/vlm-karg-set-u64 eng 0 d-qkv) (st/vlm-karg-set-u64 eng 1 d-ao)
+            (st/vlm-karg-set-u32 eng 2 nb) (st/vlm-karg-set-f32 eng 3 (/ 1.0 (cu/c-sqrt 72.0)))
+            (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_flash_siglip_direct_bf16" 6 16 nb 256 1 1 0) 0))
+              (cu/VLM_ERR_CUDA)
+              (let* ((r2 (gm/vlm-gemm-bf16-ex eng d-ao 0 nmax (ffi-read-u64 w 32) (ffi-read-u64 w 40) d-x 0 nmax n n 1152 1152 0 (cu/VLM_EPI_BIAS) 1))
+                     (r3 (if (fx= r2 0) (k-layernorm eng d-x (ffi-read-u64 w 48) (ffi-read-u64 w 56) d-xn n 1152) r2))
+                     (r4 (if (fx= r3 0) (gm/vlm-gemm-bf16-ex eng d-xn 0 nmax (ffi-read-u64 w 64) 0 d-mf 0 nmax n n 4304 1152 0 (cu/VLM_EPI_NONE) 0) r3))
+                     (r5 (if (fx= r4 0) (k-gelu-inp eng d-mf (ffi-read-u64 w 72) n 4304 1) r4))
+                     (r6 (if (fx= r5 0) (gm/vlm-gemm-bf16-ex eng d-mf 0 nmax (ffi-read-u64 w 80) (ffi-read-u64 w 88) d-x 0 nmax n n 1152 4304 0 (cu/VLM_EPI_BIAS) 1) r5)))
+                (if (not (fx= r6 0)) r6 (siglip-blocks-loop eng (fx+ l 1) nb n nmax d-x d-xn d-qkv d-ao d-mf)))))))))
+
+  ;; Executes SigLIP post_layernorm, MAP cross-attention head, MLP, and finiteness check.
+  (def- siglip-map-and-finish ((eng int) (req int) (out-man int) (err int) (nb i64) (n i64) (nmax i64) (bm i64)
+                               (d-x int) (d-xn int) (d-mc int) (d-mkv int) (d-mqo int) (out-b i64)) -> i64 !ffi
+    (let* ((d-mv (+ d-mkv (fx* (fx* nmax 1152) 2))) (d-ma (+ d-mqo 2560))
+           (d-mh (+ d-mc (fx* (fx* bm 1152) 2))) (d-out (ffi-read-u64 eng (st/D_SIG_MAP)))
+           (in-w (ffi-read-u64 eng (st/S_HEAD_IN_W))) (in-b (ffi-read-u64 eng (st/S_HEAD_IN_B)))
+           (m80 (ffi-read-i64 eng (st/ENG_MOD80))) (bpad (gm/vlm-pick-small-mpad nb bm))
+           (r0 (k-layernorm eng d-x (ffi-read-u64 eng (st/S_POST_LN_W)) (ffi-read-u64 eng (st/S_POST_LN_B)) d-xn n 1152)))
+      (if (not (fx= r0 0)) (fail-drain eng err r0 "siglip_abort" "SigLIP encode aborted")
+        (progn
+          (st/vlm-karg-set-u64 eng 0 (ffi-read-u64 eng (st/S_PROBE))) (st/vlm-karg-set-u64 eng 1 in-w)
+          (st/vlm-karg-set-u64 eng 2 in-b) (st/vlm-karg-set-u64 eng 3 d-mqo)
+          (let* ((r1 (if (fx= (st/vlm-klaunch eng m80 "k_vlm_siglip_map_proj_q" 5 1 1 256 1 1 0) 0) (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+                 (r2 (if (fx= r1 0) (gm/vlm-chunked-gemm-bf16 eng d-xn nmax (+ in-w 2654208) d-mkv nmax n 1152 1152 2916 nil nil) r1))
+                 (r3 (if (fx= r2 0) (k-add-bias-inp eng d-mkv (+ in-b 2304) n 1152) r2))
+                 (r4 (if (fx= r3 0) (gm/vlm-chunked-gemm-bf16 eng d-xn nmax (+ in-w 5308416) d-mv nmax n 1152 1152 2916 nil nil) r3))
+                 (r5 (if (fx= r4 0) (k-add-bias-inp eng d-mv (+ in-b 4608) n 1152) r4)))
+            (if (not (fx= r5 0)) (fail-drain eng err r5 "siglip_abort" "SigLIP encode aborted")
+              (progn
+                (st/vlm-karg-set-u64 eng 0 d-mqo) (st/vlm-karg-set-u64 eng 1 d-mkv)
+                (st/vlm-karg-set-u64 eng 2 d-mv) (st/vlm-karg-set-u64 eng 3 d-ma)
+                (st/vlm-karg-set-u32 eng 4 nb) (st/vlm-karg-set-f32 eng 5 (/ 1.0 (cu/c-sqrt 72.0)))
+                (let* ((r6 (if (fx= (st/vlm-klaunch eng m80 "k_vlm_siglip_map_attn" nb 16 1 128 1 1 0) 0) (cu/VLM_OK) (cu/VLM_ERR_CUDA)))
+                       (r7 (if (fx= r6 0) (gm/vlm-gemm-bf16-checked eng d-ma 0 bm (ffi-read-u64 eng (st/S_HEAD_O_W)) d-out 0 bm nb bpad 1152 1152 0) r6))
+                       (r8 (if (fx= r7 0) (k-add-bias-inp eng d-out (ffi-read-u64 eng (st/S_HEAD_O_B)) nb 1152) r7))
+                       (r9 (if (fx= r8 0) (k-layernorm eng d-out (ffi-read-u64 eng (st/S_HEAD_LN_W)) (ffi-read-u64 eng (st/S_HEAD_LN_B)) d-mc nb 1152) r8))
+                       (r10 (if (fx= r9 0) (gm/vlm-gemm-bf16-checked eng d-mc 0 bm (ffi-read-u64 eng (st/S_HEAD_FC1_W)) d-mh 0 bm nb bpad 4304 1152 0) r9))
+                       (r11 (if (fx= r10 0) (k-gelu-inp eng d-mh (ffi-read-u64 eng (st/S_HEAD_FC1_B)) nb 4304 1) r10))
+                       (r12 (if (fx= r11 0) (gm/vlm-gemm-bf16-checked eng d-mh 0 bm (ffi-read-u64 eng (st/S_HEAD_FC2_W)) d-ma 0 bm nb bpad 1152 4304 0) r11))
+                       (r13 (if (fx= r12 0) (k-add-bias-res eng d-out d-ma (ffi-read-u64 eng (st/S_HEAD_FC2_B)) nb 1152) r12)))
+                  (if (not (fx= r13 0)) (fail-drain eng err r13 "siglip_abort" "SigLIP encode aborted")
+                    (let ((hs (ffi-read-u64 eng (st/ENG_HSTAGE))) (stream (ffi-read-u64 eng (st/ENG_STREAM))) (nels (fx* nb 1152)))
+                      (st/vlm-karg-set-u64 eng 0 d-out) (st/vlm-karg-set-u32 eng 1 nels) (st/vlm-karg-set-u64 eng 2 d-mqo)
+                      (if (or (not (fx= (cu/cu-memset-async d-mqo 0 4 stream) 0))
+                              (not (fx= (st/vlm-klaunch eng m80 "k_vlm_check_finite_bf16" (fx/ (fx+ nels 255) 256) 1 1 256 1 1 0) 0))
+                              (not (fx= (cu/cu-dtoh-async hs d-mqo 4 stream) 0)))
+                        (fail-drain eng err (cu/VLM_ERR_CUDA) "siglip_abort" "SigLIP encode aborted")
+                        (let ((drc (st/vlm-drain-stream eng err "siglip_encode")))
+                          (cond
+                            ((not (fx= drc 0)) drc)
+                            ((not (fx= (ffi-read-u32 hs 0) 0))
+                             (cu/vlm-set-err err (cu/VLM_ERR_NONFINITE) (cu/VLM_DMA_DRAINED) "nonfinite SigLIP embedding detected"))
+                            (t
+                             (let ((erc (export-vis-span eng (ffi-read-u64 req 24) d-out out-b err "siglip_export")))
+                               (if (not (fx= erc 0)) erc
+                                 (progn
+                                   (if (not (= out-man 0))
+                                     (progn
+                                       (cu/c-memset out-man 0 2072)
+                                       (ffi-write-u64 out-man 0 (ffi-read-u64 eng (st/ENG_MODEL_GEN)))
+                                       (ffi-write-i32 out-man 16 nb) (ffi-write-i32 out-man 20 nb)))
+                                   (cu/VLM_OK))))))))))))))))))
+
+  ;; Writes SigLIP cu_seqlens[b] = b * 729 into host staging buffer.
+  (def- fill-siglip-cu ((hs int) (b i64) (nb i64)) -> i64 !ffi
+    (if (fx> b nb) 0 (progn (ffi-write-i32 hs (fx* b 4) (fx* b 729)) (fill-siglip-cu hs (fx+ b 1) nb))))
+
+  ;; Executes validated SigLIP-SO400M-384 forward pass using carved layout offsets lo.
+  (def- run-siglip-body ((eng int) (req int) (out-man int) (err int) (nb i64) (tot-rgb i64) (out-b i64) (lo int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG))) (base (ffi-read-u64 eng (st/D_WORK)))
+           (d-rgb (+ base (ffi-read-u64 lo 0))) (d-hz (+ base (ffi-read-u64 lo 8)))
+           (d-rs (+ base (ffi-read-u64 lo 16))) (d-pat (+ base (ffi-read-u64 lo 24)))
+           (d-x (+ base (ffi-read-u64 lo 32))) (d-xn (+ base (ffi-read-u64 lo 40)))
+           (d-qkv (+ base (ffi-read-u64 lo 48))) (d-mf (+ base (ffi-read-u64 lo 56)))
+           (d-ao (+ base (ffi-read-u64 lo 64))) (d-mc (+ base (ffi-read-u64 lo 72)))
+           (d-mkv (+ base (ffi-read-u64 lo 80))) (d-mqo (+ base (ffi-read-u64 lo 88)))
+           (n (fx* nb 729)) (nmax (ffi-read-u32 c (st/CFG_MPATCH))) (bm (ffi-read-u32 c (st/CFG_MBATCH)))
+           (hs (ffi-read-u64 eng (st/ENG_HSTAGE))) (stream (ffi-read-u64 eng (st/ENG_STREAM)))
+           (rgb-sp (ffi-read-u64 req 16))
+           (rgb-dev (if (fx= (ffi-read-u32 rgb-sp 16) (cu/VLM_MEM_HOST)) d-rgb (ffi-read-u64 rgb-sp 0)))
+           (hrc (upload-rgb-span eng rgb-sp d-rgb tot-rgb err "siglip_rgb_h2d")))
+      (if (not (fx= hrc 0)) hrc
+        (progn
+          (fill-siglip-cu hs 0 nb)
+          (let ((erc (cu/cu-htod-async (ffi-read-u64 eng (st/D_SIG_CU)) hs (fx* (fx+ nb 1) 4) stream)))
+            (if (not (fx= erc 0))
+              (st/vlm-h2d-fail eng erc "siglip_cu_h2d" err)
+            (let* ((r0 (siglip-patch-loop eng (ffi-read-u64 req 8) 0 nb rgb-dev 0 d-hz d-rs d-pat))
+                   (r1 (if (fx= r0 0) (gm/vlm-gemm-bf16-checked eng d-pat 0 nmax (ffi-read-u64 eng (st/S_PATCH_W)) d-x 0 nmax n n 1152 592 0) r0)))
+              (if (not (fx= r1 0)) (fail-drain eng err r1 "siglip_abort" "SigLIP encode aborted")
+                (progn
+                  (st/vlm-karg-set-u64 eng 0 d-x) (st/vlm-karg-set-u64 eng 1 (ffi-read-u64 eng (st/S_PATCH_B)))
+                  (st/vlm-karg-set-u64 eng 2 (ffi-read-u64 eng (st/S_POS_EMB)))
+                  (st/vlm-karg-set-u32 eng 3 n) (st/vlm-karg-set-u32 eng 4 1152)
+                  (if (not (fx= (st/vlm-klaunch eng (ffi-read-i64 eng (st/ENG_MOD80)) "k_vlm_siglip_add_bias_pos" n 1 1 256 1 1 0) 0))
+                    (fail-drain eng err (cu/VLM_ERR_CUDA) "siglip_abort" "SigLIP encode aborted")
+                    (let ((r2 (siglip-blocks-loop eng 0 nb n nmax d-x d-xn d-qkv d-ao d-mf)))
+                      (if (not (fx= r2 0)) (fail-drain eng err r2 "siglip_abort" "SigLIP encode aborted")
+                        (siglip-map-and-finish eng req out-man err nb n nmax bm d-x d-xn d-mc d-mkv d-mqo out-b)))))))))))))
+
+  ;; Encodes SigLIP-SO400M-384 images through 27 ViT blocks + MAP head (matching vlm_vit_siglip.cuh).
+  (def vlm-run-encode-siglip ((eng int) (req int) (out-man int) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG)))
+           (nb (ffi-read-u32 req 0))
+           (bm (ffi-read-u32 c (st/CFG_MBATCH))))
+      (if (or (fx<= nb 0) (fx> nb bm))
+        (cu/VLM_ERR_BOUNDS)
+        (let ((adm (admit-siglip-media c (ffi-read-u64 req 8) 0 nb 0)))
+          (if (not (fx= (car adm) 0))
+            (car adm)
+            (let* ((tot-rgb (cdr adm))
+                   (rgb-sp (ffi-read-u64 req 16))
+                   (out-sp (ffi-read-u64 req 24))
+                   (out-b (fx* nb 2304))
+                   (r0 (st/vlm-validate-span eng rgb-sp tot-rgb nil err))
+                   (r1
+                     (if (or (not (fx= r0 0)) (= out-sp 0))
+                       r0
+                       (let ((vrc (st/vlm-validate-span eng out-sp out-b t err)))
+                         (cond
+                           ((not (fx= vrc 0)) vrc)
+                           ((st/vlm-spans-overlap rgb-sp tot-rgb out-sp out-b)
+                            (cu/VLM_ERR_INVALID_ARG))
+                           (t (cu/VLM_OK)))))))
+              (if (not (fx= r1 0)) r1
+                (let ((lo (cu/c-calloc 1 112)))
+                  (if (= lo 0) (cu/VLM_ERR_CUDA)
+                    (let* ((ok (and (cu/vlm-as-siglip-layout c lo)
+                                    (<= (ffi-read-u64 lo 104) (ffi-read-u64 eng (fx+ (st/ENG_PLAN) 72)))
+                                    (<= (fx* (fx* nb 729) 8608) (ffi-read-u64 lo 96))))
+                           (rc (if ok (run-siglip-body eng req out-man err nb tot-rgb out-b lo) (cu/VLM_ERR_BOUNDS))))
+                      (cu/c-free lo) rc)))))))))))

@@ -1,0 +1,374 @@
+;;; ext/ml/vlm/vlm_mrope.aln -- Sequence Lookup, Sampling Validation, 3D M-RoPE & NaViT Planners.
+
+(module vlm_mrope
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_state :as st)
+  (export vlm-lookup-seq vlm-write-u32-span vlm-validate-sampling-params
+          vlm-plan-row-mrope vlm-build-navit-plan vlm-build-tile-map
+          vlm-sort-str-list vlm-collect-shards vlm-collect-manifest-shards)
+
+  ;; Looks up a live VlmSeqSlot by VlmSeqHandle*; returns slot pointer or 0.
+  (def vlm-lookup-seq ((eng int) (h int) (allow-faulted bool)) -> int !ffi
+    (if (or (= eng 0) (= h 0) (not (fx= (ffi-read-u32 h 20) 0))) 0
+      (let ((eid (ffi-read-u64 h 0))
+            (sgen (ffi-read-u64 h 8))
+            (sidx (ffi-read-u32 h 16)))
+        (if (or (not (= eid (ffi-read-u64 eng (st/ENG_ID))))
+                (fx< sidx 0) (fx>= sidx (cu/VLM_MAX_SEQS)))
+          0
+          (let ((s (st/vlm-seq-ptr eng sidx)))
+            (if (or (fx= (ffi-read-u32 s (st/SEQ_LIVE)) 0)
+                    (not (= (ffi-read-u64 s (st/SEQ_GEN)) sgen))
+                    (not (= (ffi-read-u64 s (st/SEQ_MGEN)) (ffi-read-u64 eng (st/ENG_MODEL_GEN))))
+                    (and (not allow-faulted) (not (fx= (ffi-read-u32 s (st/SEQ_FAULTED)) 0))))
+              0
+              s))))))
+
+  ;; Writes count u32 elements from host pointer src into HOST or DEVICE VlmBufSpan sp.
+  (def vlm-write-u32-span ((eng int) (sp int) (src int) (count i64) (err int)) -> i64 !ffi
+    (cond
+      ((fx<= count 0) (cu/VLM_OK))
+      ((or (= eng 0) (= sp 0) (= (ffi-read-u64 sp 0) 0) (= src 0))
+       (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "null arg to write_u32_span"))
+      (t
+       (let ((bytes (fx* count 4))
+             (ptr (ffi-read-u64 sp 0))
+             (dom (ffi-read-u32 sp 16)))
+         (cond
+           ((fx= dom (cu/VLM_MEM_HOST))
+            (progn (cu/c-memcpy ptr src bytes) (cu/VLM_OK)))
+           ((fx> bytes (cu/VLM_HOST_STAGE_BYTES))
+            (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "write_u32_span exceeds host staging buffer"))
+           (t
+            (let ((hs (ffi-read-u64 eng (st/ENG_HSTAGE))))
+              (cu/c-memcpy hs src bytes)
+              (st/vlm-htod-drain eng ptr hs bytes "write_u32_span" err))))))))
+
+  ;; Validates binary32 temperature and top_p sampling parameters.
+  (def vlm-validate-sampling-params ((temp-u32 i64) (top-p-u32 i64) (err int)) -> i64 !ffi
+    (if (or (not (cu/vlm-f32-finite? temp-u32)) (not (cu/vlm-f32-finite? top-p-u32)))
+      (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid temperature or top_p")
+      (let ((t-f (cu/vlm-u32->f32 temp-u32))
+            (p-f (cu/vlm-u32->f32 top-p-u32)))
+        (if (or (f64< t-f 0.0) (and (f64> t-f 0.0) (f64< t-f 1e-6)) (not (f64> p-f 0.0)) (f64> p-f 1.0))
+          (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid temperature or top_p")
+          (cu/VLM_OK)))))
+
+  ;; Rounds an f64 value through exact IEEE-754 binary32 (matching volatile float in C++).
+  (def- round-f32 ((x f64)) -> (pair bool f64) !ffi
+    (let ((u (cu/vlm-f32->u32 x)))
+      (cons (cu/vlm-f32-finite? u) (cu/vlm-u32->f32 u))))
+
+  ;; Classifies token id into 0=text, 1=image, 2=video.
+  (def- tok-mod ((eng int) (id i64)) -> i64 !ffi
+    (cond
+      ((fx= id (ffi-read-i32 eng (st/ENG_IMG_TOK))) 1)
+      ((fx= id (ffi-read-i32 eng (st/ENG_VID_TOK))) 2)
+      (t 0)))
+
+  (def- scan-run-end ((eng int) (ids int) (j i64) (s i64) (mod0 i64)) -> i64 !ffi
+    (cond
+      ((fx>= j s) j)
+      ((fx= (tok-mod eng (ffi-read-i32 ids (fx* j 4))) mod0)
+       (scan-run-end eng ids (fx+ j 1) s mod0))
+      (t j)))
+
+  (def- fill-text-mrope ((pos-t int) (pos-h int) (pos-w int) (i i64) (k i64) (rlen i64) (axis i64) (mpos i64)) -> i64 !ffi
+    (if (fx>= k rlen) mpos
+      (let ((p (fx+ axis k))
+            (off (fx* (fx+ i k) 4)))
+        (ffi-write-i32 pos-t off p)
+        (ffi-write-i32 pos-h off p)
+        (ffi-write-i32 pos-w off p)
+        (fill-text-mrope pos-t pos-h pos-w i (fx+ k 1) rlen axis (if (fx> p mpos) p mpos)))))
+
+  (def- fill-vis-w ((pos-t int) (pos-h int) (pos-w int) (scat-buf int) (scat-n int) (tok-base i64)
+                    (i i64) (eoff i64) (k i64) (pt i64) (ph i64) (w i64) (lw i64) (axis i64) (rmax i64)) -> (pair i64 i64) !ffi
+    (if (fx>= w lw) (cons k rmax)
+      (let* ((pw (fx+ axis w))
+             (off (fx* (fx+ i k) 4))
+             (np (ffi-read-i64 scat-n 0))
+             (rm1 (if (fx> pt rmax) pt rmax))
+             (rm2 (if (fx> ph rm1) ph rm1))
+             (rm3 (if (fx> pw rm2) pw rm2)))
+        (ffi-write-i32 pos-t off pt)
+        (ffi-write-i32 pos-h off ph)
+        (ffi-write-i32 pos-w off pw)
+        (ffi-write-i32 scat-buf (fx* np 8) (fx+ tok-base (fx+ i k)))
+        (ffi-write-i32 scat-buf (fx+ (fx* np 8) 4) (fx+ eoff k))
+        (ffi-write-i64 scat-n 0 (fx+ np 1))
+        (fill-vis-w pos-t pos-h pos-w scat-buf scat-n tok-base i eoff (fx+ k 1) pt ph (fx+ w 1) lw axis rm3))))
+
+  (def- fill-vis-h ((pos-t int) (pos-h int) (pos-w int) (scat-buf int) (scat-n int) (tok-base i64)
+                    (i i64) (eoff i64) (k i64) (pt i64) (h i64) (lh i64) (lw i64) (axis i64) (rmax i64)) -> (pair i64 i64) !ffi
+    (if (fx>= h lh) (cons k rmax)
+      (let ((pr (fill-vis-w pos-t pos-h pos-w scat-buf scat-n tok-base i eoff k pt (fx+ axis h) 0 lw axis rmax)))
+        (fill-vis-h pos-t pos-h pos-w scat-buf scat-n tok-base i eoff (car pr) pt (fx+ h 1) lh lw axis (cdr pr)))))
+
+  (def- fill-vis-t ((pos-t int) (pos-h int) (pos-w int) (scat-buf int) (scat-n int) (tok-base i64)
+                    (i i64) (eoff i64) (k i64) (t-idx i64) (gt i64) (lh i64) (lw i64) (axis i64)
+                    (rem i64) (ti-f f64) (rmax i64) (err int)) -> (pair i64 i64) !ffi
+    (if (fx>= t-idx gt) (cons (cu/VLM_OK) rmax)
+      (let* ((tf (round-f32 (f64 t-idx)))
+             (pf (round-f32 (* (cdr tf) ti-f))))
+        (if (or (not (car pf)) (f64< (cdr pf) 0.0) (not (f64< (cdr pf) (f64 (fx+ rem 1)))))
+          (cons (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "video pos_t exceeds remaining RoPE budget") 0)
+          (let* ((pt (fx+ axis (f64->int (cdr pf))))
+                 (pr (fill-vis-h pos-t pos-h pos-w scat-buf scat-n tok-base i eoff k pt 0 lh lw axis rmax)))
+            (fill-vis-t pos-t pos-h pos-w scat-buf scat-n tok-base i eoff (car pr) (fx+ t-idx 1) gt lh lw axis rem ti-f (cdr pr) err))))))
+
+  ;; Validates expected_media[m-idx] against manifest entry me.
+  (def- check-expected-media ((ex int) (me int) (err int)) -> i64 !ffi
+    (let ((mk (ffi-read-u32 me 0))
+          (ex-mk (ffi-read-u32 ex 0)))
+      (if (or (not (fx= (ffi-read-u32 ex 28) 0))
+              (not (fx= ex-mk mk))
+              (not (fx= (ffi-read-u32 ex 4) (ffi-read-u32 me 4)))
+              (not (fx= (ffi-read-u32 ex 8) (ffi-read-u32 me 8)))
+              (not (fx= (ffi-read-u32 ex 12) (ffi-read-u32 me 12)))
+              (and (fx= ex-mk (cu/VLM_MEDIA_VIDEO))
+                   (or (not (cu/vlm-f32-finite? (ffi-read-u32 ex 16)))
+                       (not (fx= (ffi-read-u32 ex 16) (ffi-read-u32 me 16))))))
+        (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "expected_media descriptor mismatch")
+        (cu/VLM_OK))))
+
+  ;; Processes one modality run inside vlm-plan-row-mrope.
+  (def- plan-vis-run ((eng int) (tok-base i64) (i i64) (rlen i64) (mod0 i64) (row int) (man int)
+                      (check-exp bool) (m-idx i64) (axis i64) (pos-t int) (pos-h int) (pos-w int)
+                      (scat-buf int) (scat-n int) (err int)) -> (pair i64 i64) !ffi
+    (let ((mcnt (ffi-read-u32 row 16))
+          (mstart (ffi-read-u32 row 12)))
+      (if (or (= man 0) (fx>= m-idx mcnt))
+        (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "extra modality run in prompt") 0)
+        (let* ((me (+ man (fx+ 24 (fx* (fx+ mstart m-idx) 32))))
+               (ex-arr (ffi-read-u64 row 24))
+               (erc
+                 (cond
+                   ((not check-exp) (cu/VLM_OK))
+                   ((= ex-arr 0)
+                    (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "expected_media required for engine-encoded media rows"))
+                   (t (check-expected-media (+ ex-arr (fx* m-idx 32)) me err)))))
+          (if (not (fx= erc 0)) (cons erc 0)
+            (let* ((want-k (if (fx= mod0 1) (cu/VLM_MEDIA_IMAGE) (cu/VLM_MEDIA_VIDEO)))
+                   (gt (ffi-read-u32 me 4))
+                   (lh (ffi-read-u32 me 8))
+                   (lw (ffi-read-u32 me 12))
+                   (eoff (ffi-read-u32 me 20))
+                   (ecnt (ffi-read-u32 me 24))
+                   (tot-v (ffi-read-u32 man 20))
+                   (prod (cu/vlm-mul3-u64-ok gt lh lw))
+                   (mr (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MROPE))))
+              (cond
+                ((or (not (fx= (ffi-read-u32 me 28) 0)) (not (fx= (ffi-read-u32 me 0) want-k))
+                     (fx<= gt 0) (fx<= lh 0) (fx<= lw 0) (not (fx= ecnt rlen))
+                     (not (car prod)) (not (fx= (cdr prod) rlen))
+                     (fx> eoff tot-v) (fx> ecnt (fx- tot-v eoff)))
+                 (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "modality run length/offset/kind mismatch") 0))
+                ((fx>= axis mr) (cons (cu/VLM_ERR_BOUNDS) 0))
+                (t
+                 (let* ((rem (fx- (fx- mr 1) axis))
+                        (spgt-u (ffi-read-u32 me 16))
+                        (spgt-ok (or (fx= want-k (cu/VLM_MEDIA_IMAGE))
+                                     (and (cu/vlm-f32-finite? spgt-u) (f64> (cu/vlm-u32->f32 spgt-u) 0.0))))
+                        (ti-p (if (fx= want-k (cu/VLM_MEDIA_VIDEO))
+                                (round-f32 (* 2.0 (cu/vlm-u32->f32 spgt-u)))
+                                (cons t 1.0))))
+                   (cond
+                     ((or (fx> (fx- lh 1) rem) (fx> (fx- lw 1) rem)) (cons (cu/VLM_ERR_BOUNDS) 0))
+                     ((not spgt-ok) (cons (cu/VLM_ERR_INVALID_ARG) 0))
+                     ((not (car ti-p)) (cons (cu/VLM_ERR_BOUNDS) 0))
+                     (t (fill-vis-t pos-t pos-h pos-w scat-buf scat-n tok-base i eoff 0 0 gt lh lw axis rem (cdr ti-p) axis err))))))))))))
+
+  (def- plan-row-loop ((eng int) (ids int) (s i64) (tok-base i64) (row int) (man int) (check-exp bool)
+                       (pos-t int) (pos-h int) (pos-w int) (scat-buf int) (scat-n int)
+                       (i i64) (axis i64) (mpos i64) (m-idx i64) (err int)) -> (pair i64 i64) !ffi
+    (if (fx>= i s)
+      (if (not (fx= m-idx (ffi-read-u32 row 16)))
+        (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "unconsumed manifest entries in prompt") 0)
+        (cons (cu/VLM_OK) (fx+ mpos 1)))
+      (let* ((mod0 (tok-mod eng (ffi-read-i32 ids (fx* i 4))))
+             (j (scan-run-end eng ids (fx+ i 1) s mod0))
+             (rlen (fx- j i))
+             (mr (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_MROPE))))
+        (if (fx= mod0 0)
+          (if (or (fx>= axis mr) (fx> rlen (fx- mr axis)))
+            (cons (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "text M-RoPE exceeds max_rope_pos") 0)
+            (let ((mp2 (fill-text-mrope pos-t pos-h pos-w i 0 rlen axis mpos)))
+              (plan-row-loop eng ids s tok-base row man check-exp pos-t pos-h pos-w scat-buf scat-n
+                             j (fx+ axis rlen) mp2 m-idx err)))
+          (let ((vr (plan-vis-run eng tok-base i rlen mod0 row man check-exp m-idx axis
+                                  pos-t pos-h pos-w scat-buf scat-n err)))
+            (if (not (fx= (car vr) 0)) vr
+              (let* ((rmax (cdr vr))
+                     (mp2 (if (fx> rmax mpos) rmax mpos)))
+                (plan-row-loop eng ids s tok-base row man check-exp pos-t pos-h pos-w scat-buf scat-n
+                               j (fx+ rmax 1) mp2 (fx+ m-idx 1) err))))))))
+
+  ;; 1-pass per-row 3D M-RoPE planner matching vlm_mrope_plan.cuh; returns (rc . decode_pos_base).
+  (def vlm-plan-row-mrope ((eng int) (ids int) (s i64) (tok-base i64) (row int) (man int) (check-exp bool)
+                           (pos-t int) (pos-h int) (pos-w int) (scat-buf int) (scat-n int) (err int)) -> (pair i64 i64) !ffi
+    (if (or (= eng 0) (= ids 0) (fx<= s 0) (not (fx= (ffi-read-u32 row 20) 0)))
+      (cons (cu/vlm-set-err err (cu/VLM_ERR_INVALID_ARG) (cu/VLM_DMA_DRAINED) "invalid row args in vlm_plan_row_mrope") 0)
+      (let* ((c (+ eng (st/ENG_CFG)))
+             (mmax (ffi-read-u32 c (st/CFG_MMEDIA)))
+             (mstart (ffi-read-u32 row 12))
+             (mcnt (ffi-read-u32 row 16))
+             (nm (if (= man 0) 0 (ffi-read-u32 man 16))))
+        (if (and (not (= man 0))
+                 (or (fx> nm mmax) (fx> nm (cu/VLM_QWEN_MAX_MEDIA_CAP))
+                     (fx> mstart nm) (fx> mcnt (fx- nm mstart))))
+          (cons (cu/vlm-set-err err (cu/VLM_ERR_BOUNDS) (cu/VLM_DMA_DRAINED) "media manifest slice out of bounds") 0)
+          (plan-row-loop eng ids s tok-base row man check-exp pos-t pos-h pos-w scat-buf scat-n 0 0 0 0 err)))))
+
+  ;; NaViT window bijection, cu_seqlens, cu_win_seqlens, pos_hw_win, and manifest builder.
+  (def- push-raster-hw ((buf int) (cnt i64) (mh i64) (mw i64) (lw i64) (lh i64)) -> i64 !ffi
+    (cond
+      ((fx>= mh lh) cnt)
+      ((fx>= mw lw) (push-raster-hw buf cnt (fx+ mh 1) 0 lw lh))
+      (t
+       (let ((h0 (fx* mh 2)) (w0 (fx* mw 2)))
+         (ffi-write-i32 buf (fx* cnt 4) h0) (ffi-write-i32 buf (fx* (fx+ cnt 1) 4) w0)
+         (ffi-write-i32 buf (fx* (fx+ cnt 2) 4) h0) (ffi-write-i32 buf (fx* (fx+ cnt 3) 4) (fx+ w0 1))
+         (ffi-write-i32 buf (fx* (fx+ cnt 4) 4) (fx+ h0 1)) (ffi-write-i32 buf (fx* (fx+ cnt 5) 4) w0)
+         (ffi-write-i32 buf (fx* (fx+ cnt 6) 4) (fx+ h0 1)) (ffi-write-i32 buf (fx* (fx+ cnt 7) 4) (fx+ w0 1))
+         (push-raster-hw buf (fx+ cnt 8) mh (fx+ mw 1) lw lh)))))
+
+  (def- push-win-cells ((win-buf int) (wn i64) (base-m i64) (t-idx i64) (lh i64) (lw i64)
+                        (wh0 i64) (ww0 i64) (dh i64) (dw i64) (wh i64) (ww i64)) -> i64 !ffi
+    (cond
+      ((fx>= dh wh) wn)
+      ((fx>= dw ww)
+       (push-win-cells win-buf wn base-m t-idx lh lw wh0 ww0 (fx+ dh 1) 0 wh ww))
+      (t
+       (let ((rm (fx+ base-m (fx+ (fx* t-idx (fx* lh lw)) (fx+ (fx* (fx+ wh0 dh) lw) (fx+ ww0 dw))))))
+         (ffi-write-i32 win-buf (fx* wn 4) rm)
+         (push-win-cells win-buf (fx+ wn 1) base-m t-idx lh lw wh0 ww0 dh (fx+ dw 1) wh ww)))))
+
+  (def- push-win-grid ((win-buf int) (cuw-buf int) (st-vec any) (base-m i64) (t-idx i64) (lh i64) (lw i64)
+                       (wh0 i64) (ww0 i64)) -> any !ffi
+    (if (fx>= wh0 lh) st-vec
+      (let ((wh (if (fx< (fx- lh wh0) 4) (fx- lh wh0) 4)))
+        (if (fx>= ww0 lw)
+          (push-win-grid win-buf cuw-buf st-vec base-m t-idx lh lw (fx+ wh0 4) 0)
+          (let* ((ww (if (fx< (fx- lw ww0) 4) (fx- lw ww0) 4))
+                 (wp (fx* 4 (fx* wh ww)))
+                 (wn2 (push-win-cells win-buf (at st-vec 0) base-m t-idx lh lw wh0 ww0 0 0 wh ww))
+                 (cuw-n (at st-vec 1))
+                 (prev (ffi-read-i32 cuw-buf (fx* (fx- cuw-n 1) 4)))
+                 (mw (at st-vec 2)))
+            (ffi-write-i32 cuw-buf (fx* cuw-n 4) (fx+ prev wp))
+            (push-win-grid win-buf cuw-buf (vec wn2 (fx+ cuw-n 1) (if (fx> wp mw) wp mw))
+                           base-m t-idx lh lw wh0 (fx+ ww0 4)))))))
+
+  (def- navit-t-loop ((t-idx i64) (gt i64) (gh i64) (gw i64) (lh i64) (lw i64) (base-m i64)
+                      (win-buf int) (cus-buf int) (cuw-buf int) (ras-buf int) (st-v any)) -> any !ffi
+    (if (fx>= t-idx gt) st-v
+      (let* ((sp (fx* gh gw))
+             (tot-p (fx+ (at st-v 3) sp))
+             (cus-n (at st-v 4))
+             (mf (at st-v 5))
+             (ras-n (push-raster-hw ras-buf (at st-v 6) 0 0 lw lh))
+             (wres (push-win-grid win-buf cuw-buf (vec (at st-v 0) (at st-v 1) (at st-v 2))
+                                  base-m t-idx lh lw 0 0)))
+        (ffi-write-i32 cus-buf (fx* cus-n 4) tot-p)
+        (navit-t-loop (fx+ t-idx 1) gt gh gw lh lw base-m win-buf cus-buf cuw-buf ras-buf
+                      (vec (at wres 0) (at wres 1) (at wres 2) tot-p (fx+ cus-n 1)
+                           (if (fx> sp mf) sp mf) ras-n)))))
+
+  (def- navit-m-loop ((m i64) (nm i64) (media int) (man int) (base-m i64)
+                      (win-buf int) (cus-buf int) (cuw-buf int) (ras-buf int) (st-v any)) -> any !ffi
+    (if (fx>= m nm) st-v
+      (let* ((md (+ media (fx* m 32)))
+             (mk (ffi-read-u32 md 0))
+             (tf (ffi-read-u32 md 20))
+             (teff (if (fx= mk (cu/VLM_MEDIA_IMAGE)) 2 (fx+ tf (fxand tf 1))))
+             (gt (fxshr teff 1))
+             (gh (fx/ (ffi-read-u32 md 12) 14))
+             (gw (fx/ (ffi-read-u32 md 16) 14))
+             (lh (fxshr gh 1))
+             (lw (fxshr gw 1))
+             (mcnt (fx* gt (fx* lh lw)))
+             (me (+ man (fx+ 24 (fx* m 32)))))
+        (ffi-write-i32 me 0 mk)
+        (ffi-write-i32 me 4 gt)
+        (ffi-write-i32 me 8 lh)
+        (ffi-write-i32 me 12 lw)
+        (ffi-write-i32 me 16 (if (fx= mk (cu/VLM_MEDIA_VIDEO)) (ffi-read-u32 md 24) 1065353216))
+        (ffi-write-i32 me 20 base-m)
+        (ffi-write-i32 me 24 mcnt)
+        (ffi-write-i32 me 28 0)
+        (ffi-write-i32 man 20 (fx+ (ffi-read-u32 man 20) mcnt))
+        (let ((nv (navit-t-loop 0 gt gh gw lh lw base-m win-buf cus-buf cuw-buf ras-buf st-v)))
+          (navit-m-loop (fx+ m 1) nm media man (fx+ base-m mcnt) win-buf cus-buf cuw-buf ras-buf nv)))))
+
+  (def- fill-rev-and-pos ((wi i64) (mtot i64) (win-buf int) (rev-buf int) (ras-buf int) (pos-buf int)) -> i64 !ffi
+    (if (fx>= wi mtot) 0
+      (let ((rm (ffi-read-i32 win-buf (fx* wi 4))))
+        (ffi-write-i32 rev-buf (fx* rm 4) wi)
+        (cu/c-memcpy (+ pos-buf (fx* wi 32)) (+ ras-buf (fx* rm 32)) 32)
+        (fill-rev-and-pos (fx+ wi 1) mtot win-buf rev-buf ras-buf pos-buf))))
+
+  ;; Builds NaViT plan into caller-provided buffers; returns #(M_total cus_len cuw_len max_full max_win).
+  (def vlm-build-navit-plan ((nm i64) (media int) (win-buf int) (rev-buf int) (cus-buf int)
+                             (cuw-buf int) (pos-buf int) (ras-buf int) (man int)) -> (vec any) !ffi
+    (cu/c-memset man 0 2072)
+    (ffi-write-i32 man 16 nm)
+    (ffi-write-i32 cus-buf 0 0)
+    (ffi-write-i32 cuw-buf 0 0)
+    (let* ((res (navit-m-loop 0 nm media man 0 win-buf cus-buf cuw-buf ras-buf (vec 0 1 0 0 1 0 0)))
+           (mtot (at res 0)))
+      (fill-rev-and-pos 0 mtot win-buf rev-buf ras-buf pos-buf)
+      (vec mtot (at res 4) (at res 1) (at res 5) (at res 2))))
+
+  ;; Builds compact tile-to-segment map from cu_seqlens[0..nseq]; returns total tile count.
+  (def- push-tiles-seg ((out int) (tn i64) (s i64) (t i64) (nt i64)) -> i64 !ffi
+    (if (fx>= t nt) tn
+      (progn
+        (ffi-write-i32 out (fx* tn 4) (fxor (fxshl s 16) t))
+        (push-tiles-seg out (fx+ tn 1) s (fx+ t 1) nt))))
+
+  (def- build-tiles-go ((cu-buf int) (s i64) (nseq i64) (out int) (tn i64)) -> i64 !ffi
+    (if (fx>= s nseq) tn
+      (let* ((len-s (fx- (ffi-read-i32 cu-buf (fx* (fx+ s 1) 4)) (ffi-read-i32 cu-buf (fx* s 4))))
+             (nt (fx/ (fx+ len-s 127) 128)))
+        (build-tiles-go cu-buf (fx+ s 1) nseq out (push-tiles-seg out tn s 0 nt)))))
+
+  (def vlm-build-tile-map ((cu-buf int) (cu-len i64) (out int)) -> i64 !ffi
+    (if (fx<= cu-len 1) 0 (build-tiles-go cu-buf 0 (fx- cu-len 1) out 0)))
+
+  ;; Returns true iff string a is lexicographically <= string b.
+  (def- str-le? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond ((fx>= i na) t) ((fx>= i nb) nil)
+          ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil)
+          (t (str-le? a b (fx+ i 1) na nb))))
+
+  ;; Merges two lexicographically sorted string lists in O(n) time.
+  (def- merge-str-lists ((a (list str)) (b (list str))) -> (list str)
+    (cond ((null a) b) ((null b) a)
+          ((str-le? (car a) (car b) 0 (len (car a)) (len (car b))) (cons (car a) (merge-str-lists (cdr a) b)))
+          (t (cons (car b) (merge-str-lists a (cdr b))))))
+
+  ;; Splits list xs into two halves for O(n log n) merge sort.
+  (def- split-str-list ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (if (null xs) (cons a b) (split-str-list (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts a list of shard path strings in O(n log n) lexicographic order.
+  (def vlm-sort-str-list ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-str-list xs '() '())))
+        (merge-str-lists (vlm-sort-str-list (car sp)) (vlm-sort-str-list (cdr sp))))))
+
+  ;; Collects all *.safetensors file paths inside open DIR* dp.
+  (def vlm-collect-shards ((dp int) (dir str) (acc (list str))) -> (list str) !ffi
+    (let ((de (cu/c-readdir dp)))
+      (if (= de 0) acc
+        (let* ((nm (cu/c-cstr->str (+ de 19))) (n (len nm))
+               (is-st (and (fx> n 12) (equal (sub nm (fx- n 12) n) ".safetensors"))))
+          (vlm-collect-shards dp dir (if is-st (cons (cat dir "/" nm) acc) acc))))))
+
+  ;; Builds (list str) of shard paths from VlmWeightManifest; returns (ok . list).
+  (def vlm-collect-manifest-shards ((arr int) (i i64) (acc (list str))) -> (pair bool (list str)) !ffi
+    (if (fx< i 0) (cons t acc)
+      (let ((p (ffi-read-u64 arr (fx* i 8))))
+        (if (or (= p 0) (fx= (cu/c-strlen p) 0)) (cons nil '())
+          (vlm-collect-manifest-shards arr (fx- i 1) (cons (cu/c-cstr->str p) acc)))))))
