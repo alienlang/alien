@@ -254,7 +254,7 @@ Shell commands:
 - **Crash recovery & bounds:**
   - Replay accepts a valid contiguous prefix plus at most one torn tail sector with a zero suffix (or a torn superblock if all record sectors are zero) without altering disk bytes; the next put repairs it.
   - Bad superblocks on used volumes, malformed checksum-valid records, or nonempty sectors past a hole fail closed. Uncertain writes latch `fs write-failed`; device loss after replay enters `fs cached: device unavailable`. `SYS_FS_LIST` pages live keys from cursor 0 (no compaction).
-- **Companion pure VFS (`lib/os_vfs.aln`):** Runs under `--caps none` with overflow-safe quotas, `y/os-ctr-next`, `os-vfs-immutable-p`, single-pass `segs-scan`, exact order-independent `max-dir < min-len` ancestor-skip, affine FBIP map builds, and `map-fold`.
+- **Companion pure VFS ([`lib/os_vfs.aln`](../lib/os_vfs.aln)):** Runs under `--caps none` with overflow-safe quotas, `y/os-ctr-next`, `os-vfs-immutable-p`, single-pass `segs-scan`, exact order-independent `max-dir < min-len` ancestor-skip, affine FBIP map builds, and `map-fold`.
 
 ---
 
@@ -321,7 +321,7 @@ Both `kvm_boot` and the standalone harness validate the private RAM checkpoint a
   - Standalone `warm_kvm_bench` ready reset to `ps`: **134.1–136.1 µs** (vs `linux_posix_spawn` **190.3 µs**)
   - Integrated `kvm_boot` ready reset: **52.6–53.1 µs**
   - Integrated `kvm_boot` pre-banner to banner / ready reset to `ps`: **170.4–174.8 µs** / **189.0 µs**
-  - These local runs leave committed `boot_results.json` and `bench/alien_os/warm_kvm/results.json` untouched; the E2E suite checks samples, metadata, and witnesses rather than host-dependent thresholds.
+  - These local runs leave committed `boot_results.json` and [`bench/alien_os/warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json) untouched; the E2E suite checks samples, metadata, and witnesses rather than host-dependent thresholds.
 
 ### Ring-3 syscall and moved-page workloads (`--bench-user`)
 
