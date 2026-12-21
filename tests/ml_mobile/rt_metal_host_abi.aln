@@ -13,6 +13,8 @@
     wb-model-size wb-has-msl wb-is-darwin wb-sec-info wb-model-set wb-model-get
     leaf-str-op leaf-str-copy leaf-ftz-valid leaf-entry-valid leaf-lookup-op
     leaf-prefix-budget leaf-plan-meta leaf-plan-scan leaf-plan-env leaf-init-check-bufs
+    e3-strcmp e3-fp-over e3-fill-stats e3-argmax-f32 e3-ftz-probe e3-c2-mul e3-prep-am
+    e3-prims-probe e3-buf-view e3-ten-view e3-op-p1 e3-op-p2 e3-logits-args e3-fill-probe
     set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
@@ -73,6 +75,27 @@
   (extern-c c-leaf-plan-env "ampk_mtl_plan_env" ((e c-ptr) (el i64) (io c-ptr) (il i64) (d c-ptr) (dl i64)) -> i64)
   (extern-c c-leaf-init-check-bufs "ampk_mtl_init_check_bufs"
             ((t c-ptr) (tl i64) (l c-ptr) (ll i64) (r5 i64) (mb i64)) -> i64)
+  (extern-c c-e3-strcmp "ampk_mtl_e3_strcmp" ((a c-ptr) (b c-ptr)) -> i64)
+  (extern-c c-e3-fp-over "ampk_mtl_e3_fp_over_limit" ((al i64) (mw i64) (fb i64) (fa i64)) -> i64)
+  (extern-c c-e3-fill-stats "ampk_mtl_e3_fill_stats_hdr"
+            ((st c-ptr) (sl i64) (qe c-ptr) (ql i64) (io c-ptr) (il i64)) -> i64)
+  (extern-c c-e3-argmax-f32 "ampk_mtl_e3_argmax_f32_bits"
+            ((lg c-ptr) (ll i64) (o c-ptr) (ol i64) (v i64)) -> i64)
+  (extern-c c-e3-ftz-probe "ampk_mtl_e3_verify_ftz_probe" ((qe c-ptr) (ql i64) (ou c-ptr) (ol i64)) -> i64)
+  (extern-c c-e3-c2-mul "ampk_mtl_e3_verify_class2_mul" ((qe c-ptr) (ql i64) (gb i64)) -> i64)
+  (extern-c c-e3-prep-am "ampk_mtl_e3_prep_argmax_probe"
+            ((lg c-ptr) (ll i64) (o c-ptr) (ol i64) (c i64) (m i64)) -> i64)
+  (extern-c c-e3-prims-probe "ampk_mtl_e3_verify_prims_probe" ((ib c-ptr) (il i64) (ou c-ptr) (ol i64)) -> i64)
+  (extern-c c-e3-buf-view "ampk_mtl_e3_resolve_buf_view"
+            ((v c-ptr) (vl i64) (m c-ptr) (ml i64) (io c-ptr) (il i64)) -> i64)
+  (extern-c c-e3-ten-view "ampk_mtl_e3_resolve_ten_view"
+            ((v c-ptr) (vl i64) (t c-ptr) (tl i64) (io c-ptr) (il i64)) -> i64)
+  (extern-c c-e3-op-p1 "ampk_mtl_e3_op_pass1"
+            ((v c-ptr) (vl i64) (m c-ptr) (ml i64) (d c-ptr) (dl i64)) -> i64)
+  (extern-c c-e3-op-p2 "ampk_mtl_e3_op_pass2"
+            ((v c-ptr) (vl i64) (t c-ptr) (tl i64) (d c-ptr) (dl i64)) -> i64)
+  (extern-c c-e3-logits-args "ampk_mtl_e3_build_logits_args" ((in c-ptr) (il i64) (o c-ptr) (ol i64)) -> i64)
+  (extern-c c-e3-fill-probe "ampk_mtl_e3_fill_probe_buf" ((wb c-ptr) (wl i64) (m i64)) -> i64)
 
   ;; AMPK_OK status code.
   (def k-ok () -> i64 0)
@@ -223,6 +246,21 @@
     (c-leaf-plan-env e el io il d dl))
   (def leaf-init-check-bufs ((t int) (tl i64) (l int) (ll i64) (r5 int) (mb int)) -> i64 (!ffi)
     (c-leaf-init-check-bufs t tl l ll r5 mb))
+  (def e3-strcmp ((a int) (b int)) -> i64 (!ffi) (c-e3-strcmp a b))
+  (def e3-fp-over ((al int) (mw int) (fb int) (fa int)) -> i64 (!ffi) (c-e3-fp-over al mw fb fa))
+  (def e3-fill-stats ((st int) (sl i64) (qe int) (ql i64) (io int) (il i64)) -> i64 (!ffi)
+    (c-e3-fill-stats st sl qe ql io il))
+  (def e3-argmax-f32 ((lg int) (ll i64) (o int) (ol i64) (v i64)) -> i64 (!ffi) (c-e3-argmax-f32 lg ll o ol v))
+  (def e3-ftz-probe ((qe int) (ql i64) (ou int) (ol i64)) -> i64 (!ffi) (c-e3-ftz-probe qe ql ou ol))
+  (def e3-c2-mul ((qe int) (ql i64) (gb i64)) -> i64 (!ffi) (c-e3-c2-mul qe ql gb))
+  (def e3-prep-am ((lg int) (ll i64) (o int) (ol i64) (c i64) (m i64)) -> i64 (!ffi) (c-e3-prep-am lg ll o ol c m))
+  (def e3-prims-probe ((ib int) (il i64) (ou int) (ol i64)) -> i64 (!ffi) (c-e3-prims-probe ib il ou ol))
+  (def e3-buf-view ((v int) (vl i64) (m int) (ml i64) (io int) (il i64)) -> i64 (!ffi) (c-e3-buf-view v vl m ml io il))
+  (def e3-ten-view ((v int) (vl i64) (t int) (tl i64) (io int) (il i64)) -> i64 (!ffi) (c-e3-ten-view v vl t tl io il))
+  (def e3-op-p1 ((v int) (vl i64) (m int) (ml i64) (d int) (dl i64)) -> i64 (!ffi) (c-e3-op-p1 v vl m ml d dl))
+  (def e3-op-p2 ((v int) (vl i64) (t int) (tl i64) (d int) (dl i64)) -> i64 (!ffi) (c-e3-op-p2 v vl t tl d dl))
+  (def e3-logits-args ((in int) (il i64) (o int) (ol i64)) -> i64 (!ffi) (c-e3-logits-args in il o ol))
+  (def e3-fill-probe ((wb int) (wl i64) (m i64)) -> i64 (!ffi) (c-e3-fill-probe wb wl m))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
   ;; Validate qualification table tab of cnt entries for prefix/profile invariants.

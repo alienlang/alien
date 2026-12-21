@@ -272,18 +272,30 @@ static void tensor_view_info(const uint8_t *v, const uint8_t *ts, uint32_t *dt, 
     *is_whole = (*layout != AMPK_LAYOUT_GGUF) || (ampk_le64(v + AMPK_V_OFFSET) == 0u && *vrows == trows);
 }
 
-static void set_slot(op_desc *d, uint32_t idx, uint32_t vid, uint8_t acc, uint8_t src, uint8_t rep, int8_t inpl,
-                     uint32_t r1, uint32_t rN, uint32_t rb, uint8_t req_role) {
-    d->s[idx].vid = vid;
-    d->s[idx].acc = acc;
-    d->s[idx].src = src;
-    d->s[idx].rep = rep;
-    d->s[idx].inplace = inpl;
-    d->s[idx].rows1 = r1;
-    d->s[idx].rowsN = rN;
-    d->s[idx].row_bytes = rb;
-    d->s[idx].req_role = req_role;
+_Static_assert(AMPK_OP_SLOTS <= 8u && ACC_RW <= 3u && SRC_TEN_SLICE <= 3u &&
+               AMPK_REP_A8_256 < 16u && AMPK_ROLE_MAX < 32u,
+               "set_slot_p packed metadata bitfield bounds");
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void set_slot_p(op_desc *d, uint32_t vid, uint32_t r1, uint32_t rN, uint32_t rb, uint32_t meta) {
+    slot_spec *sp = &d->s[meta & 7u];
+    sp->vid = vid;
+    sp->acc = (uint8_t)((meta >> 3) & 3u);
+    sp->src = (uint8_t)((meta >> 5) & 3u);
+    sp->rep = (uint8_t)((meta >> 7) & 15u);
+    sp->inplace = (int8_t)((int)((meta >> 11) & 15u) - 1);
+    sp->req_role = (uint8_t)((meta >> 15) & 31u);
+    sp->rows1 = r1;
+    sp->rowsN = rN;
+    sp->row_bytes = rb;
 }
+#define set_slot(d, idx, vid, acc, src, rep, inpl, r1, rN, rb, req_role) \
+    set_slot_p((d), (vid), (r1), (rN), (rb), \
+               ((uint32_t)(idx) & 7u) | (((uint32_t)(acc) & 3u) << 3) | (((uint32_t)(src) & 3u) << 5) | \
+               (((uint32_t)(rep) & 15u) << 7) | (((uint32_t)((int)(inpl) + 1) & 15u) << 11) | \
+               (((uint32_t)(req_role) & 31u) << 15))
 
 static int check_f32_vec_ten(const uint8_t *v, const uint8_t *ts, uint32_t w) {
     if (!view_is_tensor(v)) return 0;

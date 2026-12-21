@@ -190,9 +190,10 @@
       (progn (print (s/trim (at r 1))) 0)
       (progn (print-err (cat "[FAIL] manifest: " (cat (at r 1) (at r 2)))) 1))))
 
-;; The pure suite: every lib/ml_mobile module and bench/ml_mobile/bench_*.aln builds with --strict-types --caps none.
+;; The pure suite: every lib/ml_mobile module, Wave E3 flat freestanding leaves, and bench/ml_mobile/bench_*.aln.
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
-  (let* ((lib-mods (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln"))
+  (let* ((lib-mods (append (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln")
+                           (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln")))
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
     (pure-loop (append lib-mods bench-mods) dir 0)))
 
@@ -212,8 +213,10 @@
     (let* ((m (car mods))
            (is-open (equal m "lib/ml_mobile/open_native.aln"))
            (is-mtl (equal m "lib/ml_mobile/metal_native.aln"))
+           (is-h3 (equal m "lib/ml_mobile_host_native.aln"))
+           (is-m3 (equal m "lib/ml_mobile_metal_native.aln"))
            (caps (cond
-                   ((or is-open is-mtl) "strict-unpriv")
+                   ((or is-open is-mtl is-h3 is-m3) "strict-unpriv")
                    ((equal m "lib/ml_mobile/rt.aln") "ffi")
                    ((or (equal m "lib/ml_mobile/pack_io_common.aln")
                         (equal m "lib/ml_mobile/gguf_pack_io.aln")
@@ -233,6 +236,18 @@
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                     "--src" m "--quoted-def" "xa-mlm-metal-meta-src"
                                     "--visibility" "hidden" "--out" (cat dir "/metal_meta_native.o")) ""))
+                (is-h3
+                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--src" m "--quoted-def" "xa-mlm-host-e3-src"
+                                    "--visibility" "hidden" "--out" (cat dir "/host_e3_native.o")) ""))
+                (is-m3
+                 (let ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                              "--src" m "--quoted-def" "xa-mlm-metal-e3-meta-src"
+                                              "--visibility" "hidden" "--out" (cat dir "/metal_e3_native.o")) "")))
+                   (if (not (fx= (at r1 0) 0)) r1
+                     (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                        "--src" m "--quoted-def" "xa-mlm-metal-e3-apple-src"
+                                        "--visibility" "hidden" "--out" (cat dir "/metal_apple_e3_native.o")) ""))))
                 (t (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
                                       "--file" m "--lib" "--out-obj" out) "")))))
       (if (fx= (at r 0) 0)
@@ -243,7 +258,8 @@
 (def- run-fmt () -> i64 (!io !fs-ro !exec)
   (if (not (sh/exec-p "build/alien-fmt"))
     (progn (print "[SKIP] alien-fmt --check: build/alien-fmt not found") 0)
-    (let* ((files (with-suffix (walk-dirs (owned-dirs)) ".aln"))
+    (let* ((files (append (with-suffix (walk-dirs (owned-dirs)) ".aln")
+                          (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln")))
            (r (sh/exec-cmd (cons "build/alien-fmt" (cons "--check" files)) "")))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln files"))) 0)
@@ -445,7 +461,9 @@
          (lines (s/split-lines text))
          (c (or (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")
                 (s/ends-with path ".cpp") (s/ends-with path ".metal")))
-         (fn-cap (or c (and (s/ends-with path ".aln") (not (s/starts-with path "lib/")))))
+         (fn-cap (or c (and (s/ends-with path ".aln")
+                            (or (not (s/starts-with path "lib/"))
+                                (s/starts-with path "lib/ml_mobile_")))))
          (lf (cond
                ((not fn-cap) (cons 0 0))
                (c (c-measure text))
@@ -511,7 +529,8 @@
 ;; failure count.
 (def- run-size ((dir str)) -> i64 (!io !fs !fs-ro)
   (let* ((canary-fails (size-canaries dir))
-         (files (walk-dirs (owned-dirs)))
+         (files (append (list "lib/ml_mobile_host_native.aln" "lib/ml_mobile_metal_native.aln")
+                        (walk-dirs (owned-dirs))))
          (srcs (append (with-suffix files ".aln") (append (with-suffix files ".c") (append (with-suffix files ".h")
                        (append (with-suffix files ".m") (append (with-suffix files ".cpp") (with-suffix files ".metal")))))))
          (fails (fx+ canary-fails (size-loop srcs 0))))
