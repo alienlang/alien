@@ -41,7 +41,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="docs/ALIEN-SERVE.md">AlienServe</a> · <a href="docs/ALIEN-EMBED.md">AlienEmbed</a> · <a href="docs/ALIEN-FSM.md">AlienFSM</a> · <a href="docs/ALIEN-VLM.md">AlienVLM</a> · <a href="docs/ALIEN-DIFFUSION.md">AlienDiffusion</a> · <a href="docs/ALIEN-MOE-DESIGN.md">AlienMoE</a> · <a href="docs/RECSYS.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>1,070</strong> public Lean proofs.
+      • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>1,167</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -157,7 +157,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static verification hazards (vs **146** Rust, **342** Go, **968** C11), cutting Lean 4 proof effort by **5.1x** fewer handwritten lines and **53x** fewer manual hypotheses than C11 ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification))
   - **247-module** compiler (**227** core + **20** ACR) targeting **[12 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,313 modules across 147+ benchmark suites):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,333 modules across 147+ benchmark suites):**
   - **Overall ([`stdlib_summary.json`](bench/stdlib_summary.json)):** **2.20x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`), **2.34x** C `-O3`, **2.46x** Rust `-O`, **3.84x** Go, **8.13x** Node V8, and **36.8x** Python / NumPy / SciPy.
   - **Cryptography ([Guide](docs/CRYPTOGRAPHY.md) · [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs and **1,446** public Lean 4 proofs (**1.56x** geomean over OpenSSL `3.5.9`, **2.00x** over Go `1.27`; *not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
   - **Media & Image Codecs ([Guide](docs/MEDIA-GUIDE.md) · [Live Studio](https://alienlang.github.io/alien/media/)):** Pure PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera stages (`192.8 KiB` gz Wasm32, **128** public Lean 4 proofs), sweeping **`28/28 #1`** at **1.23x-1.88x** over `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`.
@@ -316,7 +316,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **1.09x-7.98x** faster across `120/120` matched Genoa CPU LLM cells (`16/16` `Q4_G32` at **1.58x-6.25x**), plus **1.2x-2.7x** faster CPU RecSys (`39/39`), MiniGPT training, GPT-2 decode, and GEMM than PyTorch oneDNN/`torch.compile`.
 - **Direct Pure-Alien GPU Backends & Formal Safety ([Design](docs/ALIEN-P1B-PURE-ALN-DESIGN.md) · [Verification](docs/ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates)):**
   - Pure `nn`, higher-order `autograd`, Metal/Vulkan, and **1,400+** zero-spill direct `.aln -> PTX` kernels across `sm_80`/`sm_90a`/`sm_103` with zero `torch.compile` warmup (beating PyTorch eager & `torch.compile` across A100/H100 inference, RecSys, and Hopper microkernels; [`A100`](bench/ml/results_a100_pr1_ops.json) · [`H100`](bench/ml/results_h100_pr1_ops.json) · [`Hopper`](bench/ml/results_hopper_soc_dual_arch_oss.json)).
-  - **1,070** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
+  - **1,167** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
