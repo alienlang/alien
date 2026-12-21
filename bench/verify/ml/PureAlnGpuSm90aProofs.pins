@@ -1,0 +1,53 @@
+;;; bench/verify/ml/PureAlnGpuSm90aProofs.pins -- Model pin for PureAlnGpuSm90aProofs.lean
+;;; Pins the Lean 4 toolchain version (compatible with Lean 4.36.0+ / 4.37.1),
+;;; the SHA-256 of the entire normalized LF contents of
+;;; `bench/verify/ml/PureAlnGpuSm90aProofs.lean` (stored under `prefix-sha256` for schema
+;;; compatibility with `MlMobileLayoutProofs.pins` and `AlienWebWave7Safety.pins`),
+;;; live constants matching `lib/gpu_verify_sm90a.aln` and `lib/gpu_bank_sm90a.aln`, and
+;;; model constants checked against the Lean source text by
+;;; `tests/ml/pure_aln_gpu_sm90a_bridge_test.aln`.
+;;; Update only in a reviewed diff.
+
+(pure-aln-gpu-sm90a-pin
+  ;; Lean 4.36.0+ (matches repo lean-toolchain)
+  (lean-version "4.36.0")
+  (prefix-sha256 "a1a17fd94c79cafad25bd36097461cde57ac786072ec216ef7edea5029173683")
+  (lean-file "bench/verify/ml/PureAlnGpuSm90aProofs.lean")
+  (vector-harness "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln")
+  (pinned-constants
+    (sm90a-target-code 4)
+    (wgmma-n-min 8)
+    (wgmma-n-max 256)
+    (wgmma-n-step 8)
+    (wgmma-desc-addr-limit 262144)
+    (wgmma-max-wait-group 7)
+    (sm90a-min-ptx-isa-base 80)
+    (sm90a-min-ptx-isa-fp8-tma 85)
+    (hopper-subp-regs 16384)
+    (hopper-subp-count 4)
+    (hopper-sm-regs-total 65536)
+    (hopper-max-ctas-per-sm 32)
+    (hopper-max-warps-per-sm 64)
+    (hopper-max-threads-per-cta 1024)
+    (hopper-warpgroup-threads 128)
+    (setmaxnreg-min 24)
+    (setmaxnreg-max 256)
+    (setmaxnreg-step 8)
+    (max-barrier-id 16)
+    (full-warp-mask 4294967295)
+    (tma-rank-min 1)
+    (tma-rank-max 5)
+    (hopper-smem-optin-max 232448)
+    (v1-route-tier-count 5)
+    (max-i64-extent 9223372036854775807))
+  (model-constants
+    (sm90a-target-code 4 "def sm90aTargetCode : Nat := 4")
+    (hopper-subp-regs 16384 "def hopperSubpRegs : Nat := 16384")
+    (hopper-max-ctas-per-sm 32 "def hopperMaxCtasPerSm : Nat := 32")
+    (hopper-max-warps-per-sm 64 "def hopperMaxWarpsPerSm : Nat := 64")
+    (hopper-smem-optin-max 232448 "def hopperSmemOptinMax : Nat := 232448")
+    (wgmma-desc-addr-limit 262144 "def wgmmaDescAddrLimit : Nat := 262144")
+    (wgmma-max-wait-group 7 "def wgmmaMaxWaitGroup : Nat := 7")
+    (max-barrier-id 16 "def maxBarrierId : Nat := 16")
+    (full-warp-mask 4294967295 "def fullWarpMask : Nat := 4294967295")
+    (max-i64-extent 9223372036854775807 "def maxI64Extent : Nat := 9223372036854775807")))

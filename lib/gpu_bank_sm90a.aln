@@ -1,0 +1,354 @@
+;;; lib/gpu_bank_sm90a.aln -- Hopper sm_90a 4-subpartition occupancy, swizzle bijection, & 32-bank SMEM analyzer.
+;;;
+;;; 100% pure (--caps none). Provides exact Hopper (sm_90a) hardware constants, 4-subpartition register
+;;; residency and PAG-2 occupancy inequalities, 16-byte atom swizzle modes (none, sw32, sw64, sw128),
+;;; bijection verification, 32-bank conflict degree computation, and sm_90a GirKernel bank analysis.
+
+(module gpu_bank_sm90a
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_verify_v2 :as gv2)
+  (import ml.gpu_bank_check :as gbc)
+  (export hopper-max-smem-optin
+          hopper-regs-per-subp
+          hopper-subpartitions
+          hopper-regs-per-warp
+          hopper-ctas-per-sm
+          verify-hopper-4subp-occupancy-p
+          hopper-swizzle-code
+          hopper-swizzle-atom
+          verify-hopper-swizzle-bijection-p
+          hopper-smem-bank-conflict-degree
+          analyze-sm90a-kernel-banks
+          parse-canon-uint
+          wgmma-acc-ty-ok-p
+          wgmma-rs-a-ty-ok-p
+          wgmma-elem-bytes
+          wgmma-tile-bytes)
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Returns Hopper sm_90a maximum opt-in shared memory capacity in bytes (227 KiB = 232448 B).
+  (def hopper-max-smem-optin () -> i64
+    232448)
+
+  ;; Returns Hopper sm_90a 32-bit register file capacity per SM subpartition (16384 registers).
+  (def hopper-regs-per-subp () -> i64
+    16384)
+
+  ;; Returns the number of register-file subpartitions per Hopper sm_90a SM (4).
+  (def hopper-subpartitions () -> i64
+    4)
+
+  ;; Computes exact Hopper 256-register-granularity warp register allocation, or 0 for invalid r-actual.
+  (def hopper-regs-per-warp ((r-actual i64)) -> i64
+    (if (or (fx<= r-actual 0) (fx> r-actual 256))
+      0
+      (let ((raw (fx* (fx/ (fx+ (fx* r-actual 32) 255) 256) 256)))
+        (if (fx< raw 256) 256 raw))))
+
+  ;; Computes exact Hopper sm_90a CTAs/SM residency under 4-subpartition register, warp, and CTA caps.
+  (def hopper-ctas-per-sm ((r-actual i64) (n-threads i64)) -> i64
+    (if (or (fx<= r-actual 0) (fx> r-actual 256) (fx<= n-threads 0) (fx> n-threads 1024))
+      0
+      (let* ((rpw (hopper-regs-per-warp r-actual))
+             (wpb (fx/ (fx+ n-threads 31) 32))
+             (wps (fx/ (hopper-regs-per-subp) rpw))
+             (reg-ctas (fx/ (fx* wps (hopper-subpartitions)) wpb))
+             (warp-ctas (fx/ 64 wpb)))
+        (imin 32 (imin reg-ctas warp-ctas)))))
+
+  ;; Validates a non-zero Hopper setmaxnreg register target: in [24, 256] and a multiple of 8.
+  (def- valid-reg-target-p ((r i64)) -> bool
+    (and (fx>= r 24) (fx<= r 256) (fx= (fxand r 7) 0)))
+
+  ;; Enforces all 4 PAG-2 Hopper 4-subpartition occupancy and setmaxnreg initial-register inequalities.
+  (def verify-hopper-4subp-occupancy-p ((r-actual i64) (r-min-req i64) (n-threads i64)
+                                       (min-ctas i64) (max-init-dec i64) (min-init-inc i64)) -> bool
+    (and (fx> r-actual 0)
+         (fx<= r-actual 256)
+         (fx> r-min-req 0)
+         (fx> n-threads 0)
+         (fx<= n-threads 1024)
+         (fx>= min-ctas 0)
+         (fx>= max-init-dec 0)
+         (fx>= min-init-inc 0)
+         (fx>= r-actual r-min-req)
+         (fx>= (hopper-ctas-per-sm r-actual n-threads) (imax 1 min-ctas))
+         (or (fx= max-init-dec 0) (and (valid-reg-target-p max-init-dec) (fx<= max-init-dec r-actual)))
+         (or (fx= min-init-inc 0) (and (valid-reg-target-p min-init-inc) (fx<= r-actual min-init-inc)))))
+
+  ;; Encodes a Hopper GMMA/TMA shared-memory swizzle mode symbol to its descriptor code, or -1 if invalid.
+  (def hopper-swizzle-code ((mode sym)) -> i64
+    (cond
+      ((eq mode 'none) 0)
+      ((eq mode 'sw128) 1)
+      ((eq mode 'sw64) 2)
+      ((eq mode 'sw32) 3)
+      (t -1)))
+
+  ;; Returns the atom-column swizzle period for a valid Hopper swizzle mode, or 0 if invalid.
+  (def- swizzle-period ((mode sym)) -> i64
+    (cond
+      ((eq mode 'none) 1)
+      ((eq mode 'sw32) 2)
+      ((eq mode 'sw64) 4)
+      ((eq mode 'sw128) 8)
+      (t 0)))
+
+  ;; Applies Hopper 16-byte atom column swizzling for (mode, row, atom-col), returning -1 on invalid inputs.
+  (def hopper-swizzle-atom ((mode sym) (row i64) (atom-col i64)) -> i64
+    (cond
+      ((or (fx< row 0) (fx< atom-col 0)) -1)
+      ((eq mode 'none) atom-col)
+      ((eq mode 'sw32) (fxxor atom-col (fxand row 1)))
+      ((eq mode 'sw64) (fxxor atom-col (fxand row 3)))
+      ((eq mode 'sw128) (fxxor atom-col (fxand row 7)))
+      (t -1)))
+
+  ;; Scans rows [r, lim) x cols [c, cols) verifying swizzle injectivity with one timestamped seen vector.
+  (def- swizzle-scan ((mode sym) (r i64) (c i64) (lim i64) (cols i64) (seen !i64-vec)) -> bool
+    (cond
+      ((fx>= r lim) t)
+      ((fx>= c cols) (swizzle-scan mode (fx+ r 1) 0 lim cols seen))
+      (t (let ((dst (hopper-swizzle-atom mode r c))
+               (stamp (fx+ r 1)))
+           (if (or (fx< dst 0) (fx>= dst cols) (fx= (i64-vec-ref seen dst) stamp))
+             nil
+             (swizzle-scan mode r (fx+ c 1) lim cols (put seen dst stamp)))))))
+
+  ;; Verifies that Hopper swizzle mode is a bijection on every row of a rows x cols atom tile.
+  (def verify-hopper-swizzle-bijection-p ((mode sym) (rows i64) (cols i64)) -> bool
+    (let ((per (swizzle-period mode)))
+      (if (or (fx<= per 0) (fx<= rows 0) (fx<= cols 0) (not (fx= (fxmod cols per) 0)))
+        nil
+        (let* ((row-lim (if (<= (* rows cols) 65536) rows (imin rows per)))
+               (col-lim (if (<= cols 65536) cols per))
+               ((seen !i64-vec) (i64-vec-make col-lim 0)))
+          (swizzle-scan mode 0 0 row-lim col-lim seen)))))
+
+  ;; Returns the Hopper swizzle XOR bitmask for a valid swizzle mode (0=none, 1=sw32, 3=sw64, 7=sw128), or -1.
+  (def- swizzle-mask ((mode sym)) -> i64
+    (cond
+      ((eq mode 'none) 0)
+      ((eq mode 'sw32) 1)
+      ((eq mode 'sw64) 3)
+      ((eq mode 'sw128) 7)
+      (t -1)))
+
+  ;; Returns t iff elem-bytes is a legal Hopper shared-memory access width (1, 2, 4, 8, or 16 bytes).
+  (def- valid-elem-bytes-p ((elem-bytes i64)) -> bool
+    (or (fx= elem-bytes 1) (fx= elem-bytes 2) (fx= elem-bytes 4) (fx= elem-bytes 8) (fx= elem-bytes 16)))
+
+  ;; Computes the swizzled physical 4-byte word index for logical word-idx under Hopper swizzle mask.
+  (def- swizzle-phys-word ((mask i64) (word-idx any)) -> any
+    (let* ((byte-addr (* word-idx 4))
+           (atom-idx (/ byte-addr 16))
+           (in-atom-w (mod word-idx 4))
+           (sw-bits (fxand (mod (/ byte-addr 128) 8) mask))
+           (atom-lo (mod atom-idx 8))
+           (sw-atom (+ (- atom-idx atom-lo) (fxxor atom-lo sw-bits))))
+      (+ (* sw-atom 4) in-atom-w)))
+
+  ;; Computes the maximum entry across the 32 shared-memory bank counters in hist.
+  (def- bank-hist-max ((hist i64-vec) (b i64) (cur i64)) -> i64
+    (if (fx>= b 32)
+      cur
+      (bank-hist-max hist (fx+ b 1) (imax cur (i64-vec-ref hist b)))))
+
+  ;; Accumulates distinct swizzled 4-byte word bank hits for one 128B transaction slice [lane..lane-hi).
+  (def- hopper-tx-lanes ((mask i64) (elem-bytes i64) (row-base any) (lane i64) (lane-hi i64)
+                         (w any) (w-end any) (seen any) (hist (!i64-vec 32))) -> i64
+    (cond
+      ((fx>= lane lane-hi) (bank-hist-max hist 0 1))
+      ((> w w-end)
+       (let ((nl (fx+ lane 1)))
+         (if (fx>= nl lane-hi)
+           (bank-hist-max hist 0 1)
+           (let ((ea (+ row-base (* nl elem-bytes))))
+             (hopper-tx-lanes mask elem-bytes row-base nl lane-hi
+                              (/ ea 4) (/ (+ ea (fx- elem-bytes 1)) 4) seen hist)))))
+      (t (let* ((pword (swizzle-phys-word mask w))
+                (bank (mod pword 32)))
+           (if (has seen pword)
+             (hopper-tx-lanes mask elem-bytes row-base lane lane-hi (+ w 1) w-end seen hist)
+             (let (((hist1 (!i64-vec 32)) (put hist bank (fx+ (i64-vec-ref hist bank) 1))))
+               (hopper-tx-lanes mask elem-bytes row-base lane lane-hi (+ w 1) w-end (put seen pword t) hist1)))))))
+
+  ;; Iterates across all 128B hardware transaction slices of a 32-lane warp and returns max conflict degree.
+  (def- hopper-tx-loop ((mask i64) (elem-bytes i64) (row-base any) (tx-lanes i64) (lane i64) (best i64)) -> i64
+    (if (fx>= lane 32)
+      best
+      (let* (((hist (!i64-vec 32)) (i64-vec-make 32 0))
+             (ea (+ row-base (* lane elem-bytes)))
+             (deg (hopper-tx-lanes mask elem-bytes row-base lane (imin 32 (fx+ lane tx-lanes))
+                                   (/ ea 4) (/ (+ ea (fx- elem-bytes 1)) 4) (map) hist)))
+        (hopper-tx-loop mask elem-bytes row-base tx-lanes (fx+ lane tx-lanes) (imax best deg)))))
+
+  ;; Computes transaction-aware and swizzle-aware 32-bank conflict degree across a 32-lane warp accessing
+  ;; row under mode (1 = conflict-free; returns 0 on invalid inputs).
+  (def hopper-smem-bank-conflict-degree ((mode sym) (elem-bytes i64) (row-stride-bytes i64) (row i64)) -> i64
+    (let ((mask (swizzle-mask mode)))
+      (if (or (fx< mask 0) (not (valid-elem-bytes-p elem-bytes)) (fx<= row-stride-bytes 0) (fx< row 0))
+        0
+        (let ((tx-lanes (if (fx> elem-bytes 4) (imin 32 (fx/ 128 elem-bytes)) 32)))
+          (hopper-tx-loop mask elem-bytes (* row row-stride-bytes) tx-lanes 0 1)))))
+
+  ;; Scans GirKernel statements recursively to extract (max-init-dec . min-init-inc) from s-setmaxnreg ops.
+  (def- scan-setmaxnreg-stmts ((ss any) (max-dec i64) (min-inc i64)) -> (pair i64 i64)
+    (if (not (pairp ss))
+      (cons max-dec min-inc)
+      (let* ((s (car ss))
+             (tag (if (and (pairp s) (symbolp (car s))) (car s) nil))
+             (n (if (pairp s) (length s) 0)))
+        (cond
+          ((and (eq tag 's-setmaxnreg) (fx= n 4) (fixnump (nth 2 s)))
+           (let ((dir (nth 1 s))
+                 (rc (nth 2 s)))
+             (cond
+               ((eq dir 'dec) (scan-setmaxnreg-stmts (cdr ss) (imax max-dec rc) min-inc))
+               ((eq dir 'inc)
+                (scan-setmaxnreg-stmts (cdr ss) max-dec (if (fx= min-inc 0) rc (imin min-inc rc))))
+               (t (scan-setmaxnreg-stmts (cdr ss) max-dec min-inc)))))
+          ((and (eq tag 's-if) (fx= n 5))
+           (let* ((r1 (scan-setmaxnreg-stmts (nth 2 s) max-dec min-inc))
+                  (r2 (scan-setmaxnreg-stmts (nth 3 s) (car r1) (cdr r1))))
+             (scan-setmaxnreg-stmts (cdr ss) (car r2) (cdr r2))))
+          ((and (eq tag 's-while) (fx= n 4))
+           (let ((r1 (scan-setmaxnreg-stmts (nth 2 s) max-dec min-inc)))
+             (scan-setmaxnreg-stmts (cdr ss) (car r1) (cdr r1))))
+          (t (scan-setmaxnreg-stmts (cdr ss) max-dec min-inc))))))
+
+  ;; Computes max swizzled bank conflict degree across rows [r..lim) for one (mode, elem-bytes, stride).
+  (def- swizzle-rows-max ((mode sym) (eb i64) (stride i64) (r i64) (lim i64) (best i64)) -> i64
+    (if (fx>= r lim)
+      best
+      (swizzle-rows-max mode eb stride (fx+ r 1) lim
+                        (imax best (hopper-smem-bank-conflict-degree mode eb stride r)))))
+
+  ;; Computes max swizzled bank conflict degree across all static SMEM declarations in ss.
+  (def- kernel-swizzle-deg-go ((mode sym) (stride i64) (per i64) (ss any) (best i64)) -> i64
+    (if (not (pairp ss))
+      best
+      (let* ((sm (car ss))
+             (eb (if (ir/girsmem-p sm) (ir/ty-bytes (ir/girsmem-elem-ty sm)) 0))
+             (use-eb (if (valid-elem-bytes-p eb) eb 4)))
+        (kernel-swizzle-deg-go mode stride per (cdr ss)
+                               (imax best (swizzle-rows-max mode use-eb stride 0 per 1))))))
+
+  ;; Computes representative Hopper swizzled bank conflict degree for kernel k under swizzle mode.
+  (def- kernel-swizzle-bank-degree ((k ir/GirKernel) (swizzle sym)) -> i64
+    (let* ((per (imax 1 (swizzle-period swizzle)))
+           (stride (cond ((eq swizzle 'sw32) 32) ((eq swizzle 'sw64) 64) (t 128)))
+           (ss (ir/girkernel-smem k)))
+      (if (null ss)
+        (swizzle-rows-max swizzle 4 stride 0 per 1)
+        (kernel-swizzle-deg-go swizzle stride per ss 1))))
+
+  ;; Analyzes a GirKernel targeting sm_90a and enriches the report with Hopper swizzle & 4-subpartition residency.
+  (def analyze-sm90a-kernel-banks ((k ir/GirKernel) (r-actual i64) (min-ctas i64) (swizzle sym)) -> (pair sym any)
+    (let ((sw-code (hopper-swizzle-code swizzle)))
+      (cond
+        ((not (ir/girkernel-p k)) (cons 'err "analyze-sm90a-kernel-banks: expected GirKernel"))
+        ((fx< sw-code 0) (cons 'err (cat "unknown Hopper swizzle mode: " (str swizzle))))
+        (t
+         (let ((r0 (gbc/analyze-kernel-smem-banks-target k 'sm_90a r-actual min-ctas)))
+           (if (not (eq (car r0) 'ok))
+             r0
+             (let* ((n-threads (ir/gir-block-size k))
+                    (ctas (hopper-ctas-per-sm r-actual n-threads))
+                    (sr-bnds (scan-setmaxnreg-stmts (ir/girkernel-body k) 0 0))
+                    (subp-ok (verify-hopper-4subp-occupancy-p r-actual 1 n-threads min-ctas
+                                                              (car sr-bnds) (cdr sr-bnds)))
+                    (sw-deg (kernel-swizzle-bank-degree k swizzle))
+                    (rep (cdr r0)))
+               (cons 'ok
+                     (put (put (put (put (put (put rep "swizzle" swizzle)
+                                              "swizzle-code" sw-code)
+                                         "swizzle-bank-degree" sw-deg)
+                                    "hopper-ctas-per-sm" ctas)
+                               "hopper-4subp-ok" subp-ok)
+                          "max-smem-optin" (hopper-max-smem-optin))))))))))
+
+  ;; Tail-recursive decimal digit accumulator for parse-canon-uint, returning -1 on invalid digit or overflow.
+  (def- parse-canon-uint-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57) (fx> acc 100000000000000000))
+          -1
+          (parse-canon-uint-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
+
+  ;; Parses a canonical non-negative decimal integer with no leading zeros ("0"->0, "00"/"01"/""->-1).
+  (def parse-canon-uint ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) -1)
+        ((fx= n 1)
+         (let ((c0 (byte s 0)))
+           (if (and (fx>= c0 48) (fx<= c0 57)) (fx- c0 48) -1)))
+        (t
+         (let ((c0 (byte s 0)))
+           (if (or (fx< c0 49) (fx> c0 57))
+             -1
+             (parse-canon-uint-go s 1 n (fx- c0 48))))))))
+
+  ;; Returns t iff declared register/slot element type ty is valid for Hopper WGMMA accumulator d-ty.
+  (def wgmma-acc-ty-ok-p ((d-ty sym) (ty sym)) -> bool
+    (cond
+      ((eq d-ty 'f32) (eq ty 'f32))
+      ((eq d-ty 'f16) (or (eq ty 'f16x2) (eq ty 'b32)))
+      ((or (eq d-ty 's32) (eq d-ty 'i32)) (or (eq ty 's32) (eq ty 'i32)))
+      (t nil)))
+
+  ;; Returns t iff ty is a strict .b32-backed Hopper WGMMA RS-mode A-fragment register type (no post-fence staging).
+  (def wgmma-rs-a-ty-ok-p ((ty sym)) -> bool
+    (or (eq ty 'b32) (eq ty 'f16x2) (eq ty 'bf16x2)))
+
+  ;; Returns element byte width for a Hopper WGMMA matrix input dtype symbol, or -1 if unsupported.
+  (def wgmma-elem-bytes ((ty sym)) -> i64
+    (cond
+      ((or (eq ty 'e4m3) (eq ty 'e5m2)) 1)
+      ((or (eq ty 'f16) (eq ty 'bf16)) 2)
+      ((eq ty 'tf32) 4)
+      (t -1)))
+
+  ;; Computes exact Hopper WGMMA SMEM tile byte footprint including both LBO and SBO across swizzle modes.
+  (def wgmma-tile-bytes ((rows i64) (kv i64) (eb i64) (trans bool) (lbo i64) (sbo i64) (sw sym)) -> (pair sym any)
+    (let ((swb (cond ((eq sw 'none) 0) ((eq sw 'sw32) 32) ((eq sw 'sw64) 64) ((eq sw 'sw128) 128) (t -1))))
+      (cond
+        ((or (fx<= rows 0) (fx<= kv 0) (fx<= eb 0) (fx< lbo 0) (fx< sbo 0) (not (fx= (fxand rows 7) 0)))
+         (cons 'err "invalid wgmma-tile-bytes dimensions or negative stride"))
+        ((fx< swb 0)
+         (cons 'err (cat "unknown Hopper swizzle mode: " (str sw))))
+        (t
+         (let* ((k-bytes (fx* kv eb))
+                (dense (fx* rows k-bytes)))
+           (if (fx= swb 0)
+             (if (fx< sbo 128)
+               (cons 'err (cat "wgmma-desc SBO (" (str sbo) ") < 128 for non-swizzled layout"))
+               (let* ((kcores (imax 1 (fx/ (fx+ k-bytes 15) 16)))
+                      (mncores (imax 1 (fx/ rows 8)))
+                      (span
+                        (if (not trans)
+                          (imax dense (fx+ (fx+ (fx* (fx- mncores 1) sbo) (fx* (fx- kcores 1) lbo)) 128))
+                          (imax dense (fx+ (fx+ (fx* (fx- kcores 1) sbo) (fx* (fx- mncores 1) lbo)) 128)))))
+                 (cons 'ok span)))
+             (let ((atom-bytes (fx* 8 swb)))
+               (if (fx< sbo atom-bytes)
+                 (cons 'err (cat "wgmma-desc SBO (" (str sbo) ") < 8*swizzle_bytes (" (str atom-bytes) ")"))
+                 (let ((span
+                         (if (not trans)
+                           (let ((groups (imax 1 (fx/ rows 8)))
+                                 (katoms (imax 1 (fx/ (fx+ k-bytes (fx- swb 1)) swb))))
+                             (imax dense (fx+ (fx+ (fx* (fx- groups 1) sbo) (fx* (fx- katoms 1) lbo)) atom-bytes)))
+                           (let* ((mn-bytes (fx* rows eb))
+                                  (mnatoms (imax 1 (fx/ (fx+ mn-bytes (fx- swb 1)) swb)))
+                                  (kgroups (imax 1 (fx/ kv 8))))
+                             (imax dense (fx+ (fx+ (fx* (fx- kgroups 1) sbo) (fx* (fx- mnatoms 1) lbo)) atom-bytes))))))
+                   (cons 'ok span)))))))))))
