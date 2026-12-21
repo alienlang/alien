@@ -268,15 +268,128 @@
     ((r/Ok hb) (let ((sg (pl/j2history-stresses hb)) (tv (pl/j2history-tangents hb)) (dg (pl/j2history-dgammas hb)))
                  (cat (bytes-from-tvec sg 0 (len sg)) (bytes-from-tvec tv 0 (len tv)) (bytes-from-tvec dg 0 (len dg)))))))
 
-;; Verifies swing-216 review findings: lanes 826 keeps the tiled path bit for bit, and a subnormal-yield equality step stays Ok.
+;; Verifies swing-216 findings: exact 825/826 MatLimits cutoff bit-parity on both sides, and subnormal-yield equality Ok.
 (def- j2-swing216-parity-ok? ((lim hy/MatLimits)) -> bool
   (let* ((mat (ok (pl/mat-j2-material 200000.0 0.3 250.0 1000.0 100.0 10.0 5000.0 20.0)))
+         (mcut (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 180.0 15.0 12000.0 60.0)))
          (st0 (pl/mat-j2-state-zero))
          (eps (fill-ramp-eps (f64-vec-make (fx* 20 6) 0.0) 0 20))
+         (ecut (fvec 0.00375 -0.0020625 -0.0005625 -0.0021 0.0009375 0.0006))
+         (l468 (ok (hy/mat-limits 65536 256 468)))
+         (l825 (ok (hy/mat-limits 65536 256 825)))
          (l826 (ok (hy/mat-limits 65536 256 826)))
+         (h468 (pl/mat-j2-history mcut st0 ecut l468))
+         (h825 (pl/mat-j2-history mcut st0 ecut l825))
+         (h826 (pl/mat-j2-history mcut st0 ecut l826))
+         (hdef (pl/mat-j2-history mcut st0 ecut lim))
+         (b825 (hist-bytes h825))
+         (b826 (hist-bytes h826))
          (msub (ok (pl/mat-j2-material 1.0e-190 0.0 1.6e-162 0.0 0.0 0.0 0.0 0.0))))
     (and (equal (hist-bytes (pl/mat-j2-history mat st0 eps lim)) (hist-bytes (pl/mat-j2-history mat st0 eps l826)))
+         (equal b825 (hist-bytes h468))
+         (equal b826 (hist-bytes hdef))
+         (not (equal b825 b826))
+         (= (f64->bits (f64-vec-ref (pl/j2history-stresses (ok h825)) 0)) 4645207212883638852)
+         (= (f64->bits (f64-vec-ref (pl/j2history-stresses (ok h826)) 0)) 4645207212883638844)
          (r/ok-p (pl/mat-j2-history msub st0 (fvec 2.4e28 0.0 0.0 0.0 0.0 0.0) lim)))))
+
+;; Fills an n-step mixed elastic, yielding, and non-proportional cyclic strain history.
+(def- fill-cyclic-j2-eps ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let* ((p (fxmod i 16))
+           (w (cond ((fx< p 4) (f64* 0.25 (f64 p)))
+                    ((fx< p 12) (f64* 0.25 (f64 (fx- 8 p))))
+                    (t (f64* 0.25 (f64 (fx- p 16))))))
+           (w2 (f64* 0.6 (if (fx< (fxmod (fx+ i 3) 10) 5) 1.0 -1.0)))
+           (a (if (fx< i 3) 0.0002 0.005))
+           (o (fx* i 6)))
+      (fill-cyclic-j2-eps
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v
+          o (f64* a w)) (fx+ o 1) (f64* a (f64+ (f64* -0.35 w) (f64* 0.25 w2))))
+          (fx+ o 2) (f64* a (f64- (f64* -0.35 w) (f64* 0.25 w2))))
+          (fx+ o 3) (f64* (f64* 0.7 a) w2)) (fx+ o 4) (f64* (f64* 0.25 a) w))
+          (fx+ o 5) (f64* (f64* -0.2 a) w2))
+        (fx+ i 1) n))))
+
+;; Checks every lane j in [j, m) satisfies |a[ao+j] - b[bo+j]| <= 1e-12 * max(|b[bo+j]|, floor).
+(def- vec-slice-close? ((a f64-vec) (ao i64) (b f64-vec) (bo i64) (floor f64) (j i64) (m i64)) -> bool
+  (if (fx>= j m) t
+    (and (f-close? (f64-vec-ref a (fx+ ao j)) (f64-vec-ref b (fx+ bo j)) floor)
+         (vec-slice-close? a ao b bo floor (fx+ j 1) m))))
+
+;; Compares mat-j2-history lane-by-lane (all 6 stress, all 36 tangent, eq-p, dg, diss) against mat-j2-return over n steps.
+(def- check-j2-step-parity ((mat pl/J2Material) (st pl/J2State) (eps f64-vec)
+                            (hb pl/J2History) (i i64) (n i64) (sf f64) (tf f64)) -> bool
+  (if (fx>= i n)
+    (let ((fs (pl/j2history-final-state hb)))
+      (and (vec-scaled-close? (pl/j2state-eps-p fs) (pl/j2state-eps-p st) 1.0 1e-6 0 6)
+           (vec-scaled-close? (pl/j2state-alpha fs) (pl/j2state-alpha st) 1.0 sf 0 6)
+           (f-close? (pl/j2state-eq-p fs) (pl/j2state-eq-p st) 1e-6)))
+    (let* ((so (fx* i 6)) (to (fx* i 36))
+           (ev (fvec (f64-vec-ref eps so) (f64-vec-ref eps (fx+ so 1)) (f64-vec-ref eps (fx+ so 2))
+                     (f64-vec-ref eps (fx+ so 3)) (f64-vec-ref eps (fx+ so 4)) (f64-vec-ref eps (fx+ so 5))))
+           (rr (ok (pl/mat-j2-return mat st ev)))
+           (nst (pl/j2returnresult-state rr)))
+      (if (and (vec-slice-close? (pl/j2history-stresses hb) so (pl/j2returnresult-stress rr) 0 sf 0 6)
+               (vec-slice-close? (pl/j2history-tangents hb) to (pl/j2returnresult-tangent rr) 0 tf 0 36)
+               (f-close? (f64-vec-ref (pl/j2history-eq-ps hb) i) (pl/j2state-eq-p nst) 1e-6)
+               (f-close? (f64-vec-ref (pl/j2history-dgammas hb) i) (pl/j2returnresult-dgamma rr) 1e-6)
+               (f-close? (f64-vec-ref (pl/j2history-dissipations hb) i) (pl/j2returnresult-dissipation rr) sf))
+        (check-j2-step-parity mat nst eps hb (fx+ i 1) n sf tf)
+        nil))))
+
+;; Checks tiled J2 history parity on tile length n against mat-j2-return.
+(def- j2-tile-len-ok? ((mat pl/J2Material) (st0 pl/J2State) (n i64) (lim hy/MatLimits) (sf f64) (tf f64)) -> bool
+  (let* ((eps (fill-cyclic-j2-eps (f64-vec-make (fx* n 6) 0.0) 0 n))
+         (hb (ok (pl/mat-j2-history mat st0 eps lim))))
+    (check-j2-step-parity mat st0 eps hb 0 n sf tf)))
+
+;; Fills a 17-step history: plastic ramp steps 0..15 followed by a hold at scale s16 at step 16 (slot 368 reuse).
+(def- fill-tile-hold16-eps ((v !f64-vec) (i i64) (s16 f64)) -> f64-vec
+  (if (fx>= i 17) v
+    (let* ((s (if (fx< i 16) (f64 (fx+ i 1)) s16))
+           (o (fx* i 6)))
+      (fill-tile-hold16-eps
+        (f64-vec-set (f64-vec-set v o (f64* 0.0025 s)) (fx+ o 3) (f64* 0.001 s))
+        (fx+ i 1) s16))))
+
+;; Verifies 16-step tile boundaries (15..33), slot-368 plain/near-yield elastic holds at step 16, zero strain, extreme stiffness, and f-close? NaN/Inf rejection.
+(def- j2-tile16-parity-ok? ((lim hy/MatLimits)) -> bool
+  (let* ((mat (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 180.0 15.0 12000.0 60.0)))
+         (stiff (ok (pl/mat-j2-material 1.0e12 0.3 1.0e9 5.0e9 8.0e8 12.0 4.0e10 50.0)))
+         (st0 (pl/mat-j2-state-zero))
+         (eps0 (f64-vec-make (fx* 17 6) 0.0))
+         (h0 (ok (pl/mat-j2-history mat st0 eps0 lim)))
+         (eh16 (fill-tile-hold16-eps (f64-vec-make (fx* 17 6) 0.0) 0 15.9999))
+         (hh16 (ok (pl/mat-j2-history mat st0 eh16 lim)))
+         (eh16n (fill-tile-hold16-eps (f64-vec-make (fx* 17 6) 0.0) 0 (bits->f64 4625196817309499389)))
+         (hh16n (ok (pl/mat-j2-history mat st0 eh16n lim)))
+         (l825 (ok (hy/mat-limits 65536 256 825)))
+         (eps13 (fill-cyclic-j2-eps (f64-vec-make (fx* 13 6) 0.0) 0 13))
+         (ht13 (ok (pl/mat-j2-history mat st0 eps13 lim)))
+         (hs13 (ok (pl/mat-j2-history mat st0 eps13 l825))))
+    (and (not (f-close? (f64/ 0.0 0.0) 1.0 1.0))
+         (not (f-close? 1.0 (f64/ 0.0 0.0) 1.0))
+         (not (f-close? (f64/ 1.0 0.0) (f64/ 1.0 0.0) 1.0))
+         (j2-tile-len-ok? mat st0 15 lim 250.0 210000.0)
+         (j2-tile-len-ok? mat st0 16 lim 250.0 210000.0)
+         (j2-tile-len-ok? mat st0 17 lim 250.0 210000.0)
+         (j2-tile-len-ok? mat st0 31 lim 250.0 210000.0)
+         (j2-tile-len-ok? mat st0 32 lim 250.0 210000.0)
+         (j2-tile-len-ok? mat st0 33 lim 250.0 210000.0)
+         (j2-tile-len-ok? stiff st0 17 lim 1.0e9 1.0e12)
+         (f64> (f64-vec-ref (pl/j2history-dgammas hh16) 0) 0.0)
+         (f64= (f64-vec-ref (pl/j2history-dgammas hh16) 16) 0.0)
+         (f64= (f64-vec-ref (pl/j2history-dissipations hh16) 16) 0.0)
+         (check-j2-step-parity mat st0 eh16 hh16 0 17 250.0 210000.0)
+         (f64> (f64-vec-ref (pl/j2history-dgammas hh16n) 0) 0.0)
+         (f64= (f64-vec-ref (pl/j2history-dgammas hh16n) 16) 0.0)
+         (f64= (f64-vec-ref (pl/j2history-dissipations hh16n) 16) 0.0)
+         (check-j2-step-parity mat st0 eh16n hh16n 0 17 250.0 210000.0)
+         (check-j2-step-parity mat st0 eps0 h0 0 17 250.0 210000.0)
+         (vec-scaled-close? (pl/j2history-stresses ht13) (pl/j2history-stresses hs13) 1.0 250.0 0 (fx* 13 6))
+         (vec-scaled-close? (pl/j2history-tangents ht13) (pl/j2history-tangents hs13) 1.0 210000.0 0 (fx* 13 36))
+         (vec-scaled-close? (pl/j2history-dgammas ht13) (pl/j2history-dgammas hs13) 1.0 1e-6 0 13))))
 
 ;; Fills an 11-step uniaxial plastic ramp (7 increments of 0.0025) followed by 4 exact holds on the yield surface.
 (def- fill-ramp-hold-eps ((v !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -310,13 +423,14 @@
          (= (bytes-xxh64 bnv 0 (len bnv) 0) 731558965027867368)
          (equal bnv (hist-bytes h-nv2)))))
 
-;; Checks relative closeness |a - b| <= 1e-12 * max(|b|, floor).
+;; Checks finiteness and relative closeness |a - b| <= 1e-12 * max(|b|, floor).
 (def- f-close? ((a f64) (b f64) (floor f64)) -> bool
-  (let* ((d (f64- a b))
-         (ad (if (f64< d 0.0) (f64- 0.0 d) d))
-         (ab (if (f64< b 0.0) (f64- 0.0 b) b))
-         (sc (if (f64> ab floor) ab floor)))
-    (not (f64> ad (f64* 1e-12 sc)))))
+  (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (f64= (f64- floor floor) 0.0)
+       (let* ((d (f64- a b))
+              (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+              (ab (if (f64< b 0.0) (f64- 0.0 b) b))
+              (sc (if (f64> ab floor) ab floor)))
+         (not (f64> ad (f64* 1e-12 sc))))))
 
 ;; Checks every lane i in [i, n) satisfies |a[i] - sc * b[i]| <= 1e-12 * max(|sc * b[i]|, floor).
 (def- vec-scaled-close? ((a f64-vec) (b f64-vec) (sc f64) (floor f64) (i i64) (n i64)) -> bool
@@ -541,6 +655,6 @@
          (s6 (fvec 100.0 20.0 -10.0 15.0 5.0 -8.0))
          (e6 (fvec 0.004 -0.001 -0.001 0.002 0.0 0.0)))
     (if (and (ogden-cold-o1-stack-ok? og lim) (j2-tile-signed-zero-regress-ok? lim) (j2-swing216-parity-ok? lim)
-             (j2-ramp-hold-pin-ok? lim) (j2-underflow-qd-pin-ok? lim) (j2-subscale-yield-ok? lim))
+             (j2-tile16-parity-ok? lim) (j2-ramp-hold-pin-ok? lim) (j2-underflow-qd-pin-ok? lim) (j2-subscale-yield-ok? lim))
       (loop-trials 0 28471923 (make-fix lim tiny nh og j2 j2st pm vst fid s6 e6))
       (error "ogden cold-tile or j2 signed-zero regression check failed"))))
