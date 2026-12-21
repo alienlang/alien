@@ -10,11 +10,11 @@ Its preemptive reduction scheduling, isolated per-actor heaps, and link/supervis
 
 Stock Alien keeps its default OS-thread actor runtime completely unchanged. Default builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime lowering and pay **zero runtime overhead**.
 
-- **Compiler & runtime modules (`src/`, 20 of 245 `COMPILER_MODULES`):**
-  - Core & switching: `src/xa_acr_driver.aln`, `src/xa_acr_x64_switch.aln`, `src/xa_acr_a64_switch.aln`, `src/xa_acr_links.aln`, `src/xa_acr_pass.aln`, `src/xa_acr_compile.aln`, `src/xa_acr_compile_a64.aln`.
-  - Runtime & parallelism: `src/xa_acr_runtime.aln`, `src/xa_acr_runtime_core.aln`, `src/xa_acr_runtime_sched.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln).
-  - Reactor & `io_uring`: `src/xa_acr_reactor.aln`, `src/xa_acr_reactor_uring.aln`, `src/xa_acr_reactor_core.aln`, `src/xa_acr_reactor_net.aln`, `src/xa_acr_reactor_node.aln`, `src/xa_acr_reactor_tcp.aln`, `src/xa_acr_uring_pbuf.aln`.
-- **Standard libraries (`lib/`, 60 `lib/acr_*.aln` modules):**
+- **Compiler & runtime modules ([`src/`](../src/), 20 of 245 `COMPILER_MODULES`):**
+  - Core & switching: [`src/xa_acr_driver.aln`](../src/xa_acr_driver.aln), [`src/xa_acr_x64_switch.aln`](../src/xa_acr_x64_switch.aln), [`src/xa_acr_a64_switch.aln`](../src/xa_acr_a64_switch.aln), [`src/xa_acr_links.aln`](../src/xa_acr_links.aln), [`src/xa_acr_pass.aln`](../src/xa_acr_pass.aln), [`src/xa_acr_compile.aln`](../src/xa_acr_compile.aln), [`src/xa_acr_compile_a64.aln`](../src/xa_acr_compile_a64.aln).
+  - Runtime & parallelism: [`src/xa_acr_runtime.aln`](../src/xa_acr_runtime.aln), [`src/xa_acr_runtime_core.aln`](../src/xa_acr_runtime_core.aln), `src/xa_acr_runtime_sched.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln).
+  - Reactor & `io_uring`: `src/xa_acr_reactor.aln`, `src/xa_acr_reactor_uring.aln`, `src/xa_acr_reactor_core.aln`, `src/xa_acr_reactor_net.aln`, `src/xa_acr_reactor_node.aln`, `src/xa_acr_reactor_tcp.aln`, [`src/xa_acr_uring_pbuf.aln`](../src/xa_acr_uring_pbuf.aln).
+- **Standard libraries ([`lib/`](../lib/), 60 `lib/acr_*.aln` modules):**
   - **Supervision, OTP, ETS, hot reload, QoS, linear moves, refs & chaos (12):**
     - `acr_supervisor`: `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, `start-supervisor-opts` (`one-for-one`, `one-for-all`, `rest-for-one`, sliding restart windows).
     - `acr_otp` (GenServer/GenStatem), `acr_ets` (+ `acr_ets_core`, `acr_ets_i64`, `acr_ets_wheel` concurrent ETS-style dual-arena tables and O(1) TTL wheel), `acr_reload` (hot code reloading), `acr_qos` and `acr_qos_affinity` (soft-real-time QoS quotas, watermarks, CPU pinning), `acr_linear` (zero-copy linear packed-vector move helpers), [`lib/acr_ref.aln`](../lib/acr_ref.aln) (`(acr-make-ref)` process-local references), and `acr_chaos` (deterministic fault injection).
@@ -34,7 +34,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
     - [`lib/acr_cluster.aln`](../lib/acr_cluster.aln) (Distributed ACR v2, remote `monitor`/`demonitor`, cluster registry, TLS 1.3 node bridge).
     - `acr_raft` + `acr_raft_store` + `acr_raft_wire` (Raft consensus KV with durable WAL and dynamic membership), `acr_swim` (SWIM gossip), `acr_crdt` (state/delta CRDTs), `acr_session` (typed session protocols), `acr_pg` and `acr_redis` (PostgreSQL and Redis wire drivers), and `acr_observer` + `acr_observer_http` (live introspection and HTTP dashboard).
 - **Tests & benchmarks:**
-  - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
+  - [`tests/acr/`](../tests/acr/) (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` ([harness](../bench/acr/run_acr_bench.aln) vs [workloads](../bench/acr/acr_vs_stock.aln)), [6-language concurrency suite](../bench/acr/conc_bench/README.md), and [protocol and scale suite](../bench/acr/proto_bench/README.md) (HTTPS/PSK, gRPC, Raft, 500k live actors, HTTP/3 showcase).
 - **Actor-free fast-path delegation:** Standalone x86-64 `--file` builds delegate to stock compilation when [`xac-acr-source-actor-free-p`](../tools/alien_cli/xa_cli_compile_b.aln#L13) finds no actor, import, parallelism, socket, or blocking-I/O markers. AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines:** ACR Alien-S v2 runtime routines lower via `xa-air-rt-lower-routines`, pass `xa-air-verify-mod-opts` (`privileged`), and link against tree-shaken stock routines without overriding stock templates.
@@ -117,7 +117,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **Distinct `ST_WAITING_IO` (state 5):**
   - Separates in-flight I/O parks from mailbox/exit wakes: reactor waiters (`+56`), dirty jobs (`+120`), and future waiters (`+16`) loop on release-published completion words while pinning the actor descriptor, and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot token.
   - Forced exits (`exit-actor` `'kill` or linked crash) let dirty file jobs finish, SIGKILL and reap direct children of in-flight subprocess jobs (`sys-exec`, `proc-*`), and cancel pending `epoll` waits (`nil`). Subprocesses remain in the caller's process group.
-- **Crash isolation, links, and supervisors:** Uncaught errors, division by zero, OOM, and stack overflow unwind via `rt_acr_actor_catch`, reclaim heap memory, propagate links (`src/xa_acr_links.aln`), and send zero-GC `(down pid normal|error)` notices. `lib/acr_supervisor.aln` provides `one-for-one`, `one-for-all`, and `rest-for-one` supervisors with sliding restart windows.
+- **Crash isolation, links, and supervisors:** Uncaught errors, division by zero, OOM, and stack overflow unwind via `rt_acr_actor_catch`, reclaim heap memory, propagate links (`src/xa_acr_links.aln`), and send zero-GC `(down pid normal|error)` notices. [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) provides `one-for-one`, `one-for-all`, and `rest-for-one` supervisors with sliding restart windows.
 - **Linear packed-vector moves (`t44_acr_linear_send`):**
   - Sending a unique `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local PID lowers to `rt_acr_send_move`: on x86-64, `rt_acr_mv_detach` remaps whole 4 KiB data pages via `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)` (old-gen moves freely; reused nursery/ring regions draw on a 4,096-move `acr_mv_pin_budget`), shrinking the sender's vector to empty.
   - When the budget is spent, across VMAs, on non-4 KiB page sizes, or on AArch64 (qemu-user compatibility), it copies once and drops source pages with `MADV_DONTNEED`.
@@ -178,7 +178,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 - **`--acr` *(or `--runtime=acr`)*:** Compile and link using the ACR M:N green-actor runtime (`--runtime=stock` is the default).
 - **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
 - **`--acr-coop`:** Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
-- **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
+- **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_qos.aln`](../lib/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds.
 - **`--target <x86-64-linux|aarch64-linux>`:** Select x86-64 (default) or AArch64 ACR codegen and ELF64 output.
 
@@ -363,7 +363,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 - **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln)):** **170 fixtures** (16 core, 69 library, and 85 strict fixtures across `-O1`/`-O2` x `W=1`/`W=4`) plus extra reactor, old-gen pool, TCP hazard-pin, QoS, parity, rejection, and scale checks.
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln)):** Dedicated QEMU user-mode matrix covering core, library, reactor, UDP-multishot/`SEND_ZC`, TCP hazard-pin, and grouped hook-rejection checks.
-- **Reload, codec & slab-churn regressions ([`t_hunt_acr_w3`](../tests/acr/t_hunt_acr_w3.aln), both runners):** covers `lib/acr_reload.aln` closures, bounded `grpc-format-timeout`, XAO/codec fuzzing, QoS/transfer edge cases, and slab TC churn under `--gc-size 65536`, `ALIEN_ACR_TC_CACHE=2`, `ALIEN_ACR_SIM_SEED`, and `ALIEN_ACR_SIM_TC_OOM=1` ([`SlabDetachment.lean`](../bench/verify/acr/SlabDetachment.lean)).
+- **Reload, codec & slab-churn regressions ([`t_hunt_acr_w3`](../tests/acr/t_hunt_acr_w3.aln), both runners):** covers [`lib/acr_reload.aln`](../lib/acr_reload.aln) closures, bounded `grpc-format-timeout`, XAO/codec fuzzing, QoS/transfer edge cases, and slab TC churn under `--gc-size 65536`, `ALIEN_ACR_TC_CACHE=2`, `ALIEN_ACR_SIM_SEED`, and `ALIEN_ACR_SIM_TC_OOM=1` ([`SlabDetachment.lean`](../bench/verify/acr/SlabDetachment.lean)).
 - **Lean 4 formal verification (`make verify-acr`, wired into `make verify`):**
   - **18** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,735 public (1,910 total) machine-checked theorems**:
     - Core & scheduling: `A64PreemptSafe.lean`, `ChaseLevDequeSafety.lean`, `PreemptSafe.lean`, `DirectHandoff.lean`, `SlabDetachment.lean`, `GcSemiSpaceSafety.lean`, `DirtyIoOffloadSafety.lean`.
