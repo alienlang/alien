@@ -2907,10 +2907,11 @@
         "(lv i64 (- fin r_lo)) (cap_top i64 (select at_brk mem_top r_hi)) (av i64 (- cap_top r_lo)) "
         "(omin i64 (and (+ (+ lv en) 4095) -4096)) (nt0 i64 (+ omin 4096)) (l4k i64 (and (+ lv 4095) -4096)) "
         "(lv8 i64 (and (+ (+ lv (shr lv 1)) 8191) -4096)) (hlv i64 (select (u> lv hlv0) lv hlv0)) "
-        "(nc0 i64 (and (+ (select (!= (shr al0 24) 0) (shl hlv 2) hlv) 4095) -4096)) "
-        "(nh i64 (select tight 4096 917504)) "
+        (if fast-p
+          "(mc i64 (tc-load gc-major-cnt)) (al4 i64 (shr al0 4)) (nch0 i64 (load i64 sc 80)) (nch1 i64 (select (and (== tight 0) (and (>= mc 4) (u< (shr al0 19) mc))) (select (u> al4 131072) 131072 al4) 0)) (nch i64 (select (u> nch1 nch0) nch1 nch0)) (nlv i64 (select (!= (shr al0 25) 0) (shl hlv 2) hlv)) (nc0 i64 (and (+ (select (u> nch nlv) nch nlv) 4095) -4096)) (nh i64 (select tight 4096 (select (!= (shr al0 25) 0) 655360 524288))) "
+          "(nc0 i64 (and (+ (select (!= (shr al0 24) 0) (shl hlv 2) hlv) 4095) -4096)) (nh i64 (select tight 4096 524288)) ")
         "(nc1 i64 (select (u< nc0 16384) 16384 nc0)) (ncap i64 (select (u> nc1 nh) nh nc1)) (nsz2 i64 0) (osz2 i64 0)) "
-        "(set! live_o lv) "
+        (if fast-p "(if (u> nch nch0) (store i64 sc 80 nch)) " "") "(set! live_o lv) "
         "(if (and at_brk (== tight 0)) "
         "(let* ((tw i64 (select grow_ok (+ (select (== omin 0) 0 (+ lv8 (shl ncap 1))) ncap) 0)) "
         "(gw i64 (select (u> tw nt0) tw nt0))) "
@@ -2918,7 +2919,7 @@
         "(if (u< av nt0) "
         "(let ((of i64 (u<= omin av))) (set! ok (and (> en 0) of)) "
         "(set! osz2 (select of omin l4k)) (set! nsz2 (select (u>= (- av osz2) 4096) 4096 0))) "
-        "(let* ((fr i64 (- av omin)) (n0 i64 (and (select (!= (shr al0 25) 0) (+ (shr fr 2) (shr fr 3)) (shr fr 2)) -4096)) "
+        "(let* ((fr i64 (- av omin)) (n0 i64 (and (select " (if fast-p "(or (!= (shr al0 25) 0) (!= nch 0))" "(!= (shr al0 25) 0)") " (+ (shr fr 2) (shr fr 3)) (shr fr 2)) -4096)) "
         "(n2 i64 (select (u< n0 4096) 4096 (select (u> n0 ncap) ncap n0))) "
         "(av0 i64 (- av n2)) (avo i64 (select (u>= av0 nt0) (- av0 4096) av0)) "
         "(wsz i64 (select tight (+ l4k 8192) (+ lv8 (shl n2 1)))) "

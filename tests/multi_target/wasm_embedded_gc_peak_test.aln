@@ -818,12 +818,13 @@
       (progn (print "PASS: wave10_patch_nat_fail_closed") 0)
       1)))
 
-;; Pure-Alien bounded LEB128 helpers over `lib/binfmt_wire.aln` for instruction-aware Wasm body inspection.
+;; Pure-Alien bounded unsigned LEB128 u32 reader over `lib/binfmt_wire.aln`.
 (def- w10-u32 ((b str) (p i64) (end i64)) -> (pair i64 i64) (!try)
   (match (bf/read-uleb128-u32 b p end)
     ((r/Ok pr) pr)
     ((r/Err e) (error (cat "w10-wasm u32: " e)))))
 
+;; Pure-Alien bounded signed LEB128 i64 reader over `lib/binfmt_wire.aln`.
 (def- w10-s64 ((b str) (p i64) (end i64)) -> (pair int i64) (!try)
   (match (bf/read-sleb128 b p end)
     ((r/Ok pr) pr)
@@ -900,54 +901,59 @@
 (def- w10-wasm-skip-u32s ((b str) (p i64) (end i64) (rem i64)) -> i64 (!try)
   (if (fx<= rem 0) p (w10-wasm-skip-u32s b (cdr (w10-u32 b p end)) end (fx- rem 1))))
 
-;; Decode every instruction in Wasm body `[p, end)`, counting exact `i64.const 16` ops (fail-closed on unknown op/overrun).
-(def- w10-wasm-count-c16 ((b str) (p i64) (end i64) (acc i64)) -> i64 (!try)
-  (cond ((fx= p end) acc)
+;; Decode every instruction in Wasm body `[p, end)` (requiring terminal `end` `op 11`), counting `i64.const 16` (`mode=0`) or `i64.or` (`mode=1`).
+(def- w10-wasm-count-op ((b str) (p i64) (end i64) (mode i64) (acc i64) (last-op i64)) -> i64 (!try)
+  (cond ((fx= p end) (if (fx= last-op 11) acc (error "w10-wasm: body missing terminal end")))
         ((fx> p end) (error "w10-wasm: instruction overruns body"))
         (t (let ((op (byte b p)) (q (fx+ p 1)))
              (cond
                ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27) (and (fx>= op 69) (fx<= op 196)))
-                (w10-wasm-count-c16 b q end acc))
+                (w10-wasm-count-op b q end mode (if (and (fx= mode 1) (fx= op 132)) (fx+ acc 1) acc) op))
                ((and (fx>= op 2) (fx<= op 4))
                 (let ((bt (byte b q)))
-                  (w10-wasm-count-c16 b (if (or (fx= bt 64) (and (fx>= bt 123) (fx<= bt 127))) (fx+ q 1) (cdr (w10-s64 b q end))) end acc)))
+                  (w10-wasm-count-op b (if (or (fx= bt 64) (and (fx>= bt 123) (fx<= bt 127))) (fx+ q 1) (cdr (w10-s64 b q end))) end mode acc op)))
                ((or (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (and (fx>= op 32) (fx<= op 38)))
-                (w10-wasm-count-c16 b (cdr (w10-u32 b q end)) end acc))
-               ((fx= op 65) (w10-wasm-count-c16 b (cdr (w10-s64 b q end)) end acc))
+                (w10-wasm-count-op b (cdr (w10-u32 b q end)) end mode acc op))
+               ((fx= op 65) (w10-wasm-count-op b (cdr (w10-s64 b q end)) end mode acc op))
                ((fx= op 66)
                 (let ((sp (w10-s64 b q end)))
-                  (w10-wasm-count-c16 b (cdr sp) end (if (equal (car sp) 16) (fx+ acc 1) acc))))
+                  (w10-wasm-count-op b (cdr sp) end mode (if (and (fx= mode 0) (equal (car sp) 16)) (fx+ acc 1) acc) op)))
                ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62)))
-                (w10-wasm-count-c16 b (cdr (w10-u32 b (cdr (w10-u32 b q end)) end)) end acc))
+                (w10-wasm-count-op b (cdr (w10-u32 b (cdr (w10-u32 b q end)) end)) end mode acc op))
                ((fx= op 14)
                 (let ((cp (w10-u32 b q end)))
-                  (w10-wasm-count-c16 b (w10-wasm-skip-u32s b (cdr cp) end (fx+ (car cp) 1)) end acc)))
-               ((or (fx= op 63) (fx= op 64)) (w10-wasm-count-c16 b (fx+ q 1) end acc))
-               ((fx= op 67) (w10-wasm-count-c16 b (fx+ q 4) end acc))
-               ((fx= op 68) (w10-wasm-count-c16 b (fx+ q 8) end acc))
+                  (w10-wasm-count-op b (w10-wasm-skip-u32s b (cdr cp) end (fx+ (car cp) 1)) end mode acc op)))
+               ((or (fx= op 63) (fx= op 64)) (w10-wasm-count-op b (fx+ q 1) end mode acc op))
+               ((fx= op 67) (w10-wasm-count-op b (fx+ q 4) end mode acc op))
+               ((fx= op 68) (w10-wasm-count-op b (fx+ q 8) end mode acc op))
                ((fx= op 252)
                 (let* ((sp (w10-u32 b q end)) (sub (car sp)) (q1 (cdr sp))
                        (nx (cond ((or (fx= sub 8) (fx= sub 10)) (cdr (w10-u32 b (cdr (w10-u32 b q1 end)) end)))
                                  ((or (fx= sub 9) (fx= sub 11)) (cdr (w10-u32 b q1 end)))
                                  ((fx<= sub 7) q1)
                                  (t (error (cat "w10-wasm: unknown 0xfc subop " (str sub)))))))
-                  (w10-wasm-count-c16 b nx end acc)))
+                  (w10-wasm-count-op b nx end mode acc op)))
                (t (error (cat "w10-wasm: unknown opcode " (str op)))))))))
 
-;; Locate named function `target` in Wasm binary `path` and return its exact decoded `i64.const 16` instruction count.
-(def- w10-wasm-fn-c16-find (bodies names (idx i64) (target str) (b str)) -> i64 (!try)
+;; Locate named function `target` in Wasm binary `b` and decode-count mode `mode` (`0`: `i64.const 16`, `1`: `i64.or`).
+(def- w10-wasm-fn-op-find (bodies names (idx i64) (target str) (b str) (mode i64)) -> i64 (!try)
   (cond
     ((null bodies) (error (cat "w10-wasm: missing function " target)))
     ((equal (get names idx) target)
      (let* ((sp (car bodies)) (s0 (car sp)) (s1 (cdr sp)) (lp (w10-u32 b s0 s1))
             (p0 (w10-wasm-skip-locals b (cdr lp) s1 (car lp))))
-       (w10-wasm-count-c16 b p0 s1 0)))
-    (t (w10-wasm-fn-c16-find (cdr bodies) names (fx+ idx 1) target b))))
+       (w10-wasm-count-op b p0 s1 mode 0 -1)))
+    (t (w10-wasm-fn-op-find (cdr bodies) names (fx+ idx 1) target b mode))))
 
-(def- w10-wasm-fn-c16 ((path str) (target str)) -> i64 (!fs-ro !try)
+;; Read Wasm binary at `path` and return exact decoded count for `target` (`mode=0`: `i64.const 16`, `mode=1`: `i64.or`).
+(def- w10-wasm-fn-op ((path str) (target str) (mode i64)) -> i64 (!fs-ro !try)
   (let* ((b (read-file path))
          (sc (w10-wasm-scan-secs b 8 (len b) nil (map) 0)))
-    (w10-wasm-fn-c16-find (nth 0 sc) (nth 1 sc) (nth 2 sc) target b)))
+    (w10-wasm-fn-op-find (nth 0 sc) (nth 1 sc) (nth 2 sc) target b mode)))
+
+;; Read Wasm binary at `path` and return exact decoded `i64.const 16` count for named function `target`.
+(def- w10-wasm-fn-c16 ((path str) (target str)) -> i64 (!fs-ro !try)
+  (w10-wasm-fn-op path target 0))
 
 ;; Wave 10 depth-2 `r4rl2` peeling audit: AIR-L tag-mask selftest (`k1=7` reject vs `k1=8`/raw-i64 peel),
 ;; Pure-Alien instruction-aware Wasm `i64.const 16` counts (`o1=0, o2=1, awfy=1`), plus Wasm32 and native parity (`8660`).
@@ -1078,6 +1084,80 @@
          (e6 (run-wave10-patch-nat-audit)))
     (if (and (fx= e-nrv 0) (fx= e1 0) (fx= e2 0) (fx= e3 0) (fx= e4 0) (fx= e5 0) (fx= e6 0)) 0 1)))
 
+;; Wave 11 audit: (1) Wasm32 `with-arena` old-space `!i32-vec` FBIP writability (`O(1)` in-place updates, zero COW blowup,
+;; non-affine pre-arena preservation), (2) Wasm32 target-aware short-circuit in `Queens` (`0` eager `i64.or` collapse while
+;; x86-64 AIR-L keeps `_r22zo_`), and (3) high-major-rate latched nursery sizing under frame-sized transient churn.
+(def- run-wave11-audit (has-node) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((ar-src
+           (string-join
+             (list "(def- fill-v ((v !i32-vec) (i i64) (n i64)) -> !i32-vec"
+                   "  (if (fx>= i n) v (fill-v (i32-vec-set v i (fxand (fx* i 3) 1023)) (fx+ i 1) n)))"
+                   "(def- sum-v ((v &i32-vec) (i i64) (n i64) (a i64)) -> i64"
+                   "  (if (fx>= i n) a (sum-v v (fx+ i 1) n (fx+ a (i32-vec-ref v i)))))"
+                   "(def- run-ar ((k i64) (acc i64)) -> i64"
+                   "  (if (fx<= k 0) acc"
+                   "    (let* ((pre (u8-vec-make 32 5))"
+                   "           (r (with-arena (let* (((v0 !i32-vec) (i32-vec-make 65536 0))"
+                   "                                 ((v1 !i32-vec) (fill-v v0 0 10000))"
+                   "                                 (ov (u8-vec-set pre 0 99)))"
+                   "                            (fx+ (sum-v v1 0 10000 0) (u8-vec-ref ov 0))))))"
+                   "      (if (fx= (u8-vec-ref pre 0) 5) (run-ar (fx- k 1) (fx+ acc r)) -1))))"
+                   "(export-c \"run_ar\" run-ar ((k i32) (acc i32)) -> i64)") "\n"))
+         (ar-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const inst=new WebAssembly.Instance(mod,{env:{alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}});\n"
+                "const e=inst.exports;e.alien_lib_init();const r=e.run_ar(3,0);\n"
+                "const dv=new DataView(e.memory.buffer),pg=e.memory.buffer.byteLength/65536;\n"
+                "const maj=Number(dv.getBigInt64(4096+152,true));\n"
+                "let exp=0;for(let i=0;i<10000;i++)exp+=(i*3)&1023;exp=(exp+99)*3;\n"
+                "if(r!==BigInt(exp)||maj>4||pg>18){console.error('ARENA_TVEC_FAIL',{r,exp,maj,pg});process.exit(1);}\n"
+                "console.log('ARENA_TVEC_OK maj='+maj+' pg='+pg);\n"))
+         (pb-src
+           (string-join
+             (list "(def- mk-l ((n i64) (s i64) (acc any)) -> any"
+                   "  (if (fx<= n 0) acc (mk-l (fx- n 1) (fx+ s 1) (cons (vec s (fx+ s 1) (fx+ s 2)) acc))))"
+                   "(def- sum-l ((xs any) (a i64)) -> i64"
+                   "  (if (null xs) a (sum-l (cdr xs) (fx+ a (vec-ref (car xs) 0)))))"
+                   "(def- step-f ((i i64) (n i64) (st any) (a i64)) -> i64"
+                   "  (if (fx>= i n) (fx+ a (sum-l st 0))"
+                   "    (let* ((t1 (mk-l 200 i nil)) (t2 (mk-l 200 (fx+ i 1000) nil))"
+                   "           (s (fx+ (sum-l t1 0) (sum-l t2 0)))"
+                   "           (st2 (cons (vec i s (fxand s 255)) (cdr st))))"
+                   "      (step-f (fx+ i 1) n st2 (fx+ a (fxand s 1023))))))"
+                   "(def- run-pb () -> i64 (step-f 0 400 (mk-l 40 1 nil) 0))"
+                   "(export-c \"run_pb\" run-pb () -> i64)") "\n"))
+         (pb-js
+           (cat "const fs=require('fs'),mod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                "const inst=new WebAssembly.Instance(mod,{env:{alien_js_log(){},alien_js_error(){},alien_js_clock_ns(){return 0n;}}});\n"
+                "const e=inst.exports;e.alien_lib_init();const r=e.run_pb();\n"
+                "const dv=new DataView(e.memory.buffer),pg=e.memory.buffer.byteLength/65536;\n"
+                "const nsz=Number(dv.getBigInt64(4096+32,true)),maj=Number(dv.getBigInt64(4096+152,true));\n"
+                "if(r!==205723n||nsz<98304||maj>25||pg>12){console.error('PINBALL_CHURN_FAIL',{r,nsz,maj,pg});process.exit(1);}\n"
+                "console.log('PINBALL_CHURN_OK nsz='+nsz+' maj='+maj+' pg='+pg);\n"))
+         (e1 (run-audit-case "arena_tvec_old_o2" "-O2" ar-src (list "--lib" "--wasm-embedded") ar-js has-node))
+         (e2 (run-audit-case "arena_tvec_old_o1" "-O1" ar-src (list "--lib" "--wasm-embedded") ar-js has-node))
+         (e3 (run-audit-case "pinball_churn_latched_o2" "-O2" pb-src (list "--lib" "--wasm-embedded") pb-js has-node))
+         (e4
+           (sh/with-temp-dir "alien-w11-q"
+             (lambda (dir)
+               (let* ((qw1 (cat dir "/q_emb.wasm")) (qw2 (cat dir "/q_def.wasm"))
+                      (cq1 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "bench/awfy/aln/Queens.aln" "--target" "wasm32-wasi" "--out-obj" qw1 "-O2" "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1") ""))
+                      (cq2 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "bench/awfy/aln/Queens.aln" "--target" "wasm32-wasi" "--out-obj" qw2 "-O2") ""))
+                      (cx (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "bench/awfy/aln/Queens.aln" "--emit-air-l" "-O2") "")))
+                 (if (or (not (fx= (at cq1 0) 0)) (not (fx= (at cq2 0) 0)) (not (fx= (at cx 0) 0)))
+                   (progn (print (cat "FAIL: queens_short_circuit compile err=" (at cq1 2) " " (at cq2 2) " " (at cx 2))) 1)
+                   (let* ((w-or1 (w10-wasm-fn-op qw1 "queens-try__pwf__gk2" 1))
+                          (w-or2 (w10-wasm-fn-op qw2 "queens-try__pwf__gk2" 1))
+                          (ax (at cx 1))
+                          (p0 (string-find ax "(func queens-try__pwf " 0))
+                          (p1 (if (fx>= p0 0) (string-find ax "\n  (func " (fx+ p0 6)) -1))
+                          (pz (if (fx>= p0 0) (string-find ax "_r22zo_" p0) -1))
+                          (x-zo (and (fx>= p0 0) (fx>= pz p0) (or (fx< p1 0) (fx< pz p1)))))
+                     (if (and (fx= w-or1 0) (fx= w-or2 0) x-zo)
+                       (progn (print (cat "[PASS] queens_short_circuit_wasm: emb_or=" (str w-or1) " def_or=" (str w-or2) " x64_pwf_r22zo=t")) 0)
+                       (progn (print (cat "FAIL: queens_short_circuit_wasm: emb_or=" (str w-or1) " def_or=" (str w-or2) " x64_pwf_r22zo=" (str x-zo))) 1)))))))))
+    (if (and (fx= e1 0) (fx= e2 0) (fx= e3 0) (fx= e4 0)) 0 1)))
+
 ;; Run all embedded Wasm32 peak-memory, audit, and monotone heap-cap regression gates.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((has-node (fx= (at (sh/exec-cmd (list "node" "-v") "") 0) 0))
@@ -1094,7 +1174,8 @@
          (r11 (run-ffibuf-peak-audit has-node))
          (r12 (run-ffibuf-spill-ring-audit has-node))
          (r13 (run-lo-mono-audit has-node))
-         (r14 (run-wave10-rev-pocket-perm-audit has-node)))
-    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0) (fx= r12 0) (fx= r13 0) (fx= r14 0))
+         (r14 (run-wave10-rev-pocket-perm-audit has-node))
+         (r15 (run-wave11-audit has-node)))
+    (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0) (fx= r9 0) (fx= r10 0) (fx= r11 0) (fx= r12 0) (fx= r13 0) (fx= r14 0) (fx= r15 0))
       (progn (print "PASS: wasm_embedded_gc_peak_test") 0)
       1)))

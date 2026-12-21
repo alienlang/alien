@@ -1895,7 +1895,7 @@
             (t nil)))))))
 
 ;; Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery`, primitive `rt_ffi_*`, and hot allocs.
-;; Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+;; Semantics match Wasm32 runtime routines (`tc[sandbox] == 0`, single-threaded, no JIT); returns `(acc . mc)` or `nil`.
 (def xa-be-wasm-emit-call-inline (ins bi ii fx mc acc)
   (let* ((op (str (xa-air-inst-op ins)))
          (args (xa-air-inst-args ins))
@@ -1909,44 +1909,32 @@
       ((and (equal op "call.rt") (or vw-p in-p) (fx= (xa-list-len args) 2) (pairp ds) (null (cdr ds))
             (not (get fx "fn-compact")) (not (get fx "rt-p")))
        (let* ((ta (get fx "ta"))
-              (tb (get fx "tb"))
               (b0 (xa-be-wasm-tc-base))
               (caps (get mc "caps"))
               (no-ar (and (not (null caps)) (null (get caps "uses-arena"))))
               (ns (+ b0 (nth 0 (xa-air-tc-slot-info "nursery-start"))))
               (ab (+ b0 (nth 0 (xa-air-tc-slot-info "arena-base"))))
               (ne (+ b0 (nth 0 (xa-air-tc-slot-info "nursery-end"))))
-              (ad (+ b0 (nth 0 (xa-air-tc-slot-info "arena-depth"))))
               (os (+ b0 (nth 0 (xa-air-tc-slot-info "old-start"))))
               (ob (+ b0 (nth 0 (xa-air-tc-slot-info "old-bump"))))
               (r0 (xa-be-wasm-op (nth 1 args) 126 nil fx mc acc))
-              (a-nur (if no-ar
+              (a-nur (if (or vw-p no-ar)
                        (xa-be-wasm-asm (car r0)
                          (ltee ta) (i32 ns) (mem 41 3 0) (op 90)
                          (lget ta) (i32 ne) (mem 41 3 0) (op 84) (op 113))
                        (xa-be-wasm-asm (car r0)
                          (ltee ta) (i32 ns) (mem 41 3 0) (op 90)
-                         (lget ta) (i32 ab) (mem 41 3 0) (ltee tb) (op 90) (op 113)
+                         (lget ta) (i32 ab) (mem 41 3 0) (op 90) (op 113)
                          (lget ta) (i32 ne) (mem 41 3 0) (op 84) (op 113))))
-              (a-res (cond
-                       (in-p (xa-obj-wasm-op 173 a-nur))
-                       (no-ar
-                        (xa-be-wasm-asm a-nur
-                          (if 126) (i64 1)
-                          (else)
-                          (lget ta) (i32 os) (mem 41 3 0) (op 90)
-                          (lget ta) (i32 ob) (mem 41 3 0) (op 84) (op 113)
-                          (op 173)
-                          (end)))
-                       (t
-                        (xa-be-wasm-asm a-nur
-                          (if 126) (i64 1)
-                          (else)
-                          (lget tb) (i32 ad) (mem 41 3 0) (op 132) (op 80)
-                          (lget ta) (i32 os) (mem 41 3 0) (op 90) (op 113)
-                          (lget ta) (i32 ob) (mem 41 3 0) (op 84) (op 113)
-                          (op 173)
-                          (end))))))
+              (a-res (if in-p
+                       (xa-obj-wasm-op 173 a-nur)
+                       (xa-be-wasm-asm a-nur
+                         (if 126) (i64 1)
+                         (else)
+                         (lget ta) (i32 os) (mem 41 3 0) (op 90)
+                         (lget ta) (i32 ob) (mem 41 3 0) (op 84) (op 113)
+                         (op 173)
+                         (end)))))
          (cons (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx a-res) (cdr r0))))
       ((equal op "call.rt")
        (let ((fi (xa-be-wasm-emit-ffi-inline nm args ds bi ii fx mc acc)))
