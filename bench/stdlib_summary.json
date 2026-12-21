@@ -5,7 +5,7 @@
       "suite_median": 2.176,
       "suites": 143,
       "suites_faster": 141,
-      "workload_geomean": 2.204,
+      "workload_geomean": 2.205,
       "workload_median": 1.873,
       "workload_p25": 1.292,
       "workload_p75": 3.308,
@@ -25,11 +25,11 @@
       "workloads_faster": 465
     },
     "go": {
-      "suite_geomean": 4.029,
+      "suite_geomean": 4.031,
       "suite_median": 4.046,
       "suites": 141,
       "suites_faster": 141,
-      "workload_geomean": 3.96,
+      "workload_geomean": 3.963,
       "workload_median": 3.565,
       "workload_p25": 2.183,
       "workload_p75": 6.178,
@@ -37,11 +37,11 @@
       "workloads_faster": 477
     },
     "node": {
-      "suite_geomean": 8.462,
+      "suite_geomean": 8.465,
       "suite_median": 8.868,
       "suites": 139,
       "suites_faster": 139,
-      "workload_geomean": 8.579,
+      "workload_geomean": 8.582,
       "workload_median": 8.064,
       "workload_p25": 4.314,
       "workload_p75": 15.136,
@@ -49,11 +49,11 @@
       "workloads_faster": 460
     },
     "python": {
-      "suite_geomean": 37.982,
+      "suite_geomean": 38.004,
       "suite_median": 36.636,
       "suites": 144,
       "suites_faster": 143,
-      "workload_geomean": 32.047,
+      "workload_geomean": 32.08,
       "workload_median": 39.443,
       "workload_p25": 8.207,
       "workload_p75": 107.484,
@@ -709,11 +709,11 @@
       "workloads": 3
     },
     "netarch": {
-      "best_native": 1.481,
-      "c": 1.531,
-      "go": 3.517,
-      "node": 16.742,
-      "python": 10.856,
+      "best_native": 1.515,
+      "c": 1.564,
+      "go": 3.723,
+      "node": 17.618,
+      "python": 11.808,
       "workloads": 6
     },
     "netflow": {
