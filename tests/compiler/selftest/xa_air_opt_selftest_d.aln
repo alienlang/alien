@@ -3410,6 +3410,76 @@
          (fx> (string-find pac-m4b "(t0 " 0) (string-find pac-m4b "(t4 " 0))
          (car (xa-air-verify-mod (xa-air-mk-mod "tac" nil (list rac-m4b) nil))))))
 
+;; Build one Mode-3B single-predecessor IR test module with header/guard blocks `mid` and
+;; either ascending (`up-p = t`) or descending (`up-p = nil`) latches (`fl-p` adds `f1`).
+(def- xa-air-r3mb-sp-mod ((nm str) (params str) (init str) (mid str) (up-p bool) (fl-p bool))
+  -> str
+  (let* ((op (if up-p "l.add" "l.sub"))
+         (f1a (if fl-p " (i 0)" ""))
+         (f1b (if fl-p (if up-p " (i 0)" " (i 1)") ""))
+         (hdr (cat "(air-module " nm " (func f ((v val ((kind i32-vec))) " params
+                   ") -> (i64) (attrs (effects read write alloc move hp trap div noreturn)"
+                   " loop-opt) (block entry ((v val ((kind i32-vec))) " params
+                   ") (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr " init ")) "))
+         (body (cat "(block body () (= (u0 b1) (l.ult i ln)) (br u0 ld0 oob)) "
+                    "(block ld0 () (= (x0 i32) (l.loadx (type i32) v i (i 4) (i 11))) "
+                    "(= (x0e i64) (l.sext (type i64) x0)) (= (p b1) (l.eq x0e (i 0))) "
+                    "(br p br1 br2)) "
+                    "(block br1 () (= (i1 i64) (" op " i (i 1))) (jump hdr i1" f1a " acc)) "
+                    "(block br2 () (= (i2 i64) (" op " i (i 1))) "
+                    "(= (a2 i64) (l.add acc x0e)) (jump hdr i2" f1b " a2)) "
+                    "(block oob () (attrs cold) (trap (sym bounds))) "
+                    "(block done () (ret acc))))")))
+    (cat hdr mid body)))
+
+;; Regression check for single-predecessor `tbid` guards in Mode-3B (`xa-air-r3mb-cmp-blk`):
+;; rejects multi-pred `tbid` on `'up` (`l.lt`/`l.ge`), `'down` (`l.ge`/`l.lt`), and `nz-d`,
+;; while keeping single-pred cloning (including OR-joined `nz-d` `f0` with single-pred `tbid`).
+(def- xa-air-r3mb-single-pred-ok-p () -> bool
+  (let* ((pu "(n i64) (fl i64)") (iu "(i 0) fl (i 0)")
+         (pd "(i0 i64) (fl i64)") (id "i0 fl (i 0)")
+         (pz "(i0 i64) (n i64) (fl i64)") (iz "i0 fl (i 0)")
+         (h-fl "(block hdr ((i i64) (f1 i64) (acc i64)) (attrs loop-header) ")
+         (h-no "(block hdr ((i i64) (acc i64)) (attrs loop-header) ")
+         (or2 "(block or2 () (= (c2 b1) (l.eq f1 (i 1))) (br c2 body done)) ")
+         (up-lt-mp (xa-air-r3mb-sp-mod "tul" pu iu
+                     (cat h-fl "(= (c b1) (l.lt i n)) (br c body or2)) " or2) t t))
+         (up-ge-mp (xa-air-r3mb-sp-mod "tug" pu iu
+                     (cat h-fl "(= (c b1) (l.ge i n)) (br c or2 body)) " or2) t t))
+         (dn-ge-mp (xa-air-r3mb-sp-mod "tdg" pd id
+                     (cat h-fl "(= (c b1) (l.ge i (i 1))) (br c body or2)) " or2) nil t))
+         (dn-lt-mp (xa-air-r3mb-sp-mod "tdl" pd id
+                     (cat h-fl "(= (c b1) (l.lt i (i 1))) (br c or2 body)) " or2) nil t))
+         (nzd-tb-mp (xa-air-r3mb-sp-mod "tzb" pz iz
+                      (cat h-fl "(= (z b1) (l.eq i (i 0))) (br z done chk)) "
+                           "(block chk () (= (c b1) (l.lt i n)) (br c body or2)) " or2) t t))
+         (nzd-f0-mp (xa-air-r3mb-sp-mod "tzf" pz iz
+                      (cat h-fl "(= (z b1) (l.eq i (i 0))) (br z zarm chk)) "
+                           "(block zarm () (= (c2 b1) (l.eq f1 (i 1))) (br c2 chk done)) "
+                           "(block chk () (= (c b1) (l.lt i n)) (br c body done)) ") t t))
+         (nzd-ok (xa-air-r3mb-sp-mod "tzo" "(i0 i64) (n i64)" "i0 (i 0)"
+                   (cat h-no "(= (z b1) (l.eq i (i 0))) (br z done chk)) "
+                        "(block chk () (= (c b1) (l.lt i n)) (br c body done)) ") t nil))
+         (up-lt-ok (xa-air-r3mb-sp-mod "tuo" "(n i64)" "(i 0) (i 0)"
+                     (cat h-no "(= (c b1) (l.lt i n)) (br c body done)) ") t nil))
+         (up-ge-ok (xa-air-r3mb-sp-mod "tgo" "(n i64)" "(i 0) (i 0)"
+                     (cat h-no "(= (c b1) (l.ge i n)) (br c done body)) ") t nil))
+         (dn-ge-ok (xa-air-r3mb-sp-mod "dgo" "(i0 i64) (lo i64)" "i0 (i 0)"
+                     (cat h-no "(= (c b1) (l.ge i lo)) (br c body done)) ") nil nil))
+         (dn-lt-ok (xa-air-r3mb-sp-mod "dlo" "(i0 i64) (lo i64)" "i0 (i 0)"
+                     (cat h-no "(= (c b1) (l.lt i lo)) (br c done body)) ") nil nil)))
+    (and (xa-air-w14-r4-chk up-lt-mp 'mlb nil nil "_mlf")
+         (xa-air-w14-r4-chk up-ge-mp 'mlb nil nil "_mlf")
+         (xa-air-w14-r4-chk dn-ge-mp 'mlb nil nil "_mlf")
+         (xa-air-w14-r4-chk dn-lt-mp 'mlb nil nil "_mlf")
+         (xa-air-w14-r4-chk nzd-tb-mp 'mlb nil nil "_mlf")
+         (xa-air-w14-r4-chk nzd-f0-mp 'mlb t '("_mlf") nil)
+         (xa-air-w14-r4-chk nzd-ok 'mlb t '("_mlf") nil)
+         (xa-air-w14-r4-chk up-lt-ok 'mlb t '("_mlf") nil)
+         (xa-air-w14-r4-chk up-ge-ok 'mlb t '("_mlf") nil)
+         (xa-air-w14-r4-chk dn-ge-ok 'mlb t '("_mlf") nil)
+         (xa-air-w14-r4-chk dn-lt-ok 'mlb t '("_mlf") nil))))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -3426,11 +3496,16 @@
                   (cons "r5-ou" (xa-air-r5-ou-audit-ok-p))
                   (cons "w14r4s" (xa-air-w14-r4-sound-ok-p))
                   (cons "r3mb-lut-only" (xa-air-r3mb-lut-only-ok-p))
-                  (cons "m4b-lvbce" (xa-air-m4b-lv-bce-fh-mask-ok-p)))))
-    (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t) (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
-             (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t) (eq (cdr (nth 6 rs)) t) (eq (cdr (nth 7 rs)) t)
-             (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t) (eq (cdr (nth 10 rs)) t) (eq (cdr (nth 11 rs)) t)
-             (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t) (eq (cdr (nth 14 rs)) t))
+                  (cons "m4b-lvbce" (xa-air-m4b-lv-bce-fh-mask-ok-p))
+                  (cons "r3mb-single-pred" (xa-air-r3mb-single-pred-ok-p)))))
+    (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t)
+             (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
+             (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t)
+             (eq (cdr (nth 6 rs)) t) (eq (cdr (nth 7 rs)) t)
+             (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t)
+             (eq (cdr (nth 10 rs)) t) (eq (cdr (nth 11 rs)) t)
+             (eq (cdr (nth 12 rs)) t) (eq (cdr (nth 13 rs)) t)
+             (eq (cdr (nth 14 rs)) t) (eq (cdr (nth 15 rs)) t))
       t rs)))
 
 ;; Normalize `rlen` map by dropping `nil`-valued entries (semantically identical to absent keys).
