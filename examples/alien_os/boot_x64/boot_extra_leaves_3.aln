@@ -6,7 +6,7 @@
 (def xa-boot-afs-vol-src ()
   '(;; Return 1 iff buf[off..off+512) holds a valid AlienFS v1 superblock.
     (def afs_vol_valid_super_at ((buf (slice u8)) (off i64)) -> i64
-      (if (or (< off 0) (> (+ off 512) (len buf))) (return 0))
+      (if (or (< off 0) (< (len buf) 512) (> off (- (len buf) 512))) (return 0))
       (if (or (!= (at buf off) 65) (!= (at buf (+ off 1)) 76) (!= (at buf (+ off 2)) 73)
               (!= (at buf (+ off 3)) 69) (!= (at buf (+ off 4)) 78) (!= (at buf (+ off 5)) 70)
               (!= (at buf (+ off 6)) 83) (!= (at buf (+ off 7)) 0)
@@ -20,8 +20,8 @@
       (let* ((klen i64 (bit-and meta 255))
              (hi i64 (bit-and (shr meta 8) 255))
              (ins i64 (bit-and (shr meta 16) 1)))
-        (if (or (< (len vol) 39500) (< koff 0) (> (+ koff klen) (len buf))
-                (> hi 127) (<= klen 0) (> klen 32))
+        (if (or (< (len vol) 39500) (> hi 127) (u> (- klen 1) 31)
+                (< (len buf) klen) (u> koff (- (len buf) klen)))
           (return -1))
         (let* ((tag i64 (call-leaf afs_aln_key_tag buf koff klen))
                (free_idx i64 -1)
@@ -46,7 +46,7 @@
 
     ;; Apply a validated PUT/DEL record at buf[off..off+512) to vol.entries[idx].
     (def afs_vol_apply_rec ((vol (slice u8 mut)) (buf (slice u8)) (off i64) (idx i64)) -> i64
-      (if (or (< (len vol) 39500) (< off 0) (> (+ off 512) (len buf)) (< idx 0) (>= idx 127))
+      (if (or (< (len vol) 39500) (< off 0) (< (len buf) 512) (> off (- (len buf) 512)) (< idx 0) (>= idx 127))
         (return -1))
       (let* ((base i64 (+ 2416 (* idx 292)))
              (op i64 (at buf (+ off 8)))

@@ -943,15 +943,124 @@
   (let ((r (sh/exec-timeout 15 nil (cons vmm args) "")))
     (and (fx= (at r 0) rc) (has-sub (at r 2) sub))))
 
-;; Verify --input-script ""/missing fail closed (rc=1) and --input-script does not collide with required flag bits (rc=2).
-(def- test-empty-input-script-guards ((work str) (good-scr str)) -> bool (!io !fs-ro !exec)
-  (let ((vmm (cat work "/desktop_hw_vmm")) (gst (cat work "/desktop_hw_guest.elf")) (e "cannot load --input-script"))
+;; Build Pure-Alien probe source testing overflow-safe bounds checks in desktop_hw_guest_leaves.o.
+(def- guest-leaf-bounds-src () -> str
+  (cat
+    "(extern-c sha-span \"dhw_aln_sha256_span\" ((m c-ptr) (ml u64) (s c-ptr) (sl u64) (o u64) (n u64)) -> i64)\n"
+    "(extern-c be32-put \"dhw_aln_be32_put\" ((b c-ptr) (bl u64) (p u64) (v i64)) -> i64)\n"
+    "(extern-c tpm-pwap \"dhw_aln_tpm_pwap\" ((b c-ptr) (bl u64) (p u64)) -> i64)\n"
+    "(extern-c blk-op \"dhw_aln_blk_st_op\" ((st c-ptr) (stl u64) (sc c-ptr) (scl u64) (k i64)) -> i64)\n"
+    "(extern-c fmt-u64 \"dhw_aln_fmt_u64\" ((b c-ptr) (bl u64) (p u64) (v u64)) -> i64)\n"
+    "(extern-c fmt-i64 \"dhw_aln_fmt_i64\" ((b c-ptr) (bl u64) (p u64) (v i64)) -> i64)\n"
+    "(extern-c fmt-h32 \"dhw_aln_fmt_hex32\" ((b c-ptr) (bl u64) (p u64) (v u64)) -> i64)\n"
+    "(extern-c pass-sp \"dhw_aln_passphrase_match_span\" ((b c-ptr) (bl u64) (s c-ptr) (sl u64) (o u64) (n u64)) -> i64)\n"
+    "(def- copy32 ((dst int) (doff i64) (src int) (i i64)) -> bool !ffi\n"
+    "  (if (fx>= i 32) t (progn (ffi-write-u8 dst (fx+ doff i) (ffi-read-u8 src i)) (copy32 dst doff src (fx+ i 1)))))\n"
+    "(def- sign-man ((st int) (scr int) (psec i64) (sbase int)) -> bool !ffi\n"
+    "  (ffi-memset st 0 2048) (ffi-memset scr 0 688)\n"
+    "  (ffi-write-i32 st 512 1095713355) (ffi-write-i32 st 516 1)\n"
+    "  (ffi-write-i32 st 528 1024) (ffi-write-i32 st 532 psec) (ffi-write-u64 scr 680 sbase)\n"
+    "  (sha-span st 2048 scr 688 512 88) (copy32 st 600 scr 0) (copy32 scr 640 scr 0))\n"
+    "(def- check-fmt-pass ((msg int) (scr int) (out int)) -> bool !ffi\n"
+    "  (let* ((imax 9223372036854775807) (imin 9223372036854775808)\n"
+    "         (f-ok (and (= (fmt-u64 out 64 imax 42) imax) (= (fmt-u64 out imin 0 42) 0) (= (fmt-u64 out 23 0 42) 0)\n"
+    "                    (= (fmt-u64 out 24 1 42) 1) (= (fmt-u64 out 24 0 42) 2)\n"
+    "                    (= (ffi-read-u8 out 0) 52) (= (ffi-read-u8 out 1) 50)\n"
+    "                    (= (fmt-i64 out 64 imax -7) imax) (= (fmt-i64 out imin 0 -7) 0) (= (fmt-i64 out 24 0 -7) 0)\n"
+    "                    (= (fmt-i64 out 25 1 -7) 1) (= (fmt-i64 out 25 0 -7) 2)\n"
+    "                    (= (ffi-read-u8 out 0) 45) (= (ffi-read-u8 out 1) 55)\n"
+    "                    (= (fmt-h32 out 64 imax 42) imax) (= (fmt-h32 out imin 0 42) 0) (= (fmt-h32 out 9 0 42) 0)\n"
+    "                    (= (fmt-h32 out 10 1 42) 1) (= (fmt-h32 out 10 0 42) 10)\n"
+    "                    (= (ffi-read-u8 out 0) 48) (= (ffi-read-u8 out 1) 120)))\n"
+    "         (_ (progn (ffi-write-bytes (ffi-ptr-add msg 1) 15 \"alien-hw-unlock\") (ffi-write-u8 scr 0 170)))\n"
+    "         (p1 (and (= (pass-sp msg 64 scr 640 imax 1) 0) (= (ffi-read-u8 scr 0) 170)\n"
+    "                  (= (pass-sp msg imin scr 640 1 15) 0) (= (ffi-read-u8 scr 0) 170)\n"
+    "                  (= (pass-sp msg 64 scr 640 65 0) 0) (= (ffi-read-u8 scr 0) 170)\n"
+    "                  (= (pass-sp msg 64 scr 640 64 1) 0) (= (ffi-read-u8 scr 0) 170)))\n"
+    "         (_ (ffi-write-bytes (ffi-ptr-add msg 49) 15 \"alien-hw-unlock\"))\n"
+    "         (p2 (= (pass-sp msg 64 scr 640 49 15) 1)))\n"
+    "    (and f-ok p1 p2)))\n"
+    "(def main () -> i64 (!io !ffi)\n"
+    "  (let* ((msg (ffi-alloc-buf 64)) (scr (ffi-alloc-buf 688)) (out (ffi-alloc-buf 64)) (st (ffi-alloc-buf 2048))\n"
+    "         (imax 9223372036854775807) (imin 9223372036854775808) (umax 18446744073709551615)\n"
+    "         (_ (sign-man st scr 0 umax)) (b-wrap (= (blk-op st 2048 scr 688 5) 2))\n"
+    "         (_ (sign-man st scr 0 4294967295)) (b-u32m (= (blk-op st 2048 scr 688 5) 2))\n"
+    "         (_ (sign-man st scr 4294967295 4294967294)) (b-ok (= (blk-op st 2048 scr 688 5) 0))\n"
+    "         (_ (ffi-memset msg 0 64))\n"
+    "         (ok (and (= (sha-span msg 64 scr 640 imax 1) -1) (= (sha-span msg imin scr 640 1 0) -1)\n"
+    "                  (= (sha-span msg imin scr 640 1 4) -1)\n"
+    "                  (= (sha-span msg 64 scr 640 0 imax) -1) (= (sha-span msg 64 scr 640 64 1) -1)\n"
+    "                  (= (sha-span msg 63 scr 640 0 63) 0) (= (ffi-read-u8 scr 0) 199) (= (ffi-read-u8 scr 1) 114)\n"
+    "                  (= (sha-span msg 64 scr 640 0 64) 0) (= (ffi-read-u8 scr 0) 245) (= (ffi-read-u8 scr 1) 165)\n"
+    "                  (= (sha-span msg 64 scr 640 64 0) 0) (= (ffi-read-u8 scr 0) 227) (= (ffi-read-u8 scr 1) 176)\n"
+    "                  (= (be32-put out 32 imax 1) -1) (= (be32-put out imin 0 1) -1) (= (be32-put out 3 0 1) -1)\n"
+    "                  (= (be32-put out 4 1 1) -1) (= (be32-put out 4 0 19088743) 4)\n"
+    "                  (= (ffi-read-u8 out 0) 1) (= (ffi-read-u8 out 3) 103)\n"
+    "                  (= (tpm-pwap out 32 imax) -1) (= (tpm-pwap out imin 0) -1) (= (tpm-pwap out 12 0) -1)\n"
+    "                  (= (tpm-pwap out 13 1) -1) (= (tpm-pwap out 13 0) 13)\n"
+    "                  b-wrap b-u32m b-ok (check-fmt-pass msg scr out))))\n"
+    "    (ffi-free-buf msg 64) (ffi-free-buf scr 688) (ffi-free-buf out 64) (ffi-free-buf st 2048)\n"
+    "    (if ok 0 1)))\n"))
+
+;; Compile and run a Pure-Alien probe linking desktop_hw_guest_leaves.o to pin overflow-safe bounds checks.
+(def- test-guest-leaf-bounds ((work str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((lobj (cat work "/desktop_hw_guest_leaves.o"))
+         (psrc (cat work "/gleaf_bounds_probe.aln"))
+         (pobj (cat work "/gleaf_bounds_probe.o"))
+         (pbin (cat work "/gleaf_bounds_probe")))
+    (if (not (sh/file-p lobj))
+      nil
+      (progn
+        (write-file psrc (guest-leaf-bounds-src))
+        (let* ((rc1 (sh/exec-timeout 60 nil (list "./build/alien" "--file" psrc "-O2" "--out-obj" pobj) ""))
+               (rc2 (if (fx= (at rc1 0) 0)
+                      (sh/exec-timeout 30 nil (list "cc" pobj lobj "-lpthread" "-lm" "-o" pbin) "")
+                      rc1))
+               (rc3 (if (fx= (at rc2 0) 0) (sh/exec-timeout 15 nil (list pbin) "") rc2)))
+          (sh/exec-timeout 10 nil (list "rm" "-f" "--" psrc pobj pbin) "")
+          (fx= (at rc3 0) 0))))))
+
+;; Verify all empty-path CLI overrides fail closed (rc=1), --ptr-auth 1 preserves high bits & clears bit 512, and required flags work.
+(def- test-empty-input-script-guards ((work str) (good-scr str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((vmm (cat work "/desktop_hw_vmm"))
+         (gst (cat work "/desktop_hw_guest.elf"))
+         (e "cannot load --input-script")
+         (eb "unsafe --blk-image path")
+         (gblk (cat work "/g12_good.img"))
+         (gppm (cat work "/g12_good.ppm"))
+         (gtnv (cat work "/g12_good.tnv"))
+         (pa-r (sh/exec-timeout 30 nil
+                 (list vmm "--kernel" gst "--scenario" "i" "--input-script" good-scr
+                       "--ptr-auth" "0" "--ptr-auth" "1" "--timeout" "10")
+                 "")))
     (and (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" "" "--timeout" "5") 1 e)
          (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" good-scr "--input-script" "" "--timeout" "5") 1 e)
          (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" (cat work "/missing_g12.scr") "--timeout" "5") 1 e)
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--blk-image" "" "--timeout" "5") 1 eb)
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--blk-image" gblk "--blk-image" "" "--timeout" "5") 1 eb)
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--blk-image" "" "--ptr-auth" "1" "--timeout" "5") 1 eb)
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--scanout-ppm" "" "--timeout" "5") 1 "invalid --scanout-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--scanout-out" "" "--timeout" "5") 1 "invalid --scanout-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--scanout-ppm" gppm "--scanout-ppm" "" "--timeout" "5") 1 "invalid --scanout-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--scanout-ppm" "" "--ptr-auth" "1" "--timeout" "5") 1 "invalid --scanout-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--scanout-ppm" "" "--kvm-dev" "/dev/null" "--timeout" "5") 1 "invalid --scanout-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--lock-ppm" "" "--timeout" "5") 1 "invalid --lock-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--lock-ppm" "" "--ptr-auth" "1" "--timeout" "5") 1 "invalid --lock-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--unlock-ppm" "" "--timeout" "5") 1 "invalid --unlock-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--unlock-ppm" "" "--ptr-auth" "1" "--timeout" "5") 1 "invalid --unlock-ppm")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--floor-file" "" "--timeout" "5") 1 "invalid floor file")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--tpm-nv" "" "--timeout" "5") 1 "TPM_NV_INVALID")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--tpm-nv" "" "--tpm-nv-init" "--timeout" "5") 1 "TPM_NV_INVALID")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--tpm-nv" gtnv "--tpm-anchor" "" "--timeout" "5") 1 "TPM_ANCHOR_INVALID")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--tpm-nv" gtnv "--tpm-anchor" "" "--tpm-nv-init" "--timeout" "5") 1 "TPM_ANCHOR_INVALID")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--snap-dir" "" "--timeout" "5") 1 "unsafe --snap-dir")
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--kvm-dev" "" "--timeout" "5") 1 "invalid --kvm-dev")
+         (fx= (at pa-r 0) 0)
+         (has-sub (at pa-r 1) "(ok flush 2 7 4252810266012233)")
          (vmm-cli-expect vmm (list "--scenario" "a" "--input-script" good-scr "--timeout" "5") 2 "Usage:")
          (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" good-scr "--require-floor" "--timeout" "5") 2 "Usage:")
-         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" good-scr "--require-tpm-nv" "--timeout" "5") 2 "Usage:"))))
+         (vmm-cli-expect vmm (list "--kernel" gst "--scenario" "a" "--input-script" good-scr "--require-tpm-nv" "--timeout" "5") 2 "Usage:")
+         (test-guest-leaf-bounds work))))
 
 ;; Group 12: Interactive KVM fixture (pointer/launcher/SAK/unlock/true-timer-redraw/2nd-SAK, EINTR>=1, SIGUSR1 mask, Unix sock).
 (def- test-group12-interactive-fixture ((work str)) -> sym (!io !fs-ro !fs !exec)

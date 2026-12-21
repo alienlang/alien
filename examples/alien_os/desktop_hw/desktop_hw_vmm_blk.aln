@@ -54,10 +54,10 @@
           (cons t (cons dir base))))))
 
   ;; Initialize VirtIO-Blk state: pin no-symlink parent dirfd and load existing regular image if present.
-  (def blk-init! ((image-path str)) -> BlkSt (!io !ffi)
+  (def blk-init! ((has-blk bool) (image-path str)) -> BlkSt (!io !ffi)
     (let ((regs (ffi-alloc-buf 72)))
       (ffi-write-i64 regs 0 -1)
-      (if (fx= (len image-path) 0)
+      (if (not has-blk)
         (make-BlkSt t regs 0 "")
         (let ((sp (blk-split-path image-path)))
           (if (not (car sp))

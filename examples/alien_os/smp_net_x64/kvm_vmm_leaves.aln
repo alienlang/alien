@@ -150,7 +150,7 @@
   '(;; Patch kvm_cpuid_entry2[0..nent) (stride 40B) for APIC id and optional SMAP/UMIP masking.
     ;; mask_flags: bit 0 = mask SMAP (leaf 7 ebx bit 20), bit 1 = mask UMIP (leaf 7 ecx bit 2).
     (def vmm_aln_patch_cpuid ((ents (slice u8 mut)) (nent i64) (id i64) (mflags i64)) -> i64
-      (if (or (< nent 0) (< (len ents) (* nent 40))) (return -1))
+      (if (or (< nent 0) (> nent 230584300921369395) (< (len ents) (* nent 40))) (return -1))
       (let* ((k i64 0)
              (id24 i64 (shl (bit-and id 255) 24)))
         (while (< k nent)

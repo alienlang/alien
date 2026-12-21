@@ -105,7 +105,7 @@
               (return (req! ctx 1 1 16 0 port)))))
         (if (= pc 1)
           (let* ((bi i64 (load-u64 ctx 760)))
-            (if (or (u< bi 4096) (u> (+ bi 56) 28672)) (return (call-leaf sk_fail ctx 1)))
+            (if (or (u< bi 4096) (u> bi 28616)) (return (call-leaf sk_fail ctx 1)))
             (let* ((off i64 (- bi 4096))
                    (magic i64 (load-u32 b0 off))
                    (cpa i64 (load-u64 b0 (+ off 24))))

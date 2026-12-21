@@ -212,8 +212,11 @@
         (cons t 1)
         (let ((buf (ffi-ptr-add (TpmSt-meta st) 8)))
           (cond
-            ((and (fx> (len flr) 0)
-                  (posix/read-exact-nofollow flr buf 12)
+            ((fx= (len flr) 0)
+             (progn
+               (print-err "desktop_hw_vmm: missing, corrupt, or invalid floor file ")
+               (cons nil 0)))
+            ((and (posix/read-exact-nofollow flr buf 12)
                   (equal (ffi-read-str buf 4) "AOSF")
                   (fx= (ffi-crc32c buf 8) (ffi-read-u32 buf 8)))
              (cons t (ffi-read-u32 buf 4)))
@@ -238,6 +241,8 @@
     (let ((anc-path (TpmSt-anc-path st)))
       (cond
         ((not has-anc) t)
+        ((fx= (len anc-path) 0)
+         (progn (print-err "desktop_hw_vmm: TPM_ANCHOR_INVALID: empty --tpm-anchor path") nil))
         ((posix/path-exists? anc-path)
          (if (not (load-tpm-anchor-file! st anc-path))
            (progn (print-err (cat "desktop_hw_vmm: TPM_ANCHOR_CORRUPT: " anc-path)) nil)
@@ -276,14 +281,17 @@
                         (req-tpm bool) (tpm-init bool)) -> bool (!io !ffi)
     (init-empty-tpm-nv! (TpmSt-nv st))
     (let ((nv-path (TpmSt-nv-path st)))
-      (if (and has-nv (or (fx= (len nv-path) 0) (not (load-tpm-nv-file! st nv-path))))
-        (cond
-          ((posix/path-exists? nv-path)
-           (progn (print-err (cat "desktop_hw_vmm: TPM_NV_CORRUPT: " nv-path)) nil))
-          ((and req-tpm (not tpm-init))
-           (progn
-             (print-err (cat "desktop_hw_vmm: TPM_NV_MISSING: " nv-path
-                             " (pass --tpm-nv-init to initialize)"))
-             nil))
-          (t (check-anchor-state! st has-anc req-tpm tpm-init)))
-        (check-anchor-state! st has-anc req-tpm tpm-init)))))
+      (cond
+        ((and has-nv (fx= (len nv-path) 0))
+         (progn (print-err "desktop_hw_vmm: TPM_NV_INVALID: empty --tpm-nv path") nil))
+        ((and has-nv (not (load-tpm-nv-file! st nv-path)))
+         (cond
+           ((posix/path-exists? nv-path)
+            (progn (print-err (cat "desktop_hw_vmm: TPM_NV_CORRUPT: " nv-path)) nil))
+           ((and req-tpm (not tpm-init))
+            (progn
+              (print-err (cat "desktop_hw_vmm: TPM_NV_MISSING: " nv-path
+                              " (pass --tpm-nv-init to initialize)"))
+              nil))
+           (t (check-anchor-state! st has-anc req-tpm tpm-init))))
+        (t (check-anchor-state! st has-anc req-tpm tpm-init))))))
