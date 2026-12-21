@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-pins: bench/verify/ml_mobile/MlMobileLayoutProofs.pins
 /-
   MlMobileLayoutProofs.lean -- Wave 1 + Wave 2 + Wave 4 weight layout bijections, size formulas,
   static row-group thread partition proofs and 16 KiB-aligned no-copy span cover proof

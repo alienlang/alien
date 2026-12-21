@@ -871,14 +871,16 @@
 ;; and `TOOL_PATH`, exactly one rule naming the target, and its recipe matches the pinned fail-closed recipe.
 (def- check-ml-mobile-recipe ((lines (list str))) -> i64 !io
   (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
-                   (cat " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
-                        (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \\"
-                             (cat " \t  bench/verify/ml_mobile/MlMobileQuantContracts.lean \\"
-                                  (cat " \t  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \\"
-                                       (cat " \t  bench/verify/ml_mobile/MlMobilePlanContracts.lean \\"
-                                            (cat " \t  bench/verify/ml_mobile/MlMobileQuantProofs.lean \\"
-                                                 (cat " \t  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \\"
-                                                      " \t  bench/verify/ml_mobile/MlMobilePlanProofs.lean"))))))))))
+                   (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-extraction.aln --self-test; \\"
+                        (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --self-test; \\"
+                             (cat " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
+                                  (cat " \tbuild/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \\"
+                                       (cat " \t  bench/verify/ml_mobile/MlMobileQuantContracts.lean \\"
+                                            (cat " \t  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \\"
+                                                 (cat " \t  bench/verify/ml_mobile/MlMobilePlanContracts.lean \\"
+                                                      (cat " \t  bench/verify/ml_mobile/MlMobileQuantProofs.lean \\"
+                                                           (cat " \t  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \\"
+                                                                " \t  bench/verify/ml_mobile/MlMobilePlanProofs.lean"))))))))))))
     (cond
       ((mk-has-recipeprefix-p lines)
        (progn (print-err "[FAIL] Makefile verify-ml-mobile: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))
