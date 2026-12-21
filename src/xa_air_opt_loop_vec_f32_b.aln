@@ -9,49 +9,6 @@
 ;;; 5. Vector Body DAG Emitter (`xa-lvf-emit-*`)
 ;;; ============================================================================
 
-;; Return `bits` when `(not need-f32)` or `bits` is bit-exact in binary32, else nil.
-(def- xa-lvf-const-f64-fin (bits need-f32)
-  (if (and need-f32 (not (xa-lvf-f32-exact-bits-p bits))) nil bits))
-
-;; Extract IEEE-754 binary64 integer bit pattern of compile-time constant `op` (unwrapping up to `d` `l.cvt` hops
-;; via self-tail-recursion), or nil if dynamic. Boxed `h.const` f64 payload sits at byte offset +3 (tag 5).
-(def- xa-lvf-const-f64-bits (op (fx vec) (d i64) need-f32)
-  (cond
-    ((fx<= d 0) nil)
-    ((eq (xa-air-v-op-tag op) 'imm-f)
-     (xa-lvf-const-f64-fin (xa-be-a64-f64-to-bits (f64 (nth 1 op))) need-f32))
-    ((not (xa-air-opt-licm-var-p op)) nil)
-    (t
-     (let ((dop (xa-air-opt-loop-def-op op fx)) (as (xa-air-opt-loop-def-args op fx)))
-       (cond
-         ((and (equal dop "l.bitcast") (fx= (xa-list-len as) 2)
-               (equal (nth 0 as) (xa-air-top "f64"))
-               (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
-          (xa-lvf-const-f64-fin (nth 1 (nth 1 as)) need-f32))
-         ((and (or (equal dop "l.cvt.f32.f64") (equal dop "l.cvt.f64.f32")) (fx= (xa-list-len as) 1))
-          (xa-lvf-const-f64-bits (nth 0 as) fx (fx- d 1) t))
-         ((and (equal dop "l.load") (fx= (xa-list-len as) 3)
-               (equal (nth 0 as) (xa-air-top "f64"))
-               (equal (nth 2 as) (xa-air-iop 3))
-               (xa-air-opt-licm-var-p (nth 1 as))
-               (equal (xa-air-opt-loop-def-op (nth 1 as) fx) "h.const"))
-          (let ((ha (xa-air-opt-loop-def-args (nth 1 as) fx)))
-            (if (and (fx= (xa-list-len ha) 1) (eq (xa-air-v-op-tag (car ha)) 'imm-f))
-              (xa-lvf-const-f64-fin (xa-be-a64-f64-to-bits (f64 (nth 1 (car ha)))) need-f32)
-              nil)))
-         (t nil))))))
-
-;; True when IEEE-754 binary64 bit pattern `bits` is non-NaN and bit-exact in binary32 (zero, Inf, or normal f32).
-(def- xa-lvf-f32-exact-bits-p (bits)
-  (if (or (not (numberp bits)) (f64p bits)) nil
-    (let* ((u (if (< bits 0) (+ bits 18446744073709551616) bits))
-           (r (mod u 9223372036854775808))
-           (e (/ r 4503599627370496))
-           (m (mod r 4503599627370496)))
-      (or (and (= e 0) (= m 0))
-          (and (= e 2047) (= m 0))
-          (and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))))))
-
 ;; Materialize and guard every invariant leaf in `invs` inside D2 dispatch: returns `(list conds scmap ms)` or nil.
 (def- xa-lvf-prep-invs (invs lp fx am ms conds scmap)
   (if (null invs)
@@ -1642,22 +1599,35 @@
     (let ((iv (xa-air-blk-insts (vec-ref blks b))))
       (xa-air-w154-ud-precan blks (fx+ b 1) nb (xa-air-w154-ud-precan-iv iv 0 (vec-len iv) m)))))
 
-;; Fold dominated `l.ge x 0` / `l.lt x 0` and duplicate `l.ult x lim` checks proven by dominating `l.ult x lim` guards.
+;; Fold dominated `l.ge x 0` / `l.lt x 0` and duplicate `l.ult x lim` checks proven by
+;; dominating `l.ult x lim` guards (bails on `h.case` so `idom` & `simp-cfg` stay exact).
 (def xa-air-w154-ult-dom-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
-    (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-w154-ud-has-p blks 0 nb 0 nil))) fn
+    (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn))
+            (not (xa-air-w154-ud-has-p blks 0 nb 0 nil)))
+      fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-             (pri (xa-air-opt-blks-pri-v blks bi)) (preds-m (nth 0 pri)) (rpo (nth 1 pri))
-             (dom (xa-air-v-dom-euler (nth 2 pri) nb))
-             (pc (xa-air-w154-pred-cnt blks 0 nb bi (map)))
-             (cm0 (xa-air-w154-ud-precan blks 0 nb (map)))
-             (r (xa-air-w154-ud-rpo rpo blks bi vt dom preds-m pc (map) (map) cm0 (map) (map) (map)))
-             (edits (nth 0 r)))
-        (if (fx= (map-len edits) 0) fn
-          (let* ((f1 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (xa-air-r2-apply-edits blks 0 nb edits nil))))
-                 (b1 (xa-air-fn-blocks f1)) (bi1 (xa-air-fn-blkidx f1)) (hnd (xa-air-opt-has-handler-p b1 0 (vec-len b1)))
-                 (sc (xa-air-opt-l-simp-cfg-core b1 b1 bi1 (xa-air-fn-valtbl f1) nil hnd nil)))
-            (if (nth 2 sc) (xa-air-opt-rebuild-fn-bi f1 (nth 0 sc) (nth 1 sc)) f1)))))))
+             (pri (xa-air-opt-blks-pri-v blks bi))
+             (preds-m (nth 0 pri)) (rpo (nth 1 pri)))
+        (if (xa-air-opt-rpo-has-hcase-p rpo blks)
+          fn
+          (let* ((dom (xa-air-v-dom-euler (nth 2 pri) nb))
+                 (pc (xa-air-w154-pred-cnt blks 0 nb bi (map)))
+                 (cm0 (xa-air-w154-ud-precan blks 0 nb (map)))
+                 (r (xa-air-w154-ud-rpo rpo blks bi vt dom preds-m pc
+                      (map) (map) cm0 (map) (map) (map)))
+                 (edits (nth 0 r)))
+            (if (fx= (map-len edits) 0)
+              fn
+              (let* ((b0 (xa-air-r2-apply-edits blks 0 nb edits nil))
+                     (f1 (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn b0)))
+                     (b1 (xa-air-fn-blocks f1)) (bi1 (xa-air-fn-blkidx f1))
+                     (hnd (xa-air-opt-has-handler-p b1 0 (vec-len b1)))
+                     (sc (xa-air-opt-l-simp-cfg-core b1 b1 bi1
+                           (xa-air-fn-valtbl f1) nil hnd nil)))
+                (if (nth 2 sc)
+                  (xa-air-opt-rebuild-fn-bi f1 (nth 0 sc) (nth 1 sc))
+                  f1)))))))))
 
 ;; Fast pre-check: true iff `blks[b..nb)` contains an `(l.sext (type i64) ...)` instruction.
 (def- xa-air-w154-has-sext-iv ((iv vec) (i i64) (n i64)) -> bool
@@ -1844,18 +1814,20 @@
            (m2 (if (null tm) m1 (xa-air-w154-u1b-ops (xa-air-term-args tm) nil b m1))))
       (xa-air-w154-u1b-blks blks (fx+ b 1) nb m2))))
 
-;; True when every block ID `u` in `ubs` is strictly dominated by `b` and marked `(attrs cold)` (sinks pure ops out
-;; of hot paths strictly into cold blocks without disturbing hot-path patterns such as `lc-fma` or duplicating hot diamonds).
-(def- xa-air-w154-sink-tgts-ok-p (ubs (b i64) (blks vec) dom) -> bool
+;; True when every block ID `u` in `ubs` is strictly dominated by `b`, marked `(attrs cold)`,
+;; and does not reference `d` in its leading pinned (`h.refine`) prefix.
+(def- xa-air-w154-sink-tgts-ok-p (ubs (b i64) d (blks vec) dom) -> bool
   (cond
     ((null ubs) t)
     ((fx= (car ubs) b) nil)
-    (t (let* ((u (car ubs)) (ub (vec-ref blks u)) (uat (xa-air-blk-attrs ub))
-              (cold-p (and (xa-air-v-has-attr-p uat "cold")
-                           (not (xa-air-v-has-attr-p uat "handler"))
-                           (not (xa-air-v-has-attr-p uat "loop-header"))
-                           (xa-air-v-dom-p b u dom))))
-         (if cold-p (xa-air-w154-sink-tgts-ok-p (cdr ubs) b blks dom) nil)))))
+    (t
+     (let* ((u (car ubs)) (ub (vec-ref blks u)) (uat (xa-air-blk-attrs ub))
+            (cold-p (and (xa-air-v-has-attr-p uat "cold")
+                         (not (xa-air-v-has-attr-p uat "handler"))
+                         (not (xa-air-v-has-attr-p uat "loop-header"))
+                         (not (xa-air-r1-blk-pinned-uses-p blks u d))
+                         (xa-air-v-dom-p b u dom))))
+       (if cold-p (xa-air-w154-sink-tgts-ok-p (cdr ubs) b d blks dom) nil)))))
 
 ;; Add sunk instruction `ins` (moved for 1 target, or freshly renamed per target for 2..3 targets) into `sink-m`/`sub-m`.
 (def- xa-air-w154-sink-place (ubs ins d (blks vec) vt taken sink-m sub-m)
@@ -1878,46 +1850,63 @@
       (xa-air-w154-sink-clone-loop (cdr ubs) ins d vt (put taken nd t)
         (put sink-m u (cons ni (get sink-m u))) (put sub-m u (put um0 d (xa-air-vop nd)))))))
 
-;; Scan block `b`'s instructions backwards sinking pure ops whose uses all lie in `<= 3` dominated `"cold"` blocks
-;; (under `opt-size`, restrict to single-target zero-duplication moves only).
-(def- xa-air-w154-sink-blk-rev ((iv vec) (i i64) (b i64) (blks vec) dom vt u1b opt-sz-p taken keep-acc sink-m sub-m chg)
+;; Scan block `b`'s instructions backwards sinking pure ops whose uses all lie in `<= 3`
+;; dominated `"cold"` blocks (preserving `frefs`, `raw-m`, and pinned `h.refine` uses;
+;; under `opt-size`, single-target zero-duplication moves only).
+;; `cx` is `(vec dom vt u1b frefs raw-m opt-sz-p)`.
+(def- xa-air-w154-sink-blk-rev ((iv vec) (i i64) (b i64) (blks vec) (cx vec)
+                                taken keep-acc sink-m sub-m chg)
   (if (fx< i 0) (list (xa-air-list-to-vec keep-acc) taken sink-m sub-m chg)
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (d (xa-air-sroa-dst1 ins))
+    (let* ((dom (vec-ref cx 0)) (vt (vec-ref cx 1)) (u1b (vec-ref cx 2))
+           (frefs (vec-ref cx 3)) (raw-m (vec-ref cx 4)) (opt-sz-p (vec-ref cx 5))
+           (ins (vec-ref iv i)) (op (str (xa-air-inst-op ins)))
+           (d (xa-air-sroa-dst1 ins)) (as (xa-air-inst-args ins))
            (ubs (if (null d) nil (get u1b d))))
       (if (and (pairp ubs) (or (not opt-sz-p) (null (cdr ubs)))
                (null (xa-air-inst-facts ins)) (xa-air-w154-sink-op-p op)
-               (not (xa-air-w154-var-in-ops-p d (xa-air-inst-args ins)))
-               (xa-air-w154-sink-tgts-ok-p ubs b blks dom))
+               (not (has frefs d)) (not (has raw-m d))
+               (not (xa-air-opt-shl3-any-watched-flat-p as raw-m))
+               (not (xa-air-w154-var-in-ops-p d as))
+               (xa-air-w154-sink-tgts-ok-p ubs b d blks dom))
         (let ((pl (xa-air-w154-sink-place ubs ins d blks vt taken sink-m sub-m)))
-          (xa-air-w154-sink-blk-rev iv (fx- i 1) b blks dom vt u1b opt-sz-p (nth 0 pl) keep-acc (nth 1 pl) (nth 2 pl) t))
-        (xa-air-w154-sink-blk-rev iv (fx- i 1) b blks dom vt u1b opt-sz-p taken (cons ins keep-acc) sink-m sub-m chg)))))
+          (xa-air-w154-sink-blk-rev iv (fx- i 1) b blks cx
+            (nth 0 pl) keep-acc (nth 1 pl) (nth 2 pl) t))
+        (xa-air-w154-sink-blk-rev iv (fx- i 1) b blks cx
+          taken (cons ins keep-acc) sink-m sub-m chg)))))
 
-;; Walk blocks sinking pure instructions from non-cold blocks strictly into dominated `"cold"` targets.
-(def- xa-air-w154-sink-scan ((blks vec) (b i64) (nb i64) dom vt u1b opt-sz-p taken keep-m sink-m sub-m chg)
+;; Walk blocks sinking pure instructions from non-cold blocks into dominated `"cold"` targets.
+(def- xa-air-w154-sink-scan ((blks vec) (b i64) (nb i64) (cx vec)
+                             taken keep-m sink-m sub-m chg)
   (if (fx>= b nb) (list keep-m sink-m sub-m chg)
     (let ((blk (vec-ref blks b)))
       (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")
-        (xa-air-w154-sink-scan blks (fx+ b 1) nb dom vt u1b opt-sz-p taken keep-m sink-m sub-m chg)
+        (xa-air-w154-sink-scan blks (fx+ b 1) nb cx taken keep-m sink-m sub-m chg)
         (let* ((iv (xa-air-blk-insts blk))
-               (r (xa-air-w154-sink-blk-rev iv (fx- (vec-len iv) 1) b blks dom vt u1b opt-sz-p taken nil sink-m sub-m nil)))
-          (xa-air-w154-sink-scan blks (fx+ b 1) nb dom vt u1b opt-sz-p (nth 1 r)
-            (if (nth 4 r) (put keep-m b (nth 0 r)) keep-m) (nth 2 r) (nth 3 r) (or chg (nth 4 r))))))))
+               (r (xa-air-w154-sink-blk-rev iv (fx- (vec-len iv) 1) b blks cx
+                    taken nil sink-m sub-m nil)))
+          (xa-air-w154-sink-scan blks (fx+ b 1) nb cx (nth 1 r)
+            (if (nth 4 r) (put keep-m b (nth 0 r)) keep-m)
+            (nth 2 r) (nth 3 r) (or chg (nth 4 r))))))))
 
-;; Rebuild block vector applying `keep-m` removals, prepending `sink-m` ops, and substituting per-block `sub-m` clones.
+;; Rebuild block vector applying `keep-m` removals, inserting `sink-m` ops after any leading
+;; pinned `h.refine` prefix, and substituting per-block `sub-m` clones.
 (def- xa-air-w154-sink-apply ((blks vec) (b i64) (nb i64) keep-m sink-m sub-m acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
-    (let* ((blk (vec-ref blks b)) (iv0 (if (has keep-m b) (get keep-m b) (xa-air-blk-insts blk)))
+    (let* ((blk (vec-ref blks b))
+           (iv0 (if (has keep-m b) (get keep-m b) (xa-air-blk-insts blk)))
            (add (get sink-m b)) (sm (get sub-m b))
            (iv-s (if (null sm) iv0 (xa-air-r2rl-sub-insts iv0 sm)))
            (tm0 (xa-air-blk-term blk))
            (tm1 (if (or (null sm) (null tm0)) tm0
-                  (xa-air-mk-term (xa-air-term-op tm0) (xa-air-opt-subst-ops (xa-air-term-args tm0) sm nil)
+                  (xa-air-mk-term (xa-air-term-op tm0)
+                    (xa-air-opt-subst-ops (xa-air-term-args tm0) sm nil)
                     (xa-air-term-src tm0) (xa-air-term-attrs tm0))))
            (iv1 (if (null add) iv-s
-                  (xa-air-list-to-vec (xa-append-fast add (xa-air-opt-licm-vec-to-list iv-s (fx- (vec-len iv-s) 1) nil))))))
+                  (xa-air-r1-prepend-vec add iv-s 0 (vec-len iv-s) nil))))
       (xa-air-w154-sink-apply blks (fx+ b 1) nb keep-m sink-m sub-m
         (cons (if (or (has keep-m b) (not (null add)) (not (null sm)))
-                (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 tm1 (xa-air-blk-attrs blk))
+                (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
+                  iv1 tm1 (xa-air-blk-attrs blk))
                 blk) acc)))))
 
 ;; Tail-recursive linear check: true iff any `'var` operand occurs in `ops` or pending lists `wl`.
@@ -1954,20 +1943,30 @@
         t
         (xa-air-w154-has-cold-blk-p blks (fx+ b 1) nb)))))
 
-;; Sink pure ALU/`l.fix.word` instructions whose uses all lie in dominated `"cold"` blocks (up to `rem` rounds).
+;; Sink pure ALU/`l.fix.word` instructions whose uses all lie in dominated `"cold"` blocks
+;; (up to `rem` rounds; requires region/handler/`h.case`-free CFG and raw/fact guards).
 (def- xa-air-w154-sink-rounds ((rem i64) fn)
   (if (fx<= rem 0) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
-      (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-w154-has-cold-blk-p blks 0 nb))) fn
+      (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn))
+              (not (xa-air-w154-has-cold-blk-p blks 0 nb))
+              (not (xa-air-r4-no-reg-p blks 0 nb)))
+        fn
         (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
                (opt-sz-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
-               (pri (xa-air-opt-blks-pri-v blks bi))
+               (pri (xa-air-opt-blks-pri-v blks bi)) (rpo (nth 1 pri))
                (dom (xa-air-v-dom-euler (nth 2 pri) nb))
                (u1b (xa-air-w154-u1b-blks blks 0 nb (map)))
-               (r (xa-air-w154-sink-scan blks 0 nb dom vt u1b opt-sz-p (map) (map) (map) (map) nil)))
-          (if (not (nth 3 r)) fn
+               (frefs (xa-air-uiv-fact-refs fn blks 0 nb (map)))
+               (raw-m (xa-air-r3sd-raw-blks rpo blks vt (map)))
+               (cx (vec dom vt u1b frefs raw-m opt-sz-p))
+               (r (xa-air-w154-sink-scan blks 0 nb cx (map) (map) (map) (map) nil)))
+          (if (not (nth 3 r))
+            fn
             (xa-air-w154-sink-rounds (fx- rem 1)
-              (xa-air-opt-rebuild-fn fn (xa-air-w154-sink-apply blks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))
+              (xa-air-opt-rebuild-fn fn
+                (xa-air-w154-sink-apply blks 0 nb
+                  (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))
 
 ;; Scan `iv[i..n)` returning true when any non-inline call is present.
 (def- xa-air-w154-cca-iv ((iv vec) (i i64) (n i64) has-call)
@@ -2152,7 +2151,8 @@
                     (cons "cold" (xa-air-blk-attrs blk))))))
       (xa-air-w154-cca-apply blks (fx+ b 1) nb cold-m (cons nb1 acc)))))
 
-;; Mark slow-call arms of call-free/call loop diamonds `"cold"` so RA cold-safepoint splitting preserves hot registers.
+;; Mark slow-call arms of call-free/call loop diamonds `"cold"` so RA cold-safepoint splitting
+;; preserves hot registers.
 (def- xa-air-w154-cold-call-arm-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
@@ -2160,14 +2160,18 @@
         (let* ((bi (xa-air-fn-blkidx fn))
                (pri (xa-air-opt-blks-pri-iv blks bi))
                (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
-          (if (not (fx= (xa-list-len rpo) nb)) fn
+          (if (or (not (fx= (xa-list-len rpo) nb))
+                  (xa-air-opt-rpo-has-hcase-p rpo blks))
+            fn
             (let ((hm (xa-air-opt-licm-backedges rpo blks bi idom (map))))
               (if (fx= (map-len hm) 0) fn
                 (let* ((rn (xa-air-opt-build-rpo-num rpo 0 (map)))
                        (pc (xa-air-w154-pred-cnt blks 0 nb bi (map)))
-                       (cm (xa-air-w154-cca-loops (map-keys hm) hm blks bi preds-m rn pc (map))))
+                       (cm (xa-air-w154-cca-loops (map-keys hm) hm blks bi preds-m rn pc
+                             (map))))
                   (if (fx= (map-len cm) 0) fn
-                    (xa-air-opt-rebuild-fn fn (xa-air-w154-cca-apply blks 0 nb cm nil))))))))))))
+                    (xa-air-opt-rebuild-fn fn
+                      (xa-air-w154-cca-apply blks 0 nb cm nil))))))))))))
 
 ;; Combined general-purpose `-O2` AIR-L cleanup: cold-call arm marking, dominating `l.ult` folding, cold/1-pred sinking, `sext32->zext32`, and `cmp->select/br` co-location.
 (def xa-air-opt-w154-fn (fn)
