@@ -32,9 +32,8 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as js)
-(import perf_guard.catalog :as pgc)
-(import perf_guard.tradeoff :as pgt)
-(import perf_guard.verdict :as pgv)
+(import perf_guard_tradeoff :as pgt)
+(import perf_guard_verdict :as pgv)
 ;; ===========================================================================
 ;; Pure byte, suffix, and path classifiers (strictly tail-recursive, O(N))
 ;; ===========================================================================
@@ -112,7 +111,7 @@
                 "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
                 "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec" "lib/browser/webauthn" "lib/browser/session"
                 "lib/web/" "lib/webauth" "lib/x509" "lib/security/" "lib/sandbox" "lib/tls" "lib/ssh"
-                ".githooks/" ".github/" "tools/ci/" "tools/scripts/perf_guard/" "tools/scripts/sync_doc_")) (and (s/starts-with p "lib/os_") (contains-any-p p
+                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/sync_doc_")) (and (s/starts-with p "lib/os_") (contains-any-p p
                (list "_access" "_vault" "_crypto" "_keystore" "_cert" "_policy"
                      "_tls" "_auth" "_kdf" "_sandbox" "_session" "_sig" "_tpm" "_entropy" "dns_sec")))
         (equal-any-p p (list "Makefile" "bench/perf_guard/tradeoff.json" "tools/scripts/check_pre_push.aln"
@@ -751,58 +750,114 @@
 ;; Reads an identifier token starting at `i` (stopping at whitespace or `(` / `)` / `;`).
 (def- scan-aln-sym-end ((s0 str) (i i64) (n i64)) -> i64 (if (fx>= i n) n (let ((b (byte s0 i)))
       (if (or (fx<= b 32) (fx= b 40) (fx= b 41) (fx= b 59)) i (scan-aln-sym-end s0 (fx+ i 1) n)))))
-;; Classifies a top-level `(def <name> ...)` or `(def- <name> ...)` inside `catalog.aln` as `"full"` (full metric IDs), `"stem"` (catalog stems), or `""` (non-registry).
-(def- catalog-def-kind ((nm str)) -> str (cond ((equal-any-p nm (list "all-size-ids" "lib-subsystem-ids" "ext-component-ids")) "full")
-        ((or (s/starts-with nm "compile-catalog") (s/starts-with nm "runtime-catalog")
-             (equal-any-p nm (list "devloop-runs" "rss-runs" "cachegrind-runs"
-                                   "sized-outputs" "segment-outputs" "macho-outputs" "coff-outputs" "wasm-section-outputs"))) "stem") (t "")))
-;; Single-pass, comment-stripped, zero-execution S-expression scanner over `tools/scripts/perf_guard/catalog.aln` extracting string literals ONLY from declarative registry `(def`/`def- <name> ...)` bodies; returns `(cons full-set stem-set)`.
-(def- scan-cat-reg-strs ((s0 str) (i i64) (n i64) (depth i64) (reg str) (rdep i64)
-                         (fset (map str bool)) (sset (map str bool))) -> (pair (map str bool) (map str bool))
-  (if (fx>= i n) (cons fset sset) (let ((b (byte s0 i))) (cond
-        ((fx= b 59) (scan-cat-reg-strs s0 (skip-to-eol s0 (fx+ i 1) n) n depth reg rdep fset sset))
+;; Classifies a top-level `(def <name> ...)` or `(def- <name> ...)` inside `catalog.aln` into bucket index: 0=`full` (`all-size-ids`/`lib-subsystem-ids`/`ext-component-ids`), 1=`sz` (`sized/segment/macho/coff/wasm-section-outputs`), 2=`gz` (`gz-outputs`), 3=`comp` (`compile-catalog*`/`devloop-runs`), 4=`rt` (`runtime-catalog*`/`rss-runs`/`cachegrind-runs`), or `-1` (non-registry).
+(def- catalog-def-bucket ((nm str)) -> i64 (cond ((equal-any-p nm (list "all-size-ids" "lib-subsystem-ids" "ext-component-ids")) 0)
+        ((equal-any-p nm (list "sized-outputs" "segment-outputs" "macho-outputs" "coff-outputs" "wasm-section-outputs")) 1)
+        ((equal nm "gz-outputs") 2)
+        ((or (s/starts-with nm "compile-catalog") (equal nm "devloop-runs")) 3)
+        ((or (s/starts-with nm "runtime-catalog") (equal-any-p nm (list "rss-runs" "cachegrind-runs"))) 4) (t -1)))
+;; Inserts literal `lit` into bucket `bkt` (0..4) of 5-bucket registry vector `bks`.
+(def- put-cat-bkt ((bks (vec (map str bool))) (bkt i64) (lit str)) -> (vec (map str bool))
+  (if (or (fx< bkt 0) (fx> bkt 4)) bks
+    (vec (if (fx= bkt 0) (put (at bks 0) lit t) (at bks 0)) (if (fx= bkt 1) (put (at bks 1) lit t) (at bks 1))
+         (if (fx= bkt 2) (put (at bks 2) lit t) (at bks 2)) (if (fx= bkt 3) (put (at bks 3) lit t) (at bks 3))
+         (if (fx= bkt 4) (put (at bks 4) lit t) (at bks 4)))))
+;; Single-pass, comment-stripped, zero-execution S-expression scanner over `tools/scripts/perf_guard/catalog.aln` extracting string literals ONLY from declarative registry `(def`/`def- <name> ...)` bodies into 5 typed buckets `(vec full sz gz comp rt)`.
+(def- scan-cat-reg-strs ((s0 str) (i i64) (n i64) (depth i64) (reg i64) (rdep i64) (bks (vec (map str bool)))) -> (vec (map str bool))
+  (if (fx>= i n) bks (let ((b (byte s0 i))) (cond
+        ((fx= b 59) (scan-cat-reg-strs s0 (skip-to-eol s0 (fx+ i 1) n) n depth reg rdep bks))
         ((fx= b 34) (let* ((sr (scan-aln-str s0 (fx+ i 1) n (fx+ i 1) nil)) (lit (car sr)) (ni (cdr sr)))
-                      (scan-cat-reg-strs s0 ni n depth reg rdep (if (equal reg "full") (put fset lit t) fset)
-                                         (if (equal reg "stem") (put sset lit t) sset))))
+                      (scan-cat-reg-strs s0 ni n depth reg rdep (put-cat-bkt bks reg lit))))
         ((fx= b 40) (let ((ns (cond ((and (fx= depth 1) (fx< (fx+ i 5) n) (equal (sub s0 i (fx+ i 5)) "(def ")) (fx+ i 5))
                                     ((and (fx= depth 1) (fx< (fx+ i 6) n) (equal (sub s0 i (fx+ i 6)) "(def- ")) (fx+ i 6)) (t -1))))
-                      (if (fx> ns 0) (let* ((ne (scan-aln-sym-end s0 ns n)) (dk (catalog-def-kind (sub s0 ns ne))))
-                          (scan-cat-reg-strs s0 ne n (fx+ depth 1) dk (if (fx> (len dk) 0) depth -1) fset sset))
-                        (scan-cat-reg-strs s0 (fx+ i 1) n (fx+ depth 1) reg rdep fset sset))))
-        ((fx= b 41) (let ((nd (fx- depth 1))) (scan-cat-reg-strs s0 (fx+ i 1) n nd (if (and (fx>= rdep 0) (fx<= nd rdep)) "" reg)
-                                                                 (if (and (fx>= rdep 0) (fx<= nd rdep)) -1 rdep) fset sset)))
-        (t (scan-cat-reg-strs s0 (fx+ i 1) n depth reg rdep fset sset))))))
+                      (if (fx> ns 0) (let* ((ne (scan-aln-sym-end s0 ns n)) (dk (catalog-def-bucket (sub s0 ns ne))))
+                          (scan-cat-reg-strs s0 ne n (fx+ depth 1) dk (if (fx>= dk 0) depth -1) bks))
+                        (scan-cat-reg-strs s0 (fx+ i 1) n (fx+ depth 1) reg rdep bks))))
+        ((fx= b 41) (let ((nd (fx- depth 1))) (scan-cat-reg-strs s0 (fx+ i 1) n nd (if (and (fx>= rdep 0) (fx<= nd rdep)) -1 reg)
+                                                                 (if (and (fx>= rdep 0) (fx<= nd rdep)) -1 rdep) bks)))
+        (t (scan-cat-reg-strs s0 (fx+ i 1) n depth reg rdep bks))))))
+;; Empty 5-bucket catalog registry vector.
+(def- empty-cat-bkts () -> (vec (map str bool)) (vec (make-map) (make-map) (make-map) (make-map) (make-map)))
+;; True when token `tok` is NEWLY added to bucket `bkt` in candidate `cur-regs` relative to trusted `tr-regs` (so comment-only `catalog.aln` edits enroll ZERO IDs!).
+(def- cat-new-in-bkt-p ((cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (bkt i64) (tok str)) -> bool
+  (and (has (at cur-regs bkt) tok) (not (has (at tr-regs bkt) tok))))
 ;; Finds last `.` index in `s0` scanning backwards from `i`, or `-1`.
 (def- rfind-dot-pre ((s0 str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s0 i) 46) i) (t (rfind-dot-pre s0 (fx- i 1)))))
-;; True when `id` is genuinely enrolled in the parsed comment-stripped `(cons full-set stem-set)` of `<sha>:tools/scripts/perf_guard/catalog.aln` (comments and non-registry functions NEVER enroll IDs!).
-(def- catalog-reg-enrolls-id-p ((regs (pair (map str bool) (map str bool))) (id str)) -> bool
-  (cond ((has (car regs) id) t) (t (let* ((d1 (string-find id "." 0)) (d2 (rfind-dot-pre id (fx- (len id) 1))))
-         (if (or (fx<= d1 0) (fx<= d2 d1)) nil (let* ((pfx (sub id 0 d1)) (stem (sub id (fx+ d1 1) d2)) (sfx (sub id d2 (len id)))
-                 (ok-pfx (equal-any-p pfx (list "size" "compile" "runtime" "mem" "startup" "tools" "invariant")))
-                 (ok-sfx (equal-any-p sfx (list ".bytes" ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages" ".const" ".data_const"
-                                                ".rdata" ".pdata" ".xdata" ".code" ".custom" ".gz9" ".loc" ".insns" ".cycles" ".branches"
-                                                ".branch_misses" ".wall_us" ".median_us" ".max_rss_kb" ".alloc_bytes" ".gc_count"
-                                                ".peak_live_bytes" ".peak_hwm_kb" ".steady_rss_kb" ".private_dirty_kb" ".post_exit_rss_kb"
-                                                ".mid_rss_kb" ".idle_rss_kb" ".cg_ir" ".cg_d1m" ".ps_per_call" ".add1_ps" ".mix_ps" ".alien_insns"))))
-             (and ok-pfx ok-sfx (fx> (len stem) 0) (has (cdr regs) stem))))))))
-;; Filters `pgv/validate-budgets` unknown-ID errors ONLY for IDs genuinely declared in `<sha>:tools/scripts/perf_guard/catalog.aln`'s comment-stripped registry `def`s.
-(def- filter-enrolled-cat-errs ((vs (list str)) (regs (pair (map str bool) (map str bool))) (acc (list str))) -> (list str) (if (null vs) (reverse acc)
-    (let* ((e (car vs)) (mk ": unknown metric id ") (p (string-find e mk 0))
-           (drop (and (fx>= p 0) (catalog-reg-enrolls-id-p regs (s/trim (sub e (fx+ p (len mk)) (len e)))))))
-      (filter-enrolled-cat-errs (cdr vs) regs (if drop acc (cons e acc))))))
-;; Validates standalone schema, required frozen workload pins + `abs_limit_bytes` allowances (via shared `pgv/check-workloads-meta`!), and trusted catalog membership of candidate `budgets.json` snapshot `root` (with zero-exec comment-proof S-expression registry parsing whenever `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
-(def- check-budget-snapshot-valid ((sha str) (root any) (tr-cat-oid str) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
-  (let* ((e0 (if (equal (js/jget-str root "schema" "") "alien-perf-guard/v3") errs
-               (cons (cat "commit " sha ": budgets.json schema must be alien-perf-guard/v3") errs)))
-         (wm (pgv/check-workloads-meta root (pgc/frozen-workloads) (pgc/abs-limit-defaults)))
-         (e1 (prepend-budget-errs sha wm e0))
-         (v0 (pgv/validate-budgets root (pgc/all-size-ids) (pgc/all-host-ids)))
-         (verrs (if (null v0) nil (let* ((cp "tools/scripts/perf_guard/catalog.aln") (ro (sh/exec-cmd (list "git" "rev-parse" (cat sha ":" cp)) ""))
-                      (cur-oid (if (fx= (at ro 0) 0) (s/trim (at ro 1)) "")))
-                    (if (or (fx= (len cur-oid) 0) (equal cur-oid tr-cat-oid)) v0
-                      (let ((rs (sh/exec-cmd (list "git" "show" (cat sha ":" cp)) ""))) (if (fx= (at rs 0) 0)
-                          (filter-enrolled-cat-errs v0 (scan-cat-reg-strs (at rs 1) 0 (len (at rs 1)) 0 "" -1 (make-map) (make-map)) nil) v0)))))))
-    (prepend-budget-errs sha verrs e1)))
+;; True when `id` is genuinely NEWLY enrolled in candidate `cur-regs \ tr-regs` of `<sha>:tools/scripts/perf_guard/catalog.aln` AND matches the target section `sec` (`sizes`/`abs_limit_bytes`, `profile[...]`, or `goals`) with exact per-registry prefix+suffix rules (`.gz9` is host-dependent via `gz-outputs`!).
+(def- catalog-reg-enrolls-id-p ((cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (sec str) (id str)) -> bool
+  (let* ((is-sz-sec (or (equal sec "sizes") (equal sec "abs_limit_bytes"))) (is-pr-sec (s/starts-with sec "profile["))
+         (d1 (string-find id "." 0)) (d2 (rfind-dot-pre id (fx- (len id) 1))))
+    (cond ((cat-new-in-bkt-p cur-regs tr-regs 0 id) (not is-pr-sec))
+          ((or (fx<= d1 0) (fx<= d2 d1)) nil)
+          (t (let* ((pfx (sub id 0 d1)) (stem (sub id (fx+ d1 1) d2)) (sfx (sub id d2 (len id)))
+                    (sz-ok (and (equal pfx "size")
+                                (equal-any-p sfx (list ".bytes" ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages" ".const" ".data_const"
+                                                       ".rdata" ".pdata" ".xdata" ".code" ".custom" ".loc"))
+                                (cat-new-in-bkt-p cur-regs tr-regs 1 stem)))
+                    (gz-ok (and (equal pfx "size") (equal sfx ".gz9") (cat-new-in-bkt-p cur-regs tr-regs 2 stem)))
+                    (cp-ok (and (cat-new-in-bkt-p cur-regs tr-regs 3 stem)
+                                (or (and (equal pfx "compile") (equal-any-p sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us"
+                                                                                      ".median_us" ".max_rss_kb" ".peak_hwm_kb" ".steady_rss_kb" ".private_dirty_kb")))
+                                    (and (equal pfx "mem") (equal-any-p sfx (list ".alloc_bytes" ".gc_count" ".peak_live_bytes"))))))
+                    (rt-ok (and (cat-new-in-bkt-p cur-regs tr-regs 4 stem)
+                                (equal-any-p pfx (list "runtime" "mem" "startup" "tools"))
+                                (equal-any-p sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us" ".median_us" ".max_rss_kb"
+                                                       ".alloc_bytes" ".gc_count" ".peak_live_bytes" ".peak_hwm_kb" ".steady_rss_kb"
+                                                       ".private_dirty_kb" ".post_exit_rss_kb" ".mid_rss_kb" ".idle_rss_kb" ".cg_ir"
+                                                       ".cg_d1m" ".ps_per_call" ".add1_ps" ".mix_ps" ".alien_insns"))))
+                    (ht-ok (or gz-ok cp-ok rt-ok)))
+               (and (fx> (len stem) 0) (cond (is-sz-sec sz-ok) (is-pr-sec ht-ok) (t (or sz-ok ht-ok)))))))))
+;; Filters `pgv/validate-budgets` unknown-ID errors ONLY for IDs genuinely NEWLY declared in `<sha>:tools/scripts/perf_guard/catalog.aln` relative to trusted `tr-regs` (strictly section-aware & per-registry!).
+(def- filter-enrolled-cat-errs ((vs (list str)) (cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (acc (list str))) -> (list str)
+  (if (null vs) (reverse acc) (let* ((e (car vs)) (mk ": unknown metric id ") (p (string-find e mk 0))
+           (drop (and (fx>= p 0) (catalog-reg-enrolls-id-p cur-regs tr-regs (s/trim (sub e 0 p)) (s/trim (sub e (fx+ p (len mk)) (len e)))))))
+      (filter-enrolled-cat-errs (cdr vs) cur-regs tr-regs (if drop acc (cons e acc))))))
+;; Parses `S|<id>`, `H|<id>`, `W|<path>`, and `A|<k>|<cap>` lines emitted by the trusted `catalog.aln` dumper into `(vec t sz-ids host-ids req-wls req-abs tr-cat-oid tr-regs trusted-sha)`.
+(def- parse-trusted-cat-lines ((ls (list str)) (sz (list str)) (ht (list str)) (wl (list str)) (ab (map str i64))
+                               (oid str) (tr-regs (vec (map str bool))) (trusted-sha str)) -> (vec any)
+  (if (null ls) (vec t (reverse sz) (reverse ht) (reverse wl) ab oid tr-regs trusted-sha)
+    (let ((ln (car ls))) (cond
+        ((s/starts-with ln "S|") (parse-trusted-cat-lines (cdr ls) (cons (sub ln 2 (len ln)) sz) ht wl ab oid tr-regs trusted-sha))
+        ((s/starts-with ln "H|") (parse-trusted-cat-lines (cdr ls) sz (cons (sub ln 2 (len ln)) ht) wl ab oid tr-regs trusted-sha))
+        ((s/starts-with ln "W|") (parse-trusted-cat-lines (cdr ls) sz ht (cons (sub ln 2 (len ln)) wl) ab oid tr-regs trusted-sha))
+        ((s/starts-with ln "A|") (let* ((rest (sub ln 2 (len ln))) (bp (string-find rest "|" 0))
+                                       (nv (if (fx> bp 0) (pgt/parse-nonneg-i64 (sub rest (fx+ bp 1) (len rest))) (cons nil 0))))
+                                  (parse-trusted-cat-lines (cdr ls) sz ht wl (if (car nv) (put ab (sub rest 0 bp) (cdr nv)) ab) oid tr-regs trusted-sha)))
+        (t (parse-trusted-cat-lines (cdr ls) sz ht wl ab oid tr-regs trusted-sha))))))
+;; Loads EXACT trusted `(pgc/all-size-ids)`, `(pgc/all-host-ids)`, `(pgc/frozen-workloads)`, `(pgc/abs-limit-defaults)`, catalog blob OID, and baseline registry buckets ONCE lazily from `trusted-sha` (only called when a commit actually enters budget replay; zero extra subprocesses on ordinary pushes and zero static `perf_guard.catalog` import so legacy `git archive -- lib tools/scripts/check_pre_push.aln` hooks work out-of-the-box!).
+(def- load-trusted-catalog-meta ((trusted-sha str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((cp "tools/scripts/perf_guard/catalog.aln") (ro (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "rev-parse" (cat trusted-sha ":" cp)) ""))
+         (oid (if (fx= (at ro 0) 0) (s/trim (at ro 1)) "")) (rcat (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat trusted-sha ":" cp)) ""))
+         (tr-regs (if (fx= (at rcat 0) 0) (scan-cat-reg-strs (at rcat 1) 0 (len (at rcat 1)) 0 -1 -1 (empty-cat-bkts)) (empty-cat-bkts)))
+         (cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 "."))
+         (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (env-pfx (git-unset-env-prefix))
+         (td (sh/mktemp-dir "prepush-cat-")) (tf (cat td "/cat.tar"))
+         (ra (clean-git-cmd env-pfx (list "archive" "--format=tar" "-o" tf trusted-sha "--" "lib" cp)))
+         (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
+         (drv (cat "(import perf_guard.catalog :as pgc)\n"
+                   "(def- el ((p str) (xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (cat p (car xs))) (el p (cdr xs)))))\n"
+                   "(def- em ((ks (list str)) (m any)) -> i64 !io (if (null ks) 0 (progn (print (cat \"A|\" (car ks) \"|\" (str (get m (car ks))))) (em (cdr ks) m))))\n"
+                   "(def xa-cli-main () -> i64 !io (let ((ab (pgc/abs-limit-defaults))) (el \"S|\" (pgc/all-size-ids)) (el \"H|\" (pgc/all-host-ids)) (el \"W|\" (pgc/frozen-workloads)) (em (map-keys ab) ab) 0))\n"))
+         (dp (cat td "/tools/scripts/dump_cat.aln")) (w-ok (and (fx= (at rx 0) 0) (sh/write-atomic dp drv nil)))
+         (rr (if w-ok (clean-exec-in-dir env-pfx td path-val (list run-abs "--lib-dir" (cat td "/lib") dp)) (vec 1 "" "")))
+         (_rm (sh/rm-rf td)))
+    (if (and (fx> (len oid) 0) (fx= (at rcat 0) 0) (fx= (at rr 0) 0))
+      (parse-trusted-cat-lines (s/split-lines (at rr 1)) nil nil nil (make-map) oid tr-regs trusted-sha)
+      (vec nil nil nil nil (make-map) oid tr-regs trusted-sha))))
+;; Validates standalone schema, required frozen workload pins + exact 8 `abs_limit_bytes` defaults (via shared `pgv/check-workloads-meta`!), and exact trusted catalog membership of candidate `budgets.json` snapshot `root` (invoking differential comment-proof per-registry parsing ONLY when `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
+(def- check-budget-snapshot-valid ((sha str) (root any) (tr-meta (vec any)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (if (not (at tr-meta 0)) (cons (cat "commit " sha ": fail-closed: cannot load trusted perf_guard/catalog.aln metadata") errs)
+    (let* ((e0 (if (equal (js/jget-str root "schema" "") "alien-perf-guard/v3") errs
+                 (cons (cat "commit " sha ": budgets.json schema must be alien-perf-guard/v3") errs)))
+           (wm (pgv/check-workloads-meta root (at tr-meta 3) (at tr-meta 4)))
+           (e1 (prepend-budget-errs sha wm e0))
+           (v0 (pgv/validate-budgets root (at tr-meta 1) (at tr-meta 2)))
+           (verrs (if (null v0) nil (let* ((cp "tools/scripts/perf_guard/catalog.aln") (ro (sh/exec-cmd (list "git" "rev-parse" (cat sha ":" cp)) ""))
+                        (cur-oid (if (fx= (at ro 0) 0) (s/trim (at ro 1)) "")))
+                      (if (or (fx= (len cur-oid) 0) (equal cur-oid (at tr-meta 5))) v0
+                        (let ((rs (sh/exec-cmd (list "git" "show" (cat sha ":" cp)) ""))) (if (fx= (at rs 0) 0)
+                            (filter-enrolled-cat-errs v0 (scan-cat-reg-strs (at rs 1) 0 (len (at rs 1)) 0 -1 -1 (empty-cat-bkts)) (at tr-meta 6) nil) v0)))))))
+      (prepend-budget-errs sha verrs e1))))
 ;; Checks `schema`, `tolerance_bp`, `ratchet_floor_bp`, `workloads`, deleted/non-int keys (enforcing protected Rule 2a/2b/3 deletion approval!), and deleted/emptied host profiles across parent->child transition `pt -> ct`, returning `(vec used-pbr bud-raised errs)`.
 (def- check-budget-struct-one ((sha str) (pol any) (pol-ok bool) (pt (vec any)) (ct (vec any)) (pbr-map (map str str)) (used-pbr (map str bool))
                                (del-set (map str bool)) (wl-set (map str bool)) (ren-map (map str str))
@@ -982,7 +1037,7 @@
 (def- dedup-err-list ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str) (if (null xs) (reverse acc)
     (let ((x (car xs))) (if (has seen x) (dedup-err-list (cdr xs) seen acc) (dedup-err-list (cdr xs) (put seen x t) (cons x acc))))))
 ;; Enforces unified per-commit, per-parent `bench/perf_guard/budgets.json` replay under one active policy `pol`, returning `(vec new-tight-abs bud-raised errs)`.
-(def- check-commit-budget-policy ((sha str) (parents (list str)) (live (list str)) (pol any) (tight-abs (map str i64)) (tr-cat-oid str)
+(def- check-commit-budget-policy ((sha str) (parents (list str)) (live (list str)) (pol any) (tight-abs (map str i64)) (tr-meta (vec any))
                                   (pc-map (map str any)) (ma-waived (map str bool)) (ma-pfields (map str bool))
                                   (br-map (map str any)) (tmap (map str (list str))) (has-3llm bool) (errs (list str))) -> (vec any) (!io !fs-ro !exec !try)
   (let* ((bf "bench/perf_guard/budgets.json") (is-m (and (pairp parents) (pairp (cdr parents))))
@@ -1004,7 +1059,7 @@
                                  (let ((rmb (sh/exec-cmd (list "git" "merge-base" (car parents) (car (cdr parents))) "")))
                                    (if (fx= (at rmb 0) 0) (load-budget-tables-rev (s/trim (at rmb 1)))
                                      (vec nil (make-map) (make-map) (make-map) (make-map) (make-map))))))
-                        (e-snap (check-budget-snapshot-valid sha (at cm-t 4) tr-cat-oid e-ren)) (st1 (if (pairp parents)
+                        (e-snap (check-budget-snapshot-valid sha (at cm-t 4) tr-meta e-ren)) (st1 (if (pairp parents)
                                (check-budget-struct-one sha pol pol-ok p1-t cm-t pbr-map (make-map) del-set wl-set ren-map pc-map ma-waived ma-pfields has-3llm nil e-snap)
                                (vec (make-map) nil e-snap))) (st2 (if is-m
                                (check-budget-struct-one sha pol pol-ok p2-t cm-t pbr-map (at st1 0) del-set wl-set ren-map pc-map ma-waived ma-pfields has-3llm (at st1 1) (at st1 2))
@@ -1027,17 +1082,17 @@
                         (nt (merge-tight-abs tight-abs (at cm-t 2)))) (vec nt (at r3 2) e5))))))))
 ;; Runs `check-commit-budget-policy` symmetrically across EVERY active pre-commit parent policy in `pols` (parent-order symmetric 2-parent merge replay!), deduplicating identical diagnostics and returning `(vec new-tight-abs bud-raised errs)`.
 (def- check-commit-budget-all-pols ((sha str) (parents (list str)) (tree-s str) (live (list str)) (pols (list any))
-                                    (tight-abs (map str i64)) (tr-cat-oid str) (pc-map (map str any))
+                                    (tight-abs (map str i64)) (tr-meta (vec any)) (pc-map (map str any))
                                     (tmap (map str (list str))) (has-3llm bool) (bud-r bool) (acc-errs (list str))) -> (vec any) (!io !fs-ro !exec !try)
   (if (null pols) (vec tight-abs bud-r acc-errs)
     (let* ((pol (car pols)) (ma-ls (if (has tmap "maintainer-approval") (get tmap "maintainer-approval") nil))
            (br-ls (if (has tmap "perf-budget-reconcile") (get tmap "perf-budget-reconcile") nil))
            (ma-r (pgt/parse-maint-approvals pol ma-ls parents tree-s (make-map) (make-map)))
            (br-r (if (pgt/policy-valid-p pol) (pgt/parse-budget-reconciles pol br-ls parents (make-map)) (vec t (make-map) "")))
-           (bp-r (check-commit-budget-policy sha parents live pol tight-abs tr-cat-oid pc-map
+           (bp-r (check-commit-budget-policy sha parents live pol tight-abs tr-meta pc-map
                                              (if (at ma-r 0) (at ma-r 1) (make-map)) (if (at ma-r 0) (at ma-r 2) (make-map))
                                              (if (at br-r 0) (at br-r 1) (make-map)) tmap has-3llm nil)))
-      (check-commit-budget-all-pols sha parents tree-s live (cdr pols) (at bp-r 0) tr-cat-oid pc-map tmap has-3llm
+      (check-commit-budget-all-pols sha parents tree-s live (cdr pols) (at bp-r 0) tr-meta pc-map tmap has-3llm
                                     (or bud-r (at bp-r 1)) (append (at bp-r 2) acc-errs)))))
 ;; Validates staged `bench/perf_guard/tradeoff.json` edits (honoring `ALIEN_ALLOW_POLICY_CHANGE=1` for valid JSON; pre-push enforces commit trailers!).
 (def- check-staged-tradeoff-policy ((trusted-sha str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
@@ -1063,10 +1118,10 @@
       (validate-trailers-all-pols (cdr pols) sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised (append (reverse pe) acc)))))
 ;; Validates EVERY introduced commit in `<base>..<head>` in topological parent-first order using per-ancestor policy & tight-abs state `pol-by-sha`, running unified per-commit budget replay symmetrically under ALL active pre-commit parent policies BEFORE trailer validation so real replay `bud-raised` enforces additive Tier B obligations on EVERY budget-raising commit and 2-parent merges satisfy ALL active parents' policies symmetrically.
 (def- check-commits-history ((shas (list str)) (skip-review bool) (force-3 bool) (pol-by-sha (map str any))
-                             (last-act bool) (valid-ids (map str bool)) (tr-cat-oid str) (pats (list str))
-                             (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !exec !try) (if (null shas)
+                             (last-act bool) (valid-ids (map str bool)) (tr-meta (vec any)) (pats (list str))
+                             (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
-        (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-cat-oid pats errs)
+        (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats errs)
         (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--raw" "--full-index" "-r" "-z" "--root" sha) "")) (r2 (sh/exec-cmd
                      (list "git" "show" "-s" "--format=%(trailers:key=Reviewed-By,separator=%x1e)" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
@@ -1077,7 +1132,7 @@
                (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
           (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
-            (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-cat-oid pats (cons (cat "failed to inspect outgoing commit " sha) errs))
+            (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats (cons (cat "failed to inspect outgoing commit " sha) errs))
             (let* ((rc (parse-raw-commit-z (split-nul (at r1 1)) nil nil nil nil)) (live (at rc 0)) (bpairs (at rc 3))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
                    (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap (check-commit-blobs sha live errs)))
@@ -1103,13 +1158,17 @@
                    ;; Grade THIS commit's Tradeoff: & budget transitions strictly under ALL active pre-commit parent policies (NEVER its own newly loosened hurdles, and symmetric across 2-parent merge order!), falling back to `n-pol` only on initial bootstrap activation.
                    (eval-pols (cond ((pairp p-pols) p-pols) ((pgt/policy-valid-p n-pol) (list n-pol)) (t nil)))
                    (bud-pols (if (pairp eval-pols) eval-pols (list (map "error" "absent"))))
-                   (bp-r (check-commit-budget-all-pols sha parents tree-s live bud-pols p-tabs tr-cat-oid
+                   (need-trm (or (commit-touches-path-p live "bench/perf_guard/budgets.json") (and (pairp parents) (pairp (cdr parents)))
+                                 (and (has tmap "perf-budget-reconcile") (pairp (get tmap "perf-budget-reconcile")))
+                                 (and (has tmap "perf-budget-raise") (pairp (get tmap "perf-budget-raise")))))
+                   (tr-meta1 (if (and need-trm (not (at tr-meta 0))) (load-trusted-catalog-meta (at tr-meta 7)) tr-meta))
+                   (bp-r (check-commit-budget-all-pols sha parents tree-s live bud-pols p-tabs tr-meta1
                                                        (if (at pc-r 0) (at pc-r 1) (make-map)) tmap has-3llm nil nil))
                    (n-tabs (at bp-r 0)) (bud-raised (at bp-r 1)) (e4 (append (dedup-err-list (at bp-r 2) (make-map) nil) e3)) (e5 (cond ((pairp eval-pols)
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
-              (check-commits-history (cdr shas) skip-review force-3 pbs1 n-act valid-ids tr-cat-oid pats e5))))))))
+              (check-commits-history (cdr shas) skip-review force-3 pbs1 n-act valid-ids tr-meta1 pats e5))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools")) p0)))
@@ -1349,11 +1408,10 @@
                                    (cons "forbidden deletion of bench/perf_guard/tradeoff.json" e3)) (t e3)))
                        (trusted-has-tf (equal (at pol-r 0) "ok")) (vid-r (load-budget-tables-rev trusted-sha))
                        (vids (if (at vid-r 0) (budget-tables->id-set vid-r) (make-map))) (tight0 (if (at vid-r 0) (at vid-r 2) (make-map)))
-                       (r-coid (sh/exec-cmd (list "git" "rev-parse" (cat trusted-sha ":tools/scripts/perf_guard/catalog.aln")) ""))
-                       (tr-cat-oid (if (fx= (at r-coid 0) 0) (s/trim (at r-coid 1)) ""))
+                       (tr-meta (vec nil nil nil nil (make-map) "" (empty-cat-bkts) trusted-sha))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (hist-r (check-commits-history (s/split-lines (at r-lg 1)) skip-review force-3 pbs0 trusted-has-tf
-                                                      vids tr-cat-oid pats e3b)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
+                                                      vids tr-meta pats e3b)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
@@ -1458,7 +1516,7 @@
                  (null ok-ex) (pairp bad-ex) (pairp bad-r2a-ex))
             "Tradeoff:, Maintainer-Approval:, Perf-Exempt:, case-insensitive dups, octopus merges, & protected tradeoff.json gates pass" fails)))
 ;; Runs pure unit self-tests covering all classifiers, O(N) home scanner, 2-col README check, SHA batching, & trailers.
-(def- run-self-test () -> i64 (!io !fs-ro !try) (let* ((em (s/hex-to-bytes "e28094")) (en (s/hex-to-bytes "e28093"))
+(def- run-self-test () -> i64 (!io !fs-ro !fs !exec !try) (let* ((em (s/hex-to-bytes "e28094")) (en (s/hex-to-bytes "e28093"))
          (pats (build-ip-patterns "secret-corp.example,my-priv-host")) (rs (s/hex-to-bytes "1e")) (f0 0)
          (f1 (st-chk (and (binary-blob-p "foo.O") (binary-blob-p "libx.so.1") (binary-blob-p "x.wasm")
                           (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln")) (generated-aln-p "src/xa_compiler_all.aln")
@@ -1523,7 +1581,8 @@
                           (three-llm-path-p "lib/os_hal_tpm.aln") (three-llm-path-p "lib/os_net_entropy_host.aln")
                           (three-llm-path-p "lib/os_net_entropy_hal.aln") (three-llm-path-p "lib/os_whole_access.aln")
                           (three-llm-path-p "lib/web/oidc.aln") (three-llm-path-p "lib/web/mw.aln") (three-llm-path-p "tools/scripts/check_perf_guard.aln")
-                          (three-llm-path-p "tools/scripts/perf_guard/verdict.aln")
+                          (three-llm-path-p "lib/perf_guard_tradeoff.aln") (three-llm-path-p "lib/perf_guard_verdict.aln")
+                          (three-llm-path-p "tools/scripts/perf_guard/catalog.aln")
                           (three-llm-path-p "tools/scripts/check_pre_push.aln") (three-llm-path-p "Makefile"))
                      "3-LLM security scope covers os_boot_sig, os_hal_tpm, os_net_entropy_{host,hal}, os_*_access, web/*, perf_guard, gate, proofs, & Makefile" f6))
          (f8 (st-chk-bench-exempt (st-chk (and (equal (check-review-trailer "a" "" nil nil) "") (fx> (len (check-review-trailer "a" "" t nil)) 0)
@@ -1540,7 +1599,20 @@
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6-luna (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
-         (f9 (st-chk-tradeoff f8))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+         (f9 (st-chk-legacy-archive (st-chk-tradeoff f8)))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+;; Self-test verifying exact legacy hook archive compatibility (`git archive -- lib tools/scripts/check_pre_push.aln` runs `--self-test` without `tools/scripts/perf_guard`).
+(def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") fails
+    (let* ((has-lib (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "-e" "HEAD:lib/perf_guard_tradeoff.aln") ""))
+           (run-bin (cond ((sh/exec-p "build/alien-run") "build/alien-run")
+                          ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
+      (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) fails
+        (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
+               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln") ""))
+               (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
+               (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
+               (_rm (sh/rm-rf td)))
+          (st-chk (fx= (at rr 0) 0) "legacy hook archive (lib + check_pre_push.aln only, no tools/scripts/perf_guard) passes --self-test" fails))))))
 ;; ===========================================================================
 ;; CLI entry point
 ;; ===========================================================================
