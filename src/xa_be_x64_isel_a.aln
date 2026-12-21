@@ -1092,7 +1092,7 @@
               (xa-be-x64-emit (list 40 rd sb si))
               (xa-be-x64-wrap-reg-width rd "i8" t)
               (xa-be-x64-store-gpr dst-xloc rd))))))
-      ((and (or (xa-be-x64-w64-p mty) (and zext-p (or (equal mty "i16") (equal mty "i32"))))
+      ((and (not atom-p) (or (xa-be-x64-w64-p mty) (and zext-p (or (equal mty "i16") (equal mty "i32"))))
             (or (xa-be-x64-sib-regs-ok-p bg og) (xa-be-x64-sib-regs-ok-p og bg)))
        ;; Opcodes 187/246/247 = direct scale-1 SIB loads (qword / movzwq / mov r32) without a separate lea.
        (let* ((swap-bo (not (xa-be-x64-sib-regs-ok-p bg og)))
