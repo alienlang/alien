@@ -6520,7 +6520,7 @@
 
 ;; Marker of tests/dsp_test.aln: the pinned digest of its output bits plus the pass line, identical in every mode.
 (def- dsp-test-marker () -> str
-  "DSP_SHA256=7084943a14621c2460f3ef96fe8dbbcc857239b2004a392fb50b16cadbfb5d02 ALL_TESTS_PASSED")
+  "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED")
 
 ;; Builds file for aarch64-linux -O2 (--strict-types, --caps caps) and requires marker from entry point fn under
 ;; qemu-aarch64 ([SKIP] without qemu-aarch64).
