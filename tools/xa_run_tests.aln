@@ -2006,7 +2006,9 @@
     (xrt-mk-job 'temp-cmd "u8-vec-fbip-freeze-copy" ""
       (vec repo need-cd "u8fbip" (xrt-aln-script repo "tests/compiler/u8_vec_fbip_freeze_copy_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "ipa-ub-bmi2-select" ""
-      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/ipa_ub_bmi2_select_test.aln" nil) env-s)))))
+      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/ipa_ub_bmi2_select_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "f16c-licm-bce-ipa-f64" ""
+      (vec repo need-cd "f16cbce" (xrt-aln-script repo "tests/multi_target/f16c_licm_bce_ipa_f64_test.aln" nil) env-s)))))
 
 ;; Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
 (def- xrt-wave1-core-tail-jobs (repo need-cd env-s)

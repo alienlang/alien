@@ -293,7 +293,7 @@
                  (xa-air-nosb2-rw-term (xa-air-blk-term blk) cmp-m)))
            (c1 (or (cdr ri) (cdr rt)))
            (nb1 (if c1 (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
-                         (car ri) (car rt) (xa-air-blk-attrs blk)) blk)))
+                         (car ri) (car rt) (let ((ba (xa-air-blk-attrs blk))) (if (and (cdr rt) (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))) blk)))
       (xa-air-nosb2-rw-blks blks (fx+ b 1) nb cmp-m (cons nb1 acc) (or chg c1)))))
 
 ;; Fold `(l.tc.load sandbox) == 2` -> false in one AIR-L function, then clean up CFG & dead code.
@@ -2284,10 +2284,10 @@
      (let ((blk (vec-ref blks b)))
        (xa-air-r17cu-rw-outer blks (fx+ b 1) nb hbid hnm bset exit-ref b0-nm
          (cons (xa-air-mk-blk 0 (xa-air-blk-name blk) (xa-air-blk-params blk) (vec) (xa-air-mk-jmp exit-ref) (xa-air-opt-loop-no-lh (xa-air-blk-attrs blk) nil)) acc))))
-    (t (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk))
+    (t (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)) (ba (xa-air-blk-attrs blk))
               (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-air-r17cu-ren-ops (xa-air-term-args tm) (map) hnm b0-nm nil nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
          (xa-air-r17cu-rw-outer blks (fx+ b 1) nb hbid hnm bset exit-ref b0-nm
-           (cons (xa-air-mk-blk 0 (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) ntm (xa-air-blk-attrs blk)) acc))))))
+           (cons (xa-air-mk-blk 0 (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) ntm (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (not (equal ntm tm))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)) acc))))))
 ;; Find first unrollable small constant-trip-count (2..4) loop header in `b..nb-1` and unroll it, or return `fn`.
 (def- xa-air-r17cu-try-blks (fn (blks vec) (b i64) (nb i64) bi def-m (uid i64))
   (if (fx>= b nb) fn
@@ -2612,7 +2612,7 @@
            (ntm (if fold-br (xa-air-mk-term "jump" (list (nth 1 tas)) (xa-air-term-src tm) (xa-air-term-attrs tm)) tm))
            (bchg (or (nth 7 r) fold-br))
            (edits1 (if bchg (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                           (nth 0 r) ntm (xa-air-blk-attrs blk))) edits))
+                                           (nth 0 r) ntm (let ((ba (xa-air-blk-attrs blk))) (if (and fold-br (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))) edits))
            (sm1 (if (fx= (map-len (nth 6 r)) 0) sub-m (xa-air-r2m-merge-map (map-keys (nth 6 r)) (nth 6 r) sub-m))))
       (xa-air-r17us-unsc-blks (cdr rpo) blks bi preds-m idom def-m vt
         (put out-u b (nth 1 r)) (put out-r b (nth 2 r)) (put out-g b (nth 3 r)) (put out-t b t-m) (put out-s b (nth 5 r))

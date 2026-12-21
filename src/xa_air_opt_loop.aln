@@ -167,9 +167,11 @@
 ;; Block with a replaced instruction vector and terminator.
 (def- xa-air-opt-loop-with (blk insts term)
   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) insts term (xa-air-blk-attrs blk)))
-;; Block whose terminator is renamed through `bmap` (see xa-air-opt-loop-rt-term).
+;; Block whose terminator is renamed through `bmap` (see xa-air-opt-loop-rt-term), dropping `"lv-bce-disp"` if the terminator changes.
 (def xa-air-opt-loop-retarget (blk bmap ext-name extra)
-  (xa-air-opt-loop-with blk (xa-air-blk-insts blk) (xa-air-opt-loop-rt-term (xa-air-blk-term blk) bmap ext-name extra)))
+  (let* ((tm0 (xa-air-blk-term blk)) (tm1 (xa-air-opt-loop-rt-term tm0 bmap ext-name extra)) (at0 (xa-air-blk-attrs blk))
+         (at1 (if (or (not (and (pairp at0) (or (pairp (car at0)) (pairp (cdr at0))))) (equal tm1 tm0) (not (xa-air-has-disp-p at0))) at0 (xa-air-drop-attr-key at0 "lv-bce-disp" nil))))
+    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) tm1 at1)))
 ;; `jump` terminator along block reference `r`.
 (def xa-air-opt-loop-jump (r) (xa-air-mk-jmp r))
 ;; True when every successor of the blocks `bids` other than the header lies in the loop body.
@@ -1742,7 +1744,8 @@
                    (xa-air-mk-term "br" (list (vec-ref cr 1) (xa-air-bref hn dps) (xa-air-bref0 tn)) nil nil) nil))
              (d1 (xa-air-mk-blk -1 tn nil (xa-air-list-to-vec (cdr fbr))
                    (xa-air-mk-term "br" (list (vec-ref cr 0) (xa-air-bref fh dps) (xa-air-bref hn dps)) nil nil)
-                   (if (null wf) nil (list "lv-wdisp")))))
+                   (let ((wfa (if (null wf) nil (list "lv-wdisp"))))
+                     (if (xa-air-opt-loop-needs-disp-p (car fbr)) (cons (list "lv-bce-disp" hn) wfa) wfa)))))
         (cons (xa-air-opt-loop-assemble fn fx lp rm (cons d0 (cons d1 (car fbr))) (vec-ref dk 0)) (list hn fh))))))
 
 ;;; ============================================================================
@@ -2250,17 +2253,16 @@
             (xa-air-opt-loop-unroll-apply fn fx lp iv f dk (car lm) ok)))))))
 ;; Rewriting half of xa-air-opt-loop-unroll: builds the copies, chains them, and dispatches on the wrap test.
 (def- xa-air-opt-loop-unroll-apply (fn (fx vec) (lp vec) iv f (dk vec) lm ok)
-  (let* ((blocks (vec-ref fx 0))
-         (ms (cdr ok))
+  (let* ((blocks (vec-ref fx 0)) (ms (cdr ok)) (hn (vec-ref lp 5))
          (cp (xa-air-opt-loop-copies (xa-air-opt-loop-cur-blks (vec-ref lp 2) (map) blocks nil) fx f (vec-ref ms 1) nil))
          (cu (xa-air-opt-licm-fresh "lv_cu" "_" 0 (vec-ref fx 2) (cdr cp)))
-         (hns (xa-air-opt-loop-copy-hns (car cp) (vec-ref lp 5) nil))
+         (hns (xa-air-opt-loop-copy-hns (car cp) hn nil))
          (cblks (xa-air-opt-loop-unroll-all (car cp) hns (car hns) lp iv fx lm cu 0 nil))
          (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil))
-         (dterm (xa-air-mk-term "br" (list (car ok) (xa-air-bref (car hns) dps) (xa-air-bref (vec-ref lp 5) dps))
-                  nil nil))
-         (dblk (xa-air-opt-loop-disp-blk dk ms dterm)))
-    (cons (xa-air-opt-loop-assemble fn fx lp (map) (cons dblk cblks) (vec-ref dk 0)) (cons (vec-ref lp 5) hns))))
+         (dterm (xa-air-mk-term "br" (list (car ok) (xa-air-bref (car hns) dps) (xa-air-bref hn dps)) nil nil))
+         (dat (if (and (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks (vec-ref lp 0))) "lv-bce-fh") (xa-air-opt-loop-needs-disp-p cblks)) (list (list "lv-bce-disp" hn)) nil))
+         (dblk (xa-air-mk-blk -1 (vec-ref dk 0) (vec-ref dk 1) (xa-air-list-to-vec (reverse (vec-ref ms 0))) dterm dat)))
+    (cons (xa-air-opt-loop-assemble fn fx lp (map) (cons dblk cblks) (vec-ref dk 0)) (cons hn hns))))
 
 ;;; ============================================================================
 ;;; 10. Driver

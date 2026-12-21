@@ -725,8 +725,8 @@
       (xa-air-opt-kb-edges-all (cdr args) r rn blkidx av-m valtbl
         (if (null bref) pend-m (xa-air-opt-kb-edge bref r rn blkidx av-m valtbl pend-m))))))
 
-;; Records the live out-edges of a terminator: a `br` on a decided condition keeps only its taken edge.
-(def- xa-air-opt-kb-edges (term r rn blkidx av-m fold-m valtbl (pend-m !map)) -> !map
+;; Records the live out-edges of a terminator (`br` on a decided cond keeps its taken edge unless `(lv-bce-disp ...)`).
+(def- xa-air-opt-kb-edges (term r rn blkidx av-m fold-m valtbl (pend-m !map) battrs) -> !map
   (if (null term) pend-m
     (let* ((top (vec-ref term 1)) (args (vec-ref term 2))
            (c0 (if (and (stringp top) (fx> (len top) 0)) (byte top 0) 0)))
@@ -734,9 +734,9 @@
         ((or (fx= c0 114) (fx= c0 116) (fx= c0 117)) pend-m)
         ((and (fx= c0 98) (equal top "br") (pairp args))
          (let ((cv (if (and (pairp (car args)) (eq (car (car args)) 'var)) (get fold-m (cadr (car args))) nil)))
-           (cond ((eq cv 'true) (xa-air-opt-kb-edge (cadr args) r rn blkidx av-m valtbl pend-m))
-                 ((eq cv 'false) (xa-air-opt-kb-edge (car (cddr args)) r rn blkidx av-m valtbl pend-m))
-                 (t (xa-air-opt-kb-edges-all (cdr args) r rn blkidx av-m valtbl pend-m)))))
+           (if (and (or (eq cv 'true) (eq cv 'false)) (not (and (pairp battrs) (or (pairp (car battrs)) (pairp (cdr battrs))) (xa-air-has-disp-p battrs))))
+             (xa-air-opt-kb-edge (if (eq cv 'true) (cadr args) (car (cddr args))) r rn blkidx av-m valtbl pend-m)
+             (xa-air-opt-kb-edges-all (cdr args) r rn blkidx av-m valtbl pend-m))))
         (t (xa-air-opt-kb-edges-all args r rn blkidx av-m valtbl pend-m))))))
 
 ;; True when some edge record is `top` (every argument unknown).
@@ -837,7 +837,7 @@
                (ir (xa-air-opt-kb-insts insts 0 (vec-len insts) blocks blkidx valtbl av1 fold-m slen-m spec-m cand))
                (av2 (car ir))
                (fold2 (nth 1 ir))
-               ((pend2 !map) (xa-air-opt-kb-edges (xa-air-blk-term blk) (xa-air-opt-rn-get rn b) rn blkidx av2 fold2 valtbl pend-m)))
+               ((pend2 !map) (xa-air-opt-kb-edges (xa-air-blk-term blk) (xa-air-opt-rn-get rn b) rn blkidx av2 fold2 valtbl pend-m (vec-ref blk 6))))
           (xa-air-opt-kb-walk (cdr rpo) blocks blkidx rn valtbl av2 fold2 (nth 2 ir) (nth 3 ir) pend2 back-m
             (put live-m b t) (car (cdr (cdr (cdr (cdr ir)))))))))))
 
@@ -1045,7 +1045,7 @@
             (if (and (null (car r)) (not tchg))
               blks-m
               (put blks-m b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                              (if (null (car r)) insts (car r)) nterm (xa-air-blk-attrs blk))))
+                              (if (null (car r)) insts (car r)) nterm (let ((ba (vec-ref blk 6))) (if (and tchg (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
             (or folded tchg)))))))
 
 ;;; ============================================================================
@@ -1753,19 +1753,19 @@
     (cons (reverse hot-acc) (reverse cold-acc))
     (let ((blk (vec-ref blocks b)))
       (if (not (has reg-m b))
-        (let* ((tm (xa-air-blk-term blk))
+        (let* ((tm (xa-air-blk-term blk)) (battrs (xa-air-blk-attrs blk))
                (ntm (if (null tm) nil
                       (xa-air-mk-term (xa-air-term-op tm)
                         (xa-air-opt-us-clone-ops (xa-air-term-args tm) (map) (put (map) sname gname) nil)
                         (xa-air-term-src tm) (xa-air-term-attrs tm))))
-               (nblk (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) ntm (xa-air-blk-attrs blk))))
+               (nblk (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) ntm (if (or (not (and (pairp battrs) (or (pairp (car battrs)) (pairp (cdr battrs))))) (equal ntm tm)) battrs (xa-air-drop-attr-key battrs "lv-bce-disp" nil)))))
           (xa-air-opt-us-assemble blocks (fx+ b 1) nb reg-m sname gname pfx bren vren (cons nblk hot-acc) cold-acc))
         (let* ((tm (xa-air-blk-term blk))
                (ctm (if (null tm) nil
                       (xa-air-mk-term (xa-air-term-op tm)
                         (xa-air-opt-us-clone-ops (xa-air-term-args tm) vren bren nil)
                         (xa-air-term-src tm) (xa-air-term-attrs tm))))
-               (attrs (xa-air-blk-attrs blk))
+               (attrs (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))
                (cattrs (if (xa-air-opt-tags-has-p attrs "cold") attrs (cons "cold" attrs)))
                (cblk (xa-air-mk-blk -1 (get bren (xa-air-blk-name blk))
                        (xa-air-opt-us-pfx-defs (xa-air-blk-params blk) pfx nil)

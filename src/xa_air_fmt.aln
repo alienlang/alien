@@ -813,6 +813,20 @@
 ;; Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
 (def- xa-air-term-op-p (op) (let ((info (xa-air-op-info-term op))) (not (null info))))
 
+;; Tail-recursively parses block attributes (bare string/symbol tags or 2-element `(key val)` identifier pairs).
+(def- xa-air-parse-blk-attrs-loop (xs acc)
+  (if (null xs)
+    (xa-air-ok (reverse acc))
+    (let* ((x (car xs)) (s (xa-air-ident-str x)))
+      (cond
+        ((stringp s) (xa-air-parse-blk-attrs-loop (cdr xs) (cons s acc)))
+        ((and (pairp x) (xa-air-proper-list-p x) (fx= (xa-list-len x) 2))
+         (let ((k (xa-air-ident-str (car x))) (v (xa-air-ident-str (cadr x))))
+           (if (and (stringp k) (stringp v))
+             (xa-air-parse-blk-attrs-loop (cdr xs) (cons (list k v) acc))
+             (xa-air-err "air-parse: block attr pair must hold non-empty identifiers"))))
+        (t (xa-air-err "air-parse: attr must be non-empty symbol or string"))))))
+
 ;; Tail-recursively parses a list of non-empty symbol or string attribute tags.
 (def- xa-air-parse-str-attrs-loop (xs acc)
   (if (null xs)
@@ -860,7 +874,7 @@
              pr
              (let* ((has-attrs (and (pairp rest) (pairp (car rest)) (xa-air-proper-list-p (car rest))
                                     (equal (xa-air-ident-str (car (car rest))) "attrs")))
-                    (ar (if has-attrs (xa-air-parse-str-attrs-loop (cdr (car rest)) nil) (xa-air-ok nil)))
+                    (ar (if has-attrs (xa-air-parse-blk-attrs-loop (cdr (car rest)) nil) (xa-air-ok nil)))
                     (body (if has-attrs (cdr rest) rest)))
                (if (xa-air-err-p ar)
                  ar
@@ -1372,6 +1386,79 @@
              (t (cons (xa-air-sym-repr op) (xa-air-fmt-op-list-loop args nil))))))
     (xa-cat3 "      (" (xa-air-join-sp (xa-append-fast core clauses)) ")")))
 
+;; Inner loop removing every bare or keyed `(key ...)` attribute entry matching `key` from `attrs`.
+(def- xa-air-drop-attr-key-lp (attrs key acc)
+  (if (null attrs)
+    (reverse acc)
+    (let* ((a (car attrs)) (h (if (pairp a) (car a) a)))
+      (if (equal (if (stringp h) h (str h)) key)
+        (xa-air-drop-attr-key-lp (cdr attrs) key acc)
+        (xa-air-drop-attr-key-lp (cdr attrs) key (cons a acc))))))
+
+;; Private inner loop for `xa-air-has-disp-p` (zero exported-entry overhead on multi-attr lists).
+(def- xa-air-has-disp-lp (attrs) -> bool
+  (cond
+    ((not (pairp attrs)) nil)
+    ((let ((it (car attrs)))
+       (and (pairp it) (let ((h (car it))) (and (stringp h) (fx= (len h) 11) (string-eq-at h 0 "lv-bce-disp"))))) t)
+    (t (xa-air-has-disp-lp (cdr attrs)))))
+
+;; Zero-alloc, zero-GC check: true iff block `attrs` contains a `("lv-bce-disp" ...)` pair (all emitters & parser normalize keys to strings).
+(def xa-air-has-disp-p (attrs) -> bool
+  (xa-air-has-disp-lp attrs))
+
+;; Private inner loop for `xa-air-blks-has-disp-p` using direct `(vec-ref blk 6)` access (zero `-O1` accessor call overhead).
+(def- xa-air-blks-has-disp-lp ((blks vec) (b i64) (nb i64)) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((at (vec-ref (vec-ref blks b) 6)))
+       (and (pairp at) (or (pairp (car at)) (pairp (cdr at))) (xa-air-has-disp-lp at))) t)
+    (t (xa-air-blks-has-disp-lp blks (fx+ b 1) nb))))
+
+;; Zero-alloc O(B) scan: true iff any block in `blks[b..nb)` carries a `("lv-bce-disp" ...)` attribute.
+(def xa-air-blks-has-disp-p ((blks vec) (b i64) (nb i64)) -> bool
+  (xa-air-blks-has-disp-lp blks b nb))
+
+;; Remove every bare or keyed `(key ...)` attribute entry matching `key` from `attrs`, returning `attrs` unchanged when absent.
+(def xa-air-drop-attr-key (attrs key acc)
+  (if (or (null attrs) (and (null acc) (not (if (and (stringp key) (fx= (len key) 11) (string-eq-at key 0 "lv-bce-disp")) (xa-air-has-disp-p attrs) (xa-air-v-has-attr-p attrs key)))))
+    attrs
+    (xa-air-drop-attr-key-lp attrs key acc)))
+
+;; Rename `(lv-bce-disp target)` target block name through `bren`, or drop it when `bren` is nil or omits `target`.
+(def xa-air-ren-disp-attr (attrs bren)
+  (if (null attrs)
+    attrs
+    (let ((ld (xa-air-v-get-attr attrs "lv-bce-disp")))
+      (if (null ld)
+        attrs
+        (let* ((d (xa-air-drop-attr-key attrs "lv-bce-disp" nil))
+               (nh (if (mapp bren) (get bren (str (cdr ld))) nil)))
+          (if (stringp nh) (cons (list "lv-bce-disp" nh) d) d))))))
+
+;; Rename `(lv-bce-disp target)` target block name by prepending string `pfx`, or drop it when `pfx` is nil.
+(def xa-air-pfx-disp-attr (attrs pfx)
+  (if (null attrs)
+    attrs
+    (let ((ld (xa-air-v-get-attr attrs "lv-bce-disp")))
+      (if (null ld)
+        attrs
+        (let ((d (xa-air-drop-attr-key attrs "lv-bce-disp" nil)))
+          (if (stringp pfx) (cons (list "lv-bce-disp" (cat pfx (str (cdr ld)))) d) d))))))
+
+;; Tail-recursively formats block attributes (bare tags or `(key val)` pairs) using canonical escaping.
+(def- xa-air-fmt-blk-attrs (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (xa-air-fmt-blk-attrs (cdr xs)
+        (cons (cond
+                ((and (pairp x) (pairp (cdr x)) (null (cdr (cdr x))))
+                 (xa-cat4 "(" (xa-air-sym-repr (car x)) " " (cat (xa-air-sym-repr (cadr x)) ")")))
+                ((pairp x) (xa-std-format-sexp x))
+                (t (xa-air-sym-repr x)))
+          acc)))))
+
 ;; Tail-recursively formats a list of attribute symbol names using canonical escaping.
 (def- xa-air-fmt-sym-list (xs acc)
   (if (null xs) (reverse acc) (xa-air-fmt-sym-list (cdr xs) (cons (xa-air-sym-repr (car xs)) acc))))
@@ -1392,7 +1479,7 @@
          (acc1 (cons "\n" (cons (xa-cat4 "    (block " bname " " pstr) acc)))
          (acc2 (if (null attrs)
                  acc1
-                 (cons "\n" (cons (xa-cat3 "      (attrs " (xa-air-join-sp (xa-air-fmt-sym-list attrs nil)) ")") acc1))))
+                 (cons "\n" (cons (xa-cat3 "      (attrs " (xa-air-join-sp (xa-air-fmt-blk-attrs attrs nil)) ")") acc1))))
          (acc3 (xa-air-fmt-blk-insts insts 0 (vec-len insts) acc2))
          (acc4 (cons ")" (cons (xa-air-fmt-term term) acc3))))
     acc4))
@@ -2249,7 +2336,7 @@
          (comb (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix ai 0 (vec-len ai) nil))
                                                    (reverse (xa-air-opt-gvn-prefix bi 0 (vec-len bi) nil)))))
          (nablk (xa-air-mk-blk aid (xa-air-blk-name ablk) (xa-air-blk-params ablk) comb
-                  (xa-air-blk-term bblk) (xa-air-blk-attrs ablk)))
+                  (xa-air-blk-term bblk) (let ((ba (xa-air-blk-attrs ablk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))))
          (blks1 (xa-air-r2u-keep-blks blocks 0 nb aid nablk (put (map) bid t) nil))
          (blks2 (if (fx= (map-len sm) 0) blks1 (xa-air-opt-apply-subst-blks blks1 0 (vec-len blks1) sm nil))))
     (xa-air-opt-rebuild-fn fn blks2)))

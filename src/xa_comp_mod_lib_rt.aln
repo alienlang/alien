@@ -2006,7 +2006,7 @@
                 (xa-air-opt-rebuild-fn fn b2)))))))))
 
 ;; Build map of non-entry, non-handler block params whose every incoming CFG edge (terminators + `h.case`) passes `(kind f64)`.
-(def- xa-lrt-bparam-f64-map ((blks vec) (b i64) (nb i64) vt em fm)
+(def xa-lrt-bparam-f64-map ((blks vec) (b i64) (nb i64) vt em fm)
   (cond
     ((fx< b nb)
      (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
@@ -2587,7 +2587,7 @@
         (xa-lrt-ubp-rw-i iv (fx+ i 1) n ok-pns sm (cons ins acc))))))
 
 ;; Map `(h.const (data d))` `f64` definitions in `blks` to their IEEE-754 bit patterns using `dm`.
-(def- xa-lrt-f64-const-defs ((blks vec) (b i64) (i i64) (nb i64) dm cm)
+(def xa-lrt-f64-const-defs ((blks vec) (b i64) (i i64) (nb i64) dm cm)
   (if (fx>= b nb)
     cm
     (let* ((iv (xa-air-blk-insts (vec-ref blks b)))
@@ -2672,10 +2672,12 @@
           (if (car (xa-air-verify-mod-opts m1 nil)) m1 m0))))))
 
 ;; Closed-world `export-c` `f64` param/return unboxing + arena-exit `f64` unboxing + dead `f64` box DCE (fail-closed).
-(def xa-lrt-prep-wasm-f64-mod (lmod exps dm) (xa-lrt-prep-f64-mod-opts lmod exps dm t))
+(def xa-lrt-prep-wasm-f64-mod (lmod exps dm)
+  (let* ((m0 (xa-lrt-prep-f64-mod-opts lmod exps dm t)) (has-f64 (xa-lrt-exps-has-f64-p exps)))
+    (if (or has-f64 (xa-air-opt-par-any-loop-opt-p (xa-air-mod-funcs m0))) (xa-lrt-unbox-ret-mod m0 exps dm has-f64) m0)))
 
 ;; Collect all `export-c` target function names from `exps` into membership map `m`.
-(def- xa-lrt-exp-name-set (exps m)
+(def xa-lrt-exp-name-set (exps m)
   (if (null exps) m
     (xa-lrt-exp-name-set (cdr exps) (put m (string-downcase (str (xa-ffi-exp-alien-fn (car exps)))) t))))
 

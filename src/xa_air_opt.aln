@@ -671,7 +671,7 @@
     (let* ((blk (vec-ref blocks b)) (at (vec-ref blk 6)))
       (if (and (pairp at)
                (let ((h (car at)))
-                 (or (if (stringp h) (equal h "handler") (and (not (pairp h)) (equal (str h) "handler")))
+                 (or (if (stringp h) (and (fx= (len h) 7) (equal h "handler")) (and (not (pairp h)) (equal (str h) "handler")))
                      (and (pairp h) (equal (let ((h0 (car h))) (if (stringp h0) h0 (str h0))) "handler"))
                      (and (pairp (cdr at)) (xa-air-opt-tags-has-p (cdr at) "handler")))))
         t (xa-air-opt-has-handler-p blocks (fx+ b 1) nb)))))
