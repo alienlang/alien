@@ -1057,7 +1057,7 @@
         (if (fx>= r 0) r -1)))))
 ;; Collect vars proven in `[0, C)` (`0 <= C <= 2^26`); every `(cons blk C)` in `nn-m` stores an exclusive upper bound `C`.
 (def xa-air-r17sf-edge-ult-lim ((p i64) (tb i64) (xnm str) self-pnm (blks vec) bi vt def-m m idom (nb i64)) -> i64
-  (let* ((tm (xa-air-blk-term (vec-ref blks p))) (tas (if (null tm) nil (xa-air-term-args tm)))
+  (let* ((pblk (vec-ref blks p)) (tm (xa-air-blk-term pblk)) (tas (if (null tm) nil (xa-air-term-args tm)))
          (direct
            (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len tas) 3)
                     (eq (xa-air-v-op-tag (nth 0 tas)) 'var)
@@ -1065,7 +1065,7 @@
              (let* ((t1 (get bi (str (xa-air-v-op-arg1 (nth 1 tas))))) (t2 (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))))
                     (ci (get def-m (xa-air-v-op-arg1 (nth 0 tas))))
                     (ub (cond ((and (equal t1 tb) (not (equal t2 tb))) (xa-air-r17sf-br-ub ci t))
-                              ((and (equal t2 tb) (not (equal t1 tb))) (xa-air-r17sf-br-ub ci nil)) (t nil))))
+                              ((and (equal t2 tb) (not (equal t1 tb)) (let ((ba (vec-ref pblk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))) (xa-air-r17sf-br-ub ci nil)) (t nil))))
                (if (and (pairp ub) (equal (car ub) xnm)) (cdr ub) -1)) -1)))
     (cond
       ((fx>= direct 0) direct)
@@ -1102,7 +1102,7 @@
           (if (not is-u) (xa-air-r17sf-scan-nn blks (fx+ b 1) nb bi preds-m def-m m1)
             (let* ((tb (get bi (str (xa-air-v-op-arg1 (nth 1 tas))))) (fb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))))
                    (ut (if (xa-air-r17sf-sole-edge-p b tb fb preds-m) (xa-air-r17sf-br-ub ci t) nil))
-                   (uf (if (xa-air-r17sf-sole-edge-p b fb tb preds-m) (xa-air-r17sf-br-ub ci nil) nil))
+                   (uf (if (and (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))) (xa-air-r17sf-sole-edge-p b fb tb preds-m)) (xa-air-r17sf-br-ub ci nil) nil))
                    (m2 (if (pairp ut) (put m1 (car ut) (cons (cons tb (cdr ut)) (get m1 (car ut)))) m1))
                    (m3 (if (pairp uf) (put m2 (car uf) (cons (cons fb (cdr uf)) (get m2 (car uf)))) m2)))
               (xa-air-r17sf-scan-nn blks (fx+ b 1) nb bi preds-m def-m m3))))))))
@@ -1116,13 +1116,13 @@
           (if (fx> hl 0) (put m (car ub) (cons (cons tgt hl) (get m (car ub)))) m))))))
 (def xa-air-r17sf-scan-nn-joins ((blks vec) (b i64) (nb i64) bi vt preds-m def-m idom m)
   (if (fx>= b nb) (xa-air-r19-nn-bparams blks nb bi vt preds-m def-m idom m 3)
-    (let* ((tm (xa-air-blk-term (vec-ref blks b))) (tas (if (null tm) nil (xa-air-term-args tm)))
+    (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)) (tas (if (null tm) nil (xa-air-term-args tm)))
            (m2 (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len tas) 3)
                         (eq (xa-air-v-op-tag (nth 0 tas)) 'var)
                         (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref))
                  (let* ((tb (get bi (str (xa-air-v-op-arg1 (nth 1 tas))))) (fb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))))
                         (t-mp (and (not (null tb)) (fx> tb 0) (let ((ps (get preds-m tb))) (and (pairp ps) (pairp (cdr ps))))))
-                        (f-mp (and (not (null fb)) (fx> fb 0) (let ((ps (get preds-m fb))) (and (pairp ps) (pairp (cdr ps)))))))
+                        (f-mp (and (not (null fb)) (fx> fb 0) (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))) (let ((ps (get preds-m fb))) (and (pairp ps) (pairp (cdr ps)))))))
                    (if (not (or t-mp f-mp)) m
                      (let* ((ci (get def-m (xa-air-v-op-arg1 (nth 0 tas))))
                             (m1 (if t-mp (xa-air-r17sf-join-try (xa-air-r17sf-br-ub ci t) tb blks bi vt preds-m def-m idom nb m) m)))
@@ -1471,7 +1471,7 @@
         (let* ((pnm (xa-air-v-param-name (car ps))) (cins (get def-m (xa-air-v-op-arg1 (nth 0 tas))))
                (cop (if (null cins) "" (str (xa-air-inst-op cins)))) (cas (if (null cins) nil (xa-air-inst-args cins)))
                (tb (get bi (str (xa-air-v-op-arg1 (nth 1 tas))))) (fb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))))
-               (is-ge (and (equal cop "l.ge") (xa-air-r17sf-sole-edge-p b fb tb preds-m)))
+               (is-ge (and (equal cop "l.ge") (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))) (xa-air-r17sf-sole-edge-p b fb tb preds-m)))
                (is-lt (and (equal cop "l.lt") (xa-air-r17sf-sole-edge-p b tb fb preds-m)))
                (gb (cond (is-ge fb) (is-lt tb) (t -1)))
                (m1 (if (and (or is-ge is-lt) (fx= (xa-list-len cas) 2)
@@ -2744,7 +2744,7 @@
            (bchg (or (not (null rchg)) (not (eq tm1 tm0))))
            (need-core (and (eq rchg 'cfg) (or (eq tm-br tm0) (fx> (map-len b1-m) 1))))
            (nchg (cond ((or (eq chg 'core) need-core) 'core) ((or (eq chg 'cfg) (eq rchg 'cfg) (not (eq tm1 tm0))) 'cfg) (bchg 'alu) (t chg)))
-           (edits1 (if bchg (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) tm1 (xa-air-blk-attrs blk))) edits)))
+           (edits1 (if bchg (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) tm1 (let ((ba (xa-air-blk-attrs blk))) (if (or (eq tm1 tm0) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))))) ba (xa-air-drop-attr-key ba "lv-bce-disp" nil))))) edits)))
       (xa-air-r18rf-rpo (cdr rpo) blks bi preds-m idom vt def-m href-m iref-m eidx bp-rm s3-m has-lh has-ult has-sx has-dag-bp nb rm-entry
         (put out-rm-m b (nth 1 r)) (if has-ult (put out-um-m b um0) out-um-m) (nth 2 r) edits1 nchg))))
 ;; Iterate R18 range-folding and dead-edge simplification up to `rem` rounds, reusing optional `pri0` on round 1.

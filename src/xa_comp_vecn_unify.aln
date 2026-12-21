@@ -2073,7 +2073,7 @@
                      (if (cdr r) (xa-air-mk-term (xa-air-term-op tm) (car r) (xa-air-term-src tm) (xa-air-term-attrs tm)) tm)))
                   (t tm))))
       (xa-air-plg-apply blocks (fx+ b 1) nb h last-b nxt hnm tnm hps new-hps t-args0 bk-targs append-h-p t-lh-p body-m chain-set phnm ph-targs
-        (cons (xa-air-mk-blk b (xa-air-blk-name blk) nps iv ntm nat) acc)))))
+        (cons (xa-air-mk-blk b (xa-air-blk-name blk) nps iv ntm (if (or (eq ntm tm) (not (and (pairp nat) (or (pairp (car nat)) (pairp (cdr nat)))))) nat (xa-air-drop-attr-key nat "lv-bce-disp" nil))) acc)))))
 ;; Collect parameter names in `ps` that carry a `"unique"` fact into `m`.
 (def- xa-air-plg-uniq-ps (ps m)
   (if (null ps) m

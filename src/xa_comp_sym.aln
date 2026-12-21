@@ -1790,7 +1790,9 @@
                              (and (eq (xa-air-v-op-tag (nth 0 cas)) 'var) (has lm (xa-air-v-op-arg1 (nth 0 cas))) (eq (xa-air-v-op-tag (nth 1 cas)) 'imm-i))))))
       (if (and (null bn) (not ld-cand)) (xa-air-r5ss-br-scan blks (fx+ b 1) nb bi preds-m it euler def-m lm nn ndom ldom)
         (let* ((tnm (str (xa-air-v-op-arg1 (nth 1 tas)))) (tid (get bi tnm)) (fnm (str (xa-air-v-op-arg1 (nth 2 tas)))) (fid (get bi fnm))
-               (t-ok (xa-air-r5ss-dom-arm-p b tid tnm fid preds-m it euler)) (f-ok (xa-air-r5ss-dom-arm-p b fid fnm tid preds-m it euler))
+               (t-ok (xa-air-r5ss-dom-arm-p b tid tnm fid preds-m it euler))
+               (f-ok (and (let ((ba (vec-ref (vec-ref blks b) 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))
+                          (xa-air-r5ss-dom-arm-p b fid fnm tid preds-m it euler)))
                (nd1 (cond ((null bn) ndom) ((and (nth 1 bn) t-ok) (xa-air-r2h-dm-add ndom (nth 0 bn) tid)) ((and (not (nth 1 bn)) f-ok) (xa-air-r2h-dm-add ndom (nth 0 bn) fid)) (t ndom)))
                (cop (if ld-cand (str (xa-air-inst-op ci)) ""))
                (ld1 (if (not ld-cand) ldom

@@ -1332,6 +1332,9 @@
             term)))
     (xa-air-opt-cfold-term t1 cb1-m)))
 ;; Drives AIR-L strength reduction across blocks in RPO order while keeping alloc/fstore tracking block-local.
+;; Cold helper for `xa-air-opt-l-sr-rpo-loop`: drop `(lv-bce-disp ...)` when a terminator rewrite fires.
+(def- xa-air-opt-l-sr-drop-disp (battrs)
+  (if (and (pairp battrs) (or (pairp (car battrs)) (pairp (cdr battrs)))) (xa-air-drop-attr-key battrs "lv-bce-disp" nil) battrs))
 (def- xa-air-opt-l-sr-rpo-loop (rpo blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst tmp-id blks-m cfg-chg has-hcase)
   (if (null rpo)
     (list subst blks-m cfg-chg has-hcase)
@@ -1341,7 +1344,7 @@
         (let* ((term0 (if (fx= (map-len subst) 0) orig-term (xa-air-opt-subst-term orig-term subst)))
                (nterm (if (and (fx= (map-len not-b1-m) 0) (fx= (map-len cb1-m) 0)) term0 (xa-air-opt-l-sr-term term0 not-b1-m cb1-m)))
                (tchg (not (eq nterm term0))) (bchg (not (eq nterm orig-term)))
-               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams insts nterm battrs)) blks-m) blks-m)))
+               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams insts nterm (if tchg (xa-air-opt-l-sr-drop-disp battrs) battrs))) blks-m) blks-m)))
           (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst tmp-id nblks-m (or cfg-chg tchg) has-hcase))
         (let* ((ir (xa-air-opt-l-sr-insts insts 0 ni valtbl blocks
                      tag0-m ci64-m cb1-m not-b1-m def-m subst (list fit61-m nil nil) tmp-id nil nil))
@@ -1353,7 +1356,7 @@
                (term0 (if (fx= (map-len nsubst) 0) orig-term (xa-air-opt-subst-term orig-term nsubst)))
                (nterm (if (and (fx= (map-len nnotb1) 0) (fx= (map-len ncb1) 0)) term0 (xa-air-opt-l-sr-term term0 nnotb1 ncb1)))
                (tchg (not (eq nterm term0))) (bchg (or ichg (not (eq nterm orig-term))))
-               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams (car ir) nterm battrs)) blks-m) blks-m)))
+               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams (car ir) nterm (if tchg (xa-air-opt-l-sr-drop-disp battrs) battrs))) blks-m) blks-m)))
           (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl nt0 nci ncb1 nnotb1 ndef nfit nsubst ntmp nblks-m (or cfg-chg tchg) nhcase))))))
 ;; Runs AIR-L strength reduction with optional precomputed RPO pair `rr-opt`, `has-hnd`, and `wasm-p` flags.
 (def xa-air-opt-l-sr-with-rr (blocks valtbl blkidx rr-opt has-hnd wasm-p)
@@ -2267,7 +2270,7 @@
                            (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)
                            (not (equal (str (xa-air-v-op-arg1 (nth 1 tas))) (str (xa-air-v-op-arg1 (nth 2 tas)))))))
                (is-t (and is-br (equal (str (xa-air-v-op-arg1 (nth 1 tas))) bn)))
-               (is-f (and is-br (equal (str (xa-air-v-op-arg1 (nth 2 tas))) bn)))
+               (is-f (and is-br (equal (str (xa-air-v-op-arg1 (nth 2 tas))) bn) (let ((ba (vec-ref pblk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))))
                (ci (if (or is-t is-f) (get (vec-ref cx 8) (xa-air-v-op-arg1 (nth 0 tas))) nil))
                (cop (if (null ci) "" (xa-air-r8-opstr ci))) (cas (if (null ci) nil (xa-air-inst-args ci)))
                (ok (and (fx= (xa-list-len cas) 2) (equal (nth 0 cas) (xa-air-vop mp))
@@ -2935,7 +2938,8 @@
            (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm)
                   (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil)
                   (xa-air-term-src tm) (xa-air-term-attrs tm))))
-           (nat0 (if (fx= b h) (cons "r2hb-done" (xa-air-blk-attrs blk)) (xa-air-blk-attrs blk)))
+           (nat0 (let* ((ba (xa-air-blk-attrs blk)) (a0 (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))
+                   (if (fx= b h) (cons "r2hb-done" a0) a0)))
            (nat (xa-air-r2u-ren-battrs nat0 bset-n sfx nil)))
       (xa-air-r2hb-clone (cdr dks) h blocks vren bset-n sfx fset
         (cons (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) nps nis ntm nat) acc)))))

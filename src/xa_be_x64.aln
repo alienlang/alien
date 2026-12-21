@@ -2665,7 +2665,7 @@
            (tm (xa-air-blk-term blk))
            (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-be-x64-bmi2-rw-ops (xa-air-term-args tm) vsub bsub nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
       (xa-be-x64-bmi2-clone-blks blks (fx+ b 1) nb base sfx vsub bsub
-        (cons (xa-air-mk-blk (fx+ base b) bn nps niv ntm (xa-air-blk-attrs blk)) acc)))))
+        (cons (xa-air-mk-blk (fx+ base b) bn nps niv ntm (xa-air-ren-disp-attr (xa-air-blk-attrs blk) bsub)) acc)))))
 
 ;; Build `(var p)` argument list for entry params `ps`.
 (def- xa-be-x64-bmi2-param-ops (ps acc)
