@@ -4,1946 +4,775 @@
 ;;; up-to-32 quiet physical CPU selection), multi-counter PMU and Cachegrind parsers, a dynamic per-CPU
 ;;; pinned actor work queue with zero wave barriers, solo unpinned execution, clean env -i isolation,
 ;;; and leaf C-ABI absorption. Imports only standard libraries (sh, str) to avoid circular dependencies.
-
 (module perf_guard.measure
   (export perf-ok-p valgrind-ok-p host-id host-id-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
           quiet-cpus select-quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
           parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p insns-stable-p rss-spread-within-p parse-rss-kb
           run-dynamic-pool run-solo-task can-backfill-builds-p band-cost split-rep-compiles
-          solo-rss-compile-ids split-solo-rss-compiles solo-rss-rep-limit compile-out-path
-          baseline-pc-lib-os-compat-p run-and-absorb-solo-rss
+          solo-rss-compile-ids split-solo-rss-compiles solo-rss-rep-limit compile-out-path baseline-pc-lib-os-compat-p run-and-absorb-solo-rss
           stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec path-absent-p clean-stage2-files
-          canonical-awfy-files bisect-stage-awfy bisect-stage-file remap-awfy-path remap-awfy-args remap-mini-path
-          absorb-stage2-reps
-          stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks
-          result-field verified-p gc-field gc-lines
-          scan-uint scan-digits secs-to-us tail-text
-          cold-env single-compile-env par-compile-env warm-env clean-env-argv compile-env-argv
-          build-rss-helper sort-desc add-sample add-err
-          perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
-
+          canonical-awfy-files bisect-stage-awfy bisect-stage-file remap-awfy-path remap-awfy-args remap-mini-path absorb-stage2-reps
+          stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks result-field verified-p gc-field gc-lines
+          scan-uint scan-digits secs-to-us tail-text cold-env single-compile-env par-compile-env warm-env clean-env-argv compile-env-argv
+          build-rss-helper sort-desc add-sample add-err perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
   (import sh :as sh)
   (import str :as s)
-
   ;; ===========================================================================
   ;; Pure Scanning, Sorting, and Result/GC Field Parsers
   ;; ===========================================================================
-
   ;; True when x is a non-empty string.
-  (def- nonempty-str-p ((x any)) -> bool
-    (and (stringp x) (fx> (len x) 0)))
-
+  (def- nonempty-str-p ((x any)) -> bool (and (stringp x) (fx> (len x) 0)))
   ;; True when x is in integer list xs.
-  (def- member-int ((x i64) (xs (list i64))) -> bool
-    (cond
-      ((null xs) nil)
-      ((fx= x (car xs)) t)
-      (t (member-int x (cdr xs)))))
-
+  (def- member-int ((x i64) (xs (list i64))) -> bool (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-int x (cdr xs)))))
   ;; True when x is in string list xs.
-  (def- member-str ((x str) (xs (list str))) -> bool
-    (cond
-      ((null xs) nil)
-      ((equal x (car xs)) t)
-      (t (member-str x (cdr xs)))))
-
+  (def- member-str ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-str x (cdr xs)))))
   ;; First n elements of xs, preserving order.
-  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
-    (if (or (null xs) (fx<= n 0))
-      (reverse acc)
-      (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
+  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any) (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
   ;; Sorts #(cost ...) records descending by slot 0, stable for equal costs.
-  (def sort-desc ((xs (list any)) (acc (list any))) -> (list any)
-    (if (null xs)
-      acc
-      (sort-desc (cdr xs) (insert-desc-stable (car xs) acc))))
-
+  (def sort-desc ((xs (list any)) (acc (list any))) -> (list any) (if (null xs) acc (sort-desc (cdr xs) (insert-desc-stable (car xs) acc))))
   ;; Stable descending insertion by slot 0 so equal-cost tasks keep submission order.
-  (def- insert-desc-stable ((x any) (xs (list any))) -> (list any)
-    (cond
-      ((null xs) (list x))
-      ((fx> (at x 0) (at (car xs) 0)) (cons x xs))
+  (def- insert-desc-stable ((x any) (xs (list any))) -> (list any) (cond ((null xs) (list x)) ((fx> (at x 0) (at (car xs) 0)) (cons x xs))
       (t (cons (car xs) (insert-desc-stable x (cdr xs))))))
-
   ;; Parses decimal digits starting at i, skipping single internal thousands commas (caps at <= 10^18+9, below 61-bit fixnum max).
-  (def- scan-uint-loop ((t0 str) (i i64) (acc i64) (nd i64) (prev-comma bool)) -> (vec i64)
-    (if (fx>= i (len t0))
-      (if prev-comma (vec -1 i 0) (vec acc i nd))
-      (let ((c (at t0 i)))
-        (cond
-          ((and (fx>= c 48) (fx<= c 57))
-           (if (fx> acc 100000000000000000)
-             (vec -1 i 0)
+  (def- scan-uint-loop ((t0 str) (i i64) (acc i64) (nd i64) (prev-comma bool)) -> (vec i64) (if (fx>= i (len t0)) (if prev-comma (vec -1 i 0) (vec acc i nd))
+      (let ((c (at t0 i))) (cond ((and (fx>= c 48) (fx<= c 57)) (if (fx> acc 100000000000000000) (vec -1 i 0)
              (scan-uint-loop t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) (fx+ nd 1) nil)))
-          ((and (fx= c 44) (fx> nd 0) (not prev-comma))
-           (scan-uint-loop t0 (fx+ i 1) acc nd t))
-          (prev-comma (vec -1 i 0))
-          (t (vec acc i nd))))))
-
+          ((and (fx= c 44) (fx> nd 0) (not prev-comma)) (scan-uint-loop t0 (fx+ i 1) acc nd t)) (prev-comma (vec -1 i 0)) (t (vec acc i nd))))))
   ;; Parses decimal digits starting at i, skipping thousands commas; returns #(value next-index digits) or #(-1 idx 0) on error.
-  (def scan-uint ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec i64)
-    (scan-uint-loop t0 i acc nd nil))
-
+  (def scan-uint ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec i64) (scan-uint-loop t0 i acc nd nil))
   ;; Parses plain decimal digits from i (no separators, capped at 18 digits); returns #(value next-index digits).
-  (def scan-digits ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec any)
-    (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57) (fx< nd 18))
-      (scan-digits t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- (at t0 i) 48)) (fx+ nd 1))
-      (vec acc i nd)))
-
+  (def scan-digits ((t0 str) (i i64) (acc i64) (nd i64)) -> (vec any) (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57) (fx< nd 18))
+      (scan-digits t0 (fx+ i 1) (fx+ (fx* acc 10) (fx- (at t0 i) 48)) (fx+ nd 1)) (vec acc i nd)))
   ;; Advances past consecutive ASCII digits starting at i.
-  (def- skip-digits ((t0 str) (i i64)) -> i64
-    (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57))
-      (skip-digits t0 (fx+ i 1))
-      i))
-
+  (def- skip-digits ((t0 str) (i i64)) -> i64 (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57)) (skip-digits t0 (fx+ i 1)) i))
   ;; Parses "<int>[.<frac>]" seconds into whole microseconds (truncated to 6 fraction digits), or -1 on error.
-  (def secs-to-us ((t0 str)) -> i64
-    (let* ((a (scan-uint t0 0 0 0))
-           (i (at a 1)))
-      (cond
-        ((or (fx= (at a 2) 0) (fx> (at a 0) 100000000000)) -1)
-        ((and (fx< i (len t0)) (fx= (at t0 i) 46))
-         (let ((fe (skip-digits t0 (fx+ i 1))))
-           (if (and (fx> fe (fx+ i 1))
-                    (or (fx= fe (len t0)) (fx= (at t0 fe) 32) (fx= (at t0 fe) 9)))
-             (fx+ (fx* (at a 0) 1000000) (frac-us t0 (fx+ i 1) 0 0))
-             -1)))
-        ((or (fx= i (len t0)) (fx= (at t0 i) 32) (fx= (at t0 i) 9))
-         (fx* (at a 0) 1000000))
-        (t -1))))
-
+  (def secs-to-us ((t0 str)) -> i64 (let* ((a (scan-uint t0 0 0 0)) (i (at a 1))) (cond ((or (fx= (at a 2) 0) (fx> (at a 0) 100000000000)) -1)
+        ((and (fx< i (len t0)) (fx= (at t0 i) 46)) (let ((fe (skip-digits t0 (fx+ i 1)))) (if (and (fx> fe (fx+ i 1))
+                    (or (fx= fe (len t0)) (fx= (at t0 fe) 32) (fx= (at t0 fe) 9))) (fx+ (fx* (at a 0) 1000000) (frac-us t0 (fx+ i 1) 0 0)) -1)))
+        ((or (fx= i (len t0)) (fx= (at t0 i) 32) (fx= (at t0 i) 9)) (fx* (at a 0) 1000000)) (t -1))))
   ;; Reads up to 6 fractional digits as microseconds (missing trailing digits count as 0).
-  (def- frac-us ((t0 str) (i i64) (k i64) (acc i64)) -> i64
-    (if (fx>= k 6)
-      acc
-      (let ((d (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57))
-                 (fx- (at t0 i) 48)
-                 -1)))
-        (if (fx< d 0)
-          (frac-us t0 i (fx+ k 1) (fx* acc 10))
-          (frac-us t0 (fx+ i 1) (fx+ k 1) (fx+ (fx* acc 10) d))))))
-
+  (def- frac-us ((t0 str) (i i64) (k i64) (acc i64)) -> i64 (if (fx>= k 6) acc
+      (let ((d (if (and (fx< i (len t0)) (fx>= (at t0 i) 48) (fx<= (at t0 i) 57)) (fx- (at t0 i) 48) -1)))
+        (if (fx< d 0) (frac-us t0 i (fx+ k 1) (fx* acc 10)) (frac-us t0 (fx+ i 1) (fx+ k 1) (fx+ (fx* acc 10) d))))))
   ;; Last 300 bytes of diagnostic text, trimmed so failure summaries stay compact.
-  (def tail-text ((t0 str)) -> str
-    (s/trim (if (fx> (len t0) 300) (sub t0 (fx- (len t0) 300) (len t0)) t0)))
-
+  (def tail-text ((t0 str)) -> str (s/trim (if (fx> (len t0) 300) (sub t0 (fx- (len t0) 300) (len t0)) t0)))
   ;; Adds sample v to metric id in samples map sm; negative values are ignored.
-  (def add-sample ((sm any) (id str) (v i64)) -> any
-    (if (fx< v 0) sm (put sm id (cons v (if (has sm id) (get sm id) nil)))))
-
+  (def add-sample ((sm any) (id str) (v i64)) -> any (if (fx< v 0) sm (put sm id (cons v (if (has sm id) (get sm id) nil)))))
   ;; Prepends an error diagnostic string onto state st's "errors" list.
-  (def add-err ((st any) (msg str)) -> any
-    (put st "errors" (cons msg (get st "errors"))))
-
+  (def add-err ((st any) (msg str)) -> any (put st "errors" (cons msg (get st "errors"))))
   ;; Last line starting with "RESULT " (or "" if none), preventing diagnostics from forging fields.
-  (def- result-line ((ls (list str)) (acc str)) -> str
-    (if (null ls)
-      acc
-      (result-line (cdr ls) (if (s/starts-with (car ls) "RESULT ") (car ls) acc))))
-
+  (def- result-line ((ls (list str)) (acc str)) -> str (if (null ls) acc (result-line (cdr ls) (if (s/starts-with (car ls) "RESULT ") (car ls) acc))))
   ;; First position of needle at or after i that starts out or follows a space or newline, or -1.
-  (def- field-pos ((out str) (needle str) (i i64)) -> i64
-    (let ((p (string-find out needle i)))
-      (cond
-        ((fx< p 0) -1)
-        ((or (fx= p 0) (fx= (at out (fx- p 1)) 32) (fx= (at out (fx- p 1)) 10)) p)
-        (t (field-pos out needle (fx+ p 1))))))
-
+  (def- field-pos ((out str) (needle str) (i i64)) -> i64 (let ((p (string-find out needle i))) (cond ((fx< p 0) -1)
+        ((or (fx= p 0) (fx= (at out (fx- p 1)) 32) (fx= (at out (fx- p 1)) 10)) p) (t (field-pos out needle (fx+ p 1))))))
   ;; Counts occurrences of needle in t0 at or after i.
-  (def- count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64
-    (let ((p (string-find t0 needle i)))
+  (def- count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64 (let ((p (string-find t0 needle i)))
       (if (fx< p 0) acc (count-sub t0 needle (fx+ p 1) (fx+ acc 1)))))
-
   ;; Extracts integer field key=<digits> from the last RESULT line, or -1 if absent or malformed.
-  (def result-field ((out0 str) (key str)) -> i64
-    (let* ((out (result-line (s/split-lines out0) ""))
-           (p (field-pos out (cat key "=") 0)))
-      (if (fx< p 0)
-        -1
-        (let ((a (scan-digits out (fx+ p (fx+ (len key) 1)) 0 0)))
-          (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15)
-                   (or (fx= (at a 1) (len out)) (fx= (at out (at a 1)) 32)))
-            (at a 0)
-            -1)))))
-
+  (def result-field ((out0 str) (key str)) -> i64 (let* ((out (result-line (s/split-lines out0) "")) (p (field-pos out (cat key "=") 0)))
+      (if (fx< p 0) -1 (let ((a (scan-digits out (fx+ p (fx+ (len key) 1)) 0 0)))
+          (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15) (or (fx= (at a 1) (len out)) (fx= (at out (at a 1)) 32))) (at a 0) -1)))))
   ;; True when the last RESULT line contains exactly one verify= field and it is verify=OK.
-  (def verified-p ((out0 str)) -> bool
-    (let ((ln (result-line (s/split-lines out0) "")))
-      (and (or (s/ends-with ln " verify=OK") (s/contains ln " verify=OK "))
-           (fx= (count-sub ln " verify=" 0 0) 1))))
-
+  (def verified-p ((out0 str)) -> bool (let ((ln (result-line (s/split-lines out0) "")))
+      (and (or (s/ends-with ln " verify=OK") (s/contains ln " verify=OK ")) (fx= (count-sub ln " verify=" 0 0) 1))))
   ;; Collects lines starting with "GC_COLLECTIONS=" from ls in order.
-  (def gc-lines ((ls (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null ls) (reverse acc))
-      ((s/starts-with (car ls) "GC_COLLECTIONS=") (gc-lines (cdr ls) (cons (car ls) acc)))
-      (t (gc-lines (cdr ls) acc))))
-
+  (def gc-lines ((ls (list str)) (acc (list str))) -> (list str) (cond ((null ls) (reverse acc))
+      ((s/starts-with (car ls) "GC_COLLECTIONS=") (gc-lines (cdr ls) (cons (car ls) acc))) (t (gc-lines (cdr ls) acc))))
   ;; Extracts unique integer field key=<digits> from one ALIEN_GC_STATS line, or -1 if absent or duplicated.
-  (def gc-field ((ln str) (key str)) -> i64
-    (let* ((needle (cat key "="))
-           (p (field-pos ln needle 0)))
-      (if (or (fx< p 0) (fx>= (field-pos ln needle (fx+ p 1)) 0))
-        -1
-        (let ((a (scan-digits ln (fx+ p (len needle)) 0 0)))
-          (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15)
-                   (or (fx= (at a 1) (len ln)) (fx= (at ln (at a 1)) 32)))
-            (at a 0)
-            -1)))))
-
+  (def gc-field ((ln str) (key str)) -> i64 (let* ((needle (cat key "=")) (p (field-pos ln needle 0))) (if (or (fx< p 0) (fx>= (field-pos ln needle (fx+ p 1)) 0)) -1
+        (let ((a (scan-digits ln (fx+ p (len needle)) 0 0))) (if (and (fx> (at a 2) 0) (fx<= (at a 2) 15) (or (fx= (at a 1) (len ln)) (fx= (at ln (at a 1)) 32)))
+            (at a 0) -1)))))
   ;; ===========================================================================
   ;; Multi-Counter PMU and Cachegrind Parsing
   ;; ===========================================================================
-
   ;; Prefix of ln before any '#' perf annotation comment so comment text cannot match event names.
-  (def- before-hash ((ln str)) -> str
-    (let ((p (string-find ln "#" 0)))
-      (if (fx< p 0) ln (sub ln 0 p))))
-
+  (def- before-hash ((ln str)) -> str (let ((p (string-find ln "#" 0))) (if (fx< p 0) ln (sub ln 0 p))))
   ;; True when a perf stat line carries a multiplexing percentage other than 100.00%.
-  (def- scaled-line-p ((ln str)) -> bool
-    (and (s/contains ln "%)") (not (s/contains ln "(100.00%)"))))
-
+  (def- scaled-line-p ((ln str)) -> bool (and (s/contains ln "%)") (not (s/contains ln "(100.00%)"))))
   ;; Maps a perf stat line's event portion to counter slot 0..3 (insns, cycles, branches, branch-misses) or -1.
-  (def- perf-event-slot ((ev str)) -> i64
-    (cond
-      ((s/contains ev "instructions") 0)
-      ((s/contains ev "cycles") 1)
-      ((s/contains ev "branch-misses") 3)
-      ((s/contains ev "branches") 2)
-      (t -1)))
-
+  (def- perf-event-slot ((ev str)) -> i64 (cond ((s/contains ev "instructions") 0) ((s/contains ev "cycles") 1) ((s/contains ev "branch-misses") 3)
+      ((s/contains ev "branches") 2) (t -1)))
   ;; Extracts hybrid PMU unit prefix ("cpu_core", "cpu_atom", "armv8_...") from event token, or "" for plain.
-  (def- perf-pmu-unit ((ev str)) -> str
-    (let* ((ts (s/split-ws (s/trim ev)))
-           (tok (if (and (pairp ts) (pairp (cdr ts))) (nth 1 ts) ""))
-           (sl (s/index-of tok "/")))
+  (def- perf-pmu-unit ((ev str)) -> str (let* ((ts (s/split-ws (s/trim ev))) (tok (if (and (pairp ts) (pairp (cdr ts))) (nth 1 ts) "")) (sl (s/index-of tok "/")))
       (if (fx> sl 0) (sub tok 0 sl) "")))
-
   ;; True when u is present in string list us.
-  (def- str-in-list-p ((u str) (us (list str))) -> bool
-    (cond ((null us) nil) ((equal u (car us)) t) (t (str-in-list-p u (cdr us)))))
-
+  (def- str-in-list-p ((u str) (us (list str))) -> bool (cond ((null us) nil) ((equal u (car us)) t) (t (str-in-list-p u (cdr us)))))
   ;; True when scan-uint result a parsed a whole whitespace-delimited integer token at the start of ln.
-  (def- perf-int-tok-p ((ln str) (a (vec i64))) -> bool
-    (let ((ni (at a 1)))
-      (and (fx> (at a 2) 0) (fx>= (at a 0) 0) (fx< ni (len ln))
-           (or (fx= (at ln ni) 32) (fx= (at ln ni) 9)))))
-
-  ;; Updates #(v0 v1 v2 v3 b0 b1 b2 b3 u0 u1 u2 u3) for one perf stat counter line on slot k.
-  ;; Sums ONLY distinct non-empty hybrid PMU units (e.g. cpu_core + cpu_atom, armv8_*); rejects plain+hybrid,
-  ;; duplicates, malformed/float/overflow tokens, unsupported counters, and scaled (< 100%) counters.
-  (def- perf-apply-slot ((st (vec any)) (k i64) (ln str) (a (vec any))) -> (vec any)
-    (let* ((bi (fx+ k 4))
-           (ui (fx+ k 8))
-           (cur (at st k))
-           (seen (at st ui))
-           (unit (perf-pmu-unit (before-hash ln))))
-      (cond
-        ((s/contains ln "<not counted>") st)
-        ((or (s/contains ln "<not") (scaled-line-p ln)) (put st bi t))
-        ((perf-int-tok-p ln a)
-         (cond
-           ((fx< cur 0) (put (put st k (at a 0)) ui (list unit)))
-           ((and (not (equal unit "")) (not (str-in-list-p "" seen)) (not (str-in-list-p unit seen)))
-            (put (put st k (fx+ cur (at a 0))) ui (cons unit seen)))
-           (t (put st bi t))))
-        (t (put st bi t)))))
-
-  ;; Parses perf stat default-format output into #(insns cycles branches branch_misses elapsed_us).
-  ;; Sums distinct hybrid PMU sub-units; missing, unsupported, duplicate, malformed, or scaled (< 100%) counters become -1.
-  (def parse-perf-v3 ((text str)) -> (vec any)
-    (parse-perf-v3-lines (s/split-lines text) (vec -1 -1 -1 -1 nil nil nil nil nil nil nil nil) -1))
-
+  (def- perf-int-tok-p ((ln str) (a (vec i64))) -> bool (let ((ni (at a 1)))
+      (and (fx> (at a 2) 0) (fx>= (at a 0) 0) (fx< ni (len ln)) (or (fx= (at ln ni) 32) (fx= (at ln ni) 9)))))
+  ;; Updates #(v0 v1 v2 v3 b0 b1 b2 b3 u0 u1 u2 u3) for one perf stat counter line on slot k. Sums ONLY distinct non-empty hybrid PMU units (e.g. cpu_core + cpu_atom, armv8_*); rejects plain+hybrid, duplicates, malformed/float/overflow tokens, unsupported counters, and scaled (< 100%) counters.
+  (def- perf-apply-slot ((st (vec any)) (k i64) (ln str) (a (vec any))) -> (vec any) (let* ((bi (fx+ k 4)) (ui (fx+ k 8)) (cur (at st k)) (seen (at st ui))
+           (unit (perf-pmu-unit (before-hash ln)))) (cond ((s/contains ln "<not counted>") st) ((or (s/contains ln "<not") (scaled-line-p ln)) (put st bi t))
+        ((perf-int-tok-p ln a) (cond ((fx< cur 0) (put (put st k (at a 0)) ui (list unit)))
+           ((and (not (equal unit "")) (not (str-in-list-p "" seen)) (not (str-in-list-p unit seen))) (put (put st k (fx+ cur (at a 0))) ui (cons unit seen)))
+           (t (put st bi t)))) (t (put st bi t)))))
+  ;; Parses perf stat default-format output into #(insns cycles branches branch_misses elapsed_us). Sums distinct hybrid PMU sub-units; missing, unsupported, duplicate, malformed, or scaled (< 100%) counters become -1.
+  (def parse-perf-v3 ((text str)) -> (vec any) (parse-perf-v3-lines (s/split-lines text) (vec -1 -1 -1 -1 nil nil nil nil nil nil nil nil) -1))
   ;; Line loop for parse-perf-v3 accumulating per-counter values/invalid flags and elapsed time.
-  (def- parse-perf-v3-lines ((ls (list str)) (st (vec any)) (us i64)) -> (vec any)
-    (if (null ls)
-      (vec (if (at st 4) -1 (at st 0))
-           (if (at st 5) -1 (at st 1))
-           (if (at st 6) -1 (at st 2))
-           (if (at st 7) -1 (at st 3))
-           us)
-      (let* ((ln (s/trim (car ls)))
-             (a (scan-uint ln 0 0 0))
-             (starts-digit (and (fx> (len ln) 0) (fx>= (at ln 0) 48) (fx<= (at ln 0) 57)))
-             (is-ctr (or starts-digit (s/starts-with ln "<not ")))
-             (slot (if is-ctr (perf-event-slot (before-hash ln)) -1)))
-        (cond
-          ((fx>= slot 0)
-           (parse-perf-v3-lines (cdr ls) (perf-apply-slot st slot ln a) us))
-          ((s/contains ln "seconds time elapsed")
-           (parse-perf-v3-lines (cdr ls) st (secs-to-us ln)))
-          (t (parse-perf-v3-lines (cdr ls) st us))))))
-
+  (def- parse-perf-v3-lines ((ls (list str)) (st (vec any)) (us i64)) -> (vec any) (if (null ls)
+      (vec (if (at st 4) -1 (at st 0)) (if (at st 5) -1 (at st 1)) (if (at st 6) -1 (at st 2)) (if (at st 7) -1 (at st 3)) us)
+      (let* ((ln (s/trim (car ls))) (a (scan-uint ln 0 0 0)) (starts-digit (and (fx> (len ln) 0) (fx>= (at ln 0) 48) (fx<= (at ln 0) 57)))
+             (is-ctr (or starts-digit (s/starts-with ln "<not "))) (slot (if is-ctr (perf-event-slot (before-hash ln)) -1)))
+        (cond ((fx>= slot 0) (parse-perf-v3-lines (cdr ls) (perf-apply-slot st slot ln a) us))
+          ((s/contains ln "seconds time elapsed") (parse-perf-v3-lines (cdr ls) st (secs-to-us ln))) (t (parse-perf-v3-lines (cdr ls) st us))))))
   ;; Backward-compatible perf stat parser returning #(insns elapsed_us).
-  (def parse-perf ((text str)) -> (vec any)
-    (let ((r (parse-perf-v3 text)))
-      (vec (at r 0) (at r 4))))
-
+  (def parse-perf ((text str)) -> (vec any) (let ((r (parse-perf-v3 text))) (vec (at r 0) (at r 4))))
   ;; Strips an optional leading Valgrind "==<pid>==" token from a split whitespace token list.
-  (def- drop-vg-prefix ((ws (list str))) -> (list str)
-    (if (and (pairp ws) (s/starts-with (car ws) "==") (s/ends-with (car ws) "=="))
-      (cdr ws)
-      ws))
-
+  (def- drop-vg-prefix ((ws (list str))) -> (list str) (if (and (pairp ws) (s/starts-with (car ws) "==") (s/ends-with (car ws) "==")) (cdr ws) ws))
   ;; Parses a comma-formatted integer token, returning -1 if the token is not purely digits/commas.
-  (def- parse-commas-uint ((tok str)) -> i64
-    (let ((a (scan-uint tok 0 0 0)))
-      (if (and (fx> (at a 2) 0) (fx= (at a 1) (len tok))) (at a 0) -1)))
-
+  (def- parse-commas-uint ((tok str)) -> i64 (let ((a (scan-uint tok 0 0 0))) (if (and (fx> (at a 2) 0) (fx= (at a 1) (len tok))) (at a 0) -1)))
   ;; Extracts the integer value after "<label>:" either attached to token 1 or in token 2, or -1.
-  (def- cg-metric-val ((ts (list str)) (tag str) (lbl str)) -> i64
-    (if (or (fx< (len ts) 2) (not (equal (nth 0 ts) tag)))
-      -1
-      (let ((t1 (nth 1 ts)))
-        (cond
+  (def- cg-metric-val ((ts (list str)) (tag str) (lbl str)) -> i64 (if (or (fx< (len ts) 2) (not (equal (nth 0 ts) tag))) -1 (let ((t1 (nth 1 ts))) (cond
           ((and (equal t1 lbl) (fx>= (len ts) 3)) (parse-commas-uint (nth 2 ts)))
-          ((and (s/starts-with t1 lbl) (fx> (len t1) (len lbl)))
-           (parse-commas-uint (sub t1 (len lbl) (len t1))))
-          (t -1)))))
-
+          ((and (s/starts-with t1 lbl) (fx> (len t1) (len lbl))) (parse-commas-uint (sub t1 (len lbl) (len t1)))) (t -1)))))
   ;; Parses Valgrind Cachegrind stderr output into #(ir d1_misses), with -1 for missing counters.
-  (def parse-cachegrind ((stderr-text str)) -> (vec any)
-    (parse-cg-lines (s/split-lines stderr-text) -1 -1))
-
+  (def parse-cachegrind ((stderr-text str)) -> (vec any) (parse-cg-lines (s/split-lines stderr-text) -1 -1))
   ;; Line loop for parse-cachegrind matching "I refs:" and "D1 misses:" across arbitrary whitespace.
-  (def- parse-cg-lines ((ls (list str)) (ir i64) (d1m i64)) -> (vec any)
-    (if (null ls)
-      (vec ir d1m)
-      (let* ((ts (drop-vg-prefix (s/split-ws (car ls))))
-             (v-ir (cg-metric-val ts "I" "refs:"))
-             (v-d1 (cg-metric-val ts "D1" "misses:")))
-        (parse-cg-lines (cdr ls)
-                        (if (fx>= v-ir 0) v-ir ir)
-                        (if (fx>= v-d1 0) v-d1 d1m)))))
-
+  (def- parse-cg-lines ((ls (list str)) (ir i64) (d1m i64)) -> (vec any) (if (null ls) (vec ir d1m)
+      (let* ((ts (drop-vg-prefix (s/split-ws (car ls)))) (v-ir (cg-metric-val ts "I" "refs:")) (v-d1 (cg-metric-val ts "D1" "misses:")))
+        (parse-cg-lines (cdr ls) (if (fx>= v-ir 0) v-ir ir) (if (fx>= v-d1 0) v-d1 d1m)))))
   ;; ===========================================================================
   ;; CPU List Parsing, Host Probing, and Extended host-id
   ;; ===========================================================================
-
   ;; Parses a CPU list such as "2-4,7, 9" into a list of CPU numbers.
-  (def parse-cpu-list ((t0 str)) -> (list i64)
-    (cpu-list-parts (s/split-char (s/trim t0) 44) nil))
-
+  (def parse-cpu-list ((t0 str)) -> (list i64) (cpu-list-parts (s/split-char (s/trim t0) 44) nil))
   ;; Accumulates individual CPUs and inclusive ranges for parse-cpu-list.
-  (def- cpu-list-parts ((parts (list str)) (acc (list i64))) -> (list i64)
-    (if (null parts)
-      (reverse acc)
-      (let* ((p (s/trim (car parts)))
-             (a (scan-uint p 0 0 0))
-             (lo (at a 0)))
-        (cond
-          ((fx= (at a 2) 0) (cpu-list-parts (cdr parts) acc))
-          ((and (fx< (at a 1) (len p)) (fx= (at p (at a 1)) 45))
-           (let ((b (scan-uint p (fx+ (at a 1) 1) 0 0)))
-             (cpu-list-parts (cdr parts) (range-into lo (at b 0) acc))))
-          (t (cpu-list-parts (cdr parts) (cons lo acc)))))))
-
+  (def- cpu-list-parts ((parts (list str)) (acc (list i64))) -> (list i64) (if (null parts) (reverse acc)
+      (let* ((p (s/trim (car parts))) (a (scan-uint p 0 0 0)) (lo (at a 0))) (cond ((fx= (at a 2) 0) (cpu-list-parts (cdr parts) acc))
+          ((and (fx< (at a 1) (len p)) (fx= (at p (at a 1)) 45)) (let ((b (scan-uint p (fx+ (at a 1) 1) 0 0)))
+             (cpu-list-parts (cdr parts) (range-into lo (at b 0) acc)))) (t (cpu-list-parts (cdr parts) (cons lo acc)))))))
   ;; Appends lo..hi inclusive onto acc, capped at CPU 4096 to bound untrusted ranges.
-  (def- range-into ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
-    (if (or (fx> lo hi) (fx> lo 4096))
-      acc
-      (range-into (fx+ lo 1) hi (cons lo acc))))
-
+  (def- range-into ((lo i64) (hi i64) (acc (list i64))) -> (list i64) (if (or (fx> lo hi) (fx> lo 4096)) acc (range-into (fx+ lo 1) hi (cons lo acc))))
   ;; True when t0 is a valid comma-separated list of N or N-M (N <= M, <= 4 digits each).
-  (def cpu-syntax-p ((t0 str) (i i64)) -> bool
-    (and (fx>= i 0) (fx> (len t0) 0) (cpu-parts-ok (s/split-char t0 44))))
-
+  (def cpu-syntax-p ((t0 str) (i i64)) -> bool (and (fx>= i 0) (fx> (len t0) 0) (cpu-parts-ok (s/split-char t0 44))))
   ;; Part loop for cpu-syntax-p.
-  (def- cpu-parts-ok ((ps (list str))) -> bool
-    (cond
-      ((null ps) t)
-      ((cpu-part-ok (s/trim (car ps))) (cpu-parts-ok (cdr ps)))
-      (t nil)))
-
+  (def- cpu-parts-ok ((ps (list str))) -> bool (cond ((null ps) t) ((cpu-part-ok (s/trim (car ps))) (cpu-parts-ok (cdr ps))) (t nil)))
   ;; Validates one N or N-M CPU range token.
-  (def- cpu-part-ok ((p str)) -> bool
-    (let ((a (scan-uint p 0 0 0)))
-      (cond
-        ((or (fx= (at a 2) 0) (fx> (at a 2) 4)) nil)
-        ((fx= (at a 1) (len p)) t)
-        ((not (fx= (at p (at a 1)) 45)) nil)
-        (t (let ((b (scan-uint p (fx+ (at a 1) 1) 0 0)))
-             (and (fx> (at b 2) 0) (fx<= (at b 2) 4)
+  (def- cpu-part-ok ((p str)) -> bool (let ((a (scan-uint p 0 0 0))) (cond ((or (fx= (at a 2) 0) (fx> (at a 2) 4)) nil) ((fx= (at a 1) (len p)) t)
+        ((not (fx= (at p (at a 1)) 45)) nil) (t (let ((b (scan-uint p (fx+ (at a 1) 1) 0 0))) (and (fx> (at b 2) 0) (fx<= (at b 2) 4)
                   (fx= (at b 1) (len p)) (fx<= (at a 0) (at b 0))))))))
-
   ;; Reads a file if present, returning "" when missing.
-  (def- read-file-or-empty ((path str)) -> str (!fs-ro !try)
-    (if (sh/file-p path) (read-file path) ""))
-
+  (def- read-file-or-empty ((path str)) -> str (!fs-ro !try) (if (sh/file-p path) (read-file path) ""))
   ;; Returns the value of the first exact "key : value" line in /proc/cpuinfo or /proc/self/status.
-  (def- proc-field ((ls (list str)) (key str)) -> str
-    (if (null ls)
-      ""
-      (let* ((ln (car ls))
-             (p (string-find ln ":" 0)))
-        (if (and (fx>= p 0) (equal (s/trim (sub ln 0 p)) key))
-          (s/trim (sub ln (fx+ p 1) (len ln)))
-          (proc-field (cdr ls) key)))))
-
+  (def- proc-field ((ls (list str)) (key str)) -> str (if (null ls) "" (let* ((ln (car ls)) (p (string-find ln ":" 0)))
+        (if (and (fx>= p 0) (equal (s/trim (sub ln 0 p)) key)) (s/trim (sub ln (fx+ p 1) (len ln))) (proc-field (cdr ls) key)))))
   ;; Keeps members of want that appear in have, preserving want order.
-  (def- feature-subset ((want (list str)) (have (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null want) (reverse acc))
-      ((member-str (car want) have) (feature-subset (cdr want) have (cons (car want) acc)))
-      (t (feature-subset (cdr want) have acc))))
-
+  (def- feature-subset ((want (list str)) (have (list str)) (acc (list str))) -> (list str) (cond ((null want) (reverse acc))
+      ((member-str (car want) have) (feature-subset (cdr want) have (cons (car want) acc))) (t (feature-subset (cdr want) have acc))))
   ;; Pure host-id formatter from uname -m architecture and /proc/cpuinfo contents (never includes hostnames).
-  (def host-id-from ((arch str) (info str)) -> str
-    (let ((ls (s/split-lines info)))
-      (if (or (equal arch "aarch64") (equal arch "arm64"))
-        (let* ((impl (proc-field ls "CPU implementer"))
-               (part (proc-field ls "CPU part"))
-               (mname (proc-field ls "model name"))
-               (model (cond
-                        ((or (not (equal impl "")) (not (equal part "")))
-                         (cat "impl=" (if (equal impl "") "unknown" impl)
-                              " part=" (if (equal part "") "unknown" part)))
-                        ((not (equal mname "")) mname)
-                        (t "unknown-cpu")))
-               (feats (s/split-ws (proc-field ls "Features")))
-               (want (list "asimd" "aes" "pmull" "sha2" "crc32" "asimddp" "i8mm" "sve")))
+  (def host-id-from ((arch str) (info str)) -> str (let ((ls (s/split-lines info)))
+      (if (or (equal arch "aarch64") (equal arch "arm64")) (let* ((impl (proc-field ls "CPU implementer")) (part (proc-field ls "CPU part"))
+               (mname (proc-field ls "model name")) (model (cond ((or (not (equal impl "")) (not (equal part ""))) (cat "impl=" (if (equal impl "") "unknown" impl)
+                              " part=" (if (equal part "") "unknown" part))) ((not (equal mname "")) mname) (t "unknown-cpu")))
+               (feats (s/split-ws (proc-field ls "Features"))) (want (list "asimd" "aes" "pmull" "sha2" "crc32" "asimddp" "i8mm" "sve")))
           (cat arch " | " model " | " (s/join-nonempty (feature-subset want feats nil) ",")))
-        (let* ((model (proc-field ls "model name"))
-               (flags (s/split-ws (proc-field ls "flags")))
-               (want (list "avx2" "avx512f" "avx512vl" "bmi2" "sha_ni" "vaes"
-                           "fma" "pclmulqdq" "vpclmulqdq" "aes" "ssse3" "sse4_2")))
-          (cat arch " | " (if (equal model "") "unknown-cpu" model) " | "
+        (let* ((model (proc-field ls "model name")) (flags (s/split-ws (proc-field ls "flags"))) (want (list "avx2" "avx512f" "avx512vl" "bmi2" "sha_ni" "vaes"
+                           "fma" "pclmulqdq" "vpclmulqdq" "aes" "ssse3" "sse4_2"))) (cat arch " | " (if (equal model "") "unknown-cpu" model) " | "
                (s/join-nonempty (feature-subset want flags nil) ","))))))
-
   ;; Host profile identifier built from arch, CPU model/implementer+part, and ISA features; never a hostname.
-  (def host-id () -> str (!io !fs-ro !exec !try)
-    (let* ((u (sh/exec-cmd (list "uname" "-m") ""))
-           (arch (if (fx= (at u 0) 0) (s/trim (at u 1)) "unknown"))
-           (info (read-file-or-empty "/proc/cpuinfo")))
-      (host-id-from arch info)))
-
+  (def host-id () -> str (!io !fs-ro !exec !try) (let* ((u (sh/exec-cmd (list "uname" "-m") "")) (arch (if (fx= (at u 0) 0) (s/trim (at u 1)) "unknown"))
+           (info (read-file-or-empty "/proc/cpuinfo"))) (host-id-from arch info)))
   ;; SMT siblings of cpu from sysfs topology, falling back to (list cpu) when absent.
-  (def- siblings ((cpu i64)) -> (list i64) (!fs-ro !try)
-    (let ((f (cat "/sys/devices/system/cpu/cpu" (str cpu) "/topology/thread_siblings_list")))
+  (def- siblings ((cpu i64)) -> (list i64) (!fs-ro !try) (let ((f (cat "/sys/devices/system/cpu/cpu" (str cpu) "/topology/thread_siblings_list")))
       (if (sh/file-p f) (parse-cpu-list (read-file f)) (list cpu))))
-
   ;; Keeps the first CPU of each physical core, dropping duplicates and SMT siblings of earlier picks.
-  (def one-per-core ((cpus (list i64)) (seen (list i64)) (acc (list i64))) -> (list i64) (!fs-ro !try)
-    (cond
-      ((null cpus) (reverse acc))
+  (def one-per-core ((cpus (list i64)) (seen (list i64)) (acc (list i64))) -> (list i64) (!fs-ro !try) (cond ((null cpus) (reverse acc))
       ((member-int (car cpus) seen) (one-per-core (cdr cpus) seen acc))
       (t (one-per-core (cdr cpus) (append (siblings (car cpus)) (cons (car cpus) seen)) (cons (car cpus) acc)))))
-
   ;; Per-CPU #(cpu busy total) jiffies from /proc/stat, or nil when unavailable.
-  (def- read-cpu-ticks () -> (list any) (!fs-ro !try)
-    (if (not (sh/file-p "/proc/stat"))
-      nil
-      (cpu-tick-lines (s/split-lines (read-file "/proc/stat")) nil)))
-
+  (def- read-cpu-ticks () -> (list any) (!fs-ro !try) (if (not (sh/file-p "/proc/stat")) nil (cpu-tick-lines (s/split-lines (read-file "/proc/stat")) nil)))
   ;; Extracts "cpuN ..." lines from /proc/stat into #(cpu busy total) records.
-  (def- cpu-tick-lines ((ls (list str)) (acc (list any))) -> (list any)
-    (if (null ls)
-      (reverse acc)
-      (let ((ws (s/split-ws (car ls))))
+  (def- cpu-tick-lines ((ls (list str)) (acc (list any))) -> (list any) (if (null ls) (reverse acc) (let ((ws (s/split-ws (car ls))))
         (if (and (pairp ws) (s/starts-with (car ws) "cpu") (fx> (len (car ws)) 3) (fx>= (len ws) 6))
-          (let* ((cpu (at (scan-uint (car ws) 3 0 0) 0))
-                 (nums (int-fields (cdr ws) nil))
-                 (idle (fx+ (nth 3 nums) (nth 4 nums)))
-                 (tot (sum-ints nums 0)))
-            (cpu-tick-lines (cdr ls) (cons (vec cpu (fx- tot idle) tot) acc)))
-          (cpu-tick-lines (cdr ls) acc)))))
-
+          (let* ((cpu (at (scan-uint (car ws) 3 0 0) 0)) (nums (int-fields (cdr ws) nil)) (idle (fx+ (nth 3 nums) (nth 4 nums))) (tot (sum-ints nums 0)))
+            (cpu-tick-lines (cdr ls) (cons (vec cpu (fx- tot idle) tot) acc))) (cpu-tick-lines (cdr ls) acc)))))
   ;; Converts whitespace tokens to non-negative integers.
-  (def- int-fields ((ws (list str)) (acc (list i64))) -> (list i64)
-    (if (null ws)
-      (reverse acc)
-      (int-fields (cdr ws) (cons (at (scan-uint (car ws) 0 0 0) 0) acc))))
-
+  (def- int-fields ((ws (list str)) (acc (list i64))) -> (list i64) (if (null ws) (reverse acc) (int-fields (cdr ws) (cons (at (scan-uint (car ws) 0 0 0) 0) acc))))
   ;; Sums an integer list.
-  (def- sum-ints ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (sum-ints (cdr xs) (fx+ acc (car xs)))))
-
+  (def- sum-ints ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum-ints (cdr xs) (fx+ acc (car xs)))))
   ;; Computes map cpu -> busy permille between two /proc/stat snapshots.
-  (def- busy-map ((a (list any)) (b (list any)) (acc any)) -> any
-    (if (or (null a) (null b))
-      acc
-      (let* ((x (car a))
-             (y (car b))
-             (dt (fx- (at y 2) (at x 2)))
-             (db (fx- (at y 1) (at x 1)))
-             (pm (if (fx> dt 0) (fx/ (fx* db 1000) dt) 1000)))
-        (busy-map (cdr a) (cdr b) (put acc (at x 0) pm)))))
-
+  (def- busy-map ((a (list any)) (b (list any)) (acc any)) -> any (if (or (null a) (null b)) acc (let* ((x (car a)) (y (car b)) (dt (fx- (at y 2) (at x 2)))
+             (db (fx- (at y 1) (at x 1))) (pm (if (fx> dt 0) (fx/ (fx* db 1000) dt) 1000))) (busy-map (cdr a) (cdr b) (put acc (at x 0) pm)))))
   ;; Filters cpus to those allowed by Cpus_allowed_list in /proc/self/status when present.
   (def- allowed-cpus ((cpus (list any))) -> (list any) (!fs-ro !try)
-    (let* ((st (read-file-or-empty "/proc/self/status"))
-           (ln (proc-field (s/split-lines st) "Cpus_allowed_list"))
-           (ok (parse-cpu-list ln)))
+    (let* ((st (read-file-or-empty "/proc/self/status")) (ln (proc-field (s/split-lines st) "Cpus_allowed_list")) (ok (parse-cpu-list ln)))
       (if (null ok) cpus (keep-members cpus ok nil))))
-
   ;; Keeps elements of xs that are present in integer list ys.
-  (def- keep-members ((xs (list any)) (ys (list i64)) (acc (list any))) -> (list any)
-    (cond
-      ((null xs) (reverse acc))
-      ((member-int (car xs) ys) (keep-members (cdr xs) ys (cons (car xs) acc)))
-      (t (keep-members (cdr xs) ys acc))))
-
+  (def- keep-members ((xs (list any)) (ys (list i64)) (acc (list any))) -> (list any) (cond ((null xs) (reverse acc))
+      ((member-int (car xs) ys) (keep-members (cdr xs) ys (cons (car xs) acc))) (t (keep-members (cdr xs) ys acc))))
   ;; Highest busy permille among cpus in bm (unknown CPUs count as 1000).
-  (def- max-busy ((cpus (list i64)) (bm any) (acc i64)) -> i64
-    (if (null cpus)
-      acc
-      (let ((v (if (has bm (car cpus)) (get bm (car cpus)) 1000)))
-        (max-busy (cdr cpus) bm (if (fx> v acc) v acc)))))
-
+  (def- max-busy ((cpus (list i64)) (bm any) (acc i64)) -> i64 (if (null cpus) acc
+      (let ((v (if (has bm (car cpus)) (get bm (car cpus)) 1000))) (max-busy (cdr cpus) bm (if (fx> v acc) v acc)))))
   ;; Builds #(idle-permille cpu) candidates, one per physical core; excludes CPU 0 and its siblings unless allow-cpu0 is t.
   (def- quiet-cands ((cpus (list any)) (bm any) (allow-cpu0 bool) (seen (list i64)) (acc (list any))) -> (list any) (!fs-ro !try)
-    (if (null cpus)
-      acc
-      (let* ((c (car cpus))
-             (sib (siblings c))
-             (worst (max-busy sib bm 0)))
-        (if (or (member-int c seen) (and (not allow-cpu0) (or (fx= c 0) (member-int 0 sib))))
-          (quiet-cands (cdr cpus) bm allow-cpu0 seen acc)
-          (quiet-cands (cdr cpus) bm allow-cpu0 (append sib (cons c seen))
-                       (cons (vec (fx- 1000 worst) c) acc))))))
-
+    (if (null cpus) acc (let* ((c (car cpus)) (sib (siblings c)) (worst (max-busy sib bm 0)))
+        (if (or (member-int c seen) (and (not allow-cpu0) (or (fx= c 0) (member-int 0 sib)))) (quiet-cands (cdr cpus) bm allow-cpu0 seen acc)
+          (quiet-cands (cdr cpus) bm allow-cpu0 (append sib (cons c seen)) (cons (vec (fx- 1000 worst) c) acc))))))
   ;; Shifts elements `v[stop..dst-1]` right by one slot into `v[stop+1..dst]` in place.
-  (def- top-k-shift-right ((v (!vec any)) (dst i64) (stop i64)) -> (!vec any)
-    (if (fx<= dst stop)
-      v
+  (def- top-k-shift-right ((v (!vec any)) (dst i64) (stop i64)) -> (!vec any) (if (fx<= dst stop) v
       (top-k-shift-right (vec-set v dst (at v (fx- dst 1))) (fx- dst 1) stop)))
-
   ;; First index `i < sz` where `score` strictly exceeds `(at (at v i) 0)`, preserving input order on ties.
-  (def- top-k-find-slot ((v (&vec any)) (score i64) (i i64) (sz i64)) -> i64
-    (cond
-      ((fx>= i sz) sz)
-      ((fx> score (at (at v i) 0)) i)
+  (def- top-k-find-slot ((v (&vec any)) (score i64) (i i64) (sz i64)) -> i64 (cond ((fx>= i sz) sz) ((fx> score (at (at v i) 0)) i)
       (t (top-k-find-slot v score (fx+ i 1) sz))))
-
   ;; Converts `v[0..i]` into a list in ascending index order without reversing.
-  (def- top-k-vec-to-list ((v (&vec any)) (i i64) (acc (list any))) -> (list any)
-    (if (fx< i 0) acc (top-k-vec-to-list v (fx- i 1) (cons (at v i) acc))))
-
+  (def- top-k-vec-to-list ((v (&vec any)) (i i64) (acc (list any))) -> (list any) (if (fx< i 0) acc (top-k-vec-to-list v (fx- i 1) (cons (at v i) acc))))
   ;; Bounded stable top-k selection loop over `#(score ...)` records descending by slot 0.
-  (def- top-k-desc-loop ((xs (list any)) (k i64) (sz i64) (v (!vec any))) -> (list any)
-    (if (null xs)
-      (top-k-vec-to-list v (fx- sz 1) nil)
-      (let* ((x (car xs))
-             (sc (at x 0)))
-        (if (and (fx= sz k) (fx<= sc (at (at v (fx- k 1)) 0)))
-          (top-k-desc-loop (cdr xs) k sz v)
-          (let* ((pos (top-k-find-slot v sc 0 sz))
-                 (nsz (if (fx< sz k) (fx+ sz 1) k))
-                 ((v1 (!vec any)) (top-k-shift-right v (fx- nsz 1) pos))
-                 ((v2 (!vec any)) (vec-set v1 pos x)))
-            (top-k-desc-loop (cdr xs) k nsz v2))))))
-
+  (def- top-k-desc-loop ((xs (list any)) (k i64) (sz i64) (v (!vec any))) -> (list any) (if (null xs) (top-k-vec-to-list v (fx- sz 1) nil)
+      (let* ((x (car xs)) (sc (at x 0))) (if (and (fx= sz k) (fx<= sc (at (at v (fx- k 1)) 0))) (top-k-desc-loop (cdr xs) k sz v)
+          (let* ((pos (top-k-find-slot v sc 0 sz)) (nsz (if (fx< sz k) (fx+ sz 1) k)) ((v1 (!vec any)) (top-k-shift-right v (fx- nsz 1) pos))
+                 ((v2 (!vec any)) (vec-set v1 pos x))) (top-k-desc-loop (cdr xs) k nsz v2))))))
   ;; Selects the top `k` `#(score ...)` records descending by slot 0, preserving input order on ties.
-  (def- top-k-desc ((xs (list any)) (k i64)) -> (list any)
-    (if (or (null xs) (fx<= k 0))
-      nil
-      (top-k-desc-loop xs k 0 (vec-make k (car xs)))))
-
-  ;; Selects up to min(32, max-n) least-busy physical cores from allowed CPUs al and busyness map bm,
-  ;; preferring non-zero physical cores and falling back to CPU 0 / its siblings when no non-zero core is allowed.
-  (def select-quiet-cpus ((al (list any)) (bm any) (max-n i64)) -> (vec any) (!fs-ro !try)
-    (let* ((cap (clamp-max-cpus max-n))
-           (c0 (quiet-cands al bm nil nil nil))
-           (cands (if (pairp c0) c0 (quiet-cands al bm t nil nil)))
-           (picked (top-k-desc cands cap)))
+  (def- top-k-desc ((xs (list any)) (k i64)) -> (list any) (if (or (null xs) (fx<= k 0)) nil (top-k-desc-loop xs k 0 (vec-make k (car xs)))))
+  ;; Selects up to min(32, max-n) least-busy physical cores from allowed CPUs al and busyness map bm, preferring non-zero physical cores and falling back to CPU 0 / its siblings when no non-zero core is allowed.
+  (def select-quiet-cpus ((al (list any)) (bm any) (max-n i64)) -> (vec any) (!fs-ro !try) (let* ((cap (clamp-max-cpus max-n)) (c0 (quiet-cands al bm nil nil nil))
+           (cands (if (pairp c0) c0 (quiet-cands al bm t nil nil))) (picked (top-k-desc cands cap)))
       (vec (map-cpus picked) (and (pairp picked) (all-quiet-p picked)))))
-
   ;; True when every #(idle-permille cpu) candidate is at least 90% idle.
-  (def- all-quiet-p ((xs (list any))) -> bool
-    (cond
-      ((null xs) t)
-      ((fx< (at (car xs) 0) 900) nil)
-      (t (all-quiet-p (cdr xs)))))
-
+  (def- all-quiet-p ((xs (list any))) -> bool (cond ((null xs) t) ((fx< (at (car xs) 0) 900) nil) (t (all-quiet-p (cdr xs)))))
   ;; Extracts CPU numbers from #(score cpu) records.
-  (def- map-cpus ((xs (list any))) -> (list i64)
-    (if (null xs) nil (cons (at (car xs) 1) (map-cpus (cdr xs)))))
-
+  (def- map-cpus ((xs (list any))) -> (list i64) (if (null xs) nil (cons (at (car xs) 1) (map-cpus (cdr xs)))))
   ;; Clamps requested CPU count to 1..32 (non-positive values default to 32).
-  (def- clamp-max-cpus ((max-n i64)) -> i64
-    (cond
-      ((fx<= max-n 0) 32)
-      ((fx> max-n 32) 32)
-      (t max-n)))
-
-  ;; Samples /proc/stat over 1 s and picks up to min(32, max-n) least-busy physical cores (preferring non-zero cores,
-  ;; falling back to CPU 0 / its siblings when affinity allows no other core).
-  ;; Returns #(cpus quiet-bool) where quiet-bool is true when all picked cores and their siblings were <= 10% busy.
-  (def quiet-cpus ((max-n i64)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((a (read-cpu-ticks))
-           (_s (sh/exec-cmd (list "sleep" "1") ""))
-           (b (read-cpu-ticks))
-           (bm (busy-map a b (make-map))))
-      (select-quiet-cpus (allowed-cpus (map-keys bm)) bm max-n)))
-
+  (def- clamp-max-cpus ((max-n i64)) -> i64 (cond ((fx<= max-n 0) 32) ((fx> max-n 32) 32) (t max-n)))
+  ;; Samples /proc/stat over 1 s and picks up to min(32, max-n) least-busy physical cores (preferring non-zero cores, falling back to CPU 0 / its siblings when affinity allows no other core). Returns #(cpus quiet-bool) where quiet-bool is true when all picked cores and their siblings were <= 10% busy.
+  (def quiet-cpus ((max-n i64)) -> (vec any) (!io !fs-ro !exec !try) (let* ((a (read-cpu-ticks)) (_s (sh/exec-cmd (list "sleep" "1") "")) (b (read-cpu-ticks))
+           (bm (busy-map a b (make-map)))) (select-quiet-cpus (allowed-cpus (map-keys bm)) bm max-n)))
   ;; Moves CPU 0 to the tail of xs so non-zero physical cores are preferred while still usable as a 4th core.
-  (def- cpu0-last ((xs (list i64)) (non0 (list i64)) (has0 bool)) -> (list i64)
-    (cond
-      ((null xs) (if has0 (append (reverse non0) (list 0)) (reverse non0)))
-      ((fx= (car xs) 0) (cpu0-last (cdr xs) non0 t))
-      (t (cpu0-last (cdr xs) (cons (car xs) non0) has0))))
-
+  (def- cpu0-last ((xs (list i64)) (non0 (list i64)) (has0 bool)) -> (list i64) (cond ((null xs) (if has0 (append (reverse non0) (list 0)) (reverse non0)))
+      ((fx= (car xs) 0) (cpu0-last (cdr xs) non0 t)) (t (cpu0-last (cdr xs) (cons (car xs) non0) has0))))
   ;; Returns all allowed distinct physical cores (non-zero cores first, CPU 0 last if present).
-  (def all-phys-cpus () -> (list i64) (!fs-ro !try)
-    (let* ((st (read-file-or-empty "/proc/self/status"))
-           (ln (proc-field (s/split-lines st) "Cpus_allowed_list"))
-           (al (parse-cpu-list ln)))
-      (one-per-core (cpu0-last al nil nil) nil nil)))
-
+  (def all-phys-cpus () -> (list i64) (!fs-ro !try) (let* ((st (read-file-or-empty "/proc/self/status")) (ln (proc-field (s/split-lines st) "Cpus_allowed_list"))
+           (al (parse-cpu-list ln))) (one-per-core (cpu0-last al nil nil) nil nil)))
   ;; Safely tests path existence under xa-try: returns 'yes, 'no, or 'err (never aborts on EACCES).
-  (def- safe-exists-p ((path str)) -> any (!fs-ro !try)
-    (let ((tr (xa-try (lambda () -> bool (sh/exists-p path)))))
+  (def- safe-exists-p ((path str)) -> any (!fs-ro !try) (let ((tr (xa-try (lambda () -> bool (sh/exists-p path)))))
       (if (eq (at tr 0) 'ok) (if (at tr 1) 'yes 'no) 'err)))
-
   ;; Reads regular file safely under a single xa-try (covers both stat and read); returns text or nil.
-  (def- read-file-opt ((path str)) -> any (!fs-ro !try)
-    (let ((tr (xa-try (lambda () -> any (if (sh/file-p path) (read-file path) nil)))))
+  (def- read-file-opt ((path str)) -> any (!fs-ro !try) (let ((tr (xa-try (lambda () -> any (if (sh/file-p path) (read-file path) nil)))))
       (if (and (eq (at tr 0) 'ok) (stringp (at tr 1))) (at tr 1) nil)))
-
-  ;; Strict ASCII decimal byte parser (digits only, no commas, zero 61-bit overflow).
-  ;; Returns >= 0 for values < 10^15, -3 for valid decimal >= 10^15 (e.g. v1 unlimited sentinel), -2 on syntax error.
-  (def- parse-cg-u64-loop ((s str) (i i64) (n i64) (acc i64) (huge bool)) -> i64
-    (if (fx>= i n)
-      (if huge -3 acc)
-      (let ((c (at s i)))
-        (if (or (fx< c 48) (fx> c 57))
-          -2
-          (let ((d (fx- c 48)))
-            (if (or huge (fx> acc 99999999999999))
-              (parse-cg-u64-loop s (fx+ i 1) n acc t)
+  ;; Strict ASCII decimal byte parser (digits only, no commas, zero 61-bit overflow). Returns >= 0 for values < 10^15, -3 for valid decimal >= 10^15 (e.g. v1 unlimited sentinel), -2 on syntax error.
+  (def- parse-cg-u64-loop ((s str) (i i64) (n i64) (acc i64) (huge bool)) -> i64 (if (fx>= i n) (if huge -3 acc)
+      (let ((c (at s i))) (if (or (fx< c 48) (fx> c 57)) -2 (let ((d (fx- c 48))) (if (or huge (fx> acc 99999999999999)) (parse-cg-u64-loop s (fx+ i 1) n acc t)
               (parse-cg-u64-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) nil)))))))
-
   ;; Strict decimal byte parser wrapper: >= 0 (< 10^15), -3 (valid decimal >= 10^15), -2 (empty/malformed).
-  (def- parse-cg-bytes ((raw str)) -> i64
-    (let ((t0 (s/trim raw)))
-      (if (fx= (len t0) 0) -2 (parse-cg-u64-loop t0 0 (len t0) 0 nil))))
-
-  ;; Classifies a (limit-text, current-text) cgroup file pair: >= 0 finite KiB, -1 confirmed unlimited, -2 unknown/incomplete.
-  ;; Accepts strict decimal digits only (no commas, no 61-bit wrap); huge v1 limits (>= 10^15) are unlimited (-1),
-  ;; while huge current values or malformed text fail closed (-2).
-  (def cg-avail-from-pair ((lim-raw str) (cur-raw str) (v1-cap bool)) -> i64
-    (let ((lt (s/trim lim-raw)))
-      (cond
-        ((equal lt "") -2)
-        ((and (not v1-cap) (equal lt "max")) -1)
-        (t
-         (let ((lim (parse-cg-bytes lt)))
-           (cond
-             ((fx= lim -2) -2)
-             ((fx= lim -3) (if v1-cap -1 -2))
-             ((fx<= lim 0) -2)
-             (t
-              (let ((cur (parse-cg-bytes cur-raw)))
-                (cond
-                  ((fx< cur 0) -2)
-                  ((fx> lim cur) (fx/ (fx- lim cur) 1024))
-                  (t 0))))))))))
-
-  ;; Positive proof that dir is the true kernel cgroup v2 hierarchy root (not a private namespace subtree):
-  ;; cgroup.controllers must exist, and both cgroup.events (present on every non-root cgroup regardless of
-  ;; enabled controllers) and memory.max must be confirmed absent. Any stat error fails closed (nil).
+  (def- parse-cg-bytes ((raw str)) -> i64 (let ((t0 (s/trim raw))) (if (fx= (len t0) 0) -2 (parse-cg-u64-loop t0 0 (len t0) 0 nil))))
+  ;; Classifies a (limit-text, current-text) cgroup file pair: >= 0 finite KiB, -1 confirmed unlimited, -2 unknown/incomplete. Accepts strict decimal digits only (no commas, no 61-bit wrap); huge v1 limits (>= 10^15) are unlimited (-1), while huge current values or malformed text fail closed (-2).
+  (def cg-avail-from-pair ((lim-raw str) (cur-raw str) (v1-cap bool)) -> i64 (let ((lt (s/trim lim-raw))) (cond ((equal lt "") -2)
+        ((and (not v1-cap) (equal lt "max")) -1) (t (let ((lim (parse-cg-bytes lt))) (cond ((fx= lim -2) -2) ((fx= lim -3) (if v1-cap -1 -2)) ((fx<= lim 0) -2)
+             (t (let ((cur (parse-cg-bytes cur-raw))) (cond ((fx< cur 0) -2) ((fx> lim cur) (fx/ (fx- lim cur) 1024)) (t 0))))))))))
+  ;; Positive proof that dir is the true kernel cgroup v2 hierarchy root (not a private namespace subtree): cgroup.controllers must exist, and both cgroup.events (present on every non-root cgroup regardless of enabled controllers) and memory.max must be confirmed absent. Any stat error fails closed (nil).
   (def- cg-v2-true-root-p ((dir str)) -> bool (!fs-ro !try)
-    (and (eq (safe-exists-p (cat dir "/cgroup.controllers")) 'yes)
-         (eq (safe-exists-p (cat dir "/cgroup.events")) 'no)
+    (and (eq (safe-exists-p (cat dir "/cgroup.controllers")) 'yes) (eq (safe-exists-p (cat dir "/cgroup.events")) 'no)
          (eq (safe-exists-p (cat dir "/memory.max")) 'no)))
-
-  ;; Evaluates cgroup directory headroom: >= 0 finite KiB, -1 confirmed unlimited, -2 unknown/incomplete.
-  ;; At cgroup v2 root: requires positive proof via cg-v2-true-root-p. Cgroup v1 roots always fail closed
-  ;; (-2 -> serial) because v1 lacks a kernel root sentinel to disprove a private cgroup namespace hiding parent caps.
+  ;; Evaluates cgroup directory headroom: >= 0 finite KiB, -1 confirmed unlimited, -2 unknown/incomplete. At cgroup v2 root: requires positive proof via cg-v2-true-root-p. Cgroup v1 roots always fail closed (-2 -> serial) because v1 lacks a kernel root sentinel to disprove a private cgroup namespace hiding parent caps.
   (def- cg-dir-avail-kb ((dir str) (lim-f str) (cur-f str) (v1-cap bool) (is-root bool)) -> i64 (!fs-ro !try)
-    (let ((lp (cat dir "/" lim-f))
-          (cp (cat dir "/" cur-f)))
-      (cond
-        ((and is-root (not v1-cap)) (if (cg-v2-true-root-p dir) -1 -2))
-        ((and is-root v1-cap) -2)
-        (t (let ((lt (read-file-opt lp)))
-             (if (not (stringp lt))
-               -2
-               (let ((ct (read-file-opt cp)))
-                 (cg-avail-from-pair lt (if (stringp ct) ct "") v1-cap))))))))
-
+    (let ((lp (cat dir "/" lim-f)) (cp (cat dir "/" cur-f))) (cond ((and is-root (not v1-cap)) (if (cg-v2-true-root-p dir) -1 -2)) ((and is-root v1-cap) -2)
+        (t (let ((lt (read-file-opt lp))) (if (not (stringp lt)) -2 (let ((ct (read-file-opt cp))) (cg-avail-from-pair lt (if (stringp ct) ct "") v1-cap))))))))
   ;; Strips the last "/segment" from a cgroup relative path, returning "" at root.
-  (def- cg-parent-rel ((rel str)) -> str
-    (let ((p (s/last-index-of rel "/")))
-      (if (fx<= p 0) "" (sub rel 0 p))))
-
+  (def- cg-parent-rel ((rel str)) -> str (let ((p (s/last-index-of rel "/"))) (if (fx<= p 0) "" (sub rel 0 p))))
   ;; True when ASCII code c is an octal digit ('0'..'7').
-  (def- oct-digit-p ((c i64)) -> bool
-    (and (fx>= c 48) (fx<= c 55)))
-
+  (def- oct-digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 55)))
   ;; Decodes Linux /proc/self/mountinfo \OOO octal escapes (e.g. \040 -> space, \011 -> tab, \134 -> '\').
-  (def- unescape-mount-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
-    (cond
-      ((fx>= i n) (strbuf-to-str out))
-      ((and (fx= (at s i) 92) (fx<= (fx+ i 4) n)
+  (def- unescape-mount-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str (cond ((fx>= i n) (strbuf-to-str out)) ((and (fx= (at s i) 92) (fx<= (fx+ i 4) n)
             (oct-digit-p (at s (fx+ i 1))) (oct-digit-p (at s (fx+ i 2))) (oct-digit-p (at s (fx+ i 3))))
-       (let ((b (fx+ (fx* (fx- (at s (fx+ i 1)) 48) 64)
-                     (fx+ (fx* (fx- (at s (fx+ i 2)) 48) 8)
-                          (fx- (at s (fx+ i 3)) 48)))))
-         (unescape-mount-loop s (fx+ i 4) n (strbuf-push-byte! out b))))
-      (t (unescape-mount-loop s (fx+ i 1) n (strbuf-push-byte! out (at s i))))))
-
-  ;; Parses one mountinfo line into #(mid pid mroot mpoint fstype sopts), or nil if malformed.
-  ;; Splits strictly on ASCII space (byte 32) and decodes kernel \OOO octal escapes on mroot/mpoint.
-  (def- parse-mount-entry ((ln str)) -> any
-    (let ((sep (string-find ln " - " 0)))
-      (if (fx< sep 0)
-        nil
-        (let* ((pre (s/split-char (sub ln 0 sep) 32))
-               (post (s/split-char (sub ln (fx+ sep 3) (len ln)) 32)))
-          (if (or (fx< (len pre) 5) (null post))
-            nil
-            (let* ((r0 (nth 3 pre))
-                   (m0 (nth 4 pre))
+       (let ((b (fx+ (fx* (fx- (at s (fx+ i 1)) 48) 64) (fx+ (fx* (fx- (at s (fx+ i 2)) 48) 8) (fx- (at s (fx+ i 3)) 48)))))
+         (unescape-mount-loop s (fx+ i 4) n (strbuf-push-byte! out b)))) (t (unescape-mount-loop s (fx+ i 1) n (strbuf-push-byte! out (at s i))))))
+  ;; Parses one mountinfo line into #(mid pid mroot mpoint fstype sopts), or nil if malformed. Splits strictly on ASCII space (byte 32) and decodes kernel \OOO octal escapes on mroot/mpoint.
+  (def- parse-mount-entry ((ln str)) -> any (let ((sep (string-find ln " - " 0))) (if (fx< sep 0) nil
+        (let* ((pre (s/split-char (sub ln 0 sep) 32)) (post (s/split-char (sub ln (fx+ sep 3) (len ln)) 32)))
+          (if (or (fx< (len pre) 5) (null post)) nil (let* ((r0 (nth 3 pre)) (m0 (nth 4 pre))
                    (mroot (if (equal r0 "") "" (unescape-mount-loop r0 0 (len r0) (strbuf-new (len r0)))))
-                   (mpoint (if (equal m0 "") "" (unescape-mount-loop m0 0 (len m0) (strbuf-new (len m0)))))
-                   (fstype (car post))
-                   (sopts (if (fx>= (len post) 3) (s/split-char (nth 2 post) 44) nil)))
-              (vec (nth 0 pre) (nth 1 pre) mroot mpoint fstype sopts)))))))
-
+                   (mpoint (if (equal m0 "") "" (unescape-mount-loop m0 0 (len m0) (strbuf-new (len m0))))) (fstype (car post))
+                   (sopts (if (fx>= (len post) 3) (s/split-char (nth 2 post) 44) nil))) (vec (nth 0 pre) (nth 1 pre) mroot mpoint fstype sopts)))))))
   ;; Parses all mountinfo lines into a list of mount-entry vectors.
-  (def- parse-mounts ((ls (list str)) (acc (list any))) -> (list any)
-    (if (null ls)
-      (reverse acc)
-      (let ((e (parse-mount-entry (car ls))))
-        (parse-mounts (cdr ls) (if (null e) acc (cons e acc))))))
-
+  (def- parse-mounts ((ls (list str)) (acc (list any))) -> (list any) (if (null ls) (reverse acc)
+      (let ((e (parse-mount-entry (car ls)))) (parse-mounts (cdr ls) (if (null e) acc (cons e acc))))))
   ;; Builds map mid -> parent-id across parsed mountinfo entries.
-  (def- mount-parent-map ((ms (list any)) (acc any)) -> any
-    (if (null ms) acc (mount-parent-map (cdr ms) (put acc (at (car ms) 0) (at (car ms) 1)))))
-
+  (def- mount-parent-map ((ms (list any)) (acc any)) -> any (if (null ms) acc (mount-parent-map (cdr ms) (put acc (at (car ms) 0) (at (car ms) 1)))))
   ;; Walks parent_id chain from mid (bounded by depth), returning a map of ancestor mount IDs.
-  (def- ancestor-mids ((mid str) (pmap any) (depth i64) (acc any)) -> any
-    (if (or (fx<= depth 0) (has acc mid))
-      acc
-      (let ((acc1 (put acc mid t)))
-        (if (has pmap mid) (ancestor-mids (get pmap mid) pmap (fx- depth 1) acc1) acc1))))
-
+  (def- ancestor-mids ((mid str) (pmap any) (depth i64) (acc any)) -> any (if (or (fx<= depth 0) (has acc mid)) acc
+      (let ((acc1 (put acc mid t))) (if (has pmap mid) (ancestor-mids (get pmap mid) pmap (fx- depth 1) acc1) acc1))))
   ;; Finds the first full-ancestry (mroot == "/") mount entry matching cgroup2 (want-v2) or v1 memory.
-  (def- find-root-mount-entry ((ms (list any)) (want-v2 bool)) -> any
-    (if (null ms)
-      nil
-      (let ((e (car ms)))
-        (cond
-          ((not (equal (at e 2) "/")) (find-root-mount-entry (cdr ms) want-v2))
-          ((and want-v2 (equal (at e 4) "cgroup2") (not (equal (at e 3) ""))) e)
-          ((and (not want-v2) (equal (at e 4) "cgroup") (member-str "memory" (at e 5)) (not (equal (at e 3) ""))) e)
-          (t (find-root-mount-entry (cdr ms) want-v2))))))
-
-  ;; Finds a full-ancestry (mount-root == "/") mount point for cgroup2 (want-v2 = t) or v1 memory in mountinfo,
-  ;; splitting strictly on ASCII space (byte 32) so literal CR bytes survive, and decoding kernel \OOO octal escapes.
-  ;; Subtree mounts (mount-root != "/") fail closed (nil).
-  (def cg-find-root-mount ((ls (list str)) (want-v2 bool)) -> any
-    (let ((e (find-root-mount-entry (parse-mounts ls nil) want-v2)))
-      (if (null e) nil (at e 3))))
-
-  ;; Walks full-ancestry cgroup path up to mount point; returns tightest finite KiB, -1 if confirmed unlimited,
-  ;; or -2 (unknown/incomplete) if any directory along the ancestry lacks a readable valid pair.
+  (def- find-root-mount-entry ((ms (list any)) (want-v2 bool)) -> any (if (null ms) nil (let ((e (car ms))) (cond
+          ((not (equal (at e 2) "/")) (find-root-mount-entry (cdr ms) want-v2)) ((and want-v2 (equal (at e 4) "cgroup2") (not (equal (at e 3) ""))) e)
+          ((and (not want-v2) (equal (at e 4) "cgroup") (member-str "memory" (at e 5)) (not (equal (at e 3) ""))) e) (t (find-root-mount-entry (cdr ms) want-v2))))))
+  ;; Finds a full-ancestry (mount-root == "/") mount point for cgroup2 (want-v2 = t) or v1 memory in mountinfo, splitting strictly on ASCII space (byte 32) so literal CR bytes survive, and decoding kernel \OOO octal escapes. Subtree mounts (mount-root != "/") fail closed (nil).
+  (def cg-find-root-mount ((ls (list str)) (want-v2 bool)) -> any (let ((e (find-root-mount-entry (parse-mounts ls nil) want-v2))) (if (null e) nil (at e 3))))
+  ;; Walks full-ancestry cgroup path up to mount point; returns tightest finite KiB, -1 if confirmed unlimited, or -2 (unknown/incomplete) if any directory along the ancestry lacks a readable valid pair.
   (def cg-walk-kb ((mpoint str) (rel str) (lim-f str) (cur-f str) (v1-cap bool) (best i64)) -> i64 (!fs-ro !try)
-    (let* ((is-root (or (equal rel "") (equal rel "/")))
-           (dir (if is-root mpoint (cat mpoint rel)))
-           (av (cg-dir-avail-kb dir lim-f cur-f v1-cap is-root)))
-      (if (fx= av -2)
-        -2
-        (let ((b1 (if (fx>= av 0) (if (or (fx< best 0) (fx< av best)) av best) best)))
+    (let* ((is-root (or (equal rel "") (equal rel "/"))) (dir (if is-root mpoint (cat mpoint rel))) (av (cg-dir-avail-kb dir lim-f cur-f v1-cap is-root)))
+      (if (fx= av -2) -2 (let ((b1 (if (fx>= av 0) (if (or (fx< best 0) (fx< av best)) av best) best)))
           (if is-root b1 (cg-walk-kb mpoint (cg-parent-rel rel) lim-f cur-f v1-cap b1))))))
-
-  ;; Order-independent mount visibility check using mount_id/parent_id ancestry: rejects any mount not on
-  ;; self-mid's parent_id chain that sits at, beneath, or on any ancestor path prefix of target (catching
-  ;; both later stacked mounts and earlier-ID moved mounts over /sys or /sys/fs/cgroup/job).
-  (def- cg-overlap-mount-loop ((ms (list any)) (self-mid str) (target str) (anc-ids any)) -> bool
-    (if (null ms)
-      nil
-      (let* ((e (car ms))
-             (xmid (at e 0))
-             (xmp (at e 3))
-             (pfx (if (equal target "/") "/" (cat target "/")))
-             (xpfx (if (equal xmp "/") "/" (cat xmp "/")))
-             (over-below (and (not (equal xmid self-mid))
-                              (or (equal xmp target) (s/starts-with xmp pfx))))
-             (over-above (and (not (has anc-ids xmid))
-                              (not (equal xmp ""))
-                              (s/starts-with target xpfx))))
-        (if (or over-below over-above)
-          t
-          (cg-overlap-mount-loop (cdr ms) self-mid target anc-ids)))))
-
-  ;; Scans /proc/self/cgroup lines using full-ancestry mounts from /proc/self/mountinfo; returns 0 (fail-closed)
-  ;; when ancestry, mount visibility, or file pairs cannot be established, else tightest finite KiB (-1 if uncapped).
-  ;; Preserves exact path bytes after the second ':' (never trims trailing whitespace on cgroup names).
-  (def cg-lines-avail-kb ((ls (list str)) (mls (list str)) (best i64)) -> i64 (!fs-ro !try)
-    (if (null ls)
-      best
-      (let* ((ln (car ls))
-             (p1 (string-find ln ":" 0))
-             (p2 (if (fx>= p1 0) (string-find ln ":" (fx+ p1 1)) -1)))
-        (if (fx< p2 0)
-          (cg-lines-avail-kb (cdr ls) mls best)
-          (let* ((ctrls (sub ln (fx+ p1 1) p2))
-                 (rel (sub ln (fx+ p2 1) (len ln)))
-                 (is-v2 (equal ctrls ""))
+  ;; Order-independent mount visibility check using mount_id/parent_id ancestry: rejects any mount not on self-mid's parent_id chain that sits at, beneath, or on any ancestor path prefix of target (catching both later stacked mounts and earlier-ID moved mounts over /sys or /sys/fs/cgroup/job).
+  (def- cg-overlap-mount-loop ((ms (list any)) (self-mid str) (target str) (anc-ids any)) -> bool (if (null ms) nil
+      (let* ((e (car ms)) (xmid (at e 0)) (xmp (at e 3)) (pfx (if (equal target "/") "/" (cat target "/"))) (xpfx (if (equal xmp "/") "/" (cat xmp "/")))
+             (over-below (and (not (equal xmid self-mid)) (or (equal xmp target) (s/starts-with xmp pfx))))
+             (over-above (and (not (has anc-ids xmid)) (not (equal xmp "")) (s/starts-with target xpfx))))
+        (if (or over-below over-above) t (cg-overlap-mount-loop (cdr ms) self-mid target anc-ids)))))
+  ;; Scans /proc/self/cgroup lines using full-ancestry mounts from /proc/self/mountinfo; returns 0 (fail-closed) when ancestry, mount visibility, or file pairs cannot be established, else tightest finite KiB (-1 if uncapped). Preserves exact path bytes after the second ':' (never trims trailing whitespace on cgroup names).
+  (def cg-lines-avail-kb ((ls (list str)) (mls (list str)) (best i64)) -> i64 (!fs-ro !try) (if (null ls) best
+      (let* ((ln (car ls)) (p1 (string-find ln ":" 0)) (p2 (if (fx>= p1 0) (string-find ln ":" (fx+ p1 1)) -1)))
+        (if (fx< p2 0) (cg-lines-avail-kb (cdr ls) mls best) (let* ((ctrls (sub ln (fx+ p1 1) p2)) (rel (sub ln (fx+ p2 1) (len ln))) (is-v2 (equal ctrls ""))
                  (is-v1 (and (not is-v2) (member-str "memory" (s/split-char ctrls 44)))))
-            (if (not (or is-v2 is-v1))
-              (cg-lines-avail-kb (cdr ls) mls best)
-              (let* ((ms (parse-mounts mls nil))
-                     (me (find-root-mount-entry ms is-v2)))
-                (if (or (null me) (not is-v2))
-                  0
-                  (let* ((mid (at me 0))
-                         (mp (at me 3))
-                         (anc (ancestor-mids mid (mount-parent-map ms (make-map)) 64 (make-map))))
-                    (if (cg-overlap-mount-loop ms mid mp anc)
-                      0
-                      (let ((w (cg-walk-kb mp rel "memory.max" "memory.current" nil best)))
+            (if (not (or is-v2 is-v1)) (cg-lines-avail-kb (cdr ls) mls best) (let* ((ms (parse-mounts mls nil)) (me (find-root-mount-entry ms is-v2)))
+                (if (or (null me) (not is-v2)) 0 (let* ((mid (at me 0)) (mp (at me 3)) (anc (ancestor-mids mid (mount-parent-map ms (make-map)) 64 (make-map))))
+                    (if (cg-overlap-mount-loop ms mid mp anc) 0 (let ((w (cg-walk-kb mp rel "memory.max" "memory.current" nil best)))
                         (if (fx= w -2) 0 (cg-lines-avail-kb (cdr ls) mls w)))))))))))))
-
-  ;; Evaluates cgroup headroom directly from raw /proc/self/cgroup and /proc/self/mountinfo texts.
-  ;; Splits strictly on LF (byte 10) so CR bytes inside cgroup directory names are preserved verbatim.
-  (def cgroup-avail-from-text ((txt str) (mtxt str)) -> i64 (!fs-ro !try)
-    (if (or (equal txt "") (equal mtxt ""))
-      0
+  ;; Evaluates cgroup headroom directly from raw /proc/self/cgroup and /proc/self/mountinfo texts. Splits strictly on LF (byte 10) so CR bytes inside cgroup directory names are preserved verbatim.
+  (def cgroup-avail-from-text ((txt str) (mtxt str)) -> i64 (!fs-ro !try) (if (or (equal txt "") (equal mtxt "")) 0
       (cg-lines-avail-kb (s/split-char txt 10) (s/split-char mtxt 10) -1)))
-
-  ;; Returns tightest cgroup memory headroom in KiB across /proc/self/cgroup & full-ancestry mountinfo,
-  ;; 0 if cgroup headroom cannot be established (fail-closed), or -1 if confirmed uncapped.
-  (def- cgroup-avail-kb () -> i64 (!fs-ro !try)
-    (let ((txt (read-file-opt "/proc/self/cgroup"))
-          (mtxt (read-file-opt "/proc/self/mountinfo")))
-      (if (or (not (stringp txt)) (not (stringp mtxt)))
-        0
-        (cgroup-avail-from-text txt mtxt))))
-
+  ;; Returns tightest cgroup memory headroom in KiB across /proc/self/cgroup & full-ancestry mountinfo, 0 if cgroup headroom cannot be established (fail-closed), or -1 if confirmed uncapped.
+  (def- cgroup-avail-kb () -> i64 (!fs-ro !try) (let ((txt (read-file-opt "/proc/self/cgroup")) (mtxt (read-file-opt "/proc/self/mountinfo")))
+      (if (or (not (stringp txt)) (not (stringp mtxt))) 0 (cgroup-avail-from-text txt mtxt))))
   ;; Parses /proc/meminfo MemAvailable in KiB, preserving a real 0 and returning -1 when missing/unreadable.
-  (def- host-mem-avail-kb () -> i64 (!fs-ro !try)
-    (let ((txt (read-file-opt "/proc/meminfo")))
-      (if (not (stringp txt))
-        -1
-        (let ((v (proc-field (s/split-lines txt) "MemAvailable")))
-          (if (equal v "")
-            -1
-            (let ((u (scan-uint v 0 0 0)))
-              (if (fx> (at u 2) 0) (at u 0) -1)))))))
-
+  (def- host-mem-avail-kb () -> i64 (!fs-ro !try) (let ((txt (read-file-opt "/proc/meminfo"))) (if (not (stringp txt)) -1
+        (let ((v (proc-field (s/split-lines txt) "MemAvailable"))) (if (equal v "") -1 (let ((u (scan-uint v 0 0 0))) (if (fx> (at u 2) 0) (at u 0) -1)))))))
   ;; Combines host MemAvailable (-1 unknown, >= 0 KiB) and cgroup headroom (-1 uncapped, >= 0 KiB), failing closed to 0.
-  (def combine-mem-headroom-kb ((host-kb i64) (cg-kb i64)) -> i64
-    (cond
-      ((fx< host-kb 0) 0)
-      ((fx< cg-kb 0) host-kb)
-      ((fx< cg-kb host-kb) cg-kb)
-      (t host-kb)))
-
+  (def combine-mem-headroom-kb ((host-kb i64) (cg-kb i64)) -> i64 (cond ((fx< host-kb 0) 0) ((fx< cg-kb 0) host-kb) ((fx< cg-kb host-kb) cg-kb) (t host-kb)))
   ;; Returns effective memory headroom in KiB: min(host MemAvailable, cgroup headroom when capped); fails closed to 0.
-  (def mem-available-kb () -> i64 (!fs-ro !try)
-    (combine-mem-headroom-kb (host-mem-avail-kb) (cgroup-avail-kb)))
-
+  (def mem-available-kb () -> i64 (!fs-ro !try) (combine-mem-headroom-kb (host-mem-avail-kb) (cgroup-avail-kb)))
   ;; Pure allowed-online-physical resolution for an explicit --cpus string (zero sleep).
   (def resolve-explicit-cpus ((cs str) (max-n i64)) -> (list i64) (!fs-ro !try)
     (take-n (one-per-core (allowed-cpus (parse-cpu-list (s/trim cs))) nil nil) (clamp-max-cpus max-n) nil))
-
   ;; True when every CPU in sel (including CPU 0 if explicitly requested) and its SMT siblings are <= 10% busy.
-  (def- explicit-quiet-loop ((sel (list i64)) (bm any)) -> bool (!fs-ro !try)
-    (cond
-      ((null sel) t)
-      ((fx> (max-busy (siblings (car sel)) bm 0) 100) nil)
+  (def- explicit-quiet-loop ((sel (list i64)) (bm any)) -> bool (!fs-ro !try) (cond ((null sel) t) ((fx> (max-busy (siblings (car sel)) bm 0) 100) nil)
       (t (explicit-quiet-loop (cdr sel) bm))))
-
   ;; Measures 1-second busyness on an explicit CPU list and returns t iff all selected cores and siblings are quiet.
-  (def- selected-quiet-p ((sel (list i64))) -> bool (!io !fs-ro !exec !try)
-    (if (null sel)
-      nil
-      (let* ((a (read-cpu-ticks))
-             (_s (sh/exec-cmd (list "sleep" "1") ""))
-             (b (read-cpu-ticks))
-             (bm (busy-map a b (make-map))))
-        (explicit-quiet-loop sel bm))))
-
-  ;; Resolves CPU pinning list as #(cpus quiet-bool); filters explicit --cpus to allowed online physical cores
-  ;; and measures their actual quietness (never assuming explicit --cpus are idle, and allowing explicit CPU 0).
-  (def pick-cpus ((cpus-opt any) (max-n i64)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((cap (clamp-max-cpus max-n))
-           (cs (cond
-                 ((stringp cpus-opt) (s/trim cpus-opt))
-                 ((and (mapp cpus-opt) (stringp (get cpus-opt "cpus"))) (s/trim (get cpus-opt "cpus")))
-                 (t ""))))
-      (cond
-        ((not (equal cs ""))
-         (let ((sel (resolve-explicit-cpus cs cap)))
-           (if (null sel) (vec nil nil) (vec sel (selected-quiet-p sel)))))
-        ((not (stringp (sh/which "taskset"))) (vec nil nil))
-        (t (quiet-cpus cap)))))
-
+  (def- selected-quiet-p ((sel (list i64))) -> bool (!io !fs-ro !exec !try) (if (null sel) nil
+      (let* ((a (read-cpu-ticks)) (_s (sh/exec-cmd (list "sleep" "1") "")) (b (read-cpu-ticks)) (bm (busy-map a b (make-map)))) (explicit-quiet-loop sel bm))))
+  ;; Resolves CPU pinning list as #(cpus quiet-bool); filters explicit --cpus to allowed online physical cores and measures their actual quietness (never assuming explicit --cpus are idle, and allowing explicit CPU 0).
+  (def pick-cpus ((cpus-opt any) (max-n i64)) -> (vec any) (!io !fs-ro !exec !try) (let* ((cap (clamp-max-cpus max-n))
+           (cs (cond ((stringp cpus-opt) (s/trim cpus-opt)) ((and (mapp cpus-opt) (stringp (get cpus-opt "cpus"))) (s/trim (get cpus-opt "cpus"))) (t ""))))
+      (cond ((not (equal cs "")) (let ((sel (resolve-explicit-cpus cs cap))) (if (null sel) (vec nil nil) (vec sel (selected-quiet-p sel)))))
+        ((not (stringp (sh/which "taskset"))) (vec nil nil)) (t (quiet-cpus cap)))))
   ;; Appends C locale variables so external tools format numbers consistently across hosts.
-  (def- c-locale ((env (list any))) -> (list any)
-    (append env (list (cons "LC_ALL" "C") (cons "LANG" "C") (cons "LC_NUMERIC" "C"))))
-
+  (def- c-locale ((env (list any))) -> (list any) (append env (list (cons "LC_ALL" "C") (cons "LANG" "C") (cons "LC_NUMERIC" "C"))))
   ;; Probes perf stat 4-counter PMU support, falling back to instructions:u only; returns #(insns_ok full_pmu_ok).
   (def perf-ok-p ((perf-bin str) (work str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-    (if (not (nonempty-str-p perf-bin))
-      (vec nil nil)
-      (let* ((f4 (cat work "/probe_v3.perf"))
-             (ev4 "instructions:u,cycles:u,branches:u,branch-misses:u")
+    (if (not (nonempty-str-p perf-bin)) (vec nil nil) (let* ((f4 (cat work "/probe_v3.perf")) (ev4 "instructions:u,cycles:u,branches:u,branch-misses:u")
              (r4 (sh/exec-env (c-locale nil) (list perf-bin "stat" "-e" ev4 "-o" f4 "--" "true") ""))
-             (p4 (if (and (fx= (at r4 0) 0) (sh/file-p f4))
-                   (parse-perf-v3 (read-file f4))
-                   (vec -1 -1 -1 -1 -1))))
-        (cond
-          ((and (fx> (at p4 0) 0) (fx> (at p4 1) 0) (fx> (at p4 2) 0) (fx>= (at p4 3) 0))
-           (vec t t))
-          ((fx> (at p4 0) 0) (vec t nil))
-          (t
-           (let* ((f1 (cat work "/probe_i.perf"))
-                  (r1 (sh/exec-env (c-locale nil) (list perf-bin "stat" "-e" "instructions:u" "-o" f1 "--" "true") "")))
-             (if (and (fx= (at r1 0) 0) (sh/file-p f1) (fx> (at (parse-perf (read-file f1)) 0) 0))
-               (vec t nil)
-               (vec nil nil))))))))
-
+             (p4 (if (and (fx= (at r4 0) 0) (sh/file-p f4)) (parse-perf-v3 (read-file f4)) (vec -1 -1 -1 -1 -1))))
+        (cond ((and (fx> (at p4 0) 0) (fx> (at p4 1) 0) (fx> (at p4 2) 0) (fx>= (at p4 3) 0)) (vec t t)) ((fx> (at p4 0) 0) (vec t nil))
+          (t (let* ((f1 (cat work "/probe_i.perf")) (r1 (sh/exec-env (c-locale nil) (list perf-bin "stat" "-e" "instructions:u" "-o" f1 "--" "true") "")))
+             (if (and (fx= (at r1 0) 0) (sh/file-p f1) (fx> (at (parse-perf (read-file f1)) 0) 0)) (vec t nil) (vec nil nil))))))))
   ;; Probes valgrind cachegrind with cache simulation enabled on /bin/true, verifying real Ir/D1 counters.
-  (def valgrind-ok-p ((vg-bin str) (work str)) -> bool (!io !fs-ro !exec !try)
-    (if (not (nonempty-str-p vg-bin))
-      nil
-      (let* ((_w work)
-             (tbin (if (sh/exec-p "/bin/true") "/bin/true" (or (sh/which "true") "/bin/true")))
-             (r (sh/exec-env (c-locale nil)
-                             (list vg-bin "--tool=cachegrind" "--cache-sim=yes"
-                                   "--cachegrind-out-file=/dev/null" tbin)
-                             ""))
-             (cg (if (fx= (at r 0) 0) (parse-cachegrind (at r 2)) (vec -1 -1))))
-        (and (fx= (at r 0) 0) (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))))
-
+  (def valgrind-ok-p ((vg-bin str) (work str)) -> bool (!io !fs-ro !exec !try) (if (not (nonempty-str-p vg-bin)) nil
+      (let* ((_w work) (tbin (if (sh/exec-p "/bin/true") "/bin/true" (or (sh/which "true") "/bin/true")))
+             (r (sh/exec-env (c-locale nil) (list vg-bin "--tool=cachegrind" "--cache-sim=yes" "--cachegrind-out-file=/dev/null" tbin) ""))
+             (cg (if (fx= (at r 0) 0) (parse-cachegrind (at r 2)) (vec -1 -1)))) (and (fx= (at r 0) 0) (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))))
   ;; ===========================================================================
   ;; Environment Isolation, Helpers, and Task File Paths
   ;; ===========================================================================
-
   ;; Environment overrides disabling all compiler-side caches for reproducible cold compiles.
-  (def cold-env () -> (list any)
-    (list (cons "NO_CACHE" "1")
-          (cons "ALIEN_NO_MACRO_CACHE" "1")
-          (cons "ALIEN_NO_MOD_CACHE" "1")
-          (cons "ALIEN_NO_DERIVED_CACHE" "1")
+  (def cold-env () -> (list any) (list (cons "NO_CACHE" "1") (cons "ALIEN_NO_MACRO_CACHE" "1") (cons "ALIEN_NO_MOD_CACHE" "1") (cons "ALIEN_NO_DERIVED_CACHE" "1")
           (cons "ALIEN_SCRIPT_NO_CACHE" "1")))
-
-  ;; Cold environment for pinned 1-core compile probes: disables background pool workers so taskset-pinned
-  ;; compiles do not time-slice a second worker thread on 1 CPU (eliminating +12..41% work-steal RSS jitter).
-  (def single-compile-env () -> (list any)
-    (cons (cons "ALIEN_POOL_MAX_WORKERS" "1")
-          (cons (cons "ALIEN_PAR_WORKERS" "1") (cold-env))))
-
-  ;; Cold environment for solo par-compile probes: caps worker parallelism at 8 total threads (clamped by
-  ;; allowed CPUs; default static ELF pool allows up to 15 helpers) to reduce high-core RSS wake-up variance.
-  (def par-compile-env () -> (list any)
-    (cons (cons "ALIEN_POOL_MAX_WORKERS" "8")
-          (cons (cons "ALIEN_PAR_WORKERS" "8") (cold-env))))
-
+  ;; Cold environment for pinned 1-core compile probes: disables background pool workers so taskset-pinned compiles do not time-slice a second worker thread on 1 CPU (eliminating +12..41% work-steal RSS jitter).
+  (def single-compile-env () -> (list any) (cons (cons "ALIEN_POOL_MAX_WORKERS" "1") (cons (cons "ALIEN_PAR_WORKERS" "1") (cold-env))))
+  ;; Cold environment for solo par-compile probes: caps worker parallelism at 8 total threads (clamped by allowed CPUs; default static ELF pool allows up to 15 helpers) to reduce high-core RSS wake-up variance.
+  (def par-compile-env () -> (list any) (cons (cons "ALIEN_POOL_MAX_WORKERS" "8") (cons (cons "ALIEN_PAR_WORKERS" "8") (cold-env))))
   ;; Environment overrides pointing all compiler caches into an isolated warm cache directory (pinned 1-core).
-  (def warm-env ((cache-dir str)) -> (list any)
-    (list (cons "ALIEN_POOL_MAX_WORKERS" "1")
-          (cons "ALIEN_PAR_WORKERS" "1")
-          (cons "ALIEN_DERIVED_CACHE" cache-dir)
-          (cons "ALIEN_MACRO_CACHE" (cat cache-dir "/macros"))
-          (cons "ALIEN_MOD_CACHE" (cat cache-dir "/mods"))
+  (def warm-env ((cache-dir str)) -> (list any) (list (cons "ALIEN_POOL_MAX_WORKERS" "1") (cons "ALIEN_PAR_WORKERS" "1") (cons "ALIEN_DERIVED_CACHE" cache-dir)
+          (cons "ALIEN_MACRO_CACHE" (cat cache-dir "/macros")) (cons "ALIEN_MOD_CACHE" (cat cache-dir "/mods"))
           (cons "ALIEN_SCRIPT_CACHE" (cat cache-dir "/scripts"))))
-
   ;; Converts (key . val) pairs into "KEY=VAL" arguments for /usr/bin/env, skipping nil values.
-  (def- env-assigns ((env (list any)) (acc (list str))) -> (list str)
-    (if (null env)
-      (reverse acc)
-      (let ((p (car env)))
-        (if (and (pairp p) (stringp (car p)) (stringp (cdr p)))
-          (env-assigns (cdr env) (cons (cat (car p) "=" (cdr p)) acc))
+  (def- env-assigns ((env (list any)) (acc (list str))) -> (list str) (if (null env) (reverse acc)
+      (let ((p (car env))) (if (and (pairp p) (stringp (car p)) (stringp (cdr p))) (env-assigns (cdr env) (cons (cat (car p) "=" (cdr p)) acc))
           (env-assigns (cdr env) acc)))))
-
   ;; Clean /usr/bin/env -i allowlist prefix for runtime tasks (exact parity with v2: LC_ALL=C overrides LC_NUMERIC).
-  (def clean-env-argv ((env (list any))) -> (list str)
-    (append (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "PATH=/usr/bin:/bin")
-            (env-assigns env nil)))
-
+  (def clean-env-argv ((env (list any))) -> (list str) (append (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "PATH=/usr/bin:/bin") (env-assigns env nil)))
   ;; Clean /usr/bin/env -i allowlist prefix for compile and tool tasks (adds isolated HOME=/tmp).
-  (def compile-env-argv ((env (list any))) -> (list str)
-    (append (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "LC_NUMERIC=C" "PATH=/usr/bin:/bin" "HOME=/tmp")
+  (def compile-env-argv ((env (list any))) -> (list str) (append (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "LC_NUMERIC=C" "PATH=/usr/bin:/bin" "HOME=/tmp")
             (env-assigns env nil)))
-
   ;; Builds bench/perf_guard/maxrss.c into work/maxrss; returns path, "no-cc", or "failed".
-  (def build-rss-helper ((root str) (work str) (cc any)) -> str (!io !fs-ro !exec !try)
-    (if (not (nonempty-str-p cc))
-      "no-cc"
-      (let* ((bin (cat work "/maxrss"))
-             (r (sh/exec-cmd (append (s/split-ws cc)
-                                     (list "-O2" "-o" bin (cat root "/bench/perf_guard/maxrss.c")))
-                             "")))
+  (def build-rss-helper ((root str) (work str) (cc any)) -> str (!io !fs-ro !exec !try) (if (not (nonempty-str-p cc)) "no-cc"
+      (let* ((bin (cat work "/maxrss")) (r (sh/exec-cmd (append (s/split-ws cc) (list "-O2" "-o" bin (cat root "/bench/perf_guard/maxrss.c"))) "")))
         (if (and (fx= (at r 0) 0) (sh/exec-p bin)) bin "failed"))))
-
   ;; True when cfg carries a built maxrss helper binary path.
-  (def rss-ok-p ((cfg any)) -> bool
-    (let ((h (get cfg "rss-helper")))
-      (and (nonempty-str-p h) (not (equal h "no-cc")) (not (equal h "failed")))))
-
+  (def rss-ok-p ((cfg any)) -> bool (let ((h (get cfg "rss-helper"))) (and (nonempty-str-p h) (not (equal h "no-cc")) (not (equal h "failed")))))
   ;; Returns the perf stat -e event list string for cfg (4-counter when full PMU is on, else instructions:u).
-  (def perf-events-str ((cfg any)) -> str
-    (let ((ev (get cfg "perf-events")))
-      (cond
-        ((nonempty-str-p ev) ev)
-        ((get cfg "perf-full") "instructions:u,cycles:u,branches:u,branch-misses:u")
-        (t "instructions:u"))))
-
+  (def perf-events-str ((cfg any)) -> str (let ((ev (get cfg "perf-events"))) (cond ((nonempty-str-p ev) ev)
+        ((get cfg "perf-full") "instructions:u,cycles:u,branches:u,branch-misses:u") (t "instructions:u"))))
   ;; Path of the perf output file for task id inside cfg's work directory.
-  (def perf-file ((cfg any) (id str)) -> str
-    (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".perf"))
-
+  (def perf-file ((cfg any) (id str)) -> str (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".perf"))
   ;; Path of the nanosecond timing shim file for task id inside cfg's work directory.
-  (def ns-file ((cfg any) (id str)) -> str
-    (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".ns"))
-
+  (def ns-file ((cfg any) (id str)) -> str (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".ns"))
   ;; Path of the peak-RSS file written by maxrss for task id inside cfg's work directory.
-  (def rss-file ((cfg any) (id str)) -> str
-    (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".rss"))
-
+  (def rss-file ((cfg any) (id str)) -> str (cat (get cfg "work") "/" (s/replace-all id ":" "_") ".rss"))
   ;; Shell timing shim writing elapsed nanoseconds to $0 while preserving the child exit status.
-  (def- time-shim () -> str
-    "s=$(date +%s%N); \"$@\"; r=$?; e=$(date +%s%N); case \"$s$e\" in *[!0-9]*) ;; *) echo $((e - s)) > \"$0\";; esac; exit $r")
-
+  (def- time-shim () -> str "s=$(date +%s%N); \"$@\"; r=$?; e=$(date +%s%N); case \"$s$e\" in *[!0-9]*) ;; *) echo $((e - s)) > \"$0\";; esac; exit $r")
   ;; Shell chdir trampoline entering $1 safely before execing the wrapped command.
-  (def- cd-shim () -> str
-    "case \"$1\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$1\";; esac && shift && exec \"$@\"")
-
+  (def- cd-shim () -> str "case \"$1\" in -) CDPATH= cd -- \"./-\";; *) CDPATH= cd -- \"$1\";; esac && shift && exec \"$@\"")
   ;; ===========================================================================
   ;; 32-Core Dynamic Per-CPU Actor Work Queue, Solo Runner, and Cachegrind
   ;; ===========================================================================
-
   ;; Extracts a compact primitive config map for worker actors so spawn avoids copying large catalog maps.
   (def- worker-cfg ((cfg any)) -> any (!fs-ro !exec !try)
     (let ((to-bin (if (nonempty-str-p (get cfg "timeout-bin")) (get cfg "timeout-bin") (sh/sys-which "timeout")))
           (ts-bin (if (nonempty-str-p (get cfg "taskset-bin")) (get cfg "taskset-bin") (sh/which "taskset")))
           (to-secs (if (and (has cfg "timeout-secs") (fixnump (get cfg "timeout-secs"))) (get cfg "timeout-secs") 1800)))
-      (map "perf" (if (get cfg "perf") t nil)
-           "perf-full" (if (get cfg "perf-full") t nil)
-           "perf-events" (perf-events-str cfg)
-           "perf-bin" (or (get cfg "perf-bin") "")
-           "taskset-bin" (or ts-bin "")
-           "rss-helper" (or (get cfg "rss-helper") "")
-           "timeout-bin" (or to-bin "")
+      (map "perf" (if (get cfg "perf") t nil) "perf-full" (if (get cfg "perf-full") t nil) "perf-events" (perf-events-str cfg)
+           "perf-bin" (or (get cfg "perf-bin") "") "taskset-bin" (or ts-bin "") "rss-helper" (or (get cfg "rss-helper") "") "timeout-bin" (or to-bin "")
            "timeout-secs" to-secs)))
-
   ;; Wraps task #(cost id argv env cwd measured pinned-bool rss-file perf-file ns-file) for worker CPU cpu.
-  (def- wrap-task-argv ((wcfg any) (tk (vec any)) (cpu any)) -> (list str)
-    (let* ((id (at tk 1))
-           (argv0 (at tk 2))
-           (env (at tk 3))
-           (cwd (at tk 4))
-           (measured (at tk 5))
-           (pinned-p (at tk 6))
-           (rf (at tk 7))
-           (pf (at tk 8))
-           (nf (at tk 9))
-           (cmd (if (and (nonempty-str-p rf) (rss-ok-p wcfg))
-                  (append (list (get wcfg "rss-helper") rf) argv0)
-                  argv0))
-           (inner (cond
-                    ((and measured (get wcfg "perf") (nonempty-str-p (get wcfg "perf-bin")) (nonempty-str-p pf))
+  (def- wrap-task-argv ((wcfg any) (tk (vec any)) (cpu any)) -> (list str) (let* ((id (at tk 1)) (argv0 (at tk 2)) (env (at tk 3)) (cwd (at tk 4))
+           (measured (at tk 5)) (pinned-p (at tk 6)) (rf (at tk 7)) (pf (at tk 8)) (nf (at tk 9))
+           (cmd (if (and (nonempty-str-p rf) (rss-ok-p wcfg)) (append (list (get wcfg "rss-helper") rf) argv0) argv0))
+           (inner (cond ((and measured (get wcfg "perf") (nonempty-str-p (get wcfg "perf-bin")) (nonempty-str-p pf))
                      (append (list (get wcfg "perf-bin") "stat" "-e" (get wcfg "perf-events") "-o" pf "--") cmd))
-                    ((and measured (nonempty-str-p nf))
-                     (append (list "/bin/sh" "-c" (time-shim) nf) cmd))
-                    (t cmd)))
-           (env-pfx (if (s/starts-with id "r:") (clean-env-argv env) (compile-env-argv env)))
-           (clean (append env-pfx inner))
-           (tbin (get wcfg "taskset-bin"))
-           (pinned (cond
-                     ((and (nonempty-str-p pinned-p) (nonempty-str-p tbin))
-                      (append (list tbin "-c" pinned-p) clean))
-                     ((and (eq pinned-p t) (fixnump cpu) (nonempty-str-p tbin))
-                      (append (list tbin "-c" (str cpu)) clean))
-                     (t clean)))
-           (in-dir (if (nonempty-str-p cwd)
-                     (append (list "/bin/sh" "-c" (cd-shim) "_" cwd) pinned)
-                     pinned))
-           (to-bin (get wcfg "timeout-bin"))
-           (to-secs (get wcfg "timeout-secs")))
-      (if (and (nonempty-str-p to-bin) (fixnump to-secs) (fx> to-secs 0))
-        (append (list to-bin "-k" "2" "--" (str to-secs)) in-dir)
-        in-dir)))
-
+                    ((and measured (nonempty-str-p nf)) (append (list "/bin/sh" "-c" (time-shim) nf) cmd)) (t cmd)))
+           (env-pfx (if (s/starts-with id "r:") (clean-env-argv env) (compile-env-argv env))) (clean (append env-pfx inner)) (tbin (get wcfg "taskset-bin"))
+           (pinned (cond ((and (nonempty-str-p pinned-p) (nonempty-str-p tbin)) (append (list tbin "-c" pinned-p) clean))
+                     ((and (eq pinned-p t) (fixnump cpu) (nonempty-str-p tbin)) (append (list tbin "-c" (str cpu)) clean)) (t clean)))
+           (in-dir (if (nonempty-str-p cwd) (append (list "/bin/sh" "-c" (cd-shim) "_" cwd) pinned) pinned)) (to-bin (get wcfg "timeout-bin"))
+           (to-secs (get wcfg "timeout-secs"))) (if (and (nonempty-str-p to-bin) (fixnump to-secs) (fx> to-secs 0))
+        (append (list to-bin "-k" "2" "--" (str to-secs)) in-dir) in-dir)))
   ;; Executes one task vector on the given CPU (or unpinned if nil), returning #(id rc stdout stderr elapsed-ms).
-  (def- exec-task ((wcfg any) (tk (vec any)) (cpu any)) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((id (at tk 1))
-           (t0 (sys-time-ns))
-           (res (sh/exec-cmd (wrap-task-argv wcfg tk cpu) ""))
-           (t1 (sys-time-ns))
-           (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+  (def- exec-task ((wcfg any) (tk (vec any)) (cpu any)) -> (vec any) (!io !fs-ro !exec !try) (let* ((id (at tk 1)) (t0 (sys-time-ns))
+           (res (sh/exec-cmd (wrap-task-argv wcfg tk cpu) "")) (t1 (sys-time-ns)) (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
       (vec id (at res 0) (at res 1) (at res 2) dt)))
-
   ;; Executes one task solo in the current thread without pool contention (used for devloop, multi-core, and stage2).
-  (def run-solo-task ((cfg any) (tk (vec any))) -> (vec any) (!io !fs-ro !exec !try)
-    (let* ((wcfg (worker-cfg cfg))
-           (cpus (get cfg "cpus"))
-           (cpu (if (and (at tk 6) (pairp cpus)) (car cpus) nil)))
-      (exec-task wcfg tk cpu)))
-
-  ;; Strict whole-string plain-decimal positive KiB parser for maxrss output (rejects commas, trailing junk,
-  ;; and out-of-range values > 2^40 KiB = 1 PiB so downstream spread arithmetic can never overflow 61-bit fixnums).
-  (def parse-rss-kb ((raw str)) -> i64
-    (let* ((t0 (s/trim raw))
-           (u (scan-digits t0 0 0 0)))
-      (if (and (fx> (at u 2) 0) (fx= (at u 1) (len t0)) (fx> (at u 0) 0) (fx<= (at u 0) 1099511627776))
-        (at u 0)
-        -1)))
-
-  ;; True when parsed perf-v3 vector p has complete valid counters for cfg (insns > 0, plus cycles/branches > 0
-  ;; and branch-misses >= 0 when perf-full is active). Shared by stage2 early-stop and absorb-pmu.
-  (def perf-sample-ok-p ((cfg any) (p (vec any))) -> bool
-    (and (fx> (at p 0) 0)
-         (or (not (get cfg "perf-full"))
+  (def run-solo-task ((cfg any) (tk (vec any))) -> (vec any) (!io !fs-ro !exec !try) (let* ((wcfg (worker-cfg cfg)) (cpus (get cfg "cpus"))
+           (cpu (if (and (at tk 6) (pairp cpus)) (car cpus) nil))) (exec-task wcfg tk cpu)))
+  ;; Strict whole-string plain-decimal positive KiB parser for maxrss output (rejects commas, trailing junk, and out-of-range values > 2^40 KiB = 1 PiB so downstream spread arithmetic can never overflow 61-bit fixnums).
+  (def parse-rss-kb ((raw str)) -> i64 (let* ((t0 (s/trim raw)) (u (scan-digits t0 0 0 0)))
+      (if (and (fx> (at u 2) 0) (fx= (at u 1) (len t0)) (fx> (at u 0) 0) (fx<= (at u 0) 1099511627776)) (at u 0) -1)))
+  ;; True when parsed perf-v3 vector p has complete valid counters for cfg (insns > 0, plus cycles/branches > 0 and branch-misses >= 0 when perf-full is active). Shared by stage2 early-stop and absorb-pmu.
+  (def perf-sample-ok-p ((cfg any) (p (vec any))) -> bool (and (fx> (at p 0) 0) (or (not (get cfg "perf-full"))
              (and (fx> (at p 1) 0) (fx> (at p 2) 0) (fx>= (at p 3) 0)))))
-
-  ;; True when non-negative instruction counts xs have <= 10% spread (max * 10 <= min * 11).
-  ;; Allows all-zero deltas such as (0 0 0) for runtime.leaf_cabi.insns while rejecting (0 0 1) and negative counts.
-  ;; Shared by stage2-3core-pmu-det-ok-p and check_perf_guard:check-stable so solo-confirm never erases a spread failure.
-  (def insns-stable-p ((xs (list i64))) -> bool
-    (let ((lo (s/min-i64 xs))
-          (hi (s/max-i64 xs)))
+  ;; True when non-negative instruction counts xs have <= 10% spread (max * 10 <= min * 11). Allows all-zero deltas such as (0 0 0) for runtime.leaf_cabi.insns while rejecting (0 0 1) and negative counts. Shared by stage2-3core-pmu-det-ok-p and check_perf_guard:check-stable so solo-confirm never erases a spread failure.
+  (def insns-stable-p ((xs (list i64))) -> bool (let ((lo (s/min-i64 xs)) (hi (s/max-i64 xs)))
       (and (fixnump lo) (fixnump hi) (fx>= lo 0) (fx<= (fx* hi 10) (fx* lo 11)))))
-
-  ;; True when positive sample list xs has max/min <= num/den using exact arbitrary-precision arithmetic
-  ;; (zero 61-bit fixnum wrap even on extreme inputs). Used for 3->5 expansion (11/10) and ratchet gate (21/20).
-  (def rss-spread-within-p ((xs (list i64)) (num i64) (den i64)) -> bool
-    (if (null xs)
-      nil
-      (let ((lo (s/min-i64 xs))
-            (hi (s/max-i64 xs)))
-        (and (fixnump lo) (fixnump hi) (fx> lo 0) (fx> num 0) (fx> den 0)
-             (<= (* hi den) (* lo num))))))
-
+  ;; True when positive sample list xs has max/min <= num/den using exact arbitrary-precision arithmetic (zero 61-bit fixnum wrap even on extreme inputs). Used for 3->5 expansion (11/10) and ratchet gate (21/20).
+  (def rss-spread-within-p ((xs (list i64)) (num i64) (den i64)) -> bool (if (null xs) nil (let ((lo (s/min-i64 xs)) (hi (s/max-i64 xs)))
+        (and (fixnump lo) (fixnump hi) (fx> lo 0) (fx> num 0) (fx> den 0) (<= (* hi den) (* lo num))))))
   ;; Collects strict positive KiB RSS readings for stage2_self reps rep..max-rep in order, or nil if any is invalid.
-  (def- stage2-rss-samples ((cfg any) (rep i64) (max-rep i64) (acc (list i64))) -> (list i64) (!fs-ro !try)
-    (if (fx> rep max-rep)
-      (reverse acc)
-      (let ((v (parse-rss-kb (read-file-or-empty (rss-file cfg (cat "c:stage2_self:" (str rep)))))))
-        (if (fx> v 0)
-          (stage2-rss-samples cfg (fx+ rep 1) max-rep (cons v acc))
-          nil))))
+  (def- stage2-rss-samples ((cfg any) (rep i64) (max-rep i64) (acc (list i64))) -> (list i64) (!fs-ro !try) (if (fx> rep max-rep) (reverse acc)
+      (let ((v (parse-rss-kb (read-file-or-empty (rss-file cfg (cat "c:stage2_self:" (str rep))))))) (if (fx> v 0)
+          (stage2-rss-samples cfg (fx+ rep 1) max-rep (cons v acc)) nil))))
   ;; Canonical output ELF path for stage2_self repetition rep (shared by stage2-task-spec and check_perf_guard).
-  (def stage2-out-path ((cfg any) (rep i64)) -> str
-    (cat (get cfg "work") "/stage2_self.r" (str rep) ".elf"))
-
+  (def stage2-out-path ((cfg any) (rep i64)) -> str (cat (get cfg "work") "/stage2_self.r" (str rep) ".elf"))
   ;; Number of solo stage2_self repetitions: full cfg["reps"] (3) when maxrss is available, else 1.
-  (def stage2-rep-count ((cfg any)) -> i64
-    (if (rss-ok-p cfg) (get cfg "reps") 1))
-
+  (def stage2-rep-count ((cfg any)) -> i64 (if (rss-ok-p cfg) (get cfg "reps") 1))
   ;; True when cfg can strictly pin stage2_self to one allowed physical CPU via taskset.
-  (def stage2-pin-ready-p ((cfg any)) -> bool
-    (and (nonempty-str-p (get cfg "taskset-bin"))
-         (pairp (get cfg "cpus"))
-         (fixnump (car (get cfg "cpus")))))
-
+  (def stage2-pin-ready-p ((cfg any)) -> bool (and (nonempty-str-p (get cfg "taskset-bin")) (pairp (get cfg "cpus")) (fixnump (car (get cfg "cpus")))))
   ;; Builds the stage2_self task vector for repetition rep (pinned 1-core, single-compile-env, measured + RSS).
-  (def stage2-task-spec ((cfg any) (rep i64)) -> (vec any)
-    (let* ((tid (cat "c:stage2_self:" (str rep)))
-           (out (stage2-out-path cfg rep))
-           (argv (list (get cfg "compiler") "--call" "xa-compile-air-m4b-elf-packed"
-                       "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out)))
-      (vec 1 tid argv (single-compile-env) (get cfg "root") t t
-           (rss-file cfg tid) (perf-file cfg tid) (ns-file cfg tid))))
-
+  (def stage2-task-spec ((cfg any) (rep i64)) -> (vec any) (let* ((tid (cat "c:stage2_self:" (str rep))) (out (stage2-out-path cfg rep))
+           (argv (list (get cfg "compiler") "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf" out)))
+      (vec 1 tid argv (single-compile-env) (get cfg "root") t t (rss-file cfg tid) (perf-file cfg tid) (ns-file cfg tid))))
   ;; Validates a completed stage2_self repetition; returns "" when valid or a concrete fail-closed error string.
   (def- stage2-rep-err ((cfg any) (r (vec any)) (rep i64)) -> str (!fs-ro !try)
-    (let* ((tid (cat "c:stage2_self:" (str rep)))
-           (out (stage2-out-path cfg rep))
-           (out1 (stage2-out-path cfg 1))
-           (rf (rss-file cfg tid))
-           (pf (perf-file cfg tid)))
-      (cond
-        ((not (fx= (at r 1) 0)) (cat "compile stage2_self rep " (str rep) " failed rc=" (str (at r 1))))
-        ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
+    (let* ((tid (cat "c:stage2_self:" (str rep))) (out (stage2-out-path cfg rep)) (out1 (stage2-out-path cfg 1)) (rf (rss-file cfg tid)) (pf (perf-file cfg tid)))
+      (cond ((not (fx= (at r 1) 0)) (cat "compile stage2_self rep " (str rep) " failed rc=" (str (at r 1)))) ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
          (cat "compile stage2_self rep " (str rep) " wrote no output " out))
         ((and (rss-ok-p cfg) (or (not (sh/file-p rf)) (fx<= (parse-rss-kb (read-file-or-empty rf)) 0)))
          (cat "mem.stage2_self: invalid or missing peak RSS on rep " (str rep)))
         ((and (get cfg "perf") (or (not (sh/file-p pf)) (not (perf-sample-ok-p cfg (parse-perf-v3 (read-file-or-empty pf))))))
-         (cat "compile.stage2_self: incomplete or missing PMU sample on rep " (str rep)))
-        ((and (fx> rep 1) (or (not (sh/file-p out1)) (fx<= (sh/file-size out1) 0)))
-         "compile stage2_self: repetition 1 output missing for comparison")
-        ((and (fx> rep 1) (not (sh/files-equal-p out out1)))
-         (cat "compile stage2_self: repetition " (str rep) " output differs from rep 1"))
-        (t ""))))
-
-  ;; Executes stage2_self repetitions 1..max-reps strictly solo, returning #(res-map reps-ran stop-err).
-  ;; Catches execution exceptions as rc=1 and stops immediately after any failing rep, carrying stop-err
-  ;; so an early-stopped run can never produce a passing guard on fewer than max-reps samples.
+         (cat "compile.stage2_self: incomplete or missing PMU sample on rep " (str rep))) ((and (fx> rep 1) (or (not (sh/file-p out1)) (fx<= (sh/file-size out1) 0)))
+         "compile stage2_self: repetition 1 output missing for comparison") ((and (fx> rep 1) (not (sh/files-equal-p out out1)))
+         (cat "compile stage2_self: repetition " (str rep) " output differs from rep 1")) (t ""))))
+  ;; Executes stage2_self repetitions 1..max-reps strictly solo, returning #(res-map reps-ran stop-err). Catches execution exceptions as rc=1 and stops immediately after any failing rep, carrying stop-err so an early-stopped run can never produce a passing guard on fewer than max-reps samples.
   (def- run-stage2-solo-loop ((cfg any) (rep i64) (max-reps i64) (acc any)) -> (vec any) (!io !fs-ro !exec !try)
-    (if (fx> rep max-reps)
-      (vec acc (fx- rep 1) "")
-      (let* ((tk (stage2-task-spec cfg rep))
-             (tid (at tk 1))
-             (t0 (sys-time-ns))
-             (tr (xa-try (lambda () -> (vec any) (run-solo-task cfg tk))))
-             (r (if (eq (at tr 0) 'ok)
-                  (at tr 1)
-                  (let* ((t1 (sys-time-ns))
-                         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
-                    (vec tid 1 "" (str (at tr 1)) dt))))
-             (acc1 (put acc (at r 0) r))
-             (err (stage2-rep-err cfg r rep)))
-        (if (equal err "")
-          (run-stage2-solo-loop cfg (fx+ rep 1) max-reps acc1)
-          (vec acc1 rep err)))))
-
-  ;; Dedicated solo phase for heavy stage2_self self-compile (isolated from Phase-1 pool contention).
-  ;; Runs 3 reps when maxrss is active (1 otherwise); if the 3 solo RSS readings have max/min > 1.10 (bimodal),
-  ;; automatically runs 2 additional solo reps (reps 4..5) so the verdict uses the median of 5 solo reps.
-  ;; Returns #(st res-map reps-ran stop-err); fails closed with an error if single-CPU pinning is unavailable.
-  (def run-stage2-solo ((cfg any) (st any)) -> (vec any) (!io !fs-ro !exec !try)
-    (cond
-      ((not (get cfg "stage2")) (vec st (make-map) 0 ""))
-      ((not (stage2-pin-ready-p cfg))
-       (let ((msg "stage2_self: single-CPU pinning unavailable (requires taskset and an allowed CPU)"))
-         (vec (add-err st msg) (make-map) 0 msg)))
-      (t (let* ((n0 (stage2-rep-count cfg))
-                (rr (run-stage2-solo-loop cfg 1 n0 (make-map))))
-           (if (and (fx= n0 3) (equal (at rr 2) "") (rss-ok-p cfg))
-             (let ((rs3 (stage2-rss-samples cfg 1 3 nil)))
-               (if (and (pairp rs3) (rss-spread-within-p rs3 11 10))
-                 (vec st (at rr 0) (at rr 1) "")
-                 (let ((rr5 (run-stage2-solo-loop cfg 4 5 (at rr 0))))
-                   (vec st (at rr5 0) (at rr5 1) (at rr5 2)))))
-             (vec st (at rr 0) (at rr 1) (at rr 2)))))))
-
+    (if (fx> rep max-reps) (vec acc (fx- rep 1) "") (let* ((tk (stage2-task-spec cfg rep)) (tid (at tk 1)) (t0 (sys-time-ns))
+             (tr (xa-try (lambda () -> (vec any) (run-solo-task cfg tk)))) (r (if (eq (at tr 0) 'ok) (at tr 1) (let* ((t1 (sys-time-ns))
+                         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))) (vec tid 1 "" (str (at tr 1)) dt)))) (acc1 (put acc (at r 0) r))
+             (err (stage2-rep-err cfg r rep))) (if (equal err "") (run-stage2-solo-loop cfg (fx+ rep 1) max-reps acc1) (vec acc1 rep err)))))
+  ;; Dedicated solo phase for heavy stage2_self self-compile (isolated from Phase-1 pool contention). Runs 3 reps when maxrss is active (1 otherwise); if the 3 solo RSS readings have max/min > 1.10 (bimodal), automatically runs 2 additional solo reps (reps 4..5) so the verdict uses the median of 5 solo reps. Returns #(st res-map reps-ran stop-err); fails closed with an error if single-CPU pinning is unavailable.
+  (def run-stage2-solo ((cfg any) (st any)) -> (vec any) (!io !fs-ro !exec !try) (cond ((not (get cfg "stage2")) (vec st (make-map) 0 ""))
+      ((not (stage2-pin-ready-p cfg)) (let ((msg "stage2_self: single-CPU pinning unavailable (requires taskset and an allowed CPU)"))
+         (vec (add-err st msg) (make-map) 0 msg))) (t (let* ((n0 (stage2-rep-count cfg)) (rr (run-stage2-solo-loop cfg 1 n0 (make-map))))
+           (if (and (fx= n0 3) (equal (at rr 2) "") (rss-ok-p cfg)) (let ((rs3 (stage2-rss-samples cfg 1 3 nil)))
+               (if (and (pairp rs3) (rss-spread-within-p rs3 11 10)) (vec st (at rr 0) (at rr 1) "")
+                 (let ((rr5 (run-stage2-solo-loop cfg 4 5 (at rr 0)))) (vec st (at rr5 0) (at rr5 1) (at rr5 2))))) (vec st (at rr 0) (at rr 1) (at rr 2)))))))
   ;; True when every element of xs is a fixnum (used to verify all 3 cores for quiet 3-core stage2_self).
-  (def- all-fixnums-p ((xs (list any))) -> bool
-    (cond ((null xs) t) ((fixnump (car xs)) (all-fixnums-p (cdr xs))) (t nil)))
-
-  ;; True when unmeasured Phase-1 build-tasks can safely backfill idle pinned cores (requires non-empty
-  ;; measured compiles AND active single-CPU pinning so builds never share a core with measured compiles).
-  (def can-backfill-builds-p ((cfg any) (ct1 (list any))) -> bool
-    (and (pairp ct1) (stage2-pin-ready-p cfg)))
-
-  ;; Maps raw estimated compile cost (us) into a strict priority band:
-  ;; Band 2 (10^9 + c1) for rep-1 compiles & full1 RSS, Band 1 (1 + c1) for non-RSS backfill, Band 0 (0) for builds.
-  (def band-cost ((raw-cost i64) (band i64)) -> i64
-    (let ((c1 (cond ((fx> raw-cost 999999999) 999999999) ((fx< raw-cost 1) 1) (t raw-cost))))
-      (fx+ band c1)))
-
+  (def- all-fixnums-p ((xs (list any))) -> bool (cond ((null xs) t) ((fixnump (car xs)) (all-fixnums-p (cdr xs))) (t nil)))
+  ;; True when unmeasured Phase-1 build-tasks can safely backfill idle pinned cores (requires non-empty measured compiles AND active single-CPU pinning so builds never share a core with measured compiles).
+  (def can-backfill-builds-p ((cfg any) (ct1 (list any))) -> bool (and (pairp ct1) (stage2-pin-ready-p cfg)))
+  ;; Maps raw estimated compile cost (us) into a strict priority band: Band 2 (10^9 + c1) for rep-1 compiles & full1 RSS, Band 1 (1 + c1) for non-RSS backfill, Band 0 (0) for builds.
+  (def band-cost ((raw-cost i64) (band i64)) -> i64 (let ((c1 (cond ((fx> raw-cost 999999999) 999999999) ((fx< raw-cost 1) 1) (t raw-cost)))) (fx+ band c1)))
   ;; Partitions repeating compiles (all except full1/heavy1) into #(nonrss-compiles rss-compiles) with zero overlap.
   (def- split-rep-loop ((cs (list any)) (rss-ids (list str)) (nr (list any)) (rs (list any))) -> (vec any)
-    (if (null cs)
-      (vec (reverse nr) (reverse rs))
-      (let* ((c (car cs))
-             (tier (at c 1)))
-        (cond
+    (if (null cs) (vec (reverse nr) (reverse rs)) (let* ((c (car cs)) (tier (at c 1))) (cond
           ((or (equal tier "full1") (equal tier "heavy1")) (split-rep-loop (cdr cs) rss-ids nr rs))
-          ((member-str (at c 0) rss-ids) (split-rep-loop (cdr cs) rss-ids nr (cons c rs)))
-          (t (split-rep-loop (cdr cs) rss-ids (cons c nr) rs))))))
-
+          ((member-str (at c 0) rss-ids) (split-rep-loop (cdr cs) rss-ids nr (cons c rs))) (t (split-rep-loop (cdr cs) rss-ids (cons c nr) rs))))))
   ;; Partitions repeating compiles (all except full1/heavy1) into #(nonrss-compiles rss-compiles) with zero overlap.
-  (def split-rep-compiles ((cs (list any)) (rss-ids (list str))) -> (vec any)
-    (split-rep-loop cs rss-ids nil nil))
-
-  ;; Compiles whose peak RSS is sensitive to Phase-1 / extra-reps parallel context inflation and therefore
-  ;; run all repetitions 1..reps strictly solo on one pinned quiet physical core in Phase 2 (v3.0.8).
-  (def solo-rss-compile-ids () -> (list str)
-    (list "pc_lib_os"))
-
+  (def split-rep-compiles ((cs (list any)) (rss-ids (list str))) -> (vec any) (split-rep-loop cs rss-ids nil nil))
+  ;; Compiles whose peak RSS is sensitive to Phase-1 / extra-reps parallel context inflation and therefore run all repetitions 1..reps strictly solo on one pinned quiet physical core in Phase 2 (v3.0.8).
+  (def solo-rss-compile-ids () -> (list str) (list "pc_lib_os"))
   ;; Loop of split-solo-rss-compiles: preserves original order in both partitions in a single O(n) pass.
   (def- split-solo-rss-loop ((cs (list any)) (sids (list str)) (par (list any)) (solo (list any))) -> (vec any)
-    (if (null cs)
-      (vec (reverse par) (reverse solo))
-      (let ((c (car cs)))
-        (if (member-str (at c 0) sids)
-          (split-solo-rss-loop (cdr cs) sids par (cons c solo))
+    (if (null cs) (vec (reverse par) (reverse solo)) (let ((c (car cs))) (if (member-str (at c 0) sids) (split-solo-rss-loop (cdr cs) sids par (cons c solo))
           (split-solo-rss-loop (cdr cs) sids (cons c par) solo)))))
-
   ;; Partitions compile catalog entries into #(parallel-compiles solo-rss-compiles) with zero overlap.
-  (def split-solo-rss-compiles ((cs (list any))) -> (vec any)
-    (split-solo-rss-loop cs (solo-rss-compile-ids) nil nil))
-
+  (def split-solo-rss-compiles ((cs (list any))) -> (vec any) (split-solo-rss-loop cs (solo-rss-compile-ids) nil nil))
   ;; Repetition ceiling for a solo RSS compile entry (full1/heavy1 drops to 1 when maxrss is unavailable).
   (def solo-rss-rep-limit ((cfg any) (c (vec any)) (max-rep i64)) -> i64
-    (if (and (or (equal (at c 1) "full1") (equal (at c 1) "heavy1")) (not (rss-ok-p cfg)))
-      1
-      max-rep))
-
-  ;; Single-source O(1) output artifact path for compile catalog entry (rep 1 has no .r1 suffix, matching
-  ;; Phase-3 size/format consumers; reps >= 2 carry .r<rep> suffix). Shared with check_perf_guard:compile-out.
+    (if (and (or (equal (at c 1) "full1") (equal (at c 1) "heavy1")) (not (rss-ok-p cfg))) 1 max-rep))
+  ;; Single-source O(1) output artifact path for compile catalog entry (rep 1 has no .r1 suffix, matching Phase-3 size/format consumers; reps >= 2 carry .r<rep> suffix). Shared with check_perf_guard:compile-out.
   (def compile-out-path ((work str) (id str) (rep i64) (kind str) (target str)) -> str
-    (cat work "/" id (if (fx= rep 1) "" (cat ".r" (str rep)))
-         (cond
-           ((equal kind "elf") ".elf")
-           ((s/starts-with target "wasm32") ".wasm")
-           ((s/contains target "windows") ".obj")
-           (t ".o"))))
-
-  ;; True when baseline base-m is compatible with cfg's pc_lib_os RSS measurement mode.
-  ;; Rejects legacy/parallel baselines ONLY when the current run will actually collect mem.pc_lib_os.max_rss_kb
-  ;; (rss-ok-p is true and pc_lib_os is selected in cfg["compiles"]), allowing non-RSS runs on no-CC hosts.
-  (def- has-compile-id-p ((cs (list any)) (id str)) -> bool
-    (cond
-      ((null cs) nil)
-      ((equal (at (car cs) 0) id) t)
-      (t (has-compile-id-p (cdr cs) id))))
-
-  (def baseline-pc-lib-os-compat-p ((cfg any) (base-m any)) -> bool
-    (if (and (mapp base-m)
-             (rss-ok-p cfg)
-             (has base-m "mem.pc_lib_os.max_rss_kb")
-             (has-compile-id-p (get cfg "compiles") "pc_lib_os"))
-      (and (has base-m "__pc_lib_os_rss_solo__") (not (null (get base-m "__pc_lib_os_rss_solo__"))))
-      t))
-
+    (cat work "/" id (if (fx= rep 1) "" (cat ".r" (str rep))) (cond ((equal kind "elf") ".elf") ((s/starts-with target "wasm32") ".wasm")
+           ((s/contains target "windows") ".obj") (t ".o"))))
+  ;; True when baseline base-m is compatible with cfg's pc_lib_os RSS measurement mode. Rejects legacy/parallel baselines ONLY when the current run will actually collect mem.pc_lib_os.max_rss_kb (rss-ok-p is true and pc_lib_os is selected in cfg["compiles"]), allowing non-RSS runs on no-CC hosts.
+  (def- has-compile-id-p ((cs (list any)) (id str)) -> bool (cond ((null cs) nil) ((equal (at (car cs) 0) id) t) (t (has-compile-id-p (cdr cs) id))))
+  ;; True when baseline pc_lib_os_rss_solo mode is compatible with current cfg run.
+  (def baseline-pc-lib-os-compat-p ((cfg any) (base-m any)) -> bool (if (and (mapp base-m) (rss-ok-p cfg) (has base-m "mem.pc_lib_os.max_rss_kb")
+             (has-compile-id-p (get cfg "compiles") "pc_lib_os")) (and (has base-m "__pc_lib_os_rss_solo__") (not (null (get base-m "__pc_lib_os_rss_solo__")))) t))
   ;; Derives the O(1) output artifact path directly from catalog entry c without rescanning compile-catalog.
-  (def- solo-compile-out ((cfg any) (c (vec any)) (rep i64)) -> str
-    (compile-out-path (get cfg "work") (at c 0) rep (at c 5) (at c 4)))
-
+  (def- solo-compile-out ((cfg any) (c (vec any)) (rep i64)) -> str (compile-out-path (get cfg "work") (at c 0) rep (at c 5) (at c 4)))
   ;; Builds the cold compile argv for catalog entry c writing to out (honoring read-only --awfy-dir / --mini-file).
-  (def- solo-compile-argv ((cfg any) (c (vec any)) (out str)) -> (list str)
-    (let* ((ad (if (stringp (get cfg "awfy-dir")) (get cfg "awfy-dir") ""))
-           (mf (if (stringp (get cfg "mini-file")) (get cfg "mini-file") ""))
-           (src (remap-mini-path mf (remap-awfy-path ad (at c 2)))))
+  (def- solo-compile-argv ((cfg any) (c (vec any)) (out str)) -> (list str) (let* ((ad (if (stringp (get cfg "awfy-dir")) (get cfg "awfy-dir") ""))
+           (mf (if (stringp (get cfg "mini-file")) (get cfg "mini-file") "")) (src (remap-mini-path mf (remap-awfy-path ad (at c 2)))))
       (append (list (get cfg "alien") "--no-macro-cache" "--file" src (at c 3) "--target" (at c 4))
               (append (at c 6) (list (if (equal (at c 5) "elf") "--out-elf" "--out-obj") out)))))
-
   ;; Formats integer list xs as comma-separated values (e.g. "84100, 84100, 85428").
-  (def- fmt-int-csv-m ((xs (list i64)) (acc str)) -> str
-    (if (null xs)
-      acc
-      (fmt-int-csv-m (cdr xs) (cat acc (if (equal acc "") "" ", ") (str (car xs))))))
-
-  ;; Absorbs one completed solo RSS compile repetition: returns #(st1 ok-bool) in O(1) without scanning errors.
-  ;; Validates rc, non-empty output, rep-1 byte-for-byte identity, complete 4-counter PMU, and strict positive RSS.
+  (def- fmt-int-csv-m ((xs (list i64)) (acc str)) -> str (if (null xs) acc (fmt-int-csv-m (cdr xs) (cat acc (if (equal acc "") "" ", ") (str (car xs))))))
+  ;; Absorbs one completed solo RSS compile repetition: returns #(st1 ok-bool) in O(1) without scanning errors. Validates rc, non-empty output, rep-1 byte-for-byte identity, complete 4-counter PMU, and strict positive RSS.
   (def- absorb-solo-rss-one ((cfg any) (st any) (c (vec any)) (r any) (rep i64)) -> (vec any) (!fs-ro !try)
-    (let* ((id (at c 0))
-           (tid (cat "c:" id ":" (str rep)))
-           (out (solo-compile-out cfg c rep))
-           (out1 (solo-compile-out cfg c 1))
-           (pf (perf-file cfg tid))
-           (pp (if (and (get cfg "perf") (sh/file-p pf)) (parse-perf-v3 (read-file-or-empty pf)) (vec -1 -1 -1 -1 -1)))
-           (nf (ns-file cfg tid))
+    (let* ((id (at c 0)) (tid (cat "c:" id ":" (str rep))) (out (solo-compile-out cfg c rep)) (out1 (solo-compile-out cfg c 1)) (pf (perf-file cfg tid))
+           (pp (if (and (get cfg "perf") (sh/file-p pf)) (parse-perf-v3 (read-file-or-empty pf)) (vec -1 -1 -1 -1 -1))) (nf (ns-file cfg tid))
            (ns (if (sh/file-p nf) (at (scan-uint (s/trim (read-file-or-empty nf)) 0 0 0) 0) 0))
-           (us0 (cond ((fx>= (at pp 4) 50) (at pp 4)) ((fx>= ns 50000) (fx/ ns 1000)) (t (fx* (at r 4) 1000))))
-           (us (if (fx>= us0 50) us0 -1))
-           (pfx (cat "compile." id)))
-      (cond
-        ((null r) (vec (add-err st (cat "compile " id " rep " (str rep) ": no result")) nil))
-        ((not (fx= (at r 1) 0))
-         (vec (add-err st (cat "compile " id " failed rc=" (str (at r 1)) ": " (tail-text (at r 3)))) nil))
-        ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
-         (vec (add-err st (cat "compile " id " exited 0 without writing " out)) nil))
-        ((and (fx> rep 1) (or (not (sh/file-p out1)) (fx<= (sh/file-size out1) 0)))
-         (vec (add-err st (cat "compile " id ": repetition 1 output missing for comparison")) nil))
-        ((and (fx> rep 1) (not (sh/files-equal-p out out1)))
-         (vec (add-err st (cat "compile " id ": repetition " (str rep) " output differs from rep 1")) nil))
-        (t (let* ((pmu-err (cond
-                             ((not (get cfg "perf")) "")
-                             ((fx<= (at pp 0) 0) (cat pfx ": perf produced no instruction count (" tid ")"))
-                             ((not (perf-sample-ok-p cfg pp))
-                              (cat pfx ": perf produced incomplete 4-counter PMU sample (" tid ")"))
-                             (t "")))
-                  (st1 (if (equal pmu-err "") st (add-err st pmu-err)))
-                  (sm0 (get st1 "samples"))
-                  (s1 (add-sample sm0 (cat pfx ".insns") (if (fx> (at pp 0) 0) (at pp 0) -1)))
+           (us0 (cond ((fx>= (at pp 4) 50) (at pp 4)) ((fx>= ns 50000) (fx/ ns 1000)) (t (fx* (at r 4) 1000)))) (us (if (fx>= us0 50) us0 -1))
+           (pfx (cat "compile." id))) (cond ((null r) (vec (add-err st (cat "compile " id " rep " (str rep) ": no result")) nil)) ((not (fx= (at r 1) 0))
+         (vec (add-err st (cat "compile " id " failed rc=" (str (at r 1)) ": " (tail-text (at r 3)))) nil)) ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
+         (vec (add-err st (cat "compile " id " exited 0 without writing " out)) nil)) ((and (fx> rep 1) (or (not (sh/file-p out1)) (fx<= (sh/file-size out1) 0)))
+         (vec (add-err st (cat "compile " id ": repetition 1 output missing for comparison")) nil)) ((and (fx> rep 1) (not (sh/files-equal-p out out1)))
+         (vec (add-err st (cat "compile " id ": repetition " (str rep) " output differs from rep 1")) nil)) (t (let* ((pmu-err (cond ((not (get cfg "perf")) "")
+                             ((fx<= (at pp 0) 0) (cat pfx ": perf produced no instruction count (" tid ")")) ((not (perf-sample-ok-p cfg pp))
+                              (cat pfx ": perf produced incomplete 4-counter PMU sample (" tid ")")) (t ""))) (st1 (if (equal pmu-err "") st (add-err st pmu-err)))
+                  (sm0 (get st1 "samples")) (s1 (add-sample sm0 (cat pfx ".insns") (if (fx> (at pp 0) 0) (at pp 0) -1)))
                   (s2 (if (and (get cfg "perf") (get cfg "perf-full"))
                         (add-sample (add-sample (add-sample s1 (cat pfx ".cycles") (if (fx> (at pp 1) 0) (at pp 1) -1))
-                                                (cat pfx ".branches") (if (fx> (at pp 2) 0) (at pp 2) -1))
-                                    (cat pfx ".branch_misses") (at pp 3))
-                        s1))
+                                                (cat pfx ".branches") (if (fx> (at pp 2) 0) (at pp 2) -1)) (cat pfx ".branch_misses") (at pp 3)) s1))
                   (st2 (put st1 "samples" (add-sample s2 (cat pfx ".wall_us") us))))
-             (if (rss-ok-p cfg)
-               (let ((kb (parse-rss-kb (read-file-or-empty (rss-file cfg tid)))))
-                 (if (fx> kb 0)
-                   (vec (put st2 "samples" (add-sample (get st2 "samples") (cat "mem." id ".max_rss_kb") kb))
-                        (equal pmu-err ""))
-                   (vec (add-err st2 (cat "mem." id ": no peak RSS recorded")) nil)))
-               (vec st2 (equal pmu-err ""))))))))
-
-  ;; Runs repetitions rep..end-rep of one solo RSS compile strictly 1-at-a-time pinned on one quiet physical core.
-  ;; Fails closed if maxrss is active without CPU pinning; catches execution throws via xa-try; stops immediately
-  ;; in O(1) after any repetition that fails validation (rc!=0, empty output, bad RSS/PMU, SHA mismatch).
+             (if (rss-ok-p cfg) (let ((kb (parse-rss-kb (read-file-or-empty (rss-file cfg tid))))) (if (fx> kb 0)
+                   (vec (put st2 "samples" (add-sample (get st2 "samples") (cat "mem." id ".max_rss_kb") kb)) (equal pmu-err ""))
+                   (vec (add-err st2 (cat "mem." id ": no peak RSS recorded")) nil))) (vec st2 (equal pmu-err ""))))))))
+  ;; Runs repetitions rep..end-rep of one solo RSS compile strictly 1-at-a-time pinned on one quiet physical core. Fails closed if maxrss is active without CPU pinning; catches execution throws via xa-try; stops immediately in O(1) after any repetition that fails validation (rc!=0, empty output, bad RSS/PMU, SHA mismatch).
   (def- run-solo-rss-one ((cfg any) (st any) (c (vec any)) (rep i64) (end-rep i64)) -> any (!io !fs-ro !exec !try)
-    (cond
-      ((fx> rep end-rep) st)
-      ((and (rss-ok-p cfg) (not (stage2-pin-ready-p cfg)))
+    (cond ((fx> rep end-rep) st) ((and (rss-ok-p cfg) (not (stage2-pin-ready-p cfg)))
        (add-err st (cat "solo RSS " (at c 0) ": requires taskset and an allowed physical CPU for pinned solo measurement")))
-      (t (let* ((id (at c 0))
-                (tid (cat "c:" id ":" (str rep)))
-                (out (solo-compile-out cfg c rep))
+      (t (let* ((id (at c 0)) (tid (cat "c:" id ":" (str rep))) (out (solo-compile-out cfg c rep))
                 (tk (vec 1 tid (solo-compile-argv cfg c out) (single-compile-env) (get cfg "root") t t
-                         (if (rss-ok-p cfg) (rss-file cfg tid) "") (perf-file cfg tid) (ns-file cfg tid)))
-                (tr (xa-try (lambda () -> any (run-solo-task cfg tk))))
-                (r (if (eq (at tr 0) 'ok) (at tr 1) (vec tid 1 "" (str (at tr 1)) 0)))
-                (ar (absorb-solo-rss-one cfg st c r rep)))
-           (if (not (at ar 1))
-             (at ar 0)
-             (run-solo-rss-one cfg (at ar 0) c (fx+ rep 1) end-rep))))))
-
-  ;; Runs all selected solo RSS compiles (v3.0.8: pc_lib_os) strictly solo in Phase 2 (single production path
-  ;; shared with selftest), logging chronological per-rep KiB on [INFO] solo RSS <id> when start-rep == 1.
+                         (if (rss-ok-p cfg) (rss-file cfg tid) "") (perf-file cfg tid) (ns-file cfg tid))) (tr (xa-try (lambda () -> any (run-solo-task cfg tk))))
+                (r (if (eq (at tr 0) 'ok) (at tr 1) (vec tid 1 "" (str (at tr 1)) 0))) (ar (absorb-solo-rss-one cfg st c r rep)))
+           (if (not (at ar 1)) (at ar 0) (run-solo-rss-one cfg (at ar 0) c (fx+ rep 1) end-rep))))))
+  ;; Runs all selected solo RSS compiles (v3.0.8: pc_lib_os) strictly solo in Phase 2 (single production path shared with selftest), logging chronological per-rep KiB on [INFO] solo RSS <id> when start-rep == 1.
   (def run-and-absorb-solo-rss ((cfg any) (st any) (cs (list any)) (start-rep i64) (max-rep i64)) -> any (!io !fs-ro !exec !try)
-    (if (null cs)
-      st
-      (let* ((c (car cs))
-             (id (at c 0))
-             (end-rep (solo-rss-rep-limit cfg c max-rep))
+    (if (null cs) st (let* ((c (car cs)) (id (at c 0)) (end-rep (solo-rss-rep-limit cfg c max-rep))
              (st1 (if (fx<= start-rep end-rep) (run-solo-rss-one cfg st c start-rep end-rep) st))
-             (raw-rs (if (fx= start-rep 1) (get (get st1 "samples") (cat "mem." id ".max_rss_kb")) nil))
-             (st2 (if (pairp raw-rs)
-                    (put st1 "notes"
-                         (cons (cat "solo RSS " id " (reps: " (fmt-int-csv-m (reverse raw-rs) "") " KiB)")
-                               (get st1 "notes")))
-                    st1)))
+             (raw-rs (if (fx= start-rep 1) (get (get st1 "samples") (cat "mem." id ".max_rss_kb")) nil)) (st2 (if (pairp raw-rs) (put st1 "notes"
+                         (cons (cat "solo RSS " id " (reps: " (fmt-int-csv-m (reverse raw-rs) "") " KiB)") (get st1 "notes"))) st1)))
         (run-and-absorb-solo-rss cfg st2 (cdr cs) start-rep max-rep))))
-
-  ;; True when cfg is eligible for the quiet 3-core stage2_self fast path:
-  ;; budgeted host (stage2-rss-budget > 0), normal run (neither --ratchet, --baseline, nor --stage2-solo),
-  ;; >= 32 GiB headroom (p1-par-rss), maxrss active (3 reps), taskset available, and >= 3 distinct physical CPUs.
-  (def stage2-use-3core-p ((cfg any)) -> bool
-    (let ((bud (if (fixnump (get cfg "stage2-rss-budget")) (get cfg "stage2-rss-budget") -1)))
-      (and (stage2-pin-ready-p cfg)
-           (fx> bud 0)
-           (not (get cfg "ratchet"))
-           (not (get cfg "has-baseline"))
-           (not (get cfg "stage2-solo"))
-           (get cfg "p1-par-rss")
-           (fx>= (stage2-rep-count cfg) 3)
-           (fx>= (len (get cfg "cpus")) 3)
-           (all-fixnums-p (take-n (get cfg "cpus") 3 nil)))))
-
-  ;; True when a 3-core stage2_self RSS median requires strict solo re-confirmation:
-  ;; unbudgeted (bud <= 0), would FAIL (> limit), or IMPROVED beyond the RSS ratchet floor (< tight).
-  (def stage2-needs-solo-confirm-p ((cfg any) (rss-med i64)) -> bool
-    (let ((bud (if (fixnump (get cfg "stage2-rss-budget")) (get cfg "stage2-rss-budget") -1))
+  ;; True when cfg is eligible for the quiet 3-core stage2_self fast path: budgeted host (stage2-rss-budget > 0), normal run (neither --ratchet, --baseline, nor --stage2-solo), >= 32 GiB headroom (p1-par-rss), maxrss active (3 reps), taskset available, and >= 3 distinct physical CPUs.
+  (def stage2-use-3core-p ((cfg any)) -> bool (let ((bud (if (fixnump (get cfg "stage2-rss-budget")) (get cfg "stage2-rss-budget") -1)))
+      (and (stage2-pin-ready-p cfg) (fx> bud 0) (not (get cfg "ratchet")) (not (get cfg "has-baseline")) (not (get cfg "stage2-solo")) (get cfg "p1-par-rss")
+           (fx>= (stage2-rep-count cfg) 3) (fx>= (len (get cfg "cpus")) 3) (all-fixnums-p (take-n (get cfg "cpus") 3 nil)))))
+  ;; True when a 3-core stage2_self RSS median requires strict solo re-confirmation: unbudgeted (bud <= 0), would FAIL (> limit), or IMPROVED beyond the RSS ratchet floor (< tight).
+  (def stage2-needs-solo-confirm-p ((cfg any) (rss-med i64)) -> bool (let ((bud (if (fixnump (get cfg "stage2-rss-budget")) (get cfg "stage2-rss-budget") -1))
           (lim (if (fixnump (get cfg "stage2-rss-limit")) (get cfg "stage2-rss-limit") -1))
           (tight (if (fixnump (get cfg "stage2-rss-tight")) (get cfg "stage2-rss-tight") -1)))
       (or (fx<= bud 0) (fx<= lim 0) (fx<= rss-med 0) (fx> rss-med lim) (fx< rss-med tight))))
-
-  ;; True only when sys-lstat confirms path p does not exist (ENOENT -> nil); returns nil (fail-closed)
-  ;; if p exists as a file, dir, or dangling symlink, or if sys-lstat raises an error (e.g. EACCES).
-  (def path-absent-p ((p str)) -> bool (!fs-ro !try)
-    (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
-      (and (eq (at tr 0) 'ok) (null (at tr 1)))))
-
+  ;; True only when sys-lstat confirms path p does not exist (ENOENT -> nil); returns nil (fail-closed) if p exists as a file, dir, or dangling symlink, or if sys-lstat raises an error (e.g. EACCES).
+  (def path-absent-p ((p str)) -> bool (!fs-ro !try) (let ((tr (xa-try (lambda () -> any (sys-lstat p))))) (and (eq (at tr 0) 'ok) (null (at tr 1)))))
   ;; True only when sys-lstat confirms path p is a real non-symlink directory (S_IFMT == S_IFDIR).
-  (def- real-dir-p ((p str)) -> bool (!fs-ro !try)
-    (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+  (def- real-dir-p ((p str)) -> bool (!fs-ro !try) (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
       (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (fxand (nth 2 (at tr 1)) 61440) 16384))))
-
   ;; True only when sys-lstat confirms path p is a real regular non-symlink file (S_IFMT == S_IFREG).
-  (def- real-file-p ((p str)) -> bool (!fs-ro !try)
-    (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+  (def- real-file-p ((p str)) -> bool (!fs-ro !try) (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
       (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (fxand (nth 2 (at tr 1)) 61440) 32768))))
-
   ;; Exact canonical list of the 12 vendored AWFY filenames used by Perf-Guard (no prefix-globbing or traversal).
-  (def canonical-awfy-files () -> (list str)
-    (list "Bounce.aln" "DeltaBlue.aln" "List.aln" "Mandelbrot.aln" "NBody.aln" "Permute.aln"
+  (def canonical-awfy-files () -> (list str) (list "Bounce.aln" "DeltaBlue.aln" "List.aln" "Mandelbrot.aln" "NBody.aln" "Permute.aln"
           "Queens.aln" "Richards.aln" "Sieve.aln" "Storage.aln" "StorageArena.aln" "Towers.aln"))
-
   ;; Copies verified regular non-symlink canonical AWFY files from src-dir into dst-dir checking exact SHA-256.
   (def- stage-awfy-files-loop ((names (list str)) (src-dir str) (dst-dir str) (exp-shas any)) -> bool (!fs-ro !fs !try)
-    (cond
-      ((null names) t)
-      ((let* ((n (car names))
-              (sp (cat src-dir "/" n))
-              (dp (cat dst-dir "/" n))
-              (want (get exp-shas n)))
-         (and (stringp want) (real-file-p sp)
-              (let ((rt (xa-try (lambda () -> str (read-file sp)))))
-                (and (eq (at rt 0) 'ok)
-                     (equal (s/bytes-to-hex (sha256 (at rt 1))) want)
-                     (let ((wt (xa-try (lambda () -> any (sh/write-atomic dp (at rt 1) nil)))))
-                       (and (eq (at wt 0) 'ok) (not (null (at wt 1)))))))))
-       (stage-awfy-files-loop (cdr names) src-dir dst-dir exp-shas))
-      (t nil)))
-
-  ;; Stages all 11 canonical AWFY files from <root>/bench/perf_guard/awfy into private dst-dir (read-only wrt
-  ;; moving git bisect checkouts), verifying via sys-lstat that parents are real dirs, every file is a real
-  ;; non-symlink regular file, and every SHA-256 matches exp-shas (ignoring any alias/traversal keys).
+    (cond ((null names) t) ((let* ((n (car names)) (sp (cat src-dir "/" n)) (dp (cat dst-dir "/" n)) (want (get exp-shas n)))
+         (and (stringp want) (real-file-p sp) (let ((rt (xa-try (lambda () -> str (read-file sp)))))
+                (and (eq (at rt 0) 'ok) (equal (s/bytes-to-hex (sha256 (at rt 1))) want) (let ((wt (xa-try (lambda () -> any (sh/write-atomic dp (at rt 1) nil)))))
+                       (and (eq (at wt 0) 'ok) (not (null (at wt 1))))))))) (stage-awfy-files-loop (cdr names) src-dir dst-dir exp-shas)) (t nil)))
+  ;; Stages all 11 canonical AWFY files from <root>/bench/perf_guard/awfy into private dst-dir (read-only wrt moving git bisect checkouts), verifying via sys-lstat that parents are real dirs, every file is a real non-symlink regular file, and every SHA-256 matches exp-shas (ignoring any alias/traversal keys).
   (def bisect-stage-awfy ((root str) (dst-dir str) (exp-shas any)) -> bool (!io !fs-ro !fs !exec !try)
-    (let* ((b-dir (cat root "/bench"))
-           (pg-dir (cat b-dir "/perf_guard"))
-           (src-dir (cat pg-dir "/awfy"))
-           (canon (canonical-awfy-files)))
-      (and (mapp exp-shas)
-           (real-dir-p b-dir) (real-dir-p pg-dir) (real-dir-p src-dir)
-           (let ((mk (xa-try (lambda () -> any (sh/exec-cmd (list "mkdir" dst-dir) "")))))
-             (and (eq (at mk 0) 'ok) (fx= (at (at mk 1) 0) 0)))
+    (let* ((b-dir (cat root "/bench")) (pg-dir (cat b-dir "/perf_guard")) (src-dir (cat pg-dir "/awfy")) (canon (canonical-awfy-files)))
+      (and (mapp exp-shas) (real-dir-p b-dir) (real-dir-p pg-dir) (real-dir-p src-dir)
+           (let ((mk (xa-try (lambda () -> any (sh/exec-cmd (list "mkdir" dst-dir) ""))))) (and (eq (at mk 0) 'ok) (fx= (at (at mk 1) 0) 0)))
            (stage-awfy-files-loop canon src-dir dst-dir exp-shas))))
-
-  ;; Stages one verified regular non-symlink file from <root>/bench/perf_guard/<name> into dst-path,
-  ;; verifying via sys-lstat that parent dirs are real dirs, file is S_IFREG, and SHA-256 matches want-sha.
+  ;; Stages one verified regular non-symlink file from <root>/bench/perf_guard/<name> into dst-path, verifying via sys-lstat that parent dirs are real dirs, file is S_IFREG, and SHA-256 matches want-sha.
   (def bisect-stage-file ((root str) (name str) (dst-path str) (want-sha str)) -> bool (!fs-ro !fs !try)
-    (let* ((b-dir (cat root "/bench"))
-           (pg-dir (cat b-dir "/perf_guard"))
-           (sp (cat pg-dir "/" name)))
-      (and (stringp want-sha) (fx= (len want-sha) 64)
-           (not (s/contains name "/")) (not (equal name "")) (not (equal name ".")) (not (equal name ".."))
-           (real-dir-p b-dir) (real-dir-p pg-dir) (real-file-p sp)
-           (let ((rt (xa-try (lambda () -> str (read-file sp)))))
-             (and (eq (at rt 0) 'ok)
-                  (equal (s/bytes-to-hex (sha256 (at rt 1))) want-sha)
-                  (let ((wt (xa-try (lambda () -> any (sh/write-atomic dst-path (at rt 1) nil)))))
-                    (and (eq (at wt 0) 'ok) (not (null (at wt 1))))))))))
-
+    (let* ((b-dir (cat root "/bench")) (pg-dir (cat b-dir "/perf_guard")) (sp (cat pg-dir "/" name))) (and (stringp want-sha) (fx= (len want-sha) 64)
+           (not (s/contains name "/")) (not (equal name "")) (not (equal name ".")) (not (equal name "..")) (real-dir-p b-dir) (real-dir-p pg-dir) (real-file-p sp)
+           (let ((rt (xa-try (lambda () -> str (read-file sp))))) (and (eq (at rt 0) 'ok) (equal (s/bytes-to-hex (sha256 (at rt 1))) want-sha)
+                  (let ((wt (xa-try (lambda () -> any (sh/write-atomic dst-path (at rt 1) nil))))) (and (eq (at wt 0) 'ok) (not (null (at wt 1))))))))))
   ;; Pure read-only path remap for --mini-file: rewrites bench/perf_guard/mini_alien.aln to mini-file.
-  (def remap-mini-path ((mini-file str) (p str)) -> str
-    (if (and (not (equal mini-file "")) (equal p "bench/perf_guard/mini_alien.aln"))
-      mini-file
-      p))
-
-  ;; Pure read-only path remap for --awfy-dir: rewrites bench/perf_guard/awfy/<name>,
-  ;; @ROOT@/bench/perf_guard/awfy/<name>, and <root>/bench/perf_guard/awfy/<name> to <awfy-dir>/<name>
-  ;; AFTER placeholder substitution so @REP@/@WORK@/@ROOT@ inside awfy-dir are never expanded.
-  (def remap-awfy-path ((awfy-dir str) (p str)) -> str
-    (cond
-      ((equal awfy-dir "") p)
-      ((s/starts-with p "bench/perf_guard/awfy/")
-       (cat awfy-dir "/" (sub p 22 (len p))))
-      ((s/starts-with p "@ROOT@/bench/perf_guard/awfy/")
-       (cat awfy-dir "/" (sub p 29 (len p))))
-      (t p)))
-
+  (def remap-mini-path ((mini-file str) (p str)) -> str (if (and (not (equal mini-file "")) (equal p "bench/perf_guard/mini_alien.aln")) mini-file p))
+  ;; Pure read-only path remap for --awfy-dir: rewrites bench/perf_guard/awfy/<name>, @ROOT@/bench/perf_guard/awfy/<name>, and <root>/bench/perf_guard/awfy/<name> to <awfy-dir>/<name> AFTER placeholder substitution so @REP@/@WORK@/@ROOT@ inside awfy-dir are never expanded.
+  (def remap-awfy-path ((awfy-dir str) (p str)) -> str (cond ((equal awfy-dir "") p)
+      ((s/starts-with p "bench/perf_guard/awfy/") (cat awfy-dir "/" (sub p 22 (len p))))
+      ((s/starts-with p "@ROOT@/bench/perf_guard/awfy/") (cat awfy-dir "/" (sub p 29 (len p)))) (t p)))
   ;; Remaps one already-substituted runtime argument against root + awfy-dir (preserving literal @REP@ in awfy-dir).
-  (def- remap-awfy-arg ((awfy-dir str) (root str) (p str)) -> str
-    (let ((rpfx (cat root "/bench/perf_guard/awfy/")))
-      (if (and (not (equal awfy-dir "")) (not (equal root "")) (s/starts-with p rpfx))
-        (cat awfy-dir "/" (sub p (len rpfx) (len p)))
-        (remap-awfy-path awfy-dir p))))
-
+  (def- remap-awfy-arg ((awfy-dir str) (root str) (p str)) -> str (let ((rpfx (cat root "/bench/perf_guard/awfy/")))
+      (if (and (not (equal awfy-dir "")) (not (equal root "")) (s/starts-with p rpfx)) (cat awfy-dir "/" (sub p (len rpfx) (len p))) (remap-awfy-path awfy-dir p))))
   ;; Maps remap-awfy-arg over an already-substituted runtime tool argument list (e.g. ir_verify_richards).
-  (def remap-awfy-args ((awfy-dir str) (root str) (args (list str))) -> (list str)
-    (if (or (equal awfy-dir "") (null args))
-      args
+  (def remap-awfy-args ((awfy-dir str) (root str) (args (list str))) -> (list str) (if (or (equal awfy-dir "") (null args)) args
       (cons (remap-awfy-arg awfy-dir root (car args)) (remap-awfy-args awfy-dir root (cdr args)))))
-
-  ;; Absorbs one completed stage2_self repetition: validates rc, non-empty output, byte-for-byte identity
-  ;; vs rep 1, complete PMU telemetry, and strict RSS. Records full PMU+wall+RSS for reps 1..3 and RSS-only
-  ;; for adaptive bimodal expansion reps 4..5 so reps 4..5 can never mask a 3-rep deterministic PMU failure.
+  ;; Absorbs one completed stage2_self repetition: validates rc, non-empty output, byte-for-byte identity vs rep 1, complete PMU telemetry, and strict RSS. Records full PMU+wall+RSS for reps 1..3 and RSS-only for adaptive bimodal expansion reps 4..5 so reps 4..5 can never mask a 3-rep deterministic PMU failure.
   (def- absorb-stage2-one ((cfg any) (st any) (res any) (rep i64)) -> any (!fs-ro !try)
-    (let* ((tid (cat "c:stage2_self:" (str rep)))
-           (r (get res tid))
-           (out (stage2-out-path cfg rep))
-           (out1p (stage2-out-path cfg 1))
-           (pf (perf-file cfg tid))
-           (pp (if (and (get cfg "perf") (sh/file-p pf)) (parse-perf-v3 (read-file-or-empty pf)) (vec -1 -1 -1 -1 -1)))
-           (nf (ns-file cfg tid))
+    (let* ((tid (cat "c:stage2_self:" (str rep))) (r (get res tid)) (out (stage2-out-path cfg rep)) (out1p (stage2-out-path cfg 1)) (pf (perf-file cfg tid))
+           (pp (if (and (get cfg "perf") (sh/file-p pf)) (parse-perf-v3 (read-file-or-empty pf)) (vec -1 -1 -1 -1 -1))) (nf (ns-file cfg tid))
            (ns (if (sh/file-p nf) (at (scan-uint (s/trim (read-file-or-empty nf)) 0 0 0) 0) 0))
-           (us0 (cond ((fx>= (at pp 4) 50) (at pp 4)) ((fx>= ns 50000) (fx/ ns 1000)) (t (fx* (at r 4) 1000))))
-           (us (if (fx>= us0 50) us0 -1)))
-      (cond
-        ((null r) (add-err st (cat "compile stage2_self rep " (str rep) ": no result")))
-        ((not (fx= (at r 1) 0))
-         (add-err st (cat "compile stage2_self failed rc=" (str (at r 1)) ": " (tail-text (at r 3)))))
-        ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
-         (add-err st (cat "compile stage2_self exited 0 without writing " out)))
-        ((and (fx> rep 1) (or (not (sh/file-p out1p)) (fx<= (sh/file-size out1p) 0)))
-         (add-err st "compile stage2_self: repetition 1 output missing for comparison"))
-        ((and (fx> rep 1) (not (sh/files-equal-p out out1p)))
-         (add-err st (cat "compile stage2_self: repetition " (str rep) " output differs from rep 1")))
-        (t (let* ((st1 (cond
-                         ((not (get cfg "perf")) st)
-                         ((fx<= (at pp 0) 0) (add-err st (cat "compile.stage2_self: perf produced no instruction count (" tid ")")))
-                         ((not (perf-sample-ok-p cfg pp))
-                          (add-err st (cat "compile.stage2_self: perf produced incomplete 4-counter PMU sample (" tid ")")))
-                         (t st)))
-                  (sm0 (get st1 "samples"))
-                  (sm1 (if (fx> rep 3)
-                         sm0
-                         (let* ((s1 (add-sample sm0 "compile.stage2_self.insns" (if (fx> (at pp 0) 0) (at pp 0) -1)))
-                                (s2 (if (and (get cfg "perf") (get cfg "perf-full"))
-                                      (add-sample (add-sample (add-sample s1 "compile.stage2_self.cycles"
-                                                                          (if (fx> (at pp 1) 0) (at pp 1) -1))
-                                                              "compile.stage2_self.branches"
-                                                              (if (fx> (at pp 2) 0) (at pp 2) -1))
-                                                  "compile.stage2_self.branch_misses" (at pp 3))
-                                      s1)))
-                           (add-sample s2 "compile.stage2_self.wall_us" us))))
-                  (st2 (put st1 "samples" sm1)))
-             (if (rss-ok-p cfg)
-               (let ((kb (parse-rss-kb (read-file-or-empty (rss-file cfg tid)))))
-                 (if (fx> kb 0)
-                   (put st2 "samples" (add-sample (get st2 "samples") "mem.stage2_self.max_rss_kb" kb))
-                   (add-err st2 "mem.stage2_self: no peak RSS recorded")))
+           (us0 (cond ((fx>= (at pp 4) 50) (at pp 4)) ((fx>= ns 50000) (fx/ ns 1000)) (t (fx* (at r 4) 1000)))) (us (if (fx>= us0 50) us0 -1)))
+      (cond ((null r) (add-err st (cat "compile stage2_self rep " (str rep) ": no result"))) ((not (fx= (at r 1) 0))
+         (add-err st (cat "compile stage2_self failed rc=" (str (at r 1)) ": " (tail-text (at r 3))))) ((or (not (sh/file-p out)) (fx<= (sh/file-size out) 0))
+         (add-err st (cat "compile stage2_self exited 0 without writing " out))) ((and (fx> rep 1) (or (not (sh/file-p out1p)) (fx<= (sh/file-size out1p) 0)))
+         (add-err st "compile stage2_self: repetition 1 output missing for comparison")) ((and (fx> rep 1) (not (sh/files-equal-p out out1p)))
+         (add-err st (cat "compile stage2_self: repetition " (str rep) " output differs from rep 1"))) (t (let* ((st1 (cond ((not (get cfg "perf")) st)
+                         ((fx<= (at pp 0) 0) (add-err st (cat "compile.stage2_self: perf produced no instruction count (" tid ")"))) ((not (perf-sample-ok-p cfg pp))
+                          (add-err st (cat "compile.stage2_self: perf produced incomplete 4-counter PMU sample (" tid ")"))) (t st))) (sm0 (get st1 "samples"))
+                  (sm1 (if (fx> rep 3) sm0 (let* ((s1 (add-sample sm0 "compile.stage2_self.insns" (if (fx> (at pp 0) 0) (at pp 0) -1)))
+                                (s2 (if (and (get cfg "perf") (get cfg "perf-full")) (add-sample (add-sample (add-sample s1 "compile.stage2_self.cycles"
+                                                                          (if (fx> (at pp 1) 0) (at pp 1) -1)) "compile.stage2_self.branches"
+                                                              (if (fx> (at pp 2) 0) (at pp 2) -1)) "compile.stage2_self.branch_misses" (at pp 3)) s1)))
+                           (add-sample s2 "compile.stage2_self.wall_us" us)))) (st2 (put st1 "samples" sm1)))
+             (if (rss-ok-p cfg) (let ((kb (parse-rss-kb (read-file-or-empty (rss-file cfg tid))))) (if (fx> kb 0)
+                   (put st2 "samples" (add-sample (get st2 "samples") "mem.stage2_self.max_rss_kb" kb)) (add-err st2 "mem.stage2_self: no peak RSS recorded")))
                st2))))))
-
   ;; Absorbs completed stage2_self repetitions rep..max-rep (single production path shared with selftest).
   (def absorb-stage2-reps ((cfg any) (st any) (res any) (rep i64) (max-rep i64)) -> any (!fs-ro !try)
-    (if (fx> rep max-rep)
-      st
-      (absorb-stage2-reps cfg (absorb-stage2-one cfg st res rep) res (fx+ rep 1) max-rep)))
-
-  ;; Removes stage2_self output and telemetry files for reps rep..max-rep before solo re-confirmation
-  ;; and verifies every path is truly absent via sys-lstat (catching dangling symlinks and EACCES fail-closed).
+    (if (fx> rep max-rep) st (absorb-stage2-reps cfg (absorb-stage2-one cfg st res rep) res (fx+ rep 1) max-rep)))
+  ;; Removes stage2_self output and telemetry files for reps rep..max-rep before solo re-confirmation and verifies every path is truly absent via sys-lstat (catching dangling symlinks and EACCES fail-closed).
   (def clean-stage2-files ((cfg any) (rep i64) (max-rep i64)) -> bool (!io !fs-ro !fs !exec !try)
-    (if (fx> rep max-rep)
-      t
-      (let* ((tid (cat "c:stage2_self:" (str rep)))
-             (out (stage2-out-path cfg rep))
-             (rf (rss-file cfg tid))
-             (pf (perf-file cfg tid))
-             (nf (ns-file cfg tid))
-             (_r (progn (sh/rm-rf out) (sh/rm-rf rf) (sh/rm-rf pf) (sh/rm-rf nf))))
-        (if (and (path-absent-p out) (path-absent-p rf) (path-absent-p pf) (path-absent-p nf))
-          (clean-stage2-files cfg (fx+ rep 1) max-rep)
-          nil))))
-
+    (if (fx> rep max-rep) t (let* ((tid (cat "c:stage2_self:" (str rep))) (out (stage2-out-path cfg rep)) (rf (rss-file cfg tid)) (pf (perf-file cfg tid))
+             (nf (ns-file cfg tid)) (_r (progn (sh/rm-rf out) (sh/rm-rf rf) (sh/rm-rf pf) (sh/rm-rf nf))))
+        (if (and (path-absent-p out) (path-absent-p rf) (path-absent-p pf) (path-absent-p nf)) (clean-stage2-files cfg (fx+ rep 1) max-rep) nil))))
   ;; Validates reps rep..max-rep in a 3-core res map, returning "" if all pass or the first error string.
-  (def- stage2-3core-err ((cfg any) (res any) (rep i64) (max-rep i64)) -> str (!fs-ro !try)
-    (if (fx> rep max-rep)
-      ""
-      (let* ((tid (cat "c:stage2_self:" (str rep)))
-             (r (get res tid))
+  (def- stage2-3core-err ((cfg any) (res any) (rep i64) (max-rep i64)) -> str (!fs-ro !try) (if (fx> rep max-rep) ""
+      (let* ((tid (cat "c:stage2_self:" (str rep))) (r (get res tid))
              (err (if (null r) (cat "compile stage2_self rep " (str rep) ": no result") (stage2-rep-err cfg r rep))))
         (if (equal err "") (stage2-3core-err cfg res (fx+ rep 1) max-rep) err))))
-
   ;; Median of 3 positive i64 values, or -1 if any is <= 0.
-  (def- median3-pos ((a i64) (b i64) (c i64)) -> i64
-    (cond
-      ((or (fx<= a 0) (fx<= b 0) (fx<= c 0)) -1)
-      ((or (and (fx<= a b) (fx<= b c)) (and (fx<= c b) (fx<= b a))) b)
-      ((or (and (fx<= b a) (fx<= a c)) (and (fx<= c a) (fx<= a b))) a)
-      (t c)))
-
+  (def- median3-pos ((a i64) (b i64) (c i64)) -> i64 (cond ((or (fx<= a 0) (fx<= b 0) (fx<= c 0)) -1)
+      ((or (and (fx<= a b) (fx<= b c)) (and (fx<= c b) (fx<= b a))) b) ((or (and (fx<= b a) (fx<= a c)) (and (fx<= c a) (fx<= a b))) a) (t c)))
   ;; Computes the 3-rep median peak RSS in KiB from c_stage2_self_{1,2,3}.rss, or -1 if any is invalid.
-  (def- stage2-3core-rss-median ((cfg any)) -> i64 (!fs-ro !try)
-    (median3-pos (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:1")))
-                 (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:2")))
-                 (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:3")))))
-
-  ;; True when 3-core deterministic PMU samples pass stability (<= 10% insns spread) and budget limits
-  ;; (instructions, and branches when perf-full). Prevents RSS solo-confirm from discarding a deterministic PMU failure.
-  (def- stage2-3core-pmu-det-ok-p ((cfg any)) -> bool (!fs-ro !try)
-    (if (not (get cfg "perf"))
-      t
-      (let* ((p1 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:1"))))
-             (p2 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:2"))))
-             (p3 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:3"))))
-             (is-ok (and (fx> (at p1 0) 0) (fx> (at p2 0) 0) (fx> (at p3 0) 0)
-                         (insns-stable-p (list (at p1 0) (at p2 0) (at p3 0)))))
-             (i-med (median3-pos (at p1 0) (at p2 0) (at p3 0)))
-             (b-med (median3-pos (at p1 2) (at p2 2) (at p3 2)))
-             (i-lim (if (fixnump (get cfg "stage2-insns-limit")) (get cfg "stage2-insns-limit") -1))
+  (def- stage2-3core-rss-median ((cfg any)) -> i64 (!fs-ro !try) (median3-pos (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:1")))
+                 (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:2"))) (parse-rss-kb (read-file-or-empty (rss-file cfg "c:stage2_self:3")))))
+  ;; True when 3-core deterministic PMU samples pass stability (<= 10% insns spread) and budget limits (instructions, and branches when perf-full). Prevents RSS solo-confirm from discarding a deterministic PMU failure.
+  (def- stage2-3core-pmu-det-ok-p ((cfg any)) -> bool (!fs-ro !try) (if (not (get cfg "perf")) t
+      (let* ((p1 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:1")))) (p2 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:2"))))
+             (p3 (parse-perf-v3 (read-file-or-empty (perf-file cfg "c:stage2_self:3")))) (is-ok (and (fx> (at p1 0) 0) (fx> (at p2 0) 0) (fx> (at p3 0) 0)
+                         (insns-stable-p (list (at p1 0) (at p2 0) (at p3 0))))) (i-med (median3-pos (at p1 0) (at p2 0) (at p3 0)))
+             (b-med (median3-pos (at p1 2) (at p2 2) (at p3 2))) (i-lim (if (fixnump (get cfg "stage2-insns-limit")) (get cfg "stage2-insns-limit") -1))
              (b-lim (if (fixnump (get cfg "stage2-branches-limit")) (get cfg "stage2-branches-limit") -1))
              (i-ok (or (fx<= i-lim 0) (and (fx> i-med 0) (fx<= i-med i-lim))))
-             (b-ok (or (not (get cfg "perf-full")) (fx<= b-lim 0) (and (fx> b-med 0) (fx<= b-med b-lim)))))
-        (and is-ok i-ok b-ok))))
-
-  ;; Dedicated stage2_self phase (v3.0.7): returns #(st res-map reps-ran stop-err mode-label prior-3core-rss).
-  ;; Under --ratchet, --baseline, --stage2-solo, unbudgeted host, low RAM, < 3 cores, or no maxrss, runs adaptive
-  ;; 3->5 strict solo ("solo"). Otherwise runs a dedicated quiet 3-core batch; if all 3 reps succeed, match
-  ;; build/alien-compiler (fixed point intact), pass deterministic PMU budgets and <= 10% insns spread, and either
-  ;; the RSS median would FAIL (> limit), beat the ratchet floor (< tight), or the 3-core RSS spread exceeds 10%
-  ;; (max/min > 1.10), verifies lstat cleanup of reps 1..5 (fail-closed) and re-runs adaptive 3->5 solo ("solo-confirm"),
-  ;; preserving prior-3core-rss for diagnostic logging without mixing it into the solo verdict median.
-  (def run-stage2-phase ((cfg any) (st any)) -> (vec any) (!io !fs-ro !fs !exec !actors !try)
-    (cond
-      ((not (get cfg "stage2")) (vec st (make-map) 0 "" "" nil))
-      ((not (stage2-use-3core-p cfg))
-       (let ((sr (run-stage2-solo cfg st)))
-         (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3) "solo" nil)))
-      (t
-       (let* ((c3 (take-n (get cfg "cpus") 3 nil))
-              (cfg3 (put (put cfg "cpus" c3) "jobs" 3))
-              (ts3 (list (stage2-task-spec cfg 1) (stage2-task-spec cfg 2) (stage2-task-spec cfg 3)))
-              (res3 (run-dynamic-pool cfg3 ts3))
-              (err3 (stage2-3core-err cfg res3 1 3)))
-         (if (not (equal err3 ""))
-           (vec st res3 3 err3 "3-core" nil)
-           (let ((fp-ok (sh/files-equal-p (stage2-out-path cfg 1) (get cfg "compiler")))
-                 (pmu-ok (stage2-3core-pmu-det-ok-p cfg))
-                 (med (stage2-3core-rss-median cfg))
-                 (rs3 (stage2-rss-samples cfg 1 3 nil)))
-             (if (and fp-ok pmu-ok
-                      (or (stage2-needs-solo-confirm-p cfg med)
-                          (not (rss-spread-within-p rs3 11 10))))
-               (if (not (clean-stage2-files cfg 1 5))
-                 (let ((cmsg "stage2_self: failed to clean 3-core artifacts before solo confirmation"))
-                   (vec (add-err st cmsg) res3 3 cmsg "3-core" rs3))
-                 (let ((sr (run-stage2-solo cfg st)))
-                   (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3) "solo-confirm" rs3)))
-               (vec st res3 3 "" "3-core" nil))))))))
-
+             (b-ok (or (not (get cfg "perf-full")) (fx<= b-lim 0) (and (fx> b-med 0) (fx<= b-med b-lim))))) (and is-ok i-ok b-ok))))
+  ;; Dedicated stage2_self phase (v3.0.7): returns #(st res-map reps-ran stop-err mode-label prior-3core-rss). Under --ratchet, --baseline, --stage2-solo, unbudgeted host, low RAM, < 3 cores, or no maxrss, runs adaptive 3->5 strict solo ("solo"). Otherwise runs a dedicated quiet 3-core batch; if all 3 reps succeed, match build/alien-compiler (fixed point intact), pass deterministic PMU budgets and <= 10% insns spread, and either the RSS median would FAIL (> limit), beat the ratchet floor (< tight), or the 3-core RSS spread exceeds 10% (max/min > 1.10), verifies lstat cleanup of reps 1..5 (fail-closed) and re-runs adaptive 3->5 solo ("solo-confirm"), preserving prior-3core-rss for diagnostic logging without mixing it into the solo verdict median.
+  (def run-stage2-phase ((cfg any) (st any)) -> (vec any) (!io !fs-ro !fs !exec !actors !try) (cond ((not (get cfg "stage2")) (vec st (make-map) 0 "" "" nil))
+      ((not (stage2-use-3core-p cfg)) (let ((sr (run-stage2-solo cfg st))) (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3) "solo" nil)))
+      (t (let* ((c3 (take-n (get cfg "cpus") 3 nil)) (cfg3 (put (put cfg "cpus" c3) "jobs" 3))
+              (ts3 (list (stage2-task-spec cfg 1) (stage2-task-spec cfg 2) (stage2-task-spec cfg 3))) (res3 (run-dynamic-pool cfg3 ts3))
+              (err3 (stage2-3core-err cfg res3 1 3))) (if (not (equal err3 "")) (vec st res3 3 err3 "3-core" nil)
+           (let ((fp-ok (sh/files-equal-p (stage2-out-path cfg 1) (get cfg "compiler"))) (pmu-ok (stage2-3core-pmu-det-ok-p cfg)) (med (stage2-3core-rss-median cfg))
+                 (rs3 (stage2-rss-samples cfg 1 3 nil))) (if (and fp-ok pmu-ok (or (stage2-needs-solo-confirm-p cfg med) (not (rss-spread-within-p rs3 11 10))))
+               (if (not (clean-stage2-files cfg 1 5)) (let ((cmsg "stage2_self: failed to clean 3-core artifacts before solo confirmation"))
+                   (vec (add-err st cmsg) res3 3 cmsg "3-core" rs3)) (let ((sr (run-stage2-solo cfg st)))
+                   (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3) "solo-confirm" rs3))) (vec st res3 3 "" "3-core" nil))))))))
   ;; Worker actor loop permanently bound to physical CPU cpu, executing tasks until it receives nil.
-  (def- dyn-worker-loop ((parent any) (wcfg any) (cpu any)) -> bool (!io !fs-ro !exec !actors !try)
-    (let ((tk (recv)))
-      (if (null tk)
-        nil
-        (let* ((id (at tk 1))
-               (t0 (sys-time-ns))
-               (tr (xa-try (lambda () -> (vec any) (exec-task wcfg tk cpu))))
-               (out (if (eq (at tr 0) 'ok)
-                      (at tr 1)
-                      (let* ((t1 (sys-time-ns))
-                             (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
-                        (vec id 1 "" (str (at tr 1)) dt)))))
-          (send parent (vec 'pg-done (self) id out))
-          (dyn-worker-loop parent wcfg cpu)))))
-
+  (def- dyn-worker-loop ((parent any) (wcfg any) (cpu any)) -> bool (!io !fs-ro !exec !actors !try) (let ((tk (recv)))
+      (if (null tk) nil (let* ((id (at tk 1)) (t0 (sys-time-ns)) (tr (xa-try (lambda () -> (vec any) (exec-task wcfg tk cpu))))
+               (out (if (eq (at tr 0) 'ok) (at tr 1) (let* ((t1 (sys-time-ns)) (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))) (vec id 1 "" (str (at tr 1)) dt)))))
+          (send parent (vec 'pg-done (self) id out)) (dyn-worker-loop parent wcfg cpu)))))
   ;; Spawns and monitors nw worker actors paired 1:1 with cpus[0..nw-1], returning their PID list in order.
   (def- spawn-dyn-workers ((parent any) (wcfg any) (cpus (list any)) (nw i64) (acc (list any))) -> (list any) (!io !fs-ro !exec !actors !try)
-    (if (fx<= nw 0)
-      (reverse acc)
-      (let* ((cpu (if (pairp cpus) (car cpus) nil))
-             (pid (spawn dyn-worker-loop (list parent wcfg cpu))))
-        (progn
-          (monitor pid)
+    (if (fx<= nw 0) (reverse acc) (let* ((cpu (if (pairp cpus) (car cpus) nil)) (pid (spawn dyn-worker-loop (list parent wcfg cpu)))) (progn (monitor pid)
           (spawn-dyn-workers parent wcfg (if (pairp cpus) (cdr cpus) nil) (fx- nw 1) (cons pid acc))))))
-
   ;; Builds a HAMT membership map for monitored worker PIDs whose DOWN messages remain unconsumed.
-  (def- init-live-map ((pids (list any)) (acc any)) -> any
-    (if (null pids) acc (init-live-map (cdr pids) (put acc (car pids) t))))
-
+  (def- init-live-map ((pids (list any)) (acc any)) -> any (if (null pids) acc (init-live-map (cdr pids) (put acc (car pids) t))))
   ;; Dispatches one initial task to each worker; returns #(remaining-tasks pending active-map).
   (def- dispatch-initial ((pids (list any)) (tasks (list any)) (pending i64) (active any)) -> (vec any) !actors
-    (if (or (null pids) (null tasks))
-      (vec tasks pending active)
-      (let ((wpid (car pids))
-            (tk (car tasks)))
-        (progn
-          (send wpid tk)
+    (if (or (null pids) (null tasks)) (vec tasks pending active) (let ((wpid (car pids)) (tk (car tasks))) (progn (send wpid tk)
           (dispatch-initial (cdr pids) (cdr tasks) (fx+ pending 1) (put active wpid tk))))))
-
   ;; Records synthetic crash results for any queued tasks when all monitored workers die unexpectedly.
-  (def- fail-queued ((rem (list any)) (reason any) (results any)) -> any
-    (if (null rem)
-      results
-      (let ((id (at (car rem) 1)))
-        (fail-queued (cdr rem) reason
+  (def- fail-queued ((rem (list any)) (reason any) (results any)) -> any (if (null rem) results (let ((id (at (car rem) 1))) (fail-queued (cdr rem) reason
                      (put results id (vec id 1 "" (cat "run-dynamic-pool: worker crashed: " (str reason)) 0))))))
-
   ;; Dynamic coordinator loop: immediately feeds each completing worker the next queued task (zero wave barriers).
   (def- dyn-coord-loop ((rem (list any)) (pending i64) (results any) (active any) (live any)) -> (pair any any) !actors
-    (if (fx<= pending 0)
-      (cons results live)
-      (let ((ev (recv-match
-                  ((vec 'pg-done wpid tid res) :when (has live wpid) (vec 'done wpid tid res))
+    (if (fx<= pending 0) (cons results live) (let ((ev (recv-match ((vec 'pg-done wpid tid res) :when (has live wpid) (vec 'done wpid tid res))
                   ((list 'down wpid reason) :when (has live wpid) (vec 'down wpid reason)))))
-        (if (eq (at ev 0) 'done)
-          (let* ((wpid (at ev 1))
-                 (tid (at ev 2))
-                 (res (at ev 3))
-                 (results1 (put results tid res))
+        (if (eq (at ev 0) 'done) (let* ((wpid (at ev 1)) (tid (at ev 2)) (res (at ev 3)) (results1 (put results tid res))
                  (active1 (if (has active wpid) (del active wpid) active)))
-            (if (null rem)
-              (progn
-                (send wpid nil)
-                (dyn-coord-loop nil (fx- pending 1) results1 active1 live))
-              (let ((ntk (car rem)))
-                (progn
-                  (send wpid ntk)
+            (if (null rem) (progn (send wpid nil) (dyn-coord-loop nil (fx- pending 1) results1 active1 live)) (let ((ntk (car rem))) (progn (send wpid ntk)
                   (dyn-coord-loop (cdr rem) pending results1 (put active1 wpid ntk) live)))))
-          (let* ((wpid (at ev 1))
-                 (reason (at ev 2))
-                 (live1 (del live wpid)))
-            (if (not (has active wpid))
-              (dyn-coord-loop rem pending results active live1)
-              (let* ((tk (get active wpid))
-                     (id (at tk 1))
-                     (err-res (vec id 1 "" (cat "run-dynamic-pool: worker crashed: " (str reason)) 0))
-                     (results1 (put results id err-res))
-                     (active1 (del active wpid))
-                     (pending1 (fx- pending 1)))
-                (if (and (fx<= pending1 0) (pairp rem))
-                  (cons (fail-queued rem reason results1) live1)
-                  (dyn-coord-loop rem pending1 results1 active1 live1)))))))))
-
+          (let* ((wpid (at ev 1)) (reason (at ev 2)) (live1 (del live wpid))) (if (not (has active wpid)) (dyn-coord-loop rem pending results active live1)
+              (let* ((tk (get active wpid)) (id (at tk 1)) (err-res (vec id 1 "" (cat "run-dynamic-pool: worker crashed: " (str reason)) 0))
+                     (results1 (put results id err-res)) (active1 (del active wpid)) (pending1 (fx- pending 1)))
+                (if (and (fx<= pending1 0) (pairp rem)) (cons (fail-queued rem reason results1) live1) (dyn-coord-loop rem pending1 results1 active1 live1)))))))))
   ;; Drains remaining monitor DOWN notices for our workers so none leak into the caller's mailbox.
-  (def- drain-downs ((live any)) -> bool !actors
-    (if (fx<= (map-len live) 0)
-      nil
-      (let ((wpid (recv-match ((list 'down p _) :when (has live p) p))))
-        (drain-downs (del live wpid)))))
-
-  ;; Runs tasks longest-first across up to 32 per-CPU pinned monitored actors with zero wave barriers.
-  ;; Returns map task-id -> #(task-id rc stdout stderr elapsed-ms).
-  (def run-dynamic-pool ((cfg any) (tasks (list any))) -> any (!io !fs-ro !exec !actors !try)
-    (if (null tasks)
-      (make-map)
-      (let* ((sorted (sort-desc tasks nil))
-             (cpus (get cfg "cpus"))
-             (jobs-opt (if (and (has cfg "jobs") (fixnump (get cfg "jobs")) (fx> (get cfg "jobs") 0))
-                         (get cfg "jobs")
-                         32))
-             (raw-n (if (pairp cpus)
-                      (if (fx< (len cpus) jobs-opt) (len cpus) jobs-opt)
-                      jobs-opt))
-             (max-w (cond ((fx< raw-n 1) 1) ((fx> raw-n 32) 32) (t raw-n)))
-             (total (len sorted))
-             (nw (if (fx< max-w total) max-w total))
-             (wcfg (worker-cfg cfg))
-             (pids (spawn-dyn-workers (self) wcfg cpus nw nil))
-             (live0 (init-live-map pids (make-map)))
-             (init (dispatch-initial pids sorted 0 (make-map)))
-             (done (dyn-coord-loop (at init 0) (at init 1) (make-map) (at init 2) live0))
-             (_drain (drain-downs (cdr done))))
-        (car done))))
-
+  (def- drain-downs ((live any)) -> bool !actors (if (fx<= (map-len live) 0) nil
+      (let ((wpid (recv-match ((list 'down p _) :when (has live p) p)))) (drain-downs (del live wpid)))))
+  ;; Runs tasks longest-first across up to 32 per-CPU pinned monitored actors with zero wave barriers. Returns map task-id -> #(task-id rc stdout stderr elapsed-ms).
+  (def run-dynamic-pool ((cfg any) (tasks (list any))) -> any (!io !fs-ro !exec !actors !try) (if (null tasks) (make-map)
+      (let* ((sorted (sort-desc tasks nil)) (cpus (get cfg "cpus"))
+             (jobs-opt (if (and (has cfg "jobs") (fixnump (get cfg "jobs")) (fx> (get cfg "jobs") 0)) (get cfg "jobs") 32))
+             (raw-n (if (pairp cpus) (if (fx< (len cpus) jobs-opt) (len cpus) jobs-opt) jobs-opt)) (max-w (cond ((fx< raw-n 1) 1) ((fx> raw-n 32) 32) (t raw-n)))
+             (total (len sorted)) (nw (if (fx< max-w total) max-w total)) (wcfg (worker-cfg cfg)) (pids (spawn-dyn-workers (self) wcfg cpus nw nil))
+             (live0 (init-live-map pids (make-map))) (init (dispatch-initial pids sorted 0 (make-map)))
+             (done (dyn-coord-loop (at init 0) (at init 1) (make-map) (at init 2) live0)) (_drain (drain-downs (cdr done)))) (car done))))
   ;; Finds the 0-based index of name in an events token list, or -1 if absent.
-  (def- cg-ev-idx ((evts (list str)) (name str) (i i64)) -> i64
-    (cond
-      ((null evts) -1)
-      ((equal (car evts) name) i)
-      (t (cg-ev-idx (cdr evts) name (fx+ i 1)))))
-
+  (def- cg-ev-idx ((evts (list str)) (name str) (i i64)) -> i64 (cond ((null evts) -1) ((equal (car evts) name) i) (t (cg-ev-idx (cdr evts) name (fx+ i 1)))))
   ;; Parses a private cachegrind.out file's events: and single summary: line into #(ir d1_misses).
-  (def- parse-cg-outfile-lines ((ls (list str)) (i-ir i64) (i-mr i64) (i-mw i64)
-                                 (ir i64) (d1m i64) (nsum i64)) -> (vec any)
-    (if (null ls)
-      (if (fx= nsum 1) (vec ir d1m) (vec -1 -1))
-      (let ((ts (s/split-ws (car ls))))
-        (cond
-          ((and (pairp ts) (equal (car ts) "events:"))
-           (let ((es (cdr ts)))
-             (parse-cg-outfile-lines (cdr ls)
-                                     (cg-ev-idx es "Ir" 0)
-                                     (cg-ev-idx es "D1mr" 0)
-                                     (cg-ev-idx es "D1mw" 0)
-                                     ir d1m nsum)))
-          ((and (pairp ts) (equal (car ts) "summary:"))
-           (let* ((vs (cdr ts))
-                  (n (len vs))
+  (def- parse-cg-outfile-lines ((ls (list str)) (i-ir i64) (i-mr i64) (i-mw i64) (ir i64) (d1m i64) (nsum i64)) -> (vec any)
+    (if (null ls) (if (fx= nsum 1) (vec ir d1m) (vec -1 -1)) (let ((ts (s/split-ws (car ls)))) (cond
+          ((and (pairp ts) (equal (car ts) "events:")) (let ((es (cdr ts))) (parse-cg-outfile-lines (cdr ls) (cg-ev-idx es "Ir" 0) (cg-ev-idx es "D1mr" 0)
+                                     (cg-ev-idx es "D1mw" 0) ir d1m nsum))) ((and (pairp ts) (equal (car ts) "summary:")) (let* ((vs (cdr ts)) (n (len vs))
                   (v-ir (if (and (fx>= i-ir 0) (fx< i-ir n)) (parse-commas-uint (nth i-ir vs)) -1))
                   (v-mr (if (and (fx>= i-mr 0) (fx< i-mr n)) (parse-commas-uint (nth i-mr vs)) -1))
-                  (v-mw (if (and (fx>= i-mw 0) (fx< i-mw n)) (parse-commas-uint (nth i-mw vs)) -1))
-                  (v-d1 (if (and (fx>= v-mr 0) (fx>= v-mw 0)) (fx+ v-mr v-mw) -1)))
-             (parse-cg-outfile-lines (cdr ls) i-ir i-mr i-mw v-ir v-d1 (fx+ nsum 1))))
-          (t (parse-cg-outfile-lines (cdr ls) i-ir i-mr i-mw ir d1m nsum))))))
-
+                  (v-mw (if (and (fx>= i-mw 0) (fx< i-mw n)) (parse-commas-uint (nth i-mw vs)) -1)) (v-d1 (if (and (fx>= v-mr 0) (fx>= v-mw 0)) (fx+ v-mr v-mw) -1)))
+             (parse-cg-outfile-lines (cdr ls) i-ir i-mr i-mw v-ir v-d1 (fx+ nsum 1)))) (t (parse-cg-outfile-lines (cdr ls) i-ir i-mr i-mw ir d1m nsum))))))
   ;; Parses a private --cachegrind-out-file payload into #(ir d1_misses), rejecting missing/multi-summary files.
-  (def- parse-cg-outfile ((text str)) -> (vec any)
-    (parse-cg-outfile-lines (s/split-lines text) -1 -1 -1 -1 -1 0))
-
-  ;; Normalizes a cachegrind task spec (#(id bin args [env [cwd]]) or #(id argv [env [cwd]])) into a pool task.
-  ;; Pins portable cache geometry (--I1/--D1/--LL) and writes a private per-task cachegrind-out-file.
-  (def- cg-to-pool-task ((cfg any) (vg-bin str) (ct (vec any))) -> (vec any)
-    (let* ((id (at ct 0))
-           (by-bin (stringp (at ct 1)))
-           (argv (if by-bin
-                   (cons (at ct 1) (if (fx> (len ct) 2) (at ct 2) nil))
-                   (at ct 1)))
-           (env
-             (cond
-               (by-bin (if (fx> (len ct) 3) (at ct 3) nil))
-               ((fx> (len ct) 2) (at ct 2))
-               (t nil)))
-           (cwd
-             (cond
-               (by-bin (if (fx> (len ct) 4) (at ct 4) (get cfg "work")))
-               ((fx> (len ct) 3) (at ct 3))
-               (t (get cfg "work"))))
-           (outf (cat (get cfg "work") "/cg_" id ".out"))
-           (vg-argv (append (list vg-bin "--tool=cachegrind" "--cache-sim=yes"
-                                  "--I1=32768,8,64" "--D1=32768,8,64" "--LL=8388608,16,64"
-                                  (cat "--cachegrind-out-file=" outf))
-                            argv)))
+  (def- parse-cg-outfile ((text str)) -> (vec any) (parse-cg-outfile-lines (s/split-lines text) -1 -1 -1 -1 -1 0))
+  ;; Normalizes a cachegrind task spec (#(id bin args [env [cwd]]) or #(id argv [env [cwd]])) into a pool task. Pins portable cache geometry (--I1/--D1/--LL) and writes a private per-task cachegrind-out-file.
+  (def- cg-to-pool-task ((cfg any) (vg-bin str) (ct (vec any))) -> (vec any) (let* ((id (at ct 0)) (by-bin (stringp (at ct 1)))
+           (argv (if by-bin (cons (at ct 1) (if (fx> (len ct) 2) (at ct 2) nil)) (at ct 1)))
+           (env (cond (by-bin (if (fx> (len ct) 3) (at ct 3) nil)) ((fx> (len ct) 2) (at ct 2)) (t nil)))
+           (cwd (cond (by-bin (if (fx> (len ct) 4) (at ct 4) (get cfg "work"))) ((fx> (len ct) 3) (at ct 3)) (t (get cfg "work"))))
+           (outf (cat (get cfg "work") "/cg_" id ".out")) (vg-argv (append (list vg-bin "--tool=cachegrind" "--cache-sim=yes"
+                                  "--I1=32768,8,64" "--D1=32768,8,64" "--LL=8388608,16,64" (cat "--cachegrind-out-file=" outf)) argv)))
       (vec 1000000 (cat "r:cg_" id) vg-argv env cwd nil t "" "" "")))
-
   ;; Converts cachegrind task specs into dynamic-pool tasks.
-  (def- cg-pool-tasks ((cfg any) (vg-bin str) (cts (list any)) (acc (list any))) -> (list any)
-    (if (null cts)
-      (reverse acc)
+  (def- cg-pool-tasks ((cfg any) (vg-bin str) (cts (list any)) (acc (list any))) -> (list any) (if (null cts) (reverse acc)
       (cg-pool-tasks cfg vg-bin (cdr cts) (cons (cg-to-pool-task cfg vg-bin (car cts)) acc))))
-
   ;; Populates fail-closed error entries when valgrind is unavailable.
-  (def- cg-missing-results ((cts (list any)) (acc any)) -> any
-    (if (null cts)
-      acc
+  (def- cg-missing-results ((cts (list any)) (acc any)) -> any (if (null cts) acc
       (cg-missing-results (cdr cts) (put acc (at (car cts) 0) (vec -1 -1 127 "valgrind not found")))))
-
   ;; Extracts #(ir d1_misses rc err-tail) for each cachegrind task from its private cachegrind-out-file.
-  (def- cg-parse-results ((wdir str) (cts (list any)) (raw any) (acc any)) -> any (!fs-ro !try)
-    (if (null cts)
-      acc
-      (let* ((id (at (car cts) 0))
-             (r (get raw (cat "r:cg_" id)))
-             (outf (cat wdir "/cg_" id ".out")))
-        (if (null r)
-          (cg-parse-results wdir (cdr cts) raw (put acc id (vec -1 -1 127 "cachegrind: no result")))
-          (let* ((rc (at r 1))
-                 (err (at r 3))
-                 (vok (verified-p (at r 2)))
-                 (cg (if (and (fx= rc 0) vok (sh/file-p outf))
-                       (parse-cg-outfile (read-file outf))
-                       (vec -1 -1)))
-                 (ok (and (fx= rc 0) vok (fx> (at cg 0) 0) (fx>= (at cg 1) 0)))
-                 (erc
-                   (cond
-                     (ok 0)
-                     ((fx= rc 0) 1)
-                     (t rc)))
-                 (msg (if ok "" (tail-text (cat (at r 2) "\n" err)))))
-            (cg-parse-results wdir (cdr cts) raw (put acc id (vec (at cg 0) (at cg 1) erc msg))))))))
-
+  (def- cg-parse-results ((wdir str) (cts (list any)) (raw any) (acc any)) -> any (!fs-ro !try) (if (null cts) acc
+      (let* ((id (at (car cts) 0)) (r (get raw (cat "r:cg_" id))) (outf (cat wdir "/cg_" id ".out"))) (if (null r)
+          (cg-parse-results wdir (cdr cts) raw (put acc id (vec -1 -1 127 "cachegrind: no result"))) (let* ((rc (at r 1)) (err (at r 3)) (vok (verified-p (at r 2)))
+                 (cg (if (and (fx= rc 0) vok (sh/file-p outf)) (parse-cg-outfile (read-file outf)) (vec -1 -1)))
+                 (ok (and (fx= rc 0) vok (fx> (at cg 0) 0) (fx>= (at cg 1) 0))) (erc (cond (ok 0) ((fx= rc 0) 1) (t rc)))
+                 (msg (if ok "" (tail-text (cat (at r 2) "\n" err))))) (cg-parse-results wdir (cdr cts) raw (put acc id (vec (at cg 0) (at cg 1) erc msg))))))))
   ;; Runs cachegrind tasks across up to min(8, len(cpus)) pinned workers; returns map id -> #(ir d1_misses rc err-tail).
-  (def run-cachegrind-tasks ((cfg any) (cg-tasks (list any))) -> any (!io !fs-ro !exec !actors !try)
-    (if (null cg-tasks)
-      (make-map)
-      (let ((vg-bin (cond
-                      ((nonempty-str-p (get cfg "valgrind-bin")) (get cfg "valgrind-bin"))
-                      ((nonempty-str-p (get cfg "vg-bin")) (get cfg "vg-bin"))
-                      (t (or (sh/which "valgrind") "")))))
-        (if (not (nonempty-str-p vg-bin))
-          (cg-missing-results cg-tasks (make-map))
-          (let* ((cpus (get cfg "cpus"))
-                 (cg-cpus (if (pairp cpus) (take-n cpus 8 nil) nil))
-                 (jobs0 (if (and (has cfg "jobs") (fixnump (get cfg "jobs"))) (get cfg "jobs") 8))
-                 (cg-jobs
-                   (cond
-                     ((fx> jobs0 8) 8)
-                     ((fx< jobs0 1) 1)
-                     (t jobs0)))
-                 (cg-cfg (put (put cfg "cpus" cg-cpus) "jobs" cg-jobs))
-                 (raw (run-dynamic-pool cg-cfg (cg-pool-tasks cfg vg-bin cg-tasks nil))))
-            (cg-parse-results (get cfg "work") cg-tasks raw (make-map)))))))
-
+  (def run-cachegrind-tasks ((cfg any) (cg-tasks (list any))) -> any (!io !fs-ro !exec !actors !try) (if (null cg-tasks) (make-map) (let ((vg-bin (cond
+                      ((nonempty-str-p (get cfg "valgrind-bin")) (get cfg "valgrind-bin")) ((nonempty-str-p (get cfg "vg-bin")) (get cfg "vg-bin"))
+                      (t (or (sh/which "valgrind") ""))))) (if (not (nonempty-str-p vg-bin)) (cg-missing-results cg-tasks (make-map)) (let* ((cpus (get cfg "cpus"))
+                 (cg-cpus (if (pairp cpus) (take-n cpus 8 nil) nil)) (jobs0 (if (and (has cfg "jobs") (fixnump (get cfg "jobs"))) (get cfg "jobs") 8))
+                 (cg-jobs (cond ((fx> jobs0 8) 8) ((fx< jobs0 1) 1) (t jobs0))) (cg-cfg (put (put cfg "cpus" cg-cpus) "jobs" cg-jobs))
+                 (raw (run-dynamic-pool cg-cfg (cg-pool-tasks cfg vg-bin cg-tasks nil)))) (cg-parse-results (get cfg "work") cg-tasks raw (make-map)))))))
   ;; ===========================================================================
   ;; Leaf C-ABI Result Absorption (v3, Bug A Fix)
   ;; ===========================================================================
-
-  ;; Folds Alien vs C leaf C-ABI results for repetition rep. Handles pa <= pc cleanly (insns = max(0, pa - pc))
-  ;; while also recording alien_insns, add1_ps, mix_ps, ps_per_call, and full-PMU cycles/branches/branch_misses.
+  ;; Folds Alien vs C leaf C-ABI results for repetition rep. Handles pa <= pc cleanly (insns = max(0, pa - pc)) while also recording alien_insns, add1_ps, mix_ps, ps_per_call, and full-PMU cycles/branches/branch_misses.
   (def absorb-leaf-v3 ((cfg any) (st any) (res any) (rep i64)) -> any (!fs-ro !try)
-    (let* ((ia (cat "r:leafA:" (str rep)))
-           (ic (cat "r:leafC:" (str rep)))
-           (ra (get res ia))
-           (rc (get res ic)))
-      (cond
-        ((or (null ra) (null rc))
-         (if (get cfg "leaf-bin") (add-err st "runtime leaf_cabi: no result") st))
-        ((or (not (fx= (at ra 1) 0)) (not (fx= (at rc 1) 0))
+    (let* ((ia (cat "r:leafA:" (str rep))) (ic (cat "r:leafC:" (str rep))) (ra (get res ia)) (rc (get res ic))) (cond
+        ((or (null ra) (null rc)) (if (get cfg "leaf-bin") (add-err st "runtime leaf_cabi: no result") st)) ((or (not (fx= (at ra 1) 0)) (not (fx= (at rc 1) 0))
              (not (verified-p (at ra 2))) (not (verified-p (at rc 2))))
-         (add-err st (cat "runtime leaf_cabi failed: "
-                          (tail-text (cat (at ra 2) (at ra 3) (at rc 2) (at rc 3))))))
-        (t (let* ((perf-on (if (get cfg "perf") t nil))
-                  (pa (if perf-on
-                        (parse-perf-v3 (read-file-or-empty (perf-file cfg ia)))
-                        (vec -1 -1 -1 -1 -1)))
-                  (pc (if perf-on
-                        (parse-perf-v3 (read-file-or-empty (perf-file cfg ic)))
-                        (vec -1 -1 -1 -1 -1)))
-                  (ia-ins (at pa 0))
-                  (ic-ins (at pc 0))
-                  (delta (if (and (fx> ia-ins 0) (fx> ic-ins 0))
-                           (if (fx> ia-ins ic-ins) (fx- ia-ins ic-ins) 0)
-                           -1))
-                  (p1 (result-field (at ra 2) "add1_ps"))
-                  (p2 (result-field (at ra 2) "mix_ps"))
-                  (ps (if (and (fx> p1 0) (fx> p2 0)) (fx/ (fx+ p1 p2) 2) -1))
-                  (st1a (if (and perf-on (fx< delta 0))
-                          (add-err st "runtime leaf_cabi: no valid instruction counts")
-                          st))
-                  (st1 (if (and perf-on (get cfg "perf-full")
-                                (or (fx<= (at pa 1) 0) (fx<= (at pa 2) 0) (fx< (at pa 3) 0)
+         (add-err st (cat "runtime leaf_cabi failed: " (tail-text (cat (at ra 2) (at ra 3) (at rc 2) (at rc 3))))))
+        (t (let* ((perf-on (if (get cfg "perf") t nil)) (pa (if perf-on (parse-perf-v3 (read-file-or-empty (perf-file cfg ia))) (vec -1 -1 -1 -1 -1)))
+                  (pc (if perf-on (parse-perf-v3 (read-file-or-empty (perf-file cfg ic))) (vec -1 -1 -1 -1 -1))) (ia-ins (at pa 0)) (ic-ins (at pc 0))
+                  (delta (if (and (fx> ia-ins 0) (fx> ic-ins 0)) (if (fx> ia-ins ic-ins) (fx- ia-ins ic-ins) 0) -1)) (p1 (result-field (at ra 2) "add1_ps"))
+                  (p2 (result-field (at ra 2) "mix_ps")) (ps (if (and (fx> p1 0) (fx> p2 0)) (fx/ (fx+ p1 p2) 2) -1))
+                  (st1a (if (and perf-on (fx< delta 0)) (add-err st "runtime leaf_cabi: no valid instruction counts") st))
+                  (st1 (if (and perf-on (get cfg "perf-full") (or (fx<= (at pa 1) 0) (fx<= (at pa 2) 0) (fx< (at pa 3) 0)
                                     (fx<= (at pc 1) 0) (fx<= (at pc 2) 0) (fx< (at pc 3) 0)))
-                         (add-err st1a (cat "runtime leaf_cabi: incomplete 4-counter PMU sample (" ia "/" ic ")"))
-                         st1a))
-                  (st2 (if (fx<= ps 0)
-                         (add-err st1 "runtime leaf_cabi: no valid positive add1_ps/mix_ps in output")
-                         st1))
-                  (sm0 (get st2 "samples"))
-                  (sm1 (add-sample (add-sample sm0 "runtime.leaf_cabi.insns" delta)
-                                   "runtime.leaf_cabi.alien_insns"
-                                   (if (fx> ia-ins 0) ia-ins -1)))
-                  (sm2 (add-sample (add-sample (add-sample sm1 "runtime.leaf_cabi.add1_ps" (if (fx> p1 0) p1 -1))
-                                               "runtime.leaf_cabi.mix_ps" (if (fx> p2 0) p2 -1))
-                                   "runtime.leaf_cabi.ps_per_call" ps))
-                  (sm3 (if (and perf-on (get cfg "perf-full"))
+                         (add-err st1a (cat "runtime leaf_cabi: incomplete 4-counter PMU sample (" ia "/" ic ")")) st1a))
+                  (st2 (if (fx<= ps 0) (add-err st1 "runtime leaf_cabi: no valid positive add1_ps/mix_ps in output") st1)) (sm0 (get st2 "samples"))
+                  (sm1 (add-sample (add-sample sm0 "runtime.leaf_cabi.insns" delta) "runtime.leaf_cabi.alien_insns" (if (fx> ia-ins 0) ia-ins -1)))
+                  (sm2 (add-sample (add-sample (add-sample sm1 "runtime.leaf_cabi.add1_ps" (if (fx> p1 0) p1 -1)) "runtime.leaf_cabi.mix_ps" (if (fx> p2 0) p2 -1))
+                                   "runtime.leaf_cabi.ps_per_call" ps)) (sm3 (if (and perf-on (get cfg "perf-full"))
                          (add-sample (add-sample (add-sample sm2 "runtime.leaf_cabi.cycles" (if (fx> (at pa 1) 0) (at pa 1) -1))
-                                                 "runtime.leaf_cabi.branches" (if (fx> (at pa 2) 0) (at pa 2) -1))
-                                     "runtime.leaf_cabi.branch_misses" (at pa 3))
-                         sm2)))
-             (put st2 "samples" sm3)))))))
+                                                 "runtime.leaf_cabi.branches" (if (fx> (at pa 2) 0) (at pa 2) -1)) "runtime.leaf_cabi.branch_misses" (at pa 3))
+                         sm2))) (put st2 "samples" sm3)))))))

@@ -1,0 +1,1081 @@
+{
+  "schema": "alien-tradeoff-policy/v1",
+  "spec": "docs/TRADEOFF-FRAMEWORK.md",
+  "epsilon_bp": {
+    "compile_insns": 10,
+    "runtime_insns": 10,
+    "size": 0,
+    "mem": 50
+  },
+  "epsilon_gain_bp": 10,
+  "section_transfer_max_bytes": 256,
+  "roi_thresholds": {
+    "pass_min": 1.0,
+    "tier_a_min": 1.5,
+    "material_runtime_geomean_pct": 1.0,
+    "flip_row_reduction_pct": 10.0,
+    "flip_max_compile_cost_pct": 1.5,
+    "flip_o2_compile_hurdle": 3.0,
+    "borderline_o2_compile_geomean_pct": 15.0,
+    "borderline_runtime_tail_mult": 3.0,
+    "rival_tie_band_pct": 1.0
+  },
+  "debt_bank": {
+    "cap_pct": 8.0,
+    "pay_down_enter_pct": 6.0,
+    "pay_down_exit_pct": 2.0,
+    "pay_down_multiplier": 2.0,
+    "buckets": [
+      "o2_compile_time",
+      "compiler_size",
+      "o2_emitted_size",
+      "peak_rss",
+      "gc_alloc"
+    ]
+  },
+  "scopes": {
+    "general": 1.0,
+    "single-target": 0.5,
+    "narrow": 0.2
+  },
+  "profiles": {
+    "o2": {
+      "gain_aggregate": "runtime.o2_geomean.insns",
+      "tier_a_allowed": true,
+      "hurdles": {
+        "o2_compile_time": 4.0,
+        "o2_emitted_size": 2.0,
+        "compiler_size": 0.5,
+        "peak_rss": 2.0,
+        "gc_alloc": 2.0,
+        "runtime_tail": 2.0
+      },
+      "caps_pct": {
+        "o2_compile_time": 3.0,
+        "o2_emitted_size": 8.0,
+        "compiler_size": 2.0,
+        "peak_rss": 3.0,
+        "gc_alloc": 5.0,
+        "runtime_tail": 2.0
+      },
+      "borderline_caps_pct": {
+        "o2_compile_time": 4.0,
+        "runtime_tail": 4.0
+      }
+    },
+    "o2-paydown": {
+      "gain_aggregate": "compile.o2_geomean.insns",
+      "tier_a_allowed": false,
+      "hurdles": {
+        "o2_compile_time": -1.0,
+        "o2_emitted_size": 2.0,
+        "compiler_size": 0.5,
+        "peak_rss": 2.0,
+        "gc_alloc": 2.0,
+        "runtime_tail": 4.0
+      },
+      "caps_pct": {
+        "o2_compile_time": 0.0,
+        "o2_emitted_size": 4.0,
+        "compiler_size": 2.0,
+        "peak_rss": 3.0,
+        "gc_alloc": 5.0,
+        "runtime_tail": 1.0
+      },
+      "borderline_caps_pct": {}
+    },
+    "fast-dev": {
+      "gain_aggregate": "compile.o1_geomean.insns",
+      "tier_a_allowed": true,
+      "hurdles": {
+        "o2_compile_time": -1.0,
+        "o2_emitted_size": 2.0,
+        "compiler_size": 0.5,
+        "peak_rss": 2.0,
+        "gc_alloc": 2.0,
+        "runtime_tail": 5.0
+      },
+      "caps_pct": {
+        "o2_compile_time": 0.0,
+        "o2_emitted_size": 4.0,
+        "compiler_size": 2.0,
+        "peak_rss": 3.0,
+        "gc_alloc": 5.0,
+        "runtime_tail": 3.0
+      },
+      "borderline_caps_pct": {}
+    },
+    "footprint": {
+      "gain_aggregate": "size.os_geomean.bytes",
+      "tier_a_allowed": true,
+      "hurdles": {
+        "o2_compile_time": -1.0,
+        "o2_emitted_size": 2.0,
+        "compiler_size": 0.5,
+        "peak_rss": 4.0,
+        "gc_alloc": 4.0,
+        "runtime_tail": 4.0
+      },
+      "caps_pct": {
+        "o2_compile_time": 0.0,
+        "o2_emitted_size": 4.0,
+        "compiler_size": 2.0,
+        "peak_rss": 2.0,
+        "gc_alloc": 3.0,
+        "runtime_tail": 5.0
+      },
+      "borderline_caps_pct": {}
+    }
+  },
+  "sticky_zero_metrics": [],
+  "classification": {
+    "rule2a_abs_limits": {
+      "size.tests_non_aln.loc": 0,
+      "size.tools_non_aln.loc": 0,
+      "size.ext_ml_c.loc": 1,
+      "size.ext_ml_cu.loc": 1,
+      "size.ext_ml_h.loc": 1,
+      "size.codec_gif_only_a64.bytes": 4096,
+      "size.codec_jpeg_only_a64.bytes": 4096,
+      "size.codec_png_only_a64.bytes": 4096,
+      "size.codec_webp_only_a64.bytes": 4096,
+      "size.codec_yuv_only_a64.bytes": 4096
+    },
+    "rule2b_exact": [
+      "size.app_media_full_x64.bytes",
+      "size.pc_lib_os.bytes",
+      "size.hello_o0_x64.bytes",
+      "size.hello_o1_x64.bytes",
+      "size.ext_ml.tu_bytes",
+      "size.ext_db_mobile.loc",
+      "size.ext_ml_mobile.loc",
+      "size.ext_other.loc",
+      "size.ext_touch.loc"
+    ],
+    "rule3_fast_dev_compile": [
+      "compile.hello_o0_x64.insns",
+      "compile.hello_o1_x64.insns",
+      "compile.hello_o1_wasm32.insns",
+      "compile.hello_wasi.insns",
+      "compile.mini_o1_x64.insns",
+      "compile.mini_o1_a64.insns",
+      "compile.deltablue_o0_x64.insns",
+      "compile.deltablue_o1_a64.insns",
+      "compile.pc_lib_o1.insns",
+      "compile.pc_lib_o1_a64.insns",
+      "compile.queens_o1_wasm32.insns",
+      "compile.symbolic_lisp_o1_x64.insns",
+      "compile.app_alienpic_backend_wasm32.insns",
+      "compile.app_alienpic_db_wasm32.insns",
+      "compile.app_audio_opus_wasm32.insns",
+      "compile.app_browser_full_wasm32.insns",
+      "compile.app_browser_slim_wasm32.insns",
+      "compile.app_dbm_wasm32.insns",
+      "compile.app_games_hyperion_wasm32.insns",
+      "compile.app_os_fs_wasm32.insns",
+      "compile.browser_web_wasm32.insns",
+      "compile.media_decode_wasm32.insns",
+      "compile.media_full_wasm32.insns"
+    ]
+  },
+  "rival_roster": [
+    {
+      "id": "awfy_richards",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_richards.insns",
+      "rival": "clang 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 1.67
+      },
+      "shared_metric_group": "awfy_richards"
+    },
+    {
+      "id": "awfy_deltablue",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_deltablue.insns",
+      "rival": "clang 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 4.02
+      },
+      "shared_metric_group": "awfy_deltablue"
+    },
+    {
+      "id": "awfy_nbody",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_nbody.insns",
+      "rival": "rustc 1.100.1",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 20.97
+      },
+      "shared_metric_group": "awfy_nbody"
+    },
+    {
+      "id": "awfy_mandelbrot",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_mandelbrot.insns",
+      "rival": "bun 1.3.11",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 230.47
+      },
+      "shared_metric_group": "awfy_mandelbrot"
+    },
+    {
+      "id": "awfy_sieve",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_sieve.insns",
+      "rival": "clang++ 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 15.1
+      },
+      "shared_metric_group": "awfy_sieve"
+    },
+    {
+      "id": "awfy_queens",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_queens.insns",
+      "rival": "clang 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 9.41
+      },
+      "shared_metric_group": "awfy_queens"
+    },
+    {
+      "id": "awfy_permute",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_permute.insns",
+      "rival": "clang 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 27.61
+      },
+      "shared_metric_group": "awfy_permute"
+    },
+    {
+      "id": "awfy_towers",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_towers.insns",
+      "rival": "clang++ 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 19.18
+      },
+      "shared_metric_group": "awfy_towers"
+    },
+    {
+      "id": "awfy_bounce",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_bounce.insns",
+      "rival": "clang++ 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 11.48
+      },
+      "shared_metric_group": "awfy_bounce"
+    },
+    {
+      "id": "awfy_list",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_list.insns",
+      "rival": "clang 23.1.3 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 13.16
+      },
+      "shared_metric_group": "awfy_list"
+    },
+    {
+      "id": "awfy_storage",
+      "suite": "bench/awfy",
+      "metric": "runtime.awfy_storage.insns",
+      "rival": "node v24.19.0",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 91.91
+      },
+      "shared_metric_group": "awfy_storage"
+    },
+    {
+      "id": "slam_graph",
+      "suite": "bench/slam",
+      "metric": "",
+      "rival": "gcc 15.2.1 (-O3)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 92.32
+      }
+    },
+    {
+      "id": "slam_pf",
+      "suite": "bench/slam",
+      "metric": "",
+      "rival": "rustc 1.99.1 (-O)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 6.98
+      }
+    },
+    {
+      "id": "slam_ukf",
+      "suite": "bench/slam",
+      "metric": "",
+      "rival": "rustc 1.99.1 (-O)",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 4.27
+      }
+    },
+    {
+      "id": "rattle_awfy_richards",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_richards.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 28.21
+      },
+      "shared_metric_group": "awfy_richards"
+    },
+    {
+      "id": "rattle_awfy_deltablue",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_deltablue.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 4.17
+      },
+      "shared_metric_group": "awfy_deltablue"
+    },
+    {
+      "id": "rattle_awfy_nbody",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_nbody.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 45.77
+      },
+      "shared_metric_group": "awfy_nbody"
+    },
+    {
+      "id": "rattle_awfy_mandelbrot",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_mandelbrot.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 242.47
+      },
+      "shared_metric_group": "awfy_mandelbrot"
+    },
+    {
+      "id": "rattle_awfy_sieve",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_sieve.insns",
+      "rival": "rattle_rustdialect",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 73.01
+      },
+      "shared_metric_group": "awfy_sieve"
+    },
+    {
+      "id": "rattle_awfy_queens",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_queens.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 26.1
+      },
+      "shared_metric_group": "awfy_queens"
+    },
+    {
+      "id": "rattle_awfy_permute",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_permute.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 215.46
+      },
+      "shared_metric_group": "awfy_permute"
+    },
+    {
+      "id": "rattle_awfy_permutenofold",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 217.46
+      }
+    },
+    {
+      "id": "rattle_awfy_towers",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_towers.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 185.71
+      },
+      "shared_metric_group": "awfy_towers"
+    },
+    {
+      "id": "rattle_awfy_bounce",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_bounce.insns",
+      "rival": "rattle_rustdialect",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 140.96
+      },
+      "shared_metric_group": "awfy_bounce"
+    },
+    {
+      "id": "rattle_awfy_list",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_list.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 21.07
+      },
+      "shared_metric_group": "awfy_list"
+    },
+    {
+      "id": "rattle_awfy_storage",
+      "suite": "bench/rattle",
+      "metric": "runtime.awfy_storage.insns",
+      "rival": "rattle_plain",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 373.93
+      },
+      "shared_metric_group": "awfy_storage"
+    },
+    {
+      "id": "rattle_ray_tracers_alien_mesh_raytrace_bvh_torus_1t",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 7.07
+      }
+    },
+    {
+      "id": "rattle_ray_tracers_alien_mesh_raytrace_mesh_render_640x480_1t",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 13.77
+      }
+    },
+    {
+      "id": "rattle_ray_tracers_alien_mesh_raytrace_mesh_render_640x480_8t",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 15.74
+      }
+    },
+    {
+      "id": "rattle_micros_fib42",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 21.36
+      }
+    },
+    {
+      "id": "rattle_micros_int_loop",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 145.1
+      }
+    },
+    {
+      "id": "rattle_micros_vec_i32",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 205.81
+      }
+    },
+    {
+      "id": "rattle_micros_sort_i64",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle_unstable",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 104.08
+      }
+    },
+    {
+      "id": "rattle_micros_text_i64",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 36.99
+      }
+    },
+    {
+      "id": "rattle_micros_sha256_2m",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 352.49
+      }
+    },
+    {
+      "id": "rattle_micros_json_xlang",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 28.87
+      }
+    },
+    {
+      "id": "rattle_micros_sexp_audit",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 10.99
+      }
+    },
+    {
+      "id": "rattle_rattle_examples_exprc_eval",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 26.1
+      }
+    },
+    {
+      "id": "rattle_rattle_examples_exprc_compile",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 31.93
+      }
+    },
+    {
+      "id": "rattle_rattle_examples_zlib_json_4m_compress_zlib_l6",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle_asm",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 29.87
+      }
+    },
+    {
+      "id": "rattle_rattle_examples_zlib_json_4m_compress_raw_l6",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle_asm",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 29.87
+      }
+    },
+    {
+      "id": "media_png_decode_photo1080_rgb8",
+      "suite": "bench/media",
+      "metric": "runtime.dom_png.insns",
+      "rival": "wuffs",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 48.98
+      }
+    },
+    {
+      "id": "media_png_decode_photo1080_rgb8_adam7",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "wuffs",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 57.08
+      }
+    },
+    {
+      "id": "media_png_decode_photo12mp_rgb8",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "wuffs",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 32.36
+      }
+    },
+    {
+      "id": "media_png_decode_gray1080_g8",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libpng",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 60.26
+      }
+    },
+    {
+      "id": "media_png_decode_sticker1024_rgba8",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "wuffs",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 51.37
+      }
+    },
+    {
+      "id": "media_png_decode_ui840_rgba8",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "wuffs",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 48.89
+      }
+    },
+    {
+      "id": "media_png_decode_ui840_rgb8",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "wuffs",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 25.38
+      }
+    },
+    {
+      "id": "media_png_decode_ui840_pal8",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "wuffs",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 16.37
+      }
+    },
+    {
+      "id": "media_png_encode_photo_1920x1080.rgb",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libpng",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 130.19
+      }
+    },
+    {
+      "id": "media_png_encode_sticker_1024x1024.rgba",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libpng",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 124.5
+      }
+    },
+    {
+      "id": "media_png_encode_ui_840x630.rgb",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libpng",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 31.51
+      }
+    },
+    {
+      "id": "media_png_encode_gray_1920x1080.g8",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libpng",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 134.99
+      }
+    },
+    {
+      "id": "media_vp8l_decode_photo1080_ll",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libwebp",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 19.17
+      }
+    },
+    {
+      "id": "media_vp8l_decode_sticker1024_ll",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libwebp",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 8.18
+      }
+    },
+    {
+      "id": "media_vp8l_decode_ui840_ll",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libwebp",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 35.89
+      }
+    },
+    {
+      "id": "media_vp8_decode_photo1080_q75",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libwebp",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 1.96
+      }
+    },
+    {
+      "id": "media_vp8l_encode_photo_1920x1080.rgba",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libwebp-p0",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 59.62
+      }
+    },
+    {
+      "id": "media_vp8l_encode_sticker_1024x1024.rgba",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libwebp-p0",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 27.6
+      }
+    },
+    {
+      "id": "media_vp8l_encode_ui_840x630.rgba",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libwebp-p0",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 58.4
+      }
+    },
+    {
+      "id": "media_jpeg_decode_photo1080_q75",
+      "suite": "bench/media",
+      "metric": "runtime.dom_jpeg.insns",
+      "rival": "libjpeg-turbo",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 1.66
+      }
+    },
+    {
+      "id": "media_jpeg_decode_photo12mp_prog_q85",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libjpeg-turbo",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 21.02
+      }
+    },
+    {
+      "id": "media_jpeg_encode_photo_1920x1080_q75",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libjpeg-turbo-fast",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 9.26
+      }
+    },
+    {
+      "id": "media_jpeg_encode_gray_1920x1080_q75",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libjpeg-turbo-fast",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 53.36
+      }
+    },
+    {
+      "id": "media_cam_nv21_rgba_reused",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libyuv 71532fd",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 4.52
+      }
+    },
+    {
+      "id": "media_cam_nv21_rgba_fresh",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libyuv 71532fd",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 35.83
+      }
+    },
+    {
+      "id": "media_cam_bilinear_720p_reused",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libyuv 71532fd",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 30.64
+      }
+    },
+    {
+      "id": "media_cam_box_480x270_reused",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libyuv 71532fd",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 9.31
+      }
+    },
+    {
+      "id": "media_cam_rgba_gray_fresh",
+      "suite": "bench/media",
+      "metric": "",
+      "rival": "libyuv 71532fd",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 20.48
+      }
+    },
+    {
+      "id": "ml_cpu_pr1_ops",
+      "suite": "bench/ml",
+      "metric": "",
+      "rival": "PyTorch / NumPy CPU",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 15.0
+      }
+    },
+    {
+      "id": "ml_gpu_a100_recsys_fullstack",
+      "suite": "bench/ml",
+      "metric": "",
+      "rival": "PyTorch / cuBLASLt",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "gpu | NVIDIA A100-SXM4-80GB": 10.0
+      }
+    },
+    {
+      "id": "ml_gpu_h100_recsys_fullstack",
+      "suite": "bench/ml",
+      "metric": "",
+      "rival": "PyTorch / cuBLASLt",
+      "incumbent_rank": 1,
+      "sole_lead": true,
+      "pinned_margin_pct": {
+        "gpu | NVIDIA H100 80GB HBM3": 10.0
+      }
+    },
+    {
+      "id": "rattle_startup_hello",
+      "suite": "bench/rattle",
+      "metric": "startup.hello.insns",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "source": "bench/rattle/results.json#compiler_and_startup",
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 0.4
+      },
+      "sole_lead": true
+    },
+    {
+      "id": "rattle_size_empty",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "source": "bench/rattle/results.json#compiler_and_startup",
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 81.9
+      },
+      "sole_lead": true
+    },
+    {
+      "id": "rattle_size_hello",
+      "suite": "bench/rattle",
+      "metric": "size.hello_o0_x64.bytes",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "source": "bench/rattle/results.json#compiler_and_startup",
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 85.5
+      },
+      "sole_lead": true
+    },
+    {
+      "id": "rattle_compile_hello",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle_o3_wp_8t",
+      "incumbent_rank": 1,
+      "source": "bench/rattle/results.json#compiler_and_startup",
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 74.8
+      },
+      "sole_lead": true
+    },
+    {
+      "id": "rattle_compile_fib42",
+      "suite": "bench/rattle",
+      "metric": "",
+      "rival": "rattle_o3_wp",
+      "incumbent_rank": 1,
+      "source": "bench/rattle/results.json#compiler_and_startup",
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 77.2
+      },
+      "sole_lead": true
+    },
+    {
+      "id": "rattle_bootstrap_self_compile",
+      "suite": "bench/rattle",
+      "metric": "compile.stage2_self.insns",
+      "rival": "rattle_stage5_24t",
+      "incumbent_rank": 1,
+      "source": "bench/rattle/results.json#compiler_and_startup",
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 63.4
+      },
+      "sole_lead": true
+    },
+    {
+      "id": "rattle_bootstrap_compiler_size",
+      "suite": "bench/rattle",
+      "metric": "size.compiler.bytes",
+      "rival": "rattle",
+      "incumbent_rank": 1,
+      "source": "bench/rattle/results.json#compiler_and_startup",
+      "pinned_margin_pct": {
+        "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2": 68.1
+      },
+      "sole_lead": true
+    }
+  ]
+}

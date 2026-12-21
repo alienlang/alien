@@ -1,0 +1,613 @@
+;;; tools/scripts/perf_guard/tradeoff_score.aln -- Layer 1-5 --score-tradeoff evaluator, catalog parity, and serializer.
+;;;
+;;; Implements docs/TRADEOFF-FRAMEWORK.md v1 evaluation over Perf-Guard baseline/head metric maps, budgets.json,
+;;; Debt-Bank JSON (direct or bench_history debt_bank envelope), and protected-base tradeoff.json.
+(module perf_guard.tradeoff_score
+  (export registered-budget-ids registered-host-budget-ids verify-catalog-parity compute-profile-gains score-tradeoff format-tradeoff-json)
+  (import str :as s)
+  (import sjson :as js)
+  (import perf_guard.catalog :as pgc)
+  (import perf_guard.verdict :as pgv)
+  (import perf_guard.tradeoff :as pgt)
+  ;; ===========================================================================
+  ;; Catalog-semantics & bidirectional 100%-coverage parity verifier
+  ;; ===========================================================================
+  ;; Collects all profile metric IDs from `budgets.json` `profiles` vector into string set `acc`.
+  (def- collect-prof-ids ((ps (list any)) (acc (map str bool))) -> (map str bool) (if (null ps) acc (let* ((pm (js/jget-map (car ps) "metrics" (make-map)))
+             (nacc (map-fold (lambda ((a (map str bool)) (k str) (_v any)) -> (map str bool) (put a k t)) acc pm))) (collect-prof-ids (cdr ps) nacc))))
+  ;; Returns exact `(map str bool)` set of all registered metric IDs in `budgets.json`.
+  (def registered-budget-ids ((budgets any)) -> (map str bool) (if (not (mapp budgets)) (make-map) (let* ((szm (js/jget-map budgets "sizes" (make-map)))
+             (idset0 (map-fold (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (put acc k t))
+                               (make-map) szm)) (profs (pgt/vec->list (js/jget-vec budgets "profiles" (vec))))) (collect-prof-ids profs idset0))))
+  ;; Returns exact `(map str bool)` set of registered metric IDs in `budgets.json` for THIS `host` (`sizes` union `profile(host).metrics`), falling back to all profiles only when `host` is empty.
+  (def registered-host-budget-ids ((budgets any) (host str)) -> (map str bool) (cond ((not (mapp budgets)) (make-map))
+      ((fx= (len host) 0) (registered-budget-ids budgets)) (t (let* ((szm (js/jget-map budgets "sizes" (make-map)))
+              (idset0 (map-fold (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (put acc k t))
+                                (make-map) szm)) (pm (pgv/profile-metrics budgets host))) (if (mapp pm)
+           (map-fold (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (put acc k t)) idset0 pm) idset0)))))
+  ;; Verifies that every metric ID in `ids` maps under Rules 1..5 (zero Rule 6 unmapped) and tallies counts.
+  (def- check-all-ids-loop ((pol any) (ids (list str)) (cnts (map str i64)) (errs (list str))) -> (vec any)
+    (if (null ids) (vec cnts (reverse errs)) (let* ((m (car ids)) (cl (pgt/classify-metric pol m)) (rule (at cl 0)) (bkt (at cl 1)) (key (cat rule ":" bkt))
+             (nc (put cnts key (fx+ (if (has cnts key) (get cnts key) 0) 1)))) (check-all-ids-loop pol (cdr ids) nc
+                            (if (equal rule "rule6") (cons (cat "unmapped metric ID: " m) errs) errs)))))
+  ;; Verifies bidirectional semantic parity between `catalog.aln` compile entries and `tradeoff.json` Rules 2/3/5 (preventing `-O2` whole binaries from being smuggled into `rule2a`/`rule2b`).
+  (def- check-compile-cat-loop ((pol any) (cs (list any)) (errs (list str))) -> (list str) (if (null cs) errs
+      (let* ((c (car cs)) (id (at c 0)) (opt (at c 3)) (tgt (at c 4)) (cm (cat "compile." id ".insns"))
+             (cl (pgt/classify-metric pol cm)) (want-fast (or (equal opt "-O0") (equal opt "-O1"))) (e1 (cond ((and want-fast (not (equal (at cl 0) "rule3")))
+                        (cons (cat "catalog parity: -O0/-O1 " cm " must be rule3, got " (at cl 0)) errs))
+                       ((and (not want-fast) (not (equal (at cl 1) "o2_compile_time")))
+                        (cons (cat "catalog parity: " opt " " cm " must be o2_compile_time, got " (at cl 1)) errs))
+                       (t errs))) (sm (cat "size." id ".bytes")) (scl (pgt/classify-metric pol sm))
+             (want-r2 (or (equal opt "-Os") (s/starts-with tgt "aarch64") (s/starts-with tgt "wasm32") (equal tgt "wasi") (s/starts-with id "hello_")))
+             (e2 (cond ((and want-r2 (not (or (equal (at scl 0) "rule2a") (equal (at scl 0) "rule2b"))))
+                        (cons (cat "catalog parity: " opt "/" tgt " " sm " must be rule2a/2b, got " (at scl 0)) e1))
+                       ((and (not want-r2) (not (and (equal (at scl 0) "rule5") (equal (at scl 1) "o2_emitted_size"))))
+                        (cons (cat "catalog parity: -O2 x64 " sm " must be rule5:o2_emitted_size, got " (at scl 0) ":" (at scl 1)) e1))
+                       (t e1)))) (check-compile-cat-loop pol (cdr cs) e2))))
+  ;; Verifies that no priced `-O2` x86-64 whole-binary or non-fast-dev metric was smuggled into `rule2b_exact` or `rule3_fast_dev_compile`.
+  (def- check-semantic-table-bounds ((pol any) (errs (list str))) -> (list str)
+    (let* ((r2b (get pol "_r2b_set")) (r3 (get pol "_r3_set")) (e1 (if (not (mapp r2b)) errs (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str)
+                             (if (and (s/starts-with k "size.") (s/ends-with k ".bytes") (s/contains k "_o2_x64"))
+                               (cons (cat "semantic parity: priced -O2 x64 binary cannot be in rule2b_exact: " k) cur) cur)) errs r2b)))) (if (not (mapp r3)) e1
+        (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str) (if (or (not (s/starts-with k "compile.")) (not (s/ends-with k ".insns"))
+                            (s/contains k "_o2_") (equal k "compile.stage2_self.insns"))
+                      (cons (cat "semantic parity: non-fast-dev metric cannot be in rule3_fast_dev_compile: " k) cur) cur)) e1 r3))))
+  ;; Verifies reverse membership: every explicit ID in policy table `tset` exists in `idset`.
+  (def- check-reverse-set ((lbl str) (tset any) (idset (map str bool)) (errs (list str))) -> (list str)
+    (if (not (mapp tset)) errs (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str)
+                  (if (has idset k) cur (cons (cat "reverse parity: " lbl " ID absent from budgets.json: " k) cur))) errs tset)))
+  ;; Verifies exact bidirectional Rule 2a parity against `budgets.json`'s live `abs_limit_bytes` table.
+  (def- check-rule2a-abs-parity ((pol any) (budgets any) (errs (list str))) -> (list str)
+    (let* ((r2a (js/jget-map (js/jget-map pol "classification" (make-map)) "rule2a_abs_limits" (make-map)))
+           (ab (js/jget-map budgets "abs_limit_bytes" (make-map))) (e1 (map-fold (lambda ((cur (list str)) (k str) (v any)) -> (list str)
+                           (cond ((not (has ab k)) (cons (cat "rule2a parity: " k " missing from budgets.json abs_limit_bytes") cur))
+                                 ((not (fx= (js/jget-int r2a k -1) (js/jget-int ab k -2)))
+                                  (cons (cat "rule2a parity: abs_limit mismatch on " k) cur)) (t cur))) errs r2a)))
+      (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str) (if (or (has r2a k) (equal k "size.tools.loc")) cur
+                    (cons (cat "rule2a parity: budgets.json abs_limit_bytes " k " missing from tradeoff.json rule2a_abs_limits") cur))) e1 ab)))
+  ;; Verifies bidirectional 100% coverage of all live `budgets.json` metric IDs AND full semantic parity with `catalog.aln` & `abs_limit_bytes`.
+  (def verify-catalog-parity ((pol any) (budgets any)) -> (vec any) (let* ((idset (registered-budget-ids budgets))
+           (ids (map-fold (lambda ((acc (list str)) (k str) (_v bool)) -> (list str) (cons k acc)) nil idset)) (r1 (check-all-ids-loop pol ids (make-map) nil))
+           (e2 (check-compile-cat-loop pol (pgc/compile-catalog) (at r1 1))) (cl (js/jget-map pol "classification" (make-map)))
+           (e3 (check-reverse-set "rule2a_abs_limits" (js/jget-map cl "rule2a_abs_limits" (make-map)) idset e2))
+           (e4 (check-reverse-set "rule2b_exact" (get pol "_r2b_set") idset e3)) (e5 (check-reverse-set "rule3_fast_dev_compile" (get pol "_r3_set") idset e4))
+           (e6 (check-rule2a-abs-parity pol budgets e5)) (e7 (check-semantic-table-bounds pol e6))) (vec (at r1 0) e7)))
+  ;; ===========================================================================
+  ;; Profile gain aggregates & metric delta helpers (safe log-ratio, exact caps)
+  ;; ===========================================================================
+  ;; Extracts numeric value from metric map `m` as finite f64 (`(cons ok val)`).
+  (def- mget-f64 ((m any) (k str)) -> (pair bool f64) (if (not (and (mapp m) (has m k))) (cons nil 0.0)
+      (let ((v (get m k))) (cond ((f64p v) (cons (pgt/f64-ok-p v) v)) ((numberp v) (let ((fv (f64 v))) (cons (pgt/f64-ok-p fv) fv))) (t (cons nil 0.0))))))
+  ;; True when finite f64 `v` fits inside exact IEEE-754 integer precision (`<= 2^53 - 1 = 9007199254740991`), safely below 61-bit fixnum max and safe for limit multiplication.
+  (def- in-fixnum-range-p ((v f64)) -> bool (and (pgt/f64-ok-p v) (pgt/f64-ge v 0.0) (pgt/f64-le v 9007199254740991.0)))
+  ;; True when finite f64 `v` represents an exact non-negative integer within safe exact integer range.
+  (def- exact-nonneg-int-p ((v f64)) -> bool (and (in-fixnum-range-p v) (f64= (f64-floor v) v)))
+  ;; True when `av >= bv * (1 + pct / 100)` using exact multiplicative comparison `av * 100 >= bv * (100 + pct)` (zero artificial epsilon bias!).
+  (def- ratio-ge-pct-p ((bv f64) (av f64) (pct f64)) -> bool (pgt/f64-ge (f64* av 100.0) (f64* bv (f64+ 100.0 pct))))
+  ;; True when `v` is a JSON decoded boolean (`js/json-bool-p`) or native Alien `t`/`nil`.
+  (def- bool-val-p ((v any)) -> bool (or (js/json-bool-p v) (eq v t) (null v)))
+  ;; True when `s` is a 64-character lowercase hexadecimal SHA-256 digest string.
+  (def- hex64-p ((s str)) -> bool (and (fx= (len s) 64) (let ((loop (lambda ((self any) (i i64)) -> bool (if (fx>= i 64) t (let ((c (at s i)))
+                           (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (self self (fx+ i 1)) nil)))))) (loop loop 0))))
+  ;; Strictly validates and unwraps a Debt-Bank object (or `bench_history` `debt_bank` envelope), checking canonical schema:1 cohort identity (`host_profile`, `stage2_rss_mode`, `pc_lib_os_rss_solo`, `host_toolchain_sha`, per-metric `eff_best` & 64-hex `workload_sha`); returns `(cons ok normalized-map-or-err)`.
+  (def- validate-debt-ledger ((debt-in any) (host str) (debt-supplied bool) (opts any)) -> (pair bool any) (cond
+      ((and (not debt-supplied) (or (null debt-in) (and (mapp debt-in) (fx= (map-len debt-in) 0))))
+       (cons t (make-map))) ((not (mapp debt-in)) (cons nil "Step 0: debt ledger must be a JSON object")) ((and debt-supplied (fx= (map-len debt-in) 0))
+       (cons nil "Step 0: supplied debt ledger cannot be empty (omit --debt-json to seed from budgets)")) (t
+       (let ((inner (if (has debt-in "debt_bank") (get debt-in "debt_bank") debt-in))) (if (not (mapp inner))
+           (cons nil "Step 0: debt_bank field must be a JSON object (not null/scalar)")
+           (let* ((adv-mode (and (mapp opts) (has opts "advisory") (get opts "advisory")))
+                  (strict-coh (and debt-supplied (not adv-mode) (mapp opts) (has opts "strict-debt-cohort") (get opts "strict-debt-cohort")))
+                  (dhost0 (js/jget-str inner "host_profile" (js/jget-str debt-in "host_profile" "")))
+                  (dhost (if (or strict-coh (fx> (len dhost0) 0)) dhost0 (js/jget-str inner "host" (js/jget-str debt-in "host" ""))))
+                  (dsrc (js/jget-str inner "debt_source" ""))
+                  (o-s2m (if (and (mapp opts) (has opts "stage2-rss-mode")) (get opts "stage2-rss-mode") "")) (d-s2m (js/jget-str inner "stage2_rss_mode" ""))
+                  (has-o-solo (and (mapp opts) (has opts "has-pc-lib-os-rss-solo") (get opts "has-pc-lib-os-rss-solo")))
+                  (o-solo (and (mapp opts) (has opts "pc-lib-os-rss-solo") (get opts "pc-lib-os-rss-solo")))
+                  (has-d-solo (has inner "pc_lib_os_rss_solo")) (d-solo (js/jget-bool inner "pc_lib_os_rss_solo" nil))
+                  (o-tc (if (and (mapp opts) (has opts "host-toolchain-sha")) (get opts "host-toolchain-sha") ""))
+                  (d-tc (js/jget-str inner "host_toolchain_sha" "")) (o-wls (if (and (mapp opts) (has opts "workload-shas") (mapp (get opts "workload-shas")))
+                           (get opts "workload-shas") (make-map))) (h-err (cond ((and strict-coh (not (has inner "schema")))
+                                "Step 0: non-advisory debt_bank missing required schema: 1") ((and (has inner "schema") (not (equal (get inner "schema") 1)))
+                                "Step 0: debt_bank.schema must be 1") ((and debt-supplied (not adv-mode) (equal dsrc "fallback"))
+                                "Step 0: fallback Debt-Bank ledger rejected in non-advisory mode") ((and strict-coh (fx= (len dhost0) 0))
+                                "Step 0: non-advisory debt ledger missing canonical host_profile key")
+                               ((and debt-supplied (fx= (len dhost) 0) (fx> (len host) 0)) "Step 0: supplied debt ledger missing host_profile/host identity")
+                               ((and (fx> (len dhost) 0) (fx> (len host) 0) (not (equal dhost host)))
+                                (cat "Step 0: debt ledger host mismatch (" dhost " != " host ")")) ((and strict-coh (fx= (len d-s2m) 0))
+                                "Step 0: non-advisory debt ledger missing required stage2_rss_mode")
+                               ((and (fx> (len o-s2m) 0) (fx> (len d-s2m) 0) (not (equal d-s2m o-s2m)))
+                                (cat "Step 0: debt ledger stage2_rss_mode mismatch (" d-s2m " != " o-s2m ")")) ((and strict-coh (not has-d-solo))
+                                "Step 0: non-advisory debt ledger missing required pc_lib_os_rss_solo")
+                               ((and has-d-solo (not (bool-val-p (get inner "pc_lib_os_rss_solo")))) "Step 0: debt ledger pc_lib_os_rss_solo must be boolean")
+                               ((and has-o-solo has-d-solo (not (equal (not (null d-solo)) (not (null o-solo)))))
+                                "Step 0: debt ledger pc_lib_os_rss_solo mismatch with report cohort") ((and strict-coh (fx= (len d-tc) 0))
+                                "Step 0: non-advisory debt ledger missing required host_toolchain_sha") ((and (fx> (len d-tc) 0) (not (hex64-p d-tc)))
+                                "Step 0: debt ledger host_toolchain_sha must be 64-hex SHA-256")
+                               ((and (fx> (len d-tc) 0) (fx> (len o-tc) 0) (not (equal d-tc o-tc)))
+                                (cat "Step 0: debt ledger host_toolchain_sha mismatch (" d-tc " != " o-tc ")")) ((and debt-supplied (fx= (map-len inner) 0))
+                                "Step 0: supplied debt_bank object is empty") ((and debt-supplied (not (has inner "metrics")))
+                                "Step 0: supplied debt ledger missing required metrics object") (t "")))
+                  (ms (if (has inner "metrics") (get inner "metrics") (make-map))) (bs (if (has inner "buckets") (get inner "buckets") (make-map)))
+                  (m-err (cond ((fx> (len h-err) 0) h-err) ((not (mapp ms)) "Step 0: debt_bank.metrics must be an object")
+                               ((and debt-supplied (fx= (map-len ms) 0)) "Step 0: supplied debt_bank.metrics cannot be empty")
+                               (t (map-fold (lambda ((e str) (k str) (v any)) -> str (if (fx> (len e) 0) e
+                                                (let ((zl (and (mapp v) (has v "zero_locked") (js/jget-bool v "zero_locked" nil))))
+                                                  (cond ((not (mapp v)) (cat "Step 0: debt_bank.metrics." k " must be an object"))
+                                                        ((and (has v "zero_locked") (not (bool-val-p (get v "zero_locked"))))
+                                                         (cat "Step 0: debt_bank.metrics." k ".zero_locked must be boolean"))
+                                                        ((and (not zl) (not (has v "eff_best")))
+                                                         (cat "Step 0: debt_bank.metrics." k " missing required eff_best"))
+                                                        ((and (has v "eff_best") (let ((ev (get v "eff_best"))) (not (and (or (numberp ev) (f64p ev))
+                                                                          (let ((ef (if (f64p ev) ev (f64 ev)))) (and (if zl (pgt/f64-ge ef 0.0) (f64> ef 0.0))
+                                                                                 (in-fixnum-range-p ef)))))))
+                                                         (cat "Step 0: debt_bank.metrics." k ".eff_best must be valid non-negative/positive number"))
+                                                        ((and (has v "workload_sha") (not (and (stringp (get v "workload_sha")) (hex64-p (get v "workload_sha")))))
+                                                         (cat "Step 0: debt_bank.metrics." k ".workload_sha must be 64-hex SHA-256"))
+                                                        ((and strict-coh (not (has v "workload_sha")))
+                                                         (cat "Step 0: non-advisory debt_bank.metrics." k " missing required workload_sha"))
+                                                        ((and (has v "workload_sha") (has o-wls k) (stringp (get o-wls k))
+                                                              (not (equal (get v "workload_sha") (get o-wls k))))
+                                                         (cat "Step 0: debt_bank.metrics." k ".workload_sha mismatch with report/catalog pin"))
+                                                        (t ""))))) "" ms)))) (b-err (cond ((fx> (len m-err) 0) m-err)
+                      ((not (mapp bs)) "Step 0: debt_bank.buckets must be an object") (t
+                       (map-fold (lambda ((e str) (k str) (v any)) -> str (if (fx> (len e) 0) e
+                                     (cond ((not (mapp v)) (cat "Step 0: debt_bank.buckets." k " must be an object"))
+                                           ((and (has v "pay_down_mode") (not (bool-val-p (get v "pay_down_mode"))))
+                                            (cat "Step 0: debt_bank.buckets." k ".pay_down_mode must be boolean")) (t "")))) "" bs)))))
+             (if (fx> (len b-err) 0) (cons nil b-err) (cons t inner))))))))
+  ;; True when `av / bv <= 1 + cap_pct / 100` using multiplicative comparison with tiny IEEE-754 rounding tolerance.
+  (def- ratio-le-pct-p ((bv f64) (av f64) (cap-pct f64)) -> bool (pgt/f64-le av (f64* bv (f64+ (f64+ 1.0 (f64/ cap-pct 100.0)) 1e-12))))
+  ;; Accumulates log-gain `-ln(after / before)` across metric list `ms` safely without quotient overflow/underflow.
+  (def- geomean-gain-loop ((ms (list str)) (before any) (after any) (sum f64) (cnt i64)) -> (pair i64 f64)
+    (if (null ms) (cons cnt (if (fx> cnt 0) (f64/ sum (f64 cnt)) 0.0)) (let* ((k (car ms)) (bv (mget-f64 before k)) (av (mget-f64 after k)))
+        (if (and (car bv) (car av) (f64> (cdr bv) 0.0) (f64> (cdr av) 0.0))
+          (geomean-gain-loop (cdr ms) before after (f64+ sum (f64- 0.0 (pgt/f64-log-ratio (cdr av) (cdr bv)))) (fx+ cnt 1))
+          (geomean-gain-loop (cdr ms) before after sum cnt)))))
+  ;; True when metric `k` is a core `-O2` compile row for `compile.o2_geomean.insns`.
+  (def- core-o2-compile-p ((k str)) -> bool (or (equal k "compile.stage2_self.insns") (and (s/starts-with k "compile.") (s/ends-with k "_o2_x64.insns"))))
+  ;; True when metric `k` belongs to the `footprint` (`size.os_geomean.bytes`) aggregate (Rule 2b `.bytes` excluding fast-dev x64 `hello_o0_x64`/`hello_o1_x64` exceptions).
+  (def- footprint-agg-p ((pol any) (k str)) -> bool (and (equal (pgt/metric-rule pol k) "rule2b") (s/ends-with k ".bytes")
+         (not (equal k "size.hello_o0_x64.bytes")) (not (equal k "size.hello_o1_x64.bytes"))))
+  ;; Tail-recursively filters string list `ks` by predicate `pred`.
+  (def- filter-ks-loop ((ks (list str)) (pred any) (acc (list str))) -> (list str) (if (null ks) (reverse acc)
+      (filter-ks-loop (cdr ks) pred (if (pred (car ks)) (cons (car ks) acc) acc))))
+  ;; Computes the 4 reserved profile aggregate log-gains `{o2, o2-paydown, fast-dev, footprint}` over `(before, after)`.
+  (def compute-profile-gains ((pol any) (before any) (after any)) -> (map str f64)
+    (let* ((ks (map-fold (lambda ((acc (list str)) (k str) (_v any)) -> (list str) (if (has before k) (cons k acc) acc)) nil after))
+           (rt-ks (filter-ks-loop ks (lambda ((k str)) -> bool (and (s/starts-with k "runtime.") (s/ends-with k ".insns"))) nil))
+           (o2c-ks (filter-ks-loop ks core-o2-compile-p nil))
+           (o1c-ks (filter-ks-loop ks (lambda ((k str)) -> bool (equal (pgt/metric-rule pol k) "rule3")) nil))
+           (os-ks (filter-ks-loop ks (lambda ((k str)) -> bool (footprint-agg-p pol k)) nil)) (g-o2 (cdr (geomean-gain-loop rt-ks before after 0.0 0)))
+           (g-pd (cdr (geomean-gain-loop o2c-ks before after 0.0 0))) (g-fd (cdr (geomean-gain-loop o1c-ks before after 0.0 0)))
+           (g-fp (cdr (geomean-gain-loop os-ks before after 0.0 0)))) (map "o2" g-o2 "o2-paydown" g-pd "fast-dev" g-fd "footprint" g-fp)))
+  ;; Computes effective single-commit log cost `c_eff` honoring `epsilon_bp` (`0.0` inside deadband) using safe `f64-log-ratio`.
+  (def- eff-cost-log ((bv f64) (av f64) (eps-bp i64)) -> f64 (if (or (pgt/f64-le bv 0.0) (pgt/f64-le av 0.0)) 0.0
+      (let ((thr (f64+ 1.0 (f64/ (f64 eps-bp) 10000.0)))) (if (pgt/f64-le av (f64* bv thr)) 0.0 (pgt/f64-log-ratio av bv)))))
+  ;; Returns `budgets.json` Gate 2 numeric ceiling for metric `k` using pre-resolved profile `prof-m` (`-1` if absent).
+  (def- budget-val-for ((budgets any) (prof-m any) (k str)) -> i64
+    (if (not (mapp budgets)) -1 (let ((bv (pgv/budget-of budgets prof-m k))) (if (numberp bv) bv -1))))
+  ;; Returns effective Gate 2 upper bound for metric `k` under live `verdict.aln` `row-limit` semantics (`-1` if absent).
+  (def- gate2-limit-for ((budgets any) (prof-m any) (k str)) -> i64 (let ((bv (budget-val-for budgets prof-m k)))
+      (if (fx< bv 0) -1 (pgv/row-limit budgets k bv (pgv/tol-of budgets (pgv/metric-cat k))))))
+  ;; Returns Gate 1 parent-delta upper bound for metric `k` from `bv` (`verdict.aln` `gate1-limit` semantics).
+  (def- gate1-limit-for ((budgets any) (k str) (bv i64)) -> i64 (pgv/gate1-limit budgets k (pgv/metric-cat k) bv t))
+  ;; True when `verdict.aln` treats metric `k` as non-blocking WARN/INFO (wall_us, cycles, branch_misses, size.tests.loc, info.*, mt-par-rss).
+  (def- non-blocking-cat-p ((k str)) -> bool (let ((c (pgv/metric-cat k))) (or (s/starts-with k "info.") (equal c "info") (equal c "wall") (equal c "cycles")
+          (equal c "branch_misses") (pgv/mt-par-rss-p k))))
+  ;; Unwraps `bench_history.aln --check --json` `debt_bank` envelope when present, returning the normalized Debt-Bank map.
+  (def- unwrap-debt-in ((debt-in any)) -> any (cond ((and (mapp debt-in) (has debt-in "debt_bank") (mapp (get debt-in "debt_bank"))) (get debt-in "debt_bank"))
+      ((mapp debt-in) debt-in) (t (make-map))))
+  ;; ===========================================================================
+  ;; Step 0, Step 1, Universal Final Gate Check, Step 2, and Step 3
+  ;; ===========================================================================
+  ;; Checks that no non-info key in `before` is silently dropped from `after`.
+  (def- step0-check-missing ((before any) (after any) (errs (list str))) -> (list str) (if (not (mapp before)) errs
+      (map-fold (lambda ((cur (list str)) (k str) (_v any)) -> (list str) (if (or (s/starts-with k "info.") (has after k)) cur
+                    (cons (cat "Step 0: baseline metric missing from head report: " k) cur))) errs before)))
+  ;; Step 0 domain, catalog-membership, sample-positivity, and Rule 6 validation symmetrically over BOTH `before` and `after`.
+  (def- step0-validate ((pol any) (ks (list str)) (before any) (after any) (bsmp any) (asmp any)
+                        (reg-ids (map str bool)) (req-reg bool) (errs (list str))) -> (list str) (if (null ks) (reverse (step0-check-missing before after errs))
+      (let* ((k (car ks)) (cl (pgt/classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)) (dom (at cl 2))
+             (av (mget-f64 after k)) (bv (mget-f64 before k)) (has-bef (and (mapp before) (fx> (map-len before) 0)))
+             (bad-asmp (and (mapp asmp) (has asmp k) (or (not (numberp (get asmp k))) (fx<= (get asmp k) 0))))
+             (bad-bsmp (and (mapp bsmp) (has bsmp k) (or (not (numberp (get bsmp k))) (fx<= (get bsmp k) 0)))) (e1 (cond ((equal bkt "info_only")
+                    (if (or (not (car av)) (f64< (cdr av) 0.0) (and (car bv) (f64< (cdr bv) 0.0)))
+                      (cons (cat "Step 0: invalid negative/non-finite info metric: " k) errs) errs))
+                   ((equal rule "rule6") (cons (cat "Step 0: unmapped metric ID: " k) errs)) ((and req-reg (fx> (map-len reg-ids) 0) (not (has reg-ids k)))
+                    (cons (cat "Step 0: unregistered metric ID absent from protected budgets.json: " k) errs))
+                   ((or bad-asmp bad-bsmp) (cons (cat "Step 0: non-positive sample count for " k) errs))
+                   ((not (car av)) (cons (cat "Step 0: non-finite/missing after value for " k) errs))
+                   ((and has-bef (not (has before k))) (cons (cat "Step 0: head-only metric absent from baseline report: " k) errs))
+                   ((and (has before k) (not (car bv))) (cons (cat "Step 0: non-finite before value for " k) errs))
+                   ((or (f64< (cdr av) 0.0) (and (car bv) (f64< (cdr bv) 0.0))) (cons (cat "Step 0: negative value forbidden on either side for " k) errs))
+                   ((and (equal dom "pos_num") (or (pgt/f64-le (cdr av) 0.0) (and (car bv) (pgt/f64-le (cdr bv) 0.0))))
+                    (cons (cat "Step 0: pos_num metric requires strictly positive values: " k) errs)) ((and (equal dom "nonneg_int_ceiling")
+                         (or (not (exact-nonneg-int-p (cdr av))) (and (car bv) (not (exact-nonneg-int-p (cdr bv))))))
+                    (cons (cat "Step 0: ceiling metric requires exact non-negative integers on both sides: " k) errs))
+                   ((or (not (in-fixnum-range-p (cdr av))) (and (car bv) (not (in-fixnum-range-p (cdr bv)))))
+                    (cons (cat "Step 0: value exceeds safe exact integer range (<= 2^53 - 1): " k) errs)) (t errs))))
+        (step0-validate pol (cdr ks) before after bsmp asmp reg-ids req-reg e1))))
+  ;; Checks ALL rival_roster entries mapped to metric `k` (multi-rival Rule 2d intersection on `host`), returning `(cons red-errs advs)`.
+  (def- check-rival-entries ((es (list any)) (k str) (host str) (dpct f64) (tie-pct f64) (re (list str)) (adv (list str))) -> (pair (list str) (list str))
+    (if (null es) (cons re adv) (let* ((riv (car es)) (rmarg (pgt/rival-margin-for-host riv host))
+             (is-r1 (and (mapp riv) (fx= (js/jget-int riv "incumbent_rank" 2) 1))) (breach (and is-r1 (pgt/f64-ge rmarg 0.0) (f64> dpct 0.10)
+                          (pgt/f64-le (f64- rmarg dpct) (f64+ tie-pct 0.0000001)))) (rid (if (mapp riv) (js/jget-str riv "id" k) k))
+             (re1 (if breach (cons (cat "Layer 2 #1 rival lead tie-band breach on " k " [" rid "] (+"
+                                        (pgt/fmt-f64-2 dpct) "% vs margin " (pgt/fmt-f64-2 rmarg) "%)") re) re))
+             (adv1 (if (and is-r1 (f64> dpct 0.10) (not breach)) (cons (cat "ADVISORY_RIVAL_WATCH:" k ":" rid ":+" (pgt/fmt-f64-2 dpct) "%") adv) adv)))
+        (check-rival-entries (cdr es) k host dpct tie-pct re1 adv1))))
+  ;; Step 1: Rule 1 invariants, Rule 2a live abs_limit ceilings, zero_locked/sticky_zero `0 -> pos`, multi-rival tie-band, and exact multiplicative +8.0% Debt Cap.
+  (def- step1-check ((pol any) (budgets any) (prof-m any) (host str) (ks (list str)) (before any) (after any) (dn any) (rebase-map (map str f64))) -> (vec any)
+    (let* ((dm-in (js/jget-map dn "metrics" (make-map))) (db-in (js/jget-map dn "buckets" (make-map)))
+           (db-cfg (js/jget-map pol "debt_bank" (make-map))) (cap-pct (js/jget-f64 db-cfg "cap_pct" 8.0))
+           (ent-pct (js/jget-f64 db-cfg "pay_down_enter_pct" 6.0))
+           (tie-pct (js/jget-f64 (js/jget-map pol "roi_thresholds" (make-map)) "rival_tie_band_pct" 1.0))
+           (r2a-m (js/jget-map (js/jget-map pol "classification" (make-map)) "rule2a_abs_limits" (make-map))))
+      (step1-loop pol budgets prof-m host ks before after dm-in db-in rebase-map cap-pct ent-pct tie-pct r2a-m nil nil nil (make-map) (make-map))))
+  ;; Tail-recursive Step 1 scan over all metrics `ks`.
+  (def- step1-loop ((pol any) (budgets any) (prof-m any) (host str) (ks (list str)) (before any) (after any)
+                    (dm-in any) (db-in any) (rebase-map (map str f64)) (cap-pct f64) (ent-pct f64)
+                    (tie-pct f64) (r2a-m any) (red-errs (list str)) (debt-errs (list str))
+                    (advs (list str)) (bkt-proj (map str any)) (dmult (map str i64))) -> (vec any) (if (null ks)
+      (let* ((dmult1 (apply-parent-pd-dmult db-in (pgt/debt-bank-buckets pol) dmult))
+             (vo (cond ((pairp red-errs) "REJECT_RED_LINE") ((pairp debt-errs) "ESCALATE_DEBT_CAP") (t ""))))
+        (vec vo (reverse red-errs) (reverse debt-errs) (reverse advs) bkt-proj dmult1))
+      (let* ((k (car ks)) (cl (pgt/classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)) (in-db (at cl 3))) (if (equal bkt "info_only")
+          (step1-loop pol budgets prof-m host (cdr ks) before after dm-in db-in rebase-map cap-pct ent-pct tie-pct r2a-m red-errs debt-errs advs bkt-proj dmult)
+          (let* ((av (cdr (mget-f64 after k))) (bv-p (mget-f64 before k)) (bv (if (car bv-p) (cdr bv-p) av))
+                 (ment (if (has dm-in k) (js/jget-map dm-in k (make-map)) (make-map)))
+                 (zlock (or (js/jget-bool ment "zero_locked" nil) (pgt/policy-sticky-zero-p pol k)))
+                 (pb (budget-val-for budgets prof-m k)) (re1 (cond ((and (equal rule "rule1") (f64> av 0.0))
+                             (cons (cat "Rule 1 invariant violated: " k " = " (str (f64->int av))) red-errs))
+                            ((and (equal rule "rule2a") (fx>= pb 0)) (let* ((al (js/jget-int r2a-m k 0))
+                                    (tlim (pgv/limit-of pb (pgv/tol-of budgets (pgv/metric-cat k))))
+                                    (alim (fx+ pb al)) (lim (if (fx< alim tlim) alim tlim))) (if (f64> av (f64 lim))
+                                 (cons (cat "Rule 2a frozen ceiling violated: " k " = " (str (f64->int av)) " > " (str lim)) red-errs) red-errs)))
+                            ((and (s/starts-with k "mem.") (equal bkt "gc_alloc") (or zlock (f64= bv 0.0)) (f64> av 0.0))
+                             (cons (cat "Layer 2 zero-alloc/zero-GC Red Line violated (0 -> positive): " k) red-errs)) (t red-errs)))
+                 ;; Rival roster local check across ALL entries mapped to metric `k` (strict per-host intersection)
+                 (rivs (pgt/rival-entries-for-metric pol k)) (dpct (if (f64> bv 0.0) (f64* 100.0 (f64- (f64/ av bv) 1.0)) 0.0))
+                 (rv-r (check-rival-entries rivs k host dpct tie-pct re1 advs)) (re2 (car rv-r)) (adv1 (cdr rv-r))
+                 ;; Debt-Bank projection: missing eff_best seeds from min(protected_base_budget, measured_parent)
+                 (eb0 (let ((e (js/jget-f64 ment "eff_best" -1.0))) (cond ((f64> e 0.0) e)
+                              ((and (fx> pb 0) (f64> bv 0.0)) (pgt/f64-min (f64 pb) bv)) ((f64> bv 0.0) bv)
+                              ((fx> pb 0) (f64 pb)) (t -1.0)))) (rfac (if (has rebase-map k) (get rebase-map k) 1.0))
+                 (eb (if (f64> eb0 0.0) (f64* eb0 rfac) -1.0)) (proj-d (if (and in-db (f64> eb 0.0) (f64> av 0.0)) (pgt/f64-log-ratio av eb) 0.0))
+                 (worsened (and (f64> eb0 0.0) (f64> (f64* av eb0) (f64* bv eb))))
+                 (de1 (if (and in-db (f64> eb 0.0) (f64> av 0.0) (ratio-ge-pct-p eb av cap-pct) worsened)
+                        (cons (cat "Step 1 Debt Cap (+" (pgt/fmt-f64-2 cap-pct) "%) breached on " k " (" bkt "): projected "
+                                   (pgt/fmt-f64-3 (f64* 100.0 (f64- (f64/ av eb) 1.0))) "%") debt-errs) debt-errs))
+                 (dm1 (if (and in-db (f64> eb 0.0) (ratio-ge-pct-p eb av ent-pct)) (put dmult bkt 2) dmult))
+                 (bp1 (if (and in-db (f64> eb 0.0)) (update-bkt-proj bkt-proj bkt k av bv eb proj-d) bkt-proj)))
+            (step1-loop pol budgets prof-m host (cdr ks) before after dm-in db-in rebase-map cap-pct ent-pct tie-pct r2a-m re2 de1 adv1 bp1 dm1))))))
+  ;; Marks `dmult[bkt] = 2` whenever bucket `bkt` is already in `pay_down_mode` in parent Debt-Bank state `db-in`.
+  (def- apply-parent-pd-dmult ((db-in any) (bkts (list str)) (dmult (map str i64))) -> (map str i64) (if (null bkts) dmult
+      (let* ((b (car bkts)) (be (if (and (mapp db-in) (has db-in b)) (js/jget-map db-in b (make-map)) (make-map))) (pd (js/jget-bool be "pay_down_mode" nil)))
+        (apply-parent-pd-dmult db-in (cdr bkts) (if pd (put dmult b 2) dmult)))))
+  ;; Tracks per-bucket worst overall projected drift and worst regressed (`after > before`) projected drift.
+  (def- update-bkt-proj ((bp (map str any)) (bkt str) (k str) (av f64) (bv f64) (eb f64) (pd f64)) -> (map str any)
+    (let* ((cur (if (has bp bkt) (get bp bkt) (vec -1.0 0.0 1.0 -1.0 0.0 1.0 nil nil)))
+           (is-reg (f64> av bv)) (is-dn (f64< av bv)) (nreg-d (if (and is-reg (f64> pd (at cur 0))) pd (at cur 0)))
+           (nreg-a (if (and is-reg (f64> pd (at cur 0))) av (at cur 1))) (nreg-e (if (and is-reg (f64> pd (at cur 0))) eb (at cur 2)))
+           (nwst-d (if (f64> pd (at cur 3)) pd (at cur 3))) (nwst-a (if (f64> pd (at cur 3)) av (at cur 4))) (nwst-e (if (f64> pd (at cur 3)) eb (at cur 5))))
+      (put bp bkt (vec nreg-d nreg-a nreg-e nwst-d nwst-a nwst-e (or (at cur 6) is-reg) (or (at cur 7) is-dn)))))
+  ;; True when section-transfer exemption for metric `k` covers measured byte delta `av - bv` (`sec-xfer[k]` holds either verified integer `padding_bytes` bound or legacy `t`, always capped by `max-pad`).
+  (def- sec-xfer-covers-p ((sec-xfer any) (k str) (bv f64) (av f64) (max-pad f64)) -> bool
+    (if (not (and (mapp sec-xfer) (has sec-xfer k))) nil (let* ((v (get sec-xfer k))
+             (lim (cond ((numberp v) (pgt/f64-min max-pad (f64 v))) ((f64p v) (pgt/f64-min max-pad v))
+                        ((eq v t) max-pad) (t -1.0)))) (and (f64> lim 0.0) (pgt/f64-le (f64- av bv) lim)))))
+  ;; True when `br-spec` explicitly authorizes a Gate 2 head-budget ceiling raise on `k` (NEVER authorizes protected Rule 2a/2b/3 via a bare boolean; requires per-metric verified map entry!).
+  (def- br-allows-k-p ((pol any) (br-spec any) (k str)) -> bool (let ((rule (pgt/metric-rule pol k))) (cond ((mapp br-spec) (has br-spec k))
+            ((and br-spec (not (or (equal rule "rule2a") (equal rule "rule2b") (equal rule "rule3")))) t) (t nil))))
+  ;; Universal Final Gate Check: evaluates Gate 1 strictly under parent `g1-bud` and Gate 2 strictly under effective head `g2-bud`/`g2-prof` (failing closed if `g2-bud` omits a ceiling present in `g1-bud` or raises a ceiling without verified per-metric raise authorization `br-spec`, while honoring `samples < 3` RSS WARN parity across both reports).
+  (def- universal-final-gate ((pol any) (g1-bud any) (base-prof any) (g2-bud any) (g2-prof any) (br-spec any)
+                              (ks (list str)) (before any) (after any) (bsamples any) (asamples any)
+                              (g1-exempt (map str bool)) (sec-xfer any) (waived (map str bool))
+                              (win-prof str) (bands (list str)) (errs (list str))) -> (list str)
+    (if (null ks) (reverse errs) (let* ((k (car ks)) (av-f (cdr (mget-f64 after k))) (bv-p (mget-f64 before k)) (bv-f (if (car bv-p) (cdr bv-p) av-f))
+             (av-i (f64->int (f64-floor (f64+ av-f 0.5)))) (bv-i (f64->int (f64-floor (f64+ bv-f 0.5))))
+             (asmp (if (and (mapp asamples) (has asamples k) (numberp (get asamples k))) (get asamples k) 3))
+             (bsmp (if (and (mapp bsamples) (has bsamples k) (numberp (get bsamples k))) (get bsamples k) 3))
+             (is-rss (and (s/starts-with k "mem.") (s/ends-with k ".max_rss_kb"))) (g2-nonblk (or (non-blocking-cat-p k) (and is-rss (fx< asmp 3))))
+             (g1-nonblk (or g2-nonblk (and is-rss (fx< bsmp 3)))) (base-g2 (gate2-limit-for g1-bud base-prof k)) (g2-lim (gate2-limit-for g2-bud g2-prof k))
+             (e1 (cond (g2-nonblk errs) ((and (fx>= base-g2 0) (fx< g2-lim 0)) (cons (cat "Gate 2 ceiling omitted from head budgets: " k) errs))
+                       ((and (fx>= base-g2 0) (fx> g2-lim base-g2) (not (br-allows-k-p pol br-spec k)))
+                        (cons (cat "Gate 2 head ceiling raised (" (str base-g2) "->" (str g2-lim) ") without verified metric-scoped raise authorization: " k) errs))
+                       ((and (fx>= g2-lim 0) (fx> av-i g2-lim)) (cons (cat "Gate 2 ceiling exceeded: " k " = " (str av-i) " > " (str g2-lim)) errs))
+                       (t errs))) (g1-lim (if (and (car bv-p) (fx>= bv-i 0)) (gate1-limit-for g1-bud k bv-i) -1))
+             (g1-hit (and (not g1-nonblk) (car bv-p) (fx>= g1-lim 0) (fx> av-i g1-lim))) (e2 (cond ((not g1-hit) e1)
+                       ((gate1-bypassed-p pol k bv-f av-f after g1-exempt sec-xfer waived win-prof bands) e1)
+                       (t (cons (cat "Gate 1 parent-delta limit exceeded: " k " = " (str av-i) " > " (str g1-lim)) e1)))))
+        (universal-final-gate pol g1-bud base-prof g2-bud g2-prof br-spec (cdr ks) before after bsamples asamples g1-exempt sec-xfer waived win-prof bands e2))))
+  ;; True when a Gate 1 hit on `k` is legitimately masked (NEVER masks `nonneg_int_ceiling` via profile cap, NEVER masks companion rows whose primary is absent from `after`!).
+  (def- gate1-bypassed-p ((pol any) (k str) (bv f64) (av f64) (after any) (g1-exempt (map str bool))
+                          (sec-xfer any) (waived (map str bool)) (win-prof str) (bands (list str))) -> bool
+    (let* ((max-pad (js/jget-f64 pol "section_transfer_max_bytes" 256.0)) (cl (pgt/classify-metric pol k)) (rule (at cl 0)) (dom (at cl 2))
+           (cprim (if (equal rule "rule5") "" (pgt/companion-primary-id pol k)))
+           (bkt (cond ((and (equal rule "rule5") (not (equal dom "nonneg_int_ceiling"))) (at cl 1))
+                      ((and (fx> (len cprim) 0) (mapp after) (has after cprim)) (pgt/metric-bucket pol cprim)) (t "")))) (cond ((has g1-exempt k) t)
+            ((and (has waived k) (or (equal rule "rule2b") (equal rule "rule3"))) t)
+            ((and (equal rule "rule2b") (s/ends-with k ".bytes") (sec-xfer-covers-p sec-xfer k bv av max-pad)) t)
+            ((and (fx> (len win-prof) 0) (not (equal win-prof "override")) (fx> (len bkt) 0) (f64> bv 0.0))
+             (let* ((h (pgt/profile-hurdle pol win-prof bkt)) (cap (pgt/profile-cap-pct pol win-prof bkt))
+                    (bcap (pgt/profile-borderline-cap-pct pol win-prof bkt)) (eff-cap (if (and (mem-str-p bkt bands) (f64> bcap cap)) bcap cap)))
+               (and (f64> h 0.0) (ratio-le-pct-p bv av eff-cap)))) (t nil))))
+  ;; True when string x is a member of string list xs.
+  (def- mem-str-p ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (mem-str-p x (cdr xs)))))
+  ;; Step 2 check: policy-driven priced-bucket caps and exact `pad-cnt == 1` tracking for `PARETO_PADDED`.
+  (def- step2-scan ((pol any) (ks (list str)) (before any) (after any) (bkt-exempt (map str bool)) (g1-exempt (map str bool)) (sec-xfer any)
+                    (elig bool) (any-reg bool) (bad-non-pad bool) (pad-cnt i64) (adv-r23 bool)) -> (vec any)
+    (if (null ks) (vec elig any-reg (and (fx= pad-cnt 1) (not bad-non-pad)) adv-r23)
+      (let* ((k (car ks)) (cl (pgt/classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1))) (if (equal bkt "info_only")
+          (step2-scan pol (cdr ks) before after bkt-exempt g1-exempt sec-xfer elig any-reg bad-non-pad pad-cnt adv-r23)
+          (let* ((av (cdr (mget-f64 after k))) (bv-p (mget-f64 before k)) (bv (if (car bv-p) (cdr bv-p) av)) (raw-reg (and (car bv-p) (f64> av bv)))
+                 (max-pad (js/jget-f64 pol "section_transfer_max_bytes" 256.0)) (is-pad (and raw-reg (equal rule "rule2b") (s/ends-with k ".bytes")
+                              (sec-xfer-covers-p sec-xfer k bv av max-pad))) (ce (if raw-reg (eff-cost-log bv av (pgt/metric-eps-bp pol k)) 0.0))
+                 (exempted (or (has bkt-exempt bkt) (has g1-exempt k))) (bcap (pgt/profile-cap-pct pol "o2" bkt))
+                 (breach (and (equal rule "rule5") (not (equal (at cl 2) "nonneg_int_ceiling")) (not exempted)
+                              (or (and (equal bkt "o2_compile_time") (f64> ce 0.0)) (and (f64> bcap 0.0) (f64> bv 0.0) (not (ratio-le-pct-p bv av bcap))))))
+                 (loc0-bad (and (equal rule "rule5") (equal (at cl 2) "nonneg_num") (s/ends-with k ".loc") (f64= bv 0.0) (f64> av 0.0) (not exempted)))
+                 (nadv (or adv-r23 (and (or (equal rule "rule2b") (equal rule "rule3")) (f64> ce 0.0) (not exempted) (not is-pad)))))
+            (step2-scan pol (cdr ks) before after bkt-exempt g1-exempt sec-xfer (and elig (not breach) (not loc0-bad)) (or any-reg raw-reg)
+                        (or bad-non-pad (and raw-reg (not is-pad))) (if is-pad (fx+ pad-cnt 1) pad-cnt) nadv))))))
+  ;; Collects Step 3 Tradeoff Red-Line violations (including raw 0 -> pos on Rule 2b `.loc` ceilings!), waived metrics, and worst priced cost per bucket.
+  (def- step3-collect ((pol any) (ks (list str)) (before any) (after any) (sec-xfer any)
+                       (waived (map str bool)) (red-errs (list str)) (loc0-errs (list str)) (ov-used bool)
+                       (wlist (list str)) (b-log (map str f64)) (b-pct (map str f64)) (b-bv (map str f64))
+                       (b-av (map str f64)) (b-met (map str str))) -> (vec any)
+    (if (null ks) (vec (reverse red-errs) (reverse loc0-errs) ov-used (reverse wlist) b-log b-pct b-bv b-av b-met)
+      (let* ((k (car ks)) (cl (pgt/classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)) (dom (at cl 2))) (if (equal bkt "info_only")
+          (step3-collect pol (cdr ks) before after sec-xfer waived red-errs loc0-errs ov-used wlist b-log b-pct b-bv b-av b-met)
+          (let* ((av (cdr (mget-f64 after k))) (bv-p (mget-f64 before k)) (bv (if (car bv-p) (cdr bv-p) av)) (raw-reg (and (car bv-p) (f64> av bv)))
+                 (max-pad (js/jget-f64 pol "section_transfer_max_bytes" 256.0)) (is-pad (and raw-reg (equal rule "rule2b") (s/ends-with k ".bytes")
+                              (sec-xfer-covers-p sec-xfer k bv av max-pad)))
+                 (ce (if (and raw-reg (not is-pad)) (eff-cost-log bv av (pgt/metric-eps-bp pol k)) 0.0))
+                 (pct (if (and raw-reg (f64> bv 0.0)) (f64* 100.0 (f64- (f64/ av bv) 1.0)) 0.0)) (r23-hit (and (or (equal rule "rule2b") (equal rule "rule3"))
+                               (or (f64> ce 0.0) (and (equal dom "nonneg_int_ceiling") raw-reg (not is-pad))))))
+            (cond ((and (equal rule "rule2a") raw-reg) (step3-collect pol (cdr ks) before after sec-xfer waived
+                                  (cons (cat "Step 3 Rule 2a non-waivable Red Line regressed: " k) red-errs)
+                                  loc0-errs ov-used wlist b-log b-pct b-bv b-av b-met)) (r23-hit (if (has waived k)
+                     (step3-collect pol (cdr ks) before after sec-xfer waived red-errs loc0-errs t (cons k wlist) b-log b-pct b-bv b-av b-met)
+                     (step3-collect pol (cdr ks) before after sec-xfer waived
+                                    (cons (cat "Step 3 Tradeoff Red Line (" rule ") regressed without waiver: " k) red-errs)
+                                    loc0-errs ov-used wlist b-log b-pct b-bv b-av b-met)))
+                  ((and (equal rule "rule5") (equal dom "nonneg_num") (s/ends-with k ".loc") (f64= bv 0.0) (f64> av 0.0))
+                   (step3-collect pol (cdr ks) before after sec-xfer waived red-errs
+                                  (cons (cat "Step 3 rejects 0 -> positive .loc creation (use non-tradeoff Step 2): " k) loc0-errs)
+                                  ov-used wlist b-log b-pct b-bv b-av b-met)) ((and (equal rule "rule5") (not (equal dom "nonneg_int_ceiling")) (f64> ce 0.0))
+                   (let ((better (or (not (has b-log bkt)) (f64> ce (get b-log bkt)))))
+                     (step3-collect pol (cdr ks) before after sec-xfer waived red-errs loc0-errs ov-used wlist
+                                    (if better (put b-log bkt ce) b-log) (if better (put b-pct bkt pct) b-pct)
+                                    (if better (put b-bv bkt bv) b-bv) (if better (put b-av bkt av) b-av) (if better (put b-met bkt k) b-met))))
+                  (t (step3-collect pol (cdr ks) before after sec-xfer waived red-errs loc0-errs ov-used wlist b-log b-pct b-bv b-av b-met))))))))
+  ;; Evaluates one Step 3 candidate `(prof, is-flip-bonus)` with separate `has-vflip`, separate `br-auth` (Gate 2 authorization map/bool) vs `any-raised` (genuine budget-raised bool for Tier A eligibility), and separate parent `g1-bud`/`base-prof` vs head `g2-bud`/`g2-prof` budgets, recording `used-flip` in slot 7 when `has-vflip` was actually relied on (`is-flip-bonus` OR borderline/floor qualification!).
+  (def- eval-candidate ((pol any) (g1-bud any) (base-prof any) (g2-bud any) (g2-prof any) (ks (list str)) (before any) (after any)
+                        (bsamples any) (asamples any) (prof str) (is-flip bool) (has-vflip bool) (g-log f64) (mult f64)
+                        (b-log (map str f64)) (b-bv (map str f64)) (b-av (map str f64)) (dmult (map str i64)) (sec-xfer any)
+                        (waived (map str bool)) (br-auth any) (any-raised bool)) -> (vec any)
+    (let* ((rt (js/jget-map pol "roi_thresholds" (make-map))) (pass-min (js/jget-f64 rt "pass_min" 1.0)) (ta-min (js/jget-f64 rt "tier_a_min" 1.5))
+           (mat-log (f64- 0.0 (pgt/f64-ln (f64- 1.0 (f64/ (js/jget-f64 rt "material_runtime_geomean_pct" 1.0) 100.0)))))
+           (flip-h (js/jget-f64 rt "flip_o2_compile_hurdle" 3.0)) (flip-cap (js/jget-f64 rt "flip_max_compile_cost_pct" 1.5))
+           (bl-o2-g (f64- 0.0 (pgt/f64-ln (f64- 1.0 (f64/ (js/jget-f64 rt "borderline_o2_compile_geomean_pct" 15.0) 100.0)))))
+           (bl-rt-m (js/jget-f64 rt "borderline_runtime_tail_mult" 3.0))
+           (cr (map-fold (lambda ((st (vec any)) (bkt str) (clog f64)) -> (vec any) (if (not (at st 0)) st (let* ((bv (get b-bv bkt)) (av (get b-av bkt))
+                            (h0 (if (and is-flip (equal prof "o2") (equal bkt "o2_compile_time"))
+                                  flip-h (pgt/profile-hurdle pol prof bkt))) (cap (pgt/profile-cap-pct pol prof bkt))
+                            (bcap (pgt/profile-borderline-cap-pct pol prof bkt)) (dm (if (has dmult bkt) (get dmult bkt) 1)) (heff (f64* h0 (f64 dm))))
+                       (cond ((f64< h0 0.0) (vec nil 0.0 nil nil nil))
+                             ((and is-flip (equal bkt "o2_compile_time") (not (ratio-le-pct-p bv av flip-cap))) (vec nil 0.0 nil nil nil))
+                             ((ratio-le-pct-p bv av cap) (vec t (f64+ (at st 1) (f64* heff clog)) (or (at st 2) (fx= dm 2)) (at st 3) (at st 4)))
+                             ((and (f64> bcap cap) (ratio-le-pct-p bv av bcap) (or (and (equal bkt "o2_compile_time") (or has-vflip (pgt/f64-ge g-log bl-o2-g)))
+                                       (and (equal bkt "runtime_tail") (pgt/f64-ge (f64* mult g-log) (f64* bl-rt-m clog)))))
+                              (let ((relied-flip (and (equal bkt "o2_compile_time") (f64< g-log bl-o2-g) has-vflip)))
+                                (vec t (f64+ (at st 1) (f64* heff clog)) t (cons bkt (at st 3)) (or (at st 4) relied-flip))))
+                             (t (vec nil 0.0 nil nil nil)))))) (vec t 0.0 nil nil nil) b-log))
+           (ok-c (at cr 0)) (uc (at cr 1)) (force-b (at cr 2)) (bands (at cr 3)) (band-used-flip (at cr 4))
+           (floor-used-flip (and (equal prof "o2") (has b-log "o2_compile_time") (f64< g-log mat-log) has-vflip))
+           (used-flip (or is-flip band-used-flip floor-used-flip))) (cond ((not ok-c) (vec nil "" 0.0 0.0 nil prof is-flip nil))
+            ((and (equal prof "o2") (has b-log "o2_compile_time") (not has-vflip) (f64< g-log mat-log)) (vec nil "" 0.0 0.0 nil prof is-flip nil))
+            (t (let* ((is-zero-u (pgt/f64-le uc 0.0)) (roi (if is-zero-u -1.0 (f64/ (f64* mult g-log) uc))))
+                 (if (and (not is-zero-u) (f64< roi pass-min)) (vec nil "" roi uc bands prof is-flip used-flip)
+                   ;; Step 3 NEVER passes Step 2 generic g1-ex!
+                   (let ((fg-errs (universal-final-gate pol g1-bud base-prof g2-bud g2-prof br-auth ks before after bsamples asamples
+                                                        (make-map) sec-xfer waived prof bands nil)))
+                     (if (pairp fg-errs) (vec nil "" roi uc bands prof is-flip used-flip)
+                       (let ((is-a (and (pgt/profile-tier-a-allowed-p pol prof) (not used-flip) (not force-b)
+                                        (null bands) (not any-raised) (or is-zero-u (pgt/f64-ge roi ta-min)))))
+                         (vec t (if is-a "A" "B") roi uc bands prof is-flip used-flip))))))))))
+  ;; Ranks two surviving candidates `a` and `b` strictly Tier A before Tier B, then highest ROI, then deterministic tie-break.
+  (def- cand-better-p ((a (vec any)) (b (vec any))) -> bool (let ((ta (at a 1)) (tb (at b 1))) (cond
+        ((and (equal ta "A") (not (equal tb "A"))) t) ((and (not (equal ta "A")) (equal tb "A")) nil)
+        (t (let ((ra (at a 2)) (rb (at b 2))) (cond ((and (f64< ra 0.0) (pgt/f64-ge rb 0.0)) t)
+             ((and (pgt/f64-ge ra 0.0) (f64< rb 0.0)) nil) ((f64> ra rb) t) ((f64< ra rb) nil)
+             (t (fx< (cand-rank (at a 5) (at a 6)) (cand-rank (at b 5) (at b 6))))))))))
+  ;; Deterministic canonical profile tie-break rank.
+  (def- cand-rank ((prof str) (is-flip bool)) -> i64 (cond ((and (equal prof "o2") (not is-flip)) 0)
+      ((and (equal prof "o2") is-flip) 1) ((equal prof "footprint") 2) ((equal prof "fast-dev") 3) (t 4)))
+  ;; Picks winning candidate from list `cs` (`nil` if none pass).
+  (def- pick-best-cand ((cs (list (vec any))) (best any)) -> any (if (null cs) best (let ((c (car cs))) (if (not (at c 0)) (pick-best-cand (cdr cs) best)
+          (pick-best-cand (cdr cs) (if (or (null best) (cand-better-p c best)) c best))))))
+  ;; True when `pct` OR its 3-decimal rounded value sits within `0.01%` of policy Debt-Bank thresholds (`exit-pct`, `enter-pct`, `cap-pct`).
+  (def- near-bdy-any-p ((pct f64) (ex-p f64) (en-p f64) (cp-p f64)) -> bool (let ((r3 (f64/ (f64-floor (f64+ (f64* pct 1000.0) 0.5)) 1000.0)))
+      (or (pgt/f64-le (pgt/f64-abs (f64- pct ex-p)) 0.011) (pgt/f64-le (pgt/f64-abs (f64- r3 ex-p)) 0.01)
+          (pgt/f64-le (pgt/f64-abs (f64- pct en-p)) 0.011) (pgt/f64-le (pgt/f64-abs (f64- r3 en-p)) 0.01)
+          (pgt/f64-le (pgt/f64-abs (f64- pct cp-p)) 0.011) (pgt/f64-le (pgt/f64-abs (f64- r3 cp-p)) 0.01))))
+  ;; Formats exact `<proj>/<best>` when drift or its 3-decimal rounding sits within `0.01%` of policy Debt-Bank thresholds using lossless `fmt-f64-exact`, else `<P.PPP>%`.
+  (def- fmt-debt-val ((dr f64) (av f64) (eb f64) (ex-p f64) (en-p f64) (cp-p f64)) -> str (let ((pct (f64* 100.0 (f64- (pgt/f64-exp dr) 1.0))))
+      (if (near-bdy-any-p pct ex-p en-p cp-p) (cat (pgt/fmt-f64-exact av) "/" (pgt/fmt-f64-exact eb)) (cat (pgt/fmt-f64-3 pct) "%"))))
+  ;; Formats `debt=` comma-separated field across touched Debt-Bank buckets honoring configured `pay_down_enter_pct`, `pay_down_exit_pct`, and `cap_pct` from `pol` (emitting `;worst=` whenever `wst-d > reg-d`).
+  (def- fmt-debt-field ((pol any) (bkts (list str)) (bkt-proj (map str any)) (db-in any) (acc (list str))) -> str
+    (if (null bkts) (string-join (reverse acc) ",") (let ((b (car bkts))) (if (not (has bkt-proj b))
+          (fmt-debt-field pol (cdr bkts) bkt-proj db-in acc) (let* ((db-p (js/jget-map pol "debt_bank" (make-map)))
+                 (en-p (js/jget-f64 db-p "pay_down_enter_pct" 6.0)) (ex-p (js/jget-f64 db-p "pay_down_exit_pct" 2.0))
+                 (cp-p (js/jget-f64 db-p "cap_pct" 8.0)) (st (get bkt-proj b)) (any-r (at st 6)) (any-d (at st 7))
+                 (reg-d (if any-r (pgt/f64-max 0.0 (at st 0)) 0.0)) (wst-d (pgt/f64-max 0.0 (at st 3)))
+                 (wst-av (at st 4)) (wst-eb (at st 5)) (was-pd (and (mapp db-in) (has db-in b)
+                              (js/jget-bool (js/jget-map db-in b (make-map)) "pay_down_mode" nil)))
+                 (now-pd (and (f64> wst-eb 0.0) (f64> wst-av 0.0)
+                              (or (ratio-ge-pct-p wst-eb wst-av en-p) (and was-pd (ratio-ge-pct-p wst-eb wst-av ex-p)))))
+                 (reg-s (if any-r (fmt-debt-val reg-d (at st 1) (at st 2) ex-p en-p cp-p) "0.000%"))
+                 (wst-s (if (f64> wst-d reg-d) (cat ";worst=" (fmt-debt-val wst-d (at st 4) (at st 5) ex-p en-p cp-p)) ""))
+                 (ent (cat b ":" reg-s wst-s (if now-pd ":pd" "") (if (and (not any-r) any-d) ":down" ""))))
+            (fmt-debt-field pol (cdr bkts) bkt-proj db-in (cons ent acc)))))))
+  ;; Formats `cost=` items (using exact `<before>-><after>` for sub-0.01% costs and waived metrics).
+  (def- fmt-cost-items ((b-met (map str str)) (b-pct (map str f64)) (wlist (list str)) (before any) (after any)) -> str
+    (let* ((p-items (map-fold (lambda ((acc (list str)) (bkt str) (m str)) -> (list str) (let* ((pct (get b-pct bkt))
+                               (bv (f64->int (f64-floor (f64+ (cdr (mget-f64 before m)) 0.5)))) (av (f64->int (f64-floor (f64+ (cdr (mget-f64 after m)) 0.5))))
+                               (s0 (if (f64< pct 0.01) (cat m ":" (str bv) "->" (str av)) (cat m ":+" (pgt/fmt-f64-2 pct) "%")))) (cons s0 acc))) nil b-met))
+           (w-items (fmt-waived-loop wlist before after nil)) (all (append p-items w-items))) (if (null all) "none" (string-join all ","))))
+  ;; Formats waived metric cost items as exact `<before>-><after>`.
+  (def- fmt-waived-loop ((ws (list str)) (before any) (after any) (acc (list str))) -> (list str) (if (null ws)
+      (reverse acc) (let* ((m (car ws)) (bv (f64->int (f64-floor (f64+ (cdr (mget-f64 before m)) 0.5))))
+             (av (f64->int (f64-floor (f64+ (cdr (mget-f64 after m)) 0.5)))))
+        (fmt-waived-loop (cdr ws) before after (cons (cat m ":" (str bv) "->" (str av)) acc)))))
+  ;; Formats `dmult=` strictly for buckets with positive priced cost (`b-log`).
+  (def- fmt-dmult-field ((b-log (map str f64)) (dmult (map str i64))) -> str (string-join (map-fold (lambda ((acc (list str)) (b str) (_v f64)) -> (list str)
+                             (cons (cat b ":" (str (if (has dmult b) (get dmult b) 1))) acc)) nil b-log) ","))
+  ;; Formats ROI string conservatively so `roi < tier_a_min` (e.g. `1.496168`) NEVER rounds up to `1.50n` and erases Tier B obligations.
+  (def- fmt-roi-conservative ((roi f64) (ta-min f64)) -> str (let* ((s0 (pgt/fmt-f64-2 roi))
+           (s-ta (pgt/fmt-f64-2 ta-min))) (if (and (f64< roi ta-min) (equal s0 s-ta)) (cat (pgt/fmt-f64-2 (f64- ta-min 0.01)) "n") (cat s0 "n"))))
+  ;; Formats gain percentage faithfully (< 100%, preserving full decimal precision near 100% within `parse-dec-f64`'s representable domain).
+  (def- fmt-gain-pct ((gpct f64)) -> str (cond ((f64< gpct 0.01) "0.01")
+          ((pgt/f64-ge gpct 99.995) (pgt/fmt-f64-exact (pgt/f64-min gpct 99.999999999))) (t (pgt/fmt-f64-2 gpct))))
+  ;; Computes ROI consistent with the serialized gain string `gstr` when `gpct` was clamped near 100% (so emitted `roi=` always sits inside `gain=`'s verified rounding interval).
+  (def- consistent-roi ((roi f64) (gpct f64) (gstr str) (mult f64) (uc f64)) -> f64
+    (if (or (f64< gpct 99.995) (pgt/f64-le uc 0.0)) roi (let ((dp (pgt/parse-dec-f64 gstr))) (if (and (at dp 0) (f64< (at dp 1) 100.0))
+          (f64/ (f64* mult (f64- 0.0 (pgt/f64-ln (f64- 1.0 (f64/ (at dp 1) 100.0))))) uc) roi))))
+  ;; Formats canonical `Tradeoff:` trailer string from Step 3 winning candidate (carrying `base_tier=B` losslessly on waiver-only Tier C overrides!).
+  (def- build-tradeoff-trailer ((pol any) (win (vec any)) (gains (map str f64)) (scope str) (subj str)
+                                (ov-used bool) (wlist (list str)) (b-log (map str f64)) (b-pct (map str f64))
+                                (b-met (map str str)) (dmult (map str i64)) (bkt-proj (map str any)) (db-in any) (flip-str str) (mult f64)) -> (pair str str)
+    (let* ((prof (at win 5)) (used-flip (at win 7)) (uc (at win 3)) (roi0 (at win 2)) (bands (at win 4))
+           (ta-min (js/jget-f64 (js/jget-map pol "roi_thresholds" (make-map)) "tier_a_min" 1.5))
+           (base-t (at win 1)) (tier (if ov-used "C" base-t)) (waiver-only (and ov-used (pgt/f64-le uc 0.0)))
+           (p-out (if waiver-only "override" prof)) (gm (pgt/profile-gain-metric pol prof))
+           (gpct (f64* 100.0 (f64- 1.0 (pgt/f64-exp (f64- 0.0 (get gains prof)))))) (gstr (fmt-gain-pct gpct)) (roi (consistent-roi roi0 gpct gstr mult uc))
+           (cost-s (fmt-cost-items b-met b-pct wlist (get db-in "_before") (get db-in "_after")))
+           (roi-s (cond (waiver-only "override") ((pgt/f64-le uc 0.0) "inf") (t (fmt-roi-conservative roi ta-min))))
+           (dm-s (if waiver-only "" (fmt-dmult-field b-log dmult)))
+           (db-s (if waiver-only "" (fmt-debt-field pol (pgt/debt-bank-buckets pol) bkt-proj db-in nil)))
+           (trl (cat "Tradeoff: profile=" p-out " | gain=" gm ":-" gstr "% | cost=" cost-s
+                     " | roi=" roi-s " | scope=" scope (if (fx> (len dm-s) 0) (cat " | dmult=" dm-s) "")
+                     (if (fx> (len db-s) 0) (cat " | debt=" db-s) "") " | subject=" subj
+                     (if (and used-flip (fx> (len flip-str) 0)) (cat " | bonus=" flip-str) "") (if (pairp bands) (cat " | band=" (string-join bands ",")) "")
+                     (if (and waiver-only (equal base-t "B")) " | base_tier=B" "") " | tier=" tier))) (cons trl roi-s)))
+  ;; Verifies claimed `flip-row` against `rival_roster`, `incumbent_rank > 1` (must NOT already be #1!), exact inclusive `>= min-red%` drop, AND actual rank-crossing (`a * (100 - margin) < b * 100`); returns `(cons verified_p actual_drop_pct)`.
+  (def- verify-flip-evidence ((pol any) (host str) (flip-row str) (before any) (after any) (min-red f64)) -> (pair bool f64)
+    (if (fx= (len flip-row) 0) (cons nil 0.0) (let ((re (pgt/rival-entry-for-id pol flip-row)))
+        (if (or (not (mapp re)) (fx<= (js/jget-int re "incumbent_rank" 1) 1)) (cons nil 0.0) (let* ((rmarg (pgt/rival-margin-for-host re host))
+                 (m (js/jget-str re "metric" "")) (bv (mget-f64 before m)) (av (mget-f64 after m))) (if (and (f64< rmarg 0.0) (fx> (len m) 0) (car bv) (car av)
+                     (f64> (cdr bv) 0.0) (f64> (cdr av) 0.0) (f64< (cdr av) (cdr bv))
+                     ;; Exact inclusive >= min-red% check: (b - a) * 100 >= b * min-red
+                     (pgt/f64-ge (f64* (f64- (cdr bv) (cdr av)) 100.0) (f64* (cdr bv) min-red))
+                     ;; Actual #1 rank crossing: a/b < 1/(1 - rmarg/100) <=> a*(100 - rmarg) < b*100
+                     (f64< (f64* (cdr av) (f64- 100.0 rmarg)) (f64* (cdr bv) 100.0)))
+              (cons t (f64* 100.0 (f64- 1.0 (f64/ (cdr av) (cdr bv))))) (cons nil 0.0)))))))
+  ;; Full Layer 1-5 Tradeoff evaluator (`score-tradeoff`).
+  (def score-tradeoff ((pol any) (budgets any) (before any) (after any) (debt-in any) (opts any)) -> any
+    (let* ((host (if (has opts "host") (get opts "host") ""))
+           (scope (if (has opts "scope") (get opts "scope") "general"))
+           (subj (if (has opts "subject") (get opts "subject") "000000000000:000000000000"))
+           (has-tf (and (has opts "has-tradeoff-trailer") (get opts "has-tradeoff-trailer")))
+           (has-br (if (has opts "approved-budget-raises") (get opts "approved-budget-raises")
+                     (and (has opts "has-budget-raise") (get opts "has-budget-raise"))))
+           (any-br
+             (cond
+               ((has opts "any-budget-raised")
+                (not (null (get opts "any-budget-raised"))))
+               ((mapp has-br) (fx> (map-len has-br) 0))
+               (t (not (null has-br)))))
+           (req-reg (and (has opts "require-registered") (get opts "require-registered")))
+           (debt-sup (and (has opts "debt-supplied") (get opts "debt-supplied")))
+           (bkt-ex (if (has opts "bkt-exempt") (get opts "bkt-exempt") (make-map)))
+           (g1-ex (if (has opts "g1-exempt") (get opts "g1-exempt") (make-map)))
+           (sec-xf (if (has opts "sec-xfer") (get opts "sec-xfer") (make-map)))
+           (waived (if (has opts "waived") (get opts "waived") (make-map)))
+           (reb-m (if (has opts "rebase-map") (get opts "rebase-map") (make-map)))
+           (bsamples (if (has opts "before-samples") (get opts "before-samples") (make-map)))
+           (asamples (if (has opts "after-samples") (get opts "after-samples") (make-map)))
+           (flip-row (if (has opts "flip-row") (get opts "flip-row") ""))
+           (mult (pgt/scope-multiplier pol scope))
+           (prof-m (if (mapp budgets) (pgv/profile-metrics budgets host) (make-map)))
+           (fg-bud (if (and (has opts "head-budgets") (mapp (get opts "head-budgets"))) (get opts "head-budgets") budgets))
+           (fg-prof (if (mapp fg-bud) (pgv/profile-metrics fg-bud host) (make-map)))
+           (reg-ids (if req-reg (registered-host-budget-ids budgets host) (make-map)))
+           (ks (map-fold (lambda ((acc (list str)) (k str) (_v any)) -> (list str) (cons k acc)) nil after))
+           (dl-r (validate-debt-ledger debt-in host debt-sup opts))
+           (s0-errs (cond ((f64< mult 0.0) (list (cat "Step 0: invalid scope=" scope)))
+((not (car dl-r)) (list (cdr dl-r))) ((null ks) (list "Step 0: empty metric set in head report"))
+(t (step0-validate pol ks before after bsamples asamples reg-ids req-reg nil)))))
+      (if (pairp s0-errs)
+(map "verdict" "ERROR" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" nil "errors" s0-errs) (let* ((dn (cdr dl-r))
+(gains (compute-profile-gains pol before after)) (eg-bp (js/jget-int pol "epsilon_gain_bp" 10))
+(eg-log (f64- 0.0 (pgt/f64-ln (f64- 1.0 (f64/ (f64 eg-bp) 10000.0))))) (s-profs (filter-ks-loop (list "o2" "footprint" "fast-dev" "o2-paydown")
+(lambda ((p str)) -> bool (f64> (get gains p) eg-log)) nil))
+(s1 (step1-check pol budgets prof-m host ks before after dn reb-m)) (s1-v (at s1 0)) (adv0 (at s1 3)) (bkt-proj (at s1 4)) (dmult (at s1 5)))
+(cond ((equal s1-v "REJECT_RED_LINE") (map "verdict" "REJECT_RED_LINE" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" ""
+"advisory" adv0 "errors" (at s1 1))) ((equal s1-v "ESCALATE_DEBT_CAP")
+(map "verdict" "ESCALATE_DEBT_CAP" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0 "errors" (at s1 2)))
+(t (let* ((s2 (step2-scan pol ks before after bkt-ex g1-ex sec-xf t nil nil 0 nil))
+;; Step 2 NEVER accepts Tier C waivers (those must route to Step 3)!
+(s2-fg (if (and (not has-tf) (at s2 0))
+(universal-final-gate pol budgets prof-m fg-bud fg-prof has-br ks before after bsamples asamples
+g1-ex sec-xf (make-map) "" nil nil) (list "skip-s2")))) (if (and (not has-tf) (at s2 0) (null s2-fg))
+(let ((v2 (cond ((and (pairp s-profs) (not (at s2 1))) "PARETO")
+((and (pairp s-profs) (at s2 2)) "PARETO_PADDED") (t "NON_TRADEOFF_OK")))
+(adv1 (if (and (pairp s-profs) (at s2 3)) (cons "ADVISORY_REVIEW_FLAG" adv0) adv0)))
+(map "verdict" v2 "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" ""
+"advisory" adv1 "errors" nil "gains" gains "dmult" dmult))
+(run-step3 pol budgets prof-m fg-bud fg-prof host ks before after bsamples asamples dn scope subj mult gains s-profs
+bkt-proj dmult sec-xf waived has-br any-br flip-row adv0 (at s2 1) (at s2 2))))))))))
+  ;; Executes Step 3 (Tradeoff Red Lines, verified #1-flip evidence, candidate ranking without Step 2 g1-ex, and trailer emission).
+  (def- run-step3 ((pol any) (g1-bud any) (base-prof any) (g2-bud any) (g2-prof any) (host str) (ks (list str)) (before any) (after any)
+                   (bsamples any) (asamples any) (dn any) (scope str) (subj str) (mult f64) (gains (map str f64))
+                   (s-profs (list str)) (bkt-proj (map str any)) (dmult (map str i64)) (sec-xf any) (waived (map str bool)) (has-br any) (any-br bool) (flip-row str)
+                   (adv0 (list str)) (any-reg bool) (sole-pad bool)) -> any (let* ((s3 (step3-collect pol ks before after sec-xf waived nil nil nil nil
+                              (make-map) (make-map) (make-map) (make-map) (make-map)))
+           (r-errs (at s3 0)) (l-errs (at s3 1)) (ov-used (at s3 2)) (wlist (at s3 3))
+           (b-log (at s3 4)) (b-pct (at s3 5)) (b-bv (at s3 6)) (b-av (at s3 7)) (b-met (at s3 8))) (cond ((pairp r-errs)
+             (map "verdict" "REJECT_RED_LINE" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0 "errors" r-errs)) ((pairp l-errs)
+             (map "verdict" "REJECT_LOW_ROI" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0 "errors" l-errs)) ((null s-profs)
+             (map "verdict" "REJECT_LOW_ROI" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0
+                  "errors" (list "Step 3: no canonical profile aggregate improved above epsilon_gain_bp")))
+            (t (let* ((rt (js/jget-map pol "roi_thresholds" (make-map))) (ta-min (js/jget-f64 rt "tier_a_min" 1.5))
+                      (min-red (js/jget-f64 rt "flip_row_reduction_pct" 10.0))
+                      (fv (verify-flip-evidence pol host flip-row before after min-red)) (has-vflip (car fv))
+                      (can-flip-bonus (and (equal scope "general") (mem-str-p "o2" s-profs) has-vflip))
+                      (cands0 (eval-s-profs pol g1-bud base-prof g2-bud g2-prof ks before after bsamples asamples s-profs has-vflip gains mult
+                                            b-log b-bv b-av dmult sec-xf waived has-br any-br nil)) (cands (if can-flip-bonus
+                               (cons (eval-candidate pol g1-bud base-prof g2-bud g2-prof ks before after bsamples asamples "o2" t has-vflip
+                                                     (get gains "o2") mult b-log b-bv b-av dmult sec-xf waived has-br any-br) cands0)
+                               cands0)) (win (pick-best-cand cands nil))) (if (null win)
+                   (map "verdict" "REJECT_LOW_ROI" "tier" "" "base_tier" "" "profile" "" "roi_str" "" "trailer" "" "advisory" adv0
+                        "errors" (list "Step 3: no candidate profile cleared ROI_norm >= 1.0, caps, and Universal Final Gate"))
+                   (let* ((db-wrap (put (put (js/jget-map dn "buckets" (make-map)) "_before" before) "_after" after)) (fstr (if (and (at win 7) has-vflip)
+                                  (cat "flip:" flip-row ":-" (pgt/fmt-f64-2 (cdr fv)) "%") ""))
+                          (trl-p (build-tradeoff-trailer pol win gains scope subj ov-used wlist b-log b-pct b-met dmult bkt-proj db-wrap fstr mult))
+                          (trl (car trl-p)) (roi-s (cdr trl-p)) (waiver-only (and ov-used (pgt/f64-le (at win 3) 0.0)))
+                          (base-t (at win 1)) (tier (if ov-used "C" base-t)) (prof-out (if waiver-only "override" (at win 5)))
+                          (verd (cond (ov-used "MAINTAINER_OVERRIDE") ((not any-reg) "PARETO") (sole-pad "PARETO_PADDED")
+                                      ((equal tier "A") "AUTO_APPROVE") (t "REVIEW_BORDERLINE"))))
+                     (map "verdict" verd "tier" tier "base_tier" base-t "profile" prof-out "roi_str" roi-s "trailer" trl
+                          "advisory" adv0 "errors" nil "gains" gains "dmult" dmult))))))))
+  ;; Evaluates every canonical profile `p in s-profs` (unbonused, passing `has-vflip` separately).
+  (def- eval-s-profs ((pol any) (g1-bud any) (base-prof any) (g2-bud any) (g2-prof any) (ks (list str)) (before any) (after any)
+                      (bsamples any) (asamples any) (s-profs (list str)) (has-vflip bool) (gains (map str f64)) (mult f64)
+                      (b-log (map str f64)) (b-bv (map str f64)) (b-av (map str f64)) (dmult (map str i64)) (sec-xf any)
+                      (waived (map str bool)) (has-br any) (any-br bool) (acc (list (vec any)))) -> (list (vec any)) (if (null s-profs) (reverse acc) (let ((p (car s-profs)))
+        (eval-s-profs pol g1-bud base-prof g2-bud g2-prof ks before after bsamples asamples (cdr s-profs) has-vflip gains mult
+                      b-log b-bv b-av dmult sec-xf waived has-br any-br
+                      (cons (eval-candidate pol g1-bud base-prof g2-bud g2-prof ks before after bsamples asamples p nil (and has-vflip (equal p "o2"))
+                                            (get gains p) mult b-log b-bv b-av dmult sec-xf waived has-br any-br) acc)))))
+  ;; Emits a concise JSON summary of a `score-tradeoff` result map for `--json-out`.
+  (def format-tradeoff-json ((res any)) -> str (let ((errs (get res "errors")) (advs (get res "advisory"))) (cat "{\n"
+           "  \"schema\": \"alien-tradeoff-score/v1\",\n" "  \"verdict\": \"" (js/json-escape (get res "verdict")) "\",\n"
+           "  \"tier\": \"" (js/json-escape (get res "tier")) "\",\n"
+           "  \"base_tier\": \"" (js/json-escape (if (has res "base_tier") (get res "base_tier") "")) "\",\n"
+           "  \"profile\": \"" (js/json-escape (get res "profile")) "\",\n" "  \"roi\": \"" (js/json-escape (get res "roi_str")) "\",\n"
+           "  \"trailer\": \"" (js/json-escape (get res "trailer")) "\",\n"
+           "  \"advisory\": [" (fmt-json-strs advs nil) "],\n" "  \"errors\": [" (fmt-json-strs errs nil) "]\n" "}\n")))
+  ;; Formats a list of strings as comma-separated escaped JSON string literals.
+  (def- fmt-json-strs ((xs (list str)) (acc (list str))) -> str (if (null xs) (string-join (reverse acc) ", ")
+      (fmt-json-strs (cdr xs) (cons (cat "\"" (js/json-escape (car xs)) "\"") acc)))))
