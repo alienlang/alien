@@ -1,0 +1,70 @@
+;;; AlienOS Capstone Ring-3 Files Service Wave-23C Wrapper Leaves (capstone_uapp3_leaves.aln).
+;;; Combined with capstone_uapp{,2}_leaves.aln via xa-uapp3-all-emit into .text.alien_uapp
+;;; (cap_files.elf <= 64 PT_LOAD pages, <= 256 KiB). Dual-arch --strict-unpriv, 0 SIMD/x87, <= 6 ABI words.
+
+;; Wave-23C Files service unified helper dispatcher and pend-ring/policy wrapper leaves.
+(def xa-uapp3-src ()
+  '(;; Unified AlienFS helper router over (a, b, c) dispatched by exact slice lengths:
+    ;;   len(a)==72 && len(b)==132 -> uapp2_policy_check(a, b)
+    ;;   len(a)>=324 && len(b)==112 && len(c)==0 -> uapp2_sb_unpack(a, b)
+    ;;   len(b)==16 && len(c)==176 -> uapp2_mutate_pack(a, b, c)
+    ;;   len(a)==160 && len(c)==16 -> pend_pop(pend=a, io=b, head=c[0], n=c[8]) updating head/n in c[0..16)
+    ;;   else -> uapp2_eval(a, b, c).
+    (def uapp3_op ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+      (let ((la i64 (len a)) (lb i64 (len b)) (lc i64 (len c)))
+        (if (and (= la 96) (= lb 16) (= lc 176))
+          (let ((min_cls i64 (load-u64 c 88)) (ncls i64 (load-u64 c 24)) (os i64 (load-u64 c 32))
+                (ns i64 (load-u64 c 40)) (ofg i64 (load-u64 c 48)) (nfg i64 (load-u64 c 56))
+                (rq i64 (load-u64 c 64)) (oty i64 (load-u64 c 72)) (oid i64 (load-u64 c 80)))
+            (put-u64! c 24 (load-u64 c 16)) (put-u64! c 16 (load-u64 c 8)) (put-u64! c 8 (load-u64 c 0))
+            (put-u64! c 0 (load-u32 a 4))
+            (put-u64! c 32 (at b 9)) (put-u64! c 40 (at b 12)) (put-u64! c 48 (at b 15))
+            (put-u64! c 56 (at b 14)) (put-u64! c 64 ncls) (put-u64! c 72 0)
+            (put-u64! c 80 os) (put-u64! c 88 ns) (put-u64! c 96 ofg) (put-u64! c 104 nfg)
+            (put-u64! c 112 min_cls) (put-u64! c 120 (load-u64 a 48)) (put-u64! c 128 (load-u64 a 56))
+            (put-u64! c 136 (load-u64 a 64)) (put-u64! c 144 rq) (put-u64! c 152 (load-u16 b 10))
+            (put-u64! c 160 oty) (put-u64! c 168 oid) (return 0)))
+        (if (and (= la 72) (= lb 132)) (return (call-leaf uapp2_policy_check a b)))
+        (if (and (>= la 324) (= lb 112) (= lc 0)) (return (call-leaf uapp2_sb_unpack a b)))
+        (if (and (= lb 16) (= lc 176)) (return (call-leaf uapp2_mutate_pack a b c)))
+        (if (and (= la 320) (= lc 16))
+          (let* ((hd i64 (load-u64 c 0)) (n i64 (load-u64 c 8))
+                 (ok i64 (call-leaf uapp2_pend_pop a b hd n)))
+            (if (!= ok 0)
+              (progn
+                (put-u64! c 0 (bit-and (+ hd 1) 7))
+                (put-u64! c 8 (- n 1))))
+            (return ok)))
+        (return (call-leaf uapp2_eval a b c))))
+
+    ;; Wrapper around uapp2_files_step initializing mode=4 heap page count (95), unpacking V1
+    ;; superblock into boot_st[512..624) on act=4/io[0]=5, and preloading ckpt_len into io[5] on io[0]=8.
+    (def uapp3_files_step ((st (slice u8 mut)) (io (slice u8 mut)) (mem (slice u8 mut))) -> i64
+      (if (and (>= (len st) 640) (= (load-u64 st 0) 0) (= (load-u64 io 0) 4))
+        (put-u64! io 8 95))
+      (let ((act i64 (call-leaf uapp2_files_step st io mem)))
+        (if (and (= act 4) (>= (len st) 640))
+          (let ((op i64 (load-u64 io 0)))
+            (if (= op 5)
+              (let ((i i64 0))
+                (while (< i 7) (put-u64! st (+ 512 (shl i 3)) (load-u64 st (+ 232 (shl i 3)))) (set! i (+ i 1)))
+                (put-u64! st 568 (load-u16 st 230)) (put-u64! st 576 (load-u32 st 288))
+                (put-u64! st 584 (load-u32 st 292)) (put-u64! st 592 (load-u32 st 312))
+                (put-u64! st 600 (load-u32 st 316))
+                (set! i 0)
+                (while (< i 16) (put! st (+ 608 i) (at st (+ 296 i))) (set! i (+ i 1)))))
+            (if (= op 8) (put-u64! io 40 (load-u64 st 192)))))
+        (return act)))))
+
+;; Combined Wave-23C Ring-3 Files Service Utility leaf module (uapp + uapp2 + uapp3).
+(def xa-uapp3-all-mod-src ()
+  (append (xa-uapp2-all-mod-src) (xa-uapp3-src)))
+
+;; Emits combined Ring-3 Files Service Utility leaf blob (.text.alien_uapp) and x86-64 MIR dump.
+(def xa-uapp3-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-uapp3-all-mod-src))
+                        "capstone_uapp_leaves" ".text.alien_uapp" raw wrapper dump))
+
+;; Emits combined Ring-3 Files Service Utility AArch64 MIR dump for dual-arch --strict-unpriv verification.
+(def xa-uapp3-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-uapp3-all-mod-src)) out))

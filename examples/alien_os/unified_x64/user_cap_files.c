@@ -11,12 +11,8 @@
 #include "capstone_fs_leaves.h"
 #include "capstone_fs_policy.h"
 
-extern i64 uapp2_policy_check(const u8 *, i64, const u8 *, i64),
-    uapp2_sb_unpack(const u8 *, i64, u8 *, i64);
-extern i64 uapp2_pend_pop(const u8 *, i64, u8 *, i64, i64, i64),
-    uapp2_eval(const u8 *, i64, const u8 *, i64, u8 *, i64);
-extern i64 uapp2_mutate_pack(const u8 *, i64, const u8 *, i64, u8 *, i64),
-    uapp2_files_step(u8 *, i64, u8 *, i64, u8 *, i64);
+extern i64 uapp3_op(u8 *, i64, u8 *, i64, u8 *, i64),
+    uapp3_files_step(u8 *, i64, u8 *, i64, u8 *, i64);
 
 static int g_v1_saw_aosk, g_v21_mode;
 static int v21_blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap);
@@ -64,11 +60,14 @@ _Static_assert(OM_OID == 0u && OM_CID == 8u && OM_TYPE == 40u && OM_CLS == 42u &
                    sizeof(struct afs_heap) == 379472 && offsetof(struct afs_heap, bak) == 156936 &&
                    offsetof(struct afs_heap, ckpt) == 313872 &&
                    offsetof(struct afs_heap, frame) == 346640 &&
-                   offsetof(struct afs_space, root) == 184,
-               "AlienFS core/heap ABI mismatch with capstone_uapp{,2}_leaves.aln");
+                   offsetof(struct afs_space, root) == 184 && sizeof(struct req) == 96 &&
+                   offsetof(struct req, src) == 4 && offsetof(struct req, prov) == 32 &&
+                   sizeof g_pend == 320 && PEND_CAP == 8u &&
+                   (sizeof(struct afs_heap) + 8192ull + 4095ull) / 4096ull == 95ull,
+               "AlienFS core/heap/req ABI mismatch with capstone_uapp{,2,3}_leaves.aln");
 
 static i64 files_eval(const void *aux, i64 alen, void *io, i64 iolen) {
-  return uapp2_eval((const u8 *)S, sizeof *S, (const u8 *)aux, alen, (u8 *)io, iolen);
+  return uapp3_op((u8 *)S, sizeof *S, (u8 *)aux, alen, (u8 *)io, iolen);
 }
 static int rebuild_sp3_index(void) {
   g_sp3_keys[3] = 7ull;
@@ -100,8 +99,8 @@ static int verify_policy_view(void) {
   u_memcpy(dh + 36, CAP_DIGEST_AOSBS1, 32);
   fs_sha256(CAP_AOSP1_BYTES, sizeof CAP_AOSP1_BYTES, dh + 68);
   fs_sha256(CAP_AOSBS1_BYTES, sizeof CAP_AOSBS1_BYTES, dh + 100);
-  if (uapp2_policy_check((const u8 *)(uintptr_t)(U_HEAP + 1536), sizeof(struct afs_policy_info), dh,
-                         sizeof dh) != 1 ||
+  if (uapp3_op((u8 *)(uintptr_t)(U_HEAP + 1536), sizeof(struct afs_policy_info), dh, sizeof dh, 0,
+               0) != 1 ||
       !cap_fs_aosp1_view_ok() || !cap_fs_aosbs1_view_ok())
     return 0;
   u_p64(sio, 0, CAP_FS_SPACES_LEN);
@@ -140,6 +139,7 @@ static i64 send_env_reply(u64 rt, u16 op, u16 err, u64 out, u64 oid, u16 pln, co
 #define begin_mutation(r, ab) ((int)files_fsm(0, (r), 0, 0, 0, 0, 0, 0, (ab), 0))
 #define run_publication(r, op, bc, bl, pm, rl, rep)                                                \
   ((void)files_fsm(1, (r), (op), (bc), (bl), (pm), (rl), (rep), 0, 0))
+#define fold_init(f, g) (*(f) = (struct fold){0, 0, (g) ? (g)->sink_mask : 0})
 static int obj_check(u32 caller, const struct cap_fs_grant_row *g, u64 sid, const u8 *meta, u64 req,
                      u64 mode) {
   if (!g)
@@ -147,10 +147,6 @@ static int obj_check(u32 caller, const struct cap_fs_grant_row *g, u64 sid, cons
   u64 io[6] = {sid, caller, req, mode};
   u_memcpy(io + 4, g, sizeof *g);
   return files_eval(meta, 88, io, 48) == 1;
-}
-static void fold_init(struct fold *f, const struct cap_fs_grant_row *g) {
-  f->cls = f->fgn = 0;
-  f->sinks = g ? g->sink_mask : 0;
 }
 static void fold_add(struct fold *f, u64 sid, const u8 *meta) {
   u64 io[6] = {f->cls, f->fgn, f->sinks, 3, sid, 0};
@@ -162,22 +158,9 @@ static int mutate_ok(const struct req *r, const struct cap_fs_grant_row *g, u64 
                      u64 oty, u64 oid) {
   if (!g)
     return 0;
-  u64 a[22] = {r->src,
-               owner,
-               cls,
-               sealed,
-               ncls,
-               osinks,
-               nsinks,
-               ofgn,
-               nfgn,
-               r->prov.dom_hwm,
-               r->prov.dom_fhwm,
-               r->prov.dom_sinks_ceil,
-               req,
-               oty,
-               oid};
-  (void)uapp2_mutate_pack((const u8 *)S, sizeof *S, (const u8 *)g, sizeof *g, (u8 *)a, sizeof a);
+  u64 a[22] = {owner, cls,  sealed, ncls, osinks, nsinks,
+               ofgn,  nfgn, req,    oty,  oid,    S->sp[3].min_cls};
+  (void)uapp3_op((u8 *)r, sizeof *r, (u8 *)g, sizeof *g, (u8 *)a, sizeof a);
   return afs_mutate_ok((const u8 *)a, sizeof a) == 1;
 }
 static u32 count_visible(u32 caller, u64 sid, u64 req, struct fold *f) {
@@ -209,7 +192,7 @@ static void sp3_advance_root(void) {
 
 static i64 files_fsm(u64 mode, const struct req *r, struct pubop *op, const u8 *bcid, u32 blen,
                      const u8 *pmeta, u16 rlen, const u8 *rep, u32 add_blobs, u64 *rio) {
-  static u8 boot_st[512];
+  static u8 boot_st[640];
   static u64 *const sb64[7] = {&g_sb_seq,   &g_durable_seq, &g_ckpt_seq, &g_log_start,
                                &g_ring_cap, &g_ring_head,   &g_ring_tail};
   static u32 *const sb32[5] = {&g_sb_flags, &g_erase_blk, &g_key_epoch, &g_max_rec_payload,
@@ -218,9 +201,7 @@ static i64 files_fsm(u64 mode, const struct req *r, struct pubop *op, const u8 *
      *plan = (u8 *)(uintptr_t)(U_HEAP + 3072);
   i64 sl = mode == 4 ? (i64)sizeof boot_st : (i64)sizeof pub_st;
   u64 lio[14] = {mode,
-                 mode == 4   ? (sizeof(struct afs_heap) + 8192ull + 4095ull) / 4096ull
-                 : mode == 2 ? add_blobs
-                             : (u64)g_v21_mode,
+                 mode == 2 ? add_blobs : (u64)g_v21_mode,
                  (u64)g_store_halted,
                  add_blobs,
                  (bcid && blen > 0) ? 1ull : 0ull,
@@ -234,7 +215,7 @@ static i64 files_fsm(u64 mode, const struct req *r, struct pubop *op, const u8 *
   for (i64 act;;) {
     u64 sel = io[12] < 4ull ? io[12] : 0ull;
     io[13] = g_sb_seq;
-    if ((act = uapp2_files_step(st, sl, (u8 *)io, sizeof lio, mtbl[sel], ltbl[sel])) == 0)
+    if ((act = uapp3_files_step(st, sl, (u8 *)io, sizeof lio, mtbl[sel], ltbl[sel])) == 0)
       return (i64)io[0];
     if (act == 9)
       continue;
@@ -293,13 +274,12 @@ static i64 files_fsm(u64 mode, const struct req *r, struct pubop *op, const u8 *
         io[8] = (u64)sg;
         io[9] = (u64)g_v1_saw_aosk;
       } else if (io[0] == 5) {
-        u64 u[14];
-        (void)uapp2_sb_unpack(st, sizeof boot_st, (u8 *)u, sizeof u);
+        const u64 *u = (const u64 *)(st + 512);
         for (unsigned i = 0; i < 7; ++i)
           *sb64[i] = u[i];
         for (unsigned i = 0; i < 5; ++i)
           *sb32[i] = (u32)u[7 + i];
-        u_memcpy(g_store_uuid, u + 12, 16);
+        u_memcpy(g_store_uuid, st + 608, 16);
         g_cache_blk = 0xffffffffu;
       } else if (io[0] == 6)
         io[6] = (u64)blk_read_4k((u32)io[1], g_blk_buf);
@@ -316,7 +296,7 @@ static i64 files_fsm(u64 mode, const struct req *r, struct pubop *op, const u8 *
           io[6] = (u64)(bl >= 0 && (aosb1_leaf_cid(pl + 37, (size_t)bl, got),
                                     u_memeq(got, pl, 32) && blob_index(pl, io[2] + 65u, (u32)bl)));
         } else
-          io[6] = (u64)(io[1] == 41  ? apply_checkpoint(G_CKPT, (size_t)u_g64(st, 192))
+          io[6] = (u64)(io[1] == 41  ? apply_checkpoint(G_CKPT, (size_t)io[5])
                         : io[1] == 5 ? apply_space_create(sid, pl, (u32)io[3])
                         : io[1] == 2 ? apply_commit(sid, pl, (u32)io[3], io[2])
                                      : apply_snap_op(sid, pl, (u32)io[3]));
@@ -334,11 +314,10 @@ static i64 files_fsm(u64 mode, const struct req *r, struct pubop *op, const u8 *
       } else if (io[0] == 11)
         store_halt();
       else if (io[0] == 13) {
-        if ((io[11] = (u64)uapp2_pend_pop((const u8 *)g_pend, sizeof g_pend, (u8 *)io, sizeof lio,
-                                          g_pend_head, g_pend_n))) {
-          g_pend_head = (g_pend_head + 1) % PEND_CAP;
-          g_pend_n--;
-        }
+        u64 ph[2] = {(u64)g_pend_head, (u64)g_pend_n};
+        io[11] = (u64)uapp3_op((u8 *)g_pend, sizeof g_pend, (u8 *)io, sizeof lio, (u8 *)ph, 16);
+        g_pend_head = (int)ph[0];
+        g_pend_n = (int)ph[1];
       } else
         handle_request((i64)io[6], io[7], io[8], io[9], io[10]);
     }

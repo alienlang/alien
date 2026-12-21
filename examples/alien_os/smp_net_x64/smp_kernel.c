@@ -57,6 +57,8 @@ extern i64 sk2_aln_sched_finish(const void *st_buf, i64 sn, void *pcs, i64 pn, i
 extern i64 sk2_aln_ksync_op(void *ksync, i64 kn, i64 op, i64 val);
 extern i64 sk2_aln_ctx_op(void *ctx, i64 cn, i64 op, i64 a0, i64 a1, i64 a2);
 extern i64 sk2_aln_net_step(void *ctx, i64 cn, const void *net, i64 nn, i64 n, i64 dt);
+extern i64 sk2_aln_init_kctx(void *ctx, i64 cn, const void *syms, i64 sn, const void *misc, i64 mn);
+extern i64 sk2_aln_panic_fmt(void *out, i64 on, const void *why, i64 wn);
 
 /* ---- Privileged x86-64 ISA HAL leaves (smp-hal-isa.o) and assembly symbols ---- */
 extern i64 hal_com1_status(void);
@@ -223,12 +225,10 @@ static void uart_write(const char *s, size_t n) {
     }
 }
 static _Noreturn void panic(const char *why) {
+    char pbuf[224];
     spin_lock(LOCK_PRINT);
-    size_t n = 0;
-    while (why[n]) ++n;
-    uart_write("kernel panic: ", 14);
-    uart_write(why, n);
-    uart_write("\n", 1);
+    i64 n = sk2_aln_panic_fmt(pbuf, sizeof pbuf, why, 200);
+    if (n > 0) uart_write(pbuf, (size_t)n);
     hal_poweroff(1);
 }
 
@@ -301,10 +301,7 @@ static void sched_step(u64 *f, int eoi, int is_fault, u64 vec) {
         lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
         (void)sk_aln_sched_done(percpu, sizeof percpu, (i64)(c | 16u), 0);
     }
-    if (fin & 1) {
-        write_cr3(cr3);
-        percpu[c].cr3 = cr3;
-    }
+    if (fin & 1) write_cr3(cr3);
     if (eoi) lapic_eoi(LAPIC, LAPIC_LEN);
     i64 dt = is_fault ? 0 : (i64)((u64)hal_rdtsc() - t0);
     (void)sk_aln_sched_done(percpu, sizeof percpu, (i64)(c | ((unsigned)is_fault << 2) | (((unsigned)(fin >> 1)) << 3)), dt);
@@ -455,17 +452,10 @@ _Noreturn void kernel_main(void) {
     check_entry_flags();
     if (sk_aln_init_idt(idt, sizeof idt, isr_exc_tbl, sizeof isr_exc_tbl, isr_misc_tbl, sizeof isr_misc_tbl) != 0)
         panic("init IDT");
-    memcpy(&kctx[58], kboot_syms, 5 * sizeof(u64));
-    kctx[63] = (u64)(uintptr_t)kernel_pt0;
-    kctx[64] = (u64)(uintptr_t)kernel_pt2;
-    memcpy(&kctx[65], &kboot_syms[5], 4 * sizeof(u64));
-    kctx[69] = (u64)(uintptr_t)(nmi_stacks[0] + sizeof nmi_stacks[0]);
-    kctx[70] = kernel_pdpt[0];
-    kctx[71] = kernel_pdpt[3];
-    kctx[72] = kboot_syms[9];
-    kctx[73] = (u64)(uintptr_t)(DOM_POOL + 0x4000);
+    u64 misc[7] = {(u64)(uintptr_t)kernel_pt0, (u64)(uintptr_t)kernel_pt2,
+                   (u64)(uintptr_t)(nmi_stacks[0] + sizeof nmi_stacks[0]), kernel_pdpt[0],
+                   kernel_pdpt[3], smp_leaves_name[0] == 'a', boot_info};
+    (void)sk2_aln_init_kctx(kctx, sizeof kctx, kboot_syms, sizeof kboot_syms, misc, sizeof misc);
     memcpy(&kctx[74], kboot_uvas, sizeof kboot_uvas);
-    kctx[81] = smp_leaves_name[0] == 'a';
-    kctx[95] = boot_info;
     sk_run_bsp();
 }

@@ -1,0 +1,281 @@
+;;; AlienOS Capstone Ring-0 Kernel Wave-23C Part-7 freestanding Typed Alien-S leaves (capstone_kcap7_leaves.aln).
+;;; Absorbs Capstone FSM slice descriptor resolution, wb copy/copyback, 3-level sub-FSM nesting
+;;; (eliminating recursive C cap_run_fsm calls), wake-mask/kick/fc[25]/rebind/cut1_fault/boot-s1
+;;; sub-orchestration into dual-arch --strict-unpriv Typed Alien-S (0 SIMD/x87, <= 6 ABI words).
+;;;
+;;; Kcap7Vm (3360 B, 420 x u64):
+;;;   0..832: active kcap6 frame (104 x u64)
+;;;   832..1664: saved frame depth 0
+;;;   1664..2496: saved frame depth 1
+;;;   2496..2880: wb[384] scratch
+;;;   2880:depth (0..2) 2888:wb_off 2896:wb_len 2904:wb_copy_f 2912:sub_a3_0 2920:sub_a3_1
+;;;   2928:bi_flags 2936:hw 2944:all_cpus 2952:pub_state 2960:ic7 2968:ic7_stp
+;;;   2976..3024: ic7_sv0..5 3032:act3_fn (0=kcap5_misc_op, 1=kc4_core_op)
+;;;   3040..3112: act3 resolved (b0, o0, l0, b1, o1, l1, b2, o2, l2)
+;;;   3112:ncpu 3120:me_cpu
+
+;; Part 1: Table descriptor resolver and act=3 translator.
+(def xa-kcap7-tab-src ()
+  '(;; Resolves kcap6 table index ti (0..25) + a3 + a5 into (base_id, byte_off, byte_len) at vm[out..out+24).
+    ;; Base IDs: 0=NULL 1=doms 2=st 3=caps_all 4=objs 5=tickets 6=eps 7=fown 8=down 9=kcs 10=cap32
+    ;;   11=cb 12=ctk 13=reapq 14=snaps 15=svc_tbl 16=c5_sum 17=percpu 18=reap_buf 19=f 20=vm 21=phys.
+    (def kcap7_tab_desc ((doms (slice u8)) (vm (slice u8 mut)) (ti_out i64) (a3_a5 i64)) -> i64
+      (let* ((ti i64 (bit-and ti_out 65535)) (out i64 (shr ti_out 16))
+             (a3 i64 (shr a3_a5 32)) (a5 i64 (bit-and a3_a5 4294967295))
+             (b i64 20) (o i64 0) (l i64 0))
+        (if (= ti 0) (progn (set! b 0) (set! l 0)))
+        (if (= ti 1) (progn (set! b 1) (set! l 20096)))
+        (if (= ti 2) (progn (set! b 2) (set! l 8192)))
+        (if (= ti 3) (progn (set! b 3) (set! l 16384)))
+        (if (= ti 4) (progn (set! b 4) (set! l 1024)))
+        (if (= ti 5) (progn (set! b 5) (set! l 13312)))
+        (if (= ti 6) (progn (set! b 6) (set! l 512)))
+        (if (= ti 7) (progn (set! b 7) (set! l 4096)))
+        (if (= ti 8) (progn (set! b 8) (set! l 768)))
+        (if (= ti 9) (progn (set! b 9) (set! l 336)))
+        (if (= ti 10) (progn (set! b 10) (set! l 1024)))
+        (if (= ti 11) (progn (set! b 11) (set! l 3584)))
+        (if (= ti 12) (progn (set! b 12) (set! l 2560)))
+        (if (= ti 13) (progn (set! b 13) (set! l 512)))
+        (if (= ti 14) (progn (set! b 14) (set! l 4288)))
+        (if (= ti 15) (progn (set! b 15) (set! l 280)))
+        (if (= ti 16) (progn (set! b 16) (set! l 72)))
+        (if (= ti 17) (progn (set! b 17) (set! l 1024)))
+        (if (= ti 18) (progn (set! b 21) (set! o 3489677312) (set! l 256)))
+        (if (= ti 19) (progn (set! b 21) (set! o (load-u64 doms (+ (* (bit-and a5 15) 1256) 24))) (set! l 4096)))
+        (if (= ti 20) (progn (set! b 19) (set! l 176)))
+        (if (= ti 22) (progn (set! b 21) (set! o (load-u64 vm 72)) (set! l 4096)))
+        (if (= ti 23) (progn (set! b 20) (set! o 688) (set! l 64)))
+        (if (= ti 25) (progn (set! b 18) (set! o 0) (set! l 536)))
+        (if (or (= ti 21) (= ti 24) (> ti 25))
+          (let* ((rem i64 (if (u< a5 832) (- 832 a5) 0))
+                 (lim i64 (if (and (!= a3 25) (u> a3 a5) (u<= a3 832)) (- a3 a5) rem)))
+            (set! b 20) (set! o (if (u< a5 832) a5 0)) (set! l (if (> lim 120) 120 lim))))
+        (put-u64! vm out b) (put-u64! vm (+ out 8) o) (put-u64! vm (+ out 16) l)
+        (return 0)))
+
+    ;; Translates kcap6 act=3 into resolved descriptors at vm[3040..3112) and handles wb copy/opcode.
+    (def kcap7_xlat_act3 ((doms (slice u8)) (vm (slice u8 mut))) -> i64
+      (let* ((a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48))
+             (a3 i64 (load-u64 vm 56)) (a4 i64 (load-u64 vm 64)) (a5 i64 (load-u64 vm 72))
+             (pk i64 (bit-or (shl (bit-and a3 4294967295) 32) (bit-and a5 4294967295))) (_ i64 0))
+        (set! _ (call-leaf kcap7_tab_desc doms vm (bit-or a1 (shl 3040 16)) pk))
+        (set! _ (call-leaf kcap7_tab_desc doms vm (bit-or a2 (shl 3064 16)) pk))
+        (if (or (= a0 3) (= a0 4) (= a0 7) (= a0 8))
+          (if (or (< a4 0) (> a4 376) (< a3 0) (> (+ a3 a4) 832))
+            (progn (put-u64! vm 24 -22) (return 99))
+            (let ((i i64 0) (op i64 (if (= a0 3) 47 (if (= a0 4) 48 (if (= a0 7) 41 42)))))
+              (while (< i a4) (put! vm (+ 2496 i) (at vm (+ a3 i))) (set! i (+ i 1)))
+              (put-u64! vm (+ 2496 a4) op)
+              (put-u64! vm 2888 a3) (put-u64! vm 2896 a4)
+              (put-u64! vm 3032 0)
+              (put-u64! vm 3088 20) (put-u64! vm 3096 2496) (put-u64! vm 3104 (+ a4 8))
+              (return 3))))
+        (if (and (!= a0 0) (!= a0 9))
+          (progn (put-u64! vm 24 -22) (return 99)))
+        (put-u64! vm 3032 (if (= a0 9) 1 0))
+        (put-u64! vm 3088 (if (= a3 25) 18 20))
+        (put-u64! vm 3096 (if (= a3 25) 0 a3))
+        (put-u64! vm 3104 a4)
+        (return 3)))
+
+    ;; Emits an act=3 call to kcap5_misc_op(b0, b1, wb@2496[ln]) inside an ic7 sub-FSM.
+    (def kcap7_emit_wb3 ((doms (slice u8)) (vm (slice u8 mut)) (b0_b1 i64) (ln_nxt i64)) -> i64
+      (let ((_ i64 0) (ln i64 (bit-and ln_nxt 65535)) (nxt i64 (shr ln_nxt 16)))
+        (set! _ (call-leaf kcap7_tab_desc doms vm (bit-or (bit-and b0_b1 255) (shl 3040 16)) 0))
+        (set! _ (call-leaf kcap7_tab_desc doms vm (bit-or (shr b0_b1 8) (shl 3064 16)) 0))
+        (put-u64! vm 3032 0)
+        (put-u64! vm 3088 20) (put-u64! vm 3096 2496) (put-u64! vm 3104 ln)
+        (put-u64! vm 2968 nxt)
+        (return 3)))))
+
+;; Part 2: 3-level sub-FSM push/pop and ic7 extra interceptors (wake loop, fc[25], kick loop, rebind, spawn).
+(def xa-kcap7-sub-src ()
+  '(;; Pushes active frame [0..832) onto save slot 832*(depth+1) and initializes nested sub-FSM.
+    (def kcap7_push_frame ((vm (slice u8 mut)) (fid i64) (d i64) (a3_tag i64) (is_snap i64)) -> i64
+      (let* ((dep i64 (load-u64 vm 2880)) (dst i64 (if (= dep 0) 832 1664)) (i i64 0)
+             (bfl i64 (load-u64 vm 2928)) (hw i64 (load-u64 vm 2936))
+             (ac i64 (load-u64 vm 2944)) (ps i64 (load-u64 vm 2952)))
+        (if (>= dep 2)
+          (progn
+            (put-u64! vm 32 66)
+            (put-u64! vm 40 16)
+            (put-u64! vm 48 2)
+            (return 9)))
+        (while (< i 832) (put-u64! vm (+ dst i) (load-u64 vm i)) (put-u64! vm i 0) (set! i (+ i 8)))
+        (put-u64! vm 0 fid) (put-u64! vm 16 d)
+        (if (!= is_snap 0)
+          (progn
+            (put-u64! vm 80 a3_tag)
+            (put-u64! vm 88 (if (!= (bit-and bfl 4) 0) 16 0))
+            (put-u64! vm 112 hw) (put-u64! vm 120 ac) (put-u64! vm 128 ps)
+            (put-u64! vm (if (= dep 0) 2912 2920) 0))
+          (progn
+            (set! i 0)
+            (while (< i 48) (put-u64! vm (+ 80 i) (load-u64 vm (+ (+ dst 688) i))) (set! i (+ i 8)))
+            (if (= a3_tag 4) (put-u64! vm 120 (if (!= (bit-and bfl 4) 0) 1 0)))
+            (put-u64! vm (if (= dep 0) 2912 2920) a3_tag)))
+        (put-u64! vm 2880 (+ dep 1))
+        (return 99)))
+
+    ;; Handles ic7 sub-FSMs: 1=wake_mask_loop, 2=fc25_floor_ctx, 3=kick_mask_loop, 4=rebind_probe, 5=spawn_snap_check.
+    (def kcap7_ic7_step ((kcs (slice u8 mut)) (doms (slice u8 mut)) (vm (slice u8 mut))) -> i64
+      (let ((ic i64 (load-u64 vm 2960)) (stp i64 (load-u64 vm 2968)) (ret i64 (load-u64 vm 24))
+            (sv0 i64 (load-u64 vm 2976)) (sv1 i64 (load-u64 vm 2984)) (sv2 i64 (load-u64 vm 2992)))
+        ;; ic=1: wake slot loop (sv0=mask, sv1=op, sv2=cur_slot)
+        (if (= ic 1)
+          (progn
+            (if (= stp 0)
+              (let ((s i64 sv2))
+                (while (and (< s 16) (= (bit-and sv0 (shl 1 s)) 0)) (set! s (+ s 1)))
+                (if (>= s 16) (progn (put-u64! vm 2960 0) (put-u64! vm 24 0) (return 99)))
+                (put-u64! vm 2992 s)
+                (put-u64! vm 32 0) (put-u64! vm 40 1) (put-u64! vm 48 (+ (* (load-u64 vm 2880) 7) 6))
+                (put-u64! vm 2968 1) (return 1)))
+            (if (= stp 1)
+              (progn
+                (put-u64! vm 2496 4) (put-u64! vm 2504 sv2) (put-u64! vm 2512 sv1) (put-u64! vm 2520 46)
+                (return (call-leaf kcap7_emit_wb3 doms vm (bit-or 1 (shl 2 8)) (bit-or 32 (shl 2 16))))))
+            (if (= stp 2)
+              (if (!= ret 0)
+                (progn (put-u64! vm 32 66) (put-u64! vm 40 19) (put-u64! vm 48 sv2) (put-u64! vm 2968 3) (return 9))
+                (set! stp 3)))
+            (put-u64! vm 32 0) (put-u64! vm 40 1) (put-u64! vm 48 (+ (* (load-u64 vm 2880) 7) 6))
+            (put-u64! vm 2992 (+ sv2 1)) (put-u64! vm 2968 0) (return 2)))
+        ;; ic=2: fc[25] floor(sv0=29)/ctx(sv0=31) op (sv1=a2, sv2=a3)
+        (if (= ic 2)
+          (progn
+            (if (= stp 0)
+              (if (or (= sv0 31) (!= sv1 3))
+                (progn (put-u64! vm 32 0) (put-u64! vm 2968 1) (return 11))
+                (set! stp 1)))
+            (if (= stp 1)
+              (progn
+                (put-u64! vm (+ 2496 176) sv1) (put-u64! vm (+ 2496 184) sv2)
+                (put-u64! vm (+ 2496 192) (if (= sv0 29) 40 45))
+                (return (call-leaf kcap7_emit_wb3 doms vm
+                          (if (= sv0 29) (bit-or 18 (shl 9 8)) (bit-or 1 (shl 2 8))) (bit-or 200 (shl 2 16))))))
+            (if (= stp 2)
+              (progn
+                (put-u64! vm 3000 ret)
+                (if (or (and (= sv0 29) (!= sv1 3)) (and (!= sv0 29) (= sv1 0) (>= ret 0)))
+                  (progn (put-u64! vm 32 1) (put-u64! vm 2968 3) (return 11)))
+                (set! stp 3)))
+            (put-u64! vm 24 (load-u64 vm 3000)) (put-u64! vm 2960 0) (return 99)))
+        ;; ic=3: kick_cpu loop (sv0=mask, sv1=k)
+        (if (= ic 3)
+          (let ((k i64 sv1) (nc i64 (load-u64 vm 3112)))
+            (while (and (< k nc) (= (bit-and sv0 (shl 1 k)) 0)) (set! k (+ k 1)))
+            (if (>= k nc) (progn (put-u64! vm 24 sv0) (put-u64! vm 2960 0) (return 99)))
+            (put-u64! vm 2984 (+ k 1))
+            (put-u64! vm 32 66) (put-u64! vm 40 18) (put-u64! vm 48 k) (return 9)))
+        ;; ic=4: rebind_files_blk_cap_locked (sv0=blk_slot)
+        (if (= ic 4)
+          (progn
+            (if (= stp 0)
+              (progn
+                (put-u64! vm 2496 9) (put-u64! vm 2504 0) (put-u64! vm 2512 108)
+                (return (call-leaf kcap7_emit_wb3 doms vm (bit-or 1 (shl 2 8)) (bit-or 24 (shl 1 16))))))
+            (if (and (= stp 1) (>= ret 0))
+              (progn (put-u64! vm 32 34) (put-u64! vm 40 ret) (put-u64! vm 48 sv0) (put-u64! vm 2968 2) (return 9)))
+            (put-u64! vm 24 0) (put-u64! vm 2960 0) (return 99)))
+        ;; ic=5: spawn_from_snapshot precheck (sv0=dom_id, sv1=parent_slot)
+        (if (= ic 5)
+          (progn
+            (if (= stp 0)
+              (progn
+                (put-u64! vm 2496 0) (put-u64! vm 2504 sv0) (put-u64! vm 2512 0)
+                (put-u64! vm 2520 0) (put-u64! vm 2528 28)
+                (return (call-leaf kcap7_emit_wb3 doms vm 14 (bit-or 40 (shl 1 16))))))
+            (put-u64! vm 2960 0)
+            (if (< ret 0) (progn (put-u64! vm 24 -22) (return 99)))
+            (return (call-leaf kcap7_push_frame vm 8 sv0 sv1 1))))
+        ;; ic=6: a3==3 clear f[F_RDX] before push_frame (sv0=a1, sv1=a2, sv2=a3)
+        (put-u64! vm 2960 0)
+        (return (call-leaf kcap7_push_frame vm sv0 sv1 sv2 0))))))
+
+;; Part 3: Top-level kcap7_fsm_step and Stage-1 boot FSM wrapper kcap7_s1_boot_fsm.
+(def xa-kcap7-entry-src ()
+  '(;; Top-level Wave-23C Capstone FSM wrapper over kcs[336], doms[20096], vm[3360].
+    (def kcap7_fsm_step ((kcs (slice u8 mut)) (doms (slice u8 mut)) (vm (slice u8 mut))) -> i64
+      (if (or (< (len kcs) 336) (< (len doms) 20096) (< (len vm) 3360)) (return 0))
+      (let ((wbo i64 (load-u64 vm 2888)) (wbl i64 (load-u64 vm 2896)))
+        (if (!= wbo 0)
+          (let ((i i64 0))
+            (while (< i wbl) (put! vm (+ wbo i) (at vm (+ 2496 i))) (set! i (+ i 1)))
+            (put-u64! vm 2888 0) (put-u64! vm 2896 0))))
+      (if (!= (load-u64 vm 2960) 0) (return (call-leaf kcap7_ic7_step kcs doms vm)))
+      (let ((act i64 (call-leaf kcap6_fsm_step kcs doms vm)))
+        (if (= act 0)
+          (let ((dep i64 (load-u64 vm 2880)))
+            (if (= dep 0) (return 0))
+            (let* ((res i64 (load-u64 vm 24)) (sv20 i64 (load-u64 vm 160))
+                   (src i64 (if (= dep 1) 832 1664))
+                   (a3t i64 (load-u64 vm (if (= dep 1) 2912 2920))) (i i64 0))
+              (while (< i 832) (put-u64! vm i (load-u64 vm (+ src i))) (set! i (+ i 8)))
+              (put-u64! vm 24 res)
+              (put-u64! vm 2880 (- dep 1))
+              (if (and (= a3t 2) (= res 0))
+                (progn (put-u64! vm 32 2) (put-u64! vm 40 sv20) (return 11)))
+              (return 99))))
+        (if (or (= act 1) (= act 2))
+          (progn
+            (if (!= (load-u64 vm 40) 0)
+              (put-u64! vm 48 (+ (* (load-u64 vm 2880) 7) (load-u64 vm 48))))
+            (return act)))
+        (if (= act 3) (return (call-leaf kcap7_xlat_act3 doms vm)))
+        (if (= act 9)
+          (let ((a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48))
+                (a3 i64 (load-u64 vm 56)) (a4 i64 (load-u64 vm 64)))
+            (if (= a0 34)
+              (progn (put-u64! vm 2960 4) (put-u64! vm 2968 0) (put-u64! vm 2976 a1) (return 99)))
+            (if (and (= a0 66) (= a1 21))
+              (progn (put-u64! vm 2960 1) (put-u64! vm 2968 0) (put-u64! vm 2976 a2)
+                     (put-u64! vm 2984 a3) (put-u64! vm 2992 0) (return 99)))
+            (if (and (= a0 66) (or (= a1 29) (= a1 31)))
+              (progn (put-u64! vm 2960 2) (put-u64! vm 2968 0) (put-u64! vm 2976 a1)
+                     (put-u64! vm 2984 a2) (put-u64! vm 2992 a3) (return 99)))
+            (if (and (= a0 66) (= a1 51))
+              (let ((m i64 (bit-and a2 (load-u64 vm 2944))))
+                (if (= a3 0) (progn (put-u64! vm 24 m) (return 99)))
+                (put-u64! vm 2960 3) (put-u64! vm 2968 0) (put-u64! vm 2976 m) (put-u64! vm 2984 0)
+                (return 99)))
+            (if (= a0 82)
+              (progn
+                (if (= a1 21)
+                  (progn (put-u64! vm 2960 5) (put-u64! vm 2968 0) (put-u64! vm 2976 a3)
+                         (put-u64! vm 2984 a2) (return 99)))
+                (if (= a3 3)
+                  (progn (put-u64! vm 2960 6) (put-u64! vm 2976 a1) (put-u64! vm 2984 a2)
+                         (put-u64! vm 2992 a3) (put-u64! vm 32 3) (return 11)))
+                (return (call-leaf kcap7_push_frame vm a1 a2 a3 0))))))
+        (return act)))
+
+    ;; Stage-1 boot FSM wrapper normalizing act=9 error decode and act=11 SVN rollback check.
+    (def kcap7_s1_boot_fsm ((kcs (slice u8 mut)) (ws (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+      (if (or (< (len kcs) 336) (< (len ws) 398248) (< (len ctx) 384)) (return 0))
+      (let ((act i64 (call-leaf kcap6_s1_boot_fsm kcs ws ctx)))
+        (if (= act 9)
+          (let ((e9 i64 (if (!= (load-u64 ws (+ 74856 32)) 0) 18
+                          (if (!= (load-u64 ws (+ 74856 40)) 0) 19 20))))
+            (put-u64! ws 398184 e9) (return 9)))
+        (if (= act 11)
+          (let ((svn i64 (load-u64 ctx 160)) (fl i64 (load-u64 kcs 40)))
+            (put-u64! ws 398184 (if (u< svn fl) 1 0)) (return 11)))
+        (return act)))))
+
+;; Combined Wave-23C Capstone Kernel Part-7 leaves (7 leaves, strictly topological order).
+(def xa-kcap7-mod-src ()
+  (append (xa-kcap7-tab-src) (xa-kcap7-sub-src) (xa-kcap7-entry-src)))
+
+;; Combined Ring-0 Capstone Kernel release module (boot + kcap..kcap7).
+(def xa-kcap7-all-mod-src ()
+  (append (xa-kcap5-all-mod-src) (xa-kcap7-mod-src)))
+
+;; Emits the combined Ring-0 Capstone Kernel leaf blob (.alien.kern) and x86-64 MIR dump.
+(def xa-kcap7-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-kcap7-all-mod-src)) "capstone_kcap_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the combined Ring-0 Capstone Kernel AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-kcap7-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-kcap7-all-mod-src)) out))
