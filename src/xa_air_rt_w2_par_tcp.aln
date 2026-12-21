@@ -671,7 +671,7 @@
   )0)(sys-void munmap blk 2228224)(set! failed 1)(break))(set! ns(sys mmap 0 wsz 3 mfl -1 0))($x11(and(or(<=
   ns 0)(u> ns -4096))(!= mfl 34))($x10 wsz 16777216 mfl 34 ns(sys mmap 0 wsz 3 34 -1 0)))($x11(or(<= ns 0)(
   u> ns -4096))(sys-void munmap blk 2228224)(set! failed 1)(break))(if(== mfl 16418)(call-void
-  \"rt_w1s_thp_hint\"ns wsz 0))($x9(os 0 oe 0 sw(if(u> wsz 2097152)2097152 wsz))(let*(($x2 lid(call
+  \"rt_w1s_thp_hint\"ns wsz 0))($x9(os 0 oe 0 sw(if(u> wsz 131072)131072 wsz))(let*(($x2 lid(call
   \"rt_w2p_alloc_local_id\")tc(+ blk 2097152))(tp ptr(i64->ptr tc)))($x3 tp 0 tc 8(or(shl nid 32)(and lid
   4294967295))16 ns 24(+ ns sw)32 wsz 40 os 48
   oe 56 os 64 0 72 0 80 wsz 120 0 136 0)(store val tp 232(nil))(store val tp 240(nil))(store val tp 248(nil)
