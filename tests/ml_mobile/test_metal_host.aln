@@ -266,7 +266,7 @@
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-metal-f32l" meta tspecs plan mp "" nil))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack f32log: " (cdr pkg))))))
 
-;; Runtime C sources linked with metal_host_test.c.
+;; Runtime C sources linked with rt_metal_host and the white-box bridge metal_host_test.c.
 (def- runtime-c-units () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
@@ -276,7 +276,7 @@
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
         "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_metal_meta.c"))
 
-;; Compile a list of C source files into per-tier .o files so rt_metal_host and white-box metal_host_test share them.
+;; Compile a list of C source files into per-tier .o files linked into rt_metal_host.
 (def- compile-c-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
   -> (pair bool (list str)) (!io !fs-ro !exec)
   (if (null srcs)
@@ -344,7 +344,8 @@
                  (cons "AMPK_MTL_OK" 0) (cons "AMPK_MTL_REJ_NOT_TEXT" 1) (cons "AMPK_MTL_REJ_IOS_ON_MAC" 2)
                  (cons "AMPK_MTL_REJ_UNQUALIFIED_DEVICE" 3) (cons "AMPK_MTL_REJ_UNQUALIFIED_OS" 4)
                  (cons "AMPK_MTL_REJ_MSL_HASH" 5) (cons "AMPK_MTL_REJ_NO_ALLOWANCE" 6)
-                 (cons "AMPK_MTL_REJ_BUDGET" 7) (cons "AMPK_MTL_REJ_MATRIX_DTYPE" 9)
+                 (cons "AMPK_MTL_REJ_BUDGET" 7) (cons "AMPK_MTL_REJ_UNSUPPORTED_OP" 8)
+                 (cons "AMPK_MTL_REJ_MATRIX_DTYPE" 9) (cons "AMPK_MTL_REJ_REDUCTION_LEN" 10)
                  (cons "AMPK_MTL_REJ_ENV_P" 11) (cons "AMPK_MTL_REJ_ENV_DISPATCHES" 12)
                  (cons "AMPK_MTL_REJ_ENV_BINDINGS" 13) (cons "AMPK_MTL_REJ_ENV_GRID" 14)
                  (cons "AMPK_MTL_REJ_ENV_SCRATCH" 15) (cons "AMPK_MTL_REJ_ENV_SPANS" 16)
@@ -367,7 +368,8 @@
                  (cons "k-msl-lo" 1509470324) (cons "k-msl-hi" 4266859548)
                  (cons "k-rej-ok" 0) (cons "k-rej-not-text" 1) (cons "k-rej-ios-mac" 2)
                  (cons "k-rej-unqual-dev" 3) (cons "k-rej-unqual-os" 4) (cons "k-rej-msl-hash" 5)
-                 (cons "k-rej-no-allow" 6) (cons "k-rej-budget" 7) (cons "k-rej-matrix-dt" 9)
+                 (cons "k-rej-no-allow" 6) (cons "k-rej-budget" 7) (cons "k-rej-unsup-op" 8)
+                 (cons "k-rej-matrix-dt" 9) (cons "k-rej-red-len" 10)
                  (cons "k-rej-env-p" 11) (cons "k-rej-max-buf" 21) (cons "k-rej-probe" 26)
                  (cons "k-rej-footprint" 27) (cons "k-rej-policy" 28) (cons "k-rej-bad-profile" 29)
                  (cons "k-rej-dev-bind" 30)))
@@ -377,79 +379,74 @@
                       (has-exact-line-p h-mtl "#define AMPK_MTL_COMPILE_TAG \"safe-precise-nocontract\"")
                       (s/contains aln-abi "(fc/xalloc-cstr \"safe-precise-nocontract\")"))))
     (if (and (fx= r-c 0) (fx= r-a 0) ok-str)
-      (progn (print "[PASS] metal host constants: all 49 C-header constants, MSL XXH64 and compile tag match rt_metal_host_abi.aln") 0)
+      (progn (print "[PASS] metal host constants: all 51 C-header constants, MSL XXH64 and compile tag match rt_metal_host_abi.aln") 0)
       (progn (print-err "[FAIL] metal host constants: header/Alien constant drift detected") 1))))
 
-;; Run Valgrind Memcheck on both the pure-Alien rt_metal_host binary and white-box metal_host_test binary.
+;; Run Valgrind Memcheck on the unified pure-Alien rt_metal_host binary (all 11 suites incl. white-box).
 (def- run-valgrind-check ((dir str) (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str)) -> i64 (!io !fs-ro !exec)
   (let* ((is-mac (equal (car (tc/host-os-arch)) "Darwin"))
          (vg (sh/which "valgrind"))
-         (bin-wb (cat dir "/mtl_wb_clang"))
          (bin-al (cat dir "/mtl_al_clang")))
     (cond
       (is-mac (tc/skip "metal host valgrind: valgrind not supported on Darwin"))
       ((null vg) (tc/skip "metal host valgrind: valgrind not found"))
+      ((fx= (len rt-obj) 0) (tc/skip "metal host valgrind: rt_metal_host.o unavailable"))
       (t
        (let* ((vargs (list vg "--leak-check=full" "--show-leak-kinds=all"
                            "--errors-for-leak-kinds=all" "--error-exitcode=99"))
-              (rw (sh/exec-cmd (append vargs (list bin-wb pq)) ""))
-              (ra (if (fx> (len rt-obj) 0)
-                    (sh/exec-cmd (append vargs (list bin-al pq pf16 pf32 pvad)) "")
-                    (vec 0 "" ""))))
-         (if (and (fx= (at rw 0) 0) (s/contains (at rw 1) "[PASS]")
-                  (fx= (at ra 0) 0) (or (fx= (len rt-obj) 0) (s/contains (at ra 1) "[PASS]")))
-           (progn (print "[PASS] metal host valgrind: rt_metal_host + white-box metal_host_test passed Memcheck (0 errors, 0 bytes leaked)") 0)
-           (progn (print-err (cat "[FAIL] metal host valgrind: " (cat (at rw 2) (cat " | " (at ra 2))))) 1)))))))
+              (ra (sh/exec-cmd (append vargs (list bin-al pq pf16 pf32 pvad)) "")))
+         (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
+           (progn (print "[PASS] metal host valgrind: rt_metal_host (all 11 suites incl. white-box) passed Memcheck (0 errors, 0 bytes leaked)") 0)
+           (progn (print-err (cat "[FAIL] metal host valgrind: " (at ra 2))) 1)))))))
 
-;; Compile and run rt_metal_host (all 9 suites) and white-box metal_host_test with one compiler/flag config.
+;; Compile and run unified rt_metal_host (all 11 suites incl. white-box bridge) with one compiler/flag config.
 (def- build-and-run ((cc str) (label str) (opt str) (extra (list str)) (dir str) (tag str)
                      (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str)) -> i64 (!io !fs-ro !exec)
-  (let* ((h (tc/host-os-arch))
-         (is-mac (equal (car h) "Darwin"))
-         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-         (fenv-o (cat dir (cat "/fenv_" (cat tag ".o"))))
-         (dp-o (cat dir (cat "/dp_" (cat tag ".o"))))
-         (i8-o (cat dir (cat "/i8_" (cat tag ".o"))))
-         (ap-o (cat dir (cat "/ap_" (cat tag ".o"))))
-         (mt-o (cat dir (cat "/mt_" (cat tag ".o"))))
-         (bin-wb (cat dir (cat "/mtl_wb_" tag)))
-         (bin-al (cat dir (cat "/mtl_al_" tag)))
-         (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) ""))
-         (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
-                                             (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
-               c1))
-         (c3 (if (fx= (at c2 0) 0)
-               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
-                                             (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
-               c2))
-         (c4 (if (and is-mac (fx= (at c3 0) 0))
-               (sh/exec-cmd (cons cc (append extra (list opt "-fno-objc-arc" "-fobjc-abi-version=2" "-Wall" "-Wextra" "-Werror"
-                                                         "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-o))) "")
-               c3))
-         (c5 (if (and is-mac (fx= (at c4 0) 0))
-               (sh/exec-cmd (cons cc (append extra (list opt "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
-                                                         "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Wall" "-Wextra" "-Werror"
-                                                         "-c" "ext/ml_mobile/ampk_metal.m" "-o" mt-o))) "")
-               c4))
-         (mac-objs (if is-mac (list ap-o mt-o "-framework" "Foundation" "-framework" "Metal") nil))
-         (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
-         (shared (if (car ro) (append (cdr ro) (append (list dp-o i8-o fenv-o) mac-objs)) nil))
-         (l-wb (if (car ro)
-                 (sh/exec-cmd (cons cc (append base (cons (input-of "harness")
-                                                          (append shared (list "-pthread" "-o" bin-wb))))) "")
-                 (vec 1 "" (car (cdr ro)))))
-         (l-al (if (and (fx= (at l-wb 0) 0) (fx> (len rt-obj) 0))
-                 (sh/exec-cmd (cons cc (append extra (cons rt-obj (append shared (append (tc/host-link-libs) (list "-o" bin-al)))))) "")
-                 l-wb)))
-    (if (not (fx= (at l-al 0) 0))
-      (progn (print-err (cat "[FAIL] " (cat label (cat " build: " (at l-al 2))))) 1)
-      (let* ((rw (sh/exec-cmd (list bin-wb pq) ""))
-             (ra (if (fx> (len rt-obj) 0) (sh/exec-cmd (list bin-al pq pf16 pf32 pvad) "") (vec 0 "" ""))))
-        (if (and (fx= (at rw 0) 0) (s/contains (at rw 1) "[PASS]") (not (s/contains (at rw 1) "[FAIL]"))
-                 (fx= (at ra 0) 0) (or (fx= (len rt-obj) 0) (and (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))))
-          (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (if (fx> (len rt-obj) 0) (at ra 1) (at rw 1))))))) 0)
-          (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat (at rw 1) (cat (at rw 2) (cat " | " (cat (at ra 1) (at ra 2))))))))) 1))))))
+  (if (fx= (len rt-obj) 0)
+    (tc/skip (cat label ": rt_metal_host.o unavailable"))
+    (let* ((h (tc/host-os-arch))
+           (is-mac (equal (car h) "Darwin"))
+           (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
+           (fenv-o (cat dir (cat "/fenv_" (cat tag ".o"))))
+           (dp-o (cat dir (cat "/dp_" (cat tag ".o"))))
+           (i8-o (cat dir (cat "/i8_" (cat tag ".o"))))
+           (wb-o (cat dir (cat "/wb_" (cat tag ".o"))))
+           (ap-o (cat dir (cat "/ap_" (cat tag ".o"))))
+           (mt-o (cat dir (cat "/mt_" (cat tag ".o"))))
+           (bin-al (cat dir (cat "/mtl_al_" tag)))
+           (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) ""))
+           (c2 (if (fx= (at c1 0) 0)
+                 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
+                                               (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
+                 c1))
+           (c3 (if (fx= (at c2 0) 0)
+                 (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
+                                               (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
+                 c2))
+           (cw (if (fx= (at c3 0) 0)
+                 (sh/exec-cmd (cons cc (append base (list "-c" (input-of "harness") "-o" wb-o))) "")
+                 c3))
+           (c4 (if (and is-mac (fx= (at cw 0) 0))
+                 (sh/exec-cmd (cons cc (append extra (list opt "-fno-objc-arc" "-fobjc-abi-version=2" "-Wall" "-Wextra" "-Werror"
+                                                           "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-o))) "")
+                 cw))
+           (c5 (if (and is-mac (fx= (at c4 0) 0))
+                 (sh/exec-cmd (cons cc (append extra (list opt "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
+                                                           "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Wall" "-Wextra" "-Werror"
+                                                           "-c" "ext/ml_mobile/ampk_metal.m" "-o" mt-o))) "")
+                 c4))
+           (mac-objs (if is-mac (list ap-o mt-o "-framework" "Foundation" "-framework" "Metal") nil))
+           (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
+           (shared (if (car ro) (append (cdr ro) (append (list wb-o dp-o i8-o fenv-o) mac-objs)) nil))
+           (l-al (if (car ro)
+                   (sh/exec-cmd (cons cc (append extra (cons rt-obj (append shared (append (tc/host-link-libs) (list "-o" bin-al)))))) "")
+                   (vec 1 "" (car (cdr ro))))))
+      (if (not (fx= (at l-al 0) 0))
+        (progn (print-err (cat "[FAIL] " (cat label (cat " build: " (at l-al 2))))) 1)
+        (let ((ra (sh/exec-cmd (list bin-al pq pf16 pf32 pvad) "")))
+          (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
+            (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at ra 1)))))) 0)
+            (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat (at ra 1) (at ra 2)))))) 1)))))))
 
 ;; Parse CLI args: [--fast|--full] SCRATCH_DIR -> #(ok tier scratch).
 (def- parse-args ((args (list str)) (tier str) (scratch (? str))) -> (vec any)
@@ -485,23 +482,28 @@
              (ao (build-rt-metal-obj dir))
              (r-ao (car ao))
              (rt-obj (cdr ao))
-             (ao-ok (fx= (tc/fails-of r-ao) 0))
+             (ao-ok (and (fx= (tc/fails-of r-ao) 0) (fx> (len rt-obj) 0)))
+             (ao-skip (and (fx= (tc/fails-of r-ao) 0) (fx= (len rt-obj) 0)))
              (r1 (cond
+                   (ao-skip (tc/skip "metal host clang: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
                    ((null cl) (tc/skip "metal host clang: clang not found"))
                    (t (build-and-run cl "metal host clang" "-O2" nil dir "clang" rt-obj pq pf16 pf32 pvad))))
              (r2 (cond
+                   (ao-skip (tc/skip "metal host gcc: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
                    (is-mac (tc/skip "metal host gcc: gcc on Darwin is clang"))
                    ((null gc) (tc/skip "metal host gcc: gcc not found"))
                    (t (build-and-run gc "metal host gcc" "-O2" nil dir "gcc" rt-obj pq pf16 pf32 pvad))))
              (r3 (cond
+                   (ao-skip (tc/skip "metal host trapping ubsan: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
                    ((null cl) (tc/skip "metal host trapping ubsan: clang not found"))
                    (t (build-and-run cl "metal host trapping ubsan" "-O1"
                                      (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                                      dir "ubsan" rt-obj pq pf16 pf32 pvad))))
              (r4 (cond
+                   (ao-skip (tc/skip "metal host asan+ubsan: rt_metal_host.o unavailable"))
                    ((not ao-ok) 0)
                    ((not (eq (car san) 'ok)) (tc/skip (cat "metal host asan+ubsan: " (str (cdr san)))))
                    (t (build-and-run (cdr san) "metal host asan+ubsan" "-O1"
