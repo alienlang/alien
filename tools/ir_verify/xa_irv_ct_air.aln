@@ -15,10 +15,10 @@
 (def xct-fix-p (x) -> bool
   (and (numberp x) (not (f64p x)) (>= x -1152921504606846976) (< x 1152921504606846976)))
 
-;; Build a normalized abstract value: a fully known value is always public.
+;; Build a normalized abstract value: a fully known value is always public (slot 14 = f60: signed 60-bit [-2^59, 2^59)).
 (def xct-mk (s (kz i64) (ko i64) hz fx rs so)
   (let ((full (and hz (fx= (fxor kz ko) 65535))))
-    (vec (if full nil s) kz ko hz (if full t fx) rs so hz nil nil nil nil nil nil)))
+    (vec (if full nil s) kz ko hz (if full t fx) rs so hz nil nil nil nil nil nil (and hz (or full fx)))))
 
 ;; Secret flag of an abstract value.
 (def xct-s (v) (at v 0))
@@ -62,6 +62,9 @@
 
 ;; Exact unmodified entry boxed borrowed-buffer span tag (`"p:arg<i>"` or `"c:arg<i>"`), or nil.
 (def xct-zct (v) (at v 13))
+
+;; True when the value lies in the signed 60-bit range [-2^59, 2^59 - 1] (sum/diff of two f60 scalars fits 61-bit fixnum).
+(def xct-f60 (v) (at v 14))
 
 ;; Effective exclusive unsigned upper bound u > 0 (0 <=u v < u) from slot 12 and known bits (hz + kz), or nil.
 (def xct-uub-of (v)
@@ -127,7 +130,8 @@
 (def xct-const (c)
   (if (xct-fix-p c)
     (let* ((lo (fxand c 65535))
-           (v (xct-mk nil (fxxor lo 65535) lo (and (>= c 0) (< c 65536)) t nil nil)))
+           (v0 (xct-mk nil (fxxor lo 65535) lo (and (>= c 0) (< c 65536)) t nil nil))
+           (v (if (and (>= c -576460752303423488) (< c 576460752303423488)) (put v0 14 t) v0)))
       (cond
         ((and (>= c 65536) (<= c 2147483648)) (put (xct-with-nn v) 12 (fx+ c 1)))
         ((>= c 0) (xct-with-nn v))
@@ -245,13 +249,14 @@
             (lb (xct-lb-of b))
             (ua (xct-uub-of a))
             (ub (xct-uub-of b)))
-       (put (put (put (put (xct-with-ln (xct-with-po (if (and (xct-nn a) (xct-nn b)) (xct-with-nn r) r) (xct-po-join (xct-po a) (xct-po b)))
-                                        (xct-ln-join (xct-ln a) (xct-ln b)))
-                           10 (and (xct-sm a) (xct-sm b)))
-                      11 (if (and (numberp la) (numberp lb) (or (numberp (xct-lb a)) (numberp (xct-lb b)) (not (fx= la lb))))
-                           (if (fx< la lb) la lb) nil))
-                 12 (xct-uub-join a b ua ub))
-            13 (if (and (not (null (xct-zct a))) (equal (xct-zct a) (xct-zct b))) (xct-zct a) nil))))))
+       (put (put (put (put (put (xct-with-ln (xct-with-po (if (and (xct-nn a) (xct-nn b)) (xct-with-nn r) r) (xct-po-join (xct-po a) (xct-po b)))
+                                             (xct-ln-join (xct-ln a) (xct-ln b)))
+                                10 (and (xct-sm a) (xct-sm b)))
+                           11 (if (and (numberp la) (numberp lb) (or (numberp (xct-lb a)) (numberp (xct-lb b)) (not (fx= la lb))))
+                                (if (fx< la lb) la lb) nil))
+                      12 (xct-uub-join a b ua ub))
+                 13 (if (and (not (null (xct-zct a))) (equal (xct-zct a) (xct-zct b))) (xct-zct a) nil))
+            14 (and (xct-f60 a) (xct-f60 b)))))))
 
 ;; Lower bound of an object position (nil when unknown).
 (def xct-po-lb (p) (cond ((null p) nil) ((pairp p) (car p)) (t p)))
@@ -273,7 +278,8 @@
          (if (null (xct-po v)) "" (cat "p" (str (xct-po v)))) (if (null (xct-ln v)) "" (cat "l" (str (map-keys (xct-ln v)))))
          (if (xct-sm v) "q" "") (if (null (xct-lb v)) "" (cat "b" (str (xct-lb v))))
          (if (null (xct-uub v)) "" (cat "u" (str (xct-uub v))))
-         (if (null (xct-zct v)) "" (cat "z" (str (xct-zct v)))))))
+         (if (null (xct-zct v)) "" (cat "z" (str (xct-zct v))))
+         (if (xct-f60 v) "m" ""))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Known-bits transfer functions (shared by both levels)
@@ -287,18 +293,20 @@
 
 ;; Bitwise or: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 (def xct-or (a b)
-  (let ((rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b))))
-    (xct-mk (or (xct-s a) (xct-s b)) (fxand (xct-kz a) (xct-kz b)) (fxor (xct-ko a) (xct-ko b))
-            (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
-            (if (null rs0) nil (xct-rs-add-unk rs0)) nil)))
+  (let* ((rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)))
+         (r (xct-mk (or (xct-s a) (xct-s b)) (fxand (xct-kz a) (xct-kz b)) (fxor (xct-ko a) (xct-ko b))
+                    (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
+                    (if (null rs0) nil (xct-rs-add-unk rs0)) nil)))
+    (if (and (xct-f60 a) (xct-f60 b)) (put r 14 t) r)))
 
 ;; Bitwise xor: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 (def xct-xor (a b)
   (let* ((kz (fxor (fxand (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b))))
          (ko (fxor (fxand (xct-kz a) (xct-ko b)) (fxand (xct-ko a) (xct-kz b))))
-         (rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b))))
-    (xct-mk (or (xct-s a) (xct-s b)) kz ko (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
-            (if (null rs0) nil (xct-rs-add-unk rs0)) nil)))
+         (rs0 (xct-rs-union (xct-mem-rs a) (xct-mem-rs b)))
+         (r (xct-mk (or (xct-s a) (xct-s b)) kz ko (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b))
+                    (if (null rs0) nil (xct-rs-add-unk rs0)) nil)))
+    (if (and (xct-f60 a) (xct-f60 b)) (put r 14 t) r)))
 
 ;; True when v carries no pointer provenance (neither heap/global/TCB region set nor stack offset).
 (def xct-scalar-p (v) -> bool
@@ -330,9 +338,12 @@
         ((and (xct-known-p b) (fx= (xct-ko b) 0) (not (xct-s b)) (xct-scalar-p b)) a)
         ((and (not sub-p) (xct-known-p a) (fx= (xct-ko a) 0) (not (xct-s a)) (xct-scalar-p a)) b)
         ((and (not sub-p) pure (xct-hz a) (xct-hz b))
-         (xct-with-nn (xct-mk s kz r nil t nil nil)))
+         (put (xct-with-nn (xct-mk s kz r nil t nil nil)) 14 t))
         ((and sub-p pure (xct-hz a) (xct-hz b))
-         (xct-mk s kz r nil t nil nil))
+         (put (xct-mk s kz r nil t nil nil) 14 t))
+        ((and pure (xct-f60 a) (xct-f60 b))
+         (let ((v0 (xct-mk s kz r nil t nil nil)))
+           (if (and (not sub-p) (xct-nn a) (xct-nn b)) (xct-with-nn v0) v0)))
         ((and (not sub-p) pure (xct-nn a) (xct-fx a) (xct-nn b) (xct-fx b))
          (xct-with-nn (xct-mk s kz r nil nil nil nil)))
         (t (xct-mk s kz r nil nil rs2 so)))
@@ -426,23 +437,26 @@
 ;; Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
 ;; non-negative (the sign bit shifted in by sar is 0) and tightens any proven `uub`.
 (def xct-shr-k (a (k i64) (arith-p bool))
-  (let* ((fx (or (and arith-p (fx>= k 3)) (fx>= k 4) (xct-hz a) (and arith-p (xct-fx a))))
+  (let* ((f60 (or (and arith-p (fx>= k 4)) (fx>= k 5) (xct-hz a) (and arith-p (xct-f60 a)) (and (xct-nn a) (xct-f60 a))))
+         (fx (or f60 (and arith-p (fx>= k 3)) (fx>= k 4) (and arith-p (xct-fx a))))
          (rs (xct-mem-rs a))
          (ua (if (and (xct-nn a) (null (xct-rs a)) (null (xct-so a))) (xct-uub-of a) nil))
          (nu (if (and (numberp ua) (fx> ua 0) (fx< k 16)) (fx+ (fxshr (fx- ua 1) k) 1) nil))
-         (r (cond
-              ((fx<= k 0) a)
-              ((and (fx>= k 16) (xct-hz a)) (xct-with-rs (xct-const 0) rs nil))
-              ((fx>= k 16) (xct-mk (xct-s a) 0 0 nil fx rs nil))
-              ((xct-hz a)
-               (xct-mk (xct-s a) (fxor (fxshr (xct-kz a) k) (fxxor 65535 (fxshr 65535 k))) (fxshr (xct-ko a) k) t t rs nil))
-              ((not (xct-nn a)) (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))
-              (t (xct-with-nn (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))))))
+         (r0 (cond
+               ((fx<= k 0) a)
+               ((and (fx>= k 16) (xct-hz a)) (xct-with-rs (xct-const 0) rs nil))
+               ((fx>= k 16) (xct-mk (xct-s a) 0 0 nil fx rs nil))
+               ((xct-hz a)
+                (xct-mk (xct-s a) (fxor (fxshr (xct-kz a) k) (fxxor 65535 (fxshr 65535 k))) (fxshr (xct-ko a) k) t t rs nil))
+               ((not (xct-nn a)) (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil))
+               (t (xct-with-nn (xct-mk (xct-s a) (fxshr (xct-kz a) k) (fxshr (xct-ko a) k) nil fx rs nil)))))
+         (r (if (and (fx> k 0) f60) (put r0 14 t) r0)))
     (if (and (fx> k 0) (numberp nu)) (put r 12 nu) r)))
 
 ;; Bitwise not.
 (def xct-not (a)
-  (xct-mk (xct-s a) (xct-ko a) (xct-kz a) nil (xct-fx a) (xct-mem-rs a) nil))
+  (let ((r (xct-mk (xct-s a) (xct-ko a) (xct-kz a) nil (xct-fx a) (xct-mem-rs a) nil)))
+    (if (xct-f60 a) (put r 14 t) r)))
 
 ;; A data-dependent scalar result of the given operands with no known bits.
 (def xct-data ((avs list))
