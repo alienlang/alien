@@ -238,7 +238,7 @@
 
 ;; Emits Tier-2 production AArch64 leaf set (64 Class (a)+(c) leaves, excluding Class (b) elf_hdr_check),
 ;; freestanding a64_tier2_leaves.S, --strict-unpriv MIR dump, and byte-for-byte provenance receipt.
-(def xa-a64-emit-tier2 (work) !fs-rw
+(def xa-a64-emit-tier2 (work) (!fs-rw !io !try)
   (let* ((t2-src (xa-a64-tier2-leaves-src))
          (t2-rt (xa-air-rt-s-expand-mod t2-src))
          (t2-names (xa-capstone-names t2-rt nil))
@@ -274,7 +274,7 @@
 
 ;; Compiles all 65 Tier-1 leaves (x86-64 + AArch64) and 64 Tier-2 leaves (excluding Class (b) elf_hdr_check),
 ;; dumps MIR for --strict-unpriv, emits runners + Tier-2 object, and verifies byte-for-byte AArch64 provenance.
-(def xa-a64-emit-all (work) !fs-rw
+(def xa-a64-emit-all (work) (!fs-rw !io !try)
   (let* ((leaf-src (xa-a64-tier1-leaves-src))
          (leaf-routines (xa-air-rt-s-expand-mod leaf-src))
          (leaf-names (xa-capstone-names leaf-routines nil))

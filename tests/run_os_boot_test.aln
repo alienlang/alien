@@ -2608,6 +2608,18 @@
     "(extern-c g-cmd \"guest_aln_cmd\" ((g c-ptr) (gl u64) (l c-ptr) (ll u64) (c c-ptr) (cl u64)) -> i64)\n"
     "(extern-c blk-f \"guest_aln_blk_finish\" ((p c-ptr) (pl u64) (c c-ptr) (cl u64) (rc i64) (wr i64)) -> i64)\n"
     "(extern-c rx-pr \"ud_aln_load_rx_protect\" ((pt c-ptr) (ptl u64) (kp c-ptr) (kpl u64) (pb c-ptr) (pbl u64)) -> i64)\n"
+    "(extern-c kv-ok \"ud_aln_kv_reply_ok\"\n"
+    "  ((b c-ptr) (bl u64) (ro i64) (po i64) (op i64)) -> i64)\n"
+    "(extern-c kv-bd \"ud_aln_verify_kv_bounds\"\n"
+    "  ((b c-ptr) (bl u64) (ro i64) (po i64)) -> i64)\n"
+    "(extern-c g4-st \"guest4_step\"\n"
+    "  ((g c-ptr) (gl u64) (l c-ptr) (ll u64) (c c-ptr) (cl u64)) -> i64)\n"
+    "(extern-c g4-op \"guest4_sys_op\"\n"
+    "  ((a c-ptr) (al u64) (b c-ptr) (bl u64) (c c-ptr) (cl u64)) -> i64)\n"
+    "(extern-c u5-op \"ud5_buf_op\"\n"
+    "  ((a c-ptr) (al u64) (b c-ptr) (bl u64) (c c-ptr) (cl u64)) -> i64)\n"
+    "(extern-c u5-sc \"ud5_syscall_step\"\n"
+    "  ((p c-ptr) (pl u64) (r c-ptr) (rl u64) (m i64)) -> i64)\n"
     "(def- check-afs ((buf int) (st int) (vol int)) -> bool !ffi\n"
     "  (let* ((imax 9223372036854775807) (imin 9223372036854775808)\n"
     "         (_ (afs-kat st 2096))\n"
@@ -2793,13 +2805,74 @@
     "(def main () -> i64 (!io !ffi)\n"
     "  (let* ((buf (ffi-alloc-buf 1920)) (st (ffi-alloc-buf 2096)) (vol (ffi-alloc-buf 39504))\n"
     "         (pages (ffi-alloc-buf 262144)) (pbuf (ffi-alloc-buf 2048)) (pt (ffi-alloc-buf 4096))\n"
-    "         (kpt (ffi-alloc-buf 16384)) (gst (ffi-alloc-buf 336)) (ctx (ffi-alloc-buf 4736))\n"
-    "         (pl (ffi-alloc-buf 4500))\n"
-    "         (ok (and (check-afs buf st vol) (check-ud buf pages pbuf pt kpt) (check-g2 buf gst ctx pl))))\n"
+    "         (kpt (ffi-alloc-buf 16384)) (gst (ffi-alloc-buf 336))\n"
+    "         (ctx (ffi-alloc-buf 4800)) (pl (ffi-alloc-buf 4500))\n"
+    "         (ok (and (check-afs buf st vol) (check-ud buf pages pbuf pt kpt)\n"
+    "                  (check-g2 buf gst ctx pl) (check-orch buf gst ctx pbuf))))\n"
     "    (ffi-free-buf buf 1920) (ffi-free-buf st 2096) (ffi-free-buf vol 39504)\n"
     "    (ffi-free-buf pages 262144) (ffi-free-buf pbuf 2048) (ffi-free-buf pt 4096)\n"
-    "    (ffi-free-buf kpt 16384) (ffi-free-buf gst 336) (ffi-free-buf ctx 4736) (ffi-free-buf pl 4500)\n"
-    "    (if ok 0 1)))\n"))
+    "    (ffi-free-buf kpt 16384) (ffi-free-buf gst 336) (ffi-free-buf ctx 4800)\n"
+    "    (ffi-free-buf pl 4500) (if ok 0 1)))\n"))
+
+;; Build Pure-Alien probe checks for kv_reply_ok/guest4/ud5 overflow and index bounds.
+(def- boot-extra-probe-src-d () -> str
+  (cat
+    "(def- check-orch ((buf int) (gst int) (ctx int) (pbuf int)) -> bool !ffi\n"
+    "  (let* ((imax 9223372036854775807) (fa (ffi-alloc-buf 64)) (b3 (ffi-alloc-buf 160))\n"
+    "         (regs (ffi-alloc-buf 128))\n"
+    "         (_ (ffi-memset buf 0 1920))\n"
+    "         (k1 (and (= (kv-ok buf 31 0 0 8) 0) (= (kv-ok buf 32 0 0 8) 1)\n"
+    "                  (= (kv-ok buf 64 -1 0 8) 0) (= (kv-ok buf 64 0 -1 8) 0)\n"
+    "                  (= (kv-ok buf 64 imax 0 8) 0) (= (kv-ok buf 64 0 imax 8) 0)\n"
+    "                  (= (kv-ok buf 64 33 0 8) 0) (= (kv-ok buf 64 0 33 8) 0)\n"
+    "                  (= (kv-ok buf 64 32 0 8) 1) (= (kv-ok buf 64 0 32 8) 1)))\n"
+    "         (k2 (and (= (kv-bd buf 31 0 0) 0) (= (kv-bd buf 64 -1 0) 0)\n"
+    "                  (= (kv-bd buf 64 0 -1) 0) (= (kv-bd buf 64 imax 0) 0)\n"
+    "                  (= (kv-bd buf 64 0 imax) 0) (= (kv-bd buf 64 33 0) 0)\n"
+    "                  (= (kv-bd buf 64 0 33) 0) (= (kv-bd buf 64 0 32) 1)\n"
+    "                  (= (kv-bd buf 64 32 0) 1)))\n"
+    "         (_ (progn (ffi-memset gst 0 336) (ffi-memset ctx 0 4800)\n"
+    "                   (ffi-write-u64 ctx 4736 60) (ffi-write-u64 ctx 8 99)\n"
+    "                   (ffi-write-i64 ctx 4752 -1)))\n"
+    "         (g1 (and (= (g4-st gst 336 buf 64 ctx 4800) 0) (= (ffi-read-u64 ctx 56) 0)\n"
+    "                  (progn (ffi-write-i64 ctx 4752 -10)\n"
+    "                         (= (g4-st gst 336 buf 64 ctx 4800) 0))))\n"
+    "         (_ (ffi-write-u64 ctx 4752 8))\n"
+    "         (g2 (and (= (g4-st gst 336 buf 64 ctx 4800) 0) (= (ffi-read-u64 ctx 128) 0)\n"
+    "                  (progn (ffi-write-u64 ctx 4752 600)\n"
+    "                         (= (g4-st gst 336 buf 64 ctx 4800) 0))))\n"
+    "         (_ (progn (ffi-write-u64 ctx 4752 7) (ffi-write-u64 ctx 8 42)))\n"
+    "         (g3 (and (= (g4-st gst 336 buf 64 ctx 4800) 0) (= (ffi-read-u64 ctx 120) 42)))\n"
+    "         (_ (progn (ffi-write-u64 ctx 4736 71) (ffi-write-u64 ctx 8 1)\n"
+    "                   (ffi-write-i64 ctx 4760 -1)))\n"
+    "         (g4 (and (= (g4-st gst 336 buf 64 ctx 4800) 0)\n"
+    "                  (progn (ffi-write-i64 ctx 4760 -10)\n"
+    "                         (= (g4-st gst 336 buf 64 ctx 4800) 0))))\n"
+    "         (_ (ffi-write-u64 ctx 4760 8))\n"
+    "         (g5 (and (= (g4-st gst 336 buf 64 ctx 4800) 0)\n"
+    "                  (progn (ffi-write-u64 ctx 4760 20)\n"
+    "                         (= (g4-st gst 336 buf 64 ctx 4800) 0))))\n"
+    "         (_ (ffi-write-u64 ctx 4760 7))\n"
+    "         (g6 (= (g4-st gst 336 buf 64 ctx 4800) 8))\n"
+    "         (_ (progn (ffi-memset fa 0 64) (ffi-memset b3 0 160)\n"
+    "                   (ffi-write-u64 fa 0 14) (ffi-write-u64 fa 8 5)\n"
+    "                   (ffi-write-u64 fa 16 3) (ffi-write-u64 fa 24 1048576)\n"
+    "                   (ffi-write-u64 fa 32 1073741824) (ffi-write-u64 gst 40 0)\n"
+    "                   (ffi-write-u64 gst 48 14) (ffi-write-u64 gst 56 1)\n"
+    "                   (ffi-write-i32 gst 72 1) (ffi-write-u64 b3 64 5)))\n"
+    "         (o1 (= (g4-op gst 336 fa 56 b3 127) -1))\n"
+    "         (o2 (and (= (g4-op gst 336 fa 56 b3 128) 3) (> (ffi-read-u64 b3 120) 0)))\n"
+    "         (_ (progn (ffi-memset buf 0 1920) (ffi-memset regs 0 128)))\n"
+    "         (u1 (and (= (u5-sc buf 1920 regs 128 16777220) 1)\n"
+    "                  (= (u5-sc buf 1920 regs 128 16777471) 1)\n"
+    "                  (= (u5-sc buf 1920 regs 128 16777219) 11)\n"
+    "                  (= (ffi-read-u64 buf 1880) 4)))\n"
+    "         (_ (progn (ffi-memset pbuf 0 2048) (ffi-write-u64 pbuf 2040 12)\n"
+    "                   (ffi-write-u64 pbuf 32 0)))\n"
+    "         (u2 (and (= (u5-op buf 1920 pbuf 39 pbuf 2048) -1)\n"
+    "                  (= (u5-op buf 1920 pbuf 984 pbuf 2048) 0))))\n"
+    "    (ffi-free-buf regs 128) (ffi-free-buf b3 160) (ffi-free-buf fa 64)\n"
+    "    (and k1 k2 g1 g2 g3 g4 g5 g6 o1 o2 u1 u2)))\n"))
 
 ;; Compile and run a Pure-Alien probe linking boot-extra-leaves.o (with temp test-only map aliases) to pin bounds checks.
 (def- check-extra-leaf-bounds-p ((work str)) -> bool (!fs-ro !fs !io !exec)
@@ -2816,7 +2889,8 @@
              (seen (collect-globl-set (s/split-lines base-s) (map)))
              (aliases (collect-map-aliases (s/split-lines (read-file bm)) seen nil))
              (_ (write-file as-s (bytes-concat (cons base-s (cons "\n" aliases)))))
-             (_ (write-file psrc (cat (boot-extra-probe-src-a) (boot-extra-probe-src-b) (boot-extra-probe-src-c))))
+             (_ (write-file psrc (cat (boot-extra-probe-src-a) (boot-extra-probe-src-b)
+                                      (boot-extra-probe-src-d) (boot-extra-probe-src-c))))
              (rc0 (sh/exec-timeout 30 nil (list "as" "--64" "-I" work "-o" as-o as-s) ""))
              (rc1 (if (fx= (at rc0 0) 0)
                     (sh/exec-timeout 60 nil (list "./build/alien" "--file" psrc "-O2" "--out-obj" pobj) "")
