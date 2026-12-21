@@ -361,6 +361,15 @@
       (and (f64< (f64-abs-diff d-search d-rec) 1.0e-11)
            (verify-ivfpq-adc-exact idx q hs dim (fx+ i 1))))))
 
+;; Verifies all 16 queries of PQ-16 24-ball batch dispatch match single-query ADC and rerank bit-for-bit.
+(def- verify-pq24-all ((pq ann/PqIndex) (qs f32-vec) (ba (vec (vec ann/AnnHit))) (br (vec (vec ann/AnnHit))) (i i64)) -> bool
+  (if (fx>= i 16) t
+    (let* ((qi (slice-f32 qs (fx* i 128) 0 128 (f32-vec-make 128 0.0)))
+           (sa (must-ok "pq24-sa" (ann/pq-search pq qi 10 0)))
+           (sr (must-ok "pq24-sr" (ann/pq-search pq qi 10 64))))
+      (and (hits-bit-eq? (vec-ref ba i) sa 0) (hits-bit-eq? (vec-ref br i) sr 0)
+           (verify-pq24-all pq qs ba br (fx+ i 1))))))
+
 ;; Tests PQ and IVF-PQ compression, exact ADC-vs-reconstructed (< 1e-11), and >= 0.90 recall@10 with rerank.
 (def- test-pq-suite () -> (tuple i64 f64 f64)
   (let* ((lim (ann/default-ann-limits))
@@ -381,6 +390,16 @@
          (pq-rr (must-ok "pq-rr" (ann/pq-search-batch pq-idx qs 10 80)))
          (rec-pq (must-ok "rec-pq" (ann/ann-recall-at-k pq-rr truth 10)))
          (_3 (check! (not (f64< rec-pq 0.90)) (cat "PQ+rerank recall@10 < 0.90: " (f64->str rec-pq))))
+         ;; PQ-16 24-ball batch dispatch regression (m=16, ksub=256, dsub=8, n=2048, nq=16 -> nb=24 + fill-lut-all-zmm!).
+         (cp3 (gen-centers 16 128 77701))
+         (d24 (cdr (gen-clustered (cdr cp3) 16 2048 128 0.55 (car cp3))))
+         (q24 (cdr (gen-clustered (cdr cp3) 16 16 128 0.60 (fx+ (car cp3) 99991))))
+         (pq24 (must-ok "pq24-build" (ann/pq-build d24 128 (ann/pq-config 16 256 2 42))))
+         (b24-adc (must-ok "pq24-adc" (ann/pq-search-batch pq24 q24 10 0)))
+         (b24-rr (must-ok "pq24-rr" (ann/pq-search-batch pq24 q24 10 64)))
+         (_3b (check! (and (fx= (vec-len b24-adc) 16) (fx= (vec-len b24-rr) 16)
+                           (verify-pq24-all pq24 q24 b24-adc b24-rr 0))
+                "PQ16 24-ball batch dispatch matches single-query ADC & rerank on all 16 queries"))
          ;; IVF-PQ (nlist=16, M=16, K=64, residual PQ).
          (ivf-idx (must-ok "ivf-build" (ann/ivfpq-build data 64 (ann/ivfpq-config 16 16 64 10 10 42))))
          (ibytes (must-ok "ivf-bytes" (ann/ivfpq-code-bytes ivf-idx)))
