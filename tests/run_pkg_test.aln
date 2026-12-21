@@ -124,7 +124,7 @@
 ;;;   datetime datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   markdown markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/markdown_tight_test.aln), unclosed-fence list item regressions (tests/markdown_open_fence_test.aln), block quote and list lazy continuation regressions (tests/markdown_lazy_test.aln, also on AArch64), and the 16 MB inline-syntax bound (tests/markdown_mem_test.aln).
 ;;;   semver   semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
-;;;   http1    http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and the tiny-chunk and 500k-trailer format heap bounds (tests/http1_mem_test.aln).
+;;;   http1    http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the tiny-chunk and 500k-trailer format heap bounds (tests/http1_mem_test.aln), and http1_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   csv      csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   template template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
 ;;;   glob     glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
@@ -134,8 +134,9 @@
 ;;;   jsonpath jsonpath pure RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the query/copy/equality bomb and diff work timing guards, and the escape-heavy string-builder heap bound (tests/jsonpath_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
 ;;;   yaml     yaml pure YAML 1.2 Core Schema parser, canonical emitter, and json bridge (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, 64 MiB ceiling check, Billion Laughs bomb timing guard (< 2 ms), R41 YAML Test Suite regressions (%TAG handles, split properties, alias keys, reserved directives), and the 16 MB block scalar heap bound (PEAK_LIVE <= 128 MiB).
 ;;;   uri      uri pure URI, Punycode and URI Template conformance, its standalone regressions
-;;;            (tests/uri_regress_test.aln), AArch64 -O2, a native scale check, and the 64 KiB ceiling and 16 MB
-;;;            rejection heap bound (tests/uri_mem_test.aln, each case under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
+;;;            (tests/uri_regress_test.aln), AArch64 -O2, a native scale check, the 64 KiB ceiling and 16 MB
+;;;            rejection heap bound (tests/uri_mem_test.aln, each case under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
+;;;            and uri_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   msgpack  msgpack pure MessagePack v5 and json bridge, including AArch64 and native scale/bomb gates.
 ;;;   protobuf protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
 ;;;            text format (--strict-types --caps none) and its google.protobuf/protoc conformance pins
@@ -2636,9 +2637,10 @@
       "put cannot mutate or forge struct/ADT value of type semver/semver")
     (run-pure-a64 repo-dir alien tmp-dir "semver" "tests/semver_test.aln")))
 
-;; Section http1: zero-caps compile check of http1, its pure RFC 9110/9112 suite in every mode and on AArch64, and
-;; the 8 MB tiny-chunk encoder heap bound (each tests/http1_mem_test.aln case in its own process).
-(def run-http1 (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+;; Section http1: zero-caps compile check of http1, its pure RFC 9110/9112 suite in every mode and on AArch64,
+;; the 8 MB tiny-chunk encoder heap bound (each tests/http1_mem_test.aln case in its own process), and http1_checked
+;; conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+(def run-http1 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "http1 compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/http1.aln"
@@ -2649,7 +2651,15 @@
     (run-pure-a64 repo-dir alien tmp-dir "http1" "tests/http1_test.aln")
     (run-peak-live-cases repo-dir alien tmp-dir "http1_mem" "tests/http1_mem_test.aln"
       (list "--strict-types" "--caps" "fs-ro") (http1-mem-cases) "H1_MEM_OK" (mem-limits 100663296 402653184 163840)
-      (list 'o1 'o2))))
+      (list 'o1 'o2))
+    (run-modes repo-dir alien "http1_checked --strict-types --caps none" "tests/http1_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "HTTP1_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "http1_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/http1_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "http1_checked" "tests/http1_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "http1_checked" "tests/http1_checked_test.aln")))
 
 ;; Section base64: standalone RFC 4648 Base64/Base64url codec across all optimization and GC modes.
 (def run-base64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -2844,8 +2854,9 @@
 (def uri-mem-cases ()
   (list "parse-slashes" "normalize-dots" "normalize-escapes" "resolve-parents" "component-codecs" "query-pairs"
         "template-expressions" "huge-rejections"))
-;; Section uri: strict RFC conformance, a native throughput and rejection budget, and the peak live heap bound.
-(def run-uri ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Section uri: strict RFC conformance, a native throughput and rejection budget, the peak live heap bound, and
+;; uri_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+(def run-uri ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "uri compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/uri.aln"
@@ -2858,7 +2869,15 @@
     (run-modes repo-dir alien "uri 100k parse/resolve/expand triples in <100 ms" "tests/uri_scale_test.aln"
       (list "--strict-types" "--caps" "io") "URI_SCALE_OK" (list 'o2))
     (run-peak-live-cases repo-dir alien tmp-dir "uri_mem" "tests/uri_mem_test.aln" (list "--strict-types" "--caps" "none")
-      (uri-mem-cases) "URI_MEM_OK" (mem-limits 100663296 8589934592 0) (list 'o1 'o2))))
+      (uri-mem-cases) "URI_MEM_OK" (mem-limits 100663296 8589934592 0) (list 'o1 'o2))
+    (run-modes repo-dir alien "uri_checked --strict-types --caps none" "tests/uri_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "URI_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "uri_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/uri_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "uri_checked" "tests/uri_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "uri_checked" "tests/uri_checked_test.aln")))
 
 ;; Case functions of tests/protobuf_mem_test.aln: 1-16 MB decodes, encodes and text of empty submessages
 ;; (pinning PbTape streaming text pb-txt-kids to 16 MiB live / 64 MiB alloc and materialized pb-mat-txt-kids to 256 MiB
