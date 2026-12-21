@@ -1521,16 +1521,6 @@
          (hf (xa-air-l-tag-mod-locals hf0 cmod top-fn nil)))
     (xa-air-m4b-finish-hmod-par cmod top-fn prof hf (cdr hd) chk)))
 ;; ---- 6. Dead Self-Only Block-Param Elimination (`xa-air-opt-drop-dead-bp-fn`) ----
-;; Record all `var` names appearing in operand list `ops` into `used-m`.
-(def xa-air-dbp-mark-ops (ops used-m)
-  (if (null ops) used-m
-    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
-      (cond
-        ((eq tg 'var) (xa-air-dbp-mark-ops (cdr ops) (put used-m (xa-air-v-op-arg1 op) t)))
-        ((eq tg 'blk-ref) (xa-air-dbp-mark-ops (xa-append-fast (nth 2 op) (cdr ops)) used-m))
-        ((eq tg 'sw-arm) (xa-air-dbp-mark-ops (cons (nth 2 op) (cdr ops)) used-m))
-        ((eq tg 'imm-fact) (xa-air-dbp-mark-ops (cdr ops) (xa-air-dbp-mark-facts (list (xa-air-v-op-arg1 op)) used-m)))
-        (t (xa-air-dbp-mark-ops (cdr ops) used-m))))))
 ;; Collect any block target referenced inside an instruction operand (e.g. `h.catch.enter`) into `inst-tgt-m`.
 (def xa-air-dbp-inst-tgts-ops (ops m)
   (if (null ops) m
@@ -1570,18 +1560,12 @@
         ((pairp x) (xa-air-dbp-mark-facts (cons (car x) (cons (cdr x) r)) used-m))
         (t (xa-air-dbp-mark-facts r used-m))))))
 ;; Mark all var names in `insts` args and relational facts.
-(def- xa-air-dbp-mark-insts (insts (i i64) (n i64) used-m)
-  (if (fx>= i n)
-    used-m
-    (let ((ins (vec-ref insts i)))
-      (->> used-m
-        (xa-air-dbp-mark-ops (xa-air-inst-args ins))
-        (xa-air-dbp-mark-facts (xa-air-inst-facts ins))
-        (xa-air-dbp-mark-insts insts (fx+ i 1) n)))))
-;; Mark param facts of `ps` into `used-m`.
-(def xa-air-dbp-mark-pfacts (ps used-m)
-  (if (null ps) used-m
-    (xa-air-dbp-mark-pfacts (cdr ps) (xa-air-dbp-mark-facts (xa-air-v-param-facts (car ps)) used-m))))
+(def- xa-air-dbp-mark-insts ((insts vec) (i i64) (n i64) used-m)
+  (if (fx>= i n) used-m
+    (let* (((ins vec) (vec-ref insts i)) (fs (vec-ref ins 4))
+           (u1 (xa-air-dbp-mark-ops (vec-ref ins 3) used-m)))
+      (xa-air-dbp-mark-insts insts (fx+ i 1) n
+        (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) u1 (xa-air-mark-peer-facts fs u1))))))
 ;; Record non-self-identity uses of `blk-ref` args: passing `(var pn)` to param `pn` of `tbi` is self-only.
 (def- xa-air-dbp-mark-bref (targs bps used-m)
   (if (null targs) used-m
@@ -1602,12 +1586,12 @@
         ((eq tg 'sw-arm) (xa-air-dbp-mark-term (cons (nth 2 op) (cdr ops)) blkidx blks used-m))
         (t (xa-air-dbp-mark-term (cdr ops) blkidx blks (xa-air-dbp-mark-ops (list op) used-m)))))))
 ;; Collect all variables with at least one real (non-self-identity) use across `blks` (including relational facts).
-(def- xa-air-dbp-used-blks (blks (b i64) (nb i64) blkidx used-m)
+(def- xa-air-dbp-used-blks ((blks vec) (b i64) (nb i64) blkidx used-m)
   (if (fx>= b nb) used-m
-    (let* ((blk (vec-ref blks b)) (insts (xa-air-blk-insts blk))
-           (u0 (xa-air-dbp-mark-pfacts (xa-air-blk-params blk) used-m))
+    (let* (((blk vec) (vec-ref blks b)) (ps (vec-ref blk 3)) ((insts vec) (vec-ref blk 4))
+           (u0 (if (null ps) used-m (xa-air-dbp-mark-pfacts ps used-m)))
            (u1 (xa-air-dbp-mark-insts insts 0 (vec-len insts) u0))
-           (tm (xa-air-blk-term blk))
+           (tm (vec-ref blk 5))
            (u2 (if (null tm) u1 (xa-air-dbp-mark-term (xa-air-term-args tm) blkidx blks u1))))
       (xa-air-dbp-used-blks blks (fx+ b 1) nb blkidx u2))))
 ;; Build map `bname -> keep-bool-list` for non-entry, non-handler, non-inst-targeted blocks with >= 1 dead self-only param.
@@ -1952,19 +1936,6 @@
          (xa-air-uiv-rw-tops (cdr ops) hname pos new-op
            (cons (list 'sw-arm (nth 1 op) (xa-air-uiv-rw-one-bref (nth 2 op) hname pos new-op)) acc)))
         (t (xa-air-uiv-rw-tops (cdr ops) hname pos new-op (cons op acc)))))))
-;; Collect all variable names referenced inside relational facts across `fn` (params + insts).
-(def xa-air-uiv-fact-refs (fn blks (b i64) (nb i64) acc)
-  (if (fx>= b nb)
-    acc
-    (let* ((blk (vec-ref blks b)) (insts (xa-air-blk-insts blk)))
-      (->> acc
-        (xa-air-dbp-mark-pfacts (xa-air-blk-params blk))
-        (xa-air-uiv-fact-refs-is insts 0 (vec-len insts))
-        (xa-air-uiv-fact-refs fn blks (fx+ b 1) nb)))))
-;; Mark all strings/symbols inside instruction facts of `insts[i..n)` into `acc`.
-(def- xa-air-uiv-fact-refs-is (insts (i i64) (n i64) acc)
-  (if (fx>= i n) acc
-    (xa-air-uiv-fact-refs-is insts (fx+ i 1) n (xa-air-dbp-mark-facts (xa-air-inst-facts (vec-ref insts i)) acc))))
 ;; Insert bare `(l.sar iv-bits 3)` dsts into `sar-m` mapped to `'id`.
 (def- xa-air-uiv-add-id-sars (sars m) (if (null sars) m (xa-air-uiv-add-id-sars (cdr sars) (put m (car sars) 'id))))
 ;; Attempt to unbox one tagged-fixnum IV parameter of a single-preheader loop header `hbid` in `fn`.
