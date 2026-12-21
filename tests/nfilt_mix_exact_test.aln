@@ -1706,6 +1706,262 @@
          (check rne-ok "Bareiss single-rounded subnormal extraction or exact tie rounding failed")
          (check uf-ok "gradual-underflow floor subnormal product/tie/inexact recovery pins failed"))))
 
+;; Sets symmetric pair (i, j) and (j, i) in an n x n matrix.
+(def- sym-n ((v f64-vec) (n i64) (i i64) (j i64) (x f64)) -> f64-vec
+  (f64-vec-set (f64-vec-set v (fx+ (fx* i n) j) x) (fx+ (fx* j n) i) x))
+
+;; Sets symmetric pair (i, j) and (j, i) in a 13x13 matrix.
+(def- sym13 ((v f64-vec) (i i64) (j i64) (x f64)) -> f64-vec (sym-n v 13 i j x))
+
+;; Computes a deterministic 64-bit FNV-1a hash over all IEEE-754 bit patterns of vector v.
+(def- vec-bits-hash ((v &f64-vec) (i i64) (n i64) (h int)) -> int
+  (if (fx>= i n) h
+    (vec-bits-hash v (fx+ i 1) n (u64* (u64-xor h (f64->bits (f64-vec-ref v i))) 1099511628211))))
+
+;; Verifies vector v has expected length want-len and exact bitwise FNV-1a hash (hi << 32 | lo).
+(def- hash-ok? ((v &f64-vec) (want-len i64) (hi i64) (lo i64)) -> bool
+  (and (fx= (f64-vec-len v) want-len)
+       (u64= (vec-bits-hash v 0 want-len (u64-or (u64-shl 3421674724 32) 2216829733))
+             (u64-or (u64-shl hi 32) lo))))
+
+;; Embeds the 3x3 ill-conditioned SPD block (cond ~ 2^52) at rows r..r+2 of a 13x13 matrix.
+(def- add-ill3 ((m f64-vec) (r i64)) -> f64-vec
+  (let ((d50 (bits->f64 (u64-shl 973 52))) (d25 (bits->f64 (u64-shl 998 52))))
+    (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 m r r 3.0) (fx+ r 1) r 3.0)
+      (fx+ r 1) (fx+ r 1) (f64+ 3.0 d50)) (fx+ r 2) r 3.0)
+      (fx+ r 2) (fx+ r 1) (f64+ 3.0 d25)) (fx+ r 2) (fx+ r 2) 5.0)))
+
+;; Embeds the 4x4 subnormal-Pe skip-branch witness block at rows r..r+3 of a 13x13 matrix.
+(def- add-skip4 ((m f64-vec) (r i64) (b f64) (d1000 f64)) -> f64-vec
+  (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13
+    m r r 1.0) (fx+ r 1) r 1.5) (fx+ r 1) (fx+ r 1) 3.25)
+    (fx+ r 2) (fx+ r 1) 1.5) (fx+ r 2) (fx+ r 2) 3.25)
+    (fx+ r 3) r b) (fx+ r 3) (fx+ r 1) (f64* 1.5 b)) (fx+ r 3) (fx+ r 3) d1000))
+
+;; Embeds the 3x3 inexact chol-raw block (3 on diag, 1 off-diag) at rows r..r+2 of an n x n matrix.
+(def- add-inex3 ((m f64-vec) (n i64) (r i64)) -> f64-vec
+  (sym-n (sym-n (sym-n (sym-n (sym-n (sym-n m n r r 3.0) n (fx+ r 1) r 1.0)
+    n (fx+ r 1) (fx+ r 1) 3.0) n (fx+ r 2) r 1.0)
+    n (fx+ r 2) (fx+ r 1) 1.0) n (fx+ r 2) (fx+ r 2) 3.0))
+
+;; Verifies n>12 equilibrated off-diagonal underflow & subnormal-loss recovery (Cases A-F + indefinite rejection).
+(def- chol-equil-rec-n13-test () -> bool
+  (let* ((l (g/nfilt-default-limits)) (z13 (f64-vec-make 13 0.0))
+         (d1000 (bits->f64 (u64-shl 2023 52))) (d998 (bits->f64 (u64-shl 2021 52)))
+         (d990 (bits->f64 (u64-shl 2013 52))) (d900 (bits->f64 (u64-shl 1923 52)))
+         (dm300 (bits->f64 (u64-shl 723 52))) (dm574 (bits->f64 (u64-shl 449 52)))
+         (dm800 (bits->f64 (u64-shl 223 52))) (dm900 (bits->f64 (u64-shl 123 52)))
+         ;; Case A: n=13 P[i,i]=2^1000, P[1,0]=2^900, P[2,0]=2^-300, P[2,1]=2^-300 (non-zero prior product).
+         (a13 (sym13 (sym13 (sym13 (eye-n 13 d1000 0 (f64-vec-make 169 0.0)) 1 0 d900) 2 0 dm300) 2 1 dm300))
+         (la13 (mx/nfilt-mix-chol a13 13))
+         (a-ok (and (fx= (f64-vec-len la13) 169) (bits= (f64-vec-ref la13 26) dm800)
+                    (bits= (f64-vec-ref la13 27) dm800) (r/ok-p (g/nfilt-state z13 a13 l))))
+         ;; Case B: n=13 P[2,1]==0.0 with non-zero L[2,0]*L[1,0]=2^-400 -> exact L[2,1]==-2^-900.
+         (b13 (sym13 (sym13 (eye-n 13 d1000 0 (f64-vec-make 169 0.0)) 1 0 d900) 2 0 dm300))
+         (lb13 (mx/nfilt-mix-chol b13 13))
+         (b-ok (and (fx= (f64-vec-len lb13) 169) (bits= (f64-vec-ref lb13 27) (f64- 0.0 dm900))
+                    (r/ok-p (g/nfilt-state z13 b13 l))))
+         ;; Case C & C2: subnormal equilibration loss (Pe=2^-1070 & ill-cond Pe=-2^-1035; Stage 2 sweeps all off-diagonals).
+         (vc1 (f64* (f64+ 1.0 (bits->f64 (u64-shl 1013 52))) (bits->f64 (u64-shl 953 52))))
+         (wc1 (f64* (f64+ 1.0 (bits->f64 (u64-shl 1013 52))) (bits->f64 (u64-shl 453 52))))
+         (c13 (sym13 (eye-n 13 d1000 0 (f64-vec-make 169 0.0)) 1 0 vc1))
+         (lc13 (mx/nfilt-mix-chol c13 13))
+         (d999-eps (f64* d1000 (f64- 1.0 (bits->f64 (u64-shl 983 52)))))
+         (vc2 (f64- 0.0 (f64* (f64+ 1.0 (bits->f64 (u64-shl 983 52))) (bits->f64 (u64-shl 988 52)))))
+         (c13b (sym13 (sym13 (eye-n 13 d1000 0 (f64-vec-make 169 0.0)) 1 0 d999-eps) 2 1 vc2))
+         (lc13b (mx/nfilt-mix-chol c13b 13))
+         ;; Also pin exact 106-bit L[3,2]==0.0 preservation at n=13 (blockdiag(C, B, I_7) enters chol-dd-run, stays on Stage 1).
+         (uc13 (bits->f64 2467972595799031808)) (m9uc13 (f64* -9.0 uc13))
+         (b11 (f64+ 1.0 (bits->f64 (u64-shl 971 52))))
+         (p13cb (sym13 (sym13 (sym13 (sym13 (sym13 (f64-vec-set (f64-vec-set (eye-n 13 1.0 0 (f64-vec-make 169 0.0))
+                  14 9.0) 70 b11) 5 4 1.0) 2 0 uc13) 3 0 uc13) 2 1 uc13) 3 1 m9uc13))
+         (lp13cb (mx/nfilt-mix-chol p13cb 13))
+         ;; Also pin n=12 Bareiss boundary (a3, b3 exact subnormal tie must still escalate to Bareiss, not Stage 2).
+         (p12t (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (eye-n 12 1.0 0 (f64-vec-make 144 0.0))
+                 0 (bits->f64 9110782046170513412)) 13 d1000) 1 (bits->f64 2017612633061982210)) 12 (bits->f64 2017612633061982210)))
+         (l12t (mx/nfilt-mix-chol p12t 12))
+         (c-ok (and (fx= (f64-vec-len lc13) 169) (bits= (f64-vec-ref lc13 13) wc1)
+                    (fx= (f64-vec-len lc13b) 169) (f64< (f64-vec-ref lc13b 27) 0.0)
+                    (fx= (f64-vec-len lp13cb) 169) (bits= (f64-vec-ref lp13cb 41) 0.0)
+                    (fx= (f64-vec-len l12t) 144) (u64= (f64->bits (f64-vec-ref l12t 12)) 1)))
+         ;; Case D: 13x13 ldp embedding -> L[1,0]==2^-1074 (bits=1) and L[2,1]==-2^-576.
+         (d13 (sym13 (sym13 (f64-vec-set (f64-vec-set (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0 d1000) 28 d998)
+                1 0 dm574) 2 0 d998))
+         (ld13 (mx/nfilt-mix-chol d13 13))
+         (d-ok (and (fx= (f64-vec-len ld13) 169) (u64= (f64->bits (f64-vec-ref ld13 13)) 1)
+                    (bits= (f64-vec-ref ld13 27) (f64- 0.0 (bits->f64 (u64-shl 447 52))))))
+         ;; Case E: mid-range diagonals [1e-100, 1e100] -> chol-raw! fails Higham -> chol-dd-run recovers L[3,2].
+         (e13 (sym13 (sym13 (f64-vec-set (eye-n 13 1.0e100 0 (f64-vec-make 169 0.0)) 0 1.0e-100) 2 1 1.0e90) 3 1 1.0e-260))
+         (le13 (mx/nfilt-mix-chol e13 13))
+         (e-ok (and (fx= (f64-vec-len le13) 169) (f64< (f64-vec-ref le13 41) 0.0) (r/ok-p (g/nfilt-state z13 e13 l))))
+         ;; Case F: 5-step chained underflow across j=0..4 (P[k+1,k]=2^990, P[5,0]=2^-300) -> L[5,4]!=0.
+         (f13 (sym13 (sym13 (sym13 (sym13 (sym13 (eye-n 13 d1000 0 (f64-vec-make 169 0.0))
+                1 0 d990) 2 1 d990) 3 2 d990) 4 3 d990) 5 0 dm300))
+         (lf13 (mx/nfilt-mix-chol f13 13))
+         (f-ok (and (fx= (f64-vec-len lf13) 169) (f64> (f64-vec-ref lf13 69) 0.0) (r/ok-p (g/nfilt-state z13 f13 l))))
+         ;; Case I: 1-ULP indefinite and exact singular at (4,3) alongside underflowed (2,0)/(2,1) -> MUST REJECT.
+         (i-sing (sym13 a13 4 3 d1000))
+         (i-indef (sym13 a13 4 3 (bits->f64 (u64+ (f64->bits d1000) 1))))
+         (i-ok (and (fx= (f64-vec-len (mx/nfilt-mix-chol i-sing 13)) 0)
+                    (fx= (f64-vec-len (mx/nfilt-mix-chol i-indef 13)) 0)
+                    (not (r/ok-p (g/nfilt-state z13 i-sing l)))
+                    (not (r/ok-p (g/nfilt-state z13 i-indef l))))))
+    (and (check a-ok "n=13 underflowed off-diag with nonzero prior product failed")
+         (check b-ok "n=13 zero off-diag with nonzero prior product failed")
+         (check c-ok "n=13 subnormal equilibration precision-loss recovery failed")
+         (check d-ok "n=13 ldp subnormal+cancellation recovery failed")
+         (check e-ok "n=13 chol-dd-run mid-range diagonal recovery failed")
+         (check f-ok "n=13 chained 5-column underflow recovery failed")
+         (check i-ok "n=13 indefinite/singular rejection alongside underflow failed"))))
+
+;; Embeds the 3x3 Case-A underflow trigger block at rows r..r+2 of a 13x13 matrix.
+(def- add-case-a3 ((m f64-vec) (r i64)) -> f64-vec
+  (let ((d1000 (bits->f64 (u64-shl 2023 52))) (d900 (bits->f64 (u64-shl 1923 52))) (dm300 (bits->f64 (u64-shl 723 52))))
+    (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 m r r d1000) (fx+ r 1) (fx+ r 1) d1000)
+      (fx+ r 2) (fx+ r 2) d1000) (fx+ r 1) r d900) (fx+ r 2) r dm300) (fx+ r 2) (fx+ r 1) dm300)))
+
+;; Embeds 3 * L * L^T (unit lower L with -1 below diagonal) at rows r..r+m-1 of a 13x13 matrix.
+(def- add-unit-m1-3! ((v f64-vec) (r i64) (m i64) (i i64) (j i64)) -> f64-vec
+  (cond ((fx>= i m) v) ((fx> j i) (add-unit-m1-3! v r m (fx+ i 1) 0))
+        (t (let ((x (f64 (fx* 3 (if (fx= i j) (fx+ i 1) (fx- j 1))))))
+             (add-unit-m1-3! (sym13 v (fx+ r i) (fx+ r j) x) r m i (fx+ j 1))))))
+
+;; Embeds a rank-2 singular 3x3 integer Gram block with a 1-ULP bump on its last diagonal at rows r..r+2.
+(def- add-gram3-bump1 ((m f64-vec) (r i64)) -> f64-vec
+  (let ((d34p (bits->f64 (u64+ (f64->bits 34.0) 1))))
+    (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 m r r 101.0)
+      (fx+ r 1) r -111.0) (fx+ r 1) (fx+ r 1) 122.0) (fx+ r 2) r -47.0)
+      (fx+ r 2) (fx+ r 1) 52.0) (fx+ r 2) (fx+ r 2) d34p)))
+
+;; Verifies Stage-2 full-sweep recovery pins: skip-branch (rows 0..3 & 9..12), partner underflow, accuracy gate, and diagonal recomputation.
+(def- chol-equil-rec-stage2-pins-test () -> bool
+  (let* ((l (g/nfilt-default-limits)) (z13 (f64-vec-make 13 0.0))
+         (d1000 (bits->f64 (u64-shl 2023 52))) (d1001 (bits->f64 (u64-shl 2024 52)))
+         (d900 (bits->f64 (u64-shl 1923 52))) (d800 (bits->f64 (u64-shl 1823 52)))
+         (d300 (bits->f64 (u64-shl 1323 52))) (dm10 (bits->f64 (u64-shl 1013 52)))
+         (dm51 (bits->f64 (u64-shl 972 52))) (dm110 (bits->f64 (u64-shl 913 52)))
+         (dm600 (bits->f64 (u64-shl 423 52))) (dm700 (bits->f64 (u64-shl 323 52)))
+         (dm1000 (bits->f64 (u64-shl 23 52)))
+         (b (f64* (f64+ 1.0 (f64* 3.0 (bits->f64 (u64-shl 1007 52)))) (bits->f64 (u64-shl 463 52))))
+         ;; PIN-1: subnormal-Pe skip-branch witness in rows 0..3 -> L[3,0]==b, L[3,1]==+0.0, L[3,2]==+0.0.
+         (p1 (add-skip4 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0 b d1000))
+         (l1 (mx/nfilt-mix-chol p1 13))
+         (p1-ok (and (hash-ok? l1 169 693831257 863422271) (bits= (f64-vec-ref l1 39) b)
+                     (bits= (f64-vec-ref l1 40) 0.0) (bits= (f64-vec-ref l1 41) 0.0)
+                     (r/ok-p (g/nfilt-state z13 p1 l))))
+         ;; PIN-1L: identical skip-branch witness placed in rows 9..12 (exercises final row i = n - 1).
+         (p1l (add-skip4 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 9 b d1000))
+         (l1l (mx/nfilt-mix-chol p1l 13))
+         (p1l-ok (and (hash-ok? l1l 169 3883452185 863422271) (bits= (f64-vec-ref l1l 165) b)
+                      (bits= (f64-vec-ref l1l 166) 0.0) (bits= (f64-vec-ref l1l 167) 0.0)
+                      (r/ok-p (g/nfilt-state z13 p1l l))))
+         ;; PIN-2: post-unscale partner-underflow witness -> Stage-2 full sweep recovers L[3,2]==-2^-110.
+         (p2 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13
+               (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0 0 d800) 1 0 dm700) 1 1 dm1000)
+               2 0 d900) 2 1 dm600) 2 2 d1001) 3 1 dm10) 3 2 d300) 3 3 d1001))
+         (l2 (mx/nfilt-mix-chol p2 13))
+         (p2-ok (and (hash-ok? l2 169 1633189963 2625934657)
+                     (bits= (f64-vec-ref l2 41) (f64- 0.0 dm110))
+                     (r/ok-p (g/nfilt-state z13 p2 l))))
+         ;; PIN-GATE: 1-ULP-bumped singular 3x3 integer Gram at rows 0..2 + Case-A at 3..5 (SPD-certified); Stage-2 gate MUST reject.
+         (pg (add-case-a3 (add-gram3-bump1 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0) 3))
+         (pg-ok (and (fx= (f64-vec-len (mx/nfilt-mix-chol pg 13)) 0)
+                     (not (r/ok-p (g/nfilt-state z13 pg l)))))
+         ;; PIN-S2-DIAG: Stage-2 sweep with inexact diagonal P[2,2]=2.0 preserves diagonal bits and recovers (1,0).
+         (vc1 (f64* (f64+ 1.0 (bits->f64 (u64-shl 1013 52))) (bits->f64 (u64-shl 953 52))))
+         (psd (add-case-a3 (sym13 (sym13 (sym13 (sym13
+                (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0 0 d1000) 1 1 d1000) 1 0 vc1) 2 2 2.0) 3))
+         (lsd (mx/nfilt-mix-chol psd 13))
+         (psd-ok (and (hash-ok? lsd 169 3669447518 2223976520) (r/ok-p (g/nfilt-state z13 psd l))))
+         ;; PIN-S2-DIAG-REC: prefixed Case-A + well-conditioned 10x10 3*L*L^T (min rel pivot 0.1) requires Stage-2 diagonal recomputation.
+         (pdr (add-unit-m1-3! (add-case-a3 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0) 3 10 0 0))
+         (ldr (mx/nfilt-mix-chol pdr 13))
+         (pdr-ok (and (hash-ok? ldr 169 83468705 319420157) (r/ok-p (g/nfilt-state z13 pdr l))))
+         ;; PIN-S2-DIAG0: Stage-2 row where P[12,12]-llt-dot-exact == 0.0 must retain positive dd pivot L[12,12] > 0.0.
+         (pd0 (sym13 (sym13 (sym13 (add-case-a3 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0)
+                11 11 3.0) 12 11 3.0) 12 12 (f64+ 3.0 dm51)))
+         (ld0 (mx/nfilt-mix-chol pd0 13))
+         (pd0-ok (and (hash-ok? ld0 169 2518348402 1543568309) (f64> (f64-vec-ref ld0 168) 0.0)
+                      (r/ok-p (g/nfilt-state z13 pd0 l)))))
+    (and (check p1-ok "Stage-2 PIN-1 subnormal-Pe skip-branch witness failed")
+         (check p1l-ok "Stage-2 PIN-1L last-row skip-branch witness failed")
+         (check p2-ok "Stage-2 PIN-2 post-unscale partner-underflow witness failed")
+         (check pg-ok "Stage-2 PIN-GATE accuracy-gate rejection witness failed")
+         (check psd-ok "Stage-2 PIN-S2-DIAG diagonal preservation witness failed")
+         (check pdr-ok "Stage-2 PIN-S2-DIAG-REC prefixed well-conditioned diagonal-recompute witness failed")
+         (check pd0-ok "Stage-2 PIN-S2-DIAG0 positive-diagonal store guard witness failed"))))
+
+;; Verifies Stage-1 recovery, prior-product guards, +0.0 canonicalization, and n=12/13 Bareiss boundary bit hashes.
+(def- chol-equil-rec-stage1-pins-test () -> bool
+  (let* ((l (g/nfilt-default-limits)) (z13 (f64-vec-make 13 0.0)) (z12 (f64-vec-make 12 0.0))
+         (d1000 (bits->f64 (u64-shl 2023 52))) (d999 (bits->f64 (u64-shl 2022 52)))
+         (dm100 (bits->f64 (u64-shl 923 52))) (dm500 (bits->f64 (u64-shl 523 52)))
+         (dm522 (bits->f64 (u64-shl 501 52))) (dm537 (bits->f64 (u64-shl 486 52)))
+         (dm600 (bits->f64 (u64-shl 423 52))) (dm1000 (bits->f64 (u64-shl 23 52)))
+         (dm1074 (bits->f64 1)) (d1000x3 (f64* 3.0 d1000))
+         ;; PIN-S1-KEEP: ill-conditioned 3x3 alone stays on Stage 1 (distinct bit hash from Stage 2).
+         (pk (add-ill3 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 0))
+         (pk-ok (and (hash-ok? (mx/nfilt-mix-chol pk 13) 169 1574809826 4093658373)
+                     (r/ok-p (g/nfilt-state z13 pk l))))
+         ;; PIN-EQ13: chol-equil-run Stage 1 with non-pow2 quotient, adjacent (2,0)+(2,1), -0.0 clamp, and last row.
+         (peq (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13
+                (add-inex3 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 13 3)
+                0 0 d1000x3) 1 1 d1000) 2 2 d1000) 2 0 (f64* 3.0 dm100)) 2 1 dm100)
+                6 6 d1000) 6 0 (f64- 0.0 dm600)) 12 12 d1000) 12 0 dm100))
+         (leq (mx/nfilt-mix-chol peq 13))
+         (peq-ok (and (hash-ok? leq 169 1335102897 1549500476) (bits= (f64-vec-ref leq 78) 0.0)
+                      (r/ok-p (g/nfilt-state z13 peq l))))
+         ;; PIN-DD13: chol-dd-run Stage 1 with (1,0), (6,5) recovery, nonzero (8,7), and ill3 fingerprinting Stage 1.
+         (pdd (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13
+                (add-ill3 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 2)
+                0 0 d1000x3) 1 1 d1000) 1 0 (f64* 3.0 dm100)) 5 5 d1000) 6 6 d1000)
+                6 5 dm100) 7 7 d1000x3) 8 8 d1000) 8 7 d999))
+         (pdd-ok (and (hash-ok? (mx/nfilt-mix-chol pdd 13) 169 686562473 13620942)
+                      (r/ok-p (g/nfilt-state z13 pdd l))))
+         ;; PIN-S1-NEG: PIN-DD13 with negated P[1,0]=-3*2^-100 pins sign preservation of Stage-1 stored recovery.
+         (pneg (sym13 pdd 1 0 (f64* -3.0 dm100)))
+         (lneg (mx/nfilt-mix-chol pneg 13))
+         (pneg-ok (and (hash-ok? lneg 169 2834046121 13620942)
+                       (f64< (f64-vec-ref lneg 13) 0.0)
+                       (bits= (f64-vec-ref lneg 13) (f64/ (f64* -3.0 dm100) (f64-vec-ref lneg 0)))
+                       (r/ok-p (g/nfilt-state z13 pneg l))))
+         ;; PIN-S1-PRIOR: exact cancellation at k=0, k=j-1, and exp=-1000 paired with ill3 fingerprinting Stage 1.
+         (ppr (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13 (sym13
+                (add-ill3 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 10)
+                1 0 1.0) 1 1 2.0) 2 0 1.0) 2 1 1.0) 2 2 3.0)
+                5 4 1.0) 5 5 2.0) 6 4 1.0) 6 5 1.0) 6 6 3.0)
+                8 7 dm500) 9 7 dm500) 9 8 dm1000))
+         (ppr-ok (and (hash-ok? (mx/nfilt-mix-chol ppr 13) 169 2384933312 798020933)
+                      (r/ok-p (g/nfilt-state z13 ppr l))))
+         ;; PIN-S1-TINY: subnormal prior product 2^-1074 (exp=-1074) must block Stage-1 zero-cancel recovery of L[9,8].
+         (ptiny (sym13 (sym13 (sym13 (add-ill3 (eye-n 13 1.0 0 (f64-vec-make 169 0.0)) 10)
+                  8 7 dm537) 9 7 dm537) 9 8 dm1074))
+         (ltiny (mx/nfilt-mix-chol ptiny 13))
+         (ptiny-ok (and (hash-ok? ltiny 169 3485981042 33354917)
+                        (bits= (f64-vec-ref ltiny 125) 0.0)
+                        (bits= (f64-vec-ref ltiny 111) dm537)
+                        (bits= (f64-vec-ref ltiny 124) dm537)
+                        (r/ok-p (g/nfilt-state z13 ptiny l))))
+         ;; PIN-N12: n=12 boundary around min normal 2^-1022 (+min_norm & negative normal -> Bareiss; max subnormal -> Stage 1).
+         (b12 (sym-n (sym-n (add-inex3 (eye-n 12 1.0 0 (f64-vec-make 144 0.0)) 12 2) 12 0 0 d1000) 12 1 1 d1000))
+         (pn1 (sym-n b12 12 1 0 dm522))
+         (pn2 (sym-n b12 12 1 0 (f64- 0.0 dm100)))
+         (pnsub-val (f64* (bits->f64 (u64- (u64-shl 1 52) 1)) (bits->f64 (u64-shl 1523 52))))
+         (pn3 (sym-n b12 12 1 0 pnsub-val))
+         (n12-ok (and (hash-ok? (mx/nfilt-mix-chol pn1 12) 144 3131733186 624379820)
+                      (hash-ok? (mx/nfilt-mix-chol pn2 12) 144 1477080258 624379820)
+                      (hash-ok? (mx/nfilt-mix-chol pn3 12) 144 2353495920 3241095857)
+                      (r/ok-p (g/nfilt-state z12 pn1 l))
+                      (r/ok-p (g/nfilt-state z12 pn2 l))
+                      (r/ok-p (g/nfilt-state z12 pn3 l)))))
+    (and (check pk-ok "Stage-1 PIN-S1-KEEP ill3 preservation witness failed")
+         (check peq-ok "Stage-1 PIN-EQ13 chol-equil-run bit-hash witness failed")
+         (check pdd-ok "Stage-1 PIN-DD13 chol-dd-run bit-hash witness failed")
+         (check pneg-ok "Stage-1 PIN-S1-NEG sign-preservation witness failed")
+         (check ppr-ok "Stage-1 PIN-S1-PRIOR cancellation guard witness failed")
+         (check ptiny-ok "Stage-1 PIN-S1-TINY subnormal prior-product guard witness failed")
+         (check n12-ok "Stage-1 PIN-N12 min-normal/subnormal/fabs boundary pins failed"))))
+
 ;; Deterministic entry point emitting a bit-exact transcript marker for cross-target SHA-256 parity.
 (def main () -> str
   (if (and (batch-srukf-security-test)
@@ -1727,7 +1983,10 @@
            (batch-chol-col6-and-subnormal-gate-test)
            (chol-raw-threshold-and-structural-zero-test)
            (chol-dd-cwise-and-bareiss-fallback-test)
-           (higham-scale-subnormal-rec-and-bareiss-rne-test))
+           (higham-scale-subnormal-rec-and-bareiss-rne-test)
+           (chol-equil-rec-n13-test)
+           (chol-equil-rec-stage2-pins-test)
+           (chol-equil-rec-stage1-pins-test))
     (let* ((u (bits->f64 1))
            (h1 (mx/nfilt-mix3-lane (bits->f64 (u64-shl 969 52)) (bits->f64 (u64-shl 971 52)) 0.625 0.125 0.125 0.75))
            (op2 (mx/nfilt-mix3-lane 1.797693134862315e308 8.98846567431155e307 -1.7976931348623135e308
