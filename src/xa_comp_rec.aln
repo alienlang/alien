@@ -2318,9 +2318,11 @@
 (def- xa-air-ptw-unp ((v vec) (i i64) (n i64) acc extra)
   (if (fx>= i n) (xa-append-fast (reverse acc) (reverse extra))
     (let ((p (vec-ref v i))) (xa-air-ptw-unp v (fx+ i 1) n (cons (car p) acc) (if (null (cdr p)) extra (cons (cdr p) extra))))))
+;; Apply PTW wrappers and worker twins across `fns`, fanning out via `pmap-vec` only when `>= 16` twins exist so
+;; small `-O1` modules avoid worker-pool initialization overhead.
 (def- xa-air-ptw-apply-fns (fns twins conv ro-fns retp acc extra)
   (cond
-    ((and (null acc) (fx>= (map-len twins) 2))
+    ((and (null acc) (fx>= (map-len twins) 16))
      (let ((rv (pmap-vec xa-air-ptw-apply-one (xa-air-ptw-mk-tasks fns twins conv ro-fns retp nil)))) (xa-air-ptw-unp rv 0 (vec-len rv) nil nil)))
     ((null fns) (xa-append-fast (reverse acc) (reverse extra)))
     (t
