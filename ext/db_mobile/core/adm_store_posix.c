@@ -22,6 +22,7 @@
 
 #include "adm_store.h"
 #include "adm_apple_hooks.h"
+#include "adm_leaf_s.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -106,8 +107,7 @@ static AdmStatus errno_to_write_status(int err) {
 }
 
 static bool check_io_span(uint64_t off, size_t len) {
-    uint64_t omax = (sizeof(off_t) >= 8u) ? (uint64_t)INT64_MAX : (uint64_t)INT32_MAX;
-    return off <= omax && (uint64_t)len <= omax - off;
+    return adm_s_check_io_span((int64_t)off, (int64_t)len) != 0;
 }
 
 #ifdef ADM_TEST_FAULT_INJECT
@@ -463,37 +463,36 @@ uint64_t adm_store_handle_free_space(const AdmStoreHandle *h) {
  * Quarantine & in-process lock registries (sections 6.3, 6.4)
  * -------------------------------------------------------------------------- */
 
+_Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
+_Static_assert(sizeof(AdmQuarEntry) == 259u && offsetof(AdmQuarEntry, enc_name) == 1u && offsetof(AdmQuarEntry, ed_id) == 242u, "AdmQuarEntry layout");
+_Static_assert(sizeof(AdmLockEntry) == 242u && offsetof(AdmLockEntry, enc_name) == 1u, "AdmLockEntry layout");
+_Static_assert(ADM_QUAR_CAP == 64u && ADM_MAX_INPROC_LOCKS == 128u && ADM_EARLY_FLUSH_CAP == 448u &&
+               ADM_MAX_LOGS == 16u && ADM_MMAP_FLAG_V2_CAP == 0x0100 &&
+               ADM_ADMS_MAX_FILE_BYTES == 67108948u && ADM_ADMS_V2_MAX_FILE_BYTES == 67113060u &&
+               ADM_ADME_LOG_HEADER_BYTES == 100u && ADM_ERR_LOCKED == -5 &&
+               ADM_ERR_CAPACITY_EXCEEDED == -11, "adm_store_posix Alien-S constants");
+_Static_assert(ADM_ADML_HEADER_BYTES == 36u && ADM_ADMP_VERSION == 1u &&
+               ADM_MAX_ENC_NAME_BYTES == 240u && ADM_EDITION_ID_BYTES == 16u &&
+               ADM_ADMN_SLOT_BYTES == 65536u && ADM_ADME_ROLE_LOG == 2u &&
+               ADM_DUR_MODE_NONE == 0u && ADM_DUR_MODE_NORMAL == 1u && ADM_DUR_MODE_FULL == 2u &&
+               ADM_DUR_CLASS_NONE == 0u && ADM_DUR_CLASS_TERM == 1u && ADM_DUR_CLASS_POWER == 2u,
+               "adm_store_posix protocol/durability constants");
+
 static void copy_cstr_bounded(char *dst, size_t max_chars, const char *src) {
-    size_t n = strnlen(src, max_chars);
-    memcpy(dst, src, n);
-    dst[n] = '\0';
+    (void)adm_s_copy_cstr((uint8_t *)dst, (int64_t)(max_chars + 1u), 0, (int64_t)max_chars, (const uint8_t *)src, (int64_t)strnlen(src, max_chars));
 }
 
 void adm_store_quar_mark(AdmQuarEntry *tab, bool *overflow, const char *enc_name, const char *ed_id) {
-    if (tab == NULL || overflow == NULL || *overflow ||
-        enc_name == NULL || enc_name[0] == '\0' || ed_id == NULL || ed_id[0] == '\0') return;
-    size_t free_idx = ADM_QUAR_CAP;
-    for (size_t i = 0; i < ADM_QUAR_CAP; i++) {
-        if (tab[i].used) {
-            if (strcmp(tab[i].enc_name, enc_name) == 0 && strcmp(tab[i].ed_id, ed_id) == 0) return;
-        } else if (free_idx == ADM_QUAR_CAP) {
-            free_idx = i;
-        }
-    }
-    if (free_idx == ADM_QUAR_CAP) { *overflow = true; return; }
-    tab[free_idx].used = true;
-    copy_cstr_bounded(tab[free_idx].enc_name, ADM_MAX_ENC_NAME_BYTES, enc_name);
-    copy_cstr_bounded(tab[free_idx].ed_id, ADM_EDITION_ID_BYTES, ed_id);
+    if (tab == NULL || overflow == NULL || *overflow || enc_name == NULL || enc_name[0] == '\0' || ed_id == NULL || ed_id[0] == '\0') return;
+    if (adm_s_quar_mark((uint8_t *)tab, (int64_t)(ADM_QUAR_CAP * sizeof(AdmQuarEntry)),
+                        (const uint8_t *)enc_name, (int64_t)strlen(enc_name), (const uint8_t *)ed_id, (int64_t)strlen(ed_id)) != 0) *overflow = true;
 }
 
 bool adm_store_quar_has(const AdmQuarEntry *tab, bool overflow, const char *enc_name, const char *ed_id) {
     if (overflow || tab == NULL) return true;
-    if (enc_name == NULL) return false;
-    for (size_t i = 0; i < ADM_QUAR_CAP; i++) {
-        if (tab[i].used && strcmp(tab[i].enc_name, enc_name) == 0 &&
-            (ed_id == NULL || strcmp(tab[i].ed_id, ed_id) == 0)) return true;
-    }
-    return false;
+    if (enc_name == NULL || (ed_id != NULL && ed_id[0] == '\0')) return false;
+    return adm_s_quar_has((const uint8_t *)tab, (int64_t)(ADM_QUAR_CAP * sizeof(AdmQuarEntry)),
+                          (const uint8_t *)enc_name, (int64_t)strlen(enc_name), (const uint8_t *)ed_id, ed_id ? (int64_t)strlen(ed_id) : 0) != 0;
 }
 
 static void mark_quar_locked(AdmStore *store, AdmQuarEntry *tab, bool *overflow,
@@ -522,30 +521,16 @@ bool adm_store_is_unmap_quarantined(AdmStore *s, const char *n, const char *e) {
 
 static AdmStatus inproc_lock_acquire(AdmStore *store, const char *enc_name) {
     pthread_mutex_lock(&store->mu);
-    size_t free_idx = ADM_MAX_INPROC_LOCKS;
-    for (size_t i = 0; i < ADM_MAX_INPROC_LOCKS; i++) {
-        if (store->locks[i].used) {
-            if (strcmp(store->locks[i].enc_name, enc_name) == 0) { pthread_mutex_unlock(&store->mu); return ADM_ERR_LOCKED; }
-        } else if (free_idx == ADM_MAX_INPROC_LOCKS) {
-            free_idx = i;
-        }
-    }
-    if (free_idx == ADM_MAX_INPROC_LOCKS) { pthread_mutex_unlock(&store->mu); return ADM_ERR_CAPACITY_EXCEEDED; }
-    store->locks[free_idx].used = true;
-    copy_cstr_bounded(store->locks[free_idx].enc_name, ADM_MAX_ENC_NAME_BYTES, enc_name);
+    AdmStatus st = (AdmStatus)adm_s_inproc_lock_op((uint8_t *)store->locks, (int64_t)sizeof(store->locks),
+                                                   (const uint8_t *)enc_name, (int64_t)strlen(enc_name), 0);
     pthread_mutex_unlock(&store->mu);
-    return ADM_OK;
+    return st;
 }
 
 static void inproc_lock_release(AdmStore *store, const char *enc_name) {
     pthread_mutex_lock(&store->mu);
-    for (size_t i = 0; i < ADM_MAX_INPROC_LOCKS; i++) {
-        if (store->locks[i].used && strcmp(store->locks[i].enc_name, enc_name) == 0) {
-            store->locks[i].used = false;
-            store->locks[i].enc_name[0] = '\0';
-            break;
-        }
-    }
+    (void)adm_s_inproc_lock_op((uint8_t *)store->locks, (int64_t)sizeof(store->locks),
+                               (const uint8_t *)enc_name, (int64_t)strlen(enc_name), 1);
     pthread_mutex_unlock(&store->mu);
 }
 
@@ -860,28 +845,11 @@ static void fadvise_manifest_pair(int fd0, int fd1, bool m1_newer) {
 static void ed_prefetch_adrs_root(int idx_sfd, size_t idx_sfd_sz) {
     uint8_t hbuf[512];
     size_t hgot = 0u;
-    if (idx_sfd_sz < 65616u || pread_all(idx_sfd, hbuf, sizeof(hbuf), 80u, &hgot, NULL) != 0 || hgot < 48u ||
-        memcmp(hbuf, "ADRS", 4u) != 0 || adm_get_le32(hbuf + 4u) != 2u) {
-        return;
-    }
-    uint32_t nt = adm_get_le32(hbuf + 8u), dir_off = adm_get_le32(hbuf + 12u);
-    if (nt == 0u || dir_off < 24u || dir_off + 24u > hgot) return;
-    uint32_t lim = (nt > 4u) ? 4u : nt;
-    for (uint32_t t = 0u; t < lim; t++) {
-        uint64_t eoff = (uint64_t)dir_off + (uint64_t)t * 24u;
-        if (eoff + 24u > hgot) break;
-        const uint8_t *e = hbuf + eoff;
-        uint32_t nrows = adm_get_le32(e + 8u), pk_off = adm_get_le32(e + 12u), offs_off = adm_get_le32(e + 16u);
-        if (nrows < 1024u) continue;
-        uint64_t mid = (uint64_t)(nrows / 2u);
-        uint64_t tgts[2] = { (uint64_t)pk_off + mid * 8u, (uint64_t)offs_off + mid * 4u };
-        for (int k = 0; k < 2; k++) {
-            uint64_t bstart = 80u + (tgts[k] & ~(uint64_t)65535u);
-            if (bstart < 65616u || bstart >= idx_sfd_sz) continue;
-            size_t bend = (size_t)(bstart + 65536u);
-            if (bend > idx_sfd_sz) bend = idx_sfd_sz;
-            (void)posix_fadvise(idx_sfd, (off_t)bstart, (off_t)(bend - (size_t)bstart), POSIX_FADV_WILLNEED);
-        }
+    uint64_t blks[16];
+    if (idx_sfd_sz < 65616u || pread_all(idx_sfd, hbuf, sizeof(hbuf), 80u, &hgot, NULL) != 0) return;
+    int64_t cnt = adm_s_adrs_prefetch_targets(hbuf, (int64_t)hgot, (int64_t)idx_sfd_sz, blks);
+    for (int64_t i = 0; i < cnt; i++) {
+        (void)posix_fadvise(idx_sfd, (off_t)blks[i * 2], (off_t)blks[i * 2 + 1], POSIX_FADV_WILLNEED);
     }
 }
 #endif
@@ -969,32 +937,19 @@ static bool ed_try_fast_manifest_slots(AdmStore *store, const EdManPref *p, AdmE
     if (slot == NULL) return false;
     uint8_t *pay = slot + ADM_SLOT_FRAME_HEAD, ho[32];
     size_t got_g = 0u, got_o = 0u, got2 = 0u;
-    bool g_ok = (pread_all(gfd, pay, ADM_ADMN_SLOT_BYTES, 0u, &got_g, NULL) == 0 &&
-                 got_g == ADM_ADMN_SLOT_BYTES && memcmp(pay, "ADMN", 4u) == 0 && adm_get_le32(pay + 4u) == 1u);
-    uint16_t fg = g_ok ? adm_get_le16(pay + 18u) : 0u;
-    if (g_ok && (fg & 1u) != 0u && (fg & 0x000Eu) != 0u) g_ok = false; /* sealed */
-    uint64_t gg = g_ok ? adm_get_le64(pay + 8u) : 0u, go = 0u;
-    bool o_ok = false;
-    if (g_ok && opres) {
-        if (pread_all(ofd, ho, 32u, 0u, &got_o, NULL) == 0 && got_o == 32u &&
-            memcmp(ho, "ADMN", 4u) == 0 && adm_get_le32(ho + 4u) == 1u) {
-            uint16_t fo = adm_get_le16(ho + 18u);
-            if ((fo & 1u) != 0u && (fo & 0x000Eu) != 0u) g_ok = false;
-            else { o_ok = true; go = adm_get_le64(ho + 8u); }
-        } else {
-            g_ok = false;
-        }
+    int64_t dec = -1;
+    if (pread_all(gfd, pay, ADM_ADMN_SLOT_BYTES, 0u, &got_g, NULL) == 0 && got_g == ADM_ADMN_SLOT_BYTES &&
+        (!opres || (pread_all(ofd, ho, 32u, 0u, &got_o, NULL) == 0 && got_o == 32u))) {
+        dec = adm_s_admn_fast_pair_decide(pay, 32, opres ? ho : NULL, opres ? 32 : 0, opres ? 1 : 0);
     }
-    if (g_ok && opres && o_ok && gg == go) g_ok = false;
-    if (g_ok) {
+    if (dec >= 0) {
         int win = guess1 ? 1 : 0;
-        if (opres && o_ok && go > gg) {
+        bool g_ok = true;
+        if (dec == 1) {
             win = 1 - win;
             memcpy(pay, ho, 32u);
             if (pread_all(ofd, pay + 32u, ADM_ADMN_SLOT_BYTES - 32u, 32u, &got2, NULL) != 0 ||
-                got2 != ADM_ADMN_SLOT_BYTES - 32u) {
-                g_ok = false;
-            }
+                got2 != ADM_ADMN_SLOT_BYTES - 32u) g_ok = false;
         }
         AdmSlotHeader whdr;
         if (g_ok && adm_admn_slot_header(pay, ADM_ADMN_SLOT_BYTES, &whdr) == ADM_OK) {
@@ -1026,11 +981,8 @@ static bool ed_check_evidence_of_use(AdmStore *store, int ed_fd, const char *ed_
                     size_t hlen = 0u;
                     ReadState rs = read_file_bounded(store, ed_fd, "log-1.adml", lhdr, sizeof(lhdr), &hlen);
                     if (rs == READ_UNREADABLE) ev_unr = true;
-                    else if (rs == READ_OK && hlen == sizeof(lhdr) && memcmp(lhdr, "ADME", 4u) == 0 &&
-                             lhdr[4] == 1u && lhdr[5] == ADM_ADME_ROLE_LOG && lhdr[6] == 1u && lhdr[7] == 0u &&
-                             adm_get_le32(lhdr + 96u) == adm_crc32c(lhdr, 96u)) {
-                        sealed_hdr_only = true;
-                    }
+                    else if (rs == READ_OK && hlen == ADM_ADME_LOG_HEADER_BYTES &&
+                             adm_s_adme_log_hdr_valid(lhdr, (int64_t)hlen, (int64_t)adm_crc32c(lhdr, 96u)) != 0) sealed_hdr_only = true;
                 }
                 if (!sealed_hdr_only) out->evidence_of_use = true;
             }
@@ -1893,36 +1845,21 @@ AdmStatus adm_store_handle_prepare_mutation(AdmStoreHandle *h) {
  * 16-entry LRU cache + 448-entry succeeded early-flush table (section 3.3)
  * -------------------------------------------------------------------------- */
 
+_Static_assert(sizeof(AdmEarlyFlushEntry) == 80u && offsetof(AdmEarlyFlushEntry, seq) == 8u && offsetof(AdmEarlyFlushEntry, name) == 16u, "AdmEarlyFlushEntry layout");
+
 static void early_flush_record(AdmStoreHandle *h, const char *fname) {
     if (h->early_flushed == NULL) {
         h->early_flushed = (AdmEarlyFlushEntry *)calloc(ADM_EARLY_FLUSH_CAP, sizeof(AdmEarlyFlushEntry));
         if (h->early_flushed == NULL) return;
     }
-    size_t slot = 0;
-    uint64_t oldest = UINT64_MAX;
-    for (size_t i = 0; i < ADM_EARLY_FLUSH_CAP; i++) {
-        if (h->early_flushed[i].used) {
-            if (strcmp(h->early_flushed[i].name, fname) == 0) { h->early_flushed[i].seq = ++h->early_seq; return; }
-            if (h->early_flushed[i].seq < oldest) { oldest = h->early_flushed[i].seq; slot = i; }
-        } else if (oldest != 0u) {
-            oldest = 0u; slot = i;
-        }
-    }
-    h->early_flushed[slot].used = true;
-    h->early_flushed[slot].seq = ++h->early_seq;
-    copy_cstr_bounded(h->early_flushed[slot].name, sizeof(h->early_flushed[slot].name) - 1u, fname);
+    (void)adm_s_early_flush_op((uint8_t *)h->early_flushed, (int64_t)(ADM_EARLY_FLUSH_CAP * sizeof(AdmEarlyFlushEntry)),
+                               (const uint8_t *)fname, (int64_t)strlen(fname), (int64_t)(++h->early_seq), 0);
 }
 
 static bool early_flush_consume(AdmStoreHandle *h, const char *fname) {
     if (h->early_flushed == NULL) return false;
-    for (size_t i = 0; i < ADM_EARLY_FLUSH_CAP; i++) {
-        if (h->early_flushed[i].used && strcmp(h->early_flushed[i].name, fname) == 0) {
-            h->early_flushed[i].used = false;
-            h->early_flushed[i].name[0] = '\0';
-            return true;
-        }
-    }
-    return false;
+    return adm_s_early_flush_op((uint8_t *)h->early_flushed, (int64_t)(ADM_EARLY_FLUSH_CAP * sizeof(AdmEarlyFlushEntry)),
+                                (const uint8_t *)fname, (int64_t)strlen(fname), 0, 1) != 0;
 }
 
 static void early_flush_retire(AdmStoreHandle *h, const char *fname) { (void)early_flush_consume(h, fname); }
@@ -2074,10 +2011,7 @@ void adm_test_get_madv_counts(uint64_t *normal_out, uint64_t *random_out, uint64
 }
 #endif
 
-static uint64_t mmap_seg_max_bytes(int seg_kind) {
-    bool v2 = ((seg_kind & ADM_MMAP_FLAG_V2_CAP) != 0) && ((seg_kind & 0xFF) == ADM_SEG_KIND_ROWS);
-    return v2 ? (uint64_t)ADM_ADMS_V2_MAX_FILE_BYTES : (uint64_t)ADM_ADMS_MAX_FILE_BYTES;
-}
+static uint64_t mmap_seg_max_bytes(int seg_kind) { return (uint64_t)adm_s_mmap_seg_max_bytes((int64_t)seg_kind); }
 
 static void record_madv_hook(bool is_random) {
 #if defined(MADV_RANDOM) && defined(MADV_NORMAL) && defined(ADM_ENABLE_TEST_HOOKS)
@@ -2175,25 +2109,17 @@ AdmStatus adm_store_handle_write_file(AdmStoreHandle *h, const char *fname, uint
     return ADM_OK;
 }
 
+_Static_assert(sizeof(AdmLogLedger) == 40u && offsetof(AdmLogLedger, log_seq) == 8u && offsetof(AdmLogLedger, end_offset) == 16u &&
+               offsetof(AdmLogLedger, appended_lsn) == 24u && offsetof(AdmLogLedger, flushed_lsn) == 32u, "AdmLogLedger layout");
+
 static AdmLogLedger *find_log_ledger(AdmStoreHandle *h, uint64_t log_seq) {
-    for (size_t i = 0; i < ADM_MAX_LOGS; i++) {
-        if (h->logs[i].active && h->logs[i].log_seq == log_seq) return &h->logs[i];
-    }
-    return NULL;
+    int64_t idx = adm_s_log_ledger_op((uint8_t *)h->logs, (int64_t)sizeof(h->logs), (int64_t)log_seq, 0, 0, 0);
+    return (idx >= 0) ? &h->logs[idx] : NULL;
 }
 
 static AdmLogLedger *alloc_log_ledger(AdmStoreHandle *h, uint64_t log_seq, uint64_t init_off) {
-    AdmLogLedger *existing = find_log_ledger(h, log_seq);
-    if (existing != NULL) return existing;
-    AdmLogLedger *slot = NULL;
-    for (size_t i = 0; i < ADM_MAX_LOGS; i++) {
-        if (!h->logs[i].active) { slot = &h->logs[i]; break; }
-        if (slot == NULL && h->logs[i].log_seq != h->active_log_seq &&
-            h->logs[i].flushed_lsn >= h->logs[i].appended_lsn) slot = &h->logs[i];
-    }
-    if (slot == NULL) return NULL;
-    *slot = (AdmLogLedger){ .active = true, .log_seq = log_seq, .end_offset = init_off };
-    return slot;
+    int64_t idx = adm_s_log_ledger_op((uint8_t *)h->logs, (int64_t)sizeof(h->logs), (int64_t)log_seq, (int64_t)h->active_log_seq, (int64_t)init_off, 1);
+    return (idx >= 0) ? &h->logs[idx] : NULL;
 }
 
 static void close_lru_slot_by_name(AdmStoreHandle *h, const char *fname) {
@@ -2489,50 +2415,18 @@ void adm_store_handle_close(AdmStoreHandle *h) {
  * S9 Destruction (section 5.3)
  * -------------------------------------------------------------------------- */
 
-static uint8_t max_dur_class(uint8_t a, uint8_t b) { return (a > b) ? a : b; }
-
 /* Compute required durability (mode, cls, need_class_check) for one non-garbage edition during S9 destroy. */
 static void destroy_compute_ed_req(const AdmEdClass *ed, uint8_t *out_mode, uint8_t *out_cls, bool *out_need_cls) {
-    *out_mode = ADM_DUR_MODE_NONE; *out_cls = ADM_DUR_CLASS_NONE; *out_need_cls = false;
-    if (ed->state == ADM_ED_DESTROYING) {
-        *out_mode = ed->destroy_rec.mode; *out_cls = ed->destroy_rec.cls;
-        *out_need_cls = (*out_mode != ADM_DUR_MODE_NONE);
-        return;
-    }
-    bool s0v = ed->slot0_valid, s1v = ed->slot1_valid;
-    bool s0u = ed->slot0_unreadable, s1u = ed->slot1_unreadable;
-    if (!s0u && !s1u && !s0v && !s1v) {
-        bool says_none = (ed->has_created && ed->created_rec.mode == ADM_DUR_MODE_NONE &&
-                          !(ed->has_stable && ed->stable_rec.mode != ADM_DUR_MODE_NONE)) ||
-                         (ed->has_stable && ed->stable_rec.mode == ADM_DUR_MODE_NONE &&
-                          !(ed->has_created && ed->created_rec.mode != ADM_DUR_MODE_NONE));
-        if (!says_none) { *out_mode = ADM_DUR_MODE_FULL; *out_cls = ADM_DUR_CLASS_TERM; *out_need_cls = true; }
-        return;
-    }
-    if ((s0u || s1u) && !ed->has_created && !ed->has_stable && !s0v && !s1v) {
-        *out_mode = ADM_DUR_MODE_FULL; *out_cls = adm_store_strongest_root_class(); *out_need_cls = true;
-        return;
-    }
-    uint8_t best_cls = ADM_DUR_CLASS_NONE, best_mode = ADM_DUR_MODE_NONE;
-    if (s0v) { best_cls = max_dur_class(best_cls, ed->slot0_hdr.dur_class); best_mode = ed->slot0_hdr.dur_mode; }
-    if (s1v) {
-        if (!s0v || (!s0u && !s1u ? ed->slot1_hdr.generation > ed->slot0_hdr.generation : true)) {
-            best_mode = ed->slot1_hdr.dur_mode;
-        }
-        best_cls = max_dur_class(best_cls, ed->slot1_hdr.dur_class);
-    }
-    if (ed->has_created) {
-        best_cls = max_dur_class(best_cls, ed->created_rec.cls);
-        if ((s0u || s1u) && best_mode == ADM_DUR_MODE_NONE) best_mode = ed->created_rec.mode;
-    }
-    if (ed->has_stable) {
-        best_cls = max_dur_class(best_cls, ed->stable_rec.cls);
-        if ((s0u || s1u) && best_mode == ADM_DUR_MODE_NONE) best_mode = ed->stable_rec.mode;
-    }
-    if (best_cls != ADM_DUR_CLASS_NONE) {
-        *out_mode = (best_mode == ADM_DUR_MODE_NONE) ? ADM_DUR_MODE_FULL : best_mode;
-        *out_cls = best_cls; *out_need_cls = true;
-    }
+    int64_t flags = (ed->state == ADM_ED_DESTROYING ? 1 : 0) | (ed->slot0_valid ? 2 : 0) | (ed->slot1_valid ? 4 : 0) |
+                    (ed->slot0_unreadable ? 8 : 0) | (ed->slot1_unreadable ? 16 : 0) |
+                    (ed->has_created ? 32 : 0) | (ed->has_stable ? 64 : 0);
+    int64_t mc = (int64_t)(ed->destroy_rec.mode & 15u) | ((int64_t)(ed->destroy_rec.cls & 15u) << 4) |
+                 ((int64_t)(ed->slot0_hdr.dur_mode & 15u) << 8) | ((int64_t)(ed->slot0_hdr.dur_class & 15u) << 12) |
+                 ((int64_t)(ed->slot1_hdr.dur_mode & 15u) << 16) | ((int64_t)(ed->slot1_hdr.dur_class & 15u) << 20) |
+                 ((int64_t)(ed->created_rec.mode & 15u) << 24) | ((int64_t)(ed->created_rec.cls & 15u) << 28) |
+                 ((int64_t)(ed->stable_rec.mode & 15u) << 32) | ((int64_t)(ed->stable_rec.cls & 15u) << 36);
+    int64_t r = adm_s_destroy_compute_ed_req(flags, mc, (int64_t)ed->slot0_hdr.generation, (int64_t)ed->slot1_hdr.generation, (int64_t)adm_store_strongest_root_class());
+    *out_mode = (uint8_t)(r & 255); *out_cls = (uint8_t)((r >> 8) & 255); *out_need_cls = ((r >> 16) & 1) != 0;
 }
 
 static AdmStatus destroy_write_fresh_intent(AdmStore *store, int name_fd, const char *enc_name,
@@ -2660,14 +2554,7 @@ static bool vec_stat_matches_managed(const struct stat *st, bool has_ed, uint64_
 #endif
 
 static bool vec_names_eq_ci(const char *a, const char *b) {
-    if (a == NULL || b == NULL) return false;
-    while (*a != '\0' && *b != '\0') {
-        unsigned char ca = (unsigned char)*a++, cb = (unsigned char)*b++;
-        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-    }
-    return (*a == '\0' && *b == '\0');
+    return a != NULL && b != NULL && adm_s_vec_names_eq_ci((const uint8_t *)a, (int64_t)strlen(a), (const uint8_t *)b, (int64_t)strlen(b)) != 0;
 }
 
 static AdmStatus vec_check_parent_outside_managed(const AdmStoreHandle *h, int pfd) {
