@@ -3,7 +3,8 @@
   (import result :as r)
   (import econ_core :as e)
   (import linalg_core :as m)
-  (export econ-labels econ-cov-inputs? econ-covariance econ-covariance-cols econ-sandwich econ-covariance-map)
+  (export econ-labels econ-cov-inputs? econ-covariance econ-covariance-cols econ-sandwich econ-sandwich-ok?
+          econ-covariance-map econ-cluster-grid-cov)
 
   ;; Wide lanes must be rejected before any indexing or fixnum arithmetic.
   (def- labels-ok? ((v i64-vec) (i i64) (n i64)) -> bool
@@ -91,10 +92,6 @@
                       (t (group-col v codes 0 (f64-vec-make g 0.0))))
             out)))))
 
-  ;; True when every column is finite.
-  (def- cols-finite? ((x (vec f64-vec)) (j i64)) -> bool
-    (or (fx= j (len x)) (and (m/f64-vec-all-finite-p (at x j)) (cols-finite? x (fx+ j 1)))))
-
   ;; Finds contiguous run boundaries into rg[0..g) and their group ids into rg[g..2g) when runs == g.
   (def- find-runs-rg ((codes i64-vec) (i i64) (n i64) (cur i64) (r i64) (g i64) (rg !i64-vec)) -> i64-vec
     (if (fx>= i n) (i64-vec-set rg r n)
@@ -103,33 +100,34 @@
           (find-runs-rg codes (fx+ i 1) n c (fx+ r 1) g
             (i64-vec-set (i64-vec-set rg r i) (fx+ g (fx+ r 1)) c))))))
 
-  ;; Fused 8-wide %zmm cluster score sums for one column col * u over contiguous runs (zero n-lane score-col alloc!).
-  (def- contig-col-dots ((col f64-vec) (u &f64-vec) (rg i64-vec) (r i64) (g i64) (lo i64) (out !f64-vec)) -> f64-vec
+  ;; Fused cluster score sums for one column col * u over contiguous runs (when nt > 0, uniform stride nt skips rg!).
+  (def- contig-col-dots ((col f64-vec) (u &f64-vec) (rg i64-vec) (nt i64) (r i64) (g i64) (lo i64) (out !f64-vec)) -> f64-vec
     (if (fx>= r g) out
-      (let ((hi (i64-vec-ref rg r)) (gid (i64-vec-ref rg (fx+ g r))))
-        (contig-col-dots col u rg (fx+ r 1) g hi
+      (let ((hi (if (fx> nt 0) (fx+ lo nt) (i64-vec-ref rg r)))
+            (gid (if (fx> nt 0) r (i64-vec-ref rg (fx+ g r)))))
+        (contig-col-dots col u rg nt (fx+ r 1) g hi
           (f64-vec-set out gid (e/econ-dot-range col u lo hi 0.0))))))
 
   ;; Fused contiguous-cluster score sums across all columns x * u without materializing score-cols.
-  (def- contig-cluster-cols ((x (vec f64-vec)) (u &f64-vec) (rg i64-vec) (g i64) (j i64)
+  (def- contig-cluster-cols ((x (vec f64-vec)) (u &f64-vec) (rg i64-vec) (nt i64) (g i64) (j i64)
                              (out (list f64-vec))) -> (vec f64-vec)
     (if (fx>= j (len x)) (apply vec (reverse out))
-      (contig-cluster-cols x u rg g (fx+ j 1)
-        (cons (contig-col-dots (at x j) u rg 0 g 0 (f64-vec-make g 0.0)) out))))
+      (contig-cluster-cols x u rg nt g (fx+ j 1)
+        (cons (contig-col-dots (at x j) u rg nt 0 g 0 (f64-vec-make g 0.0)) out))))
 
   ;; Symmetric cross product of k equal-length columns using L2-tiled 8-wide %zmm Gram.
   (def- gram ((x (vec f64-vec)) (k i64)) -> (r/Result f64-vec str)
     (let* ((n (if (fx> k 0) (len (at x 0)) 0))
            (v (if (fx>= n 256) (e/econ-gram-cols x n k) (gram-cols x k 0 0 (f64-vec-make (fx* k k) 0.0)))))
       (cond ((m/f64-vec-all-finite-p v) (r/Ok v))
-            ((cols-finite? x 0) (r/Err "econ: score cross product overflow"))
+            ((e/econ-cols-finite? x) (r/Err "econ: score cross product overflow"))
             (t (r/Err "econ: nonfinite grouped or weighted scores")))))
 
   ;; Weighted Gram (diag(u) X)^T (diag(u) X) without allocating k n-lane score vectors (L2-tiled 8-wide %zmm).
   (def- wgram ((x (vec f64-vec)) (u &f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
     (let ((v (e/econ-wgram-cols x u n k)))
       (cond ((m/f64-vec-all-finite-p v) (r/Ok v))
-            ((and (cols-finite? x 0) (vec-finite-b? u 0 n)) (r/Err "econ: score cross product overflow"))
+            ((and (e/econ-cols-finite? x) (e/econ-all-finite? u)) (r/Err "econ: score cross product overflow"))
             (t (r/Err "econ: nonfinite grouped or weighted scores")))))
 
   ;; Symmetry halves dot-product work and makes both output triangles bit-identical.
@@ -246,25 +244,17 @@
       ((r/Err err) (r/Err err))
       ((r/Ok c) (if (m/f64-vec-all-finite-p c) (r/Ok c) (r/Err "econ: nonfinite covariance")))))
 
-  ;; Checks finiteness of a borrowed f64-vec without consuming uniqueness (used only on failure paths).
-  (def- vec-finite-b? ((v &f64-vec) (i i64) (n i64)) -> bool
-    (or (fx>= i n) (let ((x (f64-vec-ref v i))) (and (f64= (f64- x x) 0.0) (vec-finite-b? v (fx+ i 1) n)))))
-
   ;; econ-covariance with k influence directions given as columns and borrowed residual vector u.
   (def (econ-covariance-cols a) ((x (vec f64-vec)) (u &f64-vec) (k int) (df int) (mode sym) (lag int)
                                  (clusters i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
     (let ((n (len u)))
       (if (and (fixnump k) (fixnump df) (fixnump lag) (fx> df 0) (fx<= df n)
-               (econ-cov-inputs? n k mode lag clusters other lim) (fx= (len x) k) (cols-len? x n 0))
+               (econ-cov-inputs? n k mode lag clusters other lim) (fx= (len x) k) (e/econ-cols-len? x n 0 k))
         (match (checked-result (cov-checked x u n k df mode lag clusters other lim))
           ((r/Ok v) (r/Ok v))
-          ((r/Err err) (if (and (cols-finite? x 0) (vec-finite-b? u 0 n)) (r/Err err)
+          ((r/Err err) (if (and (e/econ-cols-finite? x) (e/econ-all-finite? u)) (r/Err err)
                          (r/Err "econ: invalid covariance inputs"))))
         (r/Err "econ: invalid covariance inputs"))))
-
-  ;; True when every column has n lanes.
-  (def- cols-len? ((x (vec f64-vec)) (n i64) (j i64)) -> bool
-    (or (fx= j (len x)) (and (fx= (len (at x j)) n) (cols-len? x n (fx+ j 1)))))
 
   ;; Entry (s, b) of V M for a p-by-p V and a p-by-k M, summed over t in ascending order.
   (def- vm-cell ((v f64-vec) (mm f64-vec) (p i64) (k i64) (s i64) (b i64) (t0 i64) (acc f64)) -> f64
@@ -314,6 +304,22 @@
                         (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
     (econ-covariance-cols (map-cols b mm (len b) k 0 nil) u k df mode lag ids other lim))
 
+  ;; Shared CR1-scaled Gram finisher for mapped cluster group sums gs (p columns of length g).
+  (def- finish-cluster-map ((gs (vec f64-vec)) (mm f64-vec) (p i64) (k i64) (g i64) (n i64) (df i64))
+      -> (r/Result f64-vec str)
+    (let ((h (map-cols gs mm p k 0 nil))
+          (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
+      (match (gram h k) ((r/Err err) (r/Err err)) ((r/Ok v) (r/Ok (f64-vec-scale v scale))))))
+
+  ;; One-way clustered covariance of B M on a verified uniform nu x nt grid (skips econ-labels and find-runs-rg!).
+  (def econ-cluster-grid-cov ((b (vec f64-vec)) (u &f64-vec) (mm f64-vec) (nu i64) (nt i64) (k i64) (df i64))
+      -> (r/Result f64-vec str)
+    (let ((p (len b)) (n (len u)))
+      (if (not (and (fx>= nu 2) (fx>= nt 1) (fx= (fx* nu nt) n) (fx> p 0) (fx> k 0) (fx> df 0) (fx<= df n)
+                    (fx= (len mm) (fx* p k)) (e/econ-cols-len? b n 0 p) (m/f64-vec-all-finite-p mm)))
+        (r/Err "econ: invalid covariance inputs")
+        (checked-result (finish-cluster-map (contig-cluster-cols b u (i64-vec-make 0 0) nt nu 0 nil) mm p k nu n df)))))
+
   ;; One-way or two-way clustered covariance of B M directly from basis B and residuals u: fuses contiguous-run
   ;; B * u group sums when runs == g (zero k*n score-column allocations!).
   (def- (cluster-map-u a) ((b (vec f64-vec)) (u &f64-vec) (mm f64-vec) (n i64) (k i64) (df i64)
@@ -327,15 +333,11 @@
                   (gs (if (and (fx> n 0) (fx= runs g))
                         (let ((rg (find-runs-rg codes 1 n (i64-vec-ref codes 0) 0 g
                                     (i64-vec-set (i64-vec-make (fx* 2 g) 0) g (i64-vec-ref codes 0)))))
-                          (contig-cluster-cols b u rg g 0 nil))
+                          (contig-cluster-cols b u rg 0 g 0 nil))
                         (let ((s (score-cols b u 0 nil)))
                           (group-cols s codes
-                            (if (fx<= g 1048576) (codes32 codes 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g runs 0 nil))))
-                  (h (map-cols gs mm (len b) k 0 nil))
-                  (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
-             (match (gram h k)
-               ((r/Err err) (r/Err err))
-               ((r/Ok v) (r/Ok (f64-vec-scale v scale))))))))))
+                            (if (fx<= g 1048576) (codes32 codes 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g runs 0 nil)))))
+             (finish-cluster-map gs mm (len b) k g n df)))))))
 
   ;; One- or two-way clustered covariance of B M from the basis scores.
   (def- (cluster-map-mode a) ((b (vec f64-vec)) (u f64-vec) (mm f64-vec) (n i64) (k i64) (df i64) (mode sym)
@@ -361,6 +363,10 @@
           (and (f64> d 0.0) (f64= (f64- d d) 0.0) (let ((lim (f64* 64.0 d)) (a2 (f64* a a))) (or (f64< a2 lim) (f64= a2 lim)))
                (sandwich-ok? v mm vc p k (fx+ j 1))))))
 
+  ;; Exported sandwich conditioning test shared with econ_iv (zero duplication).
+  (def econ-sandwich-ok? ((v f64-vec) (mm f64-vec) (vc f64-vec) (p i64) (k i64)) -> bool
+    (sandwich-ok? v mm vc p k 0))
+
   ;; sum_s |M[s, j]| sqrt(V[s, s]); NaN when a meat diagonal is outside the safe range.
   (def- bound-col ((v f64-vec) (mm f64-vec) (p i64) (k i64) (j i64) (s i64) (acc f64)) -> f64
     (if (fx= s p) acc
@@ -379,13 +385,13 @@
     (let* ((p (len b)) (n (len u)))
       (cond
         ((not (and (fixnump k) (fixnump df) (fixnump lag) (fx> p 0) (fx> k 0) (fx<= p 4096) (fx<= k 4096)
-                   (fx= (len mm) (fx* p k)) (cols-len? b n 0) (m/f64-vec-all-finite-p mm)))
+                   (fx= (len mm) (fx* p k)) (e/econ-cols-len? b n 0 p) (m/f64-vec-all-finite-p mm)))
          (r/Err "econ: invalid covariance inputs"))
         ((or (eq mode 'cluster) (eq mode 'cluster2))
          (if (and (fx> df 0) (fx<= df n) (econ-cov-inputs? n p mode lag ids other lim))
            (match (cluster-map-mode b u mm n k df mode ids other lim)
              ((r/Ok v) (r/Ok v))
-             ((r/Err err) (if (and (cols-finite? b 0) (m/f64-vec-all-finite-p u)) (r/Err err)
+             ((r/Err err) (if (and (e/econ-cols-finite? b) (m/f64-vec-all-finite-p u)) (r/Err err)
                             (r/Err "econ: invalid covariance inputs"))))
            (r/Err "econ: invalid covariance inputs")))
         ((eq mode 'hac) (direct-map b u mm k df mode lag ids other lim))
