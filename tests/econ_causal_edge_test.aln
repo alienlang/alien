@@ -153,16 +153,57 @@
          (tids (fill-ids (i64-vec-make n 0) 0 n 60)))
     (r/ok-p (p/econ-fe-twoway x y 1 u tids 'hc1 50 (e/econ-default-limits)))))
 
+;; Verify iter-0 logit Gram fallback weight (0.5), branch condition, and df=n error path.
+(def- logit-iter0-scale-ok? ((lim e/EconLimits)) -> bool
+  (let* ((x1 (f64-vec-from-list '(1.0e154 1.0e154 -1.0e154 -1.0e154)))
+         (xu (f64-vec-from-list '(1.0 1.0 -1.0 -1.0)))
+         (y1 (f64-vec-from-list '(1.0 0.0 1.0 0.0)))
+         (ya (f64-vec-from-list '(1.0 1.0 1.0 0.0)))
+         (x3 (f64-vec-from-list
+               '(1.0e154 0.0 0.0 1.0e154 0.0 0.0 -1.0e154 0.0 0.0 -1.0e154 0.0 0.0
+                 0.0 1.0e154 0.0 0.0 1.0e154 0.0 0.0 -1.0e154 0.0 0.0 -1.0e154 0.0
+                 0.0 0.0 1.0e154 0.0 0.0 1.0e154 0.0 0.0 -1.0e154 0.0 0.0 -1.0e154)))
+         (y3 (f64-vec-from-list '(1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0)))
+         (xk (f64-vec-from-list '(1.0e154 1.0e154 0.0 -1.0e154 0.0 1.0e154)))
+         (xr (f64-vec-from-list '(1.0 5.0e-161 1.0 5.0e-161)))
+         (yk (f64-vec-from-list '(1.0 0.0))))
+    (and (match (c/econ-logit x1 y1 1 0.0 1.0e-8 20 lim)
+           ((r/Ok lg) (f64= (f64-vec-ref (c/econlogit-coefficients lg) 0) 0.0))
+           ((r/Err _) nil))
+         (match (c/econ-logit x3 y3 3 0.0 1.0e-8 20 lim)
+           ((r/Ok lg) (f64= (f64-vec-ref (c/econlogit-coefficients lg) 0) 0.0))
+           ((r/Err _) nil))
+         (match (c/econ-logit xu ya 1 0.0 1.0e-8 20 lim)
+           ((r/Err _) nil)
+           ((r/Ok ref)
+            (match (c/econ-logit x1 ya 1 0.0 1.0e-8 20 lim)
+              ((r/Err _) nil)
+              ((r/Ok lg)
+               (let* ((want (f64* (f64-vec-ref (c/econlogit-coefficients ref) 0) 1.0e-154))
+                      (got (f64-vec-ref (c/econlogit-coefficients lg) 0))
+                      (diff (f64- got want))
+                      (adiff (if (f64< diff 0.0) (f64- 0.0 diff) diff)))
+                 (and (= (c/econlogit-iterations ref) 4)
+                      (= (c/econlogit-iterations lg) 4)
+                      (f64= got 1.0986122886676934e-154)
+                      (f64< adiff (f64* 1.0e-12 want))))))))
+         (match (c/econ-logit xk yk 3 0.0 1.0e-8 20 lim)
+           ((r/Err msg) (equal msg "econ logit: unpenalized information is singular"))
+           ((r/Ok _) nil))
+         (match (c/econ-logit xr yk 2 0.0 1.0e-8 20 lim)
+           ((r/Err msg) (equal msg "econ logit: unpenalized information is singular"))
+           ((r/Ok _) nil)))))
+
 ;; Keep an inexpensive AArch64 smoke invocation for the portability gate.
 (def smoke () -> str
-  (let ((d (fixture)))
+  (let ((d (fixture)) (lim (e/econ-default-limits)))
     (if (and (allocation-limit d) (econ-cols-o1-stack?) (econ-fe-twoway-o1-stack?)
-             (trials 0 2000 17 d (e/econ-default-limits)))
+             (logit-iter0-scale-ok? lim) (trials 0 2000 17 d lim))
       "ECON_EDGE_OK trials=2000 raises=0" (error "econometrics smoke failed"))))
 
 ;; Either backend must complete all trials with no caught raises and no NaNs in successes.
 (def main () -> str
-  (let ((d (fixture)))
+  (let ((d (fixture)) (lim (e/econ-default-limits)))
     (if (and (allocation-limit d) (econ-cols-o1-stack?) (econ-fe-twoway-o1-stack?)
-             (trials 0 56000 17 d (e/econ-default-limits)))
+             (logit-iter0-scale-ok? lim) (trials 0 56000 17 d lim))
       "ECON_EDGE_OK trials=56000 raises=0" (error "econometrics hostile-input tests failed"))))

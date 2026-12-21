@@ -99,11 +99,53 @@
        (let ((delta (f64- (f64-vec-ref out idx) (f64-vec-ref u idx))))
          (and (f64< delta 0.0) (f64< (ab (f64- delta want)) (f64* 1e-12 (ab want)))))))))
 
-;; Chunk-wide WENO-5 denominator clearing must not underflow p0 * w0 in quiet regions sharing a chunk with larger data.
+;; Populate a 24x24 field with a hi-scale block and a lo-scale ramp on the SAME rows and cols.
+(def- same-row-mixed ((u !f64-vec) (i i64) (nx i64) (ny i64) (hi-s f64) (lo-s f64)) -> f64-vec
+  (if (fx>= i (fx* nx ny)) u
+    (let* ((y (fx/ i nx)) (x (fxmod i nx))
+           (v (cond
+                ((and (fx>= x 2) (fx<= x 4) (fx>= y 2) (fx<= y 20)) hi-s)
+                ((and (fx>= x 12) (fx< x 20) (fx>= y 2) (fx< y 20))
+                 (f64* (f64 (fx- x 11)) lo-s))
+                (t 0.0))))
+      (same-row-mixed (f64-vec-set u i v) (fx+ i 1) nx ny hi-s lo-s))))
+
+;; Verify every interior cell (x,y in [5..19]) is bit-exact between quad and per-cell paths.
+(def- interior-exact? ((a f64-vec) (b f64-vec) (nx i64) (y i64) (x i64)) -> bool
+  (cond
+    ((fx>= y 20) t)
+    ((fx>= x 20) (interior-exact? a b nx (fx+ y 1) 5))
+    (t (let ((i (fx+ (fx* y nx) x)))
+         (and (f64= (f64-vec-ref a i) (f64-vec-ref b i))
+              (interior-exact? a b nx y (fx+ x 1)))))))
+
+;; Verify same-row mixed-scale advection matches mixed-quadrant scalar oracle in both x and y.
+(def- same-row-mixed-ok ((l e/FmmLimits) (hi-s f64) (lo-s f64)) -> bool
+  (let* ((nx 24) (ny 24) (n (fx* nx ny))
+         (u (same-row-mixed (f64-vec-make n 0.0) 0 nx ny hi-s lo-s))
+         (vx (f64-vec-make n 1.0)) (vy (f64-vec-make n 1.0))
+         (vx-mix (f64-vec-set (f64-vec-make n 1.0) 0 -1.0))
+         (idx (fx+ (fx* 15 nx) 15)))
+    (match (ls/fmm-weno5-advect u vx vy nx ny 1.0 1.0 0.1 1 l)
+      ((r/Err _e) nil)
+      ((r/Ok vf)
+       (match (ls/fmm-weno5-advect u vx-mix vy nx ny 1.0 1.0 0.1 1 l)
+         ((r/Err _e) nil)
+         ((r/Ok vr)
+          (let ((a (f64-vec-ref vf idx)) (b (f64-vec-ref vr idx)))
+            (and (f64< a (f64-vec-ref u idx))
+                 (f64< (ab (f64- a b)) (f64* 1e-12 (ab b)))
+                 (interior-exact? vf vr nx 5 5)))))))))
+
+;; Chunk-wide WENO-5 scaling must not underflow p_k * a_k in quiet regions sharing a grid.
 (def- weno-mixed-scale-ok ((l e/FmmLimits)) -> bool
   (and (mixed-scale-case-ok l 5e-18 1e-90 -5.9123668209876525e-92)
        (mixed-scale-case-ok l 1e-33 1e-250 -5.9123668209876525e-252)
-       (mixed-scale-case-ok l 1e-38 1e-250 -5.912366820987638e-252)))
+       (mixed-scale-case-ok l 1e-38 1e-250 -5.912366820987638e-252)
+       (mixed-scale-case-ok l 1.0 1e-220 -5.9123668209876525e-222)
+       (mixed-scale-case-ok l 1e14 1e-95 -5.9123668209876525e-97)
+       (same-row-mixed-ok l 1.0 1e-220)
+       (same-row-mixed-ok l 1e14 1e-95)))
 
 ;; Formats one check with its measured value.
 (def- line ((label str) (err f64) (bound f64)) -> str
