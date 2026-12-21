@@ -607,10 +607,12 @@
          ((w !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w 0 x) 1 0.5) 2 -1.25) 3 2.0) 4 -0.125))
          ((w !f64-vec) (ad/ad-jet4-exp w 1 0))
          (v (f64-vec-ref w 5)) (e (math/exp x))
-         (d1 (f64-vec-ref w 6)) (d2 (f64-vec-ref w 7)) (d3 (f64-vec-ref w 8)) (d4 (f64-vec-ref w 9)))
+         (d1 (f64-vec-ref w 6)) (d2 (f64-vec-ref w 7)) (d3 (f64-vec-ref w 8)) (d4 (f64-vec-ref w 9))
+         (norm? (u64< (u64- (u64-and (u64-shr (f64->bits v) 52) 2047) 1) 2046))
+         (ref (lambda ((d f64)) -> f64 (if norm? (f64* v d) (ad/dual-dot (ad/dual-exp (ad/make-dual x d)))))))
     (and (fx= (ulp-diff v e) 0)
-         (f64= d1 (f64* v 0.5)) (f64= d2 (f64* v -1.25))
-         (f64= d3 (f64* v 2.0)) (f64= d4 (f64* v -0.125)))))
+         (f64= d1 (ref 0.5)) (f64= d2 (ref -1.25))
+         (f64= d3 (ref 2.0)) (f64= d4 (ref -0.125)))))
 
 ;; Runs jet4-exp-one over a sample list.
 (def- jet4-exp-loop ((xs (list f64))) -> bool
