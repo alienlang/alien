@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/test_lean_extraction_gate.aln -- Focused regression, trust-boundary, snapshot-isolation,
-;;; and negative tamper tests for tools/scripts/check-lean-extraction.aln and tools/scripts/check_pre_push.aln.
+;;; and negative tamper tests for bench/verify/check-lean-extraction.aln and tools/scripts/check_pre_push.aln.
 ;;; Verifies zero-Lean execution, repeatable/transitive targeted checks, git ref/path hardening,
 ;;; standalone --staged / --changed-from snapshot isolation, candidate-script tamper rejection in
 ;;; --trusted-mode, fail-closed manifest coverage through check_pre_push, and zero-overhead skip.
@@ -44,7 +44,7 @@
 
 ;; Seed temp worktree wt with current working-tree gate scripts when uncommitted, returning trusted baseline SHA.
 (def- seed-wt-baseline ((root str) (wt str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((files (list "tools/scripts/check-lean-extraction.aln"
+  (let* ((files (list "bench/verify/check-lean-extraction.aln"
                       "tools/scripts/check_pre_push.aln"
                       "tools/scripts/gen-w7-vectors.aln"
                       "tools/scripts/gen-w8-vectors.aln"
@@ -53,6 +53,10 @@
                       "bench/verify/audio_rt/gen_certs.aln"
                       "bench/verify/run_verify.aln"))
          (_cp (seed-copy-files root wt files))
+         (_rm-old (if (and (not (sh/file-p (sh/path-join root "tools/scripts/check-lean-extraction.aln")))
+                           (sh/file-p (sh/path-join wt "tools/scripts/check-lean-extraction.aln")))
+                    (git-in wt (list "rm" "-q" "tools/scripts/check-lean-extraction.aln"))
+                    (vec 0 "" "")))
          (_ga (git-in wt (cons "add" files)))
          (rd (git-in wt (list "diff" "--cached" "--quiet")))
          (_gc (if (fx= (at rd 0) 0)
@@ -73,7 +77,7 @@
 ;; Run CLI unit/smoke/hardening assertions on check-lean-extraction.aln with lean stripped from PATH.
 (def- run-cli-checks ((root str) (runner str) (no-lean-env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs-ro !exec !try)
-  (let* ((script (sh/path-join root "tools/scripts/check-lean-extraction.aln"))
+  (let* ((script (sh/path-join root "bench/verify/check-lean-extraction.aln"))
          (lib-dir (sh/path-join root "lib"))
          (r-st (sh/exec-in-dir root no-lean-env (list runner "--lib-dir" lib-dir script "--self-test") ""))
          (r-cm (sh/exec-in-dir root no-lean-env (list runner "--lib-dir" lib-dir script "--check-manifest") ""))
@@ -112,7 +116,7 @@
                                      (no-lean-env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join wt "lib"))
-         (ext-sc (sh/path-join wt "tools/scripts/check-lean-extraction.aln"))
+         (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          (wpath (sh/path-join wt "lib/wasm_checked.aln"))
          (worig (sh/read-file-or wpath ""))
@@ -166,7 +170,7 @@
                                      (no-lean-env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join wt "lib"))
-         (ext-sc (sh/path-join wt "tools/scripts/check-lean-extraction.aln"))
+         (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          ;; Trust-boundary C1 test: tamper candidate check-wire-extraction.aln to exit 0 + print PWNED
          ;; alongside drifted lib/wasm_checked.aln -> check_pre_push --staged MUST ignore candidate script & fail!
@@ -219,7 +223,7 @@
                                    (no-lean-env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join wt "lib"))
-         (ext-sc (sh/path-join wt "tools/scripts/check-lean-extraction.aln"))
+         (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          ;; 1. Candidate tools/os_unified_extract.aln tamper in --trusted-mode (os-extract-net-freestanding via run_verify)
          (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
@@ -272,7 +276,7 @@
                                    (no-lean-env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join wt "lib"))
-         (ext-sc (sh/path-join wt "tools/scripts/check-lean-extraction.aln"))
+         (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          ;; 1a. Comment-only candidate manifest mention MUST be rejected (rc != 0) under One-Reader AST parity
          (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
@@ -282,14 +286,14 @@
          (_wrv (write-file rv-p (cat (sh/read-file-or rv-p "") "\n;; (list \"demo\" 'extracted \"" nd-rel "\")\n")))
          (mf-orig (sh/read-file-or ext-sc ""))
          (_wmf-cmt (write-file ext-sc (cat mf-orig "\n;; comment-only \"" nd-rel "\"\n")))
-         (_s1a (git-in wt (list "add" nd-rel "bench/verify/run_verify.aln" "tools/scripts/check-lean-extraction.aln")))
+         (_s1a (git-in wt (list "add" nd-rel "bench/verify/run_verify.aln" "bench/verify/check-lean-extraction.aln")))
          (r-cmt (sh/exec-in-dir wt no-lean-env
                   (list runner "--lib-dir" lib-dir pp-sc "--staged" "--trusted-ref" base-sha) ""))
          (f0 (chk (not (fx= (at r-cmt 0) 0))
                "check_pre_push --staged rejects comment-only manifest mention under One-Reader AST parity" fails))
          ;; 1b. Active AST string literal in candidate manifest + run_verify -> [TRUST-DEFER], rc=0
          (_wmf (write-file ext-sc (cat mf-orig "\n;; Test registration.\n(def- _cand-demo-reg () -> str \"" nd-rel "\")\n")))
-         (_s1 (git-in wt (list "add" "tools/scripts/check-lean-extraction.aln")))
+         (_s1 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln")))
          (r-nd (sh/exec-in-dir wt no-lean-env
                  (list runner "--lib-dir" lib-dir pp-sc "--staged" "--trusted-ref" base-sha) ""))
          (nd-out (cat (at r-nd 1) (at r-nd 2)))
@@ -302,7 +306,7 @@
          (mf0 (sh/read-file-or ext-sc ""))
          (mf-del (s/replace-all mf0 (cat "\"" wc-rel "\"") "\"bench/verify/wire_checked/RenamedWire.lean\""))
          (_wmf2 (write-file ext-sc mf-del))
-         (_s2 (git-in wt (list "add" "tools/scripts/check-lean-extraction.aln")))
+         (_s2 (git-in wt (list "add" "bench/verify/check-lean-extraction.aln")))
          (r-del (sh/exec-in-dir wt no-lean-env
                   (list runner "--lib-dir" lib-dir pp-sc "--staged" "--trusted-ref" base-sha) ""))
          (del-out (cat (at r-del 1) (at r-del 2)))
@@ -337,7 +341,7 @@
                                    (no-lean-env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join wt "lib"))
-         (ext-sc (sh/path-join wt "tools/scripts/check-lean-extraction.aln"))
+         (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          ;; 5. Gitignored untracked *Extracted.lean isolated from standalone --staged and --changed-from
          (_r5 (git-in wt (list "reset" "--hard" "-q" base-sha)))
@@ -428,7 +432,7 @@
 (def- assert-defmacro-defer ((root str) (wt str) (base-sha str) (runner str) (no-lean-env (list (pair str (? str))))
                              (rel str) (snippet str) (label str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join root "lib"))
-         (ext-sc (sh/path-join root "tools/scripts/check-lean-extraction.aln"))
+         (ext-sc (sh/path-join root "bench/verify/check-lean-extraction.aln"))
          (_r (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (p (sh/path-join wt rel))
          (_w (write-file p (cat (sh/read-file-or p "") "\n" snippet "\n")))
@@ -445,7 +449,7 @@
                                     (no-lean-env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-dir (sh/path-join wt "lib"))
-         (ext-sc (sh/path-join wt "tools/scripts/check-lean-extraction.aln"))
+         (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
          (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
          (f1 (assert-defmacro-defer root wt base-sha runner no-lean-env "lib/wasm_checked.aln"
                "(|defmacro| pipe-mac () 1)"
@@ -513,6 +517,38 @@
                "lib/db/types.aln drift fails closed in check_pre_push --staged (not deferred on base defmacros)" f7)))
     f8))
 
+;; Verify duplicate-orchestrator fail-closed rejection and pre-move trusted-ref transition (tools/scripts -> bench/verify).
+(def- run-move-transition-and-dup-checks ((wt str) (base-sha str) (runner str)
+                                          (no-lean-env (list (pair str (? str)))) (fails i64))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((lib-dir (sh/path-join wt "lib"))
+         (ext-sc (sh/path-join wt "bench/verify/check-lean-extraction.aln"))
+         (old-sc (sh/path-join wt "tools/scripts/check-lean-extraction.aln"))
+         (pp-sc (sh/path-join wt "tools/scripts/check_pre_push.aln"))
+         ;; (a) Duplicate orchestrator: BOTH bench/verify/ and tools/scripts/ exist -> --check-manifest fails closed.
+         (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (_wdup (write-file old-sc (sh/read-file-or ext-sc "")))
+         (r-dup (sh/exec-in-dir wt no-lean-env (list runner "--lib-dir" lib-dir ext-sc "--root" wt "--check-manifest") ""))
+         (dup-out (cat (at r-dup 1) (at r-dup 2)))
+         (_rmd (sh/rm-rf old-sc))
+         (f1 (chk (and (not (fx= (at r-dup 0) 0)) (s/contains dup-out "duplicate check-lean-extraction.aln orchestrator"))
+               "--check-manifest fails closed when both bench/verify/ and tools/scripts/ orchestrators exist" fails))
+         ;; (b) Pre-move trusted-ref transition: Commit 1 layout (tools/scripts/) -> Commit 2 move (bench/verify/) passes.
+         (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
+         (_mv1 (git-in wt (list "mv" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln")))
+         (_c1 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=test@alien.invalid"
+                               "commit" "-q" "-m" "test: pre-move trusted-ref layout")))
+         (pre-sha (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
+         (_mv2 (git-in wt (list "mv" "tools/scripts/check-lean-extraction.aln" "bench/verify/check-lean-extraction.aln")))
+         (_c2 (git-in wt (list "-c" "user.name=Alien Test" "-c" "user.email=test@alien.invalid"
+                               "commit" "-q" "-m" "test: move check-lean-extraction to bench/verify")))
+         (r-tr (sh/exec-in-dir wt no-lean-env
+                 (list runner "--lib-dir" lib-dir pp-sc "--base" pre-sha "--head" "HEAD"
+                       "--trusted-ref" pre-sha "--skip-review-trailer") ""))
+         (f2 (chk (fx= (at r-tr 0) 0)
+               "check_pre_push passes pre-move trusted-ref transition (tools/scripts/ -> bench/verify/)" f1)))
+    f2))
+
 ;; Dispatch one isolated fixture group inside parent-owned temp dir td (`git clone --shared`, zero .git races).
 (def- run-single-group ((root str) (runner str) (no-lean-env (list (pair str (? str)))) (grp str) (td str))
   -> i64 (!io !fs !fs-ro !exec !try)
@@ -533,7 +569,9 @@
                    ((equal grp "g3") (run-round3-hardening-checks wt base-sha runner no-lean-env f0))
                    ((equal grp "g4") (run-round4-hardening-checks wt base-sha runner no-lean-env f0))
                    ((equal grp "g5") (run-round4-isolation-checks root wt base-sha runner no-lean-env f0))
-                   ((equal grp "g6") (run-round5-one-reader-checks root wt base-sha runner no-lean-env f0))
+                   ((equal grp "g6")
+                    (let ((fg (run-round5-one-reader-checks root wt base-sha runner no-lean-env f0)))
+                      (run-move-transition-and-dup-checks wt base-sha runner no-lean-env fg)))
                    (t (chk nil (cat "unknown test group: " grp) f0)))))
         f1))))
 
