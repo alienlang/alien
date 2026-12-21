@@ -1,0 +1,283 @@
+;;; lib/ml/cabi_harness.aln -- Shared POSIX shell tokenizer, C compiler resolution, and C-ABI build harness
+;;;
+;;; Provides a single validating O(N) POSIX shell-word tokenizer, resolved absolute-path
+;;; C11 compiler discovery, checked raw stdout emission (propagating ENOSPC/EPIPE),
+;;; and the shared C-ABI shim compile + Alien object compile + link pipeline for ML suites.
+
+(module ml.cabi_harness
+  (import fs_safe :as fs-safe)
+  (import sh :as sh)
+  (import str :as s)
+  (export WordsRes WordsOk WordsErr
+          CcRes CcOk CcMissing CcErr
+          FlagQuad FlagsOk FlagsErr
+          split-shell-words
+          canonical-temp-dir
+          resolve-exe-path
+          resolve-cc-cmd
+          resolve-env-flags
+          resolve-flag-quad
+          find-tool
+          write-all-fd1
+          emit-child-io!
+          run-step!
+          compile-and-link-cabi!)
+
+  ;; Result of POSIX shell-word tokenization: valid word list or syntax error.
+  (data WordsRes
+    (WordsOk (words (list str)))
+    (WordsErr (msg str)))
+
+  ;; Result of C11 compiler discovery: resolved argv, absent compiler, or invalid configuration.
+  (data CcRes
+    (CcOk (argv (list str)))
+    (CcMissing (reason str))
+    (CcErr (msg str)))
+
+  ;; Validated CPPFLAGS/CFLAGS/LDFLAGS/LDLIBS flag lists or a quoting syntax error.
+  (data FlagQuad
+    (FlagsOk (cppf (list str)) (cf (list str)) (ldf (list str)) (ldl (list str)))
+    (FlagsErr (msg str)))
+
+  ;; Check whether ASCII byte code c is POSIX shell word whitespace (space, tab, LF, CR).
+  (def- sh-ws-byte? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; Check whether ASCII byte code c is escapable inside POSIX double quotes.
+  (def- sh-dq-esc-byte? ((c i64)) -> bool
+    (or (fx= c 34) (fx= c 92) (fx= c 36) (fx= c 96)))
+
+  ;; Linear-time affine !strbuf POSIX shell-word tokenizer rejecting unterminated quotes and trailing escapes.
+  (def- split-sh-loop ((src str) (i i64) (n i64) (mode i64) (cur !strbuf) (has-tok bool) (acc (list str))) -> WordsRes
+    (if (fx>= i n)
+      (cond
+        ((fx= mode 1) (WordsErr "unterminated single quote"))
+        ((fx= mode 2) (WordsErr "unterminated double quote"))
+        (t (WordsOk (reverse (if has-tok (cons (strbuf-to-str cur) acc) acc)))))
+      (let ((c (char-code-at src i)))
+        (cond
+          ((fx= mode 1)
+           (if (fx= c 39)
+             (split-sh-loop src (fx+ i 1) n 0 cur t acc)
+             (split-sh-loop src (fx+ i 1) n 1 (strbuf-push-byte! cur c) t acc)))
+          ((fx= mode 2)
+           (cond
+             ((fx= c 34) (split-sh-loop src (fx+ i 1) n 0 cur t acc))
+             ((fx= c 92)
+              (if (fx< (fx+ i 1) n)
+                (let ((nx (char-code-at src (fx+ i 1))))
+                  (cond
+                    ((fx= nx 10) (split-sh-loop src (fx+ i 2) n 2 cur t acc))
+                    ((sh-dq-esc-byte? nx)
+                     (split-sh-loop src (fx+ i 2) n 2 (strbuf-push-byte! cur nx) t acc))
+                    (t (split-sh-loop src (fx+ i 2) n 2 (strbuf-push-byte! (strbuf-push-byte! cur 92) nx) t acc))))
+                (WordsErr "unterminated escape in double quote")))
+             (t (split-sh-loop src (fx+ i 1) n 2 (strbuf-push-byte! cur c) t acc))))
+          ((sh-ws-byte? c)
+           (if has-tok
+             (let ((tok (strbuf-to-str cur))
+                   ((nsb !strbuf) (strbuf-new 32)))
+               (split-sh-loop src (fx+ i 1) n 0 nsb nil (cons tok acc)))
+             (split-sh-loop src (fx+ i 1) n 0 cur nil acc)))
+          ((fx= c 39) (split-sh-loop src (fx+ i 1) n 1 cur t acc))
+          ((fx= c 34) (split-sh-loop src (fx+ i 1) n 2 cur t acc))
+          ((fx= c 92)
+           (if (fx< (fx+ i 1) n)
+             (let ((nx (char-code-at src (fx+ i 1))))
+               (if (fx= nx 10)
+                 (split-sh-loop src (fx+ i 2) n 0 cur has-tok acc)
+                 (split-sh-loop src (fx+ i 2) n 0 (strbuf-push-byte! cur nx) t acc)))
+             (WordsErr "trailing unescaped backslash")))
+          (t (split-sh-loop src (fx+ i 1) n 0 (strbuf-push-byte! cur c) t acc))))))
+
+  ;; Tokenize a POSIX shell flag or command string into words, failing closed on syntax errors.
+  (def split-shell-words ((src str)) -> WordsRes
+    (let (((sb !strbuf) (strbuf-new 32)))
+      (split-sh-loop src 0 (len src) 0 sb nil nil)))
+
+  ;; Canonicalize an existing temp directory path to its symlink-free form for PTX emitters.
+  (def canonical-temp-dir ((raw str)) -> (? str) (!fs-ro !try)
+    (let ((cr (fs-safe/realpath-m raw)))
+      (if (car cr) (cdr cr) nil)))
+
+  ;; Safely check whether path is a regular file executable by the effective user, returning nil on IO errors.
+  (def- safe-exec-file? ((p str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> bool (and (sh/file-p p) (sys-eaccess-x p))))))
+      (and (eq (at r 0) 'ok) (at r 1))))
+
+  ;; Safely check whether a PATH candidate is executable by the effective user in a vetted directory, skipping EACCES.
+  (def- safe-path-candidate? ((p str)) -> bool (!fs-ro !exec !try)
+    (let ((r (xa-try (lambda () -> bool (and (sh/file-p p) (sys-eaccess-x p) (sh/safe-exe-p p))))))
+      (and (eq (at r 0) 'ok) (at r 1))))
+
+  ;; Search vetted absolute PATH directories in order without dereferencing symlinks or failing on EACCES.
+  (def- probe-path-dirs ((name str) (dirs (list str))) -> (? str) (!fs-ro !exec !try)
+    (if (null dirs)
+      nil
+      (let ((d (car dirs)))
+        (if (and (fx> (len d) 0) (fx= (char-code-at d 0) 47))
+          (let ((cand (sh/path-join d name)))
+            (if (safe-path-candidate? cand)
+              cand
+              (probe-path-dirs name (cdr dirs))))
+          (probe-path-dirs name (cdr dirs))))))
+
+  ;; Resolve an executable name or path to an absolute path without dereferencing its symlink basename.
+  (def resolve-exe-path ((exe str)) -> (? str) (!fs-ro !exec !try)
+    (cond
+      ((fx= (len exe) 0) nil)
+      ((s/contains exe "/")
+       (if (safe-exec-file? exe)
+         (if (fx= (char-code-at exe 0) 47)
+           exe
+           (let ((cw (sh/cwd)))
+             (if (and (stringp cw) (fx> (len cw) 0)) (sh/path-join cw exe) exe)))
+         nil))
+      (t
+       (let* ((pv (or (sh/getenv "PATH") ""))
+              (hit (if (fx> (len pv) 0) (probe-path-dirs exe (s/split-str pv ":")) nil)))
+         (if (not (null hit)) hit (sh/which exe))))))
+
+  ;; Resolve the first available default C compiler executable from candidate names.
+  (def- find-default-cc ((names (list str))) -> CcRes (!fs-ro !exec !try)
+    (if (null names)
+      (CcMissing "cc/gcc/clang not found")
+      (let ((p (resolve-exe-path (car names))))
+        (if (not (null p))
+          (CcOk (list p))
+          (find-default-cc (cdr names))))))
+
+  ;; Resolve a C11 compiler command list from <prefix>_CC, CC, or default host compilers preserving argv[0] basename.
+  (def resolve-cc-cmd ((prefix str)) -> CcRes (!fs-ro !exec !try)
+    (let* ((pref-key (cat prefix "_CC"))
+           (pref-v (sh/getenv pref-key))
+           (cc-v (sh/getenv "CC"))
+           (src-key
+             (cond
+               ((stringp pref-v) pref-key)
+               ((stringp cc-v) "CC")
+               (t "")))
+           (raw
+             (cond
+               ((stringp pref-v) pref-v)
+               ((stringp cc-v) cc-v)
+               (t ""))))
+      (if (fx= (len src-key) 0)
+        (find-default-cc (list "cc" "gcc" "clang"))
+        (match (split-shell-words raw)
+          ((WordsErr msg) (CcErr (cat "invalid " src-key ": " msg)))
+          ((WordsOk ws)
+           (if (or (null ws) (fx= (len (car ws)) 0))
+             (CcErr (cat "invalid " src-key ": empty compiler command"))
+             (let ((abs-exe (resolve-exe-path (car ws))))
+               (if (null abs-exe)
+                 (CcMissing (cat src-key " executable not found: " (car ws)))
+                 (CcOk (cons abs-exe (cdr ws)))))))))))
+
+  ;; Parse POSIX shell flags from <prefix>_<suffix> or <suffix>, failing closed on malformed quoting.
+  (def resolve-env-flags ((prefix str) (suffix str)) -> WordsRes !exec
+    (let* ((pref-key (cat prefix "_" suffix))
+           (pref-v (sh/getenv pref-key))
+           (base-v (sh/getenv suffix))
+           (src-key
+             (cond
+               ((stringp pref-v) pref-key)
+               ((stringp base-v) suffix)
+               (t "")))
+           (raw
+             (cond
+               ((stringp pref-v) pref-v)
+               ((stringp base-v) base-v)
+               (t ""))))
+      (if (fx= (len src-key) 0)
+        (WordsOk nil)
+        (match (split-shell-words raw)
+          ((WordsOk ws) (WordsOk ws))
+          ((WordsErr msg) (WordsErr (cat "invalid " src-key ": " msg)))))))
+
+  ;; Parse CPPFLAGS, CFLAGS, LDFLAGS, and LDLIBS for prefix, failing closed on any syntax error.
+  (def resolve-flag-quad ((prefix str)) -> FlagQuad !exec
+    (match (resolve-env-flags prefix "CPPFLAGS")
+      ((WordsErr e) (FlagsErr e))
+      ((WordsOk cppf)
+       (match (resolve-env-flags prefix "CFLAGS")
+         ((WordsErr e) (FlagsErr e))
+         ((WordsOk cf)
+          (match (resolve-env-flags prefix "LDFLAGS")
+            ((WordsErr e) (FlagsErr e))
+            ((WordsOk ldf)
+             (match (resolve-env-flags prefix "LDLIBS")
+               ((WordsErr e) (FlagsErr e))
+               ((WordsOk ldl) (FlagsOk cppf cf ldf ldl))))))))))
+
+  ;; Locate a tool executable from env-key, local rel-path (no parent traversal), or fallback-name on PATH.
+  (def find-tool ((env-key str) (rel-path str) (fallback-name str)) -> (? str) (!fs-ro !exec !try)
+    (let ((ev (sh/getenv env-key)))
+      (cond
+        ((and (stringp ev) (fx> (len ev) 0)) (resolve-exe-path ev))
+        ((safe-exec-file? rel-path)
+         (let ((rp (sh/realpath rel-path)))
+           (if (and (not (null rp)) (fx> (len rp) 0)) rp rel-path)))
+        (t (sh/which fallback-name)))))
+
+  ;; Write bytes [off, n) of s directly to fd 1 (stdout), returning nil on write error (ENOSPC/EPIPE).
+  (def- write-fd1-loop ((s str) (off i64) (n i64)) -> bool (!io !try)
+    (if (fx>= off n)
+      t
+      (let ((r (xa-try (lambda () -> i64 (sys-fd-write-bytes 1 s off (fx- n off))))))
+        (if (and (eq (at r 0) 'ok) (fx> (at r 1) 0))
+          (write-fd1-loop s (fx+ off (at r 1)) n)
+          nil))))
+
+  ;; Write the exact byte contents of s to fd 1 (stdout), returning nil on write error.
+  (def write-all-fd1 ((s str)) -> bool (!io !try)
+    (write-fd1-loop s 0 (len s)))
+
+  ;; Emit child stdout (checked via write-all-fd1) before stderr so pass lines precede failure traces.
+  (def emit-child-io! ((out str) (err str) (raw-stdout? bool)) -> bool (!io !try)
+    (let* ((ok-out
+             (cond
+               (raw-stdout? (write-all-fd1 out))
+               ((fx= (len out) 0) t)
+               (t
+                (let ((payload (if (fx= (char-code-at out (fx- (len out) 1)) 10) out (cat out "\n"))))
+                  (write-all-fd1 payload)))))
+           (err-trim (s/trim-right err))
+           (_pe (if (fx> (len err-trim) 0) (print-err err-trim) nil)))
+      ok-out))
+
+  ;; Execute one build step and report diagnostics on non-zero exit.
+  (def run-step! ((label str) (cmd (list str))) -> bool (!io !exec !try)
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0)
+        t
+        (progn
+          (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) "):"))
+          (if (fx> (len (at r 1)) 0) (print-err (at r 1)) nil)
+          (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+          nil))))
+
+  ;; Compile C ABI shim object, compile Alien C-ABI object, and link the native test binary.
+  (def compile-and-link-cabi! ((cc-cmd (list str)) (alien str) (lib-dir str)
+                               (shim-c str) (shim-o str) (cabi-aln str) (cabi-o str) (cabi-bin str)
+                               (cppflags (list str)) (cflags (list str)) (ldflags (list str)) (ldlibs (list str))
+                               (extra-cc-flags (list str)) (extra-srcs (list str)) (link-libs (list str)))
+      -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((eff-cf (if (null cflags) (list "-O2") cflags))
+           (shim-cmd (append cc-cmd
+                             (append cppflags
+                                     (append eff-cf
+                                             (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                           "-Wall" "-Wextra" "-Werror")
+                                                     (append extra-cc-flags (list "-c" shim-c "-o" shim-o)))))))
+           (aln-cmd (list alien "-O2" "--lib-dir" lib-dir "--file" cabi-aln "--out-obj" cabi-o))
+           (link-cmd (append cc-cmd
+                             (append eff-cf
+                                     (append ldflags
+                                             (append (list cabi-o shim-o)
+                                                     (append extra-srcs
+                                                             (append (list "-o" cabi-bin)
+                                                                     (append link-libs ldlibs)))))))))
+      (and (run-step! (cat "compile " shim-c) shim-cmd)
+           (run-step! (cat "compile " cabi-aln) aln-cmd)
+           (run-step! (cat "link " cabi-bin) link-cmd)))))
