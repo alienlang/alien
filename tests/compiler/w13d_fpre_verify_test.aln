@@ -191,7 +191,8 @@
 (def- neg-matrix-rt-exploits ((irv str) (wd str) (elf str) (dump str) (rtv list)) -> i64 (!fs !io !exec)
   (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs))
          (rt-it (find-item items "rt_w1d_fmt_sym"))
-         (rem-it (find-item items "rt_rem_slot"))
+         (rem-it0 (find-item items "rt_rem_slot"))
+         (rem-it (if (null rem-it0) (find-item items "rt_rem_slot_nomut") rem-it0))
          (dot-it (find-item items "rt_w1x_f64_dot_avx"))
          (g-fma (nth 1 (find-dobj dobjs "rt_has_avx2_fma")))
          (fs (nth 3 rt-it)) (t-rem (nth 3 rem-it)) (t-dot (nth 3 dot-it))
@@ -215,7 +216,8 @@
     (+ (patch-item-full irv wd elf dump rt-it 0 c-ctrl 204 "(edges)" "exploit ctrl: bare unguarded FMA" "rt template")
        (patch-item-full irv wd elf dump rt-it 0 c-addreg 204 "(edges)" "exploit addreg: add r11, rbx kills dst" "rt template")
        (patch-item-full irv wd elf dump rt-it 0 c-syscall 204 "(edges)" "exploit syscall: kills all regs/flags" "rt template")
-       (patch-item-full irv wd elf dump rt-it 0 c-callclob 204 "(edges (call \"rt_rem_slot\"))"
+       (patch-item-full irv wd elf dump rt-it 0 c-callclob 204
+         (cat "(edges (call \"" (nth 1 rem-it) "\"))")
          "exploit callclob: call kills all regs" "rt template")
        (patch-item-full irv wd elf dump rt-it 0 c-vexgpr 204 "(edges)" "exploit vexgpr: vmovq r11, xmm0 kills r11" "rt template")
        (patch-item-full irv wd elf dump rt-it 0 c-vucomi 204 "(edges)" "exploit vucomi: vucomisd kills flags" "rt template")
