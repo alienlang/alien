@@ -1,23 +1,18 @@
 // examples/alienpic/playground/web/playground_llm_worker.mjs
 // Thin unloadable ES-module Web Worker hosting alienpic_llm.wasm (KV-cached Mini-GPT).
 
-import { initWorkerWasmCaller } from "./playground_wasm_rt.mjs";
+import { attachWorkerLoop, initWorkerWasmCaller, rawTransferBytes } from "./playground_wasm_rt.mjs";
 
 const TE = new TextEncoder();
 let wasmCaller = null, packB64 = "", packMeta = null;
+const callWasm = (fn, bytes, initCap = 262144) => { if (!wasmCaller) throw new Error("LLM Wasm not initialized"); return wasmCaller.callJson(fn, bytes, { initCap }); };
 
-const callWasm = (fn, bytes, initCap = 262144) => {
-  if (!wasmCaller) throw new Error("LLM Wasm not initialized");
-  return wasmCaller.callJson(fn, bytes, { initCap });
-};
-
-async function handleMsg(msg) {
+attachWorkerLoop(async (msg) => {
   const t0 = performance.now(), { id, type } = msg;
   if (type === "INIT") {
     wasmCaller = await initWorkerWasmCaller(msg, "./alienpic_llm.wasm", { maxLinearBytes: 64 << 20, largePayloadThreshold: 48 << 20, label: "llm" });
     if (msg.packBytes) {
-      const raw = msg.packBytes instanceof Uint8Array ? msg.packBytes : new Uint8Array(msg.packBytes);
-      const v = callWasm("llm_validate_pack", raw, 65536);
+      const v = callWasm("llm_validate_pack", rawTransferBytes({ bytes: msg.packBytes }), 65536);
       if (!v.ok) return { id, type, ok: false, error: v.error || "Invalid LLM ALNM1 pack", ms: performance.now() - t0 };
       packMeta = v; packB64 = msg.packB64;
     }
@@ -25,36 +20,18 @@ async function handleMsg(msg) {
   }
   if (type === "GENERATE") {
     const llmGenId = msg.llmGenId | 0, rawPrompt = String(msg.prompt || "").trim().slice(0, 200);
-    const req = {
-      pack_b64: msg.packB64 || packB64,
-      prompt: rawPrompt.startsWith("U: ") ? rawPrompt : `U: ${rawPrompt}\nA: `,
-      max_new_tokens: Math.min(48, Math.max(1, msg.maxNewTokens || 32)),
-      temperature: msg.temperature ?? 0.0, seed: msg.seed || 7, json_grammar: !!msg.jsonGrammar,
-    };
+    const req = { pack_b64: msg.packB64 || packB64, prompt: rawPrompt.startsWith("U: ") ? rawPrompt : `U: ${rawPrompt}\nA: `, max_new_tokens: Math.min(48, Math.max(1, msg.maxNewTokens || 32)), temperature: msg.temperature ?? 0.0, seed: msg.seed || 7, json_grammar: !!msg.jsonGrammar };
     const res = callWasm("llm_generate", TE.encode(JSON.stringify(req)), 131072), dt = performance.now() - t0;
     if (!res.ok) return { id, type, llmGenId, ok: false, status: "error", error: res.error || "generation failed", ms: dt };
     let parsedTool = null;
     if (res.status === "complete") {
-      try {
-        const obj = JSON.parse(String(res.text || "").trim());
-        if (obj && typeof obj === "object" && !Array.isArray(obj) && typeof obj.tool === "string") parsedTool = obj;
-      } catch { /* treated as no-op */ }
+      try { const obj = JSON.parse(String(res.text || "").trim()); if (obj && typeof obj === "object" && !Array.isArray(obj) && typeof obj.tool === "string") parsedTool = obj; } catch {}
     }
-    return {
-      id, type, llmGenId, ok: true, status: res.status || "truncated", text: res.text || "", parsedTool,
-      prompt_tokens: res.prompt_tokens || 0, gen_tokens: res.gen_tokens || 0,
-      tok_per_sec: dt > 0 ? (res.gen_tokens || 0) / (dt / 1000) : 0, ms: dt,
-    };
+    return { id, type, llmGenId, ok: true, status: res.status || "truncated", text: res.text || "", parsedTool, prompt_tokens: res.prompt_tokens || 0, gen_tokens: res.gen_tokens || 0, tok_per_sec: dt > 0 ? (res.gen_tokens || 0) / (dt / 1000) : 0, ms: dt };
   }
   if (type === "EVAL_LOGITS") {
     const res = callWasm("llm_eval_logits", TE.encode(JSON.stringify({ pack_b64: msg.packB64 || packB64, token_ids: msg.tokenIds || [85, 58, 32, 115, 104, 111, 119] })), 262144);
     return { id, type, ok: !!res.ok, data: res, error: res.error || "", ms: performance.now() - t0 };
   }
   return { id, type, ok: false, error: `Unknown LLM message: ${type}`, ms: 0 };
-}
-
-self.onmessage = async (ev) => {
-  const msg = ev.data || {};
-  try { self.postMessage(await handleMsg(msg)); }
-  catch (e) { self.postMessage({ id: msg.id, type: msg.type, llmGenId: msg.llmGenId | 0, ok: false, status: "error", error: String(e?.message || e), ms: 0 }); }
-};
+}, (m) => ({ llmGenId: m.llmGenId | 0, status: "error" }));

@@ -1,24 +1,20 @@
 // examples/alienpic/playground/web/playground_packs.mjs
-// Thin browser Fetch + Cache API + WebCrypto SHA-256 pack loader with framed read-only lockout.
+// Thin browser Fetch + Cache API + WebCrypto SHA-256 pack loader backed by Pure-Alien pg_packs_core.aln.
 
 import { base64ToBytes, bytesToBase64 } from "./playground_wasm_rt.mjs";
+import { pgCoreCall } from "./playground_core_bridge.mjs";
 export { base64ToBytes, bytesToBase64 };
 
 const CACHE_NAME = "alienpic-playground-packs-v2";
 export const MAX_IMPORT_ALNDW_BYTES = 8 * 1024 * 1024;
 export const MAX_IMPORT_ALNM_BYTES = 4 * 1024 * 1024;
-const MAX_PACK_DOWNLOAD_BYTES = 8 * 1024 * 1024;
 
 async function readResponseBounded(resp, maxBytes, onProgress = null) {
-  const cap = Math.min(MAX_PACK_DOWNLOAD_BYTES, Math.max(1, maxBytes || MAX_PACK_DOWNLOAD_BYTES));
+  const cap = Math.max(1, maxBytes || MAX_IMPORT_ALNDW_BYTES);
   const cl = Number(resp.headers?.get?.("content-length") || 0);
-  if (cl > cap) {
-    try { await resp.body?.cancel?.(); } catch { /* ignore */ }
-    throw new Error(`Pack content-length (${cl} B) exceeds cap (${cap} B)`);
-  }
+  if (cl > cap) { try { await resp.body?.cancel?.(); } catch {} throw new Error(`Pack content-length (${cl} B) exceeds cap (${cap} B)`); }
   if (resp.body?.getReader) {
-    const reader = resp.body.getReader();
-    const chunks = [];
+    const reader = resp.body.getReader(), chunks = [];
     let received = 0;
     try {
       for (;;) {
@@ -26,15 +22,11 @@ async function readResponseBounded(resp, maxBytes, onProgress = null) {
         if (done) break;
         received += value.length;
         if (received > cap) { await reader.cancel(); throw new Error(`Pack stream exceeded byte cap (${cap} B)`); }
-        chunks.push(value);
-        onProgress?.(received, cap);
+        chunks.push(value); onProgress?.(received, cap);
       }
-    } finally {
-      try { reader.releaseLock(); } catch { /* ignore */ }
-    }
+    } finally { try { reader.releaseLock(); } catch {} }
     const bytes = new Uint8Array(received);
-    let off = 0;
-    for (const c of chunks) { bytes.set(c, off); off += c.length; }
+    for (let i = 0, off = 0; i < chunks.length; off += chunks[i++].length) bytes.set(chunks[i], off);
     return bytes;
   }
   const bytes = new Uint8Array(await resp.arrayBuffer());
@@ -59,8 +51,7 @@ export async function sha256Hex(bytes) {
 }
 
 export function createPackManager({
-  packsBase = "./packs/",
-  framedReadOnly = isFramedReadOnly(),
+  packsBase = "./packs/", framedReadOnly = isFramedReadOnly(),
   fetchImpl = typeof fetch === "function" ? fetch.bind(globalThis) : null,
   cachesImpl = typeof caches !== "undefined" ? caches : null,
 } = {}) {
@@ -75,33 +66,35 @@ export function createPackManager({
       try {
         const r = await fetchImpl(`${packsBase}manifest.json`, { cache: "no-cache" });
         if (!r.ok) throw new Error(`HTTP ${r.status} loading packs/manifest.json`);
-        manifest = await r.json();
-        return manifest;
+        return (manifest = await r.json());
       } finally { manifestPromise = null; }
     })();
     return manifestPromise;
   }
 
-  async function loadPack(key, { onProgress = null, optional = false, preCacheCheck = null } = {}) {
+  async function loadPack(key, opts = {}) {
+    const k = String(key), onProgress = opts?.onProgress ?? null, optional = Boolean(opts?.optional), preCacheCheck = opts?.preCacheCheck ?? null;
     if (optional && framedReadOnly) throw new Error("Optional pack downloads are disabled inside framed read-only preview. Open in a new tab.");
-    const entry = (await loadManifest()).packs?.[key];
-    if (!entry) throw new Error(`Unknown pack key: ${key}`);
-    const url = `${packsBase}${entry.file}`, cacheKey = `${key}:${entry.sha256}`;
-    if (memCache.has(cacheKey)) {
-      const cached = memCache.get(cacheKey);
-      onProgress?.(cached.length, cached.length);
-      return { bytes: cached, entry, fromCache: true };
+    const man = await loadManifest();
+    const rawPacks = man?.packs, packsObj = rawPacks && typeof rawPacks === "object" ? rawPacks : null;
+    const entry = packsObj && Object.prototype.hasOwnProperty.call(packsObj, k) ? packsObj[k] : null;
+    const plan = pgCoreCall("pack_plan_load", { entry, key: k, optional, framedReadOnly: Boolean(framedReadOnly), packsBase });
+    if (!plan.ok) throw new Error(plan.error);
+    const { url, cacheKey, maxBytes, expectedBytes, expectedSha256, file } = plan;
+    const hitMem = memCache.get(cacheKey);
+    if (hitMem && hitMem.sha256 === expectedSha256 && hitMem.expectedBytes === expectedBytes && hitMem.bytes.length === expectedBytes) {
+      onProgress?.(hitMem.bytes.length, hitMem.bytes.length);
+      return { bytes: hitMem.bytes.slice(), entry, fromCache: true };
     }
-    const maxBytes = entry.bytes ? Math.min(entry.bytes, MAX_PACK_DOWNLOAD_BYTES) : MAX_PACK_DOWNLOAD_BYTES;
     if (!framedReadOnly && cachesImpl) {
       try {
-        const cache = await cachesImpl.open(CACHE_NAME);
-        const hit = await cache.match(url);
+        const cache = await cachesImpl.open(CACHE_NAME), hit = await cache.match(url);
         if (hit?.ok) {
-          const bytes = await readResponseBounded(hit, maxBytes, onProgress);
-          if (bytes.length === entry.bytes && (await sha256Hex(bytes)) === entry.sha256) {
-            memCache.set(cacheKey, bytes);
-            return { bytes, entry, fromCache: true };
+          const owned = (await readResponseBounded(hit, maxBytes, onProgress)).slice();
+          const v = pgCoreCall("pack_verify_bytes", { file, gotBytes: owned.length, expectedBytes, gotSha256: await sha256Hex(owned), expectedSha256 });
+          if (v.ok) {
+            memCache.set(cacheKey, { bytes: owned, sha256: expectedSha256, expectedBytes });
+            return { bytes: owned.slice(), entry, fromCache: true };
           }
           await cache.delete(url);
         }
@@ -109,42 +102,37 @@ export function createPackManager({
     }
     if (!fetchImpl) throw new Error("fetch unavailable");
     const resp = await fetchImpl(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${entry.file}`);
-    const bytes = await readResponseBounded(resp, maxBytes, onProgress);
-    if (entry.bytes && bytes.length !== entry.bytes) throw new Error(`Pack ${entry.file} size mismatch: got ${bytes.length}, expected ${entry.bytes}`);
-    const digest = await sha256Hex(bytes);
-    if (digest !== entry.sha256) throw new Error(`Pack ${entry.file} SHA-256 mismatch: got ${digest.slice(0, 12)}, expected ${entry.sha256.slice(0, 12)}`);
-    if (typeof preCacheCheck === "function") { const p = preCacheCheck(); if (p?.then) await p; }
-    memCache.set(cacheKey, bytes);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${file}`);
+    const owned = (await readResponseBounded(resp, maxBytes, onProgress)).slice(), digest = await sha256Hex(owned);
+    const ver = pgCoreCall("pack_verify_bytes", { file, gotBytes: owned.length, expectedBytes, gotSha256: digest, expectedSha256 });
+    if (!ver.ok) throw new Error(ver.error);
+    if (typeof preCacheCheck === "function") await preCacheCheck();
+    memCache.set(cacheKey, { bytes: owned, sha256: expectedSha256, expectedBytes });
     if (!framedReadOnly && cachesImpl) {
       let cache = null;
-      try { cache = await cachesImpl.open(CACHE_NAME); } catch { cache = null; }
+      try { cache = await cachesImpl.open(CACHE_NAME); } catch {}
       if (cache) {
-        if (typeof preCacheCheck === "function") {
-          try { const p2 = preCacheCheck(); if (p2?.then) await p2; } catch (e) { memCache.delete(cacheKey); throw e; }
-        }
-        try { await cache.put(url, new Response(bytes, { headers: { "Content-Type": "application/octet-stream", "X-Pack-SHA256": digest } })); } catch { /* quota */ }
+        if (typeof preCacheCheck === "function") { try { await preCacheCheck(); } catch (e) { memCache.delete(cacheKey); throw e; } }
+        try { await cache.put(url, new Response(owned.slice(), { headers: { "Content-Type": "application/octet-stream", "X-Pack-SHA256": digest } })); } catch {}
       }
     }
-    return { bytes, entry, fromCache: false };
+    return { bytes: owned.slice(), entry, fromCache: false };
   }
 
   async function readLocalImportFile(file, kind) {
-    if (framedReadOnly) throw new Error("Local file import is disabled in framed read-only preview.");
-    const cap = kind === "alndw" ? MAX_IMPORT_ALNDW_BYTES : MAX_IMPORT_ALNM_BYTES;
-    if (!file || typeof file.arrayBuffer !== "function") throw new Error("Invalid file selection.");
-    if (file.size <= 0 || file.size > cap) throw new Error(`File ${file.name} (${file.size} B) exceeds ${kind.toUpperCase()} cap (${cap} B).`);
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if (bytes.length > cap) throw new Error(`File ${file.name} exceeds ${kind.toUpperCase()} cap (${cap} B).`);
-    return { name: file.name, bytes, sha256: await sha256Hex(bytes) };
+    const abFn = file?.arrayBuffer;
+    if (!file || typeof abFn !== "function") throw new Error("Invalid file selection.");
+    const fname = String(file.name || ""), fsize = Number(file.size || 0), fkind = String(kind || ""), ro = Boolean(framedReadOnly);
+    const v = pgCoreCall("pack_validate_import", { name: fname, size: fsize, kind: fkind, framedReadOnly: ro });
+    if (!v.ok) throw new Error(v.error);
+    const bytes = new Uint8Array(await abFn.call(file));
+    const v2 = pgCoreCall("pack_validate_import", { name: fname, size: bytes.length, kind: fkind, framedReadOnly: ro });
+    if (!v2.ok) throw new Error(v2.error);
+    return { name: fname, bytes, sha256: await sha256Hex(bytes) };
   }
 
   return {
-    isFramedReadOnly: () => framedReadOnly,
-    loadManifest, loadPack, readLocalImportFile,
-    async clearCache() {
-      memCache.clear();
-      if (!framedReadOnly && cachesImpl) try { await cachesImpl.delete(CACHE_NAME); } catch { /* ignore */ }
-    },
+    isFramedReadOnly: () => framedReadOnly, loadManifest, loadPack, readLocalImportFile,
+    async clearCache() { memCache.clear(); if (!framedReadOnly && cachesImpl) try { await cachesImpl.delete(CACHE_NAME); } catch {} },
   };
 }

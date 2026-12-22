@@ -3,8 +3,11 @@
 
 (module pg_wh_app_core
   (export wh-delta-append wh-delta-reset wh-delta-filter wh-admit-reply wh-table-field
-          app-db-cards app-ssr-doc app-ui-status app-vfs-tab app-tab-stack
-          app-rank-posts app-ml-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff)
+          app-db-cards app-ssr-doc app-ui-status app-vfs-tab app-tab-vfs-path app-tab-stack
+          app-rank-posts app-ml-eval-line app-wh-stats-line app-agent-ro-plan app-share-diff
+          app-net-row-model app-table-meta app-ml-train-plan app-ml-epoch-line
+          app-ml-commit-status app-ml-config-line app-ai-qa-line app-parse-route
+          app-share-status app-share-restore-plan app-tab-meta app-ui-reload-err)
   (import sjson :as j)
   (import str :as s)
   (import pg_os_core :as osc)
@@ -35,6 +38,18 @@
                                    ((fx< frac 100) (cat "0" (str frac)))
                                    (t (str frac)))))))
              (cat sgn (str whole) "." fstr)))))))
+
+  ;; Format arbitrary f64 rounded to 0 decimal places safely without trapping on NaN, Inf, negative, or huge values.
+  (def- fmt-f0 ((v f64)) -> str
+    (if (not (f64= v v))
+      "NaN"
+      (let* ((neg (f64< v 0.0))
+             (av (if neg (f64- 0.0 v) v)))
+        (cond
+          ((not (f64= (f64- av av) 0.0)) (if neg "-Infinity" "Infinity"))
+          ((f64> av 1.0e14) (str v))
+          (t (let ((n (f64->int (f64+ av 0.5))))
+               (cat (if neg "-" "") (str n))))))))
 
   ;; Format f64 to fixed 1 decimal place safely.
   (def- fmt-f1 ((v f64)) -> str (fmt-fixed v 1))
@@ -296,16 +311,188 @@
       ((equal w "Pandora") 4) ((equal w "Titan") 5) ((equal w "Gliese") 6)
       (t 0)))
 
-  ;; Build read-only agent execution descriptor (world index and URL query).
+  ;; Build read-only agent execution descriptor across all 5 read-only tools.
   (def app-agent-ro-plan ((action str) (args (map str any))) -> (map str any)
-    (if (equal action "filter_world")
-      (let* ((w (j/jget-str args "world" "All"))
-             (so (j/jget-str args "sort" "newest"))
-             (q (if (equal w "All") (cat "sort=" so) (cat "world=" w "&sort=" so))))
-        (put (put (put (map) "ok" (j/json-true)) "worldIdx" (world-idx w)) "query" q))
-      (put (map) "ok" (j/json-true))))
+    (cond
+      ((equal action "filter_world")
+       (let* ((w (j/jget-str args "world" "All"))
+              (so (j/jget-str args "sort" "newest"))
+              (q (if (equal w "All") (cat "sort=" so) (cat "world=" w "&sort=" so))))
+         (put (put (put (map) "ok" (j/json-true)) "worldIdx" (world-idx w)) "query" q)))
+      ((equal action "query_warehouse_preset")
+       (put (put (put (map) "ok" (j/json-true)) "insp" "wh") "preset" (j/jget-str args "preset" "funnel")))
+      ((equal action "query_db_preset")
+       (put (put (put (map) "ok" (j/json-true)) "insp" "db") "preset" (j/jget-str args "preset" "summary")))
+      ((equal action "inspect_ml")
+       (put (put (put (map) "ok" (j/json-true)) "tab" "ml") "insp" "ml"))
+      ((equal action "set_ml_rank")
+       (put (put (map) "ok" (j/json-true)) "mode" (j/jget-str args "mode" "off")))
+      (t (put (map) "ok" (j/json-true)))))
 
   ;; Build minimal share snapshot object omitting active file when identical to default preset.
   (def app-share-diff ((tab str) (ws str) (cur-val str) (def-val str)) -> (map str any)
     (let ((snap (put (put (map) "tab" tab) "ws" ws)))
-      (if (equal cur-val def-val) snap (put snap tab cur-val)))))
+      (if (equal cur-val def-val) snap (put snap tab cur-val))))
+
+  ;; Map editor tab ID to canonical AlienOS VFS path under /apps/alienpic/.
+  (def app-tab-vfs-path ((tab str)) -> str
+    (cond
+      ((equal tab "ui") "/apps/alienpic/ui.aln")
+      ((equal tab "backend") "/apps/alienpic/backend.aln")
+      ((equal tab "ml") "/apps/alienpic/model.aln")
+      ((equal tab "aql") "/apps/alienpic/aql/console.aql")
+      ((equal tab "wh") "/apps/alienpic/aql/warehouse.aql")
+      (t "")))
+
+  ;; Compute network inspector row badge class, latency label, and detail header line.
+  (def app-net-row-model ((method str) (path str) (status i64) (route str) (tx-id i64) (ms f64)) -> (map str any)
+    (let* ((cls (cond ((fx< status 300) "pg-code-2xx") ((fx< status 500) "pg-code-4xx") (t "pg-code-5xx")))
+           (ms1 (fmt-f1 ms))
+           (hdr (cat method " " path "  [" (str status) "]  route=" route
+                     "  tx=#" (str tx-id) "  (" ms1 " ms)")))
+      (put (put (put (put (map) "ok" (j/json-true)) "codeCls" (cat "pg-net-code " cls))
+                "msText" (cat ms1 "ms"))
+           "detailHeader" hdr)))
+
+  ;; Join string vector with comma-space separator.
+  (def- join-comma-lp ((xs (vec any)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len xs))
+      (strbuf-to-str sb)
+      (join-comma-lp xs (fx+ i 1)
+        (if (fx= i 0)
+          (strbuf-push-str! sb (str (at xs i)))
+          (strbuf-push-str! (strbuf-push-str! sb ", ") (str (at xs i)))))))
+
+  ;; Replace LF newlines with " -> " for compact single-line query plan metadata.
+  (def- flatten-plan-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (fx= c 10)
+          (flatten-plan-lp s (fx+ i 1) n (strbuf-push-str! sb " -> "))
+          (flatten-plan-lp s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+  ;; Build optional SQL export metadata footer line for renderTableInto.
+  (def app-table-meta ((params (vec any)) (explain str)) -> str
+    (let* ((has-p (fx> (len params) 0))
+           (has-e (fx> (len explain) 0))
+           (ps (if has-p (cat "params=[" (join-comma-lp params 0 (strbuf-new 32)) "]") ""))
+           (es (if has-e (cat "plan: " (flatten-plan-lp explain 0 (len explain) (strbuf-new (len explain)))) "")))
+      (cond
+        ((and has-p has-e) (cat ps " " (mdot) " " es))
+        (has-p ps)
+        (has-e es)
+        (t ""))))
+
+  ;; Clamp integer v into [lo, hi].
+  (def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Clamp ML training hyperparameters from model.aln config and format start log line.
+  (def app-ml-train-plan ((cfg (map str any)) (tr-rows i64)) -> (map str any)
+    (let* ((arch (j/jget-str cfg "arch" ""))
+           (opt (j/jget-str cfg "optimizer" "adamw"))
+           (lr (j/jget-f64 cfg "lr" 0.035))
+           (max-tr (clamp-i (let ((r (j/jget-int cfg "train_rows" 480))) (if (fx= r 0) 480 r)) 100 1200))
+           (epochs (clamp-i (let ((e (j/jget-int cfg "epochs" 1))) (if (fx= e 0) 1 e)) 1 30))
+           (bsz (clamp-i (let ((b (j/jget-int cfg "batch_size" 48))) (if (fx= b 0) 48 b)) 16 64))
+           (hdr (cat "Training " arch " (lr=" (str lr) ", opt=" opt ", " (str epochs)
+                     " epoch(s), " (str tr-rows) " rows, batch=" (str bsz) ")...")))
+      (put (put (put (put (put (map) "ok" (j/json-true)) "maxTrain" max-tr)
+                "epochs" epochs) "batchSize" bsz) "header" hdr)))
+
+  ;; Format one ML training epoch log line (either measured metrics or skipped/hidden reason).
+  (def app-ml-epoch-line ((ep i64) (epochs i64) (batches i64) (step i64)
+                          (avg-loss f64) (eng-auc f64) (vir-auc f64) (ep-ms f64) (skip-reason str)) -> str
+    (let ((pfx (cat "epoch " (str ep) "/" (str epochs) " (" (str batches) " batches, step=" (str step) "): ")))
+      (if (fx> (len skip-reason) 0)
+        (cat pfx skip-reason)
+        (let ((md (mdot)))
+          (cat pfx "eng_loss=" (fmt-f3 avg-loss) " " md " val_eng_auc=" (fmt-f3 eng-auc)
+               " " md " val_vir_auc=" (fmt-f3 vir-auc) " (" (fmt-f0 ep-ms) " ms)")))))
+
+  ;; Format ML training commit status banner and fallback metrics text.
+  (def app-ml-commit-status ((arch str) (epochs i64) (steps i64) (fresh bool) (dg-ok bool)
+                             (dg-err str) (eng-auc f64) (base-auc f64)) -> (map str any)
+    (let* ((md (mdot))
+           (tail (cond
+                   (fresh (cat "val Eng AUC=" (fmt-f3 eng-auc) " vs base " (fmt-f3 base-auc)))
+                   (dg-ok "validation unavailable")
+                   (t "metrics hidden (ML read revoked)")))
+           (status (cat "Trained " arch " in browser (" (str epochs) " epoch(s), " (str steps) " batches): " tail))
+           (metrics (if dg-ok
+                      (cat "arch=" arch " " md " committed (validation unavailable)")
+                      (cat "arch=" arch " " md " committed (eval hidden: " dg-err ")")))
+           (log-line (cat "Trained " arch " committed (metrics hidden: " dg-err ")")))
+      (put (put (put (put (map) "ok" (j/json-true)) "status" status) "metrics" metrics) "logLine" log-line)))
+
+  ;; Format validated model.aln configuration log line.
+  (def app-ml-config-line ((cfg (map str any))) -> str
+    (cat "Validated model.aln: arch=" (j/jget-str cfg "arch" "")
+         ", hidden=" (j/encode (j/jget-vec cfg "hidden_dims" (vec)))
+         ", lr=" (str (j/jget-f64 cfg "lr" 0.0))
+         ", opt=" (j/jget-str cfg "optimizer" "")
+         ", steps=" (str (j/jget-int cfg "steps" 0))
+         ". Click \"Train in Browser\" to train fresh weights!"))
+
+  ;; Format AlienAI Q&A log line with rounded ms and tokens/sec telemetry.
+  (def app-ai-qa-line ((q str) (status str) (ms f64) (tok-s f64) (text str)) -> str
+    (cat "Q: \"" q "\" -> [" status ", " (fmt-f0 ms) " ms, "
+         (fmt-f0 tok-s) " tok/s] " text))
+
+  ;; Parse test-route input (default "/api/stats") into raw, path, and query components.
+  (def app-parse-route ((raw-in str)) -> (map str any)
+    (let* ((trimmed (s/trim raw-in))
+           (raw (if (fx> (len trimmed) 0) trimmed "/api/stats"))
+           (qp (string-find raw "?" 0))
+           (path (if (fx>= qp 0) (sub raw 0 qp) raw))
+           (query (if (fx>= qp 0) (sub raw (fx+ qp 1) (len raw)) "")))
+      (put (put (put (put (map) "ok" (j/json-true)) "raw" raw) "path" path) "query" query)))
+
+  ;; Format zero-server share permalink status message.
+  (def app-share-status ((hash-len i64) (copied bool) (framed bool)) -> str
+    (cond
+      (copied (cat "Copied zero-server share link (" (str hash-len) " chars) to clipboard"))
+      (framed (cat "Share link generated (" (str hash-len) " chars) in framed read-only mode"))
+      (t (cat "Share link ready (" (str hash-len) " chars) in URL fragment"))))
+
+  ;; Compute target inspector panel for restored share link tab (or "").
+  (def app-share-restore-plan ((shared (map str any))) -> (map str any)
+    (let* ((tab (j/jget-str shared "tab" ""))
+           (ws (j/jget-str shared "ws" ""))
+           (insp (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t ""))))
+      (put (put (put (put (map) "ok" (j/json-true)) "tab" tab) "ws" ws) "insp" insp)))
+
+  ;; Return tab execution metadata (framed-RO block, canonical VFS path, file label, busy message, inspector).
+  (def app-tab-meta ((tab str) (framed-ro bool)) -> (map str any)
+    (let* ((ro-blk (and framed-ro (or (equal tab "ui") (equal tab "backend") (equal tab "ml"))))
+           (vfs (app-tab-vfs-path tab))
+           (lbl (cond ((equal tab "ui") "ui.aln") ((equal tab "backend") "backend.aln") ((equal tab "ml") "model.aln") (t tab)))
+           (busy (cond
+                   ((equal tab "backend") "Validating backend.aln via web.router...")
+                   ((equal tab "aql") "Running OLTP AlienQL (AQL) on AlienDB Wasm...")
+                   ((equal tab "wh") "Running Wave 7 AlienQL on AlienDW Worker (5 s watchdog)...")
+                   ((equal tab "ml") "Checking model.aln configuration...")
+                   (t "Compiling alienpic.aln in Wasm...")))
+           (insp (cond ((equal tab "aql") "db") ((equal tab "wh") "wh") ((equal tab "ml") "ml") (t ""))))
+      (put (put (put (put (put (put (map) "ok" (j/json-true)) "roBlocked" (j/json-bool ro-blk))
+                "vfsPath" vfs) "label" lbl) "busy" busy) "insp" insp)))
+
+  ;; Format UI hot-reload rollback/fallback status messages safely.
+  (def app-ui-reload-err ((kind str) (rc i64) (failed-turn i64) (ms f64) (ambc-len i64) (shash str)) -> (map str any)
+    (let* ((md (mdot))
+           (sh8 (osc/clamp-utf8 shash 8))
+           (msg (cond
+                  ((equal kind "noop") "No-op edit (0 fns recompiled)")
+                  ((equal kind "tape")
+                   (cat "Gesture tape replay rolled back"
+                        (if (fx>= failed-turn 0) (cat " at turn " (str failed-turn)) "")
+                        " (rc=" (str rc) "); prior frame preserved"))
+                  ((equal kind "rollback") (cat "Live hot-reload rolled back (rc=" (str rc) "); prior frame preserved"))
+                  ((equal kind "fallback") "Hot-reloaded alienpic.aln (state preserved!)")
+                  (t "Recompiled & remounted alienpic.aln (new State schema)")))
+           (metrics (cond
+                      ((equal kind "noop") (cat (fmt-f2 ms) " ms " md " 0 B delta " md " schema " sh8))
+                      ((or (equal kind "tape") (equal kind "rollback")) (cat (fmt-f2 ms) " ms"))
+                      (t (cat (fmt-f1 ms) " ms " md " " (str ambc-len) " B AMBC " md " schema " sh8)))))
+      (put (put (put (map) "ok" (j/json-true)) "label" msg) "metrics" metrics))))
