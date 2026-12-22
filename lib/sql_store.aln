@@ -977,10 +977,39 @@
   (def- fi-num-stop? ((b i64)) -> bool
     (or (fx= b 44) (fx= b 41) (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13)))
 
-  ;; Parses an integer or <=15-digit decimal real literal at i directly into a typed column value v.
+  ;; Parses an integer or <=15-digit decimal real literal at i directly into a typed column value v (inlines 1..5 digit ints!).
   (def- (fi-scan-num v) ((s str) (i i64) (n i64) (aff i64)
                          (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
                         -> (values bool v i64)
+    (let ((b0 (byte s i)))
+      (if (and (fx>= b0 48) (fx<= b0 57) (fx< (fx+ i 1) n) (not (fx= aff 5)) (not (fx= aff 2)))
+        (let ((d0 (fx- b0 48)) (b1 (byte s (fx+ i 1))))
+          (cond
+            ((fi-num-stop? b1) (values t (funcall mk-int d0) (fx+ i 1)))
+            ((and (fx>= b1 48) (fx<= b1 57) (fx< (fx+ i 2) n))
+             (let ((a2 (fx+ (fx* d0 10) (fx- b1 48))) (b2 (byte s (fx+ i 2))))
+               (cond
+                 ((fi-num-stop? b2) (values t (funcall mk-int a2) (fx+ i 2)))
+                 ((and (fx>= b2 48) (fx<= b2 57) (fx< (fx+ i 3) n))
+                  (let ((a3 (fx+ (fx* a2 10) (fx- b2 48))) (b3 (byte s (fx+ i 3))))
+                    (cond
+                      ((fi-num-stop? b3) (values t (funcall mk-int a3) (fx+ i 3)))
+                      ((and (fx>= b3 48) (fx<= b3 57) (fx< (fx+ i 4) n))
+                       (let ((a4 (fx+ (fx* a3 10) (fx- b3 48))) (b4 (byte s (fx+ i 4))))
+                         (cond
+                           ((fi-num-stop? b4) (values t (funcall mk-int a4) (fx+ i 4)))
+                           ((and (fx>= b4 48) (fx<= b4 57) (fx< (fx+ i 5) n) (fi-num-stop? (byte s (fx+ i 5))))
+                            (values t (funcall mk-int (fx+ (fx* a4 10) (fx- b4 48))) (fx+ i 5)))
+                           (t (fi-scan-num-full s i n aff mk-int mk-real mk-text dflt)))))
+                      (t (fi-scan-num-full s i n aff mk-int mk-real mk-text dflt)))))
+                 (t (fi-scan-num-full s i n aff mk-int mk-real mk-text dflt)))))
+            (t (fi-scan-num-full s i n aff mk-int mk-real mk-text dflt))))
+        (fi-scan-num-full s i n aff mk-int mk-real mk-text dflt))))
+
+  ;; General <=15-digit signed integer or decimal real literal scanner.
+  (def- (fi-scan-num-full v) ((s str) (i i64) (n i64) (aff i64)
+                              (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v)) (dflt v))
+                             -> (values bool v i64)
     (let* ((neg (fx= (byte s i) 45))
            (i1 (if neg (fx+ i 1) i)))
       (if (fx>= i1 n)
