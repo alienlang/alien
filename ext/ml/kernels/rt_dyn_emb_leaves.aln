@@ -1,0 +1,645 @@
+;;; ext/ml/kernels/rt_dyn_emb_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_dyn_emb.h.
+;;;
+;;; Implements generation-tagged handle codecs, SplitMix64 open-addressing hash table lookup/insert/
+;;; Knuth backward-shift delete, O(1) LRU doubly-linked list ops, O(log N) LFU indexed min-heap ops,
+;;; bit-exact Philox-4x32-10 F32/BF16 row initialization, DYN_EMB_CREATE overflow-safe sizing planner,
+;;; bag-offset monotonicity validator, DYN_EMB_BWD_ADAGRAD validator & active-row deduplicator, and
+;;; verb/policy dispatch classifiers.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
+
+;; Shared flat C-ABI struct layouts pinned with _Static_assert in ext/ml/rt_dyn_emb.h.
+(def xa-de-layout-src ()
+  '(
+    ;; DYN_EMB_CREATE validation and sizing request (64 bytes).
+    (struct-layout DeCreateReq
+      (is_cuda i64) (max_rows i64) (dim i64) (dtype i64)
+      (evict_policy i64) (init_scale_bits u64) (seed u64) (pad u64))
+
+    ;; DYN_EMB_CREATE validated sizing plan (56 bytes).
+    (struct-layout DeCreatePlan
+      (err_code i64) (w_bytes u64) (w_alloc u64) (ht_cap u64)
+      (meta_bytes u64) (total_bytes u64) (scale_f32_bits u64))
+
+    ;; Interleaved per-row eviction metadata (24 bytes): p0=lru_prev/heap_pos, p1=lru_next.
+    (struct-layout DeRowMeta
+      (freq u64) (tick u64) (p0 u32) (p1 u32))
+
+    ;; Open-addressing insert request (24 bytes).
+    (struct-layout DeHtInsReq
+      (ht_mask i64) (key i64) (slot i64))
+
+    ;; LRU doubly-linked list endpoints (16 bytes).
+    (struct-layout DeLruState
+      (head i64) (tail i64))
+
+    ;; LFU indexed min-heap sift request (32 bytes): heap_size, pos, down, max_rows.
+    (struct-layout DeLfuReq
+      (heap_size i64) (pos i64) (down i64) (max_rows i64))
+
+    ;; Philox-4x32-10 row initialization request (48 bytes).
+    (struct-layout DeInitReq
+      (slot i64) (dim i64) (dtype i64) (seed u64) (key i64) (scale_f32_bits u64))
+
+    ;; Bag-offset validation request (24 bytes) and output (24 bytes).
+    (struct-layout DeBagReq
+      (offs_is_i64 i64) (offs_numel i64) (ids_numel i64))
+    (struct-layout DeBagOut
+      (b_cnt i64) (off0 i64) (nnz i64))
+
+    ;; DYN_EMB_BWD_ADAGRAD validation and scratch sizing request (88 bytes).
+    (struct-layout DeBwdReq
+      (is_cuda i64) (dout_dtype i64) (dout_numel i64) (mode i64)
+      (lr_bits u64) (eps_bits u64) (wd_bits u64)
+      (b_cnt i64) (nnz i64) (dim i64) (table_size i64))
+
+    ;; DYN_EMB_BWD_ADAGRAD validated plan (56 bytes).
+    (struct-layout DeBwdPlan
+      (err_code i64) (lrf_bits u64) (epsf_bits u64) (wdf_bits u64)
+      (cap_act i64) (ht_cap u64) (grad_elems u64))
+
+    ;; Active-row dedup request (32 bytes) over 12 B/bucket split scratch buffer.
+    (struct-layout DeDedupReq
+      (ht_mask i64) (sl i64) (n_act i64) (is_new i64))))
+
+;; Private IEEE-754 exact binary64->binary32 RNE, binary32 multiply, and binary32->BF16 RNE helpers.
+(def xa-de-fp-src ()
+  '(
+    ;; Returns 1 iff IEEE-754 binary64 bit pattern d is finite and in [0.0, FLT_MAX] (-0.0 allowed).
+    (def- de_f64_in_0_fltmax ((d i64)) -> i64
+      (let* ((sign i64 (bit-and (shr d 63) 1))
+             (mag i64 (bit-and d 9223372036854775807)))
+        (if (u>= mag 9218868437227405312) (return 0))
+        (if (and (!= sign 0) (!= mag 0)) (return 0))
+        (if (u> mag 5183643170566569984) (return 0))
+        (return 1)))
+
+    ;; Bit-exact IEEE-754 round-to-nearest-even narrowing from binary64 bits to binary32 bits.
+    (def- de_f64_to_f32_rne ((d i64)) -> i64
+      (let* ((sign i64 (shl (bit-and (shr d 63) 1) 31))
+             (mag i64 (bit-and d 9223372036854775807)))
+        (if (= mag 0) (return sign))
+        (if (u>= mag 9218868437227405312)
+          (if (= mag 9218868437227405312)
+            (return (bit-or sign 2139095040))
+            (return (bit-or sign (bit-or 2143289344 (bit-and (shr mag 29) 4194303))))))
+        (if (u>= mag 5183643170835005440)
+          (return (bit-or sign 2139095040)))
+        (let* ((exp i64 (shr mag 52))
+               (frac i64 (bit-and mag 4503599627370495)))
+          (if (< exp 873) (return sign))
+          (if (< exp 897)
+            (let* ((sig i64 (bit-or 4503599627370496 frac))
+                   (sh i64 (- 926 exp))
+                   (q i64 (shr sig sh))
+                   (half i64 (shl 1 (- sh 1)))
+                   (rem i64 (bit-and sig (- (shl 1 sh) 1)))
+                   (inc i64 (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0))) 1 0)))
+              (return (bit-or sign (+ q inc)))))
+          (let* ((q i64 (shr frac 29))
+                 (rem i64 (bit-and frac 536870911))
+                 (inc i64 (if (or (> rem 268435456) (and (= rem 268435456) (!= (bit-and q 1) 0))) 1 0))
+                 (res i64 (+ (bit-or (shl (- exp 896) 23) q) inc)))
+            (return (bit-or sign res))))))
+
+    ;; Exact IEEE-754 binary32 RNE multiply of two binary32 bit patterns a and b (including NaN payload/Inf/subnormals).
+    (def- de_f32_mul_finite ((a i64) (b i64)) -> i64
+      (let* ((au i64 (bit-and a 4294967295))
+             (bu i64 (bit-and b 4294967295))
+             (sign i64 (bit-and (bit-xor au bu) 2147483648))
+             (am i64 (bit-and au 2147483647))
+             (bm i64 (bit-and bu 2147483647)))
+        (if (> am 2139095040) (return (bit-or au 4194304)))
+        (if (> bm 2139095040) (return (bit-or bu 4194304)))
+        (if (or (= am 2139095040) (= bm 2139095040))
+          (return (if (or (= am 0) (= bm 0)) 2143289344 (bit-or sign 2139095040))))
+        (if (or (= am 0) (= bm 0)) (return sign))
+        (let ((ea i64 (shr am 23))
+              (ma i64 (bit-and am 8388607))
+              (eb i64 (shr bm 23))
+              (mb i64 (bit-and bm 8388607)))
+          (if (= ea 0)
+            (let ((lz i64 (- (clz ma) 40)))
+              (set! ma (shl ma lz))
+              (set! ea (- 1 lz)))
+            (set! ma (bit-or ma 8388608)))
+          (if (= eb 0)
+            (let ((lz i64 (- (clz mb) 40)))
+              (set! mb (shl mb lz))
+              (set! eb (- 1 lz)))
+            (set! mb (bit-or mb 8388608)))
+          (let ((prod i64 (* ma mb))
+                (e i64 (- (+ ea eb) 127)))
+            (if (!= (bit-and prod 140737488355328) 0)
+              (progn
+                (let ((st i64 (bit-and prod 1)))
+                  (set! prod (bit-or (shr prod 1) st)))
+                (set! e (+ e 1))))
+            (if (> e 254) (return (bit-or sign 2139095040)))
+            (if (<= e 0)
+              (let ((sh i64 (- 24 e)))
+                (if (>= sh 48) (return sign))
+                (let* ((q i64 (shr prod sh))
+                       (half i64 (shl 1 (- sh 1)))
+                       (rem i64 (bit-and prod (- (shl 1 sh) 1)))
+                       (inc i64 (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0))) 1 0)))
+                  (return (bit-or sign (+ q inc))))))
+            (let* ((q i64 (shr prod 23))
+                   (rem i64 (bit-and prod 8388607))
+                   (inc i64 (if (or (> rem 4194304) (and (= rem 4194304) (!= (bit-and q 1) 0))) 1 0))
+                   (mant i64 (+ (bit-and q 8388607) inc)))
+              (if (>= mant 8388608)
+                (progn
+                  (set! mant 0)
+                  (set! e (+ e 1))))
+              (if (> e 254) (return (bit-or sign 2139095040)))
+              (return (bit-or sign (bit-or (shl e 23) mant))))))))
+
+    ;; Exact binary32 encoding of (m - 8388608) * 2^-23 for integer m in [0, 16777215] (always exact).
+    (def- de_u24_to_unit_f32 ((m i64)) -> i64
+      (let ((d i64 (- m 8388608)))
+        (if (= d 0) (return 0))
+        (let* ((sign i64 (if (< d 0) 2147483648 0))
+               (mag i64 (if (< d 0) (- 0 d) d))
+               (lz i64 (- (clz mag) 40))
+               (norm i64 (shl mag lz))
+               (exp i64 (- 127 lz)))
+          (return (bit-or sign (bit-or (shl exp 23) (bit-and norm 8388607)))))))
+
+    ;; Exact RNE binary32 bits -> bfloat16 bits (preserves NaN as quiet NaN).
+    (def- de_f32_to_bf16_bits ((u i64)) -> i64
+      (let ((u32 i64 (bit-and u 4294967295)))
+        (if (> (bit-and u32 2147483647) 2139095040)
+          (return (bit-or (shr u32 16) 64)))
+        (let ((bias i64 (+ 32767 (bit-and (shr u32 16) 1))))
+          (return (bit-and (shr (+ u32 bias) 16) 65535)))))))
+
+;; Generation handles and SplitMix64 open-addressing hash table (find/insert/Knuth backward-shift delete).
+(def xa-de-ht-src ()
+  '(
+    ;; Advances 38-bit dynamic embedding generation counter, wrapping 0 -> 1.
+    (def de_as_advance_gen ((gen i64)) -> i64
+      (let ((g i64 (bit-and (+ gen 1) 274877906943)))
+        (return (if (= g 0) 1 g))))
+
+    ;; Encodes table index (0..62) and 38-bit generation into a non-aliasing handle.
+    (def de_as_make_handle ((idx i64) (gen i64)) -> i64
+      (return (bit-or (shl gen 21) (shl (+ idx 1) 15))))
+
+    ;; Validates handle shape; writes generation to out_gen[0..8) and returns table index 0..62, or -1.
+    (def de_as_parse_handle ((h i64) (out_gen (slice u8 mut))) -> i64
+      (if (< (len out_gen) 8) (return -1))
+      (if (!= (bit-and h 32767) 0) (return -1))
+      (let ((idx1 i64 (bit-and (shr h 15) 63))
+            (gen i64 (shr h 21)))
+        (if (or (< idx1 1) (> idx1 63) (= gen 0)) (return -1))
+        (put-u64! out_gen 0 gen)
+        (return (- idx1 1))))
+
+    ;; 64-bit SplitMix64 / MurmurHash3 fmix64 key hash.
+    (def de_as_hash64 ((key i64)) -> i64
+      (let ((x i64 (bit-xor key (shr key 33))))
+        (set! x (* x -49064778989728563))
+        (set! x (bit-xor x (shr x 33)))
+        (set! x (* x -4265267296055464877))
+        (return (bit-xor x (shr x 33)))))
+
+    ;; Open-addressing hash lookup: returns live slot >= 0 or -1 if absent (bounded by ht_mask + 1 probes).
+    (def de_as_ht_find ((ht_keys (slice u8)) (ht_slots (slice u8)) (ht_mask i64) (key i64)) -> i64
+      (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask (+ ht_mask 1)) 0)
+              (< (len ht_keys) (shl (+ ht_mask 1) 3)) (< (len ht_slots) (shl (+ ht_mask 1) 2)))
+        (return -1))
+      (let ((pos i64 (bit-and (call-leaf de_as_hash64 key) ht_mask))
+            (probes i64 0))
+        (while (<= probes ht_mask)
+          (let ((sl i64 (call-leaf w3_sext32 (load-u32 ht_slots (shl pos 2)))))
+            (if (< sl 0) (return -1))
+            (if (= (load-u64 ht_keys (shl pos 3)) key) (return sl)))
+          (set! pos (bit-and (+ pos 1) ht_mask))
+          (set! probes (+ probes 1)))
+        (return -1)))
+
+    ;; Open-addressing hash insert into first empty slot (< 0); returns 1 ok or 0 if full/bad bounds.
+    (def de_as_ht_insert ((ht_keys (slice u8 mut)) (ht_slots (slice u8 mut)) (req (slice u8))) -> i64
+      (if (< (len req) (sizeof DeHtInsReq)) (return 0))
+      (let* ((ht_mask i64 (field-get DeHtInsReq ht_mask req 0))
+             (key i64 (field-get DeHtInsReq key req 0))
+             (slot i64 (field-get DeHtInsReq slot req 0)))
+        (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask (+ ht_mask 1)) 0)
+                (< slot 0) (>= slot 536870912)
+                (< (len ht_keys) (shl (+ ht_mask 1) 3)) (< (len ht_slots) (shl (+ ht_mask 1) 2)))
+          (return 0))
+        (let ((pos i64 (bit-and (call-leaf de_as_hash64 key) ht_mask))
+              (probes i64 0))
+          (while (<= probes ht_mask)
+            (let ((cur i64 (call-leaf w3_sext32 (load-u32 ht_slots (shl pos 2)))))
+              (if (< cur 0)
+                (progn
+                  (put-u64! ht_keys (shl pos 3) key)
+                  (put-u32! ht_slots (shl pos 2) (bit-and slot 4294967295))
+                  (return 1))))
+            (set! pos (bit-and (+ pos 1) ht_mask))
+            (set! probes (+ probes 1)))
+          (return 0))))
+
+    ;; Open-addressing Knuth backward-shift delete (zero tombstones); returns 1 if deleted, 0 if absent.
+    (def de_as_ht_delete ((ht_keys (slice u8 mut)) (ht_slots (slice u8 mut)) (ht_mask i64) (key i64)) -> i64
+      (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask (+ ht_mask 1)) 0)
+              (< (len ht_keys) (shl (+ ht_mask 1) 3)) (< (len ht_slots) (shl (+ ht_mask 1) 2)))
+        (return 0))
+      (let ((i i64 (bit-and (call-leaf de_as_hash64 key) ht_mask))
+            (probes i64 0)
+            (found i64 0))
+        (while (<= probes ht_mask)
+          (let ((sl i64 (call-leaf w3_sext32 (load-u32 ht_slots (shl i 2)))))
+            (if (< sl 0) (return 0))
+            (if (= (load-u64 ht_keys (shl i 3)) key)
+              (progn (set! found 1) (break))))
+          (set! i (bit-and (+ i 1) ht_mask))
+          (set! probes (+ probes 1)))
+        (if (= found 0) (return 0))
+        (let ((j i64 i) (steps i64 0))
+          (while (<= steps ht_mask)
+            (set! j (bit-and (+ j 1) ht_mask))
+            (let ((jsl i64 (call-leaf w3_sext32 (load-u32 ht_slots (shl j 2)))))
+              (if (< jsl 0) (break))
+              (let* ((jk i64 (load-u64 ht_keys (shl j 3)))
+                     (home i64 (bit-and (call-leaf de_as_hash64 jk) ht_mask)))
+                (if (u< (bit-and (- i home) ht_mask) (bit-and (- j home) ht_mask))
+                  (progn
+                    (put-u64! ht_keys (shl i 3) jk)
+                    (put-u32! ht_slots (shl i 2) (bit-and jsl 4294967295))
+                    (set! i j)))))
+            (set! steps (+ steps 1)))
+          (put-u32! ht_slots (shl i 2) 4294967295)
+          (return 1))))))
+
+;; O(1) LRU doubly-linked list and O(log N) indexed LFU min-heap eviction primitives.
+(def xa-de-evict-src ()
+  '(
+    ;; O(1) LRU doubly-linked list push_front (push_only != 0) or touch-to-front (push_only == 0).
+    ;; Operates on interleaved DeRowMeta[max_rows] where p0=lru_prev and p1=lru_next.
+    (def de_as_lru_touch ((st (slice u8 mut)) (rm (slice u8 mut)) (slot i64) (push_only i64)) -> i64
+      (let ((stride i64 (sizeof DeRowMeta)))
+        (if (or (< (len st) (sizeof DeLruState)) (< slot 0) (>= slot 536870912)
+                (< (len rm) (* (+ slot 1) stride)))
+          (return 0))
+        (let ((head i64 (field-get DeLruState head st 0))
+              (tail i64 (field-get DeLruState tail st 0))
+              (sbase i64 (* slot stride)))
+          (if (or (and (>= head 0) (or (>= head 536870912) (< (len rm) (* (+ head 1) stride))))
+                  (and (>= tail 0) (or (>= tail 536870912) (< (len rm) (* (+ tail 1) stride)))))
+            (return 0))
+          (if (= push_only 0)
+            (progn
+              (if (= head slot) (return 1))
+              (let ((p i64 (call-leaf w3_sext32 (field-get DeRowMeta p0 rm sbase)))
+                    (n i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm sbase))))
+                (if (or (and (>= p 0) (or (>= p 536870912) (< (len rm) (* (+ p 1) stride))))
+                        (and (>= n 0) (or (>= n 536870912) (< (len rm) (* (+ n 1) stride)))))
+                  (return 0))
+                (if (>= p 0)
+                  (field-put! DeRowMeta p1 rm (* p stride) (bit-and n 4294967295))
+                  (set! head n))
+                (if (>= n 0)
+                  (field-put! DeRowMeta p0 rm (* n stride) (bit-and p 4294967295))
+                  (set! tail p))
+                (field-put! DeRowMeta p0 rm sbase 4294967295)
+                (field-put! DeRowMeta p1 rm sbase 4294967295))))
+          (field-put! DeRowMeta p0 rm sbase 4294967295)
+          (field-put! DeRowMeta p1 rm sbase (bit-and head 4294967295))
+          (if (>= head 0)
+            (field-put! DeRowMeta p0 rm (* head stride) (bit-and slot 4294967295))
+            (set! tail slot))
+          (set! head slot)
+          (field-put! DeLruState head st 0 head)
+          (field-put! DeLruState tail st 0 tail)
+          (return 1))))
+
+    ;; Returns 1 iff LFU slot s1 strictly precedes s2 (lower freq, or equal freq and older tick).
+    (def- de_lfu_less ((rm (slice u8 mut)) (s1 i64) (s2 i64)) -> i64
+      (let* ((stride i64 (sizeof DeRowMeta))
+             (b1 i64 (* s1 stride))
+             (b2 i64 (* s2 stride))
+             (f1 i64 (field-get DeRowMeta freq rm b1))
+             (f2 i64 (field-get DeRowMeta freq rm b2)))
+        (if (!= f1 f2) (return (if (u< f1 f2) 1 0)))
+        (return (if (u< (field-get DeRowMeta tick rm b1) (field-get DeRowMeta tick rm b2)) 1 0))))
+
+    ;; Swaps two positions p1, p2 in the indexed LFU min-heap stored in DeRowMeta.p1 and updates DeRowMeta.p0 (heap_pos).
+    (def- de_heap_swap ((rm (slice u8 mut)) (p1 i64) (p2 i64)) -> i64
+      (let* ((stride i64 (sizeof DeRowMeta))
+             (s1 i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm (* p1 stride))))
+             (s2 i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm (* p2 stride)))))
+        (field-put! DeRowMeta p1 rm (* p1 stride) (bit-and s2 4294967295))
+        (field-put! DeRowMeta p1 rm (* p2 stride) (bit-and s1 4294967295))
+        (field-put! DeRowMeta p0 rm (* s2 stride) (bit-and p1 4294967295))
+        (field-put! DeRowMeta p0 rm (* s1 stride) (bit-and p2 4294967295))
+        (return 1)))
+
+    ;; O(log N) indexed LFU min-heap sift-up (down == 0) or sift-down (down != 0) using DeRowMeta.p1 for heap_slots
+    ;; (exact 36 B/row allocation parity with DeRowMeta.p0 = heap_pos and O(1) max_rows check).
+    (def de_as_lfu_sift ((rm (slice u8 mut)) (req (slice u8))) -> i64
+      (if (< (len req) (sizeof DeLfuReq)) (return 0))
+      (let* ((stride i64 (sizeof DeRowMeta))
+             (max_rows i64 (field-get DeLfuReq max_rows req 0))
+             (heap_size i64 (field-get DeLfuReq heap_size req 0))
+             (pos i64 (field-get DeLfuReq pos req 0))
+             (down i64 (field-get DeLfuReq down req 0)))
+        (if (or (<= max_rows 0) (> max_rows 536870912) (< (len rm) (* max_rows stride))
+                (< heap_size 0) (> heap_size max_rows) (< pos 0) (>= pos heap_size))
+          (return 0))
+        (if (= down 0)
+          (while (> pos 0)
+            (let* ((par i64 (shr (- pos 1) 1))
+                   (sp i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm (* pos stride))))
+                   (sr i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm (* par stride)))))
+              (if (or (< sp 0) (>= sp max_rows) (< sr 0) (>= sr max_rows)) (return 0))
+              (if (= (call-leaf de_lfu_less rm sp sr) 0) (break))
+              (call-leaf de_heap_swap rm pos par)
+              (set! pos par)))
+          (while (< (+ (shl pos 1) 1) heap_size)
+            (let* ((l i64 (+ (shl pos 1) 1))
+                   (r i64 (+ l 1))
+                   (best i64 l)
+                   (sl i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm (* l stride))))
+                   (sb i64 sl))
+              (if (or (< sl 0) (>= sl max_rows)) (return 0))
+              (if (< r heap_size)
+                (let ((sr i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm (* r stride)))))
+                  (if (or (< sr 0) (>= sr max_rows)) (return 0))
+                  (if (!= (call-leaf de_lfu_less rm sr sl) 0)
+                    (progn (set! best r) (set! sb sr)))))
+              (let ((sp i64 (call-leaf w3_sext32 (field-get DeRowMeta p1 rm (* pos stride)))))
+                (if (or (< sp 0) (>= sp max_rows)) (return 0))
+                (if (= (call-leaf de_lfu_less rm sb sp) 0) (break))
+                (call-leaf de_heap_swap rm pos best)
+                (set! pos best)))))
+        (return 1)))))
+
+;; Deterministic Philox-4x32-10 row init, DYN_EMB_CREATE planner, and bag-offset validator.
+(def xa-de-ops-a-src ()
+  '(
+    ;; Stores one Philox output word r (u32) into weights at byte offset off as f32 (dtype=0) or bf16 (dtype=8).
+    (def- de_store_philox_elem ((weights (slice u8 mut)) (off i64) (dtype i64) (r i64) (scale_f32 i64)) -> i64
+      (let* ((u24 i64 (shr (bit-and r 4294967295) 8))
+             (unit i64 (call-leaf de_u24_to_unit_f32 u24))
+             (v32 i64 (call-leaf de_f32_mul_finite unit scale_f32)))
+        (if (= dtype 0)
+          (put-u32! weights off v32)
+          (put-u16! weights off (call-leaf de_f32_to_bf16_bits v32)))
+        (return 1)))
+
+    ;; Initializes row `slot` [0..dim) using Philox-4x32-10 matching lib/ml/dyn_emb.aln bit-for-bit.
+    (def de_as_philox_init_row ((weights (slice u8 mut)) (req (slice u8))) -> i64
+      (if (or (< (len weights) 0) (< (len req) (sizeof DeInitReq))) (return 0))
+      (let* ((slot i64 (field-get DeInitReq slot req 0))
+             (dim i64 (field-get DeInitReq dim req 0))
+             (dtype i64 (field-get DeInitReq dtype req 0))
+             (seed i64 (field-get DeInitReq seed req 0))
+             (key i64 (field-get DeInitReq key req 0))
+             (scale_f32 i64 (field-get DeInitReq scale_f32_bits req 0))
+             (esz i64 (if (= dtype 0) 4 (if (= dtype 8) 2 0))))
+        (if (or (= esz 0) (< slot 0) (>= slot 536870912) (<= dim 0)) (return 0))
+        (if (or (!= (umulh slot dim) 0) (!= (umulh (* slot dim) esz) 0) (!= (umulh dim esz) 0))
+          (return 0))
+        (let ((row_off i64 (* (* slot dim) esz))
+              (row_bytes i64 (* dim esz)))
+          (if (or (< row_off 0) (u< (+ row_off row_bytes) row_off) (u< (len weights) (+ row_off row_bytes)))
+            (return 0))
+          (let ((k0_init i64 (bit-and seed 4294967295))
+                (k1_init i64 (bit-and (shr seed 32) 4294967295))
+                (id_lo i64 (bit-and key 4294967295))
+                (id_hi i64 (bit-and (shr key 32) 4294967295))
+                (col i64 0))
+            (while (< col dim)
+              (let ((c0 i64 (bit-and (shr col 2) 4294967295))
+                    (c1 i64 id_lo)
+                    (c2 i64 id_hi)
+                    (c3 i64 1146703429)
+                    (k0 i64 k0_init)
+                    (k1 i64 k1_init)
+                    (rd i64 0))
+                (while (< rd 10)
+                  (let* ((p0 i64 (* 3528531795 c0))
+                         (p1 i64 (* 3449720151 c2))
+                         (lo0 i64 (bit-and p0 4294967295))
+                         (hi0 i64 (bit-and (shr p0 32) 4294967295))
+                         (lo1 i64 (bit-and p1 4294967295))
+                         (hi1 i64 (bit-and (shr p1 32) 4294967295)))
+                    (set! c0 (bit-xor (bit-xor hi1 c1) k0))
+                    (set! c1 lo1)
+                    (set! c2 (bit-xor (bit-xor hi0 c3) k1))
+                    (set! c3 lo0)
+                    (set! k0 (bit-and (+ k0 2654435769) 4294967295))
+                    (set! k1 (bit-and (+ k1 3144134277) 4294967295)))
+                  (set! rd (+ rd 1)))
+                (let ((base i64 (+ row_off (* col esz))))
+                  (call-leaf de_store_philox_elem weights base dtype c0 scale_f32)
+                  (if (< (+ col 1) dim)
+                    (call-leaf de_store_philox_elem weights (+ base esz) dtype c1 scale_f32))
+                  (if (< (+ col 2) dim)
+                    (call-leaf de_store_philox_elem weights (+ base (* 2 esz)) dtype c2 scale_f32))
+                  (if (< (+ col 3) dim)
+                    (call-leaf de_store_philox_elem weights (+ base (* 3 esz)) dtype c3 scale_f32))))
+              (set! col (+ col 4)))
+            (return 1)))))
+
+    ;; Validates DYN_EMB_CREATE args & computes overflow-safe allocation sizes into DeCreatePlan.
+    ;; Returns 0 ok, 1 ERR_INVALID_ARG(cuda), 2 ERR_INVALID_ARG(args), 3 ERR_RANGE(w_bytes),
+    ;; 4 ERR_RANGE(ht_cap), 5 ERR_RANGE(total_bytes).
+    (def de_as_plan_create ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof DeCreateReq)) (< (len out) (sizeof DeCreatePlan))) (return 2))
+      (let* ((is_cuda i64 (field-get DeCreateReq is_cuda req 0))
+             (max_rows i64 (field-get DeCreateReq max_rows req 0))
+             (dim i64 (field-get DeCreateReq dim req 0))
+             (dtype i64 (field-get DeCreateReq dtype req 0))
+             (policy i64 (field-get DeCreateReq evict_policy req 0))
+             (s_bits i64 (field-get DeCreateReq init_scale_bits req 0)))
+        (if (!= is_cuda 0) (progn (field-put! DeCreatePlan err_code out 0 1) (return 1)))
+        (if (or (<= max_rows 0) (> max_rows 536870912)
+                (<= dim 0) (> dim 65536)
+                (and (!= dtype 0) (!= dtype 8))
+                (and (!= policy 0) (!= policy 1))
+                (= (call-leaf de_f64_in_0_fltmax s_bits) 0))
+          (progn (field-put! DeCreatePlan err_code out 0 2) (return 2)))
+        (let ((esz i64 (if (= dtype 0) 4 2)))
+          (if (!= (umulh max_rows dim) 0) (progn (field-put! DeCreatePlan err_code out 0 3) (return 3)))
+          (let ((tot_elems i64 (* max_rows dim)))
+            (if (!= (umulh tot_elems esz) 0) (progn (field-put! DeCreatePlan err_code out 0 3) (return 3)))
+            (let ((w_bytes i64 (* tot_elems esz)))
+              (if (u> w_bytes 68719476736) (progn (field-put! DeCreatePlan err_code out 0 3) (return 3)))
+              (if (u> max_rows 536870912) (progn (field-put! DeCreatePlan err_code out 0 4) (return 4)))
+              (let ((min_ht i64 (shl max_rows 1))
+                    (ht_cap i64 16))
+                (if (u> min_ht 1073741824) (progn (field-put! DeCreatePlan err_code out 0 4) (return 4)))
+                (while (u< ht_cap min_ht) (set! ht_cap (shl ht_cap 1)))
+                (let* ((w_alloc0 i64 (bit-and (+ w_bytes 63) -64))
+                       (w_alloc i64 (if (= w_alloc0 0) 64 w_alloc0))
+                       ;; per_row_meta: float(4) + int64(8) + 2*uint64(16) + 2*int32(8) = 36 B for both LRU & LFU.
+                       (per_row i64 36))
+                  (if (or (!= (umulh max_rows per_row) 0) (!= (umulh ht_cap 12) 0))
+                    (progn (field-put! DeCreatePlan err_code out 0 5) (return 5)))
+                  (let* ((row_m i64 (* max_rows per_row))
+                         (ht_m i64 (* ht_cap 12))
+                         (meta_b i64 (+ row_m ht_m))
+                         (tot_b i64 (+ w_alloc meta_b)))
+                    (if (or (u< meta_b row_m) (u< tot_b w_alloc)
+                            (u> meta_b 17179869184) (u> tot_b 68719476736))
+                      (progn (field-put! DeCreatePlan err_code out 0 5) (return 5)))
+                    (field-put! DeCreatePlan err_code out 0 0)
+                    (field-put! DeCreatePlan w_bytes out 0 w_bytes)
+                    (field-put! DeCreatePlan w_alloc out 0 w_alloc)
+                    (field-put! DeCreatePlan ht_cap out 0 ht_cap)
+                    (field-put! DeCreatePlan meta_bytes out 0 meta_b)
+                    (field-put! DeCreatePlan total_bytes out 0 tot_b)
+                    (field-put! DeCreatePlan scale_f32_bits out 0 (call-leaf de_f64_to_f32_rne s_bits))
+                    (return 0)))))))))
+
+    ;; Validates monotonic bag offsets in [0, ids_numel]; writes (B, off0, nnz) into DeBagOut.
+    ;; Returns 0 ok, 1 offs_numel < 1, 2 offsets[0] out of range, 3 non-monotonic/out of range.
+    (def de_as_validate_bags ((offs (slice u8)) (req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof DeBagReq)) (< (len out) (sizeof DeBagOut))) (return 1))
+      (let* ((offs_is_i64 i64 (field-get DeBagReq offs_is_i64 req 0))
+             (offs_numel i64 (field-get DeBagReq offs_numel req 0))
+             (ids_numel i64 (field-get DeBagReq ids_numel req 0)))
+        (if (< offs_numel 1) (return 1))
+        (if (u> offs_numel 1152921504606846975) (return 2))
+        (let ((need_b i64 (if (!= offs_is_i64 0) (shl offs_numel 3) (shl offs_numel 2))))
+          (if (or (< ids_numel 0) (< (len offs) need_b)) (return 2))
+          (let* ((b_cnt i64 (- offs_numel 1))
+                 (off0 i64 (if (!= offs_is_i64 0) (load-u64 offs 0) (call-leaf w3_sext32 (load-u32 offs 0)))))
+            (if (or (< off0 0) (> off0 ids_numel)) (return 2))
+            (let ((prev i64 off0) (b i64 1))
+              (while (<= b b_cnt)
+                (let ((cur i64 (if (!= offs_is_i64 0)
+                                 (load-u64 offs (shl b 3))
+                                 (call-leaf w3_sext32 (load-u32 offs (shl b 2))))))
+                  (if (or (< cur prev) (> cur ids_numel)) (return 3))
+                  (set! prev cur))
+                (set! b (+ b 1)))
+              (field-put! DeBagOut b_cnt out 0 b_cnt)
+              (field-put! DeBagOut off0 out 0 off0)
+              (field-put! DeBagOut nnz out 0 (- prev off0))
+              (return 0))))))))
+
+;; DYN_EMB_BWD_ADAGRAD planner, 12-byte/bucket active-row dedup, and policy/verb matchers.
+(def xa-de-ops-b-src ()
+  '(
+    ;; Validates DYN_EMB_BWD_ADAGRAD scalars, dout size, and active-row hash scratch sizing.
+    ;; When req.b_cnt < 0, validates only pre-bag scalar/dout args (0/1/2) to preserve exact error precedence.
+    ;; Returns 0 ok, 1 bad args, 2 bad narrowed args, 3 dout size mismatch, 4 scratch overflow, 5 empty no-op.
+    (def de_as_plan_bwd ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof DeBwdReq)) (< (len out) (sizeof DeBwdPlan))) (return 1))
+      (let* ((is_cuda i64 (field-get DeBwdReq is_cuda req 0))
+             (ddt i64 (field-get DeBwdReq dout_dtype req 0))
+             (dnum i64 (field-get DeBwdReq dout_numel req 0))
+             (mode i64 (field-get DeBwdReq mode req 0))
+             (lr_b i64 (field-get DeBwdReq lr_bits req 0))
+             (eps_b i64 (field-get DeBwdReq eps_bits req 0))
+             (wd_b i64 (field-get DeBwdReq wd_bits req 0))
+             (b_cnt i64 (field-get DeBwdReq b_cnt req 0))
+             (nnz i64 (field-get DeBwdReq nnz req 0))
+             (dim i64 (field-get DeBwdReq dim req 0))
+             (tsize i64 (field-get DeBwdReq table_size req 0)))
+        (if (or (!= is_cuda 0) (!= ddt 0) (and (!= mode 0) (!= mode 1))
+                (= (call-leaf de_f64_in_0_fltmax lr_b) 0)
+                (= (call-leaf de_f64_in_0_fltmax eps_b) 0)
+                (= (bit-and eps_b 9223372036854775807) 0)
+                (= (call-leaf de_f64_in_0_fltmax wd_b) 0))
+          (progn (field-put! DeBwdPlan err_code out 0 1) (return 1)))
+        (let* ((lrf i64 (call-leaf de_f64_to_f32_rne lr_b))
+               (epsf i64 (call-leaf de_f64_to_f32_rne eps_b))
+               (wdf i64 (call-leaf de_f64_to_f32_rne wd_b))
+               (lrm i64 (bit-and lrf 2147483647))
+               (epsm i64 (bit-and epsf 2147483647))
+               (wdm i64 (bit-and wdf 2147483647)))
+          (if (or (>= lrm 2139095040) (and (!= (bit-and lrf 2147483648) 0) (!= lrm 0))
+                  (>= epsm 2139095040) (= epsm 0) (!= (bit-and epsf 2147483648) 0)
+                  (>= wdm 2139095040) (and (!= (bit-and wdf 2147483648) 0) (!= wdm 0)))
+            (progn (field-put! DeBwdPlan err_code out 0 2) (return 2)))
+          (field-put! DeBwdPlan lrf_bits out 0 lrf)
+          (field-put! DeBwdPlan epsf_bits out 0 epsf)
+          (field-put! DeBwdPlan wdf_bits out 0 wdf)
+          (if (< b_cnt 0)
+            (progn (field-put! DeBwdPlan err_code out 0 0) (return 0)))
+          (if (or (< dim 0) (!= (umulh b_cnt dim) 0))
+            (progn (field-put! DeBwdPlan err_code out 0 3) (return 3)))
+          (let ((need i64 (* b_cnt dim)))
+            (if (or (< need 0) (< dnum need))
+              (progn (field-put! DeBwdPlan err_code out 0 3) (return 3)))
+            (if (or (= nnz 0) (= b_cnt 0) (= tsize 0))
+              (progn (field-put! DeBwdPlan err_code out 0 5) (return 5)))
+            (let ((cap_act i64 (if (< nnz tsize) nnz tsize)))
+              (if (or (< cap_act 0) (u> cap_act 536870912) (!= (umulh cap_act dim) 0))
+                (progn (field-put! DeBwdPlan err_code out 0 4) (return 4)))
+              (let ((min_ht i64 (shl cap_act 1))
+                    (ht_cap i64 16))
+                (if (u> min_ht 1073741824)
+                  (progn (field-put! DeBwdPlan err_code out 0 4) (return 4)))
+                (while (u< ht_cap min_ht) (set! ht_cap (shl ht_cap 1)))
+                (field-put! DeBwdPlan err_code out 0 0)
+                (field-put! DeBwdPlan cap_act out 0 cap_act)
+                (field-put! DeBwdPlan ht_cap out 0 ht_cap)
+                (field-put! DeBwdPlan grad_elems out 0 (* cap_act dim))
+                (return 0)))))))
+
+    ;; Deduplicates active row slot sl in split-layout 12 B/bucket scratch ht:
+    ;; ht[0..ht_cap*4) = int32_t ht_sl (memset 0xFF), ht[ht_cap*4..ht_cap*12) = int64_t ht_act.
+    ;; Sets req.is_new to 1 if newly inserted and returns act_idx >= 0, or -1 on error.
+    (def de_as_bwd_dedup_slot ((ht (slice u8 mut)) (active_slots (slice u8 mut)) (req (slice u8 mut))) -> i64
+      (if (or (< (len ht) 0) (< (len active_slots) 0) (< (len req) (sizeof DeDedupReq))) (return -1))
+      (let* ((ht_mask i64 (field-get DeDedupReq ht_mask req 0))
+             (sl i64 (field-get DeDedupReq sl req 0))
+             (n_act i64 (field-get DeDedupReq n_act req 0))
+             (ht_cap i64 (+ ht_mask 1))
+             (act_base i64 (shl ht_cap 2)))
+        (field-put! DeDedupReq is_new req 0 0)
+        (if (or (< ht_mask 0) (> ht_mask 1073741823) (!= (bit-and ht_mask ht_cap) 0)
+                (< sl 0) (>= sl 536870912) (< n_act 0) (u> n_act 1073741823) (< (len ht) (* ht_cap 12)))
+          (return -1))
+        (let ((h i64 (bit-and (call-leaf de_as_hash64 sl) ht_mask))
+              (probes i64 0))
+          (while (<= probes ht_mask)
+            (let ((cur i64 (call-leaf w3_sext32 (load-u32 ht (shl h 2)))))
+              (if (= cur sl) (return (load-u64 ht (+ act_base (shl h 3)))))
+              (if (< cur 0)
+                (progn
+                  (if (< (len active_slots) (shl (+ n_act 1) 2)) (return -1))
+                  (put-u32! ht (shl h 2) (bit-and sl 4294967295))
+                  (put-u64! ht (+ act_base (shl h 3)) n_act)
+                  (put-u32! active_slots (shl n_act 2) (bit-and sl 4294967295))
+                  (field-put! DeDedupReq is_new req 0 1)
+                  (return n_act))))
+            (set! h (bit-and (+ h 1) ht_mask))
+            (set! probes (+ probes 1)))
+          (return -1))))
+
+    ;; Parses eviction policy token: "lru" -> 0, "lfu" -> 1, else -1.
+    (def de_as_parse_policy ((s (slice u8))) -> i64
+      (if (!= (len s) 3) (return -1))
+      (if (and (= (at s 0) 108) (= (at s 1) 114) (= (at s 2) 117)) (return 0))
+      (if (and (= (at s 0) 108) (= (at s 1) 102) (= (at s 2) 117)) (return 1))
+      (return -1))
+
+    ;; Classifies DYN_EMB_* verb: 0 not DYN_EMB_, 1=CREATE 2=LOOKUP 3=BWD_ADAGRAD 4=STATS 5=EXPORT 6=IMPORT 7=FREE, -1 unknown.
+    (def de_as_match_verb ((verb (slice u8))) -> i64
+      (let ((n i64 (len verb)))
+        (if (< n 8) (return 0))
+        (if (!= (load-u64 verb 0) 6864133742413109572) (return 0))
+        (let ((rem i64 (- n 8)))
+          (if (= rem 4)
+            (return (if (= (load-u32 verb 8) 1162170950) 7 -1)))
+          (if (= rem 5)
+            (return (if (and (= (load-u32 verb 8) 1413567571) (= (at verb 12) 83)) 4 -1)))
+          (if (= rem 6)
+            (let ((w0 i64 (load-u32 verb 8)) (w1 i64 (load-u16 verb 12)))
+              (if (and (= w0 1095062083) (= w1 17748)) (return 1))
+              (if (and (= w0 1263488844) (= w1 20565)) (return 2))
+              (if (and (= w0 1330665541) (= w1 21586)) (return 5))
+              (if (and (= w0 1330662729) (= w1 21586)) (return 6))
+              (return -1)))
+          (if (= rem 11)
+            (return (if (and (= (load-u64 verb 8) 5134460097740953410)
+                             (= (load-u16 verb 16) 16722) (= (at verb 18) 68))
+                      3 -1)))
+          (return -1))))))
