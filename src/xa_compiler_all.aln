@@ -63482,6 +63482,8 @@
      (let ((op (car x)))
        (cond
          ((and (eq op 'len) (xa-air-rt-s-form-p x 2)) (cons 'i64 (nth 1 (xa-air-rt-s-slice (nth 1 x) env))))
+         ((and (eq op 'slice-null?) (xa-air-rt-s-form-p x 2))
+          (cons 'bool (list '== (nth 3 (xa-air-rt-s-slice (nth 1 x) env)) 0)))
          ((and (eq op 'ptr-null?) (xa-air-rt-s-form-p x 2))
           (cons 'bool (list '== (nth 3 (xa-air-rt-s-ptr (nth 1 x) env)) 0)))
          ((and (eq op 'ptr-addr) (xa-air-rt-s-form-p x 2))
@@ -64416,7 +64418,7 @@
               ((and (or (eq hd 'field-get) (eq hd 'field-put!)) (fx>= (xa-list-len f) 4)
                     (or (eq (nth 1 f) v) (eq (nth 2 f) v) (eq (nth 3 f) v)))
                nil)
-              ((and (xa-air-rt-in-list-p hd '(sizeof offsetof len ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
+              ((and (xa-air-rt-in-list-p hd '(sizeof offsetof len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
                                               ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
                                               put! put-u8! put-u16! put-u32! put-u64! put-i64!
                                               ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
@@ -64432,7 +64434,7 @@
   (cond
     ((or (eq hd 'field-get) (eq hd 'field-put!)) 4)
     ((eq hd 'set!) 2)
-    ((xa-air-rt-in-list-p hd '(len ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
+    ((xa-air-rt-in-list-p hd '(len slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
                                ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
                                put! put-u8! put-u16! put-u32! put-u64! put-i64!
                                ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
@@ -64622,7 +64624,7 @@
        (if (and (symbolp hd)
                 (xa-air-rt-in-list-p hd '(+ - * umulh mulh bit-and bit-or bit-xor shl shr sar ctz clz popcnt
                                           popcnt-swar bswap64 neg bit-not = != < <= > >= u< u<= u> u>= and or not if
-                                          len at at-unchecked load-u16 load-u32 load-u64 field-get sizeof offsetof)))
+                                          len slice-null? at at-unchecked load-u16 load-u32 load-u64 field-get sizeof offsetof)))
          (xa-air-rt-s-ro-small-p (xa-append-fast (cdr (car wl)) (cdr wl)) (fx- lim 1))
          nil)))))
 ;; True when every `(name ty init)` binding in `bs` does not shadow `iv` and has a pure `init` within `lim` nodes.
