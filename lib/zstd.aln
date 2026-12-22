@@ -569,10 +569,13 @@
       0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
       0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
 
+  ;; Unboxed `u64 -> i64` conversion under `< 2^60` mask (`0` runtime checks).
+  (defmacro u64-fx (x mask)
+    `(let ((z# (u64-and ,x ,mask))) (if (fixnump z#) z# 0)))
+
   ;; Zero-check raw bounded fixnum load (`mask < 2^60` proves `fixnump`, avoiding `imul $8; jo` & keeping `__pwf`).
   (defmacro tab-u59 (tab idx mask)
-    `(let ((z# (u64-and (u64 (i64-vec-ref ,tab ,idx)) ,mask)))
-       (if (fixnump z#) z# 0)))
+    `(u64-fx (u64 (i64-vec-ref ,tab ,idx)) ,mask))
 
   ;; Strips temporary upper-bit cursors from `tab[0..clen)` after `cb-id == 4` `ML` `lg == 9` build (4x-unrolled PWF leaf).
   (def- clear-lo-hi40 ((tab (!i64-vec 1280)) (i i64) (clen i64)) -> (!i64-vec 1280)
@@ -618,10 +621,23 @@
                  (prep-lg9-disj fscr cfg (fx+ i 1) (if neg? (fx- top 1) top) (fx+ acc v)
                                 (i64-vec-set t1 idx sv)))))))))
 
-  ;; Zero-branch `rcnt == 0` (`top1 == 512`) 4x-unrolled PWF spreader for `lg == 9` (`cfg = coff|clen<<8|o7<<16`).
+  ;; Zero-branch `rcnt == 0` (`top1 == 512`) 8x-unrolled PWF spreader for `lg == 9` (`cfg = coff|clen<<8|o7<<16`).
   (def- spread-lg9-dense ((fscr (&i32-vec 320)) (i i64) (n i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 255)) (o7 (fxand (fxshr cfg 16) 768)))
       (cond
+        ((fx>= n 8)
+         (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511))
+                (p2 (fxand (fx+ p1 323) 511)) (p3 (fxand (fx+ p2 323) 511))
+                (p4 (fxand (fx+ p3 323) 511)) (p5 (fxand (fx+ p4 323) 511))
+                (p6 (fxand (fx+ p5 323) 511)) (p7 (fxand (fx+ p6 323) 511))
+                ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ o7 p0) i))
+                ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ o7 p1) i))
+                ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ o7 p2) i))
+                ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ o7 p3) i))
+                ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ o7 p4) i))
+                ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ o7 p5) i))
+                ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ o7 p6) i)))
+           (spread-lg9-dense fscr i (fx- n 8) (fxand (fx+ p7 323) 511) cfg (i64-vec-set t7 (fx+ o7 p7) i))))
         ((fx>= n 4)
          (let* ((p0 (fxand pos 511)) (p1 (fxand (fx+ p0 323) 511))
                 (p2 (fxand (fx+ p1 323) 511)) (p3 (fxand (fx+ p2 323) 511))
@@ -663,62 +679,53 @@
         (let ((j (fx+ i 1)))
           (if (fx>= j clen) tab (spread-lg9 fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) pos cfg tab))))))
 
-  ;; Processes 4 consecutive `lg == 9` entries at `i0` using `dlut` (`sc = nu | (code40 << 10)`).
-  (defmacro trans-lg9-quad! (tab i0 cb dlut m50)
-    `(let* ((b# ,i0) (c# ,cb) (d# ,dlut) (m# ,m50)
+  ;; Zero-spill unboxed-`u64` 2-wide `lg == 9` transition pair (`0` tag shifts, `0` stack spills, `0` inner `cb` checks).
+  (defmacro trans-lg9-pair! (tab i0 cb dlut m59)
+    `(let* ((b# ,i0) (c# ,cb) (d# ,dlut)
             (cs0# (fx+ c# (fxand (tab-u59 ,tab b# 63) 63)))
             (cs1# (fx+ c# (fxand (tab-u59 ,tab (fx+ b# 1) 63) 63)))
-            (cs2# (fx+ c# (fxand (tab-u59 ,tab (fx+ b# 2) 63) 63)))
-            (cs3# (fx+ c# (fxand (tab-u59 ,tab (fx+ b# 3) 63) 63)))
-            (sc0# (tab-u59 ,tab cs0# m#)) ((t1# (!i64-vec 1280)) (i64-vec-set ,tab cs0# (fx+ sc0# 1)))
-            (sc1# (tab-u59 t1# cs1# m#)) ((t2# (!i64-vec 1280)) (i64-vec-set t1# cs1# (fx+ sc1# 1)))
-            (sc2# (tab-u59 t2# cs2# m#)) ((t3# (!i64-vec 1280)) (i64-vec-set t2# cs2# (fx+ sc2# 1)))
-            (sc3# (tab-u59 t3# cs3# m#)) ((t4# (!i64-vec 1280)) (i64-vec-set t3# cs3# (fx+ sc3# 1)))
-            (v0# (fx+ (fxshr sc0# 10) (vec-ref d# (fxand sc0# 1023))))
-            (v1# (fx+ (fxshr sc1# 10) (vec-ref d# (fxand sc1# 1023))))
-            (v2# (fx+ (fxshr sc2# 10) (vec-ref d# (fxand sc2# 1023))))
-            (v3# (fx+ (fxshr sc3# 10) (vec-ref d# (fxand sc3# 1023))))
-            ((t5# (!i64-vec 1280)) (i64-vec-set t4# b# v0#))
-            ((t6# (!i64-vec 1280)) (i64-vec-set t5# (fx+ b# 1) v1#))
-            ((t7# (!i64-vec 1280)) (i64-vec-set t6# (fx+ b# 2) v2#)))
-       (i64-vec-set t7# (fx+ b# 3) v3#)))
+            (sc0# (u64 (i64-vec-ref ,tab cs0#)))
+            ((t1# (!i64-vec 1280)) (i64-vec-set ,tab cs0# (u64-fx (u64+ sc0# 1) ,m59)))
+            (sc1# (u64 (i64-vec-ref t1# cs1#)))
+            ((t2# (!i64-vec 1280)) (i64-vec-set t1# cs1# (u64-fx (u64+ sc1# 1) ,m59)))
+            (v0# (u64-fx (u64+ (u64-shr sc0# 10) (u64 (vec-ref d# (fxand (u64-fx sc0# 1023) 1023)))) ,m59))
+            (v1# (u64-fx (u64+ (u64-shr sc1# 10) (u64 (vec-ref d# (fxand (u64-fx sc1# 1023) 1023)))) ,m59))
+            ((t3# (!i64-vec 1280)) (i64-vec-set t2# b# v0#)))
+       (i64-vec-set t3# (fx+ b# 1) v1#)))
 
-  ;; 8-per-step (`64` iters) pipelined `lg == 9` transition builder (`0` bitscans, `0` calls).
-  (def- trans-lg9-disj ((pos i64) (o7 i64) (cb i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
-    (if (or (fx>= pos 512) (fx< cb 0) (fx> cb 1216))
+  ;; 8-per-step (`64` iters) zero-spill `lg == 9` transition builder (`cbo = cb - 448` in `{0, 256, 768}`).
+  (def- trans-lg9-disj ((pos i64) (o7 i64) (cbo i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (if (fx>= pos 512)
       tab
-      (let* ((dlut (fse-fast-lut)) (i0 (fx+ (fxand o7 768) (fxand pos 504))) (m50 1125899906842623)
-             ((ta (!i64-vec 1280)) (trans-lg9-quad! tab i0 cb dlut m50)))
-        (trans-lg9-disj (fx+ pos 8) o7 cb (trans-lg9-quad! ta (fx+ i0 4) cb dlut m50)))))
+      (let* ((dlut (fse-fast-lut)) (cb (fx+ 448 (fxand cbo 768)))
+             (i0 (fx+ (fxand o7 768) (fxand pos 504))) (m59 576460752303423487)
+             ((ta (!i64-vec 1280)) (trans-lg9-pair! tab i0 cb dlut m59))
+             ((tb (!i64-vec 1280)) (trans-lg9-pair! ta (fx+ i0 2) cb dlut m59))
+             ((tc (!i64-vec 1280)) (trans-lg9-pair! tb (fx+ i0 4) cb dlut m59)))
+        (trans-lg9-disj (fx+ pos 8) o7 cbo (trans-lg9-pair! tc (fx+ i0 6) cb dlut m59)))))
 
-  ;; Processes 4 consecutive `ML` `lg == 9` entries at `i0` storing cursors in bits `40..49` of `tab[0..53)`.
-  (defmacro trans-ml-quad! (tab i0 lut p40 m50)
-    `(let* ((b# ,i0) (l# ,lut) (p# ,p40) (m# ,m50)
+  ;; Zero-spill unboxed-`u64` 2-wide `ML` `lg == 9` transition pair storing cursors in `hi40` of `tab[0..53)`.
+  (defmacro trans-ml-pair! (tab i0 lut p40 m59)
+    `(let* ((b# ,i0) (l# ,lut) (p# ,p40)
             (s0# (fxand (tab-u59 ,tab b# 63) 63))
             (s1# (fxand (tab-u59 ,tab (fx+ b# 1) 63) 63))
-            (s2# (fxand (tab-u59 ,tab (fx+ b# 2) 63) 63))
-            (s3# (fxand (tab-u59 ,tab (fx+ b# 3) 63) 63))
-            (r0# (tab-u59 ,tab s0# m#)) ((t1# (!i64-vec 1280)) (i64-vec-set ,tab s0# (fx+ r0# p#)))
-            (r1# (tab-u59 t1# s1# m#)) ((t2# (!i64-vec 1280)) (i64-vec-set t1# s1# (fx+ r1# p#)))
-            (r2# (tab-u59 t2# s2# m#)) ((t3# (!i64-vec 1280)) (i64-vec-set t2# s2# (fx+ r2# p#)))
-            (r3# (tab-u59 t3# s3# m#)) ((t4# (!i64-vec 1280)) (i64-vec-set t3# s3# (fx+ r3# p#)))
-            (v0# (fx+ (vec-ref l# (fxand (fx+ 1600 s0#) 2047)) (vec-ref l# (fxand (fxshr r0# 40) 1023))))
-            (v1# (fx+ (vec-ref l# (fxand (fx+ 1600 s1#) 2047)) (vec-ref l# (fxand (fxshr r1# 40) 1023))))
-            (v2# (fx+ (vec-ref l# (fxand (fx+ 1600 s2#) 2047)) (vec-ref l# (fxand (fxshr r2# 40) 1023))))
-            (v3# (fx+ (vec-ref l# (fxand (fx+ 1600 s3#) 2047)) (vec-ref l# (fxand (fxshr r3# 40) 1023))))
-            ((t5# (!i64-vec 1280)) (i64-vec-set t4# b# v0#))
-            ((t6# (!i64-vec 1280)) (i64-vec-set t5# (fx+ b# 1) v1#))
-            ((t7# (!i64-vec 1280)) (i64-vec-set t6# (fx+ b# 2) v2#)))
-       (i64-vec-set t7# (fx+ b# 3) v3#)))
+            (r0# (u64 (i64-vec-ref ,tab s0#))) ((t1# (!i64-vec 1280)) (i64-vec-set ,tab s0# (u64-fx (u64+ r0# p#) ,m59)))
+            (r1# (u64 (i64-vec-ref t1# s1#))) ((t2# (!i64-vec 1280)) (i64-vec-set t1# s1# (u64-fx (u64+ r1# p#) ,m59)))
+            (v0# (fx+ (vec-ref l# (fxand (fx+ 1600 s0#) 2047)) (vec-ref l# (fxand (u64-fx (u64-shr r0# 40) 1023) 1023))))
+            (v1# (fx+ (vec-ref l# (fxand (fx+ 1600 s1#) 2047)) (vec-ref l# (fxand (u64-fx (u64-shr r1# 40) 1023) 1023))))
+            ((t3# (!i64-vec 1280)) (i64-vec-set t2# b# v0#)))
+       (i64-vec-set t3# (fx+ b# 1) v1#)))
 
-  ;; 8-per-step (`64` iters) pipelined `ML` `lg == 9` (`off = 768`) decorator (`0` bitscans, `0` calls).
+  ;; 8-per-step (`64` iters) zero-spill `ML` `lg == 9` (`off = 768`) decorator (`0` bitscans, `0` calls).
   (def- trans-ml-lg9-hi40 ((pos i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (if (fx>= pos 512)
       tab
       (let* ((lut (fse-fast-lut)) (i0 (fx+ 768 (fxand pos 504)))
-             (p40 1099511627776) (m50 1125899906842623)
-             ((ta (!i64-vec 1280)) (trans-ml-quad! tab i0 lut p40 m50)))
-        (trans-ml-lg9-hi40 (fx+ pos 8) (trans-ml-quad! ta (fx+ i0 4) lut p40 m50)))))
+             (p40 (u64 1099511627776)) (m59 576460752303423487)
+             ((ta (!i64-vec 1280)) (trans-ml-pair! tab i0 lut p40 m59))
+             ((tb (!i64-vec 1280)) (trans-ml-pair! ta (fx+ i0 2) lut p40 m59))
+             ((tc (!i64-vec 1280)) (trans-ml-pair! tb (fx+ i0 4) lut p40 m59)))
+        (trans-ml-lg9-hi40 (fx+ pos 8) (trans-ml-pair! tc (fx+ i0 6) lut p40 m59)))))
 
   ;; Builds an `lg == 9` LL (`kind=0, off=0`) or ML (`kind=2, off=768`) FSE table using disjoint `cb-id` (`1..4`).
   (def build-len-lg9-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (kind i64) (off i64) (cb-id i64)
@@ -745,29 +752,50 @@
                       (spread-lg9 fscr 0 n0 0 (fxor coff (fxor (fxshl clen 8) (fxor (fxshl top1 16) (fxshl off 28)))) t1))))
               (if (fx= cb-id 4)
                 (clear-lo-hi40 (trans-ml-lg9-hi40 0 t2) 0 clen)
-                (trans-lg9-disj 0 off cb t2))))))))
+                (trans-lg9-disj 0 off (fx- cb 448) t2))))))))
 
-  ;; Fused single-pass `valid + rare + seed` over `fscr[coff..coff+clen)` for `OF` `lg == 8` (`cfg = coff|clen<<8|top1<<16`).
+  ;; Fused single-pass `valid + rare + seed` over `fscr[coff..coff+clen)` chaining into `spread-off-lg8* -> trans-off-lg8`.
   (def- prep-off-lg8 ((fscr (&i32-vec 320)) (cfg i64) (i i64) (top i64) (acc i64)
                       (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 63)) (top1 (fxshr cfg 16)))
       (if (fx>= i clen)
-        (i64-vec-set tab 512 (if (and (fx= acc 256) (fx= (fx+ top 1) top1)) 0 -1))
+        (if (not (and (fx= acc 256) (fx= (fx+ top 1) top1)))
+          (i64-vec-set tab 512 0)
+          (let* (((t0 (!i64-vec 1280)) (i64-vec-set tab 512 0))
+                 (n0 (i32-vec-ref fscr (fxand coff 255)))
+                 ((t2 (!i64-vec 1280))
+                  (if (fx= top1 256)
+                    (spread-off-lg8-dense fscr 0 n0 0 (fxor coff (fxshl clen 8)) t0)
+                    (spread-off-lg8 fscr 0 n0 0 cfg t0))))
+            (trans-off-lg8 0 t2)))
         (let ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255))))
           (if (or (fx< c -1) (fx> c 256) (and (fx= c -1) (fx< top top1)))
-            (i64-vec-set tab 512 -1)
+            (i64-vec-set tab 512 0)
             (let* ((neg? (fx= c -1))
                    (v (if neg? 1 (fxand c 511)))
                    ((t1 (!i64-vec 1280)) (if neg? (i64-vec-set tab (fx+ 512 (fxand top 255)) i) tab))
                    (k (fxand i 31))
-                   (sv (fxor (fxshl (fxor k (fxshl 262144 k)) 9) v)))
+                   (sv (fxor (u64-fx (u64-shl (u64-or (u64 k) (u64-shl (u64 262144) (u64 k))) 9) 576460752303423487) v)))
               (prep-off-lg8 fscr cfg (fx+ i 1) (if neg? (fx- top 1) top) (fx+ acc v)
                             (i64-vec-set t1 (fx+ 1216 k) sv))))))))
 
-  ;; Zero-branch `rcnt == 0` (`top1 == 256`) 4x-unrolled PWF spreader for `OF` `lg == 8` (`cfg = coff|clen<<8`).
+  ;; Zero-branch `rcnt == 0` (`top1 == 256`) 8x-unrolled PWF spreader for `OF` `lg == 8` (`cfg = coff|clen<<8`).
   (def- spread-off-lg8-dense ((fscr (&i32-vec 320)) (i i64) (n i64) (pos i64) (cfg i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 255)))
       (cond
+        ((fx>= n 8)
+         (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255))
+                (p2 (fxand (fx+ p1 163) 255)) (p3 (fxand (fx+ p2 163) 255))
+                (p4 (fxand (fx+ p3 163) 255)) (p5 (fxand (fx+ p4 163) 255))
+                (p6 (fxand (fx+ p5 163) 255)) (p7 (fxand (fx+ p6 163) 255))
+                ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ 512 p0) i))
+                ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ 512 p1) i))
+                ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ 512 p2) i))
+                ((t4 (!i64-vec 1280)) (i64-vec-set t3 (fx+ 512 p3) i))
+                ((t5 (!i64-vec 1280)) (i64-vec-set t4 (fx+ 512 p4) i))
+                ((t6 (!i64-vec 1280)) (i64-vec-set t5 (fx+ 512 p5) i))
+                ((t7 (!i64-vec 1280)) (i64-vec-set t6 (fx+ 512 p6) i)))
+           (spread-off-lg8-dense fscr i (fx- n 8) (fxand (fx+ p7 163) 255) cfg (i64-vec-set t7 (fx+ 512 p7) i))))
         ((fx>= n 4)
          (let* ((p0 (fxand pos 255)) (p1 (fxand (fx+ p0 163) 255))
                 (p2 (fxand (fx+ p1 163) 255)) (p3 (fxand (fx+ p2 163) 255))
@@ -808,33 +836,27 @@
         (let ((j (fx+ i 1)))
           (if (fx>= j clen) tab (spread-off-lg8 fscr j (i32-vec-ref fscr (fxand (fx+ coff j) 255)) pos cfg tab))))))
 
-  ;; Processes 4 consecutive `OF` `lg == 8` entries at `i0` (`sc = nu | (off_code << 9)`).
-  (defmacro trans-off-quad! (tab i0 olut m59)
-    `(let* ((b# ,i0) (l# ,olut) (m# ,m59)
+  ;; Zero-spill unboxed-`u64` 2-wide `OF` `lg == 8` transition pair (`sc = nu | (off_code << 9)`, `0` spills).
+  (defmacro trans-off-pair! (tab i0 olut m59)
+    `(let* ((b# ,i0) (l# ,olut)
             (cs0# (fx+ 1216 (fxand (tab-u59 ,tab b# 31) 31)))
             (cs1# (fx+ 1216 (fxand (tab-u59 ,tab (fx+ b# 1) 31) 31)))
-            (cs2# (fx+ 1216 (fxand (tab-u59 ,tab (fx+ b# 2) 31) 31)))
-            (cs3# (fx+ 1216 (fxand (tab-u59 ,tab (fx+ b# 3) 31) 31)))
-            (sc0# (tab-u59 ,tab cs0# m#)) ((t1# (!i64-vec 1280)) (i64-vec-set ,tab cs0# (fx+ sc0# 1)))
-            (sc1# (tab-u59 t1# cs1# m#)) ((t2# (!i64-vec 1280)) (i64-vec-set t1# cs1# (fx+ sc1# 1)))
-            (sc2# (tab-u59 t2# cs2# m#)) ((t3# (!i64-vec 1280)) (i64-vec-set t2# cs2# (fx+ sc2# 1)))
-            (sc3# (tab-u59 t3# cs3# m#)) ((t4# (!i64-vec 1280)) (i64-vec-set t3# cs3# (fx+ sc3# 1)))
-            (v0# (fx+ (fxshr sc0# 9) (vec-ref l# (fxand (fx+ 1024 (fxand sc0# 511)) 2047))))
-            (v1# (fx+ (fxshr sc1# 9) (vec-ref l# (fxand (fx+ 1024 (fxand sc1# 511)) 2047))))
-            (v2# (fx+ (fxshr sc2# 9) (vec-ref l# (fxand (fx+ 1024 (fxand sc2# 511)) 2047))))
-            (v3# (fx+ (fxshr sc3# 9) (vec-ref l# (fxand (fx+ 1024 (fxand sc3# 511)) 2047))))
-            ((t5# (!i64-vec 1280)) (i64-vec-set t4# b# v0#))
-            ((t6# (!i64-vec 1280)) (i64-vec-set t5# (fx+ b# 1) v1#))
-            ((t7# (!i64-vec 1280)) (i64-vec-set t6# (fx+ b# 2) v2#)))
-       (i64-vec-set t7# (fx+ b# 3) v3#)))
+            (sc0# (u64 (i64-vec-ref ,tab cs0#))) ((t1# (!i64-vec 1280)) (i64-vec-set ,tab cs0# (u64-fx (u64+ sc0# 1) ,m59)))
+            (sc1# (u64 (i64-vec-ref t1# cs1#))) ((t2# (!i64-vec 1280)) (i64-vec-set t1# cs1# (u64-fx (u64+ sc1# 1) ,m59)))
+            (v0# (u64-fx (u64+ (u64-shr sc0# 9) (u64 (vec-ref l# (fxand (fx+ 1024 (u64-fx sc0# 511)) 2047)))) ,m59))
+            (v1# (u64-fx (u64+ (u64-shr sc1# 9) (u64 (vec-ref l# (fxand (fx+ 1024 (u64-fx sc1# 511)) 2047)))) ,m59))
+            ((t3# (!i64-vec 1280)) (i64-vec-set t2# b# v0#)))
+       (i64-vec-set t3# (fx+ b# 1) v1#)))
 
-  ;; 8-per-step (`32` iters) pipelined `OF` `lg == 8` (`off = 512, size = 256`) decorator (`0` bitscans, `0` calls).
+  ;; 8-per-step (`32` iters) zero-spill `OF` `lg == 8` (`off = 512, size = 256`) decorator (`0` bitscans, `0` calls).
   (def- trans-off-lg8 ((pos i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (if (fx>= pos 256)
       tab
       (let* ((olut (fse-fast-lut)) (i0 (fx+ 512 (fxand pos 248))) (m59 576460752303423487)
-             ((ta (!i64-vec 1280)) (trans-off-quad! tab i0 olut m59)))
-        (trans-off-lg8 (fx+ pos 8) (trans-off-quad! ta (fx+ i0 4) olut m59)))))
+             ((ta (!i64-vec 1280)) (trans-off-pair! tab i0 olut m59))
+             ((tb (!i64-vec 1280)) (trans-off-pair! ta (fx+ i0 2) olut m59))
+             ((tc (!i64-vec 1280)) (trans-off-pair! tb (fx+ i0 4) olut m59)))
+        (trans-off-lg8 (fx+ pos 8) (trans-off-pair! tc (fx+ i0 6) olut m59)))))
 
   ;; Builds an `OF` `lg == 8` (`off = 512, size = 256`) FSE table using disjoint `tab[1216..1248)` (`m2 != 3` or `ml_lg <= 8`).
   (def build-off-lg8-disj ((fscr (&i32-vec 320)) (coff i64) (meta i64) (dst (!i64-vec 1280))) -> (!i64-vec 1280)
@@ -842,16 +864,8 @@
       (if (or (fx< coff 0) (fx> (fx+ coff clen) 256) (fx< clen 1) (fx> clen 32) (fx< rcnt 0) (fx> rcnt clen))
         dst
         (let* ((top1 (fx- 256 rcnt))
-               (cfg (fxor coff (fxor (fxshl clen 8) (fxshl top1 16))))
-               ((t1 (!i64-vec 1280)) (prep-off-lg8 fscr cfg 0 255 0 dst)))
-          (if (fx< (i64-vec-ref t1 512) 0)
-            (i64-vec-set t1 512 0)
-            (let* ((n0 (i32-vec-ref fscr (fxand coff 255)))
-                   ((t2 (!i64-vec 1280))
-                    (if (fx= rcnt 0)
-                      (spread-off-lg8-dense fscr 0 n0 0 (fxor coff (fxshl clen 8)) t1)
-                      (spread-off-lg8 fscr 0 n0 0 cfg t1))))
-              (trans-off-lg8 0 t2)))))))
+               (cfg (fxor coff (fxor (fxshl clen 8) (fxshl top1 16)))))
+          (prep-off-lg8 fscr cfg 0 255 0 dst)))))
 
   ;; Returns an empty `Dictionary` (`dict-id = 0`) for dictionary-free workspace callers.
   (def empty-dictionary () -> Dictionary
