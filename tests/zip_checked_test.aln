@@ -1,0 +1,387 @@
+;;; tests/zip_checked_test.aln -- PKZIP / ZIP64 / Zip-Slip (CVE-2018-1002200) /
+;;; Android APK Janus (CVE-2017-13156) / Overlapping-Entry & Ratio Zip-Bomb Anti-CVE
+;;; test suite covering all 14 error codes (-1..-14), ZIP64, Data Descriptors,
+;;; symlink/special-mode blocking, encode-validate round-trips, and 0 B GC delta
+;;; (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import zip_checked :as z)
+
+;; Copy ASCII string bytes into `b[o..]`.
+(def- put-str-loop ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) b (put-str-loop (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
+
+;; Build a `u8-vec` from an ASCII string.
+(def- u8s ((s str)) -> u8-vec
+  (put-str-loop (u8-vec-make (len s) 0) 0 s 0))
+
+;; Copy `n` bytes from `src[0..n)` into `dst[0..n)`.
+(def- clone-loop ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-loop src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+;; Copy `n` bytes from `src[sp..sp+n)` into `dst[dp..dp+n)`.
+(def- blit-loop ((src u8-vec) (sp i64) (dst !u8-vec) (dp i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (blit-loop src sp (u8-vec-set dst (fx+ dp i) (u8-vec-ref src (fx+ sp i))) dp (fx+ i 1) n)))
+
+;; Allocate a mutable copy of `b`.
+(def- clone ((b u8-vec)) -> !u8-vec
+  (clone-loop b (u8-vec-make (u8-vec-len b) 0) 0 (u8-vec-len b)))
+
+;; Byte-for-byte equality loop over `u8-vec`.
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff two `u8-vec` values have identical length and bytes.
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; Write little-endian u16 into `!u8-vec`.
+(def- wr16 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b o (fxand v 255)) (fx+ o 1) (fxand (fxshr v 8) 255)))
+
+;; Write little-endian u32 into `!u8-vec`.
+(def- wr32 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (wr16 (wr16 b o (fxand v 65535)) (fx+ o 2) (fxand (fxshr v 16) 65535)))
+
+;; Write little-endian u64 (within 61-bit fixnum) into `!u8-vec`.
+(def- wr64 ((b !u8-vec) (o i64) (v i64)) -> !u8-vec
+  (wr32 (wr32 b o (fxand v 4294967295)) (fx+ o 4) (fxand (fxshr v 32) 4294967295)))
+
+;; Encode a minimal single-file STORED ZIP archive using `zip-encode-single-file-archive-into`.
+(def- mk-zip ((name str) (data str)) -> u8-vec
+  (let* ((nb (u8s name))
+         (db (u8s data))
+         (sz (z/zip-single-file-archive-size (len name) (len data))))
+    (z/zip-encode-single-file-archive-into nb 0 (len name) db 0 (len data) -1
+                                           (u8-vec-make sz 0) 0)))
+
+;; Build a 22-byte empty ZIP archive with optional EOCD comment.
+(def- mk-empty-zip ((comment str)) -> u8-vec
+  (let* ((cl (len comment))
+         ((b0 !u8-vec) (wr32 (u8-vec-make (fx+ 22 cl) 0) 0 101010256))
+         ((b1 !u8-vec) (wr16 b0 20 cl)))
+    (put-str-loop b1 22 comment 0)))
+
+;; Build a valid two-entry STORED ZIP archive (`a.txt`="abc", `b.txt`="defgh").
+(def- mk-two-entry-zip () -> u8-vec
+  (let* ((n1 (u8s "a.txt")) (d1 (u8s "abc")) (c1 (z/zip-crc32 d1 0 3))
+         (n2 (u8s "b.txt")) (d2 (u8s "defgh")) (c2 (z/zip-crc32 d2 0 5))
+         ;; LFH1=38 (off 0), LFH2=40 (off 38), CD1=51 (off 78), CD2=51 (off 129), EOCD=22 (off 180)
+         ((b0 !u8-vec) (z/zip-encode-stored-entry-into n1 0 5 d1 0 3 c1 (u8-vec-make 202 0) 0))
+         ((b1 !u8-vec) (z/zip-encode-stored-entry-into n2 0 5 d2 0 5 c2 b0 38))
+         ;; CD1 at 78
+         ((b2 !u8-vec) (wr32 (wr16 (wr16 (wr32 b1 78 33639248) 82 788) 84 20) 94 c1))
+         ((b3 !u8-vec) (wr32 (wr16 (wr32 (wr32 b2 98 3) 102 3) 106 5) 116 2175008768))
+         ((b4 !u8-vec) (put-str-loop (wr32 b3 120 0) 124 "a.txt" 0))
+         ;; CD2 at 129
+         ((b5 !u8-vec) (wr32 (wr16 (wr16 (wr32 b4 129 33639248) 133 788) 135 20) 145 c2))
+         ((b6 !u8-vec) (wr32 (wr16 (wr32 (wr32 b5 149 5) 153 5) 157 5) 167 2175008768))
+         ((b7 !u8-vec) (put-str-loop (wr32 b6 171 38) 175 "b.txt" 0))
+         ;; EOCD at 180
+         ((b8 !u8-vec) (wr32 (wr16 (wr16 (wr32 b7 180 101010256) 188 2) 190 2) 192 102)))
+    (wr32 b8 196 78)))
+
+;; Build a valid ZIP64 single-file archive (EOCD sentinels + Z64 EOCD + Z64 Locator + Z64 extra 0x0001).
+(def- mk-zip64 () -> u8-vec
+  (let* ((d (u8s "hello")) (crc (z/zip-crc32 d 0 5))
+         ;; LFH at 0: 30 + name(5="z.txt") + extra(20: id=1, sz=16, uncomp=5, comp=5) + data(5) = 60 B
+         ;; CD at 60: 46 + name(5) + extra(28: id=1, sz=24, uncomp=5, comp=5, off=0) = 79 B
+         ;; Z64 EOCD at 139: 56 B (rec_size=44), Z64 Loc at 195: 20 B, EOCD at 215: 22 B -> total 237 B
+         ((b0 !u8-vec) (wr32 (wr16 (wr32 (u8-vec-make 237 0) 0 67324752) 4 45) 14 crc))
+         ((b1 !u8-vec) (wr16 (wr16 (wr32 (wr32 b0 18 4294967295) 22 4294967295) 26 5) 28 20))
+         ((b2 !u8-vec) (put-str-loop b1 30 "z.txt" 0))
+         ((b3 !u8-vec) (wr64 (wr64 (wr16 (wr16 b2 35 1) 37 16) 39 5) 47 5))
+         ((b4 !u8-vec) (put-str-loop b3 55 "hello" 0))
+         ;; CD at 60
+         ((b5 !u8-vec) (wr32 (wr16 (wr16 (wr32 b4 60 33639248) 64 788) 66 45) 76 crc))
+         ((b6 !u8-vec) (wr16 (wr16 (wr32 (wr32 b5 80 4294967295) 84 4294967295) 88 5) 90 28))
+         ((b7 !u8-vec) (put-str-loop (wr32 b6 102 4294967295) 106 "z.txt" 0))
+         ((b8 !u8-vec) (wr64 (wr64 (wr64 (wr16 (wr16 b7 111 1) 113 24) 115 5) 123 5) 131 0))
+         ;; Z64 EOCD at 139
+         ((b9 !u8-vec) (wr64 (wr32 b8 139 101075792) 143 44))
+         ((ba !u8-vec) (wr64 (wr64 (wr64 (wr64 b9 163 1) 171 1) 179 79) 187 60))
+         ;; Z64 Locator at 195
+         ((bb !u8-vec) (wr32 (wr64 (wr32 ba 195 117853008) 203 139) 211 1))
+         ;; EOCD at 215 with sentinels
+         ((bc !u8-vec) (wr32 (wr32 (wr16 (wr16 (wr32 bb 215 101010256) 223 65535) 225 65535) 227 4294967295)
+                             231 4294967295)))
+    bc))
+
+;; Build a valid single-file archive with GPBF bit 3 Data Descriptor (signed if `with-sig`, else 12 B raw).
+(def- mk-dd-zip ((with-sig bool)) -> u8-vec
+  (let* ((d (u8s "hello")) (crc (z/zip-crc32 d 0 5))
+         (ddsz (if with-sig 16 12))
+         (cdoff (fx+ 40 ddsz))
+         (eocdoff (fx+ cdoff 51))
+         (tot (fx+ eocdoff 22))
+         ;; LFH at 0: 30 + name(5="d.txt") + data(5) = 40, gpbf=8, crc/comp/uncomp=0
+         ((b0 !u8-vec) (wr16 (wr16 (wr16 (wr32 (u8-vec-make tot 0) 0 67324752) 4 20) 6 8) 26 5))
+         ((b1 !u8-vec) (put-str-loop (put-str-loop b0 30 "d.txt" 0) 35 "hello" 0))
+         ;; Data Descriptor at 40
+         (ddbody (if with-sig 44 40))
+         ((b2 !u8-vec) (if with-sig (wr32 b1 40 134695760) b1))
+         ((b3 !u8-vec) (wr32 (wr32 (wr32 b2 ddbody crc) (fx+ ddbody 4) 5) (fx+ ddbody 8) 5))
+         ;; CD at cdoff
+         ((b4 !u8-vec) (wr16 (wr16 (wr16 (wr32 b3 cdoff 33639248) (fx+ cdoff 4) 788) (fx+ cdoff 6) 20)
+                             (fx+ cdoff 8) 8))
+         ((b5 !u8-vec) (wr16 (wr32 (wr32 (wr32 b4 (fx+ cdoff 16) crc) (fx+ cdoff 20) 5) (fx+ cdoff 24) 5)
+                             (fx+ cdoff 28) 5))
+         ((b6 !u8-vec) (put-str-loop b5 (fx+ cdoff 46) "d.txt" 0))
+         ;; EOCD at eocdoff
+         ((b7 !u8-vec) (wr32 (wr32 (wr16 (wr16 (wr32 b6 eocdoff 101010256) (fx+ eocdoff 8) 1)
+                                         (fx+ eocdoff 10) 1)
+                                   (fx+ eocdoff 12) 51)
+                             (fx+ eocdoff 16) cdoff)))
+    b7))
+
+;; Prepend `k` Janus preamble bytes before a valid single-file archive (adjusting CD lfh_off and EOCD cd_off).
+(def- mk-preamble-zip ((k i64)) -> u8-vec
+  (let* ((base (mk-zip "a.txt" "hi"))
+         (n (u8-vec-len base))
+         ((b0 !u8-vec) (blit-loop base 0 (u8-vec-make (fx+ n k) 65) k 0 n))
+         ;; base LFH=37, CD=51 (at 37+k), EOCD=22 (at 88+k)
+         ((b1 !u8-vec) (wr32 b0 (fx+ (fx+ 37 k) 42) k))
+         ((b2 !u8-vec) (wr32 b1 (fx+ (fx+ 88 k) 16) (fx+ 37 k))))
+    b2))
+
+;; Convenience archive validator with generous defaults (`max-entries=64`, `max-uncomp=1 MiB`, `max-ratio=1000`).
+(def- val ((b u8-vec) (fl i64)) -> i64
+  (z/zip-validate-archive b 0 (u8-vec-len b) fl 64 1048576 1000))
+
+;; Test flags, IEEE CRC-32, and CVE-2018-1002200 Zip-Slip path validator.
+(def- test-primitives () -> bool
+  (let ((p4096 (u8-vec-make 4096 97))
+        (p4097 (u8-vec-make 4097 97)))
+    (and
+      (fx= (z/FLAG-ALLOW-ZIP64) 1) (fx= (z/FLAG-ALLOW-PREAMBLE) 2)
+      (fx= (z/FLAG-ALLOW-DATA-DESC) 4) (fx= (z/FLAG-STORED-ONLY) 8)
+      (fx= (z/FLAG-ALLOW-SYMLINKS) 16)
+      (z/zip-flags-valid? 0) (z/zip-flags-valid? 31)
+      (not (z/zip-flags-valid? -1)) (not (z/zip-flags-valid? 32))
+      ;; IEEE 802.3 CRC-32 known test vectors
+      (fx= (z/zip-crc32 (u8s "") 0 0) 0)
+      (fx= (z/zip-crc32 (u8s "123456789") 0 9) 3421780262)
+      (fx= (z/zip-crc32 (u8s "hello world") 0 11) 222957957)
+      (fx= (z/zip-crc32 (u8s "abc") 0 4) -1)
+      ;; zip-path-safe? positive cases
+      (z/zip-path-safe? (u8s "a/b/c.txt") 0 9)
+      (z/zip-path-safe? (u8s ".gitignore") 0 10)
+      (z/zip-path-safe? (u8s "a..b/...") 0 8)
+      (z/zip-path-safe? (u8s "dir/") 0 4)
+      (z/zip-path-safe? (u8s "a/b/") 0 4)
+      (z/zip-path-safe? p4096 0 4096)
+      ;; zip-path-safe? CVE-2018-1002200 Zip-Slip rejections
+      (not (z/zip-path-safe? (u8s "") 0 0))
+      (not (z/zip-path-safe? (u8s "/") 0 1))
+      (not (z/zip-path-safe? (u8s "/etc/passwd") 0 11))
+      (not (z/zip-path-safe? (u8s ".") 0 1))
+      (not (z/zip-path-safe? (u8s "./") 0 2))
+      (not (z/zip-path-safe? (u8s "..") 0 2))
+      (not (z/zip-path-safe? (u8s "../") 0 3))
+      (not (z/zip-path-safe? (u8s "../evil") 0 7))
+      (not (z/zip-path-safe? (u8s "a/../b") 0 6))
+      (not (z/zip-path-safe? (u8s "a/./b") 0 5))
+      (not (z/zip-path-safe? (u8s "a/.") 0 3))
+      (not (z/zip-path-safe? (u8s "a/..") 0 4))
+      (not (z/zip-path-safe? (u8s "a//b") 0 4))
+      (not (z/zip-path-safe? (u8s "dir//") 0 5))
+      (not (z/zip-path-safe? (u8s "a\\b") 0 3))
+      (not (z/zip-path-safe? (u8s "C:foo") 0 5))
+      (not (z/zip-path-safe? (u8s "C:/foo") 0 6))
+      (not (z/zip-path-safe? (u8-vec-set (u8-vec-make 3 97) 1 0) 0 3))
+      (not (z/zip-path-safe? (u8-vec-set (u8-vec-make 3 97) 1 31) 0 3))
+      (not (z/zip-path-safe? (u8-vec-set (u8-vec-make 3 97) 1 127) 0 3))
+      (not (z/zip-path-safe? p4097 0 4097))
+      (not (z/zip-path-safe? (u8s "abc") 0 4)))))
+
+;; Test exact error codes -1..-7, EOCD comments, ZIP64, and Janus preamble/LFH-CD mismatch.
+(def- test-errors-1-to-7 () -> bool
+  (let* ((ok (mk-zip "hello.txt" "world"))
+         (ok-len (u8-vec-len ok))
+         (emp (mk-empty-zip ""))
+         (emp-cmt (mk-empty-zip "hello"))
+         (trail (blit-loop ok 0 (u8-vec-make (fx+ ok-len 1) 90) 0 0 ok-len))
+         (mdisk (wr16 (clone emp) 4 1))
+         (mdisk-cd (wr16 (clone emp) 6 1))
+         (mdisk-cnt (wr16 (clone emp) 8 1))
+         (z64 (mk-zip64))
+         (z64-bad-td (wr32 (clone z64) 211 2))
+         (z64-bad-sig (wr32 (clone z64) 139 12345))
+         (z64-ovf (u8-vec-set (clone z64) 170 32))
+         (z64-bad-ex (wr16 (clone z64) 37 8))
+         (janus (mk-preamble-zip 16))
+         (emp-pre (wr32 (blit-loop emp 0 (u8-vec-make 30 65) 8 0 22) 24 8))
+         (cd-gap (wr32 (clone ok) (fx- ok-len 10) 50))
+         (bad-cd-sig (wr32 (clone ok) 44 12345))
+         (cd-mdisk (wr16 (clone ok) 78 1))
+         (bad-lfh-sig (wr32 (clone ok) 0 12345))
+         (lfh-oob (wr32 (clone ok) 86 40))
+         (lfh-ex-oob (wr16 (clone ok) 28 200))
+         (mm-crc (wr32 (clone ok) 14 999))
+         (mm-name (u8-vec-set (clone ok) 30 88))
+         (mm-meth (wr16 (clone ok) 8 8))
+         (mm-gpbf (wr16 (clone ok) 6 2)))
+    (and
+      ;; -1 invalid args/bounds/flags/caps/meta
+      (fx= (val ok -1) -1) (fx= (val ok 32) -1)
+      (fx= (z/zip-validate-archive ok -1 ok-len 0 10 1000 100) -1)
+      (fx= (z/zip-validate-archive ok ok-len 0 0 10 1000 100) -1)
+      (fx= (z/zip-validate-archive ok 0 ok-len 0 0 1000 100) -1)
+      (fx= (z/zip-validate-archive ok 0 ok-len 0 65537 1000 100) -1)
+      (fx= (z/zip-validate-archive ok 0 ok-len 0 10 -1 100) -1)
+      (fx= (z/zip-validate-archive ok 0 ok-len 0 10 1000 -1) -1)
+      (fx= (z/zip-validate-archive ok 0 ok-len 0 10 1000 1048577) -1)
+      (fx= (z/zip-meta-rc (z/zip-validate-archive-into ok 0 ok-len 0 10 1000 100 (i64-vec-make 5 0))) -1)
+      (fx= (z/zip-meta-rc (z/zip-validate-entry-header-into ok 0 ok-len 44 99 44 32 100 (z/zip-meta-new))) -1)
+      ;; -2 truncated / trailing garbage / multi-disk EOCD, plus valid empty + comment
+      (fx= (val (u8-vec-make 0 0) 0) -2) (fx= (val (u8-vec-make 21 0) 0) -2)
+      (fx= (val (u8-vec-make 30 0) 0) -2) (fx= (val trail 0) -2)
+      (fx= (val mdisk 0) -2) (fx= (val mdisk-cd 0) -2) (fx= (val mdisk-cnt 0) -2)
+      (fx= (val emp 0) 22) (fx= (val emp-cmt 0) 27)
+      ;; -3 ZIP64 disallowed / malformed / 61-bit overflow, plus valid ZIP64 with FLAG-ALLOW-ZIP64
+      (fx= (val z64 0) -3) (fx= (val z64 1) 237)
+      (fx= (val z64-bad-td 1) -3) (fx= (val z64-bad-sig 1) -3)
+      (fx= (val z64-ovf 1) -3) (fx= (val z64-bad-ex 1) -3)
+      ;; -4 Janus prepended preamble / CD span mismatch
+      (fx= (val janus 0) -4) (fx= (val janus 2) (u8-vec-len janus))
+      (fx= (val emp-pre 0) -4) (fx= (val emp-pre 2) 30)
+      (fx= (val cd-gap 0) -4)
+      ;; -5 CD header errors, -6 LFH errors, -7 CD/LFH mismatch
+      (fx= (val bad-cd-sig 0) -5) (fx= (val cd-mdisk 0) -5)
+      (fx= (val bad-lfh-sig 0) -6) (fx= (val lfh-oob 2) -6) (fx= (val lfh-ex-oob 0) -6)
+      (fx= (val mm-crc 0) -7) (fx= (val mm-name 0) -7)
+      (fx= (val mm-meth 0) -7) (fx= (val mm-gpbf 0) -7))))
+
+;; Test exact error codes -8..-14: GPBF, methods, Zip-Slip, symlinks, zip-bombs, and encoders.
+(def- test-errors-8-to-14 () -> bool
+  (let* ((ok (mk-zip "a.txt" "hello"))
+         ;; base LFH=40 (off 0), CD=51 (off 40), EOCD=22 (off 91), total=113
+         (enc0 (wr16 (wr16 (clone ok) 6 1) 48 1))
+         (enc6 (wr16 (wr16 (clone ok) 6 64) 48 64))
+         (enc13 (wr16 (wr16 (clone ok) 6 8192) 48 8192))
+         (dd-sig (mk-dd-zip t))
+         (dd-raw (mk-dd-zip nil))
+         (dd-bad (wr32 (clone dd-sig) 44 12345))
+         (defl-ok (wr16 (wr16 (clone ok) 8 8) 50 8))
+         (meth-bad (wr16 (wr16 (clone ok) 8 14) 50 14))
+         (stored-mm (wr32 (wr32 (clone ok) 22 6) 64 6))
+         (slip-dot (put-str-loop (put-str-loop (clone ok) 30 "../ab" 0) 86 "../ab" 0))
+         (slip-abs (put-str-loop (put-str-loop (clone ok) 30 "/etc!" 0) 86 "/etc!" 0))
+         (slip-drv (put-str-loop (put-str-loop (clone ok) 30 "C:abc" 0) 86 "C:abc" 0))
+         (slip-dir (put-str-loop (put-str-loop (clone ok) 30 "dira/" 0) 86 "dira/" 0))
+         (sym-zip (wr32 (clone ok) 78 2717843456))
+         (fifo-zip (wr32 (clone ok) 78 293601280))
+         (two (mk-two-entry-zip))
+         ;; Overlapping LFH zip-bomb: CD2 points to LFH1 at offset 0 (or offset 10 inside LFH1)
+         (ovl-same (wr32 (clone two) 171 0))
+         (ovl-mid (wr32 (clone two) 171 10))
+         ;; Ratio zip-bomb: DEFLATE entry claiming comp=5, uncomp=5001 (ratio > 1000) vs 5000 (exact)
+         (bomb-rat (wr32 (wr32 (clone defl-ok) 22 5001) 64 5001))
+         (ok-rat (wr32 (wr32 (clone defl-ok) 22 5000) 64 5000))
+         ;; comp==0 && uncomp>0 infinite-ratio bomb
+         (empty-f (mk-zip "z.txt" ""))
+         (inf-bomb (wr32 (wr32 (wr16 (wr16 (clone empty-f) 8 8) 45 8) 22 10) 59 10))
+         ;; Encoder -14 untouched-dst verification
+         (s64 (u8-vec-make 64 77))
+         (e1 (z/zip-encode-stored-entry-into (u8s "../x") 0 4 (u8s "hi") 0 2 -1 (clone s64) 0))
+         (e2 (z/zip-encode-single-file-archive-into (u8s "dir/") 0 4 (u8s "x") 0 1 -1 (clone s64) 0))
+         (e3 (z/zip-encode-single-file-archive-into (u8s "a.txt") 0 5 (u8s "hi") 0 2 -2 (clone s64) 0)))
+    (and
+      ;; -8 encryption & disallowed data descriptor, plus valid DD with FLAG-ALLOW-DATA-DESC
+      (fx= (val enc0 0) -8) (fx= (val enc6 0) -8) (fx= (val enc13 0) -8)
+      (fx= (val dd-sig 0) -8) (fx= (val dd-sig 4) (u8-vec-len dd-sig))
+      (fx= (val dd-raw 4) (u8-vec-len dd-raw)) (fx= (val dd-bad 4) -7)
+      ;; -9 method & STORED size mismatch
+      (fx= (val defl-ok 0) 113) (fx= (val defl-ok 8) -9)
+      (fx= (val meth-bad 0) -9) (fx= (val stored-mm 0) -9)
+      ;; -10 Zip-Slip & non-zero-size directory
+      (fx= (val slip-dot 0) -10) (fx= (val slip-abs 0) -10)
+      (fx= (val slip-drv 0) -10) (fx= (val slip-dir 0) -10)
+      ;; -11 Unix symlink & FIFO special mode
+      (fx= (val sym-zip 0) -11) (fx= (val sym-zip 16) 113)
+      (fx= (val fifo-zip 0) -11) (fx= (val fifo-zip 16) -11)
+      ;; -12 overlapping-entry LFH zip-bomb
+      (fx= (val two 0) 202) (fx= (val ovl-same 0) -12) (fx= (val ovl-mid 0) -12)
+      ;; -13 entry cap, infinite ratio, ratio zip-bomb, total uncomp cap
+      (fx= (z/zip-validate-archive two 0 202 0 1 1048576 1000) -13)
+      (fx= (val inf-bomb 0) -13)
+      (fx= (val bomb-rat 0) -13) (fx= (val ok-rat 0) 113)
+      (fx= (z/zip-validate-archive two 0 202 0 64 7 1000) -13)
+      ;; -14 encoder check & untouched dst
+      (fx= (z/zip-encode-stored-entry-check (u8s "../x") 0 4 (u8s "hi") 0 2 -1 64 0) -14)
+      (fx= (z/zip-encode-single-file-archive-check (u8s "dir/") 0 4 (u8s "x") 0 1 -1 200 0) -14)
+      (fx= (z/zip-encode-single-file-archive-check (u8s "a.txt") 0 5 (u8s "hi") 0 2 -1 50 0) -14)
+      (u8-eq? e1 s64) (u8-eq? e2 s64) (u8-eq? e3 s64))))
+
+;; Tail-recursive zero-alloc hot validation loop reusing one 10-slot `meta`.
+(def- spin-validate ((i i64) (n i64) (buf u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (spin-validate (fx+ i 1) n buf
+                   (z/zip-validate-archive-into buf 0 (u8-vec-len buf) 0 64 1048576 1000 meta))))
+
+;; Test round-trip encoding, 10-slot archive & entry meta inspection, and meta reuse.
+(def- test-roundtrip-and-reuse () -> bool
+  (let* ((arc (mk-zip "data/nums.txt" "123456789"))
+         (alen (u8-vec-len arc))
+         (dir-arc (mk-zip "assets/" ""))
+         ((m0 !i64-vec) (z/zip-validate-archive-into arc 0 alen 0 64 1048576 1000 (z/zip-meta-new)))
+         (a-rc (z/zip-meta-rc m0)) (a-ent (i64-vec-ref m0 1)) (a-cdo (i64-vec-ref m0 2))
+         (a-cds (i64-vec-ref m0 3)) (a-eocd (i64-vec-ref m0 4)) (a-tc (i64-vec-ref m0 5))
+         (a-tu (i64-vec-ref m0 6)) (a-fl (i64-vec-ref m0 7)) (a-le (i64-vec-ref m0 8))
+         (a-fs (i64-vec-ref m0 9))
+         ((em !i64-vec) (z/zip-validate-entry-header-into arc 0 alen a-cdo (fx+ a-cdo a-cds) a-cdo
+                                                          0 1000 m0))
+         (e-nxt (z/zip-meta-rc em)) (e-lo (i64-vec-ref em 1)) (e-le (i64-vec-ref em 2))
+         (e-do (i64-vec-ref em 3)) (e-cs (i64-vec-ref em 4)) (e-us (i64-vec-ref em 5))
+         (e-crc (i64-vec-ref em 6)) (e-meth (i64-vec-ref em 7)) (e-no (i64-vec-ref em 8))
+         (e-nl (i64-vec-ref em 9))
+         ((m1 !i64-vec) (spin-validate 0 1000 arc em))
+         (rc-spin (z/zip-meta-rc m1))
+         ((m-err !i64-vec) (z/zip-validate-archive-into (u8-vec-make 10 0) 0 10 0 64 1048576 1000 m1))
+         (rc-err (z/zip-meta-rc m-err))
+         (s1-err (i64-vec-ref m-err 1)))
+    (and
+      (z/zip-valid? arc 0 alen 0 64 1048576 1000)
+      (z/zip-valid? dir-arc 0 (u8-vec-len dir-arc) 0 64 1048576 1000)
+      ;; Verify all 10 archive meta slots: name=13, data=9 -> LFH=52, CD=59, EOCD=22, total=133
+      (fx= a-rc 133) (fx= a-ent 1) (fx= a-cdo 52) (fx= a-cds 59) (fx= a-eocd 111)
+      (fx= a-tc 9) (fx= a-tu 9) (fx= a-fl 0) (fx= a-le 52) (fx= a-fs 0)
+      ;; Verify all 10 entry meta slots
+      (fx= e-nxt 111) (fx= e-lo 0) (fx= e-le 52) (fx= e-do 43) (fx= e-cs 9) (fx= e-us 9)
+      (fx= e-crc 3421780262) (fx= e-meth 0) (fx= e-no 98) (fx= e-nl 13)
+      ;; Verify 1,000-iteration zero-alloc reuse and clean failure reset
+      (fx= rc-spin 133) (fx= rc-err -2) (fx= s1-err -1))))
+
+;; 0-iteration baseline for `--gc-stats` exact 0 B GC delta verification.
+(def gc-probe-0 () -> i64
+  (let* ((arc (mk-two-entry-zip))
+         ((m !i64-vec) (spin-validate 0 0 arc (z/zip-meta-new))))
+    (z/zip-meta-rc m)))
+
+;; 10,000-iteration hot validation probe for `--gc-stats` (must have 0 B delta vs `gc-probe-0`).
+(def gc-probe-10k () -> i64
+  (let* ((arc (mk-two-entry-zip))
+         ((m !i64-vec) (spin-validate 0 10000 arc (z/zip-meta-new))))
+    (z/zip-meta-rc m)))
+
+;; 500,000-iteration throughput benchmark probe for pinned-core measurement.
+(def bench-500k () -> i64
+  (let* ((arc (mk-two-entry-zip))
+         ((m !i64-vec) (spin-validate 0 500000 arc (z/zip-meta-new))))
+    (z/zip-meta-rc m)))
+
+;; Main test runner returning pass sentinel or raising an explicit error.
+(def main () -> str
+  (cond
+    ((not (test-primitives)) (error "zip_checked_test: primitives failed"))
+    ((not (test-errors-1-to-7)) (error "zip_checked_test: errors -1..-7 failed"))
+    ((not (test-errors-8-to-14)) (error "zip_checked_test: errors -8..-14 failed"))
+    ((not (test-roundtrip-and-reuse)) (error "zip_checked_test: roundtrip/reuse failed"))
+    (t "ZIP_CHECKED_OK ALL_TESTS_PASSED")))

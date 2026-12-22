@@ -1,0 +1,921 @@
+;;; Pure, zero-alloc, single-pass PKZIP / ZIP64 / Zip-Slip (CVE-2018-1002200) /
+;;; Android APK Janus (CVE-2017-13156) / Overlapping-Entry & Ratio Zip-Bomb Anti-CVE
+;;; Validator & Minimal Checked STORED Single-File PKZIP Encoder
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Flags (strictly 0..31):
+;;;   1  = FLAG-ALLOW-ZIP64     (allow ZIP64 EOCD Locator/EOCD + ZIP64 extra 0x0001 with 61-bit checks)
+;;;   2  = FLAG-ALLOW-PREAMBLE  (allow unreferenced prepended bytes before first LFH / empty CD)
+;;;   4  = FLAG-ALLOW-DATA-DESC (allow GPBF bit 3 data descriptors, cross-checked against CD)
+;;;   8  = FLAG-STORED-ONLY     (restrict compression method to 0=STORED; default allows {0, 8=DEFLATE})
+;;;   16 = FLAG-ALLOW-SYMLINKS  (allow Unix symlink ext_attr 0xA000 when ver_made_hi == 3)
+;;;
+;;; Error codes (-1..-14):
+;;;   -1  bad args / OOB span / invalid flags (outside 0..31) / bad caps / undersized meta (< 10)
+;;;   -2  truncated archive (< 22 B), missing/bad EOCD, trailing garbage past EOCD comment, or multi-disk EOCD
+;;;   -3  disallowed ZIP64 sentinel or malformed/mismatched/overflowing ZIP64 Locator, EOCD, or extra 0x0001
+;;;   -4  prepended Janus preamble (CVE-2017-13156) without FLAG-ALLOW-PREAMBLE, or CD span != cd_end
+;;;   -5  malformed/truncated/bad-sig Central Directory header, multi-disk CD entry, or CD count/size mismatch
+;;;   -6  malformed/truncated/bad-sig Local File Header, or LFH/data-descriptor span OOB / overlapping CD
+;;;   -7  CD vs LFH cross-validation mismatch (method, gpbf, crc32, comp/uncomp, data descriptor, or filename)
+;;;   -8  forbidden GPBF flags (encrypted entry bits 0/6/13, or bit 3 data descriptor without FLAG-ALLOW-DATA-DESC)
+;;;   -9  unsupported compression method (outside {0, 8} or != 0 with FLAG-STORED-ONLY) or STORED size mismatch
+;;;  -10  Zip-Slip (CVE-2018-1002200) unsafe filename/path traversal, >4096 B name, or non-zero-size dir ('/')
+;;;  -11  forbidden Unix symlink (0xA000 without FLAG-ALLOW-SYMLINKS) or special Unix mode (FIFO/CHR/BLK/SOCK)
+;;;  -12  overlapping or out-of-order LFH span (lfh_off < prev_lfh_end; zbsm.zip overlapping-LFH zip-bomb)
+;;;  -13  zip-bomb cap exceeded (entries > max-entries, comp==0 & uncomp>0, uncomp > comp*max-ratio, total > max)
+;;;  -14  checked encoder error (invalid args, unsafe path, bad crc32, or undersized dst; dst left untouched)
+;;;
+;;; Archive meta `!i64-vec` layout (10 slots):
+;;;   [0]=rc (span >= 22 on OK, -1..-13 on failure), [1]=total-entries, [2]=cd-offset, [3]=cd-size,
+;;;   [4]=eocd-off, [5]=total-comp-bytes, [6]=total-uncomp-bytes, [7]=first-lfh-off,
+;;;   [8]=last-lfh-end, [9]=features-seen (1=ZIP64, 2=preamble, 4=data-desc, 8=DEFLATE, 16=symlink).
+;;; Entry meta `!i64-vec` layout (10 slots for `zip-validate-entry-header-into`):
+;;;   [0]=rc (next-cd-pos on OK, -1..-13 on failure), [1]=lfh-off, [2]=lfh-end, [3]=data-off,
+;;;   [4]=comp-size, [5]=uncomp-size, [6]=crc32, [7]=method, [8]=name-off, [9]=name-len.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module zip_checked
+  (export FLAG-ALLOW-ZIP64 FLAG-ALLOW-PREAMBLE FLAG-ALLOW-DATA-DESC
+          FLAG-STORED-ONLY FLAG-ALLOW-SYMLINKS
+          zip-flags-valid? zip-meta-new zip-meta-rc
+          zip-path-safe? zip-crc32
+          zip-validate-entry-header-into
+          zip-validate-archive-into zip-validate-archive zip-valid?
+          zip-stored-lfh-size zip-single-file-archive-size
+          zip-encode-stored-entry-check zip-encode-stored-entry-into
+          zip-encode-single-file-archive-check zip-encode-single-file-archive-into)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Access, 61-Bit Overflow Guards, Flags, Metadata & Little-Endian
+  ;; ==========================================================================
+
+  ;; Maximum signed 61-bit fixnum (`2^60 - 1`).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Overflow-free half-open slice bounds predicate `0 <= start <= end <= n`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (>= n 0) (>= start 0) (<= start end) (<= end n)))
+
+  ;; Overflow-free span predicate `0 <= pos <= pos + k <= n`.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Non-negative 61-bit overflow-checked addition (`-1` on negative input or overflow).
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  ;; Safe in-bounds byte read returning `0` if out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe in-bounds byte write returning `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe in-bounds metadata slot read returning `-1` if out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe in-bounds metadata slot write returning `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Flag bit 0 (`1`): allow ZIP64 EOCD Locator/EOCD and ZIP64 extra field `0x0001`.
+  (def FLAG-ALLOW-ZIP64 () -> i64 1)
+
+  ;; Flag bit 1 (`2`): allow prepended preamble bytes before first LFH / empty CD.
+  (def FLAG-ALLOW-PREAMBLE () -> i64 2)
+
+  ;; Flag bit 2 (`4`): allow GPBF bit 3 data descriptors (strictly matched against CD).
+  (def FLAG-ALLOW-DATA-DESC () -> i64 4)
+
+  ;; Flag bit 3 (`8`): restrict compression method to `0` (STORED) only.
+  (def FLAG-STORED-ONLY () -> i64 8)
+
+  ;; Flag bit 4 (`16`): allow Unix symlink entries (`0xA000` when `ver_made >> 8 == 3`).
+  (def FLAG-ALLOW-SYMLINKS () -> i64 16)
+
+  ;; True iff `flags` sets only known bits `0..4` (`0 <= flags <= 31`).
+  (def zip-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; Test whether single-bit power-of-two `bit` is set in `mask`.
+  (def- flag-set? ((mask i64) (bit i64)) -> bool
+    (not (= (fxand mask bit) 0)))
+
+  ;; Set bit `bit` in `mask` via bitwise OR.
+  (def- set-flag-bit ((mask i64) (bit i64)) -> i64
+    (fxor mask bit))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer for `-into` validators.
+  (def zip-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status code from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def zip-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Populate all 10 slots of `meta` in-place when `(i64-vec-len meta) >= 10`.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and reset slots `1..9` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Read little-endian unsigned 16-bit integer at `buf[off..off+2)`.
+  (def- read-u16 ((buf &u8-vec) (off i64)) -> i64
+    (+ (get-u8 buf off) (* (get-u8 buf (+ off 1)) 256)))
+
+  ;; Read little-endian unsigned 32-bit integer at `buf[off..off+4)`.
+  (def- read-u32 ((buf &u8-vec) (off i64)) -> i64
+    (+ (+ (+ (get-u8 buf off) (* (get-u8 buf (+ off 1)) 256))
+          (* (get-u8 buf (+ off 2)) 65536))
+       (* (get-u8 buf (+ off 3)) 16777216)))
+
+  ;; Read little-endian 61-bit-safe unsigned 64-bit integer at `buf[off..off+8)`, or `-1` if `>= 2^60`.
+  (def- read-u64-safe ((buf &u8-vec) (off i64)) -> i64
+    (let ((top (get-u8 buf (+ off 7))))
+      (if (>= top 16)
+        -1
+        (let ((lo (read-u32 buf off))
+              (hi (+ (+ (+ (get-u8 buf (+ off 4)) (* (get-u8 buf (+ off 5)) 256))
+                        (* (get-u8 buf (+ off 6)) 65536))
+                     (* top 16777216))))
+          (+ (* hi 4294967296) lo)))))
+
+  ;; Write little-endian 16-bit integer `v` at `dst[wp..wp+2)`.
+  (def- write-u16 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst wp (fxand v 255)) (+ wp 1) (fxand (fxshr v 8) 255)))
+
+  ;; Write little-endian 32-bit integer `v` at `dst[wp..wp+4)`.
+  (def- write-u32 ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8 (put-u8 dst wp (fxand v 255)) (+ wp 1) (fxand (fxshr v 8) 255))
+        (+ wp 2) (fxand (fxshr v 16) 255))
+      (+ wp 3) (fxand (fxshr v 24) 255)))
+
+  ;; ==========================================================================
+  ;; 2. Pure Zero-Alloc IEEE 802.3 CRC-32 & Byte-Slice Equality
+  ;; ==========================================================================
+
+  ;; Single reflected IEEE 802.3 CRC-32 bit step (polynomial `0xEDB88320`).
+  (def- crc32-bit ((c i64)) -> i64
+    (if (= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)))
+
+  ;; Process one byte into running reflected IEEE 802.3 CRC-32 accumulator.
+  (def- crc32-byte ((c i64) (b i64)) -> i64
+    (->> b
+      (fxxor c)
+      crc32-bit
+      crc32-bit
+      crc32-bit
+      crc32-bit
+      crc32-bit
+      crc32-bit
+      crc32-bit
+      crc32-bit))
+
+  ;; Tail-recursive byte loop computing reflected IEEE CRC-32 over `rem` bytes.
+  (def- crc32-loop ((buf &u8-vec) (i i64) (crc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (fxxor crc 4294967295)
+      (crc32-loop buf (+ i 1) (crc32-byte crc (get-u8 buf i)) (- rem 1))))
+
+  ;; Pure zero-alloc IEEE 802.3 CRC-32 of `buf[pos..pos+slen)`, returning `0..4294967295` or `-1` if OOB.
+  (def zip-crc32 ((buf &u8-vec) (pos i64) (slen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos slen))
+      -1
+      (crc32-loop buf pos 4294967295 slen)))
+
+  ;; Tail-recursive byte-for-byte equality check between `buf[a..a+rem)` and `buf[b..b+rem)`.
+  (def- slice-eq-loop ((buf &u8-vec) (a i64) (b i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf a) (get-u8 buf b))) nil)
+      (t (slice-eq-loop buf (+ a 1) (+ b 1) (- rem 1)))))
+
+  ;; True iff `buf[a..a+n)` equals `buf[b..b+n)` byte-for-byte.
+  (def- slice-eq? ((buf &u8-vec) (a i64) (b i64) (n i64)) -> bool
+    (if (<= n 0) t (slice-eq-loop buf a b n)))
+
+  ;; ==========================================================================
+  ;; 3. Anti-Zip-Slip Path Validator (`CVE-2018-1002200`) & Ratio/Mode Guards
+  ;; ==========================================================================
+
+  ;; True for illegal ZIP path bytes: NUL/CTL `< 0x20`, DEL `0x7F`, backslash `'\\'`, colon `':'`.
+  (def- path-byte-bad? ((b i64)) -> bool
+    (or (< b 32) (= b 127) (= b 92) (= b 58)))
+
+  ;; Single-byte DFA step for strict relative ZIP paths (`st`: 0=seg-start, 1=".", 2="..", 3=safe, -1=bad).
+  (def- path-next-st ((b i64) (st i64)) -> i64
+    (cond
+      ((path-byte-bad? b) -1)
+      ((= b 47) (if (= st 3) 0 -1))
+      ((= b 46) (cond ((= st 0) 1) ((= st 1) 2) (t 3)))
+      (t 3)))
+
+  ;; Tail-recursive DFA scan over `rem` filename bytes requiring final state `3` (safe non-empty segment).
+  (def- path-safe-loop ((buf &u8-vec) (i i64) (st i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (= st 3)
+      (let ((nst (path-next-st (get-u8 buf i) st)))
+        (if (< nst 0) nil (path-safe-loop buf (+ i 1) nst (- rem 1))))))
+
+  ;; Pure CVE-2018-1002200 Zip-Slip path validator (`1..4096` B, no NUL/CTL/DEL/`\`/`:`, no leading `'/'`,
+  ;; no `'//'`, no `'.'`/`'..'` components; permits a single trailing `'/'` for directory paths).
+  (def zip-path-safe? ((buf &u8-vec) (pos i64) (plen i64)) -> bool
+    (cond
+      ((or (<= plen 0) (> plen 4096) (not (check-span (u8-vec-len buf) pos plen))) nil)
+      ((and (> plen 1) (= (get-u8 buf (+ pos (- plen 1))) 47))
+       (path-safe-loop buf pos 0 (- plen 1)))
+      (t (path-safe-loop buf pos 0 plen))))
+
+  ;; Entry filename check: requires `zip-path-safe?` and rejects trailing `'/'` on non-zero-size entries.
+  (def- entry-name-safe? ((buf &u8-vec) (pos i64) (nlen i64) (comp i64) (uncomp i64)) -> bool
+    (cond
+      ((not (zip-path-safe? buf pos nlen)) nil)
+      ((and (= (get-u8 buf (+ pos (- nlen 1))) 47) (or (> comp 0) (> uncomp 0))) nil)
+      (t t)))
+
+  ;; Check Unix mode bits in CD `ver_made`/`ext_attr`: rejects symlinks unless `FLAG-ALLOW-SYMLINKS`
+  ;; and unconditionally rejects Unix FIFO, char/block device, and socket special file modes.
+  (def- unix-mode-ok? ((ver-made i64) (ext-attr i64) (flags i64)) -> bool
+    (if (not (= (fxshr ver-made 8) 3))
+      t
+      (let ((ftype (fxand (fxshr ext-attr 16) 61440)))
+        (cond
+          ((= ftype 40960) (flag-set? flags 16))
+          ((or (= ftype 4096) (= ftype 8192) (= ftype 24576) (= ftype 49152)) nil)
+          (t t)))))
+
+  ;; True iff CD entry represents a Unix symlink (`ver_made >> 8 == 3` and `ftype == 0xA000`).
+  (def- unix-symlink? ((ver-made i64) (ext-attr i64)) -> bool
+    (and (= (fxshr ver-made 8) 3) (= (fxand (fxshr ext-attr 16) 61440) 40960)))
+
+  ;; Overflow-free zip-bomb expansion ratio check: true iff `(comp == 0 && uncomp > 0)` or
+  ;; `(max-ratio > 0 && uncomp > comp * max-ratio)` without ever multiplying `comp * max-ratio`.
+  (def- ratio-exceeded? ((comp i64) (uncomp i64) (max-ratio i64)) -> bool
+    (cond
+      ((and (= comp 0) (> uncomp 0)) t)
+      ((or (<= max-ratio 0) (= uncomp 0)) nil)
+      (t
+       (let ((q (/ uncomp max-ratio))
+             (r (mod uncomp max-ratio)))
+         (or (> q comp) (and (= q comp) (> r 0)))))))
+
+  ;; Check GPBF encryption bits (`0`, `6`, `13`) and bit `3` data descriptor against `flags`.
+  (def- check-gpbf ((gpbf i64) (flags i64)) -> i64
+    (cond
+      ((not (= (fxand gpbf 8257) 0)) -8)
+      ((and (flag-set? gpbf 8) (not (flag-set? flags 4))) -8)
+      (t 0)))
+
+  ;; Check compression method against `{0, 8}` (or `{0}` under `FLAG-STORED-ONLY`) and STORED size equality.
+  (def- check-method-and-sizes ((method i64) (comp i64) (uncomp i64) (flags i64)) -> i64
+    (cond
+      ((= method 0) (if (= comp uncomp) 0 -9))
+      ((and (= method 8) (not (flag-set? flags 8))) 0)
+      (t -9)))
+
+  ;; ==========================================================================
+  ;; 4. EOCD, ZIP64 EOCD Locator / EOCD & ZIP64 Extra Field (`0x0001`) Parsing
+  ;; ==========================================================================
+
+  ;; Scan backwards from `span - 22` up to `min(65535, span - 22)` bytes for an exact EOCD
+  ;; whose `comment_len` reaches exact archive end (`eocd_off + 22 + comment_len == span`).
+  (def- find-eocd-loop ((buf &u8-vec) (start i64) (span i64) (clen i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      -2
+      (let ((off (- (- span 22) clen)))
+        (if (and (= (read-u32 buf (+ start off)) 101010256)
+                 (= (read-u16 buf (+ start (+ off 20))) clen))
+          off
+          (find-eocd-loop buf start span (+ clen 1) (- rem 1))))))
+
+  ;; Locate exact EOCD relative to `start`, or `-2` on truncation / trailing garbage.
+  (def- find-eocd ((buf &u8-vec) (start i64) (span i64)) -> i64
+    (if (< span 22)
+      -2
+      (let* ((max-c (- span 22))
+             (lim (if (> max-c 65535) 65535 max-c)))
+        (find-eocd-loop buf start span 0 (+ lim 1)))))
+
+  ;; True iff any ZIP32 EOCD field holds a ZIP64 sentinel (`0xFFFF` or `0xFFFFFFFF`).
+  (def- eocd-has-sentinel? ((disk i64) (cd-disk i64) (d-ent i64) (t-ent i64)
+                            (cd-sz i64) (cd-off i64)) -> bool
+    (or (= disk 65535) (= cd-disk 65535) (= d-ent 65535) (= t-ent 65535)
+        (= cd-sz 4294967295) (= cd-off 4294967295)))
+
+  ;; True iff `buf[start + eocd-off - 20..)` begins with the ZIP64 EOCD Locator signature `0x07064b50`.
+  (def- has-z64-locator? ((buf &u8-vec) (start i64) (eocd-off i64)) -> bool
+    (and (>= eocd-off 20) (= (read-u32 buf (+ start (- eocd-off 20))) 117853008)))
+
+  ;; Cross-check one non-sentinel ZIP32 EOCD field against its 64-bit ZIP64 EOCD value.
+  (def- z64-field-match? ((eocd-val i64) (sentinel i64) (z64-val i64)) -> bool
+    (or (= eocd-val sentinel) (= eocd-val z64-val)))
+
+  ;; Validate ZIP64 EOCD Locator (`0x07064b50`) and ZIP64 EOCD (`0x06064b50`) strictly,
+  ;; writing `[0]=0, [1]=entries, [2]=cd-off, [3]=cd-sz, [4]=eocd-off, [5]=z64-eocd-off, [9]=1` into `meta`.
+  (def- parse-z64-eocd-into ((buf &u8-vec) (start i64) (eocd-off i64)
+                             (disk i64) (cd-disk i64) (d-ent i64) (t-ent i64)
+                             (cd-sz i64) (cd-off i64) (meta !i64-vec)) -> !i64-vec
+    (if (not (has-z64-locator? buf start eocd-off))
+      (meta-fail meta -3)
+      (let* ((loc-off (- eocd-off 20))
+             (loc-abs (+ start loc-off))
+             (z-disk (read-u32 buf (+ loc-abs 4)))
+             (z64-off (read-u64-safe buf (+ loc-abs 8)))
+             (tot-disks (read-u32 buf (+ loc-abs 16))))
+        (cond
+          ((or (not (= z-disk 0)) (not (= tot-disks 1))
+               (< z64-off 0) (>= z64-off loc-off) (< (- loc-off z64-off) 56))
+           (meta-fail meta -3))
+          (t
+           (let* ((zabs (+ start z64-off))
+                  (sig (read-u32 buf zabs))
+                  (rec-sz (read-u64-safe buf (+ zabs 4)))
+                  (z-end (if (< rec-sz 44) -1 (add-bounded z64-off (add-bounded 12 rec-sz))))
+                  (zd (read-u32 buf (+ zabs 16)))
+                  (zcd (read-u32 buf (+ zabs 20)))
+                  (zde (read-u64-safe buf (+ zabs 24)))
+                  (zte (read-u64-safe buf (+ zabs 32)))
+                  (zcsz (read-u64-safe buf (+ zabs 40)))
+                  (zcoff (read-u64-safe buf (+ zabs 48))))
+             (cond
+               ((or (not (= sig 101075792)) (not (= z-end loc-off))
+                    (not (= zd 0)) (not (= zcd 0))
+                    (< zde 0) (< zte 0) (not (= zde zte))
+                    (< zcsz 0) (< zcoff 0))
+                (meta-fail meta -3))
+               ((not (and (z64-field-match? disk 65535 zd)
+                          (z64-field-match? cd-disk 65535 zcd)
+                          (z64-field-match? d-ent 65535 zde)
+                          (z64-field-match? t-ent 65535 zte)
+                          (z64-field-match? cd-sz 4294967295 zcsz)
+                          (z64-field-match? cd-off 4294967295 zcoff)))
+                (meta-fail meta -3))
+               (t (meta-write meta 0 zte zcoff zcsz eocd-off z64-off 0 0 0 1)))))))))
+
+  ;; Parse EOCD (and ZIP64 EOCD when allowed/present) into `meta`:
+  ;; `[0]=0, [1]=entries, [2]=cd-off, [3]=cd-sz, [4]=eocd-off, [5]=cd-end, [9]=is-z64`.
+  (def- parse-eocd-into ((buf &u8-vec) (start i64) (span i64) (flags i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (let ((eocd-off (find-eocd buf start span)))
+      (if (< eocd-off 0)
+        (meta-fail meta -2)
+        (let* ((eabs (+ start eocd-off))
+               (disk (read-u16 buf (+ eabs 4)))
+               (cd-disk (read-u16 buf (+ eabs 6)))
+               (d-ent (read-u16 buf (+ eabs 8)))
+               (t-ent (read-u16 buf (+ eabs 10)))
+               (cd-sz (read-u32 buf (+ eabs 12)))
+               (cd-off (read-u32 buf (+ eabs 16)))
+               (has-sent (eocd-has-sentinel? disk cd-disk d-ent t-ent cd-sz cd-off))
+               (cd-sum (add-bounded cd-off cd-sz))
+               (has-loc (has-z64-locator? buf start eocd-off)))
+          (cond
+            ((and has-sent (not (flag-set? flags 1))) (meta-fail meta -3))
+            ((and (flag-set? flags 1) (or has-sent has-loc))
+             (parse-z64-eocd-into buf start eocd-off disk cd-disk d-ent t-ent cd-sz cd-off meta))
+            ((and (not (flag-set? flags 1)) has-loc (not (= cd-sum eocd-off)))
+             (meta-fail meta -3))
+            ((or (not (= disk 0)) (not (= cd-disk 0)) (not (= d-ent t-ent)))
+             (meta-fail meta -2))
+            (t (meta-write meta 0 t-ent cd-off cd-sz eocd-off eocd-off 0 0 0 0)))))))
+
+  ;; Scan an extra field `[pos..ex-end)` for ZIP64 extended info block `0x0001`.
+  ;; Returns absolute offset of the block header, `-2` if absent, or `-3` if malformed/truncated.
+  (def- find-z64-extra-loop ((buf &u8-vec) (pos i64) (ex-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos ex-end) -2)
+      ((<= rem 0) -3)
+      ((< (- ex-end pos) 4) -3)
+      (t
+       (let ((hid (read-u16 buf pos))
+             (dsz (read-u16 buf (+ pos 2))))
+         (cond
+           ((> dsz (- ex-end (+ pos 4))) -3)
+           ((= hid 1) pos)
+           (t (find-z64-extra-loop buf (+ (+ pos 4) dsz) ex-end (- rem 1))))))))
+
+  ;; Locate ZIP64 extra block `0x0001` within `buf[ex-start..ex-start+ex-len)`.
+  (def- find-z64-extra ((buf &u8-vec) (ex-start i64) (ex-len i64)) -> i64
+    (if (<= ex-len 0)
+      -2
+      (find-z64-extra-loop buf ex-start (+ ex-start ex-len) (+ (/ ex-len 4) 1))))
+
+  ;; Resolve CD entry `uncomp`, `comp`, `lfh-off`, `disk` (applying ZIP64 extra `0x0001` if sentinels present),
+  ;; storing `[0]=0, [1]=lfh-off, [4]=comp, [5]=uncomp` on OK or failing with `-3`/`-5`.
+  (def- resolve-cd-z64-into ((buf &u8-vec) (ex-start i64) (ex-len i64) (flags i64)
+                             (raw-comp i64) (raw-uncomp i64) (raw-off i64) (raw-disk i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (let ((nu (= raw-uncomp 4294967295))
+          (nc (= raw-comp 4294967295))
+          (no (= raw-off 4294967295))
+          (nd (= raw-disk 65535)))
+      (cond
+        ((not (or nu nc no nd))
+         (if (not (= raw-disk 0))
+           (meta-fail meta -5)
+           (meta-write meta 0 raw-off 0 0 raw-comp raw-uncomp 0 0 0 0)))
+        ((not (flag-set? flags 1)) (meta-fail meta -3))
+        (t
+         (let ((zpos (find-z64-extra buf ex-start ex-len)))
+           (if (< zpos 0)
+             (meta-fail meta -3)
+             (let* ((dsz (read-u16 buf (+ zpos 2)))
+                    (ds (+ zpos 4))
+                    (o1 (if nu 8 0))
+                    (o2 (+ o1 (if nc 8 0)))
+                    (o3 (+ o2 (if no 8 0)))
+                    (need (+ o3 (if nd 4 0))))
+               (if (< dsz need)
+                 (meta-fail meta -3)
+                 (let ((uncomp (if nu (read-u64-safe buf ds) raw-uncomp))
+                       (comp (if nc (read-u64-safe buf (+ ds o1)) raw-comp))
+                       (off (if no (read-u64-safe buf (+ ds o2)) raw-off))
+                       (disk (if nd (read-u32 buf (+ ds o3)) raw-disk)))
+                   (cond
+                     ((or (< uncomp 0) (< comp 0) (< off 0)) (meta-fail meta -3))
+                     ((not (= disk 0)) (meta-fail meta -5))
+                     (t (meta-write meta 0 off 0 0 comp uncomp 0 0 0 1))))))))))))
+
+  ;; ==========================================================================
+  ;; 5. Single-Entry CD + LFH + Data-Descriptor Cross-Validator
+  ;; ==========================================================================
+
+  ;; Helper matching one Data Descriptor payload (12 B ZIP32 or 20 B ZIP64) at `body` against CD.
+  (def- match-dd-body ((buf &u8-vec) (start i64) (body i64) (cd-off-limit i64)
+                       (cd-crc i64) (cd-comp i64) (cd-uncomp i64) (z64-dd bool)) -> i64
+    (let ((need (if z64-dd 20 12)))
+      (if (> need (- cd-off-limit body))
+        -6
+        (let* ((babs (+ start body))
+               (dcrc (read-u32 buf babs))
+               (dcomp (if z64-dd (read-u64-safe buf (+ babs 4)) (read-u32 buf (+ babs 4))))
+               (duncomp (if z64-dd (read-u64-safe buf (+ babs 12)) (read-u32 buf (+ babs 8)))))
+          (cond
+            ((or (< dcomp 0) (< duncomp 0)) -3)
+            ((and (= dcrc cd-crc) (= dcomp cd-comp) (= duncomp cd-uncomp)) (+ body need))
+            (t -7))))))
+
+  ;; Validate optional trailing Data Descriptor right after payload `[data-end..cd-off-limit)`
+  ;; when GPBF bit 3 is set and `FLAG-ALLOW-DATA-DESC` is enabled; returns `dd-end` or `-6`/`-7`/`-3`.
+  (def- check-data-desc ((buf &u8-vec) (start i64) (data-end i64) (cd-off-limit i64)
+                         (cd-crc i64) (cd-comp i64) (cd-uncomp i64) (z64-dd bool)) -> i64
+    (let ((has-sig (and (<= (+ data-end 4) cd-off-limit)
+                        (= (read-u32 buf (+ start data-end)) 134695760))))
+      (if has-sig
+        (let ((r1 (match-dd-body buf start (+ data-end 4) cd-off-limit cd-crc cd-comp cd-uncomp z64-dd)))
+          (if (>= r1 0)
+            r1
+            (let ((r2 (match-dd-body buf start data-end cd-off-limit cd-crc cd-comp cd-uncomp z64-dd)))
+              (if (>= r2 0) r2 r1))))
+        (match-dd-body buf start data-end cd-off-limit cd-crc cd-comp cd-uncomp z64-dd))))
+
+  ;; Cross-check LFH size/CRC fields against CD (supporting ZIP64 extra `0x0001` and GPBF bit 3),
+  ;; returning `lfh-end` (`>= data-end`) on OK or exact error `-3`/`-6`/`-7`.
+  (def- check-lfh-sizes-and-dd ((buf &u8-vec) (start i64) (labs i64) (lex-start i64) (lex-len i64)
+                                (data-end i64) (cd-off-limit i64) (flags i64) (has-dd bool)
+                                (cd-crc i64) (cd-comp i64) (cd-uncomp i64)) -> i64
+    (let* ((lcrc (read-u32 buf (+ labs 14)))
+           (lrcomp (read-u32 buf (+ labs 18)))
+           (lruncomp (read-u32 buf (+ labs 22)))
+           (has-sent (or (= lrcomp 4294967295) (= lruncomp 4294967295))))
+      (cond
+        ((and has-sent (not (flag-set? flags 1))) -3)
+        (has-dd
+         (let* ((zpos (if (flag-set? flags 1) (find-z64-extra buf lex-start lex-len) -2))
+                (z64-dd (or (>= zpos 0) (>= cd-comp 4294967295) (>= cd-uncomp 4294967295)))
+                (lfh-ok (and (or (= lcrc 0) (= lcrc cd-crc))
+                             (or (= lrcomp 0) (= lrcomp cd-comp))
+                             (or (= lruncomp 0) (= lruncomp cd-uncomp)))))
+           (cond
+             ((= zpos -3) -3)
+             ((not lfh-ok) -7)
+             (t (check-data-desc buf start data-end cd-off-limit cd-crc cd-comp cd-uncomp z64-dd)))))
+        (has-sent
+         (let ((zpos (find-z64-extra buf lex-start lex-len)))
+           (if (< zpos 0)
+             -3
+             (let ((dsz (read-u16 buf (+ zpos 2)))
+                   (ds (+ zpos 4)))
+               (if (< dsz 16)
+                 -3
+                 (let ((lu (read-u64-safe buf ds))
+                       (lc (read-u64-safe buf (+ ds 8))))
+                   (cond
+                     ((or (< lu 0) (< lc 0)) -3)
+                     ((or (and (not (= lruncomp 4294967295)) (not (= lu lruncomp)))
+                          (and (not (= lrcomp 4294967295)) (not (= lc lrcomp))))
+                      -3)
+                     ((and (= lcrc cd-crc) (= lc cd-comp) (= lu cd-uncomp)) data-end)
+                     (t -7))))))))
+        ((and (= lcrc cd-crc) (= lrcomp cd-comp) (= lruncomp cd-uncomp)) data-end)
+        (t -7))))
+
+  ;; Validate Local File Header at `lfh-off` and cross-check every field against CD;
+  ;; returns `lfh-end` (`>= 0`) on OK or exact error `-3`/`-6`/`-7`.
+  (def- validate-lfh ((buf &u8-vec) (start i64) (cd-off-limit i64) (lfh-off i64)
+                      (flags i64) (cd-gpbf i64) (cd-method i64) (cd-crc i64)
+                      (cd-comp i64) (cd-uncomp i64) (cd-name-abs i64) (cd-nlen i64)) -> i64
+    (if (or (< lfh-off 0) (> lfh-off cd-off-limit) (< (- cd-off-limit lfh-off) 30))
+      -6
+      (let* ((labs (+ start lfh-off))
+             (lsig (read-u32 buf labs))
+             (lgpbf (read-u16 buf (+ labs 6)))
+             (lmethod (read-u16 buf (+ labs 8)))
+             (lnlen (read-u16 buf (+ labs 26)))
+             (lexlen (read-u16 buf (+ labs 28)))
+             (hdr-tot (+ (+ 30 lnlen) lexlen)))
+        (cond
+          ((not (= lsig 67324752)) -6)
+          ((> hdr-tot (- cd-off-limit lfh-off)) -6)
+          ((or (not (= lgpbf cd-gpbf))
+               (not (= lmethod cd-method))
+               (not (= lnlen cd-nlen))
+               (not (slice-eq? buf (+ labs 30) cd-name-abs cd-nlen)))
+           -7)
+          (t
+           (let ((data-off (+ lfh-off hdr-tot)))
+             (if (> cd-comp (- cd-off-limit data-off))
+               -6
+               (check-lfh-sizes-and-dd buf start labs (+ (+ labs 30) lnlen) lexlen
+                                       (+ data-off cd-comp) cd-off-limit flags
+                                       (flag-set? cd-gpbf 8) cd-crc cd-comp cd-uncomp))))))))
+
+  ;; Validate all semantic invariants and LFH cross-checks for a parsed CD entry,
+  ;; populating 10-slot entry `meta` on OK or failing with `-3`/`-4`/`-6..-13`.
+  (def- finish-entry-into ((buf &u8-vec) (start i64) (cd-off-limit i64) (cabs i64)
+                           (next-cd i64) (flags i64) (max-ratio i64) (min-lfh-off i64)
+                           (ver-made i64) (gpbf i64) (method i64) (crc i64)
+                           (nlen i64) (ext-attr i64) (name-off i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (let ((lfh-off (get-i64 meta 1))
+          (comp (get-i64 meta 4))
+          (uncomp (get-i64 meta 5))
+          (g-err (check-gpbf gpbf flags)))
+      (cond
+        ((and (= min-lfh-off -1) (> lfh-off 0)) (meta-fail meta -4))
+        ((and (> min-lfh-off 0) (< lfh-off min-lfh-off)) (meta-fail meta -12))
+        ((< g-err 0) (meta-fail meta g-err))
+        ((< (check-method-and-sizes method comp uncomp flags) 0) (meta-fail meta -9))
+        ((not (entry-name-safe? buf (+ cabs 46) nlen comp uncomp)) (meta-fail meta -10))
+        ((not (unix-mode-ok? ver-made ext-attr flags)) (meta-fail meta -11))
+        ((ratio-exceeded? comp uncomp max-ratio) (meta-fail meta -13))
+        (t
+         (let ((lfh-end (validate-lfh buf start cd-off-limit lfh-off flags gpbf method
+                                      crc comp uncomp (+ cabs 46) nlen)))
+           (if (< lfh-end 0)
+             (meta-fail meta lfh-end)
+             (let* ((labs (+ start lfh-off))
+                    (lexlen (read-u16 buf (+ labs 28)))
+                    (data-off (+ lfh-off (+ (+ 30 nlen) lexlen))))
+               (meta-write meta next-cd lfh-off lfh-end data-off comp uncomp
+                           crc method name-off nlen))))))))
+
+  ;; Core zero-alloc single CD + LFH entry validator (shared by archive and single-entry APIs).
+  (def- validate-entry-core-into ((buf &u8-vec) (start i64) (cd-off-limit i64) (cd-end i64)
+                                  (cd-pos i64) (flags i64) (max-ratio i64) (min-lfh-off i64)
+                                  (meta !i64-vec)) -> !i64-vec
+    (if (or (< cd-pos cd-off-limit) (> cd-pos cd-end) (< (- cd-end cd-pos) 46))
+      (meta-fail meta -5)
+      (let* ((cabs (+ start cd-pos))
+             (sig (read-u32 buf cabs))
+             (ver-made (read-u16 buf (+ cabs 4)))
+             (gpbf (read-u16 buf (+ cabs 8)))
+             (method (read-u16 buf (+ cabs 10)))
+             (crc (read-u32 buf (+ cabs 16)))
+             (raw-comp (read-u32 buf (+ cabs 20)))
+             (raw-uncomp (read-u32 buf (+ cabs 24)))
+             (nlen (read-u16 buf (+ cabs 28)))
+             (exlen (read-u16 buf (+ cabs 30)))
+             (clen (read-u16 buf (+ cabs 32)))
+             (raw-disk (read-u16 buf (+ cabs 34)))
+             (ext-attr (read-u32 buf (+ cabs 38)))
+             (raw-off (read-u32 buf (+ cabs 42)))
+             (entry-tot (+ (+ (+ 46 nlen) exlen) clen)))
+        (cond
+          ((not (= sig 33639248)) (meta-fail meta -5))
+          ((> entry-tot (- cd-end cd-pos)) (meta-fail meta -5))
+          (t
+           (let (((m1 !i64-vec)
+                  (resolve-cd-z64-into buf (+ (+ cabs 46) nlen) exlen flags
+                                       raw-comp raw-uncomp raw-off raw-disk meta)))
+             (if (< (get-i64 m1 0) 0)
+               m1
+               (finish-entry-into buf start cd-off-limit cabs (+ cd-pos entry-tot) flags
+                                  max-ratio min-lfh-off ver-made gpbf method crc nlen
+                                  ext-attr (+ cd-pos 46) m1))))))))
+
+  ;; Zero-alloc single CD + LFH pair validator populating caller-owned 10-slot `meta`.
+  ;; `cd-off-limit` is the archive's `cd_offset`, `cd-end` is `cd_offset + cd_size`, and `cd-pos` is
+  ;; this CD header's offset relative to `start`. Returns `meta[0] = next-cd-pos` on OK or `-1..-13`.
+  (def zip-validate-entry-header-into ((buf &u8-vec) (start i64) (end i64)
+                                       (cd-off-limit i64) (cd-end i64) (cd-pos i64)
+                                       (flags i64) (max-ratio i64)
+                                       (meta !i64-vec)) -> !i64-vec
+    (let ((span (- end start)))
+      (cond
+        ((or (not (check-bounds (u8-vec-len buf) start end))
+             (not (zip-flags-valid? flags))
+             (< max-ratio 0) (> max-ratio 1048576)
+             (< (i64-vec-len meta) 10)
+             (< cd-off-limit 0) (< cd-end cd-off-limit) (> cd-end span)
+             (< cd-pos cd-off-limit) (> cd-pos cd-end))
+         (meta-fail meta -1))
+        (t
+         (validate-entry-core-into buf start cd-off-limit cd-end cd-pos flags max-ratio 0 meta)))))
+
+  ;; ==========================================================================
+  ;; 6. Single-Pass O(N) Archive Validator (`zip-validate-archive-into`)
+  ;; ==========================================================================
+
+  ;; Compute lower bound for entry `idx`'s `lfh-off` (`-1` forbids preamble at `idx==0`, `prev-end` enforces monotonic spans).
+  (def- entry-min-lfh-off ((idx i64) (flags i64) (prev-end i64)) -> i64
+    (if (= idx 0) (if (flag-set? flags 2) 0 -1) prev-end))
+
+  ;; Record first entry's `lfh-off` when `idx == 0`, preserving `first-lfh` thereafter.
+  (def- pick-first-lfh ((idx i64) (lfh-off i64) (first-lfh i64)) -> i64
+    (if (= idx 0) lfh-off first-lfh))
+
+  ;; Accumulate per-entry feature flags (`2`=preamble, `4`=data-desc, `8`=DEFLATE, `16`=symlink).
+  (def- update-entry-features ((buf &u8-vec) (cabs i64) (idx i64) (lfh-off i64) (fseen i64)) -> i64
+    (let* ((ver-made (read-u16 buf (+ cabs 4)))
+           (gpbf (read-u16 buf (+ cabs 8)))
+           (method (read-u16 buf (+ cabs 10)))
+           (ext-attr (read-u32 buf (+ cabs 38)))
+           (f0 (if (and (= idx 0) (> lfh-off 0)) (set-flag-bit fseen 2) fseen))
+           (f1 (if (flag-set? gpbf 8) (set-flag-bit f0 4) f0))
+           (f2 (if (= method 8) (set-flag-bit f1 8) f1)))
+      (if (unix-symlink? ver-made ext-attr) (set-flag-bit f2 16) f2)))
+
+  ;; Tail-recursive O(N) Central Directory scan validating every CD+LFH pair, strict monotonic
+  ;; non-overlapping LFH spans (`prev-end <= lfh-off`), preamble rules, and total expansion caps.
+  (def- scan-cd-loop ((buf &u8-vec) (start i64) (span i64) (cd-off i64) (cd-sz i64)
+                      (cd-end i64) (eocd-off i64) (total-entries i64) (flags i64)
+                      (max-total-uncomp i64) (max-ratio i64)
+                      (cd-pos i64) (idx i64) (first-lfh i64) (prev-end i64)
+                      (tot-comp i64) (tot-uncomp i64) (fseen i64)
+                      (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= idx total-entries)
+       (if (not (= cd-pos cd-end))
+         (meta-fail meta -5)
+         (meta-write meta span total-entries cd-off cd-sz eocd-off
+                     tot-comp tot-uncomp first-lfh prev-end fseen)))
+      ((<= rem 0) (meta-fail meta -5))
+      (t
+       (let* ((cabs (+ start cd-pos))
+              ((m1 !i64-vec)
+               (validate-entry-core-into buf start cd-off cd-end cd-pos flags max-ratio
+                                         (entry-min-lfh-off idx flags prev-end) meta))
+              (next-cd (get-i64 m1 0)))
+         (if (< next-cd 0)
+           m1
+           (let* ((lfh-off (get-i64 m1 1))
+                  (lfh-end (get-i64 m1 2))
+                  (ntot-comp (add-bounded tot-comp (get-i64 m1 4)))
+                  (ntot-uncomp (add-bounded tot-uncomp (get-i64 m1 5))))
+             (if (or (< ntot-comp 0) (< ntot-uncomp 0) (> ntot-uncomp max-total-uncomp))
+               (meta-fail m1 -13)
+               (scan-cd-loop buf start span cd-off cd-sz cd-end eocd-off total-entries flags
+                             max-total-uncomp max-ratio next-cd (+ idx 1)
+                             (pick-first-lfh idx lfh-off first-lfh) lfh-end
+                             ntot-comp ntot-uncomp
+                             (update-entry-features buf cabs idx lfh-off fseen)
+                             m1 (- rem 1)))))))))
+
+  ;; Validate archive-level EOCD layout, preamble, and entry-count cap, then run `scan-cd-loop`.
+  (def- validate-archive-after-eocd ((buf &u8-vec) (start i64) (span i64) (flags i64)
+                                     (max-entries i64) (max-total-uncomp i64) (max-ratio i64)
+                                     (meta !i64-vec)) -> !i64-vec
+    (let* ((t-ent (get-i64 meta 1))
+           (cd-off (get-i64 meta 2))
+           (cd-sz (get-i64 meta 3))
+           (eocd-off (get-i64 meta 4))
+           (cd-end (get-i64 meta 5))
+           (is-z64 (get-i64 meta 9))
+           (cd-sum (add-bounded cd-off cd-sz)))
+      (cond
+        ((or (< cd-sum 0) (not (= cd-sum cd-end))) (meta-fail meta -4))
+        ((< t-ent 0) (meta-fail meta -2))
+        ((> t-ent max-entries) (meta-fail meta -13))
+        ((= t-ent 0)
+         (cond
+           ((not (= cd-sz 0)) (meta-fail meta -5))
+           ((and (> cd-off 0) (not (flag-set? flags 2))) (meta-fail meta -4))
+           (t
+            (let ((fs (if (> cd-off 0) (set-flag-bit is-z64 2) is-z64)))
+              (meta-write meta span 0 cd-off 0 eocd-off 0 0 0 0 fs)))))
+        (t
+         (scan-cd-loop buf start span cd-off cd-sz cd-end eocd-off t-ent flags
+                       max-total-uncomp max-ratio cd-off 0 0 0 0 0 is-z64 meta (+ t-ent 1))))))
+
+  ;; Zero-alloc single-pass O(N) PKZIP / ZIP64 anti-CVE archive validator into 10-slot `meta`.
+  ;; Returns `meta[0] = span >= 22` on OK or exact negative error code `-1..-13`.
+  (def zip-validate-archive-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                                  (max-entries i64) (max-total-uncomp i64) (max-ratio i64)
+                                  (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (not (zip-flags-valid? flags))
+           (< max-entries 1) (> max-entries 65536)
+           (< max-total-uncomp 0) (> max-total-uncomp (max-fixnum))
+           (< max-ratio 0) (> max-ratio 1048576)
+           (< (i64-vec-len meta) 10))
+       (meta-fail meta -1))
+      (t
+       (let* ((span (- end start))
+              ((m1 !i64-vec) (parse-eocd-into buf start span flags meta)))
+         (if (< (get-i64 m1 0) 0)
+           m1
+           (validate-archive-after-eocd buf start span flags
+                                        max-entries max-total-uncomp max-ratio m1))))))
+
+  ;; Convenience archive validator returning `span >= 22` on OK or exact negative error `-1..-13`.
+  (def zip-validate-archive ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                             (max-entries i64) (max-total-uncomp i64) (max-ratio i64)) -> i64
+    (zip-meta-rc (zip-validate-archive-into buf start end flags max-entries
+                                            max-total-uncomp max-ratio (zip-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[start..end)` is a valid safe ZIP archive.
+  (def zip-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                   (max-entries i64) (max-total-uncomp i64) (max-ratio i64)) -> bool
+    (>= (zip-validate-archive buf start end flags max-entries max-total-uncomp max-ratio) 0))
+
+  ;; ==========================================================================
+  ;; 7. Zero-Alloc Minimal Checked STORED PKZIP Encoders (`-14`, Untouched `dst`)
+  ;; ==========================================================================
+
+  ;; Tail-recursive byte copy from `src[sp..sp+rem)` into `dst[wp..wp+rem)`.
+  (def- copy-u8-loop ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-u8-loop src (+ sp 1) (put-u8 dst wp (get-u8 src sp)) (+ wp 1) (- rem 1))))
+
+  ;; Copy `n` bytes from `src[sp..sp+n)` into `dst[wp..wp+n)` when `n > 0`.
+  (def- copy-u8 ((src &u8-vec) (sp i64) (dst !u8-vec) (wp i64) (n i64)) -> !u8-vec
+    (if (<= n 0) dst (copy-u8-loop src sp dst wp n)))
+
+  ;; Exact byte size of one STORED Local File Header + filename + payload, or `-1` on invalid lengths.
+  (def zip-stored-lfh-size ((name-len i64) (data-len i64)) -> i64
+    (if (or (< name-len 1) (> name-len 4096) (< data-len 0) (> data-len 4294967295))
+      -1
+      (add-bounded (+ 30 name-len) data-len)))
+
+  ;; Exact byte size of a minimal STORED single-file ZIP32 archive (`LFH + CD + EOCD`), or `-1`.
+  (def zip-single-file-archive-size ((name-len i64) (data-len i64)) -> i64
+    (let ((lfh-sz (zip-stored-lfh-size name-len data-len)))
+      (if (or (< lfh-sz 0) (> lfh-sz 4294967295))
+        -1
+        (add-bounded lfh-sz (+ (+ 46 name-len) 22)))))
+
+  ;; Write 30-byte STORED Local File Header at `dst[wp..wp+30)`.
+  (def- write-lfh-hdr ((dst !u8-vec) (wp i64) (crc i64) (data-len i64) (name-len i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (write-u32 dst wp 67324752))
+           ((d1 !u8-vec) (write-u16 d0 (+ wp 4) 20))
+           ((d2 !u8-vec) (write-u16 d1 (+ wp 6) 0))
+           ((d3 !u8-vec) (write-u16 d2 (+ wp 8) 0))
+           ((d4 !u8-vec) (write-u16 d3 (+ wp 10) 0))
+           ((d5 !u8-vec) (write-u16 d4 (+ wp 12) 33))
+           ((d6 !u8-vec) (write-u32 d5 (+ wp 14) crc))
+           ((d7 !u8-vec) (write-u32 d6 (+ wp 18) data-len))
+           ((d8 !u8-vec) (write-u32 d7 (+ wp 22) data-len))
+           ((d9 !u8-vec) (write-u16 d8 (+ wp 26) name-len)))
+      (write-u16 d9 (+ wp 28) 0)))
+
+  ;; Write 46-byte STORED Central Directory header at `dst[wp..wp+46)` with `lfh-off = 0`.
+  (def- write-cd-hdr ((dst !u8-vec) (wp i64) (crc i64) (data-len i64)
+                      (name-len i64) (is-dir bool)) -> !u8-vec
+    (let* ((ext-attr (if is-dir 1106051072 2175008768))
+           ((d0 !u8-vec) (write-u32 dst wp 33639248))
+           ((d1 !u8-vec) (write-u16 d0 (+ wp 4) 788))
+           ((d2 !u8-vec) (write-u16 d1 (+ wp 6) 20))
+           ((d3 !u8-vec) (write-u16 d2 (+ wp 8) 0))
+           ((d4 !u8-vec) (write-u16 d3 (+ wp 10) 0))
+           ((d5 !u8-vec) (write-u16 d4 (+ wp 12) 0))
+           ((d6 !u8-vec) (write-u16 d5 (+ wp 14) 33))
+           ((d7 !u8-vec) (write-u32 d6 (+ wp 16) crc))
+           ((d8 !u8-vec) (write-u32 d7 (+ wp 20) data-len))
+           ((d9 !u8-vec) (write-u32 d8 (+ wp 24) data-len))
+           ((da !u8-vec) (write-u16 d9 (+ wp 28) name-len))
+           ((db !u8-vec) (write-u16 da (+ wp 30) 0))
+           ((dc !u8-vec) (write-u16 db (+ wp 32) 0))
+           ((dd !u8-vec) (write-u16 dc (+ wp 34) 0))
+           ((de !u8-vec) (write-u16 dd (+ wp 36) 0))
+           ((df !u8-vec) (write-u32 de (+ wp 38) ext-attr)))
+      (write-u32 df (+ wp 42) 0)))
+
+  ;; Write 22-byte single-file EOCD record at `dst[wp..wp+22)`.
+  (def- write-eocd ((dst !u8-vec) (wp i64) (cd-size i64) (cd-off i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (write-u32 dst wp 101010256))
+           ((d1 !u8-vec) (write-u16 d0 (+ wp 4) 0))
+           ((d2 !u8-vec) (write-u16 d1 (+ wp 6) 0))
+           ((d3 !u8-vec) (write-u16 d2 (+ wp 8) 1))
+           ((d4 !u8-vec) (write-u16 d3 (+ wp 10) 1))
+           ((d5 !u8-vec) (write-u32 d4 (+ wp 12) cd-size))
+           ((d6 !u8-vec) (write-u32 d5 (+ wp 16) cd-off)))
+      (write-u16 d6 (+ wp 20) 0)))
+
+  ;; Validate all parameters and `dst` capacity for `zip-encode-stored-entry-into`.
+  ;; `crc32 == -1` selects automatic IEEE CRC-32 computation; `0..4294967295` uses caller CRC-32.
+  (def zip-encode-stored-entry-check ((name &u8-vec) (name-pos i64) (name-len i64)
+                                      (data &u8-vec) (data-pos i64) (data-len i64)
+                                      (crc32 i64) (dst-len i64) (dst-off i64)) -> i64
+    (let ((need (zip-stored-lfh-size name-len data-len)))
+      (cond
+        ((or (< need 0)
+             (< crc32 -1) (> crc32 4294967295)
+             (not (check-span (u8-vec-len name) name-pos name-len))
+             (not (check-span (u8-vec-len data) data-pos data-len))
+             (not (check-span dst-len dst-off need))
+             (not (entry-name-safe? name name-pos name-len data-len data-len)))
+         -14)
+        (t need))))
+
+  ;; Zero-alloc STORED Local File Header + filename + payload encoder into `dst[dst-off..]`.
+  ;; Uses real IEEE CRC-32 when `crc32 == -1`, or exact caller `crc32`; leaves `dst` untouched on `-14`.
+  (def zip-encode-stored-entry-into ((name &u8-vec) (name-pos i64) (name-len i64)
+                                     (data &u8-vec) (data-pos i64) (data-len i64)
+                                     (crc32 i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (zip-encode-stored-entry-check name name-pos name-len data data-pos data-len
+                                          crc32 (u8-vec-len dst) dst-off)
+           0)
+      dst
+      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))
+             ((d0 !u8-vec) (write-lfh-hdr dst dst-off eff-crc data-len name-len))
+             ((d1 !u8-vec) (copy-u8 name name-pos d0 (+ dst-off 30) name-len)))
+        (copy-u8 data data-pos d1 (+ (+ dst-off 30) name-len) data-len))))
+
+  ;; Validate all parameters and `dst` capacity for `zip-encode-single-file-archive-into`.
+  ;; Returns total archive byte length on OK or `-14` on any invalid parameter or short `dst`.
+  (def zip-encode-single-file-archive-check ((name &u8-vec) (name-pos i64) (name-len i64)
+                                             (data &u8-vec) (data-pos i64) (data-len i64)
+                                             (crc32 i64) (dst-len i64) (dst-off i64)) -> i64
+    (let ((need (zip-single-file-archive-size name-len data-len)))
+      (cond
+        ((or (< need 0)
+             (< crc32 -1) (> crc32 4294967295)
+             (not (check-span (u8-vec-len name) name-pos name-len))
+             (not (check-span (u8-vec-len data) data-pos data-len))
+             (not (check-span dst-len dst-off need))
+             (not (entry-name-safe? name name-pos name-len data-len data-len)))
+         -14)
+        (t need))))
+
+  ;; Zero-alloc minimal STORED single-file PKZIP archive encoder (`LFH + CD + EOCD`) into `dst[dst-off..]`.
+  ;; Uses real IEEE CRC-32 when `crc32 == -1`, or exact caller `crc32`; leaves `dst` untouched on `-14`.
+  (def zip-encode-single-file-archive-into ((name &u8-vec) (name-pos i64) (name-len i64)
+                                            (data &u8-vec) (data-pos i64) (data-len i64)
+                                            (crc32 i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (< (zip-encode-single-file-archive-check name name-pos name-len data data-pos data-len
+                                                 crc32 (u8-vec-len dst) dst-off)
+           0)
+      dst
+      (let* ((eff-crc (if (= crc32 -1) (zip-crc32 data data-pos data-len) crc32))
+             (lfh-sz (+ (+ 30 name-len) data-len))
+             (cd-sz (+ 46 name-len))
+             (cd-wp (+ dst-off lfh-sz))
+             (is-dir (= (get-u8 name (+ name-pos (- name-len 1))) 47))
+             ((d0 !u8-vec) (write-lfh-hdr dst dst-off eff-crc data-len name-len))
+             ((d1 !u8-vec) (copy-u8 name name-pos d0 (+ dst-off 30) name-len))
+             ((d2 !u8-vec) (copy-u8 data data-pos d1 (+ (+ dst-off 30) name-len) data-len))
+             ((d3 !u8-vec) (write-cd-hdr d2 cd-wp eff-crc data-len name-len is-dir))
+             ((d4 !u8-vec) (copy-u8 name name-pos d3 (+ cd-wp 46) name-len)))
+        (write-eocd d4 (+ cd-wp cd-sz) cd-sz lfh-sz)))))
