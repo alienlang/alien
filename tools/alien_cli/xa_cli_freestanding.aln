@@ -1,4 +1,4 @@
-;;; xa_cli_freestanding.aln -- Freestanding Typed Alien-S targets (x86-64-none / aarch64-none)
+;;; xa_cli_freestanding.aln -- Freestanding Typed Alien-S targets (x86-64-none / aarch64-none / aarch64-apple-none / wasm32-none)
 ;;; and direct --lean --alien-s passthrough for build/alien.
 ;;; Pure-by-default v2 compliant: zero defvar/setq/while, 100% tail-recursive.
 
@@ -46,7 +46,7 @@
     (print "  --phys-addr <addr>        Page-aligned physical load address for --out-elf (required for high-half VA)")
     (print "  --entry <leaf>            Entry leaf name for --out-elf e_entry (default: first leaf)")
     (print "  --section <name>          Executable section name for --out-obj (default: .text)")
-    (print "  --hidden                  Mark all defined global symbols STV_HIDDEN (ELF64) / N_PEXT (Mach-O64; --out-obj only)")
+    (print "  --hidden                  Mark all defined global symbols STV_HIDDEN (ELF64) / N_PEXT (Mach-O64) / VISIBILITY_HIDDEN (Wasm32; --out-obj only)")
     (print "  --header-size-t           Emit size_t (instead of int64_t) for Typed Alien-S slice lengths in --emit-header")
     (print "  --sym-prefix <pfx>        Optional symbol prefix for emitted ELF/C/symmap leaf names")
     (print "  --leaf-align <1|4|16|32|64> Per-leaf alignment in bytes (default: 32; 1 rejected on aarch64-none)")
@@ -89,6 +89,7 @@
     ((equal k "debug-prefix-map-rev") "--debug-prefix-map")
     ((equal k "target-set") "--target")
     ((equal k "freestanding") "--freestanding")
+    ((equal k "lib") "--lib")
     ((equal k "hidden") "--hidden")
     (t (xac-flag-for-key opts k))))
 
@@ -116,6 +117,10 @@
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
+
+;; Strict positive allowlist for `wasm32-none` (adds `--lib` and `--freestanding` for C/Rust/Wasm32 library workflows).
+(def- xac-fs-wasm-allowed-key-p ((k str)) -> bool
+  (or (xac-fs-allowed-key-p k) (equal k "lib") (equal k "freestanding")))
 
 ;; Find the first active option key from keys and return its user-facing flag spelling, or nil.
 (def- xac-first-active-key ((opts xac-Opts) (keys xac-StrList)) -> any
@@ -184,9 +189,11 @@
 (def xac-fs-validate-opts ((opts xac-Opts)) -> any
   (let* ((tgt (xac-target-name opts))
          (fs-none-p (xac-freestanding-target-p opts))
+         (wasm-none-p (equal tgt "wasm32-none"))
          (apple-p (xac-fs-apple-tgt-p tgt))
          (android-p (xac-android-target-p opts))
-         (badk (xac-find-bad-opt-key (map-keys opts) opts xac-fs-allowed-key-p))
+         (badk (xac-find-bad-opt-key (map-keys opts) opts
+                 (if wasm-none-p xac-fs-wasm-allowed-key-p xac-fs-allowed-key-p)))
          (caps (get opts "caps"))
          (has-obj (not (null (get opts "out-obj"))))
          (has-elf (not (null (get opts "bin"))))
@@ -196,7 +203,9 @@
     (cond
       ((get opts "otel")
        "--otel is unsupported on freestanding or compact-tc targets")
-      ((or (xac-wasm-target-p opts) (xac-windows-target-p opts))
+      ((xac-wasm-target-p opts)
+       (cat "--alien-s is not supported on target " tgt " (use --target wasm32-none for freestanding Wasm32 relocatable .o)"))
+      ((xac-windows-target-p opts)
        (cat "--alien-s is not supported on target " tgt))
       ((not (null badk))
        (cat "freestanding target " tgt " does not support " (xac-fs-flag-name opts badk)))
@@ -204,10 +213,10 @@
        (cat "freestanding target " tgt " only supports --caps none (got --caps " caps ")"))
       ((null (get opts "file")) "freestanding compilation requires --file <path>")
       ((or (fx= (len (get opts "file")) 0) (xac-has-bad-path-ctrl-p (get opts "file"))) "invalid --file path")
-      ((and has-elf (or apple-p (not fs-none-p)))
+      ((and has-elf (or apple-p wasm-none-p (not fs-none-p)))
        (cat "--out-elf is not supported on " tgt " in Typed Alien-S mode (use --out-obj)"))
-      ((and has-bin (not fs-none-p))
-       (cat "--out-bin requires a *-none freestanding target (use --out-obj on " tgt ")"))
+      ((and has-bin (or wasm-none-p (not fs-none-p)))
+       (cat "--out-bin is not supported on " tgt " (use --out-obj)"))
       ((not has-primary)
        "freestanding compilation requires at least one primary output (--out-obj, --out-elf, or --out-bin)")
       ((and (not (null (get opts "base-addr"))) (not has-elf)) "--base-addr requires --out-elf")
@@ -216,7 +225,12 @@
       ((and (not (null (get opts "section"))) (not has-obj)) "--section requires --out-obj")
       ((and (get opts "hidden") (not has-obj)) "--hidden requires --out-obj")
       ((and (get opts "header-size-t") (null (get opts "emit-header"))) "--header-size-t requires --emit-header <path>")
-      ((and apple-p (not (null (get opts "section")))) "--section is only supported on ELF64 targets")
+      ((and wasm-none-p (get opts "header-size-t")) "--header-size-t is not supported on wasm32-none (requires 64-bit size_t)")
+      ((and (or apple-p wasm-none-p) (not (null (get opts "section")))) "--section is only supported on ELF64 targets")
+      ((and wasm-none-p (not (null (get opts "leaf-align")))) "--leaf-align is not supported on wasm32-none")
+      ((and wasm-none-p (get opts "allow-priv-isa")) "--allow-priv-isa is not supported on wasm32-none")
+      ((and wasm-none-p (not (null (get opts "emit-mir")))) "--emit-mir is not supported on wasm32-none")
+      ((and wasm-none-p (get opts "verify-ir")) "--verify-ir is not supported on wasm32-none")
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
       ((and (not apple-p) (not (null (get opts "minos")))) "--minos requires an Apple AArch64 target")
       ((and (not apple-p) (not (null (get opts "sdk-version")))) "--sdk-version requires an Apple AArch64 target")
@@ -416,7 +430,10 @@
 (def- xac-fs-compile-argv ((opts xac-Opts) (compiler str) (staged (list (vec any))) (tmp-mir any)) -> xac-StrList
   (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--"
                             "--target" (xac-target-name opts) "--file" (get opts "file"))))
-         (r1 (xac-push-opt-flag r0 "--alien-s" (get opts "alien-s")))
+         (r1 (xac-push-opt-flag
+               (xac-push-opt-flag (xac-push-opt-flag r0 "--alien-s" (get opts "alien-s"))
+                 "--lib" (get opts "lib"))
+               "--freestanding" (get opts "freestanding")))
          (r2 (xac-fs-push-rep r1 "--quoted-def" (reverse (map-get-or opts "quoted-defs-rev" nil))))
          (opt-f (cond ((get opts "opt-size") "-Os") ((get opts "o2") "-O2") (t "-O1")))
          (lse-v (get opts "a64-lse"))
@@ -572,6 +589,8 @@
        "--target x86-64-none conflicts with --isa-oracle aarch64")
       ((and (or (equal tgt "aarch64-none") (equal tgt "aarch64-apple-none")) (equal oracle "x86-64"))
        (cat "--target " tgt " conflicts with --isa-oracle x86-64"))
+      ((and (equal tgt "wasm32-none") (not (null oracle)))
+       (cat "--target wasm32-none conflicts with --isa-oracle " oracle))
       (t nil))))
 
 ;; Find the last index `<= i` of byte `b` in string `s`, or `-1` when absent.

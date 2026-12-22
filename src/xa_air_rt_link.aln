@@ -2008,26 +2008,34 @@
     (let ((b (car bindings)))
       (xa-air-rt-s-push-inits (cdr bindings)
         (if (and (pairp b) (xa-air-proper-list-p b) (fx= (xa-list-len b) 3)) (cons (nth 2 b) stk) stk)))))
-;; Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes.
-(def xa-air-rt-s-collect-deps (stk callees sync)
+;; Seed a HAMT set from an initial callee list so `xa-air-rt-s-collect-deps` preserves its 3-arg API.
+(def- xa-air-rt-s-seed-seen (cs m)
+  (if (null cs) m (xa-air-rt-s-seed-seen (cdr cs) (xa-sb-put (car cs) t m))))
+;; O(N) dependency collector using HAMT `seen` set while preserving deterministic `callees` list order.
+(def- xa-air-rt-s-collect-deps-map (stk callees seen sync)
   (if (null stk)
     (cons callees sync)
     (let ((x (car stk)) (rest (cdr stk)))
       (if (not (and (pairp x) (xa-air-proper-list-p x)))
-        (xa-air-rt-s-collect-deps rest callees sync)
+        (xa-air-rt-s-collect-deps-map rest callees seen sync)
         (let ((op (car x)) (args (cdr x)))
           (cond
             ((and (or (eq op 'let) (eq op 'let*)) (pairp args))
-             (xa-air-rt-s-collect-deps (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees sync))
+             (xa-air-rt-s-collect-deps-map (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees seen sync))
             ((and (eq op 'let-mv) (pairp args) (pairp (cdr args)))
-             (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) callees sync))
+             (xa-air-rt-s-collect-deps-map (xa-append-fast (cdr args) rest) callees seen sync))
             ((and (eq op 'call-leaf) (pairp args) (symbolp (car args)))
              (let* ((nm (symbol-to-string (car args)))
-                    (cs (if (xa-air-rt-in-list-p nm callees) callees (cons nm callees))))
-               (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) cs sync)))
+                    (hit (xa-sb-has-p nm seen))
+                    (cs (if hit callees (cons nm callees)))
+                    (sn (if hit seen (xa-sb-put nm t seen))))
+               (xa-air-rt-s-collect-deps-map (xa-append-fast (cdr args) rest) cs sn sync)))
             (t
              (let* ((tail (xa-append-fast args rest)) (todo (if (pairp op) (cons op tail) tail)))
-               (xa-air-rt-s-collect-deps todo callees (or sync (xa-air-rt-s-io-op-p op)))))))))))
+               (xa-air-rt-s-collect-deps-map todo callees seen (or sync (xa-air-rt-s-io-op-p op)))))))))))
+;; Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes in O(N).
+(def xa-air-rt-s-collect-deps (stk callees sync)
+  (xa-air-rt-s-collect-deps-map stk callees (xa-air-rt-s-seed-seen callees (map)) sync))
 ;; Queries already-completed callees in dependency order to propagate synchronization transitively.
 (def- xa-air-rt-s-sync-callee-p (callees state)
   (cond
