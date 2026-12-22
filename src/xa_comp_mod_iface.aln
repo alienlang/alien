@@ -261,9 +261,8 @@
           (xa-cmod-xcmstrs cmodp) (xa-cmod-xcmstrord cmodp)
           (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
           (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp))))))
-;; Compile one x86-64 incremental module through the AIR pipeline (shared XAO frontend, optional -O2 / ACR passes,
-;; AIR lowering/opt, AIR x86-64 codegen for the portable or ACR runtime) into `XAO1` text or `XAO7` binary.
-(def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
+;; Pure core compiling one x86-64 incremental module into `XAO1`, `XAO7`, or `(cons XAOA xis-bytes)`.
+(def- xa-compile-xao-air-x64-core-ex (forms0 objid extalist forcehooks ifitems xao7-p xme-p xaoa-p xis-tbl) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
          (unit (xa-nt-unit forms0 xme-p))
          (mforms (xa-expand-program-if (car unit) ifm))
@@ -302,7 +301,11 @@
          (fn-lbl-map-ext (xa-xao-a64-ext-lbls-loop extalist1 local-set (map)))
          (top-fn (xa-air-pick-top-fn-pfx (xa-cmod-xcmfuns mod1ty) fn-lbl-map-ext (cat "xa_top_" objid) 0))
          (lr (xa-air-l-lower-mod-cmod-opts mod1ty top-fn (list (cat "xao_" objid) t ext-sigs)))
-         (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) mod1ty))
+         (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) mod1ty))
+         (xis-ex (if xaoa-p (xa-xis-export-hmod hmod0 mod1ty (or (xa-cli-xis-owner) objid) nil o2 strict-tc no-tc) (cons "" (map))))
+         (xis-sp (if xaoa-p (xa-xis-splice-hmod hmod0 xis-tbl local-set o2 no-tc) (cons hmod0 nil)))
+         (hmod (car xis-sp))
+         (xis-uses (cdr xis-sp))
          (mod-data (xa-air-mod-data hmod))
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
@@ -342,10 +345,17 @@
          (mod5 (car ipr))
          (init-ir (cdr ipr))
          (code-forms (reverse (xa-rev-prepend init-ir (xa-rev-prepend hook-ir (car t-flat)))))
-         (tres0 (if xao7-p (xa-xao-enc-text-bin code-forms) (xa-xao-enc-text code-forms)))
+         (tres0 (cond
+                  ((and xaoa-p (not acr-mode))
+                   (xa-xaoa-enc-text-x64
+                     (xa-xaoa-unit-specs u-irs (car f-sp) t-irs (cdr f-sp) fn-lbl-map hook-ir init-ir initlbl objid bt-end-lbl mod5 nil)))
+                  (xao7-p (xa-xao-enc-text-bin code-forms))
+                  (t (xa-xao-enc-text code-forms))))
          (ute-pr (xa-xao-extract-user-text-end (nth 2 tres0) bt-end-lbl nil))
          (user-text-end (car ute-pr))
-         (tres (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0)))
+         (tres (if (and xaoa-p (not acr-mode))
+                 (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0) (nth 4 tres0))
+                 (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0))))
          (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord mod5)) mod5 nil))
          (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod5)) mod5 g2))
          (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord mod5)) mod5 g3))
@@ -360,68 +370,30 @@
                (xa-emit-data-fnclos (xa-cmod-xcmfunord mod5) mod5 c4)))
          (cres (if xao7-p (xa-xao-enc-data-bin (reverse c5)) (xa-xao-enc-data (reverse c5))))
          (expnames (xa-export-names-for mod5)))
-    (xa-xao-abi-desc-emit mod5 lmod xao7-p
-      (if xao7-p
-        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
-        (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
+    (if (and xaoa-p (not acr-mode))
+      (cons (xa-xaoa-format objid initlbl nil tres gres mres (xa-xaoa-cres-aln cres (reverse c5)) expnames mod5 nil user-text-end (cdr xis-ex) xis-uses)
+            (car xis-ex))
+      (xa-xao-abi-desc-emit mod5 lmod xao7-p
+        (if xao7-p
+          (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
+          (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end))))))
+
+;; Compile one x86-64 incremental module through the AIR pipeline into `XAO1`, `XAO7`, or `XAOA`.
+(def xa-compile-xao-air-x64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
+  (let ((xaoa-p (and xao7-p (xa-cli-xaoa-p))))
+    (if xaoa-p
+      (car (xa-compile-xao-air-x64-core-ex forms0 objid extalist forcehooks ifitems t xme-p t (map)))
+      (xa-compile-xao-air-x64-core-ex forms0 objid extalist forcehooks ifitems xao7-p xme-p nil (map)))))
+
+;; Pure XAOA x86-64 entrypoint returning `(cons xaoa-bytes xis-bytes)` for the thin `!fs` CLI wrapper.
+(def xa-compile-xao-air-x64-core-xaoa (forms0 objid extalist forcehooks ifitems xme-p xis-tbl) (!jit !io !try)
+  (xa-compile-xao-air-x64-core-ex forms0 objid extalist forcehooks ifitems t xme-p t xis-tbl))
 ;; Compile one x86-64 AIR module into text-format `XAO1`.
 (def- xa-compile-xao-air-x64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems nil nil))
 ;; Compile one x86-64 AIR module into binary `XAO7`.
 (def- xa-compile-xao7-air-x64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
   (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems t nil))
-;; Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
-;; a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
-(def- xa-compile-rt-xao-air-x64-fmt (xao7-p) (!io !try)
-  (let* ((otel-p (xa-cli-otel-p))
-         (rt-tgt (xa-air-rt-target-with-otel "x86-64" otel-p))
-         (rt-pr (xa-air-rt-full-mod-and-lbl-map rt-tgt))
-         (rt-mod (car rt-pr))
-         (rt-fn-lbl-map (cdr rt-pr))
-         (fpre (xa-be-x64-fpx-preconds rt-mod))
-         (proof-labels (put rt-fn-lbl-map 'xa-fpx-runtime-preconditions fpre))
-         (cmod0 (xa-cmod-with-otel (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") otel-p))
-         (rt-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
-         (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) proof-labels rt-dm cmod0 nil))
-         (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
-         (rt-irs (nth 0 rt-pl))
-         (cmod1 (xa-cmod-upd (nth 1 rt-pl) :code nil))
-         (need-init (or (not (null (xa-cmod-xcmquos cmod1))) (not (null (xa-cmod-xcmsymord cmod1)))
-                        (not (null (xa-cmod-xcmbigord cmod1)))))
-         (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
-         (cmod2 (car ipr))
-         (init-ir (cdr ipr))
-         (tramp-code (xa-append-fast (xa-air-m4b-trampoline-ir-mask (if otel-p 261118 195582)) (xa-air-m4b-jit-compat-ir)))
-         (rt-code0 (xa-air-xao-x64-flatten-irs rt-irs cmod2 (xa-rev-prepend tramp-code nil)))
-         (rt-code (reverse (if need-init (xa-rev-prepend init-ir rt-code0) rt-code0)))
-         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) otel-p))
-         (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord cmod2)) cmod2 nil))
-         (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos cmod2)) cmod2 g2))
-         (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord cmod2)) cmod2 g3))
-         (ec1 (xa-emit-data-symstrs (reverse (xa-cmod-xcmsymord cmod2)) cmod2 nil))
-         (ec2 (xa-emit-data-bigstrs (reverse (xa-cmod-xcmbigord cmod2)) cmod2 ec1))
-         (ec3 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord cmod2)) cmod2 ec2))
-         (extra-c (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod2)) ec3)))
-         (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs nil otel-p) extra-c))
-         (def-lbls (xa-air-m4b-collect-data-lbls rt-code
-                     (xa-air-m4b-collect-data-lbls rt-data0 (xa-lbl-put "xa_bss_base" t nil))))
-         (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil))
-         (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs jit-syms otel-p) extra-c))
-         (tres (if xao7-p (xa-xao-enc-text-bin rt-code) (xa-xao-enc-text rt-code)))
-         (gres
-           (cond
-             ((null g4) (list 0 "" nil nil))
-             (xao7-p (xa-xao-enc-data-bin (reverse g4)))
-             (t (xa-xao-enc-data (reverse g4)))))
-         (mres (list 0 "" nil nil))
-         (cres (if xao7-p (xa-xao-enc-data-bin rt-data) (xa-xao-enc-data rt-data))))
-    (if xao7-p
-      (xa-xao7-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres cres nil (xa-cmod-new) nil 0)
-      (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0))))
-;; Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
-(def xa-compile-rt-xao-air-x64 () (!io !try) (xa-compile-rt-xao-air-x64-fmt nil))
-;; Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
-(def xa-compile-rt-xao7-air-x64 () (!io !try) (xa-compile-rt-xao-air-x64-fmt t))
 ;; Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
 (def- xa-xao-acr-rt-manifest ()
   (let* ((all-forms (xa-append-fast (xa-acr-rt-forms)
@@ -1193,6 +1165,10 @@
       (if (xa-xif-def-shape-ok-p f)
         (xa-xif-udefs-sig-types (cdr defs) (xa-xif-collect-type-syms (xa-xif-stub-raw-types f) acc))
         (xa-xif-udefs-sig-types (cdr defs) acc)))))
+;; Close `st` over private struct/data/type metas reachable from the kept metas, so an exported ADT whose fields name a
+;; private struct (zstd `Cursor` variant `AtSequence (info SeqBlock)`) ships that meta to importers (O(N + E) worklist).
+(def- xa-xif-close-sig-types (metas privmap pub-set pub-pfx st)
+  (if (null privmap) st (xa-mod-sig-close metas privmap pub-set pub-pfx st)))
 ;; Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
 ;; so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
 (def- xa-xif-expand-mac-forms (forms0 ifm partial) !jit
@@ -1260,7 +1236,7 @@
          (gpub (xa-mod-filter-pub-defs gdefs0 privmap nil nil))
          (gdefs (car gpub))
          (gpub-set (cdr gpub))
-         (gpub-keys (if (null privmap) nil (xa-avl-keys-stk (list gpub-set) nil)))
+         (gpub-pfx (if (null privmap) nil (xa-mod-pub-sorted-vec (xa-avl-keys-stk (list gpub-set) nil))))
          (udefs0 (xa-xif-pick mforms (list "def" "defun") nil))
          ;; Wave-T9C: an `(impl ...)` block exports its methods under their lowered
          ;; `__xat_impl_<trait>_<type>_<method>` names, so a sibling unit links and typechecks a trait call
@@ -1273,10 +1249,10 @@
          ;; Wave-T14: the templates its public constrained generics reach, for callers in sibling units.
          (tgen0 (xa-tgx-iface-records forms0b ifm pins privmap partial))
          (tgen (xa-trxu-pub-recs tgen0 privmap (xa-xif-udefs-sig-types udefs nil) nil))
-         (sig-types (if (null privmap) nil (xa-xif-collect-type-syms (list tgen) (xa-xif-udefs-sig-types udefs nil))))
-         (pub-metas (xa-xif-canon-vlin-metas
-                      (xa-mod-filter-pub-metas (xa-append-fast tmetas sdmetas) privmap gpub-set gpub-keys sig-types nil)
-                      nil))
+         (all-metas (xa-append-fast tmetas sdmetas))
+         (sig-types (xa-xif-close-sig-types all-metas privmap gpub-set gpub-pfx
+                      (if (null privmap) nil (xa-xif-collect-type-syms (list tgen) (xa-xif-udefs-sig-types udefs nil)))))
+         (pub-metas (xa-xif-canon-vlin-metas (xa-mod-filter-pub-metas all-metas privmap gpub-set gpub-pfx sig-types nil) nil))
          ;; Wave-T9C: a unit that declares a `trait` or provides an `impl` publishes one metadata record for
          ;; each, so a sibling unit's compile seeds its trait table (`xa-tr-seed-ctx`) and resolves trait-method
          ;; calls and constrained generics exactly as a whole-program build does, and so the linker sees one
@@ -1388,7 +1364,7 @@
 (def- xa-xif-chk-known-type (rawt stypes fntpset name)
   (if (xa-is-type-expr-loop (list (cons rawt nil)) stypes t fntpset t t)
     t
-    (error (cat "Link error: interface of " (cat name (cat " references unknown type " (xa-std-format-sexp rawt)))))))
+    (error (cat "[xif-unsupported] Link error: interface of " (cat name (cat " references unknown type " (xa-std-format-sexp rawt)))))))
 ;; Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 ;; (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
 (def- xa-xif-sanitize-params (ps stypes fntpset name acc)

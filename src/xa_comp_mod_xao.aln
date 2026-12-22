@@ -78,6 +78,76 @@
   (let ((r (xa-xao-enc-text-chs codeinsts)))
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
 
+;; Encode one relaxed x86-64 `fspan` chunk at base offset `base`, emitting `TEXT_REL32` (0) for cross-span/ext
+;; jumps & calls and `RIP_REL32` (1) for all RIP-relative loads/stores (`op 15/16/17/180`).
+(def- xa-xaoa-x64-span-loop (insts pos base tbl chs defs rels)
+  (if (null insts)
+    (list pos chs defs rels)
+    (let* ((ins (car insts)) (rem (cdr insts)) (op (car ins)))
+      (cond
+        ((equal op 0)
+         (let ((lbl (nth 1 ins)))
+           (xa-xaoa-x64-span-loop rem pos base tbl chs
+             (if (stringp lbl) (cons (cons lbl (+ base pos)) defs) defs) rels)))
+        ((or (equal op 7) (equal op 9))
+         (let ((opc (if (equal op 7) 233 232)) (lbl (nth 1 ins)))
+           (if (xa-sb-has-p lbl tbl)
+             (xa-xaoa-x64-span-loop rem (+ pos 5) base tbl (xa-enc-rel5-raw opc lbl pos tbl chs) defs rels)
+             (xa-xaoa-x64-span-loop rem (+ pos 5) base tbl (cons (xa-pk1-u32 opc 0) chs) defs
+               (cons (list 0 (+ base (+ pos 1)) lbl) rels)))))
+        ((equal op 5)
+         (let ((cc (nth 1 ins)) (lbl (nth 2 ins)))
+           (if (xa-sb-has-p lbl tbl)
+             (xa-xaoa-x64-span-loop rem (+ pos 6) base tbl (xa-enc-jcc-raw cc lbl pos tbl chs) defs rels)
+             (let ((pk (xa-pk2-u32 15 (+ 128 (xa-cc-code cc)) 0)))
+               (xa-xaoa-x64-span-loop rem (+ pos 6) base tbl (cons pk chs) defs
+                 (cons (list 0 (+ base (+ pos 2)) lbl) rels))))))
+        ((or (equal op 15) (equal op 16) (equal op 17))
+         (let* ((opc (cond ((equal op 15) 141) ((equal op 16) 139) (t 137)))
+                (r (if (equal op 17) (nth 2 ins) (nth 1 ins)))
+                (lbl (if (equal op 17) (nth 1 ins) (nth 2 ins)))
+                (pk (xa-pk3-u32 (xa-rex 1 (xa-reg-hi r) 0 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0)))
+           (xa-xaoa-x64-span-loop rem (+ pos 7) base tbl (cons pk chs) defs
+             (cons (list 1 (+ base (+ pos 3)) lbl) rels))))
+        ((equal op 180)
+         (let* ((xmm (nth 1 ins)) (lbl (nth 2 ins))
+                (sz (if (fx= (xa-reg-hi (xa-chk-reg16 xmm "movdqu-xrip")) 1) 9 8)))
+           (xa-xaoa-x64-span-loop rem (+ pos sz) base tbl (xa-enc-movdqu-xrip-ext xmm chs) defs
+             (cons (list 1 (+ base (+ pos (- sz 4))) lbl) rels))))
+        (t
+         (let* ((sz (xa-inst-size ins pos)) (nchs (xa-enc-inst-raw ins pos tbl chs)))
+           (xa-xaoa-x64-span-loop rem (+ pos sz) base tbl nchs defs rels)))))))
+
+;; Extend the most-recently-emitted `fspan`'s byte length by `pad` so NOP padding stays contiguous with `[0, text_len)`.
+(def- xa-xaoa-pad-prev-fspan (fspans pad)
+  (if (or (null fspans) (fx<= pad 0))
+    fspans
+    (let ((p (car fspans)))
+      (cons (list (nth 0 p) (nth 1 p) (fx+ (nth 2 p) pad) (nth 3 p) (nth 4 p)) (cdr fspans)))))
+
+;; Relax and encode each x86-64 `fspan` independently so cross-span jumps NEVER relax to 2-byte `rel8`,
+;; computing `align = max(base_align, max_internal_align_op)` (capped at 64) and padding `base` BEFORE recording start offset.
+(def- xa-xaoa-enc-x64-spans-loop (specs base chs defs rels fspans)
+  (if (null specs)
+    (list base (xa-chunks-to-bytes (reverse chs)) (reverse defs) (reverse rels) (reverse fspans))
+    (let* ((sp (car specs))
+           (ir (nth 1 sp))
+           (aln (xa-xaoa-ir-max-align-x64 ir (nth 2 sp)))
+           (rel (xa-relax-code-chunk ir 0 0 nil))
+           (slen0 (nth 0 rel))
+           (pad (if (and (fx> slen0 0) (not (null fspans))) (fxand (fx- 0 base) (fx- aln 1)) 0))
+           (base1 (fx+ base pad))
+           (chs0 (if (fx> pad 0) (xa-push-nops-raw pad chs) chs))
+           (fs0 (xa-xaoa-pad-prev-fspan fspans pad))
+           (r (xa-xaoa-x64-span-loop (nth 2 rel) 0 base1 (nth 1 rel) chs0 defs rels))
+           (slen (nth 0 r))
+           (nf (if (fx> slen 0) (cons (list (nth 0 sp) base1 slen aln (nth 3 sp)) fs0) fs0)))
+      (xa-xaoa-enc-x64-spans-loop (cdr specs) (+ base1 slen) (nth 1 r) (nth 2 r) (nth 3 r) nf))))
+
+;; Encode x86-64 `span-specs` into `(list total-len text-bytes defs xrel2-list fspans)` for `XAOA`.
+(def xa-xaoa-enc-text-x64 (span-specs)
+  (xa-xaoa-enc-x64-spans-loop span-specs 0 nil nil nil nil))
+
 ;; Assemble normalized data IR into XAO section chunks, recording label definitions and 64-bit pointer relocations.
 (def- xa-xao-data-loop (insts pos chs defs rels)
   (if (null insts)
@@ -488,7 +558,7 @@
       (cond ((fx= ca cb) (xa-xao6-str-cmp-loop a b (fx+ i 1) lim)) ((fx< ca cb) -1) (t 1)))))
 
 ;; Strict lexicographical `<` predicate on strings for deterministic `XAO7` table sorting.
-(def- xa-xao6-str< (a b)
+(def xa-xao6-str< (a b)
   (let* ((la (len a)) (lb (len b)) (lim (if (fx< la lb) la lb)) (c (xa-xao6-str-cmp-loop a b 0 lim)))
     (if (fx= c 0) (fx< la lb) (fx< c 0))))
 
@@ -1430,7 +1500,7 @@
 ;; Enforces that a Wave-T21 record belongs to a `(xif-unit <id> t)` producer group.
 (def- xa-xao-t21-chk-marker (need in-grp grp-id grp-t21)
   (if (and need (or (null in-grp) (null grp-t21)))
-    (error (cat "cross-unit interface of " (cat (if in-grp grp-id "unknown") " uses Wave-T21 records without the t21 marker")))
+    (error (cat "[xif-unsupported] cross-unit interface of " (cat (if in-grp grp-id "unknown") " uses Wave-T21 records without the t21 marker")))
     t))
 
 ;; Validates one `(xif-meta m)` payload and rejects forged `t21` markers inside a `nil`-boundary group.
@@ -1642,8 +1712,8 @@
     (let ((cmodp (if (null mod-data) cmod (xa-air-preintern-data-loop mod-data cmod))))
       (xa-be-a64-compile-mod-par funcs fn-lbl-map data-map cmodp nil check-p))))
 
-;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
-(def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
+;; Pure core compiling one AArch64 incremental module into `XAO1`, `XAO7`, or `(cons XAOA xis-bytes)`.
+(def- xa-compile-xao-a64-core-ex (forms0 objid extalist forcehooks ifitems xao7-p xme-p xaoa-p xis-tbl) (!jit !io !try)
   (let* ((ifm (xa-xif-pick-item-metas ifitems nil))
          (unit (xa-nt-unit forms0 xme-p))
          (mforms (xa-expand-program-if (car unit) ifm))
@@ -1681,7 +1751,11 @@
          (fn-lbl-map-ext (xa-xao-a64-ext-lbls-loop extalist1 local-set (map)))
          (top-fn (xa-air-pick-top-fn-pfx (xa-cmod-xcmfuns mod1ty) fn-lbl-map-ext (cat "xa_top_" objid) 0))
          (lr (xa-air-l-lower-mod-cmod-opts mod1ty top-fn (list (cat "xao_" objid) t ext-sigs)))
-         (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) mod1ty))
+         (hmod0 (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) mod1ty))
+         (xis-ex (if xaoa-p (xa-xis-export-hmod hmod0 mod1ty (or (xa-cli-xis-owner) objid) t o2 strict-tc no-tc) (cons "" (map))))
+         (xis-sp (if xaoa-p (xa-xis-splice-hmod hmod0 xis-tbl local-set o2 no-tc) (cons hmod0 nil)))
+         (hmod (car xis-sp))
+         (xis-uses (cdr xis-sp))
          (mod-data (xa-air-mod-data hmod))
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))
          (fn-lbl-map0 (xa-xao-a64-overlay-map (map-keys fn-lbl-map-loc) fn-lbl-map-loc fn-lbl-map-ext))
@@ -1717,10 +1791,16 @@
                (xa-rev-prepend hook-ir
                  (xa-air-rt-pal-concat-rev t-irs
                    (xa-cl2 'lbl bt-end-lbl (xa-air-rt-pal-concat-rev u-irs nil)))))))
-         (tres0 (if xao7-p (xa-be-a64-enc-text-xao-bin code-forms) (xa-be-a64-enc-text-xao code-forms)))
+         (tres0 (cond
+                  (xaoa-p (xa-xaoa-enc-text-a64
+                            (xa-xaoa-unit-specs u-irs (car f-sp) t-irs (cdr f-sp) fn-lbl-map hook-ir init-ir initlbl objid bt-end-lbl mod5 t)))
+                  (xao7-p (xa-be-a64-enc-text-xao-bin code-forms))
+                  (t (xa-be-a64-enc-text-xao code-forms))))
          (ute-pr (xa-xao-extract-user-text-end (nth 2 tres0) bt-end-lbl nil))
          (user-text-end (car ute-pr))
-         (tres (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0)))
+         (tres (if xaoa-p
+                 (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0) (nth 4 tres0))
+                 (list (nth 0 tres0) (nth 1 tres0) (cdr ute-pr) (nth 3 tres0))))
          (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord mod5)) mod5 nil))
          (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod5)) mod5 g2))
          (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord mod5)) mod5 g3))
@@ -1738,10 +1818,24 @@
          (ca (xa-be-a64-x86data-to-a64-loop (reverse c5) nil))
          (cres (if xao7-p (xa-be-a64-enc-data-xao-bin ca) (xa-be-a64-enc-data-xao ca)))
          (expnames (xa-export-names-for mod5)))
-    (xa-xao-abi-desc-emit mod5 lmod xao7-p
-      (if xao7-p
-        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
-        (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
+    (if xaoa-p
+      (cons (xa-xaoa-format objid initlbl nil tres gres mres (xa-xaoa-cres-aln cres ca) expnames mod5 t user-text-end (cdr xis-ex) xis-uses)
+            (car xis-ex))
+      (xa-xao-abi-desc-emit mod5 lmod xao7-p
+        (if xao7-p
+          (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
+          (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end))))))
+
+;; Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
+(def xa-compile-xao-a64-core-fmt (forms0 objid extalist forcehooks ifitems xao7-p xme-p) (!jit !io !try)
+  (let ((xaoa-p (and xao7-p (xa-cli-xaoa-p))))
+    (if xaoa-p
+      (car (xa-compile-xao-a64-core-ex forms0 objid extalist forcehooks ifitems t xme-p t (map)))
+      (xa-compile-xao-a64-core-ex forms0 objid extalist forcehooks ifitems xao7-p xme-p nil (map)))))
+
+;; Pure XAOA AArch64 entrypoint returning `(cons xaoa-bytes xis-bytes)` for the thin `!fs` CLI wrapper.
+(def xa-compile-xao-a64-core-xaoa (forms0 objid extalist forcehooks ifitems xme-p xis-tbl) (!jit !io !try)
+  (xa-compile-xao-a64-core-ex forms0 objid extalist forcehooks ifitems t xme-p t xis-tbl))
 
 ;; Compile one AArch64 module into `XAO1` text format.
 (def- xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
@@ -1765,7 +1859,13 @@
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-irs (nth 0 rt-pl))
          (cmod1 (xa-be-a64-cmod-reset-code (nth 1 rt-pl)))
-         (rt-code (reverse (xa-air-rt-pal-concat-rev rt-irs (xa-rev-prepend (xa-be-a64-trampoline-ir-otel otel-p) nil))))
+         (xaoa-p (and xao7-p (xa-cli-xaoa-p)))
+         (jit-p (if xaoa-p (xa-cli-xaoa-jit-p) t))
+         (cm-p (and xaoa-p (not jit-p) (xa-cli-xaoa-climain-p)))
+         (tramp-ir (if (and xaoa-p (not jit-p))
+                     (xa-be-a64-trampoline-ir-shaken-otel cm-p t t t nil t t nil t t t t otel-p)
+                     (xa-be-a64-trampoline-ir-otel otel-p)))
+         (rt-code (reverse (xa-air-rt-pal-concat-rev rt-irs (xa-rev-prepend tramp-ir nil))))
          (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) otel-p))
          (extra-c (xa-be-a64-x86data-to-a64-loop
                     (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod1))
@@ -1775,15 +1875,19 @@
          (def-lbls (->> (xa-sb-put "xa_bss_base" t (map))
                      (xa-be-a64-collect-lbls-into rt-code)
                      (xa-be-a64-collect-lbls-into rt-data0)))
-         (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil))
+         (jit-syms (if jit-p (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil) nil))
          (rt-data (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms rt-tgt nil) extra-c))
-         (tres (if xao7-p (xa-be-a64-enc-text-xao-bin rt-code) (xa-be-a64-enc-text-xao rt-code)))
+         (tres (cond
+                 (xaoa-p (xa-xaoa-enc-text-a64 (xa-xaoa-rt-specs tramp-ir rt-irs (xa-air-mod-funcs rt-mod) nil t jit-p cmod1)))
+                 (xao7-p (xa-be-a64-enc-text-xao-bin rt-code))
+                 (t (xa-be-a64-enc-text-xao rt-code))))
          (gres (list 0 "" nil nil))
          (mres (list 0 "" nil nil))
          (cres (if xao7-p (xa-be-a64-enc-data-xao-bin rt-data) (xa-be-a64-enc-data-xao rt-data))))
-    (if xao7-p
-      (xa-xao7-format "_runtime" nil t tres gres mres cres nil (xa-cmod-new) t 0)
-      (xa-xao-format-a64 "_runtime" "NONE" tres gres mres cres nil (xa-cmod-new) 0))))
+    (cond
+      (xaoa-p (xa-xaoa-format "_runtime" nil t tres gres mres (xa-xaoa-cres-aln cres rt-data) nil (xa-cmod-new) t 0 (map) nil))
+      (xao7-p (xa-xao7-format "_runtime" nil t tres gres mres cres nil (xa-cmod-new) t 0))
+      (t (xa-xao-format-a64 "_runtime" "NONE" tres gres mres cres nil (xa-cmod-new) 0)))))
 
 ;; Compile the AArch64 runtime into `XAO1` text format.
 (def xa-compile-rt-xao-a64 () (!io !try) (xa-compile-rt-xao-a64-fmt nil))

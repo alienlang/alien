@@ -20,45 +20,28 @@
     n
     (let ((c (at s i)))
       (cond
-        ((fx= c 34) (fx+ i 1))
-        ((and (fx= c 92) (fx< (fx+ i 1) n)) (xal-mac-skip-str s (fx+ i 2) n))
+        ((fx= c 34) (fx+ i 1)) ((and (fx= c 92) (fx< (fx+ i 1) n)) (xal-mac-skip-str s (fx+ i 2) n))
         (t (xal-mac-skip-str s (fx+ i 1) n))))))
 
 ;; Test whether index i begins a delimiter-terminated case-insensitive 'defmacro' keyword.
 (def xal-mac-match-at-p ((s str) (i i64) (n i64)) -> bool
   (and (fx<= (fx+ i 8) n)
-       (fx= (xal-mac-tolower (at s i)) 100)
-       (fx= (xal-mac-tolower (at s (fx+ i 1))) 101)
-       (fx= (xal-mac-tolower (at s (fx+ i 2))) 102)
-       (fx= (xal-mac-tolower (at s (fx+ i 3))) 109)
-       (fx= (xal-mac-tolower (at s (fx+ i 4))) 97)
-       (fx= (xal-mac-tolower (at s (fx+ i 5))) 99)
-       (fx= (xal-mac-tolower (at s (fx+ i 6))) 114)
-       (fx= (xal-mac-tolower (at s (fx+ i 7))) 111)
+       (fx= (xal-mac-tolower (at s i)) 100) (fx= (xal-mac-tolower (at s (fx+ i 1))) 101)
+       (fx= (xal-mac-tolower (at s (fx+ i 2))) 102) (fx= (xal-mac-tolower (at s (fx+ i 3))) 109)
+       (fx= (xal-mac-tolower (at s (fx+ i 4))) 97) (fx= (xal-mac-tolower (at s (fx+ i 5))) 99)
+       (fx= (xal-mac-tolower (at s (fx+ i 6))) 114) (fx= (xal-mac-tolower (at s (fx+ i 7))) 111)
        (or (fx= (fx+ i 8) n) (xal-mac-delim-p (at s (fx+ i 8))))))
 
 ;; Decode a backslash escape inside a '|...|' escaped symbol during defmacro prescanning.
 (def xal-mac-bar-unesc ((c i64)) -> i64
   (cond
-    ((fx= c 110) 10)
-    ((fx= c 116) 9)
-    ((fx= c 114) 13)
-    ((fx= c 34) 34)
-    ((fx= c 92) 92)
-    (t c)))
+    ((fx= c 110) 10) ((fx= c 116) 9) ((fx= c 114) 13) ((fx= c 34) 34) ((fx= c 92) 92) (t c)))
 
 ;; Return the expected lowercase ASCII byte at offset pos of 'defmacro'.
 (def xal-mac-defmacro-byte ((pos i64)) -> i64
   (cond
-    ((fx= pos 0) 100)
-    ((fx= pos 1) 101)
-    ((fx= pos 2) 102)
-    ((fx= pos 3) 109)
-    ((fx= pos 4) 97)
-    ((fx= pos 5) 99)
-    ((fx= pos 6) 114)
-    ((fx= pos 7) 111)
-    (t -1)))
+    ((fx= pos 0) 100) ((fx= pos 1) 101) ((fx= pos 2) 102) ((fx= pos 3) 109) ((fx= pos 4) 97) ((fx= pos 5) 99)
+    ((fx= pos 6) 114) ((fx= pos 7) 111) (t -1)))
 
 ;; Scan a '|...|' escaped symbol token to test whether its unescaped spelling is 'defmacro'.
 (def xal-mac-scan-bar ((s str) (idx i64) (n i64) (pos i64) (ok bool)) -> (pair bool i64)
@@ -92,8 +75,7 @@
              t
              (xal-may-have-defmacro-loop s (cdr res) n t))))
         ((xal-mac-delim-p c) (xal-may-have-defmacro-loop s (fx+ i 1) n t))
-        ((and prev-delim (xal-mac-match-at-p s i n)) t)
-        (t (xal-may-have-defmacro-loop s (fx+ i 1) n nil))))))
+        ((and prev-delim (xal-mac-match-at-p s i n)) t) (t (xal-may-have-defmacro-loop s (fx+ i 1) n nil))))))
 
 ;; Rule out ordinary macro-free units with native byte search before the exact lexical scan.
 ;; A vertical bar keeps the slow path: escapes can spell defmacro without that byte substring.
@@ -109,31 +91,23 @@
   (if (null fstats)
     (values nil nil)
     (let* ((fs (car fstats))
-           (idx (at fs 0))
-           (p (at fs 1))
-           (h16 (at fs 4))
-           (cached (if src-map (get src-map idx) nil))
+           (idx (at fs 0)) (p (at fs 1)) (h16 (at fs 4)) (cached (if src-map (get src-map idx) nil))
            (src (or cached (xal-read-matching-source p h16))))
       (cond
         ((null src) (values nil (cat "Source changed during XAO build: " p)))
-        ((xal-may-have-defmacro-p src) (values t nil))
-        (t (xal-any-has-defmacro-loop-with (cdr fstats) src-map))))))
+        ((xal-may-have-defmacro-p src) (values t nil)) (t (xal-any-has-defmacro-loop-with (cdr fstats) src-map))))))
 
 ;; Read every manifest unit source (reusing in-memory src-map when present, verified against scan-time SHA-256), returning digests and sources in order.
 (def xal-package-unit-srcs-loop-with ((fstats xal-VecList) src-map (shas-rev xal-StrList) (srcs-rev xal-StrList)) (!fs-ro !try)
   (if (null fstats)
     (values (reverse shas-rev) (reverse srcs-rev) nil)
     (let* ((fs (car fstats))
-           (idx (at fs 0))
-           (p (at fs 1))
-           (h16 (at fs 4))
-           (cached (if src-map (get src-map idx) nil))
+           (idx (at fs 0)) (p (at fs 1)) (h16 (at fs 4)) (cached (if src-map (get src-map idx) nil))
            (src (or cached (xal-read-matching-source p h16))))
       (if (null src)
         (values nil nil (cat "Source changed during XAO build: " p))
         (xal-package-unit-srcs-loop-with (cdr fstats) src-map
-          (cons h16 shas-rev)
-          (cons src srcs-rev))))))
+          (cons h16 shas-rev) (cons src srcs-rev))))))
 
 ;; Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order.
 (def xal-package-unit-srcs-loop ((fstats xal-VecList) (shas-rev xal-StrList) (srcs-rev xal-StrList)) (!fs-ro !try)
@@ -176,11 +150,9 @@
       (cond
         ((or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13))
          (xal-unit-needs-mexp-loop s (bytes-skip-ws s (fx+ i 1)) n pmset))
-        ((fx< c 32) t)
-        ((fx= c 59) (xal-unit-needs-mexp-loop s (xal-mac-skip-cmt s (fx+ i 1) n) n pmset))
+        ((fx< c 32) t) ((fx= c 59) (xal-unit-needs-mexp-loop s (xal-mac-skip-cmt s (fx+ i 1) n) n pmset))
         ((fx= c 34) (xal-unit-needs-mexp-loop s (xal-mac-skip-str s (fx+ i 1) n) n pmset))
-        ((or (fx= c 124) (fx= c 92)) t)
-        ((xal-prescan-delim-p c) (xal-unit-needs-mexp-loop s (fx+ i 1) n pmset))
+        ((or (fx= c 124) (fx= c 92)) t) ((xal-prescan-delim-p c) (xal-unit-needs-mexp-loop s (fx+ i 1) n pmset))
         (t
          (let ((e (xal-prescan-atom-end s i n)))
            (if (and (fx< e n)
@@ -193,8 +165,7 @@
                (cond
                  ((or (equal tok "defmacro") (equal tok "module") (equal tok "import")) t)
                  ((and (fx>= tl 6) (string-eq-at tok 0 "__xam_")) t)
-                 ((has pmset tok) t)
-                 (t (xal-unit-needs-mexp-loop s e n pmset)))))))))))
+                 ((has pmset tok) t) (t (xal-unit-needs-mexp-loop s e n pmset)))))))))))
 
 ;; Return true if a unit may require xa-xao-expand-unit against prelude macro set pmset (nil pmset forces conservative true).
 (def xal-unit-needs-mexp-p (src pmset)
@@ -229,8 +200,7 @@
              (xal-split-prelude-parts (cdr items) (xal-sha256-hex (format-sexp it)) mod-map all-mods-sha mac-acc))
             ((and (equal tag "xao-pre-mods") (pairp (cdr it)) (null (cddr it)))
              (xal-split-prelude-parts (cdr items) types-sha
-               (xal-index-pre-mod-entries (cadr it) mod-map)
-               (xal-sha256-hex (format-sexp it)) mac-acc))
+               (xal-index-pre-mod-entries (cadr it) mod-map) (xal-sha256-hex (format-sexp it)) mac-acc))
             (t
              (xal-split-prelude-parts (cdr items) types-sha mod-map all-mods-sha (cons (format-sexp it) mac-acc)))))
         (xal-split-prelude-parts (cdr items) types-sha mod-map all-mods-sha (cons (format-sexp it) mac-acc))))))
@@ -276,9 +246,7 @@
 ;; Compute narrow `(values unit-types-sha unit-mods-sha)` for one unit against `pre-parts`.
 (def xal-unit-narrow-pre-shas ((src str) (pre-parts vec))
   (let* ((types-sha (at pre-parts 0))
-         (mod-map (at pre-parts 1))
-         (all-mods-sha (at pre-parts 2))
-         (n (len src)))
+         (mod-map (at pre-parts 1)) (all-mods-sha (at pre-parts 2)) (n (len src)))
     (bind (has-mi refs cons-p) (xal-unit-mod-refs-loop src (xal-skip-shebang src n) n mod-map nil nil nil (map))
       (cond
         ((not has-mi) (values "" ""))
@@ -298,16 +266,12 @@
 ;; Return the index of the first `/` byte in `s[i..n)`, or -1 if absent.
 (def- xal-first-slash ((s str) (i i64) (n i64)) -> i64
   (cond
-    ((fx>= i n) -1)
-    ((fx= (at s i) 47) i)
-    (t (xal-first-slash s (fx+ i 1) n))))
+    ((fx>= i n) -1) ((fx= (at s i) 47) i) (t (xal-first-slash s (fx+ i 1) n))))
 
 ;; Insert lowercased macro name `nm` plus its suffixes after the first and last `/` (if qualified) into `acc`.
 (def- xal-pre-add-mac-name ((nm str) (acc xal-StrSet)) -> xal-StrSet
   (let* ((low (string-downcase nm))
-         (n (len low))
-         (a1 (put acc low t))
-         (sf (xal-first-slash low 0 n))
+         (n (len low)) (a1 (put acc low t)) (sf (xal-first-slash low 0 n))
          (a2 (if (and (fx> sf 0) (fx< (fx+ sf 1) n)) (put a1 (sub low (fx+ sf 1) n) t) a1))
          (sl (xal-xif-last-slash low 0 n -1)))
     (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (not (fx= sl sf)))
@@ -397,8 +361,7 @@
         ((fx< c 32) t)
         ((fx= c 59) (xal-unit-uses-pre-macros-loop s (xal-mac-skip-cmt s (fx+ i 1) n) n mnames after-lp has-thr any-hit))
         ((fx= c 34) (xal-unit-uses-pre-macros-loop s (xal-mac-skip-str s (fx+ i 1) n) n mnames nil has-thr any-hit))
-        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 124)) t)
-        ((or (fx= c 124) (fx= c 92)) t)
+        ((and (fx= c 35) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 124)) t) ((or (fx= c 124) (fx= c 92)) t)
         ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64))
          (xal-unit-uses-pre-macros-loop s (fx+ i 2) n mnames nil has-thr any-hit))
         ((fx= c 40) (xal-unit-uses-pre-macros-loop s (fx+ i 1) n mnames t has-thr any-hit))
@@ -411,8 +374,7 @@
                         (and (fx< (at s e) 32) (not (or (fx= (at s e) 9) (fx= (at s e) 10) (fx= (at s e) 13))))))
              t
              (let* ((tok (string-downcase (sub s i e)))
-                    (tl (len tok))
-                    (mhit (xal-tok-hits-mac-p tok tl mnames)))
+                    (tl (len tok)) (mhit (xal-tok-hits-mac-p tok tl mnames)))
                (cond
                  ((or (equal tok "defmacro") (equal tok "macroexpand")) t)
                  ((and after-lp (or (equal tok "load") (equal tok "include") (equal tok "require"))) t)
@@ -435,19 +397,13 @@
   (if (null fstats)
     (values (reverse jobs-rev) (reverse entries-rev) need-hdr)
     (let* ((fs (car fstats))
-           (idx (at fs 0))
-           (p (at fs 1))
-           (sz (at fs 2))
-           (h16 (at fs 4))
-           (src-sha (car src-shas))
-           (src (car srcs)))
+           (idx (at fs 0)) (p (at fs 1)) (sz (at fs 2)) (h16 (at fs 4)) (src-sha (car src-shas)) (src (car srcs)))
       (if (not (xal-unit-needs-mexp-p src pmset))
         (xal-xme-collect-loop-ex (cdr fstats) (cdr src-shas) (cdr srcs) pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret queued jobs-rev (cons (cons nil fs) entries-rev) need-hdr)
         (bind (u-types-sha u-mods-sha) (xal-unit-narrow-pre-shas src pre-parts)
           (let* ((use-hdr (and (not (null hdr-ctx)) (not (xal-unit-uses-pre-macros-p src (at hdr-ctx 2)))))
                  (eff-mac-sha (if use-hdr "nomac" (at pre-parts 3)))
-                 (eff-pre-path (if use-hdr (at hdr-ctx 0) pre-path))
-                 (eff-pre-sha (if use-hdr (at hdr-ctx 1) pre-sha))
+                 (eff-pre-path (if use-hdr (at hdr-ctx 0) pre-path)) (eff-pre-sha (if use-hdr (at hdr-ctx 1) pre-sha))
                  (xp (xal-xme-path-narrow cache-dir comp-key idx src-sha u-types-sha eff-mac-sha u-mods-sha))
                  (need (and (not (has queued xp)) (not (xal-authentic-p secret xp))))
                  (queued2 (if need (put queued xp t) queued))
@@ -480,10 +436,8 @@
               (if (null meta)
                 (values nil nil (map) (map) (cat "Malformed cached macro expansion metadata: " xp))
                 (xal-xme-load-fstats
-                  (cdr entries) secret (fx+ idx 1)
-                  (cons xp paths-rev)
-                  (cons (vec idx xp (len txt) 0 (xal-hash16 txt)) fstats-rev)
-                  (xal-put-owner (car meta) idx mowners)
+                  (cdr entries) secret (fx+ idx 1) (cons xp paths-rev)
+                  (cons (vec idx xp (len txt) 0 (xal-hash16 txt)) fstats-rev) (xal-put-owner (car meta) idx mowners)
                   (xal-put-owner (cdr meta) idx iowners))))))))))
 
 ;; Compute the per-unit prelude slice cache path (`xpu_<sha256>.xpu`), mixing unit index only when `defmacro` may appear.
@@ -505,8 +459,7 @@
 ;; Clean up temporary files created by a failed or aborted `'upre` job.
 (def xal-cleanup-upre-tmps ((job vec) (ts str)) !fs
   (let* ((meta (at job 4))
-         (cdir (at meta 0))
-         (idx (at meta 1))
+         (cdir (at meta 0)) (idx (at meta 1))
          (suffix (cat "p" (str idx) "_" ts ".aln")))
     (sys-unlink (xal-path-join cdir (cat ".tmp_upresrc_" suffix)))
     (sys-unlink (xal-path-join cdir (cat ".tmp_upreout_" suffix)))
@@ -515,14 +468,8 @@
 ;; Execute a `'upre` job: verify source, run `xa-xao-unit-prelude-slice`, validate, and HMAC-cache `.xpu`.
 (def xal-exec-upre-job-nt ((job vec) (ts str)) (!io !fs !exec)
   (let* ((comp (at job 1))
-         (src-path (at job 2))
-         (meta (at job 4))
-         (out (at job 5))
-         (secret (at job 7))
-         (cdir (at meta 0))
-         (idx (at meta 1))
-         (src-h16 (at meta 2))
-         (src-sha (at meta 3))
+         (src-path (at job 2)) (meta (at job 4)) (out (at job 5)) (secret (at job 7)) (cdir (at meta 0))
+         (idx (at meta 1)) (src-h16 (at meta 2)) (src-sha (at meta 3))
          (source (xal-read-matching-source-notry src-path src-h16))
          (suffix (cat "p" (str idx) "_" ts ".aln"))
          (src-tmp (xal-path-join cdir (cat ".tmp_upresrc_" suffix)))
@@ -561,12 +508,7 @@
   (if (null fstats)
     (values (reverse jobs-rev) (reverse entries-rev))
     (let* ((fs (car fstats))
-           (idx (at fs 0))
-           (p (at fs 1))
-           (sz (at fs 2))
-           (h16 (at fs 4))
-           (src-sha (car src-shas))
-           (src (car srcs))
+           (idx (at fs 0)) (p (at fs 1)) (sz (at fs 2)) (h16 (at fs 4)) (src-sha (car src-shas)) (src (car srcs))
            (xp (xal-upre-path cache-dir comp-key idx src-sha (xal-may-have-defmacro-p src)))
            (hit (xal-read-authentic secret xp)))
       (if hit
@@ -587,8 +529,7 @@
 ;; Convert a merged type-entry map into a deterministically sorted list of `(name arity)` pairs.
 (def xal-upre-types-list ((ks xal-StrList) tmap acc)
   (if (null ks)
-    (reverse acc)
-    (xal-upre-types-list (cdr ks) tmap (cons (get tmap (car ks)) acc))))
+    (reverse acc) (xal-upre-types-list (cdr ks) tmap (cons (get tmap (car ks)) acc))))
 
 ;; Insert a list of lowercase symbol names into a set map.
 (def xal-upre-put-strs (xs acc)
@@ -618,9 +559,7 @@
 ;; Return true if any external macro reference in `refs` matches a public definition in `pub-set`.
 (def xal-upre-refs-hit-pub-p ((refs xal-StrList) pub-set) -> bool
   (cond
-    ((null refs) nil)
-    ((has pub-set (car refs)) t)
-    (t (xal-upre-refs-hit-pub-p (cdr refs) pub-set))))
+    ((null refs) nil) ((has pub-set (car refs)) t) (t (xal-upre-refs-hit-pub-p (cdr refs) pub-set))))
 
 ;; Merge `(mname exps typs nullaries macs)` entries from one unit slice, rejecting duplicate module names.
 (def xal-upre-merge-mods (ms seen acc-rev)
@@ -659,8 +598,7 @@
 (def- xal-upre-load-merge-ex (entries secret tmap mseen mods-rev macseen items-rev pub-set ext-set has-exp need-full upres-rev) (!fs-ro !try)
   (if (null entries)
     (let* ((types-list (if (fx= (len tmap) 0) nil (xal-upre-types-list (xal-sort-str-list (map-keys tmap)) tmap nil)))
-           (mods-list (reverse mods-rev))
-           (hit-pub (xal-upre-refs-hit-pub-p (map-keys ext-set) pub-set)))
+           (mods-list (reverse mods-rev)) (hit-pub (xal-upre-refs-hit-pub-p (map-keys ext-set) pub-set)))
       (cond
         ((or need-full hit-pub) (values 'full "" nil (vec (reverse upres-rev) types-list mods-list)))
         ((not has-exp)
@@ -689,8 +627,7 @@
                     (let ((pub2 (xal-upre-put-mod-pubs (nth 2 f) (xal-upre-put-strs (nth 6 f) pub-set)))
                           (ext2 (xal-upre-put-strs (nth 7 f) ext-set)))
                       (xal-upre-load-merge-ex (cdr entries) secret tmap2 mseen2 mods2 macseen2 items2 pub2 ext2
-                        (or has-exp (not (null (nth 3 f))))
-                        (or need-full (not (null (nth 5 f))) dup-p)
+                        (or has-exp (not (null (nth 3 f)))) (or need-full (not (null (nth 5 f))) dup-p)
                         (cons f upres-rev)))))))))))))
 
 ;; Insert a lowercased token (plus `@t:` and slash-split components for `mod/sym`) into `tok-set`.
@@ -717,8 +654,7 @@
         ((fx= c 34) (xal-pre-scan-toks s (xal-skip-lisp-str s (fx+ i 1) n) n tok-set))
         ((fx= c 124)
          (let* ((e (xal-skip-bar-sym s (fx+ i 1) n))
-                (raw (sub s i e))
-                (nm (xal-bar-name raw)))
+                (raw (sub s i e)) (nm (xal-bar-name raw)))
            (xal-pre-scan-toks s e n (if (fx> (len nm) 0) (xal-pre-add-tok nm tok-set) tok-set))))
         ;; `,@` is one reader prefix: the byte after it starts a token, so a `|...|` there is a bar symbol.
         ((and (fx= c 44) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 64)) (xal-pre-scan-toks s (fx+ i 2) n tok-set))
@@ -768,9 +704,7 @@
 ;; Push elements of proper or dotted list `xs` onto AST worklist `stk` without treating list tails as call heads.
 (def- xal-pre-push-list (xs (stk list)) -> list
   (cond
-    ((null xs) stk)
-    ((pairp xs) (xal-pre-push-list (cdr xs) (cons (car xs) stk)))
-    (t (cons xs stk))))
+    ((null xs) stk) ((pairp xs) (xal-pre-push-list (cdr xs) (cons (car xs) stk))) (t (cons xs stk))))
 
 ;; True when lowercased call head `hn` can dynamically synthesize symbols from strings at macro-expand time.
 (def- xal-pre-dyn-sym-fn-p ((hn str)) -> bool
@@ -813,41 +747,34 @@
           (cond
             ((and (equal hn "module") (pairp (cdr f)))
              (let* ((es (xal-pre-mod-exp-set (cddr f) (map)))
-                    (sub (xal-pre-forms-safe-p (cddr f) es t nil nil))
-                    (hp2 (or has-priv (car (cdr sub))))
+                    (sub (xal-pre-forms-safe-p (cddr f) es t nil nil)) (hp2 (or has-priv (car (cdr sub))))
                     (hs2 (or has-sym (cdr (cdr sub)))))
                (if (or (not (car sub)) (and hp2 hs2))
-                 (cons nil (cons t t))
-                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod hp2 hs2))))
+                 (cons nil (cons t t)) (xal-pre-forms-safe-p (cdr forms) exp-set in-mod hp2 hs2))))
             ((equal hn "defmacro")
              (let* ((body (if (and (pairp (cdr f)) (pairp (cddr f))) (cdr (cddr f)) nil))
                     (mn (if (and (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))) (string-downcase (str (cadr f))) ""))
-                    (is-priv (and in-mod (not (eq exp-set 'star)) (not (has exp-set mn))))
-                    (hp2 (or has-priv is-priv))
+                    (is-priv (and in-mod (not (eq exp-set 'star)) (not (has exp-set mn)))) (hp2 (or has-priv is-priv))
                     (hs2 (or has-sym (xal-pre-ast-calls-sym-p (list body)))))
                (if (or (xal-pre-ast-has-sym-p (list body) "defmacro") (and hp2 hs2))
-                 (cons nil (cons t t))
-                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod hp2 hs2))))
+                 (cons nil (cons t t)) (xal-pre-forms-safe-p (cdr forms) exp-set in-mod hp2 hs2))))
             (t
              (let ((hs2 (or has-sym (xal-pre-ast-calls-sym-p (list f)))))
                (if (and has-priv hs2)
-                 (cons nil (cons t t))
-                 (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv hs2))))))))))
+                 (cons nil (cons t t)) (xal-pre-forms-safe-p (cdr forms) exp-set in-mod has-priv hs2))))))))))
 
 ;; Classify unit source `src` for filtered prelude extraction: returns `(cons safe-p (cons has-priv has-sym))`.
 (def- xal-unit-pre-safety ((src str)) -> (pair bool (pair bool bool))
   (if (xal-may-have-defmacro-p src)
     (let ((pr (try-parse-lisp src)))
       (if (eq (at pr 0) 'ok)
-        (xal-pre-forms-safe-p (at pr 1) 'star nil nil nil)
-        (cons nil (cons t t))))
+        (xal-pre-forms-safe-p (at pr 1) 'star nil nil nil) (cons nil (cons t t))))
     (let ((low (string-downcase src)))
       (if (and (fx< (string-find low "sym" 0) 0) (fx< (string-find low "parse-lisp" 0) 0))
         (cons t (cons nil nil))
         (let ((pr (try-parse-lisp src)))
           (if (eq (at pr 0) 'ok)
-            (cons t (cons nil (xal-pre-ast-calls-sym-p (at pr 1))))
-            (cons nil (cons t t))))))))
+            (cons t (cons nil (xal-pre-ast-calls-sym-p (at pr 1)))) (cons nil (cons t t))))))))
 
 ;; True when any `(name arity)` pair in `types` matches `tok-set`.
 (def- xal-pre-types-hit-p (ts (tok-set xal-StrSet)) -> bool
@@ -884,15 +811,13 @@
 ;; True when any public definition name in `pdefs` hits `tok-set`.
 (def- xal-pre-pdefs-hit-p (pdefs (tok-set xal-StrSet)) -> bool
   (cond
-    ((not (pairp pdefs)) nil)
-    ((and (stringp (car pdefs)) (has tok-set (string-downcase (car pdefs)))) t)
+    ((not (pairp pdefs)) nil) ((and (stringp (car pdefs)) (has tok-set (string-downcase (car pdefs)))) t)
     (t (xal-pre-pdefs-hit-p (cdr pdefs) tok-set))))
 
 ;; True when cached `.xpu` record `u` exposes any type, module, or public definition referenced in `tok-set`.
 (def- xal-upre-hits-toks-p (u (tok-set xal-StrSet)) -> bool
   (or (xal-pre-types-hit-p (nth 1 u) tok-set)
-      (xal-pre-mods-hit-p (nth 2 u) tok-set)
-      (xal-pre-pdefs-hit-p (nth 6 u) tok-set)))
+      (xal-pre-mods-hit-p (nth 2 u) tok-set) (xal-pre-pdefs-hit-p (nth 6 u) tok-set)))
 
 ;; Build index map `idx -> (cons src upre)` and seed initial macro-active unit indices from verified `.xpu` slices.
 (def- xal-pre-seed-active ((srcs xal-StrList) (upres list) (idx i64) (umap (map i64 any)) (rset (map i64 bool)) (wl xal-IntList)) -> vec
@@ -902,9 +827,7 @@
            (u (car upres))
            (act (or (not (null (nth 3 u))) (pairp (nth 4 u))
                     (not (null (nth 5 u))) (pairp (nth 7 u))))
-           (umap1 (put umap idx (cons s u)))
-           (rset1 (if act (put rset idx t) rset))
-           (wl1 (if act (cons idx wl) wl)))
+           (umap1 (put umap idx (cons s u))) (rset1 (if act (put rset idx t) rset)) (wl1 (if act (cons idx wl) wl)))
       (xal-pre-seed-active (cdr srcs) (cdr upres) (fx+ idx 1) umap1 rset1 wl1))))
 
 ;; Add exact compiler-computed `ext-refs` from a `need-full = nil` `.xpu` slice into `tok-set`.
@@ -956,10 +879,7 @@
   (if (null wl)
     (vec t tok-set has-priv has-sym)
     (let* ((ent (get umap (car wl)))
-           (s (car ent))
-           (u (cdr ent))
-           (sf (xal-unit-pre-safety s))
-           (hp2 (or has-priv (car (cdr sf))))
+           (s (car ent)) (u (cdr ent)) (sf (xal-unit-pre-safety s)) (hp2 (or has-priv (car (cdr sf))))
            (hs2 (or has-sym (cdr (cdr sf)))))
       (if (or (not (car sf)) (and hp2 hs2))
         (vec nil tok-set t t)
@@ -971,8 +891,7 @@
 ;; Pull any non-`rset` unit `i..n-1` whose `.xpu` intersects `tok-set` into `rset` and `new-wl`.
 (def- xal-pre-pull-deps ((i i64) (n i64) (umap (map i64 any)) (tok-set xal-StrSet) (rset (map i64 bool)) (new-wl xal-IntList)) -> (pair (map i64 bool) xal-IntList)
   (cond
-    ((fx>= i n) (cons rset new-wl))
-    ((has rset i) (xal-pre-pull-deps (fx+ i 1) n umap tok-set rset new-wl))
+    ((fx>= i n) (cons rset new-wl)) ((has rset i) (xal-pre-pull-deps (fx+ i 1) n umap tok-set rset new-wl))
     (t
      (let ((u (cdr (get umap i))))
        (if (xal-upre-hits-toks-p u tok-set)
@@ -1044,7 +963,7 @@
     (bind (raw-pre perr)
       (if (not (null memo))
         (values memo nil)
-        (bind (pt err) (xal-extract-macro-prelude fsrcs compiler-bin cache-dir ts)
+        (bind (pt err) (xal-extract-macro-prelude fsrcs compiler-bin cache-dir ts nil)
           (if err
             (values nil err)
             (let ((mw (xa-try (lambda () (xal-atomic-write-auth-ts secret pt memo-path 420 "xmq" ts)))))
@@ -1123,7 +1042,7 @@
 
 ;; Run the compiler's whole-manifest macro-prelude extraction over the packaged unit sources, returning
 ;; (values prelude-text nil) or (values nil error).
-(def xal-extract-macro-prelude ((srcs xal-StrList) (compiler-bin str) (cache-dir str) (ts str)) (!fs !exec !try)
+(def xal-extract-macro-prelude ((srcs xal-StrList) (compiler-bin str) (cache-dir str) (ts str) (entry any)) (!fs !exec !try)
   (let* ((all-tmp (xal-path-join cache-dir (cat ".tmp_mall_" ts ".aln")))
          (pre-tmp (xal-path-join cache-dir (cat ".tmp_mpre_out_" ts ".aln")))
          (wr (xa-try (lambda () (bytes-write-file (xal-package-all-src srcs nil) all-tmp 420)))))
@@ -1131,7 +1050,7 @@
       (progn
         (sys-unlink all-tmp)
         (values nil (cat "Failed writing macro prelude input: " (at wr 1))))
-      (let* ((res (sys-exec (list compiler-bin "--call" "xa-xao-macro-prelude-srcs"
+      (let* ((res (sys-exec (list compiler-bin "--call" (or entry "xa-xao-macro-prelude-srcs")
                                   "--aln-file-arg" all-tmp
                                   "--format-program" "--out" pre-tmp) ""))
              (rc (car res)))
@@ -1176,8 +1095,7 @@
          (values nil nil "" (map) (map) (cat "Failed writing macro prelude cache: " pre-path)))
         (t
          (let* ((pmset (xal-prelude-macro-names pre-txt))
-                (pre-parts (xal-split-prelude pre-txt pre-sha))
-                (hinfo (xal-pre-hdr-info pre-txt))
+                (pre-parts (xal-split-prelude pre-txt pre-sha)) (hinfo (xal-pre-hdr-info pre-txt))
                 (hdr-ctx (if (null hinfo)
                            nil
                            (let* ((htxt (at hinfo 0))
@@ -1188,8 +1106,7 @@
                (xal-xme-collect-loop-ex fstats src-shas srcs pmset pre-path pre-sha pre-parts hdr-ctx comp-key cache-dir compiler-bin secret (map) nil nil nil)
              (let* ((hres (if (and need-hdr (not (null hdr-ctx)))
                             (let* ((hpath (at hdr-ctx 0))
-                                   (htxt (at hdr-ctx 3))
-                                   (ex-h (xal-read-authentic secret hpath)))
+                                   (htxt (at hdr-ctx 3)) (ex-h (xal-read-authentic secret hpath)))
                               (if (and (not (null ex-h)) (equal ex-h htxt))
                                 (vec 'ok t)
                                 (xa-try (lambda () (xal-atomic-write-auth-ts secret htxt hpath 420 "xmh" ts)))))
@@ -1213,7 +1130,7 @@
          (memo (xal-read-authentic secret memo-path)))
     (if (not (null memo))
       (xal-macro-fstats-from-prelude memo user-paths fstats src-shas srcs comp-key cache-dir compiler-bin secret nw ts)
-      (bind (pre-txt perr) (xal-extract-macro-prelude srcs compiler-bin cache-dir ts)
+      (bind (pre-txt perr) (xal-extract-macro-prelude srcs compiler-bin cache-dir ts nil)
         (if perr
           (values nil nil "" (map) (map) perr)
           (let ((mw (xa-try (lambda () (xal-atomic-write-auth-ts secret pre-txt memo-path 420 "xmq" ts)))))
@@ -1232,16 +1149,10 @@
   (if (null paths)
     (vec (reverse x2paths-rev) (reverse jobs-rev) uhits umisses raws-map)
     (let* ((orig-path (car orig-paths))
-           (src-path (car paths))
-           (src-h16 (car hashes))
-           (src-sz (car sizes))
-           (sum (car sums))
+           (src-path (car paths)) (src-h16 (car hashes)) (src-sz (car sizes)) (sum (car sums))
            (base-id (cat "o" (xal-hash8 orig-path) "_"))
            (obj-id (if (has used-ids base-id) (cat base-id (str idx) "_") base-id))
-           (nused (put used-ids obj-id t))
-           (cbin (at sum 5))
-           (pbin (at sum 10))
-           (ibin (at sum 6))
+           (nused (put used-ids obj-id t)) (cbin (at sum 5)) (pbin (at sum 10)) (ibin (at sum 6))
            (xms (xal-xif-mods-for idx cbin pbin ibin ictx))
            ;; Wave-T9C: the mangled impl helpers a sibling publishes join this unit's candidate references, so
            ;; the trait-method calls Pass B rewrites into direct calls resolve as ordinary externs; Wave-T14 adds
@@ -1261,8 +1172,7 @@
            (key-parts (if (fx= (len global-decls-h16) 0)
                         (list compiler-key "xif5" obj-id src-h16 ext-bytes)
                         (list compiler-key "xif5" obj-id src-h16 ext-bytes global-decls-h16)))
-           (key16 (xal-hash16-multi key-parts))
-           (raw-stem (xal-strip-ext (xal-path-basename orig-path)))
+           (key16 (xal-hash16-multi key-parts)) (raw-stem (xal-strip-ext (xal-path-basename orig-path)))
            (stem (xal-safe-stem raw-stem (cat "eng" (str idx))))
            (x2path (xal-path-join cache-dir (cat stem "_" key16 ".xao2")))
            (raw-hit (xal-read-authentic secret x2path)))
@@ -1282,9 +1192,7 @@
 ;; Plan all manifest user .xao2 objects using merged signatures, module index, global decl hash, and XIF1 context, returning hit raw bytes in raws-map.
 (def xal-plan-all-objs (orig-paths paths hashes sizes sums cfg raws-map) (!fs-ro !try)
   (let* ((gmap (at cfg 3))
-         (umap (at cfg 4))
-         (cmap (at cfg 5))
-         (tgt-tag (vec-get-or cfg 8 nil))
+         (umap (at cfg 4)) (cmap (at cfg 5)) (tgt-tag (vec-get-or cfg 8 nil))
          (mod-sig-map (xal-build-mod-sig-map sums gmap umap cmap))
          (gdecls (xal-collect-global-decls-h16 sums nil nil))
          (r (xal-plan-user-objs
@@ -1314,19 +1222,9 @@
 ;;; Shared load+link tail for both plan-hit fast path and full incremental build path
 (def xal-finish-build-staged (all-x2s verified-raws raws-map meta t-tot0 scan-ns comp-ns stage-info) (!io !fs !exec !actors !try)
   (let* ((out-elf (at meta 0))
-         (manifest-path (at meta 1))
-         (compiler-bin (at meta 2))
-         (cache-dir (at meta 3))
-         (n-user (at meta 4))
-         (include-stdlib (at meta 5))
-         (hits (at meta 6))
-         (misses-tot (at meta 7))
-         (uhits (at meta 8))
-         (umisses (at meta 9))
-         (rt-hit (at meta 10))
-         (std-hit (at meta 11))
-         (nw (at meta 12))
-         (bss-size (at meta 13))
+         (manifest-path (at meta 1)) (compiler-bin (at meta 2)) (cache-dir (at meta 3)) (n-user (at meta 4))
+         (include-stdlib (at meta 5)) (hits (at meta 6)) (misses-tot (at meta 7)) (uhits (at meta 8))
+         (umisses (at meta 9)) (rt-hit (at meta 10)) (std-hit (at meta 11)) (nw (at meta 12)) (bss-size (at meta 13))
          (t-load0 (sys-time-ns))
          (eff-stage (if (and stage-info (eq (at stage-info 0) 'priv))
                       (vec 'priv (at stage-info 1) (str (sys-time-ns)))
@@ -1335,9 +1233,7 @@
       (if lerr
         (xal-fail-staged stage-info lerr)
         (let* ((rt-obj (put (car loaded) 2 t))
-               (all-objs (cons rt-obj (cdr loaded)))
-               (load-ns (fx- (sys-time-ns) t-load0))
-               (t-link0 (sys-time-ns)))
+               (all-objs (cons rt-obj (cdr loaded))) (load-ns (fx- (sys-time-ns) t-load0)) (t-link0 (sys-time-ns)))
           (bind (lstats lkerr) (xal-link-xao-objects-staged all-objs out-elf bss-size nw eff-stage)
             (if lkerr
               (xal-fail-staged stage-info lkerr)
@@ -1349,10 +1245,8 @@
                     (xal-list-len all-objs) n-user include-stdlib
                     hits misses-tot uhits umisses rt-hit std-hit
                     (xal-ns-to-ms10 scan-ns) (xal-ns-to-ms10 comp-ns)
-                    (xal-ns-to-ms10 load-ns) (xal-ns-to-ms10 link-ns)
-                    (xal-ns-to-ms10 tot-ns)
-                    (at lstats 1) (at lstats 2) (at lstats 3)
-                    (at lstats 5) (at lstats 6) (at lstats 7) (at lstats 8))
+                    (xal-ns-to-ms10 load-ns) (xal-ns-to-ms10 link-ns) (xal-ns-to-ms10 tot-ns)
+                    (at lstats 1) (at lstats 2) (at lstats 3) (at lstats 5) (at lstats 6) (at lstats 7) (at lstats 8))
                   nil)))))))))
 
 ;;; Main incremental build entry: returns (values stats-vec err-or-nil)
@@ -1422,8 +1316,7 @@
 (def xal-cache-reap-needs (dir) (!fs-ro !try)
   (let ((rd (xa-try (lambda () (sys-readdir dir)))))
     (if (eq (at rd 0) 'ok)
-      (xal-scan-reap-needs-loop (at rd 1) nil nil)
-      (values t t))))
+      (xal-scan-reap-needs-loop (at rd 1) nil nil) (values t t))))
 
 ;; POSIX shell snippet verifying every direct child of $directory is a regular, user-owned, non-group/world-writable, nlink==1 file
 ;; using one batched stat call (<=200 entries) with automatic /usr/bin/find fallback for large directories or concurrent races.
@@ -1447,9 +1340,7 @@
 ;; Tail-recursively scan a string for disallowed ASCII control bytes (NUL..US or DEL).
 (def xal-has-bad-ctrl-loop (s i n)
   (cond
-    ((fx>= i n) nil)
-    ((or (fx< (at s i) 32) (fx= (at s i) 127)) t)
-    (t (xal-has-bad-ctrl-loop s (fx+ i 1) n))))
+    ((fx>= i n) nil) ((or (fx< (at s i) 32) (fx= (at s i) 127)) t) (t (xal-has-bad-ctrl-loop s (fx+ i 1) n))))
 
 ;; Return true if a path contains unsafe ASCII control bytes.
 (def xal-has-bad-ctrl-p (s)
@@ -1490,13 +1381,10 @@
   (if (fx>= pos n)
     nil
     (let* ((nul (bytes-find-byte buf pos 0))
-           (end (if (fx< nul 0) n nul))
-           (elen (fx- end pos)))
+           (end (if (fx< nul 0) n nul)) (elen (fx- end pos)))
       (if (and (fx> elen nlen)
-               (fx= (at buf (fx+ pos nlen)) 61)
-               (xal-match-at-loop buf pos name 0 nlen))
-        (cons t (sub buf (fx+ pos (fx+ nlen 1)) end))
-        (xal-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
+               (fx= (at buf (fx+ pos nlen)) 61) (xal-match-at-loop buf pos name 0 nlen))
+        (cons t (sub buf (fx+ pos (fx+ nlen 1)) end)) (xal-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
 
 ;; Look up an environment variable via /proc/self/environ without forking, falling back to /bin/sh if procfs is absent.
 (def xal-getenv (name) (!fs-ro !exec !try)
@@ -1545,8 +1433,7 @@
                  (if (or (null tgt) (fx= (len tgt) 0) (xal-has-bad-ctrl-p tgt))
                    nil
                    (let* ((ttrail (and (fx> (len tgt) 1) (fx= (at tgt (fx- (len tgt) 1)) 47)))
-                          (nwant (if (null rem) (or want-dir ttrail) want-dir))
-                          (tsegs (xal-split-segs tgt))
+                          (nwant (if (null rem) (or want-dir ttrail) want-dir)) (tsegs (xal-split-segs tgt))
                           (base (if (xal-abs-path-p tgt) "/" cur)))
                      (xal-realpath-f-loop base (append tsegs rem) (fx+ hops 1) nwant)))))
               ((null rem)
@@ -1577,12 +1464,10 @@
       nil
       (let ((pwd-raw (xal-getenv "PWD")))
         (if (and (not (null pwd-raw))
-                 (xal-abs-path-p pwd-raw)
-                 (not (xal-has-bad-ctrl-p pwd-raw)))
+                 (xal-abs-path-p pwd-raw) (not (xal-has-bad-ctrl-p pwd-raw)))
           (let ((pwd-clean (xal-strip-trail-slashes pwd-raw)))
             (if (and (not (xal-has-dot-seg-p (xal-split-segs pwd-clean)))
-                     (xal-dir-p pwd-clean)
-                     (equal (xal-realpath-f pwd-clean) phys))
+                     (xal-dir-p pwd-clean) (equal (xal-realpath-f pwd-clean) phys))
               pwd-clean
               phys))
           phys)))))
@@ -1617,8 +1502,7 @@
 ;; Walk every prefix of a writable cache path (expanding logical $PWD for relative paths) and return the first symlink found.
 (def xal-path-symlink-hit (path) (!fs-ro !exec !try)
   (cond
-    ((or (null path) (fx= (len path) 0)) nil)
-    ((xal-has-bad-ctrl-p path) path)
+    ((or (null path) (fx= (len path) 0)) nil) ((xal-has-bad-ctrl-p path) path)
     (t
      (let ((p (xal-strip-trail-slashes path)))
        (if (xal-abs-path-p p)
@@ -1644,8 +1528,7 @@
                           "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
                           (xal-bsd-host-script) (xal-bsd-stat-script) (xal-bsd-realpath-script) (xal-chk-pfx-script)
                           "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(_rp_m \"$1\"); chk_pfx \"$directory\"; "
-                          (xal-sh-me-script)
-                          (xal-check-ancestors-script)
+                          (xal-sh-me-script) (xal-check-ancestors-script)
                           "[ -d \"$directory\" ] || _mkdir \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; "
                           "_ds=$(st '%u %a' \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; { [ \"$2\" = 700 ] || [ \"$2\" = 2700 ]; }; "
                           (xal-check-cache-entries-script)
@@ -1663,8 +1546,7 @@
 ;; Strip trailing '/' bytes from a non-root path.
 (def xal-strip-trail-slashes-loop (p hi)
   (if (and (fx> hi 1) (fx= (at p (fx- hi 1)) 47))
-    (xal-strip-trail-slashes-loop p (fx- hi 1))
-    (sub p 0 hi)))
+    (xal-strip-trail-slashes-loop p (fx- hi 1)) (sub p 0 hi)))
 
 ;; Return path with redundant trailing '/' characters removed while preserving "/".
 (def xal-strip-trail-slashes (p)
@@ -1696,8 +1578,7 @@
 ;; component that cannot be probed (EACCES, ENOTDIR, ELOOP) yields nil, so callers take the /bin/sh fallback.
 (def xal-realpath-m-loop (cur segs hops) (!fs-ro !try)
   (cond
-    ((fx> hops 40) nil)
-    ((null segs) cur)
+    ((fx> hops 40) nil) ((null segs) cur)
     (t
      (let ((seg (car segs))
            (rem (cdr segs)))
@@ -1744,14 +1625,12 @@
       (if (null out-r)
         (values nil nil nil)
         (let* ((tpath (xal-strip-trail-slashes out))
-               (tn (len tpath))
-               (sl (xal-rfind-byte tpath 47 (fx- tn 1))))
+               (tn (len tpath)) (sl (xal-rfind-byte tpath 47 (fx- tn 1))))
           (cond
             ((equal tpath "/") (values out-r "/" "/"))
             ((fx>= sl 0)
              (let* ((d (if (fx= sl 0) "/" (sub tpath 0 sl)))
-                    (b (sub tpath (fx+ sl 1) tn))
-                    (out-p (xal-realpath-missing d)))
+                    (b (sub tpath (fx+ sl 1) tn)) (out-p (xal-realpath-missing d)))
                (if (null out-p)
                  (values nil nil nil)
                  (let ((out-d (cond
@@ -1776,16 +1655,12 @@
     (cond
       ((equal a b) t)
       ((equal b "/") t)
-      ((and (fx> la lb) (string-eq-at a 0 b) (fx= (at a lb) 47)) t)
-      (t nil))))
+      ((and (fx> la lb) (string-eq-at a 0 b) (fx= (at a lb) 47)) t) (t nil))))
 
 ;; Return true only if both stat records exist and match on size, mtime, mode, and is-dir (necessary condition for hardlink -ef).
 (def xal-stat-may-be-ef-p (st1 st2)
   (and (not (null st1))
-       (not (null st2))
-       (fx= (car st1) (car st2))
-       (fx= (cadr st1) (cadr st2))
-       (fx= (nth 2 st1) (nth 2 st2))
+       (not (null st2)) (fx= (car st1) (car st2)) (fx= (cadr st1) (cadr st2)) (fx= (nth 2 st1) (nth 2 st2))
        (equal (nth 3 st1) (nth 3 st2))))
 
 ;; Read /proc/self/environ under xa-try, returning the raw NUL-delimited buffer or nil.
@@ -1798,11 +1673,9 @@
   (if (fx>= pos n)
     nil
     (let* ((nul (bytes-find-byte buf pos 0))
-           (end (if (fx< nul 0) n nul))
-           (nxt (if (fx< nul 0) n (fx+ nul 1))))
+           (end (if (fx< nul 0) n nul)) (nxt (if (fx< nul 0) n (fx+ nul 1))))
       (if (and (fx>= (fx- end pos) plen) (string-eq-at buf pos pfx))
-        (sub buf (fx+ pos plen) end)
-        (xal-env-get-loop buf nxt n pfx plen)))))
+        (sub buf (fx+ pos plen) end) (xal-env-get-loop buf nxt n pfx plen)))))
 
 ;; Look up an environment variable name in a /proc/self/environ buffer, returning nil if absent.
 (def xal-env-get (env-buf name)
@@ -1827,8 +1700,7 @@
 ;; Strip trailing LF bytes from a key file read natively so it matches POSIX $(cat -- "$kf").
 (def xal-trim-trail-lf (s hi)
   (if (and (fx> hi 0) (fx= (at s (fx- hi 1)) 10))
-    (xal-trim-trail-lf s (fx- hi 1))
-    (sub s 0 hi)))
+    (xal-trim-trail-lf s (fx- hi 1)) (sub s 0 hi)))
 
 ;; Return the POSIX shell snippet canonicalizing --out-elf into target realpath (out_r), parent realpath (out_p), and symlink-preserving path (out_d).
 (def xal-sh-resolve-out-script () -> str
@@ -1877,18 +1749,15 @@
                               (if (null plan-path) "" plan-path)
                               (if (null staging-dir) "" staging-dir)) "")))
     (cond
-      ((fx= (car res) 0) (values (xal-format-cache-alias (cadr res)) nil))
-      ((fx= (car res) 1) (values nil nil))
+      ((fx= (car res) 0) (values (xal-format-cache-alias (cadr res)) nil)) ((fx= (car res) 1) (values nil nil))
       (t (values nil "Cannot check XAO output against XAO cache paths")))))
 
 ;; Check whether a single target path aliases output natively (returns 'yes, 'no, or 'fallback for hardlink/symlink-loop).
 (def xal-native-same-p (out-r out-d out-st target) (!fs-ro !try)
   (let ((tr (xal-realpath-missing target)))
     (cond
-      ((null tr) 'fallback)
-      ((or (equal out-r tr) (equal out-d tr)) 'yes)
-      ((and out-st (xal-stat-may-be-ef-p out-st (xal-stat-quiet target))) 'fallback)
-      (t 'no))))
+      ((null tr) 'fallback) ((or (equal out-r tr) (equal out-d tr)) 'yes)
+      ((and out-st (xal-stat-may-be-ef-p out-st (xal-stat-quiet target))) 'fallback) (t 'no))))
 
 ;; Check whether a directory target aliases or encloses output natively (returns (values 'yes|'no|'fallback canon-dir)).
 (def xal-native-in-dir-p (out-r out-p out-d out-st dir) (!fs-ro !try)
@@ -1910,8 +1779,7 @@
       (let* ((env-buf (if (or (null key-path) (fx= (len key-path) 0)) (xal-read-proc-env) nil))
              (kf
                (cond
-                 ((and key-path (fx> (len key-path) 0)) key-path)
-                 ((null env-buf) nil)
+                 ((and key-path (fx> (len key-path) 0)) key-path) ((null env-buf) nil)
                  (t
                   (bind (dkf _exp) (xal-default-key-from-env env-buf) (or dkf ""))))))
         (if (null kf)
@@ -1972,8 +1840,7 @@
     (let* ((inp (car inputs))
            (in-r (xal-realpath-missing inp)))
       (cond
-        ((null in-r) (values nil inputs t))
-        ((or (equal out-r in-r) (equal out-d in-r)) (values inp nil nil))
+        ((null in-r) (values nil inputs t)) ((or (equal out-r in-r) (equal out-d in-r)) (values inp nil nil))
         ((and out-st (xal-stat-may-be-ef-p out-st (xal-stat-quiet inp)))
          (xal-output-input-alias-native-loop (cdr inputs) out-r out-d out-st (cons inp need-ef)))
         (t
@@ -1986,10 +1853,8 @@
       (xal-output-input-alias-loop output inputs 16)
       (bind (hit need-ef full-fb) (xal-output-input-alias-native-loop inputs out-r out-d (xal-stat-quiet output) nil)
         (cond
-          (hit (values hit nil))
-          (full-fb (xal-output-input-alias-loop output inputs 16))
-          ((null need-ef) (values nil nil))
-          (t (xal-output-input-alias-loop output inputs 16)))))))
+          (hit (values hit nil)) (full-fb (xal-output-input-alias-loop output inputs 16))
+          ((null need-ef) (values nil nil)) (t (xal-output-input-alias-loop output inputs 16)))))))
 
 ;; Normalize target triples (x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios,
 ;; aarch64-apple-ios-sim, x86_64-pc-windows-msvc) or return nil on invalid targets.
@@ -2004,3 +1869,430 @@
          (equal tgt "x86-64-windows") (equal tgt "x86_64-windows") (equal tgt "win64"))
      "x86_64-pc-windows-msvc")
     (t nil)))
+
+;;; ============================================================================
+;;; Component C3: Opt-In Linux FD-Anchored HMAC Store (ALNXSTD1) & Layer-2 Gate
+;;; ============================================================================
+
+;; True iff `target` is a supported Linux ELF64 target for `--stdlib-cache` (`x86_64-linux` / `aarch64-linux`).
+(def xal-sc-linux-target-p ((tgt str)) -> bool
+  (or (equal tgt "x86_64-linux") (equal tgt "aarch64-linux")))
+
+;; Length-prefixed canonical key field `<dec_len>:<bytes>\n` for `ALNXSTD1-PROD` producer keys.
+(def xal-sc-lp ((s str)) -> str
+  (cat (str (len s)) ":" s "\n"))
+
+;; Encode raw bytes `s` to lowercase hexadecimal string.
+(def xal-bytes-to-hex ((s str)) -> str (xal-hex-encode-loop s 0 (len s) nil))
+
+;; Hex-decode lowercase hex string `h` back to raw bytes, or `""` on invalid hex.
+(def- xal-sc-hex-val ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+(def- xal-sc-hex-decode-loop ((h str) (i i64) (n i64) (acc xal-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((hi (xal-sc-hex-val (at h i))) (lo (xal-sc-hex-val (at h (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0)) ""
+        (xal-sc-hex-decode-loop h (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc))))))
+(def xal-sc-hex-decode ((h str)) -> str
+  (let ((n (len h))) (if (not (fx= (fxand n 1) 0)) "" (xal-sc-hex-decode-loop h 0 n nil))))
+
+;; Extract hex-encoded mode tag value after `+<tag>:` inside `tc-mode`, or `""` if absent.
+(def xal-sc-mode-hex-val ((mode str) (tag str)) -> str
+  (let* ((needle (cat "+" tag ":")) (p (string-find mode needle 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((s0 (fx+ p (len needle)))
+             (p2 (string-find mode "+" s0))
+             (end (if (fx< p2 0) (len mode) p2)))
+        (xal-sc-hex-decode (sub mode s0 end))))))
+
+;; True iff `tc-mode` carries exact flag suffix `+<flag>` (delimited by `+` or end of string).
+(def xal-sc-mode-has-p ((mode str) (flag str)) -> bool
+  (let* ((needle (cat "+" flag)) (p (string-find mode needle 0)))
+    (if (fx< p 0)
+      nil
+      (let ((e (fx+ p (len needle))))
+        (or (fx= e (len mode)) (fx= (at mode e) 43) (fx= (at mode e) 58))))))
+
+;; Constant-time equality comparison over fixed-length hex MAC strings.
+(def- xal-sc-ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+  (if (fx>= i n) (fx= diff 0)
+    (xal-sc-ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (at a i) (at b i))))))
+(def xal-sc-ct-eq ((a str) (b str)) -> bool
+  (and (fx= (len a) (len b)) (xal-sc-ct-eq-loop a b 0 (len a) 0)))
+
+;; Single bounded FD-anchored read of a private build artifact (`O_NOFOLLOW | O_NONBLOCK | REGONLY`, `fstat` size cap,
+;; one positional read of the opened inode; never reopens by path).
+(def xal-sc-fd-read-bounded ((path str) (max-bytes i64)) -> (? str) (!fs !try)
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0) nil
+      (let* ((sz (fd-size fd))
+             (rd (cond ((or (fx< sz 0) (fx> sz max-bytes)) nil) ((fx= sz 0) (vec 'ok "")) (t (xa-try (lambda () (fd-pread fd sz 0))))))
+             (_c (fd-close fd)))
+        (if (and rd (eq (at rd 0) 'ok) (stringp (at rd 1)) (fx= (len (at rd 1)) sz)) (at rd 1) nil)))))
+
+;; Native `fstat` of an opened fd as `#(dev ino uid mode size mtime-ns)` (nil on error), its `dev:ino` identity, and its
+;; full inode fingerprint `dev:ino:size:mtime:mode:uid`.
+(def- xal-sc-fstat ((fd i64)) -> any (!fs-ro !try) (if (fx< fd 0) nil (let ((st (fd-fstat fd))) (if (vecp st) st nil))))
+(def- xal-sc-di (st) -> str (if (vecp st) (cat (str (at st 0)) ":" (str (at st 1))) ""))
+(def- xal-sc-fp (st) -> str (if (vecp st) (cat (xal-sc-di st) ":" (str (at st 4)) ":" (str (at st 5)) ":" (str (at st 3)) ":" (str (at st 2))) ""))
+(def- xal-sc-mode-is-p (st (typ i64) (a i64) (b i64)) -> bool
+  (and (vecp st) (fx= (fxand (at st 3) 61440) typ) (or (fx= (fxand (at st 3) 4095) a) (fx= (fxand (at st 3) 4095) b))))
+
+;; Native per-read check of an opened store entry (`fd-fstat` of the exact opened inode: zero forks, zero path reopen):
+;; a regular mode-0600 file owned by the EUID, opened relative to the fd-verified EUID-owned 0700 store (only the EUID or
+;; root can create, link or rename entries there).
+(def- xal-sc-fd-ok-p ((fd i64)) -> bool (!fs-ro !try)
+  (let ((st (xal-sc-fstat fd))) (and (xal-sc-mode-is-p st 32768 384 384) (equal (str (at st 2)) (xal-read-proc-euid)))))
+
+;; Validate the ancestors of OPENED directory `fd` (state `st`) through `openat(fd, "..", O_DIRECTORY|O_NOFOLLOW)` walks,
+;; never re-walking a pathname: each must be a directory owned by the EUID or root, not group/world-writable unless
+;; sticky, and never inode `avoid` (the store, so a key can never sit under it). Closes every fd it opens.
+(def- xal-sc-anc-ok-p ((fd i64) (own bool) (st any) (me str) (avoid str) (depth i64)) -> bool (!fs !try)
+  (let* ((pfd (fd-openat fd ".." 576 0)) (_c (if own (fd-close fd) 0)) (ps (xal-sc-fstat pfd))
+         (ok (and ps (fx< depth 64) (fx= (fxand (at ps 3) 61440) 16384) (or (equal (str (at ps 2)) me) (fx= (at ps 2) 0))
+                  (or (fx= (fxand (at ps 3) 18) 0) (not (fx= (fxand (at ps 3) 512) 0))) (not (equal (xal-sc-di ps) avoid)))))
+    (if (or (not ok) (equal (xal-sc-di ps) (xal-sc-di st))) (progn (if (fx>= pfd 0) (fd-close pfd) 0) ok)
+      (xal-sc-anc-ok-p pfd t ps me avoid (fx+ depth 1)))))
+
+;; Anchor the store and key through verified descriptors: open the store and the key's directory with
+;; `O_DIRECTORY|O_NOFOLLOW` (store: EUID-owned 0700/2700; key dir: EUID-owned, not group/world-writable, not the store),
+;; validate both ancestor chains with `xal-sc-anc-ok-p` (a key at or under the store is rejected), open the key with
+;; `fd-openat` relative to its anchored directory (EUID-owned 0600/0400 regular, 32 B..64 KiB) and read it through that
+;; fd (never by pathname), and fingerprint compiler fd `cfd`. Every later store path is `/proc/self/fd/<dfd>/...`.
+;; Returns `#(dfd secret compiler-fp err euid)`.
+(def xal-sc-anchor ((store str) (kf any) (cfd i64)) -> vec (!fs !try)
+  (let* ((dfd (fd-open store 576 0)) (me (xal-read-proc-euid)) (ds (xal-sc-fstat dfd)) (cs (xal-sc-fstat cfd))
+         (kd (if (stringp kf) (fd-open (xal-path-dirname kf) 576 0) -1)) (kds (xal-sc-fstat kd))
+         (kfd (if (fx>= kd 0) (fd-openat kd (xal-path-basename kf) 448 0) -1)) (ks (xal-sc-fstat kfd))
+         (ok (and ds kds ks cs (stringp me) (equal (str (at ds 2)) me) (equal (str (at kds 2)) me) (equal (str (at ks 2)) me)
+                  (xal-sc-mode-is-p ds 16384 448 1472) (fx= (fxand (at kds 3) 18) 0) (not (equal (xal-sc-di kds) (xal-sc-di ds)))
+                  (xal-sc-mode-is-p ks 32768 384 256) (fx>= (at ks 4) 32) (fx<= (at ks 4) 65536) (xal-sc-mode-is-p cs 32768 (fxand (at cs 3) 4095) 0)
+                  (xal-sc-anc-ok-p dfd nil ds me "" 0) (xal-sc-anc-ok-p kd nil kds me (xal-sc-di ds) 0)))
+         (krd (if ok (xa-try (lambda () (fd-pread kfd (at ks 4) 0))) nil))
+         (_c (progn (if (fx>= kfd 0) (fd-close kfd) 0) (if (fx>= kd 0) (fd-close kd) 0)))
+         (raw (if (and krd (eq (at krd 0) 'ok) (stringp (at krd 1))) (at krd 1) "")) (sec (xal-trim-trail-lf raw (len raw))))
+    (if (and ok (fx>= (len sec) 32)) (vec dfd sec (xal-sc-fp cs) nil me)
+      (vec dfd "" "" "Cannot anchor the private stdlib cache store, HMAC key, or compiler through verified file descriptors" me))))
+
+;; Per-artifact HMAC-SHA256 over the domain tag, length-prefixed entry name, and exact payload bytes.
+(def- xal-sc-mac ((secret str) (name str) (payload str)) -> str
+  (xal-bytes-to-hex (hmac-sha256 secret (cat "ALNXSTD2-MAC\n" (xal-sc-lp name) payload))))
+
+;; Typed authenticated read of one single-file `ALNXSTD2` container (`magic, 64-hex HMAC, payload`): `'missing` (ENOENT),
+;; `(vec 'ok payload)`, or `(vec 'bad reason)` when present but rejected by type/owner/link/mode/size/HMAC checks.
+(def xal-sc-read-entry ((secret str) (store-dir str) (name str)) (!fs !exec !try)
+  (let ((fd (fd-open (xal-path-join store-dir name) 448 0)))
+    (if (fx< fd 0)
+      (if (fx= fd -2) 'missing (vec 'bad (cat "open failed (errno " (str (fx- 0 fd)) ")")))
+      (let* ((sz (fd-size fd))
+             (meta (and (fx>= sz 72) (fx<= sz 67108864) (xal-sc-fd-ok-p fd)))
+             (rd (if meta (xa-try (lambda () (fd-pread fd sz 0))) nil)) (_c (fd-close fd))
+             (raw (if (and rd (eq (at rd 0) 'ok) (stringp (at rd 1)) (fx= (len (at rd 1)) sz)) (at rd 1) nil)))
+        (cond
+          ((not meta) (vec 'bad "type/owner/link-count/mode/size check of the opened inode failed"))
+          ((null raw) (vec 'bad "short read"))
+          ((not (and (string-eq-at raw 0 "ALNXSTD2") (xal-sc-ct-eq (sub raw 8 72) (xal-sc-mac secret name (sub raw 72 sz)))))
+           (vec 'bad "HMAC authentication failed"))
+          (t (vec 'ok (sub raw 72 sz))))))))
+
+;; Payload of a verified entry, else nil.
+(def xal-sc-ok-payload (r) -> any (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil))
+
+;; Typed integrity-rejection outcome shared by every store read (a tampered/modified container, memo or snapshot): strict
+;; mode fails closed; default mode returns the typed `stdlib-cache-fallback:` outcome so the CLI takes the true raw
+;; whole-program route (`stdlib_cache_active: false`). A missing entry (`'missing`) is an ordinary miss (nil).
+(def xal-sc-reject ((strict bool) (name str) (r any)) -> any
+  (if (and (vecp r) (eq (at r 0) 'bad)) (xal-sc-fail strict (cat "stdlib cache integrity rejection for " name ": " (at r 1))) nil))
+(def xal-sc-fail ((strict bool) (msg any)) -> any
+  (cond ((null msg) nil) (strict (cat "--stdlib-cache-strict: " msg)) (t (cat "stdlib-cache-fallback: " msg))))
+
+;; Read 16 random bytes as 32 lowercase hex chars for unpredictable private atomic temp filenames.
+(def- xal-sc-rand-tag () -> str (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-random-bytes 16)))))
+    (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx= (len (at r 1)) 16))
+      (xal-bytes-to-hex (at r 1)) (str (sys-time-ns)))))
+
+;; Write `bytes` to `dest` via `O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` temp file (mode `mode`) + atomic `sys-rename`.
+(def xal-sc-fd-atomic-write ((dir str) (dest str) (bytes str) (mode i64)) -> bool (!io !fs !try)
+  (let* ((tmp (xal-path-join dir (cat ".tmp_sc_" (xal-sc-rand-tag))))
+         (fd (fd-open tmp (fxor 1 (fxor 4 (fxor 8 64))) mode)))
+    (if (fx< fd 0)
+      nil
+      (let* ((n (len bytes))
+             (wr (if (fx= n 0) 0 (fd-pwrite fd bytes 0))) (_cl (fd-close fd)))
+        (if (and (fx= wr n) (sys-rename tmp dest))
+          t
+          (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
+
+;; Atomically publish ONE HMAC-authenticated single-file container (mode 0600) per store key.
+(def xal-sc-write-entry ((secret str) (store-dir str) (name str) (payload str)) -> bool (!io !fs !try)
+  (xal-sc-fd-atomic-write store-dir (xal-path-join store-dir name) (cat "ALNXSTD2" (xal-sc-mac secret name payload) payload) 384))
+
+;; FIPS 180-4 SHA-256 initial hash words H0..H7 as the 32-byte little-endian-word midstate `bytes-sha256-compress` resumes.
+(def- xal-sc-sha-iv () -> str
+  (bytes-concat (list (bytes-u32 1779033703) (bytes-u32 3144134277) (bytes-u32 1013904242) (bytes-u32 2773480762)
+                      (bytes-u32 1359893119) (bytes-u32 2600822924) (bytes-u32 528734635) (bytes-u32 1541459225))))
+
+;; Stream an opened fd through real SHA-256 in 4 MiB chunks (any size), copying each chunk to `out-fd` when `>= 0`.
+(def- xal-sc-stream-loop ((fd i64) (out-fd i64) (off i64) (rem i64) (st str) (carry str) (tot i64)) -> (? str) (!fs !try)
+  (if (fx<= rem 0)
+    (let* ((blks (fxand (len carry) -64))
+           (st1 (if (fx> blks 0) (bytes-sha256-compress st (sub carry 0 blks)) st))
+           (tail (sub carry blks (len carry))))
+      (xal-bytes-to-hex (bytes-sha256-from-midstate st1 "" tail (fx- tot (len tail)) 32)))
+    (let* ((take (if (fx> rem 4194304) 4194304 rem))
+           (rd (xa-try (lambda () (fd-pread fd take off))))
+           (ok (and (eq (at rd 0) 'ok) (stringp (at rd 1)) (fx= (len (at rd 1)) take)
+                    (or (fx< out-fd 0) (fx= (fd-pwrite out-fd (at rd 1) off) take)))))
+      (if (not ok) nil
+        (let* ((buf (if (fx= (len carry) 0) (at rd 1) (cat carry (at rd 1))))
+               (blks (fxand (len buf) -64)) (st1 (if (fx> blks 0) (bytes-sha256-compress st (sub buf 0 blks)) st)))
+          (xal-sc-stream-loop fd out-fd (fx+ off take) (fx- rem take) st1 (sub buf blks (len buf)) tot))))))
+
+;; Real SHA-256 of a running image (`/proc/self/exe`, `/proc/<pid>/exe`) or file through ONE opened fd (zero path reopen).
+(def xal-sc-image-sha ((path str)) -> (? str) (!fs !try)
+  (let ((fd (fd-open path 384 0)))
+    (if (fx< fd 0) nil
+      (let* ((sz (fd-size fd))
+             (d (if (fx< sz 0) nil (xal-sc-stream-loop fd -1 0 sz (xal-sc-sha-iv) "" sz)))
+             (_c (fd-close fd)))
+        d))))
+
+;; Pin the compiler from its ALREADY-OPENED fd `cfd`, whose inode fingerprint `cfp` keys the authenticated memo (never a
+;; pre-open path stat). With a memo, the snapshot `_pinsnap_<sha64>.bin` opened relative to the anchored store must carry
+;; its recorded `dev:ino:size:mtime:mode:uid` (an owner-only 0500 executable in the EUID's 0700 store); a failed open
+;; (`ENOENT`, `EACCES`, ...) or any mismatch is the typed integrity rejection (strict fails closed, default takes the raw
+;; route; never silently repaired). ONLY a memo miss materializes. Returns `#(exec-handle sha64 snap-fd err)`; the
+;; handle `/proc/self/fd/<snap-fd>` binds every execution to that verified inode (no writer can exist: `ETXTBSY`).
+(def xal-sc-pin-executable ((store-dir str) (secret str) (label str) (canon str) (cfd i64) (cfp str) (strict bool)) -> vec (!io !fs !exec !try)
+  (let* ((mname (cat "_pinfp_" (xal-hash16-multi (list "pin-v4" label canon cfp)) ".fp"))
+         (hit (xal-sc-read-entry secret store-dir mname)) (rej (xal-sc-reject strict mname hit))
+         (memo (let ((m (xal-sc-ok-payload hit))) (if (and m (fx> (len m) 65) (fx= (at m 64) 10)) m nil)))
+         (sfd (if memo (fd-open (xal-path-join store-dir (cat "_pinsnap_" (sub memo 0 64) ".bin")) 448 0) -1)))
+    (cond (rej (vec nil nil -1 rej)) ((null memo) (xal-sc-pin-materialize store-dir secret mname cfd strict))
+      ((and (fx>= sfd 0) (equal (xal-sc-fp (xal-sc-fstat sfd)) (sub memo 65 (len memo)))) (vec (cat "/proc/self/fd/" (str sfd)) (sub memo 0 64) sfd nil))
+      (t (progn (if (fx>= sfd 0) (fd-close sfd) 0)
+           (vec nil nil -1 (xal-sc-reject strict "_pinsnap_" (vec 'bad (if (fx< sfd 0) (cat "authenticated pinned compiler snapshot cannot be opened (errno " (str (fx- 0 sfd)) ")")
+                                                            "pinned compiler snapshot modified after its authenticated memo")))))))))
+
+;; Cold path (memo miss): stream ONE copy + SHA-256 of `cfd` into an owner-only 0500 temp file and publish it with the
+;; atomic no-clobber `sys-rename-noreplace`, so an existing digest-named snapshot (published by a byte-identical compiler
+;; at another path, or by a concurrent cold build) is NEVER replaced. A fresh publication is accepted only when the
+;; reopened inode is the one written (`dev:ino`); on `EEXIST` the temp is discarded and the existing inode is reused only
+;; when it is an EUID-owned regular 0500 file of the compiler's size (anything else is the typed integrity rejection:
+;; strict fails closed, default takes the raw route; never overwritten). Either inode must re-hash, through the exec fd,
+;; to the same digest before the authenticated memo records its fingerprint (a fresh publication failing either check is
+;; unlinked, never left sticky); any other publication failure (for example a filesystem without `RENAME_NOREPLACE`) is the
+;; same typed outcome, never a hard build error.
+(def- xal-sc-pin-materialize ((store-dir str) (secret str) (mname str) (cfd i64) (strict bool)) -> vec (!io !fs !exec !try)
+  (let* ((tmp (xal-path-join store-dir (cat ".tmp_pin_" (xal-sc-rand-tag)))) (sz (fd-size cfd))
+         (out (if (fx< sz 0) -1 (fd-open tmp (fxor 1 (fxor 4 (fxor 8 64))) 320)))
+         (dig (if (fx< out 0) nil (xal-sc-stream-loop cfd out 0 sz (xal-sc-sha-iv) "" sz))) (wdi (xal-sc-di (xal-sc-fstat out)))
+         (_c (if (fx>= out 0) (fd-close out) 0)) (d (or dig "")) (snap (xal-path-join store-dir (cat "_pinsnap_" d ".bin")))
+         (rc (if dig (sys-rename-noreplace tmp snap) -1)) (_u (if (fx= rc 0) nil (xa-try (lambda () (sys-unlink tmp)))))
+         (sfd (if (or (fx= rc 0) (fx= rc -17)) (fd-open snap 448 0) -1)) (sl (xal-sc-fstat sfd))
+         (ok (and sl (if (fx= rc 0) (equal (xal-sc-di sl) wdi)
+                       (and (xal-sc-mode-is-p sl 32768 320 320) (fx= (at sl 4) sz) (equal (str (at sl 2)) (xal-read-proc-euid))))
+                  (equal (xal-sc-stream-loop sfd -1 0 sz (xal-sc-sha-iv) "" sz) dig))))
+    (cond (ok (let ((_w (xal-sc-write-entry secret store-dir mname (cat d "\n" (xal-sc-fp sl))))) (vec (cat "/proc/self/fd/" (str sfd)) d sfd nil)))
+      (t (progn (if (fx>= sfd 0) (fd-close sfd) 0) (if (fx= rc 0) (xa-try (lambda () (sys-unlink snap))) nil)
+           (vec nil nil -1 (if (fx= rc -17) (xal-sc-reject strict (cat "_pinsnap_" d ".bin")
+                                              (vec 'bad "existing pinned compiler snapshot is not an EUID-owned 0500 regular file with the compiler's SHA-256"))
+                             (xal-sc-fail strict (cat "Cannot materialize a verified pinned executable snapshot (no-clobber publication status " (str rc) ")")))))))))
+
+;; ============================================================================
+;; Layer-2 Scope-Aware 5-Predicate Independence Gate Helpers
+;; ============================================================================
+
+;; Collect all lowercase symbols inside S-expression list `stk` (tail-recursive worklist); a qualified `mod/name`
+;; symbol also contributes its bare suffix so `mod/Trait` and bare `Trait` references normalize to the same key.
+(def xal-sc-collect-syms-loop (stk acc) -> xal-StrSet
+  (if (null stk)
+    acc
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((symbolp x) (xal-sc-collect-syms-loop rem (if (null x) acc (xal-sc-add-sym (string-downcase (str x)) acc))))
+        ((pairp x) (xal-sc-collect-syms-loop (cons (car x) (cons (cdr x) rem)) acc))
+        ((vecp x) (xal-sc-collect-syms-loop (xal-sc-push-vec-elems x 0 (len x) rem) acc))
+        (t (xal-sc-collect-syms-loop rem acc))))))
+(def- xal-sc-add-sym ((s str) acc) -> xal-StrSet
+  (let ((sl (xal-xif-last-slash s 0 (len s) -1)))
+    (if (and (fx> sl 0) (fx< (fx+ sl 1) (len s))) (put (put acc s t) (sub s (fx+ sl 1) (len s)) t) (put acc s t))))
+(def- xal-sc-push-vec-elems ((v vec) (i i64) (n i64) stk)
+  (if (fx>= i n) stk (xal-sc-push-vec-elems v (fx+ i 1) n (cons (at v i) stk))))
+(def- xal-sc-sym-name (x) -> str (if (symbolp x) (string-downcase (str x)) ""))
+(def- xal-sc-bare ((s str)) -> str
+  (let ((sl (xal-xif-last-slash s 0 (len s) -1))) (if (and (fx> sl 0) (fx< (fx+ sl 1) (len s))) (sub s (fx+ sl 1) (len s)) s)))
+;; Name of a `struct`/`data`/`type`/`newtype` header, or the trait named by an `impl` header (normalized bare), else "".
+(def- xal-sc-head-name ((f any) (impl-p bool)) -> str
+  (let* ((h1 (if (pairp (cdr f)) (nth 1 f) nil))
+         (th (if (and impl-p (pairp h1) (pairp (car h1)) (pairp (cdr (cdr f)))) (nth 2 f) h1)))
+    (cond ((and (not impl-p) (symbolp th)) (xal-sc-sym-name th))
+          ((and (pairp th) (symbolp (car th))) (if impl-p (xal-sc-bare (xal-sc-sym-name (car th))) (xal-sc-sym-name (car th))))
+          (t ""))))
+(def- xal-sc-put-nz ((m xal-StrSet) (k str)) -> xal-StrSet (if (fx> (len k) 0) (put m k t) m))
+
+;; Splice a top-level / module-body `(progn ...)` into the remaining forms (the frontend treats its body as top level).
+(def- xal-sc-splice (f rest) (if (pairp (cdr f)) (append (cdr f) rest) rest))
+;; Scan one `(module ...)` body (splicing `progn`): qualified types, normalized impl traits, local-macro flag, exported
+;; macro names, and the head of every non-declaration form; a module-local macro head becomes the always-risky key
+;; `" mod/head"` (it may splice definitions or install exported macros no raw scan sees).
+(def- xal-sc-scan-mod-inner (forms mn def-types impl-traits has-mac mod-exps mod-macs hs)
+  (if (not (pairp forms))
+    (vec def-types impl-traits has-mac (xal-sc-exp-macs (map-keys mod-macs) mod-exps mn (map)) (xal-sc-mod-heads (map-keys hs) mod-macs mn (map)))
+    (let* ((f (car forms)) (hd (if (pairp f) (xal-sc-sym-name (car f)) "")))
+      (cond
+        ((equal hd "progn") (xal-sc-scan-mod-inner (xal-sc-splice f (cdr forms)) mn def-types impl-traits has-mac mod-exps mod-macs hs))
+        ((equal hd "export")
+         (xal-sc-scan-mod-inner (cdr forms) mn def-types impl-traits has-mac (xal-sc-add-syms-to-set (cdr f) mod-exps) mod-macs hs))
+        ((and (equal hd "defmacro") (pairp (cdr f)) (symbolp (nth 1 f)))
+         (xal-sc-scan-mod-inner (cdr forms) mn def-types impl-traits t mod-exps (put mod-macs (xal-sc-sym-name (nth 1 f)) t) hs))
+        ((or (equal hd "struct") (equal hd "data") (equal hd "type") (equal hd "newtype"))
+         (let ((tn (xal-sc-head-name f nil)))
+           (xal-sc-scan-mod-inner (cdr forms) mn (if (fx> (len tn) 0) (put def-types (cat mn "/" tn) t) def-types) impl-traits has-mac mod-exps mod-macs hs)))
+        ((equal hd "impl") (xal-sc-scan-mod-inner (cdr forms) mn def-types (xal-sc-put-nz impl-traits (xal-sc-head-name f t)) has-mac mod-exps mod-macs hs))
+        ((or (equal hd "") (equal hd "def") (equal hd "def-") (equal hd "defun") (equal hd "defun-local") (equal hd "import"))
+         (xal-sc-scan-mod-inner (cdr forms) mn def-types impl-traits has-mac mod-exps mod-macs hs))
+        (t (xal-sc-scan-mod-inner (cdr forms) mn def-types impl-traits has-mac mod-exps mod-macs (put hs hd t)))))))
+(def- xal-sc-mod-heads ((ks xal-StrList) (mm xal-StrSet) (mn str) (acc xal-StrSet)) -> xal-StrSet
+  (if (null ks) acc (xal-sc-mod-heads (cdr ks) mm mn (put (if (has mm (car ks)) (put acc (cat " " mn "/" (car ks)) t) acc) (cat " " (car ks)) t))))
+(def- xal-sc-add-syms-to-set (xs m)
+  (if (not (pairp xs)) m (xal-sc-add-syms-to-set (cdr xs) (if (symbolp (car xs)) (put m (xal-sc-sym-name (car xs)) t) m))))
+;; Exported module macros as both bare and `mod/name` keys (macros visible to importers through the shared prelude).
+(def- xal-sc-exp-macs ((ks xal-StrList) (exps xal-StrSet) (mn str) (acc xal-StrSet)) -> xal-StrSet
+  (cond ((null ks) acc)
+        ((has exps (car ks)) (xal-sc-exp-macs (cdr ks) exps mn (put (put acc (car ks) t) (cat mn "/" (car ks)) t)))
+        (t (xal-sc-exp-macs (cdr ks) exps mn acc))))
+
+;; Scan top-level forms into `#(vis-macs mod-names imports impl-traits def-types has-mac pub-mac top-defs heads)`:
+;; `vis-macs` holds un-modularized top-level macros plus exported module macros (module-private macros never escape their
+;; module); `mod-names` lists EVERY declared `(module ...)` (top level or inside a top-level `progn`) in source order, so
+;; the dependency graph indexes each one to its unit; `top-defs` maps every top-level `def`/`def-`/`defun`/`defun-local`
+;; name to `t` or `"priv"` (private defs still override embedded stdlib names program-wide) and the head of every other
+;; top-level form as a `" <head>"` key.
+(def- xal-sc-scan-top-forms (forms vmacs mod-nm imps impl-tr def-ty has-mac pub-mac tdefs)
+  (if (not (pairp forms))
+    (vec vmacs (reverse mod-nm) (reverse imps) impl-tr def-ty has-mac pub-mac tdefs)
+    (let* ((f (car forms)) (hd (if (pairp f) (xal-sc-sym-name (car f)) "")) (n1 (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil)))
+      (cond
+        ((equal hd "progn") (xal-sc-scan-top-forms (xal-sc-splice f (cdr forms)) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac tdefs))
+        ((and (equal hd "defmacro") (symbolp n1))
+         (xal-sc-scan-top-forms (cdr forms) (put vmacs (xal-sc-sym-name n1) t) mod-nm imps impl-tr def-ty t t tdefs))
+        ((and (equal hd "import") (symbolp n1))
+         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm (cons (xal-sc-sym-name n1) imps) impl-tr def-ty has-mac pub-mac tdefs))
+        ((and (equal hd "module") (symbolp n1))
+         (let* ((mn (xal-sc-sym-name n1)) (inner (xal-sc-scan-mod-inner (cdr (cdr f)) mn def-ty impl-tr has-mac (map) (map) (map))))
+           (xal-sc-scan-top-forms (cdr forms) (xal-sc-merge-set (at inner 3) vmacs) (cons mn mod-nm) (xal-sc-scan-mod-imports (cdr (cdr f)) imps)
+             (at inner 1) (at inner 0) (at inner 2) (or pub-mac (fx> (len (at inner 3)) 0)) (xal-sc-merge-set (at inner 4) tdefs))))
+        ((or (equal hd "struct") (equal hd "data") (equal hd "type") (equal hd "newtype"))
+         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr (xal-sc-put-nz def-ty (xal-sc-head-name f nil)) has-mac pub-mac tdefs))
+        ((equal hd "impl")
+         (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps (xal-sc-put-nz impl-tr (xal-sc-head-name f t)) def-ty has-mac pub-mac tdefs))
+        ((and (or (equal hd "def") (equal hd "def-") (equal hd "defun") (equal hd "defun-local")) (pairp (cdr f)))
+         (let ((dn (cond ((symbolp n1) (xal-sc-sym-name n1)) ((pairp n1) (xal-sc-sym-name (car n1))) (t ""))))
+           (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac
+             (if (fx> (len dn) 0) (put tdefs dn (if (or (equal hd "def-") (equal hd "defun-local")) "priv" t)) tdefs))))
+        (t (xal-sc-scan-top-forms (cdr forms) vmacs mod-nm imps impl-tr def-ty has-mac pub-mac (if (fx> (len hd) 0) (put tdefs (cat " " hd) t) tdefs)))))))
+
+;; Imports of one `(module ...)` body, splicing a module-body `(progn ...)` exactly as `xal-sc-scan-mod-inner` does.
+(def- xal-sc-scan-mod-imports (forms imps)
+  (if (not (pairp forms)) imps
+    (let* ((f (car forms)) (hd (if (pairp f) (xal-sc-sym-name (car f)) "")))
+      (cond ((equal hd "progn") (xal-sc-scan-mod-imports (xal-sc-splice f (cdr forms)) imps))
+            ((and (equal hd "import") (pairp (cdr f)) (symbolp (nth 1 f))) (xal-sc-scan-mod-imports (cdr forms) (cons (xal-sc-sym-name (nth 1 f)) imps)))
+            (t (xal-sc-scan-mod-imports (cdr forms) imps))))))
+
+;; Parse one unit source into its Layer-2 summary
+;; `#(vis-macs mod-names imports impl-traits def-types has-local-mac raw-syms top-defs parse-ok pub-mac)`.
+(def xal-sc-analyze-unit-src ((src str)) -> vec !try
+  (let ((pr (xal-dup-parse src)))
+    (if (not (car pr))
+      (vec (map) nil nil (map) (map) t (map) (map) nil t)
+      (let ((r (xal-sc-scan-top-forms (cdr pr) (map) nil nil (map) (map) nil nil (map))))
+        (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (xal-sc-collect-syms-loop (cdr pr) (map)) (at r 7) t (at r 6))))))
+
+;; Merge all keys of `src` string set into `dst`.
+(def- xal-sc-merge-set-loop ((ks xal-StrList) (dst xal-StrSet)) -> xal-StrSet
+  (if (null ks) dst (xal-sc-merge-set-loop (cdr ks) (put dst (car ks) t))))
+(def xal-sc-merge-set ((src xal-StrSet) (dst xal-StrSet)) -> xal-StrSet
+  (xal-sc-merge-set-loop (map-keys src) dst))
+
+;; Add each key of `src` to ref-count map `m` (`name -> number of units contributing it`).
+(def- xal-sc-count-keys ((ks xal-StrList) (m (map str i64))) -> (map str i64)
+  (if (null ks) m (xal-sc-count-keys (cdr ks) (put m (car ks) (fx+ 1 (get-or m (car ks) 0))))))
+
+;; Whole-program Layer-2 ref-count maps computed ONCE: `#(vis-macs impl-traits def-types std-overrides)`, where
+;; std-overrides are top-level definitions shadowing embedded stdlib exports `std`.
+(def xal-sc-global-counts ((u-anals vec) (i i64) (n i64) (std xal-IntMap) (gm vec)) -> vec
+  (if (fx>= i n) gm
+    (let ((a (at u-anals i)))
+      (xal-sc-global-counts u-anals (fx+ i 1) n std
+        (vec (xal-sc-count-keys (map-keys (at a 0)) (at gm 0)) (xal-sc-count-keys (map-keys (at a 3)) (at gm 1))
+             (xal-sc-count-keys (map-keys (at a 4)) (at gm 2)) (xal-sc-count-keys (xal-sc-std-ovr (map-keys (at a 7)) std nil) (at gm 3)))))))
+(def- xal-sc-std-ovr ((ks xal-StrList) (std xal-IntMap) acc) -> xal-StrList
+  (cond ((null ks) acc) ((has std (car ks)) (xal-sc-std-ovr (cdr ks) std (cons (car ks) acc))) (t (xal-sc-std-ovr (cdr ks) std acc))))
+
+;; A PRIVATE top-level `def-`/`defun-local` override of an embedded stdlib name `std` that another unit references
+;; cannot be reproduced by separate compilation (the direct whole-program build binds every caller to it), so the
+;; build must bypass to raw-source compilation; returns the offending name or nil.
+(def xal-sc-priv-override-cross ((u-anals vec) (i i64) (n i64) (std xal-IntMap)) -> any
+  (if (fx>= i n) nil
+    (or (xal-sc-priv-cross-ks (map-keys (at (at u-anals i) 7)) i u-anals n std) (xal-sc-priv-override-cross u-anals (fx+ i 1) n std))))
+(def- xal-sc-priv-cross-ks ((ks xal-StrList) (self i64) (u-anals vec) (n i64) (std xal-IntMap)) -> any
+  (cond ((null ks) nil)
+        ((and (equal (get (at (at u-anals self) 7) (car ks)) "priv") (has std (car ks)) (xal-sc-other-ref-p (car ks) self u-anals 0 n)) (car ks))
+        (t (xal-sc-priv-cross-ks (cdr ks) self u-anals n std))))
+(def- xal-sc-other-ref-p ((k str) (self i64) (u-anals vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((and (not (fx= i self)) (has (at (at u-anals i) 6) k)) t) (t (xal-sc-other-ref-p k self u-anals (fx+ i 1) n))))
+
+;; Closure feature counts for slot `slot` (`name -> closure units whose feature set holds it`) built ONCE per producer in
+;; O(|closure features|); returns `#(counts steps)` so every probe below is O(1), never a per-name closure rescan.
+(def- xal-sc-ccount-map ((cord xal-IntList) (u-anals vec) (slot i64) (m (map str i64)) (steps i64)) -> vec
+  (if (null cord) (vec m steps) (let ((ks (map-keys (at (at u-anals (car cord)) slot))))
+      (xal-sc-ccount-map (cdr cord) u-anals slot (xal-sc-count-keys ks m) (fx+ steps (xal-list-len ks))))))
+;; Probe global count map `gm` ONLY with names the closure uses (`ks`): `n + probes`, or -1 when some name is contributed
+;; by a unit OUTSIDE the closure (more global contributors than closure contributors `cm`).
+(def- xal-sc-hit-keys ((ks xal-StrList) (gm (map str i64)) (cm (map str i64)) (n i64)) -> i64
+  (cond ((null ks) n) ((and (has gm (car ks)) (fx> (get gm (car ks)) (get-or cm (car ks) 0))) -1)
+        (t (xal-sc-hit-keys (cdr ks) gm cm (fx+ n 1)))))
+;; Walk the raw and post-expansion symbol sets of closure units `cs` against `gm` with closure counts `cc = #(cm steps)`:
+;; O(|closure syms| + |closure features|) work (reported in the count), invariant to unrelated producers; -1 on an outside hit.
+(def- xal-sc-outside-hit ((cs xal-IntList) (gm (map str i64)) (cc vec) (u-anals vec) (psyms-m (map i64 any)) (n i64)) -> i64
+  (if (or (null cs) (fx< n 0) (fx= (len gm) 0)) n
+    (let* ((ps (get psyms-m (car cs))) (n1 (xal-sc-hit-keys (map-keys (at (at u-anals (car cs)) 6)) gm (at cc 0) n)))
+      (xal-sc-outside-hit (cdr cs) gm cc u-anals psyms-m (if (or (fx< n1 0) (not (mapp ps))) n1 (xal-sc-hit-keys (map-keys ps) gm (at cc 0) n1))))))
+(def- xal-sc-l2-pass ((cord xal-IntList) (gm (map str i64)) (slot i64) (u-anals vec) (psyms-m (map i64 any)) (n i64)) -> i64
+  (if (or (fx< n 0) (fx= (len gm) 0))
+    n
+    (let* ((cc (xal-sc-ccount-map cord u-anals slot (map) 0))
+           (r (xal-sc-outside-hit cord gm cc u-anals psyms-m n)))
+      (if (fx< r 0) r (fx+ r (at cc 1))))))
+;; Predicate 3 scan over `ui`'s own raw symbols: an outside-defined struct/data type that the closure does not define.
+(def- xal-sc-outside-type-p ((ks xal-StrList) (gt (map str i64)) (ct (map str i64))) -> bool
+  (cond ((null ks) nil) ((and (has gt (car ks)) (not (has ct (car ks)))) t) (t (xal-sc-outside-type-p (cdr ks) gt ct))))
+(def- xal-sc-pins-empty-p ((cord xal-IntList) (pins-v vec)) -> bool
+  (cond ((null cord) t) ((and (fx< (car cord) (len pins-v)) (fx> (len (at pins-v (car cord))) 0)) nil) (t (xal-sc-pins-empty-p (cdr cord) pins-v))))
+;; Expansion-installed bindings: a unit whose top level invokes a visible macro (or a qualified head, possibly an imported
+;; macro) can install bindings that no source scan, canonical closure, or private re-expansion sees (e.g. a generated
+;; `(defmacro fx+ ...)`), so producer independence is unprovable and the whole build takes the typed raw-source bypass.
+;; Returns the risky unit set.
+(def xal-sc-gen-risk ((u-anals vec) (i i64) (n i64) (vm (map str i64)) (acc xal-IdxSet)) -> xal-IdxSet
+  (if (fx>= i n) acc (xal-sc-gen-risk u-anals (fx+ i 1) n vm (if (xal-sc-risky-heads-p (map-keys (at (at u-anals i) 7)) vm) (put acc i t) acc))))
+(def- xal-sc-risky-heads-p ((ks xal-StrList) (vm (map str i64))) -> bool
+  (cond ((null ks) nil)
+        ((and (string-eq-at (car ks) 0 " ") (or (has vm (sub (car ks) 1 (len (car ks)))) (fx> (string-find (car ks) "/" 0) 0))) t)
+        (t (xal-sc-risky-heads-p (cdr ks) vm))))
+
+;; Layer-2 independence of stdlib unit `ui` (closure `cord`) against EVERY unit outside its closure via the global
+;; ref-count maps `gc = #(vis-macs impl-traits def-types std-overrides)`, probing them only from closure symbols:
+;; 1) outside visible macros vs raw + post-expansion symbols of every closure unit, 2) outside trait impls, 3) outside
+;; struct/data types referenced by `ui` but defined nowhere in its closure, 4) exact canonical tag pins, 5) outside
+;; top-level overrides of embedded stdlib names. Returns the probe count (>= 0) when independent, else -1.
+(def xal-sc-layer2-ops ((ui i64) (cord xal-IntList) (u-anals vec) (gc vec) (psyms-m (map i64 any)) (pins-v vec)) -> i64
+  (let ((n3 (xal-sc-l2-pass cord (at gc 3) 7 u-anals psyms-m (xal-sc-l2-pass cord (at gc 1) 3 u-anals psyms-m
+              (xal-sc-l2-pass cord (at gc 0) 0 u-anals psyms-m (if (at (at u-anals ui) 8) 0 -1))))))
+    (if (or (fx< n3 0) (xal-sc-outside-type-p (map-keys (at (at u-anals ui) 6)) (at gc 2) (at (xal-sc-ccount-map cord u-anals 4 (map) 0) 0))
+            (not (xal-sc-pins-empty-p cord pins-v))) -1 n3)))
