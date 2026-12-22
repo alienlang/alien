@@ -300,7 +300,9 @@
                       (text-lead z (d/nd-get m cur x)))))
              (if (fx= r 0) (first-out z stop (after m stop cur)) r)))
           ((and (fx= k 3) (sanitizeopts-comments (san-o z))
-                (comment-safe? (d/ref-str (san-s z) (san-strs z) (d/nd-get m cur x) (d/nd-get m cur y) (d/nd-get m cur z))))
+                (comment-safe? (if (fx= (fxand (at m cur) 64) 64)
+                                 (d/ref-str (san-s z) (san-strs z) -1 (d/text1-a m cur) (d/text1-b m cur))
+                                 (d/ref-str (san-s z) (san-strs z) (d/nd-get m cur x) (d/nd-get m cur y) (d/nd-get m cur z)))))
            2)
           (t (first-out z stop (after m stop cur)))))))
 
@@ -343,7 +345,9 @@
                    (push-esc sb (src-of z (at m p)) (at m (fx+ p 1)) (at m (fx+ p 2)) nil cap)
                    (push-pieces sb z p cap)))))))
         ((and (fx= k 3) (sanitizeopts-comments (san-o z)))
-         (let ((v (d/ref-str (san-s z) (san-strs z) (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z))))
+         (let ((v (if (fx= (fxand (at m n) 64) 64)
+                    (d/ref-str (san-s z) (san-strs z) -1 (d/text1-a m n) (d/text1-b m n))
+                    (d/ref-str (san-s z) (san-strs z) (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z)))))
            (if (not (comment-safe? v)) sb
              (let ((room (fx- cap (strbuf-len sb))))
                (if (fx> (fx+ (len v) 7) room)
