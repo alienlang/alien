@@ -1,16 +1,19 @@
 ;;; examples/db_mobile/playground/playground_core_wasm.aln -- Pure-Alien Wasm32 core for the AlienDB Mobile playground.
 ;;; Compiles to a zero-import wasm32 library (--lib --wasm-strip --wasm-no-eh --wasm-compact) whose C-ABI exports
 ;;; cover the linear-memory work (32-dim semantic embeddings, sample ADMC v1 frames with CRC32C, hex previews,
-;;; zero-copy text-input validation, and medians) and bridge the pure sibling modules pg_data (catalog, seed, and
-;;; schema JSON, PK lanes, sync policy), pg_fmt (manifest validation), and pg_view (layout and every UI patch).
+;;; and zero-copy text-input validation) and bridge the pure sibling modules pg_fmt (manifest validation), pg_view
+;;; (layout and every UI patch), pg_step (the resumable controller step machines over pg_data's corpus, seeds,
+;;; schemas, PK lanes, sync policy, and BFPRT medians), and pg_act (the UI action scripts).
 
 (import json :as json)
 (import pg_fmt)
 (import pg_data)
 (import pg_view)
+(import pg_step)
+(import pg_act)
 
-;; Return the playground_core ABI version (3: JSON catalog ops, unbounded embeddings, and no format/UTF-8 exports).
-(def pg-version () -> i64 3)
+;; Return the playground_core ABI version (4: controller orchestration via pg_step_json step machines).
+(def pg-version () -> i64 4)
 
 ;; Write a 32-bit unsigned little-endian integer v to ptr+off.
 (def- write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
@@ -321,24 +324,21 @@
   (let ((n (write-str-fit out cap msg)))
     (if (fx< n 0) -1 (fx- 0 (fx+ n 100)))))
 
-;; Format oversize UTF-8 byte-limit error for text kind (0..3) and actual byte count n.
+;; Format oversize UTF-8 byte-limit error for text kind (0..2) and actual byte count n.
 (def- write-oversize-err ((kind i64) (n i64) (out int) (cap i64)) -> i64 !ffi
   (cond
     ((fx= kind 0) (write-val-err out cap (cat "Note title exceeds 256 UTF-8 bytes (got " (str n) " B)")))
     ((or (fx= kind 1) (fx= kind 2))
      (write-val-err out cap (cat "Note body exceeds 512 UTF-8 bytes (got " (str n) " B)")))
-    ((fx= kind 3) (write-val-err out cap (cat "Demo payload exceeds 512 UTF-8 bytes (got " (str n) " B)")))
     (t -1)))
 
-;; Exported: validate and normalize text inputs (0=note title, 1=note body, 2=edit body, 3=seal secret)
-;; directly over linear memory (zero Alien heap copy of plaintext secrets).
+;; Exported: validate and normalize note text inputs (0=note title, 1=note body, 2=edit body) directly over linear
+;; memory with zero Alien heap copies; the seal secret is validated on the host and never enters the core.
 (def pg-validate-text-input ((kind i64) (in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
   (cond
     ((or (ffi-ptr-null? out) (fx< cap 64) (fx< in-len 0) (fx> in-len 16777216)) -1)
     ((and (fx> in-len 0) (ffi-ptr-null? in-ptr)) -1)
     ((and (fx> in-len 0) (not (utf8-valid-loop in-ptr 0 in-len))) -1)
-    ((fx= kind 3)
-     (if (fx> in-len 512) (write-oversize-err 3 in-len out cap) (copy-slice-fit! in-ptr 0 in-len out cap)))
     ((or (fx= kind 0) (fx= kind 1) (fx= kind 2))
      (let* ((lo (if (fx> in-len 0) (trim-ws-lo-ptr in-ptr 0 in-len) 0))
             (hi (if (fx> in-len 0) (trim-ws-hi-ptr in-ptr lo in-len) 0))
@@ -399,10 +399,11 @@
                nil))))
         (t nil)))))
 
-;; Exported: render the UI patch JSON for view kind (0..12) from state JSON in-ptr[0..in-len) into out[0..cap);
-;; returns the byte length, or -1 on a null/negative span, malformed state, unknown kind, or output overflow.
+;; Parse the JSON object in in-ptr[0..in-len) and write its UI patch (view-str kind obj), or, when step is true, its
+;; next step (act-str for the "act" plan, else step-str) into out[0..cap); returns the byte length, or -1 on a
+;; null/negative span, malformed JSON, refusal, or overflow.
 ;; Precondition: both spans lie inside linear memory and do not overlap (the JS bridge validates them first).
-(def pg-view-json ((kind i64) (in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
+(def- json-call ((kind i64) (step bool) (in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
   (if (or (ffi-ptr-null? out) (fx< cap 2))
     -1
     (let ((raw (read-str-bounded in-ptr in-len 16777216)))
@@ -411,55 +412,29 @@
         (let ((pr (json/parse raw)))
           (if (not (and (car pr) (mapp (cdr pr))))
             -1
-            (let ((s (view-str kind (cdr pr))))
+            (let ((s (cond
+                       ((not step) (view-str kind (cdr pr)))
+                       ((equal (jstr (cdr pr) "p") "act") (act-str (cdr pr)))
+                       (t (step-str (cdr pr))))))
               (if (equal s "") -1 (write-str-fit out cap s)))))))))
 
-;; Check whether any of count f64 values at in-ptr[i..n) is NaN.
-(def- has-nan-f64-p ((in-ptr int) (i i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx>= i n) nil)
-    ((not (f64= (ffi-read-f64 in-ptr (fx* i 8)) (ffi-read-f64 in-ptr (fx* i 8)))) t)
-    (t (has-nan-f64-p in-ptr (fx+ i 1) n))))
+;; Exported: render the UI patch JSON for view kind (0..12) from state JSON in-ptr[0..in-len) into out[0..cap).
+(def pg-view-json ((kind i64) (in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
+  (json-call kind nil in-ptr in-len out cap))
 
-;; Copy count f64 values from in-ptr into !f64-vec v.
-(def- read-f64-loop! ((v !f64-vec) (in-ptr int) (i i64) (n i64)) -> !f64-vec !ffi
-  (if (fx>= i n)
-    v
-    (read-f64-loop! (f64-vec-set v i (ffi-read-f64 in-ptr (fx* i 8))) in-ptr (fx+ i 1) n)))
-
-;; Exported: upper median of count IEEE-754 f64 values at in-ptr in guaranteed worst-case O(N); NaN on a bad span or
-;; any NaN value.
-(def pg-median-f64 ((in-ptr int) (count i64)) -> f64 !ffi
-  (if (or (ffi-ptr-null? in-ptr) (fx<= count 0) (fx> count 4096) (has-nan-f64-p in-ptr 0 count))
-    (f64/ 0.0 0.0)
-    (median-f64-vec (read-f64-loop! (f64-vec-make count 0.0) in-ptr 0 count) count)))
-
-;; Exported: write the BigInt-wrapped JSON insert ops for count catalog docs from start-idx into out[0..cap).
-(def pg-catalog-ops-json ((start-idx i64) (count i64) (out int) (cap i64)) -> i64 !ffi
-  (let ((s (catalog-ops-json start-idx count)))
-    (if (equal s "") -1 (write-str-fit out cap s))))
-
-;; Exported: write the BigInt-wrapped seed note insert ops for Replica A (which=0) or B (which=1) into out[0..cap).
-(def pg-replica-seeds-json ((which i64) (out int) (cap i64)) -> i64 !ffi
-  (let ((s (replica-seeds-json which)))
-    (if (equal s "") -1 (write-str-fit out cap s))))
-
-;; Exported: write the BigInt-wrapped schema JSON for catalog (0), notes sync (1), or secrets (2) into out[0..cap).
-(def pg-schema-json ((which i64) (out int) (cap i64)) -> i64 !ffi
-  (let ((s (schema-json which)))
-    (if (equal s "") -1 (write-str-fit out cap s))))
+;; Exported: advance a controller step machine from {p, s, r} JSON in-ptr[0..in-len), writing exactly {s, op} or
+;; {done} into out[0..cap).
+(def pg-step-json ((in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
+  (json-call 0 t in-ptr in-len out cap))
 
 (export-c "pg_version" pg-version () -> i32)
-(export-c "pg_catalog_ops_json" pg-catalog-ops-json ((start-idx i32) (count i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_embed_text32" pg-embed-text32 ((in-ptr c-ptr) (in-len i32) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "pg_make_admc_frame" pg-make-admc-frame ((group-lo i32) (group-hi i32) (kind i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "pg_format_hex_preview" pg-format-hex-preview ((in-ptr c-ptr) (shown-len i32) (total-len i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_make_admc_frame" pg-make-admc-frame
+  ((group-lo i32) (group-hi i32) (kind i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_format_hex_preview" pg-format-hex-preview
+  ((in-ptr c-ptr) (shown-len i32) (total-len i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_validate_manifest" pg-validate-manifest ((in-ptr c-ptr) (in-len i32)) -> i32)
-(export-c "pg_validate_text_input" pg-validate-text-input ((kind i32) (in-ptr c-ptr) (in-len i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "pg_recover_pk_lane_a" pg-recover-pk-lane-a ((max-pk i64)) -> i64)
-(export-c "pg_sync_next_budget" pg-sync-next-budget ((round-budget i32) (max-rounds i32) (rounds i32)) -> i32)
-(export-c "pg_median_f64" pg-median-f64 ((in-ptr c-ptr) (count i32)) -> f64)
-(export-c "pg_replica_seeds_json" pg-replica-seeds-json ((which i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "pg_schema_json" pg-schema-json ((which i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "pg_sync_status_code" pg-sync-status-code ((paused i32) (step-kind i32) (rows-equal i32)) -> i32)
+(export-c "pg_validate_text_input" pg-validate-text-input
+  ((kind i32) (in-ptr c-ptr) (in-len i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_view_json" pg-view-json ((kind i32) (in-ptr c-ptr) (in-len i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_step_json" pg-step-json ((in-ptr c-ptr) (in-len i32) (out c-ptr) (cap i32)) -> i32)
