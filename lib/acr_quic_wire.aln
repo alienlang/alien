@@ -47,7 +47,7 @@
     max-path-resps pn-sum max-pkt deadline-after max-server-conns dgram-dcid call-tag
     vlq-len vlq-decode-min pn-encode-len pn-decode pn-window-add pn-window-dup
     HdrRaw hdrraw-long hdrraw-ptype hdrraw-dcid hdrraw-scid hdrraw-token hdrraw-pnoff hdrraw-end
-    parse-hdr-raw map-keys-for list-drop-eq map-del-keys map-put-val
+    parse-hdr-raw parse-hdr-raw-strict validate-frames-checked map-keys-for list-drop-eq map-del-keys map-put-val
     dec-ack-raw dec-stream-raw dec-close-raw dec-new-cid-raw stream-totals-map window-end encode-tp-raw
     StreamRxRes streamrxres-err streamrxres-msg streamrxres-st streamrxres-fl stream-rx-step
     StreamResetRes streamresetres-err streamresetres-msg streamresetres-st streamresetres-fl streamresetres-credit
@@ -57,6 +57,7 @@
     SidQ sidq-empty sidq-single sidq-empty-p sidq-push sidq-pop
     FifoQ fifoq-empty fifoq-empty-p fifoq-push fifoq-pop fifoq-drop-eq)
   (import acr_tls_crypto :as tc)
+  (import quic_checked :as qc)
 
   ;; ==========================================================================
   ;; 1. Byte and hex helpers
@@ -1183,9 +1184,10 @@
   ;; Unique tag for correlating one call with its reply.
   (def call-tag () -> i64 !io (sys-time-ns))
 
-  ;; Minimal encoded size of v in bytes (1, 2, 4 or 8).
+  ;; Minimal encoded size of non-negative v in bytes (1, 2, 4 or 8; 0 if out of range), backed by
+  ;; Lean-verified quic_checked/quic-varint-size-u62 (zero-alloc scalar).
   (def vlq-len ((v i64)) -> i64
-    (cond ((fx< v 64) 1) ((fx< v 16384) 2) ((fx< v 1073741824) 4) (t 8)))
+    (if (fx< v 0) 0 (qc/quic-varint-size-u62 (fxshr v 32) (fxand v 4294967295))))
 
   ;; Decode a minimally encoded varint at off as (value . next-offset), or nil.
   (def vlq-decode-min ((s str) (off i64)) -> (? (pair i64 i64))
@@ -1229,7 +1231,65 @@
   ;; Parsed raw QUIC header fields before wrapping in QHdr.
   (struct HdrRaw (long bool) (ptype i64) (dcid str) (scid str) (token str) (pnoff i64) (end i64))
 
+  ;; Copy s[off..off+n) into a fresh u8-vec without allocating an intermediate string slice.
+  (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n) dst (copy-slice-u8 s off (fx+ i 1) n (u8-vec-set dst i (byte s (fx+ off i))))))
+
+  ;; Decode one RFC 9000 62-bit varint at s[pos..n) via Lean-verified quic_checked/quic-scan-varint,
+  ;; copying at most 8 bytes (O(1)).
+  (def- scan-vlq-checked ((s str) (pos i64) (n i64)) -> qc/QuicVarintRes
+    (let ((rem (fx- n pos)))
+      (if (fx<= rem 0)
+        (qc/QuicVarintRes 0 0 -1 -2)
+        (let* ((k (if (fx> rem 8) 8 rem))
+               (vb (copy-slice-u8 s pos 0 k (u8-vec-make k 0))))
+          (qc/quic-scan-varint vb 0 k nil)))))
+
+  ;; Parse a QUIC v1 Long Header in O(1) time without copying packet payload or trailing coalesced packets.
+  ;; Uses Lean-verified quic_checked/quic-validate-long-hdr on the bounded <=50-byte header prefix and
+  ;; quic_checked/quic-scan-varint on the <=8-byte Token Length / Payload Length varints (sealing zero-length
+  ;; numbered packets, bad fixed bit, >20 B CIDs, unsupported versions, and 62-bit varint/bounds overflows).
+  (def- parse-long-hdr-checked ((s str) (n i64)) -> (? HdrRaw)
+    (if (or (fx< n 7) (not (fx= (rd32 s 1) 1)))
+      nil
+      (let* ((dl (byte s 5)) (p1 (fx+ 6 dl)))
+        (if (or (fx> dl 20) (fx>= p1 n))
+          nil
+          (let* ((sl (byte s p1)) (after (fx+ (fx+ p1 1) sl))
+                 (ptype (fxand (fxshr (byte s 0) 4) 3)))
+            (if (or (fx> sl 20) (fx> after n) (fx= ptype 3))
+              nil
+              (let* ((pad-extra (if (fx= ptype 0) 3 2))
+                     (hb0 (copy-slice-u8 s 0 0 after (u8-vec-make (fx+ after pad-extra) 0)))
+                     (hb (u8-vec-set hb0 (if (fx= ptype 0) (fx+ after 1) after) 1))
+                     (hr (qc/quic-validate-long-hdr hb 0 (fx+ after pad-extra))))
+                (if (or (not (fx= (qc/quiclonghdrres-err hr) 0))
+                        (not (fx= (qc/quiclonghdrres-version hr) 1))
+                        (fx= (qc/quiclonghdrres-pkt-type hr) 3))
+                  nil
+                  (let* ((tr (if (fx= ptype 0) (scan-vlq-checked s after n) (qc/QuicVarintRes 0 0 0 0)))
+                         (tok-ok (and (fx= (qc/quicvarintres-err tr) 0)
+                                      (fx= (qc/quicvarintres-hi tr) 0)))
+                         (tpos (fx+ after (qc/quicvarintres-next tr)))
+                         (tlen (qc/quicvarintres-lo tr)))
+                    (if (or (not tok-ok) (fx> tlen (fx- n tpos)))
+                      nil
+                      (let* ((lpos (fx+ tpos tlen))
+                             (lr (scan-vlq-checked s lpos n))
+                             (pnoff (fx+ lpos (qc/quicvarintres-next lr)))
+                             (plen (qc/quicvarintres-lo lr)))
+                        (if (or (not (fx= (qc/quicvarintres-err lr) 0))
+                                (not (fx= (qc/quicvarintres-hi lr) 0))
+                                (fx<= plen 0)
+                                (fx> plen (fx- n pnoff)))
+                          nil
+                          (make-hdrraw t ptype (sub s 6 p1) (sub s (fx+ p1 1) after)
+                                       (if (and (fx= ptype 0) (fx> tlen 0)) (sub s tpos (fx+ tpos tlen)) "")
+                                       pnoff (fx+ pnoff plen))))))))))))))
+
   ;; Parse the invariant and version 1 header fields of the first packet in s.
+  ;; Long headers (Initial/0-RTT/Handshake) are validated fail-closed via Lean-verified quic_checked;
+  ;; 1-RTT Short headers keep the zero-alloc O(1) fast path.
   (def parse-hdr-raw ((s str) (short-dcid-len i64)) -> (? HdrRaw)
     (let ((n (len s)))
       (cond
@@ -1238,22 +1298,32 @@
         ((fx= (fxand (byte s 0) 128) 0)
          (if (or (fx< short-dcid-len 0) (fx> short-dcid-len 20) (fx< n (fx+ 1 short-dcid-len))) nil
            (make-hdrraw nil 3 (sub s 1 (fx+ 1 short-dcid-len)) "" "" (fx+ 1 short-dcid-len) n)))
-        ((or (fx< n 7) (not (fx= (rd32 s 1) 1))) nil)
-        (t
-         (let* ((ptype (fxand (fxshr (byte s 0) 4) 3))
-                (dl (byte s 5))
-                (p1 (fx+ 6 dl)))
-           (if (or (fx> dl 20) (fx>= p1 n) (fx= ptype 3)) nil
-             (let* ((sl (byte s p1))
-                    (p2 (fx+ (fx+ p1 1) sl)))
-               (if (or (fx> sl 20) (fx> p2 n)) nil
-                 (let ((tk (if (fx= ptype 0) (dec-lenbytes s p2 n) (cons "" p2))))
-                   (if (or (null tk) (not (vlq-ok s (cdr tk) n))) nil
-                     (let* ((plen (vlq-at s (cdr tk)))
-                            (pnoff (fx+ (cdr tk) (vlq-size-at s (cdr tk)))))
-                       (if (or (fx< plen 0) (fx> plen (fx- n pnoff))) nil
-                         (make-hdrraw t ptype (sub s 6 p1) (sub s (fx+ p1 1) p2) (car tk) pnoff
-                                      (fx+ pnoff plen))))))))))))))
+        (t (parse-long-hdr-checked s n)))))
+
+  ;; Opt-in strict QUIC v1 header parser validating BOTH Long and Short headers via Lean-verified quic_checked
+  ;; in O(1) header-prefix time (rejecting 0-byte-payload Short headers in addition to all Long Header checks).
+  (def parse-hdr-raw-strict ((s str) (short-dcid-len i64)) -> (? HdrRaw)
+    (let ((n (len s)))
+      (cond
+        ((fx< n 1) nil)
+        ((fx= (fxand (byte s 0) 128) 0)
+         (let* ((hn (if (fx> n 22) 22 n))
+                (ub (copy-slice-u8 s 0 0 hn (u8-vec-make hn 0)))
+                (pnoff (qc/quic-validate-short-hdr ub 0 hn short-dcid-len)))
+           (if (fx< pnoff 0) nil
+             (make-hdrraw nil 3 (sub s 1 pnoff) "" "" pnoff n))))
+        (t (parse-long-hdr-checked s n)))))
+
+  ;; Validate a decrypted QUIC v1 frame payload s[off..off+n) via Lean-verified quic_checked/quic-validate-frames
+  ;; (seals 62-bit STREAM/CRYPTO offset+length overflow, invalid UTF-8 in CONNECTION_CLOSE, bad ACK ranges,
+  ;; and frame-count bombs). Returns t iff all frames consume s[off..off+n) cleanly within max-frames.
+  (def validate-frames-checked ((s str) (off i64) (n i64) (max-frames i64)) -> bool
+    (let ((slen (len s)))
+      (if (or (fx< off 0) (fx<= n 0) (fx> off slen) (fx> n (fx- slen off)) (fx<= max-frames 0))
+        nil
+        (let* ((slice (if (and (fx= off 0) (fx= n slen)) s (sub s off (fx+ off n))))
+               (ub (u8-vec-copy-str (u8-vec-make n 0) 0 slice)))
+          (fx= (qc/quic-validate-frames ub 0 n max-frames t nil t) n)))))
 
   ;; Keys of map m whose value equals target (skips keys absent from m).
   (def (map-keys-for v) ((m (map str v)) (ks (list str)) (target v) (acc (list str))) -> (list str)

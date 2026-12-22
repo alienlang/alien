@@ -449,7 +449,7 @@
       (if (null rec) nil (acr-tcp-write fd rec 10000))))
 
   ;; Authenticate and decode one encrypted record, including its exact wire header.
-  ;; Accepts RFC 8446 §5.2/§5.4 padded TLSInnerPlaintext up to 16624 bytes (16640 - 16-byte tag);
+  ;; Accepts RFC 8446 Section 5.2/5.4 padded TLSInnerPlaintext up to 16624 bytes (16640 - 16-byte tag);
   ;; tls-strip-inner enforces that unpadded content length is at most 16384 bytes.
   (def- tls-decrypt-record ((rec TLSRecord) (key str) (iv str) (seq Word64)) -> (? (pair i64 str))
     (if (or (not (fx= (at rec 0) 23)) (not (tls-seq-ok seq))) nil
@@ -515,7 +515,7 @@
         ((fx= end (len tr)) (cons rec acc))
         (t (tls-seal-hs-chunks key iv (tls-seq-next seq) tr end (cons rec acc))))))
 
-  ;; RFC 8446 §5.1 allows consecutive handshake messages under the same key to share a record.
+  ;; RFC 8446 Section 5.1 allows consecutive handshake messages under the same key to share a record.
   ;; Seal only the suffix after ServerHello, ending at Finished (the key change remains on a record boundary).
   ;; Nil means an empty flight or failed sealing; callers must abort rather than writing a partial flight.
   (def- tls-seal-server-flight ((hk (map sym str)) (tr str) (start i64)) -> (? str)
@@ -1132,7 +1132,7 @@
     (tls-server-hs fd (tls-server-cfg cert-der priv-seed) (tls-deadline timeout-ms)))
 
   ;; Reassemble and validate ClientHello before deriving keys or writing the server flight. Picks the first
-  ;; enabled group with a client share (or sends one HelloRetryRequest) and enforces RFC 8446 §4.2.11 PSK rules.
+  ;; enabled group with a client share (or sends one HelloRetryRequest) and enforces RFC 8446 Section 4.2.11 PSK rules.
   (def- tls-server-hs ((fd i64) (cfg TLSServerCfg) (deadline i64)) -> (? TLSConnection) (!io !fs-ro)
     (let ((rec (tls-read-hs fd deadline "" "" (tls-seq-zero) "" 1 nil "" 0)))
       (if (or (null rec) (not (equal (at rec 1) "")) (fx> (len (tlsservercfg-cert-msg cfg)) 262144)
@@ -1275,7 +1275,7 @@
             (tls-server-client-fin fd cfg hk tr (cat tr2 (at cv 0)) deadline (at cv 2) (at cv 1) nil cipher alpn
               (car ders) nil (at cv 3) (at cv 4)))))))
 
-  ;; Emit an encrypted post-handshake NewSessionTicket (RFC 8446 §4.6.1) under server app keys when enabled.
+  ;; Emit an encrypted post-handshake NewSessionTicket (RFC 8446 Section 4.6.1) under server app keys when enabled.
   (def- tls-server-emit-ticket ((conn TLSConnection) (cfg TLSServerCfg) (rms str) (cipher i64)
                                 (alpn str) (peer str)) -> (? TLSConnection) (!io !fs-ro)
     (let ((tkey (tlsservercfg-ticket-key cfg)))
@@ -1634,9 +1634,11 @@
       (if (not (tls-record-header-ok hdr)) nil
         (let* ((n (fx+ 5 (u16-be-at hdr 3))) (okb (fx>= (fx- (len b) o) n))
                (all (if okb b (tls-fill-at fd b o n deadline))) (o2 (if okb o 0)) (end (fx+ o2 n)))
-          (cond ((null all) nil)
-                ((fx= end (len all)) (vec (vec (byte hdr 0) hdr (sub all (fx+ o2 5) end)) "" 0))
-                (t (vec (vec (byte hdr 0) hdr (sub all (fx+ o2 5) end)) all end)))))))
+          (if (null all) nil
+            (let ((ct (byte hdr 0)) (body (sub all (fx+ o2 5) end)))
+              (cond ((and (not (fx= ct 23)) (not (tls-plain-record-checked-ok hdr body))) nil)
+                    ((fx= end (len all)) (vec (vec ct hdr body) "" 0))
+                    (t (vec (vec ct hdr body) all end)))))))))
 
   ;; Coalesced and fragmented NewSessionTicket/KeyUpdate records reassemble; a KeyUpdate that is not last in
   ;; its record, an unknown request value, a server-bound ticket or an unexpected type are all rejected.

@@ -29,7 +29,8 @@
           H2Parse H2NeedMore H2Got H2StreamErr H2ConnErr h2parse-p h2needmore-p h2got-p h2streamerr-p h2connerr-p
           h2needmore-needed h2got-frame h2got-next h2streamerr-stream h2streamerr-code h2streamerr-msg h2streamerr-next
           h2connerr-code h2connerr-msg
-          h2-frame-parse h2-frame-parse-span h2-parse-span-other with-h2-frame-span with-h2-frame-leaf
+          h2-frame-parse h2-frame-parse-strict h2-stream-validate-strict
+          h2-frame-parse-span h2-parse-span-other with-h2-frame-span with-h2-frame-leaf
           h2-prefetch-span
           h2-frame-encode h2-frame-header h2-frame-type h2-frame-stream
           h2-encode-header-into h2-encode-window-update-into h2-encode-headers-into h2-encode-settings-ack-into
@@ -52,6 +53,8 @@
 
   (import result :as res)
   (import deflate :as z)
+  (import http2_checked :as h2c)
+  (import hpack_checked :as hpc)
 
   ;; ---------------------------------------------------------------------------
   ;; Constants (RFC 9113 Sections 3.4, 4.2, 6.5.2, 6.9.1, 7)
@@ -294,7 +297,6 @@
                ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-u32! s1 dw) (fxand weight 255))))
           (strbuf-push-str! s2 block))
         (strbuf-push-str! s1 block))))
-
 
   ;; Converts big-endian 32-bit word v into little-endian u32 store order.
   (defmacro be32-word (v)
@@ -579,21 +581,27 @@
                (H2Got (FContinuation sid (fx= (fxand fl 4) 4) (if (fx= n 0) "" (sub s p next))) next)))
         (else (H2Got (FUnknown ty fl sid (if (fx= n 0) "" (sub s p next))) next)))))
 
-  ;; Validates one SETTINGS (id, value) pair returning 0 when valid or the RFC 9113 error code (1 or 3).
+  ;; Validates one SETTINGS (id, value) pair via Lean-verified hpack_checked/h2-setting-val-err (0, 1, or 3).
   (def- setting-err-code ((id i64) (v i64)) -> i64
-    (cond
-      ((and (fx= id 2) (fx> v 1)) 1)
-      ((and (fx= id 4) (fx> v 2147483647)) 3)
-      ((and (fx= id 5) (or (fx< v 16384) (fx> v 16777215))) 1)
-      ((and (fx= id 8) (fx> v 1)) 1)
-      ((and (fx= id 9) (fx> v 1)) 1)
-      (t 0)))
+    (hpc/h2-setting-val-err id v))
+
+  ;; Validates all 6-octet SETTINGS entries in s[p..end), threading RFC 8441 Section 3
+  ;; SETTINGS_ENABLE_CONNECT_PROTOCOL (id=8) monotonic 0->1 state (1->0 rollback returns code 1).
+  ;; Returns (values err-code connect-enabled).
+  (def- check-settings-span-conn ((s str) (p i64) (end i64) (conn-on bool)) -> (values i64 bool)
+    (if (fx>= p end)
+      (values 0 conn-on)
+      (let* ((id (bytes-u16be-at s p))
+             (v (bytes-u32be-at s (fx+ p 2)))
+             (c (setting-err-code id v)))
+        (cond
+          ((fx> c 0) (values c conn-on))
+          ((and (fx= id 8) (fx= v 0) conn-on) (values 1 conn-on))
+          (t (check-settings-span-conn s (fx+ p 6) end (or conn-on (and (fx= id 8) (fx= v 1)))))))))
 
   ;; Validates all 6-octet SETTINGS entries in s[p..end), returning 0 when all valid or the first error code.
   (def h2-check-settings-span ((s str) (p i64) (end i64)) -> i64
-    (if (fx>= p end) 0
-      (let ((c (setting-err-code (bytes-u16be-at s p) (bytes-u32be-at s (fx+ p 2)))))
-        (if (fx> c 0) c (h2-check-settings-span s (fx+ p 6) end)))))
+    (bind ((c i64) (_on bool)) (check-settings-span-conn s p end nil) c))
 
   ;; Cold non-DATA/non-HEADERS RFC 9113 frame validator returning (values tag sid ps pl aux next) in registers.
   (def h2-parse-span-other ((buf str) (p i64) (n i64) (ty i64) (fl i64) (sid i64) (next i64))
@@ -733,6 +741,134 @@
                        (let ((,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop)))
                     (else (let ((,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop))))))))))
 
+  ;; Copy s[off..off+n) into a fresh u8-vec without slicing an intermediate string.
+  (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n) dst (copy-slice-u8 s off (fx+ i 1) n (u8-vec-set dst i (byte s (fx+ off i))))))
+
+  ;; Map negative http2_checked error code to RFC 9113 H2ConnErr.
+  (def- h2c-err ((rc i64)) -> H2Parse
+    (cond
+      ((fx= rc -2) (cerr 6 "http2-strict: FRAME_SIZE_ERROR (checked validator)"))
+      ((fx= rc -4) (cerr 3 "http2-strict: FLOW_CONTROL_ERROR (checked validator)"))
+      (t (cerr 1 "http2-strict: PROTOCOL_ERROR (checked validator)"))))
+
+  ;; Map negative http2_checked error code to RFC 9113 H2StreamErr (for non-lockout stream-scoped
+  ;; WINDOW_UPDATE zero increment and PRIORITY length/self-dep errors) or H2ConnErr.
+  (def- h2c-frame-err ((rc i64) (ftype i64) (flen i64) (sid i64) (expect-cont-sid i64) (next-off i64)) -> H2Parse
+    (if (and (fx= expect-cont-sid 0) (fx> sid 0))
+      (cond
+        ((and (fx= ftype 8) (fx= flen 4) (fx= rc -3))
+         (H2StreamErr sid 1 "http2-strict: WINDOW_UPDATE increment of 0" next-off))
+        ((and (fx= ftype 2) (fx= rc -2))
+         (H2StreamErr sid 6 "http2-strict: PRIORITY frame length is not 5" next-off))
+        ((and (fx= ftype 2) (fx= flen 5) (fx= rc -3))
+         (H2StreamErr sid 1 "http2-strict: stream depends on itself" next-off))
+        (t (h2c-err rc)))
+      (h2c-err rc)))
+
+  ;; Opt-in strict RFC 9113 single-frame parser backed by Lean-verified hpack_checked/h2-read-frame-hdr and
+  ;; http2_checked/http2-validate-frame. Enforces continuation lockout (expect-cont-sid), odd-sid / even-promised
+  ;; PUSH_PROMISE, HEADERS/PRIORITY self-dependency rejection, strict-known frame types, and SETTINGS bounds,
+  ;; preserving RFC 9113 H2StreamErr scope on non-lockout stream WINDOW_UPDATE/PRIORITY errors.
+  (def h2-frame-parse-strict ((s str) (off i64) (max-frame-size i64) (expect-cont-sid i64) (strict-known bool)) -> H2Parse
+    (let ((slen (len s)))
+      (cond
+        ((not (h2c/http2-valid-max-frame-size? max-frame-size))
+         (cerr 1 "http2-strict: invalid SETTINGS_MAX_FRAME_SIZE"))
+        ((or (fx< off 0) (fx> off slen)) (cerr 2 "http2-strict: offset out of range"))
+        ((fx< (fx- slen off) 9) (H2NeedMore 9))
+        (t
+         (let* ((hb (copy-slice-u8 s off 0 9 (u8-vec-make 9 0)))
+                (hdr (hpc/h2-read-frame-hdr hb 0 9 max-frame-size))
+                (nx (hpc/h2framehdr-next hdr))
+                (flen (hpc/h2framehdr-length hdr))
+                (ftype (hpc/h2framehdr-ftype hdr))
+                (sid (hpc/h2framehdr-stream-id hdr)))
+           (cond
+             ((fx= nx -3) (cerr 6 "http2-strict: frame length exceeds SETTINGS_MAX_FRAME_SIZE"))
+             ((fx< nx 0) (cerr 1 "http2-strict: invalid 9-byte frame header"))
+             ((fx> flen (fx- (fx- slen off) 9)) (H2NeedMore (fx+ 9 flen)))
+             (t
+              (let* ((tot (fx+ 9 flen))
+                     (fb (if (and (fx= off 0) (fx= slen tot))
+                           (u8-vec-copy-str (u8-vec-make tot 0) 0 s)
+                           (copy-slice-u8 s off 0 tot (u8-vec-make tot 0))))
+                     (rc (h2c/http2-validate-frame fb 0 tot max-frame-size expect-cont-sid strict-known)))
+                (cond
+                  ((not (fx= rc tot))
+                   (h2c-frame-err rc ftype flen sid expect-cont-sid (fx+ off tot)))
+                  ((and (fx= ftype 4) (fx= (fxand (hpc/h2framehdr-flags hdr) 1) 0))
+                   (bind ((ec i64) (_on bool)) (check-settings-span-conn s (fx+ off 9) (fx+ off tot) nil)
+                     (if (fx> ec 0)
+                       (h2c-err (if (fx= ec 3) -4 -3))
+                       (h2-frame-parse s off max-frame-size))))
+                  (t (h2-frame-parse s off max-frame-size)))))))))))
+
+  ;; True iff ub[start..n) begins with a non-ACK RFC 9113 SETTINGS frame on stream 0 (Section 3.4).
+  (def- stream-starts-with-settings? ((ub u8-vec) (start i64) (n i64) (max-frame-size i64)) -> bool
+    (if (fx< (fx- n start) 9)
+      nil
+      (let ((hdr (hpc/h2-read-frame-hdr ub start n max-frame-size)))
+        (and (fx>= (hpc/h2framehdr-next hdr) 0)
+             (fx= (hpc/h2framehdr-ftype hdr) 4)
+             (fx= (fxand (hpc/h2framehdr-flags hdr) 1) 0)
+             (fx= (hpc/h2framehdr-stream-id hdr) 0)))))
+
+  ;; Tail-recursive O(N) pass enforcing extended SETTINGS bounds (RFC 8441 id=8 including 1->0 rollback
+  ;; prohibition, RFC 9218 id=9 via hpack_checked/h2-setting-val-err) across all already-framed SETTINGS
+  ;; frames in s[pos..end).
+  (def- check-stream-ext-settings ((s str) (pos i64) (end i64) (conn-on bool)) -> i64
+    (if (fx>= pos end)
+      0
+      (let* ((flen (fxor (fxshl (byte s pos) 16)
+                         (fxor (fxshl (byte s (fx+ pos 1)) 8) (byte s (fx+ pos 2)))))
+             (ftype (byte s (fx+ pos 3)))
+             (flags (byte s (fx+ pos 4)))
+             (pay (fx+ pos 9))
+             (next (fx+ pay flen)))
+        (if (and (fx= ftype 4) (fx= (fxand flags 1) 0))
+          (bind ((c i64) (conn1 bool)) (check-settings-span-conn s pay next conn-on)
+            (if (fx> c 0) (if (fx= c 3) -4 -3) (check-stream-ext-settings s next end conn1)))
+          (check-stream-ext-settings s next end conn-on)))))
+
+  ;; Validate a full HTTP/2 frame stream s[off..off+n) (with optional 24-byte RFC 9113 client connection preface
+  ;; followed by mandatory initial non-ACK SETTINGS on stream 0, extended SETTINGS id=8/9 validation including
+  ;; RFC 8441 Section 3 monotonic 1->0 rollback prohibition, and explicit max-frames budget) via Lean-verified
+  ;; http2_checked + hpack_checked, returning (Ok end-off) or (Err code).
+  (def h2-stream-validate-strict ((s str) (off i64) (n i64) (max-frame-size i64) (max-frames i64)
+                                  (expect-preface bool) (strict-known bool)) -> (res/Result i64 i64)
+    (let* ((slen (len s))
+           (start (if expect-preface 24 0))
+           (rem (fx- n start))
+           (max-per (fx+ 9 max-frame-size)))
+      (cond
+        ((or (fx< off 0) (fx< n 0) (fx> off slen) (fx> n (fx- slen off))
+             (not (h2c/http2-valid-max-frame-size? max-frame-size))
+             (fx< max-frames 0))
+         (res/Err -1))
+        ((and expect-preface
+              (or (fx< n 24)
+                  (not (h2c/http2-preface-valid? (copy-slice-u8 s off 0 24 (u8-vec-make 24 0)) 0 24))))
+         (res/Err -3))
+        ((and expect-preface
+              (or (fx< n 33)
+                  (not (stream-starts-with-settings?
+                         (copy-slice-u8 s (fx+ off 24) 0 9 (u8-vec-make 9 0)) 0 9 max-frame-size))))
+         (res/Err -3))
+        ((and (fx> rem 0)
+              (or (fx= max-frames 0)
+                  (fx> (fx/ (fx- rem 1) max-per) (fx- max-frames 1))))
+         (res/Err -5))
+        (t
+         (let* ((ub (if (and (fx= off 0) (fx= n slen))
+                      (u8-vec-copy-str (u8-vec-make n 0) 0 s)
+                      (copy-slice-u8 s off 0 n (u8-vec-make n 0))))
+                (rc (h2c/http2-validate-stream ub start rem max-frame-size max-frames strict-known)))
+           (if (not (fx= rc n))
+             (res/Err rc)
+             (let ((ext-rc (check-stream-ext-settings s (fx+ off start) (fx+ off n) nil)))
+               (if (fx< ext-rc 0) (res/Err ext-rc) (res/Ok (fx+ off n))))))))))
+
   ;; Tail 64-byte cache-line prefetch loop for the remaining 1..3 samples in buf[p..e).
   (def- h2-prefetch-tail ((buf str) (p i64) (e i64) (acc i64)) -> i64
     (if (fx>= p e) acc (h2-prefetch-tail buf (fx+ p 64) e (fxxor acc (byte buf p)))))
@@ -813,7 +949,6 @@
                                   (values (fxor 1 (fxshl fl 8)) sid (fx+ p hdr) (fx- (fx- n hdr) pad)
                                           (if prio (fxand (bytes-u32be-at buf q) 2147483647) -1) next)))))))
                       (t (h2-parse-span-other buf p n ty fl sid next)))))))))))
-
 
   ;; Cold error builder for h2-frame-parse (keeps error string construction out of the hot frame-header fast path).
   (def- h2-parse-err ((kind i64) (arg i64) (next i64)) -> H2Parse

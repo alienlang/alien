@@ -1948,6 +1948,167 @@
       (ck "soc-pin: large 16 KiB dynamic table round-trips across ETableLarge/HTableLarge with fused enc-cold-plan"
           ok-lg))))
 
+;; Strict Lean-verified http2_checked + hpack_checked frame & stream validation regressions.
+(def- t-h2-frame-checked-strict ((tl Tally)) -> Tally
+  (let* ((f-sett (fr/h2-encode-settings (list (cons 3 100))))
+         (f-hdr-noend (fr/h2-encode-headers 1 (bytes-byte 130) nil nil -1 16 nil))
+         (f-hdr-end (fr/h2-encode-headers 1 (bytes-byte 130) nil t -1 16 nil))
+         (f-cont1 (fr/h2-encode-continuation 1 (bytes-byte 134) t))
+         (f-cont3 (fr/h2-encode-continuation 3 (bytes-byte 134) t))
+         (f-data1 (fr/h2-encode-data 1 "hi" t))
+         (f-pp-odd (fr/h2-encode-push-promise 1 3 (bytes-byte 130) t))
+         (f-pp-even-sid (fr/h2-encode-push-promise 2 4 (bytes-byte 130) t))
+         (f-pp-ok (fr/h2-encode-push-promise 1 2 (bytes-byte 130) t))
+         (f-hdr-self (fr/h2-encode-headers 1 (bytes-byte 130) nil t 1 16 nil))
+         (f-unk (cat (fr/h2-frame-header 0 250 0 0)))
+         (f-wu-zero-s1 (cat (fr/h2-frame-header 4 8 0 1) (bytes-u32 0)))
+         (f-wu-zero-s0 (cat (fr/h2-frame-header 4 8 0 0) (bytes-u32 0)))
+         (f-prio-short (cat (fr/h2-frame-header 4 2 0 1) (bytes-u32 0)))
+         (f-prio-self (fr/h2-encode-priority 1 1 16 nil))
+         (f-ping (fr/h2-encode-ping "12345678" nil))
+         (f-sett-ack (fr/h2-encode-settings-ack))
+         (f-sett-conn-ok (fr/h2-encode-settings (list (cons 8 1))))
+         (f-sett-conn-zero (fr/h2-encode-settings (list (cons 8 0))))
+         (f-sett-conn-bad (fr/h2-encode-settings (list (cons 8 2))))
+         (f-sett-conn-roll (fr/h2-encode-settings (list (cons 8 1) (cons 8 0))))
+         (f-sett-conn-up (fr/h2-encode-settings (list (cons 8 0) (cons 8 1) (cons 8 1))))
+         (good-stream (cat (fr/h2-preface) f-sett f-hdr-end f-data1))
+         (good-stream-id8 (cat (fr/h2-preface) f-sett-conn-ok))
+         (good-stream-id8-01 (cat (fr/h2-preface) f-sett-conn-zero f-sett-conn-ok))
+         (good-stream-id8-11 (cat (fr/h2-preface) f-sett-conn-ok f-sett-conn-ok))
+         (good-stream-id8-in1 (cat (fr/h2-preface) f-sett-conn-up))
+         (bad-stream-id8 (cat (fr/h2-preface) f-sett-conn-bad))
+         (bad-stream-id8-same (cat (fr/h2-preface) f-sett-conn-roll))
+         (bad-stream-id8-cross (cat (fr/h2-preface) f-sett-conn-ok f-ping f-sett-conn-zero))
+         (bad-pref (cat "PRI * HTTP/1.1\r\n\r\nSM\r\n\r\n" f-sett))
+         (bare-pref (fr/h2-preface))
+         (pref-ping (cat (fr/h2-preface) f-ping))
+         (pref-sett-ack (cat (fr/h2-preface) f-sett-ack))
+         (bad-cont-interleave (cat (fr/h2-preface) f-sett f-hdr-noend f-data1 f-cont1))
+         (bad-cont-dangling (cat (fr/h2-preface) f-sett f-hdr-noend)))
+    (->> tl
+      (ck "strict-frame accepts valid HEADERS"
+        (match (fr/h2-frame-parse-strict f-hdr-end 0 16384 0 t) ((fr/H2Got _ _) t) (_ nil)))
+      (ck "strict-frame accepts matching CONTINUATION"
+        (match (fr/h2-frame-parse-strict f-cont1 0 16384 1 t) ((fr/H2Got _ _) t) (_ nil)))
+      (ck "strict-frame rejects wrong-sid CONTINUATION under lockout"
+        (match (fr/h2-frame-parse-strict f-cont3 0 16384 1 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame rejects DATA interleaved during CONTINUATION lockout"
+        (match (fr/h2-frame-parse-strict f-data1 0 16384 1 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame rejects odd promised stream ID in PUSH_PROMISE"
+        (match (fr/h2-frame-parse-strict f-pp-odd 0 16384 0 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame rejects even parent stream ID in PUSH_PROMISE"
+        (match (fr/h2-frame-parse-strict f-pp-even-sid 0 16384 0 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame accepts odd-parent even-promised PUSH_PROMISE"
+        (match (fr/h2-frame-parse-strict f-pp-ok 0 16384 0 t) ((fr/H2Got _ _) t) (_ nil)))
+      (ck "strict-frame rejects HEADERS self-dependency as H2ConnErr"
+        (match (fr/h2-frame-parse-strict f-hdr-self 0 16384 0 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame preserves H2StreamErr sid=1 code=1 for WINDOW_UPDATE inc=0"
+        (match (fr/h2-frame-parse-strict f-wu-zero-s1 0 16384 0 t)
+          ((fr/H2StreamErr sid code _ nx) (and (fx= sid 1) (fx= code 1) (fx= nx 13))) (_ nil)))
+      (ck "strict-frame keeps H2ConnErr code=1 for stream 0 WINDOW_UPDATE inc=0"
+        (match (fr/h2-frame-parse-strict f-wu-zero-s0 0 16384 0 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame preserves H2StreamErr sid=1 code=6 for PRIORITY flen!=5"
+        (match (fr/h2-frame-parse-strict f-prio-short 0 16384 0 t)
+          ((fr/H2StreamErr sid code _ nx) (and (fx= sid 1) (fx= code 6) (fx= nx 13))) (_ nil)))
+      (ck "strict-frame preserves H2StreamErr sid=1 code=1 for PRIORITY self-dep"
+        (match (fr/h2-frame-parse-strict f-prio-self 0 16384 0 t)
+          ((fr/H2StreamErr sid code _ nx) (and (fx= sid 1) (fx= code 1) (fx= nx 14))) (_ nil)))
+      (ck "strict-frame keeps H2ConnErr for PRIORITY under CONTINUATION lockout"
+        (match (fr/h2-frame-parse-strict f-prio-self 0 16384 1 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame accepts SETTINGS_ENABLE_CONNECT_PROTOCOL=1"
+        (match (fr/h2-frame-parse-strict f-sett-conn-ok 0 16384 0 t) ((fr/H2Got _ _) t) (_ nil)))
+      (ck "strict-frame rejects SETTINGS_ENABLE_CONNECT_PROTOCOL=2"
+        (match (fr/h2-frame-parse-strict f-sett-conn-bad 0 16384 0 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame rejects intra-frame SETTINGS_ENABLE_CONNECT_PROTOCOL 1->0 rollback"
+        (match (fr/h2-frame-parse-strict f-sett-conn-roll 0 16384 0 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-frame accepts intra-frame SETTINGS_ENABLE_CONNECT_PROTOCOL 0->1->1"
+        (match (fr/h2-frame-parse-strict f-sett-conn-up 0 16384 0 t) ((fr/H2Got _ _) t) (_ nil)))
+      (ck "strict-frame rejects unknown frame type when strict-known=t"
+        (match (fr/h2-frame-parse-strict f-unk 0 16384 0 t) ((fr/H2ConnErr 1 _) t) (_ nil)))
+      (ck "strict-stream accepts valid preface + SETTINGS + frames"
+        (match (fr/h2-stream-validate-strict good-stream 0 (len good-stream) 16384 16 t t)
+          ((res/Ok end) (fx= end (len good-stream))) (_ nil)))
+      (ck "strict-stream accepts SETTINGS_ENABLE_CONNECT_PROTOCOL=1"
+        (match (fr/h2-stream-validate-strict good-stream-id8 0 (len good-stream-id8) 16384 16 t t)
+          ((res/Ok end) (fx= end (len good-stream-id8))) (_ nil)))
+      (ck "strict-stream allows SETTINGS_ENABLE_CONNECT_PROTOCOL 0->1 across frames"
+        (match (fr/h2-stream-validate-strict good-stream-id8-01 0 (len good-stream-id8-01) 16384 16 t t)
+          ((res/Ok end) (fx= end (len good-stream-id8-01))) (_ nil)))
+      (ck "strict-stream allows SETTINGS_ENABLE_CONNECT_PROTOCOL 1->1 across frames"
+        (match (fr/h2-stream-validate-strict good-stream-id8-11 0 (len good-stream-id8-11) 16384 16 t t)
+          ((res/Ok end) (fx= end (len good-stream-id8-11))) (_ nil)))
+      (ck "strict-stream allows SETTINGS_ENABLE_CONNECT_PROTOCOL 0->1->1 within one frame"
+        (match (fr/h2-stream-validate-strict good-stream-id8-in1 0 (len good-stream-id8-in1) 16384 16 t t)
+          ((res/Ok end) (fx= end (len good-stream-id8-in1))) (_ nil)))
+      (ck "strict-stream rejects SETTINGS_ENABLE_CONNECT_PROTOCOL=2"
+        (match (fr/h2-stream-validate-strict bad-stream-id8 0 (len bad-stream-id8) 16384 16 t t)
+          ((res/Err code) (fx= code -3)) (_ nil)))
+      (ck "strict-stream rejects SETTINGS_ENABLE_CONNECT_PROTOCOL 1->0 within one frame"
+        (match (fr/h2-stream-validate-strict bad-stream-id8-same 0 (len bad-stream-id8-same) 16384 16 t t)
+          ((res/Err code) (fx= code -3)) (_ nil)))
+      (ck "strict-stream rejects SETTINGS_ENABLE_CONNECT_PROTOCOL 1->0 across two frames"
+        (match (fr/h2-stream-validate-strict bad-stream-id8-cross 0 (len bad-stream-id8-cross) 16384 16 t t)
+          ((res/Err code) (fx= code -3)) (_ nil)))
+      (ck "strict-stream rejects bad preface"
+        (match (fr/h2-stream-validate-strict bad-pref 0 (len bad-pref) 16384 16 t t)
+          ((res/Err _) t) (_ nil)))
+      (ck "strict-stream rejects bare 24-byte preface without initial SETTINGS"
+        (match (fr/h2-stream-validate-strict bare-pref 0 (len bare-pref) 16384 16 t t)
+          ((res/Err _) t) (_ nil)))
+      (ck "strict-stream rejects preface + PING without initial SETTINGS"
+        (match (fr/h2-stream-validate-strict pref-ping 0 (len pref-ping) 16384 16 t t)
+          ((res/Err _) t) (_ nil)))
+      (ck "strict-stream rejects preface + SETTINGS ACK as initial frame"
+        (match (fr/h2-stream-validate-strict pref-sett-ack 0 (len pref-sett-ack) 16384 16 t t)
+          ((res/Err _) t) (_ nil)))
+      (ck "strict-stream rejects interleaved frame during CONTINUATION lockout"
+        (match (fr/h2-stream-validate-strict bad-cont-interleave 0 (len bad-cont-interleave) 16384 16 t t)
+          ((res/Err _) t) (_ nil)))
+      (ck "strict-stream rejects dangling CONTINUATION at EOF"
+        (match (fr/h2-stream-validate-strict bad-cont-dangling 0 (len bad-cont-dangling) 16384 16 t t)
+          ((res/Err _) t) (_ nil)))
+      (ck "strict-stream rejects frame-count flood above max-frames"
+        (match (fr/h2-stream-validate-strict good-stream 0 (len good-stream) 16384 2 t t)
+          ((res/Err _) t) (_ nil))))))
+
+;; Verifies H2NeedMore total-bytes parity at zero/nonzero offsets and pre-alloc max-frames/param budget guards.
+(def- t-h2-frame-checked-needmore-budget ((tl Tally)) -> Tally
+  (let* ((f-ping (fr/h2-encode-ping "12345678" nil))
+         (hdr8 (sub f-ping 0 8))
+         (pay16 (sub f-ping 0 16))
+         (pad5 "ABCDE")
+         (off-hdr8 (cat pad5 hdr8))
+         (off-pay16 (cat pad5 pay16))
+         (big-span (rep "A" 40000)))
+    (->> tl
+      (ck "strict-frame H2NeedMore matches h2-frame-parse on truncated header at off=0 (total=9)"
+        (and (match (fr/h2-frame-parse hdr8 0 16384) ((fr/H2NeedMore k) (fx= k 9)) (_ nil))
+             (match (fr/h2-frame-parse-strict hdr8 0 16384 0 t) ((fr/H2NeedMore k) (fx= k 9)) (_ nil))))
+      (ck "strict-frame H2NeedMore matches h2-frame-parse on truncated header at off=5 (total=9)"
+        (and (match (fr/h2-frame-parse off-hdr8 5 16384) ((fr/H2NeedMore k) (fx= k 9)) (_ nil))
+             (match (fr/h2-frame-parse-strict off-hdr8 5 16384 0 t) ((fr/H2NeedMore k) (fx= k 9)) (_ nil))))
+      (ck "strict-frame H2NeedMore matches h2-frame-parse on truncated PING at off=0 (total=17)"
+        (and (match (fr/h2-frame-parse pay16 0 16384) ((fr/H2NeedMore k) (fx= k 17)) (_ nil))
+             (match (fr/h2-frame-parse-strict pay16 0 16384 0 t) ((fr/H2NeedMore k) (fx= k 17)) (_ nil))))
+      (ck "strict-frame H2NeedMore matches h2-frame-parse on truncated PING at off=5 (total=17)"
+        (and (match (fr/h2-frame-parse off-pay16 5 16384) ((fr/H2NeedMore k) (fx= k 17)) (_ nil))
+             (match (fr/h2-frame-parse-strict off-pay16 5 16384 0 t) ((fr/H2NeedMore k) (fx= k 17)) (_ nil))))
+      (ck "strict-stream rejects oversized span with max-frames=0 before allocating (Err -5)"
+        (match (fr/h2-stream-validate-strict big-span 0 (len big-span) 16384 0 nil t)
+          ((res/Err c) (fx= c -5)) (_ nil)))
+      (ck "strict-stream rejects oversized span exceeding max-frames*(9+max-frame-size) (Err -5)"
+        (match (fr/h2-stream-validate-strict big-span 0 (len big-span) 16384 1 nil t)
+          ((res/Err c) (fx= c -5)) (_ nil)))
+      (ck "strict-stream rejects negative max-frames and invalid max-frame-size (Err -1)"
+        (and (match (fr/h2-stream-validate-strict big-span 0 (len big-span) 16384 -1 nil t)
+               ((res/Err c) (fx= c -1)) (_ nil))
+             (match (fr/h2-stream-validate-strict big-span 0 (len big-span) 100 4 nil t)
+               ((res/Err c) (fx= c -1)) (_ nil))))
+      (ck "strict-stream accepts empty non-preface span even when max-frames=0"
+        (match (fr/h2-stream-validate-strict pad5 3 0 16384 0 nil t)
+          ((res/Ok e) (fx= e 3)) (_ nil))))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-presettings)
@@ -1981,7 +2142,9 @@
               (t-h2-push-mcs)
               (t-h2-pending-settings-queue)
               (t-h2-pending-settings-pins)
-              (t-hpack-soc-pins))))
+              (t-hpack-soc-pins)
+              (t-h2-frame-checked-strict)
+              (t-h2-frame-checked-needmore-budget))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

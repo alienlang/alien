@@ -21,7 +21,7 @@
           wasmconfig-with-mvp wasmconfig-with-max-pages wasmconfig-with-max-depth wasmconfig-with-max-slots
           wasmconfig-with-fuel wasmconfig-with-max-table
           WasmModule WasmInstance WasmOutcome wasmoutcome-vals wasmoutcome-inst wasmoutcome-fuel
-          wasm-decode wasm-decode-with wasm-validate wasm-compile wasm-compile-with
+          wasm-decode wasm-decode-with wasm-decode-strict wasm-decode-strict-with wasm-validate wasm-compile wasm-compile-with
           wasm-instantiate wasm-invoke wasm-invoke-fuel
           wasm-export-names wasm-import-names wasm-func-count wasm-module-config
           wasm-memory-size wasm-memory-read wasm-memory-write wasm-global-get
@@ -555,8 +555,16 @@
                  (apply vec (reverse (dm-customs dm))) nil))))))
 
   ;; Decodes a binary module with the default limits.
-  (def wasm-decode ((bytes str)) -> (r/Result WasmModule str)
-    (wasm-decode-with (wasm-default-config) bytes))
+  (def wasm-decode ((bytes str)) -> (r/Result WasmModule str) (wasm-decode-with (wasm-default-config) bytes))
+
+  ;; Opt-in strict Wasm32 decoder running Lean-verified wasm_checked envelope validation before decoding.
+  (def wasm-decode-strict-with ((cfg WasmConfig) (bytes str)) -> (r/Result WasmModule str)
+    (if (fx> (len bytes) (wasmconfig-max-bytes cfg)) (r/Err "wasm: malformed: module larger than max-bytes")
+      (match (wasm_bin/wasm-validate-envelope bytes (wasmconfig-mvp cfg))
+        ((r/Err e) (r/Err e)) ((r/Ok _) (wasm-decode-with cfg bytes)))))
+
+  ;; Opt-in strict Wasm32 decoder under default limits.
+  (def wasm-decode-strict ((bytes str)) -> (r/Result WasmModule str) (wasm-decode-strict-with (wasm-default-config) bytes))
 
   ;; Decodes a binary module: header, then sections in order with every payload checked against cfg.
   (def wasm-decode-with ((cfg WasmConfig) (bytes str)) -> (r/Result WasmModule str)

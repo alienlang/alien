@@ -2040,6 +2040,62 @@ message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 u
 (def- join-fails ((xs (list str))) -> str
   (string-join xs "\n"))
 
+;; Anti-CVE regressions for Lean-verified proto_checked wiring in protobuf_wire.
+(def- t-proto-checked-wire ((tl Tally)) -> Tally
+  (let* ((ok-msg (unhex "08 96 01 12 03 66 6f 6f"))
+        (bomb-11b (unhex "08 80 80 80 80 80 80 80 80 80 80 01"))
+        (ovf-10th (unhex "08 80 80 80 80 80 80 80 80 80 02"))
+        (field-zero (unhex "00 01"))
+        (field-resv (unhex "c0 a3 09 01"))
+        (bad-wire6 (unhex "0e 01"))
+        (overlong-v (unhex "08 81 00"))
+        (group-wire (unhex "0b 08 01 0c"))
+        (unclosed-grp (unhex "0b 08 01"))
+        (padded (cat "ABCD" ok-msg "EFGH")))
+    (->> tl
+      (ck "proto_checked strict accepts valid proto3 message"
+        (match (pw/proto-validate-wire-strict ok-msg 64 1024) ((res/Ok n) (fx= n (len ok-msg))) (_ nil)))
+      (ck "proto_checked off>0 returns caller cursor offset off+n (4+8=12)"
+        (match (pw/proto-validate-wire padded 4 (len ok-msg) 64 1024 16 t t nil)
+          ((res/Ok end) (fx= end 12)) (_ nil)))
+      (ck "proto_checked max-bytes<0 reports invalid parameters before budget check"
+        (match (pw/proto-validate-wire ok-msg 0 (len ok-msg) 64 -1 16 t t nil)
+          ((res/Err e) (equal e "proto_checked: invalid bounds or parameters")) (_ nil)))
+      (ck "proto_checked strict rejects 11-byte varint bomb"
+        (match (pw/proto-validate-wire-strict bomb-11b 64 1024) ((res/Err _) t) (_ nil)))
+      (ck "proto_checked strict rejects 10th-byte varint overflow"
+        (match (pw/proto-validate-wire-strict ovf-10th 64 1024) ((res/Err _) t) (_ nil)))
+      (ck "proto_checked strict rejects field number 0"
+        (match (pw/proto-validate-wire-strict field-zero 64 1024) ((res/Err _) t) (_ nil)))
+      (ck "proto_checked strict rejects reserved field 19000"
+        (match (pw/proto-validate-wire-strict field-resv 64 1024) ((res/Err _) t) (_ nil)))
+      (ck "proto_checked strict rejects invalid wire type 6"
+        (match (pw/proto-validate-wire-strict bad-wire6 64 1024) ((res/Err _) t) (_ nil)))
+      (ck "proto_checked strict rejects non-canonical overlong varint"
+        (match (pw/proto-validate-wire-strict overlong-v 64 1024) ((res/Err _) t) (_ nil)))
+      (ck "proto_checked strict rejects group wire type in proto3 mode"
+        (match (pw/proto-validate-wire-strict group-wire 64 1024) ((res/Err _) t) (_ nil)))
+      (ck "proto_checked accepts balanced group when allow-groups=t"
+        (match (pw/proto-validate-wire group-wire 0 (len group-wire) 64 1024 16 t t t)
+          ((res/Ok n) (fx= n (len group-wire))) (_ nil)))
+      (ck "proto_checked rejects unclosed group even when allow-groups=t"
+        (match (pw/proto-validate-wire unclosed-grp 0 (len unclosed-grp) 64 1024 16 t t t)
+          ((res/Err _) t) (_ nil)))
+      (ck "proto_checked rejects nonempty input with max-fields=0 before copying"
+        (match (pw/proto-validate-wire group-wire 0 (len group-wire) 0 1024 16 t t nil)
+          ((res/Err e) (equal e "proto_checked: max-fields or max-bytes budget exceeded")) (_ nil)))
+      (ck "proto_checked accepts empty input with max-fields=0"
+        (match (pw/proto-validate-wire group-wire 2 0 0 1024 16 t t nil)
+          ((res/Ok end) (fx= end 2)) (_ nil)))
+      (ck "proto_checked rejects invalid max-depth (0 or 129) when allow-groups=t before copying"
+        (and (match (pw/proto-validate-wire group-wire 0 (len group-wire) 64 1024 0 t t t)
+               ((res/Err e) (equal e "proto_checked: invalid bounds or parameters")) (_ nil))
+             (match (pw/proto-validate-wire group-wire 0 (len group-wire) 64 1024 129 t t t)
+               ((res/Err e) (equal e "proto_checked: invalid bounds or parameters")) (_ nil))))
+      (ck "proto_checked preserves max-bytes > max-depth error precedence when allow-groups=t"
+        (match (pw/proto-validate-wire group-wire 0 (len group-wire) 64 1 0 t t t)
+          ((res/Err e) (equal e "proto_checked: max-fields or max-bytes budget exceeded")) (_ nil))))))
+
 ;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (match (pb/pb-schema-parse (schema-text))
@@ -2075,7 +2131,8 @@ message M { bool b = 8; string s = 9; repeated uint32 pu = 12; repeated uint32 u
                        (t-tape-text-parity)
                        (t-tape-text-forged)
                        (t-tape-text-bounds)
-                       (t-tape-text-forged-guards))))
+                       (t-tape-text-forged-guards)
+                       (t-proto-checked-wire))))
              (if (null (tally-fails tl))
                (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
                (error (cat "protobuf_test failed (" (str (length (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

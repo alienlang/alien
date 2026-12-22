@@ -9,7 +9,7 @@
     tlsmeta-peer-cert TLSClientCfg make-tlsclientcfg tlsclientcfg-sni tlsclientcfg-pin tlsclientcfg-ca-pem
     tlsclientcfg-require-ca tlsclientcfg-ciphers tlsclientcfg-alpn tlsclientcfg-cert-chain tlsclientcfg-key
     tlsclientcfg-key-kind tlsclientcfg-groups tlsclientcfg-insecure tlsclientcfg-with-insecure TLSHello TLSHandshake tls-header tls-plain-record tls-write-record tls-seq-ok tls-seq-next
-    tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-read-record tls-strip-inner
+    tls-seq-zero tls-nonce tls-deadline tls-ms-left tls-record-header-ok tls-plain-record-checked-ok tls-read-record tls-strip-inner
     tls-dummy-ccs tls-hs-type-ok tls-chunk-end tls-abort tls-alpn-csv-ok tls-alpn-csv tls-alpn-wire
     tls-alpn-parse tls-alpn-select tls-build-client-hello tls-build-server-hello tls-build-server-hello-psk
     tls-ext-at tls-id-offered i64-member tls-parse-client-hello tls-ch-psk-info tls-key-scheme tls-hrr-random
@@ -31,6 +31,7 @@
   (import acr_tls_psk)
   (import result :as res)
   (import crypto_mlkem :as kem)
+  (import tls13_checked :as t13c)
 
   ;; ============================================================
   ;; 1. TLS 1.3 records, handshake messages and ALPN
@@ -113,23 +114,50 @@
         (if (or (null chunk) (equal chunk "")) nil
           (tcp-read-exact-loop fd (fx- remaining (len chunk)) deadline (cons chunk acc))))))
 
-  ;; Check the framing bounds before allocating or reading an untrusted record body.
+  ;; Check the framing bounds before allocating or reading an untrusted record body, backed by Lean-verified
+  ;; tls13_checked/tls13-record-type-valid?. Per RFC 8446 Section 5.1 / Appendix D, receivers ignore
+  ;; TLSPlaintext.legacy_record_version on plaintext records (CCS/Alert/Handshake) and enforce 0x0303 on
+  ;; encrypted ApplicationData (ct=23).
   (def tls-record-header-ok ((hdr str)) -> bool
     (if (not (fx= (len hdr) 5)) nil
       (let ((ct (byte hdr 0)) (n (u16-be-at hdr 3)))
-        (cond
-          ((fx= ct 20) (fx= n 1))
-          ((fx= ct 21) (fx= n 2))
-          ((fx= ct 22) (and (fx> n 0) (fx<= n 16384)))
-          ((fx= ct 23) (and (fx= (u16-be-at hdr 1) 771) (fx>= n 17) (fx<= n 16640)))
-          (t nil)))))
+        (and (t13c/tls13-record-type-valid? ct)
+          (cond
+            ((fx= ct 20) (fx= n 1))
+            ((fx= ct 21) (fx= n 2))
+            ((fx= ct 22) (and (fx> n 0) (fx<= n 16384)))
+            ((fx= ct 23) (and (fx= (u16-be-at hdr 1) 771) (fx>= n 17) (fx<= n 16640)))
+            (t nil))))))
+
+  ;; Validate one non-ApplicationData plaintext record (CCS/Alert/Handshake) via Lean-verified tls13_checked.
+  ;; Per RFC 8446 Section 5.1 / Appendix D, receivers ignore TLSPlaintext.legacy_record_version, so the
+  ;; scratch header passed to tls13-validate-record normalizes bytes 1..2 to 0x03, 0x03 while preserving ct,
+  ;; length, and payload exact and never mutating caller buffers or ciphertext (ct=23) validation/AAD.
+  (def tls-plain-record-checked-ok ((hdr str) (body str)) -> bool
+    (if (not (tls-record-header-ok hdr)) nil
+      (let ((ct (byte hdr 0)) (blen (len body)))
+        (if (or (fx= ct 23) (not (fx= blen (u16-be-at hdr 3)))) nil
+          (let* ((n (fx+ 5 blen))
+                 (ub0 (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make n 0) 0 hdr) 5 body))
+                 (ub (u8-vec-set (u8-vec-set ub0 1 3) 2 3)))
+            (fx= (t13c/tls13-validate-record ub 0 n) n))))))
+
+  ;; Validate one complete TLS 1.3 handshake message via Lean-verified tls13_checked/tls13-validate-handshake.
+  (def- tls-hs-checked-ok ((msg str)) -> bool
+    (let ((n (len msg)))
+      (if (fx< n 4) nil
+        (let ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 msg)))
+          (fx= (t13c/tls13-validate-handshake ub 0 n) n)))))
 
   ;; Read exactly one bounded record before deadline, retaining the original five header bytes.
   (def tls-read-record ((fd i64) (deadline i64)) -> (? TLSRecord) !io
     (let ((hdr (tcp-read-exact-loop fd 5 deadline nil)))
       (if (or (null hdr) (not (tls-record-header-ok hdr))) nil
         (let ((body (tcp-read-exact-loop fd (u16-be-at hdr 3) deadline nil)))
-          (if (null body) nil (vec (byte hdr 0) hdr body))))))
+          (cond
+            ((null body) nil)
+            ((and (not (fx= (byte hdr 0) 23)) (not (tls-plain-record-checked-ok hdr body))) nil)
+            (t (vec (byte hdr 0) hdr body)))))))
 
   ;; Search only the padding suffix for the nonzero inner type; all-zero inner records are invalid.
   (def tls-strip-inner ((inner str) (i i64)) -> (? (pair i64 str))
@@ -323,7 +351,7 @@
   ;; A present but malformed ALPN extension, or a signature_algorithms list that is not a well-formed
   ;; vector, rejects the hello; the caller checks the offered schemes against its key.
   (def tls-parse-client-hello ((ch str)) -> (? TLSHello)
-    (if (or (fx< (len ch) 45) (not (fx= (u16-be-at ch 4) 771))) nil
+    (if (or (fx< (len ch) 45) (not (fx= (u16-be-at ch 4) 771)) (not (tls-hs-checked-ok ch))) nil
       (let* ((sid-len (byte ch 38)) (off (fx+ 39 sid-len)) (cs-start (fx+ off 2)))
         (if (or (fx> sid-len 32) (fx> cs-start (len ch))) nil
           (let* ((cs-len (u16-be-at ch off)) (cm (fx+ cs-start cs-len))
@@ -368,7 +396,7 @@
       ((equal s "ed25519") 'ed25519) ((equal s "p256") 'p256) ((equal s "mldsa44") 'mldsa44)
       ((equal s "mldsa65") 'mldsa65) ((equal s "mldsa87") 'mldsa87) (t 'none)))
 
-  ;; RFC 8446 §4.1.3 HelloRetryRequest magic random value (SHA-256 of "HelloRetryRequest").
+  ;; RFC 8446 Section 4.1.3 HelloRetryRequest magic random value (SHA-256 of "HelloRetryRequest").
   (def tls-hrr-random () -> str
     (bytes-concat
       (list (bytes-byte 207) (bytes-byte 33) (bytes-byte 173) (bytes-byte 116)
@@ -431,7 +459,7 @@
                                   -> (? (tuple i64 i64 str bool))
     (if (or (fx< (len sh) 44) (not (fx= (u16-be-at sh 4) 771)) (not (fx= (byte sh 38) 0))
             (not (i64-member (u16-be-at sh 39) offered)) (not (fx= (byte sh 41) 0))
-            (not (tls-sh-random-ok sh))) nil
+            (not (tls-sh-random-ok sh)) (not (tls-hs-checked-ok sh))) nil
       (let ((ext (tls-ext-at sh 42)))
         (if (or (null ext) (not (equal (get-or ext 43 "") (bytes-u16-be 772)))) nil
           (let* ((n (len ext))
