@@ -2105,7 +2105,9 @@ verify-jwt-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked RFC 9110/9112 HTTP/1.1 wire & anti-smuggling codec Lean 4.36.0 files (118-root mechanical alien-lean extraction + HTTP/1.1 proofs; referenced by verify-http1-checked).
 HTTP1_CHECKED_LEAN_FILES := bench/verify/http1_checked/Http1CheckedExtracted.lean bench/verify/http1_checked/Http1CheckedProof.lean
 
-# Verify lib/http1_checked Lean 4.36.0 proofs (zero-drift 118-root extraction + universal anti-smuggling/Host-guard/RFC-9112-304/61-bit theorems + concrete RFC 3986 IPv6/Host/roundtrip witnesses + 103 real-production mutants).
+# Verify lib/http1_checked Lean 4.36.0 proofs (zero-drift 118-root extraction + universal
+# anti-smuggling/Host-guard/RFC-9112-304/61-bit theorems + concrete RFC 3986
+# IPv6/Host/roundtrip witnesses + 107 real-production mutants).
 HTTP1_MUTANT_JOBS ?= 16
 verify-http1-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
