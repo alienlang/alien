@@ -1,0 +1,141 @@
+;;; tests/ml/fuzz/w5h_stream_tag_fuzz.aln -- Pure-Alien libFuzzer oracle for
+;;; rt_cuda_streams.h reuse-tag table and park/drain bookkeeping.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-abort "abort" () -> void)
+
+(extern-c w5h-has-tag-slots "w5h_has_tag_slots" () -> i32)
+(extern-c w5h-stream-fences "w5h_stream_fences" () -> i32)
+(extern-c w5h-reset-state "w5h_reset_state" () -> void)
+(extern-c w5h-park "w5h_park" ((p u64)) -> i32)
+(extern-c w5h-has-parked "w5h_has_parked" () -> i32)
+(extern-c w5h-free-parked "w5h_free_parked" () -> void)
+(extern-c w5h-nfreed "w5h_nfreed" () -> u64)
+(extern-c w5h-pool-add "w5h_pool_add" ((p u64)) -> void)
+(extern-c w5h-pool-del "w5h_pool_del" ((p u64)) -> void)
+(extern-c w5h-tag-put "w5h_tag_put" ((p u64) (m u32)) -> void)
+(extern-c w5h-tag-find "w5h_tag_find" ((p u64)) -> i32)
+(extern-c w5h-tag-erase "w5h_tag_erase" ((at u32)) -> void)
+(extern-c w5h-ntags "w5h_ntags" () -> i32)
+(extern-c w5h-slot-mask "w5h_slot_mask" ((at u32)) -> u32)
+(extern-c w5h-slot-used "w5h_slot_used" ((at u32)) -> i32)
+
+(def- k-keys () -> i64 65536)
+
+;; Computes synthetic 256-byte-aligned device pointer for key k.
+(def- key-ptr ((k i64)) -> int (+ 139637976727552 (* (fx+ k 1) 256)))
+
+(def- die! ((what str) (k i64)) -> i64 (!io !ffi)
+  (print-err (cat "W5H_STREAM_TAG_FUZZ FAILURE: " what " (key " (str k) ")"))
+  (c-abort) 1)
+
+;; Park/drain mode (!RT_POOL_TAG_SLOTS): exercises rt_streams_park / rt_streams_free_parked.
+(def- run-park-loop ((data int) (i i64) (nops i64) (parked i64)) -> i64 !ffi
+  (if (fx>= i nops)
+    (progn
+      (w5h-free-parked)
+      (if (not (fx= (w5h-has-parked) 0)) (c-abort) 0)
+      0)
+    (let* ((op (ffi-read-u8 data (fx* 3 i)))
+           (k (fxmod (fxor (fxshl (ffi-read-u8 data (fx+ (fx* 3 i) 1)) 8)
+                           (ffi-read-u8 data (fx+ (fx* 3 i) 2)))
+                     (k-keys))))
+      (if (not (fx= (fxand op 3) 3))
+        (progn
+          (if (fx= (w5h-park (key-ptr k)) 0) (c-abort) 0)
+          (if (fx= (w5h-has-parked) 0) (c-abort) 0)
+          (run-park-loop data (fx+ i 1) nops (fx+ parked 1)))
+        (let ((before (w5h-nfreed)))
+          (w5h-free-parked)
+          (let ((after (w5h-nfreed)))
+            (if (and (not (= (- after before) parked)) (< after 4096)) (c-abort) 0))
+          (if (not (fx= (w5h-has-parked) 0)) (c-abort) 0)
+          (run-park-loop data (fx+ i 1) nops 0))))))
+
+;; Tag-table mode (RT_POOL_TAG_SLOTS > 0): dense model verification helpers.
+(def- drop-unpooled ((model int) (tagged int) (pooled int) (j i64) (mn i64)) -> i64 !ffi
+  (cond
+    ((fx>= j (k-keys)) mn)
+    ((and (not (fx= (ffi-read-u8 tagged j) 0)) (fx= (ffi-read-u8 pooled j) 0))
+     (progn (ffi-write-u8 tagged j 0) (ffi-write-i32 model (fx* 4 j) 0)
+            (drop-unpooled model tagged pooled (fx+ j 1) (fx- mn 1))))
+    (t (drop-unpooled model tagged pooled (fx+ j 1) mn))))
+
+(def- count-live-slots ((i i64) (nslots i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i nslots) acc
+    (count-live-slots (fx+ i 1) nslots (fx+ acc (if (not (fx= (w5h-slot-used i) 0)) 1 0)))))
+
+(def- check-keys ((model int) (tagged int) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= k (k-keys)) 0
+    (let* ((at-idx (w5h-tag-find (key-ptr k)))
+           (tg (not (fx= (ffi-read-u8 tagged k) 0))))
+      (if (not (eq (fx>= at-idx 0) tg)) (die! "find disagrees with the model" k) 0)
+      (if (and (fx>= at-idx 0) (not (fx= (w5h-slot-mask at-idx) (ffi-read-u32 model (fx* 4 k)))))
+        (die! "mask differs from the model" k) 0)
+      (check-keys model tagged (fx+ k 1)))))
+
+(def- check-tag-model ((model int) (tagged int) (nslots i64) (mn i64)) -> i64 (!io !ffi)
+  (if (not (fx= (w5h-ntags) mn)) (die! "n_tags differs from the model" (w5h-ntags)) 0)
+  (let ((live (count-live-slots 0 nslots 0)))
+    (if (not (fx= live mn)) (die! "occupied slots differ from n_tags" live) 0)
+    (if (fx>= live nslots) (die! "tag table full" live) 0))
+  (check-keys model tagged 0))
+
+(def- run-tag-subrun ((model int) (tagged int) (pooled int) (nslots i64) (nfences i64)
+                      (op i64) (k i64) (r i64) (run i64) (mn i64)) -> i64 !ffi
+  (if (fx>= r run)
+    mn
+    (let* ((kk (fxmod (fx+ k (fx* r 97)) (k-keys)))
+           (mask (fxor (fxshl 1 (fxmod (fx+ kk op) nfences)) (if (not (fx= (fxand op 128) 0)) 1 0)))
+           (kind (fxand op 3))
+           (mn2
+             (cond
+               ((fx= kind 0)
+                (w5h-tag-put (key-ptr kk) mask)
+                (cond
+                  ((fx= mask 0) mn)
+                  ((not (fx= (ffi-read-u8 tagged kk) 0))
+                   (progn (ffi-write-i32 model (fx* 4 kk) (fxor (ffi-read-u32 model (fx* 4 kk)) mask)) mn))
+                  (t
+                   (let ((mn1 (if (fx>= mn (fx/ nslots 2)) (drop-unpooled model tagged pooled 0 mn) mn)))
+                     (ffi-write-u8 tagged kk 1) (ffi-write-i32 model (fx* 4 kk) mask) (fx+ mn1 1)))))
+               ((fx= kind 1)
+                (let ((at-idx (w5h-tag-find (key-ptr kk))))
+                  (if (fx>= at-idx 0) (w5h-tag-erase at-idx) 0))
+                (if (not (fx= (ffi-read-u8 tagged kk) 0))
+                  (progn (ffi-write-u8 tagged kk 0) (ffi-write-i32 model (fx* 4 kk) 0) (fx- mn 1))
+                  mn))
+               ((fx= kind 2)
+                (if (fx= (ffi-read-u8 pooled kk) 0) (progn (w5h-pool-add (key-ptr kk)) (ffi-write-u8 pooled kk 1)) 0)
+                mn)
+               (t
+                (if (not (fx= (ffi-read-u8 pooled kk) 0)) (progn (w5h-pool-del (key-ptr kk)) (ffi-write-u8 pooled kk 0)) 0)
+                mn))))
+      (run-tag-subrun model tagged pooled nslots nfences op k (fx+ r 1) run mn2))))
+
+(def- run-tag-loop ((data int) (model int) (tagged int) (pooled int) (nslots i64) (nfences i64)
+                    (i i64) (nops i64) (mn i64)) -> i64 (!io !ffi)
+  (if (fx>= i nops)
+    (check-tag-model model tagged nslots mn)
+    (let* ((op (ffi-read-u8 data (fx* 3 i)))
+           (k (fxmod (fxor (fxshl (ffi-read-u8 data (fx+ (fx* 3 i) 1)) 8)
+                           (ffi-read-u8 data (fx+ (fx* 3 i) 2)))
+                     (k-keys)))
+           (run (fx+ 1 (fx* (fxand (fxshr op 2) 63) 3)))
+           (mn2 (run-tag-subrun model tagged pooled nslots nfences op k 0 run mn)))
+      (if (fx= (fxand i 255) 255) (check-tag-model model tagged nslots mn2) 0)
+      (run-tag-loop data model tagged pooled nslots nfences (fx+ i 1) nops mn2))))
+
+(export-c "aln_w5h_fuzz_one" w5h-fuzz-one ((data c-ptr) (size i64)) -> i32 :on-error 1)
+(def w5h-fuzz-one ((data int) (size i64)) -> i64 (!io !ffi)
+  (w5h-reset-state)
+  (let ((nslots (w5h-has-tag-slots))
+        (nops (fx/ size 3)))
+    (if (fx= nslots 0)
+      (run-park-loop data 0 (if (fx> nops 2048) 2048 nops) 0)
+      (let ((model (c-calloc (k-keys) 4))
+            (tagged (c-calloc (k-keys) 1))
+            (pooled (c-calloc (k-keys) 1)))
+        (run-tag-loop data model tagged pooled nslots (w5h-stream-fences) 0 nops 0)
+        (c-free model) (c-free tagged) (c-free pooled) 0))))

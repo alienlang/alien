@@ -1074,7 +1074,9 @@
          (nomod (cat wdir "/no_such_model"))
          (bin (cat wdir "/alien_serve_real_e2e"))
          (eng-o (cat wdir "/e2e_engine.o"))
-         (rt-o (cat wdir "/cudart_mock.o"))
+         (rt-cpp-o (cat wdir "/cudart_mock.o"))
+         (rt-aln-o (cat wdir "/cudart_mock_aln.o"))
+         (rt-o (cat rt-cpp-o " " rt-aln-o))
          (pidf (cat wdir "/srv.pid"))
          (pidf2 (cat wdir "/srv2.pid"))
          (pidf3 (cat wdir "/srv3.pid"))
@@ -1097,8 +1099,9 @@
                                               wdir "/as.o"
                                               " && clang++ -x cuda --cuda-host-only -nocudainc -nocudalib -std=c++17 -O2 -ftrivial-auto-var-init=pattern"
                                               " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_e2e_engine.cpp -o " eng-o
-                                              " && clang++ -std=c++17 -O2 -ftrivial-auto-var-init=pattern"
-                                              " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_cudart_mock.cpp -o " rt-o
+                                              " && ./build/alien --lib --lib-prefix cm_ --lib-dir lib --file tests/ml/alien_serve_cudart_mock.aln -O2 --out-obj " rt-aln-o
+                                              " && clang++ -std=c++17 -O2 -ftrivial-auto-var-init=pattern -DAS_ALN_CUDART_MOCK"
+                                              " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_cudart_mock.cpp -o " rt-cpp-o
                                               " && clang++ -O2 " wdir "/as.o " eng-o " " rt-o " " fsm-o " -lstdc++ -lm -lpthread -o " bin))))
                    (if (not (fx= build-rc 0))
                      (cons nil "failed to compile alien_serve real-engine e2e binary")

@@ -1,0 +1,365 @@
+;;; tests/ml/fixtures/m10_ml_pool_stress.aln -- Pure-Alien unit, race, wakeup, idle-CPU,
+;;; and shutdown stress harness for RtPool (linked against thin m10_ml_pool_stress.c ABI bridge).
+
+(import str :as s)
+
+;; C libc & POSIX helpers
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (ow i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-alarm "alarm" ((sec u32)) -> u32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; RtPool ABI bridge (tests/ml/fixtures/m10_ml_pool_stress.c)
+(extern-c ps-now-mono-ns "ps_now_mono_ns" () -> i64)
+(extern-c ps-now-cpu-ns "ps_now_cpu_ns" () -> i64)
+(extern-c ps-sleep-us "ps_sleep_us" ((us i64)) -> void)
+(extern-c ps-busy-us "ps_busy_us" ((us i64)) -> void)
+(extern-c ps-mix-u64 "ps_mix_u64" ((seed u64) (tid i32) (nt i32)) -> u64)
+(extern-c ps-max-threads "ps_max_threads" () -> i32)
+(extern-c ps-max-spin-us "ps_max_spin_us" () -> u64)
+(extern-c ps-spin-us "ps_spin_us" () -> u64)
+(extern-c ps-cal-spin "ps_cal_spin" ((us u64)) -> i64)
+(extern-c ps-pool-alloc "ps_pool_alloc" () -> c-ptr)
+(extern-c ps-state-alloc "ps_state_alloc" () -> c-ptr)
+(extern-c ps-state-pool "ps_state_pool" ((st c-ptr)) -> c-ptr)
+(extern-c ps-pool-init "ps_pool_init" ((p c-ptr)) -> void)
+(extern-c ps-pool-destroy "ps_pool_destroy" ((p c-ptr)) -> void)
+(extern-c ps-pool-run-null "ps_pool_run_null" ((p c-ptr) (req i32)) -> void)
+(extern-c ps-pool-run-empty "ps_pool_run_empty" ((p c-ptr) (req i32)) -> void)
+(extern-c ps-pool-set-gen "ps_pool_set_gen" ((p c-ptr) (g u64)) -> void)
+(extern-c ps-pool-info "ps_pool_info" ((p c-ptr) (out4 c-ptr) (core-addr c-ptr)) -> void)
+(extern-c ps-dispatch "ps_dispatch" ((p c-ptr) (req i32) (exp i32) (seed u64) (stid i32) (sus i64)
+                                     (ov c-ptr) (sc c-ptr) (bad2 c-ptr)) -> void)
+(extern-c ps-gemm-ref "ps_gemm_ref" ((a c-ptr) (b c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> void)
+(extern-c ps-gemm-run "ps_gemm_run" ((st c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> i32)
+
+;; Records a failure on stderr if cond-val is false and returns updated failure count.
+(def- chk ((fails i64) (cond-val bool) (msg str)) -> i64 !io
+  (if cond-val
+    fails
+    (progn (print-err (cat "[pool-stress] FAIL: " msg)) (fx+ fails 1))))
+
+;; Reads a NUL-terminated C string from ptr into an Alien string (empty when NULL).
+(def- read-cstr ((p int)) -> str !ffi
+  (if (= p 0) "" (let ((v (ffi-read-cstr p 256))) (if (stringp v) v ""))))
+
+;; Verifies one thread slot output and seen count from ps-dispatch.
+(def- check-slots ((t-idx i64) (max-t i64) (exp-nt i64) (seed int) (ov int) (sc int)
+                   (label str) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= t-idx max-t)
+    fails
+    (let* ((cnt (ffi-read-i32 sc (fx* t-idx 4)))
+           (got (ffi-read-u64 ov (fx* t-idx 8)))
+           (f1 (if (fx< t-idx exp-nt)
+                 (let ((want (ps-mix-u64 seed t-idx exp-nt)))
+                   (chk (chk fails (fx= cnt 1) (cat label " seen==1")) (= got want) (cat label " out==mix")))
+                 (chk (chk fails (fx= cnt 0) (cat label " seen==0")) (= got 0) (cat label " out==0")))))
+      (check-slots (fx+ t-idx 1) max-t exp-nt seed ov sc label f1))))
+
+;; Runs ps-dispatch and asserts bad_tid, bad_nt, seen counts, and exact per-thread mix_u64 outputs.
+(def- check-dispatch ((p int) (req i64) (exp-nt i64) (seed int) (stid i64) (sus i64)
+                      (label str) (fails i64)) -> i64 (!io !ffi)
+  (let* ((max-t (ps-max-threads))
+         (ov (c-calloc max-t 8))
+         (sc (c-calloc max-t 4))
+         (bad2 (c-calloc 2 4))
+         (_r (ps-dispatch p req exp-nt seed stid sus ov sc bad2))
+         (f1 (chk fails (fx= (ffi-read-i32 bad2 0) 0) (cat label " bad_tid==0")))
+         (f2 (chk f1 (fx= (ffi-read-i32 bad2 4) 0) (cat label " bad_nt==0")))
+         (f3 (check-slots 0 max-t exp-nt seed ov sc label f2)))
+    (c-free ov) (c-free sc) (c-free bad2)
+    f3))
+
+;; Fetches (init nthreads nworkers has-core core-addr) for an RtPool pointer.
+(def- pool-info ((p int)) -> (tuple i64 i64 i64 i64 int) !ffi
+  (let* ((o4 (c-calloc 4 4))
+         (ca (c-calloc 1 8))
+         (_ (ps-pool-info p o4 ca))
+         (res (vec (ffi-read-i32 o4 0) (ffi-read-i32 o4 4) (ffi-read-i32 o4 8)
+                   (ffi-read-i32 o4 12) (ffi-read-u64 ca 0))))
+    (c-free o4) (c-free ca) res))
+
+;; Rapid init -> immediate destroy loop (30 rounds) verifying alignment and state reset.
+(def- rapid-init-destroy ((r i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= r 30)
+    fails
+    (let* ((p (ps-pool-alloc))
+           (_i (ps-pool-init p))
+           (inf (pool-info p))
+           (f1 (chk fails (and (fx= (at inf 0) 1) (fx>= (at inf 1) 1)) "init sets initialized and nthreads"))
+           (f2 (if (fx> (at inf 2) 0)
+                 (chk f1 (and (fx= (at inf 3) 1) (= (mod (at inf 4) 64) 0)) "RtPoolCore is 64-byte aligned")
+                 f1))
+           (_d1 (ps-pool-destroy p))
+           (inf2 (pool-info p))
+           (f3 (chk f2 (and (fx= (at inf2 0) 0) (fx= (at inf2 3) 0) (fx= (at inf2 2) 0) (fx= (at inf2 1) 0))
+                    "destroy resets state"))
+           (_d2 (ps-pool-destroy p))
+           (_f (c-free p)))
+      (rapid-init-destroy (fx+ r 1) f3))))
+
+;; Runs 20 dispatches inside one re-init cycle.
+(def- reinit-dispatches ((p int) (nt i64) (cycle i64) (i i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= i 20)
+    fails
+    (reinit-dispatches p nt cycle (fx+ i 1)
+      (check-dispatch p nt nt (fx+ (fx* cycle 100) (fx+ i 1)) -1 0 "re-init cycle" fails))))
+
+;; Re-initializes the same RtPool struct 8 times across 20 dispatches each.
+(def- reinit-cycles ((p int) (cycle i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= cycle 8)
+    fails
+    (let* ((_i (ps-pool-init p))
+           (nt (at (pool-info p) 1))
+           (f1 (reinit-dispatches p nt cycle 0 fails))
+           (_d (ps-pool-destroy p)))
+      (reinit-cycles p (fx+ cycle 1) f1))))
+
+;; Tests NULL pool, lazy init, rapid init/destroy, and reuse lifecycle.
+(def- test-edge-cases-and-lifecycle ((fails i64)) -> i64 (!io !ffi)
+  (let* ((f1 (check-dispatch 0 8 1 74565 -1 0 "NULL pool runs inline" fails))
+         (zp (ps-pool-alloc))
+         (_d0 (ps-pool-destroy 0))
+         (_d1 (ps-pool-destroy zp))
+         (_rn (ps-pool-run-null zp 8))
+         (f2 (chk f1 (fx= (at (pool-info zp) 0) 0) "NULL fn does not initialize pool"))
+         (f3 (check-dispatch zp 0 1 100 -1 0 "max_threads=0 inline" f2))
+         (f4 (check-dispatch zp 1 1 101 -1 0 "max_threads=1 inline" f3))
+         (f5 (chk f4 (fx= (at (pool-info zp) 0) 0) "max_threads<=1 keeps pool lazy"))
+         (_f0 (c-free zp))
+         (f6 (rapid-init-destroy 0 f5))
+         (rp (ps-pool-alloc))
+         (f7 (reinit-cycles rp 0 f6)))
+    (c-free rp) f7))
+
+;; Exercises the 56-bit packed generation rollover boundary under a 10s watchdog alarm.
+(def- test-generation-wrap ((fails i64)) -> i64 (!io !ffi)
+  (let* ((p (ps-pool-alloc))
+         (_i (ps-pool-init p))
+         (inf (pool-info p))
+         (nt (at inf 1))
+         (nw (at inf 2))
+         (f1 (if (fx> nw 0)
+               (let* ((last-gen (- 72057594037927935 1))
+                      (fa (check-dispatch p nt nt 70 -1 0 "generation 1 before rollover" fails))
+                      (_sg (ps-pool-set-gen p last-gen))
+                      (fb (check-dispatch p 2 2 71 -1 0 "last packed generation" fa))
+                      (_a1 (c-alarm 10))
+                      (fc (check-dispatch p nt nt 72 1 600 "first job after generation rollover" fb))
+                      (fd (check-dispatch p nt nt 73 -1 0 "second job after generation rollover" fc))
+                      (_a0 (c-alarm 0)))
+                 fd)
+               fails)))
+    (ps-pool-destroy p) (c-free p) f1))
+
+;; Tests ALIEN_ML_POOL_SPIN_US parsing (0, 150, clamp, negative, invalid, empty) and restores original.
+(def- test-spin-env-parsing ((fails i64)) -> i64 (!io !ffi)
+  (let* ((orig-p (c-getenv "ALIEN_ML_POOL_SPIN_US"))
+         (had (not (= orig-p 0)))
+         (saved (if had (read-cstr orig-p) ""))
+         (_s0 (c-setenv "ALIEN_ML_POOL_SPIN_US" "0" 1))
+         (f1 (chk fails (= (ps-spin-us) 0) "ALIEN_ML_POOL_SPIN_US=0 disables spinning"))
+         (f2 (chk f1 (fx= (ps-cal-spin 0) 0) "0 us calibrates to 0 iters"))
+         (_s1 (c-setenv "ALIEN_ML_POOL_SPIN_US" "150" 1))
+         (f3 (chk f2 (= (ps-spin-us) 150) "ALIEN_ML_POOL_SPIN_US=150 parsed"))
+         (f4 (chk f3 (fx>= (ps-cal-spin 150) 1) "150 us calibrates >= 1 iter"))
+         (_s2 (c-setenv "ALIEN_ML_POOL_SPIN_US" "999999999999" 1))
+         (f5 (chk f4 (= (ps-spin-us) (ps-max-spin-us)) "large spin_us clamped"))
+         (_s3 (c-setenv "ALIEN_ML_POOL_SPIN_US" "-5" 1))
+         (f6 (chk f5 (> (ps-spin-us) 0) "negative spin_us falls back to default"))
+         (_s4 (c-setenv "ALIEN_ML_POOL_SPIN_US" "notanumber" 1))
+         (f7 (chk f6 (> (ps-spin-us) 0) "non-numeric spin_us falls back to default"))
+         (_s5 (c-setenv "ALIEN_ML_POOL_SPIN_US" "" 1))
+         (f8 (chk f7 (> (ps-spin-us) 0) "empty spin_us falls back to default")))
+    (if had (c-setenv "ALIEN_ML_POOL_SPIN_US" saved 1) (c-unsetenv "ALIEN_ML_POOL_SPIN_US"))
+    f8))
+
+;; Dispatches every thread count 1..max_nt+4.
+(def- sweep-thread-counts ((p int) (req i64) (max-nt i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx> req (fx+ max-nt 4))
+    fails
+    (let ((exp (if (fx< req max-nt) req max-nt)))
+      (sweep-thread-counts p (fx+ req 1) max-nt
+        (check-dispatch p req exp (fx+ 1000 req) -1 0 "all thread counts" fails)))))
+
+;; Runs warm high-frequency burst dispatches.
+(def- run-warm-burst ((p int) (i i64) (n i64) (nt i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    fails
+    (run-warm-burst p (fx+ i 1) n nt
+      (check-dispatch p nt nt (fx+ 2000 i) -1 0 "warm burst" fails))))
+
+;; Sustained nt=2 dispatches letting upper workers park.
+(def- run-sustained-nt2 ((p int) (i i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= i 40)
+    fails
+    (let ((f1 (check-dispatch p 2 2 (fx+ 10000 i) -1 0 "sustained nt=2" fails)))
+      (ps-busy-us 20)
+      (run-sustained-nt2 p (fx+ i 1) f1))))
+
+;; Alternates full-width and partial thread counts to wake parked workers.
+(def- run-mixed-wake ((p int) (i i64) (max-nt i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= i 20)
+    fails
+    (let ((req (if (fx= (fxmod i 2) 0) max-nt (fx+ 2 (fxmod i (fx- max-nt 1))))))
+      (run-mixed-wake p (fx+ i 1) max-nt
+        (check-dispatch p req req (fx+ 11000 i) -1 0 "mixed nt wake" fails)))))
+
+;; Runs one spin-to-park boundary gap repetition loop.
+(def- run-gap-reps ((p int) (nt i64) (g-idx i64) (gap i64) (r i64) (reps i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= r reps)
+    fails
+    (progn
+      (if (fx>= gap 400) (ps-sleep-us gap) (ps-busy-us gap))
+      (run-gap-reps p nt g-idx gap (fx+ r 1) reps
+        (check-dispatch p nt nt (fx+ 20000 (fx+ (fx* g-idx 100) r)) -1 0 "spin-park boundary" fails)))))
+
+;; Sweeps spin-to-park boundary gaps across 0..2500 us.
+(def- run-spin-park-gaps ((p int) (nt i64) (gaps (list i64)) (idx i64) (fails i64)) -> i64 (!io !ffi)
+  (if (null gaps)
+    fails
+    (let* ((gap (car gaps))
+           (reps (if (fx>= gap 1000) 6 15))
+           (f1 (run-gap-reps p nt idx gap 0 reps fails)))
+      (run-spin-park-gaps p nt (cdr gaps) (fx+ idx 1) f1))))
+
+;; Forces main thread to park by delaying each worker w in 1..max_nt-1.
+(def- run-slow-workers ((p int) (w i64) (max-nt i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= w max-nt)
+    fails
+    (run-slow-workers p (fx+ w 1) max-nt
+      (check-dispatch p max-nt max-nt (fx+ 30000 w) w 600 "slow worker forces main park" fails))))
+
+;; Runs n pre-shutdown dispatches for one shutdown torture round.
+(def- run-pre-stop ((p int) (nt i64) (round i64) (j i64) (n i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= j n)
+    fails
+    (run-pre-stop p nt round (fx+ j 1) n
+      (check-dispatch p nt nt (fx+ 40000 (fx+ (fx* round 10) j)) -1 0 "pre-shutdown dispatch" fails))))
+
+;; Runs 36 shutdown race torture rounds across varied post-burst gaps.
+(def- run-shutdown-torture ((p int) (round i64) (gaps (vec i64)) (fails i64)) -> i64 (!io !ffi)
+  (if (fx>= round 36)
+    fails
+    (let* ((_i (ps-pool-init p))
+           (nt (at (pool-info p) 1))
+           (f1 (run-pre-stop p nt round 0 (fxmod round 5) fails))
+           (gap (at gaps (fxmod round (len gaps)))))
+      (if (fx>= gap 500) (ps-sleep-us gap) (ps-busy-us gap))
+      (ps-pool-destroy p)
+      (run-shutdown-torture p (fx+ round 1) gaps f1))))
+
+;; Exercises burst, mixed thread counts, spin-park boundaries, slow workers, and shutdown races.
+(def- test-burst-and-wakeup ((burst-iters i64) (fails i64)) -> i64 (!io !ffi)
+  (let* ((st (ps-state-alloc))
+         (f0 (chk fails (not (= st 0)) "calloc RtState")))
+    (if (= st 0)
+      f0
+      (let* ((p (ps-state-pool st))
+             (_i (ps-pool-init p))
+             (max-nt (at (pool-info p) 1))
+             (f1 (chk f0 (fx>= max-nt 1) "pool nthreads >= 1"))
+             (f2 (sweep-thread-counts p 1 max-nt f1))
+             (f3 (check-dispatch p 1000 max-nt 1999 -1 0 "oversized max_threads" f2))
+             (f4 (run-warm-burst p 0 burst-iters max-nt f3))
+             (f5 (if (fx>= max-nt 3) (run-mixed-wake p 0 max-nt (run-sustained-nt2 p 0 f4)) f4))
+             (f6 (run-spin-park-gaps p max-nt (list 0 10 50 150 200 220 250 400 1000 2500) 0 f5))
+             (f7 (if (fx>= max-nt 2)
+                   (check-dispatch p max-nt max-nt 30999 0 600 "slow main chunk 0"
+                     (run-slow-workers p 1 max-nt f6))
+                   f6))
+             (_d (ps-pool-destroy p))
+             (f8 (run-shutdown-torture p 0 (vec 0 20 150 220 500 2000) f7)))
+        (c-free st) f8))))
+
+;; Populates 256x256 deterministic f32 GEMM input buffers A and B.
+(def- fill-gemm-inputs ((a int) (b int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let* ((av (f64* (f64 (fx- (fxmod i 19) 9)) 0.05))
+           (bv (f64* (f64 (fx- (fxmod (fx+ (fx* i 7) 3) 19) 9)) 0.05))
+           (off (fx* i 4)))
+      (ffi-write-f32 a off av)
+      (ffi-write-f32 b off bv)
+      (fill-gemm-inputs a b (fx+ i 1) n))))
+
+;; Runs 300 empty dispatches to warm up pool workers before idle-CPU measurement.
+(def- run-empty-burst ((p int) (nt i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 300) 0 (progn (ps-pool-run-empty p nt) (run-empty-burst p nt (fx+ i 1)))))
+
+;; Verifies 256^3 GEMM bitwise 1T vs MT parity and ~0% idle CPU after the spin window.
+(def- test-gemm-and-idle ((check-idle bool) (fails i64)) -> i64 (!io !ffi)
+  (let* ((st (ps-state-alloc))
+         (f0 (chk fails (not (= st 0)) "calloc RtState gemm")))
+    (if (= st 0)
+      f0
+      (let* ((elems 65536)
+             (nbytes (fx* elems 4))
+             (a (c-malloc nbytes))
+             (b (c-malloc nbytes))
+             (c1 (c-calloc elems 4))
+             (c8 (c-calloc elems 4))
+             (alloc-ok (and (not (= a 0)) (not (= b 0)) (not (= c1 0)) (not (= c8 0))))
+             (f1 (chk f0 alloc-ok "alloc GEMM buffers"))
+             (f2 (if alloc-ok
+                   (progn
+                     (fill-gemm-inputs a b 0 elems)
+                     (ps-gemm-ref a b c1 256 256 256)
+                     (let ((fa (chk f1 (fx= (ps-gemm-run st a b c8 256 256 256) 1) "rt_gemm_run ok")))
+                       (chk fa (fx= (c-memcmp c1 c8 nbytes) 0) "GEMM 256^3 MT == 1T bitwise")))
+                   f1))
+             (p (ps-state-pool st))
+             (f3 (if check-idle
+                   (let* ((nt (at (pool-info p) 1))
+                          (_eb (run-empty-burst p nt 0))
+                          (_s1 (ps-sleep-us 5000))
+                          (c0 (ps-now-cpu-ns))
+                          (w0 (ps-now-mono-ns))
+                          (_s2 (ps-sleep-us 200000))
+                          (c1t (ps-now-cpu-ns))
+                          (w1 (ps-now-mono-ns))
+                          (wall-ms (f64/ (f64 (fx- w1 w0)) 1000000.0))
+                          (cpu-ms (f64/ (f64 (fx- c1t c0)) 1000000.0))
+                          (pct (if (f64> wall-ms 0.0) (f64/ (f64* 100.0 cpu-ms) wall-ms) 0.0)))
+                     (print (cat "[pool-stress] idle CPU over " (str wall-ms) " ms: " (str cpu-ms) " ms (" (str pct) "%)"))
+                     (chk f2 (f64< pct 2.0) "idle CPU drops to ~0% after spin window"))
+                   f2)))
+        (c-free a) (c-free b) (c-free c1) (c-free c8)
+        (ps-pool-destroy p) (c-free st) f3))))
+
+;; Parses non-negative integer CLI arg or returns default.
+(def- parse-burst ((av (list str))) -> i64
+  (if (fx> (len av) 1)
+    (let ((v (s/parse-uint (nth 1 av))))
+      (if (or (null v) (fx< v 50)) 50 v))
+    1500))
+
+;; CLI entrypoint supporting --generation-wrap, <burst_iters>, and --no-idle.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (ac (len av)))
+    (if (and (fx= ac 2) (equal (nth 1 av) "--generation-wrap"))
+      (let ((f (test-generation-wrap 0)))
+        (if (fx= f 0)
+          (progn (print "[pool-stress] PASS generation wrap") 0)
+          (progn (c-exit 1) 1)))
+      (let* ((burst (parse-burst av))
+             (check-idle (not (and (fx> ac 2) (equal (nth 2 av) "--no-idle"))))
+             (f1 (test-spin-env-parsing 0))
+             (f2 (test-edge-cases-and-lifecycle f1))
+             (f3 (test-generation-wrap f2))
+             (f4 (test-burst-and-wakeup burst f3))
+             (f5 (test-gemm-and-idle check-idle f4)))
+        (if (fx= f5 0)
+          (progn
+            (print (cat "[pool-stress] PASS m10_ml_pool_stress (burst=" (str burst)
+                        ", spin_us=" (str (ps-spin-us)) ")"))
+            0)
+          (progn
+            (print-err (cat "[pool-stress] FAILED (" (str f5) " failure(s))"))
+            (c-exit 1) 1))))))
