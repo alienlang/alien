@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; examples/db_mobile/playground/build_playground.aln -- Builds the AlienDB Mobile Interactive Web Playground bundle.
-;;; Validates checkout-contained non-symlink sources, compiles profile_full.wasm, profile_seal.wasm,
-;;; playground_core.wasm, and web_codec.wasm into a fresh staging directory, verifies the exact 13-file bundle,
-;;; and atomically replaces --out-dir (refusing symlinks).
+;;; Validates checkout-contained non-symlink sources (including the pg_*.aln core modules), compiles profile_full.wasm,
+;;; profile_seal.wasm, playground_core.wasm, and web_codec.wasm into a fresh staging directory, verifies the exact
+;;; 13-file bundle, and atomically replaces --out-dir (refusing symlinks).
 
 (import cli :as cli)
 (import json :as json)
@@ -57,6 +57,17 @@
     (need (and (stringp rp) (inside-root-p canon-root rp))
           (cat "source escapes checkout root: " src-path))
     rp))
+
+;; Verify every pg_*.aln sibling module in names (imported by playground_core_wasm.aln) is a regular non-symlink
+;; file inside canon-root, returning the number verified.
+(def- verify-core-modules ((canon-root str) (pg-dir str) (names (list str)) (n i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((null names) n)
+    ((and (s/starts-with (car names) "pg_") (s/ends-with (car names) ".aln"))
+     (progn
+       (verify-source-file canon-root (sh/path-join pg-dir (car names)))
+       (verify-core-modules canon-root pg-dir (cdr names) (fx+ n 1))))
+    (t (verify-core-modules canon-root pg-dir (cdr names) n))))
 
 ;; Walk every prefix of absolute path p[pos..n) and reject any existing symlink component.
 (def- reject-symlink-prefix-loop ((p str) (pos i64) (n i64)) -> bool !fs-ro
@@ -306,7 +317,10 @@
                       (let ((r2 (compile-profile canon-root alien-bin stage-dir "seal" gz-bin)))
                         (if (not (fx= (at r2 0) 0))
                           1
-                          (let ((r3 (compile-wasm-module canon-root alien-bin stage-dir
+                          (let* ((pg-dir (sh/path-join canon-root "examples/db_mobile/playground"))
+                                 (_m (need (fx>= (verify-core-modules canon-root pg-dir (sys-readdir pg-dir) 0) 4)
+                                           "missing pg_*.aln playground core modules"))
+                                 (r3 (compile-wasm-module canon-root alien-bin stage-dir
                                                          "playground_core"
                                                          "examples/db_mobile/playground/playground_core_wasm.aln"
                                                          "playground_core.wasm"

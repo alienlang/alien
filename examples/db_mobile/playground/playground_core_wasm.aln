@@ -1,29 +1,16 @@
-;;; examples/db_mobile/playground/playground_core_wasm.aln -- Pure-Alien Wasm32 Core for AlienDB Mobile Playground.
-;;; Compiles to a zero-import wasm32 library (--lib --wasm-strip --wasm-no-eh --wasm-compact) providing deterministic
-;;; catalog corpus generation, 32-dim semantic embeddings, sample ADMC v1 frame synthesis with CRC32C, manifest JSON
-;;; validation, scorecard calculation, byte/latency/hex formatters, text-input validation, PK lane recovery,
-;;; replica seed generation, and median latency statistics.
+;;; examples/db_mobile/playground/playground_core_wasm.aln -- Pure-Alien Wasm32 core for the AlienDB Mobile playground.
+;;; Compiles to a zero-import wasm32 library (--lib --wasm-strip --wasm-no-eh --wasm-compact) whose C-ABI exports
+;;; cover the linear-memory work (32-dim semantic embeddings, sample ADMC v1 frames with CRC32C, hex previews,
+;;; zero-copy text-input validation, and medians) and bridge the pure sibling modules pg_data (catalog, seed, and
+;;; schema JSON, PK lanes, sync policy), pg_fmt (manifest validation), and pg_view (layout and every UI patch).
 
 (import json :as json)
+(import pg_fmt)
+(import pg_data)
+(import pg_view)
 
-;; One flagship catalog document entry.
-(struct FlagshipDoc
-  (title str)
-  (category str)
-  (summary str)
-  (pop i64))
-
-;; Return the playground_core ABI version (2: pg_view_json replaced the v1 scorecard/size-label/seal-ui exports).
-(def pg-version () -> i64 2)
-
-;; Return max JS safe integer (2^53 - 1) for manifest field validation.
-(def- max-safe-int () -> i64 9007199254740991)
-
-;; Write a 16-bit unsigned little-endian integer v to ptr+off.
-(def- write-u16-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
-  (ffi-write-u8 ptr off (fxand v 255))
-  (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
-  0)
+;; Return the playground_core ABI version (3: JSON catalog ops, unbounded embeddings, and no format/UTF-8 exports).
+(def pg-version () -> i64 3)
 
 ;; Write a 32-bit unsigned little-endian integer v to ptr+off.
 (def- write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
@@ -55,206 +42,6 @@
       ((fx= n 0) 0)
       ((ffi-ptr-null? dst) -1)
       (t (progn (ffi-write-bytes dst n s) n)))))
-
-;; Check whether f64 value x is finite (neither NaN nor +/-Inf).
-(def- f64-finite-p ((x f64)) -> bool
-  (and (f64= x x) (f64= (f64- x x) 0.0)))
-
-;; Round finite f64 x using JS Math.round semantics: floor(x + 0.5).
-(def- f64-round-js ((x f64)) -> f64
-  (f64-floor (f64+ x 0.5)))
-
-;; Format signed scaled integer q with 1 decimal place into a string.
-(def- fmt-dec1 ((q i64)) -> str
-  (if (fx< q 0)
-    (cat "-" (fmt-dec1 (fx- 0 q)))
-    (cat (str (fx/ q 10)) "." (str (fxmod q 10)))))
-
-;; Format signed scaled integer q with 2 decimal places (zero-padded) into a string.
-(def- fmt-dec2 ((q i64)) -> str
-  (if (fx< q 0)
-    (cat "-" (fmt-dec2 (fx- 0 q)))
-    (let ((frac (fxmod q 100)))
-      (cat (str (fx/ q 100)) "." (if (fx< frac 10) "0" "") (str frac)))))
-
-;; Exact Dekker TwoProd rounded integer for x * scale (scale in {10, 100, 1000}), matching JS toFixed(1|2|3) bit-for-bit.
-(def- f64-round-scaled ((x f64) (scale f64)) -> i64
-  (if (f64< x 0.0)
-    (fx- 0 (f64-round-scaled (f64- 0.0 x) scale))
-    (let* ((p (f64* x scale))
-           (c (f64* 134217729.0 x))
-           (xh (f64- c (f64- c x)))
-           (xl (f64- x xh))
-           (err (f64+ (f64- (f64* xh scale) p) (f64* xl scale)))
-           (fl (f64-floor p))
-           (frac (f64- p fl))
-           (q (f64->int fl)))
-      (cond
-        ((f64> frac 0.5) (fx+ q 1))
-        ((f64< frac 0.5) q)
-        ((f64< err 0.0) q)
-        (t (fx+ q 1))))))
-
-;; Format byte count as B, KiB (1dp), or MiB (2dp) matching JS formatBytes edge-for-edge.
-(def- format-bytes-str ((raw f64)) -> str
-  (cond
-    ((not (f64= raw raw)) "0 B")
-    ((not (f64-finite-p raw)) (if (f64< raw 0.0) "-Infinity B" "Infinity MiB"))
-    ((f64< raw 1024.0)
-     (if (and (f64= raw (f64-trunc raw)) (f64> raw -1.0e15))
-       (cat (str (f64->int raw)) " B")
-       (cat (f64->str raw) " B")))
-    ((f64< raw 1048576.0)
-     (cat (fmt-dec1 (f64-round-scaled (f64/ raw 1024.0) 10.0)) " KiB"))
-    ((f64< raw 1.0e20)
-     (cat (fmt-dec2 (f64-round-scaled (f64/ raw 1048576.0) 100.0)) " MiB"))
-    (t (cat (f64->str (f64/ raw 1048576.0)) " MiB"))))
-
-;; Format latency in milliseconds as "--", "<n> us", "<2dp> ms", or "<1dp> ms" matching JS edge-for-edge.
-(def- format-latency-str ((ms f64)) -> str
-  (cond
-    ((not (f64-finite-p ms)) "--")
-    ((f64< ms 1.0)
-     (if (f64< ms -1.0e14)
-       (cat (f64->str (f64* ms 1000.0)) " us")
-       (let ((us (f64->int (f64-round-js (f64* ms 1000.0)))))
-         (cat (str us) " us"))))
-    ((f64< ms 10.0)
-     (cat (fmt-dec2 (f64-round-scaled ms 100.0)) " ms"))
-    ((f64< ms 1.0e16)
-     (cat (fmt-dec1 (f64-round-scaled ms 10.0)) " ms"))
-    (t (cat (f64->str ms) " ms"))))
-
-;; Return the 24 flagship catalog entries as FlagshipDoc records.
-(def- flagship-docs () -> (vec FlagshipDoc)
-  (vec
-    (make-flagshipdoc "AlienDB Mobile OPFS Storage Engine" "Storage"
-         "Local-first mobile database with OPFS SyncAccessHandle, dual manifest slots, and CRC32C crash recovery." 995)
-    (make-flagshipdoc "Wasm32 Zero-Import Runtime Core" "Wasm"
-         "Freestanding wasm32 library compiled without Emscripten or host imports for compact browser cold boot." 988)
-    (make-flagshipdoc "ADMC v1 Merkle-Tree CRDT Sync" "Sync"
-         "Cell-level Last-Write-Wins CRDT reconciliation using compact Merkle prefix trees and bounded wire round trips." 984)
-    (make-flagshipdoc "ADME v1 Authenticated Encryption Seal" "Security"
-         "Pay-as-you-go XChaCha20-Poly1305 encryption for offline encrypted sync envelopes via lazy profile_seal.wasm." 980)
-    (make-flagshipdoc "HNSW 32-Dim Cosine Vector Sidecar" "Vector"
-         "Fast semantic vector index using Hierarchical Navigable Small World ANN graph and ADMV snapshots." 976)
-    (make-flagshipdoc "Instant Keystroke BM25 Prefix Index" "Search"
-         "Sub-millisecond pref12 prefix index fused with BM25 term scoring and popularity tie-breaking." 972)
-    (make-flagshipdoc "Hybrid BM25 + Vector Reciprocal Rank Fusion" "Vector"
-         "Combines exact lexical BM25 hits and fast semantic vector index neighbors via RRF in one Wasm call." 968)
-    (make-flagshipdoc "Offline-First Local Sync Group Replicas" "Sync"
-         "Multi-replica mobile notes support offline encrypted sync and converge deterministically after edits." 964)
-    (make-flagshipdoc "AlienDB Local Profile Size Diet" "Wasm"
-         "Compact wasm opfs storage profile ships dramatically smaller than sql.js while keeping WAL durability." 960)
-    (make-flagshipdoc "Tamper-Evident Manifest Generation Fence" "Security"
-         "Monotonic manifestGeneration anti-rollback guard rejects stale or tampered encrypted manifests fail-closed." 956)
-    (make-flagshipdoc "AlienDB Web Worker Slot Admission" "Runtime"
-         "Strict 4-slot per-worker admission controller with 256 MiB memory cap and trap drain isolation." 952)
-    (make-flagshipdoc "Zero-Copy ADMQ/ADMR Exchange Buffers" "Wasm"
-         "Two fixed linear-memory exchange buffers prevent heap fragmentation across thousands of queries." 948)
-    (make-flagshipdoc "Encrypted Sync Keyring Rotation Guide" "Security"
-         "Separate DEK at rest and sync group key ensure domain-separated authenticated encryption." 944)
-    (make-flagshipdoc "Vector Quantization and Recall Tuning" "Vector"
-         "Configure efSearch and shard promotion thresholds for high-recall mobile semantic search." 940)
-    (make-flagshipdoc "Mobile Safari iOS OPFS Persistence" "Mobile"
-         "Adaptive storage negotiation runs OPFS SyncAccessHandle in Dedicated Workers with safe fallback." 936)
-    (make-flagshipdoc "Streaming Live Query Subscriptions" "Query"
-         "AsyncIterable live queries emit incremental updates automatically when matching tables commit." 932)
-    (make-flagshipdoc "Write-Ahead Log Torn-Tail Repair" "Storage"
-         "Power-safe log replay detects partial frames with CRC32C and rolls back cleanly without corruption." 928)
-    (make-flagshipdoc "Deterministic Sync Conflict Resolution" "Sync"
-         "Hybrid Logical Clock timestamps and replica IDs break concurrent cell edit ties deterministically." 924)
-    (make-flagshipdoc "Fast Prefix Autocomplete for 10k Docs" "Search"
-         "Incremental search delta flushes compact immutable segments for instant mobile typeahead." 920)
-    (make-flagshipdoc "Lean Wasm32 Strip & Compact Flags" "Wasm"
-         "Native compiler --wasm-strip --wasm-compact --wasm-no-eh flags eliminate debug section bloat." 916)
-    (make-flagshipdoc "Vector Filtered ANN with Allowed PKs" "Vector"
-         "Pre-filter HNSW candidate sets using relational predicates or BM25 document subsets." 912)
-    (make-flagshipdoc "Authenticated ADME Log Frame Encryption" "Security"
-         "Per-log 24-byte CSPRNG salt and frame LSN nonces protect every appended WAL record." 908)
-    (make-flagshipdoc "Cross-Platform Mobile Schema Validation" "Storage"
-         "Strict i61 integer range checks, maxBytes bounds, and nullable constraints enforced at write time." 904)
-    (make-flagshipdoc "Adaptive Durability Modes: Full, Normal, None" "Storage"
-         "Choose power-safe flush semantics or ultra-fast ephemeral scratch databases per workload." 900)))
-
-;; Return the 16 deterministic corpus title prefixes.
-(def- corpus-prefixes () -> (vec str)
-  (vec "AlienDB" "Wasm32" "OPFS" "Merkle" "HNSW" "BM25" "ADME" "ADMC"
-       "Local-First" "Edge" "Mobile" "Zero-Copy" "Offline" "Encrypted" "Hybrid" "Vector"))
-
-;; Return the 16 deterministic corpus topic suffixes.
-(def- corpus-topics () -> (vec str)
-  (vec "Sync Engine" "Prefix Search" "Vector Index" "Sealed Vault" "WAL Recovery"
-       "CRDT Replica" "Wasm Kernel" "Query Planner" "Storage Segment" "Keyring Manager"
-       "Embedding Store" "Manifest Guard" "Worker Pool" "Compact Codec" "Cache Layer" "Schema Engine"))
-
-;; Return the 8 deterministic corpus categories.
-(def- corpus-categories () -> (vec str)
-  (vec "Storage" "Wasm" "Sync" "Security" "Vector" "Search" "Query" "Mobile"))
-
-;; Return the 6 deterministic corpus summary blurbs.
-(def- corpus-blurbs () -> (vec str)
-  (vec "Optimized for low-latency mobile keystrokes with bounded heap usage and zero external dependencies."
-       "Supports deterministic offline writes, compact binary wire framing, and fast Merkle tree convergence."
-       "Combines 32-dim cosine vector embeddings with BM25 lexical scoring for accurate hybrid search."
-       "Protected by XChaCha20-Poly1305 authenticated encryption and monotonic manifest anti-rollback checks."
-       "Runs inside a freestanding Wasm32 Web Worker backed by OPFS SyncAccessHandle or in-memory fallback."
-       "Built for 10k-document mobile catalogs with instant prefix matching and predictable tail latency."))
-
-;; Write one packed catalog record at out+off; returns new offset or -1 if it would exceed cap.
-(def- pack-one-doc ((out int) (off i64) (cap i64) (idx i64) (title str) (cat-s str) (sum-s str) (pop i64)) -> i64 !ffi
-  (let* ((tl (len title))
-         (cl (len cat-s))
-         (sl (len sum-s))
-         (need (fx+ 14 (fx+ tl (fx+ cl sl)))))
-    (if (fx> (fx+ off need) cap)
-      -1
-      (progn
-        (write-u32-le! out off idx)
-        (write-u32-le! out (fx+ off 4) pop)
-        (write-u16-le! out (fx+ off 8) tl)
-        (write-u16-le! out (fx+ off 10) cl)
-        (write-u16-le! out (fx+ off 12) sl)
-        (let* ((p1 (fx+ off 14))
-               (p2 (fx+ p1 tl))
-               (p3 (fx+ p2 cl)))
-          (if (fx> tl 0) (ffi-write-bytes (ffi-ptr-add out p1) tl title) nil)
-          (if (fx> cl 0) (ffi-write-bytes (ffi-ptr-add out p2) cl cat-s) nil)
-          (if (fx> sl 0) (ffi-write-bytes (ffi-ptr-add out p3) sl sum-s) nil)
-          (fx+ p3 sl))))))
-
-;; Pack deterministic catalog documents into out[4..cap) starting at idx, returning final offset and count via out[0..4).
-(def- pack-docs-loop ((out int) (off i64) (cap i64) (idx i64) (rem i64) (written i64)
-                      (fl (vec FlagshipDoc)) (pf (vec str)) (tp (vec str)) (ct (vec str)) (bl (vec str))) -> i64 !ffi
-  (if (fx<= rem 0)
-    (progn (write-u32-le! out 0 written) off)
-    (let ((nxt
-            (if (fx< idx 24)
-              (let ((d (at fl idx)))
-                (pack-one-doc out off cap idx (flagshipdoc-title d) (flagshipdoc-category d)
-                              (flagshipdoc-summary d) (flagshipdoc-pop d)))
-              (let* ((p (at pf (fxmod (fx* idx 7) 16)))
-                     (t0 (at tp (fxmod (fx+ (fx* idx 11) (fx/ idx 16)) 16)))
-                     (c0 (at ct (fxmod (fx* idx 5) 8)))
-                     (b0 (at bl (fxmod (fx* idx 3) 6)))
-                     (rev (fx+ (fxmod idx 97) 1))
-                     (id1 (str (fx+ idx 1)))
-                     (title (cat p " " t0 " #" id1 " (v" (str rev) ")"))
-                     (summary (cat b0 " Profile tag: " (bytes-ascii-downcase p) " "
-                                   (bytes-ascii-downcase c0) " note-" id1 "."))
-                     (pop (fx- 900 (fxmod idx 850))))
-                (pack-one-doc out off cap idx title c0 summary pop)))))
-      (if (fx< nxt 0)
-        (if (fx= written 0) -1 (progn (write-u32-le! out 0 written) off))
-        (pack-docs-loop out nxt cap (fx+ idx 1) (fx- rem 1) (fx+ written 1) fl pf tp ct bl)))))
-
-;; Exported: generate up to count deterministic catalog docs from start-idx into packed binary out[0..cap).
-(def pg-catalog-doc-batch ((start-idx i64) (count i64) (out int) (cap i64)) -> i64 !ffi
-  (cond
-    ((or (ffi-ptr-null? out) (fx< cap 4) (fx< start-idx 0) (fx< count 0) (fx> count 100000)) -1)
-    ((fx= count 0) (progn (write-u32-le! out 0 0) 4))
-    (t (pack-docs-loop out 4 cap start-idx count 0
-                       (flagship-docs) (corpus-prefixes) (corpus-topics) (corpus-categories) (corpus-blurbs)))))
 
 ;; Return the 8 semantic concept keyword groups for 32-dim text embedding.
 (def- concept-groups () -> (vec (vec str))
@@ -358,60 +145,11 @@
       (ffi-write-f64 out (fx* i 8) val)
       (write-norm-vec32! acc inv zero-fallback out (fx+ i 1)))))
 
-;; Copy 32 f64 values from acc-ptr into !f64-vec v.
-(def- read-acc32! ((v !f64-vec) (acc-ptr int) (i i64)) -> !f64-vec !ffi
-  (if (fx>= i 32)
-    v
-    (read-acc32! (f64-vec-set v i (ffi-read-f64 acc-ptr (fx* i 8))) acc-ptr (fx+ i 1))))
-
-;; Write 32 raw f64 accumulator lanes from v into acc-ptr[0..256).
-(def- write-raw-vec32! ((v f64-vec) (acc-ptr int) (i i64)) -> i64 !ffi
-  (if (fx>= i 32)
-    256
-    (progn
-      (ffi-write-f64 acc-ptr (fx* i 8) (f64-vec-ref v i))
-      (write-raw-vec32! v acc-ptr (fx+ i 1)))))
-
-;; Exported: stream chunk in-ptr[0..in-len) into 276-byte accumulator acc-ptr (256B f64s + 20B token state).
-(def pg-embed-acc-chunk ((acc-ptr int) (in-ptr int) (in-len i64)) -> i64 !ffi
-  (cond
-    ((or (ffi-ptr-null? acc-ptr) (fx< in-len 0) (fx> in-len 131072)) -1)
-    ((fx= in-len 0) 256)
-    ((ffi-ptr-null? in-ptr) -1)
-    (t
-     (let* ((st-ptr (ffi-ptr-add acc-ptr 256))
-            (in-tok (ffi-read-u8 st-ptr 0))
-            (tok-len (ffi-read-u8 st-ptr 1))
-            (prev1 (ffi-read-u8 st-ptr 2))
-            (prev2 (ffi-read-u8 st-ptr 3))
-            ((v0 !f64-vec) (read-acc32! (f64-vec-make 32 0.0) acc-ptr 0))
-            (v1 (embed-stream-loop! v0 in-ptr 0 in-len st-ptr in-tok tok-len prev1 prev2 (concept-groups))))
-       (write-raw-vec32! v1 acc-ptr 0)))))
-
-;; Exported: flush any open token in 276-byte acc-ptr, L2-normalize, and write 32 f64 lanes into out[0..256).
-(def pg-embed-acc-finish ((acc-ptr int) (out int) (out-cap i64)) -> i64 !ffi
-  (if (or (ffi-ptr-null? acc-ptr) (ffi-ptr-null? out) (fx< out-cap 256))
-    -1
-    (let* ((st-ptr (ffi-ptr-add acc-ptr 256))
-           (in-tok (ffi-read-u8 st-ptr 0))
-           (tok-len (ffi-read-u8 st-ptr 1))
-           (prev1 (ffi-read-u8 st-ptr 2))
-           (prev2 (ffi-read-u8 st-ptr 3))
-           ((v0 !f64-vec) (read-acc32! (f64-vec-make 32 0.0) acc-ptr 0))
-           (v1 (if (fx= in-tok 1)
-                 (progn
-                   (ffi-write-u8 st-ptr 0 0)
-                   (flush-stream-tok! v0 (ffi-ptr-add st-ptr 4) tok-len prev1 prev2 (concept-groups)))
-                 v0))
-           (nsq (f64-vec-dot v1 v1))
-           (zfb (f64< nsq 1.0e-12))
-           (inv (if zfb 1.0 (f64/ 1.0 (f64sqrt nsq)))))
-      (write-norm-vec32! v1 inv zfb out 0))))
-
-;; Exported: compute deterministic 32-dim L2-normalized semantic embedding into 256-byte f64 buffer out.
+;; Exported: compute the deterministic 32-dim L2-normalized embedding of in-ptr[0..in-len) (any length, streamed
+;; with O(1) tokenizer state kept in out[0..20)) into the 256-byte f64 buffer out.
 (def pg-embed-text32 ((in-ptr int) (in-len i64) (out int) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (ffi-ptr-null? out) (fx< out-cap 256) (fx< in-len 0) (fx> in-len 131072)) -1)
+    ((or (ffi-ptr-null? out) (fx< out-cap 256) (fx< in-len 0)) -1)
     ((and (fx> in-len 0) (ffi-ptr-null? in-ptr)) -1)
     (t
      (let* ((grps (concept-groups))
@@ -457,14 +195,6 @@
       (write-u64-le! out 56 1)
       (write-u32-le! out 64 (ffi-crc32c out 64))
       68)))
-
-;; Exported: format byte count bytes as B / KiB / MiB into out[0..cap).
-(def pg-format-bytes ((bytes f64) (out int) (cap i64)) -> i64 !ffi
-  (write-str-fit out cap (format-bytes-str bytes)))
-
-;; Exported: format latency in milliseconds as "--" / us / ms into out[0..cap).
-(def pg-format-latency ((ms f64) (out int) (cap i64)) -> i64 !ffi
-  (write-str-fit out cap (format-latency-str ms)))
 
 ;; Push one lowercase hex byte (2 chars) into !strbuf sb.
 (def- push-hex-byte! ((sb !strbuf) (b i64)) -> !strbuf
@@ -526,47 +256,6 @@
                             s1)))
        (write-str-fit out cap (strbuf-to-str s2))))))
 
-;; Check whether byte c is lowercase hex [0-9a-f].
-(def- lower-hex-byte-p ((c i64)) -> bool
-  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
-
-;; Verify s[i..n) consists solely of lowercase hex digits.
-(def- lower-hex-loop ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((lower-hex-byte-p (byte s i)) (lower-hex-loop s (fx+ i 1) n))
-    (t nil)))
-
-;; Check whether v is a 64-character lowercase hex SHA-256 string.
-(def- (valid-sha256-p a) ((v a)) -> bool
-  (and (stringp v) (fx= (len v) 64) (lower-hex-loop v 0 64)))
-
-;; Check whether v is a positive safe integer in [1, 2^53 - 1].
-(def- (pos-safe-int-p a) ((v a)) -> bool
-  (and (fixnump v) (fx> v 0) (fx<= v (max-safe-int))))
-
-;; Validate one manifest.modules entry against its expected filename.
-(def- (valid-module-entry-p a) ((mods a) (key str) (fname str)) -> bool
-  (if (not (and (mapp mods) (has mods key)))
-    nil
-    (let ((m (get mods key)))
-      (and (mapp m)
-           (has m "file") (equal (get m "file") fname)
-           (has m "bytes") (pos-safe-int-p (get m "bytes"))
-           (has m "sha256") (valid-sha256-p (get m "sha256"))
-           (or (not (has m "gzip9_bytes")) (pos-safe-int-p (get m "gzip9_bytes")))))))
-
-;; Validate parsed playground_manifest.json document map.
-(def- (valid-manifest-doc-p a) ((doc a)) -> bool
-  (and (mapp doc)
-       (has doc "schema") (equal (get doc "schema") "alien.db_mobile.playground.v1")
-       (has doc "modules") (mapp (get doc "modules"))
-       (has doc "assets") (mapp (get doc "assets"))
-       (valid-module-entry-p (get doc "modules") "profile_full" "profile_full.wasm")
-       (valid-module-entry-p (get doc "modules") "profile_seal" "profile_seal.wasm")
-       (valid-module-entry-p (get doc "modules") "playground_core" "playground_core.wasm")
-       (or (not (has doc "scorecard")) (mapp (get doc "scorecard")))))
-
 ;; Exported: validate playground_manifest.json UTF-8 bytes; returns 1 if valid, 0 if invalid, -1 on FFI error.
 (def pg-validate-manifest ((in-ptr int) (in-len i64)) -> i64 !ffi
   (let ((raw (read-str-bounded in-ptr in-len 131072)))
@@ -574,23 +263,6 @@
       -1
       (let ((pr (json/parse raw)))
         (if (and (car pr) (valid-manifest-doc-p (cdr pr))) 1 0)))))
-
-;; Extract positive safe integer from map m at key k, or -1 if absent/invalid.
-(def- (map-pos-int a) ((m a) (k str)) -> i64
-  (if (and (mapp m) (has m k) (pos-safe-int-p (get m k)))
-    (json/get-int m k -1)
-    -1))
-
-;; Pick first positive safe integer from a, then fallback b, else -1.
-(def- first-pos ((a i64) (b i64)) -> i64
-  (cond
-    ((fx> a 0) a)
-    ((fx> b 0) b)
-    (t -1)))
-
-;; Return maximum of two i64 values.
-(def- max-i64 ((a i64) (b i64)) -> i64
-  (if (fx> a b) a b))
 
 ;; Return byte length of an ECMAScript Unicode whitespace sequence in linear memory ptr[i..n), or 0.
 (def- unicode-ws-len-ptr ((ptr int) (i i64) (n i64)) -> i64 !ffi
@@ -660,11 +332,9 @@
 
 ;; Exported: validate and normalize text inputs (0=note title, 1=note body, 2=edit body, 3=seal secret)
 ;; directly over linear memory (zero Alien heap copy of plaintext secrets).
-(def pg-validate-text-input ((kind i64) (in-ptr int) (in-len i64) (orig-len i64) (out int) (cap i64)) -> i64 !ffi
+(def pg-validate-text-input ((kind i64) (in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
   (cond
-    ((or (ffi-ptr-null? out) (fx< cap 64) (fx< orig-len 0) (fx< in-len 0) (fx> in-len 131072)) -1)
-    ((and (fx= in-len 0) (fx> orig-len 256) (or (fx= kind 0) (fx> orig-len 512)))
-     (write-oversize-err kind orig-len out cap))
+    ((or (ffi-ptr-null? out) (fx< cap 64) (fx< in-len 0) (fx> in-len 16777216)) -1)
     ((and (fx> in-len 0) (ffi-ptr-null? in-ptr)) -1)
     ((and (fx> in-len 0) (not (utf8-valid-loop in-ptr 0 in-len))) -1)
     ((fx= kind 3)
@@ -687,135 +357,6 @@
          (t
           (if (fx> tlen 512) (write-oversize-err 2 tlen out cap) (copy-slice-fit! in-ptr lo hi out cap))))))
     (t -1)))
-
-;; Exported: compute next even parity-lane PK for Replica A >= 100, failing closed (-1) if i61 lanes would overflow.
-(def pg-recover-pk-lane-a ((max-pk int)) -> int
-  (cond
-    ((not (fixnump max-pk)) -1)
-    ((fx>= max-pk 1152921504606846974) -1)
-    (t (let ((m (if (fx> max-pk 98) max-pk 98)))
-         (if (fx= (fxmod m 2) 0) (fx+ m 2) (fx+ m 1))))))
-
-;; Exported: compute bounded per-pass sync round budget in [1, min(round-budget, max-rounds - rounds)].
-(def pg-sync-next-budget ((round-budget i64) (max-rounds i64) (rounds i64)) -> i64
-  (let* ((rem (fx- max-rounds rounds))
-         (m (if (fx< round-budget rem) round-budget rem)))
-    (if (fx< m 1) 1 m)))
-
-;; Swap elements i and j in !f64-vec v.
-(def- f64-swap! ((v !f64-vec) (i i64) (j i64)) -> !f64-vec
-  (let* ((a (f64-vec-ref v i))
-         (b (f64-vec-ref v j))
-         ((v1 !f64-vec) (f64-vec-set v i b)))
-    (f64-vec-set v1 j a)))
-
-;; Shift element key left in insertion sort over v[lo..j].
-(def- ins-shift! ((v !f64-vec) (lo i64) (j i64) (key f64)) -> !f64-vec
-  (if (and (fx>= j lo) (f64> (f64-vec-ref v j) key))
-    (ins-shift! (f64-vec-set v (fx+ j 1) (f64-vec-ref v j)) lo (fx- j 1) key)
-    (f64-vec-set v (fx+ j 1) key)))
-
-;; Insertion-sort small subrange v[lo..hi] in ascending order in-place.
-(def- ins-sort-loop! ((v !f64-vec) (lo i64) (i i64) (hi i64)) -> !f64-vec
-  (if (fx> i hi)
-    v
-    (let* ((key (f64-vec-ref v i))
-           ((v1 !f64-vec) (ins-shift! v lo (fx- i 1) key)))
-      (ins-sort-loop! v1 lo (fx+ i 1) hi))))
-
-;; Sort each 5-element group in v[s..hi] and move its median into v[dest..].
-(def- bfprt-groups! ((v !f64-vec) (s i64) (hi i64) (dest i64)) -> !f64-vec
-  (if (fx> s hi)
-    v
-    (let* ((e (if (fx< (fx+ s 4) hi) (fx+ s 4) hi))
-           ((v1 !f64-vec) (ins-sort-loop! v s (fx+ s 1) e))
-           (m (fx+ s (fx/ (fx- e s) 2)))
-           ((v2 !f64-vec) (f64-swap! v1 dest m)))
-      (bfprt-groups! v2 (fx+ s 5) hi (fx+ dest 1)))))
-
-;; 3-way Dutch National Flag partition around BFPRT pivot piv and tail-recurse on order statistic k.
-(def- bfprt-part! ((v !f64-vec) (lo i64) (hi i64) (lt i64) (i i64) (gt i64) (piv f64) (k i64)) -> !f64-vec
-  (if (fx> i gt)
-    (cond
-      ((fx< k lt) (bfprt-select! v lo (fx- lt 1) k))
-      ((fx> k gt) (bfprt-select! v (fx+ gt 1) hi k))
-      (t v))
-    (let ((x (f64-vec-ref v i)))
-      (cond
-        ((f64< x piv) (bfprt-part! (f64-swap! v lt i) lo hi (fx+ lt 1) (fx+ i 1) gt piv k))
-        ((f64> x piv) (bfprt-part! (f64-swap! v i gt) lo hi lt i (fx- gt 1) piv k))
-        (t (bfprt-part! v lo hi lt (fx+ i 1) gt piv k))))))
-
-;; Guaranteed worst-case O(N) BFPRT median-of-medians selection placing the k-th order statistic at v[k].
-(def- bfprt-select! ((v !f64-vec) (lo i64) (hi i64) (k i64)) -> !f64-vec
-  (if (fx<= (fx- hi lo) 16)
-    (ins-sort-loop! v lo (fx+ lo 1) hi)
-    (let* ((num-g (fx+ (fx/ (fx- hi lo) 5) 1))
-           ((v1 !f64-vec) (bfprt-groups! v lo hi lo))
-           (m-hi (fx- (fx+ lo num-g) 1))
-           (m-idx (fx+ lo (fx/ num-g 2)))
-           ((v2 !f64-vec) (bfprt-select! v1 lo m-hi m-idx))
-           (piv (f64-vec-ref v2 m-idx)))
-      (bfprt-part! v2 lo hi lo lo hi piv k))))
-
-;; Check whether any of count f64 values at in-ptr is NaN.
-(def- has-nan-f64-p ((in-ptr int) (i i64) (n i64)) -> bool !ffi
-  (if (fx>= i n)
-    nil
-    (let ((x (ffi-read-f64 in-ptr (fx* i 8))))
-      (if (not (f64= x x)) t (has-nan-f64-p in-ptr (fx+ i 1) n)))))
-
-;; Copy count finite/non-NaN f64 values from in-ptr into !f64-vec v.
-(def- read-f64-loop! ((v !f64-vec) (in-ptr int) (i i64) (n i64)) -> !f64-vec !ffi
-  (if (fx>= i n)
-    v
-    (let (((v1 !f64-vec) (f64-vec-set v i (ffi-read-f64 in-ptr (fx* i 8)))))
-      (read-f64-loop! v1 in-ptr (fx+ i 1) n))))
-
-;; Exported: compute upper-median of count IEEE-754 f64 values in guaranteed worst-case O(N) via BFPRT; NaN on error.
-(def pg-median-f64 ((in-ptr int) (count i64)) -> f64 !ffi
-  (cond
-    ((or (ffi-ptr-null? in-ptr) (fx<= count 0) (fx> count 4096)) (f64/ 0.0 0.0))
-    ((has-nan-f64-p in-ptr 0 count) (f64/ 0.0 0.0))
-    (t
-     (let* (((v0 !f64-vec) (f64-vec-make count 0.0))
-            ((v1 !f64-vec) (read-f64-loop! v0 in-ptr 0 count))
-            ((vs !f64-vec) (bfprt-select! v1 0 (fx- count 1) (fx/ count 2))))
-       (f64-vec-ref vs (fx/ count 2))))))
-
-;; Exported: emit deterministic initial seed note rows JSON for Replica A (which=0) or Replica B (which=1).
-(def pg-replica-seeds-json ((which i64) (out int) (cap i64)) -> i64 !ffi
-  (cond
-    ((or (ffi-ptr-null? out) (fx< cap 32)) -1)
-    ((fx= which 0)
-     (write-str-fit out cap
-       "[{\"pk\":1,\"title\":\"Architecture Checklist\",\"body\":\"OPFS + Wasm32 + Merkle CRDT\",\"author\":\"Shared\"},{\"pk\":2,\"title\":\"Flight Note (Offline A)\",\"body\":\"Drafted on iPhone in airplane mode\",\"author\":\"Replica A\"}]"))
-    ((fx= which 1)
-     (write-str-fit out cap
-       "[{\"pk\":1,\"title\":\"Architecture Checklist\",\"body\":\"OPFS + Wasm32 + Merkle CRDT\",\"author\":\"Shared\"},{\"pk\":3,\"title\":\"Bench Targets (Offline B)\",\"body\":\"Sub-ms BM25 + 32-dim HNSW RRF\",\"author\":\"Replica B\"}]"))
-    (t -1)))
-
-;; Exported: emit table schema JSON for catalog (0), notes sync (1), or sealed secrets (2).
-(def pg-schema-json ((which i64) (out int) (cap i64)) -> i64 !ffi
-  (cond
-    ((or (ffi-ptr-null? out) (fx< cap 64)) -1)
-    ((fx= which 0)
-     (write-str-fit out cap
-       "[{\"id\":1,\"name\":\"catalog\",\"version\":1,\"pkColumn\":\"id\",\"syncGranularity\":\"local\",\"columns\":[{\"id\":1,\"name\":\"id\",\"type\":\"i64\",\"nullable\":false},{\"id\":2,\"name\":\"title\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":256},{\"id\":3,\"name\":\"category\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":64},{\"id\":4,\"name\":\"summary\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":512},{\"id\":5,\"name\":\"popularity\",\"type\":\"i64\",\"nullable\":false}]}]"))
-    ((fx= which 1)
-     (write-str-fit out cap
-       "[{\"id\":1,\"name\":\"notes\",\"version\":1,\"pkColumn\":\"id\",\"syncGranularity\":\"cell\",\"columns\":[{\"id\":1,\"name\":\"id\",\"type\":\"i64\",\"nullable\":false},{\"id\":2,\"name\":\"title\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":256},{\"id\":3,\"name\":\"body\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":512},{\"id\":4,\"name\":\"author\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":64}]}]"))
-    ((fx= which 2)
-     (write-str-fit out cap
-       "[{\"id\":1,\"name\":\"secrets\",\"version\":1,\"pkColumn\":\"id\",\"syncGranularity\":\"local\",\"columns\":[{\"id\":1,\"name\":\"id\",\"type\":\"i64\",\"nullable\":false},{\"id\":2,\"name\":\"secret\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":512},{\"id\":3,\"name\":\"revision\",\"type\":\"i64\",\"nullable\":false}]}]"))
-    (t -1)))
-
-;; Exported: classify sync outcome code (0=diverged, 1=converged, 2=paused) from paused, step-kind, and rows-equal.
-(def pg-sync-status-code ((paused i64) (step-kind i64) (rows-equal i64)) -> i64
-  (cond
-    ((not (fx= paused 0)) 2)
-    ((and (fx= step-kind 2) (not (fx= rows-equal 0))) 1)
-    (t 0)))
 
 ;; Check whether byte b is a UTF-8 continuation byte (0x80..0xBF).
 (def- utf8-cont-p ((b i64)) -> bool
@@ -858,693 +399,7 @@
                nil))))
         (t nil)))))
 
-;; Exported: strictly validate RFC 3629 UTF-8 bytes at in-ptr[0..in-len) and return byte length, or -1 if invalid.
-(def pg-utf8-byte-len ((in-ptr int) (in-len i64)) -> i64 !ffi
-  (cond
-    ((or (fx< in-len 0) (fx> in-len 1048576)) -1)
-    ((fx= in-len 0) 0)
-    ((ffi-ptr-null? in-ptr) -1)
-    ((utf8-valid-loop in-ptr 0 in-len) in-len)
-    (t -1)))
-
-;; Return IEEE-754 NaN for absent or non-numeric JSON view fields.
-(def- f64-nan () -> f64
-  (f64/ 0.0 0.0))
-
-;; Render a parsed JSON scalar as display text (strings verbatim, integers in decimal, floats via f64->str).
-(def- (jdisp a) ((v a)) -> str
-  (cond
-    ((stringp v) v)
-    ((fixnump v) (str v))
-    ((f64p v) (f64->str v))
-    ((numberp v) (str v))
-    (t "")))
-
-;; Read field k of JSON object m as display text, or "" when absent or null.
-(def- (jstr a) ((m a) (k str)) -> str
-  (if (and (mapp m) (has m k)) (jdisp (get m k)) ""))
-
-;; Read numeric field k of JSON object m as f64, or NaN when absent, null, or non-numeric.
-(def- (jnum a) ((m a) (k str)) -> f64
-  (if (and (mapp m) (has m k))
-    (let ((v (get m k)))
-      (cond
-        ((fixnump v) (f64 v))
-        ((f64p v) v)
-        (t (f64-nan))))
-    (f64-nan)))
-
-;; Read fixnum field k of JSON object m, or dflt when absent or not an integer.
-(def- (jint a) ((m a) (k str) (dflt i64)) -> i64
-  (if (mapp m) (json/get-int m k dflt) dflt))
-
-;; Check whether field k of JSON object m is JSON true.
-(def- (jtrue a) ((m a) (k str)) -> bool
-  (and (mapp m) (has m k) (json/json-true-p (get m k))))
-
-;; Return the element count of JSON array field k of m, or 0 when absent or not an array.
-(def- (jlen a) ((m a) (k str)) -> i64
-  (if (and (mapp m) (has m k) (vecp (get m k))) (len (get m k)) 0))
-
-;; Format scaled non-negative integer q with 3 zero-padded decimal places.
-(def- fmt-dec3 ((q i64)) -> str
-  (cat (str (fx/ q 1000)) "." (pad3 (fxmod q 1000))))
-
-;; Zero-pad a value r in [0, 999] to exactly 3 decimal digits.
-(def- pad3 ((r i64)) -> str
-  (cat (cond ((fx< r 10) "00") ((fx< r 100) "0") (t "")) (str r)))
-
-;; Format f64 x with 3 decimals matching JS Number.prototype.toFixed(3) exactly for |x| < 1e12.
-(def- fixed3-str ((x f64)) -> str
-  (cond
-    ((not (f64= x x)) "NaN")
-    ((not (f64-finite-p x)) (if (f64< x 0.0) "-Infinity" "Infinity"))
-    ((f64< x 0.0) (cat "-" (fixed3-str (f64- 0.0 x))))
-    ((not (f64< x 1.0e12)) (f64->str x))
-    (t (fmt-dec3 (f64-round-scaled x 1000.0)))))
-
-;; Format integer n with en-US thousands separators (JS toLocaleString parity for document counts).
-;; Negative values split off the low 3 digits before negating, so the minimum i61 fixnum never overflows; the
-;; remainder fix-up is correct whether fx/ floors (as measured on wasm32: -1234 / 1000 = -2) or truncates.
-(def- group3 ((n i64)) -> str
-  (cond
-    ((fx< n 0)
-     (let* ((q (fx/ n 1000))
-            (r0 (fx- n (fx* q 1000)))
-            (hi (if (fx> r0 0) (fx- (fx- 0 q) 1) (fx- 0 q)))
-            (lo (if (fx> r0 0) (fx- 1000 r0) (fx- 0 r0))))
-       (if (fx= hi 0) (cat "-" (str lo)) (cat "-" (group3 hi) "," (pad3 lo)))))
-    ((fx< n 1000) (str n))
-    (t (cat (group3 (fx/ n 1000)) "," (pad3 (fxmod n 1000))))))
-
-;; Quote s as a JSON string literal.
-(def- jq ((s str)) -> str
-  (json/quote-str s))
-
-;; Serialize one "key":"text" JSON object member.
-(def- kt ((k str) (v str)) -> str
-  (cat (jq k) ":" (jq v)))
-
-;; Serialize one "key":true|false JSON object member.
-(def- kb ((k str) (v bool)) -> str
-  (cat (jq k) ":" (if v "true" "false")))
-
-;; Serialize one "key":[nodes] JSON object member from pre-joined render-node JSON.
-(def- kn ((k str) (nodes str)) -> str
-  (cat (jq k) ":[" nodes "]"))
-
-;; Append non-empty strings xs separated by commas into !strbuf sb in O(total) time.
-(def- join-loop! ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
-  (cond
-    ((null xs) sb)
-    ((equal (car xs) "") (join-loop! sb (cdr xs) first))
-    (t (join-loop! (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) (car xs)) (cdr xs) nil))))
-
-;; Join non-empty strings xs with commas.
-(def- join-c ((xs (list str))) -> str
-  (strbuf-to-str (join-loop! (strbuf-new 256) xs t)))
-
-;; Serialize one patch section "key":{members}, or "" when ms is empty.
-(def- sec ((k str) (ms (list str))) -> str
-  (if (null ms) "" (cat (jq k) ":{" (join-c ms) "}")))
-
-;; Assemble a UI patch object from member lists: text, class, hidden, disabled, checked, title, and child nodes.
-(def- view-json ((tx (list str)) (cl (list str)) (hd (list str)) (ds (list str))
-                 (ck (list str)) (ti (list str)) (nd (list str))) -> str
-  (cat "{" (join-c (list (sec "t" tx) (sec "c" cl) (sec "h" hd) (sec "d" ds) (sec "k" ck) (sec "ti" ti) (sec "n" nd)))
-       "}"))
-
-;; Serialize a text leaf render node {g, c, t}; the class is omitted when cls is empty.
-(def- vleaf ((tag str) (cls str) (txt str)) -> str
-  (cat "{\"g\":" (jq tag) (if (equal cls "") "" (cat ",\"c\":" (jq cls))) ",\"t\":" (jq txt) "}"))
-
-;; Serialize a container render node {g, c, k} around pre-joined child node JSON kids.
-(def- vbox ((tag str) (cls str) (kids str)) -> str
-  (cat "{\"g\":" (jq tag) (if (equal cls "") "" (cat ",\"c\":" (jq cls))) ",\"k\":[" kids "]}"))
-
-;; Format one telemetry slot: "--" when absent, skipped when null, else the formatted latency.
-(def- (tm-member a) ((tm a) (k str) (id str)) -> str
-  (cond
-    ((not (and (mapp tm) (has tm k))) (kt id "--"))
-    ((json/json-null-p (get tm k)) "")
-    (t (kt id (format-latency-str (jnum tm k))))))
-
-;; Build telemetry text members (last latency plus 6 panel timings) when m carries a "tm" timings object.
-(def- (tel-members a) ((m a)) -> (list str)
-  (if (not (and (mapp m) (has m "tm") (mapp (get m "tm"))))
-    nil
-    (let ((tm (get m "tm")))
-      (list (kt "t-last-latency" (format-latency-str (jnum m "last")))
-            (tm-member tm "bootMs" "m-boot") (tm-member tm "bm25Ms" "m-bm25") (tm-member tm "vecMs" "m-vec")
-            (tm-member tm "rrfMs" "m-rrf") (tm-member tm "syncMs" "m-sync") (tm-member tm "sealMs" "m-seal")))))
-
-;; Serialize one search hit as a result-item node with a label-prefixed 3-decimal score.
-(def- (hit-node a) ((h a) (label str)) -> str
-  (vbox "li" "result-item"
-        (cat (vbox "div" "result-top"
-                   (cat (vleaf "span" "result-title" (jstr h "title")) ","
-                        (vleaf "span" "result-score" (cat label " " (fixed3-str (jnum h "score"))))))
-             ","
-             (vleaf "div" "result-meta" (cat "[" (jstr h "category") "] #" (jstr h "pk") " -- " (jstr h "summary"))))))
-
-;; Serialize one replica note item whose Edit button carries action id "<replica>:<index>".
-(def- (note-node a) ((n a) (which str) (i i64)) -> str
-  (vbox "li" "note-item"
-        (cat (vbox "div" "note-top"
-                   (cat (vleaf "span" "note-title" (jstr n "title")) ","
-                        (vleaf "span" "result-score" (cat "pk=" (jstr n "pk")))))
-             "," (vleaf "div" "note-body" (jstr n "body"))
-             "," (vbox "div" "note-actions"
-                       (cat (vleaf "span" "" (cat "By " (jstr n "author")))
-                            ",{\"g\":\"button\",\"c\":\"btn btn-mini\",\"at\":{\"type\":\"button\"},\"t\":\"Edit\",\"a\":"
-                            (jq (cat which ":" (str i))) "}")))))
-
-;; Append comma-separated render nodes for JSON array xs[i..n) into sb (mode 0 = hits, 1 = notes whose edit
-;; action index is base + i).
-(def- (nodes-loop! a) ((sb !strbuf) (xs a) (i i64) (n i64) (mode i64) (tag str) (base i64)) -> !strbuf
-  (if (or (fx>= i n) (not (vecp xs)))
-    sb
-    (let* ((x (at xs i))
-           ((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb)))
-      (nodes-loop! (strbuf-push-str! s1 (if (fx= mode 0) (hit-node x tag) (note-node x tag (fx+ base i))))
-                   xs (fx+ i 1) n mode tag base))))
-
-;; Serialize render nodes for JSON array field k of m (mode 0 = hits scored as tag, 1 = notes of replica tag
-;; numbered from base).
-(def- (field-nodes a) ((m a) (k str) (mode i64) (tag str) (base i64)) -> str
-  (let ((n (jlen m k)))
-    (if (or (fx= n 0) (not (mapp m)))
-      ""
-      (strbuf-to-str (nodes-loop! (strbuf-new (fx* n 320)) (get m k) 0 n mode tag base)))))
-
-;; Serialize a search result list, or the empty-state item when m has no hits.
-(def- (results-nodes a) ((m a) (label str)) -> str
-  (if (fx= (jlen m "hits") 0)
-    (vleaf "li" "result-empty" "No matching documents. Try another query or chip.")
-    (field-nodes m "hits" 0 label 0)))
-
-;; Serialize one footprint bar row (name, size text, and a progress bar scaled against max-b).
-(def- bar-node ((name str) (bytes i64) (cls str) (max-b i64)) -> str
-  (let ((stxt (if (fx< bytes 0) "unavailable" (format-bytes-str (f64 bytes))))
-        (pcls (if (equal cls "") "bar-progress" (cat "bar-progress " cls))))
-    (vbox "div" "bar-row"
-          (cat (vbox "div" "bar-meta" (cat (vleaf "span" "bar-name" name) "," (vleaf "span" "bar-size" stxt)))
-               ",{\"g\":\"progress\",\"c\":" (jq pcls) ",\"at\":{\"max\":\"" (str max-b)
-               "\",\"value\":\"" (str (if (fx< bytes 0) 0 bytes)) "\"}}"))))
-
-;; Serialize the 6 footprint bars from manifest scorecard map sc and modules map mods.
-(def- (scorecard-bars a) ((sc a) (mods a) (seal-loaded bool)) -> str
-  (let* ((sqljs (map-pos-int sc "sqljs_gzip9_bytes"))
-         (full-gz (first-pos (if (mapp mods) (map-pos-int (get mods "profile_full") "gzip9_bytes") -1)
-                             (map-pos-int sc "full_gzip9_bytes")))
-         (seal-gz (first-pos (if (mapp mods) (map-pos-int (get mods "profile_seal") "gzip9_bytes") -1)
-                             (map-pos-int sc "seal_gzip9_bytes")))
-         (local-gz (map-pos-int sc "local_gzip9_bytes"))
-         (core-gz (map-pos-int sc "core_gzip9_bytes"))
-         (search-gz (map-pos-int sc "search_gzip9_bytes"))
-         (pct (if (and (fx> local-gz 0) (fx> sqljs 0))
-                (f64->int (f64-round-js (f64* (f64/ (f64 (fx- sqljs local-gz)) (f64 sqljs)) 100.0)))
-                -1))
-         (local-lbl (if (fx>= pct 0) (cat "AlienDB local (" (str pct) "% smaller vs sql.js)") "AlienDB local"))
-         (seal-name (if seal-loaded "AlienDB seal (ADME v1 loaded)" "AlienDB seal (ADME v1 lazy: 0 B until toggled)"))
-         (seal-val (if seal-loaded seal-gz 0))
-         (mx (max-i64 1 (max-i64 (max-i64 local-gz core-gz)
-                                 (max-i64 (max-i64 sqljs search-gz) (max-i64 full-gz seal-val))))))
-    (join-c (list (bar-node local-lbl local-gz "" mx)
-                  (bar-node "AlienDB core (+ CRDT Sync)" core-gz "" mx)
-                  (bar-node "sql.js (SQLite Wasm baseline)" sqljs "bar-progress-sqljs" mx)
-                  (bar-node "AlienDB search (+ BM25)" search-gz "" mx)
-                  (bar-node "AlienDB full (active: BM25 + HNSW + Sync)" full-gz "" mx)
-                  (bar-node seal-name seal-val "bar-progress-seal" mx)))))
-
-;; Serialize footprint scorecard nodes for manifest doc, or the unavailable notice when it is invalid.
-(def- (scorecard-nodes a) ((doc a) (seal-loaded bool)) -> str
-  (if (and (valid-manifest-doc-p doc) (mapp doc) (has doc "scorecard") (mapp (get doc "scorecard")))
-    (scorecard-bars (get doc "scorecard") (get doc "modules") seal-loaded)
-    (vleaf "div" "result-empty" "Verified Wasm footprint manifest unavailable.")))
-
-;; Serialize the footprint-bars node member for the manifest field "m" of state m.
-(def- (footprint-member a) ((m a) (seal-loaded bool)) -> str
-  (kn "footprint-bars" (if (and (mapp m) (has m "m")) (scorecard-nodes (get m "m") seal-loaded)
-                         (scorecard-nodes nil seal-loaded))))
-
-;; Build Panel 4 sealed-record metadata members from a seal result r (the decrypted readback never enters the
-;; core: JS writes it straight into the DOM).
-(def- (seal-res-members a) ((r a)) -> (list str)
-  (list (kt "p4-manifest-gen" (jstr r "manifestGeneration"))
-        (kt "p4-env-len" (cat (jstr r "sealedEnv") " B"))
-        (kt "p4-hex-preview" (jstr r "sealedHex"))))
-
-;; Build Panel 4 text members for seal state on/off with loaded and gzip byte counts.
-(def- seal-text-members ((on bool) (loaded i64) (gz i64)) -> (list str)
-  (let* ((raw-s (format-bytes-str (f64 loaded)))
-         (sz-s (cond
-                 ((not on) (if (fx> loaded 0) raw-s "0 B"))
-                 ((fx> gz 0) (cat (format-bytes-str (f64 gz)) " gz / " raw-s " raw"))
-                 (t (cat raw-s " raw"))))
-         (badge (cond
-                  (on (cat "Loaded (" raw-s ")"))
-                  ((fx> loaded 0) (cat "Paused (" raw-s " cached)"))
-                  (t "0 B Loaded")))
-         (tele (cond
-                 (on (cat "ON (" raw-s ")"))
-                 ((fx> loaded 0) "OFF (cached)")
-                 (t "OFF (0 B)"))))
-    (list (kt "p4-seal-bytes" sz-s) (kt "p4-module-badge" badge) (kt "t-seal-status" tele))))
-
-;; Build the Panel 4 seal patch: toggle and control state, size/badge text, result fields, and footprint bars.
-(def- (seal-view a) ((m a)) -> str
-  (let* ((on (jtrue m "on"))
-         (base (seal-text-members on (jint m "loaded" 0) (jint m "gz" 0)))
-         (res (if (and on (mapp m) (has m "sealedHex")) (seal-res-members m) nil))
-         (has-tamper (and (mapp m) (has m "tamper")))
-         (off (if on
-                nil
-                (list (kt "p4-manifest-gen" "--") (kt "p4-readback" "--") (kt "p4-hex-preview" "--")
-                      (kt "p4-env-len" "0 B"))))
-         (tamper (cond
-                   (has-tamper (list (kt "p4-tamper-status" (jstr m "tamper"))))
-                   (on nil)
-                   (t (list (kt "p4-tamper-status" "Not tested yet"))))))
-    (view-json (append base res off tamper (tel-members m))
-               (list (kt "p4-module-badge" (if on "pill pill-ready" "pill pill-info")))
-               (list (kb "seal-controls" (not on)) (kb "seal-off-note" on))
-               (list (kb "seal-secret-input" (not on)) (kb "btn-seal-write" (not on)) (kb "btn-tamper-test" (not on)))
-               (list (kb "seal-toggle" on)) nil (list (footprint-member m on)))))
-
-;; Build the Panel 1 BM25 result patch (query echo, top-k count, latency, and result list).
-(def- (p1-view a) ((m a)) -> str
-  (let ((q (jstr m "query")))
-    (view-json (append (list (kt "p1-query-echo" (if (equal q "") "(empty)" (cat "\"" q "\"")))
-                             (kt "p1-hit-count" (jstr m "totalReturned"))
-                             (kt "p1-latency" (format-latency-str (jnum m "latencyMs"))))
-                       (tel-members m))
-               nil nil nil nil nil (list (kn "p1-results" (results-nodes m "BM25"))))))
-
-;; Build the Panel 2 vector/hybrid result patch for mode bm25, vector, or hybrid ("" for unknown modes).
-(def- (p2-view a) ((m a)) -> str
-  (let* ((mode (jstr m "mode"))
-         (lbl (cond ((equal mode "bm25") "BM25 Only") ((equal mode "vector") "Vector ANN (HNSW)") (t "Hybrid RRF")))
-         (score (cond ((equal mode "bm25") "BM25") ((equal mode "vector") "HNSW") (t "RRF"))))
-    (if (not (or (equal mode "bm25") (equal mode "vector") (equal mode "hybrid")))
-      ""
-      (view-json (append (list (kt "p2-mode-label" lbl) (kt "p2-latency" (format-latency-str (jnum m "latencyMs"))))
-                         (tel-members m))
-                 nil nil nil nil nil (list (kn "p2-results" (results-nodes m score)))))))
-
-;; Format a replica note count label ("1 note" / "N notes").
-(def- note-count-str ((n i64)) -> str
-  (cat (str n) (if (fx= n 1) " note" " notes")))
-
-;; Build one bounded Panel 3 note-list chunk for replica "w" (A or B): count badge from "total", notes numbered
-;; from "offset", replacing the list at offset 0 and appending ("na") afterwards, plus an optional state label.
-(def- (notes-view a) ((m a)) -> str
-  (let* ((w (jstr m "w"))
-         (k (if (equal w "A") "a" "b"))
-         (st (jstr m "state"))
-         (off (jint m "offset" 0))
-         (tx (list (kt (cat "rep-" k "-count") (note-count-str (jint m "total" 0)))
-                   (if (equal st "") "" (kt "p3-state" st))))
-         (nodes (list (kn (cat "rep-" k "-list") (field-nodes m "notes" 1 w off)))))
-    (if (or (equal w "A") (equal w "B"))
-      (cat "{" (join-c (list (sec "t" tx) (sec (if (fx= off 0) "n" "na") nodes))) "}")
-      "")))
-
-;; Build the Panel 3 sync outcome patch (state label, wire bytes, rounds, and latency).
-(def- (sync-view a) ((m a)) -> str
-  (view-json (append (list (kt "p3-state" (cond ((jtrue m "paused") "Paused / Resume")
-                                                ((jtrue m "converged") "Converged")
-                                                (t "Diverged")))
-                           (kt "p3-wire" (format-bytes-str (jnum m "wireBytes")))
-                           (kt "p3-rounds" (jstr m "rounds"))
-                           (kt "p3-latency" (format-latency-str (jnum m "latencyMs"))))
-                     (tel-members m))
-             nil nil nil nil nil nil))
-
-;; Return the element ids that stay disabled until boot completes (chips are enabled by class in JS).
-(def- boot-ids () -> (list str)
-  (list "btn-scale-10k" "search-input" "hybrid-input" "offline-toggle" "btn-sync-replicas" "btn-reset-playground"
-        "rep-a-title" "rep-a-body" "btn-rep-a-submit" "rep-b-title" "rep-b-body" "btn-rep-b-submit"
-        "seal-toggle" "btn-run-bench"))
-
-;; Build disabled-state members enabling every boot id except a full (10,000-doc) scale button.
-(def- enable-members ((ids (list str)) (full bool) (acc (list str))) -> (list str)
-  (cond
-    ((null ids) acc)
-    (t (enable-members (cdr ids) full (cons (kb (car ids) (and full (equal (car ids) "btn-scale-10k"))) acc)))))
-
-;; Build the boot-complete patch (storage badge, counts, control enablement, scale button, and boot status).
-(def- (boot-view a) ((m a)) -> str
-  (let* ((mode (jstr m "storageMode"))
-         (reason (jstr m "fallbackReason"))
-         (opfs (jtrue m "isOpfs"))
-         (lbl (if (or opfs (equal reason "")) mode (cat mode " (" reason ")")))
-         (msg (jstr m "fallbackMessage"))
-         (docs (jint m "docCount" 0))
-         (full (fx>= docs 10000)))
-    (view-json (append (list (kt "storage-badge" lbl) (kt "t-storage-mode" lbl) (kt "t-doc-count" (group3 docs))
-                             (kt "p2-vec-count" (cat (jstr m "vecCount") " x 32-dim HNSW"))
-                             (if full (kt "btn-scale-10k" (cat (group3 docs) " Docs Ready")) "")
-                             (kt "boot-status" (cat "Ready (" (format-latency-str (jnum m "bootMs")) ")")))
-                       (tel-members m))
-               (list (kt "storage-badge" (if opfs "pill pill-ready" "pill pill-warn")) (kt "boot-status" "pill pill-ready"))
-               nil (enable-members (boot-ids) full nil) nil
-               (list (kt "storage-badge" (if (equal msg "") mode msg))) nil)))
-
-;; Build the post-reset patch (document and vector counts plus restored button labels).
-(def- (reset-view a) ((m a)) -> str
-  (view-json (list (kt "t-doc-count" (group3 (jint m "docCount" 0)))
-                   (kt "p2-vec-count" (cat (jstr m "vecCount") " x 32-dim HNSW"))
-                   (kt "btn-scale-10k" "Seed 10,000 Docs") (kt "btn-sync-replicas" "Sync Replicas (ADMC v1)"))
-             nil nil nil nil nil nil))
-
-;; Build the corpus scale patch: live "done / total" progress, or the final count and ready label.
-(def- (scale-view a) ((m a)) -> str
-  (view-json (if (jtrue m "final")
-               (list (kt "t-doc-count" (group3 (jint m "docCount" 0)))
-                     (kt "btn-scale-10k" (cat "10,000 Docs Ready (" (format-latency-str (jnum m "elapsedMs")) ")")))
-               (list (kt "t-doc-count" (cat (group3 (jint m "done" 0)) " / " (group3 (jint m "total" 0))))))
-             nil nil nil nil nil nil))
-
-;; Build the tamper-check status patch (PASS only for a strict auth-failed rejection).
-(def- (tamper-view a) ((m a)) -> str
-  (let* ((code (jstr m "code"))
-         (msg (jstr m "message"))
-         (ok (and (jtrue m "rejected") (equal code "auth-failed"))))
-    (view-json (list (kt "p4-tamper-status" (if ok
-                                               "PASS: Rejected (auth-failed)"
-                                               (cat "FAIL: " (if (equal msg "") code msg)))))
-               nil nil nil nil nil nil)))
-
-;; Build the telemetry Wasm size label patch from a manifest module entry {bytes, gzip9_bytes}.
-(def- (wasm-size-view a) ((m a)) -> str
-  (let ((raw (jint m "bytes" 0))
-        (gz (jint m "gzip9_bytes" -1)))
-    (if (fx<= raw 0)
-      ""
-      (view-json (list (kt "t-wasm-size" (if (fx> gz 0)
-                                           (cat (format-bytes-str (f64 gz)) " gz / " (format-bytes-str (f64 raw)) " raw")
-                                           (cat (format-bytes-str (f64 raw)) " raw (gz unavailable)"))))
-                 nil nil nil nil nil nil))))
-
-;; Return the busy (on) label for a button id, or "" when the button keeps its label while busy.
-(def- busy-on-label ((id str)) -> str
-  (cond
-    ((equal id "btn-sync-replicas") "Syncing...")
-    ((equal id "btn-scale-10k") "Seeding 10,000...")
-    ((equal id "btn-reset-playground") "Resetting...")
-    ((equal id "btn-run-bench") "Running 20x...")
-    (t "")))
-
-;; Return the restored (off) label for a button id given paused-sync state, or "" to keep the label.
-(def- busy-off-label ((id str) (paused bool)) -> str
-  (cond
-    ((equal id "btn-sync-replicas") (if paused "Resume Sync (ADMC v1)" "Sync Replicas (ADMC v1)"))
-    ((equal id "btn-scale-10k") "Seed 10,000 Docs")
-    ((equal id "btn-reset-playground") "Reset Data")
-    ((equal id "btn-run-bench") "Run Live Bench")
-    (t "")))
-
-;; Build disabled-state members for a busy transition of button id (companion controls included).
-(def- busy-disabled ((id str) (on bool) (full bool) (seal bool)) -> (list str)
-  (cond
-    ((equal id "btn-reset-playground")
-     (list (kb id on) (kb "btn-run-bench" on) (kb "btn-scale-10k" (or on full))))
-    ((equal id "seal-toggle")
-     (if on
-       (list (kb id t) (kb "seal-secret-input" t) (kb "btn-seal-write" t) (kb "btn-tamper-test" t))
-       (list (kb id nil))))
-    ((equal id "btn-scale-10k") (list (kb id (or on full))))
-    ((or (equal id "btn-seal-write") (equal id "btn-tamper-test")) (list (kb id (or on (not seal)))))
-    (t (list (kb id on)))))
-
-;; Build a busy-button patch: busy label and disabled state while on, restored state when off ("keep" skips).
-(def- (busy-view a) ((m a)) -> str
-  (let* ((id (jstr m "id"))
-         (on (jtrue m "on"))
-         (lbl (if on (busy-on-label id) (busy-off-label id (jtrue m "paused")))))
-    (if (and (not on) (jtrue m "keep") (equal id "btn-scale-10k"))
-      (view-json nil nil nil nil nil nil nil)
-      (view-json (if (equal lbl "") nil (list (kt id lbl))) nil nil
-                 (busy-disabled id on (fx>= (jint m "docs" 0) 10000) (jtrue m "seal")) nil nil nil))))
-
-;; Serialize an element node from tag, class, attribute members, and child node JSON strings.
-(def- vel ((tag str) (cls str) (attrs (list str)) (kids (list str))) -> str
-  (cat "{\"g\":" (jq tag) (if (equal cls "") "" (cat ",\"c\":" (jq cls)))
-       (if (null attrs) "" (cat ",\"at\":{" (join-c attrs) "}")) ",\"k\":[" (join-c kids) "]}"))
-
-;; Serialize a DOM text node.
-(def- vtx ((s str)) -> str
-  (cat "{\"g\":\"#t\",\"t\":" (jq s) "}"))
-
-;; Serialize a text-content element carrying an id attribute (and optional class).
-(def- vid ((tag str) (cls str) (id str) (txt str)) -> str
-  (cat "{\"g\":" (jq tag) (if (equal cls "") "" (cat ",\"c\":" (jq cls)))
-       ",\"at\":{\"id\":" (jq id) "},\"t\":" (jq txt) "}"))
-
-;; Serialize a disabled button with id, class, button type, and label.
-(def- vbtn ((id str) (cls str) (type str) (txt str)) -> str
-  (cat "{\"g\":\"button\",\"c\":" (jq cls) ",\"at\":{\"type\":" (jq type) ",\"id\":" (jq id)
-       ",\"disabled\":\"\"},\"t\":" (jq txt) "}"))
-
-;; Serialize a disabled preset chip button carrying one data-* attribute.
-(def- vchip ((cls str) (dkey str) (dval str) (txt str)) -> str
-  (cat "{\"g\":\"button\",\"c\":" (jq cls) ",\"at\":{\"type\":\"button\"," (jq dkey) ":" (jq dval)
-       ",\"disabled\":\"\"},\"t\":" (jq txt) "}"))
-
-;; Serialize a visually hidden accessibility label for control id.
-(def- vsr ((for-id str) (txt str)) -> str
-  (cat "{\"g\":\"label\",\"c\":\"sr-only\",\"at\":{\"for\":" (jq for-id) "},\"t\":" (jq txt) "}"))
-
-;; Serialize a disabled text input with id, type, placeholder, and extra attribute members.
-(def- vinput ((id str) (type str) (ph str) (extra (list str))) -> str
-  (vel "input" "text-input"
-       (append (list (kt "id" id) (kt "type" type)) extra (list (kt "placeholder" ph) (kt "disabled" ""))) nil))
-
-;; Serialize a "label: <strong id>value</strong>" metric span used in metric bars.
-(def- vmetric ((label str) (id str) (cls str) (val str)) -> str
-  (vel "span" "" nil (list (vtx label) (vid "strong" cls id val))))
-
-;; Serialize a labelled value tile (span label + strong id value) used by cards, stats, and details.
-(def- vtile ((cls str) (kcls str) (label str) (id str) (vcls str) (val str)) -> str
-  (vel "div" cls nil (list (vel "span" kcls nil (list (vtx label))) (vid "strong" vcls id val))))
-
-;; Serialize a panel card head: panel tag, heading id/title, and right-hand action node.
-(def- vcard-head ((n str) (id str) (title str) (right str)) -> str
-  (vel "div" "card-head" nil
-       (list (vel "div" "" nil (list (vleaf "span" "panel-tag" (cat "Panel " n)) (vid "h2" "" id title))) right)))
-
-;; Serialize a toggle switch label wrapping a disabled checkbox, its track, and caption.
-(def- vtoggle ((cls str) (id str) (checked bool) (cap-cls str) (cap str)) -> str
-  (vel "label" cls (list (kt "for" id))
-       (list (vel "input" "" (append (list (kt "id" id) (kt "type" "checkbox"))
-                                    (if checked (list (kt "checked" "")) nil) (list (kt "disabled" ""))) nil)
-             (vel "span" "toggle-track" (list (kt "aria-hidden" "true")) nil)
-             (vel "span" cap-cls nil (list (vtx cap))))))
-
-;; Serialize the header brand block and live boot/storage status pills.
-(def- layout-header () -> str
-  (vel "header" "pg-header" nil
-       (list (vel "div" "brand" nil
-                  (list (vel "span" "brand-mark" (list (kt "aria-hidden" "true")) (list (vtx "ADM")))
-                        (vel "div" "brand-text" nil
-                             (list (vleaf "h1" "" "AlienDB Mobile Playground")
-                                   (vleaf "p" "subtitle" (cat "Live zero-import Wasm32 database: BM25 prefix search, HNSW "
-                                                              "vector ANN, Merkle CRDT sync & ADME v1 seal"))))))
-             (vel "div" "header-badges" (list (kt "aria-live" "polite"))
-                  (list (vid "span" "pill pill-loading" "boot-status" "Booting Wasm32...")
-                        (vid "span" "pill pill-info" "storage-badge" "Probing Storage..."))))))
-
-;; Serialize the 5-card live engine telemetry strip.
-(def- layout-telemetry () -> str
-  (vel "section" "telemetry-strip" (list (kt "aria-label" "Live Engine Telemetry") (kt "aria-live" "polite"))
-       (list (vtile "tele-card" "tele-label" "profile_full.wasm" "t-wasm-size" "tele-val" "Loading...")
-             (vtile "tele-card" "tele-label" "Storage Mode" "t-storage-mode" "tele-val" "--")
-             (vtile "tele-card" "tele-label" "Indexed Docs" "t-doc-count" "tele-val" "0")
-             (vtile "tele-card" "tele-label" "Last Query Latency" "t-last-latency" "tele-val" "--")
-             (vtile "tele-card" "tele-label" "ADME v1 Seal" "t-seal-status" "tele-val" "OFF (0 B)"))))
-
-;; Serialize a card description paragraph from alternating text and code runs (code at odd indices).
-(def- vdesc ((parts (list str)) (code bool) (acc (list str))) -> str
-  (cond
-    ((null parts) (vel "p" "card-desc" nil (reverse acc)))
-    (t (vdesc (cdr parts) (not code) (cons (if code (vel "code" "" nil (list (vtx (car parts)))) (vtx (car parts))) acc)))))
-
-;; Serialize Panel 1 (instant keystroke BM25 search).
-(def- layout-panel1 () -> str
-  (vel "section" "card" (list (kt "aria-labelledby" "p1-heading"))
-       (list (vcard-head "1" "p1-heading" "Instant Keystroke BM25 Search"
-                         (vel "div" "head-actions" nil (list (vbtn "btn-scale-10k" "btn btn-accent" "button" "Seed 10,000 Docs"))))
-             (vdesc (list "Every keystroke runs live " "pref12" " prefix + BM25 search inside " "profile_full.wasm" ".")
-                    nil nil)
-             (vel "div" "search-row" nil
-                  (list (vsr "search-input" "Search catalog")
-                        (vinput "search-input" "search" "Type to search (e.g. al, wasm, sync, encrypt, vector)..."
-                                (list (kt "value" "al") (kt "autocomplete" "off") (kt "spellcheck" "false")))))
-             (vel "div" "chip-row" (list (kt "role" "group") (kt "aria-label" "Sample search queries"))
-                  (list (vchip "chip active" "data-query" "al" "al") (vchip "chip" "data-query" "wasm" "wasm")
-                        (vchip "chip" "data-query" "sync" "sync") (vchip "chip" "data-query" "encrypt" "encrypt")
-                        (vchip "chip" "data-query" "vector" "vector")))
-             (vel "div" "metric-bar" (list (kt "aria-live" "polite"))
-                  (list (vmetric "Query: " "p1-query-echo" "" "\"al\"") (vmetric "Top-k: " "p1-hit-count" "" "0")
-                        (vmetric "Latency: " "p1-latency" "mono" "--")))
-             (vel "ul" "result-list" (list (kt "id" "p1-results") (kt "aria-live" "polite"))
-                  (list (vleaf "li" "result-empty" "Seeding 1,000 catalog docs..."))))))
-
-;; Serialize Panel 2 (HNSW vector and hybrid RRF search).
-(def- layout-panel2 () -> str
-  (vel "section" "card" (list (kt "aria-labelledby" "p2-heading"))
-       (list (vcard-head "2" "p2-heading" "HNSW Vector & Hybrid RRF Search"
-                         (vid "span" "pill pill-info" "p2-vec-count" "32-dim HNSW"))
-             (vdesc (list "Compare pure lexical BM25, 32-dim cosine HNSW vector ANN, and Reciprocal Rank Fusion (RRF).")
-                    nil nil)
-             (vel "div" "search-row" nil
-                  (list (vsr "hybrid-input" "Semantic or hybrid query")
-                        (vinput "hybrid-input" "search" "Enter semantic query..."
-                                (list (kt "value" "offline encrypted sync") (kt "autocomplete" "off")
-                                      (kt "spellcheck" "false")))))
-             (vel "div" "mode-toggle" (list (kt "role" "group") (kt "aria-label" "Search ranking mode"))
-                  (list (vchip "btn mode-btn" "data-mode" "bm25" "BM25 Only")
-                        (vchip "btn mode-btn" "data-mode" "vector" "Vector ANN (HNSW)")
-                        (vchip "btn mode-btn active" "data-mode" "hybrid" "Hybrid RRF")))
-             (vel "div" "chip-row" (list (kt "role" "group") (kt "aria-label" "Semantic presets"))
-                  (list (vchip "chip hybrid-chip" "data-hquery" "offline encrypted sync" "offline encrypted sync")
-                        (vchip "chip hybrid-chip" "data-hquery" "fast semantic vector index" "semantic vector index")
-                        (vchip "chip hybrid-chip" "data-hquery" "compact wasm opfs storage" "compact wasm storage")))
-             (vel "div" "metric-bar" (list (kt "aria-live" "polite"))
-                  (list (vmetric "Mode: " "p2-mode-label" "" "Hybrid RRF")
-                        (vmetric "Top-5 Latency: " "p2-latency" "mono" "--")))
-             (vel "ul" "result-list" (list (kt "id" "p2-results") (kt "aria-live" "polite"))
-                  (list (vleaf "li" "result-empty" "Indexing 32-dim HNSW shards..."))))))
-
-;; Serialize one replica box (note form and list) for replica letter w with lowercase key k and replica id rid.
-(def- layout-replica ((w str) (k str) (rid str)) -> str
-  (let ((pfx (cat "rep-" k)))
-    (vel "div" "replica-box" nil
-         (list (vel "div" "replica-head" nil
-                    (list (vel "h3" "" nil (list (vtx (cat "Replica " w " ")) (vleaf "span" "mono muted" (cat "(id=" rid ")"))))
-                          (vid "span" "pill pill-info" (cat pfx "-count") "0 notes")))
-               (vel "form" "replica-form" (list (kt "id" (cat "form-" pfx)))
-                    (list (vsr (cat pfx "-title") (cat "Replica " w " note title"))
-                          (vinput (cat pfx "-title") "text" (cat "Note title on Replica " w " (max 256 UTF-8 B)...")
-                                  (list (kt "maxlength" "120") (kt "required" "")))
-                          (vsr (cat pfx "-body") (cat "Replica " w " note text"))
-                          (vinput (cat pfx "-body") "text" "Short note details (max 512 UTF-8 B)..."
-                                  (list (kt "maxlength" "200")))
-                          (vbtn (cat "btn-" pfx "-submit") "btn btn-secondary" "submit" (cat "Write to Replica " w))))
-               (vel "ul" "note-list" (list (kt "id" (cat pfx "-list")) (kt "aria-live" "polite")) nil)))))
-
-;; Serialize Panel 3 (two-replica Merkle-tree sync).
-(def- layout-panel3 () -> str
-  (vel "section" "card card-wide" (list (kt "aria-labelledby" "p3-heading"))
-       (list (vcard-head "3" "p3-heading" "Live Two-Replica Merkle-Tree Sync (ADMC v1)"
-                         (vel "div" "head-actions" nil
-                              (list (vtoggle "inline-toggle" "offline-toggle" t "" "Offline Edits")
-                                    (vbtn "btn-sync-replicas" "btn btn-primary" "button" "Sync Replicas (ADMC v1)")
-                                    (vbtn "btn-reset-playground" "btn btn-danger" "button" "Reset Data"))))
-             (vdesc (list (cat "Edit notes independently on Replica A and Replica B, then run live cell-level CRDT "
-                               "Merkle reconciliation."))
-                    nil nil)
-             (vel "div" "sync-stats" (list (kt "aria-live" "polite"))
-                  (list (vtile "stat-pill" "" "State" "p3-state" "" "Diverged")
-                        (vtile "stat-pill" "" "Wire Bytes" "p3-wire" "mono" "0 B")
-                        (vtile "stat-pill" "" "Rounds" "p3-rounds" "mono" "0")
-                        (vtile "stat-pill" "" "Sync Latency" "p3-latency" "mono" "--")))
-             (vel "div" "replicas-grid" nil (list (layout-replica "A" "a" "101") (layout-replica "B" "b" "202"))))))
-
-;; Serialize the Panel 4 seal controls (demo form, detail rows, and sealed envelope hex preview).
-(def- layout-seal-controls () -> str
-  (vel "div" "seal-panel" (list (kt "id" "seal-controls") (kt "hidden" ""))
-       (list (vel "form" "seal-form" (list (kt "id" "seal-form"))
-                  (list (vsr "seal-secret-input" "Ephemeral demo text (never persisted)")
-                        (vinput "seal-secret-input" "text" "Demo text only (in-memory, never persisted)..."
-                                (list (kt "value" "Demo encrypted sample payload #42 (ephemeral in-memory)")
-                                      (kt "maxlength" "160")))
-                        (vel "div" "seal-btn-row" nil
-                             (list (vbtn "btn-seal-write" "btn btn-primary" "submit" "Write & Seal Demo Record")
-                                   (vbtn "btn-tamper-test" "btn btn-danger" "button" "Test Tamper Rejection")))))
-             (vel "div" "seal-details" (list (kt "aria-live" "polite"))
-                  (list (vtile "detail-row" "detail-k" "profile_seal.wasm" "p4-seal-bytes" "mono" "0 B")
-                        (vtile "detail-row" "detail-k" "Authenticated manifestGeneration" "p4-manifest-gen" "mono" "--")
-                        (vtile "detail-row" "detail-k" "Decrypted Readback" "p4-readback" "" "--")
-                        (vtile "detail-row" "detail-k" "Tamper Check" "p4-tamper-status" "" "Not tested yet")))
-             (vel "div" "hex-box" nil
-                  (list (vel "div" "hex-head" nil
-                             (list (vleaf "span" "" "Sealed ADMC Sync Envelope (ADME v1 hex preview)")
-                                   (vid "span" "mono" "p4-env-len" "0 B")))
-                        (vid "pre" "hex-pre" "p4-hex-preview" "--"))))))
-
-;; Serialize Panel 4 (opt-in ADME v1 authenticated encryption).
-(def- layout-panel4 () -> str
-  (vel "section" "card" (list (kt "aria-labelledby" "p4-heading"))
-       (list (vcard-head "4" "p4-heading" "Opt-In ADME v1 Authenticated Encryption"
-                         (vid "span" "pill pill-info" "p4-module-badge" "0 B Loaded"))
-             (vdesc (list "Ephemeral demo-only XChaCha20-Poly1305 encryption: " "profile_seal.wasm"
-                          (cat " is lazy-loaded only when enabled, using random in-memory session keys wiped on OFF "
-                               "or close (never enter real secrets)."))
-                    nil nil)
-             (vtoggle "seal-switch" "seal-toggle" nil "seal-switch-label"
-                      "Enable ADME v1 Ephemeral Seal Demo (Lazy-Load profile_seal.wasm)")
-             (layout-seal-controls)
-             (vel "div" "info-callout" (list (kt "id" "seal-off-note"))
-                  (list (vtx "Seal is currently ") (vleaf "strong" "" "OFF") (vtx ". Zero bytes of ")
-                        (vleaf "code" "" "profile_seal.wasm") (vtx " have been fetched or compiled."))))))
-
-;; Serialize Panel 5 (Wasm footprint scorecard and live device latency grid).
-(def- layout-panel5 () -> str
-  (vel "section" "card" (list (kt "aria-labelledby" "p5-heading"))
-       (list (vcard-head "5" "p5-heading" "Wasm Footprint & Device Latency Scorecard"
-                         (vbtn "btn-run-bench" "btn btn-accent" "button" "Run Live Bench"))
-             (vdesc (list "Verified " "gzip -9" " Wasm32 footprints vs " "sql.js"
-                          " (from checked-in benchmark records) plus live timings from this device.")
-                    nil nil)
-             (vleaf "h3" "sub-heading" "Wasm32 Bundle Footprint (gzip -9)")
-             (vel "div" "bar-list" (list (kt "id" "footprint-bars") (kt "aria-live" "polite")) nil)
-             (vleaf "h3" "sub-heading" "Live Measurements on This Device")
-             (vel "div" "latency-grid" (list (kt "id" "latency-grid") (kt "aria-live" "polite"))
-                  (list (vtile "lat-item" "" "Boot + 1k Seed" "m-boot" "mono" "--")
-                        (vtile "lat-item" "" "BM25 Prefix Search" "m-bm25" "mono" "--")
-                        (vtile "lat-item" "" "HNSW Vector ANN" "m-vec" "mono" "--")
-                        (vtile "lat-item" "" "Hybrid RRF Search" "m-rrf" "mono" "--")
-                        (vtile "lat-item" "" "Merkle Sync (ADMC)" "m-sync" "mono" "--")
-                        (vtile "lat-item" "" "ADME v1 Seal/Open" "m-seal" "mono" "Toggle Seal"))))))
-
-;; Serialize the footer (bullet separators are U+2022 built from UTF-8 bytes to keep the source ASCII).
-(def- layout-footer () -> str
-  (let ((dot (cat " " (bytes-byte 226) (bytes-byte 128) (bytes-byte 162) " ")))
-    (vel "footer" "pg-footer" nil
-         (list (vleaf "span" "" "AlienDB Mobile Web ESM SDK")
-               (vleaf "span" "" (cat "Zero Dependencies" dot "Strict Offline CSP" dot "Zero Host Imports"))))))
-
-;; Build the full playground layout patch mounted into the #pg-top and #pg-main shell slots.
-(def- layout-view () -> str
-  (view-json nil nil nil nil nil nil
-             (list (kn "pg-top" (join-c (list (layout-header) (layout-telemetry))))
-                   (kn "pg-main" (join-c (list (vel "main" "pg-grid" nil
-                                                    (list (layout-panel1) (layout-panel2) (layout-panel3)
-                                                          (layout-panel4) (layout-panel5)))
-                                               (layout-footer)))))))
-
-;; Dispatch view kind to its patch builder; returns "" for unknown kinds or invalid state.
-(def- (view-dispatch a) ((kind i64) (m a)) -> str
-  (cond
-    ((fx= kind 0) (view-json (tel-members m) nil nil nil nil nil nil))
-    ((fx= kind 1) (seal-view m))
-    ((fx= kind 2) (p1-view m))
-    ((fx= kind 3) (p2-view m))
-    ((fx= kind 4) (notes-view m))
-    ((fx= kind 5) (sync-view m))
-    ((fx= kind 6) (boot-view m))
-    ((fx= kind 7) (busy-view m))
-    ((fx= kind 8) (reset-view m))
-    ((fx= kind 9) (scale-view m))
-    ((fx= kind 10) (tamper-view m))
-    ((fx= kind 11) (wasm-size-view m))
-    ((fx= kind 12) (view-json nil nil nil nil nil nil (list (footprint-member m (jtrue m "sl")))))
-    ((fx= kind 13) (layout-view))
-    (t "")))
-
-;; Exported: render the UI patch JSON for view kind (0..13) from state JSON in-ptr[0..in-len) into out[0..cap);
+;; Exported: render the UI patch JSON for view kind (0..12) from state JSON in-ptr[0..in-len) into out[0..cap);
 ;; returns the byte length, or -1 on a null/negative span, malformed state, unknown kind, or output overflow.
 ;; Precondition: both spans lie inside linear memory and do not overlap (the JS bridge validates them first).
 (def pg-view-json ((kind i64) (in-ptr int) (in-len i64) (out int) (cap i64)) -> i64 !ffi
@@ -1556,25 +411,55 @@
         (let ((pr (json/parse raw)))
           (if (not (and (car pr) (mapp (cdr pr))))
             -1
-            (let ((s (view-dispatch kind (cdr pr))))
+            (let ((s (view-str kind (cdr pr))))
               (if (equal s "") -1 (write-str-fit out cap s)))))))))
 
+;; Check whether any of count f64 values at in-ptr[i..n) is NaN.
+(def- has-nan-f64-p ((in-ptr int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) nil)
+    ((not (f64= (ffi-read-f64 in-ptr (fx* i 8)) (ffi-read-f64 in-ptr (fx* i 8)))) t)
+    (t (has-nan-f64-p in-ptr (fx+ i 1) n))))
+
+;; Copy count f64 values from in-ptr into !f64-vec v.
+(def- read-f64-loop! ((v !f64-vec) (in-ptr int) (i i64) (n i64)) -> !f64-vec !ffi
+  (if (fx>= i n)
+    v
+    (read-f64-loop! (f64-vec-set v i (ffi-read-f64 in-ptr (fx* i 8))) in-ptr (fx+ i 1) n)))
+
+;; Exported: upper median of count IEEE-754 f64 values at in-ptr in guaranteed worst-case O(N); NaN on a bad span or
+;; any NaN value.
+(def pg-median-f64 ((in-ptr int) (count i64)) -> f64 !ffi
+  (if (or (ffi-ptr-null? in-ptr) (fx<= count 0) (fx> count 4096) (has-nan-f64-p in-ptr 0 count))
+    (f64/ 0.0 0.0)
+    (median-f64-vec (read-f64-loop! (f64-vec-make count 0.0) in-ptr 0 count) count)))
+
+;; Exported: write the BigInt-wrapped JSON insert ops for count catalog docs from start-idx into out[0..cap).
+(def pg-catalog-ops-json ((start-idx i64) (count i64) (out int) (cap i64)) -> i64 !ffi
+  (let ((s (catalog-ops-json start-idx count)))
+    (if (equal s "") -1 (write-str-fit out cap s))))
+
+;; Exported: write the BigInt-wrapped seed note insert ops for Replica A (which=0) or B (which=1) into out[0..cap).
+(def pg-replica-seeds-json ((which i64) (out int) (cap i64)) -> i64 !ffi
+  (let ((s (replica-seeds-json which)))
+    (if (equal s "") -1 (write-str-fit out cap s))))
+
+;; Exported: write the BigInt-wrapped schema JSON for catalog (0), notes sync (1), or secrets (2) into out[0..cap).
+(def pg-schema-json ((which i64) (out int) (cap i64)) -> i64 !ffi
+  (let ((s (schema-json which)))
+    (if (equal s "") -1 (write-str-fit out cap s))))
+
 (export-c "pg_version" pg-version () -> i32)
-(export-c "pg_catalog_doc_batch" pg-catalog-doc-batch ((start-idx i32) (count i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_catalog_ops_json" pg-catalog-ops-json ((start-idx i32) (count i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_embed_text32" pg-embed-text32 ((in-ptr c-ptr) (in-len i32) (out c-ptr) (out-cap i32)) -> i32)
-(export-c "pg_embed_acc_chunk" pg-embed-acc-chunk ((acc-ptr c-ptr) (in-ptr c-ptr) (in-len i32)) -> i32)
-(export-c "pg_embed_acc_finish" pg-embed-acc-finish ((acc-ptr c-ptr) (out c-ptr) (out-cap i32)) -> i32)
 (export-c "pg_make_admc_frame" pg-make-admc-frame ((group-lo i32) (group-hi i32) (kind i32) (out c-ptr) (cap i32)) -> i32)
-(export-c "pg_format_bytes" pg-format-bytes ((bytes f64) (out c-ptr) (cap i32)) -> i32)
-(export-c "pg_format_latency" pg-format-latency ((ms f64) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_format_hex_preview" pg-format-hex-preview ((in-ptr c-ptr) (shown-len i32) (total-len i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_validate_manifest" pg-validate-manifest ((in-ptr c-ptr) (in-len i32)) -> i32)
-(export-c "pg_validate_text_input" pg-validate-text-input ((kind i32) (in-ptr c-ptr) (in-len i32) (orig-len i32) (out c-ptr) (cap i32)) -> i32)
+(export-c "pg_validate_text_input" pg-validate-text-input ((kind i32) (in-ptr c-ptr) (in-len i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_recover_pk_lane_a" pg-recover-pk-lane-a ((max-pk i64)) -> i64)
 (export-c "pg_sync_next_budget" pg-sync-next-budget ((round-budget i32) (max-rounds i32) (rounds i32)) -> i32)
 (export-c "pg_median_f64" pg-median-f64 ((in-ptr c-ptr) (count i32)) -> f64)
 (export-c "pg_replica_seeds_json" pg-replica-seeds-json ((which i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_schema_json" pg-schema-json ((which i32) (out c-ptr) (cap i32)) -> i32)
 (export-c "pg_sync_status_code" pg-sync-status-code ((paused i32) (step-kind i32) (rows-equal i32)) -> i32)
-(export-c "pg_utf8_byte_len" pg-utf8-byte-len ((in-ptr c-ptr) (in-len i32)) -> i32)
 (export-c "pg_view_json" pg-view-json ((kind i32) (in-ptr c-ptr) (in-len i32) (out c-ptr) (cap i32)) -> i32)

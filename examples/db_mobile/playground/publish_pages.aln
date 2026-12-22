@@ -474,9 +474,19 @@
     (need (not (s/contains raw em)) (cat "forbidden em dash in " fname))
     t))
 
-;; Verify a text asset contains zero external URLs or CDN references (plus CSP/HTML/CSS/em-dash checks).
+;; Replace the first occurrence of decl in s with rep (s unchanged when absent).
+(def- drop-first ((s str) (decl str) (rep str)) -> str
+  (let ((i (string-find s decl 0)))
+    (if (fx< i 0) s (cat (sub s 0 i) rep (sub s (fx+ i (len decl)) (len s))))))
+
+;; Verify a text asset contains zero external URLs or CDN references (plus CSP/HTML/CSS/em-dash checks). At most one
+;; exact, case-sensitive, whole-line SVG namespace declaration in playground_app.mjs (an identifier for
+;; createElementNS, never fetched; first or last line included) is exempted before case-folding; indented,
+;; re-cased, or second copies are scanned.
 (def- verify-text-offline ((fname str) (raw str)) -> bool
-  (let ((lo (ascii-lower raw)))
+  (let ((lo (ascii-lower (if (equal fname "playground_app.mjs")
+                           (drop-first (cat "\n" raw "\n") "\nconst SVG_NS = 'http://www.w3.org/2000/svg';\n" "\n")
+                           raw))))
     (reject-needles lo
                     (list "http://" "https://" "wss://" "ws://" "cdn." "googleapis"
                           "unpkg.com" "jsdelivr" "cdnjs." "fonts.gstatic")
