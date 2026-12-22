@@ -830,6 +830,51 @@
       (if other (cons "cli" (cat "--verify-ir cannot be combined with " other)) nil))
     nil))
 
+;; Check whether the parsed CLI options target an AlienOS hosted platform (x86-64-alienos or aarch64-alienos).
+(def xac-alienos-target-p ((opts xac-Opts)) -> bool
+  (or (equal (get opts "target") "x86-64-alienos")
+      (equal (get opts "target") "aarch64-alienos")))
+
+;; Enforce the positive CLI mode allowlist for AlienOS hosted targets (--lib --out-obj or --check-only).
+(def- xac-alienos-conflict-err ((opts xac-Opts)) -> any
+  (if (not (xac-alienos-target-p opts))
+    nil
+    (let* ((tgt (xac-target-name opts))
+           (nc (xac-active-non-compile-flag opts))
+           (lm (xac-link-mode opts)))
+      (cond
+        ((get opts "freestanding")
+         (cons "cli" (cat "--freestanding is not supported on " tgt " (use --target x86-64-none or aarch64-none)")))
+        ((get opts "acr")
+         (cons "cli" (cat "--acr is not supported on " tgt)))
+        ((get opts "otel")
+         (cons "cli" (cat "--otel is not supported on " tgt)))
+        ((or (get opts "lib-shared-rt") (get opts "emit-lib-rt"))
+         (cons "cli" (cat "--lib-shared-rt/--emit-lib-rt is not supported on " tgt)))
+        ((not (null (get opts "lib-tc")))
+         (cons "cli" (cat "--lib-tc is not supported on " tgt)))
+        ((or (get opts "safe-jit") (get opts "sandbox") (not (null (get opts "jit-aln"))))
+         (cons "jit" (cat "JIT/sandbox modes are not supported on " tgt)))
+        ((or (not (null (get opts "xao-cache"))) (get opts "auto-xao"))
+         (cons "compile" (cat "--xao-cache/--auto-xao is not supported on " tgt)))
+        ((not (null (get opts "run")))
+         (cons "run" (cat "--run is not supported on " tgt)))
+        ((not (null lm))
+         (cons "compile" (cat "--" lm " is not supported on " tgt " (use --lib --out-obj <path.o>)")))
+        ((not (null (get opts "bin")))
+         (cons "compile" (cat "--out-elf/--bin is not supported on " tgt " (use --lib --out-obj <path.o>)")))
+        ((not (null (get opts "gc-max-heap")))
+         (cons "cli" (cat "--gc-max-heap is not supported on " tgt " (use --gc-size <bytes>)")))
+        ((not (null nc))
+         (cons "cli" (cat nc " is not supported on " tgt " (use --lib --out-obj <path.o> or --check-only)")))
+        ((get opts "check-only") nil)
+        ((and (not (null (get opts "out-obj"))) (not (get opts "lib")))
+         (cons "cli" (cat "standalone --out-obj without --lib is not supported on " tgt " (use --lib --out-obj <path.o>)")))
+        ((and (or (not (null (get opts "file"))) (not (null (get opts "manifest"))))
+              (not (and (get opts "lib") (not (null (get opts "out-obj"))))))
+         (cons "compile" (cat tgt " requires --lib --out-obj <path.o> or --check-only")))
+        (t nil)))))
+
 ;; Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
 (def xac-mt-conflict-err ((opts xac-Opts)) -> any !exec
   (let* ((apple (xac-apple-target-p opts))
@@ -838,8 +883,10 @@
          (nc-flag (xac-active-non-compile-flag opts))
          (mt-flag (if (or (not (null nc-flag)) (not (null (get opts "assemble")))) (xac-first-mt-flag opts) nil))
          (wasm (xac-wasm-target-p opts))
+         (aos-err (xac-alienos-conflict-err opts))
          (xtgt (or (xac-android-target-p opts) (xac-windows-target-p opts) wasm)))
     (cond
+      ((not (null aos-err)) aos-err)
       ((and apple (get opts "safe-jit"))
        (cons "jit" (cat "--safe-jit is not supported on " tgt)))
       ((and apple (get opts "sandbox"))
@@ -944,6 +991,7 @@
             (not (null (get opts "gc-size"))))
        (cons "compile" "--gc-size cannot be combined with --xao-cache/--auto-xao on Apple Silicon or Windows targets"))
       ((and (not (xac-elf-exe-target-p opts)) (null nc-flag) (not (xac-obj-mode-p opts))
+            (not (and (xac-alienos-target-p opts) (get opts "check-only")))
             (not (and (or (not (null (get opts "xao-cache"))) (get opts "auto-xao")) (xac-xao-target-p opts)))
             (or (not (null (get opts "file"))) (not (null (get opts "manifest")))))
        (cons "compile" (cat "--out-elf is not supported on " tgt " (" (xac-obj-only-hint opts) ")")))

@@ -1173,7 +1173,7 @@
      (let* ((ov (get pmap i))
             (w (if (null ov) (fxand (i64-vec-ref pvec i) 4294967295) (fxand ov 4294967295))))
        (if (and apple-p (fx= (fxand w 4292870175) 3556769793))
-         (error "Apple targets forbid raw Linux svc instruction")
+         (error "Apple/AlienOS targets forbid raw Linux svc instruction")
          (xa-be-a64-obj-pvec-loop pvec (fx+ i 1) n pmap apple-p
            (cons (bytes-u32 w) blk) (fx+ nblk 1) done))))))
 ;; Materialize one packed AArch64 code chunk `pvec` with patches into a flat binary string.
@@ -1330,7 +1330,7 @@
          (bss-pairs (cons (cons "xa_bss_base" 0) extra-bss))
          (bss-lbls (xa-o2-fwd-alist-to-map bss-pairs (map)))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
-         (rt-res (xa-be-a64-obj-encode-code w-rt 0 text-lbls data-lbls bss-lbls (map) apple-p nil nil nil))
+         (rt-res (xa-be-a64-obj-encode-code w-rt 0 text-lbls data-lbls bss-lbls (map) (or apple-p (xa-tgt-alienos-p tgt-desc)) nil nil nil))
          (rt-pad-b (if (fx> rt-pad 0) (xa-obj-chunks-str (xa-be-a64-push-nops-enc (fxshr rt-pad 2) nil)) ""))
          (ext-set0 (xa-obj-x64-str-set (nth 2 rt-res) (map)))
          (oenv (vec text-lbls data-lbls bss-lbls qs-set))
@@ -1444,7 +1444,7 @@
          (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-shaken-fns-opts modf code-refs nil nil nil) nil))
          (pre-refs (if uses-jit-p nil (xa-obj-a64-collect-ref-lbls udata code-refs)))
          (tramp-base (xa-append-fast
-                       (xa-obj-a64-rt-tramps-shaken (or apple-p (xa-tgt-android-p td)) nil uses-jit-p
+                       (xa-obj-a64-rt-tramps-shaken (or apple-p (xa-tgt-android-p td) (xa-tgt-alienos-p td)) nil uses-jit-p
                          (xa-sb-has-p "rt_gc_run" rt-names-m) pre-refs
                          (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" pre-refs))
                          (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" pre-refs))

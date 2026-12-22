@@ -359,7 +359,7 @@
         "rt_lib_ext_bytes_force_revoke_thread"))
 ;; Return true when `tgt-desc` supports the 13 POSIX native R2 ext-bytes host-mapping lifecycle exports.
 (def xa-ffi-tgt-has-eb-host-p (tgt-desc)
-  (or (null tgt-desc) (and (not (xa-tgt-wasm-p tgt-desc)) (not (xa-tgt-win64-abi-p tgt-desc)))))
+  (or (null tgt-desc) (and (not (xa-tgt-wasm-p tgt-desc)) (not (xa-tgt-win64-abi-p tgt-desc)) (not (xa-tgt-alienos-p tgt-desc)))))
 ;; Return the 19 logical C lifecycle export names (6 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
 (def xa-ffi-lifecycle-names (lib-pfx)
   (xa-append-fast (xa-ffi-lifecycle-names-core lib-pfx)
@@ -1331,6 +1331,10 @@
                               ("int64_t " . "alien_lib_thread_trim(void);\n")
                               ("int32_t " . "alien_lib_shutdown(void);\n")
                               ("const char *" . "alien_last_error(void);\n")) nil)
+                       (if (xa-tgt-alienos-p tgt-desc)
+                         (cat (cat "extern uint64_t " (cat pfx "alienos_pal_ctx;\n"))
+                              (cat "int64_t " (cat pfx "alienos_pal_set_ctx(void *ctx);\n")))
+                         "")
                        eb-life)
                      ""))
              (body (if (null exports) ""

@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
-;;; Pinned apples-to-apples web benchmark: the pure Typed Alien-S AlienOS web unikernel under /dev/kvm (1, 2, 4 and 8
-;;; vCPUs, poll and halt wake modes, in-kernel vhost-net over a multi-queue TAP with eBPF flow steering, virtio
-;;; checksum and TSO offloads, plus offload-off and hash-steering ablation arms) against
-;;; AlienWeb, C -O3 epoll, Go net/http and Node.js on host Linux TCP loopback, grouped by equal host-core budgets
-;;; (1, 2, 4 and 8 reserved cores), with the same load generator, request bytes, workloads (W1 JSON API, W8a 10k
-;;; KV, W4 SSR HTML) and order-bound checksum verification of every response body.
-;;; Everything runs inside a private user + network namespace (unshare -Urn), so it needs /dev/kvm,
-;;; /dev/vhost-net and /dev/net/tun access but no root.
+;;; Pinned apples-to-apples web benchmark (Wave 3): real ordinary GC-managed AlienWeb (`lib/web/h1.aln` + shared
+;;; `bench/web/bench_web_handlers.aln` compiled with `--target x86-64-alienos --lib`) running on top of the
+;;; freestanding Typed Alien-S AlienOS Ring-0 kernel (`/dev/kvm` + `vhost-net` + AlienNet TCP/IP, `aw-*` arms),
+;;; plus Wave 2's pure Typed Alien-S ceiling reference (`uk-*`), Linux TCP loopback (`alienweb-*`, `c-*`, `go-4`,
+;;; `node-4`), and Linux true 2-netns L2/L3 Ethernet `veth` control arms (`alienweb-veth-*`, `c-veth-*`), grouped
+;;; by equal host-core budgets (1, 2, 4 and 8 reserved cores), with the same load generator, request bytes,
+;;; workloads (W1 JSON API, W8a 10k KV, W4 SSR HTML), order-bound checksum parity, prefault ablation, heap
+;;; telemetry, and separately reported parked-VM `warm_wake_ms`.
 ;;; Usage from the repository root:
 ;;;   run_uk_web_bench.aln [--rounds N] [--quick] [--srv-cpus A,B,C,D] [--vhost-cpus E,F,G,H]
 ;;;                        [--lg-cpus I,J,...] [--arms a,b,...] [--out-json PATH]
@@ -20,6 +20,9 @@
 
 ;; Guest IPv4 address on the TAP link (the host side is 10.0.0.1/24).
 (def- guest-ip () -> str "10.0.0.22")
+
+;; Server IPv4 address on the 2-netns Linux veth link (the loadgen side is 10.0.2.1/24).
+(def- veth-ip () -> str "10.0.2.2")
 
 ;; Host header sent by every arm, so request bytes are identical whatever address is dialed.
 (def- host-header () -> str "bench.local:18080")
@@ -113,7 +116,7 @@
 (def- push-range ((lo i64) (hi i64) (acc (list str))) -> (list str)
   (if (> lo hi) acc (push-range (+ lo 1) hi (cons (str lo) acc))))
 
-;; True when every element of xs occurs in ys (sets of at most a few hundred CPU ids).
+;; True when every element of xs occurs in ys.
 (def- subset-p ((xs (list str)) (ys (list str))) -> bool
   (or (null xs) (and (member (car xs) ys) (subset-p (cdr xs) ys))))
 
@@ -136,7 +139,7 @@
     ((<= i 0) (car xs))
     (t (nth-f64 (cdr xs) (- i 1)))))
 
-;; Quantile num/den of xs by floor index (n - 1) * num / den (median 1/2, quartiles 1/4 and 3/4).
+;; Quantile num/den of xs by floor index (n - 1) * num / den.
 (def- quant ((xs (list f64)) (num i64) (den i64)) -> f64
   (let ((sorted (s/sort-f64s xs)))
     (nth-f64 sorted (/ (* (- (length xs) 1) num) den))))
@@ -144,7 +147,7 @@
 ;; One decimal place.
 (def- f1 ((x f64)) -> str (s/fmt-f64-1 x))
 
-;; True when no element of xs occurs in ys (CPU lists of at most 20 entries).
+;; True when no element of xs occurs in ys.
 (def- disjoint-p ((xs (list str)) (ys (list str))) -> bool
   (cond
     ((null xs) t)
@@ -158,7 +161,7 @@
 ;; ---------------------------------------------------------------------------------------------------------
 ;; Host facts and idle-CPU selection.
 
-;; Sum of the decimal fields of a /proc/stat row (after its label) and of its idle + iowait fields.
+;; Sum of the decimal fields of a /proc/stat row and of its idle + iowait fields.
 (def- row-sums ((fs (list str)) (i i64) (tot i64) (idle i64)) -> pair
   (if (null fs) (cons idle tot)
     (let ((v (let ((x (s/parse-uint (car fs)))) (if (null x) 0 x))))
@@ -174,7 +177,7 @@
           (cpu-rows (cdr ls) (cons (list (s/parse-uint (sub (car p) 3 (len (car p)))) (car sums) (cdr sums)) acc)))
         (cpu-rows (cdr ls) acc)))))
 
-;; Sort keys (idle permille * 100000 + cpu) from two /proc/stat samples, so an integer sort orders by idleness.
+;; Sort keys (idle permille * 100000 + cpu) from two /proc/stat samples.
 (def- idle-keys ((a (list any)) (b (list any)) (acc (list int))) -> (list int)
   (if (or (null a) (null b)) acc
     (let* ((x (car a)) (y (car b))
@@ -211,7 +214,7 @@
     (if (= (at r 0) 0) (s/trim (car (s/split-lines (cat (at r 1) "\n")))) "n/a")))
 
 ;; ---------------------------------------------------------------------------------------------------------
-;; Build and namespace setup.
+;; Build and namespace / veth setup.
 
 ;; Runs a command (bounded), returning stdout or raising with its diagnostics.
 (def- run! ((argv (list (? str))) (secs i64)) -> str (!fs-ro !exec)
@@ -219,35 +222,96 @@
     (if (= (at r 0) 0) (at r 1)
       (error (cat "command failed (" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
 
-;; Builds the unikernel, VMM, load generator and every Linux server arm into `work`.
+;; Builds the AlienWeb-on-AlienOS ELF, Wave 2 unikernel, VMM, loadgen, and Linux server arms into `work`.
 (def- build-all ((work str)) -> nil (!fs-ro !fs !exec !io)
-  (print "Building unikernel, VMM, load generator and Linux server arms...")
+  (print "Building AlienOS ELF, Wave 2 unikernel, VMM, loadgen and Linux server arms...")
   (run! (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_web_build.aln" work) 900)
   (run! (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "bench/web/bench_web_alien.aln"
               "--out-elf" (cat work "/bench_web_alien"))
         900)
   (run! (list (sh/which "gcc") "-O3" "-pthread" "bench/web/bench_web_c.c" "-o" (cat work "/bench_web_c")) 300)
   (run! (list (sh/which "go") "build" "-o" (cat work "/bench_web_go") "bench/web/bench_web_go.go") 600)
+  (write-file (cat work "/app/uk_http_probe.aln") (read-file "bench/alien_os/uk_web/uk_http_probe.aln"))
+  (run! (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+              "--file" (cat work "/app/uk_http_probe.aln") "--out-elf" (cat work "/uk_http_probe"))
+        300)
   nil)
 
-;; Creates the multi-queue TAP (vnet_hdr) with the host side at 10.0.0.1/24 and brings loopback up.
-(def- setup-net () -> nil (!fs-ro !exec)
+;; Terminate the single-process peer veth netns holder (`exec -a uk-web-veth-hold tail -f --pid=<owner>`) after
+;; verifying PID > 1 and `/proc/<pid>/cmdline` identity, confirming complete exit (zero orphan child processes).
+(def- teardown-veth ((nsp str)) -> nil (!fs-ro !exec)
+  (let ((pid (s/parse-uint nsp)))
+    (if (and (not (null pid)) (> pid 1))
+      (let* ((cf (cat "/proc/" nsp "/cmdline"))
+             (cmd (if (sh/file-p cf) (read-file cf) "")))
+        (if (s/contains cmd "uk-web-veth-hold")
+          (progn
+            (sh/exec-timeout 5 nil (list "kill" "-TERM" nsp) nil)
+            (sh/exec-timeout 5 nil (list "/bin/sh" "-c"
+              (cat "i=0; while kill -0 " nsp " 2>/dev/null; do i=$((i+1)); [ $i -gt 20 ] && { kill -9 " nsp " 2>/dev/null; break; }; sleep 0.01; done"))
+              nil))))))
+  nil)
+
+;; Creates tap0 (10.0.0.1/24), lo, and a peer netns connected via real L2/L3 veth (10.0.2.1/24 <-> 10.0.2.2/24).
+;; Uses single-process `exec -a uk-web-veth-hold tail -f --pid="$owner" -s 0.25 /dev/null` where `owner` is
+;; bench-in's PID from `/proc/self/stat` (zero sub-child, unbounded lifetime, instant TERM cleanup, auto-exit on owner death).
+(def- setup-net ((work str)) -> str (!fs-ro !exec !try)
   (run! (list "ip" "link" "set" "lo" "up") 30)
   (run! (list "ip" "tuntap" "add" "dev" "tap0" "mode" "tap" "multi_queue" "vnet_hdr") 30)
   (run! (list "ip" "addr" "add" "10.0.0.1/24" "dev" "tap0") 30)
   (run! (list "ip" "link" "set" "tap0" "up") 30)
-  nil)
+  (let* ((pf (cat work "/veth.pid"))
+         (owner (car (s/split-ws (read-file "/proc/self/stat"))))
+         (sh-cmd (cat "rm -f \"" pf "\"; "
+                      "unshare -n /bin/bash -c 'echo $$ > \"$1\"; exec -a uk-web-veth-hold tail -f --pid=\"$2\" -s 0.25 /dev/null' _ \"" pf "\" \"" owner "\" </dev/null >/dev/null 2>&1 & "
+                      "CP=$!; i=0; while [ ! -s \"" pf "\" ]; do i=$((i+1)); "
+                      "[ $i -gt 200 ] && { kill -9 \"$CP\" 2>/dev/null; wait \"$CP\" 2>/dev/null; exit 1; }; sleep 0.01; done; "
+                      "NSP=$(cat \"" pf "\"); "
+                      "if ! { ip link add veth0 type veth peer name veth1 && "
+                      "  ip link set veth1 netns \"$NSP\" && "
+                      "  ip addr add 10.0.2.1/24 dev veth0 && ip link set veth0 up && "
+                      "  nsenter -t \"$NSP\" -n ip link set lo up && "
+                      "  nsenter -t \"$NSP\" -n ip addr add 10.0.2.2/24 dev veth1 && "
+                      "  nsenter -t \"$NSP\" -n ip link set veth1 up; }; then "
+                      "  kill -TERM \"$NSP\" \"$CP\" 2>/dev/null || true; sleep 0.05; "
+                      "  kill -9 \"$NSP\" \"$CP\" 2>/dev/null || true; exit 1; fi; echo \"$NSP\""))
+         (tr (xa-try (lambda () (s/trim (run! (list "/bin/sh" "-c" sh-cmd) 30))))))
+    (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
+      (progn
+        (if (sh/file-p pf) (teardown-veth (s/trim (read-file pf))))
+        (error (cat "setup-net failed: " (str (at tr 1)))))
+      (let* ((nsp (at tr 1)) (pid (s/parse-uint nsp)))
+        (if (or (null pid) (<= pid 1))
+          (progn
+            (if (sh/file-p pf) (teardown-veth (s/trim (read-file pf))))
+            (error (cat "setup-net: invalid peer netns pid: " nsp)))
+          nsp)))))
 
 ;; ---------------------------------------------------------------------------------------------------------
 ;; Arms.
 
-;; vhost busy-poll window (us) of the poll arms ($UK_WEB_BUSYLOOP_US, default 50): with the guest polling its
-;; rings and vhost polling the TX ring, steady state needs no QueueNotify exits; halt arms use plain kicks.
+;; vhost busy-poll window (us) of the poll arms ($UK_WEB_BUSYLOOP_US, default 50).
 (def- busyloop-us () -> str !exec
   (let ((v (sh/getenv "UK_WEB_BUSYLOOP_US"))) (if (and v (s/digits-p v)) v "50")))
 
-;; uk_vmm argv: `cpus` vCPUs in `mode`, vCPU pins, vhost pins, the taskset CPU list of the whole VMM process, and
-;; extra VMM flags (ablations: --offload 0, --steer hash).
+;; True when `arm` is a KVM unikernel arm (`aw-*` or `uk-*`).
+(def- kvm-arm-p ((arm str)) -> bool
+  (or (s/starts-with arm "aw-") (s/starts-with arm "uk-")))
+
+;; True when `arm` is a Linux 2-netns `veth` control arm.
+(def- veth-arm-p ((arm str)) -> bool
+  (s/contains arm "-veth-"))
+
+;; uk_vmm argv for Wave 3 `uk_alienweb.elf` (`aw-*` arms).
+(def- aw-cmd ((work str) (cpus i64) (queues i64) (mode str) (amode str) (pins str) (vpins str) (allowed str)
+              (extra (list str))) -> (list (? str)) (!fs-ro !exec)
+  (append (list "taskset" "-c" allowed (cat work "/uk_vmm") "--kernel" (cat work "/uk_alienweb.elf")
+                "--cpus" (str cpus) "--queues" (str queues) "--tap" "tap0" "--ip" (guest-ip) "--port" (str (port))
+                "--mode" mode "--app-mode" amode "--pin" pins "--vhost-pin" vpins
+                "--busyloop-us" (if (equal mode "poll") (busyloop-us) "0"))
+          extra))
+
+;; uk_vmm argv for Wave 2 `uk_guest.bin` (`uk-*` ceiling reference arms).
 (def- uk-cmd ((work str) (cpus i64) (mode str) (pins str) (vpins str) (allowed str) (extra (list str)))
   -> (list (? str)) (!fs-ro !exec)
   (append (list "taskset" "-c" allowed (cat work "/uk_vmm") "--kernel" (cat work "/uk_guest.bin")
@@ -264,48 +328,84 @@
 ;; Reserved host core count of `arm`.
 (def- arm-cores ((arm str)) -> i64
   (cond
-    ((member arm (list "uk-1v-halt-1c" "uk-1v-halt-1c-nooff" "alienweb-1" "c-1")) 1)
-    ((member arm (list "uk-1v-poll" "uk-1v-halt" "uk-2v-halt-2c" "alienweb-2" "c-2")) 2)
-    ((member arm (list "uk-4v-poll" "uk-4v-poll-hash" "uk-8v-halt-8c" "alienweb-8" "c-8")) 8)
+    ((member arm (list "aw-1v-halt-1c" "aw-1v-halt-1c-nopf" "uk-1v-halt-1c" "uk-1v-halt-1c-nooff"
+                       "alienweb-1" "alienweb-veth-1" "c-1" "c-veth-1"))
+     1)
+    ((member arm (list "aw-2v-halt-2c" "aw-1v-poll-2c" "uk-1v-poll" "uk-1v-halt" "uk-2v-halt-2c"
+                       "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"))
+     2)
+    ((member arm (list "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "uk-4v-poll" "uk-4v-poll-hash"
+                       "uk-8v-halt-8c" "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))
+     8)
     (t 4)))
 
-;; vCPU count of a unikernel arm ("uk-<N>v-...").
+;; vCPU count of a KVM arm ("aw-<N>v-..." or "uk-<N>v-...").
 (def- arm-vcpus ((arm str)) -> i64
   (let ((v (s/parse-uint (sub arm 3 (string-find arm "v" 3))))) (if (null v) 1 v)))
 
-;; Server argv of `arm` for workload `wl` (leading --env=K=V entries are applied by the load generator).
-(def- arm-cmd ((arm str) (wl str) (work str) (sc (list str)) (vc (list str))) -> (list (? str)) (!fs-ro !exec)
+;; Virtio queue count of a KVM arm (defaults to vCPU count unless `NvMq` is specified).
+(def- arm-queues ((arm str)) -> i64
+  (cond
+    ((s/contains arm "1v3q") 3)
+    ((s/contains arm "2v6q") 6)
+    (t (arm-vcpus arm))))
+
+;; Server argv of `arm` for workload `wl`.
+(def- arm-cmd ((arm str) (wl str) (work str) (sc (list str)) (vc (list str)) (nsp str)) -> (list (? str)) (!fs-ro !exec)
   (let* ((p (str (port)))
          (cpus (arm-cpus arm sc vc))
          (cl (string-join cpus ","))
          (n (str (length cpus)))
          (amode (if (equal wl "w8") "kv" "http")))
     (cond
+      ((equal arm "aw-1v-halt-1c") (aw-cmd work 1 1 "halt" amode (nth 0 cpus) (nth 0 cpus) cl (list "--prefault" "1")))
+      ((equal arm "aw-1v-halt-1c-nopf")
+       (aw-cmd work 1 1 "halt" amode (nth 0 cpus) (nth 0 cpus) cl (list "--prefault" "0")))
+      ((equal arm "aw-2v-halt-2c") (aw-cmd work 2 2 "halt" amode cl cl cl nil))
+      ((equal arm "aw-1v-poll-2c") (aw-cmd work 1 1 "poll" amode (nth 0 cpus) (nth 1 cpus) cl nil))
+      ((equal arm "aw-2v-poll-4c")
+       (aw-cmd work 2 2 "poll" amode (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl nil))
+      ((equal arm "aw-4v-halt-4c") (aw-cmd work 4 4 "halt" amode cl cl cl nil))
+      ((equal arm "aw-1v3q-poll-4c")
+       (aw-cmd work 1 3 "poll" amode (nth 0 cpus) (string-join (drop-n cpus 1) ",") cl nil))
+      ((equal arm "aw-4v-poll-8c")
+       (aw-cmd work 4 4 "poll" amode (string-join sc ",") (string-join vc ",") cl nil))
+      ((equal arm "aw-8v-halt-8c") (aw-cmd work 8 8 "halt" amode cl cl cl nil))
+      ((equal arm "aw-2v6q-poll-8c")
+       (aw-cmd work 2 6 "poll" amode (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl nil))
       ((equal arm "uk-1v-halt-1c") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 0 cpus) cl nil))
       ((equal arm "uk-1v-halt-1c-nooff") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 0 cpus) cl (list "--offload" "0")))
       ((equal arm "uk-1v-poll") (uk-cmd work 1 "poll" (nth 0 cpus) (nth 1 cpus) cl nil))
       ((equal arm "uk-1v-halt") (uk-cmd work 1 "halt" (nth 0 cpus) (nth 1 cpus) cl nil))
       ((equal arm "uk-2v-halt-2c") (uk-cmd work 2 "halt" cl cl cl nil))
-      ((equal arm "uk-2v-poll") (uk-cmd work 2 "poll" (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl nil))
+      ((equal arm "uk-2v-poll")
+       (uk-cmd work 2 "poll" (string-join (take-n cpus 2) ",") (string-join (drop-n cpus 2) ",") cl nil))
       ((equal arm "uk-4v-halt") (uk-cmd work 4 "halt" cl cl cl nil))
       ((equal arm "uk-4v-poll") (uk-cmd work 4 "poll" (string-join sc ",") (string-join vc ",") cl nil))
       ((equal arm "uk-4v-poll-hash")
        (uk-cmd work 4 "poll" (string-join sc ",") (string-join vc ",") cl (list "--steer" "hash")))
       ((equal arm "uk-8v-halt-8c") (uk-cmd work 8 "halt" cl cl cl nil))
+      ((s/starts-with arm "alienweb-veth-")
+       (list (cat "--env=ALIEN_ACR_WORKERS=" n) "nsenter" "-t" nsp "-n" "taskset" "-c" cl
+             (cat work "/bench_web_alien") "--" amode p "--bind-any"))
       ((s/starts-with arm "alienweb-")
        (list (cat "--env=ALIEN_ACR_WORKERS=" n) "taskset" "-c" cl (cat work "/bench_web_alien") "--" amode p))
+      ((s/starts-with arm "c-veth-")
+       (list (cat "--env=BENCH_BIND_ADDR=" (veth-ip)) "nsenter" "-t" nsp "-n" "taskset" "-c" cl
+             (cat work "/bench_web_c") "http" p n))
       ((s/starts-with arm "c-") (list "taskset" "-c" cl (cat work "/bench_web_c") "http" p n))
       ((equal arm "go-4") (list "--env=GOMAXPROCS=4" "taskset" "-c" cl (cat work "/bench_web_go") "http" p))
       ((equal arm "node-4") (list "taskset" "-c" cl (sh/which "node") "bench/web/bench_web_node.mjs" "http" p))
       (t (error (cat "unknown arm " arm))))))
 
-;; Default arms, grouped by reserved host cores (1, 2, 4, 8). `-nooff` (no virtio offloads) and `-hash`
-;; (stateless hash flow steering) are ablation arms of the Wave 2 changes.
+;; Default Wave 3 arms, grouped by reserved host cores (1, 2, 4, 8).
 (def- default-arms () -> (list str)
-  (list "uk-1v-halt-1c" "uk-1v-halt-1c-nooff" "alienweb-1" "c-1"
-        "uk-1v-poll" "uk-1v-halt" "uk-2v-halt-2c" "alienweb-2" "c-2"
-        "uk-2v-poll" "uk-4v-halt" "alienweb-4" "c-4" "go-4" "node-4"
-        "uk-4v-poll" "uk-4v-poll-hash" "uk-8v-halt-8c" "alienweb-8" "c-8"))
+  (list "aw-1v-halt-1c" "aw-1v-halt-1c-nopf" "uk-1v-halt-1c" "alienweb-1" "alienweb-veth-1" "c-1" "c-veth-1"
+        "aw-2v-halt-2c" "aw-1v-poll-2c" "uk-2v-halt-2c" "alienweb-2" "alienweb-veth-2" "c-2" "c-veth-2"
+        "aw-2v-poll-4c" "aw-4v-halt-4c" "aw-1v3q-poll-4c" "uk-2v-poll" "uk-4v-halt"
+        "alienweb-4" "alienweb-veth-4" "c-4" "c-veth-4" "go-4" "node-4"
+        "aw-4v-poll-8c" "aw-8v-halt-8c" "aw-2v6q-poll-8c" "uk-4v-poll" "uk-8v-halt-8c"
+        "alienweb-8" "alienweb-veth-8" "c-8" "c-veth-8"))
 
 ;; Workload request budget: (clients reqs-per-client ready-path).
 (def- wl-spec ((wl str) (quick bool)) -> (list any)
@@ -322,26 +422,33 @@
 (def- all-ids-p ((ls (list str)) (i i64) (n i64)) -> bool
   (or (>= i n) (and (not (null (keep-containing ls (cat "UK_READY vcpu=" (str i) " ") nil))) (all-ids-p ls (+ i 1) n))))
 
-;; True when the lines carry exactly the vCPU ids i..n-1 in order.
-(def- vcpu-lines-p ((ls (list str)) (i i64) (n i64)) -> bool
-  (if (null ls) (= i n) (and (equal (field (car ls) "vcpu") (str i)) (vcpu-lines-p (cdr ls) (+ i 1) n))))
+;; True when the lines carry exactly the dev ids 0..n-1 in order.
+(def- dev-lines-p ((ls (list str)) (i i64) (n i64)) -> bool
+  (if (null ls) (= i n) (and (equal (field (car ls) "dev") (str i)) (dev-lines-p (cdr ls) (+ i 1) n))))
 
-;; One sample: a fresh server under the pinned load generator in bench mode (UK arms start from a cold neighbor
-;; cache); returns the load generator output.
-(def- sample ((arm str) (wl str) (work str) (sc (list str)) (vc (list str)) (lc (list str)) (quick bool)) -> str
-  (!fs-ro !exec)
+;; One sample: a fresh server under the pinned load generator in bench mode.
+(def- sample ((arm str) (wl str) (work str) (sc (list str)) (vc (list str)) (lc (list str)) (nsp str) (quick bool)) -> str (!fs-ro !exec)
   (let* ((spec (wl-spec wl quick))
-         (uk (s/starts-with arm "uk-"))
+         (uk (kvm-arm-p arm))
+         (vh (veth-arm-p arm))
          (_ (if uk (run! (list "ip" "neigh" "flush" "dev" "tap0") 30) ""))
-         (env (list (cons "LOADGEN_HOST" (if uk (guest-ip) "127.0.0.1")) (cons "LOADGEN_HOST_HEADER" (host-header))
+         (host
+           (cond
+             (uk (guest-ip))
+             (vh (if (sh/exists-p (cat "/proc/" nsp "/ns/net"))
+                   (veth-ip)
+                   (error (cat "veth peer netns holder gone (pid " nsp ") before " arm "/" wl))))
+             (t "127.0.0.1")))
+         (env (list (cons "LOADGEN_HOST" host) (cons "LOADGEN_HOST_HEADER" (host-header))
                     (cons "GOMAXPROCS" (str (length lc)))))
          (argv (append (list "taskset" "-c" (string-join lc ",") (cat work "/loadgen") "bench" wl (str (port))
                              (str (nth 0 spec)) (str (nth 1 spec)) (nth 2 spec))
-                       (arm-cmd arm wl work sc vc)))
+                       (arm-cmd arm wl work sc vc nsp)))
          (r (sh/exec-timeout 600 env argv nil))
-         (vcpus (if uk (arm-vcpus arm) 0)))
+         (vcpus (if uk (arm-vcpus arm) 0))
+         (nqs (if uk (arm-queues arm) 0)))
     (if (and (= (at r 0) 0) (not (null (lines-with (at r 1) "mode=")))
-             (or (not uk) (and (vcpu-lines-p (lines-with (at r 1) "UK_STATS") 0 vcpus)
+             (or (not uk) (and (dev-lines-p (lines-with (at r 1) "UK_STATS") 0 nqs)
                                (ready-ids-p (lines-with (at r 1) "UK_READY") vcpus)
                                (not (null (lines-with (at r 1) "UK_MEM"))))))
       (at r 1)
@@ -358,6 +465,10 @@
 (def- uk-sum ((out str) (key str)) -> f64
   (sum-key (lines-with out "UK_STATS") key 0.0))
 
+;; Sum of a numeric field across the UK_HEAP lines of a sample.
+(def- heap-sum ((out str) (key str)) -> f64
+  (sum-key (lines-with out "UK_HEAP") key 0.0))
+
 ;; Ratio a / b, or 0.0 when b is 0.
 (def- per ((a f64) (b f64)) -> f64
   (if (> b 0.0) (/ a b) 0.0))
@@ -369,9 +480,6 @@
          (http (uk-sum out "http"))
          (mem (lines-with out "UK_MEM"))
          (rdy (lines-with out "UK_READY vcpu=0 ")))
-    ;; The VMM prints -1 for guest boot phases whose TSC stamps were out of order (a guest bug): fail the sample if
-    ;; any vCPU reports one. Every server must also have run with transparent huge pages allowed (srv_thp=1) when
-    ;; the host offers them, and with a known THP state otherwise.
     (if (not (null (keep-containing (lines-with out "UK_READY") "=-" nil)))
       (error (cat "invalid guest boot timeline: " (car (keep-containing (lines-with out "UK_READY") "=-" nil)))))
     (if (not (or (equal (field res "srv_thp") "1")
@@ -397,18 +505,21 @@
             "uk_guest_resident_kib" (if (null mem) 0.0 (fnum (car mem) "guest_resident_kib"))
             "uk_guest_ram_kib" (if (null mem) 0.0 (fnum (car mem) "guest_ram_kib"))
             "uk_anon_huge_kib" (if (null mem) 0.0 (fnum (car mem) "anon_huge_kib"))
+            "uk_heap_hwm_kib" (heap-sum out "hwm_kib")
+            "uk_heap_mmaps" (heap-sum out "mmaps")
+            "uk_heap_zeroed_kib" (heap-sum out "zeroed_kib")
             "uk_tso_segs_per_req" (per (uk-sum out "tso_segs") http)
             "uk_vcpu_req_skew" (stat-skew (lines-with out "UK_STATS") "http")
             "uk_boot_ready_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "boot_us") 1000.0))
             "uk_boot_kvm_vm_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "kvm_vm_us") 1000.0))
             "uk_boot_vcpu_created_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "vcpu_created_us") 1000.0))
+            "uk_boot_prefault_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "prefault_us") 1000.0))
             "uk_boot_guest_kv_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_kv_us") 1000.0))
             "uk_boot_guest_vnet_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_vnet_us") 1000.0))
             "uk_boot_guest_net_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "guest_net_us") 1000.0)))
       (map))))
 
-;; Largest over smallest `key` across the lines (1.0 for a single line; -1.0 when some line reports 0, so an idle
-;; vCPU never reads as balanced).
+;; Largest over smallest `key` across the lines (1.0 for a single line; -1.0 when some line reports 0).
 (def- stat-skew ((ls (list str)) (key str)) -> f64
   (let ((hi (stat-max ls key 0.0))
         (lo (stat-min ls key -1.0)))
@@ -434,8 +545,7 @@
 (def- max-of ((xs (list f64)) (acc f64)) -> f64
   (if (null xs) acc (max-of (cdr xs) (if (> (car xs) acc) (car xs) acc))))
 
-;; Median summary of one (arm, workload) cell plus the req/s quartiles, raw per-round req/s, and the largest
-;; per-sample full-TX-ring count.
+;; Median summary of one (arm, workload) cell.
 (def- summarize ((recs (list any)) (cores i64)) -> (map str any)
   (let ((rps (vals-of recs "rps" nil)))
     (put-meds (pairs-map (list "samples" (length recs) "cores" cores "checksum" (get (car recs) "checksum")
@@ -445,13 +555,14 @@
                          (map))
               recs
               (list "rps" "rps_per_core" "p50_us" "p95_us" "p99_us" "p999_us" "first200_ms" "srv_cpu_us_per_req"
-                    "lg_cpu_us_per_req" "srv_hwm_kib" "srv_thp_enabled" "uk_busy_cyc_per_req" "uk_http_cyc_per_req" "uk_kicks_per_req"
-                    "uk_halts_per_req" "uk_bufs_per_req" "uk_retx" "uk_tx_full" "uk_drops" "uk_guest_resident_kib"
-                    "uk_guest_ram_kib" "uk_anon_huge_kib" "uk_tso_segs_per_req" "uk_vcpu_req_skew" "uk_boot_ready_ms" "uk_boot_kvm_vm_ms"
-                    "uk_boot_vcpu_created_ms" "uk_boot_guest_kv_ms" "uk_boot_guest_vnet_ms" "uk_boot_guest_net_ms"))))
+                    "lg_cpu_us_per_req" "srv_hwm_kib" "srv_thp_enabled" "uk_busy_cyc_per_req" "uk_http_cyc_per_req"
+                    "uk_kicks_per_req" "uk_halts_per_req" "uk_bufs_per_req" "uk_retx" "uk_tx_full" "uk_drops"
+                    "uk_guest_resident_kib" "uk_guest_ram_kib" "uk_anon_huge_kib" "uk_heap_hwm_kib" "uk_heap_mmaps"
+                    "uk_heap_zeroed_kib" "uk_tso_segs_per_req" "uk_vcpu_req_skew" "uk_boot_ready_ms"
+                    "uk_boot_kvm_vm_ms" "uk_boot_vcpu_created_ms" "uk_boot_prefault_ms" "uk_boot_guest_kv_ms"
+                    "uk_boot_guest_vnet_ms" "uk_boot_guest_net_ms"))))
 
-;; Raises unless every record's order-bound checksum equals `want` (Go's W4 is checked against its own first
-;; sample: html/template spells quotes `&#34;`/`&#39;`).
+;; Raises unless every record's order-bound checksum equals `want`.
 (def- all-checksums ((recs (list any)) (want str) (what str)) -> nil
   (cond
     ((null recs) nil)
@@ -459,7 +570,7 @@
      (error (cat "checksum mismatch " what ": " (get (car recs) "ordered_checksum") " != " want)))
     (t (all-checksums (cdr recs) want what))))
 
-;; Reference order-bound checksum of workload wl: the first sample of the first arm that is not Go's W4.
+;; Reference order-bound checksum of workload wl.
 (def- parity-ref ((raw any) (arms (list str)) (wl str)) -> str
   (cond
     ((null arms) "")
@@ -476,40 +587,39 @@
       (check-parity raw (cdr arms) wl ref))))
 
 ;; ---------------------------------------------------------------------------------------------------------
-;; Main flow.
+;; Main flow, calibration, and separately reported parked-VM warm_wake_ms.
 
-;; Runs one (round, workload) over `todo` arms, adding each sample record to `cells` under "arm/wl".
+;; Runs one (round, workload) over `todo` arms.
 (def- run-arms ((todo (list str)) (wl str) (r i64) (work str) (sc (list str)) (vc (list str)) (lc (list str))
-                (quick bool) (cells any)) -> any (!fs-ro !exec !io)
+                (nsp str) (quick bool) (cells any)) -> any (!fs-ro !exec !io)
   (if (null todo) cells
     (let* ((a (car todo))
-           (rec (parse-sample (sample a wl work sc vc lc quick) (arm-cores a)))
+           (rec (parse-sample (sample a wl work sc vc lc nsp quick) (arm-cores a)))
            (k (cat a "/" wl)))
       (print (cat "  round " (str (+ r 1)) " " wl " " a ": " (f1 (get rec "rps")) " req/s p50 " (f1 (get rec "p50_us"))
-                  " us p99 " (f1 (get rec "p99_us")) " us"))
-      (run-arms (cdr todo) wl r work sc vc lc quick (put cells k (cons rec (get-or cells k nil)))))))
+                  " us p99 " (f1 (get rec "p99_us")) " us f200 " (s/fmt-f64-2 (get rec "first200_ms")) " ms"))
+      (run-arms (cdr todo) wl r work sc vc lc nsp quick (put cells k (cons rec (get-or cells k nil)))))))
 
 ;; Runs the workloads of one round in order.
 (def- run-wls ((wls (list str)) (rot (list str)) (r i64) (work str) (sc (list str)) (vc (list str)) (lc (list str))
-               (quick bool) (cells any)) -> any (!fs-ro !exec !io)
+               (nsp str) (quick bool) (cells any)) -> any (!fs-ro !exec !io)
   (if (null wls) cells
-    (run-wls (cdr wls) rot r work sc vc lc quick (run-arms rot (car wls) r work sc vc lc quick cells))))
+    (run-wls (cdr wls) rot r work sc vc lc nsp quick (run-arms rot (car wls) r work sc vc lc nsp quick cells))))
 
-;; Runs rounds r..rounds-1: arms rotate by one position per round and every other round reverses both the arm
-;; and the workload order, so no arm or workload keeps a fixed position.
+;; Runs rounds r..rounds-1 with round-robin arm rotation and alternating order.
 (def- run-rounds ((arms (list str)) (wls (list str)) (r i64) (rounds i64) (work str) (sc (list str)) (vc (list str))
-                  (lc (list str)) (quick bool) (cells any)) -> any (!fs-ro !exec !io)
+                  (lc (list str)) (nsp str) (quick bool) (cells any)) -> any (!fs-ro !exec !io)
   (if (>= r rounds) cells
     (let* ((k (mod r (length arms)))
            (rot0 (append (drop-n arms k) (take-n arms k)))
            (odd (= (mod r 2) 1))
            (rot (if odd (reverse rot0) rot0)))
-      (run-rounds arms wls (+ r 1) rounds work sc vc lc quick
-                  (run-wls (if odd (reverse wls) wls) rot r work sc vc lc quick cells)))))
+      (run-rounds arms wls (+ r 1) rounds work sc vc lc nsp quick
+                  (run-wls (if odd (reverse wls) wls) rot r work sc vc lc nsp quick cells)))))
 
-;; Exit-cost calibration boot: in-kernel and userspace MMIO exit cycles plus the host syscall reference.
-(def- calibrate ((work str) (sc (list str)) (vc (list str)) (lc (list str))) -> (map str any) (!fs-ro !exec)
-  (let* ((cmd (append (arm-cmd "uk-1v-poll" "w8" work sc vc) (list "--calibrate" "1")))
+;; Exit-cost calibration boot: in-kernel and userspace MMIO exit cycles plus host syscall reference.
+(def- calibrate ((work str) (sc (list str)) (vc (list str)) (lc (list str)) (nsp str)) -> (map str any) (!fs-ro !exec)
+  (let* ((cmd (append (arm-cmd "uk-1v-poll" "w8" work sc vc nsp) (list "--calibrate" "1")))
          (out (run! (append (list "env" (cat "LOADGEN_HOST=" (guest-ip)) "taskset" "-c" (string-join lc ",")
                                   (cat work "/loadgen") "bench" "w8" (str (port)) "1" "64" "/kv/1")
                             cmd)
@@ -522,6 +632,40 @@
             "kernel_mmio_exit_ns" (/ (* 1000000.0 (fnum cal "kexit_cyc")) khz)
             "user_mmio_exit_ns" (/ (* 1000000.0 (fnum cal "uexit_cyc")) khz))
       (map))))
+
+;; Separately reported parked-VM warm_wake_ms: boots one aw-1v-halt-1c VM, warms ARP, parks it idle in HLT for
+;; 100 ms between probes, and measures end-to-end fresh TCP connect + W1 HTTP 200 validation (zero warmup)
+;; across exactly 5 wakes using pure-Alien uk_http_probe.
+(def- measure-warm-wake ((work str) (sc (list str)) (lc (list str))) -> (map str any) (!fs-ro !exec)
+  (let* ((p (str (port)))
+         (c0 (nth 0 sc))
+         (l0 (string-join lc ","))
+         (sh-cmd
+           (cat "OUT=\"" work "/warm_wake.log\"; "
+                "taskset -c " c0 " \"" work "/uk_vmm\" --kernel \"" work "/uk_alienweb.elf\" --cpus 1 --queues 1 "
+                "--tap tap0 --ip " (guest-ip) " --port " p " --mode halt --app-mode http --prefault 1 "
+                "--pin " c0 " --vhost-pin " c0 " > \"$OUT\" 2>&1 & VP=$!; "
+                "i=0; while ! grep -q UK_READY \"$OUT\" 2>/dev/null; do i=$((i+1)); [ $i -gt 400 ] && { kill $VP; exit 8; }; sleep 0.01; done; "
+                "taskset -c " l0 " \"" work "/uk_http_probe\" -- wake " (guest-ip) " " p " 2>&1 || { kill $VP; exit 10; }; "
+                "kill -TERM $VP; wait $VP 2>/dev/null || true"))
+         (out (run! (list "/bin/sh" "-c" sh-cmd) 60))
+         (ms (warm-wake-ms-list (lines-with out "WAKE_US ") nil)))
+    (if (not (= (length ms) 5))
+      (error (cat "measure-warm-wake: expected 5 valid wake samples, got " (str (length ms)))))
+    (pairs-map (list "samples" (length ms) "median_ms" (quant ms 1 2)
+                     "p25_ms" (quant ms 1 4) "p75_ms" (quant ms 3 4)
+                     "raw_ms" (apply vec ms))
+               (map))))
+
+;; Parse `WAKE_US <us>` lines into milliseconds.
+(def- warm-wake-ms-list ((ls (list str)) (acc (list f64))) -> (list f64)
+  (if (null ls) (reverse acc)
+    (let* ((ln (s/trim (car ls)))
+           (tok (s/trim (sub ln 8 (len ln))))
+           (v (s/parse-uint tok)))
+      (if (null v)
+        (error (cat "measure-warm-wake: malformed WAKE_US line: " ln))
+        (warm-wake-ms-list (cdr ls) (cons (/ (f64 v) 1000.0) acc))))))
 
 ;; Option value after `flag`, or `dflt`.
 (def- opt ((args (list str)) (flag str) (dflt str)) -> str
@@ -555,7 +699,7 @@
     (summarize-all raw (cdr ks)
                    (put acc (car ks) (summarize (get raw (car ks)) (get (car (get raw (car ks))) "cores"))))))
 
-;; Adds each record's core count (needed by summarize) to the raw cells.
+;; Adds each record's core count to the raw cells.
 (def- tag-cores ((raw any) (ks (list str)) (acc any)) -> any
   (if (null ks) acc
     (let* ((k (car ks))
@@ -579,7 +723,7 @@
      (runnable (cdr arms) acc))
     (t (runnable (cdr arms) (cons (car arms) acc)))))
 
-;; Selected value of a /sys/kernel/mm/transparent_hugepage policy file (the bracketed word), or "n/a".
+;; Selected value of a /sys/kernel/mm/transparent_hugepage policy file, or "n/a".
 (def- thp-policy ((name str)) -> str !fs-ro
   (let* ((p (cat "/sys/kernel/mm/transparent_hugepage/" name))
          (t0 (if (sh/exists-p p) (read-file p) ""))
@@ -588,12 +732,13 @@
     (if (< b 0) "n/a" (sub t0 (+ a 1) b))))
 
 ;; JSON document of a finished run.
-(def- result-doc ((args (list str)) (rounds i64) (quick bool) (sc (list str)) (vc (list str)) (lc (list str))
-                  (arms (list str)) (work str) (cal any) (cells any) (load0 str)) -> any (!fs-ro !exec)
+(def- result-doc ((rounds i64) (quick bool) (sc (list str)) (vc (list str)) (lc (list str))
+                  (arms (list str)) (work str) (cal any) (warm any) (cells any) (load0 str)) -> any (!fs-ro !exec)
   (pairs-map
-    (list "schema" "alien-os-uk-web-bench/3" "cpu_model" (cpuinfo "model name")
+    (list "schema" "alien-os-uk-web-bench/4" "cpu_model" (cpuinfo "model name")
           "hypervisor_guest" (if (s/contains (read-file "/proc/cpuinfo") " hypervisor") t nil)
-          "linux_release" (car (s/split-char (version (list "uname" "-r")) "-")) "gcc" (version (list (sh/which "gcc") "--version"))
+          "linux_release" (car (s/split-char (version (list "uname" "-r")) "-"))
+          "gcc" (version (list (sh/which "gcc") "--version"))
           "go" (version (list (sh/which "go") "version"))
           "node" (if (sh/which "node") (version (list (sh/which "node") "--version")) "n/a")
           "loadavg_before" load0 "loadavg_after" (s/trim (read-file "/proc/loadavg"))
@@ -603,18 +748,18 @@
                                   "loadgen" (string-join lc ","))
                             (map))
           "arm_cores" (arm-core-map arms (map))
-          "sizes_bytes" (pairs-map (list "uk_guest_image" (sh/file-size (cat work "/uk_guest.bin"))
+          "sizes_bytes" (pairs-map (list "uk_alienweb_elf" (sh/file-size (cat work "/uk_alienweb.elf"))
+                                         "uk_guest_image" (sh/file-size (cat work "/uk_guest.bin"))
                                          "uk_vmm" (sh/file-size (cat work "/uk_vmm"))
                                          "alienweb" (sh/file-size (cat work "/bench_web_alien"))
                                          "c" (sh/file-size (cat work "/bench_web_c"))
                                          "go" (sh/file-size (cat work "/bench_web_go")))
                                    (map))
-          "calibration" cal "cells" cells)
+          "calibration" cal "warm_wake_ms" warm "cells" cells)
     (map)))
 
-;; Runs the whole benchmark inside the private namespaces in scratch dir `work` (removed by with-temp-dir on
-;; every exit path, errors included).
-(def- bench-in ((work str)) -> i64 (!fs-ro !fs !exec !io)
+;; Runs the whole benchmark inside the private namespaces in scratch dir `work`.
+(def- bench-in ((work str)) -> i64 (!fs-ro !fs !exec !io !try)
   (let* ((args (cdr (sys-argv)))
          (quick (member "--quick" args))
          (rounds (let ((v (s/parse-uint (opt args "--rounds" (if quick "1" "5"))))) (if (or (null v) (< v 1)) 1 v)))
@@ -635,29 +780,44 @@
     (print (cat "CPUs: server " (string-join sc ",") " vhost " (string-join vc ",") " loadgen " (string-join lc ",")
                 " | loadavg " load0))
     (build-all work)
-    (setup-net)
-    (let* ((cal (calibrate work sc vc lc))
-           (raw0 (run-rounds arms wls 0 rounds work sc vc lc quick (map)))
-           (raw (tag-cores raw0 (map-keys raw0) (map)))
-           (cells (summarize-all raw (map-keys raw) (map))))
-      (print (cat "order-bound checksum parity: w1 " (check-parity raw arms "w1" (parity-ref raw arms "w1"))
-                  " w8 " (check-parity raw arms "w8" (parity-ref raw arms "w8"))
-                  " w4 " (check-parity raw arms "w4" (parity-ref raw arms "w4"))))
-      (print (report cells arms wls nil))
-      (print (cat "exit costs: kernel MMIO exit " (f1 (get cal "kernel_mmio_exit_ns")) " ns, userspace MMIO exit "
-                  (f1 (get cal "user_mmio_exit_ns")) " ns, host syscall " (f1 (get cal "host_syscall_ns")) " ns"))
-      (if (> (len out-json) 0)
-        (write-file out-json (json/encode-pretty (result-doc args rounds quick sc vc lc arms work cal cells load0))))
-      0)))
+    (let* ((nsp (setup-net work))
+           (res (xa-try
+                  (lambda ()
+                    (let* ((cal (calibrate work sc vc lc nsp))
+                           (warm (measure-warm-wake work sc lc))
+                           (raw0 (run-rounds arms wls 0 rounds work sc vc lc nsp quick (map))))
+                      (vec cal warm raw0)))))
+           (_td (teardown-veth nsp)))
+      (if (not (and (vecp res) (eq (at res 0) 'ok)))
+        (error (cat "benchmark run failed: " (str (if (and (vecp res) (>= (len res) 2)) (at res 1) res))))
+        (let* ((tup (at res 1))
+               (cal (at tup 0))
+               (warm (at tup 1))
+               (raw0 (at tup 2))
+               (raw (tag-cores raw0 (map-keys raw0) (map)))
+               (cells (summarize-all raw (map-keys raw) (map))))
+          (print (cat "order-bound checksum parity: w1 " (check-parity raw arms "w1" (parity-ref raw arms "w1"))
+                      " w8 " (check-parity raw arms "w8" (parity-ref raw arms "w8"))
+                      " w4 " (check-parity raw arms "w4" (parity-ref raw arms "w4"))))
+          (print (report cells arms wls nil))
+          (print (cat "parked-VM warm_wake_ms (separate from cold first200_ms): median "
+                      (s/fmt-f64-2 (get warm "median_ms")) " ms [" (s/fmt-f64-2 (get warm "p25_ms")) ".."
+                      (s/fmt-f64-2 (get warm "p75_ms")) "]"))
+          (print (cat "exit costs: kernel MMIO exit " (f1 (get cal "kernel_mmio_exit_ns")) " ns, userspace MMIO exit "
+                      (f1 (get cal "user_mmio_exit_ns")) " ns, host syscall " (f1 (get cal "host_syscall_ns")) " ns"))
+          (if (> (len out-json) 0)
+            (write-file out-json (json/encode-pretty (result-doc rounds quick sc vc lc arms work cal warm cells load0))))
+          0)))))
 
-;; Entry: re-executes itself inside `unshare -Urn` (private user + network namespace), then benchmarks.
+;; Entry: re-executes itself inside `unshare -Urn`, then benchmarks.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((not (and (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")))
        (print "[SKIP] uk_web bench: /dev/kvm, /dev/vhost-net or /dev/net/tun missing") 0)
-      ((not (and (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip") (sh/which "taskset")))
-       (print "[SKIP] uk_web bench: go, gcc, unshare, ip or taskset not found") 0)
+      ((not (and (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip") (sh/which "taskset")
+                 (sh/which "nsenter")))
+       (print "[SKIP] uk_web bench: go, gcc, unshare, ip, taskset or nsenter not found") 0)
       ((equal (sh/getenv "UK_WEB_IN_NS") "1") (sh/with-temp-dir "uk-web-bench" bench-in))
       (t
        (let ((r (sh/exec-timeout 14400 (list (cons "UK_WEB_IN_NS" "1"))

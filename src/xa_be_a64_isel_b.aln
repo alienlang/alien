@@ -1921,8 +1921,8 @@
        ((equal opstr "l.sys")
         (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
                (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
-          (if (and (not (null td)) (xa-tgt-apple-p td))
-            (error "Apple targets forbid raw Linux l.sys/svc instruction")
+          (if (and (not (null td)) (or (xa-tgt-apple-p td) (xa-tgt-alienos-p td)))
+            (error "Apple/AlienOS targets forbid raw Linux l.sys/svc instruction")
             (let* ((sys-regs '("x8" "x0" "x1" "x2" "x3" "x4" "x5"))
                    (a0 (car args))
                    (sys-args

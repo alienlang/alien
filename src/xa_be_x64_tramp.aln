@@ -490,6 +490,16 @@
       (xa-be-x64-tramp-emit-const "21;0 .Lrt_lib_enter_slow;11 4 8;7 rt_lib_attach_tc_slow")))
     (xa-be-x64-emit-tc-r15-run-init)))
 
+;; Emit AlienOS tc-r15 internal `rt_lib_enter` (inline rt_lib_init_state==1 -> alienos_pal_tc_get(ctx, rsp)
+;; fast path passing active rsp, never caller rbp; tail-jumping to rt_lib_attach_tc_slow on miss; zero %gs:)
+;; and `rt_lib_run_init_on_tc`.
+(def xa-be-x64-emit-alienos-r15-lib-helpers ()
+  (xa-append-fast
+    (reverse (->> nil
+      (xa-be-x64-tramp-emit-const "0 rt_lib_enter;12 4 8;16 0 rt_lib_init_state;10 0 1;5 ne .Lrt_lib_enter_slow;16 7 rt_aos_pal_ctx;1 6 4;9 alienos_pal_tc_get;28 0 0;5 e .Lrt_lib_enter_slow;11 4 8")
+      (xa-be-x64-tramp-emit-const "21;0 .Lrt_lib_enter_slow;11 4 8;7 rt_lib_attach_tc_slow")))
+    (xa-be-x64-emit-tc-r15-run-init)))
+
 ;; Emit Win64 COFF internal `rt_lib_enter` (inline rt_lib_init_state==1 -> TlsGetValue(rcx) with 32B shadow space
 ;; + 8B alignment, tail-jumping to rt_lib_attach_tc_slow on miss; called inside GetLastError/SetLastError) and
 ;; `rt_lib_run_init_on_tc`.

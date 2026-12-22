@@ -1,12 +1,17 @@
 #!/usr/bin/env alien-run
-;;; tests/run_os_uk_web_test.aln -- Pure Typed Alien-S web unikernel: --verify-ir build and strict MIR gate, then live
-;;; /dev/kvm wire conformance (raw-frame probe through vhost-net and a TAP) in poll and halt modes with 1 and 4
-;;; vCPUs with the checksum/TSO offloads negotiated (multi-queue with round-robin eBPF flow steering, plus a load
-;;; burst that must reach every vCPU evenly), and one 1-vCPU suite without offloads (software checksums, MSS-sized
-;;; frames), with the guest's own drop/RST/retransmit/offload counters cross-checked. The five live suites run in
-;;; parallel, each in its own network namespace with its own TAP and scratch files.
+;;; tests/run_os_uk_web_test.aln -- AlienOS + AlienWeb-on-AlienOS full KVM conformance, security, and parity suite.
+;;; Covers:
+;;;   1. Build & strict MIR gates (`uk_guest.mir`, `uk_os.mir`, `uk_vmm_leaves.mir`, `uk_alienweb.o` via x86-64-alienos).
+;;;   2. ELF64 static security audits (3 disjoint W^X PT_LOAD segments, 0 undef syms, 0 syscall/%gs:/rdgsbase/wrgsbase).
+;;;   3. Wave 3 unit gates: pure-Alien ELF64 linker (`uk_elf_link.aln` x86-64 & AArch64 + fail-closed errors),
+;;;      malformed ELF64 loader rejection (16 corrupt ELF fixtures), hardware W^X / Guard-page / Page-0 triple-fault
+;;;      traps (rc=4), SIMD mask (`--simd sse2|avx2|max`), and TAP altname / concurrent-lock / stray-queue rejection.
+;;;   4. Live KVM AlienWeb-on-AlienOS (`uk_alienweb.elf`) suites: differential Linux-vs-AlienOS HTTP/1.1 parity
+;;;      (`http` + `kv` modes), credit/stalled-header stress, multi-queue-per-vCPU (`1v3q`, `2v6q`), and `4v4q` GC
+;;;      isolation stress.
+;;;   5. Wave 2 Typed Alien-S (`uk_guest.bin`) compatibility suites (poll/halt, 1v/4v, offload on/off, raw-frame
+;;;      `uk_wire_probe` + pure-Alien `uk_http_probe -- uk-s`, W4 TSO/CSUM burst, round-robin 4-vCPU steering).
 ;;; Usage: build/alien-run --lib-dir lib tests/run_os_uk_web_test.aln [--require-kvm]
-;;; Runs inside a private user + network namespace (unshare -Urn); needs /dev/kvm, /dev/vhost-net, /dev/net/tun.
 
 (import sh :as sh)
 (import str :as s)
@@ -26,7 +31,7 @@
 (def- key-vals ((ls (list str)) (key str) (acc (list str))) -> (list str)
   (if (null ls) (reverse acc) (key-vals (cdr ls) key (cons (str (field-int (car ls) key)) acc))))
 
-;; Lines of ls with `prefix` removed from the front (each line starts with it).
+;; Lines of ls with `prefix` removed from the front.
 (def- strip-prefix ((ls (list str)) (prefix str) (acc (list str))) -> (list str)
   (if (null ls) (reverse acc) (strip-prefix (cdr ls) prefix (cons (sub (car ls) (len prefix) (len (car ls))) acc))))
 
@@ -37,33 +42,41 @@
     ((s/starts-with (car ls) prefix) (cons (car ls) (filter-prefix (cdr ls) prefix)))
     (t (filter-prefix (cdr ls) prefix))))
 
-;; Sum of `key=` over lines (missing fields count as 0).
+;; Sum of `key=` over lines; returns -1 if ANY line is missing `key=` (strict fail-closed, never turns missing into 0).
 (def- stat-sum ((ls (list str)) (key str) (acc i64)) -> i64
   (if (null ls) acc
-    (stat-sum (cdr ls) key (+ acc (let ((v (field-int (car ls) key))) (if (< v 0) 0 v))))))
+    (let ((v (field-int (car ls) key)))
+      (if (< v 0) -1 (stat-sum (cdr ls) key (+ acc v))))))
 
-;; True when every line reports at least `min` for `key`.
+;; True when every line has `key=` present (`>= 0`) and `>= min`.
 (def- all-at-least ((ls (list str)) (key str) (min i64)) -> bool
-  (or (null ls) (and (>= (field-int (car ls) key) min) (all-at-least (cdr ls) key min))))
+  (or (null ls) (let ((v (field-int (car ls) key))) (and (>= v 0) (>= v min) (all-at-least (cdr ls) key min)))))
 
-;; True when every line reports at most `max` for `key`.
+;; True when every line has `key=` present (`>= 0`) and `<= max` (missing fields fail closed!).
 (def- all-at-most ((ls (list str)) (key str) (max i64)) -> bool
-  (or (null ls) (and (<= (field-int (car ls) key) max) (all-at-most (cdr ls) key max))))
+  (or (null ls) (let ((v (field-int (car ls) key))) (and (>= v 0) (<= v max) (all-at-most (cdr ls) key max)))))
+
+;; True when every line has `key=` present and within `[lo, hi]`.
+(def- all-in-range ((ls (list str)) (key str) (lo i64) (hi i64)) -> bool
+  (or (null ls) (let ((v (field-int (car ls) key))) (and (>= v lo) (<= v hi) (all-in-range (cdr ls) key lo hi)))))
 
 ;; True when the lines carry exactly the vCPU ids 0..n-1 in order.
 (def- vcpu-ids-p ((ls (list str)) (i i64) (n i64)) -> bool
   (if (null ls) (= i n) (and (= (field-int (car ls) "vcpu") i) (vcpu-ids-p (cdr ls) (+ i 1) n))))
+
+;; True when the lines carry exactly the dev ids 0..n-1 in order.
+(def- dev-ids-p ((ls (list str)) (i i64) (n i64)) -> bool
+  (if (null ls) (= i n) (and (= (field-int (car ls) "dev") i) (dev-ids-p (cdr ls) (+ i 1) n))))
 
 ;; Prints a check result and returns ok.
 (def- check ((name str) (ok bool) (why str)) -> bool !io
   (print (if ok (cat "PASS " name) (cat "FAIL " name ": " why)))
   ok)
 
-;; Shell body of one isolated live suite: own network namespace and TAP, VMM (60 s idle period shortened to 3 s
-;; so idle reclamation is testable; $9 = offload 0|1), wait for UK_READY from every vCPU (distinct ids; fail after
-;; 10 s), raw-frame probe, an 8-connection x 20-page W4 run through the host TCP stack (TSO and checksum offload
-;; paths), VMM stop with its exit status folded in and its UK_* records. Multi-vCPU suites then boot a fresh VMM
-;; (fresh steering state) for a 64-connection x 200-request burst alone and print its records prefixed BURST_.
+;; ---------------------------------------------------------------------------------------------------------
+;; Wave 2 uk_guest.bin compatibility suites.
+
+;; Shell body of one isolated Wave 2 live suite (`uk_guest.bin` + `uk_wire_probe` + `uk_http_probe -- uk-s`).
 (def- suite-script () -> str
   (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
        "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; "
@@ -74,43 +87,40 @@
        "sleep 0.025; done; }; "
        "OUT=\"$7\"; boot \"$@\"; "
        "\"$6\" tap0 10.0.0.22 18080 offload=\"$9\"; R=$?; "
+       "\"${10}\" -- uk-s 10.0.0.22 18080 || R=1; "
        "LOADGEN_HOST=10.0.0.22 \"$8\" w4 18080 8 20 || R=1; "
        "kill $VP; wait $VP || R=1; cat \"$7\"; "
        "if [ \"$4\" -gt 1 ]; then OUT=\"$7.burst\"; boot \"$@\"; "
        "LOADGEN_HOST=10.0.0.22 \"$8\" w8 18080 64 200 || R=1; "
        "kill $VP; wait $VP || R=1; sed 's/^/BURST_/' \"$7.burst\"; fi; exit $R"))
 
-;; run-parallel job vector `#(id argv env cwd timeout-secs)` of the suite (mode, cpus, offload 0|1).
+;; run-parallel job vector for one Wave 2 suite.
 (def- suite-job ((work str) (mode str) (cpus i64) (off i64)) -> any !fs-ro
   (let ((id (cat (if (= off 1) "" "nooff-") mode "-" (str cpus) "v")))
     (vec id
          (list "unshare" "-n" "/bin/sh" "-c" (suite-script) "sh" (cat work "/uk_vmm") (cat work "/uk_guest.bin")
                (s/trim (read-file (cat work "/uk_guest.entry"))) (str cpus) mode (cat work "/uk_wire_probe")
-               (cat work "/vmm-" id ".out") (cat work "/loadgen") (str off))
+               (cat work "/vmm-" id ".out") (cat work "/loadgen") (str off) (cat work "/uk_http_probe"))
          nil nil 300)))
 
-;; Checks one suite result `#(id rc stdout stderr ms)`: every probe check passes, the guest counted the expected
-;; drops, RSTs, 400s, retransmissions and (halt) HLTs, and each vCPU reported ready and its counters exactly once
-;; and, in multi-vCPU suites, the fresh burst VMM reported each vCPU once and every vCPU served an even share of
-;; the burst: round-robin steering gives each of the 4 vCPUs 16 of the 64 burst connections (3,200 requests), or
-;; 15 or 17 when two burst flows share a steering slot and one falls back to the hash; the check accepts 3,000 to
-;; 3,464 per vCPU (17 connections of 200 requests, plus the load generator's 64 warmup requests, all sent on its
-;; first connection), which hash steering (Wave 1) meets in about 3% of runs (every vCPU 15 to 17 of 64 random
-;; connections). The offload counters must match the
-;; suite (offload: at least 160 TSO segments, one per page of the 160-page W4 run and more than the 128 large
-;; slots of a vCPU, so a 1-vCPU suite also proves that large slots are recycled; device-completed TX checksums and
-;; host-vouched RX checksums seen; no GSO frame received; no offload: none of them).
+;; Checks one Wave 2 suite result.
 (def- suite-ok ((res any) (cpus i64) (mode str) (off i64)) -> bool !io
   (let* ((tag (at res 0))
          (out (cat (at res 2) (at res 3)))
          (ls (s/split-lines out))
          (stats (filter-prefix ls "UK_STATS"))
          (bstats (strip-prefix (filter-prefix ls "BURST_UK_STATS") "BURST_" nil))
-         (sum (let ((h (filter-prefix ls "WIRE-PROBE"))) (if (null h) "" (car h)))))
-    (print (string-join (filter-prefix ls "FAIL") "\n"))
-    (and (check (cat tag "/probe") (and (= (at res 1) 0) (= (field-int sum "fail") 0) (>= (field-int sum "pass") 90))
-                (cat "rc=" (str (at res 1)) " " sum (if (s/contains out "NO_READY") " (no UK_READY)" "")))
-         (check (cat tag "/one-record-per-vcpu") (and (vcpu-ids-p stats 0 cpus) (= (length (filter-prefix ls "UK_READY")) cpus))
+         (wsum (let ((h (filter-prefix ls "WIRE-PROBE"))) (if (null h) "" (car h))))
+         (hsum (let ((h (filter-prefix ls "HTTP-PROBE"))) (if (null h) "" (car h)))))
+    (if (not (null (filter-prefix ls "FAIL"))) (print (string-join (filter-prefix ls "FAIL") "\n")))
+    (and (check (cat tag "/wire-probe")
+                (and (= (at res 1) 0) (= (field-int wsum "fail") 0) (>= (field-int wsum "pass") 68))
+                (cat "rc=" (str (at res 1)) " " wsum (if (s/contains out "NO_READY") " (no UK_READY)" "")))
+         (check (cat tag "/http-probe")
+                (and (= (field-int hsum "fail") 0) (>= (field-int hsum "pass") 24))
+                (cat "rc=" (str (at res 1)) " " hsum))
+         (check (cat tag "/one-record-per-vcpu")
+                (and (vcpu-ids-p stats 0 cpus) (= (length (filter-prefix ls "UK_READY")) cpus))
                 (cat (str (length stats)) " stats, " (str (length (filter-prefix ls "UK_READY"))) " ready"))
          (check (cat tag "/burst-even-across-vcpus")
                 (or (= cpus 1) (and (vcpu-ids-p bstats 0 cpus) (all-at-least bstats "http" 3000)
@@ -133,47 +143,708 @@
          (check (cat tag "/guest-halts") (or (not (equal mode "halt")) (> (stat-sum stats "halts" 0) 0))
                 "no HLT in halt mode"))))
 
-;; All five suite results in order.
+;; All five Wave 2 suite results in order.
 (def- suites-ok ((rs (list any)) (specs (list any))) -> bool !io
   (if (null rs) t
     (let ((ok (suite-ok (car rs) (nth 1 (car specs)) (nth 0 (car specs)) (nth 2 (car specs)))))
       (and (suites-ok (cdr rs) (cdr specs)) ok))))
 
-;; Build (guest under --verify-ir, VMM, load generator, probe), strict MIR verification, then the parallel suites.
+;; ---------------------------------------------------------------------------------------------------------
+;; Wave 3 static ELF64 security audit, linker, and host PAL unit gates.
+
+;; Verify `uk_alienweb.elf` W^X PT_LOAD layout, 0 undef syms, and 0 forbidden instructions.
+(def- check-elf-security ((work str)) -> bool (!fs-ro !exec !io)
+  (let* ((elf (cat work "/uk_alienweb.elf"))
+         (rl (sh/exec-timeout 30 nil (list "readelf" "-lW" elf) nil))
+         (nm (sh/exec-timeout 30 nil (list "nm" "-u" elf) nil))
+         (od (sh/exec-timeout 60 nil (list "objdump" "-d" "-z" elf) nil))
+         (loads (keep-load-lines (s/split-lines (at rl 1)) nil))
+         (wx-ok (and (= (length loads) 3)
+                     (s/contains (nth 0 loads) "0x0000000000400000") (s/contains (nth 0 loads) " R E ")
+                     (s/contains (nth 1 loads) "0x0000000000700000") (s/contains (nth 1 loads) " R ")
+                     (not (s/contains (nth 1 loads) " W")) (not (s/contains (nth 1 loads) " E"))
+                     (s/contains (nth 2 loads) "0x0000000000800000") (s/contains (nth 2 loads) " RW ")
+                     (not (s/contains (at rl 1) "RWE"))))
+         (od-out (at od 1))
+         (no-bad (and (not (s/contains od-out "\tsyscall")) (not (s/contains od-out "%gs:"))
+                      (not (s/contains od-out "rdgsbase")) (not (s/contains od-out "wrgsbase")))))
+    (and (check "w3/elf-wx-3-segments" (and (= (at rl 0) 0) wx-ok) (at rl 1))
+         (check "w3/elf-zero-undef-syms" (and (= (at nm 0) 0) (= (len (s/trim (at nm 1))) 0)) (at nm 1))
+         (check "w3/elf-zero-syscall-gs" (and (= (at od 0) 0) no-bad) "forbidden instruction found"))))
+
+;; Keep `LOAD` lines from `readelf -lW`.
+(def- keep-load-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((s/starts-with (s/trim (car ls)) "LOAD ") (keep-load-lines (cdr ls) (cons (s/trim (car ls)) acc)))
+    (t (keep-load-lines (cdr ls) acc))))
+
+;; Build a tiny Pure-Alien ELF64 relocatable .o with 16-byte .data + a 64-byte-aligned SHN_COMMON symbol,
+;; link via uk_elf_link.aln, and verify output .bss sh_addralign == 64, .bss sh_addr % 64 == 0, and sym_va % 64 == 0.
+(def- check-linker-common-align ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((z (bytes-byte 0))
+         (shstr (bytes-concat (list z ".text" z ".data" z ".symtab" z ".strtab" z ".shstrtab" z)))
+         (strtab (bytes-concat (list z "uk_entry" z "big_common64" z)))
+         ((v0 !u8-vec) (u8-vec-make 640 0))
+         ((v1 !u8-vec) (put-le32! (put-le32! v0 0 1179403647) 4 65794))
+         ((v2 !u8-vec) (put-le16! (put-le16! (put-le32! v1 20 1) 16 1) 18 62))
+         ((v3 !u8-vec) (put-le16! (put-le16! (put-le16! (put-le16! (put-le64! v2 40 256) 52 64) 58 64) 60 6) 62 5))
+         ((v4 !u8-vec) (u8-vec-set v3 64 195))
+         ((v5 !u8-vec) (put-le64! (put-le64! (put-le16! (u8-vec-set (put-le32! v4 120 1) 124 18) 126 1) 128 0) 136 1))
+         ((v6 !u8-vec) (put-le64! (put-le64! (put-le16! (u8-vec-set (put-le32! v5 144 10) 148 17) 150 65522) 152 64) 160 64))
+         ((v7 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! v6 320 1) 324 1) 328 6) 344 64) 352 1) 368 16))
+         ((v8 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! v7 384 7) 388 1) 392 3) 408 80) 416 16) 432 16))
+         ((v9 !u8-vec) (put-le64! (put-le64! (put-le32! (put-le32! (put-le64! (put-le64! (put-le32! (put-le32! v8 448 13) 452 2) 472 96) 480 72) 488 4) 492 1) 496 8) 504 24))
+         ((v10 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! v9 512 21) 516 3) 536 168) 544 (len strtab)) 560 1))
+         ((v11 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! v10 576 29) 580 3) 600 192) 608 (len shstr)) 624 1))
+         (hdrs-s (bytes-from-tvec v11 0 640))
+         (obj-raw (cat (sub hdrs-s 0 168) strtab (bytes-byte 0) shstr
+                       (sub hdrs-s (fx+ 192 (len shstr)) 256) (sub hdrs-s 256 640)))
+         (obj-p (cat work "/common64.o"))
+         (elf-p (cat work "/common64.elf"))
+         (_w (write-file obj-p obj-raw))
+         (lk (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                           "--entry" "uk_entry" "--out" elf-p obj-p) nil))
+         (nm (if (= (at lk 0) 0) (sh/exec-timeout 30 nil (list "readelf" "-SWs" elf-p) nil) lk))
+         (out (at nm 1))
+         (bss-al-ok (has-bss-align-64 (s/split-lines out)))
+         (ok (and (= (at lk 0) 0) (= (at nm 0) 0) bss-al-ok
+                  (s/contains out "0000000000800040") (s/contains out "big_common64"))))
+    (check "w3/linker-common-align-64" ok (cat "rc=" (str (at lk 0)) " bss_al64=" (if bss-al-ok "1" "0") " " (at lk 2) " " out))))
+
+;; True when `readelf -SW` output contains a `.bss` row whose final alignment column equals `64`.
+(def- has-bss-align-64 ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((and (s/contains (car ls) ".bss") (s/contains (car ls) "NOBITS"))
+     (let ((toks (s/split-ws (car ls))))
+       (and (> (length toks) 0) (equal (nth (- (length toks) 1) toks) "64"))))
+    (t (has-bss-align-64 (cdr ls)))))
+
+;; Verify uk_elf_link.aln rejects (1) STT_SECTION symbol with st_size > sh_size referenced by a relocation,
+;; and (2) AArch64 (e_machine=183) entry symbol misaligned to non-4-byte boundary (st_value=2).
+(def- check-linker-negative-meta ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((z (bytes-byte 0))
+         ;; Fixture 1: x86-64 .o with .text (8 B), .rela.text referencing local STT_SECTION sym (idx 1, st_val=0, st_size=9999 > 8).
+         (sh1 (bytes-concat (list z ".text" z ".rela.text" z ".symtab" z ".strtab" z ".shstrtab" z)))
+         (st1 (bytes-concat (list z "uk_entry" z)))
+         ((a0 !u8-vec) (u8-vec-make 640 0))
+         ((a1 !u8-vec) (put-le32! (put-le32! a0 0 1179403647) 4 65794))
+         ((a2 !u8-vec) (put-le16! (put-le16! (put-le32! a1 20 1) 16 1) 18 62))
+         ((a3 !u8-vec) (put-le16! (put-le16! (put-le16! (put-le16! (put-le64! a2 40 256) 52 64) 58 64) 60 6) 62 5))
+         ((a4 !u8-vec) (u8-vec-set a3 64 195))
+         ;; .rela.text @ 72 (24 B): r_offset=0, r_info=(1<<32)|2 (sym 1, R_X86_64_PC32), r_addend=0.
+         ((a5 !u8-vec) (put-le64! (put-le64! a4 72 0) 80 (fxor (fxshl 1 32) 2)))
+         ;; .symtab @ 96 (72 B = 3 syms): sym0 null, sym1 STT_SECTION (info=3, shndx=1, val=0, size=9999), sym2 STB_GLOBAL uk_entry (info=18, shndx=1, val=0, size=1).
+         ((a6 !u8-vec) (put-le64! (put-le64! (put-le16! (u8-vec-set a5 124 3) 126 1) 128 0) 136 9999))
+         ((a7 !u8-vec) (put-le64! (put-le64! (put-le16! (u8-vec-set (put-le32! a6 144 1) 148 18) 150 1) 152 0) 160 1))
+         ;; Shdrs @ 256: [1].text (1,64,8), [2].rela.text (7,72,24,link=3,info=1), [3].symtab (18,96,72,link=4,info=2), [4].strtab (26,168,len), [5].shstrtab (34,192,len).
+         ((a8 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! a7 320 1) 324 1) 328 6) 344 64) 352 8) 368 16))
+         ((a9 !u8-vec) (put-le64! (put-le64! (put-le32! (put-le32! (put-le64! (put-le64! (put-le32! (put-le32! a8 384 7) 388 4) 408 72) 416 24) 424 3) 428 1) 432 8) 440 24))
+         ((a10 !u8-vec) (put-le64! (put-le64! (put-le32! (put-le32! (put-le64! (put-le64! (put-le32! (put-le32! a9 448 18) 452 2) 472 96) 480 72) 488 4) 492 2) 496 8) 504 24))
+         ((a11 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! a10 512 26) 516 3) 536 168) 544 (len st1)) 560 1))
+         ((a12 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! a11 576 34) 580 3) 600 192) 608 (len sh1)) 624 1))
+         (as (bytes-from-tvec a12 0 640))
+         (raw1 (cat (sub as 0 168) st1 (sub as (fx+ 168 (len st1)) 192) sh1 (sub as (fx+ 192 (len sh1)) 256) (sub as 256 640)))
+         (p1 (cat work "/bad_secsym.o")) (e1 (cat work "/bad_secsym.elf"))
+         (_w1 (write-file p1 raw1))
+         (r1 (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                           "--entry" "uk_entry" "--out" e1 p1) nil))
+         ;; Fixture 2: AArch64 (e_machine=183) .o with .text (8 B) and global uk_entry at st_value=2 (misaligned!).
+         (sh2 (bytes-concat (list z ".text" z ".symtab" z ".strtab" z ".shstrtab" z)))
+         ((b0 !u8-vec) (u8-vec-make 576 0))
+         ((b1 !u8-vec) (put-le32! (put-le32! b0 0 1179403647) 4 65794))
+         ((b2 !u8-vec) (put-le16! (put-le16! (put-le32! b1 20 1) 16 1) 18 183))
+         ((b3 !u8-vec) (put-le16! (put-le16! (put-le16! (put-le16! (put-le64! b2 40 256) 52 64) 58 64) 60 5) 62 4))
+         ((b4 !u8-vec) (put-le64! (put-le64! (put-le16! (u8-vec-set (put-le32! b3 120 1) 124 18) 126 1) 128 2) 136 4))
+         ((b5 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! b4 320 1) 324 1) 328 6) 344 64) 352 8) 368 4))
+         ((b6 !u8-vec) (put-le64! (put-le64! (put-le32! (put-le32! (put-le64! (put-le64! (put-le32! (put-le32! b5 384 7) 388 2) 408 96) 416 48) 424 3) 428 1) 432 8) 440 24))
+         ((b7 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! b6 448 15) 452 3) 472 168) 480 (len st1)) 496 1))
+         ((b8 !u8-vec) (put-le64! (put-le64! (put-le64! (put-le32! (put-le32! b7 512 23) 516 3) 536 192) 544 (len sh2)) 560 1))
+         (bs (bytes-from-tvec b8 0 576))
+         (raw2 (cat (sub bs 0 168) st1 (sub bs (fx+ 168 (len st1)) 192) sh2 (sub bs (fx+ 192 (len sh2)) 256) (sub bs 256 576)))
+         (p2 (cat work "/bad_a64_align.o")) (e2 (cat work "/bad_a64_align.elf"))
+         (_w2 (write-file p2 raw2))
+         (r2 (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                           "--entry" "uk_entry" "--out" e2 p2) nil)))
+    (and (check "w3/linker-rejects-bad-sec-sym"
+                (and (not (= (at r1 0) 0)) (s/contains (cat (at r1 1) (at r1 2)) "section symbol extent"))
+                (cat "rc=" (str (at r1 0)) " " (at r1 1) (at r1 2)))
+         (check "w3/linker-rejects-a64-unaligned-entry"
+                (and (not (= (at r2 0) 0)) (s/contains (cat (at r2 1) (at r2 2)) "misaligned"))
+                (cat "rc=" (str (at r2 0)) " " (at r2 1) (at r2 2))))))
+
+;; Deterministic KVM-free unit test calling the real uk_os.o TCP/OS ring leaves directly on the host:
+;; verifies byte-for-byte two-span copies across BOTH 16 KiB TX wrap (aos_tcp_tx_write + tcp_emit + tx_consume + K-S-TXWRAP)
+;; AND 1,728 B RX wrap (tcp_take + aos_tcp_rx_info PEERFIN ordering + aos_tcp_step_done re-arm / !want-tx) plus fail-closed commit == -1!
+(def- check-ring-unit-transitions ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((u-src
+           (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+                "(extern-c aos-rx-ptr \"aos_tcp_rx_ptr\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+                "(extern-c aos-rx-info \"aos_tcp_rx_info\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+                "(extern-c aos-tx-avail \"aos_tcp_tx_res_avail\" ((q i64) (ql i64) (cid i64) (want i64)) -> i64)\n"
+                "(extern-c aos-tx-commit \"aos_tcp_tx_commit\" ((q i64) (ql i64) (cid i64) (n i64)) -> i64)\n"
+                "(extern-c aos-tx-write \"aos_tcp_tx_write\" ((q i64) (ql i64) (cid i64) (src i64) (n i64)) -> i64)\n"
+                "(extern-c aos-step-done \"aos_tcp_step_done\" ((q i64) (ql i64) (cid i64) (cons i64) (hc i64) (fl i64)) -> i64)\n"
+                "(extern-c aos-rdy-pop \"aos_rdy_pop\" ((q i64) (ql i64)) -> i64)\n"
+                "(extern-c k-tcp-emit \"tcp_emit\" ((q i64) (ql i64) (c i64) (sf i64) (doff i64) (plen i64)) -> i64)\n"
+                "(extern-c k-tx-consume \"tx_consume\" ((q i64) (ql i64) (c i64) (n i64)) -> i64)\n"
+                "(extern-c k-tcp-take \"tcp_take\" ((q i64) (ql i64) (c i64) (po i64) (n i64)) -> i64)\n"
+                "(def uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 0)\n"
+                "(export-c \"uk_main\" uk-main-stub ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+                "(def fill-pat ((buf i64) (i i64) (n i64)) -> i64 !ffi\n"
+                "  (if (fx>= i n) 0 (progn (ffi-write-u8 buf i (fxand (fx+ (fx* i 37) 13) 255)) (fill-pat buf (fx+ i 1) n))))\n"
+                "(def chk-tx-wrap ((txb i64) (i i64) (n i64)) -> bool !ffi\n"
+                "  (if (fx>= i n) t\n"
+                "    (let ((pos (fxand (fx+ 16100 i) 16383)) (want (fxand (fx+ (fx* i 37) 13) 255)))\n"
+                "      (if (fx= (ffi-read-u8 txb pos) want) (chk-tx-wrap txb (fx+ i 1) n) nil))))\n"
+                "(def chk-emit-bytes ((pkt i64) (i i64) (n i64)) -> bool !ffi\n"
+                "  (if (fx>= i n) t\n"
+                "    (let ((want (fxand (fx+ (fx* (fx+ i 100) 37) 13) 255)))\n"
+                "      (if (fx= (ffi-read-u8 pkt i) want) (chk-emit-bytes pkt (fx+ i 1) n) nil))))\n"
+                "(def chk-rx-wrap ((rxb i64) (i i64) (n i64)) -> bool !ffi\n"
+                "  (if (fx>= i n) t\n"
+                "    (let* ((p0 (fx+ 1650 i)) (pos (if (fx>= p0 1728) (fx- p0 1728) p0))\n"
+                "           (want (fxand (fx+ (fx* i 37) 13) 255)))\n"
+                "      (if (fx= (ffi-read-u8 rxb pos) want) (chk-rx-wrap rxb (fx+ i 1) n) nil))))\n"
+                "(def main () -> i64 (!io !ffi)\n"
+                "  (let* ((q (c-calloc 1 8388608)) (src (c-calloc 1 2048)) (c (fx+ q 1114112)) (cgpa 13697024))\n"
+                "    (fill-pat src 0 1000)\n"
+                "    (ffi-write-u64 q 48 12582912)\n"
+                "    (ffi-write-u64 q 112 1)\n"
+                "    (ffi-write-u16 q 31232 0)\n"
+                "    (ffi-write-u64 c 0 2)\n"
+                "    (ffi-write-u64 c 72 1460)\n"
+                "    ;; 1. Two-span aos_tcp_tx_write across 16384 wrap + byte-for-byte verification + tcp_emit + tx_consume.\n"
+                "    (ffi-write-u64 c 256 16000)\n"
+                "    (ffi-write-u64 c 80 100)\n"
+                "    (let* ((wr (aos-tx-write q 8388608 0 src 1000))\n"
+                "           (ok-wr (and (fx= wr 1000) (fx= (ffi-read-i64-fx c 80) 1100) (chk-tx-wrap (fx+ c 2048) 0 1000)))\n"
+                "           ;; tcp_emit doff=200 plen=500 reads TXB[16200..16384) + TXB[0..316) into TX slot 0 payload @ q+589890.\n"
+                "           (em (k-tcp-emit q 8388608 1114112 (fxor (fxshl 16 32) 1000) 200 500))\n"
+                "           (ok-em (and (fx= em 0) (fx= (ffi-read-i64-fx q 1504) 1) (chk-emit-bytes (fx+ q 589890) 0 500)))\n"
+                "           ;; tx_consume partial ACK wraps TXOFF (16000+500)&16383 = 116; full ACK resets TXOFF=0.\n"
+                "           (_c1 (k-tx-consume q 8388608 1114112 500))\n"
+                "           (ok-c1 (and (fx= (ffi-read-i64-fx c 256) 116) (fx= (ffi-read-i64-fx c 80) 600)))\n"
+                "           (_c2 (k-tx-consume q 8388608 1114112 600))\n"
+                "           (ok-c2 (and (fx= (ffi-read-i64-fx c 256) 0) (fx= (ffi-read-i64-fx c 80) 0))))\n"
+                "      (if (not (and ok-wr ok-em ok-c1 ok-c2)) 10\n"
+                "        (progn\n"
+                "          ;; 2. Reserve/commit wrap arithmetic + fail-closed commit == -1.\n"
+                "          (ffi-write-u64 c 256 12000)\n"
+                "          (ffi-write-u64 c 80 4000)\n"
+                "          (let* ((av1 (aos-tx-avail q 8388608 0 1000))\n"
+                "                 (tk1 (fxshr av1 36))\n"
+                "                 (bad (aos-tx-commit q 8388608 0 500))\n"
+                "                 (ok1 (aos-tx-commit q 8388608 0 384))\n"
+                "                 (av2 (aos-tx-avail q 8388608 0 5000))\n"
+                "                 (tk2 (fxshr av2 36))\n"
+                "                 (ok2 (aos-tx-commit q 8388608 0 5000)))\n"
+                "            (if (not (and (fx= tk1 384) (fx= bad -1) (fx= ok1 384) (fx= tk2 5000) (fx= ok2 5000))) 11\n"
+                "              (progn\n"
+                "                ;; 3. Two-span tcp_take across 1728 RX wrap + byte-for-byte check + PEERFIN ordering + !want-tx.\n"
+                "                (fill-pat (fx+ q 32768) 0 200)\n"
+                "                (ffi-write-u64 c 304 1600)\n"
+                "                (ffi-write-u64 c 88 50)\n"
+                "                (ffi-write-u64 c 120 4)\n"
+                "                (let* ((tk (k-tcp-take q 8388608 1114112 32768 200))\n"
+                "                       (ok-tk (and (fx= tk 200) (fx= (ffi-read-i64-fx c 88) 250) (chk-rx-wrap (fx+ c 320) 0 200)))\n"
+                "                       (p1 (aos-rx-ptr q 8388608 0))\n"
+                "                       (ri1 (aos-rx-info q 8388608 0))\n"
+                "                       (c1 (fxand ri1 1073741823))\n"
+                "                       (pf1 (fxand (fxshr ri1 30) 1)))\n"
+                "                  (if (not (and ok-tk (fx= p1 (fx+ cgpa 1920)) (fx= c1 128) (fx= pf1 0))) 12\n"
+                "                    (progn\n"
+                "                      (aos-step-done q 8388608 0 128 0 0)\n"
+                "                      (let* ((pop (aos-rdy-pop q 8388608))\n"
+                "                             (p2 (aos-rx-ptr q 8388608 0))\n"
+                "                             (ri2 (aos-rx-info q 8388608 0))\n"
+                "                             (c2 (fxand ri2 1073741823))\n"
+                "                             (pf2 (fxand (fxshr ri2 30) 1)))\n"
+                "                        (if (not (and (fx= pop 0) (fx= p2 (fx+ cgpa 320)) (fx= c2 122) (fx= pf2 1))) 13\n"
+                "                          (progn\n"
+                "                            (aos-step-done q 8388608 0 10 0 1)\n"
+                "                            (let ((pop2 (aos-rdy-pop q 8388608)))\n"
+                "                              (if (not (fx= pop2 -1)) 14 0))))))))))))))))\n"))
+         (sf (cat work "/ring_unit.aln"))
+         (of (cat work "/ring_unit.o"))
+         (bf (cat work "/ring_unit"))
+         (_w (write-file sf u-src))
+         (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj" of "--file" sf) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (list (sh/which "gcc") "-no-pie" of (cat work "/uk_os.o") "-lpthread" "-lm" "-o" bf) nil)
+              c))
+         (r (if (= (at l 0) 0) (sh/exec-timeout 30 nil (list bf) nil) l)))
+    (check "w3/ring-unit-transitions" (and (= (at c 0) 0) (= (at l 0) 0) (= (at r 0) 0))
+      (cat "c=" (str (at c 0)) " l=" (str (at l 0)) " r=" (str (at r 0)) " " (at c 2) (at l 2) (at r 2)))))
+
+;; Verify pure-Alien `uk_elf_link.aln` on both x86-64 and AArch64, negative metadata checks, COMMON align, and ring unit tests.
+(def- check-elf-linker ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((a64-src (cat work "/a64_smoke.aln"))
+         (a64-obj (cat work "/a64_smoke.o"))
+         (a64-elf (cat work "/a64_smoke.elf"))
+         (bad-elf (cat work "/bad_undef.elf"))
+         (_w1 (write-file a64-src "(def uk_entry () -> i64 (return 42))\n"))
+         (c1 (sh/exec-timeout 60 nil (list "build/alien" "--target" "aarch64-none" "-O2" "--file" a64-src "--out-obj" a64-obj) nil))
+         (l1 (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                           "--entry" "uk_entry" "--out" a64-elf a64-obj) nil))
+         (rh (sh/exec-timeout 30 nil (list "readelf" "-h" a64-elf) nil))
+         (l2 (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                           "--entry" "uk_main" "--out" bad-elf (cat work "/uk_alienweb.o")) nil)))
+    (and (check "w3/linker-aarch64-ok"
+                (and (= (at c1 0) 0) (= (at l1 0) 0) (= (at rh 0) 0) (s/contains (at rh 1) "AArch64"))
+                (cat (at c1 2) (at l1 2) (at rh 1)))
+         (check "w3/linker-rejects-undef" (not (= (at l2 0) 0))
+                (cat "rc=" (str (at l2 0)) " " (at l2 1) (at l2 2)))
+         (check-linker-common-align work)
+         (check-linker-negative-meta work)
+         (check-ring-unit-transitions work))))
+
+;; ---------------------------------------------------------------------------------------------------------
+;; Wave 3 live KVM suites (AlienWeb differential/stress/multi-queue/SIMD/faults/malformed-ELF/TAP-lock).
+
+;; Shell script for Wave 3 differential HTTP/1.1 parity (http & kv) + credit stress on `uk_alienweb.elf`.
+(def- aw-diff-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
+       "for AMODE in http kv; do "
+       "  ALIEN_ACR_WORKERS=1 \"$5\" -- \"$AMODE\" 18081 > \"$4.lin.$AMODE\" 2>&1 & LP=$!; "
+       "  \"$1\" --kernel \"$2\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 "
+       "    --mode halt --app-mode \"$AMODE\" > \"$4.$AMODE\" 2>&1 & VP=$!; i=0; "
+       "  while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$4.$AMODE\" 2>/dev/null | sort -u | wc -l) -lt 2 ] || "
+       "        ! grep -q READY \"$4.lin.$AMODE\" 2>/dev/null; do "
+       "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP $LP 2>/dev/null; echo NO_READY; exit 8; }; sleep 0.025; done; "
+       "  \"$3\" -- diff 127.0.0.1 18081 10.0.0.22 18080 \"$AMODE\" || R=1; "
+       "  if [ \"$AMODE\" = http ]; then ORIG_RMEM=$(cat /proc/sys/net/ipv4/tcp_rmem); "
+       "    echo '4096 4096 8192' > /proc/sys/net/ipv4/tcp_rmem && \"$3\" -- stress 10.0.0.22 18080 || R=1; "
+       "    echo \"$ORIG_RMEM\" > /proc/sys/net/ipv4/tcp_rmem; fi; "
+       "  kill $VP $LP 2>/dev/null; wait $VP || R=1; wait $LP 2>/dev/null || true; "
+       "  if [ \"$AMODE\" = http ]; then sed 's/^/DIFF_HTTP_/' \"$4.$AMODE\"; else cat \"$4.$AMODE\"; fi; "
+       "done; exit $R"))
+
+;; Shell script for multi-queue-per-vCPU (`1v3q`, `2v6q`) and `4v4q` GC isolation + SIMD (`sse2|avx2|max`) tests.
+(def- aw-scale-simd-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
+       "run_cfg() { TAG=$1; C=$2; Q=$3; SMD=$4; WL=$5; CL=$6; N=$7; AM=$8; "
+       "  \"$VMM\" --kernel \"$ELF\" --cpus \"$C\" --queues \"$Q\" --simd \"$SMD\" --tap tap0 "
+       "    --ip 10.0.0.22 --port 18080 --mode poll --app-mode \"$AM\" > \"$PFX.$TAG\" 2>&1 & VP=$!; i=0; "
+       "  while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$PFX.$TAG\" 2>/dev/null | sort -u | wc -l) -lt \"$C\" ]; do "
+       "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; return 8; }; sleep 0.025; done; "
+       "  LOADGEN_HOST=10.0.0.22 \"$LG\" \"$WL\" 18080 \"$CL\" \"$N\" > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
+       "  kill $VP; wait $VP || R=1; "
+       "  sed \"s/^/CFG_${TAG}_/\" \"$PFX.$TAG\"; sed \"s/^/LG_${TAG}_/\" \"$PFX.$TAG.lg\"; }; "
+       "VMM=$1; ELF=$2; LG=$3; PFX=$4; "
+       "run_cfg 1v3q 1 3 max w1 32 100 http; "
+       "run_cfg 2v6q 2 6 max w1 48 100 http; "
+       "run_cfg 4v4q 4 4 max w4 32 30 http; "
+       "run_cfg sse2 1 1 sse2 w1 8 20 http; "
+       "run_cfg avx2 1 1 avx2 w1 8 20 http; "
+       "exit $R"))
+
+;; Shell script for security tests: W^X / Guard-page / Page-0 triple faults (rc=4), malformed ELF64 rejection,
+;; and TAP altname (>15 char) + concurrent lock exclusion + stray active/disabled queue rejection.
+(def- w3-security-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
+       "VMM=$1; ELF=$2; WORK=$3; "
+       ;; 1. Hardware triple-fault tests (rc=4) on .rodata, .text, guard page, Page 0
+       "for FAULT in rodata text guard page0; do "
+       "  timeout -s KILL 5 \"$VMM\" --kernel \"$WORK/fault_$FAULT.elf\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 "
+       "    --mode halt > \"$WORK/flt_$FAULT.out\" 2>&1; RC=$?; "
+       "  echo \"SEC_FAULT_$FAULT rc=$RC\"; [ \"$RC\" -eq 4 ] || R=1; "
+       "done; "
+       ;; 2. Malformed ELF64 rejection (all 16 mutations must exit non-zero without booting)
+       "BAD_OK=0; BAD_TOT=0; "
+       "for F in \"$WORK\"/bad_elf_*.bin; do BAD_TOT=$((BAD_TOT+1)); "
+       "  timeout -s KILL 3 \"$VMM\" --kernel \"$F\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "    > /dev/null 2>&1; RC=$?; [ \"$RC\" -ne 0 ] && [ \"$RC\" -ne 137 ] && BAD_OK=$((BAD_OK+1)) || R=1; "
+       "done; echo \"SEC_BAD_ELF ok=$BAD_OK tot=$BAD_TOT\"; "
+       ;; 3. TAP altname (>15 chars) + concurrent lock exclusion + stray active & disabled queue rejection
+       "ip link property add dev tap0 altname verylongtapaltname01 || R=1; "
+       "\"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap verylongtapaltname01 --ip 10.0.0.22 --port 18080 "
+       "  --mode halt --app-mode http > \"$WORK/alt1.out\" 2>&1 & VP=$!; i=0; "
+       "while ! grep -q UK_READY \"$WORK/alt1.out\" 2>/dev/null; do i=$((i+1)); [ $i -gt 400 ] && break; sleep 0.025; done; "
+       "grep -q UK_READY \"$WORK/alt1.out\" && echo 'SEC_ALTNAME_BOOT ok=1' || { echo 'SEC_ALTNAME_BOOT ok=0'; R=1; }; "
+       "timeout -s KILL 3 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "  > \"$WORK/alt2.out\" 2>&1; RC2=$?; "
+       "[ \"$RC2\" -ne 0 ] && [ \"$RC2\" -ne 137 ] && echo 'SEC_CONC_LOCK ok=1' || { echo 'SEC_CONC_LOCK ok=0'; R=1; }; "
+       "kill $VP; wait $VP 2>/dev/null || true; "
+       "rm -f \"$WORK/h1.rdy\"; \"$WORK/tap_hold\" tap0 active \"$WORK/h1.rdy\" </dev/null >/dev/null 2>&1 & HP=$!; "
+       "i=0; while [ ! -f \"$WORK/h1.rdy\" ]; do i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.01; done; "
+       "if [ -f \"$WORK/h1.rdy\" ] && kill -0 $HP 2>/dev/null; then "
+       "  timeout -s KILL 3 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "    > \"$WORK/stray1.err\" 2>&1; RC3=$?; "
+       "  if [ \"$RC3\" -ne 0 ] && [ \"$RC3\" -ne 137 ] && grep -qF 'TAP already has attached queues (active=1 disabled=0)' \"$WORK/stray1.err\"; then "
+       "    echo 'SEC_STRAY_ACTIVE ok=1'; else echo 'SEC_STRAY_ACTIVE ok=0'; R=1; fi; "
+       "else echo 'SEC_STRAY_ACTIVE ok=0 holder_not_ready'; R=1; fi; "
+       "kill $HP 2>/dev/null; wait $HP 2>/dev/null || true; "
+       "rm -f \"$WORK/h2.rdy\"; \"$WORK/tap_hold\" tap0 disabled \"$WORK/h2.rdy\" </dev/null >/dev/null 2>&1 & HP=$!; "
+       "i=0; while [ ! -f \"$WORK/h2.rdy\" ]; do i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.01; done; "
+       "if [ -f \"$WORK/h2.rdy\" ] && kill -0 $HP 2>/dev/null; then "
+       "  timeout -s KILL 3 \"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "    > \"$WORK/stray2.err\" 2>&1; RC4=$?; "
+       "  if [ \"$RC4\" -ne 0 ] && [ \"$RC4\" -ne 137 ] && grep -qF 'TAP already has attached queues (active=0 disabled=1)' \"$WORK/stray2.err\"; then "
+       "    echo 'SEC_STRAY_DISABLED ok=1'; else echo 'SEC_STRAY_DISABLED ok=0'; R=1; fi; "
+       "else echo 'SEC_STRAY_DISABLED ok=0 holder_not_ready'; R=1; fi; "
+       "kill $HP 2>/dev/null; wait $HP 2>/dev/null || true; "
+       "\"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt --app-mode http "
+       "  > \"$WORK/rel.out\" 2>&1 & VP=$!; i=0; "
+       "while ! grep -q UK_READY \"$WORK/rel.out\" 2>/dev/null; do i=$((i+1)); [ $i -gt 400 ] && break; sleep 0.025; done; "
+       "grep -q UK_READY \"$WORK/rel.out\" && echo 'SEC_STRAY_RELEASE_BOOT ok=1' || { echo 'SEC_STRAY_RELEASE_BOOT ok=0'; R=1; }; "
+       "kill $VP 2>/dev/null; wait $VP 2>/dev/null || true; exit $R"))
+
+;; Write little-endian u16 into `!u8-vec` for Pure-Alien malformed ELF64 fixture generation (zero C).
+(def- put-le16! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set v o (fxand x 255)) (fx+ o 1) (fxand (fxshr x 8) 255)))
+;; Write little-endian u32 into `!u8-vec`.
+(def- put-le32! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+  (put-le16! (put-le16! v o x) (fx+ o 2) (fxshr x 16)))
+;; Write little-endian u64 into `!u8-vec`.
+(def- put-le64! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
+  (put-le32! (put-le32! v o x) (fx+ o 4) (fxshr x 32)))
+;; Read 48-bit little-endian unsigned integer from byte string `s` at offset `o`.
+(def- get-le64 ((s str) (o i64)) -> i64
+  (fxor (fxor (byte s o) (fxshl (byte s (fx+ o 1)) 8))
+    (fxor (fxor (fxshl (byte s (fx+ o 2)) 16) (fxshl (byte s (fx+ o 3)) 24))
+      (fxor (fxshl (byte s (fx+ o 4)) 32) (fxshl (byte s (fx+ o 5)) 40)))))
+
+;; Copy bytes of string `s` into a fresh `!u8-vec`.
+(def- str-to-u8v ((s str) (i i64) (n i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= i n) v (str-to-u8v s (fx+ i 1) n (u8-vec-set v i (byte s i)))))
+
+;; Emit all 16 malformed ELF64 loader-rejection fixtures directly in Pure Alien (zero embedded C).
+(def- write-bad-elfs-loop ((base str) (n i64) (ph i64) (work str) (id i64)) -> bool !fs
+  (if (fx> id 16)
+    t
+    (let* ((tag (if (fx< id 10) (cat "0" (str id)) (str id)))
+           (path (cat work "/bad_elf_" tag ".bin")))
+      (if (fx= id 1)
+        (progn (write-file path (sub base 0 32)) (write-bad-elfs-loop base n ph work (fx+ id 1)))
+        (let* (((v0 !u8-vec) (str-to-u8v base 0 n (u8-vec-make n 0)))
+               ((v1 !u8-vec)
+                (cond
+                  ((fx= id 2) (u8-vec-set v0 4 1))
+                  ((fx= id 3) (u8-vec-set v0 5 2))
+                  ((fx= id 4) (put-le16! v0 16 3))
+                  ((fx= id 5) (put-le16! v0 18 183))
+                  ((fx= id 6) (put-le64! v0 24 4096))
+                  ((fx= id 7) (put-le16! v0 54 32))
+                  ((fx= id 8) (put-le16! v0 56 0))
+                  ((fx= id 9) (put-le32! v0 (fx+ ph 4) 7))
+                  ((fx= id 10) (put-le64! v0 (fx+ ph 32) (fx+ (get-le64 base (fx+ ph 40)) 8)))
+                  ((fx= id 11) (put-le64! v0 (fx+ ph 16) 4194305))
+                  ((fx= id 12) (put-le64! v0 (fx+ ph 24) 2576351232))
+                  ((fx= id 13) (put-le64! v0 (fx+ ph 72) 4194304))
+                  ((fx= id 14) (put-le64! v0 (fx+ ph 8) (fx+ n 4096)))
+                  ((fx= id 15) (put-le32! v0 (fx+ ph 60) 3))
+                  (t (put-le64! v0 32 (fx+ n 16))))))
+          (write-file path (bytes-from-tvec v1 0 n))
+          (write-bad-elfs-loop base n ph work (fx+ id 1)))))))
+
+;; Build the 4 tiny 1-instruction hardware triple-fault ELF64 test guests, 16 Pure-Alien malformed ELF64 fixtures,
+;; and a Pure-Alien TAP queue holder binary inside `work` (zero embedded C anywhere in this test suite).
+(def- prep-security-fixtures ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((f-ro "(def uk_entry ((p (ptr u64 mut))) -> i64 (ptr-put-u64! p -655360 1) (return 0))\n")
+         (f-tx "(def uk_entry ((p (ptr u64 mut))) -> i64 (ptr-put-u64! p -1048576 1) (return 0))\n")
+         (f-gd "(def uk_entry ((p (ptr u64 mut))) -> i64 (ptr-put-u64! p -1310720 1) (return 0))\n")
+         (f-p0 "(def uk_entry ((p (ptr u64 mut))) -> i64 (return (ptr-load-u64 p -1572864)))\n")
+         ;; Pure-Alien TAP queue holder (zero C source; links libc open/ioctl/pause via Alien --out-obj).
+         (holder-aln
+           (cat "(extern-c c-open \"open\" ((p c-str) (fl i32)) -> i32)\n"
+                "(extern-c c-ioctl \"ioctl\" ((fd i32) (req u64) (arg c-ptr)) -> i32)\n"
+                "(extern-c c-pause \"pause\" () -> i32)\n"
+                "(def main () -> i64 (!io !fs !ffi)\n"
+                "  (let* ((args (cdr (sys-argv))) (ifn (car args)) (mode (cadr args)) (rdy (nth 2 args))\n"
+                "         (fd (c-open \"/dev/net/tun\" 2)))\n"
+                "    (if (< fd 0) 3\n"
+                "      (let ((r (ffi-alloc-buf 40)))\n"
+                "        (ffi-write-bytes r (len ifn) ifn)\n"
+                "        (ffi-write-u16 r 16 4354)\n"
+                "        (if (< (c-ioctl fd 1074025674 r) 0) 4\n"
+                "          (if (equal mode \"disabled\")\n"
+                "            (progn (ffi-write-u16 r 16 1024)\n"
+                "              (if (< (c-ioctl fd 1074025689 r) 0) 5 (progn (write-file rdy \"1\") (c-pause) 0)))\n"
+                "            (progn (write-file rdy \"1\") (c-pause) 0)))))))\n"))
+         (base (read-file (cat work "/uk_alienweb.elf")))
+         (ok-mut (write-bad-elfs-loop base (len base) (get-le64 base 32) work 1))
+         (_w1 (write-file (cat work "/tap_hold.aln") holder-aln))
+         (ch (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj"
+                                           (cat work "/tap_hold.o") "--file" (cat work "/tap_hold.aln")) nil))
+         (lh (if (= (at ch 0) 0)
+               (sh/exec-timeout 60 nil (list (sh/which "gcc") (cat work "/tap_hold.o") "-lpthread" "-lm" "-o" (cat work "/tap_hold")) nil)
+               ch)))
+    (and ok-mut (= (at ch 0) 0) (= (at lh 0) 0)
+         (build-fault-elf work "rodata" f-ro) (build-fault-elf work "text" f-tx)
+         (build-fault-elf work "guard" f-gd) (build-fault-elf work "page0" f-p0))))
+
+;; Compile and link one tiny 1-instruction fault guest ELF64.
+(def- build-fault-elf ((work str) (tag str) (src str)) -> bool (!fs-ro !fs !exec)
+  (let* ((sf (cat work "/fault_" tag ".aln"))
+         (of (cat work "/fault_" tag ".o"))
+         (ef (cat work "/fault_" tag ".elf"))
+         (_w (write-file sf src))
+         (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--file" sf "--out-obj" of) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                            "--entry" "uk_entry" "--out" ef (cat work "/uk_os.o")
+                                            (cat work "/uk_alienweb.o") of) nil)
+              c)))
+    (and (= (at c 0) 0) (= (at l 0) 0))))
+
+;; Verify Wave 3 live KVM differential/stress, multi-queue/GC/SIMD, and security results.
+(def- check-w3-live ((r-diff any) (r-scale any) (r-sec any)) -> bool !io
+  (let* ((d-out (cat (at r-diff 2) (at r-diff 3)))
+         (d-ls (s/split-lines d-out))
+         (diffs (filter-prefix d-ls "DIFF-PROBE"))
+         (strs (filter-prefix d-ls "STRESS-PROBE"))
+         (dh (strip-prefix (filter-prefix d-ls "DIFF_HTTP_UK_HEAP") "DIFF_HTTP_" nil))
+         (s-out (cat (at r-scale 2) (at r-scale 3)))
+         (s-ls (s/split-lines s-out))
+         (q13 (strip-prefix (filter-prefix s-ls "CFG_1v3q_UK_STATS") "CFG_1v3q_" nil))
+         (q26 (strip-prefix (filter-prefix s-ls "CFG_2v6q_UK_STATS") "CFG_2v6q_" nil))
+         (q44 (strip-prefix (filter-prefix s-ls "CFG_4v4q_UK_STATS") "CFG_4v4q_" nil))
+         (h44 (strip-prefix (filter-prefix s-ls "CFG_4v4q_UK_HEAP") "CFG_4v4q_" nil))
+         (x-out (cat (at r-sec 2) (at r-sec 3)))
+         (x-ls (s/split-lines x-out)))
+    (and (check "w3/diff-http-kv-parity"
+                (and (= (at r-diff 1) 0) (= (length diffs) 2)
+                     (= (field-int (nth 0 diffs) "fail") 0) (>= (field-int (nth 0 diffs) "pass") 20)
+                     (= (field-int (nth 1 diffs) "fail") 0) (>= (field-int (nth 1 diffs) "pass") 20))
+                (cat "rc=" (str (at r-diff 1)) " " (string-join diffs " | ")))
+         (check "w3/credit-stress-recovery"
+                (and (= (length strs) 1) (= (field-int (car strs) "fail") 0) (>= (field-int (car strs) "pass") 4)
+                     (vcpu-ids-p dh 0 2) (all-in-range dh "cred_peak" 1 2097152)
+                     (>= (stat-sum dh "cred_peak" 0) 1500000) (all-in-range dh "cred_final" 0 0)
+                     (> (stat-sum dh "cred_waits" 0) 0) (> (stat-sum dh "tx_wraps" 0) 0))
+                (cat (string-join strs " ") " cred_peak=" (string-join (key-vals dh "cred_peak" nil) ",")
+                     " cred_final=" (string-join (key-vals dh "cred_final" nil) ",")
+                     " cred_waits=" (string-join (key-vals dh "cred_waits" nil) ",")
+                     " tx_wraps=" (string-join (key-vals dh "tx_wraps" nil) ",")))
+         (check "w3/multiqueue-1v3q" (and (= (at r-scale 1) 0) (dev-ids-p q13 0 3) (all-at-least q13 "http" 100))
+                (cat "1v3q devs=" (str (length q13)) " http=" (string-join (key-vals q13 "http" nil) " ")))
+         (check "w3/multiqueue-2v6q" (and (dev-ids-p q26 0 6) (all-at-least q26 "http" 100))
+                (cat "2v6q devs=" (str (length q26)) " http=" (string-join (key-vals q26 "http" nil) " ")))
+         (check "w3/4v4q-w4-gc-isolation"
+                (and (vcpu-ids-p q44 0 4) (vcpu-ids-p h44 0 4) (all-at-least q44 "http" 50)
+                     (all-at-most h44 "hwm_kib" 65536) (= (stat-sum q44 "drop_csum" 0) 0)
+                     (= (stat-sum q44 "rst_tx" 0) 0) (= (stat-sum q44 "retx" 0) 0))
+                (cat "rc=" (str (at r-scale 1)) " vcpus=" (str (length q44))
+                     " http=" (string-join (key-vals q44 "http" nil) ",")
+                     " hwm=" (string-join (key-vals h44 "hwm_kib" nil) ",")
+                     " drop_csum=" (str (stat-sum q44 "drop_csum" 0))
+                     " rst_tx=" (str (stat-sum q44 "rst_tx" 0))
+                     " retx=" (str (stat-sum q44 "retx" 0))))
+         (check "w3/simd-sse2-avx2"
+                (and (s/contains s-out "LG_sse2_mode=w1") (s/contains s-out "LG_avx2_mode=w1"))
+                "sse2/avx2 loadgen failed")
+         (check "w3/wx-guard-page0-triple-faults"
+                (and (s/contains x-out "SEC_FAULT_rodata rc=4") (s/contains x-out "SEC_FAULT_text rc=4")
+                     (s/contains x-out "SEC_FAULT_guard rc=4") (s/contains x-out "SEC_FAULT_page0 rc=4"))
+                (string-join (filter-prefix x-ls "SEC_FAULT_") " "))
+         (check "w3/malformed-elf64-rejected" (s/contains x-out "SEC_BAD_ELF ok=16 tot=16")
+                (string-join (filter-prefix x-ls "SEC_BAD_ELF") " "))
+         (check "w3/tap-altname-lock-and-stray-queues"
+                (and (= (at r-sec 1) 0) (s/contains x-out "SEC_ALTNAME_BOOT ok=1")
+                     (s/contains x-out "SEC_CONC_LOCK ok=1") (s/contains x-out "SEC_STRAY_ACTIVE ok=1")
+                     (s/contains x-out "SEC_STRAY_DISABLED ok=1") (s/contains x-out "SEC_STRAY_RELEASE_BOOT ok=1"))
+                (string-join (filter-prefix x-ls "SEC_") " ")))))
+
+;; Build everything, run static & unit gates, then run all 8 isolated KVM suites in parallel.
 (def- run-all ((work str)) -> bool (!fs-ro !fs !exec !io !actors !try)
   (let* ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_web_build.aln" work) nil))
+         (_cp (write-file (cat work "/app/uk_http_probe.aln") (read-file "bench/alien_os/uk_web/uk_http_probe.aln")))
+         (hp (sh/exec-timeout 300 nil (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                            "--file" (cat work "/app/uk_http_probe.aln")
+                                            "--out-elf" (cat work "/uk_http_probe")) nil))
+         (ba (sh/exec-timeout 600 nil (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                            "--file" "bench/web/bench_web_alien.aln"
+                                            "--out-elf" (cat work "/bench_web_alien")) nil))
          (p (sh/exec-timeout 600 nil (list (sh/which "go") "build" "-o" (cat work "/uk_wire_probe")
                                            "bench/alien_os/uk_web/uk_wire_probe.go") nil))
          (img (if (sh/file-p (cat work "/uk_guest.bin")) (sh/file-size (cat work "/uk_guest.bin")) 0))
          (v (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--strict-unpriv" "--allow-priv-isa" "--target"
                                            "x86-64-none" "--air-file" (cat work "/uk_guest.mir")) nil))
          (specs (list (list "poll" 1 1) (list "halt" 1 1) (list "poll" 4 1) (list "halt" 4 1) (list "halt" 1 0))))
-    (and (check "build/guest-vmm-loadgen" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
-         (check "build/probe" (= (at p 0) 0) (at p 2))
+    (and (check "build/guest-elf-vmm-loadgen" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
+         (check "build/http-probe" (= (at hp 0) 0) (cat (at hp 1) (at hp 2)))
+         (check "build/linux-alienweb" (= (at ba 0) 0) (cat (at ba 1) (at ba 2)))
+         (check "build/wire-probe" (= (at p 0) 0) (at p 2))
          (check "build/image-under-64KiB" (and (> img 0) (< img 65536)) (str img))
          (check "build/no-c-in-guest" (not (s/contains (read-file (cat work "/uk_guest.aln")) "#include")) "C in guest")
          (check "build/strict-mir" (and (= (at v 0) 0) (s/starts-with (at v 1) "IR-VERIFY PASS (")
                                         (>= (field-int (at v 1) "mir_fns") 80))
                 (cat (at v 1) (at v 2)))
-         (suites-ok (sh/run-parallel 5 (list (suite-job work "poll" 1 1) (suite-job work "halt" 1 1)
-                                             (suite-job work "poll" 4 1) (suite-job work "halt" 4 1)
-                                             (suite-job work "halt" 1 0)))
-                    specs))))
+         (check-elf-security work)
+         (check-elf-linker work)
+         (check-gen-readme work)
+         (check "w3/prep-security-fixtures" (prep-security-fixtures work) "fixture build failed")
+         (let* ((jobs (list (suite-job work "poll" 1 1) (suite-job work "halt" 1 1)
+                            (suite-job work "poll" 4 1) (suite-job work "halt" 4 1)
+                            (suite-job work "halt" 1 0)
+                            (vec "w3-diff" (list "unshare" "-n" "/bin/sh" "-c" (aw-diff-script) "sh"
+                                                 (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                 (cat work "/uk_http_probe") (cat work "/w3-diff")
+                                                 (cat work "/bench_web_alien"))
+                                 nil nil 300)
+                            (vec "w3-scale" (list "unshare" "-n" "/bin/sh" "-c" (aw-scale-simd-script) "sh"
+                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/loadgen") (cat work "/w3-scale"))
+                                 nil nil 300)
+                            (vec "w3-sec" (list "unshare" "-n" "/bin/sh" "-c" (w3-security-script) "sh"
+                                                (cat work "/uk_vmm") (cat work "/uk_alienweb.elf") work)
+                                 nil nil 300)))
+                (rs (sh/run-parallel 8 jobs)))
+           (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)
+                (check-w3-live (nth 5 rs) (nth 6 rs) (nth 7 rs)))))))
+
+;; Replace the first numeric literal after `key` (starting at `from`) in JSON text `raw` with `val-s`.
+(def- patch-json-num ((raw str) (from i64) (key str) (val-s str)) -> str
+  (let ((kp (if (fx>= from 0) (string-find raw key from) -1)))
+    (if (fx< kp 0) "{}"
+      (let* ((col (bytes-find-byte raw (fx+ kp (len key)) 58))
+             (c0 (if (fx>= col 0) (fx+ col 1) -1))
+             (end0 (if (fx>= c0 0) (bytes-find-byte raw c0 44) -1))
+             (end1 (if (fx>= c0 0) (bytes-find-byte raw c0 125) -1))
+             (end (cond ((and (fx>= end0 0) (or (fx< end1 0) (fx< end0 end1))) end0) (t end1))))
+        (if (or (fx< c0 0) (fx< end c0)) "{}" (cat (sub raw 0 c0) val-s (sub raw end (len raw))))))))
+
+;; Verify gen_readme.aln fail-closed validation on missing/inverted metrics, C-veth WIP detection, and optional Wave 2 `{}`.
+(def- check-gen-readme ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((raw (read-file "bench/alien_os/uk_web/results.json"))
+         (w2-empty (cat work "/w2_empty.json"))
+         (out-ok (cat work "/readme_ok.md"))
+         (out-bad1 (cat work "/readme_bad1.md")) (out-bad2 (cat work "/readme_bad2.md"))
+         (out-bad3 (cat work "/readme_bad3.md")) (out-bad4 (cat work "/readme_bad4.md"))
+         (out-bad5 (cat work "/readme_bad5.md")) (out-bad6 (cat work "/readme_bad6.md"))
+         (out-cvip (cat work "/readme_cvip.md"))
+         (f-bad1 (cat work "/bad_cell.json")) (f-bad2 (cat work "/bad_p99.json"))
+         (f-bad3 (cat work "/bad_cal.json")) (f-bad4 (cat work "/bad_iqr.json"))
+         (f-bad5 (cat work "/bad_lat.json")) (f-bad6 (cat work "/bad_ww.json"))
+         (f-cvip (cat work "/cveth_wip.json"))
+         (_w0 (write-file w2-empty "{}\n"))
+         (p1 (string-find raw "\"c-veth-8/w4\"" 0))
+         (p2 (string-find raw "\"p99_us\"" (string-find raw "\"alienweb-1/w1\"" 0)))
+         (p3 (string-find raw "\"user_mmio_exit_ns\"" 0))
+         (p-c2w1 (string-find raw "\"c-2/w1\"" 0))
+         (p-aw1w1 (string-find raw "\"aw-1v-halt-1c/w1\"" 0))
+         (p-ww (string-find raw "\"warm_wake_ms\"" 0))
+         (p-cv1w4 (string-find raw "\"c-veth-1/w4\"" 0))
+         (_w1 (write-file f-bad1 (if (fx>= p1 0) (cat (sub raw 0 p1) "\"removed_c_veth_8_w4\"" (sub raw (fx+ p1 13) (len raw))) "{}")))
+         (_w2 (write-file f-bad2 (if (fx>= p2 0) (cat (sub raw 0 p2) "\"removed_p99\"" (sub raw (fx+ p2 8) (len raw))) "{}")))
+         (_w3 (write-file f-bad3 (if (fx>= p3 0) (cat (sub raw 0 p3) "\"removed_uexit\"" (sub raw (fx+ p3 19) (len raw))) "{}")))
+         ;; Inverted throughput quartiles (p25 > median), inverted latency (p50 > p99), inverted warm-wake quartiles.
+         (_w4 (write-file f-bad4 (patch-json-num raw p-c2w1 "\"rps_p25\"" "9999999.0")))
+         (_w5 (write-file f-bad5 (patch-json-num raw p-aw1w1 "\"p50_us\"" "999999.0")))
+         (_w6 (write-file f-bad6 (patch-json-num raw p-ww "\"p25_ms\"" "99.0")))
+         ;; Discriminating C-veth WIP pair (Sol R6-L1): pin AlienOS 1-core W4 to 40000 and all non-C-veth matched
+         ;; rivals (alienweb-1, alienweb-veth-1, c-1) to 10000 so the pair is 100% invariant to live results.json
+         ;; noise. Negative control sets c-veth-1/w4 to 10000 (WIP MUST be absent on both headline and budget line);
+         ;; positive raises ONLY c-veth-1/w4 to 50000 (WIP MUST appear on both).
+         (f-cvneg (cat work "/gen_cvneg.json"))
+         (out-cvneg (cat work "/gen_cvneg.md"))
+         (s0 (patch-json-num raw (string-find raw "\"aw-1v-halt-1c/w4\"" 0) "\"rps_p25\"" "39000.0"))
+         (s1 (patch-json-num s0 (string-find s0 "\"aw-1v-halt-1c/w4\"" 0) "\"rps\"" "40000.0"))
+         (s2 (patch-json-num s1 (string-find s1 "\"aw-1v-halt-1c/w4\"" 0) "\"rps_p75\"" "41000.0"))
+         (s3 (patch-json-num s2 (string-find s2 "\"aw-1v-halt-1c-nopf/w4\"" 0) "\"rps_p25\"" "38000.0"))
+         (s4 (patch-json-num s3 (string-find s3 "\"aw-1v-halt-1c-nopf/w4\"" 0) "\"rps\"" "39000.0"))
+         (s5 (patch-json-num s4 (string-find s4 "\"aw-1v-halt-1c-nopf/w4\"" 0) "\"rps_p75\"" "40000.0"))
+         (a0 (patch-json-num s5 (string-find s5 "\"alienweb-1/w4\"" 0) "\"rps_p25\"" "9000.0"))
+         (a1 (patch-json-num a0 (string-find a0 "\"alienweb-1/w4\"" 0) "\"rps\"" "10000.0"))
+         (a2 (patch-json-num a1 (string-find a1 "\"alienweb-1/w4\"" 0) "\"rps_p75\"" "11000.0"))
+         (av0 (patch-json-num a2 (string-find a2 "\"alienweb-veth-1/w4\"" 0) "\"rps_p25\"" "9000.0"))
+         (av1 (patch-json-num av0 (string-find av0 "\"alienweb-veth-1/w4\"" 0) "\"rps\"" "10000.0"))
+         (av2 (patch-json-num av1 (string-find av1 "\"alienweb-veth-1/w4\"" 0) "\"rps_p75\"" "11000.0"))
+         (c0 (patch-json-num av2 (string-find av2 "\"c-1/w4\"" 0) "\"rps_p25\"" "9000.0"))
+         (c1 (patch-json-num c0 (string-find c0 "\"c-1/w4\"" 0) "\"rps\"" "10000.0"))
+         (c2 (patch-json-num c1 (string-find c1 "\"c-1/w4\"" 0) "\"rps_p75\"" "11000.0"))
+         (cn0 (patch-json-num c2 (string-find c2 "\"c-veth-1/w4\"" 0) "\"rps_p25\"" "9000.0"))
+         (cn1 (patch-json-num cn0 (string-find cn0 "\"c-veth-1/w4\"" 0) "\"rps\"" "10000.0"))
+         (cn2 (patch-json-num cn1 (string-find cn1 "\"c-veth-1/w4\"" 0) "\"rps_p75\"" "11000.0"))
+         (_wn (write-file f-cvneg cn2))
+         (cv0 (patch-json-num c2 (string-find c2 "\"c-veth-1/w4\"" 0) "\"rps_p25\"" "49000.0"))
+         (cv1 (patch-json-num cv0 (string-find cv0 "\"c-veth-1/w4\"" 0) "\"rps\"" "50000.0"))
+         (cv2 (patch-json-num cv1 (string-find cv1 "\"c-veth-1/w4\"" 0) "\"rps_p75\"" "51000.0"))
+         (_w7 (write-file f-cvip cv2))
+         (r-ok (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             "bench/alien_os/uk_web/results.json" w2-empty out-ok) nil))
+         (r-b1 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad1 w2-empty out-bad1) nil))
+         (r-b2 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad2 w2-empty out-bad2) nil))
+         (r-b3 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad3 w2-empty out-bad3) nil))
+         (r-b4 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad4 w2-empty out-bad4) nil))
+         (r-b5 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad5 w2-empty out-bad5) nil))
+         (r-b6 (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-bad6 w2-empty out-bad6) nil))
+         (r-cn (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-cvneg w2-empty out-cvneg) nil))
+         (r-cv (sh/exec-timeout 30 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/gen_readme.aln"
+                                             f-cvip w2-empty out-cvip) nil))
+         (cn-md (if (and (= (at r-cn 0) 0) (sh/file-p out-cvneg)) (read-file out-cvneg) ""))
+         (cn-hl (string-find cn-md "- **W4 auto-escaped SSR HTML (pages/s):**\n  - 1 core:" 0))
+         (cn-sec (if (fx>= cn-hl 0) (string-find cn-md "- **W4 auto-escaped SSR HTML (pages/s):**\n  - 1 core:" (fx+ cn-hl 1)) -1))
+         (cn-hl-nl (if (fx>= cn-hl 0) (bytes-find-byte cn-md (fx+ cn-hl 44) 10) -1))
+         (cn-sec-nl (if (fx>= cn-sec 0) (bytes-find-byte cn-md (fx+ cn-sec 44) 10) -1))
+         (cn-hl-line (if (fx>= cn-hl-nl 0) (sub cn-md cn-hl cn-hl-nl) ""))
+         (cn-sec-line (if (fx>= cn-sec-nl 0) (sub cn-md cn-sec cn-sec-nl) ""))
+         (cv-md (if (and (= (at r-cv 0) 0) (sh/file-p out-cvip)) (read-file out-cvip) ""))
+         (w4-hl (string-find cv-md "- **W4 auto-escaped SSR HTML (pages/s):**\n  - 1 core:" 0))
+         (w4-sec (if (fx>= w4-hl 0) (string-find cv-md "- **W4 auto-escaped SSR HTML (pages/s):**\n  - 1 core:" (fx+ w4-hl 1)) -1))
+         (w4-hl-nl (if (fx>= w4-hl 0) (bytes-find-byte cv-md (fx+ w4-hl 44) 10) -1))
+         (w4-sec-nl (if (fx>= w4-sec 0) (bytes-find-byte cv-md (fx+ w4-sec 44) 10) -1))
+         (w4-hl-line (if (fx>= w4-hl-nl 0) (sub cv-md w4-hl w4-hl-nl) ""))
+         (w4-sec-line (if (fx>= w4-sec-nl 0) (sub cv-md w4-sec w4-sec-nl) "")))
+    (and (check "w3/gen-readme-opt-w2-na"
+                (and (= (at r-ok 0) 0) (sh/file-p out-ok) (s/contains (read-file out-ok) "pinned Wave 2 n/a"))
+                (cat (at r-ok 1) (at r-ok 2)))
+         (check "w3/gen-readme-fail-closed"
+                (and (not (= (at r-b1 0) 0)) (not (sh/file-p out-bad1)) (s/contains (cat (at r-b1 1) (at r-b1 2)) "c-veth-8/w4")
+                     (not (= (at r-b2 0) 0)) (not (sh/file-p out-bad2)) (s/contains (cat (at r-b2 1) (at r-b2 2)) "alienweb-1/w1.p99_us")
+                     (not (= (at r-b3 0) 0)) (not (sh/file-p out-bad3)) (s/contains (cat (at r-b3 1) (at r-b3 2)) "calibration.user_mmio_exit_ns")
+                     (not (= (at r-b4 0) 0)) (not (sh/file-p out-bad4)) (s/contains (cat (at r-b4 1) (at r-b4 2)) "inverted quartiles")
+                     (not (= (at r-b5 0) 0)) (not (sh/file-p out-bad5)) (s/contains (cat (at r-b5 1) (at r-b5 2)) "inverted percentiles")
+                     (not (= (at r-b6 0) 0)) (not (sh/file-p out-bad6)) (s/contains (cat (at r-b6 1) (at r-b6 2)) "inverted quartiles"))
+                (cat "b1=" (str (at r-b1 0)) " b2=" (str (at r-b2 0)) " b3=" (str (at r-b3 0))
+                     " b4=" (str (at r-b4 0)) " b5=" (str (at r-b5 0)) " b6=" (str (at r-b6 0))))
+         (check "w3/gen-readme-cveth-wip"
+                (and (= (at r-cn 0) 0) (fx>= cn-hl 0) (fx>= cn-sec 0)
+                     (not (s/contains cn-hl-line "[Active WIP (optimization in progress)]"))
+                     (not (s/contains cn-sec-line "[Active WIP (optimization in progress)]"))
+                     (= (at r-cv 0) 0) (fx>= w4-hl 0) (fx>= w4-sec 0)
+                     (s/contains w4-hl-line "[Active WIP (optimization in progress)]")
+                     (s/contains w4-sec-line "[Active WIP (optimization in progress)]"))
+                (cat "rcn=" (str (at r-cn 0)) " rcv=" (str (at r-cv 0)) " neg=" cn-hl-line " pos=" w4-hl-line)))))
+
+;; Run KVM-free build (no Go required), static ELF security, pure-Alien linker, ring unit, and gen_readme checks.
+(def- run-kvm-free-only ((work str)) -> bool (!fs-ro !fs !exec !io !try)
+  (let ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_web_build.aln" work "--no-go") nil)))
+    (and (check "build/guest-elf-vmm-no-go" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
+         (check-elf-security work)
+         (check-elf-linker work)
+         (check-gen-readme work))))
 
 ;; Prints the verdict of a finished run.
 (def- verdict ((ok bool)) -> i64 !io
   (if ok (progn (print "UK-WEB-TEST PASS") 0) (progn (print "UK-WEB-TEST FAIL") 1)))
 
-;; Entry: skip without KVM/vhost/TAP (fail with --require-kvm), else re-exec inside unshare -Urn and test.
+;; Entry: always run KVM-free static/linker/ring-unit checks when host toolchain exists; run live KVM suites when
+;; /dev/kvm + vhost-net + TAP are available (fail if --require-kvm and KVM prerequisites are missing).
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !actors !try)
   (let* ((args (cdr (sys-argv)))
          (require (and (pairp args) (equal (car args) "--require-kvm")))
-         (have (and (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")
-                    (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip"))))
+         (have-host (and (sh/which "gcc") (sh/which "readelf") (sh/which "nm") (sh/which "objdump")))
+         (have-kvm (and have-host (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")
+                        (sh/which "go") (sh/which "unshare") (sh/which "ip"))))
     (cond
-      ((not have)
-       (print "[SKIP] uk_web: /dev/kvm, /dev/vhost-net, /dev/net/tun, go, gcc, unshare or ip unavailable")
-       (if require 1 0))
+      ((not have-kvm)
+       (let ((kf-ok (if have-host (sh/with-temp-dir "uk-web-unit" run-kvm-free-only)
+                      (progn (print "[SKIP] uk_web KVM-free unit suite: gcc/binutils unavailable") t))))
+         (print "[SKIP] uk_web live KVM suites: /dev/kvm, /dev/vhost-net, /dev/net/tun, go, unshare, or ip unavailable")
+         (if (or require (not kf-ok)) 1 0)))
       ((equal (sh/getenv "UK_WEB_IN_NS") "1") (verdict (sh/with-temp-dir "uk-web-test" run-all)))
       (t
        (let ((r (sh/exec-timeout 1800 (list (cons "UK_WEB_IN_NS" "1"))
