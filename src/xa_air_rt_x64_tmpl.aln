@@ -240,13 +240,27 @@
 ;; True when the shard records a computed AVX2/FMA precondition for this routine.
 (def- xa-air-m4b-tmpl-fpre-p (index name) (xa-sb-has-p name (xa-air-m4b-tmpl-fpre-table index)))
 
-;; Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module
-;; compiles at -O2 and the routine has one, else its plain record; nil when the routine has no template.
-(def xa-air-m4b-tmpl-find (index name mod)
+;; True when runtime helper `nm` is on a hot ACR/parallel/alloc fast path that skips `-O2` deep size-diet.
+(def xa-be-x64-hot-rt-p (nm) -> bool
+  (and (stringp nm) (fx>= (len nm) 7)
+       (or (string-eq-at nm 0 "rt_acr_") (string-eq-at nm 0 "rt_par_")
+           (string-eq-at nm 0 "rt_w1s_") (and (fx>= (len nm) 8) (string-eq-at nm 0 "rt_pool_")))))
+
+;; Pick the packed record start for routine `name` under opt mode `o2-m` (`nil` = -O1, `t` = -O2, `'size` = -Os).
+;; Under `-Os`, hot ACR/par/alloc helpers use the plain deep-diet record (`o1`) instead of the speed-tuned `-O2` `'rt-o2` record.
+(def xa-air-m4b-tmpl-pick (index name o2-m)
   (let ((o1 (xa-sb-get-val name (at index 3))))
-    (if (and (not (null o1)) (xa-cmod-o2-p mod))
+    (if (and (not (null o1)) o2-m (not (and (eq o2-m 'size) (xa-be-x64-hot-rt-p name))))
       (let ((o2 (xa-sb-get-val name (at index 5)))) (if (null o2) o1 o2))
       o1)))
+
+;; Return the packed start of the record to link for a routine into module `mod`; nil when absent.
+(def xa-air-m4b-tmpl-find (index name mod)
+  (xa-air-m4b-tmpl-pick index name (xa-cmod-o2-p mod)))
+
+;; Pick the packed record start for `name` under opt mode `o2-m` from the embedded x86-64 template shards.
+(def xa-air-m4b-tmpl-pick-std (name o2-m)
+  (xa-air-m4b-tmpl-pick (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)) name o2-m))
 
 ;; Test whether an x86-64 IR opcode (numeric or mnemonic) is an align8/align16 directive.
 (def- xa-air-m4b-tmpl-align-op-p (op)
