@@ -2557,7 +2557,7 @@
       (xa-air-rgp-sub-bargs (cdr ops) pmap
         (cons (if (eq (xa-air-v-op-tag o) 'var) (let ((r (get pmap (xa-air-v-op-arg1 o)))) (if (null r) o r)) o) acc)))))
 ;; Simultaneously substitute parameter occurrences in `ops` through `pmap` without transitive chaining.
-(def- xa-air-rgp-sub-ops (ops pmap acc)
+(def xa-air-rgp-sub-ops (ops pmap acc)
   (if (null ops) (reverse acc)
     (let* ((o (car ops)) (tg (xa-air-v-op-tag o))
            (no
@@ -2578,6 +2578,16 @@
           (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-rgp-sub-ops (xa-air-inst-args ins) pmap nil)
             (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
           acc)))))
+;; Rename cloned locals before binding caller operands, which must not be renamed or chased.
+(def xa-air-rgp-clone-ops (ops vren bset-n sfx pmap)
+  (xa-air-rgp-sub-ops (xa-air-r2u-ren-ops ops vren bset-n "" "" sfx nil) pmap nil))
+
+;; Apply the same parallel bindings to a cloned block's instructions.
+(def xa-air-rgp-clone-insts (blk vren bset-n sfx pmap)
+  (let* ((iv (xa-air-blk-insts blk)) (n (vec-len iv))
+         (ren (xa-air-r2u-ren-insts iv 0 n vren bset-n "" "" sfx nil)))
+    (xa-air-rgp-sub-insts ren 0 n pmap nil)))
+
 ;; Clone guard-region blocks `ks` at a peeled self-call site, substituting actual call arguments.
 (def- xa-air-rgp-clone-guard (ks (blocks vec) gset-n vren pmap sfx base-nm base-bref rec-nm rec-bref acc)
   (if (null ks) (reverse acc)
