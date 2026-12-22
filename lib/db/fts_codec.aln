@@ -140,7 +140,7 @@
       (copy-lower-to-u8 s (fx+ si 1) (fx- rem 1)
         (u8-vec-set tb ti (_cu/lower (byte s si))) (fx+ ti 1))))
 
-  ;; Combined single-pass word scan + 40-bit FNV-1a lowercase hash (all 4 args in registers).
+  ;; @opt-hot Combined single-pass word scan + 40-bit FNV-1a lowercase hash (all 4 args in registers).
   ;; Packs (end << 40) | hash40 when slen < 65536; falls back cleanly for huge docs.
   (def- scan-and-hash ((s str) (i i64) (slen i64) (h i64)) -> i64
     (if (fx>= i slen)
@@ -219,7 +219,7 @@
       sb
       (enc-deleted (strbuf-push-byte! sb (u8-vec-ref del i)) del (fx+ i 1) n)))
 
-  ;; Encode one term's posting slice using delta-varint (doc_id delta, tf).
+  ;; @opt-hot Encode one term's posting slice using delta-varint (doc_id delta, tf).
   (def- enc-term-posts ((sb !strbuf) (posts i64-vec) (i i64) (end i64) (prev-doc i64)) -> !strbuf
     (if (fx>= i end)
       sb
@@ -243,108 +243,106 @@
            ((fx> ba bb) 1)
            (t (slice-cmp a (fx+ ai 1) ae b (fx+ bi 1) be)))))))
 
-  ;; Merge two lexicographically sorted term ID lists.
-  (def- merge-tids ((tb str) (toff i32-vec) (xs (list i64)) (ys (list i64)) (acc (list i64))) -> (list i64)
+  ;; Fill i32-vec a[i..n) with 0..n-1.
+  (def- fill-iota-i32 ((a !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) a (fill-iota-i32 (i32-vec-set a i i) (fx+ i 1) n)))
+
+  ;; @opt-hot Merge sorted runs src[l..m) and src[m..r) into dst[k..] by lexicographic term order.
+  (def- merge-tids-run ((tb str) (toff i32-vec) (src &i32-vec) (dst !i32-vec)
+                        (l i64) (m i64) (j i64) (r i64) (k i64)) -> !i32-vec
     (cond
-      ((null xs) (append (reverse acc) ys))
-      ((null ys) (append (reverse acc) xs))
-      (t
-       (let ((x (car xs)) (y (car ys)))
+      ((and (fx< l m) (fx< j r))
+       (let ((x (i32-vec-ref src l)) (y (i32-vec-ref src j)))
          (if (fx<= (slice-cmp tb (i32-vec-ref toff x) (i32-vec-ref toff (fx+ x 1))
                      tb (i32-vec-ref toff y) (i32-vec-ref toff (fx+ y 1))) 0)
-           (merge-tids tb toff (cdr xs) ys (cons x acc))
-           (merge-tids tb toff xs (cdr ys) (cons y acc)))))))
+           (merge-tids-run tb toff src (i32-vec-set dst k x) (fx+ l 1) m j r (fx+ k 1))
+           (merge-tids-run tb toff src (i32-vec-set dst k y) l m (fx+ j 1) r (fx+ k 1)))))
+      ((fx< l m) (merge-tids-run tb toff src (i32-vec-set dst k (i32-vec-ref src l)) (fx+ l 1) m j r (fx+ k 1)))
+      ((fx< j r) (merge-tids-run tb toff src (i32-vec-set dst k (i32-vec-ref src j)) l m (fx+ j 1) r (fx+ k 1)))
+      (t dst)))
 
-  ;; Merge-sort term IDs into strictly increasing lexicographical term order.
-  (def- sort-tids ((tb str) (toff i32-vec) (xs (list i64))) -> (list i64)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let ((pr (_cu/split-tids xs nil nil)))
-        (merge-tids tb toff (sort-tids tb toff (car pr)) (sort-tids tb toff (cdr pr)) nil))))
+  ;; Iterative bottom-up merge pass over width-w runs from src into dst.
+  (def- merge-tids-pass ((tb str) (toff i32-vec) (src &i32-vec) (dst !i32-vec) (lo i64) (w i64) (n i64)) -> !i32-vec
+    (if (fx>= lo n) dst
+      (let* ((mid (fx+ lo w)) (hi (fx+ lo (fxshl w 1))))
+        (merge-tids-pass tb toff src
+          (merge-tids-run tb toff src dst lo (if (fx< mid n) mid n) (if (fx< mid n) mid n) (if (fx< hi n) hi n) lo)
+          hi w n))))
+
+  ;; Sort term IDs 0..n-1 into strictly increasing lexicographical order via ping-pong affine i32-vecs (zero cons cells).
+  (def- sort-tids-loop ((tb str) (toff i32-vec) (src !i32-vec) (dst !i32-vec) (w i64) (n i64)) -> i32-vec
+    (if (fx>= w n) src (sort-tids-loop tb toff (merge-tids-pass tb toff src dst 0 w n) src (fxshl w 1) n)))
 
   ;; Encode all terms in strictly increasing sorted order (len + bytes + df + delta-varint postings).
   (def- enc-all-terms ((sb !strbuf) (tb str) (toff i32-vec) (poff i32-vec) (posts i64-vec)
-                       (tids (list i64))) -> !strbuf
-    (if (null tids)
-      sb
-      (let* ((t0 (car tids))
-             (s0 (i32-vec-ref toff t0))
-             (s1 (i32-vec-ref toff (fx+ t0 1)))
-             (p0 (i32-vec-ref poff t0))
-             (p1 (i32-vec-ref poff (fx+ t0 1)))
-             ((sb1 !strbuf) (push-varint! sb (fx- s1 s0)))
-             ((sb2 !strbuf) (strbuf-push-slice! sb1 tb s0 s1))
-             ((sb3 !strbuf) (push-varint! sb2 (fx- p1 p0)))
-             ((sb4 !strbuf) (enc-term-posts sb3 posts p0 p1 0)))
-        (enc-all-terms sb4 tb toff poff posts (cdr tids)))))
+                       (tids i32-vec) (i i64) (nt i64)) -> !strbuf
+    (if (fx>= i nt) sb
+      (let* ((t0 (i32-vec-ref tids i)) (s0 (i32-vec-ref toff t0)) (s1 (i32-vec-ref toff (fx+ t0 1)))
+             (p0 (i32-vec-ref poff t0)) (p1 (i32-vec-ref poff (fx+ t0 1)))
+             ((sb1 !strbuf) (strbuf-push-slice! (push-varint! sb (fx- s1 s0)) tb s0 s1))
+             ((sb2 !strbuf) (enc-term-posts (push-varint! sb1 (fx- p1 p0)) posts p0 p1 0)))
+        (enc-all-terms sb2 tb toff poff posts tids (fx+ i 1) nt))))
+
+  ;; Sum byte lengths of all document strings for one-shot encoder buffer sizing.
+  (def- sum-doc-lens ((docs (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (sum-doc-lens docs (fx+ i 1) n (fx+ acc (fx+ (len (vec-ref docs i)) 2)))))
 
   ;; Convert a u8-vec into a string via single bulk copy.
-  (def- u8-vec->str ((v u8-vec)) -> str
-    (bytes-from-tvec v 0 (u8-vec-len v)))
+  (def- u8-vec->str ((v u8-vec)) -> str (bytes-from-tvec v 0 (u8-vec-len v)))
 
   ;; Encode document texts as varint-length-prefixed strings for lossless phrase/compact roundtrip.
   (def- enc-docs ((sb !strbuf) (docs (vec str)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (let* ((doc (vec-ref docs i))
-             ((sb1 !strbuf) (push-varint! sb (len doc)))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 doc)))
-        (enc-docs sb2 docs (fx+ i 1) n))))
+    (if (fx>= i n) sb
+      (let ((doc (vec-ref docs i))) (enc-docs (strbuf-push-str! (push-varint! sb (len doc)) doc) docs (fx+ i 1) n))))
 
   ;; Encode a compact posting slab as AFTS v1 with a trailing Castagnoli CRC32C.
   (def encode ((stem? bool) (stopwords? bool) (nd i64) (live i64) (nt i64) (tot i64)
                (dl i32-vec) (deleted u8-vec) (docs (vec str)) (tb str)
                (toff i32-vec) (poff i32-vec) (posts i64-vec)) -> u8-vec
     (let* ((has-docs? (fx= (len docs) nd))
-           (flags (fxor (if stem? 1 0)
-                    (fxor (if stopwords? 2 0) (if has-docs? 4 0))))
-           ((sb0 !strbuf) (strbuf-new 256))
-           ((sb1 !strbuf) (strbuf-push-str! sb0 "AFTS"))
-           ((sb2 !strbuf) (strbuf-push-u32! sb1 1))
-           ((sb3 !strbuf) (strbuf-push-u32! sb2 flags))
-           ((sb4 !strbuf) (strbuf-push-u32! sb3 nd))
-           ((sb5 !strbuf) (strbuf-push-u32! sb4 live))
-           ((sb6 !strbuf) (strbuf-push-u32! sb5 nt))
-           ((sb7 !strbuf) (strbuf-push-u64! sb6 tot))
-           ((sb8 !strbuf) (enc-doc-lens sb7 dl 0 nd))
-           ((sb9 !strbuf) (enc-deleted sb8 deleted 0 nd))
-           (sorted-tids (sort-tids tb toff
-                          (_cu/all-ids (fx- nt 1) nil)))
-           ((sb10 !strbuf) (enc-all-terms sb9 tb toff
-                   poff posts sorted-tids))
-           ((sb11 !strbuf) (if has-docs? (enc-docs sb10 docs 0 nd) sb10))
-           (body (strbuf-to-str sb11))
-           (blen (len body))
-           (tbl (dbt/crc32c-make-table))
-           (crc (dbt/crc32c-with-table tbl body 0 blen))
+           (flags (fxor (if stem? 1 0) (fxor (if stopwords? 2 0) (if has-docs? 4 0))))
+           (doc-b (if has-docs? (sum-doc-lens docs 0 nd 0) 0))
+           (er (fx+ 64 (fx+ (fx* nd 3) (fx+ (len tb) (fx+ (fx* (i64-vec-len posts) 3) (fx+ (fx* nt 3) doc-b))))))
+           (est (cond ((fx< er 256) 256) ((fx> er 67108864) 67108864) (t er)))
+           ((sb0 !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                            (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new est) "AFTS")
+                              1) flags) nd) live) nt) tot))
+           ((sb1 !strbuf) (enc-deleted (enc-doc-lens sb0 dl 0 nd) deleted 0 nd))
+           (tids (let (((a !i32-vec) (fill-iota-i32 (i32-vec-make nt 0) 0 nt)))
+                   (if (fx<= nt 1) a (sort-tids-loop tb toff a (i32-vec-make nt 0) 1 nt))))
+           ((sb2 !strbuf) (enc-all-terms sb1 tb toff poff posts tids 0 nt))
+           (body (strbuf-to-str (if has-docs? (enc-docs sb2 docs 0 nd) sb2))) (blen (len body))
+           (crc (dbt/crc32c-with-table (dbt/crc32c-make-table) body 0 blen))
            ((out !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ blen 4) 0) 0 body)))
       (u8-vec-copy-str out blen (dbt/enc-u32 crc))))
 
-  ;; Decode one ULEB128 varint fitting in non-negative 61-bit fixnum; returns Ok(val . next-pos) or Err.
-  (def- dec-varint ((s str) (pos i64) (end i64) (shift i64) (acc i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
+  ;; @opt-hot Decode continuation bytes of ULEB128 varint (values val next-pos; -1=truncated, -2=overflow).
+  (def- dec-varint-loop ((s str) (pos i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64)
     (cond
-      ((fx>= pos end) (res/Err (dbt/DbErrCorruptCkpt "afts: truncated varint")))
-      ((fx> shift 56) (res/Err (dbt/DbErrCorruptCkpt "afts: varint overflow")))
-      (t
-       (let ((b (byte s pos)))
-         (if (and (fx= shift 56) (fx> b 15))
-           (res/Err (dbt/DbErrCorruptCkpt "afts: varint overflow"))
-           (let ((val (fxor acc (fxshl (fxand b 127) shift))))
-             (if (fx< b 128)
-               (res/Ok (cons val (fx+ pos 1)))
-               (dec-varint s (fx+ pos 1) end (fx+ shift 7) val))))))))
+      ((fx>= pos end) (values 0 -1))
+      ((fx> shift 56) (values 0 -2))
+      (t (let ((b (byte s pos)))
+           (if (and (fx= shift 56) (fx> b 15)) (values 0 -2)
+             (let ((val (fxor acc (fxshl (fxand b 127) shift))))
+               (if (fx< b 128) (values val (fx+ pos 1)) (dec-varint-loop s (fx+ pos 1) end (fx+ shift 7) val))))))))
 
-  ;; Decode n varint doc lengths into dl.
-  (def- dec-doc-lens ((s str) (pos i64) (end i64) (i i64) (n i64) (dl !i32-vec))
-      -> (res/Result (pair i32-vec i64) dbt/DbErr)
-    (if (fx>= i n)
-      (res/Ok (cons dl pos))
-      (match (dec-varint s pos end 0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (if (or (fx< (car pr) 0) (fx> (car pr) 2147483647))
-           (res/Err (dbt/DbErrCorruptCkpt "afts: invalid doc length"))
-           (dec-doc-lens s (cdr pr) end (fx+ i 1) n (i32-vec-set dl i (car pr))))))))
+  ;; Fast zero-alloc ULEB128 varint decoder with inline 1-byte (< 128) fast path.
+  (def- dec-varint-mv ((s str) (pos i64) (end i64)) -> (values i64 i64)
+    (if (fx>= pos end) (values 0 -1)
+      (let ((b (byte s pos))) (if (fx< b 128) (values b (fx+ pos 1)) (dec-varint-loop s (fx+ pos 1) end 7 (fxand b 127))))))
+
+  ;; Convert negative dec-varint-mv sentinel to the exact corrupt-checkpoint DbErr.
+  (def- varint-err ((rc i64)) -> dbt/DbErr
+    (dbt/DbErrCorruptCkpt (if (fx= rc -1) "afts: truncated varint" "afts: varint overflow")))
+
+  ;; Decode n varint doc lengths into dl with zero per-varint heap allocation.
+  (def- dec-doc-lens ((s str) (pos i64) (end i64) (i i64) (n i64) (dl !i32-vec)) -> (res/Result (pair i32-vec i64) dbt/DbErr)
+    (if (fx>= i n) (res/Ok (cons dl pos))
+      (bind ((v i64) (np i64)) (dec-varint-mv s pos end)
+        (cond
+          ((fx< np 0) (res/Err (varint-err np)))
+          ((or (fx< v 0) (fx> v 2147483647)) (res/Err (dbt/DbErrCorruptCkpt "afts: invalid doc length")))
+          (t (dec-doc-lens s np end (fx+ i 1) n (i32-vec-set dl i v)))))))
 
   ;; Decode n deleted flags into u8-vec as Ok (del . has-deleted?). lv and tk count down the header's live docs and
   ;; live tokens (doc-lens of non-deleted docs); both must reach exactly 0 or the header misstates the index.
@@ -353,38 +351,19 @@
     (cond
       ((fx< i n)
        (let* ((flag (byte s (fx+ pos i))) (live? (fx= flag 0)))
-         (if (fx> flag 1)
-           (res/Err (dbt/DbErrCorruptCkpt "afts: invalid tombstone flag"))
+         (if (fx> flag 1) (res/Err (dbt/DbErrCorruptCkpt "afts: invalid tombstone flag"))
            (dec-deleted s pos (fx+ i 1) n (u8-vec-set del i flag) (or any-del? (not live?)) dl
              (if live? (fx- lv 1) lv) (if live? (fx- tk (i32-vec-ref dl i)) tk)))))
       ((and (fx= lv 0) (fx= tk 0)) (res/Ok (cons del any-del?)))
       (t (res/Err (dbt/DbErrCorruptCkpt "afts: header live counts disagree with tombstones")))))
 
-  ;; Decode df delta-varint postings for one term, validating doc_id monotonicity, bounds, and tf.
-  (def- dec-term-posts ((s str) (pos i64) (end i64) (rem i64) (nd i64)
-                        (first? bool) (prev-doc i64) (acc (list i64)))
-      -> (res/Result (pair (list i64) i64) dbt/DbErr)
-    (if (fx<= rem 0)
-      (res/Ok (cons acc pos))
-      (match (dec-varint s pos end 0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok dpr)
-         (let ((delta (car dpr)))
-           (cond
-             ((or (fx< delta 0) (and (not first?) (fx<= delta 0)))
-              (res/Err (dbt/DbErrCorruptCkpt "afts: non-increasing doc delta")))
-             ((fx>= delta (fx- nd prev-doc))
-              (res/Err (dbt/DbErrCorruptCkpt "afts: doc_id out of bounds")))
-             (t
-              (let ((d (fx+ prev-doc delta)))
-                (match (dec-varint s (cdr dpr) end 0 0)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok tpr)
-                   (let ((tf (car tpr)))
-                     (if (or (fx<= tf 0) (fx> tf 1048575))
-                       (res/Err (dbt/DbErrCorruptCkpt "afts: invalid term frequency"))
-                       (dec-term-posts s (cdr tpr) end (fx- rem 1) nd nil d
-                         (cons (fxor (fxshl d 20) tf) acc))))))))))))))
+  ;; Copy first n lanes of src i64-vec into dst !i64-vec.
+  (def- dec-i64-copy ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (dec-i64-copy src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
+
+  ;; Compute next i64-vec capacity >= need capped at 33,554,432 lanes.
+  (def- dec-grow-cap ((cur i64) (need i64)) -> i64
+    (let* ((d (if (fx> cur 16777216) 33554432 (fxshl cur 1))) (c (if (fx> need d) need d))) (if (fx> c 33554432) 33554432 c)))
 
   ;; Find the next empty open-addressing hash-table slot starting at slot (pure self-tail leaf for Wasm32 O(1) stack).
   (def- dec-ht-probe ((hth &i64-vec) (mask i64) (slot i64)) -> i64
@@ -392,70 +371,65 @@
 
   ;; True iff s[i..end) contains no ASCII uppercase letters A..Z (AFTS terms are canonically lowercased).
   (def- term-no-upper-p ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) nil)
-      (t (term-no-upper-p s (fx+ i 1) end))))
+    (cond ((fx>= i end) t) ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) nil) (t (term-no-upper-p s (fx+ i 1) end))))
 
-  ;; Decode all nt sorted terms, their posting lists, and populate the open-addressing term hash table.
-  (def- dec-all-terms ((s str) (pos i64) (end i64) (t0 i64) (nt i64) (nd i64)
-                       (prev-s i64) (prev-e i64)
-                       (tsb !strbuf) (toff !i32-vec) (poff !i32-vec) (pacc (list i64)) (pcount i64)
+  ;; @opt-hot Decode all nt sorted terms and delta-varint postings directly into affine pbuf (zero cons cells, O(1) stack).
+  (def- dec-all-terms ((s str) (pos i64) (end i64) (t0 i64) (nt i64) (nd i64) (dl i32-vec)
+                       (prev-s i64) (prev-e i64) (rem i64) (first? bool) (prev-doc i64)
+                       (tsb !strbuf) (toff !i32-vec) (poff !i32-vec) (pbuf !i64-vec) (pcount i64) (pcap i64)
                        (hth !i64-vec) (htt !i32-vec) (mask i64))
       -> (res/Result (tuple str i32-vec i32-vec i64-vec i64-vec i32-vec i64) dbt/DbErr)
-    (if (fx>= t0 nt)
-      (res/Ok (vec (strbuf-to-str tsb) toff (i32-vec-set poff nt pcount)
-                (i64-vec-from-list (reverse pacc)) hth htt pos))
-      (match (dec-varint s pos end 0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok lpr)
-         (let* ((tlen (car lpr))
-                (tstart (cdr lpr)))
-           (cond
-             ((or (fx<= tlen 0) (fx> tlen (fx- end tstart)))
-              (res/Err (dbt/DbErrCorruptCkpt "afts: empty or truncated term")))
-             ((not (term-no-upper-p s tstart (fx+ tstart tlen)))
-              (res/Err (dbt/DbErrCorruptCkpt "afts: non-canonical uppercase byte in term")))
-             ((and (fx> t0 0)
-                   (not (fx< (slice-cmp s prev-s prev-e s tstart (fx+ tstart tlen)) 0)))
-              (res/Err (dbt/DbErrCorruptCkpt "afts: terms not strictly increasing")))
-             (t
-              (let ((tend (fx+ tstart tlen)))
-                (match (dec-varint s tend end 0 0)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok dfpr)
-                   (let ((df (car dfpr))
-                         (pstart (cdr dfpr)))
-                     (if (or (fx< df 0) (fx> df nd) (fx> df (fx- end pstart))
-                             (fx> df (fx- 33554432 pcount)))
-                       (res/Err (dbt/DbErrCorruptCkpt "afts: invalid term df"))
-                       (match (dec-term-posts s pstart end df nd t 0 pacc)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok ppr)
-                          (let* (((tsb1 !strbuf) (strbuf-push-slice! tsb s tstart tend))
-                                 (cur-tb-len (fx+ (i32-vec-ref toff t0) tlen))
-                                 ((toff1 !i32-vec) (i32-vec-set toff (fx+ t0 1) cur-tb-len))
-                                 ((poff1 !i32-vec) (i32-vec-set poff t0 pcount))
-                                 (h (hash-lower-slice s tstart tend 2166136261))
-                                 (slot (dec-ht-probe hth mask (fxand h mask))))
-                            (dec-all-terms s (cdr ppr) end (fx+ t0 1) nt nd tstart tend
-                              tsb1 toff1 poff1 (car ppr) (fx+ pcount df)
-                              (i64-vec-set hth slot h) (i32-vec-set htt slot t0) mask))))))))))))))))
+    (cond
+      ((fx> rem 0)
+       (bind ((delta i64) (p1 i64)) (dec-varint-mv s pos end)
+         (cond
+           ((fx< p1 0) (res/Err (varint-err p1)))
+           ((or (fx< delta 0) (and (not first?) (fx<= delta 0))) (res/Err (dbt/DbErrCorruptCkpt "afts: non-increasing doc delta")))
+           ((fx>= delta (fx- nd prev-doc)) (res/Err (dbt/DbErrCorruptCkpt "afts: doc_id out of bounds")))
+           (t (let ((d (fx+ prev-doc delta)))
+                (bind ((tf i64) (p2 i64)) (dec-varint-mv s p1 end)
+                  (cond
+                    ((fx< p2 0) (res/Err (varint-err p2)))
+                    ((or (fx<= tf 0) (fx> tf 1048575)) (res/Err (dbt/DbErrCorruptCkpt "afts: invalid term frequency")))
+                    ((fx> tf (i32-vec-ref dl d)) (res/Err (dbt/DbErrCorruptCkpt "afts: term frequency exceeds doc length")))
+                    (t (dec-all-terms s p2 end t0 nt nd dl prev-s prev-e (fx- rem 1) nil d tsb toff poff
+                         (i64-vec-set pbuf pcount (fxor (fxshl d 20) tf)) (fx+ pcount 1) pcap hth htt mask)))))))))
+      ((fx>= t0 nt)
+       (let* (((poff1 !i32-vec) (i32-vec-set poff nt pcount))
+              (posts (if (fx= pcount pcap) pbuf (dec-i64-copy pbuf 0 pcount (i64-vec-make pcount 0)))))
+         (res/Ok (vec (strbuf-to-str tsb) toff poff1 posts hth htt pos))))
+      (t
+       (bind ((tlen i64) (tstart i64)) (dec-varint-mv s pos end)
+         (cond
+           ((fx< tstart 0) (res/Err (varint-err tstart)))
+           ((or (fx<= tlen 0) (fx> tlen (fx- end tstart))) (res/Err (dbt/DbErrCorruptCkpt "afts: empty or truncated term")))
+           ((not (term-no-upper-p s tstart (fx+ tstart tlen))) (res/Err (dbt/DbErrCorruptCkpt "afts: non-canonical uppercase byte in term")))
+           ((and (fx> t0 0) (not (fx< (slice-cmp s prev-s prev-e s tstart (fx+ tstart tlen)) 0)))
+            (res/Err (dbt/DbErrCorruptCkpt "afts: terms not strictly increasing")))
+           (t (let ((tend (fx+ tstart tlen)))
+                (bind ((df i64) (pstart i64)) (dec-varint-mv s tend end)
+                  (cond
+                    ((fx< pstart 0) (res/Err (varint-err pstart)))
+                    ((or (fx< df 0) (fx> df nd) (fx> (fx+ (fxshl df 1) nd) (fx- end pstart)) (fx> df (fx- 33554432 pcount)))
+                     (res/Err (dbt/DbErrCorruptCkpt "afts: invalid term df")))
+                    (t (let* ((need (fx+ pcount df)) (ncap (if (fx<= need pcap) pcap (dec-grow-cap pcap need)))
+                              ((pbuf1 !i64-vec) (if (fx<= need pcap) pbuf (dec-i64-copy pbuf 0 pcount (i64-vec-make ncap 0))))
+                              ((toff1 !i32-vec) (i32-vec-set toff (fx+ t0 1) (fx+ (i32-vec-ref toff t0) tlen)))
+                              ((poff1 !i32-vec) (i32-vec-set poff t0 pcount))
+                              (h (hash-lower-slice s tstart tend 2166136261)) (slot (dec-ht-probe hth mask (fxand h mask)))
+                              ((hth1 !i64-vec) (i64-vec-set hth slot h)) ((htt1 !i32-vec) (i32-vec-set htt slot t0)))
+                         (dec-all-terms s pstart end (fx+ t0 1) nt nd dl tstart tend df t 0
+                           (strbuf-push-slice! tsb s tstart tend) toff1 poff1 pbuf1 pcount ncap
+                           hth1 htt1 mask))))))))))))
 
-  ;; Decode nd varint-length-prefixed document strings from AFTS payload.
-  (def- dec-docs ((s str) (pos i64) (end i64) (i i64) (nd i64) (acc (list str)))
-      -> (res/Result (pair (vec str) i64) dbt/DbErr)
-    (if (fx>= i nd)
-      (res/Ok (cons (apply vec (reverse acc)) pos))
-      (match (dec-varint s pos end 0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok lpr)
-         (let* ((dlen (car lpr))
-                (dstart (cdr lpr)))
-           (if (or (fx< dlen 0) (fx> dlen (fx- end dstart)))
-             (res/Err (dbt/DbErrCorruptCkpt "afts: truncated doc text"))
-             (dec-docs s (fx+ dstart dlen) end (fx+ i 1) nd
-               (cons (sub s dstart (fx+ dstart dlen)) acc))))))))
+  ;; Decode nd varint-length-prefixed document strings directly into affine (!vec str) with zero cons cells.
+  (def- dec-docs ((s str) (pos i64) (end i64) (i i64) (nd i64) (out (!vec str))) -> (res/Result (pair (vec str) i64) dbt/DbErr)
+    (if (fx>= i nd) (res/Ok (cons out pos))
+      (bind ((dlen i64) (dstart i64)) (dec-varint-mv s pos end)
+        (cond
+          ((fx< dstart 0) (res/Err (varint-err dstart)))
+          ((or (fx< dlen 0) (fx> dlen (fx- end dstart))) (res/Err (dbt/DbErrCorruptCkpt "afts: truncated doc text")))
+          (t (dec-docs s (fx+ dstart dlen) end (fx+ i 1) nd (vec-set out i (sub s dstart (fx+ dstart dlen)))))))))
 
   ;; Decode AFTS v1 binary u8-vec into validated posting and document fields, failing closed on bad magic/version/CRC/truncation.
   (def decode ((data u8-vec)) -> (res/Result DecodedFts dbt/DbErr)
@@ -502,27 +476,44 @@
          (match (dec-doc-lens s 32 body-len 0 nd (i32-vec-make nd 0))
            ((res/Err e) (res/Err e))
            ((res/Ok dlpr)
-            (let ((dl (car dlpr))
-                  (p1 (cdr dlpr)))
-              (if (fx> nd (fx- body-len p1))
-                (res/Err (dbt/DbErrCorruptCkpt "afts: truncated tombstones"))
-                (match (dec-deleted s p1 0 nd (u8-vec-make nd 0) nil dl live tot)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok delpr)
-                   (let* ((ht-cap (next-pow2 (fx* (fx+ nt 1) 2) 16))
-                          (mask (fx- ht-cap 1)))
-                     (match (dec-all-terms s (fx+ p1 nd) body-len 0 nt nd 0 0
-                              (strbuf-new 256) (i32-vec-make (fx+ nt 1) 0)
-                              (i32-vec-make (fx+ nt 1) 0) nil 0
-                              (i64-vec-make ht-cap 0) (i32-vec-make ht-cap 0) mask)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok tr)
-                        (match (dec-docs s (at tr 6) body-len 0 nd nil)
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok dpr)
-                           (if (not (fx= (cdr dpr) body-len))
-                             (res/Err (dbt/DbErrCorruptCkpt "afts: trailing bytes"))
-                             (res/Ok (make-decodedfts flags nd live tot dl (car delpr)
-                                       (cdr delpr) (car dpr) nt (at tr 0) (at tr 1)
-                                       (at tr 4) (at tr 5) mask (at tr 2) (at tr 3)))))))))))))))))))
-)
+             (let ((dl (car dlpr))
+                   (p1 (cdr dlpr)))
+               (if (fx> nd (fx- body-len p1))
+                 (res/Err (dbt/DbErrCorruptCkpt "afts: truncated tombstones"))
+                 (match (dec-deleted s p1 0 nd (u8-vec-make nd 0) nil dl live tot)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok delpr)
+                     (let* ((ht-cap (next-pow2 (fx* (fx+ nt 1) 2) 16))
+                            (mask (fx- ht-cap 1))
+                            (init-tb
+                              (if (fx= nt 0)
+                                16
+                                (let ((e (fx* nt 8)))
+                                  (cond
+                                    ((fx< e 256) 256)
+                                    ((fx> e 65536) 65536)
+                                    (t e)))))
+                            (init-pc
+                              (if (fx= nt 0)
+                                0
+                                (let ((e (fx/ body-len 12)))
+                                  (cond
+                                    ((fx< e 64) 64)
+                                    ((fx> e 65536) 65536)
+                                    (t e))))))
+                       (match (dec-all-terms s (fx+ p1 nd) body-len 0 nt nd dl 0 0 0 t 0
+                                (strbuf-new init-tb) (i32-vec-make (fx+ nt 1) 0)
+                                (i32-vec-make (fx+ nt 1) 0) (i64-vec-make init-pc 0) 0 init-pc
+                                (i64-vec-make ht-cap 0) (i32-vec-make ht-cap 0) mask)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok tr)
+                          (if (fx> nd (fx- body-len (at tr 6)))
+                            (res/Err (dbt/DbErrCorruptCkpt "afts: truncated doc text"))
+                            (match (dec-docs s (at tr 6) body-len 0 nd (vec-make nd ""))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok dpr)
+                               (if (not (fx= (cdr dpr) body-len))
+                                 (res/Err (dbt/DbErrCorruptCkpt "afts: trailing bytes"))
+                                 (res/Ok (make-decodedfts flags nd live tot dl (car delpr)
+                                           (cdr delpr) (car dpr) nt (at tr 0) (at tr 1)
+                                           (at tr 4) (at tr 5) mask (at tr 2) (at tr 3)))))))))))))))))))))
