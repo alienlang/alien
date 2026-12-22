@@ -1,10 +1,23 @@
-/* Full in-memory AMUIKitOps implementation used by Linux tests. */
+/* Full in-memory AMUIKitOps implementation used by Linux tests; index/child ops are Alien-S leaves. */
 #include "AMUIKitMockRuntime.h"
+#include "am_ios_leaf_s.h"
 
 #define MOCK_INDEX_CAP (2U * AM_MOCK_MAX_VIEWS)
+_Static_assert(sizeof(AmIosIndexEntry) == 8U && sizeof(((AmMockView *)0)->children[0]) == 4U &&
+               MOCK_INDEX_CAP == 1024U && AM_MOCK_MAX_CHILDREN == 256U, "mock leaf ABI");
 
 void am_mock_uikit_init(AmMockUIKit *m) { am_memset(m, 0, sizeof(*m)); }
-static uint32_t find_slot(const AmMockUIKit *m, uint32_t id) { return ios_index_get(m->ids, MOCK_INDEX_CAP, id); }
+static uint32_t find_slot(const AmMockUIKit *m, uint32_t id) {
+  return (uint32_t)am_ios_s_index_get((const uint32_t *)(const void *)m->ids, MOCK_INDEX_CAP, id);
+}
+/* Id index op 1=put (512 keys in 1024 buckets never fills), 2=erase. */
+static void ids_op(AmMockUIKit *m, uint32_t id, uint32_t slot, int64_t op) {
+  (void)am_ios_s_index_op((uint32_t *)(void *)m->ids, MOCK_INDEX_CAP | (op << 32), id, slot);
+}
+/* Child op 1=insert at pos, 2=remove, 3=move to pos; returns new count (move: 0) or -1. */
+static int64_t ch_op(AmMockView *v, uint32_t id, uint32_t pos, int64_t op) {
+  return am_ios_s_children_op(v->children, v->child_count, id, pos | (op << 32));
+}
 static AmMockView *find(AmMockUIKit *m, uint32_t id) {
   uint32_t slot = find_slot(m, id);
   return slot ? &m->views[slot - 1U] : NULL;
@@ -29,11 +42,6 @@ static void sync_aliases(AmMockView *v) {
   v->font_size_q4 = v->props[AM_PROP_FONT_SIZE_Q4];
   v->enabled = v->props[AM_PROP_ENABLED];
 }
-static uint32_t find_child_idx(const AmMockView *pv, uint32_t id) {
-  uint32_t i = 0;
-  while (i < pv->child_count && pv->children[i] != id) i++;
-  return i;
-}
 static int reset(void *c) {
   AmMockUIKit *m = c;
   m->reset_calls++;
@@ -54,7 +62,7 @@ static int create(void *c, uint32_t id, AmViewKind k) {
   v->alive = true; v->node_id = id; v->kind = k;
   for (uint32_t p = 1; p <= AM_PROP_FOCUSED; p++) v->props[p] = am_prop_i32_default((uint16_t)p);
   sync_aliases(v);
-  ios_index_put(m->ids, MOCK_INDEX_CAP, id, slot + 1U);
+  ids_op(m, id, slot + 1U, 1);
   m->live_count++;
   return AM_OK;
 }
@@ -64,7 +72,7 @@ static int destroy(void *c, uint32_t id) {
   AmMockView *v = bump_find(m, id, &rc);
   if (!v) return rc;
   if (v->child_count || v->parent_id || m->root_id == id) return AM_ERR_INVALID;
-  ios_index_erase(m->ids, MOCK_INDEX_CAP, id);
+  ids_op(m, id, 0, 2);
   m->free_slots[m->free_count++] = (uint32_t)(v - m->views);
   v->alive = false;
   m->live_count--;
@@ -84,11 +92,9 @@ static int insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
   if (rc) return rc;
   m->last_insert_order = m->mutation_calls;
   AmMockView *pv = find(m, p), *v = find(m, id);
-  if (!pv || !v || v->parent_id || at > pv->child_count || pv->child_count >= AM_MOCK_MAX_CHILDREN)
-    return AM_ERR_INVALID;
-  if (at < pv->child_count)
-    am_memmove(pv->children + at + 1, pv->children + at, (size_t)(pv->child_count - at) * 4U);
-  pv->children[at] = id; pv->child_count++; v->parent_id = p;
+  int64_t nc = pv && v && !v->parent_id && pv->child_count < AM_MOCK_MAX_CHILDREN ? ch_op(pv, id, at, 1) : -1;
+  if (nc < 0) return AM_ERR_INVALID;
+  pv->child_count = (uint32_t)nc; v->parent_id = p;
   return AM_OK;
 }
 static int remove_c(void *c, uint32_t p, uint32_t id) {
@@ -97,25 +103,16 @@ static int remove_c(void *c, uint32_t p, uint32_t id) {
   AmMockView *pv = bump_find(m, p, &rc), *v = pv ? find(m, id) : NULL;
   if (!pv) return rc;
   if (!v || v->parent_id != p) return AM_ERR_INVALID;
-  uint32_t i = find_child_idx(pv, id);
-  if (i == pv->child_count) return AM_ERR_INVALID;
-  if (i + 1 < pv->child_count)
-    am_memmove(pv->children + i, pv->children + i + 1, (size_t)(pv->child_count - i - 1) * 4U);
-  pv->child_count--; v->parent_id = 0;
+  int64_t nc = ch_op(pv, id, 0, 2);
+  if (nc < 0) return AM_ERR_INVALID;
+  pv->child_count = (uint32_t)nc; v->parent_id = 0;
   return AM_OK;
 }
 static int move(void *c, uint32_t p, uint32_t id, uint32_t to) {
   int rc;
   AmMockView *v = bump_find(c, p, &rc);
   if (!v) return rc;
-  if (to >= v->child_count) return AM_ERR_INVALID;
-  uint32_t from = find_child_idx(v, id);
-  if (from == v->child_count) return AM_ERR_INVALID;
-  uint32_t x = v->children[from];
-  if (from < to) am_memmove(v->children + from, v->children + from + 1, (size_t)(to - from) * 4U);
-  else if (from > to) am_memmove(v->children + to + 1, v->children + to, (size_t)(from - to) * 4U);
-  v->children[to] = x;
-  return AM_OK;
+  return ch_op(v, id, to, 3) == 0 ? AM_OK : AM_ERR_INVALID;
 }
 static int frame(void *c, uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {
   AmMockUIKit *m = c;

@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/test_ios_leaf_s.aln -- 5-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
 ;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
-;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_ios_leaf_s.aln` (Wave 4C).
+;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_ios_leaf_s.aln` (Wave 4C),
+;;; plus AMUIKitMockRuntime leaf-parity (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
 
 (import sh :as sh)
 (import str :as s)
@@ -656,6 +657,108 @@
                         (progn (print-err (cat "[FAIL] OOM wrap Valgrind:\n" (at ev 1) (at ev 2))) -1)))
                     (progn (print "[SKIP] test_ios_leaf_s (OOM wrap Valgrind): valgrind not found") 1)))))))))))
 
+;; C11 source for AMUIKitMockRuntime parity on the shared `am_ios_s_index_*` / `am_ios_s_children_op` leaves.
+(def- mock-c-src () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdlib.h>\n#include \"AMUIKitMockRuntime.h\"\n"
+    "#define MCHK(c, k) do { if (!(c)) { fprintf(stderr, \"MOCK FAIL %d\\n\", (k)); return (k); } } while (0)\n"
+    "#define OK_(x) ((x) == AM_OK)\n#define BAD(x) ((x) == AM_ERR_INVALID)\n#define F(id) am_mock_uikit_find(m, (id))\n"
+    "static int kids(const AmMockUIKit *m, uint32_t p, uint32_t n, uint32_t a, uint32_t b, uint32_t c) {\n"
+    "  const AmMockView *v = F(p); uint32_t w[3] = {a, b, c};\n"
+    "  if (!v || v->child_count != n) return 0;\n"
+    "  for (uint32_t i = 0; i < n; ++i) if (v->children[i] != w[i] || F(w[i])->parent_id != p) return 0;\n"
+    "  return 1;\n}\n"
+    "int main(void) {\n"
+    "  AmMockUIKit *m = (AmMockUIKit *)calloc(1, sizeof(*m)); MCHK(m != NULL, 1); am_mock_uikit_init(m);\n"
+    "  AMUIKitOps o = am_mock_uikit_ops();\n"
+    "  for (uint32_t id = 1; id <= 4; ++id) MCHK(OK_(o.create_view(m, id, id == 1 ? AM_VIEW_VSTACK : AM_VIEW_TEXT)), 2);\n"
+    "  MCHK(BAD(o.create_view(m, 3, AM_VIEW_TEXT)) && BAD(o.create_view(m, 0, AM_VIEW_TEXT)), 3);\n"
+    "  MCHK(OK_(o.insert_child(m, 1, 2, 0)) && OK_(o.insert_child(m, 1, 3, 1)) && OK_(o.insert_child(m, 1, 4, 0)), 4);\n"
+    "  MCHK(kids(m, 1, 3, 4, 2, 3), 5);\n"
+    "  MCHK(BAD(o.insert_child(m, 1, 4, 0)) && BAD(o.insert_child(m, 9, 4, 0)), 6);\n"
+    "  MCHK(OK_(o.create_view(m, 5, AM_VIEW_TEXT)) && BAD(o.insert_child(m, 1, 5, 4)), 7);\n"
+    "  MCHK(BAD(o.insert_child(m, 1, 5, UINT32_MAX)) && F(5)->parent_id == 0, 8);\n"
+    "  MCHK(OK_(o.move_child(m, 1, 4, 2)) && kids(m, 1, 3, 2, 3, 4), 9);\n"
+    "  MCHK(OK_(o.move_child(m, 1, 4, 0)) && kids(m, 1, 3, 4, 2, 3), 10);\n"
+    "  MCHK(OK_(o.move_child(m, 1, 2, 1)) && kids(m, 1, 3, 4, 2, 3), 11);\n"
+    "  MCHK(BAD(o.move_child(m, 1, 4, 3)) && BAD(o.move_child(m, 1, 5, 0)), 12);\n"
+    "  MCHK(OK_(o.remove_child(m, 1, 2)) && kids(m, 1, 2, 4, 3, 0) && F(2)->parent_id == 0, 13);\n"
+    "  MCHK(BAD(o.remove_child(m, 1, 2)) && BAD(o.remove_child(m, 1, 5)), 14);\n"
+    "  MCHK(BAD(o.destroy_view(m, 4)) && OK_(o.destroy_view(m, 2)) && !F(2), 15);\n"
+    "  MCHK(OK_(o.create_view(m, 2, AM_VIEW_TEXT)) && F(2) != NULL, 16);\n"
+    "  /* AM_MOCK_MAX_CHILDREN cap, then index churn across all AM_MOCK_MAX_VIEWS slots (backward-shift erase). */\n"
+    "  for (uint32_t k = 0; k < AM_MOCK_MAX_CHILDREN - 2U; ++k) {\n"
+    "    MCHK(OK_(o.create_view(m, 100U + k, AM_VIEW_TEXT)), 17);\n"
+    "    MCHK(OK_(o.insert_child(m, 1, 100U + k, 2U + k)), 17);\n"
+    "  }\n"
+    "  MCHK(F(1)->child_count == AM_MOCK_MAX_CHILDREN && BAD(o.insert_child(m, 1, 5, 0)), 18);\n"
+    "  MCHK(F(1)->children[AM_MOCK_MAX_CHILDREN - 1U] == 100U + AM_MOCK_MAX_CHILDREN - 3U, 19);\n"
+    "  uint32_t next = 5000U;\n"
+    "  while (m->live_count < AM_MOCK_MAX_VIEWS) MCHK(OK_(o.create_view(m, next++, AM_VIEW_TEXT)), 20);\n"
+    "  MCHK(o.create_view(m, next, AM_VIEW_TEXT) == AM_ERR_OOM, 21);\n"
+    "  for (uint32_t id = 5000U; id < next; id += 2U) MCHK(OK_(o.destroy_view(m, id)), 22);\n"
+    "  for (uint32_t id = 5001U; id < next; id += 2U) MCHK(F(id) && F(id)->node_id == id, 23);\n"
+    "  for (uint32_t id = 5000U; id < next; id += 2U) MCHK(!F(id), 24);\n"
+    "  for (uint32_t k = 0; k < AM_MOCK_MAX_CHILDREN - 2U; ++k) MCHK(F(100U + k)->parent_id == 1U, 25);\n"
+    "  MCHK(OK_(o.reset_all(m)) && !F(1) && !F(5001) && m->live_count == 0, 26);\n"
+    "  MCHK(OK_(o.create_view(m, 7, AM_VIEW_TEXT)) && F(7)->node_id == 7, 27);\n"
+    "  free(m); printf(\"[OK] test_ios_leaf_s (AMUIKitMockRuntime index + child-array leaf parity)\\n\");\n"
+    "  return 0;\n}\n"))
+
+;; Build and run the mock parity program, under ASan/UBSan when `san` is set (plain -O2 otherwise).
+(def- run-mock-check ((cc str) (root str) (wd str) (obj str) (san bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join wd "am_ios_mock_test.c"))
+         (bin (sh/path-join wd "am_ios_mock_test"))
+         (core (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                     "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                     "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                     "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+                     "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
+                     "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
+         (san-fl (if san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer") nil))
+         (_ (write-file src (mock-c-src)))
+         (cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                            (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios")))
+                      (append san-fl (cons src (append (prefix-paths root core)
+                                                       (cons obj (append (ensure-core-leaves root wd t)
+                                                                         (list "-lpthread" "-lm" "-o" bin))))))))
+         (cr (sh/exec-cmd cmd ""))
+         (er (if (fx= (at cr 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cr 2)))))
+    (cond
+      ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] mock parity build:\n" (at cr 2))) -1))
+      ((not (fx= (at er 0) 0)) (progn (print-err (cat "[FAIL] mock parity run:\n" (at er 1) (at er 2))) -1))
+      (t (progn (print (cat (s/trim (at er 1)) (if san " [ASan+UBSan]" " [plain O2]"))) 0)))))
+
+;; Freestanding `clang --target=aarch64-linux-gnu` -Werror compile of reconciler + mock, then `ld.lld -r` with
+;; the AArch64 leaf object must leave 0 undefined `am_ios_s_*` symbols; returns 0 ok, 1 skip, -1 fail.
+(def- run-a64-cross-check ((root str) (wd str)) -> i64 (!io !exec)
+  (if-some (clang (find-tool "clang"))
+    (let* ((inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
+           (base (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-std=c11" "-O2"
+                               "-Wall" "-Wextra" "-Werror" "-Wpedantic") inc))
+           (ro (sh/path-join wd "am_ios_reconciler_a64.o"))
+           (mo (sh/path-join wd "am_ios_mock_a64.o"))
+           (r1 (sh/exec-cmd (append base (list "-c" (sh/path-join root "ext/touch/ios/am_ios_reconciler.c") "-o" ro)) ""))
+           (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-cmd (append base (list "-c" (sh/path-join root "ext/touch/ios/AMUIKitMockRuntime.c") "-o" mo)) "")
+                 r1)))
+      (if (not (fx= (at r2 0) 0))
+        (progn (print-err (cat "[FAIL] AArch64 freestanding C11 cross-compile:\n" (at r2 2))) -1)
+        (let ((lld (find-tool "ld.lld")) (re (find-tool "readelf")))
+          (if (or (null lld) (null re))
+            (progn (print "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror: reconciler + mock)")
+                   (print "[SKIP] test_ios_leaf_s (AArch64 ld.lld -r symbol resolution): ld.lld/readelf not found") 1)
+            (let* ((co (sh/path-join wd "am_ios_a64_combined.o"))
+                   (lr (sh/exec-cmd (list lld "-r" ro mo (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o") "-o" co) ""))
+                   (sr (if (fx= (at lr 0) 0) (sh/exec-cmd (list re "-sW" co) "") (list 1 "" (at lr 2))))
+                   (syms (at sr 1)))
+              (cond
+                ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] AArch64 ld.lld -r:\n" (at sr 2))) -1))
+                ((not (s/contains syms " am_ios_s_index_get")) (progn (print-err "[FAIL] AArch64 combined object lacks leaves") -1))
+                ((s/contains syms "UND am_ios_s_") (progn (print-err (cat "[FAIL] AArch64 unresolved am_ios_s_*:\n" syms)) -1))
+                (t (progn (print "[OK] test_ios_leaf_s (clang aarch64-linux-gnu freestanding -Werror + ld.lld -r: 0 UND am_ios_s_*)") 0))))))))
+    (progn (print "[SKIP] test_ios_leaf_s (AArch64 C11 cross-compile): clang not found") 1)))
+
 ;; Run C99/C11 header checks, 3-mode shared .so 0 JUMP_SLOT check, O2 + ASan/UBSan + Valgrind unit + OOM tests.
 (def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((htgt (host-target)))
@@ -698,13 +801,15 @@
                              (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
                          (progn (print "[SKIP] test_ios_leaf_s (Valgrind): valgrind not found") 1))
                        -1))
-               (r-oom (if (fx>= r-vg 0) (run-oom-check cc root wd obj) -1)))
+               (r-oom (if (fx>= r-vg 0) (run-oom-check cc root wd obj) -1))
+               (r-mock (if (fx>= r-oom 0) (run-mock-check cc root wd obj (fx= r-san 0)) -1))
+               (r-a64 (if (fx>= r-mock 0) (run-a64-cross-check root wd) -1)))
           (cond
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
             ((fx< r-so 0) -1)
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
-            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-oom 0)) -1)
-            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san (fx+ r-vg r-oom)))))))
+            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-oom 0) (fx< r-mock 0) (fx< r-a64 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san (fx+ r-vg (fx+ r-oom r-a64))))))))
         (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): no C compiler found") 1)))))
 
 ;; Regression check: setting bit 61 (0x20 = ASCII space at e_shoff+7, byte 47) on an ELF64 .o must fail closed.
@@ -740,7 +845,7 @@
           (cond
             ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0)) 1)
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 s3))) 0)
-             (progn (print "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM)")
+             (progn (print "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11)")
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (5 targets verified; see [SKIP] lines above)")
                       (print "TOUCH_IOS_LEAF_S_OK") 0))))))))
