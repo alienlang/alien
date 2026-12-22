@@ -314,29 +314,46 @@
          (print (cat "[PASS] ptxas " arch ": " (str n) " fast TBE entries, 0 bytes spill stores / loads"))))
     t))
 
+;; Emits the tbe-fast Pure-Alien PTX overlay into gen-dir and returns the canonical overlay directory.
+(def- emit-tbe-overlay! ((dir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((gen (sh/path-join dir "gen_ptx"))
+         (_m (sh/mkdir-p gen))
+         (ar (if (sh/exec-p "build/alien-run") "build/alien-run"
+               (let ((w (sh/which "alien-run"))) (if (stringp w) w "alien-run"))))
+         (r (sh/exec-env (list (cons "TMPDIR" gen))
+                         (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                               "--out-dir" gen "--only" "tbe-fast") "")))
+    (check (cat "emit tbe-fast overlay: " (at r 2)) (fx= 0 (at r 0)))
+    gen))
+
 ;; Gate 1: extracts RT_CUDA_TBE_FAST_PTX_SRC with a libc-only C program and certifies it on four targets.
 (def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cc (sh/which "cc"))
          (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
          (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
-    (if (or (null cc) (null ptxas))
-      (print "[SKIP] fast TBE ptxas 0-spill gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
-      (let* ((src (sh/path-join dir "tbe_fast_ptx.c"))
+    (if (null cc)
+      (print "[SKIP] fast TBE ptxas 0-spill gate: cc not found")
+      (let* ((gen (emit-tbe-overlay! dir))
+             (src (sh/path-join dir "tbe_fast_ptx.c"))
              (bin (sh/path-join dir "tbe_fast_ptx"))
              (ptx (sh/path-join dir "tbe_fast.ptx"))
              (_w (sh/write-atomic src (cat "#include <stdio.h>\n#include \"rt_cuda_tbe_fast.h\"\n"
                                            "int main(void) { fputs(\".version 7.0\\n.target sm_80\\n.address_size 64\\n\", stdout);\n"
                                            "  fputs(RT_CUDA_TBE_FAST_PTX_SRC, stdout); return 0; }\n") 384))
-             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Werror" "-Iext/ml" src "-o" bin) ""))
+             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Werror"
+                                   "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" gen) "-Iext/ml" src "-o" bin) ""))
              (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
              (r (sh/exec-cmd (list bin) ""))
              (_o (sh/write-atomic ptx (at r 1) 384))
              (n (count-sub (at r 1) ".visible .entry" 0 0)))
         (check (cat "fast TBE PTX has 12 entries, got " (str n)) (fx= n 12))
-        (ptxas-arch! ptxas ptx dir "sm_80" n nil)
-        (ptxas-arch! ptxas ptx dir "sm_86" n nil)
-        (ptxas-arch! ptxas ptx dir "sm_90" n nil)
-        (ptxas-arch! ptxas ptx dir "sm_100" n t)))
+        (if (null ptxas)
+          (print "[SKIP] fast TBE ptxas 0-spill gate: ptxas not found (set ALIEN_ML_PTXAS)")
+          (progn
+            (ptxas-arch! ptxas ptx dir "sm_80" n nil)
+            (ptxas-arch! ptxas ptx dir "sm_86" n nil)
+            (ptxas-arch! ptxas ptx dir "sm_90" n nil)
+            (ptxas-arch! ptxas ptx dir "sm_100" n t)))))
     t))
 
 ;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.

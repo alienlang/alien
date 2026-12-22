@@ -1,0 +1,154 @@
+;;; ext/ml/kernels/emit_recsys_e2e_fp8.aln -- Pure-Alien GIR emitter for ext/ml/rt_recsys_e2e_fp8.h.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits PTX 8.1 sm_89 module rs_fp8_ptx[]
+;;; containing rs_amax, rs_quant, and rs_unscale (BF16 -> scaled E4M3 -> FP32 rescaling).
+
+(module emit_recsys_e2e_fp8
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (import emit_p1b_util :as pu)
+  (export recsys-e2e-fp8-kernels emit-recsys-e2e-fp8-ptx-result
+          emit-recsys-e2e-fp8-ptx emit-recsys-e2e-fp8-ptx-header)
+
+  ;; Emits inline scale calculation into dst-var (f32) from device address addr-e (u64):
+  ;; preserves NaN maxima, clamps +Inf to FLT_MAX, divides by 448.0, floors at 1e-30 (0x0DA24260).
+  (def- emit-rs-scale ((dst-var str) (addr-e any)) -> (list any)
+    (let ((a (cg/c-var 'f32 (cat dst-var "_a")))
+          (s (cg/c-var 'f32 dst-var)))
+      (list
+        (cg/c-let (cat dst-var "_a") 'f32 (cg/c-ld 'f32 'global addr-e))
+        (cg/c-let dst-var 'f32 a)
+        (cg/c-if (cg/c-unop 'bool 'not (cg/c-cmp-u 'nan 'f32 a a))
+          (list
+            (cg/c-set (cat dst-var "_a") 'f32 (cg/c-binop 'f32 'min a (pu/f32-bits 2139095039)))
+            (cg/c-set dst-var 'f32 (cg/c-binop 'f32 'div a (pu/f32-bits 1138753536)))
+            (cg/c-set dst-var 'f32 (cg/c-binop 'f32 'max s (pu/f32-bits 228737632))))
+          nil))))
+
+  ;; Builds rs_amax(x, max_word, n): reduces abs(bf16) widened to ordered u32 via red.global.max.u32.
+  (def- k-rs-amax () -> any
+    (let ((i (cg/c-var 'u64 "i"))
+          (lim (cg/c-var 'u64 "lim"))
+          (ptr (cg/c-var 'u64 "ptr"))
+          (h (cg/c-var 'u16 "h"))
+          (bits (cg/c-var 'u32 "bits")))
+      (cg/make-cabikernel
+        "rs_amax"
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "max_word") (cg/cparam-scalar "n" 'u32))
+        nil nil nil
+        (list
+          (cg/c-let "i" 'u64 (pu/g-idx-u64))
+          (cg/c-let "lim" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "n")))
+          (cg/c-if (cg/c-cmp 'ge 'u64 i lim) (list (cg/c-return)) nil)
+          (cg/c-let "ptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "x") (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 1))))
+          (cg/c-let "h" 'u16 (cg/c-ld 'u16 'global ptr))
+          (cg/c-let "bits" 'u32
+                    (cg/c-binop 'u32 'bit-and
+                                (cg/c-binop 'u32 'shl (cg/c-cast 'u32 'u16 h) (cg/c-lit 'u32 16))
+                                (cg/c-lit 'u32 2147483647)))
+          (cg/c-red 'max 'u32 (cg/c-var 'u64 "max_word") bits)))))
+
+  ;; Builds rs_quant(x, out, max_word, n, cols, rows, transpose): BF16 -> scaled E4M3 with optional transpose.
+  (def- k-rs-quant () -> any
+    (let ((i (cg/c-var 'u64 "i"))
+          (lim (cg/c-var 'u64 "lim"))
+          (ptr (cg/c-var 'u64 "ptr"))
+          (h (cg/c-var 'u16 "h"))
+          (v (cg/c-var 'f32 "v"))
+          (s (cg/c-var 'f32 "s"))
+          (packed (cg/c-var 'u16 "packed"))
+          (k (cg/c-var 'u32 "cols"))
+          (m (cg/c-var 'u32 "rows"))
+          (j (cg/c-var 'u32 "j"))
+          (row (cg/c-var 'u32 "row"))
+          (col (cg/c-var 'u32 "col")))
+      (cg/make-cabikernel
+        "rs_quant"
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "out") (cg/cparam-ptr "max_word")
+              (cg/cparam-scalar "n" 'u32) (cg/cparam-scalar "cols" 'u32)
+              (cg/cparam-scalar "rows" 'u32) (cg/cparam-scalar "transpose" 'u32))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "i" 'u64 (pu/g-idx-u64))
+            (cg/c-let "lim" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "n")))
+            (cg/c-if (cg/c-cmp 'ge 'u64 i lim) (list (cg/c-return)) nil)
+            (cg/c-let "ptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "x") (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 1))))
+            (cg/c-let "h" 'u16 (cg/c-ld 'u16 'global ptr))
+            (cg/c-let "v" 'f32 (cg/c-bf16-to-f32 h)))
+          (emit-rs-scale "s" (cg/c-var 'u64 "max_word"))
+          (list
+            (cg/c-set "v" 'f32 (cg/c-binop 'f32 'div v s))
+            (cg/c-let "packed" 'u16 (cg/c-pack-e4m3x2 v (cg/c-lit 'f32 0.0)))
+            (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "transpose") (cg/c-lit 'u32 0))
+              (list
+                (cg/c-let "tot" 'u64 (cg/c-mul-wide 'u64 'u32 m k))
+                (cg/c-if (cg/c-cmp 'ge 'u64 i (cg/c-var 'u64 "tot")) (list (cg/c-return)) nil)
+                (cg/c-let "j" 'u32 (cg/c-cast 'u32 'u64 i))
+                (cg/c-let "row" 'u32 (cg/c-binop 'u32 'div j k))
+                (cg/c-let "col" 'u32 (cg/c-binop 'u32 'rem j k))
+                (cg/c-set "i" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 col m)
+                                               (cg/c-cast 'u64 'u32 row))))
+              nil)
+            (cg/c-st 'global 'u8 (cg/c-ptr-add (cg/c-var 'u64 "out") i) (cg/c-cast 'u32 'u16 packed)))))))
+
+  ;; Builds rs_unscale(x, amax_a, amax_b, n): FP64-accumulated rescaling x[i] *= scale(a) * scale(b).
+  (def- k-rs-unscale () -> any
+    (let ((i (cg/c-var 'u64 "i"))
+          (lim (cg/c-var 'u64 "lim"))
+          (ptr (cg/c-var 'u64 "ptr"))
+          (w (cg/c-var 'f64 "w")))
+      (cg/make-cabikernel
+        "rs_unscale"
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "amax_a") (cg/cparam-ptr "amax_b")
+              (cg/cparam-scalar "n" 'u32))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "i" 'u64 (pu/g-idx-u64))
+            (cg/c-let "lim" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "n")))
+            (cg/c-if (cg/c-cmp 'ge 'u64 i lim) (list (cg/c-return)) nil))
+          (emit-rs-scale "sa" (cg/c-var 'u64 "amax_a"))
+          (emit-rs-scale "sb" (cg/c-var 'u64 "amax_b"))
+          (list
+            (cg/c-let "ptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "x") (cg/c-binop 'u64 'shl i (cg/c-lit 'u32 2))))
+            (cg/c-let "w" 'f64 (cg/c-cast 'f64 'f32 (cg/c-ld 'f32 'global ptr)))
+            (cg/c-set "w" 'f64 (cg/c-binop 'f64 'mul w (cg/c-cast 'f64 'f32 (cg/c-var 'f32 "sa"))))
+            (cg/c-set "w" 'f64 (cg/c-binop 'f64 'mul w (cg/c-cast 'f64 'f32 (cg/c-var 'f32 "sb"))))
+            (cg/c-st 'global 'f32 ptr (cg/c-cast 'f32 'f64 w)))))))
+
+  ;; Returns all 3 Ada FP8 RecSys E2E CabiKernel definitions.
+  (def recsys-e2e-fp8-kernels () -> (list any)
+    (list (k-rs-amax) (k-rs-quant) (k-rs-unscale)))
+
+  ;; Compiles and verifies all 3 Ada FP8 RecSys E2E kernels (PTX 8.1 sm_89).
+  (def emit-recsys-e2e-fp8-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module-ver 'sm_89 "8.1" (recsys-e2e-fp8-kernels))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond
+            ((eq (car vr) 'err) vr)
+            ((not (fx= (cdr vr) 3))
+             (cons 'err (cat "expected 3 recsys_e2e_fp8 entries, got " (str (cdr vr)))))
+            (t r))))))
+
+  ;; Emits the verified PTX 8.1 sm_89 module string for rs_fp8_ptx[].
+  (def emit-recsys-e2e-fp8-ptx () -> str
+    (let ((r (emit-recsys-e2e-fp8-ptx-result)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (cat "emit-recsys-e2e-fp8-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char rs_fp8_ptx[].
+  (def emit-recsys-e2e-fp8-ptx-header () -> str
+    (let* ((ptx (emit-recsys-e2e-fp8-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 2048)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_recsys_e2e_fp8.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_RECSYS_E2E_FP8_PTX_H\n"
+                   "#define ALIEN_ML_RT_RECSYS_E2E_FP8_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "rs_fp8_ptx" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_RECSYS_E2E_FP8_PTX_H */\n")))
+      (strbuf-to-str sb3))))

@@ -961,7 +961,14 @@ ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_l
 	rt_cuda_omni_ptx.h rt_cuda_deepseek_mla_ptx.h rt_cuda_recsys_quant_ptx.h rt_cuda_vlm_ptx.h rt_cuda_ep8_train_ptx.h \
 	rt_cuda_mamba2_ptx.h rt_cuda_train_fused_ptx.h rt_cuda_mxfp4_ptx.h rt_safetensors_ptx.h rt_cuda_sampling_ptx.h \
 	rt_cuda_llama4_ptx.h rt_cuda_flash_fa4_cg2_sm100_ptx.h rt_bulk_io_ptx.h rt_cuda_streams_ptx.h rt_dist_twoshot_gen_ptx.h \
-	rt_cuda_elastic_tbe_ptx.h rt_cuda_optim_ptx.h
+	rt_cuda_qwen3_tp8_ptx.h rt_cuda_qwen3_vl_tp8_ptx.h rt_cuda_llama3_argmax_ptx.h rt_cuda_llama3_pp_ptx.h \
+	rt_nccl_opt_ptx.h rt_q3_bf16_moe_ptx.h rt_cuda_grammar_ptx.h rt_cuda_llama3_tp4_ptx.h rt_cuda_colred_ptx.h \
+	rt_dist_fast_ptx.h rt_dist_oneshot_p2p_ptx.h rt_cuda_topk_fast_ptx.h \
+	rt_recsys_e2e_fp8_ptx.h rt_dw_stream_ptx_gen.h rt_cuda_cast_ptx.h rt_recsys_e2e_ptx_gen.h \
+	rt_cuda_shampoo_ptx_gen.h rt_cuda_optim_guard_ptx.h rt_hybrid_tbe_ptx.h rt_cuda_interact_bmm_ptx.h \
+	rt_cuda_tbe_fast_ptx.h rt_cuda_hstu_fast_ptx.h \
+	rt_cuda_fp8_qgemm_ptx.h rt_cuda_quant_matmul_ptx.h rt_cuda_kv_xfer_ptx.h rt_cuda_quant_ptx.h \
+	rt_cuda_quant_w4_turbo_ptx.h rt_cuda_kimi_fp8_ptx.h rt_cuda_kv_quant_ptx.h rt_cuda_elastic_tbe_ptx.h rt_cuda_optim_ptx.h
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
@@ -4139,13 +4146,13 @@ $(ML_RT_BUILD)/rt_recsys_math_leaves.o: $(ML_RT_DIR)/kernels/rt_recsys_math_leav
 	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
 	mv -f -- "$$tmp" "$@"; trap - EXIT
 
-$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) $(ML_RT_HEADERS)
+$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) $(ML_RT_HEADERS) $(ML_RT_BUILD)/rt_recsys_e2e_ptx_gen.h $(ML_RT_BUILD)/rt_recsys_e2e_fp8_ptx.h
 	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	for _o in $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed RecSys leaf object symlinked or missing: $$_o" >&2; exit 1; fi; done; \
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory output refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) -O3 -std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_W2C_LEAVES -pthread "$<" $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) -lm -ldl -o "$@"
+	$(CC) -O3 -std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_W2C_LEAVES -pthread -DALIEN_ML_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_W4E_LEAVES -I$(ML_RT_BUILD) "$<" $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) -lm -ldl -o "$@"
 
 test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/aln/test_aln_tools.aln build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))" "$(ALN_TOOLS_COMPILER)"

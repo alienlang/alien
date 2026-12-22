@@ -11,7 +11,7 @@
           reg-decl-head reg-bank-base reg-lane-index
           record-reg-decl lookup-reg-ty reg-ty-bits reg-int-bits-ok-p bracket-reg-ok-p
           tcgen05-ops-err mov-b-width-err red-atom-vec-ops-err cp-async-imm-err
-          mma-sp-sel-err cvt-ops-err v8-ops-err st-async-ops-err dp4a-ops-ok-p warp-mask-ok-p
+          mma-sp-sel-err cvt-ops-err v8-ops-err st-async-ops-err misc-ops-err dp4a-ops-ok-p warp-mask-ok-p
           extra-ops-err)
   ;; Advances i by step (+1 or -1) past ASCII whitespace (space, tab, LF, CR).
   (def- skip-ws ((s str) (i i64) (lim i64) (step i64)) -> i64
@@ -80,7 +80,7 @@
   (def- ptx-roots () -> (list str)
     '("ld" "ldu" "st" "mov" "cvt" "cvta" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl"
       "shr" "setp" "selp" "set" "bra" "ret" "exit" "bar" "barrier" "cp" "mma" "ldmatrix" "stmatrix" "wgmma" "tcgen05" "fence" "membar"
-      "mbarrier" "atom" "red" "shfl" "vote" "redux" "activemask" "elect" "mapa" "setmaxnreg" "nanosleep" "rcp" "sqrt" "rsqrt" "ex2"
+      "mbarrier" "atom" "red" "shfl" "vote" "redux" "match" "activemask" "elect" "mapa" "setmaxnreg" "nanosleep" "rcp" "sqrt" "rsqrt" "ex2"
       "lg2" "sin" "cos" "tanh" "prmt" "dp4a" "bfe" "bfi" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap"))
   ;; Exact allowlist of PTX opcode modifiers (TMA-only and tcgen05-only tokens are handled by dedicated validators).
   (def ptx-mod-list () -> (list str)
@@ -170,7 +170,7 @@
       ((equal root "set") '(2 2 0 0 0 0 0 0 1))
       ((str-in-p root '("mma" "wgmma")) '(0 4 0 0 0 0 0 0 0))
       ((str-in-p root '("ldmatrix" "stmatrix" "cvta")) '(1 1 1 0 0 0 0 0 0))
-      ((str-in-p root '("shfl" "vote" "redux")) '(1 1 0 0 0 0 0 0 0))
+      ((str-in-p root '("shfl" "vote" "redux" "match")) '(1 1 0 0 0 0 0 0 0))
       ((str-in-p root '("bar" "barrier" "mbarrier" "elect" "activemask" "nanosleep" "mapa" "setmaxnreg")) '(0 1 1 1 1 0 0 0 0))
       (t '(1 1 0 0 0 1 0 0 0))))
   ;; Returns t iff cache operator m is legal for memory root (ld vs st vs cp).
@@ -420,6 +420,68 @@
            (cond ((str-in-p ty '("bf16" "bf16x2")) ftz)
                  ((str-in-p ty '("f16" "f16x2")) (not ftz))
                  (t t)))))
+  ;; Tail-recursive scan of memory-order/scope modifiers (an ordering needs an immediately following scope;
+  ;; a lone scope is legal only when lone-sc-ok, as in atom.gpu.global / red.sys.global, and at most once).
+  (def- mem-order-scope-loop ((xs (list str)) (ord-legal (list str)) (lone-sc-ok bool) (need-sc bool) (saw-sc bool)) -> bool
+    (if (null xs)
+      (not need-sc)
+      (let ((m (car xs)))
+        (cond
+          ((str-in-p m '("cta" "gpu" "sys" "cluster"))
+           (and (or need-sc (and lone-sc-ok (not saw-sc)))
+                (mem-order-scope-loop (cdr xs) ord-legal lone-sc-ok nil t)))
+          (need-sc nil)
+          ((str-in-p m '("relaxed" "acquire" "release" "acq_rel"))
+           (and (str-in-p m ord-legal) (mem-order-scope-loop (cdr xs) ord-legal lone-sc-ok t saw-sc)))
+          ((str-in-p m '("weak" "volatile" "mmio"))
+           (and (str-in-p m ord-legal) (mem-order-scope-loop (cdr xs) ord-legal lone-sc-ok nil saw-sc)))
+          (t (mem-order-scope-loop (cdr xs) ord-legal lone-sc-ok nil saw-sc))))))
+  ;; Returns t iff mods pairs any scoped memory order (relaxed/acquire/release/acq_rel) with an immediately following scope.
+  (def- mem-order-scope-ok-p ((root str) (mods (list str))) -> bool
+    (mem-order-scope-loop mods
+                          (cond ((equal root "ld") '("relaxed" "acquire" "weak" "volatile"))
+                                ((equal root "st") '("relaxed" "release" "weak" "volatile"))
+                                ((equal root "red") '("relaxed" "release"))
+                                (t '("relaxed" "acquire" "release" "acq_rel")))
+                          (str-in-p root '("red" "atom"))
+                          nil nil))
+  ;; Returns t iff fence modifier list is a legal PTX fence form (requiring explicit scope on sc/acq_rel).
+  (def- fence-parts-ok-p ((mods (list str))) -> bool
+    (or (and (fx= (length mods) 2) (str-in-p (nth 0 mods) '("sc" "acq_rel"))
+             (str-in-p (nth 1 mods) '("cta" "gpu" "sys" "cluster")))
+        (equal mods '("mbarrier_init" "release" "cluster"))
+        (equal mods '("proxy" "alias"))
+        (equal mods '("proxy" "async"))
+        (and (fx= (length mods) 3) (equal (nth 0 mods) "proxy") (equal (nth 1 mods) "async")
+             (str-in-p (nth 2 mods) '("shared::cta" "shared::cluster" "global")))))
+  ;; Drops the optional PTX 7.8+ leading .cta qualifier from bar/barrier modifiers (bar.cta.sync == bar.sync);
+  ;; bar.warp.sync has no .cta form, so .cta.warp is left intact and rejected downstream.
+  (def- bar-strip-cta ((mods (list str))) -> (list str)
+    (if (and (not (null mods)) (equal (car mods) "cta") (not (equal (nth 1 mods) "warp"))) (cdr mods) mods))
+  ;; Returns t iff bar modifier list is a legal PTX bar.{sync,warp.sync,arrive,red.{and,or,popc}} form.
+  (def- bar-parts-ok-p ((mods (list str))) -> bool
+    (or (equal mods '("sync")) (equal mods '("warp" "sync")) (equal mods '("arrive"))
+        (equal mods '("red" "and" "pred")) (equal mods '("red" "or" "pred"))
+        (equal mods '("red" "popc" "u32"))))
+  ;; Returns t iff mods (after the optional leading .cta) is a legal non-reduction barrier.{sync,arrive}{.aligned} form;
+  ;; a .cta anywhere after sync/arrive/aligned is rejected (ptxas 12.9 and 13.5: "Illegal modifier '.cta'").
+  (def- barrier-sync-parts-ok-p ((mods (list str))) -> bool
+    (or (equal mods '("sync")) (equal mods '("sync" "aligned")) (equal mods '("arrive")) (equal mods '("arrive" "aligned"))))
+  ;; Returns t iff barrier modifier list is a legal PTX barrier.red.{and,or}{.aligned}.pred / barrier.red.popc{.aligned}.u32 form.
+  (def- barrier-red-parts-ok-p ((mods (list str))) -> bool
+    (let ((base (if (and (fx= (length mods) 4) (equal (nth 2 mods) "aligned"))
+                  (list (nth 0 mods) (nth 1 mods) (nth 3 mods))
+                  mods)))
+      (and (equal (car base) "red") (bar-parts-ok-p base))))
+  ;; Returns t iff match modifier list is a legal PTX match.{any,all}.sync.{b32,b64} form.
+  (def- match-parts-ok-p ((mods (list str))) -> bool
+    (and (fx= (length mods) 3) (str-in-p (nth 0 mods) '("any" "all"))
+         (equal (nth 1 mods) "sync") (str-in-p (nth 2 mods) '("b32" "b64"))))
+  ;; Returns t iff testp modifier list is a legal PTX testp.<pred>.{f32,f64} form.
+  (def- testp-parts-ok-p ((mods (list str))) -> bool
+    (and (fx= (length mods) 2)
+         (str-in-p (nth 0 mods) '("finite" "infinite" "number" "notanumber" "normal" "subnormal"))
+         (str-in-p (nth 1 mods) '("f32" "f64"))))
   ;; Returns t iff ld/st ordering, scope, volatile, cache, and space modifiers form a legal PTX combination.
   (def- ld-st-ord-ok-p ((root str) (mods (list str))) -> bool
     (let* ((is-ld (equal root "ld"))
@@ -441,18 +503,8 @@
            (or (not has-ord) (and has-sc (not has-cac) (not non-ord-sp)))
            (or (not has-sc) has-ord)
            (or (not is-256) (not non-glob-sp)))))
-  ;; Returns t iff fence modifiers form a complete, properly scoped PTX fence form.
-  (def- fence-parts-ok-p ((mods (list str))) -> bool
-    (or (equal mods '("mbarrier_init" "release" "cluster"))
-        (and (fx= (length mods) 2)
-             (str-in-p (nth 0 mods) '("sc" "acq_rel"))
-             (str-in-p (nth 1 mods) '("cta" "cluster" "gpu" "sys")))
-        (equal mods '("proxy" "alias"))
-        (equal mods '("proxy" "async"))
-        (and (fx= (length mods) 3) (equal (nth 0 mods) "proxy") (equal (nth 1 mods) "async")
-             (str-in-p (nth 2 mods) '("global" "shared::cta" "shared::cluster")))))
   ;; Strict opcode + category-aware modifier check: rejects unknown roots/modifiers, duplicate categories,
-  ;; out-of-order modifiers, illegal cache/L2/ex2/cvt/red/atom/TMA/tcgen05/cluster/setmaxnreg/fence combinations.
+  ;; out-of-order modifiers, illegal cache/L2/ex2/cvt/red/atom/match/testp/fence/bar/TMA/tcgen05/cluster/setmaxnreg combinations.
   (def ptx-op-parts-ok-p ((root str) (mods (list str)) (mset any)) -> bool
     (and (str-in-p root (ptx-roots))
          (cond ((equal root "bra") (or (null mods) (equal mods '("uni"))))
@@ -475,14 +527,20 @@
                ((and (equal root "st") (str-in-p "async" mods)) (st-async-parts-ok-p mods))
                ((equal root "dp4a")
                 (and (fx= (length mods) 2) (str-in-p (nth 0 mods) '("s32" "u32")) (str-in-p (nth 1 mods) '("s32" "u32"))))
-               ((and (str-in-p root '("bar" "barrier")) (str-in-p "warp" mods))
-                (and (equal root "bar") (equal mods '("warp" "sync"))))
+               ((equal root "bar") (bar-parts-ok-p (bar-strip-cta mods)))
+               ((and (equal root "barrier") (str-in-p "warp" mods)) nil)
+               ((and (equal root "barrier") (str-in-p "red" mods)) (barrier-red-parts-ok-p (bar-strip-cta mods)))
+               ((equal root "barrier") (barrier-sync-parts-ok-p (bar-strip-cta mods)))
+               ((equal root "match") (match-parts-ok-p mods))
+               ((equal root "testp") (testp-parts-ok-p mods))
                ((str-in-p root '("exit" "trap")) (null mods))
                ((str-in-p root '("ld" "st"))
                 (and (ptx-mods-scan mods mods root mset 'any (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root))
+                     (mem-order-scope-ok-p root mods)
                      (ld-st-ord-ok-p root mods)))
                ((str-in-p root '("red" "atom"))
                 (and (ptx-mods-scan mods mods root mset 'any (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root))
+                     (mem-order-scope-ok-p root mods)
                      (red-atom-parts-legal-p root mods)))
                ((equal root "cvt")
                 (and (ptx-mods-scan mods mods root mset 'cvt (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root))
@@ -597,6 +655,8 @@
             ((and (str-in-p root '("ld" "st")) (str-in-p "v4" mods)
                   (str-in-p (last-str mods) '("u64" "s64" "b64" "f64")) (or (fx< v 88) (fx< sm 100)))
              "Oracle 2: 256-bit .v4.64 load/store requires .version >= 8.8 and sm_100+")
+            ((and (str-in-p root '("bar" "barrier")) (str-in-p "cta" mods) (fx< v 78))
+             "Oracle 2: bar/barrier .cta qualifier requires .version >= 7.8")
             ((and (equal root "barrier") (str-in-p "cluster" mods) (str-in-p "relaxed" mods)
                   (or (fx< v 80) (fx< sm 90)))
              "Oracle 2: barrier.cluster.arrive.relaxed requires .version >= 8.0 and sm_90+")
@@ -622,6 +682,14 @@
             ((and (equal root "fence") (or (str-in-p "mbarrier_init" mods) (and (str-in-p "proxy" mods) (str-in-p "async" mods)))
                   (or (fx< v 80) (fx< sm 90)))
              "Oracle 2: fence.mbarrier_init/fence.proxy.async requires .version >= 8.0 and sm_90+")
+            ((and (equal root "fence") (or (str-in-p "sc" mods) (str-in-p "acq_rel" mods)) (or (fx< v 60) (fx< sm 70)))
+             "Oracle 2: fence.{sc,acq_rel} requires .version >= 6.0 and sm_70+")
+            ((and (equal root "match") (or (fx< v 60) (fx< sm 70)))
+             "Oracle 2: match.{any,all}.sync requires .version >= 6.0 and sm_70+")
+            ((and (str-in-p root '("ld" "st" "atom" "red"))
+                  (or (str-in-p "relaxed" mods) (str-in-p "acquire" mods) (str-in-p "release" mods) (str-in-p "acq_rel" mods))
+                  (or (fx< v 60) (fx< sm 70)))
+             "Oracle 2: scoped memory ordering (.relaxed/.acquire/.release/.acq_rel) requires .version >= 6.0 and sm_70+")
             ((and (equal root "wgmma") (or (fx< v 80) (not (equal tgt "sm_90a"))))
              "Oracle 2: wgmma requires .version >= 8.0 and .target sm_90a")
             ((and (equal root "setmaxnreg") (or (fx< v 80) (not (or (equal tgt "sm_90a") bw-tgt))))
@@ -687,12 +755,13 @@
       ((equal root "wgmma")
        (cond ((or (pfx-p op "wgmma.fence.") (pfx-p op "wgmma.commit_group.")) 0)
              ((pfx-p op "wgmma.wait_group.") 1) (t 3)))
-      ((equal root "barrier") (if (str-in-p "cluster" mods) 0 1))
-      ((str-in-p root '("bra" "bar" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
+      ((equal root "barrier") (cond ((str-in-p "cluster" mods) 0) ((str-in-p "red" mods) 3) (t 1)))
+      ((equal root "bar") (if (str-in-p "red" mods) 3 1))
+      ((str-in-p root '("bra" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
       ((str-in-p root '("ld" "ldu" "st" "mov" "cvt" "cvta" "ldmatrix" "stmatrix" "red"
                         "neg" "abs" "not" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "popc" "clz" "brev" "testp")) 2)
       ((str-in-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
-                        "copysign" "setp" "set" "atom" "vote" "redux" "mapa")) 3)
+                        "copysign" "setp" "set" "atom" "vote" "redux" "match" "mapa")) 3)
       ((str-in-p root '("mad" "fma" "selp" "prmt" "dp4a" "bfe" "lop3" "mma")) 4)
       ((equal root "shfl") (if (str-in-p "sync" mods) 5 4))
       ((equal root "bfi") 5) (t 1)))
@@ -716,6 +785,25 @@
     (if (fx>= i n) t
       (let ((b (byte s i)))
         (if (or (fx= b 48) (fx= b 49)) (bin-digits-p s (fx+ i 1) n) nil))))
+  ;; Returns the index of the first non-digit byte of s at or after i (n when s[i..n) is all digits).
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-end s (fx+ i 1) n) i))
+  ;; Returns t iff s is a float literal ptxas 12.9/13.5 accept in an .f32/.f64 operand: 0f + 8 or 0d + 16 hex digits
+  ;; (either width, unsigned), or a signed decimal with a '.' or an exponent and at least one mantissa digit (a bare
+  ;; integer is an "Arguments mismatch"); value range (strtod ERANGE) is left to ptxas.
+  (def- float-imm-p ((s str)) -> bool
+    (let* ((n (len s)) (b1 (if (fx> n 1) (byte s 1) 0)))
+      (if (and (fx> n 1) (fx= (byte s 0) 48) (or (fx= b1 102) (fx= b1 70) (fx= b1 100) (fx= b1 68)))
+        (and (fx= n (if (or (fx= b1 102) (fx= b1 70)) 10 18)) (hex-digits-p s 2 n))
+        (let* ((i0 (if (and (fx> n 0) (or (fx= (byte s 0) 43) (fx= (byte s 0) 45))) 1 0))
+               (i1 (digits-end s i0 n))
+               (dot (and (fx< i1 n) (fx= (byte s i1) 46)))
+               (i2 (if dot (digits-end s (fx+ i1 1) n) i1))
+               (ex (and (fx< i2 n) (or (fx= (byte s i2) 101) (fx= (byte s i2) 69))))
+               (sg (and ex (fx< (fx+ i2 1) n) (or (fx= (byte s (fx+ i2 1)) 43) (fx= (byte s (fx+ i2 1)) 45))))
+               (i3 (fx+ i2 (if sg 2 1)))
+               (i4 (if ex (digits-end s i3 n) i2)))
+          (and (fx> (fx- i2 i0) (if dot 1 0)) (or dot ex) (or (not ex) (fx> i4 i3)) (fx= i4 n))))))
   ;; Returns t iff s is a valid PTX integer literal (optional '+'/'-', hex/octal/binary/decimal, optional trailing 'U').
   (def- int-imm-p ((s str)) -> bool
     (let* ((n0 (len s))
@@ -1172,6 +1260,71 @@
            (if (and (fx= (length vregs) want) (all-st-async-regs-ok-p vregs ty rtypes)) nil
              (cat "Oracle 2: st.async.v" (str want) "." ty " requires " (str want)
                   " compatible registers in {...}: " body)))))))
+  ;; Returns t iff tok is a declared .pred register (with optional leading '!' when allow-neg is t).
+  (def- pred-reg-ok-p ((tok str) (allow-neg bool) (rtypes any)) -> bool
+    (let* ((s (trim-s tok))
+           (r (if (and allow-neg (fx> (len s) 1) (fx= (byte s 0) 33)) (sub s 1 (len s)) s)))
+      (and (pfx-p r "%") (equal (lookup-reg-ty r rtypes) "pred"))))
+  ;; Returns t iff tok is a declared 32-bit int/bit register or an integer immediate in [lo,hi] that is a multiple of (mask+1).
+  (def- bar-imm-or-reg-ok-p ((tok str) (lo i64) (hi i64) (mask i64) (rtypes any)) -> bool
+    (if (pfx-p tok "%")
+      (int32-op-ok-p tok nil rtypes)
+      (and (int-imm-p tok)
+           (let ((n (parse-ptx-uint (if (pfx-p tok "+") (sub tok 1 (len tok)) tok))))
+             (and (fx>= n lo) (fx<= n hi) (fx= (fxand n mask) 0))))))
+  ;; Validates bar.red / barrier.red operands: barrier id in 0..15, optional thread count a multiple of 32 in 32..1024,
+  ;; and strictly .pred register predicate operands (destination for and/or, final optionally negated source).
+  (def- bar-red-err ((root str) (mods (list str)) (ops (list str)) (body str) (rtypes any)) -> any
+    (let* ((n (length ops))
+           (rn (cat root ".red"))
+           (is-popc (equal (nth 1 mods) "popc"))
+           (d-ok (if (fx>= n 3)
+                   (if is-popc (int32-op-ok-p (nth 0 ops) nil rtypes) (pred-reg-ok-p (nth 0 ops) nil rtypes))
+                   nil))
+           (p-ok (if (or (fx= n 3) (fx= n 4)) (pred-reg-ok-p (nth (fx- n 1) ops) t rtypes) nil)))
+      (cond ((not (or (fx= n 3) (fx= n 4))) (cat "Oracle 2: " rn " requires 3 or 4 operands: " body))
+            ((not d-ok) (cat "Oracle 2: " rn " destination class/width mismatch: " body))
+            ((not (bar-imm-or-reg-ok-p (nth 1 ops) 0 15 0 rtypes))
+             (cat "Oracle 2: " rn " barrier id must be a 32-bit int reg or immediate in [0,15]: " body))
+            ((and (fx= n 4) (not (bar-imm-or-reg-ok-p (nth 2 ops) 32 1024 31 rtypes)))
+             (cat "Oracle 2: " rn " thread count must be a 32-bit int reg or immediate multiple of 32 in [32,1024]: " body))
+            ((not p-ok) (cat "Oracle 2: " rn " predicate operand must be declared .pred reg: " body))
+            (t nil))))
+  ;; Validates match.{any,all}.sync, testp, bar.red/barrier.red exact operand counts and register classes/widths
+  ;; (a testp source is a width-matched .f32/.b32 or .f64/.b64 register, or any ptxas float literal: 0f, 0d, decimal).
+  (def misc-ops-err ((root str) (mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (let ((ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil)))
+      (cond
+        ((and (equal root "match") (fx= (length mods) 3))
+         (let* ((w (if (equal (nth 2 mods) "b64") 64 32))
+                (d (if (fx= (length ops) 3) (nth 0 ops) ""))
+                (bar (string-find d "|" 0))
+                (d-ok (if (and (equal (nth 0 mods) "all") (fx> bar 0))
+                        (and (int32-op-ok-p (trim-s (sub d 0 bar)) nil rtypes)
+                             (pred-reg-ok-p (trim-s (sub d (fx+ bar 1) (len d))) nil rtypes))
+                        (int32-op-ok-p d nil rtypes))))
+           (cond ((not (fx= (length ops) 3)) (cat "Oracle 2: match requires exactly 3 operands: " body))
+                 ((not d-ok) (cat "Oracle 2: match destination must be 32-bit int/bit reg: " body))
+                 ((not (intw-op-ok-p (nth 1 ops) w t rtypes))
+                  (cat "Oracle 2: match." (nth 2 mods) " value operand width/class mismatch: " body))
+                 ((not (int32-op-ok-p (nth 2 ops) t rtypes))
+                  (cat "Oracle 2: match membermask must be 32-bit int/bit reg or imm: " body))
+                 (t nil))))
+        ((and (equal root "testp") (fx= (length mods) 2))
+         (let* ((ty (nth 1 mods))
+                (a (if (fx= (length ops) 2) (trim-s (nth 1 ops)) ""))
+                (a-ok (if (pfx-p a "%")
+                        (let ((rt (lookup-reg-ty a rtypes)))
+                          (if (equal ty "f64") (str-in-p rt '("f64" "b64")) (str-in-p rt '("f32" "b32"))))
+                        (float-imm-p a))))
+           (cond ((not (fx= (length ops) 2)) (cat "Oracle 2: testp requires exactly 2 operands: " body))
+                 ((not (pred-reg-ok-p (nth 0 ops) nil rtypes))
+                  (cat "Oracle 2: testp destination must be declared .pred reg: " body))
+                 ((not a-ok) (cat "Oracle 2: testp." ty " source operand width/class mismatch: " body))
+                 (t nil))))
+        ((and (str-in-p root '("bar" "barrier")) (fx>= (length (bar-strip-cta mods)) 2) (equal (car (bar-strip-cta mods)) "red"))
+         (bar-red-err root (bar-strip-cta mods) ops body rtypes))
+        (t nil))))
   ;; Validates both scalar and vector red/atom exact operand counts, bracketed [addr], and operand classes/widths.
   (def red-atom-vec-ops-err ((root str) (mods (list str)) (body str) (oe i64) (rtypes any)) -> any
     (let* ((want (cond ((str-in-p "v2" mods) 2) ((str-in-p "v4" mods) 4) (t 0)))

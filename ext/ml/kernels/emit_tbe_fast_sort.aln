@@ -1,0 +1,561 @@
+;;; ext/ml/kernels/emit_tbe_fast_sort.aln -- Pure-Alien GIR emitters for TBE Fast sort/dedup stages.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits alien_tbe_bwd_owner,
+;;; alien_tbe_bwd_keys, alien_tbe_rs_hist, alien_tbe_rs_scan, alien_tbe_rs_scatter, and
+;;; alien_tbe_bwd_heads (stable 8-bit LSD radix sort + active row-run head extraction).
+
+(module emit_tbe_fast_sort
+  (import ptx_emit_cabi :as cg)
+  (import emit_tbe_fast_fwd :as fwd)
+  (export k-tbe-bwd-owner k-tbe-bwd-keys k-tbe-rs-hist k-tbe-rs-scan k-tbe-rs-scatter k-tbe-bwd-heads)
+
+  ;; Emits inclusive warp scan of u32 variable vname using lane-guarded shfl.sync.up.
+  (def- emit-warp-scan-u32 ((vname str) (lane-e any)) -> (list any)
+    (let* ((v (cg/c-var 'u32 vname))
+           (m (cg/c-lit 'u32 4294967295))
+           (step (lambda (d)
+                   (list
+                     (cg/c-let "__ws" 'u32 (cg/c-shfl 'u32 'up v (cg/c-lit 'u32 d) (cg/c-lit 'u32 0) m))
+                     (cg/c-if (cg/c-cmp 'ge 'u32 lane-e (cg/c-lit 'u32 d))
+                       (list (cg/c-set vname 'u32 (cg/c-binop 'u32 'add v (cg/c-var 'u32 "__ws")))) nil)))))
+      (append (funcall step 1) (funcall step 2) (funcall step 4) (funcall step 8) (funcall step 16))))
+
+  ;; Emits exact warp match-any mask for 9-bit value val-e (0..256) into dst-var (u32) via 9 vote.ballots.
+  (def- emit-match-any-9bit ((dst-var str) (val-e any)) -> (list any)
+    (let* ((m (cg/c-lit 'u32 4294967295))
+           (bit-step (lambda (b)
+                       (let ((bit-set (cg/c-cmp 'ne 'u32
+                                                (cg/c-binop 'u32 'bit-and val-e (cg/c-lit 'u32 (fxshl 1 b)))
+                                                (cg/c-lit 'u32 0))))
+                         (list
+                           (cg/c-let "__mb" 'u32 (cg/c-vote 'u32 'ballot bit-set m))
+                           (cg/c-set dst-var 'u32
+                                     (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 dst-var)
+                                                 (cg/c-select 'u32 bit-set
+                                                              (cg/c-var 'u32 "__mb")
+                                                              (cg/c-unop 'u32 'bit-not (cg/c-var 'u32 "__mb"))))))))))
+      (append
+        (list (cg/c-set dst-var 'u32 m))
+        (funcall bit-step 0) (funcall bit-step 1) (funcall bit-step 2)
+        (funcall bit-step 3) (funcall bit-step 4) (funcall bit-step 5)
+        (funcall bit-step 6) (funcall bit-step 7) (funcall bit-step 8))))
+
+  ;; Builds alien_tbe_bwd_owner: warp per valid bag, red.global.max.u32 on owner[k] = tb + 1.
+  (def k-tbe-bwd-owner () -> any
+    (let ((pos (cg/c-var 'i64 "pos"))
+          (s1 (cg/c-var 'i64 "s1")))
+      (cg/make-cabikernel
+        "alien_tbe_bwd_owner"
+        (list (cg/cparam-ptr "ro") (cg/cparam-ptr "bo") (cg/cparam-ptr "own")
+              (cg/cparam-scalar "B" 'i64) (cg/cparam-scalar "T" 'i64)
+              (cg/cparam-scalar "L" 'i64) (cg/cparam-scalar "R" 'i64)
+              (cg/cparam-scalar "ro64" 'i32) (cg/cparam-scalar "bo64" 'i32))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "ro64p" 'bool (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "ro64") (cg/c-lit 'i32 0)))
+            (cg/c-let "bo64p" 'bool (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "bo64") (cg/c-lit 'i32 0))))
+          (fwd/emit-bag-prologue)
+          (list
+            (cg/c-let "pos" 'i64 (cg/c-binop 'i64 'add (cg/c-var 'i64 "s0")
+                                             (cg/c-cast 'i64 'u32 (cg/c-var 'u32 "lane"))))
+            (cg/c-while (cg/c-cmp 'lt 'i64 pos s1)
+              (list
+                (cg/c-red 'max 'u32
+                          (cg/c-ptr-add (cg/c-var 'u64 "own")
+                                        (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 pos) (cg/c-lit 'u32 2)))
+                          (cg/c-var 'u32 "own_id"))
+                (cg/c-set "pos" 'i64 (cg/c-binop 'i64 'add pos (cg/c-lit 'i64 32))))))))))
+
+  ;; Builds alien_tbe_bwd_keys: emits key[k] = ro[t]+idx[k] and val[k] = {b*T+t, scale} for owned positions.
+  (def k-tbe-bwd-keys () -> any
+    (let ((pos (cg/c-var 'i64 "pos"))
+          (s0 (cg/c-var 'i64 "s0"))
+          (s1 (cg/c-var 'i64 "s1"))
+          (r0 (cg/c-var 'i64 "r0"))
+          (nr-tbl (cg/c-var 'i64 "nr_tbl"))
+          (iv (cg/c-var 'i64 "iv"))
+          (sc0 (cg/c-var 'f32 "sc0"))
+          (sc (cg/c-var 'f32 "sc")))
+      (cg/make-cabikernel
+        "alien_tbe_bwd_keys"
+        (list (cg/cparam-ptr "ro") (cg/cparam-ptr "idx") (cg/cparam-ptr "bo")
+              (cg/cparam-ptr "psw") (cg/cparam-ptr "own") (cg/cparam-ptr "key") (cg/cparam-ptr "val")
+              (cg/cparam-scalar "B" 'i64) (cg/cparam-scalar "T" 'i64)
+              (cg/cparam-scalar "L" 'i64) (cg/cparam-scalar "R" 'i64)
+              (cg/cparam-scalar "mode" 'i32) (cg/cparam-scalar "idx64" 'i32)
+              (cg/cparam-scalar "ro64" 'i32) (cg/cparam-scalar "bo64" 'i32))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "idx64p" 'bool (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "idx64") (cg/c-lit 'i32 0)))
+            (cg/c-let "ro64p" 'bool (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "ro64") (cg/c-lit 'i32 0)))
+            (cg/c-let "bo64p" 'bool (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "bo64") (cg/c-lit 'i32 0)))
+            (cg/c-let "pswp" 'bool (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "psw") (cg/c-lit 'u64 0))))
+          (fwd/emit-bag-prologue)
+          (list
+            (cg/c-let "drow" 'u32 (cg/c-cast 'u32 'i64
+                                             (cg/c-binop 'i64 'add
+                                                         (cg/c-binop 'i64 'mul (cg/c-var 'i64 "bi") (cg/c-var 'i64 "T"))
+                                                         (cg/c-var 'i64 "ti"))))
+            (cg/c-let "nr_tbl" 'i64 (cg/c-binop 'i64 'sub (cg/c-var 'i64 "r1") r0))
+            (cg/c-let "sc0" 'f32 (cg/c-lit 'f32 1.0))
+            (cg/c-if (cg/c-cmp 'eq 'i32 (cg/c-var 'i32 "mode") (cg/c-lit 'i32 1))
+              (list (cg/c-set "sc0" 'f32 (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0)
+                                                     (cg/c-cast 'f32 'i64 (cg/c-binop 'i64 'sub s1 s0)))))
+              nil)
+            (cg/c-let "iv" 'i64 (cg/c-lit 'i64 0))
+            (cg/c-let "pos" 'i64 (cg/c-binop 'i64 'add s0 (cg/c-cast 'i64 'u32 (cg/c-var 'u32 "lane"))))
+            (cg/c-while (cg/c-cmp 'lt 'i64 pos s1)
+              (list
+                (cg/c-let "p4" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 pos) (cg/c-lit 'u32 2)))
+                (cg/c-if (cg/c-cmp 'eq 'u32
+                                   (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "own") (cg/c-var 'u64 "p4")))
+                                   (cg/c-var 'u32 "own_id"))
+                  (append
+                    (fwd/emit-ldi (cg/c-var 'bool "idx64p") "iv" (cg/c-var 'u64 "idx") pos)
+                    (list
+                      (cg/c-if (cg/c-binop 'bool 'bit-and
+                                           (cg/c-cmp 'ge 'i64 iv (cg/c-lit 'i64 0))
+                                           (cg/c-cmp 'lt 'i64 iv nr-tbl))
+                        (list
+                          (cg/c-let "grow" 'u32 (cg/c-cast 'u32 'i64 (cg/c-binop 'i64 'add iv r0)))
+                          (cg/c-let "sc" 'f32 sc0)
+                          (cg/c-if (cg/c-var 'bool "pswp")
+                            (list
+                              (cg/c-set "sc" 'f32
+                                        (cg/c-binop 'f32 'mul
+                                                    (cg/c-ld 'f32 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "psw") (cg/c-var 'u64 "p4")))
+                                                    sc0)))
+                            nil)
+                          (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "key") (cg/c-var 'u64 "p4"))
+                                   (cg/c-var 'u32 "grow"))
+                          (cg/c-stv 'global 'u32 2
+                                    (cg/c-ptr-add (cg/c-var 'u64 "val")
+                                                  (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 pos) (cg/c-lit 'u32 3)))
+                                    (list (cg/c-var 'u32 "drow") (cg/c-bitcast 'u32 'f32 sc))))
+                        nil)))
+                  nil)
+                (cg/c-set "pos" 'i64 (cg/c-binop 'i64 'add pos (cg/c-lit 'i64 32))))))))))
+
+  ;; Builds alien_tbe_rs_hist: 256-thread CTA per tile histogramming 8-bit radix digits digit-major.
+  (def k-tbe-rs-hist () -> any
+    (let ((tid (cg/c-var 'u32 "tid"))
+          (sb (cg/c-var 'u32 "sb"))
+          (pos (cg/c-var 'u32 "pos"))
+          (it (cg/c-var 'u32 "it")))
+      (cg/make-cabikernel
+        "alien_tbe_rs_hist"
+        (list (cg/cparam-ptr "key") (cg/cparam-ptr "hist")
+              (cg/cparam-scalar "L" 'u32) (cg/cparam-scalar "shift" 'u32) (cg/cparam-scalar "ipt" 'u32))
+        nil nil (list (cg/csmem-static "rh_h" 16 1024))
+        (list
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "sb" 'u32 (cg/c-smem-base "rh_h"))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl tid (cg/c-lit 'u32 2))) (cg/c-lit 'u32 0))
+          (cg/c-sync 0)
+          (cg/c-let "pos" 'u32
+                    (cg/c-binop 'u32 'add
+                                (cg/c-binop 'u32 'shl
+                                            (cg/c-binop 'u32 'mul (cg/c-coord 'bid-x) (cg/c-var 'u32 "ipt"))
+                                            (cg/c-lit 'u32 8))
+                                tid))
+          (cg/c-for "it" 'u32 (cg/c-lit 'u32 0) (cg/c-var 'u32 "ipt") (cg/c-lit 'u32 1)
+            (list
+              (cg/c-if (cg/c-cmp 'lt 'u32 pos (cg/c-var 'u32 "L"))
+                (list
+                  (cg/c-let "kv" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "key") (cg/c-idx-u64 pos 4))))
+                  (cg/c-let "dg" 'u32 (cg/c-binop 'u32 'bit-and
+                                                  (cg/c-binop 'u32 'shr (cg/c-var 'u32 "kv") (cg/c-var 'u32 "shift"))
+                                                  (cg/c-lit 'u32 255)))
+                  (cg/c-red-scoped 'shared 'add 'u32
+                                   (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl (cg/c-var 'u32 "dg") (cg/c-lit 'u32 2)))
+                                   (cg/c-lit 'u32 1)))
+                nil)
+              (cg/c-set "pos" 'u32 (cg/c-binop 'u32 'add pos (cg/c-lit 'u32 256)))))
+          (cg/c-sync 0)
+          (cg/c-let "hc" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl tid (cg/c-lit 'u32 2)))))
+          (cg/c-let "out_i" 'u32 (cg/c-mad 'u32 tid (cg/c-coord 'gdim-x) (cg/c-coord 'bid-x)))
+          (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "hist") (cg/c-idx-u64 (cg/c-var 'u32 "out_i") 4))
+                   (cg/c-var 'u32 "hc"))))))
+
+  ;; Builds alien_tbe_rs_scan: single 1024-thread CTA in-place exclusive prefix scan over hist[0..n).
+  (def k-tbe-rs-scan () -> any
+    (let ((wid (cg/c-var 'u32 "wid"))
+          (lane (cg/c-var 'u32 "lane"))
+          (r0 (cg/c-var 'u32 "r0"))
+          (r1 (cg/c-var 'u32 "r1"))
+          (r (cg/c-var 'u32 "r"))
+          (sbase (cg/c-var 'u64 "sbase"))
+          (wsum (cg/c-var 'u32 "wsum"))
+          (carry (cg/c-var 'u32 "carry"))
+          (sb (cg/c-var 'u32 "sb")))
+      (cg/make-cabikernel
+        "alien_tbe_rs_scan"
+        (list (cg/cparam-ptr "hist") (cg/cparam-scalar "n" 'u32))
+        nil nil (list (cg/csmem-static "rs_w" 16 128))
+        (append
+          (list
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "tid") (cg/c-lit 'u32 5)))
+            (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tid") (cg/c-lit 'u32 31)))
+            (cg/c-let "nrows" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "n") (cg/c-lit 'u32 7)))
+            (cg/c-let "rpw" 'u32 (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'add (cg/c-var 'u32 "nrows") (cg/c-lit 'u32 31))
+                                             (cg/c-lit 'u32 5)))
+            (cg/c-let "r0" 'u32 (cg/c-binop 'u32 'mul wid (cg/c-var 'u32 "rpw")))
+            (cg/c-let "r1" 'u32 (cg/c-binop 'u32 'min (cg/c-binop 'u32 'add r0 (cg/c-var 'u32 "rpw"))
+                                            (cg/c-var 'u32 "nrows")))
+            (cg/c-let "sbase" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "hist") (cg/c-idx-u64 lane 16)))
+            (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-let "v2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v3" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-let "wsum" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-for "r" 'u32 r0 r1 (cg/c-lit 'u32 1)
+              (list
+                (cg/c-ldv 'global 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-ptr-add sbase (cg/c-idx-u64 r 512)))
+                (cg/c-set "wsum" 'u32
+                          (cg/c-binop 'u32 'add wsum
+                                      (cg/c-binop 'u32 'add
+                                                  (cg/c-binop 'u32 'add (cg/c-var 'u32 "v0") (cg/c-var 'u32 "v1"))
+                                                  (cg/c-binop 'u32 'add (cg/c-var 'u32 "v2") (cg/c-var 'u32 "v3"))))))))
+          (emit-warp-scan-u32 "wsum" lane)
+          (list
+            (cg/c-let "sb" 'u32 (cg/c-smem-base "rs_w"))
+            (cg/c-if (cg/c-cmp 'eq 'u32 lane (cg/c-lit 'u32 31))
+              (list (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl wid (cg/c-lit 'u32 2))) wsum))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-if (cg/c-cmp 'eq 'u32 wid (cg/c-lit 'u32 0))
+              (append
+                (list
+                  (cg/c-let "orig" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl lane (cg/c-lit 'u32 2)))))
+                  (cg/c-set "wsum" 'u32 (cg/c-var 'u32 "orig")))
+                (emit-warp-scan-u32 "wsum" lane)
+                (list
+                  (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl lane (cg/c-lit 'u32 2)))
+                           (cg/c-binop 'u32 'sub wsum (cg/c-var 'u32 "orig")))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "carry" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl wid (cg/c-lit 'u32 2)))))
+            (cg/c-for "r" 'u32 r0 r1 (cg/c-lit 'u32 1)
+              (append
+                (list
+                  (cg/c-let "rp" 'u64 (cg/c-ptr-add sbase (cg/c-idx-u64 r 512)))
+                  (cg/c-ldv 'global 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-var 'u64 "rp"))
+                  (cg/c-let "lsum" 'u32
+                            (cg/c-binop 'u32 'add
+                                        (cg/c-binop 'u32 'add (cg/c-var 'u32 "v0") (cg/c-var 'u32 "v1"))
+                                        (cg/c-binop 'u32 'add (cg/c-var 'u32 "v2") (cg/c-var 'u32 "v3"))))
+                  (cg/c-set "wsum" 'u32 (cg/c-var 'u32 "lsum")))
+                (emit-warp-scan-u32 "wsum" lane)
+                (list
+                  (cg/c-let "o0" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'sub wsum (cg/c-var 'u32 "lsum")) carry))
+                  (cg/c-let "o1" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "o0") (cg/c-var 'u32 "v0")))
+                  (cg/c-let "o2" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "o1") (cg/c-var 'u32 "v1")))
+                  (cg/c-let "o3" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "o2") (cg/c-var 'u32 "v2")))
+                  (cg/c-stv 'global 'u32 4 (cg/c-var 'u64 "rp")
+                            (list (cg/c-var 'u32 "o0") (cg/c-var 'u32 "o1") (cg/c-var 'u32 "o2") (cg/c-var 'u32 "o3")))
+                  (cg/c-set "carry" 'u32
+                            (cg/c-binop 'u32 'add carry
+                                        (cg/c-shfl 'u32 'idx wsum (cg/c-lit 'u32 31)
+                                                   (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295))))))))))))
+
+  ;; Emits Phase 2 of alien_tbe_rs_scatter: per-warp counts -> tile-local bases + global offsets.
+  (def- scatter-phase2 () -> (list any)
+    (let ((tid (cg/c-var 'u32 "tid"))
+          (wid (cg/c-var 'u32 "wid"))
+          (lane (cg/c-var 'u32 "lane"))
+          (rc-cnt (cg/c-var 'u32 "rc_cnt"))
+          (rc-w (cg/c-var 'u32 "rc_w"))
+          (rc-gofs (cg/c-var 'u32 "rc_gofs"))
+          (colp (cg/c-var 'u32 "colp"))
+          (dtot (cg/c-var 'u32 "dtot"))
+          (wscan (cg/c-var 'u32 "wscan"))
+          (base (cg/c-var 'u32 "base"))
+          (wp (cg/c-var 'u32 "wp")))
+      (append
+        (list
+          (cg/c-let "colp" 'u32 (cg/c-binop 'u32 'add rc-cnt (cg/c-binop 'u32 'shl tid (cg/c-lit 'u32 2))))
+          (cg/c-let "c0" 'u32 (cg/c-ld 'u32 'shared colp))
+          (cg/c-let "c1" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 1024))))
+          (cg/c-let "c2" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 2048))))
+          (cg/c-let "c3" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 3072))))
+          (cg/c-let "c4" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 4096))))
+          (cg/c-let "c5" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 5120))))
+          (cg/c-let "c6" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 6144))))
+          (cg/c-let "c7" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 7168))))
+          (cg/c-let "dtot" 'u32
+                    (cg/c-binop 'u32 'add
+                                (cg/c-binop 'u32 'add (cg/c-binop 'u32 'add (cg/c-var 'u32 "c0") (cg/c-var 'u32 "c1"))
+                                            (cg/c-binop 'u32 'add (cg/c-var 'u32 "c2") (cg/c-var 'u32 "c3")))
+                                (cg/c-binop 'u32 'add (cg/c-binop 'u32 'add (cg/c-var 'u32 "c4") (cg/c-var 'u32 "c5"))
+                                            (cg/c-binop 'u32 'add (cg/c-var 'u32 "c6") (cg/c-var 'u32 "c7")))))
+          (cg/c-let "wscan" 'u32 dtot))
+        (emit-warp-scan-u32 "wscan" lane)
+        (list
+          (cg/c-if (cg/c-cmp 'eq 'u32 lane (cg/c-lit 'u32 31))
+            (list (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add rc-w (cg/c-binop 'u32 'shl wid (cg/c-lit 'u32 2))) wscan))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-let "base" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-for "wp" 'u32 (cg/c-lit 'u32 0) wid (cg/c-lit 'u32 1)
+            (list
+              (cg/c-set "base" 'u32
+                        (cg/c-binop 'u32 'add base
+                                    (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add rc-w (cg/c-binop 'u32 'shl wp (cg/c-lit 'u32 2))))))))
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'add base wscan) dtot))
+          (cg/c-let "hi" 'u32 (cg/c-mad 'u32 tid (cg/c-coord 'gdim-x) (cg/c-coord 'bid-x)))
+          (cg/c-let "gh" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "hist") (cg/c-idx-u64 (cg/c-var 'u32 "hi") 4))))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add rc-gofs (cg/c-binop 'u32 'shl tid (cg/c-lit 'u32 2)))
+                   (cg/c-binop 'u32 'sub (cg/c-var 'u32 "gh") base))
+          (cg/c-st 'shared 'u32 colp base)
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'add base (cg/c-var 'u32 "c0")))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 1024)) base)
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'add base (cg/c-var 'u32 "c1")))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 2048)) base)
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'add base (cg/c-var 'u32 "c2")))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 3072)) base)
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'add base (cg/c-var 'u32 "c3")))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 4096)) base)
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'add base (cg/c-var 'u32 "c4")))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 5120)) base)
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'add base (cg/c-var 'u32 "c5")))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 6144)) base)
+          (cg/c-set "base" 'u32 (cg/c-binop 'u32 'add base (cg/c-var 'u32 "c6")))
+          (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add colp (cg/c-lit 'u32 7168)) base)
+          (cg/c-sync 0)))))
+
+  ;; Builds alien_tbe_rs_scatter: stable 4-phase shared-memory LSD radix scatter (ipt <= 8).
+  (def k-tbe-rs-scatter () -> any
+    (let ((tid (cg/c-var 'u32 "tid"))
+          (wid (cg/c-var 'u32 "wid"))
+          (lane (cg/c-var 'u32 "lane"))
+          (lmlt (cg/c-var 'u32 "lmlt"))
+          (rc-cnt (cg/c-var 'u32 "rc_cnt"))
+          (rc-rank (cg/c-var 'u32 "rc_rank"))
+          (rc-key (cg/c-var 'u32 "rc_key"))
+          (rc-val (cg/c-var 'u32 "rc_val"))
+          (rc-gofs (cg/c-var 'u32 "rc_gofs"))
+          (wcnt (cg/c-var 'u32 "wcnt"))
+          (gpos (cg/c-var 'u32 "gpos"))
+          (rpos (cg/c-var 'u32 "rpos"))
+          (it (cg/c-var 'u32 "it"))
+          (dg (cg/c-var 'u32 "dg"))
+          (mm (cg/c-var 'u32 "mm"))
+          (m-lt (cg/c-var 'u32 "m_lt"))
+          (oc (cg/c-var 'u32 "oc"))
+          (v0 (cg/c-var 'u32 "v0"))
+          (v1 (cg/c-var 'u32 "v1"))
+          (lp (cg/c-var 'u32 "lp")))
+      (cg/make-cabikernel
+        "alien_tbe_rs_scatter"
+        (list (cg/cparam-ptr "kin") (cg/cparam-ptr "vin") (cg/cparam-ptr "kout")
+              (cg/cparam-ptr "vout") (cg/cparam-ptr "hist")
+              (cg/cparam-scalar "L" 'u32) (cg/cparam-scalar "shift" 'u32) (cg/cparam-scalar "ipt" 'u32))
+        nil nil
+        (list (cg/csmem-static "rc_cnt" 16 8192) (cg/csmem-static "rc_rank" 16 8192)
+              (cg/csmem-static "rc_key" 16 8192) (cg/csmem-static "rc_val" 16 16384)
+              (cg/csmem-static "rc_gofs" 16 1024) (cg/csmem-static "rc_w" 16 32))
+        (append
+          (list
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)))
+            (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)))
+            (cg/c-let "lmlt" 'u32 (cg/c-binop 'u32 'sub (cg/c-binop 'u32 'shl (cg/c-lit 'u32 1) lane) (cg/c-lit 'u32 1)))
+            (cg/c-let "rc_cnt" 'u32 (cg/c-smem-base "rc_cnt"))
+            (cg/c-let "rc_rank" 'u32 (cg/c-smem-base "rc_rank"))
+            (cg/c-let "rc_key" 'u32 (cg/c-smem-base "rc_key"))
+            (cg/c-let "rc_val" 'u32 (cg/c-smem-base "rc_val"))
+            (cg/c-let "rc_gofs" 'u32 (cg/c-smem-base "rc_gofs"))
+            (cg/c-let "rc_w" 'u32 (cg/c-smem-base "rc_w"))
+            (cg/c-let "zp" 'u32 (cg/c-binop 'u32 'add rc-cnt (cg/c-binop 'u32 'shl tid (cg/c-lit 'u32 5))))
+            (cg/c-stv 'shared 'u32 4 (cg/c-var 'u32 "zp")
+                      (list (cg/c-lit 'u32 0) (cg/c-lit 'u32 0) (cg/c-lit 'u32 0) (cg/c-lit 'u32 0)))
+            (cg/c-stv 'shared 'u32 4 (cg/c-binop 'u32 'add (cg/c-var 'u32 "zp") (cg/c-lit 'u32 16))
+                      (list (cg/c-lit 'u32 0) (cg/c-lit 'u32 0) (cg/c-lit 'u32 0) (cg/c-lit 'u32 0)))
+            (cg/c-sync 0)
+            (cg/c-let "tbase" 'u32 (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'mul (cg/c-coord 'bid-x) (cg/c-var 'u32 "ipt"))
+                                               (cg/c-lit 'u32 8)))
+            (cg/c-let "wspan" 'u32 (cg/c-binop 'u32 'shl (cg/c-var 'u32 "ipt") (cg/c-lit 'u32 5)))
+            (cg/c-let "g0" 'u32 (cg/c-binop 'u32 'add (cg/c-mad 'u32 wid (cg/c-var 'u32 "wspan") (cg/c-var 'u32 "tbase")) lane))
+            (cg/c-let "wcnt" 'u32 (cg/c-binop 'u32 'add rc-cnt (cg/c-binop 'u32 'shl wid (cg/c-lit 'u32 10))))
+            (cg/c-let "r0" 'u32 (cg/c-binop 'u32 'add rc-rank
+                                            (cg/c-binop 'u32 'shl (cg/c-mad 'u32 wid (cg/c-var 'u32 "wspan") lane)
+                                                        (cg/c-lit 'u32 2))))
+            (cg/c-let "gpos" 'u32 (cg/c-var 'u32 "g0"))
+            (cg/c-let "rpos" 'u32 (cg/c-var 'u32 "r0"))
+            (cg/c-let "mm" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-for "it" 'u32 (cg/c-lit 'u32 0) (cg/c-var 'u32 "ipt") (cg/c-lit 'u32 1)
+              (append
+                (list
+                  (cg/c-let "inb" 'bool (cg/c-cmp 'lt 'u32 gpos (cg/c-var 'u32 "L")))
+                  (cg/c-let "dg" 'u32 (cg/c-lit 'u32 256))
+                  (cg/c-if (cg/c-var 'bool "inb")
+                    (list
+                      (cg/c-let "kv" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "kin") (cg/c-idx-u64 gpos 4))))
+                      (cg/c-set "dg" 'u32 (cg/c-binop 'u32 'bit-and
+                                                      (cg/c-binop 'u32 'shr (cg/c-var 'u32 "kv") (cg/c-var 'u32 "shift"))
+                                                      (cg/c-lit 'u32 255))))
+                    nil))
+                (emit-match-any-9bit "mm" dg)
+                (list
+                  (cg/c-let "m_lt" 'u32 (cg/c-binop 'u32 'bit-and mm lmlt))
+                  (cg/c-let "dp" 'u32 (cg/c-binop 'u32 'add wcnt (cg/c-binop 'u32 'shl dg (cg/c-lit 'u32 2))))
+                  (cg/c-let "oc" 'u32 (cg/c-lit 'u32 0))
+                  (cg/c-pred-ld (cg/c-var 'bool "inb") "oc" 'shared 'u32 (cg/c-var 'u32 "dp") (cg/c-lit 'u32 0))
+                  (cg/c-st 'shared 'u32 rpos (cg/c-binop 'u32 'add oc (cg/c-popc m-lt)))
+                  (cg/c-sync-warp (cg/c-lit 'u32 4294967295))
+                  (cg/c-pred-st (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 m-lt (cg/c-lit 'u32 0)) (cg/c-var 'bool "inb"))
+                                'shared 'u32 (cg/c-var 'u32 "dp") (cg/c-binop 'u32 'add oc (cg/c-popc mm)))
+                  (cg/c-sync-warp (cg/c-lit 'u32 4294967295))
+                  (cg/c-set "gpos" 'u32 (cg/c-binop 'u32 'add gpos (cg/c-lit 'u32 32)))
+                  (cg/c-set "rpos" 'u32 (cg/c-binop 'u32 'add rpos (cg/c-lit 'u32 128))))))
+            (cg/c-sync 0))
+          (scatter-phase2)
+          (list
+            (cg/c-set "gpos" 'u32 (cg/c-var 'u32 "g0"))
+            (cg/c-set "rpos" 'u32 (cg/c-var 'u32 "r0"))
+            (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
+            (cg/c-for "it" 'u32 (cg/c-lit 'u32 0) (cg/c-var 'u32 "ipt") (cg/c-lit 'u32 1)
+              (list
+                (cg/c-if (cg/c-cmp 'lt 'u32 gpos (cg/c-var 'u32 "L"))
+                  (list
+                    (cg/c-let "kv" 'u32 (cg/c-ld 'u32 'global (cg/c-ptr-add (cg/c-var 'u64 "kin") (cg/c-idx-u64 gpos 4))))
+                    (cg/c-ldv 'global 'u32 2 (list "v0" "v1") (cg/c-ptr-add (cg/c-var 'u64 "vin") (cg/c-idx-u64 gpos 8)))
+                    (cg/c-let "dg" 'u32 (cg/c-binop 'u32 'bit-and
+                                                    (cg/c-binop 'u32 'shr (cg/c-var 'u32 "kv") (cg/c-var 'u32 "shift"))
+                                                    (cg/c-lit 'u32 255)))
+                    (cg/c-let "loc" 'u32
+                              (cg/c-binop 'u32 'add
+                                          (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add wcnt (cg/c-binop 'u32 'shl (cg/c-var 'u32 "dg") (cg/c-lit 'u32 2))))
+                                          (cg/c-ld 'u32 'shared rpos)))
+                    (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add rc-key (cg/c-binop 'u32 'shl (cg/c-var 'u32 "loc") (cg/c-lit 'u32 2)))
+                             (cg/c-var 'u32 "kv"))
+                    (cg/c-stv 'shared 'u32 2 (cg/c-binop 'u32 'add rc-val (cg/c-binop 'u32 'shl (cg/c-var 'u32 "loc") (cg/c-lit 'u32 3)))
+                              (list v0 v1)))
+                  nil)
+                (cg/c-set "gpos" 'u32 (cg/c-binop 'u32 'add gpos (cg/c-lit 'u32 32)))
+                (cg/c-set "rpos" 'u32 (cg/c-binop 'u32 'add rpos (cg/c-lit 'u32 128)))))
+            (cg/c-sync 0)
+            (cg/c-let "tlen" 'u32 (cg/c-binop 'u32 'min
+                                              (cg/c-binop 'u32 'sub (cg/c-var 'u32 "L") (cg/c-var 'u32 "tbase"))
+                                              (cg/c-binop 'u32 'shl (cg/c-var 'u32 "ipt") (cg/c-lit 'u32 8))))
+            (cg/c-for "lp" 'u32 tid (cg/c-var 'u32 "tlen") (cg/c-lit 'u32 256)
+              (list
+                (cg/c-let "kv" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add rc-key (cg/c-binop 'u32 'shl lp (cg/c-lit 'u32 2)))))
+                (cg/c-ldv 'shared 'u32 2 (list "v0" "v1") (cg/c-binop 'u32 'add rc-val (cg/c-binop 'u32 'shl lp (cg/c-lit 'u32 3))))
+                (cg/c-let "dg" 'u32 (cg/c-binop 'u32 'bit-and
+                                                (cg/c-binop 'u32 'shr (cg/c-var 'u32 "kv") (cg/c-var 'u32 "shift"))
+                                                (cg/c-lit 'u32 255)))
+                (cg/c-let "gp" 'u32 (cg/c-binop 'u32 'add
+                                                (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add rc-gofs (cg/c-binop 'u32 'shl (cg/c-var 'u32 "dg") (cg/c-lit 'u32 2))))
+                                                lp))
+                (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "kout") (cg/c-idx-u64 (cg/c-var 'u32 "gp") 4))
+                         (cg/c-var 'u32 "kv"))
+                (cg/c-stv 'global 'u32 2 (cg/c-ptr-add (cg/c-var 'u64 "vout") (cg/c-idx-u64 (cg/c-var 'u32 "gp") 8))
+                          (list v0 v1)))))))))
+
+  ;; Builds alien_tbe_bwd_heads: detects valid row-run heads (4 positions/thread) and appends {pos, row}.
+  (def k-tbe-bwd-heads () -> any
+    (let* ((tid (cg/c-var 'u32 "tid"))
+          (base (cg/c-var 'u32 "base"))
+          (nl (cg/c-var 'u32 "L"))
+          (nr (cg/c-var 'u32 "R"))
+          (k0 (cg/c-var 'u32 "k0")) (k1 (cg/c-var 'u32 "k1"))
+          (k2 (cg/c-var 'u32 "k2")) (k3 (cg/c-var 'u32 "k3"))
+          (kp (cg/c-var 'u32 "kp"))
+          (wid (cg/c-var 'u32 "wid"))
+          (lane (cg/c-var 'u32 "lane"))
+          (sb (cg/c-var 'u32 "sb"))
+          (wscan (cg/c-var 'u32 "wscan"))
+          (out-i (cg/c-var 'u32 "out_i"))
+          (w (cg/c-var 'u32 "w"))
+          (put-head (lambda (p-name off k-e)
+                      (cg/c-if (cg/c-var 'bool p-name)
+                        (list
+                          (cg/c-stv 'global 'u32 2
+                                    (cg/c-ptr-add (cg/c-var 'u64 "heads") (cg/c-idx-u64 out-i 8))
+                                    (list (cg/c-binop 'u32 'add base (cg/c-lit 'u32 off)) k-e))
+                          (cg/c-set "out_i" 'u32 (cg/c-binop 'u32 'add out-i (cg/c-lit 'u32 1))))
+                        nil))))
+      (cg/make-cabikernel
+        "alien_tbe_bwd_heads"
+        (list (cg/cparam-ptr "key") (cg/cparam-ptr "heads") (cg/cparam-ptr "cnt")
+              (cg/cparam-scalar "L" 'u32) (cg/cparam-scalar "R" 'u32))
+        nil nil (list (cg/csmem-static "hd_w" 16 48))
+        (append
+          (list
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "base" 'u32
+                      (cg/c-binop 'u32 'shl
+                                  (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 8)) tid)
+                                  (cg/c-lit 'u32 2)))
+            (cg/c-let "kp" 'u32 (cg/c-lit 'u32 4294967295))
+            (cg/c-let "k0" 'u32 (cg/c-lit 'u32 4294967295))
+            (cg/c-let "k1" 'u32 (cg/c-lit 'u32 4294967295))
+            (cg/c-let "k2" 'u32 (cg/c-lit 'u32 4294967295))
+            (cg/c-let "k3" 'u32 (cg/c-lit 'u32 4294967295))
+            (cg/c-let "ptr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "key") (cg/c-idx-u64 base 4)))
+            (cg/c-if (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add base (cg/c-lit 'u32 3)) nl)
+              (list (cg/c-ldv 'global 'u32 4 (list "k0" "k1" "k2" "k3") (cg/c-var 'u64 "ptr")))
+              (list
+                (cg/c-pred-ld (cg/c-cmp 'lt 'u32 base nl) "k0" 'global 'u32 (cg/c-var 'u64 "ptr") (cg/c-lit 'u32 4294967295))
+                (cg/c-pred-ld (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add base (cg/c-lit 'u32 1)) nl) "k1" 'global 'u32
+                              (cg/c-ptr-add (cg/c-var 'u64 "ptr") (cg/c-lit 'u64 4)) (cg/c-lit 'u32 4294967295))
+                (cg/c-pred-ld (cg/c-cmp 'lt 'u32 (cg/c-binop 'u32 'add base (cg/c-lit 'u32 2)) nl) "k2" 'global 'u32
+                              (cg/c-ptr-add (cg/c-var 'u64 "ptr") (cg/c-lit 'u64 8)) (cg/c-lit 'u32 4294967295))))
+            (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u32 base (cg/c-lit 'u32 0)) (cg/c-cmp 'lt 'u32 base nl))
+              (list (cg/c-set "kp" 'u32 (cg/c-ld 'u32 'global (cg/c-binop 'u64 'sub (cg/c-var 'u64 "ptr") (cg/c-lit 'u64 4)))))
+              nil)
+            (cg/c-let "f0" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 k0 nr) (cg/c-cmp 'ne 'u32 k0 kp)))
+            (cg/c-let "f1" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 k1 nr) (cg/c-cmp 'ne 'u32 k1 k0)))
+            (cg/c-let "f2" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 k2 nr) (cg/c-cmp 'ne 'u32 k2 k1)))
+            (cg/c-let "f3" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 k3 nr) (cg/c-cmp 'ne 'u32 k3 k2)))
+            (cg/c-let "lc" 'u32
+                      (cg/c-binop 'u32 'add
+                                  (cg/c-binop 'u32 'add
+                                              (cg/c-select 'u32 (cg/c-var 'bool "f0") (cg/c-lit 'u32 1) (cg/c-lit 'u32 0))
+                                              (cg/c-select 'u32 (cg/c-var 'bool "f1") (cg/c-lit 'u32 1) (cg/c-lit 'u32 0)))
+                                  (cg/c-binop 'u32 'add
+                                              (cg/c-select 'u32 (cg/c-var 'bool "f2") (cg/c-lit 'u32 1) (cg/c-lit 'u32 0))
+                                              (cg/c-select 'u32 (cg/c-var 'bool "f3") (cg/c-lit 'u32 1) (cg/c-lit 'u32 0)))))
+            (cg/c-let "wid" 'u32 (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)))
+            (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)))
+            (cg/c-let "wscan" 'u32 (cg/c-var 'u32 "lc")))
+          (emit-warp-scan-u32 "wscan" lane)
+          (list
+            (cg/c-let "sb" 'u32 (cg/c-smem-base "hd_w"))
+            (cg/c-if (cg/c-cmp 'eq 'u32 lane (cg/c-lit 'u32 31))
+              (list (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl wid (cg/c-lit 'u32 2))) wscan))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+              (list
+                (cg/c-let "tot" 'u32 (cg/c-lit 'u32 0))
+                (cg/c-for "w" 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 8) (cg/c-lit 'u32 1)
+                  (list
+                    (cg/c-let "wp" 'u32 (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl w (cg/c-lit 'u32 2))))
+                    (cg/c-let "wc" 'u32 (cg/c-ld 'u32 'shared (cg/c-var 'u32 "wp")))
+                    (cg/c-st 'shared 'u32 (cg/c-var 'u32 "wp") (cg/c-var 'u32 "tot"))
+                    (cg/c-set "tot" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "tot") (cg/c-var 'u32 "wc")))))
+                (cg/c-let "gb64" 'u64 (cg/c-lit 'u64 0))
+                (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "tot") (cg/c-lit 'u32 0))
+                  (list (cg/c-atom "gb64" 'global 'add 'u64 (cg/c-var 'u64 "cnt")
+                                   (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "tot"))))
+                  nil)
+                (cg/c-st 'shared 'u32 (cg/c-binop 'u32 'add sb (cg/c-lit 'u32 32))
+                         (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "gb64"))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "out_i" 'u32
+                      (cg/c-binop 'u32 'sub
+                                  (cg/c-binop 'u32 'add
+                                              (cg/c-binop 'u32 'add
+                                                          (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl wid (cg/c-lit 'u32 2))))
+                                                          (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add sb (cg/c-lit 'u32 32))))
+                                              wscan)
+                                  (cg/c-var 'u32 "lc")))
+            (funcall put-head "f0" 0 k0)
+            (funcall put-head "f1" 1 k1)
+            (funcall put-head "f2" 2 k2)
+            (funcall put-head "f3" 3 k3)))))))

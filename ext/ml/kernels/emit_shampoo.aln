@@ -1,0 +1,622 @@
+;;; ext/ml/kernels/emit_shampoo.aln -- Pure-Alien GIR emitter for ext/ml/rt_cuda_shampoo_ptx.h.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits PTX 7.0 sm_80 module
+;;; rt_shampoo_ptx[] containing all 9 Shampoo/AdamClippy kernels with exact 48-byte struct
+;;; param layout and FP64 warp+CTA sum and NaN-propagating max reductions.
+
+(module emit_shampoo
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (import emit_p1b_util :as pu)
+  (export shampoo-kernels emit-shampoo-ptx-result emit-shampoo-ptx emit-shampoo-ptx-header)
+
+  ;; Emits global read of element idx (u64) from base (u64) with dtype (0=f32, 1=bf16, 2=f16) into dst-var (f32),
+  ;; also recording element byte address into addr-var (u64).
+  (def- emit-sh-read ((dst-var str) (addr-var str) (base-e any) (idx-e any) (ty-e any)) -> (list any)
+    (let ((p0 (cg/c-cmp 'eq 'u32 ty-e (cg/c-lit 'u32 0)))
+          (p1 (cg/c-cmp 'eq 'u32 ty-e (cg/c-lit 'u32 1)))
+          (av (cg/c-var 'u64 addr-var)))
+      (list
+        (cg/c-if p0
+          (list
+            (cg/c-set addr-var 'u64 (cg/c-ptr-add base-e (cg/c-binop 'u64 'shl idx-e (cg/c-lit 'u32 2))))
+            (cg/c-set dst-var 'f32 (cg/c-ld 'f32 'global av)))
+          (list
+            (cg/c-set addr-var 'u64 (cg/c-ptr-add base-e (cg/c-binop 'u64 'shl idx-e (cg/c-lit 'u32 1))))
+            (cg/c-let "__sh_h" 'u16 (cg/c-ld 'u16 'global av))
+            (cg/c-if p1
+              (list (cg/c-set dst-var 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "__sh_h"))))
+              (list (cg/c-set dst-var 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "__sh_h"))))))))))
+
+  ;; Emits global store of val-e (f32) to addr-e (u64) with dtype (0=f32, 1=bf16, 2=f16).
+  (def- emit-sh-write ((addr-e any) (val-e any) (ty-e any)) -> (list any)
+    (list
+      (cg/c-if (cg/c-cmp 'eq 'u32 ty-e (cg/c-lit 'u32 0))
+        (list (cg/c-st 'global 'f32 addr-e val-e))
+        (list
+          (cg/c-if (cg/c-cmp 'eq 'u32 ty-e (cg/c-lit 'u32 1))
+            (list (cg/c-st 'global 'u16 addr-e (cg/c-f32-to-bf16 val-e)))
+            (list (cg/c-st 'global 'u16 addr-e (cg/c-f32-to-f16 val-e))))))))
+
+  ;; Emits warp-down FP64 reduction of var dname using op ('sum or 'max-nan).
+  (def- emit-warp-f64 ((dname str) (op sym)) -> (list any)
+    (let* ((d (cg/c-var 'f64 dname))
+           (step (lambda (delta)
+                   (let ((other (pu/g-shfl-down-f64 d delta)))
+                     (cg/c-set dname 'f64
+                               (if (eq op 'sum)
+                                 (cg/c-binop 'f64 'add d other)
+                                 (pu/g-fmax64-nan d other)))))))
+      (list (funcall step 16) (funcall step 8) (funcall step 4) (funcall step 2) (funcall step 1))))
+
+  ;; Emits 256-thread CTA FP64 reduction of dname using shared array "s" (64 B), leaving result in tid 0.
+  (def- emit-cta-f64 ((dname str) (op sym)) -> (list any)
+    (let ((tid (cg/c-var 'u32 "tid"))
+          (sb (cg/c-smem-base "s")))
+      (append
+        (emit-warp-f64 dname op)
+        (list
+          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and tid (cg/c-lit 'u32 31)) (cg/c-lit 'u32 0))
+            (list
+              (cg/c-st 'shared 'f64
+                       (cg/c-binop 'u32 'add sb
+                                   (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'shr tid (cg/c-lit 'u32 5)) (cg/c-lit 'u32 3)))
+                       (cg/c-var 'f64 dname)))
+            nil)
+          (cg/c-sync 0)
+          (cg/c-if (cg/c-cmp 'lt 'u32 tid (cg/c-lit 'u32 32))
+            (append
+              (list
+                (cg/c-set dname 'f64 (cg/c-lit 'f64 0.0))
+                (cg/c-if (cg/c-cmp 'lt 'u32 tid (cg/c-lit 'u32 8))
+                  (list
+                    (cg/c-set dname 'f64
+                              (cg/c-ld 'f64 'shared
+                                       (cg/c-binop 'u32 'add sb (cg/c-binop 'u32 'shl tid (cg/c-lit 'u32 3))))))
+                  nil))
+              (emit-warp-f64 dname op))
+            nil)))))
+
+  ;; Emits Adam moment computation into m2/v2 from g1 and struct param o[0..15]; stores back when write-p is true.
+  (def- emit-moments ((write-p bool)) -> (list any)
+    (let ((g1 (cg/c-var 'f32 "g1"))
+          (m2 (cg/c-var 'f32 "m2"))
+          (v2 (cg/c-var 'f32 "v2"))
+          (mp (cg/c-var 'u64 "mp"))
+          (vp (cg/c-var 'u64 "vp")))
+      (append
+        (list
+          (cg/c-set "m2" 'f32 (cg/c-fma 'f32 (cg/c-param-ld 'f32 "o" 8) g1
+                                        (cg/c-binop 'f32 'mul (cg/c-param-ld 'f32 "o" 0) (cg/c-ld 'f32 'global mp))))
+          (cg/c-set "v2" 'f32 (cg/c-fma 'f32 (cg/c-param-ld 'f32 "o" 12) (cg/c-binop 'f32 'mul g1 g1)
+                                        (cg/c-binop 'f32 'mul (cg/c-param-ld 'f32 "o" 4) (cg/c-ld 'f32 'global vp)))))
+        (if write-p
+          (list (cg/c-st 'global 'f32 mp m2) (cg/c-st 'global 'f32 vp v2))
+          nil))))
+
+  ;; Emits FP64 unclipped step into step64 from m2, v2 and o[16,20,24,28].
+  (def- emit-step-f64 () -> (list any)
+    (let ((m2 (cg/c-var 'f32 "m2"))
+          (v2 (cg/c-var 'f32 "v2"))
+          (s (cg/c-var 'f64 "step64")))
+      (list
+        (cg/c-let "mh64" 'f64 (cg/c-binop 'f64 'div (cg/c-cast 'f64 'f32 m2)
+                                          (cg/c-cast 'f64 'f32 (cg/c-param-ld 'f32 "o" 16))))
+        (cg/c-let "vh64" 'f64 (cg/c-binop 'f64 'add
+                                          (cg/c-math-f64 'sqrt-rn
+                                                         (cg/c-binop 'f64 'div (cg/c-cast 'f64 'f32 v2)
+                                                                     (cg/c-cast 'f64 'f32 (cg/c-param-ld 'f32 "o" 20))))
+                                          (cg/c-cast 'f64 'f32 (cg/c-param-ld 'f32 "o" 28))))
+        (cg/c-set "step64" 'f64 (cg/c-binop 'f64 'mul
+                                            (cg/c-binop 'f64 'div (cg/c-var 'f64 "mh64") (cg/c-var 'f64 "vh64"))
+                                            (cg/c-cast 'f64 'f32 (cg/c-param-ld 'f32 "o" 24)))))))
+
+  ;; Computes 256-thread linear u64 index = bid.x * 256 + tid.x.
+  (def- idx256-u64 () -> any
+    (cg/c-binop 'u64 'add
+                (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-lit 'u32 256))
+                (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+
+  ;; Builds sh_adam: elementwise AdamClippy with optional AMSGrad vmax and BF16 shadow weight.
+  (def- k-sh-adam () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (off4 (cg/c-var 'u64 "off4"))
+          (g1 (cg/c-var 'f32 "g1"))
+          (m2 (cg/c-var 'f32 "m2"))
+          (v2 (cg/c-var 'f32 "v2"))
+          (wp (cg/c-var 'u64 "wp"))
+          (w0 (cg/c-var 'f32 "w0")))
+      (cg/make-cabikernel
+        "sh_adam"
+        (list (cg/cparam-ptr "w") (cg/cparam-ptr "shadow") (cg/cparam-ptr "g")
+              (cg/cparam-ptr "m") (cg/cparam-ptr "v") (cg/cparam-ptr "vmax")
+              (cg/cparam-scalar "count" 'u32) (cg/cparam-scalar "type" 'u32)
+              (cg/cparam-struct "o" 4 48))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "q0" 'u64 (idx256-u64))
+            (cg/c-if (cg/c-cmp 'ge 'u64 q0 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "count")))
+              (list (cg/c-return)) nil)
+            (cg/c-let "g1" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "ga" 'u64 (cg/c-lit 'u64 0)))
+          (emit-sh-read "g1" "ga" (cg/c-var 'u64 "g") q0 (cg/c-var 'u32 "type"))
+          (list
+            (cg/c-set "g1" 'f32 (cg/c-binop 'f32 'mul g1 (cg/c-param-ld 'f32 "o" 36)))
+            (cg/c-let "off4" 'u64 (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 2)))
+            (cg/c-let "mp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "m") off4))
+            (cg/c-let "vp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "v") off4))
+            (cg/c-let "m2" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "v2" 'f32 (cg/c-lit 'f32 0.0)))
+          (emit-moments t)
+          (list
+            (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "vmax") (cg/c-lit 'u64 0))
+              (list
+                (cg/c-let "vmp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "vmax") off4))
+                (cg/c-set "v2" 'f32 (cg/c-binop 'f32 'max-nan v2 (cg/c-ld 'f32 'global (cg/c-var 'u64 "vmp"))))
+                (cg/c-st 'global 'f32 (cg/c-var 'u64 "vmp") v2))
+              nil)
+            (cg/c-set "m2" 'f32 (cg/c-binop 'f32 'div m2 (cg/c-param-ld 'f32 "o" 16)))
+            (cg/c-set "v2" 'f32 (cg/c-binop 'f32 'add
+                                            (cg/c-math 'sqrt-rn (cg/c-binop 'f32 'div v2 (cg/c-param-ld 'f32 "o" 20)))
+                                            (cg/c-param-ld 'f32 "o" 28)))
+            (cg/c-set "m2" 'f32 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'div m2 v2) (cg/c-param-ld 'f32 "o" 24)))
+            (cg/c-let "wp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "w") off4))
+            (cg/c-let "w0" 'f32 (cg/c-ld 'f32 'global wp))
+            (cg/c-let "lim" 'f32 (cg/c-fma 'f32 (cg/c-param-ld 'f32 "o" 40) (cg/c-unop 'f32 'abs w0)
+                                           (cg/c-param-ld 'f32 "o" 44)))
+            (cg/c-set "m2" 'f32 (cg/c-binop 'f32 'max-nan
+                                            (cg/c-binop 'f32 'min-nan m2 (cg/c-var 'f32 "lim"))
+                                            (cg/c-unop 'f32 'neg (cg/c-var 'f32 "lim"))))
+            (cg/c-set "w0" 'f32 (cg/c-binop 'f32 'sub
+                                            (cg/c-fma 'f32 (cg/c-unop 'f32 'neg (cg/c-param-ld 'f32 "o" 32)) w0 w0)
+                                            m2))
+            (cg/c-st 'global 'f32 wp w0)
+            (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "shadow") (cg/c-lit 'u64 0))
+              (list
+                (cg/c-st 'global 'u16
+                         (cg/c-ptr-add (cg/c-var 'u64 "shadow") (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 1)))
+                         (cg/c-f32-to-bf16 w0)))
+              nil))))))
+
+  ;; Builds sh_norm(x, output, count, type, diag, sum_only): grid-stride FP64 CTA sum / sum-of-squares.
+  (def- k-sh-norm () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (stride (cg/c-var 'u64 "stride"))
+          (lim (cg/c-var 'u64 "lim"))
+          (d0 (cg/c-var 'f64 "d0"))
+          (d2 (cg/c-var 'f64 "d2")))
+      (cg/make-cabikernel
+        "sh_norm"
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "output") (cg/cparam-scalar "count" 'u32)
+              (cg/cparam-scalar "type" 'u32) (cg/cparam-scalar "diag" 'u32) (cg/cparam-scalar "sum_only" 'u32))
+        nil nil (list (cg/csmem-static "s" 8 64))
+        (append
+          (list
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "q0" 'u64 (idx256-u64))
+            (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-lit 'u32 256)))
+            (cg/c-let "lim" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "count")))
+            (cg/c-let "is_f64" 'bool (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "type") (cg/c-lit 'u32 3)))
+            (cg/c-let "sum_p" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "sum_only") (cg/c-lit 'u32 0)))
+            (cg/c-let "diag_p" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "diag") (cg/c-lit 'u32 0)))
+            (cg/c-let "d0" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "d2" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "f0" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "xa" 'u64 (cg/c-lit 'u64 0))
+            (cg/c-while (cg/c-cmp 'lt 'u64 q0 lim)
+              (list
+                (cg/c-if (cg/c-var 'bool "is_f64")
+                  (list
+                    (cg/c-set "d2" 'f64 (cg/c-ld 'f64 'global
+                                                 (cg/c-ptr-add (cg/c-var 'u64 "x") (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 3)))))
+                    (cg/c-if (cg/c-var 'bool "diag_p")
+                      (list
+                        (cg/c-if (cg/c-cmp 'eq 'u32
+                                           (cg/c-binop 'u32 'rem (cg/c-cast 'u32 'u64 q0) (cg/c-var 'u32 "diag"))
+                                           (cg/c-lit 'u32 0))
+                          (list (cg/c-set "d2" 'f64 (cg/c-binop 'f64 'sub d2 (cg/c-lit 'f64 1.0)))) nil))
+                      nil))
+                  (append
+                    (emit-sh-read "f0" "xa" (cg/c-var 'u64 "x") q0 (cg/c-var 'u32 "type"))
+                    (list (cg/c-set "d2" 'f64 (cg/c-cast 'f64 'f32 (cg/c-var 'f32 "f0"))))))
+                (cg/c-if (cg/c-var 'bool "sum_p")
+                  (list (cg/c-set "d0" 'f64 (cg/c-binop 'f64 'add d0 d2)))
+                  (list (cg/c-set "d0" 'f64 (cg/c-fma 'f64 d2 d2 d0))))
+                (cg/c-set "q0" 'u64 (cg/c-binop 'u64 'add q0 stride)))))
+          (emit-cta-f64 "d0" 'sum)
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "tid") (cg/c-lit 'u32 0))
+              (list
+                (cg/c-st 'global 'f64 (cg/c-ptr-add (cg/c-var 'u64 "output") (cg/c-idx-u64 (cg/c-coord 'bid-x) 8)) d0))
+              nil))))))
+
+  ;; Builds sh_sparse: one 256-thread CTA per sparse embedding row, FP64 mean-square RowWiseAdagrad.
+  (def- k-sh-sparse () -> any
+    (let ((tid (cg/c-var 'u32 "tid"))
+          (row (cg/c-var 'u32 "row"))
+          (q0 (cg/c-var 'u64 "q0"))
+          (cols64 (cg/c-var 'u64 "cols64"))
+          (wbase (cg/c-var 'u64 "wbase"))
+          (gbase (cg/c-var 'u64 "gbase"))
+          (d0 (cg/c-var 'f64 "d0"))
+          (f0 (cg/c-var 'f32 "f0"))
+          (f1 (cg/c-var 'f32 "f1"))
+          (step (cg/c-var 'f32 "step")))
+      (cg/make-cabikernel
+        "sh_sparse"
+        (list (cg/cparam-ptr "w") (cg/cparam-ptr "acc") (cg/cparam-ptr "ids") (cg/cparam-ptr "g")
+              (cg/cparam-scalar "rows" 'u32) (cg/cparam-scalar "cols" 'u32)
+              (cg/cparam-scalar "wt" 'u32) (cg/cparam-scalar "gt" 'u32)
+              (cg/cparam-scalar "lr" 'f32) (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "wd" 'f32))
+        nil nil (list (cg/csmem-static "s" 8 64))
+        (append
+          (list
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "row" 'u32 (cg/c-ld 'u32 'global
+                                          (cg/c-ptr-add (cg/c-var 'u64 "ids") (cg/c-idx-u64 (cg/c-coord 'bid-x) 4))))
+            (cg/c-if (cg/c-cmp 'ge 'u32 row (cg/c-var 'u32 "rows")) (list (cg/c-return)) nil)
+            (cg/c-let "cols64" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "cols")))
+            (cg/c-let "wbase" 'u64 (cg/c-mul-wide 'u64 'u32 row (cg/c-var 'u32 "cols")))
+            (cg/c-let "gbase" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-var 'u32 "cols")))
+            (cg/c-let "d0" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "f0" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "f1" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "ga" 'u64 (cg/c-lit 'u64 0))
+            (cg/c-let "wa" 'u64 (cg/c-lit 'u64 0))
+            (cg/c-let "q0" 'u64 (cg/c-cast 'u64 'u32 tid))
+            (cg/c-while (cg/c-cmp 'lt 'u64 q0 cols64)
+              (append
+                (emit-sh-read "f1" "ga" (cg/c-var 'u64 "g") (cg/c-binop 'u64 'add gbase q0) (cg/c-var 'u32 "gt"))
+                (emit-sh-read "f0" "wa" (cg/c-var 'u64 "w") (cg/c-binop 'u64 'add wbase q0) (cg/c-var 'u32 "wt"))
+                (list
+                  (cg/c-set "f1" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "wd") f0 f1))
+                  (cg/c-let "gd" 'f64 (cg/c-cast 'f64 'f32 f1))
+                  (cg/c-set "d0" 'f64 (cg/c-fma 'f64 (cg/c-var 'f64 "gd") (cg/c-var 'f64 "gd") d0))
+                  (cg/c-set "q0" 'u64 (cg/c-binop 'u64 'add q0 (cg/c-lit 'u64 256)))))))
+          (emit-cta-f64 "d0" 'sum)
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 tid (cg/c-lit 'u32 0))
+              (list
+                (cg/c-let "ap" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "acc") (cg/c-idx-u64 row 4)))
+                (cg/c-let "ac" 'f32 (cg/c-binop 'f32 'add
+                                                (cg/c-ld 'f32 'global (cg/c-var 'u64 "ap"))
+                                                (cg/c-cast 'f32 'f64
+                                                           (cg/c-binop 'f64 'div d0 (cg/c-cast 'f64 'u32 (cg/c-var 'u32 "cols"))))))
+                (cg/c-st 'global 'f32 (cg/c-var 'u64 "ap") (cg/c-var 'f32 "ac"))
+                (cg/c-let "st" 'f32 (cg/c-binop 'f32 'div
+                                                (cg/c-unop 'f32 'neg (cg/c-var 'f32 "lr"))
+                                                (cg/c-binop 'f32 'add (cg/c-math 'sqrt-rn (cg/c-var 'f32 "ac"))
+                                                            (cg/c-var 'f32 "eps"))))
+                (cg/c-st 'shared 'f32 (cg/c-smem-base "s") (cg/c-var 'f32 "st")))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "step" 'f32 (cg/c-ld 'f32 'shared (cg/c-smem-base "s")))
+            (cg/c-set "q0" 'u64 (cg/c-cast 'u64 'u32 tid))
+            (cg/c-while (cg/c-cmp 'lt 'u64 q0 cols64)
+              (append
+                (emit-sh-read "f1" "ga" (cg/c-var 'u64 "g") (cg/c-binop 'u64 'add gbase q0) (cg/c-var 'u32 "gt"))
+                (emit-sh-read "f0" "wa" (cg/c-var 'u64 "w") (cg/c-binop 'u64 'add wbase q0) (cg/c-var 'u32 "wt"))
+                (list
+                  (cg/c-set "f1" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "wd") f0 f1))
+                  (cg/c-set "f0" 'f32 (cg/c-fma 'f32 step f1 f0)))
+                (emit-sh-write (cg/c-var 'u64 "wa") f0 (cg/c-var 'u32 "wt"))
+                (list (cg/c-set "q0" 'u64 (cg/c-binop 'u64 'add q0 (cg/c-lit 'u64 256)))))))))))
+
+  ;; Builds sh_matrix(a, b, n, mode, scale, diag): damped FP32/FP64 prep, affine symmetrize, identity.
+  (def- k-sh-matrix () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (idx (cg/c-var 'u32 "idx"))
+          (n (cg/c-var 'u32 "n"))
+          (mode (cg/c-var 'u32 "mode"))
+          (r (cg/c-var 'u32 "r"))
+          (c (cg/c-var 'u32 "c"))
+          (is-diag (cg/c-var 'bool "is_diag"))
+          (d0 (cg/c-var 'f64 "d0")))
+      (cg/make-cabikernel
+        "sh_matrix"
+        (list (cg/cparam-ptr "a") (cg/cparam-ptr "b") (cg/cparam-scalar "n" 'u32)
+              (cg/cparam-scalar "mode" 'u32) (cg/cparam-scalar "scale" 'f64) (cg/cparam-scalar "diag" 'f64))
+        nil nil nil
+        (list
+          (cg/c-let "q0" 'u64 (idx256-u64))
+          (cg/c-if (cg/c-cmp 'ge 'u64 q0 (cg/c-mul-wide 'u64 'u32 n n)) (list (cg/c-return)) nil)
+          (cg/c-let "idx" 'u32 (cg/c-cast 'u32 'u64 q0))
+          (cg/c-let "r" 'u32 (cg/c-binop 'u32 'div idx n))
+          (cg/c-let "c" 'u32 (cg/c-binop 'u32 'rem idx n))
+          (cg/c-let "is_diag" 'bool (cg/c-cmp 'eq 'u32 r c))
+          (cg/c-let "d0" 'f64 (cg/c-lit 'f64 0.0))
+          (cg/c-if (cg/c-cmp 'eq 'u32 mode (cg/c-lit 'u32 0))
+            (list
+              (cg/c-set "d0" 'f64 (cg/c-cast 'f64 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (cg/c-var 'u64 "a") (cg/c-idx-u64 idx 4)))))
+              (cg/c-if is-diag (list (cg/c-set "d0" 'f64 (cg/c-binop 'f64 'add d0 (cg/c-var 'f64 "diag")))) nil)
+              (cg/c-st 'global 'f64 (cg/c-ptr-add (cg/c-var 'u64 "b") (cg/c-idx-u64 idx 8)) d0))
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'u32 mode (cg/c-lit 'u32 3))
+                (list
+                  (cg/c-if is-diag (list (cg/c-set "d0" 'f64 (cg/c-lit 'f64 1.0))) nil)
+                  (cg/c-st 'global 'f64 (cg/c-ptr-add (cg/c-var 'u64 "b") (cg/c-idx-u64 idx 8)) d0))
+                (list
+                  (cg/c-if (cg/c-cmp 'eq 'u32 mode (cg/c-lit 'u32 4))
+                    (list
+                      (cg/c-set "d0" 'f64 (cg/c-ld 'f64 'global (cg/c-ptr-add (cg/c-var 'u64 "a") (cg/c-idx-u64 idx 8))))
+                      (cg/c-if is-diag (list (cg/c-set "d0" 'f64 (cg/c-binop 'f64 'add d0 (cg/c-var 'f64 "diag")))) nil)
+                      (cg/c-st 'global 'f64 (cg/c-ptr-add (cg/c-var 'u64 "b") (cg/c-idx-u64 idx 8)) d0))
+                    (list
+                      (cg/c-let "tidx" 'u32 (cg/c-mad 'u32 c n r))
+                      (cg/c-set "d0" 'f64 (cg/c-binop 'f64 'mul
+                                                      (cg/c-binop 'f64 'add
+                                                                  (cg/c-ld 'f64 'global (cg/c-ptr-add (cg/c-var 'u64 "a") (cg/c-idx-u64 idx 8)))
+                                                                  (cg/c-ld 'f64 'global (cg/c-ptr-add (cg/c-var 'u64 "a") (cg/c-idx-u64 (cg/c-var 'u32 "tidx") 8))))
+                                                      (cg/c-var 'f64 "scale")))
+                      (cg/c-if is-diag (list (cg/c-set "d0" 'f64 (cg/c-binop 'f64 'add d0 (cg/c-var 'f64 "diag")))) nil)
+                      (cg/c-if (cg/c-cmp 'eq 'u32 mode (cg/c-lit 'u32 2))
+                        (list (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "b") (cg/c-idx-u64 idx 4)) (cg/c-cast 'f32 'f64 d0)))
+                        (list (cg/c-st 'global 'f64 (cg/c-ptr-add (cg/c-var 'u64 "b") (cg/c-idx-u64 idx 8)) d0)))))))))))))
+
+  ;; Builds sh_graft(g, m, v, out, count, o): updates moments and writes grafting Adam direction to out.
+  (def- k-sh-graft () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (off4 (cg/c-var 'u64 "off4"))
+          (m2 (cg/c-var 'f32 "m2"))
+          (v2 (cg/c-var 'f32 "v2")))
+      (cg/make-cabikernel
+        "sh_graft"
+        (list (cg/cparam-ptr "g") (cg/cparam-ptr "m") (cg/cparam-ptr "v") (cg/cparam-ptr "out")
+              (cg/cparam-scalar "count" 'u32) (cg/cparam-struct "o" 4 48))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "q0" 'u64 (idx256-u64))
+            (cg/c-if (cg/c-cmp 'ge 'u64 q0 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "count")))
+              (list (cg/c-return)) nil)
+            (cg/c-let "off4" 'u64 (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 2)))
+            (cg/c-let "g1" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (cg/c-var 'u64 "g") off4)))
+            (cg/c-let "mp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "m") off4))
+            (cg/c-let "vp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "v") off4))
+            (cg/c-let "m2" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "v2" 'f32 (cg/c-lit 'f32 0.0)))
+          (emit-moments t)
+          (list
+            (cg/c-set "m2" 'f32 (cg/c-binop 'f32 'div m2 (cg/c-param-ld 'f32 "o" 16)))
+            (cg/c-set "v2" 'f32 (cg/c-binop 'f32 'add
+                                            (cg/c-math 'sqrt-rn (cg/c-binop 'f32 'div v2 (cg/c-param-ld 'f32 "o" 20)))
+                                            (cg/c-param-ld 'f32 "o" 28)))
+            (cg/c-st 'global 'f32 (cg/c-ptr-add (cg/c-var 'u64 "out") off4) (cg/c-binop 'f32 'div m2 v2)))))))
+
+  ;; Builds sh_tile(matrix, tile, nr, nc, stride, apply, rate, decay): gather/apply strided 2D tile.
+  (def- k-sh-tile () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (idx (cg/c-var 'u32 "idx"))
+          (nc (cg/c-var 'u32 "nc"))
+          (mp (cg/c-var 'u64 "mp"))
+          (tp (cg/c-var 'u64 "tp"))
+          (f0 (cg/c-var 'f32 "f0")))
+      (cg/make-cabikernel
+        "sh_tile"
+        (list (cg/cparam-ptr "matrix") (cg/cparam-ptr "tile")
+              (cg/cparam-scalar "nr" 'u32) (cg/cparam-scalar "nc" 'u32)
+              (cg/cparam-scalar "stride" 'u32) (cg/cparam-scalar "apply" 'u32)
+              (cg/cparam-scalar "rate" 'f32) (cg/cparam-scalar "decay" 'f32))
+        nil nil nil
+        (list
+          (cg/c-let "q0" 'u64 (idx256-u64))
+          (cg/c-if (cg/c-cmp 'ge 'u64 q0 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "nr") nc))
+            (list (cg/c-return)) nil)
+          (cg/c-let "idx" 'u32 (cg/c-cast 'u32 'u64 q0))
+          (cg/c-let "r" 'u32 (cg/c-binop 'u32 'div idx nc))
+          (cg/c-let "c" 'u32 (cg/c-binop 'u32 'rem idx nc))
+          (cg/c-let "moff" 'u64
+                    (cg/c-binop 'u64 'shl
+                                (cg/c-binop 'u64 'add
+                                            (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "r") (cg/c-var 'u32 "stride"))
+                                            (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "c")))
+                                (cg/c-lit 'u32 2)))
+          (cg/c-let "mp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "matrix") (cg/c-var 'u64 "moff")))
+          (cg/c-let "tp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "tile") (cg/c-idx-u64 idx 4)))
+          (cg/c-let "f0" 'f32 (cg/c-ld 'f32 'global mp))
+          (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "apply") (cg/c-lit 'u32 1))
+            (list
+              (cg/c-set "f0" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "decay") f0 f0))
+              (cg/c-set "f0" 'f32 (cg/c-fma 'f32 (cg/c-var 'f32 "rate") (cg/c-ld 'f32 'global tp) f0))
+              (cg/c-st 'global 'f32 mp f0))
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "apply") (cg/c-lit 'u32 2))
+                (list (cg/c-st 'global 'f64 (cg/c-ptr-add (cg/c-var 'u64 "tile") (cg/c-idx-u64 idx 8))
+                               (cg/c-cast 'f64 'f32 f0)))
+                (list (cg/c-st 'global 'f32 tp f0)))))))))
+
+  ;; Builds sh_adam_tw_max: tensorwise AdamClippy pass 1 reducing per-block FP64 max |u_i|/limit_i.
+  (def- k-sh-adam-tw-max () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (stride (cg/c-var 'u64 "stride"))
+          (lim (cg/c-var 'u64 "lim"))
+          (g1 (cg/c-var 'f32 "g1"))
+          (v2 (cg/c-var 'f32 "v2"))
+          (d4 (cg/c-var 'f64 "d4"))
+          (s64 (cg/c-var 'f64 "step64"))
+          (d3 (cg/c-var 'f64 "d3")))
+      (cg/make-cabikernel
+        "sh_adam_tw_max"
+        (list (cg/cparam-ptr "w") (cg/cparam-ptr "g") (cg/cparam-ptr "m") (cg/cparam-ptr "v")
+              (cg/cparam-ptr "vmax") (cg/cparam-ptr "output")
+              (cg/cparam-scalar "count" 'u32) (cg/cparam-scalar "type" 'u32)
+              (cg/cparam-struct "o" 4 48))
+        nil nil (list (cg/csmem-static "s" 8 64))
+        (append
+          (list
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "q0" 'u64 (idx256-u64))
+            (cg/c-let "stride" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-lit 'u32 256)))
+            (cg/c-let "lim" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "count")))
+            (cg/c-let "d4" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "g1" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "ga" 'u64 (cg/c-lit 'u64 0))
+            (cg/c-let "m2" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "v2" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "step64" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-while (cg/c-cmp 'lt 'u64 q0 lim)
+              (append
+                (emit-sh-read "g1" "ga" (cg/c-var 'u64 "g") q0 (cg/c-var 'u32 "type"))
+                (list
+                  (cg/c-set "g1" 'f32 (cg/c-binop 'f32 'mul g1 (cg/c-param-ld 'f32 "o" 36)))
+                  (cg/c-let "off4" 'u64 (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 2)))
+                  (cg/c-let "mp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "m") (cg/c-var 'u64 "off4")))
+                  (cg/c-let "vp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "v") (cg/c-var 'u64 "off4"))))
+                (emit-moments nil)
+                (list
+                  (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "vmax") (cg/c-lit 'u64 0))
+                    (list (cg/c-set "v2" 'f32 (cg/c-binop 'f32 'max-nan v2
+                                                          (cg/c-ld 'f32 'global
+                                                                   (cg/c-ptr-add (cg/c-var 'u64 "vmax") (cg/c-var 'u64 "off4"))))))
+                    nil))
+                (emit-step-f64)
+                (list
+                  (cg/c-let "aw" 'f32 (cg/c-unop 'f32 'abs
+                                                 (cg/c-ld 'f32 'global
+                                                          (cg/c-ptr-add (cg/c-var 'u64 "w") (cg/c-var 'u64 "off4")))))
+                  (cg/c-let "d3" 'f64 (cg/c-fma 'f64 (cg/c-cast 'f64 'f32 (cg/c-param-ld 'f32 "o" 40))
+                                                (cg/c-cast 'f64 'f32 (cg/c-var 'f32 "aw"))
+                                                (cg/c-cast 'f64 'f32 (cg/c-param-ld 'f32 "o" 44))))
+                  (cg/c-set "step64" 'f64 (cg/c-unop 'f64 'abs s64))
+                  (cg/c-if (cg/c-cmp 'eq 'f64 d3 (cg/c-lit 'f64 0.0))
+                    (list
+                      (cg/c-if (cg/c-cmp 'gt 'f64 s64 (cg/c-lit 'f64 0.0))
+                        (list (cg/c-set "step64" 'f64 (pu/f64-bits 2146435072 0))) nil))
+                    (list (cg/c-set "step64" 'f64 (cg/c-binop 'f64 'div s64 d3))))
+                  (cg/c-set "d4" 'f64 (pu/g-fmax64-nan d4 s64))
+                  (cg/c-set "q0" 'u64 (cg/c-binop 'u64 'add q0 stride))))))
+          (emit-cta-f64 "d4" 'max-nan)
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "tid") (cg/c-lit 'u32 0))
+              (list
+                (cg/c-st 'global 'f64 (cg/c-ptr-add (cg/c-var 'u64 "output") (cg/c-idx-u64 (cg/c-coord 'bid-x) 8)) d4))
+              nil))))))
+
+  ;; Builds sh_adam_tw_reduce(x, output, count): single-CTA FP64 NaN-propagating max reduction.
+  (def- k-sh-adam-tw-reduce () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (lim (cg/c-var 'u64 "lim"))
+          (d0 (cg/c-var 'f64 "d0")))
+      (cg/make-cabikernel
+        "sh_adam_tw_reduce"
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "output") (cg/cparam-scalar "count" 'u32))
+        nil nil (list (cg/csmem-static "s" 8 64))
+        (append
+          (list
+            (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "q0" 'u64 (idx256-u64))
+            (cg/c-let "lim" 'u64 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "count")))
+            (cg/c-let "d0" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-while (cg/c-cmp 'lt 'u64 q0 lim)
+              (list
+                (cg/c-set "d0" 'f64
+                          (pu/g-fmax64-nan d0
+                                           (cg/c-ld 'f64 'global
+                                                    (cg/c-ptr-add (cg/c-var 'u64 "x") (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 3))))))
+                (cg/c-set "q0" 'u64 (cg/c-binop 'u64 'add q0 (cg/c-lit 'u64 256))))))
+          (emit-cta-f64 "d0" 'max-nan)
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-var 'u32 "tid") (cg/c-lit 'u32 0))
+              (list (cg/c-st 'global 'f64 (cg/c-var 'u64 "output") d0))
+              nil))))))
+
+  ;; Builds sh_adam_tw_apply: commits moments and applies FP64 tensorwise clip scale min(1, 1/max_ratio).
+  (def- k-sh-adam-tw-apply () -> any
+    (let ((q0 (cg/c-var 'u64 "q0"))
+          (off4 (cg/c-var 'u64 "off4"))
+          (mr (cg/c-var 'f64 "mr"))
+          (sc (cg/c-var 'f64 "sc"))
+          (g1 (cg/c-var 'f32 "g1"))
+          (v2 (cg/c-var 'f32 "v2"))
+          (s64 (cg/c-var 'f64 "step64"))
+          (wp (cg/c-var 'u64 "wp"))
+          (w0 (cg/c-var 'f32 "w0")))
+      (cg/make-cabikernel
+        "sh_adam_tw_apply"
+        (list (cg/cparam-ptr "w") (cg/cparam-ptr "shadow") (cg/cparam-ptr "g")
+              (cg/cparam-ptr "m") (cg/cparam-ptr "v") (cg/cparam-ptr "vmax")
+              (cg/cparam-ptr "max_ratio_ptr") (cg/cparam-scalar "count" 'u32)
+              (cg/cparam-scalar "type" 'u32) (cg/cparam-struct "o" 4 48))
+        nil nil nil
+        (append
+          (list
+            (cg/c-let "q0" 'u64 (idx256-u64))
+            (cg/c-if (cg/c-cmp 'ge 'u64 q0 (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "count")))
+              (list (cg/c-return)) nil)
+            (cg/c-let "mr" 'f64 (cg/c-ld 'f64 'global (cg/c-var 'u64 "max_ratio_ptr")))
+            (cg/c-let "sc" 'f64 (cg/c-lit 'f64 1.0))
+            (cg/c-if (cg/c-cmp 'gt 'f64 mr (cg/c-lit 'f64 1.0))
+              (list (cg/c-set "sc" 'f64 (cg/c-binop 'f64 'div (cg/c-lit 'f64 1.0) mr)))
+              (list (cg/c-set "sc" 'f64 (cg/c-select 'f64 (cg/c-cmp-u 'nan 'f64 mr mr) mr (cg/c-lit 'f64 1.0)))))
+            (cg/c-let "g1" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "ga" 'u64 (cg/c-lit 'u64 0)))
+          (emit-sh-read "g1" "ga" (cg/c-var 'u64 "g") q0 (cg/c-var 'u32 "type"))
+          (list
+            (cg/c-set "g1" 'f32 (cg/c-binop 'f32 'mul g1 (cg/c-param-ld 'f32 "o" 36)))
+            (cg/c-let "off4" 'u64 (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 2)))
+            (cg/c-let "mp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "m") off4))
+            (cg/c-let "vp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "v") off4))
+            (cg/c-let "m2" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "v2" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "step64" 'f64 (cg/c-lit 'f64 0.0)))
+          (emit-moments t)
+          (list
+            (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "vmax") (cg/c-lit 'u64 0))
+              (list
+                (cg/c-let "vmp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "vmax") off4))
+                (cg/c-set "v2" 'f32 (cg/c-binop 'f32 'max-nan v2 (cg/c-ld 'f32 'global (cg/c-var 'u64 "vmp"))))
+                (cg/c-st 'global 'f32 (cg/c-var 'u64 "vmp") v2))
+              nil))
+          (emit-step-f64)
+          (list
+            (cg/c-let "wp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "w") off4))
+            (cg/c-let "w0" 'f32 (cg/c-ld 'f32 'global wp))
+            (cg/c-let "du" 'f32 (cg/c-cast 'f32 'f64 (cg/c-binop 'f64 'mul s64 sc)))
+            (cg/c-set "w0" 'f32 (cg/c-binop 'f32 'sub
+                                            (cg/c-fma 'f32 (cg/c-unop 'f32 'neg (cg/c-param-ld 'f32 "o" 32)) w0 w0)
+                                            (cg/c-var 'f32 "du")))
+            (cg/c-st 'global 'f32 wp w0)
+            (cg/c-if (cg/c-cmp 'ne 'u64 (cg/c-var 'u64 "shadow") (cg/c-lit 'u64 0))
+              (list
+                (cg/c-st 'global 'u16
+                         (cg/c-ptr-add (cg/c-var 'u64 "shadow") (cg/c-binop 'u64 'shl q0 (cg/c-lit 'u32 1)))
+                         (cg/c-f32-to-bf16 w0)))
+              nil))))))
+
+  ;; Returns all 9 Shampoo CabiKernel definitions.
+  (def shampoo-kernels () -> (list any)
+    (list (k-sh-adam) (k-sh-norm) (k-sh-sparse) (k-sh-matrix) (k-sh-graft)
+          (k-sh-tile) (k-sh-adam-tw-max) (k-sh-adam-tw-reduce) (k-sh-adam-tw-apply)))
+
+  ;; Compiles and verifies all 9 Shampoo kernels (PTX 7.0 sm_80).
+  (def emit-shampoo-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module 'sm_80 (shampoo-kernels))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond
+            ((eq (car vr) 'err) vr)
+            ((not (fx= (cdr vr) 9))
+             (cons 'err (cat "expected 9 shampoo entries, got " (str (cdr vr)))))
+            (t r))))))
+
+  ;; Emits the verified PTX 7.0 sm_80 module string for rt_shampoo_ptx[].
+  (def emit-shampoo-ptx () -> str
+    (let ((r (emit-shampoo-ptx-result)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (cat "emit-shampoo-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char rt_shampoo_ptx[].
+  (def emit-shampoo-ptx-header () -> str
+    (let* ((ptx (emit-shampoo-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 4096)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_shampoo.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_SHAMPOO_PTX_GEN_H\n"
+                   "#define ALIEN_ML_RT_CUDA_SHAMPOO_PTX_GEN_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "rt_shampoo_ptx" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_CUDA_SHAMPOO_PTX_GEN_H */\n")))
+      (strbuf-to-str sb3))))

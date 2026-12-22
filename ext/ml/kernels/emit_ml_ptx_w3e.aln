@@ -1,0 +1,147 @@
+;;; ext/ml/kernels/emit_ml_ptx_w3e.aln -- Build-time Pure-Alien PTX overlay sub-runner for P2-W3E.
+;;;
+;;; Keeps transitive module count per alien-run process well under the 256-module loader cap
+;;; while emitting all 29 P2-W3E Pure-Alien (--caps none) structured GIR -> PTX overlays.
+;;; Usage:
+;;;   alien-run --lib-dir lib ext/ml/kernels/emit_ml_ptx_w3e.aln --out-dir DIR [--only NAME]
+
+(import emit_qwen3_tp8 :as q3tp8)
+(import emit_qwen3_vl_tp8 :as q3vl)
+(import emit_llama3_argmax :as l3am)
+(import emit_llama3_pp :as l3pp)
+(import emit_nccl_opt :as nopt)
+(import emit_q3_bf16_moe :as q3bf)
+(import emit_grammar :as gram)
+(import emit_llama3_tp4 :as l3tp4)
+(import emit_colred :as colr)
+(import emit_dist_fast :as dfst)
+(import emit_dist_oneshot_p2p :as osp2p)
+(import emit_topk_fast :as tkf)
+(import emit_recsys_e2e_fp8 :as rsfp8)
+(import emit_dw_stream :as dws)
+(import emit_cuda_cast :as ccast)
+(import emit_recsys_e2e :as rse2e)
+(import emit_shampoo :as shamp)
+(import emit_optim_guard :as oguard)
+(import emit_hybrid_tbe :as htbe)
+(import emit_interact_bmm :as ibmm)
+(import emit_tbe_fast :as tbef)
+(import emit_hstu_fast :as hstuf)
+(import emit_fp8_qgemm :as fp8q)
+(import emit_quant_matmul :as qmm)
+(import emit_kv_xfer :as kvx)
+(import emit_quant :as qnt)
+(import emit_quant_w4_turbo :as w4t)
+(import emit_kimi_fp8 :as km)
+(import emit_kv_quant :as kvq)
+(import emit_ml_ptx_path :as pth)
+(import sh :as sh)
+
+;; Emits one named W3E overlay into dir when enabled by target ("all", "ptx", "plan-ops-deps", or exact name).
+(def- emit-one ((dir str) (target str) (name str) (fname str) (content-fn (fn () str))) -> bool (!io !fs !fs-ro !try)
+  (if (or (equal target "all") (equal target "ptx") (equal target name)
+          (and (equal target "plan-ops-deps")
+               (or (equal name "tbe-fast") (equal name "hstu-fast") (equal name "topk-fast"))))
+    (if (pth/write-if-changed "emit_ml_ptx_w3e" dir fname (funcall content-fn))
+      t
+      (progn (print-err (cat "emit_ml_ptx_w3e: failed writing " fname)) nil))
+    t))
+
+;; True when val looks like a CLI flag rather than an option value.
+(def- flag-like-p ((val str)) -> bool
+  (and (fx> (len val) 0) (fx= (byte val 0) 45)))
+
+;; Parses --out-dir DIR and optional --only NAME from argv, rejecting invalid or duplicate flags.
+(def- parse-args ((args (list str)) (out-dir (? str)) (only (? str))) -> (? (pair str str))
+  (cond
+    ((null args)
+     (if (and (stringp out-dir) (fx> (len out-dir) 0))
+       (cons out-dir (if (stringp only) only "all"))
+       nil))
+    ((and (equal (car args) "--out-dir") (null out-dir) (not (null (cdr args))))
+     (let ((val (car (cdr args))))
+       (if (or (fx= (len val) 0) (flag-like-p val))
+         nil
+         (parse-args (cdr (cdr args)) val only))))
+    ((and (equal (car args) "--only") (null only) (not (null (cdr args))))
+     (let ((val (car (cdr args))))
+       (if (or (fx= (len val) 0) (flag-like-p val))
+         nil
+         (parse-args (cdr (cdr args)) out-dir val))))
+    (t nil)))
+
+;; Canonical table of all 29 P2-W3E Pure-Alien PTX overlay selectors: (list name filename emitter-fn).
+(def- overlay-specs () -> (list (list any))
+  (list (list "qwen3-tp8" "rt_cuda_qwen3_tp8_ptx.h" (lambda () -> str (q3tp8/emit-qwen3-tp8-ptx-header)))
+        (list "qwen3-vl-tp8" "rt_cuda_qwen3_vl_tp8_ptx.h" (lambda () -> str (q3vl/emit-qwen3-vl-tp8-ptx-header)))
+        (list "llama3-argmax" "rt_cuda_llama3_argmax_ptx.h" (lambda () -> str (l3am/emit-llama3-argmax-ptx-header)))
+        (list "llama3-pp" "rt_cuda_llama3_pp_ptx.h" (lambda () -> str (l3pp/emit-llama3-pp-ptx-header)))
+        (list "nccl-opt" "rt_nccl_opt_ptx.h" (lambda () -> str (nopt/emit-nccl-opt-ptx-header)))
+        (list "q3-bf16-moe" "rt_q3_bf16_moe_ptx.h" (lambda () -> str (q3bf/emit-q3-bf16-moe-ptx-header)))
+        (list "grammar" "rt_cuda_grammar_ptx.h" (lambda () -> str (gram/emit-grammar-ptx-header)))
+        (list "llama3-tp4" "rt_cuda_llama3_tp4_ptx.h" (lambda () -> str (l3tp4/emit-llama3-tp4-ptx-header)))
+        (list "colred" "rt_cuda_colred_ptx.h" (lambda () -> str (colr/emit-colred-ptx-header)))
+        (list "dist-fast" "rt_dist_fast_ptx.h" (lambda () -> str (dfst/emit-dist-fast-ptx-header)))
+        (list "dist-oneshot-p2p" "rt_dist_oneshot_p2p_ptx.h" (lambda () -> str (osp2p/emit-dist-oneshot-p2p-ptx-header)))
+        (list "topk-fast" "rt_cuda_topk_fast_ptx.h" (lambda () -> str (tkf/emit-topk-fast-ptx-header)))
+        (list "recsys-e2e-fp8" "rt_recsys_e2e_fp8_ptx.h" (lambda () -> str (rsfp8/emit-recsys-e2e-fp8-ptx-header)))
+        (list "dw-stream" "rt_dw_stream_ptx_gen.h" (lambda () -> str (dws/emit-dw-stream-ptx-header)))
+        (list "cuda-cast" "rt_cuda_cast_ptx.h" (lambda () -> str (ccast/emit-cuda-cast-ptx-header)))
+        (list "recsys-e2e" "rt_recsys_e2e_ptx_gen.h" (lambda () -> str (rse2e/emit-recsys-e2e-ptx-header)))
+        (list "shampoo" "rt_cuda_shampoo_ptx_gen.h" (lambda () -> str (shamp/emit-shampoo-ptx-header)))
+        (list "optim-guard" "rt_cuda_optim_guard_ptx.h" (lambda () -> str (oguard/emit-optim-guard-ptx-header)))
+        (list "hybrid-tbe" "rt_hybrid_tbe_ptx.h" (lambda () -> str (htbe/emit-hybrid-tbe-ptx-header)))
+        (list "interact-bmm" "rt_cuda_interact_bmm_ptx.h" (lambda () -> str (ibmm/emit-interact-bmm-ptx-header)))
+        (list "tbe-fast" "rt_cuda_tbe_fast_ptx.h" (lambda () -> str (tbef/emit-tbe-fast-ptx-header)))
+        (list "hstu-fast" "rt_cuda_hstu_fast_ptx.h" (lambda () -> str (hstuf/emit-hstu-fast-ptx-header)))
+        (list "fp8-qgemm" "rt_cuda_fp8_qgemm_ptx.h" (lambda () -> str (fp8q/emit-fp8-qgemm-ptx-header)))
+        (list "quant-matmul" "rt_cuda_quant_matmul_ptx.h" (lambda () -> str (qmm/emit-quant-matmul-ptx-header)))
+        (list "kv-xfer" "rt_cuda_kv_xfer_ptx.h" (lambda () -> str (kvx/emit-kv-xfer-ptx-header)))
+        (list "quant" "rt_cuda_quant_ptx.h" (lambda () -> str (qnt/emit-quant-ptx-header)))
+        (list "quant-w4-turbo" "rt_cuda_quant_w4_turbo_ptx.h" (lambda () -> str (w4t/emit-w4-turbo-ptx-header)))
+        (list "kimi-fp8" "rt_cuda_kimi_fp8_ptx.h" (lambda () -> str (km/emit-kimi-fp8-ptx-header)))
+        (list "kv-quant" "rt_cuda_kv_quant_ptx.h" (lambda () -> str (kvq/emit-kv-quant-ptx-header)))))
+
+;; Collects overlay selector names from specs in order.
+(def- spec-names-loop ((specs (list (list any))) (acc (list str))) -> (list str)
+  (if (null specs) (reverse acc) (spec-names-loop (cdr specs) (cons (car (car specs)) acc))))
+
+;; True when only names a supported W3E overlay selector in specs.
+(def- valid-only-loop ((only str) (specs (list (list any)))) -> bool
+  (cond
+    ((null specs) nil)
+    ((equal only (car (car specs))) t)
+    (t (valid-only-loop only (cdr specs)))))
+
+;; True when only names "all", "ptx", "plan-ops-deps", or a supported W3E overlay selector.
+(def- valid-only-p ((only str) (specs (list (list any)))) -> bool
+  (or (equal only "all") (equal only "ptx") (equal only "plan-ops-deps") (valid-only-loop only specs)))
+
+;; Emits all matching W3E overlays from specs into dir.
+(def- emit-specs-loop ((dir str) (only str) (specs (list (list any)))) -> bool (!io !fs !fs-ro !try)
+  (if (null specs)
+    t
+    (let* ((sp (car specs))
+           (ok (emit-one dir only (car sp) (car (cdr sp)) (car (cdr (cdr sp))))))
+      (if ok (emit-specs-loop dir only (cdr specs)) nil))))
+
+;; CLI entrypoint emitting P2-W3E Pure-Alien PTX overlay headers into --out-dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((specs (overlay-specs))
+         (parsed (parse-args (cdr (sys-argv)) nil nil)))
+    (if (or (null parsed) (not (valid-only-p (cdr parsed) specs)))
+      (progn
+        (print-err (cat "usage: emit_ml_ptx_w3e.aln --out-dir DIR [--only all|ptx|"
+                        (string-join (spec-names-loop specs nil) "|") "]"))
+        1)
+      (let* ((raw-dir (car parsed))
+             (only (cdr parsed))
+             (dir (pth/validate-out-dir raw-dir)))
+        (cond
+          ((null dir)
+           (progn
+             (print-err (cat "emit_ml_ptx_w3e: refusing unsafe or symlinked output directory: " raw-dir))
+             1))
+          ((not (pth/ensure-safe-dir "emit_ml_ptx_w3e" dir)) 1)
+          (t
+           (if (emit-specs-loop dir only specs) 0 1)))))))

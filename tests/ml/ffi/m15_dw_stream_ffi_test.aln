@@ -225,8 +225,9 @@
       (t ""))))
 
 ;; Builds and runs Pure-Alien m15_dw_stream_cabi_test + whitebox probe in tmp.
-(def- run-dw-stream-suite! ((cc-cmd (list str)) (cflags (list str)) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-dw-stream-suite! ((cc-cmd (list str)) (cflags (list str)) (alien str) (tmp str) (ptx-dir str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((is-darwin (darwin-p))
+         (ptx-cppf (ch/ptx-overlay-cppflags ptx-dir))
          (sh-ext (if is-darwin ".dylib" ".so"))
          (sh-flag (if is-darwin "-dynamiclib" "-shared"))
          (eff-cf (if (null cflags) (list "-O2") cflags))
@@ -241,8 +242,8 @@
          (_w1 (write-file shim-c (dw-abi-shim-src)))
          (_w2 (write-file wb-c (dw-whitebox-probe-src)))
          (raw-ld (sh/getenv "ALIEN_ML_RT_LIBDIR"))
-         (want-prebuilt (stringp raw-ld))
          (env-ld (if (stringp raw-ld) (s/trim raw-ld) ""))
+         (want-prebuilt (fx> (len env-ld) 0))
          (prebuilt-file (if (and want-prebuilt (fx> (len env-ld) 0)) (resolve-prebuilt-rt env-ld) "")))
     (if (and want-prebuilt (fx= (len prebuilt-file) 0))
       (progn
@@ -264,8 +265,9 @@
                            (run-step! "build libdw_rt"
                                       (append cc-cmd
                                               (append eff-cf
-                                                      (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                                                    "-Wall" "-Wextra" "-Werror" "-fPIC" sh-flag "-Iext/ml")
+                                                      (append (append ptx-cppf
+                                                                      (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                                            "-Wall" "-Wextra" "-Werror" "-fPIC" sh-flag "-Iext/ml"))
                                                               (append rt-id-flags
                                                                       (list "ext/ml/rt_dw_stream.c" leaves-o "-o" rt-so "-pthread" "-ldl" "-lm")))))
                                       nil nil))))
@@ -306,9 +308,10 @@
                           (run-step! "build rt_dw_stream whitebox probe"
                                      (append cc-cmd
                                              (append eff-cf
-                                                     (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                                           "-Wall" "-Wextra" "-Werror" "-Iext/ml" wb-c leaves-o
-                                                           "-o" wb-bin "-pthread" "-ldl" "-lm")))
+                                                     (append ptx-cppf
+                                                             (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                                                   "-Wall" "-Wextra" "-Werror" "-Iext/ml" wb-c leaves-o
+                                                                   "-o" wb-bin "-pthread" "-ldl" "-lm"))))
                                      nil nil)))
              (ok-wbr (and ok-wbc
                           (run-step! "run rt_dw_stream whitebox probe" (list wb-bin) nil t))))
@@ -333,7 +336,11 @@
               (progn (print-err "[FAIL] m15_dw_stream_ffi_test: RT_DW_REQUIRE_CUDA=1 but alien compiler binary not found") 1)
               (progn (print "[SKIP] m15_dw_stream_ffi_test: alien compiler binary not found") 0))
             (let ((ok (sh/with-temp-dir "alien_m15_dw_stream_"
-                                        (lambda (tmp) (run-dw-stream-suite! cc-cmd cflags alien tmp)))))
+                                        (lambda (tmp)
+                                          (let ((ptx-dir (ch/emit-ptx-overlays! tmp (list "dw-stream"))))
+                                            (if (null ptx-dir)
+                                              nil
+                                              (run-dw-stream-suite! cc-cmd cflags alien tmp ptx-dir)))))))
               (if ok
                 (progn (print "M15_DW_STREAM_FFI_OK") 0)
                 1)))))))))

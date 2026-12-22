@@ -1,0 +1,309 @@
+;;; ext/ml/kernels/emit_dw_stream.aln -- Pure-Alien GIR emitter for ext/ml/rt_dw_stream_ptx.h.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits PTX 7.8 sm_80 module
+;;; dw_stream_ptx[] containing dw_stream_dense_preproc_bf16, dw_stream_jagged_hash_mod, and
+;;; dw_stream_uhm_trunc_pad with exact C-ABI parameter lists and bit-exact FP64 log1p/Murmur3 math.
+
+(module emit_dw_stream
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (import emit_p1b_util :as pu)
+  (export dw-stream-kernels emit-dw-stream-ptx-result emit-dw-stream-ptx emit-dw-stream-ptx-header)
+
+  ;; Builds slice parameter pair (ptr: u64, count: i64).
+  (def- slice-params ((nm str)) -> (list any)
+    (list (cg/cparam-ptr nm) (cg/cparam-scalar (cat nm "_n") 'i64)))
+
+  ;; Emits x-only grid guard and 256-thread linear index (a0 = idx, a1 = stride) setup.
+  (def- dw-grid-prologue () -> (list any)
+    (list
+      (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-or (cg/c-coord 'bid-y) (cg/c-coord 'bid-z)) (cg/c-lit 'u32 0))
+        (list (cg/c-return))
+        nil)
+      (cg/c-let "a0" 'u64 (cg/c-cast 'u64 'u32
+                                     (cg/c-binop 'u32 'add
+                                                 (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (cg/c-lit 'u32 8))
+                                                 (cg/c-coord 'tid-x))))
+      (cg/c-let "a1" 'u64 (cg/c-cast 'u64 'u32
+                                     (cg/c-binop 'u32 'shl (cg/c-coord 'gdim-x) (cg/c-lit 'u32 8))))))
+
+  ;; Emits the exact FP64 atanh-series log1p(f0) -> f0 computation matching dw_log1p bit-for-bit.
+  (def- emit-dw-log1p () -> (list any)
+    (let ((f0 (cg/c-var 'f32 "f0"))
+          (d0 (cg/c-var 'f64 "d0"))
+          (d1 (cg/c-var 'f64 "d1"))
+          (d2 (cg/c-var 'f64 "d2"))
+          (d3 (cg/c-var 'f64 "d3"))
+          (d4 (cg/c-var 'f64 "d4"))
+          (e (cg/c-var 'i32 "e"))
+          (b64 (cg/c-var 'u64 "b64")))
+      (list
+        (cg/c-if (cg/c-unop 'bool 'not (cg/c-testp-finite f0))
+          (list (cg/c-set "f0" 'f32 (cg/c-lit 'f32 0.0)))
+          nil)
+        (cg/c-set "f0" 'f32 (cg/c-binop 'f32 'max f0 (cg/c-lit 'f32 0.0)))
+        (cg/c-set "f0" 'f32 (cg/c-binop 'f32 'min f0 (pu/f32-bits 1232348160)))
+        (cg/c-set "d0" 'f64 (cg/c-cast 'f64 'f32 f0))
+        (cg/c-set "e" 'i32 (cg/c-lit 'i32 0))
+        (cg/c-if (cg/c-cmp 'lt 'f64 d0 (pu/f64-bits 1071644672 0))
+          (list
+            (cg/c-set "d1" 'f64 (cg/c-binop 'f64 'add d0 (pu/f64-bits 1073741824 0)))
+            (cg/c-set "d2" 'f64 (cg/c-binop 'f64 'div d0 d1)))
+          (list
+            (cg/c-set "d1" 'f64 (cg/c-binop 'f64 'add d0 (pu/f64-bits 1072693248 0)))
+            (cg/c-set "b64" 'u64 (cg/c-bitcast 'u64 'f64 d1))
+            (cg/c-set "e" 'i32 (cg/c-binop 'i32 'sub
+                                           (cg/c-cast 'i32 'u64 (cg/c-binop 'u64 'shr b64 (cg/c-lit 'u32 52)))
+                                           (cg/c-lit 'i32 1023)))
+            (cg/c-set "b64" 'u64 (cg/c-binop 'u64 'bit-or
+                                             (cg/c-binop 'u64 'bit-and b64 (pu/u64-const 1048575 4294967295))
+                                             (pu/u64-const 1072693248 0)))
+            (cg/c-set "d0" 'f64 (cg/c-bitcast 'f64 'u64 b64))
+            (cg/c-if (cg/c-cmp 'gt 'f64 d0 (pu/f64-bits 1073127582 1719614413))
+              (list
+                (cg/c-set "d0" 'f64 (cg/c-binop 'f64 'mul d0 (pu/f64-bits 1071644672 0)))
+                (cg/c-set "e" 'i32 (cg/c-binop 'i32 'add e (cg/c-lit 'i32 1))))
+              nil)
+            (cg/c-set "d1" 'f64 (cg/c-binop 'f64 'sub d0 (pu/f64-bits 1072693248 0)))
+            (cg/c-set "d2" 'f64 (cg/c-binop 'f64 'add d0 (pu/f64-bits 1072693248 0)))
+            (cg/c-set "d2" 'f64 (cg/c-binop 'f64 'div d1 d2))))
+        (cg/c-set "d3" 'f64 (cg/c-binop 'f64 'mul d2 d2))
+        (cg/c-set "d4" 'f64 (pu/f64-bits 1068167814 3164712744))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1068375582 505290270)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1068568849 286331153)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1068740923 324193108)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1068975569 1952257862)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1069314503 477218588)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1069697316 2454267026)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1070176665 2576980378)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1070945621 1431655765)))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 d4 d3 (pu/f64-bits 1072693248 0)))
+        (cg/c-set "d2" 'f64 (cg/c-binop 'f64 'mul d2 (pu/f64-bits 1073741824 0)))
+        (cg/c-set "d4" 'f64 (cg/c-binop 'f64 'mul d2 d4))
+        (cg/c-set "d4" 'f64 (cg/c-fma 'f64 (cg/c-cast 'f64 'i32 e) (pu/f64-bits 1072064066 4277811695) d4))
+        (cg/c-set "f0" 'f32 (cg/c-cast 'f32 'f64 d4)))))
+
+  ;; Builds dw_stream_dense_preproc_bf16: 4-wide vectorized dense impute + log1p + z-score + clamp + bf16 store.
+  (def- k-dw-dense-preproc () -> any
+    (let ((a0 (cg/c-var 'u64 "a0"))
+          (a1 (cg/c-var 'u64 "a1"))
+          (nlim (cg/c-var 'i64 "nlim"))
+          (nlim-u (cg/c-var 'u64 "nlim_u"))
+          (mn (cg/c-var 'i64 "mean_n"))
+          (mn-u (cg/c-var 'u64 "mn_u"))
+          (rem (cg/c-var 'u64 "rem"))
+          (cnt (cg/c-var 'u64 "cnt"))
+          (full4 (cg/c-var 'bool "full4"))
+          (xp (cg/c-var 'u64 "xp"))
+          (lane (cg/c-var 'u64 "lane"))
+          (idx (cg/c-var 'u64 "idx"))
+          (f0 (cg/c-var 'f32 "f0")))
+      (cg/make-cabikernel
+        "dw_stream_dense_preproc_bf16"
+        (append (slice-params "x") (slice-params "mean") (slice-params "inv")
+                (slice-params "out") (list (cg/cparam-ptr "fault")))
+        256 nil nil
+        (append
+          (dw-grid-prologue)
+          (list
+            (cg/c-let "nlim" 'i64 (cg/c-binop 'i64 'min (cg/c-var 'i64 "x_n") (cg/c-var 'i64 "out_n")))
+            (cg/c-if (cg/c-binop 'bool 'bit-or
+                                 (cg/c-cmp 'ne 'i64 mn (cg/c-var 'i64 "inv_n"))
+                                 (cg/c-cmp 'le 'i64 mn (cg/c-lit 'i64 0)))
+              (list (cg/c-return))
+              nil)
+            (cg/c-if (cg/c-cmp 'le 'i64 nlim (cg/c-lit 'i64 0)) (list (cg/c-return)) nil)
+            (cg/c-let "nlim_u" 'u64 (cg/c-cast 'u64 'i64 nlim))
+            (cg/c-let "mn_u" 'u64 (cg/c-cast 'u64 'i64 mn))
+            (cg/c-set "a0" 'u64 (cg/c-binop 'u64 'shl a0 (cg/c-lit 'u32 2)))
+            (cg/c-set "a1" 'u64 (cg/c-binop 'u64 'shl a1 (cg/c-lit 'u32 2)))
+            (cg/c-let "x0" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "x1" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "x2" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "x3" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "f0" 'f32 (cg/c-lit 'f32 0.0))
+            (cg/c-let "d0" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "d1" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "d2" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "d3" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "d4" 'f64 (cg/c-lit 'f64 0.0))
+            (cg/c-let "e" 'i32 (cg/c-lit 'i32 0))
+            (cg/c-let "b64" 'u64 (cg/c-lit 'u64 0))
+            (cg/c-while (cg/c-cmp 'lt 'u64 a0 nlim-u)
+              (list
+                (cg/c-let "rem" 'u64 (cg/c-binop 'u64 'sub nlim-u a0))
+                (cg/c-let "full4" 'bool (cg/c-cmp 'ge 'u64 rem (cg/c-lit 'u64 4)))
+                (cg/c-let "cnt" 'u64 (cg/c-binop 'u64 'min rem (cg/c-lit 'u64 4)))
+                (cg/c-let "xp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "x") (cg/c-binop 'u64 'shl a0 (cg/c-lit 'u32 2))))
+                (cg/c-pred-ldv full4 'global 'f32 4 (list "x0" "x1" "x2" "x3") xp)
+                (cg/c-for "lane" 'u64 (cg/c-lit 'u64 0) cnt (cg/c-lit 'u64 1)
+                  (append
+                    (list
+                      (cg/c-let "idx" 'u64 (cg/c-binop 'u64 'add a0 lane))
+                      (cg/c-if full4
+                        (list
+                          (cg/c-set "f0" 'f32 (cg/c-var 'f32 "x0"))
+                          (cg/c-if (cg/c-cmp 'eq 'u64 lane (cg/c-lit 'u64 1))
+                            (list (cg/c-set "f0" 'f32 (cg/c-var 'f32 "x1"))) nil)
+                          (cg/c-if (cg/c-cmp 'eq 'u64 lane (cg/c-lit 'u64 2))
+                            (list (cg/c-set "f0" 'f32 (cg/c-var 'f32 "x2"))) nil)
+                          (cg/c-if (cg/c-cmp 'eq 'u64 lane (cg/c-lit 'u64 3))
+                            (list (cg/c-set "f0" 'f32 (cg/c-var 'f32 "x3"))) nil))
+                        (list (cg/c-set "f0" 'f32 (cg/c-ld 'f32 'global xp)))))
+                    (emit-dw-log1p)
+                    (list
+                      (cg/c-let "colb" 'u64 (cg/c-binop 'u64 'shl (cg/c-binop 'u64 'rem idx mn-u) (cg/c-lit 'u32 2)))
+                      (cg/c-let "mf" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (cg/c-var 'u64 "mean") (cg/c-var 'u64 "colb"))))
+                      (cg/c-let "iv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add (cg/c-var 'u64 "inv") (cg/c-var 'u64 "colb"))))
+                      (cg/c-set "f0" 'f32 (cg/c-binop 'f32 'mul (cg/c-binop 'f32 'sub f0 (cg/c-var 'f32 "mf")) (cg/c-var 'f32 "iv")))
+                      (cg/c-set "f0" 'f32 (cg/c-binop 'f32 'max f0 (pu/f32-bits 3240099840)))
+                      (cg/c-set "f0" 'f32 (cg/c-binop 'f32 'min f0 (pu/f32-bits 1092616192)))
+                      (cg/c-st 'global 'u16
+                               (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-binop 'u64 'shl idx (cg/c-lit 'u32 1)))
+                               (cg/c-f32-to-bf16 f0))
+                      (cg/c-set "xp" 'u64 (cg/c-ptr-add xp (cg/c-lit 'u64 4))))))
+                (cg/c-set "a0" 'u64 (cg/c-binop 'u64 'add a0 a1)))))))))
+
+  ;; Builds dw_stream_jagged_hash_mod: binary-searches bag offsets and Murmur3-finalizes IDs mod rows[table].
+  (def- k-dw-jagged-hash () -> any
+    (let ((a0 (cg/c-var 'u64 "a0"))
+          (a1 (cg/c-var 'u64 "a1"))
+          (nlim (cg/c-var 'i64 "nlim"))
+          (nlim-u (cg/c-var 'u64 "nlim_u"))
+          (nbag (cg/c-var 'u64 "nbag"))
+          (is-wide (cg/c-var 'bool "is_wide"))
+          (lo (cg/c-var 'u64 "lo"))
+          (hi (cg/c-var 'u64 "hi"))
+          (mid (cg/c-var 'u64 "mid"))
+          (m1 (cg/c-var 'u64 "m1"))
+          (ov (cg/c-var 'u64 "ov"))
+          (h (cg/c-var 'u64 "h")))
+      (cg/make-cabikernel
+        "dw_stream_jagged_hash_mod"
+        (append (slice-params "ids") (slice-params "offs") (slice-params "rows") (slice-params "out")
+                (list (cg/cparam-scalar "batch" 'i64) (cg/cparam-scalar "seed" 'u64)
+                      (cg/cparam-scalar "wide" 'u32) (cg/cparam-ptr "fault")))
+        256 nil nil
+        (append
+          (dw-grid-prologue)
+          (list
+            (cg/c-let "nlim" 'i64 (cg/c-binop 'i64 'min (cg/c-var 'i64 "ids_n") (cg/c-var 'i64 "out_n")))
+            (cg/c-if (cg/c-cmp 'le 'i64 nlim (cg/c-lit 'i64 0)) (list (cg/c-return)) nil)
+            (cg/c-let "nlim_u" 'u64 (cg/c-cast 'u64 'i64 nlim))
+            (cg/c-let "nbag" 'u64 (cg/c-cast 'u64 'i64 (cg/c-binop 'i64 'sub (cg/c-var 'i64 "offs_n") (cg/c-lit 'i64 1))))
+            (cg/c-let "batch_u" 'u64 (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "batch")))
+            (cg/c-let "is_wide" 'bool (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "wide") (cg/c-lit 'u32 0)))
+            (cg/c-while (cg/c-cmp 'lt 'u64 a0 nlim-u)
+              (list
+                (cg/c-let "lo" 'u64 (cg/c-lit 'u64 0))
+                (cg/c-let "hi" 'u64 nbag)
+                (cg/c-while (cg/c-cmp 'lt 'u64 lo hi)
+                  (list
+                    (cg/c-let "mid" 'u64 (cg/c-binop 'u64 'shr (cg/c-binop 'u64 'add lo hi) (cg/c-lit 'u32 1)))
+                    (cg/c-let "m1" 'u64 (cg/c-binop 'u64 'add mid (cg/c-lit 'u64 1)))
+                    (cg/c-let "ov" 'u64 (cg/c-lit 'u64 0))
+                    (cg/c-if is-wide
+                      (list (cg/c-set "ov" 'u64 (cg/c-ld 'u64 'global
+                                                         (cg/c-ptr-add (cg/c-var 'u64 "offs")
+                                                                       (cg/c-binop 'u64 'shl m1 (cg/c-lit 'u32 3))))))
+                      (list (cg/c-set "ov" 'u64 (cg/c-cast 'u64 'u32
+                                                           (cg/c-ld 'u32 'global
+                                                                    (cg/c-ptr-add (cg/c-var 'u64 "offs")
+                                                                                  (cg/c-binop 'u64 'shl m1 (cg/c-lit 'u32 2))))))))
+                    (cg/c-if (cg/c-cmp 'le 'u64 ov a0)
+                      (list (cg/c-set "lo" 'u64 m1))
+                      (list (cg/c-set "hi" 'u64 mid)))))
+                (cg/c-let "tbl" 'u64 (cg/c-binop 'u64 'div lo (cg/c-var 'u64 "batch_u")))
+                (cg/c-let "rmod" 'u64 (cg/c-ld 'u64 'global
+                                               (cg/c-ptr-add (cg/c-var 'u64 "rows")
+                                                             (cg/c-binop 'u64 'shl (cg/c-var 'u64 "tbl") (cg/c-lit 'u32 3)))))
+                (cg/c-let "off8" 'u64 (cg/c-binop 'u64 'shl a0 (cg/c-lit 'u32 3)))
+                (cg/c-let "h" 'u64 (cg/c-binop 'u64 'bit-xor
+                                               (cg/c-ld 'u64 'global (cg/c-ptr-add (cg/c-var 'u64 "ids") (cg/c-var 'u64 "off8")))
+                                               (cg/c-var 'u64 "seed")))
+                (cg/c-set "h" 'u64 (cg/c-binop 'u64 'bit-xor h (cg/c-binop 'u64 'shr h (cg/c-lit 'u32 33))))
+                (cg/c-set "h" 'u64 (cg/c-binop 'u64 'mul h (pu/u64-const 4283543511 3981806797)))
+                (cg/c-set "h" 'u64 (cg/c-binop 'u64 'bit-xor h (cg/c-binop 'u64 'shr h (cg/c-lit 'u32 33))))
+                (cg/c-set "h" 'u64 (cg/c-binop 'u64 'mul h (pu/u64-const 3301882366 444984403)))
+                (cg/c-set "h" 'u64 (cg/c-binop 'u64 'bit-xor h (cg/c-binop 'u64 'shr h (cg/c-lit 'u32 33))))
+                (cg/c-set "h" 'u64 (cg/c-binop 'u64 'rem h (cg/c-var 'u64 "rmod")))
+                (cg/c-st 'global 'u64 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-var 'u64 "off8")) h)
+                (cg/c-set "a0" 'u64 (cg/c-binop 'u64 'add a0 a1)))))))))
+
+  ;; Builds dw_stream_uhm_trunc_pad: tail-truncates each jagged sequence to maxlen and zero-pads right.
+  (def- k-dw-uhm-trunc-pad () -> any
+    (let ((a0 (cg/c-var 'u64 "a0"))
+          (a1 (cg/c-var 'u64 "a1"))
+          (out-n (cg/c-var 'i64 "out_n"))
+          (out-u (cg/c-var 'u64 "out_u"))
+          (ml (cg/c-var 'u64 "ml"))
+          (row (cg/c-var 'u64 "row"))
+          (col (cg/c-var 'u64 "col"))
+          (op (cg/c-var 'u64 "op"))
+          (s0 (cg/c-var 'u64 "s0"))
+          (s1 (cg/c-var 'u64 "s1"))
+          (keep (cg/c-var 'u64 "keep"))
+          (val (cg/c-var 'u64 "val")))
+      (cg/make-cabikernel
+        "dw_stream_uhm_trunc_pad"
+        (append (slice-params "offs") (slice-params "ids") (slice-params "out")
+                (list (cg/cparam-scalar "maxlen" 'i64) (cg/cparam-ptr "fault")))
+        256 nil nil
+        (append
+          (dw-grid-prologue)
+          (list
+            (cg/c-if (cg/c-cmp 'le 'i64 out-n (cg/c-lit 'i64 0)) (list (cg/c-return)) nil)
+            (cg/c-let "out_u" 'u64 (cg/c-cast 'u64 'i64 out-n))
+            (cg/c-let "ml" 'u64 (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "maxlen")))
+            (cg/c-while (cg/c-cmp 'lt 'u64 a0 out-u)
+              (list
+                (cg/c-let "row" 'u64 (cg/c-binop 'u64 'div a0 ml))
+                (cg/c-let "col" 'u64 (cg/c-binop 'u64 'sub a0 (cg/c-binop 'u64 'mul row ml)))
+                (cg/c-let "op" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "offs") (cg/c-binop 'u64 'shl row (cg/c-lit 'u32 3))))
+                (cg/c-let "s0" 'u64 (cg/c-ld 'u64 'global op))
+                (cg/c-let "s1" 'u64 (cg/c-ld 'u64 'global (cg/c-ptr-add op (cg/c-lit 'u64 8))))
+                (cg/c-let "keep" 'u64 (cg/c-binop 'u64 'min (cg/c-binop 'u64 'sub s1 s0) ml))
+                (cg/c-let "src" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "ids")
+                                                   (cg/c-binop 'u64 'shl
+                                                               (cg/c-binop 'u64 'add (cg/c-binop 'u64 'sub s1 keep) col)
+                                                               (cg/c-lit 'u32 3))))
+                (cg/c-let "val" 'u64 (cg/c-lit 'u64 0))
+                (cg/c-pred-ld (cg/c-cmp 'lt 'u64 col keep) "val" 'global 'u64 (cg/c-var 'u64 "src") (cg/c-lit 'u64 0))
+                (cg/c-st 'global 'u64 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-binop 'u64 'shl a0 (cg/c-lit 'u32 3))) val)
+                (cg/c-set "a0" 'u64 (cg/c-binop 'u64 'add a0 a1)))))))))
+
+  ;; Returns all 3 DW stream CabiKernel definitions.
+  (def dw-stream-kernels () -> (list any)
+    (list (k-dw-dense-preproc) (k-dw-jagged-hash) (k-dw-uhm-trunc-pad)))
+
+  ;; Compiles and verifies all 3 DW stream kernels (PTX 7.8 sm_80).
+  (def emit-dw-stream-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module-ver 'sm_80 "7.8" (dw-stream-kernels))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond
+            ((eq (car vr) 'err) vr)
+            ((not (fx= (cdr vr) 3))
+             (cons 'err (cat "expected 3 dw_stream entries, got " (str (cdr vr)))))
+            (t r))))))
+
+  ;; Emits the verified PTX 7.8 sm_80 module string for dw_stream_ptx[].
+  (def emit-dw-stream-ptx () -> str
+    (let ((r (emit-dw-stream-ptx-result)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (cat "emit-dw-stream-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the C11 overlay header defining static const char dw_stream_ptx[].
+  (def emit-dw-stream-ptx-header () -> str
+    (let* ((ptx (emit-dw-stream-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 2048)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_dw_stream.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_DW_STREAM_PTX_GEN_H\n"
+                   "#define ALIEN_ML_RT_DW_STREAM_PTX_GEN_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "dw_stream_ptx" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_DW_STREAM_PTX_GEN_H */\n")))
+      (strbuf-to-str sb3))))

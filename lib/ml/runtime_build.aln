@@ -384,7 +384,8 @@
                      (let* ((argv (if (or (fx= (len only) 0) (equal only "all"))
                                     (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir)
                                     (list (str ar) "--lib-dir" lib-dir emit-script "--out-dir" ptx-dir "--only" only)))
-                            (res (sh/exec-env (list (cons "TMPDIR" ptx-dir)) argv ""))
+                            (res (sh/exec-env (list (cons "TMPDIR" ptx-dir) (cons "ALIEN_RUN" (str ar))
+                                                  (cons "ALIEN_LIB_DIR" lib-dir)) argv ""))
                             (need-spv (or (equal only "vulkan-spirv") (equal only "shaders")
                                           (equal only "ptx-spirv") (equal only "all") (fx= (len only) 0))))
                        (cond

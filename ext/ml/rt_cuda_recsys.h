@@ -19,7 +19,6 @@
 
 /* Pure-Alien PTX emitted into build-time overlay rt_cuda_recsys_ptx.h
  * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_recsys*.aln). */
-#define RT_TBE_D64_PTX_PREAMBLE ".version 7.0\n.target sm_80\n.address_size 64\n"
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_recsys_ptx.h"
 #endif
@@ -38,7 +37,11 @@ static bool rt_cuda_ensure_recsys_mod(RtState *st, char *errcode, char *errbuf, 
 #else
     CUmodule mod = NULL;
     const size_t scalar_len = sizeof(RT_CUDA_RECSYS_PTX) - 1;
-    const size_t preamble_len = sizeof(RT_TBE_D64_PTX_PREAMBLE) - 1;
+    size_t preamble_len = 0;
+    int nl_seen = 0;
+    while (preamble_len + 1 < sizeof(RT_CUDA_TBE_D64_PTX) && nl_seen < 3) {
+        if (RT_CUDA_TBE_D64_PTX[preamble_len++] == '\n') nl_seen++;
+    }
     const size_t vec_len = sizeof(RT_CUDA_TBE_D64_PTX) - preamble_len;
     char *ptx = malloc(scalar_len + vec_len);
     if (!ptx) {
