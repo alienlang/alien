@@ -176,7 +176,7 @@ theorem ssh_meta_new_hygiene :
     unfold ssh_checked_ssh_meta_new_typed; exact i64Len_make 12 (-1) (by omega)
   have href : ∀ j : Int, 0 ≤ j → j < 12 → aI64VecRefTyped ssh_checked_ssh_meta_new_typed j = -1 := by
     intro j hj0 hj1; unfold ssh_checked_ssh_meta_new_typed
-    exact i64Ref_make 12 (-1) j (by omega) hj0 hj1
+    rw [i64Ref_make 12 (-1) j (by omega) hj0 hj1]
   refine ⟨hlen, ?_, href⟩
   unfold ssh_checked_ssh_meta_rc_typed
   simp only [hlen, show ¬ ((12 : Int) < 12) by omega, ↓reduceDIte]
@@ -300,7 +300,7 @@ theorem ssh_terrapin_strict_kex_rejects_disallowed
                simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega,
              show ¬ (ssh_checked_read_u32_be_typed buf pos - ssh_checked_get_u8_typed buf (pos + 4) - 1 < 1) by omega,
              h_strict, h_bad_mt, Bool.not_false]
-  exact meta_fail_rc_new (-7) (by omega)
+  rw [meta_fail_rc_new (-7) (by omega)]
 
 /-- Universal RFC 4253 s6 oversize binary packet rejection:
     any packet with `packet_length > max_pkt` is rejected with `-3`. -/
@@ -454,7 +454,7 @@ theorem ssh_packet_framing_rejects_bad_padding
                   (decide (ssh_checked_get_u8_typed buf (pos + 4) ≥ ssh_checked_read_u32_be_typed buf pos))) = true := by
       simp only [Bool.or_eq_true, decide_eq_true_eq]; exact h1
     simp only [hcond, ↓reduceDIte]
-    exact meta_fail_rc_new (-6) (by omega)
+    rw [meta_fail_rc_new (-6) (by omega)]
   · have hcond : ((decide (ssh_checked_get_u8_typed buf (pos + 4) < 4)) ||
                   (decide (ssh_checked_get_u8_typed buf (pos + 4) ≥ ssh_checked_read_u32_be_typed buf pos))) = false := by
       simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
@@ -465,7 +465,7 @@ theorem ssh_packet_framing_rejects_bad_padding
       · exact hp
     simp only [hcond, Bool.false_eq_true, ↓reduceDIte]
     rw [dite_eq_left hpay]
-    exact meta_fail_rc_new (-6) (by omega)
+    rw [meta_fail_rc_new (-6) (by omega)]
 
 /-- Universal RFC 4253 s4.2 truncated banner consistency (including CR/LF split at EOF):
     1. Reaching `i >= end_v` before 255 bytes (`i - pos < 255`) with no illegal byte universally
@@ -660,7 +660,7 @@ theorem ssh_pubkey_accepts_ssh_rsa_rejects_rsa_sha2
              show ¬ ((12 : Int) < 12) by omega, hne, hrd, show ¬ (n < 0) by omega,
              h2 (pos + 4) hm, show ¬ ((-12 : Int) = 1) by omega,
              show ¬ ((-12 : Int) = 2) by omega, show ¬ ((-12 : Int) = 3) by omega]
-  exact meta_fail_rc_new (-12) (by omega)
+  rw [meta_fail_rc_new (-12) (by omega)]
 
 /-- Universal RFC 8332 s3 signature algorithm classifier soundness:
     `"rsa-sha2-256"` and `"rsa-sha2-512"` signatures are accepted unconditionally,
