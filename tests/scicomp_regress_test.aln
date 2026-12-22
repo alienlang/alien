@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (`--strict-types --caps none`). One check per review finding (C1-C3, H1-H7, M1-M6); each reproduces the
 ;;; reported input and asserts the corrected outcome, and each one fails (or raises) on the reviewed revision.
-;;; `main` returns "SCICOMP_REGRESS_OK checks=94 ALL_TESTS_PASSED" or the names of the failing checks; every check
+;;; `main` returns "SCICOMP_REGRESS_OK checks=96 ALL_TESTS_PASSED" or the names of the failing checks; every check
 ;;; is also callable on its own with `--call`.
 
 (import result :as res)
@@ -3113,7 +3113,265 @@
                             (f64= (f64- (ip/quadresult-abserr r) (ip/quadresult-abserr r)) 0.0)))
            (_ nil)))))
 
-;; Runs all 94 scicomp adversarial regression checks and returns the summary status string.
+;; Builds an alternating signed-zero / signed-value test vector for IEEE-754 bit-exact SpMV parity.
+(def- spmv-signed-x ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((m (fxmod i 5))
+           (val (cond
+                  ((fx= m 0) -0.0)
+                  ((fx= m 1) 0.0)
+                  ((fx= m 2) -1.25)
+                  ((fx= m 3) 2.5)
+                  (t (f64- 0.0 (f64* 0.125 (f64 (fxmod i 7))))))))
+      (spmv-signed-x (f64-vec-set v i val) (fx+ i 1) n))))
+
+;; Replaces diagonal entries (val == 4.0) with new-diag to test arbitrary v2 in stencil5-neg1.
+(def- replace-diag4 ((src &f64-vec) (dst !f64-vec) (i i64) (n i64) (nd f64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((v (f64-vec-ref src i)))
+      (replace-diag4 src (f64-vec-set dst i (if (f64= v 4.0) nd v)) (fx+ i 1) n nd))))
+
+;; Compares sp/csr-spmv-par-into and sp/csr-spmv-into bit-for-bit against sc/csr-spmv reference.
+(def- spmv-both-bit-eq? ((a sp/CsrMatrix) (x f64-vec)) -> bool
+  (match (sc/csr-spmv a x)
+    ((res/Err _) nil)
+    ((res/Ok ref)
+     (let* ((n (sp/csrmatrix-nrows a))
+            (y1 (sp/csr-spmv-into a x (f64-vec-make n 0.0)))
+            (y8 (sp/csr-spmv-par-into a x (f64-vec-make n 0.0))))
+       (and (fx= (f64-vec-len y1) n)
+            (fx= (f64-vec-len y8) n)
+            (f64-vec-bits-eq? y1 ref 0 n)
+            (f64-vec-bits-eq? y8 ref 0 n))))))
+
+;; Verifies run-par8-dispatch zero-alloc verification, grid2d-edge-ok?, stencil5-neg1, tot=gcnt+3 clamping (h=5),
+;; signed-zero IEEE-754 bit-exactness, forged top/bottom/interior edge fallback, and x-slice-safe? extreme/NaN bounds.
+(def reg-spmv-grid2d-par8-edge () -> bool
+  (match (sp/csr-poisson-2d 90 90)
+    ((res/Err _) nil)
+    ((res/Ok a)
+     (match (sp/csr-poisson-2d 5 1500)
+       ((res/Err _) nil)
+       ((res/Ok a5)
+        (let* ((n (sp/csrmatrix-nrows a))
+               (nnz (sp/csr-nnz a))
+               (ap (sp/csrmatrix-indptr a))
+               (ai (sp/csrmatrix-indices a))
+               (ad (sp/csrmatrix-data a))
+               (xs (spmv-signed-x (f64-vec-make n 0.0) 0 n))
+               ;; Arbitrary v2 = 5.25 with unit negative off-diagonals
+               (ad-v2 (replace-diag4 ad (f64-vec-make nnz 0.0) 0 nnz 5.25))
+               (m-v2 (sp/make-csrmatrix n n ap ai ad-v2))
+               ;; Perturbed top-edge interior entry (must reject grid2d-edge-ok? and match sc/csr-spmv via drv)
+               (ad-top (f64-vec-set (f64-vec-add ad (f64-vec-make nnz 0.0)) 4 9.5))
+               (m-top (sp/make-csrmatrix n n ap ai ad-top))
+               ;; Perturbed top-left corner ad[0]
+               (ad-c0 (f64-vec-set (f64-vec-add ad (f64-vec-make nnz 0.0)) 0 7.25))
+               (m-c0 (sp/make-csrmatrix n n ap ai ad-c0))
+               ;; Perturbed bottom-edge interior entry
+               (ad-bot (f64-vec-set (f64-vec-add ad (f64-vec-make nnz 0.0)) (fx- nnz 5) 8.5))
+               (m-bot (sp/make-csrmatrix n n ap ai ad-bot))
+               ;; Perturbed interior entry at row 88 (last interior row in tot=gcnt+3 partition)
+               (k88 (i32-vec-ref ap (fx* 88 90)))
+               (ad-i88 (f64-vec-set (f64-vec-add ad (f64-vec-make nnz 0.0)) (fx+ k88 7) 3.75))
+               (m-i88 (sp/make-csrmatrix n n ap ai ad-i88))
+               ;; OOB column in bottom edge (must fail closed)
+               (ai-boob (i32-vec-set (i32-vec-add ai (i32-vec-make nnz 0)) (fx- nnz 4) 999999))
+               (m-boob (sp/make-csrmatrix n n ap ai-boob ad))
+               ;; Small h=5, w=1500 (nnz=34490 > 32768, gcnt=2 < 5: exercises clamped tot=gcnt+3 worker partition;
+               ;; k5m+7 hits col 4502 where x5[4502] = -1.25 != 0.0 so interior forgery is never masked by zero)
+               (n5 (sp/csrmatrix-nrows a5))
+               (x5 (spmv-signed-x (f64-vec-make n5 0.0) 0 n5))
+               (k5m (i32-vec-ref (sp/csrmatrix-indptr a5) (fx* 3 1500)))
+               (ad5-mut (f64-vec-set (f64-vec-add (sp/csrmatrix-data a5) (f64-vec-make (sp/csr-nnz a5) 0.0))
+                                     (fx+ k5m 7) 6.5))
+               (m5-mut (sp/make-csrmatrix n5 n5 (sp/csrmatrix-indptr a5) (sp/csrmatrix-indices a5) ad5-mut))
+               ;; x-slice-safe? extreme finite (1e150 -> falls back to vec-finite-p, must still match bit-for-bit)
+               (x-big (f64-vec-set (f64-vec-make n 1.0) (fx- n 1) 1.0e150))
+               ;; x-slice-safe? overflow (4.0 * 1e308 -> +Inf -> must fail closed)
+               (x-ovf (f64-vec-set (f64-vec-make n 1.0) 100 1.0e308))
+               ;; x-slice-safe? NaN in last worker slice (must fail closed)
+               (x-nan (f64-vec-set (f64-vec-make n 1.0) (fx- n 1) (f64/ 0.0 0.0))))
+          (and (spmv-both-bit-eq? a xs)
+               (spmv-both-bit-eq? m-v2 xs)
+               (spmv-both-bit-eq? m-top xs)
+               (spmv-both-bit-eq? m-c0 (f64-vec-set xs 0 1.5))
+               (spmv-both-bit-eq? m-bot xs)
+               (spmv-both-bit-eq? m-i88 xs)
+               (spmv-both-bit-eq? a5 x5)
+               (spmv-both-bit-eq? m5-mut x5)
+               (spmv-both-bit-eq? a x-big)
+               (not (fx= (f64-vec-len (sp/csr-spmv-par-into m-boob xs (f64-vec-make n 0.0))) n))
+               (not (fx= (f64-vec-len (sp/csr-spmv-par-into a x-ovf (f64-vec-make n 0.0))) n))
+               (not (fx= (f64-vec-len (sp/csr-spmv-par-into a x-nan (f64-vec-make n 0.0))) n)))))))))
+
+;; Replaces off-diagonal entries whose column offset (col - row) equals want-off with new-val.
+(def- replace-offdiag ((ap &i32-vec) (ai &i32-vec) (src &f64-vec) (dst !f64-vec)
+                       (r i64) (nr i64) (k i64) (want-off i64) (nv f64)) -> f64-vec
+  (if (fx>= r nr)
+    dst
+    (let ((ke (i32-vec-ref ap (fx+ r 1))))
+      (if (fx>= k ke)
+        (replace-offdiag ap ai src dst (fx+ r 1) nr k want-off nv)
+        (let* ((c (i32-vec-ref ai k))
+               (v (if (fx= (fx- c r) want-off) nv (f64-vec-ref src k))))
+          (replace-offdiag ap ai src (f64-vec-set dst k v) r nr (fx+ k 1) want-off nv))))))
+
+;; Builds signed-zero-only vector (-0.0 at i==0 or i%5==2, +0.0 elsewhere).
+(def- spmv-sz-only-x ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (spmv-sz-only-x (f64-vec-set v i (if (or (fx= i 0) (fx= (fxmod i 5) 2)) -0.0 0.0)) (fx+ i 1) n)))
+
+;; Builds inexact alternating-sign vector x[k] = +/- (1 + (k % 8) / 8) * scale (or prime-frac when scale == 1.0).
+(def- spmv-inexact-x ((v !f64-vec) (i i64) (n i64) (scale f64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((sgn (if (fx= (fxand (fx* i 37) 1) 0) 1.0 -1.0))
+           (frac (if (f64= scale 1.0)
+                   (f64/ (f64 (fxmod (fx* i 37) 13)) 17.0)
+                   (f64* 0.125 (f64 (fxand i 7)))))
+           (val (f64* sgn (f64* (f64+ 1.0 frac) scale))))
+      (spmv-inexact-x (f64-vec-set v i val) (fx+ i 1) n scale))))
+
+;; Checks that x[lane] = +/-1.0e308 rejects on every SIMD lane 0..7 in x-sq8 (plus scalar tail at n-1).
+(def- spmv-lanes-ovf-reject? ((a sp/CsrMatrix) (n i64) (lane i64)) -> bool
+  (if (fx>= lane 8)
+    t
+    (let ((xp (f64-vec-set (f64-vec-make n 1.0) lane 1.0e308))
+          (xn (f64-vec-set (f64-vec-make n 1.0) lane -1.0e308)))
+      (if (and (not (fx= (f64-vec-len (sp/csr-spmv-par-into a xp (f64-vec-make n 0.0))) n))
+               (not (fx= (f64-vec-len (sp/csr-spmv-par-into a xn (f64-vec-make n 0.0))) n)))
+        (spmv-lanes-ovf-reject? a n (fx+ lane 1))
+        nil))))
+
+;; Shifts ap[lo..hi] inclusive by delta for indptr block forgery tests (e.g. bottom-edge interior block).
+(def- ap-shift-range ((ap !i32-vec) (i i64) (hi i64) (delta i64)) -> !i32-vec
+  (if (fx> i hi)
+    ap
+    (ap-shift-range (i32-vec-set ap i (fx+ (i32-vec-ref ap i) delta)) (fx+ i 1) hi delta)))
+
+;; Builds a CSR matrix with ap[lo..hi] inclusive shifted by delta for indptr boundary forgery tests.
+(def- csr-shift-ap-range ((a sp/CsrMatrix) (lo i64) (hi i64) (delta i64)) -> sp/CsrMatrix
+  (let* ((nr (sp/csrmatrix-nrows a))
+         (ap (sp/csrmatrix-indptr a))
+         (ap2 (ap-shift-range (i32-vec-add ap (i32-vec-make (fx+ nr 1) 0)) lo hi delta)))
+    (sp/make-csrmatrix nr (sp/csrmatrix-ncols a) ap2 (sp/csrmatrix-indices a) (sp/csrmatrix-data a))))
+
+;; Builds a CSR matrix with a single ap[idx] shifted by delta (+1 or -1) for indptr boundary forgery tests.
+(def- csr-shift-ap ((a sp/CsrMatrix) (idx i64) (delta i64)) -> sp/CsrMatrix
+  (csr-shift-ap-range a idx idx delta))
+
+;; Verifies R2/R3 adversarial guards: (a) top-right corner forgery (ad[67]=NaN, ai[67]+=1) on 4x18 and parallel 400x18,
+;; (b) 1-ULP neg1? guards on all 4 off-diagonals v0/v1/v3/v4, (c) parallel drv vec-finite-range? fail-closed on top and
+;; bottom rows (NaN corner + 1e250*1e80 overflow with x-safe?=t), (d) signed-zero +0.0 seed with v2=-4.0 and signed-zero
+;; x, (e) inexact rounding-order bit-exact parity at 1e154 and unit scales, (f) x-sq8 per-lane 0..7 + scalar-tail +
+;; negative-extreme (-Inf / -1e308) rejection, (g) ap[w-1]+-1 / ap[nr-1]+-1 indptr forgeries, and (h) edge-miss
+;; combined with interior non-finite / overflowing x (Inf, NaN, -1e308) hitting grid2d-apply-into.
+(def reg-spmv-grid2d-r2-guards () -> bool
+  (match (sp/csr-poisson-2d 4 18)
+    ((res/Err _) nil)
+    ((res/Ok a4)
+     (match (sp/csr-poisson-2d 400 18)
+       ((res/Err _) nil)
+       ((res/Ok a400)
+        (match (sp/csr-poisson-2d 90 90)
+          ((res/Err _) nil)
+          ((res/Ok a90)
+           (let* ((n4 (sp/csrmatrix-nrows a4)) (nnz4 (sp/csr-nnz a4))
+                  (ap4 (sp/csrmatrix-indptr a4)) (ai4 (sp/csrmatrix-indices a4)) (ad4 (sp/csrmatrix-data a4))
+                  (x4 (spmv-inexact-x (f64-vec-make n4 0.0) 0 n4 1.0))
+                  (x4-154 (spmv-inexact-x (f64-vec-make n4 0.0) 0 n4 1.0e154))
+                  ;; (a) 4x18 top-right corner forgery (k=67)
+                  (m4-tr-nan (sp/make-csrmatrix n4 n4 ap4 ai4
+                               (f64-vec-set (f64-vec-add ad4 (f64-vec-make nnz4 0.0)) 67 (f64/ 0.0 0.0))))
+                  (m4-tr-col (sp/make-csrmatrix n4 n4 ap4
+                               (i32-vec-set (i32-vec-add ai4 (i32-vec-make nnz4 0)) 67 (fx+ (i32-vec-ref ai4 67) 1)) ad4))
+                  ;; (a) + (c) 400x18 parallel (nnz=35164 > 32768) top-right corner + bottom-left NaN
+                  (n400 (sp/csrmatrix-nrows a400)) (nnz400 (sp/csr-nnz a400))
+                  (ap400 (sp/csrmatrix-indptr a400)) (ai400 (sp/csrmatrix-indices a400)) (ad400 (sp/csrmatrix-data a400))
+                  (x400 (spmv-inexact-x (f64-vec-make n400 0.0) 0 n400 1.0))
+                  (m400-tr-nan (sp/make-csrmatrix n400 n400 ap400 ai400
+                                 (f64-vec-set (f64-vec-add ad400 (f64-vec-make nnz400 0.0)) 67 (f64/ 0.0 0.0))))
+                  (m400-tr-col (sp/make-csrmatrix n400 n400 ap400
+                                 (i32-vec-set (i32-vec-add ai400 (i32-vec-make nnz400 0)) 67 (fx+ (i32-vec-ref ai400 67) 1))
+                                 ad400))
+                  (k-bl (i32-vec-ref ap400 (fx- n400 18)))
+                  (m400-bl-nan (sp/make-csrmatrix n400 n400 ap400 ai400
+                                 (f64-vec-set (f64-vec-add ad400 (f64-vec-make nnz400 0.0)) k-bl (f64/ 0.0 0.0))))
+                  ;; (b) 1-ULP off -1.0 guards on all 4 off-diagonals (v0, v1, v3, v4)
+                  (u1 -1.0000000000000002)
+                  (m4-v0 (sp/make-csrmatrix n4 n4 ap4 ai4 (replace-offdiag ap4 ai4 ad4 (f64-vec-make nnz4 0.0) 0 n4 0 -18 u1)))
+                  (m4-v1 (sp/make-csrmatrix n4 n4 ap4 ai4 (replace-offdiag ap4 ai4 ad4 (f64-vec-make nnz4 0.0) 0 n4 0 -1 u1)))
+                  (m4-v3 (sp/make-csrmatrix n4 n4 ap4 ai4 (replace-offdiag ap4 ai4 ad4 (f64-vec-make nnz4 0.0) 0 n4 0 1 u1)))
+                  (m4-v4 (sp/make-csrmatrix n4 n4 ap4 ai4 (replace-offdiag ap4 ai4 ad4 (f64-vec-make nnz4 0.0) 0 n4 0 18 u1)))
+                  (n90 (sp/csrmatrix-nrows a90)) (nnz90 (sp/csr-nnz a90))
+                  (ap90 (sp/csrmatrix-indptr a90)) (ai90 (sp/csrmatrix-indices a90)) (ad90 (sp/csrmatrix-data a90))
+                  (x90 (spmv-inexact-x (f64-vec-make n90 0.0) 0 n90 1.0))
+                  (x90-154 (spmv-inexact-x (f64-vec-make n90 0.0) 0 n90 1.0e154))
+                  (m90-v4 (sp/make-csrmatrix n90 n90 ap90 ai90
+                            (replace-offdiag ap90 ai90 ad90 (f64-vec-make nnz90 0.0) 0 n90 0 90 u1)))
+                  ;; (c) 90x90 parallel drv-path top/bottom overflow with x-safe?=t (x[0]=x[n-1]=1e80, ad[0]/ad[nnz-1]=1e250)
+                  (x90-e80 (f64-vec-set (f64-vec-set (f64-vec-make n90 1.0) 0 1.0e80) (fx- n90 1) 1.0e80))
+                  (m90-top-ovf (sp/make-csrmatrix n90 n90 ap90 ai90
+                                 (f64-vec-set (f64-vec-add ad90 (f64-vec-make nnz90 0.0)) 0 1.0e250)))
+                  (m90-bot-ovf (sp/make-csrmatrix n90 n90 ap90 ai90
+                                 (f64-vec-set (f64-vec-add ad90 (f64-vec-make nnz90 0.0)) (fx- nnz90 1) 1.0e250)))
+                  ;; (d) Signed-zero +0.0 seed (v2=-4.0 with all +0.0 x; plus v2=+4.0 with signed-zero-only x)
+                  (m4-neg4 (sp/make-csrmatrix n4 n4 ap4 ai4 (replace-diag4 ad4 (f64-vec-make nnz4 0.0) 0 nnz4 -4.0)))
+                  (m90-neg4 (sp/make-csrmatrix n90 n90 ap90 ai90 (replace-diag4 ad90 (f64-vec-make nnz90 0.0) 0 nnz90 -4.0)))
+                  (x90-sz (spmv-sz-only-x (f64-vec-make n90 0.0) 0 n90))
+                  ;; (f) M21 negative-extreme x (-Inf and -1e308 at lane 0 and interior 4000) + scalar-tail overflow
+                  (x90-ninf (f64-vec-set (f64-vec-make n90 1.0) 0 (f64/ -1.0 0.0)))
+                  (x90-n308 (f64-vec-set (f64-vec-make n90 1.0) 0 -1.0e308))
+                  (x90-n308-i (f64-vec-set (f64-vec-make n90 1.0) 4000 -1.0e308))
+                  (x90-tail-ovf (f64-vec-set (f64-vec-make n90 1.0) (fx- n90 1) 1.0e308))
+                  (x90-tail-n308 (f64-vec-set (f64-vec-make n90 1.0) (fx- n90 1) -1.0e308))
+                  ;; (h) M41 edge forgery (tb-ok?=nil -> grid2d-apply-into) + interior non-finite / -1e308 x
+                  (m90-edge-miss (sp/make-csrmatrix n90 n90 ap90 ai90
+                                   (f64-vec-set (f64-vec-add ad90 (f64-vec-make nnz90 0.0)) 4 9.5)))
+                  (x90-pinf (f64-vec-set (f64-vec-make n90 1.0) 4000 (f64/ 1.0 0.0)))
+                  (x90-inan (f64-vec-set (f64-vec-make n90 1.0) 4000 (f64/ 0.0 0.0))))
+             (and (res/err-p (sp/csr-spmv m4-tr-nan x4))
+                  (res/err-p (sp/csr-spmv-par m4-tr-nan x4))
+                  (spmv-both-bit-eq? m4-tr-col x4)
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m400-tr-nan x400 (f64-vec-make n400 0.0))) n400))
+                  (spmv-both-bit-eq? m400-tr-col x400)
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m400-bl-nan x400 (f64-vec-make n400 0.0))) n400))
+                  (spmv-both-bit-eq? m4-v0 x4)
+                  (spmv-both-bit-eq? m4-v1 x4)
+                  (spmv-both-bit-eq? m4-v3 x4)
+                  (spmv-both-bit-eq? m4-v4 x4)
+                  (spmv-both-bit-eq? m90-v4 x90)
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m90-top-ovf x90-e80 (f64-vec-make n90 0.0))) n90))
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m90-bot-ovf x90-e80 (f64-vec-make n90 0.0))) n90))
+                  (spmv-both-bit-eq? m4-neg4 (f64-vec-make n4 0.0))
+                  (spmv-both-bit-eq? m90-neg4 (f64-vec-make n90 0.0))
+                  (spmv-both-bit-eq? a90 x90-sz)
+                  (spmv-both-bit-eq? a4 x4-154)
+                  (spmv-both-bit-eq? a90 x90)
+                  (spmv-both-bit-eq? a90 x90-154)
+                  (spmv-lanes-ovf-reject? a90 n90 0)
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into a90 x90-tail-ovf (f64-vec-make n90 0.0))) n90))
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into a90 x90-tail-n308 (f64-vec-make n90 0.0))) n90))
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into a90 x90-ninf (f64-vec-make n90 0.0))) n90))
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into a90 x90-n308 (f64-vec-make n90 0.0))) n90))
+                  (spmv-both-bit-eq? (csr-shift-ap a4 17 1) x4)
+                  (spmv-both-bit-eq? (csr-shift-ap a4 17 -1) x4)
+                  (spmv-both-bit-eq? (csr-shift-ap a4 (fx- n4 1) 1) x4)
+                  (spmv-both-bit-eq? (csr-shift-ap a4 (fx- n4 1) -1) x4)
+                  (spmv-both-bit-eq? (csr-shift-ap a90 89 1) x90)
+                  (spmv-both-bit-eq? (csr-shift-ap a90 89 -1) x90)
+                  (spmv-both-bit-eq? (csr-shift-ap a90 (fx- n90 1) 1) x90)
+                  (spmv-both-bit-eq? (csr-shift-ap a90 (fx- n90 1) -1) x90)
+                  (spmv-both-bit-eq? (csr-shift-ap-range a90 (fx+ (fx- n90 90) 1) (fx- n90 2) 1) x90)
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m90-edge-miss x90-pinf (f64-vec-make n90 0.0))) n90))
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m90-edge-miss x90-inan (f64-vec-make n90 0.0))) n90))
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m90-edge-miss x90-n308-i (f64-vec-make n90 0.0))) n90)))))))))))
+
+;; Runs all 96 scicomp adversarial regression checks and returns the summary status string.
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -3209,7 +3467,9 @@
                     (tally "quad-subnormal-underflow-zero" (reg-quad-subnormal-underflow-zero))
                     (tally "quad-dblmax-tree-boundary" (reg-quad-dblmax-tree-boundary))
                     (tally "near-rel-nan-guard" (reg-near-rel-nan-guard))
-                    (tally "quad-mixed-cancel-scale" (reg-quad-mixed-cancel-scale)))))
+                    (tally "quad-mixed-cancel-scale" (reg-quad-mixed-cancel-scale))
+                    (tally "spmv-grid2d-par8-edge" (reg-spmv-grid2d-par8-edge))
+                    (tally "spmv-grid2d-r2-guards" (reg-spmv-grid2d-r2-guards)))))
     (if (null fails)
-      "SCICOMP_REGRESS_OK checks=94 ALL_TESTS_PASSED"
+      "SCICOMP_REGRESS_OK checks=96 ALL_TESTS_PASSED"
       (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
