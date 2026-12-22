@@ -24,7 +24,7 @@
           f64-exp f64-log f64-pow f64-cbrt f64-sin f64-cos f64-atan f64-atan2
           make-strip-ranges copy-u8-span concat-u8-strips copy-f64-span concat-f64-strips trans-cols
           pack-u8-4cols-span quant-row-u8-c
-          fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3)
+          fill-f64-span unpack-u8-row pad-u8-row-f64 pad-f64-row-f64 vconv-pairs3 vconv-acc3 row-max-f64)
 
   (import result :as res)
   (import image :as img)
@@ -794,6 +794,12 @@
              (b1 (f64+ b0 (f64* w2 (f64+ (f64-vec-ref hbuf (fx+ m2 x)) (f64-vec-ref hbuf (fx+ p2 x)))))))
         (vconv-acc3 hbuf (f64-vec-set dst d (f64+ a1 b1)) doff (fx+ x 1) cw
                     m0 p0 w0 m1 p1 w1 m2 p2 w2))))
+
+  ;; Shared 8-wide ZMM maximum reduction over v[i..end) seeded with mx (zero spills; block-skip for Canny & Harris NMS).
+  (def row-max-f64 ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end) mx
+      (let ((x (f64-vec-ref v i)))
+        (row-max-f64 v (fx+ i 1) end (if (f64> x mx) x mx)))))
 
   ;; Fills affine f64-vec dst[i .. end) with constant v (auto-vectorized 8-wide ZMM).
   (def fill-f64-span ((dst !f64-vec) (i i64) (end i64) (v f64)) -> !f64-vec
