@@ -1134,6 +1134,20 @@
 (def xa-check-jit-export-uniq (mod)
   (let ((_ok (xa-jit-export-uniq-loop (xa-host-export-names-for mod) (xa-cmod-utbl mod)))) mod))
 
+;; Partition `names` into hot JIT/CLI host entrypoints and remaining exports so linear `rt_find_export` hits in O(1);
+;; returns `orig` unchanged when no hot entry is present.
+(def- xa-order-exports-hot-loop (names orig hot rest)
+  (if (null names)
+    (if (null hot) orig (xa-rev-prepend hot (reverse rest)))
+    (let ((nm (car names)))
+      (if (or (equal nm "xa-jit-compile") (equal nm "xa-jit-compile-demand")
+              (equal nm "xa-jit-compile-sandbox") (equal nm "xa-cli-main"))
+        (xa-order-exports-hot-loop (cdr names) orig (cons nm hot) rest)
+        (xa-order-exports-hot-loop (cdr names) orig hot (cons nm rest))))))
+
+;; Reorder `names` with hot JIT/CLI host entrypoints first while preserving the relative order of all other exports.
+(def- xa-order-exports-hot (names) (xa-order-exports-hot-loop names names nil nil))
+
 ;; Emit `(name-ptr, closure-ptr, arity)` triples for `xa_exports_table` without a trailing terminator.
 (def xa-emit-data-exports-body (names mod acc)
   (if (null names)
@@ -1477,7 +1491,7 @@
          (d8b (xa-emit-user-data-prefix mod pool-p))
          (d9a (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
          (d9 (xa-emit-data-lam-owner-xens (xa-cmod-xcmfunord mod) mod nil d9a))
-         (d11 (xa-emit-data-exports-body exps mod (xa-asm d9 (label "xa_exports_table"))))
+         (d11 (xa-emit-data-exports-body (xa-order-exports-hot exps) mod (xa-asm d9 (label "xa_exports_table"))))
          (d12 (cond ((eq btbl-p 'btbl3) (xa-emit-data-btbl3 mod d11))
                     (btbl-p (xa-emit-data-btbl mod d11))
                     (t (xa-emit-exports-term-onto d11)))))
@@ -1610,7 +1624,7 @@
                      (xa-emit-data-fnclos-sel kept-ord mod2 (xa-str-list-to-sb kept-exps (map)) live-m d8b)
                      (xa-emit-data-fnclos-live kept-ord mod2 live-m d8b)))
               (d9 (xa-emit-data-lam-owner-xens (if keep-bt (xa-cmod-xcmfunord mod2) kept-ord) mod2 (if keep-bt nil live-m) d9a))
-              (d11 (xa-emit-data-exports-body kept-exps mod2 (xa-asm d9 (label "xa_exports_table"))))
+              (d11 (xa-emit-data-exports-body (xa-order-exports-hot kept-exps) mod2 (xa-asm d9 (label "xa_exports_table"))))
               (d12 (if keep-bt
                      (->> d11 xa-emit-exports-btbl2-term-onto (xa-emit-data-btbl2-body kept-ord mod2)
                        (xa-emit-data-lam-btbl2-fwd (reverse xdat) mod2 xen-set) xa-emit-btbl2-end-onto)

@@ -1550,13 +1550,16 @@
         (xa-pub-std-name-p nm)
         (xa-air-extra-pub-std-p nm))))
 
-;; Collect non-stdlib user function names as reachability roots for AIR dead-function shaking.
-(def- xa-air-collect-user-roots (names locals acc)
+;; Collect non-stdlib user function names (including user overrides of public stdlib names) as reachability roots.
+(def- xa-air-collect-user-roots (names locals st acc)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
-      (xa-air-collect-user-roots (cdr names) locals
-        (if (xa-air-embedded-std-fn-p nm locals) acc (cons nm acc))))))
+      (xa-air-collect-user-roots (cdr names) locals st
+        (if (and (xa-air-embedded-std-fn-p nm locals)
+                 (not (and (xa-pub-std-name-p nm) (xa-sb-get-val (cat " ?user_std:" nm) st))))
+          acc
+          (cons nm acc))))))
 
 ;; Set bit flags indicating which runtime-to-stdlib hooks (`parse-lisp`, `format-program`, `map-keys`, `eval`/`xa-jit-*`, `pvec`) a
 ;; symbol needs; 64 marks a direct reference to an embedded stdlib function (`xa-std-*`), which needs the stdlib embedded.
@@ -1794,7 +1797,11 @@
              (use-exps (and (not (null exps)) (or has-exp (and force has-expc)))))
         (cond
           ((and (not use-exps) (null force))
-           (xa-air-shake-finish-u mod1 (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) nil) all-std))
+           (let* ((tt (xa-cmod-typtbl mod1))
+                  (st (if (null tt) nil (cadr tt))))
+             (xa-air-shake-finish-u mod1
+               (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) st nil)
+               all-std)))
           ((not use-exps)
            (let* ((names (xa-cmod-xcmfunord mod1))
                   (locals (xa-cmod-xcmlocals mod1))
@@ -2119,10 +2126,14 @@
       (xa-air-ptw-mod-pass fns mod-data)
       (xa-air-wproof-merge-final (xa-air-ptw-mod-pass (car mr) mod-data) origs nil))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes (`on-p`), freestanding `no-sb2-p`, and `no-l-inl-p`.
-(def- xa-air-opt-hl-fns-opts-on-sb (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p no-sb2-p no-l-inl-p)
+;; True when at least one function in `fns` is a non-entry, non-FFI `mod-local` candidate for KD seeding.
+(def- xa-air-opt-kd-any-cand-p (fns) (cond ((null fns) nil) ((xa-air-opt-kd-mod-local-ok-p (car fns)) t) (t (xa-air-opt-kd-any-cand-p (cdr fns)))))
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional `on-p`, freestanding `no-sb2-p`, `no-l-inl-p`, and `no-ipa-p`.
+(def- xa-air-opt-hl-fns-opts-on-sb-ipa (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p no-sb2-p no-l-inl-p no-ipa-p)
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0)) (fns (car wcr)) (data-kinds (cdr wcr))
-         (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data)) (tg (xa-air-opt-par-tag-all fns 0 nil 0)) (n (nth 1 tg))
+         (kd-ctx (if (and (not no-ipa-p) (or (xa-air-opt-par-any-loop-opt-p fns) (xa-air-opt-kd-any-cand-p fns)))
+                   (xa-air-opt-kd-collect-seeds fns mod-data) nil))
+         (tg (xa-air-opt-par-tag-all fns 0 nil 0)) (n (nth 1 tg))
          (rpre (if (or (fx< n min-n) (fx< (nth 2 tg) min-w))
                  (xa-air-opt-hl-fns-loop-sb fns data-kinds kd-ctx nil nil on-p no-sb2-p)
                  (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
@@ -2132,13 +2143,13 @@
                    (if on-p (xa-on-unzip-list xs nil nil) xs))))
          (pre (xa-on-v rpre on-p)) (ev1 (xa-on-e rpre on-p)) (ptw-pre (xa-air-ptw-mod-pass-safe pre mod-data))
          (ev-ptw (if on-p (xa-on-record-ptw-twins pre ptw-pre ev1) nil))
-         (rpost (xa-air-ptw-post-fns-data-opts ptw-pre mod-data on-p no-l-inl-p)))
+         (rpost (xa-air-ptw-post-fns-data-opts-ipa ptw-pre mod-data on-p no-l-inl-p no-ipa-p)))
     (xa-on-ret (xa-on-v rpost on-p) (xa-on-cat ev-ptw (xa-on-e rpost on-p)) on-p)))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p`.
 (def xa-air-opt-hl-fns-opts-on (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p)
-  (xa-air-opt-hl-fns-opts-on-sb fns0 data-kinds0 mod-data min-n min-w on-p nil nil))
-;; Post-PTW module optimization driver with optional opt-notes `on-p` (wrapper over `xa-air-ptw-post-fns-data-opts`).
-(def xa-air-ptw-post-fns-data-on (fns mod-data on-p) (xa-air-ptw-post-fns-data-opts fns mod-data on-p nil))
+  (xa-air-opt-hl-fns-opts-on-sb-ipa fns0 data-kinds0 mod-data min-n min-w on-p nil nil nil))
+;; Post-PTW module optimization driver with optional opt-notes `on-p` (wrapper over `xa-air-ptw-post-fns-data-opts-ipa`).
+(def xa-air-ptw-post-fns-data-on (fns mod-data on-p) (xa-air-ptw-post-fns-data-opts-ipa fns mod-data on-p nil nil))
 ;; Post-PTW module optimization driver (wrapper over `xa-air-ptw-post-fns-data-on`).
 (def xa-air-ptw-post-fns-data (fns mod-data) (xa-air-ptw-post-fns-data-on fns mod-data nil))
 ;; Record `#('O-from twin orig)` events for newly synthesized PTW worker twins in `post` absent from `pre`.
@@ -2158,8 +2169,8 @@
 (def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64)) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data min-n min-w nil))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions.
 (def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data 24 200 nil))
-;; Single implementation of `xa-air-opt-compile-hmod-cw` with optional opt-notes (`on-p`) and PGO sidecar (`pgo`).
-(def xa-air-opt-compile-hmod-cw-on-pgo (fast-p hmod no-inline-p cw-p on-p pgo)
+;; Core implementation of `xa-air-opt-compile-hmod-cw-on-pgo` with optional `no-ipa-p` (skips heavy KD/len-range IPA on runtime JIT).
+(def- xa-air-opt-compile-hmod-core (fast-p hmod no-inline-p cw-p on-p pgo no-ipa-p)
   (cond
     (fast-p (let ((hlr (xa-air-h2l-mod hmod))) (if (xa-air-err-p hlr) (error (cdr hlr)) (xa-on-ret (cdr hlr) nil on-p))))
     ((not (and (pairp hmod) (eq (car hmod) 'air-mod))) (error "xa-air-opt-h-mod: expected air-mod record"))
@@ -2173,11 +2184,15 @@
               (hmod1 (xa-on-v rh1 on-p))
               (data-kinds (xa-f64v-apply-flag (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) f64v-fl))
               (no-l-inl-p (and (not (null no-inline-p)) (not (eq no-inline-p 'h-done))))
-              (rhl (xa-air-opt-hl-fns-opts-on-sb (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p
-                     (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding") no-l-inl-p))
+              (rhl (xa-air-opt-hl-fns-opts-on-sb-ipa (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p
+                     (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding") no-l-inl-p no-ipa-p))
               (lfns (xa-air-l-fix-effects-opts (xa-on-v rhl on-p) (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))))
          (xa-on-ret (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1)))
            (xa-on-cat (xa-on-e rh1 on-p) (xa-on-e rhl on-p)) on-p)))))
+;; Single implementation of `xa-air-opt-compile-hmod-cw` with optional opt-notes (`on-p`) and PGO sidecar (`pgo`).
+(def xa-air-opt-compile-hmod-cw-on-pgo (fast-p hmod no-inline-p cw-p on-p pgo) (xa-air-opt-compile-hmod-core fast-p hmod no-inline-p cw-p on-p pgo nil))
+;; Runtime JIT wrapper over `xa-air-opt-compile-hmod-core` skipping whole-module KD/len-range IPA fixpoints.
+(def xa-air-opt-compile-hmod-jit (hmod) (xa-air-opt-compile-hmod-core nil hmod nil nil nil nil t))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization with optional opt-notes (`on-p`).
 (def xa-air-opt-compile-hmod-cw-on (fast-p hmod no-inline-p cw-p on-p)
