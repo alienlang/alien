@@ -5,8 +5,8 @@
 ;;; 3D/2D triangles op=5, additive HDR glow flags&1, soft-core laser beams, shockwave rings, and world
 ;;; theme gradients op=12), and encodes:
 ;;;   1. docs/assets/alien-games-showcase.gif          (640x400, 28 frames, side-by-side 2D + 3D)
-;;;   2. docs/assets/alien-games-2d-plasma-rift.gif    (360x440, 24 frames, flagship 2D)
-;;;   3. docs/assets/alien-games-3d-hyperion.gif       (360x440, 24 frames, flagship 3D)
+;;;   2. docs/assets/showcases/alien-games-2d-plasma-rift.gif    (360x440, 24 frames, flagship 2D)
+;;;   3. docs/assets/showcases/alien-games-3d-hyperion.gif       (360x440, 24 frames, flagship 3D)
 
 (import sh :as sh)
 (import result :as r)
@@ -592,6 +592,7 @@
            (progn (print (cat "[FAIL] " label " --check: stale or missing " out-path "\n")) 1)))
         (t
          (progn
+           (sh/mkdir-p (sh/dirname out-path))
            (write-file out-path bytes)
            (print (cat "[PASS] " label ": wrote " out-path " (" (str (len bytes)) " B)\n"))
            0))))))
@@ -614,8 +615,8 @@
          (sa (step-ad-n (ad/ad-init 20268000 360 640) 20 0 ""))
          (sv (step-vs-n (vs/vs-init 20269001 360 640) 24 0 ""))
          (rc0 (emit-or-check "docs/assets/alien-games-showcase.gif" (build-dual s2 s3 ov2 ov3 0 32 24 nil nil) "showcase-dual" chk))
-         (rc1 (emit-or-check "docs/assets/alien-games-2d-plasma-rift.gif" (build-solo-2d s2 ov2 0 30 24 nil nil) "showcase-2d" chk))
-         (rc2 (emit-or-check "docs/assets/alien-games-3d-hyperion.gif" (build-solo-3d s3 ov3 0 30 20 nil nil) "showcase-3d" chk))
+         (rc1 (emit-or-check "docs/assets/showcases/alien-games-2d-plasma-rift.gif" (build-solo-2d s2 ov2 0 30 24 nil nil) "showcase-2d" chk))
+         (rc2 (emit-or-check "docs/assets/showcases/alien-games-3d-hyperion.gif" (build-solo-3d s3 ov3 0 30 20 nil nil) "showcase-3d" chk))
          (rc3 (emit-or-check "docs/assets/alien-games-3d-aether-drift.gif" (build-solo-ad sa ova 0 30 20 nil nil) "showcase-aether-3d" chk))
          (rc4 (emit-or-check "docs/assets/alien-games-3d-void-sentinel.gif" (build-solo-vs sv ovv 0 30 24 nil nil) "showcase-void-sentinel-3d" chk)))
     (if (and (fx= rc0 0) (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= rc4 0))

@@ -446,7 +446,7 @@
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
          (h-css (copy-web-asset web-dir out-dir "desktop.css"))
          (h-icon (copy-web-asset "docs/assets" out-dir "alien-os-icon-dark.svg"))
-         (h-ak-icon (copy-web-asset "docs/assets" out-dir "alien-key-icon-dark.svg"))
+         (h-ak-icon (copy-web-asset "docs/assets/icons" out-dir "alien-key-icon-dark.svg"))
          (h-vbr (copy-web-asset web-dir out-dir "desktop_vault_bridge.mjs"))
          (h-vrt (copy-web-asset web-dir out-dir "desktop_vault_runtime.mjs"))
          (h-vui (copy-web-asset web-dir out-dir "desktop_vault_ui.mjs"))

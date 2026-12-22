@@ -88,8 +88,8 @@ Non-goals: GIF codec changes (other than decode-only module extraction in Wave 1
   - Wuffs stops after the image data without reading `IEND`.
   - On the scored fixtures (only `IHDR`, `PLTE`, `IDAT`, and `IEND`, all valid) the checksum work is the same for Alien and libpng; Alien adds an end-of-input check and, on the palette fixture, the palette-index check. This is an API-default comparison.
 - **Fixtures:** derived from files in this repository (pinned by commit and by SHA-256 in W1):
-  - `photo`: mosaics of the AlienPic photo tiles ([`examples/alienpic/assets/`](../../../examples/alienpic/assets/), decoded by Alien `jpeg`) at 1920x1080 and 4032x3024.
-  - `ui`: the first frame of the AlienTouch iOS capture ([`docs/assets/touch-iteration-ios.gif`](../../assets/touch-iteration-ios.gif)), 840x630, as RGBA8, RGB8, and exact 8-bit palette.
+  - `photo`: mosaics of the AlienPic photo tiles ([`examples/alienpic/assets/photos/`](../../../examples/alienpic/assets/photos/), decoded by Alien `jpeg`) at 1920x1080 and 4032x3024.
+  - `ui`: the first frame of the AlienTouch iOS capture ([`docs/assets/showcases/touch-iteration-ios.gif`](../../assets/showcases/touch-iteration-ios.gif)), 840x630, as RGBA8, RGB8, and exact 8-bit palette.
   - `sticker`: a 1024x1024 RGBA8 crop with a feathered circular alpha mask.
   - `gray`: BT.601 luma of the 1080p photo.
   - PNG files by libpng (level 6, default adaptive filters). Lossless WebP by libwebp (quality 70, method 4, `exact = 1`). Lossy WebP at quality 75.

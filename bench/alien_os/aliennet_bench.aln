@@ -25,10 +25,10 @@
 (def- JSON-PATH () -> str "bench/alien_os/aliennet_results.json")
 
 ;; Output light-theme SVG path relative to repository root.
-(def- SVG-LIGHT-PATH () -> str "docs/assets/bench-aliennet-light.svg")
+(def- SVG-LIGHT-PATH () -> str "docs/assets/charts/bench-aliennet-light.svg")
 
 ;; Output dark-theme SVG path relative to repository root.
-(def- SVG-DARK-PATH () -> str "docs/assets/bench-aliennet-dark.svg")
+(def- SVG-DARK-PATH () -> str "docs/assets/charts/bench-aliennet-dark.svg")
 
 ;; T1 embedded demo source path used to measure ELF64 object footprint.
 (def- T1-DEMO-SRC () -> str "examples/alien_os/embedded/embedded_net_udp.aln")
@@ -1107,6 +1107,7 @@
     (if (not (and (ascii-only-p json-out) (ascii-only-p svg-light) (ascii-only-p svg-dark)))
       (error "generated output contains non-ASCII bytes"))
     (write-file (JSON-PATH) json-out)
+    (sh/mkdir-p (sh/dirname (SVG-LIGHT-PATH)))
     (write-file (SVG-LIGHT-PATH) svg-light)
     (write-file (SVG-DARK-PATH) svg-dark)
     (print (cat "[WRITE] " (JSON-PATH)))
@@ -1174,9 +1175,9 @@
     (if (not (and (ascii-only-p raw-json) (ascii-only-p raw-light) (ascii-only-p raw-dark)))
       (error "non-ASCII bytes found in AlienNet benchmark artifacts"))
     (if (not (equal raw-light want-light))
-      (error "docs/assets/bench-aliennet-light.svg is stale vs aliennet_results.json"))
+      (error "docs/assets/charts/bench-aliennet-light.svg is stale vs aliennet_results.json"))
     (if (not (equal raw-dark want-dark))
-      (error "docs/assets/bench-aliennet-dark.svg is stale vs aliennet_results.json"))
+      (error "docs/assets/charts/bench-aliennet-dark.svg is stale vs aliennet_results.json"))
     (print "[PASS] aliennet_bench --check: JSON valid (9 roots, >= 10k-400k iters), Light & Dark SVGs fresh and ASCII-clean")
     0))
 

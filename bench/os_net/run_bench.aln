@@ -6,7 +6,7 @@
 ;;; uniformly via smaps_probe (PTRACE_EVENT_EXIT /proc/<pid>/smaps Rss & Pss), validates
 ;;; ok_iters == iters and exit_code == 0, probes local comparator paths before printing [SKIP],
 ;;; writes bench/os_net/results.json with strict Section 8.1-8.2 pairing, and renders responsive
-;;; Light/Dark SVGs under docs/assets/bench/os-net-{1,2}-{light,dark}.svg.
+;;; Light/Dark SVGs under docs/assets/bench/os/os-net-{1,2}-{light,dark}.svg.
 ;;; Supports --check to verify checked-in SVGs and bench/os_net/README.md match results.json.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 8.1-8.2.
 
@@ -1258,12 +1258,12 @@
 (def- write-all-outputs ((res-doc (map str any))) -> bool (!fs !io !try)
   (let* ((svgs (render-svgs-from-doc res-doc))
          (_mk1 (sh/mkdir-p "bench/os_net"))
-         (_mk2 (sh/mkdir-p "docs/assets/bench")))
+         (_mk2 (sh/mkdir-p "docs/assets/bench/os")))
     (and (write-checked "bench/os_net/results.json" (cat (j/encode-pretty res-doc) "\n"))
-         (write-checked "docs/assets/bench/os-net-1-light.svg" (at svgs 0))
-         (write-checked "docs/assets/bench/os-net-1-dark.svg" (at svgs 1))
-         (write-checked "docs/assets/bench/os-net-2-light.svg" (at svgs 2))
-         (write-checked "docs/assets/bench/os-net-2-dark.svg" (at svgs 3)))))
+         (write-checked "docs/assets/bench/os/os-net-1-light.svg" (at svgs 0))
+         (write-checked "docs/assets/bench/os/os-net-1-dark.svg" (at svgs 1))
+         (write-checked "docs/assets/bench/os/os-net-2-light.svg" (at svgs 2))
+         (write-checked "docs/assets/bench/os/os-net-2-dark.svg" (at svgs 3)))))
 
 ;; Check whether needle occurs in haystack, printing a diagnostic on mismatch.
 (def- check-readme-needle ((readme str) (label str) (needle str)) -> bool !io
@@ -1498,10 +1498,10 @@
       ((not (validate-scorecard-doc-p doc)) 1)
       (t
        (let* ((svgs (render-svgs-from-doc doc))
-              (ok1 (equal (read-file "docs/assets/bench/os-net-1-light.svg") (at svgs 0)))
-              (ok2 (equal (read-file "docs/assets/bench/os-net-1-dark.svg") (at svgs 1)))
-              (ok3 (equal (read-file "docs/assets/bench/os-net-2-light.svg") (at svgs 2)))
-              (ok4 (equal (read-file "docs/assets/bench/os-net-2-dark.svg") (at svgs 3)))
+              (ok1 (equal (read-file "docs/assets/bench/os/os-net-1-light.svg") (at svgs 0)))
+              (ok2 (equal (read-file "docs/assets/bench/os/os-net-1-dark.svg") (at svgs 1)))
+              (ok3 (equal (read-file "docs/assets/bench/os/os-net-2-light.svg") (at svgs 2)))
+              (ok4 (equal (read-file "docs/assets/bench/os/os-net-2-dark.svg") (at svgs 3)))
               (readme (read-file "bench/os_net/README.md"))
               (a-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "alien_os_net_http1_codec") "ops_per_sec"))
               (g-h1 (mget-f64 (ok-row-metrics doc "suite2_http_codecs" "go_net_http") "ops_per_sec"))
@@ -1553,11 +1553,11 @@
       ((not (validate-scorecard-doc-p doc)) 1)
       (t
        (let* ((svgs (render-svgs-from-doc doc))
-              (_mk (sh/mkdir-p "docs/assets/bench")))
-         (if (and (write-checked "docs/assets/bench/os-net-1-light.svg" (at svgs 0))
-                  (write-checked "docs/assets/bench/os-net-1-dark.svg" (at svgs 1))
-                  (write-checked "docs/assets/bench/os-net-2-light.svg" (at svgs 2))
-                  (write-checked "docs/assets/bench/os-net-2-dark.svg" (at svgs 3)))
+              (_mk (sh/mkdir-p "docs/assets/bench/os")))
+         (if (and (write-checked "docs/assets/bench/os/os-net-1-light.svg" (at svgs 0))
+                  (write-checked "docs/assets/bench/os/os-net-1-dark.svg" (at svgs 1))
+                  (write-checked "docs/assets/bench/os/os-net-2-light.svg" (at svgs 2))
+                  (write-checked "docs/assets/bench/os/os-net-2-dark.svg" (at svgs 3)))
            (progn (print "[PASS] bench/os_net/run_bench.aln --render-charts: regenerated 4 responsive SVGs") 0)
            1))))))
 

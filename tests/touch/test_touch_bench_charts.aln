@@ -93,11 +93,11 @@
 
 ;; Run all Touch benchmark chart, schema, and clean-AOT parser regression checks.
 (def main () -> i64 (!fs-ro !io !exec)
-  (let* ((svgs (list "docs/assets/bench/touch-1-light.svg" "docs/assets/bench/touch-1-dark.svg"
-                     "docs/assets/bench/touch-2-light.svg" "docs/assets/bench/touch-2-dark.svg"
-                     "docs/assets/bench/touch-3-light.svg" "docs/assets/bench/touch-3-dark.svg"
-                     "docs/assets/bench/touch-4-light.svg" "docs/assets/bench/touch-4-dark.svg"
-                     "docs/assets/bench/touch-clean-aot-light.svg" "docs/assets/bench/touch-clean-aot-dark.svg"))
+  (let* ((svgs (list "docs/assets/bench/touch/touch-1-light.svg" "docs/assets/bench/touch/touch-1-dark.svg"
+                     "docs/assets/bench/touch/touch-2-light.svg" "docs/assets/bench/touch/touch-2-dark.svg"
+                     "docs/assets/bench/touch/touch-3-light.svg" "docs/assets/bench/touch/touch-3-dark.svg"
+                     "docs/assets/bench/touch/touch-4-light.svg" "docs/assets/bench/touch/touch-4-dark.svg"
+                     "docs/assets/bench/touch/touch-clean-aot-light.svg" "docs/assets/bench/touch/touch-clean-aot-dark.svg"))
          (ok-svgs (check-svg-list svgs))
          (ok-canon (canonical-strings-in-sync?))
          (rep (read-file "bench/touch/head_to_head_report.json"))

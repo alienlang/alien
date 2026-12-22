@@ -2085,7 +2085,7 @@ All numbers are design targets until `bench/alien_os/aliennet_results.json` reco
 Measured on x86-64 Linux with `build/alien -O2` + Typed Alien-S S2 leaves via [`bench/alien_os/aliennet_bench.aln`](../../../bench/alien_os/aliennet_bench.aln) vs matched `gcc -O3 -march=native` and `rustc -C opt-level=3 -C target-cpu=native` (`10,100` to `402,000` iterations per root, 9/9 exact checksum parity; full data in [`bench/alien_os/aliennet_results.json`](../../../bench/alien_os/aliennet_results.json); reproduce with `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && ALIEN_BENCH_CPU=0 taskset -c 0 /tmp/aliennet_bench_O2 --write`):
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../assets/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../assets/bench-aliennet-light.svg"><img src="../../assets/bench-aliennet-light.svg" alt="AlienNet Native Benchmarks vs C11 and Rust" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../assets/charts/bench-aliennet-light.svg"><img src="../../assets/charts/bench-aliennet-light.svg" alt="AlienNet Native Benchmarks vs C11 and Rust" width="390"></picture>
 </p>
 
 - **`os-net-zone-v4` (S2 leaf):** p50 **1.74 ns**, p99 `4.34 ns` vs C11 `2.44 ns` (**1.40x**) and Rust `2.45 ns` (**1.41x**; target `< 10 ns`, 402,000 iters)
@@ -2136,7 +2136,7 @@ Every new test file is wired into a new `make test-aliennet` target and passes `
   - **Shared hotspots (append-only, sequenced):** none
 - **`anet-5-wasm-demo-bench`:**
   - **Depends on:** `anet-2`, `anet-4`
-  - **Owned files:** `lib/os_net_wasm_port.aln`, `lib/os_net_wasm.aln`, `lib/os_net_mock.aln`, `tests/run_aliennet_mock_test.aln`, `examples/alien_os/net_wasm.aln`, `examples/alien_os/net_wasm_mock.aln`, `examples/alien_os/net/alien_browser_chrome.aln`, `examples/alien_os/web_net_bridge.mjs`, the modularity fixtures of these roots, `bench/alien_os/aliennet_bench.aln`, `bench/alien_os/aliennet_results.json`, `docs/assets/bench-aliennet-{light,dark}.svg`
+  - **Owned files:** `lib/os_net_wasm_port.aln`, `lib/os_net_wasm.aln`, `lib/os_net_mock.aln`, `tests/run_aliennet_mock_test.aln`, `examples/alien_os/net_wasm.aln`, `examples/alien_os/net_wasm_mock.aln`, `examples/alien_os/net/alien_browser_chrome.aln`, `examples/alien_os/web_net_bridge.mjs`, the modularity fixtures of these roots, `bench/alien_os/aliennet_bench.aln`, `bench/alien_os/aliennet_results.json`, `docs/assets/charts/bench-aliennet-{light,dark}.svg`
   - **Shared hotspots (append-only, sequenced):** `README.md` and `docs/benchmarks.md` headline rows
 - **`anet-6-flow-exec`:**
   - **Depends on:** `anet-3`, the AlienFS amendment of Section 4.4 (export stream, owner lookup, snapshot wrapper, quarantine latch) and the `N17` bridge of `anet-2`

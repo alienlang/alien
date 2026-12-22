@@ -28,15 +28,15 @@ All seven showcase games share touch-first mobile and keyboard/mouse controls, u
 </p>
 
 <p align="center">
-  <img src="assets/alien-games-2d-plasma-rift.gif" alt="Plasma Rift 2D live gameplay" width="300" />
-  <img src="assets/alien-games-3d-hyperion.gif" alt="Hyperion 3D live gameplay" width="300" />
+  <img src="assets/showcases/alien-games-2d-plasma-rift.gif" alt="Plasma Rift 2D live gameplay" width="300" />
+  <img src="assets/showcases/alien-games-3d-hyperion.gif" alt="Hyperion 3D live gameplay" width="300" />
 </p>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-games-arch-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/alien-games-arch.svg" />
-    <img src="assets/alien-games-arch.svg" alt="AlienGames Architecture" width="420" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/alien-games-arch-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/diagrams/alien-games-arch.svg" />
+    <img src="assets/diagrams/alien-games-arch.svg" alt="AlienGames Architecture" width="420" />
   </picture>
 </p>
 
