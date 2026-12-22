@@ -128,11 +128,29 @@
 ;; SHA-256 of the sweep outputs, pinned to the branchy quadrant dispatch.
 (def- expected-digest () -> str "0d63e10d106cd2954fb82435e775d7b12d5bfce2302bb8e67cfbab3cc283d1fa")
 
+;; Verifies bit-exact parity of sin/cos across the |x| = 0.25 small-angle fast-path boundary against with-oct0-sincos-m.
+(def- small-angle-boundary-loop ((xs f64-vec) (i i64)) -> bool
+  (if (fx>= i (f64-vec-len xs)) t
+    (let ((x (f64-vec-ref xs i)))
+      (mp/with-oct0-sincos-m rc rs x
+        (and (check (u64= (f64->bits (mp/sin x)) (f64->bits rs)) (cat "sin small-angle bit parity at idx " (str i)))
+             (check (u64= (f64->bits (mp/cos x)) (f64->bits rc)) (cat "cos small-angle bit parity at idx " (str i)))
+             (small-angle-boundary-loop xs (fx+ i 1)))))))
+
+;; Checks boundary inputs straddling |x| = 0.25, +-0.0, tiny subnormals, and octant-0 angles.
+(def- small-angle-boundary-cases () -> bool
+  (let* ((n0 (f64* -1.0 0.0))
+         (xs (f64-vec-from-list (list 0.0 n0 1.0e-320 -1.0e-320 7.45e-9 -7.45e-9 1.0e-6 -1.0e-6
+               0.1 -0.1 0.24999999999999997 -0.24999999999999997 0.25 -0.25
+               0.25000000000000006 -0.25000000000000006 0.5 -0.5 0.7853981633974482 -0.7853981633974482))))
+    (small-angle-boundary-loop xs 0)))
+
 ;; Runs every section; returns the marker or raises on the first failed contract.
 (def main () -> str
   (let* ((xs (sweep)) (n (symmetric? xs 0))
          (d (hex (sha256 (strbuf-to-str (push-all xs (strbuf-new 98304)))) 0 (strbuf-new 64))))
-    (if (and (pinned-cases) (check (fx= n 5889) (cat "sweep size " (str n)))
+    (if (and (pinned-cases) (small-angle-boundary-cases)
+             (check (fx= n 5889) (cat "sweep size " (str n)))
              (check (equal d (expected-digest)) (cat "trig sweep digest " d)))
       "MATH_PURE_TRIG_QUADRANT_OK ALL_TESTS_PASSED"
       "FAIL math_pure trig quadrant")))
