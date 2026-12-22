@@ -2590,9 +2590,43 @@
         (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/m11_recsys_quant_overarch_test.aln" "--run" "xa-cli-main")
         env "M11_RECSYS_QUANT_OVERARCH_PASSED"))))
 
+;; Runs AlienVLM dual-arch (sm_80/sm_90a) Gate M certification when a live NVIDIA GPU is available;
+;; prints explicit [SKIP] otherwise.
+(def- run-vlm-sm90a-cert ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64)))
+    -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((smi (sh/exec-in-dir repo-dir nil (list "nvidia-smi" "-L") ""))
+         (cu-env (sh/getenv "ALIEN_CUDA_LIB_DIR"))
+         (cu-dir (cond
+                   ((and (stringp cu-env) (fx> (len cu-env) 0) (sh/dir-p cu-env)) cu-env)
+                   ((sh/file-p "/usr/local/cuda/lib64/stubs/libcuda.so") "/usr/local/cuda/lib64/stubs")
+                   ((sh/file-p "/usr/lib64/libcuda.so") "/usr/lib64")
+                   ((sh/file-p "/usr/lib/x86_64-linux-gnu/libcuda.so") "/usr/lib/x86_64-linux-gnu")
+                   (t ""))))
+    (if (not (fx= (at smi 0) 0))
+      (progn (print "[SKIP] vlm_sm90a_cert: no live NVIDIA GPU (nvidia-smi unavailable)")
+             (tally-skip tally))
+      (let* ((bin-path (sh/path-join tmp-dir "vlm_sm90a_cert"))
+             (base-args (list alien "--lib-dir" "lib" "--file" "tests/ml/vlm_sm90a_cert.aln"
+                              "-O2" "--link-exe" bin-path "--link-lib" "cuda" "--link-lib" "m"))
+             (argv (if (fx> (len cu-dir) 0) (append base-args (list "--link-dir" cu-dir)) base-args))
+             (comp (sh/exec-in-dir repo-dir nil argv "")))
+        (if (not (fx= (at comp 0) 0))
+          (progn
+            (print (cat "[FAIL] vlm_sm90a_cert build: exited " (str (at comp 0))))
+            (let ((cout (cat (at comp 1) (at comp 2))))
+              (if (fx> (len cout) 0) (print (s/rstrip-nl cout)) nil))
+            (tally-fail tally))
+          (run-marker-check repo-dir "vlm_sm90a_cert live GPU Gate M/N"
+            (list bin-path "--require-gpu") (physical-gpu-env) "VLM_SM90A_CERT_OK" tally))))))
+
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !actors !try)
   (cond
+    ((equal section "vlm_sm90a")
+     (let ((t0 (run-marker-check repo-dir "vlm_sm90a_ptxas Gate S"
+                 (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/vlm_sm90a_ptxas_test.aln" "--run" "xa-cli-main")
+                 nil "VLM_SM90A_PTXAS_OK" (tally-init))))
+       (run-vlm-sm90a-cert repo-dir alien tmp-dir t0)))
     ((equal section "cuda")
      (let ((tally (run-cuda repo-dir alien tmp-dir (tally-init))))
        (->> (run-marker-check repo-dir "cuda adversarial numerics and graph replay"
@@ -2803,7 +2837,7 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|cpu|cpu_fuzz|serve|train|pure_gpu|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
+  "usage: tests/ml/run_ml_tests.aln [all|cpu|cpu_fuzz|serve|train|pure_gpu|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|vlm_sm90a|multigpu]")
 
 ;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8 + serve + train + pure_gpu).
 (def- cpu-ml-sections ((fast bool)) -> (list str)
@@ -2834,7 +2868,7 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
+         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "vlm_sm90a" "multigpu")))
     (cond
       ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
       ((null rest0) (vec 'run "all" "" jobs fmode))
