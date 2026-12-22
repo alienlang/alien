@@ -684,42 +684,13 @@ static void rt_bulk_error(int fd, uint64_t id, const char *reason) {
 }
 
 /* The scatter table is private: an untrusted peer can rewrite payload bytes, never GPU
- * pointers or extents. One CTA copies each table row (at most 8 KiB), including a 0..3 byte tail. */
-static const char RT_BULK_SCATTER_PTX[] =
-    ".version 6.0\n.target sm_50\n.address_size 64\n"
-    ".visible .entry alien_bulk_scatter(.param .u64 staging, .param .u64 table) {\n"
-    " .reg .pred %p; .reg .u32 %r<10>; .reg .u64 %a<8>;\n"
-    " ld.param.u64 %a0, [staging]; ld.param.u64 %a1, [table];\n"
-    " mov.u32 %r0, %ctaid.x; mul.wide.u32 %a2, %r0, 16; add.u64 %a1, %a1, %a2;\n"
-    " ld.global.u64 %a3, [%a1]; ld.global.u32 %r1, [%a1+8]; ld.global.u32 %r2, [%a1+12];\n"
-    " cvt.u64.u32 %a2, %r1; add.u64 %a0, %a0, %a2;\n"
-    " mov.u32 %r3, %tid.x; mov.u32 %r4, %ntid.x; and.b32 %r5, %r2, -4;\n"
-    " shl.b32 %r6, %r3, 2; shl.b32 %r7, %r4, 2;\n"
-    "words: setp.ge.u32 %p, %r6, %r5; @%p bra tail;\n"
-    " cvt.u64.u32 %a4, %r6; add.u64 %a5, %a0, %a4; add.u64 %a6, %a3, %a4;\n"
-    " ld.global.b32 %r8, [%a5]; st.global.b32 [%a6], %r8;\n"
-    " add.u32 %r6, %r6, %r7; bra words;\n"
-    "tail: add.u32 %r9, %r5, %r3; setp.ge.u32 %p, %r9, %r2; @%p bra done;\n"
-    " cvt.u64.u32 %a4, %r9; add.u64 %a5, %a0, %a4; add.u64 %a6, %a3, %a4;\n"
-    " ld.global.u8 %r8, [%a5]; st.global.u8 [%a6], %r8;\n"
-    "done: ret;\n}\n"
-    /* Tiny batches: the rows and bytes travel in one 4 KiB kernel-parameter block (row i at 8 + 16 i:
-     * u64 dst, u32 byte offset in the block, u32 length), copied by the driver at launch. */
-    ".visible .entry alien_bulk_param_scatter(.param .align 8 .b8 blk[4096]) {\n"
-    " .reg .pred %p; .reg .u32 %r<10>; .reg .u64 %a<7>;\n"
-    " mov.u64 %a0, blk; mov.u32 %r0, %ctaid.x; mul.wide.u32 %a1, %r0, 16; add.u64 %a1, %a1, %a0;\n"
-    " ld.param.u64 %a2, [%a1+8]; ld.param.u32 %r1, [%a1+16]; ld.param.u32 %r2, [%a1+20];\n"
-    " cvt.u64.u32 %a3, %r1; add.u64 %a3, %a0, %a3;\n"
-    " mov.u32 %r3, %tid.x; mov.u32 %r4, %ntid.x; and.b32 %r5, %r2, -4;\n"
-    " shl.b32 %r6, %r3, 2; shl.b32 %r7, %r4, 2;\n"
-    "pwords: setp.ge.u32 %p, %r6, %r5; @%p bra ptail;\n"
-    " cvt.u64.u32 %a4, %r6; add.u64 %a5, %a3, %a4; add.u64 %a6, %a2, %a4;\n"
-    " ld.param.b32 %r8, [%a5]; st.global.b32 [%a6], %r8;\n"
-    " add.u32 %r6, %r6, %r7; bra pwords;\n"
-    "ptail: add.u32 %r9, %r5, %r3; setp.ge.u32 %p, %r9, %r2; @%p bra pdone;\n"
-    " cvt.u64.u32 %a4, %r9; add.u64 %a5, %a3, %a4; add.u64 %a6, %a2, %a4;\n"
-    " ld.param.u8 %r8, [%a5]; st.global.u8 [%a6], %r8;\n"
-    "pdone: ret;\n}\n";
+ * pointers or extents. One CTA copies each table row (at most 8 KiB), including a 0..3 byte tail.
+ * Pure-Alien PTX emitted into build-time overlay rt_bulk_io_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_bulk_io.aln;
+ * 2 .visible .entry kernels, PTX 6.0 sm_50, 0 .local, 0 spills, 0 B stack). */
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_bulk_io_ptx.h"
+#endif
 
 #define RT_BULK_PARAM_BYTES 4096u
 #define RT_BULK_PARAM_ROWS 8u
@@ -751,12 +722,14 @@ static bool rt_bulk_ring_prepare(RtState *st) {
             return false;
         }
     }
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
     CUfunction fn = NULL, pfn = NULL;
     if (st->cu.cuModuleLoadDataEx(&p->scatter_mod, RT_BULK_SCATTER_PTX, 0, NULL, NULL) == CUDA_SUCCESS) {
         if (st->cu.cuModuleGetFunction(&fn, p->scatter_mod, "alien_bulk_scatter") == CUDA_SUCCESS) p->scatter_fn = fn;
         if (st->cu.cuModuleGetFunction(&pfn, p->scatter_mod, "alien_bulk_param_scatter") == CUDA_SUCCESS)
             p->param_fn = pfn;
     }
+#endif
     p->ring_ok = true;
     return true;
 }

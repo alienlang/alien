@@ -1,0 +1,105 @@
+;;; ext/ml/kernels/emit_streams.aln -- Pure-Alien GIR kernel emitter for
+;;; ext/ml/rt_cuda_streams.h (RT_CUDA_STREAMS_BUCKET_PTX[], 8 PTX 7.0 sm_80 kernels:
+;;; alien_bucket_{pack,unpack}_{u64,u32,u16,u8}).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local).
+
+(module emit_streams
+  (import ptx_emit_cabi :as cg)
+  (import emit_ptx_common :as pc)
+  (export streams-kernels emit-streams-ptx-result
+          emit-streams-ptx emit-streams-ptx-header)
+
+  ;; Shifts u64 expression x left by shift bits (identity when shift is 0).
+  (def- shl-opt ((x any) (shift i64)) -> any
+    (if (fx= shift 0) x (cg/c-binop 'u64 'shl x (cg/c-lit 'u32 shift))))
+
+  ;; Builds one fused multi-tensor bucket pack or unpack kernel parameterized by element width.
+  (def- k-bucket ((name str) (ty sym) (shift i64) (pack-p bool)) -> cg/CabiKernel
+    (let ((flat (cg/c-var 'u64 "flat"))
+          (ptrs (cg/c-var 'u64 "ptrs"))
+          (offs (cg/c-var 'u64 "offs"))
+          (n-v (cg/c-var 'i32 "n"))
+          (tot (cg/c-var 'u64 "total"))
+          (idx (cg/c-var 'u64 "idx"))
+          (lo (cg/c-var 'i32 "lo"))
+          (hi (cg/c-var 'i32 "hi"))
+          (mid (cg/c-var 'i32 "mid"))
+          (t-addr (cg/c-var 'u64 "t_addr"))
+          (f-addr (cg/c-var 'u64 "f_addr")))
+      (cg/make-cabikernel
+        name
+        (list (cg/cparam-ptr "flat") (cg/cparam-ptr "ptrs") (cg/cparam-ptr "offs")
+              (cg/cparam-scalar "n" 'i32) (cg/cparam-scalar "total" 'u64))
+        nil nil nil
+        (list
+          (cg/c-let "idx" 'u64
+                    (cg/c-mad 'u64
+                              (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-x))
+                              (cg/c-cast 'u64 'u32 (cg/c-coord 'bdim-x))
+                              (cg/c-cast 'u64 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-if (cg/c-cmp 'ge 'u64 idx tot) (list (cg/c-return)) nil)
+          (cg/c-let "lo" 'i32 (cg/c-lit 'i32 0))
+          (cg/c-let "hi" 'i32 n-v)
+          (cg/c-while (cg/c-cmp 'lt 'i32 (cg/c-binop 'i32 'add lo (cg/c-lit 'i32 1)) hi)
+            (list
+              (cg/c-let "mid" 'i32 (cg/c-binop 'i32 'shr (cg/c-binop 'i32 'add lo hi) (cg/c-lit 'u32 1)))
+              (cg/c-let "moff" 'u64
+                        (cg/c-ld 'u64 'global-nc
+                                 (cg/c-ptr-add offs (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 mid) (cg/c-lit 'u32 3)))))
+              (cg/c-if (cg/c-cmp 'le 'u64 (cg/c-var 'u64 "moff") idx)
+                (list (cg/c-set "lo" 'i32 mid))
+                (list (cg/c-set "hi" 'i32 mid)))))
+          (cg/c-let "lo_b" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 lo) (cg/c-lit 'u32 3)))
+          (cg/c-let "t_off" 'u64 (cg/c-ld 'u64 'global-nc (cg/c-ptr-add offs (cg/c-var 'u64 "lo_b"))))
+          (cg/c-let "t_ptr" 'u64 (cg/c-ld 'u64 'global-nc (cg/c-ptr-add ptrs (cg/c-var 'u64 "lo_b"))))
+          (cg/c-let "t_addr" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "t_ptr")
+                                                (shl-opt (cg/c-binop 'u64 'sub idx (cg/c-var 'u64 "t_off")) shift)))
+          (cg/c-let "f_addr" 'u64 (cg/c-ptr-add flat (shl-opt idx shift)))
+          (if pack-p
+            (cg/c-st 'global ty f-addr (cg/c-ld ty 'global t-addr))
+            (cg/c-st 'global ty t-addr (cg/c-ld ty 'global f-addr)))))))
+
+  ;; Returns the ordered list of all 8 fused bucket pack/unpack CabiKernel definitions.
+  (def streams-kernels () -> (list any)
+    (list
+      (k-bucket "alien_bucket_pack_u64"   'u64 3 t)
+      (k-bucket "alien_bucket_unpack_u64" 'u64 3 nil)
+      (k-bucket "alien_bucket_pack_u32"   'u32 2 t)
+      (k-bucket "alien_bucket_unpack_u32" 'u32 2 nil)
+      (k-bucket "alien_bucket_pack_u16"   'u16 1 t)
+      (k-bucket "alien_bucket_unpack_u16" 'u16 1 nil)
+      (k-bucket "alien_bucket_pack_u8"    'u8  0 t)
+      (k-bucket "alien_bucket_unpack_u8"  'u8  0 nil)))
+
+  ;; Compiles all 8 bucket pack/unpack kernels into a verified (ok . ptx) or (err . msg) result.
+  (def emit-streams-ptx-result () -> (pair sym any)
+    (let ((r (cg/emit-cabi-module-ver 'sm_80 "7.0" (streams-kernels))))
+      (if (eq (car r) 'err)
+        r
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (cond
+            ((eq (car vr) 'err) vr)
+            ((not (fx= (cdr vr) 8))
+             (cons 'err (cat "expected 8 streams entries, got " (str (cdr vr)))))
+            (t r))))))
+
+  ;; Emits the complete PTX 7.0 sm_80 module string for RT_CUDA_STREAMS_BUCKET_PTX.
+  (def emit-streams-ptx () -> str
+    (let ((r (emit-streams-ptx-result)))
+      (if (eq (car r) 'ok)
+        (cdr r)
+        (error (cat "emit-streams-ptx failed: " (str (cdr r)))))))
+
+  ;; Emits the complete C11 overlay header defining static const char RT_CUDA_STREAMS_BUCKET_PTX[].
+  (def emit-streams-ptx-header () -> str
+    (let* ((ptx (emit-streams-ptx))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len ptx) 2048)))
+           ((sb1 !strbuf)
+            (strbuf-push-str! sb0
+              (cat "/* Auto-generated by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_streams.aln. */\n"
+                   "#ifndef ALIEN_ML_RT_CUDA_STREAMS_PTX_H\n"
+                   "#define ALIEN_ML_RT_CUDA_STREAMS_PTX_H\n")))
+           ((sb2 !strbuf) (pc/push-c-ptx-array! sb1 "RT_CUDA_STREAMS_BUCKET_PTX" ptx))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "#endif /* ALIEN_ML_RT_CUDA_STREAMS_PTX_H */\n")))
+      (strbuf-to-str sb3))))

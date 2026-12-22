@@ -136,103 +136,12 @@ static RtDistGroup *g_rt_comm_abort_owner;
 static bool g_rt_join_expired;
 static char g_rt_sync_errmsg[256];
 
-/* -------------------------------------------------------------------------
- * Built-in PTX 7.0 Fused Multi-Tensor Bucket Pack & Unpack Kernels
- *
- * Each thread maps global word index `idx` via O(log2(n)) binary search over
- * strictly increasing prefix offsets `offs[0..n]` (with `offs[0]=0, offs[n]=total`)
- * to `(tensor_id, local_idx)` and copies 1 word (u64/u32/u16/u8).
- * Compiles with 0 spills on both sm_80 and sm_90.
- * ------------------------------------------------------------------------- */
-
-#define RT_BUCKET_PTX_KERNEL(NAME, SHIFT_STR, VAL_REG_DECL, COPY_STR) \
-    ".visible .entry " NAME "(\n" \
-    "  .param .u64 p_flat, .param .u64 p_ptrs, .param .u64 p_offs,\n" \
-    "  .param .s32 p_n, .param .u64 p_total\n" \
-    ") {\n" \
-    "  .reg .pred %p<4>;\n" \
-    "  .reg .s32 %r<6>;\n" \
-    "  .reg .u32 %u<4>;\n" \
-    "  .reg .u64 %rd<16>;\n" \
-    VAL_REG_DECL \
-    "  ld.param.u64 %rd0, [p_flat];\n" \
-    "  ld.param.u64 %rd1, [p_ptrs];\n" \
-    "  ld.param.u64 %rd2, [p_offs];\n" \
-    "  ld.param.s32 %r0, [p_n];\n" \
-    "  ld.param.u64 %rd3, [p_total];\n" \
-    "  mov.u32 %u0, %ctaid.x; mov.u32 %u1, %ntid.x; mov.u32 %u2, %tid.x;\n" \
-    "  cvt.u64.u32 %rd4, %u0; cvt.u64.u32 %rd5, %u1; cvt.u64.u32 %rd6, %u2;\n" \
-    "  mad.lo.u64 %rd7, %rd4, %rd5, %rd6;\n" \
-    "  setp.ge.u64 %p0, %rd7, %rd3;\n" \
-    "  @%p0 bra L_END;\n" \
-    "  mov.s32 %r1, 0;\n" \
-    "  mov.s32 %r2, %r0;\n" \
-    "L_BS:\n" \
-    "  add.s32 %r3, %r1, 1;\n" \
-    "  setp.ge.s32 %p1, %r3, %r2;\n" \
-    "  @%p1 bra L_FOUND;\n" \
-    "  add.s32 %r3, %r1, %r2;\n" \
-    "  shr.s32 %r3, %r3, 1;\n" \
-    "  cvt.u64.s32 %rd8, %r3;\n" \
-    "  shl.b64 %rd9, %rd8, 3;\n" \
-    "  add.u64 %rd10, %rd2, %rd9;\n" \
-    "  ld.global.nc.u64 %rd11, [%rd10];\n" \
-    "  setp.le.u64 %p2, %rd11, %rd7;\n" \
-    "  @%p2 mov.s32 %r1, %r3;\n" \
-    "  @!%p2 mov.s32 %r2, %r3;\n" \
-    "  bra L_BS;\n" \
-    "L_FOUND:\n" \
-    "  cvt.u64.s32 %rd8, %r1;\n" \
-    "  shl.b64 %rd9, %rd8, 3;\n" \
-    "  add.u64 %rd10, %rd2, %rd9;\n" \
-    "  ld.global.nc.u64 %rd11, [%rd10];\n" \
-    "  add.u64 %rd12, %rd1, %rd9;\n" \
-    "  ld.global.nc.u64 %rd13, [%rd12];\n" \
-    "  sub.u64 %rd14, %rd7, %rd11;\n" \
-    SHIFT_STR \
-    "  add.u64 %rd13, %rd13, %rd14;\n" \
-    "  add.u64 %rd12, %rd0, %rd15;\n" \
-    COPY_STR \
-    "L_END:\n" \
-    "  ret;\n" \
-    "}\n"
-
-static const char RT_CUDA_STREAMS_BUCKET_PTX[] =
-    ".version 7.0\n"
-    ".target sm_80\n"
-    ".address_size 64\n\n"
-    RT_BUCKET_PTX_KERNEL("alien_bucket_pack_u64",
-        "  shl.b64 %rd14, %rd14, 3;\n  shl.b64 %rd15, %rd7, 3;\n",
-        "  .reg .u64 %v0;\n",
-        "  ld.global.u64 %v0, [%rd13];\n  st.global.u64 [%rd12], %v0;\n")
-    RT_BUCKET_PTX_KERNEL("alien_bucket_unpack_u64",
-        "  shl.b64 %rd14, %rd14, 3;\n  shl.b64 %rd15, %rd7, 3;\n",
-        "  .reg .u64 %v0;\n",
-        "  ld.global.u64 %v0, [%rd12];\n  st.global.u64 [%rd13], %v0;\n")
-    RT_BUCKET_PTX_KERNEL("alien_bucket_pack_u32",
-        "  shl.b64 %rd14, %rd14, 2;\n  shl.b64 %rd15, %rd7, 2;\n",
-        "  .reg .u32 %v0;\n",
-        "  ld.global.u32 %v0, [%rd13];\n  st.global.u32 [%rd12], %v0;\n")
-    RT_BUCKET_PTX_KERNEL("alien_bucket_unpack_u32",
-        "  shl.b64 %rd14, %rd14, 2;\n  shl.b64 %rd15, %rd7, 2;\n",
-        "  .reg .u32 %v0;\n",
-        "  ld.global.u32 %v0, [%rd12];\n  st.global.u32 [%rd13], %v0;\n")
-    RT_BUCKET_PTX_KERNEL("alien_bucket_pack_u16",
-        "  shl.b64 %rd14, %rd14, 1;\n  shl.b64 %rd15, %rd7, 1;\n",
-        "  .reg .u16 %v0;\n",
-        "  ld.global.u16 %v0, [%rd13];\n  st.global.u16 [%rd12], %v0;\n")
-    RT_BUCKET_PTX_KERNEL("alien_bucket_unpack_u16",
-        "  shl.b64 %rd14, %rd14, 1;\n  shl.b64 %rd15, %rd7, 1;\n",
-        "  .reg .u16 %v0;\n",
-        "  ld.global.u16 %v0, [%rd12];\n  st.global.u16 [%rd13], %v0;\n")
-    RT_BUCKET_PTX_KERNEL("alien_bucket_pack_u8",
-        "  mov.u64 %rd15, %rd7;\n",
-        "  .reg .u16 %v0;\n",
-        "  ld.global.u8 %v0, [%rd13];\n  st.global.u8 [%rd12], %v0;\n")
-    RT_BUCKET_PTX_KERNEL("alien_bucket_unpack_u8",
-        "  mov.u64 %rd15, %rd7;\n",
-        "  .reg .u16 %v0;\n",
-        "  ld.global.u8 %v0, [%rd12];\n  st.global.u8 [%rd13], %v0;\n");
+/* Pure-Alien PTX emitted into build-time overlay rt_cuda_streams_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_streams.aln;
+ * 8 .visible .entry kernels, PTX 7.0 sm_80, 0 .local, 0 spills, 0 B stack). */
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
+#include "rt_cuda_streams_ptx.h"
+#endif
 
 /* -------------------------------------------------------------------------
  * Lazy State Init, Dynamic Symbol Loading & Teardown
@@ -1028,6 +937,10 @@ static void rt_cuda_streams_shutdown(RtState *st) {
 static bool rt_streams_ensure_bucket_ptx(RtState *st, RtCudaStreamsState *ss,
                                          char *errcode, char *errbuf, size_t errsz) {
     if (ss->bucket_mod) return true;
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    (void)st;
+    return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "bucket pack/unpack: built without generated PTX overlay");
+#else
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_STREAMS_BUCKET_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !mod) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "failed to load bucket pack/unpack PTX module: %d", r);
@@ -1046,6 +959,7 @@ static bool rt_streams_ensure_bucket_ptx(RtState *st, RtCudaStreamsState *ss,
     }
     ss->bucket_mod = mod;
     return true;
+#endif
 }
 
 static bool rt_streams_ensure_meta_ring(RtState *st, RtCudaStreamsState *ss,

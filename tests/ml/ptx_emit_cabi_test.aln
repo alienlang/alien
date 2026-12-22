@@ -291,16 +291,17 @@
                       (list (cg/c-let "x" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u64 "out") (cg/c-var 'u64 "out"))))))
          (k-bad-ldv (cg/make-cabikernel "bl" ps 32 nil nil
                       (list (cg/c-let "a0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "a1" 'u32 (cg/c-lit 'u32 0))
-                            (cg/c-ldv 'global-acquire 'u32 2 (list "a0" "a1") (cg/c-var 'u64 "out")))))
+                            (cg/c-ldv 'global-release-gpu 'u32 2 (list "a0" "a1") (cg/c-var 'u64 "out")))))
          (k-bad-stv (cg/make-cabikernel "bs" ps 32 nil nil
-                      (list (cg/c-stv 'global-relaxed 'u32 2 (cg/c-var 'u64 "out")
+                      (list (cg/c-stv 'global-acquire 'u32 2 (cg/c-var 'u64 "out")
                                       (list (cg/c-var 'u32 "u") (cg/c-var 'u32 "u"))))))
          (k-bad-pldv (cg/make-cabikernel "bpl" ps 32 nil nil
-                       (list (cg/c-let "a0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "a1" 'u32 (cg/c-lit 'u32 0))
-                             (cg/c-pred-ldv (cg/c-lit 'bool t) 'global-acquire 'u32 2 (list "a0" "a1") (cg/c-var 'u64 "out")))))
+                       (list (cg/c-let "a0" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "a1" 'u64 (cg/c-lit 'u64 0))
+                             (cg/c-let "a2" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "a3" 'u64 (cg/c-lit 'u64 0))
+                             (cg/c-pred-ldv (cg/c-lit 'bool t) 'global-acquire 'u64 4 (list "a0" "a1" "a2" "a3") (cg/c-var 'u64 "out")))))
          (k-bad-pstv (cg/make-cabikernel "bps" ps 32 nil nil
-                       (list (cg/c-pred-stv (cg/c-lit 'bool t) 'global-relaxed 'u32 2 (cg/c-var 'u64 "out")
-                                            (list (cg/c-var 'u32 "u") (cg/c-var 'u32 "u"))))))
+                       (list (cg/c-pred-stv (cg/c-lit 'bool t) 'global-relaxed 'u64 4 (cg/c-var 'u64 "out")
+                                            (list (cg/c-var 'u64 "out") (cg/c-var 'u64 "out") (cg/c-var 'u64 "out") (cg/c-var 'u64 "out"))))))
          (k-bad-fn (cg/make-cabikernel "bfn" ps 32 nil nil (list (cg/c-fence 'bogus 'gpu))))
          (k-bad-mb (cg/make-cabikernel "bmb" ps 32 nil nil (list (cg/c-membar 'bogus))))
          (k-bad-rs (cg/make-cabikernel "brs" ps 32 nil nil
@@ -324,10 +325,10 @@
                  (not (s/contains p-ie "tanh.approx"))))
     (check! "rejects c-mul-wide i64<-u32" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-mw))) 'err))
     (check! "rejects c-mul-wide u64<-u32 with u64 operands" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-mwo))) 'err))
-    (check! "rejects c-ldv global-acquire" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-ldv))) 'err))
-    (check! "rejects c-stv global-relaxed" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-stv))) 'err))
-    (check! "rejects c-pred-ldv global-acquire" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-pldv))) 'err))
-    (check! "rejects c-pred-stv global-relaxed" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-pstv))) 'err))
+    (check! "rejects c-ldv global-release-gpu" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-ldv))) 'err))
+    (check! "rejects c-stv global-acquire" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-stv))) 'err))
+    (check! "rejects c-pred-ldv 256-bit global-acquire on sm_80" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-pldv))) 'err))
+    (check! "rejects c-pred-stv 256-bit global-relaxed on sm_80" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-pstv))) 'err))
     (check! "rejects invalid c-fence" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-fn))) 'err))
     (check! "rejects invalid c-membar" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-mb))) 'err))
     (check! "rejects invalid c-red-scoped" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-rs))) 'err))
@@ -1783,6 +1784,285 @@
          (_rm (sh/rm-rf td)))
     (check! "daemon cache key changes when lib/ptx_emit_cabi_sm100.aln changes" (not (equal h1 h2)))))
 
+;; Verifies P2-W3D general-purpose Blackwell cta_group::2, cluster, setmaxnreg, globaltimer, f16x2, and sys/cs memory ops.
+(def- test-w3d-cg2-and-sys-ops () -> bool !io
+  (let* ((ps-cg2 (list (cg/cparam-struct "tm" 64 128) (cg/cparam-ptr "out")))
+         (sm-cg2 (list (cg/csmem-extern "smem" 128)))
+         (k-cg2
+           (cg/with-minnctapersm
+             (cg/make-cabikernel "w3d_cg2_smoke" ps-cg2 384 nil sm-cg2
+               (list
+                 (cg/c-let "rk" 'u32 (cg/c-coord 'cluster-ctarank))
+                 (cg/c-setmaxnreg 'dec 80)
+                 (cg/c-setmaxnreg 'inc 208)
+                 (cg/c-let "sb" 'u32 (cg/c-smem-base "smem"))
+                 (cg/c-let "mb" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sb") (cg/c-lit 'u32 64)))
+                 (cg/c-mbar-init (cg/c-var 'u32 "mb") (cg/c-lit 'u32 1))
+                 (cg/c-fence-mbar-init)
+                 (cg/c-barrier-cluster 'arrive)
+                 (cg/c-barrier-cluster 'wait)
+                 (cg/c-let "rmb" 'u32 (cg/c-mapa-cluster (cg/c-var 'u32 "mb") (cg/c-lit 'u32 0)))
+                 (cg/c-mbar-arrive-tx-cluster (cg/c-var 'u32 "rmb") (cg/c-lit 'u32 128))
+                 (cg/c-let "tm_p" 'u64 (cg/c-param-addr "tm"))
+                 (cg/c-tma-load-3d-cg2 (cg/c-var 'u32 "sb") (cg/c-var 'u64 "tm_p")
+                                       (cg/c-lit 'i32 0) (cg/c-lit 'i32 0) (cg/c-lit 'i32 0)
+                                       (cg/c-var 'u32 "mb"))
+                 (cg/c-mbar-wait (cg/c-var 'u32 "mb") (cg/c-lit 'u32 0))
+                 (cg/c-mbar-arrive-cluster (cg/c-var 'u32 "rmb"))
+                 (cg/c-tcgen05-alloc-cg2 (cg/c-var 'u32 "sb") 512)
+                 (cg/c-tcgen05-relinquish-cg2)
+                 (cg/c-let "tm_col" 'u32 (cg/c-lit 'u32 0))
+                 (cg/c-tcgen05-mma-cg2 'f16 'ss (cg/c-var 'u32 "tm_col") (cg/c-lit 'u64 0) (cg/c-lit 'u64 0) (cg/c-lit 'u32 0) 0)
+                 (cg/c-tcgen05-commit-cg2 (cg/c-var 'u32 "mb") (cg/c-lit 'u16 3))
+                 (cg/c-mbar-wait (cg/c-var 'u32 "mb") (cg/c-lit 'u32 1))
+                 (cg/c-tcgen05-fence 'after)
+                 (cg/c-tcgen05-dealloc-cg2 (cg/c-var 'u32 "tm_col") 512)
+                 (cg/c-st 'global 'u32 (cg/c-var 'u64 "out") (cg/c-var 'u32 "rk"))))
+             1))
+         (r-cg2 (cg/emit-cabi-module-ver 'sm_100f "9.0" (list k-cg2)))
+         (p-cg2 (if (eq (car r-cg2) 'ok) (cdr r-cg2) (error (str (cdr r-cg2)))))
+         (ps-sys (list (cg/cparam-ptr "p") (cg/cparam-ptr "q") (cg/cparam-scalar "a" 'f32) (cg/cparam-scalar "b" 'f32)))
+         (k-sys-fix
+           (cg/make-cabikernel "w3d_sys_smoke" ps-sys 128 nil nil
+             (list
+               (cg/c-let "t0" 'u64 (cg/c-globaltimer))
+               (cg/c-let "pk" 'u32 (cg/c-pack-f16x2 (cg/c-var 'f32 "a") (cg/c-var 'f32 "b")))
+               (cg/c-let "v0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v1" 'u32 (cg/c-lit 'u32 0))
+               (cg/c-let "v2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "v3" 'u32 (cg/c-lit 'u32 0))
+               (cg/c-ldv 'global-cs 'u32 2 (list "v0" "v1") (cg/c-var 'u64 "p"))
+               (cg/c-ldv 'global-volatile 'u32 4 (list "v0" "v1" "v2" "v3") (cg/c-var 'u64 "p"))
+               (cg/c-let "cg0" 'u32 (cg/c-ld 'u32 'global-cg (cg/c-var 'u64 "p")))
+               (cg/c-let "aq0" 'u64 (cg/c-ld 'u64 'global-acquire-sys (cg/c-var 'u64 "p")))
+               (cg/c-let "rx0" 'u32 (cg/c-ld 'u32 'global-relaxed-gpu (cg/c-var 'u64 "p")))
+               (cg/c-let "rxs" 'u32 (cg/c-ld 'u32 'global-relaxed-sys (cg/c-var 'u64 "p")))
+               (cg/c-st 'global-cs 'u32 (cg/c-var 'u64 "q") (cg/c-binop 'u32 'add (cg/c-var 'u32 "pk") (cg/c-var 'u32 "cg0")))
+               (cg/c-st 'global-relaxed-gpu 'u64 (cg/c-var 'u64 "q") (cg/c-binop 'u64 'add (cg/c-var 'u64 "t0") (cg/c-var 'u64 "aq0")))
+               (cg/c-st 'global-relaxed-sys 'u32 (cg/c-var 'u64 "q") (cg/c-binop 'u32 'add (cg/c-var 'u32 "rx0") (cg/c-var 'u32 "rxs")))
+               (cg/c-atom "v2" 'relaxed-gpu-global 'add 'u32 (cg/c-var 'u64 "q") (cg/c-lit 'u32 1))
+               (cg/c-fence 'sc 'sys))))
+         (r-sys (cg/emit-cabi-module 'sm_80 (list k-sys-fix)))
+         (p-sys (if (eq (car r-sys) 'ok) (cdr r-sys) (error (str (cdr r-sys)))))
+         (k-bad-nr (cg/make-cabikernel "bnr" ps-sys 32 nil nil (list (cg/c-setmaxnreg 'inc 25))))
+         (k-bad-sm (cg/make-cabikernel "bsm" ps-sys 32 nil nil (list (cg/c-barrier-cluster 'arrive))))
+         (k-bad-vld (cg/make-cabikernel "bvld" ps-sys 32 nil nil
+                      (list (cg/c-let "a0" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "a1" 'u64 (cg/c-lit 'u64 0))
+                            (cg/c-let "a2" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "a3" 'u64 (cg/c-lit 'u64 0))
+                            (cg/c-ldv 'global-cs 'u64 4 (list "a0" "a1" "a2" "a3") (cg/c-var 'u64 "p")))))
+         (k-ok-vld (cg/make-cabikernel "ovld" ps-sys 32 nil nil
+                     (list (cg/c-let "a0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "a1" 'u32 (cg/c-lit 'u32 0))
+                           (cg/c-ldv 'global-acquire-sys 'u32 2 (list "a0" "a1") (cg/c-var 'u64 "p"))
+                           (cg/c-stv 'global-release-sys 'u32 2 (cg/c-var 'u64 "q")
+                                     (list (cg/c-var 'u32 "a0") (cg/c-var 'u32 "a1"))))))
+         (r-ok-vld (cg/emit-cabi-module 'sm_80 (list k-ok-vld)))
+         (k-bad-cg2 (mk-ptx2 "9.0" "sm_100f" "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r0];")))
+    (check! "sm_100f cta_group::2 + cluster + setmaxnreg emits and passes verify-cabi-ptx"
+            (and (equal (cg/verify-cabi-ptx p-cg2) '(ok . 1))
+                 (s/contains p-cg2 "tcgen05.mma.cta_group::2.kind::f16")
+                 (s/contains p-cg2 "cp.async.bulk.tensor.3d.cta_group::2.shared::cta.global.tile.mbarrier::complete_tx::bytes")
+                 (s/contains p-cg2 "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64")
+                 (s/contains p-cg2 "mapa.shared::cluster.u32")
+                 (s/contains p-cg2 "setmaxnreg.inc.sync.aligned.u32 208;")))
+    (check! "sm_80 globaltimer + f16x2 + cs/cg/volatile/relaxed/acquire/fence.sc.sys emits and passes verify-cabi-ptx"
+            (and (equal (cg/verify-cabi-ptx p-sys) '(ok . 1))
+                 (eq (car r-ok-vld) 'ok)
+                 (equal (cg/verify-cabi-ptx (cdr r-ok-vld)) '(ok . 1))
+                 (s/contains p-sys "%globaltimer")
+                 (s/contains p-sys "cvt.rn.f16x2.f32")
+                 (s/contains p-sys "ld.volatile.global.v4.u32")
+                 (s/contains p-sys "ld.acquire.sys.global.u64")
+                 (s/contains p-sys "atom.relaxed.gpu.global.add.u32")
+                 (s/contains p-sys "fence.sc.sys;")))
+    (check! "negative checks reject invalid setmaxnreg, sm_80 cluster/cg2, 256-bit sm_80 vec ld, and 1-op multicast commit"
+            (and (eq (car (cg/emit-cabi-module-ver 'sm_100f "9.0" (list k-bad-nr))) 'err)
+                 (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-sm))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_90a "8.6" (list k-cg2))) 'err)
+                 (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-vld))) 'err)
+                 (eq (car (cg/verify-cabi-ptx k-bad-cg2)) 'err)))))
+
+;; Verifies P2-W3D R1 adversarial review hardening: cluster barrier fence publication, exact operand/modifier/range
+;; checks, mixed cta_group rejection, ordered ld/st legality, emit-time type checks, explicit cta_group::1 TMA, and sm_50 legacy C-ABI.
+(def- test-w3d-r2-verifier-hardening () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "p") (cg/cparam-scalar "u" 'u32) (cg/cparam-scalar "x" 'u64)))
+         (k-bad-f16 (cg/make-cabikernel "bf16" ps 32 nil nil
+                      (list (cg/c-let "z" 'u32 (cg/c-pack-f16x2 (cg/c-var 'u32 "u") (cg/c-var 'u32 "u"))))))
+         (k-bad-mapa (cg/make-cabikernel "bmapa" ps 32 nil nil
+                       (list (cg/c-let "z" 'u32 (cg/c-mapa-cluster (cg/c-var 'u64 "x") (cg/c-lit 'u32 0))))))
+         (k-bad-cm (cg/make-cabikernel "bcm" ps 32 nil nil
+                     (list (cg/c-tcgen05-commit-cg2 (cg/c-var 'u32 "u") (cg/c-var 'u32 "u")))))
+         (k-mix-cg (cg/make-cabikernel "bmix" ps 32 nil (list (cg/csmem-static "s" 16 16))
+                     (list (cg/c-let "sb" 'u32 (cg/c-smem-base "s"))
+                           (cg/c-tcgen05-alloc (cg/c-var 'u32 "sb") 64)
+                           (cg/c-tcgen05-relinquish-cg2))))
+         (k-sm50 (cg/make-cabikernel "k50" ps 32 nil nil
+                   (list (cg/c-st 'global 'u32 (cg/c-var 'u64 "p") (cg/c-var 'u32 "u")))))
+         (r-sm50 (cg/emit-cabi-module-ver 'sm_50 "6.0" (list k-sm50)))
+         (tma-cg1-ok (mk-ptx2 "9.0" "sm_100f"
+                       (cat "mbarrier.init.shared::cta.b64 [%r0], 1;\nfence.mbarrier_init.release.cluster;\n"
+                            "barrier.cluster.arrive.aligned;\nbarrier.cluster.wait.aligned;\n"
+                            "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r0], 16;\n"
+                            "cp.async.bulk.tensor.3d.cta_group::1.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {%r2, %r3, %r4}], [%r0];\n"
+                            "L_W:\nmbarrier.try_wait.parity.shared::cta.b64 %p0, [%r0], 0;\n@!%p0 bra L_W;")))
+         (tma-canon-ok (mk-ptx2 "9.0" "sm_100f"
+                         (cat "mbarrier.init.shared::cta.b64 [%r0], 1;\nfence.mbarrier_init.release.cluster;\n"
+                              "barrier.cluster.arrive.aligned;\nbarrier.cluster.wait.aligned;\n"
+                              "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r0], 16;\n"
+                              "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.cta_group::2 [%r1], [%rd0, {%r2, %r3, %r4}], [%r0];\n"
+                              "L_W:\nmbarrier.try_wait.parity.shared::cta.b64 %p0, [%r0], 0;\n@!%p0 bra L_W;")))
+         (tma-unpub (mk-ptx2 "9.0" "sm_100f"
+                      (cat "mbarrier.init.shared::cta.b64 [%r0], 1;\n"
+                           "barrier.cluster.arrive.aligned;\nbarrier.cluster.wait.aligned;\n"
+                           "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r0], 16;\n"
+                           "cp.async.bulk.tensor.3d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {%r2, %r3, %r4}], [%r0];\n"
+                           "L_W:\nmbarrier.try_wait.parity.shared::cta.b64 %p0, [%r0], 0;\n@!%p0 bra L_W;")))
+         (mc-nosh-ok (mk-ptx2 "9.0" "sm_100f" "tcgen05.commit.cta_group::2.mbarrier::arrive::one.multicast::cluster.b64 [%r0], 3;"))
+         (bcl-rlx-ok (mk-ptx2 "8.0" "sm_90" "barrier.cluster.arrive.relaxed.aligned;")))
+    (check! "R2 emit-time guards reject non-f32 f16x2, u64 mapa, u32 commit mask, and mixed tcgen05 cta_groups"
+            (and (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-f16))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_90 "7.8" (list k-bad-mapa))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_100f "9.0" (list k-bad-cm))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_100f "9.0" (list k-mix-cg))) 'err)))
+    (check! "R2 verifier rejects unpublished cluster mbarrier init, invalid cluster/sync/setmaxnreg/mapa/mov/ld/st/commit/mixed-cg"
+            (and (eq (car (cg/verify-cabi-ptx tma-unpub)) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mapa.shared::cluster.u32 %r0, %r1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mapa.shared::cluster.u32 %r0, %rd0, 0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "setmaxnreg.inc.sync.aligned.u32 25;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "setmaxnreg.inc.sync.aligned.u32 0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "setmaxnreg.inc.u32 64;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "barrier.cluster.sync.aligned;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "barrier.cluster.arrive.aligned 0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "fence.sc.sys 0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 %rd0, [%r0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "mov.u32 %r0, %cluster_ctarank;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "mov.u32 %r0, %globaltimer;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "ld.global.cs.v4.u64 {%rd0,%rd1,%rd2,%rd3}, [%rd0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "ld.volatile.global.ca.u32 %r0, [%rd0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "ld.relaxed.global.u32 %r0, [%rd0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "ld.release.gpu.global.u32 %r0, [%rd0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "st.acquire.gpu.global.u32 [%rd0], %r0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r0], 65536;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r0], 64;\ntcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;"))) 'err)))
+    (check! "R2 verifier accepts explicit cta_group::1 TMA, canonical cg2 TMA order, mc commit without shared::cluster, barrier.cluster relaxed, and sm_50 legacy C-ABI"
+            (and (equal (cg/verify-cabi-ptx tma-cg1-ok) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx tma-canon-ok) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx mc-nosh-ok) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx bcl-rlx-ok) '(ok . 2))
+                 (eq (car r-sm50) 'ok)
+                 (equal (cg/verify-cabi-ptx (cdr r-sm50)) '(ok . 1))))))
+
+;; Verifies P2-W3D R2 adversarial review hardening: cluster arrive+wait rendezvous mutants, legacy sm_50/70/75 floors,
+;; global-only 256-bit v4.64, exact %cluster_nctarank width & non-substring matching, fence/mbarrier/ordered-param rules,
+;; legal mapa.u64 & unaligned barrier.cluster, and BF16-safe GELU (0.5*x)*(1+erf) multiply order.
+(def- test-w3d-r3-verifier-and-gelu () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "p") (cg/cparam-scalar "a" 'f32) (cg/cparam-scalar "b" 'f32)))
+         (k-bf16-50 (cg/make-cabikernel "b50" ps 32 nil nil
+                      (list (cg/c-let "h" 'bf16 (cg/c-f32-to-bf16 (cg/c-var 'f32 "a"))))))
+         (k-f16x2-70 (cg/make-cabikernel "f70" ps 32 nil nil
+                       (list (cg/c-let "z" 'u32 (cg/c-pack-f16x2 (cg/c-var 'f32 "a") (cg/c-var 'f32 "b"))))))
+         (k-acq-50 (cg/make-cabikernel "a50" ps 32 nil nil
+                     (list (cg/c-let "v" 'u32 (cg/c-ld 'u32 'global-acquire-sys (cg/c-var 'u64 "p"))))))
+         (k-sh256 (cg/make-cabikernel "s256" ps 32 nil (list (cg/csmem-static "s" 32 64))
+                    (list (cg/c-let "sb" 'u32 (cg/c-smem-base "s"))
+                          (cg/c-let "d0" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "d1" 'u64 (cg/c-lit 'u64 0))
+                          (cg/c-let "d2" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "d3" 'u64 (cg/c-lit 'u64 0))
+                          (cg/c-ldv 'shared 'u64 4 (list "d0" "d1" "d2" "d3") (cg/c-var 'u32 "sb")))))
+         (k-gelu (cg/make-cabikernel "g_bf16" ps 32 nil nil
+                   (list (cg/c-let "y" 'f32 (cg/c-lit 'f32 0.0))
+                         (cg/c-gelu-erf-exact "y" (cg/c-var 'f32 "a"))
+                         (cg/c-st 'global 'f32 (cg/c-var 'u64 "p") (cg/c-var 'f32 "y")))))
+         (r-gelu (cg/emit-cabi-module 'sm_80 (list k-gelu)))
+         (p-gelu (if (eq (car r-gelu) 'ok) (cdr r-gelu) ""))
+         (tma-no-wait (mk-ptx2 "9.0" "sm_100f"
+                        (cat "mbarrier.init.shared::cta.b64 [%r0], 1;\nfence.mbarrier_init.release.cluster;\n"
+                             "barrier.cluster.arrive.aligned;\n"
+                             "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r0], 16;\n"
+                             "cp.async.bulk.tensor.3d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {%r2, %r3, %r4}], [%r0];\n"
+                             "L_W:\nmbarrier.try_wait.parity.shared::cta.b64 %p0, [%r0], 0;\n@!%p0 bra L_W;")))
+         (tma-no-rend (mk-ptx2 "9.0" "sm_100f"
+                        (cat "mbarrier.init.shared::cta.b64 [%r0], 1;\nfence.mbarrier_init.release.cluster;\n"
+                             "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r0], 16;\n"
+                             "cp.async.bulk.tensor.3d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r1], [%rd0, {%r2, %r3, %r4}], [%r0];\n"
+                             "L_W:\nmbarrier.try_wait.parity.shared::cta.b64 %p0, [%r0], 0;\n@!%p0 bra L_W;")))
+         (user-reg-ok ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k0()\n{\n    ret;\n}\n.visible .entry k1()\n{\n    .reg .u32 %cluster_ctarank_copy;\n    .reg .u32 %r0;\n    mov.u32 %cluster_ctarank_copy, 0;\n    mov.u32 %r0, %cluster_ctarank_copy;\n    ret;\n}\n"))
+    (check! "R3 emitter rejects sm_50 bf16/acquire, sm_70 f16x2, and sm_100f 256-bit shared v4.u64"
+            (and (eq (car (cg/emit-cabi-module-ver 'sm_50 "6.0" (list k-bf16-50))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_70 "7.0" (list k-f16x2-70))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_50 "6.0" (list k-acq-50))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_100f "9.0" (list k-sh256))) 'err)))
+    (check! "R3 verifier rejects missing cluster wait/rendezvous, mov.u64 %cluster_nctarank, 4-op mbarrier, unscoped fence, ordered param, sm_50 floors, and 256-bit shared ld/st"
+            (and (eq (car (cg/verify-cabi-ptx tma-no-wait)) 'err)
+                 (eq (car (cg/verify-cabi-ptx tma-no-rend)) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.8" "sm_90" "mov.u64 %rd0, %cluster_nctarank;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], 1, 2;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "fence.mbarrier_init.release;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.8" "sm_90" "ld.acquire.sys.param.u64 %rd0, [%rd0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "ld.acquire.sys.global.u32 %r0, [%rd0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "redux.sync.add.u32 %r0, %r1, 0xffffffff;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "ld.shared.v4.u64 {%rd0,%rd1,%rd2,%rd3}, [%r0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "st.shared.v4.u64 [%r0], {%rd0,%rd1,%rd2,%rd3};"))) 'err)))
+    (check! "R3 verifier accepts user %cluster_ctarank_copy on sm_80, mapa.u64, unaligned barrier.cluster, and BF16-safe GELU (0.5*x)*(1+erf)"
+            (and (equal (cg/verify-cabi-ptx user-reg-ok) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mapa.shared::cluster.u64 %rd0, %rd1, %r0;")) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "barrier.cluster.arrive;\nbarrier.cluster.wait;")) '(ok . 2))
+                 (eq (car r-gelu) 'ok)
+                 (equal (cg/verify-cabi-ptx p-gelu) '(ok . 1))
+                 (s/contains p-gelu "mul.rn.f32 %tf0, 0f3F000000, ")))))
+
+;; Verifies P2-W3D R3 adversarial review hardening: multicast commit / shared::cluster rendezvous coverage,
+;; strict legacy sm_50/70/75 PTX 6.0 scalar allowlist, fence.proxy.alias v7.5 floor, and remote mbarrier operand types.
+(def- test-w3d-r4-verifier-hardening () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "p") (cg/cparam-scalar "a" 'f32) (cg/cparam-scalar "b" 'f32)))
+         (k-dp4a (cg/make-cabikernel "dp50" ps 32 nil nil
+                   (list (cg/c-st 'global 'i32 (cg/c-var 'u64 "p")
+                                  (cg/c-dp4a (cg/c-lit 'i32 1) (cg/c-lit 'i32 2) (cg/c-lit 'i32 3))))))
+         (k-tanh (cg/make-cabikernel "th70" ps 32 nil nil
+                   (list (cg/c-st 'global 'f32 (cg/c-var 'u64 "p") (cg/c-math 'tanh-approx (cg/c-var 'f32 "a"))))))
+         (k-maxnan (cg/make-cabikernel "mn70" ps 32 nil nil
+                     (list (cg/c-st 'global 'f32 (cg/c-var 'u64 "p")
+                                    (cg/c-binop 'f32 'max-nan (cg/c-var 'f32 "a") (cg/c-var 'f32 "b"))))))
+         (k-red64 (cg/make-cabikernel "r64" ps 32 nil nil
+                    (list (cg/c-red 'add 'f64 (cg/c-var 'u64 "p") (cg/c-lit 'f64 1.0)))))
+         (early-mc (mk-ptx2 "9.0" "sm_100f"
+                     (cat "mbarrier.init.shared::cta.b64 [%r0], 1;\nfence.mbarrier_init.release.cluster;\n"
+                          "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r0], 3;\n"
+                          "barrier.cluster.arrive.aligned;\nbarrier.cluster.wait.aligned;")))
+         (early-cl-st (mk-ptx2 "9.0" "sm_100f"
+                        (cat "mbarrier.init.shared::cta.b64 [%r0], 1;\nfence.mbarrier_init.release.cluster;\n"
+                             "barrier.cluster.arrive.aligned;\nst.shared::cluster.u32 [%r0], %r1;\nbarrier.cluster.wait.aligned;"))))
+    (check! "R4 legacy emitter rejects dp4a/sm_50, tanh/sm_70, max.NaN/6.0, red.f64/sm_50"
+            (and (eq (car (cg/emit-cabi-module-ver 'sm_50 "6.0" (list k-dp4a))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_70 "6.0" (list k-tanh))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_70 "6.0" (list k-maxnan))) 'err)
+                 (eq (car (cg/emit-cabi-module-ver 'sm_50 "6.0" (list k-red64))) 'err)))
+    (check! "R4 verifier rejects early multicast commit/shared::cluster store, legacy non-scalar ops, fence.proxy.alias <7.5, and bad remote mbarrier operands"
+            (and (eq (car (cg/verify-cabi-ptx early-mc)) 'err)
+                 (eq (car (cg/verify-cabi-ptx early-cl-st)) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "tanh.approx.f32 %f0, %f1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_70" "ex2.approx.f16 %h0, %h1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_70" "min.f16 %h0, %h1, %h2;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "atom.global.add.noftz.f16x2 %r0, [%rd0], %r1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_75" "cvt.rn.relu.f16.f32 %h0, %f0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.3" "sm_75" "ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%r0}, [%r1];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "fence.proxy.alias;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.4" "sm_80" "fence.proxy.alias;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, %r0, 1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], %rd0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%f0], 1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%p0], 1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], 0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], +0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], -1;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "ld.weak.global.u32 %r0, [%rd0];"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "st.weak.global.u32 [%rd0], %r0;"))) 'err)
+                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "atom.global.cas.b16 %h0, [%rd0], %h0, %h1;"))) 'err)))
+    (check! "R4 verifier accepts membar.{cta,gl,sys} on sm_50, fence.proxy.alias at 7.5, and valid 2/3-op remote mbarrier.arrive.shared::cluster"
+            (and (equal (cg/verify-cabi-ptx (mk-ptx2 "6.0" "sm_50" "membar.cta;\nmembar.gl;\nmembar.sys;")) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "7.5" "sm_80" "fence.proxy.alias;")) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], %r1;")) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0+8], 1;")) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], +1;")) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%r0], +0x1;")) '(ok . 2))
+                 (equal (cg/verify-cabi-ptx (mk-ptx2 "8.0" "sm_90" "mbarrier.arrive.shared::cluster.b64 _, [%rd0], 1;")) '(ok . 2))))))
+
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (test-shadowing)
@@ -1806,6 +2086,10 @@
   (test-w3c-r5-isa-differential)
   (test-w3c-r6-hardening)
   (test-w3c-r1-cache-invalidation)
+  (test-w3d-cg2-and-sys-ops)
+  (test-w3d-r2-verifier-hardening)
+  (test-w3d-r3-verifier-and-gelu)
+  (test-w3d-r4-verifier-hardening)
   (test-logf-ieee-regression)
   (test-gelu-overflow-safety)
   (test-negative-validation)
