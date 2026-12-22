@@ -82,14 +82,12 @@ private theorem meta_write_ref (mt : List Int) (hm : 10 ≤ aI64VecLenTyped mt)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64VecLenTyped mt) :
     gif_checked_gif_meta_rc_typed (gif_checked_meta_fail_typed mt e) = e := by
-  have hlen : aI64VecLenTyped (gif_checked_meta_fail_typed mt e) = aI64VecLenTyped mt :=
-    meta_write_len mt e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
-  unfold gif_checked_gif_meta_rc_typed gif_checked_get_i64_typed
-  rw [hlen]
+  unfold gif_checked_gif_meta_rc_typed gif_checked_get_i64_typed gif_checked_meta_fail_typed
+  rw [meta_write_len]
   simp only [show ¬ (aI64VecLenTyped mt < 10) by omega, ↓reduceDIte,
              show ((decide ((0 : Int) ≥ 0)) && (decide ((0 : Int) < aI64VecLenTyped mt))) = true by
                simp only [Bool.and_eq_true, decide_eq_true_eq]; omega]
-  exact meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) 0 (by omega) (by omega)
+  exact meta_write_ref mt hm _ _ _ _ _ _ _ _ _ _ 0 (by omega) (by omega)
 
 private theorem clear_short_meta_loop_len (mt : List Int) (i rem : Int) (hrem : rem ≥ 0) :
     aI64VecLenTyped (gif_checked_clear_short_meta_loop_typed mt i rem hrem) =
@@ -736,7 +734,7 @@ theorem gif_gct_and_lct_truncation_universal
       simp only [show ((0 : Int) = 1) = False by decide, ↓reduceDIte, Bool.false_eq_true, hctb, hnf, hpx, htrunc]
       split
       · omega
-      · exact congrArg (gif_checked_meta_fail_typed mt) (by omega)
+      next => simp only [Bool.false_eq_true, reduceDIte]
     · have hf4 : gif_checked_flag_set_p_typed flags 4 = false := by
         cases h : gif_checked_flag_set_p_typed flags 4
         · rfl
@@ -967,7 +965,7 @@ theorem gif_lzw_min_code_size_hardening_universal
       simp only [show ((0 : Int) = 1) = False by decide, ↓reduceDIte, Bool.false_eq_true, hctb, hnf, hpx, hnfit, hge]
       split
       · omega
-      · exact congrArg (gif_checked_meta_fail_typed mt) (by omega)
+      next => simp only [Bool.false_eq_true, reduceDIte]
     · have hf4 : gif_checked_flag_set_p_typed flags 4 = false := by
         cases h : gif_checked_flag_set_p_typed flags 4
         · rfl
@@ -991,7 +989,7 @@ theorem gif_lzw_min_code_size_hardening_universal
                    (gif_checked_get_u8_typed buf (cur + 9)) ≥ end_) by omega, hmcsb]
       split
       · omega
-      · exact congrArg (gif_checked_meta_fail_typed mt) (by omega)
+      next => simp only [Bool.false_eq_true, reduceDIte]
     · have hf4 : gif_checked_flag_set_p_typed flags 4 = false := by
         cases h : gif_checked_flag_set_p_typed flags 4
         · rfl
@@ -1121,7 +1119,7 @@ theorem gif_frame_count_and_total_pixels_bomb_universal
       simp only [show ((0 : Int) = 1) = False by decide, ↓reduceDIte, Bool.false_eq_true, hctb, hnf, hpx]
       split
       · omega
-      · exact congrArg (gif_checked_meta_fail_typed mt) (by omega)
+      next => simp only [Bool.false_eq_true, reduceDIte]
     · have hf4 : gif_checked_flag_set_p_typed flags 4 = false := by
         cases h : gif_checked_flag_set_p_typed flags 4
         · rfl
