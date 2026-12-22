@@ -1969,29 +1969,17 @@
                    ins)))
       (xa-fs-mir-x64-relabel (cdr ir) leaf-set (cons ins1 acc)))))
 
-;; Compute AArch64 stack frame size in bytes from prologue `stp-pre` and `sub-i sp, sp, imm`.
-(def- xa-fs-a64-frame-bytes (ir acc)
-  (if (null ir)
-    acc
-    (let* ((ins (car ir)) (op (car ins)))
-      (cond
-        ((or (eq op 'lbl) (eq op 'mov-rr)) (xa-fs-a64-frame-bytes (cdr ir) acc))
-        ((and (eq op 'stp-pre) (fx= (nth 3 ins) 31) (fx< (nth 4 ins) 0))
-         (xa-fs-a64-frame-bytes (cdr ir) (fx+ acc (fx* (fx- 0 (nth 4 ins)) 8))))
-        ((and (eq op 'sub-i) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
-         (xa-fs-a64-frame-bytes (cdr ir) (fx+ acc (nth 3 ins))))
-        ((and (eq op 'sub-i12) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
-         (xa-fs-a64-frame-bytes (cdr ir) (fx+ acc (fxshl (nth 3 ins) 12))))
-        (t acc)))))
-
-;; Serialize x86-64 per-leaf canonical MIR entries for `(xa-air-mir-dump "x64-alien-s" nil nil (...))`.
-(def- xa-fs-mir-x64-entries (prepped leaves leaf-set acc)
+;; Serialize x86-64 per-leaf canonical MIR entries (`v2-p` appends `(ev 1 (air-fn ...) (tier2-v1 ...))` evidence).
+(def- xa-fs-mir-x64-entries (prepped leaves lfuncs leaf-set v2-p acc)
   (if (null prepped)
     (bytes-concat (reverse acc))
     (let* ((ir (xa-fs-mir-x64-relabel (cdr (car prepped)) leaf-set nil))
            (mir-nm (cat "xfn:" (nth 0 (car leaves))))
-           (ent (bytes-concat (list "(" (xa-ir-sexp-esc mir-nm) " 0 0 t\n" (xa-ir-sexp-list ir) " nil)\n"))))
-      (xa-fs-mir-x64-entries (cdr prepped) (cdr leaves) leaf-set (cons ent acc)))))
+           (fb (if v2-p (xa-fs-x64-frame-bytes ir nil 0 0) 0))
+           (ev (if v2-p (xa-be-x64-tier2-dump-ev-data (car lfuncs) ir nil) ""))
+           (ent (bytes-concat (list "(" (xa-ir-sexp-esc mir-nm) " 0 " (str fb) " t\n"
+                                    (xa-ir-sexp-list ir) " nil" ev ")\n"))))
+      (xa-fs-mir-x64-entries (cdr prepped) (cdr leaves) (if (pairp lfuncs) (cdr lfuncs) nil) leaf-set v2-p (cons ent acc)))))
 
 ;; Serialize AArch64 per-leaf canonical MIR entries for `(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (...))`.
 (def- xa-fs-mir-a64-entries (prepped lfuncs acc)
@@ -2000,7 +1988,7 @@
     (let* ((ir (cdr (car prepped)))
            (afn (car lfuncs))
            (nm (xa-air-fn-name afn))
-           (fb (xa-fs-a64-frame-bytes ir 0))
+           (fb (xa-fs-a64-frame-bytes ir nil 0 0))
            (ent (bytes-concat (list "(" (xa-ir-sexp-esc nm) " 0 " (str fb) " t\n"
                                     (xa-dump-air-a64-insts ir) " nil"
                                     (xa-be-a64-mir-dump-ev-data afn ir nil) ")\n"))))
@@ -2009,8 +1997,10 @@
 ;; Emit canonical post-relaxation MIR dump keeping `"rt_prim_oob"` and unprefixed canonical labels.
 (def- xa-fs-build-mir (isa prepped leaves lfuncs)
   (if (equal isa "x86-64")
-    (bytes-concat (list "(xa-air-mir-dump \"x64-alien-s\" nil nil\n(\n"
-                        (xa-fs-mir-x64-entries prepped leaves (xa-air-sroa-defs-dsts leaves (map)) nil) "))\n"))
+    (let ((v2-p (xa-fs-lfuncs-has-fs-stack-p lfuncs)))
+      (bytes-concat (list (if v2-p "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
+                            "(xa-air-mir-dump \"x64-alien-s\" nil nil\n(\n")
+                          (xa-fs-mir-x64-entries prepped leaves lfuncs (xa-air-sroa-defs-dsts leaves (map)) v2-p nil) "))\n")))
     (bytes-concat (list (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) "(\n"
                         (xa-fs-mir-a64-entries prepped lfuncs nil) "))\n"))))
 

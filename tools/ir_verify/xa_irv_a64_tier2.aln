@@ -136,7 +136,7 @@
            (t nil)))))
 
 ;; True when dumped layout row list `gots` matches recomputed rows `exps` entry for entry.
-(def- xav-t2-layout-eq-p (gots exps) -> bool
+(def xav-t2-layout-eq-p (gots exps) -> bool
   (cond
     ((and (null gots) (null exps)) t)
     ((or (not (pairp gots)) (not (pairp exps))) nil)
@@ -438,7 +438,7 @@
       (if (xav-t2-sexp-has-id-p body pnm) t (xav-t2-blks-use-p (cdr blks) pnm)))))
 
 ;; Index of first call instruction (`bl`/`blr` on a64, op `9`/`59` on x64) in `imap`, or `n`.
-(def- xav-t2-first-call-idx ((arch str) imap (i i64) (n i64)) -> i64
+(def xav-t2-first-call-idx ((arch str) imap (i i64) (n i64)) -> i64
   (if (fx>= i n)
     n
     (let ((ins (vec-ref imap i)))
@@ -450,7 +450,7 @@
 
 ;; Destination register written by Tier-2 incoming load instruction `ins` for slot `j`, or -1 if `ins` is not a valid
 ;; load from `[fp + 16 + 8*j]`.
-(def- xav-t2-in-load-dst ((arch str) ins (j i64)) -> i64
+(def xav-t2-in-load-dst ((arch str) ins (j i64)) -> i64
   (let ((want (fx+ 16 (fx* 8 j))))
     (cond
       ((equal arch "a64")
@@ -601,14 +601,13 @@
       (t nil))))
 
 ;; True when machine instruction `ins` changes `sp` or transfers control between a Tier-2 store and its call.
-(def- xav-t2-bar-inst-p ((arch str) ins) -> bool
+(def xav-t2-bar-inst-p ((arch str) ins) -> bool
   (cond
     ((not (pairp ins)) nil)
     ((equal arch "a64")
      (let ((op (car ins)))
-       (or (eq op 'lbl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz)
-           (eq op 'bl) (eq op 'blr) (eq op 'br) (eq op 'ret) (eq op 'brk)
-           (eq op 'stp-pre) (eq op 'ldp-post)
+       (or (case op ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+                      bl blr br ret brk stp-pre ldp-post) t) (else nil))
            (and (or (eq op 'sub-i) (eq op 'add-i) (eq op 'sub-i12) (eq op 'add-i12)
                     (eq op 'sub-r) (eq op 'add-r) (eq op 'sub-ext) (eq op 'add-ext) (eq op 'mov-rr))
                 (pairp (cdr ins)) (equal (nth 1 ins) 31)))))
@@ -1733,7 +1732,7 @@
       (t tmap))))
 
 ;; Classify AArch64 fixed-offset store byte span `[lo, hi)` relative to `base`, returning `(values is-store base lo hi)`.
-(def- xav-t2-a64-store-span ((ins list)) -> (values bool i64 i64 i64)
+(def xav-t2-a64-store-span ((ins list)) -> (values bool i64 i64 i64)
   (let ((op (car ins)))
     (case op
       ((stur-x str-x stur-d str-d) (let ((o (xav-i3 ins))) (values t (xav-i2 ins) o (fx+ o 8))))
@@ -1746,7 +1745,7 @@
       (else (values nil -1 0 0)))))
 
 ;; True when AArch64 instruction `ins` is a register-indexed or atomic store (unknown byte offset -> drop all `m:*`).
-(def- xav-t2-a64-dyn-store-p ((ins list)) -> bool
+(def xav-t2-a64-dyn-store-p ((ins list)) -> bool
   (case (car ins)
     ((str-rx str-rw str-rh str-rb str-rd str-rs str-rq
       stlr-x stlr-w stlr-h stlr-b stlxr-x stlxr-w stlxr-h stlxr-b
@@ -2013,11 +2012,11 @@
 ;; True when AArch64 opcode `op` terminates a basic block.
 (def- xav-t2-a64-term-p (op) -> bool
   (case op
-    ((b br ret bcond cbz cbnz tbz tbnz brk) t)
+    ((b b-far br ret bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far brk) t)
     (else nil)))
 
 ;; Build `(bmap l2b)` for an AArch64 instruction vector `imap[0..n)`.
-(def- xav-t2-a64-index-loop (imap (idx i64) (n i64) (cur-s i64) (nb i64) (prev-term bool) blks-rev l2b)
+(def xav-t2-a64-index-loop (imap (idx i64) (n i64) (cur-s i64) (nb i64) (prev-term bool) blks-rev l2b)
   (if (fx>= idx n)
     (let ((b2 (if (fx> idx cur-s) (cons (cons cur-s idx) blks-rev) blks-rev)))
       (values (xav-t2-list-to-vec (reverse b2)) l2b))
@@ -2032,7 +2031,7 @@
       (xav-t2-a64-index-loop imap (fx+ idx 1) n ns nb1 (xav-t2-a64-term-p op) blks1 l2b1))))
 
 ;; Build `tbl-lbl -> target-lbls` map from AArch64 jump-table metadata `jtbls`.
-(def- xav-t2-a64-jtbl-map (jtbls acc)
+(def xav-t2-a64-jtbl-map (jtbls acc)
   (if (not (pairp jtbls))
     acc
     (let ((jt (car jtbls)))
@@ -2061,7 +2060,7 @@
       (xav-t2-a64-jtbl-succs (cdr slots) l2b (if (has l2b tk) (cons (get l2b tk) acc) acc)))))
 
 ;; Compute intra-function CFG successor block IDs for AArch64 block `b` in `[0, nb)`.
-(def- xav-t2-a64-blk-succs ((b i64) (nb i64) bmap imap l2b jtbl-m)
+(def xav-t2-a64-blk-succs ((b i64) (nb i64) bmap imap l2b jtbl-m)
   (let* ((rng (at bmap b))
          (s (car rng))
          (e (cdr rng))
@@ -2070,11 +2069,12 @@
          (fall (if (fx< (fx+ b 1) nb) (list (fx+ b 1)) nil)))
     (case op0
       ((ret brk) nil)
-      (b
+      ((b b-far)
        (let ((tk (if (pairp (cdr ins0)) (xav-lbl-key (nth 1 ins0)) nil)))
          (if (and (not (null tk)) (has l2b tk)) (list (get l2b tk)) nil)))
-      ((bcond cbz cbnz tbz tbnz)
-       (let* ((tgt (cond ((and (or (eq op0 'tbz) (eq op0 'tbnz)) (fx>= (xav-list-len ins0) 4)) (nth 3 ins0))
+      ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far)
+       (let* ((tgt (cond ((and (or (eq op0 'tbz) (eq op0 'tbz-far) (eq op0 'tbnz) (eq op0 'tbnz-far))
+                               (fx>= (xav-list-len ins0) 4)) (nth 3 ins0))
                          ((fx>= (xav-list-len ins0) 3) (nth 2 ins0))
                          (t nil)))
               (tk (if (null tgt) nil (xav-lbl-key tgt))))
@@ -2359,7 +2359,7 @@
 
 ;; Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
 ;; AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
-(def- xav-t2-check-no-stray-out-stores ((arch str) (fn-name str) imap (i i64) (n i64) (out-bytes i64) used)
+(def xav-t2-check-no-stray-out-stores ((arch str) (fn-name str) imap (i i64) (n i64) (out-bytes i64) used)
   (cond
     ((or (fx<= out-bytes 0) (fx>= i n)) (values t "OK"))
     ((has used i) (xav-t2-check-no-stray-out-stores arch fn-name imap (fx+ i 1) n out-bytes used))
@@ -2558,7 +2558,7 @@
     (xav-t2-fill-vec (cdr xs) (put v i (car xs)) (fx+ i 1))))
 
 ;; Convert proper list `xs` into a vector of the same elements in O(N).
-(def- xav-t2-list-to-vec (xs) -> vec
+(def xav-t2-list-to-vec (xs) -> vec
   (let ((n (xav-list-len xs)))
     (if (fx<= n 0) (vec) (xav-t2-fill-vec xs (vec-make n nil) 0))))
 

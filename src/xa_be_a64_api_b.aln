@@ -415,7 +415,7 @@
 (def xa-be-a64-peep-sibling-tco (ir fr has-fp-get-p sv-m)
   (cond
     ((or (null ir) (xa-be-a64-fr-frameless-p fr) (not (null (xa-be-a64-fr-prof-fid fr)))
-         (fx< (xa-be-a64-fr-alloca-base fr) 0) has-fp-get-p)
+         (fx< (xa-be-a64-fr-alloca-base fr) 0) (fx> (xa-be-a64-fr-tier2-out-bytes fr) 0) has-fp-get-p)
      ir)
     ((not (xa-be-a64-tco-fn-ok-p ir sv-m nil)) ir)
     (t (let ((epi-m (xa-be-a64-tco-collect-epis ir (map)))) (xa-be-a64-tco-rewrite ir sv-m epi-m nil)))))
