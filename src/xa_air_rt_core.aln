@@ -236,6 +236,12 @@
       "(routine\"rt_err_expects\"((pfx val)(w i64))->()(attrs noreturn)(call-void\"rt_restore_heap_regs\")(
   $x9(pw(val->i64 pfx))($x16(or(!=(and pw 7)2)(u< pw 4096))\"rt_err_type\")($x8(hdr($x6(- pw 2)0)totb(shr
   hdr 8)slen($x6(+ pw 6)0))($x16(or(!=(and hdr 255)16)(!=(and totb 7)0)(u> slen 256)(u< totb(+ slen 16)))
+  \"rt_err_type\")(let*((ty val(call\"rt_type_name\"(i64->val w)))(m1 val(call\"rt_str_append2\"pfx ty))(m2
+  val(call\"rt_str_append2\"m1(data\"rt_d_nl\"))))(tailcall\"rt_fatal_str\"m2)))))")
+    (parse-s "rt_err_expects_lib" ((pfx val) (w i64)) () (attrs noreturn)
+      "(routine\"rt_err_expects_lib\"((pfx val)(w i64))->()(attrs noreturn)(call-void\"rt_restore_heap_regs\")(
+  $x9(pw(val->i64 pfx))($x16(or(!=(and pw 7)2)(u< pw 4096))\"rt_err_type\")($x8(hdr($x6(- pw 2)0)totb(shr
+  hdr 8)slen($x6(+ pw 6)0))($x16(or(!=(and hdr 255)16)(!=(and totb 7)0)(u> slen 256)(u< totb(+ slen 16)))
   \"rt_err_type\")(let*((ty val(call\"rt_type_name\"(i64->val w)))(tw i64(val->i64 ty)))($x16(or(!=(and tw 7)2)(u< tw 4096))\"rt_err_type\")(let*((tlen i64($x6(+ tw 6)0))(tot i64(
   +(+ slen tlen)1))(out val(call\"rt_str_alloc\"tot))(dp i64(+(val->i64 out)14)))(memcpy(i64->ptr dp)(
   i64->ptr(+(val->i64 pfx)14))slen)(memcpy(i64->ptr(+ dp slen))(i64->ptr(+(val->i64 ty)14))tlen)(store i8(

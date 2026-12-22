@@ -154,7 +154,7 @@
               (mcap i64 (call "rt_w1s_max_heap_cap")) (init_osz i64 (if (and (> mcap 0) (u> init0 mcap)) mcap init0))
               (m i64 (call "rt_acr_old_alloc" init_osz)))
         (if (<= m 0)
-          (let ((esc i64 (if (!= (call "rt_w1s_has_slabs_p") 0) 1 0)))
+          (let ((esc i64 (if (!= (or (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) (load i64 (i64->ptr (+ (tc-load base) 73960)) 0)) 0) 1 0)))
             (if (== esc 0)
               (impl (linux-kernel (if (!= (call "rt_w1s_slab_pool_op" 2 0 0) 0) (set! esc 1)))
                 (portable (progn))))
@@ -175,7 +175,7 @@
         (impl (linux-kernel (set! m (call "rt_w1s_mmap_or_drain" init_osz)))
           (portable (set! m (sys mmap 0 init_osz 3 34 -1 0))))
         (if (<= m 0)
-          (if (!= (call "rt_w1s_has_slabs_p") 0)
+          (if (!= (or (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) (load i64 (i64->ptr (+ (tc-load base) 73960)) 0)) 0)
             (set! maj_req 1)
             (progn (call-void "rt_gc_oom") (ret)))
           (progn
@@ -312,7 +312,7 @@
                (and (== os 0)
                     (or (== ns 0)
                         (and (== (or (- cur_hp ns) alt_s) 0) (== maj_req 1)
-                             (!= (call "rt_w1s_has_slabs_p") 0)))))
+                             (!= (or (load i64 (i64->ptr (+ (tc-load base) 69648)) 0) (load i64 (i64->ptr (+ (tc-load base) 73960)) 0)) 0)))))
          (progn (call "rt_w1s_old_map_to" 0 (select (< maj_req 0) maj_req 0)) (ret))))))))
 
 ;; Path B of `rt_gc_run`: 2-Gen minor GC (when no major request and nursery survivors fit in old-gen); promotes nursery live set into old-gen then publishes the new bump.
@@ -476,10 +476,10 @@
        (or ysz (shl em_oom 63)))))
 
 ;; Post-major-GC ring-region dirty-tail release call for Path C of `rt_gc_run` (TC+73944 = ring_old_dirty_hi,
-;; TC+73952 = ring_alt_dirty_hi; 1-arg outlined helper so `rt_gc_run` adds zero register pressure).
+;; TC+73952 = ring_alt_dirty_hi; outlined helper so `rt_gc_run` adds zero register pressure).
 (def- xa-air-rt-w1s-rt-gc-run-path-c-ring-trim ()
   '(impl (windows (progn)) (wasm32 (progn))
-     (portable (call-void "rt_w1s_gc_ring_trim" ring_keep))))
+     (portable (call-void "rt_w1s_gc_ring_trim" ring_keep 0))))
 
 ;; Path C inner body of `rt_gc_run`: scans roots, drives the major copy loop, sweeps syms/weaks/sbin, retunes old-gen, and either plain-trims or ring-rolls the to-space.
 (def- xa-air-rt-w1s-rt-gc-run-path-c-inner (acr-pool-p)
@@ -501,10 +501,13 @@
                    (tc-store extra-argc ea_n))))
          (portable (progn)))
        (call-void "rt_w1s_gc_sweep_syms_2gen" tc ns ne os oe 1) (call-void "rt_w1s_fut_weak_sweep" tc ns ne os oe 1)
-       (let* ((prev_los i64 (load i64 (i64->ptr (+ tc 69992)) 0))
+       (let* ((prev_los i64 (load i64 (i64->ptr (+ (tc-load base) 69992)) 0))
               (live_los i64 (call "rt_w1s_sbin_sweep" tc)))
          (impl (windows (progn)) (wasm32 (progn))
-           (portable (if (!= ring_keep 0) (call-void "rt_w1s_gc_ring_mark" ring_sz))))
+           (portable
+             (let ((los_drop i64 (if (u> prev_los live_los) (- prev_los live_los) 0)))
+               (if (or (!= ring_keep 0) (u>= los_drop 33554432))
+                 (call-void "rt_w1s_gc_ring_trim" (if (!= ring_keep 0) -1 -2) los_drop)))))
          ,(xa-air-rt-w1s-rt-gc-run-path-c-free-os acr-pool-p)
          (tc-store old-start new_old) (tc-store old-end (+ new_old new_sz)) (tc-store old-bump final_to)
          (let* ((live_o i64 (- final_to new_old))
@@ -525,18 +528,7 @@
                   (im i64 (and ir 281474976710655))
                   (lt i64 (if (u> live_t 281474976710655) 281474976710655 live_t))
                   (nv i64 (or (if (u< lt im) lt im) (and ir -9223372036854775808))))
-             (if (!= ir nv) (store i64 (i64->ptr (+ tc 73800)) 0 nv)))
-           (impl (linux-kernel
-                   (impl (static
-                           (if (and (!= (tc-load sandbox) 2)
-                                    (== (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-                                    (== (load i64 (i64->ptr (+ tc 122904)) 0) 0)
-                                    (u> prev_los live_los)
-                                    (u>= (- prev_los live_los) 33554432)
-                                    (u> (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16) 75497472))
-                             (let ((_dr i64 (call "rt_w1s_slab_pool_op" 2 0 0))) (progn))))
-                     (portable (progn))))
-             (portable (progn)))))
+             (if (!= ir nv) (store i64 (i64->ptr (+ tc 73800)) 0 nv)))))
        (tc-store is-major 0) (tc-store remset-count 0)
        (if (< (tc-load remset-cap) 0) (tc-store remset-cap 0))
        (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1))
@@ -575,7 +567,7 @@
          (if (== ring_use 0)
            (progn
              (impl (windows (progn)) (wasm32 (progn))
-               (portable (call-void "rt_w1s_gc_ring_clr")))
+               (portable (call-void "rt_w1s_gc_ring_trim" 0 0)))
              ,(xa-air-rt-w1s-rt-gc-run-path-c-trim acr-pool-p))
            (progn
              (tc-store old-end (+ new_old (call "rt_w1s_old_keep" new_sz (- final_to new_old) extra_need ysz)))
@@ -933,9 +925,8 @@
                 (set! st 2)))
             (let ((tab i64 (load i64 (i64->ptr (+ tc 69648)) 0))
                   (ar_b0 i64 (load i64 (i64->ptr (+ tc 73968)) 0))
-                  (has_ar i64 (load i64 (i64->ptr (+ tc 73960)) 0))
                   (freed i64 0))
-              (if (or (!= tab 0) (!= has_ar 0))
+              (if (or (!= tab 0) (!= ar_b0 0))
                 (let ((before i64 (if (!= tab 0) (load i64 (i64->ptr tab) 8) 0))
                       (ep ptr (i64->ptr (+ tab 16)))
                       (scan_i i64 0)
@@ -954,8 +945,8 @@
                             (progn (set! s (tc-load old-start)) (set! e (tc-load old-bump))))
                           (if (and (!= s 0) (u< s e))
                             (let ((p i64 s))
-                              (while (and (u< p e) (or (!= has_ar 0) (< scan_i before)))
-                                (if (== has_ar 0)
+                              (while (and (u< p e) (or (!= ar_b0 0) (< scan_i before)))
+                                (if (== ar_b0 0)
                                   (progn
                                     (while (and (< scan_i before) (!= (and (loadx i64 ep scan_i 8 0) 1) 0))
                                       (set! scan_i (+ scan_i 1)))
@@ -985,11 +976,7 @@
                         (while (< j before)
                           (storex i64 ep j 8 0 (and (loadx i64 ep j 8 0) -2))
                           (set! j (+ j 1))))
-                      (let ((ac i64 (load i64 (i64->ptr (+ tc 73960)) 0)))
-                        (while (!= ac 0)
-                          (if (== (load i64 (i64->ptr ac) 32) -4611686018427387904)
-                            (store i64 (i64->ptr ac) 32 4611686018427387904))
-                          (set! ac (load i64 (i64->ptr ac) 24)))))
+                      (if (!= ar_b0 0) (call-void "rt_w1s_arena_unmark_oom_slabs" tc)))
                     (let* ((_lv i64 (call "rt_w1s_sbin_sweep" tc))
                            (tab2 i64 (load i64 (i64->ptr (+ tc 69648)) 0)))
                       (if (or (< (if (== tab2 0) 0 (load i64 (i64->ptr tab2) 8)) before)
@@ -1352,66 +1339,54 @@
             (tc-store extra-argc eargc)))))
   ))
 
-;; Routine group xa-air-rt-w1s-gc-b-09 of xa-air-rt-w1s-gc-arena-routines-b.
+;; Outlined post-major-GC ring-region dirty-tail release helpers (`TC+73944`/`TC+73952`):
+;; leaf `rt_w1s_ring_trim_one` issues `madvise` directly on Linux/Android and delegates Apple to `rt_pal_madvise_dontneed_inward`.
 (def- xa-air-rt-w1s-gc-b-09 ()
   '(
-    ;; Record active ring old-gen dirty high-water mark in `TC+73944` before Path C swaps `old-start`/`old-bump`.
-    (routine "rt_w1s_gc_ring_mark" ((ring_sz i64)) -> ()
-      (attrs noguard)
-      (impl (windows (ret)) (wasm32 (ret))
-        (portable
-          (let* ((tc i64 (tc-load base))
-                 (os i64 (tc-load old-start))
-                 (ob i64 (tc-load old-bump))
-                 (p_old i64 (load i64 (i64->ptr (+ tc 73944)) 0))
-                 (os_e i64 (if (and (u> p_old ob) (u<= p_old (+ os ring_sz))) p_old ob)))
-            (store i64 (i64->ptr (+ tc 73944)) 0 os_e)))))
-    ;; Clear ring dirty high-water slots when Path C leaves or does not use the ring.
-    (routine "rt_w1s_gc_ring_clr" () -> ()
-      (attrs noguard)
-      (impl (windows (ret)) (wasm32 (ret))
-        (portable
-          (let ((tc i64 (tc-load base)))
-            (store i64 (i64->ptr (+ tc 73944)) 0 0)
-            (store i64 (i64->ptr (+ tc 73952)) 0 0)))))
-    ;; Outlined ring-region post-major-GC dirty-tail release (TC+73944 = ring_old_dirty_hi, TC+73952 = ring_alt_dirty_hi).
-    (routine "rt_w1s_gc_ring_trim" ((ring_keep i64)) -> ()
-      (attrs noguard)
-      (impl (windows (ret)) (wasm32 (ret))
-        (portable
-          (let* ((tc i64 (tc-load base))
-                 (new_old i64 (tc-load old-start))
-                 (final_to i64 (tc-load old-bump))
-                 (as0 i64 (tc-load old-alt-start))
-                 (can_t b1 (and (!= (tc-load sandbox) 2)
-                                (== (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-                                (== (load i64 (i64->ptr (+ tc 122904)) 0) 0))))
-            (if (!= ring_keep 0)
-              (let* ((os i64 (and as0 -2))
-                     (ring_sz i64 (- (tc-load old-alt-end) os))
-                     (os_e i64 (load i64 (i64->ptr (+ tc 73944)) 0))
-                     (p_alt i64 (load i64 (i64->ptr (+ tc 73952)) 0))
-                     (oe_n i64 (tc-load old-end))
-                     (new_sz i64 (if (u> oe_n new_old) (- oe_n new_old) 0))
-                     (warm_f i64 (if (u< new_sz 67108864) new_sz 67108864))
-                     (os_lo i64 (+ os warm_f))
-                     (alt_hi i64 (if (and (u> p_alt new_old) (u<= p_alt (+ new_old ring_sz))) p_alt 0))
-                     (tlo i64 (if (u> final_to oe_n) final_to oe_n)))
-                (let ((kept_alt i64 (if (and (u> os_e os) (u<= os_e (+ os ring_sz))) os_e os)))
-                  (if (and can_t (u> os_e os_lo) (u<= os_e (+ os ring_sz)) (u>= (- os_e os_lo) 1048576))
-                    (let ((adv i64 (call "rt_pal_trim_region" tc 0 os_lo os_e)))
-                      (store i64 (i64->ptr (+ tc 73952)) 0
-                        (if (and (> adv 0) (== (and os_e 65535) 0)) (and (+ os_lo 65535) -65536) kept_alt)))
-                    (store i64 (i64->ptr (+ tc 73952)) 0 kept_alt)))
-                (let ((kept_old i64 (if (u> alt_hi final_to) alt_hi final_to)))
-                  (if (and can_t (u> alt_hi tlo) (u>= (- alt_hi tlo) 1048576))
-                    (let ((adv i64 (call "rt_pal_trim_region" tc 0 tlo alt_hi)))
-                      (store i64 (i64->ptr (+ tc 73944)) 0
-                        (if (and (> adv 0) (== (and alt_hi 65535) 0)) (and (+ tlo 65535) -65536) kept_old)))
-                    (store i64 (i64->ptr (+ tc 73944)) 0 kept_old))))
-              (progn
-                (store i64 (i64->ptr (+ tc 73944)) 0 (if (!= as0 0) final_to 0))
-                (store i64 (i64->ptr (+ tc 73952)) 0 0)))))))
+    ;; Inward-align and advise `[lo, hi)` (>= 1 MiB) outside sandbox-2 & ACR; returns new dirty watermark or `max(hi, base)`.
+    (parse-s "rt_w1s_ring_trim_one" ((tc i64) (lo i64) (hi i64) (base i64)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_w1s_ring_trim_one\" ((tc i64) (lo i64) (hi i64) (base i64)) -> (i64) (attrs noguard no-tc)
+        (let ((def_hi i64 (if (u> hi base) hi base)))
+          (impl (windows (ret def_hi)) (wasm32 (ret def_hi))
+            (portable
+              (if (and (u> hi lo) (u>= (- hi lo) 1048576) (!= ($x6 (+ tc 320) 0) 2)
+                       (== (or ($x6 (+ tc 122888) 0) ($x6 (+ tc 122904) 0)) 0))
+                (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
+                  (if (and (u>= a lo) (u> b a))
+                    (impl
+                      (apple (if (and (!= (call \"rt_pal_madvise_dontneed_inward\" lo hi) 0) (== (and hi 65535) 0)) (ret a)))
+                      (portable (if (and (== ($x6 (sym-addr \"rt_opt_sbworker\") 0) 0)
+                                         (== (sys madvise a (- b a) 4) 0) (== (and hi 65535) 0)) (ret a)))))))
+              (ret def_hi)))))")
+    (parse-s "rt_w1s_gc_ring_trim" ((ring_keep i64) (los_drop i64)) () (attrs noguard)
+      "(routine \"rt_w1s_gc_ring_trim\" ((ring_keep i64) (los_drop i64)) -> () (attrs noguard)
+        (impl (windows (ret)) (wasm32 (ret))
+          (portable
+            (let ((tc i64 (tc-load base)) (ft i64 (tc-load old-bump)))
+              (if (< ring_keep 0)
+                (progn
+                  (if (and (== ring_keep -1) (u> ft ($x6 (+ tc 73944) 0))) (store i64 (i64->ptr (+ tc 73944)) 0 ft))
+                  (impl (linux-kernel
+                          (impl (static
+                                  (if (and (u>= los_drop 33554432) (!= ($x6 (+ tc 320) 0) 2)
+                                           (== (or ($x6 (+ tc 122888) 0) ($x6 (+ tc 122904) 0)) 0)
+                                           (> (load-acq i64 (i64->ptr (sym-addr \"rt_slab_pool\")) 8) 1)
+                                           (u> (load-acq i64 (i64->ptr (sym-addr \"rt_slab_pool\")) 16) 75497472))
+                                    (let ((_dr i64 (call \"rt_w1s_slab_pool_op\" 2 0 0))) (progn))))
+                            (portable (progn))))
+                    (portable (progn)))
+                  (ret)))
+              (let ((as0 i64 (tc-load old-alt-start)))
+                (if (== ring_keep 0)
+                  (progn (store i64 (i64->ptr (+ tc 73944)) 0 (if (!= as0 0) ft 0))
+                    (store i64 (i64->ptr (+ tc 73952)) 0 0) (ret)))
+                (let* ((os i64 (and as0 -2)) (os_e i64 ($x6 (+ tc 73944) 0))
+                       (p_alt i64 ($x6 (+ tc 73952) 0)) (oe i64 (tc-load old-end))
+                       (nsz i64 (- oe (tc-load old-start))))
+                  (store i64 (i64->ptr (+ tc 73952)) 0
+                    (call \"rt_w1s_ring_trim_one\" tc (+ os (if (u< nsz 67108864) nsz 67108864)) os_e os))
+                  (store i64 (i64->ptr (+ tc 73944)) 0
+                    (call \"rt_w1s_ring_trim_one\" tc (if (u> ft oe) ft oe) p_alt ft))))))))")
   ))
 
 ;; Routine group xa-air-rt-w1s-gc-b-09b of xa-air-rt-w1s-gc-arena-routines-b.
