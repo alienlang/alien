@@ -381,7 +381,7 @@
              (values 0 0 0 -1)))))))
 
   ;; @opt-hot Fused prefix (pfx < 0: none; 0..255: 1 byte; >= 65536: 2-byte LE u16 pfx & 65535) + Section 5.2 HPACK string emitter:
-  ;; sb FIRST -> zero-COW __pwf!, warm 17,408-lane compact 128x128 pair path + zero-jump-table push-tail56-fx!.
+  ;; sb FIRST -> zero-COW __pwf!, warm 17,408-lane compact 128x128 pair path with 8-byte entry preload + zero-jump-table push-tail56-fx!.
   (def huff-push-prefixed-str ((sb !strbuf) (tbl i32-vec) (pfx i64) (s str) (h i64)) -> !strbuf
     (let (((sb0 !strbuf) (cond ((fx< pfx 0) sb)
                                ((fx< pfx 65536) (strbuf-push-byte! sb (fxand pfx 255)))
@@ -389,7 +389,28 @@
           (n (len s)))
       (if (or (fx= h 0) (fx= n 0) (fx> n 40) (fx< (i32-vec-len tbl) 17408))
         (huff-push-str-slow sb0 tbl s n h)
-        (bind ((w0 i64) (w1 i64) (w2 i64) (meta i64)) (enc-all56-pair tbl s 0 0 0 0 0 0)
+        (bind ((w0 i64) (w1 i64) (w2 i64) (meta i64))
+              (if (fx>= n 8)
+                (let ((u0 (bytes-u32-at s 0)) (u1 (bytes-u32-at s 4)))
+                  (if (fx= (fxand (fxor u0 u1) 2155905152) 0)
+                    (let* ((a0 (fxand u0 32767)) (a1 (fxshr u0 16)) (a2 (fxand u1 32767)) (a3 (fxshr u1 16))
+                           (p01 (i32-vec-ref tbl (fx+ 1024 (fxand (fx- a0 (fxand (fxshr a0 1) 16256)) 16383))))
+                           (p23 (i32-vec-ref tbl (fx+ 1024 (fxand (fx- a1 (fxand (fxshr a1 1) 16256)) 16383))))
+                           (p45 (i32-vec-ref tbl (fx+ 1024 (fxand (fx- a2 (fxand (fxshr a2 1) 16256)) 16383))))
+                           (p67 (i32-vec-ref tbl (fx+ 1024 (fxand (fx- a3 (fxand (fxshr a3 1) 16256)) 16383)))))
+                      (if (fx>= (fxor (fxor p01 p23) (fxor p45 p67)) 0)
+                        (let* ((l01 (fxand p01 31)) (l23 (fxand p23 31)) (l45 (fxand p45 31)) (l67 (fxand p67 31))
+                               (p03 (fx+ l01 l23)) (p47 (fx+ l45 l67)) (n2 (fx+ p03 p47))
+                               (c03 (fxor (fxshl (fxshr p01 5) l23) (fxshr p23 5)))
+                               (c47 (fxor (fxshl (fxshr p45 5) l67) (fxshr p67 5))))
+                          (if (fx< n2 56)
+                            (enc-all56-pair tbl s 8 (fxor (fxshl c03 p47) c47) n2 0 0 0)
+                            (let ((rnb (fx- n2 56)))
+                              (enc-all56-pair tbl s 65544 (fxand c47 (fx- (fxshl 1 rnb) 1)) rnb
+                                              (fxor (fxshl c03 (fx- 56 p03)) (fxshr c47 rnb)) 0 0))))
+                        (values 0 0 0 -1)))
+                    (values 0 0 0 -1)))
+                (enc-all56-pair tbl s 0 0 0 0 0 0))
           (if (fx< meta 0)
             (if (fx= meta -1) (huff-push-str-slow sb0 tbl s n h) (huff-push-ovf sb0 tbl s n h w0 w1 w2 (fx- -2 meta)))
             (let* ((k (fxand (fxshr meta 6) 3))
