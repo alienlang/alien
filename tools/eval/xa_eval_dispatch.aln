@@ -364,6 +364,8 @@
      (values (sys-rename-exchange (car arg-vals) (cadr arg-vals)) genv))
     (sys-unlink (values (xae-b-sys-unlink arg-vals genv) genv))
     (fd-fstat (values (fd-fstat (xae-arity1 arg-vals "fd-fstat")) genv))
+    (fd-fstatat (xae-arity3 arg-vals "fd-fstatat")
+     (values (fd-fstatat (car arg-vals) (cadr arg-vals) (nth 2 arg-vals)) genv))
     (fd-openat (xae-arity4 arg-vals "fd-openat")
      (values (fd-openat (car arg-vals) (cadr arg-vals) (nth 2 arg-vals) (nth 3 arg-vals)) genv))
     (fd-unlinkat (xae-arity3 arg-vals "fd-unlinkat")
@@ -422,7 +424,7 @@
     ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
       spawn make-pid send recv recv-timeout monitor node-listen node-connect
       sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-rename-noreplace sys-rename-exchange sys-unlink sys-readdir sys-exec
-      fd-fstat fd-openat fd-unlinkat fd-close
+      fd-fstat fd-fstatat fd-openat fd-unlinkat fd-close
       proc-spawn proc-write proc-read-line proc-wait
       f64 f64->int int string-to-number f64->str f64sqrt f64-floor f64-ceil f64-trunc f32-round f64-fma f32-fma f16-bits->f32 f32->f16-bits
       f64-vec-from-list f64-vec-dot f64-vec-add f64-vec-mul f64-vec-scale f64-vec-axpy
@@ -489,7 +491,7 @@
 ;; Canonical impure lazy builtins resolved on lookup outside `--pure` macro environments.
 (xae-def-lazy-bi-table xae-lazy-impure-bi
   secret-slot-random sys-random-bytes sys-eaccess-x sys-eaccess-x-status
-  sys-rename-noreplace sys-rename-exchange fd-fstat fd-openat fd-unlinkat fd-close
+  sys-rename-noreplace sys-rename-exchange fd-fstat fd-fstatat fd-openat fd-unlinkat fd-close
   ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
   ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-u16 ffi-write-u16 ffi-read-u64 ffi-write-u64 ffi-read-ptr ffi-write-ptr ffi-read-f64 ffi-write-f64
   ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be
