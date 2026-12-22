@@ -1,0 +1,79 @@
+;;; Lazy JS profile: DOM events, realm revision threading, tab fuel and rAF isolation.
+(module browser_race_worker
+  (export run)
+  (import browser_race_host :as r)
+  (import browser_demo_race_vecs_a :as va)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Script state is an opaque serialized argument to the next event turn.
+  (def- page ((h r/Host) (html str) (state str) (key str) (event str)) -> any !exec
+    (r/json h "js" "browser_js_exec_page_json" (vec html "https://app.example/" state key event "" "'self'")))
+
+  ;; V15 uses read-last-out, not a retry of the state-mutating operation.
+  (def- realm ((h r/Host) (fn str) (args (vec any))) -> any !exec
+    (r/call h "js" "realm" fn args 65536 0))
+
+  ;; Stop at the first tab-wide exhaustion, with a hard cap on attempts.
+  (def- exhaust ((h r/Host) (left i64)) -> bool !exec
+    (if (fx= left 0) nil
+      (let ((out (realm h "browser_js_realm_exec_v15" (vec "while(1){}"))))
+        (or (s/contains (j/jget-str out "error" "") "ERR_LIMIT_TAB_FUEL") (exhaust h (fx- left 1))))))
+
+  ;; Keydown must preserve the old target value; input must publish the typed value.
+  (def- v15 ((h r/Host)) -> (map str any) !exec
+    (let* ((html "<!doctype html><html><body><input id=\"inp\" value=\"old\"><div id=\"out\"></div></body></html>")
+           (script (cat "let last=\"\"; document.getElementById(\"inp\").addEventListener(\"keydown\", function(e){ last=\"k=\"+e.key+\"|v=\"+e.target.value; }); "
+                        "document.getElementById(\"inp\").addEventListener(\"input\", function(e){ last=\"i=\"+e.key+\"|v=\"+e.target.value; });"))
+           (init (realm h "browser_js_realm_init_v15" (vec html "https://app.example/v15" 1 "tok15" 1 "{}")))
+           (inc (get init "realm_incarnation")) (exec "browser_js_realm_exec_v15") (ev "browser_js_realm_event_v15")
+           (reg (realm h exec (vec script))) (kd (realm h ev (vec inc (get reg "dom_rev") "inp" "keydown" "Enter")))
+           (a (realm h exec (vec "last"))) (inp (realm h ev (vec inc (get kd "dom_rev") "inp" "input" "typed")))
+           (b (realm h exec (vec "last"))) (draw "browser_js_canvas_draw_v17_json")
+           (has-draw (r/rpc h (vec "has" "js" draw))) (canvas (j/json-true-p has-draw))
+           (fatigue (and canvas (exhaust h 64)))
+           (fat (if canvas (realm h draw (vec 1 1 8 8 "F 16 185 129 255; R 0 0 8 8")) (j/json-null))))
+      (r/call h "js" "void" "browser_js_realm_reset_v15" (vec) 0 0)
+      (map "iOk" (get init "ok") "rOk" (get reg "ok") "kdOk" (get kd "ok") "r1" (get a "value")
+           "inOk" (get inp "ok") "r2" (get b "value") "hasCanvas" has-draw "fatigued" (j/json-bool fatigue) "cFat" fat)))
+
+  ;; Both stress cases assign the same 500-term CSS expression.
+  (def- fuel ((h r/Host) (expr str) (count i64) (log str)) -> (vec any) !exec
+    (let ((html (cat "<!doctype html><div id='a'></div><script>var a=document.getElementById('a'),s='" expr
+                     "';for(var i=0;i<" (str count) ";i++){a.style.zIndex=s;}console.log(" log ");</script>")))
+      (r/timed h "js18" "json" "browser_js_exec_page_json" (vec html "https://t.local/" "{}" "" "" "" "") 0 0)))
+
+  ;; A fresh instance isolates the rAF test from the exhausted tab.
+  (def- v18 ((h r/Host)) -> (map str any) !exec
+    (r/fresh h "js18" 4)
+    (let* ((eval-name "browser_js_v18_eval_es6_json")
+           (es6 (if (j/json-true-p (r/rpc h (vec "has" "js18" eval-name)))
+                  (r/json h "js18" eval-name (vec "const add = (a,b) => a+b; console.log(`v18=${add(9,9)}`);" "https://v18.example")) (j/json-null)))
+           (init (r/json h "js18" "browser_js_realm_init_v15"
+                   (vec "<!doctype html><body><div id='out'>init</div></body>" "https://v18.example/" 1 "tokr56" 1 "{\"v16_promises\":true}")))
+           (exec "browser_js_realm_exec_v15")
+           (reg (r/json h "js18" exec (vec (cat "var __v16_raf_n = 123; var __v16_raf_run = 'mine'; var seen = ''; "
+                      "requestAnimationFrame(function(ts){ seen = (typeof __v16_raf_n) + ':' + __v16_raf_n + ':' + __v16_raf_run + ':' + ts; });"))))
+           (frame (r/json h "js18" "browser_js_raf_v16_json" (vec 33)))
+           (seen (r/json h "js18" exec (vec "seen + '|' + (typeof __v16_raf_n) + ':' + __v16_raf_n + ':' + __v16_raf_run")))
+           (expr (cat "calc(1" (s/repeat " + 1" 499) ")"))
+           (a (fuel h expr 3 "'W3='+a.style.zIndex.length")) (b (fuel h expr 10000 "'DONE10K'")))
+      (map "es6" es6 "riOk" (get init "ok") "rsOk" (get reg "ok") "rf" frame "rcVal" (get seen "value")
+           "e500Len" (len expr) "r95o3" (at a 0) "r95o10k" (at b 0) "dtFuel" (at b 1))))
+
+  ;; Preserve the existing optional profile contract, never skip a supplied path.
+  (def run ((h r/Host) (path str)) -> (map str any) (!exec !fs-ro)
+    (if (equal path "") (map "skipped" (j/json-true))
+      (let* ((c (va/build-js-worker-cmd))
+             (bad (r/validate h "Js" (r/invalid) "")) (empty (r/validate h "Js" (r/empty-wasm) ""))
+             (cand (r/validate h "Js" (r/profile 4) "js")) (html (get c "pageHtml"))
+             (a (page h html "" "" "")) (late (page h (get c "lateHtml") "" "" ""))
+             (caps (r/each (get c "capCases") (lambda ((s any)) (page h s "" "" ""))))
+             (repl (r/json h "js" "browser_js_eval_repl_json" (vec html "https://app.example/" (j/encode (get-or a "state" (map))) "1 + 2 * 3")))
+             (key (get c "keyHtml")) (init (page h key "" "" "")) (st (j/encode (get-or init "state" (map))))
+             (kd (page h key st "inp" "keydown:Enter")) (inp (page h key st "inp" "input:new"))
+             (realm (v15 h)) (extra (v18 h)))
+        (map "skipped" (j/json-false) "size" (len (read-file path)) "candOk" cand "ver" (r/rc h "js" "browser_js_version" (vec))
+             "val" (vec (j/json-bool (j/json-false-p bad)) (j/json-bool (j/json-false-p empty)))
+             "r1" a "rLate" late "capRes" caps "repl" repl "kInitOk" (get init "ok") "kEv" kd "iEv" inp "v15" realm "v18Js" extra))))
+)
