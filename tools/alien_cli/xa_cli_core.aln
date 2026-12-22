@@ -1830,7 +1830,7 @@
     ((or (equal a "-Werror") (equal a "--warn-error")) "warn-error")
     ((equal a "--alien-s") "alien-s")
     ((equal a "--allow-priv-isa") "allow-priv-isa")
-    ((equal a "--allow-fp-simd") "allow-fp-simd")
+    ((equal a "--allow-fp-simd") "allow-fp-simd") ((equal a "--allow-crc32") "allow-crc32")
     ((equal a "--standalone-leaves") "standalone-leaves")
     ((equal a "--emit-prelude") "emit-prelude")
     ((equal a "--import-prelude") "import-prelude")

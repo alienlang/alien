@@ -573,7 +573,7 @@
          (lw (if (and (pairp lt) (eq (car lt) 'f)) (fx+ (cdr lt) (car (cdr ls))) nil))
          (pro (at (at k 1) j)))
     (or (xav-a64-csp-clob-read-err st ins j (not (null (at k 3))) (at k 2))
-        (xav-a64-csp-dyn-addr-err st ins j)
+        (xav-a64-csp-dyn-addr-err st ins j (and (fx= nn 0) (null (at k 3)) (fx>= (vec-len k) 9) (not (null (at k 8)))))
         (xav-a64-csp-pp-err st ins j nn)
         (cond
           ((and (eq bt 'fpu) (not (xav-a64-csp-far-x16-save-p (at k 2) j)))
@@ -584,7 +584,11 @@
            (cat "@" (str j) ": load through a thread-context register of unknown offset"))
           ((and (pairp fs) (fx>= pro 0)) (xav-a64-csp-pro-store-err (at k 2) pro j nn fs))
           ((pairp fs) (xav-a64-csp-body-store-err st ins j nn fs (at k 3) (at k 5)))
-          ((and (fixnump lw) (fx< lw 0) (eq (get-or (at st 64) lw (at st 65)) 'undef))
+          ((and (fixnump lw) (fx< lw 0) (eq (get-or (at st 64) lw (at st 65)) 'undef)
+                (let* ((sp (and (fx>= (vec-len k) 9) (not (null (at k 8))))) (alw (fxand lw -8))
+                       (nw (case (car ins) ((ldur-b ldr-b ldursb-x) 1) ((ldur-h ldr-h ldursh-x) 2) ((ldur-w ldr-w ldursw-x) 4) ((ldur-x ldr-x ldur-d ldr-d) 8) (else 0))))
+                  (not (and sp (fx> nw 0) (or (xav-a64-csp-zinit-hit-p (at st 64) lw (fx+ lw nw))
+                    (and (fx< nw 8) (not (fx= alw lw)) (fx<= (fx+ lw nw) (fx+ alw 8)) (not (eq (get-or (at st 64) alw (at st 65)) 'undef))))))))
            (cat "@" (str j) ": load of " (if (xav-a64-csp-in-fp-p lw nn) "a GC" "a raw") " frame slot [x29 - " (str (fx- 0 lw))
                 "] that no store on some path to it writes"))
           (t nil))
@@ -1473,13 +1477,14 @@
          (clom (if (stringp (nth 0 fent)) (get-or clofix (nth 0 fent) 0) 0))
          (epg (if (pairp ape) (car ape) 0))
          (epe (if (pairp ape) (cdr ape) 0))
+         (s-mode-p (and (fx>= (vec-len prep) 12) (not (null (at prep 11)))))
          (cx0 (vec cdm facts (if (vecp af) (at af 3) nil) nn (map)
                    (if (vecp af) (xav-a64-csp-raw-roots af cm ov eqv gcs) (map)) gcs smap rpfix clom
-                   (if (vecp af) (xav-a64-csp-air-tag0 af eqv) nil)))
+                   (if (vecp af) (xav-a64-csp-air-tag0 af eqv) nil) s-mode-p))
          (li (if (vecp af) (xav-a64-csp-live-in af) nil))
          (ax (vec af (if (vecp af) (xav-a64-csp-param-ren (at af 4) 0 0 nil eqv epg) nil) ov eqv (if (vecp b) (at b 1) (map)) v
                   (get-or dm -2 (map)) (if (vecp af) (xav-a64-csp-param-tc (at af 4) 0 0 0 nil eqv epe) nil)
-                  gcs consts li))
+                  gcs consts li (if s-mode-p (xav-a64-precompute-zinit v (at cfg 0) (at cfg 1) nil) nil)))
          (bstart (if (vecp b) (xav-a64-csp-dup-starts ov 1 n (xav-a64-csp-bstarts af (at b 1))) (map)))
          (fx0 (xav-a64-csp-fix v cfg cx0 ax bstart (list 0) (map) (map) (xav-a64-csp-fix-sweeps)))
          (sg (if (vecp fx0) (xav-a64-csp-move-names v cfg (at fx0 0) cx0 ax bstart) (map)))
@@ -1499,7 +1504,8 @@
       "the token fixpoint does not converge"
       (xav-a64-csp-check-blks v cfg (at fx 0) cx ax bstart
         (vec nn (at k 1) v (at cx 2) watch (if (vecp af) (at ax 8) (map)) (at ax 6)
-          (if (vecp af) (xav-list-fold (lambda ((m map) p) -> map (put m (xav-a64-csp-root eqv (car p) 16) t)) (map) (at af 4)) (map)))
+          (if (vecp af) (xav-list-fold (lambda ((m map) p) -> map (put m (xav-a64-csp-root eqv (car p) 16) t)) (map) (at af 4)) (map))
+          s-mode-p)
         0 nb))))
 
 ;; Fresh-word names `J -> ((fresh . token) ...)` from the def anchors on register moves and frame reloads (first
