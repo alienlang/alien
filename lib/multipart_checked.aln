@@ -1,0 +1,1096 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 7578 / RFC 2046 multipart/form-data
+;;; anti-CVE validator, part-offset indexer, Content-Type boundary extractor,
+;;; and canonical checked encoders (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; 100% self-tail-recursive iterative (O(1) stack, Wasm32 `--wasm-no-tail-call` safe,
+;;; zero GC allocations on steady-state `-into` reuse via caller-owned `!i64-vec`).
+;;; Flags (strictly 0..15):
+;;;   1 = FLAG-ALLOW-PREAMBLE (bounded preamble before first `--boundary`)
+;;;   2 = FLAG-ALLOW-EPILOGUE (bounded epilogue after closing `--boundary--`)
+;;;   4 = FLAG-REQUIRE-NONEMPTY (require part-count >= 1)
+;;;   8 = FLAG-ALLOW-LF (allow bare LF line endings; default strict CRLF only)
+;;; Meta `!i64-vec` layout (8 slots):
+;;;   [0]=rc (>=0 bytes consumed through closing `--boundary--` + optional EOL, or -1..-14),
+;;;   [1]=part-count, [2]=total-body-bytes, [3]=file-part-count,
+;;;   [4]=preamble-len, [5]=epilogue-off, [6]=epilogue-len,
+;;;   [7]=flags-seen (1=has Content-Type, 2=has filename, 4=non-empty epilogue).
+;;; Parts `!i64-vec` layout (8 * max-parts slots; stride 8 per part k):
+;;;   [8k+0]=name-off, [8k+1]=name-len, [8k+2]=fname-off (-1 if absent), [8k+3]=fname-len,
+;;;   [8k+4]=ctype-off (-1 if absent), [8k+5]=ctype-len, [8k+6]=body-off, [8k+7]=body-len.
+;;; Errors (-1..-14):
+;;;   -1  invalid args / OOB span / undersized meta (<8) or parts (<8*max-parts) / bad flags/caps
+;;;   -2  invalid RFC 2046 Section 5.1.1 boundary
+;;;   -3  missing opening `--boundary` or forbidden preamble
+;;;   -4  missing closing `--boundary--` (truncated) or forbidden epilogue
+;;;   -5  bare CR, bare LF (when ALLOW-LF clear), NUL, or invalid delimiter transport padding
+;;;   -6  part-count exceeds max-parts, or part-count == 0 with FLAG-REQUIRE-NONEMPTY
+;;;   -7  part header block exceeds max-header-bytes or missing header terminator
+;;;   -8  malformed part header (obs-fold, bad token name, CTL in value, missing colon)
+;;;   -9  missing, malformed, or duplicate Content-Disposition (must be form-data + quoted name)
+;;;  -10  forbidden filename/name path traversal or injection (., .., /, \, :, ", NUL, CTL)
+;;;  -11  duplicate Content-Type or invalid MIME type/subtype syntax
+;;;  -12  part body exceeds max-part-bytes or total body exceeds max-total-bytes
+;;;  -13  forbidden Content-Transfer-Encoding header (RFC 7578 Section 4.7)
+;;;  -14  invalid encoder args, boundary injection in body, or insufficient dst capacity
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module multipart_checked
+  (export mp-flag-allow-preamble mp-flag-allow-epilogue
+          mp-flag-require-nonempty mp-flag-allow-lf mp-flags-valid?
+          mp-meta-new mp-meta-rc mp-parts-new mp-buf-new
+          mp-bchar? mp-boundary-valid? mp-filename-safe?
+          mp-extract-boundary-len mp-extract-boundary-into
+          mp-validate-into mp-index-parts-check mp-index-parts-into
+          mp-parse-into mp-validate mp-valid?
+          mp-encode-part-size mp-encode-part-check mp-encode-part-into
+          mp-encode-close-size mp-encode-close-check mp-encode-close-into)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Buffer Primitives, Flags & Reusable Metadata / Part Index
+  ;; ==========================================================================
+
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (>= blen 0) (>= pos 0) (<= pos blen) (>= n 0) (<= n (- blen pos))))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((v &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len v))) (i64-vec-ref v i) -1))
+
+  (def- put-i64 ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len v))) (i64-vec-set v i x) v))
+
+  (def mp-flag-allow-preamble () -> i64 1)
+  (def mp-flag-allow-epilogue () -> i64 2)
+  (def mp-flag-require-nonempty () -> i64 4)
+  (def mp-flag-allow-lf () -> i64 8)
+
+  ;; True iff flags only sets known bits 0..3 (0 <= flags <= 15).
+  (def mp-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 8-slot `!i64-vec` metadata buffer for `mp-validate-into`.
+  (def mp-meta-new () -> !i64-vec
+    (i64-vec-make 8 -1))
+
+  ;; Read status / bytes-consumed from `meta[0]` without consuming `meta` (-1 if < 8 slots).
+  (def mp-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 8) -1 (get-i64 meta 0)))
+
+  ;; Allocate a reusable `8 * max-parts`-slot `!i64-vec` part-offset table (0 slots if invalid).
+  (def mp-parts-new ((max-parts i64)) -> !i64-vec
+    (if (and (>= max-parts 0) (<= max-parts 1048576))
+      (let ((n (* 8 max-parts)))
+        (if (and (>= n 0) (<= n 8388608)) (i64-vec-make n -1) (i64-vec-make 0 -1)))
+      (i64-vec-make 0 -1)))
+
+  ;; Allocate a combined `(8 + 8 * max-parts)`-slot `!i64-vec` buffer for single-pass `mp-parse-into`.
+  (def mp-buf-new ((max-parts i64)) -> !i64-vec
+    (if (and (>= max-parts 0) (<= max-parts 1048576))
+      (let ((n (+ 8 (* 8 max-parts))))
+        (if (and (>= n 8) (<= n 8388616)) (i64-vec-make n -1) (i64-vec-make 0 -1)))
+      (i64-vec-make 0 -1)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 8)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+              4 s4)
+            5 s5)
+          6 s6)
+        7 s7)))
+
+  ;; Record negative error `err` in `meta[0]` and clear slots `1..7` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Clear `out[i..end)` to `-1` on failure so partial part entries never leak.
+  (def- clear-slots-loop ((out !i64-vec) (i i64) (end i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((>= i end) out)
+      (t (clear-slots-loop (put-i64 out i -1) (+ i 1) end (- rem 1)))))
+
+  (def- clear-slots ((out !i64-vec) (start i64) (end i64)) -> !i64-vec
+    (let* ((olen (i64-vec-len out))
+           (s (if (< start 0) 0 start))
+           (e (if (> end olen) olen end)))
+      (if (>= s e) out (clear-slots-loop out s e (- e s)))))
+
+  (def- fail-out ((out !i64-vec) (part-base i64) (written-parts i64) (err i64)) -> !i64-vec
+    (cond
+      ((< part-base 0) (meta-fail out err))
+      ((= part-base 0) (clear-slots out 0 (* 8 written-parts)))
+      (t (meta-fail (clear-slots out part-base (+ part-base (* 8 written-parts))) err))))
+
+  ;; ==========================================================================
+  ;; 2. Byte Predicates, Unified Forward Scanner & Anti-Traversal Filename Guard
+  ;; ==========================================================================
+
+  (def- ascii-lower ((b i64)) -> i64
+    (if (and (>= b 65) (<= b 90)) (+ b 32) b))
+
+  (def- ows? ((b i64)) -> bool
+    (or (= b 32) (= b 9)))
+
+  (def- ascii-ctl? ((b i64)) -> bool
+    (or (< b 32) (= b 127)))
+
+  (def- hdr-val-bad? ((b i64)) -> bool
+    (or (< b 9) (and (>= b 10) (<= b 31)) (= b 127)))
+
+  ;; RFC 9110 Section 5.6.2 `tchar`: 0x21..0x7e minus `"(),/:;<=>?@[\]{}`.
+  (def- tchar? ((b i64)) -> bool
+    (if (or (< b 33) (> b 126))
+      nil
+      (not (or (= b 34) (= b 40) (= b 41) (= b 44) (= b 47)
+               (and (>= b 58) (<= b 64)) (and (>= b 91) (<= b 93))
+               (= b 123) (= b 125)))))
+
+  ;; RFC 2046 Section 5.1.1 `bchars`: ALPHA / DIGIT / '()+_,-./:=? / SP.
+  (def mp-bchar? ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57))
+        (and (>= b 65) (<= b 90))
+        (and (>= b 97) (<= b 122))
+        (= b 32) (= b 39) (= b 40) (= b 41) (= b 43) (= b 44)
+        (= b 45) (= b 46) (= b 47) (= b 58) (= b 61) (= b 63) (= b 95)))
+
+  ;; Unified byte-class predicate for `scan-while-loop` (0=bchar, 1=name-safe, 2=ows,
+  ;; 3=tchar, 4=hdr-val-ok, 5=not-semicolon).
+  (def- byte-in-cls? ((cls i64) (b i64)) -> bool
+    (case cls
+      (0 (mp-bchar? b))
+      (1 (not (or (ascii-ctl? b) (= b 34) (= b 92))))
+      (2 (ows? b))
+      (3 (tchar? b))
+      (4 (not (hdr-val-bad? b)))
+      (5 (not (= b 59)))
+      (else nil)))
+
+  ;; Unified forward byte scanner returning first index in `[i, end)` not matching `cls`, or `end`.
+  (def- scan-while-loop ((buf &u8-vec) (i i64) (end i64) (cls i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) i)
+      ((>= i end) i)
+      ((byte-in-cls? cls (get-u8 buf i)) (scan-while-loop buf (+ i 1) end cls (- rem 1)))
+      (t i)))
+
+  (def- scan-while ((buf &u8-vec) (pos i64) (end i64) (cls i64)) -> i64
+    (if (>= pos end) pos (scan-while-loop buf pos end cls (- end pos))))
+
+  (def- trim-ows-left ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (scan-while buf pos end 2))
+
+  (def- scan-tchars ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (scan-while buf pos end 3))
+
+  (def- hdr-val-ok? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (<= pos end) (= (scan-while buf pos end 4) end)))
+
+  (def- find-semi ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (let ((p (scan-while buf pos end 5)))
+      (if (< p end) p -1)))
+
+  (def- trim-ows-right-loop ((buf &u8-vec) (pos i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) pos)
+      ((<= end pos) pos)
+      ((ows? (get-u8 buf (- end 1))) (trim-ows-right-loop buf pos (- end 1) (- rem 1)))
+      (t end)))
+
+  (def- trim-ows-right ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (>= pos end) pos (trim-ows-right-loop buf pos end (- end pos))))
+
+  ;; True iff `buf[pos..pos+n)` is a valid RFC 2046 Section 5.1.1 boundary
+  ;; (1..70 bytes, all `bchars`, does not end with SP 0x20).
+  (def mp-boundary-valid? ((buf &u8-vec) (pos i64) (n i64)) -> bool
+    (cond
+      ((not (check-span (u8-vec-len buf) pos n)) nil)
+      ((or (< n 1) (> n 70)) nil)
+      ((= (get-u8 buf (- (+ pos n) 1)) 32) nil)
+      (t (= (scan-while buf pos (+ pos n) 0) (+ pos n)))))
+
+  (def- name-safe? ((buf &u8-vec) (pos i64) (n i64)) -> bool
+    (cond
+      ((not (check-span (u8-vec-len buf) pos n)) nil)
+      ((or (< n 1) (> n 256)) nil)
+      (t (= (scan-while buf pos (+ pos n) 1) (+ pos n)))))
+
+  ;; Validate `filename`: 0..256 bytes; rejects exact `.`, any `..`, `/`, `\`, `:`, `"`, NUL, CTLs.
+  (def- filename-safe-loop ((buf &u8-vec) (i i64) (end i64) (prev-dot bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (>= i end))
+      ((>= i end) t)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((or (ascii-ctl? b) (= b 34) (= b 47) (= b 58) (= b 92)) nil)
+           ((= b 46) (if prev-dot nil (filename-safe-loop buf (+ i 1) end t (- rem 1))))
+           (t (filename-safe-loop buf (+ i 1) end nil (- rem 1))))))))
+
+  ;; True iff `buf[pos..pos+n)` is a safe upload filename (no traversal, separators, drive/ADS, NUL/CTL).
+  (def mp-filename-safe? ((buf &u8-vec) (pos i64) (n i64)) -> bool
+    (cond
+      ((not (check-span (u8-vec-len buf) pos n)) nil)
+      ((> n 256) nil)
+      ((and (= n 1) (= (get-u8 buf pos) 46)) nil)
+      (t (filename-safe-loop buf pos (+ pos n) nil n))))
+
+  ;; ==========================================================================
+  ;; 3. Zero-Alloc ASCII Case-Insensitive Matchers & Quoted-String Scanner
+  ;; ==========================================================================
+
+  (def- ci-eq? ((buf &u8-vec) (i i64) (ch i64)) -> bool
+    (= (ascii-lower (get-u8 buf i)) ch))
+
+  (def- match-form-data? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 9)
+         (ci-eq? buf pos 102) (ci-eq? buf (+ pos 1) 111) (ci-eq? buf (+ pos 2) 114)
+         (ci-eq? buf (+ pos 3) 109) (= (get-u8 buf (+ pos 4)) 45)
+         (ci-eq? buf (+ pos 5) 100) (ci-eq? buf (+ pos 6) 97)
+         (ci-eq? buf (+ pos 7) 116) (ci-eq? buf (+ pos 8) 97)))
+
+  (def- match-multipart-fd? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 19)
+         (ci-eq? buf pos 109) (ci-eq? buf (+ pos 1) 117) (ci-eq? buf (+ pos 2) 108)
+         (ci-eq? buf (+ pos 3) 116) (ci-eq? buf (+ pos 4) 105) (ci-eq? buf (+ pos 5) 112)
+         (ci-eq? buf (+ pos 6) 97) (ci-eq? buf (+ pos 7) 114) (ci-eq? buf (+ pos 8) 116)
+         (= (get-u8 buf (+ pos 9)) 47)
+         (match-form-data? buf (+ pos 10) end)))
+
+  (def- match-boundary-key? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 8)
+         (ci-eq? buf pos 98) (ci-eq? buf (+ pos 1) 111) (ci-eq? buf (+ pos 2) 117)
+         (ci-eq? buf (+ pos 3) 110) (ci-eq? buf (+ pos 4) 100) (ci-eq? buf (+ pos 5) 97)
+         (ci-eq? buf (+ pos 6) 114) (ci-eq? buf (+ pos 7) 121)))
+
+  (def- match-name-key? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 4)
+         (ci-eq? buf pos 110) (ci-eq? buf (+ pos 1) 97)
+         (ci-eq? buf (+ pos 2) 109) (ci-eq? buf (+ pos 3) 101)))
+
+  (def- match-filename-key? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 8)
+         (ci-eq? buf pos 102) (ci-eq? buf (+ pos 1) 105) (ci-eq? buf (+ pos 2) 108)
+         (ci-eq? buf (+ pos 3) 101) (ci-eq? buf (+ pos 4) 110) (ci-eq? buf (+ pos 5) 97)
+         (ci-eq? buf (+ pos 6) 109) (ci-eq? buf (+ pos 7) 101)))
+
+  (def- match-content-pfx? ((buf &u8-vec) (pos i64)) -> bool
+    (and (ci-eq? buf pos 99) (ci-eq? buf (+ pos 1) 111) (ci-eq? buf (+ pos 2) 110)
+         (ci-eq? buf (+ pos 3) 116) (ci-eq? buf (+ pos 4) 101) (ci-eq? buf (+ pos 5) 110)
+         (ci-eq? buf (+ pos 6) 116) (= (get-u8 buf (+ pos 7)) 45)))
+
+  (def- match-cd-hdr? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 19) (match-content-pfx? buf pos)
+         (ci-eq? buf (+ pos 8) 100) (ci-eq? buf (+ pos 9) 105) (ci-eq? buf (+ pos 10) 115)
+         (ci-eq? buf (+ pos 11) 112) (ci-eq? buf (+ pos 12) 111) (ci-eq? buf (+ pos 13) 115)
+         (ci-eq? buf (+ pos 14) 105) (ci-eq? buf (+ pos 15) 116) (ci-eq? buf (+ pos 16) 105)
+         (ci-eq? buf (+ pos 17) 111) (ci-eq? buf (+ pos 18) 110)))
+
+  (def- match-ct-hdr? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 12) (match-content-pfx? buf pos)
+         (ci-eq? buf (+ pos 8) 116) (ci-eq? buf (+ pos 9) 121)
+         (ci-eq? buf (+ pos 10) 112) (ci-eq? buf (+ pos 11) 101)))
+
+  (def- match-cte-hdr? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (= (- end pos) 25) (match-content-pfx? buf pos)
+         (ci-eq? buf (+ pos 8) 116) (ci-eq? buf (+ pos 9) 114) (ci-eq? buf (+ pos 10) 97)
+         (ci-eq? buf (+ pos 11) 110) (ci-eq? buf (+ pos 12) 115) (ci-eq? buf (+ pos 13) 102)
+         (ci-eq? buf (+ pos 14) 101) (ci-eq? buf (+ pos 15) 114) (= (get-u8 buf (+ pos 16)) 45)
+         (ci-eq? buf (+ pos 17) 101) (ci-eq? buf (+ pos 18) 110) (ci-eq? buf (+ pos 19) 99)
+         (ci-eq? buf (+ pos 20) 111) (ci-eq? buf (+ pos 21) 100) (ci-eq? buf (+ pos 22) 105)
+         (ci-eq? buf (+ pos 23) 110) (ci-eq? buf (+ pos 24) 103)))
+
+  (def- classify-hdr ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((match-cd-hdr? buf pos end) 1)
+      ((match-ct-hdr? buf pos end) 2)
+      ((match-cte-hdr? buf pos end) 3)
+      (t 0)))
+
+  ;; Step for `scan-qstr-loop`: returns `0` (done, closing quote at `i`), `-1` (error), `1`/`2` (advance).
+  (def- qstr-step ((buf &u8-vec) (i i64) (end i64) (allow-ctl bool)) -> i64
+    (let ((b (get-u8 buf i)))
+      (cond
+        ((= b 34) 0)
+        ((= b 92)
+         (cond
+           ((>= (+ i 1) end) -1)
+           ((and (not allow-ctl) (hdr-val-bad? (get-u8 buf (+ i 1)))) -1)
+           (t 2)))
+        ((and (not allow-ctl) (hdr-val-bad? b)) -1)
+        (t 1))))
+
+  ;; Scan quoted-string body right after opening `"`; returns index of closing `"` or `-1`.
+  (def- scan-qstr-loop ((buf &u8-vec) (i i64) (end i64) (allow-ctl bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((>= i end) -1)
+      (t
+       (let ((st (qstr-step buf i end allow-ctl)))
+         (cond
+           ((= st 0) i)
+           ((< st 0) -1)
+           (t (scan-qstr-loop buf (+ i st) end allow-ctl (- rem 1))))))))
+
+  (def- scan-qstr ((buf &u8-vec) (pos i64) (end i64) (allow-ctl bool)) -> i64
+    (if (>= pos end) -1 (scan-qstr-loop buf pos end allow-ctl (- end pos))))
+
+  ;; ==========================================================================
+  ;; 4. Content-Type MIME Validation & Strict Boundary Extractor
+  ;; ==========================================================================
+
+  ;; Parse one parameter at `buf[p..end)` for Content-Type (`want-bnd=nil`) or boundary extraction (`want-bnd=t`).
+  ;; Returns `>= 0`: next index after param value (`<= end`), or negative error (`-2` / `-11`).
+  (def- ct-param-end ((buf &u8-vec) (p i64) (end i64) (want-bnd bool)) -> i64
+    (let* ((k0 (trim-ows-left buf p end))
+           (k1 (scan-tchars buf k0 end)))
+      (if (or (<= k1 k0) (>= k1 end) (not (= (get-u8 buf k1) 61)))
+        -11
+        (let ((v0 (+ k1 1))
+              (is-bnd (and want-bnd (match-boundary-key? buf k0 k1))))
+          (if (>= v0 end)
+            (if is-bnd -2 -11)
+            (let* ((is-q (= (get-u8 buf v0) 34))
+                   (vs (if is-q (+ v0 1) v0))
+                   (ve (if is-q
+                         (scan-qstr buf (+ v0 1) end nil)
+                         (let ((t1 (scan-tchars buf v0 end)))
+                           (if (<= t1 v0) -1 t1))))
+                   (after
+                     (cond
+                       ((< ve 0) -1)
+                       (is-q (+ ve 1))
+                       (t ve))))
+              (cond
+                ((< after 0) (if is-bnd -2 -11))
+                ((and is-bnd (not (mp-boundary-valid? buf vs (- ve vs)))) -2)
+                (t after))))))))
+
+  ;; If parameter at `buf[p..end)` is `boundary=...`, return packed `vs * 128 + vlen`; else `-1`.
+  (def- ct-param-bnd-packed ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let* ((k0 (trim-ows-left buf p end))
+           (k1 (scan-tchars buf k0 end)))
+      (if (not (match-boundary-key? buf k0 k1))
+        -1
+        (let* ((v0 (+ k1 1))
+               (is-q (= (get-u8 buf v0) 34))
+               (vs (if is-q (+ v0 1) v0))
+               (ve (if is-q (scan-qstr buf (+ v0 1) end nil) (scan-tchars buf v0 end))))
+          (+ (* vs 128) (- ve vs))))))
+
+  ;; Unified semicolon-delimited Content-Type parameter loop (shallow 4-branch loop for fast Lean proofs).
+  ;; When `want-bnd=nil`: returns `0` valid or `-11`. When `want-bnd=t`: returns `boff*128+blen` or `-2`/`-11`.
+  (def- scan-ct-params-loop ((buf &u8-vec) (p i64) (end i64) (want-bnd bool)
+                             (packed i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -11)
+      ((>= p end) -11)
+      (t
+       (let ((after (ct-param-end buf p end want-bnd)))
+         (if (< after 0)
+           after
+           (let* ((bp (if want-bnd (ct-param-bnd-packed buf p end) -1))
+                  (dup (and (>= bp 0) (>= packed 0)))
+                  (npk (if (>= bp 0) bp packed))
+                  (np (trim-ows-left buf after end)))
+             (cond
+               (dup -2)
+               ((>= np end) (if want-bnd (if (>= npk 0) npk -2) 0))
+               ((= (get-u8 buf np) 59)
+                (scan-ct-params-loop buf (+ np 1) end want-bnd npk (- rem 1)))
+               (t -11))))))))
+
+  ;; True iff trimmed `buf[pos..end)` is a valid MIME `type/subtype[; param=val...]`.
+  (def- ctype-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (>= pos end)
+      nil
+      (let ((t1 (scan-tchars buf pos end)))
+        (if (or (<= t1 pos) (>= t1 end) (not (= (get-u8 buf t1) 47)))
+          nil
+          (let* ((s0 (+ t1 1))
+                 (s1 (scan-tchars buf s0 end)))
+            (if (<= s1 s0)
+              nil
+              (let ((np (trim-ows-left buf s1 end)))
+                (cond
+                  ((>= np end) t)
+                  ((= (get-u8 buf np) 59)
+                   (= (scan-ct-params-loop buf (+ np 1) end nil -1 (- end (+ np 1))) 0))
+                  (t nil)))))))))
+
+  (def- extract-boundary-packed ((ct &u8-vec) (pos i64) (n i64)) -> i64
+    (cond
+      ((not (check-span (u8-vec-len ct) pos n)) -1)
+      ((> (+ pos n) (/ (max-fixnum) 128)) -1)
+      (t
+       (let* ((end (+ pos n))
+              (s0 (trim-ows-left ct pos end))
+              (e0 (trim-ows-right ct s0 end))
+              (semi (find-semi ct s0 e0))
+              (mt-end (trim-ows-right ct s0 (if (< semi 0) e0 semi))))
+         (cond
+           ((not (match-multipart-fd? ct s0 mt-end)) -11)
+           ((< semi 0) -2)
+           ((> (+ semi 1) e0) -2)
+           (t (scan-ct-params-loop ct (+ semi 1) e0 t -1 (- e0 (+ semi 1)))))))))
+
+  ;; Extract and validate boundary length (1..70) from `Content-Type: multipart/form-data; boundary=...`.
+  ;; Returns 1..70 on success, or negative error (-1 bad span, -2 missing/dup/invalid boundary, -11 bad CT).
+  (def mp-extract-boundary-len ((ct &u8-vec) (pos i64) (n i64)) -> i64
+    (let ((pk (extract-boundary-packed ct pos n)))
+      (if (< pk 0) pk (mod pk 128))))
+
+  (def- copy-u8-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) dst)
+      (t (copy-u8-loop (put-u8 dst wp (get-u8 src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))))
+
+  (def- copy-u8-span ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (if (<= n 0) dst (copy-u8-loop dst wp src sp n)))
+
+  ;; Zero-alloc strict `Content-Type: multipart/form-data; boundary=...` extractor into `dst[dst-off..)`.
+  ;; Validates media type, all parameters, RFC 2046 boundary, and `dst` capacity BEFORE writing;
+  ;; leaves `dst` completely untouched on error.
+  (def mp-extract-boundary-into ((ct &u8-vec) (pos i64) (n i64) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((pk (extract-boundary-packed ct pos n)))
+      (if (< pk 0)
+        dst
+        (let ((boff (/ pk 128))
+              (blen (mod pk 128)))
+          (if (or (< dst-off 0) (> dst-off (u8-vec-len dst))
+                  (> blen (- (u8-vec-len dst) dst-off)))
+            dst
+            (copy-u8-span dst dst-off ct boff blen))))))
+
+  ;; ==========================================================================
+  ;; 5. Boundary Delimiter Matching, Line Scanning & Unified Delimiter Finder
+  ;; ==========================================================================
+
+  (def- match-bytes-loop ((buf &u8-vec) (bi i64) (pat &u8-vec) (pi i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf bi) (get-u8 pat pi))) nil)
+      (t (match-bytes-loop buf (+ bi 1) pat (+ pi 1) (- rem 1)))))
+
+  ;; True iff `buf[pos..end)` begins with `--` followed by `bnd[0..blen)`.
+  (def- starts-dash-bnd? ((buf &u8-vec) (pos i64) (end i64) (bnd &u8-vec) (blen i64)) -> bool
+    (and (>= blen 0)
+         (<= (+ 2 blen) (- end pos))
+         (= (get-u8 buf pos) 45)
+         (= (get-u8 buf (+ pos 1)) 45)
+         (match-bytes-loop buf (+ pos 2) bnd 0 blen)))
+
+  ;; Validate delimiter transport padding + EOL after `--boundary` (is-close=nil) or `--boundary--` (is-close=t).
+  (def- finish-delim-line ((buf &u8-vec) (after i64) (end i64) (is-close bool) (allow-lf bool)) -> i64
+    (let ((p (trim-ows-left buf after end)))
+      (cond
+        ((>= p end) (if is-close end -4))
+        (t
+         (let ((b (get-u8 buf p)))
+           (cond
+             ((= b 13)
+              (if (and (< (+ p 1) end) (= (get-u8 buf (+ p 1)) 10)) (+ p 2) -5))
+             ((= b 10) (if allow-lf (+ p 1) -5))
+             (t -5)))))))
+
+  (def- hdr-next-pos ((buf &u8-vec) (eol i64)) -> i64
+    (if (= (get-u8 buf eol) 13) (+ eol 2) (+ eol 1)))
+
+  ;; Step for unified `find-delim-loop` (`mode`: 0=preamble, 1=part-body, 2=encoder-injection, 3=hdr-eol).
+  ;; Returns `0` (matched at `i`), `1`/`2` (advance `i`), or negative error (`-5`/`-7`).
+  (def- find-delim-step ((buf &u8-vec) (i i64) (limit i64) (end i64) (bnd &u8-vec) (blen i64)
+                         (allow-lf bool) (mode i64)) -> i64
+    (let ((b (get-u8 buf i)))
+      (cond
+        ((= mode 3)
+         (cond
+           ((= b 13)
+            (cond
+              ((>= (+ i 1) end) -5)
+              ((= (get-u8 buf (+ i 1)) 10) (if (> (+ i 2) limit) -7 0))
+              (t -5)))
+           ((= b 10) (if allow-lf 0 -5))
+           (t 1)))
+        ((and (= mode 0) (= b 0)) -5)
+        ((= b 13)
+         (cond
+           ((and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))
+            (if (starts-dash-bnd? buf (+ i 2) end bnd blen) 0 2))
+           ((= mode 0) -5)
+           ((starts-dash-bnd? buf (+ i 1) end bnd blen) (if (= mode 2) 0 -5))
+           (t 1)))
+        ((= b 10)
+         (cond
+           ((and (= mode 0) (not allow-lf)) -5)
+           ((starts-dash-bnd? buf (+ i 1) end bnd blen)
+            (if (or (= mode 2) allow-lf) 0 -5))
+           (t 1)))
+        (t 1))))
+
+  ;; Unified O(n) line/delimiter scanner for preamble (`mode=0`), body (`mode=1`),
+  ;; encoder boundary-injection check (`mode=2`), and header EOL (`mode=3`).
+  (def- find-delim-loop ((buf &u8-vec) (i i64) (limit i64) (end i64)
+                         (bnd &u8-vec) (blen i64) (allow-lf bool) (mode i64)
+                         (eof-rc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) eof-rc)
+      ((>= i limit) eof-rc)
+      ((> (get-u8 buf i) 13)
+       (find-delim-loop buf (+ i 1) limit end bnd blen allow-lf mode eof-rc (- rem 1)))
+      (t
+       (let ((st (find-delim-step buf i limit end bnd blen allow-lf mode)))
+         (cond
+           ((= st 0) i)
+           ((< st 0) st)
+           (t (find-delim-loop buf (+ i st) limit end bnd blen allow-lf mode eof-rc (- rem 1))))))))
+
+  (def- scan-hdr-eol ((buf &u8-vec) (pos i64) (end i64) (hdr-cap i64) (allow-lf bool)) -> i64
+    (if (>= pos hdr-cap)
+      -7
+      (find-delim-loop buf pos hdr-cap end buf 0 allow-lf 3 -7 (- hdr-cap pos))))
+
+  ;; ==========================================================================
+  ;; 6. Content-Disposition & Part Header Block Validation
+  ;; ==========================================================================
+
+  ;; Validate and apply one Content-Disposition parameter at `buf[p..end)`.
+  ;; All read-only checks complete BEFORE writing `out` (zero PWF fallback).
+  ;; Sets `out[base+6]` to: `0` (done, valid), `nxt+1` (`>=1`, continue at `nxt`), or `-9`/`-10` (error).
+  (def- cd-apply-one-into ((buf &u8-vec) (p i64) (end i64) (out !i64-vec) (base i64)) -> !i64-vec
+    (let* ((seen-name (>= (get-i64 out base) 0))
+           (seen-fn (>= (get-i64 out (+ base 2)) 0))
+           (k0 (trim-ows-left buf p end))
+           (k1 (scan-tchars buf k0 end)))
+      (if (or (<= k1 k0) (>= k1 end) (not (= (get-u8 buf k1) 61)))
+        (put-i64 out (+ base 6) -9)
+        (let* ((v0 (+ k1 1))
+               (is-name (match-name-key? buf k0 k1))
+               (is-fn (if is-name nil (match-filename-key? buf k0 k1))))
+          (if (>= v0 end)
+            (put-i64 out (+ base 6) -9)
+            (let* ((is-q (= (get-u8 buf v0) 34))
+                   (vs (if is-q (+ v0 1) v0))
+                   (ve (if is-q
+                         (scan-qstr buf (+ v0 1) end (or is-name is-fn))
+                         (let ((t1 (scan-tchars buf v0 end)))
+                           (if (<= t1 v0) -1 t1))))
+                   (after
+                     (cond
+                       ((< ve 0) -1)
+                       (is-q (+ ve 1))
+                       (t ve)))
+                   (vlen (- ve vs)))
+              (cond
+                ((< after 0) (put-i64 out (+ base 6) -9))
+                ((and is-name (or seen-name (not is-q) (< vlen 1) (> vlen 256)))
+                 (put-i64 out (+ base 6) -9))
+                ((and is-name (not (name-safe? buf vs vlen)))
+                 (put-i64 out (+ base 6) -10))
+                ((and is-fn seen-fn) (put-i64 out (+ base 6) -9))
+                ((and is-fn (not (mp-filename-safe? buf vs vlen)))
+                 (put-i64 out (+ base 6) -10))
+                (t
+                 (let* ((nsn (or seen-name is-name))
+                        (np (trim-ows-left buf after end))
+                        (st (cond
+                              ((>= np end) (if nsn 0 -9))
+                              ((= (get-u8 buf np) 59) (+ np 2))
+                              (t -9))))
+                   (cond
+                     ((< st 0) (put-i64 out (+ base 6) st))
+                     (is-name (put-i64 (put-i64 (put-i64 out base vs) (+ base 1) vlen) (+ base 6) st))
+                     (is-fn (put-i64 (put-i64 (put-i64 out (+ base 2) vs) (+ base 3) vlen) (+ base 6) st))
+                     (t (put-i64 out (+ base 6) st))))))))))))
+
+  ;; Shallow 4-branch Content-Disposition parameter loop (fast Lean termination, zero PWF fallback).
+  (def- parse-cd-params-loop ((buf &u8-vec) (p i64) (end i64)
+                              (out !i64-vec) (base i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (put-i64 out (+ base 6) -9))
+      ((>= p end) (put-i64 out (+ base 6) -9))
+      (t
+       (let* (((o1 !i64-vec) (cd-apply-one-into buf p end out base))
+              (st (get-i64 o1 (+ base 6))))
+         (if (<= st 0)
+           o1
+           (parse-cd-params-loop buf (- st 1) end o1 base (- rem 1)))))))
+
+  ;; Parse Content-Disposition value `buf[pos..end)`; sets `out[base+6]` to `0` or `-9`/`-10`.
+  (def- parse-cd-into ((buf &u8-vec) (pos i64) (end i64) (out !i64-vec) (base i64)) -> !i64-vec
+    (let* ((s0 (trim-ows-left buf pos end))
+           (e0 (trim-ows-right buf s0 end))
+           (semi (find-semi buf s0 e0))
+           (dt-end (trim-ows-right buf s0 (if (< semi 0) e0 semi))))
+      (cond
+        ((not (match-form-data? buf s0 dt-end)) (put-i64 out (+ base 6) -9))
+        ((< semi 0) (put-i64 out (+ base 6) -9))
+        ((> (+ semi 1) e0) (put-i64 out (+ base 6) -9))
+        (t (parse-cd-params-loop buf (+ semi 1) e0 out base (- e0 (+ semi 1)))))))
+
+  (def- set-hdr-rc ((out !i64-vec) (base i64) (rc i64)) -> !i64-vec
+    (put-i64 out (+ base 6) rc))
+
+  (def- set-ct-slots ((out !i64-vec) (base i64) (cs i64) (clen i64)) -> !i64-vec
+    (put-i64 (put-i64 out (+ base 4) cs) (+ base 5) clen))
+
+  ;; Process one header line `buf[pos..eol)`; sets `out[base+6]` to `>= 0` (body-start, done),
+  ;; `-1` (continue to next header), or `-5..-13` (error).
+  (def- parse-one-hdr-into ((buf &u8-vec) (pos i64) (eol i64) (seen-cd bool) (seen-ct bool)
+                            (out !i64-vec) (base i64)) -> !i64-vec
+    (cond
+      ((< eol 0) (set-hdr-rc out base eol))
+      ((= eol pos) (set-hdr-rc out base (if seen-cd (hdr-next-pos buf eol) -9)))
+      ((ows? (get-u8 buf pos)) (set-hdr-rc out base -8))
+      (t
+       (let ((nend (scan-tchars buf pos eol)))
+         (if (or (<= nend pos) (>= nend eol) (not (= (get-u8 buf nend) 58)))
+           (set-hdr-rc out base -8)
+           (let ((hk (classify-hdr buf pos nend))
+                 (vs (+ nend 1)))
+             (case hk
+               (3 (set-hdr-rc out base -13))
+               (1 (if seen-cd (set-hdr-rc out base -9) (parse-cd-into buf vs eol out base)))
+               (2
+                (if seen-ct
+                  (set-hdr-rc out base -11)
+                  (let* ((cs (trim-ows-left buf vs eol))
+                         (ce (trim-ows-right buf cs eol)))
+                    (if (not (ctype-valid? buf cs ce))
+                      (set-hdr-rc out base -11)
+                      (set-hdr-rc (set-ct-slots out base cs (- ce cs)) base -1)))))
+               (else (set-hdr-rc out base (if (hdr-val-ok? buf vs eol) -1 -8))))))))))
+
+  ;; Classify header line at `buf[pos..eol)` for updating `seen-cd`/`seen-ct` after `parse-one-hdr-into`.
+  (def- hdr-line-kind ((buf &u8-vec) (pos i64) (eol i64)) -> i64
+    (classify-hdr buf pos (scan-tchars buf pos eol)))
+
+  ;; Shallow part-header loop (zero PWF fallback, fast Lean termination).
+  (def- parse-part-hdrs-loop ((buf &u8-vec) (pos i64) (end i64) (hdr-cap i64) (allow-lf bool)
+                              (seen-cd bool) (seen-ct bool) (out !i64-vec) (base i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (set-hdr-rc out base -7))
+      (t
+       (let* ((eol (scan-hdr-eol buf pos end hdr-cap allow-lf))
+              ((o1 !i64-vec) (parse-one-hdr-into buf pos eol seen-cd seen-ct out base))
+              (st (get-i64 o1 (+ base 6))))
+         (cond
+           ((or (< eol 0) (= eol pos) (< st -1)) o1)
+           (t
+            (let ((hk (hdr-line-kind buf pos eol)))
+              (parse-part-hdrs-loop buf (hdr-next-pos buf eol) end hdr-cap allow-lf
+                                    (or seen-cd (= hk 1)) (or seen-ct (= hk 2))
+                                    o1 base (- rem 1)))))))))
+
+  (def- init-part-slots ((out !i64-vec) (base i64)) -> !i64-vec
+    (put-i64
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64 (put-i64 (put-i64 (put-i64 out base -1) (+ base 1) 0) (+ base 2) -1) (+ base 3) 0)
+            (+ base 4) -1)
+          (+ base 5) 0)
+        (+ base 6) -1)
+      (+ base 7) 0))
+
+  (def- parse-part-hdrs-into ((buf &u8-vec) (pos i64) (end i64) (max-hdr i64)
+                              (allow-lf bool) (out !i64-vec) (base i64)) -> !i64-vec
+    (if (or (< max-hdr 0) (> pos end))
+      (set-hdr-rc out base -7)
+      (let* ((avail (- end pos))
+             (hdr-cap (if (> avail max-hdr) (+ pos max-hdr) end))
+             ((o0 !i64-vec) (init-part-slots out base)))
+        (parse-part-hdrs-loop buf pos end hdr-cap allow-lf nil nil o0 base (+ (- hdr-cap pos) 1)))))
+
+  ;; ==========================================================================
+  ;; 7. Single-Pass O(n) Multipart Validator & Part-Offset Table Indexer
+  ;; ==========================================================================
+
+  (def- set-bit ((mask i64) (bit i64)) -> i64
+    (case bit
+      (1 (if (= (mod mask 2) 1) mask (+ mask 1)))
+      (2 (if (= (mod (/ mask 2) 2) 1) mask (+ mask 2)))
+      (4 (if (= (mod (/ mask 4) 2) 1) mask (+ mask 4)))
+      (else mask)))
+
+  ;; Finalize after closing `--boundary--` delimiter starting at `dpos`.
+  (def- finish-closing ((buf &u8-vec) (orig-pos i64) (end i64) (after i64) (flags i64)
+                        (pcount i64) (tot-body i64) (fcount i64) (pre-len i64) (fseen i64)
+                        (out !i64-vec) (part-base i64)) -> !i64-vec
+    (cond
+      ((and (= pcount 0) (flag-set? flags 4)) (fail-out out part-base pcount -6))
+      (t
+       (let ((cend (finish-delim-line buf after end t (flag-set? flags 8))))
+         (cond
+           ((< cend 0) (fail-out out part-base pcount cend))
+           ((and (< cend end) (not (flag-set? flags 2))) (fail-out out part-base pcount -4))
+           (t
+            (let* ((epi-len (- end cend))
+                   (nfseen (if (> epi-len 0) (set-bit fseen 4) fseen))
+                   (rc (- cend orig-pos)))
+              (if (= part-base 0)
+                out
+                (meta-write out rc pcount tot-body fcount pre-len cend epi-len nfseen)))))))))
+
+  ;; Compute part body length (or negative error) for a validated part whose body begins at `bstart`.
+  (def- part-body-len ((buf &u8-vec) (bstart i64) (end i64) (bnd &u8-vec) (blen i64)
+                       (allow-lf bool) (max-part i64) (rem-total i64)) -> i64
+    (cond
+      ((< bstart 0) bstart)
+      ((> bstart end) -4)
+      (t
+       (let ((deol (find-delim-loop buf bstart end end bnd blen allow-lf 1 -4 (- end bstart))))
+         (if (< deol 0)
+           deol
+           (let ((body-len (- deol bstart)))
+             (if (or (> body-len max-part) (> body-len rem-total)) -12 body-len)))))))
+
+  ;; Parse one part's headers + body starting after `--boundary` at `after`.
+  ;; Stores `body-len >= 0` (or negative error) in `out[sbase+7]`.
+  (def- parse-one-part-into ((buf &u8-vec) (after i64) (end i64) (bnd &u8-vec) (blen i64)
+                             (allow-lf bool) (max-hdr i64) (max-part i64) (rem-total i64)
+                             (out !i64-vec) (sbase i64)) -> !i64-vec
+    (let ((hdr-start (finish-delim-line buf after end nil allow-lf)))
+      (if (< hdr-start 0)
+        (put-i64 out (+ sbase 7) hdr-start)
+        (let* (((o1 !i64-vec) (parse-part-hdrs-into buf hdr-start end max-hdr allow-lf out sbase))
+               (bi (+ sbase 6))
+               (bstart (if (and (>= bi 0) (< bi (i64-vec-len o1))) (i64-vec-ref o1 bi) -1))
+               (bl (part-body-len buf bstart end bnd blen allow-lf max-part rem-total)))
+          (put-i64 o1 (+ sbase 7) bl)))))
+
+  (def- is-closing-delim? ((buf &u8-vec) (after i64) (end i64)) -> bool
+    (and (<= (+ after 2) end)
+         (= (get-u8 buf after) 45)
+         (= (get-u8 buf (+ after 1)) 45)))
+
+  ;; Handle terminal closing delimiter or `max-parts` overflow for `parse-parts-loop`.
+  (def- finish-or-cap-into ((buf &u8-vec) (orig-pos i64) (end i64) (after i64) (flags i64)
+                            (pcount i64) (tot-body i64) (fcount i64) (pre-len i64) (fseen i64)
+                            (out !i64-vec) (part-base i64)) -> !i64-vec
+    (if (is-closing-delim? buf after end)
+      (finish-closing buf orig-pos end (+ after 2) flags
+                      pcount tot-body fcount pre-len fseen out part-base)
+      (fail-out out part-base pcount -6)))
+
+  ;; Strictly self-tail-recursive single-pass part loop (shallow 3-branch loop for fast Lean proofs).
+  (def- parse-parts-loop ((buf &u8-vec) (orig-pos i64) (dpos i64) (end i64)
+                          (bnd &u8-vec) (blen i64) (flags i64)
+                          (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)
+                          (pcount i64) (tot-body i64) (fcount i64) (pre-len i64) (fseen i64)
+                          (out !i64-vec) (part-base i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (fail-out out part-base pcount -4))
+      (t
+       (let ((after (+ (+ dpos 2) blen)))
+         (if (or (is-closing-delim? buf after end) (>= pcount max-parts))
+           (finish-or-cap-into buf orig-pos end after flags
+                               pcount tot-body fcount pre-len fseen out part-base)
+           (let* ((sbase (if (< part-base 0) 0 (+ part-base (* 8 pcount))))
+                  ((o1 !i64-vec) (parse-one-part-into buf after end bnd blen (flag-set? flags 8)
+                                                      max-hdr max-part (- max-total tot-body) out sbase))
+                  (bl (get-i64 o1 (+ sbase 7))))
+             (if (< bl 0)
+               (fail-out o1 part-base (+ pcount 1) bl)
+               (let* ((bstart (get-i64 o1 (+ sbase 6)))
+                      (has-fn (>= (get-i64 o1 (+ sbase 2)) 0))
+                      (has-ct (>= (get-i64 o1 (+ sbase 4)) 0))
+                      (fs1 (if has-ct (set-bit fseen 1) fseen))
+                      (fs2 (if has-fn (set-bit fs1 2) fs1))
+                      (ndpos (hdr-next-pos buf (+ bstart bl))))
+                 (parse-parts-loop buf orig-pos ndpos end bnd blen flags
+                                   max-parts max-hdr max-part max-total
+                                   (+ pcount 1) (+ tot-body bl)
+                                   (if has-fn (+ fcount 1) fcount) pre-len fs2
+                                   o1 part-base (- rem 1))))))))))
+
+  ;; Common entry point for `mp-validate-into` (part-base=-1), `mp-index-parts-into` (part-base=0),
+  ;; and `mp-parse-into` (part-base=8).
+  (def- validate-core-into ((buf &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (flags i64)
+                            (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)
+                            (out !i64-vec) (part-base i64)) -> !i64-vec
+    (let ((olen (i64-vec-len out))
+          (blen (u8-vec-len bnd)))
+      (cond
+        ((< n 0) (if (= part-base 0) out (meta-fail out -1)))
+        ((or (not (check-span (u8-vec-len buf) pos n))
+             (not (mp-flags-valid? flags))
+             (< max-parts 0) (> max-parts 1048576)
+             (< max-hdr 1) (> max-hdr (max-fixnum))
+             (< max-part 0) (> max-part (max-fixnum))
+             (< max-total 0) (> max-total (max-fixnum)))
+         (if (= part-base 0) out (meta-fail out -1)))
+        ((or (and (< part-base 0) (< olen 8))
+             (and (= part-base 0) (< olen (* 8 max-parts)))
+             (and (> part-base 0) (< olen (+ part-base (* 8 max-parts)))))
+         (if (= part-base 0) out (meta-fail out -1)))
+        ((not (mp-boundary-valid? bnd 0 blen))
+         (if (= part-base 0) out (meta-fail out -2)))
+        (t
+         (let ((end (+ pos n)))
+           (cond
+             ((starts-dash-bnd? buf pos end bnd blen)
+              (parse-parts-loop buf pos pos end bnd blen flags
+                                max-parts max-hdr max-part max-total
+                                0 0 0 0 0 out part-base (+ n 1)))
+             ((not (flag-set? flags 1))
+              (if (= part-base 0) out (meta-fail out -3)))
+             (t
+              (let* ((pre-cap (if (> n max-hdr) (+ (+ pos max-hdr) 1) end))
+                     (peol (if (< pre-cap pos)
+                             -3
+                             (find-delim-loop buf pos pre-cap end bnd blen
+                                              (flag-set? flags 8) 0 -3 (- pre-cap pos)))))
+                (if (< peol 0)
+                  (if (= part-base 0) out (meta-fail out peol))
+                  (let ((dpos (hdr-next-pos buf peol)))
+                    (if (> dpos end)
+                      (if (= part-base 0) out (meta-fail out -3))
+                      (parse-parts-loop buf pos dpos end bnd blen flags
+                                        max-parts max-hdr max-part max-total
+                                        0 0 0 (- peol pos) 0 out part-base (+ (- end dpos) 1)))))))))))))
+
+  ;; Zero-alloc single-pass O(n) multipart validator populating caller-owned 8-slot `meta`.
+  (def mp-validate-into ((buf &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (flags i64)
+                         (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)
+                         (meta !i64-vec)) -> !i64-vec
+    (validate-core-into buf pos n bnd flags max-parts max-hdr max-part max-total meta -1))
+
+  ;; Check capacity (`parts-len >= 8 * max-parts`) and validate multipart body; returns `rc >= 0` or `-1..-13`.
+  (def mp-index-parts-check ((buf &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (flags i64)
+                             (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)
+                             (parts-len i64)) -> i64
+    (if (or (< max-parts 0) (> max-parts 1048576) (< parts-len (* 8 max-parts)))
+      -1
+      (mp-meta-rc (mp-validate-into buf pos n bnd flags max-parts max-hdr max-part max-total
+                                    (mp-meta-new)))))
+
+  ;; Zero-alloc single-pass O(n) multipart part-offset indexer populating caller-owned `parts` (`8 * max-parts` slots).
+  (def mp-index-parts-into ((buf &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (flags i64)
+                            (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)
+                            (parts !i64-vec)) -> !i64-vec
+    (validate-core-into buf pos n bnd flags max-parts max-hdr max-part max-total parts 0))
+
+  ;; Zero-alloc single-pass O(n) combined validator + indexer into caller-owned `out` (`8 + 8 * max-parts` slots).
+  ;; Populates `out[0..7]` with `meta` and `out[8+8k..8+8k+7]` with part `k`.
+  (def mp-parse-into ((buf &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (flags i64)
+                      (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)
+                      (out !i64-vec)) -> !i64-vec
+    (validate-core-into buf pos n bnd flags max-parts max-hdr max-part max-total out 8))
+
+  ;; Validate multipart body, returning consumed byte count `>= 0` or exact error `-1..-13`.
+  (def mp-validate ((buf &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (flags i64)
+                    (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)) -> i64
+    (mp-meta-rc (mp-validate-into buf pos n bnd flags max-parts max-hdr max-part max-total
+                                  (mp-meta-new))))
+
+  ;; Boolean predicate: true iff multipart body is strictly valid under given boundary, flags, and caps.
+  (def mp-valid? ((buf &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (flags i64)
+                  (max-parts i64) (max-hdr i64) (max-part i64) (max-total i64)) -> bool
+    (>= (mp-validate buf pos n bnd flags max-parts max-hdr max-part max-total) 0))
+
+  ;; ==========================================================================
+  ;; 8. Canonical Checked Encoders (Anti-Boundary-Injection, Untouched `dst` on Error)
+  ;; ==========================================================================
+
+  (def- body-has-boundary? ((body &u8-vec) (pos i64) (n i64) (bnd &u8-vec) (blen i64)) -> bool
+    (let ((end (+ pos n)))
+      (cond
+        ((starts-dash-bnd? body pos end bnd blen) t)
+        ((<= n 0) nil)
+        (t (>= (find-delim-loop body pos end end bnd blen t 2 -1 n) 0)))))
+
+  ;; 61-bit overflow-safe encoded byte length for one canonical multipart part, or `-14` on invalid lengths.
+  ;; `fname-len = 0` omits `filename="..."`; `ctype-len = 0` omits `Content-Type: ...`.
+  (def mp-encode-part-size ((bnd-len i64) (name-len i64) (fname-len i64)
+                            (ctype-len i64) (body-len i64)) -> i64
+    (if (or (< bnd-len 1) (> bnd-len 70)
+            (< name-len 1) (> name-len 256)
+            (< fname-len 0) (> fname-len 256)
+            (< ctype-len 0) (> ctype-len 1024)
+            (< body-len 0) (> body-len (max-fixnum)))
+      -14
+      (let* ((f-extra (if (> fname-len 0) (+ fname-len 13) 0))
+             (c-extra (if (> ctype-len 0) (+ ctype-len 16) 0))
+             (hdr-tot (+ (+ (+ (+ 49 bnd-len) name-len) f-extra) c-extra))
+             (tot (add-bounded hdr-tot body-len)))
+        (if (< tot 0) -14 tot))))
+
+  ;; Validate all encoder arguments, anti-injection invariants, and `dst` capacity BEFORE writing.
+  ;; Returns exact encoded part length `>= 0`, or `-14` on any error.
+  (def mp-encode-part-check ((bnd &u8-vec) (name &u8-vec) (fname &u8-vec) (ctype &u8-vec)
+                             (body &u8-vec) (body-pos i64) (body-len i64)
+                             (dst-len i64) (dst-off i64)) -> i64
+    (let ((blen (u8-vec-len bnd))
+          (nlen (u8-vec-len name))
+          (flen (u8-vec-len fname))
+          (clen (u8-vec-len ctype)))
+      (cond
+        ((not (mp-boundary-valid? bnd 0 blen)) -14)
+        ((not (name-safe? name 0 nlen)) -14)
+        ((and (> flen 0) (not (mp-filename-safe? fname 0 flen))) -14)
+        ((and (> clen 0)
+              (or (> clen 1024)
+                  (ows? (get-u8 ctype (- clen 1)))
+                  (not (ctype-valid? ctype 0 clen))))
+         -14)
+        ((not (check-span (u8-vec-len body) body-pos body-len)) -14)
+        ((body-has-boundary? body body-pos body-len bnd blen) -14)
+        (t
+         (let ((sz (mp-encode-part-size blen nlen flen clen body-len)))
+           (if (or (< sz 0) (< dst-len 0) (< dst-off 0)
+                   (> dst-off dst-len) (> sz (- dst-len dst-off)))
+             -14
+             sz))))))
+
+  (def- write-crlf ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8 (put-u8 dst wp 13) (+ wp 1) 10))
+
+  ;; Write `Content-Disposition: form-data; name="` (38 bytes).
+  (def- write-cd-prefix ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+                           dst wp 67) (+ wp 1) 111) (+ wp 2) 110) (+ wp 3) 116)
+                           (+ wp 4) 101) (+ wp 5) 110) (+ wp 6) 116) (+ wp 7) 45))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+                           d0 (+ wp 8) 68) (+ wp 9) 105) (+ wp 10) 115) (+ wp 11) 112)
+                           (+ wp 12) 111) (+ wp 13) 115) (+ wp 14) 105) (+ wp 15) 116))
+           ((d2 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+                           d1 (+ wp 16) 105) (+ wp 17) 111) (+ wp 18) 110) (+ wp 19) 58)
+                           (+ wp 20) 32) (+ wp 21) 102) (+ wp 22) 111) (+ wp 23) 114))
+           ((d3 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+                           d2 (+ wp 24) 109) (+ wp 25) 45) (+ wp 26) 100) (+ wp 27) 97)
+                           (+ wp 28) 116) (+ wp 29) 97) (+ wp 30) 59) (+ wp 31) 32)))
+      (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+        d3 (+ wp 32) 110) (+ wp 33) 97) (+ wp 34) 109) (+ wp 35) 101) (+ wp 36) 61) (+ wp 37) 34)))
+
+  ;; Write `; filename="` (12 bytes).
+  (def- write-fn-prefix ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+                          dst wp 59) (+ wp 1) 32) (+ wp 2) 102) (+ wp 3) 105) (+ wp 4) 108) (+ wp 5) 101)))
+      (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+        d0 (+ wp 6) 110) (+ wp 7) 97) (+ wp 8) 109) (+ wp 9) 101) (+ wp 10) 61) (+ wp 11) 34)))
+
+  ;; Write `Content-Type: ` (14 bytes).
+  (def- write-ct-prefix ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (let (((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+                          dst wp 67) (+ wp 1) 111) (+ wp 2) 110) (+ wp 3) 116)
+                          (+ wp 4) 101) (+ wp 5) 110) (+ wp 6) 116) (+ wp 7) 45)))
+      (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8
+        d0 (+ wp 8) 84) (+ wp 9) 121) (+ wp 10) 112) (+ wp 11) 101) (+ wp 12) 58) (+ wp 13) 32)))
+
+  ;; Zero-alloc canonical multipart part encoder into `dst[dst-off..)`.
+  ;; Leaves `dst` completely untouched on any error.
+  (def mp-encode-part-into ((bnd &u8-vec) (name &u8-vec) (fname &u8-vec) (ctype &u8-vec)
+                            (body &u8-vec) (body-pos i64) (body-len i64)
+                            (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((sz (mp-encode-part-check bnd name fname ctype body body-pos body-len
+                                    (u8-vec-len dst) dst-off)))
+      (if (< sz 0)
+        dst
+        (let* ((blen (u8-vec-len bnd))
+               (nlen (u8-vec-len name))
+               (flen (u8-vec-len fname))
+               (clen (u8-vec-len ctype))
+               ((d0 !u8-vec) (put-u8 (put-u8 dst dst-off 45) (+ dst-off 1) 45))
+               ((d1 !u8-vec) (copy-u8-span d0 (+ dst-off 2) bnd 0 blen))
+               (p1 (+ (+ dst-off 2) blen))
+               ((d2 !u8-vec) (write-crlf d1 p1))
+               (p2 (+ p1 2))
+               ((d3 !u8-vec) (write-cd-prefix d2 p2))
+               ((d4 !u8-vec) (copy-u8-span d3 (+ p2 38) name 0 nlen))
+               (p3 (+ (+ p2 38) nlen))
+               ((d5 !u8-vec) (put-u8 d4 p3 34))
+               (p4 (+ p3 1))
+               ((d6 !u8-vec)
+                (if (> flen 0)
+                  (put-u8 (copy-u8-span (write-fn-prefix d5 p4) (+ p4 12) fname 0 flen)
+                          (+ (+ p4 12) flen) 34)
+                  d5))
+               (p5 (if (> flen 0) (+ (+ p4 13) flen) p4))
+               ((d7 !u8-vec) (write-crlf d6 p5))
+               (p6 (+ p5 2))
+               ((d8 !u8-vec)
+                (if (> clen 0)
+                  (write-crlf (copy-u8-span (write-ct-prefix d7 p6) (+ p6 14) ctype 0 clen)
+                              (+ (+ p6 14) clen))
+                  d7))
+               (p7 (if (> clen 0) (+ (+ p6 16) clen) p6))
+               ((d9 !u8-vec) (write-crlf d8 p7))
+               (p8 (+ p7 2))
+               ((d10 !u8-vec) (copy-u8-span d9 p8 body body-pos body-len)))
+          (write-crlf d10 (+ p8 body-len))))))
+
+  ;; Exact byte length of canonical closing delimiter `--boundary--\r\n`, or `-14` if `bnd-len` not in 1..70.
+  (def mp-encode-close-size ((bnd-len i64)) -> i64
+    (if (or (< bnd-len 1) (> bnd-len 70)) -14 (+ bnd-len 6)))
+
+  ;; Validate boundary and `dst` capacity for closing delimiter; returns `bnd-len + 6` or `-14`.
+  (def mp-encode-close-check ((bnd &u8-vec) (dst-len i64) (dst-off i64)) -> i64
+    (let ((blen (u8-vec-len bnd)))
+      (if (not (mp-boundary-valid? bnd 0 blen))
+        -14
+        (let ((sz (mp-encode-close-size blen)))
+          (if (or (< sz 0) (< dst-len 0) (< dst-off 0)
+                  (> dst-off dst-len) (> sz (- dst-len dst-off)))
+            -14
+            sz)))))
+
+  ;; Zero-alloc canonical closing delimiter encoder (`--boundary--\r\n`) into `dst[dst-off..)`.
+  ;; Leaves `dst` completely untouched on any error.
+  (def mp-encode-close-into ((bnd &u8-vec) (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((sz (mp-encode-close-check bnd (u8-vec-len dst) dst-off)))
+      (if (< sz 0)
+        dst
+        (let* ((blen (u8-vec-len bnd))
+               ((d0 !u8-vec) (put-u8 (put-u8 dst dst-off 45) (+ dst-off 1) 45))
+               ((d1 !u8-vec) (copy-u8-span d0 (+ dst-off 2) bnd 0 blen))
+               (p1 (+ (+ dst-off 2) blen))
+               ((d2 !u8-vec) (put-u8 (put-u8 d1 p1 45) (+ p1 1) 45)))
+          (write-crlf d2 (+ p1 2)))))))
