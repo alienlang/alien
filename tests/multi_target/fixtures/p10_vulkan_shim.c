@@ -1,42 +1,19 @@
 /* tests/multi_target/fixtures/p10_vulkan_shim.c
- * Razor-thin C11 bridge exposing m13_vulkan_driver.c's SPIR-V interpreter, ext/ml/rt_vulkan_*.h,
- * and rt_neon_q4_g32_gemv_f32 to Pure-Alien p10_vulkan_llm_driver.aln. */
-#define M13_VULKAN_DRIVER_NO_MAIN 1
-#if defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#pragma GCC diagnostic ignored "-Wunused-variable"
-#endif
+ * Razor-thin C11 bridge exposing the m13 SPIR-V registry (tests/ml/fixtures/m13_vulkan_driver.c),
+ * ext/ml/rt_vulkan_*.h and rt_neon_q4_g32_gemv_f32 to Pure-Alien p10_vulkan_llm_driver.aln; the SPIR-V
+ * interpreter is the shared Pure-Alien tests/ml/fixtures/m13_vulkan_interp.aln. */
 #include "../../ml/fixtures/m13_vulkan_driver.c"
-#if defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
 
 #include "rt_neon_ops.h"
 #include "rt_vulkan_dispatch.h"
 
-int32_t p10_spv_kcount(void) { return RT_SPV_KERNEL_COUNT; }
+static RtVulkanCtx *g_ctx = NULL;
+
 int32_t p10_vk_kcount(void) { return RT_VULKAN_KERNEL_COUNT; }
-const char *p10_spv_kname(int32_t k) { const RtSpvKernelInfo *i = rt_spv_kernel_info(k); return i ? i->name : NULL; }
-const char *p10_vk_kname(int32_t k) { return rt_vulkan_kernel_name(k); }
 uint32_t p10_spv_klx(int32_t k) { const RtSpvKernelInfo *i = rt_spv_kernel_info(k); return i ? i->lx : 0u; }
 uint32_t p10_spv_kly(int32_t k) { const RtSpvKernelInfo *i = rt_spv_kernel_info(k); return i ? i->ly : 0u; }
-uint32_t p10_spv_knbind(int32_t k) { const RtSpvKernelInfo *i = rt_spv_kernel_info(k); return i ? i->nbind : 0u; }
-int32_t p10_spv_emit(int32_t k) { return rt_spv_emit_kernel(k, &g_mod[k]) ? 1 : 0; }
-void p10_spv_free_all(void) { for (int k = 0; k < RT_SPV_KERNEL_COUNT; ++k) rt_spv_module_free(&g_mod[k]); }
-void *p10_spv_words(int32_t k) { return (void *)g_mod[k].words; }
-uint64_t p10_spv_nwords(int32_t k) { return (uint64_t)g_mod[k].nwords; }
 int32_t p10_spv_verify_buf(const void *w, uint64_t nw) {
   char err[160]; return rt_spv_verify((const uint32_t *)w, (size_t)nw, err, sizeof(err));
-}
-int32_t p10_spv_op_shape(uint32_t op) {
-  bool ht = false, hr = false; rt_spv_op_shape(op, &ht, &hr); return (ht ? 2 : 0) | (hr ? 1 : 0);
-}
-void p10_set_gcap(uint32_t c) { g_group_cap = c; }
-int32_t p10_interp(int32_t k, void *p0, uint64_t s0, void *p1, uint64_t s1, void *p2, uint64_t s2,
-                   void *p3, uint64_t s3, const void *pc, uint64_t ngrp) {
-  IBind b[4] = { { p0, (size_t)s0 }, { p1, (size_t)s1 }, { p2, (size_t)s2 }, { p3, (size_t)s3 } };
-  return interp_kernel(k, b, (const uint32_t *)pc, groups_for((size_t)ngrp), 1);
 }
 void p10_neon_q4(const void *a, const void *w, const void *s, void *y, uint32_t n, uint32_t k, uint32_t gs) {
   rt_neon_q4_g32_gemv_f32((const float *)a, (const uint8_t *)w, (const float *)s, (float *)y, n, k, gs);

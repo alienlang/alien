@@ -5,7 +5,8 @@
 ;;; (INFO llama3_mode="layer", llama3_mode_reason="distributed_graph_unavailable", 8 graphs on the
 ;;; 4-layer scaled fixture). Mode 1 fallback, explicit mode 2 per-layer graphs, and mode 0 eager
 ;;; must agree bit-for-bit on every rank, all four ranks must agree bit-for-bit, each rank must match
-;;; the TP=1 PyTorch oracle (tests/ml/m11_llama3_ref_pt.py: identical tokens, max |logit diff| < 5e-3),
+;;; the TP=1 PyTorch oracle (tests/ml/m11_llama3_ref_pt.py --reference, compared here in Alien: identical
+;;; tokens, max |logit diff| < 5e-3),
 ;;; batch-4 distinct prompts must match their B=1 references, mismatched TP inputs must fail closed
 ;;; with ERR_DIST_SCHEDULE_MISMATCH, and runtime handles/blobs/graphs must return to zero.
 ;;; Run on a 4-GPU CUDA host (under GPU lock):
@@ -16,6 +17,7 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.llama3_70b_tp4 :as l3)
+(import m11_tp4_trace_cmp :as tc)
 
 ;; Turns a failed operation into a test failure with its label and daemon response.
 (def- must ((label str) (result (pair sym any))) -> any
@@ -266,15 +268,8 @@
   (print (at result 1))
   t)
 
-;; Runs the helper's full-logit comparison (identical tokens, max |diff| < 5e-3) and requires its PASS line.
-(def- oracle-compare ((python str) (helper str) (label str) (ref str) (file str)) -> bool (!io !fs-ro !exec !try)
-  (let ((comparison (sh/exec-cmd (list python helper "--compare" ref file) "")))
-    (print (cat "== " label))
-    (checked-process label comparison)
-    (check (cat "missing explicit PASS: " label) (s/contains (at comparison 1) "LLAMA3_TP4_PYTORCH_PARITY PASS"))))
-
 ;; Validates every rank against the independent oracle and checks rank consensus.
-(def- compare-ranks ((python str) (helper str) (dir str) (ref str) (outputs (list any)) (rank i64))
+(def- compare-ranks ((dir str) (ref str) (outputs (list any)) (rank i64))
   -> bool (!io !fs-ro !exec !try)
   (if (null outputs)
     t
@@ -288,10 +283,10 @@
       (check "ranks disagreed on logits or sampling" (or (fx= rank 0) (sh/files-equal-p rank0 file)))
       (check "ranks disagreed on eager logits or sampling"
         (or (fx= rank 0) (sh/files-equal-p (sh/path-join dir "eager-rank-0.tsv") eager)))
-      (oracle-compare python helper (cat "PyTorch vs graph rank " (str rank)) ref file)
-      (oracle-compare python helper (cat "PyTorch vs eager rank " (str rank)) ref eager)
+      (tc/oracle-compare (cat "PyTorch vs graph rank " (str rank)) ref file)
+      (tc/oracle-compare (cat "PyTorch vs eager rank " (str rank)) ref eager)
       ;; Same bound between the two Alien paths: identical tokens, max |logit diff| < 5e-3.
-      (oracle-compare python helper (cat "eager vs graph rank " (str rank)) eager file)
+      (tc/oracle-compare (cat "eager vs graph rank " (str rank)) eager file)
       ;; Batch-4: ranks agree bit for bit on every row, and rank 0 matches the oracle and B=1 references.
       (check "ranks disagreed on batch-4 rows"
         (or (fx= rank 0)
@@ -301,14 +296,14 @@
                  (sh/files-equal-p (sh/path-join dir "b4-rank-0-row-3.tsv") (sh/path-join dir (cat "b4-rank-" (str rank) "-row-3.tsv"))))))
       (if (fx= rank 0)
         (progn
-          (oracle-compare python helper "PyTorch vs batch-4 row 0 (token 1)" ref (sh/path-join dir "b4-rank-0-row-0.tsv"))
-          (oracle-compare python helper "PyTorch vs batch-4 row 3 (token 1)" ref (sh/path-join dir "b4-rank-0-row-3.tsv"))
-          (oracle-compare python helper "B=1 token-2 trace vs batch-4 row 1" (sh/path-join dir "b1t2-rank-0.tsv")
+          (tc/oracle-compare "PyTorch vs batch-4 row 0 (token 1)" ref (sh/path-join dir "b4-rank-0-row-0.tsv"))
+          (tc/oracle-compare "PyTorch vs batch-4 row 3 (token 1)" ref (sh/path-join dir "b4-rank-0-row-3.tsv"))
+          (tc/oracle-compare "B=1 token-2 trace vs batch-4 row 1" (sh/path-join dir "b1t2-rank-0.tsv")
                           (sh/path-join dir "b4-rank-0-row-1.tsv"))
-          (oracle-compare python helper "B=1 token-3 trace vs batch-4 row 2" (sh/path-join dir "b1t3-rank-0.tsv")
+          (tc/oracle-compare "B=1 token-3 trace vs batch-4 row 2" (sh/path-join dir "b1t3-rank-0.tsv")
                           (sh/path-join dir "b4-rank-0-row-2.tsv")))
         t)
-      (compare-ranks python helper dir ref (cdr outputs) (fx+ rank 1)))))
+      (compare-ranks dir ref (cdr outputs) (fx+ rank 1)))))
 
 ;; Resolves an explicit Python path or finds its executable through the system tool lookup.
 (def- resolve-python () -> str (!fs-ro !exec)
@@ -335,7 +330,7 @@
     (checked-process "PyTorch TP=1 reference" (sh/exec-cmd (list python helper "--reference" ref) ""))
     (let ((outputs (wait-ranks (spawn-ranks self port dir runtime checkpoint 0 nil) nil)))
       (check "no rank detected the input mismatch before the NCCL abort" (mismatch-confirmed? outputs))
-      (compare-ranks python helper dir ref outputs 0))
+      (compare-ranks dir ref outputs 0))
     (print "M11_LLAMA3_70B_TP4_PASS")
     0))
 
