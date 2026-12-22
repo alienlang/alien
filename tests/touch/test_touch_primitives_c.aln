@@ -1,0 +1,191 @@
+;;; tests/touch/test_touch_primitives_c.aln -- Pure-Alien C11-FFI Wave 11D
+;;; differential vectors for host bridge primitives + AlienPic tree snapshot.
+
+(import touch_ffi_core :as fc)
+(import touch_ios_ffi :as ios)
+
+(extern-c c-prim-sticky "am_prim_sticky_header" ((secs c-ptr) (cnt u64) (y i64) (out c-ptr)) -> bool)
+(extern-c c-prim-pull "am_prim_pull_step" ((st i64) (ev i32) (drag i64)) -> i64)
+(extern-c c-prim-sheet "am_prim_sheet_step"
+  ((st i64) (ev i32) (y i64) (vel i64) (vp i64) (kb i64) (pk i64) (top i64) (dis bool)) -> i64)
+(extern-c c-prim-swipe "am_prim_swipe_step" ((st i64) (ev i32) (tr i64) (rw i64) (aw i64)) -> i64)
+
+;; Slots: 4=mock 5=labels_buf(512B) 6=roles_buf(512*4B) 7=orig_create 8=orig_str 9=orig_unset
+
+;; Write one AmPrimSection (id, top, height) at p + idx*24.
+(def- wr-sec! ((p int) (idx i64) (id i64) (top i64) (ht i64)) -> i64 !ffi
+  (let ((q (fc/ptr-add p (fx* idx 24))))
+    (ffi-write-i64 q 0 id) (ffi-write-i64 q 8 top) (ffi-write-i64 q 16 ht) 0))
+
+;; Format a space-separated line of integers.
+(def- join-ints ((xs (list i64))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (str (car xs)))
+    (t (cat (str (car xs)) " " (join-ints (cdr xs))))))
+
+;; Emit sticky-header parity rows for each scroll offset.
+(def- emit-sticky-rows ((secs int) (h int) (sc (list i64))) -> i64 (!io !ffi)
+  (if (null sc)
+    0
+    (progn
+      (ffi-write-i64 h 0 -1) (ffi-write-i64 h 8 0)
+      (let ((pin (c-prim-sticky secs 3 (car sc) h)))
+        (print (join-ints (list (if pin 1 0) (fc/rd-i64-fx h 0) (fc/rd-i64-fx h 8)))))
+      (emit-sticky-rows secs h (cdr sc)))))
+
+;; Emit all --parity differential vectors to stdout.
+(def- emit-parity () -> i64 (!io !ffi)
+  (let ((secs (fc/xalloc 72)) (ext (fc/xalloc 48)) (h (fc/xalloc 16)))
+    (wr-sec! secs 0 12 100 200) (wr-sec! secs 1 54 1000 100) (wr-sec! secs 2 82 1600 500)
+    (emit-sticky-rows secs h (list 99 800 801 999 1000 1599 2600))
+    (let ((i64min -9223372036854775808) (i64max 9223372036854775807))
+      (ffi-write-i64 ext 0 1) (ffi-write-i64 ext 8 i64min) (ffi-write-i64 ext 16 i64max)
+      (ffi-write-i64 ext 24 2) (ffi-write-i64 ext 32 i64max) (ffi-write-i64 ext 40 i64max)
+      (fc/require! (and (c-prim-sticky ext 2 i64min h) (fx= (fc/rd-i64-fx h 0) 1) (fx= (fc/rd-i64-fx h 8) 0)) "ext")
+      (fc/require! (and (not (c-prim-sticky 0 1 0 h)) (not (c-prim-sticky secs 1 0 0))) "null guards"))
+    (let* ((pull (c-prim-pull 0 0 800)) (arm (c-prim-pull pull 0 2048))
+           (ret (c-prim-pull arm 0 1700)) (ref (c-prim-pull ret 1 0))
+           (stl (c-prim-pull ref 3 0)) (fin (c-prim-pull stl 4 0)))
+      (print (join-ints (list pull arm ret ref stl fin))))
+    (let* ((half (c-prim-sheet 0 1 4600 0 10000 0 1600 400 t))
+           (up (c-prim-sheet half 1 4600 -30000 10000 0 1600 400 t))
+           (dn (c-prim-sheet half 1 6000 30000 10000 0 1600 400 t))
+           (av (c-prim-sheet half 6 0 0 10000 3800 1600 400 t))
+           (pr (c-prim-sheet av 1 6100 30000 10000 3800 1600 400 t))
+           (op (c-prim-sheet 0 5 0 0 10000 0 1600 400 t)))
+      (print (join-ints (list half up dn av pr)))
+      (print (join-ints (list (c-prim-sheet op 1 6700 -1 10000 0 1600 400 t)
+                              (c-prim-sheet half 1 2700 -5 10000 0 1600 400 t)
+                              (c-prim-sheet half 1 2700 -6 10000 0 1600 400 t)))))
+    (let* ((dr (c-prim-swipe 0 0 410 1600 640)) (rv (c-prim-swipe dr 1 410 1600 640))
+           (cm (c-prim-swipe dr 1 800 1600 640)) (cn (c-prim-swipe rv 2 0 1600 640)))
+      (print (join-ints (list dr rv cm cn (c-prim-swipe cn 4 0 1600 640)))))
+    (fc/xfree h) (fc/xfree ext) (fc/xfree secs)
+    0))
+
+;; Check if raw buffer [p, p+n) has any byte > 32.
+(def- has-non-ws ((p int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) nil)
+    ((fx> (fc/rd-u8 p i) 32) t)
+    (t (has-non-ws p (fx+ i 1) n))))
+
+;; Map role string to 1..5 (0 if unrecognized).
+(def- parse-role ((s str)) -> i64
+  (cond ((equal s "header") 1) ((equal s "button") 2) ((equal s "textbox") 3)
+        ((equal s "switch") 4) ((equal s "tab") 5) (t 0)))
+
+;; Observer callbacks recording A11Y_LABEL and A11Y_ROLE per mock slot (with NULL/bounds guards).
+(def- cap-create ((ctx int) (id i64) (k i64)) -> i64 !ffi
+  (let ((rc (ios/c-call-create-view (fc/c-slot-get-u64 7) ctx id k)))
+    (if (fx= rc 0)
+      (let* ((m (fc/c-slot-get-u64 4))
+             (v (ios/c-mock-find m id))
+             (sl (if (= v 0) -1 (ios/c-mock-view-slot m v))))
+        (if (and (fx>= sl 0) (fx< sl 512))
+          (progn
+            (fc/wr-u8! (fc/c-slot-get-u64 5) sl 0)
+            (fc/wr-i32! (fc/c-slot-get-u64 6) (fx* sl 4) 0)
+            0)
+          -1))
+      rc)))
+
+(def- cap-str ((ctx int) (id i64) (pid i64) (txt int) (n i64)) -> i64 !ffi
+  (let ((rc (ios/c-call-set-prop-str (fc/c-slot-get-u64 8) ctx id pid txt n)))
+    (if (not (fx= rc 0))
+      rc
+      (let* ((m (fc/c-slot-get-u64 4))
+             (v (ios/c-mock-find m id))
+             (sl (if (= v 0) -1 (ios/c-mock-view-slot m v))))
+        (if (and (fx>= sl 0) (fx< sl 512))
+          (progn
+            (cond
+              ((fx= pid 103) (fc/wr-u8! (fc/c-slot-get-u64 5) sl (if (has-non-ws txt 0 n) 1 0)))
+              ((fx= pid 104) (fc/wr-i32! (fc/c-slot-get-u64 6) (fx* sl 4) (parse-role (ffi-read-str txt n))))
+              (t 0))
+            0)
+          -1)))))
+
+(def- cap-unset ((ctx int) (id i64) (pid i64)) -> i64 !ffi
+  (let ((rc (ios/c-call-unset-prop (fc/c-slot-get-u64 9) ctx id pid)))
+    (if (fx= rc 0)
+      (let* ((m (fc/c-slot-get-u64 4))
+             (v (ios/c-mock-find m id))
+             (sl (if (= v 0) -1 (ios/c-mock-view-slot m v))))
+        (if (and (fx>= sl 0) (fx< sl 512))
+          (progn
+            (if (fx= pid 103) (fc/wr-u8! (fc/c-slot-get-u64 5) sl 0) 0)
+            (if (fx= pid 104) (fc/wr-i32! (fc/c-slot-get-u64 6) (fx* sl 4) 0) 0)
+            0)
+          -1))
+      rc)))
+
+;; Format snapshot subtree in pre-order into strbuf, returning (count . lines-rev) with depth/node bounds.
+(def- dump-children ((m int) (v int) (i i64) (cc i64) (depth i64) (cnt i64) (acc (list str))) -> (pair i64 (list str)) (!io !ffi)
+  (if (fx>= i cc)
+    (cons cnt acc)
+    (let ((r (dump-tree m (ios/c-mock-view-child v i) depth cnt acc)))
+      (dump-children m v (fx+ i 1) cc depth (car r) (cdr r)))))
+
+(def- dump-tree ((m int) (id i64) (depth i64) (cnt i64) (acc (list str))) -> (pair i64 (list str)) (!io !ffi)
+  (fc/require! (and (fx< depth 64) (fx< cnt 512)) "snap recursion/capacity bound")
+  (let ((v (ios/c-mock-find m id)))
+    (fc/require! (not (= v 0)) "snap view")
+    (let* ((sl (ios/c-mock-view-slot m v))
+           (_ (fc/require! (and (fx>= sl 0) (fx< sl 512)) "snap slot"))
+           (rl0 (fc/rd-i32 (fc/c-slot-get-u64 6) (fx* sl 4)))
+           (tr (ios/c-mock-view-prop v 22))
+           (k (ios/c-mock-view-get v 2))
+           (r (cond ((not (fx= rl0 0)) rl0)
+                    ((not (fx= (fxand tr 1) 0)) 1)
+                    ((fx= k 5) 2) ((fx= k 6) 3) ((fx= k 10) 4) (t 0)))
+           (act (or (not (fx= (ios/c-mock-view-handler v 2) 0)) (not (fx= (ios/c-mock-view-handler v 3) 0))
+                    (not (fx= (ios/c-mock-view-handler v 17) 0)) (not (fx= (ios/c-mock-view-handler v 15) 0))
+                    (not (fx= (ios/c-mock-view-handler v 16) 0)) (not (fx= (ios/c-mock-view-handler v 11) 0))
+                    (not (fx= (ios/c-mock-view-handler v 4) 0)) (not (fx= (ios/c-mock-view-handler v 5) 0))
+                    (not (fx= (ios/c-mock-view-handler v 18) 0))))
+           (has-lbl (not (fx= (fc/rd-u8 (fc/c-slot-get-u64 5) sl) 0)))
+           (fl (fxor (if act 1 0)
+                 (fxor (if (or (fx> (ios/c-mock-view-get v 9) 0) has-lbl) 2 0)
+                   (fxor (if (or (not (fx= (fxand tr 4) 0)) (fx= (ios/c-mock-view-prop v 8) 0)) 4 0)
+                         (if (fx= (ios/c-mock-view-get v 24) 0) 8 0)))))
+           (cc (ios/c-mock-view-get v 4))
+           (line (cat (join-ints (list id r (if has-lbl 1 0) fl (if (fx= r 1) 1 0)
+                                       (ios/c-mock-view-prop v 9) (ios/c-mock-view-get v 7)
+                                       (ios/c-mock-view-get v 8) cc))
+                      "\n")))
+      (dump-children m v 0 cc (fx+ depth 1) (fx+ cnt 1) (cons line acc)))))
+
+;; Entrypoint supporting `--parity` and `--alienpic APP.ambc SNAPSHOT`.
+(def main () -> i64 (!io !fs-ro !fs !ffi)
+  (let ((args (sys-argv)))
+    (cond
+      ((or (= (len args) 1) (and (= (len args) 2) (equal (nth 1 args) "--parity")))
+       (emit-parity))
+      ((and (= (len args) 4) (equal (nth 1 args) "--alienpic"))
+       (let* ((sl (fc/slurp-file-bytes (nth 2 args))) (bc (car sl)) (n (cdr sl))
+              (mock (fc/xalloc (ios/c-mock-sizeof)))
+              (lbls (fc/xalloc 512)) (roles (fc/xalloc 2048)) (origs (fc/xalloc 32)))
+         (fc/require! (and (not (= bc 0)) (fx> n 0)) "slurp")
+         (ios/c-mock-init mock)
+         (fc/c-slot-set-u64 4 mock) (fc/c-slot-set-u64 5 lbls) (fc/c-slot-set-u64 6 roles)
+         (let ((host (ios/c-ios-create-ops-ext 2 37 mock (fc/c-slab-preset 2)
+                       (ffi-callback cap-create ((ctx c-ptr) (id u32) (k u32)) -> i32)
+                       (ffi-callback cap-str ((ctx c-ptr) (id u32) (pid u32) (s c-ptr) (ln u32)) -> i32)
+                       (ffi-callback cap-unset ((ctx c-ptr) (id u32) (pid u32)) -> i32)
+                       0 origs)))
+           (fc/c-slot-set-u64 7 (ffi-read-ptr origs 0))
+           (fc/c-slot-set-u64 8 (ffi-read-ptr origs 8))
+           (fc/c-slot-set-u64 9 (ffi-read-ptr origs 16))
+           (fc/require! (and (not (= host 0)) (fx= (ios/c-ios-load-bc host bc n) 0)
+                             (fx= (ios/c-ios-send-vp host 6240 13504 752 544 32) 0))
+                        "boot alienpic")
+           (let* ((res (dump-tree mock (ios/c-mock-get mock 3) 0 0 nil))
+                  (txt (bytes-concat (reverse (cdr res)))))
+             (write-file (nth 3 args) txt)
+             (ios/c-ios-destroy host)
+             (fc/xfree origs) (fc/xfree roles) (fc/xfree lbls) (fc/xfree mock) (fc/xfree bc)
+             (print (cat "[PASS] AlienPic host snapshot: " (str (car res)) " nodes"))
+             0))))
+      (t (progn (print-err "usage: test_touch_primitives [--parity | --alienpic APP.ambc SNAPSHOT]") 2)))))

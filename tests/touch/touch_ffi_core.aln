@@ -60,7 +60,7 @@
     ;; Test counters & assertions
     test-reset-counts! test-checks test-fails check! check-eq! require!
     ;; Shared byte/file/AMEV/tree/measure helpers
-    alloc-bytes-from-str alloc-u8-list slurp-file-bytes bytes-to-hex hex-to-buf sha256-hex-buf
+    alloc-bytes-from-str alloc-u8-list slurp-file-bounded slurp-file-bytes bytes-to-hex hex-to-buf sha256-hex-buf
     ev-new ev-free ev-buf ev-len ev-begin! ev-sync! ev-add! ev-viewport! ev-insets!
     ev-ui! ev-text! ev-async! ev-scroll-lazy-h!
     find-node measure-cell run-cell-turn)
@@ -124,7 +124,7 @@
   ;; Public core runtime C API (ext/touch/core/am_runtime.c)
   (extern-c r-am-req-bytes "am_app_required_bytes" () -> u64)
   (extern-c r-am-req-bytes-for "am_app_required_bytes_for" ((cfg c-ptr)) -> u64)
-  (extern-c r-am-slab-valid "am_slab_config_valid" ((cfg c-ptr)) -> i32)
+  (extern-c r-am-slab-valid "am_slab_config_valid" ((cfg c-ptr)) -> bool)
   (extern-c r-am-create "am_app_create" ((mask u32)) -> c-ptr)
   (extern-c r-am-create-in-buf "am_app_create_in_buffer" ((mask u32) (buf c-ptr) (len u64)) -> c-ptr)
   (extern-c r-am-init-cfg "am_app_init_with_config" ((mask u32) (slab c-ptr) (len u64) (cfg c-ptr)) -> c-ptr)
@@ -159,16 +159,16 @@
   (extern-c r-am-amev-decode "am_amev_decode" ((b c-ptr) (n u64) (h c-ptr) (rs c-ptr) (mx u32)) -> i32)
   (extern-c r-am-amev-decode-prof "am_amev_decode_profile"
     ((prof u32) (b c-ptr) (n u64) (h c-ptr) (rs c-ptr) (mx u32)) -> i32)
-  (extern-c r-am-amev-wr-hdr "am_amev_write_header"
+  (extern-c r-am-amev-wr-hdr "am_t_amev_wr_hdr"
     ((b c-ptr) (cap u64) (fl u32) (ve u32) (sq u32) (cnt u32)) -> i32)
   (extern-c r-am-amev-wr-rec "am_amev_write_record" ((b c-ptr) (cap u64) (r c-ptr)) -> i32)
   (extern-c r-am-amef-begin "am_amef_begin" ((w c-ptr) (b c-ptr) (cap u32)) -> void)
-  (extern-c r-am-amef-add "am_amef_add" ((w c-ptr) (eid u32) (k u32) (p c-ptr) (pl u32)) -> i32)
+  (extern-c r-am-amef-add "am_t_amef_add" ((w c-ptr) (eid u32) (k u32) (p c-ptr) (pl u32)) -> i32)
   (extern-c r-am-amef-finish "am_amef_finish" ((w c-ptr) (ce u32)) -> void)
   (extern-c r-am-amef-parse-hdr "am_amef_parse_header" ((b c-ptr) (n u64) (ce c-ptr) (cnt c-ptr)) -> i32)
-  (extern-c r-am-ammr-wr-hdr "am_ammr_write_header"
+  (extern-c r-am-ammr-wr-hdr "am_t_ammr_wr_hdr"
     ((b c-ptr) (cap u64) (rd u32) (tok u64) (gen u32) (cnt u32)) -> i32)
-  (extern-c r-am-ammq-wr-hdr "am_ammq_write_header" ((b c-ptr) (rd u32) (tok u64) (gen u32) (cnt u32)) -> i32)
+  (extern-c r-am-ammq-wr-hdr "am_t_ammq_wr_hdr" ((b c-ptr) (rd u32) (tok u64) (gen u32) (cnt u32)) -> i32)
   (extern-c r-am-ammr-parse-hdr "am_ammr_parse_header"
     ((b c-ptr) (n u64) (rd c-ptr) (tok c-ptr) (gen c-ptr) (cnt c-ptr)) -> i32)
   (extern-c r-am-ambp-parse-hdr "am_ambp_parse_header"
@@ -176,21 +176,23 @@
   (extern-c r-am-ambp-next-op "am_ambp_next_op" ((b c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
   (extern-c r-am-ambp-next-op-prof "am_ambp_next_op_profile"
     ((prof u32) (b c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
-  (extern-c r-am-pw-begin "am_pw_begin" ((w c-ptr) (b c-ptr) (cap u32) (co i32)) -> void)
-  (extern-c r-am-pw-finish "am_pw_finish" ((w c-ptr) (fl u32) (ve u32) (sq u32)) -> void)
-  (extern-c r-am-pw-create "am_pw_create" ((w c-ptr) (id u32) (k u32)) -> void)
+  (extern-c r-am-pw-begin "am_pw_begin" ((w c-ptr) (b c-ptr) (cap u32) (co bool)) -> void)
+  (extern-c r-am-pw-finish "am_t_pw_finish" ((w c-ptr) (fl u32) (ve u32) (sq u32)) -> void)
+  (extern-c r-am-pw-create "am_t_pw_create" ((w c-ptr) (id u32) (k u32)) -> void)
   (extern-c r-am-pw-set-root "am_pw_set_root" ((w c-ptr) (id u32)) -> void)
-  (extern-c r-am-pw-present-begin "am_pw_present_begin" ((w c-ptr) (d u32) (tot u32)) -> void)
-  (extern-c r-am-pw-present-entry "am_pw_present_entry"
+  (extern-c r-am-pw-present-begin "am_t_pw_present_begin" ((w c-ptr) (d u32) (tot u32)) -> void)
+  (extern-c r-am-pw-present-entry "am_t_pw_present_entry"
     ((w c-ptr) (sid u32) (rid u32) (pk u32) (t c-ptr) (tl u32)) -> void)
   (extern-c r-am-pw-remove-child "am_pw_remove_child" ((w c-ptr) (p u32) (c u32)) -> void)
   (extern-c r-am-pw-destroy "am_pw_destroy" ((w c-ptr) (id u32)) -> void)
   (extern-c r-am-pw-move-child "am_pw_move_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
   (extern-c r-am-pw-insert-child "am_pw_insert_child" ((w c-ptr) (p u32) (c u32) (idx u32)) -> void)
-  (extern-c r-am-pw-set-i32 "am_pw_set_i32" ((w c-ptr) (id u32) (prop u32) (v i32)) -> void)
-  (extern-c r-am-pw-set-str "am_pw_set_str" ((w c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> void)
-  (extern-c r-am-pw-unset "am_pw_unset" ((w c-ptr) (id u32) (prop u32)) -> void)
-  (extern-c r-am-pw-bind "am_pw_bind" ((w c-ptr) (id u32) (ek u32) (hid u32)) -> void)
+  (extern-c r-am-pw-set-i32 "am_t_pw_set_i32" ((w c-ptr) (id u32) (prop u32) (v i32)) -> void)
+  (extern-c r-am-pw-set-str "am_t_pw_set_str" ((w c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> void)
+  (extern-c r-am-pw-unset "am_t_pw_unset" ((w c-ptr) (id u32) (prop u32)) -> void)
+  (extern-c r-am-pw-bind "am_t_pw_bind" ((w c-ptr) (id u32) (ek u32) (hid u32)) -> void)
+  (extern-c r-slurp-bounded "am_t_slurp_bounded"
+    ((path c-str) (min-n u64) (max-n u64) (out-len c-ptr)) -> c-ptr)
   (extern-c r-am-pw-frame "am_pw_frame" ((w c-ptr) (id u32) (x i32) (y i32) (wq i32) (hq i32)) -> void)
   (extern-c r-am-pw-list-window "am_pw_list_window"
     ((w c-ptr) (id u32) (lid u32) (tot u32) (fi u32) (en u32) (ih i32)
@@ -198,8 +200,8 @@
   (extern-c r-am-pw-scroll-to "am_pw_scroll_to" ((w c-ptr) (id u32) (tgt i64) (js u32)) -> void)
   (extern-c r-am-pw-scroll-restore "am_pw_scroll_restore" ((w c-ptr) (id u32) (rest i64) (js u32)) -> void)
   (extern-c r-am-eff-native-valid "am_eff_native_validate_payload" ((s c-ptr) (n u32)) -> i32)
-  (extern-c r-am-deep-link-valid "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> i32)
-  (extern-c r-am-ascii-id-valid "am_ascii_id_valid" ((s c-ptr) (n u32) (mx u32)) -> i32)
+  (extern-c r-am-deep-link-valid "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> bool)
+  (extern-c r-am-ascii-id-valid "am_ascii_id_valid" ((s c-ptr) (n u32) (mx u32)) -> bool)
   (extern-c r-am-amst-encode "am_amst_encode"
     ((ctx c-ptr) (st u64) (d c-ptr) (dl u32) (o c-ptr) (cap u32) (ol c-ptr)) -> i32)
   (extern-c r-am-amst-header "am_amst_header"
@@ -246,7 +248,7 @@
   (extern-c r-rt-str-from-int "am_rt_str_from_int" ((ctx c-ptr) (n i64) (err c-ptr)) -> u64)
   (extern-c r-rt-str-byte-len "am_rt_str_byte_len" ((ctx c-ptr) (s u64) (err c-ptr)) -> i64)
   (extern-c r-rt-str-cps "am_rt_str_codepoints" ((ctx c-ptr) (s u64) (err c-ptr)) -> i64)
-  (extern-c r-rt-str-eq "am_rt_str_eq" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> i32)
+  (extern-c r-rt-str-eq "am_rt_str_eq" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> bool)
   (extern-c r-rt-mk-pair "am_rt_mk_pair" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> u64)
   (extern-c r-rt-car "am_rt_car" ((ctx c-ptr) (p u64) (err c-ptr)) -> u64)
   (extern-c r-rt-cdr "am_rt_cdr" ((ctx c-ptr) (p u64) (err c-ptr)) -> u64)
@@ -261,7 +263,7 @@
   (extern-c r-rt-struct-tag-of "am_rt_struct_tag_of" ((ctx c-ptr) (s u64) (err c-ptr)) -> u32)
   (extern-c r-rt-mk-vnode "am_rt_mk_vnode" ((ctx c-ptr) (a c-ptr) (n u32) (err c-ptr)) -> u64)
   (extern-c r-rt-mk-effect "am_rt_mk_effect" ((ctx c-ptr) (k i64) (pl u64) (err c-ptr)) -> u64)
-  (extern-c r-rt-val-eq "am_rt_val_eq" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> i32)
+  (extern-c r-rt-val-eq "am_rt_val_eq" ((ctx c-ptr) (a u64) (b u64) (err c-ptr)) -> bool)
   (extern-c r-rt-freeze "am_rt_freeze" ((ctx c-ptr) (v u64) (err c-ptr)) -> u64)
   (extern-c r-rt-i59-op "am_rt_i59_op" ((ctx c-ptr) (op u32) (a u64) (b u64) (err c-ptr)) -> u64)
   (extern-c r-rt-i59-clamp "am_rt_i59_clamp" ((ctx c-ptr) (x u64) (lo u64) (hi u64) (err c-ptr)) -> u64)
@@ -325,7 +327,7 @@
   ;; Exported thin wrappers around ext/touch/core/am_runtime.c & codecs.
   (def c-am-req-bytes () -> int !ffi (r-am-req-bytes))
   (def c-am-req-bytes-for ((cfg int)) -> int !ffi (r-am-req-bytes-for cfg))
-  (def c-am-slab-valid ((cfg int)) -> i64 !ffi (r-am-slab-valid cfg))
+  (def c-am-slab-valid ((cfg int)) -> i64 !ffi (if (r-am-slab-valid cfg) 1 0))
   (def c-am-create ((mask i64)) -> int !ffi (r-am-create mask))
   (def c-am-create-in-buf ((mask i64) (buf int) (n int)) -> int !ffi (r-am-create-in-buf mask buf n))
   (def c-am-init-cfg ((mask i64) (slab int) (n int) (cfg int)) -> int !ffi (r-am-init-cfg mask slab n cfg))
@@ -377,7 +379,8 @@
   (def c-am-ambp-next-op ((b int) (n int) (pos int) (op int)) -> i64 !ffi (r-am-ambp-next-op b n pos op))
   (def c-am-ambp-next-op-prof ((prof i64) (b int) (n int) (pos int) (op int)) -> i64 !ffi
     (r-am-ambp-next-op-prof prof b n pos op))
-  (def c-am-pw-begin ((w int) (b int) (cap i64) (co i64)) -> i64 !ffi (progn (r-am-pw-begin w b cap co) 0))
+  (def c-am-pw-begin ((w int) (b int) (cap i64) (co i64)) -> i64 !ffi
+    (progn (r-am-pw-begin w b cap (not (fx= co 0))) 0))
   (def c-am-pw-finish ((w int) (fl i64) (ve i64) (sq i64)) -> i64 !ffi (progn (r-am-pw-finish w fl ve sq) 0))
   (def c-am-pw-create ((w int) (id i64) (k i64)) -> i64 !ffi (progn (r-am-pw-create w id k) 0))
   (def c-am-pw-set-root ((w int) (id i64)) -> i64 !ffi (progn (r-am-pw-set-root w id) 0))
@@ -397,15 +400,15 @@
   (def c-am-pw-frame ((w int) (id i64) (x i64) (y i64) (wq i64) (hq i64)) -> i64 !ffi
     (progn (r-am-pw-frame w id x y wq hq) 0))
   (def c-am-pw-list-window ((w int) (id i64) (lid i64) (tot i64) (fi i64) (en i64) (ih i64)
-                             (ch i64) (orig i64) (rest i64) (sg i64) (js i64)) -> i64 !ffi
+                             (ch int) (orig int) (rest int) (sg i64) (js i64)) -> i64 !ffi
     (progn (r-am-pw-list-window w id lid tot fi en ih ch orig rest sg js) 0))
   (def c-am-pw-scroll-to ((w int) (id i64) (tgt i64) (js i64)) -> i64 !ffi
     (progn (r-am-pw-scroll-to w id tgt js) 0))
   (def c-am-pw-scroll-restore ((w int) (id i64) (rest i64) (js i64)) -> i64 !ffi
     (progn (r-am-pw-scroll-restore w id rest js) 0))
   (def c-am-eff-native-valid ((s int) (n i64)) -> i64 !ffi (r-am-eff-native-valid s n))
-  (def c-am-deep-link-valid ((s int) (n i64)) -> i64 !ffi (r-am-deep-link-valid s n))
-  (def c-am-ascii-id-valid ((s int) (n i64) (mx i64)) -> i64 !ffi (r-am-ascii-id-valid s n mx))
+  (def c-am-deep-link-valid ((s int) (n i64)) -> i64 !ffi (if (r-am-deep-link-valid s n) 1 0))
+  (def c-am-ascii-id-valid ((s int) (n i64) (mx i64)) -> i64 !ffi (if (r-am-ascii-id-valid s n mx) 1 0))
   (def c-am-amst-encode ((ctx int) (st int) (d int) (dl i64) (o int) (cap i64) (ol int)) -> i64 !ffi
     (r-am-amst-encode ctx st d dl o cap ol))
   (def c-am-amst-header ((b int) (n i64) (sh int) (od int) (odl int) (ov int)) -> i64 !ffi
@@ -455,7 +458,7 @@
   (def c-rt-str-from-int ((ctx int) (n i64) (err int)) -> int !ffi (r-rt-str-from-int ctx n err))
   (def c-rt-str-byte-len ((ctx int) (s int) (err int)) -> i64 !ffi (r-rt-str-byte-len ctx s err))
   (def c-rt-str-cps ((ctx int) (s int) (err int)) -> i64 !ffi (r-rt-str-cps ctx s err))
-  (def c-rt-str-eq ((ctx int) (a int) (b int) (err int)) -> i64 !ffi (r-rt-str-eq ctx a b err))
+  (def c-rt-str-eq ((ctx int) (a int) (b int) (err int)) -> i64 !ffi (if (r-rt-str-eq ctx a b err) 1 0))
   (def c-rt-mk-pair ((ctx int) (a int) (b int) (err int)) -> int !ffi (r-rt-mk-pair ctx a b err))
   (def c-rt-car ((ctx int) (p int) (err int)) -> int !ffi (r-rt-car ctx p err))
   (def c-rt-cdr ((ctx int) (p int) (err int)) -> int !ffi (r-rt-cdr ctx p err))
@@ -472,7 +475,7 @@
   (def c-rt-struct-tag-of ((ctx int) (s int) (err int)) -> i64 !ffi (r-rt-struct-tag-of ctx s err))
   (def c-rt-mk-vnode ((ctx int) (a int) (n i64) (err int)) -> int !ffi (r-rt-mk-vnode ctx a n err))
   (def c-rt-mk-effect ((ctx int) (k i64) (pl int) (err int)) -> int !ffi (r-rt-mk-effect ctx k pl err))
-  (def c-rt-val-eq ((ctx int) (a int) (b int) (err int)) -> i64 !ffi (r-rt-val-eq ctx a b err))
+  (def c-rt-val-eq ((ctx int) (a int) (b int) (err int)) -> i64 !ffi (if (r-rt-val-eq ctx a b err) 1 0))
   (def c-rt-freeze ((ctx int) (v int) (err int)) -> int !ffi (r-rt-freeze ctx v err))
   (def c-rt-i59-op ((ctx int) (op i64) (a int) (b int) (err int)) -> int !ffi (r-rt-i59-op ctx op a b err))
   (def c-rt-i59-clamp ((ctx int) (x int) (lo int) (hi int) (err int)) -> int !ffi (r-rt-i59-clamp ctx x lo hi err))
@@ -640,13 +643,19 @@
       (write-u8-list! p 0 xs)
       p))
 
-  ;; Read an entire binary file via read-file and copy into a freshly allocated C buffer -> (ptr . len).
+  ;; Read a regular file via single-fd O_RDONLY|O_NONBLOCK|O_CLOEXEC + fstat(S_ISREG) bounded to [min-n, max-n] bytes.
+  (def slurp-file-bounded ((path str) (min-n i64) (max-n i64)) -> (pair int i64) (!io !fs-ro !ffi)
+    (if (or (fx< min-n 0) (fx< max-n min-n))
+      (cons 0 0)
+      (let* ((ol (xalloc 8))
+             (p (r-slurp-bounded path min-n max-n ol))
+             (n (rd-i64-fx ol 0)))
+        (xfree ol)
+        (if (= p 0) (cons 0 0) (cons p n)))))
+
+  ;; Read a bounded regular binary file (1 B .. 16 MiB) into a fresh C buffer -> (ptr . len), or (0 . 0) on error.
   (def slurp-file-bytes ((path str)) -> (pair int i64) (!io !fs-ro !ffi)
-    (let* ((raw (read-file path))
-           (n (len raw))
-           (p (xalloc (if (fx> n 0) n 1))))
-      (if (fx> n 0) (ffi-write-bytes p n raw) nil)
-      (cons p n)))
+    (slurp-file-bounded path 1 16777216))
 
   ;; Convert one nibble (0..15) to lowercase ASCII hex byte.
   (def- hex-nib ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
