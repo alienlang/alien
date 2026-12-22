@@ -293,7 +293,7 @@
                      (t (spec-l4-arm s ni end (spec-add sp 1000000) dep))))
                  (spec-l4-arm s ne end (spec-add sp (if (lim/tbl-has? ";before;after;first-line;first-letter;" nm) 1 1000000)) dep)))))
           ((and (or (fx= i 0) (let ((p (lim/lim-b-at s (fx- i 1)))) (or (css-ws? p) (fx= p 62) (fx= p 43) (fx= p 126) (fx= p 40) (fx= p 44))))
-                (or (fx= ch 92) (and (fx>= ch 97) (fx<= ch 122)) (and (fx>= ch 65) (fx<= ch 90))))
+                (or (escape-at? s i end) (and (fx>= ch 97) (fx<= ch 122)) (and (fx>= ch 65) (fx<= ch 90))))
            (spec-l4-arm s (ident-end s i end) end (spec-add sp 1) dep))
           (t (spec-l4-arm s (fx+ i 1) end sp dep))))))
   ;; Find closing `cb` (`93` for `]` with `ob=-1`, `41` for `)` with `ob=40`), skipping CSS strings and escapes.
@@ -1258,22 +1258,20 @@
       (cond ((or (fx< n 6) (fx< (bytes-find-byte val 0 40) 0) (not (css-has-var? val))) val)
             ((fx> n 4096) "")
             (t (let ((r (resolve-pre-b val vars 0 28672))) (if (fx<= (cdr r) 0) "" (car r)))))))
-  ;; Decode one `rgb()`/`rgba()` channel (`mul = 1`: 0..255; `mul = 255`: alpha 0..255) or `hsl()` S/L (`mul < 0`: 0..1000), or `-1`.
+  ;; Decode one `rgb()`/`rgba()` channel (`mul = 1`: 0..255; `mul = 255`: alpha 0..255) or `hsl()` S/L (`mul = -1`: modern, `-2`: legacy `%` required), or `-1`.
   (def- color-chan ((tok str) (mul i64)) -> i64
     (let* ((n (len tok)) (nv (num-milli tok 0 n)) (v (car nv)) (e (cdr nv)) (pct? (and (fx= (fx+ e 1) n) (fx= (lim/lim-b-at tok e) 37))))
-      (cond ((or (fx= e 0) (not (or (fx= e n) pct?))) -1)
+      (cond ((or (fx= e 0) (not (or (fx= e n) pct?)) (and (fx= mul -2) (not pct?))) -1)
             ((fx< mul 0) (_cu/clampi (lim/lim-fxd v 100) 0 1000))
             (pct? (_cu/clampi (lim/lim-fxd (fx+ (fx* v 255) 50000) 100000) 0 255))
             (t (_cu/clampi (lim/lim-fxd (fx+ (fx* v mul) 500) 1000) 0 255)))))
-  ;; Parse CSS Color 4 hue angle (`<number>`, `deg`, `turn`, `grad`, `rad`) into [0, 359] degrees via `c4-angle-udeg`, or -1 if invalid.
-  (def- hsl-hue-deg ((tok str)) -> i64
-    (if (lim/lim-se? tok "none") -1 (let ((u (c4/c4-angle-udeg tok))) (if (fx< u 0) -1 (lim/lim-fxmod (lim/lim-fxd (fx+ u 500000) 1000000) 360)))))
-  ;; One RGB channel (0..255) of hue h (degrees), saturation s and lightness l (thousandths) per CSS Color 4.
-  (def- hsl-chan ((nn i64) (h i64) (s i64) (l i64)) -> i64
-    (let* ((k (lim/lim-fxmod (fx+ (fx* nn 1000) (lim/lim-fxd (fx* h 1000) 30)) 12000))
+  ;; One RGB channel (0..255) of micro-degree hue `hu`, saturation `s` and lightness `l` (thousandths) per CSS Color 4.
+  (def- hsl-chan ((nn i64) (hu i64) (s i64) (l i64)) -> i64
+    (let* ((k (lim/lim-fxmod (fx+ (fx* nn 1000) (lim/lim-fxd hu 30000)) 12000))
            (a (lim/lim-fxd (fx* s (_cu/imin l (fx- 1000 l))) 1000))
-           (m1 (_cu/clampi (_cu/imin (fx- k 3000) (fx- 9000 k)) -1000 1000)))
-      (_cu/clampi (lim/lim-fxd (fx* (fx- l (lim/lim-fxd (fx* a m1) 1000)) 255) 1000) 0 255)))
+           (m1 (_cu/clampi (_cu/imin (fx- k 3000) (fx- 9000 k)) -1000 1000))
+           (am (lim/lim-fxd (fx+ (fx* a m1) (if (fx< m1 0) -500 500)) 1000)))
+      (_cu/clampi (lim/lim-fxd (fx+ (fx* (fx- l am) 255) 500) 1000) 0 255)))
   ;; Fast zero-alloc `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` decoder (case-insensitive), or `-1` if invalid.
   (def- fast-hex-rgba ((s str) (n i64)) -> i64
     (if (not (or (fx= n 4) (fx= n 5) (fx= n 7) (fx= n 9))) -1
@@ -1283,28 +1281,45 @@
                    (fxor (fxshl (fx* (fxand (fxshr w 12) 15) 17) 24)
                          (fxor (fxshl (fx* (fxand (fxshr w 8) 15) 17) 16)
                                (fxor (fxshl (fx* (fxand (fxshr w 4) 15) 17) 8) (fx* (fxand w 15) 17))))))))))
-  ;; Extract 3 or 4 argument tokens from a CSS color function `fn(...)`, or `nil` if malformed.
-  (def- color-fn-args ((s str) (n i64)) -> (list str)
-    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (lim/lim-b-at s (fx- n 1)) 41))) nil
-      (let ((lp (find-b s 0 n 40))) (if (fx< lp 0) nil (let* ((as (value-tokens s (fx+ lp 1) (fx- n 1) (fx+ lp 1) 0 6 t nil)) (k (len as))) (if (or (fx= k 3) (fx= k 4)) as nil))))))
-  ;; Pack up to 3 RGB channel tokens into a 24-bit integer, or `-1` on invalid channel.
-  (def- rgb-pack-go ((as (list str)) (rem i64) (acc i64)) -> i64 (if (or (fx<= rem 0) (null as)) acc (let ((c (color-chan (car as) 1))) (if (fx< c 0) -1 (rgb-pack-go (cdr as) (fx- rem 1) (fxor (fxshl acc 8) c))))))
+  ;; Scan delimiter counts `(commas<<16) | slashes` inside `s[i..end)` for CSS Color 4 legacy-vs-modern syntax validation.
+  (def- color-delims ((s str) (i i64) (end i64) (cc i64) (sc i64)) -> i64
+    (if (fx>= i end) (fxor (fxshl cc 16) sc)
+      (let ((b (lim/lim-b-at s i)))
+        (color-delims s (fx+ i 1) end (if (fx= b 44) (fx+ cc 1) cc) (if (fx= b 47) (fx+ sc 1) sc)))))
+  ;; Extract `(legacy-comma? . args)` (3 or 4 tokens) from `fn(...)`, rejecting mixed comma/slash syntax, or `(nil . nil)`.
+  (def- color-fn-args ((s str) (n i64)) -> (pair bool (list str))
+    (if (or (fx< n 2) (fx> n (len s)) (not (fx= (lim/lim-b-at s (fx- n 1)) 41))) (cons nil nil)
+      (let ((lp (find-b s 0 n 40)))
+        (if (fx< lp 0) (cons nil nil)
+          (let* ((a0 (fx+ lp 1)) (b0 (fx- n 1)) (dm (color-delims s a0 b0 0 0)) (cc (fxshr dm 16)) (sc (fxand dm 65535))
+                 (as (value-tokens s a0 b0 a0 0 6 t nil)) (k (len as))
+                 (ok (and (or (fx= k 3) (fx= k 4))
+                          (if (fx> cc 0) (and (fx= sc 0) (fx= cc (fx- k 1)))
+                            (and (fx<= sc 1) (fx= sc (fx- k 3)))))))
+            (if ok (cons (fx> cc 0) as) (cons nil nil)))))))
+  ;; Pack up to 3 RGB channel tokens into a 24-bit integer (`leg?=t` rejects mixed `%` and `<number>`), or `-1`.
+  (def- rgb-pack-go ((as (list str)) (rem i64) (leg? bool) (pm i64) (acc i64)) -> i64
+    (if (or (fx<= rem 0) (null as)) acc
+      (let* ((tk (car as)) (tn (len tk)) (c (color-chan tk 1))
+             (bit (if (and (fx> tn 0) (fx= (lim/lim-b-at tk (fx- tn 1)) 37)) 2 1)) (pm1 (fxor pm bit)))
+        (if (or (fx< c 0) (and leg? (fx= pm1 3))) -1 (rgb-pack-go (cdr as) (fx- rem 1) leg? pm1 (fxor (fxshl acc 8) c))))))
   ;; Internal `rgb()`/`rgba()` decoder avoiding exported entry guards on intra-module calls.
   (def- rgb-rgba-go ((s str) (n i64)) -> i64
-    (let ((as (color-fn-args s n)))
+    (let* ((pr (color-fn-args s n)) (as (cdr pr)))
       (if (null as) -1
-        (let* ((r3 (cdr (cdr (cdr as)))) (rgb (rgb-pack-go as 3 0)) (a (if (null r3) 255 (color-chan (car r3) 255))))
+        (let* ((r3 (cdr (cdr (cdr as)))) (rgb (rgb-pack-go as 3 (car pr) 0 0)) (a (if (null r3) 255 (color-chan (car r3) 255))))
           (if (or (fx< rgb 0) (fx< a 0)) -1 (fxor (fxshl rgb 8) a))))))
   ;; Decode an `rgb(...)` / `rgba(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1 if malformed or out of bounds.
   (def css-rgb-rgba ((s str) (n i64)) -> i64 (rgb-rgba-go s n))
   ;; Internal `hsl()`/`hsla()` decoder avoiding exported entry guards on intra-module calls.
   (def- hsl-rgba-go ((s str) (n i64)) -> i64
-    (let ((as (color-fn-args s n)))
+    (let* ((pr (color-fn-args s n)) (as (cdr pr)))
       (if (null as) -1
-        (let* ((r1 (cdr as)) (r2 (cdr r1)) (r3 (cdr r2))
-               (h (hsl-hue-deg (car as))) (sa (color-chan (car r1) -1)) (li (color-chan (car r2) -1)) (a (if (null r3) 255 (color-chan (car r3) 255))))
-          (if (or (fx< h 0) (fx< sa 0) (fx< li 0) (fx< a 0)) -1
-            (fxor (fxshl (hsl-chan 0 h sa li) 24) (fxor (fxshl (hsl-chan 8 h sa li) 16) (fxor (fxshl (hsl-chan 4 h sa li) 8) a))))))))
+        (let* ((r1 (cdr as)) (r2 (cdr r1)) (r3 (cdr r2)) (slm (if (car pr) -2 -1))
+               (hu (if (lim/lim-se? (car as) "none") -1 (c4/c4-angle-udeg (car as))))
+               (sa (color-chan (car r1) slm)) (li (color-chan (car r2) slm)) (a (if (null r3) 255 (color-chan (car r3) 255))))
+          (if (or (fx< hu 0) (fx< sa 0) (fx< li 0) (fx< a 0)) -1
+            (fxor (fxshl (hsl-chan 0 hu sa li) 24) (fxor (fxshl (hsl-chan 8 hu sa li) 16) (fxor (fxshl (hsl-chan 4 hu sa li) 8) a))))))))
   ;; Decode an `hsl(...)` / `hsla(...)` prefix `s[0, n)` to 0xRRGGBBAA, or -1 if malformed or out of bounds.
   (def css-hsl-rgba ((s str) (n i64)) -> i64 (hsl-rgba-go s n))
   ;; Packed 0xRRGGBBAA of any CSS color value (named, #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla()), or -1.
