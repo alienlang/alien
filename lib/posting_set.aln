@@ -1,0 +1,1991 @@
+;;; lib/posting_set.aln -- Compact Hybrid WP60 / Roaring-Style Adaptive 3-Tier Posting Set.
+;;; 100% pure (`--caps none --strict-types`), zero BigInt boxing (60-bit fixnum masks in [0, 2^60-1]).
+;;; Tiers: PsEmpty, PsTiny (<= 32 sorted i32 docs), PsWp60 (sparse 60-bit chunks), PsDense (dense bitset).
+
+(module posting_set
+  (export
+    PostingSet PsEmpty PsTiny PsWp60 PsDense
+    postingset-p psempty-p pstiny-p pswp60-p psdense-p
+    pstiny-docs pswp60-chunks pswp60-words pswp60-card psdense-words psdense-card
+    WP60-MASK60 WP60-TINY-MAX WP60-MAX-DOC WP60-MAX-UNIV
+    wp60-div60 wp60-mod60 wp60-tail-mask
+    posting-set-empty posting-set-singleton posting-set-range
+    posting-set-from-sorted-i32 posting-set-from-i32-vec
+    posting-set-empty? posting-set-count posting-set-tier posting-set-max-chunk
+    posting-set-contains? posting-set-first-ge posting-set-to-i32-vec posting-set-fold
+    posting-set-equal? posting-set-clip
+    posting-set-and posting-set-or posting-set-andnot posting-set-xor
+    slab-zero! slab-fill-all! slab-not!
+    slab-and-4x! slab-or-4x! slab-andnot-4x! slab-andnot-rev-4x!
+    slab-load-ps! slab-and-ps! slab-or-ps! slab-or-not-ps! slab-andnot-ps! slab-andnot-rev-ps!
+    slab-extract-ps)
+
+  ;; 60-bit all-ones mask (2^60 - 1 = 1152921504606846975), guaranteed positive fixnum.
+  (def WP60-MASK60 () -> i64 1152921504606846975)
+
+  ;; Maximum cardinality stored in PsTiny before promoting to PsWp60 or PsDense.
+  (def WP60-TINY-MAX () -> i64 32)
+
+  ;; Maximum supported non-negative doc ID representable in a single i64-vec dense bitset (33554432 * 60 - 1).
+  (def WP60-MAX-DOC () -> i64 2013265919)
+
+  ;; Exclusive upper bound for valid document universes [0, WP60-MAX-UNIV) (33554432 * 60 = 2013265920).
+  (def WP60-MAX-UNIV () -> i64 2013265920)
+
+  ;; Adaptive 3-tier compact posting set over non-negative doc IDs in [0, WP60-MAX-DOC].
+  (data PostingSet
+    (PsEmpty)
+    (PsTiny (docs i32-vec))
+    (PsWp60 (chunks i32-vec) (words i64-vec) (card i64))
+    (PsDense (words i64-vec) (card i64)))
+
+  ;; Inline max valid doc ID (33554432 * 60 - 1 = 2013265919).
+  (defmacro max-doc-m () `2013265919)
+
+  ;; Inline max valid exclusive universe size (33554432 * 60 = 2013265920).
+  (defmacro max-univ-m () `2013265920)
+
+  ;; Inline exact integer division doc / 60 for all 0 <= doc <= WP60-MAX-UNIV (zero idiv).
+  (defmacro div60-m (doc)
+    `(fxshr (fx* (fxshr ,doc 2) 1145324613) 34))
+
+  ;; Inline exact modulo doc % 60 given precomputed chunk c = div60(doc).
+  (defmacro mod60-m (doc c)
+    `(fx- ,doc (fx* ,c 60)))
+
+  ;; Inline 60-bit mask constant (2^60 - 1).
+  (defmacro mask60-m () `1152921504606846975)
+
+  ;; Exact floor(doc / 60) for non-negative doc in [0, WP60-MAX-UNIV].
+  (def wp60-div60 ((doc i64)) -> i64 (div60-m doc))
+
+  ;; Exact doc mod 60 for non-negative doc in [0, WP60-MAX-UNIV].
+  (def wp60-mod60 ((doc i64)) -> i64 (let ((c (div60-m doc))) (mod60-m doc c)))
+
+  ;; Valid bit mask for the final WP60 word of a universe of size univ-docs in [1, WP60-MAX-UNIV].
+  (def wp60-tail-mask ((univ-docs i64)) -> i64
+    (if (fx<= univ-docs 0)
+      0
+      (let* ((u (imin univ-docs (max-univ-m)))
+             (c (div60-m u))
+             (r (mod60-m u c)))
+        (if (fx= r 0) (mask60-m) (fx- (fxshl 1 r) 1)))))
+
+  ;; Return the smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Return the larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; ==========================================================================
+  ;; 1. Binary Search, Galloping Search & Linear Sorting Helpers
+  ;; ==========================================================================
+
+  ;; Binary search in sorted i32-vec[lo..hi) for smallest index with v[i] >= target.
+  ;; @opt-hot
+  (def- bsearch-i32-ge ((v i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i32-vec-ref v mid) target)
+          (bsearch-i32-ge v (fx+ mid 1) hi target)
+          (bsearch-i32-ge v lo mid target)))))
+
+  ;; Galloping exponential probe in sorted i32-vec[lo..hi) for first index with v[i] >= target.
+  (def- gallop-i32-step ((v i32-vec) (lo i64) (step i64) (hi i64) (target i64)) -> i64
+    (let ((p (fx+ lo step)))
+      (cond
+        ((fx>= p hi) (bsearch-i32-ge v lo hi target))
+        ((fx< (i32-vec-ref v p) target) (gallop-i32-step v (fx+ p 1) (fxshl step 1) hi target))
+        (t (bsearch-i32-ge v lo (fx+ p 1) target)))))
+
+  ;; Galloping search in sorted i32-vec[lo..hi) for smallest index with v[i] >= target.
+  (def- gallop-i32-ge ((v i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (cond
+      ((fx>= lo hi) hi)
+      ((fx>= (i32-vec-ref v lo) target) lo)
+      (t (gallop-i32-step v (fx+ lo 1) 1 hi target))))
+
+  ;; Shift element x down into sorted prefix dst[0..j] for insertion sort.
+  (def- isort-shift! ((dst !i32-vec) (j i64) (x i64)) -> !i32-vec
+    (if (fx>= j 0)
+      (let ((dj (i32-vec-ref dst j)))
+        (if (fx> dj x)
+          (isort-shift! (i32-vec-set dst (fx+ j 1) dj) (fx- j 1) x)
+          (i32-vec-set dst (fx+ j 1) x)))
+      (i32-vec-set dst (fx+ j 1) x)))
+
+  ;; In-place insertion sort over !i32-vec[0..n) for small arrays (n <= 32).
+  (def- isort-i32! ((dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      dst
+      (let ((xi (i32-vec-ref dst i)))
+        (isort-i32! (isort-shift! dst (fx- i 1) xi) (fx+ i 1) n))))
+
+  ;; Copy src[i..n) into dst[i..n) for i32-vec.
+  (def- copy-i32! ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      dst
+      (copy-i32! (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Merge sorted runs src[ia..mid) and src[ib..hi) into dst[k..).
+  (def- msort-merge! ((src i32-vec) (dst !i32-vec) (ia i64) (mid i64) (ib i64) (hi i64) (k i64)) -> !i32-vec
+    (cond
+      ((and (fx< ia mid) (fx< ib hi))
+       (let ((a (i32-vec-ref src ia))
+             (b (i32-vec-ref src ib)))
+         (if (fx<= a b)
+           (msort-merge! src (i32-vec-set dst k a) (fx+ ia 1) mid ib hi (fx+ k 1))
+           (msort-merge! src (i32-vec-set dst k b) ia mid (fx+ ib 1) hi (fx+ k 1)))))
+      ((fx< ia mid)
+       (msort-merge! src (i32-vec-set dst k (i32-vec-ref src ia)) (fx+ ia 1) mid ib hi (fx+ k 1)))
+      ((fx< ib hi)
+       (msort-merge! src (i32-vec-set dst k (i32-vec-ref src ib)) ia mid (fx+ ib 1) hi (fx+ k 1)))
+      (t dst)))
+
+  ;; One bottom-up merge pass of run width w from src into dst.
+  (def- msort-pass! ((src i32-vec) (dst !i32-vec) (lo i64) (w i64) (n i64)) -> !i32-vec
+    (if (fx>= lo n)
+      dst
+      (let* ((mid (imin (fx+ lo w) n))
+             (hi (imin (fx+ mid w) n)))
+        (msort-pass! src (msort-merge! src dst lo mid mid hi lo) hi w n))))
+
+  ;; Iterative bottom-up merge sort over i32-vec returning sorted i32-vec in O(n log n).
+  (def- msort-loop ((a !i32-vec) (b !i32-vec) (w i64) (n i64)) -> i32-vec
+    (if (fx>= w n)
+      a
+      (let* ((a-ro a)
+             ((b1 !i32-vec) (msort-pass! a-ro b 0 w n))
+             (w2 (fxshl w 1)))
+        (if (fx>= w2 n)
+          b1
+          (let* ((b-ro b1)
+                 ((a1 !i32-vec) (msort-pass! b-ro (i32-vec-make n 0) 0 w2 n)))
+            (msort-loop a1 (i32-vec-make n 0) (fxshl w2 1) n))))))
+
+  ;; Accumulate 8-bit radix histogram counts for shift sh over src[i..n).
+  (def- radix-hist! ((src i32-vec) (cnt !i32-vec) (i i64) (n i64) (sh i64)) -> !i32-vec
+    (if (fx>= i n)
+      cnt
+      (let* ((b (fxand (fxshr (i32-vec-ref src i) sh) 255))
+             (c (i32-vec-ref cnt b)))
+        (radix-hist! src (i32-vec-set cnt b (fx+ c 1)) (fx+ i 1) n sh))))
+
+  ;; Exclusive prefix sum over 256-bucket radix count array.
+  (def- radix-prefix! ((cnt !i32-vec) (i i64) (acc i64)) -> !i32-vec
+    (if (fx>= i 256)
+      cnt
+      (let ((c (i32-vec-ref cnt i)))
+        (radix-prefix! (i32-vec-set cnt i acc) (fx+ i 1) (fx+ acc c)))))
+
+  ;; Scatter src[i..n) into dst using radix prefix offsets cnt for byte shift sh.
+  (def- radix-scatter! ((src i32-vec) (dst !i32-vec) (cnt !i32-vec) (i i64) (n i64) (sh i64)) -> !i32-vec
+    (if (fx>= i n)
+      dst
+      (let* ((x (i32-vec-ref src i))
+             (b (fxand (fxshr x sh) 255))
+             (pos (i32-vec-ref cnt b)))
+        (radix-scatter! src (i32-vec-set dst pos x) (i32-vec-set cnt b (fx+ pos 1)) (fx+ i 1) n sh))))
+
+  ;; One 8-bit LSD radix pass over non-negative i32-vec[0..n).
+  (def- radix-pass ((src i32-vec) (n i64) (sh i64)) -> !i32-vec
+    (let* (((c0 !i32-vec) (radix-hist! src (i32-vec-make 256 0) 0 n sh))
+           ((c1 !i32-vec) (radix-prefix! c0 0 0)))
+      (radix-scatter! src (i32-vec-make n 0) c1 0 n sh)))
+
+  ;; Copy only valid doc IDs in [0, WP60-MAX-DOC] from src[0..n) into dst, returning (values dst count).
+  (def- filter-nonneg! ((src i32-vec) (dst !i32-vec) (i i64) (n i64) (k i64)) -> (values i32-vec i64)
+    (if (fx>= i n)
+      (values dst k)
+      (let ((x (i32-vec-ref src i)))
+        (if (and (fx>= x 0) (fx<= x (max-doc-m)))
+          (filter-nonneg! src (i32-vec-set dst k x) (fx+ i 1) n (fx+ k 1))
+          (filter-nonneg! src dst (fx+ i 1) n k)))))
+
+  ;; Sort non-negative i32-vec[0..n) in O(n) via 4-pass 8-bit LSD radix sort (n > 256) or merge/insertion sort.
+  (def- sort-nonneg-i32 ((v i32-vec) (n i64)) -> i32-vec
+    (cond
+      ((fx<= n 1) v)
+      ((fx<= n 32) (isort-i32! (copy-i32! (i32-vec-make n 0) v 0 n) 1 n))
+      ((fx<= n 256) (msort-loop (copy-i32! (i32-vec-make n 0) v 0 n) (i32-vec-make n 0) 1 n))
+      (t
+       (let* ((p0 (radix-pass v n 0))
+              (p1 (radix-pass p0 n 8))
+              (p2 (radix-pass p1 n 16)))
+         (radix-pass p2 n 24)))))
+
+  ;; ==========================================================================
+  ;; 2. Hot 4x-Unrolled Dense WP60 Wordwise SWAR Kernels (@opt-hot)
+  ;; ==========================================================================
+
+  ;; 4x-unrolled wordwise SWAR AND: dst[i] = a[i] & b[i] over [0..n).
+  ;; @opt-hot
+  (def- dense-and-4x! ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((w0 (u64-and (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))
+              (i1 (fx+ i 1))
+              (w1 (u64-and (u64 (i64-vec-ref a i1)) (u64 (i64-vec-ref b i1))))
+              (i2 (fx+ i 2))
+              (w2 (u64-and (u64 (i64-vec-ref a i2)) (u64 (i64-vec-ref b i2))))
+              (i3 (fx+ i 3))
+              (w3 (u64-and (u64 (i64-vec-ref a i3)) (u64 (i64-vec-ref b i3))))
+              ((d1 !i64-vec) (i64-vec-set dst i (u64->i64 w0)))
+              ((d2 !i64-vec) (i64-vec-set d1 i1 (u64->i64 w1)))
+              ((d3 !i64-vec) (i64-vec-set d2 i2 (u64->i64 w2))))
+         (dense-and-4x! (i64-vec-set d3 i3 (u64->i64 w3)) a b (fx+ i 4) n)))
+      ((fx< i n)
+       (dense-and-4x! (i64-vec-set dst i (u64->i64 (u64-and (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i)))))
+                      a b (fx+ i 1) n))
+      (t dst)))
+
+  ;; 4x-unrolled wordwise SWAR OR: dst[i] = a[i] | b[i] over [0..n).
+  ;; @opt-hot
+  (def- dense-or-4x! ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((w0 (u64-or (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))
+              (i1 (fx+ i 1))
+              (w1 (u64-or (u64 (i64-vec-ref a i1)) (u64 (i64-vec-ref b i1))))
+              (i2 (fx+ i 2))
+              (w2 (u64-or (u64 (i64-vec-ref a i2)) (u64 (i64-vec-ref b i2))))
+              (i3 (fx+ i 3))
+              (w3 (u64-or (u64 (i64-vec-ref a i3)) (u64 (i64-vec-ref b i3))))
+              ((d1 !i64-vec) (i64-vec-set dst i (u64->i64 w0)))
+              ((d2 !i64-vec) (i64-vec-set d1 i1 (u64->i64 w1)))
+              ((d3 !i64-vec) (i64-vec-set d2 i2 (u64->i64 w2))))
+         (dense-or-4x! (i64-vec-set d3 i3 (u64->i64 w3)) a b (fx+ i 4) n)))
+      ((fx< i n)
+       (dense-or-4x! (i64-vec-set dst i (u64->i64 (u64-or (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i)))))
+                     a b (fx+ i 1) n))
+      (t dst)))
+
+  ;; 4x-unrolled wordwise SWAR ANDNOT: dst[i] = a[i] & (MASK60 ^ b[i]) over [0..n).
+  ;; @opt-hot
+  (def- dense-andnot-4x! ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((m (u64 (mask60-m)))
+              (w0 (u64-and (u64 (i64-vec-ref a i)) (u64-xor m (u64 (i64-vec-ref b i)))))
+              (i1 (fx+ i 1))
+              (w1 (u64-and (u64 (i64-vec-ref a i1)) (u64-xor m (u64 (i64-vec-ref b i1)))))
+              (i2 (fx+ i 2))
+              (w2 (u64-and (u64 (i64-vec-ref a i2)) (u64-xor m (u64 (i64-vec-ref b i2)))))
+              (i3 (fx+ i 3))
+              (w3 (u64-and (u64 (i64-vec-ref a i3)) (u64-xor m (u64 (i64-vec-ref b i3)))))
+              ((d1 !i64-vec) (i64-vec-set dst i (u64->i64 w0)))
+              ((d2 !i64-vec) (i64-vec-set d1 i1 (u64->i64 w1)))
+              ((d3 !i64-vec) (i64-vec-set d2 i2 (u64->i64 w2))))
+         (dense-andnot-4x! (i64-vec-set d3 i3 (u64->i64 w3)) a b (fx+ i 4) n)))
+      ((fx< i n)
+       (dense-andnot-4x! (i64-vec-set dst i (u64->i64 (u64-and (u64 (i64-vec-ref a i)) (u64-xor (u64 (mask60-m)) (u64 (i64-vec-ref b i))))))
+                         a b (fx+ i 1) n))
+      (t dst)))
+
+  ;; 4x-unrolled wordwise SWAR XOR: dst[i] = a[i] ^ b[i] over [0..n).
+  ;; @opt-hot
+  (def- dense-xor-4x! ((dst !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((w0 (u64-xor (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i))))
+              (i1 (fx+ i 1))
+              (w1 (u64-xor (u64 (i64-vec-ref a i1)) (u64 (i64-vec-ref b i1))))
+              (i2 (fx+ i 2))
+              (w2 (u64-xor (u64 (i64-vec-ref a i2)) (u64 (i64-vec-ref b i2))))
+              (i3 (fx+ i 3))
+              (w3 (u64-xor (u64 (i64-vec-ref a i3)) (u64 (i64-vec-ref b i3))))
+              ((d1 !i64-vec) (i64-vec-set dst i (u64->i64 w0)))
+              ((d2 !i64-vec) (i64-vec-set d1 i1 (u64->i64 w1)))
+              ((d3 !i64-vec) (i64-vec-set d2 i2 (u64->i64 w2))))
+         (dense-xor-4x! (i64-vec-set d3 i3 (u64->i64 w3)) a b (fx+ i 4) n)))
+      ((fx< i n)
+       (dense-xor-4x! (i64-vec-set dst i (u64->i64 (u64-xor (u64 (i64-vec-ref a i)) (u64 (i64-vec-ref b i)))))
+                      a b (fx+ i 1) n))
+      (t dst)))
+
+  ;; Copy src[i..n) into dst[i..n) for i64-vec (4x-unrolled).
+  ;; @opt-hot
+  (def- dense-copy-4x! ((dst !i64-vec) (src i64-vec) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+              ((d1 !i64-vec) (i64-vec-set dst i (i64-vec-ref src i)))
+              ((d2 !i64-vec) (i64-vec-set d1 i1 (i64-vec-ref src i1)))
+              ((d3 !i64-vec) (i64-vec-set d2 i2 (i64-vec-ref src i2))))
+         (dense-copy-4x! (i64-vec-set d3 i3 (i64-vec-ref src i3)) src (fx+ i 4) n)))
+      ((fx< i n)
+       (dense-copy-4x! (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n))
+      (t dst)))
+
+  ;; 4x-unrolled popcount over words[i..n).
+  ;; @opt-hot
+  (def- words-popcnt-4x ((w &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((p0 (i64-popcnt (i64-vec-ref w i)))
+              (p1 (i64-popcnt (i64-vec-ref w (fx+ i 1))))
+              (p2 (i64-popcnt (i64-vec-ref w (fx+ i 2))))
+              (p3 (i64-popcnt (i64-vec-ref w (fx+ i 3)))))
+         (words-popcnt-4x w (fx+ i 4) n (fx+ acc (fx+ (fx+ p0 p1) (fx+ p2 p3))))))
+      ((fx< i n)
+       (words-popcnt-4x w (fx+ i 1) n (fx+ acc (i64-popcnt (i64-vec-ref w i)))))
+      (t acc)))
+
+  ;; Scan words[lo..hi) computing (values card nz-count last-nz-idx-minus-lo) via hardware i64-popcnt.
+  ;; @opt-hot
+  (def- words-scan-stats ((w &i64-vec) (lo i64) (i i64) (hi i64) (card i64) (nz i64) (last-nz i64)) -> (values i64 i64 i64)
+    (if (fx>= i hi)
+      (values card nz last-nz)
+      (let ((v (i64-vec-ref w i)))
+        (if (fx= v 0)
+          (words-scan-stats w lo (fx+ i 1) hi card nz last-nz)
+          (words-scan-stats w lo (fx+ i 1) hi (fx+ card (i64-popcnt v)) (fx+ nz 1) (fx- i lo))))))
+
+  ;; ==========================================================================
+  ;; 3. Materialization, Adaptive Promotion/Demotion & Decoding Helpers
+  ;; ==========================================================================
+
+  ;; Decode all set bits of non-zero 60-bit word w at doc base into dst[pos..), returning dst.
+  ;; @opt-hot
+  (def- emit-word-docs! ((dst !i32-vec) (pos i64) (base i64) (w i64)) -> !i32-vec
+    (if (fx= w 0)
+      dst
+      (let ((b (i64-ctz w)))
+        (emit-word-docs! (i32-vec-set dst pos (fx+ base b)) (fx+ pos 1) base (fxand w (fx- w 1))))))
+
+  ;; Decode dense words[lo..hi) into dst[pos..), returning dst.
+  (def- dense-decode-docs! ((w &i64-vec) (lo i64) (i i64) (hi i64) (dst !i32-vec) (pos i64)) -> !i32-vec
+    (if (fx>= i hi)
+      dst
+      (let ((v (i64-vec-ref w i)))
+        (if (fx= v 0)
+          (dense-decode-docs! w lo (fx+ i 1) hi dst pos)
+          (dense-decode-docs! w lo (fx+ i 1) hi
+                              (emit-word-docs! dst pos (fx* (fx- i lo) 60) v)
+                              (fx+ pos (i64-popcnt v)))))))
+
+  ;; Decode sparse WP60 chunks[i..nc) + words[i..nc) into dst[pos..), returning dst.
+  (def- wp60-decode-docs! ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (dst !i32-vec) (pos i64)) -> !i32-vec
+    (if (fx>= i nc)
+      dst
+      (let ((v (i64-vec-ref ws i)))
+        (wp60-decode-docs! cs ws (fx+ i 1) nc
+                           (emit-word-docs! dst pos (fx* (i32-vec-ref cs i) 60) v)
+                           (fx+ pos (i64-popcnt v))))))
+
+  ;; Compact non-zero words from dense words[lo..hi) into parallel (chunks, words) arrays.
+  (def- dense-to-wp60! ((w &i64-vec) (lo i64) (i i64) (hi i64)
+                       (cs !i32-vec) (ws !i64-vec) (k i64)) -> (values i32-vec i64-vec)
+    (if (fx>= i hi)
+      (values cs ws)
+      (let ((v (i64-vec-ref w i)))
+        (if (fx= v 0)
+          (dense-to-wp60! w lo (fx+ i 1) hi cs ws k)
+          (dense-to-wp60! w lo (fx+ i 1) hi (i32-vec-set cs k (fx- i lo)) (i64-vec-set ws k v) (fx+ k 1))))))
+
+  ;; Scatter sparse WP60 (cs, ws)[i..nc) into dense !i64-vec dst.
+  (def- wp60-to-dense! ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i nc)
+      dst
+      (wp60-to-dense! cs ws (fx+ i 1) nc (i64-vec-set dst (i32-vec-ref cs i) (i64-vec-ref ws i)))))
+
+  ;; Finalize a dense slice words[lo..lo+nw) into the optimal PostingSet tier (Empty/Tiny/Wp60/Dense).
+  (def- finalize-dense-slice ((w &i64-vec) (lo i64) (nw i64)) -> PostingSet
+    (if (fx<= nw 0)
+      (PsEmpty)
+      (bind ((card i64) (nz i64) (last-nz i64)) (words-scan-stats w lo lo (fx+ lo nw) 0 0 -1)
+        (cond
+          ((fx<= card 0) (PsEmpty))
+          ((fx<= card 32)
+           (PsTiny (dense-decode-docs! w lo lo (fx+ lo (fx+ last-nz 1)) (i32-vec-make card 0) 0)))
+          (t
+           (let ((trim-nw (fx+ last-nz 1)))
+             (if (fx< (fx* nz 3) trim-nw)
+               (bind ((cs i32-vec) (ws i64-vec))
+                     (dense-to-wp60! w lo lo (fx+ lo trim-nw) (i32-vec-make nz 0) (i64-vec-make nz 0) 0)
+                 (PsWp60 cs ws card))
+               (let (((out !i64-vec) (i64-vec-make trim-nw 0)))
+                 (PsDense (copy-slice-i64! out 0 w lo 0 trim-nw) card)))))))))
+
+  ;; Copy src[soff..soff+n) into dst[doff..doff+n) for i64-vec.
+  (def- copy-slice-i64! ((dst !i64-vec) (doff i64) (src &i64-vec) (soff i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (copy-slice-i64! (i64-vec-set dst (fx+ doff i) (i64-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+  ;; Finalize owned dense !i64-vec of length nw into optimal PostingSet (reuses buffer when full & dense).
+  (def- finalize-dense-owned ((w !i64-vec) (nw i64)) -> PostingSet
+    (if (fx<= nw 0)
+      (PsEmpty)
+      (bind ((card i64) (nz i64) (last-nz i64)) (words-scan-stats w 0 0 nw 0 0 -1)
+        (cond
+          ((fx<= card 0) (PsEmpty))
+          ((fx<= card 32)
+           (PsTiny (dense-decode-docs! w 0 0 (fx+ last-nz 1) (i32-vec-make card 0) 0)))
+          (t
+           (let ((trim-nw (fx+ last-nz 1)))
+             (cond
+               ((fx< (fx* nz 3) trim-nw)
+                (bind ((cs i32-vec) (ws i64-vec))
+                      (dense-to-wp60! w 0 0 trim-nw (i32-vec-make nz 0) (i64-vec-make nz 0) 0)
+                  (PsWp60 cs ws card)))
+               ((fx= trim-nw nw) (PsDense w card))
+               (t (PsDense (vec-sub w 0 trim-nw) card)))))))))
+
+  ;; Finalize parallel WP60 buffers (cs, ws) of active length nc and cardinality card into optimal PostingSet.
+  (def- finalize-wp60 ((cs i32-vec) (ws i64-vec) (nc i64) (card i64)) -> PostingSet
+    (cond
+      ((or (fx<= nc 0) (fx<= card 0)) (PsEmpty))
+      ((fx<= card 32)
+       (PsTiny (wp60-decode-docs! cs ws 0 nc (i32-vec-make card 0) 0)))
+      (t
+       (let ((nw (fx+ (i32-vec-ref cs (fx- nc 1)) 1)))
+         (cond
+           ((fx<= nw (fxshl nc 1))
+            (PsDense (wp60-to-dense! cs ws 0 nc (i64-vec-make nw 0)) card))
+           ((fx= nc (i32-vec-len cs)) (PsWp60 cs ws card))
+           (t (PsWp60 (vec-sub cs 0 nc) (vec-sub ws 0 nc) card)))))))
+
+  ;; Convert PsTiny docs[0..n) into parallel WP60 (chunks, words) buffers, returning (values cs ws nc).
+  (def- tiny-to-wp60-loop ((docs i32-vec) (i i64) (n i64)
+                           (cs !i32-vec) (ws !i64-vec) (nc i64) (cur-c i64) (cur-w i64))
+    -> (values i32-vec i64-vec i64)
+    (if (fx>= i n)
+      (if (fx= cur-w 0)
+        (values cs ws nc)
+        (values (i32-vec-set cs nc cur-c) (i64-vec-set ws nc cur-w) (fx+ nc 1)))
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d))
+             (bit (fxshl 1 (mod60-m d c))))
+        (cond
+          ((fx= cur-w 0) (tiny-to-wp60-loop docs (fx+ i 1) n cs ws nc c bit))
+          ((fx= c cur-c) (tiny-to-wp60-loop docs (fx+ i 1) n cs ws nc cur-c (fxor cur-w bit)))
+          (t
+           (tiny-to-wp60-loop docs (fx+ i 1) n
+                              (i32-vec-set cs nc cur-c) (i64-vec-set ws nc cur-w) (fx+ nc 1) c bit))))))
+
+  ;; Convert non-empty PsTiny docs into (values chunks words nc).
+  (def- tiny-to-wp60-parts ((docs i32-vec)) -> (values i32-vec i64-vec i64)
+    (let ((n (i32-vec-len docs)))
+      (tiny-to-wp60-loop docs 0 n (i32-vec-make n 0) (i64-vec-make n 0) 0 -1 0)))
+
+  ;; ==========================================================================
+  ;; 4. Public Constructors & Queries
+  ;; ==========================================================================
+
+  ;; Empty posting set.
+  (def posting-set-empty () -> PostingSet (PsEmpty))
+
+  ;; Single-element posting set for doc in [0, WP60-MAX-DOC] (PsEmpty if out of range).
+  (def posting-set-singleton ((doc i64)) -> PostingSet
+    (if (or (fx< doc 0) (fx> doc (max-doc-m)))
+      (PsEmpty)
+      (PsTiny (i32-vec-make 1 doc))))
+
+  ;; Fill consecutive full MASK60 words in dst[i..hi).
+  (def- fill-mask60! ((dst !i64-vec) (i i64) (hi i64)) -> !i64-vec
+    (if (fx>= i hi)
+      dst
+      (fill-mask60! (i64-vec-set dst i (mask60-m)) (fx+ i 1) hi)))
+
+  ;; Fill PsTiny with consecutive integers [lo .. lo + n).
+  (def- fill-tiny-range! ((dst !i32-vec) (i i64) (n i64) (lo i64)) -> !i32-vec
+    (if (fx>= i n)
+      dst
+      (fill-tiny-range! (i32-vec-set dst i (fx+ lo i)) (fx+ i 1) n lo)))
+
+  ;; Fill WP60 sparse chunk range [c0 .. c1] with exact first/last masks.
+  (def- fill-wp60-range! ((cs !i32-vec) (ws !i64-vec) (k i64) (c i64) (c1 i64) (m1 i64)) -> (values i32-vec i64-vec)
+    (if (fx> c c1)
+      (values cs ws)
+      (let ((w (if (fx= c c1) m1 (mask60-m))))
+        (fill-wp60-range! (i32-vec-set cs k c) (i64-vec-set ws k w) (fx+ k 1) (fx+ c 1) c1 m1))))
+
+  ;; Half-open doc-ID range [lo, hi) clamped to [0, WP60-MAX-UNIV) constructed word-by-word in O((hi - lo) / 60).
+  (def posting-set-range ((lo i64) (hi i64)) -> PostingSet
+    (let ((a (if (fx< lo 0) 0 lo))
+          (b (if (fx> hi (max-univ-m)) (max-univ-m) hi)))
+      (if (fx>= a b)
+        (PsEmpty)
+        (let ((cnt (fx- b a)))
+          (if (fx<= cnt 32)
+            (PsTiny (fill-tiny-range! (i32-vec-make cnt 0) 0 cnt a))
+            (let* ((last (fx- b 1))
+                   (c0 (div60-m a))
+                   (b0 (mod60-m a c0))
+                   (c1 (div60-m last))
+                   (b1 (mod60-m last c1))
+                   (nc (fx+ (fx- c1 c0) 1))
+                   (nw (fx+ c1 1))
+                   (m0 (fxxor (mask60-m) (fx- (fxshl 1 b0) 1)))
+                   (m1 (if (fx= b1 59) (mask60-m) (fx- (fxshl 1 (fx+ b1 1)) 1))))
+              (if (fx<= nw (fxshl nc 1))
+                (let (((w !i64-vec) (i64-vec-make nw 0)))
+                  (if (fx= c0 c1)
+                    (PsDense (i64-vec-set w c0 (fxand m0 m1)) cnt)
+                    (let* (((w1 !i64-vec) (i64-vec-set w c0 m0))
+                           ((w2 !i64-vec) (fill-mask60! w1 (fx+ c0 1) c1)))
+                      (PsDense (i64-vec-set w2 c1 m1) cnt))))
+                (let (((cs !i32-vec) (i32-vec-make nc 0))
+                      ((ws !i64-vec) (i64-vec-make nc 0)))
+                  (if (fx= c0 c1)
+                    (PsWp60 (i32-vec-set cs 0 c0) (i64-vec-set ws 0 (fxand m0 m1)) cnt)
+                    (bind ((cs1 i32-vec) (ws1 i64-vec))
+                          (fill-wp60-range! (i32-vec-set cs 0 c0) (i64-vec-set ws 0 m0) 1 (fx+ c0 1) c1 m1)
+                      (PsWp60 cs1 ws1 cnt)))))))))))
+
+  ;; Count distinct valid doc IDs in [0, WP60-MAX-DOC] and distinct chunks in sorted v[0..n); nd = -1 if unsorted.
+  (def- sorted-scan-meta ((v i32-vec) (i i64) (n i64) (prev-d i64) (prev-c i64) (nd i64) (nc i64))
+    -> (values i64 i64 i64)
+    (if (fx>= i n)
+      (values nd nc prev-c)
+      (let ((d (i32-vec-ref v i)))
+        (cond
+          ((or (fx< d 0) (fx> d (max-doc-m)))
+           (sorted-scan-meta v (fx+ i 1) n prev-d prev-c nd nc))
+          ((fx< d prev-d) (values -1 0 -1))
+          ((fx= d prev-d) (sorted-scan-meta v (fx+ i 1) n prev-d prev-c nd nc))
+          (t
+           (let ((c (div60-m d)))
+             (if (fx= c prev-c)
+               (sorted-scan-meta v (fx+ i 1) n d prev-c (fx+ nd 1) nc)
+               (sorted-scan-meta v (fx+ i 1) n d c (fx+ nd 1) (fx+ nc 1)))))))))
+
+  ;; Copy distinct valid doc IDs from sorted v[0..n) into dst.
+  (def- sorted-dedup-tiny! ((v i32-vec) (i i64) (n i64) (prev i64) (dst !i32-vec) (k i64)) -> !i32-vec
+    (if (fx>= i n)
+      dst
+      (let ((d (i32-vec-ref v i)))
+        (if (or (fx< d 0) (fx> d (max-doc-m)) (fx= d prev))
+          (sorted-dedup-tiny! v (fx+ i 1) n prev dst k)
+          (sorted-dedup-tiny! v (fx+ i 1) n d (i32-vec-set dst k d) (fx+ k 1))))))
+
+  ;; Populate dense !i64-vec from sorted valid doc IDs in v[0..n).
+  (def- sorted-fill-dense! ((v i32-vec) (i i64) (n i64) (w !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      w
+      (let ((d (i32-vec-ref v i)))
+        (if (or (fx< d 0) (fx> d (max-doc-m)))
+          (sorted-fill-dense! v (fx+ i 1) n w)
+          (let* ((c (div60-m d))
+                 (bit (fxshl 1 (mod60-m d c)))
+                 (old (i64-vec-ref w c)))
+            (sorted-fill-dense! v (fx+ i 1) n (i64-vec-set w c (fxor old bit))))))))
+
+  ;; Populate sparse WP60 (cs, ws) from sorted valid v[0..n) with exact chunk count nc.
+  (def- sorted-fill-wp60! ((v i32-vec) (i i64) (n i64)
+                           (cs !i32-vec) (ws !i64-vec) (k i64) (cur-c i64) (cur-w i64))
+    -> (values i32-vec i64-vec)
+    (if (fx>= i n)
+      (if (fx= cur-w 0)
+        (values cs ws)
+        (values (i32-vec-set cs k cur-c) (i64-vec-set ws k cur-w)))
+      (let ((d (i32-vec-ref v i)))
+        (if (or (fx< d 0) (fx> d (max-doc-m)))
+          (sorted-fill-wp60! v (fx+ i 1) n cs ws k cur-c cur-w)
+          (let* ((c (div60-m d))
+                 (bit (fxshl 1 (mod60-m d c))))
+            (cond
+              ((fx= cur-w 0) (sorted-fill-wp60! v (fx+ i 1) n cs ws k c bit))
+              ((fx= c cur-c) (sorted-fill-wp60! v (fx+ i 1) n cs ws k cur-c (fxor cur-w bit)))
+              (t
+               (sorted-fill-wp60! v (fx+ i 1) n
+                                  (i32-vec-set cs k cur-c) (i64-vec-set ws k cur-w) (fx+ k 1) c bit))))))))
+
+  ;; Build an adaptive PostingSet from a sorted i32-vec (skips out-of-range IDs; falls back to sorting if unsorted).
+  (def posting-set-from-sorted-i32 ((docs i32-vec)) -> PostingSet
+    (let ((n (i32-vec-len docs)))
+      (if (fx<= n 0)
+        (PsEmpty)
+        (bind ((nd i64) (nc i64) (max-c i64)) (sorted-scan-meta docs 0 n -1 -1 0 0)
+          (cond
+            ((fx< nd 0) (posting-set-from-i32-vec docs))
+            ((fx<= nd 0) (PsEmpty))
+            ((fx<= nd 32) (PsTiny (sorted-dedup-tiny! docs 0 n -1 (i32-vec-make nd 0) 0)))
+            ((fx<= (fx+ max-c 1) (fxshl nc 1))
+             (PsDense (sorted-fill-dense! docs 0 n (i64-vec-make (fx+ max-c 1) 0)) nd))
+            (t
+             (bind ((cs i32-vec) (ws i64-vec))
+                   (sorted-fill-wp60! docs 0 n (i32-vec-make nc 0) (i64-vec-make nc 0) 0 -1 0)
+               (PsWp60 cs ws nd))))))))
+
+  ;; Build an adaptive PostingSet from an arbitrary unsorted i32-vec (skips negative IDs).
+  (def posting-set-from-i32-vec ((docs i32-vec)) -> PostingSet
+    (let ((n (i32-vec-len docs)))
+      (if (fx<= n 0)
+        (PsEmpty)
+        (bind ((filt i32-vec) (k i64)) (filter-nonneg! docs (i32-vec-make n 0) 0 n 0)
+          (if (fx<= k 0)
+            (PsEmpty)
+            (let ((v (if (fx= k n) filt (vec-sub filt 0 k))))
+              (posting-set-from-sorted-i32 (sort-nonneg-i32 v k))))))))
+
+  ;; True iff posting set is empty.
+  (def posting-set-empty? ((ps PostingSet)) -> bool
+    (match ps
+      ((PsEmpty) t)
+      (_ nil)))
+
+  ;; Exact O(1) cardinality of posting set.
+  (def posting-set-count ((ps PostingSet)) -> i64
+    (match ps
+      ((PsEmpty) 0)
+      ((PsTiny docs) (i32-vec-len docs))
+      ((PsWp60 _ _ card) card)
+      ((PsDense _ card) card)))
+
+  ;; Symbolic representation tier ('empty, 'tiny, 'wp60, or 'dense).
+  (def posting-set-tier ((ps PostingSet)) -> sym
+    (match ps
+      ((PsEmpty) 'empty)
+      ((PsTiny _) 'tiny)
+      ((PsWp60 _ _ _) 'wp60)
+      ((PsDense _ _) 'dense)))
+
+  ;; O(1) maximum populated WP60 chunk index, or -1 if empty.
+  (def posting-set-max-chunk ((ps PostingSet)) -> i64
+    (match ps
+      ((PsEmpty) -1)
+      ((PsTiny docs) (div60-m (i32-vec-ref docs (fx- (i32-vec-len docs) 1))))
+      ((PsWp60 cs _ _) (i32-vec-ref cs (fx- (i32-vec-len cs) 1)))
+      ((PsDense ws _) (fx- (i64-vec-len ws) 1))))
+
+  ;; O(log n) or O(1) membership test for doc in posting set.
+  (def posting-set-contains? ((ps PostingSet) (doc i64)) -> bool
+    (if (or (fx< doc 0) (fx> doc (max-doc-m)))
+      nil
+      (match ps
+        ((PsEmpty) nil)
+        ((PsTiny docs)
+         (let* ((n (i32-vec-len docs))
+                (idx (bsearch-i32-ge docs 0 n doc)))
+           (and (fx< idx n) (fx= (i32-vec-ref docs idx) doc))))
+        ((PsWp60 cs ws _)
+         (let* ((c (div60-m doc))
+                (nc (i32-vec-len cs))
+                (idx (bsearch-i32-ge cs 0 nc c)))
+           (and (fx< idx nc)
+                (fx= (i32-vec-ref cs idx) c)
+                (not (fx= (fxand (i64-vec-ref ws idx) (fxshl 1 (mod60-m doc c))) 0)))))
+        ((PsDense ws _)
+         (let ((c (div60-m doc)))
+           (and (fx< c (i64-vec-len ws))
+                (not (fx= (fxand (i64-vec-ref ws c) (fxshl 1 (mod60-m doc c))) 0))))))))
+
+  ;; Scan sparse WP60 chunks[i..nc) for first non-zero word and return its smallest doc ID, or -1.
+  (def- wp60-first-nz-doc ((cs i32-vec) (ws i64-vec) (i i64) (nc i64)) -> i64
+    (if (fx>= i nc)
+      -1
+      (let ((w (i64-vec-ref ws i)))
+        (if (fx= w 0)
+          (wp60-first-nz-doc cs ws (fx+ i 1) nc)
+          (fx+ (fx* (i32-vec-ref cs i) 60) (i64-ctz w))))))
+
+  ;; Scan dense words[c..nw) for first non-zero word and return its smallest doc ID, or -1.
+  (def- dense-first-nz-doc ((ws i64-vec) (c i64) (nw i64)) -> i64
+    (if (fx>= c nw)
+      -1
+      (let ((w (i64-vec-ref ws c)))
+        (if (fx= w 0)
+          (dense-first-nz-doc ws (fx+ c 1) nw)
+          (fx+ (fx* c 60) (i64-ctz w))))))
+
+  ;; Smallest doc ID >= target in posting set, or -1 if none exists.
+  (def posting-set-first-ge ((ps PostingSet) (target i64)) -> i64
+    (let ((t0 (if (fx< target 0) 0 target)))
+      (if (fx> t0 (max-doc-m))
+        -1
+        (match ps
+          ((PsEmpty) -1)
+          ((PsTiny docs)
+           (let* ((n (i32-vec-len docs))
+                  (idx (bsearch-i32-ge docs 0 n t0)))
+             (if (fx< idx n) (i32-vec-ref docs idx) -1)))
+          ((PsWp60 cs ws _)
+           (let* ((tc (div60-m t0))
+                  (tb (mod60-m t0 tc))
+                  (nc (i32-vec-len cs))
+                  (idx (bsearch-i32-ge cs 0 nc tc)))
+             (cond
+               ((fx>= idx nc) -1)
+               ((fx= (i32-vec-ref cs idx) tc)
+                (let ((m (fxand (i64-vec-ref ws idx) (fxxor (mask60-m) (fx- (fxshl 1 tb) 1)))))
+                  (if (not (fx= m 0))
+                    (fx+ (fx* tc 60) (i64-ctz m))
+                    (wp60-first-nz-doc cs ws (fx+ idx 1) nc))))
+               (t (wp60-first-nz-doc cs ws idx nc)))))
+          ((PsDense ws _)
+           (let* ((tc (div60-m t0))
+                  (tb (mod60-m t0 tc))
+                  (nw (i64-vec-len ws)))
+             (if (fx>= tc nw)
+               -1
+               (let ((m (fxand (i64-vec-ref ws tc) (fxxor (mask60-m) (fx- (fxshl 1 tb) 1)))))
+                 (if (not (fx= m 0))
+                   (fx+ (fx* tc 60) (i64-ctz m))
+                   (dense-first-nz-doc ws (fx+ tc 1) nw))))))))))
+
+  ;; Materialize all doc IDs in ascending order as a packed i32-vec (max 134,217,724 elements; use posting-set-fold for larger sets).
+  (def posting-set-to-i32-vec ((ps PostingSet)) -> i32-vec
+    (match ps
+      ((PsEmpty) (i32-vec-make 0 0))
+      ((PsTiny docs) docs)
+      ((PsWp60 cs ws card)
+       (if (fx> card 134217724)
+         (error "posting-set-to-i32-vec: count exceeds i32-vec limit 134217724; use posting-set-fold")
+         (wp60-decode-docs! cs ws 0 (i32-vec-len cs) (i32-vec-make card 0) 0)))
+      ((PsDense ws card)
+       (if (fx> card 134217724)
+         (error "posting-set-to-i32-vec: count exceeds i32-vec limit 134217724; use posting-set-fold")
+         (dense-decode-docs! ws 0 0 (i64-vec-len ws) (i32-vec-make card 0) 0)))))
+
+  ;; Fold f over sorted doc IDs in i32-vec[i..n).
+  (def- (fold-i32-loop a !e) ((v i32-vec) (i i64) (n i64) (acc a) (f (fn (a i64) a !e))) -> a !e
+    (if (fx>= i n) acc (fold-i32-loop v (fx+ i 1) n (f acc (i32-vec-ref v i)) f)))
+
+  ;; Fold f over set bits of 60-bit word w at doc base via i64-ctz.
+  (def- (fold-word-loop a !e) ((base i64) (w i64) (acc a) (f (fn (a i64) a !e))) -> a !e
+    (if (fx= w 0)
+      acc
+      (fold-word-loop base (fxand w (fx- w 1)) (f acc (fx+ base (i64-ctz w))) f)))
+
+  ;; Fold f over sparse WP60 chunks[i..nc).
+  (def- (fold-wp60-loop a !e) ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (acc a) (f (fn (a i64) a !e))) -> a !e
+    (if (fx>= i nc)
+      acc
+      (fold-wp60-loop cs ws (fx+ i 1) nc
+                      (fold-word-loop (fx* (i32-vec-ref cs i) 60) (i64-vec-ref ws i) acc f) f)))
+
+  ;; Fold f over dense words[i..nw).
+  (def- (fold-dense-loop a !e) ((ws i64-vec) (i i64) (nw i64) (acc a) (f (fn (a i64) a !e))) -> a !e
+    (if (fx>= i nw)
+      acc
+      (let ((w (i64-vec-ref ws i)))
+        (if (fx= w 0)
+          (fold-dense-loop ws (fx+ i 1) nw acc f)
+          (fold-dense-loop ws (fx+ i 1) nw (fold-word-loop (fx* i 60) w acc f) f)))))
+
+  ;; Effect-polymorphic ascending fold over all doc IDs in posting set.
+  (def (posting-set-fold a !e) ((ps PostingSet) (init a) (f (fn (a i64) a !e))) -> a !e
+    (match ps
+      ((PsEmpty) init)
+      ((PsTiny docs) (fold-i32-loop docs 0 (i32-vec-len docs) init f))
+      ((PsWp60 cs ws _) (fold-wp60-loop cs ws 0 (i32-vec-len cs) init f))
+      ((PsDense ws _) (fold-dense-loop ws 0 (i64-vec-len ws) init f))))
+
+  ;; Check exact equality of two dense word arrays of equal length.
+  (def- dense-eq-loop ((wa i64-vec) (wb i64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (fx= (i64-vec-ref wa i) (i64-vec-ref wb i)) (dense-eq-loop wa wb (fx+ i 1) n))))
+
+  ;; Check exact equality of two i32-vecs of equal length.
+  (def- i32-eq-loop ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (fx= (i32-vec-ref a i) (i32-vec-ref b i)) (i32-eq-loop a b (fx+ i 1) n))))
+
+  ;; True iff PostingSet contains zero bits/elements (handles non-canonical direct constructor calls safely).
+  (def- ps-actually-empty? ((s PostingSet)) -> bool
+    (match s
+      ((PsEmpty) t)
+      ((PsTiny docs) (fx<= (i32-vec-len docs) 0))
+      ((PsWp60 _ ws _) (fx= (words-popcnt-4x ws 0 (i64-vec-len ws) 0) 0))
+      ((PsDense ws _) (fx= (words-popcnt-4x ws 0 (i64-vec-len ws) 0) 0))))
+
+  ;; Zero-alloc equality of PsTiny docs against any PostingSet via lockstep first-ge cursor.
+  (def- tiny-eq-ps-loop ((docs i32-vec) (i i64) (n i64) (b PostingSet) (cur i64)) -> bool
+    (if (fx>= i n) (fx= (posting-set-first-ge b cur) -1)
+      (let ((d (i32-vec-ref docs i)))
+        (and (fx= (posting-set-first-ge b cur) d) (tiny-eq-ps-loop docs (fx+ i 1) n b (fx+ d 1))))))
+
+  ;; Zero-alloc word-by-word equality of PsWp60 against PsDense (skips zero words on either side).
+  (def- wp60-eq-dense-loop ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (wb i64-vec) (j i64) (nb i64)) -> bool
+    (cond
+      ((and (fx< i nc) (fx= (i64-vec-ref ws i) 0)) (wp60-eq-dense-loop cs ws (fx+ i 1) nc wb j nb))
+      ((and (fx< j nb) (fx= (i64-vec-ref wb j) 0)) (wp60-eq-dense-loop cs ws i nc wb (fx+ j 1) nb))
+      ((fx>= i nc) (fx>= j nb))
+      ((fx>= j nb) nil)
+      ((and (fx= (i32-vec-ref cs i) j) (fx= (i64-vec-ref ws i) (i64-vec-ref wb j)))
+       (wp60-eq-dense-loop cs ws (fx+ i 1) nc wb (fx+ j 1) nb))
+      (t nil)))
+
+  ;; Zero-alloc equality of two PsWp60 sets skipping any non-canonical zero words.
+  (def- wp60-eq-skip0 ((ca i32-vec) (wa i64-vec) (i i64) (na i64)
+                       (cb i32-vec) (wb i64-vec) (j i64) (nb i64)) -> bool
+    (cond
+      ((and (fx< i na) (fx= (i64-vec-ref wa i) 0)) (wp60-eq-skip0 ca wa (fx+ i 1) na cb wb j nb))
+      ((and (fx< j nb) (fx= (i64-vec-ref wb j) 0)) (wp60-eq-skip0 ca wa i na cb wb (fx+ j 1) nb))
+      ((fx>= i na) (fx>= j nb))
+      ((fx>= j nb) nil)
+      ((and (fx= (i32-vec-ref ca i) (i32-vec-ref cb j)) (fx= (i64-vec-ref wa i) (i64-vec-ref wb j)))
+       (wp60-eq-skip0 ca wa (fx+ i 1) na cb wb (fx+ j 1) nb))
+      (t nil)))
+
+  ;; Exact zero-alloc set equality across all PostingSet tiers (O(1) cardinality rejection first).
+  (def posting-set-equal? ((a PostingSet) (b PostingSet)) -> bool
+    (let ((ca (posting-set-count a)) (cb (posting-set-count b)))
+      (cond
+        ((not (fx= ca cb)) nil)
+        ((fx= ca 0) (and (ps-actually-empty? a) (ps-actually-empty? b)))
+        (t
+         (match a
+           ((PsEmpty) (ps-actually-empty? b))
+           ((PsTiny da)
+            (match b
+              ((PsTiny db) (i32-eq-loop da db 0 (i32-vec-len da)))
+              (_ (tiny-eq-ps-loop da 0 (i32-vec-len da) b 0))))
+           ((PsWp60 csa wsa _)
+            (match b
+              ((PsTiny db) (tiny-eq-ps-loop db 0 (i32-vec-len db) a 0))
+              ((PsWp60 csb wsb _)
+               (wp60-eq-skip0 csa wsa 0 (i32-vec-len csa) csb wsb 0 (i32-vec-len csb)))
+              ((PsDense wb _) (wp60-eq-dense-loop csa wsa 0 (i32-vec-len csa) wb 0 (i64-vec-len wb)))
+              ((PsEmpty) nil)))
+           ((PsDense wa _)
+            (match b
+              ((PsTiny db) (tiny-eq-ps-loop db 0 (i32-vec-len db) a 0))
+              ((PsWp60 csb wsb _) (wp60-eq-dense-loop csb wsb 0 (i32-vec-len csb) wa 0 (i64-vec-len wa)))
+              ((PsDense wb _)
+               (let ((na (i64-vec-len wa)) (nb (i64-vec-len wb)))
+                 (cond
+                   ((fx= na nb) (dense-eq-loop wa wb 0 na))
+                   ((fx< na nb) (and (dense-eq-loop wa wb 0 na) (fx= (words-popcnt-4x wb na nb 0) 0)))
+                   (t (and (dense-eq-loop wa wb 0 nb) (fx= (words-popcnt-4x wa nb na 0) 0))))))
+              ((PsEmpty) nil))))))))
+
+  ;; Restrict posting set to doc IDs strictly inside [0, univ-docs).
+  (def posting-set-clip ((ps PostingSet) (univ-docs i64)) -> PostingSet
+    (cond
+      ((fx<= univ-docs 0) (PsEmpty))
+      ((fx>= univ-docs (max-univ-m)) ps)
+      (t
+       (match ps
+         ((PsEmpty) (PsEmpty))
+         ((PsTiny docs)
+          (let* ((n (i32-vec-len docs))
+                 (k (bsearch-i32-ge docs 0 n univ-docs)))
+            (cond
+              ((fx<= k 0) (PsEmpty))
+              ((fx= k n) ps)
+              (t (PsTiny (vec-sub docs 0 k))))))
+         ((PsWp60 cs ws _)
+          (let* ((nc (i32-vec-len cs))
+                 (last-doc (fx- univ-docs 1))
+                 (max-c (div60-m last-doc)))
+            (if (fx< (i32-vec-ref cs (fx- nc 1)) max-c)
+              ps
+              (let* ((tmask (wp60-tail-mask univ-docs))
+                     (k0 (bsearch-i32-ge cs 0 nc max-c)))
+                (cond
+                  ((fx>= k0 nc) ps)
+                  ((fx= (i32-vec-ref cs k0) max-c)
+                   (let* ((wold (i64-vec-ref ws k0))
+                          (wlast (fxand wold tmask)))
+                     (if (and (fx= (fx+ k0 1) nc) (fx= wlast wold))
+                       ps
+                       (let ((keep (if (fx= wlast 0) k0 (fx+ k0 1))))
+                         (if (fx<= keep 0)
+                           (PsEmpty)
+                           (let* (((cs1 !i32-vec) (vec-sub cs 0 keep))
+                                  ((ws0 !i64-vec) (vec-sub ws 0 keep))
+                                  ((ws1 !i64-vec) (if (fx= wlast 0) ws0 (i64-vec-set ws0 k0 wlast)))
+                                  (c1 (words-popcnt-4x ws1 0 keep 0)))
+                             (finalize-wp60 cs1 ws1 keep c1)))))))
+                  ((fx<= k0 0) (PsEmpty))
+                  (t
+                   (let* ((cs1 (vec-sub cs 0 k0))
+                          (ws1 (vec-sub ws 0 k0))
+                          (c1 (words-popcnt-4x ws1 0 k0 0)))
+                     (finalize-wp60 cs1 ws1 k0 c1))))))))
+         ((PsDense ws _)
+          (let* ((nw (i64-vec-len ws))
+                 (univ-nw (fx+ (div60-m (fx- univ-docs 1)) 1))
+                 (tmask (wp60-tail-mask univ-docs)))
+            (if (or (fx< nw univ-nw)
+                    (and (fx= nw univ-nw)
+                         (fx= (fxand (i64-vec-ref ws (fx- nw 1)) tmask) (i64-vec-ref ws (fx- nw 1)))))
+              ps
+              (let* (((out !i64-vec) (dense-copy-4x! (i64-vec-make univ-nw 0) ws 0 univ-nw))
+                     (last-i (fx- univ-nw 1))
+                     (lw (fxand (i64-vec-ref out last-i) tmask))
+                     ((out1 !i64-vec) (i64-vec-set out last-i lw)))
+                (finalize-dense-owned out1 univ-nw)))))))))
+
+  ;; ==========================================================================
+  ;; 5. Cross-Tier Set Algebra: AND, OR, ANDNOT, XOR
+  ;; ==========================================================================
+
+  ;; Two-pointer intersection of sorted tiny i32-vecs a and b into dst.
+  (def- tiny-and-tiny! ((a i32-vec) (ia i64) (na i64) (b i32-vec) (ib i64) (nb i64)
+                        (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (if (or (fx>= ia na) (fx>= ib nb))
+      (values dst k)
+      (let ((da (i32-vec-ref a ia)) (db (i32-vec-ref b ib)))
+        (cond
+          ((fx= da db) (tiny-and-tiny! a (fx+ ia 1) na b (fx+ ib 1) nb (i32-vec-set dst k da) (fx+ k 1)))
+          ((fx< da db) (tiny-and-tiny! a (fx+ ia 1) na b ib nb dst k))
+          (t (tiny-and-tiny! a ia na b (fx+ ib 1) nb dst k))))))
+
+  ;; Filter sorted tiny docs[0..n) against sparse WP60 (cs, ws) using advancing galloping chunk cursor.
+  (def- tiny-and-wp60! ((docs i32-vec) (i i64) (n i64) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64)
+                        (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (if (or (fx>= i n) (fx>= ci nc))
+      (values dst k)
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d))
+             (ci1 (gallop-i32-ge cs ci nc c)))
+        (cond
+          ((fx>= ci1 nc) (values dst k))
+          ((and (fx= (i32-vec-ref cs ci1) c)
+                (not (fx= (fxand (i64-vec-ref ws ci1) (fxshl 1 (mod60-m d c))) 0)))
+           (tiny-and-wp60! docs (fx+ i 1) n cs ws ci1 nc (i32-vec-set dst k d) (fx+ k 1)))
+          (t (tiny-and-wp60! docs (fx+ i 1) n cs ws ci1 nc dst k))))))
+
+  ;; Filter sorted tiny docs[0..n) against dense bitset words[0..nw) in O(|docs|).
+  (def- tiny-and-dense! ((docs i32-vec) (i i64) (n i64) (ws i64-vec) (nw i64)
+                         (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (if (fx>= i n)
+      (values dst k)
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d)))
+        (cond
+          ((fx>= c nw) (values dst k))
+          ((not (fx= (fxand (i64-vec-ref ws c) (fxshl 1 (mod60-m d c))) 0))
+           (tiny-and-dense! docs (fx+ i 1) n ws nw (i32-vec-set dst k d) (fx+ k 1)))
+          (t (tiny-and-dense! docs (fx+ i 1) n ws nw dst k))))))
+
+  ;; Two-pointer WP60 chunk intersection emitting non-zero masked words and exact popcount.
+  ;; @opt-hot
+  (def- wp60-and-linear! ((ca i32-vec) (wa i64-vec) (ia i64) (na i64)
+                          (cb i32-vec) (wb i64-vec) (ib i64) (nb i64)
+                          (oc !i32-vec) (ow !i64-vec) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (if (or (fx>= ia na) (fx>= ib nb))
+      (values oc ow k card)
+      (let ((a (i32-vec-ref ca ia)) (b (i32-vec-ref cb ib)))
+        (cond
+          ((fx= a b)
+           (let ((m (fxand (i64-vec-ref wa ia) (i64-vec-ref wb ib))))
+             (if (fx= m 0)
+               (wp60-and-linear! ca wa (fx+ ia 1) na cb wb (fx+ ib 1) nb oc ow k card)
+               (wp60-and-linear! ca wa (fx+ ia 1) na cb wb (fx+ ib 1) nb
+                                 (i32-vec-set oc k a) (i64-vec-set ow k m)
+                                 (fx+ k 1) (fx+ card (i64-popcnt m))))))
+          ((fx< a b) (wp60-and-linear! ca wa (fx+ ia 1) na cb wb ib nb oc ow k card))
+          (t (wp60-and-linear! ca wa ia na cb wb (fx+ ib 1) nb oc ow k card))))))
+
+  ;; Galloping WP60 chunk intersection when smaller set (ca, wa) has far fewer chunks than (cb, wb).
+  (def- wp60-and-gallop! ((ca i32-vec) (wa i64-vec) (ia i64) (na i64)
+                          (cb i32-vec) (wb i64-vec) (ib i64) (nb i64)
+                          (oc !i32-vec) (ow !i64-vec) (k i64) (card i64)) -> (values i32-vec i64-vec i64 i64)
+    (if (or (fx>= ia na) (fx>= ib nb))
+      (values oc ow k card)
+      (let* ((a (i32-vec-ref ca ia))
+             (ib1 (gallop-i32-ge cb ib nb a)))
+        (cond
+          ((fx>= ib1 nb) (values oc ow k card))
+          ((fx= (i32-vec-ref cb ib1) a)
+           (let ((m (fxand (i64-vec-ref wa ia) (i64-vec-ref wb ib1))))
+             (if (fx= m 0)
+               (wp60-and-gallop! ca wa (fx+ ia 1) na cb wb (fx+ ib1 1) nb oc ow k card)
+               (wp60-and-gallop! ca wa (fx+ ia 1) na cb wb (fx+ ib1 1) nb
+                                 (i32-vec-set oc k a) (i64-vec-set ow k m)
+                                 (fx+ k 1) (fx+ card (i64-popcnt m))))))
+          (t (wp60-and-gallop! ca wa (fx+ ia 1) na cb wb ib1 nb oc ow k card))))))
+
+  ;; Intersect sparse WP60 (cs, ws)[0..nc) against dense dw[0..nw) in O(nc).
+  ;; @opt-hot
+  (def- wp60-and-dense! ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (dw i64-vec) (nw i64)
+                         (oc !i32-vec) (ow !i64-vec) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (if (fx>= i nc)
+      (values oc ow k card)
+      (let ((c (i32-vec-ref cs i)))
+        (if (fx>= c nw)
+          (values oc ow k card)
+          (let ((m (fxand (i64-vec-ref ws i) (i64-vec-ref dw c))))
+            (if (fx= m 0)
+              (wp60-and-dense! cs ws (fx+ i 1) nc dw nw oc ow k card)
+              (wp60-and-dense! cs ws (fx+ i 1) nc dw nw
+                               (i32-vec-set oc k c) (i64-vec-set ow k m)
+                               (fx+ k 1) (fx+ card (i64-popcnt m)))))))))
+
+  ;; Wrap tiny buffer dst[0..k) as PsEmpty or PsTiny.
+  (def- finish-tiny ((dst i32-vec) (k i64)) -> PostingSet
+    (cond
+      ((fx<= k 0) (PsEmpty))
+      ((fx= k (i32-vec-len dst)) (PsTiny dst))
+      (t (PsTiny (vec-sub dst 0 k)))))
+
+  ;; Dispatch WP60 & WP60 with O(1) disjoint-extent check and galloping when sizes are skewed >= 8x.
+  (def- and-wp60-wp60 ((ca i32-vec) (wa i64-vec) (cb i32-vec) (wb i64-vec)) -> PostingSet
+    (let ((na (i32-vec-len ca))
+          (nb (i32-vec-len cb)))
+      (if (or (fx<= na 0) (fx<= nb 0)
+              (fx< (i32-vec-ref ca (fx- na 1)) (i32-vec-ref cb 0))
+              (fx< (i32-vec-ref cb (fx- nb 1)) (i32-vec-ref ca 0)))
+        (PsEmpty)
+        (let ((cap (imin na nb)))
+          (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64))
+                (cond
+                  ((fx< (fxshl na 3) nb)
+                   (wp60-and-gallop! ca wa 0 na cb wb 0 nb (i32-vec-make cap 0) (i64-vec-make cap 0) 0 0))
+                  ((fx< (fxshl nb 3) na)
+                   (wp60-and-gallop! cb wb 0 nb ca wa 0 na (i32-vec-make cap 0) (i64-vec-make cap 0) 0 0))
+                  (t (wp60-and-linear! ca wa 0 na cb wb 0 nb (i32-vec-make cap 0) (i64-vec-make cap 0) 0 0)))
+            (finalize-wp60 oc ow k card))))))
+
+  ;; Dispatch sparse WP60 & dense with O(1) disjoint check and bounded O(min(nc, nw)) output allocation.
+  (def- and-wp60-dense ((cs i32-vec) (ws i64-vec) (dw i64-vec)) -> PostingSet
+    (let ((nc (i32-vec-len cs))
+          (nw (i64-vec-len dw)))
+      (if (or (fx<= nc 0) (fx<= nw 0) (fx>= (i32-vec-ref cs 0) nw))
+        (PsEmpty)
+        (let ((lim (bsearch-i32-ge cs 0 nc nw)))
+          (if (fx<= lim 0)
+            (PsEmpty)
+            (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64))
+                  (wp60-and-dense! cs ws 0 lim dw nw (i32-vec-make lim 0) (i64-vec-make lim 0) 0 0)
+              (finalize-wp60 oc ow k card)))))))
+
+  ;; Exact adaptive set intersection (a AND b).
+  (def posting-set-and ((a PostingSet) (b PostingSet)) -> PostingSet
+    (match a
+      ((PsEmpty) (PsEmpty))
+      ((PsTiny da)
+       (let ((na (i32-vec-len da)))
+         (match b
+           ((PsEmpty) (PsEmpty))
+           ((PsTiny db)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-and-tiny! da 0 na db 0 (i32-vec-len db) (i32-vec-make (imin na (i32-vec-len db)) 0) 0)
+              (finish-tiny dst k)))
+           ((PsWp60 cb wb _)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-and-wp60! da 0 na cb wb 0 (i32-vec-len cb) (i32-vec-make na 0) 0)
+              (finish-tiny dst k)))
+           ((PsDense wb _)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-and-dense! da 0 na wb (i64-vec-len wb) (i32-vec-make na 0) 0)
+              (finish-tiny dst k))))))
+      ((PsWp60 ca wa _)
+       (let ((na (i32-vec-len ca)))
+         (match b
+           ((PsEmpty) (PsEmpty))
+           ((PsTiny db)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-and-wp60! db 0 (i32-vec-len db) ca wa 0 na (i32-vec-make (i32-vec-len db) 0) 0)
+              (finish-tiny dst k)))
+           ((PsWp60 cb wb _) (and-wp60-wp60 ca wa cb wb))
+           ((PsDense wb _) (and-wp60-dense ca wa wb)))))
+      ((PsDense wa _)
+       (let ((na (i64-vec-len wa)))
+         (match b
+           ((PsEmpty) (PsEmpty))
+           ((PsTiny db)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-and-dense! db 0 (i32-vec-len db) wa na (i32-vec-make (i32-vec-len db) 0) 0)
+              (finish-tiny dst k)))
+           ((PsWp60 cb wb _) (and-wp60-dense cb wb wa))
+           ((PsDense wb _)
+            (let* ((nw (imin na (i64-vec-len wb)))
+                   ((out !i64-vec) (dense-and-4x! (i64-vec-make nw 0) wa wb 0 nw)))
+              (finalize-dense-owned out nw))))))))
+
+  ;; Two-pointer union of sorted tiny i32-vecs a and b into dst.
+  (def- tiny-or-tiny! ((a i32-vec) (ia i64) (na i64) (b i32-vec) (ib i64) (nb i64)
+                       (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (cond
+      ((and (fx< ia na) (fx< ib nb))
+       (let ((da (i32-vec-ref a ia)) (db (i32-vec-ref b ib)))
+         (cond
+           ((fx= da db) (tiny-or-tiny! a (fx+ ia 1) na b (fx+ ib 1) nb (i32-vec-set dst k da) (fx+ k 1)))
+           ((fx< da db) (tiny-or-tiny! a (fx+ ia 1) na b ib nb (i32-vec-set dst k da) (fx+ k 1)))
+           (t (tiny-or-tiny! a ia na b (fx+ ib 1) nb (i32-vec-set dst k db) (fx+ k 1))))))
+      ((fx< ia na) (tiny-or-tiny! a (fx+ ia 1) na b ib nb (i32-vec-set dst k (i32-vec-ref a ia)) (fx+ k 1)))
+      ((fx< ib nb) (tiny-or-tiny! a ia na b (fx+ ib 1) nb (i32-vec-set dst k (i32-vec-ref b ib)) (fx+ k 1)))
+      (t (values dst k))))
+
+  ;; Two-pointer WP60 chunk union emitting merged chunks and exact popcount.
+  ;; @opt-hot
+  (def- wp60-or-linear! ((ca i32-vec) (wa i64-vec) (ia i64) (na i64)
+                         (cb i32-vec) (wb i64-vec) (ib i64) (nb i64)
+                         (oc !i32-vec) (ow !i64-vec) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (cond
+      ((and (fx< ia na) (fx< ib nb))
+       (let ((a (i32-vec-ref ca ia)) (b (i32-vec-ref cb ib)))
+         (cond
+           ((fx= a b)
+            (let ((m (fxor (i64-vec-ref wa ia) (i64-vec-ref wb ib))))
+              (wp60-or-linear! ca wa (fx+ ia 1) na cb wb (fx+ ib 1) nb
+                               (i32-vec-set oc k a) (i64-vec-set ow k m)
+                               (fx+ k 1) (fx+ card (i64-popcnt m)))))
+           ((fx< a b)
+            (let ((m (i64-vec-ref wa ia)))
+              (wp60-or-linear! ca wa (fx+ ia 1) na cb wb ib nb
+                               (i32-vec-set oc k a) (i64-vec-set ow k m)
+                               (fx+ k 1) (fx+ card (i64-popcnt m)))))
+           (t
+            (let ((m (i64-vec-ref wb ib)))
+              (wp60-or-linear! ca wa ia na cb wb (fx+ ib 1) nb
+                               (i32-vec-set oc k b) (i64-vec-set ow k m)
+                               (fx+ k 1) (fx+ card (i64-popcnt m))))))))
+      ((fx< ia na)
+       (let ((m (i64-vec-ref wa ia)))
+         (wp60-or-linear! ca wa (fx+ ia 1) na cb wb ib nb
+                          (i32-vec-set oc k (i32-vec-ref ca ia)) (i64-vec-set ow k m)
+                          (fx+ k 1) (fx+ card (i64-popcnt m)))))
+      ((fx< ib nb)
+       (let ((m (i64-vec-ref wb ib)))
+         (wp60-or-linear! ca wa ia na cb wb (fx+ ib 1) nb
+                          (i32-vec-set oc k (i32-vec-ref cb ib)) (i64-vec-set ow k m)
+                          (fx+ k 1) (fx+ card (i64-popcnt m)))))
+      (t (values oc ow k card))))
+
+  ;; Scatter-OR WP60 chunks (cs, ws)[i..nc) into dense !i64-vec dst.
+  (def- dense-or-wp60! ((dst !i64-vec) (cs i32-vec) (ws i64-vec) (i i64) (nc i64)) -> !i64-vec
+    (if (fx>= i nc)
+      dst
+      (let* ((c (i32-vec-ref cs i))
+             (nv (fxor (i64-vec-ref dst c) (i64-vec-ref ws i))))
+        (dense-or-wp60! (i64-vec-set dst c nv) cs ws (fx+ i 1) nc))))
+
+  ;; Scatter-OR tiny docs[i..n) into dense !i64-vec dst.
+  (def- dense-or-tiny! ((dst !i64-vec) (docs i32-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d))
+             (nv (fxor (i64-vec-ref dst c) (fxshl 1 (mod60-m d c)))))
+        (dense-or-tiny! (i64-vec-set dst c nv) docs (fx+ i 1) n))))
+
+  ;; Convert dense bitset dw[0..nw) to parallel (cs, ws) WP60 arrays for sparse union/xor with distant IDs.
+  (def- dense-as-wp60-parts ((dw i64-vec)) -> (values i32-vec i64-vec i64)
+    (let ((nw (i64-vec-len dw)))
+      (bind ((_card i64) (nz i64) (_last i64)) (words-scan-stats dw 0 0 nw 0 0 -1)
+        (bind ((cs i32-vec) (ws i64-vec))
+              (dense-to-wp60! dw 0 0 nw (i32-vec-make nz 0) (i64-vec-make nz 0) 0)
+          (values cs ws nz)))))
+
+  ;; Union WP60 (ca, wa)[0..na) with WP60 (cb, wb)[0..nb).
+  (def- or-wp60-parts ((ca i32-vec) (wa i64-vec) (na i64) (cb i32-vec) (wb i64-vec) (nb i64)) -> PostingSet
+    (let ((cap (fx+ na nb)))
+      (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64))
+            (wp60-or-linear! ca wa 0 na cb wb 0 nb (i32-vec-make cap 0) (i64-vec-make cap 0) 0 0)
+        (finalize-wp60 oc ow k card))))
+
+  ;; Union dense dw with sparse WP60 (cs, ws)[0..nc) without memory blowup on distant chunk IDs.
+  (def- or-dense-wp60 ((dw i64-vec) (cs i32-vec) (ws i64-vec) (nc i64)) -> PostingSet
+    (let* ((nw (i64-vec-len dw))
+           (max-sc (i32-vec-ref cs (fx- nc 1)))
+           (out-nw (imax nw (fx+ max-sc 1))))
+      (if (fx<= out-nw (fxshl (fx+ nw nc) 1))
+        (let* (((d0 !i64-vec) (dense-copy-4x! (i64-vec-make out-nw 0) dw 0 nw))
+               ((d1 !i64-vec) (dense-or-wp60! d0 cs ws 0 nc)))
+          (finalize-dense-owned d1 out-nw))
+        (bind ((dc i32-vec) (dw2 i64-vec) (dn i64)) (dense-as-wp60-parts dw)
+          (or-wp60-parts dc dw2 dn cs ws nc)))))
+
+  ;; Union dense dw with tiny docs without memory blowup on distant doc IDs.
+  (def- or-dense-tiny ((dw i64-vec) (docs i32-vec)) -> PostingSet
+    (let* ((nw (i64-vec-len dw))
+           (n (i32-vec-len docs))
+           (max-tc (div60-m (i32-vec-ref docs (fx- n 1))))
+           (out-nw (imax nw (fx+ max-tc 1))))
+      (if (fx<= out-nw (fxshl (fx+ nw n) 1))
+        (let* (((d0 !i64-vec) (dense-copy-4x! (i64-vec-make out-nw 0) dw 0 nw))
+               ((d1 !i64-vec) (dense-or-tiny! d0 docs 0 n)))
+          (finalize-dense-owned d1 out-nw))
+        (bind ((tc i32-vec) (tw i64-vec) (tn i64)) (tiny-to-wp60-parts docs)
+          (bind ((dc i32-vec) (dw2 i64-vec) (dn i64)) (dense-as-wp60-parts dw)
+            (or-wp60-parts dc dw2 dn tc tw tn))))))
+
+  ;; Exact adaptive set union (a OR b).
+  (def posting-set-or ((a PostingSet) (b PostingSet)) -> PostingSet
+    (match a
+      ((PsEmpty) b)
+      ((PsTiny da)
+       (let ((na (i32-vec-len da)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db)
+            (let ((nb (i32-vec-len db)))
+              (bind ((dst i32-vec) (k i64))
+                    (tiny-or-tiny! da 0 na db 0 nb (i32-vec-make (fx+ na nb) 0) 0)
+                (if (fx<= k 32)
+                  (finish-tiny dst k)
+                  (posting-set-from-sorted-i32 (vec-sub dst 0 k))))))
+           ((PsWp60 cb wb _)
+            (bind ((ca i32-vec) (wa i64-vec) (nc i64)) (tiny-to-wp60-parts da)
+              (or-wp60-parts ca wa nc cb wb (i32-vec-len cb))))
+           ((PsDense wb _) (or-dense-tiny wb da)))))
+      ((PsWp60 ca wa _)
+       (let ((na (i32-vec-len ca)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db)
+            (bind ((cb i32-vec) (wb i64-vec) (nb i64)) (tiny-to-wp60-parts db)
+              (or-wp60-parts ca wa na cb wb nb)))
+           ((PsWp60 cb wb _) (or-wp60-parts ca wa na cb wb (i32-vec-len cb)))
+           ((PsDense wb _) (or-dense-wp60 wb ca wa na)))))
+      ((PsDense wa _)
+       (let ((na (i64-vec-len wa)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db) (or-dense-tiny wa db))
+           ((PsWp60 cb wb _) (or-dense-wp60 wa cb wb (i32-vec-len cb)))
+           ((PsDense wb _)
+            (let* ((nb (i64-vec-len wb))
+                   (nmin (imin na nb))
+                   (nmax (imax na nb))
+                   ((out0 !i64-vec) (dense-or-4x! (i64-vec-make nmax 0) wa wb 0 nmin))
+                   ((out1 !i64-vec) (if (fx> na nb)
+                                      (dense-copy-4x! out0 wa nmin na)
+                                      (dense-copy-4x! out0 wb nmin nb)))
+                   (cnt (words-popcnt-4x out1 0 nmax 0)))
+              (PsDense out1 cnt))))))))
+
+  ;; Two-pointer difference of sorted tiny i32-vecs a \ b into dst.
+  (def- tiny-andnot-tiny! ((a i32-vec) (ia i64) (na i64) (b i32-vec) (ib i64) (nb i64)
+                           (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (cond
+      ((fx>= ia na) (values dst k))
+      ((fx>= ib nb) (tiny-andnot-tiny! a (fx+ ia 1) na b ib nb (i32-vec-set dst k (i32-vec-ref a ia)) (fx+ k 1)))
+      (t
+       (let ((da (i32-vec-ref a ia)) (db (i32-vec-ref b ib)))
+         (cond
+           ((fx= da db) (tiny-andnot-tiny! a (fx+ ia 1) na b (fx+ ib 1) nb dst k))
+           ((fx< da db) (tiny-andnot-tiny! a (fx+ ia 1) na b ib nb (i32-vec-set dst k da) (fx+ k 1)))
+           (t (tiny-andnot-tiny! a ia na b (fx+ ib 1) nb dst k)))))))
+
+  ;; Filter sorted tiny docs[0..n) removing elements present in WP60 (cs, ws).
+  (def- tiny-andnot-wp60! ((docs i32-vec) (i i64) (n i64) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64)
+                           (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (if (fx>= i n)
+      (values dst k)
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d))
+             (ci1 (if (fx< ci nc) (gallop-i32-ge cs ci nc c) nc))
+             (hit (and (fx< ci1 nc)
+                       (fx= (i32-vec-ref cs ci1) c)
+                       (not (fx= (fxand (i64-vec-ref ws ci1) (fxshl 1 (mod60-m d c))) 0)))))
+        (if hit
+          (tiny-andnot-wp60! docs (fx+ i 1) n cs ws ci1 nc dst k)
+          (tiny-andnot-wp60! docs (fx+ i 1) n cs ws ci1 nc (i32-vec-set dst k d) (fx+ k 1))))))
+
+  ;; Filter sorted tiny docs[0..n) removing elements set in dense bitset ws[0..nw).
+  (def- tiny-andnot-dense! ((docs i32-vec) (i i64) (n i64) (ws i64-vec) (nw i64)
+                            (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (if (fx>= i n)
+      (values dst k)
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d))
+             (hit (and (fx< c nw) (not (fx= (fxand (i64-vec-ref ws c) (fxshl 1 (mod60-m d c))) 0)))))
+        (if hit
+          (tiny-andnot-dense! docs (fx+ i 1) n ws nw dst k)
+          (tiny-andnot-dense! docs (fx+ i 1) n ws nw (i32-vec-set dst k d) (fx+ k 1))))))
+
+  ;; Two-pointer WP60 chunk difference a \ b emitting non-zero masked words and popcount.
+  ;; @opt-hot
+  (def- wp60-andnot-linear! ((ca i32-vec) (wa i64-vec) (ia i64) (na i64)
+                             (cb i32-vec) (wb i64-vec) (ib i64) (nb i64)
+                             (oc !i32-vec) (ow !i64-vec) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (cond
+      ((fx>= ia na) (values oc ow k card))
+      ((fx>= ib nb)
+       (let ((m (i64-vec-ref wa ia)))
+         (wp60-andnot-linear! ca wa (fx+ ia 1) na cb wb ib nb
+                              (i32-vec-set oc k (i32-vec-ref ca ia)) (i64-vec-set ow k m)
+                              (fx+ k 1) (fx+ card (i64-popcnt m)))))
+      (t
+       (let ((a (i32-vec-ref ca ia)) (b (i32-vec-ref cb ib)))
+         (cond
+           ((fx= a b)
+            (let ((m (fxand (i64-vec-ref wa ia) (fxxor (mask60-m) (i64-vec-ref wb ib)))))
+              (if (fx= m 0)
+                (wp60-andnot-linear! ca wa (fx+ ia 1) na cb wb (fx+ ib 1) nb oc ow k card)
+                (wp60-andnot-linear! ca wa (fx+ ia 1) na cb wb (fx+ ib 1) nb
+                                     (i32-vec-set oc k a) (i64-vec-set ow k m)
+                                     (fx+ k 1) (fx+ card (i64-popcnt m))))))
+           ((fx< a b)
+            (let ((m (i64-vec-ref wa ia)))
+              (wp60-andnot-linear! ca wa (fx+ ia 1) na cb wb ib nb
+                                   (i32-vec-set oc k a) (i64-vec-set ow k m)
+                                   (fx+ k 1) (fx+ card (i64-popcnt m)))))
+           (t (wp60-andnot-linear! ca wa ia na cb wb (fx+ ib 1) nb oc ow k card)))))))
+
+  ;; Difference sparse WP60 (cs, ws)[0..nc) minus dense dw[0..nw) in O(nc).
+  (def- wp60-andnot-dense! ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (dw i64-vec) (nw i64)
+                            (oc !i32-vec) (ow !i64-vec) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (if (fx>= i nc)
+      (values oc ow k card)
+      (let* ((c (i32-vec-ref cs i))
+             (wa (i64-vec-ref ws i))
+             (m (if (fx< c nw) (fxand wa (fxxor (mask60-m) (i64-vec-ref dw c))) wa)))
+        (if (fx= m 0)
+          (wp60-andnot-dense! cs ws (fx+ i 1) nc dw nw oc ow k card)
+          (wp60-andnot-dense! cs ws (fx+ i 1) nc dw nw
+                              (i32-vec-set oc k c) (i64-vec-set ow k m)
+                              (fx+ k 1) (fx+ card (i64-popcnt m)))))))
+
+  ;; Clear bits from tiny docs[i..n) in dense !i64-vec dst[0..nw).
+  (def- dense-clear-tiny! ((dst !i64-vec) (nw i64) (docs i32-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d)))
+        (if (fx>= c nw)
+          dst
+          (let* ((mask (fxxor (mask60-m) (fxshl 1 (mod60-m d c))))
+                 (nv (fxand (i64-vec-ref dst c) mask)))
+            (dense-clear-tiny! (i64-vec-set dst c nv) nw docs (fx+ i 1) n))))))
+
+  ;; Clear bits from WP60 (cs, ws)[i..nc) in dense !i64-vec dst[0..nw).
+  (def- dense-clear-wp60! ((dst !i64-vec) (nw i64) (cs i32-vec) (ws i64-vec) (i i64) (nc i64)) -> !i64-vec
+    (if (fx>= i nc)
+      dst
+      (let ((c (i32-vec-ref cs i)))
+        (if (fx>= c nw)
+          dst
+          (let ((m (fxand (i64-vec-ref dst c) (fxxor (mask60-m) (i64-vec-ref ws i)))))
+            (dense-clear-wp60! (i64-vec-set dst c m) nw cs ws (fx+ i 1) nc))))))
+
+  ;; Galloping WP60 chunk difference a \ b when nb > 8 * na (O(na * log(nb / na))).
+  (def- wp60-andnot-gallop! ((ca i32-vec) (wa i64-vec) (ia i64) (na i64)
+                             (cb i32-vec) (wb i64-vec) (ib i64) (nb i64)
+                             (oc !i32-vec) (ow !i64-vec) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (if (fx>= ia na)
+      (values oc ow k card)
+      (let* ((a (i32-vec-ref ca ia))
+             (wa-i (i64-vec-ref wa ia))
+             (ib1 (if (fx< ib nb) (gallop-i32-ge cb ib nb a) nb)))
+        (if (and (fx< ib1 nb) (fx= (i32-vec-ref cb ib1) a))
+          (let ((m (fxand wa-i (fxxor (mask60-m) (i64-vec-ref wb ib1)))))
+            (if (fx= m 0)
+              (wp60-andnot-gallop! ca wa (fx+ ia 1) na cb wb (fx+ ib1 1) nb oc ow k card)
+              (wp60-andnot-gallop! ca wa (fx+ ia 1) na cb wb (fx+ ib1 1) nb
+                                   (i32-vec-set oc k a) (i64-vec-set ow k m)
+                                   (fx+ k 1) (fx+ card (i64-popcnt m)))))
+          (wp60-andnot-gallop! ca wa (fx+ ia 1) na cb wb ib1 nb
+                               (i32-vec-set oc k a) (i64-vec-set ow k wa-i)
+                               (fx+ k 1) (fx+ card (i64-popcnt wa-i)))))))
+
+  ;; Difference WP60 a=(ca, wa)[0..na) minus WP60 (cb, wb)[0..nb) with O(1) disjoint check and galloping.
+  (def- andnot-wp60-parts ((orig PostingSet) (ca i32-vec) (wa i64-vec) (na i64)
+                           (cb i32-vec) (wb i64-vec) (nb i64)) -> PostingSet
+    (cond
+      ((fx<= na 0) (PsEmpty))
+      ((or (fx<= nb 0)
+           (fx< (i32-vec-ref ca (fx- na 1)) (i32-vec-ref cb 0))
+           (fx< (i32-vec-ref cb (fx- nb 1)) (i32-vec-ref ca 0)))
+       orig)
+      ((fx> nb (fxshl na 3))
+       (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64))
+             (wp60-andnot-gallop! ca wa 0 na cb wb 0 nb (i32-vec-make na 0) (i64-vec-make na 0) 0 0)
+         (finalize-wp60 oc ow k card)))
+      (t
+       (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64))
+             (wp60-andnot-linear! ca wa 0 na cb wb 0 nb (i32-vec-make na 0) (i64-vec-make na 0) 0 0)
+         (finalize-wp60 oc ow k card)))))
+
+  ;; Exact adaptive set difference (a AND NOT b).
+  (def posting-set-andnot ((a PostingSet) (b PostingSet)) -> PostingSet
+    (match a
+      ((PsEmpty) (PsEmpty))
+      ((PsTiny da)
+       (let ((na (i32-vec-len da)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-andnot-tiny! da 0 na db 0 (i32-vec-len db) (i32-vec-make na 0) 0)
+              (finish-tiny dst k)))
+           ((PsWp60 cb wb _)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-andnot-wp60! da 0 na cb wb 0 (i32-vec-len cb) (i32-vec-make na 0) 0)
+              (finish-tiny dst k)))
+           ((PsDense wb _)
+            (bind ((dst i32-vec) (k i64))
+                  (tiny-andnot-dense! da 0 na wb (i64-vec-len wb) (i32-vec-make na 0) 0)
+              (finish-tiny dst k))))))
+      ((PsWp60 ca wa _)
+       (let ((na (i32-vec-len ca)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db)
+            (bind ((cb i32-vec) (wb i64-vec) (nb i64)) (tiny-to-wp60-parts db)
+              (andnot-wp60-parts a ca wa na cb wb nb)))
+           ((PsWp60 cb wb _) (andnot-wp60-parts a ca wa na cb wb (i32-vec-len cb)))
+           ((PsDense wb _)
+            (let ((nw (i64-vec-len wb)))
+              (if (or (fx<= na 0) (fx<= nw 0) (fx>= (i32-vec-ref ca 0) nw))
+                (if (fx<= na 0) (PsEmpty) a)
+                (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64))
+                      (wp60-andnot-dense! ca wa 0 na wb nw (i32-vec-make na 0) (i64-vec-make na 0) 0 0)
+                  (finalize-wp60 oc ow k card))))))))
+      ((PsDense wa _)
+       (let ((na (i64-vec-len wa)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db)
+            (let* (((d0 !i64-vec) (dense-copy-4x! (i64-vec-make na 0) wa 0 na))
+                   ((d1 !i64-vec) (dense-clear-tiny! d0 na db 0 (i32-vec-len db))))
+              (finalize-dense-owned d1 na)))
+           ((PsWp60 cb wb _)
+            (let* (((d0 !i64-vec) (dense-copy-4x! (i64-vec-make na 0) wa 0 na))
+                   ((d1 !i64-vec) (dense-clear-wp60! d0 na cb wb 0 (i32-vec-len cb))))
+              (finalize-dense-owned d1 na)))
+           ((PsDense wb _)
+            (let* ((nb (i64-vec-len wb))
+                   (nmin (imin na nb))
+                   ((out0 !i64-vec) (dense-andnot-4x! (i64-vec-make na 0) wa wb 0 nmin))
+                   ((out1 !i64-vec) (if (fx> na nmin) (dense-copy-4x! out0 wa nmin na) out0)))
+              (finalize-dense-owned out1 na))))))))
+
+  ;; Two-pointer symmetric difference of sorted tiny i32-vecs a ^ b into dst.
+  (def- tiny-xor-tiny! ((a i32-vec) (ia i64) (na i64) (b i32-vec) (ib i64) (nb i64)
+                        (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+    (cond
+      ((and (fx< ia na) (fx< ib nb))
+       (let ((da (i32-vec-ref a ia)) (db (i32-vec-ref b ib)))
+         (cond
+           ((fx= da db) (tiny-xor-tiny! a (fx+ ia 1) na b (fx+ ib 1) nb dst k))
+           ((fx< da db) (tiny-xor-tiny! a (fx+ ia 1) na b ib nb (i32-vec-set dst k da) (fx+ k 1)))
+           (t (tiny-xor-tiny! a ia na b (fx+ ib 1) nb (i32-vec-set dst k db) (fx+ k 1))))))
+      ((fx< ia na) (tiny-xor-tiny! a (fx+ ia 1) na b ib nb (i32-vec-set dst k (i32-vec-ref a ia)) (fx+ k 1)))
+      ((fx< ib nb) (tiny-xor-tiny! a ia na b (fx+ ib 1) nb (i32-vec-set dst k (i32-vec-ref b ib)) (fx+ k 1)))
+      (t (values dst k))))
+
+  ;; Two-pointer WP60 chunk symmetric difference emitting non-zero XOR words and popcount.
+  ;; @opt-hot
+  (def- wp60-xor-linear! ((ca i32-vec) (wa i64-vec) (ia i64) (na i64)
+                          (cb i32-vec) (wb i64-vec) (ib i64) (nb i64)
+                          (oc !i32-vec) (ow !i64-vec) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (cond
+      ((and (fx< ia na) (fx< ib nb))
+       (let ((a (i32-vec-ref ca ia)) (b (i32-vec-ref cb ib)))
+         (cond
+           ((fx= a b)
+            (let ((m (fxxor (i64-vec-ref wa ia) (i64-vec-ref wb ib))))
+              (if (fx= m 0)
+                (wp60-xor-linear! ca wa (fx+ ia 1) na cb wb (fx+ ib 1) nb oc ow k card)
+                (wp60-xor-linear! ca wa (fx+ ia 1) na cb wb (fx+ ib 1) nb
+                                  (i32-vec-set oc k a) (i64-vec-set ow k m)
+                                  (fx+ k 1) (fx+ card (i64-popcnt m))))))
+           ((fx< a b)
+            (let ((m (i64-vec-ref wa ia)))
+              (wp60-xor-linear! ca wa (fx+ ia 1) na cb wb ib nb
+                                (i32-vec-set oc k a) (i64-vec-set ow k m)
+                                (fx+ k 1) (fx+ card (i64-popcnt m)))))
+           (t
+            (let ((m (i64-vec-ref wb ib)))
+              (wp60-xor-linear! ca wa ia na cb wb (fx+ ib 1) nb
+                                (i32-vec-set oc k b) (i64-vec-set ow k m)
+                                (fx+ k 1) (fx+ card (i64-popcnt m))))))))
+      ((fx< ia na)
+       (let ((m (i64-vec-ref wa ia)))
+         (wp60-xor-linear! ca wa (fx+ ia 1) na cb wb ib nb
+                           (i32-vec-set oc k (i32-vec-ref ca ia)) (i64-vec-set ow k m)
+                           (fx+ k 1) (fx+ card (i64-popcnt m)))))
+      ((fx< ib nb)
+       (let ((m (i64-vec-ref wb ib)))
+         (wp60-xor-linear! ca wa ia na cb wb (fx+ ib 1) nb
+                           (i32-vec-set oc k (i32-vec-ref cb ib)) (i64-vec-set ow k m)
+                           (fx+ k 1) (fx+ card (i64-popcnt m)))))
+      (t (values oc ow k card))))
+
+  ;; Scatter-XOR WP60 chunks (cs, ws)[i..nc) into dense !i64-vec dst.
+  (def- dense-xor-wp60! ((dst !i64-vec) (cs i32-vec) (ws i64-vec) (i i64) (nc i64)) -> !i64-vec
+    (if (fx>= i nc)
+      dst
+      (let* ((c (i32-vec-ref cs i))
+             (nv (fxxor (i64-vec-ref dst c) (i64-vec-ref ws i))))
+        (dense-xor-wp60! (i64-vec-set dst c nv) cs ws (fx+ i 1) nc))))
+
+  ;; Scatter-XOR tiny docs[i..n) into dense !i64-vec dst.
+  (def- dense-xor-tiny! ((dst !i64-vec) (docs i32-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d))
+             (nv (fxxor (i64-vec-ref dst c) (fxshl 1 (mod60-m d c)))))
+        (dense-xor-tiny! (i64-vec-set dst c nv) docs (fx+ i 1) n))))
+
+  ;; Symmetric difference of WP60 (ca, wa)[0..na) and WP60 (cb, wb)[0..nb).
+  (def- xor-wp60-parts ((ca i32-vec) (wa i64-vec) (na i64) (cb i32-vec) (wb i64-vec) (nb i64)) -> PostingSet
+    (let ((cap (fx+ na nb)))
+      (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64))
+            (wp60-xor-linear! ca wa 0 na cb wb 0 nb (i32-vec-make cap 0) (i64-vec-make cap 0) 0 0)
+        (finalize-wp60 oc ow k card))))
+
+  ;; Symmetric difference of dense dw and sparse WP60 (cs, ws)[0..nc) without memory blowup.
+  (def- xor-dense-wp60 ((dw i64-vec) (cs i32-vec) (ws i64-vec) (nc i64)) -> PostingSet
+    (let* ((nw (i64-vec-len dw))
+           (max-sc (i32-vec-ref cs (fx- nc 1)))
+           (out-nw (imax nw (fx+ max-sc 1))))
+      (if (fx<= out-nw (fxshl (fx+ nw nc) 1))
+        (let* (((d0 !i64-vec) (dense-copy-4x! (i64-vec-make out-nw 0) dw 0 nw))
+               ((d1 !i64-vec) (dense-xor-wp60! d0 cs ws 0 nc)))
+          (finalize-dense-owned d1 out-nw))
+        (bind ((dc i32-vec) (dw2 i64-vec) (dn i64)) (dense-as-wp60-parts dw)
+          (xor-wp60-parts dc dw2 dn cs ws nc)))))
+
+  ;; Symmetric difference of dense dw and tiny docs without memory blowup.
+  (def- xor-dense-tiny ((dw i64-vec) (docs i32-vec)) -> PostingSet
+    (let* ((nw (i64-vec-len dw))
+           (n (i32-vec-len docs))
+           (max-tc (div60-m (i32-vec-ref docs (fx- n 1))))
+           (out-nw (imax nw (fx+ max-tc 1))))
+      (if (fx<= out-nw (fxshl (fx+ nw n) 1))
+        (let* (((d0 !i64-vec) (dense-copy-4x! (i64-vec-make out-nw 0) dw 0 nw))
+               ((d1 !i64-vec) (dense-xor-tiny! d0 docs 0 n)))
+          (finalize-dense-owned d1 out-nw))
+        (bind ((tc i32-vec) (tw i64-vec) (tn i64)) (tiny-to-wp60-parts docs)
+          (bind ((dc i32-vec) (dw2 i64-vec) (dn i64)) (dense-as-wp60-parts dw)
+            (xor-wp60-parts dc dw2 dn tc tw tn))))))
+
+  ;; Exact adaptive symmetric difference (a XOR b).
+  (def posting-set-xor ((a PostingSet) (b PostingSet)) -> PostingSet
+    (match a
+      ((PsEmpty) b)
+      ((PsTiny da)
+       (let ((na (i32-vec-len da)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db)
+            (let ((nb (i32-vec-len db)))
+              (bind ((dst i32-vec) (k i64))
+                    (tiny-xor-tiny! da 0 na db 0 nb (i32-vec-make (fx+ na nb) 0) 0)
+                (if (fx<= k 32)
+                  (finish-tiny dst k)
+                  (posting-set-from-sorted-i32 (vec-sub dst 0 k))))))
+           ((PsWp60 cb wb _)
+            (bind ((ca i32-vec) (wa i64-vec) (nc i64)) (tiny-to-wp60-parts da)
+              (xor-wp60-parts ca wa nc cb wb (i32-vec-len cb))))
+           ((PsDense wb _) (xor-dense-tiny wb da)))))
+      ((PsWp60 ca wa _)
+       (let ((na (i32-vec-len ca)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db)
+            (bind ((cb i32-vec) (wb i64-vec) (nb i64)) (tiny-to-wp60-parts db)
+              (xor-wp60-parts ca wa na cb wb nb)))
+           ((PsWp60 cb wb _) (xor-wp60-parts ca wa na cb wb (i32-vec-len cb)))
+           ((PsDense wb _) (xor-dense-wp60 wb ca wa na)))))
+      ((PsDense wa _)
+       (let ((na (i64-vec-len wa)))
+         (match b
+           ((PsEmpty) a)
+           ((PsTiny db) (xor-dense-tiny wa db))
+           ((PsWp60 cb wb _) (xor-dense-wp60 wa cb wb (i32-vec-len cb)))
+           ((PsDense wb _)
+            (let* ((nb (i64-vec-len wb))
+                   (nmin (imin na nb))
+                   (nmax (imax na nb))
+                   ((out0 !i64-vec) (dense-xor-4x! (i64-vec-make nmax 0) wa wb 0 nmin))
+                   ((out1 !i64-vec) (if (fx> na nb)
+                                      (dense-copy-4x! out0 wa nmin na)
+                                      (dense-copy-4x! out0 wb nmin nb))))
+              (finalize-dense-owned out1 nmax))))))))
+
+  ;; ==========================================================================
+  ;; 6. Reusable Affine !i64-vec Scratch-Slab Kernels (for posting_query)
+  ;; ==========================================================================
+
+  ;; Zero words slab[off + i .. off + n) in place (4x-unrolled).
+  ;; @opt-hot
+  (def- slab-zero-loop! ((slab !i64-vec) (off i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((p (fx+ off i))
+              ((s1 !i64-vec) (i64-vec-set slab p 0))
+              ((s2 !i64-vec) (i64-vec-set s1 (fx+ p 1) 0))
+              ((s3 !i64-vec) (i64-vec-set s2 (fx+ p 2) 0)))
+         (slab-zero-loop! (i64-vec-set s3 (fx+ p 3) 0) off (fx+ i 4) n)))
+      ((fx< i n) (slab-zero-loop! (i64-vec-set slab (fx+ off i) 0) off (fx+ i 1) n))
+      (t slab)))
+
+  ;; Zero stride words at slab[off .. off + stride).
+  (def slab-zero! ((slab !i64-vec) (off i64) (stride i64)) -> !i64-vec
+    (slab-zero-loop! slab off 0 stride))
+
+  ;; Fill slab[off + i .. off + n) with MASK60 in place (4x-unrolled).
+  ;; @opt-hot
+  (def- slab-fill-loop! ((slab !i64-vec) (off i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((m (mask60-m)) (p (fx+ off i))
+              ((s1 !i64-vec) (i64-vec-set slab p m))
+              ((s2 !i64-vec) (i64-vec-set s1 (fx+ p 1) m))
+              ((s3 !i64-vec) (i64-vec-set s2 (fx+ p 2) m)))
+         (slab-fill-loop! (i64-vec-set s3 (fx+ p 3) m) off (fx+ i 4) n)))
+      ((fx< i n) (slab-fill-loop! (i64-vec-set slab (fx+ off i) (mask60-m)) off (fx+ i 1) n))
+      (t slab)))
+
+  ;; Fill slab[off .. off + stride) with all-ones universe bits (masking last word by tail-mask).
+  (def slab-fill-all! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64)) -> !i64-vec
+    (if (fx<= stride 0)
+      slab
+      (let (((s1 !i64-vec) (slab-fill-loop! slab off 0 (fx- stride 1))))
+        (i64-vec-set s1 (fx+ off (fx- stride 1)) tail-mask))))
+
+  ;; Invert 60-bit words slab[off + i .. off + n) in place (4x-unrolled).
+  ;; @opt-hot
+  (def- slab-not-loop! ((slab !i64-vec) (off i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((m (mask60-m)) (p0 (fx+ off i)) (p1 (fx+ p0 1)) (p2 (fx+ p0 2)) (p3 (fx+ p0 3))
+              (w0 (fxxor m (i64-vec-ref slab p0)))
+              (w1 (fxxor m (i64-vec-ref slab p1)))
+              (w2 (fxxor m (i64-vec-ref slab p2)))
+              (w3 (fxxor m (i64-vec-ref slab p3)))
+              ((s1 !i64-vec) (i64-vec-set slab p0 w0))
+              ((s2 !i64-vec) (i64-vec-set s1 p1 w1))
+              ((s3 !i64-vec) (i64-vec-set s2 p2 w2)))
+         (slab-not-loop! (i64-vec-set s3 p3 w3) off (fx+ i 4) n)))
+      ((fx< i n)
+       (let* ((p (fx+ off i))
+              (nv (fxxor (mask60-m) (i64-vec-ref slab p))))
+         (slab-not-loop! (i64-vec-set slab p nv) off (fx+ i 1) n)))
+      (t slab)))
+
+  ;; Complement slab[off .. off + stride) in place and clip last word to tail-mask.
+  (def slab-not! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64)) -> !i64-vec
+    (if (fx<= stride 0)
+      slab
+      (let* (((s1 !i64-vec) (slab-not-loop! slab off 0 stride))
+             (lp (fx+ off (fx- stride 1)))
+             (lv (fxand (i64-vec-ref s1 lp) tail-mask)))
+        (i64-vec-set s1 lp lv))))
+
+  ;; In-place 4x-unrolled slab AND: slab[aoff + i] &= slab[boff + i] over [0..n).
+  ;; @opt-hot
+  (def- slab-and-loop! ((slab !i64-vec) (aoff i64) (boff i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a0 (fx+ aoff i)) (b0 (fx+ boff i))
+              (w0 (u64-and (u64 (i64-vec-ref slab a0)) (u64 (i64-vec-ref slab b0))))
+              (w1 (u64-and (u64 (i64-vec-ref slab (fx+ a0 1))) (u64 (i64-vec-ref slab (fx+ b0 1)))))
+              (w2 (u64-and (u64 (i64-vec-ref slab (fx+ a0 2))) (u64 (i64-vec-ref slab (fx+ b0 2)))))
+              (w3 (u64-and (u64 (i64-vec-ref slab (fx+ a0 3))) (u64 (i64-vec-ref slab (fx+ b0 3)))))
+              ((s1 !i64-vec) (i64-vec-set slab a0 (u64->i64 w0)))
+              ((s2 !i64-vec) (i64-vec-set s1 (fx+ a0 1) (u64->i64 w1)))
+              ((s3 !i64-vec) (i64-vec-set s2 (fx+ a0 2) (u64->i64 w2))))
+         (slab-and-loop! (i64-vec-set s3 (fx+ a0 3) (u64->i64 w3)) aoff boff (fx+ i 4) n)))
+      ((fx< i n)
+       (let* ((ap (fx+ aoff i))
+              (nv (u64-and (u64 (i64-vec-ref slab ap)) (u64 (i64-vec-ref slab (fx+ boff i))))))
+         (slab-and-loop! (i64-vec-set slab ap (u64->i64 nv)) aoff boff (fx+ i 1) n)))
+      (t slab)))
+
+  ;; In-place 4x-unrolled slab AND over stride words.
+  (def slab-and-4x! ((slab !i64-vec) (aoff i64) (boff i64) (stride i64)) -> !i64-vec
+    (slab-and-loop! slab aoff boff 0 stride))
+
+  ;; In-place 4x-unrolled slab OR: slab[aoff + i] |= slab[boff + i] over [0..n).
+  ;; @opt-hot
+  (def- slab-or-loop! ((slab !i64-vec) (aoff i64) (boff i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a0 (fx+ aoff i)) (b0 (fx+ boff i))
+              (w0 (u64-or (u64 (i64-vec-ref slab a0)) (u64 (i64-vec-ref slab b0))))
+              (w1 (u64-or (u64 (i64-vec-ref slab (fx+ a0 1))) (u64 (i64-vec-ref slab (fx+ b0 1)))))
+              (w2 (u64-or (u64 (i64-vec-ref slab (fx+ a0 2))) (u64 (i64-vec-ref slab (fx+ b0 2)))))
+              (w3 (u64-or (u64 (i64-vec-ref slab (fx+ a0 3))) (u64 (i64-vec-ref slab (fx+ b0 3)))))
+              ((s1 !i64-vec) (i64-vec-set slab a0 (u64->i64 w0)))
+              ((s2 !i64-vec) (i64-vec-set s1 (fx+ a0 1) (u64->i64 w1)))
+              ((s3 !i64-vec) (i64-vec-set s2 (fx+ a0 2) (u64->i64 w2))))
+         (slab-or-loop! (i64-vec-set s3 (fx+ a0 3) (u64->i64 w3)) aoff boff (fx+ i 4) n)))
+      ((fx< i n)
+       (let* ((ap (fx+ aoff i))
+              (nv (u64-or (u64 (i64-vec-ref slab ap)) (u64 (i64-vec-ref slab (fx+ boff i))))))
+         (slab-or-loop! (i64-vec-set slab ap (u64->i64 nv)) aoff boff (fx+ i 1) n)))
+      (t slab)))
+
+  ;; In-place 4x-unrolled slab OR over stride words.
+  (def slab-or-4x! ((slab !i64-vec) (aoff i64) (boff i64) (stride i64)) -> !i64-vec
+    (slab-or-loop! slab aoff boff 0 stride))
+
+  ;; In-place 4x-unrolled slab ANDNOT: slab[aoff + i] &= ~slab[boff + i] over [0..n).
+  ;; @opt-hot
+  (def- slab-andnot-loop! ((slab !i64-vec) (aoff i64) (boff i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((m (u64 (mask60-m))) (a0 (fx+ aoff i)) (b0 (fx+ boff i))
+              (w0 (u64-and (u64 (i64-vec-ref slab a0)) (u64-xor m (u64 (i64-vec-ref slab b0)))))
+              (w1 (u64-and (u64 (i64-vec-ref slab (fx+ a0 1))) (u64-xor m (u64 (i64-vec-ref slab (fx+ b0 1))))))
+              (w2 (u64-and (u64 (i64-vec-ref slab (fx+ a0 2))) (u64-xor m (u64 (i64-vec-ref slab (fx+ b0 2))))))
+              (w3 (u64-and (u64 (i64-vec-ref slab (fx+ a0 3))) (u64-xor m (u64 (i64-vec-ref slab (fx+ b0 3))))))
+              ((s1 !i64-vec) (i64-vec-set slab a0 (u64->i64 w0)))
+              ((s2 !i64-vec) (i64-vec-set s1 (fx+ a0 1) (u64->i64 w1)))
+              ((s3 !i64-vec) (i64-vec-set s2 (fx+ a0 2) (u64->i64 w2))))
+         (slab-andnot-loop! (i64-vec-set s3 (fx+ a0 3) (u64->i64 w3)) aoff boff (fx+ i 4) n)))
+      ((fx< i n)
+       (let* ((ap (fx+ aoff i))
+              (nv (u64-and (u64 (i64-vec-ref slab ap)) (u64-xor (u64 (mask60-m)) (u64 (i64-vec-ref slab (fx+ boff i)))))))
+         (slab-andnot-loop! (i64-vec-set slab ap (u64->i64 nv)) aoff boff (fx+ i 1) n)))
+      (t slab)))
+
+  ;; In-place 4x-unrolled slab ANDNOT over stride words.
+  (def slab-andnot-4x! ((slab !i64-vec) (aoff i64) (boff i64) (stride i64)) -> !i64-vec
+    (slab-andnot-loop! slab aoff boff 0 stride))
+
+  ;; In-place 4x-unrolled reversed slab ANDNOT: slab[aoff + i] = slab[boff + i] & ~slab[aoff + i].
+  ;; @opt-hot
+  (def- slab-andnot-rev-loop! ((slab !i64-vec) (aoff i64) (boff i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((m (mask60-m)) (a0 (fx+ aoff i)) (b0 (fx+ boff i))
+              (w0 (fxand (i64-vec-ref slab b0) (fxxor m (i64-vec-ref slab a0))))
+              (w1 (fxand (i64-vec-ref slab (fx+ b0 1)) (fxxor m (i64-vec-ref slab (fx+ a0 1)))))
+              (w2 (fxand (i64-vec-ref slab (fx+ b0 2)) (fxxor m (i64-vec-ref slab (fx+ a0 2)))))
+              (w3 (fxand (i64-vec-ref slab (fx+ b0 3)) (fxxor m (i64-vec-ref slab (fx+ a0 3)))))
+              ((s1 !i64-vec) (i64-vec-set slab a0 w0))
+              ((s2 !i64-vec) (i64-vec-set s1 (fx+ a0 1) w1))
+              ((s3 !i64-vec) (i64-vec-set s2 (fx+ a0 2) w2)))
+         (slab-andnot-rev-loop! (i64-vec-set s3 (fx+ a0 3) w3) aoff boff (fx+ i 4) n)))
+      ((fx< i n)
+       (let* ((ap (fx+ aoff i))
+              (nv (fxand (i64-vec-ref slab (fx+ boff i)) (fxxor (mask60-m) (i64-vec-ref slab ap)))))
+         (slab-andnot-rev-loop! (i64-vec-set slab ap nv) aoff boff (fx+ i 1) n)))
+      (t slab)))
+
+  ;; In-place 4x-unrolled reversed slab ANDNOT over stride words.
+  (def slab-andnot-rev-4x! ((slab !i64-vec) (aoff i64) (boff i64) (stride i64)) -> !i64-vec
+    (slab-andnot-rev-loop! slab aoff boff 0 stride))
+
+  ;; Scatter-OR tiny docs[i..n) into slab[off .. off + stride).
+  (def- slab-or-tiny-loop! ((slab !i64-vec) (off i64) (stride i64) (docs i32-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      slab
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d)))
+        (if (fx>= c stride)
+          slab
+          (let* ((p (fx+ off c))
+                 (nv (fxor (i64-vec-ref slab p) (fxshl 1 (mod60-m d c)))))
+            (slab-or-tiny-loop! (i64-vec-set slab p nv) off stride docs (fx+ i 1) n))))))
+
+  ;; Scatter-OR WP60 (cs, ws)[i..nc) into slab[off .. off + stride).
+  (def- slab-or-wp60-loop! ((slab !i64-vec) (off i64) (stride i64) (cs i32-vec) (ws i64-vec) (i i64) (nc i64)) -> !i64-vec
+    (if (fx>= i nc)
+      slab
+      (let ((c (i32-vec-ref cs i)))
+        (if (fx>= c stride)
+          slab
+          (let* ((p (fx+ off c))
+                 (nv (fxor (i64-vec-ref slab p) (i64-vec-ref ws i))))
+            (slab-or-wp60-loop! (i64-vec-set slab p nv) off stride cs ws (fx+ i 1) nc))))))
+
+  ;; OR dense ws[0..n) into slab[off .. off + n) in place.
+  (def- slab-or-dense-loop! ((slab !i64-vec) (off i64) (ws i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      slab
+      (let* ((p (fx+ off i))
+             (nv (fxor (i64-vec-ref slab p) (i64-vec-ref ws i))))
+        (slab-or-dense-loop! (i64-vec-set slab p nv) off ws (fx+ i 1) n))))
+
+  ;; AND dense ws[0..n) into slab[off .. off + n) in place.
+  (def- slab-and-dense-loop! ((slab !i64-vec) (off i64) (ws i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      slab
+      (let* ((p (fx+ off i))
+             (nv (fxand (i64-vec-ref slab p) (i64-vec-ref ws i))))
+        (slab-and-dense-loop! (i64-vec-set slab p nv) off ws (fx+ i 1) n))))
+
+  ;; ANDNOT dense ws[0..n) into slab[off .. off + n) in place.
+  (def- slab-andnot-dense-loop! ((slab !i64-vec) (off i64) (ws i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      slab
+      (let* ((p (fx+ off i))
+             (nv (fxand (i64-vec-ref slab p) (fxxor (mask60-m) (i64-vec-ref ws i)))))
+        (slab-andnot-dense-loop! (i64-vec-set slab p nv) off ws (fx+ i 1) n))))
+
+  ;; Reversed ANDNOT dense ws[0..n) into slab[off .. off + n): slab[p] = ws[i] & ~slab[p].
+  (def- slab-andnot-rev-dense-loop! ((slab !i64-vec) (off i64) (ws i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      slab
+      (let* ((p (fx+ off i))
+             (nv (fxand (i64-vec-ref ws i) (fxxor (mask60-m) (i64-vec-ref slab p)))))
+        (slab-andnot-rev-dense-loop! (i64-vec-set slab p nv) off ws (fx+ i 1) n))))
+
+  ;; Clear bits from tiny docs[i..n) in slab[off .. off + stride).
+  (def- slab-andnot-tiny-loop! ((slab !i64-vec) (off i64) (stride i64) (docs i32-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      slab
+      (let* ((d (i32-vec-ref docs i))
+             (c (div60-m d)))
+        (if (fx>= c stride)
+          slab
+          (let* ((p (fx+ off c))
+                 (nv (fxand (i64-vec-ref slab p) (fxxor (mask60-m) (fxshl 1 (mod60-m d c))))))
+            (slab-andnot-tiny-loop! (i64-vec-set slab p nv) off stride docs (fx+ i 1) n))))))
+
+  ;; Clear bits from WP60 (cs, ws)[i..nc) in slab[off .. off + stride).
+  (def- slab-andnot-wp60-loop! ((slab !i64-vec) (off i64) (stride i64) (cs i32-vec) (ws i64-vec) (i i64) (nc i64)) -> !i64-vec
+    (if (fx>= i nc)
+      slab
+      (let ((c (i32-vec-ref cs i)))
+        (if (fx>= c stride)
+          slab
+          (let* ((p (fx+ off c))
+                 (nv (fxand (i64-vec-ref slab p) (fxxor (mask60-m) (i64-vec-ref ws i)))))
+            (slab-andnot-wp60-loop! (i64-vec-set slab p nv) off stride cs ws (fx+ i 1) nc))))))
+
+  ;; Stream AND with sparse WP60 (cs, ws)[0..nc) into slab[off .. off + stride), zeroing unmentioned words.
+  (def- slab-and-wp60-loop! ((slab !i64-vec) (off i64) (stride i64)
+                             (cs i32-vec) (ws i64-vec) (ci i64) (nc i64) (widx i64)) -> !i64-vec
+    (cond
+      ((fx>= widx stride) slab)
+      ((fx>= ci nc) (slab-zero-loop! slab off widx stride))
+      (t
+       (let ((tc (i32-vec-ref cs ci)))
+         (cond
+           ((fx>= tc stride) (slab-zero-loop! slab off widx stride))
+           ((fx< widx tc)
+            (slab-and-wp60-loop! (slab-zero-loop! slab off widx tc) off stride cs ws ci nc tc))
+           (t
+            (let* ((p (fx+ off tc))
+                   (nv (fxand (i64-vec-ref slab p) (i64-vec-ref ws ci))))
+              (slab-and-wp60-loop! (i64-vec-set slab p nv) off stride cs ws (fx+ ci 1) nc (fx+ tc 1)))))))))
+
+  ;; Stream reversed ANDNOT (ps & ~slab) for sparse WP60 (cs, ws)[0..nc) into slab[off .. off + stride).
+  (def- slab-andnot-rev-wp60-loop! ((slab !i64-vec) (off i64) (stride i64)
+                                    (cs i32-vec) (ws i64-vec) (ci i64) (nc i64) (widx i64)) -> !i64-vec
+    (cond
+      ((fx>= widx stride) slab)
+      ((fx>= ci nc) (slab-zero-loop! slab off widx stride))
+      (t
+       (let ((tc (i32-vec-ref cs ci)))
+         (cond
+           ((fx>= tc stride) (slab-zero-loop! slab off widx stride))
+           ((fx< widx tc)
+            (slab-andnot-rev-wp60-loop! (slab-zero-loop! slab off widx tc) off stride cs ws ci nc tc))
+           (t
+            (let* ((p (fx+ off tc))
+                   (nv (fxand (i64-vec-ref ws ci) (fxxor (mask60-m) (i64-vec-ref slab p)))))
+              (slab-andnot-rev-wp60-loop! (i64-vec-set slab p nv) off stride cs ws (fx+ ci 1) nc (fx+ tc 1)))))))))
+
+  ;; Clip the final word slab[off + stride - 1] with tail-mask (unboxed u64).
+  (def- slab-clip-tail! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64)) -> !i64-vec
+    (if (fx<= stride 0)
+      slab
+      (let* ((lp (fx+ off (fx- stride 1)))
+             (nv (u64->i64 (u64-and (i64-vec-ref slab lp) tail-mask))))
+        (i64-vec-set slab lp nv))))
+
+  ;; Load PostingSet ps into slab[off .. off + stride) clipped to tail-mask.
+  (def slab-load-ps! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64) (ps PostingSet)) -> !i64-vec
+    (match ps
+      ((PsEmpty) (slab-zero! slab off stride))
+      ((PsTiny docs)
+       (let (((s1 !i64-vec) (slab-zero! slab off stride)))
+         (slab-clip-tail! (slab-or-tiny-loop! s1 off stride docs 0 (i32-vec-len docs)) off stride tail-mask)))
+      ((PsWp60 cs ws _)
+       (let (((s1 !i64-vec) (slab-zero! slab off stride)))
+         (slab-clip-tail! (slab-or-wp60-loop! s1 off stride cs ws 0 (i32-vec-len cs)) off stride tail-mask)))
+      ((PsDense ws _)
+       (let* ((nw (imin stride (i64-vec-len ws)))
+              ((s1 !i64-vec) (copy-slice-i64! slab off ws 0 0 nw))
+              ((s2 !i64-vec) (if (fx< nw stride) (slab-zero-loop! s1 off nw stride) s1)))
+         (slab-clip-tail! s2 off stride tail-mask)))))
+
+  ;; Stream AND of slab[off .. off + stride) with leaf PostingSet ps in place (0 extra scratch slots).
+  (def slab-and-ps! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64) (ps PostingSet)) -> !i64-vec
+    (match ps
+      ((PsEmpty) (slab-zero! slab off stride))
+      ((PsTiny docs)
+       (bind ((cs i32-vec) (ws i64-vec) (nc i64)) (tiny-to-wp60-parts docs)
+         (slab-clip-tail! (slab-and-wp60-loop! slab off stride cs ws 0 nc 0) off stride tail-mask)))
+      ((PsWp60 cs ws _)
+       (slab-clip-tail! (slab-and-wp60-loop! slab off stride cs ws 0 (i32-vec-len cs) 0) off stride tail-mask))
+      ((PsDense ws _)
+       (let* ((nw (imin stride (i64-vec-len ws)))
+              ((s1 !i64-vec) (slab-and-dense-loop! slab off ws 0 nw))
+              ((s2 !i64-vec) (if (fx< nw stride) (slab-zero-loop! s1 off nw stride) s1)))
+         (slab-clip-tail! s2 off stride tail-mask)))))
+
+  ;; Stream OR of slab[off .. off + stride) with leaf PostingSet ps in place (0 extra scratch slots).
+  (def slab-or-ps! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64) (ps PostingSet)) -> !i64-vec
+    (match ps
+      ((PsEmpty) slab)
+      ((PsTiny docs)
+       (slab-clip-tail! (slab-or-tiny-loop! slab off stride docs 0 (i32-vec-len docs)) off stride tail-mask))
+      ((PsWp60 cs ws _)
+       (slab-clip-tail! (slab-or-wp60-loop! slab off stride cs ws 0 (i32-vec-len cs)) off stride tail-mask))
+      ((PsDense ws _)
+       (let ((nw (imin stride (i64-vec-len ws))))
+         (slab-clip-tail! (slab-or-dense-loop! slab off ws 0 nw) off stride tail-mask)))))
+
+  ;; Stream OR with complemented WP60 (cs, ws)[0..nc) into slab[off .. off + stride), filling gaps with MASK60.
+  ;; @opt-hot
+  (def- slab-or-not-wp60-loop! ((slab !i64-vec) (off i64) (stride i64)
+                                (cs i32-vec) (ws i64-vec) (ci i64) (nc i64) (widx i64)) -> !i64-vec
+    (cond
+      ((fx>= widx stride) slab)
+      ((fx>= ci nc) (slab-fill-loop! slab off widx stride))
+      (t
+       (let ((tc (i32-vec-ref cs ci)))
+         (cond
+           ((fx>= tc stride) (slab-fill-loop! slab off widx stride))
+           ((fx< widx tc)
+            (slab-or-not-wp60-loop! (slab-fill-loop! slab off widx tc) off stride cs ws ci nc tc))
+           (t
+            (let* ((p (fx+ off tc))
+                   (nv (u64->i64 (u64-or (i64-vec-ref slab p) (u64-xor (mask60-m) (i64-vec-ref ws ci))))))
+              (slab-or-not-wp60-loop! (i64-vec-set slab p nv) off stride cs ws (fx+ ci 1) nc (fx+ tc 1)))))))))
+
+  ;; Stream OR with complemented dense ws[0..n) into slab[off .. off + n) in place.
+  ;; @opt-hot
+  (def- slab-or-not-dense-loop! ((slab !i64-vec) (off i64) (ws i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      slab
+      (let* ((p (fx+ off i))
+             (nv (u64->i64 (u64-or (i64-vec-ref slab p) (u64-xor (mask60-m) (i64-vec-ref ws i))))))
+        (slab-or-not-dense-loop! (i64-vec-set slab p nv) off ws (fx+ i 1) n))))
+
+  ;; Stream OR of slab[off .. off + stride) with complemented leaf (~ps) in place (0 extra scratch slots).
+  ;; @opt-hot
+  (def slab-or-not-ps! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64) (ps PostingSet)) -> !i64-vec
+    (match ps
+      ((PsEmpty) (slab-fill-all! slab off stride tail-mask))
+      ((PsTiny docs)
+       (bind ((cs i32-vec) (ws i64-vec) (nc i64)) (tiny-to-wp60-parts docs)
+         (slab-clip-tail! (slab-or-not-wp60-loop! slab off stride cs ws 0 nc 0) off stride tail-mask)))
+      ((PsWp60 cs ws _)
+       (slab-clip-tail! (slab-or-not-wp60-loop! slab off stride cs ws 0 (i32-vec-len cs) 0) off stride tail-mask))
+      ((PsDense ws _)
+       (let* ((nw (imin stride (i64-vec-len ws)))
+              ((s1 !i64-vec) (slab-or-not-dense-loop! slab off ws 0 nw))
+              ((s2 !i64-vec) (if (fx< nw stride) (slab-fill-loop! s1 off nw stride) s1)))
+         (slab-clip-tail! s2 off stride tail-mask)))))
+
+  ;; Stream ANDNOT (slab & ~ps) in place (0 extra scratch slots).
+  (def slab-andnot-ps! ((slab !i64-vec) (off i64) (stride i64) (ps PostingSet)) -> !i64-vec
+    (match ps
+      ((PsEmpty) slab)
+      ((PsTiny docs) (slab-andnot-tiny-loop! slab off stride docs 0 (i32-vec-len docs)))
+      ((PsWp60 cs ws _) (slab-andnot-wp60-loop! slab off stride cs ws 0 (i32-vec-len cs)))
+      ((PsDense ws _) (slab-andnot-dense-loop! slab off ws 0 (imin stride (i64-vec-len ws))))))
+
+  ;; Stream reversed ANDNOT (ps & ~slab) into slab in place (0 extra scratch slots).
+  (def slab-andnot-rev-ps! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64) (ps PostingSet)) -> !i64-vec
+    (match ps
+      ((PsEmpty) (slab-zero! slab off stride))
+      ((PsTiny docs)
+       (bind ((cs i32-vec) (ws i64-vec) (nc i64)) (tiny-to-wp60-parts docs)
+         (slab-clip-tail! (slab-andnot-rev-wp60-loop! slab off stride cs ws 0 nc 0) off stride tail-mask)))
+      ((PsWp60 cs ws _)
+       (slab-clip-tail! (slab-andnot-rev-wp60-loop! slab off stride cs ws 0 (i32-vec-len cs) 0) off stride tail-mask))
+      ((PsDense ws _)
+       (let* ((nw (imin stride (i64-vec-len ws)))
+              ((s1 !i64-vec) (slab-andnot-rev-dense-loop! slab off ws 0 nw))
+              ((s2 !i64-vec) (if (fx< nw stride) (slab-zero-loop! s1 off nw stride) s1)))
+         (slab-clip-tail! s2 off stride tail-mask)))))
+
+  ;; Extract optimal adaptive PostingSet from borrowed slab slice [off .. off + stride).
+  (def slab-extract-ps ((slab &i64-vec) (off i64) (stride i64)) -> PostingSet
+    (finalize-dense-slice slab off stride)))
