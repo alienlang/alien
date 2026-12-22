@@ -270,7 +270,12 @@
 (def- mock-launcher! ((cc str) (tmp str) (rt-bin str)) -> str (!io !fs !fs-ro !exec)
   (let* ((cu (sh/path-join tmp "mock_libcuda.so")) (bl (sh/path-join tmp "mock_libcublas.so"))
          (log (sh/path-join tmp "mock_cuda.log")) (src (sh/path-join tmp "mock_launcher.c")) (bin (sh/path-join tmp "mock_launcher"))
-         (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" cu "ext/ml/mock_libcuda.c") ""))
+         (r1f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmp "--leaf" "mock_libcuda_fs") ""))
+         (r1 (if (fx= (at r1f 0) 0)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cu
+                                  "ext/ml/mock_libcuda.c" (sh/path-join tmp "mock_libcuda_fs.o")) "")
+               r1f))
          (r2f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                  "--out-dir" tmp "--leaf" "mock_libcublas_fs") ""))
          (r2 (if (fx= (at r2f 0) 0)

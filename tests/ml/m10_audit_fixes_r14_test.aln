@@ -1420,8 +1420,12 @@
 (def- test-r14-5-hstu-cuda-and-ub! ((tmpdir str) (cc str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((cuda-so (sh/path-join tmpdir "mock_libcuda.so"))
          (cublas-so (sh/path-join tmpdir "mock_libcublas.so"))
+         (_b1f (assert-eq "build mock_libcuda_fs.o" 0
+                 (at (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                        "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") "") 0)))
          (_b1 (assert-eq "build mock_libcuda.so" 0
-                (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" cuda-so "ext/ml/mock_libcuda.c") "") 0)))
+                (at (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cuda-so
+                                       "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o")) "") 0)))
          (_b2f (assert-eq "build mock_libcublas_fs.o" 0
                  (at (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                         "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") "") 0)))

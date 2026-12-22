@@ -80,11 +80,15 @@
 ;; Compiles one ext/ml C source into a shared object at out-path, raising on failure.
 (def- build-mock-so! ((src str) (out-path str)) -> str (!fs-ro !exec)
   (let* ((dir (sh/dirname out-path))
-         (extra (if (equal src "ext/ml/mock_libcublas.c")
+         (leaf (cond
+                 ((equal src "ext/ml/mock_libcublas.c") "mock_libcublas_fs")
+                 ((equal src "ext/ml/mock_libcuda.c") "mock_libcuda_fs")
+                 (t "")))
+         (extra (if (fx> (len leaf) 0)
                   (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                               "--out-dir" dir "--leaf" "mock_libcublas_fs") "")))
-                    (assert-true (cat "build mock_libcublas_fs.o: " (at rf 2)) (fx= (at rf 0) 0))
-                    (list (sh/path-join dir "mock_libcublas_fs.o")))
+                                               "--out-dir" dir "--leaf" leaf) "")))
+                    (assert-true (cat "build " leaf ".o: " (at rf 2)) (fx= (at rf 0) 0))
+                    (list (sh/path-join dir (cat leaf ".o"))))
                   nil))
          (r (sh/exec-cmd (append (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                        "-fPIC" "-shared" "-Iext/ml" "-o" out-path src) extra) "")))

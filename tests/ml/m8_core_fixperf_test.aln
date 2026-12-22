@@ -487,8 +487,13 @@
                    "  if (cuModuleUnload(m) != CUDA_SUCCESS) return 6;\n"
                    "  return 0;\n"
                    "}\n"))
+         (cu-fs-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
+         (rcu (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+         (_rcu (assert-eq (cat "build mock_libcuda_fs.o: " (at rcu 2)) 0 (at rcu 0)))
          (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror" probe-c "-o" probe-bin "-lm") "")))
+         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror"
+                                probe-c cu-fs-o "-o" probe-bin "-lm") "")))
     (assert-eq (cat "compile mock .entry probe: " (at cc 2)) 0 (at cc 0))
     (assert-eq "mock cuModuleGetFunction checks .entry names" 0 (at (sh/exec-cmd (list probe-bin) "") 0)))
   (assert-eq "ptx_emit sanitizes cp" "k_cp" (pe/sanitize-kernel-name "cp"))
@@ -498,7 +503,8 @@
          (abs-bin (let ((ap (sh/abs-path rt-bin))) (if (null ap) rt-bin ap)))
          (cuda-so (sh/path-join tmpdir "mock_libcuda_fixperf.so"))
          (r-cu (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-fPIC" "-shared" "-o" cuda-so "ext/ml/mock_libcuda.c" "-lm") ""))
+                                  "-fPIC" "-shared" "-Iext/ml" "-o" cuda-so "ext/ml/mock_libcuda.c"
+                                  (sh/path-join tmpdir "mock_libcuda_fs.o") "-lm") ""))
          (_c (assert-eq (cat "build mock libcuda: " (at r-cu 2)) 0 (at r-cu 0)))
          (launcher (build-env-launcher! tmpdir "rt_mock_cuda" abs-bin
                                         (cat "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
