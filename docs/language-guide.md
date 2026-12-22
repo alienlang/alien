@@ -8,9 +8,9 @@
 
 # Alien Language Guide
 
-[Docs Index](README.md) · [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md) · [Concurrency Guide](concurrency-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
+[Docs Index](README.md) · [Why Alien Is Fast](why-alien-is-fast.md) · [Concurrency Guide](concurrency-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Compiler Internals](internals.md)
 
-This guide covers the complete syntax, type system, uniqueness and arena model, module system, hygienic macros, concurrency primitives, and exact runtime semantics of **Alien**. For per-function signatures and capability tags, see the [API & Builtins Reference](api-reference.md). For a comprehensive survey of the compiler, runtime, full-stack, and engineering methodologies behind Alien's performance, see [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md).
+This guide covers the complete syntax, type system, uniqueness and arena model, module system, hygienic macros, concurrency primitives, and exact runtime semantics of **Alien**. For per-function signatures and capability tags, see the [API & Builtins Reference](api-reference.md). For a comprehensive survey of the compiler, runtime, full-stack, and engineering methodologies behind Alien's performance, see [Why Alien Is Fast](why-alien-is-fast.md).
 
 ## Table of Contents
 
@@ -102,7 +102,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 
 ## Overview & Core Principles
 
-Alien compiles pure S-expression ASTs directly across 10 targets spanning x86-64, AArch64, and WebAssembly (`wasm32`): standalone, static, zero-libc Linux ELF64 executables by default, relocatable ELF64 / Apple Silicon Mach-O 64 / Win64 COFF64 objects (with C-ABI FFI), final `.wasm` / WASI modules, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs ([Multi-Target Guide](MULTI-TARGET.md)).
+Alien compiles pure S-expression ASTs directly across 10 targets spanning x86-64, AArch64, and WebAssembly (`wasm32`): standalone, static, zero-libc Linux ELF64 executables by default, relocatable ELF64 / Apple Silicon Mach-O 64 / Win64 COFF64 objects (with C-ABI FFI), final `.wasm` / WASI modules, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs ([Multi-Target Guide](multi-target.md)).
 
 - **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with [12 type-directed polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
 - **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way [`pvec`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib) vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations)) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
@@ -260,7 +260,7 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 
 ### Functions, Local Bindings & Pipelines
 
-- **`(def name (params...) [-> ret] [!caps...] [contracts...] body...)`:** Top-level public function (pure by default). Direct calls of one with `f64` parameters or an `f64` return pass raw `f64` values through a dual entry, while external and first-class calls keep its guarded boxed entry ([AIR §7.2](AIR.md#72-entries-and-representations)).
+- **`(def name (params...) [-> ret] [!caps...] [contracts...] body...)`:** Top-level public function (pure by default). Direct calls of one with `f64` parameters or an `f64` return pass raw `f64` values through a dual entry, while external and first-class calls keep its guarded boxed entry ([AIR §7.2](air.md#72-entries-and-representations)).
 - **`(def- name (params...) [-> ret] [!caps...] [contracts...] body...)`:** Module-private / internal helper function; enables closed-world guard elision and the unboxed `f64` internal calling convention, plus inter-procedural BCE in `-O2`.
 - **`(let ((x e1) (y e2)) body...)`:** Parallel lexical bindings; duplicate names in one `let` are a compile error.
 - **`(let* ((x e1) (y e2)) body...)`:** Sequential lexical bindings; rebinding an earlier name in `let*` is legal.
@@ -2080,7 +2080,7 @@ The qualifier is static and erased before lowering: it costs nothing at run time
 - **Separate compilation**: XIF1 stubs carry the `&` types, objects publish `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` masks (binary `XAO8`), and the linker rejects a caller that relied on a borrow its callee no longer publishes (`Link error: cross-unit &borrow contract mismatch for <fn>`). A `&` parameter at index 60 or above is checked in its unit but not published, so a cross-unit caller consumes its argument.
 - **Pure `par-let` borrows**:
   - Top-level pure `par-let` branches may read outer `!T` owners and `&T` parameters in borrow positions (concurrent sibling reads, re-lending to `&T` helpers, dynamically nested `par-let` inside `&T` callees) while keeping `!T` owned for post-join FBIP updates (see [`examples/linear_vecn_par_demo.aln`](../examples/linear_vecn_par_demo.aln)).
-  - Returning, consuming/updating/storing, assigning, or capturing an outer `!T`/`&T` in a nested `lambda`/`future`/`spawn`/`pmap-vec`/`pfold`/lexically nested `par-let` fails statically; identical semantics hold under `--acr` (see [ACR structured parallelism](ACR.md#structured-parallelism-on-green-actors)).
+  - Returning, consuming/updating/storing, assigning, or capturing an outer `!T`/`&T` in a nested `lambda`/`future`/`spawn`/`pmap-vec`/`pfold`/lexically nested `par-let` fails statically; identical semantics hold under `--acr` (see [ACR structured parallelism](acr.md#structured-parallelism-on-green-actors)).
 - **Tools**: `alien-eval`, `alien-verify`, and `alien-lean` treat `(&T)` as its base type `T` (exact for value semantics); `alien-render` projects `&T` into idiomatic read-only views per target (Python `Sequence[T]`/`Mapping[K, V]`, TypeScript `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, Rust `&[T]`/`&HashMap<K, V>`/`&T` with call-site `&arg` and bare re-lending, C++20 `const T&`, Go/Erlang `&borrow` comments, Swift/Kotlin base types), while `compact` and `alien-fmt` keep `&` spellings verbatim.
 
 ### Scoped Pure Bump Arenas (`with-arena`)
@@ -2203,7 +2203,7 @@ When compiling to relocatable object files (`--out-obj`) or libraries (`--lib`),
 - Calling an `extern-c` binding or any `ffi-*` foreign-memory builtin (other than pure `ffi-null-ptr` / `ffi-ptr-null?`) requires the `!ffi` capability (bit 9 = `512`).
 - An `extern-c` binding cannot take the name of a function the unit defines, before or after it: a `def`, a struct, ADT or newtype helper, or a public standard library function such as `get-or` (`FFI error: extern-c binding get-or collides with a defined function`, raised by `--out-obj` builds and by `alien-eval`).
 - Exporting a pure `def` via `export-c` does not taint the target function with `!ffi`; Lean 4 (`--verify`) and native (`--verify-native`) contract proofs still apply to the pure Alien function.
-- Moving Alien heap values never cross the C boundary; v1 supports a closed scalar/pointer/string subset (`i64`, `u64`, `i32`, `u32`, `f64`, `f32`, `bool`, `c-ptr`, param-only `c-str`, and return-only `void`). See the **[Multi-Target & C-ABI Embedding Guide](MULTI-TARGET.md)** for full marshaling rules, lifecycle exports, and Linux/macOS/iOS workflows.
+- Moving Alien heap values never cross the C boundary; v1 supports a closed scalar/pointer/string subset (`i64`, `u64`, `i32`, `u32`, `f64`, `f32`, `bool`, `c-ptr`, param-only `c-str`, and return-only `void`). See the **[Multi-Target & C-ABI Embedding Guide](multi-target.md)** for full marshaling rules, lifecycle exports, and Linux/macOS/iOS workflows.
 
 ---
 
@@ -2395,7 +2395,7 @@ Alien separates **zero-capability deterministic data parallelism** from **explic
 
 ### Zero-Capability Pure Fork-Join (`par-let`, `pmap-vec`, `pfold`, `par-run`, `future`)
 
-These constructs require **no capability tags**; the compiler statically verifies that their worker expressions/functions are pure. With `--acr`, the same operations use [green actors](ACR.md#structured-parallelism-on-green-actors) instead of stock worker threads:
+These constructs require **no capability tags**; the compiler statically verifies that their worker expressions/functions are pure. With `--acr`, the same operations use [green actors](acr.md#structured-parallelism-on-green-actors) instead of stock worker threads:
 
 - **[`(par-let ((x e1) (y e2) ...) body...)`](api-reference.md#zero-capability-pure-concurrency)**: Pure structured fork-join supporting 2-level nested divide-and-conquer, affine `!T` unique bindings, and direct Lean 4 extraction (modeled as pure sequential `let` bindings).
 - **[`(pmap-vec f v)`](api-reference.md#zero-capability-pure-concurrency)**: Chunked pure parallel map over a vector `v`, returning a new vector.
@@ -2499,10 +2499,10 @@ Under `--acr`, blocking sockets and filesystem builtins never stall scheduler wo
 
 Alien ships with lean native OS-thread (`clone`) actors by default so CLI tools, scripts, and pure fork-join workloads pay zero scheduler or preemption overhead. For high-fanout servers, supervision trees, rapid actor churn, and preemptive fairness across tens to hundreds of thousands of actors, opt into **ACR (Alien Concurrent Runtime)** via `build/alien --acr` (or `--runtime=acr`, supporting both `--target x86-64-linux` and `--target aarch64-linux`):
 
-- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and [eligible actor-free x86-64 files](ACR.md#1-zero-stock-cost--repository-layout) passed to `--acr` can delegate to stock compilation unless `--no-actor-fastpath` is specified.
+- **Zero stock cost**: Default builds without `--acr` never invoke ACR codegen or runtime code, and [eligible actor-free x86-64 files](acr.md#1-zero-stock-cost--repository-layout) passed to `--acr` can delegate to stock compilation unless `--no-actor-fastpath` is specified.
 - **Lightweight green actors**: Each ACR actor uses a `16 KiB` initial nursery (`ALIEN_ACR_NURSERY_KB`) and a `256 KiB` guarded stack (`ALIEN_ACR_STACK_KB`), scheduled preemptively by reduction count (`ALIEN_ACR_BUDGET`, default 2000) with zero-syscall context switches (x86-64 `wrgsbase` / AArch64 `x28`), work-stealing with Dekker idle-worker wakeups, slab slot recycling, and pooled TC detachment.
 - **Supported I/O and fail-closed rejections**: TCP/UDP/Unix sockets and distributed TCP actor nodes (`node-listen`/`node-connect`) park non-blockingly on the reactor and dirty I/O pool. File and metadata operations, `read-line`, `sys-exec`, and `proc-*` also use the dirty I/O pool (with forced-exit subprocess cancellation). `--acr` rejects only `xa-jit-call`, `xa-jit-sandbox*`, and `mmap-file`.
-- **Next reading**: See the **[Concurrency Guide](concurrency-guide.md)** for full examples, benchmarks, and guidance on when to use (or skip) ACR, and the **[ACR Runtime Reference](ACR.md)** for internal architecture and tuning details.
+- **Next reading**: See the **[Concurrency Guide](concurrency-guide.md)** for full examples, benchmarks, and guidance on when to use (or skip) ACR, and the **[ACR Runtime Reference](acr.md)** for internal architecture and tuning details.
 
 ### Fresh `with-arena` Budget per Task
 
@@ -2516,7 +2516,7 @@ This holds across x86-64/AArch64 (AOT and JIT), `alien-eval`, and `alien-air-eva
 
 These guidelines reflect the conventions enforced across Alien's standard library, native tools, and scripts.
 
-- **Hot-Kernel Optimization Annotation (`;; @opt-hot`):** Place `;; @opt-hot` above a top-level `def`, `def-`, `defun`, or `defun-local` (or inside the direct body of a single-level `(module <m> ...)`) to target that function automatically under `-O2 --opt-notes` and `--fail-on-opt-fallback` (`0 B` binary overhead; ignored in ordinary builds). The scanner skips blank lines and intervening `;` comments to bind the next definition (keeping the marker adjacent is recommended style); nested `(module ...)`/`(impl ...)` targets or a dangling `;; @opt-hot` fail closed with exit code `1` (see [`docs/cli-and-tooling.md`](cli-and-tooling.md) and [`docs/ALIEN-OPT-NOTES-DESIGN.md`](ALIEN-OPT-NOTES-DESIGN.md)).
+- **Hot-Kernel Optimization Annotation (`;; @opt-hot`):** Place `;; @opt-hot` above a top-level `def`, `def-`, `defun`, or `defun-local` (or inside the direct body of a single-level `(module <m> ...)`) to target that function automatically under `-O2 --opt-notes` and `--fail-on-opt-fallback` (`0 B` binary overhead; ignored in ordinary builds). The scanner skips blank lines and intervening `;` comments to bind the next definition (keeping the marker adjacent is recommended style); nested `(module ...)`/`(impl ...)` targets or a dangling `;; @opt-hot` fail closed with exit code `1` (see [`docs/cli-and-tooling.md`](cli-and-tooling.md) and [`docs/designs/compiler/alien-opt-notes-design.md`](designs/compiler/alien-opt-notes-design.md)).
 
 - **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations, formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible for `-O2` CSE/DCE, parallelizable via [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency), and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
 - **Use Gradual Static Typing & Parameterized Containers**:
@@ -2637,7 +2637,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 Tail calls execute in constant stack space on both x86-64 and AArch64:
 - **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L825).
-- **Direct & raw-`f64` tail calls:** Direct tail calls (including mutual recursion) to known callees with matching `struct`, `data`/ADT, or `pvec` return types jump in O(1) stack. A `def-` returning raw unboxed `f64` ([AIR §7.2](AIR.md#72-entries-and-representations)) executes an indirect closure/`funcall`/`apply`/`dyn` tail call as an ordinary call that checks and unboxes the result (no tail-call loop passes through one).
+- **Direct & raw-`f64` tail calls:** Direct tail calls (including mutual recursion) to known callees with matching `struct`, `data`/ADT, or `pvec` return types jump in O(1) stack. A `def-` returning raw unboxed `f64` ([AIR §7.2](air.md#72-entries-and-representations)) executes an indirect closure/`funcall`/`apply`/`dyn` tail call as an ordinary call that checks and unboxes the result (no tail-call loop passes through one).
 - **Branching `fx+`/`fx*` TRMC at `-O2`:** This `-O2` optimization applies to eligible branching self-recursive functions, requiring (among other conditions, such as a single `"val"` return value, no exception handlers, arena scopes, stack allocas, or closure-self ops, and disabled under `--opt-size`/`--wasm-compact`) a single accumulator operator (`fx+` or `fx*`) across all matching return blocks, bounded CFG size (`<= 32` blocks and `<= 128` instructions), no tailcalls, provably-fixnum operands, and `>= 2` direct self-calls in the matching block. For eligible functions, the trailing self-call reuses the current frame via an accumulator loop while earlier self-calls still grow the stack, and this pass does not transform single-call linear recursion (`1` self-call in the block).
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:

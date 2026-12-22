@@ -1,6 +1,6 @@
 # AlienOS Networking v3 Comparative Benchmarks (`bench/os_net/`)
 
-Reproducible, apples-to-apples benchmark suite for AlienOS Networking v3 (`lib/os_net_*.aln`), implementing Sections 8.1 and 8.2 of [`docs/ALIEN-OS-NETWORKING-V3-DESIGN.md`](../../docs/ALIEN-OS-NETWORKING-V3-DESIGN.md).
+Reproducible, apples-to-apples benchmark suite for AlienOS Networking v3 (`lib/os_net_*.aln`), implementing Sections 8.1 and 8.2 of [`docs/designs/os/alien-os-networking-v3-design.md`](../../docs/designs/os/alien-os-networking-v3-design.md).
 
 <p align="center">
   <picture>

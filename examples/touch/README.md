@@ -10,7 +10,7 @@
 
 AlienTouch is an opt-in `touch` stack. It includes the checked mobile frontend, AMBC v1 bytecode emitter and verifier, C11 AOT emitter, direct native ARM64 AOT object emitter (`lib/touch/aot_arm64.aln`), deterministic VM/AOT runtime, transactional iOS and Android host adapters (including Wave 3 core AMEV/insets/deep-links and Android View Host), authenticated development reload, and reproducible test and benchmark drivers. It does not alter the default Alien compiler or embedded standard library.
 
-The dual-platform widget gallery (real iOS 26.2 + Android 15 screenshots from [`widget_gallery.aln`](widget_gallery.aln)), developer API reference, and protocol contracts live in [`docs/TOUCH.md`](../../docs/TOUCH.md). This page describes what can be reproduced from the current checkout.
+The dual-platform widget gallery (real iOS 26.2 + Android 15 screenshots from [`widget_gallery.aln`](widget_gallery.aln)), developer API reference, and protocol contracts live in [`docs/touch.md`](../../docs/touch.md). This page describes what can be reproduced from the current checkout.
 
 ## Unified mobile CLI
 
@@ -183,4 +183,4 @@ The consolidated suite certifies the following on a Linux host when its tools ar
 - Clang cross-compilation to iOS arm64 Mach-O objects and Android API 29 aarch64 PIC ELF objects.
 - Release builds with reload entrypoints absent from audited symbols.
 
-Linux-host headless runs alone do **not** certify physical device performance or hardware-specific lifecycle behavior. Real Apple Silicon Xcode/UIKit SDK linking and iOS 26.2 Simulator 60 FPS live captures (SF Symbols + `UIVisualEffectView`), as well as real Android 15 (SDK 35) NDK/Gradle APK builds and Emulator 60 FPS live captures (Material 3), are separately certified in [`docs/TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline`](../../docs/TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline). Cross-object success and desktop JNI success on Linux must still not be reported as physical device certification.
+Linux-host headless runs alone do **not** certify physical device performance or hardware-specific lifecycle behavior. Real Apple Silicon Xcode/UIKit SDK linking and iOS 26.2 Simulator 60 FPS live captures (SF Symbols + `UIVisualEffectView`), as well as real Android 15 (SDK 35) NDK/Gradle APK builds and Emulator 60 FPS live captures (Material 3), are separately certified in [`docs/touch.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline`](../../docs/touch.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline). Cross-object success and desktop JNI success on Linux must still not be reported as physical device certification.

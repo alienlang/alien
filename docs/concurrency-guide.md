@@ -1,6 +1,6 @@
 # Alien Concurrency Guide
 
-[Docs Index](README.md) · [Language Guide](language-guide.md) · [ACR Reference](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md)
+[Docs Index](README.md) · [Language Guide](language-guide.md) · [ACR Reference](acr.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md)
 
 This guide is the practical reference for writing concurrent, parallel, fault-tolerant, and networked programs in **Alien**, written for both human engineers and coding agents.
 
@@ -59,7 +59,7 @@ Default stock builds (`build/alien` without `--acr`) never invoke ACR codegen or
 
 These Linux x86-64 (`-O2`) measurements are generated from [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), not pass thresholds. All six arms and the shared HTTP client use the same 16 logical CPUs.
 
-See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and the [full ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for methodology and raw JSON.
+See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) and the [full ACR reference](acr.md#5-verification-results-and-head-to-head-benchmarks) for methodology and raw JSON.
 
 ### 6-Language Concurrency & HTTP/1.1 Head-to-Head (`W=4`, Zero External Deps)
 
@@ -139,14 +139,14 @@ The [protocol and scale scorecard](../bench/acr/proto_bench/README.md) verifies 
 - **500,000 live actors:** **399.69 ms** total (**2.00x** faster than Node.js, **2.18x** Go).
 - **500,000 live actors, peak memory:** **0.57 KiB/actor** (**2.45x** less than Node.js, **5.04x** Go).
 
-See the [ACR reference](ACR.md#5-verification-results-and-head-to-head-benchmarks) for stock OS-thread and Linux `io_uring` comparisons.
+See the [ACR reference](acr.md#5-verification-results-and-head-to-head-benchmarks) for stock OS-thread and Linux `io_uring` comparisons.
 
 ### Multicore Work-Stealing, `epoll` Reactor & Cross-Arch Gates
 
 - **Work stealing (`t09_work_stealing`):** Exercises CPU-bound workloads on 4 workers on both x86-64 and AArch64 QEMU.
 - **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`):** 64 IPv4 TCP clients, 16 Unix socket clients, a CPU ticker, 20 dirty file reads, and accept/read timeouts **PASS** on x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=2`, `-O1`).
 - **Verification gates:**
-  - x86-64 [`tests/acr/run-acr-tests.aln`](../tests/acr/run-acr-tests.aln): **656 configured top-level checks** (584 fixture matrix cells, 42 reactor/old-gen pool cells, 30 QoS/parity/rejection/scale checks; see [`docs/ACR.md`](ACR.md#test-gates-make-test-acr-make-test-acr-a64)).
+  - x86-64 [`tests/acr/run-acr-tests.aln`](../tests/acr/run-acr-tests.aln): **656 configured top-level checks** (584 fixture matrix cells, 42 reactor/old-gen pool cells, 30 QoS/parity/rejection/scale checks; see [`docs/acr.md`](acr.md#test-gates-make-test-acr-make-test-acr-a64)).
   - AArch64 [`tests/acr/run-acr-a64-tests.aln`](../tests/acr/run-acr-a64-tests.aln): **169 configured top-level checks** under QEMU.
 
 ---
@@ -167,7 +167,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 - Messages sent via `(send pid val)` are copied into the recipient's isolated heap, **except** immutable strings/binaries `>= 4 KB`, which are promoted once to off-heap atomic reference-counted `SHARED_BIN` buffers and shared across actors with zero copying.
 - **Zero-copy linear vector moves (`--acr`):**
   - Sending a uniquely owned `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local actor remaps its pages into the receiver's heap (tens of microseconds for 8 MiB on x86-64), leaving the sender's vector empty and rejecting later uses at compile time.
-  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), [`tests/acr/t44_acr_linear_send.aln`](../tests/acr/t44_acr_linear_send.aln)).
+  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), [`tests/acr/t44_acr_linear_send.aln`](../tests/acr/t44_acr_linear_send.aln)).
 - Closures are rejected in actor messages on every backend (both stock and ACR) to preserve strict heap isolation.
 - Local messages and `spawn` arguments obey the same 256-level nesting cap as remote TCP messages: a deeper value fails cleanly in the sender with a catchable `Unserializable message value`, so every receiver, down to a 256 KB ACR green-actor stack, can decode what it is sent.
 
@@ -209,7 +209,7 @@ On `wasm32-wasi` and `wasm32-web`, `pmap-vec`, `pfold`, `par-let`/`par-run`, and
 ### Structured Fork-Join: `par-let`, `pmap-vec`, `pfold`, `par-run`, `future`/`force`
 
 - **`(par-let ((x e1) (y e2) ...) body...)`:**
-  - Pure structured fork-join with 2-level divide-and-conquer, affine `!T` unique bindings, read-only borrows of outer `!T`/`&T` across sibling branches (keeping outer `!T` values owned for post-join FBIP under stock invariants I1..I7 in [AIR.md](AIR.md#par-let-read-only-borrow-runtime-contract-invariants-i1-to-i7)), and direct Lean 4 extraction.
+  - Pure structured fork-join with 2-level divide-and-conquer, affine `!T` unique bindings, read-only borrows of outer `!T`/`&T` across sibling branches (keeping outer `!T` values owned for post-join FBIP under stock invariants I1..I7 in [AIR.md](air.md#par-let-read-only-borrow-runtime-contract-invariants-i1-to-i7)), and direct Lean 4 extraction.
   - Returning a borrowed binding (B1), mutating/consuming an outer `!T` (B2), assigning outer globals (B3), or capturing borrows in nested `lambda`/`future`/`spawn`/`pmap-vec`/`pfold`/lexical `par-let` is rejected statically.
   - Under `--acr`, spawned branches read private deep copies while branch 1 reads in place (invariants A1..A4).
 - **`(pmap-vec f v)`:** Chunked pure parallel map over flat vector `v`.
@@ -230,7 +230,7 @@ On `wasm32-wasi` and `wasm32-web`, `pmap-vec`, `pfold`, `par-let`/`par-run`, and
       (list f35 f36 sum-sq mapped (force fut)))))
 ```
 
-Save as `pure_par.aln`. Both stock and Linux `--acr` ELF builds accept `--caps none` to enforce static capability isolation on the pure example (see [ACR CLI flags](ACR.md#4-cli-flags-and-runtime-configuration-knobs)):
+Save as `pure_par.aln`. Both stock and Linux `--acr` ELF builds accept `--caps none` to enforce static capability isolation on the pure example (see [ACR CLI flags](acr.md#4-cli-flags-and-runtime-configuration-knobs)):
 
 ```bash
 build/alien --file pure_par.aln --caps none --run main
@@ -743,7 +743,7 @@ See the [subprocess and stdin fixture](../tests/acr/t18_acr_proc_readline.aln) f
 - **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
 - **`--acr-coop`:** Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_qos.aln`](../lib/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
-- **`--no-actor-fastpath`:** Disable the [stock fast path](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files.
+- **`--no-actor-fastpath`:** Disable the [stock fast path](acr.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files.
 - **`--target <x86-64-linux\|aarch64-linux>`:** Target architecture (`x86-64-linux` default; full AArch64 E2E supported under `--acr`).
 - **`--lib-dir lib`:** Search root for `acr_supervisor`, `acr_net`, `acr_http`, `acr_tls`, `acr_ws`, and `acr_cluster` imports.
 
@@ -770,7 +770,7 @@ make bench-acr     # head-to-head ACR vs stock benchmark suite
 
 ### Runtime Environment Variables (`ALIEN_ACR_*`)
 
-Compiled ACR binaries read these core settings at subsystem init (see [ACR Reference: `ALIEN_ACR_*` runtime environment variables](ACR.md#alien_acr_-runtime-environment-variables) for all 29 documented knobs, including slab/TC cache, `io_uring`, simulation seeds, and QoS):
+Compiled ACR binaries read these core settings at subsystem init (see [ACR Reference: `ALIEN_ACR_*` runtime environment variables](acr.md#alien_acr_-runtime-environment-variables) for all 29 documented knobs, including slab/TC cache, `io_uring`, simulation seeds, and QoS):
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`

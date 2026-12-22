@@ -1047,25 +1047,24 @@
                (sdh-line-sprint-label-loop line (fx+ i 1) n))))))))
 
   ;; Returns t when doc-rel is any docs/*-GUIDE.md (except WRITING-STYLE-GUIDE.md) or one of the 14 other timeless user guides.
+  (def- sdh-str-in-p ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (sdh-str-in-p x (cdr xs)))))
+  ;; Every top-level canonical docs/*.md guide is timeless by default (except indexes/meta & historical internals/ml-engine guides).
   (def- sdh-timeless-guide-p ((doc-rel str)) -> bool
-    (or (and (s/starts-with doc-rel "docs/")
-             (s/ends-with doc-rel "-GUIDE.md")
-             (not (equal doc-rel "docs/WRITING-STYLE-GUIDE.md")))
-        (equal doc-rel "docs/CRYPTOGRAPHY.md")
-        (equal doc-rel "docs/TOUCH.md")
-        (equal doc-rel "docs/ACR.md")
-        (equal doc-rel "docs/MULTI-TARGET.md")
-        (equal doc-rel "docs/language-intro.md")
-        (equal doc-rel "docs/language-guide.md")
-        (equal doc-rel "docs/api-reference.md")
-        (equal doc-rel "docs/cli-and-tooling.md")
-        (equal doc-rel "docs/concurrency-guide.md")
-        (equal doc-rel "docs/benchmarks.md")
-        (equal doc-rel "docs/verification-and-security.md")
-        (equal doc-rel "docs/ALIEN-OS-API.md")
-        (equal doc-rel "docs/ALIEN-OS-BOOT.md")
-        (equal doc-rel "docs/ALIEN-OS-FORMAL.md")
-        (equal doc-rel "docs/ALIEN-OS-SMP-NET.md")))
+    (or (equal doc-rel "docs/designs/os/alien-os-smp-net.md")
+        (and (s/starts-with doc-rel "docs/") (s/ends-with doc-rel ".md")
+             (not (s/contains (sub doc-rel 5 (len doc-rel)) "/"))
+             (not (sdh-str-in-p doc-rel
+                    (list "docs/README.md" "docs/CHANGELOG.md" "docs/writing-style-guide.md"
+                          "docs/design-review.md" "docs/how-alien-is-built.md" "docs/tradeoff-framework.md"
+                          "docs/why-alien-is-fast.md" "docs/internals.md" "docs/air.md" "docs/alien-s.md"
+                          "docs/debug-info.md" "docs/security-showcase.md" "docs/translation-validation.md"
+                          "docs/verified-hardware-leaves.md" "docs/db-internals.md" "docs/dw-internals.md"
+                          "docs/ml-internals.md" "docs/mvc-internals.md" "docs/os-internals.md"
+                          "docs/touch-internals.md" "docs/web-internals.md" "docs/ml-audio-gpu.md"
+                          "docs/ml-diffusion.md" "docs/ml-embed.md" "docs/ml-fsm.md" "docs/ml-recsys.md"
+                          "docs/ml-serve.md" "docs/ml-vlm.md" "docs/touch-faq.md" "docs/touch-kit.md"
+                          "docs/touch-quickstart.md"))))))
 
   ;; Returns the first sprint/wave label in timeless doc prose outside code spans, link targets, bare URLs, and HTML tags.
   (def- sdh-line-sprint-label ((line str)) -> (? str)
@@ -2729,7 +2728,7 @@
                         (if (fx<= tot 0)
                           (list "[COMPILER-MOD-COUNT] Makefile: failed to parse COMPILER_MODULES")
                           (sdh-cmc-check-docs-loop root
-                            (list "README.md" "AGENTS.md" "docs/README.md" "docs/ACR.md"
+                            (list "README.md" "AGENTS.md" "docs/README.md" "docs/acr.md"
                                   "docs/cli-and-tooling.md" "docs/internals.md" "docs/language-intro.md")
                             tot core acr nil))))))))))))))
 
@@ -2979,10 +2978,10 @@
                 (cmap (car scanned))
                 (scan-errs (reverse (cdr scanned)))
                 (doc-errs (sdh-smc-check-docs-loop root
-                            (list "README.md" "docs/README.md" "docs/ML-GUIDE.md" "docs/ALIEN-DB-GUIDE.md"
-                                  "docs/ALIEN-DB-MOBILE-GUIDE.md" "docs/ALIEN-DW-GUIDE.md" "docs/ALIEN-WEB-GUIDE.md"
-                                  "docs/ALIEN-MVC-GUIDE.md" "docs/ALIEN-BROWSER-GUIDE.md" "docs/TOUCH.md"
-                                  "docs/ALIEN-GAMES-GUIDE.md" "docs/AUDIO-DSP.md" "docs/ALIEN-OS-API.md")
+                            (list "README.md" "docs/README.md" "docs/ml.md" "docs/db.md"
+                                  "docs/db-mobile.md" "docs/dw.md" "docs/web.md"
+                                  "docs/mvc.md" "docs/browser.md" "docs/touch.md"
+                                  "docs/games.md" "docs/audio-dsp.md" "docs/os.md")
                             cmap nil)))
                (append scan-errs doc-errs))))))))))
 
