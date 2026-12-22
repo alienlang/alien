@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **252 modular `.aln` files** (232 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **253 modular `.aln` files** (233 core modules plus 20 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 - **x86-64 Encoder & Object Emitters:**
   - **Module:** [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln)
@@ -235,7 +235,7 @@ The compiler source is organized into **252 modular `.aln` files** (232 core mod
   - **Module:** [`src/xa_acr_compile_a64.aln`](../src/xa_acr_compile_a64.aln)
   - **Responsibility:** AArch64 ACR compile pipeline
 
-The list above groups the main compiler modules by subsystem rather than listing all 252 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
+The list above groups the main compiler modules by subsystem rather than listing all 253 modules; `COMPILER_MODULES` in [`../Makefile`](../Makefile) is the authoritative full list.
 
 *(Incremental dev builds of the modular compiler are also supported via `make compiler-fast`, which invokes `build/alien-link` with per-module `.xao` caching.)*
 
@@ -540,7 +540,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   - **Landed**: Family 4b `u8-vec -> v.sdot` auto-vectorization (signed-byte and masked-u7 dot reductions with a `tc <= 524,272` byte overflow guard, x86-64 `pmaddwd`, opt-in AArch64 `--a64-dotprod` `sdot`, and Wasm32 `i32x4.dot_i16x8_s`), fixed-trip `v.sdot` straight-line unrolling and fast-path partial inlining, unboxed scalar IEEE-754 `f32-round`, and closed-world `--lib` arena/runtime shaking in [`src/xa_air_opt_loop_vec_u8.aln`](../src/xa_air_opt_loop_vec_u8.aln).
   - **Current performance (`Active WIP`)**: Resident `Q8_0` dot (`K=2048`) runs in `412 ns` on x86-64 vs C11 `365 ns` (`25.4 us` vs `23.1 us` GEMV) and `843 ns` on Wasm32 Node vs C11 `804 ns` with `O(1)` zero-allocation loops (see [`bench/ml_mobile/w7_kernel_measurements.json`](../bench/ml_mobile/w7_kernel_measurements.json)).
   - **Remaining 5 compiler-gap reproducers** in [`tests/ml_mobile/w7_compiler_gaps.aln`](../tests/ml_mobile/w7_compiler_gaps.aln): `gap-q4-0-nibble-dot` (`Q4_0` nibble unpack shifts), `gap-q4-k-nibble-dot` (`Q4_K` paired nibble shifts + 6-bit scales), `gap-i8mm-smmla-tile` (2x8 x 8x2 signed int8 tile writing 4 distinct `i32` lanes for ARMv8.6 `+i8mm` `smmla`), `gap-wasm-relaxed-u4s8-dot` (Wasm32 `i32x4.relaxed_dot_i8x16_i7x16_add_s`, currently lowered via portable `v.sdot`), and `gap-runtime-dispatch-q8` (AArch64 runtime `AT_HWCAP` multi-versioning).
-- **Wasm32 `i32-vec` arena-spill FBIP copy-on-write memory growth (resolved)**: [`rt_w1d_vec_writable`](../src/xa_air_rt_w1_data.aln#L483) and its Wasm32 inline fast path ([`xa-be-wasm-emit-call-inline`](../src/xa_be_wasm_cfg.aln#L1892)) now accept mutable thread-local old-space scalar packed vectors (`[old-start, old-bump)`) even when `arena-depth != 0` on single-threaded Wasm32 (every caller is a certified affine scalar-leaf mutation with zero GC pointers, while `rt_w1d_in_nursery` for boxed vectors still enforces `[max(ns, ab), ne)`). This eliminates the `O(N^2)` copy-on-write cloning on large `!i32-vec` allocations inside `with-arena` (e.g., `Havlak.aln` and [`tests/ml_mobile/w7_lib_entry.aln`](../tests/ml_mobile/w7_lib_entry.aln)).
+- **Wasm32 `i32-vec` arena-spill FBIP copy-on-write memory growth (resolved)**: [`rt_w1d_vec_writable`](../src/xa_air_rt_w1_data.aln#L483) and its Wasm32 inline fast path ([`xa-be-wasm-emit-call-inline`](../src/xa_be_wasm_cfg.aln#L1896)) now accept mutable thread-local old-space scalar packed vectors (`[old-start, old-bump)`) even when `arena-depth != 0` on single-threaded Wasm32 (every caller is a certified affine scalar-leaf mutation with zero GC pointers, while `rt_w1d_in_nursery` for boxed vectors still enforces `[max(ns, ab), ne)`). This eliminates the `O(N^2)` copy-on-write cloning on large `!i32-vec` allocations inside `with-arena` (e.g., `Havlak.aln` and [`tests/ml_mobile/w7_lib_entry.aln`](../tests/ml_mobile/w7_lib_entry.aln)).
 
 ### Intentional, Documented Behaviors
 

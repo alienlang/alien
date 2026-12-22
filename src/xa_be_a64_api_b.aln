@@ -2338,8 +2338,12 @@
              ;; Wave 4A-3 `"leaf-c-abi"` stack-arg clones skip frame-stripping/pairing passes while keeping peepholes.
              (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
              (raw-mv-p (xa-air-int-fn-raw-mv-p air-l-fn))
+             (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
+             (single-ret-p (and no-tc-p (not raw-mv-p) (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
+                                (xa-be-x64-no-mv-fwd-blks-p blks 0 nblks)))
              (bp-lbls (xa-be-a64-bp-lbl-map blks 0 nblks blk-lbl-map (map)))
-             (ir-pre (if isr-p (car em) (xa-be-a64-peep-pre (car em))))
+             (ir-pre0 (if isr-p (car em) (xa-be-a64-peep-pre (car em))))
+             (ir-pre (if (and (not isr-p) (xa-air-o2-only-fn-p air-l-fn)) (xa-air-sbce-a64-base-ptr-ir-ex ir-pre0 single-ret-p raw-mv-p) ir-pre0))
              (no-stk16-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk16-fwd)))
              (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-bp2 ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p bp-lbls no-stk16-p)))
              (ir-tco (if (or isr-p raw-mv-p leaf-cabi-p) ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
@@ -2357,9 +2361,6 @@
              (ir-sprel (if (or isr-p leaf-cabi-p ev-p) ir-post (xa-be-a64-sp-rel-deep-slots ir-post fr)))
              (ir-pair (if leaf-cabi-p ir-sprel (xa-be-a64-peep-pair-ldst-bp ir-sprel (or has-vol isr-p) bp-lbls)))
              (ir-relo (if isr-p ir-pair (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil)))
-             (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
-             (single-ret-p (and no-tc-p (not raw-mv-p) (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
-                                (xa-be-x64-no-mv-fwd-blks-p blks 0 nblks)))
              (ir-pp (if (or isr-p leaf-cabi-p) ir-relo
                       (xa-be-a64-strip-sv-nomv (xa-be-a64-post-peep-fn ir-relo air-l-fn call-use-m single-ret-p raw-mv-p safe-slot-min (or has-vol isr-p)) air-l-fn)))
              (new-cmod (cdr sw-res))
