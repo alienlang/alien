@@ -6476,6 +6476,11 @@
     (->> base
       (run-catalog-count repo-dir)
       (run-pdf-compiles repo-dir alien tmp-dir mods)
+      (run-marker-check repo-dir "mplan_traj hot kernels -O2 --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+              "--file" "tests/mplan_ompl_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
+              "mplan_traj/factor4-blk,mplan_traj/solve4-axes,mplan_traj/stationary4-axis?,mplan_traj/fill-cur3-axes,mplan_traj/fill-cur3,mplan_traj/fill-cur3-fact!,mplan_traj/find-run-end,mplan_traj/eval-run-short,mplan_traj/eval-run-fast,mplan_traj/eval-half-loop")
+        nil "0 fallback(s)")
       (run-reject-check repo-dir alien tmp-dir "mplan-private-limits.aln" "mplan raw limits constructor is private"
         "(import mplan_curves :as c)\n(def main () (c/make-mplanlimits 64 1024))\n" "not exported")
       (run-reject-check repo-dir alien tmp-dir "mplan-private-roadmap.aln" "mplan raw roadmap constructor is private"
