@@ -397,14 +397,14 @@
 ;; Maps an Alien-S v2 f64 or f32 binary arithmetic keyword to its (AIR-L-opcode result-type) pair.
 (def- xa-air-rt-fbin-op (hd)
   (cond
-    ((equal hd "fadd") (list "l.fadd" "f64"))
-    ((equal hd "fsub") (list "l.fsub" "f64"))
-    ((equal hd "fmul") (list "l.fmul" "f64"))
-    ((equal hd "fdiv") (list "l.fdiv" "f64"))
-    ((equal hd "f32-add") (list "l.fadd" "f32"))
-    ((equal hd "f32-sub") (list "l.fsub" "f32"))
-    ((equal hd "f32-mul") (list "l.fmul" "f32"))
-    ((equal hd "f32-div") (list "l.fdiv" "f32"))
+    ((equal hd "fadd") '("l.fadd" "f64"))
+    ((equal hd "fsub") '("l.fsub" "f64"))
+    ((equal hd "fmul") '("l.fmul" "f64"))
+    ((equal hd "fdiv") '("l.fdiv" "f64"))
+    ((equal hd "f32-add") '("l.fadd" "f32"))
+    ((equal hd "f32-sub") '("l.fsub" "f32"))
+    ((equal hd "f32-mul") '("l.fmul" "f32"))
+    ((equal hd "f32-div") '("l.fdiv" "f32"))
     (t nil)))
 
 ;; Maps an Alien-S v2 floating-point comparison keyword to its AIR l.fcmp predicate symbol.
@@ -445,16 +445,16 @@
 (def xa-air-rt-target-chain (target)
   (cond
     ((and (pairp target) (fx>= (xa-list-len target) 8)) (xa-tgt-impl-chain target))
-    ((equal target "x86-64") (list "static" "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable"))
-    ((equal target "x86-64+otel") (list "otel" "static" "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable"))
+    ((equal target "x86-64") '("static" "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable"))
+    ((equal target "x86-64+otel") '("otel" "static" "x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable"))
     ((equal target "aarch64")
-     (list "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
+     '("static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
     ((equal target "aarch64+otel")
-     (list "otel" "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
+     '("otel" "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
     ((stringp target)
      (let ((td (xa-tgt-lookup target)))
        (if (not (null td)) (xa-tgt-impl-chain td) (list target "portable"))))
-    (t (list "portable"))))
+    (t '("portable"))))
 
 ;; Reports whether a target string or descriptor belongs to the Apple (Darwin/iOS) target family.
 (def xa-air-rt-target-apple-p (target) (not (null (xa-air-rt-in-list-p "apple" (xa-air-rt-target-chain target)))))
@@ -462,8 +462,8 @@
 ;; Reports whether a target string or descriptor belongs to the Windows target family.
 (def xa-air-rt-target-windows-p (target) (not (null (xa-air-rt-in-list-p "windows" (xa-air-rt-target-chain target)))))
 
-;; Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple or Windows).
-(def xa-air-rt-target-pal-sys-p (target) (or (xa-air-rt-target-apple-p target) (xa-air-rt-target-windows-p target)))
+;; Reports whether a target lowers Linux (sys ...) forms through PAL bridge routines (Apple, Windows, or AlienOS).
+(def xa-air-rt-target-pal-sys-p (target) (let ((c (xa-air-rt-target-chain target))) (or (not (null (xa-air-rt-in-list-p "apple" c))) (not (null (xa-air-rt-in-list-p "windows" c))) (not (null (xa-air-rt-in-list-p "alienos" c))))))
 
 ;; Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
 (def xa-air-rt-sys-pal-name (sname)

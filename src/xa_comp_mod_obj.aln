@@ -151,13 +151,12 @@
 ;; Target-aware xa-obj-allowed-exts: Windows objects also import the Win32 PAL symbols (kernel32 and friends) and the
 ;; GetLastError/SetLastError pair the Win64 entry wrappers call to preserve the caller's last-error value.
 (def xa-obj-allowed-exts-td (exts td)
-  (let ((m (xa-obj-allowed-exts exts)))
-    (if (and (not (null td)) (xa-air-rt-target-windows-p td))
-      (xa-obj-x64-str-set
-        (xa-append-fast '("GetLastError" "SetLastError" "FlsAlloc" "FlsGetValue" "FlsSetValue" "FlsFree")
-          (xa-air-rt-pal-win-import-names))
-        m)
-      m)))
+  (cond
+    ((xa-tgt-alienos-p td) (xa-alienos-allowed-exts exts))
+    ((and (not (null td)) (xa-air-rt-target-windows-p td))
+     (xa-obj-x64-str-set (xa-append-fast '("GetLastError" "SetLastError" "FlsAlloc" "FlsGetValue" "FlsSetValue" "FlsFree")
+       (xa-air-rt-pal-win-import-names)) (xa-obj-allowed-exts exts)))
+    (t (xa-obj-allowed-exts exts))))
 ;; Collect the C symbols of extern-c declarations.
 (def- xa-obj-extern-c-syms (exts acc)
   (if (null exts)
@@ -1021,7 +1020,7 @@
              (ep (xa-obj-elf-emit-gc-pair (car sp)))
              (tt (xa-cmod-typtbl cmod))
              (extra (xa-dwo-shift-extra (vec (cdr sp) (xa-cmod-xcmdbg cmod) (xa-cmod-xcmfuns cmod) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw (car sp))) (cdr ep))))
-        (xa-dwarf-obj-add-ext (car ep) dbg extra)))))
+        (xa-dwarf-obj-add-ext-ex (car ep) dbg extra (xa-tgt-alienos-p td))))))
 ;; True when any runtime symbol name in `refs` belongs to the `ext-bytes` subsystem.
 (def xa-obj-refs-use-eb-p (refs)
   (cond ((null refs) nil)
@@ -1350,7 +1349,7 @@
                    has-ffi cmod2 u-irs (if lib-p (xa-obj-x64-user-modes (xa-air-mod-funcs lmod1) fn-lbl-map-c) nil)
                    exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip tv-ctx)
                  (xa-obj-finish-x64-live cmod0 lmod1 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-                   has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip tv-ctx))))))
+                   has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip tv-ctx nursery-bytes))))))
         (xa-on-ret bytes be-ev on-p)))))
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
@@ -1524,7 +1523,7 @@
          (entry-ir (xa-obj-a64-use-err-h htake-p
                      (cond
                        (eb-stub-p (xa-append-fast (xa-lrt-a64-leaf-eb-stubs (if (stringp lib-pfx) lib-pfx "")) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx nil)))
-                       (lib-p (xa-obj-a64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod0) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p)))
+                       (lib-p (xa-alienos-a64-wrap-life tgt-desc lib-pfx (xa-obj-a64-otel-fork-wrap lib-pfx (xa-cmod-otel-p cmod0) (xa-be-a64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p))))
                        (sa-p (xa-obj-a64-sa-anchor-main main-ir0)) (t main-ir0))))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map) nil)))
@@ -1581,10 +1580,10 @@
          (crc32c-p (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" pre-refs)))
          (cpu-det-p (or uses-jit-p (and (not apple-p) (not lib-p) (xa-sb-has-p "a64_detect_cpu_features" pre-refs))))
          (tramp-base (xa-append-fast
-                       (xa-obj-a64-rt-tramps-shaken (or apple-p (xa-tgt-android-p tgt-desc)) (or lib-p has-ffi) uses-jit-p
+                       (xa-obj-a64-rt-tramps-shaken (or apple-p (xa-tgt-android-p tgt-desc) (xa-tgt-alienos-p tgt-desc)) (or lib-p has-ffi) uses-jit-p
                          (xa-sb-has-p "rt_gc_run" rt-names-m) pre-refs shani-p crc32c-p cpu-det-p)
                        (cdr pswap)))
-         (pthr-ir (if (or apple-p (and (not uses-jit-p) (not (xa-sb-has-p "rt_thr_pthread_start" pre-refs))))
+         (pthr-ir (if (or apple-p (xa-tgt-alienos-p tgt-desc) (and (not uses-jit-p) (not (xa-sb-has-p "rt_thr_pthread_start" pre-refs))))
                     nil (xa-be-a64-emit-pthread-start-tramp)))
          (stub-refs (if uses-jit-p
                       nil
@@ -1602,19 +1601,17 @@
          (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
                      (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs nil tgt-desc1 minos) rt-data-pal)))
          (rt-raw0 (xa-append-fast (xa-be-a64-rt-data-for-opts-tgt bclo-refs jit-syms tgt-desc1 minos) rt-data-pal))
-         (rt-raw (if uses-jit-p
-                   rt-raw0
-                   (xa-obj-a64-shake-rt-data-loop rt-raw0 stub-refs nil nil nil nil)))
-         (rt-split (xa-rt-bss-split rt-raw 'lbl 'zeros))
-         (data-all (xa-append-fast (car rt-split) udata))
+         (rt-raw (xa-alienos-rt-data tgt-desc (if uses-jit-p rt-raw0 (xa-obj-a64-shake-rt-data-loop rt-raw0 stub-refs nil nil nil nil)) nil lib-pfx nursery-bytes t))
+         (rt-split (xa-rt-bss-split rt-raw 'lbl 'zeros)) (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
-         (gdefs (if lib-p
+         (gdefs (xa-alienos-gdefs-add tgt-desc lib-pfx (if lib-p
                   (xa-append-fast (if (xa-cmod-otel-p cmod0) (cons (xa-obj-otel-fork-sym lib-pfx) (xa-obj-life-names-opt lib-pfx eb-p)) (xa-obj-life-names-opt lib-pfx eb-p)) exp-csyms)
-                  (cons "main" exp-csyms)))
+                  (cons "main" exp-csyms))))
          (watch (xa-obj-x64-str-set gdefs (map)))
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
-         (_xcol (xa-obj-check-extern-collisions exts
-                  (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-air-opt-sb-add-ps (cddr rt-split) (map)))))))
+         (def-m (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-air-opt-sb-add-ps (cddr rt-split) (map)))))
+         (_xcol (xa-obj-check-extern-collisions exts def-m))
+         (_aaud (xa-alienos-audit-all tgt-desc code-all def-m (cons entry-ir (cons tramp-ir rt-irs)) t)))
     (xa-tv-a64-wrap-ir (xa-tv-elf-lib-p check-p lib-p tgt-desc) "full" (list code-all data-all (cadr rt-split) gdefs (cddr rt-split) (xa-cmod-xcmdbg modf)) lmod1 fn-lbl-map top-fn (nth 1 epi-res) exps exp-tags)))))))
 ;; Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
 (def xa-obj-a64-build-bundle (ir lib-p lib-pfx minos sdk exts tgt-desc)
@@ -1664,7 +1661,7 @@
                      (ep (xa-obj-elf-emit-gc-pair (car sp)))
                      (tt (xa-cmod-typtbl cmod0))
                      (extra (xa-dwo-shift-extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil) (xa-obj-b-leaf-unw (car sp))) (cdr ep))))
-                (xa-dwarf-obj-add-ext (car ep) dbg extra)))))
+                (xa-dwarf-obj-add-ext-ex (car ep) dbg extra (xa-tgt-alienos-p tgt-desc))))))
          (res (xa-on-ret bytes be-ev on-p)))
     (if fsc-nl (cons 'fsc-nolife res) res)))
 ;; Find the last '/' index in path string s, or -1 if none.
@@ -2487,7 +2484,7 @@
          (td0b (if (get opts "leaf-force-loopraw") (xa-tgt-with-leaf-force-loopraw td0a3) td0a3))
          (adbg (cond
                  ((null (get opts "debug-comp-dir")) nil)
-                 ((or (xa-tgt-apple-p td0b) (xa-tgt-android-p td0b) (xa-tgt-coff-p td0b)
+                 ((or (xa-tgt-apple-p td0b) (xa-tgt-android-p td0b) (xa-tgt-coff-p td0b) (xa-tgt-alienos-p td0b)
                       (equal tname "x86-64-linux") (equal tname "aarch64-linux"))
                   (let ((d0 (xa-dwarf-obj-cli-dbg opts))) (append d0 (list (xa-dws-ctx (nth 1 d0))))))
                  (t nil)))
@@ -2531,14 +2528,14 @@
          ;; --wasm-embedded defaults to a 16 KiB nursery (fits static + 16K nursery + 16K old-from + 36K old-to in 2 pages = 128 KiB);
          ;; --wasm-compact defaults to 64 KiB; an explicit --gc-size always wins.
          (emb-def-nur (and (null (get opts "gc-size")) (xa-obj-wasm-embedded-wo-p wo)))
-         (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
+         (gcsz (xa-alienos-default-gcsz opts wo td))
          (nursery-bytes (if emb-def-nur 16384 (xa-obj-main-nursery-bytes-td gcsz td)))
          (mc-dir (get opts "mod-cache"))
          (mc-fp (get opts "mod-cache-comp-fp"))
          (_ogate (if (and (not (null (get opts "otel")))
                           (or fs-p (equal (xa-tgt-os td) "none") (xa-obj-wasm-embedded-wo-p wo)))
                    (error "Target error: --otel is unsupported on freestanding or compact-tc targets")
-                   t)))
+                   (xa-alienos-validate-obj-opts td opts))))
     (if emit-rt-p
       (xa-lrt-emit-lib-rt-cli td out-obj minos sdk (reverse (get opts "rt-from-rev")) (get opts "o2"))
       (let* ((forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)

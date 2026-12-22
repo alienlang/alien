@@ -816,20 +816,27 @@
     i 0 0 0 acc))
 ;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 ;; (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
-(def- xa-dw-scan-rt-source (s file m a64)
-  (let* ((ents (xa-dw-rt-entries s 0 (string-length s) a64 nil))
+;; When `aos-p` is nil, stops before `;;; ALIENOS-HOSTED-PAL-SECTION` so non-AlienOS targets map `rt_pal_*`/`rt_lib_*`
+;; to the POSIX PAL; when `aos-p` is truthy, scans the AlienOS overrides so AlienOS `-g` builds map to AlienOS PAL lines.
+(def- xa-dw-scan-rt-source (s file m a64 aos-p)
+  (let* ((cut (if aos-p -1 (string-find s ";;; ALIENOS-HOSTED-PAL-SECTION" 0)))
+         (src (if (fx>= cut 0) (substring s 0 cut) s))
+         (ents (xa-dw-rt-entries src 0 (string-length src) a64 nil))
          (offs (xa-air-opt-par-strip-idx ents nil))
-         (lm (xa-dw-off-line-map offs (xa-dw-offs-lines s offs 0 1 nil) (map))))
+         (lm (xa-dw-off-line-map offs (xa-dw-offs-lines src offs 0 1 nil) (map))))
     (xa-dw-lines-map (xa-air-wproof-term-idxs ents nil) (xa-dw-ents-lines ents lm nil) file m)))
-;; Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64`.
-(def xa-dw-scan-rt-sources (paths file m a64) (!fs-ro !try)
+;; Scan every readable runtime source of `paths` (file indices from 1) into one name -> `(file . line)` map for `a64` / `aos-p`.
+(def xa-dw-scan-rt-sources-ex (paths file m a64 aos-p) (!fs-ro !try)
   (if (null paths)
     m
     (let* ((ent (car paths))
            (rp (if (pairp ent) (car ent) ent))
            (r (xa-try (lambda () (read-file rp))))
            (txt (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) nil)))
-      (xa-dw-scan-rt-sources (cdr paths) (fx+ file 1) (if (null txt) m (xa-dw-scan-rt-source txt file m a64)) a64))))
+      (xa-dw-scan-rt-sources-ex (cdr paths) (fx+ file 1) (if (null txt) m (xa-dw-scan-rt-source txt file m a64 aos-p)) a64 aos-p))))
+;; Backwards-compatible wrapper for non-AlienOS runtime source scans (`aos-p = nil`).
+(def xa-dw-scan-rt-sources (paths file m a64) (!fs-ro !try)
+  (xa-dw-scan-rt-sources-ex paths file m a64 nil))
 ;; ---------------------------------------------------------------------------
 ;; Displayed paths (`--debug-prefix-map`)
 ;; ---------------------------------------------------------------------------

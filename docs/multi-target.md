@@ -11,7 +11,7 @@ It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly 
 
 ## 1. Supported Targets & Default Static Invariant
 
-Alien supports **13 canonical targets**: 10 hosted native/WebAssembly targets for full GC-managed Alien programs (which also support native zero-GC `--alien-s --out-obj` emission on Linux, Android, and Apple Silicon) and 3 freestanding bare-metal targets (`x86-64-none`, `aarch64-none`, and `aarch64-apple-none`) for no-GC [Typed Alien-S](alien-s.md) kernel, HAL, mobile, and runtime leaves.
+Alien supports **15 canonical targets**: 12 hosted native/WebAssembly/AlienOS targets for full GC-managed Alien programs (which also support native zero-GC `--alien-s --out-obj` emission on Linux, Android, and Apple Silicon) and 3 freestanding bare-metal targets (`x86-64-none`, `aarch64-none`, and `aarch64-apple-none`) for no-GC [Typed Alien-S](alien-s.md) kernel, HAL, mobile, and runtime leaves.
 
 - **`x86-64-linux` *(default)*:**
   - **Accepted Aliases:** `x86_64-linux`, `x86-64`
@@ -63,6 +63,16 @@ Alien supports **13 canonical targets**: 10 hosted native/WebAssembly targets fo
   - **Object Format:** `WebAssembly`
   - **Symbol Prefix:** *(none)*
   - **Default Mode & Target Restrictions:** Final `.wasm` via `--out-obj`; WASI Preview 1 for stdio and clocks
+- **`x86-64-alienos` *(hosted AlienOS guest)*:**
+  - **Accepted Aliases:** `x86_64-alienos`
+  - **Object Format:** `ELF64`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Hosted GC-managed `--lib --out-obj` (or `--check-only`) targeting the 13-function C-ABI AlienOS PAL ([design spec](designs/os/alien-os-target.md)); zero `syscall`/`%gs:`/`pthread_*`/`getenv`/`getauxval`; rejects `--out-elf`, `--acr`, `--safe-jit`, `!fs`, `!net`, `!exec`, `!jit`
+- **`aarch64-alienos` *(hosted AlienOS guest)*:**
+  - **Accepted Aliases:** `arm64-alienos`
+  - **Object Format:** `ELF64`
+  - **Symbol Prefix:** *(none)*
+  - **Default Mode & Target Restrictions:** Hosted GC-managed `--lib --out-obj` (or `--check-only`) targeting the 13-function C-ABI AlienOS PAL ([design spec](designs/os/alien-os-target.md)); zero `svc`/`tpidr_el0`/`pthread_*`/`getenv`/`getauxval`; rejects `--out-elf`, `--acr`, `--safe-jit`, `!fs`, `!net`, `!exec`, `!jit`
 - **`x86-64-none` *(freestanding bare-metal)*:**
   - **Accepted Aliases:** `x86_64-none`, `x86_64-unknown-none`, `x86-64-unknown-none`, `x86_64-none-elf`
   - **Object Format:** `ELF64` (`ET_REL` / `ET_EXEC`) or flat binary (`--out-bin`)
