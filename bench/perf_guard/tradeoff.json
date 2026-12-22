@@ -130,6 +130,7 @@
   "sticky_zero_metrics": [],
   "classification": {
     "rule2a_abs_limits": {
+      "size.examples_non_aln.loc": 0,
       "size.tests_non_aln.loc": 0,
       "size.tools_non_aln.loc": 0,
       "size.ext_ml_c.loc": 1,

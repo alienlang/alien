@@ -24,7 +24,7 @@ Most strong compiler and runtime changes are **strictly Pareto**: they improve a
 
 - **Absolute (never waivable, never exemptible):**
   - Correctness, IR/translation verification, Lean proofs, constant-time checks, and `Stage-2 == Stage-3` determinism.
-  - Rule 2a ceiling invariants (zero regression at `0 bp` in Step 3, and Gate 2 ceiling `min(tolerance_adjusted_budget, budget + allowance)` where `rule2a_abs_limits` allowances above protected budget are `0` for `size.tests_non_aln.loc` / `size.tools_non_aln.loc`, `1` for `size.ext_ml_{c,cu,h}.loc`, and `4096` for `size.codec_*_only_a64.bytes`).
+  - Rule 2a ceiling invariants (zero regression at `0 bp` in Step 3, and Gate 2 ceiling `min(tolerance_adjusted_budget, budget + allowance)` where `rule2a_abs_limits` allowances above protected budget are `0` for `size.examples_non_aln.loc` / `size.tests_non_aln.loc` / `size.tools_non_aln.loc`, `1` for `size.ext_ml_{c,cu,h}.loc`, and `4096` for `size.codec_*_only_a64.bytes`).
   - Authoritative Wave 3 surrender of any incumbent `#1` lead in `rival_roster` (local Wave 2 instruction-only margin checks apply an advisory/blocking split; see [Full Normative Spec](designs/compiler/tradeoff-framework-spec.md)).
   - No workload-specific hacks, no bogus `Perf-Exempt:` claims, and no octopus merges (`> 2` parents).
 - **Cross-profile red lines (waivable only via Tier C scoped `Maintainer-Approval:`):**
@@ -145,5 +145,5 @@ make check-pre-push
 
 ## Full Normative Specification & Implementation
 
-- **Complete formal specification (exact formulas, 960-metric partitioning, zero transitions, DAG ledger replay, and full trailer grammar):** [`docs/designs/compiler/tradeoff-framework-spec.md`](designs/compiler/tradeoff-framework-spec.md)
+- **Complete formal specification (exact formulas, 961-metric partitioning, zero transitions, DAG ledger replay, and full trailer grammar):** [`docs/designs/compiler/tradeoff-framework-spec.md`](designs/compiler/tradeoff-framework-spec.md)
 - **Live implementation & tests:** [`bench/perf_guard/tradeoff.json`](../bench/perf_guard/tradeoff.json) | [`lib/perf_guard_tradeoff.aln`](../lib/perf_guard_tradeoff.aln) | [`tools/scripts/perf_guard/tradeoff_score.aln`](../tools/scripts/perf_guard/tradeoff_score.aln) | [`tools/scripts/perf_guard/tradeoff_selftest.aln`](../tools/scripts/perf_guard/tradeoff_selftest.aln) | [`tools/scripts/bench_history_debt.aln`](../tools/scripts/bench_history_debt.aln)
