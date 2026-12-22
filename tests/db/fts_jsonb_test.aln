@@ -9,6 +9,7 @@
 (import db.store :as st)
 (import db.vector :as vec)
 (import db.fts :as fts)
+(import db.fts_codec :as fcodec)
 (import db.jsonb :as jb)
 (import db.jsonb_gin :as jg)
 
@@ -1252,6 +1253,579 @@
                   (fx= (car (car r-rrf)) 1) (fx= (car (car (cdr r-rrf))) 2))))
     (if ok 0 (progn (print "FAIL: test-fts-affine-accum-and-rrf\n") 1))))
 
+;; Count occurrences of term tok in token list xs.
+(def- count-tok ((tok str) (xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (count-tok tok (cdr xs) (if (equal tok (car xs)) (fx+ acc 1) acc))))
+
+;; Sum BM25 score for one doc across terms using precomputed doc-len dl, avgdl, live-n, and df-map.
+(def- oracle-doc-score ((toks (list str)) (terms (list str)) (dl i64) (avgdl f64) (live-n i64)
+                        (dfs (map str i64)) (req? bool) (acc f64)) -> f64
+  (if (null terms) acc
+    (let* ((t0 (car terms)) (tf (count-tok t0 toks 0)))
+      (cond
+        ((and req? (fx= tf 0)) -1.0)
+        ((fx= tf 0) (oracle-doc-score toks (cdr terms) dl avgdl live-n dfs req? acc))
+        (t (let* ((df0 (get dfs t0)) (df (if (null df0) 0 df0))
+                  (idf (fts/fts-bm25-idf live-n df)) (tff (f64 tf))
+                  (dn (f64* 1.2 (f64+ 0.25 (f64* 0.75 (f64/ (f64 dl) avgdl)))))
+                  (add (f64/ (f64* (f64* 2.2 idf) tff) (f64+ tff dn))))
+             (oracle-doc-score toks (cdr terms) dl avgdl live-n dfs req? (f64+ acc add))))))))
+
+;; Count live document frequency of term tok across live docs in corpus.
+(def- oracle-df-loop ((docs (vec str)) (del (map i64 bool)) (tok str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i n) acc)
+    ((has del i) (oracle-df-loop docs del tok (fx+ i 1) n acc))
+    (t
+     (let ((has? (fx> (count-tok tok (fts/fts-tokenize (fts/fts-config-default) (vec-ref docs i)) 0) 0)))
+       (oracle-df-loop docs del tok (fx+ i 1) n (if has? (fx+ acc 1) acc))))))
+
+;; Build df map for all terms in xs.
+(def- oracle-df-map ((docs (vec str)) (del (map i64 bool)) (xs (list str)) (acc (map str i64))) -> (map str i64)
+  (if (null xs) acc
+    (let ((t0 (car xs)))
+      (oracle-df-map docs del (cdr xs) (put acc t0 (oracle-df-loop docs del t0 0 (len docs) 0))))))
+
+;; Insert (doc_id . score) into a bounded top-k list sorted by (score desc, doc_id asc), dropping entries past k.
+(def- oracle-insert-topk ((p (pair i64 f64)) (xs (list (pair i64 f64))) (rem i64)) -> (list (pair i64 f64))
+  (cond
+    ((fx<= rem 0) nil)
+    ((null xs) (list p))
+    (t (let* ((h (car xs)) (ps (cdr p)) (hs (cdr h)))
+         (if (or (f64> ps hs) (and (f64= ps hs) (fx< (car p) (car h))))
+           (cons p (take-pairs xs (fx- rem 1) nil))
+           (cons h (oracle-insert-topk p (cdr xs) (fx- rem 1))))))))
+
+;; Brute-force bounded top-k BM25 oracle over docs with deleted set del, required terms req, optional terms opt, top-k.
+(def- oracle-bm25-scan ((docs (vec str)) (del (map i64 bool)) (req (list str)) (opt (list str))
+                        (dfs (map str i64)) (avgdl f64) (live-n i64) (i i64) (n i64) (k i64)
+                        (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (cond
+    ((fx>= i n) acc)
+    ((has del i)
+     (oracle-bm25-scan docs del req opt dfs avgdl live-n (fx+ i 1) n k acc))
+    (t
+     (let* ((toks (fts/fts-tokenize (fts/fts-config-default) (vec-ref docs i))) (dl (len toks))
+            (r-sc (if (null req) 0.0 (oracle-doc-score toks req dl avgdl live-n dfs t 0.0))))
+       (if (f64< r-sc 0.0)
+         (oracle-bm25-scan docs del req opt dfs avgdl live-n (fx+ i 1) n k acc)
+         (let ((tot (if (null opt) r-sc (oracle-doc-score toks opt dl avgdl live-n dfs nil r-sc))))
+           (oracle-bm25-scan docs del req opt dfs avgdl live-n (fx+ i 1) n k
+             (if (or (not (null req)) (f64> tot 0.0)) (oracle-insert-topk (cons i tot) acc k) acc))))))))
+
+;; Compare ranked lists on exact (doc_id, score) sequence, uniqueness, and deterministic (score desc, doc_id asc) order.
+(def- ranked-scores-parity? ((got (list (pair i64 f64))) (exp (list (pair i64 f64)))
+                             (seen (map i64 bool))) -> bool
+  (cond
+    ((and (null got) (null exp)) t)
+    ((or (null got) (null exp)) nil)
+    (t (let* ((g (car got)) (e (car exp)) (gd (car g)) (gs (cdr g)) (ed (car e)) (es (cdr e)))
+         (and (fx= gd ed)
+              (not (has seen gd))
+              (f64< (f64-abs-diff gs es) 1.0e-12)
+              (ranked-scores-parity? (cdr got) (cdr exp) (put seen gd t)))))))
+
+;; Verify deterministic (score desc, doc_id asc) ordering across a ranked list.
+(def- scores-tie-desc? ((xs (list (pair i64 f64))) (prev-s f64) (prev-d i64)) -> bool
+  (if (null xs) t
+    (let* ((p (car xs)) (d (car p)) (sc (cdr p)))
+      (and (or (f64< sc prev-s) (and (f64= sc prev-s) (fx> d prev-d)))
+           (scores-tie-desc? (cdr xs) sc d)))))
+
+;; Build 2,600-doc corpus spanning 3 full 1024-doc windows with varied term frequencies and window-boundary hits.
+(def- mk-mt-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let* ((b0 (if (fx= (fxmod i 3) 0) (if (fx= (fxmod i 9) 0) " t0 t0" " t0") ""))
+           (b1 (if (fx= (fxmod i 5) 0) " t1" ""))
+           (b2 (if (fx= (fxmod i 7) 0) (if (fx= (fxmod i 14) 0) " t2 t2" " t2") ""))
+           (b3 (if (fx= (fxmod i 11) 0) " t3" ""))
+           (b4 (if (fx= (fxmod i 13) 0) " t4" ""))
+           (b5 (if (fx= (fxmod i 17) 0) " t5" ""))
+           (b6 (if (fx= (fxmod i 19) 0) " t6" ""))
+           (b7 (if (fx= (fxmod i 23) 0) " t7" ""))
+           (bnd (if (or (fx= i 0) (fx= i 31) (fx= i 32) (fx= i 63) (fx= i 1023)
+                        (fx= i 1024) (fx= i 2047) (fx= i 2048) (fx= i 2599))
+                  " t0 t1 t2 t3 t4 t5 t6 t7" ""))
+           (pad (cat "p" (str (fxmod i 29)))))
+      (mk-mt-docs (fx+ i 1) n (vec-set v i (cat pad b0 b1 b2 b3 b4 b5 b6 b7 bnd))))))
+
+;; Count total tokens across live docs in v.
+(def- count-live-toks ((v (vec str)) (del (map i64 bool)) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i n) acc)
+    ((has del i) (count-live-toks v del (fx+ i 1) n acc))
+    (t
+     (count-live-toks v del (fx+ i 1) n (fx+ acc (len (fts/fts-tokenize (fts/fts-config-default) (vec-ref v i))))))))
+
+;; Verify one FTS query result against the independent bounded top-k BM25 oracle (exact doc_id + score sequence).
+(def- check-oracle-q ((docs (vec str)) (del (map i64 bool)) (dfs (map str i64)) (avgdl f64) (live-n i64)
+                      (req (list str)) (opt (list str)) (k i64) (got (list (pair i64 f64)))) -> bool
+  (let ((exp (oracle-bm25-scan docs del req opt dfs avgdl live-n 0 (len docs) k nil)))
+    (and (scores-tie-desc? got 1.0e300 -1) (ranked-scores-parity? got exp (make-map)))))
+
+;; Differential parity test: 1..8 term AND, 1..8 term OR, mixed +req opt, deletes, delta overlay, and AFTS roundtrip.
+(def- test-fts-multiterm-oracle () -> i64 !io
+  (let* ((n 2600)
+         (docs0 (mk-mt-docs 0 n (vec-make n "")))
+         (ix0 (fts/fts-build (fts/fts-config-default) docs0))
+         (a1 (fts/fts-add-doc ix0 "t0 t1 t2 t3 t4 t5 t6 t7 deltaonly"))
+         (a2 (fts/fts-add-doc (car a1) "t0 t4 t6 t7 t7"))
+         (a3 (fts/fts-add-doc (car a2) "t1 t3 t5 deltaonly deltaonly"))
+         (ix1 (fts/fts-delete-doc (fts/fts-delete-doc (fts/fts-delete-doc (fts/fts-delete-doc
+                (car a3) 0) 31) 1024) 2048))
+         (docs (vec-set (vec-set (vec-set (mk-mt-docs 0 n (vec-make (fx+ n 3) ""))
+                  n "t0 t1 t2 t3 t4 t5 t6 t7 deltaonly")
+                  (fx+ n 1) "t0 t4 t6 t7 t7")
+                  (fx+ n 2) "t1 t3 t5 deltaonly deltaonly"))
+         (del (put (put (put (put (make-map) 0 t) 31 t) 1024 t) 2048 t))
+         (live-n (fx- (fx+ n 3) 4))
+         (avgdl (f64/ (f64 (count-live-toks docs del 0 (fx+ n 3) 0)) (f64 live-n)))
+         (all-ts (list "t0" "t1" "t2" "t3" "t4" "t5" "t6" "t7" "deltaonly"))
+         (dfs (oracle-df-map docs del all-ts (make-map)))
+         (q-and1 (list "t0"))
+         (q-and2 (list "t0" "t1"))
+         (q-and3 (list "t0" "t1" "t2"))
+         (q-and5 (list "t0" "t1" "t2" "t3" "t4"))
+         (q-and8 (list "t0" "t1" "t2" "t3" "t4" "t5" "t6" "t7"))
+         (q-or4 (list "t0" "t2" "t5" "deltaonly"))
+         (q-or6 (list "t1" "t3" "t4" "t5" "t6" "t7"))
+         (q-or8 (list "t0" "t1" "t2" "t3" "t4" "t5" "t6" "t7"))
+         (ok-and1 (check-oracle-q docs del dfs avgdl live-n q-and1 nil 10 (fts/fts-search-and ix1 q-and1 10)))
+         (ok-and2 (check-oracle-q docs del dfs avgdl live-n q-and2 nil 10 (fts/fts-search-and ix1 q-and2 10)))
+         (ok-and3 (check-oracle-q docs del dfs avgdl live-n q-and3 nil 10 (fts/fts-search-and ix1 q-and3 10)))
+         (ok-and5 (check-oracle-q docs del dfs avgdl live-n q-and5 nil 10 (fts/fts-search-and ix1 q-and5 10)))
+         (ok-and8 (check-oracle-q docs del dfs avgdl live-n q-and8 nil 10 (fts/fts-search-and ix1 q-and8 10)))
+         (ok-and-dup (check-oracle-q docs del dfs avgdl live-n q-and3 nil 10
+                       (fts/fts-search-and ix1 (list "t0" "t1" "t2" "t1" "t0") 10)))
+         (ok-and-miss (null (fts/fts-search-and ix1 (list "t0" "t1" "t2" "no_such_term") 10)))
+         (ok-or4 (check-oracle-q docs del dfs avgdl live-n nil q-or4 15 (fts/fts-search-or ix1 q-or4 15)))
+         (ok-or6 (check-oracle-q docs del dfs avgdl live-n nil q-or6 15 (fts/fts-search-or ix1 q-or6 15)))
+         (ok-or8 (check-oracle-q docs del dfs avgdl live-n nil q-or8 20 (fts/fts-search-or ix1 q-or8 20)))
+         (ok-mix1 (check-oracle-q docs del dfs avgdl live-n (list "t0") (list "t4" "t5" "deltaonly") 12
+                    (fts/fts-search-bm25 ix1 "+t0 t4 t5 deltaonly" 12)))
+         (ok-mix3 (check-oracle-q docs del dfs avgdl live-n (list "t0" "t1" "t2") (list "t3" "t4" "t5" "t6") 12
+                    (fts/fts-search-bm25 ix1 "+t0 +t1 +t2 t3 t4 t5 t6" 12)))
+         (ok-mix-mopt (check-oracle-q docs del dfs avgdl live-n (list "t0" "t1") nil 10
+                        (fts/fts-search-bm25 ix1 "+t0 +t1 missingopt" 10)))
+         (ok-mix-mreq (null (fts/fts-search-bm25 ix1 "+t0 +missingreq t1 t2" 10)))
+         (enc (fts/fts-encode ix1))
+         (ok-rt (match (fts/fts-decode enc)
+                  ((res/Err _e) nil)
+                  ((res/Ok dec)
+                   (and (check-oracle-q docs del dfs avgdl live-n q-and8 nil 10 (fts/fts-search-and dec q-and8 10))
+                        (check-oracle-q docs del dfs avgdl live-n nil q-or8 20 (fts/fts-search-or dec q-or8 20))
+                        (check-oracle-q docs del dfs avgdl live-n (list "t0" "t1" "t2") (list "t3" "t4" "t5" "t6") 12
+                          (fts/fts-search-bm25 dec "+t0 +t1 +t2 t3 t4 t5 t6" 12)))))))
+    (+ (check "mt-and1" ok-and1) (check "mt-and2" ok-and2) (check "mt-and3" ok-and3)
+       (check "mt-and5" ok-and5) (check "mt-and8" ok-and8) (check "mt-and-dup" ok-and-dup)
+       (check "mt-and-miss" ok-and-miss) (check "mt-or4" ok-or4) (check "mt-or6" ok-or6)
+       (check "mt-or8" ok-or8) (check "mt-mix1" ok-mix1) (check "mt-mix3" ok-mix3)
+       (check "mt-mix-mopt" ok-mix-mopt) (check "mt-mix-mreq" ok-mix-mreq) (check "mt-afts-rt" ok-rt))))
+
+;; Fill large sparse corpus of n docs with rare terms at distant window boundaries.
+(def- mk-large-sparse-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let ((txt (cond
+                 ((fx= i 0) "ra rb rc rd re rf rg rh x1 x2")
+                 ((fx= i 1023) "ra rb rc rd re x1 x2 x3 x4 x5")
+                 ((fx= i 1024) "ra rb rc rf rg rh x1 x2 x3 x4")
+                 ((fx= i 12345) "ra rb rc rd re rf rg rh")
+                 ((fx= i 24999) "ra rb rc rd rf x1 x2 x3 x4 x5")
+                 (t "common filler word"))))
+      (mk-large-sparse-docs (fx+ i 1) n (vec-set v i txt)))))
+
+;; Edge-case regression: empty index, 1-doc index, and 25,000-doc sparse multi-window queries.
+(def- test-fts-edge-and-large-nd () -> i64 !io
+  (let* ((eidx (fts/fts-new (fts/fts-config-default)))
+         (e-rt (match (fts/fts-decode (fts/fts-encode eidx)) ((res/Ok d) (fx= (fts/fts-doc-count d) 0)) ((res/Err _) nil)))
+         (sidx (fts/fts-build (fts/fts-config-default) (vec "a b c d e f g h")))
+         (s-and8 (fts/fts-search-and sidx (list "a" "b" "c" "d" "e" "f" "g" "h") 5))
+         (s-or8 (fts/fts-search-or sidx (list "a" "b" "c" "d" "e" "f" "g" "h") 5))
+         (s-mix (fts/fts-search-bm25 sidx "+a +b +c d e f g h" 5))
+         (s-del (fts/fts-delete-doc sidx 0))
+         (big (fts/fts-build (fts/fts-config-default) (mk-large-sparse-docs 0 25000 (vec-make 25000 ""))))
+         (b-and3 (res-ids (fts/fts-search-and big (list "ra" "rb" "rc") 10) nil))
+         (b-and5 (res-ids (fts/fts-search-and big (list "ra" "rb" "rc" "rd" "re") 10) nil))
+         (b-or8 (res-ids (fts/fts-search-or big (list "ra" "rb" "rc" "rd" "re" "rf" "rg" "rh") 10) nil))
+         (b-mix (res-ids (fts/fts-search-bm25 big "+ra +rb +rc rd re rf rg rh" 10) nil)))
+    (+ (check "edge-empty-and" (null (fts/fts-search-and eidx (list "a" "b" "c") 5)))
+       (check "edge-empty-or" (null (fts/fts-search-or eidx (list "a" "b" "c" "d") 5)))
+       (check "edge-empty-rt" e-rt)
+       (check "edge-1doc-and8" (and (fx= (len s-and8) 1) (fx= (car (car s-and8)) 0)))
+       (check "edge-1doc-or8" (and (fx= (len s-or8) 1) (fx= (car (car s-or8)) 0)))
+       (check "edge-1doc-mix" (and (fx= (len s-mix) 1) (fx= (car (car s-mix)) 0)))
+       (check "edge-1doc-del" (and (null (fts/fts-search-or s-del (list "a" "b" "c" "d") 5))
+                                   (null (fts/fts-search-and s-del (list "a" "b" "c") 5))))
+       (check "large-and3-cnt" (and (fx= (len b-and3) 5) (fx= (car b-and3) 12345)))
+       (check "large-and5-cnt" (and (fx= (len b-and5) 3) (list-has-i64? 0 b-and5)
+                                    (list-has-i64? 1023 b-and5) (list-has-i64? 12345 b-and5)))
+       (check "large-or8-cnt" (and (fx= (len b-or8) 5) (fx= (car b-or8) 12345) (list-has-i64? 24999 b-or8)))
+       (check "large-mix-top" (and (fx= (len b-mix) 5) (fx= (car b-mix) 12345))))))
+
+;; Build 600 JSONB documents with contiguous bands, prime moduli, nested paths, and array split-element traps.
+(def- mk-gin-mp-docs ((i i64) (n i64) (v (!vec jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= i n) v
+    (let* ((band (if (fx< i 300) "lo" "hi"))
+           (a (if (fx= (fxand i 1) 0) "true" "false"))
+           (trap (fx= (fxmod i 3) 0))
+           (items (if trap "[{\"k\":\"x\",\"v\":1},{\"k\":\"y\",\"v\":2}]" "[{\"k\":\"x\",\"v\":2},{\"k\":\"y\",\"v\":1}]"))
+           (s (cat "{\"band\":\"" band "\",\"c\":\"c" (str (fxmod i 17))
+                   "\",\"r\":\"r" (str (fxmod i 11)) "\",\"a\":" a
+                   ",\"t\":" (str (fxmod i 5)) ",\"m\":{\"k\":" (str (fxmod i 7))
+                   "},\"tags\":[\"g" (str (fxmod i 13)) "\",\"g" (str (fxmod (fx+ i 5) 13))
+                   "\"],\"items\":" items "}")))
+      (mk-gin-mp-docs (fx+ i 1) n (vec-set v i (must-jsonb s))))))
+
+;; Brute-force containment oracle over base docs plus optional edits map (doc or nil for delete).
+(def- gin-oracle-scan ((docs (vec jb/Jsonb)) (edits (map i64 (? jb/Jsonb))) (needle jb/Jsonb)
+                       (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((doc
+            (cond
+              ((has edits i) (get edits i))
+              ((fx< i (len docs)) (vec-ref docs i))
+              (t nil))))
+      (gin-oracle-scan docs edits needle (fx+ i 1) n
+        (if (and doc (jb/jsonb-contains? doc needle)) (cons i acc) acc)))))
+
+;; Differential parity test for 1..6 predicate GIN object/array/edited containment and early-exit edge cases.
+(def- test-gin-multipred-oracle () -> i64 !io
+  (let* ((n 600)
+         (docs (mk-gin-mp-docs 0 n (vec-make n (must-jsonb "null"))))
+         (gin (jg/jsonb-gin-build docs))
+         (no-ed (make-map))
+         (q1 (must-jsonb "{\"c\":\"c3\"}"))
+         (q2 (must-jsonb "{\"c\":\"c3\",\"band\":\"lo\"}"))
+         (q3 (must-jsonb "{\"c\":\"c3\",\"r\":\"r3\",\"band\":\"lo\"}"))
+         (q4 (must-jsonb "{\"c\":\"c3\",\"r\":\"r3\",\"a\":false,\"t\":3}"))
+         (q5 (must-jsonb "{\"c\":\"c3\",\"r\":\"r3\",\"a\":false,\"t\":3,\"m\":{\"k\":3}}"))
+         (q6 (must-jsonb "{\"band\":\"lo\",\"c\":\"c3\",\"r\":\"r3\",\"a\":false,\"t\":3,\"m\":{\"k\":3}}"))
+         (q-empty (must-jsonb "{\"band\":\"hi\",\"c\":\"c0\",\"r\":\"r1\",\"a\":true,\"t\":4,\"m\":{\"k\":6}}"))
+         (q-arr2 (must-jsonb "{\"band\":\"lo\",\"tags\":[\"g0\"]}"))
+         (q-arr4 (must-jsonb "{\"band\":\"lo\",\"c\":\"c0\",\"a\":true,\"items\":[{\"k\":\"x\",\"v\":1}]}"))
+         (q-arr5 (must-jsonb "{\"band\":\"lo\",\"c\":\"c0\",\"r\":\"r0\",\"a\":true,\"items\":[{\"k\":\"x\",\"v\":2}]}"))
+         (d600 (must-jsonb "{\"band\":\"lo\",\"c\":\"c3\",\"r\":\"r3\",\"a\":false,\"t\":3,\"m\":{\"k\":3},\"tags\":[\"g0\"],\"items\":[{\"k\":\"x\",\"v\":1}]}"))
+         (d0new (must-jsonb "{\"band\":\"hi\",\"c\":\"c3\",\"r\":\"r3\",\"a\":false,\"t\":3,\"m\":{\"k\":3},\"tags\":[\"g0\"],\"items\":[{\"k\":\"x\",\"v\":1}]}"))
+         (g1 (jg/jsonb-gin-del (jg/jsonb-gin-del (jg/jsonb-gin-put (jg/jsonb-gin-put gin 600 d600) 0 d0new) 3) 300))
+         (ed (put (put (put (put (make-map) 600 d600) 0 d0new) 3 nil) 300 nil)))
+    (+ (check "gin-mp-q1" (equal (jg/jsonb-gin-contains gin q1) (gin-oracle-scan docs no-ed q1 0 n nil)))
+       (check "gin-mp-q2" (equal (jg/jsonb-gin-contains gin q2) (gin-oracle-scan docs no-ed q2 0 n nil)))
+       (check "gin-mp-q3" (equal (jg/jsonb-gin-contains gin q3) (gin-oracle-scan docs no-ed q3 0 n nil)))
+       (check "gin-mp-q4" (equal (jg/jsonb-gin-contains gin q4) (gin-oracle-scan docs no-ed q4 0 n nil)))
+       (check "gin-mp-q5" (equal (jg/jsonb-gin-contains gin q5) (gin-oracle-scan docs no-ed q5 0 n nil)))
+       (check "gin-mp-q6" (equal (jg/jsonb-gin-contains gin q6) (gin-oracle-scan docs no-ed q6 0 n nil)))
+       (check "gin-mp-empty" (equal (jg/jsonb-gin-contains gin q-empty) (gin-oracle-scan docs no-ed q-empty 0 n nil)))
+       (check "gin-mp-arr2" (equal (jg/jsonb-gin-contains gin q-arr2) (gin-oracle-scan docs no-ed q-arr2 0 n nil)))
+       (check "gin-mp-arr4" (equal (jg/jsonb-gin-contains gin q-arr4) (gin-oracle-scan docs no-ed q-arr4 0 n nil)))
+       (check "gin-mp-arr5" (equal (jg/jsonb-gin-contains gin q-arr5) (gin-oracle-scan docs no-ed q-arr5 0 n nil)))
+       (check "gin-ed-q1" (equal (jg/jsonb-gin-contains g1 q1) (gin-oracle-scan docs ed q1 0 601 nil)))
+       (check "gin-ed-q3" (equal (jg/jsonb-gin-contains g1 q3) (gin-oracle-scan docs ed q3 0 601 nil)))
+       (check "gin-ed-q6" (equal (jg/jsonb-gin-contains g1 q6) (gin-oracle-scan docs ed q6 0 601 nil)))
+       (check "gin-ed-arr4" (equal (jg/jsonb-gin-contains g1 q-arr4) (gin-oracle-scan docs ed q-arr4 0 601 nil)))
+       (check "gin-ed-empty" (equal (jg/jsonb-gin-contains g1 q-empty) (gin-oracle-scan docs ed q-empty 0 601 nil))))))
+
+;; Build JSON object {"k0":1,...,"k<n-1>":1} for large-needle GIN stack/Big-O regression.
+(def- mk-big-obj-json ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 125))
+    (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
+      (mk-big-obj-json (fx+ i 1) n (strbuf-push-str! s1 (cat "\"k" (str i) "\":1"))))))
+
+;; Build JSON array [1,1,...,1] of n repeated elements for GIN dedup & stack-safety regression.
+(def- mk-rep-arr-json ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44))))
+      (mk-rep-arr-json (fx+ i 1) n (strbuf-push-byte! s1 49)))))
+
+;; Fill n docs "common id<i>" for +req prefix* regression.
+(def- mk-common-id-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v (mk-common-id-docs (fx+ i 1) n (vec-set v i (cat "common id" (str i))))))
+
+;; Fill n docs with selective "report" (every 20th doc) and 500 prefix terms a0..a499.
+(def- mk-report-a-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let ((txt (cat (if (fx= (fxmod i 20) 0) "report " "other ") "a" (str (fxmod i 500)))))
+      (mk-report-a-docs (fx+ i 1) n (vec-set v i txt)))))
+
+;; Fill 32,768 docs with 1,024 distinct sparse terms tok0..tok1023 at stride 32 across 32 windows.
+(def- mk-sparse-tok-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (mk-sparse-tok-docs (fx+ i 1) n
+      (vec-set v i (if (fx= (fxand i 31) 0) (cat "tok" (str (fxshr i 5))) "fill")))))
+
+;; Pack a list of raw byte values 0..255 into a binary string.
+(def- bytes-of ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-of (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Build a valid-CRC32C AFTS v1 u8-vec from raw body string.
+(def- wrap-afts-crc ((body str)) -> u8-vec
+  (let* ((tbl (dbt/crc32c-make-table)) (blen (len body))
+         (crc (dbt/crc32c-with-table tbl body 0 blen))
+         ((u1 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ blen 4) 0) 0 body)))
+    (u8-vec-copy-str u1 blen (bytes-u32 crc))))
+
+;; Adversarial regressions: GIN 4.1k/20k needles, tie-breaking, +req prefix*, sparse tok*, clamp-k, forged delta, AFTS bounds.
+(def- test-r2-adversarial-regressions () -> i64 !io
+  (let* (;; H1: GIN large needles (4,100 distinct keys + 20,000 duplicate array elements, base + edited general path)
+         (d-obj (must-jsonb (mk-big-obj-json 0 4100 (strbuf-push-byte! (strbuf-new 40000) 123))))
+         (d-arr (must-jsonb (mk-rep-arr-json 0 20000 (strbuf-push-byte! (strbuf-new 42000) 91))))
+         (g0 (jg/jsonb-gin-build (vec d-obj d-arr)))
+         (g-ed (jg/jsonb-gin-put g0 2 (must-jsonb "{\"z\":1}")))
+         (ok-h1 (and (equal (jg/jsonb-gin-contains g0 d-obj) (list 0))
+                     (equal (jg/jsonb-gin-contains g0 d-arr) (list 1))
+                     (equal (jg/jsonb-gin-contains g-ed d-obj) (list 0))
+                     (equal (jg/jsonb-gin-contains g-ed d-arr) (list 1))))
+         ;; H2: Deterministic equal-score tie-breaking (score desc, doc_id asc)
+         (ix-t (fts/fts-build (fts/fts-config-default) (vec "c d" "a b" "a b c d")))
+         (rt-or4 (res-ids (fts/fts-search-or ix-t (list "a" "b" "c" "d") 2) nil))
+         (ix-eq (fts/fts-build (fts/fts-config-default) (vec "a b c d" "a b c d" "a b c d" "a b c d")))
+         (ok-h2 (and (equal rt-or4 (list 2 0))
+                     (equal (res-ids (fts/fts-search-or ix-eq (list "a") 2) nil) (list 0 1))
+                     (equal (res-ids (fts/fts-search-and ix-eq (list "a" "b") 2) nil) (list 0 1))
+                     (equal (res-ids (fts/fts-search-and ix-eq (list "a" "b" "c") 2) nil) (list 0 1))
+                     (equal (res-ids (fts/fts-search-or ix-eq (list "a" "b") 2) nil) (list 0 1))
+                     (equal (res-ids (fts/fts-search-or ix-eq (list "a" "b" "c") 2) nil) (list 0 1))
+                     (equal (res-ids (fts/fts-search-or ix-eq (list "a" "b" "c" "d") 2) nil) (list 0 1))
+                     (equal (res-ids (fts/fts-search-bm25 ix-eq "+a b c d" 2) nil) (list 0 1))))
+         ;; H3: +common id* (compact hash path <= 16384 AND large-driver > 16384 path) & +report a*
+         (ix-c2 (fts/fts-build (fts/fts-config-default) (mk-common-id-docs 0 2000 (vec-make 2000 ""))))
+         (rc2 (res-ids (fts/fts-search-bm25 ix-c2 "+common id*" 5) nil))
+         (ix-c17 (fts/fts-build (fts/fts-config-default) (mk-common-id-docs 0 17000 (vec-make 17000 ""))))
+         (rc17 (res-ids (fts/fts-search-bm25 ix-c17 "+common id*" 5) nil))
+         (ix-rp (fts/fts-build (fts/fts-config-default) (mk-report-a-docs 0 4000 (vec-make 4000 ""))))
+         (rrp (res-ids (fts/fts-search-bm25 ix-rp "+report a*" 5) nil))
+         (ok-h3 (and (equal rc2 (list 0 1 2 3 4))
+                     (equal rc17 (list 0 1 2 3 4))
+                     (equal rrp (list 0 20 40 60 80))))
+         ;; M1: Sparse 1,024-term prefix across 32 windows (bm25-or-heap-loop)
+         (ix-sp (fts/fts-build (fts/fts-config-default) (mk-sparse-tok-docs 0 32768 (vec-make 32768 ""))))
+         (rsp (res-ids (fts/fts-search-prefix ix-sp "tok" 5) nil))
+         (ok-m1 (equal rsp (list 0 32 64 96 128)))
+         ;; M3: clamp-k accepts 16777216 cleanly
+         (ok-m3 (and (fx= (len (fts/fts-search-or ix-eq (list "a" "b" "c" "d") 16777216)) 4)
+                     (fx= (len (fts/fts-search-and ix-eq (list "a" "b" "c") 20000000)) 4)))
+         ;; M4: Forged unsorted & OOB delta postings and unsorted base postings fail closed without OOB
+         (bad-dm (put (put (put (put (make-map)
+                   "a" (list (cons 99999 1) (cons 1 1) (cons 3 1) (cons -5 1)))
+                   "b" (list (cons 2 1) (cons 0 1)))
+                   "c" (list (cons 3 1) (cons 1 1)))
+                   "d" (list (cons 100 1) (cons 2 1))))
+         (bad-posts (i64-vec-from-list (list (fxor (fxshl 3 20) 1) (fxor (fxshl 0 20) 1) (fxor (fxshl 2 20) 1))))
+         (forged-ix (fts/make-ftsindex (fts/fts-config-default) 4 4 4 1.0
+                      (i32-vec-make 4 1) (f64-vec-make 4 1.2) (u8-vec-make 4 0) nil (vec "a" "b" "c" "d")
+                      1 "a" (i32-vec-from-list (list 0 1))
+                      (i64-vec-make 16 0) (i32-vec-make 16 0) 15
+                      (i32-vec-from-list (list 0 3)) bad-posts bad-dm))
+         (ok-m4 (and (fx>= (len (fts/fts-search-or forged-ix (list "a" "b" "c" "d") 5)) 0)
+                     (fx>= (len (fts/fts-search-and forged-ix (list "a" "b" "c") 5)) 0)
+                     (fx>= (len (fts/fts-search-bm25 forged-ix "+a b c d" 5)) 0)))
+         ;; M5 & M6: AFTS codec rejects df > (end - pstart - nd)/2, truncated docs < nd, and tf > doc-lens[d] with exact errors
+         ;; Payload 1 (M5 df): nd=5, live=5, nt=1, tot=5, dl=[1,1,1,1,1], del=[0,0,0,0,0], term="a", df=5 (needs 2*5+5=15B, only 10B left)
+         (b-df (cat "AFTS" (bytes-u32 1) (bytes-u32 4) (bytes-u32 5) (bytes-u32 5) (bytes-u32 1) (bytes-u64 5)
+                    (bytes-of (list 1 1 1 1 1 0 0 0 0 0 1 97 5 0 1 1 1 1 1 1 1 1 1) (strbuf-new 32))))
+         ;; Payload 2 (M5 docs): nd=3, live=3, nt=0, tot=128, dl=[128(2B),0,0], del=[0,0,0], only 2 bytes left for 3 docs
+         (b-doc (cat "AFTS" (bytes-u32 1) (bytes-u32 4) (bytes-u32 3) (bytes-u32 3) (bytes-u32 0) (bytes-u64 128)
+                     (bytes-of (list 128 1 0 0 0 0 0 0 0) (strbuf-new 16))))
+         ;; Payload 3 (M6 tf > dl): nd=1, live=1, nt=1, tot=1, dl=[1], del=[0], term="a", df=1, delta=0, tf=5 > dl[0]=1, doc="a"
+         (b-tf (cat "AFTS" (bytes-u32 1) (bytes-u32 4) (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (bytes-u64 1)
+                    (bytes-of (list 1 0 1 97 1 0 5 1 97) (strbuf-new 16))))
+         (ok-m56 (and (err-has? (fts/fts-decode (wrap-afts-crc b-df)) "afts: invalid term df")
+                      (err-has? (fts/fts-decode (wrap-afts-crc b-doc)) "afts: truncated doc text")
+                      (err-has? (fts/fts-decode (wrap-afts-crc b-tf)) "afts: term frequency exceeds doc length"))))
+    (+ (check "r2-h1-gin-large-needles" ok-h1)
+       (check "r2-h2-deterministic-tie-break" ok-h2)
+       (check "r2-h3-plus-req-prefix-star" ok-h3)
+       (check "r2-m1-sparse-1024-tok-star" ok-m1)
+       (check "r2-m3-clamp-k-16777216" ok-m3)
+       (check "r2-m4-forged-unsorted-delta-no-oob" ok-m4)
+       (check "r2-m56-afts-df-docs-tf-bounds" ok-m56))))
+
+;; Build 2,048 docs across 2 windows with staggered window-start terms to stress cross-window float addition order.
+(def- mk-xwin-tie-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let ((txt (cond
+                 ((fx= i 0) "t0")
+                 ((fx= i 1) "t1")
+                 ((fx= i 2) "t2")
+                 ((fx= i 1024) "t4")
+                 ((fx= i 1025) "t3")
+                 ((fx= i 1026) "t2")
+                 ((fx= (fxmod i 64) 32) "req t0 t1 t2 t3 t4")
+                 (t "pad"))))
+      (mk-xwin-tie-docs (fx+ i 1) n (vec-set v i txt)))))
+
+;; Build n docs with power-of-two stride-2048 required term and 512 equal-df prefix terms a0..a511.
+(def- mk-stride2048-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let ((txt (cat (if (fx= (fxand i 2047) 0) "req " "") "a" (str (fxand i 511)))))
+      (mk-stride2048-docs (fx+ i 1) n (vec-set v i txt)))))
+
+;; Build 4,000 JSONB docs with large disjoint bands to stress symmetric two-sided GIN galloping.
+(def- mk-gin-disjoint-docs ((i i64) (n i64) (v (!vec jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= i n) v
+    (let* ((a (if (fx< i 2000) "lo" "hi"))
+           (b (if (fx>= i 2000) "hi" "lo"))
+           (edge (if (or (fx= i 0) (fx= i 1999) (fx= i 2000) (fx= i 3999)) "y" "n"))
+           (s (cat "{\"a\":\"" a "\",\"b\":\"" b "\",\"e\":\"" edge "\",\"k\":1,\"tags\":[\"" a "\",\"" edge "\"]}")))
+      (mk-gin-disjoint-docs (fx+ i 1) n (vec-set v i (must-jsonb s))))))
+
+;; True when r is Err(DbErrCorruptCkpt msg) containing exact expected substring needle.
+(def- err-has? ((r (res/Result fts/FtsIndex dbt/DbErr)) (needle str)) -> bool
+  (match r
+    ((res/Err (dbt/DbErrCorruptCkpt msg)) (fx>= (string-find msg needle 0) 0))
+    (_ nil)))
+
+;; Verify strict ascending doc_id order on equal-score tied results across windows.
+(def- ids-strict-asc? ((xs (list i64)) (prev i64)) -> bool
+  (if (null xs) t (and (fx> (car xs) prev) (ids-strict-asc? (cdr xs) (car xs)))))
+
+;; Build expected list [start, start+step, ...] of length cnt.
+(def- seq-step ((cur i64) (step i64) (cnt i64) (acc (list i64))) -> (list i64)
+  (if (fx<= cnt 0) (reverse acc) (seq-step (fx+ cur step) step (fx- cnt 1) (cons cur acc))))
+
+;; Build 17,024 docs where every doc has "rep w" + one of 64 equal-df prefix terms "p0..p63", with doc 16960 (chunk 1) boosted to win.
+(def- mk-chunk-req-opt-docs ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (let ((s (if (fx= i 16960) "rep w p0 p0 p0" (cat "rep w p" (str (fxand i 63))))))
+      (mk-chunk-req-opt-docs (fx+ i 1) n (vec-set v i s)))))
+
+;; Build explicit query "+q0 .. +q<r-1> q<r> .. q<tot-1>" for exact deduplicated score oracle against "+q0 .. +q<r-1> q*".
+(def- mk-many-req-expl-q ((i i64) (r i64) (tot i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i tot) (strbuf-to-str sb))
+    ((fx< i r) (mk-many-req-expl-q (fx+ i 1) r tot (strbuf-push-str! sb (cat "+q" (str i) " "))))
+    (t (mk-many-req-expl-q (fx+ i 1) r tot (strbuf-push-str! sb (cat "q" (str i) " "))))))
+
+;; True when two (doc_id . score) result lists have identical doc IDs and bit-identical f64 scores.
+(def- res-exact-eq? ((xs (list (pair i64 f64))) (ys (list (pair i64 f64)))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t (and (fx= (car (car xs)) (car (car ys))) (f64= (cdr (car xs)) (cdr (car ys)))
+            (res-exact-eq? (cdr xs) (cdr ys))))))
+
+;; Build query "+q0 +q1 ... +q<n-1> q*" to test O(R + P) req-tid set skipping for R > 16.
+(def- mk-many-req-pref-q ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "q*"))
+    (mk-many-req-pref-q (fx+ i 1) n (strbuf-push-str! sb (cat "+q" (str i) " ")))))
+
+;; Build document "q0 q1 ... q<n-1>" for R > 16 required+prefix test.
+(def- mk-many-req-doc ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-many-req-doc (fx+ i 1) n (strbuf-push-str! sb (cat (if (fx= i 0) "" " ") "q" (str i))))))
+
+;; Round 3 adversarial regressions: cross-window tie-breaking, stride-2048 anti-clustering, fail-closed delta, exact errors, GIN galloping.
+(def- test-r3-adversarial-regressions () -> i64 !io
+  (let* (;; M1 (Opus/Sol): Cross-window bit-identical BM25 tie-breaking across windows 0 & 1 (5-term OR & +req opt)
+         (ix-xw (fts/fts-build (fts/fts-config-default) (mk-xwin-tie-docs 0 2048 (vec-make 2048 ""))))
+         (xw-exp (seq-step 32 64 32 nil))
+         (xw-or (res-ids (fts/fts-search-or ix-xw (list "t0" "t1" "t2" "t3" "t4") 32) nil))
+         (xw-opt (res-ids (fts/fts-search-bm25 ix-xw "+req t0 t1 t2 t3 t4" 32) nil))
+         (xw-or10 (res-ids (fts/fts-search-or ix-xw (list "t0" "t1" "t2" "t3" "t4") 10) nil))
+         (xw-opt10 (res-ids (fts/fts-search-bm25 ix-xw "+req t0 t1 t2 t3 t4" 10) nil))
+         (ok-xwin (and (equal xw-or xw-exp) (equal xw-opt xw-exp)
+                       (equal xw-or10 (seq-step 32 64 10 nil))
+                       (equal xw-opt10 (seq-step 32 64 10 nil))
+                       (ids-strict-asc? xw-or -1)))
+         ;; M2 (Opus/Sol): Stride-2048 +req prefix* anti-clustering & chunked high-fanout prefix OR parity
+         (ix-s2k (fts/fts-build (fts/fts-config-default) (mk-stride2048-docs 0 32768 (vec-make 32768 ""))))
+         (s2k-res (res-ids (fts/fts-search-bm25 ix-s2k "+req a*" 16) nil))
+         (s2k-pref (res-ids (fts/fts-search-prefix ix-s2k "a" 5) nil))
+         (ok-s2k (and (equal s2k-res (seq-step 0 2048 16 nil))
+                      (equal s2k-pref (list 1 2 3 4 5))))
+         ;; M3 (Sol): Fail-closed malformed delta postings on realistic reachable index with exact expected results
+         (hg (fcodec/hash-str "good")) (hx (fcodec/hash-str "x"))
+         (sg (fxand hg 15)) (sx (if (fx= (fxand hx 15) sg) (fxand (fx+ sg 1) 15) (fxand hx 15)))
+         (ht-h (i64-vec-set (i64-vec-set (i64-vec-make 16 0) sg hg) sx hx))
+         (ht-t (i32-vec-set (i32-vec-set (i32-vec-make 16 0) sg 0) sx 1))
+         (bposts (i64-vec-from-list (list (fxor (fxshl 0 20) 1) (fxor (fxshl 1 20) 1)
+                                          (fxor (fxshl 2 20) 1) (fxor (fxshl 3 20) 1)
+                                          (fxor (fxshl 0 20) 1))))
+         (bad-dm (put (put (put (put (put (make-map)
+                   "badunsort" (list (cons 1 1) (cons 3 1)))
+                   "baddup" (list (cons 2 1) (cons 2 1)))
+                   "badoob" (list (cons 99999 1) (cons 1 1)))
+                   "badtf" (list (cons 2 0)))
+                   "x" (list (cons 0 1) (cons 2 1))))
+         (bad-ix (fts/make-ftsindex (fts/fts-config-default) 4 4 8 2.0
+                   (i32-vec-make 4 2) (f64-vec-make 4 1.2) (u8-vec-make 4 0) nil
+                   (vec "good x" "good y" "good z" "good w")
+                   2 "goodx" (i32-vec-from-list (list 0 4 5))
+                   ht-h ht-t 15 (i32-vec-from-list (list 0 4 5)) bposts bad-dm))
+         (ok-delta (and (null (fts/fts-search-or bad-ix (list "badunsort") 5))
+                        (null (fts/fts-search-or bad-ix (list "baddup") 5))
+                        (null (fts/fts-search-or bad-ix (list "badoob") 5))
+                        (null (fts/fts-search-or bad-ix (list "badtf") 5))
+                        (null (fts/fts-search-or bad-ix (list "x") 5))
+                        (null (fts/fts-search-and bad-ix (list "good" "badunsort") 5))
+                        (equal (res-ids (fts/fts-search-or bad-ix (list "good" "badunsort" "baddup" "badoob" "badtf") 5) nil)
+                               (list 0 1 2 3))
+                        (equal (res-ids (fts/fts-search-bm25 bad-ix "+good badunsort baddup badoob badtf" 5) nil)
+                               (list 0 1 2 3))))
+         ;; M5 (Sol): Symmetric two-sided GIN galloping across large disjoint bands (base 2/3/4+ pred, array, edited)
+         (gdocs (mk-gin-disjoint-docs 0 4000 (vec-make 4000 (must-jsonb "null"))))
+         (g0 (jg/jsonb-gin-build gdocs))
+         (g1 (jg/jsonb-gin-put g0 4000 (must-jsonb "{\"a\":\"lo\",\"b\":\"hi\",\"e\":\"y\",\"k\":1,\"tags\":[\"lo\",\"y\"]}")))
+         (q-disj2 (must-jsonb "{\"a\":\"lo\",\"b\":\"hi\"}"))
+         (q-disj4 (must-jsonb "{\"a\":\"lo\",\"b\":\"hi\",\"e\":\"y\",\"k\":1}"))
+         (q-edge2 (must-jsonb "{\"a\":\"lo\",\"e\":\"y\"}"))
+         (q-edge4 (must-jsonb "{\"a\":\"lo\",\"b\":\"lo\",\"e\":\"y\",\"k\":1}"))
+         (q-arr (must-jsonb "{\"a\":\"lo\",\"tags\":[\"lo\",\"y\"]}"))
+         (ok-gin-sym (and (null (jg/jsonb-gin-contains g0 q-disj2))
+                          (null (jg/jsonb-gin-contains g0 q-disj4))
+                          (equal (jg/jsonb-gin-contains g0 q-edge2) (list 0 1999))
+                          (equal (jg/jsonb-gin-contains g0 q-edge4) (list 0 1999))
+                          (equal (jg/jsonb-gin-contains g0 q-arr) (list 0 1999))
+                          (equal (jg/jsonb-gin-contains g1 q-disj2) (list 4000))
+                          (equal (jg/jsonb-gin-contains g1 q-disj4) (list 4000))
+                          (equal (jg/jsonb-gin-contains g1 q-edge4) (list 0 1999))))
+         ;; R4/R5: > 16384 chunked +req prefix* (chunk-1 winner) & 2-req +req1 +req2 prefix*, R=32 exact score parity,
+         ;; compact-vs-overlay prefix tie order, 5-doc equal-length 4101-key base/edited GIN sort-skip.
+         (ix-ch (fts/fts-build (fts/fts-config-default) (mk-chunk-req-opt-docs 0 17024 (vec-make 17024 ""))))
+         (rch1 (res-ids (fts/fts-search-bm25 ix-ch "+rep p*" 5) nil))
+         (rch2 (res-ids (fts/fts-search-bm25 ix-ch "+rep +w p*" 5) nil))
+         (d-q32 (mk-many-req-doc 0 36 (strbuf-new 256)))
+         (ix-q32 (fts/fts-build (fts/fts-config-default) (vec d-q32 "q0 q1" (mk-many-req-doc 0 40 (strbuf-new 256)))))
+         (rq32-p (fts/fts-search-bm25 ix-q32 (mk-many-req-pref-q 0 32 (strbuf-new 256)) 5))
+         (rq32-e (fts/fts-search-bm25 ix-q32 (mk-many-req-expl-q 0 32 40 (strbuf-new 512)) 5))
+         (ix-ord0 (fts/fts-build (fts/fts-config-default) (vec "req p0 p1 p1 p2 p2 p2" "req p0 p0 p0 p1 p1 p2")))
+         (ix-ord2 (fts/fts-delete-doc (car (fts/fts-add-doc ix-ord0 "unrelated")) 2))
+         (ix-ordp0 (fts/fts-delete-doc (car (fts/fts-add-doc ix-ord0 "p0")) 2))
+         (ix-ordc (fts/fts-compact ix-ordp0))
+         (r-ord0 (fts/fts-search-bm25 ix-ord0 "+req p*" 2))
+         (r-ord2 (fts/fts-search-bm25 ix-ord2 "+req p*" 2))
+         (r-ordp0 (fts/fts-search-bm25 ix-ordp0 "+req p*" 2))
+         (r-ordc (fts/fts-search-bm25 ix-ordc "+req p*" 2))
+         (rp-ord0 (fts/fts-search-prefix ix-ord0 "p" 2))
+         (rp-ord2 (fts/fts-search-prefix ix-ord2 "p" 2))
+         (rp-ordp0 (fts/fts-search-prefix ix-ordp0 "p" 2))
+         (rp-ordc (fts/fts-search-prefix ix-ordc "p" 2))
+         (d-4101 (must-jsonb (mk-big-obj-json 0 4101 (strbuf-push-byte! (strbuf-new 45000) 123))))
+         (g-4101-1 (jg/jsonb-gin-put (jg/jsonb-gin-build (vec d-4101)) 1 (must-jsonb "{\"z\":1}")))
+         (g-4101-5b (jg/jsonb-gin-build (vec d-4101 d-4101 d-4101 d-4101 d-4101)))
+         (g-4101-5e (jg/jsonb-gin-put g-4101-5b 5 (must-jsonb "{\"z\":1}")))
+         (ok-r4 (and (equal rch1 (list 16960 0 1 2 3))
+                     (equal rch2 (list 16960 0 1 2 3))
+                     (equal (res-ids rq32-p nil) (list 2 0))
+                     (res-exact-eq? rq32-p rq32-e)
+                     (res-exact-eq? r-ord0 r-ord2)
+                     (res-exact-eq? r-ord0 r-ordp0)
+                     (res-exact-eq? r-ord0 r-ordc)
+                     (res-exact-eq? rp-ord0 rp-ord2)
+                     (res-exact-eq? rp-ord0 rp-ordp0)
+                     (res-exact-eq? rp-ord0 rp-ordc)
+                     (fx= (car (car r-ord0)) 1)
+                     (fx= (car (car r-ordp0)) 1)
+                     (fx= (car (car r-ordc)) 1)
+                     (equal (jg/jsonb-gin-contains g-4101-1 d-4101) (list 0))
+                     (equal (jg/jsonb-gin-contains g-4101-5b d-4101) (list 0 1 2 3 4))
+                     (equal (jg/jsonb-gin-contains g-4101-5e d-4101) (list 0 1 2 3 4)))))
+    (+ (check "r3-m1-cross-window-tie-break" ok-xwin)
+       (check "r3-m2-stride2048-and-chunk-prefix" ok-s2k)
+       (check "r3-m3-fail-closed-malformed-delta" ok-delta)
+       (check "r3-m5-gin-symmetric-gallop" ok-gin-sym)
+       (check "r4-r5-chunk-r32-ord-2req-gin5" ok-r4))))
+
 ;; Run all FTS + JSONB suites and report the failure count.
 (def main () -> i64 !io
   (let* ((f1 (test-fts-bm25))
@@ -1275,7 +1849,12 @@
          (f19 (test-fts-empty-phrase-bm25))
          (f20 (test-fts-affine-accum-and-rrf))
          (f21 (test-fts-and-and-rrf-oracle))
-         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ (+ f17 f18) (+ (+ f19 f20) f21)))))))))))
+         (f22 (test-fts-multiterm-oracle))
+         (f23 (test-fts-edge-and-large-nd))
+         (f24 (test-gin-multipred-oracle))
+         (f25 (test-r2-adversarial-regressions))
+         (f26 (test-r3-adversarial-regressions))
+         (tot (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ f5 f6) (+ (+ f7 f8) (+ (+ f9 f10) (+ (+ f11 f12) (+ (+ f13 f14) (+ (+ f15 f16) (+ (+ f17 f18) (+ (+ f19 f20) (+ (+ f21 f22) (+ (+ f23 f24) (+ f25 f26))))))))))))))
     (progn
       (if (fx= tot 0)
         (print "PASS: all FTS BM25 + Hybrid RRF + JSONB + GIN tests passed!\n")
