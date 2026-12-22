@@ -2554,7 +2554,7 @@
          (rsl (if (and o2-p (null no-l-inl-p)) (xa-lvf-inline-sl-mod-on (xa-on-v rsl0 on-p) on-p (xa-on-e rsl0 on-p)) rsl0))
          (p1 (xa-on-v rsl on-p)) (ev3 (if on-p (xa-on-e rsl on-p) nil))
          (rr2 (if lo-p (xa-air-opt-r2-post-mod-data-on p1 mod-data on-p) (xa-on-ret p1 nil on-p)))
-         (p2 (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-on-v rr2 on-p)) p1))
+         (p2 (if lo-p (xa-air-opt-lv-tile-rep-fns (xa-air-opt-outer-avx2-hoist-mod (xa-on-v rr2 on-p))) p1))
          (p3 (if o2-p (xa-air-opt-affrec-mod p2 nil) p2)))
     (xa-on-ret (xa-air-wproof-l-check-pre-ipa p3 nil) (xa-on-cat ev3 (xa-on-e rr2 on-p)) on-p)))
 ;; Exact floor arithmetic right shift of signed 64-bit `w` by `k` in `0..63` (safe for negative BigInts).
