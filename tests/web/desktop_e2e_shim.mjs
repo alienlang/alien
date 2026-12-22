@@ -6,6 +6,7 @@ import http from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
 import zlib from "node:zlib";
 
 export function makeMockOpfs() {
@@ -97,32 +98,48 @@ export async function startStaticServer({ rootDir, routes = {}, extraHeaders = {
     res.writeHead(200, { "content-type": MIME[path.extname(full)] || "application/octet-stream", ...extraHeaders });
     fs.createReadStream(full).pipe(res);
   });
-  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  await new Promise((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => { srv.off("error", reject); resolve(); });
+  });
   srv.unref?.();
   const { port } = srv.address();
-  return { server: srv, port, baseUrl: `http://127.0.0.1:${port}`, close: () => new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); }) };
+  const close = () => new Promise((resolve, reject) => {
+    srv.close((err) => err ? reject(err) : resolve());
+    srv.closeAllConnections?.();
+  });
+  return { server: srv, port, baseUrl: `http://127.0.0.1:${port}`, close };
 }
 
 export async function tryLaunchChromium(opts = {}) {
   const req = createRequire(import.meta.url);
-  let pw = null;
-  const cands = [process.env.PLAYWRIGHT_CORE_PATH, process.env.PLAYWRIGHT_PATH, opts.repoRoot && path.join(opts.repoRoot, "node_modules", "playwright-core"), opts.repoRoot && path.join(opts.repoRoot, "node_modules", "playwright"), "playwright-core", "playwright"].filter(Boolean);
+  let pw;
+  const configured = process.env.PLAYWRIGHT_CORE_PATH || process.env.PLAYWRIGHT_PATH;
+  const local = ["playwright-core", "playwright"];
+  const cands = configured ? [configured] : [...(opts.repoRoot ? local.map((pkg) => path.join(opts.repoRoot, "node_modules", pkg)) : []), ...local];
   for (const pkg of cands) {
-    try { pw = req(pkg); break; } catch (_) {}
-  }
-  if (!pw) {
-    for (const pkg of [process.env.PLAYWRIGHT_CORE_PATH, process.env.PLAYWRIGHT_PATH, "playwright-core", "playwright"].filter(Boolean)) {
-      try { pw = await import(path.isAbsolute(pkg) ? pathToFileURL(pkg).href : pkg); break; } catch (_) {}
+    let entry;
+    try { entry = req.resolve(pkg); }
+    catch (e) {
+      if (!configured && e?.code === "MODULE_NOT_FOUND") continue;
+      if (e?.code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw e;
     }
+    // Resolution is separate from loading: a broken installed package is a failure.
+    if (entry) {
+      try { pw = req(entry); }
+      catch (e) { if (e?.code !== "ERR_REQUIRE_ESM") throw e; pw = await import(pathToFileURL(entry).href); }
+    } else pw = await import(path.isAbsolute(pkg) ? pathToFileURL(pkg).href : pkg);
+    break;
   }
-  if (!pw || !pw.chromium) return { available: false, reason: "playwright-core / Chromium not installed" };
+  if (!pw) return { available: false, reason: "playwright-core / Chromium not installed" };
+  if (!pw.chromium) throw new Error("installed Playwright package has no Chromium launcher");
   const execPath = opts.executablePath || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || process.env.CHROMIUM_BIN || undefined;
   try {
     const browser = await pw.chromium.launch({ headless: true, ...(execPath ? { executablePath: execPath } : {}), args: opts.args || ["--no-sandbox"] });
     return { available: true, browser };
   } catch (e) {
     const msg = String(e?.message || e);
-    if (/executable doesn't exist|not found|ENOENT|cannot find module/i.test(msg)) return { available: false, reason: msg };
+    if (/executable (?:doesn't exist|[^\r\n]*not found)/i.test(msg)) return { available: false, reason: msg };
     throw e;
   }
 }
@@ -131,7 +148,9 @@ export async function runDesktopBrowserGate({ distDir, repoRoot, shotDir = "", s
   const pw = await tryLaunchChromium({ repoRoot, args: ["--no-sandbox", "--disable-gpu"] });
   if (!pw.available) return { skipped: true, reason: pw.reason };
   const br = pw.browser;
-  const srv = await startStaticServer({
+  let srv, failure;
+  try {
+  srv = await startStaticServer({
     rootDir: distDir,
     routes: { "/framed_test.html": { ct: "text/html; charset=utf-8", body: '<!doctype html><html><body><iframe id="f" src="/index.html?test_harness=1" width="400" height="320"></iframe></body></html>' } },
   });
@@ -230,7 +249,6 @@ export async function runDesktopBrowserGate({ distDir, repoRoot, shotDir = "", s
     await ctx.close();
     return { label, prodMut: s1.prodMut, prodAtk: s1.prodAtk, bootOk: s1.boot.ok, aosd1: s1.boot.aosd1_digest, ls1: s1.status.lock_state, lk1: s1.locked, cls1: s1.cls, q1: s1.q, ld, ls2: s2.ls, lk2: s2.lk, cls2: s2.cls, unlRepaint: s2.c !== s1.c, fTileOk: Boolean(fTile), fRepaint: s3C !== s2.c, dragFocus: afD.focused_sid === fw0.sid, dragMoved: fw1.x !== fw0.x || fw1.y !== fw0.y, dragClamp: fw1.title_y >= 40 && fw1.y >= 68, earlyMode: earlyC.overlay_mode, earlyCam: Boolean(earlyC.cam_live), redCam, hudHid: hud.hid, hudMatch: /FPS:\d+ \| Wasm:\d+\.\d+MiB \| Win:\d+ \| AOSD1:[0-9a-f]{12}/.test(hud.txt), hudQ: hud.q, brUrlEnd, inpDelta: ic1 - ic0, syDrop: sy1.d - sy0.d, syLk: sy1.lk, syOv: sy1.ov, atkB, v16B, s5: { ...s5, repaint: s5.c !== s3C, c: undefined }, s6, s7: { ls: s7.ls, lk: s7.lk, red: s7.w.fenced === true && Array.isArray(s7.w.windows) && s7.w.windows.length === 0 && Array.isArray(s7.w.grants) && s7.w.grants.length === 0 && s7.w.photo_granted === false && s7.w.overlay_mode === "none" }, errs };
   };
-  try {
     const jD = await runJourney("desktop-1280x800@1x", { width: 1280, height: 800 }, 1, true);
     const jM = await runJourney("mobile-390x844@2x", { width: 390, height: 844 }, 2, false);
     const ctx = await br.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 }), page = await ctx.newPage(), errs = [];
@@ -264,7 +282,11 @@ export async function runDesktopBrowserGate({ distDir, repoRoot, shotDir = "", s
     await fp.goto(`${baseUrl}/framed_test.html`, { waitUntil: "networkidle" });
     const fr = fp.frame({ url: /index\.html/ }); await fr.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__), { timeout: 15000 });
     const frR = await fr.evaluate(async () => {
-      let oe = 0; try { if (navigator.storage?.getDirectory) { const rt = await navigator.storage.getDirectory(); for await (const _ of rt.keys()) oe++; } } catch {}
+      let oe = 0;
+      if (navigator.storage?.getDirectory) {
+        const rt = await navigator.storage.getDirectory();
+        for await (const _ of rt.keys()) oe++;
+      }
       const w = window.__ALIEN_DESKTOP_HOST__.getWindows();
       return { fr: window.__ALIEN_DESKTOP_HOST__.getFramedRo(), bFr: window.__ALIEN_DESKTOP_HOST__.getBoot().framed_ro, opfs: window.__ALIEN_DESKTOP_HOST__.getOpfsBackend(), oe, red: w.fenced === true && Array.isArray(w.windows) && w.windows.length === 0 && Array.isArray(w.grants) && w.grants.length === 0 && w.photo_granted === false && w.overlay_mode === "none", unlOk: window.__ALIEN_DESKTOP_HOST__.unlockFixture("alien-demo-unlock").ok };
     });
@@ -332,9 +354,11 @@ export async function runDesktopBrowserGate({ distDir, repoRoot, shotDir = "", s
     }
     await fCtx.close(); await ctx.close();
     return { skipped: false, jD, jM, afS, wrk, epUp: afR.ep > ep0, rQ: afR.q, errs, frR, showcase };
-  } finally {
-    await br?.close().catch(() => {});
-    await srv?.close().catch(() => {});
+  } catch (e) { failure = e; throw e; }
+  finally {
+    const close = await Promise.allSettled([br.close(), srv?.close()]);
+    const errors = close.filter((r) => r.status === "rejected").map((r) => r.reason);
+    if (errors.length) throw new AggregateError(failure ? [failure, ...errors] : errors, "desktop browser cleanup failed");
   }
 }
 
@@ -342,7 +366,8 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const TE = new TextEncoder(), TD = new TextDecoder();
 const _cleanups = new Set();
 const trackCleanup = (fn) => {
-  const wrap = async () => { _cleanups.delete(wrap); await fn(); };
+  let pending;
+  const wrap = () => pending ??= Promise.resolve().then(fn).then(() => { _cleanups.delete(wrap); });
   _cleanups.add(wrap);
   return wrap;
 };
@@ -356,7 +381,7 @@ export class FakeEl {
       tagName: tag.toUpperCase(), doc, ownerDocument: doc, id: "", className: "", value: "", type: "",
       placeholder: "", autocomplete: "", accept: "", href: "", download: "", src: "", disabled: false, hidden: false,
       dataset: {}, attrs: new Map(), children: [], parentNode: null, listeners: new Map(), _text: "", files: [],
-      _scrollTop: 0, clientWidth: 390, clientHeight: 844, scrollHeightOverride: null, anims: [], focusN: 0, blurN: 0, rmN: 0, clicked: 0,
+      _scrollTop: 0, clientWidth: doc?._defW ?? 390, clientHeight: doc?._defH ?? 844, scrollHeightOverride: null, anims: [], focusN: 0, blurN: 0, rmN: 0, clicked: 0,
       classList: { toggle() {}, add() {}, remove() {} },
       style: { setProperty(k, v) { this[k] = v; }, removeProperty(k) { delete this[k]; } },
     });
@@ -406,7 +431,7 @@ export class FakeEl {
   }
   get scrollHeight() { return this.scrollHeightOverride ?? (parseFloat(this.children[0]?.style?.height) || 0); }
   get scrollTop() { return this._scrollTop; }
-  set scrollTop(v) { this._scrollTop = this.scrollHeight > 0 ? Math.max(0, Math.min(v, Math.max(0, this.scrollHeight - this.clientHeight))) : v; }
+  set scrollTop(v) { this._scrollTop = (this.scrollHeight > 0 || this.doc?._clamp0) ? Math.max(0, Math.min(v, Math.max(0, this.scrollHeight - this.clientHeight))) : v; }
   animate(frames, opts) { const a = { frames, opts, playState: "running", cancel() { this.playState = "idle"; } }; this.anims.push(a); return a; }
   setPointerCapture(id) { this.captured = id; }
   releasePointerCapture() {}
@@ -421,8 +446,8 @@ export class FakeEl {
 }
 
 export class FakeDoc {
-  constructor(charW = 7.5) {
-    this._charW = charW; this.clicked = []; this.activeElement = null; this._ls = new Map();
+  constructor(charW = 7.5, defW = 390, defH = 844, clamp0 = false) {
+    this._charW = charW; this._defW = defW; this._defH = defH; this._clamp0 = clamp0; this.clicked = []; this.activeElement = null; this._ls = new Map();
     this.fonts = { addEventListener() {}, removeEventListener() {} };
     this.body = new FakeEl("body", this); this.documentElement = new FakeEl("html", this);
   }
@@ -512,8 +537,16 @@ export function makeWasmJsonCaller(wasmPath) {
 
 async function makeVaultWorker({ workerPath, wasmBytes, bootId = 7, workerInc = 1, authEpoch = 1, lockEpoch = 1, v2Cid }) {
   const prevSelf = globalThis.self, fakeSelf = { onmessage: null };
-  globalThis.self = fakeSelf;
+  const hadSelf = Object.hasOwn(globalThis, "self");
   const { port1, port2 } = new MessageChannel();
+  const close = trackCleanup(() => {
+    try { port1.close(); }
+    finally {
+      try { port2.close(); }
+      finally { if (hadSelf) globalThis.self = prevSelf; else delete globalThis.self; }
+    }
+  });
+  globalThis.self = fakeSelf;
   await import(pathToFileURL(workerPath).href + `?w=${Date.now()}_${Math.random()}`);
   const onMsgType = typeof fakeSelf.onmessage;
   const pending = new Map(); let seq = 1;
@@ -524,31 +557,27 @@ async function makeVaultWorker({ workerPath, wasmBytes, bootId = 7, workerInc = 
   };
   const wait = (key, ms = 10000) => {
     let tm;
-    const p = new Promise((res) => pending.set(key, res)).finally(() => pending.delete(key));
-    const tp = new Promise((_, rej) => { tm = setTimeout(() => rej(new Error(`worker timeout: ${key}`)), ms); tm.unref?.(); });
-    return Promise.race([p, tp]).finally(() => clearTimeout(tm));
+    const p = new Promise((res) => pending.set(key, res));
+    const tp = new Promise((_, rej) => { tm = setTimeout(() => rej(new Error(`worker timeout: ${key}`)), ms); });
+    return Promise.race([p, tp]).finally(() => { pending.delete(key); clearTimeout(tm); });
   };
-  let closed = false;
-  const close = trackCleanup(() => {
-    if (closed) return;
-    closed = true;
-    try { port1.close(); } catch {}
-    try { port2.close(); } catch {}
-    globalThis.self = prevSelf;
-  });
-  const initP = wait("init"); initP.catch(() => {});
-  await Promise.resolve(fakeSelf.onmessage({ data: { type: "INIT_VAULT_WORKER", port: port2, wasmBytes: new Uint8Array(wasmBytes), bootId, workerInc, authEpoch, lockEpoch, v2Cid } }));
-  const initRes = await initP;
+  const initP = wait("init");
+  const [initRes] = await Promise.all([initP, Promise.resolve().then(() => fakeSelf.onmessage({ data: { type: "INIT_VAULT_WORKER", port: port2, wasmBytes: new Uint8Array(wasmBytes), bootId, workerInc, authEpoch, lockEpoch, v2Cid } }))]);
   return {
     onMsgType, initRes,
-    call: (op, extra = {}) => { const reqId = seq++; const p = wait(reqId); port1.postMessage({ ...extra, reqId, op, bootId, workerInc, authEpoch, lockEpoch }); return p; },
+    call: (op, extra = {}) => {
+      const reqId = seq++;
+      port1.postMessage({ ...extra, reqId, op, bootId, workerInc, authEpoch, lockEpoch });
+      return wait(reqId);
+    },
     close,
   };
 }
 
 const HELPERS = {
   fake_env: (o) => makeFakeEnv(o || {}),
-  fake_doc: (o) => new FakeDoc(o?.charW || 7.5),
+  fake_doc: (o) => new FakeDoc(o?.charW ?? 7.5, o?.defW ?? 390, o?.defH ?? 844, Boolean(o?.clamp0)),
+  vm_run: ({ code, ctx, filename = "vm.js" }) => { const c = vm.createContext(ctx); if (ctx.self === undefined) c.self = c; vm.runInContext(code, c, { filename }); return c; },
   fake_el: (o) => new FakeEl(o?.tag || "div", o?.doc || null),
   fake_clock: (o) => new FakeClock(o?.t ?? 1000),
   mock_ls: (o) => makeMockLs(o?.init || {}),
@@ -704,8 +733,9 @@ function getPath(env, p, opt = false) {
 
 function getCallable(env, ref) {
   if (typeof ref === "string") return { thisArg: undefined, fn: env[ref] };
-  const parent = ref.length === 2 ? (ref[0] === "global" ? globalThis : env[ref[0]]) : getPath(env, ref.slice(0, -1));
-  return { thisArg: parent, fn: parent[ref[ref.length - 1]] };
+  const parent = getPath(env, ref.slice(0, -1));
+  const k = ref[ref.length - 1];
+  return { thisArg: parent, fn: parent[(typeof k === "object" && k !== null) ? evalVal(k, env) : k] };
 }
 
 function evalVal(x, env) {
@@ -751,8 +781,9 @@ function evalVal(x, env) {
   if ("$le" in x) { const [a, b] = evalVal(x.$le, env); return a <= b; }
   if ("$gt" in x) { const [a, b] = evalVal(x.$gt, env); return a > b; }
   if ("$ge" in x) { const [a, b] = evalVal(x.$ge, env); return a >= b; }
-  if ("$and" in x) { for (const e of x.$and) if (!evalVal(e, env)) return false; return true; }
+  if ("$and" in x) { let v = true; for (const e of x.$and) { v = evalVal(e, env); if (!v) return v; } return v; }
   if ("$or" in x) { let v = false; for (const e of x.$or) { v = evalVal(e, env); if (v) return v; } return v; }
+  if ("$nullish" in x) return evalVal(x.$nullish[0], env) ?? evalVal(x.$nullish[1], env);
   if ("$not" in x) return !evalVal(x.$not, env);
   if ("$cond" in x) return evalVal(x.$cond[0], env) ? evalVal(x.$cond[1], env) : evalVal(x.$cond[2], env);
   if ("$typeof" in x) return typeof evalVal(x.$typeof, env);
@@ -774,6 +805,7 @@ function evalVal(x, env) {
   if ("$bitand" in x) { const [a, b] = evalVal(x.$bitand, env); return a & b; }
   if ("$bitxor" in x) { const [a, b] = evalVal(x.$bitxor, env); return a ^ b; }
   if ("$shl" in x) { const [a, b] = evalVal(x.$shl, env); return a << b; }
+  if ("$shr" in x) { const [a, b] = evalVal(x.$shr, env); return a >> b; }
   if ("$ushr" in x) { const [a, b] = evalVal(x.$ushr, env); return a >>> b; }
   if ("$floor" in x) return Math.floor(evalVal(x.$floor, env));
   if ("$isFin" in x) return Number.isFinite(evalVal(x.$isFin, env));
@@ -781,7 +813,7 @@ function evalVal(x, env) {
   if ("$bufEq" in x) { const [a, b] = evalVal(x.$bufEq, env); return Boolean(a && b && Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0); }
   if ("$findIdx" in x) { const [arr, vn, pred] = x.$findIdx; return (evalVal(arr, env) || []).findIndex((it, idx) => { const s = Object.create(env); s[vn] = it; s.$i = idx; return evalVal(pred, s); }); }
   if ("$fromEnt" in x) return Object.fromEntries(evalVal(x.$fromEnt, env) || []);
-  if ("$spread" in x) return Object.assign({}, ...x.$spread.map((e) => evalVal(e, env)));
+  if ("$spread" in x) return Object.fromEntries(x.$spread.flatMap((e) => Object.entries(evalVal(e, env) ?? {})));
   if ("$slice" in x) { const [a, s, e] = evalVal(x.$slice, env); return e === undefined ? a.slice(s) : a.slice(s, e); }
   if ("$includes" in x) { const [a, b] = evalVal(x.$includes, env); return Boolean(a?.includes?.(b)); }
   if ("$startsWith" in x) { const [a, b] = evalVal(x.$startsWith, env); return Boolean(String(a ?? "").startsWith(String(b))); }
@@ -794,24 +826,28 @@ function evalVal(x, env) {
   if ("$push" in x) return (a) => { env[x.$push].push(a); };
   if ("$inc" in x) return () => { const sc = findScope(env, x.$inc); sc[x.$inc] = (sc[x.$inc] || 0) + 1; return sc[x.$inc]; };
   if ("$throw" in x) return () => { const e = new Error(String(x.$throw[0] || "err")); if (x.$throw[1]) e.name = x.$throw[1]; throw e; };
-  if ("$fn" in x) {
-    const [argNames, body, ret] = x.$fn;
-    return function (...args) {
-      const s = Object.create(env); s.$this = this; s.$args = args;
-      for (let i = 0; i < argNames.length; i++) s[argNames[i]] = args[i];
-      if (body?.length) execSync(body, s, {});
-      return ret !== undefined ? evalVal(ret, s) : undefined;
-    };
+  if ("$invoke" in x) {
+    const [target, key, args] = x.$invoke, o = evalVal(target, env), k = evalVal(key, env);
+    const fn = k === undefined ? o : o[k];
+    if (typeof fn !== "function") throw new TypeError(`not callable: ${JSON.stringify(target)} ${String(k)}`);
+    return Reflect.apply(fn, k === undefined ? undefined : o, evalVal(args, env));
   }
-  if ("$afn" in x) {
-    const [argNames, body, ret] = x.$afn;
-    return async function (...args) {
-      const s = Object.create(env); s.$this = this; s.$args = args;
-      for (let i = 0; i < argNames.length; i++) s[argNames[i]] = args[i];
-      if (body?.length) await execSteps(body, s, {});
-      return ret !== undefined ? evalVal(ret, s) : undefined;
-    };
+  if ("$new" in x) { const [ctor, args] = x.$new; return Reflect.construct(evalVal(ctor, env), evalVal(args, env)); }
+  if ("$class" in x) {
+    const [ctor, methods] = evalVal(x.$class, env);
+    for (const [k, value] of Object.entries(methods)) Object.defineProperty(ctor.prototype, k, { value, writable: true, configurable: true });
+    return ctor;
   }
+  if ("$arrayCat" in x) return evalVal(x.$arrayCat, env).flatMap((xs) => [...xs]);
+  if ("$update" in x) {
+    const [k, delta, prefix] = x.$update, sc = findScope(env, k), prev = sc[k];
+    sc[k] += delta; return prefix ? sc[k] : prev;
+  }
+  if ("$propInc" in x) { const [o, k, delta] = evalVal(x.$propInc, env); return o[k] += delta; }
+  if ("$assign" in x) { const [k, v] = x.$assign; return findScope(env, k)[k] = evalVal(v, env); }
+  if ("$set" in x) { const [o, k, v] = evalVal(x.$set, env); return o[k] = v; }
+  if ("$fn" in x) return makeCallback(x.$fn, env, false);
+  if ("$afn" in x) return makeCallback(x.$afn, env, true);
   const o = {};
   for (const [k, v] of Object.entries(x)) {
     const rv = evalVal(v, env);
@@ -819,6 +855,44 @@ function evalVal(x, env) {
     else o[k] = rv;
   }
   return o;
+}
+
+// Nonlocal flow belongs to the enclosing fixture callback, not its error handler.
+class StepReturn { constructor(value) { this.value = value; } }
+const stepBreak = Symbol("break"), stepContinue = Symbol("continue");
+const isFlow = (e) => e instanceof StepReturn || e === stepBreak || e === stepContinue;
+const stepError = (e) => String(e?.stack || e);
+function makeCallback([argNames, body, ret, lexical = false, explicitAwait = false], env, async) {
+  function scope(self, args) {
+    const s = Object.create(env);
+    if (!lexical) s.$this = self;
+    s.$args = args;
+    for (let i = 0; i < argNames.length; i++) s[argNames[i]] = args[i];
+    return s;
+  }
+  if (async) return async function (...args) {
+    const s = scope(this, args);
+    try {
+      if (explicitAwait) {
+        const iter = mixedSteps(body || [], s);
+        let step = iter.next();
+        while (!step.done) {
+          let value;
+          try { value = await step.value; }
+          catch (e) { step = iter.throw(e); continue; }
+          step = iter.next(value);
+        }
+      } else if (body?.length) await execSteps(body, s, {});
+    }
+    catch (e) { if (e instanceof StepReturn) return e.value; throw e; }
+    return evalVal(ret, s);
+  };
+  return function (...args) {
+    const s = scope(this, args);
+    try { if (body?.length) execSync(body, s, {}); }
+    catch (e) { if (e instanceof StepReturn) return e.value; throw e; }
+    return evalVal(ret, s);
+  };
 }
 
 const mkTryErr = (e) => Object.defineProperty({ ok: false, err: String(e?.message || e), name: e?.name || "", isTypeError: e instanceof TypeError }, "raw", { value: e });
@@ -841,13 +915,69 @@ function execSync(steps, env, out) {
     } else if (op === "throw") { const e = new Error(String(evalVal(st[1], env))); if (st[2]) e.name = String(evalVal(st[2], env)); throw e; }
     else if (op === "throw_val") throw evalVal(st[1], env);
     else if (op === "if") { if (evalVal(st[1], env)) execSync(st[2], env, out); else if (st[3]) execSync(st[3], env, out); }
-    else if (op === "each") { for (const it of (evalVal(st[2], env) || [])) { const s = Object.create(env); s[st[1]] = it; execSync(st[3], s, out); } }
-    else if (op === "for") { const a = evalVal(st[2], env), b = evalVal(st[3], env); for (let i = a; i < b; i++) { const s = Object.create(env); s[st[1]] = i; execSync(st[4], s, out); } }
+    else if (op === "each" || op === "for" || op === "while") {
+      for (const [body, s] of loopSteps(st, env)) {
+        try { execSync(body, s, out); }
+        catch (e) { if (e === stepBreak) break; if (e !== stepContinue) throw e; }
+      }
+    } else if (op === "try_new") { try { const C = getPath(env, st[2]); env[st[1]] = { ok: true, v: new C(...evalVal(st[3] || [], env)) }; } catch (e) { env[st[1]] = mkTryErr(e); } }
+    else if (op === "try_block") {
+      try { execSync(st[1], env, out); }
+      catch (e) {
+        if (isFlow(e) || (!st[2] && !st[3]?.length)) throw e;
+        if (st[2]) env[st[2]] = mkTryErr(e);
+        if (st[3]?.length) execSync(st[3], env, out);
+      } finally { if (st[4]?.length) execSync(st[4], env, out); }
+    } else if (op === "sync") execSync(st[1], env, out);
+    else if (op === "ignore") evalVal(st[1], env);
+    else if (op === "return") throw new StepReturn(evalVal(st[1], env));
+    else if (op === "break") throw stepBreak;
+    else if (op === "continue") throw stepContinue;
     else if (op === "mk") env[st[1]] = HELPERS[st[2]](evalVal(st[3], env));
     else if (op === "resolve") getPath(env, st[1]).resolve(evalVal(st[2], env));
     else if (op === "reject") getPath(env, st[1]).reject(evalVal(st[2], env));
     else if (op === "out") out[evalVal(st[1], env)] = toJsonSafe(evalVal(st[2], env));
     else throw new Error(`sync unsupported op: ${op}`);
+  }
+}
+
+function* loopSteps(st, env) {
+  if (st[0] === "while") {
+    while (evalVal(st[1], env)) yield [st[2], env];
+  } else if (st[0] === "each") {
+    for (const it of (evalVal(st[2], env) || [])) {
+      const s = Object.create(env); s[st[1]] = it; yield [st[3], s];
+    }
+  } else {
+    const end = evalVal(st[3], env);
+    for (let i = evalVal(st[2], env); i < end; i++) {
+      const s = Object.create(env); s[st[1]] = i; yield [st[4], s];
+    }
+  }
+}
+
+// Only an explicit await yields. Browser event and microtask order otherwise stays synchronous.
+function* mixedSteps(steps, env, out = {}) {
+  for (const st of steps) {
+    const op = st[0];
+    if (op === "await") {
+      const value = yield evalVal(st[2], env);
+      if (st[1]) env[st[1]] = value;
+    } else if (op === "if") {
+      yield* mixedSteps((evalVal(st[1], env) ? st[2] : st[3]) || [], env, out);
+    } else if (op === "each" || op === "for" || op === "while") {
+      for (const [body, s] of loopSteps(st, env)) {
+        try { yield* mixedSteps(body, s, out); }
+        catch (e) { if (e === stepBreak) break; if (e !== stepContinue) throw e; }
+      }
+    } else if (op === "try_block") {
+      try { yield* mixedSteps(st[1], env, out); }
+      catch (e) {
+        if (isFlow(e) || (!st[2] && !st[3]?.length)) throw e;
+        if (st[2]) env[st[2]] = mkTryErr(e);
+        if (st[3]?.length) yield* mixedSteps(st[3], env, out);
+      } finally { if (st[4]?.length) yield* mixedSteps(st[4], env, out); }
+    } else execSync([st], env, out);
   }
 }
 
@@ -865,24 +995,10 @@ async function execSteps(steps, env, out) {
       env[st[1]] = mode === "utf8" ? fs.readFileSync(full, "utf8") : mode === "json" ? JSON.parse(fs.readFileSync(full, "utf8")) : new Uint8Array(fs.readFileSync(full));
     } else if (op === "write") {
       fs.writeFileSync(String(evalVal(st[1], env)), evalVal(st[2], env));
-    } else if (op === "let") env[st[1]] = evalVal(st[2], env);
-    else if (op === "mut") findScope(env, st[1])[st[1]] = evalVal(st[2], env);
-    else if (op === "set") { const t = getPath(env, st[1]); t[evalVal(st[2], env)] = evalVal(st[3], env); }
-    else if (op === "def_prop") { const t = getPath(env, st[1]); Object.defineProperty(t, evalVal(st[2], env), { configurable: true, value: evalVal(st[3], env) }); }
-    else if (op === "del") { const t = getPath(env, st[1]); delete t[evalVal(st[2], env)]; }
-    else if (op === "push") getPath(env, st[1]).push(evalVal(st[2], env));
-    else if (op === "inc") { const sc = findScope(env, st[1]); sc[st[1]] = (sc[st[1]] || 0) + (st[2] ?? 1); }
-    else if (op === "new") { const C = getPath(env, st[2]); env[st[1]] = new C(...evalVal(st[3] || [], env)); }
-    else if (op === "try_new") {
-      try { const C = getPath(env, st[2]); env[st[1]] = { ok: true, v: new C(...evalVal(st[3] || [], env)) }; }
-      catch (e) { env[st[1]] = mkTryErr(e); }
     } else if (op === "call") {
       const { thisArg, fn } = getCallable(env, st[2]);
       const r = await fn.apply(thisArg, evalVal(st[3] || [], env));
       if (st[1]) env[st[1]] = r;
-    } else if (op === "start") {
-      const { thisArg, fn } = getCallable(env, st[2]);
-      env[st[1]] = fn.apply(thisArg, evalVal(st[3] || [], env));
     } else if (op === "try") {
       try { const { thisArg, fn } = getCallable(env, st[2]); env[st[1]] = { ok: true, v: await fn.apply(thisArg, evalVal(st[3] || [], env)) }; }
       catch (e) { env[st[1]] = mkTryErr(e); }
@@ -892,8 +1008,6 @@ async function execSteps(steps, env, out) {
       catch (e) { env[st[1]] = mkTryErr(e); }
     } else if (op === "all") { const r = await Promise.all(evalVal(st[2], env)); if (st[1]) env[st[1]] = r; }
     else if (op === "defer") { let resolve, reject; const promise = new Promise((r, j) => { resolve = r; reject = j; }); env[st[1]] = { promise, resolve, reject }; }
-    else if (op === "resolve") getPath(env, st[1]).resolve(evalVal(st[2], env));
-    else if (op === "reject") getPath(env, st[1]).reject(evalVal(st[2], env));
     else if (op === "sleep") await new Promise((r) => setTimeout(r, evalVal(st[1], env)));
     else if (op === "flush") { const n = evalVal(st[1], env) ?? 8; for (let i = 0; i < n; i++) await Promise.resolve(); }
     else if (op === "xor") {
@@ -907,23 +1021,23 @@ async function execSteps(steps, env, out) {
       env[st[1]] = src instanceof WebAssembly.Module ? new WebAssembly.Instance(src, imps) : (await WebAssembly.instantiate(src, imps)).instance;
     } else if (op === "wasm_mem") env[st[1]] = new WebAssembly.Memory(evalVal(st[2], env));
     else if (op === "mk") env[st[1]] = await HELPERS[st[2]](evalVal(st[3], env));
-    else if (op === "throw") { const e = new Error(String(evalVal(st[1], env))); if (st[2]) e.name = String(evalVal(st[2], env)); throw e; }
-    else if (op === "throw_val") throw evalVal(st[1], env);
     else if (op === "if") { if (evalVal(st[1], env)) await execSteps(st[2], env, out); else if (st[3]) await execSteps(st[3], env, out); }
-    else if (op === "each") { for (const it of (evalVal(st[2], env) || [])) { const s = Object.create(env); s[st[1]] = it; await execSteps(st[3], s, out); } }
-    else if (op === "for") { const a = evalVal(st[2], env), b = evalVal(st[3], env); for (let i = a; i < b; i++) { const s = Object.create(env); s[st[1]] = i; await execSteps(st[4], s, out); } }
-    else if (op === "while") { while (evalVal(st[1], env)) await execSteps(st[2], env, out); }
+    else if (op === "each" || op === "for" || op === "while") {
+      for (const [body, s] of loopSteps(st, env)) {
+        try { await execSteps(body, s, out); }
+        catch (e) { if (e === stepBreak) break; if (e !== stepContinue) throw e; }
+      }
+    }
     else if (op === "try_block") {
       try { await execSteps(st[1], env, out); }
       catch (e) {
-        if (!st[2] && !(st[3] && st[3].length)) throw e;
-        if (st[2]) env[st[2]] = Object.defineProperty({ err: String(e?.message || e), name: e?.name || "" }, "raw", { value: e });
+        if (isFlow(e) || (!st[2] && !st[3]?.length)) throw e;
+        if (st[2]) env[st[2]] = mkTryErr(e);
         if (st[3]?.length) await execSteps(st[3], env, out);
       }
       finally { if (st[4]?.length) await execSteps(st[4], env, out); }
-    } else if (op === "out") out[evalVal(st[1], env)] = toJsonSafe(evalVal(st[2], env));
-    else if (op === "out_merge") Object.assign(out, toJsonSafe(evalVal(st[1], env)));
-    else throw new Error(`unknown step op: ${op}`);
+    } else if (op === "out_merge") Object.assign(out, toJsonSafe(evalVal(st[1], env)));
+    else execSync([st], env, out);
   }
 }
 
@@ -937,34 +1051,32 @@ function toJsonSafe(v) {
 }
 
 async function flushWrite(stream, text) {
-  await new Promise((res) => { if (!stream.write(text, res)) stream.once("drain", res); });
+  await new Promise((resolve, reject) => stream.write(text, (err) => err ? reject(err) : resolve()));
 }
 
 async function runCleanups() {
-  const fns = [..._cleanups]; _cleanups.clear();
+  const fns = [..._cleanups];
   if (!fns.length) return;
   let tm;
-  const tout = new Promise((r) => { tm = setTimeout(r, 2000); tm.unref?.(); });
-  await Promise.race([Promise.allSettled(fns.map((f) => Promise.resolve().then(f))), tout]);
-  clearTimeout(tm);
+  const timeout = new Promise((_, reject) => { tm = setTimeout(() => reject(new Error("bridge cleanup timed out")), 2000); });
+  try {
+    const settled = await Promise.race([Promise.allSettled(fns.map((f) => Promise.resolve().then(f))), timeout]);
+    const errors = settled.filter((r) => r.status === "rejected").map((r) => r.reason);
+    if (errors.length) throw new AggregateError(errors, "bridge cleanup failed");
+  } finally { clearTimeout(tm); }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.stdin.on("error", () => {});
-  process.stdout.on("error", () => process.exit(0));
+  if (process.argv[2] === "--bun-only" && (typeof Bun !== "object" || typeof Bun.version !== "string")) process.exit(3);
   let exitCode = 0, outText = "", errText = "";
   try {
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
     const raw = Buffer.concat(chunks).toString("utf8");
-    if (!raw.trim()) { await runCleanups(); process.exit(0); }
-    const req = JSON.parse(raw);
-    if (req.quit || req.op === "quit") {
-      await runCleanups();
-      await flushWrite(process.stdout, '{"ok":true}');
-      process.exit(0);
-    }
-    const rootEnv = { REPO_ROOT, argv: process.argv.slice(2), ENV: process.env, NODE_VERSION: process.version, NODE_MAJOR: parseInt(process.versions.node.split(".")[0], 10), resolveObjectURL, Uint8Array, Int16Array, Uint32Array, BigInt64Array, ArrayBuffer, DataView, Blob, Map, Set, Promise, Object, Array, Number, String, Boolean, Math, JSON, Date, Error, TypeError, RangeError, Event, Response, WebAssembly, WebSocket: globalThis.WebSocket, AbortController, TextDecoder, TextEncoder, fetch: globalThis.fetch, structuredClone, setTimeout, clearTimeout, queueMicrotask, performance };
+    const req = raw.trim() ? JSON.parse(raw) : null;
+    if (req?.quit || req?.op === "quit") outText = '{"ok":true}';
+    else if (req) {
+    const rootEnv = { REPO_ROOT, argv: process.argv.slice(2), ENV: process.env, NODE_VERSION: process.version, NODE_MAJOR: parseInt(process.versions.node.split(".")[0], 10), Bun: typeof Bun === "object" ? Bun : null, process, console, Buffer, parseFloat, parseInt, resolveObjectURL, Uint8Array, Int16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt, BigInt64Array, BigUint64Array, ArrayBuffer, DataView, Blob, Map, Set, Promise, Object, Array, Number, String, Boolean, Symbol, Math, JSON, Date, Error, TypeError, RangeError, Event, Request, Response, ReadableStream, URL, URLSearchParams, WebAssembly, WebSocket: globalThis.WebSocket, AbortController, TextDecoder, TextEncoder, crypto: globalThis.crypto, fetch: globalThis.fetch, structuredClone, setTimeout, clearTimeout, setImmediate, queueMicrotask, performance, fs, path, pathToFileURL, vm, zlib, fakeSeg };
     const rootOut = {};
     if (req.init) await execSteps(req.init, rootEnv, rootOut);
     if (req.ops) {
@@ -988,11 +1100,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       if (req.steps) await execSteps(req.steps, rootEnv, rootOut);
       outText = JSON.stringify(rootOut);
     }
+    }
   } catch (e) {
     exitCode = 1;
     errText = String(e?.stack || e) + "\n";
   } finally {
-    await runCleanups();
+    try { await runCleanups(); }
+    catch (e) {
+      exitCode = 1;
+      errText += stepError(e) + "\n";
+      for (const cause of e.errors || []) errText += stepError(cause) + "\n";
+    }
   }
   if (exitCode === 0) await flushWrite(process.stdout, outText);
   else await flushWrite(process.stderr, errText);

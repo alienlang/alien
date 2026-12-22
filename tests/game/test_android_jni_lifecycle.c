@@ -44,28 +44,23 @@ JNIEnv *jni_mock_env(void) { return &g_env_val; }
 int32_t jni_arr_len(jbyteArray a) { return a ? (int32_t)a->len : 0; }
 const uint8_t *jni_arr_data(jbyteArray a) { return a ? (const uint8_t *)a->data : NULL; }
 
-static int g_booted = 0, g_step_count = 0, g_ovr_seen = 0, g_force_large = 0, g_last_needed = 0;
-int32_t jni_stub_get(int32_t f) { return (f == 0) ? g_booted : ((f == 1) ? g_ovr_seen : g_step_count); }
-void jni_stub_set_large(int32_t on) { g_force_large = on; }
-extern int64_t ag_render_fixture_s(uint8_t *out, int64_t cap, int64_t step, int64_t ovr, int64_t extra);
+/* JNI/game C-ABI adapters; fixture validation, state transitions and bytes live in Alien-S. */
+static int64_t g_fixture[5]; /* booted, steps, overrides, mode, last needed */
+extern int64_t ag_fixture_init_s(int64_t seed, int64_t vw, int64_t vh);
+extern int64_t ag_fixture_step_s(int64_t *state, int64_t size, int64_t il, int64_t ol, int64_t dt);
+extern int64_t ag_fixture_render_s(int64_t *state, int64_t size, uint8_t *out, int64_t cap);
 
-int32_t alien_lib_init(void) { g_booted = 1; return 0; }
+int32_t jni_stub_get(int32_t f) { return (int32_t)g_fixture[f == 0 ? 0 : (f == 1 ? 2 : 1)]; }
+void jni_stub_set_large(int32_t on) { g_fixture[3] = on; }
+int32_t alien_lib_init(void) { g_fixture[0] = 1; return 0; }
 int32_t ag_abi_version(void) { return AG_ABI_VERSION; }
-int32_t ag_init(int32_t seed, int32_t vw, int32_t vh) { return (seed > 0 && vw >= 120 && vh >= 120) ? 0 : AG_ERR_BAD_INPUT; }
+int32_t ag_init(int32_t seed, int32_t vw, int32_t vh) { return (int32_t)ag_fixture_init_s(seed, vw, vh); }
 int32_t ag_step(const uint8_t *ib, int32_t il, const uint8_t *ob, int32_t ol, int32_t dt) {
-    if (!ib || il < 64 || dt <= 0) return AG_ERR_BAD_INPUT;
-    if (ob && ol >= 16) g_ovr_seen++;
-    g_step_count++; return 0;
+    return (int32_t)ag_fixture_step_s(g_fixture, sizeof(g_fixture), ib ? il : 0, ob ? ol : 0, dt);
 }
-int32_t ag_last_needed(void) { return g_last_needed; }
+int32_t ag_last_needed(void) { return (int32_t)g_fixture[4]; }
 int32_t ag_render(uint8_t *out, int32_t cap) {
-    if (g_force_large == 2) {
-        g_last_needed = 44; if (!out || cap < 44) return AG_ERR_BUF_TOO_SMALL;
-        uint32_t h[6] = { 0x4c444741u, 1u, 0u, 40u, 360u, 640u };
-        memset(out, 0, 44); memcpy(out, h, sizeof(h)); return 44;
-    }
-    int64_t extra = (g_force_large == 1) ? 260 : 0, need = 192 + extra * 32;
-    g_last_needed = (int32_t)need; if (!out || cap < need) return AG_ERR_BUF_TOO_SMALL;
-    int64_t wrote = ag_render_fixture_s(out, (int64_t)cap, (int64_t)g_step_count, (int64_t)g_ovr_seen, extra);
-    assert(wrote == need); return (int32_t)wrote;
+    const int64_t wrote = ag_fixture_render_s(g_fixture, sizeof(g_fixture), out, out && cap > 0 ? cap : 0);
+    assert(wrote == (cap < g_fixture[4] || !out ? AG_ERR_BUF_TOO_SMALL : g_fixture[4]));
+    return (int32_t)wrote;
 }

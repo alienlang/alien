@@ -1,0 +1,785 @@
+;;; tests/game/games_html_vm_ops.aln -- Pure-Alien HTML <script type="module"> VM scenario suite
+;;; replacing tests/web/games_html_vm_shim.mjs. Exercises real generated build/games-site/*/index.html
+;;; scripts (live-remote, 6 sibling games, saucer_breaker, rollback-lab) via tests/web/desktop_e2e_shim.mjs.
+
+(module games_html_vm_ops
+  (export run-html-vm-suite)
+
+  (import game_bridge :as b)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Fail loudly when an HTML VM assertion fails.
+  (def- chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "FAIL: html-vm: " msg))))
+
+  ;; Extract inner body of the first <script type="module">...</script> tag.
+  (def- extract-module-script ((html str) (label str)) -> str
+    (let* ((open "<script type=\"module\">")
+           (p0 (string-find html open 0))
+           (_ (chk (fx>= p0 0) (cat label ": missing <script type=\"module\">")))
+           (start (fx+ p0 (len open)))
+           (p1 (string-find html "</script>" start))
+           (_ (chk (fx>= p1 0) (cat label ": missing </script>"))))
+      (sub html start p1)))
+
+  ;; Skip ASCII spaces/tabs forward from pos.
+  (def- skip-sp ((src str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (or (fx= (byte src pos) 32) (fx= (byte src pos) 9)))
+      (skip-sp src (fx+ pos 1) n) pos))
+
+  ;; Find end of an import statement line (handling multi-line `import { ... } from '...';`).
+  (def- skip-import-stmt ((src str) (pos i64) (n i64)) -> i64
+    (let ((nl (string-find src "\n" pos)))
+      (if (fx< nl 0) n
+        (let ((line (sub src pos nl)))
+          (if (or (s/contains line " from '") (s/contains line " from \""))
+            (fx+ nl 1)
+            (skip-import-stmt src (fx+ nl 1) n))))))
+
+  ;; Strip ES module `import ... from '...';` statements from script body in O(N) via strbuf.
+  (def- strip-imports-loop ((src str) (pos i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= pos n) (strbuf-to-str sb)
+      (let* ((i0 (skip-sp src pos n))
+             (is-imp (and (fx<= (fx+ i0 7) n)
+                          (equal (sub src i0 (fx+ i0 6)) "import")
+                          (or (fx= (byte src (fx+ i0 6)) 32) (fx= (byte src (fx+ i0 6)) 9)
+                              (fx= (byte src (fx+ i0 6)) 123) (fx= (byte src (fx+ i0 6)) 42)))))
+        (if is-imp
+          (strip-imports-loop src (skip-import-stmt src i0 n) n sb)
+          (let ((nl (string-find src "\n" pos)))
+            (if (fx< nl 0)
+              (strbuf-to-str (strbuf-push-str! sb (sub src pos n)))
+              (strip-imports-loop src (fx+ nl 1) n (strbuf-push-str! sb (sub src pos (fx+ nl 1))))))))))
+
+  ;; Extract first preset identifier after `const PRESETS = {` in HTML script.
+  (def- scan-ident ((src str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n) pos
+      (let ((c (byte src pos)))
+        (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+          (scan-ident src (fx+ pos 1) n) pos))))
+
+  (def- extract-first-preset ((html str) (label str)) -> str
+    (let* ((pat "const PRESETS = {")
+           (p0 (string-find html pat 0))
+           (_ (chk (fx>= p0 0) (cat label ": missing const PRESETS")))
+           (i0 (fx+ p0 (len pat)))
+           (n (len html))
+           (i1 (skip-ws html i0 n))
+           (i2 (scan-ident html i1 n)))
+      (chk (fx> i2 i1) (cat label ": empty PRESETS key"))
+      (sub html i1 i2)))
+
+  (def- skip-ws ((src str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n)
+             (or (fx= (byte src pos) 32) (fx= (byte src pos) 9)
+                 (fx= (byte src pos) 10) (fx= (byte src pos) 13)))
+      (skip-ws src (fx+ pos 1) n) pos))
+
+  ;; Build FakeWorker constructor expression for HTML VM scenarios.
+  (def- mk-fake-worker-ctor () -> (map str any)
+    (b/jfn (list "url")
+      (list
+        (b/s-let "w" (b/r "$this"))
+        (b/s-set "w" "url" (b/r "url")) (b/s-set "w" "sent" (b/jvec))
+        (b/s-set "w" "terminated" (b/jf)) (b/s-set "w" "onmessage" (b/jn)) (b/s-set "w" "onerror" (b/jn))
+        (b/s-set "w" "reply" (b/jfn (list "data")
+          (list (b/s-if (b/jand (list (b/jnot (b/rp (list "w" "terminated"))) (b/rp (list "w" "onmessage"))))
+                  (list (b/s-call0 (list "w" "onmessage") (list (b/jmap (list (cons "data" (b/r "data")))))))))
+          (b/jundef)))
+        (b/s-set "w" "fail" (b/jfn (list "message")
+          (list (b/s-if (b/jand (list (b/jnot (b/rp (list "w" "terminated"))) (b/rp (list "w" "onerror"))))
+                  (list (b/s-call0 (list "w" "onerror") (list (b/jmap (list (cons "message" (b/r "message")))))))))
+          (b/jundef)))
+        (b/s-set "w" "terminate" (b/jfn nil (list (b/s-set "w" "terminated" (b/jt))) (b/jundef)))
+        (b/s-set "w" "postMessage" (b/jfn (list "msg")
+          (list (b/s-if (b/jnot (b/rp (list "w" "terminated")))
+                  (list
+                    (b/s-push (list "w" "sent") (b/r "msg"))
+                    (b/s-if (b/jeq (b/rp (list "msg" "type")) "init")
+                      (list
+                        (b/s-let "lb" (b/rp (list "msg" "livecBytes")))
+                        (b/s-let "hasLb" (b/jf))
+                        (b/s-if (b/r "lb")
+                          (list (b/s-new "u" "Uint8Array" (list (b/r "lb")))
+                                (b/s-mut "hasLb" (b/jgt (b/rp (list "u" "byteLength")) 0))))
+                        (b/s-if2 (b/jnot (b/r "hasLb"))
+                          (list (b/s-call0 "queueMicrotask" (list (b/jfn nil
+                            (list (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                              (cons "type" "error") (cons "id" (b/rp (list "msg" "id")))
+                              (cons "error" "CompileError: missing livecBytes")))))) (b/jundef)))))
+                          (list (b/s-if (b/jne (b/rp (list "opts" "autoReady")) (b/jf))
+                            (list (b/s-call0 "queueMicrotask" (list (b/jfn nil
+                              (list (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                                (cons "type" "init_ok") (cons "id" (b/rp (list "msg" "id")))
+                                (cons "version" 1)))))) (b/jundef)))))))))))))
+          (b/jundef)))
+        (b/s-push "workers" (b/r "w")))
+      (b/jundef)))
+
+  ;; Build FakeHost constructor expression for HTML VM scenarios.
+  (def- mk-fake-host-ctor ((noop any)) -> (map str any)
+    (b/jfn nil
+      (list
+        (b/s-let "h" (b/r "$this"))
+        (b/s-set "h" "mutatorGen" 0)
+        (b/s-new "p64" "Float64Array" (list 64))
+        (b/s-set "h" "params" (b/r "p64")) (b/s-set "h" "lastTick" 0) (b/s-set "h" "lastFrame" (b/jn))
+        (b/s-set "h" "historyEpoch" 0) (b/s-set "h" "audio" (b/jmap (list (cons "muted" (b/jt)))))
+        (b/s-set "h" "lifecycleState" "running") (b/s-set "h" "ovrs" (b/jvec))
+        (b/s-set "h" "contract" (b/jmap (list (cons "slots" (b/jfill 16 (b/jmap (list (cons "min" 0) (cons "max" 500) (cons "def" 100))))))))
+        (b/s-set "h" "boot" (b/jafn nil nil (b/jmap (list (cons "tick" 0) (cons "commitSeq" 0)))))
+        (b/s-set "h" "stepAndRender" (b/jafn (list "_a" "_d" "ovr")
+          (list (b/s-if (b/r "ovr") (list (b/s-push (list "h" "ovrs") (b/r "ovr"))))
+                (b/s-set "h" "lastTick" (b/jadd (b/rp (list "h" "lastTick")) 1))
+                (b/s-set "h" "lastFrame" (b/jmap (list (cons "commitSeq" (b/rp (list "h" "lastTick")))))))
+          (b/jmap (list (cons "tick" (b/rp (list "h" "lastTick"))) (cons "commitSeq" (b/rp (list "h" "lastTick")))))))
+        (b/s-set "h" "render" noop) (b/s-set "h" "destroy" noop) (b/s-set "h" "setParam" noop)
+        (b/s-set "h" "resetParams" noop) (b/s-set "h" "resetParamsToDefault" noop)
+        (b/s-set "h" "readTelemetry" (b/jfn nil (list (b/s-new "t64" "Float64Array" (list 64))) (b/r "t64")))
+        (b/s-push "hosts" (b/r "h")))
+      (b/jundef)))
+
+  ;; Build reusable init steps defining `mkHarness(body, opts)` for FakeDOM/FakeWorker VM scenarios.
+  (def- html-vm-init-steps () -> (list any)
+    (let* ((noop (b/jfn nil nil (b/jundef)))
+           (add-l (b/jfn (list "t" "f")
+                    (list (b/s-if (b/jnot (b/rp (list "$this" "listeners" (b/r "t"))))
+                                  (list (b/s-set (list "$this" "listeners") (b/r "t") (b/jvec))))
+                          (b/s-push (list "$this" "listeners" (b/r "t")) (b/r "f")))
+                    (b/jundef)))
+           (mk-el-fn (b/jfn (list "id")
+                       (list (b/s-if (b/jnot (b/rp (list "els" (b/r "id"))))
+                               (list (b/s-set "els" (b/r "id")
+                                       (b/jmap (list
+                                         (cons "id" (b/r "id")) (cons "textContent" "") (cons "value" "")
+                                         (cons "hidden" (b/jt)) (cons "innerHTML" "") (cons "className" "")
+                                         (cons "listeners" (b/jmap nil))
+                                         (cons "classList" (b/jmap (list (cons "add" noop) (cons "remove" noop) (cons "toggle" noop))))
+                                         (cons "addEventListener" add-l) (cons "appendChild" noop)
+                                         (cons "querySelectorAll" (b/jfn (list "s") nil
+                                           (b/jcond (b/jand (list (b/rp (list "opts" "preset")) (b/jeq (b/r "s") "[data-preset]")))
+                                                    (b/jlist (list (b/r "presetBtn"))) (b/jvec))))
+                                         (cons "getBoundingClientRect" (b/jfn nil nil
+                                           (b/jmap (list (cons "left" 0) (cons "top" 0) (cons "width" 360) (cons "height" 640)))))
+                                         (cons "getContext" (b/jfn nil nil (b/jn)))))))))
+                       (b/rp (list "els" (b/r "id")))))
+           (fake-worker-ctor (mk-fake-worker-ctor))
+           (fake-host-ctor (mk-fake-host-ctor noop)))
+      (list
+        (b/s-let "mkHarness"
+          (b/jafn (list "body" "opts")
+            (list
+              (b/s-if (b/jnot (b/r "opts")) (list (b/s-mut "opts" (b/jmap nil))))
+              (b/s-let "now" 0) (b/s-let "tid" 0)
+              (b/s-new "timers" "Map" nil)
+              (b/s-let "rafs" (b/jvec)) (b/s-let "workers" (b/jvec))
+              (b/s-let "els" (b/jmap nil)) (b/s-let "hosts" (b/jvec))
+              (b/s-let "presetBtn" (b/jmap (list
+                (cons "dataset" (b/jmap (list (cons "preset" (b/rp (list "opts" "preset"))))))
+                (cons "listeners" (b/jmap nil)) (cons "addEventListener" add-l))))
+              (b/s-let "el" mk-el-fn)
+              (b/s-let "flush" (b/jafn nil
+                (list (b/s-for "fi" 0 20
+                        (list (b/s-defer "df")
+                              (b/s-call0 "setImmediate" (list (b/rp (list "df" "resolve"))))
+                              (b/s-await "" (b/rp (list "df" "promise"))))))
+                (b/jundef)))
+              (b/s-let "advance" (b/jafn (list "ms")
+                (list
+                  (b/s-let "end" (b/jadd (b/r "now") (b/r "ms")))
+                  (b/s-let "cont" (b/jt))
+                  (b/s-while (b/r "cont")
+                    (list
+                      (b/s-let "nxId" (b/jn)) (b/s-let "nxT" (b/jn))
+                      (b/s-each "ent" (b/jentries (b/r "timers"))
+                        (list
+                          (b/s-let "k" (b/rp (list "ent" 0))) (b/s-let "t" (b/rp (list "ent" 1)))
+                          (b/s-if (b/jand (list (b/jle (b/rp (list "t" "at")) (b/r "end"))
+                                                (b/jor (list (b/jisnull (b/r "nxT"))
+                                                             (b/jlt (b/rp (list "t" "at")) (b/ropt (list "nxT" "at")))))))
+                            (list (b/s-mut "nxId" (b/r "k")) (b/s-mut "nxT" (b/r "t"))))))
+                      (b/s-if2 (b/jisnull (b/r "nxT"))
+                        (list (b/s-mut "cont" (b/jf)))
+                        (list (b/s-mut "now" (b/rp (list "nxT" "at")))
+                              (b/s-call0 (list "timers" "delete") (list (b/r "nxId")))
+                              (b/s-start "_" (list "nxT" "f") nil)
+                              (b/s-call0 "flush" nil)))))
+                  (b/s-mut "now" (b/r "end"))
+                  (b/s-call0 "flush" nil))
+                (b/jundef)))
+              (b/s-let "frame" (b/jafn nil
+                (list (b/s-call "fs2" (list "rafs" "splice") (list 0))
+                      (b/s-each "fn" (b/r "fs2") (list (b/s-call0 "fn" (list (b/r "now")))))
+                      (b/s-call0 "flush" nil))
+                (b/jundef)))
+              (b/s-let "click" (b/jafn (list "id")
+                (list (b/s-call "e" "el" (list (b/r "id")))
+                      (b/s-each "fn" (b/jor (list (b/rp (list "e" "listeners" "click")) (b/jvec)))
+                        (list (b/s-start "_" "fn" nil)))
+                      (b/s-call0 "flush" nil))
+                (b/jundef)))
+              (b/s-let "clickPreset" (b/jafn nil
+                (list (b/s-each "fn" (b/jor (list (b/rp (list "presetBtn" "listeners" "click")) (b/jvec)))
+                        (list (b/s-start "_" "fn" nil)))
+                      (b/s-call0 "flush" nil))
+                (b/jundef)))
+              (b/s-let "cid" (b/jfn (list "w")
+                (list (b/s-let "cs" (b/jfilter (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "compile"))))
+                (b/rp (list "cs" (b/jsub (b/jlen (b/r "cs")) 1) "id"))))
+              (b/s-let "runs" (b/jfn (list "w") nil
+                (b/jfilter (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "run"))))
+              (b/s-let "ctx" (b/jmap (list
+                (cons "document" (b/jmap (list
+                  (cons "getElementById" (b/r "el")) (cons "activeElement" (b/jn))
+                  (cons "querySelectorAll" (b/jfn nil nil (b/jvec)))
+                  (cons "createElement" (b/jfn nil nil (b/jmap (list
+                    (cons "className" "") (cons "textContent" "") (cons "innerHTML" "") (cons "type" "")
+                    (cons "min" "") (cons "max" "") (cons "step" "") (cons "value" "")
+                    (cons "classList" (b/jmap (list (cons "add" noop) (cons "remove" noop) (cons "toggle" noop))))
+                    (cons "addEventListener" noop) (cons "appendChild" noop))))))))
+                (cons "window" (b/jmap (list (cons "addEventListener" noop) (cons "devicePixelRatio" 1)
+                                             (cons "location" (b/jmap (list (cons "href" "") (cons "search" "")))))))
+                (cons "console" (b/r "console"))
+                (cons "setTimeout" (b/jfn (list "f" "ms")
+                  (list (b/s-inc "tid" 1)
+                        (b/s-call0 (list "timers" "set") (list (b/r "tid") (b/jmap (list (cons "f" (b/r "f")) (cons "at" (b/jadd (b/r "now") (b/r "ms"))))))))
+                  (b/r "tid")))
+                (cons "clearTimeout" (b/jfn (list "id") (list (b/s-call0 (list "timers" "delete") (list (b/r "id")))) (b/jundef)))
+                (cons "requestAnimationFrame" (b/jfn (list "f") (list (b/s-push "rafs" (b/r "f"))) (b/jlen (b/r "rafs"))))
+                (cons "performance" (b/jmap (list (cons "now" (b/jfn nil nil (b/r "now"))))))
+                (cons "fetch" (b/jafn (list "url")
+                  (list
+                    (b/s-let "isLv" (b/jinc (b/sstr (b/r "url")) "livec"))
+                    (b/s-if (b/jand (list (b/rp (list "opts" "fetchThrow")) (b/r "isLv")))
+                      (list (b/s-throw "Failed to fetch" "TypeError")))
+                    (b/s-let "bad" (b/jand (list (b/jeq (b/rp (list "opts" "fetchOk")) (b/jf)) (b/r "isLv")))))
+                  (b/jmap (list (cons "ok" (b/jnot (b/r "bad"))) (cons "status" (b/jcond (b/r "bad") 404 200))
+                                (cons "arrayBuffer" (b/jafn nil (list (b/s-new "ab8" "ArrayBuffer" (list 8))) (b/r "ab8")))))))
+                (cons "Worker" fake-worker-ctor) (cons "AlienGameHost" fake-host-ctor)
+                (cons "FramePacer" (b/jfn nil
+                  (list (b/s-set "$this" "tick" (b/jfn nil nil 16.67))
+                        (b/s-set "$this" "record" noop)
+                        (b/s-set "$this" "formatBadge" (b/jfn nil nil "60 FPS"))) (b/jundef)))
+                (cons "pollGamepadMask" (b/jfn nil nil 0)) (cons "prefersReducedMotion" (b/jfn nil nil (b/jf)))
+                (cons "AlienAudio" (b/jfn nil
+                  (list (b/s-set "$this" "muted" (b/jt)) (b/s-set "$this" "unlock" noop) (b/s-set "$this" "setMusicEnabled" noop)) (b/jundef)))
+                (cons "AlienAudioRtEngine" (b/jfn nil
+                  (list (b/s-set "$this" "muted" (b/jt)) (b/s-set "$this" "unlock" noop) (b/s-set "$this" "setMusicEnabled" noop)
+                        (b/s-set "$this" "initWasm" (b/jafn nil nil (b/jundef)))
+                        (b/s-set "$this" "loadWasm" (b/jafn nil nil (b/jundef)))
+                        (b/s-set "$this" "dispatchFrame" noop) (b/s-set "$this" "dispatchAgdl" noop)) (b/jundef)))
+                (cons "AlienGameStore" (b/jfn nil
+                  (list (b/s-set "$this" "init" (b/jafn nil nil "memory"))
+                        (b/s-set "$this" "open" (b/jafn nil nil "memory"))
+                        (b/s-set "$this" "getJson" (b/jafn (list "_k" "d") nil (b/r "d")))
+                        (b/s-set "$this" "recordHighScore" noop)) (b/jundef)))
+                (cons "Agmp1StreamGate" noop) (cons "buildAgmp1CanonicalMsg" (b/jfn nil nil (b/u8 0)))
+                (cons "encodeAgin" (b/jfn nil nil (b/u8 0))) (cons "renderAgdlToCanvas2D" noop)
+                (cons "encodeAgmpShareUrl" (b/jfn nil nil "")) (cons "decodeAgmpFromLocation" (b/jfn nil nil (b/jn)))
+                (cons "encodeReplayShareUrl" (b/jfn nil nil "")) (cons "decodeReplayFromLocation" (b/jfn nil nil (b/jn)))
+                (cons "crypto" (b/jmap nil))
+                (cons "URLSearchParams" (b/r "URLSearchParams")) (cons "Uint8Array" (b/r "Uint8Array"))
+                (cons "Float64Array" (b/r "Float64Array")) (cons "ArrayBuffer" (b/r "ArrayBuffer"))
+                (cons "BigInt" (b/r "BigInt")) (cons "Math" (b/r "Math")) (cons "Error" (b/r "Error"))
+                (cons "Promise" (b/r "Promise")) (cons "Map" (b/r "Map")) (cons "Set" (b/r "Set"))
+                (cons "Number" (b/r "Number")) (cons "String" (b/r "String"))
+                (cons "parseFloat" (b/r "parseFloat")) (cons "queueMicrotask" (b/r "queueMicrotask")))))
+              (b/s-mk "" "vm_run" (b/jmap (list (cons "code" (b/r "body")) (cons "ctx" (b/r "ctx")) (cons "filename" "page.js"))))
+              (b/s-call0 "flush" nil))
+            (b/jmap (list (cons "el" (b/r "el")) (cons "workers" (b/r "workers")) (cons "hosts" (b/r "hosts"))
+                          (cons "advance" (b/r "advance")) (cons "frame" (b/r "frame")) (cons "click" (b/r "click"))
+                          (cons "flush" (b/r "flush")) (cons "clickPreset" (b/r "clickPreset"))
+                          (cons "cid" (b/r "cid")) (cons "runs" (b/r "runs")))))))))
+
+  ;; Helper steps: compile_res reply on worker w.
+  (def- reply-compile-ok ((w-ref str)) -> (list any)
+    (list
+      (b/s-call "cId" (list "h" "cid") (list (b/r w-ref)))
+      (b/s-call0 (list w-ref "reply") (list (b/jmap (list
+        (cons "type" "compile_res") (cons "id" (b/r "cId")) (cons "ok" (b/jt))
+        (cons "totalMs" 1) (cons "compileMs" 0.5) (cons "wasmBytesLen" 1200)))))
+      (b/s-call0 (list "h" "flush") nil)))
+
+  ;; Helper steps: pump up to max-n frames until worker w has sent a `run` message.
+  (def- pump-until-run ((w-ref str) (max-n i64)) -> (vec any)
+    (b/s-for "pi" 0 max-n
+      (list (b/s-if (b/jnot (b/jsome (b/rp (list w-ref "sent")) "x" (b/jeq (b/rp (list "x" "type")) "run")))
+              (list (b/s-call0 (list "h" "frame") nil))))))
+
+  ;; Helper: standard scenario wrapper returning step block.
+  (def- sc-wrap ((body-var str) (opts any) (acts (list any))) -> (list any)
+    (append (list (b/s-call "h" "mkHarness" (list (b/r body-var) opts))) acts))
+
+  ;; Build the 10 live-remote/index.html scenario blocks.
+  (def- remote-scenarios () -> (list any)
+    (let* ((opt-no-ar (b/jmap (list (cons "autoReady" (b/jf)))))
+           (opt-404 (b/jmap (list (cons "fetchOk" (b/jf)))))
+           (s1 (sc-wrap "remBody" (b/jmap nil) (list
+                 (b/s-call0 (list "h" "click") (list "btnGen"))
+                 (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                 (b/s-let "hasC" (b/jand (list (b/r "w") (b/jsome (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "compile")))))
+                 (b/s-call0 (list "h" "advance") (list 99))
+                 (b/s-let "t99" (b/rp (list "w" "terminated")))
+                 (b/s-call0 (list "h" "advance") (list 2))
+                 (b/s-outs (list (cons "hasC" (b/r "hasC")) (cons "t99" (b/r "t99")) (cons "t101" (b/rp (list "w" "terminated"))))))))
+           (s2 (sc-wrap "remBody" (b/jmap nil) (append
+                 (list (b/s-call0 (list "h" "click") (list "btnGen")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                 (reply-compile-ok "w")
+                 (list
+                   (b/s-call "stEl" (list "h" "el") (list "agmpStatus"))
+                   (b/s-let "st" (b/rp (list "stEl" "textContent")))
+                   (pump-until-run "w" 4)
+                   (b/s-let "hasR" (b/jsome (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "run")))
+                   (b/s-call0 (list "h" "advance") (list 101))
+                   (b/s-outs (list (cons "st" (b/r "st")) (cons "hasR" (b/r "hasR")) (cons "term" (b/rp (list "w" "terminated")))))))))
+           (s3 (sc-wrap "remBody" (b/jmap nil) (append
+                 (list (b/s-call0 (list "h" "click") (list "btnGen")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                 (reply-compile-ok "w")
+                 (list
+                   (pump-until-run "w" 4)
+                   (b/s-call0 (list "h" "advance") (list 10))
+                   (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "run_res") (cons "ok" (b/jt)) (cons "agov" (b/u8 16))))))
+                   (b/s-call0 (list "h" "flush") nil) (b/s-call0 (list "h" "advance") (list 500))
+                   (b/s-out "term" (b/rp (list "w" "terminated")))))))
+           (s4 (sc-wrap "remBody" (b/jmap nil) (append
+                 (list (b/s-call0 (list "h" "click") (list "btnGen")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                 (reply-compile-ok "w")
+                 (list
+                   (pump-until-run "w" 4)
+                   (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "error") (cons "error" "boom")))))
+                   (b/s-call0 (list "h" "flush") nil) (b/s-call0 (list "h" "advance") (list 500))
+                   (b/s-call "r0" (list "h" "runs") (list (b/r "w")))
+                   (b/s-for "fi" 0 8 (list (b/s-call0 (list "h" "frame") nil)))
+                   (b/s-call "r1" (list "h" "runs") (list (b/r "w")))
+                   (b/s-outs (list (cons "term" (b/rp (list "w" "terminated"))) (cons "n0" (b/jlen (b/r "r0"))) (cons "n1" (b/jlen (b/r "r1")))))))))
+           (s5 (sc-wrap "remBody" (b/jmap nil) (append
+                 (list (b/s-call0 (list "h" "click") (list "btnGen")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                 (reply-compile-ok "w")
+                 (list (pump-until-run "w" 4)
+                       (b/s-call0 (list "h" "click") (list "btnClear"))
+                       (b/s-call0 (list "h" "click") (list "btnGen")))
+                 (reply-compile-ok "w")
+                 (list
+                   (b/s-call "r0" (list "h" "runs") (list (b/r "w")))
+                   (b/s-for "fi" 0 8 (list (b/s-call0 (list "h" "frame") nil)))
+                   (b/s-call "r1" (list "h" "runs") (list (b/r "w")))
+                   (b/s-outs (list (cons "n0" (b/jlen (b/r "r0"))) (cons "n1" (b/jlen (b/r "r1")))))))))
+           (s6 (sc-wrap "remBody" opt-no-ar (list
+                 (b/s-call0 (list "h" "click") (list "btnGen"))
+                 (b/s-call0 (list "h" "advance") (list 2500))
+                 (b/s-out "term" (b/rp (list "h" "workers" 0 "terminated"))))))
+           (s7 (sc-wrap "remBody" opt-no-ar (list
+                 (b/s-call0 (list "h" "click") (list "btnGen"))
+                 (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                 (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "error") (cons "id" 1) (cons "error" "CompileError: bad livec")))))
+                 (b/s-call0 (list "h" "flush") nil)
+                 (b/s-call "stEl" (list "h" "el") (list "agmpStatus"))
+                 (b/s-let "t0" (b/rp (list "w" "terminated")))
+                 (b/s-let "st" (b/rp (list "stEl" "textContent")))
+                 (b/s-call0 (list "h" "click") (list "btnGen"))
+                 (b/s-outs (list (cons "t0" (b/r "t0")) (cons "st" (b/r "st")) (cons "nw" (b/jlen (b/rp (list "h" "workers")))))))))
+           (s8 (sc-wrap "remBody" opt-404 (list
+                 (b/s-call0 (list "h" "click") (list "btnGen"))
+                 (b/s-call "stEl" (list "h" "el") (list "agmpStatus"))
+                 (b/s-out "st" (b/rp (list "stEl" "textContent"))))))
+           (s9 (sc-wrap "remBody" (b/jmap nil) (append
+                 (list (b/s-call0 (list "h" "click") (list "btnGen")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                 (reply-compile-ok "w")
+                 (list (b/s-call0 (list "h" "advance") (list 2500))
+                       (b/s-out "term" (b/rp (list "w" "terminated")))))))
+           (s10 (sc-wrap "remBody" opt-no-ar (list
+                  (b/s-call0 (list "h" "click") (list "btnGen"))
+                  (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                  (b/s-call0 (list "w" "fail") (list "worker script failed"))
+                  (b/s-call0 (list "h" "flush") nil)
+                  (b/s-out "term" (b/rp (list "w" "terminated")))))))
+      (list s1 s2 s3 s4 s5 s6 s7 s8 s9 s10)))
+
+  ;; Build scenario blocks for one sibling game page (5 blocks if !postInit, 9 blocks if postInit).
+  (def- sibling-scenarios ((bvar str) (apply-id str) (ms-id str) (status-id str) (post-init bool) (preset str)) -> (list any)
+    (let* ((opt-no-ar (b/jmap (list (cons "autoReady" (b/jf)))))
+           (b1 (sc-wrap bvar (b/jmap nil) (append
+                 (list (b/s-call0 (list "h" "click") (list apply-id)) (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                       (b/s-let "hasC" (b/jand (list (b/r "w") (b/jsome (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "compile"))))))
+                 (reply-compile-ok "w")
+                 (list (b/s-call "msEl" (list "h" "el") (list ms-id))
+                       (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "run_res") (cons "ok" (b/jt)) (cons "agov" (b/u8 16))))))
+                       (b/s-call0 (list "h" "flush") nil) (b/s-call0 (list "h" "advance") (list 2500))
+                       (b/s-outs (list (cons "hasC" (b/r "hasC")) (cons "ms" (b/rp (list "msEl" "textContent"))) (cons "term" (b/rp (list "w" "terminated")))))))))
+           (b2 (sc-wrap bvar opt-no-ar (list
+                 (b/s-call0 (list "h" "click") (list apply-id))
+                 (b/s-call0 (list "h" "advance") (list 2500))
+                 (b/s-call "msEl" (list "h" "el") (list ms-id))
+                 (b/s-outs (list (cons "term" (b/rp (list "h" "workers" 0 "terminated"))) (cons "ms" (b/rp (list "msEl" "textContent"))))))))
+           (b3 (sc-wrap bvar opt-no-ar (list
+                 (b/s-call0 (list "h" "click") (list apply-id)) (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                 (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "error") (cons "id" 1) (cons "error" "CompileError: bad livec")))))
+                 (b/s-call0 (list "h" "flush") nil)
+                 (b/s-call "stEl" (list "h" "el") (list status-id))
+                 (b/s-let "t0" (b/rp (list "w" "terminated"))) (b/s-let "st" (b/rp (list "stEl" "textContent")))
+                 (b/s-call0 (list "h" "click") (list apply-id))
+                 (b/s-outs (list (cons "t0" (b/r "t0")) (cons "st" (b/r "st")) (cons "nw" (b/jlen (b/rp (list "h" "workers")))))))))
+           (b4 (sc-wrap bvar opt-no-ar (list
+                 (b/s-call0 (list "h" "click") (list apply-id)) (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                 (b/s-call0 (list "w" "fail") (list "worker script failed"))
+                 (b/s-call0 (list "h" "flush") nil)
+                 (b/s-out "term" (b/rp (list "w" "terminated"))))))
+           (b-pre (list
+                    (b/s-let "unh" (b/jvec))
+                    (b/s-let "onU" (b/jfn (list "e")
+                      (list (b/s-push "unh" (b/sstr (b/jor (list (b/ropt (list "e" "message")) (b/r "e")))))) (b/jundef)))
+                    (b/s-call0 (list "process" "on") (list "unhandledRejection" (b/r "onU")))
+                    (b/s-try-blk
+                      (list
+                        (b/s-call "h" "mkHarness" (list (b/r bvar) (b/jmap (list (cons "autoReady" (b/jf)) (cons "preset" preset)))))
+                        (b/s-call0 (list "h" "clickPreset") nil)
+                        (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                        (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "error") (cons "id" 1) (cons "error" "CompileError: bad livec")))))
+                        (b/s-call0 (list "h" "flush") nil)
+                        (b/s-call "stEl" (list "h" "el") (list status-id))
+                        (b/s-outs (list (cons "term" (b/rp (list "w" "terminated"))) (cons "st" (b/rp (list "stEl" "textContent"))))))
+                      "" nil
+                      (list (b/s-call0 (list "process" "off") (list "unhandledRejection" (b/r "onU")))))
+                    (b/s-out "unhLen" (b/jlen (b/r "unh")))))
+           (post-blocks
+             (if (not post-init) nil
+               (list
+                 (sc-wrap bvar (b/jmap nil) (append
+                   (list (b/s-call0 (list "h" "click") (list apply-id)) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                   (reply-compile-ok "w")
+                   (list (b/s-call "stEl" (list "h" "el") (list status-id))
+                         (b/s-let "st" (b/rp (list "stEl" "textContent")))
+                         (b/s-call0 (list "w" "fail") (list "crash")) (b/s-call0 (list "h" "flush") nil)
+                         (b/s-let "t0" (b/rp (list "w" "terminated")))
+                         (b/s-call0 (list "h" "click") (list apply-id))
+                         (b/s-outs (list (cons "st" (b/r "st")) (cons "t0" (b/r "t0"))
+                                         (cons "nw" (b/jlen (b/rp (list "h" "workers"))))
+                                         (cons "w1c" (b/jsome (b/rp (list "h" "workers" 1 "sent")) "x" (b/jeq (b/rp (list "x" "type")) "compile"))))))))
+                 (sc-wrap bvar (b/jmap nil) (append
+                   (list (b/s-call0 (list "h" "click") (list apply-id)) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                   (reply-compile-ok "w")
+                   (list (pump-until-run "w" 8)
+                         (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "error") (cons "error" "boom")))))
+                         (b/s-call0 (list "h" "flush") nil)
+                         (b/s-call "r0" (list "h" "runs") (list (b/r "w")))
+                         (b/s-for "fi" 0 8 (list (b/s-call0 (list "h" "frame") nil)))
+                         (b/s-call "r1" (list "h" "runs") (list (b/r "w")))
+                         (b/s-outs (list (cons "n0" (b/jlen (b/r "r0"))) (cons "n1" (b/jlen (b/r "r1"))) (cons "term" (b/rp (list "w" "terminated"))))))))
+                 (sc-wrap bvar (b/jmap (list (cons "fetchOk" (b/jf)))) (list
+                   (b/s-call0 (list "h" "click") (list apply-id))
+                   (b/s-call "stEl" (list "h" "el") (list status-id))
+                   (b/s-outs (list (cons "st" (b/rp (list "stEl" "textContent"))) (cons "term" (b/rp (list "h" "workers" 0 "terminated")))))))
+                 (sc-wrap bvar (b/jmap (list (cons "fetchThrow" (b/jt)))) (list
+                   (b/s-call0 (list "h" "click") (list apply-id))
+                   (b/s-call "stEl" (list "h" "el") (list status-id))
+                   (b/s-let "st" (b/rp (list "stEl" "textContent")))
+                   (b/s-call0 (list "h" "click") (list apply-id))
+                   (b/s-outs (list (cons "st" (b/r "st")) (cons "nw" (b/jlen (b/rp (list "h" "workers"))))
+                                   (cons "t0" (b/rp (list "h" "workers" 0 "terminated")))))))))))
+      (append (list b1 b2 b3 b4) (append post-blocks (list b-pre)))))
+
+  ;; Build the 8 saucer_breaker/index.html scenario blocks.
+  (def- sb-scenarios () -> (list any)
+    (let* ((opt-no-ar (b/jmap (list (cons "autoReady" (b/jf)))))
+           (sb1 (sc-wrap "sbBody" (b/jmap nil) (append
+                  (list (b/s-call0 (list "h" "click") (list "btn-agmp-apply")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                  (reply-compile-ok "w")
+                  (list (b/s-call "stEl" (list "h" "el") (list "agmp-status"))
+                        (b/s-let "hasR" (b/jsome (b/rp (list "w" "sent")) "x" (b/jeq (b/rp (list "x" "type")) "run")))
+                        (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "run_res") (cons "ok" (b/jt)) (cons "agov" (b/u8 16))))))
+                        (b/s-call0 (list "h" "flush") nil) (b/s-call0 (list "h" "advance") (list 2500))
+                        (b/s-outs (list (cons "st" (b/rp (list "stEl" "textContent"))) (cons "hasR" (b/r "hasR")) (cons "term" (b/rp (list "w" "terminated")))))))))
+           (sb2 (sc-wrap "sbBody" opt-no-ar (list
+                  (b/s-call0 (list "h" "click") (list "btn-agmp-apply")) (b/s-call0 (list "h" "advance") (list 2500))
+                  (b/s-call "msEl" (list "h" "el") (list "agmp-ms"))
+                  (b/s-outs (list (cons "term" (b/rp (list "h" "workers" 0 "terminated"))) (cons "ms" (b/rp (list "msEl" "textContent"))))))))
+           (sb3 (sc-wrap "sbBody" opt-no-ar (list
+                  (b/s-call0 (list "h" "click") (list "btn-agmp-apply")) (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                  (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "error") (cons "id" 1) (cons "error" "CompileError: bad livec")))))
+                  (b/s-call0 (list "h" "flush") nil)
+                  (b/s-call "stEl" (list "h" "el") (list "agmp-status"))
+                  (b/s-let "t0" (b/rp (list "w" "terminated"))) (b/s-let "st" (b/rp (list "stEl" "textContent")))
+                  (b/s-call0 (list "h" "click") (list "btn-agmp-apply"))
+                  (b/s-outs (list (cons "t0" (b/r "t0")) (cons "st" (b/r "st")) (cons "nw" (b/jlen (b/rp (list "h" "workers")))))))))
+           (sb4 (sc-wrap "sbBody" opt-no-ar (list
+                  (b/s-call0 (list "h" "click") (list "btn-agmp-apply")) (b/s-let "w" (b/rp (list "h" "workers" 0)))
+                  (b/s-call0 (list "w" "fail") (list "err")) (b/s-call0 (list "h" "flush") nil)
+                  (b/s-out "term" (b/rp (list "w" "terminated"))))))
+           (sb5 (sc-wrap "sbBody" (b/jmap nil) (append
+                  (list (b/s-call0 (list "h" "click") (list "btn-agmp-apply")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                  (reply-compile-ok "w")
+                  (list (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "run_res") (cons "ok" (b/jt)) (cons "agov" (b/u8 16))))))
+                        (b/s-call0 (list "h" "flush") nil)
+                        (b/s-call0 (list "w" "fail") (list "crash")) (b/s-call0 (list "h" "flush") nil)
+                        (b/s-let "t0" (b/rp (list "w" "terminated")))
+                        (b/s-call0 (list "h" "click") (list "btn-agmp-apply"))
+                        (b/s-outs (list (cons "t0" (b/r "t0")) (cons "nw" (b/jlen (b/rp (list "h" "workers"))))
+                                        (cons "w1c" (b/jsome (b/rp (list "h" "workers" 1 "sent")) "x" (b/jeq (b/rp (list "x" "type")) "compile")))))))))
+           (sb6 (sc-wrap "sbBody" (b/jmap nil) (append
+                  (list (b/s-call0 (list "h" "click") (list "btn-agmp-apply")) (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                  (reply-compile-ok "w")
+                  (list (b/s-call0 (list "w" "reply") (list (b/jmap (list (cons "type" "error") (cons "error" "boom")))))
+                        (b/s-call0 (list "h" "flush") nil)
+                        (b/s-call "r0" (list "h" "runs") (list (b/r "w")))
+                        (b/s-for "fi" 0 8 (list (b/s-call0 (list "h" "frame") nil)))
+                        (b/s-call "r1" (list "h" "runs") (list (b/r "w")))
+                        (b/s-let "t0" (b/rp (list "w" "terminated")))
+                        (b/s-call0 (list "h" "click") (list "btn-agmp-stop"))
+                        (b/s-call0 (list "h" "click") (list "btn-agmp-apply")))
+                  (reply-compile-ok "w")
+                  (list (b/s-call "r2" (list "h" "runs") (list (b/r "w")))
+                        (b/s-outs (list (cons "n0" (b/jlen (b/r "r0"))) (cons "n1" (b/jlen (b/r "r1")))
+                                        (cons "n2" (b/jlen (b/r "r2"))) (cons "t0" (b/r "t0"))))))))
+           (sb7 (sc-wrap "sbBody" (b/jmap nil) (list
+                  (b/s-call "btn" (list "h" "el") (list "btn-agmp-apply"))
+                  (b/s-each "f" (b/rp (list "btn" "listeners" "click"))
+                    (list (b/s-start "_" "f" nil) (b/s-start "_" "f" nil)))
+                  (b/s-call0 (list "h" "flush") nil)
+                  (b/s-out "nw" (b/jlen (b/rp (list "h" "workers")))))))
+           (sb8 (sc-wrap "sbBody" (b/jmap nil) (append
+                  (list
+                    (b/s-let "app" (b/jfn nil nil
+                      (b/jlen (b/rp (list "h" "hosts" (b/jsub (b/jlen (b/rp (list "h" "hosts"))) 1) "ovrs")))))
+                    (b/s-let "nxt" (b/jafn (list "w" "n")
+                      (list (b/s-for "ni" 0 16
+                              (list (b/s-call "rs" (list "h" "runs") (list (b/r "w")))
+                                    (b/s-if (b/jlt (b/jlen (b/r "rs")) (b/r "n"))
+                                      (list (b/s-call0 (list "h" "frame") nil)))))
+                            (b/s-call "rs2" (list "h" "runs") (list (b/r "w"))))
+                      (b/rp (list "rs2" (b/jsub (b/r "n") 1)))))
+                    (b/s-call0 (list "h" "click") (list "btn-agmp-apply"))
+                    (b/s-let "w" (b/rp (list "h" "workers" 0))))
+                  (reply-compile-ok "w")
+                  (list
+                    (b/s-call "r1" "nxt" (list (b/r "w") 1))
+                    (b/s-call "ep1Int" (list "Number" "isInteger") (list (b/rp (list "r1" "epoch"))))
+                    (b/s-new "ag1" "Uint8Array" (list 16)) (b/s-call0 (list "ag1" "fill") (list 1))
+                    (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                      (cons "type" "run_res") (cons "id" (b/rp (list "r1" "id")))
+                      (cons "epoch" (b/jadd (b/rp (list "r1" "epoch")) 1)) (cons "ok" (b/jt)) (cons "agov" (b/rp (list "ag1" "buffer")))))))
+                    (b/s-call0 (list "h" "flush") nil) (b/s-call0 (list "h" "frame") nil) (b/s-call0 (list "h" "frame") nil)
+                    (b/s-call "a1" "app" nil)
+                    (b/s-call "r2" "nxt" (list (b/r "w") 2))
+                    (b/s-new "ag2" "Uint8Array" (list 16)) (b/s-call0 (list "ag2" "fill") (list 2))
+                    (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                      (cons "type" "run_res") (cons "id" (b/rp (list "r2" "id")))
+                      (cons "epoch" (b/rp (list "r2" "epoch"))) (cons "ok" (b/jt)) (cons "agov" (b/rp (list "ag2" "buffer")))))))
+                    (b/s-call0 (list "h" "flush") nil) (b/s-call0 (list "h" "frame") nil)
+                    (b/s-call "a2" "app" nil)
+                    (b/s-call "r3" "nxt" (list (b/r "w") 3))
+                    (b/s-call0 (list "h" "click") (list "btn-reboot"))
+                    (b/s-new "ag3" "Uint8Array" (list 16)) (b/s-call0 (list "ag3" "fill") (list 3))
+                    (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                      (cons "type" "run_res") (cons "id" (b/rp (list "r3" "id")))
+                      (cons "epoch" (b/rp (list "r3" "epoch"))) (cons "ok" (b/jt)) (cons "agov" (b/rp (list "ag3" "buffer")))))))
+                    (b/s-call0 (list "h" "flush") nil)
+                    (b/s-for "fi" 0 3 (list (b/s-call0 (list "h" "frame") nil)))
+                    (b/s-call "a3" "app" nil)
+                    (b/s-call "r4" "nxt" (list (b/r "w") 4))
+                    (b/s-let "ep4Eq" (b/jeq (b/rp (list "r4" "epoch")) (b/jadd (b/rp (list "r3" "epoch")) 1)))
+                    (b/s-call0 (list "h" "click") (list "btn-agmp-stop"))
+                    (b/s-new "ag4" "Uint8Array" (list 16)) (b/s-call0 (list "ag4" "fill") (list 4))
+                    (b/s-call0 (list "w" "reply") (list (b/jmap (list
+                      (cons "type" "run_res") (cons "id" (b/rp (list "r4" "id")))
+                      (cons "epoch" (b/rp (list "r4" "epoch"))) (cons "ok" (b/jt)) (cons "agov" (b/rp (list "ag4" "buffer")))))))
+                    (b/s-call0 (list "h" "flush") nil)
+                    (b/s-for "fi" 0 3 (list (b/s-call0 (list "h" "frame") nil)))
+                    (b/s-call "a4" "app" nil)
+                    (b/s-outs (list (cons "ep1Int" (b/r "ep1Int")) (cons "a1" (b/r "a1")) (cons "a2" (b/r "a2"))
+                                    (cons "a3" (b/r "a3")) (cons "ep4Eq" (b/r "ep4Eq")) (cons "a4" (b/r "a4")))))))))
+      (list sb1 sb2 sb3 sb4 sb5 sb6 sb7 sb8)))
+
+  ;; Assert all 10 live-remote results at res[0..9].
+  (def- verify-remote ((res (vec any))) -> bool
+    (let ((r0 (at res 0)) (r1 (at res 1)) (r2 (at res 2)) (r3 (at res 3)) (r4 (at res 4))
+          (r5 (at res 5)) (r6 (at res 6)) (r7 (at res 7)) (r8 (at res 8)) (r9 (at res 9)))
+      (chk (and (j/jget-bool r0 "hasC" nil) (not (j/jget-bool r0 "t99" t)) (j/jget-bool r0 "t101" nil)) "live-remote S1 watchdog")
+      (chk (and (s/contains (j/jget-str r1 "st" "") "1200 B Wasm") (j/jget-bool r1 "hasR" nil) (j/jget-bool r1 "term" nil)) (cat "live-remote S2 run timeout: " (j/encode r1)))
+      (chk (not (j/jget-bool r2 "term" t)) "live-remote S3 run_res clears watchdog")
+      (chk (and (not (j/jget-bool r3 "term" t)) (fx> (j/jget-int r3 "n1" 0) (j/jget-int r3 "n0" 99))) "live-remote S4 error unwedges")
+      (chk (fx> (j/jget-int r4 "n1" 0) (j/jget-int r4 "n0" 99)) "live-remote S5 Clear unwedges")
+      (chk (j/jget-bool r5 "term" nil) "live-remote S6 init timeout")
+      (chk (and (j/jget-bool r6 "t0" nil) (s/starts-with (j/jget-str r6 "st" "") "Error: CompileError") (fx= (j/jget-int r6 "nw" 0) 2)) "live-remote S7 init error respawn")
+      (chk (s/contains (j/jget-str r7 "st" "") "404") "live-remote S8 404")
+      (chk (not (j/jget-bool r8 "term" t)) "live-remote S9 compile_res no timeout")
+      (chk (j/jget-bool r9 "term" nil) "live-remote S10 onerror terminates")
+      t))
+
+  ;; Assert one sibling page's results starting at offset off and return next offset.
+  (def- verify-sibling ((res (vec any)) (off i64) (label str) (post-init bool)) -> i64
+    (let ((b1 (at res off)) (b2 (at res (fx+ off 1))) (b3 (at res (fx+ off 2))) (b4 (at res (fx+ off 3))))
+      (chk (and (j/jget-bool b1 "hasC" nil) (s/contains (j/jget-str b1 "ms" "") "(1200 B)") (not (j/jget-bool b1 "term" t))) (cat label " handshake"))
+      (chk (and (j/jget-bool b2 "term" nil) (equal (j/jget-str b2 "ms" "") "Timeout")) (cat label " timeout"))
+      (chk (and (j/jget-bool b3 "t0" nil) (s/contains (j/jget-str b3 "st" "") "Error: CompileError: bad livec") (fx= (j/jget-int b3 "nw" 0) 2)) (cat label " error respawn"))
+      (chk (j/jget-bool b4 "term" nil) (cat label " onerror"))
+      (let ((pre-off (if post-init (fx+ off 8) (fx+ off 4))))
+        (if post-init
+          (let ((p5 (at res (fx+ off 4))) (p6 (at res (fx+ off 5))) (p7 (at res (fx+ off 6))) (p8 (at res (fx+ off 7))))
+            (chk (and (s/contains (j/jget-str p5 "st" "") "(1200 B audited Wasm)") (j/jget-bool p5 "t0" nil)
+                      (fx= (j/jget-int p5 "nw" 0) 2) (j/jget-bool p5 "w1c" nil)) (cat label " post-init crash respawn"))
+            (chk (and (fx> (j/jget-int p6 "n1" 0) (j/jget-int p6 "n0" 99)) (not (j/jget-bool p6 "term" t))) (cat label " error unwedge"))
+            (chk (and (s/contains (j/jget-str p7 "st" "") "HTTP 404") (j/jget-bool p7 "term" nil)) (cat label " 404"))
+            (chk (and (s/contains (j/jget-str p8 "st" "") "Failed to fetch") (fx= (j/jget-int p8 "nw" 0) 2) (j/jget-bool p8 "t0" nil)) (cat label " fetchThrow")))
+          t)
+        (let ((bp (at res pre-off)))
+          (chk (and (j/jget-bool bp "term" nil) (s/contains (j/jget-str bp "st" "") "Error: CompileError: bad livec")
+                    (fx= (j/jget-int bp "unhLen" -1) 0)) (cat label " preset unhandledRejection"))
+          (fx+ pre-off 1)))))
+
+  ;; Assert all 8 saucer_breaker results starting at offset off.
+  (def- verify-sb ((res (vec any)) (off i64)) -> bool
+    (let ((r0 (at res off)) (r1 (at res (fx+ off 1))) (r2 (at res (fx+ off 2))) (r3 (at res (fx+ off 3)))
+          (r4 (at res (fx+ off 4))) (r5 (at res (fx+ off 5))) (r6 (at res (fx+ off 6))) (r7 (at res (fx+ off 7))))
+      (chk (and (s/contains (j/jget-str r0 "st" "") "1200 B Wasm") (j/jget-bool r0 "hasR" nil) (not (j/jget-bool r0 "term" t))) "sb S1 handshake")
+      (chk (and (j/jget-bool r1 "term" nil) (equal (j/jget-str r1 "ms" "") "Timeout")) "sb S2 timeout")
+      (chk (and (j/jget-bool r2 "t0" nil) (s/contains (j/jget-str r2 "st" "") "CompileError: bad livec") (fx= (j/jget-int r2 "nw" 0) 2)) "sb S3 error respawn")
+      (chk (j/jget-bool r3 "term" nil) "sb S4 onerror")
+      (chk (and (j/jget-bool r4 "t0" nil) (fx= (j/jget-int r4 "nw" 0) 2) (j/jget-bool r4 "w1c" nil)) "sb S5 crash respawn")
+      (chk (and (fx> (j/jget-int r5 "n1" 0) (j/jget-int r5 "n0" 99)) (not (j/jget-bool r5 "t0" t))
+                (fx> (j/jget-int r5 "n2" 0) (fx+ (j/jget-int r5 "n0" 99) 1))) "sb S6 error + Stop Loop")
+      (chk (fx= (j/jget-int r6 "nw" 0) 1) "sb S7 single-flight Apply")
+      (chk (and (j/jget-bool r7 "ep1Int" nil) (fx= (j/jget-int r7 "a1" -1) 0) (fx= (j/jget-int r7 "a2" -1) 1)
+                (fx= (j/jget-int r7 "a3" -1) 0) (j/jget-bool r7 "ep4Eq" nil) (fx= (j/jget-int r7 "a4" -1) 0)) "sb S8 epoch gating")
+      t))
+
+  ;; Run rollback-lab/index.html rAF tick loop Reset-during-inflight-tick scenario in isolated temp dir.
+  (def- run-rollback-lab ((node-bin str)) -> bool (!fs !fs-ro !exec !try)
+    (sh/with-temp-dir "w9-lab"
+      (lambda ((tmp str)) -> bool
+        (sh/mkdir-p (cat tmp "/assets"))
+        (sh/mkdir-p (cat tmp "/rollback-lab"))
+        (write-file (cat tmp "/assets/game_rollback_net.mjs")
+          (read-file "build/games-site/assets/game_rollback_net.mjs"))
+        (write-file (cat tmp "/assets/alien_game_host.mjs")
+          (cat "const st = globalThis.__w9lab; export function encodeAgin() { return new Uint8Array(16); }\n"
+               "export class AlienGameHost { constructor() { this.state = 7; this.tick = 0; }\n"
+               "  async boot() { await new Promise((r) => setTimeout(r, 2)); this.state = 7; this.tick = 0; st.boots++; return true; }\n"
+               "  snapshot() { const b = new Uint8Array(68), d = new DataView(b.buffer); d.setUint32(0, this.state); d.setUint32(4, this.tick); return b; }\n"
+               "  restore(s) { const d = new DataView(s.buffer, s.byteOffset); this.state = d.getUint32(0); this.tick = d.getUint32(4); return 0; }\n"
+               "  async stepAndRender(a) { if (st.slow) { st.slow = false; setTimeout(() => st.fire('btn-reset', 'click'), 1); await new Promise((r) => setTimeout(r, 20)); }\n"
+               "    this.state = Math.imul(this.state ^ (a.keysDown | 0) ^ (a.ptrX | 0), 16777619) >>> 0; this.tick++; st.steps++; return { tick: this.tick }; }\n"
+               "  render() {} }\n"))
+        (let* ((rb-html (read-file "build/games-site/rollback-lab/index.html"))
+               (rb-script (extract-module-script rb-html "rollback-lab"))
+               (page-path (cat tmp "/rollback-lab/page.mjs"))
+               (_ (write-file page-path rb-script))
+               (keys (b/slist-vec (list "document" "window" "location" "requestAnimationFrame" "fetch" "RTCPeerConnection")))
+               (steps (list
+                 (b/s-let "saved" (b/jmap nil))
+                 (b/s-each "k" keys (list (b/s-set "saved" (b/r "k") (b/rp (list "global" (b/r "k"))))))
+                 (b/s-new "hMap" "Map" nil)
+                 (b/s-let "st" (b/jmap (list
+                   (cons "steps" 0) (cons "boots" 0) (cons "slow" (b/jf)) (cons "stop" (b/jf))
+                   (cons "h" (b/r "hMap"))
+                   (cons "fire" (b/jfn (list "id" "t")
+                     (list (b/s-call "fs" (list "hMap" "get") (list (b/jcat (list (b/r "id") ":" (b/r "t")))))
+                           (b/s-each "f" (b/jor (list (b/r "fs") (b/jvec))) (list (b/s-call0 "f" (list (b/jmap nil))))))
+                     (b/jundef))))))
+                 (b/s-set "global" "__w9lab" (b/r "st"))
+                 (b/s-try-blk
+                   (list
+                     (b/s-new "els" "Map" nil)
+                     (b/s-set "global" "document" (b/jmap (list (cons "getElementById" (b/jfn (list "id")
+                       (list (b/s-call "has" (list "els" "has") (list (b/r "id")))
+                             (b/s-if (b/jnot (b/r "has"))
+                               (list (b/s-call0 (list "els" "set") (list (b/r "id") (b/jmap (list
+                                 (cons "id" (b/r "id"))
+                                 (cons "value" (b/jcond (b/jeq (b/r "id") "game-select") "plasma_rift"
+                                                 (b/jcond (b/jinc (b/r "id") "slider") "64" "")))
+                                 (cons "textContent" "") (cons "hidden" (b/jt)) (cons "className" "")
+                                 (cons "addEventListener" (b/jfn (list "t" "f")
+                                   (list (b/s-let "k" (b/jcat (list (b/r "id") ":" (b/r "t"))))
+                                         (b/s-call "cur" (list "hMap" "get") (list (b/r "k")))
+                                         (b/s-if (b/jnot (b/r "cur")) (list (b/s-mut "cur" (b/jvec))))
+                                         (b/s-push "cur" (b/r "f"))
+                                         (b/s-call0 (list "hMap" "set") (list (b/r "k") (b/r "cur")))) (b/jundef)))
+                                 (cons "getBoundingClientRect" (b/jfn nil nil
+                                   (b/jmap (list (cons "left" 0) (cons "top" 0) (cons "width" 360) (cons "height" 640)))))))))))
+                             (b/s-call "got" (list "els" "get") (list (b/r "id"))))
+                       (b/r "got"))))))
+                     (b/s-set "global" "window" (b/jmap (list (cons "addEventListener" (b/jfn nil nil (b/jundef))))))
+                     (b/s-set "global" "location" (b/jmap (list (cons "search" ""))))
+                     (b/s-set "global" "requestAnimationFrame" (b/jfn (list "cb")
+                       (list (b/s-let "r" 0)
+                             (b/s-if (b/jnot (b/rp (list "st" "stop")))
+                               (list (b/s-call "r" "setTimeout" (list (b/jfn nil (list (b/s-call0 "cb" (list 0))) (b/jundef)) 2)))))
+                       (b/r "r")))
+                     (b/s-set "global" "fetch" (b/jafn nil nil
+                       (b/jmap (list (cons "ok" (b/jt))
+                                     (cons "arrayBuffer" (b/jafn nil (list (b/s-new "a8" "ArrayBuffer" (list 8))) (b/r "a8")))))))
+                     (b/s-set "global" "RTCPeerConnection" (b/jfn nil nil (b/jundef)))
+                     (b/s-let "until" (b/jafn (list "pred" "ms")
+                       (list (b/s-let "t0" (b/jnow)) (b/s-let "ok" (b/jf)) (b/s-let "done" (b/jf))
+                             (b/s-while (b/jnot (b/r "done"))
+                               (list (b/s-call "v" "pred" nil)
+                                     (b/s-if2 (b/r "v")
+                                       (list (b/s-mut "ok" (b/jt)) (b/s-mut "done" (b/jt)))
+                                       (list (b/s-if2 (b/jgt (b/jsub (b/jnow) (b/r "t0")) (b/r "ms"))
+                                               (list (b/s-mut "done" (b/jt)))
+                                               (list (b/s-sleep 5))))))))
+                       (b/r "ok")))
+                     (b/s-imp "pg" page-path)
+                     (b/s-call "ok1" "until" (list (b/jfn nil nil (b/jge (b/rp (list "st" "steps")) 20)) 10000))
+                     (b/s-let "b0" (b/rp (list "st" "boots")))
+                     (b/s-set "st" "slow" (b/jt))
+                     (b/s-call "ok2" "until" (list (b/jfn nil nil (b/jge (b/rp (list "st" "boots")) (b/jadd (b/r "b0") 2))) 10000))
+                     (b/s-let "s1" (b/rp (list "st" "steps")))
+                     (b/s-call "ok3" "until" (list (b/jfn nil nil (b/jge (b/rp (list "st" "steps")) (b/jadd (b/r "s1") 20))) 10000))
+                     (b/s-outs (list (cons "ok1" (b/r "ok1")) (cons "ok2" (b/r "ok2")) (cons "ok3" (b/r "ok3")))))
+                   "" nil
+                   (list
+                     (b/s-set "st" "stop" (b/jt)) (b/s-sleep 50)
+                     (b/s-each "k" keys
+                       (list (b/s-if2 (b/jeq (b/jtypeof (b/rp (list "saved" (b/r "k")))) "undefined")
+                               (list (b/s-del "global" (b/r "k")))
+                               (list (b/s-set "global" (b/r "k") (b/rp (list "saved" (b/r "k"))))))))
+                     (b/s-del "global" "__w9lab")))))
+               (r (b/run-steps node-bin steps "rollback-lab-vm")))
+          (chk (and (j/jget-bool r "ok1" nil) (j/jget-bool r "ok2" nil) (j/jget-bool r "ok3" nil))
+               "rollback-lab rAF loop survives Reset during in-flight macrotask")
+          t))))
+
+  ;; Read, extract, strip imports for an HTML page.
+  (def- load-page-body ((path str) (label str)) -> (pair str str) !fs-ro
+    (let* ((html (read-file path))
+           (raw (extract-module-script html label))
+           (body (strip-imports-loop raw 0 (len raw) (strbuf-new (len raw)))))
+      (cons html body)))
+
+  ;; Run all 9 HTML <script type="module"> VM scenario suites and verify all assertions.
+  (def run-html-vm-suite ((node-bin str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((rem (load-page-body "build/games-site/live-remote/index.html" "live-remote"))
+           (kd (load-page-body "build/games-site/kepler_dash/index.html" "kepler_dash"))
+           (nd (load-page-body "build/games-site/nebula_drop/index.html" "nebula_drop"))
+           (sg (load-page-body "build/games-site/swarm_gliese/index.html" "swarm_gliese"))
+           (td (load-page-body "build/games-site/titan_defense/index.html" "titan_defense"))
+           (pr (load-page-body "build/games-site/plasma_rift/index.html" "plasma_rift"))
+           (h3 (load-page-body "build/games-site/hyperion_3d/index.html" "hyperion_3d"))
+           (sb (load-page-body "build/games-site/saucer_breaker/index.html" "saucer_breaker"))
+           (init-steps (append (html-vm-init-steps)
+             (list (b/s-let "remBody" (cdr rem)) (b/s-let "kdBody" (cdr kd))
+                   (b/s-let "ndBody" (cdr nd)) (b/s-let "sgBody" (cdr sg))
+                   (b/s-let "tdBody" (cdr td)) (b/s-let "prBody" (cdr pr))
+                   (b/s-let "h3Body" (cdr h3)) (b/s-let "sbBody" (cdr sb)))))
+           (seq-blocks (append (remote-scenarios)
+             (append (sibling-scenarios "kdBody" "btnAgmpApply" "agmpMs" "agmpStatus" nil (extract-first-preset (car kd) "kepler_dash"))
+             (append (sibling-scenarios "ndBody" "btnAgmpApply" "agmpMs" "agmpStatus" nil (extract-first-preset (car nd) "nebula_drop"))
+             (append (sibling-scenarios "sgBody" "btnAgmpApply" "agmpMs" "agmpStatus" nil (extract-first-preset (car sg) "swarm_gliese"))
+             (append (sibling-scenarios "tdBody" "btnApply" "agmpMs" "agmpStatus" t (extract-first-preset (car td) "titan_defense"))
+             (append (sibling-scenarios "prBody" "btn-apply" "agmp-ms" "agmp-status" t (extract-first-preset (car pr) "plasma_rift"))
+             (append (sibling-scenarios "h3Body" "btn-apply" "agmp-ms" "agmp-status" t (extract-first-preset (car h3) "hyperion_3d"))
+                     (sb-scenarios)))))))))
+           (res (b/run-seq node-bin init-steps seq-blocks "games-html-vm")))
+      (verify-remote res)
+      (let* ((o1 (verify-sibling res 10 "kepler_dash" nil))
+             (o2 (verify-sibling res o1 "nebula_drop" nil))
+             (o3 (verify-sibling res o2 "swarm_gliese" nil))
+             (o4 (verify-sibling res o3 "titan_defense" t))
+             (o5 (verify-sibling res o4 "plasma_rift" t))
+             (o6 (verify-sibling res o5 "hyperion_3d" t)))
+        (verify-sb res o6)
+        (run-rollback-lab node-bin)
+        (print "[PASS] html-vm: 9 game/remote/rollback-lab HTML <script type=module> handshake/watchdog/reset scenarios")
+        t))))

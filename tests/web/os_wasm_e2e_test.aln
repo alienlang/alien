@@ -240,7 +240,7 @@
       (cons "consumed cls=2 with dom_hwm=1" (put st "capstone" cls2-cap))
       (cons "extra capstone key" (put st "capstone" (put cap "extra" 1))))))
 
-;; Encode hostile snapshot commands for os_wasm_shim.mjs.
+;; Encode hostile snapshot commands for os_wasm_ops.aln / desktop_e2e_shim.mjs.
 (def- hostile-cmds ((hs (list (pair str (map str any)))) (acc (list str))) -> (list str)
   (if (null hs) (reverse acc)
     (hostile-cmds (cdr hs) (cons (cat "{\"op\":\"demo_step\",\"cmd\":\"cap status\",\"st\":" (j/encode (cdr (car hs))) "}") acc))))
@@ -264,7 +264,7 @@
        (check-presets pres (fx+ i 1))))
     (t (h/chk (j/json-null-p (at pres i)) (cat "unsafe preset " (str i))) (check-presets pres (fx+ i 1)))))
 
-;; Encode pre-boot authority gate commands for os_wasm_shim.mjs.
+;; Encode pre-boot authority gate commands for os_wasm_ops.aln / desktop_e2e_shim.mjs.
 (def- encode-pre-cmds ((cmds (list str)) (rst-st (map str any)) (acc (list str))) -> (list str)
   (if (null cmds) (reverse acc)
     (encode-pre-cmds (cdr cmds) rst-st (cons (cat "{\"op\":\"demo_step\",\"cmd\":" (j/encode (car cmds)) ",\"st\":" (j/encode rst-st) "}") acc))))

@@ -171,7 +171,7 @@
 (def- compile-wave-loop ((dir str) (cs (list (vec any)))) -> bool !fs
   (if (null cs) t (progn (compile-both (cat dir "/" (str (at (car cs) 0))) (str (at (car cs) 3))) (compile-wave-loop dir (cdr cs)))))
 
-;; Encode one pair command JSON object for touch_wasm32_aot_shim.mjs.
+;; Encode one pair command JSON object for touch_wasm32_aot_ops.aln / desktop_e2e_shim.mjs.
 (def- pair-cmd ((prefix str) (prof i64) (tier i64) (restart bool) (hook str) (no-vm bool)) -> str
   (cat "{\"op\":\"pair\",\"prefix\":" (j/encode prefix) ",\"prof\":" (str prof) ",\"tier\":" (str tier)
        ",\"restart\":" (if restart "true" "false") ",\"hook\":" (if (fx> (len hook) 0) (j/encode hook) "null")
