@@ -1063,9 +1063,11 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness-hosted" (list "tests/ml_mobile/kernels_harness.c" "tests/ml_mobile/harness_hosted.c"))
-        (cons "harness-nolibc" (list "tests/ml_mobile/kernels_harness.c" "tests/ml_mobile/nolibc_start.c"))
-        (cons "harness-wasm" (list "tests/ml_mobile/kernels_harness.c" "tests/ml_mobile/harness_wasm.c"))
+  (list (cons "harness-hosted" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/harness_hosted.c"))
+        (cons "harness-nolibc" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/nolibc_start.c"))
+        (cons "harness-wasm" (list "tests/ml_mobile/kernels_bridge.c" "tests/ml_mobile/harness_wasm.c"))
+        (cons "harness-aln" (list "tests/ml_mobile/rt_kernels_harness.aln"))
+        (cons "harness-wasm-aln" (list "tests/ml_mobile/rt_kernels_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
@@ -1083,14 +1085,26 @@
 (def- harness-srcs () -> (list str)
   (append (kernel-srcs) (inputs-of "harness-hosted")))
 
+;; Compile Pure-Alien rt_kernels_harness.aln once per target per invocation into out (out lives in this run's
+;; fresh mktemp scratch child, so an existing file can only be this invocation's own build); returns #(rc out err).
+(def- ensure-kh-aln-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+  (cond
+    ((sh/file-p out) (vec 0 "" ""))
+    ((equal tgt "") (vec 1 "" "unsupported host alien target"))
+    (t (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                          "--caps" "ffi,io" "--target" tgt "--file" (input-of "harness-aln")
+                          "--out-obj" out) ""))))
+
 ;; Build the hosted harness with cc and extra flags into bin: the compile result #(rc out err).
 (def- build-harness ((cc str) (extra (list str)) (dir str) (bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((obj (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
          (i8 (cat bin "-i8mm.o"))
+         (al-o (cat dir "/rt-kh-host.o"))
+         (ca (ensure-kh-aln-obj (tc/host-alien-target) al-o))
          (flags (tc/base-flags))
          (base (append flags (append (tc/host-isa nil) extra)))
-         (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) ""))
+         (c1 (if (fx= (at ca 0) 0) (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" obj))) "") ca))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "dotprod") (append extra (list "-c"
                                              "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))))) "")
@@ -1098,9 +1112,10 @@
          (c3 (if (fx= (at c2 0) 0)
                (sh/exec-cmd (cons cc (append flags (append (tc/host-isa-feat "i8mm") (append extra (list "-c"
                                              "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
-               c2)))
+               c2))
+         (tail (append (list dp i8 obj al-o) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
     (if (fx= (at c3 0) 0)
-      (sh/exec-cmd (cons cc (append base (append (harness-srcs) (list dp i8 obj "-o" bin)))) "")
+      (sh/exec-cmd (cons cc (append base (cons "-DAMPK_HOSTED_NO_MAIN" (append (harness-srcs) tail)))) "")
       c3)))
 
 ;; Run a built harness binary (argv prefix pre, then the vector file, then post) and report it under label.
@@ -1206,14 +1221,16 @@
   (let* ((fenv (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
          (i8 (cat bin "-i8mm.o"))
-         (c1 (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags "ext/ml_mobile/ampk_fenv.c" fenv))
+         (al-o (cat (sh/dirname bin) "/rt-kh-a64.o"))
+         (ca (ensure-kh-aln-obj "aarch64-linux" al-o))
+         (c1 (if (fx= (at ca 0) 0) (a64-obj cl "-march=armv8-a" (list "-frounding-math") flags "ext/ml_mobile/ampk_fenv.c" fenv) ca))
          (c2 (if (fx= (at c1 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod" nil flags "ext/ml_mobile/ampk_tier_dotprod.c" dp) c1))
          (c3 (if (fx= (at c2 0) 0) (a64-obj cl "-march=armv8.2-a+dotprod+i8mm" nil flags "ext/ml_mobile/ampk_tier_i8mm.c" i8) c2)))
     (if (not (fx= (at c3 0) 0))
       c3
       (sh/exec-cmd (cons cl (append (tc/base-flags) (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
-                                    "-fno-stack-protector") (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld))))
-                                    (append (kernel-srcs) (append (inputs-of "harness-nolibc") (list dp i8 fenv "-o" bin))))))
+                                    "-fno-stack-protector" "-DAMPK_NOLIBC_ALIEN_MAIN") (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld))))
+                                    (append (kernel-srcs) (append (inputs-of "harness-nolibc") (list al-o dp i8 fenv "-o" bin))))))
                    ""))))
 
 ;; The AArch64 tiers every harness run covers.
@@ -1276,11 +1293,14 @@
     (cond
       ((or (null mk) (null cc) (null cl)) (tc/skip "bit-exact kernels through libampk.a: make or a C compiler not found"))
       (t (let* ((lib-dir (cat dir "/archive"))
-                (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
+                (al-o (cat dir "/rt-kh-host.o"))
+                (ca (ensure-kh-aln-obj (tc/host-alien-target) al-o))
+                (b (if (fx= (at ca 0) 0) (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "") ca))
                 (bin (cat dir "/harness-archive"))
+                (tail (append (list al-o (cat lib-dir "/libampk.a")) (append (tc/host-link-libs) (list "-lm" "-o" bin))))
                 (c (if (fx= (at b 0) 0)
-                     (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append (inputs-of "harness-hosted")
-                                                                                                         (list (cat lib-dir "/libampk.a") "-o" bin)))))) "")
+                     (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2" "-DAMPK_HOSTED_NO_MAIN")
+                                                   (append (tc/host-isa nil) (append (inputs-of "harness-hosted") tail))))) "")
                      b)))
            (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers)))))))
 
@@ -1303,7 +1323,7 @@
                       (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                      (t extra)))
            (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
+                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections" "-fdata-sections" opt)
                                                     (append uflags (list "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (wasm-objs-ext cl opt tag extra relaxed (cdr srcs) dir (cons o acc)) (cons nil c)))))
 
@@ -1312,15 +1332,11 @@
   -> (vec any) (!io !fs-ro !exec)
   (let* ((srcs (append (wasm-srcs) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
          (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir nil))
-         (err (cdr objs)))
+         (err (cdr objs))
+         (lexp (s/split-ws "--no-entry --import-memory --global-base=67108864 -z stack-size=262144 --gc-sections --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity --export=hx_wasm_arg_buffer --export=kh_init_bufs --export=kh_buf --export=kh_read_file --export=kh_memcpy --export=kh_set_ap --export=kh_find_tier --export=kh_tier_name --export=kh_fenv_begin --export=kh_fenv_end --export=kh_quant --export=kh_dot_qa --export=kh_dot_l3 --export=kh_dot_l12 --export=kh_scalar_op --export=kh_dot_f32 --export=kh_dot_f16 --export=kh_sum_op --export=kh_arsc --export=kh_rope --export=kh_silu_row --export=kh_simd4_quad --export=kh_store_f16 --export=ampk_quant_a8_32_scalar --export=ampk_dot_q8_0_a8_32_scalar --export=ampk_dot_q4_0_a8_32_scalar --export=ampk_dot_f32_scalar")))
     (if (not (null err))
       err
-      (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity"
-                                          "--export=hx_wasm_arg_buffer" "--export=hx_wasm_run_arg"
-                                          "--export=hx_wasm_run" "--export=ampk_quant_a8_32_scalar"
-                                          "--export=ampk_dot_q8_0_a8_32_scalar" "--export=ampk_dot_q4_0_a8_32_scalar"
-                                          "--export=ampk_dot_f32_scalar" "-o" wasm)
-                                    (car objs))) ""))))
+      (sh/exec-cmd (cons ld (append lexp (cons "-o" (cons wasm (car objs))))) ""))))
 
 ;; Probe whether JS engine supports WebAssembly relaxed SIMD using a dedicated known-good 37-byte probe
 ;; (never probes the test artifact itself, so a malformed artifact on a relaxed-capable engine always fails).
@@ -1334,19 +1350,25 @@
     (cond
       ((null cl) (tc/skip "bit-exact kernels wasm32: no clang that targets wasm32 (set WASM_CC)"))
       ((null ld) (tc/skip "bit-exact kernels wasm32: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
-      (t (let* ((engs (append (if (null nd) nil (list nd)) (if (null bn) nil (list bn))))
+      (t (let* ((aw (cat dir "/rt-kh-wasm.wasm"))
+                (ca (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory" "--wasm-min-pages" "128"
+                                       "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi"
+                                       "--file" (input-of "harness-wasm-aln") "--out-obj" aw) ""))
+                (engs (append (if (null nd) nil (list nd)) (if (null bn) nil (list bn))))
                 (f-sk (fx+ (if (null nd) (tc/skip "bit-exact kernels wasm32 under node: node not found") 0)
-                           (if (null bn) (tc/skip "bit-exact kernels wasm32 under bun: bun not found") 0)))
-                (f-op (run-wasm-opts cl ld engs opts dir vec-path))
-                (neg-eng (if (pairp engs) (car engs) nil))
-                (f-ng (if (null neg-eng)
-                        0
-                        (run-khv1-negatives (list neg-eng (input-of "wasm-driver") (cat dir "/harness-simd128-O2.wasm"))
-                                            (list "wasm_simd128") "wasm32 simd128 harness" bad-cases))))
-           (fx+ (fx+ f-sk f-op) f-ng))))))
+                           (if (null bn) (tc/skip "bit-exact kernels wasm32 under bun: bun not found") 0))))
+           (if (not (fx= (at ca 0) 0))
+             (progn (print-err (cat "[FAIL] bit-exact kernels wasm32 alien compile: " (at ca 2))) 1)
+             (let* ((f-op (run-wasm-opts cl ld engs aw opts dir vec-path))
+                    (neg-eng (if (pairp engs) (car engs) nil))
+                    (f-ng (if (null neg-eng)
+                            0
+                            (run-khv1-negatives (list neg-eng (input-of "wasm-driver") "--dual" (cat dir "/harness-simd128-O2.wasm") aw)
+                                                (list "wasm_simd128") "wasm32 simd128 harness" bad-cases))))
+               (fx+ (fx+ f-sk f-op) f-ng))))))))
 
 ;; One wasm32 build per level across scalar, wasm_simd128 and wasm_relaxed, run under available engines.
-(def- run-wasm-opts ((cl str) (ld str) (engines (list str)) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
+(def- run-wasm-opts ((cl str) (ld str) (engines (list str)) (aw str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
   (if (null opts)
     0
     (let* ((opt (car opts))
@@ -1356,16 +1378,16 @@
            (cs (build-wasm-var cl ld opt "sc" nil nil dir ws))
            (cv (build-wasm-var cl ld opt "sm" (list "-msimd128") nil dir wv))
            (cr (build-wasm-var cl ld opt "rx" (list "-msimd128") t dir wr))
-           (fs (if (fx= (at cs 0) 0) (run-engines "scalar" (cat "clang" opt) cs engines ws vec-path nil nil)
+           (fs (if (fx= (at cs 0) 0) (run-engines "scalar" (cat "clang" opt) cs engines aw ws vec-path nil nil)
                  (progn (print-err (cat "[FAIL] wasm32 scalar build clang" (cat opt (cat ": " (at cs 2))))) 1)))
-           (fv (if (fx= (at cv 0) 0) (run-engines "wasm_simd128" (cat "clang" opt) cv engines wv vec-path (list "wasm_simd128") nil)
+           (fv (if (fx= (at cv 0) 0) (run-engines "wasm_simd128" (cat "clang" opt) cv engines aw wv vec-path (list "wasm_simd128") nil)
                  (progn (print-err (cat "[FAIL] wasm32 simd128 build clang" (cat opt (cat ": " (at cv 2))))) 1)))
-           (fr (if (fx= (at cr 0) 0) (run-engines "wasm_relaxed" (cat "clang" opt) cr engines wr vec-path (list "wasm_relaxed") t)
+           (fr (if (fx= (at cr 0) 0) (run-engines "wasm_relaxed" (cat "clang" opt) cr engines aw wr vec-path (list "wasm_relaxed") t)
                  (progn (print-err (cat "[FAIL] wasm32 relaxed build clang" (cat opt (cat ": " (at cr 2))))) 1))))
-      (fx+ (fx+ fs (fx+ fv fr)) (run-wasm-opts cl ld engines (cdr opts) dir vec-path)))))
+      (fx+ (fx+ fs (fx+ fv fr)) (run-wasm-opts cl ld engines aw (cdr opts) dir vec-path)))))
 
 ;; Run one wasm32 harness under each engine (for relaxed modules, skips engines that reject relaxed SIMD cleanly).
-(def- run-engines ((tier str) (label str) (c (vec any)) (engines (list str)) (wasm str)
+(def- run-engines ((tier str) (label str) (c (vec any)) (engines (list str)) (aw str) (wasm str)
                    (vec-path (pair str str)) (tail (list str)) (relaxed bool)) -> i64 (!io !exec)
   (if (null engines)
     0
@@ -1377,8 +1399,8 @@
                    (if (fx= (at chk 0) 0)
                      (tc/skip (cat full-lbl ": engine lacks WebAssembly relaxed SIMD (probe + artifact cleanly rejected)"))
                      (progn (print-err (cat "[FAIL] " (cat full-lbl ": expected WebAssembly.validate rejection"))) 1)))
-                 (run-built full-lbl c (list eng (input-of "wasm-driver") wasm) vec-path tail))))
-      (fx+ r0 (run-engines tier label c (cdr engines) wasm vec-path tail relaxed)))))
+                 (run-built full-lbl c (list eng (input-of "wasm-driver") "--dual" wasm aw) vec-path tail))))
+      (fx+ r0 (run-engines tier label c (cdr engines) aw wasm vec-path tail relaxed)))))
 
 ;; The native -O2 harness of the first available compiler, rerun with a hostile caller environment for every
 ;; native tier; on an AArch64 host whose CPU lacks DotProd, the native DotProd runs are an explicit skip.
@@ -1457,18 +1479,52 @@
       (progn (print "[PASS] ref_numerics & ref_layout hostile guards: O(N) quant-a8, truncated dot & layout OOB/wrap rejected") 0)
       (progn (print-err "[FAIL] ref_numerics & ref_layout hostile guards") 1))))
 
+;; A fresh private mktemp child of base for this invocation only, so the Alien .o compiled once per target
+;; below is shared only within this run and never reused from an earlier run in a persistent scratch directory.
+(def- fresh-run-dir ((base str)) -> str (!fs !exec)
+  (let ((rd (sh/resolve-scratch-dir base "run")))
+    (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
+
+;; Valgrind Memcheck tier for tests/run_sanitizers_test.aln: builds the native Pure-Alien rt_kernels_harness
+;; (-O1 -g, no sanitizer runtime) in a fresh per-invocation dir, replays every valid KHV1 vector and every malformed
+;; KHV1 canary (exit 2, exact stderr) under Memcheck; returns the failure count.
+(def- run-valgrind-kernels ((vg str) (base str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((dir (fresh-run-dir base))
+         (vfile (cat dir "/kernel_vectors.bin"))
+         (lines (all-lines))
+         (p-rc (kp/pack-kernel-lines lines vfile))
+         (cc (or (sh/sys-which "gcc") (sh/sys-which "clang")))
+         (vgp (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99")))
+    (cond
+      ((not (fx= p-rc 0)) (print-err "[FAIL] valgrind kernels harness: could not write KHV1 vectors") 1)
+      ((null cc) (print-err "[FAIL] valgrind kernels harness: no C compiler (gcc, clang) found") 1)
+      (t (let* ((bin (cat dir "/harness-vg"))
+                (c (build-harness cc (list "-O1" "-g") dir bin))
+                (vec-path (cons vfile (cat "[PASS] " (cat (str (len lines)) " kernel records bit-exact"))))
+                (f1 (run-built "valgrind kernels harness (valid KHV1 vectors)" c (append vgp (list bin)) vec-path (list "scalar")))
+                (f2 (if (fx= f1 0) (run-khv1-negatives (append vgp (list bin)) nil "valgrind kernels harness" (kp/emit-bad-khv1 dir)) 0)))
+           (if (fx= (fx+ f1 f2) 0)
+             (progn (print "[PASS] valgrind kernels harness: valid vectors and malformed KHV1 canaries memcheck-clean") 0)
+             (fx+ f1 f2)))))))
+
 ;; Write the vectors, check the reference's independent expectations, then run every build.
-;; With `--emit-dq8 PATH`, writes only the canonical DQ8 subset and exits (shared with Wave 7).
+;; With `--emit-dq8 PATH`, writes only the canonical DQ8 subset and exits (shared with Wave 7); with
+;; `--valgrind VG DIR`, runs only the Memcheck tier.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let ((args (cdr (sys-argv))))
-    (if (and (pairp args) (equal (car args) "--emit-dq8") (pairp (cdr args)))
-      (emit-dq8-file (car (cdr args)))
+    (cond
+      ((and (pairp args) (equal (car args) "--emit-dq8") (pairp (cdr args)))
+       (emit-dq8-file (car (cdr args))))
+      ((and (pairp args) (equal (car args) "--valgrind") (pairp (cdr args)) (pairp (cdr (cdr args))))
+       (let ((d (car (cdr (cdr args))))) (sh/mkdir-p d) (if (fx= (run-valgrind-kernels (car (cdr args)) d) 0) 0 1)))
+      (t
       (let* ((full (and (pairp args) (equal (car args) "--full")))
              (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
              (dir0 (if (null rest) "/tmp/ampk-kernels" (car rest)))
-             (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+             (dir1 (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
              (opts (opt-levels full))
-             (_ (sh/mkdir-p dir))
+             (_ (sh/mkdir-p dir1))
+             (dir (fresh-run-dir dir1))
              (vfile (cat dir "/kernel_vectors.bin"))
              (edges (all-edges))
              (ref-fails (fx+ (fx+ (fx+ (check-edges edges 0) (check-hand-dq (hand-dq)))
@@ -1502,4 +1558,4 @@
            (print (cat "[PASS-WITH-SKIPS] bit-exact kernels: every executed build matches the Alien reference ("
                        (cat (str (tc/skips-of fails)) " skipped checks above are NOT verified)")))
            0)
-          (t (print "[PASS] bit-exact kernels: every build matches the Alien reference, 0 skipped") 0))))))
+          (t (print "[PASS] bit-exact kernels: every build matches the Alien reference, 0 skipped") 0)))))))

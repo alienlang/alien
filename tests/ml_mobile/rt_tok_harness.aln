@@ -1,0 +1,16 @@
+;;; tests/ml_mobile/rt_tok_harness.aln -- Native x86-64 / freestanding AArch64 CLI entrypoint
+;;; for Pure-Alien tokenizer differential & stress harness (tests/ml_mobile/rt_tok_core.aln).
+
+(import rt_tok_core :as tc)
+
+(extern-c x-puts "hx_puts" ((fd i32) (s c-str)) -> void)
+
+;; Entry: tok_harness FIXTURE_BIN.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((argv (sys-argv)))
+    (if (not (fx= (len argv) 2))
+      (progn (x-puts 2 "usage: tok_harness FIXTURE_BIN\n") 2)
+      (let ((fr (tc/tok-read-file (at argv 1))))
+        (if (or (fx<= (car fr) 0) (= (cdr fr) 0))
+          (progn (x-puts 2 "[FAIL] cannot read fixture\n") 2)
+          (tc/tok-harness-run (cdr fr) (car fr)))))))
