@@ -243,7 +243,25 @@ Typed Alien-S provides naturally 8-byte-aligned 64-bit atomic operations over by
 - **`(atomic-cas-u64! s off expected desired)`** (`(slice u8 mut)`): Seq-cst compare-and-swap returning the previous 64-bit word (`lock cmpxchg` on x86-64; baseline ARMv8.0 `ldaxr`/`stlxr` retry loop on AArch64).
 - **`(atomic-xadd-u64! s off delta)`** (`(slice u8 mut)`): Seq-cst atomic fetch-add returning the previous 64-bit word (`lock xadd` on x86-64; baseline ARMv8.0 `ldaxr`/`add`/`stlxr` retry loop on AArch64).
 
-Every atomic operation enforces 8-byte alignment on both slice base and `off` plus `len >= 8` and `0 <= off <= len - 8`, trapping fail-closed with `bounds` on misalignment or out-of-bounds access. Proven bounds and 8-byte alignment facts reuse cleanly across subsequent operations.
+Every 64-bit slice atomic enforces 8-byte alignment on both slice base and `off` plus `len >= 8` and `0 <= off <= len - 8`, trapping fail-closed with `bounds` on misalignment or out-of-bounds access. Proven bounds and 8-byte alignment facts reuse cleanly across subsequent operations.
+
+### Checked 32-Bit Lock-Free Atomics and Raw Pointer Atomics
+
+Typed Alien-S also provides six naturally 4-byte-aligned 32-bit lock-free atomics across `x86-64-none`, `aarch64-none`, `aarch64-apple-none`, and hosted `--alien-s` targets (results zero-extend to unsigned `0..0xFFFFFFFF` in `i64`):
+
+- **`(atomic-load-acq-u32 target idx)`** (`(slice u8 [mut])` or `(ptr u32 [mut])`): Acquire 32-bit load (`mov` + compiler barrier on x86-64 TSO; `ldar w` on AArch64).
+- **`(atomic-store-rel-u32! target idx val)`** (`(slice u8 mut)` or `(ptr u32 mut)`): Release 32-bit store (`mov` + compiler barrier on x86-64 TSO; `stlr w` on AArch64).
+- **`(atomic-cas-u32! target idx expected desired)`** (`(slice u8 mut)` or `(ptr u32 mut)`): Seq-cst 32-bit compare-and-swap returning the previous unsigned 32-bit word (`lock cmpxchg` dword on x86-64; ARMv8.1-A `casal w` or ARMv8.0 `ldaxr`/`stlxr` on AArch64).
+- **`(atomic-xadd-u32! target idx delta)`** (`(slice u8 mut)` or `(ptr u32 mut)`): Seq-cst 32-bit atomic fetch-add returning the previous unsigned 32-bit word (`lock xadd` dword on x86-64; `ldaddal w` or `ldaxr`/`add`/`stlxr` on AArch64).
+- **`(atomic-fetch-or-u32! target idx mask)`** (`(slice u8 mut)` or `(ptr u32 mut)`): Seq-cst 32-bit atomic fetch-OR returning the previous unsigned 32-bit word (`lock cmpxchg` retry loop on x86-64; `ldsetal w` or `ldaxr`/`orr`/`stlxr` on AArch64).
+- **`(atomic-fetch-and-u32! target idx mask)`** (`(slice u8 mut)` or `(ptr u32 mut)`): Seq-cst 32-bit atomic fetch-AND returning the previous unsigned 32-bit word (`lock cmpxchg` retry loop on x86-64; 32-bit `mvn w` + `ldclral w` or `ldaxr`/`and`/`stlxr` on AArch64).
+
+Pointer targets, range rules, and codegen flags:
+
+- **Raw pointer atomics:** All six `*-u32` atomics accept `(ptr u32 [mut])` and all four `*-u64` atomics accept `(ptr u64 [mut])` with element indexing `p[idx]` at `base + idx * sizeof(T)`. Mutating ops require `mut`, element width must match (`u32` vs `u64`), and every call traps fail-closed on `NULL`, misaligned base (`base & 3 != 0` / `base & 7 != 0`), or negative/overflowing `idx`. Slice forms enforce 4-byte/8-byte alignment on both slice base and byte offset `off` (rejecting misaligned literal offsets at compile time for `u32`, while `u64` traps at runtime) plus `0 <= off <= len - w`.
+- **Unsigned u32 range-trap vs modulo-`2^32` rules:** `atomic-store-rel-u32!` (`val`) and `atomic-cas-u32!` (both `expected` and `desired`) trap fail-closed on values outside `[0, 0xFFFFFFFF]`, matching `put-u32!` and `ptr-put-u32!` so out-of-range inputs cannot silently truncate into a spurious CAS match. Arithmetic and bitmask RMW ops (`atomic-xadd-u32!`, `atomic-fetch-or-u32!`, `atomic-fetch-and-u32!`) use standard wrapping modulo-`2^32` low-32-bit semantics.
+- **AArch64 LSE selection & freestanding `-Os`:** Pass `--a64-lse` or `--no-a64-lse` on AArch64 Typed Alien-S targets to force ARMv8.1-A LSE (`casal`/`ldaddal`/`ldsetal`/`mvn w` + `ldclral`) vs ARMv8.0 LL/SC (`ldaxr`/`stlxr`). Pass `-Os` to optimize freestanding codegen for size (attaching `opt-size`, eliding internal 16-byte loop alignment padding on x86-64, and setting default `--leaf-align` to `1` on x86-64 and `4` on AArch64 instead of `32`); a later `-O1` or `-O2` clears `-Os`.
+- **Verification boundary:** Native codegen and post-RA MIR are verified end-to-end via `--verify-ir` (`alien-ir-verify --strict-unpriv`) and [`tests/multi_target/alien_s_u32_atomics_test.aln`](../tests/multi_target/alien_s_u32_atomics_test.aln). Direct Lean 4 extraction (`alien-lean --alien-s`) currently supports 64-bit slice atomics and fails closed on 32-bit atomics and `(ptr u32|u64)` atomic forms.
 
 ### Interrupt-Safe Leaves (`(attrs isr)`)
 
@@ -399,7 +417,7 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
   - Support `--quoted-def <d1,d2,...>`, `--section <name>`, `--sym-prefix <pfx>`, `--leaf-align <1|4|16|32|64>`, `--trap-mode <inline|extern|sym:NAME>`, `--hidden` (marks public `def` exports `STV_HIDDEN` on ELF64 or `N_PEXT` private external on Mach-O64 with `--out-obj`, while `def-` private helpers stay `STB_LOCAL` / non-external `N_SECT` and are omitted from `--emit-header`), opt-in `--allow-priv-isa` and `--allow-fp-simd`, and full Tier-B MIR verification via `--verify-ir` (invoking `build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa]` before atomic publication; see [`multi-target.md`](multi-target.md) and [`cli-and-tooling.md`](cli-and-tooling.md)).
 - **Direct mechanized Lean 4 extraction (`build/alien --lean --alien-s` and `build/alien-lean --alien-s`):**
   - Translates Typed Alien-S modules and standalone portable runtime leaves directly into Init-only Lean 4 (`AlienSModel.lean`, three-way `SRes` outcomes, `Flow`, unified stepped `IoEnv` device/ISA transaction traces, checked RAM/struct/MMIO/atomic semantics, and `(attrs isr)` discipline) with byte-exact `--check` drift detection and `--verify-lean` elaboration checks.
-  - Supports `--file` + `--quoted-def`, multi-source `--source <path[:defs]>`, `--standalone-leaves`, `--roots`, `--emit-prelude` / `--import-prelude` / `--prelude-module`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>` (auto-forwarded from `--target *-none` on `build/alien --lean --alien-s`), and `--model-unchecked-as-checked`.
+  - Supports `--file` + `--quoted-def`, multi-source `--source <path[:defs]>`, `--standalone-leaves`, `--roots`, `--emit-prelude` / `--import-prelude` / `--prelude-module`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>` (auto-forwarded from `--target *-none` on `build/alien --lean --alien-s`), and `--model-unchecked-as-checked`. Note: `alien-lean --alien-s` currently fails closed on 32-bit atomics (`atomic-*-u32*`) and `(ptr u32|u64)` atomic forms.
   - Backs the Init-only extracted Lean 4 proof suites under `bench/verify/alien_s/`, extending [`os-formal.md`](os-formal.md) and [`alien-os-formal-extract.md`](designs/os/alien-os-formal-extract.md).
 
 ```bash

@@ -292,7 +292,7 @@
 
 ;; Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking.
 (def- xa-air-v-mem-op-p (opstr)
-  (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|"))
+  (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|l.xbor|l.xband|"))
 
 ;; Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type.
 (def xa-air-v-mem-operands (args)
@@ -393,11 +393,11 @@
 
 ;; Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
 (def xa-air-v-ptr-mem-load-op-p (opstr)
-  (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|"))
+  (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|l.xbor|l.xband|"))
 
 ;; Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 (def xa-air-v-ptr-mem-store-op-p (opstr)
-  (xa-air-v-tok-in-p opstr "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|"))
+  (xa-air-v-tok-in-p opstr "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|l.xbor|l.xband|"))
 
 ;; Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
 (def xa-air-v-last-arg (args)
@@ -512,12 +512,12 @@
   (let ((n (xa-list-len rem)))
     (cond
       ((or (equal opstr "l.load.acq") (equal opstr "l.load.sc")) (if (fx>= n 2) (nth 1 rem) nil))
-      ((xa-air-v-tok-in-p opstr "|l.store.rel|l.store.sc|l.xchg|l.xadd|") (if (fx>= n 3) (nth 1 rem) nil))
+      ((xa-air-v-tok-in-p opstr "|l.store.rel|l.store.sc|l.xchg|l.xadd|l.xbor|l.xband|") (if (fx>= n 3) (nth 1 rem) nil))
       ((equal opstr "l.cas") (if (fx>= n 4) (nth 1 rem) nil))
       (t nil))))
 
-;; Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.fence) requiring an explicit (ord ...) clause.
-(def- xa-air-v-atomic-needs-ord-p (opstr) (xa-air-v-tok-in-p opstr "|l.cas|l.xchg|l.xadd|l.fence|"))
+;; Identifies atomic RMW and fence ops (l.cas, l.xchg, l.xadd, l.xbor, l.xband, l.fence) requiring an explicit (ord ...) clause.
+(def- xa-air-v-atomic-needs-ord-p (opstr) (xa-air-v-tok-in-p opstr "|l.cas|l.xchg|l.xadd|l.xbor|l.xband|l.fence|"))
 
 ;; Resolves the 3-bit runtime pointer tag for a val base from its tag or kind refinement chain.
 (def- xa-air-v-val-tag-num (bname valtbl blocks)
@@ -528,9 +528,12 @@
         (if (null kh) nil (let ((ki (xa-air-kind-info (cdr kh)))) (if (null ki) nil (nth 1 ki))))))))
 
 ;; Resolves the order attribute or the legacy positional fence operand, returning an attribute pair.
+;; New bitwise atomics (`l.xbor`, `l.xband`) require explicit `(ord ...)` and never accept legacy `(attr ordering ...)`.
 (def- xa-air-v-explicit-ord (opstr args attrs)
   (let* ((oa1 (xa-air-v-get-attr attrs "ord"))
-         (oa2 (if (null oa1) (xa-air-v-get-attr attrs "ordering") oa1)))
+         (oa2 (if (and (null oa1) (not (or (equal opstr "l.xbor") (equal opstr "l.xband"))))
+                (xa-air-v-get-attr attrs "ordering")
+                oa1)))
     (if (and (null oa2) (equal opstr "l.fence") (pairp args)
              (or (eq (xa-air-v-op-tag (car args)) 'imm-sym) (eq (xa-air-v-op-tag (car args)) 'imm-str)))
       (cons t (xa-air-v-op-arg1 (car args)))
@@ -950,7 +953,7 @@
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-cmp.
 (def- xa-air-v-typing-cmp-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|l.fcmp|l.select|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.ffloor|l.fceil|l.ftrunc|l.fma|l.fmsub|l.fmin|l.fmax|l.cvt.i64.f64|l.cvt.f64.i64|l.cvt.f32.f64|l.cvt.f64.f32|l.cas|l.xchg|l.xadd|"))
+  (xa-air-v-tok-in-p opstr "|l.eq|l.ne|l.lt|l.le|l.gt|l.ge|l.ult|l.ule|l.ugt|l.uge|l.fcmp|l.select|l.fadd|l.fsub|l.fmul|l.fdiv|l.fsqrt|l.ffloor|l.fceil|l.ftrunc|l.fma|l.fmsub|l.fmin|l.fmax|l.cvt.i64.f64|l.cvt.f64.i64|l.cvt.f32.f64|l.cvt.f64.f32|l.cas|l.xchg|l.xadd|l.xbor|l.xband|"))
 
 ;; Comparisons, float arithmetic, conversions, and atomic compare-exchange ops.
 (def- xa-air-v-check-inst-typing-cmp (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1016,15 +1019,20 @@
               (e3b (xa-air-v-check-mut-base (if (pairp rem) (nth 0 rem) nil) priv-p fn-name blk-name src "l.cas" e3)))
          (if (and (not (null mty)) (not (null oldty)) (not (null newty)) (xa-air-type-eq-p oldty mty) (xa-air-type-eq-p newty mty))
            e3b (xa-air-v-push-err e3b fn-name blk-name src "l.cas old/new types must match imm-type"))))
-      ((or (equal opstr "l.xchg") (equal opstr "l.xadd"))
+      ((or (equal opstr "l.xchg") (equal opstr "l.xadd") (equal opstr "l.xbor") (equal opstr "l.xband"))
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
               (rem (if has-ty (cdr args) args))
               (bty (if (pairp rem) (xa-air-v-op-type (nth 0 rem) valtbl) nil))
               (oty (if (and (pairp rem) (pairp (cdr rem))) (xa-air-v-op-type (nth 1 rem) valtbl) nil))
               (vty (if (and (pairp rem) (pairp (cdr (cdr rem)))) (xa-air-v-op-type (nth 2 rem) valtbl) nil))
+              (e0 (if (and (or (equal opstr "l.xbor") (equal opstr "l.xband"))
+                           (not (and (not (null mty))
+                                     (or (xa-air-v-type-is-p mty "i32") (xa-air-v-type-is-p mty "i64")))))
+                    (xa-air-v-push-err errs fn-name blk-name src (cat opstr " imm-type must be i32 or i64"))
+                    errs))
               (e1 (if (and (fx= ndsts 1) (or (null mty) (xa-air-type-eq-p d0ty mty)))
-                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " dst must match imm-type"))))
+                    e0 (xa-air-v-push-err e0 fn-name blk-name src (cat opstr " dst must match imm-type"))))
               (e2 (if (and (not (null bty)) (or (xa-air-v-type-is-p bty "val") (xa-air-v-type-is-p bty "ptr")))
                     e1 (xa-air-v-push-err e1 fn-name blk-name src (cat opstr " base must be val or ptr"))))
               (e3 (if (and (not (null oty)) (xa-air-v-type-is-p oty "i64"))
