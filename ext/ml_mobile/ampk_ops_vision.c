@@ -14,13 +14,6 @@
 #define AMPK_VI_COLD
 #endif
 
-/* Static row count of a validated non-STEP buffer view (mode ONE -> 1, mode CONST -> rows). */
-static inline uint32_t vi_rows(const ampk_model *m, uint32_t vid) {
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
-    const uint8_t *v = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * vid;
-    return ampk_le32(v + AMPK_V_MODE) == AMPK_ROWS_ONE ? 1u : ampk_le32(v + AMPK_V_ROWS);
-}
-
 /* ---- AMPK-RS1 fixed-point bicubic resize (ampk_vision_abi.h) ---- */
 
 /* Bicubic (a = -0.5) weight of a Q16 tap distance T, in Q16, rounded half away from zero. */
@@ -69,11 +62,9 @@ static inline uint8_t vi_clip8(int64_t v) {
 }
 
 typedef struct {
-    const uint32_t *xmin;
-    const uint32_t *xlen;
+    const uint32_t *xmin, *xlen;
     const int32_t *xk;
-    uint32_t s;
-    uint32_t km;
+    uint32_t s, km;
 } vi_hpass;
 
 /* Horizontal pass of one source row into s output pixels (3 bytes each). */
@@ -193,7 +184,7 @@ static int exec_image_norm(const ampk_model *m, const uint32_t *v) {
     uint32_t s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE);
     int clip = ampk_meta32(&m->pi, AMPK_M_ARCH) == AMPK_ARCH_CLIP;
     const uint8_t *in = ampk_view_buf_row(m, v[0], 0u);
-    float *out = (float *)(void *)ampk_view_buf_row(m, v[1], 0u);
+    float *out = ampk_view_f32_row(m, v[1], 0u);
     float k255 = ampk_bits_f32(AMPK_VIS_255_BITS);
     size_t plane = (size_t)s * s;
     float lut[256];
@@ -212,24 +203,17 @@ static int exec_image_norm(const ampk_model *m, const uint32_t *v) {
 
 typedef struct {
     const ampk_model *m;
-    const float *img;
-    const float *w;
-    const float *bias;
+    const float *img, *w, *bias;
     const float *const *pptrs;
     float *const *outs;
-    uint32_t mt;
-    uint32_t kdim;
-    uint32_t s;
-    uint32_t ps;
-    uint32_t emb;
+    uint32_t mt, kdim, s, ps, emb;
 } patch_ctx;
 
 /* Gather one CHW patch `p0` into contiguous `dst[0..3*ps*ps-1]`. */
 AMPK_VI_COLD
 static void patch_gather(const patch_ctx *c, uint32_t p0, float *dst) {
     uint32_t side = c->s / c->ps;
-    size_t plane = (size_t)c->s * c->s;
-    size_t ps2 = (size_t)c->ps * c->ps;
+    size_t plane = (size_t)c->s * c->s, ps2 = (size_t)c->ps * c->ps;
     uint32_t py = p0 / side, px = p0 % side;
     for (uint32_t ch = 0u; ch < 3u; ch++) {
         for (uint32_t ky = 0u; ky < c->ps; ky++) {
@@ -240,41 +224,14 @@ static void patch_gather(const patch_ctx *c, uint32_t p0, float *dst) {
 }
 
 /* PATCH_EMBED output-channel worker: each item covers 4 output channels across all `mt` (up to 32)
- * gathered patches in shared L2-hot Region-4 scratch, using ampk_dot_f32_4x4 so each 4 weight rows
- * stay L1D-hot across the whole patch batch (0-ULP bit-exact). */
+ * gathered patches in shared L2-hot Region-4 scratch, delegating to ampk_gemm_f32_4x4_tile (0-ULP). */
 AMPK_VI_COLD
 static int patch_o_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     (void)tid;
     const patch_ctx *c = (const patch_ctx *)p;
-    for (uint32_t g = begin; g < end; g++) {
-        uint32_t o = g * 4u;
-        uint32_t nr = (c->emb - o < 4u) ? (c->emb - o) : 4u;
-        const float *wptrs[4];
-        for (uint32_t ri = 0u; ri < nr; ri++) wptrs[ri] = c->w + (size_t)(o + ri) * c->kdim;
-        for (uint32_t tk = 0u; tk < c->mt; ) {
-            uint32_t nt = (c->mt - tk >= 4u) ? 4u : (c->mt - tk);
-            float y16[16];
-            if (nr == 4u && nt == 4u) {
-                ampk_dot_f32_4x4(wptrs, c->pptrs + tk, c->kdim, y16);
-            } else {
-                for (uint32_t ri = 0u; ri < nr; ri++) {
-                    if (nt == 1u) y16[ri * nt] = c->m->tier->dot_f32(wptrs[ri], c->pptrs[tk], c->kdim);
-                    else ampk_dot_f32_mt(wptrs[ri], c->pptrs + tk, nt, c->kdim, y16 + ri * nt);
-                }
-            }
-            for (uint32_t ri = 0u; ri < nr; ri++) {
-                float bv = c->bias ? c->bias[o + ri] : 0.0f;
-                for (uint32_t j = 0u; j < nt; j++) {
-                    float y = y16[ri * nt + j];
-                    if (c->bias) y = y + bv;
-                    if (!ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
-                    c->outs[tk + j][o + ri] = y;
-                }
-            }
-            tk += nt;
-        }
-    }
-    return AMPK_OK;
+    uint32_t o_begin = begin * 4u, o_end = end * 4u;
+    if (o_end > c->emb) o_end = c->emb;
+    return ampk_gemm_f32_4x4_tile(c->m, c->w, c->bias, c->pptrs, c->outs, c->mt, o_begin, o_end, c->kdim, 0.0f);
 }
 
 /* Op 31: PATCH_EMBED (weight [3 * ps * ps, emb] F32, optional bias). Gathers up to 32 patches into
@@ -282,18 +239,13 @@ static int patch_o_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
  * in parallel across 4-channel weight tiles so weight traffic drops up to 10x-28x (0-ULP bit-exact). */
 AMPK_VI_COLD
 static int exec_patch_embed(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t n_patches) {
-    ampk_ten_ref wt;
-    ampk_view_ten(m, v[1], &wt);
-    uint32_t ps = ampk_meta32(&m->pi, AMPK_M_PATCH_SIZE);
-    uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
+    uint32_t ps = ampk_meta32(&m->pi, AMPK_M_PATCH_SIZE), emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
     uint32_t kdim = 3u * ps * ps;
-    patch_ctx c = {m, (const float *)(const void *)ampk_view_buf_row(m, v[0], 0u), (const float *)(const void *)wt.q,
-                   NULL, NULL, NULL, 0u, kdim, ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE), ps, emb};
-    if ((fl & AMPK_OPF_BIAS) != 0u) {
-        ampk_ten_ref bt;
-        ampk_view_ten(m, v[3], &bt);
-        c.bias = (const float *)(const void *)bt.q;
-    }
+    const float *pptrs[32];
+    float *outs[32];
+    patch_ctx c = {m, ampk_view_f32_row(m, v[0], 0u), ampk_view_ten_f32(m, v[1]),
+                   (fl & AMPK_OPF_BIAS) ? ampk_view_ten_f32(m, v[3]) : NULL,
+                   pptrs, outs, 0u, kdim, ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE), ps, emb};
     uint64_t patch_bytes = (uint64_t)kdim * sizeof(float);
     int use_ws = m->lay.vis_ws_size > m->lay.per_thread_scratch;
     float *pbuf = (float *)(void *)(use_ws ? (m->r4_scratch + m->lay.vis_ws_off) : m->r4_scratch);
@@ -302,17 +254,13 @@ static int exec_patch_embed(const ampk_model *m, uint32_t fl, const uint32_t *v,
     if (max_b < 1u) max_b = 1u;
     if (max_b > 32u) max_b = 32u;
     uint32_t n_ogrp = (emb + 3u) / 4u;
-    const float *pptrs[32];
-    float *outs[32];
-    c.pptrs = pptrs;
-    c.outs = outs;
     for (uint32_t p0 = 0u; p0 < n_patches; p0 += max_b) {
         uint32_t mt = (n_patches - p0 < max_b) ? (n_patches - p0) : max_b;
         for (uint32_t pk = 0u; pk < mt; pk++) {
             float *pt = pbuf + (size_t)pk * kdim;
             patch_gather(&c, p0 + pk, pt);
             pptrs[pk] = pt;
-            outs[pk] = (float *)(void *)ampk_view_buf_row(m, v[2], p0 + pk);
+            outs[pk] = ampk_view_f32_row(m, v[2], p0 + pk);
         }
         c.mt = mt;
         int rc = ampk_run_par(m, n_ogrp, patch_o_worker, &c);
@@ -324,12 +272,10 @@ static int exec_patch_embed(const ampk_model *m, uint32_t fl, const uint32_t *v,
 /* Op 32: CLS_PREPEND (class token as row 0, then input rows 0 .. n - 1). */
 AMPK_VI_COLD
 static int exec_cls_prepend(const ampk_model *m, const uint32_t *v, uint32_t n) {
-    uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
-    ampk_ten_ref ct;
-    ampk_view_ten(m, v[1], &ct);
-    AMPK_MEMCPY(ampk_view_buf_row(m, v[2], 0u), ct.q, (size_t)emb * sizeof(float));
+    size_t row_b = (size_t)ampk_meta32(&m->pi, AMPK_M_EMBED) * sizeof(float);
+    AMPK_MEMCPY(ampk_view_buf_row(m, v[2], 0u), ampk_view_ten_f32(m, v[1]), row_b);
     for (uint32_t r = 0u; r < n; r++) {
-        AMPK_MEMCPY(ampk_view_buf_row(m, v[2], r + 1u), ampk_view_buf_row(m, v[0], r), (size_t)emb * sizeof(float));
+        AMPK_MEMCPY(ampk_view_buf_row(m, v[2], r + 1u), ampk_view_buf_row(m, v[0], r), row_b);
     }
     return AMPK_OK;
 }
@@ -339,11 +285,9 @@ AMPK_VI_COLD
 static int exec_pool(const ampk_model *m, const uint32_t *v, uint32_t mode, float scale) {
     uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED), tsrc = ampk_meta32(&m->pi, AMPK_M_T_SRC);
     if (mode == AMPK_POOL_PROBE) {
-        ampk_ten_ref qt;
-        ampk_view_ten(m, v[0], &qt);
-        return ampk_full_attn(m, 0u, (const float *)(const void *)qt.q, v[1], v[2], v[3], 1u, scale);
+        return ampk_full_attn(m, 0u, ampk_view_ten_f32(m, v[0]), v[1], v[2], v[3], 1u, scale);
     }
-    float *out = (float *)(void *)ampk_view_buf_row(m, v[1], 0u);
+    float *out = ampk_view_f32_row(m, v[1], 0u);
     if (mode == AMPK_POOL_CLS) {
         AMPK_MEMCPY(out, ampk_view_buf_row(m, v[0], 0u), (size_t)emb * sizeof(float));
         return AMPK_OK;
@@ -351,7 +295,7 @@ static int exec_pool(const ampk_model *m, const uint32_t *v, uint32_t mode, floa
     float nf = (float)tsrc;
     for (uint32_t d = 0u; d < emb; d++) {
         float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint32_t j = 0u; j < tsrc; j++) p[j & 7u] += ((const float *)(const void *)ampk_view_buf_row(m, v[0], j))[d];
+        for (uint32_t j = 0u; j < tsrc; j++) p[j & 7u] += ampk_view_f32_row(m, v[0], j)[d];
         float y = (((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]))) / nf;
         if (!ampk_is_finite(y)) return AMPK_ERR_NONFINITE;
         out[d] = y;
@@ -362,15 +306,15 @@ static int exec_pool(const ampk_model *m, const uint32_t *v, uint32_t mode, floa
 /* Op 34: L2_NORM (scale by max |x|, 8-partial sum of squares, divide by its square root; in place allowed). */
 AMPK_VI_COLD
 static int exec_l2_norm(const ampk_model *m, const uint32_t *v, uint32_t dim) {
-    const float *x = (const float *)(const void *)ampk_view_buf_row(m, v[0], 0u);
-    float *y = (float *)(void *)ampk_view_buf_row(m, v[1], 0u);
+    const float *x = ampk_view_f32_row(m, v[0], 0u);
+    float *y = ampk_view_f32_row(m, v[1], 0u);
     float a = 0.0f;
     for (uint32_t j = 0u; j < dim; j++) {
         if (!ampk_is_finite(x[j])) return AMPK_ERR_NONFINITE;
         a = ampk_fmax(a, ampk_bits_f32(ampk_f32_bits(x[j]) & 0x7FFFFFFFu));
     }
     if (a == 0.0f) {
-        for (uint32_t j = 0u; j < dim; j++) y[j] = 0.0f;
+        AMPK_MEMSET(y, 0, (size_t)dim * sizeof(float));
         return AMPK_OK;
     }
     for (uint32_t j = 0u; j < dim; j++) y[j] = x[j] / a;
@@ -382,33 +326,18 @@ static int exec_l2_norm(const ampk_model *m, const uint32_t *v, uint32_t dim) {
 /* Execute the IMAGE_ENCODE program over the RGB_IN the resize just wrote. */
 AMPK_VI_COLD
 int ampk_exec_image_encode(ampk_model *m) {
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS), nv = ampk_le32(m->plan_sec + AMPK_P_VIEWS);
-    const uint8_t *ops_base = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * nv;
+    const uint8_t *ops_base = ampk_plan_ops_base(m);
     for (uint32_t idx = 0u; idx < m->image_op_count; idx++) {
-        const uint8_t *o = ops_base + 64ull * (m->image_first_op + idx);
-        uint32_t op = ampk_le16(o + AMPK_O_OPCODE), fl = ampk_le16(o + AMPK_O_FLAGS);
-        uint32_t v[6];
-        for (uint32_t k = 0u; k < 6u; k++) v[k] = ampk_le32(o + AMPK_O_VIEWS + 4u * k);
-        uint32_t i0 = ampk_le32(o + AMPK_O_INTS), i1 = ampk_le32(o + AMPK_O_INTS + 4u);
-        float f0 = ampk_bits_f32(ampk_le32(o + AMPK_O_F32));
+        ampk_op_rec r;
+        ampk_decode_op_rec(ops_base + 64ull * (m->image_first_op + idx), &r);
         int rc;
-        switch (op) {
-            case AMPK_OP_IMAGE_NORM: rc = exec_image_norm(m, v); break;
-            case AMPK_OP_PATCH_EMBED: rc = exec_patch_embed(m, fl, v, i0); break;
-            case AMPK_OP_CLS_PREPEND: rc = exec_cls_prepend(m, v, i0); break;
-            case AMPK_OP_LAYERNORM: rc = ampk_op_norm(m, op, fl, v, i0, f0, vi_rows(m, v[0])); break;
-            case AMPK_OP_QUANT_A8: rc = ampk_op_quant_a8(m, fl, v, i0, vi_rows(m, v[0])); break;
-            case AMPK_OP_MATMUL: rc = ampk_op_matmul(m, fl, v, vi_rows(m, v[1])); break;
-            case AMPK_OP_ADD:
-            case AMPK_OP_GELU:
-            case AMPK_OP_POS_EMBED: rc = ampk_op_elem(m, op, fl, v, i0, i1, 0u, vi_rows(m, v[0])); break;
-            case AMPK_OP_ATTN:
-                rc = (i1 == 1u) ? ampk_full_attn(m, v[0], NULL, v[1], v[2], v[3], ampk_meta32(&m->pi, AMPK_M_T_SRC), f0)
-                                : AMPK_ERR_UNSUPPORTED;
-                break;
-            case AMPK_OP_POOL: rc = exec_pool(m, v, i0, f0); break;
-            case AMPK_OP_L2_NORM: rc = exec_l2_norm(m, v, i0); break;
-            default: rc = AMPK_ERR_UNSUPPORTED; break;
+        switch (r.op) {
+            case AMPK_OP_IMAGE_NORM: rc = exec_image_norm(m, r.v); break;
+            case AMPK_OP_PATCH_EMBED: rc = exec_patch_embed(m, r.fl, r.v, r.i[0]); break;
+            case AMPK_OP_CLS_PREPEND: rc = exec_cls_prepend(m, r.v, r.i[0]); break;
+            case AMPK_OP_POOL: rc = exec_pool(m, r.v, r.i[0], r.f0); break;
+            case AMPK_OP_L2_NORM: rc = exec_l2_norm(m, r.v, r.i[0]); break;
+            default: rc = ampk_exec_encoder_common_op(m, &r); break;
         }
         if (rc != AMPK_OK) return rc;
     }
@@ -421,8 +350,7 @@ typedef struct {
     ampk_model *m;
     ampk_img_row_fn row;
     void *ctx;
-    uint32_t w;
-    uint32_t h;
+    uint32_t w, h;
 } embed_fenv_ctx;
 
 /* Resize into RGB_IN, run IMAGE_ENCODE and check every published embedding value finite (Section 5.7). */
@@ -435,12 +363,8 @@ static int embed_fenv_body(void *p) {
                              m->role_ptr[AMPK_ROLE_RGB_IN]);
     if (rc == AMPK_OK) rc = ampk_exec_image_encode(m);
     if (rc != AMPK_OK) return rc;
-    const float *emb = (const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT];
-    uint32_t dim = ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT);
-    for (uint32_t j = 0u; j < dim; j++) {
-        if (!ampk_is_finite(emb[j])) return AMPK_ERR_NONFINITE;
-    }
-    return AMPK_OK;
+    return ampk_check_finite_f32((const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT],
+                                 ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT));
 }
 
 /* Run the embedding on a validated source; on failure EMBEDDING_OUT is zeroed and nothing is published. */

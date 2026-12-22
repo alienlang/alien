@@ -6,12 +6,9 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const [loaderPath, simdPath, relaxedPath, wasiPath, llamaPath, visionPath, extrasPath] = process.argv.slice(2);
 const AmpkWasm = require(path.resolve(loaderPath));
-const simdBytes = new Uint8Array(fs.readFileSync(simdPath));
-const relaxedBytes = new Uint8Array(fs.readFileSync(relaxedPath));
-const wasiBytes = new Uint8Array(fs.readFileSync(wasiPath));
-const llamaBytes = new Uint8Array(fs.readFileSync(llamaPath));
-const visionBytes = new Uint8Array(fs.readFileSync(visionPath));
-const extrasBytes = new Uint8Array(fs.readFileSync(extrasPath));
+const rd = (p) => new Uint8Array(fs.readFileSync(p));
+const [simdBytes, relaxedBytes, wasiBytes] = [simdPath, relaxedPath, wasiPath].map(rd);
+const [llamaBytes, visionBytes, extrasBytes] = [llamaPath, visionPath, extrasPath].map(rd);
 
 const errCode = (fn) => { try { fn(); return -1; } catch (e) { return e && typeof e.code === 'number' ? e.code : -2; } };
 const errCodeA = async (fn) => { try { await fn(); return -1; } catch (e) { return e && typeof e.code === 'number' ? e.code : -2; } };
@@ -81,6 +78,8 @@ async function runProto(forceMod) {
   const wOpt = (c, ov) => rt._writeOpts(Object.assign({}, ov || {}), c);
   rt._u8().set(llamaBytes.subarray(0, 1152), stage);
   const rcZeroCeil = e.ampk_wasm_open_begin(stage, 1152, BigInt(llamaBytes.length), wOpt(0), rp, gp, ep);
+  const badSzRcs = [1151n, 4294967296n].map((sz) =>
+    e.ampk_wasm_open_begin(rt.memoryBytes() - 32, 1152, sz, wOpt(CEIL), rp, gp, ep));
   const metalNull = e.ampk_metal_active_profile(0);
   let op = wOpt(CEIL, { metalProfilePolicy: 2 });
   const polRcs = [
@@ -161,7 +160,8 @@ async function runProto(forceMod) {
   await rt.open(extrasBytes, { memoryCeiling: CEIL });
   rt.close();
   return {
-    tier: rt.tier, rcZeroCeil, metalNull, polRcs, pol1Tot, unsupRcs, cnt: p1.cnt, scnt: p1.scnt, hasWS: Boolean(wReq && sReq),
+    tier: rt.tier, rcZeroCeil, badSzRcs, metalNull, polRcs, pol1Tot, unsupRcs,
+    cnt: p1.cnt, scnt: p1.scnt, hasWS: Boolean(wReq && sReq),
     stateRcs, b2, genDiff: gen2 !== gen1, wAfterAbort, b2b, staleIn2b, structAllOk, finMissBulk, gapRcs,
     badStructCode, memEqBad: memAfterBad === memBeforeBad, truncCode, extCode,
     budEqInit: bud.wasmInitialExtent === rt.initialExtent(), budEqTot: bud.totalBytes === bud.ownedBytes && bud.totalBytes === bud.wasmInitialExtent + bud.slabBytes,

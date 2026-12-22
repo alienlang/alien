@@ -72,9 +72,9 @@ static int mtl_dispatch_probe(ampk_metal_ctx *ctx, uint32_t pipe, id<MTLBuffer> 
     return ok;
 }
 
-/* Verify buffer-loaded 5-tuple hardware probe output via metal_apple_e3_native.o. */
-static int mtl_verify_ftz_params(const ampk_metal_qual_entry *qe, const uint32_t *ou) {
-    return (int)ampk_mtl_e3_verify_ftz_probe(qe, (int64_t)sizeof(*qe), ou, 48);
+/* Bit-exact IEEE-754 float array comparison (preserves -0.0f vs +0.0f and NaN payloads). */
+static int mtl_bits_eq_n(const float *a, const float *b, uint32_t n) {
+    return memcmp(a, b, (size_t)n * 4u) == 0;
 }
 
 /* Dispatch one Wave E4 open-probe op built by metal_apple_e3_native.o (kinds 0..4 -> _a, 5..8 -> _b). */
@@ -92,11 +92,9 @@ static int mtl_run_probe_op(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, id<MTLBuffe
 static int mtl_run_math_mode(ampk_metal_ctx *ctx, id<MTLBuffer> cbuf, id<MTLBuffer> ibuf, id<MTLBuffer> obuf,
                              uint32_t mode, uint32_t count, uint32_t tx, size_t out_poison) {
     ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)[cbuf contents];
-    ampk_mtl_probe_args pa;
+    ampk_mtl_probe_args pa = {mode, count, 0u, 0u, 0u, 0u, 0u, 0u};
     AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
-    AMPK_MEMSET(&pa, 0, sizeof(pa));
     if (out_poison > 0u) AMPK_MEMSET([obuf contents], 0x5A, out_poison);
-    pa.mode = mode; pa.count = count;
     return mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_PROBE_MATH, cbuf, ibuf, obuf, &pa, sizeof(pa), 1u, tx) &&
            ctrl->status == 0u;
 }
@@ -105,36 +103,36 @@ static int mtl_run_math_mode(ampk_metal_ctx *ctx, id<MTLBuffer> cbuf, id<MTLBuff
  * eta preservation, pure no-arithmetic float round-trip, and directional STRICT / 5-tuple FTZ pin. */
 static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
                           id<MTLBuffer> ibuf, id<MTLBuffer> obuf, id<MTLBuffer> cbuf) {
-    uint32_t *in_u = (uint32_t *)[ibuf contents], *out_u = (uint32_t *)[obuf contents];
+    uint32_t *in_u = (uint32_t *)[ibuf contents], *out_u = (uint32_t *)[obuf contents], ref_u[16];
+    float ref_f[12];
 
     /* 1. Contraction detector: (1 + 2^-13) * (1 - 2^-13) - 1 == 0.0f exact (not -2^-26). */
     if (!ampk_mtl_e4_fill_math_probe(in_u, 256, 0) ||
         !mtl_run_math_mode(ctx, cbuf, ibuf, obuf, AMPK_MTL_PROBE_CONTRACT, 3u, 1u, 0u) ||
         !ampk_mtl_e4_verify_math_probe(out_u, 256, 0)) return 0;
 
-    /* 2. Division hard cases incl. subnormal-boundary 0x00000001 / 0x3f2aaaab == 0x00000001. */
-    uint32_t ref_u[16];
+    /* 2. Division hard cases incl. subnormal-boundary 0x00000001 / 0x3f2aaaab == 0x00000001 (keep stack ref_u). */
     if (!ampk_mtl_e4_fill_math_probe(ref_u, 64, 1)) return 0;
     AMPK_MEMCPY(in_u, ref_u, 64u);
     if (!mtl_run_math_mode(ctx, cbuf, ibuf, obuf, AMPK_MTL_PROBE_DIV_BATCH, 8u, 32u, 0u) ||
         out_u[0] != 0x00000001u) return 0;
     for (uint32_t i = 0u; i < 8u; i++) {
         volatile float va = ampk_bits_f32(ref_u[2u * i]), vb = ampk_bits_f32(ref_u[2u * i + 1u]);
-        if (out_u[i] != ampk_f32_bits(va / vb)) return 0;
+        ref_f[i] = va / vb;
     }
+    if (!mtl_bits_eq_n((const float *)(const void *)out_u, ref_f, 8u)) return 0;
 
-    /* 3. Square-root hard cases bit-for-bit against exact IEEE-754 ampk_sqrt_f32. */
+    /* 3. Square-root hard cases bit-for-bit against exact IEEE-754 ampk_sqrt_f32 (keep stack ref_u). */
     if (!ampk_mtl_e4_fill_math_probe(ref_u, 48, 2)) return 0;
     AMPK_MEMCPY(in_u, ref_u, 48u);
     if (!mtl_run_math_mode(ctx, cbuf, ibuf, obuf, AMPK_MTL_PROBE_SQRT_BATCH, 12u, 32u, 0u)) return 0;
-    for (uint32_t i = 0u; i < 12u; i++) {
-        if (out_u[i] != ampk_f32_bits(ampk_sqrt_f32(ampk_bits_f32(ref_u[i])))) return 0;
-    }
+    for (uint32_t i = 0u; i < 12u; i++) ref_f[i] = ampk_sqrt_f32(ampk_bits_f32(ref_u[i]));
+    if (!mtl_bits_eq_n((const float *)(const void *)out_u, ref_f, 12u)) return 0;
 
     /* 4. Buffer-loaded 5-tuple & eta preservation probe (STRICT vs FTZ_V1 directional pin). */
     ampk_metal_probe_ftz_p5(in_u);
     if (!mtl_run_math_mode(ctx, cbuf, ibuf, obuf, AMPK_MTL_PROBE_FTZ_PARAMS, 24u, 32u, 48u) ||
-        !mtl_verify_ftz_params(qe, out_u)) return 0;
+        !ampk_mtl_e3_verify_ftz_probe(qe, (int64_t)sizeof(*qe), out_u, 48)) return 0;
     if (qe->profile == AMPK_MTL_PROF_STRICT &&
         (!ampk_mtl_e4_fill_math_probe(in_u, 256, 3) ||
          !mtl_run_math_mode(ctx, cbuf, ibuf, obuf, AMPK_MTL_PROBE_SUBNORMAL, 8u, 32u, 16u) ||
@@ -146,10 +144,9 @@ static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
         !ampk_mtl_e4_verify_math_probe(out_u, 256, 4)) return 0;
 
     /* 6. Buffer-loaded Metal-only primitives probe (ld16/ld32/ld64/d4/u4/s4 at odd 18/34/210 B offsets). */
-    uint8_t *ib = (uint8_t *)in_u;
-    (void)ampk_mtl_e3_fill_probe_buf(ib, 256, 0);
-    if (!mtl_run_math_mode(ctx, cbuf, ibuf, obuf, AMPK_MTL_PROBE_PRIMS, 256u, 32u, 40u)) return 0;
-    return (int)ampk_mtl_e3_verify_prims_probe(ib, 256, out_u, 40);
+    (void)ampk_mtl_e3_fill_probe_buf((uint8_t *)in_u, 256, 0);
+    return mtl_run_math_mode(ctx, cbuf, ibuf, obuf, AMPK_MTL_PROBE_PRIMS, 256u, 32u, 40u) &&
+           ampk_mtl_e3_verify_prims_probe((const uint8_t *)in_u, 256, out_u, 40);
 }
 
 /* Open-time compact exact-kernel probe part A: QUANT_A8 (A8_32/A8_256), EMBED, RMSNORM,
@@ -157,8 +154,8 @@ static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
 static int mtl_probe_kernels_a(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, id<MTLBuffer> wbuf,
                                const float *x_in, const float *w_f32, const uint8_t *w_q8) {
     uint8_t *sb = (uint8_t *)[sbuf contents], *out_a8 = sb + 6144u;
-    float *out_f = (float *)(void *)(sb + 4096u);
     uint8_t ref32[AMPK_A8_32_BYTES], ref256[AMPK_A8_256_BYTES];
+    float *out_f = (float *)(void *)(sb + 4096u), ref[32];
 
     /* QUANT_A8 (A8_32 and A8_256) vs CPU scalar. */
     if (ampk_quant_a8_32_scalar(x_in, 32u, ref32) != AMPK_OK ||
@@ -167,65 +164,55 @@ static int mtl_probe_kernels_a(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, id<MTLBu
         !mtl_run_probe_op(ctx, sbuf, wbuf, 0, 1) || memcmp(out_a8, ref256, sizeof(ref256)) != 0) return 0;
 
     /* EMBED (Q8_0 layout 0) vs CPU dequant. */
-    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 1, 0)) return 0;
     float dq = ampk_f16_to_f32(ampk_load_u16(w_q8));
-    for (uint32_t i = 0u; i < 32u; i++) {
-        if (ampk_f32_bits(out_f[i]) != ampk_f32_bits(dq * (float)(int8_t)w_q8[2u + i])) return 0;
-    }
+    for (uint32_t i = 0u; i < 32u; i++) ref[i] = dq * (float)(int8_t)w_q8[2u + i];
+    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 1, 0) || !mtl_bits_eq_n(out_f, ref, 32u)) return 0;
 
     /* RMSNORM + HEAD_RMSNORM + LAYERNORM (bias + fused A8_32) vs CPU 8-partial reference. */
-    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 2, 0)) return 0;
     float denom = ampk_sqrt_f32(ampk_sum_sq_f32(x_in, 32u) * (1.0f / 32.0f) + 1e-5f);
-    for (uint32_t i = 0u; i < 32u; i++) {
-        if (ampk_f32_bits(out_f[i]) != ampk_f32_bits((x_in[i] / denom) * w_f32[i])) return 0;
-    }
+    for (uint32_t i = 0u; i < 32u; i++) ref[i] = (x_in[i] / denom) * w_f32[i];
+    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 2, 0) || !mtl_bits_eq_n(out_f, ref, 32u)) return 0;
     AMPK_MEMCPY(out_f, x_in, 128u);
-    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 2, 1)) return 0;
-    for (uint32_t i = 0u; i < 32u; i++) {
-        if (ampk_f32_bits(out_f[i]) != ampk_f32_bits((x_in[i] / denom) * w_f32[i])) return 0;
-    }
+    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 2, 1) || !mtl_bits_eq_n(out_f, ref, 32u)) return 0;
     if (!mtl_run_probe_op(ctx, sbuf, wbuf, 2, 2)) return 0;
     const float *b_f32 = (const float *)(const void *)((const uint8_t *)[wbuf contents] + 512u);
-    float mean = ampk_sum_f32(x_in, 32u) * (1.0f / 32.0f), p8[8] = {0}, ltmp[32];
+    float mean = ampk_sum_f32(x_in, 32u) * (1.0f / 32.0f), p8[8] = {0};
     for (uint32_t i = 0u; i < 32u; i++) { float d = x_in[i] - mean; p8[i & 7u] += d * d; }
     float ldn = ampk_sqrt_f32((((p8[0] + p8[1]) + (p8[2] + p8[3])) + ((p8[4] + p8[5]) + (p8[6] + p8[7]))) * (1.0f / 32.0f) + 1e-5f);
-    for (uint32_t i = 0u; i < 32u; i++) ltmp[i] = ((x_in[i] - mean) / ldn) * w_f32[i] + b_f32[i];
-    return ampk_quant_a8_32_scalar(ltmp, 32u, ref32) == AMPK_OK && memcmp(out_a8, ref32, sizeof(ref32)) == 0;
+    for (uint32_t i = 0u; i < 32u; i++) ref[i] = ((x_in[i] - mean) / ldn) * w_f32[i] + b_f32[i];
+    return ampk_quant_a8_32_scalar(ref, 32u, ref32) == AMPK_OK && memcmp(out_a8, ref32, sizeof(ref32)) == 0;
 }
 
 /* Open-time compact exact-kernel probe part B: ADD, MUL, SILU, SWIGLU (plain+fused), GELU(0/1/2),
  * POS_EMBED, ROPE (NORMAL + NEOX), and ARGMAX (Section 8.4). */
 static int mtl_probe_kernels_b(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, id<MTLBuffer> wbuf,
                                float *x_in, const float *y_in, const float *w_f32) {
-    uint8_t *sb = (uint8_t *)[sbuf contents], *out_a8 = sb + 6144u;
+    uint8_t *sb = (uint8_t *)[sbuf contents], *out_a8 = sb + 6144u, sref[AMPK_A8_32_BYTES];
     ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)sb;
-    float *out_f = (float *)(void *)(sb + 4096u);
+    float *out_f = (float *)(void *)(sb + 4096u), ref[32];
 
-    /* ADD, MUL, SILU, GELU(0/1/2), POS_EMBED, SWIGLU (plain + fused A8_32). */
+    /* ADD, MUL, SILU, GELU(0/1/2), POS_EMBED, SWIGLU (plain + fused A8_32 reusing k==7 ref[]). */
     for (int64_t k = 0; k < 8; k++) {
-        if (!mtl_run_probe_op(ctx, sbuf, wbuf, 3, k)) return 0;
         for (uint32_t i = 0u; i < 32u; i++) {
-            float ref = (k == 0) ? (x_in[i] + y_in[i]) : (k == 1) ? (x_in[i] * y_in[i])
-                      : (k == 2) ? ampk_silu_f32(x_in[i]) : (k <= 5) ? ampk_gelu_f32(x_in[i], (uint32_t)(k - 3))
-                      : (k == 6) ? (x_in[i] + w_f32[i]) : (ampk_silu_f32(x_in[i]) * x_in[32u + i]);
-            if (ampk_f32_bits(out_f[i]) != ampk_f32_bits(ref)) return 0;
+            ref[i] = (k == 0) ? (x_in[i] + y_in[i]) : (k == 1) ? (x_in[i] * y_in[i])
+                   : (k == 2) ? ampk_silu_f32(x_in[i]) : (k <= 5) ? ampk_gelu_f32(x_in[i], (uint32_t)(k - 3))
+                   : (k == 6) ? (x_in[i] + w_f32[i]) : (ampk_silu_f32(x_in[i]) * x_in[32u + i]);
         }
+        if (!mtl_run_probe_op(ctx, sbuf, wbuf, 3, k) || !mtl_bits_eq_n(out_f, ref, 32u)) return 0;
     }
-    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 3, 8)) return 0;
-    float stmp[32]; uint8_t sref[AMPK_A8_32_BYTES];
-    for (uint32_t i = 0u; i < 32u; i++) stmp[i] = ampk_silu_f32(x_in[i]) * x_in[32u + i];
-    if (ampk_quant_a8_32_scalar(stmp, 32u, sref) != AMPK_OK || memcmp(out_a8, sref, sizeof(sref)) != 0) return 0;
+    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 3, 8) ||
+        ampk_quant_a8_32_scalar(ref, 32u, sref) != AMPK_OK || memcmp(out_a8, sref, sizeof(sref)) != 0) return 0;
 
     /* ROPE (NORMAL and NEOX) vs CPU. */
     for (uint32_t mode = AMPK_ROPE_NORMAL; mode <= AMPK_ROPE_NEOX; mode++) {
         AMPK_MEMCPY(out_f, x_in, 128u);
-        if (!mtl_run_probe_op(ctx, sbuf, wbuf, 4, (int64_t)(mode - AMPK_ROPE_NORMAL))) return 0;
         for (uint32_t j = 0u; j < 16u; j++) {
             uint32_t p0 = (mode == AMPK_ROPE_NORMAL) ? (2u * j) : j;
             uint32_t p1 = (mode == AMPK_ROPE_NORMAL) ? (p0 + 1u) : (p0 + 16u);
-            float r0 = x_in[p0] * 0.8f - x_in[p1] * 0.6f, r1 = x_in[p0] * 0.6f + x_in[p1] * 0.8f;
-            if (ampk_f32_bits(out_f[p0]) != ampk_f32_bits(r0) || ampk_f32_bits(out_f[p1]) != ampk_f32_bits(r1)) return 0;
+            ref[p0] = x_in[p0] * 0.8f - x_in[p1] * 0.6f; ref[p1] = x_in[p0] * 0.6f + x_in[p1] * 0.8f;
         }
+        if (!mtl_run_probe_op(ctx, sbuf, wbuf, 4, (int64_t)(mode - AMPK_ROPE_NORMAL)) ||
+            !mtl_bits_eq_n(out_f, ref, 32u)) return 0;
     }
 
     /* ARGMAX with ties (lowest index wins). */
@@ -316,9 +303,9 @@ static int mtl_probe_attn_kv(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *q
                 M = mn;
             }
         }
-        for (uint32_t d = 0u; d < hd; d++) {
-            if (ampk_f32_bits(out_f[d]) != ampk_f32_bits(O[d] / L)) return 0;
-        }
+        float ref[32];
+        for (uint32_t d = 0u; d < hd; d++) ref[d] = O[d] / L;
+        if (!mtl_bits_eq_n(out_f, ref, hd)) return 0;
     }
     return 1;
 }
@@ -339,8 +326,7 @@ static int mtl_probe_class1_subnormals(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, 
     /* 2. QUANT_A8 (A8_32) on all-subnormal block -> all-zero output matching CPU. */
     (void)ampk_mtl_e3_fill_probe_buf(sb + 256u, 128, 5);
     AMPK_MEMSET(sb + 6144u, 0xAA, AMPK_A8_32_BYTES);
-    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 0, 2) ||
-        !ampk_open_e4_mem_is_zero(sb + 6144u, AMPK_A8_32_BYTES)) return 0;
+    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 0, 2) || !ampk_open_e4_mem_is_zero(sb + 6144u, AMPK_A8_32_BYTES)) return 0;
 
     /* 3. Unfused KV_WRITE F16 negative subnormal & signed zero on K & V. */
     (void)ampk_mtl_e3_fill_probe_buf(sb + 8192u, 384, 6);
@@ -358,8 +344,7 @@ static int mtl_probe_class1_subnormals(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, 
             uint32_t am[4] = {0u, 0u, 0u, 0u};
             (void)ampk_mtl_e3_prep_argmax_probe(sb + 4096u, 256, am, 16, (int64_t)c, (int64_t)mode);
             AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
-            AMPK_MEMSET(&a, 0, sizeof(a));
-            a.in0_off = 4096u; a.dim0 = am[1];
+            (void)ampk_mtl_e5_encode_argmax_args(&a, (int64_t)sizeof(a), 0, 4096, (int64_t)am[1], 32);
             if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_ARGMAX, sbuf, wbuf, wbuf, &a, sizeof(a), 1u, am[0]) ||
                 ctrl->status != 0u || ctrl->argmax_idx != am[2] || ampk_le32(sb + 8u) != am[3]) return 0;
         }
@@ -371,7 +356,7 @@ static int mtl_probe_class1_subnormals(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, 
  * production ELEM MUL(0x80000001, 0x7E800000), HEAD_RMSNORM 2^-127, and fused-ROPE F16 KV_WRITE V. */
 static int mtl_probe_class2_witnesses(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
                                       id<MTLBuffer> sbuf, id<MTLBuffer> wbuf) {
-    uint8_t *sb = (uint8_t *)[sbuf contents], *wb = (uint8_t *)[wbuf contents];
+    uint8_t *sb = (uint8_t *)[sbuf contents], *wb = (uint8_t *)[wbuf contents], tmp384[384];
 
     /* 1. Production ELEM MUL(0x80000001, 0x7E800000) matching fl_ftz(params). */
     (void)ampk_mtl_e3_fill_probe_buf(sb + 256u, 1408, 7);
@@ -379,22 +364,19 @@ static int mtl_probe_class2_witnesses(ampk_metal_ctx *ctx, const ampk_metal_qual
         !ampk_mtl_e3_verify_class2_mul(qe, (int64_t)sizeof(*qe), (int64_t)ampk_le32(sb + 4096u))) return 0;
 
     /* 2. Production HEAD_RMSNORM on x = [2^-127, 0, ...], eps = 2^-40, w = 1 -> 0x0A000000. */
-    uint8_t tmp384[384];
     (void)ampk_mtl_e3_fill_probe_buf(tmp384, 256, 8);
     AMPK_MEMCPY(sb + 256u, tmp384, 128u); AMPK_MEMCPY(wb, tmp384 + 128u, 128u);
     if (!mtl_run_probe_op(ctx, sbuf, wbuf, 2, 3) || ampk_le32(sb + 4096u) != 0x0A000000u) return 0;
 
-    /* 3. Production fused-ROPE F16 KV_WRITE with negative-subnormal V[0] = 0x80000001 -> 0x8000. */
+    /* 3. Production fused-ROPE F16 KV_WRITE with negative-subnormal V[0] = 0x80000001 -> 0x8000 (keep stack tmp384). */
     (void)ampk_mtl_e3_fill_probe_buf(tmp384, 384, 9);
     AMPK_MEMCPY(sb + 8192u, tmp384, 128u); AMPK_MEMCPY(sb + 8448u, tmp384 + 128u, 128u);
     AMPK_MEMCPY(wb + 1536u, tmp384 + 256u, 64u); AMPK_MEMCPY(wb + 1792u, tmp384 + 320u, 64u);
     if (!mtl_run_probe_op(ctx, sbuf, wbuf, 6, 3) || ampk_load_u16(sb + 16448u) != 0x8000u) return 0;
     for (uint32_t j = 0u; j < 16u; j++) {
-        float ka = ampk_bits_f32(ampk_le32(tmp384 + 8u * j));
-        float kb = ampk_bits_f32(ampk_le32(tmp384 + 8u * j + 4u));
-        float k0 = ka * 0.8f - kb * 0.6f, k1 = ka * 0.6f + kb * 0.8f;
-        if (ampk_load_u16(sb + 16384u + 4u * j) != ampk_f32_to_f16(k0) ||
-            ampk_load_u16(sb + 16384u + 4u * j + 2u) != ampk_f32_to_f16(k1)) return 0;
+        float ka = ampk_bits_f32(ampk_le32(tmp384 + 8u * j)), kb = ampk_bits_f32(ampk_le32(tmp384 + 8u * j + 4u));
+        if (ampk_load_u16(sb + 16384u + 4u * j) != ampk_f32_to_f16(ka * 0.8f - kb * 0.6f) ||
+            ampk_load_u16(sb + 16384u + 4u * j + 2u) != ampk_f32_to_f16(ka * 0.6f + kb * 0.8f)) return 0;
     }
     return 1;
 }
@@ -404,29 +386,20 @@ static int mtl_probe_class2_witnesses(ampk_metal_ctx *ctx, const ampk_metal_qual
 static int mtl_probe_matmul_extra(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, id<MTLBuffer> wbuf) {
     uint8_t *sb = (uint8_t *)[sbuf contents], *wb = (uint8_t *)[wbuf contents];
     const float *got = (const float *)(const void *)(sb + 4096u);
-    const uint32_t N = 4u;
-
-    /* 1. Q8_0 L0 decode (K=32, N=4, 34-byte stride). */
-    (void)ampk_mtl_e3_fill_probe_buf(wb, 256, 1);
-    if (!mtl_run_probe_op(ctx, sbuf, wbuf, 8, 2)) return 0;
-    for (uint32_t col = 0u; col < N; col++) {
-        float yc = ampk_dot_q8_0_a8_32_scalar(wb + col * 34u, sb + 256u, 1u);
-        if (ampk_f32_bits(got[col]) != ampk_f32_bits(yc)) return 0;
-    }
-
-    /* 2. Q4_K (144 B) and Q6_K (210 B) L0 decode (K=256, N=4) using A8_256 input. */
-    float xk[256];
+    static const uint32_t k_bs[3] = {34u, 144u, 210u};
+    float xk[256], ref[4];
     for (uint32_t j = 0u; j < 256u; j++) xk[j] = ((j & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(j & 7u) * 0.125f);
     if (ampk_quant_a8_256_scalar(xk, 256u, sb + 512u) != AMPK_OK) return 0;
-    for (uint32_t ki = 0u; ki < 2u; ki++) {
-        uint32_t bs = ki ? 210u : 144u;
-        (void)ampk_mtl_e3_fill_probe_buf(wb, 1024, ki ? 3 : 2);
-        if (!mtl_run_probe_op(ctx, sbuf, wbuf, 8, ki ? 4 : 3)) return 0;
-        for (uint32_t col = 0u; col < N; col++) {
-            float yc = ki ? ampk_dot_q6_k_a8_256_scalar(wb + col * bs, sb + 512u, 1u)
-                          : ampk_dot_q4_k_a8_256_scalar(wb + col * bs, sb + 512u, 1u);
-            if (ampk_f32_bits(got[col]) != ampk_f32_bits(yc)) return 0;
+    for (uint32_t ki = 0u; ki < 3u; ki++) {
+        (void)ampk_mtl_e3_fill_probe_buf(wb, ki ? 1024 : 256, (int64_t)(ki + 1u));
+        if (!mtl_run_probe_op(ctx, sbuf, wbuf, 8, (int64_t)(ki + 2u))) return 0;
+        for (uint32_t col = 0u; col < 4u; col++) {
+            const uint8_t *w = wb + col * k_bs[ki];
+            ref[col] = (ki == 0u) ? ampk_dot_q8_0_a8_32_scalar(w, sb + 256u, 1u)
+                     : (ki == 1u) ? ampk_dot_q4_k_a8_256_scalar(w, sb + 512u, 1u)
+                                  : ampk_dot_q6_k_a8_256_scalar(w, sb + 512u, 1u);
         }
+        if (!mtl_bits_eq_n(got, ref, 4u)) return 0;
     }
     return 1;
 }
@@ -478,14 +451,11 @@ static int mtl_probe_matmul(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe
 
 static int mtl_probe_exact_kernels(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
                                    id<MTLBuffer> sbuf, id<MTLBuffer> wbuf) {
-    uint8_t *sb = (uint8_t *)[sbuf contents];
-    uint8_t *wb = (uint8_t *)[wbuf contents];
-    AMPK_MEMSET(sb, 0, 32768u);
-    AMPK_MEMSET(wb, 0, 2048u);
+    uint8_t *sb = (uint8_t *)[sbuf contents], *wb = (uint8_t *)[wbuf contents], *w_q8 = wb + 1024u;
+    AMPK_MEMSET(sb, 0, 32768u); AMPK_MEMSET(wb, 0, 2048u);
     float *x_in = (float *)(void *)(sb + 256u), *y_in = (float *)(void *)(sb + 1536u);
     float *w_f32 = (float *)(void *)wb, *b_f32 = (float *)(void *)(wb + 512u);
     float *cos_t = (float *)(void *)(wb + 1536u), *sin_t = (float *)(void *)(wb + 1792u);
-    uint8_t *w_q8 = wb + 1024u;
     if (qe->profile == AMPK_MTL_PROF_FTZ_V1) {
         /* Fixed trace-normal vectors verified by exact pre-rounding oracle (Addendum Section 6.2). */
         ampk_metal_probe_ftz_vectors(x_in, y_in, w_f32, b_f32, w_q8, cos_t, sin_t);
@@ -505,26 +475,19 @@ static int mtl_probe_exact_kernels(ampk_metal_ctx *ctx, const ampk_metal_qual_en
     *(int32_t *)(void *)(sb + 128u) = 0;
     return mtl_probe_kernels_a(ctx, sbuf, wbuf, x_in, w_f32, w_q8) &&
            mtl_probe_kernels_b(ctx, sbuf, wbuf, x_in, y_in, w_f32) &&
-           mtl_probe_attn_kv(ctx, qe, sbuf, wbuf, x_in) &&
-           mtl_probe_class1_subnormals(ctx, sbuf, wbuf) &&
-           mtl_probe_class2_witnesses(ctx, qe, sbuf, wbuf) &&
-           mtl_probe_matmul(ctx, qe, sbuf, wbuf);
+           mtl_probe_attn_kv(ctx, qe, sbuf, wbuf, x_in) && mtl_probe_class1_subnormals(ctx, sbuf, wbuf) &&
+           mtl_probe_class2_witnesses(ctx, qe, sbuf, wbuf) && mtl_probe_matmul(ctx, qe, sbuf, wbuf);
 }
 
-typedef struct {
-    ampk_metal_ctx *ctx;
-    const ampk_metal_qual_entry *qe;
-} mtl_probe_env;
+typedef struct { ampk_metal_ctx *ctx; const ampk_metal_qual_entry *qe; } mtl_probe_env;
 
 static int mtl_probe_fenv_body(void *p) {
     mtl_probe_env *pe = (mtl_probe_env *)p;
     static const uint32_t k_lens[5] = {256u, 256u, 64u, 32768u, 2048u};
     id<MTLBuffer> bs[5] = {nil, nil, nil, nil, nil};
     int ok = 1;
-    for (int i = 0; i < 5; i++) {
-        bs[i] = [pe->ctx->dev newBufferWithLength:k_lens[i] options:MTLResourceStorageModeShared];
-        if (!bs[i]) ok = 0;
-    }
+    for (int i = 0; i < 5; i++)
+        if (!(bs[i] = [pe->ctx->dev newBufferWithLength:k_lens[i] options:MTLResourceStorageModeShared])) ok = 0;
     if (ok) ok = mtl_probe_math(pe->ctx, pe->qe, bs[0], bs[1], bs[2]) &&
                  mtl_probe_exact_kernels(pe->ctx, pe->qe, bs[3], bs[4]);
     for (int i = 4; i >= 0; i--) [bs[i] release];
@@ -734,10 +697,9 @@ static void mtl_buf_view(const ampk_model *m, const uint8_t *views, uint32_t vid
                          uint64_t *off_out, uint32_t *stride_out) {
     uint64_t io[3] = {m->lay.r2_off, (uint64_t)vid, 0u};
     int64_t vn = (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size - (int64_t)(views - m->plan_sec);
-    int64_t mn = (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_MEMPLAN]].size;
-    int ok = (int)ampk_mtl_e3_resolve_buf_view(views, vn, m->memplan_sec, mn, io, 24);
-    *off_out = ok ? io[0] : 0u;
-    *stride_out = ok ? (uint32_t)io[1] : 0u;
+    int ok = (int)ampk_mtl_e3_resolve_buf_view(views, vn, m->memplan_sec,
+                                               (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_MEMPLAN]].size, io, 24);
+    *off_out = ok ? io[0] : 0u; *stride_out = ok ? (uint32_t)io[1] : 0u;
 }
 
 /* Resolve a validated tensor view to its span index, span-relative offsets and metadata via metal_apple_e3_native.o. */
@@ -746,10 +708,9 @@ static void mtl_ten_view(const ampk_model *m, const uint8_t *views, uint32_t vid
                          uint32_t *d0_out, uint32_t *rows_out) {
     uint64_t io[7] = {(uint64_t)vid, 0u, 0u, 0u, 0u, 0u, 0u};
     int64_t vn = (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size - (int64_t)(views - m->plan_sec);
-    int64_t tn = (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size;
-    int ok = (int)ampk_mtl_e3_resolve_ten_view(views, vn, m->tensors_sec, tn, io, 56);
-    if (!ok) io[0] = (uint64_t)UINT32_MAX;
-    if (span_out) *span_out = (uint32_t)io[0];
+    int ok = (int)ampk_mtl_e3_resolve_ten_view(views, vn, m->tensors_sec,
+                                               (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size, io, 56);
+    if (span_out) *span_out = ok ? (uint32_t)io[0] : UINT32_MAX;
     if (wq_out) *wq_out = ok ? io[1] : 0u;
     if (ws_out) *ws_out = ok ? io[2] : 0u;
     if (dt_out) *dt_out = ok ? (uint32_t)io[3] : 0u;
@@ -787,11 +748,8 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
     dsc.r2_off = m->lay.r2_off; dsc.r3_off = m->lay.r3_off; dsc.r0_gpu_off = m->lay.r0_gpu_off;
     dsc.kv_layer_stride = m->lay.kv_layer_stride; dsc.kv_side_stride = m->lay.kv_side_stride;
     dsc.kv_head_stride = m->lay.kv_head_stride; dsc.kv_row_bytes = (uint32_t)m->lay.kv_row_bytes;
-    dsc.emb = ampk_meta32(&m->pi, AMPK_M_EMBED); dsc.heads = ampk_meta32(&m->pi, AMPK_M_HEADS);
-    dsc.kvh = ampk_meta32(&m->pi, AMPK_M_KV_HEADS); dsc.hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
-    dsc.rope_mode = ampk_meta32(&m->pi, AMPK_M_ROPE_MODE); dsc.kv_fmt = ampk_meta32(&m->pi, AMPK_M_KV_FORMAT);
-    dsc.pos = pos; dsc.n_rows = n; dsc.pad_m = 0u;
-    AMPK_MEMCPY(dsc.op64, o, 64u);
+    dsc.pos = pos; dsc.n_rows = n;
+    if (!ampk_mtl_e5_prep_op_meta(m->pi.meta, AMPK_META_PREFIX_BYTES, o, 64, &dsc, (int64_t)sizeof(dsc))) return;
     int64_t vn = (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size - (int64_t)(views - m->plan_sec);
     int64_t mn = (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_MEMPLAN]].size;
     int64_t tn = (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size;
@@ -806,7 +764,6 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
     }
     if (rc != 1) return;
     (void)ampk_mtl_e3_op_pass2(views, vn, m->tensors_sec, tn, &dsc, (int64_t)sizeof(dsc));
-
     [enc setComputePipelineState:ctx->pipes[dsc.pipe]];
     if (dsc.w_sp < ctx->nspans) [enc setBuffer:ctx->span_bufs[dsc.w_sp] offset:0 atIndex:AMPK_MTL_BUF_WSPAN];
     if (dsc.aux_sp < ctx->nspans) [enc setBuffer:ctx->span_bufs[dsc.aux_sp] offset:0 atIndex:AMPK_MTL_BUF_AUXSPAN];
@@ -817,36 +774,52 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
 static void mtl_encode_argmax(const ampk_model *m, const ampk_metal_ctx *ctx,
                               id<MTLComputeCommandEncoder> enc, uint32_t vocab) {
     ampk_mtl_op_args aa;
-    AMPK_MEMSET(&aa, 0, sizeof(aa));
-    aa.status_off = m->lay.r0_gpu_off;
-    aa.in0_off = (uint64_t)(m->role_ptr[AMPK_ROLE_LOGITS_OUT] - m->slab_base);
-    aa.dim0 = vocab;
-    NSUInteger tx = ([ctx->pipes[AMPK_MTL_PIPE_ARGMAX] maxTotalThreadsPerThreadgroup] >= 256u) ? 256u : 32u;
+    int64_t tx = ampk_mtl_e5_encode_argmax_args(
+        &aa, (int64_t)sizeof(aa), (int64_t)m->lay.r0_gpu_off,
+        (int64_t)(m->role_ptr[AMPK_ROLE_LOGITS_OUT] - m->slab_base), (int64_t)vocab,
+        (int64_t)[ctx->pipes[AMPK_MTL_PIPE_ARGMAX] maxTotalThreadsPerThreadgroup]);
+    if (tx <= 0) return;
     [enc setComputePipelineState:ctx->pipes[AMPK_MTL_PIPE_ARGMAX]];
     [enc setBytes:&aa length:sizeof(aa) atIndex:AMPK_MTL_BUF_ARGS];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake((NSUInteger)tx, 1, 1)];
 }
 
-static inline int mtl_commit_and_track(ampk_model *m, id<MTLCommandBuffer> cmd, id<MTLComputeCommandEncoder> enc,
-                                       int has_fp0, uint64_t fp0) {
-    uint64_t fp1 = 0u;
-    [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
-    int ok = ([cmd status] == MTLCommandBufferStatusCompleted && [cmd error] == nil);
-    if (has_fp0 && mtl_measure_fp(&fp1) && fp1 > fp0 && fp1 - fp0 > m->metal_stats.step_metal_bytes) {
-        m->metal_stats.step_metal_bytes = fp1 - fp0;
+/* Unified command-buffer runner for STEP and standalone ARGMAX: measures fp0 BEFORE @autoreleasepool,
+ * encodes ops/argmax onto one compute encoder, waits synchronously, and validates via ampk_mtl_e5_post_step. */
+static int mtl_run_cmd(ampk_model *m, int is_sample, uint32_t pos, uint32_t n, int run_terminal, int32_t *out_tok) {
+    ampk_metal_ctx *ctx = (ampk_metal_ctx *)m->metal_ctx;
+    ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)(m->slab_base + m->lay.r0_gpu_off);
+    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
+    int fuse_argmax = (!is_sample && run_terminal &&
+                       !m->role_ptr[AMPK_ROLE_LOGIT_MASK] && m->role_ptr[AMPK_ROLE_LOGITS_OUT]);
+    uint64_t fp0 = 0u, fp1 = 0u;
+    int has_fp0 = mtl_measure_fp(&fp0), has_fp1 = 0, cmd_ok = 0;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (cmd && enc) {
+            [enc setBuffer:ctx->slab_buf offset:0 atIndex:AMPK_MTL_BUF_SLAB];
+            [enc setBuffer:ctx->slab_buf offset:0 atIndex:AMPK_MTL_BUF_WSPAN];
+            [enc setBuffer:ctx->slab_buf offset:0 atIndex:AMPK_MTL_BUF_AUXSPAN];
+            if (!is_sample) {
+                uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS), nv = ampk_le32(m->plan_sec + AMPK_P_VIEWS);
+                const uint8_t *views = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np, *ops = views + 32ull * nv;
+                for (uint32_t idx = 0u; idx < m->step_op_count; idx++)
+                    mtl_encode_op(m, ctx, enc, views, ops + 64ull * (m->step_first_op + idx), pos, n, run_terminal);
+            }
+            if (is_sample || fuse_argmax) mtl_encode_argmax(m, ctx, enc, vocab);
+            [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
+            cmd_ok = ([cmd status] == MTLCommandBufferStatusCompleted && [cmd error] == nil);
+            has_fp1 = has_fp0 && mtl_measure_fp(&fp1);
+        }
     }
-    return ok;
-}
-static inline id<MTLComputeCommandEncoder> mtl_begin_enc(const ampk_metal_ctx *ctx, id<MTLCommandBuffer> *out_cmd) {
-    id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
-    *out_cmd = cmd;
-    if (enc) {
-        [enc setBuffer:ctx->slab_buf offset:0 atIndex:AMPK_MTL_BUF_SLAB];
-        [enc setBuffer:ctx->slab_buf offset:0 atIndex:AMPK_MTL_BUF_WSPAN];
-        [enc setBuffer:ctx->slab_buf offset:0 atIndex:AMPK_MTL_BUF_AUXSPAN];
-    }
-    return enc;
+    ampk_mtl_e5_post_io pio = {fp0, fp1, m->metal_stats.step_metal_bytes, vocab, 0u, 0u, 0u};
+    int64_t fl = (cmd_ok ? 1 : 0) | (has_fp1 ? 2 : 0) | (is_sample ? 4 : 0) | (fuse_argmax ? 8 : 0);
+    int rc = (int)ampk_mtl_e5_post_step(ctrl, (int64_t)sizeof(*ctrl), &pio, (int64_t)sizeof(pio), fl);
+    m->metal_stats.step_metal_bytes = pio.step_bytes;
+    if (is_sample) { if (rc == AMPK_OK) *out_tok = (int32_t)pio.cached_idx; }
+    else { ctx->cached_argmax_valid = pio.cached_valid; ctx->cached_argmax_idx = pio.cached_idx; }
+    return rc;
 }
 
 /* Execute all STEP ops serially in ONE command buffer + ONE compute encoder (Section 6.3, 8.4).
@@ -854,36 +827,10 @@ static inline id<MTLComputeCommandEncoder> mtl_begin_enc(const ampk_metal_ctx *c
  * command buffer so ampk_metal_sample_argmax avoids a second GPU round-trip on every decode token. */
 int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
     if (!m || !m->metal_ctx) return AMPK_ERR_BACKEND;
-    ampk_metal_ctx *ctx = (ampk_metal_ctx *)m->metal_ctx;
-    ctx->cached_argmax_valid = 0u;
-    ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)(m->slab_base + m->lay.r0_gpu_off);
-    AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
+    ((ampk_metal_ctx *)m->metal_ctx)->cached_argmax_valid = 0u;
+    AMPK_MEMSET(m->slab_base + m->lay.r0_gpu_off, 0, sizeof(ampk_mtl_gpu_ctrl));
     if (ampk_metal_test_consume_cmd_err(AMPK_MTL_CMD_ERR_STEP)) return AMPK_ERR_BACKEND;
-
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS), nv = ampk_le32(m->plan_sec + AMPK_P_VIEWS);
-    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    int fuse_argmax = (run_terminal && !m->role_ptr[AMPK_ROLE_LOGIT_MASK] && m->role_ptr[AMPK_ROLE_LOGITS_OUT]);
-    const uint8_t *views = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np, *ops = views + 32ull * nv;
-    uint64_t fp0 = 0u;
-    int has_fp0 = mtl_measure_fp(&fp0), cmd_ok = 0;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cmd = nil;
-        id<MTLComputeCommandEncoder> enc = mtl_begin_enc(ctx, &cmd);
-        if (cmd && enc) {
-            for (uint32_t idx = 0u; idx < m->step_op_count; idx++) {
-                mtl_encode_op(m, ctx, enc, views, ops + 64ull * (m->step_first_op + idx), pos, n, run_terminal);
-            }
-            if (fuse_argmax) mtl_encode_argmax(m, ctx, enc, vocab);
-            cmd_ok = mtl_commit_and_track(m, cmd, enc, has_fp0, fp0);
-        }
-    }
-    if (!cmd_ok) return AMPK_ERR_BACKEND;
-    if (ctrl->status != 0u) return (int)ctrl->status;
-    if (fuse_argmax && ctrl->argmax_idx < vocab) {
-        ctx->cached_argmax_valid = 1u;
-        ctx->cached_argmax_idx = ctrl->argmax_idx;
-    }
-    return AMPK_OK;
+    return mtl_run_cmd(m, 0, pos, n, run_terminal, NULL);
 }
 
 /* Dispatch greedy GPU argmax over LOGITS_OUT without modifying model state on error (Section 8.4). */
@@ -896,32 +843,15 @@ int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
         *out_token = (int32_t)ctx->cached_argmax_idx;
         return AMPK_OK;
     }
-    ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)(m->slab_base + m->lay.r0_gpu_off);
-    AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
-    uint64_t fp0 = 0u;
-    int has_fp0 = mtl_measure_fp(&fp0), cmd_ok = 0;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cmd = nil;
-        id<MTLComputeCommandEncoder> enc = mtl_begin_enc(ctx, &cmd);
-        if (cmd && enc) {
-            mtl_encode_argmax(m, ctx, enc, vocab);
-            cmd_ok = mtl_commit_and_track(m, cmd, enc, has_fp0, fp0);
-        }
-    }
-    if (!cmd_ok) return AMPK_ERR_BACKEND;
-    if (ctrl->status != 0u) return (int)ctrl->status;
-    if (ctrl->argmax_idx >= vocab) return AMPK_ERR_BACKEND;
-    *out_token = (int32_t)ctrl->argmax_idx;
-    return AMPK_OK;
+    AMPK_MEMSET(m->slab_base + m->lay.r0_gpu_off, 0, sizeof(ampk_mtl_gpu_ctrl));
+    return mtl_run_cmd(m, 1, 0u, 0u, 0, out_token);
 }
 
 void ampk_metal_close(ampk_model *m) {
     if (!m) return;
     ampk_metal_ctx *ctx = (ampk_metal_ctx *)m->metal_ctx;
-    m->metal_ctx = NULL;
-    m->metal_active = 0u;
-    m->metal_stats.active = 0u;
-    m->metal_stats.profile = AMPK_MTL_PROF_NONE;
+    m->metal_ctx = NULL; m->metal_active = 0u;
+    m->metal_stats.active = 0u; m->metal_stats.profile = AMPK_MTL_PROF_NONE;
     mtl_ctx_destroy(ctx);
 }
 

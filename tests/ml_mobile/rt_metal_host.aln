@@ -905,9 +905,9 @@
           (fc/xfree tab) (fc/xfree o64) (fc/xfree o63) (fc/xfree s64) (fc/xfree s63)
           ok-all)))))
 
-;; O(n log n) qualification-table validator checks: heap path (cnt=140 > 64) with compatible STRICT/FTZ
-;; pairs, 3-entry duplicate rejection, unsorted non-adjacent prefix conflict, pair+prefix conflict, and
-;; disjoint exact-vs-comma ("DevX,2" vs "DevX,2,") acceptance.
+;; Linear-time 4-phase MSD radix qualification-table validator checks: heap path (cnt=140 > 64) with
+;; compatible STRICT/FTZ pairs, 3-entry duplicate rejection, unsorted non-adjacent prefix conflict,
+;; pair+prefix conflict, and disjoint exact-vs-comma ("DevX,2" vs "DevX,2,") acceptance.
 (def- alloc-dev-strs ((sbuf int) (i i64) (n i64)) -> bool (!ffi)
   (if (fx>= i n) t
     (let ((p (fc/xalloc-cstr (cat "Dev" (cat (str i) ",1")))))
@@ -918,16 +918,16 @@
   (if (fx>= i n) 0
     (progn (fc/xfree (ffi-read-ptr sbuf (fx* i 8))) (free-dev-strs sbuf (fx+ i 1) n))))
 
-(def- fill-nlogn-qual-rows ((tab int) (sbuf int) (sp (vec int)) (i i64) (n i64)) -> i64 (!ffi)
+(def- fill-qual-table-rows ((tab int) (sbuf int) (sp (vec int)) (i i64) (n i64)) -> i64 (!ffi)
   (if (fx>= i n) 0
     (let* ((k (fx/ i 2))
            (prof (if (fx= (fxmod i 2) 0) (ma/k-prof-strict) (ma/k-prof-ftz)))
            (idx (fx- (fx- n 1) i)))
       (ma/write-qual-entry tab (fx* idx 120) sp 0 prof (ma/k-fam-a9) 11 (ma/default-metal-allow))
       (ffi-write-ptr tab (fx* idx 120) (ffi-read-ptr sbuf (fx* k 8)))
-      (fill-nlogn-qual-rows tab sbuf sp (fx+ i 1) n))))
+      (fill-qual-table-rows tab sbuf sp (fx+ i 1) n))))
 
-(def- check-qual-table-nlogn ((sp (vec int))) -> bool (!ffi)
+(def- check-qual-table-radix ((sp (vec int))) -> bool (!ffi)
   (let* ((n-pairs 70) (cnt 140)
          (tab (fc/xalloc (fx* cnt 120)))
          (sbuf (fc/xalloc (fx* n-pairs 8)))
@@ -941,7 +941,7 @@
         (let* ((res
                 (if (not (alloc-dev-strs sbuf 0 n-pairs)) nil
                   (progn
-                    (fill-nlogn-qual-rows tab sbuf sp 0 cnt)
+                    (fill-qual-table-rows tab sbuf sp 0 cnt)
                     ;; 1) 140 valid entries (70 compatible STRICT/FTZ pairs, reversed order, heap path > 64).
                     (let* ((ok1 (fx= (ma/metal-qual-table-valid tab cnt) 1))
                            ;; 2) Unsorted non-adjacent strict comma-prefix conflict ("Dev0," vs "Dev0,1").
@@ -952,7 +952,7 @@
                            (_ (ffi-write-ptr tab 0 last-s)) (_ (ffi-write-ptr tab 240 last-s))
                            (ok3 (and ok2 (fx= (ma/metal-qual-table-valid tab cnt) 0)))
                            ;; 4) 3-entry duplicate runs in all 3 permutations of {STRICT, STRICT, FTZ}
-                           ;;    so heapsort produces STRICT, FTZ, STRICT and directly exercises ++run > 2u.
+                           ;;    so radix partitioning exercises every profile ordering into the ++run > 2u rejection.
                            (_ (ma/write-qual-entry tab 0 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
                                                    (ma/default-metal-allow)))
                            (_ (ma/write-qual-entry tab 120 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
@@ -1346,46 +1346,123 @@
                    (fx= (e3-run-op views mp ten dsc 99 0 1 0 1 0 0 0 0 0) 0))))
     ok8))
 
-;; Helper: verify ampk_mtl_e3_strcmp (ASCII, unsigned high-byte, NULL total order, early stop at byte 0).
-(def- check-e3-strcmp-cases ((sa int) (sb int)) -> bool (!ffi)
-  (let* ((ba (fc/xalloc 262144)) (bb (fc/xalloc 262144)))
-    (if (or (= ba 0) (= bb 0))
-      (progn (fc/xfree bb) (fc/xfree ba) nil)
-      (progn
-        (ffi-memset ba 120 262144) (ffi-memset bb 120 262144)
-        (ffi-write-u8 ba 0 65) (ffi-write-u8 bb 0 66)
-        (ffi-write-u8 ba 262143 0) (ffi-write-u8 bb 262143 0)
-        (let* ((ok1 (and (fx< (ma/e3-strcmp sa sb) 0) (fx= (ma/e3-strcmp sa sa) 0)
-                         (fx> (ma/e3-strcmp sb sa) 0) (fx= (ma/e3-strcmp 0 0) 0)
-                         (fx< (ma/e3-strcmp 0 sa) 0) (fx> (ma/e3-strcmp sa 0) 0)
-                         (fx= (ma/e3-strcmp ba bb) -1)))
-               (_ (ffi-write-u8 ba 0 255)) (_ (ffi-write-u8 bb 0 1))
-               (_ (ffi-write-u8 ba 1 0)) (_ (ffi-write-u8 bb 1 0))
-               (ok2 (and ok1 (fx= (ma/e3-strcmp ba bb) 254))))
-          (fc/xfree bb) (fc/xfree ba) ok2)))))
+;; Fill 64-byte deterministic op pattern for ampk_mtl_e5_prep_op_meta test.
+(def- e5-fill-op64 ((buf int) (i i64)) -> i64 (!ffi)
+  (if (fx>= i 64) 0
+    (progn (ffi-write-u8 buf i (fxand (fx+ (fx* i 13) 7) 255)) (e5-fill-op64 buf (fx+ i 1)))))
 
-;; Wave E3 direct unit tests for metal_e3_native.o and metal_apple_e3_native.o:
-;; strcmp, fp_over_limit, fill_stats_hdr, argmax_f32_bits (-0.0/+0.0/neg/NaN/Inf), FTZ/prims/class2-mul/argmax
+;; Return true iff all n bytes at buf[i..n-1] equal val (used for poison no-write and canary checks).
+(def- e5-all-byte-p ((buf int) (n i64) (val i64) (i i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i n) t)
+    ((fx= (ffi-read-u8 buf i) val) (e5-all-byte-p buf n val (fx+ i 1)))
+    (t nil)))
+
+;; Verify Wave E5 Apple host leaves: ampk_mtl_e5_encode_argmax_args, ampk_mtl_e5_post_step,
+;; and ampk_mtl_e5_prep_op_meta (short-slice no-write poison checks, trailing canaries, high-bit idx, u64 HWM).
+(def- check-e5-metal-host-leaves ((exp int)) -> bool (!ffi)
+  (let* ((ctrl (fc/xalloc 64)) (pio (fc/xalloc 48)) (meta (fc/xalloc 84))
+         (op64 (fc/xalloc 64)) (dsc2 (fc/xalloc 336)))
+    (if (or (= ctrl 0) (= pio 0) (= meta 0) (= op64 0) (= dsc2 0))
+      (progn (fc/xfree dsc2) (fc/xfree op64) (fc/xfree meta) (fc/xfree pio) (fc/xfree ctrl) nil)
+      (progn
+        ;; 1) ampk_mtl_e5_encode_argmax_args: rejected short-slice must not touch dsc2; valid write keeps canary.
+        (ffi-memset dsc2 165 152) (ffi-memset exp 0 144)
+        (ffi-write-u64 exp 0 64) (ffi-write-u64 exp 8 16384) (ffi-write-i32 exp 108 32000)
+        (let* ((ok-am0 (and (fx= (ma/e5-encode-argmax dsc2 143 64 16384 32000 256) 0)
+                            (e5-all-byte-p dsc2 152 165 0)))
+               (ok-am (and ok-am0
+                           (fx= (ma/e5-encode-argmax dsc2 144 64 16384 32000 255) 32)
+                           (e3-bytes-eq dsc2 0 exp 0 144) (e5-all-byte-p (+ dsc2 144) 8 165 0)
+                           (fx= (ma/e5-encode-argmax dsc2 144 64 16384 32000 0) 32)
+                           (fx= (ma/e5-encode-argmax dsc2 144 64 16384 32000 256) 256)
+                           (fx= (ma/e5-encode-argmax dsc2 144 64 16384 32000 1024) 256)
+                           (fx= (ma/e5-encode-argmax dsc2 144 64 16384 32000 -1) 256)
+                           (e5-all-byte-p (+ dsc2 144) 8 165 0)))
+               ;; 2) ampk_mtl_e5_post_step: short-slice no-write check, HWM on cmd_ok=0/1, status!=0, high-bit idx.
+               (_ (ffi-memset ctrl 0 64)) (_ (ffi-memset pio 165 48))
+               (p-rej (and ok-am
+                           (fx= (ma/e5-post-step ctrl 7 pio 40 1) 8) (e5-all-byte-p pio 48 165 0)
+                           (fx= (ma/e5-post-step ctrl 64 pio 39 1) 8) (e5-all-byte-p pio 48 165 0)))
+               (_ (ffi-memset pio 0 40)) (_ (ffi-memset (+ pio 40) 165 8))
+               (_ (ffi-write-u64 pio 0 1000)) (_ (ffi-write-u64 pio 8 1500))
+               (_ (ffi-write-u64 pio 16 200)) (_ (ffi-write-i32 pio 24 256))
+               (p0 (and p-rej
+                        (fx= (ma/e5-post-step ctrl 64 pio 40 2) 8)
+                        (= (ffi-read-u64 pio 16) 500) (fx= (ffi-read-u32 pio 28) 0)
+                        (e5-all-byte-p (+ pio 40) 8 165 0)))
+               ;; fp1-fp0=200 <= cur=500, fp1<fp0, and has_fp=0 must not regress HWM.
+               (_ (ffi-write-u64 pio 8 1200)) (_ (ffi-write-i32 ctrl 4 42))
+               (p1 (and p0 (fx= (ma/e5-post-step ctrl 64 pio 40 11) 0)
+                        (= (ffi-read-u64 pio 16) 500)
+                        (fx= (ffi-read-u32 pio 28) 1) (fx= (ffi-read-u32 pio 32) 42)))
+               (_ (ffi-write-u64 pio 0 2000)) (_ (ffi-write-u64 pio 8 1000))
+               (p2 (and p1 (fx= (ma/e5-post-step ctrl 64 pio 40 3) 0)
+                        (= (ffi-read-u64 pio 16) 500) (fx= (ffi-read-u32 pio 28) 0)))
+               (_ (ffi-write-u64 pio 0 1000)) (_ (ffi-write-u64 pio 8 9999))
+               (p3 (and p2 (fx= (ma/e5-post-step ctrl 64 pio 40 1) 0)
+                        (= (ffi-read-u64 pio 16) 500)))
+               ;; Non-zero ctrl->status propagates verbatim; idx>=vocab and high-bit idx>=2^31 handled unsigned.
+               (_ (ffi-write-i32 ctrl 0 5))
+               (p4 (and p3 (fx= (ma/e5-post-step ctrl 64 pio 40 9) 5) (fx= (ffi-read-u32 pio 28) 0)))
+               (_ (ffi-write-i32 ctrl 0 0)) (_ (ffi-write-i32 ctrl 4 256))
+               (p5 (and p4 (fx= (ma/e5-post-step ctrl 64 pio 40 9) 0) (fx= (ffi-read-u32 pio 28) 0)
+                        (fx= (ma/e5-post-step ctrl 64 pio 40 5) 8) (fx= (ffi-read-u32 pio 28) 0)))
+               (_ (ffi-write-i32 ctrl 4 -1))
+               (p5b (and p5 (fx= (ma/e5-post-step ctrl 64 pio 40 5) 8) (fx= (ffi-read-u32 pio 28) 0)))
+               (_ (ffi-write-i32 ctrl 4 -2147483648))
+               (p5c (and p5b (fx= (ma/e5-post-step ctrl 64 pio 40 9) 0) (fx= (ffi-read-u32 pio 28) 0)))
+               ;; sample_argmax valid idx=255 + unsigned high-bit u64 HWM diff=512 > 500 + trailing canary.
+               (_ (ffi-write-i32 ctrl 4 255))
+               (_ (ffi-write-i32 pio 0 4294967040)) (_ (ffi-write-i32 pio 4 2147483647))
+               (_ (ffi-write-i32 pio 8 256)) (_ (ffi-write-i32 pio 12 -2147483648))
+               (p6 (and p5c (fx= (ma/e5-post-step ctrl 64 pio 40 7) 0)
+                        (= (ffi-read-u64 pio 16) 512)
+                        (fx= (ffi-read-u32 pio 28) 1) (fx= (ffi-read-u32 pio 32) 255)
+                        (e5-all-byte-p (+ pio 40) 8 165 0)))
+               ;; 3) ampk_mtl_e5_prep_op_meta: short-slice no-write check, exact fields, trailing canary.
+               (_ (ffi-memset meta 0 84)) (_ (e5-fill-op64 op64 0))
+               (_ (ffi-write-i32 meta 44 128)) (_ (ffi-write-i32 meta 52 8))
+               (_ (ffi-write-i32 meta 56 2)) (_ (ffi-write-i32 meta 60 16))
+               (_ (ffi-write-i32 meta 76 8)) (_ (ffi-write-i32 meta 80 2))
+               (_ (ffi-memset dsc2 165 336))
+               (pm-rej (and p6
+                            (fx= (ma/e5-prep-op-meta meta 83 op64 64 dsc2 328) 0) (e5-all-byte-p dsc2 336 165 0)
+                            (fx= (ma/e5-prep-op-meta meta 84 op64 63 dsc2 328) 0) (e5-all-byte-p dsc2 336 165 0)
+                            (fx= (ma/e5-prep-op-meta meta 84 op64 64 dsc2 327) 0) (e5-all-byte-p dsc2 336 165 0)))
+               (_ (ffi-write-u64 dsc2 144 4096)) (_ (ffi-write-i32 dsc2 220 5)) (_ (ffi-write-i32 dsc2 224 3))
+               (pm (and pm-rej
+                        (fx= (ma/e5-prep-op-meta meta 84 op64 64 dsc2 328) 1)
+                        (= (ffi-read-u64 dsc2 144) 4096)
+                        (fx= (ffi-read-u32 dsc2 196) 128) (fx= (ffi-read-u32 dsc2 200) 8)
+                        (fx= (ffi-read-u32 dsc2 204) 2) (fx= (ffi-read-u32 dsc2 208) 16)
+                        (fx= (ffi-read-u32 dsc2 212) 2) (fx= (ffi-read-u32 dsc2 216) 8)
+                        (fx= (ffi-read-u32 dsc2 220) 5) (fx= (ffi-read-u32 dsc2 224) 3)
+                        (fx= (ffi-read-u32 dsc2 228) 0) (e3-bytes-eq dsc2 264 op64 0 64)
+                        (e5-all-byte-p (+ dsc2 328) 8 165 0))))
+          (fc/xfree dsc2) (fc/xfree op64) (fc/xfree meta) (fc/xfree pio) (fc/xfree ctrl)
+          pm)))))
+
+;; Wave E3-E5 direct unit tests for metal_e3_native.o and metal_apple_e3_native.o:
+;; fp_over_limit, fill_stats_hdr, argmax_f32_bits (-0.0/+0.0/neg/NaN/Inf), FTZ/prims/class2-mul/argmax
 ;; probe verifiers, buf/ten view resolvers, full 176-byte STEP oracle, 288-byte LOGITS oracle, and all 8 fills.
 (def- check-e3-metal-probe-and-views ((sp (vec int))) -> bool (!ffi)
   (let* ((qe (fc/xalloc 120)) (ou (fc/xalloc 48)) (ib (fc/xalloc 1408))
          (lg (fc/xalloc 256)) (am (fc/xalloc 16)) (io (fc/xalloc 72))
          (o288 (fc/xalloc 288)) (exp (fc/xalloc 288)) (views (fc/xalloc 160)) (mp (fc/xalloc 160))
-         (ten (fc/xalloc 192)) (dsc (fc/xalloc 328)) (st (fc/xalloc 104))
-         (sa (fc/xalloc-cstr "abc")) (sb (fc/xalloc-cstr "abd")))
+         (ten (fc/xalloc 192)) (dsc (fc/xalloc 328)) (st (fc/xalloc 104)))
     (if (or (= qe 0) (= ou 0) (= ib 0) (= lg 0) (= am 0) (= io 0) (= o288 0) (= exp 0)
-            (= views 0) (= mp 0) (= ten 0) (= dsc 0) (= st 0) (= sa 0) (= sb 0))
-      (progn (fc/xfree sb) (fc/xfree sa) (fc/xfree st) (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp)
+            (= views 0) (= mp 0) (= ten 0) (= dsc 0) (= st 0))
+      (progn (fc/xfree st) (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp)
              (fc/xfree views) (fc/xfree exp) (fc/xfree o288) (fc/xfree io) (fc/xfree am) (fc/xfree lg)
              (fc/xfree ib) (fc/xfree ou) (fc/xfree qe) nil)
       (progn
-        ;; 1) strcmp, fp_over_limit, fill_stats_hdr, argmax_f32_bits (-0.0 vs +0.0 tie, -FLT_MAX, NaN/Inf).
+        ;; 1) fp_over_limit, fill_stats_hdr, argmax_f32_bits (-0.0 vs +0.0 tie, -FLT_MAX, NaN/Inf).
         (ffi-memset io 0 72) (ffi-write-u64 io 0 1) (ffi-write-u64 io 8 0)
         (ffi-write-u64 io 16 1) (ffi-write-u64 io 24 77)
         (ma/write-qual-entry qe 0 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11 4096)
         (ffi-write-i32 lg 0 2147483648) (ffi-write-i32 lg 4 0) (ffi-write-i32 lg 8 4286578687)
-        (let* ((k0 (and (check-e3-strcmp-cases sa sb)
-                        (fx= (ma/e3-fp-over 100 50 1000 1150) 0)
+        (let* ((k0 (and (fx= (ma/e3-fp-over 100 50 1000 1150) 0)
                         (fx= (ma/e3-fp-over 100 50 1000 1151) 1)
                         (fx= (ma/e3-fp-over 281474976710655 1 0 0) 1)
                         (fx= (ma/e3-fill-stats st 104 qe 120 io 32) 1)
@@ -1416,7 +1493,8 @@
                         (fx= (ffi-read-u32 am 0) 64) (fx= (ffi-read-u32 am 8) 33)
                         (fx= (ma/e3-prep-am lg 256 am 16 2 0) 1) (fx= (ffi-read-u32 am 8) 0)
                         (check-e3-fill-probes-and-logits ib ou io o288 exp)
-                        (check-e4-metal-probes ib ou dsc exp)))
+                        (check-e4-metal-probes ib ou dsc exp)
+                        (check-e5-metal-host-leaves exp)))
                ;; 3) Shared 5-view / 4-buffer / 2-tensor fixture for view resolvers + full 176-byte STEP oracle.
                (_ (ffi-memset views 0 160)) (_ (ffi-memset mp 0 160)) (_ (ffi-memset ten 0 192))
                (_ (ffi-write-i32 views 0 1)) (_ (ffi-write-u64 views 8 64)) (_ (ffi-write-i32 views 16 256))
@@ -1442,7 +1520,7 @@
                         (= (ffi-read-u64 io 24) 8) (= (ffi-read-u64 io 40) 128) (= (ffi-read-u64 io 48) 64)
                         (check-e3-op-part1 views mp ten dsc exp)
                         (check-e3-op-part2 views mp ten dsc exp))))
-          (fc/xfree sb) (fc/xfree sa) (fc/xfree st) (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp)
+          (fc/xfree st) (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp)
           (fc/xfree views) (fc/xfree exp) (fc/xfree o288) (fc/xfree io) (fc/xfree am) (fc/xfree lg)
           (fc/xfree ib) (fc/xfree ou) (fc/xfree qe)
           k6)))))
@@ -1450,7 +1528,7 @@
 ;; Test 12: Direct freestanding metal_native.aln & Wave E3 leaf boundaries + hook regressions.
 (def- test-leaf-boundaries-and-regressions ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !ffi)
   (let ((ok (and (check-leaf-str-and-entry) (check-leaf-budget-plan-bufs)
-                 (check-qual-table-nlogn sp) (check-e3-metal-probe-and-views sp)
+                 (check-qual-table-radix sp) (check-e3-metal-probe-and-views sp)
                  (check-hook-regressions q-path sp cbox))))
     (if ok 0 (ma/fail-msg "t12 leaf boundaries and hook regressions"))))
 
