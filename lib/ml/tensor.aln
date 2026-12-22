@@ -226,7 +226,8 @@
 
   ;; Guards n as i64 (matching num/hash120-mix-int's BigInt error) and absorbs it without allocating.
   (def- h120-int-mv ((a i64) (b i64) (n i64)) -> (values i64 i64)
-    (let-h120-int a b a b n (values a b)))
+    (let ((v0 (fxand n 1152921504606846975)))
+      (h120-step-mv a b v0 (fxxor (fx/ v0 2) (if (fx< n 0) 2654435769 1013904223)) "")))
 
   ;; Absorbs bytes i..n of s into unboxed (a, b), matching num/hash120-mix-str's 7-byte chunk loop.
   (def- h120-str-loop-mv ((a i64) (b i64) (s str) (i i64) (n i64)) -> (values i64 i64)
@@ -237,16 +238,17 @@
               (w1 (fxor (fxshl (byte s (fx+ i 2)) 16) (fxshl (byte s (fx+ i 3)) 24)))
               (w2 (fxor (fxshl (byte s (fx+ i 4)) 32) (fxshl (byte s (fx+ i 5)) 40)))
               (w (fxor (fxor w0 w1) (fxor w2 (fxshl (byte s (fx+ i 6)) 48)))))
-         (let-h120 a b a b w i
+         (bind (a b) (h120-step-mv a b w i "")
            (h120-str-loop-mv a b s (fx+ i 7) n))))
       (t
-       (let-h120 a b a b (fxor (byte s i) (fxshl (fxand i 268435455) 8)) 1013904223
+       (bind (a b) (h120-step-mv a b (fxor (byte s i) (fxshl (fxand i 268435455) 8))
+                                 1013904223 "")
          (h120-str-loop-mv a b s (fx+ i 1) n)))))
 
   ;; Same result as num/hash120-mix-str in unboxed (values lo hi) with zero allocations.
   (def- h120-str-mv ((a i64) (b i64) (s str)) -> (values i64 i64)
     (let ((n (len s)))
-      (let-h120-int a b a b n
+      (bind (a b) (h120-int-mv a b n)
         (h120-str-loop-mv a b s 0 n))))
 
   ;; Fast exported replacement for (num/hash120-mix-str h s) allocating only the final ID pair.
@@ -256,7 +258,7 @@
 
   ;; Fast exported replacement for (num/hash120-mix-id h id) allocating only the final ID pair.
   (def h120-mix-id-pair ((h Id120) (lo i64) (hi i64)) -> Id120
-    (let-h120 a b (car h) (cdr h) lo hi
+    (bind (a b) (h120-step-mv (car h) (cdr h) lo hi "")
       (cons a b)))
 
   ;; Names the dtype symbols every node hashes without allocating a fresh (str v) string.
@@ -272,73 +274,38 @@
       ((eq v 'u8) "u8")
       (t (str v))))
 
-  ;; Mixes a 3-byte dtype symbol wrapped by outer pair tags (7, 4, 3, c0, c1, c2, 7) with zero allocations.
-  (def- h120-dtype3-7 ((a i64) (b i64) (c0 i64) (c1 i64) (c2 i64)) -> (values i64 i64)
-    (let-h120-k a b a b 7
-      (let-h120-k a b a b 4
-        (let-h120-k a b a b 3
-          (let-h120 a b a b c0 1013904223
-            (let-h120 a b a b c1 1013904223
-              (let-h120 a b a b c2 1013904223
-                (let-h120-k a b a b 7 (values a b)))))))))
-
-  ;; Mixes a 4-byte dtype symbol wrapped by outer pair tags (7, 4, 4, c0..c3, 7) with zero allocations.
-  (def- h120-dtype4-7 ((a i64) (b i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64)) -> (values i64 i64)
-    (let-h120-k a b a b 7
-      (let-h120-k a b a b 4
-        (let-h120-k a b a b 4
-          (let-h120 a b a b c0 1013904223
-            (let-h120 a b a b c1 1013904223
-              (let-h120 a b a b c2 1013904223
-                (let-h120 a b a b c3 1013904223
-                  (let-h120-k a b a b 7 (values a b))))))))))
-
   ;; Same result as (h120-int (hash-any (h120-int h 7) dt) 7) without string allocation or consing.
   (def- h120-dtype-7-mv ((a i64) (b i64) (dt sym)) -> (values i64 i64)
-    (cond
-      ((eq dt 'f32) (h120-dtype3-7 a b 102 307 562))
-      ((eq dt 'f64) (h120-dtype3-7 a b 102 310 564))
-      ((eq dt 'i64) (h120-dtype3-7 a b 105 310 564))
-      ((eq dt 'bool) (h120-dtype4-7 a b 98 367 623 876))
-      ((eq dt 'i32) (h120-dtype3-7 a b 105 307 562))
-      ((eq dt 'bf16) (h120-dtype4-7 a b 98 358 561 822))
-      ((eq dt 'f16) (h120-dtype3-7 a b 102 305 566))
-      (t
-       (bind (a b) (h120-k-mv a b 7)
-         (bind (a b) (h120-k-mv a b 4)
-           (bind (a b) (h120-str-mv a b (sym-name dt))
-             (h120-k-mv a b 7)))))))
+    (bind (a b) (h120-k-mv a b 7)
+      (bind (a b) (h120-k-mv a b 4)
+        (bind (a b) (h120-str-mv a b (sym-name dt))
+          (h120-k-mv a b 7)))))
 
   ;; Mixes a proper (list i64) identically to hash-any with zero allocations and tail recursion.
   (def- h120-i64-list-mv ((a i64) (b i64) (xs (list i64))) -> (values i64 i64)
     (if (null xs)
-      (let-h120-k a b a b 0 (values a b))
-      (let-h120-k a b a b 7
-        (let-h120-k a b a b 1
-          (let-h120-int a b a b (car xs)
+      (h120-k-mv a b 0)
+      (bind (a b) (h120-k-mv a b 7)
+        (bind (a b) (h120-k-mv a b 1)
+          (bind (a b) (h120-int-mv a b (car xs))
             (h120-i64-list-mv a b (cdr xs)))))))
 
   ;; Mixes a proper (list i64) followed by pair tag 7, with zero allocations.
   (def- h120-i64-list-7-mv ((a i64) (b i64) (xs (list i64))) -> (values i64 i64)
     (bind (a b) (h120-i64-list-mv a b xs)
-      (let-h120-k a b a b 7 (values a b))))
+      (h120-k-mv a b 7)))
 
   ;; Mixes a proper (list i64) followed by nil terminator 0, with zero allocations.
   (def- h120-i64-list-end0-mv ((a i64) (b i64) (xs (list i64))) -> (values i64 i64)
     (bind (a b) (h120-i64-list-mv a b xs)
-      (let-h120-k a b a b 0 (values a b))))
+      (h120-k-mv a b 0)))
 
   ;; Mixes a proper (list i64) followed by (7 0 0) for empty-attrs op nodes, with zero allocations.
   (def- h120-i64-list-nil-end-mv ((a i64) (b i64) (xs (list i64))) -> (values i64 i64)
-    (if (null xs)
-      (let-h120-k a b a b 0
-        (let-h120-k a b a b 7
-          (let-h120-k a b a b 0
-            (let-h120-k a b a b 0 (values a b)))))
-      (let-h120-k a b a b 7
-        (let-h120-k a b a b 1
-          (let-h120-int a b a b (car xs)
-            (h120-i64-list-nil-end-mv a b (cdr xs)))))))
+    (bind (a b) (h120-i64-list-mv a b xs)
+      (bind (a b) (h120-k-mv a b 7)
+        (bind (a b) (h120-k-mv a b 0)
+          (h120-k-mv a b 0)))))
 
   ;; Mixes an arbitrary canonical attribute value into unboxed (a, b) with zero hash consing.
   (def- h120-any-mv ((a i64) (b i64) (v any)) -> (values i64 i64)
@@ -370,7 +337,7 @@
     (if (null ts)
       (values a b)
       (let ((x (car ts)))
-        (let-h120 a b a b (tensor-id-lo x) (tensor-id-hi x)
+        (bind (a b) (h120-step-mv a b (tensor-id-lo x) (tensor-id-hi x) "")
           (h120-tensor-list-mv a b (cdr ts))))))
 
   ;; ---------------------------------------------------------------------------
@@ -403,8 +370,7 @@
   ;; Node content IDs (unboxed hashing with precomputed op-name and arity prefixes)
   ;; ---------------------------------------------------------------------------
 
-  ;; Unboxed state after op-hash-prefix and input count n for the hottest op arities, else computed.
-  ;; Each literal is (num/hash120-mix-int (num/hash120-mix-str (num/hash120-mix-str (num/hash120-init) "op") name) n).
+  ;; Unboxed state after op-hash-prefix and input count n for the hottest ops, else computed.
   (def- op-prefix-n-mv ((op sym) (n i64)) -> (values i64 i64)
     (let ((pre (cond
                  ((fx= n 2)
@@ -414,20 +380,6 @@
                     ((eq op 'matmul) '(1037503602519047345 . 575678869633149776))
                     ((eq op 'sub) '(959831336211790198 . 304191546687458521))
                     ((eq op 'div) '(862734348754717765 . 1090832975998263204))
-                    ((eq op 'gather) '(396201946586078771 . 511902290086492602))
-                    ((eq op 'concat) '(604728232349636670 . 686305780440175694))
-                    ((eq op 'bmm) '(302602276357894481 . 225473524432713517))
-                    ((eq op 'max) '(131690217026985485 . 826066220871207876))
-                    ((eq op 'min) '(1134996967152603674 . 579554152181172147))
-                    ((eq op 'eq) '(1027491085533470354 . 641849822890246952))
-                    ((eq op 'ne) '(93041956087315812 . 1130795542274014852))
-                    ((eq op 'lt) '(236121413373443479 . 71811864300148054))
-                    ((eq op 'le) '(223234748546284689 . 1074993671724392212))
-                    ((eq op 'gt) '(246403061694089315 . 1052829523266534907))
-                    ((eq op 'ge) '(871385154077919252 . 19936267852085961))
-                    ((eq op 'pow) '(350536572955174355 . 853526496455179737))
-                    ((eq op 'scatter-add) '(1067092957039382647 . 380452935919956733))
-                    ((eq op 'layer-norm) '(128432362188468011 . 144044449379090791))
                     (t nil)))
                  ((fx= n 1)
                   (cond
@@ -436,28 +388,6 @@
                     ((eq op 'transpose) '(47854676397782074 . 628570490037728619))
                     ((eq op 'slice) '(78182315989455066 . 497171727954119303))
                     ((eq op 'cast) '(211455245844124221 . 914976415691818832))
-                    ((eq op 'sum) '(548291457353631994 . 303168931251864763))
-                    ((eq op 'reduce-max) '(908580558735617641 . 157073384709261807))
-                    ((eq op 'exp) '(834936252061110783 . 185096312470933668))
-                    ((eq op 'tanh) '(451525249674479306 . 750328709069288093))
-                    ((eq op 'contiguous) '(594996287949361081 . 706916340913861932))
-                    ((eq op 'rsqrt) '(18586401510038164 . 557320327678685962))
-                    ((eq op 'neg) '(286649694252537525 . 485177785351287530))
-                    ((eq op 'silu) '(648353610025764773 . 317520028817002446))
-                    ((eq op 'sigmoid) '(1065325923692880806 . 972086068415080583))
-                    ((eq op 'sqrt) '(193779780383069969 . 648152818994434776))
-                    ((eq op 'abs) '(436756514973775781 . 38218314502040158))
-                    ((eq op 'log) '(820281671703569836 . 121291228800094680))
-                    ((eq op 'relu) '(428254173124572601 . 95631172873258093))
-                    ((eq op 'gelu) '(923629345178430914 . 4692390433821376))
-                    ((eq op 'sin) '(664307784222389604 . 607455796911800120))
-                    ((eq op 'cos) '(491035649020558706 . 858444656505360451))
-                    (t nil)))
-                 ((fx= n 3)
-                  (cond
-                    ((eq op 'where) '(140890944720616530 . 762746927867964124))
-                    ((eq op 'layer-norm) '(846096348922277155 . 35498164807912750))
-                    ((eq op 'layer-norm-bwd) '(901976233563120918 . 807480647688325155))
                     (t nil)))
                  (t nil))))
       (if (null pre)
@@ -472,55 +402,12 @@
         (bind (a b) (h120-any-mv a b attrs)
           (cons a b)))))
 
-  ;; State after hashing a zero-input op's prefix, input count 0, and its leading (7 dtype 7) attr words.
-  ;; Each literal is the uncached chain from op-hash-prefix; nil for combinations without one.
-  (def- zero-input-prefix ((op sym) (dtype sym)) -> (? Id120)
-    (cond
-      ((eq op 'fill)
-       (cond
-         ((eq dtype 'f32) '(1053863086609476926 . 362520785242857290))
-         ((eq dtype 'f64) '(895962834904483310 . 986385220438334500))
-         ((eq dtype 'i64) '(359609433127281910 . 243562544011250498))
-         ((eq dtype 'bool) '(411684730373166887 . 270769334429469700))
-         ((eq dtype 'i32) '(336185208573424996 . 879667703026418249))
-         ((eq dtype 'bf16) '(638368915885654515 . 596252988943472397))
-         ((eq dtype 'f16) '(654362293482187433 . 613373201660162404))
-         ((eq dtype 'u8) '(918551793760358739 . 833744136195656739))
-         (t nil)))
-      ((eq op 'arange)
-       (cond
-         ((eq dtype 'i64) '(328275010280657659 . 934011589915728802))
-         ((eq dtype 'f32) '(892897089227227322 . 914429370163274413))
-         ((eq dtype 'i32) '(404980394847344364 . 900363518618485522))
-         ((eq dtype 'f64) '(1128176491574165517 . 159995674670175447))
-         (t nil)))
-      (t nil)))
-
-  ;; Mixes op prefix, inputs (specialized for arity 0..2) and (7 dtype 7) with zero allocations.
-  (def- op-prefix-inputs-dtype-mv ((op sym) (inputs (list Tensor)) (dtype sym)) -> (values i64 i64)
-    (cond
-      ((null inputs)
-       (let ((pre (zero-input-prefix op dtype)))
-         (if (null pre)
-           (bind (a b) (op-prefix-n-mv op 0)
-             (h120-dtype-7-mv a b dtype))
-           (values (car pre) (cdr pre)))))
-      ((null (cdr inputs))
-       (let ((x0 (car inputs)))
-         (bind (a b) (op-prefix-n-mv op 1)
-           (let-h120 a b a b (tensor-id-lo x0) (tensor-id-hi x0)
-             (h120-dtype-7-mv a b dtype)))))
-      ((null (cddr inputs))
-       (let ((x0 (car inputs))
-             (x1 (cadr inputs)))
-         (bind (a b) (op-prefix-n-mv op 2)
-           (let-h120 a b a b (tensor-id-lo x0) (tensor-id-hi x0)
-             (let-h120 a b a b (tensor-id-lo x1) (tensor-id-hi x1)
-               (h120-dtype-7-mv a b dtype))))))
-      (t
-       (bind (a b) (op-prefix-n-mv op (length inputs))
-         (bind (a b) (h120-tensor-list-mv a b inputs)
-           (h120-dtype-7-mv a b dtype))))))
+  ;; Mixes op prefix, inputs, and (7 dtype 7) with zero allocations.
+  (def- op-prefix-inputs-dtype-mv ((op sym) (inputs (list Tensor)) (dtype sym))
+    -> (values i64 i64)
+    (bind (a b) (op-prefix-n-mv op (length inputs))
+      (bind (a b) (h120-tensor-list-mv a b inputs)
+        (h120-dtype-7-mv a b dtype))))
 
   ;; Same ID as (hash-op-id op inputs (list dtype shape attrs)), unboxed with zero allocations.
   (def- op-node-id-mv ((op sym) (inputs (list Tensor)) (dtype sym) (shape (list i64)) (attrs any)) -> (values i64 i64)
@@ -636,7 +523,7 @@
     (let ((_ (check-list-shape "tensor-from-f32-list" shape (length vals))))
       ;; (932025409582580662 . 502930366438311672) is (num/hash120-mix-str (num/hash120-init) "const-f32").
       (bind (a b) (h120-i64-list-mv 932025409582580662 502930366438311672 shape)
-        (bind (pv lo hi) (build-f32-pvec vals (pvec-empty) a b)
+        (bind (pv lo hi) (build-f32-pvec vals (kern/empty-pvec "") a b)
           (make-tensor lo hi 'f32 shape (shf/fast-contiguous-strides shape) 0
                        (list 'pure-buf pv) '(const))))))
 
@@ -645,7 +532,7 @@
     (let ((_ (check-list-shape "tensor-from-f64-list" shape (length vals))))
       ;; (1114546775999671842 . 936136419322069228) is (num/hash120-mix-str (num/hash120-init) "const-f64").
       (bind (a b) (h120-i64-list-mv 1114546775999671842 936136419322069228 shape)
-        (bind (pv lo hi) (build-f64-pvec vals (pvec-empty) a b)
+        (bind (pv lo hi) (build-f64-pvec vals (kern/empty-pvec "") a b)
           (make-tensor lo hi 'f64 shape (shf/fast-contiguous-strides shape) 0
                        (list 'pure-buf pv) '(const))))))
 
@@ -654,7 +541,7 @@
     (let ((_ (check-list-shape "tensor-from-i32-list" shape (length vals))))
       ;; (391601230265048876 . 208919606728928726) is (num/hash120-mix-str (num/hash120-init) "const-i32").
       (bind (a b) (h120-i64-list-mv 391601230265048876 208919606728928726 shape)
-        (bind (pv lo hi) (build-i32-pvec vals (pvec-empty) a b)
+        (bind (pv lo hi) (build-i32-pvec vals (kern/empty-pvec "") a b)
           (make-tensor lo hi 'i32 shape (shf/fast-contiguous-strides shape) 0
                        (list 'pure-buf pv) '(const))))))
 
@@ -663,7 +550,7 @@
     (let ((_ (check-list-shape "tensor-from-i64-list" shape (length vals))))
       ;; (782793376644462894 . 1110293978991269582) is (num/hash120-mix-str (num/hash120-init) "const-i64").
       (bind (a b) (h120-i64-list-mv 782793376644462894 1110293978991269582 shape)
-        (bind (pv lo hi) (build-i64-pvec vals (pvec-empty) a b)
+        (bind (pv lo hi) (build-i64-pvec vals (kern/empty-pvec "") a b)
           (make-tensor lo hi 'i64 shape (shf/fast-contiguous-strides shape) 0
                        (list 'pure-buf pv) '(const))))))
 
@@ -672,7 +559,7 @@
     (let ((_ (check-list-shape "tensor-from-bool-list" shape (length vals))))
       ;; (1072340009873062680 . 146337433294183741) is (num/hash120-mix-str (num/hash120-init) "const-bool").
       (bind (a b) (h120-i64-list-mv 1072340009873062680 146337433294183741 shape)
-        (bind (pv lo hi) (build-bool-pvec vals (pvec-empty) a b)
+        (bind (pv lo hi) (build-bool-pvec vals (kern/empty-pvec "") a b)
           (make-tensor lo hi 'bool shape (shf/fast-contiguous-strides shape) 0
                        (list 'pure-buf pv) '(const))))))
 
@@ -1028,7 +915,7 @@
                  (fx= (pvec-len pv) (tensor-numel t)))
           pv
           (materialize-pure-loop t (reverse (tensor-shape t)) (reverse (tensor-strides t))
-                                 0 (tensor-numel t) (pvec-empty))))))
+                                 0 (tensor-numel t) (kern/empty-pvec ""))))))
 
   ;; Returns a contiguous pvec for a realized pure Tensor (O(1) if already contiguous at offset 0).
   (def- ensure-pure-contiguous-vec ((t Tensor)) -> any
@@ -1110,45 +997,44 @@
   ;; Applies a binary op to two scalar elements.
   (def- apply-binary-elem ((op sym) (in-dt sym) (out-dt sym) (va any) (vb any)) -> any
     (if (kern/float-dtype-p in-dt)
-      (let* ((a (kern/to-f64 va))
-             (b (kern/to-f64 vb)))
-        (case op
-          (eq (if (f64= a b) 1 0))
-          (ne (if (num/f64-ne a b) 1 0))
-          (lt (if (f64< a b) 1 0))
-          (le (if (num/f64-le a b) 1 0))
-          (gt (if (f64> a b) 1 0))
-          (ge (if (num/f64-ge a b) 1 0))
-          (else
+      (let ((a (kern/to-f64 va)) (b (kern/to-f64 vb)))
+        (cond
+          ((eq op 'eq) (if (f64= a b) 1 0))
+          ((eq op 'ne) (if (num/f64-ne a b) 1 0))
+          ((eq op 'lt) (if (f64< a b) 1 0))
+          ((eq op 'le) (if (num/f64-le a b) 1 0))
+          ((eq op 'gt) (if (f64> a b) 1 0))
+          ((eq op 'ge) (if (num/f64-ge a b) 1 0))
+          (t
            (round-float-dtype out-dt
-             (case op
-               (add (f64+ a b))
-               (sub (f64- a b))
-               (mul (f64* a b))
-               (div (f64/ a b))
-               (pow (mp/pow a b))
-               (max (num/f64-max-nan a b))
-               (min (num/f64-min-nan a b))
-               (else (error "ml-eval-pure: unsupported float binary op")))))))
-      (let* ((a (to-int va))
-             (b (to-int vb)))
-        (case op
-          (max (if (>= a b) a b))
-          (min (if (<= a b) a b))
-          (eq (if (= a b) 1 0))
-          (ne (if (= a b) 0 1))
-          (lt (if (< a b) 1 0))
-          (le (if (<= a b) 1 0))
-          (gt (if (> a b) 1 0))
-          (ge (if (>= a b) 1 0))
-          (else
+             (cond
+               ((eq op 'add) (f64+ a b))
+               ((eq op 'sub) (f64- a b))
+               ((eq op 'mul) (f64* a b))
+               ((eq op 'div) (f64/ a b))
+               ((eq op 'pow) (mp/pow a b))
+               ((eq op 'max) (num/f64-max-nan a b))
+               ((eq op 'min) (num/f64-min-nan a b))
+               (t (error "ml-eval-pure: unsupported float binary op")))))))
+      (let ((a (to-int va)) (b (to-int vb)))
+        (cond
+          ((eq op 'max) (if (>= a b) a b))
+          ((eq op 'min) (if (<= a b) a b))
+          ((eq op 'eq) (if (= a b) 1 0))
+          ((eq op 'ne) (if (= a b) 0 1))
+          ((eq op 'lt) (if (< a b) 1 0))
+          ((eq op 'le) (if (<= a b) 1 0))
+          ((eq op 'gt) (if (> a b) 1 0))
+          ((eq op 'ge) (if (>= a b) 1 0))
+          (t
            (normalize-scalar out-dt
-             (case op
-               (add (+ a b))
-               (sub (- a b))
-               (mul (* a b))
-               (div (if (= b 0) (error "ml-eval-pure: integer division by zero") (/ a b)))
-               (else (error "ml-eval-pure: unsupported int binary op")))))))))
+             (cond
+               ((eq op 'add) (+ a b))
+               ((eq op 'sub) (- a b))
+               ((eq op 'mul) (* a b))
+               ((eq op 'div)
+                (if (= b 0) (error "ml-eval-pure: integer division by zero") (/ a b)))
+               (t (error "ml-eval-pure: unsupported int binary op")))))))))
 
   ;; Detects a scalar broadcast without allocating the repeated values.
   (def- all-zero-strides-p ((strides (list i64))) -> bool
@@ -1255,7 +1141,7 @@
                            (sh/shape-broadcast-strides b-bshape (list-take-i64 b-cstrides (fx- b-rank 2)) batch-shape)))
              (nb (sh/shape-numel batch-shape)))
         (matmul-batch-loop apv bpv (reverse batch-shape) (reverse a-bstrides) (reverse b-bstrides)
-                           dt 0 nb m k n (pvec-empty)))))
+                           dt 0 nb m k n (kern/empty-pvec "")))))
 
   ;; Reduces a single slice along axis for sum or reduce-max (NaN-propagating).
   (def- reduce-axis-slice ((op sym) (dt sym) (pv any) (base i64) (step i64) (j i64) (alen i64) (acc any)) -> any
@@ -1305,14 +1191,14 @@
           (let ((n (tensor-numel src)))
             (if (and (eq op 'reduce-max) (fx= n 0))
               (error "ml-eval-pure: reduce-max on empty axis")
-              (reduce-outer-loop op dt pv 0 1 n 1 (pvec-empty))))
+              (reduce-outer-loop op dt pv 0 1 n 1 (kern/empty-pvec ""))))
           (let* ((info (unwrap-shape-res "eval-reduce" (sh/shape-reduce (tensor-shape src) axis keepdim)))
                  (outer (car (cdr (cdr info))))
                  (alen (car (cdr (cdr (cdr info)))))
                  (inner (car (cdr (cdr (cdr (cdr info)))))))
             (if (and (eq op 'reduce-max) (fx= alen 0))
               (error "ml-eval-pure: reduce-max on empty axis")
-              (reduce-outer-loop op dt pv 0 outer alen inner (pvec-empty))))))))
+              (reduce-outer-loop op dt pv 0 outer alen inner (kern/empty-pvec ""))))))))
 
   ;; Copies row_len elements from table starting at row * row_len into dst.
   (def- copy-row-loop ((tbl-pv any) (row-off i64) (c i64) (row-len i64) (dst any)) -> any
@@ -1339,7 +1225,7 @@
              (v-rows (car (tensor-shape table)))
              (row-len (sh/shape-numel (cdr (tensor-shape table))))
              (n-idx (tensor-numel idx)))
-        (eval-gather-loop tbl-pv idx-pv v-rows row-len 0 n-idx (pvec-empty)))))
+        (eval-gather-loop tbl-pv idx-pv v-rows row-len 0 n-idx (kern/empty-pvec "")))))
 
   ;; Accumulates one src row into dst at row r for scatter-add.
   (def- scatter-add-row ((src-pv any) (src-off i64) (dst-off i64) (dt sym) (c i64) (cols i64) (dst any)) -> any
@@ -1380,10 +1266,10 @@
              (n (tensor-numel idx))
              (cols (sh/shape-numel (list-drop-i64 (tensor-shape src) (tensor-rank idx))))
              (zero (if (kern/float-dtype-p dt) 0.0 0))
-             (init (kern/fill-pvec-loop (fx* rows cols) zero (pvec-empty)))
+             (init (kern/fill-pvec-loop (fx* rows cols) zero (kern/empty-pvec "")))
              (acc (scatter-add-loop idx-pv src-pv rows cols (if half-p 'f32 dt) 0 n init)))
         (if half-p
-          (round-pvec-loop dt acc 0 (fx* rows cols) (pvec-empty))
+          (round-pvec-loop dt acc 0 (fx* rows cols) (kern/empty-pvec ""))
           acc))))
 
   ;; Copies count contiguous elements from src-pv starting at off into dst.
@@ -1431,7 +1317,7 @@
              (inner (car (cdr (cdr (cdr (cdr info))))))
              (pvs (collect-pvecs-loop inputs nil))
              (lens (collect-axis-lens-loop inputs ax nil)))
-        (concat-outer-loop pvs lens 0 outer inner (pvec-empty)))))
+        (concat-outer-loop pvs lens 0 outer inner (kern/empty-pvec "")))))
 
   ;; Builds an (s, s) causal tril-mask pvec with -inf above diagonal and 0.0 on/below.
   (def- eval-tril-mask-loop ((r i64) (c i64) (s i64) (ninf f64) (dst any)) -> any
@@ -1470,13 +1356,19 @@
       (let* ((shape (tensor-shape src))
              (strides (tensor-strides src))
              (offset (tensor-offset src))
-             (res (case op
-                    (transpose (unwrap-shape-res "eval-transpose"
-                                 (sh/shape-transpose shape strides (car attrs) (cadr attrs))))
-                    (permute (unwrap-shape-res "eval-permute" (sh/shape-permute shape strides (car attrs))))
-                    (slice (unwrap-shape-res "eval-slice"
-                             (sh/shape-slice shape strides offset (car attrs) (cadr attrs) (car (cddr attrs)))))
-                    (else (unwrap-shape-res "eval-expand" (sh/shape-expand shape strides (car attrs))))))
+             (res (cond
+                    ((eq op 'transpose)
+                     (unwrap-shape-res "eval-transpose"
+                       (sh/shape-transpose shape strides (car attrs) (cadr attrs))))
+                    ((eq op 'permute)
+                     (unwrap-shape-res "eval-permute"
+                       (sh/shape-permute shape strides (car attrs))))
+                    ((eq op 'slice)
+                     (unwrap-shape-res "eval-slice"
+                       (sh/shape-slice shape strides offset (car attrs) (cadr attrs)
+                                       (car (cddr attrs)))))
+                    (t (unwrap-shape-res "eval-expand"
+                         (sh/shape-expand shape strides (car attrs))))))
              (out-offset (if (eq op 'slice) (car (cddr res)) offset)))
         (make-tensor (tensor-id-lo x) (tensor-id-hi x) dt (car res) (cadr res) out-offset
                      (tensor-storage src) (tensor-node x)))))
@@ -1499,7 +1391,8 @@
              (n (tensor-numel x)))
         (bind (apv ast) (binary-operand a n)
           (bind (bpv bst) (binary-operand b n)
-            (eval-binary-loop op (tensor-dtype a) dt apv bpv 0 0 ast bst n (pvec-empty)))))))
+            (eval-binary-loop op (tensor-dtype a) dt apv bpv 0 0 ast bst n
+                              (kern/empty-pvec "")))))))
 
   ;; Selects from the two materialized branches using the realized mask (non-acyclic).
   (def- eval-node-where ((ins (list Tensor)) (tag str)) -> any
@@ -1508,32 +1401,37 @@
       (let* ((cpv (ensure-pure-contiguous-vec (car ins)))
              (xpv (ensure-pure-contiguous-vec (car (cdr ins))))
              (ypv (ensure-pure-contiguous-vec (car (cdr (cdr ins))))))
-        (eval-where-loop cpv xpv ypv 0 (pvec-len cpv) (pvec-empty)))))
+        (eval-where-loop cpv xpv ypv 0 (pvec-len cpv) (kern/empty-pvec "")))))
 
   ;; Dispatches operations that produce a new flat buffer from realized inputs.
   (def- eval-op-buffer ((x Tensor) (op sym) (ins (list Tensor)) (attrs any) (dt sym)) -> any
-    (case op
-      (fill (kern/fill-pvec-loop (tensor-numel x) (car attrs) (pvec-empty)))
-      (arange (arange-pvec-loop 0 (car attrs) dt (pvec-empty)))
-      (contiguous (ensure-pure-contiguous-vec (car ins)))
-      ((neg abs exp log sqrt rsqrt tanh sigmoid relu silu gelu sin cos cast)
+    (cond
+      ((eq op 'fill) (kern/fill-pvec-loop (tensor-numel x) (car attrs) (kern/empty-pvec "")))
+      ((eq op 'arange) (arange-pvec-loop 0 (car attrs) dt (kern/empty-pvec "")))
+      ((eq op 'contiguous) (ensure-pure-contiguous-vec (car ins)))
+      ((or (eq op 'neg) (eq op 'abs) (eq op 'exp) (eq op 'log) (eq op 'sqrt) (eq op 'rsqrt)
+           (eq op 'tanh) (eq op 'sigmoid) (eq op 'relu) (eq op 'silu) (eq op 'gelu)
+           (eq op 'sin) (eq op 'cos) (eq op 'cast))
        (let ((pv (ensure-pure-contiguous-vec (car ins))))
-         (eval-unary-loop op dt pv 0 (pvec-len pv) (pvec-empty))))
-      ((add sub mul div pow max min eq ne lt le gt ge) (eval-node-binary x ins op dt ""))
-      (where (eval-node-where ins ""))
-      ((matmul bmm) (eval-matmul (car ins) (car (cdr ins)) dt ""))
-      ((sum reduce-max) (eval-reduce op (car ins) (car attrs) (car (cdr attrs)) ""))
-      (gather (eval-gather (car ins) (car (cdr ins)) ""))
-      (scatter-add
-       (let ((rows (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
-         (eval-scatter-add (car ins) (car (cdr ins)) rows "")))
-      (concat (if (fx= (tensor-numel x) 0) (pvec-empty) (eval-concat ins (car attrs) "")))
-      (tril-mask
-       (let ((s (if (pairp attrs) (car attrs) (car (tensor-shape x)))))
-         (eval-tril-mask-loop 0 0 s (num/f64-ninf) (pvec-empty))))
-      ((istft-f64 conv-transpose2d)
-       (funcall (car (car (reverse attrs))) (collect-pvecs-loop ins nil) attrs dt))
-      (else
+         (eval-unary-loop op dt pv 0 (pvec-len pv) (kern/empty-pvec ""))))
+      ((or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div) (eq op 'pow) (eq op 'max)
+           (eq op 'min) (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le)
+           (eq op 'gt) (eq op 'ge))
+       (eval-node-binary x ins op dt ""))
+      ((eq op 'where) (eval-node-where ins ""))
+      ((or (eq op 'matmul) (eq op 'bmm)) (eval-matmul (car ins) (cadr ins) dt ""))
+      ((or (eq op 'sum) (eq op 'reduce-max))
+       (eval-reduce op (car ins) (car attrs) (cadr attrs) ""))
+      ((eq op 'gather) (eval-gather (car ins) (cadr ins) ""))
+      ((eq op 'scatter-add)
+       (eval-scatter-add (car ins) (cadr ins)
+                         (if (pairp attrs) (car attrs) (car (tensor-shape x))) ""))
+      ((eq op 'concat)
+       (if (fx= (tensor-numel x) 0) (kern/empty-pvec "") (eval-concat ins (car attrs) "")))
+      ((eq op 'tril-mask)
+       (eval-tril-mask-loop 0 0 (if (pairp attrs) (car attrs) (car (tensor-shape x)))
+                            (num/f64-ninf) (kern/empty-pvec "")))
+      (t
        (kern/eval-fused-op-node op (collect-pvecs-loop ins nil) (collect-shapes-loop ins nil)
                                 (collect-dtypes-loop ins nil) attrs dt ""))))
 
@@ -1542,10 +1440,11 @@
     (if (fx< (len tag) 0)
       (eval-op-node x op ins attrs tag)
       (let ((dt (tensor-dtype x)))
-        (case op
-          ((transpose permute slice expand) (eval-node-view x op (car ins) attrs dt ""))
-          (reshape (eval-node-reshape x ins dt))
-          (else (realize-with-pvec x (eval-op-buffer x op ins attrs dt)))))))
+        (cond
+          ((or (eq op 'transpose) (eq op 'permute) (eq op 'slice) (eq op 'expand))
+           (eval-node-view x op (car ins) attrs dt ""))
+          ((eq op 'reshape) (eval-node-reshape x ins dt))
+          (t (realize-with-pvec x (eval-op-buffer x op ins attrs dt)))))))
 
   ;; Iterative explicit-stack post-order DAG evaluator with O(V+E) 120-bit ID memoization (O(1) Wasm32 stack).
   (def- eval-dag-loop ((stack (list (pair bool Tensor))) (memo any)) -> any

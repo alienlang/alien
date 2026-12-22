@@ -1,0 +1,526 @@
+;;; tests/ml/ml_op_carrier_has_ee_test.aln -- Regression suite for pure O(1) lazy ML op
+;;; dispatch and static conv expanders under modules with escaping effectful closures (has-ee).
+;;;
+;;; Combines an effectful sq/RtLink with ml.tensor, ml.tensor_kernels, ml.tensor_pr1_kernels,
+;;; ml.ops, ml.autograd, ml.graph, and ml.cpu_lower across x86-64, AArch64, and Wasm32.
+
+(import str :as s)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.tensor_kernels :as kern)
+(import ml.tensor_pr1_kernels :as p1k)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.graph :as gr)
+(import ml.cpu_lower :as cl)
+(import ml.serve_quant :as sq)
+
+;; Raises with context when cond-p is false.
+(def- chk ((lbl str) (cond-p bool)) -> bool
+  (if cond-p t (error (cat "ml_op_carrier_has_ee_test FAILED: " lbl))))
+
+;; Returns t iff |a - b| <= tol.
+(def- near-p ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b)))
+    (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol))))
+
+;; Returns 2^e as an exact normal f64 power of two for e in [-1022, 1023].
+(def- pow2-f64 ((e i64)) -> f64
+  (bits->f64 (u64-shl (u64+ e 1023) 52)))
+
+;; Builds a real effectful RtLink so the module carries escaping effectful closures (has-ee).
+(def- make-effectful-link () -> (sq/RtLink !io) !io
+  (sq/make-rtlink
+    (lambda ((cmd str) (_tmo i64)) -> (pair sym any) (print cmd) (cons 'ok "OK"))
+    (lambda ((_dt str) (_n i64) (_raw str)) -> (pair sym any) (cons 'ok 1))
+    (lambda ((_h i64)) -> (pair sym any) (cons 'ok ""))
+    "cpu"))
+
+;; Asserts that thunk throws an error containing needle.
+(def- assert-err-has ((lbl str) (needle str) (thunk (fn () any ()))) -> bool !try
+  (let ((r (xa-try thunk)))
+    (if (not (eq (at r 0) 'err))
+      (error (cat lbl ": expected error containing " needle))
+      (let ((msg (str (at r 1))))
+        (if (s/contains msg needle)
+          t
+          (error (cat lbl ": expected '" needle "', got '" msg "'")))))))
+
+;; Builds a list of n copies of val in O(n) tail recursion.
+(def- repeat-f64 ((n i64) (val f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeat-f64 (fx- n 1) val (cons val acc))))
+
+;; Builds a depth-n decoder chain h = t-conv-transpose2d(h, w, nil, 1, 1) + c in O(n).
+(def- build-decoder-chain ((n i64) (h ten/Tensor) (w ten/Tensor) (c ten/Tensor)) -> ten/Tensor
+  (if (fx<= n 0)
+    h
+    (build-decoder-chain (fx- n 1) (ops/t-add (ops/t-conv-transpose2d h w nil 1 1) c) w c)))
+
+;; Builds a depth-n shared diamond DAG h = t-add h h in O(n).
+(def- build-diamond ((n i64) (h ten/Tensor)) -> ten/Tensor
+  (if (fx<= n 0) h (build-diamond (fx- n 1) (ops/t-add h h))))
+
+;; Builds a length-n additive chain h = t-add h c in O(n).
+(def- build-add-chain ((n i64) (h ten/Tensor) (c ten/Tensor)) -> ten/Tensor
+  (if (fx<= n 0) h (build-add-chain (fx- n 1) (ops/t-add h c) c)))
+
+;; Builds k ConvT2d fan-out nodes over one shared upstream tensor base.
+(def- build-ct-fanout ((k i64) (base ten/Tensor) (w ten/Tensor) (acc (list ten/Tensor)))
+  -> (list ten/Tensor)
+  (if (fx<= k 0)
+    acc
+    (build-ct-fanout (fx- k 1) base w (cons (ops/t-conv-transpose2d base w nil 0 0) acc))))
+
+;; Builds k iSTFT fan-out nodes over one shared upstream spectrum tensor base.
+(def- build-istft-fanout ((k i64) (base ten/Tensor) (im ten/Tensor) (win ten/Tensor)
+                          (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (fx<= k 0)
+    acc
+    (build-istft-fanout (fx- k 1) base im win
+                        (cons (ops/t-istft base im win 4 4 nil 0) acc))))
+
+;; Verifies t-istft pure eval, strided views, spread, meta, order parity, and errors.
+(def- test-istft-pure-and-errors! () -> bool (!io !try)
+  (let* ((re (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0)))
+         (im (ten/tensor-zeros '(1 3) 'f64))
+         (win (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)))
+         (st0 (ops/t-istft re im win 4 4 nil 0))
+         (st-xs (ten/tensor-to-list (ten/ml-eval-pure st0)))
+         (st-meta (ops/with-cpu-fusion st0 'istft-f64 (list re im win) '(4 4 nil 4)))
+         (st-meta-xs (ten/tensor-to-list (ten/ml-eval-pure st-meta)))
+         (re-t (ten/t-transpose (ten/tensor-from-f64-list '(3 1) '(4.0 0.0 0.0)) 0 1))
+         (st-tr-xs (ten/tensor-to-list (ten/ml-eval-pure (ops/t-istft re-t im win 4 4 nil 0))))
+         ;; Multi-band spread (>=448 bits) exercises istft-frame-bands.
+         (p448 (pow2-f64 448))
+         (p449 (pow2-f64 449))
+         (sp-xs (ten/tensor-to-list
+                  (ten/ml-eval-pure
+                    (ops/t-istft
+                      (ten/tensor-from-f64-list '(1 5) (list 0.5 0.0 p448 0.0 (f64- 0.0 p449)))
+                      (ten/tensor-zeros '(1 5) 'f64)
+                      (ten/tensor-from-f64-list '(8) '(1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0))
+                      8 8 nil 0))))
+         ;; Direct exported p1k facade (eval-istft-f64-node & eval-istft-f64-pv).
+         (pv-re (car (cdr (ten/tensor-storage re))))
+         (pv-im (car (cdr (ten/tensor-storage (ten/ml-eval-pure im)))))
+         (pv-w (car (cdr (ten/tensor-storage win))))
+         (direct-pv (p1k/eval-istft-f64-node (list pv-re pv-im pv-w) '(4 4 nil 4) 'f64))
+         (direct-pv2 (p1k/eval-istft-f64-pv pv-re pv-im pv-w 4 4 nil 4))
+         ;; Order parity: hand-built make-op-tensor 'istft-f64 matches ops/t-istft both ways!
+         (raw-istft (ten/make-op-tensor 'istft-f64 'f64 '(4) (list re im win) '(4 4 nil 4)))
+         (pair-gr (ten/ml-eval-pure (list st0 raw-istft)))
+         (pair-rg (ten/ml-eval-pure (list raw-istft st0)))
+         ;; Lazy error paths: construction MUST NOT throw; ml-eval-pure throws exact message.
+         (pinf (f64/ 1.0 0.0))
+         (bad-win (ops/t-istft re im (ten/tensor-from-f64-list '(4) (list pinf 1.0 1.0 1.0))
+                               4 4 nil 0))
+         (bad-zwin (ops/t-istft (ten/tensor-from-f64-list '(1 2) '(1.0 0.0))
+                                (ten/tensor-zeros '(1 2) 'f64)
+                                (ten/tensor-from-f64-list '(2) '(0.0 0.0)) 2 1 nil 0))
+         (bad-zwin4 (ops/t-istft re im (ten/tensor-from-f64-list '(4) '(0.0 0.0 0.0 0.0))
+                                 4 4 nil 0))
+         (bad-spec (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list pinf 0.0 0.0))
+                                im win 4 4 nil 0))
+         (bad-nola (ops/t-istft re im (ten/tensor-from-f64-list '(4) '(1.0 0.0 1.0 1.0))
+                                4 4 nil 0))
+         (dmax 1.7976931348623157e308)
+         (tiny-w (ten/tensor-from-f64-list '(4) '(1.0e-5 1.0e-5 1.0e-5 1.0e-5)))
+         (bad-ovf (ops/t-istft (ten/tensor-from-f64-list '(1 3) (list dmax 0.0 0.0))
+                               im tiny-w 4 4 nil 0))
+         (bad-nested (ops/t-istft (ten/t-reshape (ten/t-slice bad-zwin4 0 0 3) '(1 3))
+                                  (ten/tensor-zeros '(1 3) 'f64) win 4 4 nil 0))
+         (rt-re (ten/tensor-from-rt-handle 7 'f64 '(1 3)))
+         (sym-re (ten/tensor-symbolic "re" 'f64 '(1 3)))
+         (unk-re (ten/make-tensor 91 92 'f64 '(1 3) '(3 1) 0 nil '(unknown)))
+         (st-rt (ops/t-istft rt-re im win 4 4 nil 0))
+         (st-sym (ops/t-istft sym-re im win 4 4 nil 0))
+         (st-unk (ops/t-istft unk-re im win 4 4 nil 0)))
+    (chk "istft len" (fx= (length st-xs) 4))
+    (chk "istft keeps CpuFusion meta" (not (null (ops/tensor-cpu-fusion st0))))
+    (chk "istft val0" (near-p (car st-xs) 1.0 1.0e-12))
+    (chk "istft with-cpu-fusion parity" (equal st-xs st-meta-xs))
+    (chk "istft strided view" (equal st-xs st-tr-xs))
+    (chk "istft 448-bit spread" (near-p (car sp-xs) 0.0625 1.0e-15))
+    (chk "istft direct node" (near-p (pvec-ref direct-pv 0) 1.0 1.0e-12))
+    (chk "istft direct pv" (near-p (pvec-ref direct-pv2 0) 1.0 1.0e-12))
+    (chk "istft order parity (good,raw)" (equal (ten/tensor-to-list (cadr pair-gr)) st-xs))
+    (chk "istft order parity (raw,good)" (equal (ten/tensor-to-list (car pair-rg)) st-xs))
+    (assert-err-has "non-finite win" "non-finite window"
+                    (lambda () (ten/ml-eval-pure bad-win)))
+    (assert-err-has "zero win NOLA" "NOLA violated" (lambda () (ten/ml-eval-pure bad-zwin)))
+    (assert-err-has "non-finite spec" "non-finite spectrum"
+                    (lambda () (ten/ml-eval-pure bad-spec)))
+    (assert-err-has "partial NOLA" "NOLA violated" (lambda () (ten/ml-eval-pure bad-nola)))
+    (assert-err-has "output overflow" "output overflow" (lambda () (ten/ml-eval-pure bad-ovf)))
+    (assert-err-has "nested lazy err" "NOLA violated"
+                    (lambda () (ten/ml-eval-pure bad-nested)))
+    (assert-err-has "rt istft ml-eval-pure" "rt-handle" (lambda () (ten/ml-eval-pure st-rt)))
+    (assert-err-has "sym istft ml-eval-pure" "symbolic" (lambda () (ten/ml-eval-pure st-sym)))
+    (assert-err-has "unk istft ml-eval-pure" "unknown" (lambda () (ten/ml-eval-pure st-unk)))
+    (print "  [PASS] Site 1a: t-istft pure eval, spread, order parity, and lazy errors")
+    t))
+
+;; Verifies t-conv-transpose2d pure eval, order parity, p1k facade, and O(1) lazy builds!
+(def- test-conv-t2d-and-lazy-pocs! () -> bool (!io !try)
+  (let* ((x32 (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (w32 (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 0.0 0.0 1.0)))
+         (b32 (ten/tensor-from-f32-list '(1) '(0.5)))
+         (y32 (ops/t-conv-transpose2d x32 w32 b32 0 0))
+         (xs32 (ten/tensor-to-list (ten/ml-eval-pure y32)))
+         (raw-ct (ten/make-op-tensor 'conv-transpose2d 'f32 '(1 1 3 3) (list x32 w32 b32)
+                                     '(1 1 2 2 1 2 2 0 0)))
+         (ct-gr (ten/ml-eval-pure (list y32 raw-ct)))
+         (ct-rg (ten/ml-eval-pure (list raw-ct y32)))
+         ;; Direct p1k facade for conv-transpose2d.
+         (pvx (car (cdr (ten/tensor-storage x32))))
+         (pvw (car (cdr (ten/tensor-storage w32))))
+         (pvb (car (cdr (ten/tensor-storage b32))))
+         (dpv1 (p1k/eval-conv-transpose2d-node (list pvx pvw pvb) '(1 1 2 2 1 2 2 0 0) 'f32))
+         (dpv2 (p1k/eval-conv-transpose2d-pv pvx pvw pvb t 1 1 2 2 1 2 2 0 0 'f32))
+         ;; Lazy build 1: op-topk -> reshape -> t-conv-transpose2d builds without throwing!
+         (scores (ten/tensor-from-f32-list '(1 8) '(0.1 0.9 0.3 0.8 0.2 0.7 0.4 0.5)))
+         (tk-v (gr/topk-values (gr/op-topk scores 4)))
+         (tk-ct (ops/t-conv-transpose2d (ten/t-reshape tk-v '(1 1 2 2)) w32 nil 0 0))
+         ;; Lazy build 2: upstream gather-OOB under ConvT2d/iSTFT MUST NOT throw at build!
+         (tbl-ct (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (oob-ids (ten/tensor-from-i64-list '(2) '(0 99)))
+         (oob-ct (ops/t-conv-transpose2d (ten/t-reshape (ops/t-embedding tbl-ct oob-ids)
+                                                        '(1 1 2 2))
+                                         w32 nil 0 0))
+         (tbl-st (ten/tensor-from-f64-list '(2 3) '(1.0 0.0 0.0 2.0 0.0 0.0)))
+         (oob-id1 (ten/tensor-from-i64-list '(1) '(5)))
+         (oob-st (ops/t-istft (ops/t-embedding tbl-st oob-id1) (ten/tensor-zeros '(1 3) 'f64)
+                              (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) 4 4 nil 0))
+         ;; Lazy build 3: depth-320 decoder (8x8) & depth-60 diamond build in O(N), ~0 ms!
+         (t-d0 (sys-time-ns))
+         (h8 (ten/tensor-full '(1 1 8 8) 'f32 0.5))
+         (w3 (ten/tensor-full '(1 1 3 3) 'f32 0.1))
+         (c8 (ten/tensor-full '(1 1 8 8) 'f32 0.25))
+         (dec320 (build-decoder-chain 320 h8 w3 c8))
+         (diam60 (ops/t-conv-transpose2d (build-diamond 60 x32) w32 nil 0 0))
+         (t-d1 (sys-time-ns))
+         (dec-ms (fx/ (fx- t-d1 t-d0) 1000000))
+         ;; Lazy build 4: K=40 fan-out over shared 2,000-op chain builds in O(K+N), ~0 ms!
+         (t-f0 (sys-time-ns))
+         (ch2k (build-add-chain 2000 x32 x32))
+         (fan-ct (build-ct-fanout 40 ch2k w32 nil))
+         (re1 (ten/tensor-from-f64-list '(1 3) '(4.0 0.0 0.0)))
+         (ch2k-s (build-add-chain 2000 re1 re1))
+         (fan-st (build-istft-fanout 40 ch2k-s (ten/tensor-zeros '(1 3) 'f64)
+                                     (ten/tensor-from-f64-list '(4) '(1.0 1.0 1.0 1.0)) nil))
+         (t-f1 (sys-time-ns))
+         (fan-ms (fx/ (fx- t-f1 t-f0) 1000000))
+         ;; Lazy build 5: 2,000-frame iSTFT (n_fft=512) & ConvT c=32 32x32 k=4 build in O(1)!
+         (re2k (ten/tensor-zeros '(2000 257) 'f64))
+         (im2k (ten/tensor-zeros '(2000 257) 'f64))
+         (w512 (ten/tensor-from-f64-list '(512) (repeat-f64 512 1.0 nil)))
+         (xb32 (ten/tensor-zeros '(1 32 32 32) 'f32))
+         (wb32 (ten/tensor-zeros '(32 32 4 4) 'f32))
+         (t-b0 (sys-time-ns))
+         (big-st (ops/t-istft re2k im2k w512 512 128 t 0))
+         (big-ct (ops/t-conv-transpose2d xb32 wb32 nil 1 1))
+         (t-b1 (sys-time-ns))
+         (big-ms (fx/ (fx- t-b1 t-b0) 1000000)))
+    (chk "ct2d f32 len" (fx= (length xs32) 9))
+    (chk "ct2d f32 center" (near-p (nth 4 xs32) 5.5 1.0e-5))
+    (chk "ct2d order parity (good,raw)" (equal (ten/tensor-to-list (cadr ct-gr)) xs32))
+    (chk "ct2d order parity (raw,good)" (equal (ten/tensor-to-list (car ct-rg)) xs32))
+    (chk "ct2d p1k node facade" (near-p (pvec-ref dpv1 4) 5.5 1.0e-5))
+    (chk "ct2d p1k pv facade" (near-p (pvec-ref dpv2 4) 5.5 1.0e-5))
+    (chk "PoC 1 topk->ConvT shape" (equal (ten/tensor-shape tk-ct) '(1 1 3 3)))
+    (assert-err-has "PoC 1 topk->ConvT pure eval" "unsupported op"
+                    (lambda () (ten/ml-eval-pure tk-ct)))
+    (assert-err-has "PoC 2 gather-OOB ConvT" "gather index out of bounds"
+                    (lambda () (ten/ml-eval-pure oob-ct)))
+    (assert-err-has "PoC 2 gather-OOB iSTFT" "gather index out of bounds"
+                    (lambda () (ten/ml-eval-pure oob-st)))
+    (chk "PoC 3 depth-320 + diamond-60 shape"
+         (and (equal (ten/tensor-shape dec320) '(1 1 8 8))
+              (equal (ten/tensor-shape diam60) '(1 1 3 3))))
+    (chk "PoC 3 O(L) build time < 200ms" (fx< dec-ms 200))
+    (chk "PoC 4 fan-out counts" (and (fx= (length fan-ct) 40) (fx= (length fan-st) 40)))
+    (chk "PoC 4 O(K+N) build time < 200ms" (fx< fan-ms 200))
+    (chk "PoC 5 big iSTFT/ConvT shapes"
+         (and (equal (ten/tensor-shape big-st) '(255872))
+              (equal (ten/tensor-shape big-ct) '(1 32 33 33))))
+    (chk "PoC 5 O(1) big build < 50ms" (fx< big-ms 50))
+    (print (cat "  [PASS] Site 1b + lazy O(1) checks: dec320+diam60=" (str dec-ms)
+                "ms fan2k=" (str fan-ms) "ms big2k=" (str big-ms) "ms"))
+    t))
+
+;; Returns t iff no MlNode in ns has op equal to target-op.
+(def- nodes-lack-op-p ((ns (list gr/MlNode)) (target-op sym)) -> bool
+  (cond
+    ((null ns) t)
+    ((eq (gr/mlnode-op (car ns)) target-op) nil)
+    (t (nodes-lack-op-p (cdr ns) target-op))))
+
+;; Returns t iff at least one MlNode in ns has op='cast and dtype=target-dt.
+(def- nodes-have-cast-p ((ns (list gr/MlNode)) (target-dt sym)) -> bool
+  (cond
+    ((null ns) nil)
+    ((and (eq (gr/mlnode-op (car ns)) 'cast) (eq (gr/mlnode-dtype (car ns)) target-dt)) t)
+    (t (nodes-have-cast-p (cdr ns) target-dt))))
+
+;; Returns t iff at least one string in xs contains needle.
+(def- strs-have-p ((xs (list str)) (needle str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((s/contains (car xs) needle) t)
+    (t (strs-have-p (cdr xs) needle))))
+
+;; Verifies Sites 2/3/4 (autograd, graph capture, unfused cpu_lower) & dtype/stride pins.
+(def- test-autograd-graph-and-cpu-lower! () -> bool !io
+  (let* (;; Site 2: autograd value-and-grad on t-conv-transpose2d (forward + backward).
+         (x64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (w64 (ten/tensor-from-f64-list '(1 1 2 2) '(1.0 2.0 3.0 4.0)))
+         (b64 (ten/tensor-from-f64-list '(1) '(0.5)))
+         (vg (ag/value-and-grad
+               (lambda (ps)
+                 (ops/t-sum (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) (nth 2 ps) 0 0)
+                            nil nil))
+               (list x64 w64 b64)))
+         (fwd (car (ten/tensor-to-list (ten/ml-eval-pure (car vg)))))
+         (gs (cdr vg))
+         (dx (ten/tensor-to-list (ten/ml-eval-pure (nth 0 gs))))
+         (dw (ten/tensor-to-list (ten/ml-eval-pure (nth 1 gs))))
+         (db (ten/tensor-to-list (ten/ml-eval-pure (nth 2 gs))))
+         ;; Site 2b: grouped conv1d (groups=2) and 1x2 patch-stride (1,2) conv2d!
+         (rx1g (ten/tensor-from-rt-handle 10 'f32 '(1 2 4)))
+         (rw1g (ten/tensor-from-rt-handle 11 'f32 '(2 1 3)))
+         (rx2p (ten/tensor-from-rt-handle 12 'f32 '(1 1 2 4)))
+         (rw2p (ten/tensor-from-rt-handle 13 'f32 '(1 1 1 2)))
+         (rx2 (ten/tensor-from-rt-handle 14 'f32 '(1 1 3 3)))
+         (rw2 (ten/tensor-from-rt-handle 15 'f32 '(1 1 2 2)))
+         (g1 (ag/grad (lambda (ps) (ops/t-sum (ops/t-conv1d (nth 0 ps) (nth 1 ps) nil 1 0 2)
+                                              nil nil))
+                      (list rx1g rw1g)))
+         (g2 (ag/grad (lambda (ps) (ops/t-sum (ops/t-conv2d (nth 0 ps) (nth 1 ps) nil 1 2 0 0)
+                                              nil nil))
+                      (list rx2p rw2p)))
+         ;; Site 3: gr/ml-capture on f32 and f16 ConvT2d (must cast to f64!).
+         (cap-ct (gr/ml-capture "has_ee_ct" 1
+                                (lambda (ps)
+                                  (let ((y (ops/t-conv-transpose2d
+                                             (nth 0 ps) (nth 1 ps) nil 0 0)))
+                                    (ops/t-add y y)))
+                                (list (list "x" 'f32 '(1 1 2 2))
+                                      (list "w" 'f32 '(1 1 2 2)))
+                                nil))
+         (cap-f16 (gr/ml-capture "has_ee_ct_f16" 1
+                                 (lambda (ps)
+                                   (ops/t-conv-transpose2d (nth 0 ps) (nth 1 ps) nil 0 0))
+                                 (list (list "x" 'f16 '(1 1 2 2))
+                                       (list "w" 'f16 '(1 1 2 2)))
+                                 nil))
+         (cap-st (gr/ml-capture "has_ee_istft" 1
+                                (lambda (ps)
+                                  (ops/t-istft (nth 0 ps) (nth 1 ps) (nth 2 ps) 4 4 nil 0))
+                                (list (list "re" 'f64 '(1 3)) (list "im" 'f64 '(1 3))
+                                      (list "win" 'f64 '(4)))
+                                nil))
+         ;; Site 4: unfused cpu_lower on grouped conv1d (groups=2), 1x2 patch-stride
+         ;; (1,2) conv2d, and conv-transpose2d!
+         (c1-rt (ops/t-conv1d rx1g rw1g nil 1 0 2))
+         (c2-rt (ops/t-conv2d rx2p rw2p nil 1 2 0 0))
+         (ct-rt (ops/t-conv-transpose2d rx2 rw2 nil 0 0))
+         (cl-res (cl/run-via (list c1-rt c2-rt ct-rt) nil nil
+                             (lambda ((_t ten/Tensor)) -> (pair sym any) (cons 'ok 99))
+                             (lambda ((_don (list i64)) (out-regs (list i64))
+                                      (op-lines (list str)))
+                               -> (pair sym any)
+                               (if (and (fx= (length out-regs) 3) (fx> (length op-lines) 5)
+                                        (strs-have-p op-lines "GEMM h:12 h:13 4 1 2"))
+                                 (cons 'ok (list 101 102 103))
+                                 (cons 'err "cpu_lower emitted wrong ops")))
+                             (lambda ((_h i64)) -> (pair sym any) (cons 'ok t))
+                             (lambda ((_t ten/Tensor) (_op sym) (_ins (list ten/Tensor))
+                                      (_refs (list str)) (_a any) (_ops (list str)) (_nr i64))
+                               -> any
+                               (cons 'err "unexpected fallback")))))
+    (chk "ad fwd value" (near-p fwd 104.5 1.0e-12))
+    (chk "ad dx0 == 10" (near-p (car dx) 10.0 1.0e-12))
+    (chk "ad dw0 == 10" (near-p (car dw) 10.0 1.0e-12))
+    (chk "ad db0 == 9" (near-p (car db) 9.0 1.0e-12))
+    (chk "ad grouped conv1d" (fx= (length g1) 2))
+    (chk "ad patch-stride conv2d" (fx= (length g2) 2))
+    (chk "graph capture conv-t2d ok" (eq (car cap-ct) 'ok))
+    (chk "graph capture expanded conv-t2d"
+         (nodes-lack-op-p (gr/mlgraph-nodes (cdr cap-ct)) 'conv-transpose2d))
+    (chk "graph capture f16 ok" (eq (car cap-f16) 'ok))
+    (chk "graph capture f16 has f64 acc casts"
+         (nodes-have-cast-p (gr/mlgraph-nodes (cdr cap-f16)) 'f64))
+    (chk "graph capture istft ok" (eq (car cap-st) 'ok))
+    (chk "cpu_lower grouped conv1d + stride(1,2) conv2d + conv-t2d ok"
+         (and (eq (car cl-res) 'ok) (fx= (length (cdr cl-res)) 3)))
+    (print "  [PASS] Sites 2/3/4: AD, f16 capture, grouped/patch cpu_lower")
+    t))
+
+;; Verifies unified tensor_kernels reference paths & 120-bit ID parity under has-ee.
+(def- test-unified-kernels-and-h120! () -> bool (!io !try)
+  (let* (;; Embedding-bag fwd + bwd (sum & mean & weighted-err & OOB-err).
+         (eb-t (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (eb-v (ten/tensor-from-i64-list '(3) '(0 2 1)))
+         (eb-o (ten/tensor-from-i64-list '(3) '(0 2 3)))
+         (eb-w (ten/tensor-from-f32-list '(3) '(0.5 2.0 1.0)))
+         (eb-sum (ten/tensor-to-list
+                   (ten/ml-eval-pure (ops/t-embedding-bag eb-t eb-v eb-o nil 'sum))))
+         (eb-mn (ten/tensor-to-list
+                  (ten/ml-eval-pure (ops/t-embedding-bag eb-t eb-v eb-o nil 'mean))))
+         (eb-wt (ten/tensor-to-list
+                  (ten/ml-eval-pure (ops/t-embedding-bag eb-t eb-v eb-o eb-w 'sum))))
+         (eb-go (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (eb-bg (ten/tensor-to-list
+                  (ten/ml-eval-pure (ops/t-embedding-bag-bwd eb-go eb-v eb-o nil 3 'mean))))
+         (eb-bgw (ten/tensor-to-list
+                   (ten/ml-eval-pure (ops/t-embedding-bag-bwd eb-go eb-v eb-o eb-w 3 'sum))))
+         ;; Jagged <-> Padded round-trip with max_len=3 (po=6 != jo=4 for batch 1!).
+         (jv (ten/tensor-from-f32-list '(3 2) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (jo (ten/tensor-from-i64-list '(3) '(0 2 3)))
+         (pd (ten/ml-eval-pure (ops/t-jagged-to-padded jv jo 3 -1.0)))
+         (pd-xs (ten/tensor-to-list pd))
+         (jg-xs (ten/tensor-to-list (ten/ml-eval-pure (ops/t-padded-to-jagged pd jo 3))))
+         ;; LayerNorm fwd + bwd (D=3, non-uniform dy exercises both s1 and s2 terms).
+         (ln-x (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 4.0 2.0 3.0 7.0)))
+         (ln-w (ten/tensor-from-f32-list '(3) '(1.0 2.0 3.0)))
+         (ln-b (ten/tensor-from-f32-list '(3) '(0.5 -0.5 0.25)))
+         (ln-y (ten/tensor-to-list
+                 (ten/ml-eval-pure (ops/t-layer-norm ln-x ln-w ln-b 1.0e-5))))
+         (ln-dy (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 3.0 0.5 1.0)))
+         (ln-bwd (ten/tensor-to-list
+                   (ten/ml-eval-pure (ops/t-layer-norm-bwd ln-dy ln-x ln-w 1.0e-5 t))))
+         ;; TBE forward + DotInteract fwd/bwd + HSTU fwd/bwd + f16/bf16 ConvT2d rounding.
+         (tw (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (tro (ten/tensor-from-i64-list '(2) '(0 2)))
+         (tix (ten/tensor-from-i64-list '(2) '(0 1)))
+         (tbo (ten/tensor-from-i64-list '(2) '(0 2)))
+         (tbe-y (ten/tensor-to-list
+                  (ten/ml-eval-pure (ops/t-tbe-fwd tw tro tix tbo nil 1 1 2 'sum))))
+         (di-d (ten/tensor-from-f32-list '(1 2) '(1.0 2.0)))
+         (di-s (ten/tensor-from-f32-list '(1 2 2) '(3.0 4.0 5.0 6.0)))
+         (di-f (ten/tensor-to-list (ten/ml-eval-pure (ops/t-dot-interact di-d di-s))))
+         (di-g (ten/tensor-from-f32-list '(1 5) '(1.0 1.0 1.0 1.0 1.0)))
+         (di-b (ten/tensor-to-list (ten/ml-eval-pure (ops/t-dot-interact-bwd di-g di-d di-s))))
+         (hq (ten/tensor-from-f32-list '(2 1 2) '(1.0 -1.0 0.5 0.5)))
+         (hd (ten/tensor-from-f32-list '(2 1 2) '(1.0 2.0 3.0 4.0)))
+         (ho (ten/tensor-from-i64-list '(2) '(0 2)))
+         (hf (ten/tensor-to-list
+               (ten/ml-eval-pure (ops/t-hstu-attn hq hq hq ho nil 0.5 1 t 2))))
+         (hb (ten/tensor-to-list
+               (ten/ml-eval-pure (ops/t-hstu-attn-bwd hd hq hq hq ho nil 0.5 1 t 2))))
+         (x16 (ops/t-cast (ten/tensor-from-f32-list '(1 1 1 1) '(1.0)) 'f16))
+         (w16 (ops/t-cast (ten/tensor-from-f32-list '(1 1 1 1) '(-1.0)) 'f16))
+         (b16 (ops/t-cast (ten/tensor-from-f32-list '(1) '(0.1)) 'f16))
+         (y16 (car (ten/tensor-to-list
+                     (ten/ml-eval-pure (ops/t-conv-transpose2d x16 w16 b16 0 0)))))
+         (xb16 (ops/t-cast (ten/tensor-from-f32-list '(1 1 1 1) '(1.0)) 'bf16))
+         (wb16 (ops/t-cast (ten/tensor-from-f32-list '(1 1 1 1) '(-1.0)) 'bf16))
+         (bb16 (ops/t-cast (ten/tensor-from-f32-list '(1) '(0.1)) 'bf16))
+         (yb16 (car (ten/tensor-to-list
+                      (ten/ml-eval-pure (ops/t-conv-transpose2d xb16 wb16 bb16 0 0)))))
+         ;; Independent ml.num reference 120-bit IDs for cached op-prefix-n-mv & negative ints!
+         (a (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (b (ten/tensor-from-f32-list '(2) '(3.0 4.0)))
+         (neg1-t (ten/tensor-from-i64-list '(1) '(-1)))
+         (posm-t (ten/tensor-from-i64-list '(1) '(1152921504606846975)))
+         (i6 (ten/tensor-from-i64-list '(1) '(6)))
+         (i1 (ten/tensor-from-i64-list '(1) '(1)))
+         (i0 (ten/tensor-from-i64-list '(1) '(0)))
+         (div61 (car (ten/tensor-to-list (ten/ml-eval-pure (ops/t-div i6 i1)))))
+         (h-op (num/hash120-mix-str (num/hash120-init) "op"))
+         (h-add (num/hash120-mix-int (num/hash120-mix-str h-op "add") 2))
+         (h-mul (num/hash120-mix-int (num/hash120-mix-str h-op "mul") 2))
+         (h-sub (num/hash120-mix-int (num/hash120-mix-str h-op "sub") 2))
+         (h-div (num/hash120-mix-int (num/hash120-mix-str h-op "div") 2)))
+    (chk "eb sum" (and (near-p (nth 0 eb-sum) 6.0 1.0e-5) (near-p (nth 2 eb-sum) 3.0 1.0e-5)))
+    (chk "eb mean" (near-p (nth 0 eb-mn) 3.0 1.0e-5))
+    (chk "eb weighted" (near-p (nth 0 eb-wt) 10.5 1.0e-5))
+    (chk "eb bwd mean"
+         (and (near-p (nth 0 eb-bg) 0.5 1.0e-5) (near-p (nth 2 eb-bg) 3.0 1.0e-5)))
+    (chk "eb bwd weighted" (near-p (nth 0 eb-bgw) 0.5 1.0e-5))
+    (chk "j2p/p2j round-trip"
+         (and (near-p (nth 4 pd-xs) -1.0 1.0e-5)
+              (near-p (nth 6 pd-xs) 5.0 1.0e-5)
+              (near-p (nth 4 jg-xs) 5.0 1.0e-5)
+              (near-p (nth 5 jg-xs) 6.0 1.0e-5)))
+    (chk "ln fwd/bwd values"
+         (and (fx= (length ln-y) 6) (fx= (length ln-bwd) 12)
+              (near-p (nth 0 ln-bwd) -0.114558 1.0e-4)
+              (near-p (nth 6 ln-bwd) -3.846499 1.0e-4)
+              (near-p (nth 9 ln-bwd) 4.0 1.0e-4)))
+    (chk "tbe fwd" (and (near-p (nth 0 tbe-y) 4.0 1.0e-5) (near-p (nth 1 tbe-y) 6.0 1.0e-5)))
+    (chk "di fwd/bwd" (and (near-p (nth 2 di-f) 11.0 1.0e-5) (fx= (length di-b) 6)))
+    (chk "hstu fwd/bwd values"
+         (and (fx= (length hf) 4) (fx= (length hb) 12)
+              (near-p (nth 0 hb) -0.231918 1.0e-4)
+              (not (near-p (nth 8 hb) 0.0 1.0e-5))))
+    (chk "conv-t2d f16/bf16 rounding"
+         (and (near-p y16 -0.89990234375 1.0e-6) (near-p yb16 -0.8984375 1.0e-6)))
+    (chk "h120 neg-int sign" (not (equal (ten/tensor-id neg1-t) (ten/tensor-id posm-t))))
+    (chk "int div by 1" (fx= div61 6))
+    (chk "h120 op-node-id == hash-op-id"
+         (equal (ten/tensor-id (ops/t-add a b))
+                (ten/hash-op-id 'add (list a b) (list 'f32 '(2) nil))))
+    (chk "h120 add independent ref"
+         (equal (ten/hash-op-id 'add nil nil)
+                (num/hash120-mix-int
+                  (num/hash120-mix-int (num/hash120-mix-str h-op "add") 0) 0)))
+    (chk "h120 add/mul/sub/div cached prefixes"
+         (and (equal (ten/hash-op-id 'add (list a b) nil)
+                     (num/hash120-mix-int
+                       (num/hash120-mix-id (num/hash120-mix-id h-add (ten/tensor-id a))
+                                           (ten/tensor-id b)) 0))
+              (equal (ten/hash-op-id 'mul (list a b) nil)
+                     (num/hash120-mix-int
+                       (num/hash120-mix-id (num/hash120-mix-id h-mul (ten/tensor-id a))
+                                           (ten/tensor-id b)) 0))
+              (equal (ten/hash-op-id 'sub (list a b) nil)
+                     (num/hash120-mix-int
+                       (num/hash120-mix-id (num/hash120-mix-id h-sub (ten/tensor-id a))
+                                           (ten/tensor-id b)) 0))
+              (equal (ten/hash-op-id 'div (list a b) nil)
+                     (num/hash120-mix-int
+                       (num/hash120-mix-id (num/hash120-mix-id h-div (ten/tensor-id a))
+                                           (ten/tensor-id b)) 0))))
+    ;; Error parity checks on unified helpers.
+    (assert-err-has "int div0" "division by zero"
+                    (lambda () (ten/ml-eval-pure (ops/t-div i6 i0))))
+    (assert-err-has "eb bad mode" "only supports sum"
+                    (lambda ()
+                      (ten/ml-eval-pure
+                        (ten/make-op-tensor 'embedding-bag 'f32 '(2 2)
+                                            (list eb-t eb-v eb-o eb-w) '(1)))))
+    (assert-err-has "eb bwd bad mode" "only supports sum"
+                    (lambda ()
+                      (ten/ml-eval-pure
+                        (ten/make-op-tensor 'embedding-bag-bwd 'f32 '(3 2)
+                                            (list eb-go eb-v eb-o eb-w) '(3 1)))))
+    (assert-err-has "tbe non-mono ro" "not monotonic"
+                    (lambda ()
+                      (ten/ml-eval-pure
+                        (ops/t-tbe-fwd tw (ten/tensor-from-i64-list '(3) '(0 2 1)) tix
+                                       (ten/tensor-from-i64-list '(3) '(0 1 2))
+                                       nil 1 2 2 'sum))))
+    (assert-err-has "tbe non-mono bo" "non-monotonic"
+                    (lambda ()
+                      (ten/ml-eval-pure
+                        (ops/t-tbe-fwd tw tro tix (ten/tensor-from-i64-list '(3) '(0 2 1))
+                                       nil 2 1 2 'sum))))
+    (assert-err-has "tbe bo > idx-len" "out of range"
+                    (lambda ()
+                      (ten/ml-eval-pure
+                        (ops/t-tbe-fwd tw tro tix (ten/tensor-from-i64-list '(3) '(0 1 99))
+                                       nil 2 1 2 'sum))))
+    (print "  [PASS] Unified tensor_kernels paths & h120 120-bit ID parity")
+    t))
+
+;; Entrypoint for has-ee ML pure op dispatch & static expander regression suite.
+(def main () -> i64 (!io !try)
+  (let ((_link (make-effectful-link)))
+    (print "=== ML Op Carrier has-ee Regression Suite ===")
+    (test-istft-pure-and-errors!)
+    (test-conv-t2d-and-lazy-pocs!)
+    (test-autograd-graph-and-cpu-lower!)
+    (test-unified-kernels-and-h120!)
+    (print "ML_OP_CARRIER_HAS_EE_PASSED")
+    0))

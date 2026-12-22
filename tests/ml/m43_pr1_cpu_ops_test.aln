@@ -559,6 +559,78 @@
                     " ms) + O(1) 1x1*1023x1023 clip (" (str exp-ms) " ms)"))
         t))))
 
+;; Returns t iff at least one string in xs contains needle.
+(def- m43-strs-have-p ((xs (list str)) (needle str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((s/contains (car xs) needle) t)
+    (t (m43-strs-have-p (cdr xs) needle))))
+
+;; Returns t iff two float lists have equal length and agree within tol elementwise.
+(def- m43-list-near-p ((got (list any)) (want (list f64)) (tol f64)) -> bool
+  (cond
+    ((and (null got) (null want)) t)
+    ((or (null got) (null want)) nil)
+    (t
+     (let ((d (f64- (car got) (car want))))
+       (and (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)
+            (m43-list-near-p (cdr got) (cdr want) tol))))))
+
+;; Verifies live CPU runtime op-topk -> reshape -> t-conv-transpose2d AND GPU-free direct
+;; exercise of exec_rt.aln CUDA deferred-conv lowering (cuda-expand-conv-op + lower-op-node).
+(def- test-topk-and-cuda-conv-lowering! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-env (sh/getenv "ALIEN_ML_RT"))
+         (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0)) rt-env
+                   "ext/ml/build/alien-ml-rt"))
+         (sr (rt/rt-start rt-bin "cpu")))
+    (if (eq (car sr) 'err)
+      (error (cat "m43 topk/cuda test failed to start daemon: " (str (cdr sr))))
+      (let* ((sess (cdr sr))
+             ;; Live CPU runtime: op-topk -> reshape -> t-conv-transpose2d over pure leaves!
+             (sc (ten/tensor-from-f32-list '(1 8) '(0.1 0.9 0.3 0.8 0.2 0.7 0.4 0.5)))
+             (tk-v (gr/topk-values (gr/op-topk sc 4)))
+             (tk-w (ten/tensor-from-f32-list '(1 1 2 2) '(1.0 0.0 0.0 1.0)))
+             (r-tk (ex/ml-run! sess
+                     (list (ops/t-conv-transpose2d (ten/t-reshape tk-v '(1 1 2 2))
+                                                   tk-w nil 0 0))
+                     nil))
+             ;; GPU-free CUDA op lowerer exercise on asymmetric f16 ConvT2d, grouped Conv1d,
+             ;; and patch-stride (1,2) Conv2d (kills x/w swap, attrs, and dt mutants!).
+             (sx (ten/tensor-symbolic "sx" 'f16 '(1 1 2 3)))
+             (sw (ten/tensor-symbolic "sw" 'f16 '(1 2 2 2)))
+             (ct (ops/t-conv-transpose2d sx sw nil 0 0))
+             (ex-ct (ex/cuda-expand-conv-op 'conv-transpose2d (list sx sw)
+                                            '(1 1 2 3 2 2 2 0 0) 'f16))
+             (r-cuda (ex/cuda-lower-plan-ops! sess (list sx sw) (list ct)))
+             (c-ops (if (eq (car r-cuda) 'ok) (cdr r-cuda) nil))
+             (rx1 (ten/tensor-from-rt-handle 101 'f32 '(1 2 4)))
+             (rw1 (ten/tensor-from-rt-handle 102 'f32 '(2 1 3)))
+             (rx2 (ten/tensor-from-rt-handle 103 'f32 '(1 1 2 4)))
+             (rw2 (ten/tensor-from-rt-handle 104 'f32 '(1 1 1 2)))
+             (r-c12 (ex/cuda-lower-plan-ops! sess (list rx1 rw1 rx2 rw2)
+                      (list (ops/t-conv1d rx1 rw1 nil 1 0 2)
+                            (ops/t-conv2d rx2 rw2 nil 1 2 0 0))))
+             (tk-ok
+               (if (eq (car r-tk) 'err) nil
+                 (m43-list-near-p (cdr (ex/ml-to-host-list! sess (nth 0 (cdr r-tk))))
+                                  '(0.9 0.8 0.0 0.7 1.4 0.8 0.0 0.7 0.5) 1.0e-5)))
+             (cuda-ok
+               (and (eq (car r-cuda) 'ok) (eq (car r-c12) 'ok)
+                    (equal (ten/tensor-shape ex-ct) '(1 2 3 4))
+                    (eq (ten/tensor-dtype ex-ct) 'f16)
+                    (m43-strs-have-p c-ops "CAST f64 p:0")
+                    (m43-strs-have-p c-ops "CAST f64 p:1")
+                    (m43-strs-have-p c-ops "CAST f16 r:")
+                    (fx= (length c-ops) 85)
+                    (fx= (length (cdr r-c12)) 42)))
+             (_stop (rt/rt-stop sess)))
+        (if (not (and tk-ok cuda-ok))
+          (error (cat "m43 topk/cuda conv test failed: tk=" (str tk-ok)
+                      " cuda=" (str cuda-ok)))
+          (progn
+            (print "  [PASS] live CPU op-topk->ConvT2d + GPU-free exec_rt CUDA conv lowering")
+            t))))))
+
 ;; Entrypoint for M43 PR #1 CPU ops regression suite.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (print "=== M43 PR #1 CPU Ops Regression Suite ===")
@@ -567,6 +639,7 @@
   (test-pure-portability-and-edges!)
   (test-pure-ad-and-dtypes!)
   (test-capture-memo-and-clip!)
+  (test-topk-and-cuda-conv-lowering!)
   (test-c-ffi-suite!)
   (print "M43_PR1_CPU_OPS_PASSED")
   0)
