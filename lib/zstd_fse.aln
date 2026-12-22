@@ -387,8 +387,10 @@
             (b# (u64- (u64-shl (u64 n#) w#) (u64 ,size)))
             (c# (vec-ref ,lut (fxand (fx+ ,lo s#) 127)))
             (vu# (u64-and (u64-or (u64+ (u64 c#) w#) (u64-or (u64-shl w# 5) (u64-shl b# 14))) 1099511627775))
-            ((,t-out (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vu#) vu# 0)))
-            ((,nx-out (!i32-vec 64)) (i32-vec-set ,next s# (fxand (fx+ n# 1) 65535))))
+            (vi# (u64->i64 vu#))
+            (nx# (fxand (fx+ n# 1) 65535))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ,tab ,idx vi#))
+            ((,nx-out (!i32-vec 64)) (i32-vec-set ,next s# nx#)))
        ,body))
 
   ;; Unified 6-GPR-arg, 4x-unrolled, 100% call-free u64 LL/ML transition decorator: ol = off(0|768) | lut-off(0|64)<<10.
@@ -485,8 +487,10 @@
             (b# (u64- (u64-shl (u64 n#) w#) (u64 ,size)))
             (su# (u64 s#))
             (vu# (u64-and (u64-or (u64+ su# w#) (u64-or (u64-shl w# 6) (u64-or (u64-shl b# 10) (u64-shl (u64 262144) su#)))) 1125899906842623))
-            ((,t-out (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vu#) vu# 0)))
-            ((,nx-out (!i32-vec 64)) (i32-vec-set ,next s# (fxand (fx+ n# 1) 65535))))
+            (vi# (u64->i64 vu#))
+            (nx# (fxand (fx+ n# 1) 65535))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ,tab ,idx vi#))
+            ((,nx-out (!i32-vec 64)) (i32-vec-set ,next s# nx#)))
        ,body))
 
   ;; 4x-unrolled, 100% call-free u64 OF transition decorator (off=512).
@@ -548,23 +552,47 @@
         (if (or (fx< c -1) (fx> c size)) nil
           (counts-valid-sum? counts clen (fx+ i 1) (fx+ acc (if (fx= c -1) 1 c)) size)))))
 
-  ;; Pure 5-GPR-arg validator over borrowed fscr[coff..coff+clen) with cs = coff(8)|clen(8)<<8|size(10)<<16|rcnt(10)<<26.
-  (def- validate-counts-sc ((fscr (&i32-vec 320)) (cs i64) (i i64) (acc i64) (rc i64)) -> bool
-    (let ((coff (fxand cs 255))
-          (clen (fxand (fxshr cs 8) 255))
-          (size (fxand (fxshr cs 16) 1023))
-          (rcnt (fxand (fxshr cs 26) 1023)))
-      (if (fx>= i clen)
-        (and (fx= acc size) (fx= rc rcnt))
-        (let ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255))))
-          (if (or (fx< c -1) (fx> c size))
-            nil
-            (let ((neg (fx= c -1))
-                  (v (if (fx= c -1) 1 (fxand c 65535))))
-              (validate-counts-sc fscr cs (fx+ i 1) (fx+ acc v) (if neg (fx+ rc 1) rc))))))))
+  ;; Fused single-pass `valid + rare + seed` for disjoint `lg <= 8/7` FSE-1280 tables:
+  ;; `cfg = coff(8) | clen(6)<<8 | size(10)<<14 | top1(10)<<24 | o7(10)<<34 | cb(11)<<44`.
+  (def- prep-disj-1280 ((fscr (&i32-vec 320)) (cfg i64) (i i64) (top i64) (acc i64)
+                        (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 63))
+          (size (fxand (fxshr cfg 14) 1023)) (top1 (fxand (fxshr cfg 24) 1023))
+          (o7 (fxand (fxshr cfg 34) 768)) (cb (fxand (fxshr cfg 44) 2047)))
+      (cond
+        ((fx> cb 1216) (i64-vec-set tab o7 -1))
+        ((fx>= i clen)
+         (if (and (fx= acc size) (fx= (fx+ top 1) top1))
+           (if (fx> top1 0) (i64-vec-set tab o7 0) tab)
+           (i64-vec-set tab o7 -1)))
+        (t (let ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255))))
+             (if (or (fx< c -1) (fx> c size) (and (fx= c -1) (fx< top top1)))
+               (i64-vec-set tab o7 -1)
+               (let* ((neg? (fx= c -1))
+                      (v (if neg? 1 (fxand c 1023)))
+                      ((t1 (!i64-vec 1280)) (if neg? (i64-vec-set tab (fx+ o7 (fxand top 255)) i) tab)))
+                 (prep-disj-1280 fscr cfg (fx+ i 1) (if neg? (fx- top 1) top) (fx+ acc v)
+                                 (i64-vec-set t1 (fx+ cb (fxand i 63)) v)))))))))
 
-  ;; Packs initial per-symbol state cursors into upper bits (<< sh) of tab[off..off+clen) with zero heap allocation;
-  ;; cos = coff(8) | off(10)<<8 | size(10)<<18.
+  ;; Fused single-pass `valid + rare` for max-log in-place cursor FSE-1280 tables (`size = 256` or `512`):
+  ;; `cfg = coff(8) | clen(6)<<8 | size(10)<<14 | top1(10)<<24 | o7(10)<<34`.
+  (def- prep-ip-1280 ((fscr (&i32-vec 320)) (cfg i64) (i i64) (top i64) (acc i64)
+                      (tab (!i64-vec 1280))) -> (!i64-vec 1280)
+    (let ((coff (fxand cfg 255)) (clen (fxand (fxshr cfg 8) 63))
+          (size (fxand (fxshr cfg 14) 1023)) (top1 (fxand (fxshr cfg 24) 1023))
+          (o7 (fxand (fxshr cfg 34) 768)))
+      (if (fx>= i clen)
+        (i64-vec-set tab o7 (if (and (fx= acc size) (fx= (fx+ top 1) top1)) 0 -1))
+        (let ((c (i32-vec-ref fscr (fxand (fx+ coff i) 255))))
+          (if (or (fx< c -1) (fx> c size) (and (fx= c -1) (fx< top top1)))
+            (i64-vec-set tab o7 -1)
+            (let* ((neg? (fx= c -1))
+                   (v (if neg? 1 (fxand c 1023)))
+                   ((t1 (!i64-vec 1280)) (if neg? (i64-vec-set tab (fx+ o7 (fxand top 511)) i) tab)))
+              (prep-ip-1280 fscr cfg (fx+ i 1) (if neg? (fx- top 1) top) (fx+ acc v) t1)))))))
+
+  ;; Packs initial per-symbol state cursors into upper bits (`<< sh`) of `tab[off..off+clen)` with zero heap allocation;
+  ;; `cos = coff(8) | off(10)<<8 | size(10)<<18`.
   (def- seed-cursors-1280 ((fscr (&i32-vec 320)) (cos i64) (clen i64) (i i64) (sh i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (if (fx>= i clen)
       tab
@@ -574,8 +602,9 @@
              (c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
              (v (if (fx= c -1) 1 (fxand c 1023)))
              (k (fx+ o7 (fxand i 63)))
-             (lo (if (fx< i size) (fxand (i64-vec-ref tab k) 63) 0)))
-        (seed-cursors-1280 fscr cos clen (fx+ i 1) sh (i64-vec-set tab k (fxor lo (fxshl v sh)))))))
+             (lo (if (fx< i size) (fxand (i64-vec-ref tab k) 63) 0))
+             (sv (u64->i64 (u64-or (u64 lo) (u64-shl (u64 v) (u64 (fxand sh 63)))))))
+        (seed-cursors-1280 fscr cos clen (fx+ i 1) sh (i64-vec-set tab k sv)))))
 
   ;; Strips temporary upper-bit state cursors from tab[off..off+clen) after in-place transition decoration.
   (def- clear-cursors-1280 ((tab (!i64-vec 1280)) (off i64) (i i64) (clen i64) (mask i64)) -> (!i64-vec 1280)
@@ -585,24 +614,26 @@
              (old (i64-vec-ref tab k)))
         (clear-cursors-1280 (i64-vec-set tab k (fxand old mask)) off (fx+ i 1) clen mask))))
 
-  ;; Inline single-slot u64 LL/ML transition step storing cursors at bit 40 of tab[o7..o7+clen) (0 allocs, 0 calls).
+  ;; Inline single-slot u64 LL/ML transition step storing cursors at bit 40 of tab[o7..o7+clen) (`0` `u64_to_val`, `0` STLF).
   (defmacro trans-len-step-ip (tab lut idx o7 lo lgsub size t-out body)
     `(let* ((raw# (u64 (i64-vec-ref ,tab ,idx)))
             (sym0# (u64-and raw# 63))
             (s# (fxand (if (fixnump sym0#) sym0# 0) 63))
             (hi# (u64-shl (u64-shr raw# 40) 40))
             (sidx# (fx+ ,o7 s#))
-            (nu# (u64-and (u64-shr (u64 (i64-vec-ref ,tab sidx#)) 40) 1023))
-            (n# (if (fixnump nu#) nu# 1))
-            (w# (u64- (u64 (i64-clz n#)) (u64 ,lgsub)))
-            (b# (u64- (u64-shl (u64 n#) w#) (u64 ,size)))
+            (sc0# (u64 (i64-vec-ref ,tab sidx#)))
+            (nu# (u64-and (u64-shr sc0# 40) 1023))
+            (w# (u64- (u64 (i64-clz nu#)) (u64 ,lgsub)))
+            (b# (u64- (u64-shl nu# w#) (u64 ,size)))
             (c# (vec-ref ,lut (fxand (fx+ ,lo s#) 127)))
             (ent# (u64-and (u64-or (u64+ (u64 c#) w#) (u64-or (u64-shl w# 5) (u64-shl b# 14))) 1099511627775))
-            (vi# (u64-or ent# hi#))
-            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vi#) vi# 0)))
-            (los# (u64-and (u64 (i64-vec-ref ta# sidx#)) 1099511627775))
-            (vs# (u64-or los# (u64-shl (u64+ nu# 1) 40)))
-            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# sidx# (if (fixnump vs#) vs# 0))))
+            (eqm# (u64-sar (u64- (u64-xor (u64 ,idx) (u64 sidx#)) 1) 63))
+            (lo0# (u64-and sc0# 1099511627775))
+            (los# (u64-xor lo0# (u64-and (u64-xor ent# lo0#) eqm#)))
+            (vi# (u64->i64 (u64-or ent# hi#)))
+            (vs# (u64->i64 (u64-or los# (u64-shl (u64+ nu# 1) 40))))
+            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx vi#))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# sidx# vs#)))
        ,body))
 
   ;; 4x-unrolled PWF leaf LL/ML transition decorator with in-place bit-40 cursors (single !i64-vec return, 0 allocs).
@@ -622,24 +653,26 @@
            (trans-len-step-ip tab lut idx o7 lo lgsub size t1
              (transitions-len-1280-ip t1 (fx+ pos 1) size lgsub ol)))))))
 
-  ;; Inline single-slot u64 OF transition step storing cursors at bit 50 of tab[512..512+clen) (0 allocs, 0 calls).
+  ;; Inline single-slot u64 OF transition step storing cursors at bit 50 of tab[512..512+clen) (`0` `u64_to_val`, `0` STLF).
   (defmacro trans-off-step-ip (tab idx lgsub size t-out body)
     `(let* ((raw# (u64 (i64-vec-ref ,tab ,idx)))
             (sym0# (u64-and raw# 31))
             (s# (fxand (if (fixnump sym0#) sym0# 0) 31))
             (hi# (u64-shl (u64-shr raw# 50) 50))
             (sidx# (fx+ 512 s#))
-            (nu# (u64-and (u64-shr (u64 (i64-vec-ref ,tab sidx#)) 50) 511))
-            (n# (if (fixnump nu#) nu# 1))
-            (w# (u64- (u64 (i64-clz n#)) (u64 ,lgsub)))
-            (b# (u64- (u64-shl (u64 n#) w#) (u64 ,size)))
+            (sc0# (u64 (i64-vec-ref ,tab sidx#)))
+            (nu# (u64-and (u64-shr sc0# 50) 511))
+            (w# (u64- (u64 (i64-clz nu#)) (u64 ,lgsub)))
+            (b# (u64- (u64-shl nu# w#) (u64 ,size)))
             (su# (u64 s#))
             (ent# (u64-and (u64-or (u64+ su# w#) (u64-or (u64-shl w# 6) (u64-or (u64-shl b# 10) (u64-shl (u64 262144) su#)))) 1125899906842623))
-            (vi# (u64-or ent# hi#))
-            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vi#) vi# 0)))
-            (los# (u64-and (u64 (i64-vec-ref ta# sidx#)) 1125899906842623))
-            (vs# (u64-or los# (u64-shl (u64+ nu# 1) 50)))
-            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# sidx# (if (fixnump vs#) vs# 0))))
+            (eqm# (u64-sar (u64- (u64-xor (u64 ,idx) (u64 sidx#)) 1) 63))
+            (lo0# (u64-and sc0# 1125899906842623))
+            (los# (u64-xor lo0# (u64-and (u64-xor ent# lo0#) eqm#)))
+            (vi# (u64->i64 (u64-or ent# hi#)))
+            (vs# (u64->i64 (u64-or los# (u64-shl (u64+ nu# 1) 50))))
+            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx vi#))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# sidx# vs#)))
        ,body))
 
   ;; 4x-unrolled PWF leaf OF transition decorator with in-place bit-50 cursors (single !i64-vec return, 0 allocs).
@@ -658,62 +691,53 @@
          (trans-off-step-ip tab idx lgsub size t1
            (transitions-off-1280-ip t1 (fx+ pos 1) size lgsub))))))
 
-  ;; Seeds per-symbol FSE state cursors into disjoint top-of-slice scratch tab[cbase..cbase+clen) (0 heap allocs, 0 BCE).
-  (def- seed-cursors-disj ((fscr (&i32-vec 320)) (coff i64) (kind i64) (clen i64) (i i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
-    (if (fx>= i clen)
-      tab
-      (let* ((cbase (cond ((fx= kind 0) 448) ((fx= kind 1) 704) (t 1216)))
-             (c (i32-vec-ref fscr (fxand (fx+ coff i) 255)))
-             (v (if (fx= c -1) 1 (fxand c 1023))))
-        (seed-cursors-disj fscr coff kind clen (fx+ i 1) (i64-vec-set tab (fx+ cbase (fxand i 63)) v)))))
-
-  ;; Disjoint-cursor single-slot u64 LL/ML transition step using tab[cbase+s] (1 load + 1 store per array, 0 STLF stalls).
-  (defmacro trans-len-step-disj (tab lut idx cbase lo lgsub size t-out body)
+  ;; Disjoint-cursor single-slot u64 LL/ML transition step using `tab[cb+s]` (`0` `u64_to_val`, `0` STLF stalls).
+  (defmacro trans-len-step-disj (tab lut idx cb lo lgsub size t-out body)
     `(let* ((sym0# (u64-and (u64 (i64-vec-ref ,tab ,idx)) 63))
             (s# (fxand (if (fixnump sym0#) sym0# 0) 63))
-            (cs# (fx+ ,cbase s#))
+            (cs# (fx+ ,cb s#))
             (nu# (u64-and (u64 (i64-vec-ref ,tab cs#)) 1023))
-            (n# (if (fixnump nu#) nu# 1))
-            (w# (u64- (u64 (i64-clz n#)) (u64 ,lgsub)))
-            (b# (u64- (u64-shl (u64 n#) w#) (u64 ,size)))
+            (w# (u64- (u64 (i64-clz nu#)) (u64 ,lgsub)))
+            (b# (u64- (u64-shl nu# w#) (u64 ,size)))
             (c# (vec-ref ,lut (fxand (fx+ ,lo s#) 127)))
             (vu# (u64-and (u64-or (u64+ (u64 c#) w#) (u64-or (u64-shl w# 5) (u64-shl b# 14))) 1099511627775))
-            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vu#) vu# 0)))
-            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# cs# (fx+ n# 1))))
+            (vi# (u64->i64 vu#))
+            (ni# (u64->i64 (u64+ nu# 1)))
+            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx vi#))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# cs# ni#)))
        ,body))
 
-  ;; 4x-unrolled PWF leaf LL/ML transition decorator with disjoint top-of-slice cursors (oc = off|lut<<10|cbase<<18).
-  (def- transitions-len-1280-disj ((tab (!i64-vec 1280)) (pos i64) (size i64) (lgsub i64) (oc i64)) -> (!i64-vec 1280)
-    (let ((o7 (fxand oc 768))
-          (lo (fxand (fxshr oc 10) 64))
-          (cbase (if (fx= (fxand oc 768) 0) 448 1216)))
+  ;; 4x-unrolled PWF leaf LL/ML transition decorator with hoisted disjoint `cb` (`448` or `1216`).
+  (def- transitions-len-1280-disj ((tab (!i64-vec 1280)) (pos i64) (size i64) (lgsub i64) (ol i64) (cb i64)) -> (!i64-vec 1280)
+    (let ((o7 (fxand ol 768)) (lo (fxand (fxshr ol 10) 64)))
       (cond
-        ((fx>= pos size) tab)
+        ((or (fx>= pos size) (fx< cb 0) (fx> cb 1216)) tab)
         ((fx<= (fx+ pos 4) size)
          (let ((lut (len-code-1280-vec)) (i0 (fx+ o7 (fxand pos 252))))
-           (trans-len-step-disj tab lut i0 cbase lo lgsub size t1
-             (trans-len-step-disj t1 lut (fx+ i0 1) cbase lo lgsub size t2
-               (trans-len-step-disj t2 lut (fx+ i0 2) cbase lo lgsub size t3
-                 (trans-len-step-disj t3 lut (fx+ i0 3) cbase lo lgsub size t4
-                   (transitions-len-1280-disj t4 (fx+ pos 4) size lgsub oc)))))))
+           (trans-len-step-disj tab lut i0 cb lo lgsub size t1
+             (trans-len-step-disj t1 lut (fx+ i0 1) cb lo lgsub size t2
+               (trans-len-step-disj t2 lut (fx+ i0 2) cb lo lgsub size t3
+                 (trans-len-step-disj t3 lut (fx+ i0 3) cb lo lgsub size t4
+                   (transitions-len-1280-disj t4 (fx+ pos 4) size lgsub ol cb)))))))
         (t
          (let ((lut (len-code-1280-vec)) (idx (fx+ o7 (fxand pos 255))))
-           (trans-len-step-disj tab lut idx cbase lo lgsub size t1
-             (transitions-len-1280-disj t1 (fx+ pos 1) size lgsub oc)))))))
+           (trans-len-step-disj tab lut idx cb lo lgsub size t1
+             (transitions-len-1280-disj t1 (fx+ pos 1) size lgsub ol cb)))))))
 
-  ;; Disjoint-cursor single-slot u64 OF transition step using tab[704+s] (size <= 128, 0 STLF stalls, 0 allocs).
+  ;; Disjoint-cursor single-slot u64 OF transition step using `tab[704+s]` (`size <= 128`, `0` STLF stalls, `0` allocs).
   (defmacro trans-off-step-disj (tab idx lgsub size t-out body)
     `(let* ((sym0# (u64-and (u64 (i64-vec-ref ,tab ,idx)) 31))
             (s# (fxand (if (fixnump sym0#) sym0# 0) 31))
             (cs# (fx+ 704 s#))
             (nu# (u64-and (u64 (i64-vec-ref ,tab cs#)) 511))
-            (n# (if (fixnump nu#) nu# 1))
-            (w# (u64- (u64 (i64-clz n#)) (u64 ,lgsub)))
-            (b# (u64- (u64-shl (u64 n#) w#) (u64 ,size)))
+            (w# (u64- (u64 (i64-clz nu#)) (u64 ,lgsub)))
+            (b# (u64- (u64-shl nu# w#) (u64 ,size)))
             (su# (u64 s#))
             (vu# (u64-and (u64-or (u64+ su# w#) (u64-or (u64-shl w# 6) (u64-or (u64-shl b# 10) (u64-shl (u64 262144) su#)))) 1125899906842623))
-            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx (if (fixnump vu#) vu# 0)))
-            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# cs# (fx+ n# 1))))
+            (vi# (u64->i64 vu#))
+            (ni# (u64->i64 (u64+ nu# 1)))
+            ((ta# (!i64-vec 1280)) (i64-vec-set ,tab ,idx vi#))
+            ((,t-out (!i64-vec 1280)) (i64-vec-set ta# cs# ni#)))
        ,body))
 
   ;; 4x-unrolled PWF leaf OF transition decorator using disjoint tab[704..736) cursors for lg <= 7 (0 allocs).
@@ -732,8 +756,8 @@
          (trans-off-step-disj tab idx lgsub size t1
            (transitions-off-1280-disj t1 (fx+ pos 1) size lgsub))))))
 
-  ;; Zero-allocation canonical FSE-1280 builder using disjoint top-of-slice cursors for lg <= 8/7 and bit-packed
-  ;; fallback for max-log tables (0 i32-vec-make 64 allocations across all sequence FSE tables).
+  ;; Zero-allocation canonical FSE-1280 builder using single-pass fused `valid + rare + seed` for disjoint `lg <= 8/7`
+  ;; tables and single-pass `valid + rare` + unboxed bit-packed cursors for max-log fallback tables.
   (def build-into-1280-wksp ((fscr (&i32-vec 320)) (coff i64) (meta i64) (lg i64) (kind i64) (off i64)
                              (dst (!i64-vec 1280))) -> (!i64-vec 1280)
     (let* ((clen (fxand meta 255))
@@ -745,38 +769,46 @@
            (canon (or (and (fx= kind 0) (fx= off 0) (fx<= size 512))
                       (and (fx= kind 1) (fx= off 512) (fx<= size 256))
                       (and (fx= kind 2) (fx= off 768) (fx<= size 512)))))
-      (if (or (not canon) (fx<= size 0) (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt size)
+      (if (or (not canon) (fx<= size 0) (fx< clen 1) (fx> clen max-sym) (fx< rcnt 0) (fx> rcnt clen) (fx> rcnt size)
               (fx< coff 64) (fx> (fx+ coff clen) 256))
         dst
-        (let ((cs (fxor coff (fxor (fxshl clen 8) (fxor (fxshl size 16) (fxshl rcnt 26))))))
-          (if (not (validate-counts-sc fscr cs 0 0 0))
-            dst
-            (let* ((mask (fx- size 1))
-                   (stride (fse-spread-step size))
-                   (top1 (fx- size rcnt))
-                   ((tab (!i64-vec 1280)) (if (fx= rcnt 0) dst (rare-1280-sc fscr (fxor coff (fxshl off 10)) clen 0 mask dst)))
-                   (cfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl stride 16)
-                          (fxor (fxshl mask 26) (fxor (fxshl top1 36) (fxshl off 46)))))))
-                   ((slots (!i64-vec 1280))
-                    (spread-1280-sc fscr 0 (i32-vec-ref fscr (fxand coff 255)) 0 cfg tab))
-                   (cos (fxor coff (fxor (fxshl off 8) (fxshl size 18))))
-                   (lgsub (fx- 63 lg)))
-              (cond
-                ((and (fx= kind 0) (fx<= size 256))
-                 (transitions-len-1280-disj (seed-cursors-disj fscr coff 0 clen 0 slots) 0 size lgsub 0))
-                ((and (fx= kind 1) (fx<= size 128))
-                 (transitions-off-1280-disj (seed-cursors-disj fscr coff 1 clen 0 slots) 0 size lgsub))
-                ((and (fx= kind 2) (fx<= size 256))
-                 (transitions-len-1280-disj (seed-cursors-disj fscr coff 2 clen 0 slots) 0 size lgsub 66304))
-                ((fx= kind 0)
-                 (clear-cursors-1280 (transitions-len-1280-ip (seed-cursors-1280 fscr cos clen 0 40 slots) 0 size lgsub 0)
-                                     0 0 clen 1099511627775))
-                ((fx= kind 1)
-                 (clear-cursors-1280 (transitions-off-1280-ip (seed-cursors-1280 fscr cos clen 0 50 slots) 0 size lgsub)
-                                     512 0 clen 1125899906842623))
-                (t
-                 (clear-cursors-1280 (transitions-len-1280-ip (seed-cursors-1280 fscr cos clen 0 40 slots) 0 size lgsub 66304)
-                                     768 0 clen 1099511627775)))))))))
+        (let* ((mask (fx- size 1))
+               (stride (fse-spread-step size))
+               (top1 (fx- size rcnt))
+               (scfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl stride 16)
+                       (fxor (fxshl mask 26) (fxor (fxshl top1 36) (fxshl off 46)))))))
+               (lgsub (fx- 63 lg))
+               (disj? (or (and (fx= kind 0) (fx<= size 256))
+                          (and (fx= kind 1) (fx<= size 128))
+                          (and (fx= kind 2) (fx<= size 256)))))
+          (if disj?
+            (let* ((cb (cond ((fx= kind 0) 448) ((fx= kind 1) 704) (t 1216)))
+                   (pcfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl size 14)
+                           (fxor (fxshl top1 24) (fxor (fxshl off 34) (fxshl cb 44)))))))
+                   ((t1 (!i64-vec 1280)) (prep-disj-1280 fscr pcfg 0 mask 0 dst)))
+              (if (fx< (i64-vec-ref t1 off) 0)
+                (i64-vec-set t1 off 0)
+                (let (((slots (!i64-vec 1280))
+                       (if (fx= top1 0) t1 (spread-1280-sc fscr 0 (i32-vec-ref fscr (fxand coff 255)) 0 scfg t1))))
+                  (if (fx= kind 1)
+                    (transitions-off-1280-disj slots 0 size lgsub)
+                    (transitions-len-1280-disj slots 0 size lgsub (if (fx= kind 0) 0 66304) cb)))))
+            (let* ((pcfg (fxor coff (fxor (fxshl clen 8) (fxor (fxshl size 14) (fxor (fxshl top1 24) (fxshl off 34))))))
+                   ((t1 (!i64-vec 1280)) (prep-ip-1280 fscr pcfg 0 mask 0 dst)))
+              (if (fx< (i64-vec-ref t1 off) 0)
+                (i64-vec-set t1 off 0)
+                (let* (((slots (!i64-vec 1280)) (spread-1280-sc fscr 0 (i32-vec-ref fscr (fxand coff 255)) 0 scfg t1))
+                       (cos (fxor coff (fxor (fxshl off 8) (fxshl size 18)))))
+                  (cond
+                    ((fx= kind 0)
+                     (clear-cursors-1280 (transitions-len-1280-ip (seed-cursors-1280 fscr cos clen 0 40 slots) 0 size lgsub 0)
+                                         0 0 clen 1099511627775))
+                    ((fx= kind 1)
+                     (clear-cursors-1280 (transitions-off-1280-ip (seed-cursors-1280 fscr cos clen 0 50 slots) 0 size lgsub)
+                                         512 0 clen 1125899906842623))
+                    (t
+                     (clear-cursors-1280 (transitions-len-1280-ip (seed-cursors-1280 fscr cos clen 0 40 slots) 0 size lgsub 66304)
+                                         768 0 clen 1099511627775)))))))))))
 
   ;; Canonical FSE-1280 builder reading pre-validated counts from borrowed fscr[coff..coff+clen) with packed
   ;; meta = (clen | rcnt<<8), eliminating counts-valid-sum? and reserved-top-n and using 100% call-free leaf loops.
