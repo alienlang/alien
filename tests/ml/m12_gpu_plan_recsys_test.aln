@@ -88,8 +88,11 @@
                                        "#include <stdio.h>\n#include \"rt_cuda_plan_ops.h\"\n"
                                        "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n")
                               384))
-         (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                               (cat "-I" pdir) "-Iext/ml" src "-o" bin "-lm") ""))
+         (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
+         (_w2c (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
+         (b (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                       (cat "-I" pdir) "-Iext/ml" src)
+                                 (append (cdr w2c) (list "-o" bin "-lm"))) ""))
          (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
          (r (sh/exec-cmd (list bin) ""))
          (_r (check "run PTX extractor" (fx= 0 (at r 0))))
@@ -1182,9 +1185,11 @@
          (ao (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "ffi,io" "-O2"
                                 "--file" "tests/ml/fixtures/m12_planrun_r16_unit.aln" "--out-obj" obj) ""))
          (_ao (check (cat "build R16 unit alien --out-obj (" tag "): " (at ao 2)) (fx= 0 (at ao 0))))
-         (b (sh/exec-cmd (append cc-argv (list "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                               (cat "-I" pdir) "-Iext/ml" obj "tests/ml/fixtures/m12_planrun_r16_unit.c"
-                                               "-o" bin "-pthread" "-ldl" "-lm"))
+         (w2f (rb/w2-leaf-flags "." pdir))
+         (b (sh/exec-cmd (append cc-argv
+                                 (append (list "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                               (cat "-I" pdir) "-Iext/ml" obj "tests/ml/fixtures/m12_planrun_r16_unit.c")
+                                         (append w2f (list "-o" bin "-pthread" "-ldl" "-lm"))))
                          ""))
          (_b (check (cat "build R16 unit (" tag "): " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0))))
          (scns (list "lt" "replay" "first" "copy" "slots" "pure"))

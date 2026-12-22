@@ -90,7 +90,39 @@ typedef struct {
     char shm_name[64];
     uint8_t pad[RT_DMA_REC_BYTES - 96];
 } RtDmaRec;
-_Static_assert(sizeof(RtDmaRec) == RT_DMA_REC_BYTES, "RtDmaRec size");
+_Static_assert(sizeof(RtDmaRec) == RT_DMA_REC_BYTES && offsetof(RtDmaRec, magic) == 0 &&
+               offsetof(RtDmaRec, rank) == 4 && offsetof(RtDmaRec, ok) == 8 &&
+               offsetof(RtDmaRec, phase) == 12 && offsetof(RtDmaRec, aux0) == 16 &&
+               offsetof(RtDmaRec, aux1) == 24 && offsetof(RtDmaRec, shm_name) == 32, "RtDmaRec layout");
+
+/* Pinned flat structs matching ext/ml/kernels/rt_dist_shm_dma_leaves.aln. */
+typedef struct { int64_t ag_off, ag_len, rs_in_off, rs_in_len, rs_out_off, rs_out_len, ar_ooff, ar_olen; } DmaSetupRanges;
+typedef struct { int64_t w, kind, dtype, op_code, ptr_or, in_bytes, out_bytes, cfg_has_min, cfg_min_bytes; } DmaCollPlanIn;
+typedef struct { int64_t w, in_dt, w_dt, out_dt, res_dt, rows, cols, in_bytes, align_mask; } DmaRmsCheckIn;
+_Static_assert(sizeof(DmaSetupRanges) == 64 && sizeof(DmaCollPlanIn) == 72 && sizeof(DmaRmsCheckIn) == 72, "Dma plan sizes");
+
+#ifndef ALIEN_ML_HAVE_W2H_LEAVES
+#error "rt_dist_shm_dma.h requires -DALIEN_ML_HAVE_W2H_LEAVES and rt_dist_shm_dma_leaves.o"
+#endif
+extern int64_t dma_as_offset(int64_t kind, int64_t a, int64_t b, int64_t c, int64_t d);
+extern int64_t dma_as_validate_ag_rs(int64_t kind, int64_t w, int64_t in_n, int64_t out_n, int64_t alias);
+extern int64_t dma_as_validate_ar_slice(int64_t in_n, int64_t out_n, int64_t has_slice, int64_t off, int64_t snum);
+extern int64_t dma_as_cp_prepare_plan(int64_t w, int64_t kv_b, int64_t dkv_b, uint8_t *out, int64_t on);
+extern int64_t dma_as_shm_name_ok(const uint8_t *nm, int64_t nn, const uint8_t *pfx, int64_t pn);
+extern int64_t dma_as_parse_boot_id(const uint8_t *buf, int64_t bn, uint8_t *out, int64_t on);
+extern int64_t dma_as_parse_env_u64(const uint8_t *s, int64_t sn, int64_t lo, int64_t hi, uint8_t *out, int64_t on);
+extern int64_t dma_as_ar_chunk(int64_t bytes);
+extern int64_t dma_as_cap_chunk_bytes(int64_t cfg_cb, int64_t xfer_b, int64_t max_ch);
+extern int64_t dma_as_cap_zc_nctas(int64_t cfg_ctas, int64_t xfer_b);
+extern int64_t dma_as_pool_part_range(int64_t tot, int64_t part, int64_t parts, uint8_t *out, int64_t on);
+extern int64_t dma_as_ar_slice_range(int64_t len, int64_t rank, int64_t w, uint8_t *out, int64_t on);
+extern int64_t dma_as_setup_ranges(int64_t w, int64_t rank, uint8_t *out, int64_t on);
+extern int64_t dma_as_recs_ok(const uint8_t *all, int64_t an, int64_t w, int64_t magic, int64_t phase);
+extern int64_t dma_as_cp_recs_ok(const uint8_t *all, int64_t an, int64_t w, int64_t kv_st, int64_t dkv_st);
+extern int64_t dma_as_cap_recs_ok(const uint8_t *all, int64_t an, int64_t w, int64_t magic, int64_t phase);
+extern int64_t dma_as_cap_phase1_ok(const uint8_t *all, int64_t an, int64_t w);
+extern int64_t dma_as_cap_coll_route(const uint8_t *in, int64_t inn);
+extern int64_t dma_as_cap_rmsnorm_ok(const uint8_t *in, int64_t inn);
 
 typedef struct {
     uint64_t g0;
@@ -200,58 +232,17 @@ static RtDmaChan g_dma[RT_MAX_DIST_GROUPS];
 
 static inline RtDmaCtl *rt_dma_ctl(RtDmaChan *c) { return (RtDmaCtl *)c->map; }
 
-static inline size_t rt_dma_ag_off(int r, uint64_t slot) {
-    return RT_DMA_CTL_BYTES + ((size_t)r * RT_DMA_AG_DEPTH + (size_t)slot) * RT_DMA_AG_CHUNK;
+static inline size_t rt_dma_ag_off(int r, uint64_t slot) { return (size_t)dma_as_offset(0, r, (int64_t)slot, 0, 0); }
+static inline size_t rt_dma_rs_in_base(const RtDmaChan *c) { return (size_t)dma_as_offset(1, c->W, 0, 0, 0); }
+static inline size_t rt_dma_rs_in_off(const RtDmaChan *c, int o, int wr, uint64_t sl) { return (size_t)dma_as_offset(2, c->W, o, wr, (int64_t)sl); }
+static inline size_t rt_dma_rs_out_off(const RtDmaChan *c, int o, uint64_t sl) { return (size_t)dma_as_offset(3, c->W, o, (int64_t)sl, 0); }
+static inline size_t rt_dma_ar_out_off(const RtDmaChan *c, uint64_t sl) { return (size_t)dma_as_offset(4, c->W, (int64_t)sl, 0, 0); }
+static inline size_t rt_dma_total_bytes(int W) { return (size_t)dma_as_offset(5, W, 0, 0, 0); }
+static inline size_t rt_dma_cp_kv_off(const RtDmaChan *c, int r, int sl) { return (size_t)dma_as_offset(6, (int64_t)c->cp_kv_stride, r, sl, 0); }
+static inline size_t rt_dma_cp_dkv_in_off(const RtDmaChan *c, int dst, int sl) {
+    return (size_t)dma_as_offset(7, c->W, (int64_t)c->cp_kv_stride, (int64_t)c->cp_dkv_stride, (int64_t)dst | ((int64_t)sl << 16));
 }
-
-static inline size_t rt_dma_rs_in_base(const RtDmaChan *c) {
-    return RT_DMA_CTL_BYTES + (size_t)c->W * RT_DMA_AG_DEPTH * RT_DMA_AG_CHUNK;
-}
-
-/* RS input buffer: [owner q][writer r][slot] -> contiguous per owner so AVX-512 reduction is local. */
-static inline size_t rt_dma_rs_in_off(const RtDmaChan *c, int owner, int writer, uint64_t slot) {
-    return rt_dma_rs_in_base(c) +
-           (((size_t)owner * (size_t)c->W + (size_t)writer) * RT_DMA_RS_DEPTH + (size_t)slot) * RT_DMA_RS_CHUNK;
-}
-
-/* RS output buffer: [owner q][slot], exact shard dtype (BF16 or F32, 1x RT_DMA_RS_CHUNK). */
-static inline size_t rt_dma_rs_out_off(const RtDmaChan *c, int owner, uint64_t slot) {
-    size_t in_total = (size_t)c->W * (size_t)c->W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
-    return rt_dma_rs_in_base(c) + in_total +
-           ((size_t)owner * RT_DMA_RS_DEPTH + (size_t)slot) * RT_DMA_RS_CHUNK;
-}
-
-/* Contiguous AR output buffer: [slot] (RT_DMA_RS_CHUNK bytes). Each rank backs its 1/W page-aligned
- * slice of the 1 MiB slot locally (100% NUMA-local for full 1 MiB chunks; sub-1 MiB chunks occupy
- * the contiguous prefix [0, len) so H2D stays a single DMA transfer). */
-static inline size_t rt_dma_ar_out_off(const RtDmaChan *c, uint64_t slot) {
-    size_t in_total = (size_t)c->W * (size_t)c->W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
-    size_t rs_out_total = (size_t)c->W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
-    return rt_dma_rs_in_base(c) + in_total + rs_out_total + (size_t)slot * RT_DMA_RS_CHUNK;
-}
-
-static inline size_t rt_dma_total_bytes(int W) {
-    return RT_DMA_CTL_BYTES
-         + (size_t)W * RT_DMA_AG_DEPTH * RT_DMA_AG_CHUNK
-         + (size_t)W * (size_t)W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK
-         + ((size_t)W + 1u) * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
-}
-
-/* CP SHM layout: [kv: W x 2 x kv_stride][dkv_in: W x 2 x dkv_stride][dkv_acc: W x dkv_stride]. */
-static inline size_t rt_dma_cp_kv_off(const RtDmaChan *c, int r, int slot) {
-    return ((size_t)r * 2u + (size_t)slot) * c->cp_kv_stride;
-}
-
-static inline size_t rt_dma_cp_dkv_in_off(const RtDmaChan *c, int dst, int slot) {
-    size_t kv_tot = (size_t)c->W * 2u * c->cp_kv_stride;
-    return kv_tot + ((size_t)dst * 2u + (size_t)slot) * c->cp_dkv_stride;
-}
-
-static inline size_t rt_dma_cp_dkv_acc_off(const RtDmaChan *c, int owner) {
-    size_t kv_tot = (size_t)c->W * 2u * c->cp_kv_stride;
-    size_t in_tot = (size_t)c->W * 2u * c->cp_dkv_stride;
-    return kv_tot + in_tot + (size_t)owner * c->cp_dkv_stride;
-}
+static inline size_t rt_dma_cp_dkv_acc_off(const RtDmaChan *c, int o) { return (size_t)dma_as_offset(8, c->W, (int64_t)c->cp_kv_stride, (int64_t)c->cp_dkv_stride, o); }
 
 /* Reduces W BF16 or F32 buffers in rank order 0..W-1 in FP32, scales by scale (1.0 = sum, 1/W = mean),
  * and writes exact dtype to dst (matching rt_hr_f2bf & cvt.rn.bf16.f32 bit-for-bit, including subnormals). */
@@ -358,18 +349,8 @@ static bool rt_dma_wait_u64(volatile uint64_t *p, uint64_t want, uint64_t deadli
 
 /* Validates a POSIX SHM object name received from rank 0 ("<prefix><safe chars>", no extra slash or traversal). */
 static bool rt_dma_shm_name_ok(const char *name, const char *prefix) {
-    if (!name || !prefix || name[0] != '/' || name[1] == '\0') return false;
-    size_t plen = strlen(prefix);
-    if (plen == 0 || strncmp(name, prefix, plen) != 0) return false;
-    size_t nlen = strlen(name);
-    if (nlen <= plen || nlen >= 64) return false;
-    for (size_t i = 1; i < nlen; ++i) {
-        unsigned char ch = (unsigned char)name[i];
-        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
-        if (!ok) return false;
-    }
-    return true;
+    if (!name || !prefix) return false;
+    return dma_as_shm_name_ok((const uint8_t *)name, (int64_t)strlen(name), (const uint8_t *)prefix, (int64_t)strlen(prefix)) != 0;
 }
 
 /* Opens an existing SHM object strictly without following symlinks and verifies regular file, UID, mode 0600, and size. */
@@ -395,13 +376,9 @@ static int rt_dma_shm_open_verified(const char *name, const char *prefix, size_t
  * ------------------------------------------------------------------------- */
 
 static void rt_dma_pool_exec_part(const RtDmaPool *p, int part) {
-    int parts = p->n_help + 1;
-    size_t tot = p->n_elems;
-    size_t lo = (part == 0) ? 0u : (((tot * (size_t)part / (size_t)parts) + 63u) & ~(size_t)63u);
-    size_t hi = (part + 1 == parts) ? tot : (((tot * (size_t)(part + 1) / (size_t)parts) + 63u) & ~(size_t)63u);
-    if (lo > tot) lo = tot;
-    if (hi > tot) hi = tot;
-    if (hi <= lo) return;
+    uint64_t rng[2] = {0, 0};
+    if (dma_as_pool_part_range((int64_t)p->n_elems, (int64_t)part, (int64_t)(p->n_help + 1), (uint8_t *)rng, 16) <= 0) return;
+    size_t lo = (size_t)rng[0], hi = (size_t)rng[1];
     if (p->mode == 0) {
         size_t esz = p->bf16 ? 2u : 4u;
         const uint8_t *ps[RT_DMA_MAX_W];
@@ -559,11 +536,8 @@ static bool rt_dma_allgather_rec(RtState *st, RtDistGroup *pg, RtDmaChan *c, con
 }
 
 static bool rt_dma_all_ok(const RtDmaChan *c, int W, uint32_t magic, uint32_t phase) {
-    const RtDmaRec *all = (const RtDmaRec *)((const uint8_t *)c->stage + RT_DMA_REC_BYTES * (size_t)(W + 1));
-    for (int j = 0; j < W; ++j) {
-        if (all[j].magic != magic || all[j].rank != j || all[j].phase != phase || !all[j].ok) return false;
-    }
-    return true;
+    const uint8_t *all = (const uint8_t *)c->stage + RT_DMA_REC_BYTES * (size_t)(W + 1);
+    return dma_as_recs_ok(all, (int64_t)((size_t)W * RT_DMA_REC_BYTES), (int64_t)W, (int64_t)magic, (int64_t)phase) != 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -626,20 +600,11 @@ static void *rt_dma_rs_worker(void *arg) {
                 }
                 if (ok) __atomic_store_n(&ctl->rs_go_up[c->rank], g + RT_DMA_RS_DEPTH, __ATOMIC_RELEASE);
             } else {
-                size_t b0 = 0, b1 = 0;
-                if (len >= (size_t)c->W * 64u) {
-                    size_t u64s = len / 64u;
-                    b0 = (u64s * (size_t)c->rank / (size_t)c->W) * 64u;
-                    b1 = (c->rank + 1 == c->W) ? len : (u64s * (size_t)(c->rank + 1) / (size_t)c->W) * 64u;
-                } else {
-                    size_t u16s = len / 16u;
-                    b0 = (u16s * (size_t)c->rank / (size_t)c->W) * 16u;
-                    b1 = (c->rank + 1 == c->W) ? len : (u16s * (size_t)(c->rank + 1) / (size_t)c->W) * 16u;
-                }
-                if (b1 > b0) {
+                uint64_t sl[2] = {0, 0};
+                if (dma_as_ar_slice_range((int64_t)len, (int64_t)c->rank, (int64_t)c->W, (uint8_t *)sl, 16) > 0) {
+                    size_t b0 = (size_t)sl[0], b1 = (size_t)sl[1];
                     const uint8_t *srcs[RT_DMA_MAX_W];
                     for (int q = 0; q < c->W; ++q) srcs[q] = c->map + rt_dma_rs_in_off(c, q, q, slot) + b0;
-                    /* Write this rank's 1/W slice into the contiguous ar_out[slot] buffer (100% NUMA-local at 1 MiB). */
                     uint8_t *out_p = c->map + rt_dma_ar_out_off(c, slot) + b0;
                     float scale = (job.ar_mode == 2) ? (1.0f / (float)c->W) : 1.0f;
                     rt_dma_pool_reduce(&c->rs_pool, srcs, c->W, out_p, (b1 - b0) / esz, job.bf16, scale);
@@ -984,23 +949,15 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
         snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
         int fd = rt_dma_shm_open_verified(name, "/alien-dma-", c->bytes);
         if (fd >= 0) {
-            {
-                size_t ag_off = rt_dma_ag_off(c->rank, 0);
-                size_t ag_len = (size_t)RT_DMA_AG_DEPTH * RT_DMA_AG_CHUNK;
-                size_t rs_in_off = rt_dma_rs_in_off(c, c->rank, 0, 0);
-                size_t rs_in_len = (size_t)c->W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
-                size_t rs_out_off = rt_dma_rs_out_off(c, c->rank, 0);
-                size_t rs_out_len = (size_t)RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
-                size_t ar_sh = (RT_DMA_RS_CHUNK / (size_t)c->W) & ~(size_t)4095u;
-                size_t ar_ooff = (size_t)c->rank * ar_sh;
-                size_t ar_olen = (c->rank + 1 == c->W) ? (RT_DMA_RS_CHUNK - ar_ooff) : ar_sh;
+            DmaSetupRanges sr;
+            if (dma_as_setup_ranges((int64_t)c->W, (int64_t)c->rank, (uint8_t *)&sr, (int64_t)sizeof(sr)) == 0) {
                 rt_hr_numa_place(NULL, 0, c->node);
                 rt_hr_numa_mempolicy(c->node);
-                bool aok = rt_posix_fallocate(fd, (off_t)ag_off, (off_t)ag_len) == 0 &&
-                           rt_posix_fallocate(fd, (off_t)rs_in_off, (off_t)rs_in_len) == 0 &&
-                           rt_posix_fallocate(fd, (off_t)rs_out_off, (off_t)rs_out_len) == 0;
+                bool aok = rt_posix_fallocate(fd, (off_t)sr.ag_off, (off_t)sr.ag_len) == 0 &&
+                           rt_posix_fallocate(fd, (off_t)sr.rs_in_off, (off_t)sr.rs_in_len) == 0 &&
+                           rt_posix_fallocate(fd, (off_t)sr.rs_out_off, (off_t)sr.rs_out_len) == 0;
                 for (unsigned j = 0; aok && j < RT_DMA_RS_DEPTH; ++j) {
-                    aok = rt_posix_fallocate(fd, (off_t)(rt_dma_ar_out_off(c, j) + ar_ooff), (off_t)ar_olen) == 0;
+                    aok = rt_posix_fallocate(fd, (off_t)(rt_dma_ar_out_off(c, j) + (size_t)sr.ar_ooff), (off_t)sr.ar_olen) == 0;
                 }
                 rt_hr_numa_mempolicy(-1);
                 if (aok) {
@@ -1008,11 +965,11 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
                     if (m != MAP_FAILED) {
                         c->map = (uint8_t *)m;
                         if (pg->rank == 0) memset(c->map, 0, RT_DMA_CTL_BYTES);
-                        memset(c->map + ag_off, 0, ag_len);
-                        memset(c->map + rs_in_off, 0, rs_in_len);
-                        memset(c->map + rs_out_off, 0, rs_out_len);
+                        memset(c->map + sr.ag_off, 0, (size_t)sr.ag_len);
+                        memset(c->map + sr.rs_in_off, 0, (size_t)sr.rs_in_len);
+                        memset(c->map + sr.rs_out_off, 0, (size_t)sr.rs_out_len);
                         for (unsigned j = 0; j < RT_DMA_RS_DEPTH; ++j) {
-                            memset(c->map + rt_dma_ar_out_off(c, j) + ar_ooff, 0, ar_olen);
+                            memset(c->map + rt_dma_ar_out_off(c, j) + (size_t)sr.ar_ooff, 0, (size_t)sr.ar_olen);
                         }
                         falloc_ok = true;
                     }
@@ -1161,8 +1118,8 @@ static bool rt_dma_ag_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "SHM_DMA_AG_ASYNC: stale or non-CUDA handle");
     if (!rt_fsdp_check_dtype(s_in, s_out, errcode, errbuf, errsz)) return false;
     int W = pg->world_size;
-    int64_t expected_out = 0;
-    if (W <= 0 || __builtin_mul_overflow(s_in->numel, (int64_t)W, &expected_out) || s_out->numel != expected_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_AG_ASYNC: out.numel must equal in.numel * W");
+    if (dma_as_validate_ag_rs(0, W, s_in->numel, s_out->numel, 0) != 0)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_AG_ASYNC: out.numel must equal in.numel * W");
     if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_AG_ASYNC: requires active NCCL process group");
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
@@ -1261,8 +1218,9 @@ static bool rt_dma_rs_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
     if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "SHM_DMA_RS_ASYNC: stale or non-CUDA handle");
     if (!rt_fsdp_check_dtype(s_in, s_out, errcode, errbuf, errsz)) return false;
     int W = pg->world_size;
-    if (W <= 0 || (s_in->numel % (int64_t)W) != 0 || s_out->numel != (s_in->numel / (int64_t)W)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_RS_ASYNC: in.numel must be divisible by W, out.numel == in.numel/W");
-    if (s_in == s_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_RS_ASYNC: input and output must not alias");
+    int64_t vr = dma_as_validate_ag_rs(1, W, s_in->numel, s_out->numel, s_in == s_out ? 1 : 0);
+    if (vr == -1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_RS_ASYNC: in.numel must be divisible by W, out.numel == in.numel/W");
+    if (vr == -2) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_RS_ASYNC: input and output must not alias");
     if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_RS_ASYNC: requires active NCCL process group");
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
@@ -1361,12 +1319,7 @@ static bool rt_dma_rs_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
  *     deterministic rank-order 0..W-1 FP32 AVX-512 reduction, and clean NCCL fallback.
  * ------------------------------------------------------------------------- */
 
-static size_t rt_dma_ar_chunk(size_t bytes) {
-    if (bytes <= (512u << 10)) return 128u << 10;
-    if (bytes <= (4u << 20)) return 256u << 10;
-    if (bytes <= (16u << 20)) return 512u << 10;
-    return RT_DMA_RS_CHUNK;
-}
+static size_t rt_dma_ar_chunk(size_t bytes) { return (size_t)dma_as_ar_chunk((int64_t)bytes); }
 
 static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_h,
                             const char *op_str, bool has_slice, int64_t elem_off, int64_t slice_numel,
@@ -1392,14 +1345,10 @@ static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
         return false;
     }
-    if (!has_slice) {
-        if (s_in->numel != s_out->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_AR_ASYNC: in/out numel mismatch");
-        elem_off = 0;
-        slice_numel = s_in->numel;
-    }
-    if (elem_off < 0 || slice_numel < 0 || elem_off > s_in->numel || slice_numel > s_in->numel - elem_off ||
-        elem_off > s_out->numel || slice_numel > s_out->numel - elem_off)
-        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_AR_ASYNC: slice range out of bounds");
+    int64_t sr_rc = dma_as_validate_ar_slice(s_in->numel, s_out->numel, has_slice ? 1 : 0, elem_off, slice_numel);
+    if (sr_rc == -1) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_AR_ASYNC: in/out numel mismatch");
+    if (sr_rc == -2) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_AR_ASYNC: slice range out of bounds");
+    if (!has_slice) { elem_off = 0; slice_numel = s_in->numel; }
     size_t esz = (s_in->dtype == DT_BF16) ? 2u : 4u;
     size_t byte_off = (size_t)elem_off * esz;
     size_t bytes = (size_t)slice_numel * esz;
@@ -1517,18 +1466,11 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     if (!rt_dma_ensure_chan(st, pg, &c, errcode, errbuf, errsz)) return false;
     if (!c) return true;
 
-    if (kv_bytes > SIZE_MAX - 4095u || dkv_bytes > SIZE_MAX - 4095u) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_CP_PREPARE: byte size overflow");
-    size_t kv_st = (kv_bytes + 4095u) & ~(size_t)4095u;
-    size_t dkv_st = (dkv_bytes + 4095u) & ~(size_t)4095u;
-    if (kv_st < 4096u) kv_st = 4096u;
-    if (dkv_st < 4096u) dkv_st = 4096u;
-    size_t W = (size_t)c->W;
-    size_t kv_tot = 0, dkv_tot = 0, total = 0;
-    if (__builtin_mul_overflow(W * 2u, kv_st, &kv_tot) ||
-        __builtin_mul_overflow(W * 3u, dkv_st, &dkv_tot) ||
-        __builtin_add_overflow(kv_tot, dkv_tot, &total) ||
-        total > (1ull << 36) || total > (size_t)INT64_MAX)
+    uint64_t cp_plan[3] = {0, 0, 0};
+    if (dma_as_cp_prepare_plan((int64_t)c->W, (int64_t)kv_bytes, (int64_t)dkv_bytes, (uint8_t *)cp_plan, 24) != 0)
         return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_CP_PREPARE: total SHM size overflow");
+    size_t kv_st = (size_t)cp_plan[0], dkv_st = (size_t)cp_plan[1], total = (size_t)cp_plan[2];
+    size_t W = (size_t)c->W;
     if (atomic_load_explicit(&c->cp_fault, memory_order_acquire)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "SHM_CP_PREPARE: channel faulted on prior collective");
     if (c->cp_state == RT_DMA_READY && c->cp_kv_stride >= kv_st && c->cp_dkv_stride >= dkv_st) {
         *ready_out = 1;
@@ -1564,10 +1506,7 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
         return false;
     }
     const RtDmaRec *all = (const RtDmaRec *)((const uint8_t *)c->stage + RT_DMA_REC_BYTES * (W + 1));
-    bool ok1 = rt_dma_all_ok(c, c->W, RT_DMA_CP_MAGIC, 1);
-    for (int j = 0; ok1 && j < c->W; ++j) {
-        if (all[j].aux0 != kv_st || all[j].aux1 != dkv_st) ok1 = false;
-    }
+    bool ok1 = dma_as_cp_recs_ok((const uint8_t *)all, (int64_t)(W * RT_DMA_REC_BYTES), (int64_t)c->W, (int64_t)kv_st, (int64_t)dkv_st) != 0;
     bool falloc_ok = false;
     if (ok1) {
         char name[64];
@@ -2085,7 +2024,12 @@ typedef struct {
     char shm_name[64];
     uint8_t pad[RT_DMA_REC_BYTES - 152];
 } RtDmaCapRec;
-_Static_assert(sizeof(RtDmaCapRec) == RT_DMA_REC_BYTES, "RtDmaCapRec size");
+_Static_assert(sizeof(RtDmaCapRec) == RT_DMA_REC_BYTES && offsetof(RtDmaCapRec, eligible_local) == 16 &&
+               offsetof(RtDmaCapRec, force_local) == 20 && offsetof(RtDmaCapRec, zc_ctas) == 24 &&
+               offsetof(RtDmaCapRec, p2p_direct_mask) == 28 && offsetof(RtDmaCapRec, boot_id_lo) == 32 &&
+               offsetof(RtDmaCapRec, gpu_uuid_lo) == 48 && offsetof(RtDmaCapRec, pci_bdf) == 64 &&
+               offsetof(RtDmaCapRec, chunk_kb) == 72 && offsetof(RtDmaCapRec, min_bytes) == 80 &&
+               offsetof(RtDmaCapRec, shm_name) == 88, "RtDmaCapRec layout");
 
 typedef struct {
     int state;
@@ -2130,34 +2074,16 @@ static _Atomic uint64_t g_dma_cap_gen_seq = 0;
 
 static inline RtDmaCapCtl *rt_dma_cap_ctl(RtDmaCap *c) { return (RtDmaCapCtl *)c->map; }
 
-static inline size_t rt_dma_cap_slot_off(int r, uint32_t slot) {
-    return RT_DMA_CAP_CTL_BYTES + ((size_t)r * RT_DMA_CAP_DEPTH + (size_t)slot) * RT_DMA_CAP_CHUNK;
-}
-
-static inline size_t rt_dma_cap_zc_base(int W) {
-    return RT_DMA_CAP_CTL_BYTES + (size_t)W * RT_DMA_CAP_DEPTH * RT_DMA_CAP_CHUNK;
-}
-
-static inline size_t rt_dma_cap_zc_off(int W, int r, uint32_t ps) {
-    return rt_dma_cap_zc_base(W) + ((size_t)r * 2u + (size_t)ps) * RT_DMA_ZC_MAX;
-}
-
-static inline size_t rt_dma_cap_total_bytes(int W) {
-    return rt_dma_cap_zc_base(W) + (size_t)W * 2u * RT_DMA_ZC_MAX;
-}
+static inline size_t rt_dma_cap_slot_off(int r, uint32_t sl) { return (size_t)dma_as_offset(9, r, (int64_t)sl, 0, 0); }
+static inline size_t rt_dma_cap_zc_base(int W) { return (size_t)dma_as_offset(10, W, 0, 0, 0); }
+static inline size_t rt_dma_cap_zc_off(int W, int r, uint32_t ps) { return (size_t)dma_as_offset(11, W, r, (int64_t)ps, 0); }
+static inline size_t rt_dma_cap_total_bytes(int W) { return (size_t)dma_as_offset(12, W, 0, 0, 0); }
 
 /* Pure-Alien PTX emitted into build-time overlay rt_dist_shm_dma_ptx.h
  * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_dist_shm_dma*.aln). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_dist_shm_dma_ptx.h"
 #endif
-
-static int rt_dma_hex_val(char ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-    return -1;
-}
 
 /* Parses /proc/sys/kernel/random/boot_id into 128 raw bits (fail-closed: returns false on read/parse error or all-zero). */
 static bool rt_dma_cap_read_boot_id(uint64_t *lo_out, uint64_t *hi_out) {
@@ -2169,24 +2095,10 @@ static bool rt_dma_cap_read_boot_id(uint64_t *lo_out, uint64_t *hi_out) {
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
     if (n <= 0) return false;
-    buf[n] = '\0';
-    uint8_t raw[16];
-    int nib = 0;
-    for (ssize_t i = 0; i < n && nib < 32; ++i) {
-        if (buf[i] == '-' || buf[i] == '\n' || buf[i] == '\r' || buf[i] == ' ') continue;
-        int v = rt_dma_hex_val(buf[i]);
-        if (v < 0) return false;
-        if ((nib & 1) == 0) raw[nib >> 1] = (uint8_t)(v << 4);
-        else raw[nib >> 1] |= (uint8_t)v;
-        nib++;
-    }
-    if (nib != 32) return false;
-    uint64_t lo = 0ull, hi = 0ull;
-    memcpy(&lo, raw, 8);
-    memcpy(&hi, raw + 8, 8);
-    if (lo == 0ull && hi == 0ull) return false;
-    *lo_out = lo;
-    *hi_out = hi;
+    uint64_t pair[2] = {0, 0};
+    if (!dma_as_parse_boot_id((const uint8_t *)buf, (int64_t)n, (uint8_t *)pair, 16)) return false;
+    *lo_out = pair[0];
+    *hi_out = pair[1];
     return true;
 }
 
@@ -2395,11 +2307,8 @@ static bool rt_dma_cap_allgather_rec(RtState *st, RtDistGroup *pg, CUdeviceptr s
 }
 
 static bool rt_dma_cap_recs_ok(const void *stage, int W, uint32_t magic, uint32_t phase) {
-    const RtDmaCapRec *all = (const RtDmaCapRec *)((const uint8_t *)stage + RT_DMA_REC_BYTES * (size_t)(W + 1));
-    for (int j = 0; j < W; ++j) {
-        if (all[j].magic != magic || all[j].rank != j || all[j].phase != phase || !all[j].ok) return false;
-    }
-    return true;
+    const uint8_t *all = (const uint8_t *)stage + RT_DMA_REC_BYTES * (size_t)(W + 1);
+    return dma_as_cap_recs_ok(all, (int64_t)((size_t)W * RT_DMA_REC_BYTES), (int64_t)W, (int64_t)magic, (int64_t)phase) != 0;
 }
 
 static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
@@ -2435,47 +2344,17 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
     const char *force_dma = getenv("ALIEN_ML_SHM_DMA_FORCE");
     bool force = (force_dma && strcmp(force_dma, "1") == 0);
 
-    uint64_t cfg_chunk_kb = 0u; /* 0 = auto heuristic */
-    bool chunk_ok = true;
+    uint64_t cfg_chunk_kb = 0u, cfg_ctas64 = RT_DMA_ZC_MAX_CTAS, cfg_min_b = UINT64_MAX;
     const char *env_kb = getenv("ALIEN_ML_SHM_DMA_CHUNK_KB");
-    if (env_kb && *env_kb) {
-        char *end = NULL;
-        errno = 0;
-        long long kb = strtoll(env_kb, &end, 10);
-        if (errno == 0 && end != env_kb && *end == '\0' && kb > 0 && kb <= (long long)(RT_DMA_CAP_CHUNK >> 10)) {
-            cfg_chunk_kb = (uint64_t)kb;
-        } else {
-            chunk_ok = false;
-        }
-    }
-
-    uint32_t cfg_zc_ctas = RT_DMA_ZC_MAX_CTAS;
-    bool ctas_ok = true;
+    bool chunk_ok = !(env_kb && *env_kb) ||
+                    dma_as_parse_env_u64((const uint8_t *)env_kb, (int64_t)strlen(env_kb), 1, (int64_t)(RT_DMA_CAP_CHUNK >> 10), (uint8_t *)&cfg_chunk_kb, 8) != 0;
     const char *env_c = getenv("ALIEN_ML_SHM_DMA_ZC_CTAS");
-    if (env_c && *env_c) {
-        char *end = NULL;
-        errno = 0;
-        long v = strtol(env_c, &end, 10);
-        if (errno == 0 && end != env_c && *end == '\0' && v >= 1 && v <= (long)RT_DMA_ZC_MAX_CTAS) {
-            cfg_zc_ctas = (uint32_t)v;
-        } else {
-            ctas_ok = false;
-        }
-    }
-
-    uint64_t cfg_min_b = UINT64_MAX; /* UINT64_MAX = default heuristic */
-    bool min_ok = true;
+    bool ctas_ok = !(env_c && *env_c) ||
+                   dma_as_parse_env_u64((const uint8_t *)env_c, (int64_t)strlen(env_c), 1, (int64_t)RT_DMA_ZC_MAX_CTAS, (uint8_t *)&cfg_ctas64, 8) != 0;
+    uint32_t cfg_zc_ctas = (uint32_t)cfg_ctas64;
     const char *env_min = getenv("ALIEN_ML_SHM_DMA_MIN_BYTES");
-    if (env_min && *env_min) {
-        char *end = NULL;
-        errno = 0;
-        unsigned long long v = strtoull(env_min, &end, 10);
-        if (errno == 0 && end != env_min && *end == '\0' && v < (unsigned long long)UINT64_MAX) {
-            cfg_min_b = (uint64_t)v;
-        } else {
-            min_ok = false;
-        }
-    }
+    bool min_ok = !(env_min && *env_min) ||
+                  dma_as_parse_env_u64((const uint8_t *)env_min, (int64_t)strlen(env_min), 0, -2, (uint8_t *)&cfg_min_b, 8) != 0;
 
     int sm_maj = 0, pci_dom = -1, pci_bus = -1, pci_dev = -1;
     bool sm_ok = (st->cu.cuDeviceGetAttribute &&
@@ -2580,26 +2459,7 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
     }
 
     const RtDmaCapRec *all = (const RtDmaCapRec *)((const uint8_t *)stage + RT_DMA_REC_BYTES * (W + 1));
-    bool ok1 = rt_dma_cap_recs_ok(stage, c->W, RT_DMA_CAP_MAGIC, 1);
-    /* Fail-closed collective negotiation: boot_id non-zero & identical, every rank eligible,
-     * identical geometry (chunk_kb, zc_ctas, min_bytes, force_local), and pairwise distinct physical GPUs (UUID + PCI BDF). */
-    if (ok1 && (all[0].boot_id_lo == 0ull && all[0].boot_id_hi == 0ull)) ok1 = false;
-    for (int p = 0; ok1 && p < c->W; ++p) {
-        if (all[p].eligible_local != 1u ||
-            all[p].boot_id_lo != all[0].boot_id_lo || all[p].boot_id_hi != all[0].boot_id_hi ||
-            all[p].chunk_kb != all[0].chunk_kb || all[p].zc_ctas != all[0].zc_ctas ||
-            all[p].min_bytes != all[0].min_bytes || all[p].force_local != all[0].force_local ||
-            all[p].pci_bdf == 0ull ||
-            (all[p].gpu_uuid_lo == 0ull && all[p].gpu_uuid_hi == 0ull)) {
-            ok1 = false;
-        }
-        for (int q = p + 1; ok1 && q < c->W; ++q) {
-            if ((all[p].gpu_uuid_lo == all[q].gpu_uuid_lo && all[p].gpu_uuid_hi == all[q].gpu_uuid_hi) ||
-                all[p].pci_bdf == all[q].pci_bdf) {
-                ok1 = false;
-            }
-        }
-    }
+    bool ok1 = dma_as_cap_phase1_ok((const uint8_t *)all, (int64_t)(W * RT_DMA_REC_BYTES), (int64_t)c->W) != 0;
     if (!ok1) {
         (void)st->cu.cuMemFree_v2(scratch);
         free(stage);
@@ -2772,23 +2632,7 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
 }
 
 static size_t rt_dma_cap_chunk_bytes(const RtDmaCap *c, size_t xfer_bytes, size_t max_chunk) {
-    size_t ch = max_chunk;
-    if (c->cfg_chunk_bytes > 0u) {
-        ch = c->cfg_chunk_bytes;
-    } else if (xfer_bytes <= (1u << 20)) {
-        ch = (xfer_bytes + 3u) / 4u;
-    } else if (xfer_bytes <= (16u << 20)) {
-        ch = (1u << 20);
-    } else {
-        ch = (2u << 20);
-    }
-    /* Align to 64 KiB (or 16 B when xfer_bytes is smaller) and clamp to [64 KiB, max_chunk]. */
-    if (ch > (64u << 10)) ch = (ch + (64u << 10) - 1u) & ~(size_t)((64u << 10) - 1u);
-    else ch = (ch + 15u) & ~(size_t)15u;
-    if (ch < (64u << 10) && xfer_bytes >= (64u << 10)) ch = (64u << 10);
-    if (ch > max_chunk) ch = max_chunk;
-    if (ch == 0) ch = 16u;
-    return ch;
+    return (size_t)dma_as_cap_chunk_bytes((int64_t)c->cfg_chunk_bytes, (int64_t)xfer_bytes, (int64_t)max_chunk);
 }
 
 static bool rt_dma_cap_fork(CudaApi *cu, RtDmaCap *c, CUstream stream) {
@@ -2806,13 +2650,7 @@ static bool rt_dma_cap_fork(CudaApi *cu, RtDmaCap *c, CUstream stream) {
 
 /* Rank-invariant adaptive CTA count (1..16, clamped to collectively agreed cfg_zc_ctas). */
 static unsigned int rt_dma_cap_zc_nctas(const RtDmaCap *c, size_t xfer_b) {
-    unsigned int n = 16u;
-    if (xfer_b <= (16u << 10)) n = 2u;
-    else if (xfer_b <= (64u << 10)) n = 4u;
-    else if (xfer_b <= (256u << 10)) n = 8u;
-    if (n > c->cfg_zc_ctas) n = c->cfg_zc_ctas;
-    if (n < 1u) n = 1u;
-    return n;
+    return (unsigned int)dma_as_cap_zc_nctas((int64_t)c->cfg_zc_ctas, (int64_t)xfer_b);
 }
 
 static bool rt_dma_cap_launch_zc_ag(RtState *st, RtDmaCap *c, CUdeviceptr in_ptr, CUdeviceptr out_ptr,
@@ -3141,27 +2979,12 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
     }
     if (c->state != RT_DMA_READY || c->gen != close_gen) return 0;
 
-    if (in->dtype != DT_BF16 && in->dtype != DT_F32) return 0;
-    if ((kind == 1 || kind == 3) && (op_code < 0 || op_code > 2)) return 0;
-    if (((in->dev_ptr | out->dev_ptr) & 15u) != 0u) return 0;
-
     int W = pg->world_size;
-    size_t total_b = (kind == 2) ? out->nbytes : in->nbytes;
-    size_t min_b = c->cfg_has_min_bytes ? c->cfg_min_bytes : ((kind == 1) ? ((512u << 10) + 1u) : (64u << 10));
-    if (total_b < min_b) return 0;
-
+    DmaCollPlanIn pin = { W, kind, (int64_t)in->dtype, op_code, (int64_t)(in->dev_ptr | out->dev_ptr),
+                          (int64_t)in->nbytes, (int64_t)out->nbytes, c->cfg_has_min_bytes ? 1 : 0, (int64_t)c->cfg_min_bytes };
+    int64_t route = dma_as_cap_coll_route((const uint8_t *)&pin, (int64_t)sizeof(pin));
+    if (route == 0) return 0;
     bool bf16 = (in->dtype == DT_BF16);
-    if (kind == 1) {
-        if ((in->nbytes & 15u) != 0u) return 0;
-        if (W >= 3 && ((in->nbytes / (size_t)W) & 15u) != 0u) return 0;
-        if (W >= 3 && (in->nbytes % (size_t)W) != 0u) return 0;
-    } else if (kind == 2) {
-        if ((in->nbytes & 15u) != 0u) return 0;
-    } else if (kind == 3) {
-        if ((out->nbytes & 15u) != 0u) return 0;
-    } else {
-        return 0;
-    }
 
     if (__atomic_load_n(&rt_dma_cap_ctl(c)->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
         if (!st->cu.is_capturing) rt_dist_abort_group(pg);
@@ -3181,34 +3004,20 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
     int64_t tmo_ms = (pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 60000;
     uint64_t tmo_ns = (uint64_t)tmo_ms * 1000000ull;
     bool ok = false;
-    if (kind == 2) {
-        if (in->nbytes <= (512u << 10)) {
-            ok = rt_dma_cap_launch_zc_ag(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, tmo_ns, stream);
-        } else {
-            ok = rt_dma_cap_emit_ag(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, false, tmo_ns, stream);
-        }
-    } else if (kind == 3) {
-        if ((size_t)(W - 1) * out->nbytes <= (768u << 10)) {
-            ok = rt_dma_cap_launch_zc_red(st, c, in->dev_ptr, out->dev_ptr, out->nbytes, bf16, op_code, 1u, tmo_ns, stream);
-        } else {
-            ok = rt_dma_cap_emit_rs(st, c, in->dev_ptr, out->dev_ptr, out->nbytes, bf16, op_code, tmo_ns, stream);
-        }
-    } else if (in->nbytes <= (512u << 10)) {
-        ok = rt_dma_cap_launch_zc_red(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, bf16, op_code, 0u, tmo_ns, stream);
-    } else if (W == 2) {
-        ok = rt_dma_cap_emit_ar2(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, bf16, op_code, tmo_ns, stream);
-    } else {
+    if (route == 1) ok = rt_dma_cap_launch_zc_ag(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, tmo_ns, stream);
+    else if (route == 2) ok = rt_dma_cap_emit_ag(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, false, tmo_ns, stream);
+    else if (route == 3) ok = rt_dma_cap_launch_zc_red(st, c, in->dev_ptr, out->dev_ptr, out->nbytes, bf16, op_code, 1u, tmo_ns, stream);
+    else if (route == 4) ok = rt_dma_cap_emit_rs(st, c, in->dev_ptr, out->dev_ptr, out->nbytes, bf16, op_code, tmo_ns, stream);
+    else if (route == 5) ok = rt_dma_cap_launch_zc_red(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, bf16, op_code, 0u, tmo_ns, stream);
+    else if (route == 6) ok = rt_dma_cap_emit_ar2(st, c, in->dev_ptr, out->dev_ptr, in->nbytes, bf16, op_code, tmo_ns, stream);
+    else {
         size_t sh_b = in->nbytes / (size_t)W;
-        if ((size_t)(W - 1) * sh_b <= (768u << 10)) {
-            ok = rt_dma_cap_launch_zc_red(st, c, in->dev_ptr, out->dev_ptr + (size_t)c->rank * sh_b,
-                                          sh_b, bf16, op_code, 1u, tmo_ns, stream) &&
-                 rt_dma_cap_launch_zc_ag(st, c, out->dev_ptr + (size_t)c->rank * sh_b, out->dev_ptr,
-                                         sh_b, tmo_ns, stream);
+        if (route == 7) {
+            ok = rt_dma_cap_launch_zc_red(st, c, in->dev_ptr, out->dev_ptr + (size_t)c->rank * sh_b, sh_b, bf16, op_code, 1u, tmo_ns, stream) &&
+                 rt_dma_cap_launch_zc_ag(st, c, out->dev_ptr + (size_t)c->rank * sh_b, out->dev_ptr, sh_b, tmo_ns, stream);
         } else {
-            ok = rt_dma_cap_emit_rs(st, c, in->dev_ptr, out->dev_ptr + (size_t)c->rank * sh_b,
-                                    sh_b, bf16, op_code, tmo_ns, stream) &&
-                 rt_dma_cap_emit_ag(st, c, out->dev_ptr + (size_t)c->rank * sh_b, out->dev_ptr,
-                                    sh_b, true, tmo_ns, stream);
+            ok = rt_dma_cap_emit_rs(st, c, in->dev_ptr, out->dev_ptr + (size_t)c->rank * sh_b, sh_b, bf16, op_code, tmo_ns, stream) &&
+                 rt_dma_cap_emit_ag(st, c, out->dev_ptr + (size_t)c->rank * sh_b, out->dev_ptr, sh_b, true, tmo_ns, stream);
         }
     }
     if (!ok) {
@@ -3246,12 +3055,10 @@ static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in,
         if (!rt_dma_cap_setup(st, pg, c, errcode, errbuf, errsz)) return -1;
     }
     if (c->state != RT_DMA_READY || c->gen != close_gen) return 0;
-    if (in->dtype != DT_BF16 || weight->dtype != DT_BF16 || out->dtype != DT_BF16) return 0;
-    if (res && res->dtype != DT_BF16) return 0;
-    if (rows == 0ull || cols < 8ull || (cols & 7ull) != 0ull) return 0;
-    if (in->nbytes > RT_DMA_ZC_MAX) return 0;
-    CUdeviceptr align_mask = in->dev_ptr | weight->dev_ptr | out->dev_ptr | (res ? res->dev_ptr : 0u);
-    if ((align_mask & 15u) != 0u) return 0;
+    DmaRmsCheckIn rin = { pg->world_size, (int64_t)in->dtype, (int64_t)weight->dtype, (int64_t)out->dtype,
+                          res ? (int64_t)res->dtype : -1, (int64_t)rows, (int64_t)cols, (int64_t)in->nbytes,
+                          (int64_t)(in->dev_ptr | weight->dev_ptr | out->dev_ptr | (res ? res->dev_ptr : 0u)) };
+    if (!dma_as_cap_rmsnorm_ok((const uint8_t *)&rin, (int64_t)sizeof(rin))) return 0;
 
     if (__atomic_load_n(&rt_dma_cap_ctl(c)->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
         if (!st->cu.is_capturing) rt_dist_abort_group(pg);

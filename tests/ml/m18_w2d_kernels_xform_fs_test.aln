@@ -505,8 +505,9 @@
     (if (null clang)
       (progn (print "[SKIP] Clang UBSan host-integration check: clang not found") t)
       (let* ((w2g-r (rtbuild/emit-ptx-overlays-into "." tmp "w2g"))
-             (_wg (chk! (cat "build W2G leaves for UBSan host: " (str (cdr w2g-r))) (eq (car w2g-r) 'ok)))
-             (w2g-flags (cdr w2g-r))
+             (w2b1-r (rtbuild/emit-ptx-overlays-into "." tmp "w2b1"))
+             (_wg (chk! (cat "build W2G/W2B1 leaves for UBSan host: " (str (cdr w2g-r))) (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok))))
+             (w2g-flags (append (cdr w2g-r) (cdr w2b1-r)))
              (csrc (sh/path-join tmp "w2d_ubsan.c"))
              (exe (sh/path-join tmp "w2d_ubsan"))
              (_w (write-file csrc (ubsan-harness-src)))
@@ -541,13 +542,15 @@
   (let* ((sdir (sh/path-join tmp "space dir"))
          (_mk (sh/mkdir-p sdir))
          (flags (rtbuild/w2-leaf-flags "." sdir))
-         (objs (pick-dot-o flags nil)))
-    (chk! "space-dir returned 6 leaf .o paths" (fx= (len objs) 6))
+         (objs (pick-dot-o flags nil))
+         (w2b1 (rtbuild/emit-ptx-overlays-into "." tmp "w2b1")))
+    (chk! "space-dir returned 18 leaf .o paths" (fx= (len objs) 18))
     (chk! "space-dir paths preserved intact on disk" (all-objs-exist-with objs "space dir"))
+    (chk! "w2b1 leaves for standalone cpu daemon" (eq (car w2b1) 'ok))
     (let* ((cpu-exe (sh/path-join tmp "alien_ml_rt_plain_cpu"))
-           (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                  "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c"
-                                  "-o" cpu-exe "-pthread" "-ldl" "-lm") ""))
+           (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                          "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                                    (append (cdr w2b1) (list "-o" cpu-exe "-pthread" "-ldl" "-lm"))) ""))
            (_c (chk! (cat "plain-C standalone alien_ml_rt.c build failed: " (at cr 2)) (fx= (at cr 0) 0)))
            (probe (sh/exec-cmd
                     (list "/bin/sh" "-c"

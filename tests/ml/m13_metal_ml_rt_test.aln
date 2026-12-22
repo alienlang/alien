@@ -173,7 +173,9 @@
       (let ((root (sh/path-join dir "darwin_sim")))
         (write-sim-files! root (darwin-sim-files))
         (checked! timer "300" (append (list (str clang) "-O2" "-fsyntax-only" "-I" root "-include" (sh/path-join root "pre.h"))
-                                      (strict-flags) (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES" "ext/ml/alien_ml_rt.c")))
+                                      (strict-flags) (list "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                                                           "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
+                                                           "-DALIEN_ML_HAVE_W2H_LEAVES" "ext/ml/alien_ml_rt.c")))
         (print "[PASS] Darwin portability: alien_ml_rt.c compiles with __APPLE__, no __linux__, no Linux headers (-Werror)")))
     t))
 
