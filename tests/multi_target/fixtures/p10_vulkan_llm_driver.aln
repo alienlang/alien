@@ -1,23 +1,24 @@
 ;;; tests/multi_target/fixtures/p10_vulkan_llm_driver.aln
 ;;; Pure-Alien P10-MT1 Vulkan on-device LLM kernel driver (replaces 651-LOC p10_vulkan_llm_driver.c).
-;;; Links with razor-thin p10_vulkan_shim.c (m13 SPIR-V interpreter + rt_vulkan_* + rt_neon_q4_g32_gemv_f32).
+;;; Links with razor-thin p10_vulkan_shim.c (m13 SPIR-V registry + rt_vulkan_* + rt_neon_q4_g32_gemv_f32) and runs
+;;; the shared Pure-Alien SPIR-V interpreter (tests/ml/fixtures/m13_vulkan_interp.aln, build with
+;;; --lib-dir tests/ml/fixtures).
 
-(extern-c c-spv-kc "p10_spv_kcount" () -> i32)
+(import m13_vulkan_interp :as vi)
+
+(extern-c c-spv-kc "m13vk_kcount" () -> i32)
 (extern-c c-vk-kc "p10_vk_kcount" () -> i32)
-(extern-c c-spv-knm "p10_spv_kname" ((k i32)) -> c-ptr)
-(extern-c c-vk-knm "p10_vk_kname" ((k i32)) -> c-ptr)
+(extern-c c-spv-knm "m13vk_kname" ((k i32)) -> c-ptr)
+(extern-c c-vk-knm "m13vk_vk_kname" ((k i32)) -> c-ptr)
 (extern-c c-spv-lx "p10_spv_klx" ((k i32)) -> u32)
 (extern-c c-spv-ly "p10_spv_kly" ((k i32)) -> u32)
-(extern-c c-spv-nb "p10_spv_knbind" ((k i32)) -> u32)
-(extern-c c-spv-emit "p10_spv_emit" ((k i32)) -> i32)
-(extern-c c-spv-free "p10_spv_free_all" () -> void)
-(extern-c c-spv-words "p10_spv_words" ((k i32)) -> c-ptr)
-(extern-c c-spv-nwords "p10_spv_nwords" ((k i32)) -> u64)
+(extern-c c-spv-nb "m13vk_knbind" ((k i32)) -> u32)
+(extern-c c-spv-emit "m13vk_emit" ((k i32)) -> i32)
+(extern-c c-spv-free "m13vk_free_all" () -> void)
+(extern-c c-spv-words "m13vk_words" ((k i32)) -> c-ptr)
+(extern-c c-spv-nwords "m13vk_nwords" ((k i32)) -> u64)
 (extern-c c-spv-ver "p10_spv_verify_buf" ((w c-ptr) (nw u64)) -> i32)
-(extern-c c-op-shape "p10_spv_op_shape" ((op u32)) -> i32)
-(extern-c c-set-gcap "p10_set_gcap" ((c u32)) -> void)
-(extern-c c-interp "p10_interp"
-  ((k i32) (p0 c-ptr) (s0 u64) (p1 c-ptr) (s1 u64) (p2 c-ptr) (s2 u64) (p3 c-ptr) (s3 u64) (pc c-ptr) (ng u64)) -> i32)
+(extern-c c-op-shape "m13vk_op_shape" ((op u32)) -> i32)
 (extern-c c-neon-q4 "p10_neon_q4" ((a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n u32) (k u32) (gs u32)) -> void)
 (extern-c c-vk-init "p10_vk_init" ((loader c-ptr)) -> i32)
 (extern-c c-vk-null "p10_vk_ctx_is_null" () -> i32)
@@ -41,7 +42,7 @@
    (out c-ptr) (so u64) (dims c-ptr) (sc f64)) -> i32)
 (extern-c c-exp "exp" ((x f64)) -> f64)
 
-;; Mutable state block (64B): [0]=checks [8]=failures [16]=rng [24..48]=max_err[0..2].
+;; Mutable state block (64B): [0]=checks [8]=failures [16]=rng [24..48]=max_err[0..2] [48]=interpreter group cap.
 (def- st-inc-chk ((st int) (ok bool) (msg str)) -> bool (!io !ffi)
   (ffi-write-i64 st 0 (fx+ (ffi-read-i64 st 0) 1))
   (if ok t (progn (ffi-write-i64 st 8 (fx+ (ffi-read-i64 st 8) 1)) (print (cat "[FAIL] " msg)) nil)))
@@ -55,6 +56,10 @@
 (def- rd-u32 ((p int) (i int)) -> i64 !ffi (ffi-read-u32 p (* i 4)))
 (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 (def- finite-p ((x f64)) -> bool (and (f64= x x) (f64< (fabs x) 1e308)))
+
+;; Runs emitted kernel k on the shared interpreter with the workgroup count clamped to the st[48] cap.
+(def- p10-interp ((st int) (k i64) (binds (list any)) (pc int) (ng i64)) -> i64 (!io !ffi)
+  (vi/interp-kernel k binds pc (vi/groups-for ng (ffi-read-i64 st 48)) 1 nil))
 
 ;; Deterministic xorshift64 PRNG stored in st[16..24).
 (def- rd-u64-at ((p int) (off i64)) -> int !ffi (+ (ffi-read-u32 p off) (* (ffi-read-u32 p (fx+ off 4)) 4294967296)))
@@ -291,7 +296,7 @@
     (embed-ref tab ids kind 0 tt dd vv ref)
     (let ((rc (if (fx= bk 0)
                 (progn (wr-u32 pc 0 tt) (wr-u32 pc 1 dd) (wr-u32 pc 2 vv) (wr-u32 pc 3 kind)
-                       (c-interp 8 tab (fx* tvd 4) ids (fx* nidw 4) out (fx* td 4) 0 0 pc (/ (fx+ td 63) 64)))
+                       (p10-interp st 8 (list (cons tab (fx* tvd 4)) (cons ids (fx* nidw 4)) (cons out (fx* td 4))) pc (/ (fx+ td 63) 64)))
                 (let* ((h0 (c-vk-alloc tab (fx* tvd 4))) (h1 (c-vk-alloc ids (fx* nidw 4))) (h2 (c-vk-alloc 0 (fx* td 4)))
                        (s0 (if (and (not (= h0 0)) (not (= h1 0)) (not (= h2 0))) (c-vk-embed 0 h0 h1 h2 tt dd vv kind) -2))
                        (s1 (if (fx= s0 0) (c-vk-down h2 out (fx* td 4)) s0)))
@@ -324,7 +329,7 @@
     (widen-f32 yc ref 0 nn)
     (let ((rc (if (fx= bk 0)
                 (progn (wr-u32 pc 0 nn) (wr-u32 pc 1 kk) (wr-u32 pc 2 gs)
-                       (c-interp 9 a (fx* kk 4) w (fxand (fx+ wb 3) -4) s (fx* ns 4) y (fx* nn 4) pc nn))
+                       (p10-interp st 9 (list (cons a (fx* kk 4)) (cons w (fxand (fx+ wb 3) -4)) (cons s (fx* ns 4)) (cons y (fx* nn 4))) pc nn))
                 (let* ((h0 (c-vk-alloc a (fx* kk 4))) (h1 (c-vk-alloc w wb)) (h2 (c-vk-alloc s (fx* ns 4))) (h3 (c-vk-alloc 0 (fx* nn 4)))
                        (s0 (if (and (not (= h0 0)) (not (= h1 0)) (not (= h2 0)) (not (= h3 0))) (c-vk-q4 0 h0 h1 h2 h3 nn kk gs) -2))
                        (s1 (if (fx= s0 0) (c-vk-down h3 y (fx* nn 4)) s0)))
@@ -434,7 +439,7 @@
                 (progn (wr-u32 pc 0 rows) (wr-u32 pc 1 hh) (wr-u32 pc 2 hkv) (wr-u32 pc 3 (/ hh hkv))
                        (wr-u32 pc 4 sq) (wr-u32 pc 5 sk) (wr-u32 pc 6 cap) (wr-u32 pc 7 dd)
                        (wr-f32 pc 8 sc) (wr-u32 pc 9 (if causal 1 0))
-                       (c-interp 10 qq (fx* qn 4) kk (fx* kvn 4) vv (fx* kvn 4) oo (fx* qn 4) pc rows))
+                       (p10-interp st 10 (list (cons qq (fx* qn 4)) (cons kk (fx* kvn 4)) (cons vv (fx* kvn 4)) (cons oo (fx* qn 4))) pc rows))
                 (let* ((h0 (c-vk-alloc qq (fx* qn 4))) (h1 (c-vk-alloc kk (fx* kvn 4))) (h2 (c-vk-alloc vv (fx* kvn 4))) (h3 (c-vk-alloc 0 (fx* qn 4)))
                        (s0 (if (and (not (= h0 0)) (not (= h1 0)) (not (= h2 0)) (not (= h3 0)))
                              (c-vk-sdpa 0 h0 h1 h2 h3 bb hh hkv sq sk cap dd sc (if causal 1 0)) -2))
@@ -651,15 +656,16 @@
       (let* ((st (ffi-alloc-buf 64))
              (_z (ffi-memset st 0 64))
              (_r (wr-u64-at st 16 14695981039346656037))
+             (_g (ffi-write-i64 st 48 65535))
              (em-ok (emit-all-loop st dump-dir 0 (c-spv-kc) t)))
         (if (not em-ok)
           (let ((fl (ffi-read-i64 st 8)))
             (print (cat "failures=" (str fl))) (ffi-free-buf st 64) 1)
           (progn
             (verifier-mutations st)
-            (c-set-gcap 65535) (kernel-suite st 0)
-            (c-set-gcap 2) (kernel-suite st 0)
-            (c-set-gcap 65535)
+            (ffi-write-i64 st 48 65535) (kernel-suite st 0)
+            (ffi-write-i64 st 48 2) (kernel-suite st 0)
+            (ffi-write-i64 st 48 65535)
             (print (cat "[INFO] interp max_abs_err embed=" (str (ffi-read-f64 st 24))
                         " q4_g32=" (str (ffi-read-f64 st 32)) " sdpa=" (str (ffi-read-f64 st 40))))
             (offline-api st)

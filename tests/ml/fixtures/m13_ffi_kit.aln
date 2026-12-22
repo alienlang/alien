@@ -1,0 +1,80 @@
+;;; tests/ml/fixtures/m13_ffi_kit.aln -- Shared foreign-buffer and IEEE helpers of the Pure-Alien M13 GPU
+;;; drivers (m13_vulkan_driver.aln, m13_metal_full_driver.aln): zeroed f32 / f64 / u32 buffers outside the
+;;; GC heap, binary32 rounding, NaN / Inf predicates, an xorshift64 step and index loops.
+
+(module m13_ffi_kit
+  (export to-i64 f32r fabs fle nan-p inf-p qnan inf buf unbuf rf wf rd wd wu each count-bad cstr rstr xorshift64)
+
+  ;; Narrows a fixnum-valued exact integer to i64 (0 for a BigInt).
+  (def to-i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
+
+  ;; Rounds x to the nearest binary32 value (the result of a C float operation computed in f64).
+  (def f32r ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; IEEE absolute value.
+  (def fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; IEEE a <= b (false when either is NaN).
+  (def fle ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; True when x is a NaN.
+  (def nan-p ((x f64)) -> bool (not (f64= x x)))
+
+  ;; True when x is +-infinity.
+  (def inf-p ((x f64)) -> bool (and (f64= x x) (not (f64= (f64- x x) 0.0))))
+
+  ;; Quiet NaN.
+  (def qnan () -> f64 (f64/ 0.0 0.0))
+
+  ;; Positive infinity.
+  (def inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; Zeroed foreign buffer of n elements of es bytes (at least one element).
+  (def buf ((n i64) (es i64)) -> int !ffi (ffi-alloc-buf (fx* es (if (fx> n 0) n 1))))
+
+  ;; Frees a buffer made by buf.
+  (def unbuf ((p int) (n i64) (es i64)) -> bool !ffi (ffi-free-buf p (fx* es (if (fx> n 0) n 1))) t)
+
+  ;; Reads f32 element i of p widened to f64.
+  (def rf ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* 4 i)))
+
+  ;; Writes x rounded to binary32 into f32 element i of p.
+  (def wf ((p int) (i i64) (x f64)) -> bool !ffi (ffi-write-f32 p (fx* 4 i) x) t)
+
+  ;; Reads f64 element i of p.
+  (def rd ((p int) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* 8 i)))
+
+  ;; Writes f64 element i of p.
+  (def wd ((p int) (i i64) (x f64)) -> bool !ffi (ffi-write-f64 p (fx* 8 i) x) t)
+
+  ;; Writes u32 v (0 .. 2^32-1) into slot i of p.
+  (def wu ((p int) (i i64) (v i64)) -> bool !ffi
+    (ffi-write-i32 p (fx* 4 i) (if (fx>= v 2147483648) (fx- v 4294967296) v)) t)
+
+  ;; Calls f on i = lo .. hi-1.
+  (def each ((lo i64) (hi i64) (f (fn (i64) any (!io !ffi)))) -> bool (!io !ffi)
+    (if (fx>= lo hi) t (progn (f lo) (each (fx+ lo 1) hi f))))
+
+  ;; Counts indices in [i, n) where f returns a diagnostic string, printing the first four.
+  (def count-bad ((i i64) (n i64) (bad i64) (f (fn (i64) any (!io !ffi)))) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      bad
+      (let ((r (f i)))
+        (cond
+          ((null r) (count-bad (fx+ i 1) n bad f))
+          (t (if (fx< bad 4) (print r) nil) (count-bad (fx+ i 1) n (fx+ bad 1) f))))))
+
+  ;; Copies s plus a NUL terminator into a fresh foreign buffer of (len s) + 1 bytes.
+  (def cstr ((s str)) -> int !ffi
+    (let ((p (ffi-alloc-buf (fx+ (len s) 1))))
+      (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) 0)
+      p))
+
+  ;; Reads the C string at p (empty for NULL).
+  (def rstr ((p int)) -> str !ffi (if (= p 0) "" (str (ffi-read-cstr p 4096))))
+
+  ;; One xorshift64 step (<< 13, >> 7, << 17) of the 64-bit state x.
+  (def xorshift64 ((x0 int)) -> int
+    (let* ((x1 (u64-xor x0 (u64-shl x0 13)))
+           (x2 (u64-xor x1 (u64-shr x1 7))))
+      (u64-xor x2 (u64-shl x2 17)))))
