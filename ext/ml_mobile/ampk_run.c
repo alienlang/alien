@@ -34,6 +34,13 @@ void ampk_xxh64_init(ampk_xxh64_state *s) {
     s->memsize = 0u;
 }
 
+static inline void xxh_stripe(ampk_xxh64_state *s, const uint8_t *p) {
+    s->v1 = xxh_round(s->v1, ampk_le64(p));
+    s->v2 = xxh_round(s->v2, ampk_le64(p + 8));
+    s->v3 = xxh_round(s->v3, ampk_le64(p + 16));
+    s->v4 = xxh_round(s->v4, ampk_le64(p + 24));
+}
+
 void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
     if (len == 0u) return;
     s->total += len;
@@ -47,19 +54,13 @@ void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len) {
     if (s->memsize > 0u) {
         size_t fill = 32u - s->memsize;
         AMPK_MEMCPY(s->mem + s->memsize, p, fill);
-        s->v1 = xxh_round(s->v1, ampk_le64(s->mem));
-        s->v2 = xxh_round(s->v2, ampk_le64(s->mem + 8));
-        s->v3 = xxh_round(s->v3, ampk_le64(s->mem + 16));
-        s->v4 = xxh_round(s->v4, ampk_le64(s->mem + 24));
+        xxh_stripe(s, s->mem);
         p += fill;
         rem -= fill;
         s->memsize = 0u;
     }
     while (rem >= 32u) {
-        s->v1 = xxh_round(s->v1, ampk_le64(p));
-        s->v2 = xxh_round(s->v2, ampk_le64(p + 8));
-        s->v3 = xxh_round(s->v3, ampk_le64(p + 16));
-        s->v4 = xxh_round(s->v4, ampk_le64(p + 24));
+        xxh_stripe(s, p);
         p += 32u;
         rem -= 32u;
     }
@@ -176,6 +177,11 @@ static inline int mul48_ok(uint64_t a, uint64_t b, uint64_t *out) {
     return 1;
 }
 
+static int r1_alloc(uint64_t *c, uint64_t sz, uint64_t *out_off) {
+    *out_off = *c;
+    return ampk_add48(*c, sz, c) && ampk_align_up_checked(*c, 64u, c);
+}
+
 /* Populate Section 7.4 budget breakdown from computed 6-region slab layout. */
 static int fill_budget_info(const ampk_open_opts *opts, uint32_t wmode, uint64_t w_sz,
                             uint64_t worker_stack_bytes, const ampk_layout *lay,
@@ -245,39 +251,25 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
 
     /* Region 1: copies of META, TENSORS, PLAN, MEMPLAN, TOKENIZER + rank bitmap + trie + validator workspace. */
     lay->r1_off = lay->r0_size;
-    uint64_t c = 0u, sz = 0u;
-    uint64_t meta_sz = sec_size_of(pi, AMPK_SEC_META);
-    uint64_t ten_sz = sec_size_of(pi, AMPK_SEC_TENSORS);
-    uint64_t plan_sz = sec_size_of(pi, AMPK_SEC_PLAN);
-    uint64_t mp_sz = sec_size_of(pi, AMPK_SEC_MEMPLAN);
-    uint64_t tok_sz = sec_size_of(pi, AMPK_SEC_TOKENIZER);
-    lay->meta_off = c;
-    if (!ampk_add48(c, meta_sz, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    lay->tensors_off = c;
-    if (!ampk_add48(c, ten_sz, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    lay->plan_off = c;
-    if (!ampk_add48(c, plan_sz, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    lay->memplan_off = c;
-    if (!ampk_add48(c, mp_sz, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    lay->tok_off = c;
-    if (!ampk_add48(c, tok_sz, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    uint32_t merges = ampk_meta32(pi, AMPK_M_MERGES);
-    uint32_t sp_bytes = ampk_meta32(pi, AMPK_M_SPECIAL_BYTES);
-    lay->rank_bmp_off = c;
+    uint64_t c = 0u, sz = 0u, tok_sz = sec_size_of(pi, AMPK_SEC_TOKENIZER);
+    uint32_t merges = ampk_meta32(pi, AMPK_M_MERGES), sp_bytes = ampk_meta32(pi, AMPK_M_SPECIAL_BYTES);
     lay->rank_bmp_size = ((uint64_t)merges + 7u) / 8u;
-    if (!ampk_add48(c, lay->rank_bmp_size, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    lay->trie_off = c;
     lay->trie_size = tok_sz > 0u ? (16ull * ((uint64_t)sp_bytes + 1u)) : 0u;
-    if (!ampk_add48(c, lay->trie_size, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    lay->vocab_idx_off = c;
     lay->vocab_idx_size = tok_sz > 0u ? ampk_tok_vocab_idx_bytes(ampk_meta32(pi, AMPK_M_ARCH),
                                                                  ampk_meta32(pi, AMPK_M_VOCAB), merges) : 0u;
-    if (!ampk_add48(c, lay->vocab_idx_size, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
-    lay->plan_work_off = c;
     lay->plan_work_size = (uint64_t)ampk_plan_work_bytes(pi);
-    if (!ampk_add48(c, lay->plan_work_size, &c) || !ampk_align_up_checked(c, 64u, &lay->r1_size)) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "region 1 overflow");
+    if (!r1_alloc(&c, sec_size_of(pi, AMPK_SEC_META), &lay->meta_off) ||
+        !r1_alloc(&c, sec_size_of(pi, AMPK_SEC_TENSORS), &lay->tensors_off) ||
+        !r1_alloc(&c, sec_size_of(pi, AMPK_SEC_PLAN), &lay->plan_off) ||
+        !r1_alloc(&c, sec_size_of(pi, AMPK_SEC_MEMPLAN), &lay->memplan_off) ||
+        !r1_alloc(&c, tok_sz, &lay->tok_off) ||
+        !r1_alloc(&c, lay->rank_bmp_size, &lay->rank_bmp_off) ||
+        !r1_alloc(&c, lay->trie_size, &lay->trie_off) ||
+        !r1_alloc(&c, lay->vocab_idx_size, &lay->vocab_idx_off) ||
+        !r1_alloc(&c, lay->plan_work_size, &lay->plan_work_off)) {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
     }
+    lay->r1_size = c;
 
     /* Region 2: static region (16 KiB aligned, Section 6.3). */
     if (!ampk_add48(lay->r1_off, lay->r1_size, &sz) || !ampk_align_up_checked(sz, 16384u, &lay->r2_off)) {
@@ -420,45 +412,23 @@ uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int
     return UINT32_MAX;
 }
 
-__attribute__((weak, noinline))
-uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t len,
-                                    uint32_t *out_hdr_len, int *out_has_nots) {
-    (void)wm; (void)hist; (void)len;
-    if (out_hdr_len) *out_hdr_len = 0u;
-    if (out_has_nots) *out_has_nots = 0;
-    return UINT32_MAX;
+__attribute__((weak, noinline)) uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *h,
+                                                                    uint32_t l, uint32_t *oh, int *on) {
+    (void)wm; (void)h; (void)l; if (oh) *oh = 0u; if (on) *on = 0; return UINT32_MAX;
 }
-
-__attribute__((weak, noinline))
-int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t cur_len,
-                                const int32_t *add, uint32_t n_add) {
-    (void)wm; (void)hist; (void)cur_len; (void)add; (void)n_add;
-    return 0;
+__attribute__((weak, noinline)) int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *h,
+                                                                uint32_t cl, const int32_t *a, uint32_t na) {
+    (void)wm; (void)h; (void)cl; (void)a; (void)na; return 0;
 }
-
-__attribute__((weak, noinline))
-int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len) {
-    (void)m; (void)total_len;
-    return AMPK_ERR_UNSUPPORTED;
+__attribute__((weak, noinline)) int ampk_exec_logit_rules(ampk_model *m, uint32_t tl) {
+    (void)m; (void)tl; return AMPK_ERR_UNSUPPORTED;
 }
-
-__attribute__((weak, noinline))
-int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n) {
-    (void)m; (void)v; (void)layer; (void)scale; (void)n;
-    return AMPK_ERR_UNSUPPORTED;
+__attribute__((weak, noinline)) int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t l,
+                                                         float sc, uint32_t n) {
+    (void)m; (void)v; (void)l; (void)sc; (void)n; return AMPK_ERR_UNSUPPORTED;
 }
-
-__attribute__((weak, noinline))
-int ampk_exec_audio_encode(ampk_model *m) {
-    (void)m;
-    return AMPK_ERR_UNSUPPORTED;
-}
-
-__attribute__((weak, noinline))
-int ampk_exec_vad_step(ampk_model *m) {
-    (void)m;
-    return AMPK_ERR_UNSUPPORTED;
-}
+__attribute__((weak, noinline)) int ampk_exec_audio_encode(ampk_model *m) { (void)m; return AMPK_ERR_UNSUPPORTED; }
+__attribute__((weak, noinline)) int ampk_exec_vad_step(ampk_model *m) { (void)m; return AMPK_ERR_UNSUPPORTED; }
 #endif
 /* ampk_full_attn (ampk_ops_full_attn.c) deliberately has no weak fallback: only ampk_ops_speech.c and
  * ampk_ops_vision.c reference it, so the text profile links 0 bytes of it, and a build linking either without the
@@ -466,15 +436,24 @@ int ampk_exec_vad_step(ampk_model *m) {
 
 /* ---- Text & Whisper decoder state machine (Section 7.2), wrapped in ampk_fenv_call ---- */
 
+static inline void zero_roles(ampk_model *m, const uint8_t *roles, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint32_t r = roles[i];
+        if (m->role_ptr[r] && m->role_size[r] > 0u) AMPK_MEMSET(m->role_ptr[r], 0, (size_t)m->role_size[r]);
+    }
+}
+
+static inline int check_finite_f32s(const float *p, uint64_t n) {
+    for (uint64_t i = 0u; i < n; i++) if (!ampk_is_finite(p[i])) return 0;
+    return 1;
+}
+
 static void reset_decoder_empty(ampk_model *m) {
-    static const uint32_t text_roles[] = {
+    static const uint8_t text_roles[6] = {
         AMPK_ROLE_TOKENS_IN, AMPK_ROLE_LOGITS_OUT, AMPK_ROLE_TOKEN_HISTORY,
         AMPK_ROLE_SAMPLER_SCRATCH, AMPK_ROLE_TOKENIZER_SCRATCH, AMPK_ROLE_LOGIT_MASK
     };
-    for (size_t i = 0; i < sizeof(text_roles) / sizeof(text_roles[0]); i++) {
-        uint32_t r = text_roles[i];
-        if (m->role_ptr[r] && m->role_size[r] > 0u) AMPK_MEMSET(m->role_ptr[r], 0, (size_t)m->role_size[r]);
-    }
+    zero_roles(m, text_roles, sizeof(text_roles));
     if (m->r3_kv && m->lay.r3_size > 0u) AMPK_MEMSET(m->r3_kv, 0, (size_t)m->lay.r3_size);
     m->committed_pos = 0u;
     m->state = AMPK_STATE_EMPTY;
@@ -618,49 +597,41 @@ static int sample_fenv_body(void *p) {
                             c->s, c->out_token, c->e);
 }
 
-int ampk_sample(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_err *e) {
+static inline int check_ready_sample(ampk_model *m, const ampk_sampling *s, int32_t *out_token,
+                                     int for_decode, ampk_err *e) {
     int rc = check_text_model(m, e);
     if (rc != AMPK_OK) return rc;
     int is_whisper = (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER);
     if (is_whisper && m->enc_state != AMPK_ENC_VALID) {
         return ampk_set_err(e, AMPK_ERR_ARG, "Whisper encoder state not valid");
     }
-    if (m->state != AMPK_STATE_READY || !s || !out_token) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "model not in READY state or null output");
+    if (m->state != AMPK_STATE_READY || !s || !out_token || (for_decode && m->committed_pos >= m->eff_ctx)) {
+        return ampk_set_err(e, AMPK_ERR_ARG, for_decode ? "invalid decode state or context full"
+                                                        : "model not in READY state or null output");
     }
     if (is_whisper) {
         const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];
         uint32_t gst = ampk_whisper_grammar_state(&m->wm, hist, m->committed_pos, NULL, NULL);
-        if (gst == UINT32_MAX || gst < AMPK_WPG_HDR_DONE) {
-            return ampk_set_err(e, AMPK_ERR_ARG, "Whisper header incomplete");
+        if (gst == UINT32_MAX || gst < AMPK_WPG_HDR_DONE || (for_decode && gst == AMPK_WPG_AFTER_EOT)) {
+            return ampk_set_err(e, AMPK_ERR_ARG, for_decode ? "Whisper header incomplete or already at end of text"
+                                                            : "Whisper header incomplete");
         }
     }
+    return AMPK_OK;
+}
+
+int ampk_sample(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_err *e) {
+    int rc = check_ready_sample(m, s, out_token, 0, e);
+    if (rc != AMPK_OK) return rc;
     sample_fenv_ctx ctx = {m, s, out_token, e};
     return ampk_fenv_call(sample_fenv_body, &ctx);
 }
 
 int ampk_decode(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_err *e) {
-    int rc = check_text_model(m, e);
+    int rc = check_ready_sample(m, s, out_token, 1, e);
     if (rc != AMPK_OK) return rc;
-    int is_whisper = (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER);
-    if (is_whisper && m->enc_state != AMPK_ENC_VALID) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "Whisper encoder state not valid");
-    }
-    if (m->state != AMPK_STATE_READY || !s || !out_token || m->committed_pos >= m->eff_ctx) {
-        return ampk_set_err(e, AMPK_ERR_ARG, "invalid decode state or context full");
-    }
-    if (is_whisper) {
-        const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];
-        uint32_t gst = ampk_whisper_grammar_state(&m->wm, hist, m->committed_pos, NULL, NULL);
-        if (gst == UINT32_MAX || gst < AMPK_WPG_HDR_DONE || gst == AMPK_WPG_AFTER_EOT) {
-            return ampk_set_err(e, AMPK_ERR_ARG, "Whisper header incomplete or already at end of text");
-        }
-    }
     int32_t tok = -1;
-    rc = ampk_sample(m, s, &tok, e);
-    if (rc != AMPK_OK) return rc;
-    rc = ampk_append(m, tok, e);
-    if (rc != AMPK_OK) return rc;
+    if ((rc = ampk_sample(m, s, &tok, e)) != AMPK_OK || (rc = ampk_append(m, tok, e)) != AMPK_OK) return rc;
     *out_token = tok;
     return AMPK_OK;
 }
@@ -737,11 +708,9 @@ int ampk_audio_encode(ampk_model *m, const float *pcm_16k, int32_t n_samples, am
     if (!pcm_16k || n_samples <= 0 || (uint32_t)n_samples > win) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid PCM input or sample count");
     }
-    for (uint32_t i = 0u; i < (uint32_t)n_samples; i++) {
-        if (!ampk_is_finite(pcm_16k[i])) {
-            fail_audio_encode_reset(m);
-            return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite PCM sample in audio_encode");
-        }
+    if (!check_finite_f32s(pcm_16k, (uint64_t)(uint32_t)n_samples)) {
+        fail_audio_encode_reset(m);
+        return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite PCM sample in audio_encode");
     }
     float *pcm_dst = (float *)(void *)m->role_ptr[AMPK_ROLE_PCM_IN];
     if (!pcm_dst) {
@@ -770,10 +739,8 @@ int ampk_vad_step(ampk_model *m, const float *pcm_512, float *out_prob, ampk_err
     if (!pcm_512 || !out_prob) {
         return ampk_set_err(e, AMPK_ERR_ARG, "null pcm_512 or out_prob");
     }
-    for (uint32_t i = 0u; i < 512u; i++) {
-        if (!ampk_is_finite(pcm_512[i])) {
-            return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite PCM sample in vad_step");
-        }
+    if (!check_finite_f32s(pcm_512, 512u)) {
+        return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite PCM sample in vad_step");
     }
     if (!m->role_ptr[AMPK_ROLE_PCM_IN] || !m->role_ptr[AMPK_ROLE_VAD_PROB_OUT] ||
         !m->role_ptr[AMPK_ROLE_VAD_STATE] || !m->role_ptr[AMPK_ROLE_VAD_STAGE]) {
@@ -786,9 +753,8 @@ int ampk_vad_step(ampk_model *m, const float *pcm_512, float *out_prob, ampk_err
     AMPK_MEMCPY(&prob, m->role_ptr[AMPK_ROLE_VAD_PROB_OUT], sizeof(float));
     if (!ampk_is_finite(prob)) return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite VAD probability");
     const float *stage = (const float *)(const void *)m->role_ptr[AMPK_ROLE_VAD_STAGE];
-    uint64_t n_st = m->role_size[AMPK_ROLE_VAD_STAGE] / sizeof(float);
-    for (uint64_t i = 0u; i < n_st; i++) {
-        if (!ampk_is_finite(stage[i])) return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite VAD stage state");
+    if (!check_finite_f32s(stage, m->role_size[AMPK_ROLE_VAD_STAGE] / sizeof(float))) {
+        return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite VAD stage state");
     }
     AMPK_MEMCPY(m->role_ptr[AMPK_ROLE_VAD_STATE], m->role_ptr[AMPK_ROLE_VAD_STAGE],
                 (size_t)m->role_size[AMPK_ROLE_VAD_STATE]);
@@ -801,13 +767,10 @@ int ampk_vad_reset(ampk_model *m, ampk_err *e) {
     if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VAD) {
         return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "model is not a VAD model");
     }
-    static const uint32_t vad_roles[] = {
+    static const uint8_t vad_roles[4] = {
         AMPK_ROLE_VAD_STATE, AMPK_ROLE_VAD_STAGE, AMPK_ROLE_VAD_PROB_OUT, AMPK_ROLE_PCM_IN
     };
-    for (size_t i = 0; i < sizeof(vad_roles) / sizeof(vad_roles[0]); i++) {
-        uint32_t r = vad_roles[i];
-        if (m->role_ptr[r] && m->role_size[r] > 0u) AMPK_MEMSET(m->role_ptr[r], 0, (size_t)m->role_size[r]);
-    }
+    zero_roles(m, vad_roles, sizeof(vad_roles));
     return AMPK_OK;
 }
 
