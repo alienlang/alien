@@ -2825,6 +2825,7 @@
             (iv-p (if tag-p (and (vec-ref iv 2) (xa-air-opt-loop-x-p a (vec-ref iv 1) t fx))
                     (xa-air-opt-loop-u-p a (vec-ref iv 1) (vec-ref iv 2) fx)))
             (op (xa-air-opt-loop-def-op a fx)) (args (xa-air-opt-loop-def-args a fx))
+            (i64-p (and (xa-air-opt-licm-var-p a) (equal (str (xa-air-v-val-type (nth 1 a) (vec-ref fx 2))) "i64")))
             (vop (xa-air-opt-lv-map-vop op "i32"))
             (tsc (if tag-p (xa-air-opt-lv-i32t-tag-sc a lp fx) nil)))
        (cond
@@ -2835,17 +2836,21 @@
             (let ((bi (xa-air-opt-lv-i32t-intern lb bases)))
               (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'vec (car bi)) ops)
                 (cdr bi) scs has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx))))
-         (iv-p
+         ((and i64-p iv-p)
           (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'iv) ops)
             bases scs t has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx))
-         ((and tag-p (equal op "l.shl") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 1 args)) 3))
+         ((and tag-p i64-p (equal op "l.shl") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 1 args)) 3))
           (xa-air-opt-lv-i32t-walk (cons (list 'eval (nth 0 args) nil) (cdr stk)) vals ops
+            bases scs has-iv has-self nid (fx- left 1) dstop lp iv fx))
+         ((and (not tag-p) i64-p (not (xa-air-opt-loop-inv-i64-p a lp fx))
+               (equal op "l.sar") (fx= (xa-list-len args) 2) (equal (xa-air-opt-loop-imm (nth 1 args)) 3))
+          (xa-air-opt-lv-i32t-walk (cons (list 'eval (nth 0 args) t) (cdr stk)) vals ops
             bases scs has-iv has-self nid (fx- left 1) dstop lp iv fx))
          ((or (not (null tsc)) (and (not tag-p) (xa-air-opt-loop-inv-i64-p a lp fx)))
           (let ((si (xa-air-opt-lv-i32t-intern (if tag-p tsc (cons a nil)) scs)))
             (xa-air-opt-lv-i32t-walk (cdr stk) (cons nid vals) (cons (list nid 'sc (car si)) ops)
               bases (cdr si) has-iv has-self (fx+ nid 1) (fx- left 1) dstop lp iv fx)))
-         ((and (not (null vop)) (fx= (xa-list-len args) 2))
+         ((and i64-p (not (null vop)) (fx= (xa-list-len args) 2))
           (let* ((a0 (nth 0 args)) (a1 (nth 1 args)) (mul-t (and tag-p (equal op "l.mul")))
                  (u0 (and mul-t (xa-air-opt-lv-i32t-untag-p a0 lp iv fx)))
                  (u1 (and mul-t (not u0) (xa-air-opt-lv-i32t-untag-p a1 lp iv fx))))
