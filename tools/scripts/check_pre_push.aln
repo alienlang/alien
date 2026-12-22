@@ -76,10 +76,99 @@
 ;; True when path p is a forbidden compiled binary blob (case-insensitive, incl. .so.N and non-docs .wasm).
 (def- binary-blob-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (ends-with-any-p lo (list ".a" ".o" ".so" ".dylib" ".dll" ".exe")) (s/contains lo ".so.")
         (and (s/ends-with lo ".wasm") (not (s/starts-with lo "docs/"))))))
-;; True when path p is in the exact 8-file generated .aln manifest exempt from alien-fmt / 3000-LOC caps.
-(def- generated-aln-p ((p str)) -> bool (equal-any-p p (list "src/xa_compiler_all.aln"
-          "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_data.aln" "src/xa_air_rt_x64_tmpl_num.aln"
-          "src/xa_air_rt_x64_tmpl_pal.aln" "src/xa_air_rt_x64_tmpl_par.aln" "src/xa_air_rt_x64_tmpl_sb.aln" "src/xa_air_rt_x64_tmpl_sys.aln")))
+;; Exact 7 generator-owned x86-64 template shard paths at flat `src/` layout.
+(def- tmpl-shards-flat () -> (list str)
+  (list "src/xa_air_rt_x64_tmpl_core.aln" "src/xa_air_rt_x64_tmpl_data.aln" "src/xa_air_rt_x64_tmpl_num.aln"
+        "src/xa_air_rt_x64_tmpl_pal.aln" "src/xa_air_rt_x64_tmpl_par.aln" "src/xa_air_rt_x64_tmpl_sb.aln"
+        "src/xa_air_rt_x64_tmpl_sys.aln"))
+;; Exact 7 generator-owned x86-64 template shard paths at nested `src/air/rt/x64_tmpl/` layout.
+(def- tmpl-shards-nested () -> (list str)
+  (list "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln"
+        "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_num.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_pal.aln"
+        "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_par.aln" "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_sb.aln"
+        "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_sys.aln"))
+;; True when every path in xs exists as a regular file (100644/100755) in git modes map.
+(def- all-reg-modes-p ((xs (list str)) (modes any)) -> bool
+  (cond ((null xs) t) ((and (has modes (car xs)) (reg-mode-p (get modes (car xs)))) (all-reg-modes-p (cdr xs) modes)) (t nil)))
+;; Classifies one `git cat-file --batch-check` response line: 'missing, 'tree-nonempty, 'tree-empty, or 'nondir.
+(def- git-batch-entry-kind ((line str)) -> sym
+  (let ((n (len line)))
+    (cond
+      ((fx= n 0) 'nondir)
+      ((s/ends-with line " missing") 'missing)
+      (t
+       (let ((sp1 (bytes-find-byte-in line 0 n 32)))
+         (if (or (fx<= sp1 0) (not (s/starts-with (sub line (fx+ sp1 1) n) "tree ")))
+           'nondir
+           (let ((sz (parse-nonneg (sub line (fx+ sp1 6) n))))
+             (cond ((fx> sz 0) 'tree-nonempty) ((fx= sz 0) 'tree-empty) (t 'nondir)))))))))
+;; True when the first `rem` lines in `xs` all end with `" missing"` and no non-empty trailing lines follow.
+(def- all-batch-missing-p ((xs (list str)) (rem i64)) -> bool
+  (cond
+    ((fx= rem 0) (or (null xs) (and (null (cdr xs)) (equal (car xs) ""))))
+    ((null xs) nil)
+    ((s/ends-with (car xs) " missing") (all-batch-missing-p (cdr xs) (fx- rem 1)))
+    (t nil)))
+;; Classifies exit status of `git diff-index --cached --quiet <empty-tree> -- <prefix>`: 0 -> 'empty, 1 -> 'present, else 'bad.
+(def- diff-index-empty-state ((rc i64)) -> sym
+  (cond ((fx= rc 0) 'empty) ((fx= rc 1) 'present) (t 'bad)))
+;; Computes the native empty-tree OID (SHA-1 or SHA-256) read-only without writing to the object database; returns "" on error.
+(def- git-empty-tree-oid () -> str (!io !fs-ro !exec !try)
+  (let ((r (sh/exec-cmd (list "git" "hash-object" "-t" "tree" "--stdin") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+;; Resolves active complete 7-shard template layout ('nested, 'flat, 'none, or 'bad) from a git commit tree or staged index (head-sha = "").
+;; Queries exact ancestor modes via O(1) `git cat-file --batch-check` and checks nested presence without formatting/enumerating descendants or matching localized stderr.
+(def- detect-tmpl-layout ((head-sha str)) -> sym (!io !fs-ro !exec !try)
+  (let ((nested-state
+          (if (fx> (len head-sha) 0)
+            (let* ((req (cat head-sha "^{tree}\n" head-sha ":src/air\n" head-sha ":src/air/rt\n" head-sha ":src/air/rt/x64_tmpl\n"))
+                   (r (sh/exec-cmd (list "git" "cat-file" "--batch-check") req)))
+              (if (not (fx= (at r 0) 0)) 'bad
+                (let ((ls (s/split-lines (at r 1))))
+                  (if (fx< (len ls) 4) 'bad
+                    (let ((k0 (git-batch-entry-kind (nth 0 ls))) (k1 (git-batch-entry-kind (nth 1 ls)))
+                          (k2 (git-batch-entry-kind (nth 2 ls))) (k3 (git-batch-entry-kind (nth 3 ls))))
+                      (cond
+                        ((or (not (or (eq k0 'tree-nonempty) (eq k0 'tree-empty)))
+                             (eq k1 'nondir) (eq k2 'nondir) (eq k3 'nondir)) 'bad)
+                        ((eq k3 'tree-nonempty) 'present)
+                        (t 'empty)))))))
+            (let* ((req (cat ":0:src/air\n:1:src/air\n:2:src/air\n:3:src/air\n"
+                             ":0:src/air/rt\n:1:src/air/rt\n:2:src/air/rt\n:3:src/air/rt\n"
+                             ":0:src/air/rt/x64_tmpl\n:1:src/air/rt/x64_tmpl\n:2:src/air/rt/x64_tmpl\n:3:src/air/rt/x64_tmpl\n"))
+                   (ra (sh/exec-cmd (list "git" "cat-file" "--batch-check") req)))
+              (if (or (not (fx= (at ra 0) 0)) (not (all-batch-missing-p (s/split-lines (at ra 1)) 12))) 'bad
+                (let ((et (git-empty-tree-oid)))
+                  (if (fx= (len et) 0) 'bad
+                    (let ((rn (sh/exec-cmd (list "git" "diff-index" "--cached" "--quiet" et "--" "src/air/rt/x64_tmpl/") "")))
+                      (diff-index-empty-state (at rn 0))))))))))
+    (cond
+      ((eq nested-state 'bad) 'bad)
+      ((eq nested-state 'present)
+       (let ((es (load-blob-entries head-sha (tmpl-shards-nested))))
+         (cond ((not (at es 0)) 'bad) ((all-reg-modes-p (tmpl-shards-nested) (at es 1)) 'nested) (t 'none))))
+      (t
+       (let ((es (load-blob-entries head-sha (tmpl-shards-flat))))
+         (cond ((not (at es 0)) 'bad) ((all-reg-modes-p (tmpl-shards-flat) (at es 1)) 'flat) (t 'none)))))))
+;; Appends surviving shards from xs (present in modes, not already in live-paths) so layout transitions recheck unchanged shards that lost generated exemption.
+(def- collect-demoted-shards-loop ((xs (list str)) (modes any) (live-paths (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((p (car xs)))
+      (collect-demoted-shards-loop (cdr xs) modes live-paths
+        (if (and (has modes p) (not (contains-str-p live-paths p))) (cons p acc) acc)))))
+;; When active template-shard layout changed from base-layout to layout, returns any surviving shards from base-layout not already in live-paths so LOC and alien-fmt recheck them.
+(def- demoted-layout-shards ((head-sha str) (base-layout sym) (layout sym) (live-paths (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (if (eq base-layout layout)
+    nil
+    (let ((old-shards (cond ((eq base-layout 'flat) (tmpl-shards-flat)) ((eq base-layout 'nested) (tmpl-shards-nested)) (t nil))))
+      (if (null old-shards) nil
+        (let ((es (load-blob-entries head-sha old-shards)))
+          (if (at es 0) (collect-demoted-shards-loop old-shards (at es 1) live-paths nil) nil))))))
+;; True when path p is in the active complete generated .aln manifest exempt from alien-fmt / 3000-LOC caps ('flat, 'nested, or 'none).
+(def- generated-aln-p ((p str) (layout sym)) -> bool
+  (or (equal p "src/xa_compiler_all.aln")
+      (and (eq layout 'flat) (equal-any-p p (tmpl-shards-flat)))
+      (and (eq layout 'nested) (equal-any-p p (tmpl-shards-nested)))))
 ;; True when path p is a non-.aln source/script/assembly/shader/html file subject to Pure-Alien dogfooding rules (shared 1:1 with bloat.aln via lib/non_aln_scope.aln).
 (def- non-aln-code-p ((p str)) -> bool (nas/non-aln-code-ext-p p))
 ;; True when path p is a CUDA source/header extension (.cu / .cuh, case-insensitive).
@@ -134,9 +223,13 @@
                 "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
                 "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec" "lib/browser/webauthn" "lib/browser/session"
                 "lib/web/" "lib/webauth" "lib/x509" "lib/security/" "lib/sandbox" "lib/tls" "lib/ssh"
-                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/sync_doc_")) (and (s/starts-with p "lib/os_") (contains-any-p p
-               (list "_access" "_vault" "_crypto" "_keystore" "_cert" "_policy"
-                     "_tls" "_auth" "_kdf" "_sandbox" "_session" "_sig" "_tpm" "_entropy" "dns_sec")))
+                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/sync_doc_"))
+        (and (or (s/starts-with lo "lib/os_") (s/starts-with lo "lib/os/"))
+             (contains-any-p lo
+               (list "_access" "/access" "_vault" "/vault" "_crypto" "/crypto" "_keystore" "/keystore" "_cert" "/cert"
+                     "_policy" "/policy" "_tls" "/tls" "_auth" "/auth" "_kdf" "/kdf" "_sandbox" "/sandbox"
+                     "_session" "/session" "_sig" "/sig" "_tpm" "/tpm" "_entropy" "/entropy"
+                     "dns_sec" "/dnssec" "/dns/sec" "/sec" "_sec")))
         (equal-any-p p (list "Makefile" "lib/non_aln_scope.aln" "bench/perf_guard/tradeoff.json" "tools/scripts/check_pre_push.aln"
                 "tools/scripts/check_perf_guard.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                 "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln" "tools/scripts/sync-doc-links.aln")) (s/ends-with lo ".lean"))))
@@ -424,8 +517,8 @@
 ;; Counts newline-terminated lines in string s in O(N).
 (def- count-lines-loop ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (let ((nl (bytes-find-byte-in s i n 10))) (if (fx< nl 0) (fx+ acc 1)
         (count-lines-loop s (fx+ nl 1) n (fx+ acc 1))))))
-;; Returns the per-file LOC cap for path p, or 0 if uncapped.
-(def- file-loc-cap ((p str)) -> i64 (cond ((or (not (s/ends-with p ".aln")) (generated-aln-p p)) 0)
+;; Returns the per-file LOC cap for path p under active template layout ('flat/'nested/'none), or 0 if uncapped.
+(def- file-loc-cap ((p str) (layout sym)) -> i64 (cond ((or (not (s/ends-with p ".aln")) (generated-aln-p p layout)) 0)
     ((s/starts-with p "src/") 3000) ((s/starts-with p "tools/") 3000) ((s/starts-with p "lib/") 2000) (t 0)))
 ;; True when string s consists of >=1 ASCII digits.
 (def- digits-nonempty-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) (fx> n 0))
@@ -719,9 +812,9 @@
          ((fx= (len path) 0) (parse-name-status-z rest live added del all))
          ((s/starts-with st "D") (parse-name-status-z rest live added (cons path del) (cons path all)))
          (t (parse-name-status-z rest (cons path live) (if (s/starts-with st "A") (cons path added) added) del (cons path all))))))))
-;; Filters paths to non-generated .aln files eligible for alien-fmt --check.
-(def- filter-fmt-aln ((paths (list str)) (acc (list str))) -> (list str) (if (null paths) (reverse acc) (let ((p (car paths))) (filter-fmt-aln (cdr paths)
-        (if (and (s/ends-with p ".aln") (not (generated-aln-p p))) (cons p acc) acc)))))
+;; Filters paths to non-generated .aln files eligible for alien-fmt --check under active template layout.
+(def- filter-fmt-aln ((paths (list str)) (layout sym) (acc (list str))) -> (list str) (if (null paths) (reverse acc) (let ((p (car paths))) (filter-fmt-aln (cdr paths) layout
+        (if (and (s/ends-with p ".aln") (not (generated-aln-p p layout))) (cons p acc) acc)))))
 ;; True when byte b is a valid UTF-8 continuation byte (0x80..0xBF).
 (def- utf8-cont-p ((b i64)) -> bool (and (fx>= b 128) (fx<= b 191)))
 ;; Strict O(N) RFC 3629 UTF-8 + printable-text validator: rejects NUL bytes, non-printing ASCII control chars (other than \t, \n, \r), DEL (0x7F), lone continuations, overlongs, UTF-16 surrogates, >U+10FFFF, & truncated UTF-8.
@@ -820,14 +913,14 @@
                        (next-pos (if (and (fx< d1 n) (fx= (at out d1) 10)) (fx+ d1 1) d1)))
                   (parse-sha-batch-loop (cdr pairs) out next-pos n (put m p (sub out d0 d1))))))))))))
 ;; Collects `(path . sha)` pairs for all regular live paths (`100644` & `100755`) whose blob contents are needed (including all `shebang-watch-path-p` regular blobs).
-(def- collect-needed-blob-pairs ((paths (list str)) (modes any) (shas any) (acc (list any))) -> (list any)
+(def- collect-needed-blob-pairs ((paths (list str)) (modes any) (shas any) (layout sym) (acc (list any))) -> (list any)
   (if (null paths) (reverse acc)
     (let* ((p (car paths)) (mode (if (has modes p) (get modes p) ""))
            (is-reg (reg-mode-p mode))
            (need (and is-reg (has shas p)
-                      (or (fx> (file-loc-cap p) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p)))
+                      (or (fx> (file-loc-cap p layout) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p layout)))
                           (bench-data-doc-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
-      (collect-needed-blob-pairs (cdr paths) modes shas (if need (cons (cons p (get shas p)) acc) acc)))))
+      (collect-needed-blob-pairs (cdr paths) modes shas layout (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
 (def- read-git-blobs-batch ((pairs (list any))) -> any (!io !fs-ro !exec !try) (if (null pairs) (map)
     (let* ((stdin-s (build-sha-batch-stdin pairs nil)) (r (sh/exec-cmd (list "git" "cat-file" "--batch") stdin-s)))
@@ -877,13 +970,13 @@
                (has-version-seg-loop rest 0 (len rest)))
            (cat "point-in-time/versioned design doc forbidden at docs/ root (place under docs/designs/<domain>/): " p))
           (t ""))))))
-(def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (errs (list str))) -> (list str)
+(def- check-blob-paths-loop ((head-sha str) (paths (list str)) (modes any) (blobs any) (layout sym) (errs (list str))) -> (list str)
   (if (null paths) errs (let* ((p (car paths)) (e1 (if (binary-blob-p p) (cons (cat "binary blob forbidden in git: " p) errs) errs)) (has-m (has modes p))
            (mode (if has-m (get modes p) "")) (e1b (if (not has-m) (cons (cat "cannot verify git file mode (fail-closed) for: " p) e1) e1))
            (is-gl (and has-m (equal mode "160000")))
            (e1c (if is-gl (cons (cat "gitlink/submodule (mode 160000) forbidden in git: " p) e1b) e1b))
            (is-sym (and has-m (symlink-forbidden-p p) (equal mode "120000")))
-           (e2 (if is-sym (cons (cat "symlink forbidden on tracked source/doc/budget path: " p) e1c) e1c)) (cap (file-loc-cap p))
+           (e2 (if is-sym (cons (cat "symlink forbidden on tracked source/doc/budget path: " p) e1c) e1c)) (cap (file-loc-cap p layout))
            (e3 (if (and (fx> cap 0) has-m (not is-sym) (not is-gl)) (if (has blobs p) (let* ((b (get blobs p)) (n (count-lines-loop b 0 (len b) 0)))
                      (if (fx> n cap) (cons (cat "file LOC cap exceeded: " p " has " (str n) " lines > " (str cap)) e2)
                        e2)) (cons (cat "cannot read git blob " head-sha ":" p " for LOC check") e2)) e2))
@@ -894,7 +987,7 @@
            (e5 (if (and (bench-data-doc-p p) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
                      (cons (cat "binary/non-UTF-8/control byte forbidden in exempt bench data/doc blob: " p) e4b) e4b)
                    (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4b)) e4b)))
-      (check-blob-paths-loop head-sha (cdr paths) modes blobs e5))))
+      (check-blob-paths-loop head-sha (cdr paths) modes blobs layout e5))))
 ;; Verifies `bench/perf_guard/budgets.json` exists as a regular Git blob (`100644`/`100755`, NOT symlink `120000`) at commit `rev-sha` (or staged index when `rev-sha == ""`). Returns t iff verified regular blob.
 (def- verify-regular-budget-blob-p ((rev-sha str)) -> bool (!io !fs-ro !exec !try)
   (let* ((bud "bench/perf_guard/budgets.json") (es (load-blob-entries rev-sha (list bud))) (ok (at es 0))
@@ -1682,9 +1775,9 @@
                         (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e4))))))))))
 ;; Runs committed-range tool checks (`alien-fmt --check --` using preloaded blobs, plus trusted-ref detached checks).
 (def- run-committed-tool-checks ((trusted-sha str) (bud-base-sha str) (head-sha str) (live-paths (list str))
-                                 (del-paths (list str)) (all-paths (list str)) (blobs any)
+                                 (del-paths (list str)) (all-paths (list str)) (blobs any) (layout sym)
                                  (budget-changed bool) (verify-lean bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
-  (let* ((aln-files (filter-fmt-aln live-paths nil)) (e1 (run-batched-fmt-check head-sha aln-files blobs errs)) (bud "bench/perf_guard/budgets.json")
+  (let* ((aln-files (filter-fmt-aln live-paths layout nil)) (e1 (run-batched-fmt-check head-sha aln-files blobs errs)) (bud "bench/perf_guard/budgets.json")
          (e2 (if (contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e1) e1))
          (need-docs (any-doc-sync-trigger-p all-paths)) (need-gpu (any-pure-gpu-trigger-p all-paths))
          (need-lean-ext (any-lean-extract-trigger-p all-paths)) (need-budget (and (not (contains-str-p del-paths bud)) budget-changed)))
@@ -1791,15 +1884,19 @@
             (if (null all-paths)
               (if (null e-em) (progn (print "[PASS] check_pre_push (--staged): 0 staged file(s)") 0)
                 (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len e-em)) " violation(s):")) (print-errs (reverse e-em))))
-              (let* ((es (load-blob-entries "" live-paths)) (modes (at es 1)) (shas (at es 2))
-                     (need-pairs (collect-needed-blob-pairs live-paths modes shas nil)) (blobs (read-git-blobs-batch need-pairs))
-                     (e00 (if (at es 0) e-em (cons "git ls-files --stage failed (fail-closed)" e-em)))
+              (let* ((base-layout (detect-tmpl-layout "HEAD")) (layout (detect-tmpl-layout ""))
+                     (demoted (demoted-layout-shards "" base-layout layout live-paths))
+                     (check-paths (append live-paths demoted))
+                     (es (load-blob-entries "" check-paths)) (modes (at es 1)) (shas (at es 2))
+                     (need-pairs (collect-needed-blob-pairs check-paths modes shas layout nil)) (blobs (read-git-blobs-batch need-pairs))
+                     (e00a (if (at es 0) e-em (cons "git ls-files --stage failed (fail-closed)" e-em)))
+                     (e00 (if (eq layout 'bad) (cons "invalid non-directory entry at src/air, src/air/rt, or src/air/rt/x64_tmpl" e00a) e00a))
                      (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
                            (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
-                           e00)) (e1 (check-blob-paths-loop "" live-paths modes blobs e0))
+                           e00)) (e1 (check-blob-paths-loop "" check-paths modes blobs layout e0))
                      (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                      (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
-                     (e4 (run-batched-fmt-check "" (filter-fmt-aln live-paths nil) blobs e3)) (bud "bench/perf_guard/budgets.json")
+                     (e4 (run-batched-fmt-check "" (filter-fmt-aln check-paths layout nil) blobs e3)) (bud "bench/perf_guard/budgets.json")
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
@@ -1833,12 +1930,16 @@
                 (progn (print (cat "check_pre_push: git inspection failed for " rng)) 1)
                 (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0))
                        (del-paths (at ns 2)) (all-paths (at ns 3)) (bud-changed (not (fx= (at r-bd 0) 0)))
-                       (es (load-blob-entries head-sha live-paths)) (modes (at es 1)) (shas (at es 2))
-                       (need-pairs (collect-needed-blob-pairs live-paths modes shas nil)) (blobs (read-git-blobs-batch need-pairs))
-                       (e00 (if (at es 0) nil (list "git ls-tree failed (fail-closed)")))
+                       (base-layout (detect-tmpl-layout mb-sha)) (layout (detect-tmpl-layout head-sha))
+                       (demoted (demoted-layout-shards head-sha base-layout layout live-paths))
+                       (check-paths (append live-paths demoted))
+                       (es (load-blob-entries head-sha check-paths)) (modes (at es 1)) (shas (at es 2))
+                       (need-pairs (collect-needed-blob-pairs check-paths modes shas layout nil)) (blobs (read-git-blobs-batch need-pairs))
+                       (e00a (if (at es 0) nil (list "git ls-tree failed (fail-closed)")))
+                       (e00 (if (eq layout 'bad) (cons "invalid non-directory entry at src/air, src/air/rt, or src/air/rt/x64_tmpl" e00a) e00a))
                        (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
                              (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
-                             e00)) (e1 (check-blob-paths-loop head-sha live-paths modes blobs e0))
+                             e00)) (e1 (check-blob-paths-loop head-sha check-paths modes blobs layout e0))
                        (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
                        (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
                        (pol-r (load-protected-policy trusted-sha head-sha)) (pol (at pol-r 1)) (e3b (cond ((equal (at pol-r 0) "error")
@@ -1856,7 +1957,7 @@
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
-                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha live-paths del-paths all-paths blobs run-legacy-bud verify-lean e4b))
+                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha check-paths del-paths all-paths blobs layout run-legacy-bud verify-lean e4b))
                        (errs (reverse e5))) (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len all-paths)) " changed file(s), 0 violations"))
                                 (if pg-hook (playground-step head-sha all-paths skip-review trusted-sha remote) 0))
@@ -2017,6 +2118,26 @@
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
                  (three-llm-path-p "bench/verify/check-lean-extraction.aln") (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (three-llm-path-p "lib/non_aln_scope.aln")
+                 (three-llm-path-p "lib/os/vault/store.aln") (three-llm-path-p "lib/os/net_tls.aln")
+                 (three-llm-path-p "lib/os/net/dns/sec.aln") (three-llm-path-p "lib/os/net/TLS/host.aln")
+                 (three-llm-path-p "lib/os/boot/sig.aln") (three-llm-path-p "lib/os/hal/tpm.aln")
+                 (not (three-llm-path-p "lib/os/fs_core.aln")) (not (three-llm-path-p "lib/os/fs/core.aln"))
+                 (eq (git-batch-entry-kind "HEAD:src/air missing") 'missing)
+                 (eq (git-batch-entry-kind "6a3e7fbe48493c3f4d86c1075ef26d14cf988a12 tree 64") 'tree-nonempty)
+                 (eq (git-batch-entry-kind "4b825dc642cb6eb9a060e54bf8d69288fbee4904 tree 0") 'tree-empty)
+                 (eq (git-batch-entry-kind "cad2309100006f94967cdafe678356b96bb098a5 blob 4") 'nondir)
+                 (eq (git-batch-entry-kind "1111111111111111111111111111111111111111 submodule") 'nondir)
+                 (all-batch-missing-p (list ":0:src/air missing" ":1:src/air missing" "") 2)
+                 (not (all-batch-missing-p (list ":0:src/air missing" "abc blob 4") 2))
+                 (eq (diff-index-empty-state 0) 'empty) (eq (diff-index-empty-state 1) 'present) (eq (diff-index-empty-state 128) 'bad)
+                 (equal (collect-demoted-shards-loop (list "src/a.aln" "src/b.aln") (map "src/a.aln" "100644" "src/b.aln" "100644") (list "src/a.aln") nil) (list "src/b.aln"))
+                 (not (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'bad))
+                 (generated-aln-p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln" 'nested)
+                 (not (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'nested))
+                 (not (generated-aln-p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln" 'flat))
+                 (not (generated-aln-p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln" 'none))
+                 (not (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'none))
+                 (not (generated-aln-p "src/sub/xa_air_rt_x64_tmpl_core.aln" 'nested))
                  (not (at raw-ok 1)) (at raw-sym 1) (at raw-exe 1) (pairp (at raw-gl 4)) (null (at raw-ok 4)) (pairp (at raw-sym 5)) (null (at raw-ok 5))
                  (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 0))
                  (at (parse-cli (list "--verify-affected-lean") "origin/main" "HEAD" "" nil nil nil nil nil nil nil "" nil nil) 9)
@@ -2189,8 +2310,8 @@
                      "tests/abi/x_stub.c" "int x(void) { return 0; }\n"))
          (frz (lambda ((ns (list str)) (rw (list any)) (sz any)) -> (list str)
                 (check-freeze-core ns rw sz (make-map) (make-map) (make-map) c-blb nil)))
-         (gl-err (check-blob-paths-loop "h" (list "ext/submod") (map "ext/submod" "160000") (map) nil))
-         (sym-err (check-blob-paths-loop "h" (list "ext/touch/linked_dir") (map "ext/touch/linked_dir" "120000") (map) nil))
+         (gl-err (check-blob-paths-loop "h" (list "ext/submod") (map "ext/submod" "160000") (map) 'flat nil))
+         (sym-err (check-blob-paths-loop "h" (list "ext/touch/linked_dir") (map "ext/touch/linked_dir" "120000") (map) 'flat nil))
          (sym-ok (and (pairp gl-err) (pairp sym-err) (symlink-forbidden-p "ext/touch/linked_dir")
                       (symlink-forbidden-p "examples/app/link") (symlink-forbidden-p "tests/sub/link")
                       (symlink-forbidden-p "lib/link") (symlink-forbidden-p "tools/link") (symlink-forbidden-p "src/link")))
@@ -2319,10 +2440,10 @@
 (def- run-self-test () -> i64 (!io !fs-ro !fs !exec !try) (let* ((em (s/hex-to-bytes "e28094")) (en (s/hex-to-bytes "e28093"))
          (pats (build-ip-patterns "secret-corp.example,my-priv-host")) (rs (s/hex-to-bytes "1e")) (f0 0)
          (f1 (st-chk (and (binary-blob-p "foo.O") (binary-blob-p "libx.so.1") (binary-blob-p "x.wasm")
-                          (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln")) (generated-aln-p "src/xa_compiler_all.aln")
-                          (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln") (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln"))
+                          (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln")) (generated-aln-p "src/xa_compiler_all.aln" 'flat)
+                          (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'flat) (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln" 'flat))
                           (symlink-forbidden-p "bench/perf_guard/budgets.json") (symlink-forbidden-p "README.md"))
-                     "binary blob, exact 8-file generated manifest, & budgets.json/README symlink guards pass" f0))
+                     "binary blob, active 7-shard + xa_compiler_all generated manifest, & budgets.json/README symlink guards pass" f0))
          (f2 (st-chk-non-aln-freeze f1))
          (f3 (st-chk (and (fx> (len (check-numstat-z (list "10\t2\text/ml/rt_x.h") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\tdocs/a.md") nil)) 0)
                           (fx> (len (check-numstat-z (list "10\t0\tlib/x.py" "0\t20\text/ml/old.c") nil)) 0)

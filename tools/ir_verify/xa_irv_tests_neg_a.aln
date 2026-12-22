@@ -1984,3 +1984,75 @@
       (xav-a64-r159b-call-fn "xfn_r159cp3"
         '((stur-x 0 29 -8) (ldur-x 17 29 -8) (sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 24) (str-x 17 16 0) (ldr-x 16 31 0)
           (add-i 31 31 16) (sub-i 31 31 16) (movz 1 5 0) (str-x 1 31 0) (ldr-x 2 31 0) (str-x 2 28 512) (add-i 31 31 16))))))
+
+;; Scan `s` from `i` for the last `/` byte, returning its index or -1.
+(def- xav-rg-last-slash ((s str) (i i64) (n i64) (last i64)) -> i64
+  (if (fx>= i n) last
+    (xav-rg-last-slash s (fx+ i 1) n (if (fx= (byte s i) 47) i last))))
+
+;; True iff `p` is a non-symlink regular directory (`S_IFDIR`).
+(def- xav-lstat-dir-p ((p str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (sys-lstat p)))))
+    (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (fxand (nth 2 (at tr 1)) 61440) 16384))))
+
+;; True iff `p` is a non-symlink regular file (`S_IFREG`).
+(def- xav-lstat-reg-p ((p str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () (sys-lstat p)))))
+    (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (fxand (nth 2 (at tr 1)) 61440) 32768))))
+
+;; Index NUL-delimited `.aln` entries from `find -P ./tests/regress -mindepth 1 -print0` by basename (`'ok` or `'dup`/`'bad`).
+(def- xav-index-regress-nul ((out str) (i i64) (n i64) (m map)) -> map (!fs-ro !try)
+  (if (fx>= i n) m
+    (let* ((z (bytes-find-byte out i 0))
+           (end (if (fx< z 0) n z))
+           (nxt (if (fx< z 0) n (fx+ z 1))))
+      (if (fx<= end (fx+ i 2))
+        (xav-index-regress-nul out nxt n m)
+        (let* ((rel (sub out (fx+ i 2) end))
+               (rn (len rel))
+               (is-aln (and (fx> rn 4) (equal (sub rel (fx- rn 4) rn) ".aln"))))
+          (if (not is-aln)
+            (xav-index-regress-nul out nxt n m)
+            (let* ((sl (xav-rg-last-slash rel 0 rn -1))
+                   (bn (if (fx< sl 0) rel (sub rel (fx+ sl 1) rn)))
+                   (val (cond
+                          ((not (xav-lstat-reg-p rel)) (cons 'bad (cat "non-regular/symlink regress fixture: " rel)))
+                          ((has m bn) (cons 'dup (cat "ambiguous regress fixture: " bn)))
+                          (t (cons 'ok rel)))))
+              (xav-index-regress-nul out nxt n (put m bn val)))))))))
+
+;; Build a validated basename -> path index across `tests/regress/**` (rejects symlinked `tests/` or `tests/regress/`).
+(def- xav-build-regress-index () -> (pair bool any) (!fs-ro !exec !try)
+  (if (or (not (xav-lstat-dir-p "tests")) (not (xav-lstat-dir-p "tests/regress")))
+    (cons nil "tests/regress missing or symlinked")
+    (let ((tr (xa-try (lambda () (sys-exec (list "find" "-P" "./tests/regress" "-mindepth" "1" "-print0") "")))))
+      (if (or (not (eq (at tr 0) 'ok)) (not (fx= (nth 0 (at tr 1)) 0)))
+        (cons nil "failed to scan tests/regress")
+        (let ((out (nth 1 (at tr 1))))
+          (cons t (xav-index-regress-nul out 0 (len out) (map))))))))
+
+;; Rewrite a single verifier self-test job's `tests/regress/<name>.aln` path using validated index `idx`.
+(def- xav-resolve-regress-job (job idx)
+  (let ((tag (at job 0)))
+    (if (not (or (eq tag 'air) (eq tag 'air-o2)))
+      job
+      (let* ((p (at job 2)) (pn (len p)))
+        (if (or (fx<= pn 14) (not (equal (sub p 0 14) "tests/regress/")))
+          job
+          (let* ((bn (sub p 14 pn))
+                 (rp (if (not (car idx))
+                       (cat "<" (cdr idx) ": " bn ">")
+                       (let ((ent (get (cdr idx) bn)))
+                         (if (and (pairp ent) (eq (car ent) 'ok)) (cdr ent)
+                           (cat "<unresolved regress fixture: " bn ">"))))))
+            (if (eq tag 'air) (vec 'air (at job 1) rp (at job 3) (at job 4))
+              (vec 'air-o2 (at job 1) rp (at job 3)))))))))
+
+;; Resolve all `tests/regress/*.aln` targets in `jobs` via one validated recursive corpus index.
+(def xav-resolve-regress-jobs-loop ((jobs list) idx (acc list)) -> list
+  (if (null jobs) (reverse acc)
+    (xav-resolve-regress-jobs-loop (cdr jobs) idx (cons (xav-resolve-regress-job (car jobs) idx) acc))))
+
+;; Build one validated recursive `tests/regress/**` corpus index and resolve all `tests/regress/*.aln` targets in `jobs`.
+(def xav-resolve-regress-jobs ((jobs list)) -> list (!fs-ro !exec !try)
+  (xav-resolve-regress-jobs-loop jobs (xav-build-regress-index) nil))

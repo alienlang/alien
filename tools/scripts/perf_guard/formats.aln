@@ -353,29 +353,163 @@
   (def lstat-reg-p ((st any)) -> bool (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768)))
   ;; True when sys-lstat result st describes a directory (S_IFDIR).
   (def lstat-dir-p ((st any)) -> bool (and (pairp st) (fx= (fxand (nth 2 st) 61440) 16384)))
-  ;; Enumerates non-directory entries matching glob (plus any `-type l` symlink, even suffixless directory symlinks) under dir via `find -P ... -print0`, returning #(ok_bool paths err_msg) so symlinks and FIFOs fail closed. When prune-build is true, prunes build/.git/__pycache__ directories identically to bloat.aln.
-  (def- find-regular-paths ((dir str) (maxdepth i64) (glob str) (prune-build bool)) -> (vec any) (!io !fs-ro !exec !try)
-    (if (not (lstat-dir-p (try-lstat dir))) (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
-      (let* ((darg (find-dir-arg dir)) (argv (cond ((fx> maxdepth 0) (list "find" "-P" darg "-maxdepth" (str maxdepth)
-                            "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0")) (prune-build (list "find" "-P" darg
-                            "(" "-type" "d" "(" "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__" ")" "-prune" ")"
-                            "-o" "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0")) (t (list "find" "-P" darg
-                            "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-name" glob ")" ")" "-print0")))) (r (sh/exec-cmd argv "")))
-        (if (fx= (at r 0) 0) (vec t (split-nul (at r 1) 0 nil) "") (vec nil nil (cat "find failed on " dir " (rc=" (str (at r 0)) "): " (s/trim (at r 2))))))))
-  ;; Strips root-dir + "/" prefix from path p, falling back to basename when p is outside root-dir.
-  (def- rel-under-root ((p str) (root-dir str) (base str)) -> str (let ((pfx (cat root-dir "/"))) (if (s/starts-with p pfx) (sub p (len pfx) (len p)) base)))
-  ;; Reads each enumerated regular .aln path and counts lines; returns #(ok_bool recs err_msg) where each rec is #(name lines rel). Validates S_IFREG via try-lstat before skipping generated-src-p so symlinks/FIFOs named like generated artifacts fail closed. Assumes a quiescent checkout during the scan (not concurrently modified by a writer): Alien has no descriptor-relative openat/O_NOFOLLOW/O_NONBLOCK primitive (see lib/fs_safe.aln), so try-lstat rejects non-regular/symlink/FIFO entries before read-file and re-verifies S_IFREG and byte length after read-file.
-  (def scan-aln-paths ((paths (list str)) (root-dir str) (skip-gen bool) (acc (list any))) -> (vec any) (!fs-ro !try)
-    (if (null paths) (vec t acc "") (let* ((p (car paths)) (n (sh/basename p)) (top-p (equal (sh/dirname p) root-dir)) (st (try-lstat p)))
-        (cond ((not (lstat-reg-p st)) (vec nil nil (cat "not a regular file: " p)))
-          ((and skip-gen top-p (generated-src-p n)) (scan-aln-paths (cdr paths) root-dir skip-gen acc))
-          (t (let ((tr (xa-try (lambda () -> str (read-file p))))) (if (not (eq (at tr 0) 'ok)) (vec nil nil (cat "cannot read " p))
-               (let ((st2 (try-lstat p))) (if (and (lstat-reg-p st2) (fx= (len (at tr 1)) (car st2))) (scan-aln-paths (cdr paths) root-dir skip-gen
-                                   (cons (vec n (count-lines (at tr 1) 0 0) (rel-under-root p root-dir n)) acc))
-                   (vec nil nil (cat "file changed during scan: " p)))))))))))
-  ;; Recursively collects #(name lines rel) for regular .aln files under dir; returns #(ok_bool recs err_msg).
+  ;; Three-way lstat directory probe: 'dir for real non-symlink S_IFDIR, 'missing for confirmed ENOENT/ENOTDIR, or 'bad for symlink, non-dir, EACCES, ELOOP, or I/O error.
+  (def- probe-dir-entry ((p str)) -> sym (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+      (cond ((not (eq (at tr 0) 'ok)) 'bad) ((null (at tr 1)) 'missing) ((lstat-dir-p (at tr 1)) 'dir) (t 'bad))))
+  ;; Scans backward from i stripping trailing '/' and '/.' aliases in O(N) (preserving "/" and ".").
+  (def- strip-slash-end ((p str) (i i64)) -> i64
+    (cond
+      ((and (fx> i 1) (fx= (at p (fx- i 1)) 47)) (strip-slash-end p (fx- i 1)))
+      ((and (fx> i 2) (fx= (at p (fx- i 1)) 46) (fx= (at p (fx- i 2)) 47)) (strip-slash-end p (fx- i 2)))
+      (t i)))
+  ;; Normalizes a directory path by stripping trailing '/' and '/.' aliases in O(N) with a single slice so lstat never follows a symlink root.
+  (def- strip-slash ((p str)) -> str
+    (let* ((n (len p)) (e (strip-slash-end p n))) (if (fx= e n) p (sub p 0 e))))
+  ;; Pure zero-syscall validation of every component of relative path rel[pos..n): rejects empty, ".", and ".." segments before any stat.
+  (def- rel-path-valid-p ((rel str) (pos i64) (n i64)) -> bool
+    (let ((sl (bytes-find-byte-in rel pos n 47)))
+      (if (fx< sl 0)
+        (let ((seg-len (fx- n pos)))
+          (and (fx> seg-len 0)
+               (not (and (fx= seg-len 1) (fx= (at rel pos) 46)))
+               (not (and (fx= seg-len 2) (fx= (at rel pos) 46) (fx= (at rel (fx+ pos 1)) 46)))))
+        (let ((seg-len (fx- sl pos)))
+          (if (or (fx= seg-len 0)
+                  (and (fx= seg-len 1) (fx= (at rel pos) 46))
+                  (and (fx= seg-len 2) (fx= (at rel pos) 46) (fx= (at rel (fx+ pos 1)) 46)))
+            nil
+            (rel-path-valid-p rel (fx+ sl 1) n))))))
+  ;; Backward scan finding the last '/' index in s[0..i], or -1 when absent.
+  (def- last-slash-idx ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (last-slash-idx s (fx- i 1)))))
+  ;; Collects uncached ancestor directory prefixes walking upward from dir[0..end) until hitting a cached prefix in seen or root; returns list in top-down order (avoids re-slicing immediate parent on miss).
+  (def- collect-uncached-dirs ((dir str) (end i64) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (fx<= end 0)
+      acc
+      (let ((cur (sub dir 0 end)))
+        (if (has seen cur)
+          acc
+          (let ((sl (last-slash-idx dir (fx- end 1))))
+            (collect-uncached-dirs dir (if (fx< sl 0) 0 sl) seen (cons cur acc)))))))
+  ;; Probes each uncached relative directory prefix in top-down order and caches verified S_IFDIR prefixes in seen.
+  (def- probe-dir-chain ((root str) (dirs (list str)) (seen (map str bool))) -> (pair bool (map str bool)) (!fs-ro !try)
+    (if (null dirs)
+      (cons t seen)
+      (let ((d (car dirs)))
+        (if (not (eq (probe-dir-entry (cat root "/" d)) 'dir))
+          (cons nil seen)
+          (probe-dir-chain root (cdr dirs) (put seen d t))))))
+  ;; Validates full relative path rel before any syscall, then checks its immediate parent in seen (O(|rel|) on cache hit; on cold misses each unique ancestor is probed via sys-lstat because Alien has no fd-relative fstatat). Production directory scans use direct O(N) no-follow traversal in walk-aln-locs and bypass this path-list validator.
+  (def- check-ancestors-loop ((root str) (rel str) (n i64) (seen (map str bool))) -> (pair bool (map str bool)) (!fs-ro !try)
+    (if (not (rel-path-valid-p rel 0 n))
+      (cons nil seen)
+      (let ((sl (last-slash-idx rel (fx- n 1))))
+        (if (fx< sl 0)
+          (cons t seen)
+          (let ((parent (sub rel 0 sl)))
+            (if (has seen parent)
+              (cons t seen)
+              (let ((psl (last-slash-idx parent (fx- sl 1))))
+                (probe-dir-chain root (collect-uncached-dirs parent (if (fx< psl 0) 0 psl) seen (list parent)) seen))))))))
+  ;; True when all 7 generator-owned template shards exist as regular files directly inside dir.
+  (def- all-shards-reg-p ((dir str) (names (list str))) -> bool (!fs-ro !try)
+    (cond ((null names) t) ((not (lstat-reg-p (try-lstat (cat dir "/" (car names))))) nil) (t (all-shards-reg-p dir (cdr names)))))
+  ;; True for generator-owned src/ relative paths excluded from hand-written LOC and file-cap checks: top-level xa_compiler_all.aln plus the 7 template shards at the active complete layout only.
+  (def- generated-src-rel-p ((rel str) (nested-tmpl bool) (shards-ok bool)) -> bool
+    (or (equal rel "xa_compiler_all.aln")
+        (and shards-ok
+             (if nested-tmpl
+               (and (s/starts-with rel "air/rt/x64_tmpl/") (rt-tmpl-shard-p (sub rel 16 (len rel))))
+               (rt-tmpl-shard-p rel)))))
+  ;; Internal loop of scan-aln-paths enforcing strict root containment (no ./.. segments), memoized non-symlink intermediate ancestors, and active-layout-only shard exemption.
+  (def- scan-aln-paths-ex ((paths (list str)) (rnorm str) (pfx str) (skip-gen bool) (nested-tmpl bool) (shards-ok bool) (seen (map str bool)) (acc (list any))) -> (vec any) (!fs-ro !try)
+    (if (null paths) (vec t acc "") (let* ((p (car paths)) (n (sh/basename p)))
+        (if (not (s/starts-with p pfx)) (vec nil nil (cat "path outside scan root: " p))
+          (let* ((rel (sub p (len pfx) (len p))) (anc (check-ancestors-loop rnorm rel (len rel) seen))
+                 (anc-ok (car anc)) (seen2 (cdr anc)))
+            (if (not anc-ok) (vec nil nil (cat "invalid or symlinked ancestor for: " p))
+              (let ((st (try-lstat p)))
+                (cond ((not (lstat-reg-p st)) (vec nil nil (cat "not a regular file: " p)))
+                  ((and skip-gen (generated-src-rel-p rel nested-tmpl shards-ok))
+                   (scan-aln-paths-ex (cdr paths) rnorm pfx skip-gen nested-tmpl shards-ok seen2 acc))
+                  (t (let ((tr (xa-try (lambda () -> str (read-file p))))) (if (not (eq (at tr 0) 'ok)) (vec nil nil (cat "cannot read " p))
+                       (let ((st2 (try-lstat p))) (if (and (lstat-reg-p st2) (fx= (len (at tr 1)) (car st2)))
+                           (scan-aln-paths-ex (cdr paths) rnorm pfx skip-gen nested-tmpl shards-ok seen2
+                                              (cons (vec n (count-lines (at tr 1) 0 0) rel) acc))
+                           (vec nil nil (cat "file changed during scan: " p)))))))))))))))
+  ;; Reads each enumerated regular .aln path under root-dir and counts lines; returns #(ok_bool recs err_msg) where each rec is #(name lines rel). Enforces strict root containment (rejecting ./.. segments), memoized non-symlink root/ancestors, and S_IFREG before skipping generated-src-rel-p so symlinks/FIFOs/out-of-root paths fail closed. Assumes a quiescent checkout during the scan (not concurrently modified by a writer): Alien has no descriptor-relative openat/O_NOFOLLOW/O_NONBLOCK primitive (see lib/fs_safe.aln), so try-lstat rejects non-regular/symlink/FIFO entries before read-file and re-verifies S_IFREG and byte length after read-file.
+  (def scan-aln-paths ((paths (list str)) (root-dir str) (skip-gen bool) (acc (list any))) -> (vec any) (!io !fs-ro !exec !try)
+    (let* ((rnorm (strip-slash root-dir)) (pfx (if (equal rnorm "/") "/" (cat rnorm "/"))))
+      (if (not (eq (probe-dir-entry rnorm) 'dir)) (vec nil nil (cat "directory missing, unreadable, or symlink: " root-dir))
+        (let* ((tdir (if skip-gen (rt-tmpl-shard-dir rnorm) rnorm))
+               (nested (and skip-gen (not (equal tdir "")) (not (equal tdir rnorm))))
+               (shards-ok (and skip-gen (not (equal tdir "")) (all-shards-reg-p tdir (rt-tmpl-shard-names)))))
+          (if (and skip-gen (equal tdir "")) (vec nil nil (cat "directory missing, unreadable, or symlink: " rnorm "/air/rt/x64_tmpl"))
+            (scan-aln-paths-ex paths rnorm pfx skip-gen nested shards-ok (make-map) acc))))))
+  ;; Processes pre-order `find -P -mindepth 1 -print0` entries in a single O(N) pass: lstats each entry once, records verified non-symlink directories in `seen-dir` (failing closed on generated-path dirs and all symlinks), and checks each `.aln` file's immediate parent in `seen-dir` in O(1) (zero ancestor prefix re-probing). Returns #(ok_bool recs err_msg).
+  (def- scan-find-entries ((paths (list str)) (pfx str) (pfx-len i64) (skip-gen bool) (nested bool) (shards-ok bool)
+                           (seen-dir (map str bool)) (acc (list any))) -> (vec any) (!fs-ro !try)
+    (if (null paths)
+      (vec t acc "")
+      (let ((full (car paths)))
+        (if (or (not (s/starts-with full pfx)) (fx<= (len full) pfx-len))
+          (vec nil nil (cat "path escapes root: " full))
+          (let ((rel (sub full pfx-len (len full))))
+            (if (not (rel-path-valid-p rel 0 (len rel)))
+              (vec nil nil (cat "invalid relative path: " full))
+              (let* ((ls (last-slash-idx rel (fx- (len rel) 1)))
+                     (parent (if (fx< ls 0) "" (sub rel 0 ls)))
+                     (e (if (fx< ls 0) rel (sub rel (fx+ ls 1) (len rel))))
+                     (st (try-lstat full))
+                     (m (if (pairp st) (fxand (nth 2 st) 61440) -1)))
+                (cond
+                  ((not (pairp st)) (vec nil nil (cat "lstat failed: " full)))
+                  ((fx= m 40960) (vec nil nil (cat "not a regular file: " full)))
+                  ((not (has seen-dir parent)) (vec nil nil (cat "unverified parent directory: " full)))
+                  ((fx= m 16384)
+                   (if (and skip-gen (generated-src-rel-p rel nested shards-ok))
+                     (vec nil nil (cat "not a regular file: " full))
+                     (scan-find-entries (cdr paths) pfx pfx-len skip-gen nested shards-ok (put seen-dir rel t) acc)))
+                  ((s/ends-with e ".aln")
+                   (cond
+                     ((not (fx= m 32768)) (vec nil nil (cat "not a regular file: " full)))
+                     ((and skip-gen (generated-src-rel-p rel nested shards-ok))
+                      (scan-find-entries (cdr paths) pfx pfx-len skip-gen nested shards-ok seen-dir acc))
+                     (t (let ((tr (xa-try (lambda () -> str (read-file full)))))
+                          (if (not (eq (at tr 0) 'ok))
+                            (vec nil nil (cat "cannot read " full))
+                            (let ((st2 (try-lstat full)))
+                              (if (and (lstat-reg-p st2) (fx= (len (at tr 1)) (car st2)))
+                                (scan-find-entries (cdr paths) pfx pfx-len skip-gen nested shards-ok seen-dir
+                                                   (cons (vec e (count-lines (at tr 1) 0 0) rel) acc))
+                                (vec nil nil (cat "file changed during scan: " full)))))))))
+                  (t (scan-find-entries (cdr paths) pfx pfx-len skip-gen nested shards-ok seen-dir acc))))))))))
+  ;; True iff any path in `paths` starts with `pfx`.
+  (def- any-path-starts-with-p ((paths (list str)) (pfx str)) -> bool
+    (cond ((null paths) nil) ((s/starts-with (car paths) pfx) t) (t (any-path-starts-with-p (cdr paths) pfx))))
+  ;; Recursively collects #(name lines rel) for regular .aln files under dir via one checked `find -P -mindepth 1 -print0` (distinguishing EOF, empty dirs, EACCES, and partial-read EIO) followed by single-pass pre-order lstat validation with O(1) immediate-parent verification; reuses the single `src/` traversal for template-shard layout classification without an extra probe. Returns #(ok_bool recs err_msg).
   (def- scan-aln-locs ((dir str) (skip-gen bool) (prune-build bool)) -> (vec any) (!io !fs-ro !exec !try)
-    (let ((fr (find-regular-paths dir 0 "*.aln" prune-build))) (if (at fr 0) (scan-aln-paths (at fr 1) (find-dir-arg dir) skip-gen nil) fr)))
+    (let ((rnorm (strip-slash dir)))
+      (if (not (eq (probe-dir-entry rnorm) 'dir))
+        (vec nil nil (cat "directory missing, unreadable, or symlink: " dir))
+        (let* ((darg (find-dir-arg rnorm))
+               (pfx (if (equal darg "/") "/" (cat darg "/")))
+               (argv (if prune-build
+                       (list "find" "-P" darg "-mindepth" "1"
+                             "(" "-type" "d" "(" "-name" "build" "-o" "-name" ".git" "-o" "-name" "__pycache__" ")" "-prune" ")"
+                             "-o" "-print0")
+                       (list "find" "-P" darg "-mindepth" "1" "-print0")))
+               (r (sh/exec-cmd argv "")))
+          (if (not (fx= (at r 0) 0))
+            (vec nil nil (cat "cannot read directory: " dir " (rc=" (str (at r 0)) ")"))
+            (let* ((paths (split-nul (at r 1) 0 nil))
+                   (tdir (if skip-gen (rt-tmpl-shard-dir-with rnorm paths (cat pfx "air/rt/x64_tmpl/")) rnorm))
+                   (nested (and skip-gen (not (equal tdir "")) (not (equal tdir rnorm))))
+                   (shards-ok (and skip-gen (not (equal tdir "")) (all-shards-reg-p tdir (rt-tmpl-shard-names)))))
+              (if (and skip-gen (equal tdir ""))
+                (vec nil nil (cat "directory missing, unreadable, or symlink: " rnorm "/air/rt/x64_tmpl"))
+                (scan-find-entries paths pfx (len pfx) skip-gen nested shards-ok (put (make-map) "" t) nil))))))))
   ;; Summarizes #(name lines) records into #(total_loc over_cap_count max_loc).
   (def- summarize-locs ((xs (list any)) (cap i64) (tot i64) (over i64) (mx i64)) -> (vec i64) (if (null xs) (vec tot over mx)
       (let ((k (at (car xs) 1))) (summarize-locs (cdr xs) cap (fx+ tot k) (if (fx> k cap) (fx+ over 1) over) (if (fx> k mx) k mx)))))
@@ -394,9 +528,9 @@
                  ((v2 (!vec any)) (vec-set v1 pos x))) (top-k-loc-loop (cdr xs) k nsz v2))))))
   ;; Selects the top `k` `#(lines name)` records descending by slot 0, preserving input order on ties.
   (def- top-k-loc-desc ((xs (list any)) (k i64)) -> (list any) (if (or (null xs) (fx<= k 0)) nil (top-k-loc-loop xs k 0 (vec-make k (car xs)))))
-  ;; Collects src/ files within 50 lines of the 3000-line cap as #(lines name).
+  ;; Collects src/ files within 50 lines of the 3000-line cap as #(lines rel).
   (def- near-cap-recs ((xs (list any)) (acc (list any))) -> (list any) (cond ((null xs) acc)
-      ((fx>= (at (car xs) 1) 2950) (near-cap-recs (cdr xs) (cons (vec (at (car xs) 1) (at (car xs) 0)) acc))) (t (near-cap-recs (cdr xs) acc))))
+      ((fx>= (at (car xs) 1) 2950) (near-cap-recs (cdr xs) (cons (vec (at (car xs) 1) (at (car xs) 2)) acc))) (t (near-cap-recs (cdr xs) acc))))
   ;; Formats near-cap records as human-readable notes.
   (def- fmt-near-notes ((xs (list any)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (fmt-near-notes (cdr xs)
                       (cons (cat "src/" (at (car xs) 1) " has " (str (at (car xs) 0)) " lines (cap 3000)") acc))))
@@ -409,9 +543,49 @@
           -1))))
   ;; Sums metadata byte sizes of enumerated regular shard paths via caught sys-lstat; returns -1 if any path is missing, symlinked, non-regular, or cannot be lstat'ed (metadata access only; does not open shard contents).
   (def sum-shard-bytes ((paths (list str))) -> i64 (!fs-ro !try) (sum-shard-bytes-loop paths 0))
-  ;; Total metadata byte size of all 7 generator-owned runtime template shards under top-level root/src; fails closed (-1) if root/src is missing/symlink/unsearchable or any of the 7 shards cannot be lstat'ed as S_IFREG.
-  (def rt-templates-bytes ((root str)) -> i64 (!io !fs-ro !exec !try) (let ((sdir (cat root "/src"))) (if (not (lstat-dir-p (try-lstat sdir))) -1
-        (sum-shard-bytes (rt-tmpl-shard-paths sdir (rt-tmpl-shard-names) nil)))))
+  ;; Checked bounded immediate-child directory emptiness probe (`find -P <darg> -mindepth 1 -maxdepth 1 -print -quit`): captures at most one path and returns 'empty, 'nonempty, or 'bad (EACCES/EIO/exec error).
+  (def- dir-empty-state ((d str)) -> sym (!io !fs-ro !exec !try)
+    (let* ((darg (find-dir-arg d))
+           (r (sh/exec-cmd (list "find" "-P" darg "-mindepth" "1" "-maxdepth" "1" "-print" "-quit") "")))
+      (cond ((not (fx= (at r 0) 0)) 'bad) ((equal (at r 1) "") 'empty) (t 'nonempty))))
+  ;; Resolves the runtime template shard directory: reuses `paths-opt` (non-nil list or `'probe`) when available to avoid a redundant directory scan; returns sdir/air/rt/x64_tmpl, sdir, or "" (fail-closed).
+  (def- rt-tmpl-shard-dir-with ((sdir str) (paths-opt any) (nest-pfx str)) -> str (!io !fs-ro !exec !try)
+    (if (not (eq (probe-dir-entry sdir) 'dir))
+      ""
+      (let* ((d1 (cat sdir "/air"))
+             (k1 (probe-dir-entry d1)))
+        (cond
+          ((eq k1 'missing) sdir)
+          ((not (eq k1 'dir)) "")
+          (t
+           (let* ((d2 (cat d1 "/rt"))
+                  (k2 (probe-dir-entry d2)))
+             (cond
+               ((eq k2 'missing) sdir)
+               ((not (eq k2 'dir)) "")
+               (t
+                (let* ((d3 (cat d2 "/x64_tmpl"))
+                       (k3 (probe-dir-entry d3)))
+                  (cond
+                    ((eq k3 'missing) sdir)
+                    ((eq k3 'dir)
+                     (let ((es
+                             (cond
+                               ((eq paths-opt 'probe) (dir-empty-state d3))
+                               ((any-path-starts-with-p paths-opt nest-pfx)
+                                'nonempty)
+                               (t 'empty))))
+                       (cond ((eq es 'empty) sdir) ((eq es 'nonempty) d3) (t ""))))
+                    (t "")))))))))))
+  ;; Resolve active runtime template-shard directory under `sdir` (`src/air/rt/x64_tmpl` if non-empty, else `sdir`, or `""` on error) via standalone probe.
+  (def- rt-tmpl-shard-dir ((sdir str)) -> str (!io !fs-ro !exec !try)
+    (rt-tmpl-shard-dir-with sdir 'probe ""))
+  ;; Total metadata byte size of all 7 generator-owned runtime template shards under root/src/air/rt/x64_tmpl (if present) or root/src; fails closed (-1) if root/src or any nested dir component is missing/symlink/unsearchable or any shard is not S_IFREG.
+  (def rt-templates-bytes ((root str)) -> i64 (!io !fs-ro !exec !try)
+    (let ((sdir (cat root "/src")))
+      (if (not (lstat-dir-p (try-lstat sdir))) -1
+        (let ((tdir (rt-tmpl-shard-dir sdir)))
+          (if (equal tdir "") -1 (sum-shard-bytes (rt-tmpl-shard-paths tdir (rt-tmpl-shard-names) nil)))))))
   ;; Checks src/ (3000), lib/ (2000), and tools/ (3000) file caps; returns #(src_loc src_over src_max lib_loc lib_over tools_over near_notes scan_errs tools_loc lib_recs) with -1 on failed trees.
   (def check-file-caps ((root str)) -> (vec any) (!io !fs-ro !exec !try) (let* ((gen-all (cat root "/src/xa_compiler_all.aln")) (gen-st (try-lstat gen-all))
            (sr0 (scan-aln-locs (cat root "/src") t nil)) (sr (if (and (pairp gen-st) (not (lstat-reg-p gen-st))) (vec nil nil (cat "not a regular file: " gen-all))
