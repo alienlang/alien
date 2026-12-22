@@ -1,0 +1,408 @@
+;;; ext/ml/kernels/rt_dist_shm_dma_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_dist_shm_dma.h.
+;;;
+;;; Implements SHM ring/CP/DMA-cap byte-offset geometry, SHM name & boot_id validation, chunking &
+;;; CTA sizing heuristics, NUMA fallocate & AVX-512 worker slice partitioning, collective setup record &
+;;; Phase-1 physical topology/UUID/PCI-BDF uniqueness verification, and collective eligibility routing.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist_shm_dma.h).
+(def xa-dma-layout-src ()
+  '(
+    ;; Header prefix of 256-byte RtDmaRec.
+    (struct-layout DmaRecHdr
+      (magic u32) (rank u32) (ok u32) (phase u32)
+      (aux0 u64) (aux1 u64))
+
+    ;; Header prefix of 256-byte RtDmaCapRec.
+    (struct-layout DmaCapRecHdr
+      (magic u32) (rank u32) (ok u32) (phase u32)
+      (eligible_local u32) (force_local u32) (zc_ctas u32) (p2p_direct_mask u32)
+      (boot_id_lo u64) (boot_id_hi u64)
+      (gpu_uuid_lo u64) (gpu_uuid_hi u64)
+      (pci_bdf u64) (chunk_kb u64) (min_bytes u64))
+
+    ;; Per-rank SHM setup ranges output (64 bytes).
+    (struct-layout DmaSetupRanges
+      (ag_off i64) (ag_len i64)
+      (rs_in_off i64) (rs_in_len i64)
+      (rs_out_off i64) (rs_out_len i64)
+      (ar_ooff i64) (ar_olen i64))
+
+    ;; Collective routing query for rt_dma_cap_coll (72 bytes).
+    (struct-layout DmaCollPlanIn
+      (w i64) (kind i64) (dtype i64) (op_code i64) (ptr_or i64)
+      (in_bytes i64) (out_bytes i64) (cfg_has_min i64) (cfg_min_bytes i64))
+
+    ;; Eligibility query for rt_dma_cap_ar_rmsnorm (72 bytes).
+    (struct-layout DmaRmsCheckIn
+      (w i64) (in_dt i64) (w_dt i64) (out_dt i64) (res_dt i64)
+      (rows i64) (cols i64) (in_bytes i64) (align_mask i64))))
+
+;; SHM offset geometry, CP sizing planner, and unsigned division helper.
+(def xa-dma-geom-src ()
+  '(
+    ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
+    (def- dma_udiv64 ((a i64) (b i64)) -> i64
+      (if (or (= b 0) (u< a b)) (return 0))
+      (let* ((sh i64 (- (clz b) (clz a)))
+             (d i64 (shl b sh))
+             (q i64 0)
+             (rem i64 a)
+             (k i64 sh))
+        (while (>= k 0)
+          (set! q (shl q 1))
+          (if (u>= rem d)
+            (progn
+              (set! rem (- rem d))
+              (set! q (bit-or q 1))))
+          (set! d (shr d 1))
+          (set! k (- k 1)))
+        (return q)))
+
+    ;; Unified SHM byte-offset & total-size dispatcher (kinds 0..12 covering AG, RS, AR, CP, and DMA-cap layouts).
+    (def dma_as_offset ((kind i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+      (if (= kind 0) (return (+ 8192 (shl (+ (shl a 2) b) 22))))
+      (if (= kind 1) (return (+ 8192 (shl a 24))))
+      (if (= kind 2) (return (+ (+ 8192 (shl a 24)) (shl (+ (shl (+ (* b a) c) 3) d) 20))))
+      (if (= kind 3) (return (+ (+ (+ 8192 (shl a 24)) (shl (* a a) 23)) (shl (+ (shl b 3) c) 20))))
+      (if (= kind 4) (return (+ (+ (+ (+ 8192 (shl a 24)) (shl (* a a) 23)) (shl a 23)) (shl b 20))))
+      (if (= kind 5) (return (+ (+ 8192 (shl a 24)) (+ (shl (* a a) 23) (shl (+ a 1) 23)))))
+      (if (= kind 6) (return (* (+ (shl b 1) c) a)))
+      (if (= kind 7)
+        (let ((dst i64 (bit-and d 65535)) (slot i64 (shr d 16)))
+          (return (+ (* (shl a 1) b) (* (+ (shl dst 1) slot) c)))))
+      (if (= kind 8) (return (+ (+ (* (shl a 1) b) (* (shl a 1) c)) (* d c))))
+      (if (= kind 9) (return (+ 40960 (shl (+ (shl a 2) b) 21))))
+      (if (= kind 10) (return (+ 40960 (shl a 23))))
+      (if (= kind 11) (return (+ (+ 40960 (shl a 23)) (shl (+ (shl b 1) c) 20))))
+      (if (= kind 12) (return (+ (+ 40960 (shl a 23)) (shl a 21))))
+      (return -1))
+
+    ;; Validates AG (kind==0: out_n == in_n * W without overflow) or RS (kind==1: in_n % W == 0 && out_n == in_n/W && !alias).
+    (def dma_as_validate_ag_rs ((kind i64) (w i64) (in_n i64) (out_n i64) (alias i64)) -> i64
+      (if (or (<= w 0) (< in_n 0) (< out_n 0)) (return -1))
+      (if (= kind 0)
+        (progn
+          (if (and (> in_n 0) (!= (umulh in_n w) 0)) (return -1))
+          (let ((exp i64 (* in_n w)))
+            (if (or (< exp 0) (!= out_n exp)) (return -1))
+            (return 0))))
+      (let* ((q i64 (call-leaf dma_udiv64 in_n w))
+             (rem i64 (- in_n (* q w))))
+        (if (or (!= rem 0) (!= out_n q)) (return -1))
+        (if (!= alias 0) (return -2))
+        (return 0)))
+
+    ;; Validates SHM_DMA_AR_ASYNC slice bounds; returns 0 ok, -1 numel mismatch, -2 out of bounds.
+    (def dma_as_validate_ar_slice ((in_n i64) (out_n i64) (has_slice i64) (off i64) (snum i64)) -> i64
+      (if (= has_slice 0)
+        (return (if (= in_n out_n) 0 -1)))
+      (if (or (< off 0) (< snum 0) (> off in_n) (> snum (- in_n off))
+              (> off out_n) (> snum (- out_n off)))
+        (return -2))
+      (return 0))
+
+    ;; Plans CP SHM strides (4 KiB aligned, min 4096) and total size (<= 64 GiB); writes [kv_st, dkv_st, total] to out.
+    (def dma_as_cp_prepare_plan ((w i64) (kv_bytes i64) (dkv_bytes i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 24) (< w 2) (> w 8)
+              (u> kv_bytes (- -1 4095)) (u> dkv_bytes (- -1 4095)))
+        (return -1))
+      (let ((kv_st i64 (bit-and (+ kv_bytes 4095) (bit-not 4095)))
+            (dkv_st i64 (bit-and (+ dkv_bytes 4095) (bit-not 4095))))
+        (if (u< kv_st 4096) (set! kv_st 4096))
+        (if (u< dkv_st 4096) (set! dkv_st 4096))
+        (let ((w2 i64 (shl w 1)) (w3 i64 (* w 3)))
+          (if (or (!= (umulh w2 kv_st) 0) (!= (umulh w3 dkv_st) 0)) (return -1))
+          (let ((kv_tot i64 (* w2 kv_st))
+                (dkv_tot i64 (* w3 dkv_st)))
+            (if (or (u> kv_tot 68719476736) (u> dkv_tot 68719476736)
+                    (u> kv_tot (- 68719476736 dkv_tot)))
+              (return -1))
+            (let ((tot i64 (+ kv_tot dkv_tot)))
+              (put-u64! out 0 kv_st)
+              (put-u64! out 8 dkv_st)
+              (put-u64! out 16 tot)
+              (return 0))))))))
+
+;; SHM name validation, boot_id UUID parsing, env integer parsing, chunking, CTA & slice partitioning.
+(def xa-dma-sched-src ()
+  '(
+    ;; Validates POSIX SHM name: starts with '/', matches prefix, len in (plen, 64), chars in [a-zA-Z0-9_-].
+    (def dma_as_shm_name_ok ((name (slice u8)) (prefix (slice u8))) -> i64
+      (let ((nlen i64 (len name)) (plen i64 (len prefix)))
+        (if (or (<= plen 0) (<= nlen plen) (>= nlen 64) (< nlen 2)) (return 0))
+        (if (!= (at name 0) 47) (return 0))
+        (let ((i i64 0))
+          (while (< i plen)
+            (if (!= (at name i) (at prefix i)) (return 0))
+            (set! i (+ i 1))))
+        (let ((i i64 1))
+          (while (< i nlen)
+            (let ((ch i64 (at name i)))
+              (if (not (or (and (>= ch 97) (<= ch 122))
+                           (and (>= ch 65) (<= ch 90))
+                           (and (>= ch 48) (<= ch 57))
+                           (= ch 45) (= ch 95)))
+                (return 0)))
+            (set! i (+ i 1))))
+        (return 1)))
+
+    ;; Parses 128-bit hex UUID from /proc/sys/kernel/random/boot_id into out[0..16); returns 1 ok / 0 fail.
+    (def dma_as_parse_boot_id ((buf (slice u8)) (out (slice u8 mut))) -> i64
+      (if (< (len out) 16) (return 0))
+      (put-u64! out 0 0)
+      (put-u64! out 8 0)
+      (let ((n i64 (len buf)) (i i64 0) (nib i64 0))
+        (while (and (< i n) (< nib 32))
+          (let ((ch i64 (at buf i)))
+            (if (or (= ch 45) (= ch 10) (= ch 13) (= ch 32))
+              (set! i (+ i 1))
+              (let ((v i64 -1))
+                (if (and (>= ch 48) (<= ch 57)) (set! v (- ch 48)))
+                (if (and (>= ch 97) (<= ch 102)) (set! v (- ch 87)))
+                (if (and (>= ch 65) (<= ch 70)) (set! v (- ch 55)))
+                (if (< v 0) (return 0))
+                (let ((bidx i64 (shr nib 1)))
+                  (if (= (bit-and nib 1) 0)
+                    (put! out bidx (shl v 4))
+                    (put! out bidx (bit-or (at out bidx) v))))
+                (set! nib (+ nib 1))
+                (set! i (+ i 1))))))
+        (if (!= nib 32)
+          (progn
+            (put-u64! out 0 0)
+            (put-u64! out 8 0)
+            (return 0)))
+        (if (and (= (load-u64 out 0) 0) (= (load-u64 out 8) 0)) (return 0))
+        (return 1)))
+
+    ;; Strictly parses unsigned decimal integer in [lo, hi] (unsigned bounds); writes u64 to out[0..8), returns 1 ok / 0 fail.
+    (def dma_as_parse_env_u64 ((s (slice u8)) (lo i64) (hi i64) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< (len out) 8)) (return 0))
+        (let ((i i64 0) (v i64 0))
+          (while (< i n)
+            (let ((d i64 (- (at s i) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v 1844674407370955161)
+                      (and (= v 1844674407370955161) (> d 5)))
+                (return 0))
+              (set! v (+ (* v 10) d)))
+            (set! i (+ i 1)))
+          (if (or (u< v lo) (u> v hi)) (return 0))
+          (put-u64! out 0 v)
+          (return 1))))
+
+    ;; Adaptive SHM DMA AllReduce chunk size heuristic.
+    (def dma_as_ar_chunk ((bytes i64)) -> i64
+      (if (u<= bytes 524288) (return 131072))
+      (if (u<= bytes 4194304) (return 262144))
+      (if (u<= bytes 16777216) (return 524288))
+      (return 1048576))
+
+    ;; DMA cap chunk size aligned to 64 KiB (or 16 B for small xfer) and clamped to [64 KiB, max_chunk].
+    (def dma_as_cap_chunk_bytes ((cfg_chunk_bytes i64) (xfer_bytes i64) (max_chunk i64)) -> i64
+      (let ((ch i64 max_chunk))
+        (if (u> cfg_chunk_bytes 0)
+          (set! ch cfg_chunk_bytes)
+          (if (u<= xfer_bytes 1048576)
+            (set! ch (shr (+ xfer_bytes 3) 2))
+            (if (u<= xfer_bytes 16777216)
+              (set! ch 1048576)
+              (set! ch 2097152))))
+        (if (u> ch 65536)
+          (set! ch (bit-and (+ ch 65535) (bit-not 65535)))
+          (set! ch (bit-and (+ ch 15) (bit-not 15))))
+        (if (and (u< ch 65536) (u>= xfer_bytes 65536)) (set! ch 65536))
+        (if (u> ch max_chunk) (set! ch max_chunk))
+        (if (= ch 0) (set! ch 16))
+        (return ch)))
+
+    ;; Rank-invariant adaptive ZC CTA count (2/4/8/16 clamped to [1, cfg_zc_ctas]).
+    (def dma_as_cap_zc_nctas ((cfg_zc_ctas i64) (xfer_b i64)) -> i64
+      (let ((n i64 16))
+        (if (u<= xfer_b 16384) (set! n 2)
+          (if (u<= xfer_b 65536) (set! n 4)
+            (if (u<= xfer_b 262144) (set! n 8))))
+        (if (u> n cfg_zc_ctas) (set! n cfg_zc_ctas))
+        (if (u< n 1) (set! n 1))
+        (return n)))
+
+    ;; Computes 64-element-aligned worker partition [lo, hi) into out[0..16).
+    (def dma_as_pool_part_range ((tot i64) (part i64) (parts i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (<= parts 0)) (return -1))
+      (let* ((lo0 i64 (if (= part 0) 0 (bit-and (+ (call-leaf dma_udiv64 (* tot part) parts) 63) (bit-not 63))))
+             (hi0 i64 (if (= (+ part 1) parts) tot (bit-and (+ (call-leaf dma_udiv64 (* tot (+ part 1)) parts) 63) (bit-not 63))))
+             (lo i64 (if (u> lo0 tot) tot lo0))
+             (hi i64 (if (u> hi0 tot) tot hi0)))
+        (put-u64! out 0 lo)
+        (put-u64! out 8 hi)
+        (return (if (u> hi lo) 1 0))))
+
+    ;; Computes 64B- or 16B-aligned 1/W slice [b0, b1) for AR worker reduction into out[0..16).
+    (def dma_as_ar_slice_range ((length i64) (rank i64) (w i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (<= w 0)) (return -1))
+      (let ((b0 i64 0) (b1 i64 0))
+        (if (u>= length (shl w 6))
+          (let ((u64s i64 (shr length 6)))
+            (set! b0 (shl (call-leaf dma_udiv64 (* u64s rank) w) 6))
+            (set! b1 (if (= (+ rank 1) w) length (shl (call-leaf dma_udiv64 (* u64s (+ rank 1)) w) 6))))
+          (let ((u16s i64 (shr length 4)))
+            (set! b0 (shl (call-leaf dma_udiv64 (* u16s rank) w) 4))
+            (set! b1 (if (= (+ rank 1) w) length (shl (call-leaf dma_udiv64 (* u16s (+ rank 1)) w) 4)))))
+        (put-u64! out 0 b0)
+        (put-u64! out 8 b1)
+        (return (if (u> b1 b0) 1 0))))
+
+    ;; Computes per-rank NUMA fallocate/zero ranges into 64-byte DmaSetupRanges out.
+    (def dma_as_setup_ranges ((w i64) (rank i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof DmaSetupRanges)) (< w 2) (> w 8) (< rank 0) (>= rank w)) (return -1))
+      (let* ((ar_sh i64 (bit-and (call-leaf dma_udiv64 1048576 w) (bit-not 4095)))
+             (ar_ooff i64 (* rank ar_sh))
+             (ar_olen i64 (if (= (+ rank 1) w) (- 1048576 ar_ooff) ar_sh)))
+        (field-put! DmaSetupRanges ag_off out 0 (call-leaf dma_as_offset 0 rank 0 0 0))
+        (field-put! DmaSetupRanges ag_len out 0 16777216)
+        (field-put! DmaSetupRanges rs_in_off out 0 (call-leaf dma_as_offset 2 w rank 0 0))
+        (field-put! DmaSetupRanges rs_in_len out 0 (shl w 23))
+        (field-put! DmaSetupRanges rs_out_off out 0 (call-leaf dma_as_offset 3 w rank 0 0))
+        (field-put! DmaSetupRanges rs_out_len out 0 8388608)
+        (field-put! DmaSetupRanges ar_ooff out 0 ar_ooff)
+        (field-put! DmaSetupRanges ar_olen out 0 ar_olen)
+        (return 0)))))
+
+;; Collective setup record verification, Phase-1 topology/UUID/BDF uniqueness, and collective routing.
+(def xa-dma-verify-src ()
+  '(
+    ;; Verifies W 256-byte RtDmaRec entries match magic, rank == j, phase, and ok != 0; returns 1 ok / 0 fail.
+    (def dma_as_recs_ok ((all (slice u8)) (w i64) (magic i64) (phase i64)) -> i64
+      (if (or (<= w 0) (> w 8) (< (len all) (shl w 8))) (return 0))
+      (let ((j i64 0))
+        (while (< j w)
+          (let ((off i64 (shl j 8)))
+            (if (or (!= (field-get DmaRecHdr magic all off) magic)
+                    (!= (field-get DmaRecHdr rank all off) j)
+                    (!= (field-get DmaRecHdr phase all off) phase)
+                    (= (field-get DmaRecHdr ok all off) 0))
+              (return 0)))
+          (set! j (+ j 1)))
+        (return 1)))
+
+    ;; Verifies W 256-byte CP Phase-1 RtDmaRec entries including matching aux0 == kv_st and aux1 == dkv_st.
+    (def dma_as_cp_recs_ok ((all (slice u8)) (w i64) (kv_st i64) (dkv_st i64)) -> i64
+      (if (= (call-leaf dma_as_recs_ok all w 843140420 1) 0) (return 0))
+      (let ((j i64 0))
+        (while (< j w)
+          (let ((off i64 (shl j 8)))
+            (if (or (!= (field-get DmaRecHdr aux0 all off) kv_st)
+                    (!= (field-get DmaRecHdr aux1 all off) dkv_st))
+              (return 0)))
+          (set! j (+ j 1)))
+        (return 1)))
+
+    ;; Verifies W 256-byte RtDmaCapRec entries match magic, rank == j, phase, and ok != 0; returns 1 ok / 0 fail.
+    (def dma_as_cap_recs_ok ((all (slice u8)) (w i64) (magic i64) (phase i64)) -> i64
+      (return (call-leaf dma_as_recs_ok all w magic phase)))
+
+    ;; Full fail-closed Phase-1 DMA cap negotiation validation across W 256-byte RtDmaCapRec entries:
+    ;; magic/rank/phase/ok, non-zero identical boot_id, all eligible, identical chunk_kb/zc_ctas/min_bytes/
+    ;; force_local, non-zero PCI BDF & GPU UUID, and pairwise distinct GPU UUIDs & PCI BDFs.
+    (def dma_as_cap_phase1_ok ((all (slice u8)) (w i64)) -> i64
+      (if (= (call-leaf dma_as_recs_ok all w 859917636 1) 0) (return 0))
+      (let* ((b0_lo i64 (field-get DmaCapRecHdr boot_id_lo all 0))
+             (b0_hi i64 (field-get DmaCapRecHdr boot_id_hi all 0))
+             (c0 i64 (field-get DmaCapRecHdr chunk_kb all 0))
+             (z0 i64 (field-get DmaCapRecHdr zc_ctas all 0))
+             (m0 i64 (field-get DmaCapRecHdr min_bytes all 0))
+             (f0 i64 (field-get DmaCapRecHdr force_local all 0))
+             (p i64 0))
+        (if (and (= b0_lo 0) (= b0_hi 0)) (return 0))
+        (while (< p w)
+          (let* ((po i64 (shl p 8))
+                 (ulo i64 (field-get DmaCapRecHdr gpu_uuid_lo all po))
+                 (uhi i64 (field-get DmaCapRecHdr gpu_uuid_hi all po))
+                 (bdf i64 (field-get DmaCapRecHdr pci_bdf all po)))
+            (if (or (!= (field-get DmaCapRecHdr eligible_local all po) 1)
+                    (!= (field-get DmaCapRecHdr boot_id_lo all po) b0_lo)
+                    (!= (field-get DmaCapRecHdr boot_id_hi all po) b0_hi)
+                    (!= (field-get DmaCapRecHdr chunk_kb all po) c0)
+                    (!= (field-get DmaCapRecHdr zc_ctas all po) z0)
+                    (!= (field-get DmaCapRecHdr min_bytes all po) m0)
+                    (!= (field-get DmaCapRecHdr force_local all po) f0)
+                    (= bdf 0)
+                    (and (= ulo 0) (= uhi 0)))
+              (return 0))
+            (let ((q i64 (+ p 1)))
+              (while (< q w)
+                (let* ((qo i64 (shl q 8))
+                       (qlo i64 (field-get DmaCapRecHdr gpu_uuid_lo all qo))
+                       (qhi i64 (field-get DmaCapRecHdr gpu_uuid_hi all qo))
+                       (qbdf i64 (field-get DmaCapRecHdr pci_bdf all qo)))
+                  (if (or (and (= ulo qlo) (= uhi qhi)) (= bdf qbdf)) (return 0)))
+                (set! q (+ q 1)))))
+          (set! p (+ p 1)))
+        (return 1)))
+
+    ;; Validates eligibility and selects route for rt_dma_cap_coll (72-byte DmaCollPlanIn):
+    ;; 0=fallback, 1=zc_ag, 2=emit_ag, 3=zc_rs, 4=emit_rs, 5=zc_ar, 6=emit_ar2, 7=zc_rs_ag, 8=emit_rs_ag.
+    (def dma_as_cap_coll_route ((in (slice u8))) -> i64
+      (if (< (len in) (sizeof DmaCollPlanIn)) (return 0))
+      (let* ((w i64 (field-get DmaCollPlanIn w in 0))
+             (kind i64 (field-get DmaCollPlanIn kind in 0))
+             (dt i64 (field-get DmaCollPlanIn dtype in 0))
+             (op i64 (field-get DmaCollPlanIn op_code in 0))
+             (ptr_or i64 (field-get DmaCollPlanIn ptr_or in 0))
+             (in_b i64 (field-get DmaCollPlanIn in_bytes in 0))
+             (out_b i64 (field-get DmaCollPlanIn out_bytes in 0))
+             (has_min i64 (field-get DmaCollPlanIn cfg_has_min in 0))
+             (cfg_min i64 (field-get DmaCollPlanIn cfg_min_bytes in 0)))
+        (if (or (< w 2) (> w 8)) (return 0))
+        (if (and (!= dt 0) (!= dt 8)) (return 0))
+        (if (and (or (= kind 1) (= kind 3)) (or (< op 0) (> op 2))) (return 0))
+        (if (!= (bit-and ptr_or 15) 0) (return 0))
+        (let* ((tot_b i64 (if (= kind 2) out_b in_b))
+               (min_b i64 (if (!= has_min 0) cfg_min (if (= kind 1) 524289 65536))))
+          (if (u< tot_b min_b) (return 0))
+          (if (= kind 2)
+            (progn
+              (if (!= (bit-and in_b 15) 0) (return 0))
+              (return (if (u<= in_b 524288) 1 2))))
+          (if (= kind 3)
+            (progn
+              (if (!= (bit-and out_b 15) 0) (return 0))
+              (return (if (and (u<= out_b 786432) (u<= (* (- w 1) out_b) 786432)) 3 4))))
+          (if (= kind 1)
+            (progn
+              (if (!= (bit-and in_b 15) 0) (return 0))
+              (if (u<= in_b 524288)
+                (progn
+                  (if (>= w 3)
+                    (let* ((sh i64 (call-leaf dma_udiv64 in_b w))
+                           (rem i64 (- in_b (* sh w))))
+                      (if (or (!= rem 0) (!= (bit-and sh 15) 0)) (return 0))))
+                  (return 5)))
+              (if (= w 2) (return 6))
+              (let* ((sh i64 (call-leaf dma_udiv64 in_b w))
+                     (rem i64 (- in_b (* sh w))))
+                (if (or (!= rem 0) (!= (bit-and sh 15) 0)) (return 0))
+                (return (if (and (u<= sh 786432) (u<= (* (- w 1) sh) 786432)) 7 8)))))
+          (return 0))))
+
+    ;; Validates eligibility for rt_dma_cap_ar_rmsnorm (72-byte DmaRmsCheckIn); returns 1 eligible / 0 fallback.
+    (def dma_as_cap_rmsnorm_ok ((in (slice u8))) -> i64
+      (if (< (len in) (sizeof DmaRmsCheckIn)) (return 0))
+      (let* ((w i64 (field-get DmaRmsCheckIn w in 0))
+             (in_dt i64 (field-get DmaRmsCheckIn in_dt in 0))
+             (w_dt i64 (field-get DmaRmsCheckIn w_dt in 0))
+             (out_dt i64 (field-get DmaRmsCheckIn out_dt in 0))
+             (res_dt i64 (field-get DmaRmsCheckIn res_dt in 0))
+             (rows i64 (field-get DmaRmsCheckIn rows in 0))
+             (cols i64 (field-get DmaRmsCheckIn cols in 0))
+             (in_b i64 (field-get DmaRmsCheckIn in_bytes in 0))
+             (am i64 (field-get DmaRmsCheckIn align_mask in 0)))
+        (if (or (< w 2) (> w 8)
+                (!= in_dt 8) (!= w_dt 8) (!= out_dt 8)
+                (and (>= res_dt 0) (!= res_dt 8))
+                (= rows 0) (u< cols 8) (!= (bit-and cols 7) 0)
+                (u> in_b 1048576) (!= (bit-and am 15) 0))
+          (return 0))
+        (return 1)))))

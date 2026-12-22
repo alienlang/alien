@@ -1,0 +1,613 @@
+;;; ext/ml/kernels/rt_dist_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_dist.h.
+;;;
+;;; Implements NCCL dtype/op/qmode/fault parsing & state, constant-time auth checks, RFC 3986 host
+;;; normalization, bootstrap/ring DistHello encoding & verification, DistPreflight schedule matching
+;;; (ring, NCCL all-gather, QComms), chunk bounds, AllGather/AllToAllv/QComms split planning & peer
+;;; packet validation, and integer collective reductions.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist.h).
+(def xa-dist-layout-src ()
+  '(
+    ;; Pinned DistHello wire header (148 bytes: magic[8], pg_id, rank, ring_port, auth_token[128]).
+    (struct-layout DistHelloHdr
+      (magic u64)
+      (pg_id u32)
+      (rank u32)
+      (ring_port u32))
+
+    ;; Pinned DistPreflight schedule record (32 bytes).
+    (struct-layout DistPfRec
+      (pg_id u32)
+      (op_code u32)
+      (seq_num i64)
+      (meta1 i64)
+      (meta2 u32)
+      (meta3 u32))
+
+    ;; Pinned RtDistFault state (20 bytes).
+    (struct-layout DistFaultSt
+      (env_parsed u8) (p1 u8) (p2 u8) (p3 u8)
+      (env_kind u32)
+      (env_rank u32)
+      (armed_kind u32)
+      (armed_rank u32))
+
+    ;; Pinned AllToAllv / QComms planner context (64 bytes).
+    (struct-layout DistA2avCtx
+      (w i64) (r i64) (es i64) (in_numel i64)
+      (qmode i64) (row_dim i64) (out_recv_tot i64) (out_wire_bytes i64))))
+
+;; Core math, dtype/op/qmode/fault parsing, constant-time auth, and host normalization.
+(def xa-dist-core-src ()
+  '(
+    ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
+    (def- dist_udiv64 ((a i64) (b i64)) -> i64
+      (if (or (= b 0) (u< a b)) (return 0))
+      (let* ((sh i64 (- (clz b) (clz a)))
+             (d i64 (shl b sh))
+             (q i64 0)
+             (rem i64 a)
+             (k i64 sh))
+        (while (>= k 0)
+          (set! q (shl q 1))
+          (if (u>= rem d)
+            (progn
+              (set! rem (- rem d))
+              (set! q (bit-or q 1))))
+          (set! d (shr d 1))
+          (set! k (- k 1)))
+        (return q)))
+
+    ;; Sign-extends low 32 bits of u into i64.
+    (def- dist_sext32 ((u i64)) -> i64
+      (return (if (>= u 2147483648) (- u 4294967296) u)))
+
+    ;; Maps RtDtype (0..9) to ncclDataType_t (1..9), or -1 if unsupported.
+    (def dist_as_dtype_to_nccl ((dt i64)) -> i64
+      (if (= dt 0) (return 7))
+      (if (= dt 1) (return 8))
+      (if (= dt 2) (return 2))
+      (if (= dt 3) (return 3))
+      (if (= dt 4) (return 4))
+      (if (= dt 5) (return 5))
+      (if (= dt 7) (return 6))
+      (if (= dt 8) (return 9))
+      (if (= dt 9) (return 1))
+      (return -1))
+
+    ;; Parses collective reduction op ("sum"->0, "mean"->1, "max"->2 when allow_max!=0) or -1.
+    (def dist_as_parse_redop ((s (slice u8)) (allow_max i64)) -> i64
+      (let ((n i64 (len s)))
+        (if (= n 3)
+          (let ((c0 i64 (at s 0)) (c1 i64 (at s 1)) (c2 i64 (at s 2)))
+            (if (and (= c0 115) (= c1 117) (= c2 109)) (return 0))
+            (if (and (!= allow_max 0) (= c0 109) (= c1 97) (= c2 120)) (return 2))
+            (return -1)))
+        (if (and (= n 4) (= (load-u32 s 0) 1851876717)) (return 1))
+        (return -1)))
+
+    ;; Parses QComms mode ("f32"->0, "bf16"->1, "f16"->2, "int8"->3) or -1.
+    (def dist_as_parse_qmode ((s (slice u8))) -> i64
+      (let ((n i64 (len s)))
+        (if (= n 3)
+          (let ((c0 i64 (at s 0)) (c1 i64 (at s 1)) (c2 i64 (at s 2)))
+            (if (and (= c0 102) (= c1 51) (= c2 50)) (return 0))
+            (if (and (= c0 102) (= c1 49) (= c2 54)) (return 2))
+            (return -1)))
+        (if (= n 4)
+          (let ((w i64 (load-u32 s 0)))
+            (if (= w 909207138) (return 1))
+            (if (= w 947154537) (return 3))))
+        (return -1)))
+
+    ;; Group containment check for single-group / declared-group validation.
+    (def dist_as_group_within ((g i64) (v i64)) -> i64
+      (if (or (< g 0) (>= g 16) (< v 0) (>= v 16)) (return 0))
+      (return (if (= g v) 1 0)))
+
+    ;; Validates rt_dist_init arguments; returns 0 ok, -1 pg_id, -2 active, -3 rank/W, -4 auth, -5 port.
+    (def dist_as_init_validate ((pg_id i64) (rank i64) (w i64) (port i64) (auth_len i64) (active i64)) -> i64
+      (if (or (< pg_id 0) (>= pg_id 16)) (return -1))
+      (if (!= active 0) (return -2))
+      (if (or (< w 1) (> w 256) (< rank 0) (>= rank w)) (return -3))
+      (if (or (<= auth_len 0) (>= auth_len 128)) (return -4))
+      (if (and (> w 1) (or (< port 1) (> port 65535))) (return -5))
+      (return 0))
+
+    ;; Constant-time byte comparison of two equal-length slices; returns 1 iff identical, else 0.
+    (def dist_as_ct_eq ((a (slice u8)) (b (slice u8))) -> i64
+      (let ((n i64 (len a)))
+        (if (!= n (len b)) (return 0))
+        (let ((diff i64 0) (i i64 0))
+          (while (< i n)
+            (set! diff (bit-or diff (bit-xor (at a i) (at b i))))
+            (set! i (+ i 1)))
+          (return (if (= diff 0) 1 0)))))))
+
+;; RFC 3986 host normalization and ring/chunk geometry helpers.
+(def xa-dist-ring-src ()
+  '(
+    ;; RFC 3986 host normalization (strips [ipv6] brackets and validates); writes NUL-terminated out.
+    ;; Returns -1 invalid, 0 ok unbracketed, 1 ok bracketed.
+    (def dist_as_normalize_host ((host (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len host)) (cap i64 (len out)))
+        (if (or (< n 0) (< cap 2)) (return -1))
+        (if (= n 0)
+          (progn
+            (put! out 0 0)
+            (return 0)))
+        (if (= (at host 0) 91)
+          (progn
+            (if (or (< n 3) (!= (at host (- n 1)) 93)) (return -1))
+            (let ((inner i64 (- n 2)) (has_colon i64 0) (i i64 1))
+              (if (>= inner cap) (return -1))
+              (while (< i (- n 1))
+                (let ((ch i64 (at host i)))
+                  (if (or (= ch 91) (= ch 93)) (return -1))
+                  (if (= ch 58) (set! has_colon 1))
+                  (put! out (- i 1) ch))
+                (set! i (+ i 1)))
+              (if (= has_colon 0) (return -1))
+              (put! out inner 0)
+              (return 1))))
+        (if (>= n cap) (return -1))
+        (let ((i i64 0))
+          (while (< i n)
+            (let ((ch i64 (at host i)))
+              (if (or (= ch 91) (= ch 93)) (return -1))
+              (put! out i ch))
+            (set! i (+ i 1))))
+        (put! out n 0)
+        (return 0)))
+
+    ;; Computes exact ring chunk start offset: r * (N / W) + (r * (N % W)) / W.
+    (def dist_as_chunk_start ((n i64) (r i64) (w i64)) -> i64
+      (if (or (<= n 0) (<= w 0) (<= r 0)) (return 0))
+      (let* ((q i64 (call-leaf dist_udiv64 n w))
+             (rem i64 (- n (* q w))))
+        (return (+ (* r q) (call-leaf dist_udiv64 (* r rem) w)))))
+
+    ;; Computes exact ring chunk end offset: (r + 1) * (N / W) + ((r + 1) * (N % W)) / W.
+    (def dist_as_chunk_end ((n i64) (r i64) (w i64)) -> i64
+      (return (call-leaf dist_as_chunk_start n (+ r 1) w)))
+
+    ;; Computes one ring step's (send_start, send_len, recv_start, recv_len) into out[0..32).
+    ;; phase: 0 = reduce-scatter (sc=(r-s-1)%W, rc=(r-s-2)%W), 1 = all-gather (sc=(r-s)%W, rc=(r-s-1)%W).
+    (def dist_as_ring_step ((n i64) (r_s_ph i64) (w i64) (out (slice u8 mut))) -> i64
+      (if (or (<= w 0) (< (len out) 32)) (return -1))
+      (let* ((r i64 (bit-and r_s_ph 65535))
+             (s i64 (bit-and (shr r_s_ph 16) 65535))
+             (ph i64 (shr r_s_ph 32))
+             (w2 i64 (shl w 1))
+             (sc0 i64 (if (= ph 0) (- (- (+ r w2) s) 1) (- (+ r w2) s)))
+             (rc0 i64 (- sc0 1))
+             (sc i64 (- sc0 (* (call-leaf dist_udiv64 sc0 w) w)))
+             (rc i64 (- rc0 (* (call-leaf dist_udiv64 rc0 w) w)))
+             (ss i64 (call-leaf dist_as_chunk_start n sc w))
+             (se i64 (call-leaf dist_as_chunk_end n sc w))
+             (rs i64 (call-leaf dist_as_chunk_start n rc w))
+             (re i64 (call-leaf dist_as_chunk_end n rc w)))
+        (put-u64! out 0 ss)
+        (put-u64! out 8 (- se ss))
+        (put-u64! out 16 rs)
+        (put-u64! out 24 (- re rs))
+        (return 0)))
+
+    ;; Computes overflow-checked ring scratch sizes into out[0..16): [acc_bytes, tmp_bytes]; returns 0 ok / -1 ovf.
+    (def dist_as_ring_buf_sizes ((numel i64) (w i64) (es i64) (is_lowp i64) (out (slice u8 mut))) -> i64
+      (if (or (< numel 0) (<= w 0) (<= es 0) (< (len out) 16)) (return -1))
+      (let* ((q i64 (call-leaf dist_udiv64 numel w))
+             (rem i64 (- numel (* q w)))
+             (mc i64 (+ q (if (!= rem 0) 1 0)))
+             (ew i64 (if (!= is_lowp 0) 4 es)))
+        (if (or (!= (umulh mc ew) 0) (< (* mc ew) 0)) (return -1))
+        (let ((tb i64 (* mc ew)) (ab i64 0))
+          (if (!= is_lowp 0)
+            (progn
+              (if (or (!= (umulh numel 4) 0) (< (* numel 4) 0)) (return -1))
+              (set! ab (* numel 4))))
+          (put-u64! out 0 ab)
+          (put-u64! out 8 tb)
+          (return 0))))))
+
+;; Fault-injection spec parser & state machine.
+(def xa-dist-fault-src ()
+  '(
+    ;; Matches fault name in spec[0..klen) against the 10 known fault names; returns 1..10 or 0.
+    (def- dist_fault_kind ((spec (slice u8)) (klen i64)) -> i64
+      (if (= klen 7)
+        (let ((w0 i64 (load-u32 spec 0)) (w1 i64 (load-u16 spec 4)) (w2 i64 (at spec 6)))
+          (if (and (= w0 1935634279) (= w1 26987) (= w2 112)) (return 2))
+          (if (and (= w0 1818193767) (= w1 29793) (= w2 101)) (return 3))
+          (return 0)))
+      (if (= klen 8)
+        (return (if (= (load-u64 spec 0) 8101820030085523829) 1 0)))
+      (if (= klen 10)
+        (return (if (and (= (load-u64 spec 0) 7742637086546686567) (= (load-u16 spec 8) 28777)) 5 0)))
+      (if (= klen 11)
+        (return (if (and (= (load-u64 spec 0) 6878245025304899183) (= (load-u16 spec 8) 26980) (= (at spec 10) 101)) 7 0)))
+      (if (= klen 12)
+        (return (if (and (= (load-u64 spec 0) 7310010047342408295) (= (load-u32 spec 8) 1952671082)) 4 0)))
+      (if (= klen 13)
+        (return (if (and (= (load-u64 spec 0) 6878245025304899183) (= (load-u32 spec 8) 1970562419) (= (at spec 12) 112)) 8 0)))
+      (if (= klen 14)
+        (return (if (and (= (load-u64 spec 0) 7021802722348199778) (= (load-u32 spec 8) 1701409646) (= (load-u16 spec 12) 29806)) 10 0)))
+      (if (= klen 15)
+        (return (if (and (= (load-u64 spec 0) 6878245025304899183) (= (load-u32 spec 8) 1635217262) (= (load-u16 spec 12) 25460) (= (at spec 14) 104)) 6 0)))
+      (if (= klen 18)
+        (return (if (and (= (load-u64 spec 0) 6878245025304899183) (= (load-u64 spec 8) 7742637120991552883) (= (load-u16 spec 16) 28777)) 9 0)))
+      (return 0))
+
+    ;; Parses DIST_FAULT spec ("none" or "<kind>[:<rank>]"); writes (kind, rank) to out[0..16), returns 1 ok / 0 err.
+    (def dist_as_fault_parse ((spec (slice u8)) (out (slice u8 mut))) -> i64
+      (if (< (len out) 16) (return 0))
+      (put-u64! out 0 0)
+      (put-u64! out 8 -1)
+      (let ((n i64 (len spec)))
+        (if (= n 0) (return 1))
+        (if (and (= n 4) (= (load-u32 spec 0) 1701736302)) (return 1))
+        (let ((klen i64 0))
+          (while (and (< klen n) (!= (at spec klen) 58))
+            (set! klen (+ klen 1)))
+          (let ((kind i64 (call-leaf dist_fault_kind spec klen)))
+            (if (= kind 0) (return 0))
+            (if (= klen n)
+              (progn
+                (put-u64! out 0 kind)
+                (return 1)))
+            (let ((i i64 (+ klen 1)) (r i64 0))
+              (if (>= i n) (return 0))
+              (while (< i n)
+                (let ((d i64 (- (at spec i) 48)))
+                  (if (or (< d 0) (> d 9)) (return 0))
+                  (set! r (+ (* r 10) d))
+                  (if (>= r 256) (return 0)))
+                (set! i (+ i 1)))
+              (put-u64! out 0 kind)
+              (put-u64! out 8 r)
+              (return 1))))))
+
+    ;; Consumes an armed or env fault matching (kind, rank) in RtDistFault; returns 1 iff triggered.
+    (def dist_as_fault_take ((st (slice u8 mut)) (kind i64) (rank i64)) -> i64
+      (if (< (len st) (sizeof DistFaultSt)) (return 0))
+      (let ((ak i64 (call-leaf dist_sext32 (field-get DistFaultSt armed_kind st 0)))
+            (ar i64 (call-leaf dist_sext32 (field-get DistFaultSt armed_rank st 0))))
+        (if (and (= ak kind) (or (< ar 0) (= ar rank)))
+          (progn
+            (field-put! DistFaultSt armed_kind st 0 0)
+            (return 1))))
+      (let ((ek i64 (call-leaf dist_sext32 (field-get DistFaultSt env_kind st 0)))
+            (er i64 (call-leaf dist_sext32 (field-get DistFaultSt env_rank st 0))))
+        (return (if (and (= ek kind) (or (< er 0) (= er rank))) 1 0))))))
+
+;; Bootstrap/ring DistHello encoding & verification, and DistPreflight schedule validation.
+(def xa-dist-wire-src ()
+  '(
+    ;; Builds a 148-byte DistHello packet in dst; pg_rank_port = pg | (rank << 16) | (port << 32).
+    (def dist_as_hello_build ((dst (slice u8 mut)) (auth (slice u8)) (pg_rank_port i64) (is_nccl i64)) -> i64
+      (if (or (< (len dst) 148) (< (len auth) 128)) (return -1))
+      (let ((pg i64 (bit-and pg_rank_port 65535))
+            (rk i64 (bit-and (shr pg_rank_port 16) 65535))
+            (pt i64 (bit-and (shr pg_rank_port 32) 4294967295))
+            (magic i64 (if (!= is_nccl 0) 3626615174083661121 3554557580045733185)))
+        (field-put! DistHelloHdr magic dst 0 magic)
+        (field-put! DistHelloHdr pg_id dst 0 pg)
+        (field-put! DistHelloHdr rank dst 0 rk)
+        (field-put! DistHelloHdr ring_port dst 0 pt)
+        (let ((i i64 0))
+          (while (< i 128)
+            (put-u64! dst (+ 20 i) (load-u64 auth i))
+            (set! i (+ i 8))))
+        (return 0)))
+
+    ;; Verifies a 148-byte DistHello packet against auth[0..128) and packed meta:
+    ;;   meta = pg | (w_or_prev << 16) | (is_nccl << 32) | (is_ring_peer << 33).
+    ;; Returns rank | (ring_port << 16) on valid packet, or -1 on any auth/magic/rank/port/cap failure.
+    (def dist_as_hello_verify ((hello (slice u8)) (auth (slice u8)) (meta i64)) -> i64
+      (if (or (< (len hello) 148) (< (len auth) 128)) (return -1))
+      (let* ((exp_pg i64 (bit-and meta 65535))
+             (w_or_prev i64 (bit-and (shr meta 16) 65535))
+             (is_nccl i64 (bit-and (shr meta 32) 1))
+             (is_ring i64 (bit-and (shr meta 33) 1))
+             (want_magic i64 (if (!= is_nccl 0) 3626615174083661121 3554557580045733185))
+             (got_magic i64 (field-get DistHelloHdr magic hello 0))
+             (got_pg i64 (call-leaf dist_sext32 (field-get DistHelloHdr pg_id hello 0)))
+             (got_rk i64 (call-leaf dist_sext32 (field-get DistHelloHdr rank hello 0)))
+             (got_pt i64 (call-leaf dist_sext32 (field-get DistHelloHdr ring_port hello 0)))
+             (diff i64 0)
+             (i i64 0))
+        (while (< i 128)
+          (set! diff (bit-or diff (bit-xor (at hello (+ 20 i)) (at auth i))))
+          (set! i (+ i 1)))
+        (if (or (!= got_magic want_magic) (!= got_pg exp_pg) (!= diff 0)) (return -1))
+        (if (!= is_ring 0)
+          (return (if (= got_rk w_or_prev) got_rk -1)))
+        (if (or (<= got_rk 0) (>= got_rk w_or_prev)) (return -1))
+        (if (!= is_nccl 0)
+          (progn
+            (if (= (bit-and got_pt 128) 0) (return -1))
+            (return (bit-or got_rk (shl (bit-and got_pt 63) 16)))))
+        (if (or (< got_pt 1) (> got_pt 65535)) (return -1))
+        (return (bit-or got_rk (shl got_pt 16)))))
+
+    ;; Verifies one 32-byte remote DistPreflight record against local; returns 1 match / 0 mismatch.
+    (def dist_as_preflight_match ((local (slice u8)) (remote (slice u8)) (check_meta1 i64)) -> i64
+      (if (or (< (len local) 32) (< (len remote) 32)) (return 0))
+      (if (or (!= (field-get DistPfRec pg_id remote 0) (field-get DistPfRec pg_id local 0))
+              (!= (field-get DistPfRec op_code remote 0) (field-get DistPfRec op_code local 0))
+              (!= (field-get DistPfRec seq_num remote 0) (field-get DistPfRec seq_num local 0))
+              (!= (field-get DistPfRec meta2 remote 0) (field-get DistPfRec meta2 local 0))
+              (!= (field-get DistPfRec meta3 remote 0) (field-get DistPfRec meta3 local 0)))
+        (return 0))
+      (let ((rm1 i64 (field-get DistPfRec meta1 remote 0)))
+        (if (< rm1 0) (return 0))
+        (if (and (!= check_meta1 0) (!= rm1 (field-get DistPfRec meta1 local 0))) (return 0))
+        (return 1)))
+
+    ;; Verifies all W 32-byte DistPreflight records in all_buf against local; w_flags = w | (check_meta1 << 16).
+    ;; Returns -1 when all ranks match, or the first mismatching rank index in [0, W).
+    (def dist_as_preflight_check_all ((local (slice u8)) (all_buf (slice u8)) (w_flags i64)) -> i64
+      (let* ((w i64 (bit-and w_flags 65535))
+             (chk1 i64 (bit-and (shr w_flags 16) 1)))
+        (if (or (< (len local) 32) (< (len all_buf) (shl w 5))) (return 0))
+        (let* ((l_pg i64 (field-get DistPfRec pg_id local 0))
+               (l_op i64 (field-get DistPfRec op_code local 0))
+               (l_seq i64 (field-get DistPfRec seq_num local 0))
+               (l_m1 i64 (field-get DistPfRec meta1 local 0))
+               (l_m2 i64 (field-get DistPfRec meta2 local 0))
+               (l_m3 i64 (field-get DistPfRec meta3 local 0))
+               (i i64 0))
+          (while (< i w)
+            (let* ((off i64 (shl i 5))
+                   (rm1 i64 (field-get DistPfRec meta1 all_buf off)))
+              (if (or (!= (field-get DistPfRec pg_id all_buf off) l_pg)
+                      (!= (field-get DistPfRec op_code all_buf off) l_op)
+                      (!= (field-get DistPfRec seq_num all_buf off) l_seq)
+                      (!= (field-get DistPfRec meta2 all_buf off) l_m2)
+                      (!= (field-get DistPfRec meta3 all_buf off) l_m3)
+                      (< rm1 0)
+                      (and (!= chk1 0) (!= rm1 l_m1)))
+                (return i)))
+            (set! i (+ i 1)))
+          (return -1))))
+
+    ;; Verifies one QComms DistPreflight record against local and expected_row_dim.
+    ;; Returns: 0 = ok, 1 = ok with remote data error (meta1 < 0), -1 = schedule mismatch.
+    (def dist_as_preflight_match_qcomms ((local (slice u8)) (remote (slice u8)) (expected_row_dim i64)) -> i64
+      (if (or (< (len local) 32) (< (len remote) 32)) (return -1))
+      (let* ((rm1 i64 (field-get DistPfRec meta1 remote 0))
+             (imin i64 (shl 1 63))
+             (rdim i64 (if (= rm1 imin) -1 (if (< rm1 0) (- 0 rm1) rm1))))
+        (if (or (!= (field-get DistPfRec pg_id remote 0) (field-get DistPfRec pg_id local 0))
+                (!= (field-get DistPfRec op_code remote 0) (field-get DistPfRec op_code local 0))
+                (!= (field-get DistPfRec seq_num remote 0) (field-get DistPfRec seq_num local 0))
+                (!= (field-get DistPfRec meta2 remote 0) (field-get DistPfRec meta2 local 0))
+                (!= (field-get DistPfRec meta3 remote 0) (field-get DistPfRec meta3 local 0))
+                (!= rdim expected_row_dim))
+          (return -1))
+        (return (if (< rm1 0) 1 0))))))
+
+;; AllGather / AllToAllv / QComms split planners, peer packet verifiers, and integer reductions.
+(def xa-dist-plan-src ()
+  '(
+    ;; Checked unsigned multiply: returns -1 on overflow (result > INT64_MAX), else a * b.
+    (def- dist_mul_i64_ok ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (or (= a 0) (= b 0)) (return 0))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (return (if (< p 0) -1 p))))
+
+    ;; Computes quantized wire bytes for nelem elements under qmode (1=bf16, 2=f16, 3=int8), or -1 on error.
+    (def dist_as_quant_split_bytes ((nelem i64) (qmode i64) (row_dim i64)) -> i64
+      (if (< nelem 0) (return -1))
+      (if (= nelem 0) (return 0))
+      (if (or (= qmode 1) (= qmode 2))
+        (return (call-leaf dist_mul_i64_ok nelem 2)))
+      (if (= qmode 3)
+        (progn
+          (if (<= row_dim 0) (return -1))
+          (let* ((nrows i64 (call-leaf dist_udiv64 nelem row_dim))
+                 (rem i64 (- nelem (* nrows row_dim))))
+            (if (!= rem 0) (return -1))
+            (if (> row_dim (- 9223372036854775807 8)) (return -1))
+            (return (call-leaf dist_mul_i64_ok nrows (+ row_dim 8))))))
+      (return -1))
+
+    ;; Plans AllGather byte_offsets[0..W) and byte_lens[0..W) packed in offs_lens[0..16*W); returns total_numel or -1.
+    (def dist_as_allgather_plan ((numels (slice u8)) (offs_lens (slice u8 mut)) (w i64) (es i64)) -> i64
+      (if (or (<= w 0) (> w 256) (<= es 0)
+              (< (len numels) (shl w 3)) (< (len offs_lens) (shl w 4)))
+        (return -1))
+      (let ((tot i64 0) (i i64 0) (lbase i64 (shl w 3)))
+        (while (< i w)
+          (let ((ni i64 (load-u64 numels (shl i 3))))
+            (if (< ni 0) (return -1))
+            (let ((bo i64 (call-leaf dist_mul_i64_ok tot es))
+                  (bl i64 (call-leaf dist_mul_i64_ok ni es)))
+              (if (or (< bo 0) (< bl 0)) (return -1))
+              (if (> ni (- 9223372036854775807 tot)) (return -1))
+              (put-u64! offs_lens (shl i 3) bo)
+              (put-u64! offs_lens (+ lbase (shl i 3)) bl)
+              (set! tot (+ tot ni))))
+          (set! i (+ i 1)))
+        (if (< (call-leaf dist_mul_i64_ok tot es) 0) (return -1))
+        (return tot)))
+
+    ;; Plans AllToAllv (qmode < 0) or QComms AllToAllv (qmode >= 0) offsets & wire payload size.
+    ;; splits = [send_splits[W], recv_splits[W]]; offs = [send_off[W], recv_off[W], optional wire_splits[W]].
+    ;; Returns 0 ok, -1 neg split, -2 int8 div, -3 overflow, -4 send_tot mismatch, -5 self mismatch, -6 wire overflow.
+    (def dist_as_a2av_plan ((ctx (slice u8 mut)) (splits (slice u8)) (offs (slice u8 mut))) -> i64
+      (if (< (len ctx) (sizeof DistA2avCtx)) (return -3))
+      (let* ((w i64 (field-get DistA2avCtx w ctx 0))
+             (r i64 (field-get DistA2avCtx r ctx 0))
+             (in_n i64 (field-get DistA2avCtx in_numel ctx 0))
+             (qm i64 (field-get DistA2avCtx qmode ctx 0))
+             (rdim i64 (field-get DistA2avCtx row_dim ctx 0))
+             (wb i64 (shl w 3))
+             (need_off i64 (if (>= qm 0) (* wb 3) (shl wb 1))))
+        (if (or (<= w 0) (> w 256) (< r 0) (>= r w)
+                (< (len splits) (shl wb 1)) (< (len offs) need_off))
+          (return -3))
+        (let ((st i64 0) (rt i64 0) (wbytes i64 0) (i i64 0))
+          (while (< i w)
+            (let* ((so i64 (shl i 3))
+                   (ss i64 (load-u64 splits so))
+                   (rs i64 (load-u64 splits (+ wb so))))
+              (if (or (< ss 0) (< rs 0)) (return -1))
+              (if (= qm 3)
+                (let* ((qs i64 (call-leaf dist_udiv64 ss rdim))
+                       (qr i64 (call-leaf dist_udiv64 rs rdim)))
+                  (if (or (<= rdim 0) (!= (* qs rdim) ss) (!= (* qr rdim) rs)) (return -2))))
+              (put-u64! offs so st)
+              (put-u64! offs (+ wb so) rt)
+              (if (or (> ss (- 9223372036854775807 st)) (> rs (- 9223372036854775807 rt))) (return -3))
+              (set! st (+ st ss))
+              (set! rt (+ rt rs))
+              (if (>= qm 0)
+                (let ((ws i64 (if (= i r) 0 ss)))
+                  (put-u64! offs (+ (shl wb 1) so) ws)
+                  (let ((sb i64 (call-leaf dist_as_quant_split_bytes ws qm rdim)))
+                    (if (or (< sb 0) (> sb (- 9223372036854775807 wbytes))) (return -6))
+                    (set! wbytes (+ wbytes sb))))))
+            (set! i (+ i 1)))
+          (if (!= st in_n) (return -4))
+          (if (!= (load-u64 splits (shl r 3)) (load-u64 splits (+ wb (shl r 3)))) (return -5))
+          (field-put! DistA2avCtx out_recv_tot ctx 0 rt)
+          (field-put! DistA2avCtx out_wire_bytes ctx 0 wbytes)
+          (return 0))))))
+
+;; Peer packet verification, integer reductions, and equal-split helpers.
+(def xa-dist-plan-b-src ()
+  '(
+    ;; Verifies a peer's AllToAllv (qmode < 0) or QComms AllToAllv (qmode >= 0) split header.
+    ;; Returns peer_off_bytes >= 0 on valid packet, or -1 on mismatch / overflow.
+    (def dist_as_a2av_peer_verify ((ctx (slice u8)) (peer_splits (slice u8))
+                                   (expected_r_split i64) (cur_payload_bytes i64)) -> i64
+      (if (< (len ctx) (sizeof DistA2avCtx)) (return -1))
+      (let* ((w i64 (field-get DistA2avCtx w ctx 0))
+             (r i64 (field-get DistA2avCtx r ctx 0))
+             (es i64 (field-get DistA2avCtx es ctx 0))
+             (qm i64 (field-get DistA2avCtx qmode ctx 0))
+             (rdim i64 (field-get DistA2avCtx row_dim ctx 0)))
+        (if (or (<= w 0) (> w 256) (< r 0) (>= r w) (< cur_payload_bytes 0)
+                (< (len peer_splits) (shl w 3)))
+          (return -1))
+        (if (< qm 0)
+          (let ((poff i64 0) (ptot i64 0) (j i64 0))
+            (while (< j w)
+              (let ((ps i64 (load-u64 peer_splits (shl j 3))))
+                (if (< ps 0) (return -1))
+                (if (< j r)
+                  (progn
+                    (if (> ps (- 9223372036854775807 poff)) (return -1))
+                    (set! poff (+ poff ps))))
+                (if (> ps (- 9223372036854775807 ptot)) (return -1))
+                (set! ptot (+ ptot ps)))
+              (set! j (+ j 1)))
+            (let ((pb i64 (call-leaf dist_mul_i64_ok ptot es))
+                  (pob i64 (call-leaf dist_mul_i64_ok poff es)))
+              (if (or (< pb 0) (< pob 0)
+                      (!= (load-u64 peer_splits (shl r 3)) expected_r_split)
+                      (!= pb cur_payload_bytes))
+                (return -1))
+              (return pob)))
+          (let ((pbytes i64 0) (poffb i64 0) (j i64 0))
+            (while (< j w)
+              (let* ((ps i64 (load-u64 peer_splits (shl j 3)))
+                     (jb i64 (call-leaf dist_as_quant_split_bytes ps qm rdim)))
+                (if (< jb 0) (return -1))
+                (if (< j r)
+                  (progn
+                    (if (> jb (- 9223372036854775807 poffb)) (return -1))
+                    (set! poffb (+ poffb jb))))
+                (if (> jb (- 9223372036854775807 pbytes)) (return -1))
+                (set! pbytes (+ pbytes jb)))
+              (set! j (+ j 1)))
+            (if (or (!= (load-u64 peer_splits (shl r 3)) expected_r_split)
+                    (!= pbytes cur_payload_bytes))
+              (return -1))
+            (return poffb)))))
+
+    ;; In-place integer collective reduction (is_i64: 0=i32, 1=i64; red_op: 2=signed max, else modular sum).
+    (def dist_as_reduce_int ((dst (slice u8 mut)) (src (slice u8)) (is_i64 i64) (red_op i64)) -> i64
+      (let ((nb i64 (len dst)))
+        (if (or (< nb 0) (< (len src) nb)) (return -1))
+        (if (= is_i64 0)
+          (let ((i i64 0))
+            (while (<= (+ i 4) nb)
+              (let ((dv i64 (load-u32 dst i)) (sv i64 (load-u32 src i)))
+                (if (= red_op 2)
+                  (let ((ds i64 (call-leaf dist_sext32 dv)) (ss i64 (call-leaf dist_sext32 sv)))
+                    (if (> ss ds) (put-u32! dst i sv)))
+                  (put-u32! dst i (bit-and (+ dv sv) 4294967295))))
+              (set! i (+ i 4)))
+            (return 0))
+          (let ((i i64 0))
+            (while (<= (+ i 8) nb)
+              (let ((dv i64 (load-u64 dst i)) (sv i64 (load-u64 src i)))
+                (if (= red_op 2)
+                  (if (> sv dv) (put-u64! dst i sv))
+                  (put-u64! dst i (+ dv sv))))
+              (set! i (+ i 8)))
+            (return 0)))))
+
+    ;; Validates equal-split AllToAll (numel % W == 0) and fills splits[0..W) with chunk; returns chunk or -1.
+    (def dist_as_a2a_equal_splits ((numel i64) (w i64) (splits (slice u8 mut))) -> i64
+      (if (or (< numel 0) (<= w 0) (> w 256) (< (len splits) (shl w 3))) (return -1))
+      (let* ((q i64 (call-leaf dist_udiv64 numel w))
+             (rem i64 (- numel (* q w))))
+        (if (!= rem 0) (return -1))
+        (let ((i i64 0))
+          (while (< i w)
+            (put-u64! splits (shl i 3) q)
+            (set! i (+ i 1))))
+        (return q)))
+
+    ;; Sums peer wire bytes across splits[0..W) excluding self rank r, multiplied by es.
+    (def dist_as_peer_wire_bytes ((splits (slice u8)) (w i64) (r i64) (es i64)) -> i64
+      (if (or (< w 2) (> w 256) (< r 0) (>= r w) (<= es 0) (< (len splits) (shl w 3))) (return 0))
+      (let ((pe i64 0) (p i64 0))
+        (while (< p w)
+          (if (!= p r)
+            (let ((sp i64 (load-u64 splits (shl p 3))))
+              (if (> sp 0) (set! pe (+ pe sp)))))
+          (set! p (+ p 1)))
+        (return (* pe es))))
+
+    ;; Verifies all W entries in numels equal expect and returns total = sum(numels), or -1 if uneven/overflow.
+    (def dist_as_ag_check_even ((numels (slice u8)) (w i64) (expect i64)) -> i64
+      (if (or (<= w 0) (> w 256) (< expect 0) (< (len numels) (shl w 3))
+              (> expect (call-leaf dist_udiv64 9223372036854775807 w)))
+        (return -1))
+      (let ((tot i64 0) (i i64 0))
+        (while (< i w)
+          (let ((v i64 (load-u64 numels (shl i 3))))
+            (if (or (!= v expect) (> v (- 9223372036854775807 tot))) (return -1))
+            (set! tot (+ tot v)))
+          (set! i (+ i 1)))
+        (return tot)))
+
+    ;; In-place signed truncating integer divide by W (> 1) for DT_I32 / DT_I64 mean reduction.
+    (def dist_as_scale_mean_int ((dst (slice u8 mut)) (is_i64 i64) (w i64)) -> i64
+      (if (<= w 1) (return 0))
+      (let ((nb i64 (len dst)) (i i64 0))
+        (if (= is_i64 0)
+          (while (<= (+ i 4) nb)
+            (let* ((sv i64 (call-leaf dist_sext32 (load-u32 dst i)))
+                   (neg i64 (if (< sv 0) 1 0))
+                   (mag i64 (if (= neg 1) (- 0 sv) sv))
+                   (q i64 (call-leaf dist_udiv64 mag w))
+                   (res i64 (if (= neg 1) (- 0 q) q)))
+              (put-u32! dst i (bit-and res 4294967295)))
+            (set! i (+ i 4)))
+          (while (<= (+ i 8) nb)
+            (let* ((sv i64 (load-u64 dst i))
+                   (neg i64 (if (< sv 0) 1 0))
+                   (mag i64 (if (= neg 1) (- 0 sv) sv))
+                   (q i64 (call-leaf dist_udiv64 mag w))
+                   (res i64 (if (= neg 1) (- 0 q) q)))
+              (put-u64! dst i res))
+            (set! i (+ i 8))))
+        (return 0)))))
