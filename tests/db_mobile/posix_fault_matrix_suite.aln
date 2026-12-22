@@ -1,0 +1,16 @@
+;;; Full-engine POSIX crash matrix linked with the native core and seal profiles.
+(import adm_test_ffi :as tf)
+(import posix_fault_fixture :as fx)
+(import posix_fault_basic :as basic)
+(import posix_fault_r2_stream :as stream)
+(import posix_fault_r2_corrupt :as corrupt)
+(import posix_fault_sealed :as seal)
+
+;; Repeat the store-layer checks, then run each engine crash phase.
+(def main () -> i64 (!io !ffi)
+  (let* ((chk (fx/checked-alloc 24))
+         (store-ok (basic/run chk))
+         (stream-ok (stream/run chk))
+         (corrupt-ok (corrupt/run chk))
+         (seal-ok (seal/run chk)))
+    (basic/finish chk (and store-ok stream-ok corrupt-ok seal-ok) 381)))

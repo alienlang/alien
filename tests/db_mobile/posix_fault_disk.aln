@@ -1,0 +1,176 @@
+;;; Independent on-disk observations and exact snapshots for crash recovery cases.
+(module posix_fault_disk
+  (import adm_test_ffi :as tf)
+  (import posix_fault_fixture :as fx)
+  (export edition-dir manifest-generations active-rows latest-segment clone-tree
+          regular-file file-fragment flip-byte fd-count)
+
+  (extern-c c-admn "adm_admn_slot_header" ((p c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c c-pread "adm_fault_pread" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
+  (extern-c c-pwrite "adm_fault_pwrite" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
+  (extern-c c-eintr "adm_fault_is_eintr" ((err i32)) -> bool)
+  (extern-c c-write-all "adm_fault_write_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
+
+  ;; Recursively read until exactly n bytes arrive or fail at EOF/error.
+  (def- read-exact ((fd i64) (p int) (n i64) (off int) (err int)) -> bool !ffi
+    (if (fx= n 0) t
+      (let ((got (c-pread fd p n off err)))
+        (cond
+          ((fx> got 0) (read-exact fd (ffi-ptr-add p got) (fx- n got) (+ off got) err))
+          ((and (fx< got 0) (c-eintr (ffi-read-i32 err 0))) (read-exact fd p n off err))
+          (t nil)))))
+
+  ;; Read exact bytes without interpreting missing or truncated input as zeros.
+  (def file-fragment ((path str) (off int) (n i64)) -> (? str) (!io !ffi)
+    (let ((fd (tf/fd-open path (tf/flag-id 6))))
+      (if (fx< fd 0) nil
+        (let* ((p (fx/checked-alloc n)) (err (fx/checked-alloc 4))
+               (bytes (if (read-exact fd p n off err) (ffi-read-str p n) nil))
+               (closed (tf/fd-close fd)))
+          (tf/xfree err) (tf/xfree p)
+          (if (fx= closed 0) bytes nil)))))
+
+  ;; Mutate one exact byte without simulating a subsequent flush.
+  (def flip-byte ((path str) (off int)) -> bool (!io !ffi)
+    (let ((fd (tf/fd-open path (tf/flag-id 7))))
+      (if (fx< fd 0) nil
+        (let* ((p (fx/checked-alloc 1)) (err (fx/checked-alloc 4))
+               (ok (and (read-exact fd p 1 off err)
+                        (progn (ffi-write-u8 p 0 (fxxor (ffi-read-u8 p 0) 255))
+                               (fx= (c-pwrite fd p 1 off err) 1))))
+               (closed (tf/fd-close fd)))
+          (tf/xfree err) (tf/xfree p)
+          (and ok (fx= closed 0))))))
+
+  ;; Search the named edition directory with fail-closed readdir handling.
+  (def edition-dir ((dir str) (name str)) -> str !ffi
+    (let* ((prefix (tf/build-ed-path (cat dir "/AlienDB-Mobile-v1") name "" ""))
+           (base (if (fx>= (len prefix) 4) (sub prefix 0 (fx- (len prefix) 4)) ""))
+           (result (tf/read-dir-checked base)))
+      (if (car result) (find-ed base (cdr result)) "")))
+
+  ;; Find the first edition, matching the checked native directory enumeration.
+  (def- find-ed ((base str) (entries (list str))) -> str
+    (cond
+      ((null entries) "")
+      ((tf/str-starts-with (car entries) "ed-") (cat base "/" (car entries)))
+      (t (find-ed base (cdr entries)))))
+
+  ;; Validate the complete ADMN slot before treating the generation as live.
+  (def- slot-generation ((bytes (? str))) -> int (!io !ffi)
+    (if (null bytes) 0
+      (let ((p (fx/checked-alloc 65536)) (header (fx/checked-alloc 24)))
+        (ffi-write-bytes p 65536 bytes)
+        (let* ((rc (c-admn p 65536 header)) (gen (if (fx= rc 0) (ffi-read-u64 header 0) 0)))
+          (tf/xfree header) (tf/xfree p) gen))))
+
+  ;; Get validated slot generations, using zero only for an invalid or absent slot.
+  (def manifest-generations ((edition str)) -> (pair int int) (!io !ffi)
+    (cons (slot-generation (file-fragment (cat edition "/manifest.0") 0 65536))
+          (slot-generation (file-fragment (cat edition "/manifest.1") 0 65536))))
+
+  ;; Decode a small little-endian field of an already exact-size slot.
+  (def- le16 ((bytes str) (off i64)) -> i64
+    (fx+ (byte bytes off) (fxshl (byte bytes (fx+ off 1)) 8)))
+
+  ;; Walk only validated table bounds and look for a ROWS entry.
+  (def- find-rows ((bytes str) (off i64) (rem i64)) -> str
+    (if (fx= rem 0) ""
+      (let ((len (le16 bytes (fx+ off 4))) (start (fx+ off 6)))
+        (if (and (fx= (byte bytes off) 2) (fx> len 0) (fx<= len 32))
+          (sub bytes start (fx+ start len))
+          (find-rows bytes (fx+ off 72) (fx- rem 1))))))
+
+  ;; Manifest tables follow the 96-byte fixed header: schema then segment rows.
+  (def- rows-from-slot ((slot (? str))) -> str
+    (if (null slot) ""
+      (let* ((ns (le16 slot 88)) (ng (le16 slot 90)) (off (fx+ 96 (fx* ns 12))))
+        (if (and (fx<= ns 64) (fx<= ng 448) (fx<= (fx+ off (fx* ng 72)) 65532))
+          (find-rows slot off ng) ""))))
+
+  ;; Select the active ROWS segment by validated generation, with slot 0 winning ties.
+  (def active-rows ((edition str)) -> (pair int str) (!io !ffi)
+    (let* ((s0 (file-fragment (cat edition "/manifest.0") 0 65536))
+           (s1 (file-fragment (cat edition "/manifest.1") 0 65536))
+           (g0 (slot-generation s0)) (g1 (slot-generation s1)))
+      (cond
+        ((and (> g0 0) (>= g0 g1)) (cons g0 (rows-from-slot s0)))
+        ((> g1 0) (cons g1 (rows-from-slot s1)))
+        (t (cons 0 "")))))
+
+  ;; Decode unsigned decimal without accepting signs, blanks, or overflow.
+  (def- decimal ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx= i end) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (> acc 1844674407370955161)) -1
+          (let ((n (+ (* acc 10) d)))
+            (if (> n 18446744073709551615) -1 (decimal s (fx+ i 1) end n)))))))
+
+  ;; Sealed segment names sort numerically by both generation components.
+  (def- parse-segment ((name str)) -> (pair int int)
+    (let* ((dash (string-find name "-" 4)) (end (fx- (len name) 5)))
+      (if (and (tf/str-starts-with name "seg-") (tf/str-ends-with name ".adms") (fx> dash 4) (fx> end (fx+ dash 1)))
+        (cons (decimal name 4 dash 0) (decimal name (fx+ dash 1) end 0)) (cons -1 -1))))
+
+  ;; Keep the newest numeric name in one pass over checked directory entries.
+  (def- newest ((names (list str)) (best str) (a int) (b int)) -> str
+    (if (null names) best
+      (let ((p (parse-segment (car names))))
+        (if (and (>= (cdr p) 0) (>= (car p) 0)
+                 (or (> (car p) a) (and (= (car p) a) (> (cdr p) b))))
+          (newest (cdr names) (car names) (car p) (cdr p)) (newest (cdr names) best a b)))))
+
+  ;; Return empty on enumeration errors or absence, both fail the caller's check.
+  (def latest-segment ((edition str)) -> str !ffi
+    (let ((entries (tf/read-dir-checked edition)))
+      (if (car entries) (newest (cdr entries) "" -1 -1) "")))
+
+  ;; Presence alone does not establish that a crash artifact is a regular file.
+  (def regular-file ((path str)) -> bool !ffi (fx= (tf/lstat-kind path 0) 1))
+
+  ;; Copy a file in fixed-size chunks, preserving I/O and close failures.
+  (def- copy-bytes ((src i64) (dst i64) (p int) (err int) (off int)) -> bool !ffi
+    (let ((n (c-pread src p 4096 off err)))
+      (cond
+        ((fx= n 0) t)
+        ((fx> n 0) (and (c-write-all dst p n) (copy-bytes src dst p err (+ off n))))
+        ((c-eintr (ffi-read-i32 err 0)) (copy-bytes src dst p err off))
+        (t nil))))
+
+  ;; Do not follow symlinks or replace existing targets when cloning a fixture.
+  (def- clone-file ((src str) (dst str)) -> bool (!io !ffi)
+    (let ((s (tf/fd-open src (tf/flag-id 6))))
+      (if (fx< s 0) nil
+        (let* ((d (tf/fd-open-mode dst (tf/o-create-excl-wr) 384))
+               (p (fx/checked-alloc 4096)) (err (fx/checked-alloc 4))
+               (ok (and (fx>= d 0) (copy-bytes s d p err 0)))
+               (dc (tf/fd-close d)) (sc (tf/fd-close s)))
+          (tf/xfree p) (tf/xfree err) (and ok (fx= dc 0) (fx= sc 0))))))
+
+  ;; The snapshot contains only directories and regular engine artifacts.
+  (def- clone-entries ((src str) (dst str) (xs (list str))) -> bool (!io !ffi)
+    (if (null xs) t
+      (let* ((name (car xs)) (s (cat src "/" name)) (d (cat dst "/" name)))
+        (and (or (equal name ".") (equal name "..")
+                 (case (tf/lstat-kind s 0)
+                   ((1) (clone-file s d))
+                   ((2) (clone-tree s d))
+                   (else nil)))
+             (clone-entries src dst (cdr xs))))))
+
+  ;; Fail if a directory cannot be read completely or if any child copy fails.
+  (def clone-tree ((src str) (dst str)) -> bool (!io !ffi)
+    (and (tf/mkdir-700 dst)
+         (let ((entries (tf/read-dir-checked src)))
+           (and (car entries) (clone-entries src dst (cdr entries))))))
+
+  ;; Linux procfs enumerates the true FD set including its own directory handle.
+  (def fd-count () -> i64 !ffi
+    (let ((entries (tf/read-dir-checked "/proc/self/fd")))
+      (if (car entries) (count-fds (cdr entries) -1) -1)))
+
+  ;; Ignore dot entries; caller's directory handle was the single extra FD.
+  (def- count-fds ((entries (list str)) (n i64)) -> i64
+    (if (null entries) n
+      (count-fds (cdr entries) (if (tf/str-starts-with (car entries) ".") n (fx+ n 1)))))
+)
