@@ -1372,9 +1372,469 @@
 (def- wave20-regressions () -> bool
   (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?)))
 
+;; Encodes residual bit buffer `c` (`b` bits) + `acc` byte list into a string padded with zero bits.
+(def- w21-pad-bits ((c i64) (b i64) (acc (list i64))) -> str
+  (w15-bytes (reverse (if (fx> b 0) (cons c acc) acc))))
+
+;; Encodes RFC 8878 Section 4.1.1 normalized FSE counts (emitting 2-bit zero-run `0` after `cnt == 0`).
+(def- w21-enc-fse-lp ((cs (list i64)) (left i64) (c i64) (b i64) (acc (list i64))) -> str
+  (if (null cs) (w21-pad-bits c b acc)
+    (let* ((cnt (car cs)) (v (fx+ cnt 1))
+           (k (fx- 63 (i64-clz (fx+ left 1)))) (half (fxshl 1 k))
+           (short (fx- (fx- (fxshl half 1) 2) left))
+           (nb (if (fx< v short) k (fx+ k 1)))
+           (vw (if (fx< v half) v (fx+ v short))))
+      (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits vw nb c b acc)
+        (if (fx= cnt 0)
+          (bind ((c2 i64) (b2 i64) (a2 (list i64))) (w15-push-bits 0 2 c1 b1 a1)
+            (w21-enc-fse-lp (cdr cs) left c2 b2 a2))
+          (w21-enc-fse-lp (cdr cs) (fx- left (if (fx< cnt 0) 1 cnt)) c1 b1 a1))))))
+
+;; Encodes a complete FSE table header for accuracy log `lg` (`5..9`) and normalized counts `cs`.
+(def- w21-enc-fse-hdr ((lg i64) (cs (list i64))) -> str
+  (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits (fx- lg 5) 4 0 0 nil)
+    (w21-enc-fse-lp cs (fxshl 1 lg) c1 b1 a1)))
+
+;; Builds a list of `n` zeros for FSE normalized-count tables.
+(def- w21-zeros-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (w21-zeros-list (fx- n 1) (cons 0 acc))))
+
+;; Builds canonical FSE counts placing `sym = 0` at `pos = 0` (`idx == sidx#`) and `sym` as `-1` rare at `(1<<lg) - 1`.
+(def- w21-rare-top-counts ((lg i64) (sym i64)) -> (list i64)
+  (let ((sz (fxshl 1 lg)))
+    (cond ((fx= sym 0) (list -1 (fx- sz 1)))
+          ((fx= sym 1) (list (fx- sz 1) -1))
+          (t (cons (fx- sz 2) (cons 1 (w21-zeros-list (fx- sym 2) (list -1))))))))
+
+;; Packs ascending 4-bit direct Huffman weights `1..d` into `(d + 1) / 2` bytes.
+(def- w21-direct-nibbles ((i i64) (d i64) (sb !strbuf)) -> str
+  (if (fx> i d) (strbuf-to-str sb)
+    (let ((hi (fxshl i 4)) (lo (if (fx<= (fx+ i 1) d) (fx+ i 1) 0)))
+      (w21-direct-nibbles (fx+ i 2) d (strbuf-push-byte! sb (fxor hi lo))))))
+
+;; Pushes FSE weight states from `w = hi` down to `1` for `lg == 5` or `lg == 6` Huffman weight streams.
+(def- w21-push-wstates ((w i64) (lut (vec i64)) (lg i64) (c i64) (b i64) (acc (list i64))) -> str
+  (if (fx< w 1) (w15-fin-bits c b acc)
+    (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits (at lut w) lg c b acc)
+      (w21-push-wstates (fx- w 1) lut lg c1 b1 a1))))
+
+;; Builds a Huffman tree header of exact max depth `d` (`1..11`): `wmode = 0` direct (`hd >= 128`), `5` or `6` FSE (`hd < 128`).
+(def- w21-huff-tree-hdr ((wmode i64) (d i64)) -> str
+  (if (fx= wmode 0)
+    (w21-direct-nibbles 1 d (strbuf-push-byte! (strbuf-new 8) (fx+ 127 d)))
+    (let* ((fhdr (if (fx= wmode 6)
+                   (w21-enc-fse-hdr 6 '(53 1 1 1 1 1 1 1 1 1 1 1))
+                   (w21-enc-fse-hdr 5 '(21 1 1 1 1 1 1 1 1 1 1 1))))
+           (lut (if (fx= wmode 6)
+                  #(0 39 18 61 40 19 62 41 20 63 42 21)
+                  #(0 3 26 17 8 31 22 13 4 27 18 9)))
+           (body (cat fhdr (w21-push-wstates d lut wmode 0 0 nil))))
+      (cat (bytes-byte (len body)) body))))
+
+;; O(N) reverse-stream Huffman encoder over `syms[lo..hi)` for canonical ascending-weight `[1..d]` tree (`0` list allocs).
+(def- w21-huff-enc-u8-lp ((syms &u8-vec) (idx i64) (lo i64) (d i64) (cur i64) (nb i64) (sb !strbuf)) -> str
+  (if (fx< idx lo)
+    (let* ((c1 (fxor cur (fxshl 1 nb))) (nb1 (fx+ nb 1))
+           ((sb1 !strbuf) (strbuf-push-byte! sb (fxand c1 255))))
+      (strbuf-to-str (if (fx> nb1 8) (strbuf-push-byte! sb1 (fxand (fxshr c1 8) 255)) sb1)))
+    (let* ((s (u8-vec-ref syms idx))
+           (w (if (or (fx= s 0) (fx= s d)) d (fx- d s)))
+           (cv (if (fx= s 0) 0 1))
+           (c1 (fxor cur (fxshl cv nb)))
+           (nb1 (fx+ nb w)))
+      (cond
+        ((fx>= nb1 16)
+         (let (((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxand c1 255)) (fxand (fxshr c1 8) 255))))
+           (w21-huff-enc-u8-lp syms (fx- idx 1) lo d (fxshr c1 16) (fx- nb1 16) sb2)))
+        ((fx>= nb1 8)
+         (w21-huff-enc-u8-lp syms (fx- idx 1) lo d (fxshr c1 8) (fx- nb1 8) (strbuf-push-byte! sb (fxand c1 255))))
+        (t (w21-huff-enc-u8-lp syms (fx- idx 1) lo d c1 nb1 sb))))))
+
+;; Encodes slice `syms[lo..hi)` into a reverse Zstd Huffman bitstream for depth `d`.
+(def- w21-huff-enc-u8 ((syms &u8-vec) (lo i64) (hi i64) (d i64)) -> str
+  (w21-huff-enc-u8-lp syms (fx- hi 1) lo d 0 0 (strbuf-new (fx+ (fxshr (fx* (fx- hi lo) d) 3) 4))))
+
+;; Fills `buf[0..n)` with deterministic symbols in `0..d` (`fast1?` uses `1..2`-bit symbols so `131,072B` fits `<= 32 KiB`).
+(def- w21-fill-syms! ((i i64) (n i64) (d i64) (salt i64) (fast1? bool) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i n) buf
+    (let ((s (if fast1?
+               (if (fx= d 1) (fxand (fx+ i salt) 1) (fx- d (fx+ 1 (fxand (fx+ i salt) 1))))
+               (fxmod (fx+ (fx* i 13) salt) (fx+ d 1)))))
+      (w21-fill-syms! (fx+ i 1) n d salt fast1? (u8-vec-set buf i s)))))
+
+;; Encodes an RFC 8878 literal section header for `lkind` (`0..3`), `four?`, regenerated `n`, and compressed `csz`.
+(def- w21-lit-hdr ((lkind i64) (four? bool) (n i64) (csz i64)) -> str
+  (cond
+    ((fx< lkind 2)
+     (cond ((fx< n 32) (bytes-byte (fxor lkind (fxshl n 3))))
+           ((fx< n 4096) (w15-le-u16 (fxor lkind (fxor 4 (fxshl n 4)))))
+           (t (w15-le-u24 (fxor lkind (fxor 12 (fxshl n 4)))))))
+    ((not four?) (w15-le-u24 (fxor lkind (fxor (fxshl n 4) (fxshl csz 14)))))
+    ((and (fx< n 1024) (fx< csz 1024)) (w15-le-u24 (fxor lkind (fxor 4 (fxor (fxshl n 4) (fxshl csz 14))))))
+    ((and (fx< n 16384) (fx< csz 16384)) (w15-le-u32 (fxor lkind (fxor 8 (fxor (fxshl n 4) (fxshl csz 18))))))
+    (t (let ((w (fxor lkind (fxor 12 (fxor (fxshl n 4) (fxshl csz 22))))))
+         (cat (w15-le-u32 (fxand w 4294967295)) (bytes-byte (fxand (fxshr w 32) 255)))))))
+
+;; Builds a `bkind = 2` (`0`-seq) block with `lkind = 2` (`wmode = 0, 5, 6`) or `lkind = 3` (treeless) literals, returning `(cons blk exp)`.
+(def- w21-huff-lit-block ((last? bool) (treeless? bool) (four? bool) (wmode i64) (d i64) (n i64) (salt i64)) -> (pair str str)
+  (let* (((syms !u8-vec) (w21-fill-syms! 0 n d salt (fx> n 16384) (u8-vec-make n 0)))
+         (thdr (if treeless? "" (w21-huff-tree-hdr wmode d)))
+         (lbody (if (not four?)
+                  (cat thdr (w21-huff-enc-u8 syms 0 n d))
+                  (let* ((k (fxshr (fx+ n 3) 2)) (k2 (fxshl k 1)) (k3 (fx* k 3))
+                         (e0 (w21-huff-enc-u8 syms 0 k d)) (e1 (w21-huff-enc-u8 syms k k2 d))
+                         (e2 (w21-huff-enc-u8 syms k2 k3 d)) (e3 (w21-huff-enc-u8 syms k3 n d))
+                         (jt (cat (w15-le-u16 (len e0)) (cat (w15-le-u16 (len e1)) (w15-le-u16 (len e2))))))
+                    (cat thdr (cat jt (cat e0 (cat e1 (cat e2 e3))))))))
+         (lhdr (w21-lit-hdr (if treeless? 3 2) four? n (len lbody)))
+         (bbody (cat lhdr (cat lbody (bytes-byte 0))))
+         (bhdr (w15-le-u24 (fxor (fxshl (len bbody) 3) (if last? 5 4))))
+         (exp (if (fx= n 0) "" (bytes-from-tvec syms 0 n))))
+    (cons (cat bhdr bbody) exp)))
+
+;; Builds a `bkind = 2` (`0`-seq) block with `lkind = 0` (raw) or `lkind = 1` (RLE) literals, returning `(cons blk exp)`.
+(def- w21-raw-or-rle-lit-block ((last? bool) (rle? bool) (n i64) (bval i64)) -> (pair str str)
+  (let* ((exp (if rle? (b/repeat-byte bval n) (w15-mk-lit n 37 bval)))
+         (lpay (if rle? (bytes-byte bval) exp))
+         (lhdr (w21-lit-hdr (if rle? 1 0) nil n (len lpay)))
+         (bbody (cat lhdr (cat lpay (bytes-byte 0))))
+         (bhdr (w15-le-u24 (fxor (fxshl (len bbody) 3) (if last? 5 4)))))
+    (cons (cat bhdr bbody) exp)))
+
+;; Returns low 32-bit unsigned XXH64 checksum of `s` as `i64` via public `z/xxh64`.
+(def- w21-xxh32 ((s str)) -> i64
+  (xx/xxh64-low s))
+
+;; Wraps block payload `blks` into an RFC 8878 frame (`one?` single-segment FCS, `chk?` 32-bit XXH64-low trailer).
+(def- w21-wrap-frame ((blks str) (exp str) (one? bool) (chk? bool)) -> str
+  (let* ((cf (if chk? 4 0))
+         (fhdr (if one? (cat (bytes-byte (fxor 160 cf)) (w15-le-u32 (len exp))) (cat (bytes-byte cf) (bytes-byte 72))))
+         (trl (if chk? (w15-le-u32 (w21-xxh32 exp)) "")))
+    (cat (hex "28b52ffd") (cat fhdr (cat blks trl)))))
+
+;; Pushes `rem` non-final dynamic FSE sequence tuples (`OF/ML/LL` next-state bits + `LL/ML/OF` extra bits).
+(def- w21-push-dyn-nonfinal ((rem i64) (ll-lg i64) (of-lg i64) (ml-lg i64)
+                             (lev i64) (leb i64) (mev i64) (meb i64) (oev i64) (oeb i64)
+                             (c i64) (b i64) (acc (list i64))) -> (values i64 i64 (list i64))
+  (if (fx<= rem 0) (values c b acc)
+    (let ((ls (fx- (fxshl 1 ll-lg) 1)) (os (fx- (fxshl 1 of-lg) 1)) (ms (fx- (fxshl 1 ml-lg) 1)))
+      (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits os of-lg c b acc)
+        (bind ((c2 i64) (b2 i64) (a2 (list i64))) (w15-push-bits ms ml-lg c1 b1 a1)
+          (bind ((c3 i64) (b3 i64) (a3 (list i64))) (w15-push-bits ls ll-lg c2 b2 a2)
+            (bind ((c4 i64) (b4 i64) (a4 (list i64))) (w15-push-bits lev leb c3 b3 a3)
+              (bind ((c5 i64) (b5 i64) (a5 (list i64))) (w15-push-bits mev meb c4 b4 a4)
+                (bind ((c6 i64) (b6 i64) (a6 (list i64))) (w15-push-bits oev oeb c5 b5 a5)
+                  (w21-push-dyn-nonfinal (fx- rem 1) ll-lg of-lg ml-lg lev leb mev meb oev oeb c6 b6 a6))))))))))
+
+;; Builds a `bkind = 2` dynamic/repeat FSE sequence block (`m0, m1, m2 in {1, 2, 3}`, optional custom `cs-ovr` for corrupt tests).
+(def- w21-dyn-seq-block ((last? bool) (lits str) (nseq i64)
+                         (m0 i64) (ll-lg i64) (llc i64) (leb i64) (lev i64)
+                         (m1 i64) (of-lg i64) (ofc i64) (oev i64)
+                         (m2 i64) (ml-lg i64) (mlc i64) (meb i64) (mev i64)
+                         (ovr-which i64) (ovr-cs (list i64))) -> str
+  (let* ((lh (w21-lit-hdr 0 nil (len lits) (len lits)))
+         (sh (bytes-byte nseq))
+         (mode (fxor (fxshl m0 6) (fxor (fxshl m1 4) (fxshl m2 2))))
+         (th0 (cond ((fx= m0 1) (bytes-byte llc))
+                    ((fx= m0 2) (w21-enc-fse-hdr ll-lg (if (fx= ovr-which 0) ovr-cs (w21-rare-top-counts ll-lg llc))))
+                    (t "")))
+         (th1 (cond ((fx= m1 1) (bytes-byte ofc))
+                    ((fx= m1 2) (w21-enc-fse-hdr of-lg (if (fx= ovr-which 1) ovr-cs (w21-rare-top-counts of-lg ofc))))
+                    (t "")))
+         (th2 (cond ((fx= m2 1) (bytes-byte mlc))
+                    ((fx= m2 2) (w21-enc-fse-hdr ml-lg (if (fx= ovr-which 2) ovr-cs (w21-rare-top-counts ml-lg mlc))))
+                    (t "")))
+         (ls (fx- (fxshl 1 ll-lg) 1)) (os (fx- (fxshl 1 of-lg) 1)) (ms (fx- (fxshl 1 ml-lg) 1))
+         (bs (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits lev leb 0 0 nil)
+               (bind ((c2 i64) (b2 i64) (a2 (list i64))) (w15-push-bits mev meb c1 b1 a1)
+                 (bind ((c3 i64) (b3 i64) (a3 (list i64))) (w15-push-bits oev ofc c2 b2 a2)
+                   (bind ((c4 i64) (b4 i64) (a4 (list i64)))
+                         (w21-push-dyn-nonfinal (fx- nseq 1) ll-lg of-lg ml-lg lev leb mev meb oev ofc c3 b3 a3)
+                     (bind ((c5 i64) (b5 i64) (a5 (list i64))) (w15-push-bits ms ml-lg c4 b4 a4)
+                       (bind ((c6 i64) (b6 i64) (a6 (list i64))) (w15-push-bits os of-lg c5 b5 a5)
+                         (bind ((c7 i64) (b7 i64) (a7 (list i64))) (w15-push-bits ls ll-lg c6 b6 a6)
+                           (w15-fin-bits c7 b7 a7)))))))))
+         (pay (cat lh (cat lits (cat sh (cat (bytes-byte mode) (cat th0 (cat th1 (cat th2 bs))))))))
+         (bh (w15-le-u24 (fxor (fxshl (len pay) 3) (if last? 5 4)))))
+    (cat bh pay)))
+
+;; Runs `(s start send dict out-lim win-lim ok? want)` cases on ONE reusable `ZCtx` via public `decompress-*-into-zctx!`.
+(def- w21-zctx-run-cases! ((cases (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))) (zctx z/ZCtx)) -> bool
+  (if (null cases) t
+    (let* ((tc (car cases)) (s (at tc 0)) (st (at tc 1)) (en (at tc 2)) (dc (at tc 3))
+           (ol (at tc 4)) (wl (at tc 5)) (want-ok? (at tc 6)) (want (at tc 7))
+           (whole-def? (and (fx= st 0) (fx= en (len s)) (fx= ol 67108864) (fx= wl 8388608)
+                            (fx= (z/dictionary-dict-id dc) 0) (fx= (len (z/dictionary-content dc)) 0)
+                            (fx= (u8-vec-len (z/dictionary-content-u8 dc)) 0)))
+           ((z1 z/ZCtx) (cond (whole-def? (z/decompress-into-zctx! zctx s))
+                              ((and (fx= (z/dictionary-dict-id dc) 0) (fx= (len (z/dictionary-content dc)) 0)
+                                    (fx= (u8-vec-len (z/dictionary-content-u8 dc)) 0))
+                               (z/decompress-range-into-zctx! zctx s st en ol wl))
+                              (t (z/decompress-prepared-range-into-zctx! zctx s st en dc ol wl))))
+           (n (z/zctx-decoded-len z1))
+           (snap (z/zctx-output z1))
+           (pass? (if want-ok?
+                    (and (fx= n (len want)) (equal (z/zctx-err z1) "") (fx= (u8-vec-len snap) n)
+                         (equal (if (fx= n 0) "" (bytes-from-tvec snap 0 n)) want))
+                    (and (fx= n -1) (fx= (u8-vec-len snap) 0) (equal (z/zctx-err z1) want)))))
+      (if (not pass?) nil (w21-zctx-run-cases! (cdr cases) z1)))))
+
+;; Verifies `cases` on BOTH reusable `decompress-*-into-zctx!` AND 5-vector `def-zctx-wksp-runner` starting at `make-zctx 0`.
+(def- w21-both-zctx-ok? ((cases (list (tuple str i64 i64 z/Dictionary i64 i64 bool str)))) -> bool
+  (and (w21-zctx-run-cases! cases (z/make-zctx 0))
+       (w20-wksp-run-cases! cases (z/make-zctx 0) (z/make-zctx-ftab) (z/make-zctx-fscr)
+                            (z/make-zctx-htab) (z/make-zctx-htab))))
+
+;; Tests Wave-21 FSE `cb-id = 0..4` (`idx == sidx#` self-aliasing, `trans-ml-lg9-hi40`, disjoint `lg <= 8/7`) + corrupt rollback.
+(def- w21-fse-wksp-and-isolation-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         (seed16 "0123456789abcdef")
+         (b0-raw (cat (w15-le-u24 (fxshl 16 3)) seed16))
+         (lits32 (w15-mk-lit 32 19 7))
+         ;; B1: cb-ll=1, cb-of=1, cb-ml=4 (trans-ml-lg9-hi40 + clear-lo-hi40, mlc=35 -> m=41, ofc=3 -> dist=8, llc=4 -> l=4).
+         (b1 (w21-dyn-seq-block nil lits32 8 2 9 4 0 0 2 8 3 3 2 9 35 1 0 -1 nil))
+         ;; B2: m0=2(ll9), m1=3(rep of8), m2=3(rep ml9) -> cb-ll=0 (prep-ip-1280 + transitions-len-1280-ip idx==sidx#!).
+         (b2 (w21-dyn-seq-block nil lits32 8 2 9 4 0 0 3 8 3 3 3 9 35 1 0 -1 nil))
+         ;; B3: m0=3(rep ll9), m1=2(of8), m2=3(rep ml9) -> cb-of=0 (prep-ip-1280 + transitions-off-1280-ip idx==sidx#!).
+         (b3 (w21-dyn-seq-block nil lits32 8 3 9 4 0 0 2 8 3 3 3 9 35 1 0 -1 nil))
+         ;; B4: m0=2(ll9), m1=3(rep of8), m2=2(ml8) -> cb-ll=2 (cb=1216) + prep-disj-1280 (ml8).
+         (b4 (w21-dyn-seq-block nil lits32 8 2 9 4 0 0 3 8 3 3 2 8 35 1 0 -1 nil))
+         ;; B5: m0=2(ll7), m1=2(of6), m2=2(ml9) -> prep-disj-1280 (ll7, of6) + cb-ml=1; B6 (last=t): mode=252 repeat all 3!
+         (b5 (w21-dyn-seq-block nil lits32 8 2 7 4 0 0 2 6 3 3 2 9 35 1 0 -1 nil))
+         (b6 (w21-dyn-seq-block t   lits32 8 3 7 4 0 0 3 6 3 3 3 9 35 1 0 -1 nil))
+         (all-ops (w15-rep 48 '(4 41 8)))
+         (exp-6b (w15-oracle-seq (cat seed16 (rep-bytes lits32 6 (strbuf-new 192))) (cons '(20 41 8) (cdr all-ops))))
+         (fr-6b (w21-wrap-frame (cat b0-raw (cat b1 (cat b2 (cat b3 (cat b4 (cat b5 b6)))))) exp-6b nil t))
+         ;; Corrupt FSE count distributions after valid B1 (under-sum `left = 2 > 0` past `max_symbol` for LL/ML/OF):
+         (z60 (w21-zeros-list 60 nil))
+         (bad-ll9 (w21-wrap-frame (cat b0-raw (cat b1 (w21-dyn-seq-block t lits32 8 2 9 4 0 0 2 8 3 3 2 9 35 1 0 0 (cons 510 z60)))) "" nil nil))
+         (bad-ml9 (w21-wrap-frame (cat b0-raw (cat b1 (w21-dyn-seq-block t lits32 8 2 9 4 0 0 2 8 3 3 2 9 35 1 0 2 (cons 510 z60)))) "" nil nil))
+         (bad-of8 (w21-wrap-frame (cat b0-raw (cat b1 (w21-dyn-seq-block t lits32 8 2 9 4 0 0 2 8 3 3 2 9 35 1 0 1 (cons 254 z60)))) "" nil nil))
+         (bad-ip0 (w21-wrap-frame (cat b0-raw (cat b1 (w21-dyn-seq-block t lits32 8 2 9 4 0 0 3 8 3 3 3 9 35 1 0 0 (cons 510 z60)))) "" nil nil))
+         (bad-dj7 (w21-wrap-frame (cat b0-raw (cat b1 (w21-dyn-seq-block t lits32 8 2 7 4 0 0 2 6 3 3 2 9 35 1 0 0 (cons 126 z60)))) "" nil nil))
+         (ill-rep (w21-wrap-frame (cat b0-raw (w21-dyn-seq-block t lits32 1 3 9 4 0 0 3 8 3 3 3 9 35 1 0 -1 nil)) "" nil nil))
+         (cases (list (vec fr-6b 0 (len fr-6b) ed 67108864 8388608 t exp-6b)
+                      (vec bad-ll9 0 (len bad-ll9) ed 67108864 8388608 nil "zstd: invalid literal-length FSE table")
+                      (vec ill-rep 0 (len ill-rep) ed 67108864 8388608 nil "zstd: invalid literal-length FSE table")
+                      (vec bad-ml9 0 (len bad-ml9) ed 67108864 8388608 nil "zstd: invalid match-length FSE table")
+                      (vec bad-of8 0 (len bad-of8) ed 67108864 8388608 nil "zstd: invalid offset FSE table")
+                      (vec bad-ip0 0 (len bad-ip0) ed 67108864 8388608 nil "zstd: invalid literal-length FSE table")
+                      (vec bad-dj7 0 (len bad-dj7) ed 67108864 8388608 nil "zstd: invalid literal-length FSE table")
+                      (vec fr-6b 0 (len fr-6b) ed 67108864 8388608 t exp-6b))))
+    (and (equal (z/decompress fr-6b) (res/Ok exp-6b))
+         (reject "w21 bad-ll9" (z/decompress bad-ll9) "zstd: invalid literal-length FSE table")
+         (reject "w21 ill-rep" (z/decompress ill-rep) "zstd: invalid literal-length FSE table")
+         (reject "w21 bad-ml9" (z/decompress bad-ml9) "zstd: invalid match-length FSE table")
+         (reject "w21 bad-of8" (z/decompress bad-of8) "zstd: invalid offset FSE table")
+         (reject "w21 bad-ip0" (z/decompress bad-ip0) "zstd: invalid literal-length FSE table")
+         (reject "w21 bad-dj7" (z/decompress bad-dj7) "zstd: invalid literal-length FSE table")
+         (w21-both-zctx-ok? cases))))
+
+;; Prepends cases for depths `d = 11..1`: direct (`hd>=128`) 1-stream `<256B` + 4-stream X1/X2, plus `lg=5,6` FSE + treeless `lkind=3`.
+(def- w21-depth-cases-lp ((d i64) (ed z/Dictionary) (acc (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))))
+  -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (fx< d 1) acc
+    (let* ((s1a (w21-huff-lit-block nil nil nil 0 d 7 d))
+           (s1b (w21-huff-lit-block nil nil nil 0 d 255 (fx+ d 3)))
+           (s4a (w21-huff-lit-block nil nil t   0 d 259 (fx+ d 5)))
+           (s4b (w21-huff-lit-block t   nil t   0 d 4096 (fx+ d 9)))
+           (exp-dir (cat (cdr s1a) (cat (cdr s1b) (cat (cdr s4a) (cdr s4b)))))
+           (fr-dir (w21-wrap-frame (cat (car s1a) (cat (car s1b) (cat (car s4a) (car s4b)))) exp-dir nil t))
+           (a1 (cons (vec fr-dir 0 (len fr-dir) ed 67108864 8388608 t exp-dir) acc)))
+      (if (fx< d 2)
+        (w21-depth-cases-lp (fx- d 1) ed a1)
+        (let* ((f5 (w21-huff-lit-block nil nil nil 5 d 93 (fx+ d 11)))
+               (t5 (w21-huff-lit-block t   t   t   5 d 512 (fx+ d 13)))
+               (e5 (cat (cdr f5) (cdr t5)))
+               (fr5 (w21-wrap-frame (cat (car f5) (car t5)) e5 nil t))
+               (st0 (w21-huff-lit-block nil nil t   0 11 4096 1))
+               (f6  (w21-huff-lit-block nil nil nil 6 d  120 (fx+ d 2)))
+               (tl1 (w21-huff-lit-block nil t   nil 6 d  95  (fx+ d 4)))
+               (tl2 (w21-huff-lit-block nil t   t   6 d  300 (fx+ d 6)))
+               (rw  (w21-raw-or-rle-lit-block nil nil 37 (fx+ 65 d)))
+               (rl  (w21-raw-or-rle-lit-block nil t   280 (fx+ 97 d)))
+               (tl3 (w21-huff-lit-block nil t   t   6 d  2400 (fx+ d 8)))
+               (tl4 (w21-huff-lit-block t   t   t   6 d  2404 (fx+ d 10)))
+               (e6  (cat (cdr st0) (cat (cdr f6) (cat (cdr tl1) (cat (cdr tl2)
+                      (cat (cdr rw) (cat (cdr rl) (cat (cdr tl3) (cdr tl4)))))))))
+               (fr6 (w21-wrap-frame (cat (car st0) (cat (car f6) (cat (car tl1) (cat (car tl2)
+                      (cat (car rw) (cat (car rl) (cat (car tl3) (car tl4)))))))) e6 nil t)))
+          (w21-depth-cases-lp (fx- d 1) ed
+            (cons (vec fr6 0 (len fr6) ed 67108864 8388608 t e6)
+              (cons (vec fr5 0 (len fr5) ed 67108864 8388608 t e5) a1))))))))
+
+;; Verifies all literal types (`0, 1, 2, 3`), depths `1..11`, 1-stream `<256B` & 4-stream `256B..131072B`, and `lg=5,6` + treeless on ONE `ZCtx`.
+(def- w21-all-lits-depths-and-treeless-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         (b-raw0 (cat (w15-le-u24 (fxshl 11 3)) "RAW_BLOCK_0"))
+         (b-rle1 (cat (w15-le-u24 (fxor (fxshl 29 3) 2)) "Q"))
+         (l-raw  (w21-raw-or-rle-lit-block nil nil 4096 17))
+         (l-rle  (w21-raw-or-rle-lit-block t   t   5000 88))
+         (mix-e  (cat "RAW_BLOCK_0" (cat (b/repeat-byte 81 29) (cat (cdr l-raw) (cdr l-rle)))))
+         (mix-fr (w21-wrap-frame (cat b-raw0 (cat b-rle1 (cat (car l-raw) (car l-rle)))) mix-e nil t))
+         (p64k   (w21-huff-lit-block t nil t 0 4 65536 7))
+         (fr64k  (w21-wrap-frame (car p64k) (cdr p64k) t t))
+         (p128k  (w21-huff-lit-block t nil t 0 2 131072 3))
+         (fr128k (w21-wrap-frame (car p128k) (cdr p128k) t t))
+         (bad-hd-dir (w21-wrap-frame (cat (w15-le-u24 (fxor (fxshl 6 3) 5)) (cat (w21-lit-hdr 2 nil 4 2) (hex "81bb00"))) "" nil nil))
+         (bad-hd-lg7 (w21-wrap-frame (cat (w15-le-u24 (fxor (fxshl 9 3) 5)) (cat (w21-lit-hdr 2 nil 4 5) (hex "0412fe0b1000"))) "" nil nil))
+         (ill-tl     (w21-wrap-frame (car (w21-huff-lit-block t t nil 0 4 16 1)) "" nil nil))
+         (tail-c (list (vec fr64k 0 (len fr64k) ed 67108864 8388608 t (cdr p64k))
+                       (vec bad-hd-dir 0 (len bad-hd-dir) ed 67108864 8388608 nil "zstd: invalid Huffman tree")
+                       (vec ill-tl 0 (len ill-tl) ed 67108864 8388608 nil "zstd: invalid Huffman tree")
+                       (vec fr128k 0 (len fr128k) ed 67108864 8388608 t (cdr p128k))))
+         (all-cases (cons (vec mix-fr 0 (len mix-fr) ed 67108864 8388608 t mix-e)
+                      (cons (vec bad-hd-dir 0 (len bad-hd-dir) ed 67108864 8388608 nil "zstd: invalid Huffman tree")
+                        (cons (vec ill-tl 0 (len ill-tl) ed 67108864 8388608 nil "zstd: invalid Huffman tree")
+                          (cons (vec bad-hd-lg7 0 (len bad-hd-lg7) ed 67108864 8388608 nil "zstd: invalid Huffman tree")
+                            (w21-depth-cases-lp 11 ed tail-c)))))))
+    (and (fx= (len (cdr p128k)) 131072)
+         (equal (z/decompress fr128k) (res/Ok (cdr p128k)))
+         (w21-both-zctx-ok? all-cases))))
+
+;; Sweeps all `(dist, m)` pairs across bulk 8-seq (`leb=0` + `meb>0`, `base=0` & `base>0`) and `count == 1` final seq on ONE `ZCtx`.
+(def- w21-ovl-sweep! ((ds (list i64)) (ms (list (list i64))) (all-ms (list (list i64)))
+                      (dist i64) (oc i64) (oev i64) (seed36 str) (acc i64) (zctx z/ZCtx)) -> i64
+  (cond
+    ((fx< acc 0) -1)
+    ((null ms)
+     (if (null ds) acc
+       (let* ((nd (car ds)) (ov (fx+ nd 3)) (noc (fx- (w15-bitlen ov 0) 1)))
+         (w21-ovl-sweep! (cdr ds) all-ms all-ms nd noc (fx- ov (fxshl 1 noc)) (w15-mk-lit 36 53 nd) acc zctx))))
+    (t (let* ((q (car ms)) (m (nth 0 q)) (mc (nth 1 q)) (meb (nth 2 q)) (mev (nth 3 q))
+              (b0 (cat (w15-le-u24 (fxshl 36 3)) seed36))
+              (lits8 (w15-mk-lit 32 29 (fx+ (fx* dist 5) m)))
+              (pay8 (cat (w21-lit-hdr 0 nil 32 32)
+                         (cat lits8 (cat (w15-bytes (list 8 84 4 oc mc))
+                                         (w15-pack-seqs (w15-rep 8 (list 0 0 mev meb oev oc)) 0 0 nil)))))
+              (b1 (cat (w15-le-u24 (fxor (fxshl (len pay8) 3) 5)) pay8))
+              (exp8 (w15-oracle-seq (cat seed36 lits8) (cons (list 40 m dist) (w15-rep 7 (list 4 m dist)))))
+              (fr8 (w21-wrap-frame (cat b0 b1) exp8 nil t))
+              (lits1 (w15-mk-lit 38 41 (fx+ (fx* dist 11) m)))
+              (fr1 (w15-rle-frame lits1 22 oc mc (list (list 1 3 mev meb oev oc))))
+              (exp1 (cat (w15-oracle-seq (sub lits1 0 33) (list (list 33 m dist))) (sub lits1 33 38)))
+              (mf (cat fr1 fr8)) (exp-mf (cat exp1 exp8))
+              ((z1 z/ZCtx) (z/decompress-into-zctx! zctx fr1))
+              (ok1 (and (fx= (z/zctx-decoded-len z1) (len exp1)) (equal (bytes-from-tvec (z/zctx-output z1) 0 (len exp1)) exp1)))
+              ((z2 z/ZCtx) (z/decompress-into-zctx! z1 mf))
+              (ok2 (and (fx= (z/zctx-decoded-len z2) (len exp-mf)) (equal (bytes-from-tvec (z/zctx-output z2) 0 (len exp-mf)) exp-mf))))
+         (if (not (and ok1 ok2 (equal (z/decompress mf) (res/Ok exp-mf)))) -1
+           (w21-ovl-sweep! ds (cdr ms) all-ms dist oc oev seed36
+                           (fxand (fx+ (fx* (fxand acc 268435455) 1315423911) (w21-xxh32 exp-mf)) 1152921504606846975) z2))))))
+
+;; Tests all 19 distances (`1..17, 31, 32`) x 12 lengths (`3..192`), RLE repeat-offset seqs, `count==1`, multi-frame, & `err 34` checksum.
+(def- w21-short-overlap-and-checksum-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         (ds '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32))
+         (ms '((3 0 0 0) (4 1 0 0) (15 12 0 0) (16 13 0 0) (17 14 0 0) (31 28 0 0)
+               (32 29 0 0) (33 30 0 0) (63 39 3 4) (64 39 3 5) (65 39 3 6) (192 43 7 61)))
+         (dig (w21-ovl-sweep! ds nil ms 0 0 0 "" 2166136261 (z/make-zctx 0)))
+         (rle-rep0 (w15-rle-frame "ABCD" 0 0 2 (w15-rep 4 '(0 0 0 0 0 0))))
+         (b0-abcd (cat (w15-le-u24 (fxshl 4 3)) "ABCD"))
+         (pay-rep (sub rle-rep0 9 (len rle-rep0)))
+         (rep-exp "ABCDABCDAAAAAAAAAAAAAAAAABCD")
+         (fr-rep (w21-wrap-frame (cat b0-abcd (cat (w15-le-u24 (fxor (fxshl (len pay-rep) 3) 5)) pay-rep)) rep-exp nil t))
+         (p140    (w21-huff-lit-block t nil nil 6 8 140 5))
+         (f0-good (w21-wrap-frame (car p140) (cdr p140) nil t))
+         (f0-bad  (cat (sub f0-good 0 (fx- (len f0-good) 1))
+                       (bytes-byte (fxxor (byte f0-good (fx- (len f0-good) 1)) 1))))
+         (skip8   (hex "502a4d1804000000cafebabe"))
+         (mf-good (cat f0-good (cat skip8 fr-rep)))
+         (mf-exp  (cat (cdr p140) rep-exp))
+         (mf-bad1 (cat f0-good (cat skip8 (cat (sub fr-rep 0 (fx- (len fr-rep) 1))
+                                               (bytes-byte (fxxor (byte fr-rep (fx- (len fr-rep) 1)) 128))))))
+         (cases (list (vec mf-good 0 (len mf-good) ed 67108864 8388608 t mf-exp)
+                      (vec f0-bad 0 (len f0-bad) ed 67108864 8388608 nil "zstd: content checksum mismatch")
+                      (vec mf-bad1 0 (len mf-bad1) ed 67108864 8388608 nil "zstd: content checksum mismatch")
+                      (vec mf-good 0 (len mf-good) ed 67108864 8388608 t mf-exp))))
+    (and (fx> dig 0)
+         (equal (z/decompress mf-good) (res/Ok mf-exp))
+         (reject "mf-bad1 err34" (z/decompress mf-bad1) "zstd: content checksum mismatch")
+         (w21-both-zctx-ok? cases))))
+
+;; Shared formatted dictionary fixture `(dict-bytes, frame-bytes, expected-str)` for Wave-21 ZCtx dictionary tests.
+(def- w21-dict-fixture () -> (tuple str str str)
+  (vec (hex "37a430ec006821042a10485c07000000000000000000000000000000c0cc03f3c03c300fccabd0bfe5dbde77db9b071e98e7615331180c067b9de6ad99d9b6014400040101880908c1c10801010101010101010101010101010101010101010101010101c11b814020100e64424444e40114f354289c0a455114455114455114455114a594524a2955553d01000000040000000800000074615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445230353a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445232343a616c7068615f74615f74686574615f48445231363a616c7068615f615f74686574615f48445230333a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445233313a616c7068615f74686574615f48445233303a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445232373a616c7068615f6574615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445231323a616c70686174615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445230323a616c7068615f7461")
+       (hex "28b52ffd2700682104aaf500008037625441494c5f554e495155455f393904fce24e82b653e559b7fb8113d90297f0")
+       "HDR07:alpha_beta_gamma_delta_epsilon_zeta_eta_theta_HDR07:alpha_beta_gamma_delta_epsilon_zeta_eta_theta_HDR07:alpha_beta_gamma_delta_epsilon_zeta_eta_theta_TAIL_UNIQUE_99"))
+
+;; Builds interleaved `(prefix_truncation -> valid_dict_or_plain)` cases over every strict prefix `0..len-1` of `full`.
+(def- w21-trunc-interleave-lp ((full str) (i i64) (ed z/Dictionary) (pd z/Dictionary) (df str) (df-exp str)
+                               (vf str) (vf-exp str) (acc (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))))
+  -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (fx>= i (len full))
+    (reverse (cons (vec vf 0 (len vf) ed 67108864 8388608 t vf-exp) (cons (vec df 0 (len df) pd 67108864 8388608 t df-exp) acc)))
+    (let* ((pre (sub full 0 i)) (err (match (z/decompress pre) ((res/Err m) m) ((res/Ok _) "UNEXPECTED_OK")))
+           (a1 (cons (vec pre 0 i ed 67108864 8388608 nil err) acc))
+           (a2 (cond ((fx= (fxand i 3) 0) (cons (vec df 0 (len df) pd 67108864 8388608 t df-exp) a1))
+                     ((fx= (fxand i 3) 2) (cons (vec vf 0 (len vf) ed 67108864 8388608 t vf-exp) a1)) (t a1))))
+      (w21-trunc-interleave-lp full (fx+ i 1) ed pd df df-exp vf vf-exp a2))))
+
+;; Sweeps every strict byte truncation of a multi-block `lg=6` Huff + treeless + dyn-FSE + checksum frame interleaved with dict/non-dict recoveries.
+(def- w21-trunc-and-dict-interleave-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         (fx0 (w21-dict-fixture)) (fmt-dict (at fx0 0)) (df1 (at fx0 1)) (df1-exp (at fx0 2))
+         (pd (match (z/prepare-dict fmt-dict) ((res/Ok d) d) ((res/Err e) (error e))))
+         (hb0 (w21-huff-lit-block nil nil nil 6 9 48 3))
+         (hb1 (w21-huff-lit-block nil t   nil 6 9 48 7))
+         (sb2 (w21-dyn-seq-block t "ABCDEFGH" 2 2 9 4 0 0 2 8 3 3 2 9 1 0 0 -1 nil))
+         (s2e (w15-oracle-seq (cat (cat (cdr hb0) (cdr hb1)) "ABCDEFGH") '((100 4 8) (4 4 8))))
+         (full (w21-wrap-frame (cat (car hb0) (cat (car hb1) sb2)) s2e t t))
+         (cases (w21-trunc-interleave-lp full 0 ed pd df1 df1-exp full s2e nil)))
+    (and (equal (z/decompress full) (res/Ok s2e))
+         (equal (z/decompress-dict df1 fmt-dict 67108864 8388608) (res/Ok df1-exp))
+         (w21-both-zctx-ok? cases))))
+
+;; Wave-21 adversarial ZCtx isolation, all literal modes/depths `1..11`, short-overlap `1..32 x 3..192`, and checksum suite.
+(def- wave21-regressions () -> bool
+  (and (w21-fse-wksp-and-isolation-ok?)
+       (w21-all-lits-depths-and-treeless-ok?)
+       (w21-short-overlap-and-checksum-ok?)
+       (w21-trunc-and-dict-interleave-ok?)))
+
+;; Zero-allocation steady-state workspace runner cycling across `nchunks` `(frame, dict, want-len)` entries for `iters` passes.
+(z/def-zctx-wksp-runner w21-alloc-loop!
+  ((frames (vec str)) (dicts (vec z/Dictionary)) (lens (vec i64)) (nchunks i64) (ci i64) (it i64) (iters i64))
+  -> bool ()
+  (zctx ftab fscr htab htab2)
+  ((at frames ci) 0 (len (at frames ci)) (at dicts ci) 67108864 8388608)
+  (fx>= it iters) t
+  (z1 ft1 fs1 ht1 ht2)
+  (if (not (fx= (z/zctx-decoded-len z1) (at lens ci)))
+    nil
+    (let ((ci1 (fx+ ci 1)))
+      (if (fx< ci1 nchunks)
+        (w21-alloc-loop! frames dicts lens nchunks ci1 it iters z1 ft1 fs1 ht1 ht2)
+        (w21-alloc-loop! frames dicts lens nchunks 0 (fx+ it 1) iters z1 ft1 fs1 ht1 ht2)))))
+
+;; Runs `iters` passes of a 4-chunk mixed Zstd workload (`lg=6` Huff+treeless X2, dyn FSE `cb-id=0`, overlap+checksum, & dict) on one ZCtx workspace.
+(def- w21-run-alloc-probe ((iters i64)) -> str
+  (let* ((ed (z/empty-dictionary))
+         (fx0 (w21-dict-fixture)) (pd (match (z/prepare-dict (at fx0 0)) ((res/Ok d) d) ((res/Err e) (error e))))
+         (h0 (w21-huff-lit-block nil nil nil 6 10 96 2))
+         (h1 (w21-huff-lit-block t   t   t   6 10 2400 4))
+         (c0 (w21-wrap-frame (cat (car h0) (car h1)) (cat (cdr h0) (cdr h1)) nil t))
+         (b0 (cat (w15-le-u24 (fxshl 16 3)) "0123456789abcdef"))
+         (l32 (w15-mk-lit 32 19 7))
+         (d1 (w21-dyn-seq-block nil l32 8 2 9 4 0 0 2 8 3 3 2 9 35 1 0 -1 nil))
+         (d2 (w21-dyn-seq-block t   l32 8 2 9 4 0 0 3 8 3 3 3 9 35 1 0 -1 nil))
+         (c1 (cat (hex "28b52ffd0048") (cat b0 (cat d1 d2))))
+         (c2 (w15-rle-frame (w15-mk-lit 64 23 5) 8 2 14 (w15-rep 8 '(0 0 0 0 0 2))))
+         (frames (vec c0 c1 c2 (at fx0 1))) (dicts (vec ed ed ed pd)) (lens (vec 2496 736 200 170)))
+    (if (w21-alloc-loop! frames dicts lens 4 0 0 iters
+                         (z/make-zctx 4096) (z/make-zctx-ftab) (z/make-zctx-fscr)
+                         (z/make-zctx-htab) (z/make-zctx-htab))
+      "ZSTD_WKSP_ALLOC_OK" "FAIL zstd alloc probe")))
+
+;; Warmup 1-pass baseline entrypoint for `--gc-stats` `0.00 B` steady-state heap allocation verification.
+(def wksp-alloc-probe-1 () -> str (w21-run-alloc-probe 1))
+
+;; Steady-state 501-pass (`2,004` frame decodes) entrypoint verifying `ALLOC_BYTES(501) - ALLOC_BYTES(1) == 0`.
+(def wksp-alloc-probe-501 () -> str (w21-run-alloc-probe 501))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wave21-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
