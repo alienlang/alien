@@ -52,79 +52,225 @@
     (if (fx= i (len x)) out
       (encode x offset shift (fx+ i 1) (put out (fx+ offset i) (fx+ shift (u8-vec-ref x i))))))
 
-  ;; Fill an owned i32-vec in place with a constant value, unrolled 4x for fast SA buffer reuse.
-  (def- fill-i32-tail ((v !i32-vec) (i i64) (n i64) (val i64)) -> !i32-vec
-    (if (fx= i n) v (fill-i32-tail (put v i val) (fx+ i 1) n val)))
-
-  ;; Four-way unrolled constant fill over an owned i32-vec.
-  (def- fill-i32-4 ((v !i32-vec) (i i64) (lim i64) (n i64) (val i64)) -> !i32-vec
-    (if (fx< i lim)
-      (fill-i32-4 (put (put (put (put v i val) (fx+ i 1) val) (fx+ i 2) val) (fx+ i 3) val) (fx+ i 4) lim n val)
-      (fill-i32-tail v i n val)))
-
   ;; Fill an owned i32-vec in place with a constant value for buffer reuse.
-  (def- fill-i32 ((v !i32-vec) (val i64)) -> !i32-vec
-    (let ((n (len v))) (fill-i32-4 v 0 (fxand n -4) n val)))
+  (def- fill-i32-loop ((v !i32-vec) (i i64) (n i64) (val i64)) -> !i32-vec
+    (if (fx= i n) v (fill-i32-loop (put v i val) (fx+ i 1) n val)))
 
-  ;; Complete top-level byte SA-IS (n <= 4,194,304) using 22-bit index + 8-bit predecessor-byte packing in SA.
+  ;; Bounded lexicographic suffix compare x[a+d..n) vs x[b+d..n) capped at d < 16384 (EOF < 0x00).
+  ;; Returns -steps (a < b), +steps (a > b) where steps >= 1 is exact 4-byte steps spent, or 0 if tied past depth 16384.
+  (def- sfx-cmp-lim ((xs str) (n i64) (lim4 i64) (a i64) (b i64) (d i64) (steps i64)) -> i64
+    (if (fx>= d 16384) 0
+      (let ((pa (fx+ a d)) (pb (fx+ b d)))
+        (cond
+          ((and (fx<= pa lim4) (fx<= pb lim4))
+           (let ((ka (bytes-u32be-at xs pa)) (kb (bytes-u32be-at xs pb)))
+             (cond ((fx< ka kb) (fx- 0 steps)) ((fx> ka kb) steps) (t (sfx-cmp-lim xs n lim4 a b (fx+ d 4) (fx+ steps 1))))))
+          ((fx>= pa n) (if (fx< pb n) (fx- 0 steps) steps))
+          ((fx>= pb n) steps)
+          (t (let ((ca (byte xs pa)) (cb (byte xs pb)))
+               (cond ((fx< ca cb) (fx- 0 steps)) ((fx> ca cb) steps) (t (sfx-cmp-lim xs n lim4 a b (fx+ d 1) (fx+ steps 1))))))))))
+
+  ;; Shifts arr[j..i) right while val < arr[j], charging exact compare steps against live budget in arr[len-1] (0 = abort).
+  (def- sfx-ins-shift ((arr !i32-vec) (xs str) (d i64) (lo i64) (val i64) (j i64)) -> !i32-vec
+    (if (fx< j lo) (put arr lo val)
+      (let* ((last (fx- (len arr) 1)) (cur (i32-vec-ref arr j)) (n (len xs))
+             (c (sfx-cmp-lim xs n (fx- n 4) val cur d 1)))
+        (if (fx= c 0)
+          (put arr last 0)
+          (let* ((cost (if (fx< c 0) (fx- 0 c) c))
+                 (rem (fx- (i32-vec-ref arr last) cost)))
+            (cond
+              ((fx<= rem 0) (put arr last 0))
+              ((fx< c 0) (sfx-ins-shift (put (put arr last rem) (fx+ j 1) cur) xs d lo val (fx- j 1)))
+              (t (put (put arr last rem) (fx+ j 1) val))))))))
+
+  ;; Insertion sort on arr[lo..hi] (<= 10 elements), charging every compare step to arr[len-1] (0 = abort to sais-bytes).
+  (def- sfx-ins ((arr !i32-vec) (xs str) (d i64) (lo i64) (i i64) (hi i64)) -> !i32-vec
+    (if (fx> i hi) arr
+      (let* ((val (i32-vec-ref arr i))
+             ((a1 !i32-vec) (sfx-ins-shift arr xs d lo val (fx- i 1))))
+        (if (fx<= (i32-vec-ref a1 (fx- (len a1) 1)) 0) a1 (sfx-ins a1 xs d lo (fx+ i 1) hi)))))
+
+  ;; 6-GP-param zero-TLS __pwf 3-way Dutch-flag partition of arr[lt..gt] by 8-byte big-endian key at offset d.
+  ;; Writes final (lt, gt) into arr[len-2..len-1]. Precondition: pv + d <= n - 8, pk0 = u32be(pv + d).
+  (def- mkq-part8 ((arr !i32-vec) (xs str) (d i64) (pk0 i64) (lti i64) (gt i64)) -> !i32-vec
+    (let ((lt (fxshr lti 22))
+          (i (fxand lti 4194303)))
+      (if (fx> i gt)
+        (let ((m0 (fx- (len arr) 2))) (put (put arr m0 lt) (fx+ m0 1) gt))
+        (let* ((n (len xs))
+               (lim8 (fx- n 8))
+               (p (i32-vec-ref arr i))
+               (off (fx+ p d))
+               (pv (i32-vec-ref arr lt))
+               (cmp
+                 (if (fx<= off lim8)
+                   (let ((k0 (bytes-u32be-at xs off)))
+                     (cond
+                       ((fx= k0 pk0)
+                        (let ((k1 (bytes-u32be-at xs (fx+ off 4)))
+                              (pk1 (bytes-u32be-at xs (fx+ (fx+ pv d) 4))))
+                          (cond ((fx< k1 pk1) -1) ((fx> k1 pk1) 1) (t 0))))
+                       ((fx< k0 pk0) -1)
+                       (t 1)))
+                   (sfx-cmp-lim xs n (fx- n 4) p pv d 1))))
+          (cond
+            ((fx< cmp 0) (let ((al (i32-vec-ref arr lt))) (mkq-part8 (put (put arr lt p) i al) xs d pk0 (fx+ lti 4194305) gt)))
+            ((fx> cmp 0) (let ((ag (i32-vec-ref arr gt))) (mkq-part8 (put (put arr i ag) gt p) xs d pk0 lti (fx- gt 1))))
+            (t (mkq-part8 arr xs d pk0 (fx+ lti 1) gt)))))))
+
+  ;; Pushes (lo, hi, d) task onto explicit stack stk at sp when lo < hi, returning updated stk (sp stored at stk[len-1]).
+  (def- mkq-push ((stk !i32-vec) (lo i64) (hi i64) (d i64)) -> !i32-vec
+    (if (fx>= lo hi) stk
+      (let* ((last (fx- (len stk) 1)) (sp (i32-vec-ref stk last)))
+        (put (put (put (put stk sp lo) (fx+ sp 1) hi) (fx+ sp 2) d) last (fx+ sp 3)))))
+
+  ;; Counts 16-bit big-endian keys bytes-u16be-at(xs, src[i] + d) into h[0..65535] (h at param 0 -> __pwf).
+  (def- r16-hist ((h !i32-vec) (src &i32-vec) (xs str) (d i64) (i i64) (m i64)) -> !i32-vec
+    (if (fx>= i m) h
+      (let ((k (bytes-u16be-at xs (fx+ (i32-vec-ref src i) d))))
+        (r16-hist (put h k (fx+ (i32-vec-ref h k) 1)) src xs d (fx+ i 1) m))))
+
+  ;; In-place exclusive prefix sum over h[0..65535] (h at param 0 -> __pwf).
+  (def- r16-prefix ((h !i32-vec) (i i64) (sum i64)) -> !i32-vec
+    (if (fx>= i 65536) h
+      (let ((c (i32-vec-ref h i))) (r16-prefix (put h i sum) (fx+ i 1) (fx+ sum c)))))
+
+  ;; Scatters src[0..cnt) into dst[0..cnt) by 16-bit big-endian key at offset d (dst at param 0 -> __pwf).
+  (def- r16-scatter ((dst !i32-vec) (cur !i32-vec) (src &i32-vec) (xs str) (d i64) (i i64)) -> !i32-vec
+    (let ((cnt (i32-vec-ref dst (fx- (len dst) 1))))
+      (if (fx>= i cnt) dst
+        (let* ((p (i32-vec-ref src i)) (k (bytes-u16be-at xs (fx+ p d))) (pos (i32-vec-ref cur k)))
+          (r16-scatter (put dst pos p) (put cur k (fx+ pos 1)) src xs d (fx+ i 1))))))
+
+  ;; One 16-bit LSD radix pass from src[0..cnt) into dst[0..cnt) at offset d.
+  (def- r16-pass ((dst !i32-vec) (src &i32-vec) (xs str) (d i64) (cnt i64)) -> !i32-vec
+    (r16-scatter dst (r16-prefix (r16-hist (i32-vec-make 65536 0) src xs d 0 cnt) 0 0) src xs d 0))
+
+  ;; Copies lms[i..half) splitting p <= lim8 into out[0..cnt) and rare EOF positions p > lim8 into out[m..m+ec).
+  ;; Stores cnt at out[m+4] and ec at out[m+5].
+  (def- lms-split-eof ((out !i32-vec) (lms i32-vec) (i i64) (half i64) (lim8 i64) (cnt i64) (ec i64)) -> !i32-vec
+    (let ((m (fx- (len out) 6)))
+      (if (fx>= i half)
+        (put (put out (fx+ m 4) cnt) (fx+ m 5) ec)
+        (let ((p (i32-vec-ref lms i)))
+          (if (fx<= p lim8)
+            (lms-split-eof (put out cnt p) lms (fx+ i 1) half lim8 (fx+ cnt 1) ec)
+            (lms-split-eof (put out (fx+ m ec) p) lms (fx+ i 1) half lim8 cnt (fx+ ec 1)))))))
+
+  ;; Strictly self-tail-recursive (O(1) Wasm32 stack!) fused tie resolver + 8B multikey quicksort reusing ONE stack stk.
+  ;; Charges EVERY compare/partition step 1-for-1 against ONE global O(n) budget (8*n); writes remaining budget (> 0) or 0 to arr[len-1].
+  (def- r16-resolve-ties ((arr !i32-vec) (stk !i32-vec) (xs str) (i i64) (cnt i64) (budget i64)) -> !i32-vec
+    (let ((sp (i32-vec-ref stk (fx- (len stk) 1))) (last (fx- (len arr) 1)))
+      (cond
+        ((fx<= budget 0) (put arr last 0))
+        ((fx> sp 0)
+         (let* ((sp0 (fx- sp 3)) (lo (i32-vec-ref stk sp0)) (hi (i32-vec-ref stk (fx+ sp0 1)))
+                (d (i32-vec-ref stk (fx+ sp0 2))) (rc (fx- hi lo))
+                ((stk0 !i32-vec) (put stk (fx- (len stk) 1) sp0)))
+           (cond
+             ((or (fx>= d 16384) (fx>= (fx+ sp0 10) (len stk0))) (put arr last 0))
+             ((fx<= rc 9)
+              (let* (((a1 !i32-vec) (sfx-ins (put arr last budget) xs d lo (fx+ lo 1) hi))
+                     (rem (i32-vec-ref a1 last)))
+                (if (fx<= rem 0) a1 (r16-resolve-ties a1 stk0 xs i cnt rem))))
+             (t
+              (let* ((lim8 (fx- (len xs) 8)) (mid (fxshr (fx+ lo hi) 1))
+                     (pvm (i32-vec-ref arr mid)) (pvl (i32-vec-ref arr lo))
+                     (use-m (fx<= (fx+ pvm d) lim8))
+                     (pv (if use-m pvm pvl)))
+                (if (fx> (fx+ pv d) lim8)
+                  (put arr last 0)
+                  (let* (((arr0 !i32-vec) (if use-m (put (put arr lo pv) mid pvl) arr))
+                         ((arr1 !i32-vec) (mkq-part8 arr0 xs d (bytes-u32be-at xs (fx+ pv d)) (fxor (fxshl lo 22) (fx+ lo 1)) hi))
+                         (lt (i32-vec-ref arr1 (fx- last 1))) (gt (i32-vec-ref arr1 last))
+                         ((s3 !i32-vec) (mkq-push (mkq-push (mkq-push stk0 lo (fx- lt 1) d) (fx+ gt 1) hi d) lt gt (fx+ d 8))))
+                    (r16-resolve-ties arr1 s3 xs i cnt (fx- budget (fx+ rc 1))))))))))
+        ((fx>= i cnt) (put arr last budget))
+        (t
+         (let* ((p0 (i32-vec-ref arr i))
+                (k0a (bytes-u32be-at xs p0)) (k0b (bytes-u32be-at xs (fx+ p0 4)))
+                (j (r16-tie-end arr xs k0a k0b (fx+ i 1) cnt)))
+           (r16-resolve-ties arr (if (fx> j (fx+ i 1)) (mkq-push stk i (fx- j 1) 8) stk) xs j cnt budget))))))
+
+  ;; Advances j while arr[j] shares exact 8-byte big-endian prefix (k0a, k0b).
+  (def- r16-tie-end ((arr &i32-vec) (xs str) (k0a i64) (k0b i64) (j i64) (m i64)) -> i64
+    (if (fx>= j m) j
+      (let ((p (i32-vec-ref arr j)))
+        (if (and (fx= (bytes-u32be-at xs p) k0a) (fx= (bytes-u32be-at xs (fx+ p 4)) k0b))
+          (r16-tie-end arr xs k0a k0b (fx+ j 1) m)
+          j))))
+
+  ;; Inserts the <= 4 rare EOF LMS positions (p > n - 8, remaining len <= 7 -> <= 8 cmp steps/elem) into sorted arr[0..cnt..m).
+  ;; Per-insert budget 16*cnt + 16 (<= 33.6M, fits i32) strictly exceeds max possible 8*cnt steps for n <= 4,194,304.
+  (def- lms-insert-eof ((arr !i32-vec) (eof-src i32-vec) (xs str) (k i64) (ec i64) (cnt i64)) -> !i32-vec
+    (if (fx>= k ec) arr
+      (let ((val (i32-vec-ref eof-src (fx+ (fx- (len eof-src) 6) k))))
+        (lms-insert-eof (sfx-ins-shift (put arr (fx- (len arr) 1) (fx+ (fxshl cnt 4) 16)) xs 0 0 val (fx- cnt 1))
+          eof-src xs (fx+ k 1) ec (fx+ cnt 1)))))
+
+  ;; Exact O(n) general i32 SA-IS over raw bytes (used for n > 4,194,304, tiny n < 4096, or budget-exceeding repeats).
+  (def- sais-bytes ((x u8-vec)) -> i32-vec
+    (let ((n (len x)))
+      (copy-order (sais (encode x 0 1 0 (i32-vec-make (fx+ n 1) 0)) 257) 1 0 (i32-vec-make n 0))))
+
+  ;; Complete top-level byte SA-IS (n <= 4,194,304): runs 4-pass 16-bit LSD radix + 8B tie mkq for n >= 65536 & m >= 16384,
+  ;; or direct 8B mkq (zero 65536 histogram!) for 4096 <= n < 65536, with strict global O(n) budget fallback to sais-bytes.
   (def- suffix-order-run ((x u8-vec) (n i64) (lo i64) (half i64)
-                          (lms i32-vec) (nbuf0 !i32-vec) (counts i32-vec)) -> i32-vec
-    (let ((m (fx- half lo)) (top (fx- half 1)))
-      (if (fx= m 0)
-        (induce-u8 x counts nil (i32-vec-make n 0))
-        (let* (((sa0 !i32-vec)
-                (seed-direct-u8 x lms top lo (cursors counts t 0 0 (i32-vec-make 256 0)) (i32-vec-make n 0)))
-               ((sa !i32-vec) (induce-u8 x counts t sa0))
-               (nbuf (name-lms-u8 x sa n 0 -1 -1 0 nbuf0))
-               (nnames (i32-vec-ref nbuf 0))
-               (reduced (reduce-lms-u8 lms lo nbuf 0 m (i32-vec-make (fx+ m 1) 0)))
-               (unique (fx= nnames (fx+ m 1)))
-               (order (if unique (invert-names-u8 reduced 0 m (i32-vec-make m 0)) (sais reduced nnames)))
-               (top2 (if unique (fx- m 1) m))
-               (stop2 (if unique 0 1))
-               ((sa2 !i32-vec)
-                (seed-ordered-u8 x lms lo order top2 stop2 (cursors counts t 0 0 (i32-vec-make 256 0)) (fill-i32 sa 0))))
-          (induce-u8 x counts nil sa2)))))
+                          (lms i32-vec) (counts i32-vec)) -> i32-vec
+    (let ((m (fx- half lo)))
+      (cond
+        ((fx= m 0) (induce-u8 (i32-vec-make n 0) x counts))
+        ((and (fx>= n 4096) (fx>= m 16))
+         (let* ((xs (bytes-from-tvec x 0 n))
+                (split (lms-split-eof (i32-vec-make (fx+ m 6) 0) lms lo half (fx- n 8) 0 0))
+                (cnt (i32-vec-ref split (fx+ m 4))) (ec (i32-vec-ref split (fx+ m 5)))
+                ((stk !i32-vec) (i32-vec-make 3073 0))
+                ((res !i32-vec)
+                 (if (and (fx>= n 65536) (fx>= m 16384))
+                   (let* (((a1 !i32-vec) (r16-pass (put (i32-vec-make (fx+ m 2) 0) (fx+ m 1) cnt) split xs 6 cnt))
+                          ((b1 !i32-vec) (r16-pass (put (i32-vec-make (fx+ m 2) 0) (fx+ m 1) cnt) a1 xs 4 cnt))
+                          ((a2 !i32-vec) (r16-pass a1 b1 xs 2 cnt))
+                          ((b2 !i32-vec) (r16-pass b1 a2 xs 0 cnt)))
+                     (r16-resolve-ties b2 stk xs 0 cnt (fx* n 8)))
+                   (r16-resolve-ties (copy-order split 0 0 (i32-vec-make (fx+ m 2) 0))
+                     (mkq-push stk 0 (fx- cnt 1) 0) xs cnt cnt (fx* n 8)))))
+           (if (fx> (i32-vec-ref res (fx+ m 1)) 0)
+             (let ((full (if (fx= ec 0) res (lms-insert-eof res split xs 0 ec cnt))))
+               (if (fx> (i32-vec-ref full (fx+ m 1)) 0)
+                 (let (((sa0 !i32-vec)
+                        (seed-direct-u8 (i32-vec-make n 0) (cursors counts t 0 0 (i32-vec-make 256 0)) x full (fx- m 1) 0)))
+                   (induce-u8 sa0 x counts))
+                 (sais-bytes x)))
+             (sais-bytes x))))
+        (t (sais-bytes x)))))
 
-  ;; Classify top-level bytes right-to-left (ascending k for 100% BCE on x[p]); tags sentinel-ending LMS with slen=0.
-  (def- classify-u8 ((x u8-vec) (k i64) (last i64) (rb i64) (rs i64) (next-lms i64) (lo i64) (half i64)
-                     (lms !i32-vec) (nbuf !i32-vec) (counts !i32-vec)) -> i32-vec
-    (if (fx= k last) (suffix-order-run x (fx+ last 1) lo half lms nbuf counts)
-      (let* ((p (fx- last (fx+ k 1)))
-             (a (u8-vec-ref x p))
-             (is-s (fxand (fxshr (fx- (fx- a rb) rs) 60) 1))
-             (rlms (fxand rs (fxxor is-s 1)))
-             (c (i32-vec-ref counts a)))
-        (if (fx= rlms 1)
-          (let* ((rpos (fx+ p 1)) (nlo (fx- lo 1))
-                 (slen (if (fx> next-lms last) 0 (fx- next-lms rpos))))
-            (classify-u8 x (fx+ k 1) last a is-s rpos nlo half
-              (put lms nlo rpos)
-              (put nbuf (fx+ (fxshr rpos 1) 1) slen)
-              (put counts a (fx+ c 1))))
-          (classify-u8 x (fx+ k 1) last a is-s next-lms lo half lms nbuf (put counts a (fx+ c 1)))))))
+  ;; Lean 5-GP-param zero-TLS top-level byte classifier (no nbuf allocation! st = (lo << 9) | (rs << 8) | rb).
+  (def- classify-u8 ((counts !i32-vec) (lms !i32-vec) (x u8-vec) (k i64) (st i64)) -> i32-vec
+    (let ((last (fx- (len x) 1)))
+      (if (fx= k last)
+        (suffix-order-run x (fx+ last 1) (fxshr st 9) (len lms) lms counts)
+        (let* ((p (fx- last (fx+ k 1)))
+               (a (u8-vec-ref x p))
+               (rb (fxand st 255))
+               (rs (fxand (fxshr st 8) 1))
+               (is-s (fxand (fxshr (fx- (fx- a rb) rs) 60) 1))
+               (rlms (fxand rs (fxxor is-s 1)))
+               (c (i32-vec-ref counts a))
+               (lo (fxshr st 9)))
+          (if (fx= rlms 1)
+            (let ((nlo (fx- lo 1)))
+              (classify-u8 (put counts a (fx+ c 1)) (put lms nlo (fx+ p 1))
+                x (fx+ k 1) (fxor (fxshl nlo 9) (fxor (fxshl is-s 8) a))))
+            (classify-u8 (put counts a (fx+ c 1)) lms x (fx+ k 1)
+              (fxor (fxshl lo 9) (fxor (fxshl is-s 8) a))))))))
 
-  ;; Pass-1 S-type induction: counts j down from last..0, unpacks ~v with zero x[p] load, tags LMS with bit 30.
-  (def- induce-s-u8-p1 ((x u8-vec) (j i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
+  ;; Final S-type induction (sa at param 0 -> __pwf, descends j=last..0 directly without extra sub/len checks).
+  (def- induce-s-u8 ((sa !i32-vec) (tails !i32-vec) (x u8-vec) (j i64)) -> !i32-vec
     (if (fx< j 0) sa
       (let ((v (i32-vec-ref sa j)))
         (if (fx>= v 0)
-          (induce-s-u8-p1 x (fx- j 1) tails sa)
-          (let* ((u (fxxor v -1)) (q (fxand u 4194303)) (a (fxshr u 22))
-                 (dest (fx- (i32-vec-ref tails a) 1))
-                 ((tails1 !i32-vec) (put tails a dest)))
-            (if (fx> q 1)
-              (let* ((p (fx- q 1)) (b (u8-vec-ref x (fx- p 1)))
-                     (enc (if (fx<= b a) (fx- -1 (fxor (fxshl b 22) p)) (fxor p 1073741824))))
-                (induce-s-u8-p1 x (fx- j 1) tails1 (put sa dest enc)))
-              (induce-s-u8-p1 x (fx- j 1) tails1 (put sa dest 0))))))))
-
-  ;; Final S-type induction: counts j down from last..0, unpacks ~v, restores clean sa[j]=q, emits untagged SA.
-  (def- induce-s-u8 ((x u8-vec) (j i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< j 0) sa
-      (let ((v (i32-vec-ref sa j)))
-        (if (fx>= v 0)
-          (induce-s-u8 x (fx- j 1) tails sa)
+          (induce-s-u8 sa tails x (fx- j 1))
           (let* ((u (fxxor v -1)) (q (fxand u 4194303)) (a (fxshr u 22))
                  (dest (fx- (i32-vec-ref tails a) 1))
                  ((tails1 !i32-vec) (put tails a dest))
@@ -132,31 +278,15 @@
             (if (fx> q 1)
               (let* ((p (fx- q 1)) (b (u8-vec-ref x (fx- p 1)))
                      (enc (if (fx<= b a) (fx- -1 (fxor (fxshl b 22) p)) p)))
-                (induce-s-u8 x (fx- j 1) tails1 (put sa1 dest enc)))
-              (induce-s-u8 x (fx- j 1) tails1 (put sa1 dest 0))))))))
+                (induce-s-u8 (put sa1 dest enc) tails1 x (fx- j 1)))
+              (induce-s-u8 (put sa1 dest 0) tails1 x (fx- j 1))))))))
 
-  ;; Pass-1 L-type induction: unpacks (a=x[p], q) directly from sa[i] without reading x[p], skips restoring sa[i].
-  (def- induce-l-u8-p1 ((x u8-vec) (i i64) (heads !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx= i (len sa)) sa
+  ;; Final L-type induction (sa at param 0 -> __pwf, clean ascending i without per-iter len check on heads).
+  (def- induce-l-u8-p2 ((sa !i32-vec) (heads !i32-vec) (x u8-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) sa
       (let ((v (i32-vec-ref sa i)))
         (if (fx<= v 0)
-          (induce-l-u8-p1 x (fx+ i 1) heads sa)
-          (let* ((q (fxand v 4194303)) (a (fxshr v 22))
-                 (dest (i32-vec-ref heads a))
-                 ((heads1 !i32-vec) (put heads a (fx+ dest 1))))
-            (if (fx> q 1)
-              (let* ((p (fx- q 1)) (b (u8-vec-ref x (fx- p 1)))
-                     (pk (fxor (fxshl b 22) p))
-                     (enc (if (fx< b a) (fx- -1 pk) pk)))
-                (induce-l-u8-p1 x (fx+ i 1) heads1 (put sa dest enc)))
-              (induce-l-u8-p1 x (fx+ i 1) heads1 (put sa dest 0))))))))
-
-  ;; Pass-2 L-type induction: unpacks (a=x[p], q) directly from sa[i], restores clean sa[i]=q before computing enc.
-  (def- induce-l-u8-p2 ((x u8-vec) (i i64) (heads !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx= i (len sa)) sa
-      (let ((v (i32-vec-ref sa i)))
-        (if (fx<= v 0)
-          (induce-l-u8-p2 x (fx+ i 1) heads sa)
+          (induce-l-u8-p2 sa heads x (fx+ i 1) n)
           (let* ((q (fxand v 4194303)) (a (fxshr v 22))
                  (dest (i32-vec-ref heads a))
                  ((heads1 !i32-vec) (put heads a (fx+ dest 1)))
@@ -165,12 +295,12 @@
               (let* ((p (fx- q 1)) (b (u8-vec-ref x (fx- p 1)))
                      (pk (fxor (fxshl b 22) p))
                      (enc (if (fx< b a) (fx- -1 pk) pk)))
-                (induce-l-u8-p2 x (fx+ i 1) heads1 (put sa1 dest enc)))
-              (induce-l-u8-p2 x (fx+ i 1) heads1 (put sa1 dest 0))))))))
+                (induce-l-u8-p2 (put sa1 dest enc) heads1 x (fx+ i 1) n))
+              (induce-l-u8-p2 (put sa1 dest 0) heads1 x (fx+ i 1) n)))))))
 
-  ;; Seed packed virtual sentinel predecessor (n-1) then run pass-1 or final L and S induction.
-  (def- induce-u8 ((x u8-vec) (counts i32-vec) (pass1 bool) (sa !i32-vec)) -> !i32-vec
-    (let* ((p0 (fx- (len x) 1)) (w0 (u8-vec-u16-at x (fx- p0 1)))
+  ;; Seed packed virtual sentinel predecessor (n-1) then run single-pass final L and S induction.
+  (def- induce-u8 ((sa !i32-vec) (x u8-vec) (counts i32-vec)) -> !i32-vec
+    (let* ((n (len x)) (p0 (fx- n 1)) (w0 (u8-vec-u16-at x (fx- p0 1)))
            (b0 (fxand w0 255)) (a0 (fxshr w0 8))
            ((heads !i32-vec) (cursors counts nil 0 0 (i32-vec-make 256 0)))
            (d0 (i32-vec-ref heads a0))
@@ -178,74 +308,21 @@
            (enc0 (if (fx< b0 a0) (fx- -1 pk0) pk0))
            ((heads1 !i32-vec) (put heads a0 (fx+ d0 1)))
            ((sa0 !i32-vec) (put sa d0 enc0))
-           ((sa1 !i32-vec) (if pass1 (induce-l-u8-p1 x 0 heads1 sa0) (induce-l-u8-p2 x 0 heads1 sa0)))
+           ((sa1 !i32-vec) (induce-l-u8-p2 sa0 heads1 x 0 n))
            ((tails !i32-vec) (cursors counts t 0 0 (i32-vec-make 256 0))))
-      (if pass1 (induce-s-u8-p1 x p0 tails sa1) (induce-s-u8 x p0 tails sa1))))
+      (induce-s-u8 sa1 tails x p0)))
 
-  ;; Seed non-sentinel LMS positions packed with x[p-1] from lms[top..lo] (6 register args, zero spills).
-  (def- seed-direct-u8 ((x u8-vec) (lms i32-vec) (j i64) (lo i64) (cur !i32-vec) (sa !i32-vec)) -> !i32-vec
+  ;; Seed sorted LMS positions packed with x[p-1] from lms[j..lo] into S-bucket tails (sa at param 0 -> __pwf).
+  (def- seed-direct-u8 ((sa !i32-vec) (cur !i32-vec) (x u8-vec) (lms i32-vec) (j i64) (lo i64)) -> !i32-vec
     (if (fx< j lo) sa
       (let* ((p (i32-vec-ref lms j)) (w (u8-vec-u16-at x (fx- p 1)))
              (a (fxshr w 8)) (dest (fx- (i32-vec-ref cur a) 1)))
-        (seed-direct-u8 x lms (fx- j 1) lo (put cur a dest) (put sa dest (fxor (fxshl (fxand w 255) 22) p))))))
+        (seed-direct-u8 (put sa dest (fxor (fxshl (fxand w 255) 22) p)) (put cur a dest) x lms (fx- j 1) lo))))
 
-  ;; Seed non-sentinel LMS positions packed with x[p-1] from order[top..stop] in sorted reduced order for pass 2.
-  (def- seed-ordered-u8 ((x u8-vec) (lms i32-vec) (lo i64) (order i32-vec)
-                         (j i64) (stop i64) (cur !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< j stop) sa
-      (let* ((p (i32-vec-ref lms (fx+ lo (i32-vec-ref order j)))) (w (u8-vec-u16-at x (fx- p 1)))
-             (a (fxshr w 8)) (dest (fx- (i32-vec-ref cur a) 1)))
-        (seed-ordered-u8 x lms lo order (fx- j 1) stop (put cur a dest)
-          (put sa dest (fxor (fxshl (fxand w 255) 22) p))))))
-
-  ;; Compare rem bytes of two same-length LMS substrings in x using 4-byte u32 chunks plus byte tail.
-  (def- bytes-eq-len? ((x u8-vec) (a i64) (b i64) (rem i64)) -> bool
-    (cond ((fx>= rem 4)
-           (if (fx= (u8-vec-u32-at x a) (u8-vec-u32-at x b))
-             (bytes-eq-len? x (fx+ a 4) (fx+ b 4) (fx- rem 4))
-             nil))
-          ((fx= rem 0) t)
-          ((fx= (u8-vec-ref x a) (u8-vec-ref x b))
-           (bytes-eq-len? x (fx+ a 1) (fx+ b 1) (fx- rem 1)))
-          (t nil)))
-
-  ;; Assign dense names 1..k into 1-based nbuf and store nnames in nbuf[0]; slen=0 marks the unique sentinel-ending LMS.
-  (def- name-lms-u8 ((x u8-vec) (sa &i32-vec) (n i64) (i i64) (prev i64) (prev-len i64) (name i64)
-                     (nbuf !i32-vec)) -> !i32-vec
-    (if (fx= i n) (put nbuf 0 (fx+ name 1))
-      (let ((v (i32-vec-ref sa i)))
-        (if (fx>= v 1073741824)
-          (let* ((p (fxand v 4194303)) (slot (fx+ (fxshr p 1) 1)) (slen (i32-vec-ref nbuf slot))
-                 (same (and (fx= slen prev-len)
-                            (cond ((fx= slen 3) (fx= (u8-vec-u32-at x prev) (u8-vec-u32-at x p)))
-                                  ((fx= slen 2) (and (fx= (u8-vec-u16-at x prev) (u8-vec-u16-at x p))
-                                                     (fx= (u8-vec-ref x (fx+ prev 2)) (u8-vec-ref x (fx+ p 2)))))
-                                  ((fx= slen 4) (and (fx= (u8-vec-u32-at x prev) (u8-vec-u32-at x p))
-                                                     (fx= (u8-vec-ref x (fx+ prev 4)) (u8-vec-ref x (fx+ p 4)))))
-                                  ((fx= slen 5) (and (fx= (u8-vec-u32-at x prev) (u8-vec-u32-at x p))
-                                                     (fx= (u8-vec-u16-at x (fx+ prev 4)) (u8-vec-u16-at x (fx+ p 4)))))
-                                  (t (bytes-eq-len? x prev p (fx+ slen 1))))))
-                 (id (if same name (fx+ name 1))))
-            (name-lms-u8 x sa n (fx+ i 1) p slen id (put nbuf slot id)))
-          (name-lms-u8 x sa n (fx+ i 1) prev prev-len name nbuf)))))
-
-  ;; Build sentinel-terminated reduced subproblem of length m+1 from dense names in 1-based nbuf.
-  (def- reduce-lms-u8 ((lms i32-vec) (lo i64) (names i32-vec) (i i64) (m i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i m) out
-      (let ((p (i32-vec-ref lms (fx+ lo i))))
-        (reduce-lms-u8 lms lo names (fx+ i 1) m (put out i (i32-vec-ref names (fx+ (fxshr p 1) 1)))))))
-
-  ;; Invert unique non-sentinel dense names 1..m into 0..m-1 order without recursion.
-  (def- invert-names-u8 ((reduced i32-vec) (i i64) (m i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i m) out
-      (invert-names-u8 reduced (fx+ i 1) m (put out (fx- (i32-vec-ref reduced i) 1) i))))
-
-  ;; Run NHR L-pass and descending S-pass induction for recursive i32 SA-IS.
+  ;; Run L-pass and descending S-pass induction for recursive i32 SA-IS.
   (def- induce-i32 ((x i32-vec) (counts i32-vec) (alphabet i64) (pass1 bool) (sa !i32-vec)) -> !i32-vec
-    (let* ((last (fx- (len x) 1))
-           ((sa1 !i32-vec) (induce-l x 0 (cursors counts nil 0 0 (i32-vec-make alphabet 0)) sa))
-           ((tails !i32-vec) (cursors counts t 0 0 (i32-vec-make alphabet 0))))
-      (if pass1 (induce-s-p1 x last tails sa1) (induce-s x last tails sa1))))
+    (let (((sa1 !i32-vec) (induce-l sa (cursors counts nil 0 0 (i32-vec-make alphabet 0)) x 0)))
+      (induce-s sa1 (cursors counts t 0 0 (i32-vec-make alphabet 0)) x (fx- (len x) 1) pass1)))
 
   ;; Complete recursive SA-IS from classified lms[lo..half), 1-based nbuf tags, and symbol histogram.
   (def- sais-run ((x i32-vec) (n i64) (alphabet i64) (lo i64) (half i64)
@@ -253,16 +330,16 @@
     (let* ((m (fx- half lo)) (top (fx- half 1)) (last (fx- n 1)))
       (if (fx= m 1)
         (induce-i32 x counts alphabet nil
-          (seed-ordered x lms lo (i32-vec-make 1 0) 0 (cursors counts t 0 0 (i32-vec-make alphabet 0)) (i32-vec-make n 0)))
+          (seed-ordered x lms lo (i32-vec-make 1 0) 0 0 (cursors counts t 0 0 (i32-vec-make alphabet 0)) (i32-vec-make n 0)))
         (let* (((first !i32-vec)
                 (induce-i32 x counts alphabet t
-                  (seed-direct x lms top lo (cursors counts t 0 0 (i32-vec-make alphabet 0)) (i32-vec-make n 0))))
-               (nbuf (name-lms x first n 1 last 0 0 (put nbuf0 (fx+ (fxshr last 1) 1) 0)))
+                  (seed-ordered x lms lo (i32-vec-make 0 0) top lo (cursors counts t 0 0 (i32-vec-make alphabet 0)) (i32-vec-make n 0))))
+               (nbuf (name-lms (put nbuf0 (fx+ (fxshr last 1) 1) 0) x first n 1 last 0 0))
                (nnames (i32-vec-ref nbuf 0))
                (reduced (reduce-lms lms lo nbuf 0 m (i32-vec-make m 0)))
                (order (if (fx= m nnames) (invert-names reduced 0 (i32-vec-make m 0)) (sais reduced nnames))))
           (induce-i32 x counts alphabet nil
-            (seed-ordered x lms lo order (fx- m 1) (cursors counts t 0 0 (i32-vec-make alphabet 0)) (fill-i32 first 0)))))))
+            (seed-ordered x lms lo order (fx- m 1) 0 (cursors counts t 0 0 (i32-vec-make alphabet 0)) (fill-i32-loop first 0 n 0)))))))
 
   ;; Classify recursive i32 symbols right-to-left (ascending k for 100% BCE on x[p]), tagging sentinel-ending LMS with slen=0.
   (def- classify-i32 ((x i32-vec) (alphabet i64) (k i64) (last i64) (rb i64) (rs i64) (next-lms i64) (lo i64)
@@ -288,41 +365,33 @@
       (let ((next (fx+ sum (i32-vec-ref counts i))))
         (cursors counts ends (fx+ i 1) next (put out i (if ends next sum))))))
 
-  ;; Pass-1 S-type induction for recursive i32 SA-IS: counts j down from last..0, decodes -2-v, tags LMS with bit 29.
-  (def- induce-s-p1 ((x i32-vec) (j i64) (cursor !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< j 0) sa
+  ;; Unified S-type induction for recursive i32 SA-IS (sa at param 0 -> __pwf; pass1 tags LMS with bit 29).
+  (def- induce-s ((sa !i32-vec) (cursor !i32-vec) (x i32-vec) (j i64) (pass1 bool)) -> !i32-vec
+    (if (fx< j 0)
+      sa
       (let ((v (i32-vec-ref sa j)))
         (cond
-          ((fx> v -2) (induce-s-p1 x (fx- j 1) cursor sa))
+          ((fx> v -2) (induce-s sa cursor x (fx- j 1) pass1))
           ((fx< v -3)
-           (let* ((q (fx- -2 v)) (p (fx- q 1)) (a (i32-vec-ref x p))
+           (let* ((q (fx- -2 v))
+                  (p (fx- q 1))
+                  (a (i32-vec-ref x p))
                   (dest (fx- (i32-vec-ref cursor a) 1))
                   ((cur1 !i32-vec) (put cursor a dest))
-                  (enc (if (fx<= (i32-vec-ref x (fx- p 1)) a) (fx- -2 p) (fxor p 536870912))))
-             (induce-s-p1 x (fx- j 1) cur1 (put sa dest enc))))
+                  ((sa1 !i32-vec) (if pass1 sa (put sa j q)))
+                  (enc
+                    (cond
+                      ((fx<= (i32-vec-ref x (fx- p 1)) a) (fx- -2 p))
+                      (pass1 (fxor p 536870912))
+                      (t p))))
+             (induce-s (put sa1 dest enc) cur1 x (fx- j 1) pass1)))
           (t
-           (let* ((a (i32-vec-ref x 0)) (dest (fx- (i32-vec-ref cursor a) 1)))
-             (induce-s-p1 x (fx- j 1) (put cursor a dest) (put sa dest 0))))))))
+           (let* ((a (i32-vec-ref x 0)) (dest (fx- (i32-vec-ref cursor a) 1))
+                  ((sa1 !i32-vec) (if pass1 sa (put sa j 1))))
+             (induce-s (put sa1 dest 0) (put cursor a dest) x (fx- j 1) pass1)))))))
 
-  ;; Final S-type induction for recursive i32 SA-IS: counts j down from last..0, restores -2-v, emits untagged SA.
-  (def- induce-s ((x i32-vec) (j i64) (cursor !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< j 0) sa
-      (let ((v (i32-vec-ref sa j)))
-        (cond
-          ((fx> v -2) (induce-s x (fx- j 1) cursor sa))
-          ((fx< v -3)
-           (let* ((q (fx- -2 v)) (p (fx- q 1)) (a (i32-vec-ref x p))
-                  (dest (fx- (i32-vec-ref cursor a) 1))
-                  ((cur1 !i32-vec) (put cursor a dest))
-                  ((sa1 !i32-vec) (put sa j q))
-                  (enc (if (fx<= (i32-vec-ref x (fx- p 1)) a) (fx- -2 p) p)))
-             (induce-s x (fx- j 1) cur1 (put sa1 dest enc))))
-          (t
-           (let* ((a (i32-vec-ref x 0)) (dest (fx- (i32-vec-ref cursor a) 1)))
-             (induce-s x (fx- j 1) (put cursor a dest) (put (put sa j 1) dest 0))))))))
-
-  ;; Left-to-right L-type induction for recursive i32 SA-IS using -2-p encoding for S-type predecessors.
-  (def- induce-l ((x i32-vec) (i i64) (cursor !i32-vec) (sa !i32-vec)) -> !i32-vec
+  ;; Left-to-right L-type induction for recursive i32 SA-IS (sa at param 0 -> __pwf).
+  (def- induce-l ((sa !i32-vec) (cursor !i32-vec) (x i32-vec) (i i64)) -> !i32-vec
     (if (fx= i (len sa)) sa
       (let ((v (i32-vec-ref sa i)))
         (cond
@@ -331,26 +400,19 @@
                   (dest (i32-vec-ref cursor a))
                   ((cur1 !i32-vec) (put cursor a (fx+ dest 1)))
                   (enc (if (fx< (i32-vec-ref x (fx- p 1)) a) (fx- -2 p) p)))
-             (induce-l x (fx+ i 1) cur1 (put sa dest enc))))
+             (induce-l (put sa dest enc) cur1 x (fx+ i 1))))
           ((fx= v 1)
            (let* ((a (i32-vec-ref x 0)) (dest (i32-vec-ref cursor a)))
-             (induce-l x (fx+ i 1) (put cursor a (fx+ dest 1)) (put sa dest 0))))
-          (t (induce-l x (fx+ i 1) cursor sa))))))
+             (induce-l (put sa dest 0) (put cursor a (fx+ dest 1)) x (fx+ i 1))))
+          (t (induce-l sa cursor x (fx+ i 1)))))))
 
-  ;; Seeds LMS positions from lms[top..lo] in reverse text order (6 register args).
-  (def- seed-direct ((x i32-vec) (lms i32-vec) (j i64) (lo i64) (ends !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< j lo) sa
-      (let* ((p (i32-vec-ref lms j)) (a (i32-vec-ref x p))
-             (dest (fx- (i32-vec-ref ends a) 1)))
-        (seed-direct x lms (fx- j 1) lo (put ends a dest) (put sa dest p)))))
-
-  ;; Seeds LMS positions from order[j..0] in sorted reduced order (pass 2).
-  (def- seed-ordered ((x i32-vec) (lms i32-vec) (lo i64) (order i32-vec) (j i64)
+  ;; Seeds LMS positions from lms[j..stop] directly (when order empty) or via order[j..stop] for recursive i32 SA-IS.
+  (def- seed-ordered ((x i32-vec) (lms i32-vec) (lo i64) (order i32-vec) (j i64) (stop i64)
                       (ends !i32-vec) (sa !i32-vec)) -> !i32-vec
-    (if (fx< j 0) sa
-      (let* ((p (i32-vec-ref lms (fx+ lo (i32-vec-ref order j)))) (a (i32-vec-ref x p))
-             (dest (fx- (i32-vec-ref ends a) 1)))
-        (seed-ordered x lms lo order (fx- j 1) (put ends a dest) (put sa dest p)))))
+    (if (fx< j stop) sa
+      (let* ((p (i32-vec-ref lms (if (fx= (len order) 0) j (fx+ lo (i32-vec-ref order j)))))
+             (a (i32-vec-ref x p)) (dest (fx- (i32-vec-ref ends a) 1)))
+        (seed-ordered x lms lo order (fx- j 1) stop (put ends a dest) (put sa dest p)))))
 
   ;; Compare rem symbols of two same-length recursive LMS substrings in x (including terminating LMS symbol).
   (def- i32-eq-len? ((x i32-vec) (a i64) (b i64) (rem i64)) -> bool
@@ -360,22 +422,17 @@
        (i32-eq-len? x (fx+ a 1) (fx+ b 1) (fx- rem 1)))
       (t nil)))
 
-  ;; Assign dense names 0..k-1 into 1-based nbuf and store nnames in nbuf[0]; slen=0 marks the sentinel at sa[0].
-  (def- name-lms ((x i32-vec) (sa &i32-vec) (n i64) (i i64) (prev i64) (prev-len i64) (name i64)
-                  (nbuf !i32-vec)) -> !i32-vec
+  ;; Assign dense names 0..k-1 into 1-based nbuf (nbuf at param 0 -> __pwf).
+  (def- name-lms ((nbuf !i32-vec) (x i32-vec) (sa &i32-vec) (n i64) (i i64) (prev i64) (prev-len i64)
+                  (name i64)) -> !i32-vec
     (if (fx= i n) (put nbuf 0 (fx+ name 1))
       (let ((v (i32-vec-ref sa i)))
         (if (fx>= v 536870912)
           (let* ((p (fxand v 536870911)) (slot (fx+ (fxshr p 1) 1)) (slen (i32-vec-ref nbuf slot))
-                 (same (and (fx= slen prev-len)
-                            (fx= (i32-vec-ref x prev) (i32-vec-ref x p))
-                            (if (fx= slen 2)
-                              (and (fx= (i32-vec-ref x (fx+ prev 1)) (i32-vec-ref x (fx+ p 1)))
-                                   (fx= (i32-vec-ref x (fx+ prev 2)) (i32-vec-ref x (fx+ p 2))))
-                              (i32-eq-len? x (fx+ prev 1) (fx+ p 1) slen))))
+                 (same (and (fx= slen prev-len) (i32-eq-len? x prev p (fx+ slen 1))))
                  (id (if same name (fx+ name 1))))
-            (name-lms x sa n (fx+ i 1) p slen id (put nbuf slot id)))
-          (name-lms x sa n (fx+ i 1) prev prev-len name nbuf)))))
+            (name-lms (put nbuf slot id) x sa n (fx+ i 1) p slen id))
+          (name-lms nbuf x sa n (fx+ i 1) prev prev-len name)))))
 
   ;; Reorder dense names in 1-based nbuf into original text order for the recursive subproblem.
   (def- reduce-lms ((lms i32-vec) (lo i64) (names i32-vec) (i i64) (m i64) (out !i32-vec)) -> i32-vec
@@ -409,11 +466,10 @@
     (let ((n (len x)))
       (cond ((fx= n 0) (i32-vec-make 0 0))
             ((fx= n 1) (i32-vec-make 1 0))
-            ((fx> n 4194304)
-             (copy-order (sais (encode x 0 1 0 (i32-vec-make (fx+ n 1) 0)) 257) 1 0 (i32-vec-make n 0)))
+            ((fx> n 4194304) (sais-bytes x))
             (t (let* ((last (fx- n 1)) (b-last (u8-vec-ref x last)) (half (fxshr (fx+ n 1) 1)))
-                 (classify-u8 x 0 last b-last 0 n half half
-                   (i32-vec-make half 0) (i32-vec-make (fx+ half 1) 0) (put (i32-vec-make 256 0) b-last 1)))))))
+                 (classify-u8 (put (i32-vec-make 256 0) b-last 1) (i32-vec-make half 0)
+                   x 0 (fxor (fxshl half 9) b-last)))))))
 
   ;; Check the sentinel and alphabet workspace before even converting strings.
   (def (textidx-suffix-array a) ((text TextIdxBytes) (limits a)) -> (r/Result i32-vec str)
@@ -421,43 +477,44 @@
       (if (and (textidx-budget? limits n (fx+ n 1)) (or (fx= n 0) (textidx-budget? limits n 257)))
         (r/Ok (suffix-order (textidx-packed-bytes text))) (r/Err "textidx: suffix array exceeds limits"))))
 
-  ;; Validate permutation into an owned rank buffer; marks out[0] = -2 on error without allocating (keeps loop NHR).
-  (def- fill-ranks-owned ((sa i32-vec) (i i64) (n i64) (out !i32-vec)) -> !i32-vec
+  ;; Validate permutation into an owned rank buffer (out at param 0 -> __pwf); marks out[0] = -2 on error.
+  (def- fill-ranks-owned ((out !i32-vec) (sa i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx= i n) out
       (let ((p (i32-vec-ref sa i)))
         (if (and (fx>= p 0) (fx< p n) (fx= (i32-vec-ref out p) -1))
-          (fill-ranks-owned sa (fx+ i 1) n (put out p i))
+          (fill-ranks-owned (put out p i) sa (fx+ i 1) n)
           (put out 0 -2)))))
 
-  ;; Check recursive suffix keys (first byte, rank of tail) using 7 params (last = n-1) and fast b == prev-b test.
-  (def- ordered? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64)
-                  (prev-b i64) (prev-r i64)) -> bool
+  ;; 6-GP-param zero-TLS suffix-order certifier (prev-br = (prev-b << 32) | (prev-r + 1)).
+  (def- ordered? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64) (prev-br i64)) -> bool
     (if (fx> i last)
       t
       (let* ((p (i32-vec-ref sa i))
              (b (u8-vec-ref text p))
-             (rv (if (fx= p last) -1 (i32-vec-ref rank (fx+ p 1)))))
+             (rv1 (if (fx= p last) 0 (fx+ (i32-vec-ref rank (fx+ p 1)) 1)))
+             (prev-b (fxshr prev-br 32)))
         (cond
           ((fx= b prev-b)
-           (if (fx< prev-r rv) (ordered? text sa rank last (fx+ i 1) b rv) nil))
-          ((fx< prev-b b) (ordered? text sa rank last (fx+ i 1) b rv))
+           (if (fx< (fxand prev-br 4294967295) rv1)
+             (ordered? text sa rank last (fx+ i 1) (fxor (fxshl b 32) rv1)) nil))
+          ((fx< prev-b b) (ordered? text sa rank last (fx+ i 1) (fxor (fxshl b 32) rv1)))
           (t nil)))))
 
   ;; A valid permutation and the adjacent key comparisons certify the entire order.
   (def- checked-ranks ((text u8-vec) (sa i32-vec)) -> (? i32-vec)
-    (let* ((n (len text)) (rank (fill-ranks-owned sa 0 n (i32-vec-make n -1))))
+    (let* ((n (len text)) (rank (fill-ranks-owned (i32-vec-make n -1) sa 0 n)))
       (if (or (fx= n 0)
               (and (fx>= (i32-vec-ref rank 0) 0)
                    (let* ((last (fx- n 1)) (p0 (i32-vec-ref sa 0))
-                          (r0 (if (fx= p0 last) -1 (i32-vec-ref rank (fx+ p0 1)))))
-                     (ordered? text sa rank last 1 (u8-vec-ref text p0) r0))))
+                          (r0 (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1))))
+                     (ordered? text sa rank last 1 (fxor (fxshl (u8-vec-ref text p0) 32) r0)))))
         rank nil)))
 
-  ;; Build predecessor table phi[sa[r]] = sa[r - 1] in place inside the dead rank buffer.
-  (def- build-phi ((sa i32-vec) (r i64) (n i64) (prev i64) (phi !i32-vec)) -> !i32-vec
+  ;; Build predecessor table phi[sa[r]] = sa[r - 1] in place (phi at param 0 -> __pwf).
+  (def- build-phi ((phi !i32-vec) (sa i32-vec) (r i64) (n i64) (prev i64)) -> !i32-vec
     (if (fx= r n) phi
       (let ((cur (i32-vec-ref sa r)))
-        (build-phi sa (fx+ r 1) n cur (put phi cur prev)))))
+        (build-phi (put phi cur prev) sa (fx+ r 1) n cur))))
 
   ;; Extend an LCP match byte-by-byte near EOF.
   (def- ext-lcp-byte ((text u8-vec) (n i64) (i i64) (q i64) (k i64)) -> i64
@@ -465,31 +522,31 @@
       (if (and (fx< a n) (fx< b n) (fx= (u8-vec-ref text a) (u8-vec-ref text b)))
         (ext-lcp-byte text n i q (fx+ k 1)) k)))
 
-  ;; Extend an LCP match 4 bytes at a time via single-instruction u32 load + hardware ctz, falling back near EOF.
-  (def- ext-lcp ((text u8-vec) (lim4 i64) (n i64) (i i64) (q i64) (k i64)) -> i64
+  ;; Extend an LCP match 7 bytes at a time via inline u8-vec-u56-at + hardware ctz, falling back near EOF.
+  (def- ext-lcp ((text u8-vec) (lim7 i64) (n i64) (i i64) (q i64) (k i64)) -> i64
     (let ((a (fx+ i k)) (b (fx+ q k)))
-      (if (and (fx<= a lim4) (fx<= b lim4))
-        (let ((d (fxxor (u8-vec-u32-at text a) (u8-vec-u32-at text b))))
-          (if (fx= d 0) (ext-lcp text lim4 n i q (fx+ k 4)) (fx+ k (fxshr (i64-ctz d) 3))))
+      (if (and (fx<= a lim7) (fx<= b lim7))
+        (let ((d (fxxor (u8-vec-u56-at text a) (u8-vec-u56-at text b))))
+          (if (fx= d 0) (ext-lcp text lim7 n i q (fx+ k 7)) (fx+ k (fxshr (i64-ctz d) 3))))
         (ext-lcp-byte text n i q k))))
 
-  ;; Sequential PLCP pass with strictly ascending counter i (100% NHR + BCE on phi) and inline 4-byte u32 filter.
-  (def- plcp-loop ((text u8-vec) (phi !i32-vec) (lim4 i64) (n i64) (i i64) (k i64)) -> i32-vec
+  ;; Sequential PLCP pass (phi at param 0 -> __pwf, BCE on phi, inline 4-byte u32 filter + 7-byte u56 ext-lcp).
+  (def- plcp-loop ((phi !i32-vec) (text u8-vec) (lim4 i64) (n i64) (i i64) (k i64)) -> i32-vec
     (if (fx= i n) phi
       (let ((q (i32-vec-ref phi i)))
         (if (fx< q 0)
-          (plcp-loop text (put phi i 0) lim4 n (fx+ i 1) 0)
+          (plcp-loop (put phi i 0) text lim4 n (fx+ i 1) 0)
           (let* ((a (fx+ i k)) (b (fx+ q k))
                  (l (if (and (fx<= a lim4) (fx<= b lim4))
                       (let ((d (fxxor (u8-vec-u32-at text a) (u8-vec-u32-at text b))))
-                        (if (fx= d 0) (ext-lcp text lim4 n i q (fx+ k 4)) (fx+ k (fxshr (i64-ctz d) 3))))
+                        (if (fx= d 0) (ext-lcp text (fx- n 7) n i q (fx+ k 4)) (fx+ k (fxshr (i64-ctz d) 3))))
                       (ext-lcp-byte text n i q k))))
-            (plcp-loop text (put phi i l) lim4 n (fx+ i 1) (if (fx> l 0) (fx- l 1) 0)))))))
+            (plcp-loop (put phi i l) text lim4 n (fx+ i 1) (if (fx> l 0) (fx- l 1) 0)))))))
 
-  ;; Gather final LCP array in suffix order from permuted PLCP: lcp[r] = plcp[sa[r]].
-  (def- gather-lcp ((sa i32-vec) (plcp i32-vec) (r i64) (n i64) (out !i32-vec)) -> i32-vec
+  ;; Gather final LCP array in suffix order from permuted PLCP: lcp[r] = plcp[sa[r]] (out at param 0 -> __pwf).
+  (def- gather-lcp ((out !i32-vec) (sa i32-vec) (plcp i32-vec) (r i64) (n i64)) -> i32-vec
     (if (fx= r n) out
-      (gather-lcp sa plcp (fx+ r 1) n (put out r (i32-vec-ref plcp (i32-vec-ref sa r))))))
+      (gather-lcp (put out r (i32-vec-ref plcp (i32-vec-ref sa r))) sa plcp (fx+ r 1) n)))
 
   ;; Check each external i64 lane before conversion, including boxed signed-64 integers.
   (def- narrow-lanes ((raw i64-vec) (i i64) (n i64) (out !i32-vec)) -> (? i32-vec)
@@ -503,14 +560,14 @@
 
   ;; Monomorphic validated Kasai LCP core using in-place Phi/PLCP reuse over the rank buffer.
   (def- lcp-core ((x u8-vec) (order i32-vec) (n i64)) -> (r/Result i32-vec str)
-    (let* (((rank !i32-vec) (fill-ranks-owned order 0 n (i32-vec-make n -1)))
+    (let* (((rank !i32-vec) (fill-ranks-owned (i32-vec-make n -1) order 0 n))
            (last (fx- n 1)) (p0 (i32-vec-ref order 0)))
       (if (and (fx>= (i32-vec-ref rank 0) 0)
-               (ordered? x order rank last 1 (u8-vec-ref x p0)
-                 (if (fx= p0 last) -1 (i32-vec-ref rank (fx+ p0 1)))))
-        (let* (((phi !i32-vec) (build-phi order 1 n p0 (put rank p0 -1)))
-               (plcp (plcp-loop x phi (fx- n 4) n 0 0)))
-          (r/Ok (gather-lcp order plcp 0 n (i32-vec-make n 0))))
+               (ordered? x order rank last 1
+                 (fxor (fxshl (u8-vec-ref x p0) 32) (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))))
+        (let* (((phi !i32-vec) (build-phi (put rank p0 -1) order 1 n p0))
+               (plcp (plcp-loop phi x (fx- n 4) n 0 0)))
+          (r/Ok (gather-lcp (i32-vec-make n 0) order plcp 0 n)))
         (r/Err "textidx: invalid suffix array"))))
 
   ;; Validate caller-supplied suffix positions then compute LCP via in-place Phi/PLCP Kasai.
@@ -653,5 +710,5 @@
             ((or (fx= a 0) (fx= b 0)) (let (((empty (tuple int int int)) (vec 0 0 0))) (r/Ok empty)))
             (t (let* (((w !i32-vec) (encode (textidx-packed-bytes left) 0 2 0 (i32-vec-make n 0)))
                       ((w !i32-vec) (encode (textidx-packed-bytes right) (fx+ a 1) 2 0 (put w a 1)))
-                      ((x i32-vec) w) (order (sais x 258)) (rank (fill-ranks-owned order 0 n (i32-vec-make n -1))))
+                      ((x i32-vec) w) (order (sais x 258)) (rank (fill-ranks-owned (i32-vec-make n -1) order 0 n)))
                  (if (fx>= (i32-vec-ref rank 0) 0) (r/Ok (best-cross x order rank a 0 0 0 0 0)) (r/Err "textidx: invalid induced order"))))))))
