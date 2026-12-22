@@ -682,6 +682,8 @@
                                         "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
                                         "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                         "-DALIEN_ML_HAVE_W5A_LEAVES"
+                                        "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
+                                        "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                                         (cat "-I" ptx-dir) "-Iext/ml")
                                   (append (list dlp-o dw-o hsoc-o) (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
                                   (list "-pthread" "-ldl" "-lm")))))

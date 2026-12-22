@@ -3,10 +3,9 @@
 ;;; required whenever compiling ext/ml/alien_ml_rt_lib.c directly (outside root Makefile).
 ;;;
 ;;; Compiles ext/ml/kernels/rt_dlpack_leaves.aln and ext/ml/kernels/rt_dw_stream_leaves.aln
-;;; (and optionally rt_hopper_soc_leaves.aln via --with-hsoc), or one allowlisted freestanding
-;;; leaf via --leaf NAME (mutually exclusive with --with-hsoc), with --lib --freestanding
-;;; --hidden --caps ffi --verify-ir into --out-dir <dir>, rejecting symlinked output dirs/targets
-;;; and publishing exclusively staged objects via atomic sys-rename.
+;;; (and optionally rt_hopper_soc_leaves.aln via --with-hsoc) with --lib --freestanding --hidden
+;;; --caps ffi --verify-ir into --out-dir <dir>, rejecting symlinked output dirs/targets and
+;;; publishing exclusively staged objects via atomic sys-rename.
 
 (import fs_safe :as fs-safe)
 (import sh :as sh)
@@ -75,15 +74,125 @@
           (cons 'ok root)
           (cons 'err (cat "invalid repo layout under: " root)))))))
 
-;; Resolves an explicit compiler override (--alien or ALIEN_BIN) strictly without falling back.
-(def- resolve-explicit-alien ((cand str)) -> str (!fs-ro !exec)
-  (cond
-    ((s/contains cand "/") (if (sh/exec-p cand) cand ""))
-    (t (or (sh/which cand) ""))))
+;; True when path is an existing regular file executable by the current user (verified via sys-eaccess-x-status).
+(def- user-exec-p ((path str)) -> bool (!fs-ro !try)
+  (if (fx= (len path) 0)
+    nil
+    (let ((sr (xa-try (lambda () -> any (sys-stat path)))))
+      (if (not (eq (at sr 0) 'ok))
+        nil
+        (let ((st (at sr 1)))
+          (if (or (null st)
+                  (not (reg-stat-p st))
+                  (fx= (fxand (nth 2 st) 73) 0))
+            nil
+            (let ((r (xa-try (lambda () -> i64 (sys-eaccess-x-status path)))))
+              (and (eq (at r 0) 'ok)
+                   (or (fx= (at r 1) 1) (fx= (at r 1) -1))))))))))
+
+;; Canonicalizes executable path p via realpath once and verifies it is user-executable (failing closed on error).
+(def- resolve-exec-canon ((p str)) -> str (!fs-ro !try)
+  (if (not (user-exec-p p))
+    ""
+    (let ((rr (fs-safe/realpath-m p)))
+      (if (and (car rr) (user-exec-p (cdr rr))) (cdr rr) ""))))
+
+;; True when path exists (following symlinks) and is not world-writable (S_IWOTH = 0002 = 2).
+(def- non-world-writable-p ((path str)) -> bool (!fs-ro !try)
+  (let ((sr (xa-try (lambda () -> any (sys-stat path)))))
+    (if (not (eq (at sr 0) 'ok))
+      nil
+      (let ((st (at sr 1)))
+        (and (pairp st) (fx= (fxand (nth 2 st) 2) 0))))))
+
+;; True when d exists as a directory (following symlinks) and is not world-writable
+;; (allowing sticky S_ISVTX = 01000 = 512 on proper ancestors such as /tmp, matching sh/which anc_ok).
+(def- dir-non-ww-p ((d str) (allow-sticky bool)) -> bool (!fs-ro !try)
+  (let ((sr (xa-try (lambda () -> any (sys-stat d)))))
+    (if (not (eq (at sr 0) 'ok))
+      nil
+      (let ((st (at sr 1)))
+        (if (not (dir-stat-p st))
+          nil
+          (let ((mode (nth 2 st)))
+            (or (fx= (fxand mode 2) 0)
+                (and allow-sticky (not (fx= (fxand mode 512) 0))))))))))
+
+;; Walks every proper ancestor directory of d up to "/" verifying non-world-writable (sticky ancestors allowed).
+(def- trusted-ancestors-p ((d str)) -> bool (!fs-ro !try)
+  (if (equal d "/")
+    t
+    (let ((parent (sh/dirname d)))
+      (cond
+        ((equal parent d) (dir-non-ww-p parent t))
+        ((not (dir-non-ww-p parent t)) nil)
+        ((equal parent "/") t)
+        (t (trusted-ancestors-p parent))))))
+
+;; True when absolute directory d is non-world-writable itself and every ancestor up to "/" is trusted.
+(def- trusted-dir-chain-p ((d str)) -> bool (!fs-ro !try)
+  (let ((clean (normalize-final-path d)))
+    (and (fx> (len clean) 0)
+         (fx= (byte clean 0) 47)
+         (dir-non-ww-p clean nil)
+         (trusted-ancestors-p clean))))
+
+;; True when d is a trusted absolute, dot-segment-free, non-world-writable directory whose ancestors up to "/"
+;; are trusted both lexically and after canonicalizing via realpath (matching sh/which).
+(def- trusted-path-dir-p ((d str)) -> bool (!fs-ro !try)
+  (if (or (fx= (len d) 0) (not (fx= (byte d 0) 47)))
+    nil
+    (let ((d-slash (cat d "/")))
+      (cond
+        ((or (s/contains d-slash "/./") (s/contains d-slash "/../")) nil)
+        ((not (trusted-dir-chain-p d)) nil)
+        (t
+         (let ((rr (fs-safe/realpath-m d)))
+           (and (car rr) (trusted-dir-chain-p (cdr rr)))))))))
+
+;; Validates candidate executable p in a trusted PATH dir and returns the EXACT canonical path rp that passed
+;; validation (or "" on failure; callers use rp directly without resolving again).
+(def- trusted-path-exec-canon ((p str)) -> str (!fs-ro !try)
+  (if (not (and (user-exec-p p) (non-world-writable-p p)))
+    ""
+    (let ((rr (fs-safe/realpath-m p)))
+      (if (not (car rr))
+        ""
+        (let* ((rp (cdr rr))
+               (rdir (sh/dirname rp)))
+          (if (and (fx> (len rp) 0)
+                   (fx= (byte rp 0) 47)
+                   (user-exec-p rp)
+                   (non-world-writable-p rp)
+                   (trusted-path-dir-p rdir))
+            rp
+            ""))))))
+
+;; Scans PATH directories strictly for the first trusted user-executable regular file matching name,
+;; returning the exact validated canonical path (or "").
+(def- scan-path-dirs ((dirs (list str)) (name str)) -> str (!fs-ro !try)
+  (if (null dirs)
+    ""
+    (let ((d (car dirs)))
+      (if (not (trusted-path-dir-p d))
+        (scan-path-dirs (cdr dirs) name)
+        (let ((rp (trusted-path-exec-canon (sh/path-join d name))))
+          (if (fx> (len rp) 0) rp (scan-path-dirs (cdr dirs) name)))))))
+
+;; Resolves a bare binary name strictly on trusted PATH entries, returning its validated canonical path.
+(def- find-in-path-exec ((name str)) -> str (!fs-ro !exec !try)
+  (if (or (fx= (len name) 0) (equal name ".") (equal name "..") (s/contains name "/"))
+    ""
+    (let ((env-p (or (sh/getenv "PATH") "")))
+      (if (fx= (len env-p) 0) "" (scan-path-dirs (s/split-char env-p ":") name)))))
+
+;; Resolves an explicit compiler override (--alien or ALIEN_BIN) strictly without falling back or double-resolving.
+(def- resolve-explicit-alien ((cand str)) -> str (!fs-ro !exec !try)
+  (if (s/contains cand "/") (resolve-exec-canon cand) (find-in-path-exec cand)))
 
 ;; Resolves the Alien compiler executable from --alien, ALIEN_BIN, or repo-relative build/alien.
 ;; Returns (cons 'ok path) or (cons 'err message), failing closed when an explicit override is invalid.
-(def- resolve-alien ((explicit str) (repo str)) -> (pair sym str) (!fs-ro !exec)
+(def- resolve-alien ((explicit str) (repo str)) -> (pair sym str) (!fs-ro !exec !try)
   (let* ((env-bin (or (sh/getenv "ALIEN_BIN") ""))
          (has-exp (fx> (len explicit) 0))
          (has-env (fx> (len env-bin) 0)))
@@ -95,15 +204,16 @@
        (let ((p (resolve-explicit-alien env-bin)))
          (if (fx> (len p) 0) (cons 'ok p) (cons 'err (cat "ALIEN_BIN not executable: " env-bin)))))
       (t
-       (let ((cand2 (sh/path-join repo "build/alien")))
-         (cond
-           ((sh/exec-p cand2) (cons 'ok cand2))
-           ((sh/exec-p "./build/alien") (cons 'ok "./build/alien"))
-           (t
-            (let ((w (sh/which "alien")))
-              (if (and (stringp w) (fx> (len w) 0))
-                (cons 'ok w)
-                (cons 'err "build/alien not found"))))))))))
+       (let ((c2 (resolve-exec-canon (sh/path-join repo "build/alien"))))
+         (if (fx> (len c2) 0)
+           (cons 'ok c2)
+           (let ((c3 (resolve-exec-canon "./build/alien")))
+             (if (fx> (len c3) 0)
+               (cons 'ok c3)
+               (let ((w (find-in-path-exec "alien")))
+                 (if (fx> (len w) 0)
+                   (cons 'ok w)
+                   (cons 'err "build/alien not found")))))))))))
 
 ;; Rejects a symlinked/non-dir final out-dir, creates it if absent, and returns its canonical symlink-free path
 ;; (allowing OS-managed temp ancestors like macOS /var -> private/var while keeping staging strictly under realpath).
@@ -128,16 +238,49 @@
                (cons 'ok (cdr rr))
                (cons 'err (cat "cannot canonicalize out-dir '" raw-out "': " (cdr rr)))))))))))
 
-;; Detects the host native --target triple for freestanding Alien-S leaf compilation.
-(def- detect-host-target () -> str !exec
-  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+;; Detects the host (os . arch) pair via uname, failing closed on command failure or empty output.
+(def- detect-host-os-arch () -> (pair sym any) !exec
+  (let ((rs (sh/exec-cmd (list "uname" "-s") ""))
+        (rm (sh/exec-cmd (list "uname" "-m") "")))
     (cond
-      ((and (equal os "Darwin") (or (equal arch "arm64") (equal arch "aarch64")))
-       "aarch64-apple-darwin")
-      ((or (equal arch "aarch64") (equal arch "arm64"))
-       "aarch64-linux")
-      (t "x86-64-linux"))))
+      ((not (fx= (at rs 0) 0))
+       (cons 'err (cat "uname -s failed (rc=" (str (at rs 0)) "): " (at rs 2))))
+      ((not (fx= (at rm 0) 0))
+       (cons 'err (cat "uname -m failed (rc=" (str (at rm 0)) "): " (at rm 2))))
+      (t
+       (let ((os (s/trim (at rs 1)))
+             (arch (s/trim (at rm 1))))
+         (if (or (fx= (len os) 0) (fx= (len arch) 0))
+           (cons 'err (cat "uname returned empty OS or arch: os='" os "' arch='" arch "'"))
+           (cons 'ok (cons os arch))))))))
+
+;; Maps host (os . arch) to (cons 'ok (w3-target . w3-format)) for build_fs_leaf_obj.aln, failing closed on unknown OS/arch.
+(def- w3-target-and-format ((os str) (arch str)) -> (pair sym any)
+  (let ((is-arm (or (equal arch "arm64") (equal arch "aarch64")))
+        (is-x64 (or (equal arch "x86_64") (equal arch "amd64")))
+        (is-darwin (equal os "Darwin"))
+        (is-linux (equal os "Linux")))
+    (cond
+      ((and is-darwin is-arm) (cons 'ok (cons "aarch64-none" "macho64")))
+      ((and is-darwin is-x64) (cons 'ok (cons "x86-64-none" "macho64")))
+      ((and is-linux is-arm) (cons 'ok (cons "aarch64-none" "elf64")))
+      ((and is-linux is-x64) (cons 'ok (cons "x86-64-none" "elf64")))
+      (t (cons 'err (cat "unsupported host OS/arch for Wave 3 leaves: os='" os "' arch='" arch "'"))))))
+
+;; Maps host (os . arch) to the supported alien --lib --freestanding --target triple for DLPack/DW/HSoC/mock leaves.
+;; Fails closed on Intel Darwin and any unrecognized OS/arch.
+(def- base-leaf-target ((os str) (arch str)) -> (pair sym str)
+  (let ((is-arm (or (equal arch "arm64") (equal arch "aarch64")))
+        (is-x64 (or (equal arch "x86_64") (equal arch "amd64")))
+        (is-darwin (equal os "Darwin"))
+        (is-linux (equal os "Linux")))
+    (cond
+      ((and is-darwin is-arm) (cons 'ok "aarch64-apple-darwin"))
+      ((and is-darwin is-x64)
+       (cons 'err "Intel macOS (Darwin x86_64) has no hosted alien --lib --freestanding Mach-O target (use --only w3 for x86-64-none --format macho64 Wave 3 leaves)"))
+      ((and is-linux is-arm) (cons 'ok "aarch64-linux"))
+      ((and is-linux is-x64) (cons 'ok "x86-64-linux"))
+      (t (cons 'err (cat "unsupported host OS/arch for base leaves: os='" os "' arch='" arch "'"))))))
 
 ;; Compiles one freestanding Alien-S leaf source into dst via exclusive staging and atomic sys-rename.
 ;; Requires src to be a non-symlink regular file (S_IFREG) and dst to be neither a symlink nor a directory.
@@ -171,6 +314,327 @@
                   (print-err (cat "build_rt_lib_leaves: atomic sys-rename failed for " dst))
                   nil))))))))))
 
+;; Resolves alien-run: explicit ALIEN_RUN -> sibling of resolved alien -> repo build/ -> trusted PATH (no double-resolve).
+(def- resolve-alien-run ((repo str) (alien str)) -> (pair sym str) (!fs-ro !exec !try)
+  (let ((env-ar (or (sh/getenv "ALIEN_RUN") "")))
+    (if (fx> (len env-ar) 0)
+      (let ((p (resolve-explicit-alien env-ar)))
+        (if (fx> (len p) 0) (cons 'ok p) (cons 'err (cat "ALIEN_RUN not executable: " env-ar))))
+      (let ((sib (resolve-exec-canon (sh/path-join (sh/dirname alien) "alien-run"))))
+        (if (fx> (len sib) 0)
+          (cons 'ok sib)
+          (let ((loc (resolve-exec-canon (sh/path-join repo "build/alien-run"))))
+            (if (fx> (len loc) 0)
+              (cons 'ok loc)
+              (let ((w (find-in-path-exec "alien-run")))
+                (if (fx> (len w) 0) (cons 'ok w) (cons 'err "build/alien-run not found"))))))))))
+
+;; Resolves native stage-2 compiler: sibling of resolved alien -> repo build/ -> trusted PATH (no double-resolve).
+(def- resolve-compiler ((repo str) (alien str)) -> (pair sym str) (!fs-ro !exec !try)
+  (let* ((adir (sh/dirname alien))
+         (s1 (resolve-exec-canon (sh/path-join adir "alien-compiler")))
+         (s2 (if (fx> (len s1) 0) "" (resolve-exec-canon (sh/path-join adir "xa_stage2"))))
+         (r1 (if (or (fx> (len s1) 0) (fx> (len s2) 0)) "" (resolve-exec-canon (sh/path-join repo "build/alien-compiler"))))
+         (r2 (if (or (fx> (len s1) 0) (fx> (len s2) 0) (fx> (len r1) 0)) "" (resolve-exec-canon (sh/path-join repo "build/xa_stage2")))))
+    (cond
+      ((fx> (len s1) 0) (cons 'ok s1))
+      ((fx> (len s2) 0) (cons 'ok s2))
+      ((fx> (len r1) 0) (cons 'ok r1))
+      ((fx> (len r2) 0) (cons 'ok r2))
+      (t
+       (let ((p1 (find-in-path-exec "alien-compiler")))
+         (if (fx> (len p1) 0)
+           (cons 'ok p1)
+           (let ((p2 (find-in-path-exec "xa_stage2")))
+             (if (fx> (len p2) 0)
+               (cons 'ok p2)
+               (cons 'err "native compiler (alien-compiler / xa_stage2) not found")))))))))
+
+;; Resolves alien-ir-verify: explicit --verifier -> sibling of resolved alien -> repo build/ -> trusted PATH (no double-resolve).
+(def- resolve-verifier ((explicit str) (repo str) (alien str)) -> (pair sym str) (!fs-ro !exec !try)
+  (if (fx> (len explicit) 0)
+    (let ((p (resolve-explicit-alien explicit)))
+      (if (fx> (len p) 0) (cons 'ok p) (cons 'err (cat "explicit --verifier not executable: " explicit))))
+    (let ((sib (resolve-exec-canon (sh/path-join (sh/dirname alien) "alien-ir-verify"))))
+      (if (fx> (len sib) 0)
+        (cons 'ok sib)
+        (let ((loc (resolve-exec-canon (sh/path-join repo "build/alien-ir-verify"))))
+          (if (fx> (len loc) 0)
+            (cons 'ok loc)
+            (let ((path-v (find-in-path-exec "alien-ir-verify")))
+              (if (fx> (len path-v) 0) (cons 'ok path-v) (cons 'err "build/alien-ir-verify not found")))))))))
+
+;; Wave 3 freestanding Typed Alien-S leaf specs: (name . quoted-defs).
+(def- w3-specs-for ((sel str)) -> (list (pair str str))
+  (let ((w3a (list (cons "rt_safetensors_parse_leaves" "xa-stp-layout-src,xa-stp-utf8-src,xa-stp-json-src,xa-stp-hdr-src,xa-stp-idx-src")
+                   (cons "rt_safetensors_leaves" "xa-st-layout-src,xa-st-core-src,xa-st-quant-src,xa-st-writer-src")
+                   (cons "rt_bulk_io_leaves" "xa-bio-layout-src,xa-bio-wire-src,xa-bio-dma-src,xa-bio-proto-src")))
+        (w3b (list (cons "rt_cublas_leaves" "xa-cb-layout-src,xa-cb-core-src")
+                   (cons "rt_cublaslt_leaves" "xa-lt-layout-src,xa-lt-parse-src,xa-lt-plan-src,xa-lt-cache-src,xa-lt-lease-src")
+                   (cons "rt_cublaslt_fp8_leaves" "xa-fp8-layout-src,xa-fp8-util-src,xa-fp8-plan-src,xa-fp8-tune-src")
+                   (cons "rt_cublaslt_fp4_leaves" "xa-fp4-layout-src,xa-fp4-core-src,xa-fp4-plan-src")))
+        (w3c (list (cons "rt_dist_hostred_8gpu_leaves" "xa-w3-parse-i64-src,xa-hr8-layout-src,xa-hr-core-src,xa-s8-util-src,xa-s8-ops-src,xa-s8-moe-src")
+                   (cons "rt_dist_oneshot_leaves" "xa-w3-parse-i64-src,xa-os-layout-src,xa-os-cfg-src,xa-os-setup-src,xa-os-sched-src")
+                   (cons "rt_nccl_p2p_leaves" "xa-p2p-layout-src,xa-p2p-core-src,xa-p2p-ar-src,xa-p2p-comm-src")))
+        (w3d (list (cons "rt_streams_leaves" "xa-stm-layout-src,xa-stm-core-src,xa-stm-dag-src,xa-stm-coll-src")
+                   (cons "rt_llama3_tp4_leaves" "xa-l3tp-layout-src,xa-l3tp-core-src,xa-l3tp-io-src,xa-l3tp-plan-src")
+                   (cons "rt_ep8_train_leaves" "xa-ep8-layout-src,xa-ep8-util-src,xa-ep8-ops-src,xa-ep8-sched-src")
+                   (cons "rt_skinny_gemm_leaves" "xa-sk-layout-src,xa-sk-util-src,xa-sk-plan-src,xa-sk-cache-src"))))
+    (cond
+      ((equal sel "w3a") w3a)
+      ((equal sel "w3b") w3b)
+      ((equal sel "w3c") w3c)
+      ((equal sel "w3d") w3d)
+      ((equal sel "w3") (append w3a (append w3b (append w3c w3d))))
+      (t nil))))
+
+;; Computes SHA-256 hex of path if it is an existing regular file, else "missing".
+(def- maybe-file-sha256 ((path str)) -> str !fs-ro
+  (if (sh/file-p path) (s/bytes-to-hex (sha256 (read-file path))) "missing"))
+
+;; Computes a content-addressed SHA-256 fingerprint over every invoked toolchain binary (alien, native compiler,
+;; alien-ir-verify, alien-run), builder script, shared prelude, visibility, target triple, and object format.
+(def- w3-toolchain-sha ((alien str) (comp str) (verifier str) (ar str)
+                        (builder str) (prelude str) (w3-tgt str) (w3-fmt str)) -> str (!fs-ro)
+  (let ((parts (list "w3-cache-v5" w3-tgt w3-fmt "hidden"
+                     (maybe-file-sha256 builder)
+                     (maybe-file-sha256 prelude)
+                     (maybe-file-sha256 alien)
+                     (maybe-file-sha256 comp)
+                     (maybe-file-sha256 verifier)
+                     (maybe-file-sha256 ar))))
+    (s/bytes-to-hex (sha256 (string-join parts ":")))))
+
+;; Computes a content-addressed input stamp for one leaf (source bytes + quoted-defs + toolchain SHA-256).
+(def- w3-input-stamp ((src str) (qd str) (tc-sha str)) -> str !fs-ro
+  (s/bytes-to-hex (sha256 (cat (s/bytes-to-hex (sha256 (read-file src))) ":" qd ":" tc-sha))))
+
+;; True iff dst is a non-symlink regular .o whose content SHA-256 matches its atomically-published .sha256 sidecar.
+(def- w3-obj-fresh-p ((dst str) (stamp str)) -> bool (!fs-ro !try)
+  (let* ((dst-st (sys-lstat dst))
+         (s-path (cat dst ".sha256"))
+         (s-st (sys-lstat s-path)))
+    (if (not (and (reg-stat-p dst-st) (fx> (nth 0 dst-st) 0) (reg-stat-p s-st)))
+      nil
+      (let ((tr (xa-try (lambda () -> bool
+                          (let ((s-txt (s/trim (read-file s-path)))
+                                (o-bytes (read-file dst)))
+                            (equal s-txt (cat stamp ":" (s/bytes-to-hex (sha256 o-bytes)))))))))
+        (and (eq (at tr 0) 'ok) (at tr 1))))))
+
+;; Validates Wave 3 leaf sources/destinations and collects compile jobs plus (dst . stamp) pairs for verified staging.
+(def- plan-w3-jobs! ((specs (list (pair str str))) (kdir str) (out-dir str) (ar str) (lib-dir str)
+                     (builder str) (prelude str) (w3-tgt str) (w3-fmt str) (tc-sha str)
+                     (alien str) (comp str) (verifier str)
+                     (jobs (list any)) (objs (list str)) (stamps (list (pair str str))))
+    -> (vec any) (!io !fs-ro !try)
+  (if (null specs)
+    (vec "ok" (reverse jobs) (reverse objs) (reverse stamps))
+    (let* ((sp (car specs))
+           (nm (car sp))
+           (qd (cdr sp))
+           (src (sh/path-join kdir (cat nm ".aln")))
+           (dst (sh/path-join out-dir (cat nm ".o")))
+           (src-st (sys-lstat src))
+           (dst-st (sys-lstat dst)))
+      (cond
+        ((or (null src-st) (symlink-stat-p src-st) (not (reg-stat-p src-st)))
+         (vec "err" (cat "missing, symlinked, or non-regular Wave 3 leaf source: " src)))
+        ((or (symlink-stat-p dst-st) (dir-stat-p dst-st))
+         (vec "err" (cat "refused symlink or directory Wave 3 leaf destination: " dst)))
+        (t
+         (let ((stamp (w3-input-stamp src qd tc-sha)))
+           (if (w3-obj-fresh-p dst stamp)
+             (plan-w3-jobs! (cdr specs) kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
+                            alien comp verifier jobs (cons dst objs) (cons (cons dst stamp) stamps))
+             (let ((job (vec nm
+                             (list ar "--lib-dir" lib-dir builder "--visibility" "hidden"
+                                   "--target" w3-tgt "--format" w3-fmt
+                                   "--prelude" prelude "--src" src "--quoted-def" qd
+                                   "--out" dst "--alien" alien "--compiler" comp
+                                   "--verifier" verifier "--stamp-key" stamp)
+                             (list (cons "TMPDIR" out-dir)) nil 300)))
+               (plan-w3-jobs! (cdr specs) kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
+                              alien comp verifier (cons job jobs) (cons dst objs) (cons (cons dst stamp) stamps))))))))))
+
+;; Checks parallel job results, returning nil and printing stderr on the first failure.
+(def- w3-results-ok! ((rs (list any))) -> bool !io
+  (if (null rs)
+    t
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (w3-results-ok! (cdr rs))
+        (progn
+          (print-err (cat "build_rt_lib_leaves: failed building " (str (at r 0)) ": " (str (at r 2)) (str (at r 3))))
+          nil)))))
+
+;; Returns the host-portable linker hide flags for libml_<tag>_leaves.a (one flag per line).
+(def- w3-hide-flags-text ((tag str) (w3-fmt str)) -> str
+  (if (equal w3-fmt "macho64")
+    (string-join (list "-Wl,-unexported_symbol,_stp_as_*" "-Wl,-unexported_symbol,_st_as_*"
+                       "-Wl,-unexported_symbol,_bio_as_*" "-Wl,-unexported_symbol,_cb_as_*"
+                       "-Wl,-unexported_symbol,_lt_as_*" "-Wl,-unexported_symbol,_fp8_as_*"
+                       "-Wl,-unexported_symbol,_fp4_as_*" "-Wl,-unexported_symbol,_hr_as_*"
+                       "-Wl,-unexported_symbol,_s8_as_*" "-Wl,-unexported_symbol,_os_as_*"
+                       "-Wl,-unexported_symbol,_p2p_as_*" "-Wl,-unexported_symbol,_stm_as_*"
+                       "-Wl,-unexported_symbol,_l3tp_as_*" "-Wl,-unexported_symbol,_ep8_as_*"
+                       "-Wl,-unexported_symbol,_sk_as_*")
+                 "\n")
+    (cat "-Wl,--exclude-libs,libml_" tag "_leaves.a")))
+
+;; Atomically writes text to dst inside out-dir (rejecting symlinks/dirs).
+(def- write-sidecar! ((out-dir str) (dst str) (pfx str) (text str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((dst-st (sys-lstat dst)))
+    (if (or (symlink-stat-p dst-st) (dir-stat-p dst-st))
+      (progn (print-err (cat "build_rt_lib_leaves: refused symlink/dir sidecar: " dst)) nil)
+      (let ((tmp (sh/mktemp-file out-dir pfx)))
+        (if (null tmp)
+          nil
+          (let ((_w (write-file tmp text)))
+            (if (sys-rename tmp dst) t (progn (sys-unlink tmp) nil))))))))
+
+;; Verifies each (dst . stamp) pair against its regular .sha256 sidecar and stages immutable copies into private tdir.
+;; All sys-lstat and file operations run under xa-try so callers can always clean up tdir on any error.
+(def- stage-verified-objs! ((pairs (list (pair str str))) (tdir str) (acc (list str))) -> (pair sym any) (!fs !fs-ro !try)
+  (if (null pairs)
+    (cons 'ok (reverse acc))
+    (let* ((pr (car pairs))
+           (dst (car pr))
+           (stamp (cdr pr))
+           (s-path (cat dst ".sha256"))
+           (tr (xa-try (lambda () -> (pair sym str)
+                         (let ((dst-st (sys-lstat dst))
+                               (s-st (sys-lstat s-path)))
+                           (if (not (and (reg-stat-p dst-st) (fx> (nth 0 dst-st) 0) (reg-stat-p s-st)))
+                             (cons 'err (cat "missing or non-regular staged object/sidecar: " dst))
+                             (let* ((s-txt (s/trim (read-file s-path)))
+                                    (o-bytes (read-file dst))
+                                    (want (cat stamp ":" (s/bytes-to-hex (sha256 o-bytes)))))
+                               (if (not (equal s-txt want))
+                                 (cons 'err (cat "hash verification mismatch for " dst))
+                                 (let* ((staged (sh/path-join tdir (sh/basename dst)))
+                                        (wok (write-file staged o-bytes)))
+                                   (if wok (cons 'ok staged) (cons 'err (cat "failed staging copy: " staged))))))))))))
+      (cond
+        ((not (eq (at tr 0) 'ok)) (cons 'err (cat "staging error for " dst ": " (str (at tr 1)))))
+        ((not (eq (car (at tr 1)) 'ok)) (cons 'err (cdr (at tr 1))))
+        (t (stage-verified-objs! (cdr pairs) tdir (cons (cdr (at tr 1)) acc)))))))
+
+;; Atomically archives immutable verified member copies staged inside a private mktemp -d dir into
+;; <out-dir>/libml_<tag>_leaves.a and publishes sibling .hide and .objs sidecars (tdir is always removed on exit/error).
+(def- archive-w3-objs! ((out-dir str) (tag str) (w3-fmt str) (objs (list str)) (stamps (list (pair str str))))
+    -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dst (sh/path-join out-dir (cat "libml_" tag "_leaves.a")))
+         (dst-st (sys-lstat dst))
+         (ar-bin (or (sh/which "ar") "")))
+    (cond
+      ((or (symlink-stat-p dst-st) (dir-stat-p dst-st))
+       (print-err (cat "build_rt_lib_leaves: refused symlink/dir archive: " dst)) nil)
+      ((fx= (len ar-bin) 0)
+       (print-err "build_rt_lib_leaves: ar tool not found") nil)
+      (t
+       (let* ((mk (sh/exec-cmd (list "mktemp" "-d" (sh/path-join out-dir "w3_ar_XXXXXX")) ""))
+              (tdir (s/trim (at mk 1))))
+         (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
+           (progn (print-err (cat "build_rt_lib_leaves: mktemp -d failed in " out-dir)) nil)
+           (let* ((tr (xa-try (lambda () -> (pair sym str)
+                                (let ((st-r (stage-verified-objs! stamps tdir nil)))
+                                  (if (not (eq (car st-r) 'ok))
+                                    (cons 'err (str (cdr st-r)))
+                                    (let* ((staged-objs (cdr st-r))
+                                           (tmp (sh/path-join tdir "lib.a"))
+                                           (r (sh/exec-cmd (append (list ar-bin "rcs" tmp) staged-objs) "")))
+                                      (cond
+                                        ((not (fx= (at r 0) 0))
+                                         (cons 'err (cat "ar rcs failed: " (at r 2))))
+                                        ((sys-rename tmp dst) (cons 'ok dst))
+                                        (t (cons 'err (cat "atomic sys-rename failed for archive: " dst))))))))))
+                  (_rm (sh/rm-rf tdir)))
+             (cond
+               ((not (eq (at tr 0) 'ok))
+                (print-err (cat "build_rt_lib_leaves: " (str (at tr 1)))) nil)
+               ((not (eq (car (at tr 1)) 'ok))
+                (print-err (cat "build_rt_lib_leaves: " (cdr (at tr 1)))) nil)
+               (t
+                (and (write-sidecar! out-dir (cat dst ".hide") "w3_hide_" (cat (w3-hide-flags-text tag w3-fmt) "\n"))
+                     (write-sidecar! out-dir (cat dst ".objs") "w3_objs_" (cat (string-join objs "\n") "\n"))))))))))))
+
+;; Executes toolchain fingerprinting, Wave 3 leaf planning, parallel compilation, verified staging, and archive
+;; publication strictly while the exclusive .w3_leaves.lock flock is held.
+(def- build-w3-leaves-locked! ((specs (list (pair str str))) (kdir str) (out-dir str) (ar str) (lib-dir str)
+                               (builder str) (prelude str) (w3-tgt str) (w3-fmt str)
+                               (alien str) (comp str) (verifier str) (sel str))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((bst (sys-lstat builder))
+        (pst (sys-lstat prelude)))
+    (cond
+      ((or (null bst) (symlink-stat-p bst) (not (reg-stat-p bst)))
+       (print-err (cat "build_rt_lib_leaves: missing or symlinked builder: " builder)) nil)
+      ((or (null pst) (symlink-stat-p pst) (not (reg-stat-p pst)))
+       (print-err (cat "build_rt_lib_leaves: missing or symlinked prelude: " prelude)) nil)
+      (t
+       (let* ((tc-sha (w3-toolchain-sha alien comp verifier ar builder prelude w3-tgt w3-fmt))
+              (plan (plan-w3-jobs! specs kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt tc-sha
+                                   alien comp verifier nil nil nil)))
+         (if (not (equal (at plan 0) "ok"))
+           (progn (print-err (cat "build_rt_lib_leaves: " (at plan 1))) nil)
+           (let* ((jobs (at plan 1))
+                  (objs (at plan 2))
+                  (stamps (at plan 3))
+                  (ok-j (if (null jobs) t (w3-results-ok! (sh/run-parallel 8 jobs)))))
+             (and ok-j (archive-w3-objs! out-dir sel w3-fmt objs stamps)))))))))
+
+;; Compiles the selected Wave 3 leaf set in parallel under an exclusive regular non-symlink kernel flock
+;; (<out-dir>/.w3_leaves.lock, O_NOFOLLOW|S_IFREG|O_CLOEXEC) with locked SHA-256 fingerprinting and immutable archive staging.
+(def- build-w3-leaves! ((repo str) (lib-dir str) (kdir str) (out-dir str) (alien str)
+                        (exp-vf str) (w3-tgt str) (w3-fmt str) (sel str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (w3-specs-for sel))
+         (builder (sh/path-join kdir "build_fs_leaf_obj.aln"))
+         (prelude (sh/path-join kdir "rt_w3_common_leaves.aln"))
+         (bst (sys-lstat builder))
+         (pst (sys-lstat prelude))
+         (ar-r (resolve-alien-run repo alien))
+         (cp-r (resolve-compiler repo alien))
+         (vf-r (resolve-verifier exp-vf repo alien)))
+    (cond
+      ((null specs)
+       (print-err (cat "build_rt_lib_leaves: unknown Wave 3 selector: " sel)) nil)
+      ((or (null bst) (symlink-stat-p bst) (not (reg-stat-p bst)))
+       (print-err (cat "build_rt_lib_leaves: missing or symlinked builder: " builder)) nil)
+      ((or (null pst) (symlink-stat-p pst) (not (reg-stat-p pst)))
+       (print-err (cat "build_rt_lib_leaves: missing or symlinked prelude: " prelude)) nil)
+      ((not (eq (car ar-r) 'ok))
+       (print-err (cat "build_rt_lib_leaves: " (cdr ar-r))) nil)
+      ((not (eq (car cp-r) 'ok))
+       (print-err (cat "build_rt_lib_leaves: " (cdr cp-r))) nil)
+      ((not (eq (car vf-r) 'ok))
+       (print-err (cat "build_rt_lib_leaves: " (cdr vf-r))) nil)
+      (t
+       (let* ((ar (cdr ar-r))
+              (comp (cdr cp-r))
+              (verifier (cdr vf-r))
+              (lock-path (sh/path-join out-dir ".w3_leaves.lock"))
+              ;; flags 326 = O_RDWR(2) | O_CREAT(4) | O_NOFOLLOW(64) | S_IFREG-verify(256) (+ automatic O_CLOEXEC).
+              (fd (fd-open lock-path 326 384)))
+         (if (fx< fd 0)
+           (progn
+             (print-err (cat "build_rt_lib_leaves: refused or failed opening lockfile " lock-path " (errno=" (str (fx- 0 fd)) ")"))
+             nil)
+           (let ((lk (fd-flock fd 2)))
+             (if (not (fx= lk 0))
+               (progn
+                 (fd-close fd)
+                 (print-err (cat "build_rt_lib_leaves: flock failed on " lock-path " (errno=" (str (fx- 0 lk)) ")"))
+                 nil)
+               (let ((tr (xa-try (lambda () -> bool
+                                   (build-w3-leaves-locked! specs kdir out-dir ar lib-dir builder prelude w3-tgt w3-fmt
+                                                            alien comp verifier sel)))))
+                 (fd-flock fd 8)
+                 (fd-close fd)
+                 (if (eq (at tr 0) 'ok)
+                   (at tr 1)
+                   (progn (print-err (cat "build_rt_lib_leaves: " (str (at tr 1)))) nil)))))))))))
+
 ;; Returns t iff name is an allowlisted freestanding leaf base name under ext/ml/kernels/.
 (def- valid-leaf-name-p ((name str)) -> bool
   (or (equal name "rt_dlpack_leaves")
@@ -179,52 +643,76 @@
       (equal name "mock_libcublas_fs")
       (equal name "mock_libnccl_fs")))
 
-;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --with-hsoc, --leaf NAME), failing closed on unknown,
-;; duplicate --leaf, or mutually exclusive (--with-hsoc + --leaf) arguments.
-(def- parse-args ((args (list str)) (out-dir str) (repo str) (alien str) (hsoc bool) (leaf str)) -> (vec any)
+;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --verifier PATH, --with-hsoc, --with-w3, --only SEL, --leaf NAME),
+;; failing closed on unknown, duplicate --leaf, or mutually exclusive (--leaf vs --with-hsoc/--with-w3/--only) arguments.
+(def- parse-args ((args (list str)) (out-dir str) (repo str) (alien str) (vf str)
+                  (hsoc bool) (w3-sel str) (only-w3 bool) (leaf str)) -> (vec any)
   (if (null args)
-    (if (and hsoc (fx> (len leaf) 0))
-      (vec "err" "--with-hsoc and --leaf are mutually exclusive")
-      (vec "ok" out-dir repo alien hsoc leaf))
+    (if (and (fx> (len leaf) 0) (or hsoc only-w3 (fx> (len w3-sel) 0)))
+      (vec "err" "--leaf is mutually exclusive with --with-hsoc, --with-w3, and --only")
+      (vec "ok" out-dir repo alien vf hsoc w3-sel only-w3 leaf))
     (let ((a (car args))
           (rest (cdr args)))
       (cond
         ((equal a "--out-dir")
-         (if (null rest) (vec "err" "missing value for --out-dir") (parse-args (cdr rest) (car rest) repo alien hsoc leaf)))
+         (if (null rest) (vec "err" "missing value for --out-dir")
+           (parse-args (cdr rest) (car rest) repo alien vf hsoc w3-sel only-w3 leaf)))
         ((equal a "--repo")
-         (if (null rest) (vec "err" "missing value for --repo") (parse-args (cdr rest) out-dir (car rest) alien hsoc leaf)))
+         (if (null rest) (vec "err" "missing value for --repo")
+           (parse-args (cdr rest) out-dir (car rest) alien vf hsoc w3-sel only-w3 leaf)))
         ((equal a "--alien")
-         (if (null rest) (vec "err" "missing value for --alien") (parse-args (cdr rest) out-dir repo (car rest) hsoc leaf)))
+         (if (null rest) (vec "err" "missing value for --alien")
+           (parse-args (cdr rest) out-dir repo (car rest) vf hsoc w3-sel only-w3 leaf)))
+        ((equal a "--verifier")
+         (if (null rest) (vec "err" "missing value for --verifier")
+           (parse-args (cdr rest) out-dir repo alien (car rest) hsoc w3-sel only-w3 leaf)))
         ((equal a "--with-hsoc")
          (if (fx> (len leaf) 0)
            (vec "err" "--with-hsoc and --leaf are mutually exclusive")
-           (parse-args rest out-dir repo alien t leaf)))
+           (parse-args rest out-dir repo alien vf t w3-sel only-w3 leaf)))
+        ((equal a "--with-w3")
+         (if (fx> (len leaf) 0)
+           (vec "err" "--with-w3 and --leaf are mutually exclusive")
+           (parse-args rest out-dir repo alien vf hsoc "w3" only-w3 leaf)))
+        ((equal a "--with-w3a")
+         (if (fx> (len leaf) 0)
+           (vec "err" "--with-w3a and --leaf are mutually exclusive")
+           (parse-args rest out-dir repo alien vf hsoc "w3a" only-w3 leaf)))
+        ((equal a "--only")
+         (cond
+           ((null rest) (vec "err" "missing value for --only"))
+           ((fx> (len leaf) 0) (vec "err" "--only and --leaf are mutually exclusive"))
+           (t (parse-args (cdr rest) out-dir repo alien vf hsoc (car rest) t leaf))))
         ((equal a "--leaf")
          (cond
            ((null rest) (vec "err" "missing value for --leaf"))
            ((fx> (len leaf) 0) (vec "err" "duplicate --leaf argument"))
-           (hsoc (vec "err" "--with-hsoc and --leaf are mutually exclusive"))
+           ((or hsoc only-w3 (fx> (len w3-sel) 0))
+            (vec "err" "--leaf is mutually exclusive with --with-hsoc, --with-w3, and --only"))
            ((not (valid-leaf-name-p (car rest))) (vec "err" (cat "unsupported --leaf: " (car rest))))
-           (t (parse-args (cdr rest) out-dir repo alien hsoc (car rest)))))
+           (t (parse-args (cdr rest) out-dir repo alien vf hsoc w3-sel only-w3 (car rest)))))
         (t (vec "err" (cat "unknown argument: " a)))))))
 
-;; Entrypoint: compiles rt_dlpack_leaves.o + rt_dw_stream_leaves.o (+ optional rt_hopper_soc_leaves.o),
+;; Entrypoint: compiles requested runtime & Wave 3 freestanding Alien-S leaf objects into --out-dir,
 ;; or one allowlisted freestanding leaf when --leaf NAME is given.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((cfg (parse-args (cdr (sys-argv)) "" "." "" nil "")))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((cfg (parse-args (cdr (sys-argv)) "" "." "" "" nil "" nil "")))
     (if (not (equal (at cfg 0) "ok"))
       (progn
         (print-err (cat "build_rt_lib_leaves: " (at cfg 1)))
-        (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc | --leaf NAME]")
+        (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--verifier PATH] [--with-hsoc] [--with-w3] [--only w3|w3a|w3b|w3c|w3d] [--leaf NAME]")
         2)
       (let* ((raw-out (at cfg 1))
              (raw-repo (at cfg 2))
              (exp-alien (at cfg 3))
-             (with-hsoc (at cfg 4))
-             (only-leaf (at cfg 5)))
+             (exp-vf (at cfg 4))
+             (with-hsoc (at cfg 5))
+             (w3-sel (at cfg 6))
+             (only-w3 (at cfg 7))
+             (only-leaf (at cfg 8)))
         (if (fx= (len raw-out) 0)
           (progn
-            (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--with-hsoc | --leaf NAME]")
+            (print-err "usage: build_rt_lib_leaves.aln --out-dir DIR [--repo DIR] [--alien PATH] [--verifier PATH] [--with-hsoc] [--with-w3] [--only w3|w3a|w3b|w3c|w3d] [--leaf NAME]")
             2)
           (let ((rr (resolve-repo! raw-repo)))
             (if (not (eq (car rr) 'ok))
@@ -240,21 +728,43 @@
                   ((not (eq (car od) 'ok))
                    (print-err (cat "build_rt_lib_leaves: " (cdr od))) 1)
                   (t
-                   (let* ((alien (cdr ar))
-                          (out-dir (cdr od))
-                          (target (detect-host-target)))
-                     (if (fx> (len only-leaf) 0)
-                       (if (compile-leaf! alien lib-dir out-dir target
-                                          (sh/path-join kdir (cat only-leaf ".aln"))
-                                          (sh/path-join out-dir (cat only-leaf ".o")))
-                         0
-                         1)
-                       (let* ((ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dlpack_leaves.aln")
-                                                  (sh/path-join out-dir "rt_dlpack_leaves.o")))
-                              (ok2 (and ok1 (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
-                                                           (sh/path-join out-dir "rt_dw_stream_leaves.o"))))
-                              (ok3 (and ok2 (if with-hsoc
-                                              (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
-                                                             (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
-                                              t))))
-                         (if ok3 0 1))))))))))))))
+                   (let ((oa-r (detect-host-os-arch)))
+                     (if (not (eq (car oa-r) 'ok))
+                       (progn (print-err (cat "build_rt_lib_leaves: " (str (cdr oa-r)))) 1)
+                       (let* ((alien (cdr ar))
+                              (out-dir (cdr od))
+                              (os (car (cdr oa-r)))
+                              (arch (cdr (cdr oa-r))))
+                         (if (fx> (len only-leaf) 0)
+                           (let ((bt (base-leaf-target os arch)))
+                             (cond
+                               ((not (eq (car bt) 'ok))
+                                (progn (print-err (cat "build_rt_lib_leaves: " (cdr bt))) 1))
+                               ((compile-leaf! alien lib-dir out-dir (cdr bt)
+                                               (sh/path-join kdir (cat only-leaf ".aln"))
+                                               (sh/path-join out-dir (cat only-leaf ".o")))
+                                0)
+                               (t 1)))
+                           (let* ((ok-base (if only-w3
+                                             t
+                                             (let ((bt (base-leaf-target os arch)))
+                                               (if (not (eq (car bt) 'ok))
+                                                 (progn (print-err (cat "build_rt_lib_leaves: " (cdr bt))) nil)
+                                                 (let ((target (cdr bt)))
+                                                   (and (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dlpack_leaves.aln")
+                                                                       (sh/path-join out-dir "rt_dlpack_leaves.o"))
+                                                        (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_dw_stream_leaves.aln")
+                                                                       (sh/path-join out-dir "rt_dw_stream_leaves.o"))
+                                                        (if with-hsoc
+                                                          (compile-leaf! alien lib-dir out-dir target (sh/path-join kdir "rt_hopper_soc_leaves.aln")
+                                                                         (sh/path-join out-dir "rt_hopper_soc_leaves.o"))
+                                                          t)))))))
+                                  (ok-w3 (and ok-base
+                                              (if (fx> (len w3-sel) 0)
+                                                (let ((w3-tf-r (w3-target-and-format os arch)))
+                                                  (if (not (eq (car w3-tf-r) 'ok))
+                                                    (progn (print-err (cat "build_rt_lib_leaves: " (str (cdr w3-tf-r)))) nil)
+                                                    (let ((w3-tf (cdr w3-tf-r)))
+                                                      (build-w3-leaves! repo lib-dir kdir out-dir alien exp-vf (car w3-tf) (cdr w3-tf) w3-sel))))
+                                                t))))
+                             (if ok-w3 0 1))))))))))))))))

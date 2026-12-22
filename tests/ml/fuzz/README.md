@@ -38,9 +38,10 @@ needed for the regression gate.
 CL=${CL:-clang}   # any clang with libFuzzer + ASan/UBSan (e.g. clang 17+)
 F="-std=c11 -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -pthread"
 O=/tmp/w3fuzz; mkdir -p $O
+LEAVES=$(./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --batch-w2 all --repo . --out-dir $O --cache)
 for h in w3_prof_json_fuzz w3_path_guard_fuzz w3_num_parse_fuzz w3_ipc_line_fuzz w5h_stream_tag_fuzz; do
   ./build/alien --lib --lib-prefix "${h}_" --lib-dir lib -O2 --file tests/ml/fuzz/$h.aln --out-obj $O/${h}_aln.o
-  $CL $F tests/ml/fuzz/$h.c $O/${h}_aln.o -o $O/$h -lm -ldl
+  $CL $F tests/ml/fuzz/$h.c $O/${h}_aln.o $LEAVES -o $O/$h -lm -ldl
 done
 # mock driver + mock cuBLAS for w3_ipc_line_fuzz (found next to the binary, or via W3IPC_MOCK_CUDA / W3IPC_MOCK_CUBLAS)
 ./build/alien --lib --lib-prefix w3_mock_cuda_ext_ --lib-dir lib -O2 --file tests/ml/fuzz/w3_mock_cuda_ext.aln --out-obj $O/w3_mock_cuda_ext_aln.o
