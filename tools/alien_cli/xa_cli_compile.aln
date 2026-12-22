@@ -52,6 +52,7 @@
             tgt-json
             warn-fld
             on-fld
+            (or (get opts "_sc-json") "")
             ",\"ms\":" ms
             "}"))))
     (progn

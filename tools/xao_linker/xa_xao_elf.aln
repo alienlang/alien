@@ -1232,9 +1232,10 @@
     (let ((vva (fx+ 4194304 next-voff)))
       (values (put vmap tva vva) (cons tva vlist-rev) (fx+ next-voff 16)))))
 
-;; Test the inclusive veneer threshold in either direction without taking an absolute value.
+;; Signed B/BL range test: direct iff `-thresh <= delta < thresh`, exactly the ISA's `[-128 MiB, +128 MiB - 4]` for the
+;; default threshold (so exactly `-128 MiB` is direct while `+128 MiB` takes a veneer).
 (def xal-a64-outside-thresh ((delta i64) (thresh i64)) -> bool
-  (or (fx>= delta thresh) (fx<= delta (fx- 0 thresh))))
+  (or (fx>= delta thresh) (fx< delta (fx- 0 thresh))))
 
 ;; Pack the current text addresses for an object's external symbols. Zero means unresolved at layout time.
 (def xal-a64-text-vas-loop ((bin str) (pos i64) (n i64) (sym-va xal-IntMap) (chunks xal-StrList)) -> str
@@ -1272,7 +1273,8 @@
     (let* ((pair (car iobjs))
            (idx (car pair))
            (obj (cdr pair))
-           (tr (at obj 11))
+           (is-xa (xal-obj-xaoa-p obj))
+           (tr (if is-xa (at obj 33) (at obj 11)))
            (rlen (len tr)))
       (if (fx= rlen 0)
         (xal-a64-scan-objs (cdr iobjs) toffs sym-va thresh obj-vmaps obj-vlists ven-counts)
@@ -1280,7 +1282,10 @@
                (text-vas (xal-a64-text-vas-loop rs 0 (len rs) sym-va nil))
                (obj-off (at toffs idx))
                (ven-start (fx+ obj-off (len (at obj 3)))))
-          (bind (vm2 vl-rev _nv2) (xal-a64-scan-obj-rels tr 0 rlen (fx+ 4194304 obj-off) text-vas thresh (map) nil ven-start)
+          (bind (vm2 vl-rev _nv2)
+              (if is-xa
+                (xal-xaoa-a64-scan-obj-xrels tr 0 rlen (fx+ 4194304 obj-off) text-vas thresh (map) nil ven-start)
+                (xal-a64-scan-obj-rels tr 0 rlen (fx+ 4194304 obj-off) text-vas thresh (map) nil ven-start))
             (if (null vl-rev)
               (xal-a64-scan-objs (cdr iobjs) toffs sym-va thresh obj-vmaps obj-vlists ven-counts)
               (let ((vl (reverse vl-rev)))
@@ -1340,6 +1345,9 @@
       (let ((r (xal-p1-text-start iobjs n-objs nil nil)))
         (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) nil nil nil nil (at r 8) (at r 7))))))
 
+;; Required `.cdata` object base alignment: 8, or the maximum kept XAOA atom alignment carried in compacted slot 34.
+(def xal-obj-cdata-aln ((obj vec)) -> i64 (let ((a (vec-get-or obj 34 8))) (if (and (fixnump a) (fx> a 8)) a 8)))
+
 ;;; Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
 ;; Lay out runtime .cdata sections and return `(idx . cva)` pairs for seeding the single flat cva array.
 (def- xal-p1-cdata-rt-loop ((iobjs (list xal-IdxObjPair)) (cur-dlen i64) (datavaddr i64) (sym-va xal-IntMap) (pairs (list xal-IntPair))) -> vec
@@ -1355,7 +1363,7 @@
            (xdefs (at obj 15)))
       (if (and (fx= clen 0) (fx= (len cdefs) 0) (fx= (len xdefs) 0) (fx= (len crels) 0))
         (xal-p1-cdata-rt-loop (cdr iobjs) cur-dlen datavaddr sym-va pairs)
-        (let* ((base (fx+ cur-dlen (xal-align-pad cur-dlen 8)))
+        (let* ((base (fx+ cur-dlen (xal-align-pad cur-dlen (xal-obj-cdata-aln obj))))
                (cva (fx+ datavaddr base)))
           (bind (sym-va2 err) (xal-reg-defs cdefs cva clen (vec obj-id "CDATA_DEF") sym-va)
             (if err
@@ -1381,7 +1389,7 @@
            (xdefs (at obj 15)))
       (if (and (fx= clen 0) (fx= (len cdefs) 0) (fx= (len xdefs) 0) (fx= (len crels) 0))
         (xal-p1-cdata-loop (cdr iobjs) cur-dlen datavaddr sym-va cva-vec)
-        (let* ((base (fx+ cur-dlen (xal-align-pad cur-dlen 8)))
+        (let* ((base (fx+ cur-dlen (xal-align-pad cur-dlen (xal-obj-cdata-aln obj))))
                (cva (fx+ datavaddr base)))
           (bind (sym-va2 err) (xal-reg-defs cdefs cva clen (vec obj-id "CDATA_DEF") sym-va)
             (if err
@@ -2241,8 +2249,7 @@
            (tva (get sym-va isym))
            (pc (fx+ 4194304 cur-off))
            (raw-d (fx- tva pc))
-           (abs-d (if (fx< raw-d 0) (fx- 0 raw-d) raw-d))
-           (use-v (fx>= abs-d veneer-thresh))
+           (use-v (xal-a64-outside-thresh raw-d veneer-thresh))
            (eff-tva (if use-v (and veneer-map (get veneer-map tva)) tva)))
       (if (null eff-tva)
         (values 0 nil (cat "xa_init_program AArch64 veneer missing for " isym))
@@ -2289,7 +2296,7 @@
            (xdefs (at obj 15)))
       (if (and (fx= clen 0) (fx= (len cdefs) 0) (fx= (len xdefs) 0) (fx= (len crels) 0))
         (xal-emit-cdatas-patched (cdr iobjs) cur-dlen pmap chunks)
-        (let* ((pad (xal-align-pad cur-dlen 8))
+        (let* ((pad (xal-align-pad cur-dlen (xal-obj-cdata-aln obj)))
                (c0 (if (fx> pad 0) (cons (xal-zeros pad) chunks) chunks))
                (c1 (if (fx> clen 0) (cons cb c0) c0)))
           (xal-emit-cdatas-patched (cdr iobjs) (fx+ cur-dlen (fx+ pad clen)) pmap c1))))))
@@ -2538,6 +2545,8 @@
      (values nil "Invalid bss-size (must be 0..268435456)"))
     ((or (fx< workers 0) (fx> workers 64))
      (values nil "Invalid workers (must be 0..64)"))
+    ((xal-any-xaoa-p objs)
+     (xal-link-xaoa-staged objs out-elf bss-size workers veneer-thresh stage-info))
     (t
      (xal-let-chain (values nil)
          ((bind-ok (is-a64 arch-err) (xal-detect-arch objs))

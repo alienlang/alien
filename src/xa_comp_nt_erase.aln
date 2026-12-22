@@ -589,7 +589,7 @@
        (xa-nte-chk-groups (cdr items) ns (if (pairp (cdr b)) (nth 1 b) "?")
          (and (pairp (cdr b)) (pairp (cdr (cdr b))) (not (null (nth 2 b)))) acc)))
     ((and (null ok) (xa-nte-item-t21-p (car items) ns))
-     (error (cat "cross-unit interface of " (cat (if (numberp cur) (str cur) (str cur)) " uses Wave-T21 records without the t21 marker"))))
+     (error (cat "[xif-unsupported] cross-unit interface of " (cat (if (numberp cur) (str cur) (str cur)) " uses Wave-T21 records without the t21 marker"))))
     (t (xa-nte-chk-groups (cdr items) ns cur ok (cons (car items) acc)))))
 
 ;; True when interface items carry at least one producer boundary.
