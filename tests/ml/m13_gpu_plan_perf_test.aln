@@ -13,7 +13,7 @@
 ;;;       emulates the kernel), the zero-copy bind lifecycle (same handle, re-uploaded, swapped and aliased
 ;;;       handles, BIND=0 override), and the review regressions shared with gates (3) and (5): duplicate
 ;;;       plan outputs on first launch and replay, per-buffer and batched copies (PLAN_CREATE refuses them on
-;;;       the wire, so tests/ml/m13_gpu_plan_perf_harness.c compiles the runtime in), a self-dirtying ALLOC
+;;;       the wire, so tests/ml/m13_gpu_plan_perf_cabi_test.aln links against a minimal compiled-in runtime shim), a self-dirtying ALLOC
 ;;;       register re-zeroed on every replay, BATCH_RUN TOPK_F32 poison only after a real caller-tensor write,
 ;;;       an empty TOPK_F32 inside a cold caller capture, a batch-copy probe sync fault that must poison
 ;;;       with zero later copy / launch / eager submissions, a pending bind whose candidates all moved
@@ -576,23 +576,59 @@
 (def- cc-bin () -> str (!exec !fs-ro)
   (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
 
-;; Builds tests/ml/m13_gpu_plan_perf_harness.c (the runtime compiled in) as dir/name with cc and extra flags.
+;; Minimal C shim exposing only the 4 internal compiled-in runtime hooks needed by m13_gpu_plan_perf_cabi_test.aln.
+(def- perf-harness-shim-src () -> str
+  (string-join
+    (list
+      "#include \"alien_ml_rt_lib.c\""
+      "int32_t gpp_is_cuda(void) { return (g_ffi_live && g_ffi_live->is_cuda) ? 1 : 0; }"
+      "int32_t gpp_is_poisoned(void) { return (g_ffi_live && g_ffi_live->poisoned) ? 1 : 0; }"
+      "int32_t gpp_rewrite_dup_out(int64_t id) {"
+      "  RtCompiledPlan *pl = rt_plan_lookup(g_ffi_live, (int)id);"
+      "  int *o = (pl && pl->n_outputs == 1) ? (int *)realloc(pl->out_regs, 2 * sizeof(int)) : NULL;"
+      "  if (!o) return 0;"
+      "  o[1] = o[0]; pl->out_regs = o; pl->n_outputs = 2; return 1;"
+      "}"
+      "int32_t gpp_topk_accepts(int32_t cuda, int64_t n, uint64_t xa, int64_t k, uint64_t ia, char *eb, uint64_t cap) {"
+      "  static RtState st; st.is_cuda = (cuda != 0);"
+      "  RtSlot x, i; memset(&x, 0, sizeof(x)); memset(&i, 0, sizeof(i));"
+      "  x.in_use = true; x.is_cuda = (cuda != 0); x.dtype = DT_F32; x.numel = n; x.nbytes = (size_t)n * rt_dtype_size(DT_F32);"
+      "  i.in_use = true; i.is_cuda = (cuda != 0); i.dtype = DT_I64; i.numel = k; i.nbytes = (size_t)k * rt_dtype_size(DT_I64);"
+      "  if (cuda) { x.dev_ptr = (CUdeviceptr)xa; i.dev_ptr = (CUdeviceptr)ia; }"
+      "  else { x.host_ptr = (void *)(uintptr_t)xa; i.host_ptr = (void *)(uintptr_t)ia; }"
+      "  char ec[64]; ec[0] = '\\0'; if (eb && cap > 0) eb[0] = '\\0';"
+      "  return rt_topk_check(&st, &x, 1, n, k, &i, ec, eb, (size_t)cap) ? 1 : 0;"
+      "}")
+    "\n"))
+
+;; Builds tests/ml/m13_gpu_plan_perf_cabi_test.aln + minimal compiled-in runtime shim as dir/name with cc and extra flags.
 (def- perf-harness! ((dir str) (cc str) (name str) (flags (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (check (cat "emit PTX overlays (" name "): " (at ov 2)) (fx= 0 (at ov 0))))
          (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
          (_lr (check (cat "compile freestanding rt_lib leaves (" name "): " (at lr 2)) (fx= 0 (at lr 0))))
+         (shim-c (sh/path-join pdir (cat name "_shim.c")))
+         (shim-o (sh/path-join pdir (cat name "_shim.o")))
+         (cabi-o (sh/path-join pdir (cat name "_cabi.o")))
          (bin (sh/path-join pdir name))
-         (r (sh/exec-cmd (append (cons cc flags)
-                                 (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                       (cat "-I" pdir) "-Iext/ml" "tests/ml/m13_gpu_plan_perf_harness.c"
-                                       (sh/path-join pdir "rt_dlpack_leaves.o")
-                                       (sh/path-join pdir "rt_dw_stream_leaves.o")
-                                       "-o" bin "-pthread" "-ldl" "-lm")) "")))
-    (check (cat "build " name ": " (s/trunc (at r 2) 3000 "...")) (fx= 0 (at r 0)))
+         (_ws (write-file shim-c (perf-harness-shim-src)))
+         (rs (sh/exec-cmd (append (cons cc flags)
+                                  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                        (cat "-I" pdir) "-Iext/ml" "-c" shim-c "-o" shim-o)) ""))
+         (_rs (check (cat "build shim " name ": " (s/trunc (at rs 2) 3000 "...")) (fx= 0 (at rs 0))))
+         (ra (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
+                                "tests/ml/m13_gpu_plan_perf_cabi_test.aln" "--out-obj" cabi-o) ""))
+         (_ra (check (cat "build cabi " name ": " (s/trunc (cat (at ra 1) (at ra 2)) 3000 "...")) (fx= 0 (at ra 0))))
+         (rl (sh/exec-cmd (append (cons cc flags)
+                                  (list cabi-o shim-o
+                                        (sh/path-join pdir "rt_dlpack_leaves.o")
+                                        (sh/path-join pdir "rt_dw_stream_leaves.o")
+                                        "-o" bin "-pthread" "-ldl" "-lm")) "")))
+    (check (cat "link " name ": " (s/trunc (at rl 2) 3000 "...")) (fx= 0 (at rl 0)))
     bin))
 
 ;; TOPK_F32 overlap check on synthetic CPU and CUDA slot pairs (integer address ranges, including ranges
@@ -729,35 +765,84 @@
 (def- drop-n ((xs (list str)) (n i64)) -> (list str)
   (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
 
-;; True when a mock log line is a stream submission (kernel, graph, async copy or memset).
+;; True when a mock log line is a stream/device submission (kernel, graph, sync/async copy or memset).
 (def- submission-p ((l str)) -> bool
-  (or (equal l "cuLaunchKernel") (equal l "cuGraphLaunch") (equal l "cuMemcpyDtoDAsync_v2") (equal l "cuMemcpyDtoD_v2")
-      (equal l "cuMemcpyHtoDAsync_v2") (equal l "cuMemcpyDtoHAsync_v2") (s/starts-with l "cuMemsetD")))
+  (or (equal l "cuLaunchKernel") (equal l "cuGraphLaunch")
+      (equal l "cuMemcpyDtoDAsync_v2") (equal l "cuMemcpyDtoD_v2")
+      (equal l "cuMemcpyHtoDAsync_v2") (equal l "cuMemcpyHtoD_v2")
+      (equal l "cuMemcpyDtoHAsync_v2") (equal l "cuMemcpyDtoH_v2")
+      (s/starts-with l "cuMemsetD")))
 
 ;; Counts submissions in a list of mock log lines.
 (def- count-submissions ((xs (list str)) (acc i64)) -> i64
   (cond ((null xs) acc) ((submission-p (car xs)) (count-submissions (cdr xs) (fx+ acc 1))) (t (count-submissions (cdr xs) acc))))
 
-;; Mock CUDA: the batch-copy probe's synchronization faults (sticky context error) on the first replay.
-;; The run must report ERR_SESSION_POISONED with zero copy, graph-launch or eager submissions after it.
-(def- probe-fault-suite! ((tag str) (ln str) (log str)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Counts exact occurrences of needle in a list of lines.
+(def- count-eq ((xs (list str)) (needle str) (acc i64)) -> i64
+  (cond ((null xs) acc) ((equal (car xs) needle) (count-eq (cdr xs) needle (fx+ acc 1))) (t (count-eq (cdr xs) needle acc))))
+
+;; Drops leading cuStreamIsCapturing status queries emitted before cuStreamSynchronize (zero submissions skipped).
+(def- skip-cap-query ((xs (list str))) -> (list str)
+  (if (and (pairp xs) (equal (car xs) "cuStreamIsCapturing"))
+    (skip-cap-query (cdr xs))
+    xs))
+
+;; Mock CUDA: exercises BOTH batch-copy probe fault modes:
+;; (1) sticky context fault (ALIEN_ML_MOCK_CUDA_BCOPY_FAULT=1): caught immediately by rt_cuda_sync's
+;;     cuStreamIsCapturing query and poisons with 0 later submissions;
+;; (2) explicit cuStreamSynchronize fault (ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER=k): allows leading
+;;     cuStreamIsCapturing status query and strictly REQUIRES cuStreamSynchronize after cuLaunchKernel
+;;     with 0 intervening or later submissions and poisoned PING refusal.
+(def- probe-fault-suite! ((tag str) (dir str) (rt-bin str) (env str) (ln str) (log str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (expect-ok "probe-fault daemon" (rt/rt-start ln "cuda")))
          (pid (expect-ok "plan add" (rt/rt-plan-create sess 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
          (ha (up-ints sess 4096 91))
          (hb (up-ints sess 4096 92))
          (_f (free-all! sess (expect-ok "first run (capture)" (rt/rt-plan-run sess pid (list ha hb) nil))))
-         (n0 (length (s/split-lines (read-file log))))
+         (pre-lines (s/split-lines (read-file log)))
+         (n0 (length pre-lines))
+         (syncs-before (count-eq pre-lines "cuStreamSynchronize" 0))
          (r2 (rt/rt-plan-run sess pid (list ha hb) nil))
-         (_e (check (cat tag " batch-copy probe sync fault: ERR_SESSION_POISONED, got " (format-sexp r2))
+         (_e (check (cat tag " batch-copy probe sticky fault: ERR_SESSION_POISONED, got " (format-sexp r2))
                     (and (eq (car r2) 'err) (s/contains (format-sexp r2) "ERR_SESSION_POISONED"))))
          (after (after-first (drop-n (s/split-lines (read-file log)) n0) "cuLaunchKernel"))
-         (_p (check (cat tag " the probe launched and synchronized") (equal (car after) "cuStreamSynchronize")))
+         (_p (check (cat tag " sticky fault caught in rt_cuda_sync (got " (str (car after)) ")")
+                    (and (pairp after) (or (equal (car after) "cuStreamIsCapturing") (equal (car after) "cuStreamSynchronize")))))
          (subs (count-submissions after 0))
-         (_z (check (cat tag " zero copy / graph launch / eager submissions after the poisoning sync (got " (str subs) ")") (fx= subs 0)))
+         (_z (check (cat tag " zero copy / graph launch / eager submissions after sticky fault (got " (str subs) ")") (fx= subs 0)))
          (p (raw! sess "PING"))
-         (_q (check (cat tag " poisoned session refuses PING, got " p) (s/contains p "ERR_SESSION_POISONED")))
-         (_s (rt/rt-stop sess)))
-    (print (cat "[M13-PERF] " tag ": batch-copy probe sync fault poisons with 0 later copy / launch / eager submissions PASS"))
+         (_q (check (cat tag " poisoned session refuses PING (sticky), got " p) (s/contains p "ERR_SESSION_POISONED")))
+         (after-p (after-first (drop-n (s/split-lines (read-file log)) n0) "cuLaunchKernel"))
+         (subs-p (count-submissions after-p 0))
+         (_zp (check (cat tag " zero submissions after poisoned PING (sticky, got " (str subs-p) ")") (fx= subs-p 0)))
+         (_s (rt/rt-stop sess))
+         ;; Mode 2: fail cuStreamSynchronize right on the probe's sync (after syncs-before prior syncs).
+         (log2 (sh/path-join dir (cat "probe_sync_fault_" (str syncs-before) ".log")))
+         (ln2 (launcher! dir (cat "mockfs_" (str syncs-before) ".sh") rt-bin
+                         (cat env " ALIEN_ML_MOCK_CUDA_BCOPY=1 ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER=" (str syncs-before)
+                              " ALIEN_ML_MOCK_CUDA_LOG=" log2)))
+         (sess2 (expect-ok "probe-sync-fault daemon" (rt/rt-start ln2 "cuda")))
+         (pid2 (expect-ok "plan add 2" (rt/rt-plan-create sess2 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
+         (ha2 (up-ints sess2 4096 91))
+         (hb2 (up-ints sess2 4096 92))
+         (_f2 (free-all! sess2 (expect-ok "first run 2 (capture)" (rt/rt-plan-run sess2 pid2 (list ha2 hb2) nil))))
+         (n02 (length (s/split-lines (read-file log2))))
+         (r22 (rt/rt-plan-run sess2 pid2 (list ha2 hb2) nil))
+         (_e2 (check (cat tag " batch-copy probe cuStreamSynchronize fault: ERR_SESSION_POISONED, got " (format-sexp r22))
+                     (and (eq (car r22) 'err) (s/contains (format-sexp r22) "ERR_SESSION_POISONED"))))
+         (after2 (after-first (drop-n (s/split-lines (read-file log2)) n02) "cuLaunchKernel"))
+         (after2-cap (skip-cap-query after2))
+         (_p2 (check (cat tag " probe launched and called cuStreamSynchronize (got " (str (car after2-cap)) ")")
+                     (and (pairp after2-cap) (equal (car after2-cap) "cuStreamSynchronize"))))
+         (subs2 (count-submissions after2 0))
+         (_z2 (check (cat tag " zero copy / graph launch / eager submissions after cuStreamSynchronize fault (got " (str subs2) ")") (fx= subs2 0)))
+         (p2 (raw! sess2 "PING"))
+         (_q2 (check (cat tag " poisoned session refuses PING (sync fault), got " p2) (s/contains p2 "ERR_SESSION_POISONED")))
+         (after2-p (after-first (drop-n (s/split-lines (read-file log2)) n02) "cuLaunchKernel"))
+         (subs2-p (count-submissions after2-p 0))
+         (_z2p (check (cat tag " zero submissions after poisoned PING (sync fault, got " (str subs2-p) ")") (fx= subs2-p 0)))
+         (_s2 (rt/rt-stop sess2)))
+    (print (cat "[M13-PERF] " tag ": batch-copy probe sync fault (sticky + cuStreamSynchronize) poisons with 0 later copy / launch / eager submissions PASS"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -1183,7 +1268,7 @@
          (_h2 (dupout-run! (cat tag " mock CUDA per-buffer copies") hb (cons "ALIEN_ML_PLAN_CG_BATCH_COPY=0" menv)))
          (_y (self-dirty-suite! (cat tag " mock CUDA") dev t))
          (_t (topk-batch-suite! (cat tag " mock CUDA") dev pdev t))
-         (_f (probe-fault-suite! (cat tag " mock CUDA") lnf log))
+         (_f (probe-fault-suite! (cat tag " mock CUDA") dir rt-bin env lnf log))
          (_sp (spoof-suite! tag dir rt-bin hb mc mb))
          (_s1 (expect-ok "stop" (rt/rt-stop cpu)))
          (_s2 (expect-ok "stop" (rt/rt-stop dev)))
@@ -1335,6 +1420,19 @@
        "--gpu-only / ALIEN_ML_M13_GPU_ONLY=1 conflicts with --skip-gpu / ALIEN_ML_SKIP_GPU=1 (no gate would run)")
       (t nil))))
 
+;; Runs Valgrind Memcheck on the compiled Pure-Alien harness (--mode topk-overlap) when valgrind is installed.
+(def- valgrind-harness! ((hb str)) -> bool (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg)
+      (progn (print "[SKIP] valgrind m13_gpu_plan_perf harness: valgrind not found") t)
+      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full"
+                                  "--errors-for-leak-kinds=definite,indirect"
+                                  hb "topk-overlap") "")))
+        (check (cat "valgrind m13_gpu_plan_perf harness: rc=" (str (at r 0)) " " (s/trunc (at r 2) 1500 "..."))
+               (fx= 0 (at r 0)))
+        (print "[M13-PERF] valgrind native Alien harness (--mode topk-overlap): 0 errors, 0 definite/indirect leaks PASS")
+        t))))
+
 ;; Runs the selected gates in dir; returns how many real test gates (CPU, mock CUDA, physical GPU) executed.
 (def- run-gates! ((dir str) (argv (list str)) (full bool)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((_x (if full (ptxas-gate! dir) t))
@@ -1343,6 +1441,7 @@
          (nf (if full
                (let* ((hb (perf-harness! dir (cc-bin) "m13_perf_harness" (list "-O1")))
                       (_c (cpu-gate! rt-bin hb "gcc"))
+                      (_v (valgrind-harness! hb))
                       (_m (mock-gate! rt-bin dir hb "gcc")))
                  2)
                0))

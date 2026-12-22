@@ -4,7 +4,7 @@
 ;;; Gate 1 (cc + ptxas): the plan_recsys PTX module (alien_pr_tbe_fwd / _quant_fwd / _insert / _accum and the fast
 ;;;   warp-per-bag TBE kernels, which decode i32 or i64 CSR with ld.global.s32 + cvt.s64.s32) assembles on sm_80,
 ;;;   sm_86, sm_90 and sm_100 with 0 stack, 0 spill bytes and no warnings, and contains no bra.uni.
-;;; Gate 2 (cc): tests/ml/m13_cr15_tbe_i32_harness.c over a private temp libalien_ml_rt.so on the CPU backend:
+;;; Gate 2 (cc): Pure-Alien tests/ml/m13_cr15_tbe_i32_cabi_test.aln over a private temp libalien_ml_rt.so on the CPU backend:
 ;;;   TBE_FWD (f32 / bf16, sum / mean, psw), TBE_QUANT_FWD (INT8 / INT4 / FP8) and TBE_BWD_ADAGRAD with i32, mixed
 ;;;   and i64 CSR are bit-identical (eager, PLAN_RUN, plan_sync_io), unsupported dtypes, malformed offsets and
 ;;;   out-of-range indices fail closed; under valgrind (when present) with 0 errors and 0 leaks.
@@ -146,13 +146,17 @@
     (check (cat "build private libalien_ml_rt.so: " (at r 2)) (fx= 0 (at r 0)))
     so))
 
-;; Compiles the harness against the private temp shared library in dir; returns the binary path.
+;; Compiles Pure-Alien tests/ml/m13_cr15_tbe_i32_cabi_test.aln against the private temp shared library in dir; returns binary path.
 (def- build-harness! ((cc str) (dir str)) -> str (!io !fs-ro !exec !try)
-  (let* ((bin (sh/path-join dir "cr15_tbe_i32_harness"))
+  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
+         (obj (sh/path-join dir "cr15_tbe_i32_cabi.o"))
+         (bin (sh/path-join dir "cr15_tbe_i32_harness"))
          (rpath (cat "-Wl,-rpath," dir))
-         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-I." "tests/ml/m13_cr15_tbe_i32_harness.c"
-                               (cat "-L" dir) "-lalien_ml_rt" rpath "-o" bin "-lm") "")))
-    (check (cat "harness compile: " (at r 2)) (fx= 0 (at r 0)))
+         (ra (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
+                                "tests/ml/m13_cr15_tbe_i32_cabi_test.aln" "--out-obj" obj) ""))
+         (_ra (check (cat "harness alien compile: " (at ra 1) (at ra 2)) (fx= 0 (at ra 0))))
+         (r (sh/exec-cmd (list cc "-O2" obj (cat "-L" dir) "-lalien_ml_rt" rpath "-o" bin "-pthread" "-ldl" "-lm") "")))
+    (check (cat "harness link: " (at r 2)) (fx= 0 (at r 0)))
     bin))
 
 ;; Runs the harness with args; relays its output and returns (exit stdout).
