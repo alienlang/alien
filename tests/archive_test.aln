@@ -1211,6 +1211,132 @@
       (ck-ok-ents "tar 520-entry 16 KiB roundtrip triggers 1024->2048 rehash cleanly" e520 (arc/tar-unpack r520))
       (ck-err-ents "tar 520-entry 16 KiB duplicate at index 0 rejected after rehash" "duplicate path" (arc/tar-unpack r520-dup)))))
 
+;; Verifies fused SWAR path-ascii-fast? across 8-byte word boundaries, dotfiles, parallel SWAR octal roundtrips,
+;; checksum corruption, and tar-fallback-name truncation at '/' and '.' boundaries.
+(def- t-tar-swar-path-and-octal-edges ((tl Tally)) -> Tally
+  (let* ((e-oct (list (arc/archive-file-meta "dir/oct-max.bin" "payload-1" 493 8589934591)
+                      (arc/archive-file-meta "dir/oct-mix.bin" "payload-2" 420 1401877325)
+                      (arc/archive-file-meta "1234567/.gitignore" "dot-after-8b" 420 1700000000)
+                      (arc/archive-file-meta ".env" "leading-dot" 384 0)))
+         (r-oct (unwrap-str (arc/tar-pack e-oct)))
+         (r-badchk (cat (sub r-oct 0 150) (bytes-byte (fxxor (byte r-oct 150) 1)) (sub r-oct 151 (len r-oct))))
+         ;; Paths exceeding 255 bytes whose byte 99 (file) or byte 98 (dir) lands on '/' or '.'.
+         (pad99 (cat "aaaaaaa/bbbbbbb/ccccccc/ddddddd/eeeeeee/fffffff/ggggggg/hhhhhhh/iiiiiii/jjjjjjj/kkkkkkk/lllllll/mno"))
+         (p-slash100 (cat (sub pad99 0 99) "/" pad99 pad99 "end.bin"))
+         (p-dot100 (cat (sub pad99 0 98) "/." pad99 pad99 "end.bin"))
+         (p-dotdot100 (cat (sub pad99 0 97) "/.." pad99 pad99 "end.bin"))
+         (p-dir-slash (cat (sub pad99 0 98) "/" pad99 pad99 "dir"))
+         (p-dir-dot (cat (sub pad99 0 97) "/." pad99 pad99 "dir"))
+         (e-fb (list (arc/archive-file p-slash100 "fb-slash")
+                     (arc/archive-file p-dot100 "fb-dot")
+                     (arc/archive-file p-dotdot100 "fb-dotdot")
+                     (arc/archive-dir p-dir-slash)
+                     (arc/archive-dir p-dir-dot)))
+         (r-fb (unwrap-str (arc/tar-pack e-fb)))
+         ;; Entry 1 USTAR header starts at block 6 (offset 3072) after entry 0 (4 blocks) + entry 1 PAX header+data (2 blocks).
+         (fb-dot-hdr (sub r-fb 3072 3172)))
+    (->> tl
+      (ck "swar-path: rejects 8B-boundary // (slash@7 slash@8)" (not (arc/archive-safe-path? "1234567//a")))
+      (ck "swar-path: rejects 8B-boundary /.. (slash@7 dot@8)" (not (arc/archive-safe-path? "1234567/..")))
+      (ck "swar-path: rejects 8B-boundary /. (slash@7 dot@8)" (not (arc/archive-safe-path? "1234567/.")))
+      (ck "swar-path: rejects 8B-boundary /./x (slash@7 dot@8)" (not (arc/archive-safe-path? "1234567/./x")))
+      (ck "swar-path: accepts 8B-boundary valid dotfile 1234567/.gitignore" (arc/archive-safe-path? "1234567/.gitignore"))
+      (ck "swar-path: accepts leading dotfiles .env and a/..foo/b"
+          (and (arc/archive-safe-path? ".env") (arc/archive-safe-path? "a/..foo/b")))
+      (ck "swar-path: rejects backslash and DEL at byte 7, byte 8, and tail"
+          (and (not (arc/archive-safe-path? "1234567\\a"))
+               (not (arc/archive-safe-path? "12345678\\a"))
+               (not (arc/archive-safe-path? (cat "1234567" (bytes-byte 127) "a")))
+               (not (arc/archive-safe-path? (cat "12345678" (bytes-byte 31) "a")))))
+      (ck-ok-ents "swar-octal: max 11-digit octal mtime (0o77777777777), mixed octal, and dotfiles roundtrip"
+                  e-oct (arc/tar-unpack r-oct))
+      (ck-err-ents "swar-octal: 1-bit checksum corruption rejected" "checksum" (arc/tar-unpack r-badchk))
+      (ck "tar-fallback: >255B path landing on '/.' at byte 100 emits safe USTAR fallback name"
+          (string-eq-at fb-dot-hdr 0 (cat "pax_entry" (bytes-byte 0))))
+      (ck-ok-ents "tar-fallback: >255B file/dir paths landing on '/' or '.' at USTAR 99/100B boundary roundtrip"
+                  e-fb (arc/tar-unpack r-fb)))))
+
+;; True when a Result str is Ok.
+(def- is-ok-str? ((r (res/Result str str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Pins path-ascii-fast? in-word "//" (msl), cross-word carry and in-word "/." (mdt) Zip-Slip hazards in full 8-byte SWAR words,
+;; and the tar-fallback-name trailing-'/' guard (a 100 B USTAR file-name prefix ending in '/' must fall back to "pax_entry").
+(def- t-swar-zip-slip-and-fallback-pins ((tl Tally)) -> Tally
+  (let* ((p-slash100 (cat (rep "abcdefghi/" 10) (rep "z" 200)))
+         (e-slash100 (list (arc/archive-file p-slash100 "x")))
+         (r-slash100 (unwrap-str (arc/tar-pack e-slash100))))
+    (->> tl
+      (ck "swar-pin: rejects in-word // inside first 8-byte word (abc//defgh)" (not (arc/archive-safe-path? "abc//defgh")))
+      (ck "swar-pin: rejects /.. after slash@7 carried into full second SWAR word (1234567/../abcdefgh)"
+          (not (arc/archive-safe-path? "1234567/../abcdefgh")))
+      (ck "swar-pin: rejects in-word /.. inside full second SWAR word (abcdefgh/../../x, 12345678/../abcd)"
+          (and (not (arc/archive-safe-path? "abcdefgh/../../x"))
+               (not (arc/archive-safe-path? "12345678/../abcd"))))
+      (ck "swar-pin: Zip-Slip SWAR paths rejected by archive-validate-path too"
+          (and (not (is-ok-str? (arc/archive-validate-path "abc//defgh")))
+               (not (is-ok-str? (arc/archive-validate-path "1234567/../abcdefgh")))
+               (not (is-ok-str? (arc/archive-validate-path "abcdefgh/../../x")))
+               (not (is-ok-str? (arc/archive-validate-path "12345678/../abcd")))))
+      (ck "tar-fallback: 300 B file path whose 100 B prefix ends in '/' emits pax_entry USTAR name"
+          (string-eq-at (sub r-slash100 1024 1124) 0 (cat "pax_entry" (bytes-byte 0))))
+      (ck-ok-ents "tar-fallback: 300 B file path whose 100 B prefix ends in '/' roundtrips via PAX path"
+                  e-slash100 (arc/tar-unpack r-slash100)))))
+
+;; True when a tar-unpack Result is Ok.
+(def- is-ok-ents? ((r (res/Result (list arc/ArchiveEntry) str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; True when bumping each checksum digit (bytes 148..153) of 512-byte USTAR header h by +1 (mod 8) makes tar-unpack fail.
+(def- chk-near-misses-rejected? ((h str) (i i64)) -> bool
+  (if (fx>= i 154) t
+    (let ((h2 (set-byte h i (fx+ 48 (fxand (fx- (byte h i) 47) 7)))))
+      (and (not (is-ok-ents? (arc/tar-unpack (cat h2 (zeros 1024)))))
+           (chk-near-misses-rejected? h (fx+ i 1))))))
+
+;; Pins tar-chksum-fast? per-digit SWAR octal decode (bytes 148..153 hold a '0' digit that a digit-dropping decode
+;; would ignore), single-digit checksum near-misses, typeflag '0' "a/" rejection on the fast decode loop, and
+;; tar-fallback-name directory candidates ending in "m/./", "x/../", and "mn//" (raw USTAR name must be "pax_entry/").
+(def- t-r3-chksum-and-dir-fallback-pins ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         (t-a (unwrap-str (arc/tar-pack (list (arc/archive-file "a" "x")))))
+         (t-aaaa (unwrap-str (arc/tar-pack (list (arc/archive-file "aaaa" "x")))))
+         (t-abang (unwrap-str (arc/tar-pack (list (arc/archive-file "a!" "x")))))
+         (h-evil (raw-tar-hdr "evilzzzzzz" 0 48 (cat "ustar" nul) "00"))
+         (t-evil-near (cat (patch-str h-evil 148 (cat "010251" nul " ")) (zeros 1024)))
+         (t-aslash (cat (raw-tar-hdr "a/" 0 48 (cat "ustar" nul) "00") (zeros 1024)))
+         (e-dirs (list (arc/archive-dir (cat (rep "a" 96) "m/.hidden/" (rep "z" 200)))
+                       (arc/archive-dir (cat (rep "l" 95) "x/..foo/" (rep "z" 200)))
+                       (arc/archive-dir (cat (rep "k" 96) "mn/" (rep "z" 200)))))
+         (r-m (unwrap-str (arc/tar-pack (list (car e-dirs)))))
+         (r-x (unwrap-str (arc/tar-pack (list (car (cdr e-dirs))))))
+         (r-mn (unwrap-str (arc/tar-pack (list (car (cdr (cdr e-dirs)))))))
+         (pax-dir (cat "pax_entry/" nul)))
+    (->> tl
+      (ck "r3-chksum: pinned checksum fields a=007337 aaaa=010002 a!=007400"
+          (and (string-eq-at t-a 148 (cat "007337" nul " ")) (string-eq-at t-aaaa 148 (cat "010002" nul " "))
+               (string-eq-at t-abang 148 (cat "007400" nul " "))))
+      (ck "r3-chksum: unflipped a / aaaa / a! headers unpack"
+          (and (is-ok-ents? (arc/tar-unpack t-a)) (is-ok-ents? (arc/tar-unpack t-aaaa)) (is-ok-ents? (arc/tar-unpack t-abang))))
+      (ck-err-ents "r3-chksum: a byte 148 0->1 rejected" "checksum" (arc/tar-unpack (set-byte t-a 148 49)))
+      (ck-err-ents "r3-chksum: a byte 149 0->1 rejected" "checksum" (arc/tar-unpack (set-byte t-a 149 49)))
+      (ck-err-ents "r3-chksum: aaaa byte 150 0->1 rejected" "checksum" (arc/tar-unpack (set-byte t-aaaa 150 49)))
+      (ck-err-ents "r3-chksum: aaaa byte 151 0->1 rejected" "checksum" (arc/tar-unpack (set-byte t-aaaa 151 49)))
+      (ck-err-ents "r3-chksum: a! byte 152 0->1 rejected" "checksum" (arc/tar-unpack (set-byte t-abang 152 49)))
+      (ck-err-ents "r3-chksum: a! byte 153 0->1 rejected" "checksum" (arc/tar-unpack (set-byte t-abang 153 49)))
+      (ck-err-ents "r3-chksum: USTAR evilzzzzzz near-miss 010251 rejected" "checksum" (arc/tar-unpack t-evil-near))
+      (ck-err-ents "r4-chksum: evilzzzzzz 013011 (true sum 4873 = 011411; collides under middle-lane shift 6->5) rejected"
+                   "tar header checksum mismatch"
+                   (arc/tar-unpack (cat (patch-str h-evil 148 (cat "013011" nul " ")) (zeros 1024))))
+      (ck "r3-chksum: evilzzzzzz valid and every single-digit +1 near-miss rejected"
+          (and (is-ok-ents? (arc/tar-unpack (cat h-evil (zeros 1024)))) (chk-near-misses-rejected? h-evil 148)))
+      (ck-err-ents "r3-tar: typeflag '0' regular file named a/ rejected" "file path ends with /" (arc/tar-unpack t-aslash))
+      (ck "r3-fallback: >255 B dir whose USTAR candidate ends in m/./ emits pax_entry/" (string-eq-at r-m 1024 pax-dir))
+      (ck "r3-fallback: >255 B dir whose USTAR candidate ends in lllllllx/../ emits pax_entry/" (string-eq-at r-x 1024 pax-dir))
+      (ck "r3-fallback: >255 B dir whose USTAR candidate ends in mn// emits pax_entry/" (string-eq-at r-mn 1024 pax-dir))
+      (ck-ok-ents "r3-fallback: >255 B dir paths roundtrip via PAX" e-dirs
+                  (arc/tar-unpack (unwrap-str (arc/tar-pack e-dirs)))))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (make-tally 0 nil))
@@ -1229,7 +1355,10 @@
                (t-multi-entry-reuse-and-swar)
                (t-tar-swar-boundaries)
                (t-zip-attr-conflict)
-               (t-tar-ht-1024-boundaries))))
+               (t-tar-ht-1024-boundaries)
+               (t-tar-swar-path-and-octal-edges)
+               (t-swar-zip-slip-and-fallback-pins)
+               (t-r3-chksum-and-dir-fallback-pins))))
     (if (null (tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (tally-n t1)))
       (cat "FAIL (" (str (length (tally-fails t1))) "/" (str (tally-n t1)) "): "

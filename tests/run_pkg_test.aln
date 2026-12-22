@@ -2188,7 +2188,7 @@
     (run-marker-check repo-dir "archive tar hot kernels -O2 --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
             "--file" "tests/archive_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-            "archive/tar-pack,archive/tar-unpack,archive/tar-measure,archive/tar-write-loop,archive/tar-emit-entry!,archive/tar-push-file-hdr!,archive/tar-decode-loop,archive/sum-u8-512,archive/tar-chksum-fast?,archive/tar-oct12-fast,archive/path-ascii-safe?,archive/tar-ht-probe,archive/tar-pow2-cap")
+            "archive/tar-pack,archive/tar-unpack,archive/tar-measure,archive/tar-write-loop,archive/tar-emit-entry!,archive/tar-push-file-hdr!,archive/tar-decode-loop,archive/sum-u8-512,archive/tar-chksum-fast?,archive/tar-oct12-fast,archive/path-ascii-fast?,archive/path-ascii-safe?,archive/tar-ht-probe,archive/tar-pow2-cap")
       nil "0 fallback(s)")
     (run-archive-ht1024-alloc-gate repo-dir alien tmp-dir)
     (run-modes repo-dir alien "archive --strict-types --caps none" "tests/archive_test.aln"
@@ -2992,7 +2992,7 @@
     (run-marker-check repo-dir "dns hot kernels -O2 --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
             "--file" "tests/dns_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-            "dns/dec-default,dns/dec-rrs-fwd,dns/dec-name-exact,dns/dec-soa-rdata,dns/enc-plain-str,dns/emit-plain-rrs,dns/emit-soa-body,dns/emit-opt-body,dns_fast/valid-wire-full?")
+            "dns/dec-default,dns/dec-rrs-fwd,dns/dec-name-wire,dns/dec-soa-rdata,dns/get-valid-owner,dns/enc-plain-str,dns/emit-plain-rrs,dns/emit-soa-body,dns/emit-opt-body,dns/owner-wire-loop")
       nil "0 fallback(s)")
     (run-modes repo-dir alien "dns --strict-types --caps none" "tests/dns_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
