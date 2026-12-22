@@ -2535,3 +2535,270 @@
            (cr (xa-fsc-tw-rw-caller-blks blks 0 (vec-len blks) w-upd 0 nil nil)))
       (xa-fsc-tw-pass-callers (cdr fns) w-upd
         (cons (if (cdr cr) (xa-air-opt-rebuild-fn fn (car cr)) fn) acc)))))
+
+;; True when `ins` is allowed inside a deduplicated non-fallthrough cold/latch stub (only allows non-trap `call` `op 9`
+;; when `allow-call` is true, i.e., fixed-frame functions with no dynamic running-count `(142 5 -8 c)` stores).
+(def- xa-be-x64-csb-safe-op-p (ins allow-call) -> bool
+  (let ((op (car ins)))
+    (or (and (fx= op 9) (or allow-call (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins))))
+        (and (or (fx= op 5) (fx= op 6)) (xa-be-x64-peep-local-lbl-p (nth 2 ins)))
+        (xa-be-x64-dtl-safe-op-p ins))))
+
+;; True when `ir` contains any dynamic running-count store `(142 5 -8 c)` (forbids merging non-trap `call` stubs).
+(def- xa-be-x64-csb-has-rc-p (xs) -> bool
+  (cond ((null xs) nil)
+        ((and (fx= (car (car xs)) 142) (equal (nth 1 (car xs)) 5) (equal (nth 2 (car xs)) -8)) t)
+        (t (xa-be-x64-csb-has-rc-p (cdr xs)))))
+
+;; True when `iv[i]` is a noreturn trap `pause` (`op 75` immediately after `(9 noreturn-lbl)`, never a `l.spin-hint` pause).
+(def- xa-be-x64-csb-trap-pause-p ((iv vec) (i i64)) -> bool
+  (and (fx= (car (vec-ref iv i)) 75) (fx> i 0) (fx= (car (vec-ref iv (fx- i 1))) 9)
+       (xa-be-x64-gcd-noreturn-lbl-p (nth 1 (vec-ref iv (fx- i 1))))))
+
+;; Return index of terminator (`7`/`8` local jmp, `21` ret, or trap `75` after noreturn call) in `iv[i..lim)`, else `-1`.
+(def- xa-be-x64-csb-find-end ((iv vec) (i i64) (lim i64) allow-call) -> i64
+  (if (fx>= i lim) -1
+    (let* ((ins (vec-ref iv i)) (op (car ins)))
+      (cond
+        ((or (xa-be-x64-dtl-jmp-p ins) (fx= op 21) (xa-be-x64-csb-trap-pause-p iv i)) i)
+        ((not (xa-be-x64-csb-safe-op-p ins allow-call)) -1)
+        (t (xa-be-x64-csb-find-end iv (fx+ i 1) lim allow-call))))))
+
+;; Build structured list key for cold/latch stub `iv[s..e]`, returning nil if any jump/branch targets `forbid`.
+(def- xa-be-x64-csb-key ((iv vec) (s i64) (e i64) forbid acc)
+  (if (fx> s e) (reverse acc)
+    (let* ((ins (vec-ref iv s)) (op (car ins))
+           (bad (and (not (null forbid))
+                     (or (and (or (fx= op 7) (fx= op 8)) (equal (nth 1 ins) forbid))
+                         (and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) forbid))))))
+      (if bad nil (xa-be-x64-csb-key iv (fx+ s 1) e forbid (cons (xa-be-x64-dtl-norm ins) acc))))))
+
+;; Scan `iv[0..n)` deduplicating identical non-fallthrough labeled cold stubs (including `call` stubs when `allow-call`).
+(def- xa-be-x64-csb-scan ((iv vec) (i i64) (n i64) prev-nf allow-call addr-m seen redir drop-m)
+  (if (fx>= i n) (cons redir drop-m)
+    (let* ((ins (vec-ref iv i)) (op (car ins)))
+      (if (and prev-nf (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has addr-m (nth 1 ins))))
+        (let* ((clbl (nth 1 ins))
+               (ej (xa-be-x64-csb-find-end iv (fx+ i 1) (let ((m (fx+ i 25))) (if (fx< m n) m n)) allow-call))
+               (key (if (fx> ej i) (xa-be-x64-csb-key iv (fx+ i 1) ej clbl nil) nil))
+               (ex (if (pairp key) (get seen key) nil)))
+          (cond
+            ((not (null ex))
+             (xa-be-x64-csb-scan iv (fx+ ej 1) n t allow-call addr-m seen (put redir clbl ex) (xa-be-x64-dtl-mark-drop i ej drop-m)))
+            ((pairp key)
+             (xa-be-x64-csb-scan iv (fx+ ej 1) n t allow-call addr-m (put seen key clbl) redir drop-m))
+            (t (xa-be-x64-csb-scan iv (fx+ i 1) n nil allow-call addr-m seen redir drop-m))))
+        (let ((nf (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (xa-be-x64-csb-trap-pause-p iv i))))
+          (xa-be-x64-csb-scan iv (fx+ i 1) n nf allow-call addr-m seen redir drop-m))))))
+
+;; Zero-alloc precheck: true when `ir` has `>= 2` non-fallthrough local labels eligible for cold-stub dedup.
+(def xa-be-x64-csb-has2-p (xs prev-nf prev-nr (cnt i64)) -> bool
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and prev-nf (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))
+         (if (fx>= cnt 1) t (xa-be-x64-csb-has2-p (cdr xs) nil nil (fx+ cnt 1))))
+        (t
+         (xa-be-x64-csb-has2-p (cdr xs)
+           (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60) (and prev-nr (fx= op 75)))
+           (and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)))
+           cnt))))))
+
+;; Public O(N) MIR pass: deduplicate identical non-fallthrough cold stubs with 0 extra jumps (skips non-trap `call` on running-count fns).
+(def xa-be-x64-dedup-cold-stubs (ir)
+  (if (or (not (xa-be-x64-dtl-len-ge-p ir 40)) (not (xa-be-x64-csb-has2-p ir nil nil 0))) ir
+    (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+           (allow-call (not (xa-be-x64-csb-has-rc-p ir)))
+           (addr-m (xa-be-x64-dts-addr-only ir (map)))
+           (r (xa-be-x64-csb-scan iv 0 n nil allow-call addr-m (map) (map) (map))))
+      (if (fx= (map-len (car r)) 0) ir
+        (xa-be-x64-dtl-apply iv 0 n (car r) (map) (cdr r) (map) nil)))))
+
+
+;; True when `ir` contains indirect jumps (`60`), jump-table label quads (`47`), or inline catch-stack ops (`gs:[208]`).
+(def xa-be-x64-dtl-unsafe-ir-p (xs) -> bool
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (or (fx= op 60) (fx= op 47)
+              (and (fx= op 70) (equal (nth 2 ins) 208))
+              (and (fx= op 71) (equal (nth 1 ins) 208))
+              (and (fx= op 9) (or (equal (nth 1 ins) "rt_catch_push") (equal (nth 1 ins) "rt_arena_enter"))))
+        t
+        (xa-be-x64-dtl-unsafe-ir-p (cdr xs))))))
+
+;; True when direct call `(9 tgt)` is safe inside a merged `-O1`/`-Os` non-running-count tail (closed allowlist
+;; excluding GC-safepoint calls and catch/arena/count-arg helpers so merged tails never cross GC-root/MV proofs).
+(def- xa-be-x64-mt-safe-call-p (ins allow-call-p) -> bool
+  (and allow-call-p (fx= (car ins) 9) (stringp (nth 1 ins))
+       (let ((tgt (nth 1 ins)))
+         (or (equal tgt "rt_b_car") (equal tgt "rt_b_cdr")
+             (equal tgt "rt_b_equal") (equal tgt "rt_b_str_eq")
+             (xa-be-x64-gcd-noreturn-lbl-p tgt)))))
+
+;; Scan `ir` once returning `(list has-rc has-mid-pro has-any-pro has-mv-pub)` using exact prologue-prefix tracking
+;; (`past-pro` flips true at any non-entry label, non-stack-guard branch/jump, call, or ret; never relies on idx > 12).
+(def- xa-be-x64-mt-scan-flags (xs (idx i64) past-pro has-rc has-mid has-pro has-mv)
+  (if (null xs)
+    (list has-rc has-mid has-pro has-mv)
+    (let* ((ins (car xs)) (op (car ins)) (is-p5 (and (fx= op 18) (equal (nth 1 ins) 5)))
+           (is-sg (and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) "rt_sb_stack_err")))
+           (mid1 (or has-mid (and is-p5 (or past-pro has-pro))))
+           (past1 (or past-pro is-p5 (and (fx= op 0) (fx> idx 0)) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 21)
+                      (and (or (fx= op 5) (fx= op 6)) (not is-sg)))))
+      (xa-be-x64-mt-scan-flags (cdr xs) (fx+ idx 1) past1
+        (or has-rc (and (fx= op 142) (equal (nth 1 ins) 5) (equal (nth 2 ins) -8)))
+        mid1
+        (or has-pro is-p5)
+        (or has-mv (and (fx= op 71) (or (equal (nth 1 ins) 216) (equal (nth 1 ins) 224))))))))
+
+;; True when `ins` is safe inside an unlabeled merged tail: forbids MV-return TLS writes (`op 71`/`150`) and GC
+;; safepoints, allows local/zero-arg-trap `jcc`, pure non-safepoint/noreturn calls, and framed teardown (`epi-p`).
+(def- xa-be-x64-mt-safe-op-p (ins allow-call-p epi-p) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((xa-be-x64-mt-safe-call-p ins allow-call-p) t)
+      ((or (fx= op 71) (fx= op 150)) nil)
+      ((or (fx= op 5) (fx= op 6))
+       (let ((tgt (nth 2 ins)))
+         (or (xa-be-x64-peep-local-lbl-p tgt) (xa-be-x64-zero-arg-trap-p tgt))))
+      ((and epi-p (or (equal ins '(1 4 5)) (equal ins '(19 5)))) t)
+      (t
+       (and (xa-be-x64-dtl-safe-op-p ins)
+            (not (or (and (fx= op 142) (equal (nth 1 ins) 5) (equal (nth 2 ins) -8))
+                     (and (or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14) (fx= op 23) (fx= op 24))
+                          (let ((d (nth 1 ins))) (or (equal d 4) (equal d 5) (equal d 12) (equal d 13)))))))))))
+
+;; Conservative byte-size estimate of one safe x86-64 MIR instruction for unlabeled tail-merge profitability.
+(def- xa-be-x64-mt-est-sz (ins) -> i64
+  (let ((op (car ins)))
+    (case op
+      ((19 21) 1)
+      ((75) 2)
+      ((1 22 23 24 25 26 27 28 29 30 56 163 279 280 281 282 288) 3)
+      ((2 3 10 11 12 13 14 31 32 33 34 35 36 37 38 39 135 136 143 144 245 261) 4)
+      ((4 5 6 7 8 9) 5)
+      ((15 16 17 142) 7)
+      ((70 71) 9)
+      ((150) 13)
+      (else 4))))
+
+;; Classify terminator at `iv[i]` for unlabeled tail merging: `'loc` (local jmp or pure frameless ret/tail-jmp),
+;; `'epi` (framed ret or external tail-jmp), `'trap` (pause after noreturn trap), or `nil`.
+(def- xa-be-x64-mt-term-kind ((iv vec) (i i64) allow-epi-p frameless-p)
+  (let* ((ins (vec-ref iv i)) (op (car ins))
+         (is-exit (or (fx= op 21) (and (or (fx= op 7) (fx= op 8)) (stringp (nth 1 ins))
+                                       (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))))
+    (cond
+      ((xa-be-x64-dtl-jmp-p ins) 'loc)
+      ((and frameless-p is-exit) 'loc)
+      ((and allow-epi-p is-exit (fx>= i 2)
+            (equal (vec-ref iv (fx- i 1)) '(19 5)) (equal (vec-ref iv (fx- i 2)) '(1 4 5)))
+       'epi)
+      ((and (fx= op 75) (fx>= i 1) (fx= (car (vec-ref iv (fx- i 1))) 9)
+            (xa-be-x64-gcd-noreturn-lbl-p (nth 1 (vec-ref iv (fx- i 1)))))
+       'trap)
+      (t nil))))
+
+;; True when placing a merge label at index `k` would split an atomic `(15 r lbl)+(11 r tag)`/`(70 r 0)` pair
+;; or precede a flag consumer (`jcc`, `adc`, `sbb`, `cmovcc`, `setcc`, preserving tag/MV flag provenance).
+(def- xa-be-x64-mt-split-bad-p ((iv vec) (k i64)) -> bool
+  (let ((kop (car (vec-ref iv k))))
+    (or (fx= kop 5) (fx= kop 6) (fx= kop 29) (fx= kop 30) (fx= kop 76) (fx= kop 140)
+        (and (fx> k 0)
+             (let ((pop (car (vec-ref iv (fx- k 1)))))
+               (or (fx= pop 15) (fx= pop 70)))))))
+
+;; Extend a 2-inst anchor match `(j, j0)` backward via direct `vec-ref` comparison (zero suffix-list allocations!)
+;; up to 24 instructions, returning `(list k k0 sz)` of the longest valid suffix (`>= 10 B`) or `nil`.
+(def- xa-be-x64-mt-extend ((iv vec) (j i64) (j0 i64) (d i64) (min-k i64) (sz i64) allow-c epi-p seen-epi best)
+  (let ((k (fx- j d)) (k0 (fx- j0 d)))
+    (if (or (fx>= d 24) (fx< k min-k) (fx< k0 0) (fx>= j0 k))
+      best
+      (let* ((ik (vec-ref iv k)) (ik0 (vec-ref iv k0)) (op (car ik))
+             (ok (and (or (fx= d 0)
+                          (and (not (fx= op 7)) (not (fx= op 8)) (not (fx= op 21)) (not (fx= op 75))
+                               (xa-be-x64-mt-safe-op-p ik allow-c epi-p)))
+                      (equal (xa-be-x64-dtl-norm ik) (xa-be-x64-dtl-norm ik0)))))
+        (if (not ok)
+          best
+          (let* ((se1 (or seen-epi (equal ik '(1 4 5))))
+                 (sz1 (fx+ sz (xa-be-x64-mt-est-sz ik)))
+                 (elig (and (fx>= d 1) (fx>= sz1 10) (or (not epi-p) se1)
+                            (not (xa-be-x64-mt-split-bad-p iv k)) (not (xa-be-x64-mt-split-bad-p iv k0))))
+                 (best1 (if elig (list k k0 sz1) best)))
+            (xa-be-x64-mt-extend iv j j0 (fx+ d 1) min-k sz1 allow-c epi-p se1 best1)))))))
+
+;; Try up to 4 earlier anchors in `cands` for terminator `i`, picking the longest matching suffix `(list k k0 sz)`.
+(def- xa-be-x64-mt-try-cands ((iv vec) (i i64) cands (min-k i64) allow-c epi-p (rem i64) best)
+  (if (or (null cands) (fx<= rem 0))
+    best
+    (let* ((hit (xa-be-x64-mt-extend iv i (car cands) 0 min-k 0 allow-c epi-p nil nil))
+           (best1 (if (and (not (null hit)) (or (null best) (fx> (nth 2 hit) (nth 2 best)))) hit best)))
+      (xa-be-x64-mt-try-cands iv i (cdr cands) min-k allow-c epi-p (fx- rem 1) best1))))
+
+;; O(1)-per-terminator anchor scan: hash only the 2-inst terminator anchor `(norm(iv[i-1]) . norm(iv[i]))`; only on
+;; an actual anchor hit extend backward by direct `vec-ref` comparison (`-O1`/`-Os` only).
+(def- xa-be-x64-mt-scan ((iv vec) (i i64) (n i64) (min-k i64) allow-c allow-e fl-p pfx anc-m ins-lbl drop-m repl-m (nk i64))
+  (if (fx>= i n)
+    (list ins-lbl drop-m repl-m)
+    (let* ((ins (vec-ref iv i))
+           (tk (xa-be-x64-mt-term-kind iv i allow-e fl-p)))
+      (if (and (not (null tk)) (fx> i min-k))
+        (let* ((epi-p (eq tk 'epi))
+               (p1 (vec-ref iv (fx- i 1))) (op1 (car p1))
+               (p1-ok (and (not (fx= op1 7)) (not (fx= op1 8)) (not (fx= op1 21)) (not (fx= op1 75))
+                           (xa-be-x64-mt-safe-op-p p1 allow-c epi-p))))
+          (if (not p1-ok)
+            (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-c allow-e fl-p pfx anc-m ins-lbl drop-m repl-m nk)
+            (let* ((akey (cons (xa-be-x64-dtl-norm p1) (xa-be-x64-dtl-norm ins)))
+                   (cands (get anc-m akey))
+                   (hit (if (null cands) nil (xa-be-x64-mt-try-cands iv i cands min-k allow-c epi-p 4 nil))))
+              (if (not (null hit))
+                (let* ((k (nth 0 hit)) (k0 (nth 1 hit))
+                       (has-ex (and (fx> k0 0) (fx= (car (vec-ref iv (fx- k0 1))) 0)
+                                    (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
+                       (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
+                                   ((has ins-lbl k0) (get ins-lbl k0))
+                                   (t (cat pfx (str nk)))))
+                       (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
+                       (nk1 (if (or has-ex (has ins-lbl k0)) nk (fx+ nk 1)))
+                       (dm1 (xa-be-x64-dtl-mark-drop (fx+ k 1) i drop-m))
+                       (rm1 (put repl-m k (list 7 tlbl))))
+                  (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-c allow-e fl-p pfx anc-m il1 dm1 rm1 nk1))
+                (xa-be-x64-mt-scan iv (fx+ i 1) n (fx+ i 1) allow-c allow-e fl-p pfx
+                  (put anc-m akey (cons i cands)) ins-lbl drop-m repl-m nk)))))
+        (xa-be-x64-mt-scan iv (fx+ i 1) n (if (fx= (car ins) 0) (fx+ i 1) min-k) allow-c allow-e fl-p pfx anc-m ins-lbl drop-m repl-m nk)))))
+
+;; Public O(N) `-O1`/`-Os` pass: share unlabeled identical `2..24`-inst suffixes ending in local `jmp`, epilogue, or trap.
+(def xa-be-x64-merge-tails (ir fn-lbl)
+  (if (not (xa-be-x64-dtl-len-ge-p ir 40)) ir
+    (let* ((fl (xa-be-x64-mt-scan-flags ir 0 nil nil nil nil nil))
+           (allow-c (not (nth 0 fl)))
+           (allow-e (and (nth 2 fl) (not (nth 1 fl)) (not (nth 3 fl))))
+           (fl-p (and (not (nth 2 fl)) (not (nth 3 fl))))
+           (iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+           (pfx (cat ".Lmt_" (str fn-lbl) "_"))
+           (r (xa-be-x64-mt-scan iv 0 n 0 allow-c allow-e fl-p pfx (map) (map) (map) (map) 0)))
+      (if (fx= (map-len (nth 2 r)) 0) ir
+        (xa-be-x64-dtl-apply iv 0 n (map) (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
+
+
+;; Post-emit x86-64 MIR code-size diet sharing one `r11` CFG state across `pack-nil`, `shrink-tag-test`, and `hoist-imm`.
+;; Heavy size-diet passes run on `-O1`/`-Os` (`deep-p`), while `-O2` keeps fast stack-reload forwarding and cold/latch dedup.
+;; Skips `.Lmt_` label synthesis in `rt_*` runtime/template routines (`[0-9A-Za-z_]+` template label grammar).
+(def xa-be-x64-diet-post (ir deep-p sr-p r11s)
+  (let* ((ir3 (if deep-p
+                (let* ((r1 (xa-be-x64-shrink-tag-test-st ir sr-p r11s))
+                       (ir2a (xa-be-x64-fwd-stack-reload (car r1)))
+                       (ir2 (xa-be-x64-cse-imm-regs ir2a)))
+                  (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1))))
+                (xa-be-x64-fwd-stack-reload ir)))
+         (need-dt (and (pairp ir3) (fx= (car (car ir3)) 0) (xa-be-x64-dtl-len-ge-p ir3 40)
+                       (or deep-p (xa-be-x64-csb-has2-p ir3 nil nil 0))))
+         (safe-dt (and need-dt (not (xa-be-x64-dtl-unsafe-ir-p ir3))))
+         (fn-lbl (if safe-dt (nth 1 (car ir3)) nil))
+         (rt-fn-p (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
+         (ir4 (if (and deep-p safe-dt (not rt-fn-p)) (xa-be-x64-merge-tails ir3 fn-lbl) ir3)))
+    (if safe-dt (xa-be-x64-dedup-cold-stubs ir4) ir4)))
