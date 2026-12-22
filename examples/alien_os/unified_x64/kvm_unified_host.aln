@@ -15,6 +15,7 @@
   (import kvm_unified_vmm_exec :as vexec)
 
   (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  ;; raw syscall: returns 0/-1, errno NOT set
   (extern-c c-fstat "ku_fstat" ((fd i32) (st c-ptr)) -> i32)
   (extern-c c-close "close" ((fd i32)) -> i32)
   (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)

@@ -245,7 +245,7 @@ _Static_assert(sizeof(struct kcap_state) == 336 && offsetof(struct kcap_state, h
                "kcap_state ABI mismatch with capstone_kcap4/5_leaves.aln / x64_kcap3_emit.aln");
 
 /* Shared Capstone state & helpers exported by kcapstone.c for knetbroker.c. */
-extern volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
+extern volatile u32 permit_lock, prov_lock;
 extern struct kcap_state kcs;
 #define g_boot_id (kcs.boot_id)
 #define g_next_reply_tok (kcs.next_reply_tok)
@@ -271,7 +271,6 @@ int cap_mem_eq(const u8 *a, const u8 *b, u64 n);
 u16 cap_rd_u16(const u8 *p, u64 off);
 
 #ifdef CAPSTONE_W1_TESTS
-extern volatile int g_lifecycle_lock_owner;
 /* Wave-3 NetBroker & AlienFS test-only inspection and fault-injection entrypoints (emitted in
  * x64_kcap_test3.o strictly under CAPSTONE_W1_TESTS so release unified.elf has 0 test symbols). */
 void nb_test_nic_state(int *live, int *term, u64 *closed_gen);
@@ -280,7 +279,6 @@ void nb_test_saturate_pool(int busy);
 void nb_test_saturate_inflight(int hold);
 void nb_test_set_grant_concurrency(i64 mc, i64 ed);
 void nb_test_set_tx_owner_locked(i64 i, i64 d, u64 g, int a);
-void afs_test_cut1_pause_wait(void);
 u32 nb_test_in_flight(void);
 u32 nb_test_free_pool_slots(void);
 u32 nb_test_grant_live_conns(i64 gid);
