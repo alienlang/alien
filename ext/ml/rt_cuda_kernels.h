@@ -2465,6 +2465,9 @@ static inline bool rt_kernel_free_slot(RtState *st, int slot) {
     return true;
 }
 
+#define CK_ERR(c, ...) rt_op_errf(errcode, errbuf, errsz, (c), __VA_ARGS__)
+#define CK_FAIL(c, ...) (rt_op_errf(errcode, errbuf, errsz, (c), __VA_ARGS__), -1)
+
 static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                           uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
                           uint32_t dyn_smem_bytes,
@@ -2474,19 +2477,13 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
     if (!name || !name[0] || strlen(name) >= sizeof(st->kernels[0].name) ||
         bx == 0 || by == 0 || bz == 0 ||
         naliases < 0 || naliases > RT_MAX_ALIASES) {
-        if (errcode) strcpy(errcode, "ERR_INVALID");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid kernel_load args");
-        return -1;
+        return CK_FAIL("ERR_INVALID", "invalid kernel_load args");
     }
     if (!is_ptx && dyn_smem_bytes > 0u) {
-        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "DYN_SMEM opt-in requires a PTX kernel");
-        return -1;
+        return CK_FAIL("ERR_UNSUPPORTED", "DYN_SMEM opt-in requires a PTX kernel");
     }
     if (is_ptx && st->cu.is_capturing) {
-        if (errcode) strcpy(errcode, "ERR_CAPTURE");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cannot load PTX during capture");
-        return -1;
+        return CK_FAIL("ERR_CAPTURE", "cannot load PTX during capture");
     }
 
     RtSha256 code_ctx;
@@ -2513,9 +2510,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
      * Slot state is committed only after compilation/module load succeeds, so failed loads
      * never leak slot IDs. */
     if (st->kernel_count >= RT_MAX_KERNELS - 1) {
-        if (errcode) strcpy(errcode, "ERR_LIMIT");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "kernel table full");
-        return -1;
+        return CK_FAIL("ERR_LIMIT", "kernel table full");
     }
     bool from_stack = (st->kernel_free_top > 0);
     int slot = from_stack ? (int)st->kernel_free_stack[st->kernel_free_top - 1]
@@ -2524,9 +2519,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         /* Defensive self-heal if caller mutated st->kernels[] directly; never happens in normal flow. */
         rt_kernel_free_rebuild(st);
         if (st->kernel_count >= RT_MAX_KERNELS - 1) {
-            if (errcode) strcpy(errcode, "ERR_LIMIT");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "kernel table full");
-            return -1;
+            return CK_FAIL("ERR_LIMIT", "kernel table full");
         }
         from_stack = (st->kernel_free_top > 0);
         slot = from_stack ? (int)st->kernel_free_stack[st->kernel_free_top - 1]
@@ -2538,15 +2531,11 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 
     if (is_ptx) {
         if (!st->is_cuda || !st->cu.loaded) {
-            if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "PTX kernel requires CUDA");
-            return -1;
+            return CK_FAIL("ERR_NO_CUDA", "PTX kernel requires CUDA");
         }
         char *ptx_cstr = (char *)malloc(code_len + 1);
         if (!ptx_cstr) {
-            if (errcode) strcpy(errcode, "ERR_OOM");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "OOM copying PTX");
-            return -1;
+            return CK_FAIL("ERR_OOM", "OOM copying PTX");
         }
         if (code_len > 0) memcpy(ptx_cstr, code, code_len);
         ptx_cstr[code_len] = '\0';
@@ -2565,18 +2554,14 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx_cstr, 0, NULL, NULL);
         free(ptx_cstr);
         if (r != CUDA_SUCCESS) {
-            if (errcode) strcpy(errcode, "ERR_COMPILE");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx failed: %d", r);
-            return -1;
+            return CK_FAIL("ERR_COMPILE", "cuModuleLoadDataEx failed: %d", r);
         }
 
         CUfunction fn = NULL;
         r = st->cu.cuModuleGetFunction(&fn, mod, name);
         if (r != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
-            if (errcode) strcpy(errcode, "ERR_COMPILE");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed: %d", name, r);
-            return -1;
+            return CK_FAIL("ERR_COMPILE", "cuModuleGetFunction(%s) failed: %d", name, r);
         }
 
         k->cu_mod = mod;
@@ -2626,9 +2611,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
              memmem(code, code_len, "?\?=", 3) != NULL || /* trigraph for '#' under -std=c11 */
              memmem(code, code_len, "__asm", 5) != NULL ||
              memmem(code, code_len, "asm(", 4) != NULL)) {
-            if (errcode) strcpy(errcode, "ERR_COMPILE");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "forbidden token in C11 kernel source");
-            return -1;
+            return CK_FAIL("ERR_COMPILE", "forbidden token in C11 kernel source");
         }
 
         /* FMA is only for explicit fma/fmaf calls. Never contract ordinary
@@ -2652,9 +2635,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         if (n1 < 0 || (size_t)n1 >= sizeof(final_so) ||
             n2 < 0 || (size_t)n2 >= sizeof(final_sha) ||
             n3 < 0 || (size_t)n3 >= sizeof(lock_path)) {
-            if (errcode) strcpy(errcode, "ERR_COMPILE");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cache path too long");
-            return -1;
+            return CK_FAIL("ERR_COMPILE", "cache path too long");
         }
 
         int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
@@ -2667,9 +2648,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         }
         if (lock_fd < 0 || lock_rc != 0) {
             if (lock_fd >= 0) close(lock_fd);
-            if (errcode) strcpy(errcode, "ERR_COMPILE");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to lock kernel cache");
-            return -1;
+            return CK_FAIL("ERR_COMPILE", "failed to lock kernel cache");
         }
 
         if (!rt_verify_cached_so(final_so, final_sha)) {
@@ -2683,17 +2662,13 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                 ts_n < 0 || (size_t)ts_n >= sizeof(tmp_so) ||
                 th_n < 0 || (size_t)th_n >= sizeof(tmp_sha)) {
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "temp cache path too long");
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "temp cache path too long");
             }
 
             int fd = open(tmp_c, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd < 0) {
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "open(%.128s) failed: %.64s", tmp_c, strerror(errno));
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "open(%.128s) failed: %.64s", tmp_c, strerror(errno));
             }
             bool w_ok = rt_write_file_all(fd, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1) &&
                         (code_len == 0 || rt_write_file_all(fd, code, code_len));
@@ -2701,18 +2676,14 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             if (!w_ok) {
                 unlink(tmp_c);
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "write temp kernel C failed");
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "write temp kernel C failed");
             }
 
             pid_t child = fork();
             if (child < 0) {
                 unlink(tmp_c);
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "fork failed: %s", strerror(errno));
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "fork failed: %s", strerror(errno));
             }
             if (child == 0) {
                 char *const argv_gcc[] = {
@@ -2744,29 +2715,21 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
             if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
                 unlink(tmp_so);
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) {
-                    snprintf(errbuf, errsz, "C11 kernel compile failed (status=%d)", status);
-                }
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "C11 kernel compile failed (status=%d)", status);
             }
 
             char so_hex[65];
             if (!rt_sha256_file(tmp_so, so_hex)) {
                 unlink(tmp_so);
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "sha256 of compiled .so failed");
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "sha256 of compiled .so failed");
             }
 
             int sfd = open(tmp_sha, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (sfd < 0) {
                 unlink(tmp_so);
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "open(%.128s) failed", tmp_sha);
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "open(%.128s) failed", tmp_sha);
             }
             bool sw_ok = rt_write_file_all(sfd, so_hex, 64) && rt_write_file_all(sfd, "\n", 1);
             close(sfd);
@@ -2774,9 +2737,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                 unlink(tmp_so);
                 unlink(tmp_sha);
                 close(lock_fd);
-                if (errcode) strcpy(errcode, "ERR_COMPILE");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "failed to commit compiled kernel to cache");
-                return -1;
+                return CK_FAIL("ERR_COMPILE", "failed to commit compiled kernel to cache");
             }
         }
 
@@ -2795,9 +2756,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         void *sym = dlsym(h, "alien_kernel_block");
         if (!sym) {
             dlclose(h);
-            if (errcode) strcpy(errcode, "ERR_COMPILE");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dlsym(alien_kernel_block) failed");
-            return -1;
+            return CK_FAIL("ERR_COMPILE", "dlsym(alien_kernel_block) failed");
         }
         memcpy(&fn, &sym, sizeof(fn));
         k->dl_handle = h;
@@ -2900,49 +2859,29 @@ static bool rt_cuda_kernel_validate_smem(const RtState *st, const RtKernel *k, u
     if (out_needs_optin) *out_needs_optin = false;
     if (smem_bytes == 0u) return true;
     if (!k || !k->is_ptx) {
-        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dynamic smem=%u requires PTX kernel", smem_bytes);
-        return false;
+        return CK_ERR("ERR_UNSUPPORTED", "dynamic smem=%u requires PTX kernel", smem_bytes);
     }
     if (!st->is_cuda || !st->cu.loaded) {
-        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
-        return false;
+        return CK_ERR("ERR_NO_CUDA", "CUDA not initialized");
     }
     if (!k->static_smem_known) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) {
-            snprintf(errbuf, errsz, "cannot verify static shared memory size for dynamic SMEM opt-in");
-        }
-        return false;
+        return CK_ERR("ERR_CUDA", "cannot verify static shared memory size for dynamic SMEM opt-in");
     }
     uint32_t base_max = st->cu.max_smem_per_block > 0 ? (uint32_t)st->cu.max_smem_per_block : 49152u;
     uint32_t optin_max = st->cu.max_smem_per_block_optin > 0 ? (uint32_t)st->cu.max_smem_per_block_optin : base_max;
     if (optin_max < base_max) optin_max = base_max;
     uint64_t total_smem = (uint64_t)smem_bytes + (uint64_t)k->static_smem_bytes;
     if (total_smem > (uint64_t)optin_max || smem_bytes > (uint32_t)INT_MAX) {
-        if (errcode) strcpy(errcode, "ERR_BAD_ARG");
-        if (errbuf && errsz > 0) {
-            snprintf(errbuf, errsz, "dynamic smem=%u + static=%u exceeds device max optin=%u",
+        return CK_ERR("ERR_BAD_ARG", "dynamic smem=%u + static=%u exceeds device max optin=%u",
                      smem_bytes, k->static_smem_bytes, optin_max);
-        }
-        return false;
     }
     if (total_smem > (uint64_t)base_max && smem_bytes > k->configured_max_dyn_smem) {
         if (!st->cu.cuFuncSetAttribute) {
-            if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
-            if (errbuf && errsz > 0) {
-                snprintf(errbuf, errsz, "dynamic smem=%u exceeds %u and cuFuncSetAttribute unavailable",
+            return CK_ERR("ERR_UNSUPPORTED", "dynamic smem=%u exceeds %u and cuFuncSetAttribute unavailable",
                          smem_bytes, base_max);
-            }
-            return false;
         }
         if (st->cu.is_capturing) {
-            if (errcode) strcpy(errcode, "ERR_CAPTURE");
-            if (errbuf && errsz > 0) {
-                snprintf(errbuf, errsz, "dynamic smem=%u must be configured before CUDA Graph capture", smem_bytes);
-            }
-            return false;
+            return CK_ERR("ERR_CAPTURE", "dynamic smem=%u must be configured before CUDA Graph capture", smem_bytes);
         }
         if (out_needs_optin) *out_needs_optin = true;
     }
@@ -2961,12 +2900,8 @@ static bool rt_cuda_kernel_prepare_smem(RtState *st, RtKernel *k, uint32_t smem_
         CUresult r = st->cu.cuFuncSetAttribute(k->cu_fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                                (int)smem_bytes);
         if (r != CUDA_SUCCESS) {
-            if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
-            if (errbuf && errsz > 0) {
-                snprintf(errbuf, errsz, "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=%u) failed: %d",
+            return CK_ERR("ERR_UNSUPPORTED", "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES=%u) failed: %d",
                          smem_bytes, r);
-            }
-            return false;
         }
         (void)st->cu.cuFuncSetAttribute(k->cu_fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
         k->configured_max_dyn_smem = smem_bytes;
@@ -2986,22 +2921,16 @@ static bool rt_kernel_launch(RtState *st, int kid,
     if (submitted) *submitted = false;
 
     if (kid <= 0 || kid >= RT_MAX_KERNELS || !st->kernels[kid].in_use) {
-        if (errcode) strcpy(errcode, "ERR_INVALID");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid kernel id %d", kid);
-        return false;
+        return CK_ERR("ERR_INVALID", "invalid kernel id %d", kid);
     }
 
     RtKernel *k = &st->kernels[kid];
     if (gx == 0 || gy == 0 || gz == 0 || bx != k->bx || by != k->by || bz != k->bz) {
-        if (errcode) strcpy(errcode, "ERR_INVALID");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid grid/block dimensions");
-        return false;
+        return CK_ERR("ERR_INVALID", "invalid grid/block dimensions");
     }
 
     if (nargs < 0 || nargs > RT_MAX_KERNEL_ARGS || (nargs > 0 && !args)) {
-        if (errcode) strcpy(errcode, "ERR_INVALID");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid nargs");
-        return false;
+        return CK_ERR("ERR_INVALID", "invalid nargs");
     }
 
     /* The kernel reads exactly its declared parameters: a C11 kernel one
@@ -3009,22 +2938,14 @@ static bool rt_kernel_launch(RtState *st, int kid,
      * flag in checked mode. Supplying fewer would make it (or the driver) read
      * arguments that were never provided. */
     if (!k->is_ptx && k->cpu_nargs >= 0 && nargs != k->cpu_nargs) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) {
-            snprintf(errbuf, errsz, "kernel %s takes %d args, launch supplied %d", k->name, k->cpu_nargs, nargs);
-        }
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "kernel %s takes %d args, launch supplied %d", k->name, k->cpu_nargs, nargs);
     }
     if (k->is_ptx && k->ptx_nparams >= 0) {
         int supplied = checked ? 1 : 0;
         for (int i = 0; i < nargs; ++i) supplied += (args[i].kind == 1 || args[i].kind == 2) ? 2 : 1;
         if (supplied != k->ptx_nparams) {
-            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-            if (errbuf && errsz > 0) {
-                snprintf(errbuf, errsz, "kernel %s declares %d PTX params, launch supplied %d%s",
+            return CK_ERR("ERR_INVALID_ARG", "kernel %s declares %d PTX params, launch supplied %d%s",
                          k->name, k->ptx_nparams, supplied, checked ? " (checked)" : " (unchecked)");
-            }
-            return false;
         }
     }
 
@@ -3037,21 +2958,13 @@ static bool rt_kernel_launch(RtState *st, int kid,
             if (args[i].kind == 1 || args[i].kind == 2) {
                 const RtSlot *sp = arg_slot_ptrs[i];
                 if (!sp || !sp->in_use) {
-                    if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-                    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid slice slot for arg %d", i);
-                    return false;
+                    return CK_ERR("ERR_INVALID_ARG", "invalid slice slot for arg %d", i);
                 }
                 if (sp->is_cuda != k->is_ptx) {
-                    if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-                    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "backend mismatch between kernel and arg %d", i);
-                    return false;
+                    return CK_ERR("ERR_INVALID_ARG", "backend mismatch between kernel and arg %d", i);
                 }
                 if (args[i].kind == 2 && rt_slot_is_readonly(sp)) {
-                    if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-                    if (errbuf && errsz > 0) {
-                        snprintf(errbuf, errsz, "cannot pass read-only mmap slot as writable slice (arg %d)", i);
-                    }
-                    return false;
+                    return CK_ERR("ERR_INVALID_ARG", "cannot pass read-only mmap slot as writable slice (arg %d)", i);
                 }
             }
         }
@@ -3066,14 +2979,11 @@ static bool rt_kernel_launch(RtState *st, int kid,
             for (int j = i + 1; j < nargs; ++j) {
                 const RtSlot *sj = (args[j].kind == 1 || args[j].kind == 2) ? arg_slot_ptrs[j] : NULL;
                 if (!sj) continue;
-                bool same = si == sj;
-                if (!same && si->is_cuda == sj->is_cuda && si->nbytes > 0 && sj->nbytes > 0)
-                    same = si->is_cuda ? (si->dev_ptr != 0 && si->dev_ptr == sj->dev_ptr)
-                                       : (si->host_ptr != NULL && si->host_ptr == sj->host_ptr);
-                if (!same) continue;
+                if (!rt_slots_overlap(si, sj)) continue;
                 if (args[i].kind != 2 && args[j].kind != 2) continue;
+                bool exact = (si == sj) || (si->is_cuda ? (si->dev_ptr == sj->dev_ptr) : (si->host_ptr == sj->host_ptr));
                 bool allowed = false;
-                for (int a = 0; a < k->naliases; ++a) {
+                for (int a = 0; exact && a < k->naliases; ++a) {
                     if ((k->aliases[a].ro_idx == i && k->aliases[a].mut_idx == j &&
                          args[i].kind == 1 && args[j].kind == 2) ||
                         (k->aliases[a].ro_idx == j && k->aliases[a].mut_idx == i &&
@@ -3083,11 +2993,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
                     }
                 }
                 if (!allowed) {
-                    if (errcode) strcpy(errcode, "ERR_ALIAS_VIOLATION");
-                    if (errbuf && errsz > 0) {
-                        snprintf(errbuf, errsz, "aliasing violation between args %d and %d", i, j);
-                    }
-                    return false;
+                    return CK_ERR("ERR_ALIAS_VIOLATION", "aliasing violation between args %d and %d", i, j);
                 }
             }
         }
@@ -3095,9 +3001,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
 
     if (k->is_ptx) {
         if (!st->is_cuda || !st->cu.loaded) {
-            if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
-            return false;
+            return CK_ERR("ERR_NO_CUDA", "CUDA not initialized");
         }
         if (dyn_smem_bytes > 0u &&
             !rt_cuda_kernel_prepare_smem(st, k, dyn_smem_bytes, errcode, errbuf, errsz)) {
@@ -3128,9 +3032,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
         size_t err_alloc = 0;
         if (checked && st->cu.is_capturing) {
             /* A checked launch synchronizes and reads back its error flag. */
-            if (errcode) strcpy(errcode, "ERR_CAPTURE");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "checked kernel launches cannot be CUDA-Graph captured");
-            return false;
+            return CK_ERR("ERR_CAPTURE", "checked kernel launches cannot be CUDA-Graph captured");
         }
         /* CR5-W1: a generated axis sum whose launch is proven equivalent runs block-tiled. */
         bool colred_ok = false;
@@ -3177,9 +3079,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
     }
 
     if (dyn_smem_bytes > 0u) {
-        if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "dynamic smem=%u requires PTX kernel", dyn_smem_bytes);
-        return false;
+        return CK_ERR("ERR_UNSUPPORTED", "dynamic smem=%u requires PTX kernel", dyn_smem_bytes);
     }
 
     _Atomic uint32_t err_flag = 0;
@@ -3187,9 +3087,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
     if (__builtin_mul_overflow((uint64_t)gx, (uint64_t)gy, &gxy) ||
         __builtin_mul_overflow(gxy, (uint64_t)gz, &total) ||
         total == 0 || total > (1ULL << 28)) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "grid block count overflow or exceeds limit");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "grid block count overflow or exceeds limit");
     }
 
     uint64_t bdim = (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
@@ -3293,21 +3191,15 @@ static inline unsigned int rt_cuda_grid_1d_capped(uint64_t work_items, unsigned 
 static bool rt_cuda_ensure_half_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.half_mod) return true;
     if (!st->is_cuda || !st->cu.loaded) {
-        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
-        return false;
+        return CK_ERR("ERR_NO_CUDA", "CUDA not initialized");
     }
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "half_ops: built without generated PTX overlay");
-    return false;
+    return CK_ERR("ERR_NO_CUDA", "half_ops: built without generated PTX overlay");
 #else
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_HALF_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !mod) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(half_ops) failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "cuModuleLoadDataEx(half_ops) failed: %d", r);
     }
     bool ok = true;
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f32_to_bf16, mod, "alien_f32_to_bf16") == CUDA_SUCCESS);
@@ -3327,9 +3219,7 @@ static bool rt_cuda_ensure_half_mod(RtState *st, char *errcode, char *errbuf, si
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_fill_rand_u32,  mod, "alien_fill_rand_u32")  == CUDA_SUCCESS);
     if (!ok) {
         st->cu.cuModuleUnload(mod);
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(half_ops) failed");
-        return false;
+        return CK_ERR("ERR_CUDA", "cuModuleGetFunction(half_ops) failed");
     }
     st->cu.half_mod = mod;
     return true;
@@ -3366,9 +3256,7 @@ static bool rt_cuda_half_legacy_launch(RtState *st, RtDtype sdt, RtDtype ddt, CU
     unsigned int vec_shift = 0u;
     if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
     if (!rt_cuda_half_legacy_fn(st, sdt, ddt, &fn, &vec_shift) || !fn) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA half cast dtypes");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA half cast dtypes");
     }
     void *params[3] = { &in_p, &out_p, &n };
     unsigned int bx = 256u;
@@ -3377,9 +3265,7 @@ static bool rt_cuda_half_legacy_launch(RtState *st, RtDtype sdt, RtDtype ddt, CU
     unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half cast launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA half cast launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3388,16 +3274,12 @@ static bool rt_cuda_half_legacy_launch(RtState *st, RtDtype sdt, RtDtype ddt, CU
 static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, const RtSlot *src,
                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!src || !src->is_cuda) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half cast requires CUDA slot");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA half cast requires CUDA slot");
     }
     CUfunction fn = NULL;
     unsigned int vec_shift = 0u;
     if (!rt_cuda_half_legacy_fn(st, src->dtype, dst_dt, &fn, &vec_shift)) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA half cast dtypes");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA half cast dtypes");
     }
     int out_slot = rt_alloc_slot(st, dst_dt, src->numel, out_h, errbuf, errsz);
     if (out_slot < 0) {
@@ -3455,36 +3337,26 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
                                       int64_t out_numel, int64_t out_off, const int64_t *out_st,
                                       uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!src || !src->is_cuda || (src->dtype != DT_BF16 && src->dtype != DT_F16)) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half copy_strided requires bf16/f16 CUDA slot");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA half copy_strided requires bf16/f16 CUDA slot");
     }
     if (rank < 1 || rank > 8 || out_numel < 0) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA half copy_strided rank/numel");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "bad CUDA half copy_strided rank/numel");
     }
     int64_t iter_n = 1;
     int64_t dims[8] = {0}, ist[8] = {0}, ost[8] = {0};
     for (int d = 0; d < rank; ++d) {
         if (shape[d] < 0) {
-            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "negative dim in copy_strided");
-            return false;
+            return CK_ERR("ERR_INVALID_ARG", "negative dim in copy_strided");
         }
         dims[d] = shape[d];
         ist[d] = in_st[d];
         ost[d] = out_st[d];
         if (__builtin_mul_overflow(iter_n, shape[d], &iter_n)) {
-            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided numel overflow");
-            return false;
+            return CK_ERR("ERR_INVALID_ARG", "copy_strided numel overflow");
         }
     }
     if (iter_n > out_numel) {
-        if (errcode) strcpy(errcode, "ERR_BOUNDS");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided shape exceeds out_numel");
-        return false;
+        return CK_ERR("ERR_BOUNDS", "copy_strided shape exceeds out_numel");
     }
     /* Validate min/max index bounds against src->numel and out_numel before launching. */
     if (iter_n > 0) {
@@ -3500,17 +3372,13 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
                     (do_ < 0 ? __builtin_add_overflow(out_min, do_, &out_min)
                              : __builtin_add_overflow(out_max, do_, &out_max))) {
 
-                    if (errcode) strcpy(errcode, "ERR_BOUNDS");
-                    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided stride overflow");
-                    return false;
+                    return CK_ERR("ERR_BOUNDS", "copy_strided stride overflow");
                 }
             }
         }
         if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= out_numel) {
 
-            if (errcode) strcpy(errcode, "ERR_BOUNDS");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "copy_strided index out of bounds");
-            return false;
+            return CK_ERR("ERR_BOUNDS", "copy_strided index out of bounds");
         }
     }
     if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
@@ -3571,9 +3439,7 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA half copy_strided launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA half copy_strided launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3588,21 +3454,15 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
 static bool rt_cuda_ensure_vec_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.vec_mod) return true;
     if (!st->is_cuda || !st->cu.loaded) {
-        if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA not initialized");
-        return false;
+        return CK_ERR("ERR_NO_CUDA", "CUDA not initialized");
     }
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    if (errcode) strcpy(errcode, "ERR_NO_CUDA");
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "vec_ops: built without generated PTX overlay");
-    return false;
+    return CK_ERR("ERR_NO_CUDA", "vec_ops: built without generated PTX overlay");
 #else
     CUmodule mod = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_VEC_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !mod) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(vec_ops) failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "cuModuleLoadDataEx(vec_ops) failed: %d", r);
     }
     bool ok = true;
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_add_f32,       mod, "alien_vec_add_f32") == CUDA_SUCCESS);
@@ -3623,9 +3483,7 @@ static bool rt_cuda_ensure_vec_mod(RtState *st, char *errcode, char *errbuf, siz
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_vec_softmax_row_f32, mod, "alien_vec_softmax_row_f32") == CUDA_SUCCESS);
     if (!ok) {
         st->cu.cuModuleUnload(mod);
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(vec_ops) failed");
-        return false;
+        return CK_ERR("ERR_CUDA", "cuModuleGetFunction(vec_ops) failed");
     }
     st->cu.vec_mod = mod;
     return true;
@@ -3636,9 +3494,7 @@ static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
                             uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !a || !b || !a->is_cuda || !b->is_cuda ||
         a->dtype != DT_F32 || b->dtype != DT_F32 || a->numel != b->numel) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BIN requires matching f32 CUDA slots");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA_VEC_BIN requires matching f32 CUDA slots");
     }
     if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
     CUfunction fn = NULL;
@@ -3650,9 +3506,7 @@ static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
     else if (strcmp(op, "max") == 0) fn = st->cu.fn_vec_max_f32;
     /* CR3-W2 end */
     else {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA_VEC_BIN op");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA_VEC_BIN op");
     }
     int out_slot = rt_alloc_slot_ex(st, DT_F32, a->numel, false, out_h, errbuf, errsz);
     if (out_slot < 0) {
@@ -3671,9 +3525,7 @@ static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BIN launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA_VEC_BIN launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3685,9 +3537,7 @@ static bool rt_cuda_vec_bcast(RtState *st, const char *op, int32_t mode, int32_t
     if (!st->is_cuda || !a || !b || !a->is_cuda || !b->is_cuda ||
         a->dtype != DT_F32 || b->dtype != DT_F32 ||
         mode < 0 || mode > 2 || (swap != 0 && swap != 1) || rows < 0 || cols < 0) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_VEC_BCAST args");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "bad CUDA_VEC_BCAST args");
     }
     int32_t op_code = -1;
     if (strcmp(op, "add") == 0) op_code = 0;
@@ -3695,18 +3545,14 @@ static bool rt_cuda_vec_bcast(RtState *st, const char *op, int32_t mode, int32_t
     else if (strcmp(op, "mul") == 0) op_code = 2;
     else if (strcmp(op, "div") == 0) op_code = 3;
     else {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA_VEC_BCAST op");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA_VEC_BCAST op");
     }
     int64_t total = 0;
     if (__builtin_mul_overflow(rows, cols, &total) || a->numel != total ||
         (mode == 0 && b->numel != 1) ||
         (mode == 1 && b->numel != rows) ||
         (mode == 2 && b->numel != cols)) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BCAST shape mismatch");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA_VEC_BCAST shape mismatch");
     }
     if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
     int out_slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
@@ -3729,9 +3575,7 @@ static bool rt_cuda_vec_bcast(RtState *st, const char *op, int32_t mode, int32_t
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_BCAST launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA_VEC_BCAST launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3740,9 +3584,7 @@ static bool rt_cuda_vec_bcast(RtState *st, const char *op, int32_t mode, int32_t
 static bool rt_cuda_vec_unary(RtState *st, const char *op, RtSlot *in,
                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !in || !in->is_cuda || in->dtype != DT_F32) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_UNARY requires f32 CUDA slot");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA_VEC_UNARY requires f32 CUDA slot");
     }
     if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
     CUfunction fn = NULL;
@@ -3750,9 +3592,7 @@ static bool rt_cuda_vec_unary(RtState *st, const char *op, RtSlot *in,
     else if (strcmp(op, "silu") == 0) fn = st->cu.fn_vec_silu_f32;
     else if (strcmp(op, "rsqrt") == 0) fn = st->cu.fn_vec_rsqrt_f32;
     else {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "unsupported CUDA_VEC_UNARY op");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA_VEC_UNARY op");
     }
     int out_slot = rt_alloc_slot_ex(st, DT_F32, in->numel, false, out_h, errbuf, errsz);
     if (out_slot < 0) {
@@ -3771,9 +3611,7 @@ static bool rt_cuda_vec_unary(RtState *st, const char *op, RtSlot *in,
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_VEC_UNARY launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA_VEC_UNARY launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3782,15 +3620,11 @@ static bool rt_cuda_vec_unary(RtState *st, const char *op, RtSlot *in,
 static bool rt_cuda_vec_tril_mask(RtState *st, int64_t s,
                                   uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || s < 0) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_TRIL_MASK args");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "bad CUDA_TRIL_MASK args");
     }
     int64_t n2 = 0;
     if (__builtin_mul_overflow(s, s, &n2)) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_TRIL_MASK overflow");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA_TRIL_MASK overflow");
     }
     if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
     int out_slot = rt_alloc_slot_ex(st, DT_F32, n2, false, out_h, errbuf, errsz);
@@ -3811,9 +3645,7 @@ static bool rt_cuda_vec_tril_mask(RtState *st, int64_t s,
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_TRIL_MASK launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA_TRIL_MASK launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3828,25 +3660,19 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
         dst->is_mmap || rt_slot_is_readonly(dst) ||
         src->dtype != DT_F32 || dst->dtype != DT_F32 ||
         rank < 1 || rank > 8 || in_st[rank - 1] != 1 || out_st[rank - 1] != 1) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_COPY_STRIDED_F32 args");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "bad CUDA_COPY_STRIDED_F32 args");
     }
     int64_t iter_n = 1;
     int64_t dims[8] = {0}, ist[8] = {0}, ost[8] = {0};
     for (int d = 0; d < rank; ++d) {
         if (shape[d] < 0) {
-            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "negative dim in CUDA_COPY_STRIDED_F32");
-            return false;
+            return CK_ERR("ERR_INVALID_ARG", "negative dim in CUDA_COPY_STRIDED_F32");
         }
         dims[d] = shape[d];
         ist[d] = in_st[d];
         ost[d] = out_st[d];
         if (__builtin_mul_overflow(iter_n, shape[d], &iter_n)) {
-            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 overflow");
-            return false;
+            return CK_ERR("ERR_INVALID_ARG", "CUDA_COPY_STRIDED_F32 overflow");
         }
     }
     if (iter_n == 0) return true;
@@ -3861,16 +3687,12 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
                 __builtin_mul_overflow(span, ost[d], &do_) ||
                 (di < 0 ? __builtin_add_overflow(in_min, di, &in_min) : __builtin_add_overflow(in_max, di, &in_max)) ||
                 (do_ < 0 ? __builtin_add_overflow(out_min, do_, &out_min) : __builtin_add_overflow(out_max, do_, &out_max))) {
-                if (errcode) strcpy(errcode, "ERR_BOUNDS");
-                if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 stride overflow");
-                return false;
+                return CK_ERR("ERR_BOUNDS", "CUDA_COPY_STRIDED_F32 stride overflow");
             }
         }
     }
     if (in_min < 0 || in_max >= src->numel || out_min < 0 || out_max >= dst->numel) {
-        if (errcode) strcpy(errcode, "ERR_BOUNDS");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 index out of bounds");
-        return false;
+        return CK_ERR("ERR_BOUNDS", "CUDA_COPY_STRIDED_F32 index out of bounds");
     }
 
     int64_t inner = dims[rank - 1];
@@ -3897,9 +3719,7 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
             src->dev_ptr + (CUdeviceptr)((size_t)in_off * 4u),
             (size_t)inner * 4u, st->cu.stream);
         if (cr != CUDA_SUCCESS) {
-            if (errcode) strcpy(errcode, "ERR_CUDA");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 D2D failed: %d", cr);
-            return false;
+            return CK_ERR("ERR_CUDA", "CUDA_COPY_STRIDED_F32 D2D failed: %d", cr);
         }
         return true;
     }
@@ -3946,9 +3766,7 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
                                   32u, 8u, 1u, 0, st->cu.stream, params, NULL);
     }
     if (r != CUDA_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_COPY_STRIDED_F32 launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA_COPY_STRIDED_F32 launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3957,15 +3775,11 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
 static bool rt_cuda_vec_softmax_row(RtState *st, RtSlot *in, int64_t rows, int64_t cols,
                                     uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !in || !in->is_cuda || in->dtype != DT_F32 || rows < 0 || cols <= 0) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_SOFTMAX_ROW_F32 args");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "bad CUDA_SOFTMAX_ROW_F32 args");
     }
     int64_t total = 0;
     if (__builtin_mul_overflow(rows, cols, &total) || in->numel != total) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_SOFTMAX_ROW_F32 shape mismatch");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA_SOFTMAX_ROW_F32 shape mismatch");
     }
     if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
     int out_slot = rt_alloc_slot_ex(st, DT_F32, total, false, out_h, errbuf, errsz);
@@ -3984,9 +3798,7 @@ static bool rt_cuda_vec_softmax_row(RtState *st, RtSlot *in, int64_t rows, int64
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_SOFTMAX_ROW_F32 launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA_SOFTMAX_ROW_F32 launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
@@ -3996,23 +3808,17 @@ static bool rt_cuda_vec_reduce_row(RtState *st, const char *op, RtSlot *in,
                                    int64_t rows, int64_t cols,
                                    uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_cuda || !in || !in->is_cuda || in->dtype != DT_F32 || rows < 0 || cols < 128) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "bad CUDA_REDUCE_ROW_F32 args");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "bad CUDA_REDUCE_ROW_F32 args");
     }
     int32_t is_max = -1;
     if (strcmp(op, "sum") == 0) is_max = 0;
     else if (strcmp(op, "max") == 0) is_max = 1;
     else {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 expects sum or max");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA_REDUCE_ROW_F32 expects sum or max");
     }
     int64_t total = 0;
     if (__builtin_mul_overflow(rows, cols, &total) || in->numel < total) {
-        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 shape mismatch");
-        return false;
+        return CK_ERR("ERR_INVALID_ARG", "CUDA_REDUCE_ROW_F32 shape mismatch");
     }
     if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
     int out_slot = rt_alloc_slot_ex(st, DT_F32, rows, false, out_h, errbuf, errsz);
@@ -4031,12 +3837,12 @@ static bool rt_cuda_vec_reduce_row(RtState *st, const char *op, RtSlot *in,
     if (r != CUDA_SUCCESS) {
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "CUDA_REDUCE_ROW_F32 launch failed: %d", r);
-        return false;
+        return CK_ERR("ERR_CUDA", "CUDA_REDUCE_ROW_F32 launch failed: %d", r);
     }
     st->cuda_launches++;
     return true;
 }
 
+#undef CK_ERR
+#undef CK_FAIL
 #endif /* ALIEN_ML_RT_CUDA_KERNELS_H */
