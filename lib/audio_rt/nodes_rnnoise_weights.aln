@@ -16,6 +16,7 @@
     rnnoise-const-regions rnnoise-const-inits)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
@@ -63,10 +64,6 @@
              (b3 (b64-byte-at s (fx+ p 3)))
              (u (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
         (b64->vi-words s (fx+ wi 1) nwords (cons (ev/VI (ev/wrap32 u)) acc)))))
-
-  ;; Convert i64 list into `ev/Val` i32 list.
-  (def- vi-list ((xs (list i64)) (acc (list ev/Val))) -> (list ev/Val)
-    (if (null xs) (reverse acc) (vi-list (cdr xs) (cons (ev/VI (car xs)) acc))))
 
   ;; Base64 chunk 1/13 of verbatim RNNoise v0.1.1 `int8` parameters (`87,508 B` packed).
   (def- wpk-b64-00 () -> str
@@ -1309,15 +1306,15 @@
 
   ;; 21 Opus/ERB segment widths (`eband48k[i+1] - eband48k[i]`, sum = `400` bins) for `rn_eb_nw`.
   (def rnnoise-eband-widths-vals () -> (list ev/Val)
-    (vi-list (list 4 4 4 4 4 4 4 4 8 8 8 8 16 16 16 24 24 32 48 72 88) nil))
+    (fc/vi-list (list 4 4 4 4 4 4 4 4 8 8 8 8 16 16 16 24 24 32 48 72 88) nil))
 
   ;; Sub-harmonic `second_check[2..15]` multipliers (`pitch.c:422`) for `remove_doubling`.
   (def rnnoise-subharm-mult-vals () -> (list ev/Val)
-    (vi-list (list 3 2 3 2 5 2 3 2 3 2 5 2 3 2) nil))
+    (fc/vi-list (list 3 2 3 2 5 2 3 2 3 2 5 2 3 2) nil))
 
   ;; Sub-harmonic continuity thresholds `5 * k^2` for `k = 2..15` (`pitch.c:484`).
   (def rnnoise-subharm-thr-vals () -> (list ev/Val)
-    (vi-list (list 20 45 80 125 180 245 320 405 500 605 720 845 980 1125) nil))
+    (fc/vi-list (list 20 45 80 125 180 245 320 405 500 605 720 845 980 1125) nil))
 
   ;; Compact `KConst` region declarations for RNNoise (`rn_wpk` 87.5 KB + tiny window/LUT/qcos tables).
   (def rnnoise-const-regions () -> (list ir/Region)

@@ -32,16 +32,66 @@
 (def- rd-u32 ((bs str) (off i64)) -> i64
   (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
 
-;; Verify ELF64 relocatable object magic, e_machine, and zero undefined symbols via `nm -u`.
-(def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!io !fs-ro !exec)
+;; Return true iff every `adsp_s_` symbol in `readelf -sW` carries `HIDDEN` visibility with exact counts (39 total, 23 CLAP).
+(def- elf-syms-hidden-p ((lines (list str)) (seen i64) (clap i64)) -> bool
+  (cond
+    ((null lines) (and (fx= seen 39) (fx= clap 23)))
+    ((s/contains (car lines) "adsp_s_")
+     (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
+       (elf-syms-hidden-p (cdr lines) (fx+ seen 1)
+                          (if (s/contains (car lines) "adsp_s_clap_") (fx+ clap 1) clap))
+       nil))
+    (t (elf-syms-hidden-p (cdr lines) seen clap))))
+
+;; Verify ELF64 relocatable object magic, e_machine, STV_HIDDEN on exact 39/23 adsp_s_* symbols, and 0 UND via `nm -u`.
+(def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str)) (re (? str))) -> i64 (!io !fs-ro !exec)
   (let ((bs (read-file obj)))
     (cond
       ((fx< (len bs) 64) -1)
       ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
       ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
-      ((null nm) 1)
-      (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
-           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+      (t
+       (let ((re-res (if (null re)
+                       1
+                       (let ((rs (sh/exec-cmd (list re "-sW" obj) "")))
+                         (if (and (fx= (at rs 0) 0) (elf-syms-hidden-p (s/split-lines (at rs 1)) 0 0)) 0 -1))))
+             (nm-res (if (null nm)
+                       1
+                       (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+                         (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))
+         (if (or (fx< re-res 0) (fx< nm-res 0)) -1 (fx+ re-res nm-res)))))))
+
+;; Return true iff `bs` starting at byte offset `off` begins with ASCII prefix `pat`.
+(def- bytes-prefix-at-p ((bs str) (off i64) (pat str)) -> bool
+  (and (fx>= off 0) (fx<= (fx+ off (len pat)) (len bs)) (equal (sub bs off (fx+ off (len pat))) pat)))
+
+;; Check all `nlist_64` entries in Mach-O64 LC_SYMTAB: every defined external symbol (N_SECT|N_EXT) must set N_PEXT (0x10)
+;; with exact counts (39 total `_adsp_s_*`, 23 `_adsp_s_clap_*`).
+(def- macho-nlist-pext-p ((bs str) (off i64) (left i64) (stroff i64) (seen i64) (clap i64)) -> bool
+  (cond
+    ((fx<= left 0) (and (fx= seen 39) (fx= clap 23)))
+    ((fx> (fx+ off 16) (len bs)) nil)
+    (t (let ((nt (byte bs (fx+ off 4)))
+             (soff (fx+ stroff (rd-u32 bs off))))
+         (if (fx= (fxand nt 15) 15)
+           (if (fx= (fxand nt 16) 16)
+             (macho-nlist-pext-p bs (fx+ off 16) (fx- left 1) stroff
+                                 (if (bytes-prefix-at-p bs soff "_adsp_s_") (fx+ seen 1) seen)
+                                 (if (bytes-prefix-at-p bs soff "_adsp_s_clap_") (fx+ clap 1) clap))
+             nil)
+           (macho-nlist-pext-p bs (fx+ off 16) (fx- left 1) stroff seen clap))))))
+
+;; Walk Mach-O64 load commands checking LC_SYMTAB `nlist_64` entries for N_PEXT (0x10) on exact 39/23 defined symbols.
+(def- macho-symtab-pext-p ((bs str) (off i64) (left i64)) -> bool
+  (cond
+    ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) nil)
+    (t (let ((cmd (rd-u32 bs off))
+             (sz (rd-u32 bs (fx+ off 4))))
+         (cond
+           ((fx< sz 8) nil)
+           ((and (fx= cmd 2) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+            (macho-nlist-pext-p bs (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12)) (rd-u32 bs (fx+ off 16)) 0 0))
+           (t (macho-symtab-pext-p bs (fx+ off sz) (fx- left 1))))))))
 
 ;; Walk Mach-O64 load commands checking LC_BUILD_VERSION platform and minos.
 (def- find-build-ver ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)) -> bool
@@ -55,13 +105,14 @@
             (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos)))
            (t (find-build-ver bs (fx+ off sz) (fx- left 1) want-plat want-minos)))))))
 
-;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, and 0 UND via `llvm-nm -u` (returns 0 ok, 1 skip, -1 fail).
+;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, N_PEXT (0x10), and 0 UND via `llvm-nm -u` (returns 0 ok, 1 skip, -1 fail).
 (def- verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
   (let ((bs (read-file obj)))
     (cond
       ((or (fx< (len bs) 32)
            (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228)
-                     (fx= (rd-u32 bs 12) 1) (find-build-ver bs 32 (rd-u32 bs 16) want-plat want-minos))))
+                     (fx= (rd-u32 bs 12) 1) (find-build-ver bs 32 (rd-u32 bs 16) want-plat want-minos)
+                     (macho-symtab-pext-p bs 32 (rd-u32 bs 16)))))
        -1)
       ((null lnm) 1)
       (t
@@ -69,7 +120,7 @@
          (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
 
 ;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count (>= 0).
-(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str))
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str)) (re (? str))
                         (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     skips
@@ -77,15 +128,15 @@
            (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
            (obj (sh/path-join wd (cat "adsp_leaf_" tgt ".o")))
            (hargs (if emit-h (list "--emit-header" hdr) nil))
-           (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
            (vr (if (fx= (at rc 0) 0)
-                 (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm))
+                 (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm re))
                  -1)))
       (if (fx< vr 0)
         (progn (print-err (cat "[FAIL] native_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
-        (run-target-specs alien src wd hdr nm lnm (cdr xs) nil (fx+ skips vr))))))
+        (run-target-specs alien src wd hdr nm lnm re (cdr xs) nil (fx+ skips vr))))))
 
 ;; Return true iff `text` contains register name `reg` not preceded or followed by an identifier/hex char.
 (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
@@ -138,17 +189,178 @@
                     (progn (print "[SKIP] native_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))))
     (if (or (fx< x64-r 0) (fx< a64-r 0)) -1 (fx+ x64-r a64-r))))
 
+;; Extract `static const double adsp_au_midi_hz[128] = { ... };` verbatim from `ext/audio_rt/apple/adsp_auv3_render_c.c`
+;; so the C test pins all 128 AUv3 table entries bit-for-bit against `adsp_s_clap_midi_hz_bits`.
+(def- extract-au-midi-table ((root str)) -> str (!fs-ro)
+  (let* ((txt (read-file (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")))
+         (start (string-find txt "static const double adsp_au_midi_hz[128] = {" 0))
+         (end (if (fx>= start 0) (string-find txt "};" start) -1)))
+    (if (and (fx>= start 0) (fx> end start))
+      (cat (sub txt start (fx+ end 2)) "\n")
+      "")))
+
+;; Emit exact 0.5-ULP 128-entry MIDI Hz golden table + live AUv3 `adsp_au_midi_hz[128]` bit-for-bit parity check.
+(def- midi-golden-c ((au-tbl str)) -> str
+  (cat
+    au-tbl
+    "static int test_midi_golden_128(void) {\n"
+    "  static const uint64_t b12[12] = {\n"
+    "    0x40205a0250c2b956ull, 0x402152ec0e758e6full, 0x40225aa2e3af0b21ull, 0x4023720820155764ull,\n"
+    "    0x40249a0a791e127bull, 0x4025d3a6d600cabcull, 0x40271fe927ca0de9ull, 0x40287fed4e47adffull,\n"
+    "    0x4029f4e00a91d08eull, 0x402b800000000000ull, 0x402d229ec465c8a2ull, 0x402ede22007f791aull};\n"
+    "  CHK(adsp_s_clap_midi_hz_bits(-50) == (int64_t)b12[0] && adsp_s_clap_midi_hz_bits(999) == (int64_t)(b12[7] + (10ull << 52)), 70);\n"
+    "  for (int k = 0; k < 128; k++) {\n"
+    "    uint64_t want = b12[k % 12] + ((uint64_t)(k / 12) << 52);\n"
+    "    uint64_t got = (uint64_t)adsp_s_clap_midi_hz_bits(k);\n"
+    "    CHK(got == want && f2b(adsp_au_midi_hz[k]) == got, 71);\n"
+    "    double hz = b2f(got), ref = 440.0 * pow(2.0, ((double)k - 69.0) / 12.0);\n"
+    "    CHK(fabs(hz - ref) <= 1e-11 * ref, 72);\n"
+    "    if (k < 116) CHK(b2f((uint64_t)adsp_s_clap_midi_hz_bits(k + 12)) == 2.0 * hz, 73);\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Emit C11 CLAP leaf edge-case test function `test_clap_leaves(void)` covering all 23 Typed Alien-S CLAP leaves
+;; (ctz64, NaN/Inf/-0.0/subnormal clamp, 128-note exact MIDI+AUv3 golden, O(1) LUT + dup first-match, local clamped return,
+;; voice steal + u64 age wrap, fail-closed note_mask_evs, state pack/apply, and CLAP 1.2 param flags == 32).
+(def- clap-leaf-tests-c ((au-tbl str)) -> str
+  (cat
+    "static uint64_t f2b(double v) { uint64_t b = 0u; memcpy(&b, &v, 8u); return b; }\n"
+    "static double b2f(uint64_t b) { double v = 0.0; memcpy(&v, &b, 8u); return v; }\n"
+    (midi-golden-c au-tbl)
+    "static int test_clap_leaves(void) {\n"
+    "  CHK(adsp_s_clap_ctz64(0) == 64 && adsp_s_clap_ctz64(1) == 0 && adsp_s_clap_ctz64((int64_t)(1ull << 63)) == 63, 60);\n"
+    "  uint64_t lo0 = f2b(0.0), hi1 = f2b(1.0), df05 = f2b(0.5);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(0.25), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)f2b(0.25), 61);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-INFINITY), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)lo0, 62);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(INFINITY), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)hi1, 63);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)0x7FF8000000000001ull, (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)df05, 64);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)0xFFF0000000000001ull, (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)df05, 65);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-0.0), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)f2b(-0.0), 66);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-5.0), (int64_t)f2b(-10.0), (int64_t)f2b(-2.0), (int64_t)f2b(-3.0)) == (int64_t)f2b(-5.0), 67);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-20.0), (int64_t)f2b(-10.0), (int64_t)f2b(-2.0), (int64_t)f2b(-3.0)) == (int64_t)f2b(-10.0), 68);\n"
+    "  CHK(adsp_s_clap_clamp_bits((int64_t)1ll, (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == 1ll, 69);\n"
+    "  int mrc = test_midi_golden_128(); if (mrc != 0) return mrc;\n"
+    "  /* O(1) param LUT build (incl. id==0, 0xFFFFFFFE, duplicate first-match) + param_store_slot local clamped return + state */\n"
+    "  struct adsp_param_desc pds[4] = {{0u, \"zero\", 0.0, 1.0, 0.25}, {1000u, \"gain\", -24.0, 24.0, 0.0},\n"
+    "    {0xFFFFFFFEu, \"mix\", 0.0, 1.0, 0.5}, {1000u, \"dup_gain\", -1.0, 1.0, 0.0}};\n"
+    "  _Alignas(8) uint8_t pt[1536];\n"
+    "  CHK(adsp_s_clap_param_lut_build(NULL, 0, pt, sizeof(pt)) == 0 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 0) == 64, 74);\n"
+    "  CHK(adsp_s_clap_param_lut_build((const uint8_t *)pds, sizeof(pds), pt, sizeof(pt)) == 0, 75);\n"
+    "  CHK(adsp_s_clap_find_param_slot(pt, sizeof(pt), 0) == 0 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 1000) == 1 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 0xFFFFFFFEll) == 2 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 777) == 64, 76);\n"
+    "  int64_t cl0 = adsp_s_clap_param_store_slot((const uint8_t *)pds, sizeof(pds), pt, sizeof(pt), 1, (int64_t)f2b(99.0));\n"
+    "  int64_t cl1 = adsp_s_clap_param_store_slot((const uint8_t *)pds, sizeof(pds), pt, sizeof(pt), 2, (int64_t)0x7FF8000000000000ull);\n"
+    "  CHK(b2f((uint64_t)cl0) == 24.0 && b2f((uint64_t)cl1) == 0.5, 77);\n"
+    "  uint8_t sbuf[12 + 48]; memset(sbuf, 0, sizeof(sbuf)); uint32_t sv = 3u, sc = 3u;\n"
+    "  memcpy(sbuf + 4, &sv, 4u); memcpy(sbuf + 8, &sc, 4u);\n"
+    "  CHK(adsp_s_clap_state_pack(sbuf, sizeof(sbuf), (const uint8_t *)pds, sizeof(pds), pt, sizeof(pt)) == 48, 78);\n"
+    "  uint32_t hdr[3]; memcpy(hdr, sbuf, 12u);\n"
+    "  CHK(adsp_s_clap_state_hdr_ok(hdr[0], hdr[1], hdr[2], 3) == 1 && adsp_s_clap_state_hdr_ok(hdr[0], hdr[1], 65, 3) == 0, 79);\n"
+    "  memset(pt, 0, 512);\n"
+    "  CHK(adsp_s_clap_state_apply(sbuf + 12, 36, (const uint8_t *)pds, sizeof(pds), pt, sizeof(pt)) == 7, 80);\n"
+    "  uint64_t b0 = 0u, b1 = 0u, b2 = 0u; memcpy(&b0, pt, 8u); memcpy(&b1, pt + 8, 8u); memcpy(&b2, pt + 16, 8u);\n"
+    "  CHK(b2f(b0) == 0.25 && b2f(b1) == 24.0 && b2f(b2) == 0.5, 81);\n"
+    "  /* voices_reset, O(1) alloc_voice, 64-voice steal + u64 age wrap, match_note, suffix_note_off */\n"
+    "  _Alignas(8) uint8_t vs[1048];\n"
+    "  CHK(adsp_s_clap_voices_reset(vs, sizeof(vs)) == 0 && adsp_s_clap_alloc_voice(vs, sizeof(vs), 64) == 0, 82);\n"
+    "  uint64_t near_wrap = UINT64_MAX - 2ull; memcpy(vs + 16, &near_wrap, 8u);\n"
+    "  for (int v = 0; v < 64; v++) {\n"
+    "    int64_t kch = (int64_t)((uint64_t)(uint16_t)(60 + (v & 7)) | ((uint64_t)(uint16_t)(v & 3) << 16));\n"
+    "    CHK(adsp_s_clap_alloc_voice(vs, sizeof(vs), 64) == v && adsp_s_clap_voice_commit_on(vs, sizeof(vs), v, kch, 100 + v) == 0, 83);\n"
+    "  }\n"
+    "  CHK(adsp_s_clap_alloc_voice(vs, sizeof(vs), 64) == 2 && (uint64_t)adsp_s_clap_match_note(vs, sizeof(vs), 64, 0, 163) == (1ull << 63), 84);\n"
+    "  int64_t wild = (int64_t)((uint64_t)(uint16_t)(int16_t)-1 | ((uint64_t)(uint16_t)(int16_t)-1 << 16));\n"
+    "  CHK((uint64_t)adsp_s_clap_match_note(vs, sizeof(vs), 64, wild, -1) == ~0ull && adsp_s_clap_suffix_note_off(vs, sizeof(vs), 64, 0, 105) == 0, 85);\n"
+    "  uint64_t pnd = 0u; memcpy(&pnd, vs + 8, 8u); CHK(pnd == (1ull << 5), 86);\n"
+    "  /* note_on_evs, fail-closed note_mask_evs, validate_create/io_buf/scratch, port/param pack (CLAP 1.2 flags==32) */\n"
+    "  struct adsp_note_map nm = {64u, 10u, 3u, 2u, 0u, 1u, ADSP_PITCH_HZ};\n"
+    "  struct adsp_event evs[4]; uint64_t nv[2] = {f2b(440.0), 0x7FF8000000000001ull};\n"
+    "  CHK(adsp_s_clap_note_on_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, sizeof(evs), nv, (int64_t)(5ull | (0xFFFFFFFFull << 32))) == 3, 89);\n"
+    "  CHK(evs[0].target == 25u && evs[1].target == 26u && evs[1].value == 0.0 && evs[2].target == 27u && evs[2].value == 1.0 && evs[0].when == 0xFFFFFFFFu, 90);\n"
+    "  uint64_t meta[3] = {0x3Full, 0ull, 0ull};\n"
+    "  CHK(adsp_s_clap_note_mask_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, 8, meta, 77) == 0 && meta[0] == 0ull, 91);\n"
+    "  meta[0] = 0x3Full; meta[1] = 0ull;\n"
+    "  CHK(adsp_s_clap_note_mask_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, sizeof(evs), meta, 77) == 4 && meta[0] == 0x30ull && meta[1] == 0x0Full, 92);\n"
+    "  meta[1] = 0ull; CHK(adsp_s_clap_note_mask_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, sizeof(evs), meta, 77) == 2 && meta[0] == 0ull, 93);\n"
+    "  CHK(adsp_s_clap_validate_create(1, 64, 1, 1, 64) == 1 && adsp_s_clap_validate_create(1, 65, 1, 0, 0) == 0 && adsp_s_clap_validate_create(1, 1, 0, 0, 0) == 0, 94);\n"
+    "  float fb[8] = {0}; float *fps[2] = {fb, fb + 4}; float *bad_fps[2] = {fb, NULL}; float *sc_ptrs[2] = {NULL, NULL};\n"
+    "  CHK(adsp_s_clap_validate_io_buf((const uint64_t *)fps, 2, 2) == 1 && adsp_s_clap_validate_io_buf((const uint64_t *)bad_fps, 2, 2) == 0, 95);\n"
+    "  CHK(adsp_s_clap_init_scratch((uint64_t *)sc_ptrs, (int64_t)(uintptr_t)fb, 2, 4) == 1 && sc_ptrs[0] == fb && sc_ptrs[1] == fb + 4, 96);\n"
+    "  clap_audio_port_info_t api; clap_note_port_info_t npi; clap_param_info_t pmi;\n"
+    "  CHK(adsp_s_clap_pack_audio_port((uint8_t *)&api, sizeof(api), 2, 2, 1, (int64_t)(uintptr_t)CLAP_PORT_STEREO) == 1 && strcmp(api.name, \"Main Input\") == 0 && api.in_place_pair == 1u, 97);\n"
+    "  CHK(adsp_s_clap_pack_audio_port((uint8_t *)&api, sizeof(api), 0, 2, 0, (int64_t)(uintptr_t)CLAP_PORT_STEREO) == 1 && strcmp(api.name, \"Main Output\") == 0 && api.in_place_pair == CLAP_INVALID_ID, 98);\n"
+    "  CHK(adsp_s_clap_pack_note_port((uint8_t *)&npi, sizeof(npi)) == 1 && strcmp(npi.name, \"Notes\") == 0 && npi.supported_dialects == CLAP_NOTE_DIALECT_CLAP, 99);\n"
+    "  char long_nm[300]; memset(long_nm, 'X', 299); long_nm[299] = 0;\n"
+    "  CHK(adsp_s_clap_pack_param_info((uint8_t *)&pmi, sizeof(pmi), (const uint8_t *)&pds[1], sizeof(pds[1]), (const uint8_t *)long_nm, 7) == 1 && pmi.flags == CLAP_PARAM_IS_AUTOMATABLE && pmi.flags == 32u && strlen(pmi.name) == 255 && pmi.min_value == -24.0 && pmi.cookie == (void *)(uintptr_t)7, 100);\n"
+    "  CHK(adsp_s_clap_pack_param_info((uint8_t *)&pmi, sizeof(pmi), (const uint8_t *)&pds[2], sizeof(pds[2]), NULL, 2) == 1 && pmi.flags == 32u && pmi.name[0] == 0 && pmi.default_value == 0.5, 101);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Emit C11 end-to-end CLAP adapter regressions for M1 (local clamped event value), M2 (reset gate-before-param precedence),
+;; and M3 (descriptor-first validation invokes 0 kernel callbacks).
+(def- clap-adapter-regressions-c () -> str
+  (cat
+    "static double g_reg_param_val[8] = {0}; static double g_reg_pushed_val = -1.0;\n"
+    "static uint32_t reg_ci0(void) { return 0u; } static uint32_t reg_co2(void) { return 2u; }\n"
+    "static uint32_t reg_sb(void) { return 256u; } static uint32_t reg_sa(void) { return 128u; }\n"
+    "static int32_t reg_ok_i(void *s, uint32_t sr) { (void)s; (void)sr; return ADSP_OK; }\n"
+    "static int32_t reg_ps(void *s, uint32_t id, double v) { (void)s; if (id < 8u) g_reg_param_val[id] = v; return ADSP_OK; }\n"
+    "static int32_t reg_pf(const void *s) { (void)s; return ADSP_OK; }\n"
+    "static int32_t reg_pos(const void *s, uint32_t *p) { (void)s; *p = 0u; return ADSP_OK; }\n"
+    "static int32_t reg_rp(void *s, const struct adsp_event *e, uint32_t n) { (void)s; if (n > 0u) g_reg_pushed_val = e[0].value; return ADSP_OK; }\n"
+    "static int32_t reg_pr(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; return ADSP_OK; }\n"
+    "struct reg_ev_list { const clap_event_header_t *ev; };\n"
+    "static uint32_t reg_ev_sz(const clap_input_events_t *l) { (void)l; return 1u; }\n"
+    "static const clap_event_header_t *reg_ev_get(const clap_input_events_t *l, uint32_t i) { return i == 0u ? ((const struct reg_ev_list *)l->ctx)->ev : NULL; }\n"
+    "static int test_clap_adapter_regressions(struct adsp_kernel_vtable *bad_vt) {\n"
+    "  /* M3/R3-M2/R4-M2: invalid ABI, param_count>64, or NULL params MUST reject BEFORE dereferencing note_map or calling vtable! */\n"
+    "  static const struct adsp_param_desc r_pds[1] = {{0u, \"v0_gate\", 0.0, 1.0, 0.25}};\n"
+    "  const struct adsp_note_map *poison_nm = (const struct adsp_note_map *)(uintptr_t)0xdeadbeefull;\n"
+    "  struct adsp_plugin_desc bad_abi = {99u, \"bad\", \"Bad\", 0u, NULL, poison_nm, 1u};\n"
+    "  struct adsp_plugin_desc bad_cnt = {ADSP_ABI_VERSION_V1, \"bad\", \"Bad\", ADSP_MAX_PARAMS + 1u, r_pds, poison_nm, 1u};\n"
+    "  struct adsp_plugin_desc bad_nullp = {ADSP_ABI_VERSION_V1, \"bad\", \"Bad\", 1u, NULL, poison_nm, 1u};\n"
+    "  clap_plugin_descriptor_t cd; memset(&cd, 0, sizeof(cd)); cd.clap_version.major = 1u; cd.id = \"bad\"; cd.name = \"Bad\";\n"
+    "  g_bad_vt_calls = 0;\n"
+    "  CHK(adsp_clap_plugin_create(bad_vt, &bad_abi, &cd, NULL, 0u) == NULL && g_bad_vt_calls == 0, 110);\n"
+    "  CHK(adsp_clap_plugin_create(bad_vt, &bad_cnt, &cd, NULL, 0u) == NULL && g_bad_vt_calls == 0, 115);\n"
+    "  CHK(adsp_clap_plugin_create(bad_vt, &bad_nullp, &cd, NULL, 0u) == NULL && g_bad_vt_calls == 0, 116);\n"
+    "  /* R3-M1: voice 0 gate ID (id=0) exposed as param: activate() leaves 0.0 (gates last), reset() leaves 0.5 (params last)! */\n"
+    "  static const struct adsp_note_map r_nm = {2u, 0u, 2u, 0u, 1u, ADSP_PARAM_NONE, ADSP_PITCH_HZ};\n"
+    "  static const struct adsp_plugin_desc r_desc = {ADSP_ABI_VERSION_V1, \"reg\", \"Reg\", 1u, r_pds, &r_nm, 1u};\n"
+    "  struct adsp_kernel_vtable vt = { ok_abi_v, bad_hash, reg_sb, reg_sa, bad_u32, reg_ci0, reg_co2, reg_ci0, bad_u32,\n"
+    "    reg_ok_i, reg_ps, bad_ts, bad_bs, reg_pf, reg_pos, reg_rp, reg_pr, bad_pi };\n"
+    "  const clap_plugin_t *p = adsp_clap_plugin_create(&vt, &r_desc, &cd, NULL, 100000000ull);\n"
+    "  g_reg_param_val[0] = -99.0;\n"
+    "  CHK(p != NULL && p->activate(p, 48000.0, 1u, 128u) && g_reg_param_val[0] == 0.0, 111);\n"
+    "  CHK(adsp_clap_set_param_offthread(p, 0u, 0.5) == 1, 112);\n"
+    "  g_reg_param_val[0] = -99.0; p->reset(p);\n"
+    "  CHK(g_reg_param_val[0] == 0.5, 113);\n"
+    "  /* M1: CLAP_EVENT_PARAM_VALUE queues exact local clamped value (1.0) without re-reading param_bits! */\n"
+    "  clap_event_param_value_t pe; memset(&pe, 0, sizeof(pe));\n"
+    "  pe.header.size = (uint32_t)sizeof(pe); pe.header.space_id = CLAP_CORE_EVENT_SPACE_ID; pe.header.type = CLAP_EVENT_PARAM_VALUE;\n"
+    "  pe.param_id = 0u; pe.value = 99.0;\n"
+    "  struct reg_ev_list rl = {&pe.header}; clap_input_events_t ine = {&rl, reg_ev_sz, reg_ev_get};\n"
+    "  float ol[8] = {0}, or_b[8] = {0}; float *op[2] = {ol, or_b}; clap_audio_buffer_t ob = {op, NULL, 2u, 0u, 0u};\n"
+    "  clap_process_t pr; memset(&pr, 0, sizeof(pr)); pr.frames_count = 8u; pr.audio_outputs = &ob; pr.audio_outputs_count = 1u; pr.in_events = &ine;\n"
+    "  g_reg_pushed_val = -1.0;\n"
+    "  CHK(p->process(p, &pr) == CLAP_PROCESS_CONTINUE && g_reg_pushed_val == 1.0, 114);\n"
+    "  p->deactivate(p); p->destroy(p);\n"
+    "  return 0;\n"
+    "}\n"))
+
 ;; Emit C11 unit + precedence + 4-thread atomic concurrency test harness covering every leaf in adsp_native_leaf_s.aln.
-(def- unit-c-source ((emit-hdr str)) -> str
+(def- unit-c-source ((emit-hdr str) (au-tbl str)) -> str
   (cat
     "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include <math.h>\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
     "#include \"" emit-hdr "\"\n"
     "#include \"native/adsp_native_leaf_s.h\"\n"
     "#include \"native/adsp_fifo.h\"\n"
     "#include \"native/adsp_gate.h\"\n"
-    "#include \"native/adsp_swap_rack.h\"\n\n"
+    "#include \"native/adsp_swap_rack.h\"\n"
+    "#include \"clap/adsp_clap_adapter.h\"\n\n"
     "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n\n"
+    (clap-leaf-tests-c au-tbl)
     "static int g_bad_vt_calls = 0;\n"
     "static uint32_t bad_abi_v(void) { return 99u; }\n"
     "static uint32_t ok_abi_v(void) { return 1u; }\n"
@@ -166,6 +378,7 @@
     "static int32_t bad_rp(void *s, const struct adsp_event *e, uint32_t n) { (void)s; (void)e; (void)n; g_bad_vt_calls++; return 0; }\n"
     "static int32_t bad_pr(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; g_bad_vt_calls++; return 0; }\n"
     "static int32_t bad_pi(void *s, const float *i, float *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; g_bad_vt_calls++; return 0; }\n\n"
+    (clap-adapter-regressions-c)
     "struct th_arg { struct adsp_shim_stats *st; struct adsp_swap_rack *r; uint32_t base; };\n"
     "static void *atomic_worker(void *u) {\n"
     "  struct th_arg *a = (struct th_arg *)u;\n"
@@ -232,18 +445,25 @@
     "  CHK(adsp_swap_rack_prepare(&r, &ch_vt, 48000u) == ADSP_ERR_ARG, 49);\n"
     "  g_test_ci = 2u; g_test_co = 0x80000002u;\n"
     "  CHK(adsp_swap_rack_prepare(&r, &ch_vt, 48000u) == ADSP_ERR_ARG, 50);\n"
-    "  printf(\"[OK] native_leaf_s_test (unit + wraparound + precedence + ch-overflow + 4-thread atomics + header parity)\\n\");\n"
+    "  /* 6. All 23 CLAP Typed Alien-S leaves + M1/M2/M3 adapter regressions */\n"
+    "  int crc = test_clap_leaves();\n"
+    "  if (crc != 0) return crc;\n"
+    "  int arc = test_clap_adapter_regressions(&bad_vt);\n"
+    "  if (arc != 0) return arc;\n"
+    "  printf(\"[OK] native_leaf_s_test (unit + CLAP 23 leaves + M1/M2/M3 regressions + 128-note MIDI golden + 4-thread atomics + header parity)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
 ;; Emit C11 harness compiled with -D_WIN32 exercising the _WIN32 header fallback under UBSan (wraparound + aliasing).
-(def- win32-fallback-c-source () -> str
+(def- win32-fallback-c-source ((au-tbl str)) -> str
   (cat
-    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
     "#include \"native/adsp_native_leaf_s.h\"\n"
     "#include \"native/adsp_fifo.h\"\n"
     "#include \"native/adsp_swap_rack.h\"\n"
+    "#include \"clap/adsp_clap_adapter.h\"\n"
     "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"WIN32 FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n"
+    (clap-leaf-tests-c au-tbl)
     "int main(void) {\n"
     "  struct adsp_spsc_fifo f; float ring[64]; int64_t plan[4] = {0, 0, 0, 0};\n"
     "  CHK(adsp_s_fifo_init((uint8_t *)&f, (int64_t)sizeof(f), (int64_t)(uintptr_t)ring, 16, 2) == 0, 1);\n"
@@ -270,19 +490,19 @@
     "  CHK((uint32_t)((uint64_t)st1 >> 32) == 0x7FFFFFFFu && (uint32_t)(st1 & 0xFFFFFFFFll) == 16u, 11);\n"
     "  int64_t st2 = adsp_s_swap_proc_xfade_step((uint8_t *)&r, (int64_t)sizeof(r), 0, 0, 0x80000000ll);\n"
     "  CHK((uint32_t)((uint64_t)st2 >> 32) == 0x80000000u && (uint32_t)(st2 & 0xFFFFFFFFll) == 16u, 12);\n"
-    "  return 0;\n"
+    "  return test_clap_leaves();\n"
     "}\n"))
 
 ;; Build and run the -D_WIN32 fallback harness under strict C11 -Wall -Wextra -Werror (+ UBSan when available).
-(def- run-win32-fallback-check ((cc str) (inc str) (wd str)) -> i64 (!io !fs !exec)
+(def- run-win32-fallback-check ((cc str) (inc str) (wd str) (au-tbl str)) -> i64 (!io !fs !exec)
   (let* ((src (sh/path-join wd "win32_fallback_unit.c"))
          (bin (sh/path-join wd "win32_fallback_unit"))
-         (_ (write-file src (win32-fallback-c-source)))
+         (_ (write-file src (win32-fallback-c-source au-tbl)))
          (ub-fl (list "-g" "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
          (has-ub (probe-san cc wd ub-fl))
          (flags (if has-ub ub-fl nil))
          (cmd (append (list cc "-D_WIN32" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
-                      (append flags (list src "-o" bin))))
+                      (append flags (list src "-lm" "-o" bin))))
          (cr (sh/exec-cmd cmd "")))
     (if (not (fx= (at cr 0) 0))
       (progn (print-err (cat "[FAIL] _WIN32 fallback build:\n" (at cr 2))) -1)
@@ -317,24 +537,26 @@
       (progn (print "[SKIP] native_leaf_s_test (unit+ASan): unsupported host target") 1)
       (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
         (let* ((inc (sh/path-join root "ext/audio_rt"))
+               (au-tbl (extract-au-midi-table root))
                (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
                (src (sh/path-join wd "leaf_unit.c"))
-               (_ (write-file src (unit-c-source hdr)))
+               (_ (write-file src (unit-c-source hdr au-tbl)))
                (obj (sh/path-join wd (cat "adsp_leaf_" htgt ".o")))
                (cfiles (list src
                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
+                             (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                              obj))
                (b-o2 (sh/path-join wd "leaf_unit_o2"))
                (r-o2 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
-                                          (append cfiles (list "-pthread" "-o" b-o2))) ""))
+                                          (append cfiles (list "-pthread" "-lm" "-o" b-o2))) ""))
                (e-o2 (if (fx= (at r-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at r-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
                (r-san (if (probe-san cc wd san-fl)
                         (let* ((b-s (sh/path-join wd "leaf_unit_asan"))
                                (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
-                                                        (append san-fl (append cfiles (list "-pthread" "-o" b-s)))) "")))
+                                                        (append san-fl (append cfiles (list "-pthread" "-lm" "-o" b-s)))) "")))
                           (if (fx= (at cs 0) 0)
                             (let ((es (sh/exec-cmd (list b-s) "")))
                               (if (fx= (at es 0) 0)
@@ -342,21 +564,30 @@
                                 (progn (print-err (cat "[FAIL] native_leaf_s_test ASan run:\n" (at es 1) (at es 2))) -1)))
                             (progn (print-err (cat "[FAIL] native_leaf_s_test ASan build:\n" (at cs 2))) -1)))
                         (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1)))
-               (r-w32 (run-win32-fallback-check cc inc wd)))
+               (r-vg (if-some (vg (find-tool "valgrind"))
+                       (let ((vr (sh/exec-cmd (list vg "--error-exitcode=42" "--leak-check=full"
+                                                    "--errors-for-leak-kinds=definite,indirect,possible" b-o2) "")))
+                         (if (fx= (at vr 0) 0)
+                           (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
+                           (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at vr 1) (at vr 2))) -1)))
+                       (progn (print "[SKIP] native_leaf_s_test (Valgrind): valgrind not found") 1)))
+               (r-w32 (run-win32-fallback-check cc inc wd au-tbl)))
           (cond
+            ((equal au-tbl "") (progn (print-err "[FAIL] native_leaf_s_test: could not extract adsp_au_midi_hz[128]") -1))
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
-            ((or (fx< r-san 0) (fx< r-w32 0)) -1)
-            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san r-w32)))))
+            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-w32 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san (fx+ r-vg r-w32))))))
         (progn (print "[SKIP] native_leaf_s_test (unit+ASan): no C compiler found") 1)))))
 
-;; Entry point: compile & verify 9 targets (--verify-ir, 0 UND), audit atomics, and run unit + ASan/UBSan checks.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+;; Entry point: compile & verify 9 targets (--verify-ir, 0 UND), audit atomics, and run unit + ASan/UBSan + Valgrind checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root (sh/cwd)))
          (alien (sh/path-join root "build/alien"))
          (src (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
          (nm (find-tool "nm"))
          (lnm (find-tool "llvm-nm"))
+         (re (find-tool "readelf"))
          (specs (list (vec "x86-64-linux" nil 62 0)
                       (vec "aarch64-linux" nil 183 0)
                       (vec "x86-64-none" nil 62 0)
@@ -367,12 +598,13 @@
                       (vec "aarch64-apple-ios-sim" (list "--minos" "17.0") 7 1114112)
                       (vec "aarch64-apple-darwin" (list "--minos" "14.0") 1 917504))))
     (if (null nm) (print "[SKIP] native_leaf_s_test (ELF 0 UND): nm not found"))
+    (if (null re) (print "[SKIP] native_leaf_s_test (ELF STV_HIDDEN/symbol count): readelf not found"))
     (if (null lnm) (print "[SKIP] native_leaf_s_test (Mach-O 0 UND): llvm-nm not found"))
     (sh/with-temp-dir "adsp-leaf-s"
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "adsp_native_leaf_s_emit.h"))
-               (s1 (run-target-specs alien src wd hdr nm lnm specs t 0))
+               (s1 (run-target-specs alien src wd hdr nm lnm re specs t 0))
                (s2 (if (fx>= s1 0) (audit-disasm wd) -1))
                (s3 (if (fx>= s2 0) (run-unit-checks root wd hdr) -1)))
           (cond

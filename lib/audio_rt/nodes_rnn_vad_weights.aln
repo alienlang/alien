@@ -55,14 +55,6 @@
     (let ((u (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
       (ev/VI (ev/wrap32 u))))
 
-  ;; Convert f64 list into `ev/Val` f32 list.
-  (def- vf-list ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
-    (if (null xs) (reverse acc) (vf-list (cdr xs) (cons (ev/VF (fe/f32-round (car xs))) acc))))
-
-  ;; Convert i64 list into `ev/Val` i32 list.
-  (def- vi-list ((xs (list i64)) (acc (list ev/Val))) -> (list ev/Val)
-    (if (null xs) (reverse acc) (vi-list (cdr xs) (cons (ev/VI (car xs)) acc))))
-
   ;; ---- Verbatim RNNoise `int8` weight tensors (hex-encoded two's-complement bytes) ----
 
   ;; Raw `kInputDenseWeights` (42 * 24 = 1008 int8 weights, row-major `[i][o]`).
@@ -296,7 +288,7 @@
 
   ;; Exact 201-entry `TansigApproximated` LUT as `ev/Val` list.
   (def tansig-lut-vals () -> (list ev/Val)
-    (vf-list (append (tansig-lut-part1) (tansig-lut-part2)) nil))
+    (fc/vf-list (append (tansig-lut-part1) (tansig-lut-part2)) nil))
 
   ;; ---- 22x22 DCT table, half-Vorbis window, Opus 20-band ramp, sub-harmonic pitch tables ----
 
@@ -333,7 +325,7 @@
   (def qcos-table-vals ((n i64)) -> (list ev/Val) (qcos-loop 0 (fxshr n 2) n nil))
 
   ;; Compact 19-entry `EI16` Opus band width list reconstructing both `rv_opus_w` and `rv_opus_b`.
-  (def opus-widths-vals () -> (list ev/Val) (vi-list (opus-band-widths) nil))
+  (def opus-widths-vals () -> (list ev/Val) (fc/vi-list (opus-band-widths) nil))
 
   ;; Build 240-entry half-Vorbis window scaled by `1/480.0` matching `ComputeScaledHalfVorbisWindow(1/480)`.
   (def- vorbis-loop ((i i64) (acc (list ev/Val))) -> (list ev/Val)
@@ -374,11 +366,11 @@
 
   ;; Upstream `kSubHarmonicMultipliers` (14 `i32` entries).
   (def subharm-mult-vals () -> (list ev/Val)
-    (vi-list (list 3 2 3 2 5 2 3 2 3 2 5 2 3 2) nil))
+    (fc/vi-list (list 3 2 3 2 5 2 3 2 3 2 5 2 3 2) nil))
 
   ;; Upstream `kInitialPitchPeriodThresholds` (14 `i32` entries).
   (def subharm-thr-vals () -> (list ev/Val)
-    (vi-list (list 20 45 80 125 180 245 320 405 500 605 720 845 980 1125) nil))
+    (fc/vi-list (list 20 45 80 125 180 245 320 405 500 605 720 845 980 1125) nil))
 
   ;; ---- SincResampler 32-tap Blackman (`kAlpha = 0.16`, 33 offsets) polyphase table ----
 
