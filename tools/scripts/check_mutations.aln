@@ -1,0 +1,169 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check_mutations.aln -- Generic Lean 4 extracted-proof mutation testing CLI
+;;; Usage:
+;;;   check_mutations.aln --manifest <spec.sexp> [--jobs N] [--json] [--only <id1,id2>] [--lean <path>]
+;;;   check_mutations.aln --self-test [--lean <path>] [--jobs N]
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import verify_mutants :as vm)
+
+;; Emit usage/error message as RFC 8259 JSON when json-p is true, else stderr/stdout, returning rc.
+(def- emit-cli-err ((rc i64) (err str) (json-p bool)) -> i64 !io
+  (let ((msg "usage: check_mutations.aln --manifest <spec.sexp> [--jobs N] [--json] [--only id1,id2] [--lean path] | --self-test"))
+    (cond
+      ((fx= rc 0) (print msg))
+      (json-p
+       (print (j/encode (put (put (make-map) "ok" (j/json-bool nil)) "error" (vm/sanitize-json-str err)))))
+      (t (print-err (if (fx> (len err) 0) (cat "check_mutations: " err "\n" msg) msg))))
+    rc))
+
+;; Pre-scan argv for `--json` so ALL CLI errors emit valid JSON regardless of flag order (Sol M4).
+(def- has-json-flag? ((args (list str))) -> bool
+  (cond ((null args) nil) ((equal (car args) "--json") t) (t (has-json-flag? (cdr args)))))
+
+;; Parse top-level CLI mode args, rejecting --help combined with extra args and conflicting/duplicate modes (Sol M4).
+(def- split-cli-args ((args (list str)) (mode sym) (mpath str) (rest (list str)))
+    -> (values bool sym str (list str) str)
+  (if (null args)
+    (values t mode mpath (reverse rest) "")
+    (let ((a (car args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h"))
+         (if (or (not (eq mode 'none)) (pairp rest) (pairp (cdr args)))
+           (values nil mode "" nil "--help cannot be combined with other flags")
+           (values t 'help "" nil "")))
+        ((equal a "--self-test")
+         (if (or (eq mode 'self-test) (fx> (len mpath) 0))
+           (values nil mode "" nil "conflicting or duplicate --self-test / --manifest flags")
+           (split-cli-args (cdr args) 'self-test mpath rest)))
+        ((equal a "--manifest")
+         (cond
+           ((or (not (pairp (cdr args))) (s/starts-with (cadr args) "-"))
+            (values nil mode "" nil "missing argument after --manifest"))
+           ((or (eq mode 'self-test) (fx> (len mpath) 0))
+            (values nil mode "" nil "conflicting or duplicate --manifest / --self-test flags"))
+           (t (split-cli-args (cddr args) 'run (cadr args) rest))))
+        (t (split-cli-args (cdr args) mode mpath (cons a rest)))))))
+
+;; Assert boolean predicate during --self-test, printing failure detail and incrementing failure count.
+(def- st-check ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] self-test: " label)) 1)))
+
+;; Verify pure helpers in lib/verify_mutants (replace-unique, versions, spans, diagnostics, manifests).
+(def- self-test-pure () -> i64 !io
+  (let* ((f0 0)
+         (f1 (fx+ f0 (bind ((ok0 bool) (_s0 str)) (vm/replace-unique "abc" "z" "q") (st-check "replace-unique 0 hits" (not ok0)))))
+         (f2 (fx+ f1 (bind ((ok1 bool) (s1 str)) (vm/replace-unique "a+b" "+" "-") (st-check "replace-unique 1 hit" (and ok1 (equal s1 "a-b"))))))
+         (f3 (fx+ f2 (bind ((ok2 bool) (_s2 str)) (vm/replace-unique "aba" "a" "x") (st-check "replace-unique 2 hits" (not ok2)))))
+         (f4 (fx+ f3 (bind ((oke bool) (se str)) (vm/apply-edits "x+1 y+2" (list (cons "+1" "+9") (cons "+2" "+8")))
+                       (st-check "apply-edits multi" (and oke (equal se "x+9 y+8"))))))
+         (f5 (fx+ f4 (st-check "exact-lean-version?"
+                       (and (vm/exact-lean-version? "Lean (version 4.36.0, x86_64)" "4.36.0")
+                            (not (vm/exact-lean-version? "Lean (version 4.36.0-rc1)" "4.36.0"))
+                            (not (vm/exact-lean-version? "Lean (version 4.35.0)" "4.36.0"))))))
+         (plines (list "namespace Demo" "/-- doc -/" "private theorem t1 : True := by" "  trivial"
+                       "lemma t2 : True := by" "  trivial" "end Demo" "#print Demo.t1"))
+         (sp1 (vm/find-thm-span plines "Demo.t1"))
+         (sp2 (vm/find-thm-span plines "Demo.t2"))
+         (f6 (fx+ f5 (st-check "find-thm-span ns+private+lemma+end"
+                       (and (fx= (car sp1) 3) (fx= (cdr sp1) 4) (fx= (car sp2) 5) (fx= (cdr sp2) 6)))))
+         (f7 (fx+ f6 (st-check "diag accepts genuine error in span"
+                       (vm/diag-hits-target-error? "P.lean:4:2: error: Tactic `rfl` failed\n  |- 1 = 2" "P.lean" 3 4))))
+         (f8 (fx+ f7 (st-check "diag rejects linter/unused/heartbeat/recursion/sorry/wrong-line/unknown-mod"
+                       (and (not (vm/diag-hits-target-error? "P.lean:4:2: error: Var `x` is not explicitly referenced.\nNote: linter.unusedVariables" "P.lean" 3 4))
+                            (not (vm/diag-hits-target-error? "P.lean:4:2: error: declaration uses `sorry`" "P.lean" 3 4))
+                            (not (vm/diag-hits-target-error? "P.lean:4:2: error: maximum number of heartbeats reached" "P.lean" 3 4))
+                            (not (vm/diag-hits-target-error? "P.lean:4:2: error: maximum recursion depth reached" "P.lean" 3 4))
+                            (not (vm/diag-hits-target-error? "P.lean:9:2: error: Tactic `rfl` failed" "P.lean" 3 4))
+                            (not (vm/diag-hits-target-error? "P.lean:4:2: error: unknown module prefix Foo" "P.lean" 3 4))))))
+         (mtxt "(suite (name \"demo\") (source \"a.aln\") (extracted-mod \"DemoMod\") (proof-file \"P.lean\") (roots \"a/f\") (mutants ((\"M1\" \"t1\" \"+ 1\" \"+ 2\"))))")
+         (f9 (fx+ f8 (bind ((mok bool) (ms (? vm/MutantSuite)) (_merr str)) (vm/parse-manifest mtxt)
+                       (st-check "parse-manifest valid" (and mok (not (null ms)) (equal (vm/MutantSuite-name ms) "demo")))))))
+    f9))
+
+;; Build a declarative S-expression manifest string for the end-to-end --self-test Lean 4 probe.
+(def- selftest-manifest ((name str) (src str) (prf str) (mid str) (repl str)) -> str
+  (cat "(suite\n"
+       "  (name \"" name "\")\n"
+       "  (lean-version \"4.36.0\")\n"
+       "  (prelude \"bench/verify/AlienPrelude.lean\")\n"
+       "  (source \"" src "\")\n"
+       "  (roots \"mini/add1\")\n"
+       "  (extracted-mod \"MiniExtracted\")\n"
+       "  (proof-file \"" prf "\")\n"
+       "  (mutants ((\"" mid "\" \"mini_add1_five\" \"(+ x 1)\" \"" repl "\"))))\n"))
+
+;; Run fast end-to-end real Lean 4 self-test: 1 positive control, 1 real kill, 1 intentional survivor.
+(def- self-test-lean ((opts vm/RunOpts)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((alien (sh/abs-path "build/alien"))
+         (alen (sh/abs-path "build/alien-lean"))
+         (qopts (vm/make-RunOpts (vm/RunOpts-lean-bin opts) (vm/RunOpts-jobs opts) nil nil t alien alen)))
+    (sh/with-temp-dir "check-mutations-st"
+      (lambda ((dir str))
+        (let* ((msrc (sh/path-join dir "mini.aln"))
+               (mprf (sh/path-join dir "MiniProof.lean"))
+               (w1 (sh/write-atomic msrc "(module mini (export add1)\n  (def add1 ((x i64)) -> i64 (+ x 1)))\n" 420))
+               (w2 (sh/write-atomic mprf "import AlienPrelude\nimport MiniExtracted\nopen MiniExtracted\ntheorem mini_add1_five : mini_add1_typed 5 = 6 := by rfl\n" 420)))
+          (if (not (and w1 w2))
+            (progn (print-err "[FAIL] self-test workspace setup failed") 1)
+            (bind ((ok1 bool) (s1 (? vm/MutantSuite)) (e1 str))
+              (vm/parse-manifest (selftest-manifest "st-kill" msrc mprf "M_KILL" "(+ x 2)"))
+              (bind ((ok2 bool) (s2 (? vm/MutantSuite)) (e2 str))
+                (vm/parse-manifest (selftest-manifest "st-survive" msrc mprf "M_EQ" "(+ 1 x)"))
+                (if (or (not ok1) (null s1) (not ok2) (null s2))
+                  (progn (print-err (cat "[FAIL] self-test manifest parse: " e1 " " e2)) 1)
+                  (let* ((rep-k (vm/run-mutant-suite s1 qopts))
+                         (rep-s (vm/run-mutant-suite s2 qopts))
+                         (jd (j/decode (vm/report->json rep-k)))
+                         (f1 (st-check "lean killed mutant passes (killed=1/1, rc=0)"
+                               (and (vm/SuiteReport-positive-ok rep-k) (fx= (vm/SuiteReport-killed rep-k) 1)
+                                    (fx= (vm/SuiteReport-survived rep-k) 0) (fx= (vm/SuiteReport-infra-errors rep-k) 0)
+                                    (fx= (vm/suite-exit-code rep-k) 0) (eq (car jd) 'ok))))
+                         (f2 (st-check "lean equivalent survivor detected (survived=1, rc=1)"
+                               (and (vm/SuiteReport-positive-ok rep-s) (fx= (vm/SuiteReport-killed rep-s) 0)
+                                    (fx= (vm/SuiteReport-survived rep-s) 1) (fx= (vm/SuiteReport-infra-errors rep-s) 0)
+                                    (fx= (vm/suite-exit-code rep-s) 1)))))
+                    (fx+ f1 f2)))))))))))
+
+;; Run --manifest suite from disk, printing JSON or human summary and returning exact exit code.
+(def- run-manifest-cli ((mpath str) (opts vm/RunOpts)) -> i64 (!io !fs !exec !actors !try)
+  (let ((body (sh/read-file-or mpath "")) (jp (vm/RunOpts-json-out opts)))
+    (if (fx= (len body) 0)
+      (emit-cli-err 2 (cat "unreadable or empty manifest: " mpath) jp)
+      (bind ((ok bool) (suite (? vm/MutantSuite)) (err str)) (vm/parse-manifest body)
+        (if (or (not ok) (null suite))
+          (emit-cli-err 2 err jp)
+          (vm/print-report (vm/run-mutant-suite suite opts) opts))))))
+
+;; Execute --self-test with clean [SKIP] reporting when Lean 4.36.0 is absent and no --lean override was given.
+(def- run-self-test-cli ((opts vm/RunOpts)) -> i64 (!io !fs !exec !actors !try)
+  (let ((fp (self-test-pure)))
+    (bind ((lok bool) (_lp str) (lerr str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+      (cond
+        ((and (not lok) (fx= (len (vm/RunOpts-lean-bin opts)) 0))
+         (print "[SKIP] check_mutations --self-test: Lean 4.36.0 not found; skipping live Lean 4 checks")
+         (if (fx= fp 0)
+           (progn (print "[PASS-WITH-SKIPS] check_mutations --self-test: pure invariants passed") 0)
+           (progn (print-err (cat "[FAIL] check_mutations --self-test: " (str fp) " failure(s)")) 1)))
+        ((not lok) (print-err (cat "[FAIL] check_mutations --self-test: Lean 4.36.0 unavailable: " lerr)) 1)
+        (t (let ((fails (fx+ fp (self-test-lean opts))))
+             (if (fx= fails 0)
+               (progn (print "[PASS] check_mutations --self-test: pure invariants + real Lean 4 kill & survivor checks passed") 0)
+               (progn (print-err (cat "[FAIL] check_mutations --self-test: " (str fails) " failure(s)")) 1))))))))
+
+;; Main CLI entry point for tools/scripts/check_mutations.aln.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((argv (cdr (sys-argv))) (jp (has-json-flag? argv)))
+    (bind ((ok0 bool) (mode sym) (mpath str) (rest (list str)) (err0 str))
+      (split-cli-args argv 'none "" nil)
+      (cond
+        ((not ok0) (emit-cli-err 2 err0 jp))
+        ((eq mode 'help) (emit-cli-err 0 "" nil))
+        (t (bind ((ok1 bool) (opts vm/RunOpts) (err1 str)) (vm/parse-cli-opts rest 8)
+             (cond
+               ((not ok1) (emit-cli-err 2 err1 jp))
+               ((eq mode 'self-test) (run-self-test-cli opts))
+               ((fx= (len mpath) 0) (emit-cli-err 2 "missing required --manifest <spec.sexp>" jp))
+               (t (run-manifest-cli mpath opts)))))))))
