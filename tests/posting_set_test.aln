@@ -1,0 +1,737 @@
+;;; tests/posting_set_test.aln -- Comprehensive correctness, randomized differential parity,
+;;; depth-10,000 stack-safety, Sethi-Ullman scratch-bound, ScoreAccum parity, -O1/-O2/GC64K
+;;; parity, --fail-on-opt-fallback, and Before-vs-After speed + VmHWM peak RSS benchmark suite
+;;; for lib/posting_set.aln and lib/posting_query.aln.
+
+(import posting_set :as ps)
+(import posting_query :as pq)
+
+;; Abort test immediately with a clear diagnostic message.
+(def- fail ((msg str)) -> i64
+  (error (cat "[FAIL] posting_set_test: " msg)))
+
+;; Assert boolean predicate ok, failing with msg if false.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (fail msg)))
+
+;; Assert exact fixnum equality got == want.
+(def- check-eq ((got i64) (want i64) (msg str)) -> i64
+  (if (fx= got want) 0 (fail (cat msg " got=" (str got) " want=" (str want)))))
+
+;; Assert two f64 values match within tight absolute tolerance eps.
+(def- check-f64 ((got f64) (want f64) (eps f64) (msg str)) -> i64
+  (let* ((d (f64- got want))
+         (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+    (if (not (f64> ad eps))
+      0
+      (fail (cat msg " got=" (str got) " want=" (str want))))))
+
+;; Deterministic 60-bit LCG step for reproducible randomized differential tests.
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1105712113983612345) 712545724962285505) 1152921504606846975))
+
+;; Extract unbiased pseudo-random integer in [0, bound) from 60-bit LCG state.
+(def- rng-mod ((s i64) (bound i64)) -> i64
+  (let ((x (fxshr s 16)))
+    (fx- x (fx* (fx/ x bound) bound))))
+
+;; Rolling 60-bit FNV-like checksum step for -O1/-O2/GC64K parity digest.
+(def- mix-digest ((h i64) (x i64)) -> i64
+  (fxand (fx* (fxxor h (fxand x 1152921504606846975)) 1099511628211) 1152921504606846975))
+
+;; ============================================================================
+;; 1. Independent Naive Sorted-List Set Oracle
+;; ============================================================================
+
+;; Insert doc into sorted distinct list (used only by small reference oracle).
+(def- list-ins ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx= x (car xs)) xs)
+    ((fx< x (car xs)) (cons x xs))
+    (t (cons (car xs) (list-ins x (cdr xs))))))
+
+;; Naive sorted-list intersection oracle (iterative tail-recursive).
+(def- list-and-acc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (if (or (null a) (null b))
+    (reverse acc)
+    (let ((x (car a)) (y (car b)))
+      (cond
+        ((fx= x y) (list-and-acc (cdr a) (cdr b) (cons x acc)))
+        ((fx< x y) (list-and-acc (cdr a) b acc))
+        (t (list-and-acc a (cdr b) acc))))))
+
+;; Naive sorted-list union oracle (iterative tail-recursive).
+(def- list-or-acc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    (t
+     (let ((x (car a)) (y (car b)))
+       (cond
+         ((fx= x y) (list-or-acc (cdr a) (cdr b) (cons x acc)))
+         ((fx< x y) (list-or-acc (cdr a) b (cons x acc)))
+         (t (list-or-acc a (cdr b) (cons y acc))))))))
+
+;; Naive sorted-list difference oracle a \ b (iterative tail-recursive).
+(def- list-andnot-acc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null a) (reverse acc))
+    ((null b) (append (reverse acc) a))
+    (t
+     (let ((x (car a)) (y (car b)))
+       (cond
+         ((fx= x y) (list-andnot-acc (cdr a) (cdr b) acc))
+         ((fx< x y) (list-andnot-acc (cdr a) b (cons x acc)))
+         (t (list-andnot-acc a (cdr b) acc)))))))
+
+;; Naive sorted-list symmetric difference oracle a ^ b (iterative tail-recursive).
+(def- list-xor-acc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    (t
+     (let ((x (car a)) (y (car b)))
+       (cond
+         ((fx= x y) (list-xor-acc (cdr a) (cdr b) acc))
+         ((fx< x y) (list-xor-acc (cdr a) b (cons x acc)))
+         (t (list-xor-acc a (cdr b) (cons y acc))))))))
+
+;; Naive sorted-list complement over [0, univ).
+(def- list-not-acc ((xs (list i64)) (i i64) (univ i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i univ) (reverse acc))
+    ((and (not (null xs)) (fx= (car xs) i))
+     (list-not-acc (cdr xs) (fx+ i 1) univ acc))
+    (t (list-not-acc xs (fx+ i 1) univ (cons i acc)))))
+
+;; Naive sorted-list first-ge oracle.
+(def- list-first-ge ((xs (list i64)) (target i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((fx>= (car xs) target) (car xs))
+    (t (list-first-ge (cdr xs) target))))
+
+;; Convert i32-vec[i..n) into a list of i64.
+(def- i32v->list-loop ((v i32-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (i32v->list-loop v (fx- i 1) (cons (i32-vec-ref v i) acc))))
+
+;; Convert i32-vec to ascending list of i64.
+(def- i32v->list ((v i32-vec)) -> (list i64)
+  (i32v->list-loop v (fx- (i32-vec-len v) 1) nil))
+
+;; Named cons step for posting-set-fold parity verification.
+(def- fold-cons ((acc (list i64)) (d i64)) -> (list i64) (cons d acc))
+
+;; Verify PostingSet matches expected sorted distinct list xs on count, empty?, to-i32-vec, fold, contains?, first-ge.
+(def- verify-ps-vs-list ((s ps/PostingSet) (xs (list i64)) (label str)) -> i64
+  (let* ((got-v (ps/posting-set-to-i32-vec s))
+         (got-l (i32v->list got-v))
+         (n (len xs))
+         (_ (check-eq (ps/posting-set-count s) n (cat label " count")))
+         (_ (check (equal (ps/posting-set-empty? s) (fx= n 0)) (cat label " empty?")))
+         (_ (check (equal got-l xs) (cat label " elements")))
+         (fold-l (reverse (ps/posting-set-fold s nil fold-cons)))
+         (_ (check (equal fold-l xs) (cat label " fold")))
+         (first0 (ps/posting-set-first-ge s 0))
+         (_ (check-eq first0 (list-first-ge xs 0) (cat label " first-ge 0"))))
+    (if (null xs)
+      (mix-digest 17 0)
+      (let* ((d0 (car xs))
+             (_ (check (ps/posting-set-contains? s d0) (cat label " contains first")))
+             (_ (check-eq (ps/posting-set-first-ge s d0) d0 (cat label " first-ge d0")))
+             (_ (check-eq (ps/posting-set-first-ge s (fx+ d0 1)) (list-first-ge xs (fx+ d0 1)) (cat label " first-ge d0+1"))))
+        (mix-digest n d0)))))
+
+;; ============================================================================
+;; 2. Boundary, Arithmetic, Range & Tier-Transition Unit Tests
+;; ============================================================================
+
+;; Verify wp60-div60 and wp60-mod60 exactness on boundaries and stride sweep up to 2^31 - 1.
+(def- check-div60-sweep ((x i64) (step i64) (rem i64)) -> i64
+  (if (fx<= rem 0)
+    0
+    (let* ((c (ps/wp60-div60 x))
+           (r (ps/wp60-mod60 x))
+           (_ (check-eq c (fx/ x 60) "div60 exact"))
+           (_ (check-eq r (fx- x (fx* (fx/ x 60) 60)) "mod60 exact")))
+      (check-div60-sweep (fx+ x step) step (fx- rem 1)))))
+
+;; Test boundary IDs (0, 59, 60, 61, 119, 120, 1000000, 2^31-1), ranges, unsorted dedup, and tier transitions.
+(def- test-boundaries () -> i64
+  (let* ((_ (check-div60-sweep 0 1 500))
+         (_ (check-div60-sweep 1000000 1 200))
+         (_ (check-div60-sweep 2147483000 1 648))
+         ;; Exact boundary doc IDs including 0, 59, 60, 61, 119, 120, 1000000, 2147483647.
+         (bdocs (list 0 1 59 60 61 119 120 121 999999 1000000 2147483647))
+         (sb (ps/posting-set-from-sorted-i32 (i32-vec-from-list bdocs)))
+         (_ (check (eq (ps/posting-set-tier sb) 'tiny) "11 boundary docs -> tiny"))
+         (_ (verify-ps-vs-list sb bdocs "boundary-tiny"))
+         (_ (check (ps/posting-set-contains? sb 59) "contains 59"))
+         (_ (check (not (ps/posting-set-contains? sb 58)) "not contains 58"))
+         (_ (check (ps/posting-set-contains? sb 1000000) "contains 1000000"))
+         (_ (check (ps/posting-set-contains? sb 2147483647) "contains MAX-DOC"))
+         (_ (check-eq (ps/posting-set-first-ge sb 59) 59 "first-ge 59"))
+         (_ (check-eq (ps/posting-set-first-ge sb 60) 60 "first-ge 60"))
+         (_ (check-eq (ps/posting-set-first-ge sb 62) 119 "first-ge 62 -> 119"))
+         (_ (check-eq (ps/posting-set-first-ge sb 1000001) 2147483647 "first-ge 1000001 -> MAX-DOC"))
+         ;; Unsorted with negatives & duplicates (triggers LSD radix sort > 256).
+         (r0 (ps/posting-set-range 0 500))
+         (_ (check (eq (ps/posting-set-tier r0) 'dense) "range [0,500) -> dense"))
+         (_ (check-eq (ps/posting-set-count r0) 500 "range [0,500) count"))
+         (r1 (ps/posting-set-range 100000 100300))
+         (_ (check (eq (ps/posting-set-tier r1) 'wp60) "shifted range [100000,100300) -> wp60"))
+         (_ (check-eq (ps/posting-set-count r1) 300 "shifted range count"))
+         ;; Memory-safety tier check: OR dense [0,500) with singleton {1000000} must stay PsWp60 (never blow up dense).
+         (s1m (ps/posting-set-singleton 1000000))
+         (u-far (ps/posting-set-or r0 s1m))
+         (_ (check (eq (ps/posting-set-tier u-far) 'wp60) "dense OR far singleton stays wp60"))
+         (_ (check-eq (ps/posting-set-count u-far) 501 "dense OR far singleton count 501"))
+         (_ (check (ps/posting-set-contains? u-far 1000000) "dense OR far contains 1000000"))
+         (_ (check (ps/posting-set-contains? u-far 499) "dense OR far contains 499"))
+         ;; Demotion check: dense \ range[10,500) -> 10 docs -> demotes to PsTiny!
+         (dem (ps/posting-set-andnot r0 (ps/posting-set-range 10 500)))
+         (_ (check (eq (ps/posting-set-tier dem) 'tiny) "dense demotes to tiny at card=10"))
+         (_ (check-eq (ps/posting-set-count dem) 10 "demoted tiny count 10"))
+         ;; Demotion to empty: A ^ A == PsEmpty.
+         (emp (ps/posting-set-xor r0 r0))
+         (_ (check (eq (ps/posting-set-tier emp) 'empty) "dense XOR self -> PsEmpty"))
+         ;; Unsorted radix-sort test (> 300 elements with negatives & duplicates).
+         (uns (make-unsorted-vec 400 777 (i32-vec-make 400 0) 0))
+         (s-uns (ps/posting-set-from-i32-vec uns))
+         (s-ref (unsorted-oracle-set uns 0 400 nil))
+         (_ (verify-ps-vs-list s-uns s-ref "unsorted-radix-400")))
+    (mix-digest (ps/posting-set-count u-far) (ps/posting-set-count s-uns))))
+
+;; Fill unsorted i32-vec with deterministic values including duplicates and occasional negatives.
+(def- make-unsorted-vec ((n i64) (seed i64) (dst !i32-vec) (i i64)) -> i32-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (rng-next seed))
+           (v (if (fx= (fxand i 15) 0) -7 (rng-mod s1 1200))))
+      (make-unsorted-vec n s1 (i32-vec-set dst i v) (fx+ i 1)))))
+
+;; Build sorted distinct non-negative oracle list from unsorted i32-vec.
+(def- unsorted-oracle-set ((v i32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    acc
+    (let ((x (i32-vec-ref v i)))
+      (unsorted-oracle-set v (fx+ i 1) n (if (fx< x 0) acc (list-ins x acc))))))
+
+;; ============================================================================
+;; 3. Randomized Differential Parity (2,048 Random Set Pairs Across All 4 Tiers)
+;; ============================================================================
+
+;; Generate one random sorted list covering empty, tiny, sparse WP60, dense, and boundary IDs.
+(def- gen-rand-list ((mode i64) (seed i64)) -> (values (list i64) i64)
+  (cond
+    ((fx= mode 0) (values nil (rng-next seed)))
+    ((fx= mode 1) (gen-rand-k 1 18 500 seed nil))
+    ((fx= mode 2) (gen-rand-k 35 70 4000 seed nil))
+    ((fx= mode 3) (gen-rand-k 60 140 300 seed nil))
+    (t (gen-rand-k 35 55 10000 seed (list 0 59 60 61 119 120 1000000)))))
+
+;; Insert count random elements in [0, span) into sorted list acc.
+(def- gen-rand-k ((lo-k i64) (hi-k i64) (span i64) (seed i64) (acc (list i64))) -> (values (list i64) i64)
+  (let* ((s1 (rng-next seed))
+         (k (fx+ lo-k (rng-mod s1 (fx+ (fx- hi-k lo-k) 1)))))
+    (gen-rand-k-loop k span s1 acc)))
+
+;; Tail-recursive insertion of k random IDs in [0, span) into sorted list acc.
+(def- gen-rand-k-loop ((rem i64) (span i64) (seed i64) (acc (list i64))) -> (values (list i64) i64)
+  (if (fx<= rem 0)
+    (values acc seed)
+    (let ((s1 (rng-next seed)))
+      (gen-rand-k-loop (fx- rem 1) span s1 (list-ins (rng-mod s1 span) acc)))))
+
+;; Run 2,048 randomized cross-tier differential trials verifying AND, OR, ANDNOT, XOR, first-ge, and equality.
+(def- test-rand-diff-loop ((i i64) (n i64) (seed i64) (dig i64)) -> i64
+  (if (fx>= i n)
+    dig
+    (let* ((ma (fx- i (fx* (fx/ i 5) 5)))
+           (mb (fx- (fx/ i 5) (fx* (fx/ (fx/ i 5) 5) 5))))
+      (bind ((la (list i64)) (s1 i64)) (gen-rand-list ma seed)
+        (bind ((lb (list i64)) (s2 i64)) (gen-rand-list mb s1)
+          (let* ((pa (ps/posting-set-from-sorted-i32 (i32-vec-from-list la)))
+                 (pb (ps/posting-set-from-sorted-i32 (i32-vec-from-list lb)))
+                 (d1 (verify-ps-vs-list (ps/posting-set-and pa pb) (list-and-acc la lb nil) "diff-and"))
+                 (d2 (verify-ps-vs-list (ps/posting-set-or pa pb) (list-or-acc la lb nil) "diff-or"))
+                 (d3 (verify-ps-vs-list (ps/posting-set-andnot pa pb) (list-andnot-acc la lb nil) "diff-andnot"))
+                 (d4 (verify-ps-vs-list (ps/posting-set-xor pa pb) (list-xor-acc la lb nil) "diff-xor"))
+                 (_ (check (ps/posting-set-equal? (ps/posting-set-and pa pb) (ps/posting-set-and pb pa)) "and comm"))
+                 (_ (check (ps/posting-set-equal? (ps/posting-set-or pa pb) (ps/posting-set-or pb pa)) "or comm"))
+                 (_ (check (ps/posting-set-equal? (ps/posting-set-xor pa pb) (ps/posting-set-xor pb pa)) "xor comm")))
+            (test-rand-diff-loop (fx+ i 1) n s2 (mix-digest dig (fx+ (fx+ d1 d2) (fx+ d3 d4))))))))))
+
+;; ============================================================================
+;; 4. Unbounded Depth-10,000 Flattening + Sethi-Ullman Bounds + Query Parity
+;; ============================================================================
+
+;; Build a depth-d left-nested QOr chain interspersed with QEmpty identities (zero recursion).
+(def- build-deep-or ((i i64) (d i64) (acc pq/Query)) -> pq/Query
+  (if (fx>= i d)
+    acc
+    (let ((leaf (if (fx= (fxand i 3) 0) (pq/q-empty) (pq/q-leaf (ps/posting-set-singleton (fxand i 1023))))))
+      (build-deep-or (fx+ i 1) d (pq/q-or2 acc leaf)))))
+
+;; Build a depth-d right-nested QAnd chain interspersed with QAll and double QNot (zero recursion).
+(def- build-deep-and ((i i64) (d i64) (acc pq/Query)) -> pq/Query
+  (if (fx>= i d)
+    acc
+    (let ((leaf (cond
+                  ((fx= (fxand i 7) 0) (pq/q-all))
+                  ((fx= (fxand i 7) 1) (pq/q-not (pq/q-not (pq/q-leaf (ps/posting-set-range 0 200)))))
+                  (t (pq/q-leaf (ps/posting-set-range (fxand i 31) 200))))))
+      (build-deep-and (fx+ i 1) d (pq/q-and2 leaf acc)))))
+
+;; Build a depth-d un-collapsible alternating QAnd/QOr left chain (cannot flatten!).
+(def- build-alt-left-chain ((i i64) (d i64) (acc pq/Query)) -> pq/Query
+  (if (fx>= i d)
+    acc
+    (let ((lf (pq/q-leaf (ps/posting-set-range (fx* (fxand i 7) 10) (fx+ (fx* (fxand i 7) 10) 120)))))
+      (build-alt-left-chain (fx+ i 1) d (if (fx= (fxand i 1) 0) (pq/q-or2 acc lf) (pq/q-and2 acc lf))))))
+
+;; Build a depth-d un-collapsible alternating QAnd/QOr right chain (naive left-to-right would need O(d) scratch!).
+(def- build-alt-right-chain ((i i64) (d i64) (acc pq/Query)) -> pq/Query
+  (if (fx>= i d)
+    acc
+    (let ((lf (pq/q-leaf (ps/posting-set-range (fx* (fxand i 7) 10) (fx+ (fx* (fxand i 7) 10) 120)))))
+      (build-alt-right-chain (fx+ i 1) d (if (fx= (fxand i 1) 0) (pq/q-or2 lf acc) (pq/q-and2 lf acc))))))
+
+;; Build a depth-d right-nested QAndNot chain: L_d \ (L_{d-1} \ (... \ L_0)) requiring swapped ANDNOT-REV!
+(def- build-andnot-right-chain ((i i64) (d i64) (acc pq/Query)) -> pq/Query
+  (if (fx>= i d)
+    acc
+    (let ((lf (pq/q-leaf (ps/posting-set-range (fxand i 15) 180))))
+      (build-andnot-right-chain (fx+ i 1) d (pq/q-andnot lf acc)))))
+
+;; Build an un-collapsible alternating QAnd/QOr balanced binary tree of exact leaf width W = 2^depth.
+(def- build-balanced-tree ((depth i64) (base i64)) -> pq/Query
+  (if (fx<= depth 0)
+    (pq/q-leaf (ps/posting-set-range (fx* (fxand base 15) 12) (fx+ (fx* (fxand base 15) 12) 150)))
+    (let* ((l (build-balanced-tree (fx- depth 1) (fxshl base 1)))
+           (r (build-balanced-tree (fx- depth 1) (fx+ (fxshl base 1) 1))))
+      (if (fx= (fxand depth 1) 1) (pq/q-or2 l r) (pq/q-and2 l r)))))
+
+;; Independent recursive reference evaluator for balanced trees and small randomized ASTs.
+(def- ref-eval-query ((q pq/Query) (univ i64)) -> (list i64)
+  (match q
+    ((pq/QEmpty) nil)
+    ((pq/QAll) (i32v->list (ps/posting-set-to-i32-vec (ps/posting-set-range 0 univ))))
+    ((pq/QLeaf s) (i32v->list (ps/posting-set-to-i32-vec (ps/posting-set-clip s univ))))
+    ((pq/QNot inn) (list-not-acc (ref-eval-query inn univ) 0 univ nil))
+    ((pq/QAndNot p n) (list-andnot-acc (ref-eval-query p univ) (ref-eval-query n univ) nil))
+    ((pq/QAnd xs) (ref-eval-and xs 0 (vec-len xs) univ (i32v->list (ps/posting-set-to-i32-vec (ps/posting-set-range 0 univ)))))
+    ((pq/QOr xs) (ref-eval-or xs 0 (vec-len xs) univ nil))))
+
+;; Fold naive sorted-list AND over vector of children.
+(def- ref-eval-and ((xs (vec pq/Query)) (i i64) (n i64) (univ i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (ref-eval-and xs (fx+ i 1) n univ (list-and-acc acc (ref-eval-query (vec-ref xs i) univ) nil))))
+
+;; Fold naive sorted-list OR over vector of children.
+(def- ref-eval-or ((xs (vec pq/Query)) (i i64) (n i64) (univ i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (ref-eval-or xs (fx+ i 1) n univ (list-or-acc acc (ref-eval-query (vec-ref xs i) univ) nil))))
+
+;; Exact floor(log2(x)) for x >= 1 via hardware i64-clz.
+(def- floor-log2 ((x i64)) -> i64
+  (if (fx<= x 1) 0 (fx- 63 (i64-clz x))))
+
+;; Verify balanced binary tree of depth d (width W = 2^d) meets peak <= floor(log2(W + 1)) and exact parity.
+(def- check-balanced-su ((depth i64) (univ i64)) -> i64
+  (let* ((w (fxshl 1 depth))
+         (bound (floor-log2 (fx+ w 1)))
+         (tree (build-balanced-tree depth 1))
+         (want (ref-eval-query tree univ)))
+    (bind ((got ps/PostingSet) (peak i64)) (pq/eval-query-with-stats tree univ)
+      (let* ((_ (check (fx<= peak bound) (cat "SU balanced W=" (str w) " peak=" (str peak) " bound=" (str bound))))
+             (_ (verify-ps-vs-list got want (cat "SU-balanced-W" (str w)))))
+        (mix-digest peak (ps/posting-set-count got))))))
+
+;; Build a random query AST up to depth d over universe univ for differential testing.
+(def- gen-rand-query ((d i64) (univ i64) (seed i64)) -> (values pq/Query i64)
+  (let* ((s1 (rng-next seed))
+         (kind (if (fx<= d 0) (rng-mod s1 3) (rng-mod s1 7))))
+    (cond
+      ((fx= kind 0) (values (pq/q-empty) s1))
+      ((fx= kind 1) (values (pq/q-all) s1))
+      ((fx= kind 2)
+       (bind ((xs (list i64)) (s2 i64)) (gen-rand-k 1 40 univ s1 nil)
+         (values (pq/q-leaf (ps/posting-set-from-sorted-i32 (i32-vec-from-list xs))) s2)))
+      ((fx= kind 3)
+       (bind ((a pq/Query) (s2 i64)) (gen-rand-query (fx- d 1) univ s1)
+         (values (pq/q-not a) s2)))
+      ((fx= kind 4)
+       (bind ((a pq/Query) (s2 i64)) (gen-rand-query (fx- d 1) univ s1)
+         (bind ((b pq/Query) (s3 i64)) (gen-rand-query (fx- d 1) univ s2)
+           (values (pq/q-andnot a b) s3))))
+      ((fx= kind 5)
+       (bind ((a pq/Query) (s2 i64)) (gen-rand-query (fx- d 1) univ s1)
+         (bind ((b pq/Query) (s3 i64)) (gen-rand-query (fx- d 1) univ s2)
+           (bind ((c pq/Query) (s4 i64)) (gen-rand-query (fx- d 1) univ s3)
+             (values (pq/q-and (vec a b c)) s4)))))
+      (t
+       (bind ((a pq/Query) (s2 i64)) (gen-rand-query (fx- d 1) univ s1)
+         (bind ((b pq/Query) (s3 i64)) (gen-rand-query (fx- d 1) univ s2)
+           (bind ((c pq/Query) (s4 i64)) (gen-rand-query (fx- d 1) univ s3)
+             (values (pq/q-or (vec a b c)) s4))))))))
+
+;; Verify 150 random Boolean query ASTs against independent sorted-list reference oracle.
+(def- test-rand-queries ((i i64) (n i64) (seed i64) (dig i64)) -> i64
+  (if (fx>= i n)
+    dig
+    (bind ((q pq/Query) (s1 i64)) (gen-rand-query 3 300 seed)
+      (let* ((want (ref-eval-query q 300))
+             (got (pq/eval-query q 300))
+             (d1 (verify-ps-vs-list got want "rand-query")))
+        (test-rand-queries (fx+ i 1) n s1 (mix-digest dig d1))))))
+
+;; Run depth-10,000 flattening, 500-deep left/right/andnot chains, balanced SU trees (W=4..64), and random ASTs.
+(def- test-query-engine () -> i64
+  (let* (;; 1. Depth-10,000 nested QOr flattening & exact evaluation (zero recursion stack overflow!).
+         (deep-or (build-deep-or 0 10000 (pq/q-empty)))
+         (simp-or (pq/query-simplify deep-or))
+         (_ (check (pq/qor-p simp-or) "depth-10000 QOr flattens to single QOr"))
+         (_ (check-eq (vec-len (pq/qor-children simp-or)) 7500 "depth-10000 QOr drops 2500 QEmpty"))
+         (d1
+           (bind ((res ps/PostingSet) (pk i64)) (pq/eval-query-with-stats deep-or 2048)
+             (let* ((_ (check (fx<= pk 1) (cat "depth-10000 QOr peak=" (str pk) " > 1")))
+                    (_ (check-eq (ps/posting-set-count res) 768 "depth-10000 QOr exact 768 docs")))
+               (mix-digest pk (ps/posting-set-count res)))))
+         ;; 2. Depth-10,000 nested QAnd flattening & exact evaluation.
+         (deep-and (build-deep-and 0 10000 (pq/q-all)))
+         (simp-and (pq/query-simplify deep-and))
+         (_ (check (pq/qand-p simp-and) "depth-10000 QAnd flattens to single QAnd"))
+         (d2
+           (bind ((res ps/PostingSet) (pk i64)) (pq/eval-query-with-stats deep-and 512)
+             (let* ((_ (check (fx<= pk 1) (cat "depth-10000 QAnd peak=" (str pk) " > 1")))
+                    (_ (check-eq (ps/posting-set-count res) 169 "depth-10000 QAnd exact [31,200) = 169 docs")))
+               (mix-digest pk (ps/posting-set-count res)))))
+         ;; 3. Un-collapsible 500-deep left chain, right chain, and right QAndNot chain: MUST have peak <= 1!
+         (lc (build-alt-left-chain 0 500 (pq/q-leaf (ps/posting-set-range 0 150))))
+         (d3
+           (bind ((res ps/PostingSet) (pk i64)) (pq/eval-query-with-stats lc 500)
+             (let ((_ (check (fx<= pk 1) (cat "500-deep alt left chain peak=" (str pk) " > 1"))))
+               (mix-digest pk (ps/posting-set-count res)))))
+         (rc (build-alt-right-chain 0 500 (pq/q-leaf (ps/posting-set-range 0 150))))
+         (d4
+           (bind ((res ps/PostingSet) (pk i64)) (pq/eval-query-with-stats rc 500)
+             (let ((_ (check (fx<= pk 1) (cat "500-deep alt right chain peak=" (str pk) " > 1"))))
+               (mix-digest pk (ps/posting-set-count res)))))
+         (anc (build-andnot-right-chain 0 500 (pq/q-leaf (ps/posting-set-range 0 180))))
+         (d5
+           (bind ((res ps/PostingSet) (pk i64)) (pq/eval-query-with-stats anc 500)
+             (let ((_ (check (fx<= pk 1) (cat "500-deep andnot right chain peak=" (str pk) " > 1"))))
+               (mix-digest pk (ps/posting-set-count res)))))
+         ;; 4. Balanced binary trees of width W = 4, 8, 16, 32, 64: peak <= floor(log2(W + 1)) + exact parity.
+         (b4 (check-balanced-su 2 500))
+         (b8 (check-balanced-su 3 500))
+         (b16 (check-balanced-su 4 500))
+         (b32 (check-balanced-su 5 500))
+         (b64 (check-balanced-su 6 500))
+         ;; 5. 150 randomized ASTs vs reference evaluator.
+         (dr (test-rand-queries 0 150 987654321 1)))
+    (mix-digest (fx+ (fx+ d1 d2) (fx+ d3 (fx+ d4 d5))) (fx+ (fx+ b4 b8) (fx+ b16 (fx+ b32 (fx+ b64 dr)))))))
+
+;; ============================================================================
+;; 5. ScoreAccum Exact Parity vs Dense Reference + 1M Sparse + Tie-Breaking
+;; ============================================================================
+
+;; Feed identical deterministic updates into lazy ScoreAccum from seed.
+(def- sa-parity-feed-lazy! ((acc pq/ScoreAccum) (i i64) (n i64) (univ i64) (seed i64)) -> pq/ScoreAccum
+  (if (fx>= i n)
+    acc
+    (let* ((s1 (rng-next seed))
+           (doc (rng-mod s1 univ))
+           (s2 (rng-next s1))
+           (delta (f64* (f64 (fx- (rng-mod s2 17) 3)) 0.25)))
+      (sa-parity-feed-lazy! (pq/score-accum-add! acc doc delta) (fx+ i 1) n univ s2))))
+
+;; Feed identical deterministic updates into dense reference arrays (rscores, rhits) from seed.
+(def- sa-parity-feed-ref! ((rscores !f64-vec) (rhits !i32-vec)
+                           (i i64) (n i64) (univ i64) (seed i64)) -> (values f64-vec i32-vec)
+  (if (fx>= i n)
+    (values rscores rhits)
+    (let* ((s1 (rng-next seed))
+           (doc (rng-mod s1 univ))
+           (s2 (rng-next s1))
+           (delta (f64* (f64 (fx- (rng-mod s2 17) 3)) 0.25))
+           (old-s (f64-vec-ref rscores doc))
+           (old-h (i32-vec-ref rhits doc)))
+      (sa-parity-feed-ref! (f64-vec-set rscores doc (f64+ old-s delta))
+                           (i32-vec-set rhits doc (fx+ old-h 1))
+                           (fx+ i 1) n univ s2))))
+
+;; Compare ScoreHit a vs b under (score desc, doc-id asc).
+(def- hit-better-ref? ((a pq/ScoreHit) (b pq/ScoreHit)) -> bool
+  (let ((sa (pq/scorehit-score a)) (sb (pq/scorehit-score b)))
+    (or (f64> sa sb) (and (f64= sa sb) (fx< (pq/scorehit-doc a) (pq/scorehit-doc b))))))
+
+;; Insert ScoreHit into descending-sorted reference top-k list (kept trimmed to <= k).
+(def- ref-topk-ins ((h pq/ScoreHit) (xs (list pq/ScoreHit)) (k i64)) -> (list pq/ScoreHit)
+  (cond
+    ((fx<= k 0) nil)
+    ((null xs) (list h))
+    ((hit-better-ref? h (car xs)) (cons h (take-list xs (fx- k 1))))
+    (t (cons (car xs) (ref-topk-ins h (cdr xs) (fx- k 1))))))
+
+;; Return first k elements of a ScoreHit list.
+(def- take-list ((xs (list pq/ScoreHit)) (k i64)) -> (list pq/ScoreHit)
+  (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (take-list (cdr xs) (fx- k 1)))))
+
+;; Compute reference top-k from dense (rscores, rhits) arrays for hits >= min-hits.
+(def- dense-ref-topk ((rscores f64-vec) (rhits i32-vec) (i i64) (univ i64)
+                      (k i64) (min-hits i64) (acc (list pq/ScoreHit))) -> (list pq/ScoreHit)
+  (if (fx>= i univ)
+    acc
+    (let ((h (i32-vec-ref rhits i)))
+      (if (fx< h min-hits)
+        (dense-ref-topk rscores rhits (fx+ i 1) univ k min-hits acc)
+        (dense-ref-topk rscores rhits (fx+ i 1) univ k min-hits
+                        (ref-topk-ins (pq/make-scorehit i (f64-vec-ref rscores i) h) acc k))))))
+
+;; Verify ScoreAccum top-k vector matches dense reference list element-for-element (doc, score, hits).
+(def- check-topk-eq ((got (vec pq/ScoreHit)) (want (list pq/ScoreHit)) (i i64) (label str)) -> i64
+  (if (null want)
+    (check-eq i (vec-len got) (cat label " len"))
+    (let* ((_ (check (fx< i (vec-len got)) (cat label " missing element")))
+           (g (vec-ref got i))
+           (w (car want))
+           (_ (check-eq (pq/scorehit-doc g) (pq/scorehit-doc w) (cat label " doc")))
+           (_ (check-eq (pq/scorehit-hits g) (pq/scorehit-hits w) (cat label " hits")))
+           (_ (check-f64 (pq/scorehit-score g) (pq/scorehit-score w) 1e-12 (cat label " score"))))
+      (check-topk-eq got (cdr want) (fx+ i 1) label))))
+
+;; Verify sparse 1,000,000-doc ScoreAccum (50 sparse docs, chunk batch, posting stream, exact ties).
+(def- test-score-accum () -> i64
+  (let* (;; 1. Dense-vs-Lazy randomized parity (univ=4096, 3000 updates, ties, min-hits=1,2,3).
+         (d1
+           (let (((acc pq/ScoreAccum) (sa-parity-feed-lazy! (pq/score-accum-new 4096) 0 3000 4096 424242)))
+             (bind ((rscores f64-vec) (rhits i32-vec))
+                   (sa-parity-feed-ref! (f64-vec-make 4096 0.0) (i32-vec-make 4096 0) 0 3000 4096 424242)
+               (let* ((g1 (pq/score-accum-topk acc 25 1))
+                      (w1 (dense-ref-topk rscores rhits 0 4096 25 1 nil))
+                      (_ (check-topk-eq g1 w1 0 "sa-parity-mh1"))
+                      (g2 (pq/score-accum-topk acc 25 2))
+                      (w2 (dense-ref-topk rscores rhits 0 4096 25 2 nil))
+                      (_ (check-topk-eq g2 w2 0 "sa-parity-mh2"))
+                      (g3 (pq/score-accum-topk acc 15 3))
+                      (w3 (dense-ref-topk rscores rhits 0 4096 15 3 nil))
+                      (_ (check-topk-eq g3 w3 0 "sa-parity-mh3")))
+                 (mix-digest (pq/score-accum-touched-docs acc) (pq/score-accum-touched-chunks acc))))))
+         ;; 2. 1,000,000-doc sparse universe: 50 sparse touches across 50 distant chunks + tie-breaking!
+         ((a0 pq/ScoreAccum) (pq/score-accum-new 1000000))
+         ((a1 pq/ScoreAccum) (feed-sparse-1m a0 0 50))
+         (_ (check (fx<= (pq/score-accum-touched-chunks a1) 50) "1M sparse allocates <= 50 chunks"))
+         (_ (check-eq (pq/score-accum-touched-docs a1) 50 "1M sparse touched docs == 50"))
+         (tk (pq/score-accum-topk a1 10 1))
+         (_ (check-eq (vec-len tk) 10 "1M sparse topk len 10"))
+         ;; All 50 docs had equal score 5.0 -> exact deterministic doc-id ascending order!
+         (_ (check-eq (pq/scorehit-doc (vec-ref tk 0)) 0 "tie-break #0 == doc 0"))
+         (_ (check-eq (pq/scorehit-doc (vec-ref tk 1)) 19997 "tie-break #1 == doc 19997"))
+         (_ (check-eq (pq/scorehit-doc (vec-ref tk 9)) 179973 "tie-break #9 == doc 179973"))
+         ;; 3. score-accum-add-chunk!, score-accum-add-chunk-deltas!, and score-accum-add-posting!
+         ((b0 pq/ScoreAccum) (pq/score-accum-new 1000000))
+         ;; Chunk 1000 (docs 64000..64063): set bits 0, 5 in lo32 (33) and bit 31 in hi32 (doc 64063 = bit 31 of hi32 = 2147483648).
+         ((b1 pq/ScoreAccum) (pq/score-accum-add-chunk! b0 1000 33 2147483648 2.5))
+         ((b2 pq/ScoreAccum) (pq/score-accum-add-chunk-deltas! b1 1000 (i32-vec-from-list (list 5 63)) (f64-vec-from-list (list 1.5 3.0)) 0 2))
+         ((b3 pq/ScoreAccum) (pq/score-accum-add-posting! b2 (ps/posting-set-from-sorted-i32 (i32-vec-from-list (list 64000 64005 999999))) 1.0))
+         (_ (check-f64 (pq/score-accum-doc-score b3 64063) 5.5 1e-12 "doc 64063 score 2.5+3.0"))
+         (_ (check-eq (pq/score-accum-doc-hits b3 64063) 2 "doc 64063 hits 2"))
+         (_ (check-f64 (pq/score-accum-doc-score b3 64005) 5.0 1e-12 "doc 64005 score 2.5+1.5+1.0"))
+         (_ (check-eq (pq/score-accum-doc-hits b3 64005) 3 "doc 64005 hits 3"))
+         (_ (check-f64 (pq/score-accum-doc-score b3 999999) 1.0 1e-12 "doc 999999 score 1.0"))
+         (btk (pq/score-accum-topk b3 2 2))
+         (_ (check-eq (vec-len btk) 2 "min-hits=2 returns 2 docs"))
+         (_ (check-eq (pq/scorehit-doc (vec-ref btk 0)) 64063 "best doc 64063"))
+         (_ (check-eq (pq/scorehit-doc (vec-ref btk 1)) 64005 "second doc 64005")))
+    (mix-digest d1 (pq/score-accum-touched-docs b3))))
+
+;; Touch 50 sparse docs spaced by 19997 across [0, 1,000,000) with identical score 5.0.
+(def- feed-sparse-1m ((acc pq/ScoreAccum) (i i64) (n i64)) -> pq/ScoreAccum
+  (if (fx>= i n) acc (feed-sparse-1m (pq/score-accum-add! acc (fx* i 19997) 5.0) (fx+ i 1) n)))
+
+;; Pure test entrypoint verified for exact -O1 == -O2 == GC64K parity.
+(def main () -> str
+  (let* ((d1 (test-boundaries))
+         (d2 (test-rand-diff-loop 0 2048 123456789 1))
+         (d3 (test-query-engine))
+         (d4 (test-score-accum))
+         (dig (mix-digest (mix-digest d1 d2) (mix-digest d3 d4))))
+    (cat "PASS posting_set_test: 2048 diff + 10000 depth + SU(4..64) + ScoreAccum(1M) digest=" (str dig))))
+
+;; ============================================================================
+;; 6. Real Before-vs-After Benchmarks (500K Universe, Wall Time + VmHWM RSS)
+;; ============================================================================
+
+;; Parse decimal integer starting at index i in s.
+(def- parse-dec-at ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        acc))))
+
+;; Skip spaces/tabs starting at index i in s.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 9)) (skip-ws s (fx+ i 1) n) i))))
+
+;; Read process peak RSS (VmHWM in KiB) from /proc/self/status, or -1 if unavailable.
+(def- read-vmhwm-kb () -> i64 !fs-ro
+  (let* ((txt (read-file "/proc/self/status"))
+         (p (string-find txt "VmHWM:" 0)))
+    (if (fx< p 0)
+      -1
+      (let ((q (skip-ws txt (fx+ p 6) (len txt))))
+        (parse-dec-at txt q (len txt) 0)))))
+
+;; Fill sorted i32-vec with stride-spaced docs starting at off up to univ.
+(def- make-strided-i32 ((dst !i32-vec) (i i64) (n i64) (off i64) (step i64)) -> i32-vec
+  (if (fx>= i n) dst (make-strided-i32 (i32-vec-set dst i (fx+ off (fx* i step))) (fx+ i 1) n off step)))
+
+;; Naive Before baseline: two-pointer sorted i32-vec intersection.
+(def- naive-i32-and! ((a i32-vec) (ia i64) (na i64) (b i32-vec) (ib i64) (nb i64) (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+  (if (or (fx>= ia na) (fx>= ib nb))
+    (values dst k)
+    (let ((da (i32-vec-ref a ia)) (db (i32-vec-ref b ib)))
+      (cond
+        ((fx= da db) (naive-i32-and! a (fx+ ia 1) na b (fx+ ib 1) nb (i32-vec-set dst k da) (fx+ k 1)))
+        ((fx< da db) (naive-i32-and! a (fx+ ia 1) na b ib nb dst k))
+        (t (naive-i32-and! a ia na b (fx+ ib 1) nb dst k))))))
+
+;; Naive Before baseline: two-pointer sorted i32-vec union.
+(def- naive-i32-or! ((a i32-vec) (ia i64) (na i64) (b i32-vec) (ib i64) (nb i64) (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+  (cond
+    ((and (fx< ia na) (fx< ib nb))
+     (let ((da (i32-vec-ref a ia)) (db (i32-vec-ref b ib)))
+       (cond
+         ((fx= da db) (naive-i32-or! a (fx+ ia 1) na b (fx+ ib 1) nb (i32-vec-set dst k da) (fx+ k 1)))
+         ((fx< da db) (naive-i32-or! a (fx+ ia 1) na b ib nb (i32-vec-set dst k da) (fx+ k 1)))
+         (t (naive-i32-or! a ia na b (fx+ ib 1) nb (i32-vec-set dst k db) (fx+ k 1))))))
+    ((fx< ia na) (naive-i32-or! a (fx+ ia 1) na b ib nb (i32-vec-set dst k (i32-vec-ref a ia)) (fx+ k 1)))
+    ((fx< ib nb) (naive-i32-or! a ia na b (fx+ ib 1) nb (i32-vec-set dst k (i32-vec-ref b ib)) (fx+ k 1)))
+    (t (values dst k))))
+
+;; Naive Before baseline: two-pointer sorted i32-vec difference a \ b.
+(def- naive-i32-andnot! ((a i32-vec) (ia i64) (na i64) (b i32-vec) (ib i64) (nb i64) (dst !i32-vec) (k i64)) -> (values i32-vec i64)
+  (cond
+    ((fx>= ia na) (values dst k))
+    ((fx>= ib nb) (naive-i32-andnot! a (fx+ ia 1) na b ib nb (i32-vec-set dst k (i32-vec-ref a ia)) (fx+ k 1)))
+    (t
+     (let ((da (i32-vec-ref a ia)) (db (i32-vec-ref b ib)))
+       (cond
+         ((fx= da db) (naive-i32-andnot! a (fx+ ia 1) na b (fx+ ib 1) nb dst k))
+         ((fx< da db) (naive-i32-andnot! a (fx+ ia 1) na b ib nb (i32-vec-set dst k da) (fx+ k 1)))
+         (t (naive-i32-andnot! a ia na b (fx+ ib 1) nb dst k)))))))
+
+;; Benchmark loop for naive sorted i32-vec (A OR B) AND C \ D across iters iterations.
+(def- bench-naive-set-loop ((a i32-vec) (b i32-vec) (c i32-vec) (d i32-vec) (i i64) (iters i64) (acc i64)) -> i64
+  (if (fx>= i iters)
+    acc
+    (let ((na (i32-vec-len a)) (nb (i32-vec-len b)) (nc (i32-vec-len c)) (nd (i32-vec-len d)))
+      (bind ((u i32-vec) (nu i64)) (naive-i32-or! a 0 na b 0 nb (i32-vec-make (fx+ na nb) 0) 0)
+        (bind ((t1 i32-vec) (nt1 i64)) (naive-i32-and! u 0 nu c 0 nc (i32-vec-make (if (fx< nu nc) nu nc) 0) 0)
+          (bind ((_r i32-vec) (nr i64)) (naive-i32-andnot! t1 0 nt1 d 0 nd (i32-vec-make nt1 0) 0)
+            (bench-naive-set-loop a b c d (fx+ i 1) iters (fx+ acc nr))))))))
+
+;; Benchmark loop for WP60/Dense PostingSet (A OR B) AND C \ D across iters iterations.
+;; @opt-hot
+(def- bench-ps-set-loop ((a ps/PostingSet) (b ps/PostingSet) (c ps/PostingSet) (d ps/PostingSet)
+                         (i i64) (iters i64) (acc i64)) -> i64
+  (if (fx>= i iters)
+    acc
+    (let* ((u (ps/posting-set-or a b))
+           (t1 (ps/posting-set-and u c))
+           (r (ps/posting-set-andnot t1 d)))
+      (bench-ps-set-loop a b c d (fx+ i 1) iters (fx+ acc (ps/posting-set-count r))))))
+
+;; Naive Before baseline: O(num_docs) dense score+hit arrays for 500K universe, sparse 200 touches, full 500K scan.
+(def- naive-dense-score-once ((nd i64) (seed i64)) -> i64
+  (let* (((sc !f64-vec) (f64-vec-make nd 0.0))
+         ((ht !i32-vec) (i32-vec-make nd 0)))
+    (bind ((sc1 f64-vec) (ht1 i32-vec)) (naive-dense-touch! sc ht 0 200 nd seed)
+      (naive-dense-best sc1 ht1 0 nd -1 -1.0e300))))
+
+;; Apply 200 sparse score updates to dense O(num_docs) arrays.
+(def- naive-dense-touch! ((sc !f64-vec) (ht !i32-vec) (i i64) (n i64) (nd i64) (seed i64)) -> (values f64-vec i32-vec)
+  (if (fx>= i n)
+    (values sc ht)
+    (let* ((s1 (rng-next seed))
+           (doc (rng-mod s1 nd))
+           (os (f64-vec-ref sc doc))
+           (oh (i32-vec-ref ht doc)))
+      (naive-dense-touch! (f64-vec-set sc doc (f64+ os 1.5)) (i32-vec-set ht doc (fx+ oh 1)) (fx+ i 1) n nd s1))))
+
+;; Linear scan across all nd docs to find top doc (O(nd) per sparse query!).
+(def- naive-dense-best ((sc f64-vec) (ht i32-vec) (i i64) (nd i64) (best-id i64) (best-s f64)) -> i64
+  (cond
+    ((fx>= i nd) best-id)
+    ((fx> (i32-vec-ref ht i) 0)
+     (let ((v (f64-vec-ref sc i)))
+       (if (f64> v best-s)
+         (naive-dense-best sc ht (fx+ i 1) nd i v)
+         (naive-dense-best sc ht (fx+ i 1) nd best-id best-s))))
+    (t (naive-dense-best sc ht (fx+ i 1) nd best-id best-s))))
+
+;; Repeat naive dense O(nd) scoring iters times.
+(def- bench-naive-score-loop ((nd i64) (i i64) (iters i64) (acc i64)) -> i64
+  (if (fx>= i iters) acc (bench-naive-score-loop nd (fx+ i 1) iters (fx+ acc (naive-dense-score-once nd (fx+ 101 i))))))
+
+;; After: Lazy 64-doc ScoreAccum scoring 200 sparse touches in 500K universe + top-10 extraction.
+(def- lazy-score-once ((nd i64) (seed i64)) -> i64
+  (let* (((a0 pq/ScoreAccum) (pq/score-accum-new nd))
+         ((a1 pq/ScoreAccum) (lazy-touch-loop a0 0 200 nd seed))
+         (tk (pq/score-accum-topk a1 10 1)))
+    (if (fx> (vec-len tk) 0) (pq/scorehit-doc (vec-ref tk 0)) -1)))
+
+;; Apply 200 sparse score updates to lazy ScoreAccum.
+;; @opt-hot
+(def- lazy-touch-loop ((acc pq/ScoreAccum) (i i64) (n i64) (nd i64) (seed i64)) -> pq/ScoreAccum
+  (if (fx>= i n)
+    acc
+    (let* ((s1 (rng-next seed))
+           (doc (rng-mod s1 nd)))
+      (lazy-touch-loop (pq/score-accum-add! acc doc 1.5) (fx+ i 1) n nd s1))))
+
+;; Repeat lazy ScoreAccum scoring iters times.
+(def- bench-lazy-score-loop ((nd i64) (i i64) (iters i64) (acc i64)) -> i64
+  (if (fx>= i iters) acc (bench-lazy-score-loop nd (fx+ i 1) iters (fx+ acc (lazy-score-once nd (fx+ 101 i))))))
+
+;; Isolated BEFORE benchmark entrypoint (run in its own process for unpolluted VmHWM peak RSS).
+(def bench-before () -> str (!io !fs-ro)
+  (let* ((va (make-strided-i32 (i32-vec-make 100000 0) 0 100000 0 5))
+         (vb (make-strided-i32 (i32-vec-make 100000 0) 0 100000 2 5))
+         (vc (make-strided-i32 (i32-vec-make 125000 0) 0 125000 0 4))
+         (vd (make-strided-i32 (i32-vec-make 50000 0) 0 50000 0 10))
+         (t0 (sys-time-ns))
+         (cset (bench-naive-set-loop va vb vc vd 0 20 0))
+         (t1 (sys-time-ns))
+         (csc (bench-naive-score-loop 500000 0 40 0))
+         (t2 (sys-time-ns))
+         (hwm (read-vmhwm-kb))
+         (set-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (sc-ms (f64/ (f64 (fx- t2 t1)) 1000000.0)))
+    (cat "BEFORE(naive i32-vec + dense 500K Score): set_20x_ms=" (str set-ms)
+         " score_40x_ms=" (str sc-ms) " VmHWM_KiB=" (str hwm)
+         " chk=" (str cset) "," (str csc))))
+
+;; Isolated AFTER benchmark entrypoint (run in its own process for unpolluted VmHWM peak RSS).
+(def bench-after () -> str (!io !fs-ro)
+  (let* ((pa (ps/posting-set-from-sorted-i32 (make-strided-i32 (i32-vec-make 100000 0) 0 100000 0 5)))
+         (pb (ps/posting-set-from-sorted-i32 (make-strided-i32 (i32-vec-make 100000 0) 0 100000 2 5)))
+         (pc (ps/posting-set-from-sorted-i32 (make-strided-i32 (i32-vec-make 125000 0) 0 125000 0 4)))
+         (pd (ps/posting-set-from-sorted-i32 (make-strided-i32 (i32-vec-make 50000 0) 0 50000 0 10)))
+         (t0 (sys-time-ns))
+         (cset (bench-ps-set-loop pa pb pc pd 0 20 0))
+         (t1 (sys-time-ns))
+         (csc (bench-lazy-score-loop 500000 0 40 0))
+         (t2 (sys-time-ns))
+         (hwm (read-vmhwm-kb))
+         (set-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (sc-ms (f64/ (f64 (fx- t2 t1)) 1000000.0)))
+    (cat "AFTER(WP60 PostingSet + Lazy 64-doc ScoreAccum): set_20x_ms=" (str set-ms)
+         " score_40x_ms=" (str sc-ms) " VmHWM_KiB=" (str hwm)
+         " chk=" (str cset) "," (str csc))))
