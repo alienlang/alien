@@ -1785,7 +1785,7 @@
         (xa-be-x64-load-imm-call-args imm-regs loc-map vmap fr data-map)
         (xa-be-x64-win64-dup-var-floats items nfixed)))))
 
-;; Lower call.ext.raw for target descriptor td (SysV 0..16 args or Win64 0..16 args with 32B shadow space).
+;; Lower call.ext.raw for target descriptor td (SysV 0..64 args or Win64 0..64 args with 32B shadow space).
 (def xa-be-x64-emit-call-ext-raw-td (dsts args loc-map vmap fr valtbl data-map td st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
@@ -1798,8 +1798,8 @@
          (nf (nth 1 meta))
          (spill-bytes (nth 2 meta)))
     (cond
-      ((fx> (xa-list-len cargs) 16)
-       (error (cat "x64 call.ext.raw exceeds 16-parameter FFI v2 limit: " c-name)))
+      ((fx> (xa-list-len cargs) 64)
+       (error (cat "x64 call.ext.raw exceeds 64-parameter FFI limit: " c-name)))
       ((and (not win64-p) (fx= spill-bytes 0))
        (let ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
          (->> (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st1) st1)
@@ -1896,8 +1896,8 @@
          (swap-gs-p (and (or lib-p out-obj-p) (not tc-r15-p)))
          (zero-skip-p (and swap-gs-p (not lib-p))))
     (cond
-      ((fx> (xa-list-len cargs) 16)
-       (error (cat "x64 call.ext exceeds 16-parameter FFI v2 limit: " c-name)))
+      ((fx> (xa-list-len cargs) 64)
+       (error (cat "x64 call.ext exceeds 64-parameter FFI limit: " c-name)))
       ((and (not win64-p) (not tc-r15-p) (fx= spill-bytes 0))
        (xa-be-x64-emit-call-ext dsts args loc-map vmap fr valtbl data-map st))
       (t

@@ -533,6 +533,7 @@
         "rt_ffi_parse_i64_to" "rt_ffi_parse_f64_to" "rt_ffi_read_leb128_to" "rt_ffi_read_zigzag_to" "rt_ffi_read_zigzag_array"
         "rt_ffi_write_leb128" "rt_ffi_write_zigzag" "rt_ffi_write_zigzag_from" "rt_ffi_write_zigzag_array" "rt_ffi_write_bytes"
         "rt_ffi_write_i64_dec" "rt_ffi_crc32" "rt_ffi_crc32c" "rt_ffi_crc32c_update" "rt_ffi_find_byte" "rt_ffi_write_i32_vec"
+        "rt_ffi_val_to_i64" "rt_ffi_val_to_u64" "rt_ffi_val_to_i32" "rt_ffi_val_to_u32" "rt_ffi_val_to_f64" "rt_ffi_val_to_f32" "rt_ffi_val_to_bool" "rt_ffi_val_to_cstr_buf" "rt_ffi_cleanup_pop_one"
         "rt_ffi_zc_aes128_gcm_seal" "rt_ffi_zc_aes128_gcm_open" "rt_ffi_zc_aes128_gcm_open_noclobb"
         "rt_ffi_zc_aes256_gcm_seal" "rt_ffi_zc_aes256_gcm_open" "rt_ffi_zc_aes256_gcm_open_noclobb"
         "rt_ffi_zc_chacha20_poly1305_seal" "rt_ffi_zc_chacha20_poly1305_open" "rt_ffi_zc_chacha20_poly1305_open_noclobb"
