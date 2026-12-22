@@ -401,29 +401,35 @@
   ;; Scan end offset of a Lean identifier token starting at byte offset `start` in `text`.
   (def- scan-ident-end ((text str) (start i64) (n i64)) -> i64 (scan-ident-end-loop text start start n))
 
-  ;; True iff byte c cannot join an identifier or dotted field projection around a command keyword.
-  (def- cmd-sep-byte? ((c i64)) -> bool (and (not (lean-word-byte? c)) (not (fx= c 46))))
+  ;; True iff byte c cannot join an identifier (ASCII or UTF-8 non-ASCII / guillemets) or dotted projection around a command keyword.
+  (def- cmd-sep-byte? ((c i64)) -> bool (and (fx< c 128) (not (lean-word-byte? c)) (not (fx= c 46))))
 
   ;; Lean declaration visibility/modifier keywords allowed before a command.
   (def- lean-mod-keywords () -> (list str)
     (list "private" "protected" "noncomputable" "partial" "unsafe" "nonrec" "local" "scoped"))
 
-  ;; Known Lean 4 `#command` tokens (prevents BitVec literals like `0#w` or `#[` from truncating spans) (Opus L2/L3).
+  ;; Known Lean 4 `#command` tokens (prevents BitVec literals like `0#w` or `#[` from truncating spans) (Opus L2/L3/Sol H1).
   (def- lean-hash-commands () -> (list str)
-    (list "#guard" "#guard_msgs" "#eval" "#check" "#check_failure" "#print" "#reduce" "#synth"
-          "#exit" "#align" "#help" "#where" "#test" "#lint" "#find" "#time" "#minimize_imports"))
+    (list "#guard" "#guard_expr" "#guard_msgs" "#guard_panic" "#eval" "#check" "#check_failure"
+          "#check_tactic" "#check_tactic_failure" "#check_simp" "#with_exporting" "#print"
+          "#reduce" "#synth" "#exit" "#align" "#help" "#where" "#test" "#lint" "#find" "#time" "#minimize_imports"))
 
   ;; Complete Lean 4 declaration/command starter keywords (excluding `open`/`set_option` which check trailing `in`) (Sol H1).
   (def- lean-cmd-keywords () -> (list str)
     (list "theorem" "lemma" "example" "def" "abbrev" "opaque" "instance" "inductive" "coinductive"
           "structure" "class" "axiom" "namespace" "section" "end" "attribute" "universe" "universes"
-          "variable" "variables" "run_cmd" "run_meta" "run_elab" "macro" "macro_rules" "syntax" "elab" "elab_rules"
+          "variable" "variables" "include" "omit" "run_cmd" "run_meta" "run_elab"
+          "macro" "macro_rules" "syntax" "elab" "elab_rules"
           "notation" "infix" "infixl" "infixr" "prefix" "postfix" "declare_syntax_cat"
           "initialize" "builtin_initialize" "export" "import" "mutual" "deriving"))
 
-  ;; True iff s at offset pos starts a known Lean `#command` (not `0#w` BitVec or `#[` array literal) (Opus L2/L3).
+  ;; True iff s at offset pos starts any `#ident` token (used at start of a line where `#ident` is always a command).
+  (def- any-hash-ident-at? ((s str) (pos i64) (n i64)) -> bool
+    (and (fx< (fx+ pos 1) n) (fx= (byte s pos) 35) (ident-byte? (byte s (fx+ pos 1)) t)))
+
+  ;; True iff s at offset pos starts a known Lean `#command` (not `0#w` BitVec or `#[` array literal) (Opus L2/L3/Sol H1).
   (def- hash-cmd-at? ((s str) (pos i64) (n i64)) -> bool
-    (if (not (and (fx< (fx+ pos 1) n) (fx= (byte s pos) 35) (ident-byte? (byte s (fx+ pos 1)) t)))
+    (if (not (any-hash-ident-at? s pos n))
       nil
       (let ((e (scan-kw-end s (fx+ pos 1) n)))
         (and (or (fx>= e n) (cmd-sep-byte? (byte s e)))
@@ -458,15 +464,15 @@
                (t (open-has-in? s e n kws)))))
           (t (open-has-in? s (fx+ i 1) n kws))))))
 
-  ;; True iff s at offset pos starts a Lean command/declaration terminating an open span (zero-copy) (Sol H1/M5/Opus L2/L3).
+  ;; True iff s at offset pos starts a Lean command/declaration terminating an open span (zero-copy) (Sol H1/M5/Opus L1/L2/L3).
   (def- lean-cmd-boundary-at? ((s str) (pos i64) (n i64)) -> bool
     (let ((p0 (skip-ws-col s pos n)))
       (cond
         ((fx>= p0 n) nil)
-        ((hash-cmd-at? s p0 n) t)
+        ((any-hash-ident-at? s p0 n) t)
         (t
          (let* ((m0 (strip-mods-pos s p0 n)))
-           (if (hash-cmd-at? s m0 n) t
+           (if (any-hash-ident-at? s m0 n) t
              (let* ((e (scan-ident-end s m0 n)) (tok (if (fx> e m0) (sub s m0 e) "")))
                (cond
                  ((member tok (lean-cmd-keywords)) t)

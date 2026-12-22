@@ -397,6 +397,10 @@
 (def- test-round6-seal ((st (pair (list str) i64))) -> (pair (list str) i64)
   (let* ((u-forall (bytes-from-list (list 226 136 128)))
          (u-le (bytes-from-list (list 226 137 164)))
+         (u-alpha (bytes-from-list (list 206 177)))
+         (u-beta (bytes-from-list (list 206 178)))
+         (u-laquo (bytes-from-list (list 194 171)))
+         (u-raquo (bytes-from-list (list 194 187)))
          (u-lines (list
                     (cat "theorem u1 : " u-forall " x : Nat, x " u-le " x := by intro x; exact Nat.le_refl x #guard false")
                     (cat "/- " u-forall u-le " -/ theorem u2 : True := by /- " u-forall u-le " -/ trivial #guard false")
@@ -412,7 +416,16 @@
                     "/- lead -/  rfl"
                     "  theorem lc2 : 1 = 1 := by"
                     (cat "  /- " u-forall " /- inner -/ " u-le " -/  rfl")
-                    "/- cmt -/ def after_lc : Nat := 1"))
+                    "/- cmt -/ def after_lc : Nat := 1"
+                    "theorem ge1 : True := by trivial #guard_expr 1 =~ 2"
+                    "theorem ge2 : True := by"
+                    "  trivial"
+                    "  #guard_expr 1 =~ 2"
+                    "theorem om1 : True := by trivial omit x"
+                    (cat "theorem bv_uni (" u-alpha "variable" u-beta " : Nat) : 0#" u-alpha "variable" u-beta " = 0#" u-alpha "variable" u-beta " := by")
+                    "  rfl"
+                    (cat "theorem bv_guil (" u-laquo "variable" u-raquo " : Nat) : 0#" u-laquo "variable" u-raquo " = 0#" u-laquo "variable" u-raquo " := by")
+                    "  rfl"))
          (c-u1 (vm/find-thm-col-span u-lines "u1"))
          (c-u2 (vm/find-thm-col-span u-lines "u2"))
          (c-u3 (vm/find-thm-col-span u-lines "u3"))
@@ -423,6 +436,11 @@
          (c-bv2 (vm/find-thm-col-span u-lines "bv2"))
          (c-lc1 (vm/find-thm-col-span u-lines "lc1"))
          (c-lc2 (vm/find-thm-col-span u-lines "lc2"))
+         (c-ge1 (vm/find-thm-col-span u-lines "ge1"))
+         (c-ge2 (vm/find-thm-col-span u-lines "ge2"))
+         (c-om1 (vm/find-thm-col-span u-lines "om1"))
+         (c-bvu (vm/find-thm-col-span u-lines "bv_uni"))
+         (c-bvg (vm/find-thm-col-span u-lines "bv_guil"))
          (st (chk "Sol H1/Opus L1 UTF-8 char column counting (multibyte forall/le, comments, multiline string) & trailing variable/open"
                (and (fx= (vm/ThmSpan-lo c-u1) 1) (fx= (vm/ThmSpan-lo-col c-u1) 0) (fx= (vm/ThmSpan-hi-col c-u1) 65)
                     (fx= (len (vm/diag-hit-col-snippet "P.lean:1:65: error: Expression false" "P.lean" c-u1)) 0)
@@ -440,6 +458,15 @@
                     (fx= (vm/ThmSpan-lo c-bv2) 10) (fx= (vm/ThmSpan-hi c-bv2) 10) (fx= (vm/ThmSpan-hi-col c-bv2) 44)
                     (fx> (len (vm/diag-hit-col-snippet "P.lean:9:2: error: rfl failed" "P.lean" c-bv)) 0)
                     (fx= (len (vm/diag-hit-col-snippet "P.lean:10:44: error: Expression false" "P.lean" c-bv2)) 0)) st))
+         (st (chk "Sol R6 H1/M1 + Opus L1: #guard_expr (same-line & indented), omit, and BitVec 0#alpha-variable-beta / 0#<<variable>>"
+               (and (fx= (vm/ThmSpan-lo c-ge1) 16) (fx= (vm/ThmSpan-hi c-ge1) 16) (fx= (vm/ThmSpan-hi-col c-ge1) 33)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:16:33: error: failed" "P.lean" c-ge1)) 0)
+                    (fx= (vm/ThmSpan-lo c-ge2) 17) (fx= (vm/ThmSpan-hi c-ge2) 18) (fx= (vm/ThmSpan-hi-col c-ge2) -1)
+                    (fx= (vm/ThmSpan-lo c-om1) 20) (fx= (vm/ThmSpan-hi c-om1) 20) (fx= (vm/ThmSpan-hi-col c-om1) 33)
+                    (fx= (vm/ThmSpan-lo c-bvu) 21) (fx= (vm/ThmSpan-hi c-bvu) 22) (fx= (vm/ThmSpan-hi-col c-bvu) -1)
+                    (fx= (vm/ThmSpan-lo c-bvg) 23) (fx= (vm/ThmSpan-hi c-bvg) 24) (fx= (vm/ThmSpan-hi-col c-bvg) -1)
+                    (fx> (len (vm/diag-hit-col-snippet "P.lean:22:2: error: rfl failed" "P.lean" c-bvu)) 0)
+                    (fx> (len (vm/diag-hit-col-snippet "P.lean:24:2: error: rfl failed" "P.lean" c-bvg)) 0)) st))
          (st (chk "Sol M2 continuation indent skips leading inline /- ... -/ block comments (nested & UTF-8) while closing on def"
                (and (fx= (vm/ThmSpan-lo c-lc1) 11) (fx= (vm/ThmSpan-hi c-lc1) 12) (fx= (vm/ThmSpan-hi-col c-lc1) -1)
                     (fx= (vm/ThmSpan-lo c-lc2) 13) (fx= (vm/ThmSpan-hi c-lc2) 14) (fx= (vm/ThmSpan-hi-col c-lc2) -1)) st))
