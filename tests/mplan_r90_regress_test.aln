@@ -408,6 +408,106 @@
          (ok-same-clock (equal (tr/mplan-traj-eval forged-dt 0.0 0) (r/Err "mplan: invalid trajectory sample"))))
     (and ok-dense ok-short ok-z0 ok-4k ok-64k ok-part-zero ok-bad-chunk ok-d6 ok-lanes ok-close-deriv ok-same-clock)))
 
+;; Mutant-killing regression suite for unified 5-GPR solve4-axes (d=1..6, s=1/nk=0 & multi-seg),
+;; lazy fill-cur3-fact! (rlen >= 16 upgrade), eval-batch3 fast0/tm==end j=4 paths,
+;; and #505 find-run-end boundary/subnormal/order-guard parity.
+(def- fill-mixed-ts ((end f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (fill-mixed-ts end (fx+ i 1) n
+      (f64-vec-set out i (if (fx= (fx+ i 1) n) end (f64/ (f64* end (f64 i)) (f64 (fx- n 1))))))))
+(def- fill-late-orders ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out
+    (fill-late-orders (fx+ i 1) n
+      (i32-vec-set out i (cond ((fx< i 20) 0) ((fx= (fx+ i 1) n) 4) (t (fxmod i 5)))))))
+(def- fill-lazy-ts ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (fill-lazy-ts (fx+ i 1) n
+      (f64-vec-set out i (if (fx< i 2) 3.0 (f64+ 0.05 (f64* 0.02 (f64 (fx- i 2)))))))))
+(def- fill-lazy-os ((i i64) (n i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out
+    (fill-lazy-os (fx+ i 1) n
+      (i32-vec-set out i (if (fx< i 2) 0 (fx+ 1 (fxmod (fx- i 2) 4)))))))
+(def- snap-opt-regress? ((q3 tr/MplanTrajectory) (cap c/MplanLimits)) -> bool
+  (let* ((z3 (f64-vec-make 3 0.0)) (z6 (f64-vec-make 6 0.0)) (nz-bits (f64->bits -0.0))
+         (ok-sz-bk0
+          (and (match (tr/mplan-min-snap (fv 0.0 0.0 -0.0) (fv 1.0 1.0) z3 z3 1 cap)
+                 ((r/Err _) nil)
+                 ((r/Ok qz)
+                  (match (tr/mplan-traj-eval qz 1.0 2)
+                    ((r/Err _) nil)
+                    ((r/Ok v) (u64= (f64->bits (f64-vec-ref v 0)) nz-bits)))))
+               (match (tr/mplan-min-snap (fv -20.0e-320 6.0e-320 -6.0e-320) (fv 1.0e12 1.0e12) z3 z3 1 cap)
+                 ((r/Err _) nil)
+                 ((r/Ok qs)
+                  (match (tr/mplan-traj-eval qs 1.0e12 2)
+                    ((r/Err _) nil)
+                    ((r/Ok v) (u64= (f64->bits (f64-vec-ref v 0)) nz-bits)))))))
+         (ok-axis1-stat
+          (equal (tr/mplan-min-snap (fv 0.0 0.0 0.0 1.0e6 0.0 -1.0e6 0.0 1.0e6)
+                   (fv 1.0e-3 1.0e3 1.0e-3) z6 z6 2 cap)
+                 (r/Err "mplan: trajectory stationarity residual is too large")))
+         (ok-fast0-j4
+          (let ((ts (fv 0.0 0.25)) (os (i32-vec-from-list '(4 0))))
+            (match (tr/mplan-traj-eval-batch q3 ts os cap)
+              ((r/Err _) nil)
+              ((r/Ok v) (exact-batch3? q3 v ts os 0)))))
+         (ok-lazy-fact
+          (let ((ts (fill-lazy-ts 0 24 (f64-vec-make 24 0.0)))
+                (os (fill-lazy-os 0 24 (i32-vec-make 24 0))))
+            (match (tr/mplan-traj-eval-batch q3 ts os cap)
+              ((r/Err _) nil)
+              ((r/Ok v) (exact-batch3? q3 v ts os 0)))))
+         (ok-s1
+          (match (tr/mplan-min-snap (fv 0.5 -1.2 2.3 1.7 0.4 -0.8) (fv 1.5)
+                   (fv 0.1 -0.2 0.3 0.4 -0.5 0.6 -0.7 0.8 -0.9)
+                   (fv -0.3 0.2 -0.1 -0.6 0.5 -0.4 0.9 -0.8 0.7) 3 cap)
+            ((r/Err _) nil)
+            ((r/Ok qs1)
+             (let ((ts (fv 0.0 0.0 0.0 0.0 0.0 0.35 0.75 1.15 1.5 1.5))
+                   (os (i32-vec-from-list '(0 1 2 3 4 2 0 4 4 3))))
+               (match (tr/mplan-traj-eval-batch qs1 ts os cap)
+                 ((r/Err _) nil)
+                 ((r/Ok v) (exact-batch3? qs1 v ts os 0)))))))
+         (ok-const-end4
+          (match (tr/mplan-min-snap (fv 1.0 2.0 3.0 1.0 2.0 3.0 1.0 2.0 3.0) (fv 1.0 1.0)
+                   (f64-vec-make 9 0.0) (f64-vec-make 9 0.0) 3 cap)
+            ((r/Err _) nil)
+            ((r/Ok qc)
+             (let ((ts (fv 0.0 0.25 0.5 1.0 1.5 2.0)) (os (i32-vec-from-list '(0 4 4 4 4 4))))
+               (match (tr/mplan-traj-eval-batch qc ts os cap)
+                 ((r/Err _) nil)
+                 ((r/Ok v) (exact-batch3? qc v ts os 0)))))))
+         (ok-late-upgrade
+          (let ((ts (fill-mixed-ts 5.0 0 64 (f64-vec-make 64 0.0)))
+                (os (fill-late-orders 0 64 (i32-vec-make 64 0))))
+            (match (tr/mplan-traj-eval-batch q3 ts os cap)
+              ((r/Err _) nil)
+              ((r/Ok v) (exact-batch3? q3 v ts os 0)))))
+         (ok-special
+          (let ((ts (fv -0.0 0.0 1.0e-320 0.5 1.0 2.125 3.75 5.0 5.0 5.0))
+                (os (i32-vec-from-list '(0 4 1 2 3 5 7 4 8 0))))
+            (match (tr/mplan-traj-eval-batch q3 ts os cap)
+              ((r/Err _) nil)
+              ((r/Ok v) (exact-batch3? q3 v ts os 0)))))
+         (ok-bad-ord
+          (and (r/err-p (tr/mplan-traj-eval-batch q3 (fv 0.0 0.1) (i32-vec-from-list '(-1 0)) cap))
+               (r/err-p (tr/mplan-traj-eval-batch q3 (fv 0.0 0.1) (i32-vec-from-list '(0 -1)) cap))
+               (r/err-p (tr/mplan-traj-eval-batch q3 (f64-vec-make 24 0.25)
+                          (i32-vec-set (i32-vec-make 24 2) 17 -1) cap))))
+         (ok-empty1
+          (and (match (tr/mplan-traj-eval-batch q3 (f64-vec-make 0 0.0) (i32-vec-make 0 0) cap)
+                 ((r/Ok v) (fx= (len v) 0)) ((r/Err _) nil))
+               (match (tr/mplan-traj-eval-batch q3 (fv 0.0) (i32-vec-from-list '(3)) cap)
+                 ((r/Ok v) (exact-batch3? q3 v (fv 0.0) (i32-vec-from-list '(3)) 0)) ((r/Err _) nil))))
+         (ok-d245
+          (and (r/ok-p (tr/mplan-min-snap (fv 0.0 0.0 1.0 0.5 2.0 -0.5 3.0 1.0) (fv 1.0 1.25 0.75)
+                         (fv 0.1 -0.1 0.2 -0.2 0.05 0.05) (fv -0.1 0.1 0.0 0.1 -0.05 0.02) 2 cap))
+               (r/ok-p (tr/mplan-min-snap (f64-vec-set (f64-vec-make 16 0.25) 9 1.5) (fv 1.0 1.5 1.0)
+                         (f64-vec-set (f64-vec-make 12 0.0) 1 0.3) (f64-vec-make 12 0.0) 4 cap))
+               (r/ok-p (tr/mplan-min-snap (f64-vec-set (f64-vec-make 20 -0.5) 12 1.2) (fv 0.75 1.0 1.25)
+                         (f64-vec-make 15 0.0) (f64-vec-set (f64-vec-make 15 0.0) 14 -0.2) 5 cap)))))
+    (and ok-sz-bk0 ok-axis1-stat ok-fast0-j4 ok-lazy-fact ok-s1 ok-const-end4 ok-late-upgrade ok-special ok-bad-ord ok-empty1 ok-d245)))
+
 ;; Verify NaN and infinite batch times are rejected eagerly across all dimensions, degrees, and high derivative orders,
 ;; while exact boundary values (-0.0 and end) and alternating-segment O(1)-stack batches succeed.
 (def- batch-nan-guard? () -> bool
@@ -447,6 +547,7 @@
                   (min-snap-m1-exact? cap)
                   (batch-wide-idx?)
                   (batch-cur88-and-8x-ok? q3 cap)
+                  (snap-opt-regress? q3 cap)
                   (match (tr/mplan-traj-eval-batch q3 (fv -0.0 5.0) (i32-vec-make 2 0) cap)
                     ((r/Ok v) (fx= (len v) 6)) ((r/Err _) nil)))))))))))
 
