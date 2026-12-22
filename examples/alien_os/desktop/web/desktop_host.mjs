@@ -10,7 +10,7 @@ import { DesktopFsBridge } from './desktop_fs_bridge.mjs';
 import { AlienFsSyncBridge, SYNC_ATTACK_KINDS } from './desktop_fs_sync_bridge.mjs';
 import { mountFsLabPanel } from './desktop_fs_lab_ui.mjs';
 import { AlienVaultBridge, mountAlienKeyPanel } from './desktop_vault_bridge.mjs';
-import { HEX64_RE, bytesToHex, sha256HexBrowser, qualifyView, WasmDesktopKernel, PresentationGate, computeStageDims, measureLiveView, mountRecoveryControls } from './desktop_core.mjs';
+import { ERR_STATE, isHex64, bytesToHex, fetchVerifiedWasm, qualifyView, WasmDesktopKernel, PresentationGate, computeStageDims, measureLiveView, mountRecoveryControls } from './desktop_core.mjs';
 import { ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel } from './desktop_attack_lab.mjs';
 import { V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel } from './desktop_browser_v16_bridge.mjs';
 import { createV2Shell } from './desktop_v2_shell.mjs';
@@ -22,7 +22,7 @@ export {
   AlienBrowserV16Bridge, mountBrowserV16Panel, SYNC_ATTACK_KINDS, AlienFsSyncBridge, mountFsLabPanel,
 };
 
-const TE = new TextEncoder(), ERR_STATE = Object.freeze({ ok: false, code: 'ERR_STATE' });
+const TE = new TextEncoder();
 const APP_META = { 'alien-files': { dom: 3, workerKey: 'alien_files', label: 'AlienFiles' }, 'alien-term': { dom: 4, workerKey: 'alien_term', label: 'AlienTerm' }, 'alien-browser': { dom: 5, workerKey: 'alien_browser',
   label: 'AlienBrowser' }, 'alien-pic': { dom: 6, workerKey: 'alien_pic', label: 'AlienPic' }, 'sec-inspector': { dom: 11, workerKey: 'sec_inspector', label: 'Inspector' }, 'ui-decode': { dom: 17, workerKey: 'ui_decode',
   label: 'UI Decoder' } };
@@ -37,9 +37,9 @@ export class DesktopHostShim {
   constructor(kernel, opts = {}) {
     const framedRo = Boolean(opts.framedRo), manifest = opts.manifest || null, canvas = opts.canvas || null, fn = (f) => (typeof f === 'function' ? f : null);
     Object.assign(this, {
-      kernel, framedRo, locked: true, fsMode: opts.fsMode || 'demo_fixture', _nextUiBootId: 7, fsBridge: null, _liveRows: null, _liveSpaces: null, _afsReq: 1, curW: 512, curH: 300,
+      kernel, framedRo, locked: true, fsMode: opts.fsMode || 'demo_fixture', _nextUiBootId: 7, fsBridge: null, _liveRows: null, _afsReq: 1, curW: 512, curH: 300,
       gate: new PresentationGate(), input: new InputNormalizer(), decoderPool: new DecoderPoolController(2), worklet: new WorkletCreditController(1, UI_PCM_WORKLET_CREDITS), opfs: new OpfsPhotoStore({ readOnly: framedRo }),
-      manifest, workers: new Map(), workerMeta: new Map(), browserV16: new AlienBrowserV16Bridge({ manifest }), alienVault: new AlienVaultBridge({ manifest }), fsSync: new AlienFsSyncBridge({ manifest }),
+      manifest, workers: new Map(), workerMeta: new Map(), browserV16: new AlienBrowserV16Bridge({ manifest, kernel }), alienVault: new AlienVaultBridge({ manifest }), fsSync: new AlienFsSyncBridge({ manifest }),
       _pendingBoots: new Map(), _workerIncSeq: 1, _workerScriptVerified: false, _workerScriptBytes: null, _workerScriptSha256: '', _workletScriptBytes: null, _workletScriptSha256: '', destroyed: false, authEpoch: 0,
       workerRpcTimeoutMs: isSafeInt(opts.workerRpcTimeoutMs) && opts.workerRpcTimeoutMs > 0 ? opts.workerRpcTimeoutMs : 4000, appWindows: new Map(), savedWindowGeoms: new Map(), activeTracks: [], activeAudioSources: [],
       audioCtx: null, audioWorkletNode: null, audioWorkletVerified: false, chimeCount: 0, camLive: false, camFrames: 0, selectedFileIdx: 0, filesInputActive: false, filesNewName: '', filesEditActive: false, filesEditDraft: '',
@@ -106,7 +106,7 @@ export class DesktopHostShim {
     return { ok: true, item: items[this.selectedFileIdx] || { id: r.obj_id, name: clean, tag: 'user' }, obj_id: r.obj_id, writeGen: this.fsBridge.writeGen };
   }
   _onKernelFence(reason, gen) {
-    this._liveRows = this._liveSpaces = this._fsArm = null; const isLock = reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak';
+    this._liveRows = this._fsArm = null; const isLock = reason === 'kernel_lock' || reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'sak';
     if (isLock || reason === 'quarantine') this._fenceSubsystems(); if ((this.fsMode === 'live' || reason === 'watchdog_gap') && isLock) this.locked = true; this.onUiFenceClear?.(reason, gen);
     if (!this.halted && !this._inFenceRepaint && (reason === 'watchdog' || reason === 'watchdog_gap' || reason === 'kernel_lock' || reason === 'quarantine')) { this._inFenceRepaint = true;
       try { this._recomposeCurrentStage({ lockHandoff: reason !== 'quarantine' }); } finally { this._inFenceRepaint = false; } }
@@ -260,7 +260,7 @@ export class DesktopHostShim {
   _refreshAppFrame(ep, commitSub = false) {
     const info = this.appWindows.get(ep); if (!info || !this._writable()) return; this.tickHost(); info.frameSeq = (info.frameSeq || 1) + 1;
     const r = this.kernel.execHostCtrl({ op: 'host_ui_commit_app', ep, sid: info.sid, surface_handle: info.surfaceHandle, seq: info.frameSeq, w: info.w, h: info.h, sub_sid: info.subSid || 0, sub_w: info.subW || (info.w - 20),
-      sub_h: info.subH || Math.max(60, info.h - 76), commit_sub: commitSub, state: this._appState(ep), req_id: this.appReqIds[ep], live_spaces: ep === 'sec-inspector' ? this._liveSpaceRows() : [] });
+      sub_h: info.subH || Math.max(60, info.h - 76), commit_sub: commitSub, state: this._appState(ep), req_id: this.appReqIds[ep] });
     if (isSafeInt(r?.next_req_id)) this.appReqIds[ep] = r.next_req_id;
     if (ep === 'sec-inspector') return void this._presentKernelFrame(r?.frame); if (r?.committed) this.recomposeViewport(this.curW, this.curH);
   }
@@ -269,8 +269,7 @@ export class DesktopHostShim {
       const ep = (APP_META[appName] && appName !== 'ui-decode') ? appName : 'alien-files', ex = this.appWindows.get(ep), meta = APP_META[ep];
       if (ex) { if (this.getWindows()?.windows?.some((w) => w.sid === ex.sid)) { this.focusWindow(ex.sid); this._refreshAppFrame(ep);
         return { ok: true, status: 'OK', sid: ex.sid, surface_handle: ex.surfaceHandle, focused: true }; } this.appWindows.delete(ep); }
-      const r = this.kernel.execHostCtrl({ op: 'host_ui_launch_app', ep, dom: meta.dom, cur_w: this.curW, cur_h: this.curH, state: this._appState(ep), req_id: this.appReqIds[ep],
-        live_spaces: ep === 'sec-inspector' ? this._liveSpaceRows() : [] });
+      const r = this.kernel.execHostCtrl({ op: 'host_ui_launch_app', ep, dom: meta.dom, cur_w: this.curW, cur_h: this.curH, state: this._appState(ep), req_id: this.appReqIds[ep] });
       if (isSafeInt(r?.next_req_id)) this.appReqIds[ep] = r.next_req_id; if (!r?.ok) return r?.raw || r;
       if (ep === 'sec-inspector') { this.appWindows.set(ep, { sid: r.sid, surfaceHandle: 0, cfgSeq: 1, frameSeq: 1, w: r.w, h: r.h }); this._presentKernelFrame(r.frame); this._notifyStatus(`Inspector: ${r.rows_len} rows`);
         this.ensureCertifiedWorker(ep).then((wm) => { if (wm) this._refreshViaWorker(ep); }).catch(() => {}); return { ...(r.i_res || {}), ok: true, sid: r.sid, fb_sha256: r.frame?.fb_sha256 }; }
@@ -334,13 +333,8 @@ Object.assign(DesktopHostShim.prototype, {
     { ...ERR_STATE }).then((r) => { this.bumpUiFence('fs_mutation');
     return r; }); },
   _fileItems() { if (this.fsMode !== 'live') return this.opfs.list();
-    if (!this._liveRows && !this.locked && !this.framedRo) { const b = this._afs('shim:files', 'afs_query', { space_id: 1, limit: 12 });
-      this._liveRows = b?.ok &&
-        Array.isArray(b.rows) ? b.rows.map((r) => ({ id: r.obj_id, name: String(r.label || ''), tag: Array.isArray(r.tags) && r.tags.length ? String(r.tags[0]) : '', rgba: ((parseInt(String(r.cid || '0').slice(0, 6), 16) << 8) | 0xff) >>> 0 })) : []; } return this._liveRows || []; },
-  _liveSpaceRows() { if (this.fsMode !== 'live' || this.locked || this.framedRo) return [];
-    if (!this._liveSpaces) { const b = this._afs('shim:inspector', 'afs_inspect_caps', { cap_offset: 0, cap_limit: 1, snap_offset: 0, snap_limit: 1 });
-      this._liveSpaces = b?.ok &&
-        Array.isArray(b.spaces) ? b.spaces.map((s) => ({ dom_id: s.space_id, name: `fs:${s.name}${s.op_revoked ? ':REVOKED' : ''}`, hwm_cls: s.min_cls, sinks_ceil: s.obj_count })) : []; } return this._liveSpaces; },
+    if (!this._liveRows && !this.locked && !this.framedRo) { const now = this._nextHostNowMs(), wall = isSafeInt(this._wallDelta) ? Math.max(now, Date.now() - this._wallDelta) : now;
+      const r = this.kernel.execHostCtrl({ op: 'host_ui_live_files', req_id: this._afsReq++, now_ms: now, wall_ms: wall }); this._liveRows = Array.isArray(r?.items) ? r.items : []; } return this._liveRows || []; },
   startEditSelectedFile() { if (!this._writable()) return { ...ERR_STATE }; const item = this.opfs.list()[this.selectedFileIdx]; if (!item) return { ok: false, code: 'ERR_ARG' }; this.filesInputActive = false; this.filesEditActive = true;
     this.filesEditDraft = String(item.content || ''); this._refreshAppFrame('alien-files'); return { ok: true, item }; },
   openFileInPic(target) { if (!this._writable()) return { ...ERR_STATE }; const item = resolveFileTarget(this.opfs.list(), target, this.selectedFileIdx);
@@ -389,17 +383,16 @@ Object.assign(DesktopHostShim.prototype, {
 
 export async function bootVerifiedDesktop({ fetchFn = globalThis.fetch, kernelFactory = WasmDesktopKernel.fromBytes, shimOpts = {}, w = 512, h = 300, nowMs } = {}) {
   if (typeof fetchFn !== 'function') throw new Error('ERR_STATE: fetch is required for verified desktop boot');
-  const fetchOk = async (u, m) => { const r = await fetchFn(u); if (!r?.ok) throw new Error(m); return r; }, chkHex = (v, m) => { if (typeof v !== 'string' || !HEX64_RE.test(v)) throw new Error(m); };
-  const manifest = await (await fetchOk('./desktop_manifest.json', 'ERR_CORRUPT: failed to fetch desktop_manifest.json')).json();
-  if (!manifest || typeof manifest !== 'object') throw new Error('ERR_CORRUPT: malformed desktop_manifest.json');
+  const chkHex = (v, m) => { if (!isHex64(v)) throw new Error(m); }, mr = await fetchFn('./desktop_manifest.json');
+  if (!mr?.ok) throw new Error('ERR_CORRUPT: failed to fetch desktop_manifest.json');
+  const manifest = await mr.json(); if (!manifest || typeof manifest !== 'object') throw new Error('ERR_CORRUPT: malformed desktop_manifest.json');
   const kCid = manifest.kernel?.cid, a1 = manifest.aosd1_sha256, a2 = manifest.aosd1_digest; chkHex(kCid, 'ERR_CORRUPT: invalid manifest kernel.cid');
   if (manifest.kernel?.file !== undefined && manifest.kernel.file !== 'alien_os_desktop.wasm') throw new Error('ERR_CORRUPT: unexpected manifest kernel.file');
   if (a1 !== undefined) chkHex(a1, 'ERR_CORRUPT: invalid manifest aosd1_sha256'); if (a2 !== undefined) chkHex(a2, 'ERR_CORRUPT: invalid manifest aosd1_digest');
   if (a1 && a2 && a1 !== a2) throw new Error('ERR_CORRUPT: manifest aosd1_sha256/aosd1_digest mismatch');
   const expectedAos = a1 || a2; if (!expectedAos) throw new Error('ERR_CORRUPT: missing manifest aosd1 digest');
-  const bytes = new Uint8Array(await (await fetchOk('./alien_os_desktop.wasm', 'ERR_CORRUPT: failed to fetch alien_os_desktop.wasm')).arrayBuffer());
-  if ((await sha256HexBrowser(bytes)) !== kCid) throw new Error('ERR_CORRUPT: alien_os_desktop.wasm SHA-256 mismatch');
-  const kernel = await kernelFactory(bytes), shim = new DesktopHostShim(kernel, { ...shimOpts, manifest });
+  const { bytes, mod } = await fetchVerifiedWasm({ url: './alien_os_desktop.wasm', expectedCid: kCid, fetchFn, label: 'alien_os_desktop.wasm', requireZeroImports: true, fetchErrCode: 'ERR_CORRUPT' });
+  const kernel = kernelFactory === WasmDesktopKernel.fromBytes ? await WasmDesktopKernel.fromBytes(bytes, mod) : await kernelFactory(bytes), shim = new DesktopHostShim(kernel, { ...shimOpts, manifest });
   await shim.initBrowserExtras(manifest); const boot = shim.bootDesktop(w, h, nowMs);
   if (!boot?.ok || boot.aosd1_digest !== expectedAos) { shim.haltTrap('ERR_CORRUPT: aosd1_digest mismatch'); throw new Error('ERR_CORRUPT: kernel boot aosd1_digest mismatch'); }
   return { manifest, kernel, shim, boot };
@@ -424,8 +417,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         btnCam.classList.toggle('ctrl-btn-live', Boolean(l)); } }, onTelemetryChange: (sn) => { if (hudEl) { hudEl.hidden = !sn.visible;
         hudEl.textContent = sn.visible ? sn.text : ''; } if (btnStats) { btnStats.setAttribute('aria-pressed', sn.visible ? 'true' : 'false'); btnStats.classList.toggle('ctrl-btn-accent', sn.visible); } } } });
       shimRef = shim;
-      if (shim.fsMode === 'live' &&
-        !shim.framedRo) { try { await shim.restoreFsPersistence(shim._nextHostNowMs()); } catch (err) { if (statusEl) statusEl.textContent = `AlienFS restore failed: ${String(err?.message || err).slice(0, 60)}`; } const shellBar = byId('shell-bar');
+      if (shim.fsMode === 'live' && !shim.framedRo) {
+        try { await shim.restoreFsPersistence(shim._nextHostNowMs()); } catch (err) { if (statusEl) statusEl.textContent = `AlienFS restore failed: ${String(err?.message || err).slice(0, 60)}`; }
+        const shellBar = byId('shell-bar');
         if (shellBar && shim.fsBridge) shim.recoveryUi = mountRecoveryControls(document, shellBar, shim.fsBridge, (a, res,
           err) => { if (statusEl) statusEl.textContent = err ? `Recovery ${a} failed: ${String(err.message || err).slice(0, 48)}` : (a === 'confirm-export-saved' &&
             res?.confirmed ? 'Export confirmed; Discard Quarantine unlocked.' : `Recovery ${a} ok (reload required)`); }); }

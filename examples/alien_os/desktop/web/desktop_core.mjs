@@ -6,7 +6,11 @@ import { OpfsPhotoStore, DecoderPoolController } from './desktop_media_bridge.mj
 export { isSafeInt, detectFramedRo, qualifyView, InputNormalizer, OpfsPhotoStore, DecoderPoolController };
 
 const TE = new TextEncoder(), TD = new TextDecoder();
-export const HEX64_RE = /^[0-9a-f]{64}$/;
+export const HEX64_RE = /^[0-9a-f]{64}$/, ERR_STATE = Object.freeze({ ok: false, code: 'ERR_STATE' });
+export const isHex64 = (s) => typeof s === 'string' && HEX64_RE.test(s);
+const gd = (p, k) => Object.getOwnPropertyDescriptor(p, k)?.get ?? null, taP = Object.getPrototypeOf(Uint8Array.prototype), u8Set = Uint8Array.prototype.set;
+const [taB, taO, taL] = [gd(taP, 'buffer'), gd(taP, 'byteOffset'), gd(taP, 'byteLength')], [dvB, dvO, dvL] = [gd(DataView.prototype, 'buffer'), gd(DataView.prototype, 'byteOffset'), gd(DataView.prototype, 'byteLength')];
+const [abL, abD] = [gd(ArrayBuffer.prototype, 'byteLength'), gd(ArrayBuffer.prototype, 'detached')];
 const FENCE_OPS = new Set(['host_fs_revoke_slot', 'host_fs_revoke_space', 'host_fs_mount', 'host_fs_mark_persist_uncertain', 'host_framed_latch', 'host_fs_mark_quarantined_persisted']);
 const VALID_CLASSES = new Set(['ordinary', 'lock', 'neutral', 'emergency', 'teardown']), RO_AFS = new Set(['afs_query', 'afs_read', 'afs_inspect_caps', 'afs_telemetry']);
 const FORBIDDEN_DOM = new Set(['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'srcdoc', '__proto__', 'constructor', 'prototype']);
@@ -17,6 +21,23 @@ export const clearChildren = (el) => { while (el?.firstChild) el.removeChild(el.
 export function bytesToHex(u8) { let s = ''; for (let i = 0; i < u8.length; i++) s += u8[i].toString(16).padStart(2, '0'); return s; }
 export async function sha256HexBrowser(bytes) { if (typeof globalThis.crypto?.subtle?.digest !== 'function') throw makeCodedError('ERR_CRYPTO', 'Web Crypto subtle.digest unavailable');
   return bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))); }
+export function viewSpec(inp) {
+  if (!inp || typeof inp !== 'object') throw makeCodedError('ERR_ARG', 'byte input must be a non-shared ArrayBuffer or ArrayBufferView');
+  const abStrict = (b) => { let l;
+    try { l = abL.call(b); } catch (_) { throw makeCodedError('ERR_ARG', 'SharedArrayBuffer or non-ArrayBuffer backing store is forbidden'); }
+    if (abD?.call(b)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden'); return l; };
+  try { const len = abL.call(inp); if (abD?.call(inp)) throw makeCodedError('ERR_ARG', 'detached ArrayBuffer is forbidden'); return { buf: inp, off: 0, len }; } catch (e) { if (e?.code === 'ERR_ARG') throw e; }
+  for (const [gB, gO, gL, nm] of [[dvB, dvO, dvL, 'DataView'], [taB, taO, taL, 'TypedArray']]) { try { const buf = gB.call(inp), bak = abStrict(buf), off = gO.call(inp), len = gL.call(inp);
+    if (off < 0 || len < 0 || off > bak || len > bak - off) throw makeCodedError('ERR_ARG', `${nm} bounds exceed backing ArrayBuffer`); return { buf, off, len }; } catch (e) { if (e?.code === 'ERR_ARG') throw e; } }
+  throw makeCodedError('ERR_ARG', 'byte input must be a non-shared ArrayBuffer or ArrayBufferView');
+}
+export const isBinaryInput = (x) => Boolean(x && typeof x === 'object' && ([abL, dvB, taB].some((g) => { try { g.call(x); return true; } catch (_) { return false; } }) ||
+  (typeof SharedArrayBuffer === 'function' && x instanceof SharedArrayBuffer)));
+export function copyPrivateBytes(inp, maxB = undefined) { const { buf, off, len } = viewSpec(inp); if (maxB !== undefined && len > maxB) throw makeCodedError('ERR_LIMIT', `input exceeds ${maxB} B cap (${len} B)`);
+  const out = new Uint8Array(new ArrayBuffer(len)); if (len > 0) u8Set.call(out, new Uint8Array(buf, off, len), 0); return out; }
+export async function fetchVerifiedBytes(fetchFn, url, sha, ok) { const r = await fetchFn(url); if (!ok()) return { stale: true }; if (!r?.ok) return { err: 'fetch_failed' };
+  const bytes = copyPrivateBytes(await r.arrayBuffer()); if (!ok()) return { stale: true };
+  return (await sha256HexBrowser(bytes)) === sha ? (ok() ? { bytes } : { stale: true }) : (!ok() ? { stale: true } : { err: 'digest_mismatch' }); }
 export function readLebU32(b, p, e) { let v = 0, sh = 0;
   while (p < e && sh <= 28) { const x = b[p++]; if (sh === 28 && (x & 0xf0)) throw makeCodedError('ERR_CORRUPT', 'LEB128 u32 overflow in wasm binary'); v |= (x & 0x7f) << sh; if (!(x & 0x80)) return [v >>> 0, p];
     sh += 7; } throw makeCodedError('ERR_CORRUPT', 'truncated LEB128 in wasm binary'); }
@@ -45,10 +66,10 @@ export function wasmReadResize(e, fn, cap = 8192, max = 8) { for (let i = 0; i <
   try { r = Number(fn(p, cap)); if (r >= 0) return new Uint8Array(e.memory.buffer, p, r).slice(); } finally { e.alien_wasm_free(p, cap); } if (r < -cap) { cap = -r;
     continue; } throw new Error(`ERR_STATE: kernel read returned ${r}`); } throw new Error('ERR_SIZE: response exceeded resize loop'); }
 
-export async function fetchVerifiedWasm({ url, expectedCid = '', fetchFn = globalThis.fetch, label = url, requireZeroImports = true, maxBytes = 0, requirePin = true, allowOmittedOk = false }) {
+export async function fetchVerifiedWasm({ url, expectedCid = '', fetchFn = globalThis.fetch, label = url, requireZeroImports = true, maxBytes = 0, requirePin = true, allowOmittedOk = false, fetchErrCode = 'ERR_NET' }) {
   if (requirePin ? (!expectedCid || !HEX64_RE.test(expectedCid)) : (expectedCid && !HEX64_RE.test(expectedCid))) throw new Error(`ERR_CORRUPT: invalid manifest cid for ${label}`);
   if (typeof fetchFn !== 'function') throw new Error(`ERR_STATE: fetch unavailable for ${label}`);
-  const resp = await fetchFn(url); if (!resp || (allowOmittedOk ? (typeof resp.ok === 'boolean' && !resp.ok) : !resp.ok)) throw new Error(`ERR_NET: Failed to fetch ${label} (${resp ? resp.status : 'no response'})`);
+  const resp = await fetchFn(url); if (!resp || (allowOmittedOk ? (typeof resp.ok === 'boolean' && !resp.ok) : !resp.ok)) throw new Error(`${fetchErrCode}: Failed to fetch ${label} (${resp ? resp.status : 'no response'})`);
   const bytes = new Uint8Array(await resp.arrayBuffer()); if (maxBytes > 0 && bytes.byteLength > maxBytes) throw new Error(`ERR_SIZE: ${label} exceeds ${maxBytes} B`);
   const cid = expectedCid ? await sha256HexBrowser(bytes) : ''; if (expectedCid && cid !== expectedCid) throw new Error(`ERR_CORRUPT: ${label} SHA-256 mismatch (got ${cid.slice(0, 12)}, expected ${expectedCid.slice(0, 12)})`);
   const mod = await WebAssembly.compile(bytes), imps = WebAssembly.Module.imports(mod); if (requireZeroImports && imps.length !== 0) throw new Error(`ERR_CORRUPT: ${label} must have 0 Wasm imports (got ${imps.length})`);
@@ -58,8 +79,9 @@ export async function fetchVerifiedWasm({ url, expectedCid = '', fetchFn = globa
 export class WasmDesktopKernel {
   #hostToken = ''; #nextHostReqId = 1; #epMux = new Map(); #nextBindGen = 1; #uiFenceGen = 1; #liveOk = false;
   constructor(instance, opts = {}) { Object.assign(this, { instance, e: instance.exports, _lastNowMs: 0, _lastAuthGen: 1, wasmModule: opts.wasmModule || null, wasmBytes: opts.wasmBytes || null, onFence: null }); this.e.alien_lib_init?.(); }
-  static async fromBytes(wb) { if (!(wb instanceof Uint8Array) && !(wb instanceof ArrayBuffer)) throw new Error('ERR_CORRUPT: desktop kernel wasm must be Uint8Array or ArrayBuffer');
-    const bytes = wb instanceof Uint8Array ? wb : new Uint8Array(wb), mod = await WebAssembly.compile(bytes); if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_CORRUPT: desktop kernel wasm must have zero imports');
+  static async fromBytes(wb, precompiledMod = null) { if (!(wb instanceof Uint8Array) && !(wb instanceof ArrayBuffer)) throw new Error('ERR_CORRUPT: desktop kernel wasm must be Uint8Array or ArrayBuffer');
+    const bytes = wb instanceof Uint8Array ? wb : new Uint8Array(wb), mod = precompiledMod instanceof WebAssembly.Module ? precompiledMod : await WebAssembly.compile(bytes);
+    if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_CORRUPT: desktop kernel wasm must have zero imports');
     return new WasmDesktopKernel(await WebAssembly.instantiate(mod, {}), { wasmModule: mod, wasmBytes: bytes.slice() }); }
   async cloneIsolated() { if (this.wasmModule) return new WasmDesktopKernel(await WebAssembly.instantiate(this.wasmModule, {}), { wasmModule: this.wasmModule, wasmBytes: this.wasmBytes });
     if (this.wasmBytes) return WasmDesktopKernel.fromBytes(this.wasmBytes); throw new Error('ERR_STATE: kernel wasm unavailable for clone'); }
