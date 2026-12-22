@@ -54,13 +54,15 @@
     (let ((v (bits/read-bits s p 1)))
       (cond ((or (fx= i n) (fx< v 0)) -1) ((fx= v 0) i) (t (unary s (fx+ p 1) (fx+ i 1) n)))))
 
-  ;; Expands selectors MTF ranks, leaving table numbers in a compact binary string.
+  ;; @opt-hot Expands selectors MTF ranks, leaving table numbers in a compact binary string.
   (def- selectors ((s str) (p i64) (left i64) (n i64) (mtf !u8-vec) (out !strbuf)) -> out/Emit
     (if (fx= left 0) (out/Decoded (strbuf-to-str out) p)
       (let ((j (unary s p 0 n)))
         (if (fx< j 0) (out/Invalid "bzip2: invalid selector")
-          (let ((v (u8-vec-ref mtf j)))
-            (selectors s (fx+ (fx+ p j) 1) (fx- left 1) n (move-front-sel mtf j v) (strbuf-push-byte! out v)))))))
+          (let* ((v (u8-vec-ref mtf j))
+                 ((out1 !strbuf) (strbuf-push-byte! out v))
+                 ((mtf1 !u8-vec) (move-front-sel mtf j v)))
+            (selectors s (fx+ (fx+ p j) 1) (fx- left 1) n mtf1 out1))))))
 
   ;; Reads a length's signed deltas, checking each intermediate to bound work even on malformed input.
   (def- delta ((s str) (p i64) (now i64)) -> i64
@@ -119,15 +121,15 @@
                    (u8-vec-set-u16 lut p v16)
                    (lut-fill-u32 lut p (fx+ p (fxshl 2 shift)) (fxor v16 (fxshl v16 16)))))))))
 
-  ;; Populates canonical tables (stride 301) and optionally the compact u16 11-bit LUT (4096 B/group).
+  ;; @opt-hot Populates canonical tables (stride 301) and optionally the compact u16 11-bit LUT (4096 B/group).
   (def- build-tables ((s str) (p i64) (g i64) (tbase i64) (lbase i64) (n i64) (fast-p bool)
-                      (tab !i32-vec) (lut !u8-vec)) -> (pair i32-vec u8-vec)
-    (if (fx= g 0) (cons (i32-vec-set tab 0 p) lut)
+                      (tab !i32-vec) (lut !u8-vec)) -> (values i32-vec u8-vec i64)
+    (if (fx= g 0) (values tab lut p)
       (let* ((v (lengths s (fx+ p 5) (bits/read-bits s p 5) 0 n (i32-vec-make (fx+ 21 n) 0)))
              (next (i32-vec-ref v 0)))
-        (if (fx< next 0) (cons (i32-vec-set tab 0 -1) lut)
+        (if (fx< next 0) (values tab lut -1)
           (let (((tab !i32-vec) (canonical v 1 0 0 0 tbase tab)))
-            (if (fx< (i32-vec-ref tab (fx+ tbase 300)) 0) (cons (i32-vec-set tab 0 -1) lut)
+            (if (fx< (i32-vec-ref tab (fx+ tbase 300)) 0) (values tab lut -1)
               (let* (((tab !i32-vec) (permutation v n 0 1 (fx+ tbase 42) tab))
                      ((lut1 !u8-vec) (if fast-p (fill-lut-group v tab 1 0 0 0 tbase lbase lut) lut)))
                 (build-tables s next (fx- g 1) (fx+ tbase 301) (fx+ lbase 4096) n fast-p tab lut1))))))))
@@ -217,12 +219,17 @@
                (u8-vec-set o2 (fx+ olen run) b)))
             (t (u8-vec-set (u8-vec-fill o0 olen run m0) (fx+ olen run) b)))))
 
+  ;; Updates histogram counts for a pending run of m0 followed by symbol b.
+  (def- add-counts! ((counts !i32-vec) (m0 i64) (b i64) (run i64)) -> !i32-vec
+    (let (((c1 !i32-vec) (if (fx= run 0) counts (i32-vec-set counts m0 (fx+ (i32-vec-ref counts m0) run)))))
+      (i32-vec-set c1 b (fx+ (i32-vec-ref c1 b) 1))))
+
   ;; Packs (min(len(out)-8, cap) << 21) | olen into one fixnum register.
   (def- pack-ob ((out &u8-vec) (cap i64) (olen i64)) -> i64
     (let* ((u (fx- (u8-vec-len out) 8)) (bl (if (fx< u cap) u cap)))
       (fxor (fxshl bl 21) olen)))
 
-  ;; Compact 10-param fast Huffman + inline refill + disjoint-AVX2 MTF loop (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; @opt-hot Compact 10-param fast Huffman + inline refill + disjoint-AVX2 MTF loop (O(1) stack on Wasm32 --wasm-no-tail-call).
   ;; pb = (pos << 9) | (grp << 6) | bc; wl = (eob << 32) | (which << 6) | left; ob = (blen << 21) | olen.
   (def- payload-fast ((pb i64) (bb i64) (wl i64) (lut u8-vec)
                       (mtf !u8-vec) (rs i64) (ob i64) (out !u8-vec) (counts !i32-vec)
@@ -277,9 +284,8 @@
                    (let ((cap (payctx-cap ctx)))
                      (if (fx>= run (fx- cap olen)) (SymErr "bzip2: BWT block exceeds limit")
                        (let* ((j (fx- v 1)) (m0 (u8-vec-ref mtf 0)) (b (u8-vec-ref mtf j))
+                              ((c2 !i32-vec) (add-counts! counts m0 b run))
                               ((o1 !u8-vec) (emit-sym-buf out olen m0 b run cap))
-                              ((c1 !i32-vec) (if (fx= run 0) counts (i32-vec-set counts m0 (fx+ (i32-vec-ref counts m0) run))))
-                              ((c2 !i32-vec) (i32-vec-set c1 b (fx+ (i32-vec-ref c1 b) 1)))
                               ((m1 !u8-vec) (move-front mtf j b))
                               (ol1 (fx+ olen (fx+ run 1))))
                          (payload-fast pb1 bb0 wl1 lut m1 1 (pack-ob o1 cap ol1) o1 c2 ctx)))))))))
@@ -303,9 +309,8 @@
                   ((fx>= (fxshr rs 29) room) (SymErr "bzip2: BWT block exceeds limit"))
                   (t
                    (let* ((run (fxshr rs 29)) (j (fx- v 1)) (m0 (u8-vec-ref mtf 0)) (b (u8-vec-ref mtf j))
+                          ((c2 !i32-vec) (add-counts! counts m0 b run))
                           ((o1 !u8-vec) (emit-sym-buf out olen m0 b run cap))
-                          ((c1 !i32-vec) (if (fx= run 0) counts (i32-vec-set counts m0 (fx+ (i32-vec-ref counts m0) run))))
-                          ((c2 !i32-vec) (i32-vec-set c1 b (fx+ (i32-vec-ref c1 b) 1)))
                           ((m1 !u8-vec) (move-front mtf j b))
                           (ol1 (fx+ olen (fx+ run 1))))
                      (payload-fast pb1 bb1 wl1 lut m1 1 (pack-ob o1 cap ol1) o1 c2 ctx)))))))))))
@@ -333,8 +338,7 @@
               ((fx>= run room) (SymErr "bzip2: BWT block exceeds limit"))
               (t (let* ((j (fx- v 1)) (m0 (u8-vec-ref mtf 0)) (b (u8-vec-ref mtf j))
                         ((o1 !u8-vec) (emit-sym-buf out olen m0 b run cap))
-                        ((c1 !i32-vec) (if (fx= run 0) counts (i32-vec-set counts m0 (fx+ (i32-vec-ref counts m0) run))))
-                        ((c2 !i32-vec) (i32-vec-set c1 b (fx+ (i32-vec-ref c1 b) 1)))
+                        ((c2 !i32-vec) (add-counts! counts m0 b run))
                         ((m1 !u8-vec) (move-front mtf j b)))
                    (payload-small s q1 wl1 base ctx m1 0 1 (fx+ olen (fx+ run 1)) o1 c2)))))))))
 
@@ -347,29 +351,29 @@
             (t (match (selectors s q n g (alphabet-mtf (cat (bytes-u32 50462976) (bytes-byte 4) (bytes-byte 5)) 0 (u8-vec-make 6 0)) (strbuf-new n))
                  ((out/Invalid err) (SymErr err))
                  ((out/Decoded sel end)
-                  (let* ((fast-p (and (fx>= n 16) (fx< cap 2097152)))
-                         (bt (build-tables s end g 1 0 a fast-p
-                                           (i32-vec-make (fx+ 1 (fx* g 301)) 0)
-                                           (u8-vec-make (if fast-p (fxshl g 12) 0) 0)))
-                         (tab (car bt)) (lut (cdr bt)) (k (i32-vec-ref tab 0)))
-                    (if (fx< k 0) (SymErr "bzip2: invalid Huffman table")
-                      (let* ((rem-b (fxand k 7)) (b0 (fxshr k 3))
-                             (pos0 (if (fx= rem-b 0) b0 (fx+ b0 1)))
-                             (bc0 (if (fx= rem-b 0) 0 (fx- 8 rem-b)))
-                             (bb0 (if (fx= rem-b 0) 0 (fxand (byte s b0) (fx- (fxshl 1 bc0) 1))))
-                             (rem-in (fx- (len s) pos0))
-                             (in-cap (let ((sc (fxshl rem-in 5))) (if (fx< sc 4096) 4096 sc)))
-                             (est-cap (if (fx< (fx* n 50) cap) (fx* n 50) cap))
-                             (init-cap (if (fx< est-cap in-cap) est-cap in-cap))
-                             (eob (fx- a 1))
-                             (ctx (make-payctx s sel tab eob cap))
-                             ((buf !u8-vec) (u8-vec-make (fx+ init-cap 8) 0))
-                             ((mtf !u8-vec) (alphabet-mtf alpha 0 (u8-vec-make 512 0)))
-                             ((cnt !i32-vec) (i32-vec-make 256 0)))
-                        (if fast-p
-                          (payload-fast (fxor (fxshl pos0 9) bc0) bb0 (fxshl eob 32) lut mtf 1
-                                        (pack-ob buf cap 0) buf cnt ctx)
-                          (payload-small s k 0 0 ctx mtf 0 1 0 buf cnt)))))))))))
+                  (let ((fast-p (and (fx>= n 16) (fx< cap 2097152))))
+                    (bind (tab lut k)
+                      (build-tables s end g 1 0 a fast-p
+                                    (i32-vec-make (fx+ 1 (fx* g 301)) 0)
+                                    (u8-vec-make (if fast-p (fxshl g 12) 0) 0))
+                      (if (fx< k 0) (SymErr "bzip2: invalid Huffman table")
+                        (let* ((rem-b (fxand k 7)) (b0 (fxshr k 3))
+                               (pos0 (if (fx= rem-b 0) b0 (fx+ b0 1)))
+                               (bc0 (if (fx= rem-b 0) 0 (fx- 8 rem-b)))
+                               (bb0 (if (fx= rem-b 0) 0 (fxand (byte s b0) (fx- (fxshl 1 bc0) 1))))
+                               (rem-in (fx- (len s) pos0))
+                               (in-cap (let ((sc (fxshl rem-in 5))) (if (fx< sc 4096) 4096 sc)))
+                               (est-cap (if (fx< (fx* n 50) cap) (fx* n 50) cap))
+                               (init-cap (if (fx< est-cap in-cap) est-cap in-cap))
+                               (eob (fx- a 1))
+                               (ctx (make-payctx s sel tab eob cap))
+                               ((buf !u8-vec) (u8-vec-make (fx+ init-cap 8) 0))
+                               ((mtf !u8-vec) (alphabet-mtf alpha 0 (u8-vec-make 512 0)))
+                               ((cnt !i32-vec) (i32-vec-make 256 0)))
+                          (if fast-p
+                            (payload-fast (fxor (fxshl pos0 9) bc0) bb0 (fxshl eob 32) lut mtf 1
+                                          (pack-ob buf cap 0) buf cnt ctx)
+                            (payload-small s k 0 0 ctx mtf 0 1 0 buf cnt))))))))))))
 
   ;; Parses block header, alphabet bitmap, Huffman tables, and MTF/RLE2 symbol stream directly into a u8-vec.
   (def parse-block-u8 ((s str) (p i64) (bwt-cap i64)) -> ParsedBlockU8

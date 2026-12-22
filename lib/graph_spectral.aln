@@ -45,12 +45,12 @@
     (if (fx>= u n) sum
       (dot (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
 
-  ;; Precomputes scaled vector t[v] = inv[v] * a[v] once per SpMV (100% bit-exact, 5-GP BCE + PWF loop).
+  ;; @opt-hot Precomputes scaled vector t[v] = inv[v] * a[v] once per SpMV (100% bit-exact, 5-GP BCE + PWF loop).
   (def- scale-inv-a ((out !f64-vec) (inv f64-vec) (a &f64-vec) (u i64) (n i64)) -> !f64-vec
     (if (fx>= u n) out
       (scale-inv-a (f64-vec-set out u (f64* (f64-vec-ref inv u) (f64-vec-ref a u))) inv a (fx+ u 1) n)))
 
-  ;; Accumulates one unweighted sparse normalized adjacency row using pre-scaled t[v] = inv[v] * a[v].
+  ;; @opt-hot Accumulates one unweighted sparse normalized adjacency row using pre-scaled t[v] = inv[v] * a[v].
   (def- apply-row-unit ((sum f64) (adj i32-vec) (tvec &f64-vec) (p i64) (end i64)) -> f64
     (if (fx>= p end) sum
       (apply-row-unit (f64+ sum (f64-vec-ref tvec (i32-vec-ref adj p))) adj tvec (fx+ p 1) end)))
@@ -61,7 +61,7 @@
       (let ((v (i32-vec-ref adj p)))
         (apply-row-w (f64+ sum (f64* (f64-vec-ref w p) (f64-vec-ref tvec v))) adj w tvec (fx+ p 1) end))))
 
-  ;; Applies I-L/2 over pre-scaled tvec into unique out in a 6-GP-param zero-spill outer loop.
+  ;; @opt-hot Applies I-L/2 over pre-scaled tvec into unique out in a 6-GP-param zero-spill outer loop.
   (def- shifted-loop ((out !f64-vec) (k Kernel) (tvec &f64-vec) (a &f64-vec) (u i64) (n i64)) -> !f64-vec
     (if (fx>= u n) out
       (let* ((off (kernel-off k)) (iu (f64-vec-ref (kernel-inv k) u)) (x (f64-vec-ref a u))
@@ -92,7 +92,7 @@
     (if (fx>= u n) sum
       (dot-b (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
 
-  ;; Normalizes src into dst in place without allocating a fresh vector each power iteration (4-GP BCE + PWF).
+  ;; @opt-hot Normalizes src into dst in place without allocating a fresh vector each power iteration (4-GP BCE + PWF).
   (def- scale-into ((dst !f64-vec) (c f64) (src &f64-vec) (u i64) (n i64)) -> !f64-vec
     (if (fx>= u n) dst (scale-into (f64-vec-set dst u (f64* c (f64-vec-ref src u))) c src (fx+ u 1) n)))
 
@@ -102,10 +102,15 @@
       (let ((x (f64+ (f64* ca (f64-vec-ref a u)) (f64* cb (f64-vec-ref b u)))))
         (combine ca cb a b (fx+ u 1) n (put out u x)))))
 
-  ;; Subtracts w * b from a in place in a 4-GP-param zero-spill BCE + PWF loop.
+  ;; @opt-hot Subtracts w * b from a in place (bit-exact IEEE-754 subtraction, 4-GP BCE + PWF).
   (def- sub-scaled-u ((a !f64-vec) (w f64) (b f64-vec) (u i64) (n i64)) -> !f64-vec
     (if (fx>= u n) a
       (sub-scaled-u (f64-vec-set a u (f64- (f64-vec-ref a u) (f64* w (f64-vec-ref b u)))) w b (fx+ u 1) n)))
+
+  ;; @opt-hot Adds b * w into a in place preserving exact b[u] * w operand order (4-GP BCE + PWF).
+  (def- axpy-u ((a !f64-vec) (w f64) (b f64-vec) (u i64) (n i64)) -> !f64-vec
+    (if (fx>= u n) a
+      (axpy-u (f64-vec-set a u (f64+ (f64-vec-ref a u) (f64* (f64-vec-ref b u) w))) w b (fx+ u 1) n)))
 
   ;; Modified Gram-Schmidt deflation removes already computed eigenmodes in place.
   (def- orthogonalize-u ((basis (vec f64-vec)) (j i64) (count i64) (n i64) (a !f64-vec)) -> !f64-vec
@@ -271,16 +276,11 @@
       (let ((x (f64-vec-ref h (fx+ (fx* i m) i))))
         (diagonal h m (fx+ i 1) (put v i (if (f64< x 0.0) 0.0 x))))))
 
-  ;; Forms one coordinate of the rotated eigenvector without temporary column allocations.
-  (def- ritz-lane ((basis (vec f64-vec)) (q f64-vec) (base i64) (m i64) (j i64) (u i64) (i i64) (s f64)) -> f64
-    (if (fx= i m) s
-      (ritz-lane basis q base m j u (fx+ i 1)
-        (f64+ s (f64* (f64-vec-ref (at basis (fx+ base i)) u) (f64-vec-ref q (fx+ (fx* i m) j)))))))
-
-  ;; Lifts one rotated column into vertex space in a deterministic accumulation order.
-  (def- ritz-vector ((basis (vec f64-vec)) (q f64-vec) (base i64) (m i64) (j i64) (u i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= u n) out
-      (ritz-vector basis q base m j (fx+ u 1) n (put out u (ritz-lane basis q base m j u 0 0.0)))))
+  ;; @opt-hot Lifts one rotated column into vertex space in exact IEEE-754 accumulation order (stride-1 PWF).
+  (def- ritz-vector ((out !f64-vec) (basis (vec f64-vec)) (q f64-vec) (base i64) (m i64) (j i64) (i i64) (n i64)) -> f64-vec
+    (if (fx= i m) out
+      (let ((b (at basis (fx+ base i))) (c (f64-vec-ref q (fx+ (fx* i m) j))))
+        (ritz-vector (axpy-u out c b 0 n) basis q base m j (fx+ i 1) n))))
 
   ;; Emits sorted modes only if each eigenpair passes its unprojected residual check.
   (def- certify-basis ((k Kernel) (basis (vec f64-vec)) (q f64-vec) (d f64-vec) (order i32-vec) (base i64)
@@ -288,10 +288,11 @@
     (cond ((fx= i count) (r/Ok (make-basis out vals errs)))
           ((fx< i base) (certify-basis k basis q d order base (fx+ i 1) count tol (put out i (at basis i)) vals errs))
           (t (let* ((n (kernel-n k)) (m (len d)) (j (i32-vec-ref order (fx- i base))) (x (f64-vec-ref d j))
-                    (v (if (fx= m 1) (at basis base) (ritz-vector basis q base m j 0 n (f64-vec-make n 0.0))))
+                    ((vals1 !f64-vec) (put vals i x))
+                    (v (if (fx= m 1) (at basis base) (ritz-vector (f64-vec-make n 0.0) basis q base m j 0 n)))
                     (a (shifted k v 0 n (f64-vec-make n 0.0))) (err (residual 0.0 (f64- 1.0 (f64* 0.5 x)) v a 0 n)))
                (if (f64< err tol)
-                 (certify-basis k basis q d order base (fx+ i 1) count tol (put out i v) (put vals i x) (put errs i err))
+                 (certify-basis k basis q d order base (fx+ i 1) count tol (put out i v) vals1 (put errs i err))
                  (r/Err "graph: refined spectral eigenpair failed residual check"))))))
 
   ;; Rayleigh-Ritz removes cross-mode contamination and puts repeated modes in spectral order.
