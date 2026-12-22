@@ -644,6 +644,24 @@
       "tests/touch/test_jni_leaf_s.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
+      "tests/touch/touch_ffi_core.aln"
+      "tests/touch/touch_bc_builder.aln"
+      "tests/touch/diff_reload_common.aln"
+      "tests/touch/diff_reload_mods.aln"
+      "tests/touch/wave1b_apps.aln"
+      "tests/touch/wave1b_part1.aln"
+      "tests/touch/wave1b_part2.aln"
+      "tests/touch/wave1b_part3.aln"
+      "tests/touch/wave1b_part4.aln"
+      "tests/touch/phase1_fuzz_gen.aln"
+      "tests/touch/test_compact_slab.aln"
+      "tests/touch/test_adversarial_fuzz.aln"
+      "tests/touch/test_ui_v1_core.aln"
+      "tests/touch/test_diff_reload_fuzz.aln"
+      "tests/touch/test_diff_reload_release.aln"
+      "tests/touch/test_wave1b_core.aln"
+      "tests/touch/test_phase1_diff_fuzz_c.aln"
+      "tests/touch/test_anim_engine.aln"
       "bench/touch/native_bench.aln"
       "bench/touch/run_touch_bench.aln"
       "bench/touch/bench_aot_arm64.aln"
@@ -694,16 +712,13 @@
         ;; Catch stack-resident mock view tables even without sanitizer runtimes.
         (list "ext/touch/ios/test_ios_smoke.c" "-Wframe-larger-than=262144")
         (list "tests/touch/test_r15_regress.c" "-Wframe-larger-than=262144")
-        (list "tests/touch/test_diff_reload_fuzz.c" "-Wframe-larger-than=262144")
-        (list "tests/touch/test_compact_slab.c")
+        (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM")
         (list "tests/touch/test_r72_mcache_thrash.c")
         (list "tests/touch/test_r79_aot_const_str.c")
         (list "tests/touch/test_r60_view_order_regress.c")
         (list "tests/touch/test_wave3_amev_validation.c")
-        (list "tests/touch/test_ui_v1_core.c")
         (list "tests/touch/test_ios_ui_v1.c")
         (list "tests/touch/test_ios_wave3.c")
-        (list "tests/touch/test_anim_engine.c")
         (list "bench/touch/am_napi_addon.c")
         (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
@@ -746,6 +761,12 @@
          (fv (if (= fc 0) (valgrind (cat label " UBSan-trap Valgrind") (cons bin args)) 1)))
     (+ fc (+ fr fv))))
 
+;; Compile one Pure-Alien FFI test module to a host-target relocatable object.
+(def- build-aln-obj ((label str) (src str) (caps str) (obj str)) -> i64 (!io !exec)
+  (run (cat label " Alien .o compile")
+    (list "build/alien" "--target" (dbm-host-alien-target) "--strict-types"
+          "--caps" caps "-O2" "--file" src "--out-obj" obj)))
+
 ;; R15 regression gate: the core suite, the iOS smoke suite and the R15 iOS
 ;; regressions under trapping UBSan and Valgrind, plus a release-mode R15 run.
 (def- r15-sanitizer-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
@@ -754,8 +775,13 @@
       (progn (print "[SKIP] R15 UBSan/Valgrind suite: clang not found") 0)
       (let* ((adapter (ios-adapter dir))
              (tf (cat assets "/r15_textfield.ambc"))
-             (f1 (ubsan-valgrind clang-opt "Wave 1B core" (cat dir "/w1b-ubsan")
-                   (cons "tests/touch/test_wave1b_core.c" (core-srcs)) (list "-pthread") nil))
+             (w1b-o (cat dir "/w1b.o"))
+             (f1a (build-aln-obj "Wave 1B core" "tests/touch/test_wave1b_core.aln" "ffi,io" w1b-o))
+             (f1 (if (= f1a 0)
+                   (ubsan-valgrind clang-opt "Wave 1B core" (cat dir "/w1b-ubsan")
+                     (cons w1b-o (cons "tests/touch/touch_test_abi.c" (core-srcs)))
+                     (list "-DAM_TEST_WITH_PTHREAD" "-pthread") nil)
+                   1))
              (f2 (ubsan-valgrind clang-opt "iOS smoke" (cat dir "/ios-ubsan")
                    (cons "ext/touch/ios/test_ios_smoke.c" (append (core-srcs) adapter)) nil
                    (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
@@ -769,39 +795,45 @@
                                  "tests/touch/test_r15_regress.c")
                            (append (core-srcs) (append adapter (list "-o" rel))))))
              (f5 (if (= f4 0) (run "R15 iOS regressions release run" (list rel tf)) 1))
-             (f6 (ubsan-valgrind clang-opt "Adversarial wire-packet fuzz"
-                   (cat dir "/adv-fuzz-ubsan")
-                   (cons "tests/touch/test_adversarial_fuzz.c" (append (core-srcs) adapter))
-                   (list "-pthread")
-                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc"))))
+             (adv-o (cat dir "/adv_fuzz.o"))
+             (f6a (build-aln-obj "Adversarial wire-packet fuzz" "tests/touch/test_adversarial_fuzz.aln" "ffi,io,fs-ro" adv-o))
+             (f6 (if (= f6a 0)
+                   (ubsan-valgrind clang-opt "Adversarial wire-packet fuzz"
+                     (cat dir "/adv-fuzz-ubsan")
+                     (cons adv-o (cons "tests/touch/touch_test_abi.c" (append (core-srcs) adapter)))
+                     (list "-DAM_TEST_WITH_IOS" "-pthread")
+                     (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
+                   1))
              (adv-rel (cat dir "/adv-fuzz-release"))
-             (f7 (run "Adversarial wire-packet fuzz release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios"
-                                 "tests/touch/test_adversarial_fuzz.c")
-                           (append (core-srcs) (append adapter (list "-pthread" "-o" adv-rel))))))
+             (f7 (if (= f6a 0)
+                   (run "Adversarial wire-packet fuzz release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"
+                                   adv-o "tests/touch/touch_test_abi.c")
+                             (append (core-srcs) (append adapter (list "-pthread" "-o" adv-rel)))))
+                   1))
              (f8 (if (= f7 0)
                    (run "Adversarial wire-packet fuzz release run"
                      (list adv-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")))
                    1))
-             ;; feat-compact-slab verification suite: compile the test
-             ;; program under trapping UBSan, run it against the stock
-             ;; counter and pulse_feed fixtures, then run the same binary
-             ;; under Valgrind so slab tier allocations are leak-free, plus a
-             ;; release-mode compile + run exercising ALIEN_TOUCH_RELEASE.
-             (f9 (ubsan-valgrind clang-opt "feat-compact-slab verify"
-                   (cat dir "/compact-slab-ubsan")
-                   (cons "tests/touch/test_compact_slab.c"
-                         (append (core-srcs) adapter))
-                   nil
-                   (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")
-                         (cat assets "/alienpic.ambc"))))
+             (cs-o (cat dir "/compact_slab.o"))
+             (f9a (build-aln-obj "feat-compact-slab" "tests/touch/test_compact_slab.aln" "ffi,io,fs-ro" cs-o))
+             (f9 (if (= f9a 0)
+                   (ubsan-valgrind clang-opt "feat-compact-slab verify"
+                     (cat dir "/compact-slab-ubsan")
+                     (cons cs-o (cons "tests/touch/touch_test_abi.c" (append (core-srcs) adapter)))
+                     nil
+                     (list (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")
+                           (cat assets "/alienpic.ambc")))
+                   1))
              (cs-rel (cat dir "/compact-slab-release"))
-             (f10 (run "feat-compact-slab release compile"
-                    (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                  "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios"
-                                  "tests/touch/test_compact_slab.c")
-                            (append (core-srcs) (append adapter (list "-o" cs-rel))))))
+             (f10 (if (= f9a 0)
+                    (run "feat-compact-slab release compile"
+                      (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                    "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios"
+                                    cs-o "tests/touch/touch_test_abi.c")
+                              (append (core-srcs) (append adapter (list "-o" cs-rel)))))
+                    1))
              (f11 (if (= f10 0)
                     (run "feat-compact-slab release run"
                       (list cs-rel (cat assets "/counter.ambc") (cat assets "/pulse_feed.ambc")
@@ -879,14 +911,20 @@
          (clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] UI v1 C11 core suite: clang not found") (+ f1 f2))
-      (let* ((f3 (ubsan-valgrind clang-opt "UI v1 core" (cat dir "/ui-v1-core-ubsan")
-                   (cons "tests/touch/test_ui_v1_core.c" (core-srcs)) nil nil))
+      (let* ((uiv1-o (cat dir "/ui_v1_core.o"))
+             (f3a (build-aln-obj "UI v1 core" "tests/touch/test_ui_v1_core.aln" "ffi,io" uiv1-o))
+             (f3 (if (= f3a 0)
+                   (ubsan-valgrind clang-opt "UI v1 core" (cat dir "/ui-v1-core-ubsan")
+                     (cons uiv1-o (cons "tests/touch/touch_test_abi.c" (core-srcs))) nil nil)
+                   1))
              (rel (cat dir "/ui-v1-core-release"))
-             (f4 (run "UI v1 core release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
-                                 "tests/touch/test_ui_v1_core.c")
-                           (append (core-srcs) (list "-o" rel)))))
+             (f4 (if (= f3a 0)
+                   (run "UI v1 core release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
+                                   uiv1-o "tests/touch/touch_test_abi.c")
+                             (append (core-srcs) (list "-o" rel))))
+                   1))
              (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1))
              (ios-srcs (append (cons "tests/touch/test_ios_ui_v1.c" (ios-adapter dir)) (core-srcs)))
              (f6 (ubsan-valgrind clang-opt "UI v1 iOS host" (cat dir "/ui-v1-ios-ubsan")
@@ -955,10 +993,14 @@
     (if (null clang-opt)
       (progn (print "[SKIP] Differential hot-reload fuzz suite: clang not found") 0)
       (let* ((adapter (ios-adapter dir))
-             (srcs (cons "tests/touch/test_diff_reload_fuzz.c"
-                         (append (core-srcs) adapter)))
-             (f1 (ubsan-valgrind clang-opt "Differential hot-reload fuzz"
-                   (cat dir "/diff-reload-ubsan") srcs nil nil))
+             (drf-o (cat dir "/diff_reload_fuzz.o"))
+             (drr-o (cat dir "/diff_reload_rel.o"))
+             (f1a (build-aln-obj "Differential hot-reload fuzz" "tests/touch/test_diff_reload_fuzz.aln" "ffi,io" drf-o))
+             (srcs (cons drf-o (cons "tests/touch/touch_test_abi.c" (append (core-srcs) adapter))))
+             (f1 (if (= f1a 0)
+                   (ubsan-valgrind clang-opt "Differential hot-reload fuzz"
+                     (cat dir "/diff-reload-ubsan") srcs (list "-DAM_TEST_WITH_IOS") nil)
+                   1))
              (rel (cat dir "/diff-reload-release"))
              (rel-obj (cat dir "/am_reload_release.o"))
              (f2 (run "Differential hot-reload release am_reload.o compile"
@@ -968,10 +1010,14 @@
              (f3 (if (= f2 0)
                    (audit-no-reload "Differential hot-reload release am_reload.o 0 symbols" rel-obj nil)
                    1))
-             (f4 (run "Differential hot-reload release compile"
-                   (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                                 "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core" "-Iext/touch/ios")
-                           (append srcs (list "-o" rel)))))
+             (f4a (build-aln-obj "Differential hot-reload release" "tests/touch/test_diff_reload_release.aln" "ffi,io" drr-o))
+             (rel-srcs (cons drr-o (cons "tests/touch/touch_test_abi.c" (append (core-srcs) adapter))))
+             (f4 (if (= f4a 0)
+                   (run "Differential hot-reload release compile"
+                     (append (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                   "-DALIEN_TOUCH_RELEASE" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios")
+                             (append rel-srcs (list "-o" rel))))
+                   1))
              (f5 (if (= f4 0) (run "Differential hot-reload release run" (list rel)) 1))
              (f6 (if (= f4 0)
                    (audit-no-reload "Differential hot-reload release binary 0 symbols" rel nil)
@@ -1840,10 +1886,13 @@
                 (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/test_inc_compile.aln")))
          (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln")))
+         (anim-o (cat s4 "/test_anim_engine.o"))
          (f31 (+ (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln"))
-                 (c11-sanitize s4 "Touch am_anim C11" "anim" nil
-                               (list "ext/touch/core/am_anim.c" "tests/touch/test_anim_engine.c" "-lm"))))
+                 (if (= (build-aln-obj "Touch am_anim Pure-Alien" "tests/touch/test_anim_engine.aln" "ffi,io" anim-o) 0)
+                   (c11-sanitize s4 "Touch am_anim C11" "anim" (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM")
+                                 (list "ext/touch/core/am_anim.c" "tests/touch/touch_test_abi.c" anim-o "-lm"))
+                   1)))
          (f32 (primitives-suite s4))
          (f33 (layout-v2-suite s4))
          (f34 (ambp-stream-suite s4))

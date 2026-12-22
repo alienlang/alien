@@ -261,7 +261,16 @@
          (raw (s/trim (at r 1))))
     (if (= (at r 0) 0) (cat raw "/include") "/usr/include")))
 
-;; Compile and run C11 tests/touch/test_anim_engine.c under UBSan + verify freestanding zero-libc symbols.
+;; Resolve host --target triple for native Alien --out-obj compiles.
+(def- anim-host-target () -> str !exec
+  (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((equal os-name "Darwin") "aarch64-apple-darwin")
+      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
+
+;; Compile and run Pure-Alien tests/touch/test_anim_engine.aln under UBSan + verify freestanding zero-libc symbols.
 (def- run-c11-checks () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((clang-opt (sh/sys-which "clang")))
     (if (null clang-opt)
@@ -273,6 +282,7 @@
           (let* ((cc clang-opt)
                  (res-inc (clang-resource-include cc))
                  (fs-obj (cat dir "/am_anim_fs.o"))
+                 (test-o (cat dir "/test_anim_engine.o"))
                  (test-bin (cat dir "/test_anim_engine"))
                  (bench-bin (cat dir "/bench_anim_120hz"))
                  (r-fs (sh/exec-cmd
@@ -288,11 +298,18 @@
                       (let ((r-nm (sh/exec-cmd (list nm-opt "-u" fs-obj) "")))
                         (check (and (= (at r-nm 0) 0) (= (len (s/trim (at r-nm 1))) 0))
                                (cat "unexpected undefined libc symbols: " (at r-nm 1))))))
+                 (r-aln (sh/exec-cmd
+                          (list "build/alien" "--target" (anim-host-target) "--strict-types" "--caps" "ffi,io"
+                                "-O2" "--file" "tests/touch/test_anim_engine.aln" "--out-obj" test-o)
+                          ""))
+                 (_ (check (= (at r-aln 0) 0)
+                           (cat "Pure-Alien test_anim_engine.aln compile failed: " (at r-aln 2))))
                  (r-cc (sh/exec-cmd
                          (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                               "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM"
                                "-Iext/touch/core" "ext/touch/core/am_anim.c"
-                               "tests/touch/test_anim_engine.c" "-lm" "-o" test-bin)
+                               "tests/touch/touch_test_abi.c" test-o "-lm" "-o" test-bin)
                          ""))
                  (_ (check (= (at r-cc 0) 0)
                            (cat "C11 UBSan test compile failed: " (at r-cc 2))))
