@@ -989,23 +989,34 @@
     (let* ((e (car edges)) (tbi (car e)))
       (xa-air-opt-h-add-edges-v b (cdr edges) (vec-set ev tbi (cons (cons b (cdr e)) (vec-ref ev tbi)))))))
 
+;; Edges of block `blk` for AIR-H facts (terminator edges, plus catch edges with handlers); callers derive the succs.
+(def- xa-air-opt-h-blk-edges (blk blkidx has-hnd)
+  (let* ((term (vec-ref blk 5))
+         (tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil))))
+    (if has-hnd
+      (let* ((insts (vec-ref blk 4))
+             (cres (xa-air-v-catch-edges-insts insts 0 (vec-len insts) blkidx nil (map))))
+        (xa-append-fast tedges (car cres)))
+      tedges)))
+
 ;; Builds dense `!vec` succs, preds, and in-edges for AIR-H facts (zero HAMT ops per block/edge).
 (def- xa-air-opt-h-cfg-loop ((blocks vec) (b i64) (nb i64) blkidx has-hnd (succs-v !vec) (preds-v !vec) (in-edges-v !vec))
   (if (fx>= b nb)
     (list succs-v preds-v in-edges-v)
-    (let* ((blk (vec-ref blocks b))
-           (term (vec-ref blk 5))
-           (tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil)))
-           (alledges (if has-hnd
-                       (let* ((insts (vec-ref blk 4))
-                              (cres (xa-air-v-catch-edges-insts insts 0 (vec-len insts) blkidx nil (map))))
-                         (xa-append-fast tedges (car cres)))
-                       tedges))
-           (succs (xa-air-v-edges-to-succs alledges nil)))
+    (let* ((ed (xa-air-opt-h-blk-edges (vec-ref blocks b) blkidx has-hnd)) (succs (xa-air-v-edges-to-succs ed nil)))
       (xa-air-opt-h-cfg-loop blocks (fx+ b 1) nb blkidx has-hnd
         (vec-set succs-v b succs)
         (xa-air-opt-h-add-preds-v b succs preds-v)
-        (xa-air-opt-h-add-edges-v b alledges in-edges-v)))))
+        (xa-air-opt-h-add-edges-v b ed in-edges-v)))))
+
+;; `!map` twin of `xa-air-opt-h-cfg-loop` for `nb` above the mutable flat-table cap: identical lists, returned as
+;; read-only vectors so every consumer keeps its O(1) `vec-ref` reads.
+(def- xa-air-opt-h-cfg-loop-m ((blocks vec) (b i64) (nb i64) blkidx has-hnd (sm !map) (pm !map) (em !map))
+  (if (fx>= b nb)
+    (list (xa-dense-m2v sm nb) (xa-dense-m2v pm nb) (xa-dense-m2v em nb))
+    (let* ((ed (xa-air-opt-h-blk-edges (vec-ref blocks b) blkidx has-hnd)) (succs (xa-air-v-edges-to-succs ed nil)))
+      (xa-air-opt-h-cfg-loop-m blocks (fx+ b 1) nb blkidx has-hnd
+        (put sm b succs) (xa-air-opt-add-preds-u b succs pm) (xa-air-opt-add-in-edges-u b ed em)))))
 
 ;; Checks in O(B) whether any reachable block has a backedge (predecessor with RPO rank >= block's rank).
 (def- xa-air-opt-h-any-backedge-p (rpo (preds-m vec) rpo-num)
@@ -1044,7 +1055,9 @@
 ;; Propagate facts where multiple blocks can contribute incoming facts or exceptional edges.
 (def- xa-air-opt-h-facts-multi (blocks blkidx (nb i64) mv-m)
   (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb))
-         (hcfg (xa-air-opt-h-cfg-loop blocks 0 nb blkidx has-hnd (xa-air-mk-vec-fill nb nil) (xa-air-mk-vec-fill nb nil) (xa-air-mk-vec-fill nb nil)))
+         (hcfg (if (xa-dense-alloc-ok-p nb)
+                 (xa-air-opt-h-cfg-loop blocks 0 nb blkidx has-hnd (xa-air-mk-vec-fill nb nil) (xa-air-mk-vec-fill nb nil) (xa-air-mk-vec-fill nb nil))
+                 (xa-air-opt-h-cfg-loop-m blocks 0 nb blkidx has-hnd (map) (map) (map))))
          (rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd (nth 0 hcfg)))
          (rpo-num (xa-air-opt-rpo-rank rpo nb))
          (rpo-pair (cons rpo rpo-num))
@@ -1059,7 +1072,7 @@
          (lhs (if has-loop (xa-air-opt-h-find-lh-bparams rpo blocks preds-m in-edges-m rpo-num nil) nil))
          (lh-pfacts (if (null lhs) nil (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3 mv-m)))
          (all-vis (fx= (xa-air-opt-rn-count rpo-num) nb))
-         (use-v (fx<= nb 1024))
+         (use-v (xa-dense-alloc-ok-p nb))
          (res (xa-air-opt-h-facts-rpo-loop rpo blocks (nth 0 hcfg) preds-m in-edges-m (if all-vis nil rpo-num)
                 idom lh-pfacts use-v (if use-v (xa-air-mk-vec-fill nb nil) (vec)) (map) (map) (map) (map) (map) (map) mv-m nil nil))
          (subst (nth 0 res))

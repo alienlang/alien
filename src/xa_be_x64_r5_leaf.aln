@@ -2852,3 +2852,61 @@
     ((equal fname "rt_r5_fdct8x8_hw") (xa-r5x-fdct8x8-ir))
     ((equal fname "rt_r5_vp8_lpf_hw") (xa-r5x-vp8-lpf-ir))
     (t nil)))
+;; ============================================================================
+;; Stage-0 `!map` twin of the x86-64 dense live-in solver (`xa-be-x64-lv-solve`, `src/xa_be_x64_opts_a.aln`) used when
+;; `nb` exceeds the mutable flat-table cap: the same Gauss-Seidel sweep order, 24-sweep bound, and -1 unwritten lanes,
+;; mapped to a read-only `i64-vec` at the end so every consumer reads identical tables.
+;; ============================================================================
+;; `!map` twin of `xa-be-x64-lv-sweep-jcc`.
+(def- xa-be-x64-lv-sweep-jcc-m (blks i nb (live-in !map) iter chg segs live)
+  (if (null segs)
+    (let* ((old0 (get live-in i)) (old (if (null old0) -1 old0)) (new-in (xa-be-x64-lv-block-in (vec-ref blks i) live)))
+      (if (fx= new-in (if (fx< old 0) 0 old))
+        (xa-be-x64-lv-sweep-m blks (fx- i 1) nb live-in iter chg)
+        (xa-be-x64-lv-sweep-m blks (fx- i 1) nb (put live-in i new-in) iter t)))
+    (let* ((seg (car segs)) (uk (car seg)) (edge (cdr seg))
+           (e0 (if (fx< edge 0) nil (get live-in edge)))
+           (edge-in (cond ((fx< edge 0) (fx- -1 edge)) ((null e0) -1) (t e0)))
+           (v (fxor (fxand uk 131071) (fxand live (fxxor 131071 (fxshr uk 17))))))
+      (xa-be-x64-lv-sweep-jcc-m blks i nb live-in iter chg (cdr segs) (fxor 65536 (fxor v (if (fx< edge-in 0) 0 edge-in)))))))
+;; `!map` twin of `xa-be-x64-lv-sweep`.
+(def- xa-be-x64-lv-sweep-m (blks i nb (live-in !map) iter chg)
+  (cond
+    ((fx< i 0)
+     (cond ((not chg) live-in) ((fx>= iter 23) nil) (t (xa-be-x64-lv-sweep-m blks (fx- nb 1) nb live-in (fx+ iter 1) nil))))
+    (t
+     (let* ((blk (vec-ref blks i)) (tk0 (vec-ref blk 6)) (ta0 (vec-ref blk 7)) (mixed-p (fx= tk0 4))
+            (tk (if mixed-p (car ta0) tk0)) (ta (if mixed-p (nth 1 ta0) ta0)) (next (fx+ i 1))
+            (raw (case tk
+                   (0 (if (and (vec-ref blk 3) (fx< next nb)) (let ((v (get live-in next))) (if (null v) -1 v)) 0))
+                   (2 (let ((v (get live-in ta))) (if (null v) -1 v)))
+                   (else ta)))
+            (tail-in (if (fx< raw 0) 0 raw)))
+       (if mixed-p
+         (xa-be-x64-lv-sweep-jcc-m blks i nb live-in iter chg (nth 2 ta0) tail-in)
+         (let* ((old0 (get live-in i)) (old (if (null old0) -1 old0)) (new-in (xa-be-x64-lv-block-in blk tail-in)))
+           (if (fx= new-in (if (fx< old 0) 0 old))
+             (xa-be-x64-lv-sweep-m blks (fx- i 1) nb live-in iter chg)
+             (xa-be-x64-lv-sweep-m blks (fx- i 1) nb (put live-in i new-in) iter t))))))))
+;; Map-backed live-in solve returning the same read-only `i64-vec` (or nil past the sweep bound) as the dense solver.
+(def xa-be-x64-lv-solve-m (blks nb)
+  (let ((m (xa-be-x64-lv-sweep-m blks (fx- nb 1) nb (map) 0 nil))) (if (null m) nil (xa-dense-m2iv m nb -1))))
+;; `!map` twin of `xa-be-x64-dss-succ-live` (`src/xa_be_x64_opts_a2.aln`; missing live-in = 0).
+(def- xa-be-x64-dss-succ-live-m (sbs lin (acc i64)) -> i64
+  (if (null sbs) acc (xa-be-x64-dss-succ-live-m (cdr sbs) lin (fxor acc (let ((v (get lin (car sbs)))) (if (null v) 0 v))))))
+;; `!map` twin of `xa-be-x64-dss-fp-sweep` (one backward sweep over `b..0`; returns `(cons lin chg)`).
+(def- xa-be-x64-dss-fp-sweep-m ((sum vec) (b i64) (all-m i64) lin chg)
+  (if (fx< b 0) (cons lin chg)
+    (let* ((sb (vec-ref sum b))
+           (nv (fxor (vec-ref sb 0) (fxand (xa-be-x64-dss-succ-live-m (vec-ref sb 2) lin 0) (fxxor all-m (vec-ref sb 1)))))
+           (ov (let ((v (get lin b))) (if (null v) 0 v))))
+      (xa-be-x64-dss-fp-sweep-m sum (fx- b 1) all-m (if (fx= nv ov) lin (put lin b nv)) (or chg (not (fx= nv ov)))))))
+;; `!map` twin of `xa-be-x64-dss-fp` for `nb` above the mutable cap: the same fixed point (or nil past `rounds`), returned
+;; as the read-only `i64-vec` live-in table the dense solver yields.
+(def xa-be-x64-dss-fp-m ((sum vec) (nb i64) (all-m i64) (rounds i64))
+  (xa-be-x64-dss-fp-m-lp sum nb all-m rounds (map)))
+;; Round loop of `xa-be-x64-dss-fp-m`.
+(def- xa-be-x64-dss-fp-m-lp ((sum vec) (nb i64) (all-m i64) (rounds i64) lin)
+  (if (fx<= rounds 0) nil
+    (let ((r (xa-be-x64-dss-fp-sweep-m sum (fx- nb 1) all-m lin nil)))
+      (if (cdr r) (xa-be-x64-dss-fp-m-lp sum nb all-m (fx- rounds 1) (car r)) (xa-dense-m2iv (car r) nb 0)))))

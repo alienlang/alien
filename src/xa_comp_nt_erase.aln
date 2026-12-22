@@ -1184,12 +1184,12 @@
     ((null ps) nil)
     ((xa-air-r1-dom-p cur (car ps) idom nb) t)
     (t (xa-air-r3sd-has-backedge-p (cdr ps) cur idom nb))))
-;; True when `cur` is a non-loop `cold` block safe as a cross-header ALU sinking target.
+;; True when `cur` is a non-loop `cold` block safe as a cross-header ALU sinking target (dense `vec` or map `preds-m`).
 (def xa-air-r3sd-cold-tgt-ok-p ((cur i64) blocks preds-m idom) -> bool
   (let ((at (xa-air-blk-attrs (vec-ref blocks cur))))
     (and (xa-air-v-has-attr-p at "cold") (not (xa-air-v-has-attr-p at "loop-header"))
          (not (xa-air-v-has-attr-p at "lv-bce-fh"))
-         (not (xa-air-r3sd-has-backedge-p (get preds-m cur) cur idom (vec-len blocks))))))
+         (not (xa-air-r3sd-has-backedge-p (xa-air-opt-dp-preds-at preds-m cur) cur idom (vec-len blocks))))))
 ;; Derive dominated unsigned upper-bound facts `um` along a single-pred `l.ult` edge or 2-pred DAG join.
 (def xa-air-r18rf-um-edge ((b i64) (blks vec) bi preds-m def-m vt out-um-m idom rm0 iref-m out-rm-m eidx)
   (let* ((idb (xa-air-opt-dp-idom-at idom b))

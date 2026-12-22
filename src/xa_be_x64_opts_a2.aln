@@ -654,7 +654,7 @@
           (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
             (if (cdr r) (car r) ir))
           (let* ((sum (xa-be-x64-dss-prep blks 0 nb lbl-m sm all-m nil))
-                 (lin (xa-be-x64-dss-fp sum nb all-m 32 (i64-vec-make nb 0))))
+                 (lin (if (xa-dense-alloc-ok-p nb) (xa-be-x64-dss-fp sum nb all-m 32 (i64-vec-make nb 0)) (xa-be-x64-dss-fp-m sum nb all-m 32))))
             (if (null lin)
               (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
                 (if (cdr r) (car r) ir))

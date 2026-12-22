@@ -2193,3 +2193,37 @@
           (xa-obj-fs-keep-seen-blks (cdr blks) seen rw-m is-a64
             (cons (cons hdr (xa-obj-fs-trim-block body is-a64 nil)) acc)))
         (xa-obj-fs-keep-seen-blks (cdr blks) seen rw-m is-a64 acc)))))
+
+;;; ============================================================================
+;;; Stage-0 `!map` twin of the x86-64 stream dead-GPR liveness (`xa-stream-cfg-fill` / `-sweep` in `src/xa_obj_elf.aln`)
+;;; for `nb` above the mutable flat-table cap: same per-block entries, same reverse-order sweeps and 32-sweep bound,
+;;; returning a read-only `i64-vec` live-in table identical to the dense one.
+;;; ============================================================================
+
+;; `!map` twin of `xa-stream-cfg-fill` (`src/xa_obj_elf.aln`): records each block's entry, then sweeps read-only images.
+(def xa-stream-cfg-fill-m (blks (nb i64) l2b (vu !map) (vd !map) (vs1 !map) (vs2 !map) (vin !map))
+  (if (null blks)
+    (let ((r (xa-stream-cfg-sweep-m (fx- nb 1) nb (xa-dense-m2iv vu nb 0) (xa-dense-m2iv vd nb 0)
+               (xa-dense-m2iv vs1 nb -1) (xa-dense-m2iv vs2 nb -1) vin 32 nil)))
+      (if (null r) nil (xa-dense-m2iv r nb 0)))
+    (let* ((e (xa-stream-cfg-blk-entry (car blks) nb l2b)) (id (vec-ref e 0)) (u1 (vec-ref e 1)))
+      (xa-stream-cfg-fill-m (cdr blks) nb l2b (put vu id u1) (put vd id (vec-ref e 2))
+        (put vs1 id (vec-ref e 3)) (put vs2 id (vec-ref e 4)) (put vin id u1)))))
+
+;; `!map` twin of `xa-stream-cfg-sweep` (`src/xa_obj_elf.aln`), mutating only the live-in map (other tables read-only).
+(def- xa-stream-cfg-sweep-m ((i i64) (nb i64) (vu i64-vec) (vd i64-vec) (vs1 i64-vec) (vs2 i64-vec) (vin !map) (iters i64) ch)
+  (cond
+    ((fx< i 0)
+     (cond ((not ch) vin) ((fx<= iters 1) nil) (t (xa-stream-cfg-sweep-m (fx- nb 1) nb vu vd vs1 vs2 vin (fx- iters 1) nil))))
+    (t
+     (let* ((s1 (i64-vec-ref vs1 i)) (s2 (i64-vec-ref vs2 i))
+            (o1 (if (fx>= s1 0) (let ((v (get vin s1))) (if (null v) 0 v)) 0))
+            (out (cond
+                   ((fx= s2 -2) (fxor (fxand o1 65534) (let ((v (get vin 0))) (if (null v) 0 v))))
+                   ((fx>= s2 0) (fxor o1 (let ((v (get vin s2))) (if (null v) 0 v))))
+                   (t o1)))
+            (nin (fxor (i64-vec-ref vu i) (fxand out (fxxor (i64-vec-ref vd i) 65535))))
+            (old (let ((v (get vin i))) (if (null v) 0 v))))
+       (if (fx= nin old)
+         (xa-stream-cfg-sweep-m (fx- i 1) nb vu vd vs1 vs2 vin iters ch)
+         (xa-stream-cfg-sweep-m (fx- i 1) nb vu vd vs1 vs2 (put vin i nin) iters t))))))

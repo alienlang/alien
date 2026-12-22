@@ -952,7 +952,7 @@
 ;; Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` (`!vec` for `nb <= 256`, `!map` for `nb > 256`) or nil.
 (def- xa-air-opt-l-sbpos-fixpoint ((iter i64) (max-iter i64) rpo (blocks vec) preds blkidx (info vec) (init-bot vec))
   (if (fx>= iter max-iter) nil
-    (let* ((nb (vec-len blocks)) (use-v (fx<= nb 256))
+    (let* ((nb (vec-len blocks)) (use-v (xa-dense-alloc-ok-p nb))
            (fix-only (and (not (vec-ref info 6)) (fx= (map-len (vec-ref info 5)) 0) (fx= (map-len (vec-ref info 7)) 0))))
       (xa-air-opt-l-sbpos-fix-u iter max-iter rpo rpo blocks preds blkidx info init-bot fix-only use-v
         (if use-v (xa-air-opt-nil-vec nb) (vec)) (if use-v (xa-air-opt-nil-vec nb) (vec)) (map) (map) nil nil nil nil))))
@@ -2277,7 +2277,9 @@
                          ((and has-it (not (xa-air-opt-has-handler-p blks 0 nb)))
                           (let ((rr (xa-air-opt-blks-rpo-opt blks blkidx t))) (list (car rr) (map) (xa-air-ipa-lr-be-scan (car rr) blks blkidx (cdr rr) (map)))))
                          (t (let ((pri (xa-air-opt-blks-pri-v blks blkidx))) (list (nth 1 pri) (nth 2 pri) (xa-air-ipa-lr-be-scan (nth 1 pri) blks blkidx (nth 3 pri) (map)))))))
-             (pre (xa-air-ipa-lr-pre-blks nm blks 0 nb blkidx (nth 2 core) it (xa-air-opt-nil-vec nb) (i64-vec-make nb 0) (xa-air-opt-nil-vec nb))))
+             (pre (if (xa-dense-alloc-ok-p nb)
+                    (xa-air-ipa-lr-pre-blks nm blks 0 nb blkidx (nth 2 core) it (xa-air-opt-nil-vec nb) (i64-vec-make nb 0) (xa-air-opt-nil-vec nb))
+                    (xa-air-ipa-lr-pre-blks-l nm blks 0 nb blkidx (nth 2 core) it nil nil nil))))
         (cons nm (list (nth 0 core) (nth 1 core) (nth 2 core) it pre))))))
 (def- xa-air-ipa-lr-pris-put ((v vec) (i i64) (n i64) acc)
   (if (fx>= i n) acc
@@ -2933,7 +2935,7 @@
          (nn1 (if (fx= (map-len em) 0) nn0 (xa-air-r5ss-put-ks (map-keys (xa-air-r5ss-nn-gfp em (xa-air-r5ss-put-ks (map-keys em) (map)) blks def-m lm euler nn0 (car bd) 24)) nn0)))
          (ld0 (cdr bd))
          (ldks (if (or (eq want-ld 'none) (fx= (map-len ld0) 0)) nil (xa-air-r5ss-keep-ks (map-keys ld0) want-ld nil)))
-         (ld1 (if (null ldks) ld0 (xa-air-r5ss-ldom-enrich rpo blks preds-m it euler (map) ldks ld0 256))))
+         (ld1 (if (null ldks) ld0 (xa-air-r5ss-ldom-enrich rpo blks (if (vecp preds-m) (xa-air-opt-pv-to-map preds-m 0 nb (map)) preds-m) it euler (map) ldks ld0 256))))
     (list nn1 (car bd) ld1)))
 ;; Compute full non-negative and length-bound context with GFP and join-enrichment enabled.
 (def xa-air-r5ss-nonneg-ctx (rpo (blks vec) (nb i64) bi preds-m it def-m lm vt euler)

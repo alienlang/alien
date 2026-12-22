@@ -172,7 +172,7 @@
   (if (null cands) acc
     (let ((b (car cands)))
       (xa-air-r3sd-cold-ok-loop (cdr cands) preds-m tin-m tout-m
-        (if (xa-air-r3sd-be-euler-p (get preds-m b) b tin-m tout-m) acc (put acc b t))))))
+        (if (xa-air-r3sd-be-euler-p (xa-air-opt-dp-preds-at preds-m b) b tin-m tout-m) acc (put acc b t))))))
 
 ;; Precompute O(1) non-loop `"cold"` sinking target set `cold-ok-m: blk_id -> t` once per fn in O(V + E) via HAMT Euler.
 (def xa-air-r3sd-build-cold-ok ((blocks vec) (nb i64) preds-m idom)
@@ -498,7 +498,7 @@
                (xa-air-v-has-attr-p at "loop-header") (xa-air-v-has-attr-p at "lv-bce-fh"))
          nil
          (let* ((cm0 (if (null cold-ok-m) (map) cold-ok-m))
-                (fk (xa-air-r3sd-cold-fast (get preds-m tgt) tgt (xa-air-r3sd-bdep dep tgt) dep)))
+                (fk (xa-air-r3sd-cold-fast (xa-air-opt-dp-preds-at preds-m tgt) tgt (xa-air-r3sd-bdep dep tgt) dep)))
            (cond
              ((eq fk 'ok) (cons t (put cm0 tgt t)))
              ((eq fk 'no) (cons nil (put cm0 tgt nil)))

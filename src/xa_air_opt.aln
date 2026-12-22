@@ -751,10 +751,9 @@
     (i64-vec-set v (fx- (i64-vec-len v) 1) idx)
     (xa-air-opt-rn-fill (cdr rpo) (fx+ idx 1) (i64-vec-set v (car rpo) idx))))
 
-;; RPO rank table of the reachable blocks `rpo` of an `nb`-block CFG: the dense table of xa-air-opt-rn-fill up to the
-;; dense cap, else the block -> rank map. Read it only through xa-air-opt-rn-get, -has and -count.
+;; RPO rank table of the reachable blocks `rpo` of an `nb`-block CFG: dense (`alloc_len = nb + 1 <= cap`), else map.
 (def xa-air-opt-rpo-rank (rpo (nb i64))
-  (if (fx<= nb (xa-air-opt-dense-cap))
+  (if (xa-dense-alloc-ok-p (fx+ nb 1))
     (xa-air-opt-rn-fill rpo 0 (i64-vec-make (fx+ nb 1) -1))
     (xa-air-opt-build-rpo-num rpo 0 (map))))
 
@@ -815,9 +814,9 @@
     (let ((ss (xa-air-opt-blk-succs-opt (vec-ref blocks b) blkidx scan-insts-p)))
       (xa-air-opt-rpo-succs blocks (fx+ b 1) nb blkidx scan-insts-p (if (null ss) acc (put acc b ss))))))
 
-;; Largest block or value count given a dense in-place `!i64-vec` scratch table: 32768 slots (256 KiB of i64 words)
-;; keep large AIR CFGs on the O(1) dense path while bounding the sparse fallback threshold.
-(def xa-air-opt-dense-cap () -> i64 32768)
+;; Largest block count for the dense CFG tables (`nb + 2 <= xa-dense-mut-cap`: 254 under Stage-0, 32766 native), so
+;; every `nb`, `nb + 1` (RPO rank), and `nb + 2` (CHK `idom`) table of a dense-branch CFG fits the same cap.
+(def xa-air-opt-dense-cap () -> i64 (if (xa-stage0-p) 254 32766))
 
 ;; Start RPO at entry, with bounded dense scratch space and a sparse fallback for larger CFGs.
 (def xa-air-opt-rpo-dense (blocks blkidx scan-insts-p succs)
@@ -862,7 +861,7 @@
 (def xa-air-opt-pri-loop (blocks (b i64) blkidx has-hnd succ-acc (preds-m !map))
   (cond
     ((fx< b 0) (cons (xa-air-list-to-vec succ-acc) preds-m))
-    ((and (null succ-acc) (fx= (map-len preds-m) 0) (fx= (fx+ b 1) (vec-len blocks)) (fx<= (fx+ b 1) 1024))
+    ((and (null succ-acc) (fx= (map-len preds-m) 0) (fx= (fx+ b 1) (vec-len blocks)) (fx<= (fx+ b 1) (xa-air-opt-dense-cap)))
      (let* ((nb (fx+ b 1)) (sp (xa-air-opt-pri-loop-v blocks b blkidx has-hnd nil (xa-air-opt-nil-vec nb))))
        (cons (car sp) (xa-air-opt-pv-to-map (cdr sp) 0 nb preds-m))))
     (t
@@ -891,21 +890,24 @@
   (if (fx>= b nb) m
     (let ((ps (vec-ref pv b))) (xa-air-opt-pv-to-map pv (fx+ b 1) nb (if (null ps) m (put m b ps))))))
 
+;; Successor list of block `blk` under the `blks-pri` edge policy: terminator edges, plus `h.catch.enter` edges when
+;; `has-hnd` (shared by the dense builder and the sparse cyclicity precheck).
+(def xa-air-opt-pri-blk-succs (blk blkidx has-hnd)
+  (let* ((term (vec-ref blk 5)) (s2 (if (or has-hnd (null term)) 'slow (xa-air-opt-term-succs-fast term blkidx))))
+    (if (not (eq s2 'slow))
+      s2
+      (let* ((tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil)))
+             (alledges (if has-hnd
+                         (let* ((insts (vec-ref blk 4)) (cres (xa-air-v-catch-edges-insts insts 0 (vec-len insts) blkidx nil nil)))
+                           (if (null cres) tedges (xa-append-fast tedges (car cres))))
+                         tedges)))
+        (xa-air-v-edges-to-succs alledges nil)))))
+
 ;; Dense `!vec` successor + predecessor builder for `xa-air-opt-blks-pri` (inlined single-succ update, zero per-edge HAMT).
 (def xa-air-opt-pri-loop-v (blocks (b i64) blkidx has-hnd succ-acc (pv !vec))
   (if (fx< b 0)
     (cons (xa-air-list-to-vec succ-acc) pv)
-    (let* ((blk (vec-ref blocks b)) (term (vec-ref blk 5))
-           (s2 (if (or has-hnd (null term)) 'slow (xa-air-opt-term-succs-fast term blkidx)))
-           (succs (if (not (eq s2 'slow))
-                    s2
-                    (let* ((tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil)))
-                           (alledges (if has-hnd
-                                       (let* ((insts (vec-ref blk 4))
-                                              (cres (xa-air-v-catch-edges-insts insts 0 (vec-len insts) blkidx nil nil)))
-                                         (if (null cres) tedges (xa-append-fast tedges (car cres))))
-                                       tedges)))
-                      (xa-air-v-edges-to-succs alledges nil)))))
+    (let* ((succs (xa-air-opt-pri-blk-succs (vec-ref blocks b) blkidx has-hnd)))
       (xa-air-opt-pri-loop-v blocks (fx- b 1) blkidx has-hnd (cons succs succ-acc)
         (cond
           ((null succs) pv)
@@ -937,7 +939,8 @@
 (def- xa-air-opt-idm-fill ((b i64) (nb i64) rpo-num absorbed (next i64) (v !i64-vec)) -> !i64-vec
   (cond
     ((fx>= b nb) v)
-    ((and (or (fx= b 0) (xa-air-opt-rn-has rpo-num b)) (or (null absorbed) (not (has absorbed b))))
+    ((and (or (fx= b 0) (xa-air-opt-rn-has rpo-num b))
+          (or (null absorbed) (not (if (i64-vecp absorbed) (xa-dense-bs-test-p absorbed b) (has absorbed b)))))
      (xa-air-opt-idm-fill (fx+ b 1) nb rpo-num absorbed (fx+ next 1) (i64-vec-set v b next)))
     (t (xa-air-opt-idm-fill (fx+ b 1) nb rpo-num absorbed next v))))
 
@@ -1705,7 +1708,7 @@
 (def- xa-air-opt-licm-cstr-ib-pre (pre preds-m blocks bm)
   (if (not (and (numberp pre) (fx> pre 0)))
     nil
-    (let ((ps (get preds-m pre)))
+    (let ((ps (xa-air-opt-dp-preds-at preds-m pre)))
       (if (not (and (pairp ps) (null (cdr ps))))
         nil
         (let* ((dp (car ps))
@@ -2850,7 +2853,7 @@
             (xa-air-opt-licm-used-put (nth 1 a) amap valtbl blocks acc) rem1))
          ((and (pairp a) (eq (car a) 'blk-ref))
           (let* ((bid (if (null blkidx) nil (get blkidx (nth 1 a))))
-                 (add (and (not (null bid)) (not (has body bid)) (not (has vis bid))))
+                 (add (and (not (null bid)) (not (xa-air-opt-licm-body-has-p body bid)) (not (has vis bid))))
                  (wl1 (if add (cons bid wl) wl))
                  (vis1 (if add (put vis bid t) vis))
                  (ea (nth 2 a)))
@@ -2860,7 +2863,7 @@
          ((and (pairp a) (eq (car a) 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref))
           (let* ((br (nth 2 a))
                  (bid (if (null blkidx) nil (get blkidx (nth 1 br))))
-                 (add (and (not (null bid)) (not (has body bid)) (not (has vis bid))))
+                 (add (and (not (null bid)) (not (xa-air-opt-licm-body-has-p body bid)) (not (has vis bid))))
                  (wl1 (if add (cons bid wl) wl))
                  (vis1 (if add (put vis bid t) vis))
                  (ea (nth 2 br)))
@@ -2882,7 +2885,7 @@
   (cond
     ((null ss) (list wl vis orem))
     ((fx<= orem 0) nil)
-    ((or (has body (car ss)) (has vis (car ss))) (xa-air-opt-licm-push-post (cdr ss) body wl vis (fx- orem 1)))
+    ((or (xa-air-opt-licm-body-has-p body (car ss)) (has vis (car ss))) (xa-air-opt-licm-push-post (cdr ss) body wl vis (fx- orem 1)))
     (t (xa-air-opt-licm-push-post (cdr ss) body (cons (car ss) wl) (put vis (car ss) t) (fx- orem 1)))))
 
 ;; Scans post-loop reachable blocks from `wl` up to `brem` blocks / `irem` insts / `orem` operands/edges, returning `(cons acc orem)`.
@@ -2977,22 +2980,15 @@
 ;; Precomputes dense per-block IPA len-range tables `(vec tbi-v fl-v pfx-v)` once per function (zero per-round `blkidx`/`cat`).
 (def xa-air-ipa-lr-pre-blks ((nm str) (blks vec) (b i64) (nb i64) blkidx be-m inst-tgts (tbi !vec) (fl !i64-vec) (pfx !vec))
   (if (fx>= b nb) (vec tbi fl pfx)
-    (let* ((blk (vec-ref blks b)) (bn0 (vec-ref blk 2)) (bn (if (stringp bn0) bn0 (str bn0))) (bps (vec-ref blk 3))
-           (hnd-a (xa-air-opt-tags-has-p (vec-ref blk 6) "handler"))
-           (f0 (fxor (if (and (fx> (map-len be-m) 0) (has be-m b)) 1 0)
-                     (fxor (if (or hnd-a (and (fx> (map-len inst-tgts) 0) (has inst-tgts bn))) 2 0)
-                           (fxor (if (pairp bps) 4 0) (if hnd-a 8 0)))))
-           (tm (vec-ref blk 5)) (top0 (if (null tm) "" (vec-ref tm 1))) (top (if (stringp top0) top0 (str top0)))
-           (tas (if (null tm) nil (vec-ref tm 2)))
-           (tv (cond
-                 ((and (equal top "jump") (pairp tas) (pairp (car tas)) (eq (car (car tas)) 'blk-ref))
-                  (let* ((t0 (cadr (car tas))) (ti (get blkidx (if (stringp t0) t0 (str t0))))) (if (null ti) -1 ti)))
-                 ((and (equal top "br") (pairp tas) (pairp (cdr tas)) (pairp (cddr tas)))
-                  (let* ((r1 (cadr tas)) (r2 (car (cddr tas)))
-                         (t1 (if (and (pairp r1) (eq (car r1) 'blk-ref)) (let ((s (cadr r1))) (get blkidx (if (stringp s) s (str s)))) nil))
-                         (t2 (if (and (pairp r2) (eq (car r2) 'blk-ref)) (let ((s (cadr r2))) (get blkidx (if (stringp s) s (str s)))) nil)))
-                    (cons (if (null t1) -1 t1) (if (null t2) -1 t2))))
-                 (t nil)))
-           (pv (if (and (fx> b 0) (pairp bps)) (let ((p0 (cat nm ":" bn))) (cons p0 (cat p0 ":"))) nil)))
+    (let ((e (xa-air-ipa-lr-pre-one nm blks b blkidx be-m inst-tgts)))
       (xa-air-ipa-lr-pre-blks nm blks (fx+ b 1) nb blkidx be-m inst-tgts
-        (if (null tv) tbi (vec-set tbi b tv)) (i64-vec-set fl b f0) (if (null pv) pfx (vec-set pfx b pv))))))
+        (if (null (vec-ref e 0)) tbi (vec-set tbi b (vec-ref e 0))) (i64-vec-set fl b (vec-ref e 1))
+        (if (null (vec-ref e 2)) pfx (vec-set pfx b (vec-ref e 2)))))))
+;; List twin of `xa-air-ipa-lr-pre-blks` for `nb` above the mutable flat-table cap: the same tables built once from
+;; ascending per-block lists as read-only vectors (zero per-element copies under Stage-0).
+(def xa-air-ipa-lr-pre-blks-l ((nm str) (blks vec) (b i64) (nb i64) blkidx be-m inst-tgts ta fa pa)
+  (if (fx>= b nb)
+    (vec (xa-air-list-to-vec (reverse ta)) (i64-vec-from-list (reverse fa)) (xa-air-list-to-vec (reverse pa)))
+    (let ((e (xa-air-ipa-lr-pre-one nm blks b blkidx be-m inst-tgts)))
+      (xa-air-ipa-lr-pre-blks-l nm blks (fx+ b 1) nb blkidx be-m inst-tgts
+        (cons (vec-ref e 0) ta) (cons (vec-ref e 1) fa) (cons (vec-ref e 2) pa)))))
