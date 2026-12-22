@@ -1100,8 +1100,12 @@
        "    (case n (0 0) (1 1) (2 2) (3 3) (4 4) (5 5) (6 6) (7 7) (8 8) (t 0))))\n"))
 
 ;; Fixture exercising private non-boxed-ABI helpers (`(rets f64)`, `(params f64)`, `raw-mv`).
+;; `ret-only-f64` recurses so the -O2 private `def-` inliner keeps its static closure.
 (def- fixture-abi-pins () -> str
-  (cat "(def- ret-only-f64 ((a str) (b str)) -> f64 (if (fx> (len a) (len b)) 1.5 2.5))\n"
+  (cat "(def- ret-only-f64 ((a str) (b str)) -> f64\n"
+       "  (cond ((fx> (len a) (len b)) 1.5)\n"
+       "        ((fx> (len a) 0) (ret-only-f64 (sub a 1 (len a)) (sub b 1 (len b))))\n"
+       "        (t 2.5)))\n"
        "(def- par-only-f64 ((x f64)) -> str (if (f64< x 0.0) \"neg\" \"pos\"))\n"
        "(def- raw-mv-priv ((n i64) (a str) (b str)) -> (values str str)\n"
        "  (if (fx<= n 0) (values a b) (raw-mv-priv (fx- n 1) b a)))\n"
@@ -1220,9 +1224,10 @@
              "does not target a verified top-level static closure"))))))
 
 ;; Fixture with private `def-` helpers carrying AIR-L parameter precondition facts (`kind pair`/`kind vec`/`range`/`fix`).
+;; `priv-deref` recurses like `priv-fix` so the -O2 private `def-` inliner keeps its closure.
 (def- fixture-precond-pins () -> str
   (cat "(def- priv-deref ((p pair) (v (vec i64)) (i i64)) -> i64\n"
-       "  (fx+ (car p) (at v i)))\n"
+       "  (if (fx> i 1) (priv-deref p v (fx- i 1)) (fx+ (car p) (at v i))))\n"
        "(def- priv-fix ((n i64) (acc i64)) -> i64\n"
        "  (if (fx<= n 0) acc (priv-fix (fx- n 1) (fx+ acc n))))\n"
        "(def pub-wrap ((a i64) (b i64)) -> i64\n"

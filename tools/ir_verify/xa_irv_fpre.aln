@@ -1167,10 +1167,10 @@
 (def- xav-fp-hw-avx2-rt-p ((nm str)) -> bool
   (fx>= (string-find " rt_adler32_hw rt_crc32_ieee_hw rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw " (cat " " nm " ") 0) 0))
 
-;; Template-pinned `rt` AVX-512 HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 and
-;; AVX-512 modes are gated by `rt_w1f_media_hw_flags` / `rt_media_hw_probe`; allowed `'avx2`/`'avx512`, never `'fma`/`'f16c`.
+;; Template-pinned `rt` HW leaves with probe-gated AVX2/AVX-512 modes (precedes the AVX2 list).
 (def- xav-fp-hw-avx512-rt-p ((nm str)) -> bool
-  (or (equal nm "rt_simd_batch_hw") (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_nv12_hw") (equal nm "rt_r5_png_unfilter_hw")))
+  (or (equal nm "rt_simd_batch_hw") (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_nv12_hw")
+      (equal nm "rt_r5_png_unfilter_hw") (equal nm "rt_adler32_hw")))
 
 ;; Verifier's copy of `xa-be-x64-peep-rt-sv-p` (`RtSv`): rule (d) requires `P'` to be disjoint from `RtSv`.
 (def- xav-fp-rtsv-p ((nm str)) -> bool
@@ -2938,9 +2938,9 @@
                       (list "avx2-vpaddq-guarded" "xfn_u" 'user
                             (cat (xav-fp-u-bytes '(76 139 29) nil) (xav-fp-u-rel32 (fx+ st 7) g-fma)
                                  (xav-fp-u-bytes '(77 133 219 117 1 195 197 245 212 194 195) nil)) "GUARDED")
-                      (list "hw-rt-adler32-avx2-ok" "rt_adler32_hw" 'rt (xav-fp-u-bytes '(196 225 101 246 254 195) nil) "GUARDED")
+                      (list "hw-rt-adler32-512-ok" "rt_adler32_hw" 'rt vpmullq-ret "GUARDED")
                       (list "hw-rt-adler32-fma-still-p0" "rt_adler32_hw" 'rt fma-ret "UNGUARDED")
-                      (list "hw-rt-adler32-avx512-reject" "rt_adler32_hw" 'rt vpmullq-ret "unguarded AVX-512 EVEX instruction")
+                      (list "hw-crc-512-rej" "rt_crc32_ieee_hw" 'rt vpmullq-ret "AVX-512 EVEX")
                       (list "hw-rt-simdbatch-avx512-ok" "rt_simd_batch_hw" 'rt evex-pmovusdw-ret "GUARDED")
                       (list "hw-rt-simdbatch-evex-fma-rej" "rt_simd_batch_hw" 'rt evex-fma-ret "unguarded AVX-512 EVEX instruction")
                       (list "hw-rt-simdbatch-evex-fma-only-rej" "rt_simd_batch_hw" 'rt
