@@ -5053,6 +5053,208 @@
     (list (xa-air-opt-licm-st-check (and (not bad) (xa-air-twin-st-af-tk-parity (xa-append-fast (xa-air-mod-funcs (cdr pr)) fx) t))
             "af-tk-parity"))))
 
+;; Build `n` disjoint small loops each containing an outer-hoistable `vec-len` load for deterministic O(N) checks.
+(def- xa-air-sbce-oh-scale-blks ((i i64) (n i64) sb) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((si (str i))
+           (nx (if (fx= (fx+ i 1) n) "exit" (cat "p" (str (fx+ i 1)))))
+           (blk (string-join
+                  (list " (block p" si " ((acc" si " i64)) (jump h" si " (i 0) acc" si "))"
+                        " (block h" si " ((j" si " i64) (a" si " i64)) (attrs loop-header)"
+                        " (= (c" si " b1) (l.lt j" si " n)) (br c" si " b" si " (" nx " a" si ")))"
+                        " (block b" si " () (= (ln" si " i64) (l.load (type i64) v (i 3)))"
+                        " (= (j1_" si " i64) (l.add j" si " (i 1)))"
+                        " (= (a1_" si " i64) (l.add a" si " ln" si ")) (jump h" si " j1_" si " a1_" si "))\n")
+                  "")))
+      (xa-air-sbce-oh-scale-blks (fx+ i 1) n (strbuf-push-str! sb blk)))))
+
+;; Build `n` linearly nested loops (`p0 -> h0 -> p1 -> h1 -> ... -> inner -> b_{n-1} -> ... -> b0 -> exit`) with optional inner `vec-len`.
+(def- xa-air-sbce-oh-nest-up ((i i64) (n i64) (with-cand bool) sb) -> str
+  (if (fx>= i n)
+    (let ((inner (if with-cand
+                   (cat " (block inner ((ai i64)) (= (lni i64) (l.load (type i64) v (i 3))) (= (ao i64) (l.add ai lni)) (jump b"
+                        (cat (str (fx- n 1)) " ao))\n"))
+                   (cat " (block inner ((ai i64)) (= (ao i64) (l.add ai (i 1))) (jump b"
+                        (cat (str (fx- n 1)) " ao))\n")))))
+      (strbuf-to-str (strbuf-push-str! sb inner)))
+    (let* ((si (str i))
+           (nx-in (if (fx= (fx+ i 1) n) "inner" (cat "p" (str (fx+ i 1)))))
+           (nx-out (if (fx= i 0) "exit" (cat "b" (str (fx- i 1)))))
+           (blk (string-join
+                  (list " (block p" si " ((acc" si " i64)) (jump h" si " (i 0) acc" si "))"
+                        " (block h" si " ((j" si " i64) (a" si " i64)) (attrs loop-header)"
+                        " (= (c" si " b1) (l.lt j" si " n)) (br c" si " (" nx-in " a" si ") (" nx-out " a" si ")))\n")
+                  "")))
+      (xa-air-sbce-oh-nest-up (fx+ i 1) n with-cand (strbuf-push-str! sb blk)))))
+
+;; Emit backedge latch blocks `b_{n-1} .. b_0` for `n` linearly nested loops.
+(def- xa-air-sbce-oh-nest-dn ((i i64) sb) -> str
+  (if (fx< i 0) (strbuf-to-str sb)
+    (let* ((si (str i))
+           (blk (string-join
+                  (list " (block b" si " ((ar" si " i64)) (= (j1_" si " i64) (l.add j" si " (i 1)))"
+                        " (jump h" si " j1_" si " ar" si "))\n")
+                  "")))
+      (xa-air-sbce-oh-nest-dn (fx- i 1) (strbuf-push-str! sb blk)))))
+
+;; Build `n` nested headers `h_0..h_{n-1}` all branching to one shared `n`-predecessor candidate-bearing latch `slatch`.
+(def- xa-air-sbce-oh-shared-latch ((i i64) (n i64) sb) -> str
+  (if (fx>= i n)
+    (let* ((sw-arms (xa-air-sbce-oh-sl-arms 0 n (strbuf-new 8192)))
+           (tail (string-join
+                   (list " (block slatch ((as i64) (ks i64)) (= (lns i64) (l.load (type i64) v (i 3)))"
+                         " (= (ao i64) (l.add as lns)) (switch ks " sw-arms "(default (exit ao))))\n")
+                   "")))
+      (strbuf-to-str (strbuf-push-str! sb tail)))
+    (let* ((si (str i))
+           (nx (if (fx= (fx+ i 1) n) (cat "(slatch a" (cat si (cat " (i " (cat si "))"))))
+                 (cat "(p" (cat (str (fx+ i 1)) (cat " a" (cat si ")"))))))
+           (blk (string-join
+                  (list " (block p" si " ((acc" si " i64)) (jump h" si " (i 0) acc" si "))"
+                        " (block h" si " ((j" si " i64) (a" si " i64)) (attrs loop-header)"
+                        " (= (c" si " b1) (l.lt j" si " n)) (br c" si " " nx " (slatch a" si " (i " si "))))\n")
+                  "")))
+      (xa-air-sbce-oh-shared-latch (fx+ i 1) n (strbuf-push-str! sb blk)))))
+
+;; Emit switch arms `((i k) (h_k (i 0) ao))` for `slatch` backedges into every nested header `h_0..h_{n-1}`.
+(def- xa-air-sbce-oh-sl-arms ((i i64) (n i64) sb) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((arm (cat "((i " (cat (str i) (cat ") (h" (cat (str i) " (i 0) ao)) "))))))
+      (xa-air-sbce-oh-sl-arms (fx+ i 1) n (strbuf-push-str! sb arm)))))
+
+;; Parse & verify `src`, run deterministic `xa-air-sbce-oh-stats`, and return `(list hoisted-p work fn-work)`.
+(def- xa-air-sbce-oh-stats-str ((src str))
+  (let* ((pr (xa-air-parse-str src))
+         (m0 (if (car pr) (cdr pr) (error (cdr pr))))
+         (vr (xa-air-verify-mod m0))
+         (_ (if (car vr) nil (error (cat "sbce-oh-scale verify failed: " (str (cdr vr))))))
+         (f0 (car (xa-air-mod-funcs m0))))
+    (xa-air-sbce-oh-stats f0)))
+
+;; Build `switch k` fan-out from `entry` to `n` disjoint self-loops `h_0..h_{n-1}` (must never hoist speculatively or copy O(N^2)).
+(def- xa-air-sbce-oh-sw-arms ((i i64) (n i64) sb) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((si (str i)))
+      (xa-air-sbce-oh-sw-arms (fx+ i 1) n (strbuf-push-str! sb (cat "((i " (cat si (cat ") (h" (cat si ")) ")))))))))
+
+;; Emit `n` self-loop blocks `h_0..h_{n-1}` for the `switch`-preheader fan-out topology.
+(def- xa-air-sbce-oh-sw-blks ((i i64) (n i64) sb) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((si (str i))
+           (blk (string-join
+                  (list " (block h" si " () (attrs loop-header) (= (ln" si " i64) (l.load (type i64) v (i 3)))"
+                        " (= (c" si " b1) (l.lt n ln" si ")) (br c" si " (h" si ") (exit ln" si ")))\n")
+                  "")))
+      (xa-air-sbce-oh-sw-blks (fx+ i 1) n (strbuf-push-str! sb blk)))))
+
+;; Build `P` entry/header vector params `(e0 val ((kind i64-vec))) ..`: even loads use header param `p_i` (`inv-params`), odd loads use entry param `e_i` (`site-m`).
+(def- xa-air-sbce-oh-wp-parts ((i i64) (p i64) sb-ep sb-hp sb-pa sb-la sb-ld)
+  (if (fx>= i p)
+    (list (strbuf-to-str sb-ep) (strbuf-to-str sb-hp) (strbuf-to-str sb-pa) (strbuf-to-str sb-la) (strbuf-to-str sb-ld))
+    (let ((si (str i)) (prev (if (fx= i 0) "acc" (cat "s" (str (fx- i 1)))))
+          (vref (if (fx= (fxand i 1) 0) (cat "p" (str i)) (cat "e" (str i)))))
+      (xa-air-sbce-oh-wp-parts (fx+ i 1) p
+        (strbuf-push-str! sb-ep (cat " (e" (cat si " val ((kind i64-vec)))")))
+        (strbuf-push-str! sb-hp (cat " (p" (cat si " val ((kind i64-vec)))")))
+        (strbuf-push-str! sb-pa (cat " e" si))
+        (strbuf-push-str! sb-la (cat " p" si))
+        (strbuf-push-str! sb-ld
+          (string-join (list " (= (l" si " i64) (l.load (type i64) " vref " (i 3))) (= (s" si " i64) (l.add " prev " l" si "))") ""))))))
+
+;; Measure deterministic O(V+E+I) work on disjoint (`0`), nested-empty (`1`), nested-cand (`2`), shared-latch (`3`), switch (`4`), or wide-header (`5`).
+(def- xa-air-sbce-oh-scale-one ((kind i64) (n i64))
+  (cond
+    ((fx= kind 4)
+     (let* ((arms (xa-air-sbce-oh-sw-arms 0 n (strbuf-new 8192)))
+            (blks (xa-air-sbce-oh-sw-blks 0 n (strbuf-new 32768)))
+            (src (cat "(air-module sbce_oh_sw (func f ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read div) loop-opt)"
+                      (cat " (block entry ((v val ((kind i64-vec))) (n i64)) (switch n "
+                           (cat arms (cat "(default (exit (i 0)))))" (cat blks " (block exit ((res i64)) (ret res))))")))))))
+       (xa-air-sbce-oh-stats-str src)))
+    ((fx= kind 5)
+     (let* ((ps (xa-air-sbce-oh-wp-parts 0 n (strbuf-new 8192) (strbuf-new 8192) (strbuf-new 2048) (strbuf-new 2048) (strbuf-new 16384)))
+            (last-s (cat "s" (str (fx- n 1))))
+            (src (string-join
+                   (list "(air-module sbce_oh_wp (func f ((n i64)" (nth 0 ps) ") -> (i64) (attrs (effects read div) loop-opt)"
+                         " (block entry ((n i64)" (nth 0 ps) ") (jump pre))"
+                         " (block pre () (jump hdr (i 0) (i 0)" (nth 2 ps) "))"
+                         " (block hdr ((iv i64) (acc i64)" (nth 1 ps) ") (attrs loop-header)"
+                         " (= (c b1) (l.lt iv n)) (br c (body) (exit acc)))"
+                         " (block body ()" (nth 4 ps)
+                         " (= (i1 i64) (l.add iv (i 1))) (jump hdr i1 " last-s (nth 3 ps) "))"
+                         " (block exit ((res i64)) (ret res))))")
+                   "")))
+       (xa-air-sbce-oh-stats-str src)))
+    (t
+     (let* ((body (cond
+                    ((fx= kind 0) (xa-air-sbce-oh-scale-blks 0 n (strbuf-new 65536)))
+                    ((fx= kind 1) (cat (xa-air-sbce-oh-nest-up 0 n nil (strbuf-new 65536))
+                                       (xa-air-sbce-oh-nest-dn (fx- n 1) (strbuf-new 32768))))
+                    ((fx= kind 2) (cat (xa-air-sbce-oh-nest-up 0 n t (strbuf-new 65536))
+                                       (xa-air-sbce-oh-nest-dn (fx- n 1) (strbuf-new 32768))))
+                    (t (xa-air-sbce-oh-shared-latch 0 n (strbuf-new 65536)))))
+            (src (cat "(air-module sbce_oh_sc (func f ((v val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read div) loop-opt)"
+                      " (block entry ((v val ((kind i64-vec))) (n i64)) (jump p0 (i 0)))"
+                      (cat body " (block exit ((res i64)) (ret res))))"))))
+       (xa-air-sbce-oh-stats-str src)))))
+
+;; 100% deterministic O(V+E+I) outer-hoisting complexity gate (0 wall-clock flakiness) across all 6 CFG families.
+(def xa-air-sbce-oh-scale-check ()
+  (let* ((d1 (xa-air-sbce-oh-scale-one 0 100)) (d2 (xa-air-sbce-oh-scale-one 0 200)) (d4 (xa-air-sbce-oh-scale-one 0 400))
+         (e1 (xa-air-sbce-oh-scale-one 1 100)) (e2 (xa-air-sbce-oh-scale-one 1 200)) (e4 (xa-air-sbce-oh-scale-one 1 400))
+         (c1 (xa-air-sbce-oh-scale-one 2 100)) (c2 (xa-air-sbce-oh-scale-one 2 200)) (c4 (xa-air-sbce-oh-scale-one 2 400))
+         (s1 (xa-air-sbce-oh-scale-one 3 50))  (s2 (xa-air-sbce-oh-scale-one 3 100)) (s4 (xa-air-sbce-oh-scale-one 3 200))
+         (w1 (xa-air-sbce-oh-scale-one 4 50))  (w2 (xa-air-sbce-oh-scale-one 4 100)) (w4 (xa-air-sbce-oh-scale-one 4 200))
+         (p1 (xa-air-sbce-oh-scale-one 5 50))  (p2 (xa-air-sbce-oh-scale-one 5 100)) (p4 (xa-air-sbce-oh-scale-one 5 200))
+         (ok-d (and (nth 0 d1) (nth 0 d2) (nth 0 d4)
+                    (fx= (nth 1 d2) (fx* (nth 1 d1) 2)) (fx= (nth 1 d4) (fx* (nth 1 d1) 4))))
+         (ok-e (and (not (nth 0 e1)) (not (nth 0 e2)) (not (nth 0 e4))
+                    (fx= (nth 1 e1) 0) (fx= (nth 1 e2) 0) (fx= (nth 1 e4) 0)))
+         (ok-c (and (nth 0 c1) (nth 0 c2) (nth 0 c4)
+                    (fx<= (nth 1 c2) (fx* (nth 1 c1) 2)) (fx<= (nth 1 c4) (fx* (nth 1 c2) 2))))
+         (ok-s (and (fx> (nth 1 s1) 0) (fx< (nth 1 s2) (fx* (nth 1 s1) 2)) (fx< (nth 1 s4) (fx* (nth 1 s2) 2))))
+         (ok-w (and (not (nth 0 w1)) (not (nth 0 w2)) (not (nth 0 w4))
+                    (fx= (nth 1 w2) (fx* (nth 1 w1) 2)) (fx= (nth 1 w4) (fx* (nth 1 w1) 4))))
+         (ok-p (and (nth 0 p1) (nth 0 p2) (nth 0 p4)
+                    (fx< (nth 1 p2) (fx* (nth 1 p1) 2)) (fx< (nth 1 p4) (fx* (nth 1 p2) 2)))))
+    (list (and ok-d ok-e ok-c ok-s ok-w ok-p)
+          (list (nth 1 d1) (nth 1 d2) (nth 1 d4))
+          (list (nth 1 e1) (nth 1 e2) (nth 1 e4))
+          (list (nth 1 c1) (nth 1 c2) (nth 1 c4))
+          (list (nth 1 s1) (nth 1 s2) (nth 1 s4))
+          (list (nth 1 w1) (nth 1 w2) (nth 1 w4))
+          (list (nth 1 p1) (nth 1 p2) (nth 1 p4)))))
+
+;; White-box Opus L1 fail-closed test: missing `aff[off]` returns nil in planner and errors in `vmem-span` with distinct diagnostics.
+(def xa-air-sbce-wasm-span-failclosed-test () (!try)
+  (let* ((ins (xa-air-mk-inst (list (list "v0" (list 'v 'f32 4))) "v.load"
+                (list (list 'imm-type (list 'v 'f32 4)) (list 'var "b") (list 'var "off")) nil nil nil))
+         (vt (put (map) "r" (list "r" 'i64 nil 0 0)))
+         (p-miss (xa-air-sbce-wasm-mchk-vmem ins vt (put (map) "other" (cons "r" 0))))
+         (fx-miss (put (map) "mchk-span" (put (map) "aff" (put (map) "other" (cons "r" 0)))))
+         (r-miss (xa-try (lambda () (xa-air-sbce-wasm-vmem-span ins (cons 0 64) fx-miss (map) nil))))
+         (fx-neg (put (map) "mchk-span" (put (map) "aff" (put (map) "off" (cons "r" 0)))))
+         (r-neg (xa-try (lambda () (xa-air-sbce-wasm-vmem-span ins (cons 16 64) fx-neg (map) nil)))))
+    (and (null p-miss)
+         (eq (at r-miss 0) 'err) (stringp (at r-miss 1)) (fx>= (string-find (at r-miss 1) "missing affine offset" 0) 0)
+         (eq (at r-neg 0) 'err) (stringp (at r-neg 1)) (fx>= (string-find (at r-neg 1) "below planned span start" 0) 0))))
+
+;; Direct unit test for `xa-air-sbce-oh-ult-guarded-p`: accepts non-volatile vec-len `l.load` (`t`) and rejects `(attr volatile t)` (`nil`).
+(def xa-air-sbce-ult-vol-test ()
+  (let* ((mk (lambda (at)
+               (let* ((src (cat "(air-module sbce_uv (func f ((v val ((kind i64-vec))) (idx i64)) -> (i64) (attrs (effects read) loop-opt)"
+                                " (block b0 ((v val ((kind i64-vec))) (idx i64)) (= (ln i64) (l.load (type i64) v (i 3))" at ")"
+                                " (= (ok b1) (l.ult idx ln)) (br ok b1 b2)) (block b1 () (ret (i 1))) (block b2 () (ret (i 0)))))"))
+                      (pr (xa-air-parse-str src))
+                      (fn (if (car pr) (car (xa-air-mod-funcs (cdr pr))) (error (cdr pr))))
+                      (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn))
+                      (sp (xa-air-opt-pri-loop blocks (fx- nb 1) blkidx nil nil (map)))
+                      (pv (cdr sp))
+                      (preds-m (if (vecp pv) (xa-air-opt-pv-to-map pv 0 nb (map)) pv))
+                      (site-m (xa-air-sbce-site-map blocks 0 nb (map))))
+                 (xa-air-sbce-oh-ult-guarded-p 1 "v" "idx" blocks preds-m site-m)))))
+    (and (mk "") (not (mk " (attr volatile t)")))))
+
 ;; Entrypoint for Lane A compiler white-box selftests (invoked via `build/alien-compiler-selftest --call xa-air-twin-selftest-all`).
 (def xa-air-twin-selftest-all () (!jit !try)
   (let ((rs (xa-append-fast (xa-air-twin-st-ctx-gates)

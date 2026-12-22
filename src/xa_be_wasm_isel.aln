@@ -2617,14 +2617,11 @@
 ;;; 7. Intra-Block Effective-Address (`ea32`) CSE & Narrow i32 Loads
 ;;; ============================================================================
 ;; True when `ins` is a GC safepoint, call, atomic, bulk memory, or syscall barrier that invalidates cached `ea32`.
-(def- xa-be-wasm-ea-barrier-p (ins nogc)
-  (or (xa-be-wasm-safepoint-p ins nogc)
-      (xa-set-has (str (xa-air-inst-op ins))
-        " call call.u call.rt call.clo h.mv.call call.ext call.ext.raw h.clo.new l.alloc l.alloc.fill h.arena.enter h.arena.exit l.store.wb l.cas l.xadd l.xbor l.xband l.xchg l.sys l.memcpy l.memset ")))
-;; Parse an eligible fixed-offset `l.loadx`/`l.storex` for intra-block `ea32` CSE into `(ek bnm inm sh k load-p rest mty)`, or nil.
+(def- xa-be-wasm-ea-barrier-p (ins nogc) (xa-air-sbce-wasm-ea-bar-p ins nogc))
+;; Parse an eligible fixed-offset `l.loadx`/`l.storex` or `v.load`/`v.store` for intra-block `ea32` CSE into `(ek bnm inm sh k load-p rest mty)`, or nil.
 (def- xa-be-wasm-ea-parse (ins fx)
   (let ((op (str (xa-air-inst-op ins))))
-    (if (not (or (equal op "l.loadx") (equal op "l.storex"))) nil
+    (if (not (or (equal op "l.loadx") (equal op "l.storex"))) (xa-air-sbce-wasm-ea-parse-vmem ins fx)
       (let* ((load-p (equal op "l.loadx")) (args (xa-air-inst-args ins)) (ty (xa-be-wasm-imm-type args))
              (rest (if (null ty) args (cdr args))) (base (car rest)) (idx (cadr rest)) (scale (nth 2 rest))
              (off (if (fx>= (xa-list-len rest) (if load-p 4 5)) (nth 3 rest) '(imm-i 0))))
@@ -2644,7 +2641,8 @@
 (def xa-be-wasm-ea-plan (insts i bi fx mc fut plan)
   (if (fx< i 0) plan
     (let* ((ins (xa-air-v-inst-at insts i)) (key (fx+ (fx* bi 4294967296) i)))
-      (if (or (xa-be-wasm-ea-barrier-p ins (get mc "nogc")) (not (null (get (get fx "vpair-pos") key))))
+      (if (or (xa-be-wasm-ea-barrier-p ins (get mc "nogc")) (not (null (get (get fx "vpair-pos") key)))
+              (and (fx> i 0) (not (null (get (get fx "vpair-pos") (fx- key 1))))))
         (xa-be-wasm-ea-plan insts (fx- i 1) bi fx mc (map) (if (fx> (map-len plan) 0) (put plan i 'bar) plan))
         (let ((p (xa-be-wasm-ea-parse ins fx)))
           (if (null p) (xa-be-wasm-ea-plan insts (fx- i 1) bi fx mc fut plan)
