@@ -291,15 +291,27 @@
                         aot-cs
                         (append aot-cs (list (cat dir "/reload_v2.c")))))
          (obj (cat dir "/wave2_harness.o"))
-         (rc0 (shell (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
-                           "--file" "tests/touch/test_wave2_aot_harness.aln" "--out-obj" obj)))
+         (core-o (cat bin "_core_leaf_s.o"))
+         (aot-o (cat bin "_core_aot_leaf_s.o"))
+         (rl-o (cat bin "_core_reload_leaf_s.o"))
+         (tgt (host-alien-target))
+         (rc0 (+ (shell (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
+                              "--file" "tests/touch/test_wave2_aot_harness.aln" "--out-obj" obj))
+                 (+ (shell (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                 "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
+                    (+ (shell (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
+                       (if release 0
+                         (shell (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                      "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)))))))
+         (leaf-os (if release (list core-o aot-o) (list core-o aot-o rl-o)))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                              "-DAM_TEST_VTABLES_WAVE2" "-Iext/touch/core"
                              obj "tests/touch/touch_test_abi.c")
                        (append aot-cs-full
                                (append rel-flag
                                        (append (core-srcs)
-                                               (list "-o" bin)))))))
+                                               (append leaf-os (list "-o" bin))))))))
     (if (= rc0 0) (shell argv) rc0)))
 
 ;; Cross-compile one AOT C module only (no linking) to verify portable code.

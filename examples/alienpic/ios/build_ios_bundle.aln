@@ -111,6 +111,10 @@
                              (if (sh/file-p b) b "alien")))
                 (leaf-ios (sh/path-join leaf-dir "am_ios_leaf_s_ios_arm64.o"))
                 (leaf-sim (sh/path-join leaf-dir "am_ios_leaf_s_sim_arm64.o"))
+                (core-ios (sh/path-join leaf-dir "am_core_leaf_s_ios_arm64.o"))
+                (core-sim (sh/path-join leaf-dir "am_core_leaf_s_sim_arm64.o"))
+                (aot-ios (sh/path-join leaf-dir "am_core_aot_leaf_s_ios_arm64.o"))
+                (aot-sim (sh/path-join leaf-dir "am_core_aot_leaf_s_sim_arm64.o"))
                 (rc1b
                   (cond
                     ((not (fx= rc1 0)) rc1)
@@ -130,8 +134,48 @@
                      (run-cmd "emit am_ios_leaf_s (iphonesimulator)"
                        (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_ios_leaf_s.aln")
-                             "--out-obj" leaf-sim))))))
-           (if (not (fx= rc1c 0)) rc1c
+                             "--out-obj" leaf-sim)))))
+                (rc1d
+                  (cond
+                    ((not (fx= rc1c 0)) rc1c)
+                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p core-ios) (sh/dir-p core-ios))
+                     (progn (print-err (cat "[FAIL] unsafe output path: " core-ios)) 1))
+                    (t
+                     (run-cmd "emit am_core_leaf_s (iphoneos)"
+                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_leaf_s.aln")
+                             "--out-obj" core-ios)))))
+                (rc1e
+                  (cond
+                    ((not (fx= rc1d 0)) rc1d)
+                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p core-sim) (sh/dir-p core-sim))
+                     (progn (print-err (cat "[FAIL] unsafe output path: " core-sim)) 1))
+                    (t
+                     (run-cmd "emit am_core_leaf_s (iphonesimulator)"
+                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_leaf_s.aln")
+                             "--out-obj" core-sim)))))
+                (rc1f
+                  (cond
+                    ((not (fx= rc1e 0)) rc1e)
+                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p aot-ios) (sh/dir-p aot-ios))
+                     (progn (print-err (cat "[FAIL] unsafe output path: " aot-ios)) 1))
+                    (t
+                     (run-cmd "emit am_core_aot_leaf_s (iphoneos)"
+                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln")
+                             "--out-obj" aot-ios)))))
+                (rc1g
+                  (cond
+                    ((not (fx= rc1f 0)) rc1f)
+                    ((or (sh/symlink-p leaf-dir) (sh/symlink-p aot-sim) (sh/dir-p aot-sim))
+                     (progn (print-err (cat "[FAIL] unsafe output path: " aot-sim)) 1))
+                    (t
+                     (run-cmd "emit am_core_aot_leaf_s (iphonesimulator)"
+                       (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln")
+                             "--out-obj" aot-sim))))))
+           (if (not (fx= rc1g 0)) rc1g
              (let ((rc2 (if (opts-direct opts)
                           (progn
                             (print (cat "==> Emitting zero-clang Direct ARM64 Mach-O -> "

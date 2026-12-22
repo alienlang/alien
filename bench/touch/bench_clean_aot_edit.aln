@@ -517,8 +517,28 @@
 ;; Build the C11 live AMDP reload verifier once into work-dir.
 (def- build-c11-reload-verifier ((te ToolEnv) (work-dir str)) -> str (!exec !fs !io)
   (let* ((src-p (cat work-dir "/verify_amdp_reload.c"))
-         (bin-p (cat work-dir "/verify_amdp_reload")))
+         (bin-p (cat work-dir "/verify_amdp_reload"))
+         (core-o (cat work-dir "/am_core_leaf_s.o"))
+         (aot-o (cat work-dir "/am_core_aot_leaf_s.o"))
+         (rl-o (cat work-dir "/am_core_reload_leaf_s.o"))
+         (os (at (sh/exec-cmd (list "uname" "-s") "") 1))
+         (m (at (sh/exec-cmd (list "uname" "-m") "") 1))
+         (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
+                    ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
+                    (t "x86-64-linux"))))
     (write-file src-p (c11-reload-verifier-src))
+    (must-exec-to 30
+      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+            "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o)
+      "compile am_core_leaf_s")
+    (must-exec-to 30
+      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+            "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o)
+      "compile am_core_aot_leaf_s")
+    (must-exec-to 30
+      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+            "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)
+      "compile am_core_reload_leaf_s")
     (must-exec-to 30
       (list (toolenv-clang-bin te) "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core"
             src-p
@@ -526,7 +546,7 @@
             "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
             "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
             "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-            "ext/touch/core/am_vm.c"
+            "ext/touch/core/am_vm.c" core-o aot-o rl-o
             "-o" bin-p)
       "compile verify_amdp_reload")
     bin-p))

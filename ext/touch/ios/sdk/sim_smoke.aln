@@ -76,12 +76,25 @@
               (error (cat "uikit-build requires arm64 Apple Silicon simulator host (got " (Tools-target ctx) ")")) nil))
          (tag (if release "rel" "dbg"))
          (leaf-o (cat (Tools-out ctx) "/am_ios_leaf_s_" tag ".o"))
+         (core-leaf-o (cat (Tools-out ctx) "/am_core_leaf_s_" tag ".o"))
+         (aot-leaf-o (cat (Tools-out ctx) "/am_core_aot_leaf_s_" tag ".o"))
+         (rl-leaf-o (cat (Tools-out ctx) "/am_core_reload_leaf_s_" tag ".o"))
          (rec-o (cat (Tools-out ctx) "/am_ios_reconciler_" tag ".o"))
          (comb-o (cat (Tools-out ctx) "/am_ios_reconciler_combined_" tag ".o"))
          (alien (if (sh/file-p "build/alien") "build/alien" (need "alien")))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-leaf-o))))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-leaf-o))))
+         (_ (if release nil
+              (checked (timed-command (Tools-timeout-bin ctx) "60"
+                         (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                               "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-leaf-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append (compiler-env ctx)
                          (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)
@@ -91,12 +104,13 @@
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list (Tools-xcrun ctx) "--sdk" "iphonesimulator" "ld" "-r" "-arch" "arm64"
                              "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o leaf-o))))
-         (src (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
-                    "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
-                    "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
-                    "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
-                    "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                    comb-o "ext/touch/ios/AMUIKitHost.m" "ext/touch/ios/sdk/main.m")))
+         (src (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                            "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                            "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                            "ext/touch/core/am_reconcile.c")
+                      (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o))
+                      (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
+                            core-leaf-o aot-leaf-o comb-o "ext/touch/ios/AMUIKitHost.m" "ext/touch/ios/sdk/main.m"))))
     (checked (timed-command (Tools-timeout-bin ctx) "180"
       (append (compiler-env ctx)
         (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)

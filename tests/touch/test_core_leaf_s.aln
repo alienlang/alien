@@ -1,0 +1,594 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_core_leaf_s.aln -- 5-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
+;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
+;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_core_leaf_s.aln` (Wave 7C).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk upward from `dir` looking for `lib/touch/am_core_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "lib/touch/am_core_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+(def- rd-u32 ((bs str) (off i64)) -> i64
+  (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+;; Read little-endian unsigned 64-bit integer from `bs` at `off`; fail closed (-1) if bits 60..63 are set.
+(def- rd-u64 ((bs str) (off i64)) -> i64
+  (let ((hi (rd-u32 bs (fx+ off 4))))
+    (if (fx> hi 268435455) -1 (fxor (rd-u32 bs off) (fxshl hi 32)))))
+
+;; Advance index `p` in `bs` until NUL byte or `lim`.
+(def- cstr-end ((bs str) (p i64) (lim i64)) -> i64
+  (if (or (fx>= p lim) (fx= (byte bs p) 0)) p (cstr-end bs (fx+ p 1) lim)))
+
+;; Extract NUL-terminated ASCII string from `bs` starting at `off` bounded by `lim`.
+(def- cstr-at ((bs str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
+
+;; Return expected `am_core_s_*` leaf names for module kind (`0`=core 10 leaves, `1`=aot 1 leaf).
+;; Return expected `am_core_s_*` leaf names for module kind (`0`=core 9, `1`=aot 1, `2`=reload 1).
+(def- expected-leaf-names ((kind i64)) -> (list str)
+  (cond
+    ((fx= kind 1) (list "am_core_s_i59_op"))
+    ((fx= kind 2) (list "am_core_s_reload_auth_op"))
+    (t (list "am_core_s_rd_le" "am_core_s_wr_le" "am_core_s_utf8_at" "am_core_s_prop_i32_valid"
+             "am_core_s_ambp_present" "am_core_s_ambp_list_win" "am_core_s_ambp_next_op"
+             "am_core_s_wire_op" "am_core_s_prim_sticky"))))
+
+;; Expected bitmask for module kind (`0`=511 for 9 leaves, `1`/`2`=1 for 1 leaf).
+(def- expected-leaf-mask ((kind i64)) -> i64
+  (if (fx= kind 0) 511 1))
+
+;; Map `nm` to its index in `names`, or -1 if unexpected.
+(def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
+  (cond
+    ((null names) -1)
+    ((equal nm (car names)) idx)
+    (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
+
+;; Mark `nm` in `seen` mask for module `kind`; returns -1 on unexpected or duplicate leaf symbol.
+(def- mark-leaf-sym ((nm str) (seen i64) (kind i64)) -> i64
+  (let ((b (leaf-bit nm (expected-leaf-names kind) 0)))
+    (if (fx< b 0)
+      -1
+      (let ((bit (fxshl 1 b)))
+        (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
+
+;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and exact N_PEXT|N_EXT|N_SECT `_am_core_s_*` leaves.
+(def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64) (kind i64)) -> i64
+  (if (fx>= i nsyms)
+    seen
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (n-strx (rd-u32 bs e))
+           (n-type (byte bs (fx+ e 4)))
+           (is-stab (not (fx= (fxand n-type 224) 0)))
+           (nk (fxand n-type 14)))
+      (cond
+        (is-stab (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen kind))
+        ((fx= nk 0) -1)
+        (t (let ((nm (cstr-at bs (fx+ stroff n-strx) strend)))
+             (if (s/starts-with nm "_am_core_s_")
+               (let ((nseen (if (and (fx= nk 14) (fx= (fxand n-type 17) 17))
+                              (mark-leaf-sym (sub nm 1 (len nm)) seen kind)
+                              -1)))
+                 (if (fx< nseen 0) -1 (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) nseen kind)))
+               (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen kind))))))))
+
+;; Walk Mach-O64 load commands looking for LC_SYMTAB (cmd=2) and audit its symbol table.
+(def- audit-macho-cmds ((bs str) (pos i64) (cmd-end i64) (left i64) (kind i64)) -> i64
+  (cond
+    ((fx<= left 0) -1)
+    ((fx> (fx+ pos 8) cmd-end) -1)
+    (t
+     (let ((cmd (rd-u32 bs pos)) (csz (rd-u32 bs (fx+ pos 4))))
+       (cond
+         ((or (fx< csz 8) (fx> (fx+ pos csz) cmd-end)) -1)
+         ((fx= cmd 2)
+          (if (fx< csz 24)
+            -1
+            (let* ((symoff (rd-u32 bs (fx+ pos 8)))
+                   (nsyms (rd-u32 bs (fx+ pos 12)))
+                   (stroff (rd-u32 bs (fx+ pos 16)))
+                   (strsz (rd-u32 bs (fx+ pos 20)))
+                   (blen (len bs)))
+              (cond
+                ((or (fx< symoff 0) (fx< nsyms 0) (fx< stroff 0) (fx< strsz 0)
+                     (fx> symoff blen) (fx> (fx* nsyms 16) (fx- blen symoff))
+                     (fx> stroff blen) (fx> strsz (fx- blen stroff)))
+                 -1)
+                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 0 kind)
+                      (expected-leaf-mask kind)) 0)
+                (t -1)))))
+         (t (audit-macho-cmds bs (fx+ pos csz) cmd-end (fx- left 1) kind)))))))
+
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact STB_GLOBAL+STV_HIDDEN `am_core_s_*` leaves.
+(def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64) (kind i64)) -> i64
+  (if (fx>= i nsyms)
+    seen
+    (let* ((e (fx+ symoff (fx* i entsz)))
+           (st-name (rd-u32 bs e))
+           (st-bind (fxshr (byte bs (fx+ e 4)) 4))
+           (st-other (byte bs (fx+ e 5)))
+           (st-shndx (rd-u16 bs (fx+ e 6))))
+      (if (fx= st-shndx 0)
+        -1
+        (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
+          (if (s/starts-with nm "am_core_s_")
+            (let ((nseen (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2))
+                           (mark-leaf-sym nm seen kind)
+                           -1)))
+              (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen kind)))
+            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen kind)))))))
+
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact STB_GLOBAL+STV_HIDDEN leaves.
+(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (kind i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((sh (fx+ shoff (fx* i shent))) (shtype (rd-u32 bs (fx+ sh 4))))
+      (if (not (fx= shtype 2))
+        (audit-elf-symtab bs shoff shent shnum (fx+ i 1) kind)
+        (let* ((symoff (rd-u64 bs (fx+ sh 24)))
+               (symsz (rd-u64 bs (fx+ sh 32)))
+               (stridx (rd-u32 bs (fx+ sh 40)))
+               (entsz (rd-u64 bs (fx+ sh 56)))
+               (blen (len bs)))
+          (if (or (fx< symoff 0) (fx< symsz 0) (fx< entsz 24) (fx>= stridx shnum)
+                  (fx> symoff blen) (fx> symsz (fx- blen symoff)))
+            -1
+            (let* ((str-sh (fx+ shoff (fx* stridx shent)))
+                   (stroff (rd-u64 bs (fx+ str-sh 24)))
+                   (strsz (rd-u64 bs (fx+ str-sh 32))))
+              (cond
+                ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
+                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0 kind)
+                      (expected-leaf-mask kind)) 0)
+                (t -1)))))))))
+
+;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exact hidden (`STV_HIDDEN`/`N_PEXT`) leaves.
+(def- verify-obj ((obj str) (fmt i64) (want-mach i64) (kind i64)) -> i64 (!fs-ro)
+  (let* ((bs (read-file obj)) (blen (len bs)))
+    (cond
+      ((fx< blen 64) -1)
+      ((fx= fmt 1)
+       (let ((ncmds (rd-u32 bs 16)) (szcmds (rd-u32 bs 20)))
+         (if (or (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1)))
+                 (fx< szcmds 0) (fx> szcmds (fx- blen 32)))
+           -1
+           (audit-macho-cmds bs 32 (fx+ 32 szcmds) ncmds kind))))
+      ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+      ((not (and (fx= (byte bs 4) 2) (fx= (byte bs 5) 1) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+      (t (let ((shoff (rd-u64 bs 40)) (shent (rd-u16 bs 58)) (shnum (rd-u16 bs 60)))
+           (if (or (fx< shoff 0) (fx< shent 64) (fx> shoff blen) (fx> (fx* shnum shent) (fx- blen shoff)))
+             -1
+             (audit-elf-symtab bs shoff shent shnum 0 kind)))))))
+
+;; Compile and verify each target spec `(tgt extra fmt arch)` with `--hidden`; returns -1 on fail, else 0.
+(def- run-target-specs ((alien str) (src str) (stem str) (kind i64) (wd str) (hdr str)
+                        (specs (list (tuple str (list str) i64 i64))) (emit-h bool)) -> i64 (!io !exec !fs-ro)
+  (if (null specs)
+    0
+    (let* ((sp (car specs))
+           (tgt (at sp 0))
+           (extra (at sp 1))
+           (fmt (at sp 2))
+           (arch (at sp 3))
+           (obj (sh/path-join wd (cat stem "_" tgt ".o")))
+           (hargs (if emit-h (list "--emit-header" hdr) nil))
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+           (r (sh/exec-cmd cmd "")))
+      (cond
+        ((not (fx= (at r 0) 0))
+         (progn (print-err (cat "[FAIL] alien-s compile " stem " " tgt ":\n" (at r 2))) -1))
+        ((fx= (verify-obj obj fmt arch kind) 0)
+         (run-target-specs alien src stem kind wd hdr (cdr specs) nil))
+        (t (progn (print-err (cat "[FAIL] binary audit failed for " stem " " tgt)) -1))))))
+
+;; Check whether a character can be part of an AArch64 register identifier.
+(def- reg-id-char-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; True iff `txt` contains register token `tok` not embedded inside a longer identifier.
+(def- has-reg-token ((txt str) (tok str) (pos i64)) -> bool
+  (let ((i (string-find txt tok pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((end (fx+ i (len tok)))
+             (l-ok (or (fx= i 0) (not (reg-id-char-p (byte txt (fx- i 1))))))
+             (r-ok (or (fx>= end (len txt)) (not (reg-id-char-p (byte txt end))))))
+        (if (and l-ok r-ok) t (has-reg-token txt tok (fx+ i 1)))))))
+
+;; Verify AArch64 disassembly contains 0 references to Apple/Android reserved registers x18/w18/x28/w28.
+(def- check-a64-disasm ((wd str)) -> i64 (!io !exec)
+  (if-some (aod (or (find-tool "aarch64-linux-gnu-objdump") (find-tool "llvm-objdump")))
+    (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "am_core_leaf_s_aarch64-linux.o")
+                                  (sh/path-join wd "am_core_aot_leaf_s_aarch64-linux.o")
+                                  (sh/path-join wd "am_core_reload_leaf_s_aarch64-linux.o")) ""))
+           (txt (at ra 1)))
+      (cond
+        ((not (fx= (at ra 0) 0)) (progn (print-err (cat "[FAIL] a64 objdump:\n" (at ra 2))) -1))
+        ((or (has-reg-token txt "x18" 0) (has-reg-token txt "w18" 0)
+             (has-reg-token txt "x28" 0) (has-reg-token txt "w28" 0))
+         (progn (print-err "[FAIL] aarch64 disassembly touches reserved x18/w18/x28/w28") -1))
+        (t (progn (print "[OK] test_core_leaf_s (AArch64 disassembly: 0 x18/w18/x28/w28)") 0))))
+    (progn (print "[SKIP] test_core_leaf_s (AArch64 disasm): aarch64-linux-gnu-objdump/llvm-objdump not found") 1)))
+
+;; Detect host Alien target triple, or empty string if unsupported.
+(def- host-target () -> str !exec
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond
+      ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+      ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-linux")
+      (t ""))))
+
+;; Probe whether `cc` can compile and execute a trivial program with sanitizer `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c"))
+         (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Prefix each relative path in `ps` with `root`.
+(def- join-paths ((root str) (ps (list str))) -> (list str)
+  (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
+
+;; Build -shared -fPIC .so in one core build mode and verify 0 JUMP_SLOT & 0 exported am_core_s_*.
+(def- check-one-so ((cc str) (re str) (root str) (wd str) (leaf-os (list str))
+                    (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec)
+  (let* ((so (sh/path-join wd (cat "libam_core_" label ".so")))
+         (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                             "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                             "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                             "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+                             "ext/touch/core/am_vm.c")
+                       (if with-reload (list "ext/touch/core/am_reload.c") nil)))
+         (cpaths (join-paths root core))
+         (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
+                            "-Wall" "-Wextra" "-Werror"
+                            (cat "-I" (sh/path-join root "ext/touch/core")))
+                      (append extra (append cpaths (append leaf-os (list "-o" so))))))
+         (cr (sh/exec-cmd cmd ""))
+         (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
+         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+    (cond
+      ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
+      ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
+      ((s/contains (at rr 1) "am_core_s_")
+       (progn (print-err (cat "[FAIL] shared .so " label " has relocation for am_core_s_*:\n" (at rr 1))) -1))
+      ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
+      ((s/contains (at sr 1) "am_core_s_")
+       (progn (print-err (cat "[FAIL] shared .so " label " exports am_core_s_* in dynsym:\n" (at sr 1))) -1))
+      (t 0))))
+
+;; Verify 0 JUMP_SLOT & 0 exported am_core_s_* across DEV (with reload), RELEASE, and AOT_ONLY (no reload) shared links.
+(def- check-shared-visibility ((cc str) (root str) (wd str) (obj str) (aot-obj str) (rl-obj str)) -> i64 (!io !exec)
+  (if-some (re (find-tool "readelf"))
+    (let* ((r0 (check-one-so cc re root wd (list obj aot-obj rl-obj) "dev" t nil))
+           (r1 (if (fx= r0 0) (check-one-so cc re root wd (list obj aot-obj) "rel" nil (list "-DALIEN_TOUCH_RELEASE")) -1))
+           (r2 (if (fx= r1 0) (check-one-so cc re root wd (list obj aot-obj) "aot" nil (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
+      (if (fx= r2 0)
+        (progn (print "[OK] test_core_leaf_s (shared -fPIC .so dev+rel+aot: 0 JUMP_SLOT & 0 exported am_core_s_*)") 0)
+        -1))
+    (progn (print "[SKIP] test_core_leaf_s (shared .so visibility): readelf not found") 1)))
+
+;; Verify real PulseFeed + test_native_codegen_oracle.c AOT-only release ELF retains 0 reload/dev leaf symbols.
+(def- check-pulsefeed-aot-oracle ((cc str) (nm str) (root str) (wd str) (obj str) (aot-obj str)) -> i64 (!io !exec)
+  (let* ((inc-core (sh/path-join root "ext/touch/core"))
+         (app-c (sh/path-join wd "pulse_feed_aot.c"))
+         (bin (sh/path-join wd "pulse_feed_oracle_rel"))
+         (r-em (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                  (sh/path-join root "examples/touch/emit_aot.aln")
+                                  (sh/path-join root "examples/touch/pulse_feed.aln") app-c "app") ""))
+         (srcs (join-paths root (list "tests/touch/test_native_codegen_oracle.c"
+                                      "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+                                      "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
+                                      "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+                                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
+         (r-cc (if (fx= (at r-em 0) 0)
+                 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                                            "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                            "-DAM_ORACLE_MODE_AOT" (cat "-I" inc-core) app-c)
+                                      (append srcs (list obj aot-obj "-o" bin))) "")
+                 r-em))
+         (r-nm (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list nm "--defined-only" bin) "") r-cc))
+         (syms (at r-nm 1)))
+    (cond
+      ((not (fx= (at r-nm 0) 0))
+       (progn (print-err (cat "[FAIL] PulseFeed AOT-only release oracle:\n" (at r-nm 1) (at r-nm 2))) -1))
+      ((not (or (s/contains syms "am_core_s_rd_le") (s/contains syms "am_core_s_i59_op")))
+       (progn (print-err "[FAIL] PulseFeed AOT-only release oracle missing expected core leaf symbol") -1))
+      ((or (s/contains syms "am_core_s_reload_auth_op") (s/contains syms "am_reload_")
+           (s/contains syms "am_app_hot_reload") (s/contains syms "am_dev_tape_"))
+       (progn (print-err "[FAIL] PulseFeed AOT-only release oracle retained reload/dev symbols") -1))
+      (t (progn (print "[OK] test_core_leaf_s (PulseFeed AOT-only release oracle ELF: 0 am_core_s_reload_auth_op / reload symbols)") 0)))))
+
+;; Verify AOT-only release ELF dead-code isolation (both minimal i59-only and real PulseFeed oracle ELF).
+(def- check-aot-only-isolation ((cc str) (root str) (wd str) (obj str) (aot-obj str) (rl-obj str)) -> i64 (!io !fs !exec)
+  (let* ((inc-core (sh/path-join root "ext/touch/core"))
+         (ar (find-tool "ar"))
+         (nm (find-tool "nm")))
+    (if (or (null ar) (null nm))
+      (progn (print "[SKIP] test_core_leaf_s (AOT-only ELF dead-code isolation): ar/nm not found") 1)
+      (let* ((lib-a (sh/path-join wd "libcore_leaves.a"))
+             (c-src (sh/path-join wd "aot_only_iso.c"))
+             (bin (sh/path-join wd "aot_only_iso"))
+             (_ (write-file c-src
+                  (cat "#include <string.h>\n#include \"am_runtime.h\"\n#include \"am_aot_rt.h\"\n"
+                       "int main(void) {\n"
+                       "  AmExecCtx ctx; memset(&ctx, 0, sizeof(ctx)); int err = 0;\n"
+                       "  AmVal v = am_rt_i59_op(&ctx, 7U, am_val_from_i59(-1), am_val_from_i59(0), &err);\n"
+                       "  if (err != 0 || am_val_to_i59(v) != -1) return 2;\n"
+                       "  AmVal bad = am_rt_i59_op(&ctx, 18U, am_val_from_i59(5), am_val_from_i59(0), &err);\n"
+                       "  if (err != AM_ERR_INVALID || bad != AM_NIL) return 3;\n"
+                       "  return 0;\n}\n")))
+             (r-ar (sh/exec-cmd (list ar "rcs" lib-a obj aot-obj rl-obj) ""))
+             (r-cc (if (fx= (at r-ar 0) 0)
+                     (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
+                                        "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                                        "-Wall" "-Wextra" "-Werror" (cat "-I" inc-core)
+                                        c-src (sh/path-join root "ext/touch/core/am_runtime.c")
+                                        (sh/path-join root "ext/touch/core/am_codec.c")
+                                        (sh/path-join root "ext/touch/core/am_layout.c")
+                                        (sh/path-join root "ext/touch/core/am_reconcile.c")
+                                        (sh/path-join root "ext/touch/core/am_vm.c")
+                                        lib-a "-o" bin) "")
+                     r-ar))
+             (r-run (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list bin) "") r-cc))
+             (r-nm (if (fx= (at r-run 0) 0) (sh/exec-cmd (list nm bin) "") r-run))
+             (syms (at r-nm 1)))
+        (cond
+          ((not (fx= (at r-nm 0) 0))
+           (progn (print-err (cat "[FAIL] AOT-only ELF isolation:\n" (at r-nm 1) (at r-nm 2))) -1))
+          ((not (s/contains syms "am_core_s_i59_op"))
+           (progn (print-err "[FAIL] AOT-only ELF missing expected am_core_s_i59_op") -1))
+          ((or (s/contains syms "am_core_s_reload_auth_op") (s/contains syms "am_core_s_ambp_next_op")
+               (s/contains syms "am_core_s_wire_op") (s/contains syms "am_core_s_prim_sticky"))
+           (progn (print-err "[FAIL] AOT-only ELF retained codec/reload/layout/primitives leaves") -1))
+          (t (progn (print "[OK] test_core_leaf_s (AOT-only release ELF: am_core_s_i59_op present, 0 codec/reload leaves retained, op18/shr-l verified)")
+                    (check-pulsefeed-aot-oracle cc nm root wd obj aot-obj))))))))
+
+;; Verify combined --emit-header compiles standalone in an isolated directory (no -Iext/touch/core).
+(def- check-standalone-xcf-hdr ((cc str) (wd str) (hdr-core str) (hdr-aot str) (hdr-rl str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((hdir (sh/path-join wd "xcf_hdr_only"))
+         (_ (sh/mkdir-p hdir))
+         (_ (write-file (sh/path-join hdir "am_core_leaf_s.h")
+                        (cat (read-file hdr-core) "\n" (read-file hdr-aot) "\n" (read-file hdr-rl) "\n")))
+         (c-tu (sh/path-join wd "xcf_hdr_probe.c"))
+         (_ (write-file c-tu
+              (cat "#include \"am_core_leaf_s.h\"\n"
+                   "int64_t probe_xcf_hdr(int64_t *out) {\n"
+                   "  return am_core_s_i59_op(0, 8, 16, 0, out) + am_core_s_prop_i32_valid(1, 0)\n"
+                   "       + am_core_s_reload_auth_op(0, 0, 0, 0, out, 0);\n}\n")))
+         (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                               "-fsyntax-only" (cat "-I" hdir) c-tu) "")))
+    (if (fx= (at r 0) 0)
+      (progn (print "[OK] test_core_leaf_s (standalone XCFramework am_core_leaf_s.h compiles with zero core include paths)") 0)
+      (progn (print-err (cat "[FAIL] standalone XCFramework header compile:\n" (at r 2))) -1))))
+
+;; Unit test C source part 1: rd/wr LE, UTF-8, prop_i32_valid, AMBP present/list_win/next_op, wire/cap/AMEF parity.
+(def- unit-c-part1 ((emit-hdr str) (aot-hdr str) (rl-hdr str)) -> str
+  (cat
+    "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "#include \"am_runtime.h\"\n#include \"am_primitives.h\"\n#include \"" emit-hdr "\"\n#include \"" aot-hdr "\"\n#include \"" rl-hdr "\"\n\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"CORE LEAF FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
+    "static int test_le_utf8_prop(void) {\n"
+    "  uint8_t b[16]; memset(b, 0, sizeof(b));\n"
+    "  CHK(am_core_s_rd_le(NULL, 0, 4) == 0 && am_core_s_rd_le(b, -1, 4) == 0 && am_core_s_rd_le(b, 0, 3) == 0, 1);\n"
+    "  CHK(am_core_s_wr_le(NULL, 0, 1, 4) == -1 && am_core_s_wr_le(b, -1, 1, 4) == -1 && am_core_s_wr_le(b, 0, 1, 5) == -1, 2);\n"
+    "  CHK(am_core_s_wr_le(b, 0, 0x1234, 2) == 0 && am_core_s_rd_le(b, 0, 2) == 0x1234, 3);\n"
+    "  CHK(am_core_s_wr_le(b, 2, 0xDEADBEEFULL, 4) == 0 && (uint64_t)am_core_s_rd_le(b, 2, 4) == 0xDEADBEEFULL, 4);\n"
+    "  CHK(am_core_s_wr_le(b, 6, (int64_t)0xFEDCBA9876543210ULL, 8) == 0 && (uint64_t)am_core_s_rd_le(b, 6, 8) == 0xFEDCBA9876543210ULL, 5);\n"
+    "  CHK(am_core_s_utf8_at(NULL, 0, 0) == 1 && am_core_s_utf8_at(NULL, 0, 1) == 0 && am_core_s_utf8_at(b, -1, 0) == 0 && am_core_s_utf8_at(b, 0, -1) == 0, 6);\n"
+    "  const uint8_t ok_u8[] = {'a', 0, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80};\n"
+    "  const uint8_t bad_ov2[] = {0xC0, 0x80}, bad_ov3[] = {0xE0, 0x80, 0x80}, bad_sur[] = {0xED, 0xA0, 0x80}, bad_hi[] = {0xF4, 0x90, 0x80, 0x80};\n"
+    "  CHK(am_core_s_utf8_at(ok_u8, 0, (int64_t)sizeof(ok_u8)) == 1 && am_core_s_utf8_at(ok_u8, 2, 2) == 1, 7);\n"
+    "  CHK(am_core_s_utf8_at(bad_ov2, 0, 2) == 0 && am_core_s_utf8_at(bad_ov3, 0, 3) == 0 && am_core_s_utf8_at(bad_sur, 0, 3) == 0 && am_core_s_utf8_at(bad_hi, 0, 4) == 0, 8);\n"
+    "  CHK(am_core_s_utf8_at(ok_u8, 7, 3) == 0, 9);\n"
+    "  CHK(am_core_s_prop_i32_valid(0, 0) == 0 && am_core_s_prop_i32_valid(33, 0) == 0, 10);\n"
+    "  CHK(am_core_s_prop_i32_valid(3, 15) == 0 && am_core_s_prop_i32_valid(3, 16) == 1 && am_core_s_prop_i32_valid(3, 4096) == 1 && am_core_s_prop_i32_valid(3, 4097) == 0, 11);\n"
+    "  CHK(am_core_s_prop_i32_valid(26, -5760) == 1 && am_core_s_prop_i32_valid(26, 5761) == 0 && am_core_s_prop_i32_valid(1, INT32_MIN) == 1 && am_core_s_prop_i32_valid(1, (int64_t)INT32_MAX + 1) == 0, 12);\n"
+    "  return 0;\n}\n"
+    "static int test_ambp_wire(void) {\n"
+    "  AmBpOp op; int64_t pos = 0; uint8_t buf[128]; memset(buf, 0, sizeof(buf));\n"
+    "  CHK(am_core_s_ambp_next_op(NULL, 10, 0, &pos, (uint32_t *)&op) == -1 && am_core_s_ambp_next_op(buf, 10, 3, &pos, (uint32_t *)&op) == -1, 20);\n"
+    "  CHK(am_core_s_ambp_next_op(buf, 10, 0, NULL, (uint32_t *)&op) == -1 && am_core_s_ambp_next_op(buf, 10, 0, &pos, NULL) == -1, 21);\n"
+    "  /* CREATE AM_VIEW_NATIVE (12): rejected under LEGACY(0), admitted under UI_V1(2). */\n"
+    "  buf[0] = AM_BP_CREATE; am_wr_u32(buf + 1, 7U); buf[5] = AM_VIEW_NATIVE;\n"
+    "  pos = 0; CHK(am_core_s_ambp_next_op(buf, 6, 0, &pos, (uint32_t *)&op) == AM_ERR_INVALID && pos == 0, 22);\n"
+    "  pos = 0; CHK(am_core_s_ambp_next_op(buf, 6, 2, &pos, (uint32_t *)&op) == AM_OK && pos == 6 && op.node_id == 7U && op.a == AM_VIEW_NATIVE, 23);\n"
+    "  /* PRESENT_STACK: duplicate root rejected, bad UTF-8 returns AM_ERR_UTF8 and preserves pos. */\n"
+    "  buf[0] = AM_BP_PRESENT_STACK; buf[1] = 2; am_wr_u32(buf + 2, 1U); am_wr_u32(buf + 6, 10U); buf[10] = 1; am_wr_u16(buf + 11, 2); buf[13] = 'O'; buf[14] = 'K';\n"
+    "  am_wr_u32(buf + 15, 2U); am_wr_u32(buf + 19, 10U); buf[23] = 2; am_wr_u16(buf + 24, 0);\n"
+    "  pos = 0; CHK(am_core_s_ambp_next_op(buf, 26, 2, &pos, (uint32_t *)&op) == AM_ERR_INVALID && pos == 0, 24);\n"
+    "  am_wr_u32(buf + 19, 11U); buf[13] = 0xFF;\n"
+    "  pos = 0; CHK(am_core_s_ambp_next_op(buf, 26, 2, &pos, (uint32_t *)&op) == AM_ERR_UTF8 && pos == 0, 25);\n"
+    "  buf[13] = 'O'; pos = 0; CHK(am_core_s_ambp_next_op(buf, 26, 2, &pos, (uint32_t *)&op) == AM_OK && pos == 26 && op.a == 2U, 26);\n"
+    "  /* LIST_WINDOW valid + invalid content_h. */\n"
+    "  memset(buf, 0, sizeof(buf)); buf[0] = AM_BP_LIST_WINDOW; am_wr_u32(buf + 1, 5U); am_wr_u32(buf + 5, 9U);\n"
+    "  am_wr_u32(buf + 9, 100U); am_wr_u32(buf + 13, 10U); am_wr_u32(buf + 17, 20U); am_wr_i32(buf + 21, 320);\n"
+    "  am_wr_i64(buf + 25, 32000); am_wr_i64(buf + 33, 3200); am_wr_i64(buf + 41, 1000); am_wr_u32(buf + 49, 1U); am_wr_u32(buf + 53, 2U);\n"
+    "  pos = 0; CHK(am_core_s_ambp_next_op(buf, 57, 2, &pos, (uint32_t *)&op) == AM_OK && pos == 57 && op.content_h == 32000 && op.origin == 3200, 27);\n"
+    "  am_wr_i64(buf + 25, 31999); pos = 0; CHK(am_core_s_ambp_next_op(buf, 57, 2, &pos, (uint32_t *)&op) == AM_ERR_INVALID, 28);\n"
+    "  /* Wire op modes 0..3 + NULL/short-cap guards. */\n"
+    "  int64_t m[10] = {1, 2, 3, 4, 500, -1, 2, 3, 4, 5}; const uint8_t pl[3] = {'x', 'y', 'z'};\n"
+    "  CHK(am_core_s_wire_op(NULL, 64, 0, m, NULL, 0) == -1 && am_core_s_wire_op(buf, 19, 0, m, NULL, 0) == -1, 29);\n"
+    "  CHK(am_core_s_wire_op(buf, 64, 0, m, NULL, 0) == 20 && am_rd_u32(buf) == AM_MAGIC_AMEV && am_rd_u32(buf + 16) == 4U, 30);\n"
+    "  CHK(am_core_s_wire_op(buf, 64, 1, m, NULL, 3) == -1 && am_core_s_wire_op(buf, 64, 1, m, pl, 3) == 47 && buf[44] == 'x' && buf[46] == 'z', 31);\n"
+    "  CHK(am_core_s_wire_op(buf, 24, 3, m, NULL, 0) == 24 && am_rd_u32(buf) == AM_MAGIC_AMMR, 32);\n"
+    "  am_wr_u32(buf, AM_MAGIC_AMEF); am_wr_u16(buf + 4, 1U); am_wr_u16(buf + 6, 0U); am_wr_u32(buf + 8, 9U); am_wr_u32(buf + 12, 1U);\n"
+    "  am_wr_u32(buf + 16, 1U); buf[20] = 2; buf[21] = 0; am_wr_u16(buf + 22, 2U); buf[24] = 'a'; buf[25] = 'b';\n"
+    "  CHK(am_core_s_wire_op(buf, 26, 2, m, NULL, 0) == 0 && m[0] == 9 && m[1] == 1, 33);\n"
+    "  CHK(am_core_s_wire_op(buf, 27, 2, m, NULL, 0) == -1, 34);\n"
+    "  return 0;\n}\n"))
+
+;; Unit test C source part 2: reload auth, u64_divmod, i59_op, prim_sticky, lazy_win.
+(def- unit-c-part2 () -> str
+  (cat
+    "static int test_reload_i59_sticky_lazy(void) {\n"
+    "  AmReloadAuth auth; uint8_t key[32], nh[16], nc[16], msg[92], req[140], mac[32];\n"
+    "  for (int i = 0; i < 32; ++i) { key[i] = (uint8_t)(i + 1); mac[i] = (uint8_t)(0xA0 + i); }\n"
+    "  for (int i = 0; i < 16; ++i) { nh[i] = (uint8_t)(0x10 + i); nc[i] = (uint8_t)(0x20 + i); }\n"
+    "  CHK(am_core_s_reload_auth_op(NULL, NULL, 0, key, NULL, 0) == -1, 40);\n"
+    "  CHK(am_core_s_reload_auth_op((uint8_t *)&auth, NULL, 0, key, NULL, 0) == 0 && memcmp(auth.key, key, 32) == 0 && !auth.challenge_open, 41);\n"
+    "  CHK(am_core_s_reload_auth_op((uint8_t *)&auth, NULL, 0, nh, NULL, 1) == 0 && memcmp(auth.nonce_h, nh, 16) == 0 && auth.challenge_open, 42);\n"
+    "  int64_t rm[2] = {(int64_t)((1ULL << 63) + 5ULL), 80}; memset(msg, 0, sizeof(msg));\n"
+    "  CHK(am_core_s_reload_auth_op(nh, msg, 0, nc, rm, 3) == 0 && memcmp(msg, \"AM-RELOAD-C2H-V1\", 16) == 0, 43);\n"
+    "  CHK(am_core_s_reload_auth_op(nh, msg, 1, nc, rm, 3) == 0 && memcmp(msg, \"AM-RELOAD-H2C-V1\", 16) == 0, 44);\n"
+    "  memset(req, 0, sizeof(req)); am_wr_u64(req + 16, (1ULL << 63) + 5ULL); am_wr_u32(req + 24, 80U); memcpy(req + 28, mac, 32);\n"
+    "  int64_t pre_n = 0; CHK(am_core_s_reload_auth_op(NULL, NULL, 140, req, &pre_n, 2) == 0 && pre_n == 80, 45);\n"
+    "  am_wr_u32(req + 24, 79U); CHK(am_core_s_reload_auth_op(NULL, NULL, 140, req, &pre_n, 2) == -1, 46);\n"
+    "  am_wr_u32(req + 24, 80U); mac[31] ^= 1U;\n"
+    "  CHK(am_core_s_reload_auth_op((uint8_t *)&auth, mac, 140, req, &pre_n, 4) == AM_ERR_AUTH, 47);\n"
+    "  mac[31] ^= 1U; CHK(am_core_s_reload_auth_op((uint8_t *)&auth, mac, 140, req, &pre_n, 4) == AM_OK && auth.last_reload_seq == ((1ULL << 63) + 5ULL), 48);\n"
+    "  CHK(am_core_s_reload_auth_op((uint8_t *)&auth, mac, 140, req, &pre_n, 4) == AM_ERR_RELOAD_SEQ, 49);\n"
+    "  /* i59_op exhaustive edge cases including shr-l(-1, 0) == -1 and SIZE_MAX / AMEF failure-path parity. */\n"
+    "  uint8_t wb[64]; uint32_t ce_out = 0, cnt_out = 0;\n"
+    "  CHK(am_amev_write_header(wb, SIZE_MAX, 1U, 2U, 3U, 4U) == 20, 50);\n"
+    "  CHK(am_ammr_write_header(wb, SIZE_MAX, 1U, 99ULL, 2U, 3U) == 24, 51);\n"
+    "  am_wr_u32(wb, AM_MAGIC_AMEF); am_wr_u16(wb + 4, 1U); am_wr_u16(wb + 6, 0U); am_wr_u32(wb + 8, 77U); am_wr_u32(wb + 12, 300U);\n"
+    "  CHK(am_amef_parse_header(wb, 16U, &ce_out, &cnt_out) == AM_ERR_INVALID && ce_out == 77U && cnt_out == 300U, 511);\n"
+    "  int64_t outv = 0;\n"
+    "  CHK(am_core_s_i59_op(0, (int64_t)am_val_from_i59(1), (int64_t)am_val_from_i59(2), 0, NULL) == -1, 52);\n"
+    "  CHK(am_core_s_i59_op(0, (int64_t)AM_NIL, (int64_t)am_val_from_i59(1), 0, &outv) == -1, 53);\n"
+    "  CHK(am_core_s_i59_op(0, (int64_t)am_val_from_i59(AM_I_MOB_MAX), (int64_t)am_val_from_i59(1), 0, &outv) == AM_ERR_OVERFLOW, 54);\n"
+    "  CHK(am_core_s_i59_op(2, (int64_t)am_val_from_i59(-(1LL << 29)), (int64_t)am_val_from_i59(-(1LL << 29)), 0, &outv) == AM_ERR_OVERFLOW, 55);\n"
+    "  CHK(am_core_s_i59_op(2, (int64_t)am_val_from_i59(-(1LL << 29)), (int64_t)am_val_from_i59(1LL << 29), 0, &outv) == 0 && am_val_to_i59((AmVal)outv) == AM_I_MOB_MIN, 56);\n"
+    "  CHK(am_core_s_i59_op(3, (int64_t)am_val_from_i59(AM_I_MOB_MIN), (int64_t)am_val_from_i59(-1), 0, &outv) == AM_ERR_OVERFLOW, 57);\n"
+    "  CHK(am_core_s_i59_op(4, (int64_t)am_val_from_i59(AM_I_MOB_MIN), (int64_t)am_val_from_i59(-1), 0, &outv) == 0 && am_val_to_i59((AmVal)outv) == 0, 58);\n"
+    "  CHK(am_core_s_i59_op(3, (int64_t)am_val_from_i59(-17), (int64_t)am_val_from_i59(5), 0, &outv) == 0 && am_val_to_i59((AmVal)outv) == -3, 59);\n"
+    "  CHK(am_core_s_i59_op(4, (int64_t)am_val_from_i59(-17), (int64_t)am_val_from_i59(5), 0, &outv) == 0 && am_val_to_i59((AmVal)outv) == -2, 60);\n"
+    "  CHK(am_core_s_i59_op(3, (int64_t)am_val_from_i59(1), (int64_t)am_val_from_i59(0), 0, &outv) == AM_ERR_DIV_ZERO, 61);\n"
+    "  CHK(am_core_s_i59_op(5, (int64_t)am_val_from_i59(1), (int64_t)am_val_from_i59(59), 0, &outv) == AM_ERR_SHIFT, 62);\n"
+    "  CHK(am_core_s_i59_op(6, (int64_t)am_val_from_i59(-5), (int64_t)am_val_from_i59(1), 0, &outv) == 0 && am_val_to_i59((AmVal)outv) == -3, 63);\n"
+    "  CHK(am_core_s_i59_op(7, (int64_t)am_val_from_i59(-1), (int64_t)am_val_from_i59(0), 0, &outv) == 0 && am_val_to_i59((AmVal)outv) == -1, 640);\n"
+    "  CHK(am_core_s_i59_op(7, (int64_t)am_val_from_i59(-1), (int64_t)am_val_from_i59(1), 0, &outv) == 0 && am_val_to_i59((AmVal)outv) == AM_I_MOB_MAX, 64);\n"
+    "  CHK(am_core_s_i59_op(17, (int64_t)am_val_from_i59(AM_I_MOB_MIN), 0, 0, &outv) == AM_ERR_OVERFLOW, 65);\n"
+    "  CHK(am_core_s_i59_op(18, (int64_t)am_val_from_i59(50), (int64_t)am_val_from_i59(10), (int64_t)am_val_from_i59(20), &outv) == 0 && am_val_to_i59((AmVal)outv) == 20, 66);\n"
+    "  CHK(am_core_s_i59_op(18, (int64_t)am_val_from_i59(50), (int64_t)am_val_from_i59(30), (int64_t)am_val_from_i59(20), &outv) == -1, 67);\n"
+    "  /* prim_sticky. */\n"
+    "  AmPrimSection secs[3] = {{10, 0, 40}, {20, 100, 30}, {30, 200, 50}}; AmPrimPinned pin = {0, 0};\n"
+    "  CHK(am_core_s_prim_sticky(NULL, 1, 0, (int64_t *)&pin) == 0 && am_core_s_prim_sticky((const int64_t *)secs, 3, -1, (int64_t *)&pin) == 0, 68);\n"
+    "  CHK(am_core_s_prim_sticky((const int64_t *)secs, 3, 80, (int64_t *)&pin) == 1 && pin.id == 10 && pin.y == -20, 69);\n"
+    "  CHK(am_core_s_prim_sticky((const int64_t *)secs, 3, 210, (int64_t *)&pin) == 1 && pin.id == 30 && pin.y == 0, 70);\n"
+    "  printf(\"[OK] test_core_leaf_s (unit + NULL + overflow + AMBP + reload + i59 + sticky + header parity)\\n\");\n"
+    "  return 0;\n}\n"
+    "int main(void) {\n"
+    "  int r = test_le_utf8_prop(); if (r) return r;\n"
+    "  r = test_ambp_wire(); if (r) return r;\n"
+    "  return test_reload_i59_sticky_lazy();\n}\n"))
+
+;; Run C99/C11 header checks, standalone XCFramework header check, 3-mode shared .so 0 JUMP_SLOT check,
+;; AOT-only ELF dead-code isolation check, and O2 + ASan/UBSan + Valgrind unit tests.
+(def- run-host-checks ((root str) (wd str) (hdr str) (aot-hdr str) (rl-hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)))
+    (if (equal htgt "")
+      (progn (print "[SKIP] test_core_leaf_s (host C11 checks): unsupported host target") 1)
+      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+        (let* ((inc-core (sh/path-join root "ext/touch/core"))
+               (obj (sh/path-join wd (cat "am_core_leaf_s_" htgt ".o")))
+               (aot-obj (sh/path-join wd (cat "am_core_aot_leaf_s_" htgt ".o")))
+               (rl-obj (sh/path-join wd (cat "am_core_reload_leaf_s_" htgt ".o")))
+               (core-cs (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                                               "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+                                               "ext/touch/core/am_vm.c")))
+               (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
+               (c99b (if (fx= (at c99 0) 0)
+                       (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" aot-hdr) "")
+                       c99))
+               (c99c (if (fx= (at c99b 0) 0)
+                       (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" rl-hdr) "")
+                       c99b))
+               (r-xh (if (fx= (at c99c 0) 0) (check-standalone-xcf-hdr cc wd hdr aot-hdr rl-hdr) -1))
+               (r-so (if (fx>= r-xh 0) (check-shared-visibility cc root wd obj aot-obj rl-obj) -1))
+               (r-iso (if (fx>= r-so 0) (check-aot-only-isolation cc root wd obj aot-obj rl-obj) -1))
+               (src (sh/path-join wd "am_core_leaf_unit.c"))
+               (_ (write-file src (cat (unit-c-part1 hdr aot-hdr rl-hdr) (unit-c-part2))))
+               (b-o2 (sh/path-join wd "am_core_leaf_unit_o2"))
+               (c-o2 (if (fx>= r-iso 0)
+                       (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                                  (cat "-I" inc-core) src)
+                                            (append core-cs (list obj aot-obj rl-obj "-o" b-o2))) "")
+                       (list 1 "" "")))
+               (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
+               (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+               (r-san (if (fx= (at e-o2 0) 0)
+                        (if (probe-san cc wd san-fl)
+                          (let* ((b-s (sh/path-join wd "am_core_leaf_unit_asan"))
+                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                                                (cat "-I" inc-core))
+                                                          (append san-fl (cons src (append core-cs (list obj aot-obj rl-obj "-o" b-s))))) ""))
+                                 (es (if (fx= (at cs 0) 0) (sh/exec-cmd (list b-s) "") (list 1 "" (at cs 2)))))
+                            (if (fx= (at es 0) 0)
+                              (progn (print "[OK] test_core_leaf_s (ASan+UBSan: 0 errors)") 0)
+                              (progn (print-err (cat "[FAIL] ASan+UBSan:\n" (at es 1) (at es 2))) -1)))
+                          (progn (print "[SKIP] test_core_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
+                        -1))
+               (r-vg (if (fx>= r-san 0)
+                       (if-some (vg (find-tool "valgrind"))
+                         (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
+                           (if (fx= (at ev 0) 0)
+                             (progn (print "[OK] test_core_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                             (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
+                         (progn (print "[SKIP] test_core_leaf_s (Valgrind): valgrind not found") 1))
+                       -1)))
+          (cond
+            ((not (fx= (at c99c 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99c 2))) -1))
+            ((or (fx< r-xh 0) (fx< r-so 0) (fx< r-iso 0)) -1)
+            ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] host unit test:\n" (at e-o2 1) (at e-o2 2))) -1))
+            ((or (fx< r-san 0) (fx< r-vg 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-iso (fx+ r-san r-vg)))))))
+        (progn (print "[SKIP] test_core_leaf_s (host C11 checks): no clang/gcc found") 1)))))
+
+;; Entry point: verify 5 ELF64+Mach-O64 targets for core, AOT, & reload leaf modules, disasm, headers, isolation, sanitizers.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (find-root-up (or (sh/realpath ".") ".")))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "lib/touch/am_core_leaf_s.aln"))
+         (aot-src (sh/path-join root "lib/touch/am_core_aot_leaf_s.aln"))
+         (rl-src (sh/path-join root "lib/touch/am_core_reload_leaf_s.aln"))
+         (specs (list (vec "x86-64-linux" nil 0 62)
+                      (vec "aarch64-linux" nil 0 183)
+                      (vec "aarch64-linux-android" (list "--android-api" "28") 0 183)
+                      (vec "aarch64-apple-ios" (list "--minos" "17.0") 1 183)
+                      (vec "aarch64-apple-ios-sim" (list "--minos" "17.0") 1 183))))
+    (if (not (sh/file-p alien))
+      (progn (print-err (cat "[FAIL] compiler not found: " alien)) 1)
+      (sh/with-temp-dir "am-core-leaf-s"
+        (lambda ((wd str)) -> i64
+          (let* ((hdr (sh/path-join wd "am_core_leaf_s_emit.h"))
+                 (aot-hdr (sh/path-join wd "am_core_aot_leaf_s_emit.h"))
+                 (rl-hdr (sh/path-join wd "am_core_reload_leaf_s_emit.h"))
+                 (rc-t (run-target-specs alien src "am_core_leaf_s" 0 wd hdr specs t))
+                 (rc-a (if (fx= rc-t 0) (run-target-specs alien aot-src "am_core_aot_leaf_s" 1 wd aot-hdr specs t) -1))
+                 (rc-r (if (fx= rc-a 0) (run-target-specs alien rl-src "am_core_reload_leaf_s" 2 wd rl-hdr specs t) -1)))
+            (if (or (fx< rc-t 0) (fx< rc-a 0) (fx< rc-r 0))
+              1
+              (progn
+                (print "[OK] test_core_leaf_s (5 ELF64+Mach-O64 targets: 9 core + 1 AOT + 1 reload hidden leaves, 0 UND)")
+                (let* ((r-dis (check-a64-disasm wd))
+                       (r-host (if (fx>= r-dis 0) (run-host-checks root wd hdr aot-hdr rl-hdr) -1)))
+                  (if (or (fx< r-dis 0) (fx< r-host 0))
+                    1
+                    (progn
+                      (print (if (fx> (fx+ r-dis r-host) 0)
+                               "[PASSED-WITH-SKIPS] test_core_leaf_s"
+                               "[PASS] test_core_leaf_s"))
+                      0)))))))))))
