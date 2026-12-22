@@ -13,12 +13,16 @@
 (def- chk ((label str) (ok bool) (st (pair (list str) i64))) -> (pair (list str) i64)
   (cons (if ok (car st) (cons label (car st))) (fx+ (cdr st) 1)))
 
+;; Push byte list into affine !strbuf (keeps test file 100% ASCII when constructing UTF-8 or raw bytes).
+(def- bytes-from-list-loop ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb) (bytes-from-list-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Construct a byte string from integer byte values (0..255).
+(def- bytes-from-list ((bs (list i64))) -> str
+  (bytes-from-list-loop bs (strbuf-new (len bs))))
+
 ;; Build a raw byte string containing NUL and invalid UTF-8 bytes (0x00, 0xfe, 0xff) for JSON sanitization tests.
-(def- raw-non-utf8 () -> str
-  (let* (((sb !strbuf) (strbuf-new 8))
-         ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 65) 0))
-         ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb1 254) 255)))
-    (strbuf-to-str (strbuf-push-byte! sb2 66))))
+(def- raw-non-utf8 () -> str (bytes-from-list (list 65 0 254 255 66)))
 
 ;; Pure tests for replace-unique, apply-edits, versions, Sol H1/M5 paths, Sol M2/M6 mods, Sol H4/M3/M7 allowlists, and ints.
 (def- test-core-helpers ((st (pair (list str) i64))) -> (pair (list str) i64)
@@ -372,10 +376,109 @@
                     (s/contains (vm/format-summary raw-rep) "killed=1/1")) st)))
     st))
 
+;; Build n disjoint ThmSpans at lines 4, 8, ..., 4*n in reverse order for Sol M4 O((D+S) log S) tests.
+(def- mk-many-spans ((n i64) (i i64) (acc (list vm/ThmSpan))) -> (list vm/ThmSpan)
+  (if (fx> i n) acc
+    (let ((ln (fx* i 4))) (mk-many-spans n (fx+ i 1) (cons (vm/make-ThmSpan ln 0 (fx+ ln 1) -1) acc)))))
+
+;; Build n diagnostic error lines missing all spans except the last one (forces n O(log S) lookups).
+(def- mk-many-diags ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str sb)
+    (let ((ln (if (fx= i n) (fx* n 4) (fx+ (fx* i 4) 2))))
+      (mk-many-diags n (fx+ i 1) (strbuf-push-str! sb (cat "Ref.lean:" (str ln) ":3: error: rfl failed\n"))))))
+
+;; Build one shared line containing k repeated `#check 0 ` commands followed by a trailing theorem (Sol M5).
+(def- mk-repeat-checks ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str (strbuf-push-str! sb "theorem tail_after_checks : True := by trivial"))
+    (mk-repeat-checks (fx- k 1) (strbuf-push-str! sb "#check 0 "))))
+
+;; Pure regressions for Round 6 seal: Sol H1/Opus L1 (UTF-8 cols & trailing variable/open), Opus L2 (BitVec 0#w),
+;; Sol M2 (inline leading block comment indent), Sol M3 (standalone literal sig lines), Sol M4 (O((D+S) log S) bsearch), Sol M5 (O(N) cursor).
+(def- test-round6-seal ((st (pair (list str) i64))) -> (pair (list str) i64)
+  (let* ((u-forall (bytes-from-list (list 226 136 128)))
+         (u-le (bytes-from-list (list 226 137 164)))
+         (u-lines (list
+                    (cat "theorem u1 : " u-forall " x : Nat, x " u-le " x := by intro x; exact Nat.le_refl x #guard false")
+                    (cat "/- " u-forall u-le " -/ theorem u2 : True := by /- " u-forall u-le " -/ trivial #guard false")
+                    "theorem u3 : String := \""
+                    (cat u-forall u-le "\" #guard false")
+                    "theorem tv : True := by trivial variable (x : Nat) #guard false"
+                    "theorem oi : True := by open Nat in trivial"
+                    "theorem oc : True := by trivial open Nat"
+                    "theorem bv (w : Nat) : (0#w : BitVec w) = 0#w := by"
+                    "  rfl"
+                    "theorem bv2 (w : Nat) : 0#w = 0#w := by rfl #guard false"
+                    "theorem lc1 : 1 = 1 := by"
+                    "/- lead -/  rfl"
+                    "  theorem lc2 : 1 = 1 := by"
+                    (cat "  /- " u-forall " /- inner -/ " u-le " -/  rfl")
+                    "/- cmt -/ def after_lc : Nat := 1"))
+         (c-u1 (vm/find-thm-col-span u-lines "u1"))
+         (c-u2 (vm/find-thm-col-span u-lines "u2"))
+         (c-u3 (vm/find-thm-col-span u-lines "u3"))
+         (c-tv (vm/find-thm-col-span u-lines "tv"))
+         (c-oi (vm/find-thm-col-span u-lines "oi"))
+         (c-oc (vm/find-thm-col-span u-lines "oc"))
+         (c-bv (vm/find-thm-col-span u-lines "bv"))
+         (c-bv2 (vm/find-thm-col-span u-lines "bv2"))
+         (c-lc1 (vm/find-thm-col-span u-lines "lc1"))
+         (c-lc2 (vm/find-thm-col-span u-lines "lc2"))
+         (st (chk "Sol H1/Opus L1 UTF-8 char column counting (multibyte forall/le, comments, multiline string) & trailing variable/open"
+               (and (fx= (vm/ThmSpan-lo c-u1) 1) (fx= (vm/ThmSpan-lo-col c-u1) 0) (fx= (vm/ThmSpan-hi-col c-u1) 65)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:1:65: error: Expression false" "P.lean" c-u1)) 0)
+                    (fx> (len (vm/diag-hit-col-snippet "P.lean:1:20: error: tactic failed" "P.lean" c-u1)) 0)
+                    (fx= (vm/ThmSpan-lo c-u2) 2) (fx= (vm/ThmSpan-lo-col c-u2) 9) (fx= (vm/ThmSpan-hi-col c-u2) 50)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:2:50: error: Expression false" "P.lean" c-u2)) 0)
+                    (fx> (len (vm/diag-hit-col-snippet "P.lean:2:15: error: tactic failed" "P.lean" c-u2)) 0)
+                    (fx= (vm/ThmSpan-lo c-u3) 3) (fx= (vm/ThmSpan-hi c-u3) 4) (fx= (vm/ThmSpan-hi-col c-u3) 4)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:4:4: error: Expression false" "P.lean" c-u3)) 0)
+                    (fx= (vm/ThmSpan-hi-col c-tv) 32)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:5:32: error: invalid variable" "P.lean" c-tv)) 0)
+                    (fx= (vm/ThmSpan-hi-col c-oi) -1) (fx= (vm/ThmSpan-hi-col c-oc) 32)) st))
+         (st (chk "Opus L2 known Lean #commands only: BitVec 0#w never truncates theorem span, #guard still splits"
+               (and (fx= (vm/ThmSpan-lo c-bv) 8) (fx= (vm/ThmSpan-hi c-bv) 9) (fx= (vm/ThmSpan-hi-col c-bv) -1)
+                    (fx= (vm/ThmSpan-lo c-bv2) 10) (fx= (vm/ThmSpan-hi c-bv2) 10) (fx= (vm/ThmSpan-hi-col c-bv2) 44)
+                    (fx> (len (vm/diag-hit-col-snippet "P.lean:9:2: error: rfl failed" "P.lean" c-bv)) 0)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:10:44: error: Expression false" "P.lean" c-bv2)) 0)) st))
+         (st (chk "Sol M2 continuation indent skips leading inline /- ... -/ block comments (nested & UTF-8) while closing on def"
+               (and (fx= (vm/ThmSpan-lo c-lc1) 11) (fx= (vm/ThmSpan-hi c-lc1) 12) (fx= (vm/ThmSpan-hi-col c-lc1) -1)
+                    (fx= (vm/ThmSpan-lo c-lc2) 13) (fx= (vm/ThmSpan-hi c-lc2) 14) (fx= (vm/ThmSpan-hi-col c-lc2) -1)) st))
+         (s3-ctrl (cat "def standalone_def\n  (msg : String :=\n    \"a  b\"\n  ) : String :=\n  msg\n"
+                       "structure StandaloneBox where\n  msg : String :=\n    \"a  b\"\nderiving Repr\n"))
+         (s3-mut-def (cat "def standalone_def\n  (msg : String :=\n    \"a b\"\n  ) : String :=\n  msg\n"
+                          "structure StandaloneBox where\n  msg : String :=\n    \"a  b\"\nderiving Repr\n"))
+         (s3-mut-st (cat "def standalone_def\n  (msg : String :=\n    \"a  b\"\n  ) : String :=\n  msg\n"
+                         "structure StandaloneBox where\n  msg : String :=\n    \"a b\"\nderiving Repr\n"))
+         (cs3 (vm/extract-lean-def-sigs s3-ctrl))
+         (st (chk "Sol M3 extract-sigs-loop preserves standalone literal lines in def default arg & structure field default"
+               (and (null (vm/diff-extracted-sigs cs3 (vm/extract-lean-def-sigs s3-ctrl)))
+                    (fx= (len (vm/diff-extracted-sigs cs3 (vm/extract-lean-def-sigs s3-mut-def))) 1)
+                    (s/contains (car (vm/diff-extracted-sigs cs3 (vm/extract-lean-def-sigs s3-mut-def))) "standalone_def")
+                    (fx= (len (vm/diff-extracted-sigs cs3 (vm/extract-lean-def-sigs s3-mut-st))) 1)
+                    (s/contains (car (vm/diff-extracted-sigs cs3 (vm/extract-lean-def-sigs s3-mut-st))) "structure:StandaloneBox")) st))
+         (ov-spans (list (vm/make-ThmSpan 10 20 10 40) (vm/make-ThmSpan -1 -1 -1 -1) (vm/make-ThmSpan 5 10 5 10)
+                         (vm/make-ThmSpan 6 0 9 -1) (vm/make-ThmSpan 5 0 8 10) (vm/make-ThmSpan 10 0 10 20)
+                         (vm/make-ThmSpan 8 0 4 -1)))
+         (big-sp (mk-many-spans 500 1 nil))
+         (big-dg (mk-many-diags 500 1 (strbuf-new 24000)))
+         (st (chk "Sol M4 O((D+S) log S) sorted+merged span binary search handles unsorted/overlapping/touching/invalid & 500x500 scale"
+               (and (fx> (len (vm/diag-hit-spans-snippet "R.lean:9:50: error: rfl" "R.lean" ov-spans)) 0)
+                    (fx> (len (vm/diag-hit-spans-snippet "R.lean:10:20: error: rfl" "R.lean" ov-spans)) 0)
+                    (fx= (len (vm/diag-hit-spans-snippet "R.lean:10:40: error: rfl" "R.lean" ov-spans)) 0)
+                    (fx= (len (vm/diag-hit-spans-snippet "R.lean:4:5: error: rfl" "R.lean" ov-spans)) 0)
+                    (fx> (len (vm/diag-hit-spans-snippet big-dg "Ref.lean" big-sp)) 0)) st))
+         (m5-line (mk-repeat-checks 1000 (strbuf-new 9100)))
+         (m5-sp (vm/find-thm-col-span (list m5-line) "tail_after_checks"))
+         (st (chk "Sol M5 O(N) zero-copy cursor indexes & refutation-scans 1000 repeated `#check 0` + trailing theorem"
+               (and (fx= (vm/ThmSpan-lo m5-sp) 1) (fx= (vm/ThmSpan-lo-col m5-sp) 9000)
+                    (bind ((ok bool) (ts (list str)) (_e str)) (vm/extract-refute-thms m5-line)
+                      (and ok (fx= (len ts) 1) (equal (car ts) "tail_after_checks")))) st)))
+    st))
+
 ;; Run pure unit suite returning (fails . count).
 (def- run-pure-suite () -> (pair (list str) i64)
   (->> (cons nil 0) (test-core-helpers) (test-thm-spans) (test-same-line-and-scopes)
-       (test-diagnostics-and-soundness) (test-manifest-and-report)))
+       (test-diagnostics-and-soundness) (test-manifest-and-report) (test-round6-seal)))
 
 ;; Execute live Lean 4 soundness tests: --self-test, multiline `(import\n dep)` multi-file mutation, same-line `#guard` block (Sol H1),
 ;; positive-control `sorry` rejection (Sol H2), dropped `_typed` (H1), cross-oracle isolation (H2),
@@ -418,17 +521,21 @@
                (and (fx= (at r-all 0) 1) (eq (car j-all) 'ok)
                     (fx= (j/jget-int (cdr j-all) "killed" -1) 1) (fx= (j/jget-int (cdr j-all) "survived" -1) 1)
                     (fx= (j/jget-int (cdr j-all) "infra_errors" -1) 1)) st))
+         (u-fa (bytes-from-list (list 226 136 128)))
+         (u-le (bytes-from-list (list 226 137 164)))
          (sl-suite (vm/make-MutantSuite "same-line-guard" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
                      "MainDepExtracted" "" "import AlienPrelude\nimport MainDepExtracted\nopen MainDepExtracted\n"
                      (list "--no-macro-cache") (list "--import-prelude") nil
                      (list (vm/make-oracle-mutant "SL1" "unrelated" "main_dep/run" "+ x 1" "+ x 9"
                              "theorem unrelated : True := by trivial #guard main_dep_run_typed 5 == 16" "")
                            (vm/make-oracle-mutant "SL2" "unrelated2" "main_dep/run" "+ x 1" "+ x 8"
-                             "theorem unrelated2 : True := (trivial)#guard main_dep_run_typed 5 == 16" ""))))
+                             "theorem unrelated2 : True := (trivial)#guard main_dep_run_typed 5 == 16" "")
+                           (vm/make-oracle-mutant "SL3" "u_live" "main_dep/run" "+ x 1" "+ x 7"
+                             (cat "theorem u_live : " u-fa " x : Nat, x " u-le " x := by intro x; exact Nat.le_refl x #guard main_dep_run_typed 5 == 16") ""))))
          (sl-rep (vm/run-mutant-suite sl-suite (vm/default-run-opts)))
-         (st (chk "Sol H1 live Lean 4 same-line `theorem ... #guard` & `(trivial)#guard` NOT credited to theorem (infra_error)"
+         (st (chk "Sol H1/Opus L1 live Lean 4 same-line `#guard`, `(trivial)#guard`, & UTF-8 `forall/le ... #guard` NOT credited to theorem (infra_error)"
                (and (vm/SuiteReport-positive-ok sl-rep) (fx= (vm/SuiteReport-killed sl-rep) 0)
-                    (fx= (vm/SuiteReport-infra-errors sl-rep) 2)) st))
+                    (fx= (vm/SuiteReport-infra-errors sl-rep) 3)) st))
          (sorry-suite (vm/make-MutantSuite "ctrl-sorry" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
                         "MainDepExtracted" sprf "" (list "--no-macro-cache") (list "--import-prelude") nil
                         (list (vm/make-mutant "S1" "main_dep_5" "(+ x 1)" "(+ x 9)"))))

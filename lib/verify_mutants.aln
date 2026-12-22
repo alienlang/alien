@@ -27,7 +27,8 @@
           find-thm-span index-thm-spans ThmSpan make-ThmSpan ThmSpan-lo ThmSpan-lo-col ThmSpan-hi ThmSpan-hi-col
           index-thm-col-spans find-thm-col-span extract-lean-defs missing-extracted-defs
           extract-lean-def-sigs diff-extracted-sigs extract-refute-thms parse-axioms-output
-          check-refute-axioms-ok? diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet sanitize-json-str
+          check-refute-axioms-ok? diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
+          diag-hit-spans-snippet sanitize-json-str
           parse-manifest filter-mutants suite-passed? suite-exit-code report->json
           format-summary print-report discover-lean run-mutant-suite)
 
@@ -351,87 +352,141 @@
           ((fx= c 34) (strip-lean-line-loop ln (fx+ i 1) n 0 t -1 keep-lits (strbuf-push-byte! sb (if keep-lits 34 32))))
           (t (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 keep-lits (strbuf-push-byte! sb c)))))))
 
+  ;; True iff byte c is NOT a UTF-8 continuation byte (`0x80..0xBF`), so it starts a Unicode char column (Sol H1/Opus L1).
+  (def- utf8-lead-byte? ((c i64)) -> bool (or (fx< c 128) (fx>= c 192)))
+
+  ;; Advance UTF-8 character column counter across raw[from..to) in O(to - from) time (Sol H1/M5).
+  (def- utf8-col-advance ((raw str) (from i64) (to i64) (col i64)) -> i64
+    (if (fx>= from to) col
+      (utf8-col-advance raw (fx+ from 1) to (if (utf8-lead-byte? (byte raw from)) (fx+ col 1) col))))
+
+  ;; Compute UTF-8 column of first code token after leading whitespace and inline `/- ... -/` block comments (Sol M2).
+  (def- cont-indent-loop ((raw str) (i i64) (n i64) (depth i64) (col i64)) -> i64
+    (if (fx>= i n) col
+      (let ((c (byte raw i)) (c2 (if (fx< (fx+ i 1) n) (byte raw (fx+ i 1)) -1)))
+        (cond
+          ((fx> depth 0)
+           (cond ((and (fx= c 47) (fx= c2 45)) (cont-indent-loop raw (fx+ i 2) n (fx+ depth 1) (fx+ col 2)))
+                 ((and (fx= c 45) (fx= c2 47)) (cont-indent-loop raw (fx+ i 2) n (fx- depth 1) (fx+ col 2)))
+                 (t (cont-indent-loop raw (fx+ i 1) n depth (if (utf8-lead-byte? c) (fx+ col 1) col)))))
+          ((fx= c 32) (cont-indent-loop raw (fx+ i 1) n 0 (fx+ col 1)))
+          ((fx= c 9) (cont-indent-loop raw (fx+ i 1) n 0 (fx+ col 2)))
+          ((and (fx= c 47) (fx= c2 45)) (cont-indent-loop raw (fx+ i 2) n 1 (fx+ col 2)))
+          (t col)))))
+
   ;; True iff byte c belongs to a Lean identifier token (includes apostrophe `'` so `sorry'` != `sorry`) (Opus L4).
   (def- lean-word-byte? ((c i64)) -> bool (or (ident-byte? c nil) (fx= c 39)))
+
+  ;; True iff byte c is ASCII space or horizontal tab.
+  (def- ws-byte? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+
+  ;; Skip spaces/tabs starting at i, returning first non-space byte offset.
+  (def- skip-ws-col ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte? (byte s i))) (skip-ws-col s (fx+ i 1) n) i))
 
   ;; Scan end offset of an ASCII keyword/word token consisting of `lean-word-byte?` bytes.
   (def- scan-kw-end ((text str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (lean-word-byte? (byte text i))) (scan-kw-end text (fx+ i 1) n) i))
 
-  ;; Scan end offset of a Lean identifier token, stopping before `.{` universe parameters and `#;@]}` (Opus L1/Sol H1).
-  (def- scan-ident-end ((text str) (i i64) (n i64)) -> i64
+  ;; Scan end offset of a Lean identifier token starting at `start`, stopping before `.{` and mid-token `#@` (Opus L1/Sol H1/M5).
+  (def- scan-ident-end-loop ((text str) (start i64) (i i64) (n i64)) -> i64
     (if (fx>= i n) i
       (let ((c (byte text i)))
-        (if (or (fx= c 32) (fx= c 9) (fx= c 58) (fx= c 40) (fx= c 41) (fx= c 123) (fx= c 91)
-                (fx= c 44) (fx= c 61) (fx= c 13) (fx= c 10)
-                (and (fx> i 0) (or (fx= c 35) (fx= c 59) (fx= c 93) (fx= c 125) (fx= c 64)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 58) (fx= c 59) (fx= c 40) (fx= c 41) (fx= c 123) (fx= c 125)
+                (fx= c 91) (fx= c 93) (fx= c 44) (fx= c 61) (fx= c 13) (fx= c 10)
+                (and (fx> i start) (or (fx= c 35) (fx= c 64)))
                 (and (fx= c 46) (fx< (fx+ i 1) n) (fx= (byte text (fx+ i 1)) 123)))
-          i (scan-ident-end text (fx+ i 1) n)))))
+          i (scan-ident-end-loop text start (fx+ i 1) n)))))
 
-  ;; Extract first word token of trimmed text (up to whitespace/delimiter/universe `.{`), else "".
-  (def- first-token ((text str)) -> str
-    (let* ((t0 (s/trim-left text)) (e (scan-ident-end t0 0 (len t0)))) (if (fx> e 0) (sub t0 0 e) "")))
+  ;; Scan end offset of a Lean identifier token starting at byte offset `start` in `text`.
+  (def- scan-ident-end ((text str) (start i64) (n i64)) -> i64 (scan-ident-end-loop text start start n))
 
-  ;; Drop one leading keyword if followed by space/tab/end, returning (values matched? rest).
-  (def- drop-kw ((text str) (kw str)) -> (values bool str)
-    (let ((kl (len kw)) (tl (len text)))
-      (if (and (s/starts-with text kw) (or (fx= tl kl) (let ((c (byte text kl))) (or (fx= c 32) (fx= c 9)))))
-        (values t (s/trim-left (sub text kl tl))) (values nil text))))
+  ;; True iff byte c cannot join an identifier or dotted field projection around a command keyword.
+  (def- cmd-sep-byte? ((c i64)) -> bool (and (not (lean-word-byte? c)) (not (fx= c 46))))
 
   ;; Lean declaration visibility/modifier keywords allowed before a command.
   (def- lean-mod-keywords () -> (list str)
     (list "private" "protected" "noncomputable" "partial" "unsafe" "nonrec" "local" "scoped"))
 
-  ;; Strip leading `@[...]` attribute blocks and Lean visibility/definition modifiers.
-  (def- strip-lean-mods ((text str)) -> str
-    (let* ((t0 (s/trim-left text)) (tok (first-token t0)))
-      (cond
-        ((s/starts-with t0 "@[")
-         (let ((rb (string-find t0 "]" 2))) (if (fx>= rb 0) (strip-lean-mods (sub t0 (fx+ rb 1) (len t0))) t0)))
-        ((member tok (lean-mod-keywords))
-         (bind ((m bool) (r str)) (drop-kw t0 tok) (if m (strip-lean-mods r) t0)))
-        (t t0))))
+  ;; Known Lean 4 `#command` tokens (prevents BitVec literals like `0#w` or `#[` from truncating spans) (Opus L2/L3).
+  (def- lean-hash-commands () -> (list str)
+    (list "#guard" "#guard_msgs" "#eval" "#check" "#check_failure" "#print" "#reduce" "#synth"
+          "#exit" "#align" "#help" "#where" "#test" "#lint" "#find" "#time" "#minimize_imports"))
 
-  ;; True iff trimmed non-comment line begins a theorem continuation (not a new top-level command) (Sol H2).
-  (def- thm-continuation? ((t0 str)) -> bool
-    (or (member (first-token t0) (list "termination_by" "decreasing_by" "where" "by" "in"))
-        (match-any? t0 (list "|" ":" "," ")" "]" "}" "." ":=" "=>" "->" "<-" "(" "{" "[") nil)))
-
-  ;; True iff s starts with a Lean `#command` (`#<alpha|_>`, NOT `#[` array literal) (Opus L3).
-  (def- hash-cmd-start? ((s str)) -> bool
-    (and (fx>= (len s) 2) (fx= (byte s 0) 35) (ident-byte? (byte s 1) t)))
-
-  ;; Lean declaration/command keywords that start a command (excluding `open`/`set_option` which check trailing ` in`).
+  ;; Complete Lean 4 declaration/command starter keywords (excluding `open`/`set_option` which check trailing `in`) (Sol H1).
   (def- lean-cmd-keywords () -> (list str)
     (list "theorem" "lemma" "example" "def" "abbrev" "opaque" "instance" "inductive" "coinductive"
           "structure" "class" "axiom" "namespace" "section" "end" "attribute" "universe" "universes"
           "variable" "variables" "run_cmd" "run_meta" "run_elab" "macro" "macro_rules" "syntax" "elab" "elab_rules"
           "notation" "infix" "infixl" "infixr" "prefix" "postfix" "declare_syntax_cat"
-          "initialize" "builtin_initialize" "export" "import" "mutual"))
+          "initialize" "builtin_initialize" "export" "import" "mutual" "deriving"))
 
-  ;; Same-line trailing Lean command keywords that unambiguously terminate a preceding theorem on the same line (Sol H1).
-  (def- same-line-cmd-keywords () -> (list str)
-    (list "theorem" "lemma" "example" "def" "abbrev" "opaque" "instance" "inductive" "coinductive"
-          "structure" "class" "axiom" "namespace" "section" "end" "run_cmd" "run_meta" "run_elab"
-          "macro" "macro_rules" "syntax" "elab" "elab_rules" "notation" "attribute" "initialize" "builtin_initialize"))
+  ;; True iff s at offset pos starts a known Lean `#command` (not `0#w` BitVec or `#[` array literal) (Opus L2/L3).
+  (def- hash-cmd-at? ((s str) (pos i64) (n i64)) -> bool
+    (if (not (and (fx< (fx+ pos 1) n) (fx= (byte s pos) 35) (ident-byte? (byte s (fx+ pos 1)) t)))
+      nil
+      (let ((e (scan-kw-end s (fx+ pos 1) n)))
+        (and (or (fx>= e n) (cmd-sep-byte? (byte s e)))
+             (member (sub s pos e) (lean-hash-commands))))))
 
-  ;; True iff trimmed line starts a Lean command/declaration terminating an open span even when indented (Sol H1/Opus L3).
-  (def- lean-cmd-boundary? ((t0 str)) -> bool
-    (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)) (tr (s/trim-right t0)))
+  ;; Zero-copy advance past leading `@[...]` attribute blocks and Lean visibility/definition modifiers (Sol M5).
+  (def- strip-mods-pos ((s str) (pos i64) (n i64)) -> i64
+    (let ((p0 (skip-ws-col s pos n)))
       (cond
-        ((hash-cmd-start? t0) t)
-        ((member tok (lean-cmd-keywords)) t)
-        ((member tok (list "open" "set_option")) (not (s/ends-with tr " in")))
-        (t nil))))
+        ((fx>= p0 n) p0)
+        ((and (fx< (fx+ p0 1) n) (fx= (byte s p0) 64) (fx= (byte s (fx+ p0 1)) 91))
+         (let ((rb (bytes-find-byte s (fx+ p0 2) 93)))
+           (if (and (fx>= rb 0) (fx< rb n)) (strip-mods-pos s (fx+ rb 1) n) p0)))
+        (t (let ((e (scan-ident-end s p0 n)))
+             (if (and (fx> e p0) (or (fx>= e n) (ws-byte? (byte s e)))
+                      (member (sub s p0 e) (lean-mod-keywords)))
+               (strip-mods-pos s e n) p0))))))
 
-  ;; Skip spaces/tabs starting at i, returning first non-space byte offset.
-  (def- skip-ws-col ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9)))) (skip-ws-col s (fx+ i 1) n) i))
+  ;; Zero-copy check whether an `open`/`set_option` at offset i is scoped with `in` before the next command (Sol H1/M5).
+  (def- open-has-in? ((s str) (i i64) (n i64) (kws (list str))) -> bool
+    (if (fx>= i n) nil
+      (let ((c (byte s i)))
+        (cond
+          ((hash-cmd-at? s i n) nil)
+          ((ident-byte? c t)
+           (let* ((e (scan-kw-end s i n)) (tok (sub s i e))
+                  (prev-ok (or (fx= i 0) (cmd-sep-byte? (byte s (fx- i 1)))))
+                  (after-ok (or (fx>= e n) (cmd-sep-byte? (byte s e)))))
+             (cond
+               ((and prev-ok after-ok (equal tok "in")) t)
+               ((and prev-ok after-ok (or (member tok kws) (member tok (list "open" "set_option")))) nil)
+               (t (open-has-in? s e n kws)))))
+          (t (open-has-in? s (fx+ i 1) n kws))))))
 
-  ;; True iff byte c cannot join an identifier or dotted field projection around a command keyword.
-  (def- cmd-sep-byte? ((c i64)) -> bool (and (not (lean-word-byte? c)) (not (fx= c 46))))
+  ;; True iff s at offset pos starts a Lean command/declaration terminating an open span (zero-copy) (Sol H1/M5/Opus L2/L3).
+  (def- lean-cmd-boundary-at? ((s str) (pos i64) (n i64)) -> bool
+    (let ((p0 (skip-ws-col s pos n)))
+      (cond
+        ((fx>= p0 n) nil)
+        ((hash-cmd-at? s p0 n) t)
+        (t
+         (let* ((m0 (strip-mods-pos s p0 n)))
+           (if (hash-cmd-at? s m0 n) t
+             (let* ((e (scan-ident-end s m0 n)) (tok (if (fx> e m0) (sub s m0 e) "")))
+               (cond
+                 ((member tok (lean-cmd-keywords)) t)
+                 ((member tok (list "open" "set_option")) (not (open-has-in? s e n (lean-cmd-keywords))))
+                 (t nil)))))))))
 
-  ;; Find 0-indexed column of first same-line trailing Lean command at bracket depth 0 after i, or -1 (Sol H1).
+  ;; True iff s at offset pos begins a theorem continuation token (zero-copy) (Sol H2/M5).
+  (def- thm-continuation-at? ((s str) (pos i64) (n i64)) -> bool
+    (let ((p0 (skip-ws-col s pos n)))
+      (if (fx>= p0 n) nil
+        (let ((c (byte s p0)) (c2 (if (fx< (fx+ p0 1) n) (byte s (fx+ p0 1)) -1)))
+          (or (fx= c 124) (fx= c 58) (fx= c 44) (fx= c 41) (fx= c 93) (fx= c 125)
+              (fx= c 46) (fx= c 40) (fx= c 123) (fx= c 91)
+              (and (fx= c 61) (fx= c2 62))
+              (and (fx= c 45) (fx= c2 62))
+              (and (fx= c 60) (fx= c2 45))
+              (let ((e (scan-ident-end s p0 n)))
+                (and (fx> e p0) (member (sub s p0 e) (list "termination_by" "decreasing_by" "where" "by" "in")))))))))
+
+  ;; Zero-copy scan for byte offset of first same-line trailing Lean command at bracket depth 0 after i, or -1 (Sol H1/M5/Opus L2).
   (def- find-trailing-cmd-loop ((code str) (i i64) (n i64) (dp i64) (db i64) (dc i64) (kws (list str))) -> i64
     (if (fx>= i n) -1
       (let ((c (byte code i)))
@@ -444,17 +499,18 @@
           ((fx= c 125) (find-trailing-cmd-loop code (fx+ i 1) n dp db (if (fx> dc 0) (fx- dc 1) 0) kws))
           ((and (fx= dp 0) (fx= db 0) (fx= dc 0))
            (cond
-             ((and (fx= c 35) (fx< (fx+ i 1) n) (ident-byte? (byte code (fx+ i 1)) t)) i)
+             ((hash-cmd-at? code i n) i)
              ((and (fx= c 64) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 91)
                    (or (fx= i 0) (cmd-sep-byte? (byte code (fx- i 1))))
-                   (lean-cmd-boundary? (sub code i n))) i)
+                   (lean-cmd-boundary-at? code i n)) i)
              ((ident-byte? c t)
               (let* ((e (scan-kw-end code i n)) (tok (sub code i e))
                      (prev-ok (or (fx= i 0) (cmd-sep-byte? (byte code (fx- i 1)))))
                      (after-ok (or (fx>= e n) (cmd-sep-byte? (byte code e)))))
                 (cond
                   ((and prev-ok after-ok (member tok kws)) i)
-                  ((and prev-ok after-ok (member tok (lean-mod-keywords)) (lean-cmd-boundary? (sub code i n))) i)
+                  ((and prev-ok after-ok (member tok (list "open" "set_option")) (not (open-has-in? code e n kws))) i)
+                  ((and prev-ok after-ok (member tok (lean-mod-keywords)) (lean-cmd-boundary-at? code i n)) i)
                   (t (find-trailing-cmd-loop code e n dp db dc kws)))))
              (t (find-trailing-cmd-loop code (fx+ i 1) n dp db dc kws))))
           (t (find-trailing-cmd-loop code (fx+ i 1) n dp db dc kws))))))
@@ -473,28 +529,25 @@
                  (pop-named-exact (cdr scopes) (cdr rev-segs))
                  (values nil nil))))))
 
-  ;; Update Lean scope stack for `namespace`, `noncomputable section`, dotted `section`, `mutual`, and exact Lean 4 `end` (Sol M1).
-  (def- step-scopes ((t0 str) (scopes (list (pair sym str)))) -> (list (pair sym str))
-    (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)))
-      (cond
-        ((equal tok "namespace")
-         (bind ((_m bool) (rest str)) (drop-kw m0 "namespace")
-           (let ((nm (if (lean-cmd-boundary? rest) "" (first-token rest))))
-             (if (fx> (len nm) 0) (push-scope-segs scopes 'ns (s/split-str nm ".")) scopes))))
-        ((equal tok "section")
-         (bind ((_m bool) (rest str)) (drop-kw m0 "section")
-           (let ((nm (if (lean-cmd-boundary? rest) "" (first-token rest))))
-             (if (fx> (len nm) 0) (push-scope-segs scopes 'sec (s/split-str nm ".")) (cons (cons 'sec "") scopes)))))
-        ((equal tok "mutual") (cons (cons 'mutual "") scopes))
-        ((equal tok "end")
-         (bind ((_m bool) (rest str)) (drop-kw m0 "end")
-           (let ((nm (if (lean-cmd-boundary? rest) "" (first-token rest))))
-             (cond ((null scopes) nil)
-                   ((fx= (len nm) 0) (if (fx= (len (cdr (car scopes))) 0) (cdr scopes) scopes))
-                   (t (bind ((ok bool) (sc2 (list (pair sym str))))
-                        (pop-named-exact scopes (reverse (collect-nonempty (s/split-str nm ".") nil)))
-                        (if ok sc2 scopes)))))))
-        (t scopes))))
+  ;; Zero-copy update of Lean scope stack for `namespace`, `section`, `mutual`, and exact Lean 4 `end` (Sol M1/M5).
+  (def- step-scopes-at ((s str) (pos i64) (n i64) (scopes (list (pair sym str)))) -> (list (pair sym str))
+    (let* ((m0 (strip-mods-pos s pos n)) (e (scan-ident-end s m0 n))
+           (tok (if (fx> e m0) (sub s m0 e) "")))
+      (if (not (or (equal tok "namespace") (equal tok "section") (equal tok "mutual") (equal tok "end")))
+        scopes
+        (let* ((p1 (if (or (fx>= e n) (ws-byte? (byte s e))) (skip-ws-col s e n) n))
+               (nm (if (or (fx>= p1 n) (lean-cmd-boundary-at? s p1 n)) ""
+                     (let ((e1 (scan-ident-end s p1 n))) (if (fx> e1 p1) (sub s p1 e1) "")))))
+          (cond
+            ((equal tok "namespace") (if (fx> (len nm) 0) (push-scope-segs scopes 'ns (s/split-str nm ".")) scopes))
+            ((equal tok "section")
+             (if (fx> (len nm) 0) (push-scope-segs scopes 'sec (s/split-str nm ".")) (cons (cons 'sec "") scopes)))
+            ((equal tok "mutual") (cons (cons 'mutual "") scopes))
+            (t (cond ((null scopes) nil)
+                     ((fx= (len nm) 0) (if (fx= (len (cdr (car scopes))) 0) (cdr scopes) scopes))
+                     (t (bind ((ok bool) (sc2 (list (pair sym str))))
+                          (pop-named-exact scopes (reverse (collect-nonempty (s/split-str nm ".") nil)))
+                          (if ok sc2 scopes))))))))))
 
   ;; Collect active `'ns` namespace names outermost-first to qualify a declaration name.
   (def- active-ns ((scopes (list (pair sym str))) (acc (list str))) -> (list str)
@@ -518,54 +571,65 @@
     (let* ((ns (active-ns (SpanAcc-scopes acc) nil)) (qn (if (null ns) decl (cat (string-join ns ".") "." decl))))
       (make-SpanAcc (SpanAcc-scopes acc) decl qn start-ln start-col ind 0 0 0 (SpanAcc-spans acc))))
 
-  ;; Process one command segment of comment/literal-stripped line `code` starting at byte column `col`, recursing if another command follows on the same line (Sol H1).
-  (def- process-line-seg ((code str) (col i64) (ln i64) (ind i64) (first-seg bool) (in-lit bool) (acc SpanAcc)) -> SpanAcc
-    (let* ((n (len code)) (c0 (skip-ws-col code col n)))
+  ;; Zero-copy O(N) command segment processor tracking UTF-8 columns and inline-comment continuation indent (Sol H1/M2/M5).
+  (def- process-line-seg ((raw str) (code str) (pos i64) (ccol i64) (ln i64) (raw-ind i64) (cont-ind i64)
+                          (first-seg bool) (in-lit bool) (acc SpanAcc)) -> SpanAcc
+    (let* ((n (len code)) (c0 (skip-ws-col code pos n)))
       (if (fx>= c0 n) acc
-        (let* ((seg (sub code c0 n)) (has-open (fx> (SpanAcc-open-start acc) 0))
+        (let* ((col0 (utf8-col-advance raw pos c0 ccol)) (has-open (fx> (SpanAcc-open-start acc) 0))
                (cont-line (or in-lit (not first-seg)))
                (is-bnd (and has-open (or (not first-seg)
-                                         (and (not in-lit) (fx<= ind (SpanAcc-open-indent acc)) (not (thm-continuation? seg)))
-                                         (lean-cmd-boundary? seg))))
-               (acc1 (if is-bnd (close-open-span acc (if cont-line ln (fx- ln 1)) (if cont-line c0 -1)) acc)))
+                                         (and (not in-lit) (fx<= cont-ind (SpanAcc-open-indent acc)) (not (thm-continuation-at? code c0 n)))
+                                         (lean-cmd-boundary-at? code c0 n))))
+               (acc1 (if is-bnd (close-open-span acc (if cont-line ln (fx- ln 1)) (if cont-line col0 -1)) acc))
+               (kws (lean-cmd-keywords)))
           (cond
             ((fx> (SpanAcc-pending-start acc1) 0)
-             (let* ((nm (first-token seg))
+             (let* ((ne (scan-ident-end code c0 n)) (nm (if (fx> ne c0) (sub code c0 ne) ""))
                     (acc2 (if (fx> (len nm) 0)
                             (open-thm-span acc1 nm (SpanAcc-pending-start acc1) (SpanAcc-pending-col acc1) (SpanAcc-pending-indent acc1))
                             (make-SpanAcc (SpanAcc-scopes acc1) "" "" 0 0 0 0 0 0 (SpanAcc-spans acc1))))
-                    (tcol (if (fx> (len nm) 0) (find-trailing-cmd-loop code (fx+ c0 (len nm)) n 0 0 0 (same-line-cmd-keywords)) -1)))
-               (if (fx> tcol c0) (process-line-seg code tcol ln ind nil nil (close-open-span acc2 ln tcol)) acc2)))
-            (t (let* ((m0 (strip-lean-mods seg)) (tok (first-token m0)))
-                 (if (or (equal tok "theorem") (equal tok "lemma"))
-                   (bind ((_m bool) (rest str)) (drop-kw m0 tok)
-                     (let* ((nm (first-token rest)) (acc-c (close-open-span acc1 (if cont-line ln (fx- ln 1)) (if cont-line c0 -1)))
-                            (acc2 (if (fx> (len nm) 0) (open-thm-span acc-c nm ln c0 ind)
-                                    (make-SpanAcc (SpanAcc-scopes acc-c) "" "" 0 0 0 ln c0 ind (SpanAcc-spans acc-c))))
-                            (after-hdr (fx- n (fx- (len rest) (len nm))))
-                            (tcol (if (fx> (len nm) 0) (find-trailing-cmd-loop code after-hdr n 0 0 0 (same-line-cmd-keywords)) -1)))
-                       (if (fx> tcol c0) (process-line-seg code tcol ln ind nil nil (close-open-span acc2 ln tcol)) acc2)))
-                   (let* ((sc2 (step-scopes seg (SpanAcc-scopes acc1)))
+                    (tcol (if (fx> (len nm) 0) (find-trailing-cmd-loop code ne n 0 0 0 kws) -1)))
+               (if (fx> tcol c0)
+                 (let ((tccol (utf8-col-advance raw c0 tcol col0)))
+                   (process-line-seg raw code tcol tccol ln raw-ind cont-ind nil nil (close-open-span acc2 ln tccol)))
+                 acc2)))
+            (t (let* ((m0 (strip-mods-pos code c0 n)) (te (scan-ident-end code m0 n))
+                      (tok (if (fx> te m0) (sub code m0 te) "")))
+                 (if (and (or (equal tok "theorem") (equal tok "lemma")) (or (fx>= te n) (ws-byte? (byte code te))))
+                   (let* ((np (skip-ws-col code te n)) (ne (scan-ident-end code np n))
+                          (nm (if (fx> ne np) (sub code np ne) ""))
+                          (acc-c (close-open-span acc1 (if cont-line ln (fx- ln 1)) (if cont-line col0 -1)))
+                          (acc2 (if (fx> (len nm) 0) (open-thm-span acc-c nm ln col0 raw-ind)
+                                  (make-SpanAcc (SpanAcc-scopes acc-c) "" "" 0 0 0 ln col0 raw-ind (SpanAcc-spans acc-c))))
+                          (tcol (if (fx> (len nm) 0) (find-trailing-cmd-loop code ne n 0 0 0 kws) -1)))
+                     (if (fx> tcol c0)
+                       (let ((tccol (utf8-col-advance raw c0 tcol col0)))
+                         (process-line-seg raw code tcol tccol ln raw-ind cont-ind nil nil (close-open-span acc2 ln tccol)))
+                       acc2))
+                   (let* ((sc2 (step-scopes-at code c0 n (SpanAcc-scopes acc1)))
                           (acc2 (make-SpanAcc sc2 (SpanAcc-open-name acc1) (SpanAcc-open-qname acc1)
                                               (SpanAcc-open-start acc1) (SpanAcc-open-col acc1) (SpanAcc-open-indent acc1)
                                               0 0 0 (SpanAcc-spans acc1)))
-                          (adv (fx+ (fx- (len seg) (len m0)) (len tok)))
-                          (scan-from (if (fx> adv 0) (fx+ c0 adv) c0))
-                          (tcol (find-trailing-cmd-loop code scan-from n 0 0 0 (same-line-cmd-keywords))))
-                     (if (fx> tcol c0) (process-line-seg code tcol ln ind nil nil (close-open-span acc2 ln tcol)) acc2))))))))))
+                          (scan-from (if (fx> te c0) te c0))
+                          (tcol (find-trailing-cmd-loop code scan-from n 0 0 0 kws)))
+                     (if (fx> tcol c0)
+                       (let ((tccol (utf8-col-advance raw c0 tcol col0)))
+                         (process-line-seg raw code tcol tccol ln raw-ind cont-ind nil nil (close-open-span acc2 ln tccol)))
+                       acc2))))))))))
 
-  ;; Single-pass comment/char/raw-string/string/column-aware theorem span indexer across all proof lines (Sol H1/M1/Opus M1/L3).
+  ;; Single-pass comment/char/raw-string/string/UTF-8-column-aware theorem span indexer across all proof lines (Sol H1/M1/M2/M5/Opus L1-L3).
   (def- index-spans-loop ((lines (list str)) (ln i64) (depth i64) (in-str bool) (raw-h i64) (acc SpanAcc))
       -> (map str ThmSpan)
     (if (null lines) (SpanAcc-spans (close-open-span acc (fx- ln 1) -1))
-      (let* ((raw (car lines)) (raw-t (s/trim-left raw)) (raw-ind (leading-indent raw 0 (len raw) 0))
-             (in-lit (or in-str (fx>= raw-h 0)))
+      (let* ((raw (car lines)) (rn (len raw)) (raw-t (s/trim-left raw)) (raw-ind (leading-indent raw 0 rn 0))
+             (cont-ind (cont-indent-loop raw 0 rn depth 0)) (in-lit (or in-str (fx>= raw-h 0)))
              (doc-start (and (fx= depth 0) (not in-lit) (or (s/starts-with raw-t "/--") (s/starts-with raw-t "/-!")))))
         (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
-          (strip-lean-line-loop raw 0 (len raw) depth in-str raw-h nil (strbuf-new (len raw)))
+          (strip-lean-line-loop raw 0 rn depth in-str raw-h nil (strbuf-new rn))
           (let* ((acc0 (if (and (fx> (SpanAcc-open-start acc) 0) doc-start (fx<= raw-ind (SpanAcc-open-indent acc)))
                          (close-open-span acc (fx- ln 1) -1) acc))
-                 (acc1 (process-line-seg code 0 ln raw-ind t in-lit acc0)))
+                 (acc1 (process-line-seg raw code 0 0 ln raw-ind cont-ind t in-lit acc0)))
             (index-spans-loop (cdr lines) (fx+ ln 1) depth2 in-str2 raw-h2 acc1))))))
 
   ;; Pre-index all unique column-aware ThmSpans in lines once (ambiguous names map to lo = -2) (Sol H1).
@@ -642,26 +706,31 @@
     (let ((joined (string-join (reverse parts-rev) "\n")))
       (put sigs k (norm-sig-ws-loop joined 0 (len joined) nil nil -1 (strbuf-new (len joined))))))
 
-  ;; Collect full paren-balanced `def` headers AND complete `inductive`/`structure` blocks preserving string/char literal contents (Opus M2/Sol M2/L1).
+  ;; Collect full paren-balanced `def` headers AND complete `inductive`/`structure` blocks preserving standalone & multiline literals (Opus M2/Sol M2/M3/L1).
   (def- extract-sigs-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (kind sym) (cur-k str) (cur-ind i64)
                            (dp i64) (db i64) (dc i64) (parts (list str)) (sigs (map str str)) (order (list str)))
       -> (values (map str str) (list str))
     (if (null lines)
       (values (if (eq kind 'none) sigs (put-norm-sig sigs cur-k parts)) (reverse order))
-      (let ((raw (car lines)) (in-lit (or in-str (fx>= raw-h 0))))
+      (let ((raw (car lines)) (rn (len (car lines))) (in-lit (or in-str (fx>= raw-h 0))))
         (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
-          (strip-lean-line-loop raw 0 (len raw) depth in-str raw-h nil (strbuf-new (len raw)))
+          (strip-lean-line-loop raw 0 rn depth in-str raw-h nil (strbuf-new rn))
           (bind ((keep str) (_d2 i64) (_s2 bool) (_r2 i64))
-            (strip-lean-line-loop raw 0 (len raw) depth in-str raw-h t (strbuf-new (len raw)))
-            (let* ((c0 (if in-lit 0 (skip-ws-col code 0 (len code))))
-                   (t0 (sub code c0 (len code))) (kt0 (sub keep c0 (len keep)))
-                   (ind (leading-indent raw 0 (len raw) 0)))
+            (strip-lean-line-loop raw 0 rn depth in-str raw-h t (strbuf-new rn))
+            (let* ((cn (len code)) (c0 (skip-ws-col code 0 cn))
+                   (kc0 (if in-lit 0 (skip-ws-col keep 0 (len keep))))
+                   (t0 (sub code kc0 cn)) (kt0 (sub keep kc0 (len keep)))
+                   (has-code (fx< c0 cn)) (has-keep (fx> (len kt0) 0))
+                   (first-c (if has-code (sub code c0 (scan-ident-end code c0 cn)) ""))
+                   (ind (leading-indent raw 0 rn 0))
+                   (cont-ind (cont-indent-loop raw 0 rn depth 0)))
               (cond
                 ((eq kind 'def)
                  (cond
-                   ((and (not in-lit) (fx= (len t0) 0))
+                   ((and (not in-lit) (not has-keep))
                     (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def cur-k cur-ind dp db dc parts sigs order))
-                   ((and (not in-lit) (fx= dp 0) (fx= db 0) (fx= dc 0) (or (s/starts-with t0 "|") (lean-cmd-boundary? t0)))
+                   ((and (not in-lit) has-code (fx= dp 0) (fx= db 0) (fx= dc 0)
+                         (or (fx= (byte code c0) 124) (lean-cmd-boundary-at? code c0 cn)))
                     (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
                    (t (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign t0 0 (len t0) dp db dc)
                         (if (fx>= eqi 0)
@@ -671,37 +740,38 @@
                             (cons kt0 parts) sigs order))))))
                 ((or (eq kind 'ind) (eq kind 'struct))
                  (cond
-                   ((and (not in-lit) (fx= (len t0) 0))
+                   ((and (not in-lit) (not has-keep))
                     (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 parts sigs order))
-                   ((and (not in-lit)
-                         (or (lean-cmd-boundary? t0)
-                             (and (fx<= ind cur-ind) (not (or (s/starts-with t0 "|") (member (first-token t0) (list "where" "deriving")))))))
+                   ((and (not in-lit) has-code
+                         (or (and (lean-cmd-boundary-at? code c0 cn) (not (equal first-c "deriving")))
+                             (and (fx<= cont-ind cur-ind) (not (or (fx= (byte code c0) 124) (member first-c (list "where" "deriving")))))))
                     (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
                    (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 (cons kt0 parts) sigs order))))
-                ((or in-lit (fx= (len t0) 0))
+                ((or in-lit (not has-code))
                  (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order))
-                (t (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)))
+                (t (let* ((m0 (strip-mods-pos code c0 cn)) (te (scan-ident-end code m0 cn))
+                          (tok (if (fx> te m0) (sub code m0 te) "")))
                      (cond
-                       ((equal tok "def")
-                        (bind ((_m bool) (rest str)) (drop-kw m0 "def")
-                          (let* ((nm (first-token rest)) (off (fx- (len t0) (len rest)))
-                                 (krest (sub kt0 off (len kt0))))
-                            (if (fx= (len nm) 0)
-                              (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
-                              (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign rest 0 (len rest) 0 0 0)
-                                (if (fx>= eqi 0)
-                                  (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
-                                    (put-norm-sig sigs nm (list (sub krest 0 eqi))) (cons nm order))
-                                  (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def nm ind dp2 db2 dc2
-                                    (list krest) sigs (cons nm order))))))))
-                       ((or (equal tok "inductive") (equal tok "structure"))
-                        (bind ((_m bool) (rest str)) (drop-kw m0 tok)
-                          (let* ((nm (first-token rest)) (off (fx- (len t0) (len rest)))
-                                 (krest (sub kt0 off (len kt0))) (knd (if (equal tok "inductive") 'ind 'struct)))
-                            (if (fx= (len nm) 0)
-                              (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
-                              (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 knd (cat tok ":" nm) ind 0 0 0
-                                (list (cat tok " " krest)) sigs order)))))
+                       ((and (equal tok "def") (or (fx>= te cn) (ws-byte? (byte code te))))
+                        (let* ((rp (skip-ws-col code te cn)) (ne (scan-ident-end code rp cn))
+                               (nm (if (fx> ne rp) (sub code rp ne) ""))
+                               (rest (sub code rp cn)) (krest (sub keep rp (len keep))))
+                          (if (fx= (len nm) 0)
+                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
+                            (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign rest 0 (len rest) 0 0 0)
+                              (if (fx>= eqi 0)
+                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
+                                  (put-norm-sig sigs nm (list (sub krest 0 eqi))) (cons nm order))
+                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def nm ind dp2 db2 dc2
+                                  (list krest) sigs (cons nm order)))))))
+                       ((and (or (equal tok "inductive") (equal tok "structure")) (or (fx>= te cn) (ws-byte? (byte code te))))
+                        (let* ((rp (skip-ws-col code te cn)) (ne (scan-ident-end code rp cn))
+                               (nm (if (fx> ne rp) (sub code rp ne) ""))
+                               (krest (sub keep rp (len keep))) (knd (if (equal tok "inductive") 'ind 'struct)))
+                          (if (fx= (len nm) 0)
+                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
+                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 knd (cat tok ":" nm) ind 0 0 0
+                              (list (cat tok " " krest)) sigs order))))
                        (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order))))))))))))
 
   ;; Extract map of `def` headers + `inductive:<Name>`/`structure:<Name>` blocks from extracted Lean source.
@@ -745,36 +815,35 @@
                (rb (or (fx>= end (len code)) (not (lean-word-byte? (byte code end))))))
           (if (and lb rb) t (has-word-tok? code tok (fx+ idx 1)))))))
 
-  ;; Scan one command segment of comment/literal-stripped refutation line, recursing across same-line commands (Sol H1/M2).
-  (def- scan-refute-seg ((code str) (col i64) (pend bool) (scopes (list (pair sym str))) (thms (list str)))
-      -> (values bool bool (list (pair sym str)) (list str) str)
-    (let* ((n (len code)) (c0 (skip-ws-col code col n)))
-      (if (fx>= c0 n) (values t pend scopes thms "")
-        (let ((seg (sub code c0 n)))
-          (cond
-            (pend
-             (let* ((nm (first-token seg)) (ns (active-ns scopes nil))
-                    (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
-               (if (fx= (len nm) 0) (values nil nil scopes nil "unnamed theorem/lemma in refutation")
-                 (let ((tcol (find-trailing-cmd-loop code (fx+ c0 (len nm)) n 0 0 0 (same-line-cmd-keywords))))
-                   (if (fx> tcol c0) (scan-refute-seg code tcol nil scopes (cons qn thms))
-                     (values t nil scopes (cons qn thms) ""))))))
-            (t (let* ((m0 (strip-lean-mods seg)) (tok (first-token m0)))
-                 (if (or (equal tok "theorem") (equal tok "lemma"))
-                   (bind ((_m bool) (rest str)) (drop-kw m0 tok)
-                     (let* ((nm (first-token rest)) (ns (active-ns scopes nil))
-                            (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
-                       (if (fx= (len nm) 0) (values t t scopes thms "")
-                         (let* ((after-hdr (fx- n (fx- (len rest) (len nm))))
-                                (tcol (find-trailing-cmd-loop code after-hdr n 0 0 0 (same-line-cmd-keywords))))
-                           (if (fx> tcol c0) (scan-refute-seg code tcol nil scopes (cons qn thms))
-                             (values t nil scopes (cons qn thms) ""))))))
-                   (let* ((sc2 (step-scopes seg scopes))
-                          (adv (fx+ (fx- (len seg) (len m0)) (len tok)))
-                          (scan-from (if (fx> adv 0) (fx+ c0 adv) c0))
-                          (tcol (find-trailing-cmd-loop code scan-from n 0 0 0 (same-line-cmd-keywords))))
-                     (if (fx> tcol c0) (scan-refute-seg code tcol nil sc2 thms)
-                       (values t nil sc2 thms "")))))))))))
+  ;; Zero-copy O(N) command segment scanner for refutation lines across same-line commands (Sol H1/M2/M5).
+  (def- scan-refute-seg ((code str) (pos i64) (pend bool) (scopes (list (pair sym str))) (thms (list str))) -> (values bool bool (list (pair sym str)) (list str) str)
+    (let* ((n (len code))
+           (c0 (skip-ws-col code pos n))
+           (kws (lean-cmd-keywords)))
+      (cond
+        ((fx>= c0 n) (values t pend scopes thms ""))
+        (pend
+         (let* ((ne (scan-ident-end code c0 n)) (nm (if (fx> ne c0) (sub code c0 ne) ""))
+                (ns (active-ns scopes nil)) (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
+           (if (fx= (len nm) 0) (values nil nil scopes nil "unnamed theorem/lemma in refutation")
+             (let ((tcol (find-trailing-cmd-loop code ne n 0 0 0 kws)))
+               (if (fx> tcol c0) (scan-refute-seg code tcol nil scopes (cons qn thms))
+                 (values t nil scopes (cons qn thms) ""))))))
+        (t (let* ((m0 (strip-mods-pos code c0 n)) (te (scan-ident-end code m0 n))
+                  (tok (if (fx> te m0) (sub code m0 te) "")))
+             (if (and (or (equal tok "theorem") (equal tok "lemma")) (or (fx>= te n) (ws-byte? (byte code te))))
+               (let* ((np (skip-ws-col code te n)) (ne (scan-ident-end code np n))
+                      (nm (if (fx> ne np) (sub code np ne) "")) (ns (active-ns scopes nil))
+                      (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
+                 (if (fx= (len nm) 0) (values t t scopes thms "")
+                   (let ((tcol (find-trailing-cmd-loop code ne n 0 0 0 kws)))
+                     (if (fx> tcol c0) (scan-refute-seg code tcol nil scopes (cons qn thms))
+                       (values t nil scopes (cons qn thms) "")))))
+               (let* ((sc2 (step-scopes-at code c0 n scopes))
+                      (scan-from (if (fx> te c0) te c0))
+                      (tcol (find-trailing-cmd-loop code scan-from n 0 0 0 kws)))
+                 (if (fx> tcol c0) (scan-refute-seg code tcol nil sc2 thms)
+                   (values t nil sc2 thms "")))))))))
 
   ;; Scan comment/char/raw-string/string-stripped refutation source for named theorems (including multiline & same-line multi-cmd) (Sol H1/M2).
   (def- scan-refute-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (pend bool)
@@ -897,9 +966,88 @@
            (or (not (fx= lno lo)) (fx< lo-c 0) (fx>= col lo-c))
            (or (not (fx= lno hi)) (fx< hi-c 0) (fx< col hi-c)))))
 
-  ;; True iff (lno, col) falls inside any candidate ThmSpan in spans (Sol H1/M5).
-  (def- in-any-col-span? ((lno i64) (col i64) (spans (list ThmSpan))) -> bool
-    (cond ((null spans) nil) ((in-col-span? lno col (car spans)) t) (t (in-any-col-span? lno col (cdr spans)))))
+  ;; Total order on ThmSpan starts `(lo, lo-col)` for O(S log S) merge sort (Sol M4).
+  (def- span-start-lt? ((a ThmSpan) (b ThmSpan)) -> bool
+    (or (fx< (ThmSpan-lo a) (ThmSpan-lo b))
+        (and (fx= (ThmSpan-lo a) (ThmSpan-lo b)) (fx< (ThmSpan-lo-col a) (ThmSpan-lo-col b)))))
+
+  ;; True iff ThmSpan sp has positive start line and non-empty interval.
+  (def- valid-span? ((sp ThmSpan)) -> bool
+    (let ((lo (ThmSpan-lo sp)) (lc (ThmSpan-lo-col sp)) (hi (ThmSpan-hi sp)) (hc (ThmSpan-hi-col sp)))
+      (and (fx> lo 0) (or (fx< lo hi) (and (fx= lo hi) (or (fx< lc 0) (fx< hc 0) (fx< lc hc)))))))
+
+  ;; Filter out invalid or empty spans before sorting.
+  (def- filter-valid-spans ((xs (list ThmSpan)) (acc (list ThmSpan))) -> (list ThmSpan)
+    (if (null xs) (reverse acc)
+      (filter-valid-spans (cdr xs) (if (valid-span? (car xs)) (cons (car xs) acc) acc))))
+
+  ;; Split span list evenly for O(S log S) merge sort.
+  (def- split-spans ((xs (list ThmSpan)) (a (list ThmSpan)) (b (list ThmSpan))) -> (values (list ThmSpan) (list ThmSpan))
+    (if (null xs) (values a b) (split-spans (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two sorted ThmSpan lists in O(len a + len b) time.
+  (def- merge-spans ((a (list ThmSpan)) (b (list ThmSpan)) (acc (list ThmSpan))) -> (list ThmSpan)
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((span-start-lt? (car b) (car a)) (merge-spans a (cdr b) (cons (car b) acc)))
+          (t (merge-spans (cdr a) b (cons (car a) acc)))))
+
+  ;; O(S log S) merge sort on ThmSpan list ordered by `(lo, lo-col)` (Sol M4).
+  (def- sort-spans ((xs (list ThmSpan))) -> (list ThmSpan)
+    (if (or (null xs) (null (cdr xs))) xs
+      (bind ((a (list ThmSpan)) (b (list ThmSpan))) (split-spans xs nil nil)
+        (merge-spans (sort-spans a) (sort-spans b) nil))))
+
+  ;; True iff sorted span b starts on or before span a ends (`hi-col = -1` means end of line).
+  (def- span-overlaps? ((a ThmSpan) (b ThmSpan)) -> bool
+    (let ((ah (ThmSpan-hi a)) (ahc (ThmSpan-hi-col a)) (bl (ThmSpan-lo b)) (blc (ThmSpan-lo-col b)))
+      (or (fx< bl ah) (and (fx= bl ah) (or (fx< ahc 0) (fx< blc 0) (fx<= blc ahc))))))
+
+  ;; True iff span b ends strictly after span a (`hi-col = -1` means end of line).
+  (def- span-end-gt? ((b ThmSpan) (a ThmSpan)) -> bool
+    (let ((ah (ThmSpan-hi a)) (ahc (ThmSpan-hi-col a)) (bh (ThmSpan-hi b)) (bhc (ThmSpan-hi-col b)))
+      (or (fx> bh ah)
+          (and (fx= bh ah) (or (and (fx< bhc 0) (fx>= ahc 0)) (and (fx>= bhc 0) (fx>= ahc 0) (fx> bhc ahc)))))))
+
+  ;; Merge overlapping or touching sorted spans in O(S) so binary search is exact even on overlapping spans (Sol M4).
+  (def- merge-overlapping-spans ((xs (list ThmSpan)) (cur ThmSpan) (acc (list ThmSpan))) -> (list ThmSpan)
+    (if (null xs) (reverse (cons cur acc))
+      (let ((nxt (car xs)))
+        (if (span-overlaps? cur nxt)
+          (let ((m (if (span-end-gt? nxt cur)
+                     (make-ThmSpan (ThmSpan-lo cur) (ThmSpan-lo-col cur) (ThmSpan-hi nxt) (ThmSpan-hi-col nxt))
+                     cur)))
+            (merge-overlapping-spans (cdr xs) m acc))
+          (merge-overlapping-spans (cdr xs) nxt (cons cur acc))))))
+
+  ;; Copy merged sorted ThmSpan list into a contiguous vector in O(S).
+  (def- spans->vec-loop ((xs (list ThmSpan)) (v (!vec ThmSpan)) (i i64)) -> (vec ThmSpan)
+    (if (null xs) v (spans->vec-loop (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+  ;; Build a sorted, non-overlapping (vec ThmSpan) index in O(S log S) (O(1) fast path for single span) (Sol M4).
+  (def- build-span-vec ((spans (list ThmSpan))) -> (vec ThmSpan)
+    (let ((vs (filter-valid-spans spans nil)))
+      (cond
+        ((null vs) (vec-make 0 (make-ThmSpan -1 -1 -1 -1)))
+        ((null (cdr vs)) (vec-make 1 (car vs)))
+        (t (let* ((sd (sort-spans vs))
+                  (mg (merge-overlapping-spans (cdr sd) (car sd) nil)))
+             (spans->vec-loop mg (vec-make (len mg) (car mg)) 0))))))
+
+  ;; Binary search sorted non-overlapping span vector for largest index whose start <= (lno, col) in O(log S) (Sol M4).
+  (def- bsearch-span ((sv (vec ThmSpan)) (lo i64) (hi i64) (best i64) (lno i64) (col i64)) -> i64
+    (if (fx> lo hi) best
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (sp (at sv mid))
+             (slo (ThmSpan-lo sp)) (sc (ThmSpan-lo-col sp))
+             (le (or (fx< slo lno) (and (fx= slo lno) (or (fx< sc 0) (fx<= sc col))))))
+        (if le (bsearch-span sv (fx+ mid 1) hi mid lno col) (bsearch-span sv lo (fx- mid 1) best lno col)))))
+
+  ;; O(log S) containment check against sorted non-overlapping span vector sv (Sol M4).
+  (def- in-spans-vec? ((sv (vec ThmSpan)) (lno i64) (col i64)) -> bool
+    (let ((n (len sv)))
+      (if (fx= n 0) nil
+        (let ((idx (bsearch-span sv 0 (fx- n 1) -1 lno col)))
+          (and (fx>= idx 0) (in-col-span? lno col (at sv idx)))))))
 
   ;; Parse strict `<line>:<col>:` from ln starting right after `<proof-file>:`, returning (values lno col) or (-1, -1).
   (def- parse-diag-loc ((ln str) (off i64)) -> (values i64 i64)
@@ -912,8 +1060,8 @@
               (values -1 -1)
               (values lno col)))))))
 
-  ;; Single-pass O(N) scan across ALL diagnostic lines for global poison and first clean error inside any candidate ThmSpan (Sol H1/M5).
-  (def- diag-scan-spans ((lines (list str)) (pfx str) (spans (list ThmSpan))
+  ;; Single-pass O(D log S) scan across ALL diagnostic lines for global poison and first clean error inside sorted span vec sv (Sol H1/M4/M5).
+  (def- diag-scan-spans ((lines (list str)) (pfx str) (sv (vec ThmSpan))
                          (gpats (list str)) (epats (list str)) (hit str)) -> str
     (if (null lines) hit
       (let* ((ln (car lines)) (lo-ln (ascii-lower ln)))
@@ -921,19 +1069,21 @@
           ((match-any? lo-ln gpats t) "")
           ((and (fx= (len hit) 0) (eq (diag-hdr-kind ln 0) 'error) (s/starts-with ln pfx))
            (bind ((lno i64) (col i64)) (parse-diag-loc ln (len pfx))
-             (if (and (fx>= col 0) (in-any-col-span? lno col spans) (not (match-any? lo-ln epats t)))
+             (if (and (fx>= col 0) (in-spans-vec? sv lno col) (not (match-any? lo-ln epats t)))
                (bind ((gok bool) (clean bool) (rest (list str))) (scan-err-block-cont (cdr lines) gpats epats t)
                  (if (not gok) ""
                    (let* ((tr (s/trim ln)) (sn (if clean (if (fx> (len tr) 160) (sub tr 0 160) tr) "")))
-                     (diag-scan-spans rest pfx spans gpats epats sn))))
-               (diag-scan-spans (cdr lines) pfx spans gpats epats ""))))
-          (t (diag-scan-spans (cdr lines) pfx spans gpats epats hit))))))
+                     (diag-scan-spans rest pfx sv gpats epats sn))))
+               (diag-scan-spans (cdr lines) pfx sv gpats epats ""))))
+          (t (diag-scan-spans (cdr lines) pfx sv gpats epats hit))))))
 
-  ;; Single-pass O(N) check returning triggering diagnostic snippet when diag hits any span in spans, else "" (Sol H1/M5).
-  (def- diag-hit-spans-snippet ((diag str) (proof-file str) (spans (list ThmSpan))) -> str
+  ;; Single-pass O((D + S) log S) check returning triggering diagnostic snippet when diag hits any span in spans, else "" (Sol H1/M4/M5).
+  (def diag-hit-spans-snippet ((diag str) (proof-file str) (spans (list ThmSpan))) -> str
     (if (or (fx= (len proof-file) 0) (null spans)) ""
-      (diag-scan-spans (s/split-lines diag) (cat proof-file ":") spans
-        (global-poison-patterns) (err-block-poison-patterns) "")))
+      (let ((sv (build-span-vec spans)))
+        (if (fx= (len sv) 0) ""
+          (diag-scan-spans (s/split-lines diag) (cat proof-file ":") sv
+            (global-poison-patterns) (err-block-poison-patterns) "")))))
 
   ;; Return the triggering diagnostic snippet when diag is a clean kill inside column-aware ThmSpan sp, else "" (Sol H1).
   (def diag-hit-col-snippet ((diag str) (proof-file str) (sp ThmSpan)) -> str
