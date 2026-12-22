@@ -1,0 +1,562 @@
+;;; Pure, zero-alloc, single-pass O(n) Windows/OS2 BMP + RLE4/RLE8 Anti-CVE
+;;; Validator & Canonical 24-Bit BI_RGB Encoder
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Error codes (-1..-12):
+;;;   -1  invalid args/bounds/flags/caps or undersized meta (< 10 slots)
+;;;   -2  missing/invalid "BM" magic (0x42 0x4D), truncated 14-byte header, or bfSize < 26 / > avail
+;;;   -3  non-zero bfReserved1/2 under FLAG-STRICT-RESERVED, unsupported biSize
+;;;       (must be 12, 40, 52, 56, 108, or 124), or truncated DIB header (14 + biSize > bfSize)
+;;;   -4  invalid dimensions (w <= 0, h == 0, h == -2147483648 INT_MIN CVE, or w/abs_h > max-dim)
+;;;   -5  invalid planes (!= 1), bit count, compression/bpp/top-down combo, or BI_BITFIELDS R/G/B/A masks
+;;;   -6  invalid clr_used / palette bounds or bfOffBits out of [min_off, bfSize]
+;;;   -7  61-bit overflow or bomb cap exceeded (pixel_bytes, w*abs_h > max-pixels, or w*abs_h*4 > max-decoded-bytes)
+;;;   -8  truncated uncompressed pixel array (bfSize - bfOffBits < pixel_bytes for BI_RGB / BI_BITFIELDS)
+;;;   -9  invalid/OOB/truncated RLE8 or RLE4 command stream, OOB palette index, or missing EOB (0x00 0x01)
+;;;  -10  biSizeImage desync (biSizeImage > bfSize - bfOffBits, or uncompressed biSizeImage > 0 && < pixel_bytes)
+;;;  -11  encoder destination buffer dst too small (dst left untouched)
+;;;  -12  trailing bytes after pos + bfSize without FLAG-ALLOW-TRAILING
+;;;
+;;; Flags (0..3):
+;;;   1 = FLAG-ALLOW-TRAILING  (allow trailing bytes after pos + bfSize)
+;;;   2 = FLAG-STRICT-RESERVED (require bfReserved1 == 0 and bfReserved2 == 0)
+;;;
+;;; Scope notes:
+;;;   - Uncompressed indexed BI_RGB pixel bytes are not scanned here; palette index bounds
+;;;     for uncompressed indexed BI_RGB rasters remain validated by lib/bmp.aln.
+;;;   - For BI_RLE8 and BI_RLE4, when biSizeImage > 0 the RLE command scan is bounded by
+;;;     bfOffBits + biSizeImage (verified <= bfSize), and every RLE8/RLE4 palette index is
+;;;     checked against active pal-entries. Trailing slack bytes after RLE EOB inside bfSize
+;;;     are permitted (matching uncompressed bfSize slack).
+;;;
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on both success and error;
+;;; undersized < 10-slot meta buffers have all slots 0..len(meta) cleared to -1):
+;;;   [0]=rc (consumed_end > 0 on OK, -1..-12 on error), [1]=w, [2]=abs_h, [3]=bpp,
+;;;   [4]=comp, [5]=top_down, [6]=bfOffBits, [7]=row_stride, [8]=decoded_bytes, [9]=consumed_end.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module bmp_checked
+  (export FLAG-ALLOW-TRAILING FLAG-STRICT-RESERVED
+          bmp-flags-valid? bmp-meta-new bmp-meta-rc
+          bmp-has-sig? bmp-dib-size-valid? bmp-row-stride bmp-decoded-bytes
+          bmp-parse-header-into bmp-validate-into bmp-validate bmp-valid?
+          bmp-encode-rgb24-size bmp-encode-rgb24-check bmp-encode-rgb24-into)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Access, Overflow Guards, Flags & Reusable Metadata Helpers
+  ;; ==========================================================================
+
+  ;; Maximum signed 61-bit Alien fixnum (2^60 - 1).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Safe integer division by a positive divisor (0 when den <= 0, enabling typed Lean extraction).
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; True iff 0 <= pos <= end <= n for non-negative buffer length n.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span [pos, pos + k) fits within [0, n) without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning 0 if i is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving out unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked i64-vec load returning -1 if i is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked i64-vec store leaving m unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Read little-endian unsigned 16-bit integer at buf[p..p+2).
+  (def- get-u16le ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read little-endian unsigned 32-bit integer at buf[p..p+4).
+  (def- get-u32le ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Read little-endian signed 32-bit integer at buf[p..p+4) in [-2^31, 2^31 - 1].
+  (def- get-i32le ((buf &u8-vec) (p i64)) -> i64
+    (let ((u (get-u32le buf p)))
+      (if (>= u 2147483648) (- u 4294967296) u)))
+
+  ;; Write little-endian unsigned 16-bit integer v into dst[p..p+2).
+  (def- put-u16le ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255)))
+
+  ;; Write little-endian unsigned 32-bit integer v into dst[p..p+4).
+  (def- put-u32le ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand v 255))
+          (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; Flag bit 0 (1): allow trailing bytes after pos + bfSize.
+  (def FLAG-ALLOW-TRAILING () -> i64 1)
+
+  ;; Flag bit 1 (2): require bfReserved1 == 0 and bfReserved2 == 0.
+  (def FLAG-STRICT-RESERVED () -> i64 2)
+
+  ;; True iff flags only sets known bits 0..1 (0 <= flags <= 3).
+  (def bmp-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 3)))
+
+  ;; True iff single flag bit in {1, 2} is set in flags.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot !i64-vec metadata buffer.
+  (def bmp-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / consumed_end from meta[0] without consuming meta (-1 if < 10 slots).
+  (def bmp-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Tail-recursive helper clearing slots i..i+rem of an undersized meta buffer to -1.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      meta
+      (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1))))
+
+  ;; Clear all slots 0..len(meta) of an undersized (< 10-slot) meta buffer to -1.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code err in meta[0] and clear stale slots meta[1..9] to -1.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; ==========================================================================
+  ;; 2. BMP Signature, DIB Version, Bitfields, Palette & Stride Helpers
+  ;; ==========================================================================
+
+  ;; True iff buf[pos..end) has at least 2 bytes starting with ASCII "BM" (0x42 0x4D).
+  (def bmp-has-sig? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (>= (- end pos) 2)
+         (= (get-u8 buf pos) 66)
+         (= (get-u8 buf (+ pos 1)) 77)))
+
+  ;; True iff biSize is a canonical Windows/OS2 DIB header size (12, 40, 52, 56, 108, 124).
+  (def bmp-dib-size-valid? ((bi-size i64)) -> bool
+    (or (= bi-size 12) (= bi-size 40) (= bi-size 52)
+        (= bi-size 56) (= bi-size 108) (= bi-size 124)))
+
+  ;; True iff bpp is valid for the given DIB header size.
+  (def- bpp-valid? ((bi-size i64) (bpp i64)) -> bool
+    (if (= bi-size 12)
+      (or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 24))
+      (or (= bpp 1) (= bpp 4) (= bpp 8) (= bpp 16) (= bpp 24) (= bpp 32))))
+
+  ;; Maximum palette entries 2^bpp for indexed bit depths (<= 8), or 0 for true-color.
+  (def- max-palette-entries ((bpp i64)) -> i64
+    (case bpp
+      (1 2)
+      (4 16)
+      (8 256)
+      (else 0)))
+
+  ;; 4-byte aligned row stride ((w * bpp + 31) / 32) * 4, or -1 on invalid inputs.
+  (def bmp-row-stride ((w i64) (bpp i64)) -> i64
+    (if (or (< w 1) (> w 2147483647) (< bpp 1) (> bpp 32))
+      -1
+      (* (/ (+ (* w bpp) 31) 32) 4)))
+
+  ;; Overflow-safe decoded RGBA8 byte count w * h * 4, or -1 on invalid dims / 61-bit overflow.
+  (def bmp-decoded-bytes ((w i64) (h i64)) -> i64
+    (cond
+      ((or (< w 1) (> w 2147483647) (< h 1) (> h 2147483647)) -1)
+      ((> h (div-pos (div-pos (max-fixnum) 4) w)) -1)
+      (t (* (* w h) 4))))
+
+  ;; True iff m > 0 is a single non-empty contiguous run of 1-bits (O(1), 61-bit fixnum safe).
+  (def- mask-contiguous? ((m i64)) -> bool
+    (and (> m 0) (= (fxand (fx+ m (fxand m (fx- 0 m))) m) 0)))
+
+  ;; Validate BI_BITFIELDS R/G/B masks at buf[pos+54..pos+66) (and inline alpha mask at
+  ;; buf[pos+66..pos+70) when biSize >= 56): contiguous, non-zero (alpha may be 0), pairwise
+  ;; disjoint, and fitting within bpp bits (16 or 32).
+  (def- bitfields-masks-valid? ((buf &u8-vec) (pos i64) (bf-size i64) (bi-size i64) (bpp i64)) -> bool
+    (let ((need (if (>= bi-size 56) 70 66)))
+      (if (> need bf-size)
+        nil
+        (let ((rm (get-u32le buf (+ pos 54)))
+              (gm (get-u32le buf (+ pos 58)))
+              (bm (get-u32le buf (+ pos 62)))
+              (am (if (>= bi-size 56) (get-u32le buf (+ pos 66)) 0))
+              (max-m (if (= bpp 32) 4294967295 65535)))
+          (and (mask-contiguous? rm) (mask-contiguous? gm) (mask-contiguous? bm)
+               (<= rm max-m) (<= gm max-m) (<= bm max-m)
+               (= (fxand rm gm) 0) (= (fxand rm bm) 0) (= (fxand gm bm) 0)
+               (or (= am 0)
+                   (and (mask-contiguous? am)
+                        (<= am max-m)
+                        (= (fxand am (fxor (fxor rm gm) bm)) 0))))))))
+
+  ;; Validate biPlanes, biBitCount, biCompression, and BI_BITFIELDS masks (0 on OK, -5 on error).
+  (def- check-format ((buf &u8-vec) (pos i64) (bf-size i64) (bi-size i64)
+                      (planes i64) (bpp i64) (comp i64) (top-down i64)) -> i64
+    (cond
+      ((or (not (= planes 1)) (not (bpp-valid? bi-size bpp))) -5)
+      ((= comp 0) 0)
+      ((= comp 1) (if (and (= bpp 8) (= top-down 0)) 0 -5))
+      ((= comp 2) (if (and (= bpp 4) (= top-down 0)) 0 -5))
+      ((= comp 3)
+       (if (and (>= bi-size 40) (or (= bpp 16) (= bpp 32))
+                (bitfields-masks-valid? buf pos bf-size bi-size bpp))
+         0
+         -5))
+      (t -5)))
+
+  ;; Validate clr_used, palette span, and bfOffBits bounds (0 on OK, -6 on error).
+  (def- check-palette-and-offset ((bi-size i64) (bpp i64) (comp i64)
+                                  (clr-used i64) (bf-off i64) (bf-size i64)) -> i64
+    (let* ((pal-entry-sz (if (= bi-size 12) 3 4))
+           (extra-masks (if (and (= bi-size 40) (= comp 3)) 12 0))
+           (pal-off (+ (+ 14 bi-size) extra-masks))
+           (max-pal (max-palette-entries bpp)))
+      (cond
+        ((and (<= bpp 8) (> clr-used max-pal)) -6)
+        ((and (> bpp 8) (> clr-used 256)) -6)
+        (t
+         (let* ((pal-entries (if (and (<= bpp 8) (= clr-used 0)) max-pal clr-used))
+                (min-off (+ pal-off (* pal-entries pal-entry-sz))))
+           (if (or (< bf-off min-off) (> bf-off bf-size)) -6 0))))))
+
+  ;; ==========================================================================
+  ;; 3. Header Parsing, Bomb Caps & Full RLE8 / RLE4 Anti-CVE Stream Validator
+  ;; ==========================================================================
+
+  ;; Validate parsed dimensions, format, palette, bomb caps, and biSizeImage, populating meta.
+  (def- parse-header-fields ((buf &u8-vec) (pos i64) (bf-size i64) (bf-off i64)
+                             (bi-size i64) (w i64) (abs-h i64) (top-down i64)
+                             (planes i64) (bpp i64) (comp i64)
+                             (img-size i64) (clr-used i64)
+                             (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                             (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (> w max-dim) (> abs-h max-dim)) (meta-fail meta -4))
+      ((< (check-format buf pos bf-size bi-size planes bpp comp top-down) 0) (meta-fail meta -5))
+      ((< (check-palette-and-offset bi-size bpp comp clr-used bf-off bf-size) 0) (meta-fail meta -6))
+      (t
+       (let* ((stride (bmp-row-stride w bpp))
+              (dec (bmp-decoded-bytes w abs-h)))
+         (cond
+           ((or (< stride 4) (< dec 4)) (meta-fail meta -7))
+           ((or (> abs-h (div-pos (max-fixnum) stride))
+                (> abs-h (div-pos max-pixels w))
+                (> dec max-decoded-bytes))
+            (meta-fail meta -7))
+           (t
+            (let ((pix-bytes (* stride abs-h))
+                  (avail-pix (- bf-size bf-off)))
+              (if (or (> img-size avail-pix)
+                      (and (or (= comp 0) (= comp 3)) (> img-size 0) (< img-size pix-bytes)))
+                (meta-fail meta -10)
+                (let ((cend (+ pos bf-size)))
+                  (meta-write meta cend w abs-h bpp comp top-down bf-off stride dec cend))))))))))
+
+  ;; Parse DIB header fields for OS/2 BITMAPCOREHEADER (12) or Windows BITMAPINFOHEADER+ (40..124).
+  (def- parse-dib-header ((buf &u8-vec) (pos i64) (bf-size i64) (bf-off i64) (bi-size i64)
+                          (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (if (= bi-size 12)
+      (let ((w (get-u16le buf (+ pos 18)))
+            (h (get-u16le buf (+ pos 20)))
+            (planes (get-u16le buf (+ pos 22)))
+            (bpp (get-u16le buf (+ pos 24))))
+        (if (or (< w 1) (< h 1))
+          (meta-fail meta -4)
+          (parse-header-fields buf pos bf-size bf-off 12 w h 0 planes bpp 0 0 0
+                               max-dim max-pixels max-decoded-bytes meta)))
+      (let ((w (get-i32le buf (+ pos 18)))
+            (h (get-i32le buf (+ pos 22)))
+            (planes (get-u16le buf (+ pos 26)))
+            (bpp (get-u16le buf (+ pos 28)))
+            (comp (get-u32le buf (+ pos 30)))
+            (img-size (get-u32le buf (+ pos 34)))
+            (clr-used (get-u32le buf (+ pos 46))))
+        (if (or (<= w 0) (= h 0) (= h -2147483648))
+          (meta-fail meta -4)
+          (let ((abs-h (if (< h 0) (- 0 h) h))
+                (top-down (if (< h 0) 1 0)))
+            (parse-header-fields buf pos bf-size bf-off bi-size w abs-h top-down planes bpp comp
+                                 img-size clr-used max-dim max-pixels max-decoded-bytes meta))))))
+
+  ;; Zero-alloc BMP file+DIB header validator writing all 10 metadata slots into caller's meta.
+  ;; Checks magic, bfSize, reserved fields, DIB version, dims/INT_MIN, format/bitfields, palette,
+  ;; bomb caps, and biSizeImage desync. Does not scan pixel/RLE payloads or reject trailing bytes.
+  (def bmp-parse-header-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                              (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                              (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (bmp-flags-valid? flags))
+           (< max-dim 0) (< max-pixels 0) (< max-decoded-bytes 0))
+       (meta-fail meta -1))
+      ((or (< (- end pos) 14) (not (bmp-has-sig? buf pos end))) (meta-fail meta -2))
+      (t
+       (let ((avail (- end pos))
+             (bf-size (get-u32le buf (+ pos 2)))
+             (res1 (get-u16le buf (+ pos 6)))
+             (res2 (get-u16le buf (+ pos 8)))
+             (bf-off (get-u32le buf (+ pos 10))))
+         (cond
+           ((or (< bf-size 26) (> bf-size avail)) (meta-fail meta -2))
+           ((and (flag-set? flags 2) (or (not (= res1 0)) (not (= res2 0)))) (meta-fail meta -3))
+           (t
+            (let ((bi-size (get-u32le buf (+ pos 14))))
+              (if (or (not (bmp-dib-size-valid? bi-size)) (> (+ 14 bi-size) bf-size))
+                (meta-fail meta -3)
+                (parse-dib-header buf pos bf-size bf-off bi-size
+                                  max-dim max-pixels max-decoded-bytes meta)))))))))
+
+  ;; Tail-recursive check that all rem pixels in an RLE8/RLE4 absolute run at buf[q..)
+  ;; have palette indices strictly below pal-entries.
+  (def- rle-abs-pal-ok? ((buf &u8-vec) (q i64) (i i64) (is-rle4 bool) (pal-entries i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      t
+      (let* ((b (get-u8 buf (+ q (if is-rle4 (/ i 2) i))))
+             (idx (if is-rle4
+                    (if (= (mod i 2) 0) (/ b 16) (mod b 16))
+                    b)))
+        (if (< idx pal-entries)
+          (rle-abs-pal-ok? buf q (+ i 1) is-rle4 pal-entries (- rem 1))
+          nil))))
+
+  ;; Tail-recursive RLE8 / RLE4 anti-CVE command-stream validator (CVE-2018-14498 / CVE-2020-21675).
+  ;; Enforces strict cursor bounds (x, y) inside [0, w) x [0, h), active palette index bounds (< pal-entries),
+  ;; exact padded literal spans, OOB delta rejection, and mandatory 0x00 0x01 EOB terminator (0 on OK, -9 on violation).
+  (def- rle-validate-loop ((buf &u8-vec) (p i64) (limit i64) (w i64) (h i64)
+                           (is-rle4 bool) (pal-entries i64) (x i64) (y i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -9)
+      ((> (+ p 2) limit) -9)
+      (t
+       (let ((cnt (get-u8 buf p))
+             (val (get-u8 buf (+ p 1)))
+             (q (+ p 2)))
+         (cond
+           ((> cnt 0)
+            (let ((hi (if is-rle4 (/ val 16) val))
+                  (lo (if is-rle4 (mod val 16) val)))
+              (if (or (>= y h) (> (+ x cnt) w)
+                      (>= hi pal-entries)
+                      (and is-rle4 (> cnt 1) (>= lo pal-entries)))
+                -9
+                (rle-validate-loop buf q limit w h is-rle4 pal-entries (+ x cnt) y (- rem 1)))))
+           ((= val 1) 0)
+           ((= val 0)
+            (if (>= y h)
+              -9
+              (rle-validate-loop buf q limit w h is-rle4 pal-entries 0 (+ y 1) (- rem 1))))
+           ((= val 2)
+            (if (> (+ q 2) limit)
+              -9
+              (let ((dx (get-u8 buf q))
+                    (dy (get-u8 buf (+ q 1))))
+                (if (or (>= (+ x dx) w) (>= (+ y dy) h))
+                  -9
+                  (rle-validate-loop buf (+ q 2) limit w h is-rle4 pal-entries (+ x dx) (+ y dy) (- rem 1))))))
+           (t
+            (let* ((raw (if is-rle4 (/ (+ val 1) 2) val))
+                   (padded (+ raw (mod raw 2)))
+                   (q2 (+ q padded)))
+              (if (or (> q2 limit) (>= y h) (> (+ x val) w)
+                      (not (rle-abs-pal-ok? buf q 0 is-rle4 pal-entries (if (< val 0) 0 val))))
+                -9
+                (rle-validate-loop buf q2 limit w h is-rle4 pal-entries (+ x val) y (- rem 1))))))))))
+
+  ;; Entry wrapper for RLE8/RLE4 validation with guaranteed non-negative fuel rem.
+  (def- rle-validate ((buf &u8-vec) (start i64) (limit i64) (w i64) (h i64)
+                      (is-rle4 bool) (pal-entries i64)) -> i64
+    (if (or (< start 0) (> start limit) (<= pal-entries 0))
+      -9
+      (rle-validate-loop buf start limit w h is-rle4 pal-entries 0 0 (+ (- limit start) 1))))
+
+  ;; Full zero-alloc Windows/OS2 BMP + RLE4/RLE8 anti-CVE validator writing all 10 slots into meta.
+  ;; Steady-state reuse performs 0 GC allocations and overwrites all 10 slots on success or error.
+  ;; Uncompressed indexed BI_RGB pixel bytes are not scanned here (validated by lib/bmp.aln).
+  (def bmp-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (let* (((m1 !i64-vec) (bmp-parse-header-into buf pos end flags
+                                                 max-dim max-pixels max-decoded-bytes meta))
+           (rc (bmp-meta-rc m1)))
+      (if (< rc 0)
+        m1
+        (let ((w (get-i64 m1 1))
+              (abs-h (get-i64 m1 2))
+              (bpp (get-i64 m1 3))
+              (comp (get-i64 m1 4))
+              (bf-off (get-i64 m1 6))
+              (stride (get-i64 m1 7))
+              (cend (get-i64 m1 9)))
+          (cond
+            ((and (or (= comp 0) (= comp 3)) (< (- (- cend pos) bf-off) (* stride abs-h)))
+             (meta-fail m1 -8))
+            ((and (or (= comp 1) (= comp 2))
+               (let* ((img-size (get-u32le buf (+ pos 34)))
+                      (clr-used (get-u32le buf (+ pos 46)))
+                      (rle-end (if (> img-size 0) (+ pos (+ bf-off img-size)) cend))
+                      (pal-entries
+                        (cond
+                          ((> clr-used 0) clr-used)
+                          ((= bpp 8) 256)
+                          (t 16))))
+                 (< (rle-validate buf (+ pos bf-off) rle-end w abs-h (= comp 2) pal-entries) 0)))
+             (meta-fail m1 -9))
+            ((and (not (flag-set? flags 1)) (< cend end))
+             (meta-fail m1 -12))
+            (t m1))))))
+
+  ;; Convenience BMP validator returning consumed_end > 0 on success or exact error -1..-12.
+  (def bmp-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)) -> i64
+    (bmp-meta-rc
+      (bmp-validate-into buf pos end flags max-dim max-pixels max-decoded-bytes (bmp-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff buf[pos..end) is a valid BMP under limits.
+  (def bmp-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (max-dim i64) (max-pixels i64) (max-decoded-bytes i64)) -> bool
+    (if (> (bmp-validate buf pos end flags max-dim max-pixels max-decoded-bytes) 0) t nil))
+
+  ;; ==========================================================================
+  ;; 4. Zero-Alloc Canonical 24-Bit BI_RGB BITMAPINFOHEADER(40) BMP Encoder
+  ;; ==========================================================================
+
+  ;; Exact encoded byte size of a canonical 24-bit BI_RGB BMP (54 + row_stride * h), or -1 on invalid/overflow.
+  (def bmp-encode-rgb24-size ((w i64) (h i64)) -> i64
+    (if (or (< w 1) (> w 2147483647) (< h 1) (> h 2147483647))
+      -1
+      (let ((stride (* (/ (+ (* w 3) 3) 4) 4)))
+        (if (> h (div-pos (- 4294967295 54) stride))
+          -1
+          (+ 54 (* stride h))))))
+
+  ;; Pre-validate encoder arguments and dst capacity before encoding.
+  ;; Returns exact encoded size >= 58 on success, -1 on invalid args/bounds, or -11 if dst is too small.
+  (def bmp-encode-rgb24-check ((w i64) (h i64) (rgb &u8-vec) (rgb-off i64)
+                               (dst-len i64) (wp i64)) -> i64
+    (let ((total (bmp-encode-rgb24-size w h)))
+      (cond
+        ((< total 0) -1)
+        ((or (not (check-span (u8-vec-len rgb) rgb-off (* (* w h) 3)))
+             (< dst-len 0) (< wp 0) (> wp dst-len))
+         -1)
+        ((< (- dst-len wp) total) -11)
+        (t total))))
+
+  ;; Write the canonical 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER at dst[wp..wp+54).
+  (def- write-bmp24-header ((dst !u8-vec) (wp i64) (w i64) (h i64)
+                            (img-bytes i64) (total i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (put-u8 (put-u8 dst wp 66) (+ wp 1) 77))
+           ((d1 !u8-vec) (put-u32le (put-u32le (put-u32le d0 (+ wp 2) total) (+ wp 6) 0) (+ wp 10) 54))
+           ((d2 !u8-vec) (put-u32le (put-u32le (put-u32le d1 (+ wp 14) 40) (+ wp 18) w) (+ wp 22) h))
+           ((d3 !u8-vec) (put-u16le (put-u16le d2 (+ wp 26) 1) (+ wp 28) 24))
+           ((d4 !u8-vec) (put-u32le (put-u32le d3 (+ wp 30) 0) (+ wp 34) img-bytes))
+           ((d5 !u8-vec) (put-u32le (put-u32le d4 (+ wp 38) 0) (+ wp 42) 0)))
+      (put-u32le (put-u32le d5 (+ wp 46) 0) (+ wp 50) 0)))
+
+  ;; Write n explicit 0x00 padding bytes starting at dst[dp..dp+n).
+  (def- write-zero-pad ((dst !u8-vec) (dp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (write-zero-pad (put-u8 dst dp 0) (+ dp 1) (- rem 1))))
+
+  ;; Write one row of w RGB pixels in BGR order from rgb[sp..) into dst[dp..).
+  (def- write-bgr-row ((rgb &u8-vec) (sp i64) (dst !u8-vec) (dp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (let* ((r (get-u8 rgb sp))
+             (g (get-u8 rgb (+ sp 1)))
+             (b (get-u8 rgb (+ sp 2)))
+             ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 dst dp b) (+ dp 1) g) (+ dp 2) r)))
+        (write-bgr-row rgb (+ sp 3) d1 (+ dp 3) (- rem 1)))))
+
+  ;; Write bottom-up rows from y = rem - 1 down to 0 into dst starting at dp.
+  (def- write-bmp24-rows ((rgb &u8-vec) (rgb-off i64) (w i64) (row-bytes i64) (pad i64)
+                          (dst !u8-vec) (dp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (let* ((y (- rem 1))
+             (sp (+ rgb-off (* y row-bytes)))
+             ((d1 !u8-vec) (write-bgr-row rgb sp dst dp (if (< w 0) 0 w)))
+             ((d2 !u8-vec) (write-zero-pad d1 (+ dp row-bytes) (if (< pad 0) 0 pad))))
+        (write-bmp24-rows rgb rgb-off w row-bytes pad d2 (+ (+ dp row-bytes) pad) (- rem 1)))))
+
+  ;; Entry wrapper for bottom-up row encoding with guaranteed non-negative fuel h.
+  (def- write-bmp24-rows-start ((rgb &u8-vec) (rgb-off i64) (w i64) (row-bytes i64) (pad i64)
+                                (dst !u8-vec) (dp i64) (h i64)) -> !u8-vec
+    (if (<= h 0)
+      dst
+      (write-bmp24-rows rgb rgb-off w row-bytes pad dst dp h)))
+
+  ;; Zero-alloc canonical 24-bit BI_RGB BITMAPINFOHEADER(40) BMP encoder into caller's !u8-vec.
+  ;; Writes exact 4-byte-padded bottom-up BGR rows with bfOffBits = 54.
+  ;; Leaves dst completely untouched on invalid args (-1) or undersized dst (-11).
+  (def bmp-encode-rgb24-into ((w i64) (h i64) (rgb &u8-vec) (rgb-off i64)
+                              (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((total (bmp-encode-rgb24-check w h rgb rgb-off (u8-vec-len dst) wp)))
+      (if (< total 0)
+        dst
+        (let* ((row-bytes (* w 3))
+               (stride (* (/ (+ row-bytes 3) 4) 4))
+               (pad (- stride row-bytes))
+               (img-bytes (* stride h))
+               ((d0 !u8-vec) (write-bmp24-header dst wp w h img-bytes total)))
+          (write-bmp24-rows-start rgb rgb-off w row-bytes pad d0 (+ wp 54) h))))))
