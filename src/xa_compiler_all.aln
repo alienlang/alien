@@ -58310,10 +58310,11 @@
              ((null (xa-ffi-ret-type-valid-p rty))
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
              (t (xa-ffi-mk-extern (str aname-sym) c-sym params rty)))))))))
-;; Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel.
+;; Return true when FFI return type `rty` supports a custom `:on-error` sentinel.
 (def- xa-ffi-on-error-ret-valid-p (rty)
   (and (stringp rty)
-       (or (equal rty "i64") (equal rty "u64") (equal rty "i32") (equal rty "u32") (equal rty "c-ptr"))))
+       (or (equal rty "i64") (equal rty "u64") (equal rty "i32") (equal rty "u32")
+           (equal rty "c-ptr") (equal rty "bool"))))
 ;; Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`.
 (def- xa-ffi-on-error-in-range-p (rty v)
   (cond
@@ -58330,25 +58331,35 @@
     ((equal rty "u32") 4294967295)
     ((equal rty "u64") 18446744073709551615)
     (t 0)))
-;; Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
+;; Parse and validate a boolean `:on-error` sentinel literal (`t`/`true` -> 1, `nil`/`false` -> 0).
+(def- xa-ffi-parse-bool-on-error (val ctx)
+  (let ((s (if (symbolp val) (string-downcase (str val)) "")))
+    (cond
+      ((or (eq val t) (equal s "true")) 1)
+      ((or (null val) (equal s "false")) 0)
+      (t
+       (error (cat "FFI error in "
+                (cat ctx (cat ": :on-error value for bool return type must be a boolean literal (t, nil, true, false), got " (str val)))))))))
+;; Validate the optional trailing `:on-error <const-int|bool>` clause of an 8-element `export-c` form.
 (def- xa-ffi-parse-export-on-error (form ctx rty)
   (let ((kw (nth 6 form)) (val (nth 7 form)))
     (cond
       ((or (null (symbolp kw)) (not (equal (string-downcase (str kw)) ":on-error")))
-       (error (cat "FFI error in " (cat ctx (cat ": unknown export-c option " (cat (str kw) " (expected :on-error <const-int>)"))))))
+       (error (cat "FFI error in " (cat ctx (cat ": unknown export-c option " (cat (str kw) " (expected :on-error <const-int|bool>)"))))))
       ((null (xa-ffi-on-error-ret-valid-p rty))
-       (error (cat "FFI error in " (cat ctx (cat ": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not " rty)))))
+       (error (cat "FFI error in " (cat ctx (cat ": :on-error is only allowed on integer/pointer/bool return types (i64, int, u64, i32, u32, c-ptr, bool), not " rty)))))
+      ((equal rty "bool") (xa-ffi-parse-bool-on-error val ctx))
       ((or (null (numberp val)) (f64p val))
        (error (cat "FFI error in " (cat ctx (cat ": :on-error value must be a compile-time integer literal, got " (str val))))))
       ((null (xa-ffi-on-error-in-range-p rty val))
        (error (cat "FFI error in " (cat ctx (cat ": :on-error value " (cat (str val) (cat " is out of range for return type " rty)))))))
       (t val))))
-;; Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
+;; Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int|bool>])` form.
 ;; When `strict-p` is non-nil (`--strict-c-abi`) and `:on-error` is omitted, uses the fail-closed default sentinel.
 (def xa-ffi-parse-export-opts (form strict-p)
   (let ((flen (if (pairp form) (xa-ffi-list-len form) -1)))
     (if (not (or (fx= flen 6) (fx= flen 8)))
-      (error "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])")
+      (error "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int|bool>])")
       (let* ((c-sym (nth 1 form))
              (afn-sym (nth 2 form))
              (raw-ps (nth 3 form))
@@ -59287,8 +59298,8 @@
            (res (xa-ffi-collect-cb-typedefs-params ps pfx cb-map cb-set idx lines-rev exports)))
       (xa-ffi-collect-cb-typedefs-decls (cdr decls) pfx (nth 0 res) (nth 1 res) (nth 2 res) (nth 3 res) exports))))
 ;; Format all `(export-c ...)` entries into C99 function prototype lines in O(N), using `cb-map`/`cb-set` for callback typedefs
-;; and annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()` when lifecycle exports are present.
-(def- xa-ffi-emit-exports-loop-cb-pfx (exps cb-map cb-set pfx has-life acc)
+;; and annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()` when `has-ret-note` is non-nil.
+(def- xa-ffi-emit-exports-loop-cb-pfx (exps cb-map cb-set pfx has-ret-note acc)
   (if (null exps)
     (string-join (reverse acc) "")
     (let* ((d (car exps))
@@ -59298,11 +59309,13 @@
            (on-err (xa-ffi-exp-on-error d))
            (ret-c (xa-ffi-type-to-c99 rty))
            (ps-c (xa-ffi-c99-params-loop-cb ps 0 (map) cb-map cb-set ""))
-           (note (if (or (equal on-err 0) (not has-life))
+           (note (if (or (equal on-err 0) (not has-ret-note))
                    ""
-                   (cat " /* returns " (cat (str on-err) (cat " on runtime/lifecycle error; inspect " (cat pfx "alien_last_error() */"))))))
+                   (cat " /* returns "
+                     (cat (if (equal rty "bool") "true" (str on-err))
+                       (cat " on runtime/lifecycle error; inspect " (cat pfx "alien_last_error() */"))))))
            (line (cat (xa-ffi-c99-decl ret-c csym) (cat "(" (cat ps-c (cat ");" (cat note "\n")))))))
-      (xa-ffi-emit-exports-loop-cb-pfx (cdr exps) cb-map cb-set pfx has-life (cons line acc)))))
+      (xa-ffi-emit-exports-loop-cb-pfx (cdr exps) cb-map cb-set pfx has-ret-note (cons line acc)))))
 ;; Concatenate a list of strings in order into a single string in O(N).
 (def xa-ffi-join-strs (xs acc) (if (equal acc "") (string-join xs "") (cat acc (string-join xs ""))))
 ;; Record public C export names and reject names that cannot be spelled unchanged in a portable header.
@@ -59333,6 +59346,16 @@
       (xa-ffi-pfx-decls pfx (cdr xs)
         (if (pairp x) (cons (cdr x) (cons pfx (cons (car x) acc))) (cons x acc))))))
 
+;; Return the Wasm32 option map stored in target descriptor slot 8, or nil for non-Wasm / minimal descriptors.
+(def- xa-ffi-tgt-wasm-wo (tgt-desc)
+  (if (and (pairp tgt-desc) (xa-tgt-wasm-p tgt-desc) (fx> (xa-ffi-list-len tgt-desc) 8))
+    (let ((wo (nth 8 tgt-desc))) (if (mapp wo) wo nil))
+    nil))
+;; Return true when `tgt-desc` is a Wasm32 target with option flag `k` enabled (e.g. "no-eh", "minimal-abi").
+(def- xa-ffi-tgt-wasm-opt-p (tgt-desc k)
+  (let ((wo (xa-ffi-tgt-wasm-wo tgt-desc)))
+    (and (not (null wo)) (not (null (get wo k))))))
+
 ;; Target-aware C99/C++-compatible header emitter with explicit `has-eb` and `has-life` toggles.
 (def xa-ffi-emit-header-for-tgt-fs (exports externs lib-pfx tgt-desc has-eb has-life)
   (let ((pfx (if (null lib-pfx) "" lib-pfx)))
@@ -59341,6 +59364,11 @@
       (let* ((guard (if (fx> (len pfx) 0)
                       (cat "ALIEN_FFI_HDR_" (cat (xa-ffi-hex-encode-loop pfx 0 (len pfx) nil) "_H"))
                       "ALIEN_FFI_EXPORTS_H"))
+             (min-abi-p (xa-ffi-tgt-wasm-opt-p tgt-desc "minimal-abi"))
+             (no-eh-p (or min-abi-p (xa-ffi-tgt-wasm-opt-p tgt-desc "no-eh")))
+             (eff-life (and has-life (not min-abi-p)))
+             (eff-eb (and has-eb eff-life))
+             (has-ret-note (and eff-life (not no-eh-p)))
              (hid-p (xa-tgt-hidden-p tgt-desc))
              (vis-push (if hid-p "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n" ""))
              (vis-pop (if hid-p "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n" ""))
@@ -59349,16 +59377,24 @@
              (cb-r2 (xa-ffi-collect-cb-typedefs-decls exports pfx (nth 0 cb-r1) (nth 1 cb-r1) (nth 2 cb-r1) (nth 3 cb-r1) export-names))
              (cb-map (nth 0 cb-r2)) (cb-set (nth 1 cb-r2)) (cb-lines (reverse (nth 3 cb-r2)))
              (cb-sec (if (null cb-lines) "" (cat "/* Callback function-pointer typedefs */\n" (cat (xa-ffi-join-strs cb-lines "") "\n"))))
-             (hdr (cat (if has-life
-                         (xa-ffi-pfx-decls pfx
-                           '("/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n *\n * Safety and ABI Contract (v1):\n * - c-str is param-only in v1 (disallowed as return values).\n"
-                             (" * - " . "alien_last_error() returns a thread-local NUL-terminated UTF-8\n *   error string (or NULL) valid until the next Alien call or thread\n *   detach on the same thread.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n * - The host must quiesce all concurrent calls into this library and\n *   detach or join all worker threads before calling\n")
-                             (" *   " . "alien_lib_shutdown() or dlclose().\n */\n")) nil)
-                         "/* Auto-generated by Alien (--emit-header --freestanding). Do not edit by hand.\n *\n * Safety and ABI Contract (freestanding zero-lifecycle leaf):\n * - Exports are directly callable with zero runtime or lifecycle init.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n */\n")
+             (hdr (cat (cond
+                         (min-abi-p
+                          "/* Auto-generated by Alien (--emit-header --wasm-minimal-abi). Do not edit by hand.\n *\n * Safety and ABI Contract (wasm32 minimal ABI):\n * - Exports strictly memory and user export-c functions (no alien_* lifecycle helpers).\n * - Uncaught runtime errors trap (unreachable) instead of returning :on-error sentinels.\n */\n")
+                         ((not eff-life)
+                          "/* Auto-generated by Alien (--emit-header --freestanding). Do not edit by hand.\n *\n * Safety and ABI Contract (freestanding zero-lifecycle leaf):\n * - Exports are directly callable with zero runtime or lifecycle init.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n */\n")
+                         (no-eh-p
+                          (xa-ffi-pfx-decls pfx
+                            '("/* Auto-generated by Alien (--emit-header --wasm-no-eh). Do not edit by hand.\n *\n * Safety and ABI Contract (v1, --wasm-no-eh):\n * - c-str is param-only in v1 (disallowed as return values).\n * - Uncaught runtime errors trap (unreachable) instead of returning :on-error sentinels.\n"
+                              (" * - " . "alien_last_error() returns a NUL-terminated UTF-8 error string\n *   (or NULL) when a diagnostic was recorded before a trap, valid until\n *   the next Alien call or reset.\n */\n")) nil))
+                         (t
+                          (xa-ffi-pfx-decls pfx
+                            '("/* Auto-generated by Alien (--emit-header). Do not edit by hand.\n *\n * Safety and ABI Contract (v1):\n * - c-str is param-only in v1 (disallowed as return values).\n"
+                              (" * - " . "alien_last_error() returns a thread-local NUL-terminated UTF-8\n *   error string (or NULL) valid until the next Alien call or thread\n *   detach on the same thread.\n * - Throwing C++ exceptions, calling longjmp(), or POSIX thread\n *   cancellation across active Alien frames is Undefined Behavior.\n * - The host must quiesce all concurrent calls into this library and\n *   detach or join all worker threads before calling\n")
+                              (" *   " . "alien_lib_shutdown() or dlclose().\n */\n")) nil)))
                     (cat "#ifndef " (cat guard (cat "\n#define " (cat guard "\n\n"))))))
              (incs "#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
-             (eb-reg (if has-eb (xa-ffi-emit-eb-registry-block) ""))
-             (eb-life (if has-eb
+             (eb-reg (if eff-eb (xa-ffi-emit-eb-registry-block) ""))
+             (eb-life (if eff-eb
                         (xa-ffi-pfx-decls pfx
                           '("/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n"
                             ("int32_t " . "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n")
@@ -59375,7 +59411,7 @@
                             ("int32_t " . "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n")
                             ("int32_t " . "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n")) nil)
                         "\n"))
-             (life (if has-life
+             (life (if eff-life
                      (cat (xa-ffi-pfx-decls pfx
                             '("/* Alien library lifecycle and error-reporting exports */\n"
                               ("uint32_t " . "alien_abi_version(void);\n")
@@ -59388,7 +59424,7 @@
                      ""))
              (body (if (null exports) ""
                      (cat "/* User-exported Alien functions (export-c) */\n"
-                       (cat (xa-ffi-emit-exports-loop-cb-pfx exports cb-map cb-set pfx has-life nil) "\n"))))
+                       (cat (xa-ffi-emit-exports-loop-cb-pfx exports cb-map cb-set pfx has-ret-note nil) "\n"))))
              (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
         (xa-ffi-join-strs (list hdr incs eb-reg cb-sec vis-push life body vis-pop ftr) "")))))
 ;; Target-aware C99/C++-compatible header emitter with explicit ext-bytes lifecycle toggle `has-eb`.
