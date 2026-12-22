@@ -2677,32 +2677,40 @@
         (if (and (not (null sk)) (not (null (get sk v))))
           m
           (put m v (fx+ 1 (let ((c (get m v))) (if (null c) 0 c)))))))))
-;; Accumulate effective (non-rskip) reload counts across `ks` of `across` (skipping cold blocks).
-(def- xa-be-wasm-eff-acnt (ks across rskip blks m)
+;; Accumulate `(non-cold . cold)` effective (non-rskip) reload counts across `ks` of `across`.
+(def- xa-be-wasm-eff-acnt (ks across rskip blks mh mc)
   (if (null ks)
-    m
+    (cons mh mc)
     (let* ((k (car ks))
            (bi (fx/ k 100000))
            (cold (and (fx>= bi 0) (fx< bi (xa-air-v-nblks blks))
-                      (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks bi)) "cold"))))
+                      (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blks bi)) "cold")))
+           (xs (get across k))
+           (sk (get rskip k)))
       (xa-be-wasm-eff-acnt (cdr ks) across rskip blks
-        (if cold m (xa-be-wasm-eff-acnt-names (get across k) (get rskip k) m))))))
-;; Choose exclusive shadow-slot-resident vals with `rskip`-adjusted reload counts, loop awareness, and compact stub sizing.
-(def- xa-be-wasm-slot-res-opt-loop (names slots mult acnt uses luses compact-p m)
+        (if cold mh (xa-be-wasm-eff-acnt-names xs sk mh))
+        (if cold (xa-be-wasm-eff-acnt-names xs sk mc) mc)))))
+;; Choose exclusive shadow-slot-resident vals with `rskip`-adjusted reload counts, loop-aware O(n) cold-spill residency, and compact stub sizing.
+(def- xa-be-wasm-slot-res-opt-loop (names slots mult acnt cacnt uses luses compact-p m)
   (if (null names)
     m
     (let* ((nm (car names))
            (sl (get slots nm))
            (s (let ((v (get acnt nm))) (if (null v) 0 v)))
+           (c (let ((v (get cacnt nm))) (if (null v) 0 v)))
            (u (let ((v (get uses nm))) (if (null v) 0 v)))
            (in-lp (not (null (get luses nm))))
-           (ok (and (fx= (get mult sl) 1) (fx>= s 1)
-                    (cond
-                      ((eq compact-p 'o2-cmp)
-                       (and (or (not in-lp) (fx<= u 4)) (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s)))))
-                      (compact-p (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s))))
-                      (t (and (or (not in-lp) (fx<= u 4)) (fx<= (fx* 3 u) (fx* 7 s))))))))
-      (xa-be-wasm-slot-res-opt-loop (cdr names) slots mult acnt uses luses compact-p
+           (ok-hot (and (fx>= s 1)
+                        (cond
+                          ((eq compact-p 'o2-cmp)
+                           (and (or (not in-lp) (fx<= u 4)) (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s)))))
+                          (compact-p (or (fx< sl 16) (fx<= (fx* 3 u) (fx* 7 s))))
+                          (t (and (or (not in-lp) (fx<= u 4)) (fx<= (fx* 3 u) (fx* 7 s)))))))
+           (ok-cold (if (and in-lp (or (not compact-p) (eq compact-p 'o2-cmp)))
+                      (and (fx>= c 6) (fx<= (fx* 4 u) c))
+                      (and (fx>= c 4) (fx<= (fx* 3 u) (fx* 2 c)))))
+           (ok (and (fx= (get mult sl) 1) (or ok-hot ok-cold))))
+      (xa-be-wasm-slot-res-opt-loop (cdr names) slots mult acnt cacnt uses luses compact-p
         (if ok (put m nm sl) m)))))
 ;; Build mode- and loop-aware exclusive slot-resident map (`val-name -> shadow slot index`).
 (def- xa-be-wasm-slot-res-map-opt (slots across rskip uses blks ilb compact-p)
@@ -2710,9 +2718,9 @@
     (if (null ks)
       (map)
       (let ((mult (xa-be-wasm-slot-mult ks slots (map)))
-            (acnt (xa-be-wasm-eff-acnt (map-keys across) across rskip blks (map)))
+            (ac (xa-be-wasm-eff-acnt (map-keys across) across rskip blks (map) (map)))
             (luses (if (or (null ilb) (fx= (map-len ilb) 0)) (map) (xa-be-wasm-loop-uses blks 0 (xa-air-v-nblks blks) ilb (map)))))
-        (xa-be-wasm-slot-res-opt-loop ks slots mult acnt uses luses compact-p (map))))))
+        (xa-be-wasm-slot-res-opt-loop ks slots mult (car ac) (cdr ac) uses luses compact-p (map))))))
 ;; Compact Wasm32 `rt_w1d_strbuf_push_i64` and `rt_fbip_strbuf_push_i64` (replaces 4 KiB unrolled SWAR8).
 (def xa-be-wasm-diet-strbuf-i64-routines ()
   '(

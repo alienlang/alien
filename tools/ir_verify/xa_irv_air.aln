@@ -964,7 +964,7 @@
     ("v.f16.widen" 2 2 nil) ("v.f16.narrow" 2 2 nil) ("l.f16.widen" 1 1 nil) ("l.f16.narrow" 1 1 nil)
     ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.umulhs" 3 3 nil) ("v.shr" 2 2 nil) ("v.shl" 2 2 nil) ("v.sar" 2 2 nil) ("v.shufb" 2 2 nil) ("v.unpcklq" 2 2 nil) ("v.broadcast" 1 2 nil) ("v.pack" 3 3 nil) ("v.packh" 3 3 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.select" 3 3 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
-    ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 -1 nil) ("call.ext.raw" 2 -1 nil)
+    ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 66 nil) ("call.ext.raw" 2 66 nil)
     ("jump" 1 -1 nil) ("br" 3 3 nil)
     ("switch" 2 -1 nil) ("ret" 0 -1 nil) ("tailcall" 1 -1 nil) ("tailcall.u" 1 -1 nil) ("tailcall.clo" 1 -1 nil)
     ("tailcall.rt" 1 -1 nil) ("trap" 1 -1 nil) ("unreachable" 0 0 nil))
