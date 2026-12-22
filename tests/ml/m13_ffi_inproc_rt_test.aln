@@ -94,13 +94,34 @@
      (car cands))
     (t (first-san-cc (cdr cands) tmp))))
 
-;; Prints every line of a captured output with a prefix, so failures keep their context.
+;; Formats one relayed child line; preserves leading "[SKIP]" with the job label placed after it
+;; so run_ml_tests.aln's trim+starts-with("[SKIP]") parent tally counts partial and full skips from both streams.
+(def- format-relay-line ((pfx str) (line str)) -> str
+  (let ((tr (s/trim line)))
+    (if (s/starts-with tr "[SKIP]")
+      (let ((tp (s/trim pfx))
+            (rest (substring tr 6 (len tr))))
+        (if (equal tp "") (cat "[SKIP]" rest) (cat "[SKIP] " tp rest)))
+      (cat pfx line))))
+
+;; Prints every line of a captured output with a prefix, preserving leading [SKIP] markers.
 (def- relay ((pfx str) (out str)) -> bool !io
   (relay-lines pfx (s/split-lines out)))
 
-;; Prints each line of lines with the prefix.
+;; Prints each line of lines with the prefix via format-relay-line.
 (def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+  (if (null lines) t (progn (print (format-relay-line pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Returns t when any line of out starts with "[SKIP]" after trimming.
+(def- has-skip-line ((out str)) -> bool
+  (has-skip-line-loop (s/split-lines out)))
+
+;; Tail-recursive line scanner for has-skip-line.
+(def- has-skip-line-loop ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (s/trim (car lines)) "[SKIP]") t)
+    (t (has-skip-line-loop (cdr lines)))))
 
 ;; Counts the lines of out that start with tag.
 (def- count-tag ((out str) (tag str)) -> i64
@@ -856,14 +877,69 @@ sys.exit(1 if fails else 0)
     (string-join (reverse acc) "\n\n")
     (forms-src (cdr forms) (cons (str (car forms)) acc))))
 
+;; Adds two #(fail full-skip partial-skip) result triples.
+(def- add-st-counts ((a (vec i64)) (b (vec i64))) -> (vec i64)
+  (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1)) (fx+ (at a 2) (at b 2))))
+
+;; Evaluates one completed self-test result (rc, out, err) against pass-tag and optional skip-tag,
+;; relaying both streams (keeping [SKIP] leading for run_ml_tests.aln's parent tally) and returning
+;; #(fail full-skip partial-skip).
+(def- report-selftest-result ((label str) (rc i64) (out str) (err str) (pass-tag str) (skip-tag str)) -> (vec i64) !io
+  (let* ((has-skip (or (has-skip-line out) (has-skip-line err)))
+         (full-skip (and (fx= rc 0) (fx> (len skip-tag) 0)
+                         (or (s/contains out skip-tag) (s/contains err skip-tag))))
+         (good (and (fx= rc 0) (s/contains out pass-tag))))
+    (relay (cat "  [" label "] ") out)
+    (if (fx> (len err) 0) (relay (cat "  [" label " stderr] ") err) nil)
+    (cond
+      (good
+       (print (cat (if has-skip "[PASS (partial skip)] " "[PASS] ") label " (rc " (str rc) ")"))
+       (vec 0 0 (if has-skip 1 0)))
+      (full-skip
+       (print (cat (if has-skip "[SKIP-FULL] " "[SKIP] ") label " (rc 0)"))
+       (vec 0 1 0))
+      (t
+       (print (cat "[FAIL] " label " (rc " (str rc) ")"))
+       (vec 1 0 0)))))
+
 ;; Runs one self-test binary (argv) under env and returns 1 unless it exits 0 printing pass-tag.
 (def- run-selftest-argv ((label str) (argv (list str)) (env (list (pair str str))) (pass-tag str)) -> i64 (!io !fs-ro !exec)
-  (let* ((r (sh/exec-timeout 1800 env argv ""))
-         (good (and (fx= (at r 0) 0) (s/contains (at r 1) pass-tag))))
-    (relay (cat "  [" label "] ") (at r 1))
-    (if good nil (relay (cat "  [" label " stderr] ") (at r 2)))
-    (print (cat (if good "[PASS] " "[FAIL] ") label " (rc " (str (at r 0)) ")"))
-    (if good 0 1)))
+  (let ((r (sh/exec-timeout 1800 env argv "")))
+    (at (report-selftest-result label (at r 0) (at r 1) (at r 2) pass-tag "") 0)))
+
+;; Evaluates ordered sh/run-parallel self-test results against #(label pass-tag skip-tag) metadata,
+;; accumulating #(fail full-skip partial-skip).
+(def- report-parallel-selftests ((meta (list (vec str))) (res (list (vec any))) (acc (vec i64))) -> (vec i64) !io
+  (if (null meta)
+    acc
+    (let* ((m (car meta)) (r (car res))
+           (c (report-selftest-result (at m 0) (at r 1) (at r 2) (at r 3) (at m 1) (at m 2))))
+      (report-parallel-selftests (cdr meta) (cdr res) (add-st-counts acc c)))))
+
+;; Converts job records #(label script env pass-tag skip-tag timeout-sec) into sh/run-parallel specs.
+(def- ffi-jobs->specs ((jobs (list (vec any)))) -> (list (vec any))
+  (if (null jobs)
+    nil
+    (let ((j (car jobs)))
+      (cons (vec (at j 0) (list "./build/alien-run" "--lib-dir" "lib" (at j 1)) (at j 2) nil (at j 5))
+            (ffi-jobs->specs (cdr jobs))))))
+
+;; Extracts #(label pass-tag skip-tag) metadata records from job records.
+(def- ffi-jobs->meta ((jobs (list (vec any)))) -> (list (vec str))
+  (if (null jobs)
+    nil
+    (let ((j (car jobs)))
+      (cons (vec (at j 0) (at j 3) (at j 4)) (ffi-jobs->meta (cdr jobs))))))
+
+;; Runs a batch of independent Pure-Alien FFI test jobs via bounded sh/run-parallel (up to 3 workers).
+;; Each entry is #(label script env pass-tag skip-tag timeout-sec); returns #(fail full-skip partial-skip).
+(def- run-parallel-ffi-jobs ((jobs (list (vec any)))) -> (vec i64) (!io !fs-ro !exec !actors !try)
+  (if (null jobs)
+    (vec 0 0 0)
+    (let* ((specs (ffi-jobs->specs jobs))
+           (meta (ffi-jobs->meta jobs))
+           (res (sh/run-parallel 3 specs)))
+      (report-parallel-selftests meta res (vec 0 0 0)))))
 
 ;; Runs one self-test binary under env and returns 1 on failure, relaying its output.
 (def- run-selftest ((label str) (exe str) (env (list (pair str str)))) -> i64 (!io !fs-ro !exec)
@@ -1076,43 +1152,47 @@ CUresult cuMemFreeHost(void *p) {
           (job "selftest TSan" san-cc (list "-O1" "-g" "-march=native")
                (append (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") leaves) l (sh/path-join tmp "selftest_tsan")))))
 
-;; Runs one Pure-Alien public FFI suite under ASan+UBSan+LSan (when san-cc is available) and Valgrind (when on PATH).
-(def- run-one-public-memcheck ((cc str) (san-cc str) (label str) (script str)
-                               (env-pfx str) (ok-tag str) (adir str) (vdir str) (has-noavx bool))
-    -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((arun (list "./build/alien-run" "--lib-dir" "lib" script))
-         (asan-bad
-           (if (equal san-cc "")
-             0
-             (run-selftest-argv (cat "Pure-Alien public FFI suite ASan+UBSan+LSan (" label ")")
-                                arun
-                                (list (cons "ALIEN_ML_RT_LIBDIR" adir)
-                                      (cons (cat env-pfx "_CC") san-cc)
-                                      (cons (cat env-pfx "_VALGRIND") "")
-                                      (cons (cat env-pfx "_CFLAGS") "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all")
-                                      (cons (cat env-pfx "_LDFLAGS") "-fsanitize=address,undefined")
-                                      (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
-                                      (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1"))
-                                ok-tag)))
-         (vg (sh/which "valgrind"))
-         (vg-bad
-           (if (null vg)
-             (progn (print (cat "[SKIP] Pure-Alien public FFI suite Valgrind (" label "): valgrind not found")) 0)
-             (run-selftest-argv (cat "Pure-Alien public FFI suite Valgrind (" label ")")
-                                arun
-                                (if has-noavx
-                                  (list (cons "ALIEN_ML_RT_LIBDIR" vdir)
-                                        (cons (cat env-pfx "_CC") cc)
-                                        (cons (cat env-pfx "_VALGRIND") "1"))
-                                  (list (cons "ALIEN_ML_RT_LIBDIR" "")
-                                        (cons (cat env-pfx "_CC") cc)
-                                        (cons (cat env-pfx "_VALGRIND") "1")))
-                                ok-tag))))
-    (fx+ asan-bad vg-bad)))
+;; Builds ASan+UBSan+LSan and Valgrind job specs for one Pure-Alien public FFI suite.
+(def- build-public-memcheck-jobs ((cc str) (san-cc str) (label str) (script str)
+                                  (env-pfx str) (ok-tag str) (skip-tag str)
+                                  (adir str) (vdir str) (has-noavx bool) (asan-cf str) (san-tmo str) (has-vg bool))
+    -> (list (vec any)) !io
+  (let* ((asan-j (if (equal san-cc "")
+                   nil
+                   (let* ((e0 (list (cons "ALIEN_ML_RT_LIBDIR" adir)
+                                    (cons (cat env-pfx "_CC") san-cc)
+                                    (cons (cat env-pfx "_VALGRIND") "")
+                                    (cons (cat env-pfx "_CFLAGS") asan-cf)
+                                    (cons (cat env-pfx "_LDFLAGS") "-fsanitize=address,undefined")
+                                    (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                                    (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+                          (e1 (if (fx> (len san-tmo) 0) (cons (cons (cat env-pfx "_TIMEOUT_SEC") san-tmo) e0) e0)))
+                     (list (vec (cat "Pure-Alien public FFI suite ASan+UBSan+LSan (" label ")")
+                                script e1 ok-tag skip-tag 1800)))))
+         (vg-j (if (not has-vg)
+                 (progn (print (cat "[SKIP] Pure-Alien public FFI suite Valgrind (" label "): valgrind not found")) nil)
+                 (let ((ve (if has-noavx
+                             (list (cons "ALIEN_ML_RT_LIBDIR" vdir)
+                                   (cons (cat env-pfx "_CC") cc)
+                                   (cons (cat env-pfx "_VALGRIND") "1"))
+                             (list (cons "ALIEN_ML_RT_LIBDIR" "")
+                                   (cons (cat env-pfx "_CC") cc)
+                                   (cons (cat env-pfx "_VALGRIND") "1")))))
+                   (list (vec (cat "Pure-Alien public FFI suite Valgrind (" label ")")
+                              script ve ok-tag skip-tag 1800))))))
+    (append asan-j vg-j)))
 
-;; Runs m17_ffi_rt_public and m18_ffi_rt_cpu_selftest under ASan+UBSan+LSan, TSan (for m18 async-ckpt teardown), and Valgrind.
-(def- run-public-memcheck ((tmp str) (cc str) (san-cc str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((adir (sh/path-join tmp "pub_asan_lib"))
+;; Runs m17_ffi_rt_public, m18_ffi_rt_cpu_selftest, and m19_w32b_bigo under ASan+UBSan+LSan, TSan (m18 + m19),
+;; and Valgrind via bounded sh/run-parallel (3 workers); returns #(fail full-skip partial-skip).
+(def- run-public-memcheck ((tmp str) (cc str) (san-cc str)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((um (sh/exec-cmd (list "uname" "-m") ""))
+         (is-x64 (and (fx= (at um 0) 0) (equal (s/trim (at um 1)) "x86_64")))
+         (base-asan-cf "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all")
+         (w32b-asan-cf (if is-x64 (cat "-march=native " base-asan-cf) base-asan-cf))
+         (w32b-tsan-cf (if is-x64
+                         "-O1 -g -march=native -fno-omit-frame-pointer -fsanitize=thread"
+                         "-O1 -g -fno-omit-frame-pointer -fsanitize=thread"))
+         (adir (sh/path-join tmp "pub_asan_lib"))
          (asan-stage-ok
            (if (equal san-cc "")
              t
@@ -1130,40 +1210,59 @@ CUresult cuMemFreeHost(void *p) {
                                            (sh/path-join tdir "libalien_ml_rt.so")) "") 0) 0))))
          (noavx (sh/path-join tmp "l_gcc_o2.so"))
          (has-noavx (sh/file-p noavx))
+         (has-vg (not (null (sh/which "valgrind"))))
          (vdir (sh/path-join tmp "pub_vg_lib"))
          (vg-stage-ok
-           (if (and (not (null (sh/which "valgrind"))) has-noavx)
+           (if (and has-vg has-noavx)
              (progn
                (sh/mkdir-p vdir)
                (fx= (at (sh/exec-cmd (list "cp" noavx (sh/path-join vdir "libalien_ml_rt.so")) "") 0) 0))
              t)))
     (cond
       ((not asan-stage-ok)
-       (print "[FAIL] stage ASan libalien_ml_rt.so for Pure-Alien public FFI suites") 1)
+       (print "[FAIL] stage ASan libalien_ml_rt.so for Pure-Alien public FFI suites") (vec 1 0 0))
       ((not tsan-stage-ok)
-       (print "[FAIL] stage TSan libalien_ml_rt.so for Pure-Alien public FFI suites") 1)
+       (print "[FAIL] stage TSan libalien_ml_rt.so for Pure-Alien public FFI suites") (vec 1 0 0))
       ((not vg-stage-ok)
-       (print "[FAIL] stage Valgrind libalien_ml_rt.so for Pure-Alien public FFI suites") 1)
+       (print "[FAIL] stage Valgrind libalien_ml_rt.so for Pure-Alien public FFI suites") (vec 1 0 0))
       (t
-       (let ((tsan-bad
-               (if (equal san-cc "")
-                 0
-                 (run-selftest-argv "Pure-Alien public FFI suite TSan (m18_ffi_rt_cpu_selftest)"
-                                    (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln")
-                                    (list (cons "ALIEN_ML_RT_LIBDIR" tdir)
-                                          (cons "RT_CPU_ST_CC" san-cc)
-                                          (cons "RT_CPU_ST_VALGRIND" "")
-                                          (cons "RT_CPU_ST_CFLAGS" "-O1 -g -fno-omit-frame-pointer -fsanitize=thread")
-                                          (cons "RT_CPU_ST_LDFLAGS" "-fsanitize=thread")
-                                          (cons "TSAN_OPTIONS" "halt_on_error=1"))
-                                    "[PASS] m18_ffi_rt_cpu_selftest:"))))
-         (fx+ tsan-bad
-              (fx+ (run-one-public-memcheck cc san-cc "m17_ffi_rt_public"
-                                            "tests/ml/m17_ffi_rt_public_ffi_test.aln"
-                                            "RT_PUBLIC" "[PASS] m17_ffi_rt_public:" adir vdir has-noavx)
-                   (run-one-public-memcheck cc san-cc "m18_ffi_rt_cpu_selftest"
-                                            "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
-                                            "RT_CPU_ST" "[PASS] m18_ffi_rt_cpu_selftest:" adir vdir has-noavx))))))))
+       (let* ((tsan-jobs
+                (if (equal san-cc "")
+                  nil
+                  (list
+                    (vec "Pure-Alien public FFI suite TSan (m18_ffi_rt_cpu_selftest)"
+                         "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
+                         (list (cons "ALIEN_ML_RT_LIBDIR" tdir)
+                               (cons "RT_CPU_ST_CC" san-cc)
+                               (cons "RT_CPU_ST_VALGRIND" "")
+                               (cons "RT_CPU_ST_CFLAGS" "-O1 -g -fno-omit-frame-pointer -fsanitize=thread")
+                               (cons "RT_CPU_ST_LDFLAGS" "-fsanitize=thread")
+                               (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                         "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" 1800)
+                    (vec "Pure-Alien public FFI suite TSan (m19_w32b_bigo)"
+                         "tests/ml/m19_w32b_bigo_ffi_test.aln"
+                         (list (cons "W32B_CC" san-cc)
+                               (cons "W32B_VALGRIND" "")
+                               (cons "W32B_TIMEOUT_SEC" "900")
+                               (cons "W32B_CFLAGS" w32b-tsan-cf)
+                               (cons "W32B_LDFLAGS" "-fsanitize=thread")
+                               (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                         "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" 1800))))
+              (j17 (build-public-memcheck-jobs cc san-cc "m17_ffi_rt_public"
+                                               "tests/ml/m17_ffi_rt_public_ffi_test.aln"
+                                               "RT_PUBLIC" "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:"
+                                               adir vdir has-noavx base-asan-cf "" has-vg))
+              (j18 (build-public-memcheck-jobs cc san-cc "m18_ffi_rt_cpu_selftest"
+                                               "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
+                                               "RT_CPU_ST" "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:"
+                                               adir vdir has-noavx base-asan-cf "" has-vg))
+              (j19 (build-public-memcheck-jobs cc san-cc "m19_w32b_bigo"
+                                               "tests/ml/m19_w32b_bigo_ffi_test.aln"
+                                               "W32B" "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:"
+                                               adir vdir has-noavx w32b-asan-cf "900" has-vg))
+              (vg-pre-skips (if has-vg 0 3)))
+         (add-st-counts (vec 0 vg-pre-skips 0)
+                        (run-parallel-ffi-jobs (append tsan-jobs (append j17 (append j18 j19))))))))))
 
 ;; Compiles the focused native FFI regression with the shared library built by this suite.
 (def- run-native-ffi-driver ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1233,9 +1332,37 @@ CUresult cuMemFreeHost(void *p) {
                     " via " py))
         (cons (if good 0 1) no-torch)))))
 
+;; Returns t when flag appears in argv.
+(def- argv-has ((argv (list str)) (flag str)) -> bool
+  (cond
+    ((null argv) nil)
+    ((equal (car argv) flag) t)
+    (t (argv-has (cdr argv) flag))))
+
+;; Fast read-only self-check of relay and report-selftest-result across PASS, partial SKIP (stdout+stderr),
+;; full SKIP, and FAIL so parent runners (run_ml_tests.aln) can regression-test leading [SKIP] tallying.
+(def- run-relay-self-check () -> any !io
+  (let ((c-pass (report-selftest-result "plain-job" 0 "[PASS] plain-ok" "" "[PASS] plain-ok" "[SKIP] plain:"))
+        (c-part (report-selftest-result "partial-job" 0
+                                        "[SKIP] q4-vnni: CPU lacks AVX-512 VNNI\n[PASS] m19_w32b_bigo:"
+                                        "[SKIP] bf16-prepack: CPU lacks AVX-512 BF16"
+                                        "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:"))
+        (c-full (report-selftest-result "full-skip-job" 0
+                                        "[SKIP] m19_w32b_bigo_ffi_test: timeout not found" ""
+                                        "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:"))
+        (c-fail (report-selftest-result "fail-job" 1 "boom-out" "boom-err"
+                                        "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:")))
+    (check "relay self-check plain PASS counts" (and (fx= (at c-pass 0) 0) (fx= (at c-pass 1) 0) (fx= (at c-pass 2) 0)))
+    (check "relay self-check partial SKIP counts" (and (fx= (at c-part 0) 0) (fx= (at c-part 1) 0) (fx= (at c-part 2) 1)))
+    (check "relay self-check full SKIP counts" (and (fx= (at c-full 0) 0) (fx= (at c-full 1) 1) (fx= (at c-full 2) 0)))
+    (check "relay self-check FAIL counts" (and (fx= (at c-fail 0) 1) (fx= (at c-fail 1) 0) (fx= (at c-fail 2) 0)))
+    (print "[PASS] m13_relay_self_check")))
+
 ;; Builds everything, runs the three gates, and fails on any mismatch, leak, or broken build.
 (def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !actors !try)
-  (let* ((_root (check "run from the repo root (ext/ml/alien_ml_rt_lib.c not found)" (sh/file-p "ext/ml/alien_ml_rt_lib.c")))
+  (if (argv-has (sys-argv) "--self-check-relay")
+    (run-relay-self-check)
+    (let* ((_root (check "run from the repo root (ext/ml/alien_ml_rt_lib.c not found)" (sh/file-p "ext/ml/alien_ml_rt_lib.c")))
          (_alien (check "build/alien not found (run make first)" (sh/file-p "build/alien")))
          (gcc (first-str (list (sh/which "gcc"))))
          (clang (first-str (list (sh/which "clang"))))
@@ -1286,24 +1413,33 @@ CUresult cuMemFreeHost(void *p) {
          (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0)) env-rt (ok "build daemon" (rt/rt-build-daemon "." nil))))
          (rt-abs (sh/abs-path rt-bin))
          (scale-env (sh/getenv "ALIEN_ML_FFI_BENCH_SCALE"))
-         (pub-bad (fx+ (fx+ (run-selftest-argv "Pure-Alien public FFI suite (m17_ffi_rt_public)"
-                                               (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/m17_ffi_rt_public_ffi_test.aln")
-                                               (list (cons "ALIEN_ML_RT_LIBDIR" tmp) (cons "RT_PUBLIC_CC" cc))
-                                               "[PASS] m17_ffi_rt_public:")
-                            (run-selftest-argv "Pure-Alien CPU selftest FFI suite (m18_ffi_rt_cpu_selftest)"
-                                               (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln")
-                                               (list (cons "ALIEN_ML_RT_LIBDIR" tmp) (cons "RT_CPU_ST_CC" cc))
-                                               "[PASS] m18_ffi_rt_cpu_selftest:"))
-                       (run-public-memcheck tmp cc san-cc)))
-         (drv-bad (fx+ pub-bad
+         (pub-res (add-st-counts
+                    (run-parallel-ffi-jobs
+                      (list
+                        (vec "Pure-Alien public FFI suite (m17_ffi_rt_public)"
+                             "tests/ml/m17_ffi_rt_public_ffi_test.aln"
+                             (list (cons "ALIEN_ML_RT_LIBDIR" tmp) (cons "RT_PUBLIC_CC" cc))
+                             "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:" 1800)
+                        (vec "Pure-Alien CPU selftest FFI suite (m18_ffi_rt_cpu_selftest)"
+                             "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
+                             (list (cons "ALIEN_ML_RT_LIBDIR" tmp) (cons "RT_CPU_ST_CC" cc))
+                             "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" 1800)
+                        (vec "Pure-Alien W32B Big-O & parity FFI suite (m19_w32b_bigo)"
+                             "tests/ml/m19_w32b_bigo_ffi_test.aln"
+                             (list (cons "W32B_CC" cc))
+                             "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" 1800)))
+                    (run-public-memcheck tmp cc san-cc)))
+         (drv-bad (fx+ (at pub-res 0)
                        (fx+ (run-native-ffi-driver tmp)
                             (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1")))))
          (py (run-bridge tmp lib))
          (total (fx+ st-bad (fx+ drv-bad (car py)))))
     (print (cat "[SUMMARY] builds ok, self-tests failed=" (str st-bad) ", driver failed=" (str drv-bad)
                 ", python failed=" (str (car py))
+                ", public-ffi full-skips=" (str (at pub-res 1))
+                ", partial-skips=" (str (at pub-res 2))
                 (if (equal san-cc "") ", SKIP sanitizers" "")
                 (if (cdr py) ", SKIP PyTorch (set ALIEN_ML_PYTHON to an interpreter with torch)" "")))
     (check (cat (str total) " gate(s) failed; artifacts kept in " tmp) (fx= total 0))
     (sh/rm-rf tmp)
-    (print "[PASS] m13_ffi_inproc_rt_test")))
+    (print "[PASS] m13_ffi_inproc_rt_test"))))
