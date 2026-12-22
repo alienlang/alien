@@ -577,9 +577,92 @@
                                (progn (print-err (cat "[FAIL] clang compile failed:\n" (at cc 2))) 1))))
                     (chk (fx= rc 0) "C11 am_native_service_val.h + -23 cap denial + AM_SLAB_FEED stress"))))))))))))
 
-;; Entrypoint executing device service wire corpus, C11 -23 denial, and AM_SLAB_FEED stress checks.
+;; C11 source exercising production AMTouchKitAdapter.h flat-JSON, vault (2048B limit), and notify parsers.
+(def- ios-flat-json-harness-src () -> str
+  (cat
+    "#include \"AMTouchKitAdapter.h\"\n"
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "static int run_flat(const char *s, const char *const *k, size_t nk, AmTkFlatJson *o) {\n"
+    "  return am_tk_parse_flat_json((const uint8_t *)s, strlen(s), k, nk, o);\n"
+    "}\n"
+    "static int run_vault(const char *s, AmTkFlatJson *o, int *op) {\n"
+    "  return am_tk_parse_vault_req((const uint8_t *)s, strlen(s), o, op);\n"
+    "}\n"
+    "static int run_notify(const char *s, AmTkFlatJson *o, int *d) {\n"
+    "  return am_tk_parse_notify_req((const uint8_t *)s, strlen(s), o, d);\n"
+    "}\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"IOS_FLAT_JSON FAIL %d\\n\", (k)); return (k); } } while (0)\n"
+    "int main(void) {\n"
+    "  const char *vkeys[3] = { \"op\", \"key\", \"val\" };\n"
+    "  AmTkFlatJson fj; int op = 0, dsec = -1;\n"
+    "  CHK(run_flat(\"{}\", vkeys, 3, &fj) == 1 && fj.mask == 0u, 1);\n"
+    "  CHK(run_flat(\"  { \\t\\r\\n }  \", vkeys, 3, &fj) == 1 && fj.mask == 0u, 2);\n"
+    "  CHK(run_flat(\"{} trailing\", vkeys, 3, &fj) == 0, 3);\n"
+    "  CHK(run_vault(\"{\\\"o\\\\u0070\\\":\\\"set\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"ok\\\"}\", &fj, &op) == 1 && op == 1 && strcmp((char *)fj.vals[0], \"set\") == 0, 4);\n"
+    "  CHK(run_flat(\"{\\\"op\\\":\\\"set\\\",\\\"o\\\\u0070\\\":\\\"set\\\"}\", vkeys, 3, &fj) == 0, 5);\n"
+    "  CHK(run_vault(\"{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"hi\\\\uD83D\\\\uDE00\\\"}\", &fj, &op) == 1 && fj.lens[2] == 6 && fj.vals[2][2] == 0xF0u && fj.vals[2][5] == 0x80u, 6);\n"
+    "  CHK(run_flat(\"{\\\"op\\\":\\\"\\\\uD800\\\"}\", vkeys, 3, &fj) == 0, 7);\n"
+    "  CHK(run_flat(\"{\\\"op\\\":\\\"\\\\uDC00\\\"}\", vkeys, 3, &fj) == 0, 8);\n"
+    "  CHK(run_flat(\"{\\\"op\\\":\\\"\\\\uD800\\\\u0041\\\"}\", vkeys, 3, &fj) == 0, 9);\n"
+    "  CHK(run_flat(\"{\\\"op\\\":\\\"\\\\u0000\\\"}\", vkeys, 3, &fj) == 0, 10);\n"
+    "  CHK(run_flat(\"{\\\"unknown\\\":\\\"x\\\"}\", vkeys, 3, &fj) == 0, 11);\n"
+    "  CHK(run_flat(\"{\\\"op\\\":1}\", vkeys, 3, &fj) == 0, 12);\n"
+    "  const char *pfx = \"{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"\";\n"
+    "  size_t plen = strlen(pfx);\n"
+    "  char *big = (char *)malloc(2200);\n"
+    "  CHK(big != NULL, 13);\n"
+    "  memcpy(big, pfx, plen);\n"
+    "  memset(big + plen, 'a', 2048); memcpy(big + plen + 2048, \"\\\"}\", 3);\n"
+    "  CHK(run_vault(big, &fj, &op) == 1 && op == 1 && fj.lens[2] == 2048u, 14);\n"
+    "  memset(big + plen, 'a', 2049); memcpy(big + plen + 2049, \"\\\"}\", 3);\n"
+    "  CHK(run_vault(big, &fj, &op) == 0 && run_flat(big, vkeys, 3, &fj) == 1 && fj.lens[2] == 2049u, 15);\n"
+    "  memset(big + plen, 'a', 2056); memcpy(big + plen + 2056, \"\\\"}\", 3);\n"
+    "  fj.vals[3][0] = 0x5Au;\n"
+    "  CHK(run_vault(big, &fj, &op) == 0 && run_flat(big, vkeys, 3, &fj) == 1 && fj.lens[2] == 2056u && fj.vals[2][2056] == 0u && fj.vals[3][0] == 0x5Au, 16);\n"
+    "  memset(big + plen, 'a', 2057); memcpy(big + plen + 2057, \"\\\"}\", 3);\n"
+    "  CHK(run_flat(big, vkeys, 3, &fj) == 0 && run_vault(big, &fj, &op) == 0, 17);\n"
+    "  free(big);\n"
+    "  CHK(run_vault(\"{\\\"op\\\":\\\"set\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"\\\"}\", &fj, &op) == 0, 18);\n"
+    "  CHK(run_vault(\"{\\\"op\\\":\\\"exists\\\",\\\"key\\\":\\\"a.b_c-1\\\"}\", &fj, &op) == 1 && op == 2, 19);\n"
+    "  CHK(run_vault(\"{\\\"op\\\":\\\"exists\\\",\\\"key\\\":\\\"k1\\\",\\\"val\\\":\\\"x\\\"}\", &fj, &op) == 0, 20);\n"
+    "  CHK(run_vault(\"{\\\"op\\\":\\\"delete\\\",\\\"key\\\":\\\"k1\\\"}\", &fj, &op) == 1 && op == 3, 21);\n"
+    "  CHK(run_vault(\"{\\\"op\\\":\\\"delete\\\",\\\"key\\\":\\\"bad/key\\\"}\", &fj, &op) == 0, 22);\n"
+    "  CHK(run_notify(\"{\\\"title\\\":\\\"Hi\\\",\\\"body\\\":\\\"L1\\\\nL2\\\",\\\"delay_s\\\":\\\"60\\\"}\", &fj, &dsec) == 1 && dsec == 60, 23);\n"
+    "  CHK(run_notify(\"{\\\"title\\\":\\\"Hi\\\",\\\"body\\\":\\\"Ok\\\"}\", &fj, &dsec) == 1 && dsec == 0, 24);\n"
+    "  CHK(run_notify(\"{\\\"title\\\":\\\"Hi\\\\nBad\\\",\\\"body\\\":\\\"Ok\\\"}\", &fj, &dsec) == 0, 25);\n"
+    "  CHK(run_notify(\"{\\\"title\\\":\\\"Hi\\\",\\\"body\\\":\\\"Ok\\\",\\\"delay_s\\\":\\\"01\\\"}\", &fj, &dsec) == 0, 26);\n"
+    "  CHK(run_notify(\"{\\\"title\\\":\\\"Hi\\\",\\\"body\\\":\\\"Ok\\\",\\\"delay_s\\\":\\\"86401\\\"}\", &fj, &dsec) == 0, 27);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Verify production AMTouchKitAdapter.h flat-JSON/vault/notify helpers against am_native_service_val.h in C11.
+(def- test-ios-adapter-flat-json () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((hdr (read-file "ext/touch_kit/ios/AMTouchKitAdapter.h"))
+         (f-hdr (chk (and (s/contains hdr "am_nsv_decode_str")
+                          (s/contains hdr "am_nsv_ws")
+                          (s/contains hdr "am_tk_parse_vault_req")
+                          (s/contains hdr "tkJsonDict"))
+                     "AMTouchKitAdapter.h delegates flat-JSON to am_native_service_val.h"))
+         (cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+    (if (null cc)
+      (progn (print "[SKIP] C11 AMTouchKitAdapter flat-JSON harness: no C compiler found") f-hdr)
+      (fx+ f-hdr
+           (sh/with-temp-dir "tk-ios-flat-json"
+             (lambda ((dir str)) -> i64
+               (let* ((csrc (cat dir "/ios_flat_json.c"))
+                      (bin (cat dir "/ios_flat_json"))
+                      (_ (write-file csrc (ios-flat-json-harness-src)))
+                      (cr (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                             "-Iext/touch_kit/ios" "-Iext/touch/ios" "-Iext/touch/core"
+                                             csrc "-o" bin) ""))
+                      (er (if (fx= (at cr 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cr 2)))))
+                 (chk (fx= (at er 0) 0)
+                      (cat "C11 AMTouchKitAdapter flat-JSON harness failed:\n" (at er 1) (at er 2))))))))))
+
+;; Entrypoint executing device service wire corpus, iOS flat-JSON harness, C11 -23 denial, and AM_SLAB_FEED stress checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((fails (fx+ (test-pure-device-corpus) (test-c11-runtime-and-stress))))
+  (let ((fails (fx+ (test-pure-device-corpus)
+                    (fx+ (test-ios-adapter-flat-json) (test-c11-runtime-and-stress)))))
     (if (fx= fails 0)
-      (progn (print "[PASS] test_device_caps (am_native_service_val.h + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
+      (progn (print "[PASS] test_device_caps (am_native_service_val.h + iOS flat-JSON + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
       (progn (print-err (cat "[FAIL] test_device_caps: " (str fails) " failures")) 1))))
