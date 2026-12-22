@@ -10,6 +10,8 @@
 (import parquet_write :as pw)
 (import parquet_dump :as pd)
 (import thrift_compact :as tc)
+(import snappy :as sn)
+(import lz4 :as lz4)
 (import result :as r)
 
 ;; Reads a fixture both ways and compares each dump with the expected text.
@@ -615,6 +617,131 @@
                   (_ nil))))
     (and v2-ok zstd-ok sn-ok pl-ok)))
 
+;; Wraps a payload whose bytes [8..40) repeat [0..8) in a real RFC 8878 Compressed Zstd block (Block_Type = 2,
+;; Raw_Literals_Block + 1 RLE-mode sequence with rep3=8, ML=32) exercising choose-lbase & dctx literal workspace.
+(def- zstd-comp-frame ((body str)) -> str
+  (let* ((n (len body))
+         (lits (cat (sub body 0 8) (sub body 40 n)))
+         (k (len lits))
+         (lhdr (bytes-concat (list (bytes-byte (fxor 12 (fxshl (fxand k 15) 4)))
+                                   (bytes-byte (fxand (fxshr k 4) 255))
+                                   (bytes-byte (fxand (fxshr k 12) 255)))))
+         (seq-sec (bytes-concat (list (bytes-byte 1) (bytes-byte 84) (bytes-byte 8)
+                                      (bytes-byte 1) (bytes-byte 29) (bytes-byte 3))))
+         (blk (bytes-concat (list lhdr lits seq-sec)))
+         (bh (fxor 5 (fxshl (len blk) 3))))
+    (bytes-concat (list (bytes-u32 4247762216) (bytes-byte 160) (bytes-u32 n)
+                        (bytes-byte (fxand bh 255)) (bytes-byte (fxand (fxshr bh 8) 255))
+                        (bytes-byte (fxand (fxshr bh 16) 255)) blk))))
+
+;; Compresses page body with codec 1 (Snappy), 6 (Zstd Compressed block), or 7 (LZ4_RAW).
+(def- mc-pack ((body str) (codec i64)) -> str
+  (case codec
+    ((1) (match (sn/compress body) ((r/Ok z) z) (_ "")))
+    ((6) (zstd-comp-frame body))
+    ((7) (match (lz4/block-compress body) ((r/Ok z) z) (_ "")))
+    (else body)))
+
+;; Expected INT32 at row i (rows 2..9 repeat rows 0..1 so bytes [8..40) repeat [0..8) for Zstd match compression).
+(def- mc-i32-val ((base i64) (i i64)) -> i64
+  (let ((idx (if (and (fx>= i 2) (fx< i 10)) (fxand i 1) i)))
+    (fx+ base (fx* idx 7))))
+
+;; Expected DOUBLE at row i (rows 1..4 repeat row 0 so bytes [8..40) repeat [0..8) for Zstd match compression).
+(def- mc-f64-val ((base i64) (i i64)) -> f64
+  (let ((idx (if (and (fx>= i 1) (fx< i 5)) 0 i)))
+    (f64+ (f64 (fx+ base idx)) 0.25)))
+
+;; Packs n INT32 values into a little-endian PLAIN page body.
+(def- mc-i32-body ((sb !strbuf) (i i64) (n i64) (base i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mc-i32-body (strbuf-push-u32! sb (mc-i32-val base i)) (fx+ i 1) n base)))
+
+;; Packs n DOUBLE values into a little-endian PLAIN page body.
+(def- mc-f64-body ((sb !strbuf) (i i64) (n i64) (base i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mc-f64-body (strbuf-push-u64! sb (f64->bits (mc-f64-val base i))) (fx+ i 1) n base)))
+
+;; Builds one V1 DATA_PAGE chunk and its ColumnChunk Thrift metadata at file offset off.
+(def- mc-chunk ((phys i64) (name str) (codec i64) (n i64) (body str) (off i64)) -> (pair str tc/Compact)
+  (let* ((z (mc-pack body codec))
+         (dph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 n)) 2 (tc/Number 5 0)) 3 (tc/Number 5 3)) 4 (tc/Number 5 3))))
+         (h (match (tc/encode (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 (len body)))
+                                                   3 (tc/Number 5 (len z))) 5 dph)))
+              ((r/Ok s) s) (_ "")))
+         (raw (cat h z))
+         (cm (tc/Fields (put (put (put (put (put (put (put (put (map)
+                                                                1 (tc/Number 5 phys))
+                                                           2 (tc/Seq 9 5 (list (tc/Number 5 0) (tc/Number 5 3))))
+                                                      3 (tc/Seq 9 8 (list (tc/Binary name))))
+                                                 4 (tc/Number 5 codec))
+                                            5 (tc/Number 6 n))
+                                       6 (tc/Number 6 (fx+ (len h) (len body))))
+                                  7 (tc/Number 6 (len raw)))
+                             9 (tc/Number 6 off)))))
+    (cons raw (tc/Fields (put (put (map) 2 (tc/Number 6 off)) 3 cm)))))
+
+;; Builds one mixed-codec row group with required INT32 ("k") and DOUBLE ("v") columns.
+(def- mc-group ((codec i64) (n i64) (base i64) (off i64)) -> (pair str tc/Compact)
+  (let* ((c0 (mc-chunk 1 "k" codec n (mc-i32-body (strbuf-new (fx* n 4)) 0 n base) off))
+         (b0 (car c0))
+         (c1 (mc-chunk 5 "v" codec n (mc-f64-body (strbuf-new (fx* n 8)) 0 n base) (fx+ off (len b0))))
+         (raw (cat b0 (car c1)))
+         (rg (tc/Fields (put (put (put (put (put (map)
+                                                 1 (tc/Seq 9 12 (list (cdr c0) (cdr c1))))
+                                            2 (tc/Number 6 (fx* n 12)))
+                                       3 (tc/Number 6 n))
+                                  5 (tc/Number 6 off))
+                             6 (tc/Number 6 (len raw))))))
+    (cons raw rg)))
+
+;; Verifies every INT32 and DOUBLE value of batch b against expected (n, base).
+(def- mc-batch-ok? ((b pq/Batch) (n i64) (base i64) (i i64)) -> bool
+  (let ((cs (pq/batch-columns b)))
+    (if (fx>= i n) (fx= (pq/batch-rows b) n)
+      (and (= (pq/column-int (at cs 0) i) (mc-i32-val base i))
+           (f64= (pq/column-float (at cs 1) i) (mc-f64-val base i))
+           (mc-batch-ok? b n base (fx+ i 1))))))
+
+;; Regression (Sol L2/L1): 4-row-group mixed-codec (Snappy -> Zstd -> LZ4_RAW -> Zstd) file sharing one read-all-sc
+;; scratch !u8-vec across codec transitions, reuse (LZ4 1100 rows -> Zstd INT32 1000 rows), and growth (DOUBLE).
+(def- mixed-codec-scratch-reuse-ok? () -> bool
+  (let* ((g0 (mc-group 1 50 10 4))
+         (o1 (fx+ 4 (len (car g0))))
+         (g1 (mc-group 6 50 200 o1))
+         (o2 (fx+ o1 (len (car g1))))
+         (g2 (mc-group 7 1100 500 o2))
+         (o3 (fx+ o2 (len (car g2))))
+         (g3 (mc-group 6 1000 3000 o3))
+         (root (tc/Fields (put (put (map) 4 (tc/Binary "schema")) 5 (tc/Number 5 2))))
+         (s0 (tc/Fields (put (put (put (map) 1 (tc/Number 5 1)) 3 (tc/Number 5 0)) 4 (tc/Binary "k"))))
+         (s1 (tc/Fields (put (put (put (map) 1 (tc/Number 5 5)) 3 (tc/Number 5 0)) 4 (tc/Binary "v"))))
+         (fmd (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 1))
+                                        2 (tc/Seq 9 12 (list root s0 s1)))
+                                   3 (tc/Number 6 2200))
+                              4 (tc/Seq 9 12 (list (cdr g0) (cdr g1) (cdr g2) (cdr g3))))))
+         (foot (match (tc/encode fmd) ((r/Ok s) s) (_ "")))
+         (file (bytes-concat (list "PAR1" (car g0) (car g1) (car g2) (car g3) foot (bytes-u32 (len foot)) "PAR1"))))
+    (match (pq/open file)
+      ((r/Err _) nil)
+      ((r/Ok f)
+       (and (match (pq/read f)
+              ((r/Ok bs)
+               (and (fx= (length bs) 4)
+                    (mc-batch-ok? (nth 0 bs) 50 10 0)
+                    (mc-batch-ok? (nth 1 bs) 50 200 0)
+                    (mc-batch-ok? (nth 2 bs) 1100 500 0)
+                    (mc-batch-ok? (nth 3 bs) 1000 3000 0)))
+              (_ nil))
+            (match (pq/read-parallel f nil nil (pq/default-limits))
+              ((r/Ok bs)
+               (and (fx= (length bs) 4)
+                    (mc-batch-ok? (nth 0 bs) 50 10 0)
+                    (mc-batch-ok? (nth 1 bs) 50 200 0)
+                    (mc-batch-ok? (nth 2 bs) 1100 500 0)
+                    (mc-batch-ok? (nth 3 bs) 1000 3000 0)))
+              (_ nil)))))))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -648,4 +775,5 @@
       ((not (lz4-raw-ratio-and-bomb-ok?)) "FAIL: LZ4_RAW high-ratio round trip and 255x bomb guard")
       ((not (hadoop-lz4-empty-and-hybrid-enc-ok?)) "FAIL: Hadoop LZ4 0-row empty page and hybrid-encode unaligned runs")
       ((not (fast-plain-v2-uncomp-and-zstd-ok?)) "FAIL: scan-plain-plan V2 is_compressed=false and ZSTD/Snappy/Plain")
+      ((not (mixed-codec-scratch-reuse-ok?)) "FAIL: mixed-codec Snappy->Zstd->LZ4_RAW->Zstd scratch reuse")
       (t "ALL_TESTS_PASSED"))))
