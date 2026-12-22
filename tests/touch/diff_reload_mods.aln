@@ -1,0 +1,416 @@
+;;; tests/touch/diff_reload_mods.aln -- Dev-only schema descriptors, AMBC module
+;;; builders, and AppSnapshot rollback helpers for test_diff_reload_fuzz.aln.
+
+(module diff_reload_mods
+  (import touch_ffi_core :as fc)
+  (import touch_bc_builder :as bc)
+  (import diff_reload_common :as dr)
+  (export
+    desc-v2-s desc-v3-s desc-theme2 desc-theme3 desc-theme1 desc-theme2r desc-theme-ty
+    desc-wrap-vec-theme2 desc-wrap-vec-theme3 desc-adt-st-a desc-adt-st-b
+    desc-rec-v1 desc-rec-v2 desc-mut-adt-v2 desc-mut-adt-wide-v2 desc-adt-struct-v2
+    build-v2-schema build-v3-migrating build-v1-trap-view
+    build-theme-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod build-ret-ambc
+    snap-take snap-assert-unchanged snap-free check-struct-i59-str
+    amdp-hdr-init! amdp-append-fn)
+
+  ;; AMSD v1 schema descriptors mirrored verbatim from test_diff_reload_fuzz.c.
+  (def desc-v2-s () -> (list i64)
+    (list 1 0 6 2 0 83 50 2 0 1 0 110 2 3 0 116 97 103 3 8 0 0))
+  (def desc-v3-s () -> (list i64)
+    (list 1 0 6 2 0 83 51 2 0 1 0 110 2 3 0 104 101 120 3 8 0 0))
+  (def desc-theme2 () -> (list i64)
+    (list 1 0 6 5 0 84 104 101 109 101 2 0 2 0 98 103 2 2 0 102 103 2 8 0 0))
+  (def desc-theme3 () -> (list i64)
+    (list 1 0 6 5 0 84 104 101 109 101 3 0 2 0 98 103 2 2 0 102 103 2
+          6 0 97 99 99 101 110 116 2 8 0 0))
+  (def desc-theme1 () -> (list i64)
+    (list 1 0 6 5 0 84 104 101 109 101 1 0 2 0 98 103 2 8 0 0))
+  (def desc-theme2r () -> (list i64)
+    (list 1 0 6 5 0 84 104 101 109 101 2 0 2 0 102 103 2 2 0 98 103 2 8 0 0))
+  (def desc-theme-ty () -> (list i64)
+    (list 1 0 6 5 0 84 104 101 109 101 2 0 2 0 98 103 2 2 0 102 103 3 8 0 0))
+  (def desc-wrap-vec-theme2 () -> (list i64)
+    (list 2 0 6 5 0 84 104 101 109 101 2 0 2 0 98 103 2 2 0 102 103 2
+          6 4 0 87 114 97 112 1 0 5 0 105 116 101 109 115 5 8 0 0 8 1 0))
+  (def desc-wrap-vec-theme3 () -> (list i64)
+    (list 2 0 6 5 0 84 104 101 109 101 3 0 2 0 98 103 2 2 0 102 103 2
+          6 0 97 99 99 101 110 116 2
+          6 4 0 87 114 97 112 1 0 5 0 105 116 101 109 115 5 8 0 0 8 1 0))
+  (def desc-adt-st-a () -> (list i64)
+    (list 1 0 7 2 0 83 116 3 0 6 0 79 110 108 105 110 101 0 0
+          7 0 79 102 102 108 105 110 101 0 0 4 0 65 119 97 121 0 0 8 0 0))
+  (def desc-adt-st-b () -> (list i64)
+    (list 1 0 7 2 0 83 116 2 0 6 0 79 110 108 105 110 101 0 0
+          7 0 79 102 102 108 105 110 101 0 0 8 0 0))
+  (def desc-rec-v1 () -> (list i64)
+    (list 1 0 6 1 0 83 2 0 5 0 99 111 117 110 116 2 5 0 105 116 101 109 115 5 2 8 0 0))
+  (def desc-rec-v2 () -> (list i64)
+    (list 2 0 7 4 0 69 120 112 114 2 0 3 0 65 100 100 2 0 8 0 0 8 0 0
+          3 0 76 105 116 1 0 2 6 1 0 83 2 0 5 0 99 111 117 110 116 2
+          5 0 105 116 101 109 115 5 8 0 0 8 1 0))
+  (def desc-mut-adt-v2 () -> (list i64)
+    (list 3 0 7 1 0 65 2 0 2 0 65 49 1 0 8 1 0 2 0 65 50 1 0 2
+          7 1 0 66 1 0 2 0 66 49 1 0 8 0 0
+          6 1 0 83 2 0 5 0 99 111 117 110 116 2 5 0 105 116 101 109 115 5 8 0 0 8 2 0))
+  (def desc-mut-adt-wide-v2 () -> (list i64)
+    (list 3 0 7 1 0 65 2 0 2 0 65 49 1 0 8 1 0 2 0 65 50 2 0 2 2
+          7 1 0 66 1 0 2 0 66 49 1 0 8 0 0
+          6 1 0 83 2 0 5 0 99 111 117 110 116 2 5 0 105 116 101 109 115 5 8 0 0 8 2 0))
+  (def desc-adt-struct-v2 () -> (list i64)
+    (list 3 0 7 4 0 78 111 100 101 2 0 6 0 66 114 97 110 99 104 1 0 8 1 0
+          4 0 76 101 97 102 2 0 2 2
+          6 5 0 67 104 105 108 100 2 0 4 0 110 111 100 101 8 0 0 1 0 119 2
+          6 1 0 83 2 0 5 0 99 111 117 110 116 2 5 0 105 116 101 109 115 5 8 0 0 8 2 0))
+
+  ;; Emit a deliberate trap body: mode 1=div0, 2=infinite loop fuel, else bad return value.
+  (def- emit-trap-body! ((f (pair int i64)) (mode i64) (bad-ret i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx= mode 1) (bc/bc-ld! f 2 1) (bc/bc-ld! f 3 0) (bc/bc-op3! f 9 4 2 3) (bc/bc-ret! f 4))
+      ((fx= mode 2) (bc/bc-ld! f 0 0) (bc/bc-emit! f (bc/enc-ad-s16 21 0 -1)) (bc/bc-ret! f 0))
+      (t (bc/bc-ld! f 2 bad-ret) (bc/bc-ret! f 2))))
+
+  ;; Build V2 struct S2{n, tag} AMBC module with optional init trap mode.
+  (def build-v2-schema ((init-n i64) (init-tag str) (bg i64) (label str) (trap-mode i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new))
+          (tag-s2 (fc/struct-tag 1 0)))
+      (bc/bc-desc-list! b (desc-v2-s))
+      (let ((f (bc/bc-fn b 0 8 0)))
+        (if (not (fx= trap-mode 0))
+          (emit-trap-body! f trap-mode 999)
+          (progn
+            (bc/bc-ld! f 1 tag-s2) (bc/bc-ld! f 2 init-n) (bc/bc-lds! f 3 init-tag)
+            (bc/bc-emit! f (bc/enc-abc 32 0 1 2)) (bc/bc-ret! f 0))))
+      (let ((u (bc/bc-fn b 2 16 1)))
+        (bc/bc-sget! u 2 1 1) (bc/bc-ld! u 3 1) (bc/bc-op3! u 17 4 2 3)
+        (let ((j-other (bc/bc-jif! u 4)))
+          (bc/bc-sget! u 6 0 0) (bc/bc-ld! u 7 1) (bc/bc-op3! u 6 9 6 7)
+          (bc/bc-sget! u 10 0 1) (bc/bc-ld! u 8 tag-s2) (bc/bc-emit! u (bc/enc-abc 32 5 8 2))
+          (bc/bc-nil! u 6) (bc/bc-cons! u 11 5) (bc/bc-ret! u 11)
+          (bc/bc-here! u j-other)
+          (bc/bc-mov! u 5 0) (bc/bc-nil! u 6) (bc/bc-cons! u 11 5) (bc/bc-ret! u 11)))
+      (let ((v (bc/bc-fn b 1 40 2)))
+        (bc/bc-pair-is! v 20 24 100 label) (bc/bc-mkvec! v 12 20 1)
+        (bc/bc-ld! v 10 4) (bc/bc-ld! v 11 201) (bc/bc-vnode! v 30 10 3)
+        (bc/bc-pair-ii! v 20 24 2 1) (bc/bc-mkvec! v 13 20 1)
+        (bc/bc-ld! v 10 5) (bc/bc-ld! v 11 202) (bc/bc-nil! v 12) (bc/bc-vnode! v 31 10 4)
+        (bc/bc-mkvec! v 14 30 2) (bc/bc-pair-ii! v 20 24 1 bg) (bc/bc-mkvec! v 12 20 1)
+        (bc/bc-nil! v 13) (bc/bc-ld! v 10 1) (bc/bc-ld! v 11 200) (bc/bc-vnode! v 35 10 5) (bc/bc-ret! v 35))
+      (let ((out (bc/bc-build b)))
+        (bc/bc-free b)
+        out)))
+
+  ;; Build V3 struct S3{n, hex} module with explicit migrate() or trap mode.
+  (def build-v3-migrating ((migrate-mode i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new))
+          (tag-s3 (fc/struct-tag 1 0)))
+      (bc/bc-desc-list! b (desc-v3-s))
+      (let ((f (bc/bc-fn b 0 8 0)))
+        (bc/bc-ld! f 1 tag-s3) (bc/bc-ld! f 2 0) (bc/bc-lds! f 3 "init")
+        (bc/bc-emit! f (bc/enc-abc 32 0 1 2)) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 16 1))
+      (let ((v (bc/bc-fn b 1 32 2)))
+        (bc/bc-ld! v 10 0) (bc/bc-ld! v 11 300) (bc/bc-nil! v 12)
+        (bc/bc-pair-ii! v 14 16 2 1) (bc/bc-mkvec! v 13 14 1) (bc/bc-vnode! v 15 10 4) (bc/bc-ret! v 15))
+      (let ((m (bc/bc-fn b 2 16 3)))
+        (if (not (fx= migrate-mode 0))
+          (emit-trap-body! m migrate-mode 777)
+          (progn
+            (bc/bc-sget! m 2 0 1) (bc/bc-ld! m 3 0) (bc/bc-op3! m 29 4 2 3)
+            (bc/bc-prim! m 5 4 2) (bc/bc-sget! m 6 5 0) (bc/bc-ld! m 7 10)
+            (bc/bc-op3! m 8 9 6 7) (bc/bc-ld! m 8 tag-s3) (bc/bc-mov! m 10 1)
+            (bc/bc-emit! m (bc/enc-abc 32 11 8 2)) (bc/bc-ret! m 11))))
+      (let ((out (bc/bc-build b)))
+        (bc/bc-free b)
+        out)))
+
+  ;; Build V1 module whose view() or render_row() traps (kinds 1..7).
+  (def build-v1-trap-view ((tk i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b (dr/desc-v1-i59))
+      (let ((f (bc/bc-fn b 0 2 0))) (bc/bc-ld! f 0 0) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (let ((v (bc/bc-fn b 1 64 2)))
+        (cond
+          ((fx= tk 1) (bc/bc-ld! v 1 7) (bc/bc-ld! v 2 0) (bc/bc-op3! v 9 3 1 2) (bc/bc-ret! v 3))
+          ((fx= tk 2) (bc/bc-emit! v (bc/enc-ad-s16 21 0 -1)) (bc/bc-ret! v 0))
+          ((fx= tk 3)
+           (bc/bc-emit! v (bc/enc-call 23 1 0 (bc/bc-fn-idx v)))
+           (bc/bc-op3! v 6 2 1 0) (bc/bc-ret! v 2))
+          ((fx= tk 4)
+           (bc/bc-ld! v 1 288230376151711743) (bc/bc-ld! v 2 1) (bc/bc-op3! v 6 3 1 2) (bc/bc-ret! v 3))
+          ((fx= tk 5) (bc/bc-ld! v 1 12345) (bc/bc-ret! v 1))
+          ((fx= tk 6)
+           (bc/bc-ld! v 10 0) (bc/bc-ld! v 11 42) (bc/bc-vnode! v 20 10 2) (bc/bc-vnode! v 21 10 2)
+           (bc/bc-mkvec! v 14 20 2) (bc/bc-ld! v 10 1) (bc/bc-ld! v 11 100)
+           (bc/bc-nil! v 12) (bc/bc-nil! v 13) (bc/bc-vnode! v 25 10 5) (bc/bc-ret! v 25))
+          (t
+           (let ((ls (vec -1 3200 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255)))
+             (bc/bc-pair-is! v 20 24 100 "needs-measure-unique-99") (bc/bc-mkvec! v 12 20 1)
+             (bc/bc-ld! v 10 4) (bc/bc-ld! v 11 701) (bc/bc-vnode! v 30 10 3)
+             (bc/bc-style! v 15 40 ls -1)
+             (bc/bc-ld! v 40 1) (bc/bc-ld! v 41 5) (bc/bc-ld! v 42 640)
+             (bc/bc-ld! v 43 1) (bc/bc-ld! v 44 2) (bc/bc-ld! v 45 0) (bc/bc-ld! v 46 0)
+             (bc/bc-mkvec! v 16 40 7) (bc/bc-ld! v 10 9) (bc/bc-ld! v 11 702)
+             (bc/bc-nil! v 12) (bc/bc-nil! v 13) (bc/bc-nil! v 14) (bc/bc-vnode! v 31 10 7)
+             (bc/bc-mkvec! v 14 30 2) (bc/bc-ld! v 10 1) (bc/bc-ld! v 11 100)
+             (bc/bc-nil! v 12) (bc/bc-nil! v 13) (bc/bc-vnode! v 35 10 5) (bc/bc-ret! v 35)
+             (let ((rr (bc/bc-fn b 3 8 4)))
+               (bc/bc-ld! rr 3 1) (bc/bc-ld! rr 4 0) (bc/bc-op3! rr 9 5 3 4) (bc/bc-ret! rr 5))))))
+      (let ((out (bc/bc-build b)))
+        (bc/bc-free b)
+        out)))
+
+  ;; Build a Theme struct module with `fc-cnt` fields and optional string field at index 1.
+  (def- emit-theme-fields ((f (pair int i64)) (vals (vec i64)) (has-fg-str bool) (fg-str str) (i i64) (fc-cnt i64)) -> i64 (!io !ffi)
+    (if (fx>= i fc-cnt)
+      0
+      (progn
+        (if (and has-fg-str (fx= i 1))
+          (bc/bc-lds! f (fx+ 2 i) fg-str)
+          (bc/bc-ld! f (fx+ 2 i) (at vals i)))
+        (emit-theme-fields f vals has-fg-str fg-str (fx+ i 1) fc-cnt))))
+
+  (def build-theme-mod ((desc (list i64)) (fc-cnt i64) (vals (vec i64)) (has-fg-str bool) (fg-str str)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b desc)
+      (let ((f (bc/bc-fn b 0 12 0)))
+        (bc/bc-ld! f 1 (fc/struct-tag 1 0))
+        (emit-theme-fields f vals has-fg-str fg-str 0 fc-cnt)
+        (bc/bc-emit! f (bc/enc-abc 32 0 1 fc-cnt)) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build Wrap{items: (vec Theme)} module using Theme2 or Theme3.
+  (def build-wrap-mod ((use-t3 bool)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b (if use-t3 (desc-wrap-vec-theme3) (desc-wrap-vec-theme2)))
+      (let ((f (bc/bc-fn b 0 32 0))
+            (a (vec 10 30 50)) (bv (vec 20 40 60)))
+        (emit-wrap-items f a bv use-t3 0)
+        (bc/bc-mkvec! f 15 10 3) (bc/bc-ld! f 1 (fc/struct-tag 2 0)) (bc/bc-mov! f 2 15)
+        (bc/bc-emit! f (bc/enc-abc 32 0 1 1)) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  (def- emit-wrap-items ((f (pair int i64)) (a (vec i64)) (bv (vec i64)) (use-t3 bool) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 3)
+      0
+      (progn
+        (bc/bc-ld! f 1 (fc/struct-tag 1 0))
+        (bc/bc-ld! f 2 (at a i)) (bc/bc-ld! f 3 (at bv i))
+        (if use-t3 (bc/bc-ld! f 4 0) 0)
+        (bc/bc-emit! f (bc/enc-abc 32 (fx+ 10 i) 1 (if use-t3 3 2)))
+        (emit-wrap-items f a bv use-t3 (fx+ i 1)))))
+
+  ;; Build an ADT module constructing (type 1, ctor).
+  (def build-adt-mod ((desc (list i64)) (ctor i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b desc)
+      (let ((f (bc/bc-fn b 0 4 0)))
+        (bc/bc-ld! f 1 (fc/struct-tag 1 ctor))
+        (bc/bc-emit! f (bc/enc-abc 32 0 1 0)) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build counter module: mode 1 (+1), 2 (*2+10), 3 (div0), 4 (burn `iters` loop then +1).
+  (def build-counter-mod ((mode i64) (iters i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b (dr/desc-v1-i59))
+      (let ((f (bc/bc-fn b 0 2 0))) (bc/bc-ld! f 0 0) (bc/bc-ret! f 0))
+      (let ((u (bc/bc-fn b 2 16 1)))
+        (bc/bc-sget! u 2 1 1) (bc/bc-ld! u 3 1) (bc/bc-op3! u 17 4 2 3)
+        (let ((j-other (bc/bc-jif! u 4)))
+          (cond
+            ((fx= mode 1) (bc/bc-ld! u 5 1) (bc/bc-op3! u 6 6 0 5))
+            ((fx= mode 2)
+             (bc/bc-ld! u 5 2) (bc/bc-op3! u 8 6 0 5) (bc/bc-ld! u 5 10) (bc/bc-op3! u 6 6 6 5))
+            ((fx= mode 3) (bc/bc-ld! u 5 1) (bc/bc-ld! u 7 0) (bc/bc-op3! u 9 6 5 7))
+            (t
+             (bc/bc-ld! u 9 0) (bc/bc-ld! u 10 iters) (bc/bc-ld! u 11 1)
+             (let ((top (bc/bc-fn-len u)))
+               (bc/bc-op3! u 18 12 9 10)
+               (let ((jd (bc/bc-jif! u 12)))
+                 (bc/bc-op3! u 6 9 9 11)
+                 (bc/bc-emit! u (bc/enc-ad-s16 21 0 (fx- top (fx+ (bc/bc-fn-len u) 1))))
+                 (bc/bc-here! u jd)
+                 (bc/bc-op3! u 6 6 0 11)))))
+          (bc/bc-nil! u 7) (bc/bc-cons! u 8 6) (bc/bc-ret! u 8)
+          (bc/bc-here! u j-other)
+          (bc/bc-mov! u 6 0) (bc/bc-nil! u 7) (bc/bc-cons! u 8 6) (bc/bc-ret! u 8)))
+      (let ((v (bc/bc-fn b 1 32 2)))
+        (bc/bc-pair-ii! v 20 22 2 1) (bc/bc-mkvec! v 13 20 1)
+        (bc/bc-ld! v 10 5) (bc/bc-ld! v 11 103) (bc/bc-nil! v 12) (bc/bc-vnode! v 14 10 4) (bc/bc-ret! v 14))
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build recursive ADT / struct test module.
+  (def build-rec-mod ((desc (list i64)) (rtid i64) (fill-items bool)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)))
+      (bc/bc-desc-list! b desc)
+      (let ((f (bc/bc-fn b 0 12 0)))
+        (if fill-items
+          (progn (bc/bc-ld! f 4 7) (bc/bc-ld! f 5 9) (bc/bc-mkvec! f 6 4 2))
+          (bc/bc-mkvec! f 6 4 0))
+        (bc/bc-ld! f 1 (fc/struct-tag rtid 0))
+        (bc/bc-ld! f 2 (if fill-items 42 0))
+        (bc/bc-mov! f 3 6)
+        (bc/bc-emit! f (bc/enc-abc 32 0 1 2)) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build minimal `nf`-function RET-only AMBC binary directly for max-scale AMDP boundary checks.
+  (def- fill-ret-fntbl ((b int) (p i64) (i i64) (nf i64)) -> i64 !ffi
+    (if (fx>= i nf)
+      p
+      (let ((ar
+              (cond
+                ((and (fx> nf 2) (fx= i 1)) 2)
+                ((and (fx> nf 2) (fx= i 2)) 1)
+                (t 0))))
+        (fc/wr-u32! b p i)
+        (fc/wr-u32! b (fx+ p 4) (fx+ i 1))
+        (fc/wr-u16! b (fx+ p 8) ar)
+        (fc/wr-u16! b (fx+ p 10) (if (fx> ar 0) ar 1))
+        (fill-ret-fntbl b (fx+ p 12) (fx+ i 1) nf))))
+
+  (def- fill-ret-code ((b int) (p i64) (i i64) (nf i64)) -> i64 !ffi
+    (if (fx>= i nf)
+      p
+      (progn (fc/wr-u32! b p (bc/enc-abc 25 0 0 0)) (fill-ret-code b (fx+ p 4) (fx+ i 1) nf))))
+
+  (def build-ret-ambc ((nf i64)) -> (pair int i64) (!io !ffi)
+    (let* ((bl (fx+ 48 (fx+ 4 (fx+ (fx* nf 16) (fx+ 4 (fx+ 3 32))))))
+           (b (fc/xalloc bl))
+           (d3 (fc/alloc-u8-list (dr/desc-v1-i59)))
+           (sh (fc/c-am-schema-hash d3 3)))
+      (fc/wr-u32! b 0 1128418625) (fc/wr-u16! b 4 1) (fc/wr-u32! b 8 bl)
+      (ffi-write-u64 b 16 sh) (fc/wr-u16! b 32 nf)
+      (fc/wr-u16! b 36 (if (fx> nf 1) 1 0)) (fc/wr-u16! b 38 (if (fx> nf 2) 2 0))
+      (fc/wr-u16! b 40 65535) (fc/wr-u16! b 42 65535) (fc/wr-u32! b 44 nf)
+      (let* ((p1 (fill-ret-fntbl b 52 0 nf))
+             (p2 (fill-ret-code b p1 0 nf)))
+        (fc/wr-u32! b p2 3) (fc/c-memcpy (fc/ptr-add b (fx+ p2 4)) d3 3)
+        (fc/xfree d3)
+        (let ((p3 (fx+ p2 7)))
+          (fc/c-am-sha256 b p3 (fc/ptr-add b p3))
+          (cons b bl)))))
+
+  ;; AppSnapshot (64 B): [0:ca 4:sa 8:ta 12:ce 16:ve 20:fseq 24:old_used 32:committed_state
+  ;;                      40:front_len 44:pool_used 48:front_ptr 56:pool_ptr].
+  (def snap-take ((app int)) -> int (!io !ffi)
+    (let* ((s (fc/xalloc 64))
+           (ta (fc/c-app-get app 10))
+           (oa (fc/c-app-get app 9))
+           (tb (fc/c-app-ptr app (if (fx= ta 0) 0 1)))
+           (nc (fc/rd-u32 tb 4))
+           (fl (fx+ 64 (fx* nc 144)))
+           (pu (fc/rd-u32 tb 24))
+           (cap (fc/rd-u32 tb 28))
+           (fp (fc/xalloc fl)))
+      (fc/wr-u32! s 0 (fc/c-app-get app 7))
+      (fc/wr-u32! s 4 (fc/c-app-get app 8))
+      (fc/wr-u32! s 8 ta)
+      (fc/wr-u32! s 12 (fc/c-app-get app 16))
+      (fc/wr-u32! s 16 (fc/c-app-get app 14))
+      (fc/wr-u32! s 20 (fc/c-app-get app 17))
+      (ffi-write-i64 s 24 (fc/c-app-get app (if (fx= oa 0) 39 40)))
+      (ffi-write-u64 s 32 (fc/c-app-u64 app 0))
+      (fc/wr-u32! s 40 fl)
+      (fc/wr-u32! s 44 pu)
+      (fc/c-memcpy fp tb fl)
+      (ffi-write-ptr s 48 fp)
+      (if (fx> pu 0)
+        (let ((pp (fc/xalloc pu)))
+          (fc/c-memcpy pp (fc/ptr-add tb (fx- cap pu)) pu)
+          (ffi-write-ptr s 56 pp)
+          0)
+        0)
+      s))
+
+  ;; Assert every committed field and tree snapshot byte of app is unchanged vs snap s.
+  (def snap-assert-unchanged ((app int) (s int)) -> i64 (!io !ffi)
+    (let* ((ca (fc/c-app-get app 7))
+           (oa (fc/c-app-get app 9))
+           (ta (fc/c-app-get app 10))
+           (tb (fc/c-app-ptr app (if (fx= ta 0) 0 1)))
+           (fl (fx+ 64 (fx* (fc/rd-u32 tb 4) 144)))
+           (pu (fc/rd-u32 tb 24))
+           (cap (fc/rd-u32 tb 28))
+           (sfl (fc/rd-u32 s 40))
+           (spu (fc/rd-u32 s 44)))
+      (fc/check-eq! (fc/c-app-get app 31) 0 "snap turn_state == IDLE")
+      (fc/check-eq! ca (fc/rd-u32 s 0) "snap code_active")
+      (fc/check-eq! (fc/c-app-get app 8) (fc/rd-u32 s 4) "snap state_active")
+      (fc/check-eq! ta (fc/rd-u32 s 8) "snap tree_active")
+      (fc/check-eq! (fc/c-app-get app 16) (fc/rd-u32 s 12) "snap code_epoch")
+      (fc/check-eq! (fc/c-app-get app 14) (fc/rd-u32 s 16) "snap view_epoch")
+      (fc/check-eq! (fc/c-app-get app 17) (fc/rd-u32 s 20) "snap frame_seq")
+      (fc/check-eq! (fc/c-app-get app (if (fx= oa 0) 39 40)) (fc/rd-i64-fx s 24) "snap old_used")
+      (fc/check-eq! (fc/c-app-u64 app 0) (fc/rd-u64 s 32) "snap committed_state")
+      (fc/check! (fx= (fc/c-app-get app (if (fx= ca 0) 42 41)) 0) "snap inactive slot unloaded")
+      (fc/check-eq! (fc/c-app-get app 45) 0 "snap trap == 0")
+      (fc/check-eq! fl sfl "snap front_len")
+      (fc/check-eq! pu spu "snap pool_used")
+      (if (fx= fl sfl) (fc/check! (fx= (fc/c-memcmp tb (ffi-read-ptr s 48) fl) 0) "snap front bytes") t)
+      (if (and (fx= pu spu) (fx> pu 0))
+        (fc/check! (fx= (fc/c-memcmp (fc/ptr-add tb (fx- cap pu)) (ffi-read-ptr s 56) pu) 0) "snap pool bytes")
+        t)
+      0))
+
+  ;; Free an AppSnapshot.
+  (def snap-free ((s int)) -> i64 !ffi
+    (progn (fc/xfree (ffi-read-ptr s 48)) (fc/xfree (ffi-read-ptr s 56)) (fc/xfree s)))
+
+  ;; Verify committed_state is a struct with field 0 == want-n and optional field 1 == want-s (optionally evacuated).
+  (def check-struct-i59-str ((app int) (want-n i64) (has-s bool) (want-s str) (chk-evac bool)) -> i64 (!io !ffi)
+    (let* ((ctx (fc/c-app-ptr app 3))
+           (so (fc/c-val-obj ctx (fc/c-app-u64 app 0) 4)))
+      (fc/require! (not (= so 0)) "struct obj")
+      (fc/check-eq! (fc/val-to-i59 (fc/rd-u64 so 16)) want-n "struct field 0")
+      (if has-s
+        (let ((tsp (fc/xalloc 8)) (tlp (fc/xalloc 4)) (ws (fc/alloc-bytes-from-str want-s)) (wl (len want-s)))
+          (fc/check! (not (fx= (fc/c-val-get-str ctx (fc/rd-u64 so 24) tsp tlp) 0)) "struct field 1 str")
+          (let ((ts (ffi-read-ptr tsp 0)) (tl (fc/rd-u32 tlp 0)))
+            (fc/check! (and (fx= tl wl) (or (fx= wl 0) (fx= (fc/c-memcmp ts ws wl) 0))) "struct field 1 eq")
+            (if chk-evac
+              (let ((sa (fc/c-app-get app 8)) (oa (fc/c-app-get app 9)))
+                (fc/check! (or (not (fx= (fc/c-arena-contains (fc/c-app-ptr app (if (fx= sa 0) 5 6)) ts 1) 0))
+                               (not (fx= (fc/c-arena-contains (fc/c-app-ptr app (if (fx= oa 0) 7 8)) ts 1) 0)))
+                           "struct field 1 evacuated"))
+              t))
+          (fc/xfree ws) (fc/xfree tlp) (fc/xfree tsp)
+          0)
+        0)))
+
+  ;; Initialize an 84-byte AMDP v1 header from base and optional target AMBC buffers.
+  (def amdp-hdr-init! ((amdp int) (base int) (lb i64) (tgt int) (lt i64) (pfns i64)) -> i64 !ffi
+    (progn
+      (ffi-memset amdp 0 84)
+      (fc/wr-u32! amdp 0 1346653505)
+      (fc/wr-u16! amdp 4 1)
+      (fc/c-am-sha256 base (fx- lb 32) (fc/ptr-add amdp 8))
+      (if (not (= tgt 0)) (fc/c-am-sha256 tgt (fx- lt 32) (fc/ptr-add amdp 40)) 0)
+      (fc/wr-u16! amdp 80 pfns)
+      0))
+
+  ;; Append patched function record `fi` extracted from target AMBC `tgt` into `dst`; returns bytes written.
+  (def amdp-append-fn ((dst int) (tgt int) (fi i64)) -> i64 !ffi
+    (let* ((tbl0 (fx+ 48 (fx* 12 (fc/rd-u32 tgt 24))))
+           (spb (fc/rd-u32 tgt tbl0))
+           (tbl (fx+ tbl0 (fx+ 4 (fx+ (fx* 8 (fc/rd-u32 tgt 28)) (fxand (fx+ spb 3) -4)))))
+           (code-off (fx+ tbl (fx* 12 (fc/rd-u16 tgt 32))))
+           (fe (fx+ tbl (fx* 12 fi)))
+           (pcs (fc/rd-u32 tgt fe))
+           (pce (fc/rd-u32 tgt (fx+ fe 4)))
+           (wc (fx- pce pcs)))
+      (fc/wr-u16! dst 0 fi)
+      (fc/wr-u16! dst 2 (fc/rd-u16 tgt (fx+ fe 8)))
+      (fc/wr-u16! dst 4 (fc/rd-u16 tgt (fx+ fe 10)))
+      (fc/wr-u16! dst 6 0)
+      (fc/wr-u32! dst 8 wc)
+      (fc/c-memcpy (fc/ptr-add dst 12) (fc/ptr-add tgt (fx+ code-off (fx* pcs 4))) (fx* wc 4))
+      (fx+ 12 (fx* wc 4)))))
