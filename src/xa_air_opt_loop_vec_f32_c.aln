@@ -2517,3 +2517,206 @@
          (b-sb (xa-air-mk-blk -1 "tr_tsb" nil (xa-air-list-to-vec (reverse (vec-ref (cdr jn) 0)))
                  (xa-air-opt-loop-jump (list 'blk-ref "tr_tsc" (list (car jn)))) nil)))
     (list b-chk b-ret b-rep b-sc b-rl b-sb)))
+
+;;; ===========================================================================
+;;; Quiet f32 Analysis, Tagged Invariant Offset Matching & AIR-L f32->f64->f32 Folding
+;;; ===========================================================================
+
+;; True when AIR-L op produces an already-quiet IEEE-754 `f32` value (non-sNaN across x86-64/AArch64/Wasm32).
+(def xa-lvf-quiet-f32-op-p (op) -> bool
+  (or (equal op "l.cvt.f32.f64") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.f16.widen")
+      (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")))
+
+;; Return `(list inv-op t acc)` when `a` is an invariant tagged `i64` or `(l.val.bits inv_val)` offset, else nil.
+(def xa-lvf-match-tagged-inv (a (lp vec) (fx vec) phi-m hinv (acc i64))
+  (let ((r (xa-lvf-res a phi-m 0)))
+    (cond
+      ((not (xa-air-opt-licm-var-p r)) nil)
+      ((xa-lvf-inv-p r lp fx hinv) (list r t acc))
+      ((and (equal (xa-air-opt-loop-def-op r fx) "l.val.bits")
+            (fx= (xa-list-len (xa-air-opt-loop-def-args r fx)) 1))
+       (let ((v (xa-lvf-res (car (xa-air-opt-loop-def-args r fx)) phi-m 0)))
+         (if (and (xa-air-opt-licm-var-p v) (xa-lvf-inv-p v lp fx hinv)) (list v t acc) nil)))
+      (t nil))))
+
+;; Resolve `(cons ty ok8)` for materialized index operand `rop` (falling back to `iop` type and `l.shl` alignment when `rop` is freshly cloned).
+(def xa-lvf-mat-idx-ty-ok8 (rop iop (fx vec))
+  (let* ((ty0 (xa-air-opt-licm-type-of (nth 1 rop) (vec-ref fx 2)))
+         (ty (cond ((stringp ty0) ty0)
+                   ((xa-air-opt-licm-var-p iop) (xa-air-opt-licm-type-of (nth 1 iop) (vec-ref fx 2)))
+                   (t nil)))
+         (ok8 (if (stringp ty0) (xa-lvf-aligned8-p rop fx)
+                (and (equal (xa-air-opt-loop-def-op iop fx) "l.shl") (xa-lvf-aligned8-p iop fx)))))
+    (cons ty ok8)))
+
+;; Zero-alloc check: true when AIR type `ty` equals `want`, avoiding `str` on string and compound list types.
+(def- xa-air-f32c-ty-eq-p (ty (want str)) -> bool
+  (cond
+    ((stringp ty) (equal ty want))
+    ((symbolp ty) (equal (str ty) want))
+    (t nil)))
+
+;; Zero-alloc check: true iff `iv[i..n)` contains an `l.cvt.f32.f64` instruction.
+(def- xa-air-f32c-has-cvt-iv-p ((iv vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((op (xa-air-inst-op (vec-ref iv i))))
+       (or (eq op 'l.cvt.f32.f64) (and (stringp op) (fx= (len op) 13) (equal op "l.cvt.f32.f64"))))
+     t)
+    (t (xa-air-f32c-has-cvt-iv-p iv (fx+ i 1) n))))
+
+;; Zero-alloc check: true iff any block in `blks[b..nb)` contains an `l.cvt.f32.f64` instruction.
+(def- xa-air-f32c-has-cvt-p ((blks vec) (b i64) (nb i64)) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-f32c-has-cvt-iv-p iv 0 (vec-len iv))) t)
+    (t (xa-air-f32c-has-cvt-p blks (fx+ b 1) nb))))
+
+;; Collect known-quiet `f32` defs in `q32` and `l.cvt.f64.f32` var defs in `cvt-m` across `iv[i..n)`.
+(def- xa-air-f32c-scan-iv ((iv vec) (i i64) (n i64) q32 cvt-m)
+  (if (fx>= i n)
+    (cons q32 cvt-m)
+    (let* ((ins (vec-ref iv i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+      (cond
+        ((xa-lvf-quiet-f32-op-p op)
+         (let ((ds (xa-air-inst-dsts ins)))
+           (if (and (pairp ds) (null (cdr ds)) (xa-air-f32c-ty-eq-p (xa-air-v-param-type (car ds)) "f32"))
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n (put q32 (xa-air-v-dst-name (car ds)) t) cvt-m)
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 cvt-m))))
+        ((equal op "l.cvt.f64.f32")
+         (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+           (if (and (pairp ds) (null (cdr ds)) (pairp as) (null (cdr as))
+                    (eq (xa-air-v-op-tag (car as)) 'var)
+                    (xa-air-f32c-ty-eq-p (xa-air-v-param-type (car ds)) "f64"))
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 (put cvt-m (xa-air-v-dst-name (car ds)) (xa-air-v-op-arg1 (car as))))
+             (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 cvt-m))))
+        (t (xa-air-f32c-scan-iv iv (fx+ i 1) n q32 cvt-m))))))
+
+;; Scan all blocks `blks[b..nb)` for quiet `f32` defs and `l.cvt.f64.f32` defs.
+(def- xa-air-f32c-scan-blks ((blks vec) (b i64) (nb i64) q32 cvt-m)
+  (if (fx>= b nb)
+    (cons q32 cvt-m)
+    (let* ((iv (xa-air-blk-insts (vec-ref blks b)))
+           (r (xa-air-f32c-scan-iv iv 0 (vec-len iv) q32 cvt-m)))
+      (xa-air-f32c-scan-blks blks (fx+ b 1) nb (car r) (cdr r)))))
+
+;; Collect `(dn -> src-x)` folds and key list `ks` for `(l.cvt.f32.f64 (var v))` where `v = (l.cvt.f64.f32 src-x)` and `src-x` is quiet `f32`.
+(def- xa-air-f32c-collect-iv ((iv vec) (i i64) (n i64) q32 cvt-m raw-sm ks)
+  (if (fx>= i n)
+    (cons raw-sm ks)
+    (let* ((ins (vec-ref iv i))
+           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+      (if (not (equal op "l.cvt.f32.f64"))
+        (xa-air-f32c-collect-iv iv (fx+ i 1) n q32 cvt-m raw-sm ks)
+        (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
+          (if (and (pairp ds) (null (cdr ds))
+                   (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
+                   (null (xa-air-v-param-facts (car ds)))
+                   (pairp as) (null (cdr as)) (eq (xa-air-v-op-tag (car as)) 'var)
+                   (xa-air-f32c-ty-eq-p (xa-air-v-param-type (car ds)) "f32"))
+            (let* ((dn (xa-air-v-dst-name (car ds)))
+                   (src-x (get cvt-m (xa-air-v-op-arg1 (car as)))))
+              (if (and (stringp src-x) (has q32 src-x) (not (equal dn src-x)))
+                (xa-air-f32c-collect-iv iv (fx+ i 1) n q32 cvt-m (put raw-sm dn src-x) (cons dn ks))
+                (xa-air-f32c-collect-iv iv (fx+ i 1) n q32 cvt-m raw-sm ks)))
+            (xa-air-f32c-collect-iv iv (fx+ i 1) n q32 cvt-m raw-sm ks)))))))
+
+;; Collect all quiet `f32->f64->f32` folds across `blks[b..nb)` into `(cons raw-sm ks)`.
+(def- xa-air-f32c-collect-blks ((blks vec) (b i64) (nb i64) q32 cvt-m raw-sm ks)
+  (if (fx>= b nb)
+    (cons raw-sm ks)
+    (let* ((iv (xa-air-blk-insts (vec-ref blks b)))
+           (r (xa-air-f32c-collect-iv iv 0 (vec-len iv) q32 cvt-m raw-sm ks)))
+      (xa-air-f32c-collect-blks blks (fx+ b 1) nb q32 cvt-m (car r) (cdr r)))))
+
+;; Walk `cur` through `raw-sm` until a memoized node, cycle, or non-dropped root, returning `(cons vop-or-nil path)`.
+(def- xa-air-f32c-walk (cur raw-sm subst bad-m seen path)
+  (cond
+    ((has subst cur) (cons (get subst cur) path))
+    ((or (has bad-m cur) (has seen cur)) (cons nil path))
+    ((has raw-sm cur)
+     (xa-air-f32c-walk (get raw-sm cur) raw-sm subst bad-m (put seen cur t) (cons cur path)))
+    (t (cons (list 'var cur) path))))
+
+;; Memoize resolved `(var root)` (or cycle `nil`) across every visited node in `path` in O(|path|).
+(def- xa-air-f32c-memo-path (path vop subst drop-m bad-m)
+  (if (null path)
+    (list subst drop-m bad-m)
+    (let ((k (car path)))
+      (if (and (pairp vop) (not (equal (nth 1 vop) k)))
+        (xa-air-f32c-memo-path (cdr path) vop (put subst k vop) (put drop-m k t) bad-m)
+        (xa-air-f32c-memo-path (cdr path) vop subst drop-m (put bad-m k t))))))
+
+;; Resolve transitive chains in `raw-sm` in strictly O(K) time into `(cons subst drop-m)` using `ks` (no `map-keys`).
+(def- xa-air-f32c-resolve-sm (ks raw-sm subst drop-m bad-m)
+  (if (null ks)
+    (cons subst drop-m)
+    (let ((dn (car ks)))
+      (if (or (has subst dn) (has bad-m dn))
+        (xa-air-f32c-resolve-sm (cdr ks) raw-sm subst drop-m bad-m)
+        (let* ((nxt (get raw-sm dn))
+               (sv (get subst nxt)))
+          (cond
+            ((pairp sv)
+             (if (not (equal (nth 1 sv) dn))
+               (xa-air-f32c-resolve-sm (cdr ks) raw-sm (put subst dn sv) (put drop-m dn t) bad-m)
+               (xa-air-f32c-resolve-sm (cdr ks) raw-sm subst drop-m (put bad-m dn t))))
+            ((has bad-m nxt)
+             (xa-air-f32c-resolve-sm (cdr ks) raw-sm subst drop-m (put bad-m dn t)))
+            ((not (has raw-sm nxt))
+             (xa-air-f32c-resolve-sm (cdr ks) raw-sm (put subst dn (list 'var nxt)) (put drop-m dn t) bad-m))
+            (t
+             (let* ((wr (xa-air-f32c-walk nxt raw-sm subst bad-m (put (map) dn t) (list dn)))
+                    (mr (xa-air-f32c-memo-path (cdr wr) (car wr) subst drop-m bad-m)))
+               (xa-air-f32c-resolve-sm (cdr ks) raw-sm (nth 0 mr) (nth 1 mr) (nth 2 mr))))))))))
+
+;; Delete instructions in `iv[i..n)` whose single dst name is in `drop-m`, reusing `iv` unchanged when no drop hits.
+(def- xa-air-f32c-drop-iv ((iv vec) (i i64) (n i64) drop-m acc chg)
+  (if (fx>= i n)
+    (if chg (xa-air-list-to-vec (reverse acc)) iv)
+    (let* ((ins (vec-ref iv i))
+           (ds (xa-air-inst-dsts ins))
+           (drop (and (pairp ds) (null (cdr ds)) (has drop-m (xa-air-v-dst-name (car ds))))))
+      (xa-air-f32c-drop-iv iv (fx+ i 1) n drop-m (if drop acc (cons ins acc)) (or chg drop)))))
+
+;; Delete folded `l.cvt.f32.f64` instructions across `blks[b..nb)` using `drop-m`.
+(def- xa-air-f32c-drop-blks ((blks vec) (b i64) (nb i64) drop-m acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (vec-ref blks b))
+           (iv (xa-air-blk-insts blk))
+           (niv (xa-air-f32c-drop-iv iv 0 (vec-len iv) drop-m nil nil))
+           (nb1 (if (eq niv iv) blk
+                  (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                    niv (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))
+      (xa-air-f32c-drop-blks blks (fx+ b 1) nb drop-m (cons nb1 acc)))))
+
+;; Strictly `-O2`-only native AIR-L fold eliminating redundant `l.cvt.f32.f64 (l.cvt.f64.f32 x)` on quiet `f32`
+;; chains via direct SSA use substitution, instruction deletion, and dead-widen DCE (zero `l.copy` ops).
+;; Skips `tgt-wasm` because WebAssembly promote/demote may canonicalize non-canonical qNaN payloads.
+(def xa-air-opt-l-f32-cvt-fold-fn (fn)
+  (if (or (not (xa-air-o2-only-fn-p fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "tgt-wasm"))
+    fn
+    (let* ((blks (xa-air-fn-blocks fn))
+           (nb (if (vecp blks) (vec-len blks) 0)))
+      (if (or (fx<= nb 0) (not (xa-air-f32c-has-cvt-p blks 0 nb)))
+        fn
+        (let* ((sc (xa-air-f32c-scan-blks blks 0 nb (map) (map)))
+               (q32 (car sc)) (cvt-m (cdr sc)))
+          (if (or (fx= (map-len q32) 0) (fx= (map-len cvt-m) 0))
+            fn
+            (let* ((cr (xa-air-f32c-collect-blks blks 0 nb q32 cvt-m (map) nil))
+                   (raw-sm (car cr)) (ks (cdr cr)))
+              (if (null ks)
+                fn
+                (let* ((res (xa-air-f32c-resolve-sm (reverse ks) raw-sm (map) (map) (map)))
+                       (subst (car res)) (drop-m (cdr res)))
+                  (if (fx= (map-len subst) 0)
+                    fn
+                    (let* ((bi (xa-air-fn-blkidx fn))
+                           (blks1 (xa-air-f32c-drop-blks blks 0 nb drop-m nil))
+                           (blks2 (xa-air-opt-apply-subst-blks blks1 0 nb subst nil)))
+                      (if (mapp bi)
+                        (xa-air-opt-rebuild-fn-bi fn (car (xa-air-opt-dce-with-rpo blks2 bi nil)) bi)
+                        (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn fn blks2))))))))))))))

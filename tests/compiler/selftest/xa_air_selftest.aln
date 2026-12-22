@@ -2467,3 +2467,144 @@
         "r4-idx-disp-lstorex-bit1")
       (xa-air-opt-st-check (fx= n-ovf 1) "r4-ovf-cse-prefilter-dedup")
       (xa-air-opt-st-check (and (eq r-bad t) (mapp r-w1) (null r-w2) (eq r-gh t)) "r4-dm-may-t0-bid-guard-and-wide-pset"))))
+
+;; Extract routine names from Alien-S routine forms `rs` in order.
+(def- xa-air-st-rform-names (rs acc)
+  (if (null rs) (reverse acc) (xa-air-st-rform-names (cdr rs) (cons (nth 1 (car rs)) acc))))
+
+;; Verify Wasm32 `-O2` vs `-O1`/`-Os` fast FMA routine gating and AIR-L verification of `rt_fma_soft_f32`/`rt_fmsub_soft_f32`.
+(def- xa-air-opt-wasm-fma-rt-check ()
+  (let* ((w-o2 (xa-air-rt-w1n-wasm-fma-fast-routines t))
+         (w-o1 (xa-air-rt-w1n-wasm-fma-fast-routines nil))
+         (n-o2 (xa-air-st-rform-names w-o2 nil))
+         (n-o1 (xa-air-st-rform-names w-o1 nil))
+         (sigs (xa-sb-put "rt_fmx_soft_core" '("i64") (xa-air-rt-default-sigs)))
+         (lfns (xa-air-l-fix-effects-opts (xa-air-rt-lower-routines w-o2 (xa-tgt-lookup "wasm32-wasi") sigs) t))
+         (lm (xa-air-mk-mod "wasm_fma_fast_v" nil lfns (list "privileged")))
+         (wvr (xa-air-verify-mod-opts lm t))
+         (fms (xa-air-opt-st-find-fn lm "rt_fmsub_soft_f32"))
+         (tfms (if (null fms) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list fms) nil))))
+         (os-ok (and (xa-cmod-opt-size-p (xa-cmod-upd (xa-cmod-new) :o2 '(size)))
+                     (not (xa-cmod-opt-size-p (xa-cmod-upd (xa-cmod-new) :o2 '(t))))
+                     (not (xa-cmod-opt-size-p (xa-cmod-new))))))
+    (and (equal n-o2 '("rt_fma_soft_f32" "rt_fmsub_soft_f32" "rt_fma_soft_f64" "rt_fmsub_soft_f64"))
+         (equal n-o1 '("rt_fma_soft_f64" "rt_fmsub_soft_f64"))
+         os-ok (not (null (car wvr))) (not (null fms))
+         (fx>= (string-find tfms "l.xor" 0) 0)
+         (fx>= (string-find tfms "l.cvt.f64.f32" 0) 0)
+         (fx>= (string-find tfms "l.cvt.f32.f64" 0) 0)
+         (fx>= (string-find tfms "rt_fmx_soft_core" 0) 0))))
+
+;; Unit checks for A2a (`xa-air-opt-l-f32-cvt-fold-fn`: quiet fold, reverse-block chain, live widen, non-quiet/non-O2/tgt-wasm skip) and A2e (Wasm32 f32 FMA/FMSUB).
+(def xa-air-opt-f32-cvt-fold-diag ()
+  (let* ((ir-s (cat "(air-module f32_cvt_st\n"
+                    "  (func f_o2 ((a f32) (b f32) (c f32) (p f32) (bi i32)) -> (f64) (attrs loop-opt)\n"
+                    "    (block e ((a f32) (b f32) (c f32) (p f32) (bi i32))\n"
+                    "      (= (q f32) (l.fma a b c))\n"
+                    "      (= (w1 f64) (l.cvt.f64.f32 q))\n"
+                    "      (= (n1 f32) (l.cvt.f32.f64 w1))\n"
+                    "      (= (w2 f64) (l.cvt.f64.f32 n1))\n"
+                    "      (= (n2 f32) (l.cvt.f32.f64 w2))\n"
+                    "      (= (wl f64) (l.cvt.f64.f32 q))\n"
+                    "      (= (nl f32) (l.cvt.f32.f64 wl))\n"
+                    "      (= (wp f64) (l.cvt.f64.f32 p))\n"
+                    "      (= (np f32) (l.cvt.f32.f64 wp))\n"
+                    "      (= (bc f32) (l.bitcast (type f32) bi))\n"
+                    "      (= (wbc f64) (l.cvt.f64.f32 bc))\n"
+                    "      (= (nbc f32) (l.cvt.f32.f64 wbc))\n"
+                    "      (= (r1 f32) (l.fma n2 b np))\n"
+                    "      (= (r2 f32) (l.fadd r1 nl))\n"
+                    "      (= (r3 f32) (l.fadd r2 nbc))\n"
+                    "      (= (wr f64) (l.cvt.f64.f32 r3))\n"
+                    "      (= (out f64) (l.fadd wr wl))\n"
+                    "      (ret out)))\n"
+                    "  (func f_rev ((a f32) (b f32) (c f32)) -> (f32) (attrs loop-opt)\n"
+                    "    (block e ((a f32) (b f32) (c f32)) (jump (b_def)))\n"
+                    "    (block b_use () (= (w2 f64) (l.cvt.f64.f32 n1)) (= (n2 f32) (l.cvt.f32.f64 w2)) (ret n2))\n"
+                    "    (block b_def () (= (q f32) (l.fma a b c)) (= (w1 f64) (l.cvt.f64.f32 q)) (= (n1 f32) (l.cvt.f32.f64 w1)) (jump (b_use))))\n"
+                    "  (func f_wasm ((h i64)) -> (f32) (attrs loop-opt tgt-wasm)\n"
+                    "    (block e ((h i64))\n"
+                    "      (= (q f32) (l.f16.widen h))\n"
+                    "      (= (w1 f64) (l.cvt.f64.f32 q))\n"
+                    "      (= (n1 f32) (l.cvt.f32.f64 w1))\n"
+                    "      (ret n1)))\n"
+                    "  (func f_o1 ((a f32) (b f32) (c f32)) -> (f32)\n"
+                    "    (block e ((a f32) (b f32) (c f32))\n"
+                    "      (= (q f32) (l.fma a b c)) (= (w1 f64) (l.cvt.f64.f32 q)) (= (n1 f32) (l.cvt.f32.f64 w1)) (ret n1)))\n"
+                    "  (func f_os ((a f32) (b f32) (c f32)) -> (f32) (attrs loop-opt opt-size)\n"
+                    "    (block e ((a f32) (b f32) (c f32))\n"
+                    "      (= (q f32) (l.fma a b c)) (= (w1 f64) (l.cvt.f64.f32 q)) (= (n1 f32) (l.cvt.f32.f64 w1)) (ret n1))))\n"))
+         (pr (xa-air-parse-str ir-s))
+         (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (fn2 (if (null m0) nil (xa-air-opt-st-find-fn m0 "f_o2")))
+         (fnr (if (null m0) nil (xa-air-opt-st-find-fn m0 "f_rev")))
+         (fnw (if (null m0) nil (xa-air-opt-st-find-fn m0 "f_wasm")))
+         (fn1 (if (null m0) nil (xa-air-opt-st-find-fn m0 "f_o1")))
+         (fns (if (null m0) nil (xa-air-opt-st-find-fn m0 "f_os")))
+         (fn2f (if (null fn2) nil (xa-air-opt-l-f32-cvt-fold-fn fn2)))
+         (fnrf (if (null fnr) nil (xa-air-opt-l-f32-cvt-fold-fn fnr)))
+         (fnwf (if (null fnw) nil (xa-air-opt-l-f32-cvt-fold-fn fnw)))
+         (fn1f (if (null fn1) nil (xa-air-opt-l-f32-cvt-fold-fn fn1)))
+         (fnsf (if (null fns) nil (xa-air-opt-l-f32-cvt-fold-fn fns)))
+         (vr (if (null fn2f) nil (xa-air-verify-mod (xa-air-mk-mod "f32_cvt_v" nil (list fn2f fnrf fnwf fn1f fnsf) nil))))
+         (t2 (if (null fn2f) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list fn2f) nil))))
+         (tr (if (null fnrf) "" (xa-air-print-mod (xa-air-mk-mod "tr" nil (list fnrf) nil))))
+         (src (cat
+                "(def- f32-off-fma! ((i i64) (n i64) (out !f32-vec) (in &f32-vec) (off i64) (k0 f64) (k1 f64)) -> !f32-vec\n"
+                "  (if (fx>= i n) out\n"
+                "    (let* ((x (f32-vec-ref in (fx+ off i)))\n"
+                "           (y (f32-fma (f32-fma x k0 k1) k0 k1)))\n"
+                "      (f32-off-fma! (fx+ i 1) n (f32-vec-set out i y) in off k0 k1))))\n"
+                "(def main ((n i64) (off i64)) -> f64\n"
+                "  (let* (((o !f32-vec) (f32-vec-make 64 0.0)) (in (f32-vec-make 96 0.25))\n"
+                "         ((r !f32-vec) (f32-off-fma! 0 n o in off 1.5 0.5)))\n"
+                "    (f32-vec-ref r 0)))\n"))
+         (cmod (xa-check-unique-mod (xa-check-fn-caps-mod (xa-scan-top-loop (xa-std-parse-lisp src) (xa-cmod-upd (xa-cmod-new) :pure t :o2 '(t))) nil)))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod "main" (list "module" t nil)))
+         (lm (if (xa-air-err-p lr) nil (xa-air-opt-verify-hmod nil (cdr lr))))
+         (ff0 (if (null lm) nil (xa-air-opt-licm-st-find-fn lm "f32-off-fma!__pwf")))
+         (ff (if (null ff0) (if (null lm) nil (xa-air-opt-licm-st-find-fn lm "f32-off-fma!")) ff0))
+         (tf (if (null ff) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list ff) nil)))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check (not (null fn2f)) "fn2f")
+            (xa-air-opt-licm-st-check (and (not (null vr)) (not (null (car vr)))) "vr")
+            (xa-air-opt-licm-st-check (and (eq fn1f fn1) (eq fnsf fns)) "o1-os")
+            (xa-air-opt-licm-st-check (and (not (null fnw)) (eq fnwf fnw)) "wasm-skip")
+            (xa-air-opt-licm-st-check (and (fx< (string-find tr "l.cvt." 0) 0) (fx>= (string-find tr "(ret q)" 0) 0)) "rev-chain")
+            (xa-air-opt-licm-st-check (fx< (string-find t2 "l.copy" 0) 0) "no-copy")
+            (xa-air-opt-licm-st-check (and (fx< (string-find t2 "(= (n1 " 0) 0) (fx< (string-find t2 "(= (w1 " 0) 0)) "n1-w1")
+            (xa-air-opt-licm-st-check (and (fx< (string-find t2 "(= (n2 " 0) 0) (fx< (string-find t2 "(= (w2 " 0) 0)) "n2-w2")
+            (xa-air-opt-licm-st-check (and (fx< (string-find t2 "(= (nl " 0) 0) (fx>= (string-find t2 "(= (wl " 0) 0)) "nl-wl")
+            (xa-air-opt-licm-st-check (and (fx>= (string-find t2 "(= (np " 0) 0) (fx>= (string-find t2 "(= (nbc " 0) 0)) "np-nbc")
+            (xa-air-opt-licm-st-check (xa-air-opt-wasm-fma-rt-check) "wasm-rt")
+            (xa-air-opt-licm-st-check (not (null ff)) "ff")
+            (xa-air-opt-licm-st-check (fx>= (string-find tf "lv-avx2" 0) 0) "lv-avx2"))
+      nil)))
+
+;; Unit checks for A2a + A2d + A2e (AIR-L f32 cvt folding, quiet f32 + tagged offset SIMD vectorization, Wasm32 f32 FMA/FMSUB).
+(def xa-air-opt-f32-cvt-fma-ok-p () -> bool
+  (null (xa-air-opt-f32-cvt-fold-diag)))
+
+;; Compile raw AIR-L `src` through production Wasm32 runtime shaking under mode `"o1"`, `"o2"`, or `"os"`.
+(def xa-be-wasm-f32-fmsub-fixture-bytes (src mode) (!io !fs-ro !exec !try !jit)
+  (let* ((parsed (xa-air-parse-str src))
+         (raw (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
+         (_v (xa-air-m4b-require-verified (xa-air-verify-mod-opts raw t)))
+         (o2-opt (cond ((equal mode "o2") t) ((equal mode "os") 'size) (t nil)))
+         (td0 (xa-tgt-lookup "wasm32-unknown-unknown"))
+         (td (if (eq o2-opt t) (xa-append-fast td0 (list (put (map) "o2" t))) td0))
+         (p (xa-obj-prep-lmod '((extern-c dummy "dummy" () -> i64) (def noop () !ffi (dummy)))
+              td nil "" nil nil "all" t o2-opt nil nil nil))
+         (prepared (nth 1 p))
+         (m (xa-air-mk-mod "fixture" (xa-air-mod-data prepared)
+              (xa-append-fast (xa-air-mod-funcs raw) (xa-air-mod-funcs prepared))
+              (cons "privileged" (xa-air-mod-attrs prepared)))))
+    (xa-be-wasm-compile-mod (nth 0 p) m (nth 2 p) (nth 3 p) (nth 4 p) nil "" nil (nth 6 p) td 65536)))
+
+;; CLI entrypoint compiling a raw AIR-L `f32 l.fmsub` fixture to Wasm32 (`-- AIR_FILE OUT.wasm o1|o2|os`).
+(def xa-be-wasm-f32-fmsub-fixture-cli () (!io !fs !exec !try !jit)
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (src (read-file (car args)))
+         (mode (if (pairp (cdr (cdr args))) (nth 2 args) "o2")))
+    (xa-obj-write-file (nth 1 args) (xa-be-wasm-f32-fmsub-fixture-bytes src mode))
+    0))
