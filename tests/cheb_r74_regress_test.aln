@@ -3,7 +3,7 @@
 ;;; Before R74 the adaptive loop always started at degree 16 and rejected every budget under 16 with "could not
 ;;; resolve function within degree budget", even for constants and lines. Small budgets now sample their own grid.
 (import result :as res)
-(import cheb :as ch)
+(import num.cheb :as ch)
 
 ;; Aborts with a labeled failure.
 (def- check! ((ok bool) (msg str)) -> bool

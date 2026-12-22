@@ -1,11 +1,11 @@
-;;; sobol, pde_fd and quant oracle suite: closed-form identities, finite-difference Greeks, implied
+;;; num.sobol, num.pde_fd and quant oracle suite: closed-form identities, finite-difference Greeks, implied
 ;;; volatility round trips, cross-method convergence (PDE, lattices, QMC versus Black-Scholes and QuantLib 1.44
 ;;; reference values), Sobol equidistribution and a pinned SHA-256 digest of every numerical path, so -O1, -O2,
 ;;; GC64K, AArch64 and 1-core versus 8-core runs must agree bit for bit.
 (import result :as res)
 (import series.quant :as qt)
-(import sobol :as sb)
-(import pde_fd :as pde)
+(import num.sobol :as sb)
+(import num.pde_fd :as pde)
 (import series.quant_math :as qm)
 (import crypto :as cr)
 

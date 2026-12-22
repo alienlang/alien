@@ -14,7 +14,7 @@
 
   (import result :as res)
   (import ml.math_pure :as mp)
-  (import fft :as fft)
+  (import num.fft :as fft)
   (import audio_rt.f32_exact :as fe)
 
   ;; Maximum admitted absolute tap value on final kernel-rate HRIR taps (section 4.1).

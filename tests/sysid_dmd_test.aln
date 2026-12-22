@@ -6,7 +6,7 @@
 (import series.sysid_dmd :as d)
 (import series.sysid_sindy :as s)
 (import series.sysid_subspace :as l)
-(import linalg_decomp :as ld)
+(import num.linalg_decomp :as ld)
 
 ;; Builds a packed literal without exposing a generic vector to numeric kernels.
 (defmacro fv (&rest xs) `(f64-vec-from-list (list ,@xs)))

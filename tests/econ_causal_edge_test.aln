@@ -6,7 +6,7 @@
 (import series.econ_iv :as iv)
 (import series.econ_causal :as c)
 (import series.econ_scm :as scm)
-(import linalg_core :as m)
+(import num.linalg_core :as m)
 
 ;; Fail a malformed-input check without catching any runtime raises.
 (def- (rejects a) ((v (r/Result a str))) -> bool

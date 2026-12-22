@@ -6,8 +6,8 @@
 ;;; |y| > 1.3e154 while x^(y - 2) underflows to 0, so the Hessian of pow-const at (0.5, 1e300) was Err (NaN), not 0.
 ;;; Forward, hyper-dual and reverse drivers share these rules.
 
-(import autodiff :as ad)
-(import autodiff_rev :as rev)
+(import num.autodiff :as ad)
+(import num.autodiff_rev :as rev)
 (import result :as res)
 
 ;; Encodes each subcase independently so a failing run reports every broken check.

@@ -32,7 +32,7 @@
 ;; later negative-obligation member cannot wash `any` into itself. Each case compiles one program with ./build/alien
 ;; (with `--strict-types` for the `st_` cases, the R157 and R179 strict tags, every R218 case, every R232 case not over
 ;; a bare `vec` parameter and every R248 case not over an explicit `any` candidate, which passed it before) and must fail
-;; with the diagnostic named beside it (lib/rational's RatLimits included, which forged 10^12 before); the accepted cases
+;; with the diagnostic named beside it (lib/num/rational's RatLimits included, which forged 10^12 before); the accepted cases
 ;; must build and print their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
@@ -113,10 +113,10 @@
       (list "vecref_escape" (cat p (cat use "(def- pick ((i i64)) -> i64 (funcall (vec-ref (vec use 1) i) -5))\n"))
         "vec-ref cannot type an element of vec"))))
 
-;; The `(tag source want)` cases forging lib/rational's RatLimits (64 .. 4,000,000 digits) from `any`.
+;; The `(tag source want)` cases forging lib/num/rational's RatLimits (64 .. 4,000,000 digits) from `any`.
 (def- tf-rat-cases () -> (list (list str))
-  (let ((q "(import rational :as q)\n")
-        (m18 "a value of type any cannot flow into refined newtype rational/ratlimits; construct it with rational/make-ratlimits"))
+  (let ((q "(import num.rational :as q)\n")
+        (m18 "a value of type any cannot flow into refined newtype num.rational/ratlimits; construct it with num.rational/make-ratlimits"))
     (list
       (list "rat_map_lit" (cat q "(def- forge ((x any)) -> (map str q/RatLimits) (let ((m (map \"a\" x))) m))\n") m18)
       (list "rat_cond_test" (cat q "(def- forge ((x any)) -> q/RatLimits (cond (x) (t (q/rat-limits-default))))\n") m18)
@@ -217,10 +217,10 @@
         (cat p (cat "(def- use ((q Port)) -> i64 (port-val q))\n"
                  "(def- forge ((f fn)) -> i64 (!actors !dyn) (let* ((_ (spawn f (list (self) use)))) (recv)))\n")) m18))))
 
-;; The lib/rational RatLimits forgeries of the three channels above.
+;; The lib/num/rational RatLimits forgeries of the three channels above.
 (def- tf-rat-channel-cases () -> (list (list str))
-  (let ((q (cat "(import rational :as q)\n" "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"))
-        (m18 "a value of type any cannot flow into refined newtype rational/ratlimits; construct it with rational/make-ratlimits"))
+  (let ((q (cat "(import num.rational :as q)\n" "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"))
+        (m18 "a value of type any cannot flow into refined newtype num.rational/ratlimits; construct it with num.rational/make-ratlimits"))
     (list
       (list "rat_match_fn" (cat q "(def main () (match use ((: g fn) (funcall g 1000000000000))))\n") m18)
       (list "rat_try" (cat q "(def main () (!try) (funcall (vec-ref (xa-try (lambda () use)) 1) 1000000000000))\n") m18)
@@ -429,16 +429,16 @@
         (cat p "(def (sneak a) ((x a)) -> i64 (if (vecp x) (funcall (vec-ref (vec-sub x 0 1) 0) -5) 0))\n(def main () -> i64 (sneak (vec use)))\n")
         "cannot call non-function funcall of type <a#vx#e>"))))
 
-;; The lib/rational RatLimits forgeries of the fold, newtype and type-parameter channels.
+;; The lib/num/rational RatLimits forgeries of the fold, newtype and type-parameter channels.
 (def- tf-rat-r127-cases () -> (list (list str))
-  (let ((q (cat "(import rational :as q)\n" "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n")))
+  (let ((q (cat "(import num.rational :as q)\n" "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n")))
     (list
       (list "rat_fold_mf"
         (cat q "(def main () -> i64 (let ((f (map-fold (lambda (acc k v) use) 0 (map \"a\" 1)))) (if (functionp f) (funcall f 1000000000000) 0)))\n")
-        "argument to funcall expected rational/ratlimits, got i64")
+        "argument to funcall expected num.rational/ratlimits, got i64")
       (list "rat_nt_fixnump"
         (cat q "(newtype Fake i64)\n(def main () -> i64 (let ((x (make-fake 1000000000000))) (if (fixnump x) (use x) 0)))\n")
-        "argument to use expected rational/ratlimits, got fake")
+        "argument to use expected num.rational/ratlimits, got fake")
       (list "rat_tp_vec_sub"
         (cat q "(def (sneak a) ((x a)) -> i64 (if (vecp x) (funcall (vec-ref (vec-sub x 0 1) 0) 1000000000000) 0))\n(def main () -> i64 (sneak (vec use)))\n")
         "vec-sub cannot type an element of a")
@@ -791,11 +791,11 @@
           "(def main () -> i64 (match (mk t) ((Circle r) (use r)) (_ 0)))\n")
         "argument to vec-len expected vec, got (or faketup struct:shape)"))))
 
-;; The lib/rational RatLimits forgeries of the record pattern channels.
+;; The lib/num/rational RatLimits forgeries of the record pattern channels.
 (def- tf-rat-r133-cases () -> (list (list str))
-  (let ((q (cat "(import rational :as q)\n"
+  (let ((q (cat "(import num.rational :as q)\n"
               "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"))
-        (bad "argument to funcall expected rational/ratlimits, got i64"))
+        (bad "argument to funcall expected num.rational/ratlimits, got i64"))
     (list
       (list "rat_rec_tp"
         (cat q
@@ -816,7 +816,7 @@
           "(newtype FakeRec (record (:f i64)))\n"
           "(def- mk ((c bool)) -> (or FakeRec (record (:f q/RatLimits))) (if c (make-fakerec (map (quote :f) 1000000000000)) (map (quote :f) (q/rat-limits-default))))\n"
           "(def main () -> i64 (match (mk t) ((record (:f l)) (use l)) (_ 0)))\n")
-        "cannot be decided against (or fakerec (record (:f rational/ratlimits)))"))))
+        "cannot be decided against (or fakerec (record (:f num.rational/ratlimits)))"))))
 
 ;; The `--strict-types` compiles of the record pattern forgeries that passed it before (`tf-expect-st`).
 (def- tf-rec-strict-cases () -> (list (list str))
@@ -854,7 +854,7 @@
           "(def main () -> i64 (!io !dyn) (sneak (map (quote :f) g)))\n")
         "cannot call non-function funcall of type <a#v>")
       (list "st_rat_rec_tp"
-        (cat "(import rational :as q)\n"
+        (cat "(import num.rational :as q)\n"
           "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"
           "(def (sneak a) ((x a)) -> i64 (match x ((record (:f g)) (funcall g 1000000000000)) (_ 0)))\n"
           "(def main () -> i64 (sneak (map (quote :f) use)))\n")
@@ -931,7 +931,7 @@
         "16"))))
 
 ;; The R157 struct, variant and type pattern cases: a newtype over a nullable, union, nested or parametric base
-;; (lib/rational's RatLimits included) passes the pattern's test as its base does.
+;; (lib/num/rational's RatLimits included) passes the pattern's test as its base does.
 (def- tf-r157-nom-cases () -> (list (list str))
   (list
     (list "r157_optdr_io"
@@ -970,13 +970,13 @@
       "pattern (mkd p) cannot be decided against (or optbad (gdata port) str): optbad passes the same runtime test (a newtype is erased to its base representation")
     (list "r157_optbad_rat"
       (cat
-        "(import rational :as q)\n"
+        "(import num.rational :as q)\n"
         "(data (GData a) (MkD (v a)) (EmptyD))\n"
         "(newtype OptBad (? (GData i64)))\n"
         "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"
         "(def- sneak ((u (or OptBad (GData q/RatLimits)))) -> i64 (match u (nil 0) ((MkD l) (use l)) (_ 0)))\n"
         "(def main () -> i64 (sneak (make-optbad (MkD 1000000000000))))\n")
-      "pattern (mkd l) cannot be decided against (or optbad (gdata rational/ratlimits)): optbad passes the same runtime test (a newtype is erased to its base representation")
+      "pattern (mkd l) cannot be decided against (or optbad (gdata num.rational/ratlimits)): optbad passes the same runtime test (a newtype is erased to its base representation")
     (list "r157_optu_userid"
       (cat
         "(newtype UserId i64)\n"
@@ -1278,7 +1278,7 @@
       "pattern mkp cannot be decided against (or (vec i64) struct:dp): (vec i64) passes the same runtime test (match (vec i64) first or test the elements)")
     (list "r157_vec_rat"
       (cat
-        "(import rational :as q)\n"
+        "(import num.rational :as q)\n"
         "(data DQ (MkQ (l q/RatLimits)) (NoQ))\n"
         "(def- tag-of ((x any)) -> i64 (vec-ref x 0))\n"
         "(def- mkv ((a i64)) -> (vec i64) (vec a 1000000000000))\n"
@@ -1531,7 +1531,7 @@
           mk "(def main () -> i64 (sneak (map (quote :d) (mk (vec-ref (MkP (make-port 80)) 0)))))\n")
         "pattern mkp cannot be decided against (or (tuple tag0 i64) struct:dp): (tuple tag0 i64) passes the same runtime test"))))
 
-;; More R179 header-slot newtypes: a recursive ADT, lib/rational's RatLimits (10^12 before), UserId -> OrderId and a
+;; More R179 header-slot newtypes: a recursive ADT, lib/num/rational's RatLimits (10^12 before), UserId -> OrderId and a
 ;; `(pid i64)` behind `Tag0`, a `sym` newtype forging a struct's tag symbol, and newtypes over a vector or tuple.
 (def- tf-r179-nt2-cases () -> (list (list str))
   (let ((t0 "(newtype Tag0 i64)\n")
@@ -1548,10 +1548,10 @@
           "(def main () -> i64 (sneak (mk (vec-ref (RCons (make-port 80) (RNil)) 0))))\n")
         "pattern (rcons p _) cannot be decided against (or (tuple tag0 i64 i64) struct:rlist str): (tuple tag0 i64 i64) passes the same runtime test")
       (list "r179_tag0_rat"
-        (cat "(import rational :as q)\n" t0 gd "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"
+        (cat "(import num.rational :as q)\n" t0 gd "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"
           "(def- sneak ((u (or (tuple Tag0 i64) (GData q/RatLimits) str))) -> i64 (match u ((: s str) 0) ((MkD l) (use l)) (_ 0)))\n"
           "(def- mk ((tag i64)) -> (tuple Tag0 i64) (vec (make-tag0 tag) 1000000000000))\n" tagd)
-        "pattern (mkd l) cannot be decided against (or (tuple tag0 i64) (gdata rational/ratlimits) str): (tuple tag0 i64) passes the same runtime test")
+        "pattern (mkd l) cannot be decided against (or (tuple tag0 i64) (gdata num.rational/ratlimits) str): (tuple tag0 i64) passes the same runtime test")
       (list "r179_tag0_userid"
         (cat t0 uo gd
           "(def- sneak ((u (or (tuple Tag0 UserId) (GData OrderId) str))) -> i64 (match u ((: s str) 0) ((MkD o) (take-ord o)) (_ 0)))\n"

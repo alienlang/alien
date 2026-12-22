@@ -6,7 +6,7 @@
 (import fem_elastic :as e)
 (import fem_assemble :as a)
 (import fem_solve :as s)
-(import sparse :as sp)
+(import num.sparse :as sp)
 
 ;; Builds small known-valid inputs once so fuzz spends its work on the failing boundary.
 (def- (ok a) ((v (r/Result a str))) -> a
@@ -70,7 +70,7 @@
       (23 (reject (a/fem-assemble-poisson (car (parse-lisp "#(__struct_fem_mesh/femmesh 1)")) lim f/fem-one bc)))
       (24 (reject (s/fem-solve-pcg (car sys) (cdr sys) 'ssor 1.0e-12 w)))
       (25 (reject (s/fem-solve-pcg (car sys) (cdr sys) 'jacobi bad 50)))
-      (26 (reject (s/fem-solve-pcg (car (parse-lisp "#(__struct_sparse_core/csrmatrix 1152921504606846976 2 0 0 0)"))
+      (26 (reject (s/fem-solve-pcg (car (parse-lisp "#(__struct_num.sparse_core/csrmatrix 1152921504606846976 2 0 0 0)"))
                     (cdr sys) 'ssor 1.0e-12 50)))
       (27 (reject (s/fem-error-norms mesh u f/fem-zero cb f/fem-zero)))
       (28 (reject (s/fem-kelly-indicators mesh (f64-vec-make (len u) bad))))
@@ -90,7 +90,7 @@
 ;; Checks structural forgeries with correct packed field types but inconsistent topology and CSR lengths.
 (def- structural ((mesh m/FemMesh) (lim m/FemLimits) (sys a/FemSystem)) -> bool
   (let* ((p (sp/csrmatrix-indptr (car sys))) (j (sp/csrmatrix-indices (car sys))) (d (sp/csrmatrix-data (car sys)))
-         (wide-mat (vec '__struct_sparse_core/csrmatrix 4611686018427387904 4 p j d))
+         (wide-mat (vec '__struct_num.sparse_core/csrmatrix 4611686018427387904 4 p j d))
          (b (cdr sys)) (ptr (i32-vec-from-list (list 0 1 3 1 3)))
          (invalid (sp/make-csrmatrix 4 4 ptr (i32-vec-make 3 0) (f64-vec-make 3 1.0)))
          (forged (vec '__struct_fem_mesh/femmesh (m/femmesh-x mesh) (m/femmesh-y mesh) (m/femmesh-tris mesh) 1

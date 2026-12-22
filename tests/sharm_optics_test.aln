@@ -1,7 +1,7 @@
 ;;; Analytical, quadrature, and independent reference oracles for spherical and optical kernels.
 (import result :as r)
-(import sharm_basis :as b)
-(import sharm_transform :as sh)
+(import num.sharm_basis :as b)
+(import num.sharm_transform :as sh)
 (import optics_tmm :as o)
 (import ml.math_pure :as math)
 (import stats.num :as num)

@@ -31,7 +31,7 @@ The IR has no operation that allocates, blocks, calls the operating system, or t
   - native ARM64: a lower median buffer-time fraction and a lower p99.99 compute duration (§2.4);
   - web: a lower median real-time factor in offline browser rendering (§2.4), and a lower p99.99 compute duration in the engine harness (Node and Bun, labeled as engine tests), because browsers do not expose per-callback timing (§10.5).
 - **G4, assurance:** Lean 4 theorems (Init-only, `0 sorry`, `#print axioms` on every public theorem) over the checked IR, object audits, and differential parity across every backend.
-- **G5, reuse:** build on [`lib/dsp.aln`](../../../lib/dsp.aln), [`lib/dsp_filter.aln`](../../../lib/dsp_filter.aln), [`lib/dsp_spectral.aln`](../../../lib/dsp_spectral.aln), [`lib/fft.aln`](../../../lib/fft.aln), [`lib/audio_pcm.aln`](../../../lib/audio_pcm.aln), [`lib/wav.aln`](../../../lib/wav.aln), and [`lib/acoust_room.aln`](../../../lib/acoust_room.aln) without editing them.
+- **G5, reuse:** build on [`lib/dsp.aln`](../../../lib/dsp.aln), [`lib/dsp_filter.aln`](../../../lib/dsp_filter.aln), [`lib/dsp_spectral.aln`](../../../lib/dsp_spectral.aln), [`lib/num/fft.aln`](../../../lib/num/fft.aln), [`lib/audio_pcm.aln`](../../../lib/audio_pcm.aln), [`lib/wav.aln`](../../../lib/wav.aln), and [`lib/acoust_room.aln`](../../../lib/acoust_room.aln) without editing them.
 - **Performance-gap loop (this design's policy):** whenever a comparator wins a workload, profile it, improve lowering or scheduling, and re-measure. Publish any remaining gap with its measured cause, following the honest-tradeoffs rule in [`docs/writing-style-guide.md`](../../writing-style-guide.md#2-timelessness--big-picture-developer-metrics) and the benchmark refresh rules in [`AGENTS.md`](../../../AGENTS.md).
 
 ### 2.2 Non-goals (first release)
@@ -41,7 +41,7 @@ The IR has no operation that allocates, blocks, calls the operating system, or t
 - Changing graph topology while a stream runs. On iOS and Android, kernels are generated at app build time; parameters, tables, and events change at run time.
 - Cycle-accurate worst-case execution time proofs. The proven bound counts IR operations; time is measured.
 - An x86-64 SIMD backend. x86-64 runs the C11 translation for development and CI only.
-- Edits to shared code: `lib/dsp*`, `lib/fft*`, `lib/audio*.aln`, `lib/acoust_*`, `src/`, `lib/touch/`, `ext/touch/`, and every cryptography module.
+- Edits to shared code: `lib/dsp*`, `lib/num/fft*`, `lib/audio*.aln`, `lib/acoust_*`, `src/`, `lib/touch/`, `ext/touch/`, and every cryptography module.
 
 ### 2.3 Evidence classes
 
@@ -88,7 +88,7 @@ Each claim belongs to exactly one class:
   - 129-tap FIR: 4.7x slower than C (scalar, two bounds-checked loads per multiply-add, while GCC packs AVX).
   - FFT convolution: 2.7x slower than C.
   - Resampling plus mel spectrogram: 3.0x slower than C.
-- [`lib/fft.aln`](../../../lib/fft.aln) and [`lib/fft_plan.aln`](../../../lib/fft_plan.aln) provide plans and transforms. [`lib/audio_pcm.aln`](../../../lib/audio_pcm.aln) is the PCM value layer and [`lib/wav.aln`](../../../lib/wav.aln) a pure WAV byte codec; benchmark drivers do the file I/O. [`lib/acoust_room.aln`](../../../lib/acoust_room.aln) synthesizes room impulse responses by the image-source method.
+- [`lib/num/fft.aln`](../../../lib/num/fft.aln) and [`lib/num/fft_plan.aln`](../../../lib/num/fft_plan.aln) provide plans and transforms. [`lib/audio_pcm.aln`](../../../lib/audio_pcm.aln) is the PCM value layer and [`lib/wav.aln`](../../../lib/wav.aln) a pure WAV byte codec; benchmark drivers do the file I/O. [`lib/acoust_room.aln`](../../../lib/acoust_room.aln) synthesizes room impulse responses by the image-source method.
 - In this design they run only on control threads and in tests: coefficient design, reference outputs, impulse responses for convolution and echo-path test vectors, and WAV encoding for benchmarks.
 
 ### 3.2 Why ordinary Alien code does not run on the audio thread

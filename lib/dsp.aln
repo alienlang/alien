@@ -32,7 +32,7 @@
 
   (import result :as res)
   (import ml.math_pure :as mp)
-  (import fft :as fft)
+  (import num.fft :as fft)
   (import audio_pcm :as pcm)
   (import wav :as wav)
   (import dsp_core :as dc)

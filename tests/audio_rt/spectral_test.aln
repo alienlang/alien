@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/spectral_test.aln -- Wave 4 Slice 1 verification:
-;;;   1. Mixed-radix SIMD128 FFT/IFFT parity vs `lib/fft.aln` (f64) & round-trip across ALL 7 sizes 64..4096.
+;;;   1. Mixed-radix SIMD128 FFT/IFFT parity vs `lib/num/fft.aln` (f64) & round-trip across ALL 7 sizes 64..4096.
 ;;;   2. STFT 50% overlap-add COLA reconstruction (`N = 128` & `N = 512`) + 3-backend audits.
 ;;;   3. W4 stereo uniformly partitioned convolution exact parity vs `lib/dsp_spectral.aln` (`dsp-convolve-direct`)
 ;;;      with `latency = 128`, plus full 1.0 s (375-partition) W4 3-backend compilation & audits.
@@ -9,7 +9,7 @@
 ;;; Pure (`--strict-types --caps none -O2`). Returns 0 when all groups pass, else 1-based failing group index.
 (import result :as res)
 (import ml.math_pure :as mp)
-(import fft :as fft)
+(import num.fft :as fft)
 (import dsp_spectral :as dsx)
 (import audio_rt.ir :as ir)
 (import audio_rt.eval :as ev)
@@ -72,7 +72,7 @@
        (let ((o0 (sc/sched-init p-fused (sc/sched-empty p-fused) sr)))
          (fx= (car o0) (sc/ADSP-OK)))))
 
-;; Verify one FFT size `n`: forward parity vs `lib/fft.aln` AND IFFT round-trip error < `tol`.
+;; Verify one FFT size `n`: forward parity vs `lib/num/fft.aln` AND IFFT round-trip error < `tol`.
 (def- check-one-fft ((n i64) (tol-fwd f64) (tol-rt f64)) -> bool
   (let* ((pf (nfft/fft-test-program n nil t))
          (pi (nfft/fft-test-program n t t))
@@ -105,7 +105,7 @@
          (f64< e-re tol-fwd) (f64< e-im tol-fwd)
          (f64< e-rtr tol-rt) (f64< e-rti tol-rt))))
 
-;; 1. All 7 mixed-radix FFT sizes 64..4096 pass exact parity vs `lib/fft.aln` & round-trip, plus 3-backend audits.
+;; 1. All 7 mixed-radix FFT sizes 64..4096 pass exact parity vs `lib/num/fft.aln` & round-trip, plus 3-backend audits.
 (def- t-fft-all-sizes () -> bool
   (and (check-one-fft 64 5.0e-5 5.0e-6)
        (check-one-fft 128 1.0e-4 5.0e-6)

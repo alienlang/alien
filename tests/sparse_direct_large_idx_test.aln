@@ -1,8 +1,8 @@
 ;;; tests/sparse_direct_large_idx_test.aln -- 64-bit native -O2-only boundary tests for 2^26+1 indices and 2^26-1 st cap.
 ;;; Covers sd-permute-sym / sd-permute-sym-fast at n = 67,108,865 (valid symmetric under identity/swap/reverse perms,
 ;;; unbalanced asymmetric, balanced 3-cycle asymmetric, value-asymmetric) and sd-amd-fast-st at sl = 67,108,863 vs 67,108,864.
-(import sparse :as sp)
-(import sparse_direct_sym :as sds)
+(import num.sparse :as sp)
+(import num.sparse_direct_sym :as sds)
 
 ;; Fills v[i..n) with i.
 (def- fill-iota ((v !i32-vec) (i i64) (n i64)) -> i32-vec

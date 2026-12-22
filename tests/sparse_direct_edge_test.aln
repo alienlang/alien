@@ -3,12 +3,12 @@
 ;;; Zero exception capability (`--caps none`) proves 0 raises statically and dynamically.
 
 (import result :as r)
-(import sparse :as sp)
-(import sparse_core :as sc)
-(import sparse_amd :as amd)
-(import sparse_direct_sym :as sds)
-(import sparse_direct :as sd)
-(import sparse_eigen :as se)
+(import num.sparse :as sp)
+(import num.sparse_core :as sc)
+(import num.sparse_amd :as amd)
+(import num.sparse_direct_sym :as sds)
+(import num.sparse_direct :as sd)
+(import num.sparse_eigen :as se)
 
 ;; Deterministic 32-bit LCG step for portable hostile trial generation.
 (def- lcg ((x i64)) -> i64
@@ -387,7 +387,7 @@
                            (f64< (f64- (f64-vec-ref x 1) 3.0) 1.0e-12)
                            (f64> (f64- (f64-vec-ref x 1) 3.0) -1.0e-12))))))))))
 
-;; Verifies sparse_amd -valid helpers and sparse-chol-build-snlen fail closed on forged/unsymmetric CSRs and bad bounds.
+;; Verifies num.sparse_amd -valid helpers and sparse-chol-build-snlen fail closed on forged/unsymmetric CSRs and bad bounds.
 (def- check-amd-valid-guards () -> bool
   (let* ((forged (sp/make-csrmatrix 5 5 (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
          (unsym (sp/make-csrmatrix 2 2 (i32-vec-from-list (list 0 2 2)) (i32-vec-from-list (list 0 1))

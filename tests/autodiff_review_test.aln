@@ -1,8 +1,8 @@
 ;;; Review regressions: constant powers, irrelevant overflowing adjoints, and one-sided boxes.
-(import autodiff :as ad)
-(import autodiff_rev :as rev)
-(import autodiff_vec :as vrev)
-(import autodiff_rules :as rules)
+(import num.autodiff :as ad)
+(import num.autodiff_rev :as rev)
+(import num.autodiff_vec :as vrev)
+(import num.autodiff_rules :as rules)
 (import ml.math_pure :as math)
 (import nlsq :as lm)
 (import nlsq_linear :as lin)
@@ -854,7 +854,7 @@
          (ok-bin (and (l-eq (j4-slot wb 5) a5) (l-eq (j4-slot wb 4) m4) (l-eq (j4-slot wb 3) (l-mul (j4-slot wr 1) m4)))))
     (and ok-distinct ok-fused ok-bin)))
 
-;; A caller-owned function sharing an autodiff macro's bare name; fusion must call it, never inline autodiff's op.
+;; A caller-owned function sharing a num.autodiff macro's bare name; fusion must call it, never inline num.autodiff's op.
 (def- ad-jet4-sq ((ws !f64-vec) (dst i64) (a i64)) -> !f64-vec (f64-vec-set ws (fx* dst 5) 42.0))
 
 ;; Caller slot names matching ad-jet4-exp's internal bindings must not be captured (destination and source).
@@ -1057,7 +1057,7 @@
          (rev/ad-tbuf-ok? bz 4) (u64= (f64->bits (f64-vec-ref bz 1)) (f64->bits nz)) (f64= (f64-vec-ref bz 5) 1.0)
          (not (rev/ad-tbuf-ok? bi 4)) (not (rev/ad-tbuf-ok? bn 4)))))
 
-;; Runs all autodiff review checks and returns AUTODIFF_REVIEW_OK on full pass.
+;; Runs all num.autodiff review checks and returns AUTODIFF_REVIEW_OK on full pass.
 ;; True when ad-tbuf-val-sin records exactly math_pure sin(x) and cos(x) bits on a valid 4-slot buffer.
 (def- tbuf-sin-bits-ok? ((x f64) (lim ad/AdLimits)) -> bool
   (let* (((b0 !f64-vec) (f64-vec-set (rev/ad-tbuf-new-buf 4 lim) 0 x))
@@ -1948,7 +1948,7 @@
                         (f64= (vrev/ad-vtape-adj-at as2 ms2 0 0) 1.0))))
     (and ok-mask ok-fold ok-slice)))
 
-;; Runs all autodiff review checks and returns AUTODIFF_REVIEW_OK on full pass.
+;; Runs all num.autodiff review checks and returns AUTODIFF_REVIEW_OK on full pass.
 (def main () -> str
   (let ((r (report)))
     (if (and (equal r "pow=111111111 active-pow=111 leaf=111111111111 active-adj=11 box=1111111 h1=111 m4=1111 m5=1")

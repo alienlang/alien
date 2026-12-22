@@ -3,7 +3,7 @@
 ;;; -O1, -O2, GC64K, AArch64 -O2, and 1-core vs 8-core execution.
 
 (import result :as r)
-(import fft :as fft)
+(import num.fft :as fft)
 (import ml.math_pure :as mp)
 (import crypto_hash :as ch)
 (import quantum_sv :as sv)

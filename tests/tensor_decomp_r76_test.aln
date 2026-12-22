@@ -7,11 +7,11 @@
 ;;; power-of-two bond gauges never change a train's observables. Each check prints PASS or FAIL.
 (import result :as r)
 (import macros :as m)
-(import linalg_core :as l)
-(import linalg_decomp :as d)
-(import tensor_core :as c)
-(import tensor_tucker :as tk)
-(import tensor_tt :as tt)
+(import num.linalg_core :as l)
+(import num.linalg_decomp :as d)
+(import num.tensor_core :as c)
+(import num.tensor_tucker :as tk)
+(import num.tensor_tt :as tt)
 
 ;; Relative difference in the units of the reference, without forming an overflowing reciprocal.
 (def- rel ((got f64) (want f64)) -> f64

@@ -1,8 +1,8 @@
 ;;; Wide integer, forged record, pole, and bounded allocation validation.
 (import result :as r)
-(import specfn_bessel :as b)
-(import specfn_elliptic :as e)
-(import specfn_other :as o)
+(import num.specfn_bessel :as b)
+(import num.specfn_elliptic :as e)
+(import num.specfn_other :as o)
 (import stats.num :as n)
 
 ;; Exercises both non-fixnum signed integers and arbitrary-precision input representations.
@@ -21,13 +21,13 @@
 (def- (forged a) ((k i64)) -> a
   (let ((v (car (parse-lisp
                   (case (fxand k 7)
-                    ((0) "#(__struct_specfn_bessel/specfnlimits)")
-                    ((1) "#(__struct_specfn_bessel/specfnlimits 4611686018427387904)")
-                    ((2) "#(__struct_specfn_bessel/specfnlimits -9223372036854775808)")
-                    ((3) "#(__struct_specfn_bessel/specfnlimits 10 99)")
-                    ((4) "#(__struct_specfn_bessel/specfnlimits 64.0)")
-                    ((5) "#(__struct_specfn_bessel/specfnlimits nope)")
-                    ((6) "#(__struct_specfn_bessel/specfnlimits 33554433)")
+                    ((0) "#(__struct_num.specfn_bessel/specfnlimits)")
+                    ((1) "#(__struct_num.specfn_bessel/specfnlimits 4611686018427387904)")
+                    ((2) "#(__struct_num.specfn_bessel/specfnlimits -9223372036854775808)")
+                    ((3) "#(__struct_num.specfn_bessel/specfnlimits 10 99)")
+                    ((4) "#(__struct_num.specfn_bessel/specfnlimits 64.0)")
+                    ((5) "#(__struct_num.specfn_bessel/specfnlimits nope)")
+                    ((6) "#(__struct_num.specfn_bessel/specfnlimits 33554433)")
                     (else "#(specfnlimits 64)"))))))
     (at (vec 0 v) 1)))
 

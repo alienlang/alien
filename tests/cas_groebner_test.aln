@@ -1,9 +1,9 @@
 ;;; Independent pinned CAS oracles and exact algebraic certificates, with no capabilities.
 (import result :as r)
-(import rational :as q)
-(import cas_poly :as p)
-(import cas_sturm :as st)
-(import cas_groebner :as g)
+(import num.rational :as q)
+(import num.cas_poly :as p)
+(import num.cas_sturm :as st)
+(import num.cas_groebner :as g)
 
 ;; Unwraps intermediates only in checks which must fail on any error.
 (defmacro check-let (bnds body)

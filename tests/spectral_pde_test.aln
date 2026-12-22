@@ -1,8 +1,8 @@
 ;;; Analytical oracles for periodic Fourier PDE evolution and coefficient setup.
 
-(import spectral_pde :as p)
-(import spectral_etd :as etd)
-(import fft :as fft)
+(import num.spectral_pde :as p)
+(import num.spectral_etd :as etd)
+(import num.fft :as fft)
 (import ml.math_pure :as math)
 (import ml.num :as num)
 (import result :as r)

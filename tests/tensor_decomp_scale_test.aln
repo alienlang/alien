@@ -1,11 +1,11 @@
 ;;; Regression oracles for scale-safe QR, CP-ALS and compressed train operations.
 (import result :as r)
 (import macros :as m)
-(import linalg_core :as l)
-(import linalg_decomp :as d)
-(import tensor_core :as c)
-(import tensor_tucker :as tk)
-(import tensor_tt :as tt)
+(import num.linalg_core :as l)
+(import num.linalg_decomp :as d)
+(import num.tensor_core :as c)
+(import num.tensor_tucker :as tk)
+(import num.tensor_tt :as tt)
 
 ;; Divides lane-by-lane so reference calculations never form an overflowing reciprocal.
 (def- units ((src f64-vec) (dst !f64-vec) (scale f64) (i i64)) -> f64-vec
@@ -140,7 +140,7 @@
 ;; Accepts only a typed Err result from a validated public export.
 (def- (rejected-res A) ((x (r/Result A str))) -> bool (match x ((r/Err _) t) ((r/Ok _) nil)))
 
-;; M2: new tensor_core public exports must reject negative, zero, oversized, wide-int and NaN inputs cleanly.
+;; M2: new num.tensor_core public exports must reject negative, zero, oversized, wide-int and NaN inputs cleanly.
 (def- export-validation-oracle ((lim c/TensorLimits)) -> (r/Result bool str)
   (let* ((m22 (l/make-matrix 2 2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0))))
          (mbad (l/make-matrix 2 2 (f64-vec-from-list (list 1.0 (f64 "nan") 0.0 1.0))))

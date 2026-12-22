@@ -1,11 +1,11 @@
-;;; bench/linalg_fft/alien_arm.aln -- Alien -O2 benchmark arm for fft and linalg
+;;; bench/linalg_fft/alien_arm.aln -- Alien -O2 benchmark arm for num.fft and num.linalg
 ;;; Usage: build/alien -O2 --strict-types --lib-dir lib --file bench/linalg_fft/alien_arm.aln --bin <bin>
 ;;;        <bin> --call main -- <workload> <reps>
 
-(import fft :as fft)
-(import fft_plan :as fp)
-(import linalg :as la)
-(import linalg_core :as lc)
+(import num.fft :as fft)
+(import num.fft_plan :as fp)
+(import num.linalg :as la)
+(import num.linalg_core :as lc)
 (import result :as r)
 
 ;; Unwraps an Ok ComplexVec or raises.

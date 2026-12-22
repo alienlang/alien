@@ -8,7 +8,7 @@
 ;;; The workloads are frozen: changing one changes its budgets, so edit them only together with
 ;;; bench/perf_guard/budgets.json.
 
-(import fft :as fft)
+(import num.fft :as fft)
 (import html5 :as h5)
 (import png :as png)
 (import jpeg :as jpg)

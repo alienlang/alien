@@ -4,9 +4,9 @@
 (import bem_laplace :as l)
 (import bem_hmatrix :as h)
 (import ml.math_pure :as m)
-(import sparse_core :as sp)
-(import linalg_core :as lc)
-(import linalg_decomp :as ld)
+(import num.sparse_core :as sp)
+(import num.linalg_core :as lc)
+(import num.linalg_decomp :as ld)
 
 ;; Packed lane shorthand for numerical fixtures.
 (defmacro rf (v i) `(f64-vec-ref ,v ,i))

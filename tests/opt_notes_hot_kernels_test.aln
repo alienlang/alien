@@ -62,11 +62,11 @@
     (list "dsp-lib-all" "bench/dsp/alien_arm.aln"
           (list "--opt-notes-fn" "dsp_spectral/mel-sparse-spans,dsp_spectral/mel-sparse-fill,ml.math_pure/sin,ml.math_pure/pow"))
     (list "linalg-fft-lib-all" "bench/linalg_fft/alien_arm.aln"
-          (list "--opt-notes-fn" "fft/fft-with-plan,fft/rfft-with-plan,linalg/mat-mul,linalg/lu-solve,linalg/chol,linalg/qr"))
+          (list "--opt-notes-fn" "num.fft/fft-with-plan,num.fft/rfft-with-plan,num.linalg/mat-mul,num.linalg/lu-solve,num.linalg/chol,num.linalg/qr"))
     (list "audio-opus-lib-all" "bench/audio_rt/bench_opus.aln"
           (list "--opt-notes-fn" "audio_rt.opus/opus-decode-packet,audio_rt.opus/opus-encode-packet,audio_rt.opus_celt_dec/celt-decode-frame"))
     (list "perf-guard-domain-pwf" "bench/perf_guard/domain.aln"
-          (list "--opt-notes-fn" "fft/fft-real,png/png-encode,png/png-decode-image,jpeg/jpeg-decode-image,jpeg_enc/jpeg-encode"
+          (list "--opt-notes-fn" "num.fft/fft-real,png/png-encode,png/png-decode-image,jpeg/jpeg-decode-image,jpeg_enc/jpeg-encode"
                 "--opt-notes-pass" "pwf"))
     (list "db-pager-lib-all" "bench/db/bench_pager_alndb.aln"
           (list "--opt-notes-fn" "db.pager/pager-get,db.pager/pager-put,db.pager_gap/lb-find-ix,db.pager_gap/dir-find-ix,db.pager_gap/gap-insert,db.pager_gap/entry-insert"))

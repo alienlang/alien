@@ -1,4 +1,4 @@
-;;; Round-78 regressions for tensor_decomp and linalg_decomp: the round-76 bond balancing shifted every right
+;;; Round-78 regressions for tensor_decomp and num.linalg_decomp: the round-76 bond balancing shifted every right
 ;;; slice by its peak alone, so a lane far below the peak of its slice (a one-core train [1e-200, 1e200], or a last core
 ;;; whose rows carry 1e-200 and 1e200) was flushed to zero in tt-to-dense, tt-eval and tt-dot; qr took the unscaled
 ;;; path whenever the panel's overall peak was in range, so a 1e-270 or subnormal column beside an in-range one lost its
@@ -12,11 +12,11 @@
 ;;; core in tt-to-dense, and false overflow against a slice parked at 2^1023. Each check prints PASS or FAIL.
 (import result :as r)
 (import macros :as m)
-(import linalg_core :as l)
-(import linalg_decomp :as d)
-(import tensor_core :as c)
-(import tensor_tucker :as tk)
-(import tensor_tt :as tt)
+(import num.linalg_core :as l)
+(import num.linalg_decomp :as d)
+(import num.tensor_core :as c)
+(import num.tensor_tucker :as tk)
+(import num.tensor_tt :as tt)
 
 ;; Relative difference in the units of the reference.
 (def- rel ((got f64) (want f64)) -> f64

@@ -5,7 +5,7 @@
 (import series.econ_iv :as iv)
 (import series.econ_causal :as c)
 (import series.econ_scm :as scm)
-(import linalg_core :as m)
+(import num.linalg_core :as m)
 
 ;; Stop at the first unexpected checked error so the runner cannot mistake it for a pass.
 (def- (require-ok a) ((answer (r/Result a str))) -> a
