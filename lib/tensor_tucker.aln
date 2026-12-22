@@ -113,14 +113,14 @@
       (m/let-result (r/Ok r/Err) ((z (c/tensor-new (c/tensor-shape x) err lim)))
         (c/tensor-norm z lim))))
 
-  ;; Fast 3D HOOI sweep reusing X x_0 U_0^T across modes 1 and 2 and forming G directly from P_2 x_2 U_2^T.
-  (def- hooi-sweep-3d ((x c/Tensor) (ranks i64-vec) (as (vec l/Matrix)) (lim c/TensorLimits)) -> (r/Result Tucker str)
-    (m/let-result (r/Ok r/Err) ((p0a (c/tensor-mode-prod x 1 (fast-tr (at as 1)) lim))
-                               (p0 (c/tensor-mode-prod p0a 2 (fast-tr (at as 2)) lim))
-                               (u0 (basis p0 0 (at ranks 0) lim))
+  ;; Fast 3D HOOI sweep reusing X_(2) (K, I, J) via one tiled GEMM z2 = U_2^T * X_(2) for BOTH p0 and p1 (eliminates full-tensor mode-1!).
+  (def- hooi-sweep-3d ((x c/Tensor) (x2t c/Tensor) (ranks i64-vec) (as (vec l/Matrix)) (lim c/TensorLimits)) -> (r/Result Tucker str)
+    (m/let-result (r/Ok r/Err) ((z2 (c/tensor-mode-prod x2t 0 (fast-tr (at as 2)) lim))
+                               (p0 (c/tensor-mode-prod z2 2 (fast-tr (at as 1)) lim))
+                               (u0 (basis p0 1 (at ranks 0) lim))
+                               (p1 (c/tensor-mode-prod z2 1 (fast-tr u0) lim))
+                               (u1 (basis p1 2 (at ranks 1) lim))
                                (x0 (c/tensor-mode-prod x 0 (fast-tr u0) lim))
-                               (p1 (c/tensor-mode-prod x0 2 (fast-tr (at as 2)) lim))
-                               (u1 (basis p1 1 (at ranks 1) lim))
                                (p2 (c/tensor-mode-prod x0 1 (fast-tr u1) lim))
                                (u2 (basis p2 2 (at ranks 2) lim))
                                (g (c/tensor-mode-prod p2 2 (fast-tr u2) lim)))
@@ -149,18 +149,26 @@
         (m/let-result (r/Ok r/Err) ((a (tensor-tucker-reconstruct tk lim)))
           (explicit-residual x a lim)))))
 
+  ;; Builds pre-transposed (K, I, J) tensor view X_(2) once before 3D HOOI sweeps so z2 = U_2^T * X_(2) is a single GEMM.
+  (def- make-x2t ((x c/Tensor) (lim c/TensorLimits)) -> (r/Result c/Tensor str)
+    (let ((sh (c/tensor-shape x)))
+      (if (not (fx= (len sh) 3)) (r/Ok x)
+        (let ((ii (at sh 0)) (jj (at sh 1)) (kk (at sh 2)))
+          (m/let-result (r/Ok r/Err) ((tr (l/mat-transpose (l/make-matrix (fx* ii jj) kk (c/tensor-data x)))))
+            (c/tensor-new (put (put (put (i64-vec-make 3 0) 0 kk) 1 ii) 2 jj) (l/matrix-data tr) lim))))))
+
   ;; Rejects a non-improving sweep so returned HOOI is never worse than its initializer.
-  (def- hooi-loop ((x c/Tensor) (xnorm f64) (ranks i64-vec) (tk Tucker) (err f64) (left i64) (tol f64)
+  (def- hooi-loop ((x c/Tensor) (x2t c/Tensor) (xnorm f64) (ranks i64-vec) (tk Tucker) (err f64) (left i64) (tol f64)
                    (lim c/TensorLimits)) -> (r/Result Tucker str)
     (if (or (fx<= left 0) (f64= err 0.0)) (r/Ok tk)
       (m/let-result (r/Ok r/Err) ((next (if (fx= (len ranks) 3)
-                                          (hooi-sweep-3d x ranks (tucker-factors tk) lim)
+                                          (hooi-sweep-3d x x2t ranks (tucker-factors tk) lim)
                                           (hooi-sweep-nd x ranks (tucker-factors tk) 0 lim)))
                                  (e (hooi-err x xnorm next lim)))
         (cond
           ((f64> e err) (r/Ok tk))
           ((not (f64> (f64- 1.0 (f64/ e err)) tol)) (r/Ok next))
-          (t (hooi-loop x xnorm ranks next e (fx- left 1) tol lim))))))
+          (t (hooi-loop x x2t xnorm ranks next e (fx- left 1) tol lim))))))
 
   ;; Refines an ST-HOSVD with bounded alternating orthogonal projections and a relative stopping rule.
   (def tensor-hooi ((x c/Tensor) (ranks i64-vec) (sweeps int) (tol f64) (lim c/TensorLimits)) -> (r/Result Tucker str)
@@ -169,8 +177,9 @@
       (r/Err "tucker: invalid HOOI controls")
       (m/let-result (r/Ok r/Err) ((init (tensor-st-hosvd x ranks lim))
                                  (xnorm (c/tensor-norm x lim))
-                                 (e (hooi-err x xnorm init lim)))
-        (hooi-loop x xnorm ranks init e (narrow sweeps) tol lim))))
+                                 (e (hooi-err x xnorm init lim))
+                                 (x2t (if (fx> (narrow sweeps) 0) (make-x2t x lim) (r/Ok x))))
+        (hooi-loop x x2t xnorm ranks init e (narrow sweeps) tol lim))))
 
   ;; Validates an entire CP model before assembling intermediates for its Khatri-Rao product.
   (def- cp-shape ((as (vec l/Matrix)) (rank i64) (i i64) (sh !i64-vec) (lim c/TensorLimits)) -> (r/Result i64-vec str)
@@ -359,164 +368,48 @@
   ;; Maximum absolute value over finite v[0..n) via shared 8-wide %zmm min/max kernel.
   (def- max-abs-fast ((v f64-vec) (n i64)) -> f64 (c/zmm-max-abs v n))
 
-  ;; Computes 4 columns T0[to+c..+4) = X[xo..xo+kk) * C[0..kk, c..+4) in one pass over X (4x fewer X loads, #505 BCE, bit-exact).
-  (def- t0-dot4 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (xd f64-vec) (cd f64-vec) (xo i64)
-                 (c i64) (r i64) (k i64) (kk i64) (to i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= k kk)
-      (let* ((o0 (fx+ to c))
-             ((o1 !f64-vec) (f64-vec-set out o0 a0))
-             ((o2 !f64-vec) (f64-vec-set o1 (fx+ o0 1) a1))
-             ((o3 !f64-vec) (f64-vec-set o2 (fx+ o0 2) a2)))
-        (f64-vec-set o3 (fx+ o0 3) a3))
-      (let ((xv (f64-vec-ref xd (fx+ xo k))) (ci (fx+ (fx* k r) c)))
-        (t0-dot4 (f64+ a0 (f64* xv (f64-vec-ref cd ci)))
-          (f64+ a1 (f64* xv (f64-vec-ref cd (fx+ ci 1))))
-          (f64+ a2 (f64* xv (f64-vec-ref cd (fx+ ci 2))))
-          (f64+ a3 (f64* xv (f64-vec-ref cd (fx+ ci 3))))
-          xd cd xo c r (fx+ k 1) kk to out))))
-
-  ;; Scalar tail dot product for one column T0[to+c] = X[xo..xo+kk) * C[0..kk, c] (#505 BCE).
-  (def- t0-dot1 ((acc f64) (xd f64-vec) (cd f64-vec) (xo i64) (c i64) (r i64) (k i64) (kk i64)) -> f64
-    (if (fx>= k kk) acc
-      (t0-dot1 (f64+ acc (f64* (f64-vec-ref xd (fx+ xo k)) (f64-vec-ref cd (fx+ (fx* k r) c))))
-        xd cd xo c r (fx+ k 1) kk)))
-
-  ;; Fills one row T0[ij, 0..R) = X[ij, 0..K) * C[0..K, 0..R) in 4-column register-blocked strips + scalar tail.
-  (def- t0-row ((xd f64-vec) (cd f64-vec) (xo i64) (to i64) (k i64) (r i64) (c i64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx>= c r) out)
-      ((fx<= (fx+ c 4) r)
-       (t0-row xd cd xo to k r (fx+ c 4) (t0-dot4 0.0 0.0 0.0 0.0 xd cd xo c r 0 k to out)))
-      (t (t0-row xd cd xo to k r (fx+ c 1) (f64-vec-set out (fx+ to c) (t0-dot1 0.0 xd cd xo c r 0 k))))))
-
-  ;; Contracts mode 2 of 3D tensor X (I x J x K) with C (K x R) -> T0 (I*J x R), reused by both mode 0 and mode 1.
-  (def- build-t0 ((xd f64-vec) (cd f64-vec) (ij-n i64) (k i64) (r i64) (ij i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= ij ij-n) out
-      (build-t0 xd cd ij-n k r (fx+ ij 1) (t0-row xd cd (fx* ij k) (fx* ij r) k r 0 out))))
-
-  ;; 4x-unrolled #505-BCE accumulation out[mo+c..+4) += t0[to+c..+4) * bd[bo+c..+4) with unbroken set chain.
-  (def- m0-r4 ((t0 f64-vec) (bd f64-vec) (to i64) (bo i64) (mo i64) (c i64) (r4 i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= c r4) out
-      (let* ((t0i (fx+ to c)) (b0i (fx+ bo c)) (m0i (fx+ mo c))
-             (v0 (f64+ (f64-vec-ref out m0i) (f64* (f64-vec-ref t0 t0i) (f64-vec-ref bd b0i))))
-             (v1 (f64+ (f64-vec-ref out (fx+ m0i 1)) (f64* (f64-vec-ref t0 (fx+ t0i 1)) (f64-vec-ref bd (fx+ b0i 1)))))
-             (v2 (f64+ (f64-vec-ref out (fx+ m0i 2)) (f64* (f64-vec-ref t0 (fx+ t0i 2)) (f64-vec-ref bd (fx+ b0i 2)))))
-             (v3 (f64+ (f64-vec-ref out (fx+ m0i 3)) (f64* (f64-vec-ref t0 (fx+ t0i 3)) (f64-vec-ref bd (fx+ b0i 3))))))
-        (m0-r4 t0 bd to bo mo (fx+ c 4) r4
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out m0i v0) (fx+ m0i 1) v1) (fx+ m0i 2) v2) (fx+ m0i 3) v3)))))
-
-  ;; Scalar tail accumulation out[mo+c] += t0[to+c] * bd[bo+c] over remaining 0..3 columns.
-  (def- m0-r1 ((t0 f64-vec) (bd f64-vec) (to i64) (bo i64) (mo i64) (c i64) (r i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= c r) out
-      (let ((mi (fx+ mo c)))
-        (m0-r1 t0 bd to bo mo (fx+ c 1) r
-          (f64-vec-set out mi (f64+ (f64-vec-ref out mi) (f64* (f64-vec-ref t0 (fx+ to c)) (f64-vec-ref bd (fx+ bo c)))))))))
-
-  ;; Accumulates M0[i, 0..R) += T0[i, j, 0..R) * B[j, 0..R) using 4x-unrolled #505-BCE loop + tail.
-  (def- m0-r ((t0 f64-vec) (bd f64-vec) (to i64) (bo i64) (mo i64) (c i64) (r i64) (out !f64-vec)) -> !f64-vec
-    (let ((r4 (fxand r -4))) (m0-r1 t0 bd to bo mo r4 r (m0-r4 t0 bd to bo mo c r4 out))))
-
-  ;; Contracts J axis of T0 (I x J x R) against B (J x R) -> M0 (I x R) in O(I*J*R) ops.
-  (def- mttkrp-3d-0 ((t0 f64-vec) (bd f64-vec) (ii i64) (jj i64) (r i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx>= i ii) out)
-      ((fx>= j jj) (mttkrp-3d-0 t0 bd ii jj r (fx+ i 1) 0 out))
-      (t (mttkrp-3d-0 t0 bd ii jj r i (fx+ j 1)
-           (m0-r t0 bd (fx* (fx+ (fx* i jj) j) r) (fx* j r) (fx* i r) 0 r out)))))
-
-  ;; Contracts I axis of reused T0 (I x J x R) against A (I x R) -> M1 (J x R) with zero unfolding or GEMM.
-  (def- mttkrp-3d-1-loop ((t0 f64-vec) (ad f64-vec) (ii i64) (jj i64) (r i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx>= i ii) out)
-      ((fx>= j jj) (mttkrp-3d-1-loop t0 ad ii jj r (fx+ i 1) 0 out))
-      (t (mttkrp-3d-1-loop t0 ad ii jj r i (fx+ j 1)
-           (m0-r t0 ad (fx* (fx+ (fx* i jj) j) r) (fx* i r) (fx* j r) 0 r out)))))
-
-  ;; Computes one row T2[c, 0..JK) = sum_i A[i, c] * X_slab[i, 0..JK) via 4-way fused 8-wide %zmm AXPY (4x fewer acc loads/stores!).
-  (def- build-t2-col ((xrows (vec f64-vec)) (ad f64-vec) (ii i64) (jk i64) (r i64) (c i64) (i i64) (acc !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ i 4) ii)
-       (let ((a0 (f64-vec-ref ad (fx+ (fx* i r) c)))
-             (a1 (f64-vec-ref ad (fx+ (fx* (fx+ i 1) r) c)))
-             (a2 (f64-vec-ref ad (fx+ (fx* (fx+ i 2) r) c)))
-             (a3 (f64-vec-ref ad (fx+ (fx* (fx+ i 3) r) c))))
-         (build-t2-col xrows ad ii jk r c (fx+ i 4)
-           (c/zmm-axpy4-vecs a0 a1 a2 a3 (at xrows i) (at xrows (fx+ i 1)) (at xrows (fx+ i 2)) (at xrows (fx+ i 3)) jk acc))))
-      ((fx>= i ii) acc)
-      (t (let ((a (f64-vec-ref ad (fx+ (fx* i r) c))))
-           (build-t2-col xrows ad ii jk r c (fx+ i 1)
-             (if (f64= a 0.0) acc (c/zmm-axpy-off a (at xrows i) 0 0 jk acc)))))))
+  ;; Zeroes col[0..n) in place for buffer reuse across columns in 3D CP-ALS MTTKRP.
+  (def- zero-col! ((col !f64-vec) (k i64) (n i64)) -> !f64-vec
+    (if (fx>= k n) col (zero-col! (f64-vec-set col k 0.0) (fx+ k 1) n)))
 
   ;; Scatters contiguous column vector col[0..n) once into strided column c of row-major out (n x r).
-  (def- scatter-col ((col f64-vec) (c i64) (r i64) (k i64) (n i64) (out !f64-vec)) -> !f64-vec
+  (def- scatter-col ((col &f64-vec) (c i64) (r i64) (k i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= k n) out
       (scatter-col col c r (fx+ k 1) n (f64-vec-set out (fx+ (fx* k r) c) (f64-vec-ref col k)))))
 
-  ;; Accumulates contiguous column col[0..kk) = sum_j B[j, c] * T2_c[j*kk .. (j+1)*kk) via 4-way fused 8-wide %zmm AXPY!
-  (def- m2-j-col ((t2c f64-vec) (bd f64-vec) (jj i64) (kk i64) (r i64) (c i64) (j i64) (col !f64-vec)) -> f64-vec
+  ;; Accumulates contiguous column col[0..kk) = sum_j B[j, c] * flat[base + j*kk .. +kk) via 4-way fused 8-wide %zmm AXPY!
+  (def- m2-j-col-off ((col !f64-vec) (t2 &f64-vec) (base i64) (bd &f64-vec) (jj i64) (kk i64) (r i64) (c i64) (j i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) jj)
        (let ((b0 (f64-vec-ref bd (fx+ (fx* j r) c)))
              (b1 (f64-vec-ref bd (fx+ (fx* (fx+ j 1) r) c)))
              (b2 (f64-vec-ref bd (fx+ (fx* (fx+ j 2) r) c)))
              (b3 (f64-vec-ref bd (fx+ (fx* (fx+ j 3) r) c)))
-             (o0 (fx* j kk)))
-         (m2-j-col t2c bd jj kk r c (fx+ j 4)
-           (c/zmm-axpy4-off b0 b1 b2 b3 t2c o0 (fx+ o0 kk) (fx+ o0 (fx* 2 kk)) (fx+ o0 (fx* 3 kk)) 0 kk col))))
+             (o0 (fx+ base (fx* j kk))))
+         (m2-j-col-off
+           (c/zmm-axpy4-off b0 b1 b2 b3 t2 o0 (fx+ o0 kk) (fx+ o0 (fx* 2 kk)) (fx+ o0 (fx* 3 kk)) 0 kk col)
+           t2 base bd jj kk r c (fx+ j 4))))
       ((fx>= j jj) col)
       (t (let ((bv (f64-vec-ref bd (fx+ (fx* j r) c))))
-           (m2-j-col t2c bd jj kk r c (fx+ j 1)
-             (if (f64= bv 0.0) col (c/zmm-axpy-off bv t2c (fx* j kk) 0 kk col)))))))
+           (m2-j-col-off
+             (if (f64= bv 0.0) col (c/zmm-axpy-off bv t2 (fx+ base (fx* j kk)) 0 kk col))
+             t2 base bd jj kk r c (fx+ j 1))))))
 
-  ;; Computes mode-2 MTTKRP M2 (K x R) via R 4-way fused 8-wide %zmm contractions followed by contiguous J-reduction.
-  (def- mttkrp-3d-2 ((xrows (vec f64-vec)) (ad f64-vec) (bd f64-vec) (ii i64) (jj i64) (kk i64) (r i64)
-                     (c i64) (out !f64-vec)) -> f64-vec
+  ;; Reduces flat T2 (R x JK) against B (J x R) -> M2 (K x R) reusing one col scratch buffer (zero per-col alloc!).
+  (def- mttkrp-3d-2-flat ((t2 &f64-vec) (bd &f64-vec) (jj i64) (kk i64) (r i64) (c i64)
+                          (col !f64-vec) (out !f64-vec)) -> f64-vec
     (if (fx>= c r) out
-      (let* ((jk (fx* jj kk))
-             (t2c (build-t2-col xrows ad ii jk r c 0 (f64-vec-make jk 0.0)))
-             (col (m2-j-col t2c bd jj kk r c 0 (f64-vec-make kk 0.0))))
-        (mttkrp-3d-2 xrows ad bd ii jj kk r (fx+ c 1) (scatter-col col c r 0 kk out)))))
+      (let* (((c1 !f64-vec) (m2-j-col-off (zero-col! col 0 kk) t2 (fx* c (fx* jj kk)) bd jj kk r c 0))
+             ((o1 !f64-vec) (scatter-col c1 c r 0 kk out)))
+        (mttkrp-3d-2-flat t2 bd jj kk r (fx+ c 1) c1 o1))))
 
-  ;; Packs I slabs of length J*K from 3D tensor X once before the CP-ALS sweep loop.
-  (def- pack-slabs ((xd f64-vec) (ii i64) (jk i64) (i i64) (out (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= i ii) out
-      (pack-slabs xd ii jk (fx+ i 1)
-        (put out i (c/zmm-copy xd (fx* i jk) 0 jk (f64-vec-make jk 0.0))))))
+  ;; Computes mode-2 MTTKRP M2 (K x R) via single tiled l/mat-mul T2 = A^T * X (R x I * I x JK), reading X once!
+  (def- mttkrp-3d-2 ((xd f64-vec) (a l/Matrix) (bd f64-vec) (ii i64) (jj i64) (kk i64) (r i64)
+                     (out !f64-vec)) -> (r/Result f64-vec str)
+    (m/let-result (r/Ok r/Err) ((t2m (l/mat-mul (fast-tr a) (l/make-matrix ii (fx* jj kk) xd))))
+      (r/Ok (mttkrp-3d-2-flat (l/matrix-data t2m) bd jj kk r 0 (f64-vec-make kk 0.0) out))))
 
-  ;; Extracts mode-2 column k (length I*J) from flat 3D tensor xd[ij*K + k] for 8-wide %zmm T0 contraction.
-  (def- pack-xcol-one ((xd f64-vec) (kk i64) (k i64) (ij i64) (ijn i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= ij ijn) dst
-      (pack-xcol-one xd kk k (fx+ ij 1) ijn (f64-vec-set dst ij (f64-vec-ref xd (fx+ (fx* ij kk) k))))))
-
-  ;; Packs all K mode-2 columns of length I*J once before the CP-ALS sweep loop (for I*J >= 64).
-  (def- pack-xcols ((xd f64-vec) (ijn i64) (kk i64) (k i64) (out (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= k kk) out
-      (pack-xcols xd ijn kk (fx+ k 1)
-        (put out k (pack-xcol-one xd kk k 0 ijn (f64-vec-make ijn 0.0))))))
-
-  ;; Builds one column T0_col[c] (length I*J) = sum_k C[k, c] * xcols[k] via 4-way fused 8-wide %zmm AXPY!
-  (def- build-t0-col-avx ((xcols (vec f64-vec)) (cd f64-vec) (ijn i64) (kk i64) (r i64) (c i64) (k i64) (acc !f64-vec)) -> f64-vec
-    (cond
-      ((fx<= (fx+ k 4) kk)
-       (let ((c0 (f64-vec-ref cd (fx+ (fx* k r) c)))
-             (c1 (f64-vec-ref cd (fx+ (fx* (fx+ k 1) r) c)))
-             (c2 (f64-vec-ref cd (fx+ (fx* (fx+ k 2) r) c)))
-             (c3 (f64-vec-ref cd (fx+ (fx* (fx+ k 3) r) c))))
-         (build-t0-col-avx xcols cd ijn kk r c (fx+ k 4)
-           (c/zmm-axpy4-vecs c0 c1 c2 c3 (at xcols k) (at xcols (fx+ k 1)) (at xcols (fx+ k 2)) (at xcols (fx+ k 3)) ijn acc))))
-      ((fx>= k kk) acc)
-      (t (let ((cv (f64-vec-ref cd (fx+ (fx* k r) c))))
-           (build-t0-col-avx xcols cd ijn kk r c (fx+ k 1)
-             (if (f64= cv 0.0) acc (c/zmm-axpy-off cv (at xcols k) 0 0 ijn acc)))))))
-
-  ;; Builds all R columns of T0 (each length I*J) using 4-way fused 8-wide %zmm AXPY.
-  (def- build-t0-cols-avx ((xcols (vec f64-vec)) (cd f64-vec) (ijn i64) (kk i64) (r i64) (c i64)
-                           (out (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= c r) out
-      (build-t0-cols-avx xcols cd ijn kk r (fx+ c 1)
-        (put out c (build-t0-col-avx xcols cd ijn kk r c 0 (f64-vec-make ijn 0.0))))))
-
-  ;; 4-accumulator independent-ILP dot of contiguous slice t0c[off..off+jj4) against factor column bc[0..jj4).
+  ;; 4-accumulator independent-ILP dot of contiguous slice t0t[off..off+jj4) against factor column bc[0..jj4).
   (def- t0c-dot4 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (t0c f64-vec) (bc f64-vec) (off i64) (j i64) (jj4 i64)) -> f64
     (if (fx>= j jj4) (f64+ (f64+ a0 a1) (f64+ a2 a3))
       (let ((ti (fx+ off j)))
@@ -532,25 +425,26 @@
     (if (fx>= j jj) acc
       (t0c-dot1 (f64+ acc (f64* (f64-vec-ref t0c (fx+ off j)) (f64-vec-ref bc j))) t0c bc off (fx+ j 1) jj)))
 
-  ;; Fills column c of M0 (I x R) from T0_col[c] (I x J) and B_col[c] (length J).
-  (def- m0-col-i ((t0c f64-vec) (bc f64-vec) (ii i64) (jj i64) (jj4 i64) (r i64) (c i64) (i i64) (out !f64-vec)) -> !f64-vec
+  ;; Fills column c of M0 (I x R) from row c of flat T0^T (R x IJ) and B_col[c] (length J).
+  (def- m0-col-i ((t0t f64-vec) (base i64) (bc f64-vec) (ii i64) (jj i64) (jj4 i64) (r i64) (c i64) (i i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i ii) out
-      (let* ((off (fx* i jj)) (v (t0c-dot1 (t0c-dot4 0.0 0.0 0.0 0.0 t0c bc off 0 jj4) t0c bc off jj4 jj)))
-        (m0-col-i t0c bc ii jj jj4 r c (fx+ i 1) (f64-vec-set out (fx+ (fx* i r) c) v)))))
+      (let* ((off (fx+ base (fx* i jj))) (v (t0c-dot1 (t0c-dot4 0.0 0.0 0.0 0.0 t0t bc off 0 jj4) t0t bc off jj4 jj)))
+        (m0-col-i t0t base bc ii jj jj4 r c (fx+ i 1) (f64-vec-set out (fx+ (fx* i r) c) v)))))
 
-  ;; Computes M0 (I x R) from column-major T0_cols and B_cols without transposing T0.
-  (def- mttkrp-3d-0-cols ((t0cols (vec f64-vec)) (bcols (vec f64-vec)) (ii i64) (jj i64) (r i64) (c i64)
+  ;; Computes M0 (I x R) from flat T0^T (R x IJ) and B_cols without transposing T0.
+  (def- mttkrp-3d-0-flat ((t0t f64-vec) (bcols (vec f64-vec)) (ii i64) (jj i64) (r i64) (c i64)
                           (out !f64-vec)) -> f64-vec
     (if (fx>= c r) out
-      (mttkrp-3d-0-cols t0cols bcols ii jj r (fx+ c 1)
-        (m0-col-i (at t0cols c) (at bcols c) ii jj (fxand jj -4) r c 0 out))))
+      (mttkrp-3d-0-flat t0t bcols ii jj r (fx+ c 1)
+        (m0-col-i t0t (fx* c (fx* ii jj)) (at bcols c) ii jj (fxand jj -4) r c 0 out))))
 
-  ;; Computes M1 (J x R) directly from reused column-major T0_cols and A1 via 4-way fused 8-wide %zmm + single scatter.
-  (def- mttkrp-3d-1-cols ((t0cols (vec f64-vec)) (ad f64-vec) (ii i64) (jj i64) (r i64) (c i64)
-                          (out !f64-vec)) -> f64-vec
+  ;; Computes M1 (J x R) directly from reused flat T0^T (R x IJ) and A1 reusing one col scratch buffer.
+  (def- mttkrp-3d-1-flat ((t0t &f64-vec) (ad &f64-vec) (ii i64) (jj i64) (r i64) (c i64)
+                          (col !f64-vec) (out !f64-vec)) -> f64-vec
     (if (fx>= c r) out
-      (let ((col (m2-j-col (at t0cols c) ad ii jj r c 0 (f64-vec-make jj 0.0))))
-        (mttkrp-3d-1-cols t0cols ad ii jj r (fx+ c 1) (scatter-col col c r 0 jj out)))))
+      (let* (((c1 !f64-vec) (m2-j-col-off (zero-col! col 0 jj) t0t (fx* c (fx* ii jj)) ad ii jj r c 0))
+             ((o1 !f64-vec) (scatter-col c1 c r 0 jj out)))
+        (mttkrp-3d-1-flat t0t ad ii jj r (fx+ c 1) c1 o1))))
 
   ;; Measures column norms of A (m x r) via fast AVX2 dot fast path, falling back to 2-step scaling only at extreme scales.
   (def- col-norms ((a l/Matrix) (j i64) (r i64) (w !f64-vec)) -> f64-vec
@@ -579,54 +473,63 @@
     (if (fx>= row rows) out
       (rescale-mat src w rows r (fx+ row 1) divide? (rescale-row src w (fx* row r) 0 r divide? out))))
 
+  ;; Rescales symmetric Gram matrix G[i,j] *= w[i]*w[j] in O(r^2) instead of recomputing A^T*A in O(m*r^2).
+  (def- rescale-gram ((g f64-vec) (w f64-vec) (r i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i r) out)
+      ((fx>= j r) (rescale-gram g w r (fx+ i 1) 0 out))
+      (t (let* ((idx (fx+ (fx* i r) j)) (s (f64* (f64-vec-ref w i) (f64-vec-ref w j))))
+           (rescale-gram g w r i (fx+ j 1) (f64-vec-set out idx (f64* (f64-vec-ref g idx) s)))))))
+
+  ;; Renormalizes without changing the represented CP tensor, returning (as-new . col-weights) so callers can rescale Gram!
+  (def- normalize-update-w ((as (vec l/Matrix)) (a l/Matrix) (i i64)) -> (pair (vec l/Matrix) f64-vec)
+    (let* ((a0 (at as 0)) (ad (l/matrix-data a)) (a0d (l/matrix-data a0)) (r (l/matrix-cols a))
+           (w (col-norms a 0 r (f64-vec-make r 0.0)))
+           (au (l/make-matrix (l/matrix-rows a) r (rescale-mat ad w (l/matrix-rows a) r 0 t (f64-vec-make (len ad) 0.0))))
+           (a0u (l/make-matrix (l/matrix-rows a0) r (rescale-mat a0d w (l/matrix-rows a0) r 0 nil (f64-vec-make (len a0d) 0.0)))))
+      (cons (put (put as 0 a0u) i au) w)))
+
   ;; Renormalizes without changing the represented CP tensor, concentrating weights in mode zero.
   (def- normalize-update ((as (vec l/Matrix)) (a l/Matrix) (i i64)) -> (vec l/Matrix)
-    (if (fx= i 0) (put as i a)
-      (let* ((a0 (at as 0)) (ad (l/matrix-data a)) (a0d (l/matrix-data a0)) (r (l/matrix-cols a))
-             (w (col-norms a 0 r (f64-vec-make r 0.0)))
-             (au (l/make-matrix (l/matrix-rows a) r (rescale-mat ad w (l/matrix-rows a) r 0 t (f64-vec-make (len ad) 0.0))))
-             (a0u (l/make-matrix (l/matrix-rows a0) r (rescale-mat a0d w (l/matrix-rows a0) r 0 nil (f64-vec-make (len a0d) 0.0)))))
-        (put (put as 0 a0u) i au))))
+    (if (fx= i 0) (put as i a) (car (normalize-update-w as a i))))
 
-  ;; Fast 3D CP-ALS sweep using dimension-tree T0 reuse (AVX2 xcols when I*J >= 64) + exact Gram/inner-product residual.
-  (def- cp-sweep-3d ((xd f64-vec) (xrows (vec f64-vec)) (xcols (vec f64-vec)) (ii i64) (jj i64) (kk i64)
-                     (as (vec l/Matrix)) (r i64) (ridge f64) (lim c/TensorLimits))
-    -> (r/Result (pair (vec l/Matrix) (pair f64 f64)) str)
-    (let* ((a (at as 0)) (b (at as 1)) (c (at as 2))
-           (n2 (fx* r r)) (ijn (fx* ii jj)) (use-avx (fx> (len xcols) 0))
+  ;; Fast 3D CP-ALS sweep: single unified tiled l/mat-mul path for ALL 3D shapes + O(r^2) Gram rescaling + gc carry!
+  (def- cp-sweep-3d ((xd f64-vec) (xcol f64-vec) (ii i64) (jj i64) (kk i64)
+                     (as (vec l/Matrix)) (gc-in f64-vec) (r i64) (ridge f64) (lim c/TensorLimits))
+    -> (r/Result (pair (pair (vec l/Matrix) f64-vec) (pair f64 f64)) str)
+    (let* ((b (at as 1)) (c (at as 2))
+           (n2 (fx* r r)) (ijn (fx* ii jj))
            (bcols (matrix-cols-vec b 0 r (vec-make r (f64-vec-make 0 0.0))))
            (gb (factor-gram-loop bcols r 0 (f64-vec-make n2 0.0)))
-           (gc (factor-gram c))
-           (t0cols (if use-avx
-                     (build-t0-cols-avx xcols (l/matrix-data c) ijn kk r 0 (vec-make r (f64-vec-make 0 0.0)))
-                     (vec-make 0 (f64-vec-make 0 0.0))))
-           (t0 (if use-avx (f64-vec-make 0 0.0)
-                 (build-t0 xd (l/matrix-data c) ijn kk r 0 (f64-vec-make (fx* ijn r) 0.0))))
-           (m0 (l/make-matrix ii r
-                 (if use-avx
-                   (mttkrp-3d-0-cols t0cols bcols ii jj r 0 (f64-vec-make (fx* ii r) 0.0))
-                   (mttkrp-3d-0 t0 (l/matrix-data b) ii jj r 0 0 (f64-vec-make (fx* ii r) 0.0)))))
-           (g0-sys (mul-ridge gb gc r ridge 0 n2 (f64-vec-make n2 0.0))))
-      (m/let-result (r/Ok r/Err) ((a1 (cp-solve-right g0-sys m0 r ridge lim)))
-        (let* ((ga1 (factor-gram a1))
-               (m1 (l/make-matrix jj r
-                     (if use-avx
-                       (mttkrp-3d-1-cols t0cols (l/matrix-data a1) ii jj r 0 (f64-vec-make (fx* jj r) 0.0))
-                       (mttkrp-3d-1-loop t0 (l/matrix-data a1) ii jj r 0 0 (f64-vec-make (fx* jj r) 0.0)))))
-               (g1-sys (mul-ridge ga1 gc r ridge 0 n2 (f64-vec-make n2 0.0))))
-          (m/let-result (r/Ok r/Err) ((b1-raw (cp-solve-right g1-sys m1 r ridge lim)))
-            (let* ((as1 (normalize-update (vec a1 b c) b1-raw 1))
-                   (a2 (at as1 0)) (b2 (at as1 1))
-                   (ga2 (factor-gram a2)) (gb2 (factor-gram b2))
-                   (m2d (mttkrp-3d-2 xrows (l/matrix-data a2) (l/matrix-data b2) ii jj kk r 0 (f64-vec-make (fx* kk r) 0.0)))
-                   (m2 (l/make-matrix kk r m2d))
-                   (g2-sys (mul-ridge ga2 gb2 r ridge 0 n2 (f64-vec-make n2 0.0))))
-              (m/let-result (r/Ok r/Err) ((c1-raw (cp-solve-right g2-sys m2 r ridge lim)))
-                (let* ((inner (f64-vec-dot m2d (l/matrix-data c1-raw)))
-                       (as2 (normalize-update as1 c1-raw 2))
-                       (g-all (f64-vec-mul (f64-vec-mul (factor-gram (at as2 0)) gb2) (factor-gram (at as2 2))))
-                       (fit-sq (f64-vec-sum g-all)))
-                  (r/Ok (cons as2 (cons inner fit-sq)))))))))))
+           (gc (if (fx> (len gc-in) 0) gc-in (factor-gram c))))
+      (m/let-result (r/Ok r/Err) ((tm (l/mat-mul (fast-tr c) (l/make-matrix kk ijn xcol))))
+        (let* ((t0t (l/matrix-data tm))
+               (m0 (l/make-matrix ii r (mttkrp-3d-0-flat t0t bcols ii jj r 0 (f64-vec-make (fx* ii r) 0.0))))
+               (g0-sys (mul-ridge gb gc r ridge 0 n2 (f64-vec-make n2 0.0))))
+          (m/let-result (r/Ok r/Err) ((a1 (cp-solve-right g0-sys m0 r ridge lim)))
+            (let* ((ga1 (factor-gram a1))
+                   (m1 (l/make-matrix jj r
+                         (mttkrp-3d-1-flat t0t (l/matrix-data a1) ii jj r 0 (f64-vec-make jj 0.0) (f64-vec-make (fx* jj r) 0.0))))
+                   (g1-sys (mul-ridge ga1 gc r ridge 0 n2 (f64-vec-make n2 0.0))))
+              (m/let-result (r/Ok r/Err) ((b1-raw (cp-solve-right g1-sys m1 r ridge lim)))
+                (let* ((nw1 (normalize-update-w (vec a1 b c) b1-raw 1))
+                       (as1 (car nw1)) (wb (cdr nw1))
+                       (a2 (at as1 0)) (b2 (at as1 1))
+                       (ga2 (rescale-gram ga1 wb r 0 0 (f64-vec-make n2 0.0)))
+                       (gb2 (factor-gram b2)))
+                  (m/let-result (r/Ok r/Err)
+                    ((m2d (mttkrp-3d-2 xd a2 (l/matrix-data b2) ii jj kk r (f64-vec-make (fx* kk r) 0.0))))
+                    (let* ((m2 (l/make-matrix kk r m2d))
+                           (g2-sys (mul-ridge ga2 gb2 r ridge 0 n2 (f64-vec-make n2 0.0))))
+                      (m/let-result (r/Ok r/Err) ((c1-raw (cp-solve-right g2-sys m2 r ridge lim)))
+                        (let* ((inner (f64-vec-dot m2d (l/matrix-data c1-raw)))
+                               (nw2 (normalize-update-w as1 c1-raw 2))
+                               (as2 (car nw2)) (wc (cdr nw2))
+                               (ga3 (rescale-gram ga2 wc r 0 0 (f64-vec-make n2 0.0)))
+                               (gc2 (factor-gram (at as2 2)))
+                               (g-all (f64-vec-mul (f64-vec-mul ga3 gb2) gc2))
+                               (fit-sq (f64-vec-sum g-all)))
+                          (r/Ok (cons (cons as2 gc2) (cons inner fit-sq)))))))))))))))
 
   ;; Solves one matrix normal equation against all fibers of the selected mode (general N-D path).
   (def- cp-update ((x c/Tensor) (as (vec l/Matrix)) (mode i64) (rank i64) (ridge f64)
@@ -652,20 +555,20 @@
           (r/Ok (f64/ err norm))))))
 
   ;; Keeps only accepted 3D sweeps; relative errors never increase even with a ridge term.
-  (def- cp-loop-3d ((x c/Tensor) (xrows (vec f64-vec)) (xcols (vec f64-vec)) (ii i64) (jj i64) (kk i64)
-                    (as (vec l/Matrix)) (rnk i64) (left i64) (ridge f64) (tol f64)
+  (def- cp-loop-3d ((x c/Tensor) (xcol f64-vec) (ii i64) (jj i64) (kk i64)
+                    (as (vec l/Matrix)) (gc f64-vec) (rnk i64) (left i64) (ridge f64) (tol f64)
                     (norm f64) (last f64) (hist (list f64)) (lim c/TensorLimits)) -> (r/Result CpResult str)
     (if (or (fx<= left 0) (f64= last 0.0))
       (r/Ok (make-cpresult as (f64-vec-from-list (reverse hist))))
-      (m/let-result (r/Ok r/Err) ((res (cp-sweep-3d (c/tensor-data x) xrows xcols ii jj kk as rnk ridge lim)))
-        (let* ((next (car res)) (stats (cdr res)))
+      (m/let-result (r/Ok r/Err) ((res (cp-sweep-3d (c/tensor-data x) xcol ii jj kk as gc rnk ridge lim)))
+        (let* ((next (car (car res))) (gc2 (cdr (car res))) (stats (cdr res)))
           (m/let-result (r/Ok r/Err) ((rel (cp-rel-3d x next norm (car stats) (cdr stats) lim)))
             (cond
               ((not (l/f64-finite-p rel)) (r/Err "cp: relative residual overflow"))
               ((f64> rel last) (r/Ok (make-cpresult as (f64-vec-from-list (reverse hist)))))
               ((or (not (f64> rel tol)) (not (f64> (f64- last rel) (f64* tol last))))
                (r/Ok (make-cpresult next (f64-vec-from-list (reverse (cons rel hist))))))
-              (t (cp-loop-3d x xrows xcols ii jj kk next rnk (fx- left 1) ridge tol norm rel (cons rel hist) lim))))))))
+              (t (cp-loop-3d x xcol ii jj kk next gc2 rnk (fx- left 1) ridge tol norm rel (cons rel hist) lim))))))))
 
   ;; Keeps only accepted general N-D sweeps; relative errors never increase even with a ridge term.
   (def- cp-loop-nd ((x c/Tensor) (as (vec l/Matrix)) (rnk i64) (left i64) (ridge f64) (tol f64)
@@ -741,13 +644,12 @@
             (let ((rel (f64/ err norm)))
               (if (not (l/f64-finite-p rel)) (r/Err "cp: initial relative residual overflow")
                 (m/let-result (r/Ok r/Err)
-                  ((fit (if (fx= (len sh) 3)
-                          (let* ((ii (at sh 0)) (jj (at sh 1)) (kk (at sh 2)) (ijn (fx* ii jj))
-                                 (xrows (pack-slabs sd ii (fx* jj kk) 0 (vec-make ii (f64-vec-make 0 0.0))))
-                                 (xcols (if (fx>= ijn 64)
-                                          (pack-xcols sd ijn kk 0 (vec-make kk (f64-vec-make 0 0.0)))
-                                          (vec-make 0 (f64-vec-make 0 0.0)))))
-                            (cp-loop-3d scaled xrows xcols ii jj kk as k sweeps ridge tol norm rel (list rel) lim))
+                  ((fit (if (and (fx= (len sh) 3)
+                                 (let ((ij (fx* (at sh 0) (at sh 1))) (jk (fx* (at sh 1) (at sh 2))))
+                                   (fx<= k (fx/ (l/mat-max-elems) (if (fx> ij jk) ij jk)))))
+                          (let ((ii (at sh 0)) (jj (at sh 1)) (kk (at sh 2)))
+                            (m/let-result (r/Ok r/Err) ((tr (l/mat-transpose (l/make-matrix (fx* ii jj) kk sd))))
+                              (cp-loop-3d scaled (l/matrix-data tr) ii jj kk as (f64-vec-make 0 0.0) k sweeps ridge tol norm rel (list rel) lim)))
                           (cp-loop-nd scaled as k sweeps ridge tol norm rel (list rel) lim)))
                    (out (cp-restore (cpresult-factors fit) e)))
                   (r/Ok (make-cpresult out (cpresult-errors fit)))))))))))
