@@ -549,9 +549,36 @@
   (def validator-srcs () -> (list str)
     (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"))
 
+  ;; Partition source list into (.c files . first .aln file or "").
+  (def- split-c-aln ((xs (list str)) (cs (list str)) (aln str)) -> (pair (list str) str)
+    (cond
+      ((null xs) (cons (reverse cs) aln))
+      ((s/ends-with (car xs) ".aln") (split-c-aln (cdr xs) cs (car xs)))
+      (t (split-c-aln (cdr xs) (cons (car xs) cs) aln))))
+
+  ;; Compile .aln harness entrypoint once per (dir, tgt) into a .o shared only within this invocation: every caller's
+  ;; dir is the suite's fresh per-invocation mktemp child, so no .o from an earlier run is ever reused.
+  (def- ensure-aln-obj ((aln str) (tgt str) (dir str)) -> (pair str (? (vec any))) (!io !fs-ro !exec)
+    (let ((o (cat dir (cat "/rt-format-" (cat tgt ".o")))))
+      (cond
+        ((equal aln "") (cons "" nil))
+        ((sh/file-p o) (cons o nil))
+        ((equal tgt "") (cons "" (vec 1 "" "unsupported host alien target")))
+        (t (let ((c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                       "--caps" "ffi,io" "--target" tgt "--file" aln "--out-obj" o) "")))
+             (if (fx= (at c 0) 0) (cons o nil) (cons "" c)))))))
+
   ;; Build the hosted format harness with cc, extra flags, validator sources and hosted harness sources.
   (def build-hosted ((cc str) (flags (list str)) (srcs (list str)) (hosted (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
-    (sh/exec-cmd (cons cc (append (tc/base-flags) (append flags (append srcs (append hosted (list "-o" bin)))))) ""))
+    (let* ((sp (split-c-aln hosted nil ""))
+           (ao (ensure-aln-obj (cdr sp) (tc/host-alien-target) (sh/dirname bin)))
+           (aerr (cdr ao)))
+      (if (not (null aerr))
+        aerr
+        (let* ((has-aln (not (equal (car ao) "")))
+               (efl (if has-aln (cons "-DAMPK_HOSTED_NO_MAIN" flags) flags))
+               (tail (if has-aln (append (list (car ao)) (append (tc/host-link-libs) (list "-lm" "-o" bin))) (list "-o" bin))))
+          (sh/exec-cmd (cons cc (append (tc/base-flags) (append efl (append srcs (append (car sp) tail))))) "")))))
 
   ;; Native harness with one compiler at each level, compared with Alien's verdicts.
   (def run-native ((suite str) (name str) (opts (list str)) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -597,11 +624,29 @@
       (cond
         ((or (null cl) (null lld) (null qemu)) (tc/skip (cat suite " checkers AArch64: clang, ld.lld or qemu-aarch64 not found")))
         (t (let* ((bin (cat dir (cat "/" (cat suite "-a64"))))
-                  (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
-                                                                                 "-fno-stack-protector" "-O2" "-nostdlib" "-static"
-                                                                                 (cat "--ld-path=" lld))
-                                                                           (append (validator-srcs) (append nolibc (list "-o" bin)))))) "")))
+                  (sp (split-c-aln nolibc nil ""))
+                  (ao (ensure-aln-obj (cdr sp) "aarch64-linux" dir))
+                  (aerr (cdr ao))
+                  (has-aln (not (equal (car ao) "")))
+                  (afl (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
+                             "-fno-stack-protector" "-O2" "-nostdlib" "-static" (cat "--ld-path=" lld)))
+                  (afl2 (if has-aln (cons "-DAMPK_NOLIBC_ALIEN_MAIN" afl) afl))
+                  (tail (if has-aln (list (car ao) "-o" bin) (list "-o" bin)))
+                  (c (if (null aerr)
+                       (sh/exec-cmd (cons cl (append (tc/base-flags) (append afl2 (append (validator-srcs) (append (car sp) tail))))) "")
+                       aerr)))
              (tc/compare-verdicts suite "aarch64" c (list qemu "-cpu" "max" bin fix) want))))))
+
+  ;; Compile wasm32 C objects with section GC flags for dual-module link.
+  (def- fmt-wasm-objs ((cl str) (srcs (list str)) (dir str) (pfx str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
+    (if (null srcs)
+      (cons (reverse acc) nil)
+      (let* ((src (car srcs))
+             (o (cat dir (cat "/" (cat pfx (cat (sh/basename src) ".o")))))
+             (c (sh/exec-cmd (cons cl (append (tc/base-flags)
+                                              (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
+                                                    "-fdata-sections" "-O2" "-c" src "-o" o))) "")))
+        (if (fx= (at c 0) 0) (fmt-wasm-objs cl (cdr srcs) dir pfx (cons o acc)) (cons nil c)))))
 
   ;; Freestanding wasm32 build run under node and bun.
   (def run-wasm ((suite str) (wasm-srcs (list str)) (wasm-driver str) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -612,20 +657,27 @@
            (fx+ (tc/skip (cat suite (cat " wasm32 build: " why)))
                 (fx+ (tc/skip (cat suite (cat " checkers wasm32 under node: " why)))
                      (tc/skip (cat suite (cat " checkers wasm32 under bun: " why)))))))
-        (t (let* ((objs (tc/wasm-compile-objs cl (append (validator-srcs) wasm-srcs) dir (cat "w" (cat suite "-"))))
+        (t (let* ((sp (split-c-aln wasm-srcs nil ""))
+                  (objs (fmt-wasm-objs cl (append (validator-srcs) (car sp)) dir (cat "w" (cat suite "-")) nil))
                   (wasm (cat dir (cat "/" (cat suite ".wasm"))))
+                  (aw (cat dir (cat "/rt-" (cat suite "-wasm.wasm"))))
                   (err (cdr objs))
-                  (c (if (null err)
-                       (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity" "--export=hx_wasm_run" "-o" wasm)
-                                                     (car objs))) "")
-                       err)))
+                  (ca (if (null err)
+                        (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory" "--wasm-min-pages" "128"
+                                           "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi"
+                                           "--file" (cdr sp) "--out-obj" aw) "")
+                        err))
+                  (lexp (s/split-ws "--no-entry --import-memory --global-base=67108864 -z stack-size=262144 --gc-sections --export=hx_puts --export=hx_put_dec --export=hx_wasm_buffer --export=hx_wasm_capacity --export=hx_wasm_arg_buffer --export=fh_init_bufs --export=fh_load_fixtures --export=fh_load_expected --export=fh_buf --export=fh_have_guards --export=fh_prefix --export=fh_tensors --export=fh_plan --export=fh_diag_check --export=fh_diag_where --export=fh_cap --export=fh_canary"))
+                  (c (if (fx= (at ca 0) 0)
+                       (sh/exec-cmd (cons ld (append lexp (cons "-o" (cons wasm (car objs))))) "")
+                       ca)))
              (if (not (fx= (at c 0) 0))
                (progn (print-err (cat "[FAIL] " (cat suite (cat " wasm32 build: " (cat (at c 1) (at c 2)))))) 1)
                (progn (print (cat "[PASS] " (cat suite " wasm32 build: the validator and the harness compile and link for wasm32")))
                       (fx+ (if (null nd) (tc/skip (cat suite " checkers wasm32 under node: node not found"))
-                             (tc/compare-verdicts suite "wasm32 under node" c (list nd wasm-driver wasm fix) want))
+                             (tc/compare-verdicts suite "wasm32 under node" c (list nd wasm-driver "--dual" wasm aw fix) want))
                            (if (null bn) (tc/skip (cat suite " checkers wasm32 under bun: bun not found"))
-                             (tc/compare-verdicts suite "wasm32 under bun" c (list bn wasm-driver wasm fix) want))))))))))
+                             (tc/compare-verdicts suite "wasm32 under bun" c (list bn wasm-driver "--dual" wasm aw fix) want))))))))))
 
   ;; Replay fixtures through the shipped archive libampk.a built by make ml-mobile-runtime.
   (def run-archive ((suite str) (hosted (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -637,18 +689,31 @@
         (tc/skip (cat suite " checkers through libampk.a: make or a C compiler not found"))
         (let* ((lib-dir (cat dir "/archive")) (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
                (bin (cat dir (cat "/" (cat suite "-archive"))))
-               (c (if (fx= (at b 0) 0)
-                    (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append hosted (list (cat lib-dir "/libampk.a") "-o" bin))))) "")
-                    b)))
+               (sp (split-c-aln hosted nil ""))
+               (ao (ensure-aln-obj (cdr sp) (tc/host-alien-target) dir))
+               (aerr (cdr ao))
+               (has-aln (not (equal (car ao) "")))
+               (fl (if has-aln (list "-O2" "-DAMPK_HOSTED_NO_MAIN") (list "-O2")))
+               (tail (if has-aln
+                       (append (list (cat lib-dir "/libampk.a") (car ao)) (append (tc/host-link-libs) (list "-lm" "-o" bin)))
+                       (list (cat lib-dir "/libampk.a") "-o" bin)))
+               (c (cond
+                    ((not (fx= (at b 0) 0)) b)
+                    ((not (null aerr)) aerr)
+                    (t (sh/exec-cmd (cons cl (append (tc/base-flags) (append fl (append (car sp) tail)))) "")))))
           (tc/compare-verdicts suite "through libampk.a" c (list bin fix) want)))))
 
-  ;; Precompile companion C files into .o objects in dir; returns (objs . first failing result or nil).
-  (def- compile-companions ((cc str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !exec)
-    (if (null srcs)
-      (cons (reverse acc) nil)
-      (let* ((o (cat dir (cat "/cmp-" (cat (sh/basename (car srcs)) ".o"))))
-             (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
-        (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c)))))
+  ;; Precompile companion C files (and any .aln entry) into .o objects in dir; returns (objs . first failing result or nil).
+  (def- compile-companions ((cc str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
+    (cond
+      ((null srcs) (cons (reverse acc) nil))
+      ((s/ends-with (car srcs) ".aln")
+       (let ((ao (ensure-aln-obj (car srcs) (tc/host-alien-target) dir)))
+         (if (null (cdr ao)) (compile-companions cc (cdr srcs) dir (cons (car ao) acc)) (cons nil (cdr ao)))))
+      (t
+       (let* ((o (cat dir (cat "/cmp-" (cat (sh/basename (car srcs)) ".o"))))
+              (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-DAMPK_HOSTED_NO_MAIN" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
+         (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c))))))
 
   ;; Run C-unit mutations of file (linking precompiled companion others and hosted harness sources); returns failures.
   (def run-c-mutations ((suite str) (cc str) (file str) (others (list str)) (hosted (list str)) (ms (list (pair str str)))
@@ -660,7 +725,7 @@
 
   ;; Loop over C-unit mutations.
   (def- c-mut-loop ((suite str) (cc str) (file str) (objs (list str)) (src str) (ms (list (pair str str)))
-                    (i i64) (fix str) (expected str) (dir str) (acc i64)) -> i64 (!io !fs !exec)
+                    (i i64) (fix str) (expected str) (dir str) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
     (if (null ms)
       acc
       (let* ((m (tc/mutate-source src (car (car ms)) (cdr (car ms))))
@@ -668,7 +733,8 @@
              (bad (if (null m)
                     (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
                     (let* ((msrc (cat dir "/mutant.c")) (bin (cat dir "/mutant")) (_ (write-file msrc m))
-                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" "-Iext/ml_mobile" msrc) (append objs (list "-o" bin)))) "")))
+                           (ltail (append objs (append (tc/host-link-libs) (list "-lm" "-o" bin))))
+                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" "-Iext/ml_mobile" msrc) ltail)) "")))
                       (if (not (fx= (at c 0) 0))
                         (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
                         (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
@@ -690,7 +756,7 @@
 
   ;; Loop over header mutations.
   (def- hdr-mut-loop ((suite str) (cc str) (hdr str) (mdir str) (tcopy str) (objs (list str)) (src str)
-                      (ms (list (pair str str))) (i i64) (fix str) (expected str) (acc i64)) -> i64 (!io !fs !exec)
+                      (ms (list (pair str str))) (i i64) (fix str) (expected str) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
     (if (null ms)
       acc
       (let* ((m (tc/mutate-source src (car (car ms)) (cdr (car ms))))
@@ -698,7 +764,8 @@
              (bad (if (null m)
                     (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
                     (let* ((mhdr (cat mdir (cat "/" (sh/basename hdr)))) (bin (cat mdir "/mutant")) (_ (write-file mhdr m))
-                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" tcopy) (append objs (list "-o" bin)))) "")))
+                           (ltail (append objs (append (tc/host-link-libs) (list "-lm" "-o" bin))))
+                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" tcopy) ltail)) "")))
                       (if (not (fx= (at c 0) 0))
                         (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
                         (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))

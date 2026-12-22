@@ -110,8 +110,8 @@
 
 ;; The ml_mobile structural and plan validators with the harness that replays the container fixtures (Section 10.2).
 (def- mlm-format-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
-        "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
+  (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
+        "tests/ml_mobile/format_bridge.c" "tests/ml_mobile/harness_hosted.c"))
 
 ;; The ml_mobile text, speech and vision runtime units shared by rt_runtime_alien, rt_speech_e2e and rt_vision_e2e
 ;; (Section 10.2).
@@ -136,9 +136,9 @@
 (def- mlm-vision-srcs () -> (list str)
   (append (mlm-rt-common-srcs) (list "tests/ml_mobile/vision_harness.c")))
 
-;; The ml_mobile tokenizer harness sources (Section 7.8 & Section 10.2).
+;; The ml_mobile tokenizer bridge sources (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
+  (list "-DAMPK_HOSTED_NO_MAIN" "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_bridge.c" "tests/ml_mobile/harness_hosted.c"))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
 (def- dbm-host-target () -> str !exec
@@ -204,6 +204,22 @@
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io,fs-ro,actors"
              "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_runtime_alien.aln"
              "--out-obj" (sh/path-join wd "mlm_rt_runtime_alien.o"))
+       nil nil 300))
+
+;; Compile job for the pure-Alien ml_mobile rt_format_harness.o (shared across sanitizer tiers).
+(def- mlm-rt-format-spec ((wd str)) -> any !exec
+  (vec "ml_mobile rt_format_harness.o build"
+       (list "build/alien" "--target" (dbm-host-target) "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+             "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_format_harness.aln"
+             "--out-obj" (sh/path-join wd "mlm_rt_format_harness.o"))
+       nil nil 300))
+
+;; Compile job for the pure-Alien ml_mobile rt_tok_harness.o (shared across sanitizer tiers).
+(def- mlm-rt-tok-spec ((wd str)) -> any !exec
+  (vec "ml_mobile rt_tok_harness.o build"
+       (list "build/alien" "--target" (dbm-host-target) "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+             "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_tok_harness.aln"
+             "--out-obj" (sh/path-join wd "mlm_rt_tok_harness.o"))
        nil nil 300))
 
 ;; Compile job for the pure-Alien ml_mobile rt_fenv_test.o (shared across sanitizer tiers).
@@ -525,6 +541,58 @@
                               (append (smoke-checks vm nm (stage0-smokes) nil)
                                       (touch-checks wd t0 (touch-harnesses) nil))))))))
 
+;; Valgrind Memcheck argv prefix shared by the migrated native Alien harness checks.
+(def- vg-prefix ((vg str)) -> (list str)
+  (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"))
+
+;; Write deterministic malformed inputs for the Valgrind format/tokenizer checks: a 20-byte fixture prefix (shorter
+;; than one record header) and a 28-byte TOK1 prefix (valid header, truncated first model).
+(def- mlm-malformed-emit ((wd str)) -> i64 (!fs !fs-ro)
+  (let ((ff (cat wd "/mlm-format/format_fixtures.bin")) (tf (cat wd "/mlm-tok/tok_cases.bin")))
+    (if (and (sh/file-p ff) (sh/file-p tf))
+      (progn (write-file (cat wd "/mlm-format/malformed_fixtures.bin") (sub (read-file ff) 0 20))
+             (write-file (cat wd "/mlm-tok/malformed_cases.bin") (sub (read-file tf) 0 28))
+             0)
+      1)))
+
+;; Valgrind Memcheck of the migrated native Alien harnesses on valid and malformed inputs: rt_format_harness and
+;; rt_tok_harness (UBSan-trap binaries built above), plus rt_kernels_harness and rt_msl_cpu_emu built -O1 -g by their
+;; owning suites' --valgrind tier in fresh per-invocation directories.
+(def- valgrind-migrated-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check)
+  (if (null vg)
+    nil
+    (append
+      (if (null trap)
+        nil
+        (let ((fh (art wd trap "ampk_format_harness")) (th (art wd trap "ampk_tok_harness")))
+          (list (make-check (vec "Valgrind ml_mobile rt_format_harness (format fixtures)"
+                                 (append (vg-prefix vg) (list fh (cat wd "/mlm-format/format_fixtures.bin") (cat wd "/mlm-format/format_expected.txt")))
+                                 nil nil 600)
+                            "[PASS] format harness")
+                (make-check (vec "Valgrind ml_mobile rt_format_harness (plan fixtures)"
+                                 (append (vg-prefix vg) (list fh (cat wd "/mlm-plan/plan_fixtures.bin") (cat wd "/mlm-plan/plan_expected.txt")))
+                                 nil nil 600)
+                            "[PASS] format harness")
+                (make-check (vec "Valgrind ml_mobile rt_format_harness (malformed fixture)"
+                                 (append (vg-prefix vg) (list fh (cat wd "/mlm-format/malformed_fixtures.bin"))) nil nil 300)
+                            "rc=2:[FAIL] truncated fixture record")
+                (make-check (vec "Valgrind ml_mobile rt_tok_harness (tokenizer cases)"
+                                 (append (vg-prefix vg) (list th (cat wd "/mlm-tok/tok_cases.bin"))) nil nil 600)
+                            "[PASS] tok_harness")
+                (make-check (vec "Valgrind ml_mobile rt_tok_harness (malformed cases)"
+                                 (append (vg-prefix vg) (list th (cat wd "/mlm-tok/malformed_cases.bin"))) nil nil 300)
+                            "rc=2:[FAIL] tok_harness truncated model"))))
+      (list (make-check (vec "Valgrind ml_mobile rt_kernels_harness (valid + malformed KHV1)"
+                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_kernels_bitexact.aln" "--valgrind" vg
+                                   (cat wd "/vg-kernels"))
+                             nil nil 1200)
+                        "[PASS] valgrind kernels harness: valid vectors and malformed KHV1 canaries memcheck-clean")
+            (make-check (vec "Valgrind ml_mobile rt_msl_cpu_emu (smoke + malformed argument)"
+                             (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_metal_emu.aln" "--valgrind" vg
+                                   (cat wd "/vg-msl"))
+                             nil nil 1200)
+                        "[PASS] valgrind msl_cpu_emu: smoke run and malformed-argument rejection memcheck-clean")))))
+
 ;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
 ;; Valgrind), or nil when valgrind or that tier is unavailable.
 (def- valgrind-checks ((wd str) (trap (? Tier)) (vg (? str))) -> (list Check) !fs-ro
@@ -649,14 +717,18 @@
     ((s/starts-with (car ls) want) t)
     (t (any-line-starts-with (cdr ls) want))))
 
-;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout line; true on pass.
+;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout line; true on pass. A want
+;; of the form "rc=2:TEXT" instead requires a clean malformed-input rejection: exit 2 (Valgrind errors exit 99) and
+;; TEXT on stderr.
 (def- report-one ((r any) (want str)) -> bool !io
   (let* ((out (at r 2))
-         (ok (and (fx= (at r 1) 0)
-                  (or (fx= (len want) 0)
-                      (if (s/starts-with want "[PASS]")
-                        (any-line-starts-with (s/split-lines out) want)
-                        (fx>= (s/index-of out want) 0))))))
+         (ok (if (s/starts-with want "rc=2:")
+               (and (fx= (at r 1) 2) (fx>= (s/index-of (at r 3) (sub want 5 (len want))) 0))
+               (and (fx= (at r 1) 0)
+                    (or (fx= (len want) 0)
+                        (if (s/starts-with want "[PASS]")
+                          (any-line-starts-with (s/split-lines out) want)
+                          (fx>= (s/index-of out want) 0)))))))
     (if ok
       (print (cat "[PASS] " (at r 0) " (" (str (at r 4)) " ms)"))
       (let ((ls (s/split-lines (cat out "\n" (at r 3)))))
@@ -702,10 +774,10 @@
                                                           (list "-pthread" "-lm" "-o" (art wd t0 "dbm_c_store_conformance"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-format-srcs) (list (sh/path-join wd "mlm_rt_format_harness.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_format_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile tok_harness build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list "-o" (art wd t0 "ampk_tok_harness"))))))
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-tok-srcs) (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_tok_harness"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_ffi_e2e build")
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (append (mlm-isa "") (append (mlm-rt-common-srcs)
@@ -787,7 +859,7 @@
   (if (null cs) (reverse acc) (check-wants (cdr cs) (cons (check-want (car cs)) acc))))
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
-(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
+(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((cbad (run-phase (cons (at-arena-leaves-spec wd)
                                (cons (dbm-host-codec-spec wd)
                                (cons (dbm-leaf-s-spec wd)
@@ -810,18 +882,20 @@
                                                        "mlm_host_e3_native.o")
                                (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd)
                                (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd)
-                               (cons (mlm-rt-fenv-spec wd) (cons (mlm-rt-vision-spec wd)
-                               (cons (mlm-rt-speech-spec wd)
+                               (cons (mlm-rt-fenv-spec wd) (cons (mlm-rt-format-spec wd) (cons (mlm-rt-tok-spec wd)
+                               (cons (mlm-rt-vision-spec wd) (cons (mlm-rt-speech-spec wd)
                                (cons (touch-aln-spec wd "test_wave1b_core")
                                (cons (touch-aln-spec wd "test_ui_v1_core")
-                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
         (if (fx> lbad 0)
           lbad
-          (let* ((fbad (mlm-format-emit wd))
-                 (checks (drop-format-checks (append (tier-jobs wd tiers 'run nil) (valgrind-checks wd trap vg)) (fx> fbad 0))))
+          (let* ((fbad (fx+ (mlm-format-emit wd) (mlm-malformed-emit wd)))
+                 (checks (drop-format-checks (append (tier-jobs wd tiers 'run nil)
+                                                     (append (valgrind-checks wd trap vg) (valgrind-migrated-checks wd trap vg)))
+                                             (fx> fbad 0))))
             (fx+ fbad (report (sh/run-parallel 16 (check-specs checks nil)) (check-wants checks nil) 0))))))))
 
 ;; The checks without the container fixture replays when their fixtures could not be written (that failure is
@@ -829,7 +903,10 @@
 (def- drop-format-checks ((cs (list Check)) (drop bool)) -> (list Check)
   (cond
     ((or (not drop) (null cs)) cs)
-    ((s/contains (at (check-spec (car cs)) 0) "ml_mobile format_harness") (drop-format-checks (cdr cs) drop))
+    ((or (s/contains (at (check-spec (car cs)) 0) "ml_mobile format_harness")
+         (s/contains (at (check-spec (car cs)) 0) "ml_mobile rt_format_harness")
+         (s/contains (at (check-spec (car cs)) 0) "ml_mobile rt_tok_harness"))
+     (drop-format-checks (cdr cs) drop))
     (t (cons (car cs) (drop-format-checks (cdr cs) drop)))))
 
 ;; Keep the string entries of xs (resolved tool paths), in order.
@@ -875,8 +952,8 @@
              (vg (sh/which "valgrind"))
              (vg-run (and (not (null vg)) (not (null trap))))
              (_v (cond
-                   ((null vg) (print "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel_unit): valgrind not found"))
-                   ((null trap) (print "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel_unit): UBSan-trap tier unavailable"))
+                   ((null vg) (print "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel_unit/rt_format_harness/rt_tok_harness/rt_kernels_harness/rt_msl_cpu_emu): valgrind not found"))
+                   ((null trap) (print "[SKIP] Valgrind leak & memory checks (stage0_vm, ml_mobile rt_speech_e2e/rt_vision_e2e/rt_runtime_alien/rt_runtime_state/rt_kernel_unit/rt_format_harness/rt_tok_harness): UBSan-trap tier unavailable"))
                    (t (print (cat "  valgrind: " vg)))))
              (tiers (tiers-of (list asan trap) nil))
              (dp-unknown (mlm-dotprod-unknown))
