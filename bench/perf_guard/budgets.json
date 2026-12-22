@@ -242,6 +242,14 @@
       "to": 541894,
       "reason": "compiler-size-policy: Wave 5 compile-speed re-baseline to exact measured 541,894 LOC (+0.24% vs origin/main); all 13/13 quick compile targets faster (-0.41%..-8.90%), 100% bit-identical emitted user/ACR/JIT/daemon-hook binaries (0 B diff), 0.00% runtime delta, zero copy-pasta (shared xa-qs-hc-shared walker, all src/*.aln <= 3,000 LOC & touched fns <= 150 LOC)",
       "approver": "compiler-size-policy (3-LLM reviewed)"
+    },
+    {
+      "metric": "size.tools.loc",
+      "old": 510260,
+      "new": 520280,
+      "to": 520280,
+      "reason": "re-baseline size.tools.loc to exact measured 520,280 total (501,500 .aln + 18,780 non-.aln; cap 530,029 with unchanged abs_limit_bytes=9,749, still 5,176 LOC below prior 535,205 cap) after .aln tooling additions (+738 a3fad456c4 non-.aln freeze, +635 4aecefe220 Alien-H CLI, +342 606b3d42ee perf-guard hardening, +219 ee30350781 atomics, +169 a64e46b8be check_mutations) with +0 size.tools_non_aln.loc (18,780, abs_limit_bytes=0) and -83,474 LOC simultaneous downward ratchets across tests/examples/ext",
+      "approver": "maintainer"
     }
   ],
   "goals": {
@@ -512,15 +520,15 @@
     "size.deltablue_o2_x64.rodata": 0,
     "size.deltablue_o2_x64.text": 152545,
     "size.deltablue_os_a64.bytes": 64680,
-    "size.examples_non_aln.loc": 36795,
-    "size.ext_db_mobile.loc": 20704,
+    "size.examples_non_aln.loc": 36395,
+    "size.ext_db_mobile.loc": 19275,
     "size.ext_ml.tu_bytes": 10364571,
-    "size.ext_ml_c.loc": 31492,
+    "size.ext_ml_c.loc": 30097,
     "size.ext_ml_cu.loc": 28267,
-    "size.ext_ml_h.loc": 211852,
+    "size.ext_ml_h.loc": 211738,
     "size.ext_ml_mobile.loc": 17591,
-    "size.ext_other.loc": 25652,
-    "size.ext_touch.loc": 40771,
+    "size.ext_other.loc": 16585,
+    "size.ext_touch.loc": 39470,
     "size.hello_darwin_a64.bytes": 105136,
     "size.hello_darwin_a64.const": 4786,
     "size.hello_darwin_a64.data": 1920,
@@ -660,8 +668,8 @@
     "size.symbolic_lisp_o2_x64.rodata": 0,
     "size.symbolic_lisp_o2_x64.text": 236022,
     "size.tests.loc": 1618374,
-    "size.tests_non_aln.loc": 98238,
-    "size.tools.loc": 510260,
+    "size.tests_non_aln.loc": 28470,
+    "size.tools.loc": 520280,
     "size.tools_non_aln.loc": 18780
   },
   "profiles": [
