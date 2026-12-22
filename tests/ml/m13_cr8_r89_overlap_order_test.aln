@@ -183,6 +183,21 @@
       (legacy (rt/rt-sync sess))
       t)))
 
+;; Build the deferred mock CUDA shared object by linking Typed Alien-S (--lib --freestanding) with the thin mock glue.
+(def- build-defer-so! ((dir str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc (let ((c (sh/sys-which "cc"))) (if (stringp c) c "cc")))
+         (al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (fs-o (sh/path-join dir "m13_cr8_r89_defer_cuda_fs.o"))
+         (so (sh/path-join dir name))
+         (ab (sh/exec-cmd (list al "--lib" "--freestanding" "-O2"
+                                "--file" "tests/ml/fixtures/m13_cr8_r89_defer_cuda_fs.aln"
+                                "--out-obj" fs-o) ""))
+         (_ab (check (fx= 0 (at ab 0)) (cat "compile defer_cuda_fs.aln: " (at ab 2))))
+         (res (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                 "-o" so "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" fs-o "-lm") "")))
+    (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
+    so))
+
 ;; Build one test-only shared object from repo sources with warnings as errors.
 (def- build-so! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc (let ((c (sh/sys-which "cc"))) (if (stringp c) c "cc")))
@@ -223,7 +238,7 @@
          ((bin str) (if (equal env-bin "") (legacy (rt/rt-build-daemon "." nil)) env-bin))
          (tmp (sh/mktemp-dir "alien-cr8-r89"))
          (res (xa-try (lambda ()
-                        (let* ((cuda-so (build-so! tmp "tests/ml/fixtures/m13_cr8_r89_defer_cuda.c" "defer_cuda.so"))
+                        (let* ((cuda-so (build-defer-so! tmp "defer_cuda.so"))
                                (blas-so (build-so! tmp "ext/ml/mock_libcublas.c" "mock_cublas.so"))
                                (log (sh/path-join tmp "cuda-calls.log"))
                                (wrapped (launcher tmp bin cuda-so blas-so log)))

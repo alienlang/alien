@@ -52,11 +52,47 @@
 (def- san-flags () -> (list str)
   (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
 
+;; Razor-thin C boundary shim exposing rt_cpu_fused_exec, slots, and feenableexcept.
+(def- bp16-shim-src () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#define main rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#include <fenv.h>\n"
+       "int feenableexcept(int);\n"
+       "int32_t bp16_shim_arm_traps(void) { feclearexcept(FE_ALL_EXCEPT); return feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO); }\n"
+       "RtState *bp16_shim_state_new(void) { return (RtState *)calloc(1, sizeof(RtState)); }\n"
+       "void bp16_shim_state_free(RtState *st) { free(st); }\n"
+       "void bp16_shim_reset(RtState *st) { for (int s = 1; s < RT_MAX_SLOTS; ++s) if (st->slots[s].in_use) rt_free_slot_idx(st, s); }\n"
+       "uint64_t bp16_shim_f32(RtState *st, const float *vals, int64_t n) {\n"
+       "  uint64_t h = 0; char eb[128];\n"
+       "  int s = rt_alloc_slot_ex(st, DT_F32, n, true, &h, eb, sizeof(eb));\n"
+       "  if (s < 0) _exit(2);\n"
+       "  memcpy(st->slots[s].host_ptr, vals, (size_t)n * 4u); return rt_make_handle(s, st->slots[s].gen);\n"
+       "}\n"
+       "uint64_t bp16_shim_f64(RtState *st, const double *vals, int64_t n) {\n"
+       "  uint64_t h = 0; char eb[128];\n"
+       "  int s = rt_alloc_slot_ex(st, DT_F64, n, true, &h, eb, sizeof(eb));\n"
+       "  if (s < 0) _exit(2);\n"
+       "  memcpy(st->slots[s].host_ptr, vals, (size_t)n * 8u); return rt_make_handle(s, st->slots[s].gen);\n"
+       "}\n"
+       "void *bp16_shim_exec_cfo(RtState *st, const char *verb, uint64_t h0, uint64_t h1, uint64_t h2, int32_t nh) {\n"
+       "  char b0[32], b1[32], b2[32], vb[64];\n"
+       "  snprintf(vb, sizeof(vb), \"%s\", verb);\n"
+       "  snprintf(b0, sizeof(b0), \"%\" PRIu64, h0); snprintf(b1, sizeof(b1), \"%\" PRIu64, h1); snprintf(b2, sizeof(b2), \"%\" PRIu64, h2);\n"
+       "  char *toks[4] = {vb, b0, b1, b2}; uint64_t out_h = 0; char ec[64] = {0}, eb[256] = {0};\n"
+       "  int rc = rt_cpu_fused_exec(st, toks, nh + 1, false, NULL, 0, &out_h, ec, eb, sizeof(eb));\n"
+       "  if (rc != 1 || out_h == 0) { printf(\"[FAIL] %s failed (%s: %s)\\n\", verb, ec, eb); return NULL; }\n"
+       "  RtSlot *o = rt_lookup_handle(st, out_h); return o ? o->host_ptr : NULL;\n"
+       "}\n"
+       "double bp16_shim_silu_d(double x) { return rt_cfo_silu_d(x); }\n"
+       "double bp16_shim_dsilu_d(double x) { return rt_cfo_dsilu_d(x); }\n"))
+
 ;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
-(def- job ((id str) (cc str) (opt (list str)) (out str)) -> any
+(def- job ((id str) (cc str) (opt (list str)) (shim str) (aln-o str) (out str)) -> any
   (vec id (append (cons cc opt)
                   (append (strict-flags)
-                          (list "tests/ml/fixtures/m13_bp_bug16_driver.c" "-o" out "-pthread" "-ldl" "-lm")))
+                          (list shim aln-o "-o" out "-pthread" "-ldl" "-lm")))
        nil nil 1800))
 
 ;; Prints each line of lines with the prefix.
@@ -71,12 +107,13 @@
 (struct Build (label str) (cc str) (opt (list str)) (exe str))
 
 ;; Collects the compile jobs of the builds that have a compiler.
-(def- build-jobs ((bs (list Build)) (acc (list any))) -> (list any)
+(def- build-jobs ((bs (list Build)) (shim str) (aln-o str) (acc (list any))) -> (list any)
   (cond
     ((null bs) (reverse acc))
-    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) acc))
+    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) shim aln-o acc))
     (t (let ((b (car bs)))
-         (build-jobs (cdr bs) (cons (job (build-label b) (build-cc b) (build-opt b) (build-exe b)) acc))))))
+         (build-jobs (cdr bs) shim aln-o
+                     (cons (job (build-label b) (build-cc b) (build-opt b) shim aln-o (build-exe b)) acc))))))
 
 ;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
 (def- check-builds ((results (list any)) (bad i64)) -> i64 !io
@@ -120,20 +157,29 @@
         (make-build "ASan+UBSan -march=native" san (append (san-flags) (list "-march=native"))
                     (sh/path-join tmp "bp16_san_native"))))
 
-;; Verifies ml.ann !dyn isolation and runs every C FP-trap driver build in parallel.
+;; Verifies ml.ann !dyn isolation and runs every Pure-Alien FP-trap driver build in parallel.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
   (let* ((_ann (check-ann-dyn))
-         (_root (check "run from the repo root (tests/ml/fixtures/m13_bp_bug16_driver.c not found)"
-                       (sh/file-p "tests/ml/fixtures/m13_bp_bug16_driver.c")))
+         (_root (check "run from the repo root (tests/ml/fixtures/m13_bp_bug16_driver.aln not found)"
+                       (sh/file-p "tests/ml/fixtures/m13_bp_bug16_driver.aln")))
+         (al (if (sh/exec-p "build/alien") "build/alien" (tool "alien")))
+         (_al (check "alien compiler not found" (fx> (len al) 0)))
          (gcc (tool "gcc"))
          (_g (if (equal gcc "") (print "[SKIP] gcc driver builds: gcc not found") nil))
          (clang (tool "clang"))
          (_c (if (equal clang "") (print "[SKIP] clang driver build: clang not found") nil))
          (tmp (sh/mktemp-dir "alien-m13-bp16"))
+         (shim (sh/path-join tmp "bp16_shim.c"))
+         (aln-o (sh/path-join tmp "m13_bp_bug16_driver.o"))
+         (_ws (write-file shim (bp16-shim-src)))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m13_bp_bug16_driver.aln"
+                                "--out-obj" aln-o) ""))
+         (_ab (check (cat "compile m13_bp_bug16_driver.aln: " (at ab 2)) (fx= (at ab 0) 0)))
          (san (rb/san-cc-for (san-flags) tmp))
          (_s (if (equal san "") (print "[SKIP] ASan+UBSan driver: sanitizer-capable compiler not found") nil))
          (bs (builds gcc clang san tmp))
-         (jobs (build-jobs bs nil))
+         (jobs (build-jobs bs shim aln-o nil))
          (_j (check "a C11 compiler (gcc or clang) is required" (not (null jobs))))
          (build-bad (check-builds (sh/run-parallel 5 jobs) 0))
          (_b (check (cat (str build-bad) " driver build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))

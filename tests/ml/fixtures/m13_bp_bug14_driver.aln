@@ -1,0 +1,355 @@
+;;; tests/ml/fixtures/m13_bp_bug14_driver.aln -- Pure-Alien BP-Bug14 CPU RecSys FP-trap probes
+;;; (CPU_FUSED relu, BUCKETIZE, ROWWISE_ADAGRAD_PARAM; retires m13_bp_bug14_driver.c).
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-sqrtf "sqrtf" ((x f32)) -> f32)
+(extern-c bp14-arm-traps "bp14_shim_arm_traps" () -> i32)
+(extern-c bp14-state-new "bp14_shim_state_new" () -> c-ptr)
+(extern-c bp14-state-free "bp14_shim_state_free" ((st c-ptr)) -> void)
+(extern-c bp14-reset "bp14_shim_reset" ((st c-ptr)) -> void)
+(extern-c bp14-f32-slot "bp14_shim_f32" ((st c-ptr) (vals c-ptr) (n i64)) -> c-ptr)
+(extern-c bp14-f64-slot "bp14_shim_f64" ((st c-ptr) (vals c-ptr) (n i64)) -> c-ptr)
+(extern-c bp14-out-ptr "bp14_shim_out_ptr" ((st c-ptr) (h u64)) -> c-ptr)
+(extern-c bp14-fused-relu "bp14_shim_fused_relu"
+  ((st c-ptr) (rows i64) (cols i64) (wide i32) (in c-ptr)) -> u64)
+(extern-c bp14-bucketize "bp14_shim_bucketize"
+  ((st c-ptr) (in c-ptr) (bs c-ptr) (right i32)) -> u64)
+(extern-c bp14-adagrad "bp14_shim_adagrad"
+  ((st c-ptr) (w c-ptr) (g c-ptr) (s c-ptr) (v i64) (d i64) (lr f64) (wd f64) (eps f64)) -> u64)
+
+;; Allocates zeroed memory and fails closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (progn (print "[FAIL] calloc failed") (c-fflush 0) (c-exit 2) 0) p)))
+
+;; Writes an unsigned 32-bit pattern little-endian at ptr+off.
+(def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
+  (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Writes a 64-bit IEEE double pattern given (lo32, hi32) at ptr+off.
+(def- wr-u64-lh! ((p int) (off i64) (lo i64) (hi i64)) -> nil !ffi
+  (wr-u32! p off lo)
+  (wr-u32! p (fx+ off 4) hi))
+
+;; True iff binary32 bit pattern u is NaN.
+(def- nan32? ((u i64)) -> bool (fx> (fxand u 2147483647) 2139095040))
+
+;; True iff the f64 stored at p+off is NaN (pure integer bit check, trap-safe).
+(def- nan64-at? ((p int) (off i64)) -> bool !ffi
+  (let ((lo (ffi-read-u32 p off))
+        (hi (fxand (ffi-read-u32 p (fx+ off 4)) 2147483647)))
+    (or (fx> hi 2146435072) (and (fx= hi 2146435072) (not (fx= lo 0))))))
+
+;; Bitwise equality of two f64s stored at a+oa and b+ob (trap-safe).
+(def- eq64-at? ((a int) (oa i64) (b int) (ob i64)) -> bool !ffi
+  (and (fx= (ffi-read-u32 a oa) (ffi-read-u32 b ob))
+       (fx= (ffi-read-u32 a (fx+ oa 4)) (ffi-read-u32 b (fx+ ob 4)))))
+
+;; Records one failed expectation (capped at 20 lines).
+(def- fail! ((fp int) (cs str) (what str) (a i64) (b i64)) -> nil (!io !ffi)
+  (let ((cur (ffi-read-i32 fp 0)))
+    (if (fx< cur 20) (print (cat "[FAIL] " cs ": " what " (" (str a) ", " (str b) ")")) nil)
+    (ffi-write-i32 fp 0 (fx+ cur 1))
+    nil))
+
+;; Deterministic finite binary32 values matching bp14_val(i).
+(def- val32-bits ((i i64)) -> i64
+  (let ((k (fxmod (fx+ (fx* i 7) 3) 11)))
+    (cond
+      ((fx= k 0) 1061158912)
+      ((fx= k 1) 3217031168)
+      ((fx= k 2) 0)
+      ((fx= k 3) 2147483648)
+      ((fx= k 4) 1078984704)
+      ((fx= k 5) 3267887104)
+      ((fx= k 6) 1119748096)
+      ((fx= k 7) 3243245568)
+      ((fx= k 8) 1023410176)
+      ((fx= k 9) 3221225472)
+      (t 1096810496))))
+
+;; Bit-level ReLU contract: NaN passes through unchanged, positive keeps bits, else +0.0.
+(def- relu-bits ((u i64)) -> i64
+  (cond
+    ((nan32? u) u)
+    ((and (fx= (fxshr u 31) 0) (not (fx= u 0))) u)
+    (t 0)))
+
+;; Fills x[0..n) with val32-bits.
+(def- fill-x! ((x int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn (wr-u32! x (fx* i 4) (val32-bits i)) (fill-x! x (fx+ i 1) n))))
+
+;; Compares fused ReLU output lane by lane against relu-bits.
+(def- check-relu! ((fp int) (cs str) (x int) (out int) (tag i64) (i i64) (n i64)) -> nil (!io !ffi)
+  (if (fx>= i n)
+    nil
+    (let ((want (relu-bits (ffi-read-u32 x (fx* i 4))))
+          (got (ffi-read-u32 out (fx* i 4))))
+      (if (fx= got want) nil (fail! fp cs "ReLU lane differs (tag, i)" tag i))
+      (check-relu! fp cs x out tag (fx+ i 1) n))))
+
+;; Runs one matrix-layout CPU_FUSED ReLU test (f32 or widened f64).
+(def- run-fused-relu! ((fp int) (st int) (cs str) (rows i64) (cols i64) (wide i64) (tag i64)) -> nil (!io !ffi)
+  (let* ((n (fx* rows cols))
+         (x (alloc! 64 4)))
+    (fill-x! x 0 n)
+    (wr-u32! x 4 2143289344)
+    (wr-u32! x (fx* (fx- n 2) 4) 4290772992)
+    (if (fx> n 17) (wr-u32! x 68 2143289344) nil)
+    (let ((h (bp14-fused-relu st rows cols wide (bp14-f32-slot st x n))))
+      (if (= h 0)
+        (fail! fp cs "CPU_FUSED run failed (tag, cols)" tag cols)
+        (check-relu! fp cs x (bp14-out-ptr st h) tag 0 n)))
+    (c-free x)
+    (bp14-reset st)))
+
+;; Case 1: fused-relu across narrow/wide and {4, 16, 20, 2x32}.
+(def- case-fused-relu! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (run-fused-relu! fp st cs 1 4 0 0)
+  (run-fused-relu! fp st cs 1 16 0 1)
+  (run-fused-relu! fp st cs 1 20 0 2)
+  (run-fused-relu! fp st cs 2 32 0 9)
+  (run-fused-relu! fp st cs 1 4 1 10)
+  (run-fused-relu! fp st cs 1 16 1 11)
+  (run-fused-relu! fp st cs 1 20 1 12)
+  (run-fused-relu! fp st cs 2 32 1 19))
+
+;; Trap-safe quiet comparison of two IEEE doubles stored in memory: returns true iff a > b (or >= when ge?).
+(def- quiet-gt-at? ((ap int) (ao i64) (bp int) (bo i64) (ge? bool)) -> bool !ffi
+  (if (or (nan64-at? ap ao) (nan64-at? bp bo))
+    nil
+    (let ((a (ffi-read-f64 ap ao)) (b (ffi-read-f64 bp bo)))
+      (if ge? (or (f64> a b) (f64= a b)) (f64> a b)))))
+
+;; Binary search for torch.bucketize with quiet comparisons (trap-safe on NaN boundaries/inputs).
+(def- bucket-bsearch ((bnds int) (xbuf int) (xoff i64) (right? bool) (lo i64) (hi i64)) -> i64 !ffi
+  (if (fx>= lo hi)
+    lo
+    (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+           (gt? (quiet-gt-at? bnds (fx* mid 8) xbuf xoff (not right?))))
+      (if (not gt?)
+        (bucket-bsearch bnds xbuf xoff right? (fx+ mid 1) hi)
+        (bucket-bsearch bnds xbuf xoff right? lo mid)))))
+
+;; Reference bucket index for xbuf[xoff] against bnds[0..nb).
+(def- bucket-ref ((bnds int) (nb i64) (xbuf int) (xoff i64) (right? bool)) -> i64 !ffi
+  (if (nan64-at? xbuf xoff) nb (bucket-bsearch bnds xbuf xoff right? 0 nb)))
+
+;; Copies n doubles from src into float32 dst using bit-exact NaN/Inf handling (trap-safe).
+(def- copy-f64->f32! ((src int) (dst int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (let ((off (fx* i 8)))
+      (if (nan64-at? src off)
+        (wr-u32! dst (fx* i 4) 2143289344)
+        (ffi-write-f32 dst (fx* i 4) (ffi-read-f64 src off)))
+      (copy-f64->f32! src dst (fx+ i 1) n))))
+
+;; Compares bucketize outputs against bucket-ref for i=0..nx-1.
+(def- cmp-buckets! ((fp int) (cs str) (got int) (bnds int) (xs int) (right? bool) (tag i64) (i i64) (nx i64))
+  -> nil (!io !ffi)
+  (if (fx>= i nx)
+    nil
+    (let ((g (ffi-read-i64-fx got (fx* i 8)))
+          (w (bucket-ref bnds 5 xs (fx* i 8) right?)))
+      (if (fx= g w) nil (fail! fp cs "bucket index differs (tag, i)" tag i))
+      (cmp-buckets! fp cs got bnds xs right? tag (fx+ i 1) nx))))
+
+;; Runs one (dt, bi, right) bucketize configuration.
+(def- bucket-one! ((fp int) (st int) (cs str) (xs int) (nx i64) (bnds int)
+                   (dt i64) (bi i64) (right i64)) -> nil (!io !ffi)
+  (let* ((xf (alloc! 16 4)) (bf (alloc! 8 4))
+         (_cp (if (fx= dt 0) (progn (copy-f64->f32! xs xf 0 nx) (copy-f64->f32! bnds bf 0 5)) nil))
+         (in (if (fx= dt 0) (bp14-f32-slot st xf nx) (bp14-f64-slot st xs nx)))
+         (bs (if (fx= dt 0) (bp14-f32-slot st bf 5) (bp14-f64-slot st bnds 5)))
+         (tag (fx+ (fx* dt 100) (fx+ (fx* bi 10) right)))
+         (h (bp14-bucketize st in bs right)))
+    (if (= h 0)
+      (fail! fp cs "BUCKETIZE rejected the inputs (tag, 0)" tag 0)
+      (cmp-buckets! fp cs (bp14-out-ptr st h) bnds xs (not (fx= right 0)) tag 0 nx))
+    (c-free bf)
+    (c-free xf)
+    (bp14-reset st)))
+
+;; Case 2: bucketize across f32/f64, two boundary arrays with NaN, left/right.
+(def- case-bucketize! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (let ((b0 (alloc! 5 8)) (b1 (alloc! 5 8)) (xs (alloc! 12 8)) (two-buf (alloc! 1 8)))
+    ;; b0 = {1, 2, 3, NaN, NaN}; b1 = {-1, NaN, 2, 4, 8}
+    (ffi-write-f64 b0 0 1.0) (ffi-write-f64 b0 8 2.0) (ffi-write-f64 b0 16 3.0)
+    (wr-u64-lh! b0 24 0 2146959360) (wr-u64-lh! b0 32 0 2146959360)
+    (ffi-write-f64 b1 0 -1.0) (wr-u64-lh! b1 8 0 2146959360)
+    (ffi-write-f64 b1 16 2.0) (ffi-write-f64 b1 24 4.0) (ffi-write-f64 b1 32 8.0)
+    ;; xs = {-2, -1, 0.5, 1, 2, 2.5, 3, 5, 9, +Inf, -Inf, NaN}
+    (ffi-write-f64 xs 0 -2.0) (ffi-write-f64 xs 8 -1.0) (ffi-write-f64 xs 16 0.5)
+    (ffi-write-f64 xs 24 1.0) (ffi-write-f64 xs 32 2.0) (ffi-write-f64 xs 40 2.5)
+    (ffi-write-f64 xs 48 3.0) (ffi-write-f64 xs 56 5.0) (ffi-write-f64 xs 64 9.0)
+    (wr-u64-lh! xs 72 0 2146435072) (wr-u64-lh! xs 80 0 4293918720) (wr-u64-lh! xs 88 0 2146959360)
+    (bucket-one! fp st cs xs 12 b0 0 0 0) (bucket-one! fp st cs xs 12 b0 0 0 1)
+    (bucket-one! fp st cs xs 12 b1 0 1 0) (bucket-one! fp st cs xs 12 b1 0 1 1)
+    (bucket-one! fp st cs xs 12 b0 1 0 0) (bucket-one! fp st cs xs 12 b0 1 0 1)
+    (bucket-one! fp st cs xs 12 b1 1 1 0) (bucket-one! fp st cs xs 12 b1 1 1 1)
+    (ffi-write-f64 two-buf 0 2.0)
+    (if (and (fx= (bucket-ref b0 5 two-buf 0 nil) 1) (fx= (bucket-ref b0 5 two-buf 0 t) 2))
+      nil
+      (fail! fp cs "reference bucket of 2.0 changed" 0 0))
+    (c-free two-buf) (c-free xs) (c-free b1) (c-free b0)))
+
+;; Checks overflow-skip f32 adagrad outputs across rows 0, 1, 3.
+(def- check-ag-ovf! ((fp int) (cs str) (o int) (w int) (d i64)) -> nil (!io !ffi)
+  (if (fx>= d 20)
+    nil
+    (progn
+      (if (fx= (ffi-read-u32 o (fx* d 4)) (ffi-read-u32 w (fx* d 4)))
+        nil (fail! fp cs "skipped row 0 changed (d, 0)" d 0))
+      (if (fx= (ffi-read-u32 o (fx* (fx+ 60 d) 4)) (ffi-read-u32 w (fx* (fx+ 60 d) 4)))
+        nil (fail! fp cs "skipped row 3 changed" d 3))
+      (if (nan32? (ffi-read-u32 o (fx* (fx+ 20 d) 4)))
+        nil (fail! fp cs "NaN-accumulator row is not NaN (d, 1)" d 1))
+      (check-ag-ovf! fp cs o w (fx+ d 1)))))
+
+;; Checks ordinary f32 adagrad row 2 update and row 0 skip bit for bit.
+(def- check-ag-ord! ((fp int) (cs str) (scr int) (o int) (w int) (g int) (scale f64) (d i64)) -> nil (!io !ffi)
+  (if (fx>= d 20)
+    nil
+    (let* ((idx (fx+ 40 d))
+           (gf (ffi-read-f32 g (fx* idx 4)))
+           (wf (ffi-read-f32 w (fx* idx 4)))
+           (_s1 (ffi-write-f32 scr 0 (f64* gf scale)))
+           (step (ffi-read-f32 scr 0))
+           (_s2 (ffi-write-f32 scr 4 (f64- wf step)))
+           (want (ffi-read-u32 scr 4)))
+      (if (fx= (ffi-read-u32 o (fx* idx 4)) want)
+        nil (fail! fp cs "update row differs (d, 2)" d 2))
+      (if (fx= (ffi-read-u32 o (fx* d 4)) (ffi-read-u32 w (fx* d 4)))
+        nil (fail! fp cs "zero row changed (d, 0)" d 0))
+      (check-ag-ord! fp cs scr o w g scale (fx+ d 1)))))
+
+;; Checks f64 adagrad skipped row 0 matches wd bit for bit.
+(def- check-ag-f64! ((fp int) (cs str) (o int) (wd int) (d i64)) -> nil (!io !ffi)
+  (if (fx>= d 20)
+    nil
+    (progn
+      (if (eq64-at? o (fx* d 8) wd (fx* d 8))
+        nil (fail! fp cs "f64 skipped row changed (d, 0)" d 0))
+      (check-ag-f64! fp cs o wd (fx+ d 1)))))
+
+;; Fills row 2 gradients and initializes f64 mirrors.
+(def- init-ag! ((w int) (g int) (wd int) (gd int) (i i64)) -> nil !ffi
+  (if (fx>= i 80)
+    nil
+    (let ((wb (val32-bits i)))
+      (wr-u32! w (fx* i 4) wb)
+      (ffi-write-f32 g (fx* i 4)
+                     (if (and (fx>= i 40) (fx< i 60)) (f64* 0.25 (f64 (fx- (fx- i 40) 7))) 0.0))
+      (ffi-write-f64 wd (fx* i 8) (ffi-read-f32 w (fx* i 4)))
+      (ffi-write-f64 gd (fx* i 8) (ffi-read-f32 g (fx* i 4)))
+      (init-ag! w g wd gd (fx+ i 1)))))
+
+;; Case 3: adagrad-skip (f32 overflow skip, ordinary update bit-exact, f64 skip parity).
+(def- case-adagrad-skip! ((fp int) (st int) (cs str)) -> nil (!io !ffi)
+  (let ((w (alloc! 80 4)) (g (alloc! 80 4)) (s (alloc! 4 4))
+        (wd (alloc! 80 8)) (gd (alloc! 80 8)) (sd (alloc! 4 8)) (scr (alloc! 16 1)))
+    (init-ag! w g wd gd 0)
+    ;; s = {0.0f, qNaN, 1.0f, 4.0f}
+    (wr-u32! s 0 0) (wr-u32! s 4 2143289344) (ffi-write-f32 s 8 1.0) (ffi-write-f32 s 12 4.0)
+    (ffi-write-f64 sd 0 0.0) (wr-u64-lh! sd 8 0 2146959360)
+    (ffi-write-f64 sd 16 1.0) (ffi-write-f64 sd 24 4.0)
+    (let ((h1 (bp14-adagrad st (bp14-f32-slot st w 80) (bp14-f32-slot st g 80) (bp14-f32-slot st s 4)
+                            4 20 1.0e30 0.0 1.0e-30)))
+      (if (= h1 0)
+        (fail! fp cs "ROWWISE_ADAGRAD_PARAM rejected the overflow inputs" 0 0)
+        (check-ag-ovf! fp cs (bp14-out-ptr st h1) w 0)))
+    (bp14-reset st)
+    (let* ((eps (progn (ffi-write-f32 scr 0 1.0e-8) (ffi-read-f32 scr 0)))
+           (h2 (bp14-adagrad st (bp14-f32-slot st w 80) (bp14-f32-slot st g 80) (bp14-f32-slot st s 4)
+                             4 20 0.5 0.0 eps)))
+      (if (= h2 0)
+        (fail! fp cs "ROWWISE_ADAGRAD_PARAM rejected the ordinary inputs" 0 0)
+        (let* ((_d (ffi-write-f32 scr 0 (f64+ (c-sqrtf 1.0) eps)))
+               (denom (ffi-read-f32 scr 0))
+               (_sc (ffi-write-f32 scr 4 (f64/ 0.5 denom)))
+               (scale (ffi-read-f32 scr 4)))
+          (check-ag-ord! fp cs scr (bp14-out-ptr st h2) w g scale 0))))
+    (bp14-reset st)
+    (let ((h3 (bp14-adagrad st (bp14-f64-slot st wd 80) (bp14-f64-slot st gd 80) (bp14-f64-slot st sd 4)
+                            4 20 1.0e300 0.0 1.0e-300)))
+      (if (= h3 0)
+        (fail! fp cs "ROWWISE_ADAGRAD_PARAM f64 rejected the inputs" 0 0)
+        (check-ag-f64! fp cs (bp14-out-ptr st h3) wd 0)))
+    (bp14-reset st)
+    (c-free scr) (c-free sd) (c-free gd) (c-free wd) (c-free s) (c-free g) (c-free w)))
+
+;; Dispatches one case by id inside a forked child.
+(def- run-case-body! ((id i64) (name str) (fp int) (st int)) -> nil (!io !ffi)
+  (cond
+    ((fx= id 0) (case-fused-relu! fp st name))
+    ((fx= id 1) (case-bucketize! fp st name))
+    (t (case-adagrad-skip! fp st name))))
+
+;; Runs one case in a forked child with FP traps armed.
+(def- run-one-case! ((name str) (id i64)) -> bool (!io !ffi)
+  (c-fflush 0)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (print (cat "[FAIL] " name ": fork failed")) nil)
+      ((fx= pid 0)
+       (bp14-arm-traps)
+       (let ((st (bp14-state-new)) (fp (alloc! 1 4)))
+         (if (= st 0) (c-exit 2) nil)
+         (run-case-body! id name fp st)
+         (bp14-reset st)
+         (bp14-state-free st)
+         (if (fx= (ffi-read-i32 fp 0) 0) (print (cat "[PASS] " name)) nil)
+         (c-fflush 0)
+         (c-exit (if (fx= (ffi-read-i32 fp 0) 0) 0 1))
+         nil))
+      (t
+       (let* ((st-p (alloc! 1 4))
+              (wp (c-waitpid pid st-p 0))
+              (st (if (fx< wp 0) -1 (ffi-read-i32 st-p 0)))
+              (_f (c-free st-p))
+              (sig (fxand st 127))
+              (code (fxand (fxshr st 8) 255)))
+         (cond
+           ((not (fx= sig 0))
+            (print (cat "[FAIL] " name ": killed by signal " (str sig)
+                        (if (fx= sig 8) " (SIGFPE: an FP exception was raised)" "")))
+            nil)
+           ((not (fx= code 0))
+            (print (cat "[FAIL] " name ": exit status " (str code)))
+            nil)
+           (t t)))))))
+
+;; True iff name appears in args.
+(def- selected? ((name str) (args (list str))) -> bool
+  (cond ((null args) nil) ((equal name (car args)) t) (t (selected? name (cdr args)))))
+
+;; Runs selected cases and returns (ran . bad).
+(def- run-cases! ((cases (list (pair str i64))) (args (list str)) (all? bool) (ran i64) (bad i64))
+  -> (pair i64 i64) (!io !ffi)
+  (if (null cases)
+    (cons ran bad)
+    (let* ((c (car cases))
+           (want (or all? (selected? (car c) args))))
+      (if (not want)
+        (run-cases! (cdr cases) args all? ran bad)
+        (let ((ok (run-one-case! (car c) (cdr c))))
+          (run-cases! (cdr cases) args all? (fx+ ran 1) (if ok bad (fx+ bad 1))))))))
+
+;; Entrypoint: runs selected BP-Bug14 cases and prints M13_BP_BUG14_DRIVER_OK on success.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (cases (list (cons "fused-relu" 0) (cons "bucketize" 1) (cons "adagrad-skip" 2)))
+         (res (run-cases! cases args (null args) 0 0)))
+    (cond
+      ((fx= (car res) 0) (print "[FAIL] no case matched") 2)
+      ((fx= (cdr res) 0) (print "M13_BP_BUG14_DRIVER_OK") 0)
+      (t 1))))

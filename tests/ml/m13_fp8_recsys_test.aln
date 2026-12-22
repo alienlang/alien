@@ -48,23 +48,56 @@
          (entries (count ptx ".visible .entry" 0 0)))
     (certify-targets ptxas dir kind file archs entries)))
 
-;; Runs every byte and every midpoint through the C codec, then verifies its CUDA consumers.
+;; Razor-thin C header-export shim exposing static inline rt_fp8_* helpers and PTX macros.
+(def- fp8-shim-src () -> str
+  (cat "#include \"rt_common.h\"\n"
+       "#include \"rt_cuda_fp8_ptx.h\"\n"
+       "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n"
+       "#include \"rt_cuda_plan_ops.h\"\n"
+       "#include <fenv.h>\n"
+       "double fp8_shim_decode(uint32_t c) { return (double)rt_fp8_decode((uint8_t)c); }\n"
+       "uint32_t fp8_shim_decode_bits(uint32_t c) { float f = rt_fp8_decode((uint8_t)c); uint32_t u; memcpy(&u, &f, 4); return u; }\n"
+       "uint32_t fp8_shim_encode(double v) { return (uint32_t)rt_fp8_encode(v); }\n"
+       "void fp8_shim_pack_row(const float *x, int64_t n, uint8_t *q, float *s) { rt_fp8_pack_row(x, n, q, s); }\n"
+       "int32_t fp8_shim_native_ok(const char *env, int32_t arch, int32_t cap) { return rt_fp8_native_allowed(env, arch, cap != 0) ? 1 : 0; }\n"
+       "int32_t fp8_shim_set_round(int32_t m) { return fesetround(m == 1 ? FE_UPWARD : m == 2 ? FE_DOWNWARD : FE_TONEAREST); }\n"
+       "int32_t fp8_shim_dump_ptx(int32_t k) {\n"
+       "  const char *s = k == 0 ? RT_CUDA_PLAN_RECSYS_PTX : k == 1 ? RT_CUDA_FP8_PTX : RT_CUDA_FP8_NATIVE_PTX;\n"
+       "  return fputs(s, stdout) < 0 ? 1 : 0;\n"
+       "}\n"))
+
+;; Runs every byte and every midpoint through the Pure-Alien codec driver, then verifies its CUDA consumers.
 (def- codec-and-ptx ((cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (al (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien")))) (if (stringp w) w (error "alien not found"))))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" pdir "--only" "plan-ops") ""))
          (_ov (check (fx= (at ov 0) 0) (cat "emit plan-ops PTX overlay: " (at ov 2))))
+         (shim-c (sh/path-join pdir "fp8_shim.c"))
+         (drv-o (sh/path-join pdir "m13_fp8_codec.o"))
          (bin (sh/path-join pdir "codec"))
-         (build (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wno-unused-function"
+         (_ws (sh/write-atomic shim-c (fp8-shim-src) 384))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m13_fp8_codec.aln"
+                                "--out-obj" drv-o) ""))
+         (_ab (check (fx= (at ab 0) 0) (cat "compile m13_fp8_codec.aln: " (at ab 2))))
+         (build (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
                                    "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                                   "tests/ml/fixtures/m13_fp8_codec.c" "-o" bin "-lm") ""))
+                                   shim-c drv-o "-o" bin "-lm") ""))
          (_b (check (fx= (at build 0) 0) (at build 2)))
          (r (sh/exec-cmd (list bin) ""))
+         (_r (check (fx= (at r 0) 0) (at r 2)))
+         (vg (sh/which "valgrind"))
+         (_vg (if (null vg)
+                (print "[SKIP] FP8 codec Valgrind Memcheck: valgrind not found")
+                (let ((vr (sh/exec-cmd (list (str vg) "--leak-check=full"
+                                             "--errors-for-leak-kinds=definite,indirect"
+                                             "--error-exitcode=99" bin) "")))
+                  (check (fx= (at vr 0) 0) (cat "FP8 codec Valgrind Memcheck failed: " (at vr 2)))
+                  (print "[PASS] FP8 codec Valgrind Memcheck: 0 errors, 0 leaks"))))
          (p (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
          (ptxas (if (sh/exec-p p) p (sh/which "ptxas"))))
-    (check (fx= (at r 0) 0) (at r 2))
     (print "[PASS] all 256 E4M3FN codes, midpoint ties, scale extremes, and native opt-in policy")
     (if (null ptxas)
       (print "[SKIP] FP8 PTX spill checks: ptxas not found")

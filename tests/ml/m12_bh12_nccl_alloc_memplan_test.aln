@@ -31,20 +31,171 @@
         "nccl-group-end-drain" "nccl-timeout-huge" "nccl-timeout-erange" "split-init-fail" "split-ok"
         "plan-graph-needs-dtod"))
 
-;; Builds the real daemon helpers against injected driver calls, with and without NDEBUG.
-(def- run-fixture! ((dir str) (cc str) (timer str)) -> bool (!io !exec)
-  (let ((exe (sh/path-join dir "nccl-alloc-test"))
-        (exe-nd (sh/path-join dir "nccl-alloc-test-ndebug"))
-        (src "tests/ml/fixtures/m12_bh12_nccl_alloc_driver.c"))
-    (checked! timer "180" (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" src "-o" exe "-pthread" "-ldl" "-lm"))
-    (checked! timer "180" (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror" src "-o" exe-nd
+;; Razor-thin C boundary shim wiring mock CUDA/NCCL/cuBLAS hooks onto RtState for BH12.
+(def- bh12-shim-src () -> str
+  (cat "#define main alien_ml_rt_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#define CK(c) do { if (!(c)) { fprintf(stderr, \"BH12 CHECK failed line %d: %s\\n\", __LINE__, #c); abort(); } } while (0)\n"
+       "static char g_code[64], g_msg[256];\n"
+       "static int t_p, t_s, t_c, t_b, t_n;\n"
+       "#define PR ((CUstream)&t_p)\n"
+       "#define SI ((CUstream)&t_s)\n"
+       "#define CM ((CUstream)&t_c)\n"
+       "#define BL ((cublasHandle_t)&t_b)\n"
+       "#define PG ((ncclComm_t)&t_n)\n"
+       "static int64_t g_v[20];\n"
+       "static uint64_t g_out_h;\n"
+       "static int g_abort_req, g_sr, g_sw;\n"
+       "static CUstream g_bbound;\n"
+       "static ncclComm_t g_split;\n"
+       "static CUresult f_sy(CUstream s) {\n"
+       "  if ((s == PR || s == SI) && g_v[9]) CK(!g_v[2]);\n"
+       "  if (s == PR) { if (g_v[3]) return 1; g_v[0] = 0; }\n"
+       "  if (s == SI) { if (g_v[4]) return 1; g_v[1] = 0; }\n"
+       "  if (s == CM) g_v[2] = 0;\n"
+       "  return CUDA_SUCCESS;\n"
+       "}\n"
+       "static CUresult f_q(CUstream s) {\n"
+       "  g_v[14]++; if (s == CM) return g_v[2] ? RT_CUDA_ERROR_NOT_READY : CUDA_SUCCESS;\n"
+       "  CK(s == PR); if (!g_v[0]) return CUDA_SUCCESS;\n"
+       "  if (g_abort_req || g_v[18] == 0) { g_v[0] = 0; return CUDA_SUCCESS; }\n"
+       "  if (g_v[18] > 0) g_v[18]--;\n"
+       "  return RT_CUDA_ERROR_NOT_READY;\n"
+       "}\n"
+       "static CUresult f_al(CUdeviceptr *o, size_t n) { if (g_v[6]) { g_v[6] = 0; return 2; } void *p = calloc(1, n); CK(p != NULL); *o = (CUdeviceptr)(uintptr_t)p; g_v[10]++; return CUDA_SUCCESS; }\n"
+       "static CUresult f_fr(CUdeviceptr p) { CK(!g_v[0] && !g_v[1] && !g_v[2]); free((void *)(uintptr_t)p); g_v[10]--; return CUDA_SUCCESS; }\n"
+       "static CUresult f_h2d(CUdeviceptr d, const void *s, size_t n) { g_v[19] = 1; memcpy((void *)(uintptr_t)d, s, n); return CUDA_SUCCESS; }\n"
+       "static CUresult f_h2da(CUdeviceptr d, const void *s, size_t n, CUstream st) { CK(st == PR || st == SI); memcpy((void *)(uintptr_t)d, s, n); return CUDA_SUCCESS; }\n"
+       "static CUresult f_d2h(void *d, CUdeviceptr s, size_t n) { memcpy(d, (const void *)(uintptr_t)s, n); return CUDA_SUCCESS; }\n"
+       "static CUresult f_sd(CUstream s) { if (s == SI) { CK(g_v[16] || g_bbound != SI); g_v[17] = 1; } g_v[11]++; return CUDA_SUCCESS; }\n"
+       "static cublasStatus_t f_bs(cublasHandle_t h, CUstream s) { CK(h == BL); if (g_v[5]) return 7; g_bbound = s; return CUBLAS_STATUS_SUCCESS; }\n"
+       "static cublasStatus_t f_bd(cublasHandle_t h) { CK(h == BL); g_v[16] = 1; return CUBLAS_STATUS_SUCCESS; }\n"
+       "static ncclResult_t f_gs(void) { return ncclSuccess; }\n"
+       "static ncclResult_t f_ge(void) { if (g_v[7]) { g_v[0] = 1; return 3; } return ncclSuccess; }\n"
+       "static ncclResult_t f_sr(const void *b, size_t n, ncclDataType_t dt, int peer, ncclComm_t c, CUstream s) { (void)b;(void)n;(void)dt;(void)peer; CK(c == PG && s == PR); return ncclSuccess; }\n"
+       "static ncclResult_t f_rv(void *b, size_t n, ncclDataType_t dt, int peer, ncclComm_t c, CUstream s) { (void)b;(void)n;(void)dt;(void)peer; CK(c == PG && s == PR); return ncclSuccess; }\n"
+       "static ncclResult_t f_ab(ncclComm_t c) { g_v[12]++; g_abort_req = 1; if (c == g_split && g_split) { free(g_split); g_split = NULL; g_v[13]--; } return ncclSuccess; }\n"
+       "static ncclResult_t f_ag(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclComm_t c, CUstream s) { (void)sb;(void)rb;(void)n;(void)dt; CK(c == PG && s == PR); g_v[0] = 1; return ncclSuccess; }\n"
+       "static ncclResult_t f_uid(ncclUniqueId *u) { memset(u, 0x5a, sizeof(*u)); return ncclSuccess; }\n"
+       "static ncclResult_t f_ir(ncclComm_t *o, int n, ncclUniqueId u, int r) { (void)u; CK(n == 1 && r == 0); g_split = (ncclComm_t)malloc(16); CK(g_split != NULL); g_v[13]++; *o = g_split; return g_v[8] ? 3 : ncclSuccess; }\n"
+       "static CUresult f_bg(CUstream s, CUstreamCaptureMode m) { (void)s;(void)m; return CUDA_SUCCESS; }\n"
+       "static CUresult f_en(CUstream s, CUgraph *g) { (void)s; *g = NULL; return CUDA_SUCCESS; }\n"
+       "static CUresult f_in(CUgraphExec *e, CUgraph g, unsigned long long f) { (void)g;(void)f; *e = NULL; return CUDA_SUCCESS; }\n"
+       "static CUresult f_lg(CUgraphExec e, CUstream s) { (void)e;(void)s; return CUDA_SUCCESS; }\n"
+       "static CUresult f_de(CUgraphExec e) { (void)e; return CUDA_SUCCESS; }\n"
+       "static CUresult f_dg(CUgraph g) { (void)g; return CUDA_SUCCESS; }\n"
+       "static CUresult f_d2da(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { (void)d;(void)s;(void)n;(void)st; return CUDA_SUCCESS; }\n"
+       "RtState *bh12_shim_new(void) {\n"
+       "  RtState *st = (RtState *)calloc(1, sizeof(*st)); CK(st != NULL);\n"
+       "  st->is_cuda = st->cu.loaded = true; st->cu.stream = PR;\n"
+       "  st->cu.cuStreamSynchronize = f_sy; st->cu.cuMemAlloc_v2 = f_al; st->cu.cuMemFree_v2 = f_fr;\n"
+       "  st->cu.cuMemcpyHtoD_v2 = f_h2d; st->cu.cuMemcpyHtoDAsync_v2 = f_h2da; st->cu.cuMemcpyDtoH_v2 = f_d2h; st->cu.cuStreamDestroy_v2 = f_sd;\n"
+       "  RtCudaStreamsState *ss = rt_streams_ensure(st, g_code, g_msg, sizeof(g_msg)); CK(ss != NULL);\n"
+       "  ss->stream_used[1] = true; ss->streams[1] = SI;\n"
+       "  g_nccl_p2p.tried = g_nccl_p2p.cu_tried = g_nccl_p2p.p2p_ok = true;\n"
+       "  g_nccl_p2p.cuStreamQuery = f_q; g_nccl_p2p.ncclCommAbort = f_ab; g_nccl_p2p.ncclGroupStart = f_gs; g_nccl_p2p.ncclGroupEnd = f_ge;\n"
+       "  g_nccl_p2p.ncclSend = f_sr; g_nccl_p2p.ncclRecv = f_rv;\n"
+       "  g_nccl.loaded = true; g_nccl.ncclAllGather = f_ag; g_nccl.ncclGetUniqueId = f_uid; g_nccl.ncclCommInitRank = f_ir;\n"
+       "  return st;\n"
+       "}\n"
+       "void bh12_shim_teardown(RtState *st) {\n"
+       "  st->poisoned = false; g_v[0] = g_v[1] = g_v[2] = g_v[3] = g_v[4] = 0;\n"
+       "  rt_cuda_streams_shutdown(st); for (int i = 0; i < st->cu_pool_len; ++i) f_fr(st->cu_pool[i].dev_ptr);\n"
+       "  st->cu_pool_len = 0;\n"
+       "}\n"
+       "void bh12_shim_free(RtState *st) { free(st); }\n"
+       "const char *bh12_shim_code(void) { return g_code; }\n"
+       "int64_t bh12_shim_get(RtState *st, int32_t k) {\n"
+       "  RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;\n"
+       "  RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn;\n"
+       "  if (k == 15) return g_bbound == PR ? 2 : (g_bbound == SI ? 1 : 0);\n"
+       "  if (k < 20) return g_v[k];\n"
+       "  switch (k) {\n"
+       "    case 20: return st->poisoned; case 21: return st->cu.stream == PR ? 2 : (st->cu.stream == SI ? 1 : 0);\n"
+       "    case 22: return ss->stream_used[1] && ss->streams[1] == SI; case 23: return ss->active_sid;\n"
+       "    case 24: return st->cublas.loaded; case 25: return st->cu_pool_len;\n"
+       "    case 26: return ss->n_parked; case 27: return st->active_handles;\n"
+       "    case 28: return g_dist_groups[2].nccl_comm == NULL ? 0 : (g_dist_groups[2].nccl_comm == PG ? 1 : 2);\n"
+       "    case 29: return g_dist_groups[3].active && g_dist_groups[3].nccl_comm == g_split;\n"
+       "    case 30: return (pa && pa->n_sws > 0) ? (int64_t)pa->sws[0].ws : 0;\n"
+       "    case 31: return (pa && pa->n_sws > 0) ? (int64_t)pa->sws[0].ws_bytes : 0;\n"
+       "    case 32: return pa ? pa->n_sws : 0; case 33: return (int64_t)g_out_h;\n"
+       "    case 34: return g_sr; case 35: return g_sw;\n"
+       "    default: return 0;\n"
+       "  }\n"
+       "}\n"
+       "void bh12_shim_set(RtState *st, int32_t k, int64_t v) {\n"
+       "  if (k < 20) g_v[k] = v; else if (k == 20) st->poisoned = v != 0;\n"
+       "  else if (k == 24) st->cublas.loaded = v != 0; else if (k == 25) st->cu_pool_len = (v < 0) ? RT_MAX_POOL : (int)v;\n"
+       "}\n"
+       "int64_t bh12_shim_call(RtState *st, int32_t op, int64_t a, int64_t b) {\n"
+       "  RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;\n"
+       "  switch (op) {\n"
+       "    case 1: { RtPagedAttnState *pa = (RtPagedAttnState *)calloc(1, sizeof(*pa)); CK(pa != NULL); st->cu.paged_attn = pa; return rt_pa_ensure_ws(st, pa, (size_t)a, g_code, g_msg, sizeof(g_msg)) != 0; }\n"
+       "    case 2: return rt_pa_ensure_ws(st, (RtPagedAttnState *)st->cu.paged_attn, (size_t)a, g_code, g_msg, sizeof(g_msg)) != 0;\n"
+       "    case 3: rt_cuda_paged_attn_teardown(st); return 0;\n"
+       "    case 4: st->cublas.loaded = true; st->cublas.handle = BL; st->cublas.cublasSetStream_v2 = f_bs; st->cublas.cublasDestroy_v2 = f_bd; g_bbound = PR; return 0;\n"
+       "    case 5: { const char *vb = a ? \"STREAM_FREE\" : \"STREAM_SET\"; char id[8]; snprintf(id, sizeof(id), \"%lld\", (long long)b); char *av[] = {\"1\",\"1\",(char *)vb,id}; char pl[32]; return rt_cuda_streams_try_dispatch(st, vb, av, 4, pl, sizeof(pl), g_code, g_msg, sizeof(g_msg)); }\n"
+       "    case 6: ss->comm_stream = CM; ss->has_comm_stream = true; g_dist_groups[1].active = g_dist_groups[1].is_nccl = true; g_dist_groups[1].nccl_comm = PG; g_dist_groups[1].send_fd = g_dist_groups[1].recv_fd = -1; return 0;\n"
+       "    case 7: memset(&g_dist_groups[a], 0, sizeof(g_dist_groups[a])); return 0;\n"
+       "    case 8: rt_cuda_streams_shutdown(st); return 0;\n"
+       "    case 9: { g_out_h = 0; return rt_alloc_slot(st, DT_F32, a, &g_out_h, g_msg, sizeof(g_msg)); }\n"
+       "    case 10: rt_free_slot_idx(st, (int)a); return 0;\n"
+       "    case 11: { CUdeviceptr p = 0; return f_al(&p, (size_t)a) == CUDA_SUCCESS ? (int64_t)p : 0; }\n"
+       "    case 12: rt_cuda_free_dev(st, (CUdeviceptr)a, (size_t)b); return 0;\n"
+       "    case 13: return f_fr((CUdeviceptr)a);\n"
+       "    case 14: return rt_streams_has_parked(st);\n"
+       "    case 15: { RtDistGroup *pg = &g_dist_groups[2]; memset(pg, 0, sizeof(*pg)); pg->active = pg->is_nccl = true; pg->pg_id = 2; pg->world_size = (int)a; pg->timeout_ms = 5000; pg->send_fd = pg->recv_fd = -1; pg->nccl_comm = PG; return 0; }\n"
+       "    case 16: { g_out_h = 0; return rt_nccl_sendrecv(st, 2, 1, (uint64_t)a, 1, DT_F32, 16, &g_out_h, g_code, g_msg, sizeof(g_msg)); }\n"
+       "    case 17: return rt_nccl_wait(st, &g_dist_groups[2], \"test\", g_code, g_msg, sizeof(g_msg));\n"
+       "    case 18: { g_sr = -1; g_sw = 0; return rt_nccl_split(st, 2, 3, 0, 0, &g_sr, &g_sw, g_code, g_msg, sizeof(g_msg)); }\n"
+       "    case 19: if (g_split) { free(g_split); g_split = NULL; g_v[13]--; } return 0;\n"
+       "    case 20: st->cu.cuStreamBeginCapture_v2 = f_bg; st->cu.cuStreamEndCapture = f_en; st->cu.cuGraphInstantiateWithFlags = f_in; st->cu.cuGraphLaunch = f_lg; st->cu.cuGraphExecDestroy = f_de; st->cu.cuGraphDestroy = f_dg;\n"
+       "      st->cu.cuMemcpyDtoDAsync_v2 = a ? f_d2da : NULL;\n"
+       "      return (rt_cgraph_supported(st) ? 1 : 0) | (rt_cgraph_plan_supported(st) ? 2 : 0);\n"
+       "    case 21: return rt_streams_drain_all(st, false);\n"
+       "    default: return 0;\n"
+       "  }\n"
+       "}\n"))
+
+;; Runs every fault-injection case under Valgrind Memcheck (0 errors, 0 definite/indirect leaks).
+(def- run-valgrind-cases! ((vg str) (exe str) (timer str) (cases (list str))) -> bool (!io !exec)
+  (if (null cases)
+    t
+    (let ((test (car cases)))
+      (checked! timer "60" (list vg "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" exe test))
+      (run-valgrind-cases! vg exe timer (cdr cases)))))
+
+;; Builds the Pure-Alien driver against the thin mock-CUDA/NCCL shim, with and without NDEBUG.
+(def- run-fixture! ((dir str) (cc str) (timer str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (shim (sh/path-join dir "bh12_shim.c"))
+         (aln-o (sh/path-join dir "m12_bh12_nccl_alloc_driver.o"))
+         (exe (sh/path-join dir "nccl-alloc-test"))
+         (exe-nd (sh/path-join dir "nccl-alloc-test-ndebug"))
+         (cases (fixture-cases))
+         (vg (sh/which "valgrind")))
+    (write-file shim (bh12-shim-src))
+    (checked! timer "120" (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m12_bh12_nccl_alloc_driver.aln"
+                                "--out-obj" aln-o))
+    (checked! timer "180" (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe "-pthread" "-ldl" "-lm"))
+    (checked! timer "180" (list cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror" "-Iext/ml" shim aln-o "-o" exe-nd
                                 "-pthread" "-ldl" "-lm"))
-    (run-cases! exe timer (fixture-cases))
-    (run-cases! exe-nd timer (fixture-cases))))
+    (run-cases! exe timer cases)
+    (run-cases! exe-nd timer cases)
+    (if (null vg)
+      (print "[SKIP] BH12 NCCL/alloc driver Valgrind Memcheck: valgrind not found")
+      (progn
+        (run-valgrind-cases! (str vg) exe timer cases)
+        (print "[PASS] BH12 NCCL/alloc driver Valgrind Memcheck (all 22 cases): 0 errors, 0 leaks")))
+    t))
 
 ;; Compiles and runs the host-only regression when its optional compiler is available; without cc or timeout nothing
 ;; runs, so it declares a whole-suite skip (tk/skip-suite!) and prints no pass marker.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/which "cc"))
         (timer (sh/which "timeout")))
     (cond
