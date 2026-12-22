@@ -17,12 +17,19 @@
           ((fx< (i64-vec-ref slots i) 0) (i64-vec-set slots i key))
           (t (insert slots key (fxand (fx+ i 1) mask) mask (fx- left 1)))))
 
-  ;; Builds the index with the same span hash used by the hot query path.
+  ;; Inline zero-call 32-bit hash for spans of length >= 8 using first 7, middle 4, and last 7 bytes + length.
+  (def- long-hash ((s str) (i i64) (j i64)) -> i64
+    (let* ((n (fx- j i)) (h0 (bytes-u56-at s i)) (h1 (bytes-u56-at s (fx- j 7)))
+           (hm (bytes-u32-at s (fx+ i (fxshr (fx- n 4) 1))))
+           (x (fxxor (fx* (fxxor h0 (fxshl n 48)) 2654435761) (fx* (fxxor h1 (fxshl hm 17)) 2246822519))))
+      (fxand (fxxor x (fxshr x 25)) 4294967295)))
+
+  ;; Builds the index with the same inline span hash used by the hot query path.
   (def- load ((xs (list (pair str i64))) (mask i64) (slots !i64-vec)) -> i64-vec
     (if (null xs) slots
       (let* ((entry (car xs)) (key (car entry)) (n (len key)))
         (if (fx<= n 7) (load (cdr xs) mask slots)
-          (let ((h (bytes-xxh32 key 0 n 0)))
+          (let ((h (long-hash key 0 n)))
             (load (cdr xs) mask (insert slots (fxor (fxshl h 20) (cdr entry)) (fxand h mask) mask 12)))))))
 
   ;; Builds a bounded immutable side index shared by the serial and parallel encoders.
@@ -44,16 +51,27 @@
     (let* ((lane (fxshl id 1)) (p (i32-vec-ref spans lane)))
       (and (fx= (fx- (i32-vec-ref spans (fx+ lane 1)) p) n) (same-bytes? s i bytes p n))))
 
-  ;; Returns -1 on a confirmed miss, -2 when the main dictionary must handle a saturated probe.
-  (def- probe ((slots i64-vec) (bytes str) (spans i32-vec) (s str) (i i64) (n i64)
-               (hash i64) (k i64) (mask i64) (left i64)) -> i64
-    (if (fx= left 0) -2
-      (let* ((stored (i64-vec-ref slots k)) (id (fxand stored 1048575)))
-        (cond ((fx< stored 0) -1)
-              ((and (fx= (fxshr stored 20) hash) (match-id? id bytes spans s i n)) id)
-              (t (probe slots bytes spans s i n hash (fxand (fx+ k 1) mask) mask (fx- left 1)))))))
+  ;; Zero-spill 6-param probe; returns -1 on confirmed miss, -2 on probe overflow.
+  ;; in-pk = (n << 24) | i; hk = (hash << 24) | (left << 18) | k.
+  (def- probe ((slots i64-vec) (bytes str) (spans i32-vec) (s str) (in-pk i64) (hk i64)) -> i64
+    (let ((left (fxand (fxshr hk 18) 63)))
+      (if (fx= left 0) -2
+        (let* ((k (fxand hk 262143)) (hash (fxshr hk 24))
+               (stored (i64-vec-ref slots k)) (id (fxand stored 1048575)))
+          (cond ((fx< stored 0) -1)
+                ((and (fx= (fxshr stored 20) hash)
+                      (match-id? id bytes spans s (fxand in-pk 16777215) (fxshr in-pk 24)))
+                 id)
+                (t (let ((nk (fxand (fx+ k 1) (fx- (i64-vec-len slots) 1))))
+                     (probe slots bytes spans s in-pk
+                       (fxor (fxshl hash 24) (fxor (fxshl (fx- left 1) 18) nk))))))))))
 
-  ;; Matches the exact input span, without allocating a substring on either a hit or a miss.
+  ;; Matches the exact input span using inline 3-word hash with zero xxh32 calls or substring allocations.
   (def long-rank ((slots i64-vec) (bytes str) (spans i32-vec) (s str) (i i64) (j i64)) -> i64
-    (let ((mask (fx- (i64-vec-len slots) 1)) (h (bytes-xxh32 s i j 0)))
-      (probe slots bytes spans s i (fx- j i) h (fxand h mask) mask 12))))
+    (let* ((mask (fx- (i64-vec-len slots) 1)) (h (long-hash s i j)) (k0 (fxand h mask))
+           (s0 (i64-vec-ref slots k0)) (n (fx- j i)))
+      (cond
+        ((fx< s0 0) -1)
+        ((and (fx= (fxshr s0 20) h) (match-id? (fxand s0 1048575) bytes spans s i n)) (fxand s0 1048575))
+        (t (probe slots bytes spans s (fxor (fxshl n 24) i)
+             (fxor (fxshl h 24) (fxor (fxshl 11 18) (fxand (fx+ k0 1) mask)))))))))
