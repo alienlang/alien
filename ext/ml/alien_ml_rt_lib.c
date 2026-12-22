@@ -1952,7 +1952,7 @@ RT_FFI_API int32_t alien_ml_ffi_free(RtFfiState *handle, uint64_t h) {
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     /* Same order as the FREE verb in handle_line. */
     if (rt_dyn_emb_try_free(st, h)) return ffi_leave(RT_FFI_OK);
-    RtSlot *fs = rt_lookup_handle(st, h);
+    RtSlot *fs = rt_lookup_any(st, h);
     if (!fs) return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle"));
     if (fs->is_cuda && st->cu.async_dma_pending && rt_cuda_async_dma_capture_state(st) > 0) {
         return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED,
@@ -2507,9 +2507,10 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     bool cg_bind_cap = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)n_in) && cg_sig;
     if (!(cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured &&
           rt_plan_ref_handles_live(st, pl) &&
-          rt_plan_cg_bind_gate(st, pl, in_slots, (int)n_in, &cg_bind_cap))) {
-        return 0;
-    }
+          rt_plan_cg_bind_gate(st, pl, in_slots, (int)n_in, &cg_bind_cap))) return 0;
+    { char oec[64] = {0}, oeb[256] = {0}; int orc = rt_plan_optim_rounds_step(st, pl, false, oec, oeb, sizeof(oeb));
+      if (orc == 0) { *rc_out = ffi_fail(RT_FFI_E_INVAL, "%s %s", oec[0] ? oec : "ERR_INVALID_ARG", oeb); return 1; }
+      if (orc < 0) return 0; }
     bool reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
     bool do_async = (flags & RT_FFI_PLAN_ASYNC) != 0u && ffi_plan_async_allowed(st);
     RtFfiScratch *fs = ffi_ensure_scratch(st);
@@ -2550,6 +2551,7 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     if (!rt_plan_cg_stage_io(st, pl, in_slots, patch_dst)) goto cg_fail;
     launched = true;
     if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_fail;
+    { char oec[64] = {0}, oeb[256] = {0}; (void)rt_plan_optim_rounds_step(st, pl, true, oec, oeb, sizeof(oeb)); }
     if (!rt_plan_cg_copy_outputs_to(st, pl, copy_dst)) goto cg_fail;
     if (do_async) {
         if (!skip_async_mark) rt_plan_async_mark(st, pl);
@@ -15588,6 +15590,56 @@ static void st_multi_session_ext_ownership_cuda(void) {
     if (m1) (void)alien_ml_ffi_destroy(m1);
 }
 
+static CUfunction g_st_tbf_fail_fn = NULL;
+static int g_st_tbf_launches = 0;
+static CUresult st_tbf_fake_launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz,
+                                   unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                                   CUstream s, void **args, void **ex) {
+    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
+    (void)smem; (void)s; (void)args; (void)ex;
+    g_st_tbf_launches++;
+    return (fn == g_st_tbf_fail_fn) ? (CUresult)700 : CUDA_SUCCESS;
+}
+static CUresult st_tbf_fake_memset32(CUdeviceptr d, unsigned int v, size_t n, CUstream s) {
+    (void)d; (void)v; (void)n; (void)s;
+    return CUDA_SUCCESS;
+}
+static void st_tbe_fast_bwd_mutated_boundary(void) {
+    RtState *st = (RtState *)calloc(1, sizeof(*st));
+    st_check(st != NULL, "tbe-fast-mut: alloc RtState");
+    if (!st) return;
+    st->is_cuda = true; st->cu.loaded = true; st->cu.is_mock = false;
+    st->cu.stream = (CUstream)(uintptr_t)0x5555u;
+    st->cu.cuLaunchKernel = st_tbf_fake_launch;
+    st->cu.cuMemsetD32Async = st_tbf_fake_memset32;
+    RtTbeFastFns fn; memset(&fn, 0, sizeof(fn));
+    fn.owner = (CUfunction)(uintptr_t)0x101u; fn.keys = (CUfunction)(uintptr_t)0x102u;
+    fn.hist = (CUfunction)(uintptr_t)0x103u; fn.scan = (CUfunction)(uintptr_t)0x104u;
+    fn.scatter = (CUfunction)(uintptr_t)0x105u; fn.heads = (CUfunction)(uintptr_t)0x106u;
+    fn.upd4 = (CUfunction)(uintptr_t)0x107u; fn.long4 = (CUfunction)(uintptr_t)0x108u;
+    RtSlot sw = {0}, sa = {0}, sd = {0}, sro = {0}, si = {0}, sbo = {0};
+    sw.dtype = sa.dtype = sd.dtype = DT_F32; sro.dtype = si.dtype = sbo.dtype = DT_I64;
+    sw.dev_ptr = 0x100000u; sa.dev_ptr = 0x200000u; sd.dev_ptr = 0x300000u;
+    sro.dev_ptr = 0x400000u; si.dev_ptr = 0x500000u; sbo.dev_ptr = 0x600000u;
+    si.numel = 256; /* >= RT_TBF_LONG_MIN (128) => launches both upd4 and long4 */
+    RtTbeFastBwdArgs a = { &sw, &sa, &sd, &sro, &si, &sbo, NULL, 1, 1, 32, 64, 0.01f, 1e-6f, 0.0f, 1.0f / 32.0f, 0 };
+    RtTbeFastLayout lo; rt_tbe_fast_layout(256, 64, &lo);
+    char ec[32], eb[128];
+    /* Boundary A: setup kernels succeed, update kernel fails -> mutated must stay false (no over-poison). */
+    bool mut = false; g_st_tbf_fail_fn = fn.upd4; g_st_tbf_launches = 0;
+    bool ok = rt_tbe_fast_bwd_launch(st, &fn, &lo, &a, (CUdeviceptr)0x700000u, (CUdeviceptr)0x800000u, &mut, ec, eb, sizeof(eb));
+    st_check(!ok && !mut && g_st_tbf_launches > 4, "tbe-fast-mut: failure on upd4 after setup keeps mutated=false");
+    /* Boundary B: update kernel succeeds, long-run kernel fails -> mutated must be true (poisons session). */
+    mut = false; g_st_tbf_fail_fn = fn.long4; g_st_tbf_launches = 0;
+    ok = rt_tbe_fast_bwd_launch(st, &fn, &lo, &a, (CUdeviceptr)0x700000u, (CUdeviceptr)0x800000u, &mut, ec, eb, sizeof(eb));
+    st_check(!ok && mut, "tbe-fast-mut: failure on long4 after upd4 sets mutated=true");
+    /* Boundary C: both succeed -> ok && mutated. */
+    mut = false; g_st_tbf_fail_fn = NULL;
+    ok = rt_tbe_fast_bwd_launch(st, &fn, &lo, &a, (CUdeviceptr)0x700000u, (CUdeviceptr)0x800000u, &mut, ec, eb, sizeof(eb));
+    st_check(ok && mut, "tbe-fast-mut: full fast launch sets mutated=true");
+    free(st);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--dlopen-plan-clean") == 0) return st_dlclose_plan_clean(argv[2]);
@@ -15627,6 +15679,7 @@ int main(int argc, char **argv) {
     st_plan_scratch_oom_safety();
     st_w32b_small_stack_dist_dispatch();
     st_w32b_bcopy_tail_zeroed();
+    st_tbe_fast_bwd_mutated_boundary();
     st_multi_session_ext_ownership_cpu();
     const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
     if (cuda && strcmp(cuda, "1") == 0) {

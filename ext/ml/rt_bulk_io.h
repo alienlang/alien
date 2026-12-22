@@ -2388,7 +2388,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     RtSlot **in_slots = bs->in_slots;
     for (uint64_t i = 0; i < ni; ++i) {
         uint64_t h = 0;
-        if (!rt_parse_u64(ptoks[2 + i], &h) || !(in_slots[i] = rt_lookup_handle_peek(st, h))) return false;
+        if (!rt_parse_u64(ptoks[2 + i], &h) || !(in_slots[i] = rt_lookup_handle_peek(st, h)) || in_slots[i]->is_optim_state) return false;
         if (!in_slots[i]->is_cuda || in_slots[i]->is_mmap) return false;
         if (pl->cg_in_bound[i] && in_slots[i]->dev_ptr != pl->cg_in_ptrs[i]) return false;
     }
@@ -2410,6 +2410,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
         src_ptrs[j] = e->bytes ? rt_plan_cg_out_src(pl, (int)j) : 0;
         if ((e->bytes && !src_ptrs[j]) || !rt_bulk_extent(&ob->size, e->bytes, &e->off, RT_BULK_CAP)) return false;
     }
+    { char oec[64] = {0}, oeb[256] = {0}; if (rt_plan_optim_rounds_step(st, pl, false, oec, oeb, sizeof(oeb)) <= 0) return false; }
     if (!rt_bulk_arena_pin(st, ob->size, false)) return false;
 
     /* Committed to the direct zero-copy path. Stamp input use epochs to match handle_plan_run. */
@@ -2429,6 +2430,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     }
     bool staged = rt_plan_cg_stage_inputs(st, pl, in_slots);
     bool launched = staged && st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) == CUDA_SUCCESS;
+    if (launched) { char oec[64] = {0}, oeb[256] = {0}; (void)rt_plan_optim_rounds_step(st, pl, true, oec, oeb, sizeof(oeb)); }
     uint8_t *dst = launched ? rt_bulk_dl_begin(ob) : NULL;
     bool d2h_q = false;
     CUresult drc = launched ? rt_bulk_dma_d2h_ptrs(st, ob, src_ptrs, dst, st->cu.stream, &d2h_q) : CUDA_SUCCESS;

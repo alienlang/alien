@@ -1,14 +1,16 @@
 ;;; ext/ml/kernels/emit_plan_ops.aln -- Top-level Pure-Alien PTX emitter for
 ;;; ext/ml/rt_cuda_plan_ops.h (RT_CUDA_PLAN_OPS_PTX and RT_CUDA_PLAN_RECSYS_CORE_PTX).
 ;;;
-;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Reproduces
-;;; RT_CUDA_PLAN_OPS_PTX (9 kernels) and the inline literal body of RT_CUDA_PLAN_RECSYS_PTX
-;;; (15 kernels, ending right before RT_CUDA_TOPK_F32_PTX_SRC) byte-for-byte.
+;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Emits
+;;; RT_CUDA_PLAN_OPS_PTX (9 base + 3 batched multi-table kernels = 12 kernels)
+;;; and the inline literal body of RT_CUDA_PLAN_RECSYS_PTX (15 kernels, ending
+;;; right before RT_CUDA_TOPK_F32_PTX_SRC).
 
 (module emit_plan_ops
   (import emit_ptx_common :as c)
   (import emit_plan_ops_util :as u)
   (import emit_plan_ops_base :as base)
+  (import emit_plan_ops_multi :as multi)
   (import emit_plan_ops_pr :as pr)
   (import emit_plan_ops_hstu :as hstu)
   (export emit-plan-ops-ptx emit-plan-recsys-ptx emit-plan-ops-ptx-header)
@@ -34,9 +36,9 @@
     (let (((s1 !strbuf) (strbuf-push-str! sb (cat "#define " sym " \\\n"))))
       (c-macro-loop! ptx 0 (len ptx) nil s1)))
 
-  ;; Emits the complete RT_CUDA_PLAN_OPS_PTX module (9 GPU plan op kernels).
+  ;; Emits the complete RT_CUDA_PLAN_OPS_PTX module (9 base + 3 multi-table GPU plan op kernels).
   (def emit-plan-ops-ptx () -> str
-    (base/emit-plan-ops-ptx))
+    (cat (base/emit-plan-ops-ptx) "\n" (multi/emit-plan-ops-multi-entries)))
 
   ;; Emits the complete inline literal body of RT_CUDA_PLAN_RECSYS_PTX (15 kernels).
   (def emit-plan-recsys-ptx () -> str

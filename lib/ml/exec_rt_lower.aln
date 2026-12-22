@@ -3,7 +3,6 @@
 ;;; Holds LowerState, 120-bit tensor ID memoization, kernel-cache state updates, and the
 ;;; pure per-op batch emitter shared by ml.exec_rt (CPU fallback) and ml.exec_rt_cuda
 ;;; (RecSys daemon verbs). Zero defmacros so Tier-1 macro caching applies.
-
 (module ml.exec_rt_lower
   (import str :as s)
   (import ml.num :as num)
@@ -17,13 +16,10 @@
           lowerstate-cuda-arch lowerstate-kcache lowerstate-klist
           lowerstate-kcache-synced lowerstate-fz lowerstate-plan-memory
           emit-op memo-get memo-bind memo-has-p memo-plan-input-p
-          memo-put emit-op-memo memo-put-temp kcache-put kcache-set-synced
-          lower-op-node)
-
-  ;; ---------------------------------------------------------------------------
+          memo-put emit-op-memo memo-put-temp kcache-put kcache-set-synced with-fz
+          alloc-all memo-all numels-of map-handles seed-plan-inputs cpu-fallback-lower
+          lower-op-node cse-outputs cse-outputs-with-inputs)
   ;; Lowering state and 120-bit ID memoization
-  ;; ---------------------------------------------------------------------------
-
   ;; Mutable-style threaded state for lowering lazy Tensor DAGs into BATCH_RUN ops.
   ;; kcache maps a CUDA op .entry name to a kid this batch loaded or signature-verified;
   ;; klist holds the daemon's KERNEL_LIST signatures by kernel name, fetched once per batch.
@@ -40,8 +36,52 @@
     (klist any)
     (kcache-synced bool)
     (fz any) ;; CUDA use-counts, 'cpu-fused for negotiated eager CPU lowering, or nil.
-    (plan-memory bool))
-
+    (plan-memory any)) ;; nil = BATCH_RUN, 'plan = PLAN_CREATE (VIEW ok), t = alias-ready memory plan.
+  ;; Bottom-up O(N) structural CSE over unrealized lazy Tensor DAG nodes (eliminates duplicate
+  ;; forward subgraphs when callers build loss and ag/grad separately). Leaves and materialized
+  ;; tensors keep their own identity.
+  (def- cse-ids ((ts (list ten/Tensor)) (acc (list any))) -> (list any)
+    (if (null ts) (reverse acc) (cse-ids (cdr ts) (cons (ten/tensor-id (car ts)) acc))))
+  (def- cse-list ((ts (list ten/Tensor)) (in-ids any) (visited any) (seen any) (acc (list ten/Tensor)))
+    -> (list any)
+    (if (null ts)
+      (list (reverse acc) visited seen)
+      (let* ((r (cse-node (car ts) in-ids visited seen)))
+        (cse-list (cdr ts) in-ids (at r 1) (at r 2) (cons (at r 0) acc)))))
+  (def- cse-node ((tn ten/Tensor) (in-ids any) (visited any) (seen any)) -> (list any)
+    (let ((id (ten/tensor-id tn)))
+      (if (has visited id)
+        (list (get visited id) visited seen)
+        (let ((nd (ten/tensor-node tn)))
+          (cond
+            ((and (null (ten/tensor-storage tn)) (pairp nd) (eq (car nd) 'tag-leaf))
+             (let ((rp (cse-node (cadr nd) in-ids visited seen)))
+               (list (at rp 0) (put (at rp 1) id (at rp 0)) (at rp 2))))
+            ((or (not (null (ten/tensor-storage tn))) (not (and (pairp nd) (eq (car nd) 'op))))
+             (list tn (put visited id tn) seen))
+            (t
+             (let* ((op (cadr nd)) (ins (at nd 2)) (attrs (at nd 3))
+                    (rl (cse-list ins in-ids visited seen nil))
+                    (cins (at rl 0)) (v1 (at rl 1)) (s1 (at rl 2))
+                    (key (list op (ten/tensor-dtype tn) (ten/tensor-shape tn) (cse-ids cins nil) attrs)))
+               (if (has s1 key)
+                 (let ((canon (get s1 key)))
+                   (list canon (put v1 id canon) s1))
+                 (let* ((same-ins (equal (cse-ids ins nil) (cse-ids cins nil)))
+                        (cand (if same-ins tn
+                                (ten/make-op-tensor-raw op (ten/tensor-dtype tn) (ten/tensor-shape tn) cins attrs)))
+                        (nt (if (and (not same-ins) (has in-ids (ten/tensor-id cand))) tn cand)))
+                   (list nt (put v1 id nt) (put s1 key nt)))))))))))
+  ;; Pre-seeds CSE visited map with declared plan inputs so they stay opaque leaves.
+  (def- cse-seed-inputs ((ins (list ten/Tensor)) (vis any)) -> any
+    (if (null ins) vis (cse-seed-inputs (cdr ins) (put vis (ten/tensor-id (car ins)) (car ins)))))
+  ;; Canonicalizes outputs while keeping declared plan inputs opaque (preserving p:i bindings).
+  (def cse-outputs-with-inputs ((inputs (list ten/Tensor)) (outputs (list ten/Tensor))) -> (list ten/Tensor)
+    (let ((in-m (cse-seed-inputs inputs (map))))
+      (at (cse-list outputs in-m in-m (map) nil) 0)))
+  ;; Canonicalizes a list of output Tensors by deduplicating structurally identical lazy op subgraphs.
+  (def cse-outputs ((outputs (list ten/Tensor))) -> (list ten/Tensor)
+    (cse-outputs-with-inputs nil outputs))
   ;; Emits one op line into LowerState and returns (cons reg-ref new-state).
   (def emit-op ((st LowerState) (line str)) -> (pair str LowerState)
     (let* ((r (lowerstate-next-reg st))
@@ -60,29 +100,24 @@
                                  (lowerstate-fz st)
                                  (lowerstate-plan-memory st))))
       (cons ref st1)))
-
   ;; Looks up the ref lowered for content ID (lo . hi). CUDA keys memo by the ID pair, which
   ;; cuda_fuse_lower probes with `has`; CPU keys it by lo so a probe never hashes a pair.
   (def memo-get ((memo any) (is-cuda bool) (lo i64) (hi i64)) -> (? str)
     (if is-cuda
       (get-or memo (cons lo hi) nil)
       (ew/memo-chain-ref (get-or memo lo nil) hi)))
-
   ;; Binds key -> ref in the representation memo-get reads; a rebinding shadows the older ref.
   (def memo-bind ((memo any) (is-cuda bool) (key (pair i64 i64)) (ref str)) -> any
     (if is-cuda
       (put memo key ref)
       (put memo (car key) (cons (cons (cdr key) ref) (get-or memo (car key) nil)))))
-
   ;; True iff x already has a lowered ref (every memoized ref is a non-nil string).
   (def memo-has-p ((st LowerState) (x ten/Tensor)) -> bool
     (not (null (memo-get (lowerstate-memo st) (lowerstate-is-cuda st) (ten/tensor-id-lo x) (ten/tensor-id-hi x)))))
-
   ;; True iff x is bound to an ml-plan-compile! placeholder ("p:N"), whose values are only known at run time.
   (def memo-plan-input-p ((st LowerState) (x ten/Tensor)) -> bool
     (let ((ref (memo-get (lowerstate-memo st) (lowerstate-is-cuda st) (ten/tensor-id-lo x) (ten/tensor-id-hi x))))
       (and (stringp ref) (s/starts-with ref "p:"))))
-
   ;; Records a 120-bit Tensor ID -> ref mapping in LowerState.
   (def memo-put ((st LowerState) (key (pair i64 i64)) (ref str)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -98,7 +133,6 @@
                      (lowerstate-kcache-synced st)
                      (lowerstate-fz st)
                      (lowerstate-plan-memory st)))
-
   ;; Emits one op line and memoizes its fresh register under key with a single state rebuild.
   (def emit-op-memo ((st LowerState) (line str) (key (pair i64 i64))) -> (pair str LowerState)
     (let* ((r (lowerstate-next-reg st))
@@ -117,7 +151,6 @@
                              (lowerstate-kcache-synced st)
                              (lowerstate-fz st)
                              (lowerstate-plan-memory st)))))
-
   ;; Records an uploaded temporary handle's ref under key and queues the handle for cleanup.
   (def memo-put-temp ((st LowerState) (key (pair i64 i64)) (href str) (h i64)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -133,7 +166,13 @@
                      (lowerstate-kcache-synced st)
                      (lowerstate-fz st)
                      (lowerstate-plan-memory st)))
-
+  ;; Replaces the fusion context on LowerState while preserving all other fields.
+  (def with-fz ((st LowerState) (fz any)) -> LowerState
+    (make-lowerstate (lowerstate-ops st) (lowerstate-next-reg st) (lowerstate-memo st)
+                     (lowerstate-temp-hs st) (lowerstate-is-cuda st) (lowerstate-has-cublas st)
+                     (lowerstate-has-cublas-gemm-ex st) (lowerstate-cuda-arch st)
+                     (lowerstate-kcache st) (lowerstate-klist st) (lowerstate-kcache-synced st)
+                     fz (lowerstate-plan-memory st)))
   ;; Records a loaded CUDA kernel id in LowerState's per-batch kernel cache.
   (def kcache-put ((st LowerState) (key str) (kid i64)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -149,7 +188,6 @@
                      (lowerstate-kcache-synced st)
                      (lowerstate-fz st)
                      (lowerstate-plan-memory st)))
-
   ;; Marks the daemon KERNEL_LIST snapshot synced for this batch and stores its signature map.
   (def kcache-set-synced ((st LowerState) (klist any)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -165,11 +203,7 @@
                      t
                      (lowerstate-fz st)
                      (lowerstate-plan-memory st)))
-
-  ;; ---------------------------------------------------------------------------
   ;; Per-op CPU lowering helpers
-  ;; ---------------------------------------------------------------------------
-
   ;; Emits a COPY_STRIDED to broadcast a contiguous matmul operand to target batch-shape if needed.
   (def- maybe-bcast-matmul-op ((ref str) (src-shape (list i64)) (batch-shape (list i64))
                                (rows i64) (cols i64) (st LowerState)) -> (pair sym any)
@@ -189,7 +223,6 @@
                    (line (ew/fmt-copy-strided ref 0 ns nst out-n 0 out-st))
                    (em (emit-op st line)))
               (cons 'ok em)))))))
-
   ;; Pairs adjacent (ref . cols) items with CONCAT2 for one balanced binary-tree level.
   (def- concat2-tree-pass ((items (list (pair str i64))) (rows i64)
                            (st LowerState) (acc (list (pair str i64)))) -> (pair (list (pair str i64)) LowerState)
@@ -202,19 +235,16 @@
               (em (emit-op st (cat "CONCAT2 " (car a) " " (car b) " " (str rows) " "
                                    (str (cdr a)) " " (str (cdr b))))))
          (concat2-tree-pass (cddr items) rows (cdr em) (cons (cons (car em) (fx+ (cdr a) (cdr b))) acc))))))
-
   ;; Reduces a non-empty list of (ref . cols) items into one ref via a balanced CONCAT2 tree.
   (def- concat2-tree-reduce ((items (list (pair str i64))) (rows i64) (st LowerState)) -> (pair str LowerState)
     (if (null (cdr items))
       (cons (car (car items)) st)
       (let ((p (concat2-tree-pass items rows st nil)))
         (concat2-tree-reduce (car p) rows (cdr p)))))
-
   ;; Lowers N-way concat via a balanced CONCAT2 tree (O(N log N) memcpy, zero bool masks/where).
   (def- lower-concat-tree ((ins (list ten/Tensor)) (in-refs (list str)) (ax i64)
                            (rows i64) (inner i64) (st LowerState)) -> (pair str LowerState)
     (concat2-tree-reduce (ew/concat2-collect-items ins in-refs ax inner) rows st))
-
   ;; Copies disjoint concat regions and selects values without adding positive zeros to them.
   (def- lower-concat-loop ((ins (list ten/Tensor))
                            (refs (list str))
@@ -246,7 +276,6 @@
                        (emit-op (cdr mask) (cat "EW_TERNARY where " (car mask) " " (car part) " " acc-ref))))))))
         (lower-concat-loop rest (cdr refs) ax (fx+ cum-ax ax-len) inner out-numel out-strides
                            (car combined) (cdr combined)))))
-
   ;; Lowers transpose/permute/slice/expand views into a zero-copy alias or COPY_STRIDED op.
   (def- lower-op-view ((op sym) (ins (list ten/Tensor)) (in-refs (list str))
                        (attrs any) (st LowerState)) -> (pair sym any)
@@ -274,7 +303,6 @@
             (let ((line (ew/fmt-copy-strided (car in-refs) noff ns nst out-n 0
                                              (sh/shape-contiguous-strides ns))))
               (cons 'ok (emit-op st line))))))))
-
   ;; Lowers matmul and bmm ops, flattening rank-2 weights into a single GEMM when possible.
   (def- lower-op-matmul ((ins (list ten/Tensor)) (in-refs (list str)) (st LowerState)) -> (pair sym any)
     (let* ((a (car ins))
@@ -302,7 +330,6 @@
                            (line (cat "BMM " (car (cdr ra)) " " (car (cdr rb)) " "
                                       (str nb) " " (str m) " " (str n) " " (str k) " 0 0")))
                       (cons 'ok (emit-op (cdr (cdr rb)) line))))))))))))
-
   ;; Lowers sum and reduce-max ops into REDUCE_AXIS with outer/axis/inner extents.
   (def- lower-op-reduce ((op sym) (ins (list ten/Tensor)) (in-refs (list str))
                          (attrs any) (st LowerState)) -> (pair sym any)
@@ -321,7 +348,6 @@
                    (inner (car (cdr (cdr (cdr (cdr info)))))))
               (cons 'ok (emit-op st (cat "REDUCE_AXIS " rop " " (car in-refs) " "
                                          (str outer) " " (str alen) " " (str inner))))))))))
-
   ;; Lowers gather, scatter-add, embedding-bag, adagrad, jagged/padded, argsort, and bucketize ops.
   (def- lower-op-recsys ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
                          (attrs any) (st LowerState)) -> (pair sym any)
@@ -423,7 +449,6 @@
          (let ((right-p (car attrs)))
            (cons 'ok (emit-op st (cat "BUCKETIZE " (car in-refs) " " (car (cdr in-refs)) " "
                                       (if right-p "1" "0")))))))))
-
   ;; Lowers layer-norm, HSTU attention, dot-interact, and TBE daemon verb ops.
   (def- lower-op-hstu-interact ((op sym) (ins (list ten/Tensor)) (in-refs (list str))
                                 (attrs any) (st LowerState)) -> (pair sym any)
@@ -530,7 +555,6 @@
          (cons 'ok (emit-op st (cat "TBE_FWD " (car in-refs) " " (car (cdr in-refs)) " "
                                     (car (cdr (cdr in-refs))) " " (car (cdr (cdr (cdr in-refs)))) " "
                                     psw-ref " " (str b) " " (str t-cnt) " " (str d) " " (str mode-code))))))))
-
   ;; Lowers concat via CONCAT2, balanced CONCAT2 tree, or disjoint strided copy loop.
   (def- lower-op-concat ((tn ten/Tensor) (ins (list ten/Tensor)) (in-refs (list str))
                          (attrs any) (st LowerState)) -> (pair sym any)
@@ -554,7 +578,6 @@
              (let* ((out-n (ten/tensor-numel tn))
                     (out-st (sh/shape-contiguous-strides (ten/tensor-shape tn))))
                (cons 'ok (lower-concat-loop ins in-refs ax 0 inner out-n out-st nil st)))))))))
-
   ;; Lowers a lower-triangular causal attention mask into ARANGE + strided broadcast + WHERE.
   (def- lower-op-tril-mask ((tn ten/Tensor) (attrs any) (st LowerState)) -> (pair sym any)
     (let* ((dt (ten/tensor-dtype tn))
@@ -581,7 +604,6 @@
                 (r-zero (car e6))
                 (e7 (emit-op (cdr e6) (cat "EW_TERNARY where " r-cond " " r-ninf " " r-zero))))
            (cons 'ok e7))))))
-
   ;; Lowers a single op node on already-lowered contiguous input refs.
   (def lower-op-node ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
                       (attrs any) (st LowerState)) -> (pair sym any)
@@ -630,4 +652,55 @@
          (lower-op-concat tn ins in-refs attrs st))
         ((eq op 'tril-mask)
          (lower-op-tril-mask tn attrs st))
-        (t (cons 'err (cons (cat "ml-run!: unsupported op: " (str op)) st)))))))
+        (t (cons 'err (cons (cat "ml-run!: unsupported op: " (str op)) st))))))
+  ;; Emits one uninitialized ALLOC per slot dtype / numel pair, returning (refs . st).
+  (def alloc-all ((dt sym) (numels (list i64)) (st LowerState) (acc (list str))) -> (pair (list str) LowerState)
+    (if (null numels)
+      (cons (reverse acc) st)
+      (let ((em (emit-op st (cat "ALLOC " (str dt) " " (str (car numels)) " UNINIT"))))
+        (alloc-all dt (cdr numels) (cdr em) (cons (car em) acc)))))
+  ;; Memoizes tensors ts under refs.
+  (def memo-all ((ts (list ten/Tensor)) (refs (list str)) (st LowerState)) -> LowerState
+    (if (null ts) st (memo-all (cdr ts) (cdr refs) (memo-put st (ten/tensor-id (car ts)) (car refs)))))
+  ;; Numels of tensors.
+  (def numels-of ((ts (list ten/Tensor))) -> (list i64)
+    (if (null ts) nil (cons (ten/tensor-numel (car ts)) (numels-of (cdr ts)))))
+  ;; Runtime handles of tensors.
+  (def map-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (list i64)
+    (if (null ts) (reverse acc) (map-handles (cdr ts) (cons (ten/tensor-rt-handle (car ts)) acc))))
+  ;; Seeds memo map with input tensor IDs mapped to plan placeholder refs "p:0", "p:1", ...
+  (def seed-plan-inputs ((ins (list ten/Tensor)) (idx i64) (memo any) (is-cuda bool)) -> (pair sym any)
+    (if (null ins)
+      (cons 'ok memo)
+      (let ((x (car ins)))
+        (if (not (null (memo-get memo is-cuda (ten/tensor-id-lo x) (ten/tensor-id-hi x))))
+          (cons 'err "ml-plan-compile!: duplicate input tensor in input list")
+          (seed-plan-inputs (cdr ins) (fx+ idx 1) (memo-bind memo is-cuda (ten/tensor-id x) (cat "p:" (str idx))) is-cuda)))))
+  ;; Generic per-op CPU lowering behind ml.cpu_lower's specialized-op fallback (RecSys, HSTU, TopK, ...).
+  (def cpu-fallback-lower ((tn ten/Tensor) (op sym) (ins (list ten/Tensor)) (in-refs (list str))
+                           (attrs any) (ops (list str)) (nr i64)) -> any
+    (if (or (eq op 'topk-values) (eq op 'topk-indices))
+      (let* ((scores (car ins)) (sh (ten/tensor-shape scores)) (k (car attrs)))
+        (cond
+          ((not (eq (ten/tensor-dtype scores) 'f32)) (cons 'err "ml-run!: op-topk requires f32 scores"))
+          ((null sh) (cons 'err "ml-run!: op-topk requires rank >= 1 scores"))
+          (t
+           (let* ((n (last-i64 sh)) (b (if (fx= n 0) 0 (fx/ (ten/tensor-numel scores) n))))
+             (if (or (fx< k 0) (fx> k n) (fx> n 2147483647))
+               (cons 'err "ml-run!: op-topk requires 0 <= k <= last_dim < 2^31")
+               (let* ((idx-ref (cat "r:" (str nr))) (val-ref (cat "r:" (str (fx+ nr 1))))
+                      (op1 (cat "ALLOC i64 " (str (fx* b k))))
+                      (op2 (cat "TOPK_F32 " (car in-refs) " " (str b) " " (str n) " " (str k) " " idx-ref))
+                      (out-sh (ten/tensor-shape tn)) (is-val (eq op 'topk-values))
+                      (sib-t (if is-val (ten/make-op-tensor 'topk-indices 'i64 out-sh ins attrs)
+                               (ten/make-op-tensor 'topk-values 'f32 out-sh ins attrs)))
+                      (ref-res (cons 'memo-extra (cons (if is-val val-ref idx-ref)
+                                                       (list (cons sib-t (if is-val idx-ref val-ref)))))))
+                 (vec ref-res (cons op2 (cons op1 ops)) (fx+ nr 2))))))))
+      (let ((r (lower-op-node tn op ins in-refs attrs
+                              (make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil nil))))
+        (if (eq (car r) 'err)
+          (cons 'err (cadr r))
+          (vec (cadr r) (lowerstate-ops (cddr r)) (lowerstate-next-reg (cddr r)))))))
+  (def- last-i64 ((xs (list i64))) -> i64
+    (if (null (cdr xs)) (car xs) (last-i64 (cdr xs)))))

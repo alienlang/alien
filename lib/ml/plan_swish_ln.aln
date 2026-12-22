@@ -1,0 +1,714 @@
+;;; lib/ml/plan_swish_ln.aln -- 128-thread f32 LayerNorm, fused SwishLayerNorm (fwd/bwd), and DAG matchers
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). All GPU kernels are Alien-S-GPU GIR ASTs verified
+;;; through ml.gpu_fe and ml.gpu_verify and compiled via ml.ptx_emit_sm80.
+(module ml.plan_swish_ln
+  (import ml.tensor :as ten)
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (import ml.exec_wire :as ew)
+  (import ml.cuda_split_cat_fused :as scf)
+  (import ml.plan_recsys_wire :as prw)
+  (export swish-ln-verify-gir
+          ln-fast-fwd-ast ln-fast-fwd-key ln-fast-fwd-grid ln-fast-fwd-block ln-fast-fwd-args
+          ln-fast-dx-ast ln-fast-dx-key ln-fast-dx-grid ln-fast-dx-block ln-fast-dx-args
+          ln-fast-dwdb-splits ln-fast-dwdb-rps
+          ln-fast-dwdb-s1-ast ln-fast-dwdb-s2-ast ln-fast-dwdb-s1-key ln-fast-dwdb-s2-key
+          ln-fast-dwdb-s1-grid ln-fast-dwdb-s2-grid ln-fast-dwdb-s1-args ln-fast-dwdb-s2-args
+          dwdb-1k-p
+          ln-fast-dwdb-1k-ast ln-fast-dwdb-1k-key ln-fast-dwdb-1k-grid ln-fast-dwdb-1k-block ln-fast-dwdb-1k-args
+          swish-ln-fwd-ast swish-ln-fwd-key swish-ln-fwd-grid swish-ln-fwd-block swish-ln-fwd-args
+          swish-ln-bwd-dx-ast swish-ln-bwd-dx-key swish-ln-bwd-dx-grid swish-ln-bwd-dx-block
+          swish-ln-bwd-dx-args swish-ln-bwd-dx-add-ast swish-ln-bwd-dx-add-key swish-ln-bwd-dx-add-args
+          swish-ln-bwd-dwdb-s1-ast swish-ln-bwd-dwdb-s2-ast
+          swish-ln-bwd-dwdb-s1-key swish-ln-bwd-dwdb-s2-key
+          swish-ln-bwd-dwdb-s1-grid swish-ln-bwd-dwdb-s2-grid
+          swish-ln-bwd-dwdb-s1-args swish-ln-bwd-dwdb-s2-args
+          swish-ln-bwd-dwdb-1k-ast swish-ln-bwd-dwdb-1k-key swish-ln-bwd-dwdb-1k-grid
+          swish-ln-bwd-dwdb-1k-block swish-ln-bwd-dwdb-1k-args
+          SwishLnFwdMatch make-swishlnfwdmatch swishlnfwdmatch-p
+          swishlnfwdmatch-root swishlnfwdmatch-x swishlnfwdmatch-w swishlnfwdmatch-b
+          swishlnfwdmatch-eps swishlnfwdmatch-rows swishlnfwdmatch-cols
+          swish-ln-fwd-match
+          SwishLnBwdMatch make-swishlnbwdmatch swishlnbwdmatch-p
+          swishlnbwdmatch-dx swishlnbwdmatch-dx-add swishlnbwdmatch-dw swishlnbwdmatch-db
+          swishlnbwdmatch-dy swishlnbwdmatch-x swishlnbwdmatch-w swishlnbwdmatch-b
+          swishlnbwdmatch-sig swishlnbwdmatch-ln swishlnbwdmatch-eps
+          swishlnbwdmatch-rows swishlnbwdmatch-cols swishlnbwdmatch-has-b swishlnbwdmatch-sig-uses
+          swish-ln-bwd-groups swish-ln-adjust-ctx
+          split-groups-all)
+  ;; 1. Shared GIR AST builders and verification
+  ;; Parses and statically verifies a GIR kernel AST, returning (ok . GirKernel) or (err . msg).
+  (def swish-ln-verify-gir ((ast any)) -> (pair sym any)
+    (let ((pr (fe/parse-kernel ast)))
+      (if (not (eq (car pr) 'ok))
+        (cons 'err (cat "swish-ln GIR parse error: " (str (cdr pr))))
+        (let ((vr (gv/verify-kernel (cdr pr))))
+          (if (eq (car vr) 'ok)
+            (cons 'ok (ir/gir-with-checked (cdr vr) nil))
+            (cons 'err (cat "swish-ln GIR verify error: " (str (cdr vr)))))))))
+  ;; Builds symbol "<prefix><k>".
+  (def- knm ((pfx str) (k i64)) -> sym (sym (cat pfx (str k))))
+  ;; Integer ceiling division for positive a and b.
+  (def- ceil-div ((a i64) (b i64)) -> i64 (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+  ;; Formats f64 scalar launch token using exec_wire hex encoding.
+  (def- f64-tok ((v f64)) -> str (cat "s:f64:" (ew/fmt-f64-hex v)))
+  ;; Formats i32 scalar launch token.
+  (def- i32-tok ((v i64)) -> str (cat "s:i32:" (str v)))
+  ;; Optional single launch token when ref is non-empty.
+  (def- opt-tok ((pfx str) (ref str)) -> (list str) (if (equal ref "") nil (list (cat pfx ref))))
+  ;; Builds 128-thread 4x-unrolled + tail loop statements over column c in [tid64, width).
+  (def- row128-loop ((body4 any) (body1 any)) -> (list any)
+    (list '(set! c tid64)
+          `(while (< (+ c (cast i64 384)) width) ,body4 (set! c (+ c (cast i64 512))))
+          `(while (< c width) ,body1 (set! c (+ c (cast i64 128))))))
+  ;; Deterministic SMEM binary-tree sum fold over b1 (and optional b2) from stride s down to 1.
+  (def- smem-tree-fold ((b1 sym) (b2 any) (s i64)) -> (list any)
+    (if (fx<= s 0) nil
+      (let* ((u1 `(shared-put! ,b1 tid (+ (shared-at ,b1 tid) (shared-at ,b1 (+ tid ,s)))))
+             (body (if (null b2) u1 `(progn ,u1 (shared-put! ,b2 tid (+ (shared-at ,b2 tid) (shared-at ,b2 (+ tid ,s))))))))
+        (cons `(if (< tid ,s) ,body) (cons '(sync-threads) (smem-tree-fold b1 b2 (fx/ s 2)))))))
+  ;; Branch-free, overflow-safe f32 sigmoid expression for strip tag k (evaluates exp2-approx once).
+  (def- sigmoid-f32-expr ((v any) (k i64)) -> any
+    (let ((sv (knm "sg_v" k)) (sge (knm "sg_ge" k)) (se (knm "sg_e" k)))
+      `(let* ((,sv f32 ,v) (,sge bool (>= ,sv 0.0))
+              (,se f32 (exp2-approx (* (if ,sge (neg ,sv) ,sv) 1.4426950408889634))))
+         (/ (if ,sge 1.0 ,se) (+ 1.0 ,se)))))
+  ;; Generates 4x-unrolled load bindings ((pfx0 ty (at buf idx0)) ... (pfx3 ...)).
+  (def- load4-binds ((pfx str) (ty sym) (buf sym) (ipfx str)) -> (list any)
+    (list (list (knm pfx 0) ty `(at ,buf ,(knm ipfx 0))) (list (knm pfx 1) ty `(at ,buf ,(knm ipfx 1)))
+          (list (knm pfx 2) ty `(at ,buf ,(knm ipfx 2))) (list (knm pfx 3) ty `(at ,buf ,(knm ipfx 3)))))
+  ;; Builds one Pass-1 (mean) or Pass-2 (variance) 128-thread SMEM-folded reduction block.
+  (def- row-stat-pass ((buf sym) (var-p bool)) -> (list any)
+    (append
+      (row128-loop
+        `(let* ((j0 i64 (+ base c)) (j1 i64 (+ j0 (cast i64 128)))
+                (j2 i64 (+ j0 (cast i64 256))) (j3 i64 (+ j0 (cast i64 384)))
+                ,@(load4-binds "x" 'f32 'x "j")
+                ,@(if var-p '((d0 f64 (- (cast f64 x0) mu)) (d1 f64 (- (cast f64 x1) mu))
+                              (d2 f64 (- (cast f64 x2) mu)) (d3 f64 (- (cast f64 x3) mu))) nil))
+           ,@(if var-p
+               '((set! ss (+ ss (* d0 d0))) (set! ss (+ ss (* d1 d1)))
+                 (set! ss (+ ss (* d2 d2))) (set! ss (+ ss (* d3 d3))))
+               '((set! sum (+ sum (cast f64 x0))) (set! sum (+ sum (cast f64 x1)))
+                 (set! sum (+ sum (cast f64 x2))) (set! sum (+ sum (cast f64 x3))))))
+        (if var-p
+          '(let ((z f64 (- (cast f64 (at x (+ base c))) mu))) (set! ss (+ ss (* z z))))
+          '(set! sum (+ sum (cast f64 (at x (+ base c)))))))
+      (list `(shared-put! ,buf tid ,(if var-p 'ss 'sum)) '(sync-threads))
+      (smem-tree-fold buf nil 64)))
+  ;; Wraps a 128-thread row kernel computing exact f64 (mu, rstd) via SMEM tree fold before body.
+  (def- wrap-row-128 ((kname sym) (params (list any)) (smem (list any)) (sbuf sym)
+                      (extra-vars (list any)) (body (list any))) -> any
+    `(def-kernel ,kname ,params (:block (128 1 1) :smem ,smem)
+       (let* ((tid i32 (tid-x)) (tid64 i64 (cast i64 tid)) (row i64 (cast i64 (bid-x)))
+              (nrows i64 (cast i64 rows)) (width i64 (cast i64 cols)))
+         (if (and (< row nrows) (> width (cast i64 0)))
+           (let* ((base i64 (* row width)) (d f64 (cast f64 cols))
+                  (sum f64 0.0) (ss f64 0.0) (mu f64 0.0) (rstd f64 0.0) ,@extra-vars (c i64 tid64))
+             ,@(row-stat-pass sbuf nil) (set! mu (/ (shared-at ,sbuf 0) d)) (sync-threads)
+             ,@(row-stat-pass sbuf t) (set! rstd (/ 1.0 (sqrt (+ (/ (shared-at ,sbuf 0) d) eps))))
+             ,@body)))))
+  ;; 2. Shared 128-thread forward & backward dX kernel generators (LN and SwishLN)
+  ;; Builds 4x-unrolled load bindings for forward (has-dy nil) or backward dX (has-dy t).
+  (def- row4-load-binds ((has-dy bool) (biased bool)) -> (list any)
+    (append '((col0 i64 c) (col1 i64 (+ c (cast i64 128))) (col2 i64 (+ c (cast i64 256))) (col3 i64 (+ c (cast i64 384)))
+              (j0 i64 (+ base col0)) (j1 i64 (+ base col1)) (j2 i64 (+ base col2)) (j3 i64 (+ base col3)))
+            (if has-dy (load4-binds "dy" 'f32 'dy "j") nil)
+            (load4-binds "xv" 'f32 'x "j") (load4-binds "wv" 'f32 'w "col")
+            (if biased (load4-binds "bv" 'f32 'b "col") nil)))
+  ;; Builds one forward store statement for strip k (plain LN when swish nil, SwishLN when t).
+  (def- fwd-strip-store ((biased bool) (swish bool) (k i64)) -> any
+    (let* ((xv (knm "xv" k)) (wv (knm "wv" k)) (bv (knm "bv" k)) (jv (knm "j" k))
+           (wt `(* (* (- (cast f64 ,xv) mu) rstd) (cast f64 ,wv)))
+           (ln-f64 (if biased `(+ ,wt (cast f64 ,bv)) wt)))
+      (if swish `(put! y ,jv (* ,xv ,(sigmoid-f32-expr `(cast f32 ,ln-f64) k))) `(put! y ,jv (cast f32 ,ln-f64)))))
+  ;; Shared 128-thread forward kernel generator for LayerNorm (swish nil) and SwishLayerNorm (swish t).
+  (def- make-fwd-128-ast ((kname sym) (biased bool) (swish bool)) -> any
+    (let* ((params (append '((x (slice f32 global)) (w (slice f32 global)))
+                           (if biased '((b (slice f32 global))) nil)
+                           '((y (slice f32 global mut)) (rows i32) (cols i32) (eps f64))))
+           (wt '(* (* (- (cast f64 xv) mu) rstd) (cast f64 wv)))
+           (ln-t (if biased `(+ ,wt (cast f64 bv)) wt))
+           (out-t (if swish `(* xv ,(sigmoid-f32-expr `(cast f32 ,ln-t) 4)) `(cast f32 ,ln-t))))
+      (wrap-row-128 kname params '((sdata f64 128)) 'sdata nil
+        (row128-loop
+          `(let* ,(row4-load-binds nil biased)
+             ,(fwd-strip-store biased swish 0) ,(fwd-strip-store biased swish 1)
+             ,(fwd-strip-store biased swish 2) ,(fwd-strip-store biased swish 3))
+          `(let* ((j i64 (+ base c)) (xv f32 (at x j)) (wv f32 (at w c)) ,@(if biased '((bv f32 (at b c))) nil))
+             (put! y j ,out-t))))))
+  ;; Builds one dX strip body (4x when k >= 0, tail when k < 0) for plain LN or SwishLN (exact f32 VJP rounding & add order).
+  (def- dx-elem-body ((swish bool) (biased bool) (has-add bool) (store-p bool) (k i64)) -> any
+    (let* ((tail (fx< k 0)) (jv (if tail 'j (knm "j" k)))
+           (dy-e (if tail '(at dy j) (knm "dy" k))) (x-e (if tail '(at x j) (knm "xv" k)))
+           (w-e (if tail '(at w c) (knm "wv" k))) (b-e (if tail '(at b c) (knm "bv" k)))
+           (j-b (if tail '((j i64 (+ base c))) nil)))
+      (if (not swish)
+        `(let* (,@j-b (gv f64 (* (cast f64 ,dy-e) (cast f64 ,w-e))) (xh f64 (* (- (cast f64 ,x-e) mu) rstd)))
+           ,(if store-p `(put! out ,jv (cast f32 (* rstd (- (- gv m1) (* xh m2)))))
+              '(progn (set! sg (+ sg gv)) (set! sgx (+ sgx (* gv xh))))))
+        (let ((ln-f64 (if biased `(+ (* xh wf) (cast f64 ,b-e)) '(* xh wf))))
+          `(let* (,@j-b (xf f64 (cast f64 ,x-e)) (wf f64 (cast f64 ,w-e))
+                  (xh f64 (* (- xf mu) rstd))
+                  (sig f32 ,(sigmoid-f32-expr `(cast f32 ,ln-f64) (if tail (if store-p 5 4) k)))
+                  (dln f64 (cast f64 (* (* ,dy-e ,x-e) (* sig (- (cast f32 1.0) sig))))) (gv f64 (* dln wf)))
+             ,(if store-p
+                (let* ((ds `(* ,dy-e sig))
+                       (base-sum (if has-add `(+ (at prev ,jv) ,ds) ds)))
+                  `(put! dx ,jv (+ ,base-sum (cast f32 (* rstd (- (- gv m1) (* xh m2)))))))
+                '(progn (set! sg (+ sg gv)) (set! sgx (+ sgx (* gv xh))))))))))
+  ;; Builds 4x-unrolled + tail loop pass for backward dX (accum when store-p nil, else store).
+  (def- dx-pass-stmts ((swish bool) (biased bool) (has-add bool) (store-p bool)) -> (list any)
+    (row128-loop
+      `(let* ,(row4-load-binds t (and swish biased))
+         ,(dx-elem-body swish biased has-add store-p 0) ,(dx-elem-body swish biased has-add store-p 1)
+         ,(dx-elem-body swish biased has-add store-p 2) ,(dx-elem-body swish biased has-add store-p 3))
+      (dx-elem-body swish biased has-add store-p -1)))
+  ;; Shared 128-thread backward dX kernel generator for plain LN (swish nil) and SwishLN (swish t, optional prev residual add).
+  (def- make-dx-128-ast ((swish bool) (biased bool) (has-add bool)) -> any
+    (let* ((kname (cond ((not swish) 'ln_fast_dx_f32)
+                        ((and biased has-add) 'swish_ln_bwd_dx_add_f32_bias) (has-add 'swish_ln_bwd_dx_add_f32)
+                        (biased 'swish_ln_bwd_dx_f32_bias) (t 'swish_ln_bwd_dx_f32)))
+           (out-p (if swish '(dx (slice f32 global mut)) '(out (slice f32 global mut))))
+           (params (append '((dy (slice f32 global)) (x (slice f32 global)) (w (slice f32 global)))
+                           (if (and swish biased) '((b (slice f32 global))) nil)
+                           (if (and swish has-add) '((prev (slice f32 global))) nil)
+                           (list out-p '(stats (slice f64 global mut)) '(rows i32) '(cols i32) '(eps f64)))))
+      (wrap-row-128 kname params '((s1 f64 128) (s2 f64 128)) 's1 '((sg f64 0.0) (sgx f64 0.0))
+        (append
+          '((if (= tid 0) (let ((slot i64 (* row (cast i64 2)))) (put! stats slot mu) (put! stats (+ slot (cast i64 1)) rstd)))
+            (sync-threads))
+          (dx-pass-stmts swish biased nil nil)
+          '((shared-put! s1 tid sg) (shared-put! s2 tid sgx) (sync-threads))
+          (smem-tree-fold 's1 's2 64)
+          (list `(let ((m1 f64 (/ (shared-at s1 0) d)) (m2 f64 (/ (shared-at s2 0) d)))
+                   ,@(dx-pass-stmts swish biased has-add t)))))))
+  ;; 3. Shared dW/dB kernel generators: Stage-1, Stage-2, and 1-launch 2D SMEM-fold (LN & SwishLN)
+  ;; Builds 4x-unrolled row load bindings for dW/dB accumulation (shared by S1 and 1k).
+  (def- dwdb-load4-binds () -> (list any)
+    '((p1 i64 (+ pos d)) (p2 i64 (+ pos d2)) (p3 i64 (+ pos d3)) (st0 i64 (* r (cast i64 2)))
+      (dy0 f32 (at dy pos)) (dy1 f32 (at dy p1)) (dy2 f32 (at dy p2)) (dy3 f32 (at dy p3))
+      (x0 f32 (at x pos)) (x1 f32 (at x p1)) (x2 f32 (at x p2)) (x3 f32 (at x p3))
+      (mu0 f64 (at stats st0)) (is0 f64 (at stats (+ st0 (cast i64 1))))
+      (mu1 f64 (at stats (+ st0 (cast i64 2)))) (is1 f64 (at stats (+ st0 (cast i64 3))))
+      (mu2 f64 (at stats (+ st0 (cast i64 4)))) (is2 f64 (at stats (+ st0 (cast i64 5))))
+      (mu3 f64 (at stats (+ st0 (cast i64 6)))) (is3 f64 (at stats (+ st0 (cast i64 7))))))
+  ;; Accumulates dW (and dB when biased) for row strip k (k < 0 emits tail element at pos/st0).
+  (def- dwdb-accum-elem ((swish bool) (biased bool) (k i64)) -> any
+    (let* ((tail (fx< k 0))
+           (dy-e (if tail '(at dy pos) (knm "dy" k)))
+           (x-e (if tail '(at x pos) (knm "x" k)))
+           (mu-e (if tail '(at stats st0) (knm "mu" k)))
+           (is-e (if tail '(at stats (+ st0 (cast i64 1))) (knm "is" k)))
+           (st-b (if tail '((st0 i64 (* r (cast i64 2)))) nil)))
+      (if (not swish)
+        `(let* (,@st-b (v f64 (cast f64 ,dy-e)) (h f64 (* (- (cast f64 ,x-e) ,mu-e) ,is-e)))
+           (set! ga (+ ga (* v h))) ,@(if biased '((set! ba (+ ba v))) nil))
+        `(let* (,@st-b (xf f64 (cast f64 ,x-e)) (h f64 (* (- xf ,mu-e) ,is-e))
+                (sig f32 ,(sigmoid-f32-expr `(cast f32 ,(if biased '(+ (* h wc) bc) '(* h wc))) (if tail 4 k)))
+                (dln f64 (cast f64 (* (* ,dy-e ,x-e) (* sig (- (cast f32 1.0) sig))))))
+           (set! ga (+ ga (* dln h))) ,@(if biased '((set! ba (+ ba dln))) nil)))))
+  ;; Shared 4x-unrolled + tail row accumulation statements for all S1 and 1k dW/dB kernels.
+  (def- dwdb-row-loop-stmts ((swish bool) (biased bool)) -> (list any)
+    (list
+      `(while (< (+ r (cast i64 3)) r1)
+         (let* ,(dwdb-load4-binds)
+           ,(dwdb-accum-elem swish biased 0) ,(dwdb-accum-elem swish biased 1)
+           ,(dwdb-accum-elem swish biased 2) ,(dwdb-accum-elem swish biased 3))
+         (set! pos (+ pos d4)) (set! r (+ r (cast i64 4))))
+      `(while (< r r1)
+         ,(dwdb-accum-elem swish biased -1)
+         (set! pos (+ pos d)) (set! r (+ r (cast i64 1))))))
+  ;; Hoisted column weight (and bias) bindings for SwishLN dW/dB kernels.
+  (def- dwdb-hoist-binds ((swish bool) (biased bool) (col-s sym)) -> (list any)
+    (if (not swish)
+      nil
+      (append `((wc f64 (cast f64 (at w ,col-s))))
+              (if biased `((bc f64 (cast f64 (at b ,col-s)))) nil))))
+  ;; Parameterized 128-thread 2D split-row dW/dB Stage 1 generator for LN and SwishLN.
+  (def- make-dwdb-s1-ast ((swish bool) (biased bool)) -> any
+    (let* ((kname (sym (cat (if swish "swish_ln_bwd_dwdb_s1_f32" "ln_fast_dwdb_s1_f32") (if biased "_bias" ""))))
+           (params (append '((dy (slice f32 global)) (x (slice f32 global)))
+                           (if swish '((w (slice f32 global))) nil)
+                           (if (and swish biased) '((b (slice f32 global))) nil)
+                           '((stats (slice f64 global)) (partials (slice f64 global mut))
+                             (rows i32) (cols i32) (splits i32) (rps i32)))))
+      `(def-kernel ,kname ,params
+         (:block (128 1 1))
+         (let* ((c i64 (+ (* (cast i64 (bid-x)) (cast i64 128)) (cast i64 (tid-x))))
+                (s i64 (cast i64 (bid-y))) (d i64 (cast i64 cols)) (ns i64 (cast i64 splits))
+                (r0 i64 (* s (cast i64 rps))) (r1_raw i64 (+ r0 (cast i64 rps)))
+                (r1 i64 (if (< r1_raw (cast i64 rows)) r1_raw (cast i64 rows))))
+           (if (and (< c d) (< s ns))
+             (let* (,@(dwdb-hoist-binds swish biased 'c)
+                    (ga f64 0.0) (ba f64 0.0) (r i64 r0) (pos i64 (+ (* r0 d) c))
+                    (d2 i64 (+ d d)) (d3 i64 (+ d2 d)) (d4 i64 (+ d2 d2)))
+               ,@(dwdb-row-loop-stmts swish biased)
+               (let ((pi i64 (+ (* s ,(if biased 'd2 'd)) c)))
+                 (put! partials pi ga)
+                 ,@(if biased '((put! partials (+ pi d) ba)) nil))))))))
+  ;; Parameterized 128-thread Stage 2 fold generator for LN (packed out) and SwishLN (separate dw/db).
+  (def- make-dwdb-s2-ast ((swish bool) (biased bool)) -> any
+    (let* ((kname (sym (cat (if swish "swish_ln_bwd_dwdb_s2_f32" "ln_fast_dwdb_s2_f32") (if biased "_bias" ""))))
+           (params (if swish
+                     (append '((partials (slice f64 global)) (dw (slice f32 global mut)))
+                             (if biased '((db (slice f32 global mut))) nil) '((cols i32) (splits i32)))
+                     '((partials (slice f64 global)) (out (slice f32 global mut)) (rows i32) (cols i32) (splits i32))))
+           (stores (if swish
+                     (cons '(put! dw c (cast f32 ga)) (if biased '((put! db c (cast f32 ba))) nil))
+                     (cons '(put! out (+ md c) (cast f32 ga))
+                           (if biased '((put! out (+ (+ md d) c) (cast f32 ba))) nil)))))
+      `(def-kernel ,kname ,params
+         (:block (128 1 1))
+         (let* ((c i64 (+ (* (cast i64 (bid-x)) (cast i64 128)) (cast i64 (tid-x))))
+                (d i64 (cast i64 cols)) (ns i64 (cast i64 splits)))
+           (if (and (< c d) (> ns (cast i64 0)))
+             (let* (,@(if swish nil '((md i64 (* (cast i64 rows) d))))
+                    (stride i64 ,(if biased '(+ d d) 'd))
+                    (stride2 i64 (+ stride stride)) (stride3 i64 (+ stride2 stride))
+                    (ga f64 0.0) (ba f64 0.0) (s i64 (cast i64 0)))
+               (while (< (+ s (cast i64 3)) ns)
+                 (let* ((p0 i64 (+ (* s stride) c)) (p1 i64 (+ p0 stride))
+                        (p2 i64 (+ p0 stride2)) (p3 i64 (+ p0 stride3))
+                        ,@(load4-binds "g" 'f64 'partials "p")
+                        ,@(if biased
+                            '((b0 f64 (at partials (+ p0 d))) (b1 f64 (at partials (+ p1 d)))
+                              (b2 f64 (at partials (+ p2 d))) (b3 f64 (at partials (+ p3 d))))
+                            nil))
+                   (set! ga (+ ga g0)) (set! ga (+ ga g1)) (set! ga (+ ga g2)) (set! ga (+ ga g3))
+                   ,@(if biased '((set! ba (+ ba b0)) (set! ba (+ ba b1)) (set! ba (+ ba b2)) (set! ba (+ ba b3))) nil))
+                 (set! s (+ s (cast i64 4))))
+               (while (< s ns)
+                 (let ((p0 i64 (+ (* s stride) c)))
+                   (set! ga (+ ga (at partials p0)))
+                   ,@(if biased '((set! ba (+ ba (at partials (+ p0 d))))) nil))
+                 (set! s (+ s (cast i64 1))))
+               ,@stores))))))
+  ;; Deterministic 8-warp f64 sum expression reading SMEM buffer buf at c0 + {0,32,...,224}.
+  (def- dwdb-1k-smem-sum ((buf sym)) -> any
+    `(+ (+ (+ (shared-at ,buf c0) (shared-at ,buf (+ c0 32)))
+           (+ (shared-at ,buf (+ c0 64)) (shared-at ,buf (+ c0 96))))
+        (+ (+ (shared-at ,buf (+ c0 128)) (shared-at ,buf (+ c0 160)))
+           (+ (shared-at ,buf (+ c0 192)) (shared-at ,buf (+ c0 224))))))
+  ;; Parameterized 1-launch 256-thread (32 cols x 8 warps) 2D SMEM-fold dW/dB generator (LN & SwishLN).
+  (def- make-dwdb-1k-ast ((swish bool) (biased bool)) -> any
+    (let* ((kname (sym (cat (if swish "swish_ln_bwd_dwdb_1k_f32" "ln_fast_dwdb_1k_f32") (if biased "_bias" ""))))
+           (params (if swish
+                     (append '((dy (slice f32 global)) (x (slice f32 global)) (w (slice f32 global)))
+                             (if biased '((b (slice f32 global))) nil)
+                             '((stats (slice f64 global)) (dw (slice f32 global mut)))
+                             (if biased '((db (slice f32 global mut))) nil) '((rows i32) (cols i32)))
+                     '((dy (slice f32 global)) (x (slice f32 global)) (stats (slice f64 global))
+                       (out (slice f32 global mut)) (rows i32) (cols i32))))
+           (w0-cond (if swish '(and (= warp 0) (< col d)) '(and (= warp 0) (< col d) (>= nr (cast i64 0)))))
+           (w0-body (if swish
+                      `(let ((c0 i32 col_in_tile))
+                         (put! dw col (cast f32 ,(dwdb-1k-smem-sum 's_dw)))
+                         ,@(if biased `((put! db col (cast f32 ,(dwdb-1k-smem-sum 's_db)))) nil))
+                      `(let ((c0 i32 col_in_tile) (md i64 (* nr d)))
+                         (put! out (+ md col) (cast f32 ,(dwdb-1k-smem-sum 's_dw)))
+                         ,@(if biased `((put! out (+ (+ md d) col) (cast f32 ,(dwdb-1k-smem-sum 's_db)))) nil)))))
+      `(def-kernel ,kname ,params
+         (:block (256 1 1) :smem ,(if biased '((s_dw f64 256) (s_db f64 256)) '((s_dw f64 256))))
+         (let* ((tid i32 (tid-x)) (col_in_tile i32 (bit-and tid 31)) (warp i32 (shr tid 5))
+                (col i64 (+ (* (cast i64 (bid-x)) (cast i64 32)) (cast i64 col_in_tile)))
+                (d i64 (cast i64 cols)) (nr i64 (cast i64 rows)) (ga f64 0.0) (ba f64 0.0))
+           (if (and (< col d) (> nr (cast i64 0)))
+             (let* (,@(dwdb-hoist-binds swish biased 'col)
+                    (r0 i64 (shr (* (cast i64 warp) nr) (cast i64 3)))
+                    (r1 i64 (shr (* (cast i64 (+ warp 1)) nr) (cast i64 3)))
+                    (r i64 r0) (pos i64 (+ (* r0 d) col))
+                    (d2 i64 (+ d d)) (d3 i64 (+ d2 d)) (d4 i64 (+ d2 d2)))
+               ,@(dwdb-row-loop-stmts swish biased)))
+           (shared-put! s_dw tid ga)
+           ,@(if biased '((shared-put! s_db tid ba)) nil)
+           (sync-threads)
+           (if ,w0-cond ,w0-body)))))
+  ;; 4. Exported kernel ASTs, keys, grids, blocks, and launch-arg builders
+  ;; 128-thread parallel f32 LayerNorm forward GIR kernel AST.
+  (def ln-fast-fwd-ast ((biased bool)) -> any (make-fwd-128-ast (if biased 'ln_fast_fwd_f32_bias 'ln_fast_fwd_f32) biased nil))
+  ;; Cache key of ln-fast-fwd-ast.
+  (def ln-fast-fwd-key ((biased bool)) -> str (if biased "ln_fast_fwd_f32_bias" "ln_fast_fwd_f32"))
+  ;; Launch grid (rows, 1, 1) of ln-fast-fwd-ast.
+  (def ln-fast-fwd-grid ((rows i64)) -> (list i64) (list rows 1 1))
+  ;; Launch block (128, 1, 1) of ln-fast-fwd-ast.
+  (def ln-fast-fwd-block () -> (list i64) '(128 1 1))
+  ;; KERNEL_LAUNCH arguments of ln-fast-fwd-ast (b-ref "" omits bias).
+  (def ln-fast-fwd-args ((rows i64) (cols i64) (eps f64) (x-ref str) (w-ref str) (b-ref str) (y-ref str)) -> (list str)
+    (append (list (cat "r:f32:" x-ref) (cat "r:f32:" w-ref)) (opt-tok "r:f32:" b-ref)
+            (list (cat "w:f32:" y-ref) (i32-tok rows) (i32-tok cols) (f64-tok eps))))
+  ;; 128-thread parallel f32 LayerNorm backward dX GIR kernel AST.
+  (def ln-fast-dx-ast () -> any (make-dx-128-ast nil nil nil))
+  ;; Cache key of ln-fast-dx-ast.
+  (def ln-fast-dx-key () -> str "ln_fast_dx_f32")
+  ;; Launch grid (rows, 1, 1) of ln-fast-dx-ast.
+  (def ln-fast-dx-grid ((rows i64)) -> (list i64) (list rows 1 1))
+  ;; Launch block (128, 1, 1) of ln-fast-dx-ast.
+  (def ln-fast-dx-block () -> (list i64) '(128 1 1))
+  ;; KERNEL_LAUNCH arguments of ln-fast-dx-ast.
+  (def ln-fast-dx-args ((rows i64) (cols i64) (eps f64) (dy-ref str) (x-ref str) (w-ref str) (out-ref str) (stats-ref str)) -> (list str)
+    (list (cat "r:f32:" dy-ref) (cat "r:f32:" x-ref) (cat "r:f32:" w-ref) (cat "w:f32:" out-ref)
+          (cat "w:f64:" stats-ref) (i32-tok rows) (i32-tok cols) (f64-tok eps)))
+  ;; Split-row CTA count along gridDim.y targeting >= 216 total CTAs with every split owning >= 1 row.
+  (def ln-fast-dwdb-splits ((rows i64) (cols i64)) -> i64
+    (if (fx<= rows 0) 1
+      (let* ((gx (let ((g (ceil-div cols 128))) (if (fx< g 1) 1 g)))
+             (target (ceil-div 216 gx)) (cap0 (ceil-div rows 16))
+             (cap (cond ((fx< cap0 1) 1) ((fx> cap0 256) 256) (t cap0)))
+             (s0 (cond ((fx< target 1) 1) ((fx> target cap) cap) (t target))))
+        (ceil-div rows (ceil-div rows s0)))))
+  ;; Rows per split CTA for (rows, cols).
+  (def ln-fast-dwdb-rps ((rows i64) (cols i64)) -> i64 (if (fx<= rows 0) 1 (ceil-div rows (ln-fast-dwdb-splits rows cols))))
+  ;; Coalesced 128-thread 2D split-row f32 LayerNorm dW/dB Stage 1 GIR kernel AST.
+  (def ln-fast-dwdb-s1-ast ((biased bool)) -> any (make-dwdb-s1-ast nil biased))
+  ;; Coalesced 128-thread f32 LayerNorm dW/dB Stage 2 fold GIR kernel AST.
+  (def ln-fast-dwdb-s2-ast ((biased bool)) -> any (make-dwdb-s2-ast nil biased))
+  ;; Cache key of ln-fast-dwdb-s1-ast.
+  (def ln-fast-dwdb-s1-key ((biased bool)) -> str (if biased "ln_fast_dwdb_s1_f32_bias" "ln_fast_dwdb_s1_f32"))
+  ;; Cache key of ln-fast-dwdb-s2-ast.
+  (def ln-fast-dwdb-s2-key ((biased bool)) -> str (if biased "ln_fast_dwdb_s2_f32_bias" "ln_fast_dwdb_s2_f32"))
+  ;; Launch grid (ceil(cols/128), splits, 1) of Stage 1.
+  (def ln-fast-dwdb-s1-grid ((rows i64) (cols i64)) -> (list i64)
+    (let ((gx (ceil-div cols 128))) (list (if (fx< gx 1) 1 gx) (ln-fast-dwdb-splits rows cols) 1)))
+  ;; Launch grid (ceil(cols/128), 1, 1) of Stage 2.
+  (def ln-fast-dwdb-s2-grid ((cols i64)) -> (list i64) (let ((gx (ceil-div cols 128))) (list (if (fx< gx 1) 1 gx) 1 1)))
+  ;; KERNEL_LAUNCH arguments of ln-fast-dwdb-s1-ast.
+  (def ln-fast-dwdb-s1-args ((rows i64) (cols i64) (dy-ref str) (x-ref str) (stats-ref str) (part-ref str)) -> (list str)
+    (list (cat "r:f32:" dy-ref) (cat "r:f32:" x-ref) (cat "r:f64:" stats-ref) (cat "w:f64:" part-ref)
+          (i32-tok rows) (i32-tok cols) (i32-tok (ln-fast-dwdb-splits rows cols)) (i32-tok (ln-fast-dwdb-rps rows cols))))
+  ;; KERNEL_LAUNCH arguments of ln-fast-dwdb-s2-ast.
+  (def ln-fast-dwdb-s2-args ((rows i64) (cols i64) (part-ref str) (out-ref str)) -> (list str)
+    (list (cat "r:f64:" part-ref) (cat "w:f32:" out-ref) (i32-tok rows) (i32-tok cols) (i32-tok (ln-fast-dwdb-splits rows cols))))
+  ;; Eligibility predicate for 1-launch 2D SMEM-fold dW/dB kernels (>= 128 CTAs when cols >= 4096).
+  (def dwdb-1k-p ((rows i64) (cols i64)) -> bool (and (fx>= cols 4096) (fx>= rows 32) (fx<= rows 8192)))
+  ;; 1-launch 256-thread 2D SMEM-fold f32 LayerNorm dW/dB GIR kernel AST.
+  (def ln-fast-dwdb-1k-ast ((biased bool)) -> any (make-dwdb-1k-ast nil biased))
+  ;; Cache key of ln-fast-dwdb-1k-ast.
+  (def ln-fast-dwdb-1k-key ((biased bool)) -> str (if biased "ln_fast_dwdb_1k_f32_bias" "ln_fast_dwdb_1k_f32"))
+  ;; Launch grid (ceil(cols/32), 1, 1) of 1-launch 2D SMEM-fold dW/dB kernels.
+  (def ln-fast-dwdb-1k-grid ((cols i64)) -> (list i64) (let ((gx (ceil-div cols 32))) (list (if (fx< gx 1) 1 gx) 1 1)))
+  ;; Launch block (256, 1, 1) of 1-launch 2D SMEM-fold dW/dB kernels.
+  (def ln-fast-dwdb-1k-block () -> (list i64) '(256 1 1))
+  ;; KERNEL_LAUNCH arguments of ln-fast-dwdb-1k-ast.
+  (def ln-fast-dwdb-1k-args ((rows i64) (cols i64) (dy-ref str) (x-ref str) (stats-ref str) (out-ref str)) -> (list str)
+    (list (cat "r:f32:" dy-ref) (cat "r:f32:" x-ref) (cat "r:f64:" stats-ref) (cat "w:f32:" out-ref) (i32-tok rows) (i32-tok cols)))
+  ;; Single-pass 128-thread fused f32 SwishLayerNorm forward GIR kernel AST.
+  (def swish-ln-fwd-ast ((biased bool)) -> any (make-fwd-128-ast (if biased 'swish_ln_fwd_f32_bias 'swish_ln_fwd_f32) biased t))
+  ;; Cache key of swish-ln-fwd-ast.
+  (def swish-ln-fwd-key ((biased bool)) -> str (if biased "swish_ln_fwd_f32_bias" "swish_ln_fwd_f32"))
+  ;; Launch grid (rows, 1, 1) of swish-ln-fwd-ast.
+  (def swish-ln-fwd-grid ((rows i64)) -> (list i64) (list rows 1 1))
+  ;; Launch block (128, 1, 1) of swish-ln-fwd-ast.
+  (def swish-ln-fwd-block () -> (list i64) '(128 1 1))
+  ;; Single-pass 128-thread fused f32 SwishLayerNorm backward dX GIR kernel AST.
+  (def swish-ln-bwd-dx-ast ((biased bool)) -> any (make-dx-128-ast t biased nil))
+  ;; Cache key of swish-ln-bwd-dx-ast.
+  (def swish-ln-bwd-dx-key ((biased bool)) -> str (if biased "swish_ln_bwd_dx_f32_bias" "swish_ln_bwd_dx_f32"))
+  ;; Single-pass 128-thread fused f32 SwishLayerNorm backward dX + residual add (exact f32 order) GIR kernel AST.
+  (def swish-ln-bwd-dx-add-ast ((biased bool)) -> any (make-dx-128-ast t biased t))
+  ;; Cache key of swish-ln-bwd-dx-add-ast.
+  (def swish-ln-bwd-dx-add-key ((biased bool)) -> str (if biased "swish_ln_bwd_dx_add_f32_bias" "swish_ln_bwd_dx_add_f32"))
+  ;; Launch grid (rows, 1, 1) of swish-ln-bwd-dx-ast.
+  (def swish-ln-bwd-dx-grid ((rows i64)) -> (list i64) (list rows 1 1))
+  ;; Launch block (128, 1, 1) of swish-ln-bwd-dx-ast.
+  (def swish-ln-bwd-dx-block () -> (list i64) '(128 1 1))
+  ;; Coalesced 128-thread 2D split-row f32 SwishLayerNorm dW/dB Stage 1 GIR kernel AST.
+  (def swish-ln-bwd-dwdb-s1-ast ((biased bool)) -> any (make-dwdb-s1-ast t biased))
+  ;; Coalesced 128-thread f32 SwishLayerNorm dW/dB Stage 2 fold GIR kernel AST.
+  (def swish-ln-bwd-dwdb-s2-ast ((biased bool)) -> any (make-dwdb-s2-ast t biased))
+  ;; Cache key of swish-ln-bwd-dwdb-s1-ast.
+  (def swish-ln-bwd-dwdb-s1-key ((biased bool)) -> str (if biased "swish_ln_bwd_dwdb_s1_f32_bias" "swish_ln_bwd_dwdb_s1_f32"))
+  ;; Cache key of swish-ln-bwd-dwdb-s2-ast.
+  (def swish-ln-bwd-dwdb-s2-key ((biased bool)) -> str (if biased "swish_ln_bwd_dwdb_s2_f32_bias" "swish_ln_bwd_dwdb_s2_f32"))
+  ;; Launch grid of swish-ln-bwd-dwdb-s1-ast.
+  (def swish-ln-bwd-dwdb-s1-grid ((rows i64) (cols i64)) -> (list i64) (ln-fast-dwdb-s1-grid rows cols))
+  ;; Launch grid of swish-ln-bwd-dwdb-s2-ast.
+  (def swish-ln-bwd-dwdb-s2-grid ((cols i64)) -> (list i64) (ln-fast-dwdb-s2-grid cols))
+  ;; 1-launch 256-thread 2D SMEM-fold f32 SwishLayerNorm dW/dB GIR kernel AST.
+  (def swish-ln-bwd-dwdb-1k-ast ((biased bool)) -> any (make-dwdb-1k-ast t biased))
+  ;; Cache key of swish-ln-bwd-dwdb-1k-ast.
+  (def swish-ln-bwd-dwdb-1k-key ((biased bool)) -> str (if biased "swish_ln_bwd_dwdb_1k_f32_bias" "swish_ln_bwd_dwdb_1k_f32"))
+  ;; Launch grid (ceil(cols/32), 1, 1) of swish-ln-bwd-dwdb-1k-ast.
+  (def swish-ln-bwd-dwdb-1k-grid ((cols i64)) -> (list i64) (ln-fast-dwdb-1k-grid cols))
+  ;; Launch block (256, 1, 1) of swish-ln-bwd-dwdb-1k-ast.
+  (def swish-ln-bwd-dwdb-1k-block () -> (list i64) '(256 1 1))
+  ;; 5. Pattern matchers: SwishLayerNorm forward & autograd VJP backward
+  ;; Matched f32 SwishLayerNorm forward subgraph: y = x * sigmoid(layer-norm(x, w, [b], eps)).
+  (struct SwishLnFwdMatch (root ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b any) (eps f64) (rows i64) (cols i64))
+  ;; Matched f32 SwishLayerNorm autograd VJP subgraph: dx (+ optional residual dx-add), dw, db.
+  (struct SwishLnBwdMatch
+    (dx ten/Tensor) (dx-add any) (dw any) (db any) (dy ten/Tensor) (x ten/Tensor) (w ten/Tensor) (b any)
+    (sig ten/Tensor) (ln ten/Tensor) (eps f64) (rows i64) (cols i64) (has-b bool) (sig-uses i64))
+  ;; KERNEL_LAUNCH arguments of swish-ln-fwd-ast (b-ref "" omits bias).
+  (def swish-ln-fwd-args ((m SwishLnFwdMatch) (x-ref str) (w-ref str) (b-ref str) (y-ref str)) -> (list str)
+    (ln-fast-fwd-args (swishlnfwdmatch-rows m) (swishlnfwdmatch-cols m) (swishlnfwdmatch-eps m) x-ref w-ref b-ref y-ref))
+  ;; KERNEL_LAUNCH arguments of swish-ln-bwd-dx-add-ast (b-ref "" omits bias).
+  (def swish-ln-bwd-dx-add-args ((m SwishLnBwdMatch) (dy-ref str) (x-ref str) (w-ref str) (b-ref str)
+                                 (prev-ref str) (dx-ref str) (stats-ref str)) -> (list str)
+    (append (list (cat "r:f32:" dy-ref) (cat "r:f32:" x-ref) (cat "r:f32:" w-ref)) (opt-tok "r:f32:" b-ref)
+            (list (cat "r:f32:" prev-ref) (cat "w:f32:" dx-ref) (cat "w:f64:" stats-ref)
+                  (i32-tok (swishlnbwdmatch-rows m)) (i32-tok (swishlnbwdmatch-cols m)) (f64-tok (swishlnbwdmatch-eps m)))))
+  ;; KERNEL_LAUNCH arguments of swish-ln-bwd-dx-ast (b-ref "" omits bias).
+  (def swish-ln-bwd-dx-args ((m SwishLnBwdMatch) (dy-ref str) (x-ref str) (w-ref str) (b-ref str) (dx-ref str) (stats-ref str)) -> (list str)
+    (append (list (cat "r:f32:" dy-ref) (cat "r:f32:" x-ref) (cat "r:f32:" w-ref)) (opt-tok "r:f32:" b-ref)
+            (list (cat "w:f32:" dx-ref) (cat "w:f64:" stats-ref)
+                  (i32-tok (swishlnbwdmatch-rows m)) (i32-tok (swishlnbwdmatch-cols m)) (f64-tok (swishlnbwdmatch-eps m)))))
+  ;; KERNEL_LAUNCH arguments of swish-ln-bwd-dwdb-s1-ast (b-ref "" omits bias).
+  (def swish-ln-bwd-dwdb-s1-args ((m SwishLnBwdMatch) (dy-ref str) (x-ref str) (w-ref str) (b-ref str)
+                                  (stats-ref str) (part-ref str)) -> (list str)
+    (let ((rows (swishlnbwdmatch-rows m)) (cols (swishlnbwdmatch-cols m)))
+      (append (list (cat "r:f32:" dy-ref) (cat "r:f32:" x-ref) (cat "r:f32:" w-ref)) (opt-tok "r:f32:" b-ref)
+              (list (cat "r:f64:" stats-ref) (cat "w:f64:" part-ref) (i32-tok rows) (i32-tok cols)
+                    (i32-tok (ln-fast-dwdb-splits rows cols)) (i32-tok (ln-fast-dwdb-rps rows cols))))))
+  ;; KERNEL_LAUNCH arguments of swish-ln-bwd-dwdb-s2-ast (db-ref "" omits bias).
+  (def swish-ln-bwd-dwdb-s2-args ((m SwishLnBwdMatch) (part-ref str) (dw-ref str) (db-ref str)) -> (list str)
+    (let ((rows (swishlnbwdmatch-rows m)) (cols (swishlnbwdmatch-cols m)))
+      (append (list (cat "r:f64:" part-ref) (cat "w:f32:" dw-ref)) (opt-tok "w:f32:" db-ref)
+              (list (i32-tok cols) (i32-tok (ln-fast-dwdb-splits rows cols))))))
+  ;; KERNEL_LAUNCH arguments of swish-ln-bwd-dwdb-1k-ast (b-ref/db-ref "" omits bias).
+  (def swish-ln-bwd-dwdb-1k-args ((m SwishLnBwdMatch) (dy-ref str) (x-ref str) (w-ref str) (b-ref str)
+                                  (stats-ref str) (dw-ref str) (db-ref str)) -> (list str)
+    (append (list (cat "r:f32:" dy-ref) (cat "r:f32:" x-ref) (cat "r:f32:" w-ref)) (opt-tok "r:f32:" b-ref)
+            (list (cat "r:f64:" stats-ref) (cat "w:f32:" dw-ref)) (opt-tok "w:f32:" db-ref)
+            (list (i32-tok (swishlnbwdmatch-rows m)) (i32-tok (swishlnbwdmatch-cols m)))))
+  ;; Op symbol of a lazy op node, or nil.
+  (def- node-op ((tn ten/Tensor)) -> any (let ((nd (ten/tensor-node tn))) (if (and (pairp nd) (eq (car nd) 'op)) (cadr nd) nil)))
+  ;; Input tensors of an op node.
+  (def- node-ins ((tn ten/Tensor)) -> (list ten/Tensor) (at (ten/tensor-node tn) 2))
+  ;; Attributes of an op node.
+  (def- node-attrs ((tn ten/Tensor)) -> any (at (ten/tensor-node tn) 3))
+  ;; Last element of a non-empty i64 list.
+  (def- last-i64 ((xs (list i64))) -> i64 (if (null (cdr xs)) (car xs) (last-i64 (cdr xs))))
+  ;; True when two tensors have identical 120-bit content IDs.
+  (def- same-tid-p ((a ten/Tensor) (b ten/Tensor)) -> bool
+    (and (fx= (ten/tensor-id-lo a) (ten/tensor-id-lo b)) (fx= (ten/tensor-id-hi a) (ten/tensor-id-hi b))))
+  ;; True when x is an un-memoized lazy op with n consumers and 0 graph-output uses.
+  (def- inner-n-p ((x ten/Tensor) (n i64) (ctx any) (memo any)) -> bool
+    (let ((id (ten/tensor-id x)))
+      (and (null (ten/tensor-storage x)) (not (null (node-op x))) (not (has memo id))
+           (fx= (map-get-or (car ctx) id 0) n) (fx= (map-get-or (cdr ctx) id 0) 0))))
+  ;; Binary op inputs (p . q), or nil.
+  (def- bin-op ((tn ten/Tensor) (op sym)) -> any
+    (if (and (eq (node-op tn) op) (fx= (length (node-ins tn)) 2)) (cons (car (node-ins tn)) (cadr (node-ins tn))) nil))
+  ;; Pushes value v into map m under key k (list bucket).
+  (def- map-push ((m any) (k any) (v any)) -> any (put m k (cons v (map-get-or m k nil))))
+  ;; Prepends ('visit . child) entries onto work stack.
+  (def- push-visits ((cs (list ten/Tensor)) (work (list any))) -> (list any)
+    (if (null cs) work (push-visits (cdr cs) (cons (cons 'visit (car cs)) work))))
+  ;; Scalar float value of a fill node (possibly behind expand views), or nil.
+  (def- fill-f64-val ((tn ten/Tensor) (memo any)) -> any
+    (if (has memo (ten/tensor-id tn)) nil
+      (let ((op (node-op tn)))
+        (cond
+          ((and (eq op 'fill) (or (eq (ten/tensor-dtype tn) 'f32) (eq (ten/tensor-dtype tn) 'f64))
+                (fx= (ten/tensor-numel tn) 1))
+           (car (node-attrs tn)))
+          ((and (eq op 'expand) (fx= (length (node-ins tn)) 1)) (fill-f64-val (car (node-ins tn)) memo))
+          (t nil)))))
+  ;; Validates an f32 'layer-norm node, returning (x w b eps rows cols) or nil.
+  (def- unpack-ln-f32 ((ln ten/Tensor)) -> any
+    (if (not (and (eq (node-op ln) 'layer-norm) (eq (ten/tensor-dtype ln) 'f32)))
+      nil
+      (let* ((ins (node-ins ln)) (ni (length ins)) (sh (ten/tensor-shape ln))
+             (cols (if (pairp sh) (last-i64 sh) 0)) (rows (if (fx> cols 0) (fx/ (ten/tensor-numel ln) cols) 0))
+             (eps (car (node-attrs ln))))
+        (if (and (or (fx= ni 2) (fx= ni 3)) (fx> cols 0) (fx> rows 0)
+                 (fx<= rows 2147483647) (fx<= cols 2147483647) (f64p eps) (not (f64< eps 0.0)))
+          (let ((x (car ins)) (w (cadr ins)) (b (if (fx= ni 3) (at ins 2) nil)))
+            (if (and (eq (ten/tensor-dtype x) 'f32) (eq (ten/tensor-dtype w) 'f32)
+                     (or (null b) (eq (ten/tensor-dtype b) 'f32)) (equal (ten/tensor-shape x) sh))
+              (list x w b eps rows cols) nil))
+          nil))))
+  ;; Attempts to match root = mul(cand-x, cand-sig) where cand-sig = sigmoid(layer-norm(cand-x, ...)).
+  (def- try-fwd-pair ((root ten/Tensor) (cand-x ten/Tensor) (cand-sig ten/Tensor)
+                      (ctx any) (memo any)) -> (? SwishLnFwdMatch)
+    (if (not (and (eq (node-op cand-sig) 'sigmoid) (inner-n-p cand-sig 1 ctx memo)))
+      nil
+      (let ((ln (car (node-ins cand-sig))))
+        (if (not (inner-n-p ln 1 ctx memo))
+          nil
+          (let ((u (unpack-ln-f32 ln)))
+            (if (and (not (null u)) (same-tid-p (car u) cand-x))
+              (make-swishlnfwdmatch root (at u 0) (at u 1) (at u 2) (at u 3) (at u 4) (at u 5)) nil))))))
+  ;; Matches f32 mul(x, sigmoid(layer-norm(x, w, [b], eps))) in either operand order of mul.
+  (def swish-ln-fwd-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? SwishLnFwdMatch)
+    (let ((pq (if (or (null ctx) (not (eq (ten/tensor-dtype tn) 'f32))) nil (bin-op tn 'mul))))
+      (if (null pq)
+        nil
+        (let ((m1 (try-fwd-pair tn (car pq) (cdr pq) ctx memo)))
+          (if (not (null m1)) m1 (try-fwd-pair tn (cdr pq) (car pq) ctx memo))))))
+  ;; Deducts claimed backward uses of sig from ctx for each matched SwishLnBwdMatch.
+  (def swish-ln-adjust-ctx ((ctx any) (bwd-groups (list SwishLnBwdMatch))) -> any
+    (if (or (null ctx) (null bwd-groups))
+      ctx
+      (let* ((g (car bwd-groups)) (sid (ten/tensor-id (swishlnbwdmatch-sig g))) (uc (car ctx))
+             (rem (fx- (map-get-or uc sid 0) (swishlnbwdmatch-sig-uses g))))
+        (swish-ln-adjust-ctx (cons (put uc sid (if (fx< rem 0) 0 rem)) (cdr ctx)) (cdr bwd-groups)))))
+  ;; Collects all reachable un-memoized lazy op nodes in exact topological post-order.
+  (def- collect-postorder ((work (list any)) (memo any) (vis any) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null work)
+      (reverse acc)
+      (let* ((item (car work)) (tag (car item)) (tn (cdr item)) (id (ten/tensor-id tn)) (nd (ten/tensor-node tn)))
+        (cond
+          ((eq tag 'emit) (collect-postorder (cdr work) memo vis (cons tn acc)))
+          ((or (has vis id) (has memo id)) (collect-postorder (cdr work) memo vis acc))
+          ((and (pairp nd) (eq (car nd) 'tag-leaf))
+           (collect-postorder (cons (cons 'visit (cadr nd)) (cdr work)) memo (put vis id t) acc))
+          ((or (not (null (ten/tensor-storage tn))) (null (node-op tn)))
+           (collect-postorder (cdr work) memo (put vis id t) acc))
+          (t (collect-postorder (push-visits (node-ins tn) (cons (cons 'emit tn) (cdr work)))
+                                memo (put vis id t) acc))))))
+  ;; Matches sub(1.0, sig) with single-consumer safety on sub, returning sig or nil.
+  (def- match-one-minus-sig ((tn ten/Tensor) (ctx any) (memo any)) -> any
+    (let ((pq (if (inner-n-p tn 1 ctx memo) (bin-op tn 'sub) nil)))
+      (if (null pq)
+        nil
+        (let ((v (fill-f64-val (car pq) memo)) (s (cdr pq)))
+          (if (and (f64p v) (f64= v 1.0) (eq (node-op s) 'sigmoid) (not (has memo (ten/tensor-id s)))) s nil)))))
+  ;; Matches s1ms = mul(sig, sub(1.0, sig)) in either order, returning sig or nil.
+  (def- match-sig-deriv ((tn ten/Tensor) (ctx any) (memo any)) -> any
+    (let ((pq (if (inner-n-p tn 1 ctx memo) (bin-op tn 'mul) nil)))
+      (if (null pq)
+        nil
+        (let* ((s1 (match-one-minus-sig (cdr pq) ctx memo))
+               (s2 (if (not (null s1)) nil (match-one-minus-sig (car pq) ctx memo))))
+          (cond ((and (not (null s1)) (same-tid-p (car pq) s1)) s1)
+                ((and (not (null s2)) (same-tid-p (cdr pq) s2)) s2) (t nil))))))
+  ;; Matches d_sig = mul(dy, x) in either order matching exact x, returning dy or nil.
+  (def- match-dy-x ((tn ten/Tensor) (x ten/Tensor) (ctx any) (memo any)) -> any
+    (let ((pq (if (inner-n-p tn 1 ctx memo) (bin-op tn 'mul) nil)))
+      (cond ((null pq) nil) ((same-tid-p (cdr pq) x) (car pq)) ((same-tid-p (car pq) x) (cdr pq)) (t nil))))
+  ;; Matches d_ln = mul(mul(dy, x), mul(sig, sub(1, sig))) in either order, returning (dy . sig) or nil.
+  (def- match-d-ln ((dln ten/Tensor) (x ten/Tensor) (ctx any) (memo any)) -> any
+    (let ((pq (if (inner-n-p dln 1 ctx memo) (bin-op dln 'mul) nil)))
+      (if (null pq)
+        nil
+        (let* ((s1 (match-sig-deriv (cdr pq) ctx memo))
+               (dy1 (if (null s1) nil (match-dy-x (car pq) x ctx memo))))
+          (if (not (null dy1))
+            (cons dy1 s1)
+            (let* ((s2 (match-sig-deriv (car pq) ctx memo))
+                   (dy2 (if (null s2) nil (match-dy-x (cdr pq) x ctx memo))))
+              (if (not (null dy2)) (cons dy2 s2) nil)))))))
+  ;; Validates a 'layer-norm-bwd node as SwishLayerNorm backward core.
+  (def- match-sln-packed ((pk ten/Tensor) (ctx any) (memo any)) -> any
+    (if (not (and (eq (node-op pk) 'layer-norm-bwd) (eq (ten/tensor-dtype pk) 'f32)
+                  (fx= (map-get-or (cdr ctx) (ten/tensor-id pk) 0) 0)))
+      nil
+      (let* ((ins (node-ins pk)) (attrs (node-attrs pk)) (dln (car ins)) (x (cadr ins)) (w (at ins 2))
+             (eps (car attrs)) (has-b (fx> (cadr attrs) 0)) (ds (match-d-ln dln x ctx memo)))
+        (if (null ds)
+          nil
+          (let* ((dy (car ds)) (sig (cdr ds)) (ln (car (node-ins sig)))
+                 (u (if (and (fx= (map-get-or (cdr ctx) (ten/tensor-id sig) 0) 0) (inner-n-p ln 1 ctx memo))
+                      (unpack-ln-f32 ln) nil)))
+            (if (and (not (null u)) (same-tid-p (at u 0) x) (same-tid-p (at u 1) w)
+                     (eq (not (null (at u 2))) has-b) (f64= (at u 3) eps)
+                     (eq (ten/tensor-dtype dy) 'f32) (equal (ten/tensor-shape dy) (ten/tensor-shape x)))
+              (list pk dy x w (at u 2) sig ln eps (at u 4) (at u 5) has-b) nil))))))
+  ;; True when tn is single-consumer internal mul(dy, sig) in either order.
+  (def- match-dy-sig-p ((tn ten/Tensor) (dy ten/Tensor) (sig ten/Tensor) (ctx any) (memo any)) -> bool
+    (let ((pq (if (inner-n-p tn 1 ctx memo) (bin-op tn 'mul) nil)))
+      (and (not (null pq))
+           (or (and (same-tid-p (car pq) dy) (same-tid-p (cdr pq) sig))
+               (and (same-tid-p (car pq) sig) (same-tid-p (cdr pq) dy))))))
+  ;; Matches mul(dy, sig) -> (t . nil) or single-consumer add(prev, mul(dy, sig)) -> (t . prev), else nil.
+  (def- match-dx-other ((other ten/Tensor) (dy ten/Tensor) (sig ten/Tensor) (ctx any) (memo any)) -> any
+    (cond
+      ((match-dy-sig-p other dy sig ctx memo) (cons t nil))
+      ((inner-n-p other 1 ctx memo)
+       (let ((pq (bin-op other 'add)))
+         (cond ((null pq) nil) ((match-dy-sig-p (cdr pq) dy sig ctx memo) (cons t (car pq)))
+               ((match-dy-sig-p (car pq) dy sig ctx memo) (cons t (cdr pq))) (t nil))))
+      (t nil)))
+  ;; Builds reverse maps of slice consumers of 'layer-norm-bwd, reshape consumers of slices, and add consumers.
+  (def- index-bwd-consumers ((nodes (list ten/Tensor)) (sl-m any) (rs-m any) (ad-m any)) -> (list any)
+    (if (null nodes)
+      (list sl-m rs-m ad-m)
+      (let* ((tn (car nodes)) (op (node-op tn)))
+        (cond
+          ((and (eq op 'slice) (eq (node-op (car (node-ins tn))) 'layer-norm-bwd))
+           (index-bwd-consumers (cdr nodes) (map-push sl-m (ten/tensor-id (car (node-ins tn))) tn) rs-m ad-m))
+          ((and (eq op 'reshape) (eq (node-op (car (node-ins tn))) 'slice))
+           (index-bwd-consumers (cdr nodes) sl-m (map-push rs-m (ten/tensor-id (car (node-ins tn))) tn) ad-m))
+          ((eq op 'add)
+           (let ((ins (node-ins tn)))
+             (index-bwd-consumers (cdr nodes) sl-m rs-m
+               (map-push (map-push ad-m (ten/tensor-id (car ins)) tn) (ten/tensor-id (cadr ins)) tn))))
+          (t (index-bwd-consumers (cdr nodes) sl-m rs-m ad-m))))))
+  ;; Classifies slices of packed into (dx-sl dw-sl db-sl count) or nil if an unexpected slice appears.
+  (def- classify-packed-slices ((ss (list ten/Tensor)) (md i64) (d i64) (has-b bool)
+                                (dxs any) (dws any) (dbs any) (cnt i64)) -> any
+    (if (null ss)
+      (list dxs dws dbs cnt)
+      (let* ((s (car ss)) (a (node-attrs s)) (ax (car a)) (lo (cadr a)) (hi (at a 2)))
+        (cond
+          ((and (fx= ax 0) (fx= lo 0) (fx= hi md) (null dxs))
+           (classify-packed-slices (cdr ss) md d has-b s dws dbs (fx+ cnt 1)))
+          ((and (fx= ax 0) (fx= lo md) (fx= hi (fx+ md d)) (null dws))
+           (classify-packed-slices (cdr ss) md d has-b dxs s dbs (fx+ cnt 1)))
+          ((and has-b (fx= ax 0) (fx= lo (fx+ md d)) (fx= hi (fx+ md (fx* 2 d))) (null dbs))
+           (classify-packed-slices (cdr ss) md d has-b dxs dws s (fx+ cnt 1)))
+          (t nil)))))
+  ;; Resolves dx_total = add(mul(dy, sig), reshape(dx_slice)) (with optional residual dx-add), else nil.
+  (def- resolve-dx-total ((dxs ten/Tensor) (xsh (list i64)) (dy ten/Tensor) (sig ten/Tensor)
+                          (rs-m any) (ad-m any) (ctx any) (memo any)) -> any
+    (let ((rs (if (inner-n-p dxs 1 ctx memo) (map-get-or rs-m (ten/tensor-id dxs) nil) nil)))
+      (if (or (null rs) (not (null (cdr rs))))
+        nil
+        (let* ((dx-ln (car rs))
+               (ads (if (and (equal (ten/tensor-shape dx-ln) xsh) (inner-n-p dx-ln 1 ctx memo))
+                      (map-get-or ad-m (ten/tensor-id dx-ln) nil) nil)))
+          (if (or (null ads) (not (null (cdr ads))))
+            nil
+            (let* ((root (car ads)) (pq (bin-op root 'add))
+                   (other (if (same-tid-p (car pq) dx-ln) (cdr pq) (car pq)))
+                   (mo (match-dx-other other dy sig ctx memo)))
+              (if (null mo) nil (cons root (cdr mo)))))))))
+  ;; Builds one SwishLnBwdMatch for a matched packed core, or nil if consumer accounting fails.
+  (def- build-bwd-match ((core any) (sl-m any) (rs-m any) (ad-m any) (ctx any) (memo any)) -> (? SwishLnBwdMatch)
+    (let* ((pk (at core 0)) (dy (at core 1)) (x (at core 2)) (w (at core 3)) (b (at core 4))
+           (sig (at core 5)) (ln (at core 6)) (eps (at core 7))
+           (rows (at core 8)) (cols (at core 9)) (has-b (at core 10))
+           (cl (classify-packed-slices (map-get-or sl-m (ten/tensor-id pk) nil) (fx* rows cols) cols has-b nil nil nil 0)))
+      (if (or (null cl) (null (at cl 0)) (not (fx= (map-get-or (car ctx) (ten/tensor-id pk) 0) (at cl 3))))
+        nil
+        (let ((rdx (resolve-dx-total (at cl 0) (ten/tensor-shape x) dy sig rs-m ad-m ctx memo)))
+          (if (null rdx) nil
+            (make-swishlnbwdmatch (car rdx) (cdr rdx) (at cl 1) (at cl 2)
+                                  dy x w b sig ln eps rows cols has-b 3))))))
+  ;; Scans post-order nodes collecting SwishLnBwdMatch records in exact topological post-order.
+  (def- collect-bwd-groups ((nodes (list ten/Tensor)) (sl-m any) (rs-m any) (ad-m any)
+                            (ctx any) (memo any) (acc (list SwishLnBwdMatch))) -> (list SwishLnBwdMatch)
+    (if (null nodes)
+      (reverse acc)
+      (let* ((tn (car nodes))
+             (core (if (eq (node-op tn) 'layer-norm-bwd) (match-sln-packed tn ctx memo) nil))
+             (m (if (null core) nil (build-bwd-match core sl-m rs-m ad-m ctx memo))))
+        (collect-bwd-groups (cdr nodes) sl-m rs-m ad-m ctx memo (if (null m) acc (cons m acc))))))
+  ;; Finds all fusable f32 SwishLayerNorm autograd VJP backward groups reachable from outputs in post-order.
+  (def swish-ln-bwd-groups ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list SwishLnBwdMatch)
+    (if (null ctx)
+      nil
+      (let* ((nodes (collect-postorder (push-visits outputs nil) memo (map) nil))
+             (idx (index-bwd-consumers nodes (map) (map) (map))))
+        (collect-bwd-groups nodes (at idx 0) (at idx 1) (at idx 2) ctx memo nil))))
+  ;; 6. Full-DAG internal 2D axis-1 split-groups-all matcher
+  ;; Extracts every unrealized 2D axis-1 'slice node from post-order nodes, preserving post-order.
+  (def- filter-2d-ax1-slices ((nodes (list ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null nodes)
+      (reverse acc)
+      (let* ((s (car nodes))
+             (ok (if (and (eq (node-op s) 'slice) (scf/split-cat-dt-p (ten/tensor-dtype s)))
+                   (let* ((base (car (node-ins s))) (bsh (ten/tensor-shape base))
+                          (raw-ax (car (node-attrs s)))
+                          (ax (if (fx< raw-ax 0) (fx+ raw-ax (length bsh)) raw-ax)))
+                     (and (fx= (length bsh) 2) (fx= ax 1) (eq (ten/tensor-dtype base) (ten/tensor-dtype s))))
+                   nil)))
+        (filter-2d-ax1-slices (cdr nodes) (if ok (cons s acc) acc)))))
+  ;; Walks full lazy DAG from outputs and returns 2D axis-1 prw/SplitGroup records in topological post-order.
+  (def split-groups-all ((outputs (list ten/Tensor)) (memo any)) -> (list prw/SplitGroup)
+    (let ((slices (filter-2d-ax1-slices (collect-postorder (push-visits outputs nil) memo (map) nil) nil)))
+      (if (null slices) nil (reverse (prw/split-groups slices memo))))))

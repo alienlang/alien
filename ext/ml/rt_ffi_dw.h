@@ -226,7 +226,7 @@ static int32_t ffi_dw_targets(RtState *st, const struct FfiDwStream *dw, const u
         RtSlot *s = rt_lookup_handle_peek(st, targets[i]);
         if (!s) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE ALDW target %u", i);
         if (s->dtype != dw->dtypes[i]) return ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE ALDW target %u", i);
-        if (s->is_cuda != dw->cuda || s->is_mmap || s->is_metal || s->is_kv_pool || s->is_external)
+        if (s->is_cuda != dw->cuda || s->is_mmap || s->is_metal || s->is_kv_pool || s->is_external || rt_slot_is_readonly(s))
             return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED ALDW target %u storage", i);
         if (s->nbytes < dw->capacities[i])
             return ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE ALDW target %u capacity", i);

@@ -114,7 +114,7 @@ static bool rt_jba_slot(RtState *st, const char *arg, RtDtype dtype, bool option
         return false;
     }
     size_t width = rt_dtype_size(dtype);
-    if (!s->is_cuda || s->is_external || s->is_mmap || s->is_kv_pool || !s->dev_ptr ||
+    if (!s->is_cuda || s->is_external || s->is_mmap || s->is_kv_pool || s->is_optim_state || !s->dev_ptr ||
         s->dev_ptr % width != 0 || s->numel < 0 || (uint64_t)s->numel > SIZE_MAX / width ||
         s->nbytes != (size_t)s->numel * width || s->nbytes > s->alloc_bytes ||
         s->nbytes > UINT64_MAX - s->dev_ptr)
