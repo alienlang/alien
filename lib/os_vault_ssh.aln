@@ -103,17 +103,18 @@
           ((fx= v 62) 43)
           (t 47)))
 
-  (def- b64std-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
+  ;; Standard RFC 4648 unpadded Base64 (`+/`) into one pre-sized !strbuf matching OpenSSH `sshkey_fingerprint`.
+  (def- b64std-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
       (let* ((rem (fx- n i))
              (b0 (byte s i))
              (b1 (if (fx>= rem 2) (byte s (fx+ i 1)) 0))
              (b2 (if (fx>= rem 3) (byte s (fx+ i 2)) 0))
-             (c0 (bytes-byte (b64std-char (fxshr b0 2))))
-             (c1 (bytes-byte (b64std-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
-             (c2 (if (fx>= rem 2) (bytes-byte (b64std-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))) ""))
-             (c3 (if (fx>= rem 3) (bytes-byte (b64std-char (fxand b2 63))) "")))
-        (b64std-loop s (fx+ i 3) n (cons (cat c0 c1 c2 c3) acc)))))
+             ((s1 !strbuf) (strbuf-push-byte! sb (b64std-char (fxshr b0 2))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (b64std-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))))
+             ((s3 !strbuf) (if (fx>= rem 2) (strbuf-push-byte! s2 (b64std-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))) s2))
+             ((s4 !strbuf) (if (fx>= rem 3) (strbuf-push-byte! s3 (b64std-char (fxand b2 63))) s3)))
+        (b64std-loop s (fx+ i 3) n s4))))
 
   ;; Canonical OpenSSH wire public key blob: string(alg) || string(raw_pk).
   (def vlt-ssh-pubkey-wire ((alg i64) (pk-raw str)) -> (res/Result str str)
@@ -128,7 +129,7 @@
   ;; Canonical OpenSSH SHA-256 fingerprint ("SHA256:<standard-base64-no-pad>").
   (def vlt-ssh-fingerprint ((pubkey-wire str)) -> str
     (let ((dig (cr/sha256 pubkey-wire)))
-      (cat "SHA256:" (b64std-loop dig 0 (len dig) nil))))
+      (cat "SHA256:" (b64std-loop dig 0 (len dig) (strbuf-new 44)))))
 
   ;; Canonical OpenSSH wire signature blob enforcing exact algorithm signature widths (64 B / 3309 B)!
   (def vlt-ssh-sig-wire ((alg i64) (sig-raw str)) -> (res/Result str str)
@@ -222,7 +223,8 @@
                             ((res/Err e) (res/Err e))
                             ((res/Ok created)
                              (let* ((eid (car (car created))) (be1 (cdr (car created)))
-                                    (s2 (vs/vlt-store-cache-ed25519-pub (cdr created) eid bp))
+                                    (vk-opt (match (cs/ed25519-verify-key pk-raw) ((res/Ok vk) vk) ((res/Err _e) nil)))
+                                    (s2 (vs/vlt-store-cache-ed25519-pub-vk (cdr created) eid bp vk-opt))
                                     (info (make-vaultsshkeyinfo eid (alg-name-of ssh-alg) h pk-raw pk-wire
                                             (vlt-ssh-fingerprint pk-wire))))
                                (res/Ok (cons (cons info be1) s2))))))))))))
@@ -363,7 +365,8 @@
                           ((res/Err e) (res/Err e))
                           ((res/Ok created)
                            (let* ((eid (car (car created))) (be1 (cdr (car created)))
-                                  (s2 (vs/vlt-store-cache-ed25519-pub (cdr created) eid bp)))
+                                  (vk-opt (match (cs/ed25519-verify-key pk-raw) ((res/Ok vk) vk) ((res/Err _e) nil)))
+                                  (s2 (vs/vlt-store-cache-ed25519-pub-vk (cdr created) eid bp vk-opt)))
                              (res/Ok (cons (cons (make-vaultsshkeyinfo eid "ssh-ed25519" h pk-raw pk-wire
                                                    (vlt-ssh-fingerprint pk-wire))
                                                  be1) s2))))))))))))))))))
@@ -374,6 +377,14 @@
     (match (cs/ed25519-verify-key pk-raw)
       ((res/Err _e) nil)
       ((res/Ok vk) (cs/verify-ed25519 vk (build-ssh-transcript (bytes-ascii-downcase host) purpose challenge) sig-raw))))
+
+  ;; Self-verify an Ed25519 signature over already-built transcript reusing cached vk when present.
+  (def- verify-ed25519-tx ((pk-raw str) (vk-opt (? cs/Ed25519VerifyKey)) (transcript str) (sig-raw str)) -> bool
+    (if (not (null vk-opt))
+      (cs/verify-ed25519 vk-opt transcript sig-raw)
+      (match (cs/ed25519-verify-key pk-raw)
+        ((res/Err _e) nil)
+        ((res/Ok vk) (cs/verify-ed25519 vk transcript sig-raw)))))
 
   ;; Execute slim Ed25519-only Blind SSH signing after burning a Root 15 linear one-shot receipt.
   (def vlt-ssh-sign-blind-ed25519 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
@@ -412,11 +423,11 @@
               (if (not (and (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH))
                             (equal (abi/vaultplainentry-target ent) (cat "os://ssh/" h))))
                 (res/Err "ERR_PERM: SSH key kind or host mismatch")
-                (match (vs/vlt-ssh-sign-ed25519 sess eid transcript)
+                (match (vs/vlt-ssh-sign-ed25519-entry sess eid ent transcript)
                   ((res/Err e) (res/Err e))
                   ((res/Ok ps)
-                   (let ((pk-raw (car ps)) (sig-raw (cdr ps)))
-                     (if (not (vlt-ssh-verify-blind-sig-ed25519 pk-raw h purpose challenge sig-raw))
+                   (let* ((pv (car ps)) (pk-raw (car pv)) (vk-opt (cdr pv)) (sig-raw (cdr ps)))
+                     (if (not (verify-ed25519-tx pk-raw vk-opt transcript sig-raw))
                        (res/Err "ERR_CRYPTO: SSH Ed25519 self-verify failed")
                        (match (vlt-ssh-pubkey-wire (abi/VLT-SSH-ED25519) pk-raw)
                          ((res/Err e) (res/Err e))

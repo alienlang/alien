@@ -51,8 +51,8 @@
     vlt-generate-password vlt-audit-health vlt-totp-interval-ok-p vlt-compute-totp-code
     vlt-b64url-encode vlt-passkey-create vlt-passkey-create-ed25519
     vlt-passkey-assert vlt-passkey-assert-ex vlt-passkey-assert-ed25519
-    vlt-store-prepare-ed25519-pub vlt-store-cache-ed25519-pub vlt-store-cached-ed25519-pub
-    vlt-ssh-sign vlt-ssh-sign-ed25519)
+    vlt-store-prepare-ed25519-pub vlt-store-cache-ed25519-pub vlt-store-cache-ed25519-pub-vk vlt-store-cached-ed25519-pub
+    vlt-ssh-sign vlt-ssh-sign-ed25519 vlt-ssh-sign-ed25519-entry)
 
   ;; Backend status: uninitialized.
   (def STORE-ABSENT () -> i64 0)
@@ -118,7 +118,8 @@
   (struct VaultUnlockedSessionRec
     (vmk-slot cs/GcmSiv256SlotKey) (reuse-hmac-key str) (active-slot i64)
     (img abi/VaultWireImage) (img-sha256 str) (dir (list ui/VaultEntrySummary))
-    (policy abi/VaultPolicy) (wiped bool) (ed25519-pubs (list (pair i64 cs/Ed25519BoundPub))))
+    (policy abi/VaultPolicy) (wiped bool)
+    (ed25519-pubs (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey))))))
   (type VaultUnlockedSession VaultUnlockedSessionRec)
 
   ;; Backward-compatible 8-argument public constructor initializing an empty bounded Ed25519BoundPub cache.
@@ -154,30 +155,36 @@
   (def- ED25519-PUB-CACHE-CAP () -> i64 16)
 
   ;; Bounded lookup (<= rem steps, strict O(16) ceiling).
-  (def- pub-cache-get-n ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64) (rem i64)) -> (? cs/Ed25519BoundPub)
+  (def- pub-cache-get-n ((xs (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey)))))
+                         (eid i64) (rem i64)) -> (? (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey)))
     (cond ((or (null xs) (fx<= rem 0)) nil)
           ((fx= (car (car xs)) eid) (cdr (car xs)))
           (t (pub-cache-get-n (cdr xs) eid (fx- rem 1)))))
 
-  ;; Look up entry eid in the bounded-16 public-only Ed25519BoundPub cache.
-  (def- pub-cache-get ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64)) -> (? cs/Ed25519BoundPub)
+  ;; Look up entry eid in the bounded-16 public-only Ed25519BoundPub + Ed25519VerifyKey cache.
+  (def- pub-cache-get ((xs (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey))))) (eid i64))
+      -> (? (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey)))
     (pub-cache-get-n xs eid (ED25519-PUB-CACHE-CAP)))
 
   ;; Bounded prune visiting at most steps nodes and retaining at most keep entries (preserves all 16 entries on LRU hit).
-  (def- pub-cache-prune ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64) (keep i64) (steps i64))
-      -> (list (pair i64 cs/Ed25519BoundPub))
+  (def- pub-cache-prune ((xs (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey)))))
+                         (eid i64) (keep i64) (steps i64))
+      -> (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey))))
     (cond ((or (null xs) (fx<= keep 0) (fx<= steps 0)) nil)
           ((fx= (car (car xs)) eid) (pub-cache-prune (cdr xs) eid keep (fx- steps 1)))
           (t (cons (car xs) (pub-cache-prune (cdr xs) eid (fx- keep 1) (fx- steps 1))))))
 
-  ;; Remove entry eid from the bounded-16 public-only Ed25519BoundPub cache.
-  (def- pub-cache-del ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64)) -> (list (pair i64 cs/Ed25519BoundPub))
+  ;; Remove entry eid from the bounded-16 public-only Ed25519 cache.
+  (def- pub-cache-del ((xs (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey))))) (eid i64))
+      -> (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey))))
     (pub-cache-prune xs eid (ED25519-PUB-CACHE-CAP) (ED25519-PUB-CACHE-CAP)))
 
-  ;; Insert or promote (eid . bp) at the MRU head of the bounded-16 LRU cache without dropping the 16th entry on hit.
-  (def- pub-cache-put ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64) (bp cs/Ed25519BoundPub))
-      -> (list (pair i64 cs/Ed25519BoundPub))
-    (cons (cons eid bp) (pub-cache-prune xs eid (fx- (ED25519-PUB-CACHE-CAP) 1) (ED25519-PUB-CACHE-CAP))))
+  ;; Insert or promote (eid . (bp . vk-opt)) at the MRU head of the bounded-16 LRU cache without dropping the 16th entry on hit.
+  (def- pub-cache-put ((xs (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey)))))
+                       (eid i64) (bp cs/Ed25519BoundPub) (vk-opt (? cs/Ed25519VerifyKey)))
+      -> (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey))))
+    (cons (cons eid (cons bp vk-opt))
+          (pub-cache-prune xs eid (fx- (ED25519-PUB-CACHE-CAP) 1) (ED25519-PUB-CACHE-CAP))))
 
   ;; Evict eid from the committed session's Ed25519BoundPub cache on successful update/delete.
   (def- evict-pub-res ((r (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)) (eid i64))
@@ -1368,7 +1375,8 @@
 
   ;; Derive, cache (public-only Ed25519BoundPub when rhk is 32 B), and sign with Ed25519 seed on miss/mismatch.
   (def- bind-and-sign-ed25519 ((sess VaultUnlockedSession) (eid i64) (rhk str)
-                               (pubs (list (pair i64 cs/Ed25519BoundPub))) (priv32 str) (sig-base str))
+                               (pubs (list (pair i64 (pair cs/Ed25519BoundPub (? cs/Ed25519VerifyKey)))))
+                               (priv32 str) (sig-base str))
       -> (res/Result (pair str VaultUnlockedSession) str)
     (if (fx= (len rhk) 32)
       (match (cs/ed25519-bind-pub rhk priv32)
@@ -1377,7 +1385,7 @@
          (match (cs/sign-ed25519-bound bp rhk priv32 sig-base)
            ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
            ((res/Ok sig)
-            (res/Ok (cons sig (vaultunlockedsessionrec-with-ed25519-pubs sess (pub-cache-put pubs eid bp))))))))
+            (res/Ok (cons sig (vaultunlockedsessionrec-with-ed25519-pubs sess (pub-cache-put pubs eid bp nil))))))))
       (match (cs/ed25519-sign-key priv32)
         ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
         ((res/Ok sk) (res/Ok (cons (cs/sign-ed25519 sk sig-base) sess))))))
@@ -1390,11 +1398,12 @@
            (pubs (vaultunlockedsessionrec-ed25519-pubs sess))
            (cached (pub-cache-get pubs eid)))
       (if (not (null cached))
-        (match (cs/sign-ed25519-bound cached rhk priv32 sig-base)
+        (match (cs/sign-ed25519-bound (car cached) rhk priv32 sig-base)
           ((res/Ok sig)
            (if (and (not (null pubs)) (fx= (car (car pubs)) eid))
              (res/Ok (cons sig sess))
-             (res/Ok (cons sig (vaultunlockedsessionrec-with-ed25519-pubs sess (pub-cache-put pubs eid cached))))))
+             (res/Ok (cons sig (vaultunlockedsessionrec-with-ed25519-pubs sess
+                                 (pub-cache-put pubs eid (car cached) (cdr cached)))))))
           ((res/Err _e) (bind-and-sign-ed25519 sess eid rhk pubs priv32 sig-base)))
         (bind-and-sign-ed25519 sess eid rhk pubs priv32 sig-base))))
 
@@ -1529,42 +1538,66 @@
       (res/Err "ERR_STATE: vault locked")
       (derive-ed25519-pub-opt (vaultunlockedsessionrec-reuse-hmac-key sess) seed)))
 
-  ;; Post-commit (infallible): store a public-only Ed25519BoundPub in sess's bounded-16 LRU cache for eid.
-  (def vlt-store-cache-ed25519-pub ((sess VaultUnlockedSession) (eid i64) (bp (? cs/Ed25519BoundPub))) -> VaultUnlockedSession
+  ;; Post-commit (infallible): store a public-only Ed25519BoundPub + optional validated Ed25519VerifyKey in sess's bounded-16 LRU cache.
+  (def vlt-store-cache-ed25519-pub-vk ((sess VaultUnlockedSession) (eid i64) (bp (? cs/Ed25519BoundPub))
+                                       (vk-opt (? cs/Ed25519VerifyKey))) -> VaultUnlockedSession
     (if (or (null bp) (session-wiped-p sess)) sess
       (vaultunlockedsessionrec-with-ed25519-pubs sess
-        (pub-cache-put (vaultunlockedsessionrec-ed25519-pubs sess) eid bp))))
+        (pub-cache-put (vaultunlockedsessionrec-ed25519-pubs sess) eid bp vk-opt))))
+
+  ;; Post-commit (infallible): store a public-only Ed25519BoundPub in sess's bounded-16 LRU cache (zero verify-key pull-in for v1 Wasm).
+  (def vlt-store-cache-ed25519-pub ((sess VaultUnlockedSession) (eid i64) (bp (? cs/Ed25519BoundPub))) -> VaultUnlockedSession
+    (vlt-store-cache-ed25519-pub-vk sess eid bp nil))
 
   ;; Read-only lookup of a cached public-only Ed25519BoundPub for entry eid (nil if locked, slot wiped, or uncached).
   (def vlt-store-cached-ed25519-pub ((sess VaultUnlockedSession) (eid i64)) -> (? cs/Ed25519BoundPub)
     (if (session-wiped-p sess) nil
-      (pub-cache-get (vaultunlockedsessionrec-ed25519-pubs sess) eid)))
+      (let ((c (pub-cache-get (vaultunlockedsessionrec-ed25519-pubs sess) eid)))
+        (if (null c) nil (car c)))))
 
-  ;; Cold/uncached Ed25519 SSH signing fallback (avoids allocating a closure on the cache-hit hot path).
-  (def- sign-ssh-ed25519-fresh ((rhk str) (priv str) (msg str)) -> (res/Result (pair str str) str)
+  ;; Cold/uncached Ed25519 SSH signing fallback returning ((pub . vk-opt) . sig).
+  (def- sign-ssh-ed25519-fresh-vk ((rhk str) (priv str) (msg str)) -> (res/Result (pair (pair str (? cs/Ed25519VerifyKey)) str) str)
     (if (fx= (len rhk) 32)
       (match (cs/ed25519-bind-pub rhk priv)
         ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
         ((res/Ok bp)
          (match (cs/sign-ed25519-bound bp rhk priv msg)
            ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
-           ((res/Ok sig) (res/Ok (cons (cs/ed25519-bound-pub-bytes bp) sig))))))
+           ((res/Ok sig) (res/Ok (cons (cons (cs/ed25519-bound-pub-bytes bp) nil) sig))))))
       (match (cs/ed25519-sign-key priv)
         ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
-        ((res/Ok sk) (res/Ok (cons (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk))
-                                   (cs/sign-ed25519 sk msg)))))))
+        ((res/Ok sk)
+         (let ((vk (cs/ed25519-verify-key-of sk)))
+           (res/Ok (cons (cons (cs/ed25519-verify-key-bytes vk) vk) (cs/sign-ed25519 sk msg))))))))
 
-  ;; Sign msg with raw 32-byte Ed25519 SSH private seed returning (pub . sig).
-  ;; Reuses session's public-only Ed25519BoundPub when cached (warmed on create); falls back to fresh derivation on
-  ;; miss or mismatch (immutable vlt-ssh-sign does not return an updated session, so cold unlocks do not mutate cache).
-  (def- sign-ssh-ed25519 ((sess VaultUnlockedSession) (eid i64) (priv str) (msg str)) -> (res/Result (pair str str) str)
+  ;; Sign msg with raw 32-byte Ed25519 SSH private seed returning ((pub . vk-opt) . sig) reusing session's public-only cache.
+  (def- sign-ssh-ed25519-vk ((sess VaultUnlockedSession) (eid i64) (priv str) (msg str))
+      -> (res/Result (pair (pair str (? cs/Ed25519VerifyKey)) str) str)
     (let* ((rhk (vaultunlockedsessionrec-reuse-hmac-key sess))
            (cached (pub-cache-get (vaultunlockedsessionrec-ed25519-pubs sess) eid)))
       (if (null cached)
-        (sign-ssh-ed25519-fresh rhk priv msg)
-        (match (cs/sign-ed25519-bound cached rhk priv msg)
-          ((res/Ok sig) (res/Ok (cons (cs/ed25519-bound-pub-bytes cached) sig)))
-          ((res/Err _e) (sign-ssh-ed25519-fresh rhk priv msg))))))
+        (sign-ssh-ed25519-fresh-vk rhk priv msg)
+        (let ((bp (car cached)))
+          (match (cs/sign-ed25519-bound bp rhk priv msg)
+            ((res/Ok sig) (res/Ok (cons (cons (cs/ed25519-bound-pub-bytes bp) (cdr cached)) sig)))
+            ((res/Err _e) (sign-ssh-ed25519-fresh-vk rhk priv msg)))))))
+
+  ;; Sign msg with raw 32-byte Ed25519 SSH private seed returning (pub . sig).
+  (def- sign-ssh-ed25519 ((sess VaultUnlockedSession) (eid i64) (priv str) (msg str)) -> (res/Result (pair str str) str)
+    (match (sign-ssh-ed25519-vk sess eid priv msg)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r) (res/Ok (cons (car (car r)) (cdr r))))))
+
+  ;; Slim Ed25519-only SSH signing for an already-opened entry (eliminates duplicate AEAD decrypt + redundant point-status).
+  (def vlt-ssh-sign-ed25519-entry ((sess VaultUnlockedSession) (eid i64) (ent abi/VaultPlainEntry) (msg str))
+      -> (res/Result (pair (pair str (? cs/Ed25519VerifyKey)) str) str)
+    (cond
+      ((session-wiped-p sess) (res/Err "ERR_STATE: vault locked"))
+      ((not (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH)))
+       (res/Err "ERR_ARG: entry is not CRED-OS-SSH-KEY"))
+      ((not (fx= (abi/vaultplainentry-ssh-alg ent) (abi/VLT-SSH-ED25519)))
+       (res/Err "ERR_ARG: entry is not Ed25519 SSH key"))
+      (t (sign-ssh-ed25519-vk sess eid (abi/vaultplainentry-secret ent) msg))))
 
   ;; CS-V5: Sign message with CRED-OS-SSH-KEY (Ed25519 or ML-DSA-65); never reveals privkey.
   (def vlt-ssh-sign ((sess VaultUnlockedSession) (eid i64) (msg str)

@@ -287,6 +287,15 @@
     (make-http1respparser is-head-req is-flow is-tls max-resp-bytes rctx 0
                           0 0 "" nil nil 0 0 nil nil "" 0 0 0 139264 0 0 0))
 
+  ;; Cold slow-path helper for os-net-http1-resp-feed (isolates closure so fast path has zero SROA rollback).
+  (def- resp-feed-slow ((p Http1RespParser) (chunk str) (rctx Http1RedirectCtx)) -> Http1RespStep
+    (lift-codec-step
+      (h1c/os-net-http1-codec-resp-feed-with
+        (to-codec-parser p) chunk
+        (lambda ((hd abi/NetResponseHead)) -> bool
+          (http1redirectdecision-is-candidate (os-net-http1-classify-redirect-head hd rctx))))
+      rctx))
+
   ;; Feed incoming wire bytes into the incremental parser via os_net_http1_codec.
   ;; Uses the single-pass SWAR/bitset fast path only on clean initial PHASE-HEAD chunks
   ;; (rx-framing == 0, empty head-buf & body-parts) so prior 1xx framing accounting is never bypassed.
@@ -308,12 +317,7 @@
             ((h1c/CodecComplete hd body rxf _cand dr tr) (Http1Complete hd body rxf nil dr tr))
             (_ (lift-codec-step fast rctx)))
           (lift-codec-step fast rctx))
-        (lift-codec-step
-          (h1c/os-net-http1-codec-resp-feed-with
-            (to-codec-parser p) chunk
-            (lambda ((hd abi/NetResponseHead)) -> bool
-              (http1redirectdecision-is-candidate (os-net-http1-classify-redirect-head hd rctx))))
-          rctx))))
+        (resp-feed-slow p chunk rctx))))
 
   ;; Signal transport EOF to the incremental parser via os_net_http1_codec.
   (def os-net-http1-resp-eof ((p Http1RespParser) (close-notify bool)) -> Http1RespStep
