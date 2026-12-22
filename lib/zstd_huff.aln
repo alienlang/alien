@@ -273,22 +273,22 @@
                  (let ((,ncur (fx- ,cur (i64-ctz b5#))))
                    ,body))))))))
 
-  ;; One 4-stream X2 step on fused 24-bit tab2: 3-pipe parallel L1D loads, u64-rotr, 0 and-3, 0 BCE, 0 spills.
+  ;; One 4-stream X2 step on fused 24-bit tab2: 2+2 paired L1D loads, u64-rotr, 12 live GPRs (0 BCE, 0 step spills).
   (defmacro decode-quad-step (table out bA bC bD bE oa oc od oe nbA nbC nbD nbE noa noc nod noe nout body)
     `(let* ((kA# (fxand (u64-fx (u64-shr ,bA 53) 2047) 2047))
             (kC# (fxand (u64-fx (u64-shr ,bC 53) 2047) 2047))
-            (kD# (fxand (u64-fx (u64-shr ,bD 53) 2047) 2047))
             (eA# (u64-and (u64 (i32-vec-ref ,table kA#)) 4294967295))
             (eC# (u64-and (u64 (i32-vec-ref ,table kC#)) 4294967295))
-            (eD# (u64-and (u64 (i32-vec-ref ,table kD#)) 4294967295))
             (,nbA (u64-shl ,bA (u64-and eA# 63))) (rA# (u64-rotr eA# 8))
             ((o1# !u8-vec) (u8-vec-set-u16 ,out ,oa (u64-fx rA# 65535)))
             (,noa (fx+ ,oa (u64-fx (u64-shr rA# 62) 3)))
-            (kE# (fxand (u64-fx (u64-shr ,bE 53) 2047) 2047))
-            (eE# (u64-and (u64 (i32-vec-ref ,table kE#)) 4294967295))
             (,nbC (u64-shl ,bC (u64-and eC# 63))) (rC# (u64-rotr eC# 8))
             ((o2# !u8-vec) (u8-vec-set-u16 o1# ,oc (u64-fx rC# 65535)))
             (,noc (fx+ ,oc (u64-fx (u64-shr rC# 62) 3)))
+            (kD# (fxand (u64-fx (u64-shr ,bD 53) 2047) 2047))
+            (kE# (fxand (u64-fx (u64-shr ,bE 53) 2047) 2047))
+            (eD# (u64-and (u64 (i32-vec-ref ,table kD#)) 4294967295))
+            (eE# (u64-and (u64 (i32-vec-ref ,table kE#)) 4294967295))
             (,nbD (u64-shl ,bD (u64-and eD# 63))) (rD# (u64-rotr eD# 8))
             ((o3# !u8-vec) (u8-vec-set-u16 o2# ,od (u64-fx rD# 65535)))
             (,nod (fx+ ,od (u64-fx (u64-shr rD# 62) 3)))
@@ -314,36 +314,51 @@
                         (,nep (fx- ,ep (i64-ctz bE5#))))
                    ,body))))))))
 
-  ;; Single-lane 5-symbol/refill zero-BCE X1 helper on normalized 11-bit ((sym << 8) | width) htab;
-  ;; packs 4 symbols into one u32 store + 1 u8 store with monotone bit-cursor refill (0 BCE, 0 spills).
-  (defmacro decode-x1-lane5 (source table out cur op ncur nout body)
-    `(let* ((b0# (u64-or (u64-shl (bytes-u64-at ,source (fxshr ,cur 3)) (u64-and (u64-xor (u64 ,cur) 7) 7)) 1))
-            (k0# (fxand (u64-fx (u64-shr b0# 53) 2047) 2047))
-            (e0# (i32-vec-ref ,table k0#)) (b1# (u64-shl b0# (u64 (fxand e0# 63))))
-            (w0# (u64-shr (u64-and (u64 e0#) 4294967295) 8))
-            (k1# (fxand (u64-fx (u64-shr b1# 53) 2047) 2047))
-            (e1# (i32-vec-ref ,table k1#)) (b2# (u64-shl b1# (u64 (fxand e1# 63))))
-            (w1# (u64-or w0# (u64-and (u64 e1#) 65280)))
-            (k2# (fxand (u64-fx (u64-shr b2# 53) 2047) 2047))
-            (e2# (i32-vec-ref ,table k2#)) (b3# (u64-shl b2# (u64 (fxand e2# 63))))
-            (w2# (u64-or w1# (u64-shl (u64-and (u64 e2#) 65280) 8)))
-            (k3# (fxand (u64-fx (u64-shr b3# 53) 2047) 2047))
-            (e3# (i32-vec-ref ,table k3#)) (b4# (u64-shl b3# (u64 (fxand e3# 63))))
-            (v# (u64-fx (u64-or w2# (u64-shl (u64-and (u64 e3#) 65280) 16)) 4294967295))
-            ((o4# !u8-vec) (u8-vec-set-u32 ,out ,op v#))
-            (k4# (fxand (u64-fx (u64-shr b4# 53) 2047) 2047))
-            (e4# (i32-vec-ref ,table k4#)) (b5# (u64-shl b4# (u64 (fxand e4# 63))))
-            ((,nout !u8-vec) (u8-vec-set o4# (fx+ ,op 4) (fxand (fxshr e4# 8) 255)))
-            (,ncur (fx- ,cur (i64-ctz b5#))))
+  ;; 2-lane 5-symbol/refill zero-BCE X1 helper on normalized 11-bit ((sym << 8) | width) htab:
+  ;; 2-way parallel tab preloads, packs 4 symbols/lane into u32 + 1 u8 store (0 BCE, 0 step spills).
+  (defmacro decode-x1-pair5 (source table out curA curC opA opC ncurA ncurC nout body)
+    `(let* ((bA0# (u64-or (u64-shl (bytes-u64-at ,source (fxshr ,curA 3)) (u64-and (u64-xor (u64 ,curA) 7) 7)) 1))
+            (bC0# (u64-or (u64-shl (bytes-u64-at ,source (fxshr ,curC 3)) (u64-and (u64-xor (u64 ,curC) 7) 7)) 1))
+            (kA0# (fxand (u64-fx (u64-shr bA0# 53) 2047) 2047))
+            (kC0# (fxand (u64-fx (u64-shr bC0# 53) 2047) 2047))
+            (eA0# (i32-vec-ref ,table kA0#)) (eC0# (i32-vec-ref ,table kC0#))
+            (bA1# (u64-shl bA0# (u64 (fxand eA0# 63)))) (wA0# (u64-shr (u64-and (u64 eA0#) 4294967295) 8))
+            (bC1# (u64-shl bC0# (u64 (fxand eC0# 63)))) (wC0# (u64-shr (u64-and (u64 eC0#) 4294967295) 8))
+            (kA1# (fxand (u64-fx (u64-shr bA1# 53) 2047) 2047))
+            (kC1# (fxand (u64-fx (u64-shr bC1# 53) 2047) 2047))
+            (eA1# (i32-vec-ref ,table kA1#)) (eC1# (i32-vec-ref ,table kC1#))
+            (bA2# (u64-shl bA1# (u64 (fxand eA1# 63)))) (wA1# (u64-or wA0# (u64-and (u64 eA1#) 65280)))
+            (bC2# (u64-shl bC1# (u64 (fxand eC1# 63)))) (wC1# (u64-or wC0# (u64-and (u64 eC1#) 65280)))
+            (kA2# (fxand (u64-fx (u64-shr bA2# 53) 2047) 2047))
+            (kC2# (fxand (u64-fx (u64-shr bC2# 53) 2047) 2047))
+            (eA2# (i32-vec-ref ,table kA2#)) (eC2# (i32-vec-ref ,table kC2#))
+            (bA3# (u64-shl bA2# (u64 (fxand eA2# 63)))) (wA2# (u64-or wA1# (u64-shl (u64-and (u64 eA2#) 65280) 8)))
+            (bC3# (u64-shl bC2# (u64 (fxand eC2# 63)))) (wC2# (u64-or wC1# (u64-shl (u64-and (u64 eC2#) 65280) 8)))
+            (kA3# (fxand (u64-fx (u64-shr bA3# 53) 2047) 2047))
+            (kC3# (fxand (u64-fx (u64-shr bC3# 53) 2047) 2047))
+            (eA3# (i32-vec-ref ,table kA3#)) (eC3# (i32-vec-ref ,table kC3#))
+            (bA4# (u64-shl bA3# (u64 (fxand eA3# 63))))
+            (vA# (u64-fx (u64-or wA2# (u64-shl (u64-and (u64 eA3#) 65280) 16)) 4294967295))
+            ((o1# !u8-vec) (u8-vec-set-u32 ,out ,opA vA#))
+            (bC4# (u64-shl bC3# (u64 (fxand eC3# 63))))
+            (vC# (u64-fx (u64-or wC2# (u64-shl (u64-and (u64 eC3#) 65280) 16)) 4294967295))
+            ((o2# !u8-vec) (u8-vec-set-u32 o1# ,opC vC#))
+            (kA4# (fxand (u64-fx (u64-shr bA4# 53) 2047) 2047))
+            (kC4# (fxand (u64-fx (u64-shr bC4# 53) 2047) 2047))
+            (eA4# (i32-vec-ref ,table kA4#)) (eC4# (i32-vec-ref ,table kC4#))
+            (bA5# (u64-shl bA4# (u64 (fxand eA4# 63))))
+            ((o3# !u8-vec) (u8-vec-set o2# (fx+ ,opA 4) (fxand (fxshr eA4# 8) 255)))
+            (bC5# (u64-shl bC4# (u64 (fxand eC4# 63))))
+            ((,nout !u8-vec) (u8-vec-set o3# (fx+ ,opC 4) (fxand (fxshr eC4# 8) 255)))
+            (,ncurA (fx- ,curA (i64-ctz bA5#)))
+            (,ncurC (fx- ,curC (i64-ctz bC5#))))
        ,body))
 
-  ;; Spill-free 4-stream X1 20B/iter decoder: retires each lane's (b, w) scratch registers before starting the next lane.
+  ;; Paired 2+2 4-stream X1 20B/iter decoder: 2-way parallel L1D preloads with <= 10 live GPRs (0 step spills).
   (defmacro decode-quad-x1-5 (source table out oa oc od oe ap cp dp ep nap ncp ndp nep nout body)
-    `(decode-x1-lane5 ,source ,table ,out ,ap ,oa ,nap o1#
-       (decode-x1-lane5 ,source ,table o1# ,cp ,oc ,ncp o2#
-         (decode-x1-lane5 ,source ,table o2# ,dp ,od ,ndp o3#
-           (decode-x1-lane5 ,source ,table o3# ,ep ,oe ,nep ,nout
-             ,body)))))
+    `(decode-x1-pair5 ,source ,table ,out ,ap ,cp ,oa ,oc ,nap ,ncp o2#
+       (decode-x1-pair5 ,source ,table o2# ,dp ,ep ,od ,oe ,ndp ,nep ,nout
+         ,body)))
 
   ;; Register-lean 1-lane X1 decoder on normalized 11-bit ((sym << 8) | width) table.
   (defmacro decode-lane-x1 (source table out cur op ncur nout body)
@@ -503,13 +518,14 @@
            ((o7 !u8-vec) (u8-vec-set-u32 o6 (fx- u 8) (fxand ode 134217727))))
       (u8-vec-set-u32 o7 (fx- u 4) (fxshr ode 27))))
 
-  ;; Tail-recursive, zero-BCE, 12-param 4-stream X1 Huffman decoder (20 bytes/iter, 0 spills).
+  ;; Tail-recursive, zero-BCE, 12-param paired-2x2 4-stream X1 Huffman decoder (20 bytes/iter, 0 step spills).
   (def- quad4-x1 ((s str) (tab (&i32-vec 2048)) (left i64) (se i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64) (oa i64) (out !u8-vec)) -> !u8-vec
-    (let* ((sa (fx- se (fx* left 3)))
+    (let* ((cap8 (fx- (u8-vec-len out) 8))
+           (sa (fx- se (fx* left 3)))
            (oa0 (fxand oa 134217727)) (oc (fxand (fx+ oa0 left) 134217727))
            (od (fxand (fx+ oc left) 134217727)) (oe (fxand (fx+ od left) 134217727)))
-      (if (and (fx<= oa0 sa) (fx<= oa0 se) (fx<= oc se) (fx<= od se) (fx<= oe se)
+      (if (and (fx<= oa0 sa) (fx<= oa0 cap8) (fx<= oc cap8) (fx<= od cap8) (fx<= oe cap8)
                (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxand (fxshr ac64 30) 1073741823))
                (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxand (fxshr de64 30) 1073741823)))
         (decode-quad-x1-5 s tab out oa0 oc od oe ap cp dp ep ap1 cp1 dp1 ep1 o5
@@ -524,7 +540,7 @@
           (m (if has-x2 110 55)))
       (if (fx< v m) m v)))
 
-  ;; Tail-recursive, zero-BCE, double-refill (10-step, up to 20B/stream/iter) 4-stream X2 Huffman decoder.
+  ;; Tail-recursive, zero-BCE, double-refill (10-step, up to 20B/stream/iter) 4-stream X2 Huffman decoder (0 step spills).
   (def- quad4-x2 ((s str) (tab2 (&i32-vec 2048)) (left i64) (se i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64)
                   (oa i64) (oc i64) (od i64) (oe i64) (out !u8-vec)) -> !u8-vec
@@ -532,7 +548,7 @@
            (cap20 (fx- (u8-vec-len out) 20))
            (oa0 (fxand oa 134217727)) (oc0 (fxand oc 134217727))
            (od0 (fxand od 134217727)) (oe0 (fxand oe 134217727)))
-      (if (and (fx<= oa0 sa) (fx<= oc0 sc) (fx<= od0 sd) (fx<= oe0 se)
+      (if (and (fx<= oa0 sa) (fx<= oa0 cap20) (fx<= oc0 sc) (fx<= od0 sd) (fx<= oe0 se)
                (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxand (fxshr ac64 30) 1073741823))
                (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxand (fxshr de64 30) 1073741823)))
         (decode-quad-x2-4p s tab2 out ap cp dp ep oa0 oc0 od0 oe0 ap1 cp1 dp1 ep1 oa1r oc1r od1r oe1r omid
@@ -540,7 +556,7 @@
                 (od1 (fxand od1r 134217727)) (oe1 (fxand oe1r 134217727)))
             (if (and (fx<= oa1 cap20) (fx<= oc1 cap20) (fx<= od1 cap20) (fx<= oe1 cap20))
               (decode-quad-x2-4p s tab2 omid ap1 cp1 dp1 ep1 oa1 oc1 od1 oe1 ap2 cp2 dp2 ep2 oa2 oc2 od2 oe2 o8
-                (quad4-x2 s tab2 left se ac64 de64 ap2 cp2 dp2 ep2 oa2 oc2 od2 oe2 o8))
+                (quad4-x2 s tab2 left se ac64 de64 ap2 cp2 dp2 ep2 (fxand oa2 134217727) oc2 od2 oe2 o8))
               (quad4-exit omid (fxand ap1 1073741823) (fxand cp1 1073741823)
                           (fxand dp1 1073741823) (fxand ep1 1073741823)
                           (fxor oa1 (fxshl oc1 27)) (fxor od1 (fxshl oe1 27))))))
@@ -874,9 +890,9 @@
                            (floor (fxshl wq 3))
                            (first (fx- cur lg))
                            (second (fx- first lg)))
-                      (if (or (fx< lg 0) (fx< dq 0) (fx< r 4) (fx< cur 0) (fx< second floor))
+                      (if (or (fx< lg 0) (fx< dq 0) (fx< (len s) 4) (fx< cur 0) (fx< second floor))
                         (i32-vec-set fs0 255 -1)
-                        (weight-loop-wksp s (fx- r 4) floor second
+                        (weight-loop-wksp s (fx- (len s) 4) floor second
                                           (fxor (f/bits-at s r first lg) (fxshl (f/bits-at s r second lg) 8)) fs0)))
                     (direct-wksp s q 0 dn fscr)))
                  (cnt (i32-vec-ref fs1 255)))
