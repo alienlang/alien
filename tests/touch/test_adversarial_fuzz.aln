@@ -1,0 +1,818 @@
+;;; tests/touch/test_adversarial_fuzz.aln -- Pure-Alien adversarial wire-packet
+;;; fuzzing, UTF-8/emoji/surrogate edge cases, and nested PRESENT_STACK + LAZY_LIST
+;;; + TEXT_FIELD stress suite (retires tests/touch/test_adversarial_fuzz.c).
+
+(import touch_ffi_core :as fc)
+(import touch_bc_builder :as bc)
+
+;; iOS mock host FFI bindings (linked with ext/touch/ios/*.c + -DAM_TEST_WITH_IOS).
+(extern-c c-mock-sizeof "am_t_mock_sizeof" () -> u64)
+(extern-c c-mock-init "am_mock_uikit_init" ((m c-ptr)) -> void)
+(extern-c c-mock-get "am_t_mock_get" ((m c-ptr) (id i32)) -> u32)
+(extern-c c-ios-create "am_t_ios_host_create" ((mask u32) (m c-ptr)) -> c-ptr)
+(extern-c c-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+(extern-c c-ios-apply "am_ios_host_apply_patch" ((h c-ptr) (pe c-ptr) (onr c-ptr)) -> i32)
+(extern-c c-ios-env-gen "am_ios_host_measure_env_gen" ((h c-ptr)) -> u32)
+(extern-c c-ios-live "am_ios_host_live_count" ((h c-ptr)) -> u32)
+
+;; Fail-closed assertion incrementing global check counter.
+(def- req! ((ok bool) (msg str)) -> bool (!io !ffi)
+  (fc/require! ok (cat "test_adversarial_fuzz: " msg)))
+
+;; Apply raw AMBP bytes to an AmIosHost and return (rc . needs_reset_i64).
+(def- apply-patch-raw ((host int) (buf int) (blen i64)) -> (pair i64 i64) (!io !ffi)
+  (let ((env (fc/xalloc 72))
+        (nr (fc/xalloc 4)))
+    (ffi-write-ptr env 16 buf)
+    (fc/wr-u32! env 24 blen)
+    (fc/wr-u32! env 12 (c-ios-env-gen host))
+    (let ((rc (c-ios-apply host env nr))
+          (nr-v (fc/rd-u8 nr 0)))
+      (fc/xfree nr)
+      (fc/xfree env)
+      (cons rc nr-v))))
+
+;; Fill counter AMMR records for one measure batch.
+(def- counter-ammr-loop ((q int) (pos i64) (mr int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((rid (fc/rd-u32 q pos))
+          (tl (fc/rd-u16 q (fx+ pos 18)))
+          (dst (fc/ptr-add mr (fx+ 24 (fx* i 12)))))
+      (fc/wr-u32! dst 0 rid)
+      (fc/wr-i32! dst 4 (fx* tl 128))
+      (fc/wr-i32! dst 8 280)
+      (counter-ammr-loop q (fx+ (fx+ pos 20) tl) mr (fx+ i 1) n))))
+
+;; Pump counter measure rounds until PATCH_PENDING or error.
+(def- drive-counter-measures ((app int) (rc i64) (pe int) (me int)) -> i64 (!io !ffi)
+  (if (not (fx= rc 1))
+    rc
+    (let* ((q (ffi-read-ptr me 16))
+           (n (fc/rd-u32 q 20))
+           (_ (req! (fx<= n 32) "counter measure batch"))
+           (ml (fx+ 24 (fx* 12 n)))
+           (mr (fc/xalloc ml)))
+      (fc/c-am-ammr-wr-hdr mr ml (fc/rd-u16 me 12) (fc/rd-u64 me 0) (fc/rd-u32 me 8) n)
+      (counter-ammr-loop q 24 mr 0 n)
+      (let ((rc2 (fc/c-am-provide-measures app (fc/rd-u64 me 0) mr ml pe me)))
+        (fc/xfree mr)
+        (drive-counter-measures app rc2 pe me)))))
+
+;; Verify all 40 bytes of canary buffer equal 0xA5.
+(def- check-canary ((p int) (i i64) (n i64) (msg str)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (progn (req! (fx= (fc/rd-u8 p i) 165) msg) (check-canary p (fx+ i 1) n msg))))
+
+;; Test AMBP writer short-cap canaries (0..19) and AMEF writer short-cap canaries (0..15).
+(def- test-short-canaries ((cap i64) (lim i64) (is-ambp bool) (canary int) (w int)) -> i64 (!io !ffi)
+  (if (fx>= cap lim)
+    0
+    (progn
+      (ffi-memset canary 165 40)
+      (if is-ambp
+        (progn
+          (fc/c-am-pw-begin w canary cap 0)
+          (fc/c-am-pw-create w 1 4)
+          (fc/c-am-pw-finish w 1 1 1)
+          (req! (and (not (fx= (fc/rd-u8 w 21) 0)) (fx= (fc/rd-u32 w 16) 0)) "short AMBP")
+          (check-canary canary 0 40 "AMBP canary"))
+        (progn
+          (fc/c-am-amef-begin w canary cap)
+          (req! (fx= (fc/c-am-amef-add w 1 2 0 0) -19) "short AMEF")
+          (fc/c-am-amef-finish w 1)
+          (check-canary canary 0 40 "AMEF canary")))
+      (test-short-canaries (fx+ cap 1) lim is-ambp canary w))))
+
+;; Verify truncated prefixes 0..len-1 fail am_app_load_bytecode with AM_ERR_VERIFY.
+(def- trunc-load-loop ((app int) (bc-buf int) (cut i64) (blen i64)) -> i64 (!io !ffi)
+  (if (fx>= cut blen)
+    0
+    (progn
+      (req! (fx= (fc/c-am-load-bc app bc-buf cut) -22) "trunc AMBC")
+      (trunc-load-loop app bc-buf (fx+ cut 1) blen))))
+
+;; Populate 257 child Box nodes under node 0 in candidate tree buffer for wide rollover check.
+(def- fill-rollover-kids ((ns int) (j i64) (ch i64)) -> i64 !ffi
+  (if (fx> j ch)
+    0
+    (let ((np (fc/ptr-add ns (fx* j 144))))
+      (fc/wr-u8! np 32 0)
+      (fc/wr-u32! np 12 1)
+      (ffi-write-i64 np 0 j)
+      (fill-rollover-kids ns (fx+ j 1) ch))))
+
+;; Verify dense node_id assignment 1..ch+1 after wide rollover.
+(def- check-dense-ids ((ns int) (j i64) (ch i64)) -> i64 (!io !ffi)
+  (if (fx> j ch)
+    0
+    (progn
+      (req! (fx= (fc/rd-u32 (fc/ptr-add ns (fx* j 144)) 8) (fx+ j 1)) "dense IDs")
+      (check-dense-ids ns (fx+ j 1) ch))))
+
+;; Test one slab tier for truncated AMBC, oversized pools, and wide rollover at AM_ROLLOVER_LIMIT.
+(def- test-tier-rollover ((tier int) (counter int) (clen i64) (mut int)) -> i64 (!io !ffi)
+  (let ((app (fc/c-am-create-cfg 0 tier)))
+    (req! (not (= app 0)) "small slab")
+    (trunc-load-loop app counter 0 clen)
+    (let ((cap0 (fc/rd-u32 tier 52))
+          (cap1 (fc/rd-u32 tier 56)))
+      (fc/c-memcpy mut counter clen)
+      (fc/wr-u32! mut 24 (fx+ cap0 1))
+      (bc/bc-rehash! mut clen)
+      (req! (fx= (fc/c-am-load-bc app mut clen) -22) "oversized const pool")
+      (fc/c-memcpy mut counter clen)
+      (fc/wr-u32! mut 28 (fx+ cap1 1))
+      (bc/bc-rehash! mut clen)
+      (req! (fx= (fc/c-am-load-bc app mut clen) -22) "oversized str pool")
+      (req! (fx= (fc/c-am-load-bc app counter clen) 0) "slot clean")
+      (fc/c-am-destroy app)))
+  (let* ((ch 257)
+         (app (fc/c-am-create-cfg 0 tier))
+         (_ (req! (not (= app 0)) "rollover slab"))
+         (ta (fc/c-app-get app 10))
+         (old (fc/c-app-ptr app (if (fx= ta 0) 0 1)))
+         (cand (fc/c-app-ptr app (if (fx= ta 0) 1 0)))
+         (hdr (fc/xalloc 16)))
+    (ffi-memset old 0 (fx+ 64 144))
+    (fc/wr-u32! old 28 (fc/c-app-get app 5))
+    (fc/wr-u32! old 12 1)
+    (fc/wr-u32! old 4 1)
+    (fc/wr-u32! old 8 4294967040)
+    (fc/wr-u8! old (fx+ 64 32) 1)
+    (fc/wr-u32! old (fx+ 64 8) 1)
+    (fc/c-memcpy cand old (fx+ 64 144))
+    (fc/wr-u32! cand 4 (fx+ 1 ch))
+    (let ((ns (fc/ptr-add cand 64)))
+      (ffi-memset (fc/ptr-add ns 144) 0 (fx* ch 144))
+      (fc/wr-u32! ns 16 1)
+      (fc/wr-u32! ns 20 ch)
+      (fill-rollover-kids ns 1 ch)
+      (fc/c-app-set app 0 1)
+      (fc/c-app-set app 1 1)
+      (fc/c-app-set app 2 1)
+      (fc/c-app-set app 3 2)
+      (fc/c-am-turn-begin app 0)
+      (let ((plen (fc/c-am-reconcile-emit app)))
+        (req! (and (fx> plen 0) (fx= (fc/c-app-get app 48) 1)
+                   (fx= (fc/c-am-ambp-parse-hdr (fc/c-app-ptr app 2) plen
+                                                hdr (fc/ptr-add hdr 4) (fc/ptr-add hdr 8) (fc/ptr-add hdr 12)) 0)
+                   (fx= (fc/rd-u16 hdr 0) 1) (fx= (fc/rd-u32 hdr 4) 2) (fx= (fc/rd-u32 hdr 8) 1))
+              "wide rollover")
+        (check-dense-ids ns 0 ch)
+        (fc/c-am-turn-rollback app)))
+    (fc/xfree hdr)
+    (fc/c-am-destroy app)
+    0))
+
+;; Run writer canaries, decoder bounds, bad AMBP ops, and compact/feed tier rollover tests.
+(def- test-writers-decoders-tiers-and-rollover ((counter int) (clen i64)) -> i64 (!io !ffi)
+  (let ((canary (fc/xalloc 40))
+        (w (fc/xalloc 24))
+        (ev (fc/xalloc 64))
+        (eh (fc/xalloc 16))
+        (er (fc/xalloc 64))
+        (bp (fc/xalloc 64))
+        (posp (fc/xalloc 8))
+        (op (fc/xalloc 136))
+        (hdr (fc/xalloc 16))
+        (mut (fc/xalloc clen)))
+    (test-short-canaries 0 20 t canary w)
+    (test-short-canaries 0 16 nil canary w)
+    (req! (fx> (fc/c-am-amev-wr-hdr ev 64 0 0 0 1) 0) "AMEV hdr")
+    (fc/wr-u8! ev 20 2)
+    (req! (and (fx= (fc/c-am-amev-decode ev 64 eh 0 1) -1)
+               (fx= (fc/c-am-amev-decode ev 63 eh er 1) -1)
+               (fx= (fc/c-am-amev-decode ev 64 eh er 1) 0))
+          "AMEV decode bounds")
+    (fc/c-am-pw-begin w bp 64 0)
+    (fc/c-am-pw-create w 0 4)
+    (fc/c-am-pw-bind w 1 10 7)
+    (fc/c-am-pw-unset w 1 65535)
+    (fc/c-am-pw-finish w 1 1 1)
+    (let ((wlen (fc/rd-u32 w 12)))
+      (ffi-write-i64 posp 0 20)
+      (req! (and (fx= (fc/c-am-ambp-next-op bp wlen posp op) -1) (fx= (fc/rd-i64-fx posp 0) 20)) "bad op 0")
+      (ffi-write-i64 posp 0 26)
+      (req! (and (fx= (fc/c-am-ambp-next-op bp wlen posp op) -1) (fx= (fc/rd-i64-fx posp 0) 26)) "bad op 1")
+      (ffi-write-i64 posp 0 36)
+      (req! (and (fx= (fc/c-am-ambp-next-op bp wlen posp op) -1) (fx= (fc/rd-i64-fx posp 0) 36)) "bad op 2")
+      (fc/wr-u32! bp 16 65536)
+      (req! (fx= (fc/c-am-ambp-parse-hdr bp wlen hdr (fc/ptr-add hdr 4) (fc/ptr-add hdr 8) (fc/ptr-add hdr 12)) -1)
+            "op count overflow"))
+    (test-tier-rollover (fc/c-slab-preset 1) counter clen mut)
+    (test-tier-rollover (fc/c-slab-preset 2) counter clen mut)
+    (fc/xfree mut) (fc/xfree hdr) (fc/xfree op) (fc/xfree posp) (fc/xfree bp)
+    (fc/xfree er) (fc/xfree eh) (fc/xfree ev) (fc/xfree w) (fc/xfree canary)
+    0))
+
+;; Fill buf[0..n) with rng-rand-u32(rng, 256).
+(def- fill-rand-bytes ((rng int) (buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (fc/wr-u8! buf i (fc/rng-rand-u32 rng 256))
+      (fill-rand-bytes rng buf (fx+ i 1) n))))
+
+;; Flip nf random bits inside mut[0..cur).
+(def- flip-bits-loop ((rng int) (mut int) (cur i64) (f i64) (nf i64)) -> i64 !ffi
+  (if (fx>= f nf)
+    0
+    (let ((pos (fc/rng-rand-u32 rng cur))
+          (mask (fxshl 1 (fc/rng-rand-u32 rng 8))))
+      (fc/wr-u8! mut pos (fxxor (fc/rd-u8 mut pos) mask))
+      (flip-bits-loop rng mut cur (fx+ f 1) nf))))
+
+;; Truncated AMBC prefix check 0..lim-1.
+(def- ambc-trunc-loop ((vc int) (vs int) (view int) (cut i64) (lim i64)) -> i64 (!io !ffi)
+  (if (fx>= cut lim)
+    0
+    (progn
+      (req! (fx< (fc/c-am-bc-verify vc cut 31 vs view) 0) "truncated AMBC rejected")
+      (ambc-trunc-loop vc vs view (fx+ cut 1) lim))))
+
+;; Header byte XOR 0xFF sweep across 0..47.
+(def- ambc-hdr-flip-loop ((vc int) (cl i64) (mut int) (vs int) (view int) (slab int) (ssz int) (off i64)) -> i64 (!io !ffi)
+  (if (fx>= off 48)
+    0
+    (progn
+      (fc/c-memcpy mut vc cl)
+      (fc/wr-u8! mut off (fxxor (fc/rd-u8 mut off) 255))
+      (if (fx= (fc/c-am-bc-verify mut cl 0 vs view) 0)
+        (let ((app (fc/c-am-create-in-buf 0 slab ssz)))
+          (req! (not (= app 0)) "slab app")
+          (fc/c-am-load-bc app mut cl)
+          (fc/c-am-destroy app))
+        0)
+      (fc/c-slot-inc 0)
+      (ambc-hdr-flip-loop vc cl mut vs view slab ssz (fx+ off 1)))))
+
+;; 600-iteration AMBC fuzz loop matching exact C RNG seed and branches.
+(def- ambc-fuzz-loop ((vc int) (cl i64) (vp int) (pl i64) (max-len i64)
+                      (mut int) (vs int) (view int) (slab int) (ssz int) (rng int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 600)
+    0
+    (let* ((seed (if (fx= (fxand i 1) 0) vc vp))
+           (sl (if (fx= (fxand i 1) 0) cl pl))
+           (cur
+            (cond
+              ((fx< i 150)
+               (let ((c0 (fc/rng-rand-u32 rng 257)))
+                 (fill-rand-bytes rng mut 0 c0)
+                 (if (and (fx>= c0 4) (fx= (mod i 3) 0)) (fc/wr-u32! mut 0 1128418625) 0)
+                 c0))
+              ((fx< i 300)
+               (let ((c0 (fc/rng-rand-u32 rng sl)))
+                 (fc/c-memcpy mut seed c0)
+                 c0))
+              (t
+               (fc/c-memcpy mut seed sl)
+               (let ((nf (fx+ 1 (fc/rng-rand-u32 rng 8))))
+                 (flip-bits-loop rng mut sl 0 nf))
+               (if (and (fx= (mod i 5) 0) (fx<= (fx+ sl 16) max-len))
+                 (progn (ffi-memset (fc/ptr-add mut sl) 171 16) (fx+ sl 16))
+                 sl)))))
+      (if (and (fx= (fc/c-am-bc-verify mut cur 31 vs view) 0) (fx= (fxand i 3) 0))
+        (let ((app (fc/c-am-create-in-buf 31 slab ssz)))
+          (req! (not (= app 0)) "fuzz app")
+          (fc/c-am-load-bc app mut cur)
+          (fc/c-am-destroy app))
+        0)
+      (fc/c-slot-inc 0)
+      (ambc-fuzz-loop vc cl vp pl max-len mut vs view slab ssz rng (fx+ i 1)))))
+
+;; Test 1: malformed AMBC fuzzing (700+ truncated/mutated/random packets).
+(def- test-fuzz-malformed-ambc ((vc int) (cl i64) (vp int) (pl i64)) -> i64 (!io !ffi)
+  (let* ((ssz (fc/c-am-req-bytes))
+         (max-len (fx+ (if (fx> cl pl) cl pl) 256))
+         (slab (fc/c-malloc ssz))
+         (mut (fc/xalloc max-len))
+         (vs (fc/xalloc 262144))
+         (view (fc/xalloc 112))
+         (rng (fc/rng-new 2712847316 3858106136)))
+    (req! (not (= slab 0)) "ambc fuzz slab")
+    (ambc-trunc-loop vc vs view 0 (if (fx< cl 96) cl 96))
+    (ambc-hdr-flip-loop vc cl mut vs view slab ssz 0)
+    (ambc-fuzz-loop vc cl vp pl max-len mut vs view slab ssz rng 0)
+    (fc/rng-free rng) (fc/xfree view) (fc/xfree vs) (fc/xfree mut) (fc/c-free slab)
+    (print "[PASS] 1. malformed AMBC fuzzing (700+ truncated/mutated/random packets)")
+    0))
+
+;; Find needle "hello" inside buf[pos..blen) and return offset or -1.
+(def- find-hello ((buf int) (pos i64) (blen i64) (needle int)) -> i64 !ffi
+  (cond
+    ((fx> (fx+ pos 5) blen) -1)
+    ((fx= (fc/c-memcmp (fc/ptr-add buf pos) needle 5) 0) pos)
+    (t (find-hello buf (fx+ pos 1) blen needle))))
+
+;; Truncated AMBP prefix loop 0..wlen-1 asserting 0 mutations.
+(def- ambp-trunc-loop ((host int) (mock int) (seed int) (cut i64) (wlen i64)) -> i64 (!io !ffi)
+  (if (fx>= cut wlen)
+    0
+    (let* ((before (c-mock-get mock 0))
+           (r (apply-patch-raw host seed cut)))
+      (req! (and (fx< (car r) 0) (fx= (cdr r) 0) (fx= (c-mock-get mock 0) before)) "trunc AMBP 0 muts")
+      (ambp-trunc-loop host mock seed (fx+ cut 1) wlen))))
+
+;; Decode up to opc ops from AMBP packet mut[0..cur).
+(def- ambp-walk-ops ((mut int) (cur i64) (posp int) (op int) (k i64) (opc i64)) -> i64 !ffi
+  (cond
+    ((fx>= k opc) 0)
+    ((fx= (fc/c-am-ambp-next-op mut cur posp op) 0)
+     (ambp-walk-ops mut cur posp op (fx+ k 1) opc))
+    (t 0)))
+
+;; 600-iteration AMBP fuzz loop matching exact C RNG seed and branches.
+(def- ambp-fuzz-loop ((host int) (mock int) (seed int) (wlen i64) (mut int)
+                      (hdr int) (posp int) (op int) (hello int) (rng int) (i i64)) -> int (!io !ffi)
+  (if (fx>= i 600)
+    host
+    (let ((cur
+           (if (fx< i 200)
+             (let ((c0 (fc/rng-rand-u32 rng 512)))
+               (fill-rand-bytes rng mut 0 c0)
+               (if (and (fx>= c0 20) (fx= (fxand i 1) 0))
+                 (progn
+                   (fc/wr-u32! mut 0 1346522433)
+                   (fc/wr-u16! mut 4 1)
+                   (fc/wr-u16! mut 6 1)
+                   (fc/wr-u32! mut 8 1)
+                   (fc/wr-u32! mut 12 1)
+                   (fc/wr-u32! mut 16 (fx+ 1 (fc/rng-rand-u32 rng 16))))
+                 0)
+               c0)
+             (progn
+               (fc/c-memcpy mut seed wlen)
+               (let ((m (fxand i 3)))
+                 (cond
+                   ((fx= m 0)
+                    (let ((pos (fc/rng-rand-u32 rng 20))
+                          (mask (fx+ 1 (fc/rng-rand-u32 rng 255))))
+                      (fc/wr-u8! mut pos (fxxor (fc/rd-u8 mut pos) mask))
+                      wlen))
+                   ((fx= m 1)
+                    (let ((pos (fx+ 20 (fc/rng-rand-u32 rng (fx- wlen 20))))
+                          (mask (fx+ 1 (fc/rng-rand-u32 rng 255))))
+                      (fc/wr-u8! mut pos (fxxor (fc/rd-u8 mut pos) mask))
+                      wlen))
+                   ((fx= m 2)
+                    (fc/wr-u8! mut wlen 127)
+                    (fx+ wlen 1))
+                   (t
+                    (let ((hp (find-hello mut 20 wlen hello)))
+                      (req! (fx>= hp 0) "targeted UTF-8 mut")
+                      (fc/wr-u8! mut hp 237)
+                      (fc/wr-u8! mut (fx+ hp 1) 160)
+                      (fc/wr-u8! mut (fx+ hp 2) 128)
+                      wlen))))))))
+      (if (and (fx= (fc/c-am-ambp-parse-hdr mut cur hdr (fc/ptr-add hdr 4) (fc/ptr-add hdr 8) (fc/ptr-add hdr 12)) 0)
+               (fx<= (fc/rd-u32 hdr 12) 65536))
+        (progn (ffi-write-i64 posp 0 20) (ambp-walk-ops mut cur posp op 0 (fc/rd-u32 hdr 12)))
+        0)
+      (let* ((r (apply-patch-raw host mut cur))
+             (nhost
+              (if (fx= (car r) 0)
+                (progn
+                  (c-ios-destroy host)
+                  (c-mock-init mock)
+                  (let ((h2 (c-ios-create 0 mock)))
+                    (req! (not (= h2 0)) "recreate host")
+                    h2))
+                host)))
+        (fc/c-slot-inc 0)
+        (ambp-fuzz-loop nhost mock seed wlen mut hdr posp op hello rng (fx+ i 1))))))
+
+;; Test 2: malformed AMBP fuzzing (700+ truncated/mutated/random packets).
+(def- test-fuzz-malformed-ambp () -> i64 (!io !ffi)
+  (let* ((seed (fc/xalloc 1024))
+         (mut (fc/xalloc 4096))
+         (w (fc/xalloc 24))
+         (hello (fc/alloc-bytes-from-str "hello"))
+         (edit (fc/alloc-bytes-from-str "edit"))
+         (mock (fc/c-malloc (c-mock-sizeof)))
+         (hdr (fc/xalloc 16))
+         (posp (fc/xalloc 8))
+         (op (fc/xalloc 136))
+         (rng (fc/rng-new 2654435769 2135587861)))
+    (req! (not (= mock 0)) "alloc mock")
+    (fc/c-am-pw-begin w seed 1024 0)
+    (fc/c-am-pw-create w 1 1) (fc/c-am-pw-create w 2 4) (fc/c-am-pw-create w 3 6)
+    (fc/c-am-pw-set-root w 1) (fc/c-am-pw-insert-child w 1 2 0) (fc/c-am-pw-insert-child w 1 3 1)
+    (fc/c-am-pw-set-str w 2 100 hello 5)
+    (fc/c-am-pw-set-i32 w 3 16 11) (fc/c-am-pw-set-i32 w 3 13 1) (fc/c-am-pw-set-str w 3 100 edit 4)
+    (fc/c-am-pw-frame w 1 0 0 5120 10240) (fc/c-am-pw-frame w 2 0 0 5120 320) (fc/c-am-pw-frame w 3 0 320 5120 480)
+    (fc/c-am-pw-finish w 1 1 1)
+    (let ((wlen (fc/rd-u32 w 12)))
+      (req! (and (fx= (fc/rd-u8 w 21) 0) (fx> wlen 25)) "seed AMBP ok")
+      (req! (fx>= (find-hello seed 20 wlen hello) 0) "seed AMBP contains hello")
+      (c-mock-init mock)
+      (let ((host (c-ios-create 0 mock)))
+        (req! (not (= host 0)) "host")
+        (ambp-trunc-loop host mock seed 0 wlen)
+        (let ((hfin (ambp-fuzz-loop host mock seed wlen mut hdr posp op hello rng 0)))
+          (c-ios-destroy hfin))))
+    (fc/rng-free rng) (fc/xfree op) (fc/xfree posp) (fc/xfree hdr)
+    (fc/c-free mock) (fc/xfree edit) (fc/xfree hello) (fc/xfree w) (fc/xfree mut) (fc/xfree seed)
+    (print "[PASS] 2. malformed AMBP fuzzing (700+ truncated/mutated/random packets)")
+    0))
+
+;; Truncated AMEV prefix loop 0..tlen-1.
+(def- amev-trunc-loop ((app int) (tbuf int) (pe int) (me int) (cut i64) (tlen i64)) -> i64 (!io !ffi)
+  (if (fx>= cut tlen)
+    0
+    (progn
+      (req! (fx< (fc/c-am-step app tbuf cut pe me) 0) "truncated AMEV rejected")
+      (amev-trunc-loop app tbuf pe me (fx+ cut 1) tlen))))
+
+;; 600-iteration AMEV fuzz loop matching exact C RNG seed and branches.
+(def- amev-fuzz-loop ((app int) (tbuf int) (tlen i64) (mut int) (hdr int) (recs int)
+                      (pe int) (me int) (rng int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 600)
+    0
+    (let ((cur
+           (cond
+             ((fx< i 250)
+              (let ((c0 (fc/rng-rand-u32 rng 320)))
+                (fill-rand-bytes rng mut 0 c0)
+                (if (and (fx>= c0 20) (fx= (fxand i 1) 0))
+                  (progn
+                    (fc/wr-u32! mut 0 1447382337)
+                    (fc/wr-u16! mut 4 1)
+                    (fc/wr-u16! mut 6 (fxshl (fc/rng-rand-u32 rng 16) 2)))
+                  0)
+                c0))
+             ((fx< i 450)
+              (fc/c-memcpy mut tbuf tlen)
+              (let ((m (mod i 3)))
+                (cond
+                  ((fx= m 0) (fc/wr-u8! mut 20 (fx+ 10 (fc/rng-rand-u32 rng 200))) tlen)
+                  ((fx= m 1) (fc/wr-u16! mut 22 (fx+ 1 (fc/rng-rand-u32 rng 1000))) tlen)
+                  (t
+                   (fc/wr-u8! mut 20 4) (fc/wr-u16! mut 22 3)
+                   (fc/wr-u8! mut tlen 237) (fc/wr-u8! mut (fx+ tlen 1) 160) (fc/wr-u8! mut (fx+ tlen 2) 128)
+                   (fx+ tlen 3)))))
+             (t
+              (fc/c-memcpy mut tbuf tlen)
+              (let ((m (fxand i 3)))
+                (cond
+                  ((fx= m 0) (fc/wr-u16! mut 4 2) tlen)
+                  ((fx= m 1) (fc/wr-u16! mut 6 4) tlen)
+                  ((fx= m 2) (fc/wr-u32! mut 16 1025) tlen)
+                  (t (fc/wr-u8! mut tlen 0) (fx+ tlen 1))))))))
+      (fc/c-am-amev-decode mut cur hdr recs 16)
+      (let ((rc (fc/c-am-step app mut cur pe me)))
+        (cond
+          ((fx= rc 1) (fc/c-am-abort app (fc/rd-u64 me 0) 1))
+          ((fx= rc 2) (fc/c-am-abort app (fc/rd-u64 pe 0) 1))
+          (t (req! (fx< rc 0) "malformed AMEV") 0)))
+      (amev-fuzz-loop app tbuf tlen mut hdr recs pe me rng (fx+ i 1)))))
+
+;; Test 3: malformed AMEV fuzzing (660+ packets + live app integrity verified).
+(def- test-fuzz-malformed-amev ((bc-buf int) (bl i64)) -> i64 (!io !ffi)
+  (let* ((app (fc/c-am-create 0))
+         (_ (req! (and (not (= app 0)) (fx= (fc/c-am-load-bc app bc-buf bl) 0)) "amev load"))
+         (vp (fc/ev-new 512))
+         (tap (fc/ev-new 512))
+         (pe (fc/xalloc 72))
+         (me (fc/xalloc 32))
+         (mut (fc/xalloc 512))
+         (hdr (fc/xalloc 16))
+         (recs (fc/xalloc (fx* 16 64)))
+         (rng (fc/rng-new 608135816 2242054355)))
+    (fc/ev-begin! vp 0 0 0) (fc/ev-viewport! vp 16 5120 10240 1)
+    (let ((rc (drive-counter-measures app (fc/c-am-step app (fc/ev-buf vp) (fc/ev-len vp) pe me) pe me)))
+      (req! (and (fx= rc 2) (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0)) "commit boot"))
+    (fc/ev-begin! tap 0 1 1) (fc/ev-ui! tap 2 3 1 0 0 1)
+    (amev-trunc-loop app (fc/ev-buf tap) pe me 0 (fc/ev-len tap))
+    (amev-fuzz-loop app (fc/ev-buf tap) (fc/ev-len tap) mut hdr recs pe me rng 0)
+    (let ((rc2 (drive-counter-measures app (fc/c-am-step app (fc/ev-buf tap) (fc/ev-len tap) pe me) pe me)))
+      (req! (and (fx= rc2 2) (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0)) "tap post-fuzz")
+      (req! (fx= (fc/c-am-fseq app) 2) "frame seq == 2"))
+    (fc/rng-free rng) (fc/xfree recs) (fc/xfree hdr) (fc/xfree mut)
+    (fc/xfree me) (fc/xfree pe) (fc/ev-free tap) (fc/ev-free vp)
+    (fc/c-am-destroy app)
+    (print "[PASS] 3. malformed AMEV fuzzing (660+ packets + live app integrity verified)")
+    0))
+
+;; Reset nursery[0] and ctx fuel/work budgets before one AMST decode attempt.
+(def- amst-prep! ((app int)) -> i64 !ffi
+  (progn
+    (fc/c-arena-reset (fc/c-app-ptr app 5))
+    (fc/c-app-set app 5 500000)
+    (fc/c-app-set app 6 1000000)
+    0))
+
+;; Truncated AMST prefix check 0..vlen-1.
+(def- amst-trunc-loop ((app int) (ctx int) (valid int) (outp int) (cut i64) (vlen i64)) -> i64 (!io !ffi)
+  (if (fx>= cut vlen)
+    0
+    (progn
+      (amst-prep! app)
+      (req! (fx< (fc/c-am-amst-decode-val ctx valid cut outp) 0) "trunc AMST")
+      (amst-trunc-loop app ctx valid outp (fx+ cut 1) vlen))))
+
+;; Write 66 nested AMST_TAG_VEC(1) wrappers into bomb[bp..].
+(def- write-depth-bomb ((bomb int) (bp i64) (d i64)) -> i64 !ffi
+  (if (fx>= d 66)
+    (progn (fc/wr-u8! bomb bp 0) (fx+ bp 1))
+    (progn
+      (fc/wr-u8! bomb bp 5)
+      (fc/wr-u32! bomb (fx+ bp 1) 1)
+      (write-depth-bomb bomb (fx+ bp 5) (fx+ d 1)))))
+
+;; 600-iteration AMST fuzz loop matching exact C RNG seed and branches.
+(def- amst-fuzz-loop ((app int) (ctx int) (valid int) (vlen i64) (desc int) (mut int)
+                      (outp int) (rng int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 600)
+    0
+    (let ((cur
+           (if (fx< i 250)
+             (let ((c0 (fc/rng-rand-u32 rng 256)))
+               (fill-rand-bytes rng mut 0 c0)
+               (if (and (fx>= c0 24) (fx= (fxand i 1) 0))
+                 (progn (fc/wr-u32! mut 0 1414745409) (fc/wr-u16! mut 4 1) (fc/wr-u16! mut 6 0))
+                 0)
+               c0)
+             (progn
+               (fc/c-memcpy mut valid vlen)
+               (let ((m (fxand i 3)))
+                 (cond
+                   ((fx= m 0) (fc/wr-u8! mut 24 (fx+ 8 (fc/rng-rand-u32 rng 240))) vlen)
+                   ((fx= m 1) (fc/wr-u8! mut (fx- vlen 2) 192) (fc/wr-u8! mut (fx- vlen 1) 128) vlen)
+                   ((fx= m 2) (fc/wr-u8! mut vlen 0) (fx+ vlen 1))
+                   (t
+                    (let ((pos (fc/rng-rand-u32 rng vlen))
+                          (mask (fxshl 1 (fc/rng-rand-u32 rng 8))))
+                      (fc/wr-u8! mut pos (fxxor (fc/rd-u8 mut pos) mask))
+                      vlen))))))))
+      (amst-prep! app) (fc/c-am-amst-decode-val ctx mut cur outp)
+      (amst-prep! app) (fc/c-am-amst-decode-direct ctx mut cur desc 4 outp)
+      (fc/c-slot-inc 0)
+      (amst-fuzz-loop app ctx valid vlen desc mut outp rng (fx+ i 1)))))
+
+;; Test 4: malformed AMST fuzzing (640+ depth-bomb/mutated/random packets).
+(def- test-fuzz-malformed-amst () -> i64 (!io !ffi)
+  (let* ((app (fc/c-am-create 0))
+         (_ (req! (not (= app 0)) "amst app"))
+         (ctx (fc/c-app-ptr app 3))
+         (_ (fc/c-app-set app 8 0))
+         (_ (amst-prep! app))
+         (desc (fc/alloc-u8-list (list 0 0 5 3)))
+         (ndesc (fc/alloc-u8-list (list 0 0 0)))
+         (ep (fc/xalloc 4))
+         (s1 (fc/alloc-bytes-from-str "ok"))
+         (s2 (fc/alloc-u8-list (list 240 159 154 128)))
+         (elems (fc/xalloc 16))
+         (valid (fc/xalloc 256))
+         (vlenp (fc/xalloc 4))
+         (bomb (fc/xalloc 512))
+         (mut (fc/xalloc 512))
+         (outp (fc/xalloc 8))
+         (rng (fc/rng-new 2135587861 2654435769)))
+    (ffi-write-u64 elems 0 (fc/c-rt-mk-str ctx s1 2 ep))
+    (ffi-write-u64 elems 8 (fc/c-rt-mk-str ctx s2 4 ep))
+    (req! (fx= (fc/rd-i32 ep 0) 0) "mk_str")
+    (let ((vv (fc/c-rt-mk-vec ctx elems 2 ep)))
+      (req! (fx= (fc/rd-i32 ep 0) 0) "mk_vec")
+      (req! (fx= (fc/c-am-amst-encode ctx vv desc 4 valid 256 vlenp) 0) "encode"))
+    (let ((vlen (fc/rd-u32 vlenp 0)))
+      (amst-prep! app) (req! (fx= (fc/c-am-amst-decode-val ctx valid vlen outp) 0) "decode amstval")
+      (amst-prep! app) (req! (fx= (fc/c-am-amst-decode-direct ctx valid vlen desc 4 outp) 0) "decode direct")
+      (amst-trunc-loop app ctx valid outp 0 vlen)
+      (fc/wr-u32! bomb 0 1414745409) (fc/wr-u16! bomb 4 1) (fc/wr-u16! bomb 6 0)
+      (ffi-write-u64 bomb 8 (fc/c-am-schema-hash ndesc 3))
+      (fc/wr-u32! bomb 16 3) (fc/c-memcpy (fc/ptr-add bomb 20) ndesc 3)
+      (let ((blen (write-depth-bomb bomb 23 0)))
+        (amst-prep! app) (req! (fx< (fc/c-am-amst-decode-val ctx bomb blen outp) 0) "depth bomb"))
+      (fc/wr-u8! bomb 23 5) (fc/wr-u32! bomb 24 100005)
+      (amst-prep! app) (req! (fx< (fc/c-am-amst-decode-val ctx bomb 28 outp) 0) "count bomb")
+      (amst-fuzz-loop app ctx valid vlen desc mut outp rng 0))
+    (fc/rng-free rng) (fc/xfree outp) (fc/xfree mut) (fc/xfree bomb) (fc/xfree vlenp) (fc/xfree valid)
+    (fc/xfree elems) (fc/xfree s2) (fc/xfree s1) (fc/xfree ep) (fc/xfree ndesc) (fc/xfree desc)
+    (fc/c-am-destroy app)
+    (print "[PASS] 4. malformed AMST fuzzing (640+ depth-bomb/mutated/random packets)")
+    0))
+
+;; Check one valid UTF-8 byte sequence and expected codepoint count.
+(def- check-utf8-ok ((xs (list i64)) (want-cps i64)) -> i64 (!io !ffi)
+  (let* ((n (len xs))
+         (p (fc/alloc-u8-list xs)))
+    (req! (not (fx= (fc/c-am-utf8-valid p n) 0)) "valid UTF-8")
+    (req! (fx= (fc/c-am-utf8-cps p n) want-cps) "cps")
+    (fc/xfree p)
+    0))
+
+;; Check one invalid UTF-8 byte sequence against am_utf8_valid and am_amev_decode.
+(def- check-utf8-bad ((xs (list i64)) (ev int) (rec int) (hdr int) (out int)) -> i64 (!io !ffi)
+  (let* ((n (len xs))
+         (p (fc/alloc-u8-list xs)))
+    (req! (fx= (fc/c-am-utf8-valid p n) 0) "invalid UTF-8")
+    (ffi-memset rec 0 64)
+    (fc/wr-u8! rec 0 4) (fc/wr-u16! rec 2 n) (fc/wr-u32! rec 4 1) (fc/wr-u32! rec 8 1)
+    (ffi-write-ptr rec 56 p)
+    (let* ((h (fc/c-am-amev-wr-hdr ev 128 0 1 1 1))
+           (rr (fc/c-am-amev-wr-rec (fc/ptr-add ev h) (fx- 128 h) rec)))
+      (req! (and (fx> h 0) (fx> rr 0) (fx< (fc/c-am-amev-decode ev (fx+ h rr) hdr out 1) 0)) "AMEV bad UTF-8"))
+    (fc/xfree p)
+    0))
+
+;; Check all invalid UTF-8 sequences in a list.
+(def- check-utf8-bad-list ((xss (list (list i64))) (ev int) (rec int) (hdr int) (out int)) -> i64 (!io !ffi)
+  (if (null xss)
+    0
+    (progn
+      (check-utf8-bad (car xss) ev rec hdr out)
+      (check-utf8-bad-list (cdr xss) ev rec hdr out))))
+
+;; Test 5: UTF-8 / emoji / ZWJ / embedded NUL / surrogate / overlong edge cases.
+(def- test-utf8-emoji-surrogate-edges () -> i64 (!io !ffi)
+  (let ((ev (fc/xalloc 128))
+        (rec (fc/xalloc 64))
+        (hdr (fc/xalloc 16))
+        (out (fc/xalloc 64)))
+    (check-utf8-ok nil 0)
+    (check-utf8-ok (list 0) 1)
+    (check-utf8-ok (list 97 0 127) 3)
+    (check-utf8-ok (list 194 128 223 191) 2)
+    (check-utf8-ok (list 224 160 128 237 159 191 238 128 128 239 191 191) 4)
+    (check-utf8-ok (list 240 144 128 128 240 159 152 128 244 143 191 191) 3)
+    (check-utf8-ok (list 240 159 145 168 226 128 141 240 159 145 169 226 128 141
+                         240 159 145 167 226 128 141 240 159 145 166) 7)
+    (check-utf8-bad-list
+      (list (list 128) (list 191) (list 192 128) (list 193 191) (list 194) (list 194 65)
+            (list 224 128 128) (list 224 159 191) (list 224 160) (list 237 160 128)
+            (list 237 173 191) (list 237 174 128) (list 237 175 191) (list 237 176 128)
+            (list 237 191 191) (list 237 160 189 237 184 128) (list 240 128 128 128)
+            (list 240 143 191 191) (list 240 159 152) (list 244 144 128 128)
+            (list 245 128 128 128) (list 248 136 128 128 128) (list 254) (list 255)
+            (list 97 237 160 128 122) (list 97 0 192 128))
+      ev rec hdr out)
+    (fc/xfree out) (fc/xfree hdr) (fc/xfree rec) (fc/xfree ev)
+    (print "[PASS] 5. UTF-8 / emoji / ZWJ / embedded NUL / surrogate / overlong edge cases")
+    0))
+
+;; Write AM_BP_PRESENT_STACK with depth entries from parallel buffers/title-list.
+(def- write-present-entries ((w int) (sids int) (rids int) (kinds int) (titles (vec str)) (i i64) (d i64)) -> i64 (!io !ffi)
+  (if (fx>= i d)
+    0
+    (let* ((ts (at titles i))
+           (tl (len ts))
+           (tp (fc/alloc-bytes-from-str ts)))
+      (fc/c-am-pw-present-entry w (fc/rd-u32 sids (fx* i 4)) (fc/rd-u32 rids (fx* i 4)) (fc/rd-u8 kinds i) tp tl)
+      (fc/xfree tp)
+      (write-present-entries w sids rids kinds titles (fx+ i 1) d))))
+
+;; Sum title byte lengths for 0..depth-1.
+(def- sum-title-lens ((titles (vec str)) (i i64) (d i64) (acc i64)) -> i64
+  (if (fx>= i d) acc (sum-title-lens titles (fx+ i 1) d (fx+ acc (len (at titles i))))))
+
+;; Emit a full AM_BP_PRESENT_STACK op.
+(def- pw-write-present! ((w int) (depth i64) (sids int) (rids int) (kinds int) (titles (vec str))) -> i64 (!io !ffi)
+  (progn
+    (fc/c-am-pw-present-begin w depth (sum-title-lens titles 0 depth 0))
+    (write-present-entries w sids rids kinds titles 0 depth)))
+
+;; Push new modals cur..tgt-1 onto AmPw w and return updated next-id.
+(def- stress-push-modals ((w int) (mroots int) (mtfs int) (sids int) (mkinds int)
+                          (titles (vec str)) (d i64) (tgt i64) (nid i64)) -> i64 (!io !ffi)
+  (if (fx>= d tgt)
+    nid
+    (let* ((mr nid)
+           (mt (fx+ nid 1))
+           (ts (at titles d))
+           (tl (len ts))
+           (tp (fc/alloc-bytes-from-str ts)))
+      (fc/wr-u32! mroots (fx* d 4) mr)
+      (fc/wr-u32! mtfs (fx* d 4) mt)
+      (fc/wr-u32! sids (fx* d 4) (fx+ 1000 d))
+      (fc/wr-u8! mkinds d (fx+ 1 (mod d 3)))
+      (fc/c-am-pw-create w mr 1) (fc/c-am-pw-create w mt 6)
+      (fc/c-am-pw-insert-child w mr mt 0)
+      (fc/c-am-pw-set-i32 w mt 16 (fx+ 600 d))
+      (fc/c-am-pw-set-i32 w mt 13 1)
+      (fc/c-am-pw-set-str w mt 100 tp tl)
+      (fc/c-am-pw-frame w mr 0 0 5120 1600)
+      (fc/c-am-pw-frame w mt 0 0 5120 480)
+      (fc/xfree tp)
+      (stress-push-modals w mroots mtfs sids mkinds titles (fx+ d 1) tgt (fx+ nid 2)))))
+
+;; Pop and destroy modals tgt..cur-1 in AmPw w.
+(def- stress-pop-modals ((w int) (mroots int) (mtfs int) (d i64) (cur i64)) -> i64 !ffi
+  (if (fx>= d cur)
+    0
+    (let ((mr (fc/rd-u32 mroots (fx* d 4)))
+          (mt (fc/rd-u32 mtfs (fx* d 4))))
+      (fc/c-am-pw-remove-child w mr mt)
+      (fc/c-am-pw-destroy w mt)
+      (fc/c-am-pw-destroy w mr)
+      (stress-pop-modals w mroots mtfs (fx+ d 1) cur))))
+
+;; Run the 5 depth steps inside one stress cycle and return updated next-id.
+(def- stress-steps-loop ((host int) (w int) (pbuf int) (mlist i64) (mtf i64) (epoch i64)
+                         (mroots int) (mtfs int) (sids int) (mkinds int) (titles (vec str))
+                         (rev-s int) (txt-s int) (s i64) (cur i64) (nid i64)) -> i64 (!io !ffi)
+  (if (fx>= s 5)
+    nid
+    (let* ((dseq (vec 1 4 8 3 0))
+           (tgt (at dseq s))
+           (seq (fx+ s 2)))
+      (fc/c-am-pw-begin w pbuf 65536 0)
+      (let* ((nnid
+              (if (fx> tgt cur)
+                (let ((n2 (stress-push-modals w mroots mtfs sids mkinds titles cur tgt nid)))
+                  (pw-write-present! w tgt sids mroots mkinds titles)
+                  n2)
+                (progn
+                  (pw-write-present! w tgt sids mroots mkinds titles)
+                  (stress-pop-modals w mroots mtfs tgt cur)
+                  nid)))
+             (first (fx* (fx+ s 1) 30000))
+             (orig (fx* first 640)))
+        (fc/c-am-pw-list-window w mlist 10 200000 first (fx+ first 4) 640 128000000 orig orig (fx+ s 1) (fx+ s 1))
+        (if (fx= (fxand s 1) 0)
+          (progn
+            (fc/c-am-pw-set-i32 w mtf 13 (fx+ (fx* s 2) 3))
+            (fc/c-am-pw-set-str w mtf 100 rev-s 14))
+          (progn
+            (fc/c-am-pw-set-str w mtf 100 txt-s 16)
+            (fc/c-am-pw-set-i32 w mtf 13 (fx+ (fx* s 2) 3))))
+        (fc/c-am-pw-finish w 0 epoch seq)
+        (let ((r (apply-patch-raw host pbuf (fc/rd-u32 w 12))))
+          (req! (and (fx= (fc/rd-u8 w 21) 0) (fx= (car r) 0) (fx= (cdr r) 0)
+                     (fx= (c-ios-live host) (fx+ 7 (fx* tgt 2))))
+                "stress step"))
+        (stress-steps-loop host w pbuf mlist mtf epoch mroots mtfs sids mkinds titles rev-s txt-s (fx+ s 1) tgt nnid)))))
+
+;; Run all 4 cycles of nested PRESENT_STACK + LAZY_LIST + TEXT_FIELD stress.
+(def- stress-cycles-loop ((host int) (w int) (pbuf int) (mroots int) (mtfs int) (sids int) (mkinds int)
+                          (titles (vec str)) (main-s int) (rev-s int) (txt-s int) (cyc i64) (nid i64)) -> i64 (!io !ffi)
+  (if (fx>= cyc 4)
+    0
+    (let* ((epoch (fx+ cyc 1))
+           (root nid) (mlist (fx+ nid 1)) (mtf (fx+ nid 2))
+           (r0 (fx+ nid 3)) (r1 (fx+ nid 4)) (r2 (fx+ nid 5)) (r3 (fx+ nid 6)))
+      (fc/c-am-pw-begin w pbuf 65536 0)
+      (fc/c-am-pw-create w root 1) (fc/c-am-pw-create w mlist 9) (fc/c-am-pw-create w mtf 6)
+      (fc/c-am-pw-create w r0 4) (fc/c-am-pw-create w r1 4) (fc/c-am-pw-create w r2 4) (fc/c-am-pw-create w r3 4)
+      (fc/c-am-pw-set-root w root) (pw-write-present! w 0 sids mroots mkinds titles)
+      (fc/c-am-pw-insert-child w root mlist 0) (fc/c-am-pw-insert-child w root mtf 1)
+      (fc/c-am-pw-insert-child w mlist r0 0) (fc/c-am-pw-insert-child w mlist r1 1)
+      (fc/c-am-pw-insert-child w mlist r2 2) (fc/c-am-pw-insert-child w mlist r3 3)
+      (fc/c-am-pw-set-i32 w mtf 16 500) (fc/c-am-pw-set-i32 w mtf 13 1) (fc/c-am-pw-set-str w mtf 100 main-s 9)
+      (fc/c-am-pw-frame w root 0 0 5120 3040) (fc/c-am-pw-frame w mlist 0 0 5120 2560)
+      (fc/c-am-pw-frame w mtf 0 2560 5120 480)
+      (fc/c-am-pw-frame w r0 0 0 5120 640) (fc/c-am-pw-frame w r1 0 640 5120 640)
+      (fc/c-am-pw-frame w r2 0 1280 5120 640) (fc/c-am-pw-frame w r3 0 1920 5120 640)
+      (fc/c-am-pw-list-window w mlist 10 200000 0 4 640 128000000 0 0 0 0)
+      (fc/c-am-pw-finish w 1 epoch 1)
+      (let ((r (apply-patch-raw host pbuf (fc/rd-u32 w 12))))
+        (req! (and (fx= (fc/rd-u8 w 21) 0) (fx= (car r) 0) (fx= (cdr r) 0) (fx= (c-ios-live host) 7)) "stress boot"))
+      (let ((nnid (stress-steps-loop host w pbuf mlist mtf epoch mroots mtfs sids mkinds titles rev-s txt-s 0 0 (fx+ nid 7))))
+        (req! (fx= (c-ios-live host) 7) "all 8 modals destroyed")
+        (stress-cycles-loop host w pbuf mroots mtfs sids mkinds titles main-s rev-s txt-s (fx+ cyc 1) nnid)))))
+
+;; Test 6: nested PRESENT_STACK (depth 0..8) + LAZY_LIST deep rebase + TEXT_FIELD stress.
+(def- test-nested-present-lazy-textfield-stress () -> i64 (!io !ffi)
+  (let* ((mock (fc/c-malloc (c-mock-sizeof)))
+         (_ (req! (not (= mock 0)) "mock"))
+         (_ (c-mock-init mock))
+         (host (c-ios-create 0 mock))
+         (_ (req! (not (= host 0)) "host"))
+         (pbuf (fc/xalloc 65536))
+         (w (fc/xalloc 24))
+         (mroots (fc/xalloc 32)) (mtfs (fc/xalloc 32)) (sids (fc/xalloc 32)) (mkinds (fc/xalloc 8))
+         (main-s (fc/alloc-u8-list (list 109 97 105 110 45 240 159 154 128)))
+         (rev-s (fc/alloc-u8-list (list 114 101 118 45 102 105 114 115 116 45 240 159 142 137)))
+         (txt-s (fc/alloc-u8-list (list 116 120 116 45 102 105 114 115 116 45 230 151 165 230 156 172)))
+         (t1-p (fc/alloc-u8-list (list 83 104 101 101 116 49 45 240 159 148 165)))
+         (t7-p (fc/alloc-u8-list (list 83 104 101 101 116 55 45 230 176 180)))
+         (titles (vec "Nav0" (ffi-read-str t1-p 11) "Alert2" "Nav3" "Sheet4" "Alert5" "Nav6" (ffi-read-str t7-p 10))))
+    (fc/xfree t7-p) (fc/xfree t1-p)
+    (stress-cycles-loop host w pbuf mroots mtfs sids mkinds titles main-s rev-s txt-s 0 100)
+    (fc/xfree txt-s) (fc/xfree rev-s) (fc/xfree main-s)
+    (fc/xfree mkinds) (fc/xfree sids) (fc/xfree mtfs) (fc/xfree mroots) (fc/xfree w) (fc/xfree pbuf)
+    (c-ios-destroy host) (fc/c-free mock)
+    (print "[PASS] 6. nested PRESENT_STACK (depth 0..8) + LAZY_LIST deep rebase + TEXT_FIELD stress")
+    0))
+
+;; CLI entrypoint: test_adversarial_fuzz COUNTER.ambc PULSE_FEED.ambc.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv))
+         (ac (len av)))
+    (fc/test-reset-counts!)
+    (req! (fx= ac 3) "usage: test_adversarial_fuzz COUNTER.ambc PULSE_FEED.ambc")
+    (let* ((cp (fc/slurp-file-bytes (nth 1 av)))
+           (pp (fc/slurp-file-bytes (nth 2 av)))
+           (counter (car cp)) (cl (cdr cp))
+           (pulse (car pp)) (pl (cdr pp)))
+      (test-writers-decoders-tiers-and-rollover counter cl)
+      (test-fuzz-malformed-ambc counter cl pulse pl)
+      (test-fuzz-malformed-ambp)
+      (test-fuzz-malformed-amev counter cl)
+      (test-fuzz-malformed-amst)
+      (test-utf8-emoji-surrogate-edges)
+      (test-nested-present-lazy-textfield-stress)
+      (fc/xfree pulse) (fc/xfree counter)
+      (print (cat "[PASS] AlienTouch C11 adversarial fuzz suite: " (str (fc/test-checks)) " checks, 0 failures"))
+      0)))
