@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; M11: Elastic Giant-TBE (ETBE_*) adversarial regression suite for the in-process GPU FFI runtime.
 ;;;
-;;; Builds libalien_ml_rt.so and tests/ml/m11_etbe_adversarial_harness.c with strict C11 flags
+;;; Builds libalien_ml_rt.so and Pure-Alien tests/ml/m11_etbe_adversarial_cabi_test.aln with strict C11 flags
 ;;; (-Wall -Wextra -Werror -Wshadow), then on a live CUDA GPU runs:
 ;;;   1. hostile ETBE RPC probes (size overflows, shard-map wrap and misalignment, hostile dirty rows,
 ;;;      out-of-shard recovery windows, forged delta files, traversal, stale handles, malformed P2P),
@@ -86,21 +86,70 @@
       ((null w) "")
       (t w))))
 
-;; Builds the runtime library under lib-dir and links the harness against it with extra flags.
-(def- build-pair! ((cc str) (tag str) (extra (list str)) (lib-dir str) (h-bin str)) -> bool (!io !exec)
-  (and (run-step! (cat tag " freestanding rt_lib leaves")
-                  (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" lib-dir)
-                  nil nil)
-       (run-step! (cat tag " libalien_ml_rt.so")
-                  (append (cons cc extra) (append (c-flags) (append (lib-srcs)
-                          (list (cat lib-dir "/rt_dlpack_leaves.o") (cat lib-dir "/rt_dw_stream_leaves.o")
-                                "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm"))))
-                  nil nil)
-       (run-step! (cat tag " m11_etbe_adversarial_harness")
-                  (append (cons cc extra) (append (c-flags)
-                          (list "tests/ml/m11_etbe_adversarial_harness.c" (cat "-L" lib-dir) (cat "-Wl,-rpath," lib-dir)
-                                "-lalien_ml_rt" "-o" h-bin "-pthread" "-ldl" "-lm")))
-                  nil nil)))
+;; Minimal C shim: 2-thread pthread launcher executing caller-supplied command arrays (with safe pthread_create cleanup).
+(def- etbe-shim-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <pthread.h>"
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include \"rt_ffi_api.h\""
+      "typedef struct { RtFfiState *ctx; const char *const *cmds; int iters; int errs; } EtbeCmdW;"
+      "static int etbe_ok_cmd(RtFfiState *ctx, const char *cmd) {"
+      "  char r[256]; r[0] = '\\0'; int64_t n = alien_ml_ffi_exec_cmd(ctx, cmd, strlen(cmd), r, sizeof(r));"
+      "  return (n > 0 && strncmp(r, \"OK 1\", 4) == 0) ? 1 : 0;"
+      "}"
+      "static void *etbe_cmd_fn(void *arg) {"
+      "  EtbeCmdW *w = (EtbeCmdW *)arg;"
+      "  for (int i = 0; i < w->iters; ++i) {"
+      "    if (!etbe_ok_cmd(w->ctx, w->cmds[0])) w->errs++;"
+      "    if (!etbe_ok_cmd(w->ctx, w->cmds[1])) w->errs++;"
+      "    if (!etbe_ok_cmd(w->ctx, w->cmds[2])) w->errs++;"
+      "    if ((i % 3) == 2 && !etbe_ok_cmd(w->ctx, w->cmds[3])) w->errs++;"
+      "  }"
+      "  return NULL;"
+      "}"
+      "int32_t etbe_run_cmd_threads(RtFfiState *c0, const char *const *cmds0, RtFfiState *c1, const char *const *cmds1, int32_t iters) {"
+      "  EtbeCmdW ta[2] = { {c0, cmds0, (int)iters, 0}, {c1, cmds1, (int)iters, 0} }; pthread_t th[2];"
+      "  int started = 0, launch_err = 0;"
+      "  for (int k = 0; k < 2; ++k) {"
+      "    if (pthread_create(&th[k], NULL, etbe_cmd_fn, &ta[k]) != 0) { launch_err = 1; break; }"
+      "    started++;"
+      "  }"
+      "  int errs = launch_err;"
+      "  for (int k = 0; k < started; ++k) { pthread_join(th[k], NULL); errs += ta[k].errs; }"
+      "  return (int32_t)errs;"
+      "}")
+    "\n"))
+
+;; Builds the runtime library under lib-dir and links Pure-Alien m11_etbe_adversarial_cabi_test.aln + shim against it.
+(def- build-pair! ((cc str) (tag str) (extra (list str)) (lib-dir str) (h-bin str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
+         (shim-c (cat lib-dir "/etbe_shim.c"))
+         (shim-o (cat lib-dir "/etbe_shim.o"))
+         (cabi-o (cat lib-dir "/etbe_cabi.o"))
+         (_ws (write-file shim-c (etbe-shim-src))))
+    (and (run-step! (cat tag " freestanding rt_lib leaves")
+                    (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" lib-dir)
+                    nil nil)
+         (run-step! (cat tag " libalien_ml_rt.so")
+                    (append (cons cc extra) (append (c-flags) (append (lib-srcs)
+                            (list (cat lib-dir "/rt_dlpack_leaves.o") (cat lib-dir "/rt_dw_stream_leaves.o")
+                                  "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm"))))
+                    nil nil)
+         (run-step! (cat tag " compile m11_etbe_adversarial_cabi_test.aln")
+                    (list alien "-O2" "--lib-dir" "lib" "--file"
+                          "tests/ml/m11_etbe_adversarial_cabi_test.aln" "--out-obj" cabi-o)
+                    nil nil)
+         (run-step! (cat tag " etbe_shim.c")
+                    (append (cons cc extra) (append (c-flags) (list "-Iext/ml" "-c" shim-c "-o" shim-o)))
+                    nil nil)
+         (run-step! (cat tag " link m11_etbe_adversarial_cabi_test")
+                    (append (cons cc extra)
+                            (list cabi-o shim-o (cat "-L" lib-dir) (cat "-Wl,-rpath," lib-dir)
+                                  "-lalien_ml_rt" "-o" h-bin "-pthread" "-ldl" "-lm"))
+                    nil nil))))
 
 ;; Runs the three harness modes on one build; returns t when all pass.
 (def- run-modes! ((tag str) (h-bin str) (work str) (env (list (pair str str))) (modes (list str))) -> bool (!io !exec)
@@ -140,6 +189,17 @@
                                   (list "--tsan" "--multictx")))))
       (and a-ok t-ok))))
 
+;; Runs Valgrind Memcheck on the compiled Pure-Alien harness when valgrind is installed ([SKIP] if absent).
+(def- run-valgrind! ((h-bin str) (work str)) -> bool (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg)
+      (progn (print "[SKIP] valgrind m11_etbe_adversarial_cabi: valgrind not found") t)
+      (run-step! "valgrind Memcheck m11_etbe_adversarial_cabi (--hostile)"
+                 (list vg "--error-exitcode=99" "--leak-check=full"
+                       "--errors-for-leak-kinds=definite,indirect"
+                       h-bin "--hostile" work)
+                 nil nil))))
+
 ;; Suite entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (not (has-gpu-p))
@@ -154,12 +214,13 @@
            (h-bin (sh/path-join rdir "harness"))
            (rel-ok (and (build-pair! cc "gcc -O2 -Wshadow" (list "-O2") rdir h-bin)
                         (run-modes! "release" h-bin work nil (list "--hostile" "--multictx" "--tsan"))))
+           (vg-ok (and rel-ok (run-valgrind! h-bin work)))
            (csan (find-csan))
            (cs-ok (if (fx= (len csan) 0)
                     (progn (print "[SKIP] compute-sanitizer: not found (set CUDA_HOME)") t)
                     (and rel-ok (run-csan! csan h-bin work (list "memcheck" "racecheck" "synccheck")))))
            (san-ok (run-sanitizers! (find-san-cc (san-cands) tmp) tmp work)))
       (sh/rm-rf tmp)
-      (check! "one or more ETBE adversarial gates failed" (and rel-ok cs-ok san-ok))
+      (check! "one or more ETBE adversarial gates failed" (and rel-ok vg-ok cs-ok san-ok))
       (print "M11_ETBE_ADVERSARIAL_PASSED")
       0)))

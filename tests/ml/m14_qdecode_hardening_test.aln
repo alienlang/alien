@@ -3,7 +3,7 @@
 ;;; 1. C harnesses under ASan + UBSan with FP traps ([SKIP] without a sanitizer-capable C compiler):
 ;;;    tests/ml/m14_qdecode_hardening_test.c (fp16 scales that round to zero or overflow, quiet and
 ;;;    signaling NaN rows, rt_qd_rne saturation, extents near INT64_MAX) and
-;;;    tests/ml/m14_qdecode_ffi_leak_test.c (the QGEMM scratch belongs to the session, not an exiting thread).
+;;;    tests/ml/m14_qdecode_ffi_leak_cabi_test.aln (the QGEMM scratch belongs to the session, not an exiting thread).
 ;;; 2. Hostile GGUF headers: an array count, a string length and a tensor offset that would wrap a 61-bit
 ;;;    fixnum sum, u64 fields at or above 2^60, an array byte count beyond the fixnums, and a 2^30 alignment
 ;;;    all fail with "gguf:" errors; 50,000 seeded mutations of a valid file either parse with every tensor
@@ -39,13 +39,22 @@
 ;; Section 1: C harnesses
 ;; ---------------------------------------------------------------------------
 
-;; t when cc builds and runs a trivial ASan + UBSan program.
+;; Resolves a candidate compiler name or path to an executable path, or nil if absent/non-executable.
+(def- resolve-cc ((cand (? str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((or (null cand) (equal cand "")) nil)
+    ((sh/exec-p cand) cand)
+    (t (sh/which cand))))
+
+;; t when cc is executable and builds and runs a trivial ASan + UBSan program.
 (def- san-works-p ((cc str) (dir str)) -> bool (!fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join dir "san_probe.c"))
-         (out (sh/path-join dir "san_probe"))
-         (_w (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" out) "")))
-    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
+  (if (null (resolve-cc cc))
+    nil
+    (let* ((src (sh/path-join dir "san_probe.c"))
+           (out (sh/path-join dir "san_probe"))
+           (_w (write-file src "int main(void) { return 0; }\n"))
+           (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" out) "")))
+      (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0)))))
 
 ;; The non-empty compiler paths among xs.
 (def- present ((xs (list (? str))) (acc (list str))) -> (list str)
@@ -77,25 +86,92 @@
     (check (cat bin " (exit " (str (at r 0)) "): " (at r 1) (at r 2))
            (and (fx= (at r 0) 0) (strx/contains (at r 1) marker)))))
 
-;; Section 1 driver: builds both harnesses in parallel, then runs them.
+;; Minimal C shim: compiles alien_ml_rt_lib.c in and runs one RPC on a short-lived pthread for LeakSanitizer.
+(def- ffi-leak-shim-src () -> str
+  (string-join
+    (list
+      "#include \"alien_ml_rt_lib.c\""
+      "#include <pthread.h>"
+      "typedef struct { RtFfiState *h; const char *cmd; char *out; uint64_t cap; int32_t rc; } QdRpcJob;"
+      "static void *qd_run_rpc(void *arg) {"
+      "  QdRpcJob *j = (QdRpcJob *)arg; uint64_t n = 0;"
+      "  j->rc = alien_ml_ffi_rpc(j->h, j->cmd, strlen(j->cmd), j->out, j->cap - 1, &n);"
+      "  j->out[n < j->cap ? n : j->cap - 1] = '\\0'; return NULL;"
+      "}"
+      "int32_t qd_rpc_on_worker_thread(RtFfiState *h, const char *cmd, char *out, uint64_t cap) {"
+      "  if (!h || !cmd || !out || cap < 2) return RT_FFI_E_INVAL;"
+      "  out[0] = '\\0'; QdRpcJob j = {h, cmd, out, cap, -99}; pthread_t th;"
+      "  if (pthread_create(&th, NULL, qd_run_rpc, &j) != 0) return -99;"
+      "  pthread_join(th, NULL); return j.rc;"
+      "}")
+    "\n"))
+
+;; Plain non-ASan build + Valgrind Memcheck for m14_qdecode_ffi_leak_cabi_test.aln (independent of ASan availability).
+(def- run-ffi-leak-valgrind! ((plain-cc str) (dir str) (shim-c str) (cabi-o str) (leaves (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((shim-vg-o (sh/path-join dir "qd_ffi_leak_shim_vg.o"))
+         (fb-vg (sh/path-join dir "qd_ffi_leak_vg"))
+         (cb-vg (sh/exec-cmd (list plain-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                                   "-Iext/ml" "-c" shim-c "-o" shim-vg-o) ""))
+         (_cvg (check (cat "build qd_ffi_leak shim (plain/valgrind): " (at cb-vg 2)) (fx= (at cb-vg 0) 0)))
+         (lk-vg (sh/exec-cmd (append (list plain-cc "-O1" "-g" cabi-o shim-vg-o)
+                                     (append leaves (list "-o" fb-vg "-pthread" "-ldl" "-lm"))) ""))
+         (_lvg (check (cat "link qd_ffi_leak (plain/valgrind): " (at lk-vg 2)) (fx= (at lk-vg 0) 0)))
+         (rp (sh/exec-cmd (list fb-vg) ""))
+         (_rp (check (cat "plain qd_ffi_leak failed (rc=" (str (at rp 0)) "): " (at rp 1) (at rp 2))
+                     (and (fx= (at rp 0) 0) (strx/contains (at rp 1) "M14_QD_FFI_LEAK_OK"))))
+         (vg (sh/which "valgrind")))
+    (if (null vg)
+      (progn (print "[SKIP] valgrind m14_qdecode_ffi_leak_cabi_test: valgrind not found") t)
+      (let ((rv (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full"
+                                   "--errors-for-leak-kinds=definite,indirect" fb-vg) "")))
+        (check (cat "valgrind m14_qdecode_ffi_leak_cabi_test failed (rc=" (str (at rv 0)) "): " (at rv 2))
+               (and (fx= (at rv 0) 0) (strx/contains (at rv 1) "M14_QD_FFI_LEAK_OK")))
+        (print "[PASS] valgrind Memcheck m14_qdecode_ffi_leak_cabi_test: 0 errors, 0 definite/indirect leaks")
+        t))))
+
+;; Section 1 driver: selects plain C11 compiler independently of ALIEN_ML_SAN_CC, runs plain + Valgrind Memcheck, then runs ASan+UBSan when available.
 (def- c-harnesses! ((dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let ((cc (first-san-cc (present (list (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang") (sh/which "gcc")) nil) dir)))
-    (if (equal cc "")
-      (let ((_p (print "[SKIP] m14 qdecode C harnesses: no C compiler with ASan + UBSan (ALIEN_ML_SAN_CC, clang, gcc)"))) t)
-      (let* ((hb (sh/path-join dir "qd_harden"))
-             (fb (sh/path-join dir "qd_ffi_leak"))
+  (let* ((plain-ccs (present (list (resolve-cc (sh/getenv "ALIEN_ML_CC"))
+                                   (sh/which "cc") (sh/which "clang") (sh/which "gcc")) nil))
+         (san-ccs (present (list (sh/getenv "ALIEN_ML_SAN_CC") (sh/which "clang") (sh/which "gcc")) nil))
+         (san-cc (first-san-cc san-ccs dir))
+         (plain-cc (if (null plain-ccs) san-cc (car plain-ccs))))
+    (if (equal plain-cc "")
+      (progn (print "[SKIP] m14 qdecode C/Valgrind harnesses: no C11 compiler found (ALIEN_ML_CC, cc, clang, gcc)") t)
+      (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
              (lr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" dir) ""))
              (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
-             (leaves (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o"))))
-        (builds-ok (sh/run-parallel 2 (list (harness-job cc "address,undefined,float-cast-overflow"
-                                                         "tests/ml/m14_qdecode_hardening_test.c" nil hb)
-                                            (harness-job cc "address,undefined" "tests/ml/m14_qdecode_ffi_leak_test.c" leaves fb))))
-        (run-harness! hb "M14_QD_HARDEN_C_OK")
-        (run-harness! fb "M14_QD_FFI_LEAK_OK")
-        (print (cat "[PASS] C harnesses (" (sh/basename cc) ", ASan + UBSan + FP traps): zero / infinite fp16 scales, "
-                    "NaN rows, rne saturation, INT64_MAX extents, session-owned QGEMM scratch (LeakSanitizer)"))
-        t))))
+             (leaves (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o")))
+             (shim-c (sh/path-join dir "qd_ffi_leak_shim.c"))
+             (cabi-o (sh/path-join dir "m14_qdecode_ffi_leak_cabi.o"))
+             (_ws (write-file shim-c (ffi-leak-shim-src)))
+             (ro (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
+                                    "tests/ml/m14_qdecode_ffi_leak_cabi_test.aln" "--out-obj" cabi-o) ""))
+             (_co (check (cat "build m14_qdecode_ffi_leak_cabi_test.aln: " (at ro 1) (at ro 2)) (fx= (at ro 0) 0))))
+        (run-ffi-leak-valgrind! plain-cc dir shim-c cabi-o leaves)
+        (if (equal san-cc "")
+          (progn
+            (print "[SKIP] m14 qdecode ASan+UBSan C harnesses: no C compiler with ASan + UBSan (ALIEN_ML_SAN_CC, clang, gcc)")
+            t)
+          (let* ((hb (sh/path-join dir "qd_harden"))
+                 (shim-o (sh/path-join dir "qd_ffi_leak_shim.o"))
+                 (fb (sh/path-join dir "qd_ffi_leak")))
+            (builds-ok (sh/run-parallel 2
+                         (list (harness-job san-cc "address,undefined,float-cast-overflow"
+                                            "tests/ml/m14_qdecode_hardening_test.c" nil hb)
+                               (vec shim-c (list san-cc "-std=c11" "-O1" "-g" "-march=native" "-Wall" "-Wextra" "-Werror"
+                                                 "-Iext/ml" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                                                 "-c" shim-c "-o" shim-o) nil nil 1800))))
+            (let ((lk (sh/exec-cmd (append (list san-cc "-O1" "-g" "-fsanitize=address,undefined"
+                                                 "-fno-sanitize-recover=all" cabi-o shim-o)
+                                           (append leaves (list "-o" fb "-pthread" "-ldl" "-lm"))) "")))
+              (check (cat "link qd_ffi_leak: " (at lk 2)) (fx= (at lk 0) 0)))
+            (run-harness! hb "M14_QD_HARDEN_C_OK")
+            (run-harness! fb "M14_QD_FFI_LEAK_OK")
+            (print (cat "[PASS] C harnesses (" (sh/basename san-cc) ", ASan + UBSan + FP traps): zero / infinite fp16 scales, "
+                        "NaN rows, rne saturation, INT64_MAX extents, session-owned QGEMM scratch (LeakSanitizer)"))
+            t))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 2: hostile GGUF headers
