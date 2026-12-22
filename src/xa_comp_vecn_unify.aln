@@ -2611,13 +2611,21 @@
 (def- xa-air-r10-has-i64-p (ps) -> bool
   (and (pairp ps) (or (equal (str (xa-air-v-param-type (car ps))) "i64") (xa-air-r10-has-i64-p (cdr ps)))))
 
-;; True when any `loop-header` block in `blks[b..nb)` carries an unboxed `"i64"` parameter.
-(def- xa-air-r10-has-i64-lh-p ((blks vec) (b i64) (nb i64)) -> bool
+;; Count unboxed `"i64"` parameters in parameter list `ps`.
+(def- xa-air-r10-cnt-i64-p (ps (acc i64)) -> i64
+  (if (null ps) acc (xa-air-r10-cnt-i64-p (cdr ps) (if (equal (str (xa-air-v-param-type (car ps))) "i64") (fx+ acc 1) acc))))
+
+;; True when any `loop-header` block in `blks[b..nb)` carries at least `min-k` unboxed `"i64"` parameters.
+(def xa-air-r10-has-i64-lh-min-p ((blks vec) (b i64) (nb i64) (min-k i64)) -> bool
   (and (fx< b nb)
        (let ((blk (vec-ref blks b)))
          (or (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
-                  (xa-air-r10-has-i64-p (xa-air-blk-params blk)))
-             (xa-air-r10-has-i64-lh-p blks (fx+ b 1) nb)))))
+                  (fx>= (xa-air-r10-cnt-i64-p (xa-air-blk-params blk) 0) min-k))
+             (xa-air-r10-has-i64-lh-min-p blks (fx+ b 1) nb min-k)))))
+
+;; True when any `loop-header` block in `blks[b..nb)` carries an unboxed `"i64"` parameter.
+(def xa-air-r10-has-i64-lh-p ((blks vec) (b i64) (nb i64)) -> bool
+  (xa-air-r10-has-i64-lh-min-p blks b nb 1))
 
 ;; True when `iv[i..n)` contains an `l.or` or `l.sar` instruction (zero-alloc pre-gate for post-`uiv2` `dom-span-bce`).
 (def- xa-air-r10-iv-or-sar-p ((iv vec) (i i64) (n i64)) -> bool

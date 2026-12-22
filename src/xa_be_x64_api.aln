@@ -1503,10 +1503,8 @@
                      (and (not se-jmp) (xa-be-x64-fr-frameless-p fr)))
                (cons ir-pk (cdr fx-res))
                (xa-be-x64-share-epilogues ir-pk (cdr fx-res) se-jmp)))
-         (dws (xa-dws-x64-finish-fn (car se) dbg-m fn-lbl air-l-fn loc-map vmap fr
-                (not (eq ir-rcs ir-peep))
-                (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead)))
-                (cdr se))))
+         (dws (xa-dws-x64-finish-fn (car se) dbg-m fn-lbl air-l-fn loc-map vmap fr (not (eq ir-rcs ir-peep))
+                (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead))) (cdr se))))
     (if (or isr-p leaf-cabi-p has-eh) dws (cons (xa-be-x64-rbp-to-rsp-disp8 (car dws) fr) (cdr dws)))))
 
 ;; Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
@@ -2994,7 +2992,7 @@
            (xa-append-fast (list (list 11 iv 2) (list 22 iv end) (list 5 cc lp-l) (list 0 rem-l) (list 11 end 1))
              (xa-append-fast zgc
                (xa-append-fast
-                 (list (list 22 iv end) (list 5 inv-cc ex-l) (list 7 hdr) (list 0 ovf-l) (list 11 end 1) (list 7 bs-l)
-                       (list 0 b0-l) (list 11 end 1) (list 7 bs-l) (list 0 b1-l) (list 11 end 1) (list 11 iv 1)
-                       (list 7 bs-l) (list 0 bs-l)) (xa-append-fast zgc (list (list 7 hdr))))))))
+                 (list (list 22 iv end) (list 5 inv-cc ex-l) (list 7 hdr) (list 0 ovf-l) (list 11 end 1) (list 7 bs-l) (list 0 b0-l)
+                       (list 11 end 1) (list 7 bs-l) (list 0 b1-l) (list 11 end 1) (list 11 iv 1) (list 7 bs-l) (list 0 bs-l))
+                 (xa-append-fast zgc (list (list 7 hdr))))))))
     (xa-append-fast seed-seq (xa-append-fast (list '(51) (list 0 lp-l)) (xa-append-fast lane0 (xa-append-fast lane1 tail-seq))))))

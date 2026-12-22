@@ -1479,23 +1479,24 @@
 (def xa-air-r3ip-blks-ok ((blocks vec) (b i64) (nb i64) vt blkidx (ni i64)) -> i64
   (xa-air-r3ip-blks-ok-ex blocks b nb vt blkidx ni "" nil nil))
 
-;; Collect `__pwf` inlining candidates (`hot-p = nil`: `nb <= 24`; `hot-p = t`: native `24 < nb <= 36`; `hot-p = 'big`: single-caller loop `36 < nb <= 128`).
+;; Collect `__pwf` inlining candidates (`hot-p = nil`: `nb <= 24`; `hot-p = t`: native `24 < nb <= 36`; `hot-p = 'big`: single-caller loop).
 (def xa-air-r3ip-cands (fns ptw-m bad-m cnts hot-p acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (big-p (eq hot-p 'big))
+           (st (if big-p (get cnts nm) nil)) (one1 (and big-p (pairp st) (fx= (car st) 1) (fx<= (cdr st) 2)))
            (ok0 (and (has ptw-m nm) (not (has bad-m nm)) (xa-air-opt-licm-tag-p at "loop-opt")
                      (not (xa-air-v-has-attr-p at "opt-size")) (not (xa-air-v-has-attr-p at "wproof-body"))
                      (not (xa-air-v-has-attr-p at "acr-preempt")) (not (xa-air-v-has-attr-p at "ffi-export"))
                      (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn)) (fx= (xa-list-len (xa-air-fn-rets fn)) 1) (fx>= nb 1)
                      (cond (big-p
-                            (and (not (xa-air-v-has-attr-p at "tgt-wasm")) (fx> nb 36) (fx<= nb 128)
-                                 (let ((st (get cnts nm))) (and (pairp st) (fx= (car st) 1) (fx<= (cdr st) 4)))
-                                 (xa-air-r2-has-lh-p blocks 0 nb)))
+                            (and (not (xa-air-v-has-attr-p at "tgt-wasm")) (fx> nb 36) (fx<= nb (if one1 220 128))
+                                 (pairp st) (fx= (car st) 1) (fx<= (cdr st) 4) (xa-air-r2-has-lh-p blocks 0 nb)))
                            (hot-p (and (not (xa-air-v-has-attr-p at "tgt-wasm")) (fx> nb 24) (fx<= nb 36))) (t (fx<= nb 24)))
                      (fx= (xa-list-len (xa-air-blk-params (vec-ref blocks 0))) (xa-list-len (xa-air-fn-params fn)))))
-           (ni (if ok0 (xa-air-r3ip-blks-ok blocks 0 nb (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn) 0) -1)))
+           (ni (if ok0 (if one1 (xa-air-r3ip-blks-ok-ex blocks 0 nb (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn) 0 nm t nil)
+                         (xa-air-r3ip-blks-ok blocks 0 nb (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn) 0)) -1)))
       (xa-air-r3ip-cands (cdr fns) ptw-m bad-m cnts hot-p
-        (if (and (fx>= ni 0) (or (null hot-p) (fx<= ni (if big-p 300 140)))) (put acc nm (cons fn ni)) acc)))))
+        (if (and (fx>= ni 0) (or (null hot-p) (fx<= ni (if big-p (if one1 800 300) 140)))) (put acc nm (cons fn ni)) acc)))))
 
 ;; Two-round `__pwf` leaf inliner + post-inline unroller (single implementation in `xa_opt_notes.aln`).
 (def xa-air-opt-r3-inl-pwf-fns (fns) (xa-air-opt-r3-inl-pwf-fns-on fns nil))

@@ -1558,7 +1558,10 @@
   (cond ((fx< i n) (let ((ds (xa-air-inst-dsts (vec-ref iv i)))) (if (and (pairp ds) (let ((nm (xa-air-v-dst-name (car ds)))) (or (and (fx>= (len nm) 6) (string-eq-at nm 0 "uiv2s_")) (and (fx>= (len nm) 12) (string-eq-at nm 0 "_lhsh_uiv2s_"))))) t (xa-air-opt-sf-has-u2s-p blocks b nb iv (fx+ i 1) n))))
         ((fx>= b nb) nil)
         (t (let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-opt-sf-has-u2s-p blocks (fx+ b 1) nb is 0 (vec-len is))))))
-;; Run `shl-factor-core-ex` + `cold-sink` (re-running factor when `cold-sink` moved code, `ipa-ub` is present, or `uiv2s_*` remains).
+;; Fixed-point `shl-factor` cascade (up to `rem` rounds) so multi-hop unboxed chains (`oa -> p1..p5`) peel completely.
+(def- xa-air-opt-sf-core-fix (fn f60-seed (rem i64))
+  (if (fx<= rem 0) fn (let ((nf (xa-air-opt-l-shl-factor-core-ex fn f60-seed))) (if (eq nf fn) fn (xa-air-opt-sf-core-fix nf f60-seed (fx- rem 1))))))
+;; Run `shl-factor-core-ex` + `cold-sink` (re-running to fixed point when `f60-seed` is active, `cold-sink` moved code, `ipa-ub` is present, or `uiv2s_*` remains).
 (def- xa-air-opt-sf-clean (fn f60-seed)
   (let* ((f1a (xa-air-opt-l-shl-factor-core-ex (xa-air-opt-dce-fn fn) f60-seed))
          (f1 (if (eq f1a fn) f1a (xa-air-opt-sf-relax-m61-fn f1a))))
@@ -1567,10 +1570,9 @@
              (f1b (if has-ipa (let ((fr (xa-air-opt-remat-exit-tag-fn f1))) (if (eq fr f1) f1 (xa-air-opt-dce-fn fr))) f1))
              (f2 (xa-air-opt-l-cold-sink-fn f1b))
              (b2 (xa-air-fn-blocks f2)) (hu2 (xa-air-opt-sf-has-u2s-p b2 0 (vec-len b2) (vec) 0 0))
-             (f4 (if (and (eq f2 f1b) (not has-ipa) (not hu2)) f2
-                   (let* ((f2s (if hu2 (xa-air-opt-r1-sink-br-fn f2) f2))
-                          (f3 (xa-air-opt-l-shl-factor-core-ex f2s f60-seed)))
-                     (if (or (eq f3 f2s) (and (not has-ipa) (fx= (map-len f60-seed) 0))) f3 (xa-air-opt-l-shl-factor-core-ex f3 f60-seed))))))
+             (has-f60 (fx>= (map-len f60-seed) 6))
+             (f4 (if (and (eq f2 f1b) (not has-ipa) (not hu2) (not has-f60)) f2
+                   (xa-air-opt-sf-core-fix (if hu2 (xa-air-opt-r1-sink-br-fn f2) f2) f60-seed (cond (has-f60 6) (has-ipa 2) (t 1))))))
         (if (and (fx>= (vec-len (xa-air-fn-blocks f4)) 12) (xa-air-fn-has-ipa-nonlge-p f4))
           (let ((f5 (xa-air-opt-remat-exit-tag-fn f4))) (if (eq f5 f4) f4 (xa-air-opt-dce-fn f5))) f4)))))
 ;; O(nb) pre-check: true when any `loop-header` block has an eligible `"val (fix)"` param at slot `p`.
@@ -1651,7 +1653,7 @@
                               (c-td (if (eq ftd f-base) c-base (xa-air-opt-sf-loop-cost ftd)))
                               (best0 (cond ((and (fx< c-all c-base) (fx<= c-all c-td)) fc) ((fx< c-td c-base) ftd) (t f-base)))
                               (cb0 (cond ((eq best0 fc) c-all) ((eq best0 ftd) c-td) (t c-base)))
-                              (np (xa-air-opt-sf-max-lh-ps fb-blks 1 fb-nb 14 0)))
+                              (np (xa-air-opt-sf-max-lh-ps fb-blks 1 fb-nb 16 0)))
                          (if (or (not no-sz) (fx< c-td c-base) (fx<= np 1) (and (fx= (map-len (cdr (xa-air-opt-sf-split-f60 (map-keys f60-all) f60-all (map) (map)))) 0) (not has-ipa))) best0
                            (let* ((fg (xa-air-opt-sf-uiv-greedy f-base (map) 0 np c-base 0 0)) (c-g (if (eq fg f-base) c-base (xa-air-opt-sf-loop-cost fg))))
                              (if (fx< c-g cb0) fg best0))))))))))

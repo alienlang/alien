@@ -2869,3 +2869,105 @@
                (xa-air-cwclo-wl-run st1 max-steps)
                (let ((ar (xa-air-cwclo-analyze-one-w fn st1 wide-p)))
                  (if (eq ar 'overflow) 'overflow (xa-air-cwclo-wl-run (nth 2 ar) max-steps)))))))))))
+
+;; Sum weights across weighted `(weight . item)` list `ws`.
+(def- xa-air-contig-wsum (ws (acc i64)) -> i64
+  (if (null ws) acc (xa-air-contig-wsum (cdr ws) (fx+ acc (car (car ws))))))
+
+;; Split `ws` into `rem-k` contiguous weight-balanced chunks preserving exact module/hot order for `.text` L1i locality.
+(def- xa-air-contig-go (ws (rem-w i64) (rem-k i64) cur (cw i64) (tgt i64) acc)
+  (cond
+    ((null ws) (reverse (if (null cur) acc (cons (reverse cur) acc))))
+    ((fx<= rem-k 1) (reverse (cons (xa-append-fast (reverse cur) (xa-air-opt-par-strip-idx ws nil)) acc)))
+    (t
+     (let* ((wi (car ws)) (w (car wi)) (item (cdr wi)) (nw (fx+ cw w)) (nrw (fx- rem-w w)))
+       (if (and (not (null cur)) (fx> nw tgt) (fx>= (fx- nw tgt) (fx- tgt cw)))
+         (let ((nk (fx- rem-k 1)))
+           (xa-air-contig-go (cdr ws) nrw nk (list item) w (fx/ (fx+ rem-w (fx- nk 1)) nk) (cons (reverse cur) acc)))
+         (xa-air-contig-go (cdr ws) nrw rem-k (cons item cur) nw tgt acc))))))
+
+;; Find index of first `'/'` (ASCII 47) in `s[i..n)`, or `-1`.
+(def- xa-air-contig-slash (s (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (char-code-at s i) 47) i) (t (xa-air-contig-slash s (fx+ i 1) n))))
+
+;; True when string `s` ends with `"__pwf"`.
+(def- xa-air-contig-pwf-nm-p (s) -> bool
+  (let ((n (len s))) (and (fx>= n 5) (equal (substring s (fx- n 5) n) "__pwf"))))
+
+;; Extract `(tier mod-prefix weight name)` sort key for global L1i locality:
+;; Tier 0 = hot `__pwf` functions (packed tightly at front of `.text`), Tier 1 = non-wrapper warm functions,
+;; Tier 2 = cold `ptw-wrap` boxed wrappers (banished to `.text` tail, removing >300 KiB of dead code from hot pages).
+(def- xa-air-contig-key (wi)
+  (let* ((w (car wi)) (it (cdr wi))
+         (pwf-tag (and (pairp it) (eq (car it) 'ptw-l)))
+         (fn (if pwf-tag (cdr it) it))
+         (nm (str (xa-air-fn-name fn)))
+         (at (xa-air-fn-attrs fn))
+         (wrap-p (and (pairp at) (xa-air-v-has-attr-p at "ptw-wrap")))
+         (pwf-p (xa-air-contig-pwf-nm-p nm))
+         (tier (cond (wrap-p 2) (pwf-p 0) (t 1)))
+         (sl (xa-air-contig-slash nm 0 (len nm)))
+         (pfx (if (fx> sl 0) (substring nm 0 sl) "")))
+    (list tier pfx w nm)))
+
+;; Decorate `ws` with sort keys.
+(def- xa-air-contig-dec (xs acc)
+  (if (null xs) (reverse acc) (xa-air-contig-dec (cdr xs) (cons (cons (xa-air-contig-key (car xs)) (car xs)) acc))))
+
+;; Strip sort keys from sorted `(key . witem)` list.
+(def- xa-air-contig-und (xs acc)
+  (if (null xs) (reverse acc) (xa-air-contig-und (cdr xs) (cons (cdr (car xs)) acc))))
+
+;; Lexicographical `<` over ASCII strings `a` and `b`.
+(def- xa-air-contig-str-lt-go (a b (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< i nb))
+    ((fx>= i nb) nil)
+    (t (let ((ca (char-code-at a i)) (cb (char-code-at b i)))
+         (if (fx= ca cb) (xa-air-contig-str-lt-go a b (fx+ i 1) na nb) (fx< ca cb))))))
+;; Wrapper invoking `xa-air-contig-str-lt-go` from index 0.
+(def- xa-air-contig-str-lt (a b) -> bool (xa-air-contig-str-lt-go a b 0 (len a) (len b)))
+
+;; Compare two `xa-air-contig-key` tuples lexicographically: hot `__pwf` first, then module prefix, then weight ascending.
+(def- xa-air-contig-lt (ka kb) -> bool
+  (cond
+    ((not (fx= (nth 0 ka) (nth 0 kb))) (fx< (nth 0 ka) (nth 0 kb)))
+    ((not (equal (nth 1 ka) (nth 1 kb))) (xa-air-contig-str-lt (nth 1 ka) (nth 1 kb)))
+    ((not (fx= (nth 2 ka) (nth 2 kb))) (fx< (nth 2 ka) (nth 2 kb)))
+    (t (xa-air-contig-str-lt (nth 3 ka) (nth 3 kb)))))
+
+;; Merge two sorted `(key . witem)` lists for deterministic O(n log n) module-clustered ordering.
+(def- xa-air-contig-merge (xs ys acc)
+  (cond
+    ((null xs) (xa-rev-prepend acc ys))
+    ((null ys) (xa-rev-prepend acc xs))
+    ((xa-air-contig-lt (car (car xs)) (car (car ys)))
+     (xa-air-contig-merge (cdr xs) ys (cons (car xs) acc)))
+    (t (xa-air-contig-merge xs (cdr ys) (cons (car ys) acc)))))
+
+;; Wrap each element of `xs` in a singleton sorted run for bottom-up tail-recursive mergesort.
+(def- xa-air-contig-runs (xs acc)
+  (if (null xs) (reverse acc) (xa-air-contig-runs (cdr xs) (cons (list (car xs)) acc))))
+
+;; Merge adjacent pairs of sorted runs in `rs` (strictly tail-recursive).
+(def- xa-air-contig-mpass (rs acc)
+  (cond
+    ((null rs) (reverse acc))
+    ((null (cdr rs)) (reverse (cons (car rs) acc)))
+    (t (xa-air-contig-mpass (cdr (cdr rs)) (cons (xa-air-contig-merge (car rs) (car (cdr rs)) nil) acc)))))
+
+;; Strictly tail-recursive bottom-up O(n log n) stable mergesort over `(key . witem)` runs.
+(def- xa-air-contig-bmsort (rs)
+  (cond ((null rs) nil) ((null (cdr rs)) (car rs)) (t (xa-air-contig-bmsort (xa-air-contig-mpass rs nil)))))
+
+;; Decorate `witems` with sort keys, sort, and strip keys.
+(def- xa-air-contig-sort (ws) (xa-air-contig-und (xa-air-contig-bmsort (xa-air-contig-runs (xa-air-contig-dec ws nil) nil)) nil))
+
+;; Partition weighted items into up to `nchunks` contiguous call-graph-clustered hot-first slices for `.text` L1i locality.
+(def xa-air-contig-partition (witems nchunks top-hfns)
+  (if (null witems) nil
+    (let* ((sw (xa-air-cg-order (xa-air-contig-sort witems) top-hfns))
+           (nc (if (fx< nchunks 1) 1 nchunks))
+           (tot (xa-air-contig-wsum sw 0))
+           (tgt (fx/ (fx+ tot (fx- nc 1)) nc)))
+      (xa-air-contig-go sw tot nc nil 0 tgt nil))))

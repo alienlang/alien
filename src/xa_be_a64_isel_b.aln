@@ -1644,7 +1644,7 @@
     (t (cons 'imm nil))))
 
 ;; Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
-;; `l.memcpy` for cross-target overlap consistency), and unrolled 16B/8B/4B/2B/1B chunks for 33..64B.
+;; `l.memcpy` for cross-target overlap consistency), unrolled 32B dual-`ldp`/`stp` chunks for >= 32B, and 25..31B tail.
 (def- xa-be-a64-emit-memcpy-unroll (off rem st)
   (cond
     ((fx<= rem 0) st)
@@ -1672,24 +1672,20 @@
          (xa-be-a64-emit (if (fx= rem 24) (list 'ldr-x 2 1 t8) (list 'ldur-x 2 1 t8)))
          (xa-be-a64-e5 'stp-off 16 17 0 q)
          (xa-be-a64-emit (if (fx= rem 24) (list 'str-x 2 0 t8) (list 'stur-x 2 0 t8))))))
-    ((fx= rem 32)
+    ((fx>= rem 32)
      (let ((q (/ off 8)))
        (->> st
          (xa-be-a64-e5 'ldp-off 16 17 1 q) (xa-be-a64-e5 'ldp-off 2 3 1 (fx+ q 2))
          (xa-be-a64-e5 'stp-off 16 17 0 q)
-         (xa-be-a64-e5 'stp-off 2 3 0 (fx+ q 2)))))
-    ((fx<= rem 31)
+         (xa-be-a64-e5 'stp-off 2 3 0 (fx+ q 2))
+         (xa-be-a64-emit-memcpy-unroll (fx+ off 32) (fx- rem 32)))))
+    (t
      (let ((q (/ off 8)) (t8 (fx+ off (fx- rem 8))))
        (->> st
          (xa-be-a64-e5 'ldp-off 16 17 1 q) (xa-be-a64-e4 'ldr-x 2 1 (fx+ off 16))
          (xa-be-a64-e4 'ldur-x 3 1 t8) (xa-be-a64-e5 'stp-off 16 17 0 q)
          (xa-be-a64-e4 'str-x 2 0 (fx+ off 16))
-         (xa-be-a64-e4 'stur-x 3 0 t8))))
-    (t
-     (let ((q (/ off 8)))
-       (->> st
-         (xa-be-a64-e5 'ldp-off 16 17 1 q) (xa-be-a64-e5 'stp-off 16 17 0 q)
-         (xa-be-a64-emit-memcpy-unroll (fx+ off 16) (fx- rem 16)))))))
+         (xa-be-a64-e4 'stur-x 3 0 t8))))))
 
 ;; Fold an immediate integer truncation to Alien's canonical signed sub-64-bit / b1 representation.
 (def- xa-be-a64-fold-trunc-imm (v wty)

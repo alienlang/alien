@@ -976,8 +976,8 @@
       nil)))
 
 ;; Zero-test elision at `ins` = `test r, r` / `cmp r, 0` feeding only the ZF/SF consumer `o0`: the test vanishes when
-;; the instruction before it already set ZF and SF from `r`, and `mov t, r; shr t, 63; test t, t; jne/je L` with `t`
-;; dead becomes `test r, r; js/jns L`. Returns the rewrite continuation `(rem live out out-lives)` or nil.
+;; an earlier instruction (separated only by flag-transparent mov/load/store/lea not writing `r`) already set ZF and SF
+;; from `r`, and `mov t, r; shr t, 63; test t, t; jne/je L` with `t` dead becomes `test r, r; js/jns L`.
 (def- xa-be-x64-lv-rw-test-elide (ins rem live o0 l0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((r (xa-be-x64-lv-nz-test-reg ins)))
     (if (or (fx< r 0) (fx= r 4) (fx= r 5) (not (pairp rem)) (not (xa-be-x64-lv-zs-use-p o0 l0 lbl-to-bid live-in-m)))
@@ -990,7 +990,7 @@
                   (lj (xa-be-x64-lv-step nj l0 lbl-to-bid live-in-m call-arity-m ret-mask)))
              (list (cdr sg) (xa-be-x64-lv-step nt lj lbl-to-bid live-in-m call-arity-m ret-mask)
                (cons nt (cons nj (cdr out))) (cons lj (cons l0 (cdr out-lives))))))
-          ((xa-be-x64-lv-zs-src-p (car rem) r) (list rem live out out-lives))
+          ((xa-be-x64-lv-zs-scan rem r 8) (list rem live out out-lives))
           (t nil))))))
 
 ;; Zero-test rewrites at `ins` = `test r, r` / `cmp r, 0`: the guarded `bsf`/`bsr` cleanup, else zero-test elision.
@@ -1359,8 +1359,8 @@
     (17 (if (and r-dead-p (fx= (nth 2 o0) r) (not (fx= s 11))) (list 17 (nth 1 o0) s) nil))
     ((71 79 92 259 343 372) (if (and r-dead-p (fx= (nth 2 o0) r)) (list o0-op (nth 1 o0) s) nil))
     ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344 373)
-     (if (and r-dead-p (fx= (nth 2 o0) r)) (list o0-op (nth 1 o0) s (nth 3 o0)) nil))
-    ((96 98 107 115 122 128 151 292 307 327 340) (if (and r-dead-p (fx= (nth 1 o0) r)) (list o0-op s (nth 2 o0) (nth 3 o0)) nil))
+     (if (and r-dead-p (fx= (nth 2 o0) r)) (cons o0-op (cons (nth 1 o0) (cons s (cdr (cdr (cdr o0)))))) nil))
+    ((96 98 107 115 122 128 151 292 307 327 340) (if (and r-dead-p (fx= (nth 1 o0) r)) (cons o0-op (cons s (cdr (cdr o0)))) nil))
     (else nil)))
 
 ;; Rewrite from the last block to the first, prepending each rewritten body once.
