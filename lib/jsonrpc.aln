@@ -849,14 +849,18 @@
   ;; effects without !dyn. Returns an encoded response string, or nil when suppressed; raises if a non-nil reply is
   ;; not a valid single-line JSON-RPC object frame.
   (def (dispatch-frame v r out !e) ((line str) (handler (fn ((JsonObj v)) r !e))) -> out !e
-    (bind ((fok bool) (fframe (JsonObj v))) (try-fast-req-frame line)
-      (if fok
-        (let ((reply (funcall handler fframe)))
-          (cond
-            ((null reply) (rpc-node nil))
-            ((valid-single-frame-str-p reply) (rpc-node reply))
-            (t (error "JSON-RPC handler reply must be nil or a valid single-line JSON-RPC object frame"))))
-        (let (((pr (pair bool v)) (json/parse-unique line)))
+    (bind ((fok i64) (fframe (JsonObj v))) (try-fast-req-frame line)
+      (cond
+        ((fx= fok 1)
+         (let ((reply (funcall handler fframe)))
+           (cond
+             ((null reply) (rpc-node nil))
+             ((valid-single-frame-str-p reply) (rpc-node reply))
+             (t (error "JSON-RPC handler reply must be nil or a valid single-line JSON-RPC object frame")))))
+        ((fx= fok 2)
+         (progn (funcall handler fframe) (rpc-node nil)))
+        (t
+         (let (((pr (pair bool v)) (json/parse-unique line)))
           (if (null (car pr))
             (rpc-node (encode-error-known (rpc-node 'json-null) (err-parse) (cat "JSON parse error: " (str (cdr pr)))))
             (let ((val (cdr pr)))
@@ -869,9 +873,9 @@
                      (rpc-node (encode-error-known (rpc-node 'json-null) (err-invalid-request) "JSON-RPC batch must not be empty"))
                      (rpc-node (dispatch-batch-loop (parse-batch-items arr 0 (len arr) nil) handler nil)))))
                 (t
-                 (rpc-node (encode-error-known (rpc-node 'json-null) (err-invalid-request) "JSON-RPC frame must be a JSON object or non-empty batch array"))))))))))
+                 (rpc-node (encode-error-known (rpc-node 'json-null) (err-invalid-request) "JSON-RPC frame must be a JSON object or non-empty batch array")))))))))))
 
-  ;; Inlineable 8B u64 SWAR JSON-special fast path: zero runtime call for <= 7B plain-ASCII tokens.
+  ;; Inlineable 8+8B u64 SWAR JSON-special fast path: zero runtime call for <= 15B plain-ASCII tokens.
   (def- rpc-find-special ((s str) (p i64) (n i64)) -> i64
     (if (fx<= (fx+ p 8) n)
       (let* ((w (bytes-u64-at s p))
@@ -881,7 +885,17 @@
              (m (u64-and c (u64 9259542123273814144))))
         (if (not (u64= m 0))
           (fx+ p (fxshr (i64-ctz m) 3))
-          (bytes-find-json-special s (fx+ p 8) n)))
+          (let ((p2 (fx+ p 8)))
+            (if (fx<= (fx+ p2 8) n)
+              (let* ((w2 (bytes-u64-at s p2))
+                     (a2 (u64-or w2 (u64- w2 (u64 2314885530818453536))))
+                     (b2 (u64-or a2 (u64- (u64-xor w2 (u64 2459565876494606882)) (u64 72340172838076673))))
+                     (c2 (u64-or b2 (u64- (u64-xor w2 (u64 6655295901103053916)) (u64 72340172838076673))))
+                     (m2 (u64-and c2 (u64 9259542123273814144))))
+                (if (not (u64= m2 0))
+                  (fx+ p2 (fxshr (i64-ctz m2) 3))
+                  (bytes-find-json-special s (fx+ p2 8) n)))
+              (bytes-find-json-special s p2 n)))))
       (bytes-find-json-special s p n)))
 
   ;; Parses an exact signed/unsigned fixnum (<= 14 digits, no leading zero, no float) at s[i..n); returns (values val next) or (0 -1).
@@ -943,27 +957,105 @@
       (bind ((iv i64) (nx i64)) (fast-parse-i64 s 6 n)
         (if (fx> nx 0) (values t (rpc-node iv) nx) (values nil (rpc-node nil) -1)))))
 
-  ;; Zero-map-has fast path for canonical compact JSON-RPC 2.0 requests `{"id":ID,"jsonrpc":"2.0","method":"M","params":[ints]}`.
-  ;; Returns (values t frame) on exact match, or (values nil nil) to delegate to exact json/parse-unique + dispatch-object.
-  (def- (try-fast-req-frame v) ((s str)) -> (values bool (JsonObj v))
+  ;; Scans valid plain UTF-8 string body (no escapes) starting at p after opening '"', returning index of closing '"' or -1.
+  (def- fast-scan-plain-utf8 ((s str) (p i64) (n i64)) -> i64
+    (let ((je (rpc-find-special s p n)))
+      (cond
+        ((fx>= je n) -1)
+        ((fx= (byte s je) 34) je)
+        ((fx>= (byte s je) 128)
+         (let ((k (scan/utf8-len s je n))) (if (fx= k 0) -1 (fast-scan-plain-utf8 s (fx+ je k) n))))
+        (t -1))))
+
+  ;; Parses one flat scalar value (plain UTF-8 string, fixnum, true, false, null) inside compact params object.
+  (def- (fast-parse-scalar v) ((s str) (i i64) (n i64)) -> (values bool v i64)
+    (if (fx>= i n) (values nil (rpc-node nil) -1)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34)
+           (let ((je (fast-scan-plain-utf8 s (fx+ i 1) n)))
+             (if (fx>= je 0)
+               (values t (rpc-node (sub s (fx+ i 1) je)) (fx+ je 1))
+               (values nil (rpc-node nil) -1))))
+          ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
+           (bind ((iv i64) (nx i64)) (fast-parse-i64 s i n)
+             (if (fx> nx 0) (values t (rpc-node iv) nx) (values nil (rpc-node nil) -1))))
+          ((and (fx= b 116) (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1702195828))
+           (values t (rpc-node 'json-true) (fx+ i 4)))
+          ((and (fx= b 102) (fx<= (fx+ i 5) n) (fx= (bytes-u32-at s i) 1936482662) (fx= (byte s (fx+ i 4)) 101))
+           (values t (rpc-node 'json-false) (fx+ i 5)))
+          ((and (fx= b 110) (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1819047278))
+           (values t (rpc-node 'json-null) (fx+ i 4)))
+          (t (values nil (rpc-node nil) -1))))))
+
+  ;; Parses a compact flat object `{"k1":v1,...}}` with strictly ascending plain-ASCII keys (proves uniqueness with 0 map-has).
+  (def- (fast-parse-obj-params v) ((s str) (i i64) (n i64) (pk0 i64) (pk1 i64) (m (!map str v))) -> (values bool v)
+    (if (or (fx>= i n) (not (fx= (byte s i) 34)))
+      (values nil (rpc-node nil))
+      (let* ((k0 (fx+ i 1)) (ke (rpc-find-special s k0 n)))
+        (if (or (fx>= ke n) (not (fx= (byte s ke) 34)) (fx>= (fx+ ke 2) n) (not (fx= (byte s (fx+ ke 1)) 58))
+                (and (fx>= pk0 0) (not (slice-lt-p s pk0 pk1 k0 ke))))
+          (values nil (rpc-node nil))
+          (bind ((vok bool) val (nx i64)) (fast-parse-scalar s (fx+ ke 2) n)
+            (if (or (not vok) (fx>= nx n))
+              (values nil (rpc-node nil))
+              (let (((m1 (!map str v)) (put m (sub s k0 ke) val))
+                    (sep (byte s nx)))
+                (cond
+                  ((and (fx= sep 125) (fx= (fx+ nx 2) n) (fx= (byte s (fx+ nx 1)) 125))
+                   (let (((done (JsonObj v)) m1)) (values t (rpc-node done))))
+                  ((fx= sep 44) (fast-parse-obj-params s (fx+ nx 1) n k0 ke m1))
+                  (t (values nil (rpc-node nil)))))))))))
+
+  ;; Parses compact params starting at s[p..n) (`[ints]}`, `["plain"]}`, or flat ascending `{...}}`).
+  (def- (fast-parse-params v) ((s str) (p i64) (n i64)) -> (values bool v)
+    (if (fx>= p n) (values nil (rpc-node nil))
+      (let ((b (byte s p)))
+        (cond
+          ((fx= b 91)
+           (let ((q (fx+ p 1)))
+             (if (and (fx< q n) (fx= (byte s q) 34))
+               (let ((se (rpc-find-special s (fx+ q 1) n)))
+                 (if (and (fx< se n) (fx= (byte s se) 34) (fx= (fx+ se 3) n)
+                          (fx= (byte s (fx+ se 1)) 93) (fx= (byte s (fx+ se 2)) 125))
+                   (values t (rpc-node (vec (rpc-node (sub s (fx+ q 1) se)))))
+                   (values nil (rpc-node nil))))
+               (fast-parse-int-arr s q n 0 0 0 0))))
+          ((fx= b 123)
+           (if (and (fx= (fx+ p 3) n) (fx= (byte s (fx+ p 1)) 125) (fx= (byte s (fx+ p 2)) 125))
+             (values t (rpc-node (map)))
+             (let (((m0 (!map str v)) (make-map))) (fast-parse-obj-params s (fx+ p 1) n -1 -1 m0))))
+          (t (values nil (rpc-node nil)))))))
+
+  ;; Zero-map-has fast path for canonical compact JSON-RPC 2.0 requests (`1`) and notifications (`2`); returns `0` to fall back.
+  (def- (try-fast-req-frame v) ((s str)) -> (values i64 (JsonObj v))
     (let ((n (len s)))
-      (if (or (fx< n 45) (not (fx= (bytes-u32-at s 0) 1684611707)) (not (fx= (bytes-u16-at s 4) 14882)))
-        (values nil (rpc-node nil))
-        (bind (id-ok id-val p1) (fast-parse-id s n)
-          (if (or (not id-ok) (fx> (fx+ p1 28) n) (not (string-eq-at s p1 ",\"jsonrpc\":\"2.0\",\"method\":\"")))
-            (values nil (rpc-node nil))
-            (let* ((ms (fx+ p1 27)) (me (rpc-find-special s ms n)))
-              (if (or (fx>= me n) (not (fx= (byte s me) 34))
-                      (fx> (fx+ me 13) n) (not (string-eq-at s (fx+ me 1) ",\"params\":[")))
-                (values nil (rpc-node nil))
-                (bind ((pok bool) (pval v)) (fast-parse-int-arr s (fx+ me 12) n 0 0 0 0)
-                  (if (not pok)
-                    (values nil (rpc-node nil))
-                    (let* ((mstr (rpc-node (sub s ms me)))
-                           (raw (map "id" id-val "jsonrpc" (rpc-node "2.0") "method" mstr "params" pval)))
-                      (values t (map "kind" (rpc-node 'request)
-                                     "id" id-val
-                                     "method" mstr
-                                     "params" pval
-                                     "has-params" (rpc-node t)
-                                     "raw" (rpc-node raw))))))))))))))
+      (cond
+        ((and (fx>= n 45) (fx= (bytes-u32-at s 0) 1684611707) (fx= (bytes-u16-at s 4) 14882))
+         (bind (id-ok id-val p1) (fast-parse-id s n)
+           (if (or (not id-ok) (fx> (fx+ p1 28) n) (not (string-eq-at s p1 ",\"jsonrpc\":\"2.0\",\"method\":\"")))
+             (values 0 (rpc-node nil))
+             (let* ((ms (fx+ p1 27)) (me (rpc-find-special s ms n)))
+               (if (or (fx>= me n) (not (fx= (byte s me) 34))
+                       (fx> (fx+ me 12) n) (not (string-eq-at s (fx+ me 1) ",\"params\":")))
+                 (values 0 (rpc-node nil))
+                 (bind ((pok bool) (pval v)) (fast-parse-params s (fx+ me 11) n)
+                   (if (not pok)
+                     (values 0 (rpc-node nil))
+                     (let* ((mstr (rpc-node (sub s ms me)))
+                            (raw (map "id" id-val "jsonrpc" (rpc-node "2.0") "method" mstr "params" pval)))
+                       (values 1 (map "kind" (rpc-node 'request) "id" id-val "method" mstr
+                                      "params" pval "has-params" (rpc-node t) "raw" (rpc-node raw)))))))))))
+        ((and (fx>= n 40) (string-eq-at s 0 "{\"jsonrpc\":\"2.0\",\"method\":\""))
+         (let ((me (rpc-find-special s 27 n)))
+           (if (or (fx>= me n) (not (fx= (byte s me) 34))
+                   (fx> (fx+ me 12) n) (not (string-eq-at s (fx+ me 1) ",\"params\":")))
+             (values 0 (rpc-node nil))
+             (bind ((pok bool) (pval v)) (fast-parse-params s (fx+ me 11) n)
+               (if (not pok)
+                 (values 0 (rpc-node nil))
+                 (let* ((mstr (rpc-node (sub s 27 me)))
+                        (raw (map "jsonrpc" (rpc-node "2.0") "method" mstr "params" pval)))
+                   (values 2 (map "kind" (rpc-node 'notification) "method" mstr
+                                  "params" pval "has-params" (rpc-node t) "raw" (rpc-node raw)))))))))
+        (t (values 0 (rpc-node nil)))))))

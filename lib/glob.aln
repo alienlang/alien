@@ -46,10 +46,12 @@
     (head-lit str) (head-b0 i64) (tail-lit str) (tail-last i64)
     (mid-kind i64) (mid-lit str) (mid-lit2 str))
 
-  ;; Compiled glob pattern holding brace-expanded branches, single-branch/common-prefix/tail-byte fast metadata, and limits.
+  ;; Compiled glob pattern holding brace-expanded branches, single-branch/fast-mode/word-reject metadata, and limits.
+  ;; fast-mode: 0=generic, 1=u32-prefix, 2=u32-suffix, 3=u16-suffix, 4=u32-prefix+u32-suffix, 5=2-byte-tail-mask, 6=1-byte-tail-mask.
   (struct Glob
     (pattern str) (branches (vec GlobBranch)) (single (? GlobBranch)) (common-pfx str) (common-b0 i64)
     (min-len i64) (tail-lo i64) (tail-hi i64)
+    (fast-mode i64) (head-u32 i64) (tail-u32 i64) (tail2-lo i64) (tail2-hi i64)
     (max-path-bytes i64) (case-insensitive? bool) (literal-separator? bool))
 
   ;; One compiled .gitignore rule with 1-based source line, trimmed rule text, and Git flags.
@@ -883,6 +885,24 @@
                   (branches-fast-meta brs (fx+ i 1) nb icase ml2 (fxor tlo (fxshl 1 idx)) thi)
                   (branches-fast-meta brs (fx+ i 1) nb icase ml2 tlo (fxor thi (fxshl 1 (fx- idx 50))))))))))))
 
+  ;; Computes 95-bit printable-ASCII penultimate-byte mask across branches when every branch has >= 2 literal tail bytes.
+  (def- branches-tail2-mask ((brs (vec GlobBranch)) (i i64) (nb i64) (lo i64) (hi i64)) -> (values i64 i64)
+    (if (fx>= i nb)
+      (values lo hi)
+      (let* ((br (vec-ref brs i))
+             (k (globbranch-kind br))
+             (lit (cond ((fx= k 2) (globbranch-tail-lit br)) ((fx= k 1) (globbranch-lit br)) (t "")))
+             (ln (len lit)))
+        (cond
+          ((fx= k 0) (branches-tail2-mask brs (fx+ i 1) nb lo hi))
+          ((fx< ln 2) (values -1 0))
+          (t
+           (let ((idx (fx- (byte lit (fx- ln 2)) 32)))
+             (cond
+               ((or (fx< idx 0) (fx>= idx 95)) (values -1 0))
+               ((fx< idx 50) (branches-tail2-mask brs (fx+ i 1) nb (fxor lo (fxshl 1 idx)) hi))
+               (t (branches-tail2-mask brs (fx+ i 1) nb lo (fxor hi (fxshl 1 (fx- idx 50))))))))))))
+
   ;; Shared pattern compilation core operating on already-clamped fixnum limits.
   (def- compile-core ((pattern str) (max-pat i64) (max-path i64) (max-br i64)
                       (icase bool) (lit-sep bool)) -> (res/Result Glob str)
@@ -899,20 +919,41 @@
                       (cpfx (if (and (fx> nb 1) (not icase))
                               (let ((h0 (globbranch-head-lit (vec-ref br-vec 0))))
                                 (branches-common-pfx br-vec 1 nb h0 (len h0))) ""))
-                      (cb0 (cond
-                             ((fx> (len cpfx) 0) (byte cpfx 0))
+                      (hl0 (cond
+                             ((fx> (len cpfx) 0) cpfx)
                              ((and (not (null single)) (not icase))
                               (let ((sk (globbranch-kind single)))
-                                (cond
-                                  ((fx= sk 2) (globbranch-head-b0 single))
-                                  ((and (fx= sk 1) (fx> (len (globbranch-lit single)) 0)) (byte (globbranch-lit single) 0))
-                                  (t -1))))
-                             (t -1))))
+                                (cond ((fx= sk 2) (globbranch-head-lit single)) ((fx= sk 1) (globbranch-lit single)) (t ""))))
+                             (t "")))
+                      (cb0 (if (fx> (len hl0) 0) (byte hl0 0) -1))
+                      (hu32 (if (fx>= (len hl0) 4) (bytes-u32-at hl0 0) -1))
+                      (tl0 (if (and (not (null single)) (not icase))
+                             (let ((sk (globbranch-kind single)))
+                               (cond ((fx= sk 2) (globbranch-tail-lit single)) ((fx= sk 1) (globbranch-lit single)) (t "")))
+                             ""))
+                      (tln (len tl0))
+                      (tu32 (if (fx>= tln 4) (bytes-u32-at tl0 (fx- tln 4)) -1))
+                      (tu16 (if (and (fx< tu32 0) (fx>= tln 2)) (bytes-u16-at tl0 (fx- tln 2)) -1)))
                  (bind ((ml0 i64) (tlo0 i64) (thi0 i64))
                        (if (fx= nb 0) (values 0 -1 0) (branches-fast-meta br-vec 0 nb icase 2147483647 0 0))
-                   (let ((ml (if (fx= ml0 2147483647) 0 ml0))
-                         (tlo (if (and (fx= tlo0 0) (fx= thi0 0)) -1 tlo0)))
-                     (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 max-path icase lit-sep))))))))))))
+                   (bind ((t2lo0 i64) (t2hi0 i64))
+                         (if (or icase (fx<= nb 1) (fx>= tu32 0) (fx>= tu16 0))
+                           (values -1 0)
+                           (branches-tail2-mask br-vec 0 nb 0 0))
+                     (let* ((ml (if (fx= ml0 2147483647) 0 ml0))
+                            (tlo (if (and (fx= tlo0 0) (fx= thi0 0)) -1 tlo0))
+                            (t2lo (if (and (fx= t2lo0 0) (fx= t2hi0 0)) -1 t2lo0))
+                            (fmode (cond
+                                     ((and (fx>= hu32 0) (fx>= tu32 0)) 4)
+                                     ((fx>= hu32 0) 1)
+                                     ((fx>= tu32 0) 2)
+                                     ((fx>= tu16 0) 3)
+                                     ((and (fx>= tlo 0) (fx>= t2lo 0)) 5)
+                                     ((fx>= tlo 0) 6)
+                                     (t 0)))
+                            (tw (if (fx= fmode 3) tu16 tu32)))
+                       (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 fmode hu32 tw t2lo t2hi0
+                                          max-path icase lit-sep)))))))))))))
 
   ;; Compiles a glob pattern with custom clamped GlobOpts.
   (def (glob-compile-opts n) ((pattern str) (opts (GlobOpts n))) -> (res/Result Glob str)
@@ -948,28 +989,41 @@
             ((has-nul? path) (gerr "path contains NUL byte"))
             (t (res/Ok (match-glob-unchecked g path plen))))))
 
-  ;; Convenience predicate matching path against g; O(1) inline min-len/first-byte/last-byte mask rejects before dispatch.
+  ;; Tests whether printable-ASCII byte b is absent from 95-bit mask (lo: 32..81, hi: 82..126).
+  (def- mask95-miss? ((b i64) (lo i64) (hi i64)) -> bool
+    (let ((idx (fx- b 32)))
+      (cond
+        ((or (fx< idx 0) (fx>= idx 95)) t)
+        ((fx< idx 50) (fx= (fxand lo (fxshl 1 idx)) 0))
+        (t (fx= (fxand hi (fxshl 1 (fx- idx 50))) 0)))))
+
+  ;; Convenience predicate matching path against g; single fast-mode jump table rejects non-matches in 1-2 CPU instructions.
   (def glob-matches? ((g Glob) (path str)) -> bool
     (let ((plen (len path)))
-      (cond
-        ((or (fx> plen (glob-max-path-bytes g)) (fx< plen (glob-min-len g))) nil)
-        ((let ((cb0 (glob-common-b0 g))) (and (fx>= cb0 0) (or (fx= plen 0) (not (fx= (byte path 0) cb0))))) nil)
-        ((let ((tlo (glob-tail-lo g)))
-           (and (fx>= tlo 0)
-                (or (fx= plen 0)
-                    (let ((idx (fx- (byte path (fx- plen 1)) 32)))
-                      (cond
-                        ((or (fx< idx 0) (fx>= idx 95)) t)
-                        ((fx< idx 50) (fx= (fxand tlo (fxshl 1 idx)) 0))
-                        (t (fx= (fxand (glob-tail-hi g) (fxshl 1 (fx- idx 50))) 0)))))))
-         nil)
-        (t (let ((sbr (glob-single g)))
-             (and (if (not (null sbr))
-                    (match-branch-range sbr path 0 plen)
-                    (let* ((cpfx (glob-common-pfx g)) (cpl (len cpfx)))
-                      (and (or (fx<= cpl 1) (and (fx>= plen cpl) (string-eq-at path 0 cpfx)))
-                           (let ((brs (glob-branches g))) (match-branches-loop brs 0 (vec-len brs) path plen)))))
-                  (not (has-nul? path))))))))
+      (if (or (fx> plen (glob-max-path-bytes g)) (fx< plen (glob-min-len g)))
+        nil
+        (let ((ok-fast
+                (case (glob-fast-mode g)
+                  (4 (and (fx= (bytes-u32-at path 0) (glob-head-u32 g))
+                          (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g))))
+                  (1 (and (fx= (bytes-u32-at path 0) (glob-head-u32 g))
+                          (let ((tlo (glob-tail-lo g)))
+                            (or (fx< tlo 0) (not (mask95-miss? (byte path (fx- plen 1)) tlo (glob-tail-hi g)))))))
+                  (2 (fx= (bytes-u32-at path (fx- plen 4)) (glob-tail-u32 g)))
+                  (3 (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)))
+                  (5 (and (not (mask95-miss? (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))
+                          (not (mask95-miss? (byte path (fx- plen 2)) (glob-tail2-lo g) (glob-tail2-hi g)))))
+                  (6 (and (fx> plen 0) (not (mask95-miss? (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))))
+                  (else (let ((cb0 (glob-common-b0 g))) (or (fx< cb0 0) (and (fx> plen 0) (fx= (byte path 0) cb0))))))))
+          (if (not ok-fast)
+            nil
+            (let ((sbr (glob-single g)))
+              (and (if (not (null sbr))
+                     (match-branch-range sbr path 0 plen)
+                     (let* ((cpfx (glob-common-pfx g)) (cpl (len cpfx)))
+                       (and (or (fx<= cpl 1) (fx= cpl 4) (and (fx>= plen cpl) (string-eq-at path 0 cpfx)))
+                            (let ((brs (glob-branches g))) (match-branches-loop brs 0 (vec-len brs) path plen)))))
+                   (not (has-nul? path)))))))))
 
   ;; Compiles pattern with opts and matches path in one step.
   (def (glob-match-str-opts? n) ((pattern str) (path str) (opts (GlobOpts n))) -> (res/Result bool str)

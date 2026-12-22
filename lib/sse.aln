@@ -1019,25 +1019,25 @@
 
   ;; Unboxed 8-byte u64 SWAR JSON-special test: non-zero iff any lane is < 0x20, '"', '\\', or >= 0x80; ctz/8 is exact first hit.
   (defmacro oa-swar-bad-u64 (w)
-    (let ((c20 (* 32 72340172838076673))
-          (c22 (* 34 72340172838076673))
-          (c5c (* 92 72340172838076673))
-          (c01 72340172838076673)
-          (c80 (* 128 72340172838076673)))
+    (let ((c20 (* 32 72340172838076673)) (c22 (* 34 72340172838076673))
+          (c5c (* 92 72340172838076673)) (c01 72340172838076673) (c80 (* 128 72340172838076673)))
       `(let* ((su--w ,w)
               (su--a (u64-or su--w (u64- su--w ,c20)))
               (su--b (u64-or su--a (u64- (u64-xor su--w ,c22) ,c01)))
               (su--c (u64-or su--b (u64- (u64-xor su--w ,c5c) ,c01))))
          (u64-and su--c ,c80))))
 
-  ;; Inline 8-byte u64 SWAR JSON-special fast path: zero function call for <= 7B keys/tokens, SIMD fallback past 8B.
+  ;; Inline 8+8B u64 SWAR JSON-special fast path: zero function call for <= 15B keys/tokens.
   (defmacro oa-find-special-m (s p end)
     `(let ((fs--p ,p) (fs--e ,end))
        (if (fx<= (fx+ fs--p 8) fs--e)
          (let ((fs--m (oa-swar-bad-u64 (bytes-u64-at ,s fs--p))))
-           (if (not (u64= fs--m 0))
-             (fx+ fs--p (fxshr (i64-ctz fs--m) 3))
-             (bytes-find-json-special ,s (fx+ fs--p 8) fs--e)))
+           (if (not (u64= fs--m 0)) (fx+ fs--p (fxshr (i64-ctz fs--m) 3))
+             (let ((fs--p2 (fx+ fs--p 8)))
+               (if (fx<= (fx+ fs--p2 8) fs--e)
+                 (let ((fs--m2 (oa-swar-bad-u64 (bytes-u64-at ,s fs--p2))))
+                   (if (not (u64= fs--m2 0)) (fx+ fs--p2 (fxshr (i64-ctz fs--m2) 3)) (bytes-find-json-special ,s (fx+ fs--p2 8) fs--e)))
+                 (bytes-find-json-special ,s fs--p2 fs--e)))))
          (bytes-find-json-special ,s fs--p fs--e))))
 
   ;; Scans a JSON string body after opening '"', returning (values next-pos has-escape) or (-1 nil) on error or \u.
