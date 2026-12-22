@@ -304,7 +304,12 @@
       (list "bench/verify/webp_checked/WebpCheckedExtracted.lean")
       (list "lib/webp_checked.aln" "bench/verify/webp_checked/webp_roots.txt")
       (list "bench/verify/webp_checked/WebpCheckedProof.lean")
-      "./bench/verify/webp_checked/check-webp-extraction.aln --update")))
+      "./bench/verify/webp_checked/check-webp-extraction.aln --update")
+    (script-entry "zstd-checked" "bench/verify/zstd_checked/check-zstd-extraction.aln" (list "--check")
+      (list "bench/verify/zstd_checked/ZstdCheckedExtracted.lean")
+      (list "lib/zstd_checked.aln" "bench/verify/zstd_checked/zstd_roots.txt")
+      (list "bench/verify/zstd_checked/ZstdCheckedProof.lean")
+      "./bench/verify/zstd_checked/check-zstd-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
