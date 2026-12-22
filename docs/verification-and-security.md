@@ -505,7 +505,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **353** Lean 4 proof files prove **13,847 public / 19,207 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **353** Lean 4 proof files prove **13,847 public / 19,215 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 112 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -596,7 +596,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) ([`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean), [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean))
   - **Files:** 2
   - **Public Theorems:** 128
-  - **Total Theorems:** 234
+  - **Total Theorems:** 242
   - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7 partition & scatter bounds, P3 branchless Paeth equivalence, P4 packed/planar frame dimension guards, P5 bilinear & exact-overlap area taps/weights/accumulators, P6 plane byte-span bounds & interval disjointness, P7 Q14 ITU-R BT.601/BT.709 YUV to RGB accuracy within 1, P8 3D tetrahedral LUT positions/weights/identity/affine/premultiply, P9-P11 VP8 macroblock grid, token partition stepping, and ANMF canvas rect bounds, P12-P14 JPEG MCU/payload bounds, scan/AC step bounds, and encoder DQT scaling & strict Kraft DHT postcondition, P15-P16 EXIF TIFF IFD0 bounds, D4 orientation bijection over all positive dimensions, and VP8 lossy encoder qindex/bool-step/RIFF cap bounds, P17-P19 animated WebP encoder dims/rect/budget/RIFF bounds, unified metadata ICC/EXIF/XMP bounds, and streaming tiled ROI/strip/working-memory caps, P20-P21 scaled JPEG thumbnail & tiled SOF2/VP8/VP8L admission, P22-P23 GIF87a/89a LZW/interlace/canvas-tile bounds and BMP DIB/INT32_MIN-safe height/RLE/bitfield-mask disjointness & contiguity/channel-scaling bounds, and P24-P25 WebP RIFF/VP8X chunk-stepping/canvas/ANMF bounds and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds directly over `alien-lean`-extracted [`lib/png_geom.aln`](../lib/png_geom.aln), [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/jpeg_enc_geom.aln`](../lib/jpeg_enc_geom.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln), [`lib/webp_vp8_enc_geom.aln`](../lib/webp_vp8_enc_geom.aln), [`lib/webp_anim_enc_geom.aln`](../lib/webp_anim_enc_geom.aln), [`lib/media_meta_geom.aln`](../lib/media_meta_geom.aln), [`lib/media_tile_geom.aln`](../lib/media_tile_geom.aln), [`lib/jpeg_thumb_geom.aln`](../lib/jpeg_thumb_geom.aln), [`lib/gif_geom.aln`](../lib/gif_geom.aln), [`lib/bmp_geom.aln`](../lib/bmp_geom.aln), [`lib/webp_riff_geom.aln`](../lib/webp_riff_geom.aln), and [`lib/webp_lossless_geom.aln`](../lib/webp_lossless_geom.aln), imports `AlienPrelude.lean` + frozen `MediaContract.txt` + [`check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln) structural caller drift & 14-root decode-only isolation gate; regenerate with `./bench/verify/run_verify.aln --media-extract`)
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
@@ -1043,7 +1043,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **353**
   - **Public Theorems:** **13,847**
-  - **Total Theorems:** **19,207**
+  - **Total Theorems:** **19,215**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
