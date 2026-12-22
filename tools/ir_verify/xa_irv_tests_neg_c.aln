@@ -666,6 +666,8 @@
                             '(("xatry-forged-thunk" "xfn_w7c_48" ((12 4 8) (4 7 4198404) (9 "rt_b_xa_try"))) ;; 725. rt_b_xa_try running a forged thunk
                               ("mapfold-forged-fn" "xfn_w7c_49" ((12 4 8) (11 7 8) (4 6 7) (4 2 7) (9 "rt_b_map_fold"))) ;; 726. rt_b_map_fold applying a forged function
                               ("pfold-forged-combine" "xfn_w7c_50" ((12 4 8) (4 6 4198404) (4 2 7) (4 1 7) (9 "rt_b_pfold"))) ;; 727. rt_b_pfold combining with a forged closure in rsi
+                              ("defer-push-forged-cln" "xfn_w7c_51" ((12 4 8) (9 "rt_b_defer_new") (1 7 0) (4 6 4198404) (9 "rt_b_defer_push"))) ;; 728. rt_b_defer_push pushing a forged tag-4 closure into a valid defer cell
+                              ("defer-push-static-cln" "xfn_w7c_52" ((12 4 8) (9 "rt_b_defer_new") (1 7 0) (15 6 "xfn_w7c_52") (9 "rt_b_defer_push"))) ;; 729. rt_b_defer_push pushing a static code address into a valid defer cell
                               ) nil))))))))))))))
 
 ;; Negative suite group 41 (W7-4 x86-64 sandbox fuel integrity: only the compiler fuel tick may write gs:[328]).

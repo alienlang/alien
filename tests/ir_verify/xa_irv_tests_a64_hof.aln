@@ -844,6 +844,34 @@
                   '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
          (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_w" 0 32 t w))))))))
 
+;; Build AArch64 `rt_b_unwind_protect` two-closure soundness fixtures:
+;; `'cln-cs` (clean `x0`, malicious `x1` writes via static addr in `x23`), `'cln-fp` (clean `x0`, malicious `x1` writes
+;; via FP reg), `'dir-ret` (`x0` returns raw static addr directly, caller stores through `x0`), and `'clean` (both safe).
+(def- xav-a64-tag0-up-dump ((kind sym)) -> list
+  (let* ((f-b (if (eq kind 'dir-ret)
+                '((lbl "xfn_t0_b") (adr-lbl 0 "xfn_t0_c") (ret))
+                '((lbl "xfn_t0_b") (movz 0 336 0) (ret))))
+         (f-k (cond
+                ((eq kind 'cln-cs) '((lbl "xfn_t0_k") (movz 5 0 0) (str-x 5 23 0) (movz 0 7 0) (ret)))
+                ((eq kind 'cln-fp) '((lbl "xfn_t0_k") (fmov-xd 5 0) (movz 1 0 0) (str-x 1 5 0) (movz 0 7 0) (ret)))
+                (t '((lbl "xfn_t0_k") (movz 0 7 0) (ret)))))
+         (pre '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                (movz 16 2 0) (stur-x 16 29 -8) (movz 16 7 0) (stur-x 16 29 -16) (stur-x 16 29 -24)
+                (adr-lbl 0 "xfn_t0_k") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (stur-x 0 29 -16)
+                (adr-lbl 0 "xfn_t0_b") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                (ldur-x 1 29 -16)))
+         (mid (cond
+                ((eq kind 'cln-cs) '((adr-lbl 23 "xfn_t0_c") (bl "rt_b_unwind_protect")))
+                ((eq kind 'cln-fp) '((adr-lbl 5 "xfn_t0_c") (fmov-dx 0 5) (bl "rt_b_unwind_protect")))
+                ((eq kind 'dir-ret) '((bl "rt_b_unwind_protect") (movz 1 0 0) (str-x 1 0 0)))
+                ((eq kind 'dpush-forged) '((bl "rt_b_defer_new") (movz 1 4096 0) (add-i 1 1 4) (bl "rt_b_defer_push")))
+                ((eq kind 'dpush-static) '((bl "rt_b_defer_new") (adr-lbl 1 "xfn_t0_c") (bl "rt_b_defer_push")))
+                (t '((bl "rt_b_unwind_protect")))))
+         (f-c (append pre (append mid '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+    (list 'xa-air-a64-mir-dump "a64-test" nil nil
+      (list (list "xfn_t0_b" 0 32 t f-b) (list "xfn_t0_k" 0 32 t f-k) (list "xfn_t0_c" 0 32 t f-c)))))
+
 ;; Negative AArch64 forgery fixtures (part 10): HOF empty-container `init` pass-through, FP/CS sinks, re-tag soundness,
 ;; `rt_b_xa_try` `#(ok r)`/`#(err m)`/indirect/MV/nested vector laundering, static-closure & copy-alias guards.
 (def xav-a64-neg-tag0-pro-cases-j () -> list
@@ -852,8 +880,17 @@
         (err2 "forbidden store through static code/data label address x2")
         (err3 "forbidden store through static code/data label address x3")
         (efp "passed in fp to rt_b_map_fold (stores through parameter)")
-        (ecs "passed in x24 to rt_b_map_fold (stores through parameter)"))
+        (ecs "passed in x24 to rt_b_map_fold (stores through parameter)")
+        (eup-cs "passed in x23 to rt_b_unwind_protect (stores through parameter)")
+        (eup-fp "passed in fp to rt_b_unwind_protect (stores through parameter)"))
     (list
+      (list "a64-neg-sa-tag0-hof-up-cln-cs-store" t (xav-a64-tag0-up-dump 'cln-cs) eup-cs)
+      (list "a64-neg-sa-tag0-hof-up-cln-fp-store" t (xav-a64-tag0-up-dump 'cln-fp) eup-fp)
+      (list "a64-neg-sa-tag0-hof-up-direct-ret" t (xav-a64-tag0-up-dump 'dir-ret) err)
+      (list "a64-neg-sa-tag0-hof-dpush-forged-cln" t (xav-a64-tag0-up-dump 'dpush-forged)
+        "runtime routine rt_b_defer_push called with an unverified closure value in x1")
+      (list "a64-neg-sa-tag0-hof-dpush-static-cln" t (xav-a64-tag0-up-dump 'dpush-static)
+        "runtime routine rt_b_defer_push called with an unverified closure value in x1")
       (list "a64-neg-sa-tag0-hof-map-fold-init" t (xav-a64-tag0-hof-init-dump 'map-fold-init t) err)
       (list "a64-neg-sa-tag0-hof-map-fold-init-t5" t (xav-a64-tag0-hof-init-dump 'map-fold-init-t5 t) err)
       (list "a64-neg-sa-tag0-hof-map-fold-init-tg" t (xav-a64-tag0-hof-init-dump 'map-fold-init-tg t) err)
@@ -922,6 +959,7 @@
 ;; Positive controls for HOF `init` pass-through, `rt_b_xa_try` vector unpacking, static-closure HOF, re-tag & FP isolation.
 (def xav-a64-pos-tag0-pro-cases-e () -> list
   (list
+    (list "a64-pos-sa-tag0-hof-up-clean" t (xav-a64-tag0-up-dump 'clean))
     (list "a64-pos-sa-tag0-hof-map-fold-init-sinkfree" t (xav-a64-tag0-hof-init-dump 'map-fold-init nil))
     (list "a64-pos-sa-tag0-hof-pfold-init-sinkfree" nil (xav-a64-tag0-hof-init-dump 'pfold-init nil))
     (list "a64-pos-sa-tag0-hof-acr-pfold-init-sinkfree" nil (xav-a64-tag0-hof-init-dump 'acr-pfold-init nil))

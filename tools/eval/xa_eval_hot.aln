@@ -947,6 +947,14 @@
     (68 (xae-eval-int-equal-d args lenv genv d))
     (69 (xae-eval-int-map-get-d args lenv genv d))
     (70 (xae-eval-int-map-has-d args lenv genv d))
+    (71
+     (if (or (null (pairp args)) (null (pairp (cdr args))) (null (xae-case-proper-p args)))
+       (xae-raise "unwind-protect requires protected form and at least 1 cleanup expression")
+       (xae-eval-unwind-protect-d (car args) (cdr args) lenv genv d)))
+    (72
+     (if (or (null (pairp args)) (null (xae-case-proper-p args)))
+       (xae-raise "defer requires at least 1 cleanup expression")
+       (xae-eval-unwind-protect-d nil args lenv genv d)))
     (else (xae-eval-call-slow hd args lenv genv d))))
 
 ;; Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.
@@ -1205,11 +1213,24 @@
   (xae-eval-raw-d expr lenv genv (xae-genv-depth genv)))
 
 ;; Evaluates a top-level progn body sequentially, dispatching nested top-level type declarations via xae-eval.
-(def xae-eval-top-progn (forms genv last) (!io !fs !net !exec !actors !jit !try)
+(def- xae-split-top-defer (forms racc)
   (if (null forms)
-    (values last genv)
-    (bind (v ng) (xae-eval (car forms) genv)
-      (xae-eval-top-progn (cdr forms) ng v))))
+    (cons (reverse racc) nil)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (xae-top-decl-head-p (car f)))
+        (cons (reverse racc) forms)
+        (xae-split-top-defer (cdr forms) (cons f racc))))))
+
+(def xae-eval-top-progn (forms genv last) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((null forms) (values last genv))
+    ((and (pairp (car forms)) (symbolp (car (car forms))) (eq (car (car forms)) 'defer))
+     (let ((sp (xae-split-top-defer (cdr forms) (list (car forms)))))
+       (bind (v ng) (xae-eval-seq-d (car sp) nil genv (xae-genv-depth genv))
+         (xae-eval-top-progn (cdr sp) ng v))))
+    (t
+     (bind (v ng) (xae-eval (car forms) genv)
+       (xae-eval-top-progn (cdr forms) ng v)))))
 
 ;; Whether `hd` heads a definition, struct, data, trait, impl or FFI declaration, which only top level declares.
 (def xae-top-decl-head-p (hd) -> bool

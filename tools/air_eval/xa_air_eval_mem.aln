@@ -1636,11 +1636,22 @@
      (xaire-drop-catches-for-frame (cdr kstk) rfid))
     (t kstk)))
 
-;; Unwinds the arena stack down to a saved catch depth, marking all unwound arena generations dead.
-(def xaire-unwind-arenas-to ((astk xaae-arena-stack) (target-depth i64) (dgen xaae-gen-set)) -> (pair xaae-arena-stack xaae-gen-set)
-  (if (<= (xaire-list-len astk) target-depth)
+;; Pops exactly `n` arenas from `astk` in O(n) time, marking each popped arena generation dead in `dgen`.
+(def- xaire-unwind-arenas-n ((astk xaae-arena-stack) (n i64) (dgen xaae-gen-set)) -> (pair xaae-arena-stack xaae-gen-set)
+  (if (or (<= n 0) (null astk))
     (cons astk dgen)
-    (xaire-unwind-arenas-to (cdr astk) target-depth (put dgen (car (car astk)) t))))
+    (xaire-unwind-arenas-n (cdr astk) (- n 1) (put dgen (car (car astk)) t))))
+
+;; Unwinds the arena stack down to a saved catch depth in O(A) time, marking all unwound arena generations dead.
+(def xaire-unwind-arenas-to ((astk xaae-arena-stack) (target-depth i64) (dgen xaae-gen-set)) -> (pair xaae-arena-stack xaae-gen-set)
+  (let ((diff (- (xaire-list-len astk) target-depth)))
+    (if (<= diff 0) (cons astk dgen) (xaire-unwind-arenas-n astk diff dgen))))
+
+;; Unwinds the arena stack down to saved top arena generation `target-gen` in O(1) when 0 arenas pop and O(k) for k popped.
+(def xaire-unwind-arenas-to-gen ((astk xaae-arena-stack) (target-gen i64) (dgen xaae-gen-set)) -> (pair xaae-arena-stack xaae-gen-set)
+  (if (or (null astk) (<= (car (car astk)) target-gen))
+    (cons astk dgen)
+    (xaire-unwind-arenas-to-gen (cdr astk) target-gen (put dgen (car (car astk)) t))))
 
 ;; Tail-recursive 56-bit polynomial hash loop used to synthesize non-aliasing pseudo-addresses.
 (def xaire-str-hash56-loop ((s str) (i i64) (n i64) (h i64)) -> i64

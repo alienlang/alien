@@ -79,10 +79,286 @@
       (bind (v ng) (xae-apply-task fn args (xae-genv-with-depth genv (fx+ d 1)))
         (values (xae-single v) (xae-genv-with-depth ng d))))))
 
-;; Evaluates an implicit progn body sequentially with explicit unboxed depth `d`, preserving tail position on the last form.
+;; Zero-alloc check whether form `el` is a `(defer ...)` statement.
+(def- xae-defer-form-p (el) -> bool
+  (and (pairp el) (symbolp (car el))
+       (or (eq (car el) 'defer)
+           (let ((s (str (car el))))
+             (and (fx= (len s) 5) (equal (string-downcase s) "defer"))))))
+
+;; Checks whether any expression in `stk` (`(expr . qq-depth)` pairs) contains a bare escaping `return-val`.
+(def xae-up-rv-seed (xs stk)
+  (if (null (pairp xs)) stk (xae-up-rv-seed (cdr xs) (cons (cons (car xs) -1) stk))))
+
+(def- xae-up-rv-push-mode (xs d stk)
+  (if (null (pairp xs)) stk (xae-up-rv-push-mode (cdr xs) d (cons (cons (car xs) d) stk))))
+
+(def- xae-up-rv-let (bnds body stk)
+  (if (null (pairp bnds))
+    (xae-up-rv-seed body stk)
+    (let* ((b (car bnds))
+           (r1 (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) -1) stk) stk)))
+      (xae-up-rv-let (cdr bnds) body r1))))
+
+(def- xae-up-rv-cond (cls stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xae-up-rv-cond (cdr cls)
+        (if (pairp cl) (cons (cons (car cl) -1) (xae-up-rv-seed (cdr cl) stk)) stk)))))
+
+(def- xae-up-rv-pat-xs (xs pstk)
+  (cond
+    ((null xs) pstk)
+    ((pairp xs) (xae-up-rv-pat-xs (cdr xs) (cons (car xs) pstk)))
+    (t (cons xs pstk))))
+
+(def- xae-up-rv-rec-items (its pstk stk)
+  (if (null (pairp its))
+    (xae-up-rv-pat-dflts pstk stk)
+    (let ((it (car its)))
+      (if (and (pairp it) (symbolp (car it)) (not (null (car it)))
+               (let ((ks (str (car it)))) (and (fx> (len ks) 1) (fx= (at ks 0) 58)))
+               (pairp (cdr it)))
+        (let ((is-opt (and (symbolp (nth 1 it)) (equal (string-downcase (str (nth 1 it))) ":opt"))))
+          (cond
+            ((and is-opt (pairp (cdr (cdr it))) (pairp (cdr (cdr (cdr it)))))
+             (xae-up-rv-rec-items (cdr its) (cons (nth 2 it) pstk) (cons (cons (nth 3 it) -1) stk)))
+            ((and is-opt (pairp (cdr (cdr it))))
+             (xae-up-rv-rec-items (cdr its) (cons (nth 2 it) pstk) stk))
+            (is-opt (xae-up-rv-rec-items (cdr its) pstk stk))
+            (t (xae-up-rv-rec-items (cdr its) (cons (nth 1 it) pstk) stk))))
+        (xae-up-rv-rec-items (cdr its) pstk stk)))))
+
+(def- xae-up-rv-pat-dflts (pstk stk)
+  (if (null pstk)
+    stk
+    (let ((p (car pstk)) (rem (cdr pstk)))
+      (cond
+        ((null (pairp p)) (xae-up-rv-pat-dflts rem stk))
+        ((and (symbolp (car p)) (not (null (car p))))
+         (let ((hs (string-downcase (str (car p)))))
+           (cond
+             ((or (equal hs "quote") (equal hs "__xa_vec_lit"))
+              (xae-up-rv-pat-dflts rem stk))
+             ((and (equal hs ":") (pairp (cdr p)))
+              (xae-up-rv-pat-dflts (cons (nth 1 p) rem) stk))
+             ((equal hs "record")
+              (xae-up-rv-rec-items (cdr p) rem stk))
+             ((and (not (null (cdr p))) (null (pairp (cdr p))))
+              (xae-up-rv-pat-dflts (cons (car p) (cons (cdr p) rem)) stk))
+             (t (xae-up-rv-pat-dflts (xae-up-rv-pat-xs (cdr p) rem) stk)))))
+        (t (xae-up-rv-pat-dflts (xae-up-rv-pat-xs p rem) stk))))))
+
+(def- xae-up-rv-cls (cls mode stk)
+  (if (null (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xae-up-rv-cls (cdr cls) mode
+        (if (null (pairp cl))
+          stk
+          (let* ((s1 (xae-up-rv-seed (cdr cl) stk))
+                 (hd (car cl)))
+            (cond
+              ((fx= mode 0) s1)
+              ((and (fx= mode 2) (pairp hd) (symbolp (car hd))
+                    (equal (string-downcase (str (car hd))) ":after") (pairp (cdr hd)))
+               (cons (cons (nth 1 hd) -1) s1))
+              (t (xae-up-rv-pat-dflts (list hd) s1)))))))))
+
+(def- xae-up-rv-some (tl stk)
+  (if (null (pairp tl))
+    stk
+    (let ((bs (car tl)) (body (cdr tl)))
+      (if (and (pairp bs) (pairp (car bs)))
+        (xae-up-rv-let bs body stk)
+        (xae-up-rv-seed body
+          (if (and (pairp bs) (pairp (cdr bs))) (cons (cons (nth 1 bs) -1) stk) stk))))))
+
+(def xae-up-has-bare-rv-loop (stk) -> bool
+  (if (null stk)
+    nil
+    (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
+      (cond
+        ((null (pairp e)) (xae-up-has-bare-rv-loop rem))
+        ((fx>= d 0)
+         (let ((hd (car e)) (tl (cdr e)))
+           (if (and (symbolp hd) (pairp tl) (null (cdr tl)))
+             (let ((hn (string-downcase (str hd))))
+               (cond
+                 ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+                  (xae-up-has-bare-rv-loop (cons (cons (car tl) (if (fx= d 0) -1 (fx- d 1))) rem)))
+                 ((equal hn "quasiquote") (xae-up-has-bare-rv-loop (cons (cons (car tl) (fx+ d 1)) rem)))
+                 (t (xae-up-has-bare-rv-loop (xae-up-rv-push-mode e d rem)))))
+             (xae-up-has-bare-rv-loop (xae-up-rv-push-mode e d rem)))))
+        (t
+         (let ((hd (car e)) (tl (cdr e)))
+           (if (null (symbolp hd))
+             (xae-up-has-bare-rv-loop (xae-up-rv-push-mode e -1 rem))
+             (let ((hn (string-downcase (str hd))))
+               (cond
+                 ((equal hn "return-val") t)
+                 ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "catch-return")
+                      (equal hn "lambda") (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+                  (xae-up-has-bare-rv-loop rem))
+                 ((equal hn "quasiquote") (xae-up-has-bare-rv-loop (if (pairp tl) (cons (cons (car tl) 0) rem) rem)))
+                 ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+                  (xae-up-has-bare-rv-loop (if (pairp tl) (xae-up-rv-let (car tl) (cdr tl) rem) rem)))
+                 ((or (equal hn "mv-let") (equal hn "bind"))
+                  (xae-up-has-bare-rv-loop
+                    (if (and (pairp tl) (pairp (cdr tl)))
+                      (xae-up-rv-seed (cdr (cdr tl)) (cons (cons (nth 1 tl) -1) rem))
+                      rem)))
+                 ((equal hn "cond") (xae-up-has-bare-rv-loop (xae-up-rv-cond tl rem)))
+                 ((equal hn "case")
+                  (xae-up-has-bare-rv-loop
+                    (if (pairp tl) (cons (cons (car tl) -1) (xae-up-rv-cls (cdr tl) 0 rem)) rem)))
+                 ((equal hn "match")
+                  (xae-up-has-bare-rv-loop
+                    (if (pairp tl) (cons (cons (car tl) -1) (xae-up-rv-cls (cdr tl) 1 rem)) rem)))
+                 ((equal hn "recv-match") (xae-up-has-bare-rv-loop (xae-up-rv-cls tl 2 rem)))
+                 ((or (equal hn "if-some") (equal hn "when-some"))
+                  (xae-up-has-bare-rv-loop (xae-up-rv-some tl rem)))
+                 ((or (equal hn "if-match") (equal hn "when-match"))
+                  (xae-up-has-bare-rv-loop
+                    (if (pairp tl) (xae-up-rv-pat-dflts (list (car tl)) (xae-up-rv-seed (cdr tl) rem)) rem)))
+                 (t (xae-up-has-bare-rv-loop (xae-up-rv-push-mode tl -1 rem))))))))))))
+
+;; Evaluates `(unwind-protect prot cln-forms...)` preserving full multi-value results, enforcing the runtime catch
+;; barrier during cleanup on all exit paths, and re-raising traps or early `return-val` after cleanup completes.
+(def xae-eval-unwind-protect-d (prot cln-forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((or (null (pairp cln-forms)) (null (xae-case-proper-p cln-forms)))
+     (xae-raise "unwind-protect requires protected form and at least 1 cleanup expression"))
+    ((xae-up-has-bare-rv-loop (xae-up-rv-seed cln-forms nil))
+     (xae-raise "return-val is not allowed to escape a defer/unwind-protect cleanup clause"))
+    (t
+     (let* ((d0 (xae-genv-depth genv))
+            (c0 (xae-genv-chk genv))
+            (b0 (xae-genv-barrier genv))
+            (a0 (xae-genv-arena-depth genv))
+            (caps0 (xae-genv-caps genv))
+            (g-sync (xae-sync-depth genv d))
+            (tr (xa-try (lambda ()
+                          (catch-return
+                            (bind (v ng) (xae-eval-raw-d prot lenv g-sync d)
+                              (vec xae-ok-sentinel v ng))))))
+            (is-ok-tr (and (vecp tr) (eq (at tr 0) 'ok)))
+            (caught (if is-ok-tr (at tr 1) nil))
+            (is-norm (and is-ok-tr (vecp caught) (fx= (len caught) 3) (eq (at caught 0) xae-ok-sentinel)))
+            (is-ret (and is-ok-tr (vecp caught) (fx= (len caught) 3) (eq (at caught 0) xae-ret-sentinel)))
+            (base-g (if (or is-norm is-ret) (at caught 2) g-sync))
+            (cln-g (xae-genv-with-caps
+                     (xae-genv-with-arena-depth
+                       (xae-genv-with-barrier
+                         (xae-genv-with-chk (xae-genv-with-depth base-g d0) c0)
+                         t)
+                       a0)
+                     caps0)))
+       (bind (_cv ng2) (xae-eval-seq-d cln-forms lenv cln-g d)
+         (let ((final-g (xae-genv-with-caps
+                          (xae-genv-with-arena-depth
+                            (xae-genv-with-barrier
+                              (xae-genv-with-chk (xae-unsync-depth genv g-sync ng2) c0)
+                              b0)
+                            a0)
+                          caps0)))
+           (cond
+             (is-norm (values (at caught 1) final-g))
+             (is-ret (return-val (vec xae-ret-sentinel (at caught 1) final-g)))
+             (is-ok-tr (return-val caught))
+             (t (xae-raise-nonl (at tr 1))))))))))
+
+;; Evaluates consecutive non-defer forms in `forms` until the next `(defer ...)` or end of `forms`.
+(def- xae-eval-until-defer-d (forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((null forms) (values nil nil genv t))
+    ((xae-defer-form-p (car forms)) (values nil forms genv nil))
+    ((null (cdr forms))
+     (bind (v ng) (xae-eval-raw-d (car forms) lenv genv d)
+       (values v nil ng t)))
+    (t
+     (bind (_v ng) (xae-eval-nt-raw-d (car forms) lenv genv d)
+       (xae-eval-until-defer-d (cdr forms) lenv ng d)))))
+
+;; Tail-recursive single-cell defer-scope body stepper using O(1) non-nested host `xa-try` + `catch-return` frames.
+(def- xae-eval-defer-step-d (forms clns lenv g-cur (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((null forms) (vec 'ok nil g-cur clns))
+    ((xae-defer-form-p (car forms))
+     (let ((cforms (cdr (car forms))))
+       (cond
+         ((or (null (pairp cforms)) (null (xae-case-proper-p cforms)))
+          (vec 'sig (cons xae-err-sentinel "defer requires at least 1 cleanup expression") g-cur clns))
+         ((xae-up-has-bare-rv-loop (xae-up-rv-seed cforms nil))
+          (vec 'sig (cons xae-err-sentinel "return-val is not allowed to escape a defer/unwind-protect cleanup clause") g-cur clns))
+         (t (xae-eval-defer-step-d (cdr forms) (cons cforms clns) lenv g-cur d)))))
+    (t
+     (let* ((tr (xa-try (lambda ()
+                          (catch-return
+                            (bind (v rem ng done-p) (xae-eval-until-defer-d forms lenv g-cur d)
+                              (vec xae-ok-sentinel v rem ng done-p))))))
+            (is-ok-tr (and (vecp tr) (eq (at tr 0) 'ok)))
+            (caught (if is-ok-tr (at tr 1) nil))
+            (is-norm (and is-ok-tr (vecp caught) (fx= (len caught) 5) (eq (at caught 0) xae-ok-sentinel))))
+       (cond
+         ((and is-norm (at caught 4)) (vec 'ok (at caught 1) (at caught 3) clns))
+         (is-norm (xae-eval-defer-step-d (at caught 2) clns lenv (at caught 3) d))
+         ((and is-ok-tr (vecp caught) (fx= (len caught) 3) (eq (at caught 0) xae-ret-sentinel))
+          (vec 'ret caught (at caught 2) clns))
+         (is-ok-tr (vec 'sig caught g-cur clns))
+         (t (vec 'trap (at tr 1) g-cur clns)))))))
+
+;; Tail-recursive LIFO drain of one lexical scope's deferred cleanups behind a runtime catch barrier (`barrier = t`).
+(def- xae-eval-defer-drain-d (clns mode payload lenv g-base (d0 i64) c0 (a0 i64) caps0 (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (null clns)
+    (vec mode payload g-base)
+    (let* ((cln-g (xae-genv-with-caps
+                    (xae-genv-with-arena-depth
+                      (xae-genv-with-barrier
+                        (xae-genv-with-chk (xae-genv-with-depth g-base d0) c0)
+                        t)
+                      a0)
+                    caps0))
+           (tr (xa-try (lambda ()
+                         (catch-return
+                           (bind (_cv ng2) (xae-eval-seq-d (car clns) lenv cln-g d)
+                             (vec xae-ok-sentinel _cv ng2))))))
+           (is-ok-tr (and (vecp tr) (eq (at tr 0) 'ok)))
+           (caught (if is-ok-tr (at tr 1) nil))
+           (is-norm (and is-ok-tr (vecp caught) (fx= (len caught) 3) (eq (at caught 0) xae-ok-sentinel))))
+      (cond
+        (is-norm (xae-eval-defer-drain-d (cdr clns) mode payload lenv (at caught 2) d0 c0 a0 caps0 d))
+        (is-ok-tr (xae-eval-defer-drain-d (cdr clns) 'sig caught lenv g-base d0 c0 a0 caps0 d))
+        (t (xae-eval-defer-drain-d (cdr clns) 'trap (at tr 1) lenv g-base d0 c0 a0 caps0 d))))))
+
+;; Evaluates a lexical body sequence containing one or more flat `(defer ...)` statements using a single O(1)-depth scope cell.
+(def- xae-eval-defer-scope-d (forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let* ((d0 (xae-genv-depth genv)) (c0 (xae-genv-chk genv)) (b0 (xae-genv-barrier genv))
+         (a0 (xae-genv-arena-depth genv)) (caps0 (xae-genv-caps genv))
+         (g-sync (xae-sync-depth genv d))
+         (sr (xae-eval-defer-step-d forms nil lenv g-sync d))
+         (dr (xae-eval-defer-drain-d (at sr 3) (at sr 0) (at sr 1) lenv (at sr 2) d0 c0 a0 caps0 d))
+         (fmode (at dr 0)) (fpl (at dr 1))
+         (final-g (xae-genv-with-caps
+                    (xae-genv-with-arena-depth
+                      (xae-genv-with-barrier
+                        (xae-genv-with-chk (xae-unsync-depth genv g-sync (at dr 2)) c0)
+                        b0)
+                      a0)
+                    caps0)))
+    (cond
+      ((eq fmode 'ok) (values fpl final-g))
+      ((eq fmode 'ret) (return-val (vec xae-ret-sentinel (at fpl 1) final-g)))
+      ((eq fmode 'sig) (return-val fpl))
+      (t (xae-raise-nonl fpl)))))
+
+;; Evaluates an implicit progn body sequentially with explicit unboxed depth `d`, preserving tail position on the last
+;; form and executing block-scoped `(defer ...)` cleanups in deterministic LIFO order on all exits.
 (def xae-eval-seq-d (forms lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
     ((null forms) (values nil genv))
+    ((xae-defer-form-p (car forms)) (xae-eval-defer-scope-d forms lenv genv d))
     ((null (cdr forms)) (xae-eval-raw-d (car forms) lenv genv d))
     (t
      (bind (_v ng) (xae-eval-nt-raw-d (car forms) lenv genv d)

@@ -318,7 +318,7 @@
              ((equal hn "catch-return") (xae-mfl-list tl fl fl lex fv acc))
              ((equal hn "return-val") (xae-mfl-list tl rvfl rvfl lex fv acc))
              ((or (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
-                  (equal hn "with-arena") (equal hn "future"))
+                  (equal hn "with-arena") (equal hn "future") (equal hn "unwind-protect") (equal hn "defer"))
               (xae-mfl-list tl fl rvfl lex fv acc))
              (t (xae-mfl-call e hd hn tl fl rvfl lex fv acc)))))))))
 
@@ -1015,7 +1015,8 @@
               (xae-mtp-list (cdr (cdr f)) sc mlex env))))
          ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
               (equal hn "__xa_while") (equal hn "catch-return") (equal hn "return-val")
-              (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
+              (equal hn "values") (equal hn "with-arena") (equal hn "future")
+              (equal hn "unwind-protect") (equal hn "defer") (equal hn "->>"))
           (cons (car f) (xae-mtp-list (cdr f) sc mlex env)))
          (t
           (cons (xae-mtp-call-head (car f) sc env) (xae-mtp-list (cdr f) sc mlex env))))))))
@@ -1170,7 +1171,8 @@
              ((equal hn "pack-dyn") (xae-t18b-mod-rw-pack-dyn hd args lex env))
              ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
                   (equal hn "catch-return") (equal hn "return-val")
-                  (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>")
+                  (equal hn "values") (equal hn "with-arena") (equal hn "future")
+                  (equal hn "unwind-protect") (equal hn "defer") (equal hn "->>")
                   (equal hn "let") (equal hn "let*") (equal hn "par-let") (equal hn "mv-let")
                   (equal hn "bind") (equal hn "lambda") (equal hn "case") (equal hn "cond")
                   (equal hn "match") (equal hn "recv-match")
@@ -2576,7 +2578,7 @@
 (def xae-mres-spf-p (hn)
   (or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
       (equal hn "with-arena") (equal hn "catch-return") (equal hn "return-val") (equal hn "future")
-      (equal hn "->>") (equal hn "__xa_while") (equal hn "__xa_setq")))
+      (equal hn "unwind-protect") (equal hn "defer") (equal hn "->>") (equal hn "__xa_while") (equal hn "__xa_setq")))
 
 ;; Contract clause heads recognized at the start of a definition body.
 (def xae-mres-ctr-p (hn)
