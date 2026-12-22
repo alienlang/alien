@@ -1,0 +1,820 @@
+;;; tests/ml/fixtures/m13_neon_parity_driver.aln -- Pure-Alien NEON/SDOT parity,
+;;; edge-case, guard-page OOB, and Metal MSL audit driver for ext/ml/rt_neon_ops.h
+;;; and ext/ml/rt_metal_ops.h.
+
+(import str :as s)
+
+;; Libc / libm helpers
+(extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c m-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c m-exp "exp" ((x f64)) -> f64)
+(extern-c m-cos "cos" ((x f64)) -> f64)
+(extern-c m-sin "sin" ((x f64)) -> f64)
+(extern-c m-pow "pow" ((x f64) (y f64)) -> f64)
+
+;; Thin C11 ABI bridge (tests/ml/fixtures/m13_neon_parity_driver.c)
+(extern-c m13-is-aarch64 "m13_is_aarch64" () -> i32)
+(extern-c m13-is-apple "m13_is_apple" () -> i32)
+(extern-c m13-has-dotprod "m13_has_dotprod" () -> i32)
+(extern-c m13-guard-alloc "m13_guard_alloc" ((nb u64) (bo c-ptr) (lo c-ptr)) -> c-ptr)
+(extern-c m13-guard-free "m13_guard_free" ((b c-ptr) (l u64)) -> void)
+(extern-c m13-gemv-f32 "m13_gemv_f32" ((a c-ptr) (b c-ptr) (y c-ptr) (n i64) (k i64) (tb i32)) -> void)
+(extern-c m13-gemm-f32 "m13_gemm_f32" ((a c-ptr) (b c-ptr) (c c-ptr) (m i64) (n i64) (k i64) (ta i32) (tb i32)) -> void)
+(extern-c m13-q8-0-gemm "m13_q8_0_gemm_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> void)
+(extern-c m13-q8-0-gemv "m13_q8_0_gemv_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+(extern-c m13-sdot-i8-row "m13_sdot_i8_row" ((a c-ptr) (w c-ptr) (k i64)) -> i32)
+(extern-c m13-sdot-i8-row-i64 "m13_sdot_i8_row_i64" ((a c-ptr) (w c-ptr) (k i64)) -> i64)
+(extern-c m13-q8-sdot-gemm "m13_q8_sdot_gemm_f32" ((aq c-ptr) (sa c-ptr) (w c-ptr) (sw c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> void)
+(extern-c m13-q8-sdot-gemv "m13_q8_sdot_gemv_f32" ((aq c-ptr) (sa f32) (w c-ptr) (sw c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+(extern-c m13-quant-row-q8 "m13_quant_row_q8" ((in c-ptr) (out c-ptr) (k i64) (sc c-ptr)) -> i32)
+(extern-c m13-q4-gemm "m13_q4_gemm_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (c c-ptr) (m i64) (n i64) (k i64) (g i64)) -> void)
+(extern-c m13-q4-gemv "m13_q4_gemv_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n i64) (k i64) (g i64)) -> void)
+(extern-c m13-q4-sdot-gemv "m13_q4_sdot_gemv_f32" ((aq c-ptr) (as c-ptr) (w c-ptr) (ws c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+(extern-c m13-rmsnorm "m13_rmsnorm_f32" ((x c-ptr) (w c-ptr) (y c-ptr) (r i64) (d i64) (eps f32)) -> void)
+(extern-c m13-layernorm "m13_layernorm_f32" ((x c-ptr) (w c-ptr) (b c-ptr) (y c-ptr) (r i64) (d i64) (eps f32)) -> void)
+(extern-c m13-softmax "m13_softmax_f32" ((x c-ptr) (y c-ptr) (r i64) (d i64)) -> void)
+(extern-c m13-silu "m13_silu_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c m13-silu-mul "m13_silu_mul_f32" ((a c-ptr) (b c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c m13-gelu "m13_gelu_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c m13-gelu-tanh "m13_gelu_tanh_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c m13-silu-sc "m13_silu_sc" ((x f32)) -> f32)
+(extern-c m13-gelu-sc "m13_gelu_sc" ((x f32)) -> f32)
+(extern-c m13-gelu-tanh-sc "m13_gelu_tanh_sc" ((x f32)) -> f32)
+(extern-c m13-rope "m13_rope_f32" ((x c-ptr) (c c-ptr) (s c-ptr) (y c-ptr) (r i64) (seq i64) (d i64) (bwd i32)) -> void)
+(extern-c m13-rope-il "m13_rope_il_f32" ((x c-ptr) (c c-ptr) (s c-ptr) (y c-ptr) (r i64) (seq i64) (d i64) (bwd i32)) -> void)
+(extern-c m13-pa-dot4 "m13_pa_dot4" ((q c-ptr) (k0 c-ptr) (k1 c-ptr) (k2 c-ptr) (k3 c-ptr) (d i64) (o4 c-ptr)) -> void)
+(extern-c m13-pa-dot "m13_pa_dot" ((q c-ptr) (k c-ptr) (d i64)) -> f32)
+(extern-c m13-pa-head "m13_pa_head" ((q c-ptr) (kp c-ptr) (vp c-ptr) (bt c-ptr) (nkv i64) (kvh i64) (bsz i64) (d i64) (kl i64) (sc f32) (o c-ptr)) -> void)
+(extern-c m13-metal-msl "m13_metal_msl" () -> c-ptr)
+(extern-c m13-metal-kcount "m13_metal_kcount" () -> i32)
+(extern-c m13-metal-kname "m13_metal_kname" ((i i32)) -> c-ptr)
+(extern-c m13-metal-avail "m13_metal_avail" () -> i32)
+(extern-c m13-metal-init "m13_metal_init" ((out c-ptr) (err c-ptr) (esz u64)) -> i32)
+(extern-c m13-metal-destroy "m13_metal_destroy" ((c c-ptr)) -> void)
+(extern-c m13-metal-active "m13_metal_active" ((c c-ptr)) -> i32)
+(extern-c m13-metal-alloc "m13_metal_alloc" ((c c-ptr) (nb u64) (h c-ptr)) -> i32)
+(extern-c m13-metal-free "m13_metal_free" ((c c-ptr) (h u64)) -> i32)
+(extern-c m13-metal-upload "m13_metal_upload" ((c c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
+(extern-c m13-metal-download "m13_metal_download" ((c c-ptr) (h u64) (dst c-ptr) (nb u64)) -> i32)
+(extern-c m13-metal-softmax "m13_metal_softmax" ((c c-ptr) (x u64) (y u64) (r u32) (d u32)) -> i32)
+(extern-c m13-metal-err "m13_metal_err" ((c c-ptr)) -> c-ptr)
+(extern-c m13-metal-stubs-check "m13_metal_stubs_check" () -> i32)
+
+;; Terminates with failure diagnostic on stderr.
+(def- fail! ((tag str) (detail str)) -> i64 (!io !ffi)
+  (print-err (cat "[FAIL] " tag ": " detail))
+  (c-exit 1)
+  1)
+
+;; Allocates a 1-slot u64 PRNG state seeded identically to m13_neon_parity_driver.c.
+(def- rng-new () -> int !ffi
+  (let ((st (c-calloc 1 8)))
+    (ffi-write-u64 st 0 11400714819323198485)
+    st))
+
+;; Deterministic xorshift64* PRNG returning an unsigned 32-bit integer (pure i64, zero BigInt alloc).
+(def- rng-u32 ((st int)) -> i64 !ffi
+  (let* ((lo0 (ffi-read-u32 st 0))
+         (hi0 (ffi-read-u32 st 4))
+         (m32 4294967295)
+         (lo1 (fxxor lo0 (fxand (fxor (fxshr lo0 12) (fxshl hi0 20)) m32)))
+         (hi1 (fxxor hi0 (fxshr hi0 12)))
+         (hi2 (fxxor hi1 (fxand (fxor (fxshl hi1 25) (fxshr lo1 7)) m32)))
+         (lo2 (fxxor lo1 (fxand (fxshl lo1 25) m32)))
+         (lo3 (fxxor lo2 (fxand (fxor (fxshr lo2 27) (fxshl hi2 5)) m32)))
+         (hi3 (fxxor hi2 (fxshr hi2 27)))
+         ;; Multiply (hi3:lo3) * 0x2545F4914F6CDD1D and take bits [63:32].
+         ;; Split lo3 into 16-bit halves so every product fits in 59-bit fixnum.
+         (k-hi 625341585)
+         (k-lo 1332534557)
+         (a0 (fxand lo3 65535))
+         (a1 (fxshr lo3 16))
+         (b0 (fxand k-lo 65535))
+         (b1 (fxshr k-lo 16))
+         (p00 (fx* a0 b0))
+         (p01 (fx* a0 b1))
+         (p10 (fx* a1 b0))
+         (p11 (fx* a1 b1))
+         (mid (fx+ (fxshr p00 16) (fx+ (fxand p01 65535) (fxand p10 65535))))
+         (carry (fx+ (fxshr p01 16) (fx+ (fxshr p10 16) (fx+ p11 (fxshr mid 16)))))
+         ;; Lower 32 bits of (lo3 * k-hi + hi3 * k-lo + carry): split into 16-bit lo*hi to stay < 2^58.
+         (c1 (fx+ (fx* a0 k-hi) (fxshl (fxand (fx* a1 k-hi) 65535) 16)))
+         (h0 (fxand hi3 65535))
+         (h1 (fxshr hi3 16))
+         (c2 (fx+ (fx* h0 k-lo) (fxshl (fxand (fx* h1 k-lo) 65535) 16))))
+    (ffi-write-i32 st 0 lo3)
+    (ffi-write-i32 st 4 hi3)
+    (fxand (fx+ carry (fx+ c1 c2)) m32)))
+
+;; Deterministic float in [lo, hi] rounded to binary32.
+(def- rng-f32 ((st int) (lo f64) (hi f64)) -> f64 !ffi
+  (let* ((u (f64/ (f64 (fxand (rng-u32 st) 16777215)) 16777216.0))
+         (v (f64+ lo (f64* u (f64- hi lo)))))
+    (f32-bits->f64 (f64->f32-bits v))))
+
+;; Deterministic signed int8 in [-127, 127].
+(def- rng-i8 ((st int)) -> i64 !ffi
+  (fx- (fxmod (rng-u32 st) 255) 127))
+
+;; Rounds an f64 to IEEE-754 binary32 precision.
+(def- to-f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Reads a signed int8 at byte offset off.
+(def- rd-i8 ((p int) (off i64)) -> i64 !ffi
+  (let ((b (ffi-read-u8 p off))) (if (fx>= b 128) (fx- b 256) b)))
+
+;; IEEE-754 binary32 predicates and constants via bit pattern.
+(def- f32-nan? ((x f64)) -> bool (fx> (fxand (f64->f32-bits x) 2147483647) 2139095040))
+(def- f32-inf? ((x f64)) -> bool (fx= (fxand (f64->f32-bits x) 2147483647) 2139095040))
+(def- f32-finite? ((x f64)) -> bool (fx< (fxand (f64->f32-bits x) 2147483647) 2139095040))
+(def- f32-signbit ((x f64)) -> bool (not (fx= (fxand (f64->f32-bits x) 2147483648) 0)))
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- f64-nan? ((x f64)) -> bool (not (f64= x x)))
+(def- k-nan () -> f64 (f32-bits->f64 2143289344))
+(def- k-pos-inf () -> f64 (f32-bits->f64 2139095040))
+(def- k-neg-inf () -> f64 (f32-bits->f64 4286578688))
+(def- k-neg-zero () -> f64 (f32-bits->f64 2147483648))
+
+;; Matches C float_close(got, ref, atol, rtol) with NaN, signed Inf, and finite tolerance.
+(def- float-close? ((got f64) (ref f64) (atol f64) (rtol f64)) -> bool
+  (cond
+    ((f32-nan? ref) (f32-nan? got))
+    ((f32-inf? ref) (and (f32-inf? got) (eq (f32-signbit got) (f32-signbit ref))))
+    ((not (f32-finite? got)) nil)
+    (t (not (f64> (f64-abs (f64- got ref)) (f64+ atol (f64* rtol (f64-abs ref))))))))
+
+;; Checks every float element in [0..n) against ref with (atol, rtol).
+(def- check-array-close ((tag str) (got int) (ref int) (i i64) (n i64) (atol f64) (rtol f64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0
+    (let ((g (ffi-read-f32 got (fx* i 4))) (r (ffi-read-f32 ref (fx* i 4))))
+      (if (float-close? g r atol rtol)
+        (check-array-close tag got ref (fx+ i 1) n atol rtol)
+        (fail! tag (cat "idx=" (str i) " got=" (str g) " ref=" (str r)))))))
+
+;; Buffer fill helpers.
+(def- fill-rng-f32 ((rng int) (buf int) (i i64) (n i64) (lo f64) (hi f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 buf (fx* i 4) (rng-f32 rng lo hi)) (fill-rng-f32 rng buf (fx+ i 1) n lo hi))))
+(def- fill-rng-i8 ((rng int) (buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 buf i (fxand (rng-i8 rng) 255)) (fill-rng-i8 rng buf (fx+ i 1) n))))
+(def- fill-rng-u8 ((rng int) (buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-u8 buf i (fxand (rng-u32 rng) 255)) (fill-rng-u8 rng buf (fx+ i 1) n))))
+(def- fill-const-f32 ((buf int) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 buf (fx* i 4) v) (fill-const-f32 buf (fx+ i 1) n v))))
+(def- write-f32-list ((buf int) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f32 buf (fx* 4 i) (car xs)) (write-f32-list buf (cdr xs) (fx+ i 1)))))
+
+;; --- Independent FP64 scalar reference kernels ---
+
+(def- ref-gemm-k ((a int) (b int) (mi i64) (ni i64) (rows i64) (cols i64) (kdim i64) (ta bool) (tb bool) (ki i64) (acc f64)) -> f64 !ffi
+  (if (fx>= ki kdim) acc
+    (let ((av (ffi-read-f32 a (fx* 4 (if ta (fx+ (fx* ki rows) mi) (fx+ (fx* mi kdim) ki)))))
+          (bv (ffi-read-f32 b (fx* 4 (if tb (fx+ (fx* ni kdim) ki) (fx+ (fx* ki cols) ni))))))
+      (ref-gemm-k a b mi ni rows cols kdim ta tb (fx+ ki 1) (f64+ acc (f64* av bv))))))
+
+(def- ref-gemm-mn ((a int) (b int) (c int) (mi i64) (ni i64) (rows i64) (cols i64) (kdim i64) (ta bool) (tb bool)) -> i64 !ffi
+  (cond
+    ((fx>= mi rows) 0)
+    ((fx>= ni cols) (ref-gemm-mn a b c (fx+ mi 1) 0 rows cols kdim ta tb))
+    (t (ffi-write-f32 c (fx* 4 (fx+ (fx* mi cols) ni)) (ref-gemm-k a b mi ni rows cols kdim ta tb 0 0.0))
+       (ref-gemm-mn a b c mi (fx+ ni 1) rows cols kdim ta tb))))
+
+(def- ref-q8-0-k ((a int) (w int) (mi i64) (ni i64) (kdim i64) (ki i64) (acc f64)) -> f64 !ffi
+  (if (fx>= ki kdim) acc
+    (ref-q8-0-k a w mi ni kdim (fx+ ki 1)
+      (f64+ acc (f64* (ffi-read-f32 a (fx* 4 (fx+ (fx* mi kdim) ki))) (f64 (rd-i8 w (fx+ (fx* ni kdim) ki))))))))
+
+(def- ref-q8-0-mn ((a int) (w int) (s int) (c int) (mi i64) (ni i64) (rows i64) (cols i64) (kdim i64)) -> i64 !ffi
+  (cond
+    ((fx>= mi rows) 0)
+    ((fx>= ni cols) (ref-q8-0-mn a w s c (fx+ mi 1) 0 rows cols kdim))
+    (t (ffi-write-f32 c (fx* 4 (fx+ (fx* mi cols) ni)) (f64* (ref-q8-0-k a w mi ni kdim 0 0.0) (ffi-read-f32 s (fx* 4 ni))))
+       (ref-q8-0-mn a w s c mi (fx+ ni 1) rows cols kdim))))
+
+(def- ref-q4-grp ((ag int) (wg int) (j i64) (gsz i64) (gd f64)) -> f64 !ffi
+  (if (fx>= j gsz) gd
+    (let ((b (ffi-read-u8 wg (fxshr j 1)))
+          (a0 (ffi-read-f32 ag (fx* 4 j))) (a1 (ffi-read-f32 ag (fx* 4 (fx+ j 1)))))
+      (ref-q4-grp ag wg (fx+ j 2) gsz
+        (f64+ gd (f64+ (f64* a0 (f64 (fx- (fxand b 15) 8)))
+                       (f64* a1 (f64 (fx- (fxand (fxshr b 4) 15) 8)))))))))
+
+(def- ref-q4-ng ((a int) (w int) (s int) (mi i64) (ni i64) (kdim i64) (gsz i64) (ng i64) (gi i64) (tot f64)) -> f64 !ffi
+  (if (fx>= gi ng) tot
+    (let* ((ag (+ a (fx* 4 (fx+ (fx* mi kdim) (fx* gi gsz)))))
+           (wg (+ w (fx+ (fx* ni (fx/ kdim 2)) (fx* gi (fx/ gsz 2)))))
+           (gd (ref-q4-grp ag wg 0 gsz 0.0))
+           (sc (ffi-read-f32 s (fx* 4 (fx+ (fx* ni ng) gi)))))
+      (ref-q4-ng a w s mi ni kdim gsz ng (fx+ gi 1) (f64+ tot (f64* gd sc))))))
+
+(def- ref-q4-mn ((a int) (w int) (s int) (c int) (mi i64) (ni i64) (rows i64) (cols i64) (kdim i64) (gsz i64)) -> i64 !ffi
+  (cond
+    ((fx>= mi rows) 0)
+    ((fx>= ni cols) (ref-q4-mn a w s c (fx+ mi 1) 0 rows cols kdim gsz))
+    (t (ffi-write-f32 c (fx* 4 (fx+ (fx* mi cols) ni)) (ref-q4-ng a w s mi ni kdim gsz (fx/ kdim gsz) 0 0.0))
+       (ref-q4-mn a w s c mi (fx+ ni 1) rows cols kdim gsz))))
+
+(def- sum-sq-f32 ((x int) (base i64) (j i64) (D i64) (s f64)) -> f64 !ffi
+  (if (fx>= j D) s
+    (let ((v (ffi-read-f32 x (fx* 4 (fx+ base j)))))
+      (sum-sq-f32 x base (fx+ j 1) D (f64+ s (f64* v v))))))
+
+(def- write-rms-row ((x int) (w int) (y int) (base i64) (j i64) (D i64) (inv f64)) -> i64 !ffi
+  (if (fx>= j D) 0
+    (let* ((v0 (f64* (ffi-read-f32 x (fx* 4 (fx+ base j))) inv))
+           (v1 (if (= w 0) v0 (f64* v0 (ffi-read-f32 w (fx* 4 j))))))
+      (ffi-write-f32 y (fx* 4 (fx+ base j)) v1)
+      (write-rms-row x w y base (fx+ j 1) D inv))))
+
+(def- ref-rmsnorm ((x int) (w int) (y int) (r i64) (rows i64) (D i64) (eps f64)) -> i64 !ffi
+  (if (or (fx>= r rows) (fx<= D 0)) 0
+    (let* ((base (fx* r D))
+           (inv (f64/ 1.0 (m-sqrt (f64+ (f64/ (sum-sq-f32 x base 0 D 0.0) (f64 D)) eps)))))
+      (write-rms-row x w y base 0 D inv)
+      (ref-rmsnorm x w y (fx+ r 1) rows D eps))))
+
+(def- sum-f32 ((x int) (base i64) (j i64) (D i64) (s f64)) -> f64 !ffi
+  (if (fx>= j D) s (sum-f32 x base (fx+ j 1) D (f64+ s (ffi-read-f32 x (fx* 4 (fx+ base j)))))))
+
+(def- sum-var-f32 ((x int) (base i64) (j i64) (hdim i64) (mean f64) (s f64)) -> f64 !ffi
+  (if (fx>= j hdim) s
+    (let ((diff (f64- (ffi-read-f32 x (fx* 4 (fx+ base j))) mean)))
+      (sum-var-f32 x base (fx+ j 1) hdim mean (f64+ s (f64* diff diff))))))
+
+(def- write-ln-row ((x int) (w int) (b int) (y int) (base i64) (j i64) (D i64) (mean f64) (inv f64)) -> i64 !ffi
+  (if (fx>= j D) 0
+    (let* ((v0 (f64* (f64- (ffi-read-f32 x (fx* 4 (fx+ base j))) mean) inv))
+           (v1 (if (= w 0) v0 (f64* v0 (ffi-read-f32 w (fx* 4 j)))))
+           (v2 (if (= b 0) v1 (f64+ v1 (ffi-read-f32 b (fx* 4 j))))))
+      (ffi-write-f32 y (fx* 4 (fx+ base j)) v2)
+      (write-ln-row x w b y base (fx+ j 1) D mean inv))))
+
+(def- ref-layernorm ((x int) (w int) (b int) (y int) (r i64) (rows i64) (D i64) (eps f64)) -> i64 !ffi
+  (if (or (fx>= r rows) (fx<= D 0)) 0
+    (let* ((base (fx* r D))
+           (mean (f64/ (sum-f32 x base 0 D 0.0) (f64 D)))
+           (inv (f64/ 1.0 (m-sqrt (f64+ (f64/ (sum-var-f32 x base 0 D mean 0.0) (f64 D)) eps)))))
+      (write-ln-row x w b y base 0 D mean inv)
+      (ref-layernorm x w b y (fx+ r 1) rows D eps))))
+
+(def- sm-max-row ((x int) (base i64) (j i64) (D i64) (m f64) (hn bool)) -> (pair f64 bool) !ffi
+  (if (fx>= j D) (cons m hn)
+    (let ((v (ffi-read-f32 x (fx* 4 (fx+ base j)))))
+      (cond
+        ((f32-nan? v) (sm-max-row x base (fx+ j 1) D m t))
+        ((f64> v m) (sm-max-row x base (fx+ j 1) D v hn))
+        (t (sm-max-row x base (fx+ j 1) D m hn))))))
+
+(def- sm-exp-row ((x int) (y int) (base i64) (j i64) (D i64) (m f64) (s f64)) -> f64 !ffi
+  (if (fx>= j D) s
+    (let ((e (m-exp (f64- (ffi-read-f32 x (fx* 4 (fx+ base j))) m))))
+      (ffi-write-f32 y (fx* 4 (fx+ base j)) e)
+      (sm-exp-row x y base (fx+ j 1) D m (f64+ s e)))))
+
+(def- sm-div-row ((y int) (base i64) (j i64) (D i64) (sum f64)) -> i64 !ffi
+  (if (fx>= j D) 0
+    (progn
+      (ffi-write-f32 y (fx* 4 (fx+ base j)) (f64/ (ffi-read-f32 y (fx* 4 (fx+ base j))) sum))
+      (sm-div-row y base (fx+ j 1) D sum))))
+
+(def- ref-softmax ((x int) (y int) (r i64) (rows i64) (D i64)) -> i64 !ffi
+  (if (or (fx>= r rows) (fx<= D 0)) 0
+    (let* ((base (fx* r D))
+           (mr (sm-max-row x base 0 D (k-neg-inf) nil))
+           (m (car mr)))
+      (if (or (cdr mr) (not (f32-finite? m)))
+        (fill-const-f32 (+ y (fx* 4 base)) 0 D (k-nan))
+        (sm-div-row y base 0 D (sm-exp-row x y base 0 D m 0.0)))
+      (ref-softmax x y (fx+ r 1) rows D))))
+
+(def- ref-rope-k ((x int) (c int) (s int) (y int) (base i64) (si i64) (half i64) (D i64) (bwd bool) (il bool) (k i64)) -> i64 !ffi
+  (if (fx>= k half)
+    (if (not (fx= (fxand D 1) 0))
+      (progn (ffi-write-f32 y (fx* 4 (fx+ base (fx- D 1))) (ffi-read-f32 x (fx* 4 (fx+ base (fx- D 1))))) 0)
+      0)
+    (let* ((cv (ffi-read-f32 c (fx* 4 (fx+ (fx* si half) k))))
+           (sv (ffi-read-f32 s (fx* 4 (fx+ (fx* si half) k))))
+           (i0 (if il (fx+ base (fx* 2 k)) (fx+ base k)))
+           (i1 (if il (fx+ base (fx+ (fx* 2 k) 1)) (fx+ base (fx+ half k))))
+           (x0 (ffi-read-f32 x (fx* 4 i0))) (x1 (ffi-read-f32 x (fx* 4 i1)))
+           (y0 (if bwd (f64+ (f64* x0 cv) (f64* x1 sv)) (f64- (f64* x0 cv) (f64* x1 sv))))
+           (y1 (if bwd (f64- (f64* x1 cv) (f64* x0 sv)) (f64+ (f64* x0 sv) (f64* x1 cv)))))
+      (ffi-write-f32 y (fx* 4 i0) y0) (ffi-write-f32 y (fx* 4 i1) y1)
+      (ref-rope-k x c s y base si half D bwd il (fx+ k 1)))))
+
+(def- ref-rope ((x int) (c int) (s int) (y int) (r i64) (rows i64) (seq i64) (D i64) (bwd bool) (il bool)) -> i64 !ffi
+  (if (fx>= r rows) 0
+    (progn
+      (ref-rope-k x c s y (fx* r D) (fxmod r seq) (fx/ D 2) D bwd il 0)
+      (ref-rope x c s y (fx+ r 1) rows seq D bwd il))))
+
+(def- pa-dot-ref ((q int) (kp int) (off i64) (di i64) (hdim i64) (ac f64)) -> f64 !ffi
+  (if (fx>= di hdim) ac
+    (pa-dot-ref q kp off (fx+ di 1) hdim
+      (f64+ ac (f64* (ffi-read-f32 q (fx* 4 di)) (ffi-read-f32 kp (fx* 4 (fx+ off di))))))))
+
+(def- pa-scores-loop ((q int) (kp int) (bt int) (scores int) (n-kv i64) (kv-h i64) (bsz i64)
+                      (hdim i64) (k-lim i64) (scale f64) (t-i i64) (m f64) (hn bool)) -> (pair f64 bool) !ffi
+  (if (fx>= t-i k-lim) (cons m hn)
+    (let* ((phys (ffi-read-i32 bt (fx* 4 (fx/ t-i bsz))))
+           (off (fx* (fx+ (fx* (fx+ (fx* phys n-kv) kv-h) bsz) (fxmod t-i bsz)) hdim))
+           (sc (f64* (pa-dot-ref q kp off 0 hdim 0.0) scale)))
+      (ffi-write-f64 scores (fx* 8 t-i) sc)
+      (cond
+        ((or (f64-nan? sc) (f64= sc (k-pos-inf))) (pa-scores-loop q kp bt scores n-kv kv-h bsz hdim k-lim scale (fx+ t-i 1) m t))
+        ((f64> sc m) (pa-scores-loop q kp bt scores n-kv kv-h bsz hdim k-lim scale (fx+ t-i 1) sc hn))
+        (t (pa-scores-loop q kp bt scores n-kv kv-h bsz hdim k-lim scale (fx+ t-i 1) m hn))))))
+
+(def- pa-acc-d ((acc int) (vp int) (off i64) (p f64) (di i64) (hdim i64)) -> i64 !ffi
+  (if (fx>= di hdim) 0
+    (progn
+      (ffi-write-f64 acc (fx* 8 di) (f64+ (ffi-read-f64 acc (fx* 8 di)) (f64* p (ffi-read-f32 vp (fx* 4 (fx+ off di))))))
+      (pa-acc-d acc vp off p (fx+ di 1) hdim))))
+
+(def- pa-accum-loop ((scores int) (vp int) (bt int) (acc int) (n-kv i64) (kv-h i64) (bsz i64)
+                     (hdim i64) (k-lim i64) (m f64) (t-i i64) (ls f64)) -> f64 !ffi
+  (if (fx>= t-i k-lim) ls
+    (let ((sv (ffi-read-f64 scores (fx* 8 t-i))))
+      (if (f64= sv (k-neg-inf))
+        (pa-accum-loop scores vp bt acc n-kv kv-h bsz hdim k-lim m (fx+ t-i 1) ls)
+        (let* ((p (m-exp (f64- sv m)))
+               (phys (ffi-read-i32 bt (fx* 4 (fx/ t-i bsz))))
+               (off (fx* (fx+ (fx* (fx+ (fx* phys n-kv) kv-h) bsz) (fxmod t-i bsz)) hdim)))
+          (pa-acc-d acc vp off p 0 hdim)
+          (pa-accum-loop scores vp bt acc n-kv kv-h bsz hdim k-lim m (fx+ t-i 1) (f64+ ls p)))))))
+
+(def- pa-norm-out ((acc int) (out int) (l f64) (di i64) (hdim i64)) -> i64 !ffi
+  (if (fx>= di hdim) 0
+    (progn (ffi-write-f32 out (fx* 4 di) (f64/ (ffi-read-f64 acc (fx* 8 di)) l))
+           (pa-norm-out acc out l (fx+ di 1) hdim))))
+
+(def- ref-paged-attn ((q int) (kp int) (vp int) (bt int) (n-kv i64) (kv-h i64) (bsz i64)
+                      (D i64) (k-lim i64) (scale f64) (out int)) -> i64 !ffi
+  (if (fx<= k-lim 0)
+    (fill-const-f32 out 0 D 0.0)
+    (let* ((scores (c-calloc k-lim 8))
+           (ms (pa-scores-loop q kp bt scores n-kv kv-h bsz D k-lim scale 0 (k-neg-inf) nil))
+           (m (car ms)))
+      (cond
+        ((cdr ms) (fill-const-f32 out 0 D (k-nan)))
+        ((f64= m (k-neg-inf)) (fill-const-f32 out 0 D 0.0))
+        (t (let* ((acc (c-calloc D 8))
+                  (l (pa-accum-loop scores vp bt acc n-kv kv-h bsz D k-lim m 0 0.0)))
+             (pa-norm-out acc out l 0 D)
+             (c-free acc))))
+      (c-free scores) 0)))
+
+;; --- Test suites ---
+
+(def- test-gemv-pair ((rng int) (N i64) (K i64)) -> i64 (!io !ffi)
+  (if (and (fx> N 33) (fx> K 33) (or (not (fx= N 65)) (not (fx= K 65)))) 0
+    (let* ((a (c-malloc (fx* 4 (if (fx> K 0) K 1))))
+           (b (c-malloc (fx* 4 (if (fx> (fx* N K) 0) (fx* N K) 1))))
+           (got (c-malloc (fx* 4 (if (fx> N 0) N 1))))
+           (ref (c-malloc (fx* 4 (if (fx> N 0) N 1)))))
+      (fill-rng-f32 rng a 0 K -2.0 2.0) (fill-rng-f32 rng b 0 (fx* N K) -2.0 2.0)
+      (m13-gemv-f32 a b got N K 0) (ref-gemm-mn a b ref 0 0 1 N K nil nil)
+      (check-array-close "gemv_f32" got ref 0 N 0.0001 0.00001)
+      (m13-gemv-f32 a b got N K 1) (ref-gemm-mn a b ref 0 0 1 N K nil t)
+      (check-array-close "gemv_f32" got ref 0 N 0.0001 0.00001)
+      (c-free a) (c-free b) (c-free got) (c-free ref) 0)))
+
+(def- test-gemm-one ((rng int) (M i64) (N i64) (K i64)) -> i64 (!io !ffi)
+  (let* ((asz (if (fx> (fx* M K) 0) (fx* M K) 1))
+         (bsz (if (fx> (fx* K N) 0) (fx* K N) 1))
+         (csz (if (fx> (fx* M N) 0) (fx* M N) 1))
+         (a (c-malloc (fx* 4 asz))) (b (c-malloc (fx* 4 bsz)))
+         (got (c-malloc (fx* 4 csz))) (ref (c-malloc (fx* 4 csz))))
+    (fill-rng-f32 rng a 0 asz -1.5 1.5) (fill-rng-f32 rng b 0 bsz -1.5 1.5)
+    (m13-gemm-f32 a b got M N K 0 0) (ref-gemm-mn a b ref 0 0 M N K nil nil) (check-array-close "gemm_f32" got ref 0 (fx* M N) 0.0005 0.00001)
+    (m13-gemm-f32 a b got M N K 0 1) (ref-gemm-mn a b ref 0 0 M N K nil t)   (check-array-close "gemm_f32" got ref 0 (fx* M N) 0.0005 0.00001)
+    (m13-gemm-f32 a b got M N K 1 0) (ref-gemm-mn a b ref 0 0 M N K t nil)   (check-array-close "gemm_f32" got ref 0 (fx* M N) 0.0005 0.00001)
+    (m13-gemm-f32 a b got M N K 1 1) (ref-gemm-mn a b ref 0 0 M N K t t)     (check-array-close "gemm_f32" got ref 0 (fx* M N) 0.0005 0.00001)
+    (c-free a) (c-free b) (c-free got) (c-free ref) 0))
+
+(def- gemv-grid ((rng int) (dims (vec i64)) (in i64) (ik i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= in (len dims)) 0)
+    ((fx>= ik (len dims)) (gemv-grid rng dims (fx+ in 1) 0))
+    (t (test-gemv-pair rng (at dims in) (at dims ik)) (gemv-grid rng dims in (fx+ ik 1)))))
+
+(def- gemm-grid ((rng int) (mv (vec i64)) (nv (vec i64)) (kv (vec i64)) (im i64) (in i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= im (len mv)) 0)
+    ((fx>= in (len nv)) (gemm-grid rng mv nv kv (fx+ im 1) 0))
+    (t (test-gemm-one rng (at mv im) (at nv in) (at kv (fxmod (fx+ im in) (len kv))))
+       (gemm-grid rng mv nv kv im (fx+ in 1)))))
+
+(def- test-gemv-gemm ((rng int)) -> i64 (!io !ffi)
+  (gemv-grid rng (vec 0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 65) 0 0)
+  (gemm-grid rng (vec 0 1 3 4 5 7 8 9 13 17) (vec 0 1 3 4 5 7 9 17 33) (vec 0 1 3 7 17 65 131) 0 0)
+  (print "[PASS] FP32 GEMV & GEMM odd shapes (including KC=128 crossing)") 0)
+
+(def- fill-q8-w ((rng int) (w int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 w i (if (fx= (fxmod i 19) 0) 128 (fxand (rng-i8 rng) 255)))
+           (fill-q8-w rng w (fx+ i 1) n))))
+
+(def- sdot-ref-k ((aq int) (w int) (m i64) (n i64) (K i64) (j i64) (ac i64)) -> i64 !ffi
+  (if (fx>= j K) ac
+    (sdot-ref-k aq w m n K (fx+ j 1) (fx+ ac (fx* (rd-i8 aq (fx+ (fx* m K) j)) (rd-i8 w (fx+ (fx* n K) j)))))))
+
+(def- check-sdot-mn ((aq int) (w int) (sa int) (sw int) (ref int) (mi i64) (ni i64) (rows i64) (cols i64) (kdim i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= mi rows) 0)
+    ((fx>= ni cols) (check-sdot-mn aq w sa sw ref (fx+ mi 1) 0 rows cols kdim))
+    (t (let ((dg (m13-sdot-i8-row (+ aq (fx* mi kdim)) (+ w (fx* ni kdim)) kdim))
+             (dr (sdot-ref-k aq w mi ni kdim 0 0)))
+         (if (not (fx= dg dr)) (fail! "sdot_i8_row" "bit-exact int32 mismatch") 0)
+         (ffi-write-f32 ref (fx* 4 (fx+ (fx* mi cols) ni))
+           (f64* (f64* (f64 dr) (ffi-read-f32 sa (fx* 4 mi))) (ffi-read-f32 sw (fx* 4 ni))))
+         (check-sdot-mn aq w sa sw ref mi (fx+ ni 1) rows cols kdim)))))
+
+(def- test-q8-shape ((rng int) (M i64) (N i64) (K i64)) -> i64 (!io !ffi)
+  (let* ((mk (if (fx> (fx* M K) 0) (fx* M K) 1)) (nk (if (fx> (fx* N K) 0) (fx* N K) 1))
+         (a (c-malloc (fx* 4 mk))) (aq (c-malloc mk)) (w (c-malloc nk))
+         (sa (c-malloc (fx* 4 M))) (sw (c-malloc (fx* 4 N)))
+         (got (c-malloc (fx* 4 (fx* M N)))) (ref (c-malloc (fx* 4 (fx* M N)))))
+    (fill-rng-f32 rng a 0 (fx* M K) -3.0 3.0) (fill-rng-i8 rng aq 0 (fx* M K))
+    (fill-q8-w rng w 0 (fx* N K))
+    (fill-rng-f32 rng sa 0 M 0.01 0.5) (fill-rng-f32 rng sw 0 N 0.01 0.5)
+    (m13-q8-0-gemm a w sw got M N K) (ref-q8-0-mn a w sw ref 0 0 M N K)
+    (check-array-close "q8_0_gemm_f32" got ref 0 (fx* M N) 0.001 0.00001)
+    (check-sdot-mn aq w sa sw ref 0 0 M N K)
+    (m13-q8-sdot-gemm aq sa w sw got M N K)
+    (check-array-close "q8_sdot_gemm_f32" got ref 0 (fx* M N) 0.0 0.0)
+    (c-free a) (c-free aq) (c-free w) (c-free sa) (c-free sw) (c-free got) (c-free ref) 0))
+
+(def- test-q8-shapes ((rng int) (ks (vec i64)) (ns (vec i64)) (ik i64)) -> i64 (!io !ffi)
+  (if (fx>= ik (len ks)) 0
+    (progn (test-q8-shape rng (fx+ (fxmod ik 4) 1) (at ns (fxmod ik (len ns))) (at ks ik))
+           (test-q8-shapes rng ks ns (fx+ ik 1)))))
+
+(def- check-large-k-sdot ((bsw int) (bo int) (exp-dot i64) (ni i64) (bn i64)) -> i64 (!io !ffi)
+  (if (fx>= ni bn) 0
+    (let ((ev (to-f32 (f64* (f64* (f64 exp-dot) (to-f32 0.001)) (ffi-read-f32 bsw (fx* ni 4))))))
+      (if (not (float-close? (ffi-read-f32 bo (fx* ni 4)) ev 0.0 0.0))
+        (fail! "q8_sdot_large_k" "large-K SDOT GEMV mismatch or int32 overflow") 0)
+      (check-large-k-sdot bsw bo exp-dot (fx+ ni 1) bn))))
+
+(def- test-q8-and-sdot ((rng int)) -> i64 (!io !ffi)
+  (test-q8-shapes rng (vec 0 1 2 3 7 15 16 17 31 32 33 47 63 64 65) (vec 1 3 4 5 9 17) 0)
+  (let ((ab (c-malloc (fx* 33 4))) (wb (c-malloc 33)) (sc (c-malloc 4)) (or-b (c-calloc 1 4)))
+    (fill-const-f32 ab 0 33 1e37) (c-memset wb 100 33) (ffi-write-f32 sc 0 1e-37)
+    (m13-q8-0-gemv ab wb sc or-b 1 33)
+    (if (not (float-close? (ffi-read-f32 or-b 0) 3300.0 0.01 0.00001))
+      (fail! "q8_0_overflow_recovery" "expected finite recovered value 3300.0") 0)
+    (c-free ab) (c-free wb) (c-free sc) (c-free or-b))
+  (let* ((bk 140003) (bn 5)
+         (ba (c-malloc bk)) (bw (c-malloc (fx* bn bk)))
+         (bsw (c-malloc (fx* bn 4))) (bo (c-calloc bn 4))
+         (exp-dot (fx* bk (fx* 128 128))))
+    (c-memset ba 128 bk) (c-memset bw 128 (fx* bn bk))
+    (write-f32-list bsw (list 1e-6 2e-6 0.5e-6 -1e-6 1.5e-6) 0)
+    (let ((gdot (m13-sdot-i8-row-i64 ba bw bk)))
+      (if (not (fx= gdot exp-dot)) (fail! "sdot_large_k" (cat "got " (str gdot) " expected " (str exp-dot))) 0))
+    (m13-q8-sdot-gemv ba 0.001 bw bsw bo bn bk)
+    (check-large-k-sdot bsw bo exp-dot 0 bn)
+    (c-free ba) (c-free bw) (c-free bsw) (c-free bo))
+  (let ((qi (c-calloc 17 4)) (qo (c-malloc 17)) (qs (c-malloc 4)))
+    (ffi-write-f32 qs 0 -1.0)
+    (if (or (fx= (m13-quant-row-q8 qi qo 17 qs) 0) (not (f64= (ffi-read-f32 qs 0) 0.0)))
+      (fail! "quantize_row_q8_s8" "zero row failed") 0)
+    (ffi-write-f32 qi 20 (k-nan))
+    (if (not (fx= (m13-quant-row-q8 qi qo 17 qs) 0))
+      (fail! "quantize_row_q8_s8" "failed to reject NaN") 0)
+    (c-free qi) (c-free qo) (c-free qs))
+  (print "[PASS] Q8_0 dequant-GEMM, bit-exact SDOT (including K=140003), overflow recovery") 0)
+
+(def- q4-sdot-grp ((aq int) (wg int) (g i64) (j i64) (d i64)) -> i64 !ffi
+  (if (fx>= j 32) d
+    (let ((b (ffi-read-u8 wg (fxshr j 1))))
+      (q4-sdot-grp aq wg g (fx+ j 2)
+        (fx+ d (fx+ (fx* (rd-i8 aq (fx+ (fx* g 32) j)) (fx- (fxand b 15) 8))
+                    (fx* (rd-i8 aq (fx+ (fx* g 32) (fx+ j 1))) (fx- (fxand (fxshr b 4) 15) 8))))))))
+
+(def- q4-sdot-ng ((aq int) (asc int) (w int) (s int) (n i64) (K i64) (ng i64) (g i64) (ac f64)) -> f64 !ffi
+  (if (fx>= g ng) ac
+    (let* ((wg (+ w (fx+ (fx* n (fx/ K 2)) (fx* g 16))))
+           (gd (q4-sdot-grp aq wg g 0 0)))
+      (q4-sdot-ng aq asc w s n K ng (fx+ g 1)
+        (f64+ ac (f64* (f64* (f64 gd) (ffi-read-f32 asc (fx* 4 g))) (ffi-read-f32 s (fx* 4 (fx+ (fx* n ng) g)))))))))
+
+(def- q4-sdot-ref-n ((aq int) (asc int) (w int) (s int) (ref int) (ni i64) (cols i64) (kdim i64) (ng i64)) -> i64 !ffi
+  (if (fx>= ni cols) 0
+    (progn (ffi-write-f32 ref (fx* 4 ni) (q4-sdot-ng aq asc w s ni kdim ng 0 0.0))
+           (q4-sdot-ref-n aq asc w s ref (fx+ ni 1) cols kdim ng))))
+
+(def- test-q4-shape ((rng int) (K i64) (gsz i64)) -> i64 (!io !ffi)
+  (let* ((M 3) (N 9) (ng (fx/ K gsz))
+         (a (c-malloc (fx* 4 (fx* M K)))) (w (c-malloc (fx* N (fx/ K 2))))
+         (s (c-malloc (fx* 4 (fx* N ng)))) (got (c-malloc (fx* 4 (fx* M N))))
+         (ref (c-malloc (fx* 4 (fx* M N)))))
+    (fill-rng-f32 rng a 0 (fx* M K) -2.0 2.0) (fill-rng-u8 rng w 0 (fx* N (fx/ K 2)))
+    (fill-rng-f32 rng s 0 (fx* N ng) 0.01 0.5)
+    (m13-q4-gemm a w s got M N K gsz) (ref-q4-mn a w s ref 0 0 M N K gsz)
+    (check-array-close "q4_g32_gemm_f32" got ref 0 (fx* M N) 0.001 0.00001)
+    (if (fx= gsz 32)
+      (let ((aq (c-malloc K)) (asc (c-malloc (fx* 4 ng))))
+        (fill-rng-i8 rng aq 0 K) (fill-rng-f32 rng asc 0 ng 0.01 0.25)
+        (m13-q4-sdot-gemv aq asc w s got N K)
+        (q4-sdot-ref-n aq asc w s ref 0 N K ng)
+        (check-array-close "q4_g32_sdot_gemv_f32" got ref 0 N 0.0 0.0)
+        (c-free aq) (c-free asc))
+      0)
+    (c-free a) (c-free w) (c-free s) (c-free got) (c-free ref) 0))
+
+(def- q4-grid ((rng int) (ks (vec i64)) (gs (vec i64)) (ig i64) (ik i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= ig (len gs)) 0)
+    ((fx>= ik (len ks)) (q4-grid rng ks gs (fx+ ig 1) 0))
+    (t (let ((K (at ks ik)) (g (at gs ig)))
+         (if (fx= (fxmod K g) 0) (test-q4-shape rng K g) 0)
+         (q4-grid rng ks gs ig (fx+ ik 1))))))
+
+(def- test-q4-g32 ((rng int)) -> i64 (!io !ffi)
+  (q4-grid rng (vec 32 64 96 128) (vec 32 64) 0 0)
+  (let ((ab (c-malloc (fx* 32 4))) (wb (c-malloc 16)) (st (c-malloc 4)) (yr (c-calloc 1 4)))
+    (fill-const-f32 ab 0 32 1e38) (c-memset wb 255 16) (ffi-write-f32 st 0 1e-38)
+    (m13-q4-gemv ab wb st yr 1 32 32)
+    (if (not (float-close? (ffi-read-f32 yr 0) 224.0 0.001 0.00001))
+      (fail! "q4_g32_overflow_recovery" "expected finite recovered 224.0") 0)
+    (c-free ab) (c-free wb) (c-free st) (c-free yr))
+  (print "[PASS] Q4_G32 dequant-GEMM, bit-exact SDOT, overflow recovery") 0)
+
+(def- fill-act-ref ((x int) (ref int) (kind i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((xv (ffi-read-f32 x (fx* 4 i)))
+           (rv (cond
+                 ((fx= kind 0) (m13-silu-sc xv))
+                 ((fx= kind 1) (f64* (m13-silu-sc xv) xv))
+                 ((fx= kind 2) (m13-gelu-sc xv))
+                 (t (m13-gelu-tanh-sc xv)))))
+      (ffi-write-f32 ref (fx* 4 i) rv)
+      (fill-act-ref x ref kind (fx+ i 1) n))))
+
+(def- fill-rope-cs ((cv int) (sn int) (S i64) (half i64) (D i64) (si i64) (k i64)) -> i64 !ffi
+  (cond
+    ((fx>= si S) 0)
+    ((fx>= k half) (fill-rope-cs cv sn S half D (fx+ si 1) 0))
+    (t (let ((th (f64* (f64 (fx+ si 1)) (m-pow 10000.0 (f64/ (f64* -2.0 (f64 k)) (f64 D))))))
+         (ffi-write-f32 cv (fx* 4 (fx+ (fx* si half) k)) (m-cos th))
+         (ffi-write-f32 sn (fx* 4 (fx+ (fx* si half) k)) (m-sin th))
+         (fill-rope-cs cv sn S half D si (fx+ k 1))))))
+
+(def- test-norm-dim ((rng int) (D i64)) -> i64 (!io !ffi)
+  (let* ((rows 3) (n (fx* rows D))
+         (sz (if (fx> n 0) n 1)) (dsz (if (fx> D 0) D 1))
+         (x (c-malloc (fx* 4 sz))) (w (c-malloc (fx* 4 dsz))) (b (c-malloc (fx* 4 dsz)))
+         (got (c-malloc (fx* 4 sz))) (ref (c-malloc (fx* 4 sz))))
+    (fill-rng-f32 rng x 0 sz -5.0 5.0) (fill-rng-f32 rng w 0 dsz 0.5 1.5) (fill-rng-f32 rng b 0 dsz -0.5 0.5)
+    (m13-rmsnorm x w got rows D 1e-5) (ref-rmsnorm x w ref 0 rows D (to-f32 1e-5)) (check-array-close "rmsnorm_w" got ref 0 n 1e-6 1e-6)
+    (m13-rmsnorm x 0 got rows D 1e-5) (ref-rmsnorm x 0 ref 0 rows D (to-f32 1e-5)) (check-array-close "rmsnorm_now" got ref 0 n 1e-6 1e-6)
+    (m13-layernorm x w b got rows D 1e-5) (ref-layernorm x w b ref 0 rows D (to-f32 1e-5)) (check-array-close "layernorm_wb" got ref 0 n 1e-6 1e-6)
+    (m13-softmax x got rows D) (ref-softmax x ref 0 rows D) (check-array-close "softmax" got ref 0 n 1e-6 1e-5)
+    (m13-silu x got n) (fill-act-ref x ref 0 0 n) (check-array-close "silu" got ref 0 n 1e-6 1e-5)
+    (m13-silu-mul x x got n) (fill-act-ref x ref 1 0 n) (check-array-close "swiglu" got ref 0 n 1e-5 1e-5)
+    (m13-gelu x got n) (fill-act-ref x ref 2 0 n) (check-array-close "gelu_erf" got ref 0 n 2e-5 2e-5)
+    (m13-gelu-tanh x got n) (fill-act-ref x ref 3 0 n) (check-array-close "gelu_tanh" got ref 0 n 2e-5 2e-5)
+    (if (and (fx>= D 2) (fx= (fxand D 1) 0))
+      (let* ((S 2) (half (fx/ D 2))
+             (cv (c-malloc (fx* 4 (fx* S half)))) (sn (c-malloc (fx* 4 (fx* S half)))))
+        (fill-rope-cs cv sn S half D 0 0)
+        (m13-rope x cv sn got rows S D 0) (ref-rope x cv sn ref 0 rows S D nil nil) (check-array-close "rope_neox" got ref 0 n 1e-6 1e-6)
+        (m13-rope-il x cv sn got rows S D 0) (ref-rope x cv sn ref 0 rows S D nil t) (check-array-close "rope_interleaved" got ref 0 n 1e-6 1e-6)
+        (m13-rope x cv sn got rows S D 1) (ref-rope x cv sn ref 0 rows S D t nil) (check-array-close "rope_neox" got ref 0 n 1e-6 1e-6)
+        (m13-rope-il x cv sn got rows S D 1) (ref-rope x cv sn ref 0 rows S D t t) (check-array-close "rope_interleaved" got ref 0 n 1e-6 1e-6)
+        (c-memcpy got x (fx* 4 sz)) (m13-rope got cv sn got rows S D 0) (m13-rope got cv sn got rows S D 1)
+        (check-array-close "rope_roundtrip_inplace" got x 0 n 1e-5 1e-5)
+        (c-free cv) (c-free sn))
+      0)
+    (c-free x) (c-free w) (c-free b) (c-free got) (c-free ref) 0))
+
+(def- norm-dims-loop ((rng int) (ds (vec i64)) (id i64)) -> i64 (!io !ffi)
+  (if (fx>= id (len ds)) 0 (progn (test-norm-dim rng (at ds id)) (norm-dims-loop rng ds (fx+ id 1)))))
+
+(def- softmax-edge-loop ((cs (list (list f64))) (sx int) (sg int) (sr int)) -> i64 (!io !ffi)
+  (if (null cs) 0
+    (progn (write-f32-list sx (car cs) 0) (m13-softmax sx sg 1 5) (ref-softmax sx sr 0 1 5)
+           (check-array-close "softmax_edges" sg sr 0 5 1e-6 1e-5)
+           (softmax-edge-loop (cdr cs) sx sg sr))))
+
+(def- test-norms-softmax-acts-rope ((rng int)) -> i64 (!io !ffi)
+  (norm-dims-loop rng (vec 0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 65) 0)
+  (let ((ed (c-malloc 44)) (ya (c-malloc 44)) (ra (c-malloc 44)))
+    (write-f32-list ed (list (k-nan) (k-pos-inf) (k-neg-inf) 0.0 (k-neg-zero)
+                             -100.0 100.0 -0.01 0.01 1e-30 -1e-30) 0)
+    (m13-silu ed ya 11) (fill-act-ref ed ra 0 0 11) (check-array-close "silu_edges" ya ra 0 11 1e-6 1e-5)
+    (if (not (f32-signbit (ffi-read-f32 ya 16))) (fail! "silu_neg_zero" "lost -0.0f sign bit") 0)
+    (m13-gelu ed ya 11) (fill-act-ref ed ra 2 0 11) (check-array-close "gelu_edges" ya ra 0 11 2e-5 2e-5)
+    (m13-gelu-tanh ed ya 11) (fill-act-ref ed ra 3 0 11) (check-array-close "gelu_tanh_edges" ya ra 0 11 2e-5 2e-5)
+    (c-free ed) (c-free ya) (c-free ra))
+  (let ((sx (c-malloc 20)) (sg (c-malloc 20)) (sr (c-malloc 20)))
+    (softmax-edge-loop (list (list 1.0 (k-nan) 2.0 3.0 4.0)
+                             (list 1.0 (k-pos-inf) 2.0 3.0 4.0)
+                             (list (k-neg-inf) (k-neg-inf) (k-neg-inf) (k-neg-inf) (k-neg-inf))
+                             (list (k-neg-inf) 0.0 -1000.0 (k-neg-inf) 0.0)
+                             (list 10000.0 10001.0 9999.0 10000.5 9998.0))
+                       sx sg sr)
+    (c-free sx) (c-free sg) (c-free sr))
+  (print "[PASS] RMSNorm, LayerNorm, Softmax, SiLU/SwiGLU, GELU(erf+tanh), RoPE + IEEE edges") 0)
+
+(def- check-pa-dot4 ((q int) (kp int) (o4 int) (D i64) (j i64)) -> i64 (!io !ffi)
+  (if (fx>= j 4) 0
+    (let ((dj (m13-pa-dot q (+ kp (fx* (fx* j 4) D)) D)))
+      (if (not (fx= (f64->f32-bits dj) (f64->f32-bits (ffi-read-f32 o4 (fx* 4 j)))))
+        (fail! "paged_attn_dot_vs_dot4" "single-key dot != dot4 bit-for-bit") 0)
+      (check-pa-dot4 q kp o4 D (fx+ j 1)))))
+
+(def- check-pa-lims ((q int) (kp int) (vp int) (bt int) (got int) (ref int) (D i64) (sc f64) (lims (vec i64)) (il i64)) -> i64 (!io !ffi)
+  (if (fx>= il (len lims)) 0
+    (let ((kl (at lims il)))
+      (m13-pa-head q kp vp bt 2 1 4 D kl sc got)
+      (ref-paged-attn q kp vp bt 2 1 4 D kl sc ref)
+      (check-array-close "paged_attn" got ref 0 D 1e-5 1e-5)
+      (check-pa-lims q kp vp bt got ref D sc lims (fx+ il 1)))))
+
+(def- test-pa-dims ((rng int) (dims (vec i64)) (lims (vec i64)) (bt int) (o4 int) (id i64)) -> i64 (!io !ffi)
+  (if (fx>= id (len dims)) 0
+    (let* ((D (at dims id)) (pe (fx* 48 D))
+           (q (c-malloc (fx* 4 D))) (kp (c-malloc (fx* 4 pe))) (vp (c-malloc (fx* 4 pe)))
+           (got (c-malloc (fx* 4 D))) (ref (c-malloc (fx* 4 D)))
+           (sc (to-f32 (f64/ 1.0 (m-sqrt (f64 D))))))
+      (fill-rng-f32 rng q 0 D -1.0 1.0) (fill-rng-f32 rng kp 0 pe -1.0 1.0) (fill-rng-f32 rng vp 0 pe -2.0 2.0)
+      (m13-pa-dot4 q kp (+ kp (fx* 4 D)) (+ kp (fx* 8 D)) (+ kp (fx* 12 D)) D o4)
+      (check-pa-dot4 q kp o4 D 0)
+      (check-pa-lims q kp vp bt got ref D sc lims 0)
+      (c-free q) (c-free kp) (c-free vp) (c-free got) (c-free ref)
+      (test-pa-dims rng dims lims bt o4 (fx+ id 1)))))
+
+(def- fill-pa-ovf ((kp int) (vp int) (i i64) (pe i64)) -> i64 !ffi
+  (if (fx>= i pe) 0
+    (progn (ffi-write-f32 kp (fx* 4 i) 1e20) (ffi-write-f32 vp (fx* 4 i) (f64 (fx- (fxmod i 7) 3)))
+           (fill-pa-ovf kp vp (fx+ i 1) pe))))
+
+(def- test-paged-attn ((rng int)) -> i64 (!io !ffi)
+  (let ((bt (c-malloc 16)) (o4 (c-malloc 16)))
+    (ffi-write-i32 bt 0 4) (ffi-write-i32 bt 4 1) (ffi-write-i32 bt 8 5) (ffi-write-i32 bt 12 0)
+    (test-pa-dims rng (vec 1 3 4 5 15 16 17 33 64 65) (vec 0 1 3 4 5 9 13) bt o4 0)
+    (c-free bt) (c-free o4))
+  (let* ((D 17) (pe (fx* 8 D))
+         (q (c-malloc (fx* 4 D))) (kp (c-malloc (fx* 4 pe))) (vp (c-malloc (fx* 4 pe)))
+         (got (c-malloc (fx* 4 D))) (ref (c-malloc (fx* 4 D))) (bt2 (c-malloc 8)))
+    (ffi-write-i32 bt2 0 1) (ffi-write-i32 bt2 4 0)
+    (fill-const-f32 q 0 D 1e20) (fill-pa-ovf kp vp 0 pe)
+    (m13-pa-head q kp vp bt2 1 0 4 D 5 1e-40 got)
+    (ref-paged-attn q kp vp bt2 1 0 4 D 5 (to-f32 1e-40) ref)
+    (check-array-close "paged_attn_overflow_recovery" got ref 0 D 0.0001 0.00001)
+    (c-free q) (c-free kp) (c-free vp) (c-free got) (c-free ref) (c-free bt2))
+  (print "[PASS] PagedAttention odd head dims, non-contiguous blocks, FP64 recovery") 0)
+
+(def- g-alloc ((nb i64)) -> (vec int) (!io !ffi)
+  (let* ((bo (c-calloc 1 8)) (lo (c-calloc 1 8))
+         (p (m13-guard-alloc nb bo lo))
+         (mb (ffi-read-u64 bo 0)) (ml (ffi-read-u64 lo 0)))
+    (c-free bo) (c-free lo)
+    (if (= p 0) (fail! "guard_alloc" "mmap/mprotect failed") 0)
+    (vec p mb ml)))
+
+(def- g-free ((g (vec int))) -> i64 !ffi (m13-guard-free (at g 1) (at g 2)) 0)
+
+(def- fill-guard-x ((x int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 x (fx* 4 i) (f64* 0.1 (f64 (fxmod i 11)))) (fill-guard-x x (fx+ i 1) n))))
+
+(def- test-guard-page-oob () -> i64 (!io !ffi)
+  (let* ((M 5) (N 7) (K 33) (D 33)
+         (gA (g-alloc (fx* 4 (fx* M K)))) (gB (g-alloc (fx* 4 (fx* K N)))) (gC (g-alloc (fx* 4 (fx* M N))))
+         (gW8 (g-alloc (fx* N K))) (gAq (g-alloc (fx* M K)))
+         (gS (g-alloc (fx* 4 N))) (gSa (g-alloc (fx* 4 M)))
+         (gX (g-alloc (fx* 4 (fx* 3 D)))) (gY (g-alloc (fx* 4 (fx* 3 D))))
+         (gW (g-alloc (fx* 4 D))) (gBias (g-alloc (fx* 4 D)))
+         (A (at gA 0)) (B (at gB 0)) (C (at gC 0)) (W8 (at gW8 0)) (Aq (at gAq 0))
+         (S (at gS 0)) (Sa (at gSa 0)) (X (at gX 0)) (Y (at gY 0)) (W (at gW 0)) (Bias (at gBias 0)))
+    (fill-const-f32 A 0 (fx* M K) 0.25) (c-memset Aq 3 (fx* M K))
+    (fill-const-f32 B 0 (fx* K N) 0.5) (c-memset W8 251 (fx* N K))
+    (fill-const-f32 S 0 N 0.125) (fill-const-f32 Sa 0 M 0.25)
+    (fill-guard-x X 0 (fx* 3 D)) (fill-const-f32 W 0 D 1.0) (fill-const-f32 Bias 0 D 0.0)
+    (m13-gemv-f32 A B C N K 0) (m13-gemv-f32 A B C N K 1)
+    (m13-gemm-f32 A B C M N K 0 0) (m13-gemm-f32 A B C M N K 0 1)
+    (m13-q8-0-gemm A W8 S C M N K) (m13-q8-sdot-gemm Aq Sa W8 S C M N K)
+    (m13-rmsnorm X W Y 3 D 1e-5) (m13-layernorm X W Bias Y 3 D 1e-5)
+    (m13-softmax X Y 3 D) (m13-silu X Y (fx* 3 D)) (m13-silu-mul X X Y (fx* 3 D))
+    (m13-gelu X Y (fx* 3 D)) (m13-gelu-tanh X Y (fx* 3 D))
+    (let* ((gAq4 (g-alloc 256)) (gWq4 (g-alloc 160)) (gSq4 (g-alloc 40)) (gYq4 (g-alloc 20))
+           (gRx (g-alloc 408)) (gRy (g-alloc 408)) (gRc (g-alloc 136)) (gRs (g-alloc 136)))
+      (fill-const-f32 (at gAq4 0) 0 64 0.5) (c-memset (at gWq4 0) 151 160) (fill-const-f32 (at gSq4 0) 0 10 0.25)
+      (m13-q4-gemv (at gAq4 0) (at gWq4 0) (at gSq4 0) (at gYq4 0) 5 64 32)
+      (c-memset (at gRx 0) 0 408) (c-memset (at gRc 0) 0 136) (c-memset (at gRs 0) 0 136)
+      (m13-rope (at gRx 0) (at gRc 0) (at gRs 0) (at gRy 0) 3 2 34 0)
+      (m13-rope-il (at gRx 0) (at gRc 0) (at gRs 0) (at gRy 0) 3 2 34 1)
+      (g-free gAq4) (g-free gWq4) (g-free gSq4) (g-free gYq4)
+      (g-free gRx) (g-free gRy) (g-free gRc) (g-free gRs))
+    (g-free gA) (g-free gB) (g-free gC) (g-free gW8) (g-free gAq)
+    (g-free gS) (g-free gSa) (g-free gX) (g-free gY) (g-free gW) (g-free gBias))
+  (print "[PASS] Guard-page OOB tail checks (zero over-reads / over-writes)") 0)
+
+(def- check-msl-delims ((src str) (i i64) (n i64) (br i64) (pa i64) (bk i64)) -> i64 (!io !ffi)
+  (cond
+    ((or (fx< br 0) (fx< pa 0) (fx< bk 0))
+     (fail! "msl_check" "unbalanced delimiters in MSL source"))
+    ((fx>= i n)
+     (if (and (fx= br 0) (fx= pa 0) (fx= bk 0)) 0 (fail! "msl_check" "unclosed delimiters in MSL source")))
+    (t
+     (let ((c (byte src i)))
+       (cond
+         ((fx= c 123) (check-msl-delims src (fx+ i 1) n (fx+ br 1) pa bk))
+         ((fx= c 125) (check-msl-delims src (fx+ i 1) n (fx- br 1) pa bk))
+         ((fx= c 40)  (check-msl-delims src (fx+ i 1) n br (fx+ pa 1) bk))
+         ((fx= c 41)  (check-msl-delims src (fx+ i 1) n br (fx- pa 1) bk))
+         ((fx= c 91)  (check-msl-delims src (fx+ i 1) n br pa (fx+ bk 1)))
+         ((fx= c 93)  (check-msl-delims src (fx+ i 1) n br pa (fx- bk 1)))
+         (t           (check-msl-delims src (fx+ i 1) n br pa bk)))))))
+
+(def- check-msl-kernels ((src str) (i i64) (nk i64)) -> i64 (!io !ffi)
+  (if (fx>= i nk) 0
+    (let ((kp (m13-metal-kname i)))
+      (if (= kp 0) (fail! "msl_check" "NULL kernel name") 0)
+      (let* ((kn (let ((v (ffi-read-cstr kp 128))) (if (stringp v) v "")))
+             (nd (cat "kernel void " kn "(")))
+        (if (not (s/contains src nd)) (fail! "msl_check" (cat "missing kernel " nd)) 0))
+      (check-msl-kernels src (fx+ i 1) nk))))
+
+(def- metal-apple-sm-loop ((rng int) (mctx int) (ds (vec i64)) (ci i64)) -> i64 (!io !ffi)
+  (if (fx>= ci (len ds)) 0
+    (let* ((D (at ds ci)) (rows 16) (n (fx* rows D)) (nb (fx* n 4))
+           (hx (c-malloc nb)) (hy (c-malloc nb)) (href (c-malloc nb))
+           (gxp (c-calloc 1 8)) (gyp (c-calloc 1 8)))
+      (fill-rng-f32 rng hx 0 n -4.0 4.0) (ref-softmax hx href 0 rows D)
+      (let* ((r1 (m13-metal-alloc mctx nb gxp)) (r2 (m13-metal-alloc mctx nb gyp))
+             (gx (ffi-read-u64 gxp 0)) (gy (ffi-read-u64 gyp 0))
+             (r3 (if (and (fx= r1 0) (fx= r2 0)) (m13-metal-upload mctx gx hx nb) -1))
+             (r4 (if (fx= r3 0) (m13-metal-softmax mctx gx gy rows D) -1))
+             (r5 (if (fx= r4 0) (m13-metal-download mctx gy hy nb) -1)))
+        (if (not (fx= r5 0))
+          (let ((ep (m13-metal-err mctx)))
+            (fail! "metal_live_softmax" (if (= ep 0) "error" (let ((v (ffi-read-cstr ep 256))) (if (stringp v) v "error")))))
+          0)
+        (check-array-close "metal_live_softmax" hy href 0 n 1e-5 1e-5)
+        (if (or (not (fx= (m13-metal-free mctx gx) 0)) (not (fx= (m13-metal-free mctx gy) 0)))
+          (fail! "metal_live_free" "failed to free Metal buffers") 0)
+        (c-free hx) (c-free hy) (c-free href) (c-free gxp) (c-free gyp)
+        (metal-apple-sm-loop rng mctx ds (fx+ ci 1))))))
+
+(def- test-metal-apple-live ((rng int)) -> i64 (!io !ffi)
+  (if (fx= (m13-metal-avail) 0) 0
+    (let* ((cp (c-calloc 1 8)) (eb (c-calloc 256 1))
+           (rc (m13-metal-init cp eb 256)) (mctx (ffi-read-u64 cp 0)))
+      (c-free cp)
+      (if (or (not (fx= rc 0)) (= mctx 0))
+        (let ((msg (let ((v (ffi-read-cstr eb 256))) (if (stringp v) v "init failed"))))
+          (c-free eb) (fail! "metal_live_init" msg))
+        0)
+      (c-free eb)
+      (metal-apple-sm-loop rng mctx (vec 255 256 511) 0)
+      (if (not (fx= (m13-metal-active mctx) 0)) (fail! "metal_live_handles" "active_handles != 0") 0)
+      (m13-metal-destroy mctx)
+      (print "[PASS] Live Apple Metal GPU probe (softmax D=255/256/511, active_handles==0)") 0)))
+
+(def- test-metal-contract-and-msl ((rng int)) -> i64 (!io !ffi)
+  (let* ((sp (m13-metal-msl))
+         (_c0 (if (= sp 0) (fail! "msl_audit" "empty MSL source") 0))
+         (src (let ((v (ffi-read-cstr sp 262144))) (if (stringp v) v "")))
+         (_c1 (if (fx= (len src) 0) (fail! "msl_audit" "empty MSL source") 0))
+         (nk (m13-metal-kcount)))
+    (if (not (s/contains src "#include <metal_stdlib>")) (fail! "msl_check" "missing <metal_stdlib>") 0)
+    (if (not (s/contains src "using namespace metal;")) (fail! "msl_check" "missing using namespace metal") 0)
+    (if (s/contains src "fast::") (fail! "msl_check" "forbidden fast:: math found") 0)
+    (if (not (s/contains src "threadgroup float ssum[256];")) (fail! "msl_check" "missing ssum[256]") 0)
+    (check-msl-delims src 0 (len src) 0 0 0)
+    (if (not (fx= nk 18)) (fail! "msl_check" "expected 18 Metal kernels") 0)
+    (check-msl-kernels src 0 nk)
+    (if (not (fx= (m13-is-apple) 0))
+      (test-metal-apple-live rng)
+      (let ((cp (c-calloc 1 8)) (eb (c-calloc 128 1)) (hp (c-calloc 1 8)))
+        (if (not (fx= (m13-metal-avail) 0)) (fail! "metal_stub" "expected unavailable on Linux") 0)
+        (ffi-write-u64 cp 0 1)
+        (if (or (not (fx= (m13-metal-init cp eb 128) -1)) (not (= (ffi-read-u64 cp 0) 0)))
+          (fail! "metal_stub" "rt_metal_init stub mismatch") 0)
+        (if (not (fx= (m13-metal-active 0) 0)) (fail! "metal_stub" "active_handles(NULL) != 0") 0)
+        (ffi-write-u64 hp 0 99)
+        (if (or (not (fx= (m13-metal-alloc 0 64 hp) -1)) (not (= (ffi-read-u64 hp 0) 0)))
+          (fail! "metal_stub" "rt_metal_alloc stub mismatch") 0)
+        (if (not (fx= (m13-metal-stubs-check) 1)) (fail! "metal_stub" "Metal op stub mismatch") 0)
+        (c-free cp) (c-free eb) (c-free hp)))
+    (print (cat "[PASS] Metal stub contract & MSL source structure check (" (str nk) " kernels)")) 0))
+
+;; Entrypoint executing all NEON/SDOT parity, guard-page OOB, and Metal MSL audit checks.
+(def main () -> i64 (!io !ffi)
+  (let ((rng (rng-new)))
+    (print (cat "M13 NEON parity driver: target="
+                (if (not (fx= (m13-is-aarch64) 0)) "aarch64" "scalar-host")
+                " dotprod=" (str (m13-has-dotprod))))
+    (test-gemv-gemm rng) (test-q8-and-sdot rng) (test-q4-g32 rng)
+    (test-norms-softmax-acts-rope rng) (test-paged-attn rng)
+    (test-guard-page-oob) (test-metal-contract-and-msl rng)
+    (c-free rng) (print "M13_NEON_PARITY_DRIVER_PASSED") 0))

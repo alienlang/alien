@@ -1,0 +1,238 @@
+;;; tests/ml/fuzz/w3_mock_cuda_ext.aln -- Pure-Alien extended mock CUDA driver symbols
+;;; for libw3cuda.so (linked with thin w3_mock_cuda_ext.c base-mock shim).
+
+;; Libc helpers
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memmove "memmove" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+
+;; Base-mock shim helpers (tests/ml/fuzz/w3_mock_cuda_ext.c)
+(extern-c h-state "w3_help_state" () -> c-ptr)
+(extern-c h-limit-alloc "w3_help_limit_alloc" () -> i32)
+(extern-c h-usable "w3_help_usable" ((p c-ptr)) -> u64)
+(extern-c h-base-dev-attr "w3_help_base_dev_attr" ((pi c-ptr) (a i32) (dev i32)) -> i32)
+(extern-c h-base-stream-create "w3_help_base_stream_create" ((ph c-ptr) (fl u32)) -> i32)
+(extern-c h-clear-gstream "w3_help_clear_gstream" ((s c-ptr)) -> void)
+(extern-c h-memset-d16 "w3_help_memset_d16" ((dst u64) (v u32) (n u64)) -> i32)
+(extern-c h-graph-sz "w3_help_graph_sz" () -> u64)
+(extern-c h-graphexec-sz "w3_help_graphexec_sz" () -> u64)
+
+;; CUDA result codes and limits matching ext/ml/mock_libcuda.c.
+;; State layout at h-state(): +0 dev_total (u64), +8 nstreams (i64), +16 capturing (u64), +24 streams[4096].
+(def- k-ok () -> i64 0)
+(def- k-invalid () -> i64 1)
+(def- k-oom () -> i64 2)
+(def- k-cap-unsup () -> i64 900)
+(def- k-max-streams () -> i64 4096)
+(def- k-max-alloc () -> i64 268435456)
+(def- k-max-total () -> i64 1073741824)
+
+;; Finds stream s in streams[0..n), returning its index or -1.
+(def- find-stream ((st int) (s int) (i i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) -1)
+    ((= (ffi-read-u64 st (fx+ 24 (fx* i 8))) s) i)
+    (t (find-stream st s (fx+ i 1) n))))
+
+;; True when s is the legacy default stream (NULL) or a currently live stream.
+(def- stream-live? ((s int)) -> bool !ffi
+  (if (= s 0) t
+    (let* ((st (h-state)) (n (ffi-read-i64 st 8)))
+      (fx>= (find-stream st s 0 n) 0))))
+
+(export-c "cuMemAlloc_v2" exp-mem-alloc ((dptr c-ptr) (bytesize u64)) -> i32 :on-error 2)
+(def exp-mem-alloc ((dptr int) (bytesize int)) -> i64 !ffi
+  (if (= dptr 0) (k-invalid)
+    (let* ((st (h-state))
+           (sz (if (= bytesize 0) 1 bytesize))
+           (tot (ffi-read-u64 st 0)))
+      (cond
+        ((or (> sz (k-max-alloc)) (> (+ tot sz) (k-max-total))) (k-oom))
+        ((and (not (fx= (h-limit-alloc) 0)) (> sz 256)) (k-oom))
+        (t (let ((p (c-calloc 1 sz)))
+             (if (= p 0) (k-oom)
+               (progn
+                 (ffi-write-u64 st 0 (+ tot (h-usable p)))
+                 (ffi-write-u64 dptr 0 p)
+                 (k-ok)))))))))
+
+(export-c "cuMemFree_v2" exp-mem-free ((dptr u64)) -> i32 :on-error 1)
+(def exp-mem-free ((dptr int)) -> i64 !ffi
+  (if (not (= dptr 0))
+    (let* ((st (h-state))
+           (n (h-usable dptr))
+           (tot (ffi-read-u64 st 0)))
+      (ffi-write-u64 st 0 (if (> n tot) 0 (- tot n)))
+      (c-free dptr))
+    0)
+  (k-ok))
+
+;; A100-like device attributes overriding the plain mock's zeroes.
+(export-c "cuDeviceGetAttribute" exp-dev-attr ((pi c-ptr) (attrib i32) (dev i32)) -> i32 :on-error 1)
+(def exp-dev-attr ((pi int) (attrib i64) (dev i64)) -> i64 !ffi
+  (let ((r (h-base-dev-attr pi attrib dev)))
+    (if (not (fx= r (k-ok))) r
+      (let ((ov (cond
+                  ((or (fx= attrib 1) (fx= attrib 2) (fx= attrib 3)) 1024)
+                  ((fx= attrib 4) 64)
+                  ((fx= attrib 5) 2147483647)
+                  ((or (fx= attrib 6) (fx= attrib 7)) 65535)
+                  ((fx= attrib 8) 49152)
+                  ((fx= attrib 10) 32)
+                  ((or (fx= attrib 12) (fx= attrib 82)) 65536)
+                  ((fx= attrib 16) 108)
+                  ((fx= attrib 38) 41943040)
+                  ((fx= attrib 39) 2048)
+                  ((fx= attrib 81) 167936)
+                  ((fx= attrib 97) 166912)
+                  (t -1))))
+        (if (fx>= ov 0) (ffi-write-i32 pi 0 ov) 0)
+        (k-ok)))))
+
+(export-c "cuStreamCreate" exp-stream-create ((ph c-ptr) (flags u32)) -> i32 :on-error 1)
+(def exp-stream-create ((ph int) (flags i64)) -> i64 !ffi
+  (if (= ph 0) (k-invalid)
+    (let* ((st (h-state)) (n (ffi-read-i64 st 8)))
+      (if (fx>= n (k-max-streams)) (k-oom)
+        (let ((r (h-base-stream-create ph flags)))
+          (if (fx= r (k-ok))
+            (progn
+              (ffi-write-u64 st (fx+ 24 (fx* n 8)) (ffi-read-u64 ph 0))
+              (ffi-write-i64 st 8 (fx+ n 1))
+              (k-ok))
+            r))))))
+
+(export-c "cuStreamCreateWithPriority" exp-stream-create-prio ((ph c-ptr) (flags u32) (prio i32)) -> i32 :on-error 1)
+(def exp-stream-create-prio ((ph int) (flags i64) (prio i64)) -> i64 !ffi
+  (exp-stream-create ph flags))
+
+(export-c "cuCtxGetStreamPriorityRange" exp-prio-range ((least c-ptr) (greatest c-ptr)) -> i32 :on-error 1)
+(def exp-prio-range ((least int) (greatest int)) -> i64 !ffi
+  (if (not (= least 0)) (ffi-write-i32 least 0 0) 0)
+  (if (not (= greatest 0)) (ffi-write-i32 greatest 0 -5) 0)
+  (k-ok))
+
+(export-c "cuStreamSynchronize" exp-stream-sync ((s c-ptr)) -> i32 :on-error 1)
+(def exp-stream-sync ((s int)) -> i64 !ffi
+  (cond
+    ((not (stream-live? s)) (k-invalid))
+    ((and (not (= s 0)) (= s (ffi-read-u64 (h-state) 16))) (k-cap-unsup))
+    (t (k-ok))))
+
+(export-c "cuStreamDestroy_v2" exp-stream-destroy ((s c-ptr)) -> i32 :on-error 1)
+(def exp-stream-destroy ((s int)) -> i64 !ffi
+  (if (= s 0) (k-invalid)
+    (let* ((st (h-state))
+           (n (ffi-read-i64 st 8))
+           (idx (find-stream st s 0 n)))
+      (if (fx< idx 0) (k-invalid)
+        (let ((last (fx- n 1)))
+          (ffi-write-u64 st (fx+ 24 (fx* idx 8)) (ffi-read-u64 st (fx+ 24 (fx* last 8))))
+          (ffi-write-i64 st 8 last)
+          (if (= (ffi-read-u64 st 16) s) (ffi-write-u64 st 16 0) 0)
+          (c-free s)
+          (h-clear-gstream s)
+          (k-ok))))))
+
+(export-c "cuStreamQuery" exp-stream-query ((s c-ptr)) -> i32 :on-error 1)
+(def exp-stream-query ((s int)) -> i64 !ffi (if (stream-live? s) (k-ok) (k-invalid)))
+
+(export-c "cuEventQuery" exp-event-query ((e c-ptr)) -> i32 :on-error 1)
+(def exp-event-query ((e int)) -> i64 (if (not (= e 0)) (k-ok) (k-invalid)))
+
+(export-c "cuStreamWaitEvent" exp-stream-wait ((s c-ptr) (e c-ptr) (fl u32)) -> i32 :on-error 1)
+(def exp-stream-wait ((s int) (e int) (fl i64)) -> i64 !ffi
+  (if (and (not (= e 0)) (stream-live? s)) (k-ok) (k-invalid)))
+
+(export-c "cuLaunchKernel" exp-launch-kernel
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32)
+   (smem u32) (s c-ptr) (params c-ptr) (extra c-ptr)) -> i32 :on-error 1)
+(def exp-launch-kernel ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                        (smem i64) (s int) (params int) (extra int)) -> i64 !ffi
+  (if (or (= f 0) (not (stream-live? s))
+          (fx= gx 0) (fx= gy 0) (fx= gz 0) (fx= bx 0) (fx= by 0) (fx= bz 0)
+          (fx> gx 2147483647) (fx> gy 65535) (fx> gz 65535)
+          (> (* (* bx by) bz) 1024))
+    (k-invalid)
+    (k-ok)))
+
+(export-c "cuFuncSetAttribute" exp-func-attr ((f c-ptr) (a i32) (v i32)) -> i32 :on-error 1)
+(def exp-func-attr ((f int) (a i64) (v i64)) -> i64 (if (not (= f 0)) (k-ok) (k-invalid)))
+
+(export-c "cuMemcpyDtoDAsync_v2" exp-dtod-async ((dst u64) (src u64) (n u64) (s c-ptr)) -> i32 :on-error 1)
+(def exp-dtod-async ((dst int) (src int) (n int) (s int)) -> i64 !ffi
+  (cond
+    ((not (stream-live? s)) (k-invalid))
+    ((= n 0) (k-ok))
+    ((or (= dst 0) (= src 0)) (k-invalid))
+    (t (c-memmove dst src n) (k-ok))))
+
+(export-c "aln_w3_memset_d16_async" exp-memset-d16-async ((dst u64) (v u32) (n u64) (s c-ptr)) -> i32 :on-error 1)
+(def exp-memset-d16-async ((dst int) (v i64) (n int) (s int)) -> i64 !ffi
+  (if (or (not (stream-live? s)) (fx< v 0) (fx> v 65535)) (k-invalid) (h-memset-d16 dst v n)))
+
+(export-c "cuMemGetInfo_v2" exp-mem-info ((fb c-ptr) (tb c-ptr)) -> i32 :on-error 1)
+(def exp-mem-info ((fb int) (tb int)) -> i64 !ffi
+  (let ((g40 42949672960))
+    (if (not (= fb 0)) (ffi-write-u64 fb 0 g40) 0)
+    (if (not (= tb 0)) (ffi-write-u64 tb 0 g40) 0)
+    (k-ok)))
+
+(export-c "cuMemHostAlloc" exp-host-alloc ((p c-ptr) (n u64) (fl u32)) -> i32 :on-error 2)
+(def exp-host-alloc ((p int) (n int) (fl i64)) -> i64 !ffi
+  (if (= p 0) (k-invalid)
+    (let ((m (c-calloc 1 (if (= n 0) 1 n))))
+      (ffi-write-u64 p 0 m)
+      (if (= m 0) (k-oom) (k-ok)))))
+
+(export-c "cuMemAllocHost_v2" exp-alloc-host ((p c-ptr) (n u64)) -> i32 :on-error 2)
+(def exp-alloc-host ((p int) (n int)) -> i64 !ffi (exp-host-alloc p n 0))
+
+(export-c "cuMemFreeHost" exp-free-host ((p c-ptr)) -> i32 :on-error 1)
+(def exp-free-host ((p int)) -> i64 !ffi (c-free p) (k-ok))
+
+(export-c "cuThreadExchangeStreamCaptureMode" exp-xchg-cap ((mode c-ptr)) -> i32 :on-error 1)
+(def exp-xchg-cap ((mode int)) -> i64 (k-ok))
+
+(export-c "cuStreamBeginCapture_v2" exp-begin-cap ((s c-ptr) (mode i32)) -> i32 :on-error 1)
+(def exp-begin-cap ((s int) (mode i64)) -> i64 !ffi
+  (let ((st (h-state)))
+    (if (or (= s 0) (not (stream-live? s)) (not (= (ffi-read-u64 st 16) 0)))
+      (k-invalid)
+      (progn (ffi-write-u64 st 16 s) (k-ok)))))
+
+(export-c "cuStreamEndCapture" exp-end-cap ((s c-ptr) (g c-ptr)) -> i32 :on-error 1)
+(def exp-end-cap ((s int) (g int)) -> i64 !ffi
+  (let ((st (h-state)))
+    (if (or (= g 0) (not (= s (ffi-read-u64 st 16))))
+      (k-invalid)
+      (let ((m (c-calloc 1 (h-graph-sz))))
+        (ffi-write-u64 st 16 0)
+        (ffi-write-u64 g 0 m)
+        (if (= m 0) (k-oom) (k-ok))))))
+
+(export-c "cuGraphInstantiateWithFlags" exp-graph-inst ((e c-ptr) (g c-ptr) (fl u64)) -> i32 :on-error 1)
+(def exp-graph-inst ((e int) (g int) (fl int)) -> i64 !ffi
+  (if (or (= e 0) (= g 0)) (k-invalid)
+    (let ((m (c-calloc 1 (h-graphexec-sz))))
+      (ffi-write-u64 e 0 m)
+      (if (= m 0) (k-oom) (k-ok)))))
+
+(export-c "cuGraphLaunch" exp-graph-launch ((e c-ptr) (s c-ptr)) -> i32 :on-error 1)
+(def exp-graph-launch ((e int) (s int)) -> i64 !ffi
+  (if (or (= e 0) (not (stream-live? s))) (k-invalid) (k-ok)))
+
+(export-c "cuGraphExecDestroy" exp-gexec-destroy ((e c-ptr)) -> i32 :on-error 1)
+(def exp-gexec-destroy ((e int)) -> i64 !ffi (if (= e 0) (k-invalid) (progn (c-free e) (k-ok))))
+
+(export-c "cuGraphDestroy" exp-graph-destroy ((g c-ptr)) -> i32 :on-error 1)
+(def exp-graph-destroy ((g int)) -> i64 !ffi (if (= g 0) (k-invalid) (progn (c-free g) (k-ok))))
+
+(export-c "w3_mock_reset" exp-mock-reset () -> void)
+(def exp-mock-reset () -> i64 !ffi
+  (let ((st (h-state)))
+    (ffi-write-u64 st 0 0)
+    (ffi-write-i64 st 8 0)
+    (ffi-write-u64 st 16 0)
+    (h-clear-gstream 0)
+    0))
