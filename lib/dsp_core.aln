@@ -19,7 +19,9 @@
           dsp-floor dsp-tan dsp-ln dsp-log10 dsp-pow10 dsp-db-to-amp dsp-amp-to-db dsp-sinc dsp-bessel-i0 dsp-bessel-i0e
           dsp-kaiser-beta dsp-kaiser-atten
           dsp-check-signal dsp-check-rate dsp-check-band dsp-check-work dsp-mul-cap
-          dsp-zeros dsp-copy dsp-copy-range dsp-copy-into dsp-reverse dsp-sum-sq dsp-gcd dsp-pow2-norm)
+          dsp-zeros dsp-copy dsp-copy-range dsp-copy-into dsp-reverse dsp-sum-sq dsp-gcd dsp-pow2-norm
+          dsp-ola4s-j0-re dsp-ola4s-j0-im dsp-ola4s-gen-re dsp-ola4s-gen-im
+          dsp-slab-cmul-3legs dsp-ab-cmul-3legs)
 
   (import common_util :as _cu)
   (import result :as res)
@@ -404,4 +406,192 @@
   ;; subnormals stop at 2^1000). Scaling by s is exact, so peak-normalized sums neither overflow nor underflow and
   ;; are bit-identical to the unscaled ones whenever pk is already in [0.5, 2).
   (def dsp-pow2-norm ((pk f64)) -> f64
-    (if (and (dsp-finite-p pk) (f64> pk 0.0)) (pow2-loop pk 1.0 0) 1.0)))
+    (if (and (dsp-finite-p pk) (f64> pk 0.0)) (pow2-loop pk 1.0 0) 1.0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared 4-store constant-stride 8-wide %zmm Radix-4 & slab-cmul kernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Defines a 4-store constant-stride 8-wide %zmm Radix-4 real combine (snc in {128, 512, 2048, 8192}).
+  (defmacro def-ab-r4-re4 (nm snc)
+    `(def- ,nm ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (sgn f64) (c i64) (lim i64)) -> !f64-vec
+       (if (fx>= c lim) dst
+         (let* ((x0 (f64-vec-ref src (fx+ p0 c))) (r1 (f64-vec-ref ab c))
+                (r2 (f64-vec-ref ab (fx+ c 1032))) (r3 (f64-vec-ref ab (fx+ c 2064)))
+                (i1 (f64-vec-ref ab (fx+ c 516))) (i3 (f64-vec-ref ab (fx+ c 2580)))
+                (a (f64+ x0 r2)) (b (f64+ r1 r3)) (u (f64- x0 r2)) (v (f64* sgn (f64- i1 i3)))
+                (dc (fx+ d0 c))
+                ((t0 !f64-vec) (f64-vec-set (f64-vec-set dst dc (f64+ a b)) (fx+ dc ,(* 2 snc)) (f64- a b))))
+           (,nm (f64-vec-set (f64-vec-set t0 (fx+ dc ,snc) (f64+ u v)) (fx+ dc ,(* 3 snc)) (f64- u v))
+                src ab p0 d0 sgn (fx+ c 1) lim)))))
+
+  ;; Defines a 4-store constant-stride 8-wide %zmm Radix-4 imag combine (snc in {128, 512, 2048, 8192}).
+  (defmacro def-ab-r4-im4 (nm snc)
+    `(def- ,nm ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (sgn f64) (c i64) (lim i64)) -> !f64-vec
+       (if (fx>= c lim) dst
+         (let* ((x0 (f64-vec-ref src (fx+ p0 c))) (i1 (f64-vec-ref ab (fx+ c 516)))
+                (i2 (f64-vec-ref ab (fx+ c 1548))) (i3 (f64-vec-ref ab (fx+ c 2580)))
+                (r1 (f64-vec-ref ab c)) (r3 (f64-vec-ref ab (fx+ c 2064)))
+                (a (f64+ x0 i2)) (b (f64+ i1 i3)) (u (f64- x0 i2)) (v (f64* sgn (f64- r1 r3)))
+                (dc (fx+ d0 c))
+                ((t0 !f64-vec) (f64-vec-set (f64-vec-set dst dc (f64+ a b)) (fx+ dc ,(* 2 snc)) (f64- a b))))
+           (,nm (f64-vec-set (f64-vec-set t0 (fx+ dc ,snc) (f64- u v)) (fx+ dc ,(* 3 snc)) (f64+ u v))
+                src ab p0 d0 sgn (fx+ c 1) lim)))))
+
+  (def-ab-r4-re4 ab-r4-re4-512 512)
+  (def-ab-r4-re4 ab-r4-re4-2048 2048)
+  (def-ab-r4-re4 ab-r4-re4-8192 8192)
+  (def-ab-r4-im4 ab-r4-im4-512 512)
+  (def-ab-r4-im4 ab-r4-im4-2048 2048)
+  (def-ab-r4-im4 ab-r4-im4-8192 8192)
+
+  ;; 2-store fallback Radix-4 combines for non-standard snc.
+  (def- ab-r4-02 ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d0 i64) (d2 i64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) dst
+      (let* ((a (f64+ (f64-vec-ref src (fx+ p0 c)) (f64-vec-ref ab (fx+ c 1032))))
+             (b (f64+ (f64-vec-ref ab c) (f64-vec-ref ab (fx+ c 2064)))))
+        (ab-r4-02 (f64-vec-set (f64-vec-set dst (fx+ d0 c) (f64+ a b)) (fx+ d2 c) (f64- a b)) src ab p0 d0 d2 (fx+ c 1) lim))))
+
+  ;; 2-store fallback Radix-4 real odd combine.
+  (def- ab-r4-re13 ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d1 i64) (d3 i64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) dst
+      (let* ((u (f64- (f64-vec-ref src (fx+ p0 c)) (f64-vec-ref ab (fx+ c 1032))))
+             (v (f64- (f64-vec-ref ab (fx+ c 516)) (f64-vec-ref ab (fx+ c 2580)))))
+        (ab-r4-re13 (f64-vec-set (f64-vec-set dst (fx+ d1 c) (f64+ u v)) (fx+ d3 c) (f64- u v)) src ab p0 d1 d3 (fx+ c 1) lim))))
+
+  ;; 2-store fallback Radix-4 imag odd combine.
+  (def- ab-r4-im13 ((dst !f64-vec) (src &f64-vec) (ab &f64-vec) (p0 i64) (d1 i64) (d3 i64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) dst
+      (let* ((u (f64- (f64-vec-ref src (fx+ p0 c)) (f64-vec-ref ab (fx+ c 1548))))
+             (v (f64- (f64-vec-ref ab c) (f64-vec-ref ab (fx+ c 2064)))))
+        (ab-r4-im13 (f64-vec-set (f64-vec-set dst (fx+ d1 c) (f64- u v)) (fx+ d3 c) (f64+ u v)) src ab p0 d1 d3 (fx+ c 1) lim))))
+
+  ;; 2-store fallback twiddle-free Radix-4 even/odd combines for qs=8192.
+  (def- tf-r4-8k-02 ((dst !f64-vec) (sa &f64-vec) (o0 i64) (o2 i64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) dst
+      (let* ((a (f64+ (f64-vec-ref sa c) (f64-vec-ref sa (fx+ c 16384))))
+             (b (f64+ (f64-vec-ref sa (fx+ c 8192)) (f64-vec-ref sa (fx+ c 24576)))))
+        (tf-r4-8k-02 (f64-vec-set (f64-vec-set dst (fx+ c o0) (f64+ a b)) (fx+ c o2) (f64- a b)) sa o0 o2 (fx+ c 1) lim))))
+
+  ;; 2-store fallback twiddle-free Radix-4 odd combine for qs=8192, other snc.
+  (def- tf-r4-8k-13 ((dst !f64-vec) (sa &f64-vec) (sb &f64-vec) (o1 i64) (o3 i64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) dst
+      (let* ((u (f64- (f64-vec-ref sa c) (f64-vec-ref sa (fx+ c 16384))))
+             (v (f64- (f64-vec-ref sb (fx+ c 8192)) (f64-vec-ref sb (fx+ c 24576)))))
+        (tf-r4-8k-13 (f64-vec-set (f64-vec-set dst (fx+ c o1) (f64+ u v)) (fx+ c o3) (f64- u v)) sa sb o1 o3 (fx+ c 1) lim))))
+
+  ;; General twiddle-free 1-store Radix-4 combines for arbitrary qs.
+  (defmacro def-tf-r4 (nm cross op1 op2 op3)
+    (let ((ps (if cross '((dst !f64-vec) (sa &f64-vec) (sb &f64-vec) (p0 i64) (qs i64) (doff i64) (c i64) (nc i64))
+                '((dst !f64-vec) (sa &f64-vec) (p0 i64) (qs i64) (doff i64) (c i64) (nc i64))))
+          (sb (if cross 'sb 'sa))
+          (tl (if cross '(sa sb p0 qs doff (fx+ c 1) nc) '(sa p0 qs doff (fx+ c 1) nc))))
+      `(def- ,nm ,ps -> !f64-vec
+         (if (fx>= c nc) dst
+           (let* ((k0 (fx+ p0 c)) (k1 (fx+ k0 qs)) (k2 (fx+ k1 qs)) (k3 (fx+ k2 qs))
+                  (v (,op2 (,op1 (f64-vec-ref sa k0) (f64-vec-ref sa k2)) (,op3 (f64-vec-ref ,sb k1) (f64-vec-ref ,sb k3)))))
+             (,nm (f64-vec-set dst (fx+ doff c) v) ,@tl))))))
+
+  (def-tf-r4 tf-r4-ppp nil f64+ f64+ f64+)
+  (def-tf-r4 tf-r4-pmp nil f64+ f64- f64+)
+  (def-tf-r4 tf-r4-mpm t f64- f64- f64-)
+  (def-tf-r4 tf-r4-mpp t f64- f64+ f64-)
+
+  ;; Twiddle-free Radix-4 real combine for j = 0.
+  (def dsp-ola4s-j0-re ((dre !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64)
+                        (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
+    (let ((d1 (fx+ d0 snc)) (d2 (fx+ d0 (fxshl snc 1))) (d3 (fx+ d0 (fx+ snc (fxshl snc 1)))))
+      (if (fx= qs 8192)
+        (let* ((lim (fx+ p0 nc)) (o1 (fx- d1 p0)) (o3 (fx- d3 p0))
+               ((r1 !f64-vec) (tf-r4-8k-02 dre sre (fx- d0 p0) (fx- d2 p0) p0 lim)))
+          (if inv (tf-r4-8k-13 r1 sre sim o3 o1 p0 lim) (tf-r4-8k-13 r1 sre sim o1 o3 p0 lim)))
+        (let* (((dr1 !f64-vec) (tf-r4-ppp dre sre p0 qs d0 0 nc))
+               ((dr2 !f64-vec) (if inv (tf-r4-mpm dr1 sre sim p0 qs d1 0 nc) (tf-r4-mpp dr1 sre sim p0 qs d1 0 nc)))
+               ((dr3 !f64-vec) (tf-r4-pmp dr2 sre p0 qs d2 0 nc)))
+          (if inv (tf-r4-mpp dr3 sre sim p0 qs d3 0 nc) (tf-r4-mpm dr3 sre sim p0 qs d3 0 nc))))))
+
+  ;; Twiddle-free Radix-4 imag combine for j = 0.
+  (def dsp-ola4s-j0-im ((dim !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64)
+                        (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
+    (let ((d1 (fx+ d0 snc)) (d2 (fx+ d0 (fxshl snc 1))) (d3 (fx+ d0 (fx+ snc (fxshl snc 1)))))
+      (if (fx= qs 8192)
+        (let* ((lim (fx+ p0 nc)) (o1 (fx- d1 p0)) (o3 (fx- d3 p0))
+               ((i1 !f64-vec) (tf-r4-8k-02 dim sim (fx- d0 p0) (fx- d2 p0) p0 lim)))
+          (if inv (tf-r4-8k-13 i1 sim sre o1 o3 p0 lim) (tf-r4-8k-13 i1 sim sre o3 o1 p0 lim)))
+        (let* (((di1 !f64-vec) (tf-r4-ppp dim sim p0 qs d0 0 nc))
+               ((di2 !f64-vec) (if inv (tf-r4-mpp di1 sim sre p0 qs d1 0 nc) (tf-r4-mpm di1 sim sre p0 qs d1 0 nc)))
+               ((di3 !f64-vec) (tf-r4-pmp di2 sim p0 qs d2 0 nc)))
+          (if inv (tf-r4-mpm di3 sim sre p0 qs d3 0 nc) (tf-r4-mpp di3 sim sre p0 qs d3 0 nc))))))
+
+  ;; Twiddled Radix-4 real combine (dispatches 4-store %zmm for snc in {512, 2048, 8192}).
+  (def dsp-ola4s-gen-re ((dre !f64-vec) (sre &f64-vec) (ab &f64-vec)
+                         (p0 i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
+    (let ((sgn (if inv -1.0 1.0)))
+      (case snc
+        (512 (ab-r4-re4-512 dre sre ab p0 d0 sgn 0 nc))
+        (2048 (ab-r4-re4-2048 dre sre ab p0 d0 sgn 0 nc))
+        (8192 (ab-r4-re4-8192 dre sre ab p0 d0 sgn 0 nc))
+        (else
+         (let* ((d1 (fx+ d0 snc)) (d2 (fx+ d0 (fxshl snc 1))) (d3 (fx+ d2 snc))
+                ((r1 !f64-vec) (ab-r4-02 dre sre ab p0 d0 d2 0 nc)))
+           (if inv (ab-r4-re13 r1 sre ab p0 d3 d1 0 nc) (ab-r4-re13 r1 sre ab p0 d1 d3 0 nc)))))))
+
+  ;; Twiddled Radix-4 imag combine (dispatches 4-store %zmm for snc in {512, 2048, 8192}).
+  (def dsp-ola4s-gen-im ((dim !f64-vec) (sim &f64-vec) (ab &f64-vec)
+                         (p0 i64) (d0 i64) (snc i64) (nc i64) (inv bool)) -> !f64-vec
+    (let ((sgn (if inv -1.0 1.0)))
+      (case snc
+        (512 (ab-r4-im4-512 dim sim ab p0 d0 sgn 0 nc))
+        (2048 (ab-r4-im4-2048 dim sim ab p0 d0 sgn 0 nc))
+        (8192 (ab-r4-im4-8192 dim sim ab p0 d0 sgn 0 nc))
+        (else
+         (let* ((d1 (fx+ d0 snc)) (d2 (fx+ d0 (fxshl snc 1))) (d3 (fx+ d2 snc))
+                ((i1 !f64-vec) (ab-r4-02 dim sim ab (fx- p0 516) (fx- d0 516) (fx- d2 516) 516 (fx+ 516 nc))))
+           (if inv (ab-r4-im13 i1 sim ab p0 d3 d1 0 nc) (ab-r4-im13 i1 sim ab p0 d1 d3 0 nc)))))))
+
+  ;; 2-store 8-wide %zmm 1-leg slab twiddle cmul into ab[c, c+516].
+  (def- slab-cmul-pair ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (tw f64-vec)
+                        (p i64) (sb i64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) ab
+      (let* ((k (fx+ p c)) (sr (f64-vec-ref sre k)) (si (f64-vec-ref sim k))
+             (tc (fx+ sb c)) (wr (f64-vec-ref tw tc)) (wi (f64-vec-ref tw (fx+ tc 516))))
+        (slab-cmul-pair (f64-vec-set (f64-vec-set ab c (f64- (f64* wr sr) (f64* wi si)))
+                                     (fx+ c 516) (f64+ (f64* wi sr) (f64* wr si)))
+                        sre sim tw p sb (fx+ c 1) lim))))
+
+  ;; Runs all 3 slab twiddle legs into packed ab via 3 zero-spill 8-wide %zmm loops.
+  (def dsp-slab-cmul-3legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (tw f64-vec)
+                            (p0 i64) (qs i64) (sb i64) (sc i64)) -> !f64-vec
+    (let* ((p1 (fx+ p0 qs)) (p2 (fx+ p1 qs)) (p3 (fx+ p2 qs))
+           ((b1 !f64-vec) (slab-cmul-pair ab sre sim tw p1 sb 0 sc))
+           ((b2 !f64-vec) (slab-cmul-pair b1 sre sim tw (fx- p2 1032) sb 1032 (fx+ 1032 sc))))
+      (slab-cmul-pair b2 sre sim tw (fx- p3 2064) sb 2064 (fx+ 2064 sc))))
+
+  ;; 4-store 8-wide %zmm 2-leg scalar-twiddle cmul into ab[0, 516, 1032, 1548].
+  (def- ab-cmul-2legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (p1 i64) (p2 i64)
+                       (w1r f64) (w1i f64) (w2r f64) (w2i f64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) ab
+      (let* ((k1 (fx+ p1 c)) (k2 (fx+ p2 c))
+             (sr1 (f64-vec-ref sre k1)) (si1 (f64-vec-ref sim k1))
+             (sr2 (f64-vec-ref sre k2)) (si2 (f64-vec-ref sim k2))
+             ((t0 !f64-vec) (f64-vec-set (f64-vec-set ab c (f64- (f64* w1r sr1) (f64* w1i si1)))
+                                         (fx+ c 516) (f64+ (f64* w1i sr1) (f64* w1r si1)))))
+        (ab-cmul-2legs
+          (f64-vec-set (f64-vec-set t0 (fx+ c 1032) (f64- (f64* w2r sr2) (f64* w2i si2)))
+                       (fx+ c 1548) (f64+ (f64* w2i sr2) (f64* w2r si2)))
+          sre sim p1 p2 w1r w1i w2r w2i (fx+ c 1) lim))))
+
+  ;; 2-store 8-wide %zmm 1-leg scalar-twiddle cmul into ab[2064, 2580].
+  (def- ab-cmul-pair ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (p i64) (wr f64) (wi f64) (c i64) (lim i64)) -> !f64-vec
+    (if (fx>= c lim) ab
+      (let* ((k (fx+ p c)) (sr (f64-vec-ref sre k)) (si (f64-vec-ref sim k)))
+        (ab-cmul-pair (f64-vec-set (f64-vec-set ab c (f64- (f64* wr sr) (f64* wi si)))
+                                   (fx+ c 516) (f64+ (f64* wi sr) (f64* wr si)))
+                      sre sim p wr wi (fx+ c 1) lim))))
+
+  ;; Runs all 3 scalar-twiddle legs into packed ab (2 %zmm calls instead of 3).
+  (def dsp-ab-cmul-3legs ((ab !f64-vec) (sre &f64-vec) (sim &f64-vec) (p0 i64) (qs i64)
+                          (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64) (cnt i64)) -> !f64-vec
+    (let* ((p1 (fx+ p0 qs)) (p2 (fx+ p1 qs)) (p3 (fx+ p2 qs))
+           ((b1 !f64-vec) (ab-cmul-2legs ab sre sim p1 p2 w1r w1i w2r w2i 0 cnt)))
+      (ab-cmul-pair b1 sre sim (fx- p3 2064) w3r w3i 2064 (fx+ 2064 cnt)))))
