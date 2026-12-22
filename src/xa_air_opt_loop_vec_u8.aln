@@ -399,31 +399,31 @@
 ;; Applies `xa-air-opt-l-idx-insts` and `xa-air-opt-l-sink-cmp-sel` across blocks `b..nb-1`, returning `(blocks . changed)`.
 (def- xa-air-opt-l-idx-blks ((blocks vec) (b i64) (nb i64) valtbl acc chg)
   (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
-    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
-           (r0 (xa-air-opt-l-idx-insts insts 0 (vec-len insts) valtbl (map) (map) (map) (map) nil nil))
-           (r1 (xa-air-opt-l-sink-cmp-sel (car r0) 0 (vec-len (car r0)) nil nil)) (bchg (or (cdr r0) (cdr r1)))
-           (nblk (if bchg
-                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                     (car r1) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
-                   blk)))
-      (xa-air-opt-l-idx-blks blocks (fx+ b 1) nb valtbl (cons nblk acc) (or chg bchg)))))
+    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (ni (vec-len insts))
+           (bm (xa-air-opt-l-idx-blk-mask insts 0 ni 0))
+           (r0 (if (fx= (fxand bm 1) 0) (cons insts nil) (xa-air-opt-l-idx-insts insts 0 ni valtbl (map) (map) (map) (map) nil nil)))
+           (r1 (if (or (fx= (fxand bm 2) 0) (fx< ni 3)) (cons (car r0) nil) (xa-air-opt-l-sink-cmp-sel (car r0) 0 (vec-len (car r0)) nil nil)))
+           (bchg (or (cdr r0) (cdr r1)))
+           (nblk (if bchg (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (car r1) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk))
+           (nacc (cond (chg (cons nblk acc)) (bchg (cons nblk (xa-air-opt-gvn-prefix blocks 0 b nil))) (t nil))))
+      (xa-air-opt-l-idx-blks blocks (fx+ b 1) nb valtbl nacc (or chg bchg)))))
 ;; Post-loop `-O2` pass folding intra-block `(l.add x k)` offsets directly into `l.loadx`/`l.storex` displacements.
 (def xa-air-opt-l-idx-disp-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
-    (let* ((blocks (xa-air-fn-blocks fn))
-           (r (xa-air-opt-l-idx-blks blocks 0 (vec-len blocks) (xa-air-fn-valtbl fn) nil nil)))
+    (let* ((blocks (xa-air-fn-blocks fn)) (r (xa-air-opt-l-idx-blks blocks 0 (vec-len blocks) (xa-air-fn-valtbl fn) nil nil)))
       (if (not (cdr r)) fn (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))
 
 ;;; ============================================================================
 ;;; 4. Intra-Block 2-Result `*.ovf` CSE & `l.and`/`l.or` Chain Idempotence (-O2)
 ;;; ============================================================================
 
-;; True when `insts[i..n)` contains an overflow-checked arithmetic op (`l.add.ovf`, `l.sub.ovf`.
+;; True when `insts[i..n)` contains an overflow-checked arithmetic op (`l.add.ovf`, `l.sub.ovf`, `l.mul.ovf`).
 (def- xa-air-opt-l-has-ovf-p ((insts vec) (i i64) (n i64))
   (if (fx>= i n) nil
     (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i)))))
-      (if (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")) t
-        (xa-air-opt-l-has-ovf-p insts (fx+ i 1) n)))))
+      (if (and (fx= (len op) 9) (fx= (char-code-at op 6) 111) (fx= (char-code-at op 0) 108)
+               (or (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")))
+        t (xa-air-opt-l-has-ovf-p insts (fx+ i 1) n)))))
 ;; Canonical string representation of one scalar operand (`var` or `imm-i`) for intra-block CSE keys, else nil.
 (def- xa-air-opt-l-ovf-op-str (opnd)
   (let ((tg (xa-air-v-op-tag opnd)))
@@ -535,24 +535,23 @@
   (if (fx>= b nb) (list (if chg (xa-air-list-to-vec (reverse acc)) blocks) gsubst chg)
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (ni (vec-len insts)))
       (if (not (xa-air-opt-l-has-ovf-p insts 0 ni))
-        (xa-air-opt-l-ovf-blks blocks (fx+ b 1) nb valtbl gsubst (cons blk acc) chg)
-        (let* ((r (xa-air-opt-l-ovf-insts insts 0 ni valtbl gsubst (map) (map) (map) (map) nil nil))
+        (xa-air-opt-l-ovf-blks blocks (fx+ b 1) nb valtbl gsubst (if chg (cons blk acc) nil) chg)
+        (let* ((gs0 (if (null gsubst) (map) gsubst))
+               (r (xa-air-opt-l-ovf-insts insts 0 ni valtbl gs0 (map) (map) (map) (map) nil nil))
                (nsubst (nth 1 r)) (term0 (xa-air-blk-term blk))
                (nterm (if (fx= (map-len nsubst) 0) term0 (xa-air-opt-subst-term term0 nsubst)))
                (bchg (or (nth 2 r) (not (eq nterm term0))))
-               (nblk (if bchg
-                       (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                         (nth 0 r) nterm (xa-air-blk-attrs blk))
-                       blk)))
-          (xa-air-opt-l-ovf-blks blocks (fx+ b 1) nb valtbl nsubst (cons nblk acc) (or chg bchg)))))))
+               (nblk (if bchg (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) nterm (xa-air-blk-attrs blk)) blk))
+               (nacc (cond (chg (cons nblk acc)) (bchg (cons nblk (xa-air-opt-gvn-prefix blocks 0 b nil))) (t nil))))
+          (xa-air-opt-l-ovf-blks blocks (fx+ b 1) nb valtbl nsubst nacc (or chg bchg)))))))
 ;; Post-loop `-O2` pass deduplicating 2-result `*.ovf` arithmetic and redundant `l.and`/`l.or` chains in dispatch blocks.
 (def xa-air-opt-l-ovf-cse-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
-           (r (xa-air-opt-l-ovf-blks blocks 0 nb (xa-air-fn-valtbl fn) (map) nil nil)))
+           (r (xa-air-opt-l-ovf-blks blocks 0 nb (xa-air-fn-valtbl fn) nil nil nil)))
       (if (not (nth 2 r)) fn
         (let* ((b1 (nth 0 r)) (gs (nth 1 r))
-               (b2 (if (fx> (map-len gs) 0) (xa-air-opt-apply-subst-blks b1 0 nb gs nil) b1)))
+               (b2 (if (and (not (null gs)) (fx> (map-len gs) 0)) (xa-air-opt-apply-subst-blks b1 0 nb gs nil) b1)))
           (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn-bi fn b2 (xa-air-fn-blkidx fn))))))))
 
 ;;; ============================================================================
@@ -1051,8 +1050,8 @@
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx< nb 3) (fx> nb 1500) (not (xa-air-opt-loop-enabled-p fn))
             (xa-air-opt-has-handler-p blocks 0 nb)
-            (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks)
-            (not (xa-air-opt-l-ubnd-has-cand-p blocks 0 nb)))
+            (not (xa-air-opt-l-ubnd-has-cand-p blocks 0 nb))
+            (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn)) (valtbl (xa-air-fn-valtbl fn))
              (av-m (xa-air-opt-l-run-kb-av blocks blkidx valtbl))
