@@ -24,9 +24,9 @@
         "aec_dual" "rnn_vad" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus"
         "w8b_neural_ns" "fm4_synth" "wt_synth" "granular" "zdf_ladder" "tape_sat" "shimmer_delay"))
 
-;; Exact required 2 pure-Alien Web Worker utility Wasm modules.
+;; Exact required 3 pure-Alien utility/worker Wasm modules.
 (def- required-worker-modules () -> (list str)
-  (list "opus_audition.wasm" "audio_export.wasm"))
+  (list "opus_audition.wasm" "audio_export.wasm" "studio_core.wasm"))
 
 ;; Exact required 7 static web assets.
 (def- required-assets () -> (list str)
@@ -559,19 +559,24 @@
            (wkeys (map-keys wmods))
            (akeys (map-keys assets))
            (_mk (need (str-set-eq-p mkeys (required-modules))
-                      "studio_manifest.json modules key set must match the exact 19 required modules"))
+                      (cat "studio_manifest.json modules key set must match the exact "
+                           (str (len (required-modules))) " required modules")))
            (_wk (need (str-set-eq-p wkeys (required-worker-modules))
-                      "studio_manifest.json worker_modules key set must match the exact 2 required worker Wasm modules"))
+                      (cat "studio_manifest.json worker_modules key set must match the exact "
+                           (str (len (required-worker-modules))) " required utility Wasm modules")))
            (_ak (need (str-set-eq-p akeys (required-assets))
-                      "studio_manifest.json assets key set must match the exact 7 required web assets"))
+                      (cat "studio_manifest.json assets key set must match the exact "
+                           (str (len (required-assets))) " required web assets")))
            (mod-files (verify-modules out-dir mkeys mods (map) nil))
            (wmod-files (verify-worker-modules out-dir wkeys wmods nil))
            (asset-files (verify-assets out-dir akeys assets nil))
            (expected-files (cons "studio_manifest.json" (append mod-files (append wmod-files asset-files))))
            (actual-files (filter-dot-entries (sys-readdir out-dir) nil)))
       (verify-dir-inventory out-dir actual-files expected-files)
-      (print (cat "[PASS] audio_rt publish_pages: verified 19 distinct audited wasm32 SIMD128 modules (38 binaries) + "
-                  "2 Worker utility Wasm + 7 strict-CSP offline assets + exact 67-file inventory in " out-dir))
+      (print (cat "[PASS] audio_rt publish_pages: verified " (str (len (required-modules)))
+                  " distinct audited wasm32 SIMD128 modules (" (str (fx* (len (required-modules)) 2)) " binaries) + "
+                  (str (len (required-worker-modules))) " utility Wasm + " (str (len (required-assets)))
+                  " strict-CSP offline assets + exact " (str (len expected-files)) "-file inventory in " out-dir))
       0)))
 
 ;; CLI entry point.

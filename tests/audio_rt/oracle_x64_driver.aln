@@ -1,0 +1,712 @@
+;;; tests/audio_rt/oracle_x64_driver.aln -- Pure-Alien x86-64 differential oracle and ABI contract
+;;; driver for audio_rt.emit_c11 (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.5, 5.6, 5.7, 7.2, 7.5).
+;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked
+;;; with the minimal C-ABI vtable & hostile-MXCSR trampoline in tests/audio_rt/oracle_x64_main.c.
+
+(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+(extern-c ox-set-vg "ox_set_vg" ((v i32)) -> void)
+(extern-c ox-has-fma "ox_has_fma" () -> i32)
+(extern-c ox-off "ox_off" ((i i32)) -> u64)
+(extern-c ox-meta "ox_meta" ((k i32) (w i32)) -> u64)
+(extern-c ox-init "ox_init" ((k i32) (s c-ptr) (r u32) (h i32)) -> i32)
+(extern-c ox-pset "ox_pset" ((k i32) (s c-ptr) (i u32) (v f64) (h i32)) -> i32)
+(extern-c ox-tset "ox_tset" ((k i32) (s c-ptr) (i u32) (d c-ptr) (n u32)) -> i32)
+(extern-c ox-bset "ox_bset" ((k i32) (s c-ptr) (i u32) (c c-ptr) (n u32) (h i32)) -> i32)
+(extern-c ox-pf "ox_pf" ((k i32) (s c-ptr)) -> i32)
+(extern-c ox-pos "ox_pos" ((k i32) (s c-ptr) (p c-ptr)) -> i32)
+(extern-c ox-push "ox_push" ((k i32) (s c-ptr) (e c-ptr) (n u32) (h i32)) -> i32)
+(extern-c ox-proc "ox_proc" ((k i32) (s c-ptr) (i c-ptr) (o c-ptr) (n u32) (h i32)) -> i32)
+(extern-c ox-proci "ox_proci" ((k i32) (s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32)
+
+;; Abort check helper returning 0 on pass and 1 with diagnostic on failure.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "ORACLE_FAIL: " msg)) 1)))
+
+;; Convert exact integer `x` to fixnum `i64`.
+(def- to-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; Fetch layout offset `idx` from `ops_offsets.h` as fixnum `i64`.
+(def- off-fx ((idx i64)) -> i64 !ffi (to-fx (ox-off idx)))
+
+;; Fail-closed zeroed allocation aborting before any NULL FFI dereference.
+(def- zalloc ((nmemb i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc nmemb sz)))
+    (if (= p 0) (progn (print-err "ORACLE_FAIL: calloc returned NULL") (c-exit 1) 0) p)))
+
+;; Allocate aligned slab filled with 0xA5 poison byte, aborting on NULL.
+(def- alloc-slab ((align i64) (bytes i64)) -> int (!io !ffi)
+  (let* ((slot (zalloc 1 8))
+         (al (if (fx< align 8) 8 align))
+         (rc (c-posix-memalign slot al bytes))
+         (p (if (fx= rc 0) (ffi-read-ptr slot 0) 0)))
+    (c-free slot)
+    (if (= p 0)
+      (progn (print-err "ORACLE_FAIL: posix_memalign returned NULL") (c-exit 1) 0)
+      (progn (ffi-memset p 165 bytes) p))))
+
+;; Allocate slab for kernel `k`.
+(def- alloc-kslab ((k i64)) -> int (!io !ffi)
+  (alloc-slab (to-fx (ox-meta k 3)) (to-fx (ox-meta k 2))))
+
+;; Format lower `n` hex digits of unsigned fixnum `v`.
+(def- hex-u ((v i64) (sh i64) (sb !strbuf)) -> str
+  (if (fx< sh 0)
+    (strbuf-to-str sb)
+    (let* ((d (fxand (fxshr v sh) 15))
+           (ch (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+      (hex-u v (fx- sh 4) (strbuf-push-byte! sb ch)))))
+
+;; Format 32-bit unsigned fixnum as 8 lowercase hex chars.
+(def- hex32 ((u i64)) -> str (hex-u u 28 (strbuf-new 8)))
+
+;; Format 16-bit unsigned fixnum as 4 lowercase hex chars.
+(def- hex16 ((u i64)) -> str (hex-u u 12 (strbuf-new 4)))
+
+;; Return canonicalized binary32 bits at `(p + off)` (`NaN -> 0x7FC00000`).
+(def- canon32-at ((p int) (off i64)) -> i64 !ffi
+  (let ((u (ffi-read-u32 p off)))
+    (if (fx> (fxand u 2147483647) 2139095040) 2143289344 u)))
+
+;; Return canonicalized binary64 hex string (16 chars) at `(p + off)`.
+(def- canon64-hex ((p int) (off i64)) -> str !ffi
+  (let* ((lo (ffi-read-u32 p off))
+         (hi (ffi-read-u32 p (fx+ off 4)))
+         (is-nan (and (fx= (fxand hi 2146435072) 2146435072)
+                      (or (not (fx= (fxand hi 1048575) 0)) (not (fx= lo 0))))))
+    (if is-nan "7ff8000000000000" (cat (hex32 hi) (hex32 lo)))))
+
+;; Return raw 64-bit hex string (16 chars) at `(p + off)`.
+(def- raw64-hex ((p int) (off i64)) -> str !ffi
+  (cat (hex32 (ffi-read-u32 p (fx+ off 4))) (hex32 (ffi-read-u32 p off))))
+
+;; Write unsigned 32-bit value at `p + off` via `ffi-write-i32`.
+(def- wr-u32 ((p int) (off i64) (u int)) -> i64 !ffi
+  (let ((fx (to-fx u)))
+    (ffi-write-i32 p off (if (fx>= fx 2147483648) (fx- fx 4294967296) fx))
+    0))
+
+;; Write unsigned 16-bit little-endian value at `p + off`.
+(def- wr-u16 ((p int) (off i64) (u i64)) -> i64 !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  0)
+
+;; Read unsigned 16-bit little-endian value at `p + off`.
+(def- rd-u16 ((p int) (off i64)) -> i64 !ffi
+  (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
+
+;; Write one `struct adsp_event` (24 bytes) at `buf + idx*24`.
+(def- wr-ev ((buf int) (idx i64) (kind i64) (flags i64) (tgt i64) (when int) (grp i64) (val f64)) -> i64 !ffi
+  (let ((o (fx* idx 24)))
+    (wr-u16 buf o kind)
+    (wr-u16 buf (fx+ o 2) flags)
+    (wr-u32 buf (fx+ o 4) tgt)
+    (wr-u32 buf (fx+ o 8) when)
+    (wr-u32 buf (fx+ o 12) grp)
+    (ffi-write-f64 buf (fx+ o 16) val)
+    0))
+
+;; Write a 6-record `EV_BANK` group (head + 5 `EV_BANK_COEF` members) into `buf`.
+(def- wr-bank6 ((buf int) (when int) (base-tgt i64) (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64)) -> i64 !ffi
+  (wr-ev buf 0 3 1 0 when 6 0.0)
+  (wr-ev buf 1 4 2 base-tgt when 0 c0)
+  (wr-ev buf 2 4 2 (fx+ base-tgt 1) when 0 c1)
+  (wr-ev buf 3 4 2 (fx+ base-tgt 2) when 0 c2)
+  (wr-ev buf 4 4 2 (fx+ base-tgt 3) when 0 c3)
+  (wr-ev buf 5 4 2 (fx+ base-tgt 4) when 0 c4))
+
+;; Write `f32` values from list into `buf` starting at element `i`.
+(def- wr-f32-list ((buf int) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f32 buf (fx* i 4) (car xs)) (wr-f32-list buf (fx+ i 1) (cdr xs)))))
+
+;; Write `u32` bit patterns from list into `buf` starting at element `i`.
+(def- wr-u32-list ((buf int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (wr-u32 buf (fx* i 4) (car xs)) (wr-u32-list buf (fx+ i 1) (cdr xs)))))
+
+;; Write `f64` values from list into `buf` starting at element `i`.
+(def- wr-f64-list ((buf int) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f64 buf (fx* i 8) (car xs)) (wr-f64-list buf (fx+ i 1) (cdr xs)))))
+
+;; Build a 1-, 2-, or 4-element pointer array in `dst`.
+(def- set-ptrs ((dst int) (p0 int) (p1 int) (p2 int) (p3 int) (n i64)) -> i64 !ffi
+  (if (fx> n 0) (ffi-write-ptr dst 0 p0) 0)
+  (if (fx> n 1) (ffi-write-ptr dst 8 p1) 0)
+  (if (fx> n 2) (ffi-write-ptr dst 16 p2) 0)
+  (if (fx> n 3) (ffi-write-ptr dst 24 p3) 0)
+  0)
+
+;; Push space + `hex32` of `f32` pairs `o0[i], o1[i]` onto `!strbuf`.
+(def- push-pairs! ((sb !strbuf) (o0 int) (o1 int) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n)
+    sb
+    (let* (((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb 32) (hex32 (ffi-read-u32 o0 (fx* i 4)))))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! s1 32) (hex32 (ffi-read-u32 o1 (fx* i 4))))))
+      (push-pairs! s2 o0 o1 (fx+ i 1) n))))
+
+;; Push space + `hex32` of mono `o0[i]` onto `!strbuf`.
+(def- push-mono! ((sb !strbuf) (o0 int) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n)
+    sb
+    (push-mono! (strbuf-push-str! (strbuf-push-byte! sb 32) (hex32 (ffi-read-u32 o0 (fx* i 4))))
+                o0 (fx+ i 1) n)))
+
+;; Print `"TAG <hex pairs>"`.
+(def- print-pairs ((tag str) (o0 int) (o1 int) (n i64)) -> i64 (!io !ffi)
+  (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len tag) (fx* n 18))) tag))
+         ((sb1 !strbuf) (push-pairs! sb0 o0 o1 0 n)))
+    (print (strbuf-to-str sb1))
+    0))
+
+;; Print `"TAG <hex mono>"`.
+(def- print-mono ((tag str) (o0 int) (n i64)) -> i64 (!io !ffi)
+  (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len tag) (fx* n 9))) tag))
+         ((sb1 !strbuf) (push-mono! sb0 o0 0 n)))
+    (print (strbuf-to-str sb1))
+    0))
+
+;; Compare `n` canonicalized f32 elements at `a + off` vs `b + off`.
+(def- eq-canon32 ((a int) (b int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((fx= (canon32-at a (fx+ off (fx* i 4))) (canon32-at b (fx+ off (fx* i 4))))
+         (eq-canon32 a b off (fx+ i 1) n))
+        (t nil)))
+
+;; Compare `n` raw u32 elements at `a + off` vs `b + off`.
+(def- eq-u32 ((a int) (b int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((fx= (ffi-read-u32 a (fx+ off (fx* i 4))) (ffi-read-u32 b (fx+ off (fx* i 4))))
+         (eq-u32 a b off (fx+ i 1) n))
+        (t nil)))
+
+;; Compare `n` canonicalized f64 elements at `a + off` vs `b + off`.
+(def- eq-canon64 ((a int) (b int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((equal (canon64-hex a (fx+ off (fx* i 8))) (canon64-hex b (fx+ off (fx* i 8))))
+         (eq-canon64 a b off (fx+ i 1) n))
+        (t nil)))
+
+;; Compare `n` raw u64 elements at `a + off` vs `b + off`.
+(def- eq-u64 ((a int) (b int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((and (fx= (ffi-read-u32 a (fx+ off (fx* i 8))) (ffi-read-u32 b (fx+ off (fx* i 8))))
+              (fx= (ffi-read-u32 a (fx+ off (fx+ (fx* i 8) 4))) (ffi-read-u32 b (fx+ off (fx+ (fx* i 8) 4)))))
+         (eq-u64 a b off (fx+ i 1) n))
+        (t nil)))
+
+;; Compare `n` raw u16 elements at `a + off` vs `b + off`.
+(def- eq-u16 ((a int) (b int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((fx= (rd-u16 a (fx+ off (fx* i 2))) (rd-u16 b (fx+ off (fx* i 2))))
+         (eq-u16 a b off (fx+ i 1) n))
+        (t nil)))
+
+;; True when `n` raw f32 elements at `a + off` are all zero bits.
+(def- all-zero-u32 ((a int) (off i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((fx= (ffi-read-u32 a (fx+ off (fx* i 4))) 0) (all-zero-u32 a off (fx+ i 1) n))
+        (t nil)))
+
+;; Fill `dst` with `n` samples of `((i + seed) % 8 - 3.5) * 0.2`.
+(def- fill-xf-sig ((dst int) (seed i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-f32 dst (fx* i 4) (f64* (f64- (f64 (fxmod (fx+ i seed) 8)) 3.5) 0.2))
+      (fill-xf-sig dst seed (fx+ i 1) n))))
+
+;; Fill `dst` with `n` values of `i * 0.00390625`.
+(def- fill-t256 ((dst int) (i i64)) -> i64 !ffi
+  (if (fx>= i 256)
+    0
+    (progn (ffi-write-f32 dst (fx* i 4) (f64* (f64 i) 0.00390625)) (fill-t256 dst (fx+ i 1)))))
+
+;; Fill `dst` with 40 f64 identity biquad coefficients (`i % 5 == 0 -> 1.0`, else `0.0`).
+(def- fill-id40 ((dst int) (i i64)) -> i64 !ffi
+  (if (fx>= i 40)
+    0
+    (progn (ffi-write-f64 dst (fx* i 8) (if (fx= (fxmod i 5) 0) 1.0 0.0)) (fill-id40 dst (fx+ i 1)))))
+
+;; ---- Section 1: gain_mix fused & unfused ABI + hostile MXCSR + interleaved/in-place parity ----
+
+;; Verify `adsp_gm_f` metadata, error exits, and snapshot invariance under hostile MXCSR.
+(def- gm-part1 ((sf int) (snap int) (su int) (ssz i64)) -> i64 (!io !ffi)
+  (let* ((nilp (ffi-null-ptr))
+         (posp (zalloc 1 8)) (ev (zalloc 1 24)) (sent (zalloc 2 4)) (sout (zalloc 2 8))
+         (_w0 (wr-u32 posp 0 99))
+         (e0 (fx+ (chk (and (= (ox-meta 0 0) 1) (= (ox-meta 0 1) (ox-off 0))
+                            (= (ox-meta 0 2) (ox-off 1)) (= (ox-meta 0 3) (ox-off 2))
+                            (= (ox-meta 0 4) 128) (= (ox-meta 0 5) 4) (= (ox-meta 0 6) 2)
+                            (= (ox-meta 0 7) 0) (= (ox-meta 0 8) 64)) "gm_f meta")
+                  (chk (and (fx= (ox-init 0 nilp 48000 0) -1) (fx= (ox-init 0 (+ sf 1) 48000 0) -1)
+                            (fx= (ox-init 0 sf 12345 0) -2) (fx= (ox-pos 0 sf posp) -1)
+                            (fx= (ox-pf 0 sf) -1) (fx= (ox-pset 0 sf 0 1.0 0) -1)) "gm_f pre-init")))
+         (e1 (chk (and (fx= (ox-init 0 sf 48000 0) 0) (fx= (ox-init 1 su 48000 0) 0)
+                       (fx= (ox-pf 0 sf) 0) (fx= (ox-pos 0 sf nilp) -2)
+                       (fx= (ox-pos 0 sf (+ posp 1)) -2) (fx= (ox-pos 0 sf posp) 0)
+                       (fx= (ffi-read-u32 posp 0) 0)) "gm init/pos"))
+         (_c0 (c-memcpy snap sf ssz))
+         (rc1 (ox-init 0 sf 12345 1))
+         (m1 (c-memcmp snap sf ssz))
+         (rc2 (ox-pset 0 sf 99 1.0 1))
+         (m2 (c-memcmp snap sf ssz))
+         (_ev (wr-ev ev 0 1 2 0 0 0 1.0))
+         (rc3 (ox-push 0 sf ev 1 1))
+         (m3 (c-memcmp snap sf ssz))
+         (e2 (chk (and (fx= rc1 -2) (fx= m1 0) (fx= rc2 -2) (fx= m2 0) (fx= rc3 -4) (fx= m3 0))
+                  "gm hostile reject invariance"))
+         (rc0p (ox-proc 0 sf nilp nilp 0 0))
+         (rc0i (ox-proci 0 sf nilp nilp 0))
+         (e3a (chk (and (fx= rc0p 0) (fx= rc0i 0)) "gm frames=0"))
+         (_s0 (wr-u32 sent 0 305419896))
+         (_s1 (wr-u32 sent 4 591751049))
+         (_so (set-ptrs sout sent (+ sent 4) 0 0 2))
+         (rc4 (ox-proc 0 sf nilp sout 129 1))
+         (s4 (ffi-read-u32 sent 0))
+         (st1 (ffi-read-u64 sf (off-fx 3)))
+         (e3b (chk (and (fx= rc4 -2) (fx= s4 305419896) (= st1 1)) "gm 129-frame reject"))
+         (rc5 (ox-proc 0 sf nilp sout 1 0))
+         (s5 (ffi-read-u32 sent 0))
+         (st2 (ffi-read-u64 sf (off-fx 3)))
+         (e3c (chk (and (fx= rc5 -2) (fx= s5 305419896) (= st2 2)) "gm null-in reject")))
+    (c-free sout) (c-free sent) (c-free ev) (c-free posp)
+    (fx+ (fx+ e0 e1) (fx+ (fx+ e2 e3a) (fx+ e3b e3c)))))
+
+;; Verify FMA midpoint, NaN canon, -0.0, subnormal, interleaved, and in-place parity for `gm_f`/`gm_u`.
+(def- gm-part2 ((sf int) (su int) (ssz i64)) -> i64 (!io !ffi)
+  (let* ((sf2 (alloc-kslab 0)) (sf3 (alloc-kslab 0))
+         (in0 (zalloc 4 4)) (in1 (zalloc 4 4)) (in2 (zalloc 4 4)) (in3 (zalloc 4 4))
+         (of0 (zalloc 4 4)) (of1 (zalloc 4 4)) (ou0 (zalloc 4 4)) (ou1 (zalloc 4 4))
+         (ip0 (zalloc 4 4)) (ip1 (zalloc 4 4)) (iin (zalloc 16 4)) (iout (zalloc 8 4))
+         (ins (zalloc 4 8)) (outf (zalloc 2 8)) (outu (zalloc 2 8))
+         (ipin (zalloc 4 8)) (ipout (zalloc 2 8))
+         (_w0 (wr-u32-list in0 0 (list 1065353217 2141266757 2147483648 1)))
+         (_w1 (wr-f32-list in1 0 (list 0.25 -0.5 1.0 -2.0)))
+         (_w2 (wr-u32-list in2 0 (list 2147483649 0 2147483648 0)))
+         (_w3 (wr-f32-list in3 0 (list 0.5 0.25 -0.75 1.25)))
+         (_p0 (set-ptrs ins in0 in1 in2 in3 4))
+         (_p1 (set-ptrs outf of0 of1 0 0 2))
+         (_p2 (set-ptrs outu ou0 ou1 0 0 2))
+         (e0 (chk (and (fx= (ox-pset 0 sf 0 1.5 1) 0) (fx= (ox-pset 0 sf 1 1.0 0) 0)
+                       (fx= (ox-pset 1 su 0 1.5 0) 0) (fx= (ox-pset 1 su 1 1.0 0) 0)
+                       (fx= (ox-proc 0 sf ins outf 4 1) 0) (fx= (ox-proc 1 su ins outu 4 0) 0)
+                       (fx= (ffi-read-u32 of0 0) 1069547521) (fx= (ffi-read-u32 ou0 0) 1069547522)
+                       (fx= (ffi-read-u32 of0 4) 2143289344) (fx= (ffi-read-u32 of0 8) 2147483648)
+                       (fx= (ffi-read-u32 of0 12) 2)) "gm FMA midpoint/NaN/subnormal"))
+         (_il (interleave-4x4 in0 in1 in2 in3 iin 0))
+         (_cp (progn (c-memcpy ip0 in0 16) (c-memcpy ip1 in1 16)
+                     (set-ptrs ipin ip0 ip1 in2 in3 4) (set-ptrs ipout ip0 ip1 0 0 2)))
+         (e1 (chk (and (fx= (ox-init 0 sf2 48000 0) 0) (fx= (ox-init 0 sf3 48000 0) 0)
+                       (fx= (ox-pset 0 sf2 0 1.5 0) 0) (fx= (ox-pset 0 sf2 1 1.0 0) 0)
+                       (fx= (ox-pset 0 sf3 0 1.5 0) 0) (fx= (ox-pset 0 sf3 1 1.0 0) 0)
+                       (fx= (ox-proci 0 sf2 iin iout 4) 0) (fx= (ox-proc 0 sf3 ipin ipout 4 0) 0)
+                       (eq-ilv4 iout of0 of1 0) (eq-u32 ip0 of0 0 0 4) (eq-u32 ip1 of1 0 0 4))
+                  "gm interleaved/in-place parity"))
+         (_o0 (print-pairs "GM_F" of0 of1 4))
+         (_o1 (print-pairs "GM_U" ou0 ou1 4)))
+    (c-free ipout) (c-free ipin) (c-free outu) (c-free outf) (c-free ins)
+    (c-free iout) (c-free iin) (c-free ip1) (c-free ip0) (c-free ou1) (c-free ou0)
+    (c-free of1) (c-free of0) (c-free in3) (c-free in2) (c-free in1) (c-free in0)
+    (c-free sf3) (c-free sf2)
+    (fx+ e0 e1)))
+
+;; Interleave 4 frames of 4 channels into `dst`.
+(def- interleave-4x4 ((i0 int) (i1 int) (i2 int) (i3 int) (dst int) (f i64)) -> i64 !ffi
+  (if (fx>= f 4) 0
+    (let ((o (fx* f 16)))
+      (wr-u32 dst o (ffi-read-u32 i0 (fx* f 4)))
+      (wr-u32 dst (fx+ o 4) (ffi-read-u32 i1 (fx* f 4)))
+      (wr-u32 dst (fx+ o 8) (ffi-read-u32 i2 (fx* f 4)))
+      (wr-u32 dst (fx+ o 12) (ffi-read-u32 i3 (fx* f 4)))
+      (interleave-4x4 i0 i1 i2 i3 dst (fx+ f 1)))))
+
+;; Verify 4 interleaved stereo frames match planar `of0`, `of1`.
+(def- eq-ilv4 ((iout int) (of0 int) (of1 int) (f i64)) -> bool !ffi
+  (cond ((fx>= f 4) t)
+        ((and (fx= (ffi-read-u32 iout (fx* f 8)) (ffi-read-u32 of0 (fx* f 4)))
+              (fx= (ffi-read-u32 iout (fx+ (fx* f 8) 4)) (ffi-read-u32 of1 (fx* f 4))))
+         (eq-ilv4 iout of0 of1 (fx+ f 1)))
+        (t nil)))
+
+;; Run full `test_gain_mix` suite.
+(def- test-gain-mix () -> i64 (!io !ffi)
+  (let* ((ssz (to-fx (ox-meta 0 2)))
+         (sf (alloc-kslab 0)) (snap (zalloc 1 ssz)) (su (alloc-kslab 1))
+         (e0 (chk (and (not (= sf 0)) (not (= snap 0)) (not (= su 0))) "alloc gm slabs"))
+         (e1 (if (fx= e0 0) (gm-part1 sf snap su ssz) 1))
+         (e2 (if (fx= (fx+ e0 e1) 0) (gm-part2 sf su ssz) 1)))
+    (c-free su) (c-free snap) (c-free sf)
+    (fx+ (fx+ e0 e1) e2)))
+
+;; ---- Section 2: full-ops differential + wraparound + split invariance ----
+
+;; Append `n` canonicalized f32 hex words at `sl + off` onto `!strbuf`.
+(def- push-c32! ((sb !strbuf) (sl int) (off i64) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n) sb
+    (push-c32! (strbuf-push-str! (strbuf-push-byte! sb 32) (hex32 (canon32-at sl (fx+ off (fx* i 4)))))
+               sl off (fx+ i 1) n)))
+
+;; Append `n` canonicalized f64 hex words at `sl + off` onto `!strbuf`.
+(def- push-c64! ((sb !strbuf) (sl int) (off i64) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n) sb
+    (push-c64! (strbuf-push-str! (strbuf-push-byte! sb 32) (canon64-hex sl (fx+ off (fx* i 8))))
+               sl off (fx+ i 1) n)))
+
+;; Append `n` raw u32 hex words at `sl + off` onto `!strbuf`.
+(def- push-u32! ((sb !strbuf) (sl int) (off i64) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n) sb
+    (push-u32! (strbuf-push-str! (strbuf-push-byte! sb 32) (hex32 (ffi-read-u32 sl (fx+ off (fx* i 4)))))
+               sl off (fx+ i 1) n)))
+
+;; Append `n` raw u64 hex words at `sl + off` onto `!strbuf`.
+(def- push-u64! ((sb !strbuf) (sl int) (off i64) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n) sb
+    (push-u64! (strbuf-push-str! (strbuf-push-byte! sb 32) (raw64-hex sl (fx+ off (fx* i 8))))
+               sl off (fx+ i 1) n)))
+
+;; Append `n` raw u16 hex words at `sl + off` onto `!strbuf`.
+(def- push-u16! ((sb !strbuf) (sl int) (off i64) (i i64) (n i64)) -> !strbuf !ffi
+  (if (fx>= i n) sb
+    (push-u16! (strbuf-push-str! (strbuf-push-byte! sb 32) (hex16 (rd-u16 sl (fx+ off (fx* i 2)))))
+               sl off (fx+ i 1) n)))
+
+;; Dump `OPS_OUT` and `OPS_PERSIST` lines matching `c11_oracle_test.aln` golden format.
+(def- dump-ops-state ((sl int) (o0 int) (o1 int)) -> i64 (!io !ffi)
+  (print-pairs "OPS_OUT" o0 o1 16)
+  (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new 1024) "OPS_PERSIST"))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 5) 0 4))
+         ((sb !strbuf) (push-c64! sb sl (off-fx 6) 0 2))
+         ((sb !strbuf) (push-u32! sb sl (off-fx 7) 0 4))
+         ((sb !strbuf) (push-u64! sb sl (off-fx 8) 0 2))
+         ((sb !strbuf) (push-u16! sb sl (off-fx 9) 0 8))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 10) 0 4))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 11) 0 1))
+         ((sb !strbuf) (push-u32! sb sl (off-fx 12) 0 1))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 13) 0 2))
+         ((sb !strbuf) (push-c64! sb sl (off-fx 14) 0 1))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 15) 0 6))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 16) 0 5))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 17) 0 5))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 18) 0 5))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 19) 0 5))
+         ((sb !strbuf) (push-c32! sb sl (off-fx 20) 0 4))
+         ((sb !strbuf) (push-u64! sb sl (off-fx 21) 0 5))
+         ((sb !strbuf) (push-u32! sb sl (off-fx 22) 0 (off-fx 23)))
+         ((sb !strbuf) (push-u32! sb sl 128 0 1))
+         ((sb !strbuf) (push-u32! sb sl 256 0 2)))
+    (print (strbuf-to-str sb))
+    0))
+
+;; Compare full persistent `adsp_ops` slab state between whole and split runs.
+(def- compare-ops-persist ((a int) (b int)) -> i64 (!io !ffi)
+  (chk (and (eq-canon32 a b (off-fx 5) 0 4) (eq-canon64 a b (off-fx 6) 0 2)
+            (eq-u32 a b (off-fx 7) 0 4) (eq-u64 a b (off-fx 8) 0 2)
+            (eq-u16 a b (off-fx 9) 0 8) (eq-canon32 a b (off-fx 10) 0 4)
+            (eq-canon32 a b (off-fx 11) 0 1) (eq-u32 a b (off-fx 12) 0 1)
+            (eq-canon32 a b (off-fx 16) 0 5) (eq-canon32 a b (off-fx 20) 0 4)
+            (eq-u32 a b (off-fx 22) 0 (off-fx 23))
+            (fx= (ffi-read-u32 a 260) (ffi-read-u32 b 260)))
+       "ops split persist mismatch"))
+
+;; Initialize `adsp_ops` slab with tables 0/1 and verified bank setup (incl. hostile rejections).
+(def- setup-ops-common ((sl int) (snap int) (ssz i64)) -> i64 (!io !ffi)
+  (let* ((td (zalloc 4 4)) (t256 (zalloc 256 4))
+         (bmag (zalloc 5 8)) (btri (zalloc 5 8)) (bgood (zalloc 5 8))
+         (_t0 (wr-f32-list td 0 (list 0.25 0.5 0.75 1.0)))
+         (_t1 (fill-t256 t256 0))
+         (_b0 (wr-f64-list bmag 0 (list 3.4028234663852886e38 0.0 0.0 0.0 0.0)))
+         (_b1 (wr-f64-list btri 0 (list 1.0 0.0 0.0 1.8 0.5)))
+         (_b2 (wr-f64-list bgood 0 (list 0.5 0.25 -0.125 0.1 -0.2)))
+         (e0 (chk (and (fx= (ox-init 2 sl 48000 0) 0) (fx= (ox-pf 2 sl) 0)) "ops init/pf"))
+         (_c0 (c-memcpy snap sl ssz))
+         (rt0 (ox-tset 2 sl 0 td 3))
+         (mt0 (c-memcmp snap sl ssz))
+         (e1 (chk (and (fx= rt0 -2) (fx= mt0 0) (fx= (ox-tset 2 sl 0 td 4) 0)
+                       (fx= (ox-tset 2 sl 1 t256 256) 0)) "ops tables"))
+         (_c1 (c-memcpy snap sl ssz))
+         (rb0 (ox-bset 2 sl 0 bmag 5 1))
+         (mb0 (c-memcmp snap sl ssz))
+         (rb1 (ox-bset 2 sl 0 btri 5 0))
+         (mb1 (c-memcmp snap sl ssz))
+         (e2 (chk (and (fx= rb0 -5) (fx= mb0 0) (fx= rb1 -5) (fx= mb1 0)
+                       (fx= (ox-bset 2 sl 0 bgood 5 1) 0)) "ops banks")))
+    (c-free bgood) (c-free btri) (c-free bmag) (c-free t256) (c-free td)
+    (fx+ (fx+ e0 e1) e2)))
+
+;; Fill 32 ring slots on `s-full` to verify `ADSP_ERR_FULL` and byte-snapshot invariance.
+(def- fill-ring-32 ((s-full int) (ev int) (i i64)) -> bool !ffi
+  (if (fx>= i 32) t
+    (progn (wr-ev ev 0 1 0 0 i 0 1.0)
+           (if (fx= (ox-push 2 s-full ev 1 0) 0) (fill-ring-32 s-full ev (fx+ i 1)) nil))))
+
+;; Populate the 16-frame `ops` test inputs `in0` and `in1`.
+(def- fill-ops-inputs ((in0 int) (in1 int)) -> i64 !ffi
+  (wr-u32-list in0 0 (list 1065353217 2141192193 2139095040 2147483648 1))
+  (wr-f32-list in0 5 (list 0.5 -1.25 2.0 -0.75 0.125 3.5 -0.25 1.0 -0.5 0.25 -0.125))
+  (wr-u32-list in1 0 (list 2147483649 1065353216 3212836864 2147483648))
+  (wr-f32-list in1 4 (list 0.25 -0.5 0.75 -1.5 1.0 -0.25 0.5 2.0 -0.25 0.75 -1.0 0.5)))
+
+;; Run full-ops scenario 2 (wraparound + corrupt slot + noFit across 12+4 frames) and dump state.
+(def- ops-main-scenario ((sl int) (snap int) (ssz i64) (in0 int) (in1 int)) -> i64 (!io !ffi)
+  (let* ((e0 (setup-ops-common sl snap ssz))
+         (ev6 (zalloc 6 24)) (mo0 (zalloc 16 4)) (mo1 (zalloc 16 4))
+         (mi1 (zalloc 2 8)) (mo1p (zalloc 2 8)) (mi2 (zalloc 2 8)) (mo2p (zalloc 2 8))
+         (_wr (progn (wr-u32 sl 128 4294967293)
+                     (wr-u32 sl 256 4294967293)
+                     (wr-u32 sl 260 4294967293)))
+         (_b1 (progn (wr-ev ev6 0 1 0 1 4294967294 0 0.5)
+                     (wr-ev ev6 1 2 1 0 4294967295 3 0.0)
+                     (wr-ev ev6 2 1 2 0 4294967295 0 1.5)
+                     (wr-ev ev6 3 1 2 2 4294967295 0 0.25)))
+         (r1 (ox-push 2 sl ev6 4 0))
+         (cp (ffi-read-u32 sl 128))
+         (cs (fx+ (off-fx 4) (fx* (fxand cp 31) 24)))
+         (_pk (progn (wr-u16 sl cs 99) (wr-u16 sl (fx+ cs 2) 9)
+                     (wr-u32 sl (fx+ cs 4) 0) (wr-u32 sl (fx+ cs 8) 0)
+                     (wr-u32 sl (fx+ cs 12) 0) (ffi-write-f64 sl (fx+ cs 16) 0.0)
+                     (wr-u32 sl 128 (fxand (fx+ cp 1) 4294967295))))
+         (_b2 (wr-bank6 ev6 4294967292 0 1.0 0.0 0.0 0.0 1.5))
+         (r2 (ox-push 2 sl ev6 6 0))
+         (_b3 (wr-bank6 ev6 6 0 0.75 0.125 -0.0625 -0.1 0.2))
+         (r3 (ox-push 2 sl ev6 6 0))
+         (_pt (progn (set-ptrs mi1 in0 in1 0 0 2) (set-ptrs mo1p mo0 mo1 0 0 2)
+                     (set-ptrs mi2 (+ in0 48) (+ in1 48) 0 0 2)
+                     (set-ptrs mo2p (+ mo0 48) (+ mo1 48) 0 0 2)))
+         (e1 (chk (and (fx= r1 0) (fx= r2 0) (fx= r3 0)
+                       (fx= (ox-proc 2 sl mi1 mo1p 12 0) 0)
+                       (fx= (ox-proc 2 sl mi2 mo2p 4 0) 0)) "ops main 12+4"))
+         (_dm (dump-ops-state sl mo0 mo1)))
+    (c-free mo2p) (c-free mi2) (c-free mo1p) (c-free mi1) (c-free mo1) (c-free mo0) (c-free ev6)
+    (fx+ e0 e1)))
+
+;; Run full-ops split invariance check (`12` vs `5 + 7`).
+(def- ops-split-scenario ((sw int) (ss int) (snap int) (ssz i64) (in0 int) (in1 int)) -> i64 (!io !ffi)
+  (let* ((e0 (fx+ (setup-ops-common sw snap ssz) (setup-ops-common ss snap ssz)))
+         (ev6 (zalloc 6 24)) (wo0 (zalloc 12 4)) (wo1 (zalloc 12 4))
+         (so0 (zalloc 12 4)) (so1 (zalloc 12 4))
+         (wi (zalloc 2 8)) (wo (zalloc 2 8)) (si2 (zalloc 2 8)) (so1p (zalloc 2 8)) (so2p (zalloc 2 8))
+         (_s1 (progn (wr-ev ev6 0 2 1 0 2 3 0.0) (wr-ev ev6 1 1 2 0 2 0 1.25) (wr-ev ev6 2 1 2 2 2 0 0.5)))
+         (p1 (and (fx= (ox-push 2 sw ev6 3 0) 0) (fx= (ox-push 2 ss ev6 3 0) 0)))
+         (_s2 (wr-bank6 ev6 8 0 0.75 0.125 -0.0625 -0.1 0.2))
+         (p2 (and (fx= (ox-push 2 sw ev6 6 0) 0) (fx= (ox-push 2 ss ev6 6 0) 0)))
+         (_pt (progn (set-ptrs wi in0 in1 0 0 2) (set-ptrs wo wo0 wo1 0 0 2)
+                     (set-ptrs si2 (+ in0 20) (+ in1 20) 0 0 2)
+                     (set-ptrs so1p so0 so1 0 0 2) (set-ptrs so2p (+ so0 20) (+ so1 20) 0 0 2)))
+         (e1 (chk (and p1 p2 (fx= (ox-proc 2 sw wi wo 12 0) 0)
+                       (fx= (ox-proc 2 ss wi so1p 5 0) 0) (fx= (ox-proc 2 ss si2 so2p 7 0) 0)
+                       (eq-u32 wo0 so0 0 0 12) (eq-u32 wo1 so1 0 0 12)) "ops split 12 vs 5+7"))
+         (e2 (compare-ops-persist sw ss)))
+    (c-free so2p) (c-free so1p) (c-free si2) (c-free wo) (c-free wi)
+    (c-free so1) (c-free so0) (c-free wo1) (c-free wo0) (c-free ev6)
+    (fx+ (fx+ e0 e1) e2)))
+
+;; Run full `test_full_ops` suite.
+(def- test-full-ops () -> i64 (!io !ffi)
+  (let* ((ssz (to-fx (ox-meta 2 2)))
+         (sm (alloc-kslab 2)) (sf (alloc-kslab 2)) (sw (alloc-kslab 2))
+         (ss (alloc-kslab 2)) (snap (zalloc 1 ssz))
+         (ev (zalloc 1 24)) (in0 (zalloc 16 4)) (in1 (zalloc 16 4))
+         (_fi (fill-ops-inputs in0 in1))
+         (e0 (chk (and (not (= sm 0)) (not (= sf 0)) (not (= sw 0)) (not (= ss 0)) (not (= snap 0))
+                       (fx= (ox-init 2 sf 48000 0) 0) (fill-ring-32 sf ev 0)) "ops full init"))
+         (_c0 (c-memcpy snap sf ssz))
+         (_ex (wr-ev ev 0 1 0 0 32 0 1.0))
+         (e1 (chk (and (fx= (ox-push 2 sf ev 1 0) -3) (fx= (c-memcmp snap sf ssz) 0)) "ops ring full"))
+         (e2 (ops-main-scenario sm snap ssz in0 in1))
+         (e3 (ops-split-scenario sw ss snap ssz in0 in1)))
+    (c-free in1) (c-free in0) (c-free ev) (c-free snap)
+    (c-free ss) (c-free sw) (c-free sf) (c-free sm)
+    (fx+ (fx+ e0 e1) (fx+ e2 e3))))
+
+;; ---- Section 3: Wave 1 certified kernels + crossfade + feedback + wraparound ----
+
+;; Run `adsp_w1_biquad8` 140-frame crossfade + coalescing + split (68+60+12) + mid-fade cancel.
+(def- test-w1-bq-xf () -> i64 (!io !ffi)
+  (let* ((sxf (alloc-kslab 4)) (ssp (alloc-kslab 4)) (scn (alloc-kslab 4))
+         (bg1 (zalloc 6 24)) (bg2 (zalloc 6 24)) (id40 (zalloc 40 8))
+         (xa0 (zalloc 128 4)) (xa1 (zalloc 128 4)) (xb0 (zalloc 12 4)) (xb1 (zalloc 12 4))
+         (o0a (zalloc 128 4)) (o1a (zalloc 128 4)) (o0b (zalloc 12 4)) (o1b (zalloc 12 4))
+         (s0a (zalloc 128 4)) (s1a (zalloc 128 4)) (s0b (zalloc 12 4)) (s1b (zalloc 12 4))
+         (ia (zalloc 2 8)) (ia2 (zalloc 2 8)) (ib (zalloc 2 8))
+         (oa (zalloc 2 8)) (ob (zalloc 2 8)) (sa1 (zalloc 2 8)) (sa2 (zalloc 2 8)) (sb (zalloc 2 8))
+         (_g0 (progn (wr-bank6 bg1 4 0 0.6 0.1 0.05 -0.25 0.1)
+                     (wr-bank6 bg2 12 5 0.4 0.0 0.0 -0.3 0.1)
+                     (fill-xf-sig xa0 0 0 128) (fill-xf-sig xa1 3 0 128)
+                     (fill-xf-sig xb0 2 0 12) (fill-xf-sig xb1 5 0 12)
+                     (fill-id40 id40 0)
+                     (set-ptrs ia xa0 xa1 0 0 2) (set-ptrs ia2 (+ xa0 272) (+ xa1 272) 0 0 2)
+                     (set-ptrs ib xb0 xb1 0 0 2) (set-ptrs oa o0a o1a 0 0 2) (set-ptrs ob o0b o1b 0 0 2)
+                     (set-ptrs sa1 s0a s1a 0 0 2) (set-ptrs sa2 (+ s0a 272) (+ s1a 272) 0 0 2)
+                     (set-ptrs sb s0b s1b 0 0 2)))
+         (e0 (chk (and (fx= (ox-init 4 sxf 48000 0) 0) (fx= (ox-init 4 ssp 48000 0) 0) (fx= (ox-init 4 scn 48000 0) 0)
+                       (fx= (ox-push 4 sxf bg1 6 0) 0) (fx= (ox-push 4 sxf bg2 6 0) 0)
+                       (fx= (ox-push 4 ssp bg1 6 0) 0) (fx= (ox-push 4 ssp bg2 6 0) 0)
+                       (fx= (ox-push 4 scn bg1 6 0) 0) (fx= (ox-push 4 scn bg2 6 0) 0)
+                       (fx= (ox-proc 4 sxf ia oa 128 0) 0) (fx= (ox-proc 4 sxf ib ob 12 0) 0)
+                       (fx= (ox-proc 4 ssp ia sa1 68 0) 0) (fx= (ox-proc 4 ssp ia2 sa2 60 0) 0)
+                       (fx= (ox-proc 4 ssp ib sb 12 0) 0)) "w1_bq_xf run"))
+         (sch (off-fx 30))
+         (e1 (chk (and (eq-u32 o0a s0a 0 0 128) (eq-u32 o1a s1a 0 0 128)
+                       (eq-u32 o0b s0b 0 0 12) (eq-u32 o1b s1b 0 0 12)
+                       (eq-canon32 sxf ssp (off-fx 24) 0 32) (eq-canon32 sxf ssp (off-fx 25) 0 32)
+                       (eq-canon32 sxf ssp (off-fx 26) 0 128) (eq-canon32 sxf ssp (off-fx 27) 0 40)
+                       (eq-canon32 sxf ssp (off-fx 28) 0 40) (eq-canon32 sxf ssp (off-fx 29) 0 40)
+                       (eq-u32 sxf ssp sch 0 5)
+                       (fx= (ffi-read-u32 sxf (fx+ sch 8)) 0) (fx= (ffi-read-u32 sxf (fx+ sch 16)) 0))
+                  "w1_bq_xf state/retire"))
+         (e2 (chk (and (fx= (ox-proc 4 scn ia sa1 24 0) 0)
+                       (fx= (ffi-read-u32 scn (fx+ sch 8)) 1) (fx= (ffi-read-u32 scn (fx+ sch 16)) 1)
+                       (fx= (ox-bset 4 scn 0 id40 40 0) 0)
+                       (all-zero-u32 scn (fx+ sch 4) 0 4)
+                       (all-zero-u32 scn (off-fx 25) 0 32) (all-zero-u32 scn (off-fx 26) 0 128))
+                  "w1_bq_xf mid-fade cancel"))
+         ((out-sb !strbuf) (push-pairs! (push-pairs! (strbuf-push-str! (strbuf-new 2600) "W1_BQ8_XF") o0a o1a 0 128) o0b o1b 0 12))
+         (_p (print (strbuf-to-str out-sb))))
+    (c-free sb) (c-free sa2) (c-free sa1) (c-free ob) (c-free oa) (c-free ib) (c-free ia2) (c-free ia)
+    (c-free s1b) (c-free s0b) (c-free s1a) (c-free s0a) (c-free o1b) (c-free o0b) (c-free o1a) (c-free o0a)
+    (c-free xb1) (c-free xb0) (c-free xa1) (c-free xa0) (c-free id40) (c-free bg2) (c-free bg1)
+    (c-free scn) (c-free ssp) (c-free sxf)
+    (fx+ (fx+ e0 e1) e2)))
+
+;; Run `adsp_xf_fb` crossfaded biquad inside feedback delay loop (`12+8+12` split + hostile MXCSR).
+(def- test-w2-xf-fb () -> i64 (!io !ffi)
+  (let* ((sfb (alloc-kslab 8)) (ssp (alloc-kslab 8))
+         (fb1 (zalloc 6 24)) (fb2 (zalloc 6 24))
+         (fbi (zalloc 32 4)) (fbo (zalloc 32 4)) (fbso (zalloc 32 4))
+         (fi (zalloc 1 8)) (fi2 (zalloc 1 8)) (fi3 (zalloc 1 8))
+         (fo (zalloc 1 8)) (fso1 (zalloc 1 8)) (fso2 (zalloc 1 8)) (fso3 (zalloc 1 8))
+         (_g (progn (wr-bank6 fb1 4 0 0.7 0.05 0.0 -0.2 0.05)
+                    (wr-bank6 fb2 7 0 0.35 0.0 0.0 -0.1 0.0)
+                    (fill-xf-sig fbi 1 0 32)
+                    (set-ptrs fi fbi 0 0 0 1) (set-ptrs fi2 (+ fbi 48) 0 0 0 1) (set-ptrs fi3 (+ fbi 80) 0 0 0 1)
+                    (set-ptrs fo fbo 0 0 0 1) (set-ptrs fso1 fbso 0 0 0 1)
+                    (set-ptrs fso2 (+ fbso 48) 0 0 0 1) (set-ptrs fso3 (+ fbso 80) 0 0 0 1)))
+         (e0 (chk (and (fx= (ox-init 8 sfb 48000 0) 0) (fx= (ox-init 8 ssp 48000 0) 0)
+                       (fx= (ox-push 8 sfb fb1 6 0) 0) (fx= (ox-push 8 sfb fb2 6 0) 0)
+                       (fx= (ox-push 8 ssp fb1 6 0) 0) (fx= (ox-push 8 ssp fb2 6 0) 0)
+                       (fx= (ox-proc 8 sfb fi fo 32 1) 0)
+                       (fx= (ox-proc 8 ssp fi fso1 12 0) 0) (fx= (ox-proc 8 ssp fi2 fso2 8 0) 0)
+                       (fx= (ox-proc 8 ssp fi3 fso3 12 0) 0)
+                       (eq-u32 fbo fbso 0 0 32)
+                       (eq-canon32 sfb ssp (off-fx 31) 0 16) (eq-u32 sfb ssp (off-fx 32) 0 6))
+                  "xf_fb hostile/split"))
+         (_p (print-mono "W2_XF_FB" fbo 32)))
+    (c-free fso3) (c-free fso2) (c-free fso1) (c-free fo) (c-free fi3) (c-free fi2) (c-free fi)
+    (c-free fbso) (c-free fbo) (c-free fbi) (c-free fb2) (c-free fb1) (c-free ssp) (c-free sfb)
+    e0))
+
+;; Run 33 x 128 = 4224 wraparound frames on `sdl` (128-frame) vs `ssp` (64+64-frame).
+(def- run-delay-wrap ((sdl int) (ssp int) (zi int) (zo int) (zo64 int) (b i64)) -> bool !ffi
+  (cond
+    ((fx>= b 33) t)
+    ((and (fx= (ox-proc 6 sdl zi zo 128 0) 0)
+          (fx= (ox-proc 6 ssp zi zo64 64 0) 0)
+          (fx= (ox-proc 6 ssp zi zo64 64 0) 0))
+     (run-delay-wrap sdl ssp zi zo zo64 (fx+ b 1)))
+    (t nil)))
+
+;; Run `w1_delay` (live event, split 7+9, and 4224-frame cursor wrap) + `core_chain`.
+(def- test-w1-delay-and-cc ((s0 int) (s1 int)) -> i64 (!io !ffi)
+  (let* ((sdl (alloc-kslab 6)) (ssp (alloc-kslab 6)) (scc (alloc-kslab 7))
+         (ev (zalloc 1 24)) (pos1 (zalloc 1 4)) (pos2 (zalloc 1 4))
+         (d0 (zalloc 16 4)) (d1 (zalloc 16 4)) (ds0 (zalloc 16 4)) (ds1 (zalloc 16 4))
+         (z128 (zalloc 128 4)) (o128a (zalloc 128 4)) (o128b (zalloc 128 4))
+         (o64a (zalloc 64 4)) (o64b (zalloc 64 4)) (cc0 (zalloc 16 4)) (cc1 (zalloc 16 4))
+         (di (zalloc 2 8)) (di2 (zalloc 2 8)) (do (zalloc 2 8)) (ds1p (zalloc 2 8)) (ds2p (zalloc 2 8))
+         (zi (zalloc 2 8)) (zo (zalloc 2 8)) (zo64 (zalloc 2 8)) (cci (zalloc 1 8)) (cco (zalloc 2 8))
+         (_ev (wr-ev ev 0 1 0 0 6 0 4.5))
+         (_pt (progn (set-ptrs di s0 s1 0 0 2) (set-ptrs di2 (+ s0 28) (+ s1 28) 0 0 2)
+                     (set-ptrs do d0 d1 0 0 2) (set-ptrs ds1p ds0 ds1 0 0 2)
+                     (set-ptrs ds2p (+ ds0 28) (+ ds1 28) 0 0 2)
+                     (set-ptrs zi z128 z128 0 0 2) (set-ptrs zo o128a o128b 0 0 2)
+                     (set-ptrs zo64 o64a o64b 0 0 2) (set-ptrs cci s0 0 0 0 1) (set-ptrs cco cc0 cc1 0 0 2)))
+         (e0 (chk (and (fx= (ox-init 6 sdl 48000 0) 0) (fx= (ox-init 6 ssp 48000 0) 0)
+                       (fx= (ox-pset 6 sdl 0 3.5 0) 0) (fx= (ox-pset 6 ssp 0 3.5 0) 0)
+                       (fx= (ox-push 6 sdl ev 1 0) 0) (fx= (ox-push 6 ssp ev 1 0) 0)
+                       (fx= (ox-proc 6 sdl di do 16 1) 0)
+                       (fx= (ox-proc 6 ssp di ds1p 7 0) 0) (fx= (ox-proc 6 ssp di2 ds2p 9 0) 0)
+                       (eq-u32 d0 ds0 0 0 16) (eq-u32 d1 ds1 0 0 16)) "w1_dly split"))
+         (w-ok (run-delay-wrap sdl ssp zi zo zo64 0))
+         (ba (ffi-read-u32 o128a 508)) (bb (ffi-read-u32 o128b 508))
+         (e1 (chk (and w-ok (fx= (ox-pos 6 sdl pos1) 0) (fx= (ffi-read-u32 pos1 0) 4240)
+                       (fx= (ox-pos 6 ssp pos2) 0) (fx= (ffi-read-u32 pos2 0) 4240)
+                       (fx= ba (ffi-read-u32 o64a 252)) (fx= bb (ffi-read-u32 o64b 252))
+                       (fx< (fxand (fxshr ba 23) 255) 255) (fx< (fxand (fxshr bb 23) 255) 255))
+                  "w1_dly 4224 wrap"))
+         (_p0 (print-pairs "W1_DLY" d0 d1 16))
+         (e2 (chk (and (fx= (ox-init 7 scc 48000 0) 0) (fx= (ox-pf 7 scc) 0)
+                       (fx= (ox-proc 7 scc cci cco 16 1) 0)) "core_chain"))
+         (_p1 (print-pairs "CORE_CH" cc0 cc1 16)))
+    (c-free cco) (c-free cci) (c-free zo64) (c-free zo) (c-free zi)
+    (c-free ds2p) (c-free ds1p) (c-free do) (c-free di2) (c-free di)
+    (c-free cc1) (c-free cc0) (c-free o64b) (c-free o64a) (c-free o128b) (c-free o128a) (c-free z128)
+    (c-free ds1) (c-free ds0) (c-free d1) (c-free d0) (c-free pos2) (c-free pos1) (c-free ev)
+    (c-free scc) (c-free ssp) (c-free sdl)
+    (fx+ (fx+ e0 e1) e2)))
+
+;; Run `w1_gain_mix`, `w1_biquad8` (16f), `w2_svf16`, plus crossfade, feedback, delay wrap, and core_chain.
+(def- test-w1-certified () -> i64 (!io !ffi)
+  (let* ((s0 (zalloc 16 4)) (s1 (zalloc 16 4))
+         (_s0 (progn (wr-u32-list s0 0 (list 1065353216 2139095040 2141192193 2147483648 1))
+                     (wr-f32-list s0 5 (list 0.5 -0.75 0.25 0.125 -0.5 0.875 -0.25 0.375 -0.125 0.625 -0.375))
+                     (wr-f32-list s1 0 (list -0.5 0.25 1.0 -0.25 0.75 -0.125 0.5 -0.75
+                                             -0.25 0.625 -0.375 0.125 -0.5 0.25 -0.125 0.5))))
+         (sgm (alloc-kslab 3)) (sbq (alloc-kslab 4)) (sbq-sp (alloc-kslab 4))
+         (ssv (alloc-kslab 5)) (ssv-sp (alloc-kslab 5))
+         (bqb (zalloc 40 8)) (bqev (zalloc 6 24))
+         (o0 (zalloc 16 4)) (o1 (zalloc 16 4)) (so0 (zalloc 16 4)) (so1 (zalloc 16 4))
+         (p4 (zalloc 4 8)) (p2 (zalloc 2 8)) (p2b (zalloc 2 8))
+         (po (zalloc 2 8)) (ps1 (zalloc 2 8)) (ps2 (zalloc 2 8))
+         (_g (progn (set-ptrs p4 s0 s1 s1 s0 4) (set-ptrs p2 s0 s1 0 0 2)
+                    (set-ptrs p2b (+ s0 28) (+ s1 28) 0 0 2) (set-ptrs po o0 o1 0 0 2)
+                    (set-ptrs ps1 so0 so1 0 0 2) (set-ptrs ps2 (+ so0 28) (+ so1 28) 0 0 2)
+                    (ffi-write-f64 bqb 0 3.4028234663852886e38)
+                    (wr-bank6 bqev 8 0 0.25 0.5 0.25 0.0 0.0)))
+         (e0 (chk (and (fx= (ox-init 3 sgm 48000 0) 0) (fx= (ox-pset 3 sgm 0 1.25 0) 0)
+                       (fx= (ox-pset 3 sgm 1 0.75 0) 0) (fx= (ox-proc 3 sgm p4 po 16 1) 0)) "w1_gm"))
+         (_p0 (print-pairs "W1_GM" o0 o1 16))
+         (e1 (chk (and (fx= (ox-init 4 sbq 48000 0) 0) (fx= (ox-init 4 sbq-sp 48000 0) 0)
+                       (fx= (ox-bset 4 sbq 0 bqb 40 0) -5)
+                       (fx= (ox-push 4 sbq bqev 6 0) 0) (fx= (ox-push 4 sbq-sp bqev 6 0) 0)
+                       (fx= (ox-proc 4 sbq p2 po 16 1) 0)
+                       (fx= (ox-proc 4 sbq-sp p2 ps1 7 0) 0) (fx= (ox-proc 4 sbq-sp p2b ps2 9 0) 0)
+                       (eq-u32 o0 so0 0 0 16) (eq-u32 o1 so1 0 0 16)
+                       (eq-canon32 sbq sbq-sp (off-fx 24) 0 32)) "w1_bq8"))
+         (_p1 (print-pairs "W1_BQ8" o0 o1 16))
+         (e2 (test-w1-bq-xf))
+         (e3 (test-w2-xf-fb))
+         (svo0 (zalloc 16 4)) (svso0 (zalloc 16 4))
+         (svpo (zalloc 2 8)) (svps1 (zalloc 2 8)) (svps2 (zalloc 2 8))
+         (_svp (progn (set-ptrs svpo svo0 0 0 0 1) (set-ptrs svps1 svso0 0 0 0 1)
+                      (set-ptrs svps2 (+ svso0 28) 0 0 0 1)))
+         (e4 (chk (and (fx= (ox-init 5 ssv 48000 0) 0) (fx= (ox-pf 5 ssv) 0) (fx= (ox-init 5 ssv-sp 48000 0) 0)
+                       (fx= (ox-proc 5 ssv p2 svpo 16 1) 0)
+                       (fx= (ox-proc 5 ssv-sp p2 svps1 7 0) 0) (fx= (ox-proc 5 ssv-sp p2b svps2 9 0) 0)
+                       (eq-u32 svo0 svso0 0 0 16) (eq-canon32 ssv ssv-sp (off-fx 33) 0 32)) "w2_svf16"))
+         (_p2 (print-mono "W2_SVF16" svo0 16))
+         (e5 (test-w1-delay-and-cc s0 s1)))
+    (c-free svps2) (c-free svps1) (c-free svpo) (c-free svso0) (c-free svo0)
+    (c-free ps2) (c-free ps1) (c-free po) (c-free p2b) (c-free p2) (c-free p4)
+    (c-free so1) (c-free so0) (c-free o1) (c-free o0) (c-free bqev) (c-free bqb)
+    (c-free ssv-sp) (c-free ssv) (c-free sbq-sp) (c-free sbq) (c-free sgm) (c-free s1) (c-free s0)
+    (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ e4 e5))))
+
+;; True when `"--valgrind"` occurs in `args`.
+(def- has-vg-arg ((args (list str))) -> bool
+  (cond ((null args) nil)
+        ((equal (car args) "--valgrind") t)
+        (t (has-vg-arg (cdr args)))))
+
+;; Entry point: runs FMA probe, gain_mix, full-ops, and Wave 1/2 certified suites.
+(def main () -> i64 (!io !ffi)
+  (if (has-vg-arg (sys-argv)) (ox-set-vg 1) (ox-set-vg 0))
+  (print (cat "FMA_PROBE " (str (ox-has-fma))))
+  (let* ((e1 (test-gain-mix))
+         (e2 (if (fx= e1 0) (test-full-ops) 1))
+         (e3 (if (fx= (fx+ e1 e2) 0) (test-w1-certified) 1)))
+    (if (fx= (fx+ (fx+ e1 e2) e3) 0) 0 1)))
