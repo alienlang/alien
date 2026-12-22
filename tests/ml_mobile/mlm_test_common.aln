@@ -1164,7 +1164,7 @@
   ;; Link-time regression for Mach-O MH_SUBSECTIONS_VIA_SYMBOLS with ld64.lld -dead_strip:
   ;; (1) open_native_proc.o (cross-atom bl to _ampk_open_parse_u64) MUST keep flags=0, retain callee,
   ;;     and keep the `bl` inside _ampk_open_parse_meminfo pointing at _ampk_open_parse_u64's exact address;
-  ;; (2) host_e3_native.o (atom-safe AArch64) MUST set flags=0x2000 and dead-strip all 6 unused FFI/sysfs leaves;
+  ;; (2) host_e3_native.o (atom-safe AArch64) MUST set flags=0x2000 and dead-strip all 7 unused FFI/sysfs leaves;
   ;; (3) host_e3_native.o (x86-64 Mach-O) MUST be valid x86-64 MH_OBJECT with flags=0.
   ;; Returns (fails . skips).
   (def- fs-macho-dead-strip-check ((src str) (dir str) (lnm (? str)) (lod (? str)))
@@ -1242,6 +1242,7 @@
                                    (s/contains nmh0 "_ampk_ffi_e3_hex_op")
                                    (s/contains nmh0 "_ampk_ffi_e3_slot_op")
                                    (s/contains nmh0 "_ampk_ffi_e4_sampling_bits")
+                                   (s/contains nmh0 "_ampk_ffi_e5_tok_slice")
                                    (s/contains nmh0 "_ampk_pool_e3_fmt_sysfs")
                                    (s/contains nmh0 "_ampk_pool_e3_collect_cpus")
                                    (s/contains nmh0 "_ampk_pool_e3_select_big_tiers")))
@@ -1254,6 +1255,7 @@
                                 (not (s/contains nm2 "_ampk_ffi_e3_hex_op"))
                                 (not (s/contains nm2 "_ampk_ffi_e3_slot_op"))
                                 (not (s/contains nm2 "_ampk_ffi_e4_sampling_bits"))
+                                (not (s/contains nm2 "_ampk_ffi_e5_tok_slice"))
                                 (not (s/contains nm2 "_ampk_pool_e3_fmt_sysfs"))
                                 (not (s/contains nm2 "_ampk_pool_e3_collect_cpus"))
                                 (not (s/contains nm2 "_ampk_pool_e3_select_big_tiers")))))

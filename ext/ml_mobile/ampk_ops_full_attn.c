@@ -31,76 +31,45 @@ AMPK_FA_COLD static float fa_expdiff(float a, float b) { return ampk_expdiff_f32
 /* Resolve a validated buffer view once into its base pointer and row stride. */
 AMPK_FA_COLD
 static uint8_t *fa_view_base(const ampk_model *m, uint32_t vid, uint32_t *out_stride) {
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
-    const uint8_t *v = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * vid;
+    const uint8_t *v = ampk_plan_view(m, vid);
     uint32_t bid = ampk_le32(v + AMPK_V_TARGET);
-    uint64_t voff = ampk_le64(v + AMPK_V_OFFSET);
     *out_stride = ampk_le32(v + AMPK_V_STRIDE);
     const uint8_t *b = m->memplan_sec + AMPK_MEMPLAN_HEADER + 32ull * bid;
-    return m->r2_static + ampk_le64(b + AMPK_B_OFFSET) + voff;
+    return m->r2_static + ampk_le64(b + AMPK_B_OFFSET) + ampk_le64(v + AMPK_V_OFFSET);
 }
 
 typedef struct {
     const ampk_model *m;
     const float *q_fixed; /* non-NULL: the single query row of a POOL attention probe (vision) */
-    const uint8_t *q_base;
-    const uint8_t *k_base;
-    const uint8_t *v_base;
+    const uint8_t *q_base, *k_base, *v_base;
     uint8_t *o_base;
-    uint32_t q_stride;
-    uint32_t k_stride;
-    uint32_t v_stride;
-    uint32_t o_stride;
-    uint32_t rows;
-    uint32_t t_src;
+    uint32_t q_stride, k_stride, v_stride, o_stride, rows, t_src;
     float scale;
 } full_attn_ctx;
 
 /* Vectorized 0-ULP P*V accumulation for F32 value row: ot[d] += ej * vp[d] (zero FMA). */
 static inline void attn_acc_v_f32(float *ot, const float *vp, float ej, uint32_t hd) {
-#if defined(__aarch64__)
     uint32_t d = 0u;
+#if defined(AMPK_HAVE_V4)
+    ampk_v4f vej = ampk_v4f_splat(ej);
     for (; d + 4u <= hd; d += 4u) {
-        vst1q_f32(ot + d, vaddq_f32(vld1q_f32(ot + d), vmulq_n_f32(vld1q_f32(vp + d), ej)));
+        ampk_v4f_st(ot + d, ampk_v4f_add(ampk_v4f_ld(ot + d), ampk_v4f_mul(vej, ampk_v4f_ld(vp + d))));
     }
-    for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
-#elif defined(__wasm_simd128__)
-    v128_t vej = wasm_f32x4_splat(ej);
-    uint32_t d = 0u;
-    for (; d + 4u <= hd; d += 4u) {
-        wasm_v128_store(ot + d, wasm_f32x4_add(wasm_v128_load(ot + d), wasm_f32x4_mul(vej, wasm_v128_load(vp + d))));
-    }
-    for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
-#elif defined(AMPK_X64_SIMD)
-    ampk_vf32x4 vej = ampk_x64_splat(ej);
-    uint32_t d = 0u;
-    for (; d + 4u <= hd; d += 4u) ampk_x64_st4(ot + d, ampk_x64_ld4(ot + d) + vej * ampk_x64_ld4(vp + d));
-    for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
-#else
-    for (uint32_t d = 0u; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
 #endif
+    for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
 }
 
 /* Vectorized 0-ULP final attention normalization dst[d] /= lval with exact scalar fallback on non-finite. */
 AMPK_FA_COLD
 static int full_attn_norm_row(float *dst, float lval, uint32_t hd) {
     uint32_t d = 0u;
-#if defined(__aarch64__)
-    float32x4_t vl = vdupq_n_f32(lval);
-    uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
+#if defined(AMPK_HAVE_V4)
+    ampk_v4f vl = ampk_v4f_splat(lval);
+    ampk_v4u exp_m = ampk_v4u_splat(0x7F800000u);
     for (; d + 4u <= hd; d += 4u) {
-        float32x4_t ov = vdivq_f32(vld1q_f32(dst + d), vl);
-        uint32x4_t bad = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(ov), exp_m), exp_m);
-        if (__builtin_expect(vmaxvq_u32(bad) != 0u, 0)) break;
-        vst1q_f32(dst + d, ov);
-    }
-#elif defined(__wasm_simd128__)
-    v128_t vl = wasm_f32x4_splat(lval);
-    v128_t exp_m = wasm_i32x4_splat(0x7F800000);
-    for (; d + 4u <= hd; d += 4u) {
-        v128_t ov = wasm_f32x4_div(wasm_v128_load(dst + d), vl);
-        if (__builtin_expect(wasm_v128_any_true(wasm_i32x4_eq(wasm_v128_and(ov, exp_m), exp_m)), 0)) break;
-        wasm_v128_store(dst + d, ov);
+        ampk_v4f ov = ampk_v4f_div(ampk_v4f_ld(dst + d), vl);
+        if (__builtin_expect(ampk_v4u_any(ampk_v4u_eq(ampk_v4u_and(ampk_v4f_bits(ov), exp_m), exp_m)), 0)) break;
+        ampk_v4f_st(dst + d, ov);
     }
 #endif
     for (; d < hd; d++) {
