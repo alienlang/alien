@@ -7,23 +7,20 @@ export const PLAYGROUND_CATALOG_DB = 'aliendb_playground_v1_catalog';
 export const PLAYGROUND_REP_A_DB = 'aliendb_playground_v1_rep_a';
 export const PLAYGROUND_REP_B_DB = 'aliendb_playground_v1_rep_b';
 export const PLAYGROUND_SEALED_DB = 'aliendb_playground_v1_sealed_ephemeral';
-export const NOTE_TITLE_MAX_BYTES = 256, NOTE_BODY_MAX_BYTES = 512, SEAL_SECRET_MAX_BYTES = 512;
 const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const IN_MEMORY_ENV = Object.freeze({
   navigator: Object.freeze({ storage: Object.freeze({ persist: async () => false }) }),
 });
-const CORE_ABI_VERSION = 2, NOTES_CHUNK = 100, CORE_IN_CAP = 131072, CORE_OUT_CAP = 262144, MEDIAN_MAX_N = 4096;
-const SPAN_MAX = 16 * 1024 * 1024, SHA256_RE = /^[0-9a-f]{64}$/;
+const CORE_ABI_VERSION = 3, NOTES_CHUNK = 100, CORE_IN_CAP = 131072, CORE_OUT_CAP = 262144, MEDIAN_MAX_N = 4096;
+const SPAN_MAX = 16 * 1024 * 1024, SHA256_RE = /^[0-9a-f]{64}$/, BIGINT_RE = /^-?\d+$/, CATALOG_CHUNK = 250;
 const CORE_FNS = (
-  'alien_lib_init alien_wasm_alloc alien_wasm_free pg_version pg_catalog_doc_batch pg_embed_text32 '
-  + 'pg_embed_acc_chunk pg_embed_acc_finish pg_make_admc_frame pg_format_bytes pg_format_latency '
-  + 'pg_format_hex_preview pg_validate_manifest pg_validate_text_input pg_recover_pk_lane_a '
-  + 'pg_sync_next_budget pg_median_f64 pg_replica_seeds_json pg_schema_json pg_sync_status_code '
-  + 'pg_utf8_byte_len pg_view_json'
+  'alien_lib_init alien_wasm_alloc alien_wasm_free pg_version pg_catalog_ops_json pg_embed_text32 '
+  + 'pg_make_admc_frame pg_format_hex_preview pg_validate_manifest pg_validate_text_input pg_recover_pk_lane_a '
+  + 'pg_sync_next_budget pg_median_f64 pg_replica_seeds_json pg_schema_json pg_sync_status_code pg_view_json'
 ).split(' ');
 const VIEW = Object.freeze(Object.assign(Object.create(null), {
   tel: 0, seal: 1, p1: 2, p2: 3, notes: 4, sync: 5, boot: 6, busy: 7, reset: 8, scale: 9, tamper: 10, wasm: 11,
-  score: 12, layout: 13,
+  layout: 12,
 }));
 let _core = null, _coreMeta = null;
 const bad = (code, msg) => new AlienDBError(code, msg);
@@ -31,7 +28,7 @@ const isValidMeta = (m) => !!(m && typeof m === 'object' && Number.isSafeInteger
   && typeof m.sha256 === 'string' && SHA256_RE.test(m.sha256));
 const safeFree = (c, p, sz) => { if (p) try { c.e.alien_wasm_free(p, sz); } catch {} };
 const freeCore = (c) => { if (c) { safeFree(c, c.outPtr, CORE_OUT_CAP); safeFree(c, c.inPtr, CORE_IN_CAP); } };
-const memLen = (c) => c.e.memory.buffer.byteLength;
+const memLen = (c) => c.e.memory.buffer.byteLength, overlaps = (a, n, b, m) => a < b + m && b < a + n;
 function allocSpan(c, size) {
   if (!Number.isSafeInteger(size) || size <= 0 || size > SPAN_MAX) throw bad('bad-argument', `span ${size} B`);
   const p = Number(c.e.alien_wasm_alloc(size)) >>> 0;
@@ -39,8 +36,7 @@ function allocSpan(c, size) {
   if (p + size > memLen(c)) throw bad('protocol-error', 'core span OOB');
   return p;
 }
-function writeSpan(c, ptr, cap, bytes) {
-  if (bytes.byteLength > cap) throw bad('bad-argument', `input > ${cap} B`);
+function writeSpan(c, ptr, bytes) {
   if (ptr + bytes.byteLength > memLen(c)) throw bad('protocol-error', 'core in OOB');
   new Uint8Array(c.e.memory.buffer, ptr, bytes.byteLength).set(bytes); return bytes.byteLength;
 }
@@ -62,6 +58,7 @@ function instantiateCoreMod(mod) {
   const c = { mod, e, inPtr: 0, outPtr: 0 };
   try { c.inPtr = allocSpan(c, CORE_IN_CAP); c.outPtr = allocSpan(c, CORE_OUT_CAP); }
   catch (err) { safeFree(c, c.inPtr, CORE_IN_CAP); throw err; }
+  if (overlaps(c.inPtr, CORE_IN_CAP, c.outPtr, CORE_OUT_CAP)) throw bad('protocol-error', 'core scratch spans overlap');
   return c;
 }
 export function initPlaygroundCore(wasmSource, verifiedMeta = null) {
@@ -73,13 +70,6 @@ export function initPlaygroundCore(wasmSource, verifiedMeta = null) {
   freeCore(prev); loadSchemas(); return true;
 }
 export const hasPlaygroundCore = () => _core !== null;
-function readSiblingWasmNode(fname) {
-  const proc = globalThis.process; if (typeof proc?.getBuiltinModule !== 'function') return null;
-  const fs = proc.getBuiltinModule('node:fs'), path = proc.getBuiltinModule('node:path');
-  const dir = path.dirname(proc.getBuiltinModule('node:url').fileURLToPath(import.meta.url));
-  const wasmPath = path.join(dir, fname);
-  return fs.existsSync(wasmPath) ? new Uint8Array(fs.readFileSync(wasmPath)) : null;
-}
 function getCore() { if (!_core) throw bad('invalid-state', 'playground_core not initialized'); return _core; }
 function coreRun(fn) {
   const c = getCore();
@@ -90,31 +80,53 @@ function coreRun(fn) {
   }
 }
 
-const coreWriteIn = (c, b) => writeSpan(c, c.inPtr, CORE_IN_CAP, b);
-const coreReadOut = (c, n) => readSpan(c, c.outPtr, n, CORE_OUT_CAP);
-const wipeScratch = (c, inLen = 0, outLen = 0) => {
-  if (inLen > 0) new Uint8Array(c.e.memory.buffer, c.inPtr, Math.min(inLen, CORE_IN_CAP)).fill(0);
-  if (outLen > 0) new Uint8Array(c.e.memory.buffer, c.outPtr, Math.min(outLen, CORE_OUT_CAP)).fill(0);
+const hitsScratch = (c, p, n) => overlaps(p, n, c.inPtr, CORE_IN_CAP) || overlaps(p, n, c.outPtr, CORE_OUT_CAP);
+const wipeSpan = (c, ptr, n) => {
+  if (ptr && n > 0 && ptr + n <= memLen(c)) new Uint8Array(c.e.memory.buffer, ptr, n).fill(0);
 };
-const coreStr = (fn, cap, ...args) => coreRun((c) => coreReadOut(c, c.e[fn](...args, c.outPtr, cap)));
-const coreJsonIn = (value) => {
-  let raw;
-  try { raw = JSON.stringify(value); } catch { return null; }
-  const b = TE.encode(raw);
-  return b.byteLength > CORE_IN_CAP ? null : b;
-};
+/** Run fn(c, inPtr, inLen, outPtr) over the scratch spans, or temporary spans when the input or outCap exceed them;
+ * the input and the outCap output bytes are wiped (and temporary spans freed) afterwards. Overlapping spans (or a
+ * temporary span hitting either scratch span) mean a faulty allocator: they stay untouched and the core is dropped. */
+function coreCall(input, outCap, fn) {
+  const inLen = input ? input.byteLength : 0;
+  if (!Number.isSafeInteger(outCap) || outCap < 0) throw bad('bad-argument', `core outCap ${outCap}`);
+  if (inLen > SPAN_MAX || outCap > SPAN_MAX) throw bad('capacity-exceeded', `core call exceeds ${SPAN_MAX} B`);
+  return coreRun((c) => {
+    const tmpIn = inLen > CORE_IN_CAP, tmpOut = outCap > CORE_OUT_CAP;
+    let inP = tmpIn ? 0 : c.inPtr, outP = tmpOut ? 0 : c.outPtr, disjoint = true;
+    try {
+      const aliased = () => {
+        disjoint = false;
+        if (_core === c) _core = _coreMeta = null;
+        throw bad('protocol-error', 'core in/out spans overlap');
+      };
+      inP ||= allocSpan(c, inLen);
+      if (tmpIn && hitsScratch(c, inP, inLen)) aliased(); // before outP can fail and trigger cleanup of inP
+      outP ||= allocSpan(c, outCap);
+      if (overlaps(inP, inLen, outP, outCap) || (tmpOut && hitsScratch(c, outP, outCap))) aliased();
+      if (inLen > 0) writeSpan(c, inP, input);
+      return fn(c, inP, inLen, outP);
+    } finally {
+      if (disjoint) {
+        wipeSpan(c, inP, inLen);
+        wipeSpan(c, outP, outCap);
+        if (tmpOut) safeFree(c, outP, outCap);
+        if (tmpIn) safeFree(c, inP, inLen);
+      }
+    }
+  });
+}
+/** Core data JSON wraps BigInt fields (ids, pks, popularity, byte limits) as exact {"$bi": "<digits>"} objects. */
+export const reviveBig = (_, v) => (v && typeof v === 'object' && Object.keys(v).length === 1
+  && typeof v.$bi === 'string' && BIGINT_RE.test(v.$bi) ? BigInt(v.$bi) : v);
+const coreData = (fn, cap, ...args) => JSON.parse(coreCall(null, cap, (c, _i, _n, o) => (
+  readSpan(c, o, c.e[fn](...args, o, cap), cap))), reviveBig);
 
 async function sha256Hex(bytes) {
   const subtle = globalThis.crypto?.subtle;
-  if (subtle && typeof subtle.digest === 'function') {
-    const d = new Uint8Array(await subtle.digest('SHA-256', bytes));
-    return Array.from(d, (b) => b.toString(16).padStart(2, '0')).join('');
-  }
-  const cryptoMod = globalThis.process?.getBuiltinModule?.('node:crypto');
-  if (cryptoMod && typeof cryptoMod.createHash === 'function') {
-    return cryptoMod.createHash('sha256').update(bytes).digest('hex');
-  }
-  return null;
+  if (typeof subtle?.digest !== 'function') return null;
+  const d = new Uint8Array(await subtle.digest('SHA-256', bytes));
+  return Array.from(d, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /** Snapshot bytes (TOCTOU-immune) and verify fail-closed against manifest length and SHA-256 before compiling. */
@@ -123,8 +135,7 @@ export async function verifyWasmIntegrity(bytes, expectedMeta, label) {
   if (!isValidMeta(expectedMeta)) throw bad('integrity-error', `${label}: missing or malformed integrity metadata`);
   const owned = new Uint8Array(bytes);
   if (owned.byteLength !== expectedMeta.bytes) {
-    const got = owned.byteLength;
-    throw bad('integrity-error', `${label}: byte length mismatch (got ${got}, expected ${expectedMeta.bytes})`);
+    throw bad('integrity-error', `${label}: byte length ${owned.byteLength} != expected ${expectedMeta.bytes}`);
   }
   const actualSha = await sha256Hex(owned);
   if (actualSha === null) throw bad('integrity-error', `${label}: SHA-256 digest verification unavailable`);
@@ -144,103 +155,44 @@ const sameMeta = (a, b) => !!(a && b && a.bytes === b.bytes && a.sha256 === b.sh
 
 /** Fetch (if needed), snapshot, fail-closed SHA-256 verify BEFORE instantiation, and reuse a verified core. */
 export async function ensurePlaygroundCoreLoaded(opts = {}) {
-  const { bytes = null, url = null, expectedMeta = null, verifyIntegrity = true } = opts;
+  const { bytes = null, url = null, expectedMeta = null } = opts;
   let raw = bytes ? new Uint8Array(bytes) : null;
-  if (verifyIntegrity && !isValidMeta(expectedMeta)) {
+  if (!isValidMeta(expectedMeta)) {
     throw bad('integrity-error', 'playground_core.wasm: missing or malformed manifest metadata');
   }
-  if (_core && !raw && !url) {
-    if (!verifyIntegrity || sameMeta(_coreMeta, expectedMeta)) return true;
-    throw bad('integrity-error', 'playground_core.wasm: loaded module does not match expected manifest integrity');
-  }
+  if (_core && !raw && sameMeta(_coreMeta, expectedMeta)) return true;
+  if (_core && !raw && !url) throw bad('integrity-error', 'playground_core.wasm: loaded core mismatches the manifest');
   if (!raw && url) raw = await fetchBytes(url, 'playground_core.wasm');
-  raw ??= readSiblingWasmNode('playground_core.wasm');
   if (!raw) throw bad('invalid-state', 'playground_core.wasm bytes or URL not provided');
-  if (!verifyIntegrity) return initPlaygroundCore(raw, null);
   const verified = await verifyWasmIntegrity(raw, expectedMeta, 'playground_core.wasm');
   if (_core && sameMeta(_coreMeta, verified)) return true;
   return initPlaygroundCore(verified.owned, verified);
 }
 
-export function utf8ByteLength(text) {
-  const b = TE.encode(String(text ?? ''));
-  let total = 0, off = 0;
-  while (off < b.byteLength) {
-    let end = Math.min(off + CORE_IN_CAP, b.byteLength);
-    if (end < b.byteLength) while (end > off && (b[end] & 0xc0) === 0x80) end--;
-    const chunk = b.subarray(off, end);
-    const rc = coreRun((c) => c.e.pg_utf8_byte_len(c.inPtr, coreWriteIn(c, chunk)));
-    if (rc < 0) throw bad('bad-argument', 'invalid UTF-8 byte sequence');
-    total += rc;
-    off = end;
-  }
-  return total;
-}
-
 export function validateManifest(manifest) {
-  const b = manifest && typeof manifest === 'object' ? coreJsonIn(manifest) : null;
-  if (!b) return null;
-  return coreRun((c) => c.e.pg_validate_manifest(c.inPtr, coreWriteIn(c, b))) === 1 ? manifest : null;
+  let b = null;
+  try { b = manifest && typeof manifest === 'object' ? TE.encode(JSON.stringify(manifest)) : null; } catch {}
+  if (!b || b.byteLength > CORE_IN_CAP) return null;
+  return coreCall(b, 0, (c, i, n) => c.e.pg_validate_manifest(i, n)) === 1 ? manifest : null;
 }
 
-function decodeCatalogBatch(c, n, docs, produced) {
-  const dv = new DataView(c.e.memory.buffer, c.outPtr, n), u8 = new Uint8Array(c.e.memory.buffer, c.outPtr, n);
-  const batch = dv.getUint32(0, true), str = (o, l) => TD.decode(u8.subarray(o, o + l));
-  let off = 4;
-  for (let i = 0; i < batch; i++) {
-    if (off + 14 > n) throw bad('protocol-error', 'pg_catalog_doc_batch truncated record');
-    const idx = dv.getUint32(off, true), pop = dv.getUint32(off + 4, true);
-    const tl = dv.getUint16(off + 8, true), cl = dv.getUint16(off + 10, true), sl = dv.getUint16(off + 12, true);
-    off += 14;
-    if (off + tl + cl + sl > n) throw bad('protocol-error', 'pg_catalog_doc_batch truncated strings');
-    const title = str(off, tl), category = str(off + tl, cl), summary = str(off + tl + cl, sl);
-    off += tl + cl + sl;
-    docs[produced++] = { pk: BigInt(idx + 1), title, category, summary, popularity: BigInt(pop) };
+/** Deterministic catalog insert ops for docs [start, start + count) (pk = index + 1), generated by the core. */
+export function catalogOps(start, count) {
+  if (![start, count].every((n) => Number.isSafeInteger(n) && n >= 0) || start + count > 0x7fffffff) {
+    throw bad('bad-argument', `catalog range ${start}+${count}`);
   }
-  return produced;
-}
-
-function generateCatalogSlice(startIdx, count) {
-  const docs = new Array(count);
-  let produced = 0;
-  while (produced < count) {
-    const req = Math.min(count - produced, 10000), before = produced;
-    produced = coreRun((c) => {
-      const n = c.e.pg_catalog_doc_batch(startIdx + produced, req, c.outPtr, CORE_OUT_CAP);
-      if (n < 4 || n > CORE_OUT_CAP) throw bad('protocol-error', `pg_catalog_doc_batch failed (${n})`);
-      return decodeCatalogBatch(c, n, docs, produced);
-    });
-    if (produced === before) throw bad('protocol-error', 'pg_catalog_doc_batch made no progress');
+  const ops = [];
+  for (let off = 0; off < count; off += CATALOG_CHUNK) {
+    ops.push(...coreData('pg_catalog_ops_json', CORE_OUT_CAP, start + off, Math.min(CATALOG_CHUNK, count - off)));
   }
-  return docs;
+  return ops;
 }
-
-export const generateCatalogDocs = (count) => {
-  const n = Math.max(0, Number(count || 0) | 0);
-  return n === 0 ? [] : generateCatalogSlice(0, n);
-};
-
-const readVec32 = (c) => Array.from(new Float64Array(c.e.memory.buffer, c.outPtr, VEC_DIM));
 
 export function embedText32(text) {
-  const b = TE.encode(String(text || '').toLowerCase());
-  return coreRun((c) => {
-    if (b.byteLength <= CORE_IN_CAP) {
-      const rc = c.e.pg_embed_text32(c.inPtr, coreWriteIn(c, b), c.outPtr, 256);
-      if (rc !== 256) throw bad('protocol-error', `pg_embed_text32 failed (${rc})`);
-      return readVec32(c);
-    }
-    const accPtr = c.outPtr + 256;
-    new Uint8Array(c.e.memory.buffer, accPtr, 276).fill(0);
-    for (let off = 0; off < b.byteLength; off += CORE_IN_CAP) {
-      const chunk = b.subarray(off, Math.min(off + CORE_IN_CAP, b.byteLength));
-      if (c.e.pg_embed_acc_chunk(accPtr, c.inPtr, coreWriteIn(c, chunk)) !== 256) {
-        throw bad('protocol-error', 'pg_embed_acc_chunk failed');
-      }
-    }
-    const rc = c.e.pg_embed_acc_finish(accPtr, c.outPtr, 256);
-    if (rc !== 256) throw bad('protocol-error', `pg_embed_acc_finish failed (${rc})`);
-    return readVec32(c);
+  return coreCall(TE.encode(String(text || '').toLowerCase()), 256, (c, i, n, o) => {
+    const rc = c.e.pg_embed_text32(i, n, o, 256);
+    if (rc !== 256) throw bad('protocol-error', `pg_embed_text32 failed (${rc})`);
+    return Array.from(new Float64Array(c.e.memory.buffer, o, VEC_DIM));
   });
 }
 
@@ -248,112 +200,55 @@ export function makeSampleAdmcFrame(groupId = SEAL_GROUP_ID, kind = 1) {
   const g = BigInt(groupId);
   if (g < 0n || g > 0xffffffffffffffffn) throw bad('bad-argument', 'groupId must be an unsigned 64-bit integer');
   const lo = Number(g & 0xffffffffn) | 0, hi = Number((g >> 32n) & 0xffffffffn) | 0;
-  return coreRun((c) => {
-    try {
-      if (c.e.pg_make_admc_frame(lo, hi, Number(kind) | 0, c.outPtr, 68) !== 68) {
-        throw bad('bad-argument', 'pg_make_admc_frame failed');
-      }
-      return new Uint8Array(c.e.memory.buffer, c.outPtr, 68).slice();
-    } finally { wipeScratch(c, 0, 68); }
+  return coreCall(null, 68, (c, _i, _n, o) => {
+    if (c.e.pg_make_admc_frame(lo, hi, Number(kind) | 0, o, 68) !== 68) {
+      throw bad('bad-argument', 'pg_make_admc_frame failed');
+    }
+    return new Uint8Array(c.e.memory.buffer, o, 68).slice();
   });
 }
-
-export const formatBytes = (bytes) => coreStr('pg_format_bytes', 64, Number(bytes || 0));
-export const formatLatency = (ms) => coreStr('pg_format_latency', 64, typeof ms === 'number' ? ms : NaN);
 
 export function formatHexPreview(bytes, maxBytes = 64) {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return '--';
   const shown = Math.min(bytes.byteLength, Math.max(0, Math.min(Number(maxBytes) | 0, 32768)));
   if (shown === 0) return '--';
-  return coreRun((c) => {
-    let outLen = 0;
-    try {
-      const n = coreWriteIn(c, bytes.subarray(0, shown));
-      outLen = c.e.pg_format_hex_preview(c.inPtr, n, bytes.byteLength, c.outPtr, CORE_OUT_CAP);
-      return coreReadOut(c, outLen);
-    } finally { wipeScratch(c, shown, outLen > 0 ? outLen : 0); }
-  });
+  return coreCall(bytes.subarray(0, shown), CORE_OUT_CAP, (c, i, n, o) => (
+    readSpan(c, o, c.e.pg_format_hex_preview(i, n, bytes.byteLength, o, CORE_OUT_CAP), CORE_OUT_CAP)));
 }
 
 function validateTextInput(kind, text) {
-  const s = String(text ?? '');
-  let b = TE.encode(s), inLen = b.byteLength, origLen = b.byteLength;
-  if (b.byteLength > CORE_IN_CAP) {
-    b = TE.encode(kind === 3 ? s : s.trim());
-    origLen = b.byteLength;
-    inLen = b.byteLength <= CORE_IN_CAP ? b.byteLength : 0;
-  }
-  return coreRun((c) => {
-    let outLen = 0;
-    try {
-      const wLen = inLen > 0 ? coreWriteIn(c, b) : 0;
-      const rc = c.e.pg_validate_text_input(kind, c.inPtr, wLen, origLen, c.outPtr, CORE_OUT_CAP);
-      if (rc < -1) {
-        outLen = -(rc + 100);
-        throw bad('invalid-input', coreReadOut(c, outLen));
-      }
-      if (rc < 0) throw bad('bad-argument', 'text validation failed');
-      outLen = rc;
-      return coreReadOut(c, rc);
-    } finally { if (kind === 3) wipeScratch(c, inLen, outLen); }
+  return coreCall(TE.encode(String(text ?? '')), CORE_OUT_CAP, (c, i, n, o) => {
+    const rc = c.e.pg_validate_text_input(kind, i, n, o, CORE_OUT_CAP);
+    if (rc < -1) throw bad('invalid-input', readSpan(c, o, -(rc + 100), CORE_OUT_CAP));
+    if (rc < 0) throw bad('bad-argument', 'text validation failed');
+    return readSpan(c, o, rc, CORE_OUT_CAP);
   });
 }
 
 function coreMedian(arr) {
   if (!Array.isArray(arr) || arr.length === 0) return undefined;
   if (arr.length > MEDIAN_MAX_N) throw bad('bad-argument', `median sample count exceeds ${MEDIAN_MAX_N}`);
-  return coreRun((c) => {
-    new Float64Array(c.e.memory.buffer, c.inPtr, arr.length).set(arr);
-    return c.e.pg_median_f64(c.inPtr, arr.length);
-  });
+  return coreCall(new Uint8Array(Float64Array.from(arr).buffer), 0, (c, i) => c.e.pg_median_f64(i, arr.length));
 }
 
 const viewReplacer = (_, v) => (typeof v === 'bigint' ? v.toString() : v instanceof Uint8Array ? v.byteLength : v);
-
-const wipeSpan = (c, ptr, n) => {
-  if (ptr && n > 0 && ptr + n <= memLen(c)) new Uint8Array(c.e.memory.buffer, ptr, n).fill(0);
-};
 
 /** Render a core UI patch (`VIEW` kind) from JSON state; spans are validated, wiped after use, and temporary
  * spans serve states above the scratch caps. */
 export function playgroundView(name, state) {
   if (!(name in VIEW)) throw bad('bad-argument', `unknown playground view ${name}`);
   const b = TE.encode(JSON.stringify(state ?? {}, viewReplacer)), need = b.byteLength * 8 + 65536;
-  if (need > SPAN_MAX) throw bad('capacity-exceeded', `view state exceeds ${SPAN_MAX} B`);
-  const json = coreRun((c) => {
-    const small = need <= CORE_OUT_CAP, inSz = Math.max(1, b.byteLength);
-    let inP = small ? c.inPtr : 0, outP = small ? c.outPtr : 0;
-    try {
-      inP ||= allocSpan(c, inSz);
-      outP ||= allocSpan(c, need);
-      return readSpan(c, outP, c.e.pg_view_json(VIEW[name], inP, writeSpan(c, inP, inSz, b), outP, need), need);
-    } finally {
-      wipeSpan(c, inP, b.byteLength);
-      wipeSpan(c, outP, need);
-      if (!small) {
-        safeFree(c, outP, need);
-        safeFree(c, inP, inSz);
-      }
-    }
-  });
-  return JSON.parse(json);
+  return JSON.parse(coreCall(b, need, (c, i, n, o) => (
+    readSpan(c, o, c.e.pg_view_json(VIEW[name], i, n, o, need), need))));
 }
 
-const coreReplicaSeeds = (which) => JSON.parse(coreStr('pg_replica_seeds_json', 4096, which)).map((r) => ({
-  kind: 'insert', tableId: 1n, row: { pk: BigInt(r.pk), values: [BigInt(r.pk), r.title, r.body, r.author] },
-}));
-const bigCol = (col) => ({
-  ...col, id: BigInt(col.id), ...(col.maxBytes !== undefined && { maxBytes: BigInt(col.maxBytes) }),
-});
-const bigTable = (t) => ({ ...t, id: BigInt(t.id), version: BigInt(t.version), columns: t.columns.map(bigCol) });
+const coreReplicaSeeds = (which) => coreData('pg_replica_seeds_json', 4096, which);
 export const CATALOG_SCHEMA = [], NOTES_SYNC_SCHEMA = [], SEALED_SCHEMA = [];
 const SCHEMAS = [CATALOG_SCHEMA, NOTES_SYNC_SCHEMA, SEALED_SCHEMA];
 
 /** Refresh the exported table schemas from the freshly initialized core (static JSON owned by Alien). */
 function loadSchemas() {
-  SCHEMAS.forEach((arr, which) => {
-    arr.splice(0, arr.length, ...JSON.parse(coreStr('pg_schema_json', 4096, which)).map(bigTable));
-  });
+  SCHEMAS.forEach((arr, which) => arr.splice(0, arr.length, ...coreData('pg_schema_json', 4096, which)));
 }
 
 function makeRandomKey32() {
@@ -371,26 +266,17 @@ function withDeadline(promise, timeoutMs, label) {
 }
 const nowMs = () => (typeof performance?.now === 'function' ? performance.now() : Date.now());
 const isNotFound = (err) => err instanceof AlienDBError && err.code === 'not-found';
-const errorCodeOf = (err) => (
-  err instanceof AlienDBError && err.code ? err.code
-    : typeof err?.code === 'string' && err.code ? err.code
-      : typeof err?.name === 'string' && err.name && err.name !== 'Error' ? err.name : 'worker-error'
-);
+const errorCodeOf = (err) => (typeof err?.code === 'string' && err.code ? err.code
+  : typeof err?.name === 'string' && err.name && err.name !== 'Error' ? err.name : 'worker-error');
 export function createSearchCoordinator(ctrl) {
   const seq = { p1: 0, p2: 0 };
   const run = async (lane, extra, call) => {
     const my = ++seq[lane], stale = () => my !== seq[lane];
-    try {
-      const result = await call(stale);
-      return stale() || result === null ? { stale: true, seq: my, ...extra, result: null }
-        : { stale: false, seq: my, ...extra, result };
-    } catch (err) {
-      if (stale()) return { stale: true, seq: my, ...extra, result: null };
-      throw err;
-    }
+    let result = null;
+    try { result = await call(stale); } catch (err) { if (!stale()) throw err; }
+    return { stale: stale() || result === null, ...extra, result: stale() ? null : result };
   };
   return {
-    get p1Seq() { return seq.p1; }, get p2Seq() { return seq.p2; },
     invalidatePanel1() { return ++seq.p1; }, invalidatePanel2() { return ++seq.p2; },
     runBm25(query, k = 6n) { return run('p1', {}, (stale) => ctrl.searchBm25(query, k, stale)); },
     runHybrid(query, mode, k = 5n) {
@@ -498,9 +384,6 @@ async function paginateScanAll(db, limit, onRow) {
   }
 }
 
-const docOps = (docs) => docs.map((d) => ({
-  kind: 'insert', tableId: 1n, row: { pk: d.pk, values: [d.pk, d.title, d.category, d.summary, d.popularity] },
-}));
 const noteOf = (r) => ({ pk: r.pk, title: r.values[1], body: r.values[2], author: r.values[3] });
 const sameNote = (a, b) => a.pk === b.pk && a.title === b.title && a.body === b.body && a.author === b.author;
 const HOST_BUFS = { reqBufBytes: 4 * 1024 * 1024, respBufBytes: 2 * 1024 * 1024 };
@@ -522,14 +405,14 @@ export class PlaygroundController {
       _loadSealWasm: o.loadSealWasm ?? null, _sealWasmUrl: o.sealWasmUrl ?? null,
       _preferOpfsWorker: o.preferOpfsWorker ?? false, _opfsTimeoutMs: o.opfsTimeoutMs ?? DEFAULT_OPFS_BOOT_TIMEOUT_MS,
       _customWorkerEnv: o.workerEnv ?? null, _customWorkerUrl: o.workerUrl ?? null,
-      _inMemoryProvider: o.inMemoryProvider ?? null, _verifyIntegrity: o.verifyIntegrity !== false,
+      _inMemoryProvider: o.inMemoryProvider ?? null,
       storageMode: 'Initializing', isOpfs: false, fallbackReason: null, fallbackMessage: null,
       host: null, _workerEnv: null, _workerUrl: null, catalogDb: null, repA: null, repB: null,
       docCount: 0, vecCount: 0, _catalogGen: 0, _scalePromise: null, _scaleTarget: 0,
       nextNotePkA: 100n, nextNotePkB: 101n, syncPassSeq: 1n, syncClockMs: 5000n,
       _p3Queue: Promise.resolve(), _p3MutationGen: 0, _activeSyncPromise: null, _activeSyncGen: -1,
       _syncActive: false, _syncDirty: false, _pausedPassId: null,
-      _sealQueue: Promise.resolve(), _sealLoadPromise: null, _sealWasmBytes: null, _sealWasmMod: null,
+      _sealQueue: Promise.resolve(), _sealLoadPromise: null, _sealWasmMod: null,
       _sealHost: null, sealedDb: null, sealEnabled: false, sealLoadedBytes: 0, sealGzipBytes: 0,
       _sealCfg: null, _lastSealedEnv: null, _sealRev: 1n,
       timings: { bootMs: null, bm25Ms: null, vecMs: null, rrfMs: null, syncMs: null, sealMs: null },
@@ -559,25 +442,21 @@ export class PlaygroundController {
   async _ensureCoreWasm() {
     await ensurePlaygroundCoreLoaded({
       bytes: this._coreWasmBytes, url: this._coreWasmUrl,
-      expectedMeta: this._rawManifest?.modules?.playground_core ?? null, verifyIntegrity: this._verifyIntegrity,
+      expectedMeta: this._rawManifest?.modules?.playground_core ?? null,
     });
     if (!this.manifest && this._rawManifest) this.manifest = validateManifest(this._rawManifest);
   }
   async _ensureCodecWasm() {
     const meta = this.manifest?.codec ?? this._rawManifest?.codec ?? null;
-    if (this._verifyIntegrity && !isValidMeta(meta)) {
+    if (!isValidMeta(meta)) {
       throw bad('integrity-error', 'manifest missing codec metadata for web_codec.wasm');
     }
-    let bytes = this._codecWasmBytes;
-    if (!bytes && this._codecWasmUrl) bytes = await fetchBytes(this._codecWasmUrl, 'web_codec.wasm');
-    bytes ??= readSiblingWasmNode('web_codec.wasm');
-    if (!bytes) return;
-    const owned = this._verifyIntegrity
-      ? (await verifyWasmIntegrity(bytes, meta, 'web_codec.wasm')).owned : new Uint8Array(bytes);
+    const url = this._codecWasmUrl, bytes = this._codecWasmBytes || (url && await fetchBytes(url, 'web_codec.wasm'));
+    if (!bytes) throw bad('integrity-error', 'web_codec.wasm: verified bytes or URL required');
+    const { owned } = await verifyWasmIntegrity(bytes, meta, 'web_codec.wasm');
     initWebCodec(owned); this._codecWasmBytes = owned;
   }
   async _verifiedOwned(bytes, key, label) {
-    if (!this._verifyIntegrity) return new Uint8Array(bytes);
     return (await verifyWasmIntegrity(bytes, this.manifest?.modules?.[key] ?? null, label)).owned;
   }
   async _ensureFullWasmBytes() {
@@ -634,29 +513,30 @@ export class PlaygroundController {
     const db = this.catalogDb;
     await db.maintain([10n, 1n, 1n, [[1n, 3.0], [2n, 1.5], [3n, 1.0]], true, 4n, true]);
     await db.maintain([20n, 100n, 2n, BigInt(VEC_DIM), 8388608n, 1n]);
-    let vecDocs = [];
+    const vecRows = [], keep = (row) => { if (vecRows.length < initialVecDocs) vecRows.push(row); };
     if (created) {
-      const docs = generateCatalogDocs(initialDocs);
-      for (let i = 0; i < docs.length; i += 200) await db.write(docOps(docs.slice(i, i + 200)));
-      this.docCount = docs.length;
-      vecDocs = docs.slice(0, Math.min(initialVecDocs, docs.length));
+      const n = Math.max(0, Number(initialDocs) | 0);
+      for (let i = 0; i < n; i += 200) {
+        const ops = catalogOps(i, Math.min(200, n - i));
+        await db.write(ops);
+        ops.forEach((op) => keep(op.row));
+      }
+      this.docCount = n;
     } else {
       let total = 0;
       await paginateScanAll(db, 512n, (r) => {
         total++;
-        if (vecDocs.length < initialVecDocs) {
-          vecDocs.push({ pk: r.pk, title: r.values[1], category: r.values[2], summary: r.values[3] });
-        }
+        keep(r);
       });
       this.docCount = total;
     }
     await db.maintain([11n, 1n]);
-    for (let i = 0; i < vecDocs.length; i++) {
-      const d = vecDocs[i], vec = embedText32(`${d.title} ${d.category} ${d.summary}`);
-      await db.maintain([21n, 100n, d.pk, vec, BigInt(i + 1), 0n]);
+    for (let i = 0; i < vecRows.length; i++) {
+      const { pk, values: v } = vecRows[i], vec = embedText32(`${v[1]} ${v[2]} ${v[3]}`);
+      await db.maintain([21n, 100n, pk, vec, BigInt(i + 1), 0n]);
     }
     await db.maintain([23n, 100n]);
-    this.vecCount = vecDocs.length;
+    this.vecCount = vecRows.length;
   }
 
   async _openOrSeedReplica(name, replicaId, isCreator, seedRows, seedTimeMs) {
@@ -749,7 +629,7 @@ export class PlaygroundController {
     for (let i = this.docCount; i < targetCount; i += 250) {
       if (!live()) return done(true);
       const batchLen = Math.min(250, targetCount - i);
-      await db.write(docOps(generateCatalogSlice(i, batchLen)));
+      await db.write(catalogOps(i, batchLen));
       if (!live()) return done(true);
       this.docCount = i + batchLen;
       sinceFlush += batchLen;
@@ -780,14 +660,13 @@ export class PlaygroundController {
     }
   }
 
-  async _hydrateHits(rawHits, isStale, withPop) {
+  async _hydrateHits(rawHits, isStale) {
     const hits = [];
     for (const h of rawHits) {
       const row = await this.catalogDb.get(1n, h.pk);
       if (isStale && isStale()) return null;
       if (!row) continue;
       const hit = { pk: h.pk, score: h.score, title: row.values[1], category: row.values[2], summary: row.values[3] };
-      if (withPop) hit.popularity = row.values[4];
       hits.push(hit);
     }
     return isStale && isStale() ? null : hits;
@@ -798,7 +677,7 @@ export class PlaygroundController {
     if (!clean) return { query: '', hits: [], totalReturned: 0, latencyMs: 0 };
     const t0 = nowMs(), res = await bm25Search(this.catalogDb, clean, BigInt(k));
     if (isStale && isStale()) return null;
-    const latencyMs = nowMs() - t0, hits = await this._hydrateHits(res.hits, isStale, true);
+    const latencyMs = nowMs() - t0, hits = await this._hydrateHits(res.hits, isStale);
     if (hits === null) return null;
     this.timings.bm25Ms = latencyMs;
     return { query: clean, hits, totalReturned: res.hits.length, latencyMs };
@@ -817,7 +696,7 @@ export class PlaygroundController {
       rawHits = await vecSearch(db, qVec, kBig, { bm25Pks: bm25.hits.map((h) => h.pk), rrfK: 60.0 });
     }
     if (isStale && isStale()) return null;
-    const latencyMs = nowMs() - t0, hits = await this._hydrateHits(rawHits, isStale, false);
+    const latencyMs = nowMs() - t0, hits = await this._hydrateHits(rawHits, isStale);
     if (hits === null) return null;
     this.timings[mode === 'vector' ? 'vecMs' : mode === 'hybrid' ? 'rrfMs' : 'bm25Ms'] = latencyMs;
     return { mode, query: clean, hits, latencyMs };
@@ -933,17 +812,16 @@ export class PlaygroundController {
   }
 
   async _loadSealWasmOnce() {
-    if (this._sealWasmMod && this._sealWasmBytes) return { bytes: this._sealWasmBytes, mod: this._sealWasmMod };
+    if (this._sealWasmMod) return { mod: this._sealWasmMod };
     this._sealLoadPromise ??= (async () => {
       const bytes = await this._fetchSealBytes();
       const owned = await this._verifiedOwned(bytes, 'profile_seal', 'profile_seal.wasm');
       const mod = await WebAssembly.compile(owned);
-      this._sealWasmBytes = owned;
       this._sealWasmMod = mod;
       this.sealLoadedBytes = owned.byteLength;
       const gz = this.manifest?.modules?.profile_seal?.gzip9_bytes;
       this.sealGzipBytes = Number.isSafeInteger(gz) && gz > 0 ? gz : 0;
-      return { bytes, mod };
+      return { mod };
     })().catch((err) => {
       this._sealLoadPromise = null;
       throw err;
@@ -1014,8 +892,8 @@ export class PlaygroundController {
     });
   }
 
-  async writeSealedRecord(secretText, startMs = null) {
-    return await this._enqueue('_sealQueue', () => this._writeSealedRecordLocked(secretText, startMs));
+  async writeSealedRecord(secretText) {
+    return await this._enqueue('_sealQueue', () => this._writeSealedRecordLocked(secretText));
   }
 
   async testSealTamper() {
@@ -1065,69 +943,68 @@ export class PlaygroundController {
   }
 }
 
-// Razor-Thin Browser DOM Applier: every text/class/state patch and render tree comes from `pg_view_json`.
+// Razor-Thin Browser DOM Applier: every text/class/state patch, render tree, and control action id comes from
+// `pg_view_json`; buildTree is the single fail-closed path from core render specs to DOM nodes.
 const VIEW_PROPS = [['t', 'textContent'], ['c', 'className'], ['h', 'hidden'], ['d', 'disabled'], ['k', 'checked'],
   ['ti', 'title']];
-const VIEW_TAGS = new Set(['div', 'span', 'li', 'ul', 'button', 'progress', 'header', 'section', 'main', 'footer',
-  'h1', 'h2', 'h3', 'p', 'strong', 'code', 'label', 'input', 'form', 'pre']);
-const VIEW_ATTRS = new Set(['id', 'type', 'value', 'max', 'placeholder', 'autocomplete', 'spellcheck', 'disabled',
-  'checked', 'hidden', 'maxlength', 'required', 'for', 'role', 'aria-label', 'aria-live', 'aria-hidden',
-  'aria-labelledby', 'data-query', 'data-mode', 'data-hquery']);
-const CHIP_SEL = '.chip[data-query], .mode-btn[data-mode], .hybrid-chip[data-hquery]';
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const words = (s) => new Set(s.split(' '));
+const VT_TAGS = new Map([
+  ['', words('div span li ul button header section main footer h1 h2 h3 p strong code label input form pre')],
+  [SVG_NS, words('svg rect')],
+]);
+const VT_ATTRS = new Map(Object.entries({
+  input: 'type value placeholder autocomplete spellcheck disabled checked maxlength required', button: 'type disabled',
+  label: 'for', svg: 'viewBox preserveAspectRatio', rect: 'width height rx',
+}).map(([tag, names]) => [tag, words(names)]));
+const VT_TYPES = new Map([['input', words('text search checkbox')], ['button', words('button submit')]]);
+const VT_EVENTS = words('click input change submit');
+const VT_GLOBAL = /^(id|hidden|role|aria-(label|labelledby|live|hidden))$/;
+const VT_DENY = /^(on|srcdoc$|style$)/i, VT_URL = /^(javascript|vbscript|data):/i;
+const vtAttrOk = (tag, k, v) => !VT_DENY.test(k) && !VT_URL.test(v.replace(/[\s\0-\x1f]+/g, ''))
+  && (VT_GLOBAL.test(k) || !!VT_ATTRS.get(tag)?.has(k)) && (k !== 'type' || !!VT_TYPES.get(tag)?.has(v));
 const errText = (e) => (e instanceof Error ? e.message : String(e));
 
-/** Build one DOM node from a core render spec (whitelisted tags and attributes only; text is never parsed as HTML). */
-function buildNode(spec, onAct) {
+/** Build one DOM node from a core render spec {g, ns, c, at, t, a, on, k}: per-namespace (HTML / SVG) tag and per-tag
+ * attribute allowlists, no inline handlers, styles, srcdoc, or script/data URLs, and text never parsed as HTML. */
+export function buildTree(spec, onAct, ns = '') {
+  if (spec?.ns !== undefined && spec.ns !== 'svg') throw bad('protocol-error', `refused view namespace ${spec.ns}`);
   if (spec?.g === '#t') return document.createTextNode(String(spec.t ?? ''));
-  if (!spec || typeof spec !== 'object' || !VIEW_TAGS.has(spec.g)) throw bad('protocol-error', 'invalid view node');
-  const n = document.createElement(spec.g), at = spec.at && typeof spec.at === 'object' ? spec.at : {};
-  if (typeof spec.c === 'string') n.className = spec.c;
-  for (const k of Object.keys(at)) {
-    if (!VIEW_ATTRS.has(k)) throw bad('protocol-error', `invalid view attribute ${k}`);
-    n.setAttribute(k, String(at[k]));
+  const nsUri = spec?.ns === 'svg' ? SVG_NS : ns;
+  if (!spec || typeof spec !== 'object' || !VT_TAGS.get(nsUri)?.has(spec.g)) {
+    throw bad('protocol-error', `refused view node ${String(spec?.g)}`);
+  }
+  if (spec.on !== undefined && !VT_EVENTS.has(spec.on)) throw bad('protocol-error', `refused view event ${spec.on}`);
+  const n = nsUri ? document.createElementNS(nsUri, spec.g) : document.createElement(spec.g);
+  if (typeof spec.c === 'string') n.setAttribute('class', spec.c);
+  for (const [k, raw] of Object.entries(spec.at && typeof spec.at === 'object' ? spec.at : {})) {
+    const v = String(raw);
+    if (!vtAttrOk(spec.g, k, v)) throw bad('protocol-error', `refused view attribute ${k}`);
+    n.setAttribute(k, v);
   }
   if (typeof spec.t === 'string') n.textContent = spec.t;
-  if (typeof spec.a === 'string' && onAct) n.addEventListener('click', () => onAct(spec.a));
-  if (Array.isArray(spec.k)) n.append(...spec.k.map((k) => buildNode(k, onAct)));
+  if (typeof spec.a === 'string' && onAct) n.addEventListener(spec.on ?? 'click', (ev) => onAct(spec.a, n, ev));
+  if (Array.isArray(spec.k)) n.append(...spec.k.map((k) => buildTree(k, onAct, nsUri)));
   return n;
-}
-
-function mountNodes(container, specs, onAct, append = false) {
-  if (!append) container.textContent = '';
-  if (Array.isArray(specs)) container.append(...specs.map((s) => buildNode(s, onAct)));
 }
 
 function applyView(patch, $, onAct = null) {
   for (const [key, prop] of VIEW_PROPS) {
     const m = patch[key];
-    if (m && typeof m === 'object') for (const id of Object.keys(m)) if ($(id)) $(id)[prop] = m[id];
+    if (!m || typeof m !== 'object') continue;
+    for (const [id, v] of Object.entries(m)) {
+      if ($(id)) key === 'c' ? $(id).setAttribute('class', v) : ($(id)[prop] = v);
+    }
   }
   for (const key of ['n', 'na']) {
     const nodes = patch[key] && typeof patch[key] === 'object' ? patch[key] : {};
-    for (const id of Object.keys(nodes)) if ($(id)) mountNodes($(id), nodes[id], onAct, key === 'na');
+    for (const id of Object.keys(nodes)) {
+      const el = $(id);
+      if (!el) continue;
+      if (key === 'n') el.textContent = '';
+      if (Array.isArray(nodes[id])) el.append(...nodes[id].map((s) => buildTree(s, onAct)));
+    }
   }
-}
-
-export function renderScorecardBars(container, manifest, sealLoaded) {
-  mountNodes(container, playgroundView('score', { m: manifest ?? null, sl: !!sealLoaded }).n?.['footprint-bars'], null);
-}
-
-async function loadVerifiedManifest() {
-  const r = await fetch('./playground_manifest.json');
-  if (!r.ok) throw new Error(`Failed to fetch playground_manifest.json (${r.status})`);
-  const rawManifest = await r.json(), coreMeta = rawManifest?.modules?.playground_core, codecMeta = rawManifest?.codec;
-  if (!isValidMeta(coreMeta)) throw bad('integrity-error', 'playground_manifest.json: bad playground_core metadata');
-  if (!isValidMeta(codecMeta)) throw bad('integrity-error', 'playground_manifest.json: bad web_codec metadata');
-  const [bytes, codecBytes] = await Promise.all([
-    fetchBytes(new URL('./playground_core.wasm', import.meta.url).href, 'playground_core.wasm'),
-    fetchBytes(new URL('./web_codec.wasm', import.meta.url).href, 'web_codec.wasm'),
-  ]);
-  await ensurePlaygroundCoreLoaded({ bytes, expectedMeta: coreMeta, verifyIntegrity: true });
-  const verCodec = await verifyWasmIntegrity(codecBytes, codecMeta, 'web_codec.wasm');
-  initWebCodec(verCodec.owned);
-  const manifest = validateManifest(rawManifest);
-  if (!manifest) throw bad('integrity-error', 'playground_manifest.json failed schema validation');
-  return { manifest, codecBytes: verCodec.owned };
 }
 
 function makeUi(ctrl, manifest) {
@@ -1163,10 +1040,14 @@ function makeUi(ctrl, manifest) {
     const out = await ui.coord.runBm25(q, 6n);
     if (!out.stale) ui.show('p1', out.result, out.result.latencyMs);
   };
-  ui.runPanel2 = async (q, mode) => {
+  ui.runPanel2 = async (q, mode = ui.mode) => {
     ui.mode = mode;
     const out = await ui.coord.runHybrid(q, mode, 5n);
     if (!out.stale) ui.show('p2', out.result, out.result.latencyMs);
+  };
+  ui.runPanels = async () => {
+    await ui.runPanel1($('search-input').value);
+    await ui.runPanel2($('hybrid-input').value);
   };
   ui.refreshReplicas = async (state = null) => {
     [notes.A, notes.B] = await Promise.all([ctrl.listReplicaNotes('A'), ctrl.listReplicaNotes('B')]);
@@ -1183,104 +1064,80 @@ function makeUi(ctrl, manifest) {
     await ui.refreshReplicas();
   });
   ui.syncIfOnline = async () => { if (!$('offline-toggle').checked) await ui.runSync(); };
-  ui.onAct = ui.guard(async (act) => {
-    const [w, idx] = String(act).split(':'), note = Object.hasOwn(notes, w) ? notes[w][Number(idx)] : undefined;
-    if (!note) return;
-    const stamp = `[edited on ${w} @ ${new Date().toLocaleTimeString()}]`;
-    await ctrl.editReplicaNote(w, note.pk, `${note.body.split(' [edited')[0]} ${stamp}`);
+  const afterNoteWrite = async () => {
     await ui.refreshReplicas('Diverged');
     await ui.syncIfOnline();
-  });
-  return ui;
-}
-
-function wireSearchPanels(ui, ctrl) {
-  const { $, guard } = ui, search = $('search-input'), hybrid = $('hybrid-input');
-  const each = (sel, fn) => document.querySelectorAll(sel).forEach(fn);
-  const activate = (sel, pred) => each(sel, (x) => x.classList.toggle('active', pred(x)));
-  search.addEventListener('input', guard(async () => {
-    activate('.chip[data-query]', (c) => c.dataset.query === search.value.trim());
-    await ui.runPanel1(search.value);
-  }));
-  each('.chip[data-query]', (c) => c.addEventListener('click', guard(async () => {
-    search.value = c.dataset.query;
-    activate('.chip[data-query]', (x) => x === c);
-    await ui.runPanel1(c.dataset.query);
-  })));
-  $('btn-scale-10k').addEventListener('click', guard(async () => {
-    const done = await ui.busy('btn-scale-10k', async () => {
-      const res = await ctrl.scaleCorpusTo(10000, (d, total) => ui.show('scale', { done: d, total }));
-      if (!res.cancelled) ui.show('scale', { ...res, final: true });
-      return !res.cancelled;
-    });
-    if (done) await ui.runPanel1(search.value);
-  }));
-  hybrid.addEventListener('input', guard(() => ui.runPanel2(hybrid.value, ui.mode)));
-  each('.mode-btn[data-mode]', (b) => b.addEventListener('click', guard(async () => {
-    activate('.mode-btn[data-mode]', (x) => x === b);
-    await ui.runPanel2(hybrid.value, b.dataset.mode);
-  })));
-  each('.hybrid-chip[data-hquery]', (c) => c.addEventListener('click', guard(async () => {
-    hybrid.value = c.dataset.hquery;
-    await ui.runPanel2(c.dataset.hquery, ui.mode);
-  })));
-}
-
-function wireReplicaPanel(ui, ctrl) {
-  const { $, guard } = ui;
-  for (const [w, pfx] of [['A', 'rep-a'], ['B', 'rep-b']]) {
-    $(`form-${pfx}`).addEventListener('submit', guard(async (ev) => {
-      ev.preventDefault();
-      const title = $(`${pfx}-title`), body = $(`${pfx}-body`), t = title.value, b = body.value;
+  };
+  // Control actions named by the core layout ("op" or "op:arg..."); presets, labels, and states stay in the core.
+  const ops = {
+    // Preset chips commit their query into the box before awaiting, so a racing mode click reads the new query.
+    p1: (el, q) => ui.runPanel1(q === undefined ? el.value : ($('search-input').value = q)),
+    p2: (el, q) => ui.runPanel2(q === undefined ? el.value : ($('hybrid-input').value = q)),
+    mode: (_, m) => ui.runPanel2($('hybrid-input').value, m),
+    scale: async () => {
+      const done = await ui.busy('btn-scale-10k', async () => {
+        const res = await ctrl.scaleCorpusTo(10000, (d, total) => ui.show('scale', { done: d, total }));
+        if (!res.cancelled) ui.show('scale', { ...res, final: true });
+        return !res.cancelled;
+      });
+      if (done) await ui.runPanel1($('search-input').value);
+    },
+    add: async (_, w) => {
+      const pfx = w === 'A' ? 'rep-a' : w === 'B' ? 'rep-b' : null, title = pfx && $(`${pfx}-title`);
+      const body = pfx && $(`${pfx}-body`), t = title?.value ?? '', b = body?.value ?? '';
       if (!t.trim()) return;
       await ui.busy(`btn-${pfx}-submit`, async () => {
         await ctrl.addReplicaNote(w, t, b);
         title.value = body.value = '';
-        await ui.refreshReplicas('Diverged');
-        await ui.syncIfOnline();
+        await afterNoteWrite();
       });
-    }));
-  }
-  $('btn-sync-replicas').addEventListener('click', guard(ui.runSync));
-  $('btn-reset-playground').addEventListener('click', guard(() => ui.busy('btn-reset-playground', async () => {
-    ui.coord.invalidatePanel1();
-    ui.coord.invalidatePanel2();
-    ui.show('reset', await ctrl.resetPlayground({ initialDocs: 1000, initialVecDocs: 256 }));
-    ui.showSeal();
-    await ui.runPanel1($('search-input').value);
-    await ui.runPanel2($('hybrid-input').value, ui.mode);
-    await ui.refreshReplicas('Diverged (Reset)');
-  })));
-}
-
-function wireSealAndBench(ui, ctrl) {
-  const { $, guard } = ui;
-  $('seal-toggle').addEventListener('change', guard((ev) => {
-    const on = ev.target.checked, text = $('seal-secret-input').value;
-    return ui.busy('seal-toggle', async () => {
-      try {
-        const res = await ctrl.toggleSeal(on, text);
-        ui.showSeal(res, ctrl.sealEnabled ? 'Ready to verify' : undefined);
-      } catch (err) {
-        ui.showSeal();
+    },
+    edit: async (_, w, idx) => {
+      const note = Object.hasOwn(notes, w) ? notes[w][Number(idx)] : undefined;
+      if (!note) return;
+      const stamp = `[edited on ${w} @ ${new Date().toLocaleTimeString()}]`;
+      await ctrl.editReplicaNote(w, note.pk, `${note.body.split(' [edited')[0]} ${stamp}`);
+      await afterNoteWrite();
+    },
+    sync: () => ui.runSync(),
+    reset: () => ui.busy('btn-reset-playground', async () => {
+      ui.coord.invalidatePanel1();
+      ui.coord.invalidatePanel2();
+      ui.show('reset', await ctrl.resetPlayground({ initialDocs: 1000, initialVecDocs: 256 }));
+      ui.showSeal();
+      await ui.runPanels();
+      await ui.refreshReplicas('Diverged (Reset)');
+    }),
+    seal: (el) => {
+      const on = el.checked, text = $('seal-secret-input').value;
+      return ui.busy('seal-toggle', async () => {
+        try {
+          const res = await ctrl.toggleSeal(on, text);
+          ui.showSeal(res, ctrl.sealEnabled ? 'Ready to verify' : undefined);
+        } catch (err) {
+          ui.showSeal();
+          throw err;
+        }
+      });
+    },
+    write: () => {
+      const text = $('seal-secret-input').value;
+      return ui.busy('btn-seal-write', async () => ui.showSeal(await ctrl.writeSealedRecord(text)));
+    },
+    tamper: () => ui.busy('btn-tamper-test', async () => {
+      try { ui.show('tamper', await ctrl.testSealTamper()); } catch (err) {
+        ui.show('tamper', { rejected: false, message: errText(err) });
         throw err;
       }
-    });
-  }));
-  $('seal-form').addEventListener('submit', guard((ev) => {
-    ev.preventDefault();
-    const text = $('seal-secret-input').value;
-    return ui.busy('btn-seal-write', async () => ui.showSeal(await ctrl.writeSealedRecord(text)));
-  }));
-  $('btn-tamper-test').addEventListener('click', guard(() => ui.busy('btn-tamper-test', async () => {
-    try { ui.show('tamper', await ctrl.testSealTamper()); } catch (err) {
-      ui.show('tamper', { rejected: false, message: errText(err) });
-      throw err;
-    }
-  })));
-  $('btn-run-bench').addEventListener('click', guard(() => ui.busy('btn-run-bench', async () => {
-    ui.show('tel', {}, (await ctrl.runMicroBenchmark(20)).rrfMs);
-  })));
+    }),
+    bench: () => ui.busy('btn-run-bench', async () => ui.show('tel', {}, (await ctrl.runMicroBenchmark(20)).rrfMs)),
+  };
+  ui.onAct = ui.guard(async (act, el, ev) => {
+    if (ev?.type === 'submit') ev.preventDefault();
+    const [op, ...args] = String(act).split(':');
+    if (Object.hasOwn(ops, op)) await ops[op](el, ...args);
+  });
+  return ui;
 }
 
 export async function initBrowserPlayground() {
@@ -1291,23 +1148,30 @@ export async function initBrowserPlayground() {
   }, $);
   let ctrl = null;
   try {
-    const { manifest, codecBytes } = await loadVerifiedManifest();
+    const r = await fetch('./playground_manifest.json'), url = (f) => new URL(`./${f}.wasm`, import.meta.url).href;
+    if (!r.ok) throw new Error(`Failed to fetch playground_manifest.json (${r.status})`);
     ctrl = new PlaygroundController({
-      manifest, preferOpfsWorker: true, codecWasmBytes: codecBytes,
-      codecWasmUrl: new URL('./web_codec.wasm', import.meta.url).href,
-      fullWasmUrl: new URL('./profile_full.wasm', import.meta.url).href,
-      sealWasmUrl: new URL('./profile_seal.wasm', import.meta.url).href,
+      manifest: await r.json(), preferOpfsWorker: true, coreWasmUrl: url('playground_core'),
+      codecWasmUrl: url('web_codec'), fullWasmUrl: url('profile_full'), sealWasmUrl: url('profile_seal'),
     });
-    applyView(playgroundView('layout'), $);
-    const ui = makeUi(ctrl, manifest); ui.show('wasm', manifest.modules.profile_full);
-    wireSearchPanels(ui, ctrl); wireReplicaPanel(ui, ctrl); wireSealAndBench(ui, ctrl);
-    const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 }); ui.showSeal();
-    await ui.runPanel1($('search-input').value); await ui.runPanel2($('hybrid-input').value, ui.mode);
+    // SHA-256 verify the core and manifest first; only then verify and instantiate the codec, before any rendering.
+    await ctrl._ensureCoreWasm();
+    const { manifest } = ctrl;
+    if (!manifest) throw bad('integrity-error', 'playground_manifest.json failed schema validation');
+    await ctrl._ensureCodecWasm();
+    const ui = makeUi(ctrl, manifest);
+    applyView(playgroundView('layout'), $, ui.onAct);
+    ui.show('wasm', manifest.modules.profile_full);
+    const boot = await ctrl.boot({ initialDocs: 1000, initialVecDocs: 256 });
+    ui.showSeal();
+    await ui.runPanels();
     await ui.refreshReplicas('Ready to Sync');
-    document.querySelectorAll(CHIP_SEL).forEach((x) => { x.disabled = false; });
-    ui.show('boot', boot); return ctrl;
+    ui.show('boot', boot);
+    return ctrl;
   } catch (err) {
-    await ctrl?.dispose().catch(() => {}); fail(err); return null;
+    await ctrl?.dispose().catch(() => {});
+    fail(err);
+    return null;
   }
 }
 
