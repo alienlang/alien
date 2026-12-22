@@ -681,6 +681,7 @@
                                   (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" "-DALIEN_ML_HAVE_W2D_LEAVES"
                                         "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
                                         "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                        "-DALIEN_ML_HAVE_W5A_LEAVES"
                                         (cat "-I" ptx-dir) "-Iext/ml")
                                   (append (list dlp-o dw-o hsoc-o) (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
                                   (list "-pthread" "-ldl" "-lm")))))
