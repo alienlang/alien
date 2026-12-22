@@ -241,24 +241,13 @@
            (bits (fxand (cdr st) 4503599627370495)))
       (cons (car st) (f64/ (f64+ (f64 bits) 1.0) 4503599627370496.0))))
 
-  ;; Range-reduces positive x into [sqrt(0.5), sqrt(2)] by powers of two, returning (m . exp2).
-  (def- ln-reduce ((x f64) (e i64)) -> (pair f64 i64)
+  ;; Pure zero-alloc IEEE-754 natural logarithm for finite positive x (bit-identical across targets, unboxed f64).
+  (def- ln-pos ((x f64) (e i64)) -> f64
     (cond
-      ((f64< x 0.7071067811865476) (ln-reduce (f64* x 2.0) (fx- e 1)))
-      ((f64> x 1.4142135623730951) (ln-reduce (f64* x 0.5) (fx+ e 1)))
-      (t (cons x e))))
-
-  ;; Pure IEEE-754 natural logarithm (bit-identical across x86-64, AArch64, and Wasm32; NaN for x < 0 or NaN, -Inf at 0, +Inf at +Inf).
-  (def ann-ln ((x f64)) -> f64
-    (cond
-      ((or (not (f64= x x)) (f64< x 0.0)) (f64/ 0.0 0.0))
-      ((f64= x 0.0) (f64/ -1.0 0.0))
-      ((not (ann-finite? x)) x)
+      ((f64< x 0.7071067811865476) (ln-pos (f64* x 2.0) (fx- e 1)))
+      ((f64> x 1.4142135623730951) (ln-pos (f64* x 0.5) (fx+ e 1)))
       (t
-       (let* ((red (ln-reduce x 0))
-              (m (car red))
-              (e (cdr red))
-              (t1 (f64/ (f64- m 1.0) (f64+ m 1.0)))
+       (let* ((t1 (f64/ (f64- x 1.0) (f64+ x 1.0)))
               (t2 (f64* t1 t1))
               (p (f64+ 1.0
                    (f64* t2 (f64+ 0.3333333333333333
@@ -270,6 +259,14 @@
                                (f64* t2 (f64+ 0.06666666666666667
                                  (f64* t2 0.058823529411764705))))))))))))))))))
          (f64+ (f64* 2.0 (f64* t1 p)) (f64* (f64 e) 0.6931471805599453))))))
+
+  ;; Pure IEEE-754 natural logarithm (bit-identical across x86-64, AArch64, and Wasm32; NaN for x < 0 or NaN, -Inf at 0, +Inf at +Inf).
+  (def ann-ln ((x f64)) -> f64
+    (cond
+      ((or (not (f64= x x)) (f64< x 0.0)) (f64/ 0.0 0.0))
+      ((f64= x 0.0) (f64/ -1.0 0.0))
+      ((not (ann-finite? x)) x)
+      (t (f64+ (ln-pos x 0) 0.0))))
 
   ;; 4x-unrolled exact f64 squared L2 norm of data[off..end) (4 params -> unboxed xmm0 return!).
   (def- row-norm2-fast ((data f32-vec) (off i64) (end i64) (acc f64)) -> f64
@@ -288,14 +285,15 @@
 
   ;; Exact f64 squared L2 norm of row data[off..off+dim) (never underflows at 1e-25 or overflows at 1e+30).
   (def ann-row-norm2-f64 ((data f32-vec) (off i64) (dim i64)) -> f64
-    (row-norm2-fast data off (fx+ off dim) 0.0))
+    (f64+ (row-norm2-fast data off (fx+ off dim) 0.0) 0.0))
 
-  ;; Computes exact f64 squared norms for all n rows in one pass, returning (norms2, max-n2, all-nonzero?, all-finite?).
+  ;; @opt-hot Computes exact f64 squared norms for all n rows in one pass, returning (norms2, max-n2, all-nonzero?, all-finite?).
   (def- compute-all-norms ((data f32-vec) (i i64) (n i64) (dim i64) (mx f64) (all-nz bool)
                            (out !f64-vec)) -> (tuple f64-vec f64 bool bool)
     (if (fx>= i n)
       (vec out mx all-nz t)
-      (let ((sq (ann-row-norm2-f64 data (fx* i dim) dim)))
+      (let* ((off (fx* i dim))
+             (sq (row-norm2-fast data off (fx+ off dim) 0.0)))
         (if (not (ann-finite? sq))
           (vec out 0.0 nil nil)
           (compute-all-norms data (fx+ i 1) n dim (if (f64> sq mx) sq mx)
@@ -911,17 +909,21 @@
   ;; 4. HNSW graph construction (Algorithm 1 + Algorithm 2 + Algorithm 4)
   ;; ---------------------------------------------------------------------------
 
-  ;; Assigns deterministic SplitMix64 levels and upper-layer slot prefix offsets for nodes [i..n).
+  ;; @opt-hot Assigns deterministic SplitMix64 levels and upper-layer slot prefix offsets for nodes [i..n).
   (def- assign-levels ((i i64) (n i64) (ml f64) (rng i64) (up-cur i64)
                        (lv !i32-vec) (uo !i32-vec)) -> (tuple i32-vec i32-vec i64)
     (if (fx>= i n)
       (vec lv uo up-cur)
-      (let* ((st (ann-rng-unit rng))
-             (raw (f64->int (f64* (f64- 0.0 (ann-ln (cdr st))) ml)))
+      (let* ((s1 (fxand (fx+ rng 704602925438635313) 1152921504606846975))
+             (z1 (fxand (fx* (fxxor s1 (fxshr s1 30)) 692096980949156205) 1152921504606846975))
+             (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 965449036638838211) 1152921504606846975))
+             (bits (fxand (fxxor z2 (fxshr z2 31)) 4503599627370495))
+             (u (f64/ (f64+ (f64 bits) 1.0) 4503599627370496.0))
+             (raw (f64->int (f64* (f64- 0.0 (ln-pos u 0)) ml)))
              (l (imin 64 (imax 0 (if (fixnump raw) raw 0))))
              ((lv1 !i32-vec) (i32-vec-set lv i l))
              ((uo1 !i32-vec) (i32-vec-set uo i (if (fx> l 0) up-cur -1))))
-        (assign-levels (fx+ i 1) n ml (car st) (fx+ up-cur l) lv1 uo1))))
+        (assign-levels (fx+ i 1) n ml s1 (fx+ up-cur l) lv1 uo1))))
 
   ;; Leaf argmin over cnt scores s[0..cnt) returning best index idx where s[idx] < bestk (or -1 if none improve bestk).
   (def- argmin-hop ((s &f64-vec) (i i64) (cnt i64) (bi i64) (bk f64)) -> i64
@@ -1217,7 +1219,7 @@
           ((fx> n1 max-v) (res/Err "hnsw: vector count exceeds AnnLimits max-vecs"))
           ((not (ann-fits-mul? n1 stride max-l)) (res/Err "hnsw: slab exceeds AnnLimits max-lanes"))
           (t
-           (let* ((sq (ann-row-norm2-f64 v 0 d))
+           (let* ((sq (row-norm2-fast v 0 d 0.0))
                   (ctr (hnswindex-center idx))
                   (sc (if (and (fx= n 0) (not (fx= mc 1))) (ann-pow2-scale sq) (hnswindex-scale idx))))
              (match (prep-insert-row mc smc ctr sc d stride v sq)
@@ -1370,13 +1372,13 @@
       (hnswindex-slab idx) (hnswindex-norms2 idx) (hnswindex-levels idx)
       (hnswindex-up-off idx) (hnswindex-graph idx) skip))
 
-  ;; Validates query vector q against idx and returns its exact f64 squared norm (supporting extreme scales).
-  (def- validate-query ((idx HnswIndex) (q f32-vec) (qoff i64)) -> (res/Result f64 str)
+  ;; Validates query q[qoff..qoff+dim) with zero heap allocs: returns sq >= 0.0, -1.0 (non-finite), or -2.0 (range).
+  (def- validate-query-code ((idx HnswIndex) (q f32-vec) (qoff i64)) -> f64
     (let* ((d (ann-fix (hnswindex-dim idx)))
            (mc (ann-fix (hnswindex-metric-code idx)))
-           (sq (ann-row-norm2-f64 q qoff d)))
+           (sq (row-norm2-fast q qoff (fx+ qoff d) 0.0)))
       (cond
-        ((or (not (ann-finite? sq)) (f64< sq 0.0)) (res/Err "hnsw: non-finite query entry"))
+        ((or (not (ann-finite? sq)) (f64< sq 0.0)) -1.0)
         ((fx= mc 0)
          (let* ((ctr (hnswindex-center idx))
                 (sc (hnswindex-scale idx))
@@ -1384,27 +1386,33 @@
                 (tsq (if (fx> (f64-vec-len ctr) 0)
                        (f64* (shifted-norm2-f64 q qoff 1.0 ctr 0 d 0.0) s2)
                        (f64* sq s2))))
-           (if (or (not (ann-finite? tsq)) (f64> tsq 1.0e34))
-             (res/Err "hnsw: query magnitude exceeds f32 norm range")
-             (res/Ok sq))))
+           (if (or (not (ann-finite? tsq)) (f64> tsq 1.0e34)) -2.0 sq)))
         ((and (fx= mc 1) (fx= (ann-fix (hnswindex-slab-mc idx)) 0) (f64> sq 0.0))
          (let* ((ctr (hnswindex-center idx))
                 (sc (hnswindex-scale idx))
                 (s2 (f64* sc sc))
                 (tsq (f64* (shifted-norm2-f64 q qoff (f64/ 1.0 (f64sqrt sq)) ctr 0 d 0.0) s2)))
-           (if (or (not (ann-finite? tsq)) (f64> tsq 1.0e34))
-             (res/Err "hnsw: query magnitude exceeds f32 norm range")
-             (res/Ok sq))))
+           (if (or (not (ann-finite? tsq)) (f64> tsq 1.0e34)) -2.0 sq)))
+        (t sq))))
+
+  ;; Validates query vector q against idx and returns its exact f64 squared norm (supporting extreme scales).
+  (def- validate-query ((idx HnswIndex) (q f32-vec) (qoff i64)) -> (res/Result f64 str)
+    (let ((sq (validate-query-code idx q qoff)))
+      (cond
+        ((f64= sq -1.0) (res/Err "hnsw: non-finite query entry"))
+        ((f64= sq -2.0) (res/Err "hnsw: query magnitude exceeds f32 norm range"))
         (t (res/Ok sq)))))
 
-  ;; Validates all queries in flat batch queries[0..nq*dim), returning their exact f64 squared norms.
+  ;; @opt-hot Validates all queries in flat batch queries[0..nq*dim), returning their exact f64 squared norms.
   (def- validate-query-batch ((idx HnswIndex) (queries f32-vec) (i i64) (nq i64) (d i64)
                               (out !f64-vec)) -> (res/Result f64-vec str)
     (if (fx>= i nq)
       (res/Ok out)
-      (match (validate-query idx queries (fx* i d))
-        ((res/Err e) (res/Err e))
-        ((res/Ok sq) (validate-query-batch idx queries (fx+ i 1) nq d (f64-vec-set out i sq))))))
+      (let ((sq (validate-query-code idx queries (fx* i d))))
+        (cond
+          ((f64= sq -1.0) (res/Err "hnsw: non-finite query entry"))
+          ((f64= sq -2.0) (res/Err "hnsw: query magnitude exceeds f32 norm range"))
+          (t (validate-query-batch idx queries (fx+ i 1) nq d (f64-vec-set out i sq)))))))
 
   ;; Searches idx for top-k approximate nearest neighbors with explicit beam width ef.
   (def hnsw-search-ef ((idx HnswIndex) (query f32-vec) (k int) (ef int)) -> (res/Result (vec AnnHit) str)
@@ -1721,8 +1729,9 @@
                               (d i64) (stride i64) (slab !f32-vec)) -> (res/Result f32-vec str)
     (if (fx>= i n)
       (res/Ok slab)
-      (let ((sq (ann-row-norm2-f64 vecs (fx* i d) d))
-            (n2 (f64-vec-ref norms2 i)))
+      (let* ((off (fx* i d))
+             (sq (row-norm2-fast vecs off (fx+ off d) 0.0))
+             (n2 (f64-vec-ref norms2 i)))
         (cond
           ((or (not (ann-finite? sq)) (f64< sq 0.0) (not (ann-finite? n2)) (f64< n2 0.0))
            (res/Err "hnsw: non-finite vector or norm in encoded index"))

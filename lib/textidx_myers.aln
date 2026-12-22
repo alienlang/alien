@@ -169,30 +169,35 @@
         (distance-one text masks shift (fx+ i 1)
           (u64-or mh (u64-not (u64-or x ph))) (u64-and ph x) (fx+ score delta)))))
 
+  ;; Reads a non-negative 30-bit fixnum (score or pos+1) from i64-vec without rt_b_i64_vec_ref boxing (ro-fns!).
+  (defmacro i64-ref-u30 (v idx)
+    `(let ((u# (u64-and (i64-vec-ref ,v ,idx) 1073741823)))
+       (if (fixnump u#) u# 0)))
+
   ;; Global multi-word Myers distance loop delegating column steps to step-active with hp-in=1.
   (def- distance-blocks ((text u8-vec) (masks i64-vec) (words i64) (shift i64) (i i64) (state !i64-vec)) -> i64
-    (if (fx= i (len text)) (i64-vec-ref state (fx+ (fx* (fx- words 1) 3) 2))
+    (if (fx= i (len text)) (i64-ref-u30 state (fx+ (fx* (fx- words 1) 3) 3))
       (distance-blocks text masks words shift (fx+ i 1)
-        (step-active masks words (fx- words 1) shift (u8-vec-ref text i) 0 0 1 0 state))))
+        (step-active state masks words (fx- words 1) shift (u8-vec-ref text i) 0 0 1 0))))
 
-  ;; Initializes 3-word-per-block [vp, vn, score] state for active-block semiglobal search (words >= 3).
+  ;; Initializes 1-slot header (state[0]=pos+1) + 3-word-per-block [vp, vn, score] at 1+3*w (words >= 3).
   (def- init-bstate ((state !i64-vec) (w i64) (words i64) (m i64)) -> !i64-vec
     (if (fx= w words) state
-      (let* ((j (fx* w 3)) (end (fxshl (fx+ w 1) 6)) (sc (if (fx< end m) end m)))
+      (let* ((j (fx+ (fx* w 3) 1)) (end (fxshl (fx+ w 1) 6)) (sc (if (fx< end m) end m)))
         (init-bstate (put (put (put state j -1) (fx+ j 1) 0) (fx+ j 2) sc) (fx+ w 1) words m))))
 
-  ;; Shrinks the active block index using Myers Section 5 cutoff (sc[last-1] + sc[last] > 2*guard + blk_len).
+  ;; @opt-hot Shrinks the active block index using Myers Section 5 cutoff (sc[last-1] + sc[last] > 2*guard + blk_len).
   (def- shrink-last ((state &i64-vec) (last i64) (j i64) (words i64) (rem i64) (g2 i64)) -> i64
     (if (fx= last 0) 0
       (let ((blen (if (fx= (fx+ last 1) words) rem 64)))
-        (if (fx> (fx+ (i64-vec-ref state (fx- j 1)) (i64-vec-ref state (fx+ j 2))) (fx+ g2 blen))
+        (if (fx> (fx+ (i64-ref-u30 state (fx- j 1)) (i64-ref-u30 state (fx+ j 2))) (fx+ g2 blen))
           (shrink-last state (fx- last 1) (fx- j 3) words rem g2) last))))
 
-  ;; Advances active blocks 0..last by one text byte b, updating [vp, vn, score] in place (unified shift-based delta & carry).
-  (def- step-active ((masks i64-vec) (words i64) (last i64) (shift i64) (b i64)
-                     (w i64) (ca i64) (ch i64) (cn i64) (state !i64-vec)) -> !i64-vec
-    (let* ((j (fx* w 3)) (vp (i64-vec-ref state j)) (vn (i64-vec-ref state (fx+ j 1)))
-           (sw (i64-vec-ref state (fx+ j 2))) (wn (fx+ w 1))
+  ;; @opt-hot Advances active blocks 0..last by one text byte b, updating [vp, vn, score] at 1+3*w in place (param 0 -> __pwf).
+  (def- step-active ((state !i64-vec) (masks i64-vec) (words i64) (last i64) (shift i64) (b i64)
+                     (w i64) (ca i64) (ch i64) (cn i64)) -> !i64-vec
+    (let* ((j (fx+ (fx* w 3) 1)) (vp (i64-vec-ref state j)) (vn (i64-vec-ref state (fx+ j 1)))
+           (sw (i64-ref-u30 state (fx+ j 2))) (wn (fx+ w 1))
            (e (i64-vec-ref masks (fx+ (fxshl w 8) b)))
            (x (u64-or e vn)) (a (u64-and e vp))
            (p1 (u64+ a vp)) (c1 (u64-add-carry a vp))
@@ -207,43 +212,71 @@
            (ch1 (u64-add-carry hp-s hp-s)) (cn1 (u64-add-carry hn-s hn-s))
            ((s2 !i64-vec) (put s1 (fx+ j 2) (fx+ sw (fx- ch1 cn1)))))
       (if (fx= w last) s2
-        (step-active masks words last shift b wn (fxor c1 c2) ch1 cn1 s2))))
+        (step-active s2 masks words last shift b wn (fxor c1 c2) ch1 cn1))))
 
-  ;; Semiglobal multi-word collector (words >= 3) with Myers Section 5 active-block cutoff and scan-one handoff.
+  ;; @opt-hot 8-param zero-spill block-0 scan for collect-blocks writing pos+1 at state[0] and blocks 0..1 at state[1..6] (__pwf).
+  (def- scan-one-b0-go ((state !i64-vec) (text u8-vec) (masks i64-vec) (guard i64)
+                        (i i64) (vp int) (nvn int) (score i64)) -> !i64-vec
+    (if (fx= i (len text))
+      (put state 0 0)
+      (let* ((e (i64-vec-ref masks (u8-vec-ref text i)))
+             (s (u64+ (u64-and e vp) vp))
+             (nhp (u64-and nvn (u64-or s (u64-or e vp))))
+             (hn (u64-and (u64-or (u64-xor s vp) e) vp))
+             (nph (u64-or (u64-shl nhp 1) 1))
+             (nx (u64-and (u64-not e) nvn))
+             (p (u64-or (u64-shl hn 1) (u64-and nx nph)))
+             (nn (u64-or nx nph))
+             (d (fx- (fx+ score 1) (fx+ (u64-add-carry nhp nhp) (u64-add-carry hn hn))))
+             (next (fx+ i 1)))
+        (if (fx<= d guard)
+          (let* (((s1 !i64-vec) (i64-vec-set (i64-vec-set (put state 0 (fx+ next 1)) 1 (u64->i64 p)) 2 (u64->i64 (u64-not nn)))))
+            (put (put (put (put s1 3 d) 4 -1) 5 0) 6 (fx+ d 64)))
+          (scan-one-b0-go state text masks guard next p nn d)))))
+
+  ;; Resumes block-0 scan directly from state[1..3] without boxing u64 words in collect-blocks.
+  (def- scan-one-b0 ((state !i64-vec) (text u8-vec) (masks i64-vec) (guard i64) (i i64)) -> !i64-vec
+    (let ((p0 (u64-or (i64-vec-ref state 1) 0))
+          (nvn (u64-not (i64-vec-ref state 2)))
+          (s0 (i64-ref-u30 state 3)))
+      (scan-one-b0-go state text masks guard i p0 nvn s0)))
+
+  ;; @opt-hot Initializes newly activated block slot j..j+2 in state in place (param 0 state -> __pwf).
+  (def- activate-block! ((state !i64-vec) (j i64) (sc i64)) -> !i64-vec
+    (put (put (put state j -1) (fx+ j 1) 0) (fx+ j 2) sc))
+
+  ;; @opt-hot Semiglobal multi-word collector (words >= 3) with Myers Section 5 cutoff and zero-box scan-one-b0 handoff.
   (def- collect-blocks ((text u8-vec) (masks i64-vec) (words i64) (rem i64) (shift i64)
                         (budget i64) (best i64) (i i64) (last i64) (cnt i64) (state !i64-vec)
-                        (st !i64-vec) (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
+                        (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
     (if (fx= i (len text))
       (finish-hits best cnt ends costs)
       (let* ((b1 (fx- best 1))
              (guard (if (fx> b1 budget) b1 budget))
-             (last1 (shrink-last state last (fx* last 3) words rem (fxshl guard 1))))
+             (last1 (shrink-last state last (fx+ (fx* last 3) 1) words rem (fxshl guard 1))))
         (if (fx= last1 0)
-          (let* ((p0 (u64 (i64-vec-ref state 0))) (n0 (u64 (i64-vec-ref state 1))) (s0 (i64-vec-ref state 2))
-                 ((st !i64-vec) (scan-one text masks guard i p0 (u64-not n0) s0 st))
-                 (pos (i64-vec-ref st 0)))
-            (if (fx< pos 0) (finish-hits best cnt ends costs)
-              (let* ((d0 (i64-vec-ref st 1))
-                     ((state !i64-vec) (put (put (put (put (put (put state 0 (i64-vec-ref st 2))
-                                                                1 (i64-vec-ref st 3)) 2 d0) 3 -1) 4 0) 5 (fx+ d0 64))))
-                (collect-blocks text masks words rem shift budget best pos 1 cnt state st ends costs))))
-          (let* (((state !i64-vec) (step-active masks words last1 shift (u8-vec-ref text i) 0 0 0 0 state))
+          (let* (((state !i64-vec) (scan-one-b0 state text masks guard i))
+                 (pos1 (i64-ref-u30 state 0)))
+            (if (fx= pos1 0)
+              (finish-hits best cnt ends costs)
+              (collect-blocks text masks words rem shift budget best (fx- pos1 1) 1 cnt state ends costs)))
+          (let* (((state !i64-vec) (step-active state masks words last1 shift (u8-vec-ref text i) 0 0 0 0))
                  (next (fx+ i 1))
-                 (sl (i64-vec-ref state (fx+ (fx* last1 3) 2))))
+                 (sl (i64-ref-u30 state (fx+ (fx* last1 3) 3))))
             (cond
               ((fx= (fx+ last1 1) words)
                (let ((nb (if (fx< sl best) sl best)))
                  (if (fx> sl budget)
-                   (collect-blocks text masks words rem shift budget nb next last1 cnt state st ends costs)
+                   (collect-blocks text masks words rem shift budget nb next last1 cnt state ends costs)
                    (let ((lim (fx+ (len text) 1)))
-                     (collect-blocks text masks words rem shift budget nb next last1 (fx+ cnt 1) state st
+                     (collect-blocks text masks words rem shift budget nb next last1 (fx+ cnt 1) state
                        (push-i32 ends cnt lim next) (push-i32 costs cnt lim sl))))))
               ((fx<= sl guard)
-               (let* ((nxt (fx+ last1 1)) (j (fx* nxt 3)) (blen (if (fx= (fx+ nxt 1) words) rem 64))
-                      ((state !i64-vec) (put (put (put state j -1) (fx+ j 1) 0) (fx+ j 2) (fx+ sl blen))))
-                 (collect-blocks text masks words rem shift budget best next nxt cnt state st ends costs)))
+               (let* ((nxt (fx+ last1 1)) (j (fx+ (fx* nxt 3) 1)) (blen (if (fx= (fx+ nxt 1) words) rem 64))
+                      ((state !i64-vec) (activate-block! state j (fx+ sl blen))))
+                 (collect-blocks text masks words rem shift budget best next nxt cnt state ends costs)))
               (t
-               (collect-blocks text masks words rem shift budget best next last1 cnt state st ends costs))))))))
+               (collect-blocks text masks words rem shift budget best next last1 cnt state ends costs))))))))
 
   ;; Empty pattern matches every boundary 0..n with distance 0.
   (def- fill-seq ((out !i32-vec) (i i64)) -> i32-vec
@@ -267,7 +300,7 @@
                  (r/Ok (if (fx= words 1)
                          (distance-one x masks shift 0 (all-ones) 0 m)
                          (distance-blocks x masks words shift 0
-                           (init-bstate (i64-vec-make (fx* words 3) 0) 0 words m)))))))))
+                           (init-bstate (i64-vec-make (fx+ (fx* words 3) 1) 0) 0 words m)))))))))
 
   ;; Exact Wu-Manber 4-byte 10-bit hash (1 KiB L1D skip table: zero collisions on 256 DNA 4-mers!).
   (defmacro wm-h4 (w) `(fxand (fxshr (fx* ,w 2654435761) 22) 1023))
@@ -351,8 +384,8 @@
            (i64-vec-make 7 0) ends0 costs0))
         (t
          (collect-blocks x masks words (fx+ s 1) (fx- 63 s) budget m 0 (fx- words 1) cnt0
-           (init-bstate (i64-vec-make (fx* words 3) 0) 0 words m)
-           (i64-vec-make 4 0) ends0 costs0)))))
+           (init-bstate (i64-vec-make (fx+ (fx* words 3) 1) 0) 0 words m)
+           ends0 costs0)))))
 
   ;; Runs exact Myers semiglobal DP on every disjoint merged pigeonhole window; falls back to full scan if no hit <= budget.
   (def- wm-verify ((x u8-vec) (masks i64-vec) (m i64) (budget i64) (wins i32-vec) (i i64)
