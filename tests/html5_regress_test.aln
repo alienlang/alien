@@ -887,6 +887,57 @@
                  (fx= (i32-vec-len t-five) 165) (fx= (i32-vec-ref t-five 5) 5) (fx= (i32-vec-ref t-five 164) 3)
                  (fx= (i32-vec-ref t-five 162) 1) (fx= (i32-vec-len t-zero) 0) (fx= (i32-vec-len t-neg) 0))))))))
 
+;; Fragment alphabet for the decode-until-lt differential: plain runs, fast and slow named refs, numeric refs, bare
+;; and truncated ampersands, multi-byte UTF-8 and `<`.
+(def- dec-frags () -> (vec str)
+  (vec "a" "bc" "defghij" "0123456789abcdef" "&amp;" "&lt;" "&gt;" "&quot;" "&nbsp;" "&hellip;" "&mdash;"
+       "&#8217;" "&#x1F600;" "&#39;" "&eacute;" "&notin;" "&" "&am" "&#" "&#x;" "<" "</p>" " "
+       (cat (bytes-byte 195) (bytes-byte 169))
+       (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165) (bytes-byte 230) (bytes-byte 156) (bytes-byte 172))))
+
+;; Builds a deterministic LCG string of k fragments.
+(def- dec-gen ((x i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (let* ((fs (dec-frags)) (x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (dec-gen x1 (fx- k 1) (strbuf-push-str! sb (vec-ref fs (fxmod (fxshr x1 8) (vec-len fs))))))))
+
+;; True when html-decode-until-lt over s[i..n), entered at its first `&` or `<`, matches html-decode-refs up to the first `<`.
+(def- dec-diff-ok? ((s str) (i i64) (n i64)) -> bool
+  (let* ((lt0 (bytes-find-byte-in s i n 60)) (lt (if (fx< lt0 0) n lt0))
+         (am0 (bytes-find-byte-in s i lt 38)) (amp (if (fx< am0 0) lt am0)))
+    (ent-until-lt-eq? 32 s i amp n (ent/html-decode-refs s i lt nil) lt)))
+
+;; Runs the differential over seeds [seed, lim) with varying start offsets and slice ends; returns the first failing
+;; seed or -1.
+(def- dec-diff-loop ((seed i64) (lim i64)) -> i64
+  (if (fx>= seed lim) -1
+    (let* ((s (dec-gen (fx+ seed 7) (fx+ 1 (fxmod seed 23)) (strbuf-new 64)))
+           (i (fxmod seed 3)) (n (fx- (len s) (fxmod (fxshr seed 2) 5))))
+      (if (or (fx> i n) (dec-diff-ok? s i n)) (dec-diff-loop (fx+ seed 1) lim) seed))))
+
+;; Verifies the u64 SWAR decode-until-lt (one 8-byte store per scanned word) against the strbuf reference decoder at
+;; every word offset of `&`, `<`, references and slice ends, with a 32-byte pool so the grow arm runs too.
+(def- u64-ent-decode-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "decode-until-lt u64 SWAR differential vs html-decode-refs over 4,000 generated texts"
+      (lambda () -> bool (fx< (dec-diff-loop 0 4000) 0)))
+    (probe "decode-until-lt `<` and `&` at word offsets 0..17 of the scan, with references straddling words"
+      (lambda () -> bool
+        (let ((p16 "0123456789abcdef"))
+          (and (ent-until-lt-eq? 32 (cat "&amp;" p16 "<x") 0 0 30 (cat "&" p16) 21)
+               (ent-until-lt-eq? 32 (cat "&amp;" (sub p16 0 7) "<x") 0 0 30 (cat "&" (sub p16 0 7)) 12)
+               (ent-until-lt-eq? 32 (cat "&amp;" (sub p16 0 8) "<x") 0 0 30 (cat "&" (sub p16 0 8)) 13)
+               (ent-until-lt-eq? 32 (cat "&amp;" (sub p16 0 9) "&lt;" p16) 0 0 60 (cat "&" (sub p16 0 9) "<" p16) 34)
+               (ent-until-lt-eq? 32 (cat "ab&amp;" (sub p16 0 6) "&hellip;" (sub p16 0 1) "<") 0 2 40
+                                 (cat "ab&" (sub p16 0 6) (bytes-byte 226) (bytes-byte 128) (bytes-byte 166) "0") 22)))))))
+
+;; Lightweight entry for the Wasm32 compact gate in tests/run_pkg_test.aln (the full main's stack-depth bombs overflow the
+;; compact shadow stack by design): runs only the u64 entity decoder differential and word-offset probes.
+(def main-u64 () -> str !try
+  (let ((fails (reverse (u64-ent-decode-regress nil))))
+    (if (null fails) "REGRESS_U64_OK html-decode-until-lt differential and word-offset probes"
+      (error (cat "U64 DECODER REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
@@ -894,6 +945,6 @@
                              (fp-parser-regress) (ent-utf8-regress) (stream-san-regress) (swing113-review-regress)
                              (mxss-swar-boundary-regress) (swing144-review-regress)
                              (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)
-                             (slice-and-tidx-bounds-regress)))))
+                             (slice-and-tidx-bounds-regress) (u64-ent-decode-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
