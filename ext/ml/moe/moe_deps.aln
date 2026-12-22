@@ -1,0 +1,326 @@
+;;; ext/ml/moe/moe_deps.aln -- Parser-aware, linear-time transitive `(import ...)` closure walker for the AlienMoE Makefile.
+;;;
+;;; Usage: moe_deps.aln <lib-dir> <root.aln> [<root.aln> ...]
+;;;
+;;; Prints, one path per line in discovery order, every root plus every module file reachable from the roots through
+;;; `(import <module> ...)` forms. Source text goes through the compiler's own reader (`try-parse-lisp`), so `;` comments,
+;;; `"..."` strings with escapes, quoted data, and arbitrary whitespace or newlines inside a form (for example
+;;; `(import\n  some.mod)`) neither create false edges nor hide real ones. Exactly the forms the compiler honours are
+;;; scanned: top-level `(import ...)` and the direct-child `(import ...)` forms of a top-level `(module name ...)`.
+;;; An import naming a module declared inline in the same file never leaves the file.
+;;;
+;;; Import grammar, validated for EVERY import form before inline names are filtered (the compiler's own rules):
+;;; `(import <module> [:as <alias>] [:only (<name> ...)])` is a proper list; the module is a plain symbol naming 1..8 safe
+;;; dotted segments; `:as` takes exactly one plain alias symbol; `:only` takes a proper list of plain symbols; each option
+;;; appears at most once; no other option exists; and a `(module foo ...)` body never imports `foo` itself.
+;;;
+;;; Name resolution follows the loader behind `alien --lib-dir`: dots map to `/`, and `<module>.aln` is probed next to the
+;;; entry files (the current directory) before <lib-dir>, one path segment at a time with `lstat`. A candidate that is merely
+;;; ABSENT (ENOENT, ENOTDIR, or a non-directory intermediate segment) falls through to <lib-dir>; a symlinked module file, a
+;;; symlinked intermediate directory, a module path that is not a regular file (for example a directory named `dep.aln`),
+;;; or any other `lstat` failure (ELOOP, EACCES) is a hard error and NEVER falls through, so a dangling local symlink cannot
+;;; be shadowed by a lib module. The lstat-failure rule is deliberately STRICTER than `alien --check-only`, which maps a
+;;; failed `lstat` (EACCES, ELOOP) to "absent" and falls through to <lib-dir>: a build rule must never record a dependency
+;;; list for a module the walker could not actually examine, so it fails closed instead (for example an unsearchable local
+;;; `acc/` directory with a valid `<lib-dir>/acc/b.aln` fails here while the compiler accepts it). The --lib-dir root itself
+;;; is validated by `alien-run --lib-dir`, which the Makefile always passes the same value. Local hits print as `mod.aln`;
+;;; lib hits print as `<lib-dir>/mod.aln`.
+;;;
+;;; Make splits prerequisites on whitespace and treats several other bytes specially, so <lib-dir> and every root must be
+;;; non-empty and use only ASCII letters, digits, and `_ . / + @ -`; anything else (spaces, tabs, newlines, `$`, `%`, `:`,
+;;; and so on) is rejected with a diagnostic instead of ever being printed.
+;;;
+;;; Cost is O(V + E): a hash-map visited set, an explicit worklist, one parse per file, no string scans of prior output.
+;;; Fail closed: an unreadable or unparsable file, a malformed import form, an unresolvable or unsafe module path, or an unsafe
+;;; argument exits non-zero with ONE `moe_deps: <path>: ...` diagnostic line on stderr and nothing on stdout, so a build
+;;; rule can never silently lose a dependency edge.
+
+(import sh :as sh)
+(import str :as s)
+
+;; True for an ASCII letter or underscore, the first byte of a module-name segment.
+(def- seg-start-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; True for a byte allowed inside a module-name segment (letters, digits, underscore, hyphen).
+(def- seg-char-p ((c i64)) -> bool
+  (or (seg-start-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 45)))
+
+;; Validates dotted module-name bytes from index i: non-empty segments, at most 8, each starting with a letter or underscore.
+(def- name-bytes-ok ((nm str) (i i64) (n i64) (seg-len i64) (seg-cnt i64)) -> bool
+  (if (fx>= i n)
+    (and (fx> seg-len 0) (fx<= seg-cnt 8))
+    (let ((c (at nm i)))
+      (cond
+        ((fx= c 46)
+         (if (or (fx= seg-len 0) (fx>= seg-cnt 8)) nil (name-bytes-ok nm (fx+ i 1) n 0 (fx+ seg-cnt 1))))
+        ((fx= seg-len 0)
+         (if (seg-start-p c) (name-bytes-ok nm (fx+ i 1) n 1 seg-cnt) nil))
+        ((seg-char-p c) (name-bytes-ok nm (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
+        (t nil)))))
+
+;; True for a module name the loader accepts (1..64 bytes, 1..8 safe dotted segments), which also blocks path traversal.
+(def- valid-mod-name-p ((nm str)) -> bool
+  (let ((n (len nm)))
+    (and (fx> n 0) (fx<= n 64) (name-bytes-ok nm 0 n 0 1))))
+
+;; True for a byte Make accepts in a prerequisite name unescaped: an ASCII letter, digit, or one of `_ . / + @ -`.
+(def- make-safe-byte-p ((c i64)) -> bool
+  (or (seg-char-p c) (fx= c 46) (fx= c 47) (fx= c 43) (fx= c 64)))
+
+;; True when every byte of p from index i is Make-safe.
+(def- make-safe-loop ((p str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((make-safe-byte-p (at p i)) (make-safe-loop p (fx+ i 1) n)) (t nil)))
+
+;; True when path p is non-empty and holds only Make-safe bytes (no whitespace, control bytes, or Make metacharacters).
+(def- make-safe-path-p ((p str)) -> bool
+  (and (fx> (len p) 0) (make-safe-loop p 0 (len p))))
+
+;; Returns a diagnostic for the first root argument (numbered from k) that is not a Make-safe path, or "" when all pass.
+;; The offending text is never echoed: it may contain newlines.
+(def- roots-unsafe ((roots (list str)) (k i64)) -> str
+  (cond
+    ((null roots) "")
+    ((not (make-safe-path-p (car roots)))
+     (cat "root argument " (str k) ": path is empty or has whitespace, a control byte, or a byte unsafe in a Make prerequisite name"))
+    (t (roots-unsafe (cdr roots) (fx+ k 1)))))
+
+;; Returns a diagnostic when lib or any root is not a Make-safe path, else "".
+(def- args-unsafe ((lib str) (roots (list str))) -> str
+  (if (make-safe-path-p lib)
+    (roots-unsafe roots 1)
+    "lib-dir: path is empty or has whitespace, a control byte, or a byte unsafe in a Make prerequisite name"))
+
+;; Returns the exclusive end index of p once trailing `/` bytes below index e are dropped, keeping at least one byte.
+(def- slash-end ((p str) (e i64)) -> i64
+  (if (and (fx> e 1) (fx= (at p (fx- e 1)) 47)) (slash-end p (fx- e 1)) e))
+
+;; Drops trailing `/` bytes from p (keeping a lone "/") with ONE backward scan and ONE slice, so k trailing slashes cost O(k)
+;; rather than copying a shorter prefix per slash.
+(def- trim-slashes ((p str)) -> str
+  (let ((end (slash-end p (len p)))) (if (fx= end (len p)) p (sub p 0 end))))
+
+;; True when form f is a list whose head symbol, case-folded like the compiler does, equals hd.
+(def- head-p ((f any) (hd str)) -> bool
+  (and (pairp f) (symbolp (car f)) (not (null (car f))) (equal (string-downcase (str (car f))) hd)))
+
+;; Returns the module name symbol in position 1 of a declaration form as a string, or "" when it is absent or not a symbol.
+(def- decl-name ((f any)) -> str
+  (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (not (null (nth 1 f)))) (str (nth 1 f)) ""))
+
+;; Prepends the target of every direct-child `(import ...)` form in forms to acc (check-forms has already validated each form).
+(def- scan-imports ((forms any) (acc (list str))) -> (list str)
+  (cond
+    ((not (pairp forms)) acc)
+    ((head-p (car forms) "import") (scan-imports (cdr forms) (cons (decl-name (car forms)) acc)))
+    (t (scan-imports (cdr forms) acc))))
+
+;; Folds one file's top-level forms into (imports-reversed . inline-module-set): top-level imports, the direct-child imports
+;; of each top-level `(module name ...)`, and the names of those inline modules.
+(def- scan-top ((forms any) (acc (pair (list str) any))) -> (pair (list str) any)
+  (cond
+    ((not (pairp forms)) acc)
+    ((head-p (car forms) "import")
+     (scan-top (cdr forms) (cons (cons (decl-name (car forms)) (car acc)) (cdr acc))))
+    ((head-p (car forms) "module")
+     (let* ((f (car forms)) (nm (decl-name f))
+            (body (if (pairp (cdr f)) (cdr (cdr f)) nil)))
+       (scan-top (cdr forms)
+         (cons (scan-imports body (car acc)) (if (equal nm "") (cdr acc) (put (cdr acc) nm t))))))
+    (t (scan-top (cdr forms) acc))))
+
+;; Reverses imps-rev back to source order, dropping names declared as inline modules of the same file.
+(def- external-names ((imps-rev (list str)) (inl any) (acc (list str))) -> (list str)
+  (cond
+    ((null imps-rev) acc)
+    ((has inl (car imps-rev)) (external-names (cdr imps-rev) inl acc))
+    (t (external-names (cdr imps-rev) inl (cons (car imps-rev) acc)))))
+
+;; True when xs is a proper (nil-terminated) list.
+(def- proper-list-p ((xs any)) -> bool
+  (cond ((null xs) t) ((pairp xs) (proper-list-p (cdr xs))) (t nil)))
+
+;; True when x is a non-nil symbol.
+(def- sym-p ((x any)) -> bool (and (symbolp x) (not (null x))))
+
+;; True when x is a plain alias symbol: one valid, dot-free, case-folded name segment (so never a `:keyword`).
+(def- alias-ok-p ((x any)) -> bool
+  (and (sym-p x)
+       (let ((al (string-downcase (str x))))
+         (and (valid-mod-name-p al) (fx< (string-find al "." 0) 0)))))
+
+;; True when xs is a proper list whose elements are all non-nil symbols without `/` (the `:only` name list).
+(def- only-list-ok-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (sym-p (car xs)) (fx< (string-find (str (car xs)) "/" 0) 0)) (only-list-ok-p (cdr xs)))
+    (t nil)))
+
+;; Returns "" when opts matches `[:as <alias>] [:only (<name> ...)]` with each option at most once, else a reason.
+(def- opts-error ((opts any) (has-as bool) (has-only bool)) -> str
+  (cond
+    ((null opts) "")
+    ((not (sym-p (car opts))) "invalid import option, expected :as or :only")
+    (t
+     (let ((ks (string-downcase (str (car opts)))) (rest (cdr opts)))
+       (cond
+         ((equal ks ":as")
+          (cond
+            (has-as "duplicate :as option")
+            ((not (and (pairp rest) (alias-ok-p (car rest)))) "invalid :as option, expected one plain alias symbol")
+            (t (opts-error (cdr rest) t has-only))))
+         ((equal ks ":only")
+          (cond
+            (has-only "duplicate :only option")
+            ((not (and (pairp rest) (only-list-ok-p (car rest)))) "invalid :only option, expected a list of plain symbols")
+            (t (opts-error (cdr rest) has-as t))))
+         (t "unknown import option"))))))
+
+;; Returns "" when form f is a valid `(import <module> [:as <alias>] [:only (<name> ...)])`, else a one-line reason. cur is
+;; the lowercase name of the enclosing inline module ("" at top level), which an import must not name.
+(def- import-form-error ((f any) (cur str)) -> str
+  (cond
+    ((not (proper-list-p f)) "malformed (import ...) form, not a proper list")
+    ((not (and (pairp (cdr f)) (sym-p (nth 1 f)))) "malformed (import ...) form, expected (import <module-symbol> ...)")
+    ((not (valid-mod-name-p (str (nth 1 f)))) "invalid module name in (import ...)")
+    ((equal (string-downcase (str (nth 1 f))) cur) (cat "module " cur " cannot import itself"))
+    (t
+     (let ((e (opts-error (cdr (cdr f)) nil nil)))
+       (if (equal e "") "" (cat "(import " (str (nth 1 f)) " ...): " e))))))
+
+;; Returns the first reason a direct-child `(import ...)` form of a module body (enclosing module cur) is invalid, else "".
+(def- check-body ((forms any) (cur str)) -> str
+  (cond
+    ((not (pairp forms)) "")
+    ((head-p (car forms) "import")
+     (let ((e (import-form-error (car forms) cur))) (if (equal e "") (check-body (cdr forms) cur) e)))
+    (t (check-body (cdr forms) cur))))
+
+;; Returns the first reason any top-level or module-body `(import ...)` form in forms is invalid, else "". Runs over every form
+;; BEFORE inline-module names are filtered out, so an inline import is validated exactly like an external one.
+(def- check-forms ((forms any)) -> str
+  (cond
+    ((not (pairp forms)) "")
+    ((head-p (car forms) "import")
+     (let ((e (import-form-error (car forms) ""))) (if (equal e "") (check-forms (cdr forms)) e)))
+    ((head-p (car forms) "module")
+     (let* ((f (car forms))
+            (e (check-body (if (pairp (cdr f)) (cdr (cdr f)) nil) (string-downcase (decl-name f)))))
+       (if (equal e "") (check-forms (cdr forms)) e)))
+    (t (check-forms (cdr forms)))))
+
+;; Returns text up to (excluding) its first newline, so a multi-line reader message stays one diagnostic line.
+(def- first-line ((t0 str)) -> str
+  (let ((nl (string-find t0 "\n" 0))) (if (fx< nl 0) t0 (sub t0 0 nl))))
+
+;; Parses one source text and returns (error . external-import-names-in-source-order); error is "" on success.
+(def- file-imports ((path str) (txt str)) -> (pair str (list str))
+  (let ((r (try-parse-lisp txt)))
+    (if (not (eq (at r 0) 'ok))
+      (cons (cat path ": parse error: " (first-line (str (at r 1)))) nil)
+      (let ((bad (check-forms (at r 1))))
+        (if (equal bad "")
+          (let ((st (scan-top (at r 1) (cons nil (map)))))
+            (cons "" (external-names (car st) (cdr st) nil)))
+          (cons (cat path ": " bad) nil))))))
+
+;; Walks the module path segments segs under cur ("" = the current directory) with one `lstat` per segment, like the loader.
+;; Returns ('ok . file) for a regular file, ('missing . "") when a segment is absent or an intermediate one is not a directory,
+;; or ('err . one-line-reason) for a symlink anywhere on the path, a leaf that is not a regular file, or an `lstat` failure.
+(def- probe-segs ((cur str) (segs (list str))) -> (pair sym str) (!fs-ro !try)
+  (if (null segs)
+    (cons 'missing "")
+    (let* ((last-p (null (cdr segs)))
+           (seg (if last-p (cat (car segs) ".aln") (car segs)))
+           (nxt (if (equal cur "") seg (cat cur "/" seg)))
+           (r (xa-try (lambda () (sys-lstat nxt)))))
+      (cond
+        ((not (eq (at r 0) 'ok)) (cons 'err (cat nxt ": cannot lstat (permission denied, symlink loop, or I/O error)")))
+        ((null (at r 1)) (cons 'missing ""))
+        ((fx= (fxand (nth 2 (at r 1)) 61440) 40960) (cons 'err (cat nxt ": refusing symlinked module path")))
+        (last-p
+         (if (fx= (fxand (nth 2 (at r 1)) 61440) 32768)
+           (cons 'ok nxt)
+           (cons 'err (cat nxt ": module path is not a regular file"))))
+        ((not (fx= (fxand (nth 2 (at r 1)) 61440) 16384)) (cons 'missing ""))
+        (t (probe-segs nxt (cdr segs)))))))
+
+;; Resolves module nm: the current directory first, then lib. Only an ABSENT local candidate falls through to lib; a local
+;; symlink, directory, or `lstat` failure stays an error. Returns the tagged pair of probe-segs.
+(def- resolve-mod ((nm str) (lib str)) -> (pair sym str) (!fs-ro !try)
+  (let* ((segs (s/split-str nm "."))
+         (r1 (probe-segs "" segs)))
+    (if (eq (car r1) 'missing) (probe-segs lib segs) r1)))
+
+;; Marks path seen and pushes it on walk state st = #(worklist seen-set discovered-reversed); returns the new state.
+(def- push-path ((path str) (st any)) -> any
+  (vec (cons path (at st 0)) (put (at st 1) path t) (cons path (at st 2))))
+
+;; Pushes each not-yet-seen resolved import of `from` onto state st; returns (error . state), error "" on success.
+(def- enqueue ((names (list str)) (from str) (lib str) (st any)) -> (pair str any) (!fs-ro !try)
+  (if (null names)
+    (cons "" st)
+    (let ((nm (car names)))
+      (if (not (valid-mod-name-p nm))
+        (cons (cat from ": invalid module name in (import " nm " ...)") st)
+        (let ((p (resolve-mod nm lib)))
+          (cond
+            ((eq (car p) 'err) (cons (cat (cdr p) " (imported from " from ")") st))
+            ((eq (car p) 'missing)
+             (cons (cat from ": cannot resolve (import " nm " ...) in the current directory or " lib) st))
+            ((has (at st 1) (cdr p)) (enqueue (cdr names) from lib st))
+            (t (enqueue (cdr names) from lib (push-path (cdr p) st)))))))))
+
+;; Reads, parses, and expands one popped file `path`; returns (error . state) with the file already removed from the worklist.
+(def- expand-file ((path str) (lib str) (st any)) -> (pair str any) (!fs-ro !try)
+  (let ((txt (sh/read-file-or path nil))
+        (st1 (vec (cdr (at st 0)) (at st 1) (at st 2))))
+    (if (null txt)
+      (cons (cat path ": cannot read regular file") st1)
+      (let ((fi (file-imports path txt)))
+        (if (equal (car fi) "")
+          (enqueue (cdr fi) path lib st1)
+          (cons (car fi) st1))))))
+
+;; Pops files off the explicit worklist until it is empty; returns (error . paths-in-discovery-order).
+(def- walk ((lib str) (st any)) -> (pair str (list str)) (!fs-ro !try)
+  (if (null (at st 0))
+    (cons "" (reverse (at st 2)))
+    (let ((er (expand-file (car (at st 0)) lib st)))
+      (if (equal (car er) "")
+        (walk lib (cdr er))
+        (cons (car er) nil)))))
+
+;; True when path p exists and is a regular file after following symlinks; any stat failure (ELOOP, EACCES, ...) counts as no.
+(def- root-file-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat p)))))
+    (and (eq (at r 0) 'ok) (not (null (at r 1))) (fx= (fxand (nth 2 (at r 1)) 61440) 32768))))
+
+;; Seeds the walk state with each root file in argument order (duplicates collapse); fails when a root is not a regular file.
+(def- seed-roots ((roots (list str)) (st any)) -> (pair str any) (!fs-ro !try)
+  (cond
+    ((null roots) (cons "" st))
+    ((not (root-file-p (car roots))) (cons (cat (car roots) ": root is not a regular file") st))
+    ((has (at st 1) (car roots)) (seed-roots (cdr roots) st))
+    (t (seed-roots (cdr roots) (push-path (car roots) st)))))
+
+;; Computes the import closure of roots under lib; returns (error . paths). Unsafe arguments fail before any file is touched.
+(def- closure ((lib0 str) (roots (list str))) -> (pair str (list str)) (!fs-ro !try)
+  (let ((bad (args-unsafe lib0 roots)) (lib (trim-slashes lib0)))
+    (if (not (equal bad ""))
+      (cons bad nil)
+      (let ((sr (seed-roots roots (vec nil (map) nil))))
+        (if (equal (car sr) "")
+          (walk lib (vec (reverse (at (cdr sr) 0)) (at (cdr sr) 1) (at (cdr sr) 2)))
+          (cons (car sr) nil))))))
+
+;; CLI entry: moe_deps.aln <lib-dir> <root.aln> [<root.aln> ...]; prints the closure or fails closed.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let ((argv (sys-argv)))
+    (if (fx< (len argv) 3)
+      (progn (print-err "usage: moe_deps.aln <lib-dir> <root.aln> [<root.aln> ...]") 2)
+      (let ((r (closure (at argv 1) (cdr (cdr argv)))))
+        (if (equal (car r) "")
+          (progn (print (s/join-nonempty (cdr r) "\n")) 0)
+          (progn (print-err (cat "moe_deps: " (car r))) 1))))))

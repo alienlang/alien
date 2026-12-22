@@ -14,7 +14,7 @@
 #include <string.h>
 typedef int CUresult, CUdevice;
 typedef void *CUcontext, *CUlibrary, *CUkernel, *CUfunction, *CUstream;
-enum { CU_OK = 0, CU_ERR_NOT_INIT = 3, CU_ERR_CTX_DEAD = 709, MIN_DRV_VER = 12050, MAX_MODS = 8, MAX_FNS = 48, MAX_ARCH = 32, MAX_SMEM_C = 16 };
+enum { CU_OK = 0, CU_ERR_NOT_INIT = 3, CU_ERR_CTX_DEAD = 709, MIN_DRV_VER = 12050, MAX_MODS = 8, MAX_FNS = 48, MAX_ARCH = 32, MAX_SMEM_C = 64 };
 #define H100_HIDDEN __attribute__((visibility("hidden")))
 #define H100_EXPORT __attribute__((visibility("default")))
 #ifdef ALIEN_H100_BATCH1
@@ -50,7 +50,6 @@ typedef struct { unsigned long long cid; int32_t is_sm90a; uint64_t tick; } Arch
 typedef struct { CUkernel kern; CUdevice dev; uint32_t smem; } SmemSlot;
 static LibSlot g_libs[MAX_MODS]; static ArchSlot g_arch[MAX_ARCH]; static SmemSlot g_smem[MAX_SMEM_C];
 static int32_t g_n_arch = 0, g_n_smem = 0; static uint64_t g_tick = 0;
-
 static int cancel_off(void) { int o = 0; (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &o); return o; }
 static void cancel_on(int o) { int tmp = 0; (void)pthread_setcancelstate(o, &tmp); }
 static void log_err(const char *op, int32_t rc) { if (!g_quiet) fprintf(stderr, H100_TAG ": %s failed (CUresult=%d)\n", op, rc); }
@@ -162,31 +161,31 @@ static CUresult ensure_smem_optin(CUkernel kern, uint32_t smem) {
         g_smem[g_n_smem++] = (SmemSlot){.kern = kern, .dev = dev, .smem = smem};
     pthread_mutex_unlock(&g_mu); return sr;
 }
-static int32_t cu_launch_i(int64_t tok, const char *fn_name, uint32_t gx, uint32_t gy, uint32_t gz,
-                           uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem, void *stream, void *params) {
-    CtxGuard g = {0};
-    if (tok <= 0 || tok >= MAX_MODS || !fn_name || !params || !ctx_bind((CUstream)stream, &g, 1) || !f_launch || !f_lib_get_kern) { (void)ctx_leave(&g); return drv_err(g.err); }
-    CUkernel kern = NULL; CUresult grc = CU_OK;
-    pthread_mutex_lock(&g_mu);
-    LibSlot *s = &g_libs[tok];
-    if (s->lib) {
-        for (int32_t j = 0; j < s->n_fns; ++j) if (!strcmp(s->fn_names[j], fn_name)) { kern = s->kerns[j]; break; }
-        if (!kern && s->n_fns < MAX_FNS && (grc = f_lib_get_kern(&kern, s->lib, fn_name)) == CU_OK && kern) {
-            strncpy(s->fn_names[s->n_fns], fn_name, 63); s->fn_names[s->n_fns][63] = '\0'; s->kerns[s->n_fns++] = kern;
-        }
+static CUkernel lookup_kern(int64_t tok, const char *fn_name, CUresult *grc) {
+    CUkernel k = NULL; *grc = CU_OK; pthread_mutex_lock(&g_mu); LibSlot *s = &g_libs[tok];
+    for (int32_t j = 0; s->lib && j < s->n_fns; ++j) if (!strcmp(s->fn_names[j], fn_name)) { k = s->kerns[j]; break; }
+    if (s->lib && !k && s->n_fns < MAX_FNS && (*grc = f_lib_get_kern(&k, s->lib, fn_name)) == CU_OK && k) {
+        strncpy(s->fn_names[s->n_fns], fn_name, 63); s->fn_names[s->n_fns][63] = '\0'; s->kerns[s->n_fns++] = k;
     }
-    pthread_mutex_unlock(&g_mu);
-    if (!kern) { (void)ctx_leave(&g); log_err("cuLibraryGetKernel", grc ? grc : -10); return drv_err(grc); }
+    pthread_mutex_unlock(&g_mu); return k;
+}
+static int32_t cu_set_attr_i(int64_t tok, const char *fn, int32_t attr, int32_t val, void *st) {
+    CtxGuard g = {0}; CUresult grc = CU_OK, sr = 999; CUdevice dev = 0;
+    if (tok <= 0 || tok >= MAX_MODS || !fn || !ctx_bind((CUstream)st, &g, 1) || !f_lib_get_kern || !f_kern_attr || !f_ctx_dev) { (void)ctx_leave(&g); return drv_err(g.err); }
+    CUkernel kern = lookup_kern(tok, fn, &grc); if (!kern) { (void)ctx_leave(&g); log_err("cuLibraryGetKernel", grc ? grc : -10); return drv_err(grc); }
+    if ((sr = f_ctx_dev(&dev)) == CU_OK) sr = (attr == 8 && val > 0) ? ensure_smem_optin(kern, (uint32_t)val) : f_kern_attr(attr, val, kern, dev);
+    int left = ctx_leave(&g); if (sr != CU_OK) { log_err("cuKernelSetAttribute", sr); return drv_err(sr); } return left ? 0 : drv_err(g.err);
+}
+static int32_t cu_launch_i(int64_t tok, const char *fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem, void *st, void *params) {
+    CtxGuard g = {0}; CUresult grc = CU_OK;
+    if (tok <= 0 || tok >= MAX_MODS || !fn || !params || !ctx_bind((CUstream)st, &g, 1) || !f_launch || !f_lib_get_kern) { (void)ctx_leave(&g); return drv_err(g.err); }
+    CUkernel kern = lookup_kern(tok, fn, &grc); if (!kern) { (void)ctx_leave(&g); log_err("cuLibraryGetKernel", grc ? grc : -10); return drv_err(grc); }
     if (smem > 49152u) { CUresult sr = ensure_smem_optin(kern, smem); if (sr != CU_OK) { (void)ctx_leave(&g); log_err("cuKernelSetAttribute", sr); return drv_err(sr); } }
-    CUresult rc = f_launch((CUfunction)kern, gx, gy, gz, bx, by, bz, smem, (CUstream)stream, (void **)params, NULL);
-    if (rc == CU_ERR_CTX_DEAD) {
-        pthread_mutex_lock(&g_mu); purge_arch_locked(g.cid);
+    CUresult rc = f_launch((CUfunction)kern, gx, gy, gz, bx, by, bz, smem, (CUstream)st, (void **)params, NULL);
+    if (rc == CU_ERR_CTX_DEAD) { pthread_mutex_lock(&g_mu); purge_arch_locked(g.cid);
         for (int32_t i = 0; i < g_n_smem; ) if (g_smem[i].kern == kern) g_smem[i] = g_smem[--g_n_smem]; else ++i;
-        pthread_mutex_unlock(&g_mu);
-    }
-    int left = ctx_leave(&g);
-    if (rc != CU_OK) { log_err("cuLaunchKernel", rc); return drv_err(rc); }
-    return left ? 0 : drv_err(g.err);
+        pthread_mutex_unlock(&g_mu); }
+    int left = ctx_leave(&g); if (rc != CU_OK) { log_err("cuLaunchKernel", rc); return drv_err(rc); } return left ? 0 : drv_err(g.err);
 }
 static uint64_t cu_alloc_async_i(uint64_t bytes, void *stream) {
     CtxGuard g = {0}; uint64_t dptr = 0;
@@ -235,6 +234,7 @@ H100_HIDDEN int32_t h100_cu_check_sm90a(void *st) { H100_WRAP(int32_t, cu_check_
 H100_HIDDEN int64_t h100_cu_pin_mod(int32_t m, const char *p, void *st) { H100_WRAP(int64_t, cu_pin_mod_i(m, p, st)); }
 H100_HIDDEN int32_t h100_cu_unpin_mod(int64_t tok) { (void)tok; return 0; }
 H100_HIDDEN int32_t h100_cu_launch(int64_t t, const char *fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz, uint32_t sm, void *st, void *pp) { H100_WRAP(int32_t, cu_launch_i(t, fn, gx, gy, gz, bx, by, bz, sm, st, pp)); }
+H100_HIDDEN int32_t h100_cu_set_attr(int64_t t, const char *fn, int32_t a, int32_t v, void *st) { H100_WRAP(int32_t, cu_set_attr_i(t, fn, a, v, st)); }
 H100_HIDDEN uint64_t h100_cu_alloc_async(uint64_t b, void *st) { H100_WRAP(uint64_t, cu_alloc_async_i(b, st)); }
 H100_HIDDEN int32_t h100_cu_free_async(uint64_t d, void *st, int64_t tok) { (void)tok; H100_WRAP(int32_t, cu_free_async_i(d, st)); }
 H100_HIDDEN int32_t h100_cu_memset_d8_async(uint64_t d, uint32_t v, uint64_t n, void *st) { H100_WRAP(int32_t, cu_memset_d8_i(d, v, n, st)); }

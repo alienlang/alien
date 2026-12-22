@@ -1,0 +1,61 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/moe/emit_moe_ptx.aln -- Build-time CLI emitting & statically verifying AlienMoE PTX 7.4/8.5 modules.
+
+(import moe_ptx_all :as mptx)
+(import sh :as sh)
+(import str :as s)
+
+;; Atomically publishes data to out-path via a sibling temp file, refusing symlink targets.
+(def- write-atomic-safe! ((out-path str) (data str)) -> i64 (!io !fs !fs-ro)
+  (if (sh/symlink-p out-path)
+    (progn (print (cat "FAIL: refusing to write through symlink: " out-path)) 1)
+    (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
+           (tmp (cat out-path ".tmp." tok)))
+      (cond
+        ((not (write-file tmp data))
+         (progn (sys-unlink tmp) (print (cat "FAIL: temp write failed: " tmp)) 1))
+        ((sh/symlink-p out-path)
+         (progn (sys-unlink tmp) (print (cat "FAIL: refusing to rename over symlink: " out-path)) 1))
+        ((sys-rename tmp out-path) 0)
+        (t
+         (progn (sys-unlink tmp) (print (cat "FAIL: atomic rename failed: " out-path)) 1))))))
+
+;; Emits and verifies one named AlienMoE PTX module, optionally writing it safely to out-path when non-empty.
+(def- emit-one ((mode str) (out str)) -> i64 (!io !fs !fs-ro)
+  (let* ((ptx (cond
+                ((equal mode "core") (mptx/moe-core-ptx-str))
+                ((equal mode "sm80_bf16") (mptx/moe-sm80-bf16-ptx-str))
+                ((equal mode "sm80_quant") (mptx/moe-sm80-quant-ptx-str))
+                ((equal mode "sm90_hopper") (mptx/moe-sm90-hopper-ptx-str))
+                (t "")))
+         (is90 (equal mode "sm90_hopper")))
+    (if (fx= (len ptx) 0)
+      (progn (print (cat "FAIL: unknown or empty mode: " mode)) 1)
+      (let ((vr (if is90 (mptx/verify-moe-sm90-ptx ptx) (mptx/verify-moe-sm80-ptx ptx))))
+        (if (not (eq (car vr) 'ok))
+          (progn (print (cat "FAIL verify " mode ": " (str (cdr vr)))) 1)
+          (let ((wr (if (fx> (len out) 0) (write-atomic-safe! out ptx) 0)))
+            (if (not (fx= wr 0))
+              wr
+              (progn
+                (print (cat "VERIFIED " mode " (" (str (len ptx)) " B)"
+                            (if (fx> (len out) 0) (cat " -> " out) "")))
+                0))))))))
+
+;; CLI entry: emit_moe_ptx.aln (--verify-all | (core|sm80_bf16|sm80_quant|sm90_hopper) <out-path>).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let ((args (sys-argv)))
+    (cond
+      ((and (fx>= (len args) 2) (equal (at args 1) "--verify-all"))
+       (let* ((r1 (emit-one "core" ""))
+              (r2 (if (fx= r1 0) (emit-one "sm80_bf16" "") r1))
+              (r3 (if (fx= r2 0) (emit-one "sm80_quant" "") r2))
+              (r4 (if (fx= r3 0) (emit-one "sm90_hopper" "") r3)))
+         (if (fx= r4 0)
+           (progn (print "PASS: all 62 AlienMoE kernels (53 sm_80 + 9 sm_90a) verified (zero local-mem, 0 ISA/O2 errors)") 0)
+           r4)))
+      ((fx>= (len args) 3)
+       (emit-one (at args 1) (at args 2)))
+      (t
+       (print "usage: emit_moe_ptx.aln (--verify-all | (core|sm80_bf16|sm80_quant|sm90_hopper) <out-path>)")
+       1))))

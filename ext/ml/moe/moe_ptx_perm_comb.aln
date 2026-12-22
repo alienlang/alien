@@ -1,0 +1,366 @@
+;;; ext/ml/moe/moe_ptx_perm_comb.aln -- Pure-Alien (--caps none) GIR -> PTX emitters for Permute, Combine, Split-K & W4T Pack.
+;;;
+;;; Emits 6 sm_80/sm_90a zero-spill kernels via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local):
+;;;   1. amoe_permute_prefill_kernel    2. amoe_permute_m40_kernel
+;;;   3. amoe_combine_bf16_kernel       4. amoe_splitk_reduce_swiglu_kernel
+;;;   5. amoe_splitk_reduce_down_kernel 6. amoe_pack_w4_kernel
+
+(module moe_ptx_perm_comb
+  (import ptx_emit_cabi :as p)
+  (import moe_ptx_common :as c)
+  (export k-permute-prefill k-permute-m40 k-combine-bf16
+          k-splitk-reduce-swiglu k-splitk-reduce-down k-pack-w4)
+
+  ;; Kernel 13: amoe_permute_prefill_kernel (padded BF16 or FP8 + s_x permute, zeroing padding rows).
+  (def k-permute-prefill () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_permute_prefill_kernel"
+      (list (p/cparam-ptr "x_bf16") (p/cparam-ptr "inv_padded_tok") (p/cparam-ptr "padded_offsets")
+            (p/cparam-ptr "x_perm") (p/cparam-ptr "s_x")
+            (p/cparam-scalar "E" 's32) (p/cparam-scalar "D" 's32)
+            (p/cparam-scalar "is_w8a8" 's32) (p/cparam-scalar "block_128" 's32))
+      256 nil nil
+      (list
+        (p/c-let "total_p" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "padded_offsets") (c/shl64 (c/s32->u64 (c/vs32 "E")) (c/u64i 2)))))
+        (p/c-let "warp_id" 's32 (c/u32->s32 (c/shr32 (c/add32 (c/mul32 (p/c-coord 'bid-x) (p/c-coord 'bdim-x)) (p/c-coord 'tid-x)) (c/u32i 5))))
+        (p/c-let "lane" 's32 (c/u32->s32 (c/and32 (p/c-coord 'tid-x) (c/u32i 31))))
+        (p/c-let "stride" 's32 (c/u32->s32 (c/shr32 (c/mul32 (p/c-coord 'gdim-x) (p/c-coord 'bdim-x)) (c/u32i 5))))
+        (p/c-let "s_cols" 's32 (p/c-select 's32 (p/c-cmp 'ne 's32 (c/vs32 "block_128") (c/s32i 0))
+                                           (c/shrs32 (c/vs32 "D") (c/s32i 7)) (c/s32i 1)))
+        (p/c-let "n4" 's32 (c/shrs32 (c/vs32 "D") (c/s32i 3)))
+        (p/c-let "v0" 'u32 (c/u32i 0)) (p/c-let "v1" 'u32 (c/u32i 0))
+        (p/c-let "v2" 'u32 (c/u32i 0)) (p/c-let "v3" 'u32 (c/u32i 0))
+        (p/c-for "p_row" 's32 (c/vs32 "warp_id") (c/vs32 "total_p") (c/vs32 "stride")
+          (list
+            (p/c-let "tok" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "inv_padded_tok") (c/shl64 (c/s32->u64 (c/vs32 "p_row")) (c/u64i 2)))))
+            (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "is_w8a8") (c/s32i 0))
+              (list
+                (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "tok") (c/s32i 0))
+                  (list
+                    (p/c-let "dst_r" 'u64 (c/row-ptr-u64 (c/vu64 "x_perm") (c/vs32 "p_row") (c/vs32 "D") (c/s32i 0) 2))
+                    (p/c-let "src_r" 'u64 (c/row-ptr-u64 (c/vu64 "x_bf16") (c/vs32 "tok") (c/vs32 "D") (c/s32i 0) 2))
+                    (p/c-for "i" 's32 (c/vs32 "lane") (c/vs32 "n4") (c/s32i 32)
+                      (list
+                        (p/c-let "bo" 'u64 (c/shl64 (c/s32->u64 (c/vs32 "i")) (c/u64i 4)))
+                        (p/c-ldv 'global 'u32 4 (list "v0" "v1" "v2" "v3") (c/add64 (c/vu64 "src_r") (c/vu64 "bo")))
+                        (p/c-stv 'global 'u32 4 (c/add64 (c/vu64 "dst_r") (c/vu64 "bo"))
+                                 (list (c/vu32 "v0") (c/vu32 "v1") (c/vu32 "v2") (c/vu32 "v3"))))))
+                  nil))
+              (list
+                (p/c-let "dst8" 'u64 (c/row-ptr-u64 (c/vu64 "x_perm") (c/vs32 "p_row") (c/vs32 "D") (c/s32i 0) 1))
+                (p/c-let "ds" 'u64 (c/row-ptr-u64 (c/vu64 "s_x") (c/vs32 "p_row") (c/vs32 "s_cols") (c/s32i 0) 4))
+                (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "tok") (c/s32i 0))
+                  (c/emit-quant-row-fp8
+                    (c/row-ptr-u64 (c/vu64 "x_bf16") (c/vs32 "tok") (c/vs32 "D") (c/s32i 0) 2)
+                    (c/vs32 "D") (c/vu64 "dst8") (c/vu64 "ds") (c/vs32 "block_128") (c/vs32 "lane"))
+                  (list
+                    (p/c-for "i0" 's32 (c/vs32 "lane") (c/vs32 "D") (c/s32i 32)
+                      (list (p/c-st 'global 'u8 (c/add64 (c/vu64 "dst8") (c/s32->u64 (c/vs32 "i0"))) (c/u8i 0))))
+                    (p/c-for "i1" 's32 (c/vs32 "lane") (c/vs32 "s_cols") (c/s32i 32)
+                      (list (p/c-st 'global 'f32 (c/add64 (c/vu64 "ds") (c/shl64 (c/s32->u64 (c/vs32 "i1")) (c/u64i 2))) (c/f32f 1.0)))))))))))))
+
+  ;; Kernel 14: amoe_permute_m40_kernel (1 CTA / 128 th per token, 1-read-K-write v4.u32).
+  (def k-permute-m40 () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_permute_m40_kernel"
+      (list (p/cparam-ptr "x_bf16") (p/cparam-ptr "topk_w") (p/cparam-ptr "slot_map")
+            (p/cparam-ptr "out_x_perm") (p/cparam-ptr "out_w_perm")
+            (p/cparam-scalar "B" 's32) (p/cparam-scalar "K" 's32) (p/cparam-scalar "D" 's32))
+      128 nil
+      (list (p/csmem-static "s_slots" 4 64))
+      (list
+        (p/c-let "t" 's32 (c/u32->s32 (p/c-coord 'bid-x)))
+        (p/c-let "tid" 's32 (c/u32->s32 (p/c-coord 'tid-x)))
+        (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "t") (c/vs32 "B")) (list (p/c-return)) nil)
+        (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "tid") (c/vs32 "K"))
+          (list
+            (p/c-let "idx" 's32 (c/adds32 (c/muls32 (c/vs32 "t") (c/vs32 "K")) (c/vs32 "tid")))
+            (p/c-let "sl" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "slot_map") (c/shl64 (c/s32->u64 (c/vs32 "idx")) (c/u64i 2)))))
+            (p/c-st 'shared 's32 (c/smem-off "s_slots" (c/shl32 (c/s32->u32 (c/vs32 "tid")) (c/u32i 2))) (c/vs32 "sl"))
+            (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "sl") (c/s32i 0))
+              (list (p/c-st 'global 'f32 (c/add64 (c/vu64 "out_w_perm") (c/shl64 (c/s32->u64 (c/vs32 "sl")) (c/u64i 2)))
+                            (p/c-ld 'f32 'global (c/add64 (c/vu64 "topk_w") (c/shl64 (c/s32->u64 (c/vs32 "idx")) (c/u64i 2))))))
+              nil))
+          nil)
+        (p/c-sync 0)
+        (p/c-let "n4" 's32 (c/shrs32 (c/vs32 "D") (c/s32i 3)))
+        (p/c-let "src_r" 'u64 (c/row-ptr-u64 (c/vu64 "x_bf16") (c/vs32 "t") (c/vs32 "D") (c/s32i 0) 2))
+        (p/c-let "v0" 'u32 (c/u32i 0)) (p/c-let "v1" 'u32 (c/u32i 0))
+        (p/c-let "v2" 'u32 (c/u32i 0)) (p/c-let "v3" 'u32 (c/u32i 0))
+        (p/c-for "i" 's32 (c/vs32 "tid") (c/vs32 "n4") (c/s32i 128)
+          (list
+            (p/c-let "bo" 'u64 (c/shl64 (c/s32->u64 (c/vs32 "i")) (c/u64i 4)))
+            (p/c-ldv 'global 'u32 4 (list "v0" "v1" "v2" "v3") (c/add64 (c/vu64 "src_r") (c/vu64 "bo")))
+            (p/c-for "k" 's32 (c/s32i 0) (c/vs32 "K") (c/s32i 1)
+              (list
+                (p/c-let "slk" 's32 (p/c-ld 's32 'shared (c/smem-off "s_slots" (c/shl32 (c/s32->u32 (c/vs32 "k")) (c/u32i 2)))))
+                (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "slk") (c/s32i 0))
+                  (list
+                    (p/c-let "dr" 'u64 (c/row-ptr-u64 (c/vu64 "out_x_perm") (c/vs32 "slk") (c/vs32 "D") (c/s32i 0) 2))
+                    (p/c-stv 'global 'u32 4 (c/add64 (c/vu64 "dr") (c/vu64 "bo"))
+                             (list (c/vu32 "v0") (c/vu32 "v1") (c/vu32 "v2") (c/vu32 "v3"))))
+                  nil))))))))
+
+  ;; Accumulates 4 packed bf16x2 u32 words (w0..w3) scaled by wk into reg-array acc[0..7].
+  (def- emit-comb-acc-scaled ((w-names (list str)) (j i64) (wk-e any)) -> (list any)
+    (if (null w-names) nil
+      (let ((wn (car w-names)) (i0 (fx* j 2)) (i1 (fx+ (fx* j 2) 1)))
+        (cons
+          (p/c-ra-set "acc" 'f32 i0 (c/addf (p/c-ra-get 'f32 "acc" i0) (c/mulf wk-e (p/c-bf16x2-lo-f32 (c/vu32 wn)))))
+          (cons
+            (p/c-ra-set "acc" 'f32 i1 (c/addf (p/c-ra-get 'f32 "acc" i1) (c/mulf wk-e (p/c-bf16x2-hi-f32 (c/vu32 wn)))))
+            (emit-comb-acc-scaled (cdr w-names) (fx+ j 1) wk-e))))))
+
+  ;; Adds 4 packed bf16x2 u32 words (shared expert output) into reg-array acc[0..7].
+  (def- emit-comb-acc-shared ((w-names (list str)) (j i64)) -> (list any)
+    (if (null w-names) nil
+      (let ((wn (car w-names)) (i0 (fx* j 2)) (i1 (fx+ (fx* j 2) 1)))
+        (cons
+          (p/c-ra-set "acc" 'f32 i0 (c/addf (p/c-ra-get 'f32 "acc" i0) (p/c-bf16x2-lo-f32 (c/vu32 wn))))
+          (cons
+            (p/c-ra-set "acc" 'f32 i1 (c/addf (p/c-ra-get 'f32 "acc" i1) (p/c-bf16x2-hi-f32 (c/vu32 wn))))
+            (emit-comb-acc-shared (cdr w-names) (fx+ j 1)))))))
+
+  ;; Kernel 15: amoe_combine_bf16_kernel (deterministic k=0..K-1 ascending gather + shared-last + NaN poison on fault).
+  (def k-combine-bf16 () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_combine_bf16_kernel"
+      (list (p/cparam-ptr "y_perm") (p/cparam-ptr "slot_map") (p/cparam-ptr "topk_w")
+            (p/cparam-ptr "shared_out") (p/cparam-ptr "y_out")
+            (p/cparam-scalar "B" 's32) (p/cparam-scalar "K" 's32) (p/cparam-scalar "D" 's32))
+      256 nil
+      (list (p/csmem-static "s_loc" 4 64) (p/csmem-static "w_loc" 4 64) (p/csmem-static "s_fault" 4 4))
+      (list
+        (p/c-let "t" 's32 (c/u32->s32 (p/c-coord 'bid-x)))
+        (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "t") (c/vs32 "B")) (list (p/c-return)) nil)
+        (p/c-let "tid" 's32 (c/u32->s32 (p/c-coord 'tid-x)))
+        (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i 0))
+          (list
+            (p/c-let "flt" 's32 (c/s32i 0))
+            (p/c-for "k" 's32 (c/s32i 0) (c/vs32 "K") (c/s32i 1)
+              (list
+                (p/c-let "idx" 's32 (c/adds32 (c/muls32 (c/vs32 "t") (c/vs32 "K")) (c/vs32 "k")))
+                (p/c-let "sl" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "slot_map") (c/shl64 (c/s32->u64 (c/vs32 "idx")) (c/u64i 2)))))
+                (p/c-let "wv" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "topk_w") (c/shl64 (c/s32->u64 (c/vs32 "idx")) (c/u64i 2)))))
+                (p/c-st 'shared 's32 (c/smem-off "s_loc" (c/shl32 (c/s32->u32 (c/vs32 "k")) (c/u32i 2))) (c/vs32 "sl"))
+                (p/c-st 'shared 'f32 (c/smem-off "w_loc" (c/shl32 (c/s32->u32 (c/vs32 "k")) (c/u32i 2))) (c/vf32 "wv"))
+                (p/c-if (p/c-cmp 'lt 's32 (c/vs32 "sl") (c/s32i 0)) (list (p/c-set "flt" 's32 (c/s32i 1))) nil)))
+            (p/c-st 'shared 's32 (c/smem-off "s_fault" (c/u32i 0)) (c/vs32 "flt")))
+          nil)
+        (p/c-sync 0)
+        (p/c-let "fault" 's32 (p/c-ld 's32 'shared (c/smem-off "s_fault" (c/u32i 0))))
+        (p/c-let "dst" 'u64 (c/row-ptr-u64 (c/vu64 "y_out") (c/vs32 "t") (c/vs32 "D") (c/s32i 0) 2))
+        (p/c-let "sh_p" 'u64 (p/c-select 'u64 (p/c-cmp 'ne 'u64 (c/vu64 "shared_out") (c/u64i 0))
+                                         (c/row-ptr-u64 (c/vu64 "shared_out") (c/vs32 "t") (c/vs32 "D") (c/s32i 0) 2) (c/u64i 0)))
+        (p/c-let "n4" 's32 (c/shrs32 (c/vs32 "D") (c/s32i 3)))
+        (p/c-let "bd" 's32 (c/u32->s32 (p/c-coord 'bdim-x)))
+        (p/c-reg-array "acc" 'f32 8)
+        (p/c-let "w0" 'u32 (c/u32i 0)) (p/c-let "w1" 'u32 (c/u32i 0))
+        (p/c-let "w2" 'u32 (c/u32i 0)) (p/c-let "w3" 'u32 (c/u32i 0))
+        (p/c-for "i" 's32 (c/vs32 "tid") (c/vs32 "n4") (c/vs32 "bd")
+          (list
+            (p/c-let "bo" 'u64 (c/shl64 (c/s32->u64 (c/vs32 "i")) (c/u64i 4)))
+            (p/c-if (p/c-cmp 'ne 's32 (c/vs32 "fault") (c/s32i 0))
+              (list (p/c-stv 'global 'u32 4 (c/add64 (c/vu64 "dst") (c/vu64 "bo"))
+                             (list (c/u32i 2143322048) (c/u32i 2143322048) (c/u32i 2143322048) (c/u32i 2143322048))))
+              (list
+                (p/c-ra-set "acc" 'f32 0 (c/f32f 0.0)) (p/c-ra-set "acc" 'f32 1 (c/f32f 0.0))
+                (p/c-ra-set "acc" 'f32 2 (c/f32f 0.0)) (p/c-ra-set "acc" 'f32 3 (c/f32f 0.0))
+                (p/c-ra-set "acc" 'f32 4 (c/f32f 0.0)) (p/c-ra-set "acc" 'f32 5 (c/f32f 0.0))
+                (p/c-ra-set "acc" 'f32 6 (c/f32f 0.0)) (p/c-ra-set "acc" 'f32 7 (c/f32f 0.0))
+                (p/c-for "kk" 's32 (c/s32i 0) (c/vs32 "K") (c/s32i 1)
+                  (c/cat-ss
+                    (list
+                      (list
+                        (p/c-let "slk" 's32 (p/c-ld 's32 'shared (c/smem-off "s_loc" (c/shl32 (c/s32->u32 (c/vs32 "kk")) (c/u32i 2)))))
+                        (p/c-let "wk" 'f32 (p/c-ld 'f32 'shared (c/smem-off "w_loc" (c/shl32 (c/s32->u32 (c/vs32 "kk")) (c/u32i 2)))))
+                        (p/c-let "yr" 'u64 (c/add64 (c/row-ptr-u64 (c/vu64 "y_perm") (c/vs32 "slk") (c/vs32 "D") (c/s32i 0) 2) (c/vu64 "bo")))
+                        (p/c-ldv 'global 'u32 4 (list "w0" "w1" "w2" "w3") (c/vu64 "yr")))
+                      (emit-comb-acc-scaled (list "w0" "w1" "w2" "w3") 0 (c/vf32 "wk")))))
+                (p/c-if (p/c-cmp 'ne 'u64 (c/vu64 "sh_p") (c/u64i 0))
+                  (c/cat-ss
+                    (list
+                      (list (p/c-ldv 'global 'u32 4 (list "w0" "w1" "w2" "w3") (c/add64 (c/vu64 "sh_p") (c/vu64 "bo"))))
+                      (emit-comb-acc-shared (list "w0" "w1" "w2" "w3") 0)))
+                  nil)
+                (p/c-stv 'global 'u32 4 (c/add64 (c/vu64 "dst") (c/vu64 "bo"))
+                         (list (p/c-pack-bf16x2 (p/c-ra-get 'f32 "acc" 0) (p/c-ra-get 'f32 "acc" 1))
+                               (p/c-pack-bf16x2 (p/c-ra-get 'f32 "acc" 2) (p/c-ra-get 'f32 "acc" 3))
+                               (p/c-pack-bf16x2 (p/c-ra-get 'f32 "acc" 4) (p/c-ra-get 'f32 "acc" 5))
+                               (p/c-pack-bf16x2 (p/c-ra-get 'f32 "acc" 6) (p/c-ra-get 'f32 "acc" 7)))))))))))
+
+  ;; Kernel 16: amoe_splitk_reduce_swiglu_kernel (ascending k_slice reduce + SwiGLU + block-128 FP8 quant).
+  (def k-splitk-reduce-swiglu () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_splitk_reduce_swiglu_kernel"
+      (list (p/cparam-ptr "split_k_scratch") (p/cparam-ptr "s_x_tok") (p/cparam-ptr "s_gu")
+            (p/cparam-ptr "counts") (p/cparam-ptr "offsets") (p/cparam-ptr "padded_offsets")
+            (p/cparam-ptr "tile_offsets") (p/cparam-ptr "tile_map") (p/cparam-ptr "inv_padded_tok")
+            (p/cparam-ptr "inter_bf16") (p/cparam-ptr "inter_fp8") (p/cparam-ptr "s_inter")
+            (p/cparam-scalar "E" 's32) (p/cparam-scalar "I" 's32) (p/cparam-scalar "TM" 's32)
+            (p/cparam-scalar "split_k" 's32) (p/cparam-scalar "M_slots" 's32)
+            (p/cparam-scalar "dtype" 's32) (p/cparam-scalar "fp8_scale_mode" 's32))
+      128 nil
+      (list (p/csmem-static "s_max" 4 16))
+      (c/cat-ss
+        (list
+          (list
+            (p/c-let "total_tiles" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "tile_offsets") (c/shl64 (c/s32->u64 (c/vs32 "E")) (c/u64i 2)))))
+            (p/c-let "n_blk" 's32 (c/u32->s32 (p/c-coord 'bid-x)))
+            (p/c-let "g_row" 's32 (c/u32->s32 (p/c-coord 'bid-y)))
+            (p/c-let "tid" 's32 (c/u32->s32 (p/c-coord 'tid-x)))
+            (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "g_row") (c/muls32 (c/vs32 "total_tiles") (c/vs32 "TM"))) (list (p/c-return)) nil)
+            (p/c-let "m_tile" 's32 (c/divs32 (c/vs32 "g_row") (c/vs32 "TM")))
+            (p/c-let "local_r" 's32 (c/rems32 (c/vs32 "g_row") (c/vs32 "TM")))
+            (p/c-let "entry" 'u64 (p/c-ld 'u64 'global (c/add64 (c/vu64 "tile_map") (c/shl64 (c/s32->u64 (c/vs32 "m_tile")) (c/u64i 3)))))
+            (p/c-let "e" 's32 (c/u64->s32 (c/shr64 (c/vu64 "entry") (c/u64i 32))))
+            (p/c-let "r" 's32 (c/adds32 (c/muls32 (c/u64->s32 (c/and64 (c/vu64 "entry") (c/u64i 4294967295))) (c/vs32 "TM")) (c/vs32 "local_r")))
+            (p/c-let "p_row" 's32 (c/adds32 (p/c-ld 's32 'global (c/add64 (c/vu64 "padded_offsets") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2)))) (c/vs32 "r")))
+            (p/c-let "cnt_e" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "counts") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2)))))
+            (p/c-let "n" 's32 (c/adds32 (c/shls32 (c/vs32 "n_blk") (c/s32i 7)) (c/vs32 "tid")))
+            (p/c-let "is_w8a8" 'bool (p/c-cmp 'eq 's32 (c/vs32 "dtype") (c/s32i (c/AMOE_DTYPE_FP8_E4M3))))
+            (p/c-let "is_fp8" 'bool (p/c-binop 'bool 'bit-or (c/vp "is_w8a8") (p/c-cmp 'eq 's32 (c/vs32 "dtype") (c/s32i (c/AMOE_DTYPE_FP8_W8A16)))))
+            (p/c-let "is_pc" 'bool (p/c-binop 'bool 'bit-and (c/vp "is_fp8") (p/c-cmp 'eq 's32 (c/vs32 "fp8_scale_mode") (c/s32i (c/AMOE_FP8_SCALE_PER_CHANNEL)))))
+            (p/c-let "is_b128" 'bool (p/c-binop 'bool 'bit-and (c/vp "is_w8a8") (p/c-cmp 'eq 's32 (c/vs32 "fp8_scale_mode") (c/s32i (c/AMOE_FP8_SCALE_BLOCK_128)))))
+            (p/c-if (p/c-cmp 'ge 's32 (c/vs32 "r") (c/vs32 "cnt_e"))
+              (list
+                (p/c-if (c/vp "is_b128")
+                  (list
+                    (p/c-st 'global 'u8 (c/row-ptr-u64 (c/vu64 "inter_fp8") (c/vs32 "p_row") (c/vs32 "I") (c/vs32 "n") 1) (c/u8i 0))
+                    (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i 0))
+                      (list (p/c-st 'global 'f32 (c/row-ptr-u64 (c/vu64 "s_inter") (c/vs32 "p_row") (c/shrs32 (c/vs32 "I") (c/s32i 7)) (c/vs32 "n_blk") 4) (c/f32f 1.0)))
+                      nil))
+                  nil)
+                (p/c-return))
+              nil)
+            (p/c-let "slot" 'u64 (c/s32->u64 (c/adds32 (p/c-ld 's32 'global (c/add64 (c/vu64 "offsets") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2)))) (c/vs32 "r"))))
+            (p/c-let "g" 'f32 (c/f32f 0.0)) (p/c-let "u" 'f32 (c/f32f 0.0))
+            (p/c-let "two_i" 'u64 (c/shl64 (c/s32->u64 (c/vs32 "I")) (c/u64i 1)))
+            (p/c-for "s" 's32 (c/s32i 0) (c/vs32 "split_k") (c/s32i 1)
+              (list
+                (p/c-let "row_idx" 'u64 (c/add64 (c/mul64 (c/s32->u64 (c/vs32 "s")) (c/s32->u64 (c/vs32 "M_slots"))) (c/vu64 "slot")))
+                (p/c-let "row_p" 'u64 (c/add64 (c/vu64 "split_k_scratch") (c/shl64 (c/mul64 (c/vu64 "row_idx") (c/vu64 "two_i")) (c/u64i 2))))
+                (p/c-set "g" 'f32 (c/addf (c/vf32 "g") (p/c-ld 'f32 'global (c/add64 (c/vu64 "row_p") (c/shl64 (c/s32->u64 (c/vs32 "n")) (c/u64i 2))))))
+                (p/c-set "u" 'f32 (c/addf (c/vf32 "u") (p/c-ld 'f32 'global (c/add64 (c/vu64 "row_p") (c/shl64 (c/s32->u64 (c/adds32 (c/vs32 "I") (c/vs32 "n"))) (c/u64i 2))))))))
+            (p/c-if (c/vp "is_pc")
+              (list
+                (p/c-let "sa" 'f32 (c/f32f 1.0))
+                (p/c-if (c/vp "is_w8a8")
+                  (list
+                    (p/c-let "itok" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "inv_padded_tok") (c/shl64 (c/s32->u64 (c/vs32 "p_row")) (c/u64i 2)))))
+                    (p/c-set "sa" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "s_x_tok") (c/shl64 (c/s32->u64 (c/vs32 "itok")) (c/u64i 2))))))
+                  nil)
+                (p/c-let "sg_base" 'u64 (c/add64 (c/vu64 "s_gu") (c/shl64 (c/mul64 (c/s32->u64 (c/vs32 "e")) (c/vu64 "two_i")) (c/u64i 2))))
+                (p/c-set "g" 'f32 (c/mulf (c/vf32 "g") (c/mulf (c/vf32 "sa") (p/c-ld 'f32 'global (c/add64 (c/vu64 "sg_base") (c/shl64 (c/s32->u64 (c/vs32 "n")) (c/u64i 2)))))))
+                (p/c-set "u" 'f32 (c/mulf (c/vf32 "u") (c/mulf (c/vf32 "sa") (p/c-ld 'f32 'global (c/add64 (c/vu64 "sg_base") (c/shl64 (c/s32->u64 (c/adds32 (c/vs32 "I") (c/vs32 "n"))) (c/u64i 2))))))))
+              nil)
+            (p/c-let "sw" 'f32 (c/f32f 0.0)))
+          (c/emit-swiglu "sw" (c/vf32 "g") (c/vf32 "u"))
+          (list
+            (p/c-if (c/vp "is_b128")
+              (c/cat-ss
+                (list
+                  (list (p/c-let "wmax" 'f32 (c/absf (c/vf32 "sw"))))
+                  (c/emit-warp-amax-nan "wmax")
+                  (list
+                    (p/c-if (p/c-cmp 'eq 'u32 (c/and32 (c/s32->u32 (c/vs32 "tid")) (c/u32i 31)) (c/u32i 0))
+                      (list (p/c-st 'shared 'f32 (c/smem-off "s_max" (c/shl32 (c/shr32 (c/s32->u32 (c/vs32 "tid")) (c/u32i 5)) (c/u32i 2))) (c/vf32 "wmax")))
+                      nil)
+                    (p/c-sync 0)
+                    (p/c-let "m01" 'f32 (c/f32f 0.0)) (p/c-let "m23" 'f32 (c/f32f 0.0)) (p/c-let "bmax" 'f32 (c/f32f 0.0)))
+                  (c/emit-amax-reduce "m01" (p/c-ld 'f32 'shared (c/smem-off "s_max" (c/u32i 0))) (p/c-ld 'f32 'shared (c/smem-off "s_max" (c/u32i 4))))
+                  (c/emit-amax-reduce "m23" (p/c-ld 'f32 'shared (c/smem-off "s_max" (c/u32i 8))) (p/c-ld 'f32 'shared (c/smem-off "s_max" (c/u32i 12))))
+                  (c/emit-amax-reduce "bmax" (c/vf32 "m01") (c/vf32 "m23"))
+                  (list (p/c-let "sc" 'f32 (c/f32f 1.0)))
+                  (c/emit-compute-fp8-scale "sc" (c/vf32 "bmax"))
+                  (list
+                    (p/c-let "bad" 'bool (p/c-cmp 'gt 'u32 (c/and32 (c/f32->u32 (c/vf32 "sc")) (c/u32i 2147483647)) (c/u32i 2139095040)))
+                    (p/c-if (p/c-cmp 'eq 's32 (c/vs32 "tid") (c/s32i 0))
+                      (list (p/c-st 'global 'f32 (c/row-ptr-u64 (c/vu64 "s_inter") (c/vs32 "p_row") (c/shrs32 (c/vs32 "I") (c/s32i 7)) (c/vs32 "n_blk") 4) (c/vf32 "sc")))
+                      nil)
+                    (p/c-let "q8" 'u32 (c/u32i 127))
+                    (p/c-if (c/vp "bad") nil (c/emit-f32-to-e4m3-sw "q8" (c/divf (c/vf32 "sw") (c/vf32 "sc"))))
+                    (p/c-st 'global 'u8 (c/row-ptr-u64 (c/vu64 "inter_fp8") (c/vs32 "p_row") (c/vs32 "I") (c/vs32 "n") 1) (p/c-cast 'u8 'u32 (c/vu32 "q8"))))))
+              (list
+                (p/c-st 'global 'u16 (c/row-ptr-u64 (c/vu64 "inter_bf16") (c/vs32 "p_row") (c/vs32 "I") (c/vs32 "n") 2)
+                        (p/c-f32-to-bf16 (c/vf32 "sw"))))))))))
+
+  ;; Kernel 17: amoe_splitk_reduce_down_kernel (ascending k_slice reduce for Down projection).
+  (def k-splitk-reduce-down () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_splitk_reduce_down_kernel"
+      (list (p/cparam-ptr "split_k_scratch") (p/cparam-ptr "s_inter") (p/cparam-ptr "s_down")
+            (p/cparam-ptr "offsets") (p/cparam-ptr "padded_offsets") (p/cparam-ptr "slot_exp")
+            (p/cparam-ptr "y_perm")
+            (p/cparam-scalar "E" 's32) (p/cparam-scalar "D" 's32) (p/cparam-scalar "split_k" 's32)
+            (p/cparam-scalar "M_slots" 's32) (p/cparam-scalar "dtype" 's32) (p/cparam-scalar "fp8_scale_mode" 's32))
+      128 nil nil
+      (list
+        (p/c-let "slot" 's32 (c/u32->s32 (p/c-coord 'bid-y)))
+        (p/c-let "d" 's32 (c/adds32 (c/shls32 (c/u32->s32 (p/c-coord 'bid-x)) (c/s32i 7)) (c/u32->s32 (p/c-coord 'tid-x))))
+        (p/c-let "tot_m" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "offsets") (c/shl64 (c/s32->u64 (c/vs32 "E")) (c/u64i 2)))))
+        (p/c-if (p/c-binop 'bool 'bit-or (p/c-cmp 'ge 's32 (c/vs32 "slot") (c/vs32 "tot_m"))
+                          (p/c-cmp 'ge 's32 (c/vs32 "d") (c/vs32 "D")))
+          (list (p/c-return)) nil)
+        (p/c-let "acc" 'f32 (c/f32f 0.0))
+        (p/c-for "s" 's32 (c/s32i 0) (c/vs32 "split_k") (c/s32i 1)
+          (list
+            (p/c-let "ridx" 'u64 (c/add64 (c/mul64 (c/s32->u64 (c/vs32 "s")) (c/s32->u64 (c/vs32 "M_slots"))) (c/s32->u64 (c/vs32 "slot"))))
+            (p/c-let "rp" 'u64 (c/add64 (c/vu64 "split_k_scratch") (c/shl64 (c/add64 (c/mul64 (c/vu64 "ridx") (c/s32->u64 (c/vs32 "D"))) (c/s32->u64 (c/vs32 "d"))) (c/u64i 2))))
+            (p/c-set "acc" 'f32 (c/addf (c/vf32 "acc") (p/c-ld 'f32 'global (c/vu64 "rp"))))))
+        (p/c-let "is_w8a8" 'bool (p/c-cmp 'eq 's32 (c/vs32 "dtype") (c/s32i (c/AMOE_DTYPE_FP8_E4M3))))
+        (p/c-let "is_fp8" 'bool (p/c-binop 'bool 'bit-or (c/vp "is_w8a8") (p/c-cmp 'eq 's32 (c/vs32 "dtype") (c/s32i (c/AMOE_DTYPE_FP8_W8A16)))))
+        (p/c-let "is_pc" 'bool (p/c-binop 'bool 'bit-and (c/vp "is_fp8") (p/c-cmp 'eq 's32 (c/vs32 "fp8_scale_mode") (c/s32i (c/AMOE_FP8_SCALE_PER_CHANNEL)))))
+        (p/c-if (c/vp "is_pc")
+          (list
+            (p/c-let "e" 's32 (p/c-ld 's32 'global (c/add64 (c/vu64 "slot_exp") (c/shl64 (c/s32->u64 (c/vs32 "slot")) (c/u64i 2)))))
+            (p/c-let "r" 's32 (c/subs32 (c/vs32 "slot") (p/c-ld 's32 'global (c/add64 (c/vu64 "offsets") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2))))))
+            (p/c-let "p_row" 's32 (c/adds32 (p/c-ld 's32 'global (c/add64 (c/vu64 "padded_offsets") (c/shl64 (c/s32->u64 (c/vs32 "e")) (c/u64i 2)))) (c/vs32 "r")))
+            (p/c-let "sa" 'f32 (c/f32f 1.0))
+            (p/c-if (c/vp "is_w8a8")
+              (list (p/c-set "sa" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "s_inter") (c/shl64 (c/s32->u64 (c/vs32 "p_row")) (c/u64i 2))))))
+              nil)
+            (p/c-let "sd" 'f32 (p/c-ld 'f32 'global (c/row-ptr-u64 (c/vu64 "s_down") (c/vs32 "e") (c/vs32 "D") (c/vs32 "d") 4)))
+            (p/c-set "acc" 'f32 (c/mulf (c/vf32 "acc") (c/mulf (c/vf32 "sa") (c/vf32 "sd")))))
+          nil)
+        (p/c-st 'global 'u16 (c/row-ptr-u64 (c/vu64 "y_perm") (c/vs32 "slot") (c/vs32 "D") (c/vs32 "d") 2)
+                (p/c-f32-to-bf16 (c/vf32 "acc"))))))
+
+  ;; Kernel 18: amoe_pack_w4_kernel (repacks raw row-major INT4 + scales -> W4T even/odd nibble words + group-major scales).
+  (def k-pack-w4 () -> p/CabiKernel
+    (p/make-cabikernel
+      "amoe_pack_w4_kernel"
+      (list (p/cparam-ptr "raw_int4") (p/cparam-ptr "raw_scales")
+            (p/cparam-ptr "out_w4t") (p/cparam-ptr "out_scales")
+            (p/cparam-scalar "E" 's32) (p/cparam-scalar "N" 's32) (p/cparam-scalar "K" 's32))
+      256 nil nil
+      (list
+        (p/c-let "num_g" 'u64 (c/s32->u64 (c/shrs32 (c/vs32 "K") (c/s32i 7))))
+        (p/c-let "tot" 'u64 (c/mul64 (c/mul64 (c/s32->u64 (c/vs32 "E")) (c/s32->u64 (c/vs32 "N"))) (c/vu64 "num_g")))
+        (p/c-let "idx" 'u64 (c/add64 (c/mul64 (c/u32->u64 (p/c-coord 'bid-x)) (c/u32->u64 (p/c-coord 'bdim-x)))
+                                     (c/u32->u64 (p/c-coord 'tid-x))))
+        (p/c-if (p/c-cmp 'ge 'u64 (c/vu64 "idx") (c/vu64 "tot")) (list (p/c-return)) nil)
+        (p/c-let "g" 'u64 (p/c-binop 'u64 'rem (c/vu64 "idx") (c/vu64 "num_g")))
+        (p/c-let "en" 'u64 (p/c-binop 'u64 'div (c/vu64 "idx") (c/vu64 "num_g")))
+        (p/c-let "n64" 'u64 (c/s32->u64 (c/vs32 "N")))
+        (p/c-let "n" 'u64 (p/c-binop 'u64 'rem (c/vu64 "en") (c/vu64 "n64")))
+        (p/c-let "e" 'u64 (p/c-binop 'u64 'div (c/vu64 "en") (c/vu64 "n64")))
+        (p/c-let "sc_in" 'f32 (p/c-ld 'f32 'global (c/add64 (c/vu64 "raw_scales") (c/shl64 (c/add64 (c/mul64 (c/vu64 "en") (c/vu64 "num_g")) (c/vu64 "g")) (c/u64i 2)))))
+        (p/c-let "sc_oi" 'u64 (c/add64 (c/mul64 (c/add64 (c/mul64 (c/vu64 "e") (c/vu64 "num_g")) (c/vu64 "g")) (c/vu64 "n64")) (c/vu64 "n")))
+        (p/c-st 'global 'f32 (c/add64 (c/vu64 "out_scales") (c/shl64 (c/vu64 "sc_oi") (c/u64i 2))) (c/vf32 "sc_in"))
+        (p/c-let "k_half" 'u64 (c/s32->u64 (c/shrs32 (c/vs32 "K") (c/s32i 1))))
+        (p/c-let "goff" 'u64 (c/add64 (c/mul64 (c/vu64 "en") (c/vu64 "k_half")) (c/shl64 (c/vu64 "g") (c/u64i 6))))
+        (p/c-let "src" 'u64 (c/add64 (c/vu64 "raw_int4") (c/vu64 "goff")))
+        (p/c-let "dst" 'u64 (c/add64 (c/vu64 "out_w4t") (c/vu64 "goff")))
+        (p/c-for "w" 'u32 (c/u32i 0) (c/u32i 16) (c/u32i 1)
+          (list
+            (p/c-let "b4" 'u64 (c/shl64 (c/u32->u64 (c/vu32 "w")) (c/u64i 2)))
+            (p/c-let "b0" 'u32 (p/c-cast 'u32 'u8 (p/c-ld 'u8 'global (c/add64 (c/vu64 "src") (c/vu64 "b4")))))
+            (p/c-let "b1" 'u32 (p/c-cast 'u32 'u8 (p/c-ld 'u8 'global (c/add64 (c/vu64 "src") (c/add64 (c/vu64 "b4") (c/u64i 1))))))
+            (p/c-let "b2" 'u32 (p/c-cast 'u32 'u8 (p/c-ld 'u8 'global (c/add64 (c/vu64 "src") (c/add64 (c/vu64 "b4") (c/u64i 2))))))
+            (p/c-let "b3" 'u32 (p/c-cast 'u32 'u8 (p/c-ld 'u8 'global (c/add64 (c/vu64 "src") (c/add64 (c/vu64 "b4") (c/u64i 3))))))
+            (p/c-let "ev" 'u32 (c/or32 (c/or32 (c/and32 (c/vu32 "b0") (c/u32i 15)) (c/shl32 (c/and32 (c/vu32 "b1") (c/u32i 15)) (c/u32i 4)))
+                                       (c/or32 (c/shl32 (c/and32 (c/vu32 "b2") (c/u32i 15)) (c/u32i 8)) (c/shl32 (c/and32 (c/vu32 "b3") (c/u32i 15)) (c/u32i 12)))))
+            (p/c-let "od" 'u32 (c/or32 (c/or32 (c/shr32 (c/vu32 "b0") (c/u32i 4)) (c/shl32 (c/shr32 (c/vu32 "b1") (c/u32i 4)) (c/u32i 4)))
+                                       (c/or32 (c/shl32 (c/shr32 (c/vu32 "b2") (c/u32i 4)) (c/u32i 8)) (c/shl32 (c/shr32 (c/vu32 "b3") (c/u32i 4)) (c/u32i 12)))))
+            (p/c-st 'global 'u32 (c/add64 (c/vu64 "dst") (c/vu64 "b4")) (c/or32 (c/vu32 "ev") (c/shl32 (c/vu32 "od") (c/u32i 16))))))))))

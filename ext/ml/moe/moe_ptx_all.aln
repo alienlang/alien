@@ -1,0 +1,63 @@
+;;; ext/ml/moe/moe_ptx_all.aln -- Pure-Alien (--caps none) 4-module MoE PTX bundle (53 sm_80 + 9 sm_90a = 62 kernels).
+;;;
+;;; Zero raw PTX strings, zero .local, zero bra.uni. Bundles:
+;;;   1. core        (18 sm_80 kernels: quant, router, aux_loss, 7x dispatch, permute, combine, splitk, pack_w4)
+;;;   2. sm80_bf16   (14 sm_80 kernels: shared BF16/TC, B=1 GEMV, TM=16 & Prefill64 BF16 Grouped-GEMM)
+;;;   3. sm80_quant  (21 sm_80 kernels: 12x Quantized Gate+Up + 9x Quantized Down across W4A16/FP8-W8A16/FP8-W8A8)
+;;;   4. sm90_hopper ( 9 sm_90a kernels: 3x BF16 + 6x FP8 E4M3 Hopper TMA+WGMMA Prefill64)
+
+(module moe_ptx_all
+  (import ptx_emit_cabi :as p)
+  (import moe_ptx_common :as c)
+  (import moe_ptx_router :as rt)
+  (import moe_ptx_dispatch :as dp)
+  (import moe_ptx_perm_comb :as pc)
+  (import moe_ptx_sm80_bf16 :as bf)
+  (import moe_ptx_sm80_gemv_shared :as gs)
+  (import moe_ptx_sm80_quant :as q)
+  (import moe_ptx_sm90 :as m90)
+  (export moe-core-ptx-str moe-sm80-bf16-ptx-str moe-sm80-quant-ptx-str moe-sm90-hopper-ptx-str
+          verify-moe-sm80-ptx verify-moe-sm90-ptx)
+
+  ;; Unwraps an (ok . str) PTX emission result, returning "" on error so callers fail closed.
+  (def- unwrap-ptx ((r (pair sym any))) -> str
+    (if (and (eq (car r) 'ok) (stringp (cdr r))) (cdr r) ""))
+
+  ;; Emits Module 1 (core, 18 sm_80 kernels): quant, router, aux_loss, dispatch, permute/combine, splitk, pack_w4.
+  (def moe-core-ptx-str () -> str
+    (unwrap-ptx
+      (p/emit-cabi-module-ver 'sm_80 "7.4"
+        (list (c/k-quant-dense-bf16-to-fp8) (c/k-quant-fp8-per-token)
+              (rt/k-router-topk) (rt/k-aux-loss-part) (rt/k-aux-loss-finalize)
+              (dp/k-dispatch-c1) (dp/k-dispatch-s1-hist) (dp/k-dispatch-s2a-scan)
+              (dp/k-dispatch-s2b-merge) (dp/k-dispatch-s2c-offsets) (dp/k-dispatch-s2d-tilemap) (dp/k-dispatch-s3-rank)
+              (pc/k-permute-prefill) (pc/k-permute-m40) (pc/k-combine-bf16)
+              (pc/k-splitk-reduce-swiglu) (pc/k-splitk-reduce-down) (pc/k-pack-w4)))))
+
+  ;; Emits Module 2 (sm80_bf16, 14 sm_80 kernels): shared BF16/TC, B=1 GEMV, TM=16 & Prefill64 BF16.
+  (def moe-sm80-bf16-ptx-str () -> str
+    (unwrap-ptx
+      (p/emit-cabi-module-ver 'sm_80 "7.4"
+        (list (bf/k-shared-bf16-gu) (bf/k-shared-bf16-dn)
+              (bf/k-sm80-bf16-gu-tm16 nil) (bf/k-sm80-bf16-gu-tm16 t)
+              (bf/k-sm80-bf16-dn-tm16 nil) (bf/k-sm80-bf16-dn-tm16 t)
+              (bf/k-sm80-bf16-gu-prefill64) (bf/k-sm80-bf16-dn-prefill64)
+              (gs/k-sm80-gemv-b1-gu) (gs/k-sm80-gemv-b1-dn)
+              (gs/k-shared-gu-tc 16) (gs/k-shared-gu-tc 64)
+              (gs/k-shared-dn-tc 16) (gs/k-shared-dn-tc 64)))))
+
+  ;; Emits Module 3 (sm80_quant, 21 sm_80 kernels): 12x Quantized Gate+Up + 9x Quantized Down.
+  (def moe-sm80-quant-ptx-str () -> str
+    (unwrap-ptx (p/emit-cabi-module-ver 'sm_80 "7.4" (q/sm80-quant-kernels))))
+
+  ;; Emits Module 4 (sm90_hopper, 9 sm_90a kernels): 3x BF16 + 6x FP8 E4M3 Hopper TMA+WGMMA Prefill64.
+  (def moe-sm90-hopper-ptx-str () -> str
+    (unwrap-ptx (m90/emit-sm90-moe-module)))
+
+  ;; Statically verifies an sm_80 C-ABI MoE PTX module via ptx_emit_cabi_verify + Oracle 2 + ISA + ptx_parse.
+  (def verify-moe-sm80-ptx ((ptx str)) -> (pair sym any)
+    (p/verify-cabi-ptx ptx))
+
+  ;; Statically verifies the sm_90a Hopper TMA+WGMMA MoE PTX module via Oracle 2 Hopper + ISA + ptx_parse.
+  (def verify-moe-sm90-ptx ((ptx str)) -> (pair sym any)
+    (m90/verify-sm90-moe-ptx ptx)))
