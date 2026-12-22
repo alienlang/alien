@@ -8,6 +8,7 @@
 ;;; 52,000 deterministic mutated calls checking 0 raises, 0 NaNs/Infs in any Ok payload, and bounded memory.
 
 (import result :as res)
+(import ml.math_pure :as mp)
 (import wavelet_filters :as wf)
 (import wavelet_dwt :as wd)
 (import wavelet_2d :as w2)
@@ -593,6 +594,145 @@
               (equal (f64->bits (f64-vec-ref im 1)) 4584847098443421087)))))))
 
 
+;; Fills 3-tone mixed cos+sin signal across low (317), mid (2713), and high (6733) prime bins into dst[i..n).
+(def- fill-tri-tone ((dst !f64-vec) (i i64) (n i64) (w1 f64) (w2 f64) (w3 f64)) -> f64-vec
+  (if (fx>= i n) dst
+    (let* ((fi (f64 i))
+           (v (f64+ (f64* 0.8 (mp/sin (f64* w1 fi)))
+                    (f64+ (f64+ (mp/cos (f64* w2 fi)) (f64* 0.6 (mp/sin (f64* w2 fi))))
+                          (f64- (f64* 0.9 (mp/cos (f64* w3 fi))) (f64* 0.5 (mp/sin (f64* w3 fi))))))))
+      (fill-tri-tone (f64-vec-set dst i v) (fx+ i 1) n w1 w2 w3))))
+
+;; Evaluates analytical Morlet daughter frequency weight psi_hat(a * w) for omega0 = 6.0.
+(def- morlet-psi-hat ((a f64) (w f64)) -> f64
+  (let* ((aw (f64* a w)) (du (f64- aw 6.0)) (adm (mp/exp -18.0)))
+    (f64* (f64* 1.8827925275534299 (f64sqrt a))
+          (f64- (mp/exp (f64* -0.5 (f64* du du))) (f64* adm (mp/exp (f64* -0.5 (f64* aw aw))))))))
+
+;; Evaluates exact analytical Morlet CWT (re . im) of the 3-tone signal at scale a and time index ti.
+(def- tri-tone-oracle ((a f64) (ti i64) (w1 f64) (w2 f64) (w3 f64)) -> (pair f64 f64)
+  (let* ((ft (f64 ti))
+         (p1 (f64* 0.5 (morlet-psi-hat a w1))) (p2 (f64* 0.5 (morlet-psi-hat a w2))) (p3 (f64* 0.5 (morlet-psi-hat a w3)))
+         (c1 (mp/cos (f64* w1 ft))) (s1 (mp/sin (f64* w1 ft)))
+         (c2 (mp/cos (f64* w2 ft))) (s2 (mp/sin (f64* w2 ft)))
+         (c3 (mp/cos (f64* w3 ft))) (s3 (mp/sin (f64* w3 ft)))
+         (re (f64+ (f64* p1 (f64* 0.8 s1))
+                   (f64+ (f64* p2 (f64+ c2 (f64* 0.6 s2)))
+                         (f64* p3 (f64- (f64* 0.9 c3) (f64* 0.5 s3))))))
+         (im (f64+ (f64* p1 (f64* -0.8 c1))
+                   (f64+ (f64* p2 (f64- s2 (f64* 0.6 c2)))
+                         (f64* p3 (f64+ (f64* 0.9 s3) (f64* 0.5 c3)))))))
+    (cons re im)))
+
+;; Verifies analytical complex Morlet CWT response on 3-tone signal at indices [0, 37, 4097] across all scales.
+(def- check-tri-oracle-scales ((re f64-vec) (im f64-vec) (sc f64-vec) (s i64) (ns i64) (n i64)
+                               (w1 f64) (w2 f64) (w3 f64)) -> bool
+  (if (fx>= s ns) t
+    (let* ((a (f64-vec-ref sc s)) (row (fx* s n))
+           (o0 (tri-tone-oracle a 0 w1 w2 w3))
+           (o1 (tri-tone-oracle a 37 w1 w2 w3))
+           (o2 (tri-tone-oracle a 4097 w1 w2 w3))
+           (ok0 (and (f64< (f64-abs (f64- (f64-vec-ref re row) (car o0))) 1.0e-9)
+                     (f64< (f64-abs (f64- (f64-vec-ref im row) (cdr o0))) 1.0e-9)))
+           (ok1 (and (f64< (f64-abs (f64- (f64-vec-ref re (fx+ row 37)) (car o1))) 1.0e-9)
+                     (f64< (f64-abs (f64- (f64-vec-ref im (fx+ row 37)) (cdr o1))) 1.0e-9)))
+           (ok2 (and (f64< (f64-abs (f64- (f64-vec-ref re (fx+ row 4097)) (car o2))) 1.0e-9)
+                     (f64< (f64-abs (f64- (f64-vec-ref im (fx+ row 4097)) (cdr o2))) 1.0e-9))))
+      (and ok0 ok1 ok2 (check-tri-oracle-scales re im sc (fx+ s 1) ns n w1 w2 w3)))))
+
+;; Absolute value helper for f64 oracle tolerances.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Compares two f64-vecs lane-by-lane by exact IEEE-754 bit pattern (rejects +0.0 vs -0.0).
+(def- f64-vec-bits-eq-loop ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+     (f64-vec-bits-eq-loop a b (fx+ i 1) n))
+    (t nil)))
+
+;; Length-checked raw IEEE-754 bitwise equality over two f64-vecs.
+(def- f64-vec-bits-eq? ((a f64-vec) (b f64-vec)) -> bool
+  (let ((n (f64-vec-len a)))
+    (and (fx= n (f64-vec-len b)) (f64-vec-bits-eq-loop a b 0 n))))
+
+;; Verifies m=16384 fused ph=2 twiddle+tr2 strip, tiled ph=8/ph=10 passes, analytical 3-tone Morlet oracle,
+;; bit-exact serial vs parallel parity across ns=10, ns=16 serpentine, padded m != n, and empty-band FFT overflow error.
+(def- check-cwt-4s-16k-phases () -> bool
+  (let* ((n 16384)
+         (dw (f64/ 6.283185307179586 (f64 n)))
+         (w1 (f64* 317.0 dw)) (w2 (f64* 2713.0 dw)) (w3 (f64* 6733.0 dw))
+         (sig (fill-tri-tone (f64-vec-make n 0.0) 0 n w1 w2 w3))
+         (sc10 (f64-vec-from-list (list 1.5 2.0 3.0 5.0 8.0 14.0 24.0 48.0 96.0 180.0)))
+         (sc16 (f64-vec-from-list (list 1.5 2.0 2.5 3.5 5.0 7.0 10.0 14.0 20.0 28.0 40.0 56.0 80.0 110.0 150.0 200.0)))
+         (sc8 (f64-vec-from-list (list 2.0 3.5 6.0 11.0 20.0 38.0 72.0 140.0)))
+         (npad 10000)
+         (spad (f64-vec-set (f64-vec-set (f64-vec-make npad 0.0) 13 1.5) 7777 -0.85))
+         (ok10
+          (match (w2/cwt-morlet sig sc10 6.0)
+            ((res/Err _) nil)
+            ((res/Ok scwt)
+             (match (w2/cwt-morlet-par sig sc10 6.0)
+               ((res/Err _) nil)
+               ((res/Ok pcwt)
+                (and (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))
+                     (check-tri-oracle-scales (w2/cwtcomplex-re scwt) (w2/cwtcomplex-im scwt) sc10 0 10 n w1 w2 w3)))))))
+         (ok16
+          (match (w2/cwt-morlet sig sc16 6.0)
+            ((res/Err _) nil)
+            ((res/Ok scwt)
+             (match (w2/cwt-morlet-par sig sc16 6.0)
+               ((res/Err _) nil)
+               ((res/Ok pcwt)
+                (and (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))
+                     (check-tri-oracle-scales (w2/cwtcomplex-re scwt) (w2/cwtcomplex-im scwt) sc16 0 16 n w1 w2 w3)))))))
+         (okpad
+          (match (w2/cwt-morlet spad sc8 6.0)
+            ((res/Err _) nil)
+            ((res/Ok scwt)
+             (match (w2/cwt-morlet-par spad sc8 6.0)
+               ((res/Err _) nil)
+               ((res/Ok pcwt)
+                (and (fx= (f64-vec-len (w2/cwtcomplex-re scwt)) (fx* 8 npad))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+                     (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))
+                     (wf/wavelet-vec-finite? (w2/cwtcomplex-re scwt))
+                     (wf/wavelet-vec-finite? (w2/cwtcomplex-im scwt))))))))
+         (okovf
+          (let ((big (f64-vec-make n 1.0e308))
+                (sc1 (f64-vec-from-list (list (f64/ 25.0 19.0)))))
+            (and
+              (match (w2/cwt-morlet big sc1 1.0e9)
+                ((res/Err msg) (equal msg "fft: numerical overflow"))
+                ((res/Ok _) nil))
+              (match (w2/cwt-morlet-par big sc1 1.0e9)
+                ((res/Err msg) (equal msg "fft: numerical overflow"))
+                ((res/Ok _) nil))))))
+    (and ok10 ok16 okpad okovf)))
+
+;; Generates ns log-spaced scales starting at a0 with multiplier ratio^i for padded nb=16 parity tests.
+(def- mk-scales ((dst !f64-vec) (i i64) (ns i64) (v f64) (r f64)) -> f64-vec
+  (if (fx>= i ns) dst (mk-scales (f64-vec-set dst i v) (fx+ i 1) ns (f64* v r) r)))
+
+;; Verifies bitwise serial vs parallel parity at m=32768, ns=32 with padded input n=24577 < m (nb=16 + serpentine).
+(def- check-cwt-nb16-padded-serpentine () -> bool
+  (let* ((n 24577)
+         (sig (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make n 0.0) 13 1.25) 12000 -0.75) 24576 0.5))
+         (sc32 (mk-scales (f64-vec-make 32 0.0) 0 32 2.0 1.14)))
+    (match (w2/cwt-morlet sig sc32 6.0)
+      ((res/Err _) nil)
+      ((res/Ok scwt)
+       (match (w2/cwt-morlet-par sig sc32 6.0)
+         ((res/Err _) nil)
+         ((res/Ok pcwt)
+          (and (fx= (f64-vec-len (w2/cwtcomplex-re scwt)) (fx* 32 n))
+               (f64-vec-bits-eq? (w2/cwtcomplex-re scwt) (w2/cwtcomplex-re pcwt))
+               (f64-vec-bits-eq? (w2/cwtcomplex-im scwt) (w2/cwtcomplex-im pcwt))
+               (wf/wavelet-vec-finite? (w2/cwtcomplex-re scwt))
+               (wf/wavelet-vec-finite? (w2/cwtcomplex-im scwt)))))))))
+
 ;; Full hostile + wide-int + 56,000-trial fuzz entry point (--strict-types --caps none).
 (def main () -> str
   (assert! (check-wide-ints) "wide ints")
@@ -604,6 +744,8 @@
   (assert! (check-cwt-peak-and-mad-overflow) "cwt peak and mad overflow")
   (assert! (check-cwt-4s-nyquist-tr2) "cwt 4s nyquist and tr2")
   (assert! (check-cwt-4s-par-parity) "cwt 4s m=4096 serial/parallel parity")
+  (assert! (check-cwt-4s-16k-phases) "cwt 4s m=16384 ph2/ph8/ph10 oracle and parity")
+  (assert! (check-cwt-nb16-padded-serpentine) "cwt nb=16 m=32768 ns=32 padded n=24577 serpentine parity")
   (assert! (check-next-pow2-wrap) "next-pow2 61-bit saturation")
   (assert! (check-cwt-helper-guards) "cwt helper div0 and oob guards")
   (assert! (check-cwt-4s-mul-add-pin) "cwt 4s mul-add twiddle bit pin")
@@ -620,6 +762,8 @@
   (assert! (check-cwt-r4-stack-safe) "cwt r4 stack safe")
   (assert! (check-cwt-peak-and-mad-overflow) "cwt peak and mad overflow")
   (assert! (check-cwt-4s-nyquist-tr2) "cwt 4s nyquist and tr2")
+  (assert! (check-cwt-4s-16k-phases) "cwt 4s m=16384 ph2/ph8/ph10 oracle and parity")
+  (assert! (check-cwt-nb16-padded-serpentine) "cwt nb=16 m=32768 ns=32 padded n=24577 serpentine parity")
   (assert! (check-next-pow2-wrap) "next-pow2 61-bit saturation")
   (assert! (check-cwt-helper-guards) "cwt helper div0 and oob guards")
   (assert! (check-cwt-4s-mul-add-pin) "cwt 4s mul-add twiddle bit pin")
