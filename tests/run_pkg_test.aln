@@ -8371,6 +8371,7 @@
               "--opt-notes-fn" "sparse_direct/sn-run-ancs" "--opt-notes-fn" "sparse_direct/sn-anc-contig"
               "--opt-notes-fn" "sparse_direct/sn-anc-contig-w1" "--opt-notes-fn" "sparse_direct/sn-anc-rows-w1"
               "--opt-notes-fn" "sparse_direct/sn-anc-rows-wn"
+              "--opt-notes-fn" "sparse_direct/sn-leaf-find-d" "--opt-notes-fn" "sparse_direct/sn-leaf-fill1"
               "--lib-dir" "lib" "--file" "lib/sparse_direct.aln")
         nil nil)
       (run-marker-check repo-dir "sparse_direct_sym hot AMD/symbolic kernels -O2 --opt-notes --fail-on-opt-fallback"
@@ -8382,8 +8383,13 @@
               "--opt-notes-fn" "sparse_direct_sym/counts-col-go" "--opt-notes-fn" "sparse_direct_sym/post-dfs"
               "--opt-notes-fn" "sparse_direct_sym/sym-canon-scan" "--opt-notes-fn" "sparse_direct_sym/copy-ap-check-sparse"
               "--opt-notes-fn" "sparse_direct_sym/amd-extract-p0" "--opt-notes-fn" "sparse_direct_sym/amd-extract-p1"
-              "--opt-notes-fn" "sparse_direct_sym/li-reach-st"
+              "--opt-notes-fn" "sparse_direct_sym/li-reach-st" "--opt-notes-fn" "sparse_direct_sym/li-copy-self"
               "--lib-dir" "lib" "--file" "lib/sparse_direct_sym.aln")
+        nil nil)
+      (run-marker-check repo-dir "sparse_core poisson-fill -O2 --opt-notes --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+              "--opt-notes-fn" "sparse_core/poisson-fill"
+              "--lib-dir" "lib" "--file" "lib/sparse_core.aln")
         nil nil)
       (run-modes repo-dir alien "sparse_direct oracles --strict-types --caps none" "tests/sparse_direct_test.aln"
         (list "--strict-types" "--caps" "none") oracle-marker (all-modes))
