@@ -1,0 +1,295 @@
+;;; lib/game/site_gen_hdr.aln -- Pure (--caps none) generator for the AlienGames HDR showcase pages
+;;; (build/games-site/{plasma_rift,titan_defense,hyperion_3d}/index.html) from one shared template
+;;; plus per-game hunks (strict CSP, PWA tags, AGMP live drawer, Ghost Racing, livec worker handshake).
+
+(module game.site_gen_hdr
+  (export gen-plasma-rift-html gen-titan-defense-html gen-hyperion-3d-html)
+
+  ;; Emit shared AlienGames HDR showcase page section 1/1 splicing per-game hunks from v.
+  (def- hdr-part1 ((v (vec str))) -> str
+    (cat (at v 0)
+         "<html lang=\"en\">\n"
+         "<head>\n"
+         "  <meta charset=\"utf-8\" />\n"
+         "  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover\" />\n"
+         (at v 1)
+         "  <link rel=\"stylesheet\" href=\"../assets/alien_game_ui.css\" />\n"
+         "</head>\n"
+         "<body>\n"
+         "  <div class=\"ag-shell\">\n"
+         (at v 2)
+         "    </section>\n"
+         (at v 3)
+         "  </div>\n"
+         "  <script type=\"module\">\n"
+         (at v 4)
+         "    import { AlienAudioRtEngine } from '../assets/game_audio.mjs';\n"
+         "    import { AlienGameStore } from '../assets/game_store.mjs';\n"
+         "    const $ = (id) => document.getElementById(id);\n"
+         "    const PRESETS = {\n"
+         (at v 5)
+         "    };\n"
+         (at v 6)
+         "    let mutWorker = null, mutReady = false, mutInitPromise = null, mutActive = false, mutBusy = false, mutReqId = 0, mutEpoch = 0, latestCompileId = 0, pendingAgov = null;\n"
+         (at v 7)
+         "\n"
+         "    async function ensureAudioRt() {\n"
+         "      audio.unlock(); if (audioLoaded || audio.muted) return; audioLoaded = true;\n"
+         "      try { const r = await fetch('../assets/adsp_game_sfx.unshared.wasm'); if (r.ok) await audio.loadWasm(new Uint8Array(await r.arrayBuffer())); } catch (_) {}\n"
+         "    }\n"
+         "    const toV = (e) => { const r = canvas.getBoundingClientRect(); return [((e.clientX - r.left) / Math.max(1, r.width)) * 360, ((e.clientY - r.top) / Math.max(1, r.height)) * 640]; };\n"
+         "    canvas.addEventListener('pointerdown', (e) => { ensureAudioRt(); [ptrX, ptrY] = toV(e); ptrDown = true; });\n"
+         (at v 8)
+         "    window.addEventListener('pointerup', () => { ptrDown = false; }); window.addEventListener('pointercancel', () => { ptrDown = false; });\n"
+         (at v 9)
+         "    for (const b of agmpDrawer.querySelectorAll('[data-preset]')) b.addEventListener('click', () => { agmpCode.value = PRESETS[b.dataset.preset]; compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message || e}`; }); });\n"
+         "\n"
+         "    function dropWorker(w, tag, msg) {\n"
+         "      if (mutWorker !== w) return;\n"
+         "      w.terminate(); mutWorker = null; mutReady = mutActive = mutBusy = false;\n"
+         "      if (tag) agmpMs.textContent = tag; if (msg) agmpStatus.textContent = msg;\n"
+         "    }\n"
+         "    async function ensureWorker() {\n"
+         "      if (mutReady && mutWorker) return;\n"
+         "      if (mutInitPromise) return mutInitPromise;\n"
+         "      mutInitPromise = (async () => {\n"
+         "        if (mutWorker) mutWorker.terminate();\n"
+         "        const w = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' }); mutWorker = w;\n"
+         "        const resp = await fetch('../assets/alien_games_livec.wasm');\n"
+         "        if (!resp.ok) { dropWorker(w); throw new Error(`HTTP ${resp.status}`); }\n"
+         "        const livecBytes = new Uint8Array(await resp.arrayBuffer());\n"
+         "        await new Promise((resolve, reject) => {\n"
+         "          const initTimer = setTimeout(() => { dropWorker(w, 'Timeout', 'Mutator worker init exceeded 2000 ms; worker terminated.'); reject(new Error('Mutator worker init timeout')); }, 2000);\n"
+         "          w.onerror = (e) => { clearTimeout(initTimer); dropWorker(w, 'Error', `Worker error: ${e.message || e}`); reject(new Error(e.message || 'worker error')); };\n"
+         "          w.onmessage = (ev) => {\n"
+         "            if (mutWorker !== w) return;\n"
+         "            const m = ev.data || {};\n"
+         "            if (m.type === 'init_ok') { clearTimeout(initTimer); mutReady = true; agmpMs.textContent = 'livec ready'; resolve(); }\n"
+         "            else if (m.type === 'compile_res') {\n"
+         "              if (m.id !== latestCompileId) return;\n"
+         (at v 10)
+         "              else agmpStatus.textContent = `Rejected: ${m.error}`;\n"
+         "            } else if (m.type === 'run_res') { mutBusy = false; if (mutActive && m.ok && m.agov && m.epoch === mutEpoch) pendingAgov = new Uint8Array(m.agov); }\n"
+         "            else if (m.type === 'error' && !mutReady) { clearTimeout(initTimer); dropWorker(w, 'Error', `Worker init error: ${m.error}`); reject(new Error(String(m.error))); }\n"
+         "            else if (m.type === 'error') { mutBusy = false; agmpStatus.textContent = `Worker error: ${m.error}`; }\n"
+         "          };\n"
+         "          w.postMessage({ type: 'init', id: ++mutReqId, livecBytes: livecBytes.buffer }, [livecBytes.buffer]);\n"
+         "        });\n"
+         "      })().finally(() => { mutInitPromise = null; });\n"
+         "      return mutInitPromise;\n"
+         "    }\n"
+         "    async function compileLive(src) { const ep = ++mutEpoch, cid = ++mutReqId; latestCompileId = cid; pendingAgov = null; await ensureWorker(); if (ep !== mutEpoch) return; mutWorker.postMessage({ type: 'compile', id: cid, source: src }); }\n"
+         (at v 11)
+         "    async function main() {\n"
+         (at v 12)
+         "      const ss = decodeAgmpFromLocation(window.location.search);\n"
+         (at v 13)
+         "      async function frame(now) {\n"
+         (at v 14)
+         "        const ovr = pendingAgov; pendingAgov = null;\n"
+         (at v 15)
+         "        keysPressed = 0;\n"
+         "        if (mutActive && mutReady && mutWorker && !mutBusy && (host.lastTick % 4 === 0)) { const tel = host.readTelemetry(); if (tel) { mutBusy = true; host.mutatorGen = (host.mutatorGen + 1) >>> 0; mutWorker.postMessage({ type: 'run', id: ++mutReqId, epoch: mutEpoch, telemetry: tel, params: host.params, gen: host.mutatorGen }); } }\n"
+         "        requestAnimationFrame(frame);\n"
+         "      }\n"
+         "      requestAnimationFrame(frame);\n"
+         "    }\n"
+         "    main();\n"
+         "  </script>\n"
+         "</body>\n"
+         "</html>\n"))
+
+  ;; Render a full AlienGames HDR showcase page from the per-game hunk vector v.
+  (def- hdr-page ((v (vec str))) -> str
+    (cat (hdr-part1 v)))
+
+  ;; Per-game hunks for plasma_rift spliced into the shared AlienGames HDR showcase template.
+  (def- plasma-rift-hunks () -> (vec str)
+    (vec "<!DOCTYPE html>\n"
+         (cat "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; img-src 'self' data:; connect-src 'self';\" />\n"
+              "  <title>Plasma Rift (2D) -- AlienGames</title>\n")
+         (cat "    <header class=\"ag-topbar\"><a class=\"ag-back\" href=\"../\">&#8592; Arcade</a><span class=\"ag-title\">Plasma Rift <small style=\"color:#34d399\">2D HDR</small></span><span class=\"ag-pill\" id=\"fps-pill\">60 FPS</span><span class=\"ag-pill\" id=\"gl-pill\">WebGL2</span></header>\n"
+              "    <main class=\"ag-stage-wrap\">\n"
+              "      <div class=\"ag-canvas-frame\"><canvas id=\"game-canvas\" width=\"360\" height=\"640\" aria-label=\"Plasma Rift 2D game canvas\"></canvas></div>\n"
+              "      <div class=\"ag-toolbar\"><button class=\"ag-btn ag-btn-primary\" id=\"btn-live\">Live Code</button><button class=\"ag-btn\" id=\"btn-ghost\">Share Ghost</button><button class=\"ag-btn\" id=\"btn-share\">Share Mod</button><button class=\"ag-btn\" id=\"btn-mute\">SFX Off</button><button class=\"ag-btn\" id=\"btn-restart\">Restart</button></div>\n"
+              "      <div class=\"ag-status-line\" id=\"status-text\">Drag or use WASD/Arrows to surf the Plasma Rift. Space triggers Supernova.</div>\n"
+              "    </main>\n"
+              "    <section class=\"ag-drawer\" id=\"agmp-drawer\" hidden>\n"
+              "      <div class=\"ag-drawer-head\"><strong>Live Plasma Script (AGMP v1)</strong><span class=\"ag-pill\" id=\"agmp-ms\">Ready</span></div>\n"
+              "      <div class=\"ag-presets\"><button data-preset=\"hypernova\">Hypernova 5-Beam</button><button data-preset=\"vortex\">Prism Vortex</button><button data-preset=\"overdrive\">Turbo Crystal Storm</button><button data-preset=\"zen\">Slow-Mo Aurora</button></div>\n"
+              "      <textarea class=\"ag-code-editor\" id=\"agmp-code\" spellcheck=\"false\">(progn\n"
+              "  (set-param 1 4.0)\n"
+              "  (set-param 2 5.0)\n"
+              "  (set-param 6 1.8)\n"
+              "  (set-param 12 14.0)\n"
+              "  (set-param 13 4.8))</textarea>\n"
+              "      <div class=\"ag-row-btns\"><button class=\"ag-btn ag-btn-primary\" id=\"btn-apply\">Apply Live (&lt; 2 ms)</button><button class=\"ag-btn\" id=\"btn-reset\">Defaults</button></div>\n"
+              "      <div class=\"ag-status-line\" id=\"agmp-status\">Edits compile in-browser to audited Wasm 1.0 with zero page reload.</div>\n")
+         ""
+         "    import { AlienGameHost, encodeAgmpShareUrl, decodeAgmpFromLocation, encodeReplayShareUrl, decodeReplayFromLocation } from '../assets/alien_game_host.mjs';\n"
+         (cat "      hypernova: '(progn\\n  (set-param 1 3.0)\\n  (set-param 2 5.0)\\n  (set-param 6 2.0)\\n  (set-param 12 16.0)\\n  (set-param 13 5.2))',\n"
+              "      vortex:    '(progn\\n  (set-param 8 (+ 2.2 (* 1.2 (sin (* (tel 0) 0.05)))))\\n  (set-param 11 4.8)\\n  (set-param 2 4.0)\\n  (set-param 1 5.0))',\n"
+              "      overdrive: '(progn\\n  (set-param 0 460.0)\\n  (set-param 4 2.3)\\n  (set-param 5 7.0)\\n  (set-param 7 2.0)\\n  (set-param 15 3.0))',\n"
+              "      zen:       '(progn\\n  (set-param 4 0.45)\\n  (set-param 8 0.5)\\n  (set-param 6 2.2)\\n  (set-param 2 3.0))',\n")
+         (cat "    const canvas = $('game-canvas'), fpsPill = $('fps-pill'), glPill = $('gl-pill'), statusText = $('status-text'), agmpDrawer = $('agmp-drawer'), agmpCode = $('agmp-code'), agmpMs = $('agmp-ms'), agmpStatus = $('agmp-status');\n"
+              "    const audio = new AlienAudioRtEngine(); audio.muted = true;\n"
+              "    const store = new AlienGameStore('alien_games_plasma_rift'), host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640, bloom: true, bloomStrength: 0.85 }); host.audio.muted = true;\n"
+              "    glPill.textContent = host.renderer?.usingWebGL2 ? 'WebGL2 Bloom' : 'Canvas2D';\n"
+              "    let audioLoaded = false, keysDown = 0, keysPressed = 0, ptrDown = false, ptrX = 180, ptrY = 480;\n")
+         "    let runSeed = 20261210, recordedInputs = [], ghostHost = null, ghostReplay = null, ghostIdx = 0;\n"
+         "    canvas.addEventListener('pointermove', (e) => { if (ptrDown) [ptrX, ptrY] = toV(e); });\n"
+         (cat "    const KM = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 4, KeyA: 4, ArrowRight: 8, KeyD: 8, Space: 16 };\n"
+              "    window.addEventListener('keydown', (e) => { ensureAudioRt(); if (document.activeElement === agmpCode) return; const b = KM[e.code]; if (b) { if (!e.repeat) keysPressed |= b; keysDown |= b; e.preventDefault(); } });\n"
+              "    window.addEventListener('keyup', (e) => { const b = KM[e.code]; if (b) keysDown &= ~b; });\n"
+              "    $('btn-mute').addEventListener('click', () => { audio.muted = !audio.muted; audio.setMusicEnabled(!audio.muted); $('btn-mute').textContent = audio.muted ? 'SFX Off' : 'Synth On'; if (!audio.muted) ensureAudioRt(); });\n"
+              "    $('btn-live').addEventListener('click', () => { agmpDrawer.hidden = !agmpDrawer.hidden; });\n"
+              "    $('btn-share').addEventListener('click', async () => { const u = encodeAgmpShareUrl(window.location.href, agmpCode.value); try { await navigator.clipboard.writeText(u); agmpStatus.textContent = 'Copied ?agmp= live-mod URL!'; } catch (_) { agmpStatus.textContent = u; } agmpDrawer.hidden = false; });\n"
+              "    $('btn-ghost').addEventListener('click', async () => { const u = encodeReplayShareUrl(window.location.href, runSeed, recordedInputs.slice(-300)); try { await navigator.clipboard.writeText(u); statusText.textContent = `Copied zero-server ?replay= ghost link (${Math.min(300, recordedInputs.length)} ticks)!`; } catch (_) { statusText.textContent = u; } });\n")
+         "              if (m.ok) { mutActive = true; agmpMs.textContent = `${m.totalMs.toFixed(2)} ms (${m.wasmBytesLen} B)`; agmpStatus.textContent = `Plasma script live (${m.wasmBytesLen} B audited Wasm)!`; }\n"
+         (cat "    $('btn-apply').addEventListener('click', () => { compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message || e}`; }); });\n"
+              "    $('btn-reset').addEventListener('click', () => { mutEpoch++; latestCompileId = 0; mutActive = mutBusy = false; pendingAgov = null; host.resetParamsToDefault(); agmpStatus.textContent = 'Default parameters restored.'; });\n"
+              "    $('btn-restart').addEventListener('click', () => { mutEpoch++; pendingAgov = null; recordedInputs = []; ghostIdx = 0; runSeed = (Date.now() & 0x7fffffff) || 1; host.ex && host.ex.ag_init(runSeed, 360, 640); if (ghostHost && ghostReplay) ghostHost.ex && ghostHost.ex.ag_init(ghostReplay.seed, 360, 640); });\n"
+              "\n")
+         (cat "      await store.init(); const bytes = new Uint8Array(await (await fetch('./plasma_rift.wasm')).arrayBuffer());\n"
+              "      const sr = decodeReplayFromLocation(window.location.search);\n"
+              "      if (sr) { runSeed = sr.seed; ghostReplay = sr; ghostHost = new AlienGameHost({ seed: sr.seed, vw: 360, vh: 640 }); await ghostHost.boot(bytes, 'plasma_rift-ghost'); statusText.textContent = `Racing zero-server Ghost (${sr.inputs.length} ticks)!`; }\n"
+              "      host.seed = runSeed; await host.boot(bytes, 'plasma_rift-v1');\n"
+              "      if (!sr) statusText.textContent = `Plasma Rift 2D (${(bytes.byteLength / 1024).toFixed(1)} KiB zero-import Wasm + WebGL2 Bloom)`;\n")
+         (cat "      if (ss) { agmpDrawer.hidden = false; agmpCode.value = ss; compileLive(ss).catch(() => {}); }\n"
+              "      else if (new URLSearchParams(window.location.search).get('demo_reload') === '1') setTimeout(() => { agmpDrawer.hidden = false; compileLive(agmpCode.value).then(() => { glPill.textContent = 'GEN 1 LIVE!'; statusText.textContent = 'HOT RELOAD GEN 1 LIVE (WebKit Worker -> Audited Wasm 1.0, 0 state reset)'; }).catch(() => {}); }, 900);\n"
+              "      let lastTs = performance.now(), fpsF = 0, fpsA = 0;\n")
+         (cat "        const dtMs = Math.min(100, Math.max(0, now - lastTs)); lastTs = now;\n"
+              "        if ((fpsA += dtMs) >= 500) { fpsPill.textContent = `${Math.round((++fpsF * 1000) / fpsA)} FPS`; fpsF = fpsA = 0; } else fpsF++;\n"
+              "        const dtUs = Math.round(dtMs * 1000);\n"
+              "        if (recordedInputs.length < 3600) recordedInputs.push([keysDown, keysPressed, ptrX, ptrY, dtUs]);\n")
+         (cat "        const f = await host.stepAndRender({ keysDown, keysPressed, ptrX, ptrY, ptrFlags: ptrDown ? 1 : 0, vw: 360, vh: 640, touches: [] }, dtUs, ovr);\n"
+              "        let gf = null; if (ghostHost && ghostReplay && ghostIdx < ghostReplay.inputs.length) { const gi = ghostReplay.inputs[ghostIdx++]; gf = await ghostHost.stepAndRender({ keysDown: gi.keysDown, keysPressed: gi.keysPressed, ptrX: gi.ptrX, ptrY: gi.ptrY, ptrFlags: 0, vw: 360, vh: 640, touches: [] }, gi.dtUs || 16667); }\n"
+              "        if (f) { host.render(f, gf); if (!audio.muted) audio.dispatchAgdl(f); }\n")))
+
+  ;; Generate Plasma Rift HTML page (build/games-site/plasma_rift/index.html).
+  (def gen-plasma-rift-html () -> str
+    (hdr-page (plasma-rift-hunks)))
+
+  ;; Per-game hunks for titan_defense spliced into the shared AlienGames HDR showcase template.
+  (def- titan-defense-hunks () -> (vec str)
+    (vec "<!doctype html>\n"
+         (cat "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none';\" />\n"
+              "  <title>Titan Defense - AlienGames</title>\n"
+              "  <link rel=\"icon\" type=\"image/svg+xml\" href=\"../assets/alien-games-icon-dark.svg\" />\n")
+         (cat "    <header class=\"ag-topbar\">\n"
+              "      <div class=\"ag-brand\"><a href=\"../\" class=\"ag-btn\">Hub</a><img src=\"../assets/alien-games-icon-dark.svg\" alt=\"AlienGames\" /><div><div class=\"ag-brand-title\">Titan Defense</div><div class=\"ag-brand-sub\">Live-Coded Turret Defense &middot; A* Swarms &middot; WebGL2</div></div></div>\n"
+              "      <div class=\"ag-actions\"><span class=\"ag-pill\" id=\"fpsPill\">60 FPS</span><button class=\"ag-btn\" id=\"btnShareMod\">Share Mod</button><button class=\"ag-btn\" id=\"btnMute\">SFX On</button><button class=\"ag-btn\" id=\"btnLive\">Live Turret Code</button><button class=\"ag-btn\" id=\"btnRestart\">Restart</button></div>\n"
+              "    </header>\n"
+              "    <main class=\"ag-stage-wrap\"><div class=\"ag-canvas-frame\"><canvas id=\"gameCanvas\" class=\"ag-canvas\"></canvas></div></main>\n"
+              "    <section id=\"agmpDrawer\" class=\"ag-drawer ag-drawer-box\" hidden>\n"
+              "      <div class=\"ag-bar\"><strong style=\"color:#00f0ff;\">Live-Code Titan Turrets (AGMP v1 -&gt; Wasm 1.0)</strong><span id=\"agmpMs\" style=\"color:#39ff88;\">Ready</span></div>\n"
+              "      <div class=\"ag-presets\"><button class=\"ag-btn\" data-preset=\"tesla\">Overclocked Tesla</button><button class=\"ag-btn\" data-preset=\"sniper\">Sniper Railguns</button><button class=\"ag-btn\" data-preset=\"cryo\">Cryo Freeze</button><button class=\"ag-btn\" data-preset=\"chaos\">Boss Wave Chaos</button></div>\n"
+              "      <textarea id=\"agmpCode\" rows=\"4\" spellcheck=\"false\" class=\"ag-code-editor\">(progn\n"
+              "  (set-param 0 6.0)\n"
+              "  (set-param 1 220.0)\n"
+              "  (set-param 4 4.0)\n"
+              "  (set-param 8 2.2))</textarea>\n"
+              "      <div class=\"ag-row-btns\"><button class=\"ag-btn ag-btn-go\" id=\"btnApply\">Apply Live</button><button class=\"ag-btn\" id=\"btnReset\">Defaults</button><span id=\"agmpStatus\" style=\"flex:1;color:#9eb8d8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\">Tap open grid cell to build turret &middot; Space cycles Plasma/Cryo/Tesla</span></div>\n")
+         "    <footer class=\"ag-footer\"><span id=\"statusText\">Loading Titan Defense Wasm...</span><span>Tap to build &middot; 0-import Wasm32 &middot; WebGL2</span></footer>\n"
+         "    import { AlienGameHost, encodeAgmpShareUrl, decodeAgmpFromLocation } from '../assets/alien_game_host.mjs';\n"
+         (cat "      tesla: \"(progn\\n  (set-param 0 6.5)\\n  (set-param 1 210.0)\\n  (set-param 4 5.0)\\n  (set-param 8 2.2))\",\n"
+              "      sniper: \"(progn\\n  (set-param 0 3.2)\\n  (set-param 1 330.0)\\n  (set-param 2 65.0)\\n  (set-param 15 2.4))\",\n"
+              "      cryo: \"(progn\\n  (set-param 0 4.5)\\n  (set-param 3 4.5)\\n  (set-param 5 24.0)\\n  (set-param 12 100.0))\",\n"
+              "      chaos: \"(progn\\n  (set-param 5 88.0)\\n  (set-param 7 40.0)\\n  (set-param 8 (+ 1.5 (* 0.8 (sin (* (tel 0) 0.1)))))\\n  (set-param 11 4.0))\",\n")
+         (cat "    const canvas = $('gameCanvas'), fpsPill = $('fpsPill'), statusText = $('statusText'), agmpDrawer = $('agmpDrawer'), agmpCode = $('agmpCode'), agmpMs = $('agmpMs'), agmpStatus = $('agmpStatus');\n"
+              "    const audio = new AlienAudioRtEngine(), store = new AlienGameStore('titan_defense'), host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640 }); host.audio.muted = true;\n"
+              "    let audioLoaded = false, keysDown = 0, keysPressed = 0, ptrDown = false, ptrX = 180, ptrY = 320;\n")
+         ""
+         ""
+         (cat "    window.addEventListener('keydown', (e) => { ensureAudioRt(); if (document.activeElement === agmpCode || e.repeat) return; if (e.code === 'Space') { keysDown |= 16; keysPressed |= 16; e.preventDefault(); } });\n"
+              "    window.addEventListener('keyup', (e) => { if (e.code === 'Space') keysDown &= ~16; });\n"
+              "    $('btnMute').addEventListener('click', () => { audio.muted = !audio.muted; $('btnMute').textContent = audio.muted ? 'SFX Off' : 'SFX On'; if (!audio.muted) ensureAudioRt(); });\n"
+              "    $('btnLive').addEventListener('click', () => { agmpDrawer.hidden = !agmpDrawer.hidden; });\n"
+              "    $('btnShareMod').addEventListener('click', async () => { const u = encodeAgmpShareUrl(window.location.href, agmpCode.value); try { await navigator.clipboard.writeText(u); agmpStatus.textContent = 'Copied live-mod link!'; } catch (_) { agmpStatus.textContent = u; } agmpDrawer.hidden = false; });\n")
+         "              if (m.ok) { mutActive = true; agmpMs.textContent = `${m.totalMs.toFixed(2)} ms (${m.wasmBytesLen} B)`; agmpStatus.textContent = `Turret script live (${m.wasmBytesLen} B audited Wasm)!`; }\n"
+         (cat "    $('btnApply').addEventListener('click', () => { compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message || e}`; }); });\n"
+              "    $('btnReset').addEventListener('click', () => { mutEpoch++; latestCompileId = 0; mutActive = mutBusy = false; pendingAgov = null; host.resetParamsToDefault(); agmpStatus.textContent = 'Default turret parameters restored.'; });\n"
+              "    $('btnRestart').addEventListener('click', () => { mutEpoch++; pendingAgov = null; host.ex && host.ex.ag_init((Date.now() & 0x7fffffff) || 1, 360, 640); });\n")
+         (cat "      await store.init(); const bytes = new Uint8Array(await (await fetch('./titan_defense.wasm')).arrayBuffer());\n"
+              "      await host.boot(bytes, 'titan_defense-v1');\n"
+              "      statusText.textContent = `Titan Defense (${(bytes.byteLength / 1024).toFixed(1)} KiB zero-import Wasm)`;\n")
+         (cat "      if (ss) { agmpDrawer.hidden = false; agmpCode.value = ss; compileLive(ss).catch((e) => { agmpStatus.textContent = `Shared mod error: ${e.message}`; }); }\n"
+              "      let lastTs = performance.now(), fpsF = 0, fpsA = 0;\n")
+         (cat "        const dtMs = Math.min(100, Math.max(0, now - lastTs)); lastTs = now;\n"
+              "        if ((fpsA += dtMs) >= 500) { fpsPill.textContent = `${Math.round((++fpsF * 1000) / fpsA)} FPS`; fpsF = fpsA = 0; } else fpsF++;\n"
+              "        const touches = ptrDown ? [{ id: 1, phase: 1, coalesced: 0, x: ptrX, y: ptrY }] : [];\n")
+         (cat "        const f = await host.stepAndRender({ keysDown, keysPressed, ptrX, ptrY, ptrFlags: ptrDown ? 1 : 0, vw: 360, vh: 640, touches }, Math.round(dtMs * 1000), ovr);\n"
+              "        if (f) { host.render(f); if (!audio.muted) audio.dispatchAgdl(f); }\n")))
+
+  ;; Generate Titan Defense HTML page (build/games-site/titan_defense/index.html).
+  (def gen-titan-defense-html () -> str
+    (hdr-page (titan-defense-hunks)))
+
+  ;; Per-game hunks for hyperion_3d spliced into the shared AlienGames HDR showcase template.
+  (def- hyperion-3d-hunks () -> (vec str)
+    (vec "<!DOCTYPE html>\n"
+         (cat "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; img-src 'self' data:; connect-src 'self';\" />\n"
+              "  <title>Hyperion 3D -- AlienGames</title>\n")
+         (cat "    <header class=\"ag-topbar\"><a class=\"ag-back\" href=\"../\">&#8592; Arcade</a><span class=\"ag-title\">Hyperion 3D <small style=\"color:#38bdf8\">3D HDR</small></span><span class=\"ag-pill\" id=\"fps-pill\">60 FPS</span><span class=\"ag-pill\" id=\"gl-pill\">WebGL2</span></header>\n"
+              "    <main class=\"ag-stage-wrap\">\n"
+              "      <div class=\"ag-canvas-frame\"><canvas id=\"game-canvas\" width=\"360\" height=\"640\" aria-label=\"Hyperion 3D trench runner canvas\"></canvas></div>\n"
+              "      <div class=\"ag-toolbar\"><button class=\"ag-btn ag-btn-primary\" id=\"btn-live\">Live 3D Code</button><button class=\"ag-btn\" id=\"btn-ghost\">Share Ghost</button><button class=\"ag-btn\" id=\"btn-share\">Share Mod</button><button class=\"ag-btn\" id=\"btn-mute\">SFX Off</button><button class=\"ag-btn\" id=\"btn-restart\">Restart</button></div>\n"
+              "      <div class=\"ag-status-line\" id=\"status-text\">Drag or use WASD/Arrows to bank through the 3D Megastructure Trench and Warp Gates.</div>\n"
+              "    </main>\n"
+              "    <section class=\"ag-drawer\" id=\"agmp-drawer\" hidden>\n"
+              "      <div class=\"ag-drawer-head\"><strong>Live 3D Flight &amp; Camera Script (AGMP v1)</strong><span class=\"ag-pill\" id=\"agmp-ms\">Ready</span></div>\n"
+              "      <div class=\"ag-presets\"><button data-preset=\"lightspeed\">Lightspeed Warp</button><button data-preset=\"barrel\">Hyper Bank Camera</button><button data-preset=\"canyon\">Towering Monoliths</button><button data-preset=\"lasers\">Rapid 3D Pulse</button></div>\n"
+              "      <textarea class=\"ag-code-editor\" id=\"agmp-code\" spellcheck=\"false\">(progn\n"
+              "  (set-param 0 32.0)\n"
+              "  (set-param 1 0.58)\n"
+              "  (set-param 2 200.0)\n"
+              "  (set-param 4 4.5)\n"
+              "  (set-param 13 2.4))</textarea>\n"
+              "      <div class=\"ag-row-btns\"><button class=\"ag-btn ag-btn-primary\" id=\"btn-apply\">Apply Live (&lt; 2 ms)</button><button class=\"ag-btn\" id=\"btn-reset\">Defaults</button></div>\n"
+              "      <div class=\"ag-status-line\" id=\"agmp-status\">Live-mutate 3D warp speed, camera FOV, roll bank, canyon walls &amp; lasers mid-flight.</div>\n")
+         ""
+         "    import { AlienGameHost, FramePacer, encodeAgmpShareUrl, decodeAgmpFromLocation, encodeReplayShareUrl, decodeReplayFromLocation, pollGamepadMask } from '../assets/alien_game_host.mjs';\n"
+         (cat "      lightspeed: '(progn\\n  (set-param 0 38.0)\\n  (set-param 2 185.0)\\n  (set-param 13 2.9)\\n  (set-param 5 4.0))',\n"
+              "      barrel:     '(progn\\n  (set-param 1 0.68)\\n  (set-param 4 5.5)\\n  (set-param 12 5.4)\\n  (set-param 2 (+ 220.0 (* 45.0 (sin (* (tel 0) 0.06))))))',\n"
+              "      canyon:     '(progn\\n  (set-param 14 2.1)\\n  (set-param 6 1.35)\\n  (set-param 0 24.0)\\n  (set-param 10 1.8))',\n"
+              "      lasers:     '(progn\\n  (set-param 5 3.0)\\n  (set-param 0 22.0)\\n  (set-param 4 3.2)\\n  (set-param 9 2.5))',\n")
+         (cat "    const canvas = $('game-canvas'), fpsPill = $('fps-pill'), glPill = $('gl-pill'), statusText = $('status-text'), agmpDrawer = $('agmp-drawer'), agmpCode = $('agmp-code'), agmpMs = $('agmp-ms'), agmpStatus = $('agmp-status');\n"
+              "    const audio = new AlienAudioRtEngine(); audio.muted = true;\n"
+              "    const store = new AlienGameStore('alien_games_hyperion_3d'), pacer = new FramePacer(120);\n"
+              "    const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640, bloom: true, bloomStrength: 0.88 }); host.audio.muted = true;\n"
+              "    glPill.textContent = host.renderer?.usingWebGL2 ? 'WebGL2 3D' : 'Canvas2D';\n"
+              "    let audioLoaded = false, keysDown = 0, keysPressed = 0, ptrDown = false, ptrX = 180, ptrY = 440;\n")
+         "    let runSeed = 20263000, recordedInputs = [], ghostHost = null, ghostReplay = null, ghostIdx = 0;\n"
+         "    canvas.addEventListener('pointermove', (e) => { if (ptrDown) [ptrX, ptrY] = toV(e); });\n"
+         (cat "    const KM = { ArrowUp: 1, KeyW: 1, ArrowDown: 2, KeyS: 2, ArrowLeft: 4, KeyA: 4, ArrowRight: 8, KeyD: 8, Space: 16 };\n"
+              "    window.addEventListener('keydown', (e) => { ensureAudioRt(); if (document.activeElement === agmpCode) return; const b = KM[e.code]; if (b) { if (!e.repeat) keysPressed |= b; keysDown |= b; e.preventDefault(); } });\n"
+              "    window.addEventListener('keyup', (e) => { const b = KM[e.code]; if (b) keysDown &= ~b; });\n"
+              "    $('btn-mute').addEventListener('click', () => { audio.muted = !audio.muted; audio.setMusicEnabled(!audio.muted); $('btn-mute').textContent = audio.muted ? 'SFX Off' : 'Synth On'; if (!audio.muted) ensureAudioRt(); });\n"
+              "    $('btn-live').addEventListener('click', () => { agmpDrawer.hidden = !agmpDrawer.hidden; });\n"
+              "    $('btn-share').addEventListener('click', async () => { const u = encodeAgmpShareUrl(window.location.href, agmpCode.value); try { await navigator.clipboard.writeText(u); agmpStatus.textContent = 'Copied ?agmp= 3D live-mod URL!'; } catch (_) { agmpStatus.textContent = u; } agmpDrawer.hidden = false; });\n"
+              "    $('btn-ghost').addEventListener('click', async () => { const u = encodeReplayShareUrl(window.location.href, runSeed, recordedInputs.slice(-300)); try { await navigator.clipboard.writeText(u); statusText.textContent = `Copied zero-server ?replay= 3D ghost link (${Math.min(300, recordedInputs.length)} ticks)!`; } catch (_) { statusText.textContent = u; } });\n")
+         "              if (m.ok) { mutActive = true; agmpMs.textContent = `${m.totalMs.toFixed(2)} ms (${m.wasmBytesLen} B)`; agmpStatus.textContent = `3D script live (${m.wasmBytesLen} B audited Wasm)!`; }\n"
+         (cat "    $('btn-apply').addEventListener('click', () => { compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message || e}`; }); });\n"
+              "    $('btn-reset').addEventListener('click', () => { mutEpoch++; latestCompileId = 0; mutActive = mutBusy = false; pendingAgov = null; host.resetParamsToDefault(); agmpStatus.textContent = 'Default 3D flight parameters restored.'; });\n"
+              "    $('btn-restart').addEventListener('click', () => { mutEpoch++; pendingAgov = null; recordedInputs = []; ghostIdx = 0; runSeed = (Date.now() & 0x7fffffff) || 1; host.ex && host.ex.ag_init(runSeed, 360, 640); if (ghostHost && ghostReplay) ghostHost.ex && ghostHost.ex.ag_init(ghostReplay.seed, 360, 640); });\n"
+              "\n")
+         (cat "      await store.init(); const bytes = new Uint8Array(await (await fetch('./hyperion_3d.wasm')).arrayBuffer());\n"
+              "      const sr = decodeReplayFromLocation(window.location.search);\n"
+              "      if (sr) { runSeed = sr.seed; ghostReplay = sr; ghostHost = new AlienGameHost({ seed: sr.seed, vw: 360, vh: 640 }); await ghostHost.boot(bytes, 'hyperion_3d-ghost'); statusText.textContent = `Racing zero-server 3D Ghost (${sr.inputs.length} ticks)!`; }\n"
+              "      host.seed = runSeed; await host.boot(bytes, 'hyperion_3d-v1');\n"
+              "      if (!sr) statusText.textContent = `Hyperion 3D (${(bytes.byteLength / 1024).toFixed(1)} KiB zero-import Wasm + WebGL2 Bloom)`;\n")
+         (cat "      if (ss) { agmpDrawer.hidden = false; agmpCode.value = ss; compileLive(ss).catch(() => {}); }\n"
+              "      else if (new URLSearchParams(window.location.search).get('demo_reload') === '1') setTimeout(() => { agmpDrawer.hidden = false; compileLive(agmpCode.value).then(() => { glPill.textContent = 'GEN 1 3D LIVE!'; statusText.textContent = 'HOT RELOAD GEN 1 3D LIVE (WebKit Worker -> Audited Wasm 1.0, 0 state reset)'; }).catch(() => {}); }, 900);\n"
+              "      let lastTs = performance.now(), fpsA = 0, prevPad = 0;\n")
+         (cat "        const dtMs = pacer.tick(now) || Math.min(100, Math.max(0, now - lastTs)); lastTs = now;\n"
+              "        if ((fpsA += dtMs) >= 500) { fpsPill.textContent = pacer.formatBadge(); fpsA = 0; }\n"
+              "        const dtUs = Math.round(dtMs * 1000), pm = pollGamepadMask(), pe = pm & ~prevPad; prevPad = pm;\n"
+              "        const kd = keysDown | pm, kp = keysPressed | pe;\n"
+              "        if (recordedInputs.length < 3600) recordedInputs.push([kd, kp, ptrX, ptrY, dtUs]);\n")
+         (cat "        const f = await host.stepAndRender({ keysDown: kd, keysPressed: kp, ptrX, ptrY, ptrFlags: ptrDown ? 1 : 0, vw: 360, vh: 640, touches: [] }, dtUs, ovr);\n"
+              "        let gf = null; if (ghostHost && ghostReplay && ghostIdx < ghostReplay.inputs.length) { const gi = ghostReplay.inputs[ghostIdx++]; gf = await ghostHost.stepAndRender({ keysDown: gi.keysDown, keysPressed: gi.keysPressed, ptrX: gi.ptrX, ptrY: gi.ptrY, ptrFlags: 0, vw: 360, vh: 640, touches: [] }, gi.dtUs || 16667); }\n"
+              "        if (f) { host.render(f, gf); if (!audio.muted) audio.dispatchAgdl(f); }\n")))
+
+  ;; Generate Hyperion 3D HTML page (build/games-site/hyperion_3d/index.html).
+  (def gen-hyperion-3d-html () -> str
+    (hdr-page (hyperion-3d-hunks))))
