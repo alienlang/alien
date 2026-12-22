@@ -1,0 +1,55 @@
+;;; Encode the native wipe probe's create and write requests without a C fixture builder.
+(module wipe_probe_fixtures
+  (import result :as res)
+  (import db_mobile.proto :as p)
+  (export render)
+
+  ;; Express a non-null scalar column in the ADMQ CREATE schema.
+  (def- column ((id i64) (name str) (kind i64)) -> p/Mv
+    (p/MvList (vec (p/MvInt id) (p/MvStr name) (p/MvInt kind) (p/MvBool nil) (p/MvBool nil)
+                   (p/MvInt 0) (p/MvBool nil) (p/MvInt 0) (p/MvInt 0))))
+
+  ;; The salt is binary; do not depend on a source reader's string-escape rules.
+  (def- salt-bytes ((out !strbuf) (i i64)) -> str
+    (if (fx= i 9) (strbuf-to-str out)
+      (salt-bytes (strbuf-push-byte! out i) (fx+ i 1))))
+
+  ;; Preserve the original FULL/POWER budget, salt and three-column layout.
+  (def- create-body () -> p/Mv
+    (let* ((columns (p/MvList (vec (column 1 "id" 0) (column 2 "title" 3) (column 3 "rank" 0))))
+           (table (p/MvList (vec (p/MvInt 1) (p/MvStr "items") (p/MvInt 1) (p/MvStr "id")
+                                 (p/MvInt 0) (p/MvInt 0) columns))))
+      (p/MvList (vec (p/MvList (vec table)) (p/MvInt 1) (p/MvInt 2) (p/MvInt 2) (p/MvInt 8388608)
+                     (p/MvInt 0) (p/MvInt 1) (p/MvBytes (salt-bytes (strbuf-new 8) 1)) (p/MvInt 1)))))
+
+  ;; Preserve the legacy stamp-free write and exact sensitive plaintext.
+  (def- write-body ((pk i64)) -> p/Mv
+    (let* ((key (p/MvInt pk))
+           (row (p/MvList (vec key (p/MvStr "secret-pt") (p/MvInt (fx* pk 10)))))
+           (insert (p/MvList (vec (p/MvInt 1) (p/MvInt 1) (p/MvList (vec key row))))))
+      (p/MvList (vec (p/MvList (vec insert)) (p/MvInt 104857600)))))
+
+  ;; Render raw bytes as a C initializer without repeatedly copying prefixes.
+  (def- emit-bytes ((out !strbuf) (raw str) (i i64)) -> !strbuf
+    (if (fx= i (len raw)) (strbuf-push-str! out "},\n")
+      (emit-bytes (strbuf-push-str! out (cat (str (byte raw i)) ",")) raw (fx+ i 1))))
+
+  ;; Use the production encoder and return an unmistakably invalid build if encoding fails.
+  (def- emit ((out !strbuf) (op i64) (body p/Mv)) -> !strbuf
+    (match (p/admq-encode op body)
+      ((res/Ok raw) (emit-bytes (strbuf-push-str! out "{") raw 0))
+      ((res/Err _) (strbuf-push-str! out "#error invalid wipe fixture\n"))))
+
+  ;; Prebuild each of the twelve numbered requests using the same layout.
+  (def- emit-writes ((out !strbuf) (pk i64)) -> !strbuf
+    (if (fx> pk 12) (strbuf-push-str! out "};\n")
+      (emit-writes (emit out (p/OP-WRITE) (write-body pk)) (fx+ pk 1))))
+
+  ;; Supply fixed fixtures to an instrumented native allocator/deallocator probe.
+  (def render () -> str
+    (let* (((out !strbuf) (strbuf-new 6000))
+           ((create !strbuf) (emit (strbuf-push-str! out "static const uint8_t wp_create[][512] = {\n")
+                                   (p/OP-CREATE) (create-body)))
+           ((writes !strbuf) (strbuf-push-str! create "};\nstatic const uint8_t wp_writes[12][128] = {\n")))
+      (strbuf-to-str (emit-writes writes 1))))
+)
