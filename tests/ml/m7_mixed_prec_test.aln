@@ -478,17 +478,18 @@
   (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") tmpdir))
 
 ;; Compiles one ext/ml source (plus optional extra objects) with ASan and non-recovering UBSan.
-(def build-ubsan-artifact-extra! ((clang str) (src str) (extra (list str)) (out str) (shared-p bool)) -> bool (!exec)
+(def build-ubsan-artifact-extra! ((clang str) (src str) (extra (list str)) (out str) (shared-p bool)) -> bool (!fs !fs-ro !exec)
   (let* ((base (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
                      "-fno-sanitize-recover=undefined" "-Wall" "-Wextra" "-Werror"))
+         (w2f (if shared-p nil (rb/w2-leaf-flags "." (sh/dirname out))))
          (argv (if shared-p
                  (append base (append (list "-fPIC" "-shared" "-o" out src) extra))
-                 (append base (append (list src) (append extra (list "-o" out "-pthread" "-ldl" "-lm"))))))
+                 (append base (append (list src) (append extra w2f (list "-o" out "-pthread" "-ldl" "-lm"))))))
          (res (sh/exec-cmd argv "")))
     (assert-true (cat "sanitizer build of " src " failed: " (at res 2)) (fx= (at res 0) 0))))
 
 ;; Compiles one ext/ml source with ASan and non-recovering UBSan, failing the gate on any warning.
-(def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!fs-ro !exec)
+(def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!fs !fs-ro !exec)
   (build-ubsan-artifact-extra! clang src (if shared-p (cublas-extra-objs! src out) nil) out shared-p))
 
 ;; Compiles a zero-shell launcher running rt-bin on the sanitized mocks with halting sanitizer options.
@@ -1130,8 +1131,9 @@
 (def- build-test-daemon! ((rt-bin str)) -> any (!fs !fs-ro !exec)
   (let ((cc (sh/getenv "ALIEN_ML_TEST_SAN_CC")))
     (if (and (stringp cc) (fx> (len cc) 0))
-      (let ((res (sh/exec-cmd (append (mock-build-flags)
-                               (list "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")) "")))
+      (let* ((w2f (rb/w2-leaf-flags "." (sh/dirname rt-bin)))
+             (res (sh/exec-cmd (append (mock-build-flags) (list "ext/ml/alien_ml_rt.c") w2f
+                                       (list "-o" rt-bin "-pthread" "-ldl" "-lm")) "")))
         (assert-true (cat "build sanitized alien-ml-rt failed: " (at res 2)) (fx= (at res 0) 0)))
       (assert-ok "build alien-ml-rt" (rt/rt-build-daemon rt-bin nil)))))
 

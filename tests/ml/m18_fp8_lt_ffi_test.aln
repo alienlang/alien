@@ -9,6 +9,7 @@
 (import fs_safe :as fs-safe)
 (import str :as s)
 (import testkit :as tk)
+(import ml.runtime_build :as rb)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -710,10 +711,10 @@
          (cr (fs-safe/realpath-m tmp))
          (canon-tmp (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
          (ptx-dir (sh/path-join canon-tmp "ptx"))
-         (ok-ptx (run-step! "emit Pure-Alien PTX overlays"
-                            (list "build/alien-run" "--lib-dir" "lib"
-                                  "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
-                            (list (cons "TMPDIR" canon-tmp)) nil))
+         (_mkp (sh/exec-cmd (list "mkdir" "-p" ptx-dir) ""))
+         (ov-r (rb/emit-ptx-overlays-into "." ptx-dir "ptx"))
+         (ok-ptx (eq (car ov-r) 'ok))
+         (ov-flags (if ok-ptx (cdr ov-r) nil))
          (dlp-o (sh/path-join canon-tmp "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join canon-tmp "rt_dw_stream_leaves.o"))
          (ok-lf (if reuse-lib
@@ -728,11 +729,9 @@
                      (run-step! "build libalien_ml_rt.so"
                                 (append (list cc "-O2")
                                         (append (c-flags)
-                                                (append (list "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                                              (cat "-I" ptx-dir)
-                                                              "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                              "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
-                                                        (c-libs))))
+                                                (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                              "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o)
+                                                        (append ov-flags (append (list "-o" so-path) (c-libs))))))
                                 nil nil))))
          (ok2 (run-step! "build mock_libcuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"

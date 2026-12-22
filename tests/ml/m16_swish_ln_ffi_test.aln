@@ -9,6 +9,7 @@
 (import fs_safe :as fs-safe)
 (import str :as s)
 (import testkit :as tk)
+(import ml.runtime_build :as rt-build)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -204,14 +205,16 @@
          (ok1 (if reuse-lib
                 t
                 (and ok-lf
-                     (run-step! "build libalien_ml_rt.so"
-                                (append (list cc "-O2")
-                                        (append (c-flags)
-                                                (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
-                                                              "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                              "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
-                                                        (c-libs))))
-                                nil nil))))
+                     (let* ((w2g-r (rt-build/emit-ptx-overlays-into "." ptx-dir "w2"))
+                            (w2g-flags (if (eq (car w2g-r) 'ok) (cdr w2g-r) (error (cat "w2g leaf build failed: " (str (cdr w2g-r)))))))
+                       (run-step! "build libalien_ml_rt.so"
+                                  (append (list cc "-O2")
+                                          (append (c-flags)
+                                                  (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
+                                                                "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                                "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o)
+                                                          (append w2g-flags (append (list "-o" so-path) (c-libs))))))
+                                  nil nil)))))
          (ok2 (run-step! "build mock_libcuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")

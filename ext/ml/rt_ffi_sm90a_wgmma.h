@@ -14,6 +14,10 @@
  * allocations/frees during capture; initialized CUDA modules remain pinned until session destroy).
  */
 
+#ifndef ALIEN_ML_HAVE_W2G_LEAVES
+#error "rt_ffi_sm90a_wgmma.h requires -DALIEN_ML_HAVE_W2G_LEAVES and rt_w2g_ffi_leaves.o"
+#endif
+
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
@@ -29,6 +33,29 @@
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+
+#ifndef ALIEN_ML_W2G_FFI_DECLS_DEFINED
+#define ALIEN_ML_W2G_FFI_DECLS_DEFINED
+typedef struct { uint64_t handle, addr, nbytes, alloc_bytes; int64_t numel; uint64_t meta; } W2gFfiSlot;
+typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } W2gFfiOut;
+static inline void w2gf_pack_slot(W2gFfiSlot *dst, uint64_t h, const RtSlot *s) {
+    if (!s) { memset(dst, 0, sizeof(*dst)); return; }
+    size_t eb = rt_dtype_size(s->dtype);
+    dst->handle = h; dst->addr = s->is_cuda ? (uint64_t)s->dev_ptr : (uint64_t)(uintptr_t)s->host_ptr;
+    dst->nbytes = (uint64_t)s->nbytes; dst->alloc_bytes = (uint64_t)s->alloc_bytes; dst->numel = s->numel;
+    dst->meta = ((uint64_t)(uint8_t)s->dtype) | (((uint64_t)(uint8_t)eb) << 8) | (UINT64_C(1) << 16) |
+                (s->is_cuda ? (UINT64_C(1) << 17) : 0u) | (s->is_external ? (UINT64_C(1) << 18) : 0u);
+}
+#endif
+extern int64_t w2gf_as_e4m3_to_f32_bits(int64_t b);
+extern int64_t w2gf_as_f32_bits_to_e4m3(int64_t u);
+extern int64_t w2gf_as_clamp_range(const uint8_t *offs, int64_t olen, int64_t idx, int64_t total, uint8_t *out_se, int64_t out_len);
+extern int64_t w2gf_as_max_range(const uint8_t *offs, int64_t olen, int64_t b_cnt, int64_t total);
+extern int64_t w2gf_as_sid_find(const uint8_t *tbl, int64_t tlen, int64_t cnt, int64_t stride, int64_t sid);
+extern int64_t w2gf_as_wgmma_attn_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_wgmma_attn_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *plan, int64_t plen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_wgmma_gemm_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_wgmma_gemm_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *plan, int64_t plen, uint8_t *out, int64_t olen);
 
 _Static_assert(RT_FFI_WGMMA_ATTN_SOFTMAX_FULL == (uint32_t)RT_SM90_ATTN_SOFTMAX_FULL &&
                    RT_FFI_WGMMA_ATTN_SOFTMAX_CAUSAL == (uint32_t)RT_SM90_ATTN_SOFTMAX_CAUSAL &&
@@ -158,18 +185,16 @@ static inline double ffi_wgmma_apply_epilogue(double y, uint32_t ep) {
     return y * ffi_common_sigmoid_d(1.5957691216057308 * (y + 0.044715 * y * y * y));
 }
 
-static inline void ffi_wgmma_clamp_range(const int32_t *offs, int64_t idx, int64_t total,
+static inline bool ffi_wgmma_clamp_range(const RtSlot *soffs, int64_t idx, int64_t total,
                                          int64_t *out_s, int64_t *out_e) {
-    int32_t rs = offs[idx];
-    int32_t re = offs[idx + 1];
-    if (rs < 0) rs = 0;
-    if (re < rs) re = rs;
-    int64_t s = (int64_t)rs;
-    int64_t e = (int64_t)re;
-    if (s > total) s = total;
-    if (e > total) e = total;
-    *out_s = s;
-    *out_e = e;
+    int64_t se[2] = {0, 0};
+    if (!soffs || !soffs->host_ptr) return false;
+    if (w2gf_as_clamp_range((const uint8_t *)soffs->host_ptr, (int64_t)soffs->nbytes,
+                            idx, total, (uint8_t *)se, (int64_t)sizeof(se)) != 0)
+        return false;
+    *out_s = se[0];
+    *out_e = se[1];
+    return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -191,8 +216,6 @@ static int32_t ffi_wgmma_jagged_attn_cpu(
     float eff_scale, float out_scale, uint32_t mode
 ) {
     if (B == 0 || total_q == 0 || max_q == 0) return RT_FFI_OK;
-    const int32_t *cu_q = (const int32_t *)scuq->host_ptr;
-    const int32_t *cu_k = (const int32_t *)scuk->host_ptr;
     const bool causal = (mode & 1u) != 0u;
     const bool hstu = (mode & 2u) != 0u;
     const int64_t gqa = H / H_kv;
@@ -202,11 +225,11 @@ static int32_t ffi_wgmma_jagged_attn_cpu(
     /* Cap query tiles per sequence identically to CUDA gridDim.y = ceil(max_q / 64). */
     const int64_t max_q_grid = ((max_q / 64) + ((max_q % 64) != 0 ? 1 : 0)) * 64;
 
-    int64_t max_lk = 0;
-    for (int64_t b = 0; b < B; ++b) {
-        int64_t ks = 0, ke = 0;
-        ffi_wgmma_clamp_range(cu_k, b, total_k, &ks, &ke);
-        if (ke - ks > max_lk) max_lk = ke - ks;
+    int64_t max_lk = scuk && scuk->host_ptr
+                         ? w2gf_as_max_range((const uint8_t *)scuk->host_ptr, (int64_t)scuk->nbytes, B, total_k)
+                         : -1;
+    if (max_lk < 0) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_jagged_attn invalid cu_k offset span");
     }
 
     double *scores = NULL;
@@ -223,8 +246,11 @@ static int32_t ffi_wgmma_jagged_attn_cpu(
     double acc[256];
     for (int64_t b = 0; b < B; ++b) {
         int64_t qs = 0, qe = 0, ks = 0, ke = 0;
-        ffi_wgmma_clamp_range(cu_q, b, total_q, &qs, &qe);
-        ffi_wgmma_clamp_range(cu_k, b, total_k, &ks, &ke);
+        if (!ffi_wgmma_clamp_range(scuq, b, total_q, &qs, &qe) ||
+            !ffi_wgmma_clamp_range(scuk, b, total_k, &ks, &ke)) {
+            free(scores);
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_jagged_attn invalid cu_q/cu_k offset span");
+        }
         int64_t lq = qe - qs;
         int64_t lk = ke - ks;
         if (lq <= 0) continue;
@@ -336,14 +362,15 @@ static int32_t ffi_wgmma_grouped_gemm_cpu(
     float ab_scale, float out_inv_scale, uint32_t epilogue
 ) {
     if (G == 0 || total_M == 0 || N == 0) return RT_FFI_OK;
-    const int32_t *offs = (const int32_t *)soff->host_ptr;
     const float *alpha = salpha ? (const float *)salpha->host_ptr : NULL;
     const RtSm90Dtype bias_dt = bias_is_f32 ? RT_SM90_DT_F32 : RT_SM90_DT_BF16;
     const double d_out_inv = (double)out_inv_scale;
 
     for (int64_t g = 0; g < G; ++g) {
         int64_t m0 = 0, m1 = 0;
-        ffi_wgmma_clamp_range(offs, g, total_M, &m0, &m1);
+        if (!ffi_wgmma_clamp_range(soff, g, total_M, &m0, &m1)) {
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_grouped_gemm invalid offsets span");
+        }
         if (m1 <= m0) continue;
         double ag = alpha ? (double)alpha[g] : (double)ab_scale;
         int64_t w_g_base = g * N * K;
@@ -405,54 +432,14 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_prepare(RtFfiState *handle) {
 
 RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *handle,
                                                       const RtFfiWgmmaJaggedAttnDesc *desc) {
-    if (desc == NULL) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc");
+    if (desc == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_jagged_attn_fwd NULL desc");
+    W2gFfiOut plan = {0};
+    int64_t drc = w2gf_as_wgmma_attn_desc_check((const uint8_t *)desc, (int64_t)sizeof(*desc),
+                                                (uint8_t *)&plan, (int64_t)sizeof(plan));
+    if (drc != 0) {
+        return ffi_fail(RT_FFI_E_INVAL, "%s wgmma_jagged_attn_fwd invalid descriptor (%d)",
+                        (drc == 6 || drc == 7) ? "ERR_SHAPE" : "ERR_INVALID_ARG", (int)drc);
     }
-    if (desc->reserved0 != 0u || desc->reserved1 != 0u) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_jagged_attn_fwd non-zero reserved field");
-    }
-    if (rt_sm90_dim_idx(desc->head_dim) < 0) {
-        return ffi_fail(RT_FFI_E_INVAL,
-                        "ERR_INVALID_ARG wgmma_jagged_attn_fwd head_dim %d must be 64, 128, 192, or 256",
-                        (int)desc->head_dim);
-    }
-    if (desc->mode > RT_FFI_WGMMA_ATTN_HSTU_CAUSAL) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_jagged_attn_fwd invalid mode %u", desc->mode);
-    }
-    if (desc->B < 0 || desc->total_q < 0 || desc->total_k < 0 || desc->max_q < 0 ||
-        desc->H <= 0 || desc->H_kv <= 0 || (desc->H % desc->H_kv) != 0) {
-        return ffi_fail(RT_FFI_E_INVAL,
-                        "ERR_INVALID_ARG wgmma_jagged_attn_fwd invalid shape B=%" PRId64 " H=%" PRId64 " H_kv=%" PRId64,
-                        desc->B, desc->H, desc->H_kv);
-    }
-    if (!isfinite(desc->eff_scale) || !isfinite(desc->out_scale)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_jagged_attn_fwd scales must be finite");
-    }
-    if (desc->B == INT64_MAX) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd B+1 overflow");
-    }
-    int64_t D = (int64_t)desc->head_dim;
-    if (desc->H > INT64_MAX / D || desc->H_kv > INT64_MAX / D) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd H*D overflow");
-    }
-    int64_t hd = desc->H * D;
-    int64_t hkvd = desc->H_kv * D;
-    if ((desc->total_q > 0 && desc->total_q > INT64_MAX / hd) ||
-        (desc->total_k > 0 && desc->total_k > INT64_MAX / hkvd) ||
-        (desc->total_q > 0 && desc->total_q > INT64_MAX / desc->H)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd tensor numel overflow");
-    }
-    if (desc->B > 0 && desc->total_q > 0 && desc->max_q > 0) {
-        int64_t qt = (desc->max_q / 64) + ((desc->max_q % 64) != 0 ? 1 : 0);
-        if (desc->H > 0x7FFFFFFFLL / desc->B || qt > 65535LL) {
-            return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd exceeds CUDA grid limits");
-        }
-    }
-
-    int64_t q_numel = desc->total_q * hd;
-    int64_t kv_numel = desc->total_k * hkvd;
-    int64_t lse_numel = desc->H * desc->total_q;
-    int64_t cu_numel = desc->B + 1;
 
     RtState *st = NULL;
     int32_t rc = ffi_enter(handle, false, &st);
@@ -479,71 +466,30 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *handle,
     const uint64_t handles[A_COUNT] = {
         desc->q_h, desc->k_h, desc->v_h, desc->cu_q_h, desc->cu_k_h, desc->out_h, desc->lse_h
     };
-    static const char *const names[A_COUNT] = {
-        "q", "k", "v", "cu_q", "cu_k", "out", "lse"
-    };
+    static const char *const names[A_COUNT] = { "q", "k", "v", "cu_q", "cu_k", "out", "lse" };
     const uint32_t write_mask = (1u << A_OUT) | (1u << A_LSE);
 
     RtSlot *slots[A_COUNT] = {0};
+    W2gFfiSlot ws[A_COUNT];
     for (unsigned i = 0; i < A_COUNT; ++i) {
         rc = ffi_common_lookup_slot(st, handles[i], i != A_LSE, "wgmma", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
+        w2gf_pack_slot(&ws[i], handles[i], slots[i]);
     }
+    W2gFfiOut sinfo = {0};
+    int64_t src = w2gf_as_wgmma_attn_slots_check((const uint8_t *)ws, (int64_t)sizeof(ws),
+                                                 (const uint8_t *)&plan, (int64_t)sizeof(plan),
+                                                 (uint8_t *)&sinfo, (int64_t)sizeof(sinfo));
+    if (src != 0) {
+        if (src <= 6) return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_jagged_attn_fwd dtype mismatch (%d)", (int)src));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "%s wgmma_jagged_attn_fwd shape or overlap error (%d)",
+                                  src == 11 ? "ERR_INVALID_ARG" : "ERR_SHAPE", (int)src));
+    }
+    if (plan.v5 != 0) return ffi_leave(RT_FFI_OK);
 
-    RtSlot *sq = slots[A_Q];
-    RtSlot *sk = slots[A_K];
-    RtSlot *sv = slots[A_V];
-    RtSlot *scuq = slots[A_CUQ];
-    RtSlot *scuk = slots[A_CUK];
-    RtSlot *sout = slots[A_OUT];
-    RtSlot *slse = slots[A_LSE];
-
-    if (sq->dtype != DT_BF16 && sq->dtype != DT_U8) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_jagged_attn_fwd q must be bf16 or u8 (e4m3)"));
-    }
-    if (sk->dtype != sq->dtype || sv->dtype != sq->dtype) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_jagged_attn_fwd k/v dtype must match q"));
-    }
-    if (scuq->dtype != DT_I32 || scuk->dtype != DT_I32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_jagged_attn_fwd cu_q and cu_k must be i32"));
-    }
-    if (sq->dtype == DT_BF16) {
-        if (sout->dtype != DT_BF16) {
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE,
-                                      "ERR_DTYPE wgmma_jagged_attn_fwd bf16 input requires bf16 out"));
-        }
-    } else {
-        if (sout->dtype != DT_BF16 && sout->dtype != DT_U8) {
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE,
-                                      "ERR_DTYPE wgmma_jagged_attn_fwd e4m3 input requires bf16 or u8 (e4m3) out"));
-        }
-    }
-    if (slse && slse->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_jagged_attn_fwd lse must be f32"));
-    }
-
-    if (sq->numel != q_numel || sout->numel != q_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd q/out numel != total_q*H*D"));
-    }
-    if (sk->numel != kv_numel || sv->numel != kv_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd k/v numel != total_k*H_kv*D"));
-    }
-    if (scuq->numel != cu_numel || scuk->numel != cu_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd cu_q/cu_k numel != B+1"));
-    }
-    if (slse && slse->numel != lse_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_jagged_attn_fwd lse numel != H*total_q"));
-    }
-
-    rc = ffi_swish_ln_check_disjoint(slots, handles, A_COUNT, write_mask, "wgmma_jagged_attn_fwd");
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
-    if (desc->B == 0 || desc->total_q == 0 || desc->max_q == 0) {
-        return ffi_leave(RT_FFI_OK);
-    }
-
-    RtSm90Dtype in_dt = (sq->dtype == DT_U8) ? RT_SM90_DT_E4M3 : RT_SM90_DT_BF16;
-    RtSm90Dtype out_dt = (sout->dtype == DT_U8) ? RT_SM90_DT_E4M3 : RT_SM90_DT_BF16;
+    RtSlot *sq = slots[A_Q], *sk = slots[A_K], *sv = slots[A_V];
+    RtSlot *scuq = slots[A_CUQ], *scuk = slots[A_CUK], *sout = slots[A_OUT], *slse = slots[A_LSE];
+    RtSm90Dtype in_dt = (RtSm90Dtype)sinfo.v0, out_dt = (RtSm90Dtype)sinfo.v1;
 
     if (!st->is_cuda) {
         rc = ffi_wgmma_jagged_attn_cpu(
@@ -581,40 +527,14 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_jagged_attn_fwd(RtFfiState *handle,
 
 RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *handle,
                                                    const RtFfiWgmmaGroupedGemmDesc *desc) {
-    if (desc == NULL) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_grouped_gemm NULL desc");
+    if (desc == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_grouped_gemm NULL desc");
+    W2gFfiOut plan = {0};
+    int64_t drc = w2gf_as_wgmma_gemm_desc_check((const uint8_t *)desc, (int64_t)sizeof(*desc),
+                                                (uint8_t *)&plan, (int64_t)sizeof(plan));
+    if (drc != 0) {
+        return ffi_fail(RT_FFI_E_INVAL, "%s wgmma_grouped_gemm invalid descriptor (%d)",
+                        drc == 5 ? "ERR_SHAPE" : "ERR_INVALID_ARG", (int)drc);
     }
-    if (desc->reserved != 0u) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_grouped_gemm non-zero reserved field");
-    }
-    if (desc->epilogue > RT_FFI_WGMMA_EP_GELU) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_grouped_gemm invalid epilogue %u", desc->epilogue);
-    }
-    if (desc->G < 0 || desc->total_M < 0 || desc->K < 0 || desc->N < 0) {
-        return ffi_fail(RT_FFI_E_INVAL,
-                        "ERR_INVALID_ARG wgmma_grouped_gemm negative shape G=%" PRId64 " M=%" PRId64 " K=%" PRId64 " N=%" PRId64,
-                        desc->G, desc->total_M, desc->K, desc->N);
-    }
-    if (!isfinite(desc->ab_scale) || !isfinite(desc->out_inv_scale)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG wgmma_grouped_gemm scales must be finite");
-    }
-    if (desc->G == INT64_MAX) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm G+1 overflow");
-    }
-    if ((desc->total_M > 0 && desc->K > 0 && desc->total_M > INT64_MAX / desc->K) ||
-        (desc->G > 0 && desc->N > 0 && desc->G > INT64_MAX / desc->N) ||
-        (desc->total_M > 0 && desc->N > 0 && desc->total_M > INT64_MAX / desc->N)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm tensor numel overflow");
-    }
-    int64_t gn = desc->G * desc->N;
-    if (gn > 0 && desc->K > 0 && gn > INT64_MAX / desc->K) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm G*N*K overflow");
-    }
-
-    int64_t x_numel = desc->total_M * desc->K;
-    int64_t w_numel = gn * desc->K;
-    int64_t off_numel = desc->G + 1;
-    int64_t out_numel = desc->total_M * desc->N;
 
     RtState *st = NULL;
     int32_t rc = ffi_enter(handle, false, &st);
@@ -641,85 +561,32 @@ RT_FFI_API int32_t alien_ml_ffi_wgmma_grouped_gemm(RtFfiState *handle,
     const uint64_t handles[G_COUNT] = {
         desc->x_h, desc->w_h, desc->offsets_h, desc->bias_h, desc->alpha_h, desc->out_h
     };
-    static const char *const names[G_COUNT] = {
-        "x", "w", "offsets", "bias", "alpha", "out"
-    };
+    static const char *const names[G_COUNT] = { "x", "w", "offsets", "bias", "alpha", "out" };
     const uint32_t write_mask = (1u << G_OUT);
 
     RtSlot *slots[G_COUNT] = {0};
+    W2gFfiSlot ws[G_COUNT];
     for (unsigned i = 0; i < G_COUNT; ++i) {
         bool req = (i != G_BIAS && i != G_ALPHA);
         rc = ffi_common_lookup_slot(st, handles[i], req, "wgmma", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
+        w2gf_pack_slot(&ws[i], handles[i], slots[i]);
     }
+    W2gFfiOut sinfo = {0};
+    int64_t src = w2gf_as_wgmma_gemm_slots_check((const uint8_t *)ws, (int64_t)sizeof(ws),
+                                                 (const uint8_t *)&plan, (int64_t)sizeof(plan),
+                                                 (uint8_t *)&sinfo, (int64_t)sizeof(sinfo));
+    if (src != 0) {
+        if (src <= 7) return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_grouped_gemm dtype mismatch (%d)", (int)src));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "%s wgmma_grouped_gemm shape or overlap error (%d)",
+                                  src == 14 ? "ERR_INVALID_ARG" : "ERR_SHAPE", (int)src));
+    }
+    if (plan.v5 != 0) return ffi_leave(RT_FFI_OK);
 
-    RtSlot *sx = slots[G_X];
-    RtSlot *sw = slots[G_W];
-    RtSlot *soff = slots[G_OFF];
-    RtSlot *sbias = slots[G_BIAS];
-    RtSlot *salpha = slots[G_ALPHA];
-    RtSlot *sout = slots[G_OUT];
-
-    if (sx->dtype != DT_BF16 && sx->dtype != DT_U8) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_grouped_gemm x must be bf16 or u8 (e4m3)"));
-    }
-    if (sw->dtype != sx->dtype) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_grouped_gemm w dtype must match x"));
-    }
-    if (soff->dtype != DT_I32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_grouped_gemm offsets must be i32"));
-    }
-    if (sx->dtype == DT_BF16) {
-        if (sout->dtype != DT_BF16 && sout->dtype != DT_F32) {
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE,
-                                      "ERR_DTYPE wgmma_grouped_gemm bf16 input requires bf16 or f32 out"));
-        }
-    } else {
-        if (sout->dtype != DT_BF16 && sout->dtype != DT_F32 && sout->dtype != DT_U8) {
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE,
-                                      "ERR_DTYPE wgmma_grouped_gemm e4m3 input requires bf16, f32, or u8 (e4m3) out"));
-        }
-    }
-    bool bias_is_f32 = false;
-    if (sbias) {
-        if (sbias->dtype != DT_BF16 && sbias->dtype != DT_F32) {
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_grouped_gemm bias must be bf16 or f32"));
-        }
-        bias_is_f32 = (sbias->dtype == DT_F32);
-    }
-    if (salpha && salpha->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE wgmma_grouped_gemm alpha must be f32"));
-    }
-
-    if (sx->numel != x_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm x numel != total_M*K"));
-    }
-    if (sw->numel != w_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm w numel != G*N*K"));
-    }
-    if (soff->numel != off_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm offsets numel != G+1"));
-    }
-    if (sbias && sbias->numel != gn) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm bias numel != G*N"));
-    }
-    if (salpha && salpha->numel != desc->G) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm alpha numel != G"));
-    }
-    if (sout->numel != out_numel) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE wgmma_grouped_gemm out numel != total_M*N"));
-    }
-
-    rc = ffi_swish_ln_check_disjoint(slots, handles, G_COUNT, write_mask, "wgmma_grouped_gemm");
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
-    if (desc->G == 0 || desc->total_M == 0 || desc->N == 0) {
-        return ffi_leave(RT_FFI_OK);
-    }
-
-    RtSm90Dtype in_dt = (sx->dtype == DT_U8) ? RT_SM90_DT_E4M3 : RT_SM90_DT_BF16;
-    RtSm90Dtype out_dt = (sout->dtype == DT_F32) ? RT_SM90_DT_F32
-                         : ((sout->dtype == DT_U8) ? RT_SM90_DT_E4M3 : RT_SM90_DT_BF16);
+    RtSlot *sx = slots[G_X], *sw = slots[G_W], *soff = slots[G_OFF];
+    RtSlot *sbias = slots[G_BIAS], *salpha = slots[G_ALPHA], *sout = slots[G_OUT];
+    RtSm90Dtype in_dt = (RtSm90Dtype)sinfo.v0, out_dt = (RtSm90Dtype)sinfo.v1;
+    bool bias_is_f32 = (sinfo.v2 != 0);
 
     if (!st->is_cuda) {
         rc = ffi_wgmma_grouped_gemm_cpu(

@@ -13,6 +13,7 @@
 ;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/m13_cr7_zerocopy_dl_test.aln --run main
 
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.runtime_bulk :as bulk)
 (import sh :as sh)
 (import str :as s)
@@ -326,9 +327,10 @@
       (print "[SKIP] HSTU dispatch rule harness: cc not found")
       (let* ((src (sh/path-join dir "hstu_rule.c"))
              (bin (sh/path-join dir "hstu_rule"))
+             (w2f (rb/w2-leaf-flags "." dir))
              (_w (check (sh/write-atomic src (rule-harness) 384) "write rule harness"))
-             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin
-                                   "-pthread" "-ldl" "-lm") ""))
+             (b (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src)
+                                     w2f (list "-o" bin "-pthread" "-ldl" "-lm")) ""))
              (_b (check (fx= 0 (at b 0)) (cat "build rule harness: " (at b 2))))
              (rr (sh/exec-cmd (list bin) "")))
         (check (and (fx= 0 (at rr 0)) (s/contains (at rr 1) "HSTU_RULE_OK")) (cat "rule harness: " (at rr 1) (at rr 2)))

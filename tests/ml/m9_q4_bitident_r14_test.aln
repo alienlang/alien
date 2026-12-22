@@ -131,11 +131,12 @@
       (error (cat "chmod failed for wrapper " wrapper)))))
 
 ;; Compiles ext/ml/alien_ml_rt.c with argv-prefix plus the shared strict flags, raising on any diagnostic.
-(def- build-rt! ((label str) (argv-prefix (list str)) (out-bin str)) -> str (!io !exec)
-  (let* ((argv (append argv-prefix
+(def- build-rt! ((label str) (argv-prefix (list str)) (out-bin str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((w2f (rb/w2-leaf-flags "." (sh/dirname out-bin)))
+         (argv (append argv-prefix
                        (list "-std=c11" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                             "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c" "-o" out-bin
-                             "-pthread" "-ldl" "-lm")))
+                             "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                       w2f (list "-o" out-bin "-pthread" "-ldl" "-lm")))
          (res (sh/exec-cmd argv "")))
     (if (fx= (at res 0) 0)
       (progn
@@ -494,8 +495,10 @@
         (print "  [SKIP] rt_cuda_fill_u64_async grid clamp unit test: gcc not found")
         (let* ((src (sh/path-join tmpdir "fill_clamp.c"))
                (bin (sh/path-join tmpdir "fill_clamp"))
+               (w2f (rb/w2-leaf-flags "." tmpdir))
                (_w (write-file src (fill-clamp-c-src)))
-               (cc (sh/exec-cmd (list gcc "-std=c11" "-O0" "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm") ""))
+               (cc (sh/exec-cmd (append (list gcc "-std=c11" "-O0" "-Iext/ml" src)
+                                        w2f (list "-o" bin "-pthread" "-ldl" "-lm")) ""))
                (_c (assert-eq (cat "compile fill clamp unit test: " (at cc 2)) 0 (at cc 0)))
                (run (sh/exec-cmd (list bin) "")))
           (assert-eq (cat "fill clamp unit test exit code: " (at run 1)) 0 (at run 0))

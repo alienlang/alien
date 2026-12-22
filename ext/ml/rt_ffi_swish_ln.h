@@ -12,6 +12,10 @@
  * ffi_join_async_if_pending and before ALIEN_ML_RT_FFI_SELFTEST.
  */
 
+#ifndef ALIEN_ML_HAVE_W2G_LEAVES
+#error "rt_ffi_swish_ln.h requires -DALIEN_ML_HAVE_W2G_LEAVES and rt_w2g_ffi_leaves.o"
+#endif
+
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
@@ -27,6 +31,32 @@
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+
+#ifndef ALIEN_ML_W2G_FFI_DECLS_DEFINED
+#define ALIEN_ML_W2G_FFI_DECLS_DEFINED
+typedef struct { uint64_t handle, addr, nbytes, alloc_bytes; int64_t numel; uint64_t meta; } W2gFfiSlot;
+typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } W2gFfiOut;
+static inline void w2gf_pack_slot(W2gFfiSlot *dst, uint64_t h, const RtSlot *s) {
+    if (!s) { memset(dst, 0, sizeof(*dst)); return; }
+    size_t eb = rt_dtype_size(s->dtype);
+    dst->handle = h; dst->addr = s->is_cuda ? (uint64_t)s->dev_ptr : (uint64_t)(uintptr_t)s->host_ptr;
+    dst->nbytes = (uint64_t)s->nbytes; dst->alloc_bytes = (uint64_t)s->alloc_bytes; dst->numel = s->numel;
+    dst->meta = ((uint64_t)(uint8_t)s->dtype) | (((uint64_t)(uint8_t)eb) << 8) | (UINT64_C(1) << 16) |
+                (s->is_cuda ? (UINT64_C(1) << 17) : 0u) | (s->is_external ? (UINT64_C(1) << 18) : 0u);
+}
+#endif
+extern int64_t w2gf_as_e4m3_to_f32_bits(int64_t b);
+extern int64_t w2gf_as_f32_bits_to_e4m3(int64_t u);
+extern int64_t w2gf_as_f32_bits_to_e5m2(int64_t u);
+extern int64_t w2gf_as_f32_amax_u32(const uint8_t *buf, int64_t len, int64_t n);
+extern int64_t w2gf_as_quant_f32_to_fp8(const uint8_t *src, int64_t slen, uint8_t *dst, int64_t dlen, int64_t n, int64_t is_e5m2);
+extern int64_t w2gf_as_validate_backing(const uint8_t *slot, int64_t slen);
+extern int64_t w2gf_as_check_disjoint(const uint8_t *slots, int64_t slen, int64_t cnt, int64_t wmask, uint8_t *outp, int64_t olen);
+extern int64_t w2gf_as_sid_find(const uint8_t *tbl, int64_t tlen, int64_t cnt, int64_t stride, int64_t sid);
+extern int64_t w2gf_as_swish_fwd_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_swish_fwd_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_swish_bwd_desc_check(const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
+extern int64_t w2gf_as_swish_bwd_slots_check(const uint8_t *slots, int64_t slen, const uint8_t *desc, int64_t dlen, uint8_t *out, int64_t olen);
 
 _Static_assert(RT_FFI_SWISHLN_SILU_LN == (uint32_t)RT_SWISHLN_SILU_LN &&
                    RT_FFI_SWISHLN_GATED_LN == (uint32_t)RT_SWISHLN_GATED_LN &&
@@ -224,89 +254,24 @@ static int32_t ffi_swish_ln_ensure_scratch(RtState *st, FfiSwishLnEntry *e,
  * Bit-exact OFP8 (E4M3FN & E5M2) and scalar math helpers for CPU reference
  * ------------------------------------------------------------------------- */
 
-/* Shared bit-exact OFP8 E4M3FN decode used by rt_ffi_swish_ln.h, rt_ffi_sm90a_wgmma.h, and rt_ffi_fp8_lt.h. */
+/* Shared bit-exact OFP8 E4M3FN / E5M2 codecs delegated to freestanding Alien-S (w2gf_as_*). */
 static inline float ffi_ofp8_e4m3_to_f32(uint8_t b) {
-    uint32_t sign = ((uint32_t)(b & 0x80u)) << 24;
-    uint32_t e = ((uint32_t)(b & 0x78u)) >> 3;
-    uint32_t m = (uint32_t)(b & 0x07u);
-    uint32_t bits;
-    if (e == 15u && m == 7u) {
-        bits = 0x7fc00000u; /* canonical qNaN */
-    } else if (e > 0u) {
-        bits = sign | ((e + 120u) << 23) | (m << 20);
-    } else if (m == 0u) {
-        bits = sign;
-    } else {
-        uint32_t shift = (m >= 4u) ? 1u : ((m >= 2u) ? 2u : 3u);
-        uint32_t ef = 121u - shift;
-        uint32_t mf = (m << shift) & 0x07u;
-        bits = sign | (ef << 23) | (mf << 20);
-    }
+    uint32_t bits = (uint32_t)w2gf_as_e4m3_to_f32_bits((int64_t)b);
     float out;
     memcpy(&out, &bits, sizeof(out));
     return out;
 }
 
-/* Bit-exact match to sm_80 _sw_f32_to_e4m3 and sm_89+ cvt.rn.satfinite.e4m3x2.f32. */
 static inline uint8_t ffi_swish_ln_f32_to_e4m3(float src) {
-    uint32_t t0;
-    memcpy(&t0, &src, sizeof(t0));
-    uint32_t sign = (t0 & 0x80000000u) >> 24;
-    uint32_t mag = t0 & 0x7fffffffu;
-    if (mag > 0x7f800000u) return 0x7fu; /* canonical NaN */
-    uint32_t exp = mag >> 23;
-    uint32_t frac = mag & 0x007fffffu;
-    uint32_t dst;
-    if (mag < 0x3c800000u) {
-        if (exp < 117u) {
-            dst = 0u;
-        } else {
-            uint32_t sig = frac | 0x00800000u;
-            uint32_t shift = 141u - exp; /* 21..24 */
-            dst = sig >> shift;
-            uint32_t rem = sig << (32u - shift);
-            if (rem > 0x80000000u || (rem == 0x80000000u && (dst & 1u))) dst++;
-        }
-    } else if (exp >= 136u) {
-        dst = 0x7eu;
-    } else {
-        dst = ((exp - 120u) << 3) | (frac >> 20);
-        uint32_t tail = (frac & 0x000fffffu) + (dst & 1u);
-        if (tail > 0x00080000u) dst++;
-    }
-    if (dst > 0x7eu) dst = 0x7eu;
-    return (uint8_t)(dst | sign);
+    uint32_t u;
+    memcpy(&u, &src, sizeof(u));
+    return (uint8_t)w2gf_as_f32_bits_to_e4m3((int64_t)u);
 }
 
-/* Bit-exact match to sm_80 _sw_f32_to_e5m2 and sm_89 cvt.rn.satfinite.e5m2x2.f32. */
 static inline uint8_t ffi_swish_ln_f32_to_e5m2(float src) {
-    uint32_t t0;
-    memcpy(&t0, &src, sizeof(t0));
-    uint32_t sign = (t0 & 0x80000000u) >> 24;
-    uint32_t mag = t0 & 0x7fffffffu;
-    if (mag > 0x7f800000u) return 0x7fu; /* canonical NaN */
-    uint32_t exp = mag >> 23;
-    uint32_t frac = mag & 0x007fffffu;
-    uint32_t dst;
-    if (mag < 0x38800000u) {
-        if (exp < 110u) {
-            dst = 0u;
-        } else {
-            uint32_t sig = frac | 0x00800000u;
-            uint32_t shift = 134u - exp; /* 22..24 */
-            dst = sig >> shift;
-            uint32_t rem = sig << (32u - shift);
-            if (rem > 0x80000000u || (rem == 0x80000000u && (dst & 1u))) dst++;
-        }
-    } else if (exp >= 143u) {
-        dst = 0x7bu;
-    } else {
-        dst = ((exp - 112u) << 2) | (frac >> 21);
-        uint32_t tail = (frac & 0x001fffffu) + (dst & 1u);
-        if (tail > 0x00100000u) dst++;
-    }
-    if (dst > 0x7bu) dst = 0x7bu;
-    return (uint8_t)(dst | sign);
+    uint32_t u;
+    memcpy(&u, &src, sizeof(u));
+    return (uint8_t)w2gf_as_f32_bits_to_e5m2((int64_t)u);
 }
 
 static inline uint32_t ffi_swish_ln_abs_u32(float v) {
@@ -370,23 +335,6 @@ static int32_t ffi_common_lookup_slot(RtState *st, uint64_t h, bool required,
     return RT_FFI_OK;
 }
 
-/* Rejects any non-empty writable output overlapping any other non-empty input or output. */
-static int32_t ffi_swish_ln_check_disjoint(RtSlot *const *slots, const uint64_t *handles,
-                                           unsigned count, uint32_t write_mask, const char *op) {
-    for (unsigned i = 0; i < count; ++i) {
-        if (!slots[i] || slots[i]->nbytes == 0) continue;
-        for (unsigned j = i + 1; j < count; ++j) {
-            if (!slots[j] || slots[j]->nbytes == 0) continue;
-            if ((write_mask & ((1u << i) | (1u << j))) == 0u) continue;
-            if (handles[i] == handles[j] || ffi_common_slots_overlap(slots[i], slots[j])) {
-                return ffi_fail(RT_FFI_E_INVAL,
-                                "ERR_INVALID_ARG %s writable output overlaps another operand", op);
-            }
-        }
-    }
-    return RT_FFI_OK;
-}
-
 static void ffi_swish_ln_invalidate_writes(RtState *st, RtSlot *const *slots, const uint64_t *handles,
                                            unsigned count, uint32_t write_mask) {
     bool any_written = false;
@@ -401,18 +349,6 @@ static void ffi_swish_ln_invalidate_writes(RtState *st, RtSlot *const *slots, co
     }
     if (any_written) ht_dense_invalidate(st);
     if (any_external_cpu) rt_wpack_release_state(st);
-}
-
-static int32_t ffi_swish_ln_check_amax_dtype(const RtSlot *s, const char *op) {
-    if (!s) return RT_FFI_OK;
-    if (s->dtype != DT_U32 && s->dtype != DT_I32 && s->dtype != DT_F32) {
-        return ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE %s global_amax must be u32, i32, or f32", op);
-    }
-    if (s->numel != 1) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE %s global_amax must have numel == 1 (got %" PRId64 ")",
-                        op, s->numel);
-    }
-    return RT_FFI_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -709,27 +645,13 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_prepare(RtFfiState *handle, int64_t dwd
 }
 
 RT_FFI_API int32_t alien_ml_ffi_swish_ln_fwd(RtFfiState *handle, const RtFfiSwishLnFwdDesc *desc) {
-    if (desc == NULL) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_fwd NULL desc");
-    }
-    if (desc->reserved != 0u) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_fwd non-zero reserved field");
-    }
-    if (desc->mode > RT_FFI_SWISHLN_GATED_RMS) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_fwd invalid mode %u", desc->mode);
-    }
-    if (desc->M < 0 || desc->D < 0) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_fwd negative shape M=%" PRId64 " D=%" PRId64,
-                        desc->M, desc->D);
-    }
-    if (desc->M > 0 && desc->D > 0 && desc->M > INT64_MAX / desc->D) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd M*D overflow");
-    }
-    if (!isfinite(desc->eps) || !(desc->eps > 0.0f)) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_fwd eps must be finite > 0");
-    }
-    if (!isfinite(desc->fp8_inv_scale) || desc->fp8_inv_scale < 0.0f) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_fwd fp8_inv_scale must be finite >= 0");
+    if (desc == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_fwd NULL desc");
+    W2gFfiOut plan = {0};
+    int64_t drc = w2gf_as_swish_fwd_desc_check((const uint8_t *)desc, (int64_t)sizeof(*desc),
+                                               (uint8_t *)&plan, (int64_t)sizeof(plan));
+    if (drc != 0) {
+        return ffi_fail(RT_FFI_E_INVAL, "%s swish_ln_fwd invalid descriptor (%d)",
+                        drc == 4 ? "ERR_SHAPE" : "ERR_INVALID_ARG", (int)drc);
     }
 
     RtState *st = NULL;
@@ -767,91 +689,23 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_fwd(RtFfiState *handle, const RtFfiSwis
                                 (1u << F_MEAN) | (1u << F_RSTD) | (1u << F_RSC) | (1u << F_GAMAX);
 
     RtSlot *slots[F_COUNT] = {0};
+    W2gFfiSlot ws[F_COUNT];
     for (unsigned i = 0; i < F_COUNT; ++i) {
         rc = ffi_common_lookup_slot(st, handles[i], i == F_X, "swish_ln", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
+        w2gf_pack_slot(&ws[i], handles[i], slots[i]);
     }
-
-    RtSlot *sx = slots[F_X];
-    if (sx->dtype != DT_BF16 && sx->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd x must be bf16 or f32"));
+    W2gFfiOut sinfo = {0};
+    int64_t src = w2gf_as_swish_fwd_slots_check((const uint8_t *)ws, (int64_t)sizeof(ws),
+                                                (const uint8_t *)desc, (int64_t)sizeof(*desc),
+                                                (uint8_t *)&sinfo, (int64_t)sizeof(sinfo));
+    if (src != 0) {
+        if (src < 20) return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd dtype mismatch (%d)", (int)src));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "%s swish_ln_fwd operand shape or overlap error (%d)",
+                                  src == 31 ? "ERR_INVALID_ARG" : "ERR_SHAPE", (int)src));
     }
-    bool is_f32 = (sx->dtype == DT_F32);
-    int64_t md = desc->M * desc->D;
-
-    if (sx->numel != md) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd x numel %" PRId64 " != M*D (%" PRId64 ")",
-                                  sx->numel, md));
-    }
-    if (slots[F_RES]) {
-        if (slots[F_RES]->dtype != sx->dtype)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd res dtype must match x"));
-        if (slots[F_RES]->numel != md)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd res numel != M*D"));
-    }
-    if (slots[F_ROUT]) {
-        if (slots[F_ROUT]->dtype != sx->dtype)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd res_out dtype must match x"));
-        if (slots[F_ROUT]->numel != md)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd res_out numel != M*D"));
-    }
-    if (slots[F_YOUT]) {
-        if (slots[F_YOUT]->dtype != sx->dtype)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd y_out dtype must match x"));
-        if (slots[F_YOUT]->numel != md)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd y_out numel != M*D"));
-    }
-    if (slots[F_YFP8]) {
-        if (slots[F_YFP8]->dtype != DT_U8)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd y_fp8 must be u8"));
-        if (slots[F_YFP8]->numel != md)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd y_fp8 numel != M*D"));
-    }
-
-    bool wb_is_f32 = false;
-    if (slots[F_GAM]) {
-        if (slots[F_GAM]->dtype != DT_BF16 && slots[F_GAM]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd gamma must be bf16 or f32"));
-        if (slots[F_GAM]->numel != desc->D)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd gamma numel != D"));
-        wb_is_f32 = (slots[F_GAM]->dtype == DT_F32);
-    }
-    if (slots[F_BET]) {
-        if (slots[F_BET]->dtype != DT_BF16 && slots[F_BET]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd beta must be bf16 or f32"));
-        if (slots[F_BET]->numel != desc->D)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd beta numel != D"));
-        if (slots[F_GAM] && slots[F_BET]->dtype != slots[F_GAM]->dtype)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd gamma and beta dtypes must match"));
-        wb_is_f32 = (slots[F_BET]->dtype == DT_F32);
-    }
-    if (slots[F_MEAN]) {
-        if (slots[F_MEAN]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd mean must be f32"));
-        if (slots[F_MEAN]->numel != desc->M)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd mean numel != M"));
-    }
-    if (slots[F_RSTD]) {
-        if (slots[F_RSTD]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd rstd must be f32"));
-        if (slots[F_RSTD]->numel != desc->M)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd rstd numel != M"));
-    }
-    if (slots[F_RSC]) {
-        if (slots[F_RSC]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_fwd row_scale must be f32"));
-        if (slots[F_RSC]->numel != desc->M)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_fwd row_scale numel != M"));
-    }
-    rc = ffi_swish_ln_check_amax_dtype(slots[F_GAMAX], "swish_ln_fwd");
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
-    rc = ffi_swish_ln_check_disjoint(slots, handles, F_COUNT, write_mask, "swish_ln_fwd");
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
-    if (desc->M == 0 || desc->D == 0) {
-        return ffi_leave(RT_FFI_OK);
-    }
+    bool is_f32 = (sinfo.v0 != 0), wb_is_f32 = (sinfo.v1 != 0);
+    if (plan.v1 != 0) return ffi_leave(RT_FFI_OK);
 
     if (!st->is_cuda) {
         rc = ffi_swish_ln_fwd_cpu(slots[F_X], slots[F_RES], slots[F_GAM], slots[F_BET],
@@ -891,41 +745,16 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_fwd(RtFfiState *handle, const RtFfiSwis
 }
 
 RT_FFI_API int32_t alien_ml_ffi_swish_ln_bwd(RtFfiState *handle, const RtFfiSwishLnBwdDesc *desc) {
-    if (desc == NULL) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_bwd NULL desc");
+    if (desc == NULL) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_bwd NULL desc");
+    W2gFfiOut plan = {0};
+    int64_t drc = w2gf_as_swish_bwd_desc_check((const uint8_t *)desc, (int64_t)sizeof(*desc),
+                                               (uint8_t *)&plan, (int64_t)sizeof(plan));
+    if (drc != 0) {
+        return ffi_fail(RT_FFI_E_INVAL, "%s swish_ln_bwd invalid descriptor (%d)",
+                        (drc == 4 || drc == 7) ? "ERR_SHAPE" : "ERR_INVALID_ARG", (int)drc);
     }
-    if (desc->reserved != 0u) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_bwd non-zero reserved field");
-    }
-    if (desc->mode > RT_FFI_SWISHLN_GATED_RMS) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_bwd invalid mode %u", desc->mode);
-    }
-    if (desc->M < 0 || desc->D < 0) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_bwd negative shape M=%" PRId64 " D=%" PRId64,
-                        desc->M, desc->D);
-    }
-    if (desc->M > 0 && desc->D > 0 && desc->M > INT64_MAX / desc->D) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd M*D overflow");
-    }
-    if (!isfinite(desc->fp8_inv_scale) || desc->fp8_inv_scale < 0.0f) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_bwd fp8_inv_scale must be finite >= 0");
-    }
-    if (desc->tiles < 0 || desc->tiles > 65535) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG swish_ln_bwd tiles %d out of range [0, 65535]",
-                        (int)desc->tiles);
-    }
-
-    int64_t tiles = (int64_t)desc->tiles;
-    if (tiles == 0) {
-        int64_t auto_t = (desc->M / 8) + ((desc->M % 8) != 0 ? 1 : 0);
-        if (auto_t < 1) auto_t = 1;
-        if (auto_t > 32) auto_t = 32;
-        tiles = auto_t;
-    }
-    if (desc->D > 0 && tiles > INT64_MAX / desc->D) {
-        return ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd tiles*D overflow");
-    }
-    int64_t part_elems = tiles * desc->D;
+    int64_t tiles = plan.v1, part_elems = plan.v2;
+    bool dwdb_grid_ok = (plan.v3 != 0);
 
     RtState *st = NULL;
     int32_t rc = ffi_enter(handle, false, &st);
@@ -967,112 +796,23 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_bwd(RtFfiState *handle, const RtFfiSwis
     bool is_rms = (desc->mode & 2u) != 0u;
 
     RtSlot *slots[B_COUNT] = {0};
+    W2gFfiSlot ws[B_COUNT];
     for (unsigned i = 0; i < B_COUNT; ++i) {
         bool req = (i == B_DY || i == B_XIN || i == B_RSTD || (!is_rms && i == B_MEAN));
         rc = ffi_common_lookup_slot(st, handles[i], req, "swish_ln", names[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
+        w2gf_pack_slot(&ws[i], handles[i], slots[i]);
     }
-
-    RtSlot *sdy = slots[B_DY];
-    RtSlot *sxin = slots[B_XIN];
-    if (sdy->dtype != DT_BF16 && sdy->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd dy must be bf16 or f32"));
+    int64_t src = w2gf_as_swish_bwd_slots_check((const uint8_t *)ws, (int64_t)sizeof(ws),
+                                                (const uint8_t *)desc, (int64_t)sizeof(*desc),
+                                                (uint8_t *)&plan, (int64_t)sizeof(plan));
+    if (src != 0) {
+        if (src < 20) return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd dtype mismatch (%d)", (int)src));
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "%s swish_ln_bwd operand shape or overlap error (%d)",
+                                  src == 33 ? "ERR_INVALID_ARG" : "ERR_SHAPE", (int)src));
     }
-    if (sxin->dtype != sdy->dtype) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd x_in dtype must match dy"));
-    }
-    bool is_f32 = (sdy->dtype == DT_F32);
-    int64_t md = desc->M * desc->D;
-
-    if (sdy->numel != md || sxin->numel != md) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd dy/x_in numel != M*D"));
-    }
-    if (slots[B_MEAN]) {
-        if (slots[B_MEAN]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd mean must be f32"));
-        if (slots[B_MEAN]->numel != desc->M)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd mean numel != M"));
-    }
-    if (slots[B_RSTD]->dtype != DT_F32) {
-        return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd rstd must be f32"));
-    }
-    if (slots[B_RSTD]->numel != desc->M) {
-        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd rstd numel != M"));
-    }
-
-    bool wb_is_f32 = false;
-    if (slots[B_GAM]) {
-        if (slots[B_GAM]->dtype != DT_BF16 && slots[B_GAM]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd gamma must be bf16 or f32"));
-        if (slots[B_GAM]->numel != desc->D)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd gamma numel != D"));
-        wb_is_f32 = (slots[B_GAM]->dtype == DT_F32);
-    }
-    if (slots[B_BET]) {
-        if (slots[B_BET]->dtype != DT_BF16 && slots[B_BET]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd beta must be bf16 or f32"));
-        if (slots[B_BET]->numel != desc->D)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd beta numel != D"));
-        if (slots[B_GAM] && slots[B_BET]->dtype != slots[B_GAM]->dtype)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd gamma and beta dtypes must match"));
-        wb_is_f32 = (slots[B_BET]->dtype == DT_F32);
-    }
-    if (slots[B_DX]) {
-        if (slots[B_DX]->dtype != sdy->dtype)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd dx_out dtype must match dy"));
-        if (slots[B_DX]->numel != md)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd dx_out numel != M*D"));
-    }
-    if (slots[B_DXFP8]) {
-        if (slots[B_DXFP8]->dtype != DT_U8)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd dx_e5m2 must be u8"));
-        if (slots[B_DXFP8]->numel != md)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd dx_e5m2 numel != M*D"));
-    }
-    if (slots[B_RSC]) {
-        if (slots[B_RSC]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd row_scale must be f32"));
-        if (slots[B_RSC]->numel != desc->M)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd row_scale numel != M"));
-    }
-    rc = ffi_swish_ln_check_amax_dtype(slots[B_GAMAX], "swish_ln_bwd");
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
-    bool out_wb_bf16 = false;
-    if (slots[B_DG]) {
-        if (slots[B_DG]->dtype != DT_F32 && slots[B_DG]->dtype != DT_BF16)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd dgamma must be f32 or bf16"));
-        if (slots[B_DG]->numel != desc->D)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd dgamma numel != D"));
-        out_wb_bf16 = (slots[B_DG]->dtype == DT_BF16);
-    }
-    if (slots[B_DB]) {
-        if (slots[B_DB]->dtype != DT_F32 && slots[B_DB]->dtype != DT_BF16)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd dbeta must be f32 or bf16"));
-        if (slots[B_DB]->numel != desc->D)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd dbeta numel != D"));
-        if (slots[B_DG] && slots[B_DB]->dtype != slots[B_DG]->dtype)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd dgamma and dbeta dtypes must match"));
-        out_wb_bf16 = (slots[B_DB]->dtype == DT_BF16);
-    }
-    if (slots[B_PDG]) {
-        if (slots[B_PDG]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd part_dg must be f32"));
-        if (slots[B_DG] && slots[B_PDG]->numel < part_elems)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd part_dg numel < tiles*D"));
-    }
-    if (slots[B_PDB]) {
-        if (slots[B_PDB]->dtype != DT_F32)
-            return ffi_leave(ffi_fail(RT_FFI_E_DTYPE, "ERR_DTYPE swish_ln_bwd part_db must be f32"));
-        if (slots[B_DB] && slots[B_PDB]->numel < part_elems)
-            return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd part_db numel < tiles*D"));
-    }
-
-    rc = ffi_swish_ln_check_disjoint(slots, handles, B_COUNT, write_mask, "swish_ln_bwd");
-    if (rc != RT_FFI_OK) return ffi_leave(rc);
-
-    bool need_dx = (slots[B_DX] != NULL || slots[B_DXFP8] != NULL || slots[B_RSC] != NULL || slots[B_GAMAX] != NULL);
-    bool need_dwdb = (slots[B_DG] != NULL || slots[B_DB] != NULL);
+    bool is_f32 = (plan.v0 != 0), wb_is_f32 = (plan.v1 != 0), out_wb_bf16 = (plan.v2 != 0);
+    bool need_dx = (plan.v3 != 0), need_dwdb = (plan.v4 != 0);
 
     if (desc->D == 0 || (!need_dx && !need_dwdb)) {
         return ffi_leave(RT_FFI_OK);
@@ -1124,9 +864,7 @@ RT_FFI_API int32_t alien_ml_ffi_swish_ln_bwd(RtFfiState *handle, const RtFfiSwis
     CUdeviceptr pdg_ptr = 0, pdb_ptr = 0;
     bool used_internal_scratch = false;
     if (need_dwdb) {
-        int64_t gx1 = (desc->D / 32) + ((desc->D % 32) != 0);
-        int64_t gx2 = (desc->D / 256) + ((desc->D % 256) != 0);
-        if (gx1 > 0x7FFFFFFFLL || gx2 > 0x7FFFFFFFLL) {
+        if (!dwdb_grid_ok) {
             return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_SHAPE swish_ln_bwd D exceeds dwdb grid limit"));
         }
         bool need_internal = (slots[B_DG] != NULL && slots[B_PDG] == NULL) ||

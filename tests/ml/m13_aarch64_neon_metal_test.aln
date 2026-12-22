@@ -69,23 +69,24 @@
     t))
 
 ;; Compiles ext/ml/alien_ml_rt.c under strict warning flags to verify zero regressions.
-(def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (x86 bool) (timer str)) -> bool (!io !exec)
+(def- verify-daemon-builds! ((dir str) (gcc-bin any) (clang-bin any) (x86 bool) (timer str)) -> bool (!io !fs !fs-ro !exec)
   (let ((exe-nat (sh/path-join dir "alien_ml_rt_native"))
         (exe-no512 (sh/path-join dir "alien_ml_rt_no512"))
         (exe-clang (sh/path-join dir "alien_ml_rt_clang"))
-        (obj-mtl (sh/path-join dir "rt_metal_ops_stub.o")))
+        (obj-mtl (sh/path-join dir "rt_metal_ops_stub.o"))
+        (w2f (rtb/w2-leaf-flags "." dir)))
     (if (null gcc-bin)
       (print "[SKIP] x86-64 gcc daemon builds: gcc not found")
       (let ((gcc (str gcc-bin)))
         (checked! timer "600"
-          (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
-            "ext/ml/alien_ml_rt.c" "-o" exe-nat "-pthread" "-ldl" "-lm"))
+          (append (list gcc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                  (append w2f (list "-o" exe-nat "-pthread" "-ldl" "-lm"))))
         (print "[PASS] gcc -O3 -march=native -Werror ext/ml/alien_ml_rt.c")
         (if x86
           (progn
             (checked! timer "600"
-              (list gcc "-std=c11" "-O2" "-mno-avx512f" "-Wall" "-Wextra" "-Werror"
-                "ext/ml/alien_ml_rt.c" "-o" exe-no512 "-pthread" "-ldl" "-lm"))
+              (append (list gcc "-std=c11" "-O2" "-mno-avx512f" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                      (append w2f (list "-o" exe-no512 "-pthread" "-ldl" "-lm"))))
             (print "[PASS] gcc -O2 -mno-avx512f -Werror ext/ml/alien_ml_rt.c"))
           (print "[SKIP] gcc -O2 -mno-avx512f build: x86-64-only flag, non-x86-64 host"))
         (checked! timer "60"
@@ -96,8 +97,8 @@
       (print "[SKIP] x86-64 clang daemon build: clang not found")
       (let ((clang (str clang-bin)))
         (checked! timer "600"
-          (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-            "ext/ml/alien_ml_rt.c" "-o" exe-clang "-pthread" "-ldl" "-lm"))
+          (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                  (append w2f (list "-o" exe-clang "-pthread" "-ldl" "-lm"))))
         (print "[PASS] clang -O2 -Werror ext/ml/alien_ml_rt.c")))
     t))
 

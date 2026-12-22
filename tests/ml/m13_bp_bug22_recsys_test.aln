@@ -17,6 +17,7 @@
 (import ml.pt_import :as pt)
 (import ml.recsys_serve :as rs)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.serve_gpu :as sg)
 (import ml.serve_gpu_pack :as pk)
 (import ml.tensor :as ten)
@@ -241,13 +242,14 @@
       "}\n")))
 
 ;; Runs Gate 1 by compiling and executing the C runtime probe with -std=c11 -Wall -Wextra -Werror.
-(def- gate1-c-probe! ((tmpdir str) (cc-bin str)) -> bool (!io !fs !exec !try)
+(def- gate1-c-probe! ((tmpdir str) (cc-bin str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmpdir "bp_bug22_probe.c"))
          (bin (sh/path-join tmpdir "bp_bug22_probe"))
+         (w2f (rb/w2-leaf-flags "." tmpdir))
          (_w (write-file src (c-probe-source)))
          (cc (sh/exec-timeout 180 nil
-               (list cc-bin "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                     src "-lm" "-lpthread" "-ldl" "-o" bin) ""))
+               (append (list cc-bin "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src)
+                       (append w2f (list "-lm" "-lpthread" "-ldl" "-o" bin))) ""))
          (_cc (check (fx= (at cc 0) 0) (cat "compile C probe failed: " (at cc 2))))
          (rr (sh/exec-timeout 60 nil (list bin) ""))
          (_rr (check (fx= (at rr 0) 0) (cat "run C probe failed: " (at rr 2)))))
@@ -313,9 +315,10 @@
 ;; Runs Gate 3b: CR9-W4 ERR_PARSE NUL-byte pre-0x03 daemon fallback parity & 0 leaks.
 (def- gate3b-pre0x03-fallback! ((tmpdir str) (cc-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((pre-bin (sh/path-join tmpdir "alien_ml_rt_pre0x03"))
+         (w2f (rb/w2-leaf-flags "." tmpdir))
          (cc (sh/exec-timeout 180 nil
-               (list cc-bin "-std=c11" "-O1" "-DRT_SHM_BIN_BULK_INTO=0xFEu"
-                     "ext/ml/alien_ml_rt.c" "-lm" "-lpthread" "-ldl" "-o" pre-bin) ""))
+               (append (list cc-bin "-std=c11" "-O1" "-DRT_SHM_BIN_BULK_INTO=0xFEu" "ext/ml/alien_ml_rt.c")
+                       (append w2f (list "-lm" "-lpthread" "-ldl" "-o" pre-bin))) ""))
          (_cc (check (fx= (at cc 0) 0) (cat "compile pre-0x03 daemon failed: " (at cc 2))))
          (p (save-mlp! tmpdir))
          (marker (sh/path-join tmpdir "pre0x03_fallback_called.txt"))
