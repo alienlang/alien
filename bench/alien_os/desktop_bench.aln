@@ -2,7 +2,7 @@
 ;;; bench/alien_os/desktop_bench.aln -- Comprehensive Section 11.1 benchmark suite for the
 ;;; AlienOS Desktop Shell: Native x86-64 (-O2) vs C11 (-O3) AND Wasm32 (-O2) vs V8 JavaScript,
 ;;; adverse workloads, 0 B T0/T1/T2 footprint delta, stripped/gzip Wasm sizes, JSON artifact
-;;; (bench/alien_os/desktop_results.json), and mobile-readable 390px Light/Dark SVGs.
+;;; (bench/alien_os/results/desktop_results.json), and mobile-readable 390px Light/Dark SVGs.
 ;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 11.1, 11.3.
 
 (import result :as res)
@@ -216,13 +216,13 @@
              (cbin (sh/path-join tdir "desktop_c_ref"))
              (wb (sh/path-join tdir "desktop_bench.wasm"))
              (t2-obj (sh/path-join tdir "t2_os_ref.o"))
-             (cc (if has-gcc (sh/exec-cmd (list "gcc" "-O3" "-std=c11" "bench/alien_os/desktop_c_ref.c" "-o" cbin) "") (vec 1 "" "no gcc")))
+             (cc (if has-gcc (sh/exec-cmd (list "gcc" "-O3" "-std=c11" "bench/alien_os/rivals/desktop_c_ref.c" "-o" cbin) "") (vec 1 "" "no gcc")))
              (cr (if (fx= (at cc 0) 0) (sh/exec-cmd (list cbin) "") (vec 1 "" "c_ref skipped")))
              (wc (if has-node (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
                                                  "--wasm-strip" "--wasm-no-eh" "--gc-size" "134217728" "--wasm-max-pages" "8192" "--lib-dir" "lib"
                                                  "--file" "bench/alien_os/desktop_bench_wasm.aln" "--out-obj" wb) "")
                    (vec 1 "" "no node")))
-             (jr (if (fx= (at wc 0) 0) (sh/exec-cmd (list "node" "bench/alien_os/desktop_js_ref.mjs" wb) "") (vec 1 "" "wasm skipped")))
+             (jr (if (fx= (at wc 0) 0) (sh/exec-cmd (list "node" "bench/alien_os/rivals/desktop_js_ref.mjs" wb) "") (vec 1 "" "wasm skipped")))
              ;; Empirically compile T2 os_ref_life and verify 0 desktop symbols in its linked ELF object!
              (t2c (sh/exec-cmd (list "./build/alien" "--lib" "-O2" "--lib-dir" "lib" "--file" "lib/os_ref_life.aln" "--out-obj" t2-obj) ""))
              (t2sym (if (fx= (at t2c 0) 0)
@@ -338,10 +338,10 @@
                     "adverse" (map "surfaces_56_scene_us" dt-adv "paint_rects" (len (disp/uiscene-paints sc56)))
                     "footprint" (map "t2_desktop_symbol_delta" t2-delta "kernel_wasm_raw_bytes" k-raw
                                      "kernel_wasm_gzip_bytes" k-gz)))
-         (_wj (write-file "bench/alien_os/desktop_results.json" (cat (json/stringify res-obj) "\n")))
-         (_wl (write-file "bench/alien_os/desktop_bench_light.svg"
+         (_wj (write-file "bench/alien_os/results/desktop_results.json" (cat (json/stringify res-obj) "\n")))
+         (_wl (write-file "bench/alien_os/charts/desktop_bench_light.svg"
                           (render-svg nil nat-c10-p50 c-c10-p50 nat-c100-p50 c-c100-p50 w-c10-p50 j-c10-p50 w-c100-p50 j-c100-p50 nat-st-p50 c-st-p50 k-gz)))
-         (_wd (write-file "bench/alien_os/desktop_bench_dark.svg"
+         (_wd (write-file "bench/alien_os/charts/desktop_bench_dark.svg"
                           (render-svg t nat-c10-p50 c-c10-p50 nat-c100-p50 c-c100-p50 w-c10-p50 j-c10-p50 w-c100-p50 j-c100-p50 nat-st-p50 c-st-p50 k-gz))))
     (print (cat "NATIVE Root6:     p50=" (str (pct-i64 s-r6 50 100)) " ns, p99=" (str (pct-i64 s-r6 99 100)) " ns (target <50/<150 ns)"))
     (print (cat "NATIVE Compact48: p50=" (fmt2 nat-c48-p50) " us, p99=" (fmt2 nat-c48-p99) " us (target <40/<120 us)"))

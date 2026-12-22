@@ -39,7 +39,7 @@
   (def- find-entry2 (xs k1 v1 k2 v2)
     (if (vecp xs) (find-entry2-loop xs k1 v1 k2 v2 0 (len xs)) nil))
 
-  ;; Extracts one native arm metric from bench/alien_os/results.json converted to the panel unit.
+  ;; Extracts one native arm metric from bench/alien_os/results/results.json converted to the panel unit.
   (def- os-work-metric (os-map wid label kind)
     (let ((w (find-entry (get-or os-map "workloads" nil) "id" wid)))
       (if (null w)
@@ -54,12 +54,12 @@
               ((equal kind "us") (f64/ ns (f64* iters 1000.0)))
               (t (f64/ ns iters))))))))
 
-  ;; Extracts median_ns_per_iter from a section of bench/alien_os/kvm_md_results.json.
+  ;; Extracts median_ns_per_iter from a section of bench/alien_os/results/kvm_md_results.json.
   (def- kvm-ns (kvm-map sec wid arm)
     (let ((e (find-entry2 (get-or kvm-map sec nil) "workload" wid "arm" arm)))
       (if (mapp e) (valid-pos-float (get-or e "median_ns_per_iter" nil)) nil)))
 
-  ;; Extracts one numeric metric from bench/alien_os/density_results.json workload/arm median.
+  ;; Extracts one numeric metric from bench/alien_os/results/density_results.json workload/arm median.
   (def- den-metric (den-map wid arm mkey)
     (let ((w (find-entry (get-or den-map "workloads" nil) "id" wid)))
       (if (null w)
@@ -307,7 +307,7 @@
   ;; Grid 2: AlienOS /dev/kvm Hardware-MMU Microkernel vs C & Linux (os-kvm-1..4)
   ;; ===========================================================================
 
-  ;; Builds the 4 responsive Light/Dark /dev/kvm hardware-MMU panels from bench/alien_os/kvm_md_results.json.
+  ;; Builds the 4 responsive Light/Dark /dev/kvm hardware-MMU panels from bench/alien_os/results/kvm_md_results.json.
   (def- build-os-kvm-panels (bench-dir kvm)
     (if (or (not (mapp kvm)) (null (get-or kvm "guest" nil)))
       nil
@@ -401,7 +401,7 @@
   ;; Grid 3: AlienOS 1,000-Domain Density, 4-Stage RPC & Fault Storm (os-den-1..4)
   ;; ===========================================================================
 
-  ;; Builds the 4 responsive Light/Dark density panels from bench/alien_os/density_results.json.
+  ;; Builds the 4 responsive Light/Dark density panels from bench/alien_os/results/density_results.json.
   (def- build-os-density-panels (bench-dir den)
     (if (or (not (mapp den)) (null (get-or den "workloads" nil)))
       nil

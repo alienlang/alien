@@ -12,7 +12,7 @@
 ;;;       with ALIEN_ML_PLAN_CGRAPH=1: outputs track the CPU plan step for step, every plan captures
 ;;;       (captures >= 1) and replays (replays >= 10), and no handle leaks after PLAN_FREE.
 ;;;   (3) The same parity and CUDA Graph checks on a physical GPU when one is available ([SKIP] otherwise).
-;;;   (4) PyTorch CUDA parity through bench/ml/bench_gpu_recsys_plan.aln --parity-only when a GPU and a
+;;;   (4) PyTorch CUDA parity through bench/ml/recsys/bench_gpu_recsys_plan.aln --parity-only when a GPU and a
 ;;;       PyTorch interpreter (ALIEN_ML_TORCH_PY or ALIEN_BENCH_PY) are available ([SKIP] otherwise).
 ;;;   (5) Optional: --asan builds an ASan + UBSan daemon with the compiler san_probe finds (ALIEN_ML_SAN_CC,
 ;;;       ALIEN_ML_SANITIZER_CC, clang, gcc, cc; [SKIP] when none links the sanitizers) and reruns gate (2) on mock CUDA.
@@ -411,7 +411,7 @@
       (gemm-acts! cpu dev (cdr acts) ga gb gbias gres))))
 
 ;; ---------------------------------------------------------------------------
-;; Plans (compact DLRM and HSTU; same op structure as bench/ml/bench_gpu_recsys_plan.aln)
+;; Plans (compact DLRM and HSTU; same op structure as bench/ml/recsys/bench_gpu_recsys_plan.aln)
 ;; ---------------------------------------------------------------------------
 
 ;; Appends one op line; returns (ops . "r:<reg>").
@@ -1384,7 +1384,7 @@
                     ((sh/exec-p "build/alien-run") "build/alien-run")
                     ((stringp r) r)
                     (t "alien-run"))))
-              (r (sh/exec-cmd (list runner "bench/ml/bench_gpu_recsys_plan.aln" "--py" py "--parity-only" "1" "--rows" "1000") ""))
+              (r (sh/exec-cmd (list runner "bench/ml/recsys/bench_gpu_recsys_plan.aln" "--py" py "--parity-only" "1" "--rows" "1000") ""))
               (out (cat (at r 1) (at r 2))))
          (check (cat "PyTorch parity run failed: " (s/trunc out 4000 "...")) (s/contains out "BENCH_GPU_RECSYS_PLAN_PARITY_PASSED"))
          (print "[M12] PyTorch CUDA parity PASS (DLRM f32 / INT8 fwd + train step, HSTU fwd + train step at bench shapes)")

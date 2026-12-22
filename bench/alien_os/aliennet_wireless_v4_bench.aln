@@ -4,7 +4,7 @@
 ;;;   1. 4-slot interleaved BLE ACL frag+reasm (4 x 256 B ATT_READ_RSP at MPS=27 B = 40 fragments).
 ;;;   2. Scalar root os-wl-v4-failover-route-ok (100,000 ops accept & reject).
 ;;;   3. Canonical AOSWL1 v2 encode + decode + WV1..WV16 validate on canonical failover fixture.
-;;; Writes bench/alien_os/aliennet_wireless_v4_results.json.
+;;; Writes bench/alien_os/results/aliennet_wireless_v4_results.json.
 
 (import result :as res)
 (import os_net_wl_abi_v4 :as v4abi)

@@ -56,7 +56,7 @@
 
 ;; Run from the repository root after updating density_results.json and its standalone SVG.
 (def xa-cli-main () -> i64 (!fs-ro !try !io)
-  (let* ((decoded (j/decode (read-file "bench/alien_os/density_results.json")))
+  (let* ((decoded (j/decode (read-file "bench/alien_os/results/density_results.json")))
          (data (if (eq (car decoded) 'ok) (cdr decoded) (error (cdr decoded))))
          (work (get data "workloads")) (svg (chart/svg data)))
     (require (equal svg (read-file "docs/assets/charts/bench-os-density.svg")) "density chart is stale")

@@ -1,0 +1,61 @@
+{
+  "alien_o2": {
+    "aoswl1_v2_checksum": 1215000,
+    "aoswl1_v2_codec_validate_ns": 38.73,
+    "ble_4slot_40frag_ns": 221.74,
+    "ble_checksum": 3100000,
+    "wl4_r5_accept_chk": 100000,
+    "wl4_r5_accept_ns": 1.02,
+    "wl4_r5_reject_chk": 0,
+    "wl4_r5_reject_ns": 1.02
+  },
+  "arch": "x86-64",
+  "benchmarks": {
+    "aoswl1_v2_checksum": 1215000,
+    "aoswl1_v2_codec_validate_ns": 38.73,
+    "ble_4slot_40frag_ns": 221.74,
+    "ble_checksum": 3100000,
+    "wl4_r5_accept_chk": 100000,
+    "wl4_r5_accept_ns": 1.02,
+    "wl4_r5_reject_chk": 0,
+    "wl4_r5_reject_ns": 1.02
+  },
+  "footprint": {
+    "t1_stripped_o2_bytes": 4738320,
+    "t1_tls_stripped_o2_bytes": 7060928
+  },
+  "optimization": "-O2",
+  "rivals": {
+    "c11_o3": {
+      "benchmarks": {
+        "aoswl1_v2_checksum": 1215000,
+        "aoswl1_v2_codec_validate_ns": 38.97,
+        "ble_4slot_40frag_ns": 299.84,
+        "ble_checksum": 3100000,
+        "wl4_r5_accept_chk": 100000,
+        "wl4_r5_accept_ns": 4.23,
+        "wl4_r5_reject_chk": 0,
+        "wl4_r5_reject_ns": 3.9
+      },
+      "flags": "gcc -O3 -march=native",
+      "source": "bench/alien_os/rivals/aliennet_wireless_v4_c_ref.c"
+    },
+    "rust_o3": {
+      "benchmarks": {
+        "aoswl1_v2_checksum": 1215000,
+        "aoswl1_v2_codec_validate_ns": 54.67,
+        "ble_4slot_40frag_ns": 241.74,
+        "ble_checksum": 3100000,
+        "wl4_r5_accept_chk": 100000,
+        "wl4_r5_accept_ns": 1.73,
+        "wl4_r5_reject_chk": 0,
+        "wl4_r5_reject_ns": 1.73
+      },
+      "flags": "rustc -C opt-level=3 -C target-cpu=native",
+      "source": "bench/alien_os/rivals/aliennet_wireless_v4_rs_ref.rs"
+    }
+  },
+  "schema": "aliennet_wireless_v4_bench_v2",
+  "spec": "docs/ALIEN-OS-WIRELESS-V4-DESIGN.md#7",
+  "wired_wireless_closure_modules": 0
+}

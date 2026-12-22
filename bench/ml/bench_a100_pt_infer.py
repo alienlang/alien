@@ -27,7 +27,7 @@ Usage:
   python3 bench/ml/bench_a100_pt_infer.py --mode check-parity --parity-dir ./parity_tmp
   python3 bench/ml/bench_a100_pt_infer.py --mode merge --aln-run-groups 'aln_r0.json;aln_r1.json;aln_r2.json' \\
       --pt-run-groups 'pt_r0.json;pt_r1.json;pt_r2.json' --parity-json parity.json \\
-      --out-json bench/ml/results_a100_infer.json
+      --out-json bench/ml/results/results_a100_infer.json
 """
 
 from __future__ import annotations
@@ -1462,7 +1462,7 @@ def merge_scorecard(
     porcelain = _cmd_out(["git", "status", "--porcelain"])
     dirty_lines = [
         ln for ln in porcelain.splitlines()
-        if ln.strip() and not ln.strip().endswith("bench/ml/results_a100_infer.json")
+        if ln.strip() and not ln.strip().endswith("bench/ml/results/results_a100_infer.json")
     ]
     git_dirty = len(dirty_lines) > 0
 
@@ -1506,7 +1506,7 @@ def merge_scorecard(
                 "bench_pt_3x": "for r in 0 1 2; do for m in llama3_1b llama3_3b llama3_8b; do for dt in bf16 f32 w8a16 w4a16; do ${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode bench --models $m --dtypes $dt --ctx-len 128 --iters 12 --seed 0 --out-json $TMPDIR/pt_r${r}_${m}_$dt.json; done; done; done",
                 "diag_classic_cublas": "for m in llama3_1b llama3_3b llama3_8b; do ALIEN_ML_NO_CUBLASLT_GEMM=1 ./build/bench_a100_aln --call main -- --mode bench --models $m --dtypes f32,bf16 --ctx-len 128 --iters 12 --rt build/alien-ml-rt --out-json $TMPDIR/diag_nolt_$m.json; done",
                 "wiring_ab": "build the pre-wiring bench from the parent commit as build/bench_a100_aln_base, then for i in 0 1 2; do for b in base new; do run --dtypes bf16 for llama3_1b and llama3_8b into $TMPDIR/ab_${b}_${i}_<model>.json; done; done",
-                "merge": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode merge --aln-run-groups '<r0 per-model files>;<r1 ...>;<r2 ...>' --pt-run-groups '<r0 per-(model,dtype) files>;<r1 ...>;<r2 ...>' --parity-json $TMPDIR/parity.json --diag-nolt-jsons <diag files> --ab-base-groups <...> --ab-new-groups <...> --git-commit <measured commit> --out-json bench/ml/results_a100_infer.json",
+                "merge": "${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_pt_infer.py --mode merge --aln-run-groups '<r0 per-model files>;<r1 ...>;<r2 ...>' --pt-run-groups '<r0 per-(model,dtype) files>;<r1 ...>;<r2 ...>' --parity-json $TMPDIR/parity.json --diag-nolt-jsons <diag files> --ab-base-groups <...> --ab-new-groups <...> --git-commit <measured commit> --out-json bench/ml/results/results_a100_infer.json",
             },
         },
         "hardware": {
