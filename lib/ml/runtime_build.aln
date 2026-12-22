@@ -6,7 +6,7 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into compute-rt-src-hash)
 
   ;; Filters directory entry names to C, header, and Objective-C sources (*.c, *.h, *.m).
   (def- filter-c-h-files ((entries (list str)) (acc (list str))) -> (list str)
@@ -105,14 +105,25 @@
         (cat "isa=" (string-join isa ",")))))
 
   ;; Computes the daemon cache key over ext/ml/*.{c,h,m}, ext/ml/kernels/*.aln, emitter lib deps, mode, and host ISA.
-  (def- compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)
-                             (gen-spirv-p bool) (gen-msl-p bool)) -> str !fs-ro
+  (def compute-rt-src-hash ((repo-root str) (src-dir str) (asan-p bool) (gen-ptx-p bool)
+                            (gen-spirv-p bool) (gen-msl-p bool)) -> str !fs-ro
     (let* ((entries (sys-readdir src-dir))
            (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
            (kdir (sh/path-join src-dir "kernels"))
            (k-files (if (sh/dir-p kdir) (s/sort-strings (filter-aln-files (sys-readdir kdir) nil)) nil))
-           (lib-deps (list "lib/common_util.aln" "lib/ml/math_pure.aln"
-                           "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln"))
+           (base-deps (list "lib/common_util.aln" "lib/ml/math_pure.aln"
+                            "lib/ml/cuda_gemm_sym.aln" "lib/ml/cuda_ptx_util.aln"))
+           (ptx-deps (if gen-ptx-p
+                       (list "lib/crypto.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln"
+                             "lib/crypto_hash.aln" "lib/crypto_scalar25519.aln"
+                             "lib/ml/bin_codec.aln" "lib/ml/num.aln" "lib/ml/gpu_ir.aln"
+                             "lib/ml/gpu_verify_v2.aln" "lib/ml/ptx_emit.aln" "lib/ml/ptx_emit_sm80.aln"
+                             "lib/ml/ptx_opt.aln" "lib/ml/ptx_parse.aln" "lib/ml/ptx_verify_isa.aln" "lib/ml/ptx_verify_o2.aln"
+                             "lib/ml/gpu_math.aln" "lib/ptx_emit_cabi.aln"
+                             "lib/ptx_emit_cabi_sm100.aln" "lib/ptx_emit_cabi_verify.aln"
+                             "lib/result.aln" "lib/sh.aln" "lib/str.aln")
+                       nil))
+           (lib-deps (append base-deps ptx-deps))
            (mode-tag (cat (if asan-p
                             "rt-v4:asan=1:no-recover:-march=native-ffp-contract=off"
                             "rt-v4:asan=0:-O3-march=native-ffp-contract=off")

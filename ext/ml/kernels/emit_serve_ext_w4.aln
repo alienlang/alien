@@ -487,6 +487,7 @@
                                           (cg/c-set "gb" 'u32 (u/u64-to-u32 (u/u64-div (u/u64-mul (u/u32-to-u64 (u/v-u32 "G")) (u/u32-to-u64 (u/v-u32 "sn"))) (u/u32-to-u64 (u/v-u32 "S"))))))))))
                                 nil)))
                           nil)))))
+                (cg/c-cp-wait 0)
                 (cg/c-let "mb_base" 'u32 (u/u32-add (u/u32-add (u/v-u32 "m0") (u/u32-shl (u/v-u32 "wm") (u/u32-lit 6))) (u/u32-shr (u/v-u32 "lane") (u/u32-lit 2))))
                 (cg/c-let "nb_base" 'u32 (u/u32-add (u/u32-add (u/v-u32 "n0") (u/u32-shl (u/v-u32 "wn") (u/u32-lit 5))) (u/u32-shl (u/u32-and (u/v-u32 "lane") (u/u32-lit 3)) (u/u32-lit 1))))
                 (cg/c-let "ea0" 'f32 (u/f32-lit 0.0)) (cg/c-let "ea1" 'f32 (u/f32-lit 0.0))

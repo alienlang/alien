@@ -1,0 +1,1058 @@
+;;; lib/ml/ptx_verify_isa.aln -- Authoritative PTX opcode, modifier, ISA feature-floor, and operand validator.
+;;;
+;;; 100% pure (--caps none). Shared by lib/ml/ptx_verify_o2.aln to keep ISA legality tables and
+;;; operand/register-class validators modular and strictly verified against ptxas 12.9 & 13.5.
+
+(module ml.ptx_verify_isa
+  (export trim-s tok-end pfx-p str-in-p parse-uint parse-ptx-uint valid-sym-ident-p
+          split-op split-ops-csv split-top-ops-go unbracket unbrace
+          has-shared-mod-p has-pfx-mod-p cp-bulk-modeled-p cp-bulk-store-p cp-unmodeled-p
+          ptx-mod-list ptx-op-parts-ok-p ptx-floor-err ptx-op-count ptx-min-ops
+          record-reg-decl lookup-reg-ty reg-ty-bits reg-int-bits-ok-p bracket-reg-ok-p
+          tcgen05-ops-err mov-b-width-err red-atom-vec-ops-err cp-async-imm-err
+          mma-sp-sel-err cvt-ops-err v8-ops-err dp4a-ops-ok-p warp-mask-ok-p)
+
+  ;; Advances i by step (+1 or -1) past ASCII whitespace (space, tab, LF, CR).
+  (def- skip-ws ((s str) (i i64) (lim i64) (step i64)) -> i64
+    (if (if (fx> step 0) (fx>= i lim) (fx<= i lim)) i
+      (let ((b (byte s (if (fx> step 0) i (fx- i 1)))))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ i step) lim step) i))))
+  ;; Trims leading and trailing ASCII whitespace from s.
+  (def trim-s ((s str)) -> str
+    (let* ((n (len s)) (lo (skip-ws s 0 n 1)) (hi (skip-ws s n 0 -1))) (if (fx>= lo hi) "" (sub s lo hi))))
+  ;; Scans forward to the end of a whitespace/semicolon-delimited PTX token.
+  (def tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i (let ((b (byte s i))) (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 59)) i (tok-end s (fx+ i 1) n)))))
+  ;; Returns t iff s starts with prefix pfx.
+  (def pfx-p ((s str) (pfx str)) -> bool (and (fx<= (len pfx) (len s)) (string-eq-at s 0 pfx)))
+  ;; Returns t iff string s equals some element of xs.
+  (def str-in-p ((s str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in-p s (cdr xs)))))
+  ;; Parses a non-negative decimal integer string, returning -1 on invalid input.
+  (def parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (if (fx= n 0) -1 acc)
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57) (fx> acc 1000000000)) -1 (parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
+  ;; Parses a non-negative radix-base integer token, returning -1 on invalid input.
+  (def- parse-radix ((s str) (i i64) (n i64) (base i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((b (byte s i))
+             (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                      (t -1))))
+        (if (or (fx< d 0) (fx>= d base) (fx> acc 1000000000)) -1
+          (parse-radix s (fx+ i 1) n base (fx+ (fx* acc base) d))))))
+  ;; Parses a non-negative PTX integer literal (0x/0X hex, 0b/0B binary, 0... octal, or decimal), returning -1 on error.
+  (def parse-ptx-uint ((s str)) -> i64
+    (let* ((n0 (len s))
+           (n (if (and (fx> n0 1) (fx= (byte s (fx- n0 1)) 85)) (fx- n0 1) n0)))
+      (cond ((fx<= n 0) -1)
+            ((fx= (byte s 0) 48)
+             (cond ((fx= n 1) 0)
+                   ((and (fx> n 2) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88))) (parse-radix s 2 n 16 0))
+                   ((and (fx> n 2) (or (fx= (byte s 1) 98) (fx= (byte s 1) 66))) (parse-radix s 2 n 2 0))
+                   (t (parse-radix s 1 n 8 0))))
+            (t (parse-uint s 0 n 0)))))
+  ;; Returns t iff b is a valid PTX identifier character ([A-Za-z0-9_$]).
+  (def- ident-ch-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
+  ;; Returns t iff every byte in s[i..n) is a valid PTX identifier character.
+  (def- valid-ident-go ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((ident-ch-p (byte s i)) (valid-ident-go s (fx+ i 1) n)) (t nil)))
+  ;; Returns t iff s is a valid non-register PTX symbol identifier.
+  (def valid-sym-ident-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (let ((c0 (byte s 0)))
+             (and (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122)) (fx= c0 95) (fx= c0 36))
+                  (or (not (or (fx= c0 95) (fx= c0 36))) (fx> n 1))
+                  (valid-ident-go s 1 n))))))
+  ;; Scans end index of a PTX %register token starting after '%'.
+  (def- scan-reg-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122)) (fx= b 95))
+          (scan-reg-tok-end s (fx+ i 1) n) i))))
+
+  ;; Strict opcode roots (the text before the first '.'); unknown or bogus roots fail closed.
+  (def- ptx-roots () -> (list str)
+    '("ld" "ldu" "st" "mov" "cvt" "cvta" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl"
+      "shr" "setp" "selp" "set" "bra" "ret" "exit" "bar" "barrier" "cp" "mma" "ldmatrix" "stmatrix" "wgmma" "tcgen05" "fence" "membar"
+      "mbarrier" "atom" "red" "shfl" "vote" "redux" "activemask" "elect" "mapa" "setmaxnreg" "nanosleep" "rcp" "sqrt" "rsqrt" "ex2"
+      "lg2" "sin" "cos" "tanh" "prmt" "dp4a" "bfe" "bfi" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap"))
+  ;; Exact allowlist of PTX opcode modifiers (TMA-only and tcgen05-only tokens are handled by dedicated validators).
+  (def ptx-mod-list () -> (list str)
+    '("s8" "s16" "s32" "s64" "u8" "u16" "u32" "u64" "b8" "b16" "b32" "b64" "b128" "f16" "f16x2" "bf16" "bf16x2" "f32" "f64" "tf32"
+      "e4m3" "e5m2" "e4m3x2" "e5m2x2" "e2m1" "e2m1x2" "e2m3" "e3m2" "e2m3x2" "e3m2x2" "ue8m0" "ue8m0x2" "pred" "global" "shared"
+      "shared::cta" "shared::cluster" "param" "const" "generic" "to" "wide" "lo" "hi" "cc" "rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi"
+      "rna" "ftz" "noftz" "ftu" "sat" "satfinite" "relu" "approx" "full" "NaN" "xorsign" "abs" "eq" "ne" "lt" "le" "gt"
+      "ge" "ls" "hs" "equ" "neu" "ltu" "leu" "gtu" "geu" "num" "nan" "and" "or" "xor" "not" "add" "inc" "dec" "min" "max" "exch" "cas"
+      "popc" "uni" "up" "down" "bfly" "idx" "all" "any" "ballot" "finite" "infinite" "number" "notanumber" "normal" "subnormal"
+      "relaxed" "acquire" "release" "acq_rel" "sc" "weak" "volatile" "mmio" "cta" "gpu" "sys" "gl" "cluster" "nc" "ca" "cg" "cs" "lu"
+      "cv" "wb" "wt" "L1::no_allocate" "L1::evict_last" "L1::evict_first" "L1::evict_normal" "L1::evict_unchanged" "L2::evict_last"
+      "L2::evict_first" "L2::evict_normal" "L2::64B" "L2::128B" "L2::256B" "L2::cache_hint" "v2" "v4" "v8" "async" "commit_group"
+      "wait_group" "wait_all" "read" "sync" "aligned" "mma_async" "fence" "proxy" "alias" "mbarrier_init" "init" "arrive"
+      "arrive_drop" "wait" "try_wait" "test_wait" "parity" "expect_tx" "complete_tx" "pending_count" "inval" "noinc" "red" "row"
+      "col" "sp" "sp::ordered_metadata" "trans" "m8n8" "m16n16" "x1" "x2" "x4" "prefetch"))
+  ;; Splits a PTX opcode string on '.' into (root mod1 mod2 ...).
+  (def split-op ((op str) (i i64) (acc (list str))) -> (list str)
+    (let ((d (string-find op "." i)))
+      (if (fx< d 0) (reverse (cons (sub op i (len op)) acc))
+        (split-op op (fx+ d 1) (cons (sub op i d) acc)))))
+  ;; Returns t iff any modifier in mods is "shared" or begins with "shared::".
+  (def has-shared-mod-p ((mods (list str))) -> bool
+    (cond ((null mods) nil) ((or (equal (car mods) "shared") (pfx-p (car mods) "shared::")) t) (t (has-shared-mod-p (cdr mods)))))
+  ;; Returns t iff any modifier in mods starts with prefix pfx.
+  (def has-pfx-mod-p ((mods (list str)) (pfx str)) -> bool
+    (cond ((null mods) nil) ((pfx-p (car mods) pfx) t) (t (has-pfx-mod-p (cdr mods) pfx))))
+  ;; Returns t iff every byte of s[j..n) is an ASCII digit.
+  (def- digits-rest-p ((s str) (j i64) (n i64)) -> bool
+    (cond ((fx>= j n) t) ((and (fx>= (byte s j) 48) (fx<= (byte s j) 57)) (digits-rest-p s (fx+ j 1) n)) (t nil)))
+  ;; Returns t iff s[i..n) is a non-empty run of ASCII digits.
+  (def- digits-p ((s str) (i i64) (n i64)) -> bool (and (fx< i n) (digits-rest-p s i n)))
+  ;; Returns t iff m is an MMA shape modifier m<digits>n<digits>k<digits>.
+  (def- mma-shape-mod-p ((m str)) -> bool
+    (let* ((n (len m)) (np (string-find m "n" 0)) (kp (string-find m "k" 0)))
+      (and (fx> n 0) (fx= (byte m 0) 109) (fx> np 1) (fx> kp (fx+ np 1)) (digits-p m 1 np)
+           (digits-p m (fx+ np 1) kp) (digits-p m (fx+ kp 1) n))))
+  ;; Returns t iff m is a TMA tensor rank modifier 1d..5d.
+  (def- tma-rank-mod-p ((m str)) -> bool
+    (and (fx= (len m) 2) (fx= (byte m 1) 100) (fx>= (byte m 0) 49) (fx<= (byte m 0) 53)))
+  ;; Returns t iff modifier m is a memory address space or memory ordering qualifier.
+  (def- mem-mod-p ((m str)) -> bool
+    (or (pfx-p m "shared::")
+        (str-in-p m '("shared" "global" "local" "param" "const" "generic" "relaxed" "acquire" "release" "acq_rel" "sc"
+                      "volatile" "weak" "mmio"))))
+  ;; Returns t iff modifier m is legal on a mov instruction (types and vector widths only).
+  (def- mov-mod-p ((m str)) -> bool
+    (str-in-p m '("b8" "b16" "b32" "b64" "b128" "u8" "u16" "u32" "u64" "s8" "s16" "s32" "s64"
+                  "f16" "f32" "f64" "pred" "f16x2" "bf16x2" "v2" "v4")))
+  ;; Returns t iff modifier m is legal on a cvt instruction (numeric/fp8/pack types and rounding/sat only; never b*).
+  (def- cvt-mod-p ((m str)) -> bool
+    (str-in-p m '("u8" "u16" "u32" "u64" "s8" "s16" "s32" "s64" "f16" "bf16" "f32" "f64" "tf32" "f16x2" "bf16x2"
+                  "e4m3" "e5m2" "e4m3x2" "e5m2x2" "e2m1" "e2m1x2" "e2m3" "e3m2" "e2m3x2" "e3m2x2" "ue8m0" "ue8m0x2"
+                  "rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "sat" "satfinite" "ftz" "ftu" "relu")))
+  ;; Returns t iff root is an arithmetic, bitwise, comparison, or control opcode that forbids memory qualifiers.
+  (def- arith-ctrl-root-p ((root str)) -> bool
+    (str-in-p root '("add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "neg" "abs" "and" "or" "xor" "not" "shl" "shr"
+                     "setp" "selp" "set" "bra" "ret" "exit" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "prmt"
+                     "bfe" "bfi" "dp4a" "popc" "clz" "brev" "copysign" "testp" "lop3" "trap")))
+  ;; Classifies a PTX modifier token into its semantic category for multiplicity and ordering checks.
+  (def- ptx-mod-cat ((m str)) -> sym
+    (cond
+      ((str-in-p m '("s8" "s16" "s32" "s64" "u8" "u16" "u32" "u64" "b8" "b16" "b32" "b64" "b128"
+                     "f16" "f16x2" "bf16" "bf16x2" "f32" "f64" "tf32" "e4m3" "e5m2" "e4m3x2" "e5m2x2"
+                     "e2m1" "e2m1x2" "e2m3" "e3m2" "e2m3x2" "e3m2x2" "ue8m0" "ue8m0x2" "pred")) 'ty)
+      ((or (pfx-p m "shared::") (str-in-p m '("global" "shared" "param" "const" "generic" "local"))) 'space)
+      ((str-in-p m '("relaxed" "acquire" "release" "acq_rel" "sc" "weak" "volatile" "mmio")) 'order)
+      ((str-in-p m '("cta" "gpu" "sys" "gl" "cluster")) 'scope)
+      ((str-in-p m '("rn" "rz" "rm" "rp" "rni" "rzi" "rmi" "rpi" "rna" "approx" "full")) 'rnd)
+      ((str-in-p m '("v2" "v4" "v8")) 'vec)
+      ((str-in-p m '("ca" "cg" "cs" "lu" "cv" "wb" "wt" "nc")) 'cache)
+      ((str-in-p m '("eq" "ne" "lt" "le" "gt" "ge" "ls" "hs" "equ" "neu" "ltu" "leu" "gtu" "geu" "num" "nan")) 'cmp)
+      ((str-in-p m '("row" "col")) 'layout)
+      (t 'other)))
+  ;; Per-opcode modifier category bounds (min-ty max-ty max-sp max-ord max-sc max-rnd max-vec max-cac max-cmp).
+  (def- ptx-op-limits ((root str)) -> (list i64)
+    (cond
+      ((equal root "mov") '(1 1 0 0 0 0 1 0 0))
+      ((equal root "cvt") '(2 2 0 0 0 1 0 0 0))
+      ((equal root "dp4a") '(2 2 0 0 0 0 0 0 0))
+      ((str-in-p root '("ld" "ldu" "st")) '(1 1 1 1 1 0 1 1 0))
+      ((str-in-p root '("atom" "red")) '(1 1 1 1 1 0 1 1 0))
+      ((equal root "tcgen05") '(0 1 1 0 0 0 0 0 0))
+      ((equal root "fence") '(0 0 1 1 1 0 0 0 0))
+      ((equal root "membar") '(0 0 0 0 1 0 0 0 0))
+      ((equal root "cp") '(0 0 2 0 0 0 0 1 0))
+      ((equal root "setp") '(1 1 0 0 0 0 0 0 1))
+      ((equal root "set") '(2 2 0 0 0 0 0 0 1))
+      ((str-in-p root '("mma" "wgmma")) '(0 4 0 0 0 0 0 0 0))
+      ((str-in-p root '("ldmatrix" "stmatrix" "cvta")) '(1 1 1 0 0 0 0 0 0))
+      ((str-in-p root '("shfl" "vote" "redux")) '(1 1 0 0 0 0 0 0 0))
+      ((str-in-p root '("bar" "barrier" "mbarrier" "elect" "activemask" "nanosleep" "mapa" "setmaxnreg")) '(0 1 1 1 1 0 0 0 0))
+      (t '(1 1 0 0 0 1 0 0 0))))
+  ;; Returns t iff cache operator m is legal for memory root (ld vs st vs cp).
+  (def- cache-op-ok-p ((root str) (m str)) -> bool
+    (cond ((equal root "ld") (str-in-p m '("ca" "cg" "cs" "lu" "cv" "nc")))
+          ((equal root "st") (str-in-p m '("wb" "cg" "cs" "wt")))
+          ((equal root "cp") (str-in-p m '("cg" "ca")))
+          (t nil)))
+  ;; Returns t iff L2::64B/128B/256B prefetch hint is legal on root with full modifier list all-mods.
+  (def- l2-prefetch-ok-p ((root str) (all-mods (list str))) -> bool
+    (cond ((equal root "ld")
+           (not (or (has-shared-mod-p all-mods) (str-in-p "param" all-mods) (str-in-p "const" all-mods) (str-in-p "local" all-mods))))
+          ((equal root "cp")
+           (and (not (str-in-p "bulk" all-mods)) (str-in-p "async" all-mods)
+                (or (str-in-p "cg" all-mods) (str-in-p "ca" all-mods))))
+          (t nil)))
+  ;; Scans modifiers in one linear pass checking allowlist, opcode kind, cache/L2 legality, duplicates, caps, and order.
+  (def- ptx-mods-scan ((mods (list str)) (all-mods (list str)) (root str) (mset any) (kind sym) (seen any)
+                       (c-ty i64) (c-sp i64) (c-ord i64) (c-sc i64) (c-rnd i64) (c-vec i64) (c-cac i64) (c-cmp i64)
+                       (lim (list i64))) -> bool
+    (if (null mods)
+      (fx>= c-ty (nth 0 lim))
+      (let* ((m (car mods)) (c (ptx-mod-cat m))
+             (l2-bad (and (str-in-p m '("L2::64B" "L2::128B" "L2::256B")) (not (l2-prefetch-ok-p root all-mods))))
+             (cac-bad (and (eq c 'cache) (not (cache-op-ok-p root m))))
+             (v8-bad (and (equal m "v8")
+                          (or (not (str-in-p root '("ld" "st")))
+                              (not (str-in-p "global" all-mods))
+                              (not (str-in-p (last-str all-mods)
+                                             (if (equal root "st")
+                                               '("b8" "u8" "s8" "b16" "u16" "s16" "b32" "u32" "s32" "f32")
+                                               '("b8" "u8" "s8" "b32" "u32" "s32" "f32")))))))
+             (allow (and (not l2-bad) (not cac-bad) (not v8-bad)
+                         (or (has mset m) (and (str-in-p root '("mma" "wgmma")) (mma-shape-mod-p m)))
+                         (cond ((eq kind 'mov) (mov-mod-p m)) ((eq kind 'cvt) (cvt-mod-p m))
+                               ((eq kind 'no-mem) (not (mem-mod-p m))) (t t))))
+             (dup-bad (and (has seen m) (not (or (and (eq c 'ty) (fx> (nth 1 lim) 1))
+                                                 (and (eq c 'layout) (str-in-p root '("mma" "wgmma")))))))
+             (ord-bad (or (and (fx> c-ty 0) (not (eq c 'ty)))
+                          (and (eq c 'order) (or (fx> c-sc 0) (fx> c-sp 0) (fx> c-vec 0)))
+                          (and (eq c 'scope) (or (fx> c-sp 0) (fx> c-vec 0)))
+                          (and (or (eq c 'space) (eq c 'cache)) (fx> c-vec 0))))
+             (n-ty (if (eq c 'ty) (fx+ c-ty 1) c-ty)) (n-sp (if (eq c 'space) (fx+ c-sp 1) c-sp))
+             (n-ord (if (eq c 'order) (fx+ c-ord 1) c-ord)) (n-sc (if (eq c 'scope) (fx+ c-sc 1) c-sc))
+             (n-rnd (if (eq c 'rnd) (fx+ c-rnd 1) c-rnd)) (n-vec (if (eq c 'vec) (fx+ c-vec 1) c-vec))
+             (n-cac (if (eq c 'cache) (fx+ c-cac 1) c-cac)) (n-cmp (if (eq c 'cmp) (fx+ c-cmp 1) c-cmp)))
+        (and allow (not dup-bad) (not ord-bad)
+             (fx<= n-ty (nth 1 lim)) (fx<= n-sp (nth 2 lim)) (fx<= n-ord (nth 3 lim)) (fx<= n-sc (nth 4 lim))
+             (fx<= n-rnd (nth 5 lim)) (fx<= n-vec (nth 6 lim)) (fx<= n-cac (nth 7 lim)) (fx<= n-cmp (nth 8 lim))
+             (ptx-mods-scan (cdr mods) all-mods root mset kind (put seen m t)
+                            n-ty n-sp n-ord n-sc n-rnd n-vec n-cac n-cmp lim)))))
+  ;; Returns t iff mods is one of the exact legal Blackwell tcgen05.* instruction forms.
+  (def- tcgen05-parts-ok-p ((mods (list str))) -> bool
+    (or (equal mods '("alloc" "cta_group::1" "sync" "aligned" "shared::cta" "b32"))
+        (equal mods '("dealloc" "cta_group::1" "sync" "aligned" "b32"))
+        (equal mods '("relinquish_alloc_permit" "cta_group::1" "sync" "aligned"))
+        (equal mods '("fence::before_thread_sync"))
+        (equal mods '("fence::after_thread_sync"))
+        (equal mods '("wait::ld" "sync" "aligned"))
+        (equal mods '("wait::st" "sync" "aligned"))
+        (equal mods '("commit" "cta_group::1" "mbarrier::arrive::one" "b64"))
+        (equal mods '("commit" "cta_group::1" "mbarrier::arrive::one" "shared::cluster" "b64"))
+        (equal mods '("mma" "cta_group::1" "kind::f16"))
+        (equal mods '("mma" "cta_group::1" "kind::f8f6f4"))
+        (and (fx= (length mods) 6) (str-in-p (nth 0 mods) '("ld" "st"))
+             (equal (nth 1 mods) "sync") (equal (nth 2 mods) "aligned")
+             (equal (nth 3 mods) "32x32b")
+             (str-in-p (nth 4 mods) '("x1" "x2" "x4" "x8" "x16" "x32"))
+             (equal (nth 5 mods) "b32"))))
+  ;; Returns scalar float bit width (16/32/64), or 0 for non-standard-float types.
+  (def- flt-str-bits ((ty str)) -> i64
+    (cond ((or (equal ty "f16") (equal ty "bf16")) 16) ((equal ty "f32") 32) ((equal ty "f64") 64) (t 0)))
+  ;; Returns t iff .relu and .satfinite qualifiers are legal for cvt dst/src types (rejects cvt.relu.f32.f32, etc.).
+  (def- cvt-qual-ok-p ((dt str) (st str) (has-relu bool) (has-satf bool)) -> bool
+    (let ((relu-ok (or (not has-relu)
+                       (and (str-in-p dt '("f16" "bf16" "f16x2" "bf16x2" "e4m3x2" "e5m2x2"))
+                            (str-in-p st '("f32" "f16" "bf16" "f16x2")))))
+          (satf-ok (or (not has-satf)
+                       (str-in-p dt '("tf32" "f16" "bf16" "f16x2" "bf16x2"
+                                      "e4m3x2" "e5m2x2" "e2m1x2" "e2m3x2" "e3m2x2" "ue8m0x2")))))
+      (and relu-ok satf-ok)))
+  ;; Returns t iff a cvt modifier list has a legal rounding/type/qualifier pairing matching PTX ISA (zero fallback).
+  (def- cvt-parts-legal-p ((mods (list str))) -> bool
+    (let* ((int-tys '("s8" "u8" "s16" "u16" "s32" "u32" "s64" "u64"))
+           (n (length mods))
+           (has-irnd (or (str-in-p "rni" mods) (str-in-p "rzi" mods) (str-in-p "rmi" mods) (str-in-p "rpi" mods)))
+           (has-frnd (or (str-in-p "rn" mods) (str-in-p "rz" mods) (str-in-p "rm" mods) (str-in-p "rp" mods)))
+           (has-rn (str-in-p "rn" mods)) (has-rz (str-in-p "rz" mods)) (has-rp (str-in-p "rp" mods))
+           (has-rna (str-in-p "rna" mods)) (has-satf (str-in-p "satfinite" mods))
+           (has-relu (str-in-p "relu" mods))
+           (has-any (or has-irnd has-frnd has-rna)))
+      (if (fx< n 2) nil
+        (let* ((dt (nth (fx- n 2) mods)) (st (nth (fx- n 1) mods))
+               (db (flt-str-bits dt)) (sb (flt-str-bits st))
+               (di (str-in-p dt int-tys)) (si (str-in-p st int-tys)))
+          (and (cvt-qual-ok-p dt st has-relu has-satf)
+               (cond
+                 ((and (equal dt "tf32") (equal st "f32")) (or has-rna has-rn))
+                 (has-rna nil)
+                 ((and di si) (not has-any))
+                 ((and di (fx> sb 0)) has-irnd)
+                 ((and (fx> db 0) si) has-frnd)
+                 ((and (fx> db 0) (fx> sb 0))
+                  (cond ((fx> db sb) (not has-any))
+                        ((fx< db sb) has-frnd)
+                        ((equal dt st) (or (not has-any) (and has-irnd (str-in-p dt '("f32" "f64")))))
+                        (t nil)))
+                 ((and (str-in-p dt '("f16x2" "bf16x2")) (equal st "f32")) (or has-rn has-rz))
+                 ((and (str-in-p dt '("e4m3x2" "e5m2x2")) (str-in-p st '("f32" "f16x2"))) (and has-rn has-satf))
+                 ((and (equal dt "f16x2") (str-in-p st '("e4m3x2" "e5m2x2"))) has-rn)
+                 ((and (str-in-p dt '("e2m1x2" "e2m3x2" "e3m2x2")) (equal st "f32")) (and has-rn has-satf))
+                 ((and (equal dt "f16x2") (str-in-p st '("e2m1x2" "e2m3x2" "e3m2x2"))) has-rn)
+                 ((and (equal dt "ue8m0x2") (str-in-p st '("f32" "bf16x2"))) (or has-rz has-rp))
+                 ((and (equal dt "bf16x2") (equal st "ue8m0x2")) has-rn)
+                 (t nil)))))))
+  ;; Returns t iff every token in xs is in allowed with no duplicates.
+  (def- mods-subset-uniq-p ((xs (list str)) (allowed (list str)) (seen any)) -> bool
+    (if (null xs) t
+      (let ((m (car xs)))
+        (and (str-in-p m allowed) (not (has seen m)) (mods-subset-uniq-p (cdr xs) allowed (put seen m t))))))
+  ;; Returns t iff rank token rk is 3d, 4d, or 5d (required for TMA im2col/im2col_no_offs).
+  (def- tma-im2col-rank-p ((rk str)) -> bool (str-in-p rk '("3d" "4d" "5d")))
+  ;; Returns t iff mods is an exact positional Hopper/Blackwell TMA cp[.reduce].async.bulk instruction.
+  (def cp-bulk-modeled-p ((mods (list str))) -> bool
+    (let ((n (length mods)))
+      (cond
+        ((or (equal mods '("async" "bulk" "commit_group"))
+             (equal mods '("async" "bulk" "wait_group"))
+             (equal mods '("async" "bulk" "wait_group" "read"))) t)
+        ((and (fx>= n 8) (equal (nth 0 mods) "async") (equal (nth 1 mods) "bulk")
+              (equal (nth 2 mods) "tensor") (tma-rank-mod-p (nth 3 mods)))
+         (let* ((rk (nth 3 mods)) (s0 (nth 4 mods)) (s1 (nth 5 mods))
+                (mode (nth 6 mods)) (comp (nth 7 mods))
+                (tail (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr mods))))))))))
+           (cond
+             ((and (str-in-p s0 '("shared::cta" "shared::cluster")) (equal s1 "global"))
+              (and (or (equal mode "tile") (and (equal mode "im2col") (tma-im2col-rank-p rk)))
+                   (equal comp "mbarrier::complete_tx::bytes")
+                   (mods-subset-uniq-p tail (if (equal s0 "shared::cluster") '("multicast::cluster" "L2::cache_hint") '("L2::cache_hint")) (map))))
+             ((and (equal s0 "global") (equal s1 "shared::cta"))
+              (and (or (equal mode "tile") (and (equal mode "im2col_no_offs") (tma-im2col-rank-p rk)))
+                   (equal comp "bulk_group")
+                   (mods-subset-uniq-p tail '("L2::cache_hint") (map))))
+             (t nil))))
+        ((and (fx>= n 10) (equal (nth 0 mods) "reduce") (equal (nth 1 mods) "async")
+              (equal (nth 2 mods) "bulk") (equal (nth 3 mods) "tensor") (tma-rank-mod-p (nth 4 mods))
+              (equal (nth 5 mods) "global") (equal (nth 6 mods) "shared::cta")
+              (str-in-p (nth 7 mods) '("add" "min" "max" "inc" "dec" "and" "or" "xor"))
+              (or (equal (nth 8 mods) "tile") (and (equal (nth 8 mods) "im2col_no_offs") (tma-im2col-rank-p (nth 4 mods))))
+              (equal (nth 9 mods) "bulk_group"))
+         (mods-subset-uniq-p (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr mods)))))))))) '("L2::cache_hint") (map)))
+        (t nil))))
+  ;; Returns t iff mods represent a TMA bulk store or reduce (global destination from shared::cta source).
+  (def cp-bulk-store-p ((mods (list str))) -> bool
+    (or (and (fx>= (length mods) 6) (equal (nth 2 mods) "tensor")
+             (equal (nth 4 mods) "global") (str-in-p "bulk_group" mods))
+        (and (fx>= (length mods) 8) (equal (nth 0 mods) "reduce") (equal (nth 3 mods) "tensor")
+             (equal (nth 5 mods) "global") (str-in-p "bulk_group" mods))))
+  ;; Counts how many elements of mods appear in target list targets.
+  (def- count-in-list ((mods (list str)) (targets (list str)) (acc i64)) -> i64
+    (if (null mods) acc
+      (count-in-list (cdr mods) targets (if (str-in-p (car mods) targets) (fx+ acc 1) acc))))
+  ;; Returns the last element of a non-empty string list, or "".
+  (def- last-str ((xs (list str))) -> str
+    (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (last-str (cdr xs)))))
+  ;; Finds the first element of mods appearing in targets, or "".
+  (def- first-in-list ((mods (list str)) (targets (list str))) -> str
+    (cond ((null mods) "") ((str-in-p (car mods) targets) (car mods)) (t (first-in-list (cdr mods) targets))))
+  ;; Unified red/atom operation, type, .noftz, and vector (.v2/.v4) legality matrix verified against ptxas 12.9 & 13.5.
+  (def- red-atom-parts-legal-p ((root str) (mods (list str))) -> bool
+    (let* ((is-atom (equal root "atom"))
+           (ops (if is-atom '("add" "min" "max" "and" "or" "xor" "inc" "dec" "exch" "cas")
+                  '("add" "min" "max" "and" "or" "xor" "inc" "dec")))
+           (op-cnt (count-in-list mods ops 0))
+           (aop (first-in-list mods ops))
+           (ty (last-str mods))
+           (half-p (str-in-p ty '("f16" "f16x2" "bf16" "bf16x2")))
+           (noftz-ok (if half-p (str-in-p "noftz" mods) (not (str-in-p "noftz" mods))))
+           (vec-p (or (str-in-p "v2" mods) (str-in-p "v4" mods) (str-in-p "v8" mods)))
+           (op-ty-ok
+             (cond ((str-in-p aop '("and" "or" "xor")) (str-in-p ty '("b32" "b64")))
+                   ((str-in-p aop '("inc" "dec")) (equal ty "u32"))
+                   ((equal aop "exch") (str-in-p ty '("b32" "b64")))
+                   ((equal aop "cas") (str-in-p ty '("b16" "b32" "b64")))
+                   ((equal aop "add") (str-in-p ty '("u32" "s32" "u64" "f32" "f64" "f16" "f16x2" "bf16" "bf16x2")))
+                   ((str-in-p aop '("min" "max")) (str-in-p ty '("u32" "s32" "u64" "s64" "f16" "f16x2" "bf16" "bf16x2")))
+                   (t nil)))
+           (vec-ok (if (not vec-p)
+                     (not (and (str-in-p aop '("min" "max")) (equal ty "bf16x2")))
+                     (and (not (str-in-p "v8" mods)) (str-in-p "global" mods)
+                          (or (and (equal aop "add") (equal ty "f32"))
+                              (and (str-in-p ty '("f16x2" "bf16x2")) (str-in-p aop '("add" "min" "max"))))))))
+      (and (fx= op-cnt 1) noftz-ok op-ty-ok vec-ok)))
+  ;; Returns t iff ex2 modifiers satisfy PTX ISA (.approx always required; .ftz required for bf16*, forbidden for f16*).
+  (def- ex2-parts-ok-p ((mods (list str))) -> bool
+    (let ((ty (last-str mods)) (ftz (str-in-p "ftz" mods)))
+      (and (str-in-p "approx" mods)
+           (cond ((str-in-p ty '("bf16" "bf16x2")) ftz)
+                 ((str-in-p ty '("f16" "f16x2")) (not ftz))
+                 (t t)))))
+  ;; Strict opcode + category-aware modifier check: rejects unknown roots/modifiers, duplicate categories,
+  ;; out-of-order modifiers, illegal cache/L2/ex2/cvt/red/atom/TMA/tcgen05 combinations.
+  (def ptx-op-parts-ok-p ((root str) (mods (list str)) (mset any)) -> bool
+    (and (str-in-p root (ptx-roots))
+         (cond ((equal root "bra") (or (null mods) (equal mods '("uni"))))
+               ((equal root "ret") (or (null mods) (equal mods '("uni"))))
+               ((equal root "tcgen05") (tcgen05-parts-ok-p mods))
+               ((and (equal root "cp") (not (null mods)) (or (equal (car mods) "reduce") (str-in-p "bulk" mods)))
+                (cp-bulk-modeled-p mods))
+               ((equal root "dp4a")
+                (and (fx= (length mods) 2) (str-in-p (nth 0 mods) '("s32" "u32")) (str-in-p (nth 1 mods) '("s32" "u32"))))
+               ((and (str-in-p root '("bar" "barrier")) (str-in-p "warp" mods))
+                (and (equal root "bar") (equal mods '("warp" "sync"))))
+               ((str-in-p root '("exit" "trap")) (null mods))
+               ((str-in-p root '("red" "atom"))
+                (and (ptx-mods-scan mods mods root mset 'any (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root))
+                     (red-atom-parts-legal-p root mods)))
+               ((equal root "cvt")
+                (and (ptx-mods-scan mods mods root mset 'cvt (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root))
+                     (cvt-parts-legal-p mods)))
+               ((equal root "ex2")
+                (and (ptx-mods-scan mods mods root mset 'no-mem (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root))
+                     (ex2-parts-ok-p mods)))
+               (t (let ((kind (cond ((equal root "mov") 'mov)
+                                    ((arith-ctrl-root-p root) 'no-mem) (t 'any))))
+                    (ptx-mods-scan mods mods root mset kind (map) 0 0 0 0 0 0 0 0 (ptx-op-limits root)))))))
+  ;; Feature floors for cvt/mma/bf16/cluster/cache/wide ops (empirically verified against ptxas 12.9 & 13.5).
+  (def- ptx-floor-err-a ((root str) (mods (list str)) (v i64) (tgt str) (sm i64)) -> any
+    (let* ((fp8 (or (has-pfx-mod-p mods "e4m3") (has-pfx-mod-p mods "e5m2")))
+           (fp46 (or (has-pfx-mod-p mods "e2m1") (has-pfx-mod-p mods "e2m3") (has-pfx-mod-p mods "e3m2") (has-pfx-mod-p mods "ue8m0")))
+           (bw-tgt (str-in-p tgt '("sm_100a" "sm_100f" "sm_103a")))
+           (has-bf16 (or (str-in-p "bf16" mods) (str-in-p "bf16x2" mods)))
+           (n (length mods))
+           (cvt-dt (if (and (equal root "cvt") (fx>= n 2)) (nth (fx- n 2) mods) ""))
+           (cvt-st (if (and (equal root "cvt") (fx>= n 2)) (nth (fx- n 1) mods) ""))
+           (evict-p (or (has-pfx-mod-p mods "L1::evict_") (has-pfx-mod-p mods "L2::evict_") (str-in-p "L1::no_allocate" mods)))
+           (l2p (or (str-in-p "L2::64B" mods) (str-in-p "L2::128B" mods) (str-in-p "L2::256B" mods))))
+      (cond ((and fp46 (equal root "cvt") (or (fx< v 86) (not bw-tgt)))
+             "Oracle 2: e2m1/e2m3/e3m2/ue8m0 cvt requires .version >= 8.6 and .target sm_100a/sm_100f/sm_103a")
+            ((and fp8 (equal root "cvt")
+                  (not (or (and (fx>= sm 90) (fx>= v 78)) (and (fx>= sm 89) (fx>= v 81)))))
+             "Oracle 2: FP8 cvt requires sm_90+ (.version >= 7.8) or sm_89+ (.version >= 8.1)")
+            ((and (equal root "cvt") (str-in-p "tf32" mods) (str-in-p "rn" mods) (or (fx< v 78) (fx< sm 90)))
+             "Oracle 2: cvt.rn.tf32.f32 requires .version >= 7.8 and sm_90+")
+            ((and (equal root "cvt") (str-in-p "satfinite" mods)
+                  (str-in-p cvt-dt '("tf32" "f16" "bf16" "f16x2" "bf16x2")) (fx< v 81))
+             "Oracle 2: cvt .satfinite on tf32/f16/bf16 requires .version >= 8.1")
+            ((and (equal root "cvt") (equal cvt-dt "f32") (equal cvt-st "bf16") (fx< v 71))
+             "Oracle 2: cvt.f32.bf16 requires .version >= 7.1")
+            ((and (equal root "cvt") has-bf16 (not (equal cvt-dt "f32")) (not (equal cvt-st "f32"))
+                  (or (fx< v 78) (fx< sm 90)))
+             "Oracle 2: cvt with bf16 non-f32 types requires .version >= 7.8 and sm_90+")
+            ((and has-bf16 (str-in-p root '("add" "sub" "mul" "setp" "tanh" "ex2" "red" "atom"))
+                  (or (fx< v 78) (fx< sm 90)))
+             (cat "Oracle 2: " root " bf16/bf16x2 requires .version >= 7.8 and sm_90+"))
+            ((and fp8 (equal root "mma") (or (str-in-p "f16" mods) (str-in-p "m16n8k16" mods)) (or (fx< v 87) (fx< sm 89)))
+             "Oracle 2: FP8 mma with f16 accumulation or m16n8k16 requires .version >= 8.7 and sm_89+")
+            ((and fp8 (equal root "mma") (or (fx< v 84) (fx< sm 89))) "Oracle 2: FP8 mma requires .version >= 8.4 and sm_89+")
+            ((and (equal root "mma") (str-in-p "sp::ordered_metadata" mods) (or (fx< v 85) (fx< sm 80)))
+             "Oracle 2: mma.sp::ordered_metadata requires .version >= 8.5 and sm_80+")
+            ((and (equal root "mma") (str-in-p "sp" mods) (or (fx< v 71) (fx< sm 80)))
+             "Oracle 2: mma.sp requires .version >= 7.1 and sm_80+")
+            ((and (or (str-in-p "shared::cluster" mods) (str-in-p "cluster" mods) (equal root "mapa"))
+                  (or (fx< v 78) (fx< sm 90)))
+             "Oracle 2: .cluster scope / shared::cluster / mapa requires .version >= 7.8 and sm_90+")
+            ((and (str-in-p "shared::cta" mods) (fx< v 78)) "Oracle 2: shared::cta requires .version >= 7.8")
+            ((and (or evict-p (str-in-p "L2::cache_hint" mods) l2p) (or (fx< v 74) (fx< sm 80)))
+             "Oracle 2: L1/L2 eviction, cache_hint, and prefetch hints require .version >= 7.4 and sm_80+")
+            (t nil))))
+  ;; Feature floors for Hopper/Blackwell ops (bundle policy for sm_100f=9.0 matches PureAlnGpuProofs.lean targetMinPtxIsa).
+  (def ptx-floor-err ((root str) (mods (list str)) (v i64) (tgt str) (sm i64)) -> any
+    (let ((ea (ptx-floor-err-a root mods v tgt sm))
+          (bw-tgt (str-in-p tgt '("sm_100a" "sm_100f" "sm_103a"))))
+      (cond ((not (null ea)) ea)
+            ((and (equal root "redux") (str-in-p "f32" mods) (or (fx< v 86) (not bw-tgt)))
+             "Oracle 2: redux.sync.f32 requires .version >= 8.6 and .target sm_100a/sm_100f/sm_103a")
+            ((and (str-in-p root '("min" "max")) (or (str-in-p "xorsign" mods) (str-in-p "abs" mods))
+                  (or (fx< v 72) (fx< sm 86)))
+             "Oracle 2: min/max .xorsign/.abs requires .version >= 7.2 and sm_86+")
+            ((and (str-in-p root '("ld" "st")) (str-in-p "v8" mods) (or (fx< v 88) (fx< sm 100)))
+             "Oracle 2: 256-bit .v8 load/store requires .version >= 8.8 and sm_100+")
+            ((and (str-in-p "b128" mods) (fx< v 83)) "Oracle 2: .b128 type requires .version >= 8.3")
+            ((and (equal root "ldmatrix") (or (str-in-p "m16n16" mods) (str-in-p "b8" mods))
+                  (or (fx< v 86) (not bw-tgt)))
+             "Oracle 2: ldmatrix.m16n16/b8 requires .version >= 8.6 and .target sm_100a/sm_100f/sm_103a")
+            ((and (str-in-p root '("red" "atom")) (or (str-in-p "min" mods) (str-in-p "max" mods))
+                  (or (str-in-p "f16" mods) (str-in-p "f16x2" mods) (str-in-p "bf16" mods) (str-in-p "bf16x2" mods))
+                  (or (fx< v 81) (fx< sm 90)))
+             "Oracle 2: red/atom min/max on f16/bf16 requires .version >= 8.1 and sm_90+")
+            ((and (str-in-p root '("red" "atom")) (or (str-in-p "v2" mods) (str-in-p "v4" mods)) (or (fx< v 81) (fx< sm 90)))
+             "Oracle 2: vector red/atom .v2/.v4 requires .version >= 8.1 and sm_90+")
+            ((and (equal root "cvta") (str-in-p "param" mods) (fx< v 77)) "Oracle 2: cvta.param requires .version >= 7.7")
+            ((and (equal root "stmatrix") (or (fx< v 78) (fx< sm 90))) "Oracle 2: stmatrix requires .version >= 7.8 and sm_90+")
+            ((and (equal root "elect") (or (fx< v 80) (fx< sm 90))) "Oracle 2: elect.sync requires .version >= 8.0 and sm_90+")
+            ((and (equal root "mbarrier") (or (str-in-p "expect_tx" mods) (str-in-p "try_wait" mods))
+                  (or (fx< v 80) (fx< sm 90)))
+             "Oracle 2: mbarrier expect_tx/try_wait requires .version >= 8.0 and sm_90+")
+            ((and (equal root "mbarrier") (str-in-p "test_wait" mods) (str-in-p "parity" mods)
+                  (or (fx< v 71) (fx< sm 80)))
+             "Oracle 2: mbarrier.test_wait.parity requires .version >= 7.1 and sm_80+")
+            ((and (equal root "fence") (or (str-in-p "mbarrier_init" mods) (and (str-in-p "proxy" mods) (str-in-p "async" mods)))
+                  (or (fx< v 80) (fx< sm 90)))
+             "Oracle 2: fence.mbarrier_init/fence.proxy.async requires .version >= 8.0 and sm_90+")
+            ((and (str-in-p root '("wgmma" "setmaxnreg")) (or (fx< v 80) (not (equal tgt "sm_90a"))))
+             (cat "Oracle 2: " root " requires .version >= 8.0 and .target sm_90a"))
+            ((and (equal root "tcgen05") (or (not bw-tgt) (fx< v (if (equal tgt "sm_100f") 90 86))))
+             "Oracle 2: tcgen05 requires .target sm_100a/sm_103a (.version >= 8.6) or sm_100f (.version >= 9.0)")
+            ((and (equal root "cp") (fx>= (length mods) 6) (equal (nth 0 mods) "async") (equal (nth 1 mods) "bulk")
+                  (equal (nth 2 mods) "tensor") (equal (nth 4 mods) "shared::cta") (equal (nth 5 mods) "global")
+                  (or (fx< v 86) (fx< sm 90)))
+             "Oracle 2: cp.async.bulk.tensor into .shared::cta requires .version >= 8.6 and sm_90+")
+            ((and (equal root "cp") (str-in-p "bulk" mods) (or (fx< v 80) (fx< sm 90)))
+             "Oracle 2: cp.async.bulk requires .version >= 8.0 and sm_90+")
+            ((and (equal root "st") (str-in-p "async" mods) (or (fx< v 81) (fx< sm 90)))
+             "Oracle 2: st.async.shared::cluster requires .version >= 8.1 and sm_90+")
+            (t nil))))
+  ;; Returns t iff root/mods is an unmodeled cp.async variant (requiring ordered shared -> global on cg/ca).
+  (def cp-unmodeled-p ((root str) (mods (list str))) -> bool
+    (and (equal root "cp") (str-in-p "async" mods)
+         (not (or (equal mods '("async" "commit_group")) (equal mods '("async" "wait_all")) (equal mods '("async" "wait_group"))
+                  (cp-bulk-modeled-p mods)
+                  (and (fx>= (length mods) 4) (equal (nth 0 mods) "async") (str-in-p (nth 1 mods) '("cg" "ca"))
+                       (or (equal (nth 2 mods) "shared") (equal (nth 2 mods) "shared::cta"))
+                       (equal (nth 3 mods) "global")
+                       (not (str-in-p "bulk" mods)) (not (has-pfx-mod-p mods "mbarrier")))))))
+
+  ;; Counts top-level comma-separated non-empty operands in s[i..n) outside matched '{...}' and '[...]', returning -1 on malformed syntax.
+  (def- count-ops-go ((s str) (i i64) (n i64) (stk (list i64)) (has-ch bool) (cnt i64)) -> i64
+    (if (fx>= i n) (if (or (not (null stk)) (not has-ch)) -1 (fx+ cnt 1))
+      (let ((b (byte s i)))
+        (cond ((or (fx= b 123) (fx= b 91)) (count-ops-go s (fx+ i 1) n (cons b stk) t cnt))
+              ((fx= b 125) (if (or (null stk) (not (fx= (car stk) 123))) -1 (count-ops-go s (fx+ i 1) n (cdr stk) t cnt)))
+              ((fx= b 93) (if (or (null stk) (not (fx= (car stk) 91))) -1 (count-ops-go s (fx+ i 1) n (cdr stk) t cnt)))
+              ((and (fx= b 44) (null stk)) (if (not has-ch) -1 (count-ops-go s (fx+ i 1) n nil nil (fx+ cnt 1))))
+              ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (count-ops-go s (fx+ i 1) n stk has-ch cnt))
+              (t (count-ops-go s (fx+ i 1) n stk t cnt))))))
+  ;; Returns top-level operand count of semicolon-terminated instruction body after opcode end oe, or -1 if malformed.
+  (def ptx-op-count ((body str) (oe i64)) -> i64
+    (let ((bn (len body)))
+      (if (or (fx<= bn 0) (not (fx= (byte body (fx- bn 1)) 59))) -1
+        (let ((rest (trim-s (sub body oe (fx- bn 1)))))
+          (if (fx= (len rest) 0) 0 (count-ops-go rest 0 (len rest) nil nil 0))))))
+  ;; Minimum required operand count for a validated PTX opcode (rejects operandless ld/st/mov/add/bra/etc.).
+  (def ptx-min-ops ((root str) (mods (list str)) (op str)) -> i64
+    (cond
+      ((str-in-p root '("ret" "exit" "trap" "fence" "membar")) 0)
+      ((equal root "cp")
+       (cond ((or (equal op "cp.async.commit_group") (equal op "cp.async.wait_all")
+                  (equal op "cp.async.bulk.commit_group")) 0)
+             ((or (equal op "cp.async.wait_group")
+                  (equal op "cp.async.bulk.wait_group")
+                  (equal op "cp.async.bulk.wait_group.read")) 1)
+             ((or (pfx-p op "cp.async.bulk.tensor.") (pfx-p op "cp.reduce.async.bulk.tensor."))
+              (if (cp-bulk-store-p mods) 2 3))
+             (t 3)))
+      ((equal root "tcgen05")
+       (cond ((or (pfx-p op "tcgen05.relinquish_alloc_permit")
+                  (pfx-p op "tcgen05.fence::") (pfx-p op "tcgen05.wait::")) 0)
+             ((pfx-p op "tcgen05.commit.") 1)
+             ((pfx-p op "tcgen05.mma.") 5)
+             (t 2)))
+      ((equal root "wgmma")
+       (cond ((or (pfx-p op "wgmma.fence.") (pfx-p op "wgmma.commit_group.")) 0)
+             ((pfx-p op "wgmma.wait_group.") 1) (t 3)))
+      ((equal root "barrier") (if (str-in-p "cluster" mods) 0 1))
+      ((str-in-p root '("bra" "bar" "activemask" "elect" "nanosleep" "setmaxnreg" "mbarrier")) 1)
+      ((str-in-p root '("ld" "ldu" "st" "mov" "cvt" "cvta" "ldmatrix" "stmatrix" "red"
+                        "neg" "abs" "not" "rcp" "sqrt" "rsqrt" "ex2" "lg2" "sin" "cos" "tanh" "popc" "clz" "brev" "testp" "mapa")) 2)
+      ((str-in-p root '("add" "sub" "mul" "div" "rem" "min" "max" "and" "or" "xor" "shl" "shr"
+                        "copysign" "setp" "set" "atom" "vote" "redux")) 3)
+      ((str-in-p root '("mad" "fma" "selp" "prmt" "dp4a" "bfe" "lop3" "mma")) 4)
+      ((equal root "shfl") (if (str-in-p "sync" mods) 5 4))
+      ((equal root "bfi") 5) (t 1)))
+
+  ;; Strips trailing ASCII digits from a register token "%name12" -> "%name" to look up its .reg bank type.
+  (def- reg-bank-base ((tok str) (j i64)) -> str
+    (if (and (fx> j 1) (fx>= (byte tok (fx- j 1)) 48) (fx<= (byte tok (fx- j 1)) 57))
+      (reg-bank-base tok (fx- j 1)) (sub tok 0 j)))
+  ;; Returns t iff every byte in s[i..n) is an ASCII hex digit.
+  (def- hex-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102)))
+          (hex-digits-p s (fx+ i 1) n) nil))))
+  ;; Returns t iff every byte in s[i..n) is an ASCII octal digit '0'..'7'.
+  (def- oct-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 55)) (oct-digits-p s (fx+ i 1) n) nil))))
+  ;; Returns t iff every byte in s[i..n) is an ASCII binary digit '0'..'1'.
+  (def- bin-digits-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (fx= b 48) (fx= b 49)) (bin-digits-p s (fx+ i 1) n) nil))))
+  ;; Returns t iff s is a valid PTX integer literal (optional '+'/'-', hex/octal/binary/decimal, optional trailing 'U').
+  (def- int-imm-p ((s str)) -> bool
+    (let* ((n0 (len s))
+           (st (if (and (fx> n0 1) (or (fx= (byte s 0) 45) (fx= (byte s 0) 43))) 1 0))
+           (en (if (and (fx> n0 (fx+ st 1)) (fx= (byte s (fx- n0 1)) 85)) (fx- n0 1) n0))
+           (m (fx- en st)))
+      (cond ((fx<= m 0) nil)
+            ((fx= (byte s st) 48)
+             (cond ((fx= m 1) t)
+                   ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 120) (fx= (byte s (fx+ st 1)) 88)))
+                    (hex-digits-p s (fx+ st 2) en))
+                   ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 98) (fx= (byte s (fx+ st 1)) 66)))
+                    (bin-digits-p s (fx+ st 2) en))
+                   (t (oct-digits-p s (fx+ st 1) en))))
+            (t (digits-p s st en)))))
+  ;; Records one declarator item ("%name" or "%name<N>") of a ".reg .<ty>" line with O(1) bank/scalar overlap tracking.
+  (def- record-reg-item ((ty str) (item str) (rtypes any)) -> any
+    (let ((it (trim-s item)))
+      (cond ((fx= (len it) 0) (put rtypes "__ERR__" "Oracle 2: empty .reg declarator"))
+            ((not (pfx-p it "%")) (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg declarator: " it)))
+            (t (let* ((ne (scan-reg-tok-end it 1 (len it))) (nm (sub it 0 ne))
+                      (rest (trim-s (sub it ne (len it)))))
+                 (cond
+                   ((fx<= ne 1) (put rtypes "__ERR__" (cat "Oracle 2: empty .reg name: " it)))
+                   ((fx= (len rest) 0)
+                    (let* ((sk (cat "S:" nm)) (base (reg-bank-base nm (len nm)))
+                           (bnk (get-or rtypes (cat "B:" base) nil))
+                           (has-idx (fx< (len base) (len nm)))
+                           (idx (if has-idx (parse-uint nm (len base) (len nm) 0) -1))
+                           (hits-bank (and (not (null bnk)) has-idx (fx>= idx 0) (fx< idx (cdr bnk)))))
+                      (if (or (has rtypes sk) hits-bank)
+                        (put rtypes "__ERR__" (cat "Oracle 2: overlapping or duplicate .reg scalar: " nm))
+                        (let ((rt1 (put rtypes sk ty)))
+                          (if (and has-idx (fx>= idx 0))
+                            (let* ((mk (cat "SMIN:" base)) (prev (get-or rt1 mk -1)))
+                              (put rt1 mk (if (or (fx< prev 0) (fx< idx prev)) idx prev)))
+                            rt1)))))
+                   ((and (fx= (byte rest 0) 60) (fx= (byte rest (fx- (len rest) 1)) 62) (fx> (len rest) 2))
+                    (let* ((cnt (parse-uint rest 1 (fx- (len rest) 1) 0)) (bk (cat "B:" nm))
+                           (smin (get-or rtypes (cat "SMIN:" nm) -1)))
+                      (cond ((fx<= cnt 0) (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg bank size: " it)))
+                            ((or (has rtypes bk) (and (fx>= smin 0) (fx< smin cnt)))
+                             (put rtypes "__ERR__" (cat "Oracle 2: overlapping or duplicate .reg bank: " nm)))
+                            (t (put rtypes bk (cons ty cnt))))))
+                   (t (put rtypes "__ERR__" (cat "Oracle 2: malformed .reg declarator: " it)))))))))
+  ;; Parses comma-separated declarators on a ".reg .<ty> %a, %b<N>;" line in linear time.
+  (def- record-reg-items ((ty str) (s str) (pos i64) (end i64) (rtypes any)) -> any
+    (let ((cm (string-find s "," pos)))
+      (if (or (fx< cm 0) (fx>= cm end))
+        (record-reg-item ty (sub s pos end) rtypes)
+        (record-reg-items ty s (fx+ cm 1) end (record-reg-item ty (sub s pos cm) rtypes)))))
+  ;; Records one ".reg .<ty> %a[, %b<N>]*;" declaration in map rtypes, flagging duplicate/overlapping names under "__ERR__".
+  (def record-reg-decl ((line str) (rtypes any)) -> any
+    (let* ((r1 (trim-s (sub line 5 (len line)))) (te (tok-end r1 0 (len r1)))
+           (ty (if (and (fx> te 1) (fx= (byte r1 0) 46)) (sub r1 1 te) ""))
+           (r2 (trim-s (sub r1 te (len r1)))) (semi (string-find r2 ";" 0)))
+      (if (or (fx= (len ty) 0) (fx<= semi 0)) rtypes
+        (let ((rt1 (record-reg-items ty r2 0 semi rtypes)))
+          (if (equal ty "b128") (put rt1 "__B128__" t) rt1)))))
+  ;; Resolves declared PTX register type for tok from rtypes (scalar "S:" first, else bounded bank "B:"), or "".
+  (def lookup-reg-ty ((tok str) (rtypes any)) -> str
+    (let ((sc (get-or rtypes (cat "S:" tok) nil)))
+      (if (not (null sc)) sc
+        (let* ((base (reg-bank-base tok (len tok)))
+               (bnk (get-or rtypes (cat "B:" base) nil)))
+          (if (or (null bnk) (fx= (len base) (len tok))) ""
+            (let ((idx (parse-uint tok (len base) (len tok) 0)))
+              (if (and (fx>= idx 0) (fx< idx (cdr bnk))) (car bnk) "")))))))
+  ;; Splits top-level comma-separated operands in s[pos..end) into a list of trimmed operand strings.
+  (def split-ops-csv ((s str) (pos i64) (end i64) (acc (list str))) -> (list str)
+    (let ((cm (string-find s "," pos)))
+      (if (or (fx< cm 0) (fx>= cm end))
+        (reverse (cons (trim-s (sub s pos end)) acc))
+        (split-ops-csv s (fx+ cm 1) end (cons (trim-s (sub s pos cm)) acc)))))
+  ;; Returns t iff tok is a declared 32-bit int/bit register or (when allow-imm is t) a valid PTX integer immediate.
+  (def- int32-op-ok-p ((tok str) (allow-imm bool) (rtypes any)) -> bool
+    (if (pfx-p tok "%")
+      (str-in-p (lookup-reg-ty tok rtypes) '("s32" "u32" "b32"))
+      (and allow-imm (int-imm-p tok))))
+  ;; Validates all 4 operands of dp4a: d must be a declared 32-bit int/bit reg; a,b,c must be 32-bit int/bit regs or int immediates.
+  (def dp4a-ops-ok-p ((body str) (oe i64) (rtypes any)) -> bool
+    (let ((ops (split-ops-csv body oe (fx- (len body) 1) nil)))
+      (and (fx= (length ops) 4)
+           (int32-op-ok-p (nth 0 ops) nil rtypes) (int32-op-ok-p (nth 1 ops) t rtypes)
+           (int32-op-ok-p (nth 2 ops) t rtypes) (int32-op-ok-p (nth 3 ops) t rtypes))))
+  ;; Validates that bar.warp.sync's single mask operand is an integer immediate or declared 32-bit int/bit register.
+  (def warp-mask-ok-p ((body str) (oe i64) (rtypes any)) -> bool
+    (int32-op-ok-p (trim-s (sub body oe (fx- (len body) 1))) t rtypes))
+  ;; Returns bit width of a declared PTX scalar register type string (0 if unknown or predicate).
+  (def reg-ty-bits ((ty str)) -> i64
+    (cond ((str-in-p ty '("b8" "u8" "s8")) 8)
+          ((str-in-p ty '("b16" "u16" "s16" "f16" "bf16")) 16)
+          ((str-in-p ty '("b32" "u32" "s32" "f32" "f16x2" "bf16x2")) 32)
+          ((str-in-p ty '("b64" "u64" "s64" "f64")) 64)
+          ((equal ty "b128") 128)
+          (t 0)))
+  ;; Splits top-level comma-separated operands in s[pos..end) outside matched '{...}' and '[...]'.
+  (def split-top-ops-go ((s str) (i i64) (st i64) (end i64) (dep i64) (acc (list str))) -> (list str)
+    (if (fx>= i end)
+      (let ((seg (trim-s (sub s st end))))
+        (reverse (if (fx> (len seg) 0) (cons seg acc) acc)))
+      (let ((b (byte s i)))
+        (cond ((or (fx= b 123) (fx= b 91)) (split-top-ops-go s (fx+ i 1) st end (fx+ dep 1) acc))
+              ((or (fx= b 125) (fx= b 93)) (split-top-ops-go s (fx+ i 1) st end (fx- dep 1) acc))
+              ((and (fx= b 44) (fx= dep 0))
+               (split-top-ops-go s (fx+ i 1) (fx+ i 1) end 0 (cons (trim-s (sub s st i)) acc)))
+              (t (split-top-ops-go s (fx+ i 1) st end dep acc))))))
+  ;; Returns t iff tok is a declared register of bit width w in rtypes.
+  (def- reg-bits-ok-p ((tok str) (w i64) (rtypes any)) -> bool
+    (and (pfx-p tok "%") (fx= (reg-ty-bits (lookup-reg-ty tok rtypes)) w)))
+  ;; Returns t iff every token in xs is a declared register of bit width w in rtypes.
+  (def- all-reg-bits-p ((xs (list str)) (w i64) (rtypes any)) -> bool
+    (cond ((null xs) t) ((reg-bits-ok-p (car xs) w rtypes) (all-reg-bits-p (cdr xs) w rtypes)) (t nil)))
+  ;; Returns inner text of a bracketed operand "[inner]" or "" if not bracketed.
+  (def unbracket ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx>= n 3) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93)) (trim-s (sub s 1 (fx- n 1))) "")))
+  ;; Returns inner text of a braced operand "{inner}" or "" if not braced.
+  (def unbrace ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx>= n 3) (fx= (byte s 0) 123) (fx= (byte s (fx- n 1)) 125)) (trim-s (sub s 1 (fx- n 1))) "")))
+  ;; Returns t iff tok is a declared integer/bit register of bit width w (32, 64, or 0 for 32/64; rejects float/pred).
+  (def reg-int-bits-ok-p ((tok str) (w i64) (rtypes any)) -> bool
+    (let ((ty (lookup-reg-ty tok rtypes)))
+      (and (pfx-p tok "%")
+           (cond ((fx= w 32) (str-in-p ty '("b32" "u32" "s32")))
+                 ((fx= w 64) (str-in-p ty '("b64" "u64" "s64")))
+                 ((fx= w 0) (str-in-p ty '("b32" "u32" "s32" "b64" "u64" "s64")))
+                 (t nil)))))
+  ;; Returns t iff s is a bracketed base or base+offset whose base register is an integer/bit register of width w (or 32/64 when w=0).
+  (def bracket-reg-ok-p ((s str) (w i64) (rtypes any)) -> bool
+    (let ((in (unbracket s)))
+      (if (fx= (len in) 0) nil
+        (let* ((pl (string-find in "+" 0))
+               (base (if (fx> pl 0) (trim-s (sub in 0 pl)) in))
+               (off-ok (or (fx< pl 0) (int-imm-p (trim-s (sub in (fx+ pl 1) (len in)))))))
+          (and off-ok (reg-int-bits-ok-p base w rtypes))))))
+  ;; Returns t iff s is a bracketed memory operand with integer/bit reg or valid symbol base and optional int offset.
+  (def- bracket-mem-ok-p ((s str) (w i64) (rtypes any)) -> bool
+    (let ((in (unbracket s)))
+      (if (fx= (len in) 0) nil
+        (let* ((pl (string-find in "+" 0))
+               (base (if (fx> pl 0) (trim-s (sub in 0 pl)) in))
+               (off-ok (or (fx< pl 0) (int-imm-p (trim-s (sub in (fx+ pl 1) (len in)))))))
+          (and off-ok (or (reg-int-bits-ok-p base w rtypes) (valid-sym-ident-p base)))))))
+
+  ;; Validates exact operand arity, positions, brackets/braces, and integer/bit register classes for every tcgen05 form.
+  (def tcgen05-ops-err ((mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (let* ((subop (if (null mods) "" (car mods)))
+           (ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+           (nops (length ops)))
+      (cond
+        ((or (pfx-p subop "fence::") (pfx-p subop "wait::") (equal subop "relinquish_alloc_permit"))
+         (if (fx= nops 0) nil (cat "Oracle 2: tcgen05." subop " takes 0 operands: " body)))
+        ((equal subop "alloc")
+         (let ((nc (if (fx= nops 2) (parse-ptx-uint (nth 1 ops)) -1)))
+           (cond ((not (fx= nops 2)) (cat "Oracle 2: tcgen05.alloc requires 2 operands: " body))
+                 ((not (bracket-reg-ok-p (nth 0 ops) 0 rtypes)) (cat "Oracle 2: tcgen05.alloc invalid [addr]: " body))
+                 ((not (or (fx= nc 32) (fx= nc 64) (fx= nc 128) (fx= nc 256) (fx= nc 512)))
+                  (cat "Oracle 2: tcgen05.alloc ncols must be 32/64/128/256/512: " body))
+                 (t nil))))
+        ((equal subop "dealloc")
+         (let ((nc (if (fx= nops 2) (parse-ptx-uint (nth 1 ops)) -1)))
+           (cond ((not (fx= nops 2)) (cat "Oracle 2: tcgen05.dealloc requires 2 operands: " body))
+                 ((not (reg-int-bits-ok-p (nth 0 ops) 32 rtypes)) (cat "Oracle 2: tcgen05.dealloc expects 32-bit int/bit TMEM reg: " body))
+                 ((not (or (fx= nc 32) (fx= nc 64) (fx= nc 128) (fx= nc 256) (fx= nc 512)))
+                  (cat "Oracle 2: tcgen05.dealloc ncols must be 32/64/128/256/512: " body))
+                 (t nil))))
+        ((equal subop "commit")
+         (if (and (fx= nops 1) (bracket-reg-ok-p (nth 0 ops) 0 rtypes)) nil
+           (cat "Oracle 2: tcgen05.commit requires 1 bracketed int/bit [mbar] operand: " body)))
+        ((str-in-p subop '("ld" "st"))
+         (let* ((wtok (if (fx>= (length mods) 5) (nth 4 mods) ""))
+                (want (if (and (fx>= (len wtok) 2) (fx= (byte wtok 0) 120)) (parse-uint wtok 1 (len wtok) 0) -1))
+                (vec-op (if (fx= nops 2) (if (equal subop "ld") (nth 0 ops) (nth 1 ops)) ""))
+                (mem-op (if (fx= nops 2) (if (equal subop "ld") (nth 1 ops) (nth 0 ops)) ""))
+                (vin (unbrace vec-op))
+                (regs (if (fx> (len vin) 0) (split-ops-csv vin 0 (len vin) nil) nil)))
+           (cond ((not (fx= nops 2)) (cat "Oracle 2: tcgen05." subop " requires exactly 2 operands: " body))
+                 ((not (bracket-reg-ok-p mem-op 32 rtypes)) (cat "Oracle 2: tcgen05." subop " expects 32-bit int/bit [tmem] operand: " body))
+                 ((or (fx<= want 0) (not (fx= (length regs) want)))
+                  (cat "Oracle 2: tcgen05." subop " vector width mismatch (expected " (str want) "): " body))
+                 ((not (all-reg-bits-p regs 32 rtypes)) (cat "Oracle 2: tcgen05." subop " vector regs must be 32-bit: " body))
+                 (t nil))))
+        ((equal subop "mma")
+         (if (not (fx= nops 5)) (cat "Oracle 2: tcgen05.mma requires 5 operands: " body)
+           (let ((d (nth 0 ops)) (a (nth 1 ops)) (b (nth 2 ops)) (id (nth 3 ops)) (acc (nth 4 ops)))
+             (cond ((not (bracket-reg-ok-p d 32 rtypes)) (cat "Oracle 2: tcgen05.mma dst must be 32-bit int/bit [tmem]: " body))
+                   ((not (or (reg-int-bits-ok-p a 64 rtypes) (bracket-reg-ok-p a 32 rtypes)))
+                    (cat "Oracle 2: tcgen05.mma A must be 64-bit int/bit desc or 32-bit [tmem]: " body))
+                   ((not (reg-int-bits-ok-p b 64 rtypes)) (cat "Oracle 2: tcgen05.mma B must be 64-bit int/bit desc: " body))
+                   ((not (int32-op-ok-p id t rtypes)) (cat "Oracle 2: tcgen05.mma idesc must be 32-bit reg/imm: " body))
+                   ((not (or (equal acc "0") (equal acc "1") (equal (lookup-reg-ty acc rtypes) "pred")))
+                    (cat "Oracle 2: tcgen05.mma acc must be 0, 1, or .pred reg: " body))
+                   (t nil)))))
+        (t nil))))
+
+  ;; Returns t iff op is a braced vector "{r0, ...}" of k in {2, 4} uniform declared registers each of width want / k.
+  (def- mov-pack-ok-p ((op str) (want i64) (rtypes any)) -> bool
+    (let ((in (unbrace op)))
+      (if (fx= (len in) 0) nil
+        (let* ((regs (split-ops-csv in 0 (len in) nil)) (k (length regs)))
+          (and (or (fx= k 2) (fx= k 4))
+               (fx= (fx* (fx/ want k) k) want)
+               (let ((ew (fx/ want k)))
+                 (and (or (fx= ew 8) (fx= ew 16) (fx= ew 32) (fx= ew 64))
+                      (all-reg-bits-p regs ew rtypes))))))))
+  ;; Returns bit width of a PTX special register (%tid.x, %ctaid.x, %clock64, etc.), or 0 if not a special register.
+  (def- sreg-bits ((tok str)) -> i64
+    (cond ((str-in-p tok '("%tid.x" "%tid.y" "%tid.z" "%ntid.x" "%ntid.y" "%ntid.z"
+                           "%ctaid.x" "%ctaid.y" "%ctaid.z" "%nctaid.x" "%nctaid.y" "%nctaid.z"
+                           "%laneid" "%warpid" "%nwarpid" "%smid" "%nsmid" "%clock" "%clock_hi"
+                           "%lanemask_eq" "%lanemask_le" "%lanemask_lt" "%lanemask_ge" "%lanemask_gt"
+                           "%dynamic_smem_size" "%total_smem_size")) 32)
+          ((str-in-p tok '("%clock64" "%globaltimer" "%gridid")) 64)
+          (t 0)))
+  ;; Returns t iff tok is a valid mov scalar source of bit width want (declared reg, special reg, matching imm, or symbol; never bracketed).
+  (def- mov-src-ok-p ((tok str) (want i64) (rtypes any)) -> bool
+    (cond ((fx= (len tok) 0) nil)
+          ((or (fx= (byte tok 0) 91) (fx= (byte tok 0) 123)) nil)
+          ((pfx-p tok "%")
+           (let ((sb (sreg-bits tok))) (if (fx> sb 0) (fx= sb want) (reg-bits-ok-p tok want rtypes))))
+          ((or (pfx-p tok "0f") (pfx-p tok "0F")) (fx= want 32))
+          ((or (pfx-p tok "0d") (pfx-p tok "0D")) (fx= want 64))
+          (t (or (int-imm-p tok) (valid-sym-ident-p tok)))))
+  ;; Validates mov.b16/b32/b64/b128 exact 2-operand arity, writable dst, uniform pack/unpack shapes, and scalar sources.
+  (def mov-b-width-err ((mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (if (not (fx= (length mods) 1)) nil
+      (let* ((m (car mods))
+             (want (cond ((equal m "b16") 16) ((equal m "b32") 32) ((equal m "b64") 64) ((equal m "b128") 128) (t 0))))
+        (if (fx= want 0) nil
+          (let ((ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil)))
+            (if (not (fx= (length ops) 2))
+              (cat "Oracle 2: mov." m " requires exactly 2 operands: " body)
+              (let* ((d (nth 0 ops)) (s (nth 1 ops))
+                     (dp (fx> (len (unbrace d)) 0)) (sp (fx> (len (unbrace s)) 0)))
+                (cond
+                  ((and dp sp) (cat "Oracle 2: mov." m " cannot pack and unpack simultaneously: " body))
+                  (dp (if (and (mov-pack-ok-p d want rtypes) (mov-src-ok-p s want rtypes)) nil
+                        (cat "Oracle 2: mov." m " unpack register shape/width mismatch: " body)))
+                  (sp (if (and (reg-bits-ok-p d want rtypes) (mov-pack-ok-p s want rtypes)) nil
+                        (cat "Oracle 2: mov." m " pack register shape/width mismatch: " body)))
+                  ((not (reg-bits-ok-p d want rtypes))
+                   (cat "Oracle 2: mov." m " destination must be declared " (str want) "-bit reg: " body))
+                  ((not (mov-src-ok-p s want rtypes))
+                   (cat "Oracle 2: mov." m " source operand width or syntax mismatch: " body))
+                  (t nil)))))))))
+
+  ;; Returns t iff tok is a declared int/bit register of width bits (or int immediate when allow-imm is t).
+  (def- intw-op-ok-p ((tok str) (bits i64) (allow-imm bool) (rtypes any)) -> bool
+    (if (pfx-p tok "%")
+      (let ((ty (lookup-reg-ty tok rtypes)))
+        (cond ((fx= bits 16) (str-in-p ty '("u16" "s16" "b16")))
+              ((fx= bits 32) (str-in-p ty '("u32" "s32" "b32")))
+              ((fx= bits 64) (str-in-p ty '("u64" "s64" "b64")))
+              (t nil)))
+      (and allow-imm (int-imm-p tok))))
+  ;; Returns t iff every token in xs satisfies intw-op-ok-p for bit width bits.
+  (def- all-intw-ops-p ((xs (list str)) (bits i64) (allow-imm bool) (rtypes any)) -> bool
+    (cond ((null xs) t)
+          ((intw-op-ok-p (car xs) bits allow-imm rtypes) (all-intw-ops-p (cdr xs) bits allow-imm rtypes))
+          (t nil)))
+  ;; Returns t iff register or immediate tok is compatible with scalar PTX operand type ty (class + width).
+  (def- scalar-op-ty-ok-p ((tok str) (ty str) (rtypes any) (allow-imm bool) (allow-discard bool)) -> bool
+    (let ((s (trim-s tok)))
+      (cond
+        ((and allow-discard (equal s "_")) t)
+        ((pfx-p s "%")
+         (let ((rt (lookup-reg-ty s rtypes)))
+           (cond ((fx= (len rt) 0) t)
+                 ((equal ty "f32") (str-in-p rt '("f32" "b32")))
+                 ((equal ty "f64") (str-in-p rt '("f64" "b64")))
+                 ((str-in-p ty '("f16" "bf16")) (str-in-p rt '("f16" "bf16" "b16" "u16")))
+                 ((str-in-p ty '("f16x2" "bf16x2")) (str-in-p rt '("b32" "u32" "f16x2" "bf16x2")))
+                 ((str-in-p ty '("u32" "s32" "b32")) (str-in-p rt '("u32" "s32" "b32")))
+                 ((str-in-p ty '("u64" "s64" "b64")) (str-in-p rt '("u64" "s64" "b64")))
+                 ((str-in-p ty '("u16" "s16" "b16")) (str-in-p rt '("u16" "s16" "b16")))
+                 ((str-in-p ty '("u8" "s8" "b8")) (str-in-p rt '("u8" "s8" "b8" "u16" "s16" "b16" "u32" "s32" "b32")))
+                 (t t))))
+        ((not allow-imm) nil)
+        ((or (pfx-p s "0f") (pfx-p s "0F")) (str-in-p ty '("f32" "b32")))
+        ((or (pfx-p s "0d") (pfx-p s "0D")) (str-in-p ty '("f64" "b64")))
+        ((fx>= (parse-ptx-uint s) 0) (not (str-in-p ty '("f32" "f64"))))
+        ((and (pfx-p s "-") (fx>= (parse-ptx-uint (sub s 1 (len s))) 0)) (not (str-in-p ty '("f32" "f64"))))
+        (t t))))
+  ;; Returns t iff every element in xs satisfies scalar-op-ty-ok-p for element type ty (reg only, or _ on ld).
+  (def- all-v8-regs-ok-p ((xs (list str)) (ty str) (rtypes any) (allow-discard bool)) -> bool
+    (cond ((null xs) t)
+          ((scalar-op-ty-ok-p (car xs) ty rtypes nil allow-discard) (all-v8-regs-ok-p (cdr xs) ty rtypes allow-discard))
+          (t nil)))
+  ;; Validates ld/st.global.v8 exact 2-operand form, bracketed [addr], and exact 8-element register vector.
+  (def v8-ops-err ((root str) (mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (if (not (and (str-in-p root '("ld" "st")) (str-in-p "v8" mods))) nil
+      (let* ((ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+             (is-ld (equal root "ld"))
+             (ty (last-str mods))
+             (vop (if (fx= (length ops) 2) (nth (if is-ld 0 1) ops) ""))
+             (aop (if (fx= (length ops) 2) (nth (if is-ld 1 0) ops) ""))
+             (vin (unbrace vop))
+             (vregs (if (fx> (len vin) 0) (split-ops-csv vin 0 (len vin) nil) nil)))
+        (cond ((not (fx= (length ops) 2))
+               (cat "Oracle 2: " root ".v8 requires exactly 2 operands: " body))
+              ((not (bracket-mem-ok-p aop 0 rtypes))
+               (cat "Oracle 2: " root ".v8 requires bracketed [addr]: " body))
+              ((or (not (fx= (length vregs) 8)) (not (all-v8-regs-ok-p vregs ty rtypes is-ld)))
+               (cat "Oracle 2: " root ".v8." ty " requires 8 compatible registers in {...}: " body))
+              (t nil)))))
+  ;; Validates both scalar and vector red/atom exact operand counts, bracketed [addr], and operand classes/widths.
+  (def red-atom-vec-ops-err ((root str) (mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (let* ((want (cond ((str-in-p "v2" mods) 2) ((str-in-p "v4" mods) 4) (t 0)))
+           (ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+           (is-atom (equal root "atom"))
+           (is-cas (str-in-p "cas" mods))
+           (exp-n (cond ((not is-atom) 2) (is-cas 4) (t 3)))
+           (ty (last-str mods)))
+      (cond
+        ((fx= want 0)
+         (cond ((not (fx= (length ops) exp-n))
+                (cat "Oracle 2: scalar " root " requires exactly " (str exp-n) " operands: " body))
+               ((not (bracket-mem-ok-p (nth (if is-atom 1 0) ops) 0 rtypes))
+                (cat "Oracle 2: " root " requires bracketed [addr]: " body))
+               ((and is-atom (not (scalar-op-ty-ok-p (nth 0 ops) ty rtypes nil t)))
+                (cat "Oracle 2: atom." ty " destination register class/width mismatch: " body))
+               ((not (scalar-op-ty-ok-p (nth (if is-atom 2 1) ops) ty rtypes t nil))
+                (cat "Oracle 2: " root "." ty " value operand class/width mismatch: " body))
+               ((and is-atom is-cas (not (scalar-op-ty-ok-p (nth 3 ops) ty rtypes t nil)))
+                (cat "Oracle 2: atom.cas." ty " operand 3 class/width mismatch: " body))
+               (t nil)))
+        ((not (fx= (length ops) exp-n))
+         (cat "Oracle 2: vector " root ".v" (str want) " requires " (str exp-n) " operands: " body))
+        (t
+         (let* ((addr (nth (if is-atom 1 0) ops))
+                (sin (unbrace (nth (if is-atom 2 1) ops)))
+                (sregs (if (fx> (len sin) 0) (split-ops-csv sin 0 (len sin) nil) nil))
+                (din (if is-atom (unbrace (nth 0 ops)) ""))
+                (dregs (if (and is-atom (fx> (len din) 0)) (split-ops-csv din 0 (len din) nil) nil)))
+           (cond ((not (bracket-reg-ok-p addr 0 rtypes)) (cat "Oracle 2: vector " root " requires bracketed [addr]: " body))
+                 ((or (not (fx= (length sregs) want)) (not (all-reg-bits-p sregs 32 rtypes)))
+                  (cat "Oracle 2: vector " root ".v" (str want) " source must be " (str want) " 32-bit regs: " body))
+                 ((and is-atom (or (not (fx= (length dregs) want)) (not (all-reg-bits-p dregs 32 rtypes))))
+                  (cat "Oracle 2: vector atom.v" (str want) " dst must be " (str want) " 32-bit regs: " body))
+                 (t nil)))))))
+
+  ;; Validates TMA tensor exact operand count, operand classes (64-bit tmap, 32-bit coords, 16-bit im2col/mask, 64-bit L2 hint), and brackets.
+  (def- tma-ops-err ((mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (let* ((red-p (and (not (null mods)) (equal (car mods) "reduce")))
+           (rk-s (nth (if red-p 4 3) mods)) (rk (fx- (byte rk-s 0) 48))
+           (store-p (cp-bulk-store-p mods)) (im2-p (str-in-p "im2col" mods))
+           (mc-p (str-in-p "multicast::cluster" mods)) (l2-p (str-in-p "L2::cache_hint" mods))
+           (base-n (cond (store-p 2) (im2-p 4) (t 3)))
+           (exp-n (fx+ base-n (fx+ (if mc-p 1 0) (if l2-p 1 0))))
+           (ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+           (tm-idx (if store-p 0 1))
+           (tm (if (fx> (length ops) tm-idx) (unbracket (nth tm-idx ops)) ""))
+           (cm (string-find tm "," 0))
+           (tmap (if (fx> cm 0) (trim-s (sub tm 0 cm)) ""))
+           (tmap-ok (or (valid-sym-ident-p tmap) (intw-op-ok-p tmap 64 nil rtypes)))
+           (cr (if (fx> cm 0) (unbrace (trim-s (sub tm (fx+ cm 1) (len tm)))) ""))
+           (coords (if (fx> (len cr) 0) (split-ops-csv cr 0 (len cr) nil) nil))
+           (offs-ok (if (or store-p (not im2-p) (fx< (length ops) 4)) t
+                      (let* ((oi (unbrace (nth 3 ops))) (os (if (fx> (len oi) 0) (split-ops-csv oi 0 (len oi) nil) nil)))
+                        (and (fx= (length os) (fx- rk 2)) (all-intw-ops-p os 16 t rtypes)))))
+           (mc-ok (if (or (not mc-p) (fx<= (length ops) base-n)) t (intw-op-ok-p (nth base-n ops) 16 t rtypes)))
+           (l2-idx (fx+ base-n (if mc-p 1 0)))
+           (l2-ok (if (or (not l2-p) (fx<= (length ops) l2-idx)) t (intw-op-ok-p (nth l2-idx ops) 64 t rtypes))))
+      (cond ((not (fx= (length ops) exp-n))
+             (cat "Oracle 2: TMA " rk-s " requires exactly " (str exp-n) " operands (got " (str (length ops)) "): " body))
+            ((not tmap-ok) (cat "Oracle 2: TMA tensor map must be symbol or 64-bit int reg: " body))
+            ((or (not (fx= (length coords) rk)) (not (all-intw-ops-p coords 32 t rtypes)))
+             (cat "Oracle 2: TMA " rk-s " requires " (str rk) " 32-bit integer coordinates: " body))
+            ((not offs-ok) (cat "Oracle 2: TMA im2col requires " (str (fx- rk 2)) " 16-bit integer offsets in {...}: " body))
+            ((not (bracket-mem-ok-p (nth (if store-p 1 0) ops) 0 rtypes))
+             (cat "Oracle 2: TMA shared memory operand must be bracketed: " body))
+            ((and (not store-p) (not (bracket-mem-ok-p (nth 2 ops) 0 rtypes)))
+             (cat "Oracle 2: TMA load mbarrier operand must be bracketed: " body))
+            ((not mc-ok) (cat "Oracle 2: TMA multicast::cluster mask must be 16-bit int reg or imm: " body))
+            ((not l2-ok) (cat "Oracle 2: TMA L2::cache_hint policy must be 64-bit int reg or imm: " body))
+            (t nil))))
+
+  ;; Validates cp.async.{cg,ca} bracketed addresses, byte width, src-size / predicate ignore-src (PTX >= 7.5), cache_hint, wait_group, and TMA ops.
+  (def cp-async-imm-err ((mods (list str)) (body str) (oe i64) (rtypes any) (v i64)) -> any
+    (let ((ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil)))
+      (cond
+        ((or (equal mods '("async" "commit_group")) (equal mods '("async" "wait_all"))
+             (equal mods '("async" "bulk" "commit_group")))
+         (if (fx= (length ops) 0) nil (cat "Oracle 2: cp.async group op takes 0 operands: " body)))
+        ((or (equal mods '("async" "wait_group")) (equal mods '("async" "bulk" "wait_group"))
+             (equal mods '("async" "bulk" "wait_group" "read")))
+         (let ((k (if (fx= (length ops) 1) (parse-ptx-uint (nth 0 ops)) -1)))
+           (if (and (fx>= k 0) (fx<= k 16)) nil
+             (cat "Oracle 2: wait_group requires single immediate 0..16: " body))))
+        ((and (fx>= (length mods) 2) (equal (nth 0 mods) "async") (str-in-p (nth 1 mods) '("cg" "ca")))
+         (let* ((n (length ops)) (l2h (str-in-p "L2::cache_hint" mods))
+                (base-n (if l2h (fx- n 1) n))
+                (bw (if (fx>= base-n 3) (parse-ptx-uint (nth 2 ops)) -1))
+                (cgp (equal (nth 1 mods) "cg"))
+                (bw-ok (if cgp (fx= bw 16) (or (fx= bw 4) (fx= bw 8) (fx= bw 16))))
+                (op3 (if (fx= base-n 4) (nth 3 ops) ""))
+                (op3-pnm (if (pfx-p op3 "!") (sub op3 1 (len op3)) op3))
+                (op3-pred (and (fx= base-n 4) (pfx-p op3-pnm "%") (equal (lookup-reg-ty op3-pnm rtypes) "pred")))
+                (s4-ok (or (fx= base-n 3)
+                           (and (fx= base-n 4)
+                                (or (and op3-pred (fx>= v 75))
+                                    (reg-int-bits-ok-p op3 32 rtypes)
+                                    (let ((sv (parse-ptx-uint op3))) (and (fx>= sv 0) (fx<= sv bw)))))))
+                (l2-ok (or (not l2h) (and (fx>= n 4) (intw-op-ok-p (nth (fx- n 1) ops) 64 t rtypes)))))
+           (cond ((not (or (fx= base-n 3) (fx= base-n 4))) (cat "Oracle 2: illegal cp.async operand count: " body))
+                 ((not (bracket-mem-ok-p (nth 0 ops) 0 rtypes)) (cat "Oracle 2: cp.async dst must be bracketed: " body))
+                 ((not (bracket-reg-ok-p (nth 1 ops) 0 rtypes)) (cat "Oracle 2: cp.async src must be bracketed [reg]: " body))
+                 ((not bw-ok) (cat "Oracle 2: illegal cp.async." (nth 1 mods) " byte width: " body))
+                 ((and op3-pred (fx< v 75)) (cat "Oracle 2: cp.async predicate ignore-src requires .version >= 7.5: " body))
+                 ((not s4-ok) (cat "Oracle 2: illegal cp.async src-size or ignore-src operand: " body))
+                 ((not l2-ok) (cat "Oracle 2: cp.async L2::cache_hint requires 64-bit policy operand: " body))
+                 (t nil))))
+        ((and (cp-bulk-modeled-p mods) (str-in-p "tensor" mods)) (tma-ops-err mods body oe rtypes))
+        (t nil))))
+
+  ;; Returns count of braced register tokens in "{r0, r1, ...}", or -1 if not braced or empty.
+  (def- braced-cnt ((s str)) -> i64
+    (let ((in (unbrace s))) (if (fx= (len in) 0) -1 (length (split-ops-csv in 0 (len in) nil)))))
+  ;; Validates sparse mma.sp operand count, metadata selector, and exact per-shape {D}/{A}/{B}/{C} fragment cardinality.
+  (def mma-sp-sel-err ((mods (list str)) (body str) (oe i64)) -> any
+    (if (not (or (str-in-p "sp" mods) (str-in-p "sp::ordered_metadata" mods))) nil
+      (let* ((ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+             (n (length ops))
+             (sel (if (fx= n 6) (parse-ptx-uint (nth 5 ops)) -1))
+             (k64 (str-in-p "m16n8k64" mods)) (k32 (str-in-p "m16n8k32" mods)) (k16 (str-in-p "m16n8k16" mods))
+             (i8 (or (str-in-p "s8" mods) (str-in-p "u8" mods)))
+             (fp8 (or (str-in-p "e4m3" mods) (str-in-p "e5m2" mods)))
+             (f16 (or (str-in-p "f16" mods) (str-in-p "bf16" mods)))
+             (tf32 (str-in-p "tf32" mods))
+             (c-ty (last-str mods))
+             (want-dc (if (equal c-ty "f16") 2 4))
+             (want-ab (cond ((and k64 (or i8 fp8)) '(4 4)) ((and k32 (or i8 fp8)) '(2 2))
+                            ((and k32 f16) '(4 4)) ((and k16 f16) '(2 2)) ((and k16 tf32) '(4 4)) (t nil)))
+             (nd (if (fx= n 6) (braced-cnt (nth 0 ops)) -1))
+             (na (if (fx= n 6) (braced-cnt (nth 1 ops)) -1))
+             (nb (if (fx= n 6) (braced-cnt (nth 2 ops)) -1))
+             (nc (if (fx= n 6) (braced-cnt (nth 3 ops)) -1)))
+        (cond ((not (fx= n 6)) (cat "Oracle 2: sparse mma.sp requires 6 operands: " body))
+              ((not (or (fx= sel 0) (fx= sel 1))) (cat "Oracle 2: sparse mma.sp selector must be 0 or 1: " body))
+              ((and k64 (or i8 fp8) (not (fx= sel 0)))
+               (cat "Oracle 2: sparse mma.sp m16n8k64 8-bit selector must be 0: " body))
+              ((null want-ab)
+               (cat "Oracle 2: unsupported sparse mma.sp shape/type signature: " body))
+              ((not (and (fx= na (nth 0 want-ab)) (fx= nb (nth 1 want-ab))
+                         (fx= nd want-dc) (fx= nc want-dc)))
+               (cat "Oracle 2: sparse mma.sp fragment cardinality mismatch: " body))
+              (t nil)))))
+
+  ;; Returns required register bit width for a cvt type token (0 if unverified narrow type).
+  (def- cvt-ty-bits ((ty str)) -> i64
+    (cond ((str-in-p ty '("f64" "u64" "s64" "b64")) 64)
+          ((str-in-p ty '("f32" "u32" "s32" "b32" "tf32" "f16x2" "bf16x2")) 32)
+          ((str-in-p ty '("f16" "bf16" "u16" "s16" "b16" "e4m3x2" "e5m2x2" "e2m3x2" "e3m2x2" "ue8m0x2")) 16)
+          ((str-in-p ty '("u8" "s8" "b8" "e2m1x2")) 8)
+          (t 0)))
+  ;; Returns t iff register tok (if declared in rtypes) has register class and bit width compatible with cvt type ty.
+  (def- cvt-reg-ok-p ((tok str) (ty str) (rtypes any)) -> bool
+    (if (not (pfx-p tok "%")) t
+      (let* ((rt (lookup-reg-ty tok rtypes)) (rb (reg-ty-bits rt)) (wb (cvt-ty-bits ty)))
+        (cond ((or (fx= rb 0) (fx= wb 0)) t)
+              ((str-in-p ty '("u8" "s8" "b8" "e2m1x2"))
+               (and (not (str-in-p rt '("f16" "bf16" "f32" "f64"))) (or (fx= rb 8) (fx= rb 16) (fx= rb 32))))
+              ((str-in-p ty '("e4m3x2" "e5m2x2" "e2m3x2" "e3m2x2" "ue8m0x2")) (equal rt "b16"))
+              ((str-in-p ty '("f16x2" "bf16x2" "tf32")) (str-in-p rt '("b32" "f16x2" "bf16x2")))
+              ((str-in-p ty '("f16" "bf16")) (str-in-p rt '("b16" "f16" "bf16" "b32")))
+              ((equal ty "f32") (str-in-p rt '("f32" "b32")))
+              ((equal ty "f64") (str-in-p rt '("f64" "b64")))
+              ((str-in-p ty '("u32" "s32" "b32")) (str-in-p rt '("u32" "s32" "b32")))
+              ((str-in-p ty '("u64" "s64" "b64")) (str-in-p rt '("u64" "s64" "b64")))
+              ((str-in-p ty '("u16" "s16" "b16")) (str-in-p rt '("u16" "s16" "b16")))
+              (t (fx>= rb wb))))))
+  ;; Validates cvt exact operand count and packed/float register bit widths.
+  (def cvt-ops-err ((mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (let* ((n (length mods))
+           (dt (if (fx>= n 2) (nth (fx- n 2) mods) ""))
+           (st (if (fx>= n 2) (nth (fx- n 1) mods) ""))
+           (two-src (and (equal st "f32")
+                         (str-in-p dt '("f16x2" "bf16x2" "e4m3x2" "e5m2x2" "e2m1x2" "e2m3x2" "e3m2x2" "ue8m0x2"))))
+           (want (if two-src 3 2))
+           (ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+           (got (length ops)))
+      (cond ((not (fx= got want))
+             (cat "Oracle 2: cvt." dt "." st " requires exactly " (str want) " operands (got " (str got) "): " body))
+            ((not (cvt-reg-ok-p (nth 0 ops) dt rtypes))
+             (cat "Oracle 2: cvt." dt "." st " destination register width mismatch: " body))
+            ((or (not (cvt-reg-ok-p (nth 1 ops) st rtypes))
+                 (and two-src (not (cvt-reg-ok-p (nth 2 ops) st rtypes))))
+             (cat "Oracle 2: cvt." dt "." st " source register width mismatch: " body))
+            (t nil)))))

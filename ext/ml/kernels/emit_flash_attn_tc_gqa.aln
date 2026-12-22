@@ -287,11 +287,13 @@
               (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "kb") (c/vu "ke"))
                 (c/flat-concat
                   (list
-                    (tc-stage-32-kv-stmts (c/vu "kb") (c/vu "sm_ld"))
+                    (list (cg/c-let "ld0" 'u32 (c/u-add (c/vu "sm_ld") (c/u-mul (c/vu "stg") (c/u32 17408)))))
+                    (tc-stage-32-kv-stmts (c/vu "kb") (c/vu "ld0"))
                     (list
                       (cg/c-cp-commit)
                       (cg/c-while (cg/c-cmp 'lt 'u32 (c/vu "kb") (c/vu "ke"))
-                        (tc-gqa-loop-body gqa16-p)))))
+                        (tc-gqa-loop-body gqa16-p))
+                      (cg/c-cp-wait 0))))
                 nil)
               (cg/c-set "fl" 'f32 (c/f-add (c/vf "fl") (c/shfl-bfly-f32 (c/vf "fl") 2)))
               (cg/c-set "fl" 'f32 (c/f-add (c/vf "fl") (c/shfl-bfly-f32 (c/vf "fl") 1))))

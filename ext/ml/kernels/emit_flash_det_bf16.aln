@@ -277,7 +277,8 @@
                       (c/zero-ra-f32-stmts "dp" 32)
                       (dq-dot64-loop-stmts d (c/u-add (c/vu "s_base") (c/u32 tb)) (c/u-add (c/vu "s_k") (c/u32 tb)) "dp")
                       (dq-ds-and-acc-stmts d)
-                      (list (cg/c-sync 0))))))
+                      (list (cg/c-sync 0)))))
+                (cg/c-cp-wait 0))
               (dq-epilogue-stmts d bshd))))
         minn)))
 
@@ -568,6 +569,7 @@
                               (kv-softmax-and-acc-stmts d bm)))
                           nil)
                         (cg/c-sync 0)
-                        (cg/c-set "buf" 'u32 (c/u-xor (c/vu "buf") (c/u32 1))))))))
+                        (cg/c-set "buf" 'u32 (c/u-xor (c/vu "buf") (c/u32 1)))))))
+                (cg/c-cp-wait-all))
               (kv-epilogue-stmts d bshd))))
         minn))))

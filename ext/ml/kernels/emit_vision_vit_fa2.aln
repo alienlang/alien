@@ -393,6 +393,7 @@
                           (emit-qk-sub mma-ty kt-n sd)
                           (emit-softmax-sub bf16-p nt-o)
                           (emit-pv-sub mma-ty nt-o sd)))))
-                  (list (cg/c-sync 0)))))
+                  (list (cg/c-sync 0))))
+              (cg/c-cp-wait 0))
             (emit-fa2-epilogue bf16-p nt-o sd vec-d total-q nthreads)))
         2))))

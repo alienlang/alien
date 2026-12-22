@@ -358,7 +358,8 @@
                     (bm128-pv-gemm-m 1)
                     (list
                       (cg/c-if (u/v-bool "has_nxt") (list (cg/c-cp-wait 0)) nil)
-                      (cg/c-sync 0))))))
+                      (cg/c-sync 0)))))
+              (cg/c-cp-wait 0))
             (bm128-epilogue))))
       2))
 
@@ -662,7 +663,8 @@
                     (bm64-pv-gemm)
                     (list
                       (cg/c-if (u/v-bool "has_nxt") (list (cg/c-cp-wait 0)) nil)
-                      (cg/c-sync 0))))))
+                      (cg/c-sync 0)))))
+              (cg/c-cp-wait 0))
             (bm64-epilogue))))
       2))
 

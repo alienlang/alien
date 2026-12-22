@@ -430,6 +430,7 @@
                                     (cg/c-set "qb" 'i32 (u/v-i32 "nqb")))
                               nil))))))))
               nil)
+            (cg/c-cp-wait 0)
             (cg/c-let "out_dk" 'u64 (u/u64+ (u/p-u64 (u/OFF-DK)) (u/v-u64 "kb_off")))
             (cg/c-let "out_dv" 'u64 (u/u64+ (u/p-u64 (u/OFF-DV)) (u/v-u64 "kb_off")))
             (cg/c-let "sc" 'f32 (u/p-f32 (u/OFF-SCALE))))

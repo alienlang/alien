@@ -9,7 +9,10 @@
 ;;;            cuda-kernels, recsys-v2, recsys, lora, paged-attn, plan-ops,
 ;;;            conv1d-direct, nvfp4, flash-attn, jagged-attn,
 ;;;            serve-ext, tts, pretrain, vit-fused, xform-ops, video-dit,
-;;;            vision-vit, qwen3-moe, flux, flash-b128, flash-det, ann
+;;;            vision-vit, qwen3-moe, flux, flash-b128, flash-det, ann,
+;;;            w8a8, rl, llama3, deltanet, dcn-prod, skinny-gemm, mla-fp8,
+;;;            omni-talker, hstu-prefix, flash-fa4-sm100, awq-gptq, moe,
+;;;            quant-suite, sparse24
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -43,6 +46,20 @@
 (import emit_flash_b128 :as fb128)
 (import emit_flash_det :as fdet)
 (import emit_ann :as ann)
+(import emit_w8a8 :as w8a8)
+(import emit_rl :as rl)
+(import emit_llama3 :as l3)
+(import emit_deltanet :as dn)
+(import emit_dcn_prod :as dcn)
+(import emit_skinny_gemm :as sg)
+(import emit_mla_fp8 :as mla)
+(import emit_omni_talker :as ot)
+(import emit_hstu_prefix :as hstup)
+(import emit_flash_fa4_sm100 :as fa4)
+(import emit_awq_gptq :as awq)
+(import emit_moe :as moe)
+(import emit_quant_suite :as qs)
+(import emit_sparse24 :as sp24)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
 (import sh :as sh)
@@ -232,6 +249,20 @@
         (list "flash-b128" "rt_cuda_flash_b128_ptx.h" (lambda () -> str (fb128/emit-flash-b128-ptx-header)))
         (list "flash-det" "rt_cuda_flash_det_ptx.h" (lambda () -> str (fdet/emit-flash-det-ptx-header)))
         (list "ann" "rt_cuda_ann_ptx.h" (lambda () -> str (ann/emit-ann-ptx-header)))
+        (list "w8a8" "rt_cuda_w8a8_ptx.h" (lambda () -> str (w8a8/emit-w8a8-ptx-header)))
+        (list "rl" "rt_cuda_rl_ptx.h" (lambda () -> str (rl/emit-rl-ptx-header)))
+        (list "llama3" "rt_cuda_llama3_ptx.h" (lambda () -> str (l3/emit-llama3-ptx-header)))
+        (list "deltanet" "rt_cuda_deltanet_ptx.h" (lambda () -> str (dn/emit-deltanet-ptx-header)))
+        (list "dcn-prod" "rt_cuda_dcn_prod_ptx.h" (lambda () -> str (dcn/emit-dcn-prod-ptx-header)))
+        (list "skinny-gemm" "rt_cuda_skinny_gemm_ptx.h" (lambda () -> str (sg/emit-skinny-gemm-ptx-header)))
+        (list "mla-fp8" "rt_cuda_mla_fp8_ptx.h" (lambda () -> str (mla/emit-mla-fp8-ptx-header)))
+        (list "omni-talker" "rt_cuda_omni_talker_ptx.h" (lambda () -> str (ot/emit-omni-talker-ptx-header)))
+        (list "hstu-prefix" "rt_cuda_hstu_prefix_ptx.h" (lambda () -> str (hstup/emit-hstu-prefix-ptx-header)))
+        (list "flash-fa4-sm100" "rt_cuda_flash_fa4_sm100_ptx.h" (lambda () -> str (fa4/emit-flash-fa4-sm100-ptx-header)))
+        (list "awq-gptq" "rt_cuda_awq_gptq_ptx.h" (lambda () -> str (awq/emit-awq-gptq-ptx-header)))
+        (list "moe" "rt_cuda_moe_ptx.h" (lambda () -> str (moe/emit-moe-ptx-header)))
+        (list "quant-suite" "rt_cuda_quant_suite_ptx.h" (lambda () -> str (qs/emit-quant-suite-ptx-header)))
+        (list "sparse24" "rt_cuda_sparse24_ptx.h" (lambda () -> str (sp24/emit-sparse24-ptx-header)))
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 

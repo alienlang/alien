@@ -1,0 +1,126 @@
+;;; ext/ml/kernels/emit_moe_util.aln -- Shared Pure-Alien GIR helpers for MoE kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings). Provides scalar/vector f32/bf16 loads
+;;; and stores, rank-key encoding for deterministic tie-broken top-k routing, and 64-bit
+;;; warp-max reductions built on lib/ptx_emit_cabi.aln.
+
+(module emit_moe_util
+  (import ptx_emit_cabi :as cg)
+  (export moe-load-elem-f32 moe-round-f32 moe-store-elem-f32 moe-elem-bytes
+          moe-rank-key-stmts moe-rank-logit moe-exp-rel moe-warp-max-u64
+          moe-ld-wide moe-st-wide moe-unroll-n)
+
+  ;; Returns the element byte width (2 for bf16, 4 for f32).
+  (def moe-elem-bytes ((bf16p bool)) -> i64
+    (if bf16p 2 4))
+
+  ;; Emits a global element load at byte address addr-e widened to f32.
+  (def moe-load-elem-f32 ((bf16p bool) (addr-e any)) -> any
+    (if bf16p
+      (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global addr-e))
+      (cg/c-ld 'f32 'global addr-e)))
+
+  ;; Rounds an f32 value through bf16 back to f32 when bf16p is true (no-op for f32).
+  (def moe-round-f32 ((bf16p bool) (x-e any)) -> any
+    (if bf16p
+      (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 x-e))
+      x-e))
+
+  ;; Emits a global element store of an f32 value rounded to bf16 or f32 at addr-e.
+  (def moe-store-elem-f32 ((bf16p bool) (addr-e any) (val-e any)) -> (list any)
+    (if bf16p
+      (cg/c-st 'global 'u16 addr-e (cg/c-f32-to-bf16 val-e))
+      (cg/c-st 'global 'f32 addr-e val-e)))
+
+  ;; Computes the 64-bit tie-broken rank key ((ordered_f32 << 32) | (127 - j)) into dst-var.
+  (def moe-rank-key-stmts ((dst-var str) (x-e any) (j-e any)) -> (list any)
+    (let ((rk-x (cg/c-var 'f32 "__rk_x"))
+          (rk-b (cg/c-var 'u32 "__rk_b"))
+          (rk-ord (cg/c-var 'u32 "__rk_ord")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__rk_x" 'f32 x-e)
+          (cg/c-set "__rk_x" 'f32
+                    (cg/c-select 'f32 (cg/c-cmp-u 'nan 'f32 rk-x rk-x)
+                                 (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688))
+                                 rk-x))
+          (cg/c-set "__rk_x" 'f32
+                    (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 rk-x (cg/c-lit 'f32 0.0))
+                                 (cg/c-lit 'f32 0.0) rk-x))
+          (cg/c-let "__rk_b" 'u32 (cg/c-bitcast 'u32 'f32 rk-x))
+          (cg/c-let "__rk_ord" 'u32
+                    (cg/c-select 'u32
+                                 (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and rk-b (cg/c-lit 'u32 2147483648))
+                                           (cg/c-lit 'u32 0))
+                                 (cg/c-unop 'u32 'bit-not rk-b)
+                                 (cg/c-binop 'u32 'bit-xor rk-b (cg/c-lit 'u32 2147483648))))
+          (cg/c-set dst-var 'u64
+                    (cg/c-binop 'u64 'bit-or
+                                (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 rk-ord) (cg/c-lit 'u32 32))
+                                (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'sub (cg/c-lit 'u32 127) j-e))))))))
+
+  ;; Decodes the original f32 logit value from the upper 32 bits of a 64-bit rank key.
+  (def moe-rank-logit ((key-e any)) -> any
+    (let* ((ord (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr key-e (cg/c-lit 'u32 32))))
+           (neg (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and ord (cg/c-lit 'u32 2147483648))
+                          (cg/c-lit 'u32 0)))
+           (bits (cg/c-select 'u32 neg
+                              (cg/c-binop 'u32 'bit-xor ord (cg/c-lit 'u32 2147483648))
+                              (cg/c-unop 'u32 'bit-not ord))))
+      (cg/c-bitcast 'f32 'u32 bits)))
+
+  ;; Computes relative exp(x - maxval) with exact handling when maxval is +-Inf.
+  (def moe-exp-rel ((x-e any) (maxval-e any)) -> any
+    (let* ((mbits (cg/c-binop 'u32 'bit-and (cg/c-bitcast 'u32 'f32 maxval-e) (cg/c-lit 'u32 2147483647)))
+           (is-inf (cg/c-cmp 'eq 'u32 mbits (cg/c-lit 'u32 2139095040)))
+           (eq-max (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 x-e maxval-e)
+                                (cg/c-lit 'f32 1.0) (cg/c-lit 'f32 0.0))))
+      (cg/c-select 'f32 is-inf eq-max
+                   (cg/c-expf-fast (cg/c-binop 'f32 'sub x-e maxval-e)))))
+
+  ;; Reduces a u64 variable across a full 32-lane warp using butterfly max shuffles.
+  (def- warp-max-step ((var str) (step i64)) -> (list any)
+    (let* ((xv (cg/c-var 'u64 var))
+           (lo (cg/c-cast 'u32 'u64 xv))
+           (hi (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr xv (cg/c-lit 'u32 32))))
+           (olo (cg/c-shfl 'u32 'bfly lo (cg/c-lit 'u32 step) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+           (ohi (cg/c-shfl 'u32 'bfly hi (cg/c-lit 'u32 step) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))
+           (oth (cg/c-binop 'u64 'bit-or
+                            (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 ohi) (cg/c-lit 'u32 32))
+                            (cg/c-cast 'u64 'u32 olo))))
+      (cg/c-set var 'u64 (cg/c-binop 'u64 'max xv oth))))
+
+  ;; Performs a full 32-lane warp max reduction on u64 variable var in place.
+  (def moe-warp-max-u64 ((var str)) -> (list any)
+    (cg/c-seq
+      (list
+        (warp-max-step var 16)
+        (warp-max-step var 8)
+        (warp-max-step var 4)
+        (warp-max-step var 2)
+        (warp-max-step var 1))))
+
+  ;; Loads a 128-bit vector (4 x f32 or 4 x u32 packing 8 bf16) from global addr-e into reg-array ra.
+  (def moe-ld-wide ((bf16p bool) (ra str) (addr-e any)) -> (list any)
+    (let ((ty (if bf16p 'u32 'f32)))
+      (cg/c-ldv 'global ty 4
+                (list (cg/c-ra-slot ra 0) (cg/c-ra-slot ra 1)
+                      (cg/c-ra-slot ra 2) (cg/c-ra-slot ra 3))
+                addr-e)))
+
+  ;; Stores a 128-bit vector from reg-array ra to global addr-e.
+  (def moe-st-wide ((bf16p bool) (addr-e any) (ra str)) -> (list any)
+    (let ((ty (if bf16p 'u32 'f32)))
+      (cg/c-stv 'global ty 4 addr-e
+                (list (cg/c-ra-get ty ra 0) (cg/c-ra-get ty ra 1)
+                      (cg/c-ra-get ty ra 2) (cg/c-ra-get ty ra 3)))))
+
+  ;; Builds an unrolled list of statements by applying f to indices 0 .. n-1.
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n)
+      (reverse acc)
+      (unroll-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; Unrolls statement generator f over 0 .. n-1 and splices the result into a c-seq.
+  (def moe-unroll-n ((n i64) (f any)) -> (list any)
+    (cg/c-seq (unroll-go 0 n f nil))))
