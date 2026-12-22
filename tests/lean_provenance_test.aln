@@ -220,6 +220,7 @@
       (let* ((obj (cdr dec))
              (tot (j/jget-int obj "total" -1))
              (gen (j/jget-int obj "generated" -1))
+             (sup (j/jget-int obj "support_libs" 0))
              (neg (j/jget-int obj "negative_fixtures" -1))
              (prf (j/jget-int obj "proof_files" -1))
              (ext (j/jget-int obj "extracted" -1))
@@ -230,15 +231,15 @@
              (lpin (j/jget-int obj "legacy_pinned_model" -1))
              (lunp (j/jget-int obj "legacy_unpinned" -1))
              (inv (j/jget-int obj "invalid_tags" -1))
-             (ok (and (fx= tot (fx+ (fx+ gen neg) prf))
+             (ok (and (fx= tot (fx+ (fx+ (fx+ gen sup) neg) prf))
                       (fx= prf (fx+ (fx+ (fx+ ext pin) dsn) ul))
                       (fx= ul (fx+ (fx+ lext lpin) lunp))
                       (fx= inv 0)
                       (fx>= prf 200)))
              (ratchet-ok (and (fx<= ul 127) (fx<= lunp 83) (fx>= ext 62)
                               (fx>= (fx+ ext pin) 68) (fx>= (fx+ (fx+ ext pin) dsn) 83)))
-             (f0 (check "live PROVENANCE_AUDIT_JSON structural invariants hold (total==gen+neg+proofs, proofs>=200, invalid==0)"
-                   ok (cat "tot=" (str tot) " gen=" (str gen) " neg=" (str neg) " prf=" (str prf) " inv=" (str inv)))))
+             (f0 (check "live PROVENANCE_AUDIT_JSON structural invariants hold (total==gen+sup+neg+proofs, proofs>=200, invalid==0)"
+                   ok (cat "tot=" (str tot) " gen=" (str gen) " sup=" (str sup) " neg=" (str neg) " prf=" (str prf) " inv=" (str inv)))))
         (fx+ f0 (check "OS/Vault/Browser/Mobile provenance ratchet ceilings hold (untagged<=127, unpinned<=83, ext>=62, ext+pin>=68, tagged>=83)"
                   ratchet-ok (cat "ul=" (str ul) " lunp=" (str lunp) " ext=" (str ext) " pin=" (str pin) " dsn=" (str dsn))))))))
 

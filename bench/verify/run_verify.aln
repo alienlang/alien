@@ -3595,9 +3595,12 @@
 (def rv-crypto-modules ()
   (append (rv-crypto-modules-core) (append (rv-alien-s-suite) (rv-tv-modules))))
 
+;; Core crypto, storage, codec, and typed-pilot verification module registry.
 (def rv-crypto-modules-core ()
   (list
     (vec "AlienPrelude" 'prelude "bench/verify/AlienPrelude.lean" nil nil)
+    (vec "AlienTypedPrelude" 'support-lib "bench/verify/AlienTypedPrelude.lean" nil nil)
+    (vec "AlienSimp" 'tactic-pack "bench/verify/AlienSimp.lean" nil nil)
     (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"
          "fp-add,fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask")
     (vec "Field25519Proofs" 'proof "bench/verify/crypto/Field25519Proofs.lean" nil nil)
@@ -3621,6 +3624,7 @@
     (rv-tls-sansio-extraction)
     (rv-noise-extraction)
     (rv-db-extraction)
+    (rv-db-typed-extraction)
     (rv-db-mobile-extraction)
     (rv-media-extraction)
     (rv-touch-extraction)
@@ -3628,12 +3632,16 @@
     (rv-game-extraction)
     (vec "ZstdFseExtracted" 'extracted "bench/verify/zstd/ZstdFseExtracted.lean" "lib/zstd_huff.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
+    (vec "ZstdFseTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean" "lib/zstd_huff.aln"
+         "@manifest:bench/verify/zstd/zstd_roots.txt#ZstdFseExtracted")
     (vec "ZstdFrameExtracted" 'extracted "bench/verify/zstd/ZstdFrameExtracted.lean" "lib/zstd.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
     (vec "CodecEmitExtracted" 'extracted "bench/verify/codec/CodecEmitExtracted.lean" "lib/codec_emit.aln"
          "@manifest:bench/verify/codec/codec_roots.txt")
     (vec "F32MathExtracted" 'extracted "bench/verify/f32_math/F32MathExtracted.lean" "lib/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt")
+    (vec "F32MathTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "lib/f32_math.aln"
+         "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt#F32MathExtracted")
     (vec "SwissMapExtracted" 'extracted "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/swiss_map.aln"
          "@manifest:bench/verify/swiss_map/swiss_roots.txt")
     (vec "WireCheckedExtracted" 'extracted "bench/verify/wire_checked/WireCheckedExtracted.lean"
@@ -4390,6 +4398,11 @@
              "  (def INL-MAX " "  (defmacro HM60 " "  (def inl-count "
              "  (def inl-head-count " "  (def inl-head-base " "  (def inl-head-ok-p "
              "  (def inl-word-ok-p ")))
+
+;; Additive `--typed` pilot extraction sharing the exact single-source AlienDB root list.
+(def rv-db-typed-extraction ()
+  (vec "AlienDbTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/AlienDbTypedExtracted.lean"
+       (at (rv-db-extraction) 3) (at (rv-db-extraction) 4) (at (rv-db-extraction) 5)))
 
 ;; Extract pure AlienDB Mobile HLC, LWW register, 120-bit RowDigest, 61-bit MixedKey, ADML/ADMP/ADMC bounds,
 ;; wasm32 decode budget, and checkpoint net-gain roots directly from seven shipped lib/db_mobile/*.aln modules.
@@ -8323,6 +8336,25 @@
              (pat-r (rv-st-pattern-def-contract-units tdir ok))
              (ok (rv-st-contract-completeness-and-protected tdir (car pat-r)))
              (ok (rv-st-check-parser-regressions ok))
+             ;; Wave-1 typed-prelude & AlienSimp canonical-path exact-4-macro gate self-tests (incl. char-lit/dup/$/MacroM/command bypasses).
+             (tp-hdr "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nnamespace AlienSimp\n")
+             (tp-4 (cat "macro \"alien_simp\" : tactic => `(tactic| trivial)\n"
+                        "macro \"alien_simp_all\" : tactic => `(tactic| trivial)\n"
+                        "macro \"alien_omega\" : tactic => `(tactic| trivial)\n"
+                        "macro \"alien_bounds\" : tactic => `(tactic| trivial)\n"))
+             (tp-ok (rv-static-gate-for-path (cat tp-hdr tp-4 "end AlienSimp\n") "AlienSimp.lean" t t))
+             (tp-bad-5th (rv-static-gate-for-path (cat tp-hdr tp-4 "macro \"evil_tactic\" : tactic => `(tactic| trivial)\nend AlienSimp\n") "AlienSimp.lean" t t))
+             (tp-bad-path (rv-static-gate-for-path (cat tp-hdr tp-4 "end AlienSimp\n") "AlienSimp.lean" t nil))
+             (tp-bad-dup (rv-static-gate-for-path (cat tp-hdr tp-4 "macro \"alien_simp\" : tactic => `(tactic| trivial)\nend AlienSimp\n") "AlienSimp.lean" t t))
+             (tp-bad-miss (rv-static-gate-for-path (cat tp-hdr "macro \"alien_simp\" : tactic => `(tactic| trivial)\nend AlienSimp\n") "AlienSimp.lean" t t))
+             (tp-bad-char (rv-static-gate-for-path (cat tp-hdr tp-4 "def _x : Char := '\"'\nmacro \"evil\" : tactic => `(tactic| trivial)\ndef _y : Char := '\"'\nend AlienSimp\n") "AlienSimp.lean" t t))
+             (tp-bad-anti (rv-static-gate-for-path (cat tp-hdr "macro \"alien_simp\" x:term : tactic => `(tactic| exact $x)\n" "macro \"alien_simp_all\" : tactic => `(tactic| trivial)\nmacro \"alien_omega\" : tactic => `(tactic| trivial)\nmacro \"alien_bounds\" : tactic => `(tactic| trivial)\nend AlienSimp\n") "AlienSimp.lean" t t))
+             (tp-bad-cmd (rv-static-gate-for-path (cat tp-hdr "macro \"alien_simp\" : command => `(command| def x := 1)\nmacro \"alien_simp_all\" : tactic => `(tactic| trivial)\nmacro \"alien_omega\" : tactic => `(tactic| trivial)\nmacro \"alien_bounds\" : tactic => `(tactic| trivial)\nend AlienSimp\n") "AlienSimp.lean" t t))
+             (tp-bad-mm (rv-static-gate-for-path (cat tp-hdr tp-4 "def _m := MacroM\nend AlienSimp\n") "AlienSimp.lean" t t))
+             (ok (rv-st-check ok (and (eq (car tp-ok) 'ok) (eq (car tp-bad-5th) 'err) (eq (car tp-bad-path) 'err)
+                                      (eq (car tp-bad-dup) 'err) (eq (car tp-bad-miss) 'err) (eq (car tp-bad-char) 'err)
+                                      (eq (car tp-bad-anti) 'err) (eq (car tp-bad-cmd) 'err) (eq (car tp-bad-mm) 'err))
+                   "tactic-pack gate must enforce exact-4 macros on canonical bench/verify/AlienSimp.lean and reject 5th/dup/missing/char-lit/$/command/MacroM"))
              (had-skip (cdr pat-r))
              (_rm (sh/rm-rf tdir)))
         (if ok
@@ -9623,6 +9655,98 @@
          (rv-has-macro-word-p code ed n))))
     (t (rv-has-macro-word-p code (fx+ i 1) n))))
 
+;; True when `path` is the exact normalized canonical spelling of `bench/verify/AlienSimp.lean`
+;; under `root`, with zero symlinked path components along both the canonical path and `path`.
+(def rv-canonical-tactic-pack-p (root path) (!fs-ro !exec)
+  (if (or (null root) (not (equal (sh/basename path) "AlienSimp.lean")) (not (sh/file-p path))
+          (sh/symlink-p path) (s/contains path "..") (s/contains path "/./") (s/starts-with path "./"))
+    nil
+    (let* ((rroot (sh/realpath root))
+           (b1 (sh/path-join root "bench"))
+           (b2 (sh/path-join b1 "verify"))
+           (b3 (sh/path-join b2 "AlienSimp.lean"))
+           (p1 (sh/dirname path))
+           (p2 (sh/dirname p1))
+           (rp (sh/realpath path))
+           (canon (sh/realpath b3))
+           (exact-spell (or (equal path "bench/verify/AlienSimp.lean")
+                            (equal path b3)
+                            (and (stringp rroot) (equal path (sh/path-join rroot "bench/verify/AlienSimp.lean"))))))
+      (and exact-spell (stringp rroot) (stringp rp) (stringp canon)
+           (not (sh/symlink-p b1)) (not (sh/symlink-p b2)) (not (sh/symlink-p b3))
+           (not (sh/symlink-p p1)) (not (sh/symlink-p p2))
+           (s/starts-with canon (cat rroot "/"))
+           (equal rp canon)))))
+
+;; Return macro index 0..3 for the 4 strictly allowlisted AlienSimp tactic macro heads, or -1.
+(def rv-tactic-pack-macro-idx (raw p n)
+  (let ((q (rv-skip-ws raw p n)))
+    (cond
+      ((and (fx<= (fx+ q 12) n) (string-eq-at raw q "\"alien_simp\"")) 0)
+      ((and (fx<= (fx+ q 16) n) (string-eq-at raw q "\"alien_simp_all\"")) 1)
+      ((and (fx<= (fx+ q 13) n) (string-eq-at raw q "\"alien_omega\"")) 2)
+      ((and (fx<= (fx+ q 14) n) (string-eq-at raw q "\"alien_bounds\"")) 3)
+      (t -1))))
+
+;; Skip a Lean block comment `/- ... -/` (nested) starting at i (past `/-`), returning index past `-/`.
+(def rv-skip-block-cmt (raw i n depth)
+  (cond
+    ((fx>= i n) n)
+    ((and (fx< (fx+ i 1) n) (fx= (byte raw i) 47) (fx= (byte raw (fx+ i 1)) 45))
+     (rv-skip-block-cmt raw (fx+ i 2) n (fx+ depth 1)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte raw i) 45) (fx= (byte raw (fx+ i 1)) 47))
+     (if (fx<= depth 1) (fx+ i 2) (rv-skip-block-cmt raw (fx+ i 2) n (fx- depth 1))))
+    (t (rv-skip-block-cmt raw (fx+ i 1) n depth))))
+
+;; Verify that canonical AlienSimp.lean contains no char literals (`'`), raw strings (`r"`/`r#`), or non-ASCII
+;; guillemets outside comments/strings, and defines EACH of the 4 allowed static tactic macros EXACTLY ONCE.
+(def rv-tactic-pack-macros-scan (raw i n label c0 c1 c2 c3)
+  (cond
+    ((fx>= i n)
+     (if (and (fx= c0 1) (fx= c1 1) (fx= c2 1) (fx= c3 1))
+       (cons 'ok nil)
+       (cons 'err (cat label ": AlienSimp must define each of the 4 allowlisted macros exactly once (got "
+                       (str c0) "," (str c1) "," (str c2) "," (str c3) ")"))))
+    ((and (fx< (fx+ i 1) n) (fx= (byte raw i) 45) (fx= (byte raw (fx+ i 1)) 45))
+     (let ((nl (bytes-find-byte raw i 10)))
+       (rv-tactic-pack-macros-scan raw (if (fx< nl 0) n (fx+ nl 1)) n label c0 c1 c2 c3)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte raw i) 47) (fx= (byte raw (fx+ i 1)) 45))
+     (rv-tactic-pack-macros-scan raw (rv-skip-block-cmt raw (fx+ i 2) n 1) n label c0 c1 c2 c3))
+    ((fx= (byte raw i) 39)
+     (cons 'err (cat label ": character literal token forbidden in canonical AlienSimp.lean")))
+    ((fx>= (byte raw i) 128)
+     (cons 'err (cat label ": non-ASCII byte forbidden in canonical AlienSimp.lean")))
+    ((fx= (byte raw i) 34)
+     (let ((st (rv-lean-string-scan raw (fx+ i 1) n nil)))
+       (if (fx< (car st) 0)
+         (cons 'err (cat label ": unterminated string literal in tactic-pack"))
+         (rv-tactic-pack-macros-scan raw (car st) n label c0 c1 c2 c3))))
+    ((and (fx= (byte raw i) 114) (fx< (fx+ i 1) n) (or (fx= (byte raw (fx+ i 1)) 34) (fx= (byte raw (fx+ i 1)) 35)))
+     (cons 'err (cat label ": raw string literal forbidden in canonical AlienSimp.lean")))
+    ((rv-digit-p (byte raw i))
+     (rv-tactic-pack-macros-scan raw (rv-scan-lean-numeral raw i n) n label c0 c1 c2 c3))
+    ((fx> (rv-lean-id-first-len raw i n) 0)
+     (let ((ed (rv-lean-ident-end raw i n)))
+       (if (and (fx= (fx- ed i) 5) (string-eq-at raw i "macro"))
+         (let ((mi (rv-tactic-pack-macro-idx raw ed n)))
+           (cond
+             ((fx= mi 0) (rv-tactic-pack-macros-scan raw ed n label (fx+ c0 1) c1 c2 c3))
+             ((fx= mi 1) (rv-tactic-pack-macros-scan raw ed n label c0 (fx+ c1 1) c2 c3))
+             ((fx= mi 2) (rv-tactic-pack-macros-scan raw ed n label c0 c1 (fx+ c2 1) c3))
+             ((fx= mi 3) (rv-tactic-pack-macros-scan raw ed n label c0 c1 c2 (fx+ c3 1)))
+             (t (cons 'err (cat label ": forbidden macro outside the 4-macro AlienSimp allowlist (alien_simp, alien_simp_all, alien_omega, alien_bounds)")))))
+         (rv-tactic-pack-macros-scan raw ed n label c0 c1 c2 c3))))
+    (t (rv-tactic-pack-macros-scan raw (fx+ i 1) n label c0 c1 c2 c3))))
+
+;; Static gate variant permitting the 4 allowlisted static tactic macros strictly on canonical bench/verify/AlienSimp.lean.
+(def rv-static-gate-for-path (raw label no-macro tactic-pack-p)
+  (if (and no-macro tactic-pack-p)
+    (let ((mk (rv-tactic-pack-macros-scan raw 0 (len raw) label 0 0 0 0)))
+      (if (not (eq (car mk) 'ok))
+        mk
+        (rv-static-gate raw label nil)))
+    (rv-static-gate raw label no-macro)))
+
 ;; The static proof gate every file mode shares: a guillemet import line in the raw bytes, forbidden escape-hatch
 ;; tokens (and any `macro` when no-macro is set), then the scope-tracked declaration scan with its import, attribute,
 ;; `set_option`, macro/notation shape and `#` command checks. Returns ('ok . #(public private audited)) or ('err . msg).
@@ -10837,6 +10961,18 @@
 ;; (for the AlienOS whole-OS modules the allowlist is also the required direct import set).
 (def rv-check-module-imports (raw label)
   (cond
+    ((equal label "AlienTypedPrelude.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude"))))
+       (if (not (null bad))
+         (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienTypedPrelude Init-only allowlist"))
+         (cons 'ok nil))))
+    ((equal label "AlienSimp.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude"))))
+       (if (not (null bad))
+         (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienSimp Init-only allowlist"))
+         (cons 'ok nil))))
     ((equal label "MediaProofs.lean")
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "MediaExtracted"))))
@@ -10917,6 +11053,33 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict Codec Init-only allowlist")))
          ((null (member "CodecEmitExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import CodecEmitExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "F32MathTypedPilot.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "F32MathTypedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict typed-pilot Init-only allowlist")))
+         ((null (member "F32MathTypedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import F32MathTypedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "ZstdFseTypedPilot.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "ZstdFseTypedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict typed-pilot Init-only allowlist")))
+         ((null (member "ZstdFseTypedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import ZstdFseTypedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "AlienDbTypedPilot.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "AlienDbTypedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict typed-pilot Init-only allowlist")))
+         ((null (member "AlienDbTypedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienDbTypedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "F32MathProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
@@ -11906,7 +12069,7 @@
   (if (null imps)
     nil
     (let ((e (rv-crypto-module-entry (car imps))))
-      (if (and (not (null e)) (or (eq (at e 1) 'extracted) (eq (at e 1) 'prelude)))
+      (if (and (not (null e)) (or (eq (at e 1) 'extracted) (eq (at e 1) 'extracted-typed) (eq (at e 1) 'prelude)))
         t
         (rv-imps-need-prelude-p (cdr imps))))))
 
@@ -11918,7 +12081,7 @@
            (entry (rv-crypto-module-entry imp)))
       (cond
         ((or (null entry)
-             (not (or (eq (at entry 1) 'extracted) (eq (at entry 1) 'prelude)
+             (not (or (eq (at entry 1) 'extracted) (eq (at entry 1) 'extracted-typed) (eq (at entry 1) 'prelude)
                       (eq (at entry 1) 'alien-s-extracted) (eq (at entry 1) 'alien-s-prelude))))
          (rv-check-extracted-imports-loop (cdr imps) proof-keys label root))
         ((null root)
@@ -12823,7 +12986,7 @@
 
 ;; True when a registered bridge module is mechanically generated by alien-lean.
 (def rv-crypto-generated-p (kind)
-  (or (eq kind 'extracted) (eq kind 'prelude) (eq kind 'alien-s-extracted) (eq kind 'alien-s-prelude)))
+  (or (eq kind 'extracted) (eq kind 'extracted-typed) (eq kind 'prelude) (eq kind 'alien-s-extracted) (eq kind 'alien-s-prelude)))
 
 ;; Looks up an Alien-S suite entry by module name from the single rv-alien-s-suite table.
 (def rv-alien-s-suite-find (entries nm)
@@ -12900,17 +13063,29 @@
            (let ((w (rv-try-write-file out-path (at res 1))))
              (if (car w) (cons 'ok out-path) (cons 'err (cat mod ": " (cdr w)))))))))))
 
+;; Resolve a required Alien toolchain binary from ALIEN_TRUSTED_BIN_DIR (fail-closed when set, including empty)
+;; or `<root>/build/<name>` when ALIEN_TRUSTED_BIN_DIR is unset.
+(def- rv-tool-path (root name) (!fs-ro !exec)
+  (let ((tdir (sh/getenv "ALIEN_TRUSTED_BIN_DIR")))
+    (if (not (null tdir))
+      (if (fx= (len tdir) 0)
+        nil
+        (let ((p (sh/path-join tdir name)))
+          (if (and (s/starts-with p "/") (sh/file-p p) (not (sh/symlink-p p))) p nil)))
+      (let ((p (sh/path-join (sh/path-join root "build") name)))
+        (if (sh/file-p p) p nil)))))
+
 ;; Regenerates an 'extracted, 'prelude, 'alien-s-prelude, or 'alien-s-extracted bridge module in work-dir.
 ;; Returns ('ok . lean-bytes) or ('err . msg).
 (def rv-crypto-regen (root entry work-dir) (!fs !exec !try)
   (let* ((mod (at entry 0))
          (kind (at entry 1))
-         (alien (sh/path-join root "build/alien"))
-         (alien-lean (sh/path-join root "build/alien-lean"))
+         (alien (rv-tool-path root "alien"))
+         (alien-lean (rv-tool-path root "alien-lean"))
          (regen (sh/path-join work-dir (cat mod ".regen.lean")))
          (tsecs (rv-detect-acr-timeout)))
     (cond
-      ((not (sh/file-p alien-lean)) (cons 'err (cat mod ": build/alien-lean is missing for the provenance check")))
+      ((null alien-lean) (cons 'err (cat mod ": alien-lean binary is missing or invalid under trusted bin dir")))
       ((or (eq kind 'alien-s-prelude) (eq kind 'alien-s-extracted))
        (let* ((argv (append (list alien-lean "--alien-s")
                             (append (rv-alien-s-resolve-args root (at entry 4) nil) (list "--out" regen))))
@@ -12928,22 +13103,25 @@
              (if (car rd) (cons 'ok (cdr rd))
                (cons 'err (cat mod ": cannot read the regenerated prelude: " (cdr rd))))))))
       ((equal (at entry 4) "os-net-freestanding")
-       (let* ((tr-dir (sh/getenv-or "ALIEN_TRUSTED_SCRIPTS_DIR" ""))
-              (sroot (if (fx> (len tr-dir) 0) tr-dir root))
-              (runner (sh/path-join root "build/alien-run"))
-              (ext (sh/path-join sroot "tools/os_unified_extract.aln"))
+       (let* ((tr-dir (sh/getenv "ALIEN_TRUSTED_SCRIPTS_DIR"))
+              (sroot (cond ((null tr-dir) root)
+                           ((and (fx> (len tr-dir) 0) (s/starts-with tr-dir "/")) tr-dir)
+                           (t "")))
+              (runner (rv-tool-path root "alien-run"))
+              (ext (if (fx> (len sroot) 0) (sh/path-join sroot "tools/os_unified_extract.aln") ""))
               (src-p (sh/path-join root (at entry 3)))
               (cn-p (sh/path-join root "examples/alien_os/unified_x64/capstone_net_leaves.aln"))
-              (r (sh/exec-timeout tsecs nil
-                   (list runner "--lib-dir" (sh/path-join sroot "lib") ext
-                         "--os-net-freestanding" "--src" src-p
-                         "--capstone-net-src" cn-p "--out" regen) "")))
+              (r (if (or (null runner) (fx= (len sroot) 0)) (vec 1 "" "trusted scripts dir or alien-run missing")
+                   (sh/exec-timeout tsecs nil
+                     (list runner "--lib-dir" (sh/path-join sroot "lib") ext
+                           "--os-net-freestanding" "--src" src-p
+                           "--capstone-net-src" cn-p "--out" regen) ""))))
          (if (not (fx= (at r 0) 0))
            (cons 'err (cat mod ": os_unified_extract --os-net-freestanding failed: " (at r 1) (at r 2)))
            (let ((rd (rv-read-nonlink-file regen)))
              (if (car rd) (cons 'ok (cdr rd))
                (cons 'err (cat mod ": cannot read the regenerated freestanding module: " (cdr rd))))))))
-      ((not (sh/file-p alien)) (cons 'err (cat mod ": build/alien is missing (run make all) for the provenance check")))
+      ((null alien) (cons 'err (cat mod ": alien binary is missing or invalid under trusted bin dir")))
       (t
        (let ((src (rv-crypto-source root entry work-dir))
              (expanded (sh/path-join work-dir (cat mod ".expanded.aln"))))
@@ -12970,9 +13148,16 @@
                      (if (not (eq (car in-r) 'ok))
                        in-r
                        (let* ((in-file (cdr in-r))
-                              (lcmd (if (null roots-s)
-                                      (list alien-lean "--file" in-file "--module" mod "--import-prelude" "--out" regen)
-                                      (list alien-lean "--file" in-file "--roots" roots-s "--module" mod "--import-prelude" "--out" regen)))
+                              (typed-p (eq (at entry 1) 'extracted-typed))
+                              (lcmd (cond
+                                      ((and (null roots-s) typed-p)
+                                       (list alien-lean "--file" in-file "--module" mod "--import-prelude" "--typed" "--out" regen))
+                                      ((null roots-s)
+                                       (list alien-lean "--file" in-file "--module" mod "--import-prelude" "--out" regen))
+                                      (typed-p
+                                       (list alien-lean "--file" in-file "--roots" roots-s "--module" mod "--import-prelude" "--typed" "--out" regen))
+                                      (t
+                                       (list alien-lean "--file" in-file "--roots" roots-s "--module" mod "--import-prelude" "--out" regen))))
                               (r2 (sh/exec-timeout tsecs nil lcmd "")))
                          (if (not (fx= (at r2 0) 0))
                            (cons 'err (cat mod ": alien-lean --roots extraction failed: " (at r2 1) (at r2 2)))
@@ -12993,14 +13178,18 @@
         (s/trim (sub ln (fx+ p3 1) (len ln)))
         (rv-find-manifest-roots (cdr lines) mod)))))
 
+;; Resolve manifest root-function entries for module `mod` from `rel` (supporting `file#key` fragments).
 (def rv-resolve-manifest-roots (root rel mod) (!fs-ro !try)
-  (let ((rd (rv-read-nonlink-file (sh/path-join root rel))))
+  (let* ((hp (string-find rel "#" 0))
+         (mrel (if (fx> hp 0) (sub rel 0 hp) rel))
+         (mkey (if (fx> hp 0) (sub rel (fx+ hp 1) (len rel)) mod))
+         (rd (rv-read-nonlink-file (sh/path-join root mrel))))
     (if (not (car rd))
-      (cons 'err (cat mod ": cannot read root manifest " rel ": " (cdr rd)))
-      (let ((roots (rv-find-manifest-roots (s/split-lines (cdr rd)) mod)))
+      (cons 'err (cat mod ": cannot read root manifest " mrel ": " (cdr rd)))
+      (let ((roots (rv-find-manifest-roots (s/split-lines (cdr rd)) mkey)))
         (if (and (stringp roots) (fx> (len roots) 0))
           (cons 'ok roots)
-          (cons 'err (cat mod ": missing manifest entry in " rel)))))))
+          (cons 'err (cat mod ": missing manifest entry in " mrel)))))))
 
 ;; True when repo-relative Lean path p belongs to the AlienOS extraction set regenerated by --alienfs-extract.
 (def rv-os-extract-path-p (p)
@@ -13021,6 +13210,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/touch_kit/") "./bench/verify/run_verify.aln --touch-kit-extract")
                     ((s/starts-with (at entry 2) "bench/verify/game/") "./bench/verify/run_verify.aln --game-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/typed_pilot/") "./bench/verify/run_verify.aln --typed-pilot-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db_mobile/") "./bench/verify/run_verify.aln --db-mobile-extract")
                     ((s/starts-with (at entry 2) "bench/verify/zstd/") "./bench/verify/run_verify.aln --zstd-extract")
                     ((s/starts-with (at entry 2) "bench/verify/alien_s/") (rv-alien-s-regen-cmd entry))
@@ -13061,6 +13251,7 @@
               (s/starts-with (at (car entries) 2) "bench/verify/db_mobile/")
               (s/starts-with (at (car entries) 2) "bench/verify/zstd/")
               (s/starts-with (at (car entries) 2) "bench/verify/touch_kit/")
+              (s/starts-with (at (car entries) 2) "bench/verify/typed_pilot/")
               (s/starts-with (at (car entries) 2) "bench/verify/alien_s/")))
          ((equal pfx "bench/verify/os/")
           (not (rv-os-extract-path-p (at (car entries) 2))))
@@ -13091,7 +13282,8 @@
       (t
        (let* ((raw (cdr rd))
               (label (sh/basename path))
-              (g (rv-static-gate raw label t))
+              (tp-p (and (eq (at entry 1) 'tactic-pack) (rv-canonical-tactic-pack-p root path)))
+              (g (rv-static-gate-for-path raw label t tp-p))
               (cov (cond
                      ((not (eq (car g) 'ok)) g)
                      ((eq (at entry 1) 'proof) (rv-check-audit-coverage (cdr g) label t))
@@ -13118,6 +13310,10 @@
                       (bytes (if synth-p (cat raw "\n" (rv-build-synth-axiom-audits pub nil)) raw)))
                  (rv-crypto-compile-module mod bytes label (if synth-p pub (cdr cov)) snap-dir lean-bin (cdr deps)))))))))))
 
+;; True iff normalized child exit code `rc` indicates an infrastructure failure (timeout, exec error, or POSIX signal).
+(def rv-infra-rc-p (rc)
+  (or (fx= rc 124) (fx= rc 126) (fx= rc 127) (fx> rc 128) (fx< rc 0)))
+
 ;; Compiles one audited bridge module snapshot to <Module>.olean under the isolated LEAN_PATH; its output may hold
 ;; only its own axiom reports. raw already carries a synthetic `#print axioms` per public theorem when the file
 ;; has no audit commands of its own (an extracted module), so every public theorem of every module is audited.
@@ -13126,7 +13322,7 @@
          (olean (sh/path-join snap-dir (cat mod ".olean")))
          (wr (rv-try-write-file src raw)))
     (if (not (car wr))
-      (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
+      (cons 'infra-err (cat label ": failed to write snapshot: " (cdr wr)))
       (let* ((lcmd (if (rv-alien-s-mod-p mod)
                      (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
                      (list lean-bin "-DwarningAsError=true" "-R" snap-dir "-o" olean src)))
@@ -13135,7 +13331,8 @@
              (chk (rv-check-acr-lean-output out (at res 0) label audited)))
         (if (eq (car chk) 'ok)
           (cons 'ok (put built mod t))
-          (cons 'err (cat (cdr chk) (if (fx> (len out) 0) (cat "\n" out) ""))))))))
+          (cons (if (rv-infra-rc-p (at res 0)) 'infra-err 'err)
+                (cat (cdr chk) (if (fx> (len out) 0) (cat "\n" out) ""))))))))
 
 ;; Builds every crypto bridge module among names (Init/Std imports need nothing), in import order.
 (def rv-crypto-build-imports (root names snap-dir lean-bin built active) (!fs !exec !try)
@@ -13272,7 +13469,8 @@
                        (t (rv-integrity-check label path raw root lean-bin)))))
         (if (not (eq (car w8-pre) 'ok))
           (progn (print-err (cat "[REJECT] " label ": " (cdr w8-pre))) 1)
-          (let* ((g (rv-static-gate raw label t))
+          (let* ((tp-p (rv-canonical-tactic-pack-p root path))
+                 (g (rv-static-gate-for-path raw label t tp-p))
                  (cov (if (eq (car g) 'ok)
                         (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
                         g))
@@ -13285,11 +13483,13 @@
               ((not (eq (car rq) 'ok))
                (progn (print-err (cat "[REJECT] " (cdr rq))) 1))
               ((null lean-bin)
-               (progn (print-err (cat "[REJECT] " label ": lean not found")) 1))
+               (progn (print-err (cat "[INFRA-ERROR] " label ": lean not found"))
+                      (print-err (cat "[REJECT] " label ": lean not found")) 1))
               (t
                (let ((snap-dir (sh/mktemp-dir "alien_acr_snap")))
                  (if (null snap-dir)
-                   (progn (print-err (cat "[REJECT] " label ": failed to create private snapshot directory")) 1)
+                   (progn (print-err (cat "[INFRA-ERROR] " label ": failed to create private snapshot directory"))
+                          (print-err (cat "[REJECT] " label ": failed to create private snapshot directory")) 1)
                    (let* ((pub (at (cdr g) 0))
                           (file-aud (cdr cov))
                           (synth-p (and (not w8-p) (null file-aud) (not (null pub))))
@@ -13317,6 +13517,9 @@
                        ((not (eq (car prep) 'ok))
                         (progn
                           (sh/rm-rf snap-dir)
+                          (if (eq (car prep) 'infra-err)
+                            (print-err (cat "[INFRA-ERROR] " label ": " (cdr prep)))
+                            nil)
                           (print-err (cat "[REJECT] " label ": " (cdr prep)))
                           1))
                        (t
@@ -13343,6 +13546,9 @@
                          (cond
                            ((not (eq (car chk) 'ok))
                             (progn
+                              (if (rv-infra-rc-p (at res 0))
+                                (print-err (cat "[INFRA-ERROR] " label ": lean exited " (str (at res 0))))
+                                nil)
                               (if (fx> (len out) 0) (print-err out) nil)
                               (print-err (cat "[REJECT] " (cdr chk)))
                               1))
@@ -13494,7 +13700,7 @@
               (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
               (get opts "media-extract") (get opts "db-extract") (get opts "zstd-extract")
               (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
-              (get opts "alien-s-extract"))))
+              (get opts "typed-pilot-extract") (get opts "alien-s-extract"))))
     (cond
       ((and (not (null pc)) (fx= (len pc) 0)) "ERROR: --provenance-check requires a non-empty file path")
       ((and (not (null pr)) (fx= (len pr) 0)) "ERROR: --provenance-ratchet requires a non-empty git base ref")
@@ -13533,13 +13739,14 @@
       ((get opts "db-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db/"))
       ((get opts "db-mobile-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/db_mobile/"))
       ((get opts "zstd-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/zstd/"))
+      ((get opts "typed-pilot-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/typed_pilot/"))
       (t 1))))
 
 ;; Return the first conflicting extract mode flag name if any extract flag is combined with another mode flag, or nil.
 (def- rv-extract-mode-conflict ((opts (map str any)) (audit-file (? str)) (scan-file (? str)) (acr-file (? str))) -> (? str)
   (let* ((extract-flags (list "alienfs-extract" "alienhal-extract" "media-extract" "db-extract"
                               "db-mobile-extract" "zstd-extract" "touch-extract" "touch-kit-extract"
-                              "game-extract" "alien-s-extract"))
+                              "game-extract" "typed-pilot-extract" "alien-s-extract"))
          (active-ext (rv-active-flags opts extract-flags nil))
          (other-mode (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                          (get opts "check") (get opts "summary-selftest")
@@ -13586,6 +13793,7 @@
     (list "db-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB module bench/verify/db/AlienDbExtracted.lean from lib/db/*.aln")
     (list "db-mobile-extract" 'flag nil nil "Regenerate the checked-in extracted AlienDB Mobile module bench/verify/db_mobile/DbMobileExtracted.lean from lib/db_mobile/*.aln")
     (list "zstd-extract" 'flag nil nil "Regenerate the checked-in extracted Zstd modules under bench/verify/zstd/ from lib/zstd*.aln")
+    (list "typed-pilot-extract" 'flag nil nil "Regenerate the checked-in --typed pilot extracted modules under bench/verify/typed_pilot/")
     (list "alien-s-extract" 'flag nil nil "Verify Typed Alien-S extracted Lean 4 suites (byte-exact --check freshness, isolated LEAN_PATH, -DwarningAsError=true, Init-only import scan, 100% #print axioms audit)")
     (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
     (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
@@ -13651,7 +13859,7 @@
                 (not (null (get opts "provenance-check"))) (get opts "provenance-audit")
                 (not (null (get opts "provenance-ratchet"))) (get opts "provenance-selftest")
                 (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
-                (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract")
+                (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract") (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract") (get opts "game-extract") (get opts "typed-pilot-extract")
                 (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")

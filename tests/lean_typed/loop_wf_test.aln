@@ -1,0 +1,123 @@
+;;; tests/lean_typed/loop_wf_test.aln
+;;; Tests for Wave 2 Lane C: Structural & Well-Founded Loop Lowering
+;;; Covers Nat.fold (up/down), WF Int/fx61 count-up/down, half-open & inclusive
+;;; bisection, structural List recursion (incl. live semantic collision tests with
+;;; param `__xwf_h` and 0-arg global fns `___xwf_h0`/`___xwf_k0`), u64-shr/fxshr
+;;; decreasing, 17 soundness rejections, and live Lean 4.36.0 --verify-acr-file
+;;; + semantic rfl verification.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Assert boolean predicate `cond-p`, printing diagnostic `msg` on failure.
+(def- check (cond-p msg) (!io)
+  (if cond-p t (progn (print-err (cat "[FAIL] loop_wf_test: " msg)) nil)))
+
+;; Execute `build/alien-lean` with CLI argument list `args`.
+(def- run-lean-cli (repo args) (!fs !exec)
+  (sh/exec-cmd (cons (sh/path-join repo "build/alien-lean") args) ""))
+
+;; Execute `bench/verify/run_verify.aln` with CLI argument list `args`.
+(def- run-rv (repo args) (!fs !exec)
+  (sh/exec-cmd (cons (sh/path-join repo "build/alien-run")
+                     (cons "--lib-dir" (cons (sh/path-join repo "lib")
+                       (cons (sh/path-join repo "bench/verify/run_verify.aln") args))))
+               ""))
+
+;; CLI entry point exercising all loop classes, binder-capture immunity, 17 soundness rejections, and live Lean 4.36.0 verification.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((repo (sh/cwd)) (tdir (sh/mktemp-dir "lean_wf_w2c")) (lean-bin (sh/find-lean)) (ok t)
+         (wf-aln (sh/path-join tdir "wf_classes.aln"))
+         (wf-lean (sh/path-join tdir "WfClassesTyped.lean"))
+         (_w1 (write-file wf-aln
+                (cat "(def sum-up ((i int) (n int) (acc int)) -> int (if (>= i n) acc (sum-up (+ i 1) n (+ acc i))))\n"
+                     "(def sum-dn ((n int) (acc int)) -> int (if (<= n 0) acc (sum-dn (- n 1) (+ acc n))))\n"
+                     "(def step-k ((i int) (hi int) (acc int)) -> int (if (>= i hi) acc (step-k (+ i 2) hi (+ acc i))))\n"
+                     "(def fx-dn ((p i64) (n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (fx-dn (fx+ p 1) (fx- n 1) (fx+ acc p))))\n"
+                     "(def bs-half ((lo int) (hi int) (tgt int)) -> int (if (>= lo hi) lo (let ((mid (+ lo (/ (- hi lo) 2)))) (if (< mid tgt) (bs-half (+ mid 1) hi tgt) (bs-half lo mid tgt)))))\n"
+                     "(def bs-incl ((lo int) (hi int) (tgt int)) -> int (if (> lo hi) -1 (let ((mid (+ lo (/ (- hi lo) 2)))) (if (= mid tgt) mid (if (< mid tgt) (bs-incl (+ mid 1) hi tgt) (bs-incl lo (- mid 1) tgt))))))\n"
+                     "(def list-len-acc ((xs (list int)) (acc int)) -> int (if (null xs) acc (list-len-acc (cdr xs) (+ acc 1))))\n"
+                     "(def list-str-len ((xs (list str)) (acc int)) -> int (if (null xs) acc (list-str-len (cdr xs) (+ acc (len (car xs))))))\n"
+                     "(def ___xwf_h0 () -> int 99)\n"
+                     "(def ___xwf_k0 () -> int 77)\n"
+                     "(def count-list-collide ((xs (list int)) (__xwf_h int)) -> int (if (null xs) __xwf_h (count-list-collide (cdr xs) (+ (+ (car xs) __xwf_h) (___xwf_h0)))))\n"
+                     "(def fold-global-collide ((i int) (n int) (acc int)) -> int (if (>= i n) acc (fold-global-collide (+ i 1) n (+ acc (___xwf_k0)))))\n"
+                     "(def u64-bits ((x int) (acc int)) -> int (if (u64= x 0) acc (u64-bits (u64-shr x 1) (+ acc 1))))\n"
+                     "(def fx-bits ((x i64) (acc i64)) -> i64 (if (fx<= x 0) acc (fx-bits (fxshr x 1) (fx+ acc 1))))\n"
+                     ;; 16 inline negative soundness cases (plus bad-shrfx-u8 below = 17 total; EVERY ONE must be omitted):
+                     "(def bad-comm ((i int) (n int) (acc int)) -> int (if (>= i n) acc (bad-comm (+ 2 i) n (+ acc i))))\n"
+                     "(def bad-list-rebind ((xs (list int)) (other (list int))) -> int (if (null xs) 0 (let ((xs other)) (bad-list-rebind (cdr xs) other))))\n"
+                     "(def bad-mid-shadow-lo ((lo int) (hi int)) -> int (if (>= lo hi) lo (let ((lo (+ lo (/ (- hi lo) 2)))) (bad-mid-shadow-lo lo hi))))\n"
+                     "(def bad-sar ((x int) (acc int)) -> int (if (u64= x 0) acc (bad-sar (u64-sar x 1) (+ acc 1))))\n"
+                     "(def step-to-uncls ((pos i64) (st i64) (msk i64) (top i64)) -> i64 (let ((nx (fxand (fx+ pos st) msk))) (if (fx<= nx top) nx (step-to-uncls nx st msk top))))\n"
+                     "(def bad-bnd ((i int) (n int) (acc int)) -> int (if (>= i n) acc (bad-bnd (+ i 1) (+ n 2) acc)))\n"
+                     "(def bad-fk2 ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (bad-fk2 (fx- n 2) acc)))\n"
+                     "(def bad-mid ((lo int) (hi int)) -> int (if (>= lo hi) lo (let ((m hi)) (bad-mid lo m))))\n"
+                     "(def bad-rebind-mid ((lo int) (hi int)) -> int (if (>= lo hi) lo (let ((mid (+ lo (/ (- hi lo) 2)))) (let ((mid hi)) (bad-rebind-mid lo mid)))))\n"
+                     "(def bad-let-sc ((xs (list int))) -> int (if (null xs) 0 (let ((a (bad-let-sc xs))) a)))\n"
+                     "(def bad-u6le ((x int) (acc int)) -> int (if (<= x 0) acc (bad-u6le (u64-shr x 1) (+ acc 1))))\n"
+                     "(def bad-fxeq ((x i64) (acc i64)) -> i64 (if (fx= x 0) acc (bad-fxeq (fxshr x 1) acc)))\n"
+                     "(def bad-nst ((n int) (acc int)) -> int (if (<= n 0) acc (bad-nst (- n 1) (bad-nst (- n 1) acc))))\n"
+                     "(def bad-shru64-i64 ((x i64) (acc int)) -> int (if (u64= x 0) acc (bad-shru64-i64 (u64-shr x 1) (+ acc 1))))\n"
+                     "(def bad-fold-u64 ((n (int x (and (>= x 0) (<= x 18446744073709551615)))) (acc int)) -> int (decreases n) (if (<= n 0) acc (bad-fold-u64 (- n 1) (+ acc n))))\n"
+                     "(def mut-a ((x int)) -> int (if (<= x 0) 0 (mut-b (- x 1))))\n"
+                     "(def mut-b ((x int)) -> int (if (<= x 0) 1 (mut-c (- x 1))))\n"
+                     "(def mut-c ((x int)) -> int (if (<= x 0) 2 (mut-a (- x 1))))\n")))
+         (r1 (run-lean-cli repo (list "--file" wf-aln "--typed" "--import-prelude" "--module" "WfClassesTyped" "--out" wf-lean)))
+         (ok (and ok (check (fx= (at r1 0) 0) (cat "wf_classes.aln failed: " (at r1 2)))))
+         (txt (if (fx= (at r1 0) 0) (read-file wf-lean) ""))
+         (ns-pos (string-find txt "namespace AlienNative" 0))
+         (ns-txt (if (fx>= ns-pos 0) (substring txt ns-pos (len txt)) ""))
+         (ok (and ok (check (s/contains ns-txt "_root_.Nat.fold") "sum_up / sum_dn must lower to _root_.Nat.fold")))
+         (ok (and ok (check (s/contains ns-txt "wf_int_countup") "step_k must use wf_int_countup")))
+         (ok (and ok (check (s/contains ns-txt "wf_fx61_countdown") "fx_dn must use wf_fx61_countdown")))
+         (ok (and ok (check (s/contains ns-txt "def bs_half") "bs_half must lower to WF recursion")))
+         (ok (and ok (check (s/contains ns-txt "def bs_incl") "bs_incl must lower to WF recursion")))
+         (ok (and ok (check (s/contains ns-txt "def count_list_collide") "count_list_collide with __xwf_h param & global fn must lower cleanly")))
+         (ok (and ok (check (s/contains ns-txt "def fold_global_collide") "fold_global_collide with ___xwf_k0 global fn must lower cleanly")))
+         (ok (and ok (check (s/contains ns-txt "def list_str_len") "list_str_len over (list str) must lower cleanly")))
+         (ok (and ok (check (s/contains ns-txt "_root_.beq_iff_eq") "shr-u64 proof must qualify _root_.beq_iff_eq")))
+         (ok (and ok (check (s/contains ns-txt "def fx_bits") "fx_bits must lower via fxshr")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_comm")) "commuted (+ 2 i) step must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_list_rebind")) "list-rec inner xs rebinding must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_mid_shadow_lo")) "interval midpoint shadowing lo must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_sar")) "u64-sar must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def step_to_uncls")) "step_to must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_bnd")) "non-invariant bound must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_fk2")) "fx step k=2 must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_mid")) "wrong midpoint RHS must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_rebind_mid")) "rebinding mid in nested let must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_let_sc")) "self-call hidden in let RHS must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_u6le")) "signed <= on u64-shr must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_fxeq")) "fx= on fxshr must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_nst")) "nested self-call must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_shru64_i64")) "shr-u64 on i64 must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def bad_fold_u64")) "nat-fold on narrowed u64 param must be omitted")))
+         (ok (and ok (check (not (s/contains ns-txt "def mut_a")) "3-cycle mutual recursion must be omitted")))
+         ;; Separate AST check for narrowed u8 carrier on shr-fx (legacy _spec cannot auto-prove fxshr decreases).
+         (fxu8-aln (sh/path-join tdir "fxu8.aln"))
+         (_w2 (write-file fxu8-aln "(def bad-shrfx-u8 ((x (i64 x (and (>= x 0) (<= x 255)))) (acc i64)) -> i64 (decreases x) (if (fx<= x 0) acc (bad-shrfx-u8 (fxshr x 1) acc)))\n"))
+         (r-fxu8 (run-lean-cli repo (list "--file" fxu8-aln "--typed" "--import-prelude" "--module" "FxU8Test")))
+         (ok (and ok (check (and (fx= (at r-fxu8 0) 0) (s/contains (at r-fxu8 1) "omitted FxU8Test.AlienNative.bad_shrfx_u8:")) "shr-fx on narrowed u8 must be omitted"))))
+    (cond
+      ((not ok) (progn (sh/rm-rf tdir) 1))
+      ((null lean-bin)
+       (progn (sh/rm-rf tdir) (print "[SKIP] loop_wf_test: lean not found (AST checks passed)") 0))
+      (t
+       (let* ((rl (run-rv repo (list "--verify-acr-file" wf-lean)))
+              (ok (and ok (check (fx= (at rl 0) 0) (cat "WfClassesTyped.lean failed --verify-acr-file: " (at rl 1) (at rl 2)))))
+              ;; Live semantic proofs: neither param `__xwf_h` nor 0-arg global `___xwf_h0`/`___xwf_k0` is captured!
+              (sem-lean (sh/path-join tdir "WfSemCheck.lean"))
+              (_ws (write-file sem-lean
+                     (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport WfClassesTyped\n"
+                          "theorem t_no_capture_list : WfClassesTyped.AlienNative.count_list_collide [10, 20] 5 = 233 := rfl\n"
+                          "theorem t_no_capture_fold : WfClassesTyped.AlienNative.fold_global_collide 0 3 1 = 232 := rfl\n")))
+              (r-s0 (sh/exec-cmd (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienPrelude.olean") (sh/path-join repo "bench/verify/AlienPrelude.lean")) ""))
+              (r-s1 (if (fx= (at r-s0 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienTypedPrelude.olean") (sh/path-join repo "bench/verify/AlienTypedPrelude.lean")) "") r-s0))
+              (r-s2 (if (fx= (at r-s1 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir "-o" (sh/path-join tdir "WfClassesTyped.olean") wf-lean) "") r-s1))
+              (r-s3 (if (fx= (at r-s2 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir sem-lean) "") r-s2))
+              (ok (and ok (check (fx= (at r-s3 0) 0) (cat "WfSemCheck.lean failed: " (at r-s3 1) (at r-s3 2)))))
+              (_rm (sh/rm-rf tdir)))
+         (if ok
+           (progn (print "[PASS] loop_wf_test (all loop classes, binder-capture immunity, 17 soundness rejections, live Lean 4.36.0)") 0)
+           1))))))

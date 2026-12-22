@@ -1,0 +1,824 @@
+#!/usr/bin/env alien-run
+;;; Clean-scope Lean 4.36.0 kernel `_ParityCheck` gate for Wave 3 `--typed` pilots.
+;;; Fails closed while resolving the ACTUAL Lean 4.36.0 compiler binary past any Elan
+;;; launcher shim via `--print-prefix` (`pilot_snap/resolve-real-lean-bin`) and passes
+;;; it explicitly via `--lean` to every `run_verify.aln --verify-acr-file` child and
+;;; parity invocation.
+;;; Stages ONE closed process-private 0700 regular-file snapshot (`pilot_snap`:
+;;; `fd-open` + `fd-openat` O_NOFOLLOW|O_NONBLOCK|REGONLY/O_DIRECTORY +
+;;; `/proc/self/fd/<fd>` exact confinement + `fd-pread`), loading trusted baseline
+;;; extracts & baseline proofs from `troot` (the trusted pinned revision) and
+;;; candidate typed extracts & pilots from `croot`.
+;;; Runs `--verify-acr-file` on ALL 14 modules (support, baseline extracts, baseline
+;;; proofs, typed extracts, and pilot proofs) where each ACR invocation statically
+;;; audits every transitive imported `.lean` dependency before compiling that
+;;; dependency's `.olean`, and waits for all 14 ACR audits to pass BEFORE building
+;;; the downstream parity `.olean` cache and running `_ParityCheck`.
+;;; Verifies raw top-level `M` byte-equality directly on the frozen snapshot bytes,
+;;; enforces O(n) token-level static hygiene PLUS Lean 4.36.0 kernel `Environment`
+;;; ownership, and compares compiled baseline `ConstantInfo.type` ASTs (`Meta.isDefEq`
+;;; + transitive helper `defnInfo` body parity, remapping ONLY `Expr.const` prefixes).
+
+(import sh :as sh)
+(import str :as s)
+(import pilot_snap :as ps)
+
+;; Tail-recursive string replacement loop for `replace-all`.
+(def- replace-all-loop ((txt str) (old str) (new str) (pos i64) (n i64) (ol i64) (acc (list str))) -> str
+  (let ((hit (string-find txt old pos)))
+    (if (fx< hit 0)
+      (bytes-concat (reverse (cons (sub txt pos n) acc)))
+      (replace-all-loop txt old new (fx+ hit ol) n ol (cons new (cons (sub txt pos hit) acc))))))
+
+;; Replace all exact occurrences of `old` with `new` in `txt`.
+(def- replace-all ((txt str) (old str) (new str)) -> str
+  (if (fx= (len old) 0) txt (replace-all-loop txt old new 0 (len txt) (len old) nil)))
+
+;; True iff byte `c` is an ASCII identifier or prime character (`[A-Za-z0-9_']`).
+(def- ident-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 39)))
+
+;; True iff byte `c` is an ASCII identifier/dot character (`[A-Za-z0-9_'.]`).
+(def- tok-ident-byte-p ((c i64)) -> bool (or (ident-byte-p c) (fx= c 46)))
+
+;; Detect raw string literals (`r"` or `r#`) outside comments/strings (rejected in pilot hygiene scan).
+(def- has-raw-string-p ((raw str) (i i64) (n i64) (bdep i64) (in-str bool) (in-chr bool) (esc bool) (prev i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((c (byte raw i)) (nx (if (fx< (fx+ i 1) n) (byte raw (fx+ i 1)) -1)))
+      (cond
+        (in-str (cond (esc (has-raw-string-p raw (fx+ i 1) n 0 t nil nil c))
+                      ((fx= c 92) (has-raw-string-p raw (fx+ i 1) n 0 t nil t c))
+                      ((fx= c 34) (has-raw-string-p raw (fx+ i 1) n 0 nil nil nil 32))
+                      (t (has-raw-string-p raw (fx+ i 1) n 0 t nil nil c))))
+        (in-chr (cond (esc (has-raw-string-p raw (fx+ i 1) n 0 nil t nil c))
+                      ((fx= c 92) (has-raw-string-p raw (fx+ i 1) n 0 nil t t c))
+                      ((or (fx= c 39) (fx= c 10)) (has-raw-string-p raw (fx+ i 1) n 0 nil nil nil 32))
+                      (t (has-raw-string-p raw (fx+ i 1) n 0 nil t nil c))))
+        ((fx> bdep 0)
+         (cond ((and (fx= c 47) (fx= nx 45)) (has-raw-string-p raw (fx+ i 2) n (fx+ bdep 1) nil nil nil 32))
+               ((and (fx= c 45) (fx= nx 47)) (has-raw-string-p raw (fx+ i 2) n (fx- bdep 1) nil nil nil 32))
+               (t (has-raw-string-p raw (fx+ i 1) n bdep nil nil nil c))))
+        ((and (fx= c 47) (fx= nx 45)) (has-raw-string-p raw (fx+ i 2) n 1 nil nil nil 32))
+        ((and (fx= c 45) (fx= nx 45))
+         (let ((nl (string-find raw "\n" i))) (if (fx< nl 0) nil (has-raw-string-p raw (fx+ nl 1) n 0 nil nil nil 10))))
+        ((and (fx= c 114) (not (ident-byte-p prev)) (or (fx= nx 34) (fx= nx 35))) t)
+        ((fx= c 34) (has-raw-string-p raw (fx+ i 1) n 0 t nil nil 32))
+        ((and (fx= c 39) (not (ident-byte-p prev))) (has-raw-string-p raw (fx+ i 1) n 0 nil t nil 32))
+        (t (has-raw-string-p raw (fx+ i 1) n 0 nil nil nil c))))))
+
+;; Strip `--` line comments, nested `/- ... -/` block comments, `"..."` strings, and `'...'` char literals.
+(def- strip-lean-noise ((raw str) (i i64) (n i64) (bdep i64) (in-str bool) (in-chr bool) (esc bool) (prev i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((c (byte raw i)) (nx (if (fx< (fx+ i 1) n) (byte raw (fx+ i 1)) -1)))
+      (cond
+        (in-str
+         (cond (esc (strip-lean-noise raw (fx+ i 1) n 0 t nil nil c acc))
+               ((fx= c 92) (strip-lean-noise raw (fx+ i 1) n 0 t nil t c acc))
+               ((fx= c 34) (strip-lean-noise raw (fx+ i 1) n 0 nil nil nil 32 (cons " " acc)))
+               ((fx= c 10) (strip-lean-noise raw (fx+ i 1) n 0 t nil nil 10 (cons "\n" acc)))
+               (t (strip-lean-noise raw (fx+ i 1) n 0 t nil nil c acc))))
+        (in-chr
+         (cond (esc (strip-lean-noise raw (fx+ i 1) n 0 nil t nil c acc))
+               ((fx= c 92) (strip-lean-noise raw (fx+ i 1) n 0 nil t t c acc))
+               ((fx= c 39) (strip-lean-noise raw (fx+ i 1) n 0 nil nil nil 32 (cons " " acc)))
+               ((fx= c 10) (strip-lean-noise raw (fx+ i 1) n 0 nil nil nil 10 (cons "\n" acc)))
+               (t (strip-lean-noise raw (fx+ i 1) n 0 nil t nil c acc))))
+        ((fx> bdep 0)
+         (cond ((and (fx= c 47) (fx= nx 45)) (strip-lean-noise raw (fx+ i 2) n (fx+ bdep 1) nil nil nil 32 acc))
+               ((and (fx= c 45) (fx= nx 47)) (strip-lean-noise raw (fx+ i 2) n (fx- bdep 1) nil nil nil 32 (cons " " acc)))
+               ((fx= c 10) (strip-lean-noise raw (fx+ i 1) n bdep nil nil nil 10 (cons "\n" acc)))
+               (t (strip-lean-noise raw (fx+ i 1) n bdep nil nil nil c acc))))
+        ((and (fx= c 47) (fx= nx 45)) (strip-lean-noise raw (fx+ i 2) n 1 nil nil nil 32 acc))
+        ((and (fx= c 45) (fx= nx 45))
+         (let ((nl (string-find raw "\n" i)))
+           (if (fx< nl 0) (bytes-concat (reverse acc)) (strip-lean-noise raw nl n 0 nil nil nil 10 acc))))
+        ((fx= c 34) (strip-lean-noise raw (fx+ i 1) n 0 t nil nil 32 (cons " " acc)))
+        ((and (fx= c 39) (not (ident-byte-p prev)))
+         (strip-lean-noise raw (fx+ i 1) n 0 nil t nil 32 (cons " " acc)))
+        (t (strip-lean-noise raw (fx+ i 1) n 0 nil nil nil c (cons (sub raw i (fx+ i 1)) acc)))))))
+
+;; Scan identifier/dotted-name token end from `i`.
+(def- scan-tok-ident ((s0 str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (tok-ident-byte-p (byte s0 i))) (scan-tok-ident s0 (fx+ i 1) n) i))
+
+;; Skip a balanced `[...]` group starting at the byte AFTER `[`, returning index after matching `]` or -1.
+(def- skip-bracket-group ((s0 str) (i i64) (n i64) (dep i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte s0 i) 91) (skip-bracket-group s0 (fx+ i 1) n (fx+ dep 1)))
+    ((fx= (byte s0 i) 93) (if (fx= dep 1) (fx+ i 1) (skip-bracket-group s0 (fx+ i 1) n (fx- dep 1))))
+    (t (skip-bracket-group s0 (fx+ i 1) n dep))))
+
+;; Tokenize comment/literal-stripped Lean source into flat token list (skipping balanced `@[...]` groups,
+;; splitting `#` directives and punctuation so multi-command lines are always parsed token-by-token).
+(def- tokenize-lean ((s0 str) (i i64) (n i64) (acc (list str))) -> (pair bool (list str))
+  (if (fx>= i n)
+    (cons t (reverse acc))
+    (let ((c (byte s0 i)))
+      (cond
+        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (tokenize-lean s0 (fx+ i 1) n acc))
+        ((and (fx= c 64) (fx< (fx+ i 1) n) (fx= (byte s0 (fx+ i 1)) 91))
+         (let ((nxt (skip-bracket-group s0 (fx+ i 2) n 1)))
+           (if (fx< nxt 0) (cons nil nil) (tokenize-lean s0 nxt n (cons "@[...]" acc)))))
+        ((fx= c 35)
+         (let ((j (scan-tok-ident s0 (fx+ i 1) n)))
+           (tokenize-lean s0 j n (cons (sub s0 i j) acc))))
+        ((ident-byte-p c)
+         (let ((j (scan-tok-ident s0 i n)))
+           (tokenize-lean s0 j n (cons (sub s0 i j) acc))))
+        (t (tokenize-lean s0 (fx+ i 1) n (cons (sub s0 i (fx+ i 1)) acc)))))))
+
+;; True iff token `tk` is a Lean declaration keyword (creating a named environment constant).
+(def- decl-kw-p ((tk str)) -> bool
+  (or (equal tk "def") (equal tk "abbrev") (equal tk "theorem") (equal tk "lemma")
+      (equal tk "instance") (equal tk "structure") (equal tk "inductive")
+      (equal tk "class") (equal tk "opaque") (equal tk "example")))
+
+;; True iff token `tk` is a forbidden metaprogramming / notation / elab / option / axiom command.
+(def- forbidden-cmd-tok-p ((tk str)) -> bool
+  (or (equal tk "axiom") (equal tk "export") (equal tk "macro") (equal tk "macro_rules")
+      (equal tk "syntax") (equal tk "declare_syntax_cat") (equal tk "elab") (equal tk "elab_rules")
+      (equal tk "notation") (equal tk "infix") (equal tk "infixl") (equal tk "infixr")
+      (equal tk "prefix") (equal tk "postfix") (equal tk "set_option") (equal tk "include")
+      (equal tk "omit") (equal tk "attribute") (equal tk "initialize") (equal tk "builtin_initialize")))
+
+;; True iff token `tk` is a Lean declaration modifier allowed before a declaration keyword.
+(def- decl-mod-p ((tk str)) -> bool
+  (or (equal tk "private") (equal tk "protected") (equal tk "public")
+      (equal tk "noncomputable") (equal tk "nonrec") (equal tk "partial")
+      (equal tk "unsafe") (equal tk "scoped") (equal tk "local") (equal tk "meta")
+      (equal tk "@[...]")))
+
+;; O(n) token-stream static hygiene loop over `toks`: tracks `in-pilot` in O(1) while using `stk`
+;; only to match `section`/`mutual`/`namespace` closes across arbitrary line breaks.
+(def- check-pilot-toks ((toks (list str)) (pilot-mod str) (stk (list str)) (in-pilot bool) (opened i64)) -> (? str)
+  (if (null toks)
+    (cond
+      ((not (null stk)) (cat "unclosed scope in pilot (" (car stk) ")"))
+      ((not (fx= opened 1)) (cat "pilot must open and close namespace " pilot-mod " exactly once (found " (str opened) ")"))
+      (t nil))
+    (let ((tk (car toks)) (rest (cdr toks)))
+      (cond
+        ((equal tk "axiom") "forbidden axiom in pilot")
+        ((equal tk "export") "forbidden export in pilot")
+        ((forbidden-cmd-tok-p tk) (cat "forbidden command in pilot: " tk))
+        ((and (s/starts-with tk "#") (not (and (equal tk "#print") (pairp rest) (equal (car rest) "axioms"))))
+         (cat "forbidden # directive in pilot: " tk))
+        ((equal tk "namespace")
+         (if (null rest)
+           "malformed namespace command in pilot"
+           (let ((nm (car rest)))
+             (if (and (equal nm pilot-mod) (null stk) (not in-pilot) (fx= opened 0))
+               (check-pilot-toks (cdr rest) pilot-mod (cons pilot-mod stk) t (fx+ opened 1))
+               (cat "forbidden namespace in pilot: " nm)))))
+        ((equal tk "section")
+         (if (not in-pilot)
+           "section outside pilot namespace"
+           (check-pilot-toks rest pilot-mod (cons "__sec" stk) in-pilot opened)))
+        ((equal tk "mutual")
+         (if (not in-pilot)
+           "mutual block outside pilot namespace"
+           (check-pilot-toks rest pilot-mod (cons "__mut" stk) in-pilot opened)))
+        ((equal tk "end")
+         (if (null stk)
+           "unmatched end in pilot"
+           (let ((top (car stk)))
+             (cond
+               ((equal top "__sec") (check-pilot-toks rest pilot-mod (cdr stk) in-pilot opened))
+               ((equal top "__mut") (check-pilot-toks rest pilot-mod (cdr stk) in-pilot opened))
+               ((and (equal top pilot-mod) (pairp rest) (equal (car rest) pilot-mod))
+                (check-pilot-toks (cdr rest) pilot-mod (cdr stk) nil opened))
+               (t (cat "mismatched end in pilot (expected end " top ")"))))))
+        ((decl-kw-p tk)
+         (cond
+           ((not in-pilot) (cat "declaration outside pilot namespace: " tk))
+           ((and (pairp rest) (s/contains (car rest) "_root_."))
+            (cat "root-qualified declaration in pilot: " (car rest)))
+           (t (check-pilot-toks rest pilot-mod stk in-pilot opened))))
+        ((and (decl-mod-p tk) (not in-pilot))
+         (cat "declaration modifier outside pilot namespace: " tk))
+        (t (check-pilot-toks rest pilot-mod stk in-pilot opened))))))
+
+;; Defense-in-depth Layer 1: O(n) token-level static hygiene scan (Layer 2 audits the compiled kernel Environment).
+(def- check-pilot-hygiene ((src str) (pilot-mod str)) -> (? str)
+  (if (has-raw-string-p src 0 (len src) 0 nil nil nil 32)
+    "forbidden raw string literal (r\"/r#) in pilot"
+    (let* ((stripped (strip-lean-noise src 0 (len src) 0 nil nil nil 32 nil))
+           (tr (tokenize-lean stripped 0 (len stripped) nil)))
+      (if (not (car tr))
+        "unbalanced @[...] attribute bracket in pilot"
+        (check-pilot-toks (cdr tr) pilot-mod nil nil 0)))))
+
+;; Classify a failed Lean or ACR child process into `'infra-err` (timeout, `[INFRA-ERROR]`, signal, crash, launch failure)
+;; versus domain failure `fail-tag`.
+(def- classify-lean-err ((rc i64) (out str) (err str) (fail-tag symbol) (ctx str)) -> (pair symbol str)
+  (let* ((msg (s/trim (cat out err)))
+         (infra-p (or (fx= rc 124) (fx= rc 126) (fx= rc 127) (fx< rc 0) (fx> rc 1)
+                      (s/contains msg "[INFRA-ERROR]")
+                      (s/contains msg "lean exited 124")
+                      (s/contains msg "lean exited 126")
+                      (s/contains msg "lean exited 127")
+                      (s/contains msg "lean not found")
+                      (s/contains msg "worker crashed"))))
+    (if infra-p
+      (cons 'infra-err (cat ctx ": infra failure (rc=" (str rc) "): " msg))
+      (cons fail-tag (cat ctx ": " msg)))))
+
+;; Write `content` to `path` under `xa-try`, returning `(cons 'ok "")` or `(cons 'infra-err msg)`.
+(def- write-checked ((path str) (content str) (ctx str)) -> (pair symbol str) (!fs !try)
+  (let ((r (xa-try (lambda () (write-file path content)))))
+    (if (eq (at r 0) 'ok) (cons 'ok "") (cons 'infra-err (cat ctx ": write failed (" path ")")))))
+
+;; Return all 3 production pilot suite descriptors:
+;; (vec key base-ext-path base-ext-mod base-proof-path base-proof-mod typed-ext-path typed-ext-mod pilot-path pilot-mod want-n).
+(def- all-suite-specs () -> (list vec)
+  (list
+    (vec "f32"
+         "bench/verify/f32_math/F32MathExtracted.lean" "F32MathExtracted"
+         "bench/verify/f32_math/F32MathProof.lean" "F32MathProof"
+         "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "F32MathTypedExtracted"
+         "bench/verify/typed_pilot/F32MathTypedPilot.lean" "F32MathTypedPilot" 18)
+    (vec "zstd"
+         "bench/verify/zstd/ZstdFseExtracted.lean" "ZstdFseExtracted"
+         "bench/verify/zstd/ZstdFseHuffProof.lean" "ZstdFseHuffProof"
+         "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean" "ZstdFseTypedExtracted"
+         "bench/verify/typed_pilot/ZstdFseTypedPilot.lean" "ZstdFseTypedPilot" 43)
+    (vec "db"
+         "bench/verify/db/AlienDbExtracted.lean" "AlienDbExtracted"
+         "bench/verify/db/AlienDbExtractedProof.lean" "AlienDbExtractedProof"
+         "bench/verify/typed_pilot/AlienDbTypedExtracted.lean" "AlienDbTypedExtracted"
+         "bench/verify/typed_pilot/AlienDbTypedPilot.lean" "AlienDbTypedPilot" 68)))
+
+;; True iff `s0` is a valid `--one` suite selector (`f32`, `zstd`, or `db`).
+(def- valid-suite-p ((s0 str)) -> bool (or (equal s0 "f32") (equal s0 "zstd") (equal s0 "db")))
+
+;; Look up suite descriptor by key `k`.
+(def- find-suite-spec ((k str) (specs (list vec))) -> (? vec)
+  (cond ((null specs) nil) ((equal (at (car specs) 0) k) (car specs)) (t (find-suite-spec k (cdr specs)))))
+
+;; Return active suite descriptors for `mode` and `one`.
+(def- specs-for-mode ((mode str) (one str)) -> (list vec)
+  (let ((all (all-suite-specs)))
+    (cond
+      ((equal mode "one") (let ((sp (find-suite-spec one all))) (if (null sp) nil (list sp))))
+      ((equal mode "selftest") (list (car all)))
+      (t all))))
+
+;; Collect trusted baseline paths (baseline extracts + baseline proofs) for `specs`.
+(def- baseline-paths-for-specs ((specs (list vec)) (acc (list str))) -> (list str)
+  (if (null specs) (reverse acc)
+    (let ((sp (car specs)))
+      (baseline-paths-for-specs (cdr specs) (cons (at sp 3) (cons (at sp 1) acc))))))
+
+;; Collect candidate typed paths (typed extracts + pilot proofs) for `specs`.
+(def- pilot-paths-for-specs ((specs (list vec)) (acc (list str))) -> (list str)
+  (if (null specs) (reverse acc)
+    (let ((sp (car specs)))
+      (pilot-paths-for-specs (cdr specs) (cons (at sp 7) (cons (at sp 5) acc))))))
+
+;; Collect all relative file paths frozen into `sroot` (support + selected baselines + typed extracts + pilots).
+(def- frozen-paths-for-specs ((specs (list vec))) -> (list str)
+  (append (list "bench/verify/AlienPrelude.lean" "bench/verify/AlienTypedPrelude.lean" "bench/verify/AlienSimp.lean")
+          (append (baseline-paths-for-specs specs nil) (pilot-paths-for-specs specs nil))))
+
+;; Collect ALL 14 modules audited via `--verify-acr-file` (each ACR run statically audits every transitive
+;; dependency before compiling its `.olean`, and all 14 must pass before building the downstream parity cache).
+(def- acr-files-for-specs ((specs (list vec))) -> (list str)
+  (append (list "bench/verify/AlienTypedPrelude.lean" "bench/verify/AlienSimp.lean")
+          (append (baseline-paths-for-specs specs nil) (pilot-paths-for-specs specs nil))))
+
+;; Stage ONE closed process-private 0700 regular-file snapshot: trusted baselines and `AlienPrelude.lean` come
+;; strictly from trusted `troot`, while candidate support/typed extracts/pilots/`lib/` come from `croot`, all
+;; copied via `pilot_snap` open-fd `fd-open`/`fd-openat` O_NOFOLLOW + `/proc/self/fd/<fd>` confinement.
+(def- build-private-snap-root ((troot str) (croot str) (specs (list vec))) -> (pair symbol str) (!fs !fs-ro !exec !try)
+  (let ((sroot (ps/mktemp-dir-canon "alien_pilot_snap_root")))
+    (if (null sroot)
+      (cons 'infra-err "failed to create private 0700 snapshot root")
+      (let* ((t-files (append (list "lean-toolchain" "bench/verify/verif_targets.aln"
+                                    "bench/verify/AlienPrelude.lean"
+                                    "bench/verify/f32_math/f32_math_roots.txt"
+                                    "bench/verify/zstd/zstd_roots.txt"
+                                    "bench/verify/zstd/ZstdFseHuffContract.txt"
+                                    "bench/verify/db/AlienDbExtractedContract.txt")
+                              (baseline-paths-for-specs specs nil)))
+             (c-files (append (list "bench/verify/AlienTypedPrelude.lean" "bench/verify/AlienSimp.lean")
+                              (pilot-paths-for-specs specs nil)))
+             (r0 (ps/copy-reg-files troot sroot t-files))
+             (r1 (if (eq (car r0) 'ok) (ps/copy-reg-files croot sroot c-files) r0))
+             (r2 (if (eq (car r1) 'ok) (ps/copy-reg-tree croot sroot "lib") r1)))
+        (if (eq (car r2) 'ok)
+          (cons 'ok sroot)
+          (progn (sh/rm-rf sroot) r2))))))
+
+;; Read every relative path in `rels` under private `sroot` into an in-memory map `{rel -> bytes}`.
+(def- read-frozen-map ((sroot str) (rels (list str)) (acc map)) -> (pair bool map) (!fs !fs-ro !exec !try)
+  (if (null rels) (cons t acc)
+    (let* ((rel (car rels))
+           (rd (ps/read-reg-fd sroot rel)))
+      (if (or (not (eq (car rd) 'ok)) (fx= (len (cdr rd)) 0))
+        (cons nil acc)
+        (read-frozen-map sroot (cdr rels) (put acc rel (cdr rd)))))))
+
+;; Verify full-envelope raw byte-for-byte top-level `M` equality on frozen `snap` bytes for every suite in `specs`.
+(def- verify-snap-top-m ((snap map) (specs (list vec))) -> (pair symbol str)
+  (if (null specs) (cons 'ok "")
+    (let* ((sp (car specs))
+           (braw (get snap (at sp 1))) (bmod (at sp 2))
+           (traw (get snap (at sp 5))) (tmod (at sp 6)))
+      (if (ps/top-m-slices-equal-p braw bmod traw tmod)
+        (verify-snap-top-m snap (cdr specs))
+        (cons 'parity-err (cat tmod ": frozen snapshot top-level M slice diverged from baseline " bmod))))))
+
+;; Compile one frozen in-memory Lean source string into `dir/<mod>.olean`.
+(def- compile-olean-bytes ((lean-bin str) (dir str) (lp str) (mod str) (raw str) (fail-tag symbol)) -> (pair symbol str) (!fs !exec !try)
+  (let* ((dst (sh/path-join dir (cat mod ".lean")))
+         (ol (sh/path-join dir (cat mod ".olean")))
+         (wr (write-checked dst raw mod)))
+    (if (not (eq (car wr) 'ok)) wr
+      (let ((r (sh/exec-timeout 180 (list (cons "LEAN_PATH" lp))
+                 (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" dir "-o" ol dst) "")))
+        (if (fx= (at r 0) 0) (cons 'ok ol) (classify-lean-err (at r 0) (at r 1) (at r 2) fail-tag mod))))))
+
+;; Inspect parallel Lean compile task results, returning `(cons 'ok "")` or first structured `'infra-err`/`fail-tag`.
+(def- check-lean-par-results ((rs (list vec)) (fail-tag symbol)) -> (pair symbol str)
+  (if (null rs) (cons 'ok "")
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-lean-par-results (cdr rs) fail-tag)
+        (classify-lean-err (at r 1) (at r 2) (at r 3) fail-tag (at r 0))))))
+
+;; Write frozen baseline & typed extracted `.lean` files into `pre` and create parallel `lean` compile tasks.
+(def- build-ext-tasks ((lean-bin str) (pre str) (snap map) (specs (list vec)) (acc (list vec))) -> (pair symbol any) (!fs !try)
+  (if (null specs) (cons 'ok (reverse acc))
+    (let* ((sp (car specs))
+           (bp (at sp 1)) (bm (at sp 2)) (tp (at sp 5)) (tm (at sp 6))
+           (bdst (sh/path-join pre (cat bm ".lean"))) (bol (sh/path-join pre (cat bm ".olean")))
+           (tdst (sh/path-join pre (cat tm ".lean"))) (tol (sh/path-join pre (cat tm ".olean")))
+           (w1 (write-checked bdst (get snap bp) bm))
+           (w2 (if (eq (car w1) 'ok) (write-checked tdst (get snap tp) tm) w1)))
+      (if (not (eq (car w2) 'ok)) w2
+        (let ((env (list (cons "LEAN_PATH" pre))))
+          (build-ext-tasks lean-bin pre snap (cdr specs)
+            (cons (vec tm (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" pre "-o" tol tdst) env nil 180)
+                  (cons (vec bm (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" pre "-o" bol bdst) env nil 180) acc))))))))
+
+;; Build ONE process-private `.olean` cache (support + selected baseline & typed extracted modules).
+(def- build-private-cache ((lean-bin str) (snap map) (specs (list vec)) (jobs i64)) -> (pair symbol str) (!io !fs !exec !try !actors)
+  (let ((pre (sh/mktemp-dir "alien_pilot_cache")))
+    (if (null pre) (cons 'infra-err "failed to create private cache dir")
+      (let* ((r0 (compile-olean-bytes lean-bin pre pre "AlienPrelude" (get snap "bench/verify/AlienPrelude.lean") 'infra-err))
+             (r1 (if (eq (car r0) 'ok) (compile-olean-bytes lean-bin pre pre "AlienTypedPrelude" (get snap "bench/verify/AlienTypedPrelude.lean") 'infra-err) r0))
+             (r2 (if (eq (car r1) 'ok) (compile-olean-bytes lean-bin pre pre "AlienSimp" (get snap "bench/verify/AlienSimp.lean") 'infra-err) r1)))
+        (if (not (eq (car r2) 'ok)) (progn (sh/rm-rf pre) r2)
+          (let* ((prep (build-ext-tasks lean-bin pre snap specs nil))
+                 (res (if (not (eq (car prep) 'ok)) prep
+                        (check-lean-par-results (sh/run-parallel (if (fx< jobs 1) 1 jobs) (cdr prep)) 'pilot-err))))
+            (if (eq (car res) 'ok) (cons 'ok pre) (progn (sh/rm-rf pre) res))))))))
+
+;; Generate the clean-scope Lean 4.36.0 kernel `Environment` parity + namespace-ownership verifier module.
+;; Compares actual kernel-elaborated `ConstantInfo.type` ASTs (`Meta.isDefEq` + transitive helper `defnInfo`
+;; body parity), remapping ONLY `Expr.const` prefixes (never modifying string literals or whitespace).
+(def- build-kernel-parity-lean ((base-ext str) (base-proof str) (typed-ext str) (pilot-mod str) (want-n i64)) -> str
+  (cat "import Lean\nimport " base-ext "\nimport " base-proof "\nimport " typed-ext "\nimport " pilot-mod "\n\n"
+       "set_option autoImplicit false\n\n"
+       "open Lean Meta\n\n"
+       "private def _kpRemapName (fromPfx toPfx n : Name) : Name :=\n"
+       "  if fromPfx.isPrefixOf n then n.replacePrefix fromPfx toPfx else n\n\n"
+       "private def _kpRemapExpr (bExt tExt bPrf pMod : Name) (e : Expr) : Expr :=\n"
+       "  e.replace fun\n"
+       "    | .const n lvls =>\n"
+       "      let n1 := _kpRemapName bExt tExt n\n"
+       "      let n2 := _kpRemapName bPrf pMod n1\n"
+       "      if n2 == n then none else some (.const n2 lvls)\n"
+       "    | _ => none\n\n"
+       "private def _kpCollectConsts (pfx : Name) (e : Expr) : NameSet :=\n"
+       "  e.foldConsts {} fun n acc => if pfx.isPrefixOf n then acc.insert n else acc\n\n"
+       "private def _kpHasImportedAncestor (env : Environment) (modIdx : ModuleIdx) : Name -> Bool\n"
+       "  | .str p _ =>\n"
+       "    match env.getModuleIdxFor? p with\n"
+       "    | some idx => idx != modIdx\n"
+       "    | none => _kpHasImportedAncestor env modIdx p\n"
+       "  | _ => false\n\n"
+       "private def _kpIsLazyImportedAux (env : Environment) (modName cName : Name) : Bool :=\n"
+       "  let uName := privateToUserName cName\n"
+       "  match env.getModuleIdx? modName, uName with\n"
+       "  | some mIdx, .str p s =>\n"
+       "    let isEq := (s == \"eq_def\" || s == \"eq_unfold\" || (s.startsWith \"eq_\" && cName.isInternalDetail)) &&\n"
+       "      (match env.find? cName with | some (.thmInfo _) => true | _ => false) &&\n"
+       "      (match env.getModuleIdxFor? p with | some idx => idx != mIdx | none => false)\n"
+       "    let isMatchAux := isPrivateName cName &&\n"
+       "      (s == \"splitter\" || s == \"elim\" || s.startsWith \"congr_eq_\" || s.startsWith \"_sparseCasesOn_\") &&\n"
+       "      _kpHasImportedAncestor env mIdx uName\n"
+       "    isEq || isMatchAux\n"
+       "  | _, _ => false\n\n"
+       "private partial def _kpTypeParity (bType pType : Expr) : MetaM Bool := do\n"
+       "  if (<- isDefEq bType pType) then return true\n"
+       "  match bType, pType with\n"
+       "  | .forallE _ (.const ``AlienPrelude.AValModel []) body .instImplicit, _ =>\n"
+       "    if !body.hasLooseBVar 0 then _kpTypeParity body pType else return false\n"
+       "  | .forallE n1 d1 b1 bi1, .forallE _ d2 b2 bi2 =>\n"
+       "    if bi1 != bi2 then return false\n"
+       "    if !(<- isDefEq d1 d2) then return false\n"
+       "    withLocalDecl n1 bi1 d1 fun fvar => _kpTypeParity (b1.instantiate1 fvar) (b2.instantiate1 fvar)\n"
+       "  | _, _ => return false\n\n"
+       "private def _kpVerifyHelpers (bExt tExt bPrf pMod : Name) (roots : List Name) : MetaM Unit := do\n"
+       "  let env <- getEnv\n"
+       "  let mut visited : NameSet := {}\n"
+       "  let mut queue : List Name := roots\n"
+       "  while !queue.isEmpty do\n"
+       "    let cName := queue.head!\n"
+       "    queue := queue.tail!\n"
+       "    if visited.contains cName then continue\n"
+       "    visited := visited.insert cName\n"
+       "    let pName := pMod ++ (cName.replacePrefix bPrf .anonymous)\n"
+       "    let some bInfo := env.find? cName | throwError \"missing baseline helper {cName}\"\n"
+       "    let some pInfo := env.find? pName | throwError \"missing pilot helper {pName} (for {cName})\"\n"
+       "    match bInfo, pInfo with\n"
+       "    | .defnInfo bd, .defnInfo pd =>\n"
+       "      if bd.levelParams != pd.levelParams then throwError \"helper levelParams mismatch: {pName}\"\n"
+       "      if !(<- isDefEq (_kpRemapExpr bExt tExt bPrf pMod bd.type) pd.type) then\n"
+       "        throwError \"helper type mismatch: {pName}\"\n"
+       "      if !(<- withTransparency .all (isDefEq (_kpRemapExpr bExt tExt bPrf pMod bd.value) pd.value)) then\n"
+       "        throwError \"helper body mismatch: {pName}\"\n"
+       "      for dep in (_kpCollectConsts bPrf bd.type).toList ++ (_kpCollectConsts bPrf bd.value).toList do\n"
+       "        if !visited.contains dep then queue := dep :: queue\n"
+       "    | _, _ => throwError \"helper {cName} / {pName} is not a defnInfo\"\n\n"
+       "private def _kpCheckSuite (bExt bPrf tExt pMod : Name) (expected : Nat) : MetaM Unit := do\n"
+       "  let env <- getEnv\n"
+       "  let some pIdx := env.getModuleIdx? pMod | throwError \"missing pilot module {pMod}\"\n"
+       "  for cName in env.header.moduleData[pIdx]!.constNames do\n"
+       "    match env.find? cName with\n"
+       "    | some (.axiomInfo _) => throwError \"forbidden axiom in {pMod}: {cName}\"\n"
+       "    | some (.opaqueInfo _) => throwError \"forbidden opaque in {pMod}: {cName}\"\n"
+       "    | _ => pure ()\n"
+       "    if _kpIsLazyImportedAux env pMod cName then continue\n"
+       "    let uName := privateToUserName cName\n"
+       "    if !pMod.isPrefixOf uName then\n"
+       "      throwError \"namespace escape in {pMod}: declared {cName} (user {uName})\"\n"
+       "  let some bIdx := env.getModuleIdx? bPrf | throwError \"missing baseline module {bPrf}\"\n"
+       "  let mut count := 0\n"
+       "  let mut helpers : NameSet := {}\n"
+       "  for cName in env.header.moduleData[bIdx]!.constNames do\n"
+       "    if isPrivateName cName || cName.isInternalDetail || _kpIsLazyImportedAux env bPrf cName then continue\n"
+       "    let some (.thmInfo bInfo) := env.find? cName | continue\n"
+       "    if !bPrf.isPrefixOf cName then throwError \"baseline theorem outside {bPrf}: {cName}\"\n"
+       "    let pName := pMod ++ (cName.replacePrefix bPrf .anonymous)\n"
+       "    let some (.thmInfo pInfo) := env.find? pName | throwError \"missing pilot theorem {pName} (required by {cName})\"\n"
+       "    if bInfo.levelParams != pInfo.levelParams then throwError \"levelParams mismatch on {pName}\"\n"
+       "    for h in (_kpCollectConsts bPrf bInfo.type).toList do helpers := helpers.insert h\n"
+       "    let bType := _kpRemapExpr bExt tExt bPrf pMod bInfo.type\n"
+       "    if !(<- _kpTypeParity bType pInfo.type) then\n"
+       "      throwError \"type parity failure on {pName}:\\n  base:  {bType}\\n  pilot: {pInfo.type}\"\n"
+       "    count := count + 1\n"
+       "  _kpVerifyHelpers bExt tExt bPrf pMod helpers.toList\n"
+       "  if count != expected then throwError \"theorem count mismatch for {pMod}: got {count}, expected {expected}\"\n\n"
+       "#eval show MetaM Unit from _kpCheckSuite `" base-ext " `" base-proof " `" typed-ext " `" pilot-mod " " (str want-n) "\n"))
+
+;; Run clean-scope kernel parity on frozen in-memory `base-src` and `p-src` (with optional static hygiene bypass
+;; for testing kernel-layer ownership directly); returns structured `(cons tag msg)`.
+(def- verify-one-parity-bytes ((lean-bin str) (pre-dir str) (base-ext str) (base-mod str) (base-src str)
+                               (typed-ext str) (pilot-mod str) (p-src str) (want-n i64) (run-hyg bool)) -> (pair symbol str) (!fs !exec !try)
+  (let ((snap (sh/mktemp-dir "alien_pilot_parity")))
+    (if (or (null snap) (fx= (len base-src) 0) (fx= (len p-src) 0))
+      (cons 'infra-err "cannot initialize parity snapshot or missing frozen source bytes")
+      (let* ((hyg (if run-hyg (check-pilot-hygiene p-src pilot-mod) nil))
+             (lp (cat snap ":" pre-dir))
+             (res (if (not (null hyg))
+                    (cons 'hygiene-err (cat pilot-mod ": " hyg))
+                    (let* ((rb (compile-olean-bytes lean-bin snap lp base-mod base-src 'infra-err))
+                           (rp (if (eq (car rb) 'ok) (compile-olean-bytes lean-bin snap lp pilot-mod p-src 'pilot-err) rb))
+                           (chk-path (sh/path-join snap "_ParityCheck.lean"))
+                           (chk-src (build-kernel-parity-lean base-ext base-mod typed-ext pilot-mod want-n)))
+                      (cond
+                        ((not (eq (car rp) 'ok)) rp)
+                        (t (let ((wc (write-checked chk-path chk-src (cat pilot-mod ": _ParityCheck"))))
+                             (if (not (eq (car wc) 'ok)) wc
+                               (let ((rc (sh/exec-timeout 180 (list (cons "LEAN_PATH" lp))
+                                           (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap chk-path) "")))
+                                 (if (fx= (at rc 0) 0)
+                                   (cons 'ok (cat pilot-mod ": " (str want-n) "/" (str want-n) " baseline statements kernel-verified"))
+                                   (classify-lean-err (at rc 0) (at rc 1) (at rc 2) 'parity-err (cat pilot-mod ": _ParityCheck")))))))))))
+             (_rm (sh/rm-rf snap)))
+        res))))
+
+;; Stage one parity suite into its own temp dir and return `(vec label sdir lp base-mod pilot-mod want-n cdst err)`.
+(def- stage-suite ((pre-dir str) (snap map) (sp vec)) -> vec (!fs !exec !try)
+  (let* ((which (at sp 0)) (bext (at sp 2)) (bsrc (get snap (at sp 3))) (bmod (at sp 4))
+         (text (at sp 6)) (psrc (get snap (at sp 7))) (pmod (at sp 8)) (want-n (at sp 9))
+         (sdir (sh/mktemp-dir (cat "alien_p_" which))))
+    (if (null sdir) (vec which "" "" bmod pmod want-n "" (cons 'infra-err "mktemp-dir failed"))
+      (let* ((hyg (check-pilot-hygiene psrc pmod))
+             (lp (cat sdir ":" pre-dir))
+             (bdst (sh/path-join sdir (cat bmod ".lean")))
+             (pdst (sh/path-join sdir (cat pmod ".lean")))
+             (cdst (sh/path-join sdir "_ParityCheck.lean"))
+             (csrc (build-kernel-parity-lean bext bmod text pmod want-n)))
+        (if (not (null hyg))
+          (vec which sdir lp bmod pmod want-n cdst (cons 'hygiene-err (cat pmod ": " hyg)))
+          (let* ((w1 (write-checked bdst bsrc bmod))
+                 (w2 (if (eq (car w1) 'ok) (write-checked pdst psrc pmod) w1))
+                 (w3 (if (eq (car w2) 'ok) (write-checked cdst csrc (cat pmod ": _ParityCheck")) w2)))
+            (vec which sdir lp bmod pmod want-n cdst w3)))))))
+
+;; Clean up all staged suite temp directories.
+(def- cleanup-staged ((stgs (list vec))) -> i64 (!fs !exec !try)
+  (if (null stgs) 0
+    (let ((d (at (car stgs) 1)))
+      (progn (if (fx> (len d) 0) (sh/rm-rf d) nil) (cleanup-staged (cdr stgs))))))
+
+;; Build parallel `lean` compile tasks for staged baseline proof AND pilot proof `.lean` -> `.olean` modules.
+(def- mk-proof-olean-tasks ((lean-bin str) (stgs (list vec)) (acc (list vec))) -> (list vec)
+  (if (null stgs) (reverse acc)
+    (let* ((st (car stgs)) (sdir (at st 1)) (lp (at st 2)) (bmod (at st 3)) (pmod (at st 4))
+           (bsrc (sh/path-join sdir (cat bmod ".lean"))) (bol (sh/path-join sdir (cat bmod ".olean")))
+           (psrc (sh/path-join sdir (cat pmod ".lean"))) (pol (sh/path-join sdir (cat pmod ".olean")))
+           (env (list (cons "LEAN_PATH" lp))))
+      (mk-proof-olean-tasks lean-bin (cdr stgs)
+        (cons (vec pmod (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" sdir "-o" pol psrc) env nil 180)
+              (cons (vec bmod (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" sdir "-o" bol bsrc) env nil 180) acc))))))
+
+;; Build parallel `lean` tasks checking staged `_ParityCheck.lean` files.
+(def- mk-chk-lean-tasks ((lean-bin str) (stgs (list vec)) (acc (list vec))) -> (list vec)
+  (if (null stgs) (reverse acc)
+    (let* ((st (car stgs)) (sdir (at st 1)) (lp (at st 2)) (pmod (at st 4)) (cdst (at st 6)))
+      (mk-chk-lean-tasks lean-bin (cdr stgs)
+        (cons (vec pmod (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" sdir cdst)
+                   (list (cons "LEAN_PATH" lp)) nil 180) acc)))))
+
+;; Stage every suite in `specs`.
+(def- map-stage ((pre-dir str) (snap map) (specs (list vec)) (acc (list vec))) -> (list vec) (!fs !exec !try)
+  (if (null specs) (reverse acc)
+    (map-stage pre-dir snap (cdr specs) (cons (stage-suite pre-dir snap (car specs)) acc))))
+
+;; Return the first staging error pair in `stgs`, or nil if all staged cleanly.
+(def- first-stage-err ((stgs (list vec))) -> (? (pair symbol str))
+  (cond ((null stgs) nil)
+        ((not (eq (car (at (car stgs) 7)) 'ok)) (at (car stgs) 7))
+        (t (first-stage-err (cdr stgs)))))
+
+;; Print per-suite `_ParityCheck` outcomes and return 0 iff all passed.
+(def- report-chk-results ((stgs (list vec)) (rs (list vec)) (ok bool)) -> i64 !io
+  (if (or (null stgs) (null rs)) (if ok 0 1)
+    (let* ((st (car stgs)) (r (car rs)) (pmod (at st 4)) (wn (str (at st 5))))
+      (if (fx= (at r 1) 0)
+        (progn (print (cat "[PASS] " pmod ": " wn "/" wn " baseline statements kernel-verified"))
+               (report-chk-results (cdr stgs) (cdr rs) ok))
+        (let ((ce (classify-lean-err (at r 1) (at r 2) (at r 3) 'parity-err (cat pmod ": _ParityCheck"))))
+          (progn (print-err (cat "[FAIL] " (cdr ce)))
+                 (report-chk-results (cdr stgs) (cdr rs) nil)))))))
+
+;; Run staged suites in parallel directly via `lean` (zero self re-exec, zero `--_worker`).
+(def- run-suites-parallel ((lean-bin str) (pre-dir str) (snap map) (specs (list vec)) (jobs i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((stgs (map-stage pre-dir snap specs nil))
+         (st-err (first-stage-err stgs))
+         (rc (if (not (null st-err))
+               (progn (print-err (cat "[FAIL] " (cdr st-err))) 1)
+               (let* ((j (if (fx< jobs 1) 1 jobs))
+                      (pr1 (check-lean-par-results (sh/run-parallel j (mk-proof-olean-tasks lean-bin stgs nil)) 'pilot-err)))
+                 (if (not (eq (car pr1) 'ok))
+                   (progn (print-err (cat "[FAIL] " (cdr pr1))) 1)
+                   (let ((rs (sh/run-parallel j (mk-chk-lean-tasks lean-bin stgs nil))))
+                     (report-chk-results stgs rs t)))))))
+    (progn (cleanup-staged stgs) rc)))
+
+;; True iff `msg` contains at least one expected diagnostic substring in `needles`.
+(def- has-any-substr ((msg str) (needles (list str))) -> bool
+  (cond ((null needles) nil) ((s/contains msg (car needles)) t) (t (has-any-substr msg (cdr needles)))))
+
+;; Assert a selftest result matches its expected rejection tag AND diagnostic substring.
+(def- expect-selftest ((label str) (res (pair symbol str)) (want-tag symbol) (needles (list str))) -> bool !io
+  (if (and (eq (car res) want-tag) (or (null needles) (has-any-substr (cdr res) needles)))
+    t
+    (progn
+      (print-err (cat "[FAIL] parity selftest (" label "): expected " (str want-tag) " with diagnostic, got "
+                      (str (car res)) ": " (cdr res)))
+      nil)))
+
+;; Test real child-to-parent ACR infra propagation (inner Lean timeout exit 124 AND normalized signal exit 137
+;; -> `[INFRA-ERROR]` -> `'infra-err`), snapshot symlink rejection inside `lib/`, worker crash, and missing runner.
+(def- run-infra-selftests ((tbin str) (troot str) (sroot str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((td (sh/mktemp-dir "alien_p_infra_st"))
+         (stub124 (if (null td) "" (sh/path-join td "lean_timeout_stub.sh")))
+         (stub137 (if (null td) "" (sh/path-join td "lean_sigkill_stub.sh")))
+         (_w1 (if (fx> (len stub124) 0) (write-file stub124 "#!/bin/sh\nexit 124\n") nil))
+         (_w1b (if (fx> (len stub137) 0) (write-file stub137 "#!/bin/sh\nexit 137\n") nil))
+         (_ch1 (if (fx> (len stub124) 0) (sh/chmod "0700" stub124) nil))
+         (_ch2 (if (fx> (len stub137) 0) (sh/chmod "0700" stub137) nil))
+         (acr-to (if (fx> (len stub124) 0)
+                   (run-acr-parallel tbin troot sroot stub124 (list "bench/verify/AlienSimp.lean") 1 t)
+                   (cons 'acr-err "mktemp failed")))
+         (acr-sig (if (fx> (len stub137) 0)
+                    (run-acr-parallel tbin troot sroot stub137 (list "bench/verify/AlienSimp.lean") 1 t)
+                    (cons 'acr-err "mktemp failed")))
+         (sym-src (if (null td) "" (sh/path-join td "fake_repo")))
+         (sym-dst (if (null td) "" (sh/path-join td "fake_snap")))
+         (_m1 (if (fx> (len sym-src) 0) (sh/mkdir-p (sh/path-join sym-src "lib")) nil))
+         (_m2 (if (fx> (len sym-dst) 0) (sh/mkdir-p sym-dst) nil))
+         (_w2 (if (fx> (len sym-src) 0) (write-file (sh/path-join sym-src "target.aln") "; ok\n") nil))
+         (_ln (if (fx> (len sym-src) 0) (sh/exec-cmd (list "ln" "-s" (sh/path-join sym-src "target.aln") (sh/path-join sym-src "lib/link.aln")) "") nil))
+         (sym-res (if (fx> (len sym-src) 0) (ps/copy-reg-tree sym-src sym-dst "lib") (cons 'ok "")))
+         (wc-res (classify-lean-err 1 "" "worker crashed" 'pilot-err "worker-test"))
+         (acr-miss (run-acr-parallel "/nonexistent/alien_bad_bin" troot sroot stub124 (list "bench/verify/AlienSimp.lean") 1 t))
+         (_rm (if (null td) nil (sh/rm-rf td))))
+    (and (expect-selftest "child-to-parent ACR inner Lean timeout (124) -> infra-err" acr-to 'infra-err (list "[INFRA-ERROR]"))
+         (expect-selftest "child-to-parent ACR inner Lean signal exit (137) -> infra-err" acr-sig 'infra-err (list "[INFRA-ERROR]"))
+         (expect-selftest "snapshot rejects symlink inside lib/" sym-res 'infra-err (list "symlink"))
+         (expect-selftest "worker-crash infra error classification" wc-res 'infra-err (list "worker crashed"))
+         (expect-selftest "missing trusted alien-run infra error propagation" acr-miss 'infra-err (list "alien-run")))))
+
+;; Positive + 28-case targeted diagnostic-verified negative/kernel-ownership/string-literal/infra selftest.
+(def- run-parity-selftest ((lean-bin str) (pre-dir str) (tbin str) (troot str) (sroot str)) -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((bhdr "import Init\nimport AlienPrelude\nimport F32MathExtracted\nset_option linter.unusedSectionVars false\nnamespace MiniBase\nopen AlienPrelude\nopen F32MathExtracted\n")
+         (mini-base (cat bhdr
+                         "def fseNbBits (lg cur : Nat) : Nat := lg - Nat.log2 cur\n"
+                         "def fseBaseline (lg cur : Nat) : Nat := (cur <<< fseNbBits lg cur) - 2 ^ lg\n"
+                         "def huffWeightSum : List Nat -> Nat\n  | [] => 0\n  | w :: ws => w + huffWeightSum ws\n"
+                         "-- comment with variable [AValModel] must NOT enter AValModel scope\n"
+                         "theorem fse_before (lg cur : Nat) : fseBaseline lg cur <= cur <<< fseNbBits lg cur := by unfold fseBaseline; exact Nat.sub_le _ _\n"
+                         "section\n"
+                         "variable [AValModel]\n"
+                         "omit [AValModel] in theorem huff_pure_in_sec (ws : List Nat) : 0 <= huffWeightSum ws := Nat.zero_le _\n"
+                         "theorem ziv_uses_avm (b : Int) : f32_math_ziv_exp_bits (AVal.int b) = f32_math_ziv_exp_bits (AVal.int b) := rfl\n"
+                         "end\n"
+                         "theorem exp_avm_drop [AValModel] (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+                         "theorem fse_after (n : Nat) : n <= n := Nat.le_refl n\n"
+                         "theorem str_lit_uncorrupted : \"F32MathExtracted.tag\" = \"F32MathExtracted.tag\" := rfl\n"
+                         "end MiniBase\n"))
+         (hdr "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport F32MathTypedExtracted\nnamespace F32MathTypedPilot\nopen AlienPrelude\nopen F32MathTypedExtracted\n")
+         (defs-ok (cat "def fseNbBits (lg cur : Nat) : Nat := lg - Nat.log2 cur\n"
+                       "def fseBaseline (lg cur : Nat) : Nat := (cur <<< fseNbBits lg cur) - 2 ^ lg\n"
+                       "def huffWeightSum : List Nat -> Nat\n  | [] => 0\n  | w :: ws => w + huffWeightSum ws\n"))
+         (thms-ok (cat "theorem fse_before (lg cur : Nat) : fseBaseline lg cur <= cur <<< fseNbBits lg cur := by unfold fseBaseline; exact Nat.sub_le _ _\n"
+                       "theorem huff_pure_in_sec (ws : List Nat) : 0 <= huffWeightSum ws := Nat.zero_le _\n"
+                       "theorem ziv_uses_avm [AValModel] (b : Int) : f32_math_ziv_exp_bits (AVal.int b) = f32_math_ziv_exp_bits (AVal.int b) := rfl\n"
+                       "theorem exp_avm_drop (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+                       "theorem fse_after (n : Nat) : n <= n := Nat.le_refl n\n"
+                       "theorem str_lit_uncorrupted : \"F32MathExtracted.tag\" = \"F32MathExtracted.tag\" := rfl\n"))
+         (pos-src (cat hdr defs-ok thms-ok "end F32MathTypedPilot\n"))
+         (neg1 (cat hdr "def fseNbBits (lg cur : Nat) : Nat := lg - Nat.log2 cur\ndef fseBaseline (_ _ : Nat) : Nat := 0\ndef huffWeightSum : List Nat -> Nat\n  | [] => 0\n  | w :: ws => w + huffWeightSum ws\n"
+                    (replace-all thms-ok "unfold fseBaseline; exact Nat.sub_le _ _" "unfold fseBaseline; exact Nat.zero_le _")
+                    "end F32MathTypedPilot\n"))
+         (neg2 (cat hdr "def fseNbBits (lg cur : Nat) : Nat := lg - Nat.log2 cur\ndef fseBaseline (lg cur : Nat) : Nat := (cur <<< fseNbBits lg cur) - 2 ^ lg\ndef huffWeightSum : List Nat -> Nat\n  | [] => 0\n  | _ :: ws => huffWeightSum ws\n" thms-ok "end F32MathTypedPilot\n"))
+         (neg3 (cat hdr "def fseNbBits (lg cur : Nat) : Nat := lg - Nat.log2 cur\ndef huffWeightSum : List Nat -> Nat\n  | [] => 0\n  | w :: ws => w + huffWeightSum ws\nsection\nvariable (fseBaseline : Nat -> Nat -> Nat)\ntheorem fse_before (lg cur : Nat) (h : fseBaseline lg cur <= cur <<< fseNbBits lg cur) : fseBaseline lg cur <= cur <<< fseNbBits lg cur := h\nend\ntheorem huff_pure_in_sec (ws : List Nat) : 0 <= huffWeightSum ws := Nat.zero_le _\ntheorem ziv_uses_avm [AValModel] (b : Int) : f32_math_ziv_exp_bits (AVal.int b) = f32_math_ziv_exp_bits (AVal.int b) := rfl\ntheorem exp_avm_drop (n : Nat) : n + 0 = n := Nat.add_zero n\ntheorem fse_after (n : Nat) : n <= n := Nat.le_refl n\ntheorem str_lit_uncorrupted : \"F32MathExtracted.tag\" = \"F32MathExtracted.tag\" := rfl\nend F32MathTypedPilot\n"))
+         (neg4 (replace-all neg3 "variable (fseBaseline : Nat -> Nat -> Nat)" "variable {fseBaseline : Nat -> Nat -> Nat}"))
+         (neg5 (replace-all pos-src "theorem fse_before" "private theorem fse_before_dropped"))
+         (neg6 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\nnamespace _ParityCheck\ndef fseBaseline (_ _ : Nat) : Nat := 0\nend _ParityCheck\n"))
+         (neg7 (replace-all pos-src "theorem fse_before (lg" "theorem fse_before [AValModel] (lg"))
+         (neg8 (replace-all pos-src "theorem fse_after (n" "theorem fse_after [AValModel] (n"))
+         (neg9 (replace-all pos-src "theorem huff_pure_in_sec (ws" "theorem huff_pure_in_sec [AValModel] (ws"))
+         (neg10 (replace-all pos-src "theorem huff_pure_in_sec (ws : List Nat) : 0 <= huffWeightSum ws := Nat.zero_le _"
+                                     "theorem huff_pure_in_sec : 0 <= huffWeightSum [] := Nat.zero_le _"))
+         (neg11 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\n@[inline] def leakRoot : Nat := 0\n"))
+         (neg12 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\npublic def leakPublic : Nat := 0\n"))
+         (neg13 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\n  @[inline] def leakIndent : Nat := 0\n"))
+         (neg14 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\n\tdef\tleakTab : Nat := 0\n"))
+         (neg15 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\nnamespace F32MathTypedPilot\ndef reopened : Nat := 0\nend F32MathTypedPilot\n"))
+         (neg16 (cat hdr defs-ok "axiom bogus_ax : False\n" thms-ok "end F32MathTypedPilot\n"))
+         (neg17 (cat hdr defs-ok "export AlienPrelude (aFxHalf)\n" thms-ok "end F32MathTypedPilot\n"))
+         (neg18 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\nopen Nat def leakSameLine : Nat := 0\n"))
+         (neg19 (cat hdr defs-ok thms-ok "def okInline : Nat := 0 end F32MathTypedPilot\nmutual\ndef leakMut : Nat := 0\nend\n"))
+         (neg20 (cat hdr defs-ok thms-ok "end F32MathTypedPilot\n@[inline, simp [Nat.add_zero]] def leakNestedAttr : Nat := 0\n"))
+         (neg21 (replace-all pos-src "\"F32MathExtracted.tag\"" "\"F32MathTypedExtracted.tag\""))
+         (run1 (lambda (lb s hy) (verify-one-parity-bytes lb pre-dir "F32MathExtracted" "MiniBase" mini-base "F32MathTypedExtracted" "F32MathTypedPilot" s 6 hy)))
+         (ok t)
+         (ok (and ok (expect-selftest "positive control (6 kernel-elaborated theorems incl. string literal)" (run1 lean-bin pos-src t) 'ok (list "kernel-verified"))))
+         (ok (and ok (expect-selftest "helper mutation" (run1 lean-bin neg1 t) 'parity-err (list "helper body mismatch" "type parity failure"))))
+         (ok (and ok (expect-selftest "recursive helper mutation" (run1 lean-bin neg2 t) 'parity-err (list "helper body mismatch"))))
+         (ok (and ok (expect-selftest "explicit section shadowing" (run1 lean-bin neg3 t) 'parity-err (list "type parity failure" "missing pilot helper"))))
+         (ok (and ok (expect-selftest "implicit section shadowing" (run1 lean-bin neg4 t) 'parity-err (list "type parity failure" "missing pilot helper"))))
+         (ok (and ok (expect-selftest "dropped theorem" (run1 lean-bin neg5 t) 'parity-err (list "missing pilot theorem"))))
+         (ok (and ok (expect-selftest "cross-namespace injection" (run1 lean-bin neg6 t) 'hygiene-err (list "forbidden namespace"))))
+         (ok (and ok (expect-selftest "spurious [AValModel] before section" (run1 lean-bin neg7 t) 'parity-err (list "type parity failure"))))
+         (ok (and ok (expect-selftest "spurious [AValModel] after closed section" (run1 lean-bin neg8 t) 'parity-err (list "type parity failure"))))
+         (ok (and ok (expect-selftest "spurious [AValModel] on pure theorem inside section" (run1 lean-bin neg9 t) 'parity-err (list "type parity failure"))))
+         (ok (and ok (expect-selftest "dropped non-AValModel binder inside section" (run1 lean-bin neg10 t) 'parity-err (list "type parity failure"))))
+         (ok (and ok (expect-selftest "root @[inline] def after end" (run1 lean-bin neg11 t) 'hygiene-err (list "outside pilot namespace"))))
+         (ok (and ok (expect-selftest "public def after end" (run1 lean-bin neg12 t) 'hygiene-err (list "outside pilot namespace"))))
+         (ok (and ok (expect-selftest "indented root escape" (run1 lean-bin neg13 t) 'hygiene-err (list "outside pilot namespace"))))
+         (ok (and ok (expect-selftest "tab-separated root escape" (run1 lean-bin neg14 t) 'hygiene-err (list "outside pilot namespace"))))
+         (ok (and ok (expect-selftest "reopened pilot namespace" (run1 lean-bin neg15 t) 'hygiene-err (list "forbidden namespace"))))
+         (ok (and ok (expect-selftest "axiom injection" (run1 lean-bin neg16 t) 'hygiene-err (list "forbidden axiom"))))
+         (ok (and ok (expect-selftest "export alias injection" (run1 lean-bin neg17 t) 'hygiene-err (list "forbidden export"))))
+         (ok (and ok (expect-selftest "multi-command same-line `open Nat def leak` (token scanner)" (run1 lean-bin neg18 t) 'hygiene-err (list "outside pilot namespace"))))
+         (ok (and ok (expect-selftest "multi-command same-line `open Nat def leak` (kernel Environment backstop)" (run1 lean-bin neg18 nil) 'parity-err (list "namespace escape"))))
+         (ok (and ok (expect-selftest "inline `end` + `mutual` scope desync (token scanner)" (run1 lean-bin neg19 t) 'hygiene-err (list "outside pilot namespace"))))
+         (ok (and ok (expect-selftest "nested @[... [...]] attribute root escape" (run1 lean-bin neg20 t) 'hygiene-err (list "outside pilot namespace"))))
+         (ok (and ok (expect-selftest "string literal containing module name must not be remapped" (run1 lean-bin neg21 t) 'parity-err (list "type parity failure"))))
+         (ok (and ok (expect-selftest "structured lean infra error propagation" (run1 "/nonexistent/alien_missing_lean" pos-src t) 'infra-err (list "infra failure"))))
+         (ok (and ok (run-infra-selftests tbin troot sroot))))
+    (if ok
+      (progn (print "[PASS] typed-pilot parity selftest (positive + 28 targeted diagnostic-verified rejections)") 0)
+      1)))
+
+;; Build `--verify-acr-file` task descriptors executing inside private `sroot` with explicit trusted env and `--lean`.
+(def- mk-acr-tasks ((tbin str) (troot str) (sroot str) (lean-bin str) (rels (list str)) (acc (list vec))) -> (list vec)
+  (if (null rels) (reverse acc)
+    (let* ((rel (car rels))
+           (runner (sh/path-join tbin "alien-run"))
+           (libd (sh/path-join troot "lib"))
+           (rv (sh/path-join troot "bench/verify/run_verify.aln"))
+           (fpath (sh/path-join sroot rel))
+           (env (list (cons "ALIEN_TRUSTED_BIN_DIR" tbin) (cons "ALIEN_TRUSTED_SCRIPTS_DIR" troot))))
+      (mk-acr-tasks tbin troot sroot lean-bin (cdr rels)
+        (cons (vec (sh/basename rel)
+                   (list "/usr/bin/env" "-C" sroot runner "--lib-dir" libd rv "--verify-acr-file" fpath "--lean" lean-bin)
+                   env nil 240) acc)))))
+
+;; Inspect completed ACR parallel tasks, optionally printing output, and return structured `'ok`/`'infra-err`/`'acr-err`.
+(def- check-acr-par-results ((rs (list vec)) (quiet bool)) -> (pair symbol str) !io
+  (if (null rs) (cons 'ok "")
+    (let ((r (car rs)))
+      (progn
+        (if (and (not quiet) (fx> (len (at r 2)) 0)) (print (s/trim-right (at r 2))) nil)
+        (if (and (not quiet) (fx> (len (at r 3)) 0)) (print-err (s/trim-right (at r 3))) nil)
+        (if (fx= (at r 1) 0)
+          (check-acr-par-results (cdr rs) quiet)
+          (classify-lean-err (at r 1) (at r 2) (at r 3) 'acr-err (at r 0)))))))
+
+;; Run `--verify-acr-file` in parallel against private `sroot` using the single resolved `lean-bin`
+;; and explicit trusted `tbin`/`troot` env, propagating structured `'infra-err` vs `'acr-err`.
+(def- run-acr-parallel ((tbin str) (troot str) (sroot str) (lean-bin str) (rels (list str)) (jobs i64) (quiet bool)) -> (pair symbol str) (!io !fs !exec !try !actors)
+  (let* ((runner (sh/path-join tbin "alien-run"))
+         (rv (sh/path-join troot "bench/verify/run_verify.aln"))
+         (libd (sh/path-join troot "lib"))
+         (env (list (cons "ALIEN_TRUSTED_BIN_DIR" tbin) (cons "ALIEN_TRUSTED_SCRIPTS_DIR" troot))))
+    (if (not (and (sh/exec-p runner) (not (sh/symlink-p runner))))
+      (cons 'infra-err (cat "trusted alien-run missing or invalid: " runner))
+      (let ((pre (sh/exec-timeout 120 env (list runner "--lib-dir" libd "--build-only" rv) "")))
+        (if (not (fx= (at pre 0) 0))
+          (cons 'infra-err (cat "ACR prebuild failed (rc=" (str (at pre 0)) "): " (s/trim (cat (at pre 1) (at pre 2)))))
+          (let* ((tasks (mk-acr-tasks tbin troot sroot lean-bin rels nil))
+                 (rs (sh/run-parallel (if (fx< jobs 1) 1 jobs) tasks)))
+            (check-acr-par-results rs quiet)))))))
+
+;; Parse CLI arguments (zero `--pre-dir`, zero `--_worker`, strict validation of `--one {f32,zstd,db}`).
+(def- parse-args ((args (list str)) (jobs i64) (mode str) (one str)) -> vec
+  (cond
+    ((null args) (vec jobs mode one))
+    ((and (equal (car args) "--jobs") (pairp (cdr args)))
+     (let ((j (string-to-number (cadr args))))
+       (parse-args (cddr args) (if (numberp j) j 4) mode one)))
+    ((equal (car args) "--selftest") (parse-args (cdr args) jobs "selftest" one))
+    ((or (equal (car args) "--all") (equal (car args) "--verify-all") (equal (car args) "--check"))
+     (parse-args (cdr args) jobs "verify-all" one))
+    ((and (equal (car args) "--one") (pairp (cdr args)))
+     (if (not (valid-suite-p (cadr args)))
+       (vec jobs "bad" (cadr args))
+       (parse-args (cddr args) jobs "one" (cadr args))))
+    (t (vec jobs "bad" (car args)))))
+
+;; CLI entry point: resolves the real Lean 4.36.0 compiler executable (past Elan shims), stages ONE closed 0700
+;; regular-file snapshot (baselines from trusted `troot`, pilots from `croot`), runs `--verify-acr-file` on EVERY
+;; compiled file (support + baselines + extracts + pilots), verifies raw top-level `M` equality on frozen bytes,
+;; and runs Lean 4.36.0 kernel `Environment` elaborated-type + ownership verification + 28-case selftest.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((pa (parse-args (cdr (sys-argv)) 4 "verify-all" ""))
+         (jobs (at pa 0))
+         (mode (at pa 1))
+         (one (at pa 2))
+         (troot (ps/resolve-trusted-root))
+         (tbin (if (fx> (len troot) 0) (ps/resolve-trusted-bin troot) ""))
+         (croot (if (fx> (len troot) 0) (ps/resolve-candidate-root troot) ""))
+         (lres (ps/resolve-real-lean-bin)))
+    (cond
+      ((equal mode "bad")
+       (progn (print-err "usage: check-typed-pilot-parity.aln [--all | --verify-all | --check | --selftest | --one {f32,zstd,db}] [--jobs N]") 2))
+      ((fx= (len troot) 0)
+       (progn (print-err "[FAIL] typed-pilot parity: invalid ALIEN_TRUSTED_SCRIPTS_DIR or ALIEN_SCRIPT_PATH") 1))
+      ((fx= (len tbin) 0)
+       (progn (print-err "[FAIL] typed-pilot parity: trusted alien-run/alien/alien-lean not found") 1))
+      ((not (eq (car lres) 'ok))
+       (progn (print-err (cat "[FAIL] typed-pilot parity (" (str (car lres)) "): " (cdr lres))) 1))
+      (t
+       (let* ((lean-bin (cdr lres))
+              (specs (specs-for-mode mode one))
+              (fpaths (frozen-paths-for-specs specs))
+              (afiles (acr-files-for-specs specs))
+              (sr (build-private-snap-root troot croot specs)))
+         (if (not (eq (car sr) 'ok))
+           (progn (print-err (cat "[FAIL] typed-pilot parity (" (str (car sr)) "): " (cdr sr))) 1)
+           (let* ((sroot (cdr sr))
+                  (rc (let ((fr (read-frozen-map sroot fpaths (map))))
+                        (if (not (car fr))
+                          (progn (print-err "[FAIL] typed-pilot parity: failed to read snapshot source files") 1)
+                          (let ((tm (verify-snap-top-m (cdr fr) specs)))
+                            (if (not (eq (car tm) 'ok))
+                              (progn (print-err (cat "[FAIL] typed-pilot parity (" (str (car tm)) "): " (cdr tm))) 1)
+                              (let ((acr-res (run-acr-parallel tbin troot sroot lean-bin afiles jobs nil)))
+                                (if (not (eq (car acr-res) 'ok))
+                                  (progn (print-err (cat "[FAIL] typed-pilot parity (" (str (car acr-res)) "): " (cdr acr-res))) 1)
+                                  (let ((pc (build-private-cache lean-bin (cdr fr) specs jobs)))
+                                    (if (not (eq (car pc) 'ok))
+                                      (progn (print-err (cat "[FAIL] typed-pilot parity (" (str (car pc)) "): " (cdr pc))) 1)
+                                      (let* ((pre-dir (cdr pc))
+                                             (r (cond
+                                                  ((equal mode "selftest") (run-parity-selftest lean-bin pre-dir tbin troot sroot))
+                                                  ((equal mode "one") (run-suites-parallel lean-bin pre-dir (cdr fr) specs jobs))
+                                                  (t (let ((r1 (run-suites-parallel lean-bin pre-dir (cdr fr) specs jobs))
+                                                           (r2 (run-parity-selftest lean-bin pre-dir tbin troot sroot)))
+                                                       (if (and (fx= r1 0) (fx= r2 0)) 0 1)))))
+                                             (_rmp (sh/rm-rf pre-dir)))
+                                        r))))))))))
+                  (_rms (sh/rm-rf sroot)))
+             rc)))))))
