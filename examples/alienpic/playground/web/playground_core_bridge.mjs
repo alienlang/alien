@@ -4,7 +4,7 @@
 import { compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
 
 const TE = new TextEncoder();
-const TD = new TextDecoder("utf-8", { ignoreBOM: true });
+const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed() : TD.decode(TE.encode(s)));
 
 function normalizeWellFormed(v) {
@@ -43,6 +43,43 @@ export function pgCoreCall(op, params = {}, initCap = 65536) {
   const req = params && typeof params === "object" ? normalizeWellFormed(params) : Object.create(null);
   Object.defineProperty(req, "op", { value: wellFormed(String(op)), enumerable: true, configurable: true, writable: true });
   return coreCaller.callJson("pg_core_call", TE.encode(JSON.stringify(req)), { initCap });
+}
+
+/** Pure-Alien step-machine protocol (op = app_script | os_script | ...): start {name, args, live}, then resume
+ *  {k, res, live} with each yielded host step's result. Every response must be exactly one of a well-formed step
+ *  {ok, step: [name, ...args], k} or a terminal {ok, done, result: object}; anything else fails closed with
+ *  {ok: false, scriptFailed: true, error}. */
+const plain = (o) => Boolean(o) && typeof o === "object" && !Array.isArray(o);
+const isStep = (s) => s?.ok === true && Array.isArray(s.step) && s.step.length > 0 && typeof s.step[0] === "string"
+  && plain(s.k) && s.done === undefined && s.result === undefined;
+const isDone = (s) => s?.ok === true && s.done === true && s.step === undefined && s.k === undefined && plain(s.result);
+function* scriptSteps(op, name, args, live, call) {
+  let s = call(op, { name, args, live: live() });
+  for (let n = 0; isStep(s) && n < 100000; n++) {
+    s = call(op, { k: s.k, res: (yield s.step) ?? null, live: live() });
+  }
+  if (isDone(s)) return s.result;
+  return { ok: false, scriptFailed: true, error: s?.error || `${op}: malformed or unfinished Pure-Alien flow` };
+}
+const hostStep = (op, steps, [fn, ...a]) => {
+  if (!Object.hasOwn(steps, fn)) throw new Error(`${op}: unknown host step ${fn}`);
+  return steps[fn](...a);
+};
+
+/** Drive a step-machine flow; only thenable host results are awaited, so synchronous checks + effects share a turn. */
+export async function pgRunScript(op, name, args, steps, live = () => ({}), call = pgCoreCall) {
+  const g = scriptSteps(op, name, args, live, call);
+  for (let r = g.next(); ; ) {
+    if (r.done) return r.value;
+    const v = hostStep(op, steps, r.value);
+    r = g.next(v && typeof v.then === "function" ? await v : v);
+  }
+}
+
+/** Synchronous pgRunScript for flows whose host steps are all synchronous. */
+export function pgRunScriptSync(op, name, args, steps, live = () => ({}), call = pgCoreCall) {
+  const g = scriptSteps(op, name, args, live, call);
+  for (let r = g.next(); ; r = g.next(hostStep(op, steps, r.value))) if (r.done) return r.value;
 }
 
 export function pgB64uEncode(bytes) {

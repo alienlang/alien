@@ -1,0 +1,85 @@
+;;; examples/alienpic/playground/pg_step_kit.aln -- Shared Pure-Alien step-machine kit for the Playground
+;;; host scripts (pg_os_script, pg_app_script): continuations, host-result accessors, and JSON helpers.
+
+(module pg_step_kit
+  (export k-step k-done done-err done-ok0 ok-map fail-map err-map r-ok r-err r-get r-out r-str vs vi vf as-i64 num-or list-vec vec-push js-str)
+  (import sjson :as j)
+
+  ;; Request the host step `step` and resume script v at program counter pc with its result.
+  (def k-step ((pc i64) (v (map str any)) (step (vec any))) -> (map str any)
+    (put (put (put (map) "ok" (j/json-true)) "step" step) "k" (put (put (map) "pc" pc) "v" v)))
+
+  ;; Finish the script with host-visible result map r.
+  (def k-done ((r (map str any))) -> (map str any)
+    (put (put (put (map) "ok" (j/json-true)) "done" (j/json-true)) "result" r))
+
+  ;; Fresh {ok: true} result map.
+  (def ok-map () -> (map str any) (put (map) "ok" (j/json-true)))
+
+  ;; Fresh {ok: false} result map.
+  (def fail-map () -> (map str any) (put (map) "ok" (j/json-false)))
+
+  ;; {ok: false, error: msg} result map.
+  (def err-map ((msg any)) -> (map str any) (put (fail-map) "error" msg))
+
+  ;; Finish the script with {ok: true}.
+  (def done-ok0 () -> (map str any) (k-done (ok-map)))
+
+  ;; Finish the script with {ok: false, error: msg}.
+  (def done-err ((msg str)) -> (map str any)
+    (k-done (err-map msg)))
+
+  ;; True iff host result r is an object with ok=true.
+  (def r-ok ((r any)) -> bool (and (mapp r) (j/jget-bool r "ok" nil)))
+
+  ;; Host result error string (JS `r.error || dflt` semantics).
+  (def r-err ((r any) (dflt str)) -> str
+    (let ((e (if (mapp r) (j/jget-str r "error" "") "")))
+      (if (fx= (len e) 0) dflt e)))
+
+  ;; Host result field key (JSON null when absent or r is not an object).
+  (def r-get ((r any) (key str)) -> any
+    (if (and (mapp r) (has r key)) (get r key) (j/json-null)))
+
+  ;; Host result output field.
+  (def r-out ((r any)) -> any (r-get r "output"))
+
+  ;; Host string result (slot ids), "" for anything else.
+  (def r-str ((r any)) -> str (if (stringp r) r ""))
+
+  ;; String variable key of script state v.
+  (def vs ((v (map str any)) (key str)) -> str (j/jget-str v key ""))
+
+  ;; Integer variable key of script state v.
+  (def vi ((v (map str any)) (key str)) -> i64 (j/jget-int v key 0))
+
+  ;; Host value x as an i64 fixnum, or dflt for anything else.
+  (def as-i64 ((x any) (dflt i64)) -> i64 (if (fixnump x) x dflt))
+
+  ;; JS `Number(x || dflt)` for an integer-ish host value.
+  (def num-or ((x any) (dflt i64)) -> i64
+    (let ((n (as-i64 x 0))) (if (fx= n 0) dflt n)))
+
+  ;; Convert a list to a JSON vector (order not significant for slot-id sets).
+  (def list-vec ((xs (list any))) -> (vec any) (list-vec-lp xs 0 (vec-make (len xs) nil)))
+
+  ;; Fill out[i..] from xs.
+  (def- list-vec-lp ((xs (list any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (null xs) out (list-vec-lp (cdr xs) (fx+ i 1) (put out i (car xs)))))
+
+  ;; f64 state variable.
+  (def vf ((v (map str any)) (key str)) -> f64 (j/jget-f64 v key 0.0))
+
+  ;; Append s to a JSON vector in O(N) (epoch logs are bounded by 30 epochs).
+  (def vec-push ((xs (vec any)) (x any)) -> (vec any)
+    (vec-push-lp xs 0 (put (vec-make (fx+ (len xs) 1) nil) (len xs) x)))
+
+  ;; Copy xs[i..] into out[i..].
+  (def- vec-push-lp ((xs (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len xs)) out (vec-push-lp xs (fx+ i 1) (put out i (at xs i)))))
+
+  ;; JS template-literal rendering of a reply field (string/number as-is, "undefined" when absent).
+  (def js-str ((r any) (key str)) -> str
+    (let ((x (r-get r key)))
+      (cond ((stringp x) x) ((fixnump x) (str x)) ((f64p x) (str x)) ((j/json-null-p x) (if (and (mapp r) (has r key)) "null" "undefined"))
+            (t (j/encode x))))))

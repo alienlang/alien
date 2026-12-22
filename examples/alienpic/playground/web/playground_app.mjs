@@ -14,7 +14,7 @@ import { createAlienOsHost } from "./playground_os_host.mjs";
 import { assignTrustedSsrSrcdoc, createTrustedWorkerUrl } from "./playground_wasm_rt.mjs";
 import { decodeShareHash, encodeShareHash } from "./playground_share.mjs";
 import { createAlienOsUi } from "./playground_os_ui.mjs";
-import { buildTree, pgCoreCall } from "./playground_core_bridge.mjs";
+import { buildTree, pgCoreCall, pgRunScript } from "./playground_core_bridge.mjs";
 import {
   buildMultipartBody, createLiveAlienPicHost, packFeedItemEvent,
   renderFunnelChartSvg, renderMlCurveSvg,
@@ -46,6 +46,8 @@ function makeWorkerRpc(worker) {
     terminate() { closed = true; rejectAll("Worker terminated"); worker.terminate(); },
   };
 }
+
+const runAppScript = (name, args, steps, live) => pgRunScript("app_script", name, args, steps, live);
 
 function createUiRenderers(ctx) {
   const { doc, $, framed } = ctx;
@@ -93,20 +95,19 @@ function createMlManager(ctx) {
   const renderMlEval = (ev) => { if (!ev) return; mlMetricsEl.textContent = pgCoreCall("app_ml_eval_line", { ev }).text; renderMlCurveSvg(doc, mlChart, ctx.mlTrainHistory, ev.base_eng_auc || 0.58); };
   const updateMlPill = () => { mlRankSelect.value = ctx.mlRankMode; mlRankPill.textContent = ctx.mlRankMode === "off" ? "ML Rank: Off" : `ML Rank: ${ctx.mlRankMode}`; mlRankPill.classList.toggle("pg-ml-pill-on", ctx.mlRankMode !== "off"); };
 
-  async function evalAndDisplayMl({ rpc, packB64, bootId, wGen, ckptRev, catRev, rows, prefix, seedHistory = false, preGate = null, onDone = null }) {
-    const stillLive = () => ctx.activeCheckpointRev === ckptRev && ctx.mlRpc === rpc && ctx.osHost.getBootId() === bootId && ctx.osHost.getDomainGen("alienml") === wGen && ctx.whClient.getState().catalogRev === catRev;
-    const gate = preGate || ctx.osHost.checkMlRead(`${prefix}_eval`);
-    if (!gate.ok) { if (stillLive()) { mlMetricsEl.textContent = `${prefix} (eval hidden: ${gate.error})`; mlChart.replaceChildren(); } return { ok: false, denied: true, error: gate.error }; }
-    if (!rows?.length) { if (stillLive()) mlMetricsEl.textContent = `${prefix} (click Eval to score validation split)`; return { ok: false, empty: true }; }
-    const ev = await rpc.call({ type: "EVAL_SPLIT", packB64, expectBootId: bootId, expectWorkerGen: wGen, rows }).catch(() => null);
-    if (!stillLive()) return { ok: false, stale: true };
-    if (!ev?.ok || !ev.data) { mlMetricsEl.textContent = `${prefix} (validation unavailable)`; mlChart.replaceChildren(); return { ok: false, error: ev?.error || "unknown error" }; }
-    const dispGate = ctx.osHost.checkMlRead(`${prefix}_eval_display`);
-    if (!stillLive()) return { ok: false, stale: true };
-    if (!dispGate.ok) { mlMetricsEl.textContent = `${prefix} (eval hidden: ${dispGate.error})`; mlChart.replaceChildren(); return { ok: false, denied: true, error: dispGate.error }; }
-    ctx.mlLastEval = ev.data;
-    if (seedHistory) ctx.mlTrainHistory = [{ step: 0, loss: Number.isFinite(ev.data.eng_logloss) ? ev.data.eng_logloss : 0.55, auc: Number.isFinite(ev.data.eng_auc) ? ev.data.eng_auc : 0.72 }];
-    renderMlEval(ev.data); onDone?.(ev); return { ok: true, ev };
+  function evalAndDisplayMl({ rpc, packB64, bootId, wGen, ckptRev, catRev, rows, prefix, seedHistory = false,
+    preGate = null, onDone = null }) { // Pure-Alien pg_app_script "ml_eval": publish only while still live
+    const live = () => ({ same: ctx.activeCheckpointRev === ckptRev && ctx.mlRpc === rpc
+      && ctx.osHost.getBootId() === bootId && ctx.osHost.getDomainGen("alienml") === wGen
+      && ctx.whClient.getState().catalogRev === catRev });
+    const args = { prefix, seed: Boolean(seedHistory), rows: rows?.length || 0, preGate };
+    let ev = null; // the worker reply object is kept in JS (onDone prints it verbatim)
+    return runAppScript("ml_eval", args, { ...uiSteps,
+      rpc: async (p) => {
+        ev = await rpc.call({ ...p, packB64, expectBootId: bootId, expectWorkerGen: wGen, rows }).catch(() => null);
+        return ev;
+      },
+      done: () => onDone?.(ev) }, live);
   }
   async function spawnMlWorker(packB64, bootId, wGen) {
     const rpc = makeWorkerRpc(new Worker(createTrustedWorkerUrl("./playground_ml_worker.mjs", import.meta.url), { type: "module" }));
@@ -158,7 +159,22 @@ function createMlManager(ctx) {
       },
     };
   }
-  return { withMlCheckpointLock, renderMlEval, updateMlPill, evalAndDisplayMl, spawnMlWorker, resetMlState, ensureSplit, rankFeedCandidates };
+  const uiSteps = { // shared Pure-Alien pg_app_script ML UI host steps
+    gate: (kind, label) => ({ MlRead: ctx.osHost.checkMlRead, MlWrite: ctx.osHost.checkMlWrite })[kind](label),
+    log: (t) => { mlLog.textContent = t; }, status: (kind, msg) => ui.setStatus(kind, msg),
+    metrics: (t, chart, reset) => { // reset: drop the published eval/history and clear the chart before the banner
+      if (reset) { ctx.mlLastEval = null; ctx.mlTrainHistory = []; mlChart.replaceChildren(); }
+      mlMetricsEl.textContent = t; if (chart && !reset) mlChart.replaceChildren();
+    },
+    eval: (hist, ev) => {
+      if (hist) ctx.mlTrainHistory = hist;
+      if (ev) ctx.mlLastEval = ev;
+      renderMlEval(ctx.mlLastEval);
+    },
+    push: () => { if (ctx.mlRankMode !== "off") ctx.host?.pushFeedToVm?.().catch(() => {}); },
+  };
+  return { withMlCheckpointLock, renderMlEval, updateMlPill, evalAndDisplayMl, spawnMlWorker, resetMlState, ensureSplit,
+    rankFeedCandidates, uiSteps };
 }
 
 function bindMlAndWhControls(ctx) {
@@ -198,70 +214,39 @@ function bindMlAndWhControls(ctx) {
     if (ui.denyFramed("Training writes")) return;
     if (!ctx.mlReady || !ctx.mlRpc || !ctx.whReady) { ui.setStatus("busy", "ML/Warehouse Workers still initializing..."); return; }
     const g0 = ctx.osHost.checkMlWrite("train_browser"); if (!g0.ok) { ui.setStatus("err", `AlienOS denied ML training: ${g0.error}`); return; }
-    const trainBootId = ctx.osHost.getBootId(), trainWorkerGen = ctx.osHost.getDomainGen("alienml"), trainStartCkptRev = ctx.activeCheckpointRev, trainRpc = ctx.mlRpc, btn = ev.currentTarget;
-    const sameRun = () => ctx.mlRpc === trainRpc && ctx.osHost.getBootId() === trainBootId && ctx.osHost.getDomainGen("alienml") === trainWorkerGen;
+    const rpc = ctx.mlRpc, btn = ev.currentTarget;
+    let split = null, release = null;
+    const live = () => ({ boot: ctx.osHost.getBootId(), gen: ctx.osHost.getDomainGen("alienml"),
+      ckpt: ctx.activeCheckpointRev, cat: ctx.whClient.getState().catalogRev, same: ctx.mlRpc === rpc,
+      hasEval: Boolean(ctx.mlLastEval) });
+    const steps = { // Pure-Alien pg_app_script "ml_train" host steps (rows stay in JS; the flow logic runs in Alien)
+      ...ml.uiSteps, rpc: (p) => rpc.call(p), rpcBg: (p) => void rpc.call(p).catch(() => {}),
+      rows: (p, key, a, b) => rpc.call(key === "val" ? { ...p, rows: (split.val || []).slice(a, b) }
+        : { ...p, batch: (split.train || []).slice(a, b) }),
+      split: async (maxTr, maxVa) => {
+        const r = await ml.ensureSplit(maxTr, maxVa); split = r.split;
+        return { catRev: r.catRev, trLen: (split.train || []).length, valLen: (split.val || []).length,
+          priors: JSON.stringify(split.world_priors || {}) };
+      },
+      lock: () => new Promise((acq, rej) => {
+        ml.withMlCheckpointLock(() => new Promise((rel) => { release = rel; acq(); })).catch(rej);
+      }),
+      commit: (pack) => { ctx.activeCheckpointRev++; ctx.mlLastPackB64 = pack; },
+      stat: () => {
+        const slot = ctx.osHost.findSlot("workbench", "o_ml", 2);
+        if (!slot) return { ok: false, error: "ERR_REVOKED" };
+        return ctx.osHost.execAs("workbench", "fs_stat", [slot, "/dev/ml/weights"]);
+      },
+    };
     btn.disabled = true; ctx.tabs.switchInsp("ml");
     try {
       const modelSrc = ctx.activeTab === "ml" ? ctx.editor.getValue() : ctx.files.ml;
-      const chk = await trainRpc.call({ type: "CHECK_CONFIG", modelSrc }); if (!chk.ok) throw new Error(chk.error || "Invalid model.aln");
-      const cfg = chk.data, { split: runSplit, catRev: curCatRev } = await ml.ensureSplit(pgCoreCall("app_ml_train_plan", { cfg, trRows: 0 }).maxTrain, 160);
-      const gi = ctx.osHost.checkMlWrite("train_init"); if (!gi.ok) throw new Error(`AlienOS revoked ML write before init: ${gi.error}`);
-      if (!sameRun()) throw new Error("alienml domain or OS boot changed before training init");
-      const initR = await trainRpc.call({ type: "INIT_PACK", staged: true, expectBootId: trainBootId, expectWorkerGen: trainWorkerGen, modelSrc, worldPriorsJson: JSON.stringify(runSplit.world_priors || {}), seed: 42 });
-      if (!initR.ok || !sameRun()) throw new Error(initR.error || "Training aborted during INIT_PACK");
-      const trRows = runSplit.train || [], valRows = runSplit.val || []; if (!trRows.length) throw new Error("No training rows available from Warehouse");
-      const plan = pgCoreCall("app_ml_train_plan", { cfg, trRows: trRows.length }), { epochs, batchSize: bsz } = plan;
-      let ownedModelGen = initR.modelGen, stepIdx = 0, finalEpochEval = null;
-      const stagedHistory = [], lines = [plan.header]; mlLog.textContent = lines[0];
-      for (let ep = 0; ep < epochs; ep++) {
-        finalEpochEval = null;
-        const eg = ctx.osHost.checkMlWrite(`train_ep${ep + 1}`); if (!eg.ok) throw new Error(`AlienOS revoked ML write at epoch ${ep + 1}: ${eg.error}`);
-        let epLossW = 0, epRows = 0, epBatches = 0, epMs = 0;
-        for (let off = 0; off < trRows.length; off += bsz) {
-          const wSlot = ctx.osHost.findSlot("workbench", "o_ml", 2), sc = wSlot ? ctx.osHost.execAs("workbench", "fs_stat", [wSlot, "/dev/ml/weights"]) : { ok: false, error: "ERR_REVOKED" };
-          if (!sc.ok) throw new Error(`AlienOS revoked ML write during training: ${sc.error || "ERR_REVOKED"}`);
-          if (!sameRun()) throw new Error("Training aborted: alienml domain or OS boot changed mid-run");
-          const batch = trRows.slice(off, Math.min(trRows.length, off + bsz));
-          const tr = await trainRpc.call({ type: "TRAIN_STEP", staged: true, expectBootId: trainBootId, expectWorkerGen: trainWorkerGen, expectModelGen: ownedModelGen, batch, lr: cfg.lr, optimizer: cfg.optimizer });
-          if (!tr.ok || !sameRun()) throw new Error(tr.error || "Training aborted while TRAIN_STEP was in flight");
-          ownedModelGen = tr.modelGen; stepIdx++; epLossW += tr.data.eng_loss * batch.length; epRows += batch.length; epBatches++; epMs += tr.ms || 0;
-        }
-        const evGate = ctx.osHost.checkMlRead(`train_ep${ep + 1}_eval`); let skipReason = "";
-        if (evGate.ok && valRows.length && ctx.whClient.getState().catalogRev === curCatRev) {
-          const evR = await trainRpc.call({ type: "EVAL_SPLIT", staged: true, expectBootId: trainBootId, expectWorkerGen: trainWorkerGen, expectModelGen: ownedModelGen, rows: valRows });
-          if (!evR.ok || !evR.data || evR.modelGen !== ownedModelGen || ctx.activeCheckpointRev !== trainStartCkptRev || !sameRun()) throw new Error(evR.error || "Training aborted: validation failed or state changed");
-          const dg = ctx.osHost.checkMlRead(`train_ep${ep + 1}_eval_display`);
-          if (!dg.ok) { lines.length = 0; mlMetricsEl.textContent = `Alien-ML metrics hidden (${dg.error})`; mlChart.replaceChildren(); skipReason = `eval hidden (${dg.error})`; }
-          else if (ctx.whClient.getState().catalogRev === curCatRev) { finalEpochEval = evR.data; stagedHistory.push({ step: ep + 1, loss: epLossW / Math.max(1, epRows), auc: evR.data.eng_auc }); }
-          else skipReason = "eval skipped (Warehouse catalog superseded)";
-        } else {
-          if (!evGate.ok) { lines.length = 0; mlMetricsEl.textContent = `Alien-ML metrics hidden (${evGate.error})`; mlChart.replaceChildren(); }
-          skipReason = `eval skipped (${!evGate.ok ? evGate.error : (!valRows.length ? "empty validation split" : "Warehouse catalog superseded")})`;
-        }
-        lines.push(pgCoreCall("app_ml_epoch_line", { ep: ep + 1, epochs, batches: epBatches, step: stepIdx, avgLoss: epLossW / Math.max(1, epRows), engAuc: finalEpochEval?.eng_auc || 0, virAuc: finalEpochEval?.vir_auc || 0, epMs, skipReason }).text);
-        mlLog.textContent = lines.slice(-10).join("\n");
-      }
-      await ml.withMlCheckpointLock(async () => {
-        const prep = await trainRpc.call({ type: "PREPARE_STAGED", expectBootId: trainBootId, expectWorkerGen: trainWorkerGen, expectModelGen: ownedModelGen });
-        if (!prep.ok || prep.modelGen !== ownedModelGen || !prep.pack_b64) throw new Error(prep.error || "Staged checkpoint failed prepare validation");
-        const cg = ctx.osHost.checkMlWrite("train_commit"); if (!cg.ok) throw new Error(`AlienOS revoked ML write before commit: ${cg.error}`);
-        if (ctx.activeCheckpointRev !== trainStartCkptRev || !sameRun()) throw new Error("Training aborted: state changed before commit");
-        const dg = ctx.osHost.checkMlRead("train_commit_eval_display");
-        if (ctx.activeCheckpointRev !== trainStartCkptRev || !sameRun()) throw new Error("Training aborted: state changed during commit check");
-        ctx.activeCheckpointRev++; ctx.mlLastPackB64 = prep.pack_b64;
-        const fresh = Boolean(finalEpochEval && dg.ok && ctx.whClient.getState().catalogRev === curCatRev);
-        const cs = pgCoreCall("app_ml_commit_status", { arch: cfg.arch, epochs, steps: stepIdx, fresh, dgOk: Boolean(dg.ok), dgErr: String(dg.error || ""), engAuc: finalEpochEval?.eng_auc || 0, baseAuc: finalEpochEval?.base_eng_auc || 0 });
-        if (fresh) { ctx.mlTrainHistory = stagedHistory; ctx.mlLastEval = finalEpochEval; ml.renderMlEval(finalEpochEval); }
-        else { ctx.mlLastEval = null; ctx.mlTrainHistory = []; mlChart.replaceChildren(); mlMetricsEl.textContent = cs.metrics; if (!dg.ok) mlLog.textContent = cs.logLine; }
-        trainRpc.call({ type: "DISCARD_STAGED" }).catch(() => {}); ui.setStatus("ok", cs.status);
-        if (ctx.mlRankMode !== "off") ctx.host?.pushFeedToVm?.().catch(() => {});
-      });
+      const r = await runAppScript("ml_train", { modelSrc }, steps, live);
+      if (!r.ok) throw new Error(r.error);
     } catch (e) {
-      if (ctx.mlRpc === trainRpc) trainRpc.call({ type: "DISCARD_STAGED" }).catch(() => {});
-      const ag = ctx.osHost.checkMlRead("train_abort_display");
-      if (ag.ok && ctx.mlLastEval) ml.renderMlEval(ctx.mlLastEval); else if (!ag.ok) { mlMetricsEl.textContent = `Alien-ML metrics hidden (${ag.error})`; mlChart.replaceChildren(); }
-      mlLog.textContent = `Training aborted (live checkpoint untouched): ${e?.message || e}`; ui.setStatus("err", `ML training error: ${e?.message || e}`);
-    } finally { btn.disabled = false; }
+      release?.(); release = null;
+      await runAppScript("ml_train_abort", { msg: String(e?.message || e) }, steps, live);
+    } finally { release?.(); btn.disabled = false; }
   });
   $("pg-ml-eval-btn").addEventListener("click", async () => {
     if (!ctx.mlReady || !ctx.mlRpc || !ctx.whReady) return;
@@ -323,55 +308,50 @@ function createAiManager(ctx) {
     ctx.llmLoaded = false; aiStatus.textContent = "AlienAI Mini-GPT (2L RoPE SwiGLU, INT8 q8_row, 153 KiB) -- Unloaded";
     aiLoadBtn.classList.remove("pg-hidden"); aiUnloadBtn.classList.add("pg-hidden"); aiSendBtn.disabled = true; aiStopBtn.classList.add("pg-hidden");
   }
-  async function executeAgentReadOnly(validated) {
-    const { action: a, normalizedArgs: args, summary } = validated, plan = pgCoreCall("app_agent_ro_plan", { action: a, args });
-    if (a === "filter_world") {
-      const g = ctx.osHost.checkDbRead("agent_filter_world", "alienai"); if (!g.ok) return appendAiMsg(`AlienOS denied alienai filter_world: ${g.error}`);
-      const r = await ctx.host?.pushFeedToVm?.(plan.query, { callerDomain: "alienai", beforeCommit: () => ctx.osHost.checkDbRead("agent_filter_world_commit", "alienai"), onCommit: () => ctx.host?.syncWorldFilterToVm?.(plan.worldIdx) });
-      appendAiMsg(!r || r.status !== 200 ? `AlienOS denied alienai feed read: ${r?.body || "unavailable"}` : (r.applied ? `Executed read-only tool: ${summary}` : `Superseded read-only tool (newer feed refresh won): ${summary}`));
-    } else if (a === "query_warehouse_preset") {
-      if (!ctx.whReady) return appendAiMsg("Warehouse Worker still booting...");
-      ctx.tabs.switchInsp(plan.insp);
-      try {
-        const res = await ctx.whClient.queryAql(WAREHOUSE_PRESETS[plan.preset] || WAREHOUSE_PRESETS.funnel, { callerDomain: "alienai" });
-        const dg = ctx.osHost.checkDwRead("agent_wh_display", "alienai"); if (!dg.ok) return appendAiMsg(`AlienOS denied alienai Warehouse display: ${dg.error}`);
-        ui.renderTableInto($("pg-wh-out"), res); appendAiMsg(res.ok ? `Executed read-only tool (dom:alienai): ${summary} (${(res.rows || []).length} rows)` : `Warehouse tool error: ${res.error}`);
-      } catch (e) { appendAiMsg(`AlienOS denied alienai Warehouse query: ${e?.message || e}`); }
-    } else if (a === "query_db_preset") {
-      ctx.tabs.switchInsp(plan.insp);
-      const r = await ctx.engine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: DB_PRESETS[plan.preset] || DB_PRESETS.summary }), callerDomain: "alienai" });
-      const dg = ctx.osHost.checkDbRead("agent_db_display", "alienai"); if (!dg.ok) return appendAiMsg(`AlienOS denied alienai DB display: ${dg.error}`);
-      let parsed; try { parsed = JSON.parse(r.body); } catch { parsed = { ok: false, error: r.body || `HTTP ${r.status}` }; }
-      ui.renderTableInto($("pg-sql-out"), parsed); appendAiMsg(parsed.ok ? `Executed read-only tool (dom:alienai): ${summary} (${parsed.affected} row(s))` : `AlienOS / AlienDB denied alienai query: ${parsed.error}`);
-    } else if (a === "inspect_ml") {
-      const g = ctx.osHost.checkMlRead("agent_inspect_ml", "alienai"); if (!g.ok) return appendAiMsg(`AlienOS denied alienai ML inspect: ${g.error}`);
-      ctx.tabs.switchTab(plan.tab); ctx.tabs.switchInsp(plan.insp); appendAiMsg(`Executed read-only tool: ${summary}`);
-    } else if (a === "set_ml_rank") {
-      const mg = ctx.osHost.checkMlRead("agent_set_ml_rank", "alienai"), dg = ctx.osHost.checkDbRead("agent_set_ml_rank_feed", "alienai");
-      if (!mg.ok) return appendAiMsg(`AlienOS denied alienai ML rank: ${mg.error}`);
-      if (!dg.ok) return appendAiMsg(`AlienOS denied alienai feed read for ML rank: ${dg.error}`);
-      const r = await ctx.host?.pushFeedToVm?.(undefined, { callerDomain: "alienai", rankMode: plan.mode, beforeCommit: () => { const m = ctx.osHost.checkMlRead("agent_set_ml_rank_commit", "alienai"); return m.ok ? ctx.osHost.checkDbRead("agent_set_ml_rank_db_commit", "alienai") : m; }, onCommit: () => { ctx.mlRankMode = plan.mode; ctx.ml.updateMlPill(); } });
-      appendAiMsg(!r || r.status !== 200 ? `AlienOS denied alienai ML rank refresh: ${r?.body || "unavailable"}` : (r.applied ? `Executed read-only tool (dom:alienai): ${summary}` : `Superseded ML rank refresh (newer feed refresh won): ${summary}`));
-    }
+  async function executeAgentReadOnly(validated) { // Pure-Alien pg_app_script "agent_ro" (dom:alienai, gated)
+    const os = ctx.osHost, gateFns = { DbRead: os.checkDbRead, DwRead: os.checkDwRead, MlRead: os.checkMlRead };
+    const gates = (list) => list.reduce((r, [k, l]) => (r.ok ? gateFns[k](l, "alienai") : r), { ok: true });
+    const onCommit = (oc) => {
+      if (!oc.rank) return ctx.host?.syncWorldFilterToVm?.(oc.world);
+      ctx.mlRankMode = oc.rank; ctx.ml.updateMlPill();
+    };
+    const { action, normalizedArgs: args, summary } = validated;
+    const r = await runAppScript("agent_ro", { action, args, summary }, {
+      gate: (k, l) => gateFns[k](l, "alienai"), msg: appendAiMsg, insp: (n) => ctx.tabs.switchInsp(n),
+      tab: (t) => ctx.tabs.switchTab(t), table: (id, parsed) => ui.renderTableInto($(id), parsed),
+      feed: (query, rankMode, commitGates, oc) => ctx.host?.pushFeedToVm?.(query ?? undefined, {
+        callerDomain: "alienai", ...(rankMode ? { rankMode } : {}), beforeCommit: () => gates(commitGates),
+        onCommit: () => onCommit(oc) }),
+      wh: async (preset) => {
+        const aql = WAREHOUSE_PRESETS[preset] || WAREHOUSE_PRESETS.funnel;
+        try { return { res: await ctx.whClient.queryAql(aql, { callerDomain: "alienai" }) }; }
+        catch (e) { return { err: String(e?.message || e) }; }
+      },
+      db: async (preset) => {
+        const r = await ctx.engine.request({ method: "POST", path: "/api/aql", callerDomain: "alienai",
+          body: JSON.stringify({ aql: DB_PRESETS[preset] || DB_PRESETS.summary }) });
+        try { return JSON.parse(r.body); } catch { return { ok: false, error: r.body || `HTTP ${r.status}` }; }
+      },
+    }, () => ({ whReady: ctx.whReady }));
+    if (r.scriptFailed) appendAiMsg(`AlienAI tool failed closed: ${r.error}`);
   }
   function renderConfirmCard(validated, genId) {
     const tok = ctx.engine.createPendingConfirmToken({ action: validated.action, normalizedArgs: validated.normalizedArgs, llmGenId: genId, aiGen: ctx.osHost.getDomainGen("alienai"), uiGen: ctx.osHost.getDomainGen("alienpic-ui"), osBootId: ctx.osHost.getBootId() });
     const cc = pgCoreCall("app_confirm_card", { summary: validated.summary, args: validated.normalizedArgs });
     const refs = {}, card = buildTree(doc, cc.tree, null, refs), { okBtn, cancelBtn } = refs;
-    okBtn.addEventListener("click", async () => {
+    okBtn.addEventListener("click", async () => { // Pure-Alien pg_app_script "confirm" (one-shot AlienOS capability)
       okBtn.disabled = cancelBtn.disabled = true;
+      const { action, normalizedArgs: args } = validated, gen = (d) => ctx.osHost.getDomainGen(d);
       try {
-        if (!ctx.llmLoaded || genId !== ctx.llmGenSeq) return appendAiMsg("Confirmation rejected: AlienAI session changed or was unloaded.");
-        if (validated.action === "like_post") {
-          const res = await ctx.engine.executeConfirmedLike(tok.nonce, { postId: validated.normalizedArgs.post_id, llmGenId: ctx.llmGenSeq, liveAiGen: ctx.osHost.getDomainGen("alienai"), liveLlmGenId: ctx.llmGenSeq });
-          if (!res.ok) appendAiMsg(`Confirmation rejected: ${res.error}`);
-          else { await ctx.host?.pushFeedToVm?.(); appendAiMsg(`Confirmed & committed like_post #${validated.normalizedArgs.post_id} via AlienOS one-shot cap (HTTP ${res.response.status}, tx=#${res.response.txId})`); }
-        } else if (validated.action === "draft_caption") {
-          if (!ctx.uploadComposer) return appendAiMsg("Confirmation rejected: upload composer is not mounted.");
-          const check = ctx.engine.executeConfirmedDraft(tok.nonce, { world: validated.normalizedArgs.world, caption: validated.normalizedArgs.caption, llmGenId: ctx.llmGenSeq, liveAiGen: ctx.osHost.getDomainGen("alienai"), liveUiGen: ctx.osHost.getDomainGen("alienpic-ui") });
-          if (!check.ok) appendAiMsg(`Confirmation rejected: ${check.error}`);
-          else { ctx.uploadComposer.prefill(validated.normalizedArgs.world, validated.normalizedArgs.caption); appendAiMsg(`Confirmed draft_caption via one-shot o_ui cap for ${validated.normalizedArgs.world}: "${validated.normalizedArgs.caption}"`); }
-        }
+        const r = await runAppScript("confirm", { action, args }, {
+          msg: appendAiMsg, push: () => ctx.host?.pushFeedToVm?.(),
+          prefill: () => ctx.uploadComposer.prefill(args.world, args.caption),
+          like: () => ctx.engine.executeConfirmedLike(tok.nonce, { postId: args.post_id, llmGenId: ctx.llmGenSeq,
+            liveAiGen: gen("alienai"), liveLlmGenId: ctx.llmGenSeq }),
+          draft: () => ctx.engine.executeConfirmedDraft(tok.nonce, { world: args.world, caption: args.caption,
+            llmGenId: ctx.llmGenSeq, liveAiGen: gen("alienai"), liveUiGen: gen("alienpic-ui") }),
+        }, () => ({ session: ctx.llmLoaded && genId === ctx.llmGenSeq, composer: Boolean(ctx.uploadComposer) }));
+        if (r.scriptFailed) appendAiMsg(`Confirmation failed: ${r.error}`);
       } catch (err) { appendAiMsg(`Confirmation failed: ${String(err?.message || err)}`); } finally { card.remove(); }
     });
     cancelBtn.addEventListener("click", () => { ctx.engine.cancelConfirmToken(tok.nonce); card.remove(); appendAiMsg(`Cancelled mutating tool: ${validated.action}`); });
@@ -456,36 +436,33 @@ export function createEditorAndTabs(ctx) {
       ctx.files[tab] = source;
       const writeVfsStrict = () => { if (framed || !tm.vfsPath) return true; const w = ctx.osHost.vfsWrite("workbench", tm.vfsPath, source); if (!w.ok) { ui.setStatus("err", `AlienOS VFS denied ${tm.label} write: ${w.error}`); return false; } return true; };
       if (tab === "ui") { if (writeVfsStrict()) await applyUiSource(source, mapSnap); }
-      else if (tab === "backend") {
-        ui.setStatus("busy", tm.busy); if (!writeVfsStrict()) return;
-        const chk = ctx.engine.setBackendSrc(source); if (!chk.ok) { ui.setStatus("err", `backend.aln error: ${chk.error}`, `${chk.ms.toFixed(1)} ms`); return; }
-        if (chk.ml_rank_mode && chk.ml_rank_mode !== ctx.mlRankMode) { ctx.mlRankMode = chk.ml_rank_mode; ctx.ml.updateMlPill(); }
-        await ctx.host?.pushFeedToVm?.(); await ctx.refreshSsr(ctx.lastSsrPostId);
-        ui.setStatus("ok", `Applied backend.aln live (${chk.routes} custom routes, like_step=+${chk.like_step})`, `${chk.ms.toFixed(1)} ms \u00b7 sort=${chk.default_sort} \u00b7 ml=${ctx.mlRankMode}`);
-      } else if (tab === "aql") {
-        ui.setStatus("busy", tm.busy); if (!framed && tm.vfsPath) ctx.osHost.vfsWrite("workbench", tm.vfsPath, source);
-        const r = await ctx.engine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql: source.trim() }) }), parsed = JSON.parse(r.body);
-        switchInsp(tm.insp); ui.renderTableInto($("pg-sql-out"), parsed);
-        if (!parsed.ok) { ui.setStatus("err", `AlienQL error: ${parsed.error}`, `${r.ms.toFixed(1)} ms`); return; }
-        if (r.sseEvent) await ctx.host?.pushFeedToVm?.();
-        ui.setStatus("ok", `AlienDB AlienQL OK (${parsed.affected} row(s), tx=#${r.txId})`, `${r.ms.toFixed(1)} ms`);
-      } else if (tab === "wh") {
-        if (!ctx.whReady) { ui.setStatus("busy", "Warehouse Worker still booting..."); return; }
-        ui.setStatus("busy", tm.busy); switchInsp(tm.insp);
-        try {
-          if (!framed && tm.vfsPath) ctx.osHost.vfsWrite("workbench", tm.vfsPath, source);
-          const res = await ctx.whClient.queryAql(source.trim()); ui.renderTableInto($("pg-wh-out"), res);
-          if (!res.ok) { ui.setStatus("err", `Warehouse AlienQL error: ${res.error}`, `${(res.ms || 0).toFixed(1)} ms`); return; }
-          ui.setStatus("ok", `AlienDW AlienQL OK (${(res.rows || []).length} rows)`, `${(res.ms || 0).toFixed(1)} ms`);
-        } catch (e) { ui.setStatus("err", `Warehouse query failed: ${e?.message || e}`); }
-      } else if (tab === "ml") {
-        if (!ctx.mlReady || !ctx.mlRpc) { ui.setStatus("busy", "Alien-ML Worker still booting..."); return; }
-        const g = ctx.osHost.checkMlRead("check_config"); if (!g.ok) { ui.setStatus("err", `AlienOS denied ML check: ${g.error}`); return; }
-        ui.setStatus("busy", tm.busy); switchInsp(tm.insp); if (!writeVfsStrict()) return;
-        const chk = await ctx.mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source });
-        if (!chk.ok) { ui.setStatus("err", `model.aln error: ${chk.error}`, `${(chk.ms || 0).toFixed(1)} ms`); return; }
-        $("pg-ml-log").textContent = pgCoreCall("app_ml_config_line", { cfg: chk.data }).text;
-        ui.setStatus("ok", `model.aln valid (arch=${chk.data.arch}, lr=${chk.data.lr})`, `${(chk.ms || 0).toFixed(1)} ms`);
+      else if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien pg_app_script "apply_tab"
+        status: (k, m, x) => ui.setStatus(k, m, x ?? undefined), insp: switchInsp,
+        push: () => ctx.host?.pushFeedToVm?.(),
+        vfs: (strict) => {
+          if (framed || !tm.vfsPath) return { ok: true };
+          const w = ctx.osHost.vfsWrite("workbench", tm.vfsPath, source);
+          return strict ? w : null;
+        },
+        setBackend: () => ctx.engine.setBackendSrc(source), rank: (m) => { ctx.mlRankMode = m; ctx.ml.updateMlPill(); },
+        ssr: () => ctx.refreshSsr(ctx.lastSsrPostId), table: (id, parsed) => ui.renderTableInto($(id), parsed),
+        aql: async () => {
+          const body = JSON.stringify({ aql: source.trim() });
+          const r = await ctx.engine.request({ method: "POST", path: "/api/aql", body });
+          return { ms: r.ms, txId: r.txId, sse: Boolean(r.sseEvent), parsed: JSON.parse(r.body) };
+        },
+        wh: async () => {
+          try {
+            const res = await ctx.whClient.queryAql(source.trim());
+            ui.renderTableInto($("pg-wh-out"), res); return { res };
+          } catch (e) { return { err: String(e?.message || e) }; }
+        },
+        gate: (k, l) => ctx.osHost.checkMlRead(l),
+        mlCheck: () => ctx.mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source }),
+        log: (t) => { $("pg-ml-log").textContent = t; },
+      }, () => ({ whReady: ctx.whReady, mlReady: Boolean(ctx.mlReady && ctx.mlRpc),
+        rank: ctx.mlRankMode }))).scriptFailed) {
+        ui.setStatus("err", `${tm.label} apply failed (fail-closed Pure-Alien flow error).`);
       }
     });
     ctx.applyChain = next.catch(() => {}); return next;
@@ -724,6 +701,7 @@ export async function bootPlayground() {
     onNetwork: ctx.ui.recordNet, onCdc: () => ctx.host?.pushFeedToVm?.(),
     onWarehouseDelta: (t, row) => { if (ctx.whReady) ctx.whClient.appendDeltaEvent(t, row).then(async () => { ctx.whSummary = await ctx.whClient.summaryFast(); ctx.ui.renderWhSummary(ctx.whSummary); }).catch(() => {}); },
     osGate: {
+      getDomainGen: (d) => ctx.osHost.getDomainGen(d), probeDbWrite: () => ctx.osHost.probeDbWrite(),
       getBootId: () => ctx.osHost.getBootId(), checkDbRead: (l, d = "workbench") => ctx.osHost.checkDbRead(l, d), checkDbWrite: (l, d = "workbench") => ctx.osHost.checkDbWrite(l, d),
       authorizeConfirmedLike: (rec) => ctx.osHost.authorizeConfirmedLike(rec), authorizeConfirmedDraft: (rec) => ctx.osHost.authorizeConfirmedDraft(rec),
     },
