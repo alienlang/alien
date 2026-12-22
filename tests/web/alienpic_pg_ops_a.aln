@@ -202,9 +202,9 @@
         (b/s-call "packed" (list "pa" "packFeedItemEvent") (list (b/rp (list "cCore" "packInput"))))
         (b/s-call "codeEl" (list "doc" "createElement") (list "code"))
         (b/s-call0 (list "ped" "highlightInto") (list (b/r "doc") (b/r "codeEl") (b/rp (list "cCore" "hlAln")) "aln"))
-        (b/s-let "alnClasses" (b/juniq (b/jfilter (b/jmap-arr (b/rp (list "codeEl" "children")) "x" (b/rp (list "x" "className"))) "c" (b/sbool (b/r "c")))))
+        (b/s-let "alnClasses" (b/juniq (b/jfilter (b/jmap-arr (b/rp (list "codeEl" "children" 0 "children")) "x" (b/jinvoke (b/r "x") "getAttribute" (b/jlist (list "class")))) "c" (b/sbool (b/r "c")))))
         (b/s-call0 (list "ped" "highlightInto") (list (b/r "doc") (b/r "codeEl") (b/rp (list "cCore" "hlAql")) "aln"))
-        (b/s-let "aqlClasses" (b/juniq (b/jfilter (b/jmap-arr (b/rp (list "codeEl" "children")) "x" (b/rp (list "x" "className"))) "c" (b/sbool (b/r "c")))))
+        (b/s-let "aqlClasses" (b/juniq (b/jfilter (b/jmap-arr (b/rp (list "codeEl" "children" 0 "children")) "x" (b/jinvoke (b/r "x") "getAttribute" (b/jlist (list "class")))) "c" (b/sbool (b/r "c")))))
         (b/s-call0 (list "host" "destroy") nil) (b/s-call0 (list "engine2" "close") nil)
         (b/s-outs (list
           (cons "startRc" (b/r "startRc")) (cons "initLiveCnt" (b/r "initLiveCnt")) (cons "likeCount" (b/jlen (b/r "likeBtns")))

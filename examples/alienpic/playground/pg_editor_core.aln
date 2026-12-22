@@ -1,10 +1,11 @@
 ;;; examples/alienpic/playground/pg_editor_core.aln -- Pure-Alien syntax tokenizer & presets.
-;;; Provides zero-regex Alien (.aln) / AlienQL (.aql) tokenization and canonical Web/DB/DW/ML presets.
+;;; Provides zero-regex Alien (.aln) / Alien-H (.al) / AlienQL (.aql) tokenization and canonical Web/DB/DW/ML presets.
 
 (module pg_editor_core
-  (export tokenize-aln warehouse-presets-map db-presets-map build-presets-map)
+  (export tokenize-aln tokenize-src tokenize-tree warehouse-presets-map db-presets-map build-presets-map)
   (import sjson :as j)
   (import str :as s)
+  (import pg_view_tree :as vt)
 
   ;; Keyword lookup set for Alien (.aln) and AlienQL (.aql) syntax highlighting.
   (def- kw-map () -> (map str bool)
@@ -133,6 +134,119 @@
     (let* ((toks (tok-loop text 0 (len text) (kw-map) nil 0))
            (lines (fx+ 1 (count-newlines text 0 (len text) 0))))
       (put (put (put (map) "ok" (j/json-true)) "tokens" toks) "lines" lines)))
+
+  ;; Alien-H (.al) reserved keyword set (the 41 keywords of lib/surface/lex.aln) for syntax highlighting.
+  (def- al-kw-map () -> (map str bool)
+    (kw-fill (list "as" "const" "cond" "case" "catch_return" "do" "dyn" "enum" "export" "extern" "else"
+                   "fn" "false" "impl" "import" "if" "if_some" "if_match" "let" "let_par" "loop" "module"
+                   "match" "newtype" "nil" "on_error" "otherwise" "pub" "par_let" "record" "struct" "sexp"
+                   "type" "trait" "test" "true" "values" "where" "with_arena" "when_some" "when_match")
+             (map)))
+
+  ;; True when byte c is an Alien-H bracket ( ) [ ] { }.
+  (def- al-par-p ((c i64)) -> bool
+    (or (fx= c 40) (fx= c 41) (fx= c 91) (fx= c 93) (fx= c 123) (fx= c 125)))
+
+  ;; True when text[j..] starts an Alien-H `//` line comment or `/*` block comment.
+  (def- al-cmt-p ((text str) (j i64) (n i64)) -> bool
+    (and (fx= (byte text j) 47) (fx< (fx+ j 1) n)
+         (or (fx= (byte text (fx+ j 1)) 47) (fx= (byte text (fx+ j 1)) 42))))
+
+  ;; End index of the Alien-H comment at text[i]: EOL for `//`, just past the matching `*/` (nesting-aware) for `/*`.
+  (def- al-cmt-end ((text str) (i i64) (n i64)) -> i64
+    (if (fx= (byte text (fx+ i 1)) 47)
+      (let ((nl (string-find text "\n" i))) (if (fx< nl 0) n nl))
+      (scan-block-end text (fx+ i 2) n 1)))
+
+  ;; Index just past the `*/` closing a nested block comment at depth d (n when unterminated).
+  (def- scan-block-end ((text str) (j i64) (n i64) (d i64)) -> i64
+    (cond
+      ((fx>= (fx+ j 1) n) n)
+      ((and (fx= (byte text j) 42) (fx= (byte text (fx+ j 1)) 47))
+       (if (fx= d 1) (fx+ j 2) (scan-block-end text (fx+ j 2) n (fx- d 1))))
+      ((and (fx= (byte text j) 47) (fx= (byte text (fx+ j 1)) 42)) (scan-block-end text (fx+ j 2) n (fx+ d 1)))
+      (t (scan-block-end text (fx+ j 1) n d))))
+
+  ;; True when text[j] starts a highlighted Alien-H token (comment, string, backtick, bracket, digit, word).
+  (def- al-tok-start-p ((text str) (j i64) (n i64)) -> bool
+    (let ((c (byte text j)))
+      (or (al-cmt-p text j n) (fx= c 34) (fx= c 96) (al-par-p c) (digit-p c) (alpha-p c) (fx= c 95))))
+
+  ;; Advance index while bytes are Alien-H identifier bytes [A-Za-z0-9_].
+  (def- scan-al-id ((text str) (j i64) (n i64)) -> i64
+    (if (and (fx< j n) (let ((c (byte text j))) (or (alpha-p c) (digit-p c) (fx= c 95))))
+      (scan-al-id text (fx+ j 1) n)
+      j))
+
+  ;; Index just past the closing backtick of a quoted Alien-H identifier (stops at newline or n).
+  (def- scan-tick-end ((text str) (j i64) (n i64)) -> i64
+    (cond
+      ((fx>= j n) n)
+      ((fx= (byte text j) 96) (fx+ j 1))
+      ((fx= (byte text j) 10) j)
+      (t (scan-tick-end text (fx+ j 1) n))))
+
+  ;; Advance index over a run of plain Alien-H bytes (operators, punctuation, whitespace).
+  (def- scan-al-plain ((text str) (j i64) (n i64)) -> i64
+    (if (or (fx>= j n) (al-tok-start-p text j n)) j (scan-al-plain text (fx+ j 1) n)))
+
+  ;; End index of the Alien-H token starting at text[i].
+  (def- al-tok-end ((text str) (i i64) (n i64)) -> i64
+    (let ((c (byte text i)))
+      (cond
+        ((al-cmt-p text i n) (al-cmt-end text i n))
+        ((fx= c 34) (scan-str-end text (fx+ i 1) n))
+        ((fx= c 96) (scan-tick-end text (fx+ i 1) n))
+        ((al-par-p c) (fx+ i 1))
+        ((digit-p c) (scan-num-end text (fx+ i 1) n))
+        ((or (alpha-p c) (fx= c 95)) (scan-al-id text (fx+ i 1) n))
+        (t (scan-al-plain text (fx+ i 1) n)))))
+
+  ;; Highlight class of the Alien-H token text[i..end): comment, string, bracket, number, keyword, call, or plain.
+  (def- al-tok-cls ((text str) (i i64) (end i64) (n i64) (kws (map str bool))) -> str
+    (let ((c (byte text i)))
+      (cond
+        ((al-cmt-p text i n) "tok-cmt")
+        ((fx= c 34) "tok-str")
+        ((al-par-p c) "tok-par")
+        ((digit-p c) "tok-num")
+        ((not (or (fx= c 96) (alpha-p c) (fx= c 95))) "")
+        ((has kws (sub text i end)) "tok-kw")
+        ((and (fx< end n) (fx= (byte text end) 40)) "tok-fn")
+        (t ""))))
+
+  ;; Tokenize Alien-H (.al) source into an ordered vector of [cls, slice] pairs.
+  (def- al-tok-loop ((text str) (i i64) (n i64) (kws (map str bool)) (acc (list any)) (cnt i64)) -> (vec any)
+    (if (fx>= i n)
+      (if (fx= cnt 0) (vec) (rev-to-vec-lp acc (fx- cnt 1) (vec-make cnt nil)))
+      (let ((end (al-tok-end text i n)))
+        (al-tok-loop text end n kws (cons (vec (al-tok-cls text i end n kws) (sub text i end)) acc) (fx+ cnt 1)))))
+
+  ;; Build editor gutter text "1\n2\n..N\n" for line numbers i..n.
+  (def- gutter-lp ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx> i n) (strbuf-to-str sb) (gutter-lp (fx+ i 1) n (strbuf-push-byte! (strbuf-push-str! sb (str i)) 10))))
+
+  ;; Tokenize editor text as Alien-H (.al) when lang is "al", else Alien (.aln) / AlienQL, plus line gutter text.
+  (def tokenize-src ((text str) (lang str)) -> (map str any)
+    (let* ((base (if (equal lang "al")
+                   (put (put (map) "ok" (j/json-true)) "tokens" (al-tok-loop text 0 (len text) (al-kw-map) nil 0))
+                   (tokenize-aln text)))
+           (lines (fx+ 1 (count-newlines text 0 (len text) 0))))
+      (put (put base "lines" lines) "gutter" (gutter-lp 1 lines (strbuf-new (fx* 4 lines))))))
+
+  ;; Fill out[i..] with one highlight `span` view-tree node (class omitted for plain text) per [cls, text] token.
+  (def- tok-spans-lp ((toks (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len toks))
+      out
+      (let ((tk (at toks i)))
+        (tok-spans-lp toks (fx+ i 1) (put out i (vt/tnode "span" (str (at tk 0)) (str (at tk 1)) (vec)))))))
+
+  ;; Tokenize editor text (Alien-H when lang is "al") into a buildTree highlight span tree plus line gutter text.
+  (def tokenize-tree ((text str) (lang str)) -> (map str any)
+    (let* ((r (tokenize-src text lang))
+           (toks (j/jget-vec r "tokens" (vec))))
+      (put (put (put (map) "ok" (j/json-true)) "gutter" (j/jget-str r "gutter" ""))
+           "tree" (vt/tnode "span" "" nil (tok-spans-lp toks 0 (vec-make (len toks) nil))))))
 
   ;; Count newline characters in s[i..n).
   (def- count-newlines ((s str) (i i64) (n i64) (acc i64)) -> i64

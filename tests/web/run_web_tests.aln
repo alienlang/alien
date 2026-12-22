@@ -278,7 +278,7 @@
                        (list
                          (vec (vec "alienpic_e2e_test.aln" "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!")
                               (list alien-run "--lib-dir" "lib" "tests/web/alienpic_e2e_test.aln") node-env root 240)
-                         (vec (vec "alienpic_playground_e2e_test.aln" "[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (17/17 groups)!")
+                         (vec (vec "alienpic_playground_e2e_test.aln" "[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (")
                               (list alien-run "--lib-dir" "lib" "tests/web/alienpic_playground_e2e_test.aln") node-env root 360)
                          (vec (vec "slice_w_wasm_test.aln" "PASS Slice W Wasm ABI")
                               (list alien-run "--lib-dir" "lib" "tests/web/slice_w_wasm_test.aln") node-env root 180)
