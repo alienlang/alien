@@ -314,7 +314,12 @@
       (list "bench/verify/lz4_checked/Lz4CheckedExtracted.lean")
       (list "lib/lz4_checked.aln" "bench/verify/lz4_checked/lz4_roots.txt")
       (list "bench/verify/lz4_checked/Lz4CheckedProof.lean")
-      "./bench/verify/lz4_checked/check-lz4-extraction.aln --update")))
+      "./bench/verify/lz4_checked/check-lz4-extraction.aln --update")
+    (script-entry "flac-checked" "bench/verify/flac_checked/check-flac-extraction.aln" (list "--check")
+      (list "bench/verify/flac_checked/FlacCheckedExtracted.lean")
+      (list "lib/flac_checked.aln" "bench/verify/flac_checked/flac_roots.txt")
+      (list "bench/verify/flac_checked/FlacCheckedProof.lean")
+      "./bench/verify/flac_checked/check-flac-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)

@@ -1,0 +1,492 @@
+;;; tests/flac_checked_test.aln -- RFC 9639 FLAC Lossless Audio Framing, Metadata Block Chain,
+;;; CRC-8 Frame-Sync Header Checked Codec, Canonical Silent Encoder, Dirty Meta Clearing,
+;;; 0xAA Canary, Zero-Alloc Reuse & Bidirectional lib/flac.aln + lib/flac_enc.aln Interop Tests
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import audio_pcm :as pcm)
+(import flac_crc :as fc)
+(import flac :as flac)
+(import flac_enc :as fe)
+(import flac_checked :as flc)
+
+;; Copy byte string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert byte string `s` into a `u8-vec`.
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Copy `src[soff..soff+n)` into `dst[doff..doff+n)`.
+(def- copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Extract `buf[off..off+n)` as a `str` for `lib/flac.aln` interop.
+(def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
+  (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n))
+
+;; Compare `buf[off..off+n)` against constant byte `v`.
+(def- all-byte-eq? ((buf &u8-vec) (off i64) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref buf (fx+ off i)) v)) nil)
+    (t (all-byte-eq? buf off (fx+ i 1) n v))))
+
+;; Compare all `n` slots of `i64-vec` `m` against constant `v`.
+(def- all-i64-eq? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref m i) v)) nil)
+    (t (all-i64-eq? m (fx+ i 1) n v))))
+
+;; Write big-endian u16 / u24 / u32 and little-endian u32 into `!u8-vec`.
+(def- set-be16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+
+(def- set-be24 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (set-be16 out p (fxshr v 8)) (fx+ p 2) (fxand v 255)))
+
+(def- set-be32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (set-be16 (set-be16 out p (fxshr v 16)) (fx+ p 2) (fxand v 65535)))
+
+(def- set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Verify CRC-8 and CRC-16 against `lib/flac_crc.aln` for every single byte 0..255.
+(def- check-crc-all-bytes ((tb8 i64-vec) (tb16 i64-vec) (b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* ((v (u8-vec-make 1 b))
+           (s (u8-slice-str v 0 1)))
+      (if (and (fx= (flc/flac-crc8 v 0 1) (fc/crc8-with tb8 s 0 1))
+               (fx= (flc/flac-crc16 v 0 1) (fc/crc16 tb16 s 0 1)))
+        (check-crc-all-bytes tb8 tb16 (fx+ b 1))
+        nil))))
+
+;; Build a minimal 42-byte `"fLaC"` + STREAMINFO stream (optional `is-last` flag on STREAMINFO).
+(def- mk-si-only ((is-last bool) (rate i64) (ch i64) (bps i64) (minb i64) (maxb i64)
+                  (minf i64) (maxf i64) (total i64)) -> u8-vec
+  (let* ((w (fxor (fxor (fxshl rate 12) (fxshl (fx- ch 1) 9))
+                  (fxor (fxshl (fx- bps 1) 4) (fxand (fxshr total 32) 15))))
+         ((b0 !u8-vec) (u8-vec-make 42 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 0 102) 1 76) 2 97) 3 67))
+         ((b2 !u8-vec) (set-be24 (u8-vec-set b1 4 (if is-last 128 0)) 5 34))
+         ((b3 !u8-vec) (set-be16 (set-be16 b2 8 minb) 10 maxb))
+         ((b4 !u8-vec) (set-be24 (set-be24 b3 12 minf) 15 maxf)))
+    (set-be32 (set-be32 b4 18 w) 22 (fxand total 4294967295))))
+
+;; Append one metadata block `(is-last, ty, payload)` after a non-LAST STREAMINFO.
+(def- mk-stream-with-block ((ty i64) (is-last bool) (payload &u8-vec)) -> u8-vec
+  (let* ((si (mk-si-only nil 44100 2 16 1152 4096 0 0 4096))
+         (plen (u8-vec-len payload))
+         ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ 46 plen) 0) 0 si 0 0 42))
+         ((out1 !u8-vec) (set-be24 (u8-vec-set out 42 (fxor (if is-last 128 0) ty)) 43 plen)))
+    (copy-bytes out1 46 payload 0 0 plen)))
+
+;; Append two metadata blocks `(ty1, p1)` then LAST `(ty2, p2)` after a non-LAST STREAMINFO.
+(def- mk-stream-with-two-blocks ((ty1 i64) (p1 &u8-vec) (ty2 i64) (p2 &u8-vec)) -> u8-vec
+  (let* ((si (mk-si-only nil 44100 2 16 1152 4096 0 0 4096))
+         (l1 (u8-vec-len p1))
+         (l2 (u8-vec-len p2))
+         (off2 (fx+ 46 l1))
+         ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ (fx+ 50 l1) l2) 0) 0 si 0 0 42))
+         ((o1 !u8-vec) (copy-bytes (set-be24 (u8-vec-set out 42 ty1) 43 l1) 46 p1 0 0 l1))
+         ((o2 !u8-vec) (set-be24 (u8-vec-set o1 off2 (fxor 128 ty2)) (fx+ off2 1) l2)))
+    (copy-bytes o2 (fx+ off2 4) p2 0 0 l2)))
+
+;; Append a valid CRC-8-checked frame header after a LAST STREAMINFO (`42 + hlen` bytes).
+(def- mk-stream-with-frame ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (extra &u8-vec) (corrupt-crc bool)) -> u8-vec
+  (let* ((si (mk-si-only t 44100 2 16 1152 4096 0 0 4096))
+         (elen (u8-vec-len extra))
+         (hlen (fx+ 5 elen))
+         ((out !u8-vec) (copy-bytes (u8-vec-make (fx+ 42 hlen) 0) 0 si 0 0 42))
+         ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out 42 b0) 43 b1) 44 b2) 45 b3))
+         ((o2 !u8-vec) (copy-bytes o1 46 extra 0 0 elen))
+         (c8 (flc/flac-crc8 o2 42 (fx+ 4 elen))))
+    (u8-vec-set o2 (fx+ 46 elen) (if corrupt-crc (fxxor c8 1) c8))))
+
+;; Verify short dirty `777` meta clearing for all lengths `0..9`.
+(def- check-short-meta-loop ((buf &u8-vec) (k i64)) -> bool
+  (if (fx>= k 10)
+    t
+    (let* (((m0 !i64-vec) (i64-vec-make k 777))
+           ((m1 !i64-vec) (flc/flac-validate-into buf 0 (u8-vec-len buf) 0 16 192000 8 65535 1000000 64 65536 m0))
+           ((p0 !i64-vec) (i64-vec-make k 777))
+           ((p1 !i64-vec) (flc/flac-parse-streaminfo-into buf 0 (u8-vec-len buf) 192000 8 65535 1000000 p0)))
+      (if (and (fx= (flc/flac-meta-rc m1) -1) (all-i64-eq? m1 0 k -1)
+               (fx= (flc/flac-meta-rc p1) -1) (all-i64-eq? p1 0 k -1))
+        (check-short-meta-loop buf (fx+ k 1))
+        nil))))
+
+;; 1. Test CRC-8, CRC-16, flags, magic, STREAMINFO parse, and `-1..-6` errors + dirty meta clearing.
+(def- test-crc-flags-and-errors-1-to-6 () -> bool
+  (let* ((tb8 (fc/crc8-table))
+         (tb16 (fc/crc16-table))
+         (msg (u8-str "123456789"))
+         (ok-si (mk-si-only t 48000 2 24 1152 4096 100 500 96000))
+         (bad-magic (u8-vec-set (copy-bytes (u8-vec-make 42 0) 0 ok-si 0 0 42) 0 70))
+         (bad-ty (u8-vec-set (copy-bytes (u8-vec-make 42 0) 0 ok-si 0 0 42) 4 129))
+         (bad-si-len (u8-vec-set (copy-bytes (u8-vec-make 42 0) 0 ok-si 0 0 42) 7 33))
+         (dup-si (mk-stream-with-block 0 t (u8-vec-make 34 0)))
+         (si-minb15 (mk-si-only t 44100 2 16 15 4096 0 0 100))
+         (si-maxltmin (mk-si-only t 44100 2 16 4096 1152 0 0 100))
+         (si-badf (mk-si-only t 44100 2 16 1152 4096 500 400 100))
+         (si-rate0 (mk-si-only t 0 2 16 1152 4096 0 0 100))
+         (si-bps3 (mk-si-only t 44100 2 3 1152 4096 0 0 100))
+         (blk-127 (mk-stream-with-block 127 t (u8-vec-make 4 0)))
+         (blk-res7 (mk-stream-with-block 7 t (u8-vec-make 4 0)))
+         (blk-nolast (mk-stream-with-block 1 nil (u8-vec-make 4 0)))
+         (blk-trunc (u8-vec-set (copy-bytes (u8-vec-make 50 0) 0 blk-res7 0 0 50) 45 99))
+         (blk-pad (mk-stream-with-block 1 t (u8-vec-make 8 0)))
+         (blk-pad-nz (mk-stream-with-block 1 t (u8-vec-set (u8-vec-make 8 0) 5 1)))
+         (blk-two-pad (mk-stream-with-two-blocks 1 (u8-vec-make 4 0) 1 (u8-vec-make 4 0)))
+         ((m-two-pad !i64-vec)
+          (flc/flac-validate-into blk-two-pad 0 (u8-vec-len blk-two-pad) 0
+                                  1152921504606846975 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+         ;; Dirty 10-slot meta cleared to -1 on error
+         ((dirty10 !i64-vec) (flc/flac-validate-into bad-magic 0 42 0 16 192000 8 65535 1000000 64 65536 (i64-vec-make 10 777)))
+         ((m-ok !i64-vec) (flc/flac-validate-into ok-si 0 42 0 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new))))
+    (and
+      ;; Exact CRC-8 / CRC-16 match against lib/flac_crc.aln
+      (check-crc-all-bytes tb8 tb16 0)
+      (fx= (flc/flac-crc8 msg 0 9) (fc/crc8-with tb8 "123456789" 0 9))
+      (fx= (flc/flac-crc16 msg 0 9) (fc/crc16 tb16 "123456789" 0 9))
+      (fx= (flc/flac-crc8 msg -1 1) -1) (fx= (flc/flac-crc8 msg 5 5) -1)
+      (fx= (flc/flac-crc16 msg -1 1) -1) (fx= (flc/flac-crc16 msg 5 5) -1)
+      ;; Flags
+      (flc/flac-flags-valid? 0) (flc/flac-flags-valid? 1) (flc/flac-flags-valid? 2)
+      (flc/flac-flags-valid? 29) (flc/flac-flags-valid? 30)
+      (not (flc/flac-flags-valid? -1)) (not (flc/flac-flags-valid? 32))
+      (not (flc/flac-flags-valid? 3)) (not (flc/flac-flags-valid? 31))
+      ;; Magic & short dirty meta clearing 0..9 + 10-slot stale clearing
+      (flc/flac-has-magic? ok-si 0 42) (not (flc/flac-has-magic? bad-magic 0 42))
+      (check-short-meta-loop ok-si 0)
+      (fx= (flc/flac-meta-rc dirty10) -2) (all-i64-eq? dirty10 1 9 -1)
+      ;; Valid STREAMINFO meta fields
+      (fx= (flc/flac-meta-rc m-ok) 42)
+      (fx= (i64-vec-ref m-ok 1) 48000) (fx= (i64-vec-ref m-ok 2) 2) (fx= (i64-vec-ref m-ok 3) 24)
+      (fx= (i64-vec-ref m-ok 4) 96000) (fx= (i64-vec-ref m-ok 5) 1152) (fx= (i64-vec-ref m-ok 6) 4096)
+      (fx= (i64-vec-ref m-ok 7) 1) (fx= (i64-vec-ref m-ok 8) 42) (fx= (i64-vec-ref m-ok 9) 1)
+      ;; -1 invalid args/bounds/flags/caps
+      (fx= (flc/flac-validate ok-si -1 42 0 16 192000 8 65535 1000000 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 43 0 16 192000 8 65535 1000000 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 3 16 192000 8 65535 1000000 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 0 0 192000 8 65535 1000000 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 0 8 65535 1000000 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 9 65535 1000000 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 15 1000000 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 -1 64 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 1000000 -1 65536) -1)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 1000000 64 -1) -1)
+      ;; -2 missing magic / < 42 B truncated
+      (fx= (flc/flac-validate bad-magic 0 42 0 16 192000 8 65535 1000000 64 65536) -2)
+      (fx= (flc/flac-validate ok-si 0 41 0 16 192000 8 65535 1000000 64 65536) -2)
+      ;; -3 first block != STREAMINFO, len != 34, duplicate STREAMINFO
+      (fx= (flc/flac-validate bad-ty 0 42 0 16 192000 8 65535 1000000 64 65536) -3)
+      (fx= (flc/flac-validate bad-si-len 0 42 0 16 192000 8 65535 1000000 64 65536) -3)
+      (fx= (flc/flac-validate dup-si 0 (u8-vec-len dup-si) 0 16 192000 8 65535 1000000 64 65536) -3)
+      ;; -4 invalid STREAMINFO fields & caps
+      (fx= (flc/flac-validate si-minb15 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+      (fx= (flc/flac-validate si-maxltmin 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+      (fx= (flc/flac-validate si-badf 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+      (fx= (flc/flac-validate si-rate0 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+      (fx= (flc/flac-validate si-bps3 0 42 0 16 192000 8 65535 1000000 64 65536) -4)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 44100 8 65535 1000000 64 65536) -4)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 1 65535 1000000 64 65536) -4)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 2048 1000000 64 65536) -4)
+      (fx= (flc/flac-validate ok-si 0 42 0 16 192000 8 65535 50000 64 65536) -4)
+      ;; -5 type 127, reserved > 6 without flag, truncated block, missing LAST
+      (fx= (flc/flac-validate blk-127 0 50 16 16 192000 8 65535 1000000 64 65536) -5)
+      (fx= (flc/flac-validate blk-res7 0 50 0 16 192000 8 65535 1000000 64 65536) -5)
+      (fx= (flc/flac-validate blk-res7 0 50 16 16 192000 8 65535 1000000 64 65536) 50)
+      (fx= (flc/flac-validate blk-nolast 0 50 0 16 192000 8 65535 1000000 64 65536) -5)
+      (fx= (flc/flac-validate blk-trunc 0 50 16 16 192000 8 65535 1000000 64 65536) -5)
+      (fx= (flc/flac-validate blk-pad-nz 0 54 0 16 192000 8 65535 1000000 64 65536) -5)
+      ;; Two PADDING blocks with MAX_FIXNUM (2^60 - 1) max-meta-blocks: flags_seen preserves PADDING bit (1|2=3)
+      (fx= (flc/flac-meta-rc m-two-pad) 58)
+      (fx= (i64-vec-ref m-two-pad 7) 3)
+      (fx= (i64-vec-ref m-two-pad 9) 3)
+      ;; -6 metadata block storm DoS
+      (fx= (flc/flac-validate blk-pad 0 54 0 1 192000 8 65535 1000000 64 65536) -6)
+      (fx= (flc/flac-validate blk-pad 0 54 0 2 192000 8 65535 1000000 64 65536) 54))))
+
+;; 2. Test metadata block validators `-7` (SEEKTABLE), `-8` (VORBIS_COMMENT), `-9` (PICTURE), `-11` (APP/CUESHEET/METADATA-ONLY).
+(def- test-metadata-blocks-7-8-9-11 () -> bool
+  (let* (;; SEEKTABLE: valid 3 entries (sample 0, sample 4096, placeholder)
+         ((st-ok0 !u8-vec) (u8-vec-make 54 0))
+         ((st-ok1 !u8-vec) (set-be16 st-ok0 16 4096))
+         ((st-ok2 !u8-vec) (set-be16 (set-be32 st-ok1 22 4096) 34 4096))
+         ((st-ok !u8-vec) (set-be32 (set-be32 st-ok2 36 4294967295) 40 4294967295))
+         (s-st-ok (mk-stream-with-block 3 t st-ok))
+         (s-st-badlen (mk-stream-with-block 3 t (u8-vec-make 17 0)))
+         (s-st-zero-fs (mk-stream-with-block 3 t (set-be16 (copy-bytes (u8-vec-make 18 0) 0 st-ok 0 0 18) 16 0)))
+         (s-st-nonmono (mk-stream-with-block 3 t (set-be32 (copy-bytes (u8-vec-make 36 0) 0 st-ok 0 0 36) 22 0)))
+         ((st-after-ph !u8-vec) (set-be16 (set-be32 (set-be32 (u8-vec-make 36 0) 0 4294967295) 4 4294967295) 34 1024))
+         (s-st-after-ph (mk-stream-with-block 3 t st-after-ph))
+         (s-st-dup (mk-stream-with-two-blocks 3 (copy-bytes (u8-vec-make 18 0) 0 st-ok 0 0 18)
+                                              3 (copy-bytes (u8-vec-make 18 0) 0 st-ok 0 0 18)))
+         ;; VORBIS_COMMENT: valid vendor="ref"(3B) + 1 comment "A=B"(3B) => 4+3+4+4+3 = 18 B
+         ((vc-ok0 !u8-vec) (set-le32 (set-le32 (set-le32 (u8-vec-make 18 65) 0 3) 7 1) 11 3))
+         (s-vc-ok (mk-stream-with-block 4 t vc-ok0))
+         (s-vc-dup (mk-stream-with-two-blocks 4 vc-ok0 4 vc-ok0))
+         (s-vc-trail (mk-stream-with-block 4 t (copy-bytes (u8-vec-make 19 0) 0 vc-ok0 0 0 18)))
+         (s-vc-trunc (mk-stream-with-block 4 t (u8-vec-make 7 0)))
+         (s-vc-bad-vlen (mk-stream-with-block 4 t (set-le32 (u8-vec-make 10 0) 0 99)))
+         (s-vc-bad-clen (mk-stream-with-block 4 t (set-le32 (copy-bytes (u8-vec-make 18 0) 0 vc-ok0 0 0 18) 11 99)))
+         ;; PICTURE: valid type=3, mime="image/png"(9B), desc=""(0B), 16B dims, data=4B => 4+4+9+4+0+16+4+4 = 45 B
+         ((pic-ok0 !u8-vec) (set-be32 (set-be32 (u8-vec-make 45 0) 0 3) 4 9))
+         ((pic-ok !u8-vec) (set-be32 pic-ok0 37 4))
+         (s-pic-ok (mk-stream-with-block 6 t pic-ok))
+         (s-pic-trail (mk-stream-with-block 6 t (copy-bytes (u8-vec-make 46 0) 0 pic-ok 0 0 45)))
+         (s-pic-badty (mk-stream-with-block 6 t (set-be32 (copy-bytes (u8-vec-make 45 0) 0 pic-ok 0 0 45) 0 21)))
+         (s-pic-trunc (mk-stream-with-block 6 t (u8-vec-make 31 0)))
+         (s-pic-baddata (mk-stream-with-block 6 t (set-be32 (copy-bytes (u8-vec-make 45 0) 0 pic-ok 0 0 45) 37 99)))
+         ;; APPLICATION & CUESHEET & FLAG-METADATA-ONLY (-11)
+         (s-app-ok (mk-stream-with-block 2 t (u8-vec-make 4 65)))
+         (s-app-bad (mk-stream-with-block 2 t (u8-vec-make 3 65)))
+         ((cue-ok-body !u8-vec) (u8-vec-set (u8-vec-make 432 0) 395 1))
+         (s-cue-ok (mk-stream-with-block 5 t cue-ok-body))
+         (s-cue-zero-trk (mk-stream-with-block 5 t (u8-vec-make 396 0)))
+         (s-cue-bad (mk-stream-with-block 5 t (u8-vec-make 395 0)))
+         ((cue-trk-trunc !u8-vec) (u8-vec-set (u8-vec-make 396 0) 395 1))
+         (s-cue-trk-bad (mk-stream-with-block 5 t cue-trk-trunc))
+         (with-frame (mk-stream-with-frame 255 248 192 24 (u8-vec-make 1 0) nil)))
+    (and
+      ;; -7 SEEKTABLE
+      (fx= (flc/flac-validate s-st-ok 0 (u8-vec-len s-st-ok) 0 16 192000 8 65535 1000000 64 65536) (u8-vec-len s-st-ok))
+      (fx= (flc/flac-validate s-st-dup 0 (u8-vec-len s-st-dup) 0 16 192000 8 65535 1000000 64 65536) -7)
+      (fx= (flc/flac-validate s-st-badlen 0 (u8-vec-len s-st-badlen) 0 16 192000 8 65535 1000000 64 65536) -7)
+      (fx= (flc/flac-validate s-st-zero-fs 0 (u8-vec-len s-st-zero-fs) 0 16 192000 8 65535 1000000 64 65536) -7)
+      (fx= (flc/flac-validate s-st-nonmono 0 (u8-vec-len s-st-nonmono) 0 16 192000 8 65535 1000000 64 65536) -7)
+      (fx= (flc/flac-validate s-st-after-ph 0 (u8-vec-len s-st-after-ph) 0 16 192000 8 65535 1000000 64 65536) -7)
+      ;; -8 VORBIS_COMMENT
+      (fx= (flc/flac-validate s-vc-ok 0 (u8-vec-len s-vc-ok) 0 16 192000 8 65535 1000000 64 65536) (u8-vec-len s-vc-ok))
+      (fx= (flc/flac-validate s-vc-dup 0 (u8-vec-len s-vc-dup) 0 16 192000 8 65535 1000000 64 65536) -8)
+      (fx= (flc/flac-validate s-vc-trail 0 (u8-vec-len s-vc-trail) 0 16 192000 8 65535 1000000 64 65536) -8)
+      (fx= (flc/flac-validate s-vc-ok 0 (u8-vec-len s-vc-ok) 4 16 192000 8 65535 1000000 64 65536) -8)
+      (fx= (flc/flac-validate s-vc-ok 0 (u8-vec-len s-vc-ok) 0 16 192000 8 65535 1000000 0 65536) -8)
+      (fx= (flc/flac-validate s-vc-trunc 0 (u8-vec-len s-vc-trunc) 0 16 192000 8 65535 1000000 64 65536) -8)
+      (fx= (flc/flac-validate s-vc-bad-vlen 0 (u8-vec-len s-vc-bad-vlen) 0 16 192000 8 65535 1000000 64 65536) -8)
+      (fx= (flc/flac-validate s-vc-bad-clen 0 (u8-vec-len s-vc-bad-clen) 0 16 192000 8 65535 1000000 64 65536) -8)
+      ;; -9 PICTURE
+      (fx= (flc/flac-validate s-pic-ok 0 (u8-vec-len s-pic-ok) 0 16 192000 8 65535 1000000 64 65536) (u8-vec-len s-pic-ok))
+      (fx= (flc/flac-validate s-pic-trail 0 (u8-vec-len s-pic-trail) 0 16 192000 8 65535 1000000 64 65536) -9)
+      (fx= (flc/flac-validate s-pic-ok 0 (u8-vec-len s-pic-ok) 8 16 192000 8 65535 1000000 64 65536) -9)
+      (fx= (flc/flac-validate s-pic-ok 0 (u8-vec-len s-pic-ok) 0 16 192000 8 65535 1000000 64 3) -9)
+      (fx= (flc/flac-validate s-pic-badty 0 (u8-vec-len s-pic-badty) 0 16 192000 8 65535 1000000 64 65536) -9)
+      (fx= (flc/flac-validate s-pic-trunc 0 (u8-vec-len s-pic-trunc) 0 16 192000 8 65535 1000000 64 65536) -9)
+      (fx= (flc/flac-validate s-pic-baddata 0 (u8-vec-len s-pic-baddata) 0 16 192000 8 65535 1000000 64 65536) -9)
+      ;; -11 APPLICATION / CUESHEET / FLAG-METADATA-ONLY
+      (fx= (flc/flac-validate s-app-ok 0 (u8-vec-len s-app-ok) 0 16 192000 8 65535 1000000 64 65536) (u8-vec-len s-app-ok))
+      (fx= (flc/flac-validate s-app-bad 0 (u8-vec-len s-app-bad) 0 16 192000 8 65535 1000000 64 65536) -11)
+      (fx= (flc/flac-validate s-cue-ok 0 (u8-vec-len s-cue-ok) 0 16 192000 8 65535 1000000 64 65536) (u8-vec-len s-cue-ok))
+      (fx= (flc/flac-validate s-cue-zero-trk 0 (u8-vec-len s-cue-zero-trk) 0 16 192000 8 65535 1000000 64 65536) -11)
+      (fx= (flc/flac-validate s-cue-bad 0 (u8-vec-len s-cue-bad) 0 16 192000 8 65535 1000000 64 65536) -11)
+      (fx= (flc/flac-validate s-cue-trk-bad 0 (u8-vec-len s-cue-trk-bad) 0 16 192000 8 65535 1000000 64 65536) -11)
+      (fx= (flc/flac-validate s-app-ok 0 (u8-vec-len s-app-ok) 2 16 192000 8 65535 1000000 64 65536) (u8-vec-len s-app-ok))
+      (flc/flac-valid? s-app-ok 0 (u8-vec-len s-app-ok) 2 16 192000 8 65535 1000000 64 65536)
+      (fx= (flc/flac-validate with-frame 0 (u8-vec-len with-frame) 2 16 192000 8 65535 1000000 64 65536) -11))))
+
+;; 3. Test first audio frame header validation & every `-10` failure mode (including CRC-8 mismatch).
+(def- test-first-frame-header-10 () -> bool
+  (let* ((si-only (mk-si-only t 44100 2 16 1152 4096 0 0 4096))
+         (num0 (u8-vec-make 1 0))
+         ;; Valid stereo 16-bit 44100Hz frame header: b2=0xC9 (bs=4096, rate=44100), b3=0x18 (ch=2, bps=16, res=0)
+         (f-ok (mk-stream-with-frame 255 248 201 24 num0 nil))
+         (f-bad-crc (mk-stream-with-frame 255 248 201 24 num0 t))
+         (f-bad-sync (mk-stream-with-frame 255 246 201 24 num0 nil))
+         (f-res-bs (mk-stream-with-frame 255 248 9 24 num0 nil))
+         (f-res-rt (mk-stream-with-frame 255 248 207 24 num0 nil))
+         (f-res-ch (mk-stream-with-frame 255 248 201 184 num0 nil))
+         (f-res-bp3 (mk-stream-with-frame 255 248 201 22 num0 nil))
+         ;; Valid stereo 32-bit PCM frame header (RFC 9639 Table 17 bp_code=7, b3=0x1E=30)
+         (f-bp7-32bit (mk-stream-with-frame 255 248 201 30 num0 nil))
+         (f-res-bit (mk-stream-with-frame 255 248 201 25 num0 nil))
+         (f-ch-mismatch (mk-stream-with-frame 255 248 201 8 num0 nil))
+         ;; Non-zero & illegal first frame numbers: 0x01, 0x80, 0xFF, overlong 0xC0 0x80, 7-byte
+         (f-num-nonzero (mk-stream-with-frame 255 248 201 24 (u8-vec-make 1 1) nil))
+         (f-utf8-cont (mk-stream-with-frame 255 248 201 24 (u8-vec-make 1 128) nil))
+         (f-utf8-ff (mk-stream-with-frame 255 248 201 24 (u8-vec-make 1 255) nil))
+         ((overlong !u8-vec) (u8-vec-set (u8-vec-make 2 128) 0 192))
+         (f-utf8-overlong (mk-stream-with-frame 255 248 201 24 overlong nil))
+         ((u7-nz !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 7 128) 0 254) 1 130))
+         (f-utf8-7var-nz (mk-stream-with-frame 255 249 201 24 u7-nz nil))
+         ;; Zero extended sample rates (rt-code 12/13/14 = 0 -> -10) vs valid rt-code 12 = 48 kHz
+         (f-rt12-zero (mk-stream-with-frame 255 248 204 24 (u8-vec-make 2 0) nil))
+         (f-rt13-zero (mk-stream-with-frame 255 248 205 24 (u8-vec-make 3 0) nil))
+         (f-rt14-zero (mk-stream-with-frame 255 248 206 24 (u8-vec-make 3 0) nil))
+         (f-rt12-ok (mk-stream-with-frame 255 248 204 24 (u8-vec-set (u8-vec-make 2 0) 1 48) nil))
+         ;; Frame block size > STREAMINFO.max_block_size (4096): bs-code 13 (8192) and bs-code 7 (4097 / 65536)
+         (f-bs-gt-max (mk-stream-with-frame 255 248 217 24 num0 nil))
+         ((ext-4097 !u8-vec) (set-be16 (u8-vec-make 3 0) 1 4096))
+         (f-bs7-4097 (mk-stream-with-frame 255 248 121 24 ext-4097 nil))
+         ((ext-4096 !u8-vec) (set-be16 (u8-vec-make 3 0) 1 4095))
+         (f-bs7-4096-ok (mk-stream-with-frame 255 248 121 24 ext-4096 nil))
+         ((ext-65536 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 3 0) 1 255) 2 255))
+         (f-bs-65536 (mk-stream-with-frame 255 248 121 24 ext-65536 nil)))
+    (and
+      ;; Missing frame rejected under FLAG-REQUIRE-FRAME (1)
+      (fx= (flc/flac-validate si-only 0 42 1 16 192000 8 65535 1000000 64 65536) -10)
+      ;; Valid frame headers accepted (including 32-bit bp_code=7, rt_code=12 non-zero, bs_code=7 == max_bs)
+      (fx= (flc/flac-validate f-ok 0 (u8-vec-len f-ok) 1 16 192000 8 65535 1000000 64 65536) (u8-vec-len f-ok))
+      (fx= (flc/flac-validate f-bp7-32bit 0 (u8-vec-len f-bp7-32bit) 1 16 192000 8 65535 1000000 64 65536)
+           (u8-vec-len f-bp7-32bit))
+      (fx= (flc/flac-validate f-rt12-ok 0 (u8-vec-len f-rt12-ok) 1 16 192000 8 65535 1000000 64 65536)
+           (u8-vec-len f-rt12-ok))
+      (fx= (flc/flac-validate f-bs7-4096-ok 0 (u8-vec-len f-bs7-4096-ok) 1 16 192000 8 65535 1000000 64 65536)
+           (u8-vec-len f-bs7-4096-ok))
+      ;; Truncated frame header (< 6 B)
+      (fx= (flc/flac-validate f-ok 0 47 1 16 192000 8 65535 1000000 64 65536) -10)
+      ;; Every -10 failure mode
+      (fx= (flc/flac-validate f-bad-crc 0 (u8-vec-len f-bad-crc) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-bad-sync 0 (u8-vec-len f-bad-sync) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-res-bs 0 (u8-vec-len f-res-bs) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-res-rt 0 (u8-vec-len f-res-rt) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-res-ch 0 (u8-vec-len f-res-ch) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-res-bp3 0 (u8-vec-len f-res-bp3) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-res-bit 0 (u8-vec-len f-res-bit) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-ch-mismatch 0 (u8-vec-len f-ch-mismatch) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-num-nonzero 0 (u8-vec-len f-num-nonzero) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-utf8-cont 0 (u8-vec-len f-utf8-cont) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-utf8-ff 0 (u8-vec-len f-utf8-ff) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-utf8-overlong 0 (u8-vec-len f-utf8-overlong) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-utf8-7var-nz 0 (u8-vec-len f-utf8-7var-nz) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-rt12-zero 0 (u8-vec-len f-rt12-zero) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-rt13-zero 0 (u8-vec-len f-rt13-zero) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-rt14-zero 0 (u8-vec-len f-rt14-zero) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-bs-gt-max 0 (u8-vec-len f-bs-gt-max) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-bs7-4097 0 (u8-vec-len f-bs7-4097) 1 16 192000 8 65535 1000000 64 65536) -10)
+      (fx= (flc/flac-validate f-bs-65536 0 (u8-vec-len f-bs-65536) 1 16 192000 8 65535 1000000 64 65536) -10))))
+
+;; Build deterministic non-silent stereo 16-bit PCM lanes for `lib/flac_enc.aln` interop.
+(def- mk-pcm-lanes ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    out
+    (let ((v (fx- (fxmod (fx* i 137) 4000) 2000)))
+      (mk-pcm-lanes (i64-vec-set out i v) (fx+ i 1) n))))
+
+;; 4. Test silent encoder (`-1`/`-12`, 0xAA non-zero-wp canary) & bidirectional `lib/flac.aln` + `lib/flac_enc.aln` interop.
+(def- test-encoder-canary-and-interop () -> bool
+  (let* (;; Forward interop #1: mono 16-bit 44100 Hz, 256 samples at non-zero wp=7 with 0xAA canary
+         (sz1 (flc/flac-encode-silent-size 44100 1 16 256))
+         ((c1 !u8-vec) (flc/flac-encode-silent-into 44100 1 16 256 (u8-vec-make (fx+ sz1 15) 170) 7))
+         ((m1 !i64-vec) (flc/flac-validate-into c1 7 (fx+ 7 sz1) 1 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+         (d1 (flac/flac-decode (u8-slice-str c1 7 sz1)))
+         ;; Forward interop #2: stereo 24-bit 48000 Hz, 512 samples
+         (sz2 (flc/flac-encode-silent-size 48000 2 24 512))
+         ((c2 !u8-vec) (flc/flac-encode-silent-into 48000 2 24 512 (u8-vec-make sz2 170) 0))
+         (d2 (flac/flac-decode (u8-slice-str c2 0 sz2)))
+         ;; Forward interop #3: 4ch 8-bit 16000 Hz, 192 samples
+         (sz3 (flc/flac-encode-silent-size 16000 4 8 192))
+         ((c3 !u8-vec) (flc/flac-encode-silent-into 16000 4 8 192 (u8-vec-make sz3 170) 0))
+         (d3 (flac/flac-decode (u8-slice-str c3 0 sz3)))
+         ;; Undersized dst (-12) & invalid args (-1) leave 0xAA dst completely untouched
+         ((small-dst !u8-vec) (flc/flac-encode-silent-into 44100 1 16 256 (u8-vec-make (fx- sz1 1) 170) 0))
+         ((badarg-dst !u8-vec) (flc/flac-encode-silent-into 0 1 16 256 (u8-vec-make 100 170) 0))
+         ;; Reverse interop #1: real 16-bit PCM -> lib/flac_enc.aln -> flac_checked PASS
+         (lanes (mk-pcm-lanes (i64-vec-make 2048 0) 0 2048))
+         (p-in (pcm/make-pcm 44100 2 16 (pcm/container-of 16) 1024 nil lanes (pcm/empty-f64) 0))
+         (enc-opts (fe/with-metadata (fe/with-blocksize (fe/enc-level 2) 512) 16 (list "ARTIST=Alien" "TITLE=Wave8N") 512))
+         (enc-res (fe/flac-encode-opts p-in enc-opts))
+         (enc-u8 (if (res/ok-p enc-res) (u8-str (res/ok-val enc-res)) (u8-vec-make 0 0)))
+         ((m-rev !i64-vec) (flc/flac-validate-into enc-u8 0 (u8-vec-len enc-u8) 1 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+         ;; Reverse interop #2: real 32-bit PCM (RFC 9639 bp_code=7) -> lib/flac_enc.aln -> flac_checked -> lib/flac.aln
+         (lanes32 (mk-pcm-lanes (i64-vec-make 512 0) 0 512))
+         (p32-in (pcm/make-pcm 48000 2 32 (pcm/container-of 32) 256 nil lanes32 (pcm/empty-f64) 0))
+         (enc32-res (fe/flac-encode-opts p32-in (fe/with-blocksize (fe/enc-level 1) 256)))
+         (enc32-str (if (res/ok-p enc32-res) (res/ok-val enc32-res) ""))
+         (enc32-u8 (u8-str enc32-str))
+         ((m-rev32 !i64-vec)
+          (flc/flac-validate-into enc32-u8 0 (u8-vec-len enc32-u8) 1 16 192000 8 65535 1000000 64 65536 (flc/flac-meta-new)))
+         (dec32-res (flac/flac-decode enc32-str)))
+    (and
+      ;; Encoder size & check codes (-1 and -12)
+      (fx= sz1 55) (fx= sz2 60) (fx= sz3 60)
+      (fx= (flc/flac-encode-silent-check 44100 1 16 256 (fx+ sz1 15) 7) sz1)
+      (fx= (flc/flac-encode-silent-check 44100 1 16 256 (fx- sz1 1) 0) -12)
+      (fx= (flc/flac-encode-silent-check 0 1 16 256 100 0) -1)
+      (fx= (flc/flac-encode-silent-check 44100 9 16 256 100 0) -1)
+      (fx= (flc/flac-encode-silent-check 44100 1 3 256 100 0) -1)
+      (fx= (flc/flac-encode-silent-check 44100 1 16 15 100 0) -1)
+      ;; 0xAA canary untouched around [7..7+sz1) and untouched on -12 / -1
+      (all-byte-eq? c1 0 0 7 170)
+      (all-byte-eq? c1 (fx+ 7 sz1) 0 8 170)
+      (all-byte-eq? small-dst 0 0 (fx- sz1 1) 170)
+      (all-byte-eq? badarg-dst 0 0 100 170)
+      ;; flac_checked validates our silent stream at wp=7
+      (fx= (flc/flac-meta-rc m1) 57)
+      (fx= (i64-vec-ref m1 1) 44100) (fx= (i64-vec-ref m1 2) 1) (fx= (i64-vec-ref m1 3) 16)
+      (fx= (i64-vec-ref m1 4) 256) (fx= (i64-vec-ref m1 8) 49) (fx= (i64-vec-ref m1 9) 257)
+      ;; Forward interop: lib/flac.aln decodes all 3 silent streams bit-exact to zero samples!
+      (res/ok-p d1)
+      (fx= (pcm/pcm-rate (res/ok-val d1)) 44100)
+      (fx= (pcm/pcm-channels (res/ok-val d1)) 1)
+      (fx= (pcm/pcm-bits (res/ok-val d1)) 16)
+      (fx= (pcm/pcm-frames (res/ok-val d1)) 256)
+      (all-i64-eq? (pcm/pcm-samples (res/ok-val d1)) 0 256 0)
+      (res/ok-p d2)
+      (fx= (pcm/pcm-rate (res/ok-val d2)) 48000)
+      (fx= (pcm/pcm-channels (res/ok-val d2)) 2)
+      (fx= (pcm/pcm-bits (res/ok-val d2)) 24)
+      (fx= (pcm/pcm-frames (res/ok-val d2)) 512)
+      (all-i64-eq? (pcm/pcm-samples (res/ok-val d2)) 0 1024 0)
+      (res/ok-p d3)
+      (fx= (pcm/pcm-rate (res/ok-val d3)) 16000)
+      (fx= (pcm/pcm-channels (res/ok-val d3)) 4)
+      (fx= (pcm/pcm-bits (res/ok-val d3)) 8)
+      (fx= (pcm/pcm-frames (res/ok-val d3)) 192)
+      (all-i64-eq? (pcm/pcm-samples (res/ok-val d3)) 0 768 0)
+      ;; Reverse interop: lib/flac_enc.aln output passes flac_checked with exact metadata!
+      (res/ok-p enc-res)
+      (fx> (flc/flac-meta-rc m-rev) 0)
+      (fx= (i64-vec-ref m-rev 1) 44100)
+      (fx= (i64-vec-ref m-rev 2) 2)
+      (fx= (i64-vec-ref m-rev 3) 16)
+      (fx= (i64-vec-ref m-rev 4) 1024)
+      (fx= (i64-vec-ref m-rev 7) 4)
+      (fx> (i64-vec-ref m-rev 8) 42)
+      (fx= (i64-vec-ref m-rev 9) 283)
+      ;; Reverse interop #2: 32-bit PCM (bp_code=7) round-trip lib/flac_enc.aln -> flac_checked -> lib/flac.aln!
+      (res/ok-p enc32-res)
+      (fx> (flc/flac-meta-rc m-rev32) 0)
+      (fx= (i64-vec-ref m-rev32 1) 48000)
+      (fx= (i64-vec-ref m-rev32 2) 2)
+      (fx= (i64-vec-ref m-rev32 3) 32)
+      (fx= (i64-vec-ref m-rev32 4) 256)
+      (res/ok-p dec32-res)
+      (fx= (pcm/pcm-bits (res/ok-val dec32-res)) 32)
+      (fx= (pcm/pcm-frames (res/ok-val dec32-res)) 256))))
+
+;; Spin zero-alloc silent encode + validate for `n` iterations reusing `buf` and `meta`.
+(def- spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* (((b1 !u8-vec) (flc/flac-encode-silent-into 44100 2 16 4096 buf 0))
+           ((m1 !i64-vec) (flc/flac-validate-into b1 0 58 1 16 192000 8 65535 1000000 64 65536 meta)))
+      (spin-zero-alloc (fx+ i 1) n b1 m1))))
+
+;; Zero-alloc GC-stats probe entrypoint (`n` iterations of FLAC encode + validate reuse).
+(def gc-probe ((n i64)) -> i64
+  (let* (((buf !u8-vec) (u8-vec-make 58 170))
+         ((meta !i64-vec) (flc/flac-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 n buf meta)))
+    (flc/flac-meta-rc m1)))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-crc-flags-and-errors-1-to-6)) (error "flac_checked_test: crc / flags / errors -1..-6 failed"))
+    ((not (test-metadata-blocks-7-8-9-11)) (error "flac_checked_test: metadata blocks -7/-8/-9/-11 failed"))
+    ((not (test-first-frame-header-10)) (error "flac_checked_test: first frame header -10 failed"))
+    ((not (test-encoder-canary-and-interop)) (error "flac_checked_test: encoder / canary / interop failed"))
+    ((not (fx= (gc-probe 500) 50)) (error "flac_checked_test: zero-alloc spin failed"))
+    (t "FLAC_CHECKED_OK ALL_TESTS_PASSED")))
