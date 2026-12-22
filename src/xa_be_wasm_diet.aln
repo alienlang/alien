@@ -1156,7 +1156,8 @@
              "(let ((alt_s i64 (tc-load old-alt-start)) (alt_e i64 (tc-load old-alt-end))) (if (and (!= alt_s 0) (!= alt_s os) (u> alt_e alt_s)) (if (and (!= ns 0) (u> (- alt_e alt_s) nsz)) (progn (sys-void munmap ns (- ne ns)) (set! ns alt_s) (set! ne alt_e) (tc-store nursery-start alt_s) (tc-store nursery-end alt_e) (tc-store nursery-size (- alt_e alt_s))) (sys-void munmap alt_s (- alt_e alt_s)))) (tc-store old-alt-start 0) (tc-store old-alt-end 0)) "))
          (sw1 (if uses-syms "(call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne os oe 1) " ""))
          (sa1 (if uses-arena "(call-void \"rt_w1s_sync_arenas\" tc ns)" "(progn)"))
-         (oom-m (if oom-surv-p "(if (and (> maj_req 0) (!= os 0) (== (tc-load remset-buf) 0)) (tc-store is-major 1)) " ""))
+         (oom-m (if oom-surv-p "(if (< (tc-load remset-cap) 0) (tc-store is-major 1)) " ""))
+         (rc (if oom-surv-p "(if (< (tc-load remset-cap) 0) (tc-store remset-cap 0)) " ""))
          (pj (if peak-p
                (cat "(let ((tl i64 " (if cmem-p "live_o" "(+ live_o (load i64 (i64->ptr (+ tc 69992)) 0))")
                     ") (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl))) ")
@@ -1169,9 +1170,8 @@
           "(call-void \"rt_gc_oom\") (ret))) (let* ((tmp ptr (alloca 8)) (to_slot i64 (ptr->i64 tmp)) (nsz_cur i64 (if (u> ne ns) (- ne ns) 0)) (osz_cur i64 (if (u> oe os) (- oe os) 0))) (store i64 tmp 0 new_old) (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne os oe to_slot 1 0) (let* ((final_to i64 (call \"rt_w1s_gc_scan_major_loop\" new_old (load i64 tmp 0) ns nsz_cur os osz_cur)) (live_o i64 (- final_to new_old)) (s_need i64 (shl live_o 1)) (s_cur i64 (if (u< nsz 65536) 65536 nsz))) "
           sw1
           "(if (u> oe os) (sys-void munmap os (- oe os))) (tc-store old-start new_old) (tc-store old-end (+ new_old new_sz)) (tc-store old-bump final_to) (while (and (u<= s_cur s_need) (u< s_cur 1073741824)) (set! s_cur (shl s_cur 1))) (tc-store semi-size s_cur) (tc-store gc-bytes-live live_o) "
-          pj
-          "(tc-store remset-count 0) (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1)) "
-          alt-swap
+          pj "(tc-store remset-count 0) " rc
+          "(tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1)) " alt-swap
           "(if (!= ns 0) (progn (hp-set ns) (hl-set ne) " sa1 ")) (call-void \"rt_w1s_old_trim\" new_old new_sz live_o extra_need (if (!= ns 0) (- ne ns) 0)))))")
         (cat
           "(let ((cr i64 (call \"rt_wasm_gc_compact\" ns ne cur_hp os oe ob (select (== maj_req 1) 0 maj_req)))) "
