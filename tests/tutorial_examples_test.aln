@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; tests/tutorial_examples_test.aln -- Executable CI gate for all 6 beginner tutorial lessons & 54 rendered views
-;;; Verifies every examples/tutorial/01..06*.aln lesson compiles & emits EXACT expected stdout lines in order under --strict-types,
+;;; tests/tutorial_examples_test.aln -- Executable CI gate for all 7 beginner tutorial lessons & 63 rendered views
+;;; Verifies every examples/tutorial/01..07*.aln lesson compiles & emits EXACT expected stdout lines in order under --strict-types,
 ;;; Lesson 1 runs directly under alien-run, Lesson 4 passes --caps none while Lesson 1's !io fails --caps none on stderr,
-;;; Lesson 6 passes --verify-native --caps none, and all 54 checked-in rendered views under docs/rendered/<lang>/examples/tutorial/
+;;; Lesson 6 passes --verify-native --caps none, and all 63 checked-in rendered views under docs/rendered/<lang>/examples/tutorial/
 ;;; are regular non-symlink files matching fresh live `build/alien-render` output byte-for-byte.
 
 (import sh)
@@ -127,12 +127,18 @@
          (ok6v (check-stdout-subs "Lesson 6 verify (--verify-native --caps none)"
                  (list alien "--verify-native" "--caps" "none" "--file" "examples/tutorial/06_prove_it.aln")
                  (list "[VERIFIED-NATIVE]" "contracts=3, specs=3")))
+         (ok7a (check-stdout-lines "Lesson 7 stock actors (07_actors.aln)"
+                 (list alien "--strict-types" "--file" "examples/tutorial/07_actors.aln" "--run" "main")
+                 (list "Actor ledger total: 4035" "0")))
+         (ok7b (check-stdout-lines "Lesson 7 ACR green actors (--acr 07_actors.aln)"
+                 (list alien "--acr" "--strict-types" "--file" "examples/tutorial/07_actors.aln" "--run" "main")
+                 (list "Actor ledger total: 4035" "0")))
          (langs (list (cons "py" ".py") (cons "js" ".js") (cons "ts" ".ts")
                       (cons "rust" ".rs") (cons "go" ".go") (cons "erlang" ".erl")
                       (cons "cpp" ".cpp") (cons "swift" ".swift") (cons "kotlin" ".kt")))
          (stems (list "01_hello_ledger" "02_data_and_match" "03_types_and_result"
-                      "04_effects_and_caps" "05_parallel_and_unique" "06_prove_it"))
+                      "04_effects_and_caps" "05_parallel_and_unique" "06_prove_it" "07_actors"))
          (ok7 (check-rendered-loop render langs stems)))
-    (if (and ok1a ok1b ok2 ok3 ok4 ok4b ok5 ok6 ok6v ok7)
-      (progn (print "[PASS] tutorial_examples_test: all 6 lessons (exact lines), --caps none, --verify-native, and 54/54 byte-exact rendered views verified") 0)
+    (if (and ok1a ok1b ok2 ok3 ok4 ok4b ok5 ok6 ok6v ok7a ok7b ok7)
+      (progn (print "[PASS] tutorial_examples_test: all 7 lessons (exact lines, incl. stock + --acr actors), --caps none, --verify-native, and 63/63 byte-exact rendered views verified") 0)
       (fail-msg "one or more tutorial checks failed"))))
