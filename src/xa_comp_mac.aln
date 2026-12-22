@@ -715,9 +715,9 @@
 (def- xa-builtin-info-t (name)
   (xa-bi-tbl name " trace-event:2:rt_otel_trace_event:rt_clo_otel_trace_event trace-attr:1:rt_otel_trace_attr:rt_clo_otel_trace_attr trace-link:3:rt_otel_trace_link:rt_clo_otel_trace_link "))
 
-;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, `future`, and `--otel`.
+;; Builtin table partition (`__*`): internal compiler runtime hooks for `recv-match`, `par-let`, `future`, `unwind-protect`, and `--otel`.
 (def- xa-builtin-info-under (name)
-  (xa-bi-tbl name " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future __xa_otel_span_enter:0:rt_otel_span_enter:rt_otel_span_enter __xa_otel_span_commit:4:rt_otel_span_commit:rt_otel_span_commit __xa_otel_ctx_enter:3:rt_otel_ctx_enter:rt_otel_ctx_enter __xa_otel_ctx_install_root:3:rt_otel_ctx_install_root:rt_otel_ctx_install_root __xa_otel_sync_op_enter:1:rt_otel_sync_op_enter:rt_otel_sync_op_enter "))
+  (xa-bi-tbl name " __xa_recv_stash_take:0:recv_stash_take __xa_recv_stash_put:1:recv_stash_put __xa_recv_deadline:1:recv_deadline __xa_recv_mbox_raw:1:recv_mbox_raw __xa_par_run:1:par_run __xa_par_vec:-1:vec __xa_par_ref:2:vec_ref __xa_future:1:future __xa_unwind_protect:2:rt_b_unwind_protect:rt_b_unwind_protect __xa_defer_new:0:rt_b_defer_new:rt_b_defer_new __xa_defer_push:2:rt_b_defer_push:rt_b_defer_push __xa_otel_span_enter:0:rt_otel_span_enter:rt_otel_span_enter __xa_otel_span_commit:4:rt_otel_span_commit:rt_otel_span_commit __xa_otel_ctx_enter:3:rt_otel_ctx_enter:rt_otel_ctx_enter __xa_otel_ctx_install_root:3:rt_otel_ctx_install_root:rt_otel_ctx_install_root __xa_otel_sync_op_enter:1:rt_otel_sync_op_enter:rt_otel_sync_op_enter "))
 
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 (def xa-builtin-info (name)
@@ -2019,7 +2019,7 @@
 
 ;; True for higher-order builtins that invoke user closures and can propagate a `return-val`.
 (def xa-mfl-ho-bi-p (hn)
-  (xa-set-has hn " funcall apply map-fold pmap pmap-vec pfold xa-try __xa_future __xa_par_run spawn "))
+  (xa-set-has hn " funcall apply map-fold pmap pmap-vec pfold xa-try __xa_future __xa_par_run __xa_unwind_protect __xa_defer_push spawn "))
 
 ;; True for known pure/runtime non-higher-order builtins that cannot execute `return-val` or user closures.
 (def- xa-mfl-safe-bi-p (hn)

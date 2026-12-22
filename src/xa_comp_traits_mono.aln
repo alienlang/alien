@@ -2299,7 +2299,7 @@
                ((quasiquote defmacro defvar setq while module import
                  defstruct struct data type export defun defun-local def def-
                  par-let match recv-match lambda mv-let bind call-c-fn
-                 future unquote unquote-splicing map with-arena return-val)
+                 future unwind-protect defer unquote unquote-splicing map with-arena return-val)
                 (xa-fe-scan-expr rem (xa-fe-scan-form hd (str hd) args nil nil flags)))
                (else
                 (let* ((raw (str hd)) (n (len raw)))
@@ -2325,9 +2325,13 @@
          (fn (if (pairp args) (xa-def-hdr-name (car args)) nil))
          (f0 (xa-fe-flag-set flags 4 (or isgen (equal hn "def") (equal hn "def-")))))
     (if (and (not (null fn)) (pairp (cdr args)) (xa-chk-param-list-p (nth 1 args)))
-      (let* ((_fnok (if (xa-chk-bad-bind-p (str fn) nil)
-                      (error (cat "Forbidden internal compiler op in user code: " (str fn)))
-                      t))
+      (let* ((_fnok (cond
+                      ((xa-chk-bad-bind-p (str fn) nil)
+                       (error (cat "Forbidden internal compiler op in user code: " (str fn))))
+                      ((let ((fl (string-downcase (str fn))))
+                         (or (equal fl "defer") (equal fl "unwind-protect")))
+                       (error (cat "Syntax error: cannot define function named special form " (str fn))))
+                      (t t)))
              (_hdok (if isgen (xa-chk-decl-loop (list (car args))) t))
              (_pok (xa-chk-typed-params (nth 1 args)))
              (rest (cdr (cdr args)))
@@ -2362,9 +2366,14 @@
          (xa-fe-scan-loop rem f2))))
     ((and istop (equal hn "defmacro"))
      (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
-       (let* ((_mok (if (and (symbolp (car args)) (xa-chk-bad-bind-p (str (car args)) nil))
-                      (error (cat "Forbidden internal compiler op in user code: " (str (car args))))
-                      t))
+       (let* ((_mok (cond
+                      ((and (symbolp (car args)) (xa-chk-bad-bind-p (str (car args)) nil))
+                       (error (cat "Forbidden internal compiler op in user code: " (str (car args)))))
+                      ((and (symbolp (car args))
+                            (let ((ml (string-downcase (str (car args)))))
+                              (or (equal ml "defer") (equal ml "unwind-protect"))))
+                       (error (cat "Cannot define defmacro with reserved name: " (string-downcase (str (car args))))))
+                      (t t)))
               (_pok (xa-chk-defmacro-params-bad (nth 1 args)))
               (f1 (xa-fe-flag-set flags 1 (and (equal (fxand flags 1) 0) (xa-nvl-has-vec (list (car args) (nth 1 args)))))))
          (xa-fe-scan-loop (xa-chk-push-exprs (cdr (cdr args)) nil rem) f1))
@@ -2464,6 +2473,8 @@
            (xa-fe-scan-loop (xa-chk-push-exprs (cdr args) nil rem) f2))
          (xa-fe-scan-loop (xa-chk-push-exprs args nil rem) f1))))
     ((or (equal hn "future")
+       (equal hn "unwind-protect")
+       (equal hn "defer")
        (equal hn "->>")
        (equal hn "unquote")
        (equal hn "unquote-splicing")
@@ -2534,7 +2545,7 @@
                  defstruct struct data type export defun defun-local def def-
                  trait impl
                  let par-let let* cond case match recv-match lambda mv-let bind call-c-fn
-                 future ->> unquote unquote-splicing map with-arena return-val)
+                 future unwind-protect defer ->> unquote unquote-splicing map with-arena return-val)
                 (xa-fe-scan-form hd (str hd) args istop rem flags))
                (else
                 (let* ((raw (str hd)) (n (len raw)))

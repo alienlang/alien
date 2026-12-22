@@ -76,7 +76,7 @@
     (list "if" "let" "par-let" "let*" "quote" "setq" "while" "lambda" "bind" "mv-let" "case" "cond" "defvar"
           "match" "recv-match" "if-some" "when-some" "if-match" "when-match"
           "def" "defun" "def-" "defun-local" "return-val" "progn" "and" "or" "with-arena"
-          "catch-return" "values" "future" "->>")))
+          "catch-return" "values" "future" "unwind-protect" "defer" "->>")))
 
 ;; Validates that every let/par-let/let* binding entry is a proper 2-element (lhs init) pair.
 (def xae-pv-shape-let-bnds (bnds hn)
@@ -198,6 +198,18 @@
      (if (> n 1) (xae-raise "return-val expects at most 1 arg") t))
     ((equal hn "future")
      (if (equal n 1) t (xae-raise "future expects 1 arg")))
+    ((equal hn "unwind-protect")
+     (cond
+       ((< n 2) (xae-raise "unwind-protect requires protected form and at least 1 cleanup expression"))
+       ((xae-up-has-bare-rv-loop (xae-up-rv-seed (cdr args) nil))
+        (xae-raise "return-val is not allowed to escape a defer/unwind-protect cleanup clause"))
+       (t t)))
+    ((equal hn "defer")
+     (cond
+       ((< n 1) (xae-raise "defer requires at least 1 cleanup expression"))
+       ((xae-up-has-bare-rv-loop (xae-up-rv-seed args nil))
+        (xae-raise "return-val is not allowed to escape a defer/unwind-protect cleanup clause"))
+       (t t)))
     ((equal hn "->>")
      (if (< n 1)
        (xae-raise "Syntax error: ->> requires at least 1 argument")
@@ -403,11 +415,19 @@
                       ": the __xat_ prefix is reserved for trait lowering"))
       t)))
 
+;; Rejects user function definitions (top-level or module-scope) named after `defer` or `unwind-protect`.
+(def- xae-pv-chk-def-special ((s str)) -> bool
+  (let ((low (string-downcase s)))
+    (if (or (equal low "defer") (equal low "unwind-protect"))
+      (xae-raise (cat "Syntax error: cannot define function named special form " s))
+      t)))
+
 ;; Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions;
 ;; a dotted parameter entry such as `(x i64 . 3)` gets the compiler frontend scan's improper-list diagnostic.
 (def xae-pv-def-form (args)
   (let* ((fn (if (pairp args) (xae-def-hdr-name (car args)) nil))
-         (_x (if (null fn) t (xae-pv-chk-xat-name (str fn)))))
+         (_x (if (null fn) t (xae-pv-chk-xat-name (str fn))))
+         (_sp (if (null fn) t (xae-pv-chk-def-special (str fn)))))
     (if (and (not (null fn)) (pairp (cdr args)) (xae-pv-param-list-p (nth 1 args)))
       (let* ((_f (if (xae-pv-bad-bind-p (str fn) nil) (xae-pv-forbid (str fn)) t))
              (_tp (if (pairp (car args)) (xae-pv-decl-list (cdr (car args))) t))
@@ -830,18 +850,25 @@
               (xae-pvi-list (cdr tl)))
             (xae-pvi-list tl)))
          ((equal hn "defmacro")
-          (let ((_n (if (and (pairp tl) (symbolp (car tl)) (xae-pv-bad-bind-p (str (car tl)) nil))
-                      (xae-pv-forbid (str (car tl)))
-                      t)))
+          (let ((_n (cond
+                      ((and (pairp tl) (symbolp (car tl)) (xae-pv-bad-bind-p (str (car tl)) nil))
+                       (xae-pv-forbid (str (car tl))))
+                      ((and (pairp tl) (symbolp (car tl))
+                            (let ((ml (string-downcase (str (car tl)))))
+                              (or (equal ml "defer") (equal ml "unwind-protect"))))
+                       (xae-raise (cat "Cannot define defmacro with reserved name: " (string-downcase (str (car tl))))))
+                      (t t))))
             (if (and (pairp tl) (pairp (cdr tl)))
               (let ((_p (xae-pvi-mac-params (cadr tl))))
                 (xae-pvi-list (cddr tl)))
               (xae-pvi-list (if (pairp tl) (cdr tl) tl)))))
          ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
           (let* ((fn (if (pairp tl) (xae-def-hdr-name (car tl)) nil))
-                 (_n (if (and (not (null fn)) (xae-pv-bad-bind-p (str fn) nil))
-                       (xae-pv-forbid (str fn))
-                       t))
+                 (_n (cond
+                       ((and (not (null fn)) (xae-pv-bad-bind-p (str fn) nil))
+                        (xae-pv-forbid (str fn)))
+                       ((not (null fn)) (xae-pv-chk-def-special (str fn)))
+                       (t t)))
                  (_tp (if (and (pairp tl) (pairp (car tl))) (xae-pv-decl-list (cdr (car tl))) t)))
             (if (and (pairp tl) (pairp (cdr tl)))
               (let ((_p (xae-pvi-def-params (cadr tl))))
@@ -929,7 +956,8 @@
       (equal hn "bidi-law") (equal hn "verify-theorem") (equal hn "requires")
       (equal hn "ensures") (equal hn "decreases") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
-      (equal hn "return-val") (equal hn "values") (equal hn "future") (equal hn "map")
+      (equal hn "return-val") (equal hn "values") (equal hn "future")
+      (equal hn "unwind-protect") (equal hn "defer") (equal hn "map")
       (equal hn "->>")
       (and (fx>= (len hn) 5) (equal (sub hn 0 5) "__xa_"))
       (and (fx>= (len hn) 6) (equal (sub hn 0 6) "__xam_"))

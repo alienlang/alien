@@ -1600,7 +1600,7 @@
     (let ((fname (cadr (car ir))) (xs0 (cdr ir)))
       (if (or (not (stringp fname)) (and (not (null skip-m)) (has skip-m fname))
               (xa-be-a64-str-pfx-p fname "__xa_") (xa-be-a64-str-pfx-p fname "__xat_")
-              (xa-set-has fname " _start main xa_init_program rt_gc_entry rt_call_clo rt_call_clo_vec rt_clone_thread rt_sb_longjmp rt_unwind_return rt_try_catch rt_b_xa_try rt_tail_guard "))
+              (xa-set-has fname " _start main xa_init_program rt_gc_entry rt_call_clo rt_call_clo_vec rt_clone_thread rt_sb_longjmp rt_unwind_return rt_try_catch rt_b_xa_try rt_b_unwind_protect rt_tail_guard "))
         nil
         (let* ((sc-p (and (pairp xs0) (equal (car xs0) '(ldr-x 16 28 504)) (pairp (cdr xs0)) (equal (cadr xs0) '(cmp-sp 31 16))
                           (pairp (cddr xs0)) (or (eq (car (nth 2 xs0)) 'bcond) (eq (car (nth 2 xs0)) 'bcond-far))
@@ -1736,7 +1736,7 @@
     (let* ((fn (car fns)) (nm (xa-be-a64-fn-lbl (xa-air-fn-name fn) fn-lbl-map)) (at (xa-air-fn-attrs fn))
            (ok (and (or (null sv-m) (has sv-m nm)) (not (xa-air-v-has-attr-p at "sv-nomv-a64")) (not (xa-air-v-has-attr-p at "sv-nomv"))
                     (not (xa-be-a64-str-pfx-p nm "rt_apply_")) (not (xa-be-a64-str-pfx-p nm "rt_call_"))
-                    (not (xa-be-a64-str-pfx-p nm "rt_try_")) (not (equal nm "rt_b_xa_try"))
+                    (not (xa-be-a64-str-pfx-p nm "rt_try_")) (not (equal nm "rt_b_xa_try")) (not (equal nm "rt_b_unwind_protect"))
                     (not (equal nm "rt_w2p_pool_reset_scratch")) (not (equal nm "rt_ffi_f64_dot_norm_ptr"))
                     (not (equal nm "rt_pal_f64_box2")))))
       (xa-be-a64-tag-rt-sv-nomv (cdr fns) fn-lbl-map sv-m

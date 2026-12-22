@@ -968,7 +968,8 @@
        (xa-uq-eval-ro-args args env dead uid kstk state)
        (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state)))
     ((and (equal hn "__xa_par_run") (xa-borp-shape-p args)) (xa-borp-eval args env dead uid kstk state))
-    ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
+    ((or (equal hn "__xa_par_run") (equal hn "__xa_future")
+         (equal hn "__xa_unwind_protect") (equal hn "__xa_defer_new") (equal hn "__xa_defer_push"))
      (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state))
     (t
      (let* ((is-bi (xa-bi-alias-p hn))

@@ -1863,7 +1863,7 @@
          (jit-p (if xaoa-p (xa-cli-xaoa-jit-p) t))
          (cm-p (and xaoa-p (not jit-p) (xa-cli-xaoa-climain-p)))
          (tramp-ir (if (and xaoa-p (not jit-p))
-                     (xa-be-a64-trampoline-ir-shaken-otel cm-p t t t nil t t nil t t t t otel-p)
+                     (xa-be-a64-trampoline-ir-shaken-otel cm-p t t t t nil t t nil t t t t otel-p)
                      (xa-be-a64-trampoline-ir-otel otel-p)))
          (rt-code (reverse (xa-air-rt-pal-concat-rev rt-irs (xa-rev-prepend tramp-ir nil))))
          (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) otel-p))
