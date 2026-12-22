@@ -1707,6 +1707,214 @@
          (match (cp/cp-solve f-unsat) ((cp/CpInvalid msg) (equal msg "invalid CP model")) (_ nil))
          (match (cp/cp-minimize f-p0oob 1) ((cp/CpInvalid msg) (equal msg "invalid CP model")) (_ nil)))))
 
+;; Targeted regression pins for the MOrd fast-path optimizations (cp-int-var-u2, add-linle-other, combined MVar2
+;; promotion mask, relax-p0-topo, disj-reg-solve-mord nd=0/1/2 + non-topo + unsat + multi-pass BF, cp-verify-mord-witness).
+(def- mord-opt-pins-ok () -> bool
+  (let* ((em (cp/cp-model (cp/cp-default-limits)))
+         (v01 (packed (list 0 1))) (v10 (packed (list 1 0))) (v12 (packed (list 1 2)))
+         (v20 (packed (list 2 0))) (v23 (packed (list 2 3))) (v03 (packed (list 0 3)))
+         (c1m1 (packed (list 1 -1))) (cm11 (packed (list -1 1))) (r11 (packed (list 1 1)))
+         ;; cp-int-var-u2: heterogeneous MVarU -> MVar2 boundary (hi=59 vs 60, le2 via d0<=1 or d1<=1, mlo>0).
+         (u59 (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var em 0 58) 0 58) 0 59))
+         (u60 (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var em 0 58) 0 58) 0 60))
+         (ul0 (cp/cp-int-var (cp/cp-int-var em 0 1) 0 5))
+         (ul1 (cp/cp-int-var (cp/cp-int-var em 0 5) 0 1))
+         (u-pos (cp/cp-int-var (cp/cp-int-var em 1 5) 1 6))
+         ;; Forged MVar2(MVarU) combined lo-mask guards in cp-add-cumulative (mlo!=0, lo1!=0, lo0!=0, mhi=60).
+         (u2 (c/MVarU (fxor 32768 (fxshl 5 7))))
+         (pk-ok (fxor (fxshl 3 49) (fxor (fxshl 18 35) (fxor (fxshl 3 28) (fxor (fxshl 5 21) (fxshl 5 7))))))
+         (f-mlo (c/MVar2 u2 (fxor pk-ok (fxshl 1 14))))
+         (f-lo1 (c/MVar2 u2 (fxor pk-ok 1)))
+         (f-lo0 (c/MVar2 (c/MVarU (fxor 32769 (fxshl 5 7))) pk-ok))
+         ;; add-linle-other: flipped [-1, 1] and positive rhs on MOrd, plus 8-var vmax>=7 cumulative fallback.
+         (b4 (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var em 0 6) 0 6) 0 6) 0 10))
+         (mo-d1 (cp/cp-add-cumulative b4 v01 (packed (list 2 3)) r11 1))
+         (mo-flip (cp/cp-add-linear-le mo-d1 v10 cm11 -2))
+         (mo-pos (cp/cp-add-linear-le mo-d1 v01 c1m1 1))
+         (mo-rhs64 (cp/cp-add-linear-le mo-d1 v01 c1m1 64))
+         (mo-rhs65 (cp/cp-add-linear-le mo-d1 v01 c1m1 65))
+         (mo-d2 (cp/cp-add-cumulative mo-d1 v23 (packed (list 2 2)) r11 1))
+         ;; Non-topological precedence chains on MOrd: nd=0, nd=1, nd=2 (both SAT and UNSAT).
+         (mo-nt2 (cp/cp-add-linear-le (cp/cp-add-linear-le (cp/cp-add-linear-le mo-d2 v12 c1m1 -1) v01 c1m1 -2) v20 c1m1 0))
+         (mo-nt1 (cp/cp-add-linear-le (cp/cp-add-linear-le mo-d1 v12 c1m1 -2) v01 c1m1 -3))
+         (mo-nt-unsat (cp/cp-add-linear-le (cp/cp-add-linear-le mo-d1 v12 c1m1 -4) v01 c1m1 -4))
+         ;; nd=0 MOrd (direct constructor with canonical header: nv=3, np=2, nd=0, ub=[6,6,6]).
+         (ub3 (fxor 6 (fxor (fxshl 6 8) (fxshl 6 16))))
+         (w1-n0 (fxshl (fxor 2 (fxshl 3 8)) 36))
+         (p0-t (fxor (fxor 0 (fxor (fxshl 1 3) (fxshl 2 6))) (fxshl (fxor 1 (fxor (fxshl 2 3) (fxshl 3 6))) 12)))
+         (p0-nt (fxor (fxor 1 (fxor (fxshl 2 3) (fxshl 3 6))) (fxshl (fxor 0 (fxor (fxshl 1 3) (fxshl 2 6))) 12)))
+         (p0-cyc (fxor (fxor 0 (fxor (fxshl 1 3) (fxshl 1 6))) (fxshl (fxor 1 (fxor (fxshl 0 3) (fxshl 1 6))) 12)))
+         (m-n0-t (c/MOrd ub3 p0-t w1-n0))
+         (m-n0-nt (c/MOrd ub3 p0-nt w1-n0))
+         (m-n0-cyc (c/MOrd ub3 p0-cyc w1-n0))
+         ;; nd=2 topological MOrd where EST-first orientation fails/exceeds lb and hits disj-mord-nd2-rest + UNSAT.
+         (mo-miss (cp/cp-add-linear-le (cp/cp-add-linear-le mo-d2 v03 c1m1 -5) v12 c1m1 -1))
+         (mo-unsat2 (cp/cp-add-linear-le (cp/cp-add-linear-le mo-d2 v01 c1m1 -6) v23 c1m1 -6))
+         ;; nd=2 topological MOrd with e3 != e2 forcing multi-pass disj-reg-bf inside disj-reg-solve-mord.
+         (b5 (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var em 0 12) 0 12) 0 12) 0 12) 0 12))
+         (mo-bf (cp/cp-add-linear-le
+                  (cp/cp-add-linear-le
+                    (cp/cp-add-cumulative
+                      (cp/cp-add-cumulative b5 (packed (list 0 2)) (packed (list 3 3)) r11 1)
+                      (packed (list 1 3)) (packed (list 3 3)) r11 1)
+                    (packed (list 2 1)) c1m1 -2)
+                  (packed (list 3 0)) c1m1 -2))
+         ;; 8-var model triggering vmax >= 7 fallback in cp-add-cumulative.
+         (b8 (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var
+               (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var em 0 5) 0 5) 0 5) 0 5)
+               0 5) 0 5) 0 5) 0 6))
+         (m8c (cp/cp-add-cumulative b8 (packed (list 6 7)) (packed (list 2 2)) r11 1)))
+    (and
+      ;; cp-int-var-u2 & combined promotion mask parity.
+      (mord? (cp/cp-add-cumulative u59 v01 (packed (list 2 2)) r11 1))
+      (not (mord? (cp/cp-add-cumulative u60 v01 (packed (list 2 2)) r11 1)))
+      (mord? (cp/cp-add-cumulative ul0 v01 (packed (list 1 1)) r11 1))
+      (mord? (cp/cp-add-cumulative ul1 v01 (packed (list 1 1)) r11 1))
+      (c/mord-ok? (fxor 1 (fxshl 5 8)) 0 (fxor (fxor 0 (fxor (fxshl 1 3) (fxor (fxshl 1 6) (fxshl 1 12))))
+                                           (fxor 1099511627776 (fxor (fxshl 2 44) 281474976710656))))
+      (equal (cp/cp-minimize (cp/cp-add-cumulative u-pos v01 (packed (list 2 2)) r11 1) 1)
+             (cp/cp-minimize (c/mord->mbin2 (cp/cp-add-cumulative u-pos v01 (packed (list 2 2)) r11 1)) 1))
+      (not (mord? (cp/cp-add-cumulative f-mlo v01 (packed (list 2 2)) r11 1)))
+      (not (mord? (cp/cp-add-cumulative f-lo1 v01 (packed (list 2 2)) r11 1)))
+      (not (mord? (cp/cp-add-cumulative f-lo0 v01 (packed (list 2 2)) r11 1)))
+      ;; Flipped [-1, 1] and positive rhs lin-le parity.
+      (mord? mo-flip) (not (mord? mo-pos)) (not (mord? mo-rhs64)) (not (mord? mo-rhs65))
+      (equal (cp/cp-minimize mo-flip 0) (cp/cp-minimize (c/mord->mbin2 mo-flip) 0))
+      (equal (cp/cp-minimize mo-pos 1) (cp/cp-minimize (c/mord->mbin2 mo-pos) 1))
+      (equal (cp/cp-minimize mo-rhs64 1) (cp/cp-minimize (c/mord->mbin2 mo-rhs64) 1))
+      (equal (cp/cp-minimize mo-rhs65 1) (cp/cp-minimize (c/mord->mbin2 mo-rhs65) 1))
+      ;; nd=0, nd=1, nd=2 non-topo / cycle / rest / multi-pass BF exact parity with mord->mbin2.
+      (equal (cp/cp-minimize m-n0-t 2) (cp/cp-minimize (c/mord->mbin2 m-n0-t) 2))
+      (equal (cp/cp-minimize m-n0-nt 2) (cp/cp-minimize (c/mord->mbin2 m-n0-nt) 2))
+      (equal (cp/cp-minimize m-n0-cyc 2) (cp/cp-minimize (c/mord->mbin2 m-n0-cyc) 2))
+      (equal (cp/cp-minimize mo-nt1 2) (cp/cp-minimize (c/mord->mbin2 mo-nt1) 2))
+      (equal (cp/cp-minimize mo-nt2 3) (cp/cp-minimize (c/mord->mbin2 mo-nt2) 3))
+      (equal (cp/cp-minimize mo-nt-unsat 2) (cp/cp-minimize (c/mord->mbin2 mo-nt-unsat) 2))
+      (equal (cp/cp-minimize mo-miss 3) (cp/cp-minimize (c/mord->mbin2 mo-miss) 3))
+      (equal (cp/cp-minimize mo-unsat2 3) (cp/cp-minimize (c/mord->mbin2 mo-unsat2) 3))
+      (equal (cp/cp-minimize mo-bf 0) (cp/cp-minimize (c/mord->mbin2 mo-bf) 0))
+      ;; Direct disj-reg-solve-mord & cp-verify-mord-witness edge pins.
+      (fx= (p/disj-reg-solve-mord ub3 p0-t w1-n0 -1 3) -2)
+      (fx= (p/disj-reg-solve-mord ub3 p0-t w1-n0 3 3) -2)
+      (fx= (p/disj-reg-solve-mord ub3 p0-cyc w1-n0 2 3) -1)
+      (fx= (p/disj-reg-solve-mord (fxor 2 (fxshl 2 8)) (fxor (fxshl 1 3) (fxshl 3 6))
+             (fxshl (fxor 1 (fxshl 2 8)) 36) 1 2) -1)
+      (fx>= (p/disj-reg-solve-mord ub3 p0-nt w1-n0 2 3) 0)
+      (verify/cp-verify-mord-witness ub3 p0-t w1-n0 (fxor (fxshl 2 8) (fxshl 5 16)) 3)
+      (not (verify/cp-verify-mord-witness ub3 p0-t w1-n0 (fxor (fxshl 2 8) (fxshl 4 16)) 3))
+      (not (verify/cp-verify-mord-witness ub3 p0-t w1-n0 (fxor (fxshl 2 8) (fxor (fxshl 5 16) (fxshl 1 24))) 3))
+      (not (verify/cp-verify-mord-witness ub3 p0-t w1-n0 (fxor (fxshl 2 8) (fxshl 7 16)) 3))
+      ;; pk8-p0-ok? exact y==n (sy==n8) boundary with np=1, off=0, pk=0 and cp-verify-model-pk8 nv!=n boundary.
+      (not (verify/cp-verify-mord-witness ub3 (fxshl 3 3) (fxshl (fxor 1 (fxshl 3 8)) 36) 0 3))
+      (fx= (verify/cp-verify-model-pk8
+             (c/MOrd (fxor 5 (fxshl 5 8)) (fxshl 1 3) (fxshl (fxor 1 (fxshl 2 8)) 36))
+             0 (fxor (fxshl 3 16) 3)) 0)
+      ;; 8-var vmax >= 7 fallback parity.
+      (not (mord? m8c))
+      (match (cp/cp-minimize m8c 7) ((cp/CpOptimal v xs) (and (fx= v 0) (cp/cp-verify-solution m8c xs))) (_ nil)))))
+
+;; Round-2 auditor regression pins: GPT M1 (exported scalar MOrd arity mismatch), Neon M1/Opus M1/GPT M2 (nd=0/1
+;; forged tail guards across mord-hdr-ok?/cp-add-linear-le/add-linle-other/cp-minimize), Opus M2/GPT M2 (combined
+;; lo/mlo mask bit 6, fxor vs fxxor, mhi=60), Opus M3 (nd=2 EST-first witness parity), and Opus L1 (nmlo in u2).
+(def- mord-r2-pins-ok () -> bool
+  (let* ((em (cp/cp-model (cp/cp-default-limits)))
+         (v01 (packed (list 0 1))) (v10 (packed (list 1 0))) (v12 (packed (list 1 2)))
+         (c1m1 (packed (list 1 -1))) (cm11 (packed (list -1 1))) (d22 (packed (list 2 2))) (r11 (packed (list 1 1)))
+         (ub2 (fxor 5 (fxshl 5 8))) (p0-ok (fxor 0 (fxor (fxshl 1 3) (fxshl 2 6))))
+         (w1-p1 (fxshl 513 36)) (pk2 (fxshl 2 8)) (vn2 (fxor (fxshl 2 16) 2))
+         (dj-ok (fxor 0 (fxor (fxshl 1 3) (fxor (fxshl 2 6) (fxshl 2 12)))))
+         (w1-d1 (fxor dj-ok (fxshl 528 36)))
+         (f-dj0lo (c/MOrd ub2 p0-ok (fxor w1-p1 1)))
+         (f-djhi (c/MOrd ub2 0 (fxor w1-d1 (fxshl 1 18))))
+         (b-dj0-1 (cp/cp-add-linear-le f-dj0lo v01 c1m1 -1))
+         (b-dj0-f (cp/cp-add-linear-le f-dj0lo v10 cm11 -1))
+         (b-djh-f (cp/cp-add-linear-le f-djhi v10 cm11 -1))
+         (ub3 (fxor 6 (fxor (fxshl 6 8) (fxshl 6 16))))
+         (p0-t (fxor (fxor 0 (fxor (fxshl 1 3) (fxshl 2 6))) (fxshl (fxor 1 (fxor (fxshl 2 3) (fxshl 3 6))) 12)))
+         (w1-n0 (fxshl (fxor 2 (fxshl 3 8)) 36))
+         (f-nd0-3v (c/MOrd ub3 p0-t (fxor w1-n0 1)))
+         ;; Opus M2 + GPT M2: combined lo/mlo mask bit 6, fxor vs fxxor, and mhi=60.
+         (u2 (c/MVarU (fxor 32768 (fxshl 5 7))))
+         (pk-ok (fxor (fxshl 3 49) (fxor (fxshl 18 35) (fxor (fxshl 3 28) (fxor (fxshl 5 21) (fxshl 5 7))))))
+         (f-lo1-64 (c/MVar2 u2 (fxor pk-ok 64)))
+         (f-mlo-64 (c/MVar2 u2 (fxor pk-ok (fxshl 64 14))))
+         (f-lo0-64 (c/MVar2 (c/MVarU (fxor 32768 (fxor (fxshl 5 7) 64))) pk-ok))
+         (f-lo-both1 (c/MVar2 (c/MVarU (fxor 32769 (fxshl 5 7))) (fxor pk-ok 1)))
+         (f-mhi-60 (c/MVar2 u2 (fxor (fxshl 3 49) (fxor (fxshl 18 35) (fxor (fxshl 3 28) (fxor (fxshl 60 21) (fxshl 5 7)))))))
+         ;; Opus M3: nd=2 EST-first witness parity models (exact seed + EST-tie models).
+         (m-est1 (c/MOrd 56289336091 0 90165389853140))
+         (b3 (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var em 0 8) 0 8) 0 9))
+         (m-tie1 (cp/cp-add-cumulative (cp/cp-add-cumulative b3 v01 (packed (list 3 2)) r11 1) v12 (packed (list 2 4)) r11 1))
+         (m-tie2 (cp/cp-add-linear-le
+                   (cp/cp-add-cumulative (cp/cp-add-cumulative b3 v12 (packed (list 4 1)) r11 1) v01 (packed (list 2 5)) r11 1)
+                   (packed (list 0 2)) c1m1 -1)))
+    (and
+      ;; GPT M1: exported disj-reg-solve-mord & cp-verify-mord-witness reject n != nv and out-of-range n.
+      (fx= (p/disj-reg-solve-mord ub2 p0-ok w1-p1 0 3) -2)
+      (fx= (p/disj-reg-solve-mord ub3 p0-t w1-n0 1 2) -2)
+      (fx= (p/disj-reg-solve-mord ub2 p0-ok (fxor w1-p1 (fxshl 8 44)) 0 2) -2)
+      (not (verify/cp-verify-mord-witness ub2 p0-ok w1-p1 pk2 3))
+      (not (verify/cp-verify-mord-witness ub3 p0-t w1-n0 (fxor (fxshl 2 8) (fxshl 5 16)) 2))
+      (not (verify/cp-verify-mord-witness ub2 p0-ok w1-p1 0 0))
+      (not (verify/cp-verify-mord-witness ub2 p0-ok w1-p1 0 8))
+      (not (verify/cp-verify-mord-witness 0 0 0 0 0))
+      (not (verify/cp-verify-mord-witness 0 0 (fxshl 8 44) 0 8))
+      ;; Neon M1 + Opus M1 + GPT M2: nd=0/1 forged tail guards.
+      (not (c/mord-hdr-ok? ub2 p0-ok (fxor w1-p1 1)))
+      (fx= (verify/cp-verify-model-pk8 f-dj0lo pk2 vn2) 0)
+      (cp-err? b-dj0-1) (not (mord? b-dj0-1))
+      (cp-err? b-dj0-f) (not (mord? b-dj0-f))
+      (cp-err? b-djh-f) (not (mord? b-djh-f))
+      (match (cp/cp-minimize f-nd0-3v 2) ((cp/CpInvalid msg) (equal msg "invalid CP model")) (_ nil))
+      ;; Opus M2 + GPT M2: combined lo/mlo mask bit 6, fxor vs fxxor, and mhi=60.
+      (not (mord? (cp/cp-add-cumulative f-lo1-64 v01 d22 r11 1)))
+      (not (mord? (cp/cp-add-cumulative f-mlo-64 v01 d22 r11 1)))
+      (not (mord? (cp/cp-add-cumulative f-lo0-64 v01 d22 r11 1)))
+      (not (mord? (cp/cp-add-cumulative f-lo-both1 v01 d22 r11 1)))
+      (not (mord? (cp/cp-add-cumulative f-mhi-60 v01 d22 r11 1)))
+      ;; Opus M3: nd=2 EST-first & tie exact witness parity with mord->mbin2.
+      (mord? m-est1) (equal (cp/cp-minimize m-est1 1) (cp/cp-minimize (c/mord->mbin2 m-est1) 1))
+      (mord? m-tie1) (equal (cp/cp-minimize m-tie1 1) (cp/cp-minimize (c/mord->mbin2 m-tie1) 1))
+      (mord? m-tie2) (equal (cp/cp-minimize m-tie2 2) (cp/cp-minimize (c/mord->mbin2 m-tie2) 2))
+      ;; Opus L1: nmlo min computation in cp-int-var-u2.
+      (fx= (c/cp-model-min-lo (cp/cp-int-var (cp/cp-int-var em 2 5) 1 6)) 1))))
+
+;; Helper for Opus R2 M1: pin lo0, lo1, and forged mlo bit positions 1..5 in cp-add-cumulative.
+(def- mord-r3-lo-bit-ok ((lo i64)) -> bool
+  (let* ((em (cp/cp-model (cp/cp-default-limits)))
+         (v01 (packed (list 0 1))) (d22 (packed (list 2 2))) (r11 (packed (list 1 1)))
+         (ma (cp/cp-add-cumulative (cp/cp-int-var (cp/cp-int-var em lo 40) 0 40) v01 d22 r11 1))
+         (mb (cp/cp-add-cumulative (cp/cp-int-var (cp/cp-int-var em 0 40) lo 40) v01 d22 r11 1))
+         (u2 (c/MVarU (fxor 32768 (fxshl 5 7))))
+         (pk-ok (fxor (fxshl 3 49) (fxor (fxshl 18 35) (fxor (fxshl 3 28) (fxor (fxshl 5 21) (fxshl 5 7))))))
+         (f-mlo (c/MVar2 u2 (fxor pk-ok (fxshl lo 14)))))
+    (and (not (mord? ma)) (not (mord? mb))
+         (not (mord? (cp/cp-add-cumulative f-mlo v01 d22 r11 1)))
+         (match (cp/cp-minimize ma 0) ((cp/CpOptimal v xs) (and (fx= v lo) (cp/cp-verify-solution ma xs))) (_ nil))
+         (match (cp/cp-minimize mb 1) ((cp/CpOptimal v xs) (and (fx= v lo) (cp/cp-verify-solution mb xs))) (_ nil)))))
+
+;; Round-3 test-only auditor pins: GPT R2 M1 (n < nv unmasked verifier arity), Opus R2 M1 (combined lo0/lo1/mlo bits 1..5),
+;; Opus R2 M2 (nd=2 da0/da1 witness parity), Opus R2 L1 (nmhi in cp-int-var-u2), Opus R2 L2 (&15 vs &7 arity mask).
+(def- mord-r3-pins-ok () -> bool
+  (let* ((em (cp/cp-model (cp/cp-default-limits)))
+         (ub2 (fxor 5 (fxshl 5 8))) (ub3 (fxor 6 (fxor (fxshl 6 8) (fxshl 6 16))))
+         (p0-ok (fxor 0 (fxor (fxshl 1 3) (fxshl 2 6))))
+         (pk2 (fxshl 2 8)) (vn2 (fxor (fxshl 2 16) 2))
+         (m-da1 (c/MOrd 3876904 0 54997308412104)))
+    (and
+      ;; GPT R2 M1: n < nv unmasked verifier arity pin (kills fx= n nv -> fx<= n nv).
+      (not (verify/cp-verify-mord-witness ub3 p0-ok (fxshl 769 36) pk2 2))
+      (fx= (verify/cp-verify-model-pk8 (c/MOrd ub3 p0-ok (fxshl 769 36)) pk2 vn2) 0)
+      ;; Opus R2 M1: combined lo0/lo1/mlo mask bits 1..5 (2, 4, 8, 16, 32).
+      (mord-r3-lo-bit-ok 2) (mord-r3-lo-bit-ok 4) (mord-r3-lo-bit-ok 8)
+      (mord-r3-lo-bit-ok 16) (mord-r3-lo-bit-ok 32)
+      ;; Opus R2 M2: nd=2 EST-first da0/da1 witness parity.
+      (mord? m-da1) (equal (cp/cp-minimize m-da1 2) (cp/cp-minimize (c/mord->mbin2 m-da1) 2))
+      ;; Opus R2 L1: nmhi in cp-int-var-u2.
+      (fx= (c/cp-model-max-hi (cp/cp-int-var (cp/cp-int-var em 0 5) 0 9)) 9)
+      ;; Opus R2 L2: &15 vs &7 arity mask in cp-verify-mord-witness (nv=10 -> 10&7 == 2).
+      (not (verify/cp-verify-mord-witness ub2 p0-ok (fxshl (fxor 1 (fxshl 10 8)) 36) pk2 2)))))
+
 ;; No try/catch hides an exception: any unintended raise terminates the test process.
 (def main () -> str
   (if (not (r3-mutant-pins-test)) "CP_EDGE_FAIL r3 mutant pins"
@@ -1743,6 +1951,7 @@
         ((not (and (linear-pins-ok) (cumul-pins-ok) (cumul-code-pins-ok)
                    (verify-pins-ok) (seal-pins-ok)))
          "CP_EDGE_FAIL boundary-pins")
-        ((not (and (mord-fastpath-pins-ok) (mord-forged-pins-ok)))
+        ((not (and (mord-fastpath-pins-ok) (mord-forged-pins-ok) (mord-opt-pins-ok)
+                   (mord-r2-pins-ok) (mord-r3-pins-ok)))
          "CP_EDGE_FAIL mord-fastpath/forged")
-        (t "CP_EDGE_OK trials=50000 checks=27 matching=256")))))
+        (t "CP_EDGE_OK trials=50000 checks=30 matching=256")))))
