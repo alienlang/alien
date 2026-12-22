@@ -10,7 +10,8 @@
           ptx-mod-list ptx-op-parts-ok-p ptx-floor-err ptx-op-count ptx-min-ops
           record-reg-decl lookup-reg-ty reg-ty-bits reg-int-bits-ok-p bracket-reg-ok-p
           tcgen05-ops-err mov-b-width-err red-atom-vec-ops-err cp-async-imm-err
-          mma-sp-sel-err cvt-ops-err v8-ops-err dp4a-ops-ok-p warp-mask-ok-p extra-ops-err)
+          mma-sp-sel-err cvt-ops-err v8-ops-err st-async-ops-err dp4a-ops-ok-p warp-mask-ok-p
+          extra-ops-err)
 
   ;; Advances i by step (+1 or -1) past ASCII whitespace (space, tab, LF, CR).
   (def- skip-ws ((s str) (i i64) (lim i64) (step i64)) -> i64
@@ -299,45 +300,79 @@
         (and (str-in-p m allowed) (not (has seen m)) (mods-subset-uniq-p (cdr xs) allowed (put seen m t))))))
   ;; Returns t iff rank token rk is 3d, 4d, or 5d (required for TMA im2col/im2col_no_offs).
   (def- tma-im2col-rank-p ((rk str)) -> bool (str-in-p rk '("3d" "4d" "5d")))
-  ;; Returns t iff mods is an exact positional Hopper/Blackwell TMA cp[.reduce].async.bulk instruction.
+  ;; Checks optional TMA mode (omitted=tile, tile, or im2-mode on 3d..5d), comp, & tail hints.
+  (def- tma-mode-tail-ok-p ((rest (list str)) (rk str) (im2-mode str)
+                            (comp str) (tail-ok (list str))) -> bool
+    (cond
+      ((null rest) nil)
+      ((equal (car rest) comp) (mods-subset-uniq-p (cdr rest) tail-ok (map)))
+      ((and (not (null (cdr rest)))
+            (or (equal (car rest) "tile")
+                (and (equal (car rest) im2-mode) (tma-im2col-rank-p rk)))
+            (equal (nth 1 rest) comp))
+       (mods-subset-uniq-p (cdr (cdr rest)) tail-ok (map)))
+      (t nil)))
+  ;; Returns t iff mods is an exact positional Hopper/Blackwell TMA cp[.reduce].async.bulk op
+  ;; (optional .tile; load-only lead or tail .cta_group::1/::2, never both groups).
   (def cp-bulk-modeled-p ((mods (list str))) -> bool
     (let ((n (length mods)))
       (cond
         ((or (equal mods '("async" "bulk" "commit_group"))
              (equal mods '("async" "bulk" "wait_group"))
              (equal mods '("async" "bulk" "wait_group" "read"))) t)
-        ((and (fx>= n 8) (equal (nth 0 mods) "async") (equal (nth 1 mods) "bulk")
+        ((and (fx>= n 6) (equal (nth 0 mods) "async") (equal (nth 1 mods) "bulk")
               (equal (nth 2 mods) "tensor") (tma-rank-mod-p (nth 3 mods)))
          (let* ((rk (nth 3 mods))
                 (lead-cg (str-in-p (nth 4 mods) '("cta_group::1" "cta_group::2")))
                 (base (if lead-cg 5 4)))
-           (if (fx< n (fx+ base 4)) nil
+           (if (fx< n (fx+ base 2)) nil
              (let* ((s0 (nth base mods)) (s1 (nth (fx+ base 1) mods))
-                    (mode (nth (fx+ base 2) mods)) (comp (nth (fx+ base 3) mods))
-                    (tail0 (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr mods)))))))))
-                    (tail (if lead-cg (cdr tail0) tail0))
-                    (has-cg2 (or (equal (nth 4 mods) "cta_group::2") (str-in-p "cta_group::2" tail)))
+                    (rest0 (cdr (cdr (cdr (cdr (cdr (cdr mods)))))))
+                    (rest (if lead-cg (cdr rest0) rest0))
+                    (has-cg2 (or (equal (nth 4 mods) "cta_group::2")
+                                 (str-in-p "cta_group::2" rest)))
                     (tail-cg (if lead-cg nil '("cta_group::1" "cta_group::2")))
-                    (sh-tail (append (if (equal s0 "shared::cluster") '("multicast::cluster" "L2::cache_hint") '("L2::cache_hint")) tail-cg)))
+                    (sh-tail (append (if (equal s0 "shared::cluster")
+                                       '("multicast::cluster" "L2::cache_hint")
+                                       '("L2::cache_hint"))
+                                     tail-cg)))
                (cond
                  ((and (str-in-p s0 '("shared::cta" "shared::cluster")) (equal s1 "global"))
-                  (and (or (equal mode "tile") (and (equal mode "im2col") (tma-im2col-rank-p rk)))
-                       (equal comp "mbarrier::complete_tx::bytes")
-                       (not (and (str-in-p "cta_group::1" tail) (str-in-p "cta_group::2" tail)))
-                       (mods-subset-uniq-p tail sh-tail (map))))
+                  (and (not (and (str-in-p "cta_group::1" rest)
+                                 (str-in-p "cta_group::2" rest)))
+                       (tma-mode-tail-ok-p
+                         rest rk "im2col" "mbarrier::complete_tx::bytes" sh-tail)))
                  ((and (not has-cg2) (not lead-cg) (equal s0 "global") (equal s1 "shared::cta"))
-                  (and (or (equal mode "tile") (and (equal mode "im2col_no_offs") (tma-im2col-rank-p rk)))
-                       (equal comp "bulk_group")
-                       (mods-subset-uniq-p tail '("L2::cache_hint") (map))))
+                  (tma-mode-tail-ok-p
+                    rest rk "im2col_no_offs" "bulk_group" '("L2::cache_hint")))
                  (t nil))))))
-        ((and (fx>= n 10) (equal (nth 0 mods) "reduce") (equal (nth 1 mods) "async")
-              (equal (nth 2 mods) "bulk") (equal (nth 3 mods) "tensor") (tma-rank-mod-p (nth 4 mods))
-              (equal (nth 5 mods) "global") (equal (nth 6 mods) "shared::cta")
-              (str-in-p (nth 7 mods) '("add" "min" "max" "inc" "dec" "and" "or" "xor"))
-              (or (equal (nth 8 mods) "tile") (and (equal (nth 8 mods) "im2col_no_offs") (tma-im2col-rank-p (nth 4 mods))))
-              (equal (nth 9 mods) "bulk_group"))
-         (mods-subset-uniq-p (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr mods)))))))))) '("L2::cache_hint") (map)))
+        ((and (fx>= n 8) (equal (nth 0 mods) "reduce") (equal (nth 1 mods) "async")
+              (equal (nth 2 mods) "bulk") (equal (nth 3 mods) "tensor")
+              (tma-rank-mod-p (nth 4 mods)) (equal (nth 5 mods) "global")
+              (equal (nth 6 mods) "shared::cta")
+              (str-in-p (nth 7 mods) '("add" "min" "max" "inc" "dec" "and" "or" "xor")))
+         (tma-mode-tail-ok-p
+           (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr mods))))))))
+           (nth 4 mods) "im2col_no_offs" "bulk_group" '("L2::cache_hint")))
         (t nil))))
+  ;; Returns t iff mods is an exact positional Hopper cluster st.async instruction:
+  ;; st.async[.weak].shared::cluster.mbarrier::complete_tx::bytes[.v2|.v4].<ty> (<= 128-bit).
+  (def- st-async-parts-ok-p ((mods (list str))) -> bool
+    (if (not (equal (car mods) "async")) nil
+      (let* ((r0 (cdr mods))
+             (r1 (if (and (not (null r0)) (equal (car r0) "weak")) (cdr r0) r0)))
+        (if (or (fx< (length r1) 3)
+                (not (equal (nth 0 r1) "shared::cluster"))
+                (not (equal (nth 1 r1) "mbarrier::complete_tx::bytes")))
+          nil
+          (let* ((r2 (cdr (cdr r1))) (n2 (length r2))
+                 (tys32 '("b32" "u32" "s32" "f32")) (tys64 '("b64" "u64" "s64" "f64")))
+            (cond
+              ((fx= n2 1) (or (str-in-p (nth 0 r2) tys32) (str-in-p (nth 0 r2) tys64)))
+              ((and (fx= n2 2) (equal (nth 0 r2) "v2"))
+               (or (str-in-p (nth 1 r2) tys32) (str-in-p (nth 1 r2) tys64)))
+              ((and (fx= n2 2) (equal (nth 0 r2) "v4")) (str-in-p (nth 1 r2) tys32))
+              (t nil)))))))
   ;; Returns t iff mods represent a TMA bulk store or reduce (global destination from shared::cta source).
   (def cp-bulk-store-p ((mods (list str))) -> bool
     (or (and (fx>= (length mods) 6) (equal (nth 2 mods) "tensor")
@@ -438,6 +473,7 @@
                 (or (equal mods '("shared::cluster" "u32")) (equal mods '("shared::cluster" "u64"))))
                ((and (equal root "cp") (not (null mods)) (or (equal (car mods) "reduce") (str-in-p "bulk" mods)))
                 (cp-bulk-modeled-p mods))
+               ((and (equal root "st") (str-in-p "async" mods)) (st-async-parts-ok-p mods))
                ((equal root "dp4a")
                 (and (fx= (length mods) 2) (str-in-p (nth 0 mods) '("s32" "u32")) (str-in-p (nth 1 mods) '("s32" "u32"))))
                ((and (str-in-p root '("bar" "barrier")) (str-in-p "warp" mods))
@@ -1072,6 +1108,42 @@
               ((or (not (fx= (length vregs) 8)) (not (all-v8-regs-ok-p vregs ty rtypes is-ld)))
                (cat "Oracle 2: " root ".v8." ty " requires 8 compatible registers in {...}: " body))
               (t nil)))))
+  ;; Returns t iff tok is a declared reg or matching literal for st.async scalar/elem type ty.
+  (def- st-async-val-ok-p ((tok str) (ty str) (rtypes any) (allow-imm bool)) -> bool
+    (if (pfx-p tok "%")
+      (and (fx> (len (lookup-reg-ty tok rtypes)) 0)
+           (scalar-op-ty-ok-p tok ty rtypes nil nil))
+      (and allow-imm
+           (or (pfx-p tok "0f") (pfx-p tok "0F") (pfx-p tok "0d") (pfx-p tok "0D")
+               (int-imm-p tok))
+           (scalar-op-ty-ok-p tok ty rtypes t nil))))
+  ;; Returns t iff every element of xs is a declared register compatible with st.async type ty.
+  (def- all-st-async-regs-ok-p ((xs (list str)) (ty str) (rtypes any)) -> bool
+    (cond ((null xs) t)
+          ((st-async-val-ok-p (car xs) ty rtypes nil)
+           (all-st-async-regs-ok-p (cdr xs) ty rtypes))
+          (t nil)))
+  ;; Validates Hopper st.async exact 3-operand form ([dst], val/{vals}, [mbar]) & value types.
+  (def st-async-ops-err ((mods (list str)) (body str) (oe i64) (rtypes any)) -> any
+    (let* ((ops (split-top-ops-go body oe oe (fx- (len body) 1) 0 nil))
+           (ty (last-str mods))
+           (want (cond ((str-in-p "v2" mods) 2) ((str-in-p "v4" mods) 4) (t 0))))
+      (cond
+        ((not (fx= (length ops) 3))
+         (cat "Oracle 2: st.async requires 3 operands ([dst], val, [mbar]): " body))
+        ((not (bracket-mem-ok-p (nth 0 ops) 0 rtypes))
+         (cat "Oracle 2: st.async destination must be bracketed int/bit [addr]: " body))
+        ((not (bracket-mem-ok-p (nth 2 ops) 0 rtypes))
+         (cat "Oracle 2: st.async mbarrier must be bracketed int/bit [mbar]: " body))
+        ((fx= want 0)
+         (if (st-async-val-ok-p (nth 1 ops) ty rtypes t) nil
+           (cat "Oracle 2: st.async." ty " value operand class/width mismatch: " body)))
+        (t
+         (let* ((vin (unbrace (nth 1 ops)))
+                (vregs (if (fx> (len vin) 0) (split-ops-csv vin 0 (len vin) nil) nil)))
+           (if (and (fx= (length vregs) want) (all-st-async-regs-ok-p vregs ty rtypes)) nil
+             (cat "Oracle 2: st.async.v" (str want) "." ty " requires " (str want)
+                  " compatible registers in {...}: " body)))))))
   ;; Validates both scalar and vector red/atom exact operand counts, bracketed [addr], and operand classes/widths.
   (def red-atom-vec-ops-err ((root str) (mods (list str)) (body str) (oe i64) (rtypes any)) -> any
     (let* ((want (cond ((str-in-p "v2" mods) 2) ((str-in-p "v4" mods) 4) (t 0)))
