@@ -339,8 +339,8 @@ void ps_auv3_dealloc(void *venv) {
 void ps_auv3_masks(void *venv, uint64_t *act, uint64_t *pend) {
   struct ps_auv3_env *env = (struct ps_auv3_env *)venv;
   struct adsp_auv3_adapter *ad = env ? &env->ad : NULL;
-  *act = (ad && ad->active_ctx) ? ad->active_ctx->active_voice_mask : 0ull;
-  *pend = (ad && ad->active_ctx) ? ad->active_ctx->pending_note_off_mask : 0ull;
+  *act = (ad && ad->active_ctx) ? ad->active_ctx->voices.active_voice_mask : 0ull;
+  *pend = (ad && ad->active_ctx) ? ad->active_ctx->voices.pending_note_off_mask : 0ull;
 }
 /* mode: 0=empty(host_bufs), 1=midi_note_on(mData==NULL->saves reused), 2=300_param+note_off(reuses), 3=bad_ch1, 4=locked(host_bufs), 5=ctx_suffix_ovf(reuses), 6=empty(reuses larger 1024B) */
 int32_t ps_auv3_render(void *venv, int32_t mode, int64_t base_ts, uint32_t nf, uint32_t *out_info) {

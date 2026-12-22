@@ -1,9 +1,7 @@
 /* ext/audio_rt/apple/adsp_auv3.m -- Apple AUv3 (AUAudioUnit) Objective-C wrapper
  * (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 4.3, macOS 14+ / iOS 17+).
- *
- * `internalRenderBlock` captures strictly ONE raw C pointer (`struct adsp_auv3_adapter *`) and delegates
- * directly to the pure C symbol-audited helper `adsp_auv3_render_c()` (zero ObjC/ARC/Swift on audio thread).
- */
+ * `internalRenderBlock` captures strictly ONE raw C pointer (`struct adsp_auv3_adapter *`)
+ * and delegates to the pure C symbol-audited helper `adsp_auv3_render_ctx_c()`. */
 #ifdef __APPLE__
 
 #import <AudioToolbox/AudioToolbox.h>
@@ -23,13 +21,11 @@
   AUAudioUnitBusArray *_outputBusArray;
   AUParameterTree *_paramTree;
 }
-
 - (nullable instancetype)initWithComponentDescription:(AudioComponentDescription)componentDescription
                                               options:(AudioComponentInstantiationOptions)options
                                                vtable:(const struct adsp_kernel_vtable *)vt
                                            pluginDesc:(const struct adsp_plugin_desc *)desc
                                                 error:(NSError **)outError;
-
 @end
 
 @implementation AdspAUAudioUnit
@@ -41,17 +37,12 @@
                                                 error:(NSError **)outError {
   self = [super initWithComponentDescription:componentDescription options:options error:outError];
   if (!self) return nil;
-
   if (!adsp_auv3_adapter_init(&_adapter, vt, desc, 500000000ull)) {
-    if (outError) {
-      *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:kAudioUnitErr_InvalidPropertyValue userInfo:nil];
-    }
+    if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:kAudioUnitErr_InvalidPropertyValue userInfo:nil];
     return nil;
   }
   _adapterValid = 1;
 
-  AVAudioFormat *defaultFmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0
-                                                                             channels:vt->channels_out() > 0u ? vt->channels_out() : 2u];
   NSMutableArray<AUAudioUnitBus *> *inBuses = [NSMutableArray array];
   if (vt->channels_in() > 0u) {
     AVAudioFormat *inFmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0 channels:vt->channels_in()];
@@ -63,28 +54,22 @@
 
   NSMutableArray<AUAudioUnitBus *> *outBuses = [NSMutableArray array];
   if (vt->channels_out() > 0u) {
-    AUAudioUnitBus *outBus = [[AUAudioUnitBus alloc] initWithFormat:defaultFmt error:outError];
+    AVAudioFormat *outFmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0 channels:vt->channels_out()];
+    AUAudioUnitBus *outBus = [[AUAudioUnitBus alloc] initWithFormat:outFmt error:outError];
     if (!outBus) return nil;
     [outBuses addObject:outBus];
   }
   _outputBusArray = [[AUAudioUnitBusArray alloc] initWithAudioUnit:self busType:AUAudioUnitBusTypeOutput busses:outBuses];
 
-  /* Build immutable AUParameterTree from struct adsp_plugin_desc. */
   NSMutableArray<AUParameter *> *params = [NSMutableArray arrayWithCapacity:desc->param_count];
+  AudioUnitParameterOptions pFlags = kAudioUnitParameterFlag_IsReadable | kAudioUnitParameterFlag_IsWritable;
   for (uint32_t i = 0u; i < desc->param_count; ++i) {
     const struct adsp_param_desc *pd = &desc->params[i];
     NSString *ident = [NSString stringWithUTF8String:(pd->name ? pd->name : "param")];
-    AUParameter *p = [AUParameterTree createParameterWithIdentifier:ident
-                                                               name:ident
-                                                            address:(AUParameterAddress)pd->id
-                                                                min:(AUValue)pd->min_val
-                                                                max:(AUValue)pd->max_val
-                                                               unit:kAudioUnitParameterUnit_Generic
-                                                           unitName:nil
-                                                              flags:kAudioUnitParameterFlag_IsReadable |
-                                                                    kAudioUnitParameterFlag_IsWritable
-                                                       valueStrings:nil
-                                                dependentParameters:nil];
+    AUParameter *p = [AUParameterTree createParameterWithIdentifier:ident name:ident address:(AUParameterAddress)pd->id
+                                                                min:(AUValue)pd->min_val max:(AUValue)pd->max_val
+                                                               unit:kAudioUnitParameterUnit_Generic unitName:nil
+                                                              flags:pFlags valueStrings:nil dependentParameters:nil];
     p.value = (AUValue)pd->default_val;
     [params addObject:p];
   }
@@ -92,16 +77,11 @@
 
   struct adsp_auv3_adapter *rawAdapter = &_adapter;
   _paramTree.implementorValueObserver = ^(AUParameter *param, AUValue value) {
-    if (param.address <= UINT32_MAX) {
-      (void)adsp_auv3_set_param_offthread(rawAdapter, (uint32_t)param.address, (double)value);
-    }
+    if (param.address <= UINT32_MAX) (void)adsp_auv3_set_param_offthread(rawAdapter, (uint32_t)param.address, (double)value);
   };
   _paramTree.implementorValueProvider = ^AUValue(AUParameter *param) {
     double v = 0.0;
-    if (param.address <= UINT32_MAX && adsp_auv3_get_param(rawAdapter, (uint32_t)param.address, &v)) {
-      return (AUValue)v;
-    }
-    return 0.0f;
+    return (param.address <= UINT32_MAX && adsp_auv3_get_param(rawAdapter, (uint32_t)param.address, &v)) ? (AUValue)v : 0.0f;
   };
   self.maximumFramesToRender = ADSP_DEFAULT_H_MAX;
   return self;
@@ -116,12 +96,9 @@
   double sr = (_outputBusArray.count > 0) ? _outputBusArray[0].format.sampleRate : 48000.0;
   uint32_t hmax = (uint32_t)self.maximumFramesToRender;
   if (hmax == 0u) hmax = ADSP_DEFAULT_H_MAX;
-  if (!isfinite(sr) || !(sr >= 1.0 && sr <= 384000.0) ||
-      !adsp_auv3_adapter_allocate(&_adapter, (uint32_t)(sr + 0.5), hmax)) {
+  if (!isfinite(sr) || !(sr >= 1.0 && sr <= 384000.0) || !adsp_auv3_adapter_allocate(&_adapter, (uint32_t)(sr + 0.5), hmax)) {
     [super deallocateRenderResources];
-    if (outError) {
-      *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:kAudioUnitErr_CannotDoInCurrentContext userInfo:nil];
-    }
+    if (outError) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:kAudioUnitErr_CannotDoInCurrentContext userInfo:nil];
     return NO;
   }
   return YES;
@@ -133,66 +110,37 @@
 }
 
 - (void)dealloc {
-  if (_adapterValid) {
-    adsp_auv3_adapter_destroy(&_adapter);
-    _adapterValid = 0;
-  }
+  if (_adapterValid) { adsp_auv3_adapter_destroy(&_adapter); _adapterValid = 0; }
 }
 
 /* Pure C bridge invoked directly by AUInternalRenderBlock (zero ObjC messages, zero ARC). */
-static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad,
-                                                    const AudioTimeStamp *timestamp,
-                                                    AUAudioFrameCount frameCount,
-                                                    AudioBufferList *outputData,
+static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad, const AudioTimeStamp *timestamp,
+                                                    AUAudioFrameCount frameCount, AudioBufferList *outputData,
                                                     const AURenderEvent *realtimeEventListHead,
-                                                    AURenderPullInputBlock pullInputBlock,
+                                                    __unsafe_unretained AURenderPullInputBlock pullInputBlock,
                                                     AudioUnitRenderActionFlags *actionFlags) {
   ADSP_RT_SCOPE_ENTER();
   /* Acquire one continuous gate span covering BOTH pullInputBlock and adsp_auv3_render_ctx_c
    * so deallocateRenderResources cannot free ctx->in_scratch_mem between pull and render (zero TOCTOU/UAF). */
-  if (!ad || !outputData) {
-    ADSP_RT_SCOPE_LEAVE();
-    return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
-  }
+  (void)actionFlags;
+  if (!ad || !outputData) { ADSP_RT_SCOPE_LEAVE(); return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM; }
   struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
-  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
-    ADSP_RT_SCOPE_LEAVE();
-    return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
-  }
   int gap = 0;
-  if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
-    ADSP_RT_SCOPE_LEAVE();
-    return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
+  if (!ctx || !adsp_gate_is_ready(&ctx->gate) || adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
+    ADSP_RT_SCOPE_LEAVE(); return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
   }
-  if ((uint32_t)frameCount == 0u) {
-    adsp_gate_exit(&ctx->gate);
-    ADSP_RT_SCOPE_LEAVE();
-    return noErr;
-  }
-  if ((uint32_t)frameCount > ctx->h_max) {
-    adsp_gate_exit(&ctx->gate);
-    ADSP_RT_SCOPE_LEAVE();
-    return (AUAudioUnitStatus)ADSP_AU_ERR_TOO_MANY_FRAMES;
-  }
+  AUAudioUnitStatus status = noErr;
+  if ((uint32_t)frameCount == 0u) goto done;
+  if ((uint32_t)frameCount > ctx->h_max) { status = (AUAudioUnitStatus)ADSP_AU_ERR_TOO_MANY_FRAMES; goto done; }
 
-  struct adsp_au_buffer out_bufs[ADSP_AU_MAX_CHANS];
-  struct adsp_au_buffer_list out_list;
-  uint32_t n_out = outputData->mNumberBuffers;
-  if (n_out > ADSP_AU_MAX_CHANS) n_out = ADSP_AU_MAX_CHANS;
-  for (uint32_t i = 0u; i < n_out; ++i) {
-    out_bufs[i].num_channels = outputData->mBuffers[i].mNumberChannels;
-    out_bufs[i].data_byte_size = outputData->mBuffers[i].mDataByteSize;
-    out_bufs[i].data = outputData->mBuffers[i].mData;
-  }
-  out_list.num_buffers = n_out;
-  out_list.buffers = out_bufs;
-
-  /* Pull input into preallocated disjoint `ctx->in_ptrs` scratch AudioBufferList (properly aligned, mData==NULL safe). */
-  struct adsp_au_buffer in_bufs[ADSP_AU_MAX_CHANS];
-  struct adsp_au_buffer_list in_list;
+  struct adsp_au_buffer out_bufs[ADSP_AU_MAX_CHANS], in_bufs[ADSP_AU_MAX_CHANS];
+  uint32_t n_out = outputData->mNumberBuffers > ADSP_AU_MAX_CHANS ? ADSP_AU_MAX_CHANS : outputData->mNumberBuffers;
+  for (uint32_t i = 0u; i < n_out; ++i)
+    out_bufs[i] = (struct adsp_au_buffer){outputData->mBuffers[i].mNumberChannels, outputData->mBuffers[i].mDataByteSize, outputData->mBuffers[i].mData};
+  struct adsp_au_buffer_list out_list = {n_out, out_bufs}, in_list = {0u, in_bufs};
   const struct adsp_au_buffer_list *in_ptr = NULL;
-  uint32_t n_in = ctx->channels_in;
-  if (n_in > ADSP_AU_MAX_CHANS) n_in = ADSP_AU_MAX_CHANS;
+
+  uint32_t n_in = ctx->channels_in > ADSP_AU_MAX_CHANS ? ADSP_AU_MAX_CHANS : ctx->channels_in;
   if (n_in > 0u && pullInputBlock != NULL) {
     const uint32_t req_bytes = (uint32_t)frameCount * (uint32_t)sizeof(float);
     _Alignas(AudioBufferList) uint8_t pull_abl_mem[sizeof(AudioBufferList) + ADSP_AU_MAX_CHANS * sizeof(AudioBuffer)];
@@ -205,107 +153,66 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
     }
     AudioUnitRenderActionFlags pullFlags = 0;
     AUAudioUnitStatus prc = pullInputBlock(&pullFlags, timestamp, frameCount, 0, pull_abl);
-    if (prc != noErr) {
-      adsp_gate_exit(&ctx->gate);
-      ADSP_RT_SCOPE_LEAVE();
-      return prc;
-    }
-    if ((pullFlags & kAudioUnitRenderAction_OutputIsSilence) != 0u) {
-      /* Silence flag allows host to skip writing mData; keep in_ptr == NULL so render zeroes inputs cleanly. */
-      in_ptr = NULL;
-    } else {
-      if (pull_abl->mNumberBuffers < n_in) {
-        adsp_gate_exit(&ctx->gate);
-        ADSP_RT_SCOPE_LEAVE();
-        return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
-      }
+    if (prc != noErr) { status = prc; goto done; }
+    if ((pullFlags & kAudioUnitRenderAction_OutputIsSilence) == 0u) {
+      if (pull_abl->mNumberBuffers < n_in) { status = (AUAudioUnitStatus)ADSP_AU_ERR_PARAM; goto done; }
       for (uint32_t i = 0u; i < n_in; ++i) {
         if (!pull_abl->mBuffers[i].mData || pull_abl->mBuffers[i].mDataByteSize < req_bytes) {
-          adsp_gate_exit(&ctx->gate);
-          ADSP_RT_SCOPE_LEAVE();
-          return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
+          status = (AUAudioUnitStatus)ADSP_AU_ERR_PARAM; goto done;
         }
-        in_bufs[i].num_channels = pull_abl->mBuffers[i].mNumberChannels;
-        in_bufs[i].data_byte_size = pull_abl->mBuffers[i].mDataByteSize;
-        in_bufs[i].data = pull_abl->mBuffers[i].mData;
+        in_bufs[i] = (struct adsp_au_buffer){pull_abl->mBuffers[i].mNumberChannels, pull_abl->mBuffers[i].mDataByteSize, pull_abl->mBuffers[i].mData};
       }
       in_list.num_buffers = n_in;
-      in_list.buffers = in_bufs;
       in_ptr = &in_list;
     }
   }
 
-  /* Translate up to ADSP_AU_MAX_SUFFIX_SCAN (2048) + 1 sentinel AURenderEvent nodes into preallocated `ctx->ev_nodes`
-   * (zero 82 KiB RT stack allocation, zero heap allocation). */
   struct adsp_au_render_event *ev_nodes = ctx->ev_nodes;
   uint32_t ev_cnt = 0u;
   const AURenderEvent *re = realtimeEventListHead;
-  while (re != NULL && ev_cnt <= ADSP_AU_MAX_SUFFIX_SCAN) {
-    ev_nodes[ev_cnt].next = NULL;
-    ev_nodes[ev_cnt].event_sample_time = re->head.eventSampleTime;
-    ev_nodes[ev_cnt].event_type = (uint8_t)re->head.eventType;
-    ev_nodes[ev_cnt].cable = 0u;
-    ev_nodes[ev_cnt].length = 0u;
-    ev_nodes[ev_cnt].param_address = 0u;
-    ev_nodes[ev_cnt].param_value = 0.0f;
-    ev_nodes[ev_cnt].midi_data[0] = 0u;
-    ev_nodes[ev_cnt].midi_data[1] = 0u;
-    ev_nodes[ev_cnt].midi_data[2] = 0u;
+  for (; re != NULL && ev_cnt <= ADSP_AU_MAX_SUFFIX_SCAN; re = re->head.next, ++ev_cnt) {
+    struct adsp_au_render_event *dst = &ev_nodes[ev_cnt];
+    memset(dst, 0, sizeof(*dst));
+    dst->event_sample_time = re->head.eventSampleTime;
+    dst->event_type = (uint8_t)re->head.eventType;
     if (re->head.eventType == AURenderEventParameter || re->head.eventType == AURenderEventParameterRamp) {
-      ev_nodes[ev_cnt].param_address = (uint64_t)re->parameter.parameterAddress;
-      ev_nodes[ev_cnt].param_value = re->parameter.value;
+      dst->param_address = (uint64_t)re->parameter.parameterAddress;
+      dst->param_value = re->parameter.value;
     } else if (re->head.eventType == AURenderEventMIDI) {
-      ev_nodes[ev_cnt].cable = re->MIDI.cable;
-      ev_nodes[ev_cnt].length = re->MIDI.length;
-      if (re->MIDI.length >= 1u) ev_nodes[ev_cnt].midi_data[0] = re->MIDI.data[0];
-      if (re->MIDI.length >= 2u) ev_nodes[ev_cnt].midi_data[1] = re->MIDI.data[1];
-      if (re->MIDI.length >= 3u) ev_nodes[ev_cnt].midi_data[2] = re->MIDI.data[2];
+      dst->cable = re->MIDI.cable; dst->length = re->MIDI.length;
+      for (uint32_t b = 0u; b < 3u && b < re->MIDI.length; ++b) dst->midi_data[b] = re->MIDI.data[b];
     }
-    if (ev_cnt > 0u) ev_nodes[ev_cnt - 1u].next = &ev_nodes[ev_cnt];
-    ev_cnt++;
-    re = re->head.next;
+    if (ev_cnt > 0u) ev_nodes[ev_cnt - 1u].next = dst;
   }
-  int suffix_overflow = (re != NULL) ? 1 : 0;
 
   int64_t base_t = 0;
   if (timestamp && (timestamp->mFlags & kAudioTimeStampSampleTimeValid)) {
     double st = timestamp->mSampleTime;
-    if (!(st == st)) {
-      base_t = 0;
-    } else if (st >= 9223372036854774784.0) {
-      base_t = INT64_MAX;
-    } else if (st <= -9223372036854775808.0) {
-      base_t = INT64_MIN;
-    } else {
-      base_t = (int64_t)st;
-    }
+    base_t = !(st == st) ? 0 : (st >= 9223372036854774784.0 ? INT64_MAX : (st <= -9223372036854775808.0 ? INT64_MIN : (int64_t)st));
   }
-  (void)actionFlags;
   int32_t rc = adsp_auv3_render_ctx_c(ad, ctx, base_t, (uint32_t)frameCount,
-                                      ev_cnt > 0u ? &ev_nodes[0] : NULL, suffix_overflow, in_ptr, &out_list);
+                                      ev_cnt > 0u ? &ev_nodes[0] : NULL, re != NULL ? 1 : 0, in_ptr, &out_list);
   if (rc == ADSP_AU_OK) {
     for (uint32_t i = 0u; i < n_out; ++i) {
       outputData->mBuffers[i].mData = out_bufs[i].data;
       outputData->mBuffers[i].mDataByteSize = out_bufs[i].data_byte_size;
     }
   }
+  status = (AUAudioUnitStatus)rc;
+done:
   adsp_gate_exit(&ctx->gate);
   ADSP_RT_SCOPE_LEAVE();
-  return (AUAudioUnitStatus)rc;
+  return status;
 }
 
 - (AUInternalRenderBlock)internalRenderBlock {
   struct adsp_auv3_adapter *rawAdapter = &_adapter;
-  return ^AUAudioUnitStatus(AudioUnitRenderActionFlags *actionFlags,
-                            const AudioTimeStamp *timestamp,
-                            AUAudioFrameCount frameCount,
-                            NSInteger outputBusNumber,
-                            AudioBufferList *outputData,
+  return ^AUAudioUnitStatus(AudioUnitRenderActionFlags *actionFlags, const AudioTimeStamp *timestamp,
+                            AUAudioFrameCount frameCount, NSInteger outputBusNumber, AudioBufferList *outputData,
                             const AURenderEvent *realtimeEventListHead,
-                            AURenderPullInputBlock pullInputBlock) {
+                            __unsafe_unretained AURenderPullInputBlock pullInputBlock) {
     (void)outputBusNumber;
-    return adsp_auv3_block_trampoline(rawAdapter, timestamp, frameCount, outputData,
-                                      realtimeEventListHead, pullInputBlock, actionFlags);
+    return adsp_auv3_block_trampoline(rawAdapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock, actionFlags);
   };
 }
 
