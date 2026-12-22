@@ -2050,10 +2050,10 @@ verify-uri-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/uri_checked/UriCheckedProof.lean; \
 	./bench/verify/uri_checked/test-uri-mutants.aln --lean "$$LEAN_BIN" --jobs $(URI_MUTANT_JOBS)
 
-# Checked RFC 7468 PEM armor & non-malleable RFC 4648 Base64 codec Lean 4.36.0 files (74-root mechanical alien-lean extraction + PEM proofs; referenced by verify-pem-checked).
+# Checked RFC 7468 PEM armor & non-malleable RFC 4648 Base64 codec Lean 4.36.0 files (93-root mechanical alien-lean extraction + PEM proofs; referenced by verify-pem-checked).
 PEM_CHECKED_LEAN_FILES := bench/verify/pem_checked/PemCheckedExtracted.lean bench/verify/pem_checked/PemCheckedProof.lean
 
-# Verify lib/pem_checked Lean 4.36.0 proofs (zero-drift 74-root extraction + universal Base64 bijection/non-malleable trailing-bit/label-match/allowlist/flags/reused-meta/61-bit/cap-monotonicity/error-unchanged theorems + concrete witnesses + 73 real-production mutants).
+# Verify lib/pem_checked Lean 4.36.0 proofs (zero-drift 93-root extraction + universal Base64 bijection/non-malleable trailing-bit/label-match/allowlist/flags/reused-meta/61-bit/cap-monotonicity/error-unchanged theorems + concrete witnesses + 83 real-production mutants).
 PEM_MUTANT_JOBS ?= 16
 verify-pem-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
