@@ -610,6 +610,9 @@
       (assert-eq "alias psw==row_acc OOP == IP acc bit-exact"
                  (assert-ok "dl ala oop a" (rt/rt-download-bytes sess (cdr al-a-oop)))
                  (assert-ok "dl ala ip a" (rt/rt-download-bytes sess (cdr al-a-ip))))
+      (test-tbe-psw-offset-view! sess (ten/tensor-rt-handle pt-w) (ten/tensor-rt-handle pt-acc)
+                                 (ten/tensor-rt-handle pt-dout) (ten/tensor-rt-handle pt-ro)
+                                 (ten/tensor-rt-handle pt-i) (ten/tensor-rt-handle pt-bo) pt-b pt-t pt-d pt-nnz)
       (rt/rt-free sess pt-fwd-h)
       (rt/rt-free sess (car pt-oop))
       (rt/rt-free sess (cdr pt-oop))
@@ -632,6 +635,43 @@
       (rt/rt-free sess (ten/tensor-rt-handle st-i)))
     (print "  [OK] 8-table CPU TBE_FWD + TBE_BWD_ADAGRAD (bit-exact, parallel Path A/B, CUDA-arity, overflow, PLAN_RUN)")
     t))
+
+;; Verifies CPU TBE_BWD_ADAGRAD with an offset-VIEW psw overlapping weights on a workload large enough for Path A (bit-exact vs OOP).
+(def test-tbe-psw-offset-view! (sess w-h acc-h dout-h ro-h i-h bo-h b t-cnt d nnz) (!io !fs !net !try)
+  (let* ((info (assert-ok "ov info" (rt/rt-info sess)))
+         (ct (strx/parse-int-strict (map-get-or info "cpu_threads" "")))
+         (pt (strx/parse-int-strict (map-get-or info "pool_threads" "")))
+         (_chk-ct (assert-true "ov valid positive cpu_threads" (and (not (null ct)) (fx>= ct 1)))))
+    (if (fx= ct 1)
+      (progn (print "  [SKIP] offset-VIEW psw Path A overlap test: cpu_threads=1") t)
+      (let* ((_chk-pool (assert-true "ov multi-worker pool active before offset-VIEW Path A test" (and (not (null pt)) (fx>= pt 2))))
+             (w-bytes (assert-ok "ov dl w bytes" (rt/rt-download-bytes sess w-h)))
+             (a-bytes (assert-ok "ov dl a bytes" (rt/rt-download-bytes sess acc-h)))
+             (w-n (fx/ (len w-bytes) 4))
+             (a-n (fx/ (len a-bytes) 4))
+             (psw-bytes (sub w-bytes 64 (fx+ 64 (fx* nnz 4))))
+             (psw-h (assert-ok "ov up psw" (rt/rt-upload-bytes sess "f32" nnz psw-bytes)))
+             (oop (assert-ok "ov tbe oop"
+                             (rt/rt-tbe-bwd-adagrad sess w-h acc-h dout-h ro-h i-h bo-h psw-h b t-cnt d 0.05 1e-6 0.01 0 nil)))
+             (ip-w (assert-ok "ov up ipw" (rt/rt-upload-bytes sess "f32" w-n w-bytes)))
+             (ip-a (assert-ok "ov up ipa" (rt/rt-upload-bytes sess "f32" a-n a-bytes)))
+             (pid (assert-ok "ov plan"
+                             (rt/rt-plan-create sess 6 '(1)
+                               (list (cat "VIEW p:0 f32 16 " (str nnz))
+                                     (cat "TBE_BWD_ADAGRAD p:0 p:1 p:2 p:3 p:4 p:5 r:0 "
+                                          (str b) " " (str t-cnt) " " (str d) " 0.05 1e-6 0.01 0 1")))))
+             (pout (assert-ok "ov run" (rt/rt-plan-run sess pid (list ip-w ip-a dout-h ro-h i-h bo-h) nil))))
+        (assert-eq "offset-VIEW psw overlapping weights (Path A size) OOP == IP weights bit-exact"
+                   (assert-ok "ov dl oop w" (rt/rt-download-bytes sess (car oop)))
+                   (assert-ok "ov dl ip w" (rt/rt-download-bytes sess ip-w)))
+        (assert-eq "offset-VIEW psw overlapping weights (Path A size) OOP == IP acc bit-exact"
+                   (assert-ok "ov dl oop a" (rt/rt-download-bytes sess (cdr oop)))
+                   (assert-ok "ov dl ip a" (rt/rt-download-bytes sess ip-a)))
+        (rt/rt-plan-free sess pid)
+        (rt/rt-free sess (car pout))
+        (rt/rt-free sess ip-w) (rt/rt-free sess ip-a)
+        (rt/rt-free sess psw-h) (rt/rt-free sess (car oop)) (rt/rt-free sess (cdr oop))
+        t))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 3: INT8 & INT4 TBE_QUANT_PACK + TBE_QUANT_FWD

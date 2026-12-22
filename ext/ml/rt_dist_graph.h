@@ -1374,6 +1374,7 @@ static bool rt_dg_can_batch_os(const RtDistGraph *dg, int gid, int repeat) {
     return rt_dg_os_mask(dg, gid) != 0u;
 }
 
+static bool rt_optim_cgraph_check_and_note(RtState *st, const RtCudaGraph *cg, int repeat, bool commit, char *ec, char *eb, size_t esz);
 /* CGRAPH_RUN hook for graphs with collectives: one verified exchange on the verification group, then launch(es) +
  * bounded waits. `local_code` non-empty = this rank already failed a local pre-check: it joins poisoned. */
 static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, const char *local_code,
@@ -1399,6 +1400,8 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
     } else if (rt_dist_fault_take(RT_DIST_FAULT_GRAPH_REJECT, pg->rank)) {
         strcpy(lc, "ERR_DIST_FAULT_INJECTED");
         snprintf(lb, sizeof(lb), "injected local rejection of CUDA Graph %d replay (DIST_FAULT graph_reject)", gid);
+    } else if (!rt_optim_cgraph_check_and_note(st, &st->cgraphs[gid], repeat, false, lc, lb, sizeof(lb))) {
+        /* optimizer step ceiling check failed locally: join collective preflight poisoned */
     }
     if (repeat < 1) repeat = 1;
     bool local_ok = lc[0] == '\0';
@@ -1438,6 +1441,7 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
                            "cuGraphLaunch failed (%d) after the verified replay header; communicator aborted", r);
             }
             st->cuda_launches++;
+            (void)rt_optim_cgraph_check_and_note(st, &st->cgraphs[gid], 1, true, NULL, NULL, 0);
             if (use_ev && j == repeat - 1) er = st->cu.cuEventRecord(st->cu.ev_stop, st->cu.stream);
         }
         if (!rt_dist_graph_wait(st, gid, it, errcode, errbuf, errsz)) return false;

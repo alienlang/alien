@@ -687,8 +687,12 @@ static bool rt_pt_norm(RtState *st, bool dummy, char **toks, int ntoks, char *er
     RtPretrainCtx *cx = rt_pt_ctx(st, errcode, errbuf, errsz);
     if (!cx) return false;
     if (!dummy) {
-        RtSlot *state = rt_pt_slot(st, toks[3], DT_F32, 64, "state", errcode, errbuf, errsz);
-        RtSlot *out = state ? rt_pt_slot(st, toks[4], DT_F64, 2, "out", errcode, errbuf, errsz) : NULL;
+        uint64_t sh = 0;
+        RtSlot *state = (rt_parse_u64(toks[3], &sh) ? rt_lookup_any(st, sh) : NULL);
+        if (!state || !state->is_cuda || !state->dev_ptr || state->dtype != DT_F32 || state->numel < 64) {
+            PT_ERR("ERR_INVALID_ARG", "state: needs a live CUDA f32[>=64] slot"); return false;
+        }
+        RtSlot *out = rt_pt_slot(st, toks[4], DT_F64, 2, "out", errcode, errbuf, errsz);
         if (!out) return false;
         if ((state->dev_ptr & 7u) != 0) {
             PT_ERR("ERR_INVALID_ARG", "PT_NORM_EXPORT: state must be 8-byte aligned");
@@ -701,8 +705,6 @@ static bool rt_pt_norm(RtState *st, bool dummy, char **toks, int ntoks, char *er
         /* Only a registered S9 state with NO_FINALIZE partials pending may be exported; the finalizing
          * GRAD_NORM over the one-element z list then closes the norm round. */
         RtOptimCtx *ocx = (RtOptimCtx *)st->cu.optim_ctx;
-        uint64_t sh = 0;
-        (void)rt_parse_u64(toks[3], &sh);
         RtOptimStateReg *reg = NULL;
         for (int i = 0; ocx && i < RT_OPTIM_MAX_STATES; ++i) {
             if (ocx->states[i].h == sh) {
@@ -710,13 +712,12 @@ static bool rt_pt_norm(RtState *st, bool dummy, char **toks, int ntoks, char *er
                 break;
             }
         }
-        if (!reg || !reg->norm_pending) {
-            PT_ERR("ERR_INVALID_ARG", "PT_NORM_EXPORT: state has no pending NO_FINALIZE grad-norm partials");
-            return false;
-        }
+        if (!rt_optim_cgraph_norm_pending(st, reg, false, errcode, errbuf, errsz)) return false;
         CUdeviceptr ps = state->dev_ptr, po = out->dev_ptr;
         void *params[2] = {&ps, &po};
-        return rt_pt_launch(st, cx->fn_norm_export, 1u, 32u, 0u, params, "PT_NORM_EXPORT", errcode, errbuf, errsz);
+        if (!rt_pt_launch(st, cx->fn_norm_export, 1u, 32u, 0u, params, "PT_NORM_EXPORT", errcode, errbuf, errsz))
+            return false;
+        return rt_optim_cgraph_norm_pending(st, reg, true, errcode, errbuf, errsz);
     }
     RtSlot *in = rt_pt_slot(st, toks[3], DT_F64, 2, "in", errcode, errbuf, errsz);
     if (!in) return false;

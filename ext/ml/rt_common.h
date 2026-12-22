@@ -870,6 +870,9 @@ typedef struct {
     CUfunction fn_plan_bucketize;
     CUfunction fn_plan_argsort;
     CUfunction fn_plan_unique_cons;
+    CUfunction fn_plan_emb_bag_multi;
+    CUfunction fn_plan_emb_bag_bwd_multi;
+    CUfunction fn_plan_rwad_multi;
     /* CR2-W3 begin: built-in PTX 7.0 GPU plan RecSys kernels (RT_CUDA_PLAN_RECSYS_PTX), lazy-loaded */
     CUmodule plan_recsys_mod;
     CUmodule fp8_mod;
@@ -1198,6 +1201,12 @@ typedef struct {
     /* Captured SHM DMA cap process-group generations (per-RtState; never collides across contexts). */
     uint32_t dma_pg_mask;
     uint64_t dma_gen[16];
+    uint64_t optim_state_h[4];
+    uint32_t optim_adv[4];
+    uint32_t optim_req[4];
+    uint8_t optim_skip[4];
+    uint8_t optim_norm[4];
+    uint8_t n_optim_adv;
 } RtCudaGraph;
 
 #define RT_MAX_EMB_HIST 16
@@ -1301,6 +1310,8 @@ typedef struct {
     bool is_mmap;
     bool mmap_writable;
     bool is_readonly;      /* explicit read-only flag independent of is_external (DLPack imports stay writable) */
+    bool is_view;          /* non-owning POP_VIEW alias: excluded from active_bytes accounting */
+    bool is_optim_state;   /* OPTIM_STATE_NEW slot: generic mutators/uploads must reject writes */
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
@@ -1328,9 +1339,19 @@ typedef struct {
     uint32_t reuse_seen;           /* per-call O(1) REUSE_OUTS duplicate check stamp (RtState.reuse_gen) */
 } RtSlot;
 
-/* True iff mutators must reject writes into slot s (read-only mmap or explicit is_readonly). */
+/* True iff generic mutators must reject writes into slot s (read-only mmap, explicit is_readonly, or optim state). */
 static inline bool rt_slot_is_readonly(const RtSlot *s) {
-    return s && ((s->is_mmap && !s->mmap_writable) || s->is_readonly);
+    return s && ((s->is_mmap && !s->mmap_writable) || s->is_readonly || s->is_optim_state);
+}
+
+/* True iff two slots refer to the same slot or overlapping non-empty byte ranges on the same backend. */
+static inline bool rt_slots_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (a->is_cuda != b->is_cuda || a->nbytes == 0 || b->nbytes == 0) return false;
+    uintptr_t pa = a->is_cuda ? (uintptr_t)a->dev_ptr : (uintptr_t)a->host_ptr;
+    uintptr_t pb = b->is_cuda ? (uintptr_t)b->dev_ptr : (uintptr_t)b->host_ptr;
+    return pa && pb && pa < pb + b->nbytes && pb < pa + a->nbytes;
 }
 
 typedef struct {
@@ -2130,10 +2151,14 @@ static inline RtSlot *rt_lookup_handle_raw(RtState *st, uint64_t h) {
     return rt_lookup_handle_peek(st, h);
 }
 
-static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
+static inline RtSlot *rt_lookup_any(RtState *st, uint64_t h) {
     RtSlot *s = rt_lookup_handle_raw(st, h);
     if (s && s->is_cuda) s->last_use_epoch = st->comp_epoch ? st->comp_epoch : 1u;
     return s;
+}
+static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
+    RtSlot *s = rt_lookup_any(st, h);
+    return (s && !s->is_optim_state) ? s : NULL;
 }
 
 /* Protocol integers are ASCII digits, without locale, separators, or a '+'. */
