@@ -2109,6 +2109,27 @@
         (match (fr/h2-stream-validate-strict pad5 3 0 16384 0 nil t)
           ((res/Ok e) (fx= e 3)) (_ nil))))))
 
+;; Adversarial regression checks for Lean-verified hpack_checked/hpack-step-dyn-update boundaries.
+(def- t-hpack-checked-dyn-update ((tl Tally)) -> Tally
+  (let* ((d0 (hp/hpack-decoder-new))
+         (d0cap (hp/hpack-decoder-set-max-table-size d0 0))
+         (d16 (hp/hpack-decoder-set-max-table-size d0 16))
+         (b-upd1 (cat (bytes-byte 33) (bytes-byte 130)))
+         (b-upd16 (cat (bytes-byte 48) (bytes-byte 130)))
+         (b-upd17 (cat (bytes-byte 49) (bytes-byte 130)))
+         (b-upd4096 (cat (bytes-byte 63) (bytes-byte 225) (bytes-byte 31) (bytes-byte 130)))
+         (b-upd4097 (cat (bytes-byte 63) (bytes-byte 226) (bytes-byte 31) (bytes-byte 130)))
+         (b-two-over (cat (bytes-byte 32) b-upd4097))
+         (b-after-fld (cat (bytes-byte 130) (bytes-byte 32))))
+    (->> tl
+      (ck "hpack checked dyn-update rejects 1 over cap 0" (res/err-p (hp/hpack-decode d0cap b-upd1)))
+      (ck "hpack checked dyn-update accepts exact cap 16" (res/ok-p (hp/hpack-decode d16 b-upd16)))
+      (ck "hpack checked dyn-update rejects 17 over cap 16" (res/err-p (hp/hpack-decode d16 b-upd17)))
+      (ck "hpack checked dyn-update accepts exact cap 4096" (res/ok-p (hp/hpack-decode d0 b-upd4096)))
+      (ck "hpack checked dyn-update rejects 4097 over cap 4096" (res/err-p (hp/hpack-decode d0 b-upd4097)))
+      (ck "hpack checked dyn-update rejects 2nd update over cap" (res/err-p (hp/hpack-decode d0 b-two-over)))
+      (ck "hpack checked dyn-update rejects update after field" (res/err-p (hp/hpack-decode d0 b-after-fld))))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (t-presettings)
@@ -2144,7 +2165,8 @@
               (t-h2-pending-settings-pins)
               (t-hpack-soc-pins)
               (t-h2-frame-checked-strict)
-              (t-h2-frame-checked-needmore-budget))))
+              (t-h2-frame-checked-needmore-budget)
+              (t-hpack-checked-dyn-update))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
