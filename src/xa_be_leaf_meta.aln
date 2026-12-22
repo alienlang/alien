@@ -2795,22 +2795,20 @@
 ;;; Counter-Proven `low3 == 0` (`tag0`) Loop-Header Phi Fixpoint (AIR-L DM)
 ;;; ============================================================================
 
-;; Record incoming terminator edge arg lists (`(str bname) -> (args ...)`) from `targs` into `inc-m`.
-(def- xa-air-dm-phi-inc-ops (targs inc-m)
-  (if (null targs) inc-m
-    (let* ((a (car targs)) (tg (xa-air-v-op-tag a))
-           (br (cond ((eq tg 'blk-ref) a) ((eq tg 'sw-arm) (nth 2 a)) (t nil))))
-      (xa-air-dm-phi-inc-ops (cdr targs)
-        (if (and (not (null br)) (eq (xa-air-v-op-tag br) 'blk-ref))
-          (let ((nm (str (xa-air-v-op-arg1 br)))) (put inc-m nm (cons (nth 2 br) (get inc-m nm))))
-          inc-m)))))
-
-;; Scan terminators of `blocks[b..nb)` collecting incoming edge arg lists keyed by `(str bname)`.
-(def- xa-air-dm-phi-scan ((blocks vec) (b i64) (nb i64) inc-m)
-  (if (fx>= b nb) inc-m
-    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
-      (xa-air-dm-phi-scan blocks (fx+ b 1) nb
-        (if (null tm) inc-m (xa-air-dm-phi-inc-ops (xa-air-term-args tm) inc-m))))))
+;; Scan terminators of `blocks[b..nb)` collecting incoming edge arg lists `(str bname) -> (args ...)` for blocks in `cblks`.
+(def- xa-air-dm-phi-scan ((blocks vec) (b i64) (nb i64) targs cblks inc-m)
+  (cond
+    ((pairp targs)
+     (let* ((a (car targs)) (tg (xa-air-v-op-tag a))
+            (br (cond ((eq tg 'blk-ref) a) ((eq tg 'sw-arm) (nth 2 a)) (t nil))))
+       (xa-air-dm-phi-scan blocks b nb (cdr targs) cblks
+         (if (and (not (null br)) (eq (xa-air-v-op-tag br) 'blk-ref))
+           (let ((nm (str (xa-air-v-op-arg1 br))))
+             (if (has cblks nm) (put inc-m nm (cons (nth 2 br) (get inc-m nm))) inc-m))
+           inc-m))))
+    ((fx>= b nb) inc-m)
+    (t (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+         (xa-air-dm-phi-scan blocks (fx+ b 1) nb (if (null tm) nil (xa-air-term-args tm)) cblks inc-m)))))
 
 ;; Seed optimistic `phi-m` with eligible `i64` and `val (fix)` params of non-entry, non-handler blocks.
 (def- xa-air-dm-phi-seed-ps (ps phi-m)
@@ -2819,30 +2817,28 @@
            (ok (or (equal ty "i64") (and (equal ty "val") (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix")))))
       (xa-air-dm-phi-seed-ps (cdr ps) (if ok (put phi-m (xa-air-v-param-name p) 7) phi-m)))))
 
-;; Pre-filter one edge arg list `as` against `ps` in lockstep (`O(P)`): removes from `cand-m` any param receiving
-;; a non-`tag0` `imm-i`, and marks in `has-t0` any param receiving a proven `low3 == 0` arg under `lzm0`.
-(def- xa-air-dm-phi-pre-edge (ps as lzm0 cand-m has-t0)
-  (if (null ps) (cons cand-m has-t0)
-    (let* ((nm (xa-air-v-param-name (car ps))) (has-c (has cand-m nm)))
-      (cond
-        ((not has-c) (xa-air-dm-phi-pre-edge (cdr ps) (if (pairp as) (cdr as) nil) lzm0 cand-m has-t0))
-        ((not (pairp as)) (xa-air-dm-phi-pre-edge (cdr ps) nil lzm0 (del cand-m nm) has-t0))
-        (t
-         (let* ((a (car as)) (tg (xa-air-v-op-tag a))
-                (t0 (fx= (fxand (xa-air-opt-l-dm-op-lz a lzm0) 7) 7)))
-           (cond
-             ((and (eq tg 'imm-i) (not t0))
-              (xa-air-dm-phi-pre-edge (cdr ps) (cdr as) lzm0 (del cand-m nm) has-t0))
-             (t0
-              (xa-air-dm-phi-pre-edge (cdr ps) (cdr as) lzm0 cand-m (put has-t0 nm t)))
-             (t
-              (xa-air-dm-phi-pre-edge (cdr ps) (cdr as) lzm0 cand-m has-t0)))))))))
-
-;; Run `xa-air-dm-phi-pre-edge` across all incoming edge arg lists `edges` (`O(D * P)`).
-(def- xa-air-dm-phi-pre-eds (ps edges lzm0 cand-m has-t0)
-  (if (null edges) (cons cand-m has-t0)
-    (let ((r (xa-air-dm-phi-pre-edge ps (car edges) lzm0 cand-m has-t0)))
-      (xa-air-dm-phi-pre-eds ps (cdr edges) lzm0 (car r) (cdr r)))))
+;; Pre-filter all incoming edge arg lists `edges` against `ps` in lockstep (`O(D * P)`), short-circuiting when `cand-m` empties.
+(def- xa-air-dm-phi-pre-eds (ps0 ps as edges lzm0 cand-m has-t0)
+  (cond
+    ((fx= (map-len cand-m) 0) (cons cand-m has-t0))
+    ((null ps)
+     (if (null edges) (cons cand-m has-t0)
+       (xa-air-dm-phi-pre-eds ps0 ps0 (car edges) (cdr edges) lzm0 cand-m has-t0)))
+    (t
+     (let* ((nm (xa-air-v-param-name (car ps))) (has-c (has cand-m nm)))
+       (cond
+         ((not has-c) (xa-air-dm-phi-pre-eds ps0 (cdr ps) (if (pairp as) (cdr as) nil) edges lzm0 cand-m has-t0))
+         ((not (pairp as)) (xa-air-dm-phi-pre-eds ps0 (cdr ps) nil edges lzm0 (del cand-m nm) has-t0))
+         (t
+          (let* ((a (car as)) (tg (xa-air-v-op-tag a))
+                 (t0 (fx= (fxand (xa-air-opt-l-dm-op-lz a lzm0) 7) 7)))
+            (cond
+              ((and (eq tg 'imm-i) (not t0))
+               (xa-air-dm-phi-pre-eds ps0 (cdr ps) (cdr as) edges lzm0 (del cand-m nm) has-t0))
+              (t0
+               (xa-air-dm-phi-pre-eds ps0 (cdr ps) (cdr as) edges lzm0 cand-m (put has-t0 nm t)))
+              (t
+               (xa-air-dm-phi-pre-eds ps0 (cdr ps) (cdr as) edges lzm0 cand-m has-t0))))))))))
 
 ;; Keep in `phi-m` only params from `ps` that survived `cand-m` AND received >= 1 proven `low3 == 0` arg in `has-t0`.
 (def- xa-air-dm-phi-keep-ps (ps cand-m has-t0 phi-m)
@@ -2851,43 +2847,44 @@
       (xa-air-dm-phi-keep-ps (cdr ps) cand-m has-t0
         (if (and (has cand-m nm) (has has-t0 nm)) (put phi-m nm 7) phi-m)))))
 
-;; Seed optimistic `phi-m` across blocks `1..nb-1` (excluding entry block 0, handler blocks, `h.case`/`h.catch.enter` targets,
-;; 0-pred blocks, and params with no `lzm0`-proven `low3 == 0` incoming edge or any non-`tag0` `imm-i` edge).
-(def- xa-air-dm-phi-seed ((blocks vec) (b i64) (nb i64) inst-tgts inc-m lzm0 phi-m)
+;; Seed optimistic `phi-m` across blocks `1..nb-1` (excluding entry block 0, handler blocks, 0-pred blocks,
+;; and params with no `lzm0`-proven `low3 == 0` incoming edge or any non-`tag0` `imm-i` edge).
+(def- xa-air-dm-phi-seed ((blocks vec) (b i64) (nb i64) inc-m lzm0 phi-m)
   (if (fx>= b nb) phi-m
     (let* ((blk (vec-ref blocks b)) (bn (str (xa-air-blk-name blk)))
-           (eds (if (and (fx> b 0) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
-                         (not (has inst-tgts bn)))
-                  (get inc-m bn) nil))
+           (eds (if (fx> b 0) (get inc-m bn) nil))
            (ps (if (pairp eds) (xa-air-blk-params blk) nil))
            (c0 (if (pairp ps) (xa-air-dm-phi-seed-ps ps (map)) nil)))
-      (xa-air-dm-phi-seed blocks (fx+ b 1) nb inst-tgts inc-m lzm0
+      (xa-air-dm-phi-seed blocks (fx+ b 1) nb inc-m lzm0
         (if (and (not (null c0)) (fx> (map-len c0) 0))
-          (let ((pr (xa-air-dm-phi-pre-eds ps eds lzm0 c0 (map))))
+          (let ((pr (xa-air-dm-phi-pre-eds ps nil nil eds lzm0 c0 (map))))
             (xa-air-dm-phi-keep-ps ps (car pr) (cdr pr) phi-m))
           phi-m)))))
 
-;; Prune params of `ps` from `phi-m` in lockstep against one incoming edge arg list `as` (`O(P)`).
-(def- xa-air-dm-phi-prune-edge (ps as lzm phi-m)
-  (if (null ps) phi-m
-    (let* ((nm (xa-air-v-param-name (car ps)))
-           (drop-p (and (has phi-m nm)
-                        (not (and (pairp as) (fx= (fxand (xa-air-opt-l-dm-op-lz (car as) lzm) 7) 7))))))
-      (xa-air-dm-phi-prune-edge (cdr ps) (if (pairp as) (cdr as) nil) lzm
-        (if drop-p (del phi-m nm) phi-m)))))
+;; Strip params of `inst-tgts` blocks from `phi-m` lazily after seeding.
+(def- xa-air-dm-phi-drop-itgts ((blocks vec) (b i64) (nb i64) inst-tgts ps phi-m)
+  (cond
+    ((pairp ps) (xa-air-dm-phi-drop-itgts blocks b nb inst-tgts (cdr ps) (del phi-m (xa-air-v-param-name (car ps)))))
+    ((or (fx>= b nb) (fx= (map-len phi-m) 0)) phi-m)
+    (t (let* ((blk (vec-ref blocks b)) (bps (xa-air-blk-params blk)))
+         (xa-air-dm-phi-drop-itgts blocks (fx+ b 1) nb inst-tgts
+           (if (and (pairp bps) (has inst-tgts (str (xa-air-blk-name blk)))) bps nil) phi-m)))))
 
-;; Prune params of one block from `phi-m` across all incoming edge arg lists `edges` in `O(D * P)` lockstep time.
-(def- xa-air-dm-phi-prune-ps (ps edges lzm phi-m)
-  (if (null edges) phi-m
-    (xa-air-dm-phi-prune-ps ps (cdr edges) lzm (xa-air-dm-phi-prune-edge ps (car edges) lzm phi-m))))
-
-;; Prune `phi-m` across all blocks `1..nb-1`.
-(def- xa-air-dm-phi-prune ((blocks vec) (b i64) (nb i64) inc-m lzm phi-m)
-  (if (fx>= b nb) phi-m
-    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk))
-           (eds (if (pairp ps) (get inc-m (str (xa-air-blk-name blk))) nil)))
-      (xa-air-dm-phi-prune blocks (fx+ b 1) nb inc-m lzm
-        (if (pairp eds) (xa-air-dm-phi-prune-ps ps eds lzm phi-m) phi-m)))))
+;; Prune `phi-m` across all blocks `1..nb-1` in `O(D * P)` lockstep time against incoming edge arg lists.
+(def- xa-air-dm-phi-prune ((blocks vec) (b i64) (nb i64) inc-m lzm ps0 ps as edges phi-m)
+  (cond
+    ((pairp ps)
+     (let* ((nm (xa-air-v-param-name (car ps)))
+            (drop-p (and (has phi-m nm)
+                         (not (and (pairp as) (fx= (fxand (xa-air-opt-l-dm-op-lz (car as) lzm) 7) 7))))))
+       (xa-air-dm-phi-prune blocks b nb inc-m lzm ps0 (cdr ps) (if (pairp as) (cdr as) nil) edges
+         (if drop-p (del phi-m nm) phi-m))))
+    ((pairp edges)
+     (xa-air-dm-phi-prune blocks b nb inc-m lzm ps0 ps0 (car edges) (cdr edges) phi-m))
+    ((fx>= b nb) phi-m)
+    (t (let* ((blk (vec-ref blocks b)) (bps (xa-air-blk-params blk))
+              (eds (if (pairp bps) (get inc-m (str (xa-air-blk-name blk))) nil)))
+         (xa-air-dm-phi-prune blocks (fx+ b 1) nb inc-m lzm bps nil nil eds phi-m)))))
 
 ;; Bounded greatest-fixpoint over `phi-m`: returns converged `lzm` (or `lzm0` fail-closed if unconverged).
 (def- xa-air-dm-phi-fix ((blocks vec) (nb i64) blkidx vt inc-m phi-m lzm0 (rem i64))
@@ -2896,7 +2893,7 @@
     ((fx<= rem 0) lzm0)
     (t
      (let* ((lzm1 (xa-air-opt-l-dm-lz-blks blocks 0 nb blkidx vt phi-m))
-            (phi1 (xa-air-dm-phi-prune blocks 1 nb inc-m lzm1 phi-m)))
+            (phi1 (xa-air-dm-phi-prune blocks 1 nb inc-m lzm1 nil nil nil nil phi-m)))
        (if (fx= (map-len phi1) (map-len phi-m))
          lzm1
          (xa-air-dm-phi-fix blocks nb blkidx vt inc-m phi1 lzm0 (fx- rem 1)))))))
@@ -2910,23 +2907,28 @@
      t)
     (t (xa-air-dm-phi-ps-cand-p (cdr ps)))))
 
-;; True when any block in `blocks[b..nb)` has a candidate param eligible for `xa-air-opt-l-dm-phi-lzm`.
-(def- xa-air-dm-phi-any-cand-p ((blocks vec) (b i64) (nb i64)) -> bool
-  (if (fx>= b nb) nil
-    (let ((blk (vec-ref blocks b)))
-      (if (and (fx> b 0) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
-               (xa-air-dm-phi-ps-cand-p (xa-air-blk-params blk)))
-        t
-        (xa-air-dm-phi-any-cand-p blocks (fx+ b 1) nb)))))
+;; Collect candidate non-entry non-handler block names in `blocks[b..nb)` that have >= 1 eligible block param.
+(def- xa-air-dm-phi-cand-blks ((blocks vec) (b i64) (nb i64) acc)
+  (if (fx>= b nb) acc
+    (let* ((blk (vec-ref blocks b))
+           (ok (and (fx> b 0) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+                    (xa-air-dm-phi-ps-cand-p (xa-air-blk-params blk)))))
+      (xa-air-dm-phi-cand-blks blocks (fx+ b 1) nb (if ok (put acc (str (xa-air-blk-name blk)) t) acc)))))
 
 ;; Public entry for `xa-air-opt-l-demanded-mask-fn`: prove `low3 == 0` loop-header/merge phis when any untagged `l.fix.word` remains.
 (def xa-air-opt-l-dm-phi-lzm ((blocks vec) (nb i64) blkidx vt lzm0)
-  (if (or (fx< nb 2) (fx> nb 384) (not (xa-air-dm-phi-any-cand-p blocks 1 nb)))
+  (if (or (fx< nb 2) (fx> nb 384))
     lzm0
-    (let* ((inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
-           (inc-m (xa-air-dm-phi-scan blocks 0 nb (map)))
-           (phi0 (xa-air-dm-phi-seed blocks 1 nb inst-tgts inc-m lzm0 (map))))
-      (xa-air-dm-phi-fix blocks nb blkidx vt inc-m phi0 lzm0 12))))
+    (let ((cblks (xa-air-dm-phi-cand-blks blocks 1 nb (map))))
+      (if (fx= (map-len cblks) 0)
+        lzm0
+        (let* ((inc-m (xa-air-dm-phi-scan blocks 0 nb nil cblks (map)))
+               (phi0 (xa-air-dm-phi-seed blocks 1 nb inc-m lzm0 (map))))
+          (if (fx= (map-len phi0) 0)
+            lzm0
+            (let* ((inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
+                   (phi1 (if (fx= (map-len inst-tgts) 0) phi0 (xa-air-dm-phi-drop-itgts blocks 1 nb inst-tgts nil phi0))))
+              (xa-air-dm-phi-fix blocks nb blkidx vt inc-m phi1 lzm0 12))))))))
 
 ;;; ============================================================================
 ;;; Fused Register-Direct SysV Scalar Export-C Fast Trampoline Guard Fusion
