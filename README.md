@@ -10,10 +10,9 @@
 
 **Our mission is to unlock unparalleled performance and efficiency across the software ecosystem while improving verifiability and trust.**
 
-Alien is one pure, native, formally verifiable language across systems, databases, web, mobile, games, browser, ML, analytics, and operating systems.
-Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can browse curated examples rendered in 9 popular syntaxes ([`docs/rendered/`](docs/rendered/README.md)) or render any `.aln` file on demand with `build/alien-render`.
-Its immutable defaults pair **compiler-extracted [Lean 4](https://lean-lang.org/) contracts** directly from pure `.aln` code (`alien --verify` / `alien-lean`) with **hand-written Lean 4 abstract protocol and state-machine models** (`0 sorry`, zero skipped proof steps inside Lean; abstract models verify design invariants rather than emitted machine code).
-
+Alien is a pure, native, formally verifiable language across systems, databases, web, mobile, games, browser, ML, analytics, and operating systems.
+Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can render Alien's syntax in 9 popular syntaxes ([`docs/rendered/`](docs/rendered/README.md)) or edit Alien code using the ([`docs/language-guide.md#optional-surface-syntax-alien-h-al-and-aln`](Alien-H) syntax inspired by popular languages like Rust and Swift. 
+Alient's immutable defaults pair **compiler-extracted [Lean 4](https://lean-lang.org/) contracts** directly from pure `.aln` code (`alien --verify` / `alien-lean`) with **hand-written Lean 4 abstract protocol and state-machine models**.
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
 
 For updates, follow [@yarivs](https://x.com/yarivs) and see the [daily changelog](docs/CHANGELOG.md).
