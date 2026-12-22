@@ -1,8 +1,8 @@
 ;;; Bounded malformed input and nonfinite model corpus for Bayesian inference.
-(import bayes_nuts :as n)
-(import bayes_advi :as a)
-(import bayes_smc :as s)
-(import bayes_core :as b)
+(import stats.bayes_nuts :as n)
+(import stats.bayes_advi :as a)
+(import stats.bayes_smc :as s)
+(import stats.bayes_core :as b)
 (import result :as r)
 
 ;; Erases a heterogeneous vector to exercise the public packed-row guard.
@@ -65,13 +65,13 @@
       (8 (r/err-p (n/bayes-nuts-sample gauss x o w 0 l)))
       (9 (r/err-p (n/bayes-nuts-sample gauss x o 42 w l)))
       (10 (r/err-p (n/bayes-nuts-sample gauss x
-                     (car (parse-lisp (cat "#(__struct_bayes_nuts/nutsoptions " (str w) " 3 0.2 0.8 4)"))) 42 0 l)))
-      (11 (r/err-p (n/bayes-nuts-sample gauss x (car (parse-lisp "#(__struct_bayes_nuts/nutsoptions 0 3 0.2 0.8)")) 42 0 l)))
-      (12 (r/err-p (n/bayes-nuts-sample gauss x (car (parse-lisp "#(__struct_bayes_nuts/nutsoptions 0 3 junk 0.8 4)")) 42 0 l)))
+                     (car (parse-lisp (cat "#(__struct_stats.bayes_nuts/nutsoptions " (str w) " 3 0.2 0.8 4)"))) 42 0 l)))
+      (11 (r/err-p (n/bayes-nuts-sample gauss x (car (parse-lisp "#(__struct_stats.bayes_nuts/nutsoptions 0 3 0.2 0.8)")) 42 0 l)))
+      (12 (r/err-p (n/bayes-nuts-sample gauss x (car (parse-lisp "#(__struct_stats.bayes_nuts/nutsoptions 0 3 junk 0.8 4)")) 42 0 l)))
       (13 (r/err-p (n/bayes-nuts-sample gauss x o 42 0
-                     (car (parse-lisp (cat "#(__struct_bayes_core/bayeslimits " (str w) " 1000000)"))))))
+                     (car (parse-lisp (cat "#(__struct_stats.bayes_core/bayeslimits " (str w) " 1000000)"))))))
       (14 (r/err-p (n/bayes-nuts-sample gauss x o 42 0
-                     (car (parse-lisp "#(__struct_bayes_core/bayeslimits 1 1000000)")))))
+                     (car (parse-lisp "#(__struct_stats.bayes_core/bayeslimits 1 1000000)")))))
       (15 (r/err-p (n/bayes-nuts-sample gauss (f64-vec-make 0 0.0) o 42 0 l)))
       (16 (r/err-p (n/bayes-nuts-sample bad-grad x o 42 0 l)))
       (17 (r/err-p (n/bayes-nuts-chains gauss (vec x) o 42 w l)))
@@ -80,13 +80,13 @@
       (20 (r/err-p (n/bayes-limits 33554433 w)))
       (21 (r/err-p (a/bayes-advi-options 1 w 0.1 1.0 'adam)))
       (22 (r/err-p (a/bayes-advi-fullrank gauss x v w l)))
-      (23 (r/err-p (a/bayes-advi-fullrank gauss x (car (parse-lisp "#(__struct_bayes_advi/advioptions 1 2 0.1 1.0 bogus)")) 42 l)))
+      (23 (r/err-p (a/bayes-advi-fullrank gauss x (car (parse-lisp "#(__struct_stats.bayes_advi/advioptions 1 2 0.1 1.0 bogus)")) 42 l)))
       (24 (r/err-p (a/bayes-advi-meanfield bad-after-zero x v 42 l)))
       (25 (if (fx= z 0) (r/err-p (s/bayes-smc-options w 1 0.8 1.0))
             (r/err-p (s/bayes-smc-hmc gauss gauss bank 1 p w 42 l))))
       (26 (r/err-p (s/bayes-smc prior constant bank w p 42 l)))
       (27 (r/err-p (s/bayes-smc prior constant bank (fx- z 1) p 42 l)))
-      (28 (r/err-p (s/bayes-smc prior constant bank 1 (car (parse-lisp "#(__struct_bayes_smc/smcoptions 4 1 0.8 nil)")) 42 l)))
+      (28 (r/err-p (s/bayes-smc prior constant bank 1 (car (parse-lisp "#(__struct_stats.bayes_smc/smcoptions 4 1 0.8 nil)")) 42 l)))
       (29 (r/err-p (s/bayes-smc prior no-mass bank 1 p 42 l)))
       (30 (constant? p l bank k))
       (else (r/err-p (n/bayes-rhat-ess (vec (f64-vec inf 1.0 0.0 -1.0) bank) l))))))

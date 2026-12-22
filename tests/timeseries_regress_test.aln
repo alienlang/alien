@@ -4,7 +4,7 @@
 (import series.kalman_num :as kn)
 (import series.timeseries_core :as tc)
 (import series.timeseries :as ts)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.num :as ieee)
 
 ;; Checks a finite absolute error without relying on the sign of a NaN comparison.

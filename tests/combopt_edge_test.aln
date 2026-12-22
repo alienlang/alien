@@ -7,7 +7,7 @@
 (import milp_lp :as mlp)
 (import milp_exact :as ex)
 (import milp_tableau :as mtab)
-(import stats_num :as n)
+(import stats.num :as n)
 
 ;; With no try capability, unexpected raises fail the entire binary and preserve the reproducer.
 (def- check ((p bool) (name str)) -> bool

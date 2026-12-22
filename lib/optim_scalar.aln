@@ -1,7 +1,7 @@
 ;;; Safeguarded one-dimensional root finding and minimization.
 (module optim_scalar
   (import result :as res)
-  (import stats_num :as n)
+  (import stats.num :as n)
   (export brent-root brent-min)
 
   ;; Grows an absolute tolerance by a few ulps to avoid a stationary bracket.

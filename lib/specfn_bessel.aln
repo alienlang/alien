@@ -130,7 +130,7 @@
                 (if (null (cdr co)) (car co) `(f64+ (f64* ,(self self (cdr co)) ,x) ,(car co))))))
       (go go cs)))
 
-  ;; Local raw-f64 mirror of stats_num/scale2-loop to avoid cross-module f64 boxing.
+  ;; Local raw-f64 mirror of stats.num/scale2-loop to avoid cross-module f64 boxing.
   (def- scale2-loop ((v f64) (d i64)) -> f64
     (cond
       ((fx> d 32) (scale2-loop (f64* v 4294967296.0) (fx- d 32)))
@@ -139,7 +139,7 @@
       ((fx< d 0) (scale2-loop (f64* v 0.5) (fx+ d 1)))
       (t v)))
 
-  ;; Local raw-f64 mirror of stats_num/scale2 with an exact d=0 fast path.
+  ;; Local raw-f64 mirror of stats.num/scale2 with an exact d=0 fast path.
   (def- scale2 ((v f64) (d i64)) -> f64
     (if (fx= d 0) v (scale2-loop v (if (fx> d 2200) 2200 (if (fx< d -2200) -2200 d)))))
 

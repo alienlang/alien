@@ -1,11 +1,11 @@
 ;;; FastICA review regressions (offset rank, mixed scale, full-width orthogonality) and R68/R69 scale regressions
 ;;; (per-segment Welch/coherence normalization, window-zero samples, rate scaling, cancelled bins, prescaled Hilbert).
 (import result :as r)
-(import ica :as ic)
+(import stats.ica :as ic)
 (import sig_ar :as ar)
 (import sig_spectral :as sp)
 (import fft :as fft)
-(import stats_num :as num)
+(import stats.num :as num)
 (import ml.math_pure :as math)
 
 ;; Unwraps a result only when the fixture is expected to be full rank.
@@ -62,7 +62,7 @@
   (let* ((n (fx* 4 c)) (nc (fx* n c)) (x (spread 0 nc 61 (f64-vec-make nc 0.0))) (l (ar/sig-default-limits))
          (f (ok (ic/ica-fit x n c 'symmetric contrast 3 0.0 l))) (d (ok (ic/ica-fit-data f))) (w (at d 1))
          (bad (f64-vec-set w 0 (f64+ (f64-vec-ref w 0) 1e-6)))
-         (forged (vec '__struct_ica/icafit (at d 0) bad (at d 2) (at d 3) (at d 4) (at d 5))))
+         (forged (vec '__struct_stats.ica/icafit (at d 0) bad (at d 2) (at d 3) (at d 4) (at d 5))))
     (and (gram? w c 0 0 0.0) (r/err-p (ic/ica-fit-data forged)))))
 
 ;; Reproduces false rejection at 32 channels and verifies the same guarantee at the 64-channel cap.
