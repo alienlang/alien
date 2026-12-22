@@ -2703,7 +2703,7 @@
         nil
         "M39_MOE_CUDA_PURE_ALN_OK"))))
 
-;; Run AlienServe CPU host C++ test (self-contained mock CUDA + verbatim k_sample_rows) and real-engine ACR E2E suite.
+;; Runs AlienServe host and ACR E2E tests against legacy mock CUDA, plus the CPU-only PTX gate.
 (def- run-serve ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
   (let* ((tbase (sh/getenv-or "TMPDIR" "/tmp"))
          (bdir (cat tbase "/as_host_build_" (str (sys-time-ns))))
@@ -2713,11 +2713,32 @@
                nil
                "[PASS] alien_serve_host_test:"
                tally))
-         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2)))
-         (t2 (run-modes repo-dir alien "alien_serve_e2e_test" "tests/ml/alien_serve_e2e_test.aln"
-               (list "--acr") "ALIEN_SERVE_E2E_PASSED" modes t1)))
-    (run-modes repo-dir alien "m15_tp4_itl_p99_sched_test" "tests/ml/m15_tp4_itl_p99_sched_test.aln"
-      (list "--acr") "M15_TP4_ITL_P99_SCHED_PASS" modes t2)))
+         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2))))
+    (->> t1
+      (run-modes repo-dir
+        alien
+        "alien_serve_e2e_test"
+        "tests/ml/alien_serve_e2e_test.aln"
+        (list "--acr")
+        "ALIEN_SERVE_E2E_PASSED"
+        modes)
+      (run-marker-check repo-dir
+        "AlienServe structured setup and TP signaling PTX"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m40_serve_ptx_setup_test.aln")
+        nil
+        "ALIEN_SERVE_PTX_SETUP_PASSED")
+      (run-marker-check repo-dir
+        "M40 AlienServe Pure-Alien 76-kernel PTX + 48-export C11 ABI + Mock-libcuda E2E"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m40_serve_cuda_pure_aln_test.aln")
+        nil
+        "M40_SERVE_CUDA_PURE_ALN_OK")
+      (run-modes repo-dir
+        alien
+        "m15_tp4_itl_p99_sched_test"
+        "tests/ml/m15_tp4_itl_p99_sched_test.aln"
+        (list "--acr")
+        "M15_TP4_ITL_P99_SCHED_PASS"
+        modes))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str

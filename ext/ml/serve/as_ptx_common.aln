@@ -1,0 +1,234 @@
+;;; ext/ml/serve/as_ptx_common.aln -- Pure-Alien (--caps none) GIR helpers shared by AlienServe PTX emitters.
+;;;
+;;; Zero raw PTX strings, zero .local, zero bra.uni. Encodes frozen AsStepDesc / AsFsmGpuTable / AsTp*
+;;; byte offsets and reusable SIMT/reduction/quantization GIR builders.
+
+(module as_ptx_common
+  (import ptx_emit_cabi :as cg)
+  (export cat-ss ptr-params i32-params
+          i32i u32i u64i f32f vi32 vu32 vu64 vf32 vp
+          add-i32 sub-i32 mul-i32 add-u32 sub-u32 mul-u32 shl-u32 shr-u32 and-u32 or-u32 xor-u32
+          add-f32 sub-f32 mul-f32 max-f32 fma-f32
+          idx-i32 idx-u32 row-ptr-bf16 row-ptr-f32 row-ptr-u32 row-ptr-u16
+          desc-i32 desc-row-i32 desc-row-f32 desc-row-u64 pred-ld-i32 desc-i32-or
+          smem-off cta-sum-f32 cta-max-f32 bf16-finite-p f32-finite-p
+          quad-max-f32 quad-sum-f32 awq-dequant-nibble mma-bf16-ra zero-ra)
+
+  ;; Tail-recursive list flattener for O(N) GIR statement assembly.
+  (def- push-ss ((ys (list any)) (acc (list any))) -> (list any)
+    (if (null ys) acc (push-ss (cdr ys) (cons (car ys) acc))))
+
+  ;; Flattens a list of statement lists into one ordered list in O(N).
+  (def cat-ss ((xs (list (list any))) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (cat-ss (cdr xs) (push-ss (car xs) acc))))
+
+  ;; Builds a list of u64 device-pointer C-ABI parameters from names.
+  (def ptr-params ((names (list str))) -> (list any)
+    (if (null names) nil (cons (cg/cparam-ptr (car names)) (ptr-params (cdr names)))))
+
+  ;; Builds a list of signed i32 scalar C-ABI parameters from names.
+  (def i32-params ((names (list str))) -> (list any)
+    (if (null names) nil (cons (cg/cparam-scalar (car names) 'i32) (i32-params (cdr names)))))
+
+  ;; Typed literal and variable constructors.
+  (def i32i ((v i64)) -> any (cg/c-lit 'i32 v))
+  ;; Constructs typed GIR literal u32i.
+  (def u32i ((v i64)) -> any (cg/c-lit 'u32 v))
+  ;; Constructs typed GIR literal u64i.
+  (def u64i ((v i64)) -> any (cg/c-lit 'u64 v))
+  ;; Constructs typed GIR literal f32f.
+  (def f32f ((v f64)) -> any (cg/c-lit 'f32 v))
+  ;; Constructs typed GIR variable reference vi32.
+  (def vi32 ((n str)) -> any (cg/c-var 'i32 n))
+  ;; Constructs typed GIR variable reference vu32.
+  (def vu32 ((n str)) -> any (cg/c-var 'u32 n))
+  ;; Constructs typed GIR variable reference vu64.
+  (def vu64 ((n str)) -> any (cg/c-var 'u64 n))
+  ;; Constructs typed GIR variable reference vf32.
+  (def vf32 ((n str)) -> any (cg/c-var 'f32 n))
+  ;; Constructs typed GIR variable reference vp.
+  (def vp ((n str)) -> any (cg/c-var 'bool n))
+
+  ;; Typed arithmetic helpers.
+  (def add-i32 ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Constructs typed GIR binary operation sub-i32.
+  (def sub-i32 ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Constructs typed GIR binary operation mul-i32.
+  (def mul-i32 ((a any) (b any)) -> any (cg/c-binop 'i32 'mul a b))
+  ;; Constructs typed GIR binary operation add-u32.
+  (def add-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Constructs typed GIR binary operation sub-u32.
+  (def sub-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Constructs typed GIR binary operation mul-u32.
+  (def mul-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Constructs typed GIR binary operation shl-u32.
+  (def shl-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Constructs typed GIR binary operation shr-u32.
+  (def shr-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+  ;; Constructs typed GIR binary operation and-u32.
+  (def and-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Constructs typed GIR binary operation or-u32.
+  (def or-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Constructs typed GIR binary operation xor-u32.
+  (def xor-u32 ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Constructs typed GIR binary operation add-f32.
+  (def add-f32 ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Constructs typed GIR binary operation sub-f32.
+  (def sub-f32 ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Constructs typed GIR binary operation mul-f32.
+  (def mul-f32 ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Constructs typed GIR binary operation max-f32.
+  (def max-f32 ((a any) (b any)) -> any (cg/c-binop 'f32 'max a b))
+  ;; Constructs typed GIR binary operation fma-f32.
+  (def fma-f32 ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+
+  ;; Scales a nonnegative i32 index by element byte width into a u64 byte offset.
+  (def idx-i32 ((i any) (bytes i64)) -> any
+    (cg/c-idx-u64 (cg/c-bitcast 'u32 'i32 i) bytes))
+
+  ;; Scales a u32 index by element byte width into a u64 byte offset.
+  (def idx-u32 ((i any) (bytes i64)) -> any (cg/c-idx-u64 i bytes))
+
+  ;; Computes pointer to row * cols + col for 2-byte BF16/FP16 elements.
+  (def row-ptr-bf16 ((base any) (row any) (cols any) (col any)) -> any
+    (let* ((rc (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 row) (cg/c-cast 'u64 'i32 cols)))
+           (el (cg/c-binop 'u64 'add rc (cg/c-cast 'u64 'i32 col))))
+      (cg/c-ptr-add base (cg/c-binop 'u64 'shl el (u32i 1)))))
+
+  ;; Computes pointer to row * cols + col for 4-byte FP32 elements.
+  (def row-ptr-f32 ((base any) (row any) (cols any) (col any)) -> any
+    (let* ((rc (cg/c-binop 'u64 'mul (cg/c-cast 'u64 'i32 row) (cg/c-cast 'u64 'i32 cols)))
+           (el (cg/c-binop 'u64 'add rc (cg/c-cast 'u64 'i32 col))))
+      (cg/c-ptr-add base (cg/c-binop 'u64 'shl el (u32i 2)))))
+
+  ;; Computes pointer to row * cols + col for 4-byte u32/i32 elements.
+  (def row-ptr-u32 ((base any) (row any) (cols any) (col any)) -> any
+    (row-ptr-f32 base row cols col))
+
+  ;; Computes pointer to row * cols + col for 2-byte u16 elements.
+  (def row-ptr-u16 ((base any) (row any) (cols any) (col any)) -> any
+    (row-ptr-bf16 base row cols col))
+
+  ;; Loads a scalar i32 field at constant byte offset off from AsStepDesc pointer desc.
+  (def desc-i32 ((off i64)) -> any
+    (cg/c-ld 'i32 'global (cg/c-ptr-add (vu64 "desc") (u64i off))))
+
+  ;; Declares i32 var `name` and fills it with a PREDICATED global load of *(base + off) (Neon C1 / Sol M4).
+  ;; The ld.global executes ONLY when `base != NULL` and (when pred is non-nil) `pred` holds; otherwise `name` = dflt.
+  ;; Never lower a nullable-pointer load through cg/c-select: it becomes selp over an EAGER ld.global that faults on NULL.
+  (def pred-ld-i32 ((name str) (base any) (off i64) (pred any) (dflt any)) -> any
+    (let* ((nz (cg/c-cmp 'ne 'u64 base (u64i 0)))
+           (cnd (if (null pred) nz (cg/c-binop 'bool 'bit-and pred nz)))
+           (addr (if (fx= off 0) base (cg/c-ptr-add base (u64i off)))))
+      (cg/c-seq (list (cg/c-let name 'i32 dflt)
+                      (cg/c-pred-ld cnd name 'global 'i32 addr dflt)))))
+
+  ;; Declares i32 var `name` = AsStepDesc[off] when `desc != NULL` (and pred, if non-nil, holds) else dflt.
+  (def desc-i32-or ((name str) (off i64) (pred any) (dflt any)) -> any
+    (pred-ld-i32 name (vu64 "desc") off pred dflt))
+
+  ;; Loads an i32 array entry from AsStepDesc at base + row * 4.
+  (def desc-row-i32 ((base i64) (row any)) -> any
+    (cg/c-ld 'i32 'global (cg/c-ptr-add (vu64 "desc") (cg/c-binop 'u64 'add (u64i base) (idx-i32 row 4)))))
+
+  ;; Loads an f32 array entry from AsStepDesc at base + row * 4.
+  (def desc-row-f32 ((base i64) (row any)) -> any
+    (cg/c-ld 'f32 'global (cg/c-ptr-add (vu64 "desc") (cg/c-binop 'u64 'add (u64i base) (idx-i32 row 4)))))
+
+  ;; Loads a u64 array entry from AsStepDesc at base + row * 8.
+  (def desc-row-u64 ((base i64) (row any)) -> any
+    (cg/c-ld 'u64 'global (cg/c-ptr-add (vu64 "desc") (cg/c-binop 'u64 'add (u64i base) (idx-i32 row 8)))))
+
+  ;; Computes u32 shared address smem_base(name) + byte_off.
+  (def smem-off ((name str) (off any)) -> any
+    (add-u32 (cg/c-smem-base name) off))
+
+  ;; CTA-wide deterministic f32 sum reduction using shared float[32] symbol smem-name into out-var.
+  (def cta-sum-f32 ((val-var str) (smem-name str) (out-var str)) -> (list any)
+    (let ((tid (cg/c-coord 'tid-x))
+          (lane (and-u32 (cg/c-coord 'tid-x) (u32i 31)))
+          (wid (shr-u32 (cg/c-coord 'tid-x) (u32i 5)))
+          (nw (shr-u32 (cg/c-coord 'bdim-x) (u32i 5))))
+      (list
+        (cg/c-warp-sum-f32 val-var)
+        (cg/c-if (cg/c-cmp 'eq 'u32 lane (u32i 0))
+          (list (cg/c-st 'shared 'f32 (smem-off smem-name (shl-u32 wid (u32i 2))) (vf32 val-var))) nil)
+        (cg/c-sync 0)
+        (cg/c-let out-var 'f32 (f32f 0.0))
+        (cg/c-if (cg/c-cmp 'eq 'u32 wid (u32i 0))
+          (list
+            (cg/c-if (cg/c-cmp 'lt 'u32 tid nw)
+              (list (cg/c-set out-var 'f32 (cg/c-ld 'f32 'shared (smem-off smem-name (shl-u32 tid (u32i 2)))))) nil)
+            (cg/c-warp-sum-f32 out-var)
+            (cg/c-if (cg/c-cmp 'eq 'u32 tid (u32i 0))
+              (list (cg/c-st 'shared 'f32 (cg/c-smem-base smem-name) (vf32 out-var))) nil)) nil)
+        (cg/c-sync 0)
+        (cg/c-set out-var 'f32 (cg/c-ld 'f32 'shared (cg/c-smem-base smem-name)))
+        ;; Trailing barrier: no warp may overwrite broadcast slot 0 (next reduction) before every warp read it.
+        (cg/c-sync 0))))
+
+  ;; CTA-wide deterministic f32 max reduction using shared float[32] symbol smem-name into out-var.
+  (def cta-max-f32 ((val-var str) (smem-name str) (out-var str)) -> (list any)
+    (let ((tid (cg/c-coord 'tid-x))
+          (lane (and-u32 (cg/c-coord 'tid-x) (u32i 31)))
+          (wid (shr-u32 (cg/c-coord 'tid-x) (u32i 5)))
+          (nw (shr-u32 (cg/c-coord 'bdim-x) (u32i 5)))
+          (ninf (cg/c-bitcast 'f32 'u32 (u32i 4286578688))))
+      (list
+        (cg/c-warp-max-f32 val-var)
+        (cg/c-if (cg/c-cmp 'eq 'u32 lane (u32i 0))
+          (list (cg/c-st 'shared 'f32 (smem-off smem-name (shl-u32 wid (u32i 2))) (vf32 val-var))) nil)
+        (cg/c-sync 0)
+        (cg/c-let out-var 'f32 ninf)
+        (cg/c-if (cg/c-cmp 'eq 'u32 wid (u32i 0))
+          (list
+            (cg/c-if (cg/c-cmp 'lt 'u32 tid nw)
+              (list (cg/c-set out-var 'f32 (cg/c-ld 'f32 'shared (smem-off smem-name (shl-u32 tid (u32i 2)))))) nil)
+            (cg/c-warp-max-f32 out-var)
+            (cg/c-if (cg/c-cmp 'eq 'u32 tid (u32i 0))
+              (list (cg/c-st 'shared 'f32 (cg/c-smem-base smem-name) (vf32 out-var))) nil)) nil)
+        (cg/c-sync 0)
+        (cg/c-set out-var 'f32 (cg/c-ld 'f32 'shared (cg/c-smem-base smem-name)))
+        ;; Trailing barrier: protects broadcast slot 0 from the next reduction's lane-0 writes.
+        (cg/c-sync 0))))
+
+  ;; Exact IEEE BF16 finite predicate on u16 raw bits: (u & 0x7F80) != 0x7F80.
+  (def bf16-finite-p ((u16-e any)) -> any
+    (cg/c-cmp 'ne 'u32 (and-u32 (cg/c-cast 'u32 'u16 u16-e) (u32i 32640)) (u32i 32640)))
+
+  ;; Exact IEEE FP32 finite predicate via hardware testp.finite.f32.
+  (def f32-finite-p ((f-e any)) -> any (cg/c-testp-finite f-e))
+
+  ;; 4-lane quad butterfly max reduction on f32 variable vname.
+  (def quad-max-f32 ((vname str)) -> (list any)
+    (let ((m (u32i 4294967295)))
+      (list
+        (cg/c-set vname 'f32 (max-f32 (vf32 vname) (cg/c-shfl 'f32 'bfly (vf32 vname) (u32i 2) (u32i 31) m)))
+        (cg/c-set vname 'f32 (max-f32 (vf32 vname) (cg/c-shfl 'f32 'bfly (vf32 vname) (u32i 1) (u32i 31) m))))))
+
+  ;; 4-lane quad butterfly sum reduction on f32 variable vname.
+  (def quad-sum-f32 ((vname str)) -> (list any)
+    (let ((m (u32i 4294967295)))
+      (list
+        (cg/c-set vname 'f32 (add-f32 (vf32 vname) (cg/c-shfl 'f32 'bfly (vf32 vname) (u32i 2) (u32i 31) m)))
+        (cg/c-set vname 'f32 (add-f32 (vf32 vname) (cg/c-shfl 'f32 'bfly (vf32 vname) (u32i 1) (u32i 31) m))))))
+
+  ;; Dequantizes a 4-bit AWQ nibble at bit-shift sh from packed u32 word w using (scale, zero).
+  (def awq-dequant-nibble ((w any) (sh i64) (sc any) (zp any)) -> any
+    (let* ((nib (and-u32 (shr-u32 w (u32i sh)) (u32i 15)))
+           (q-f (cg/c-cast 'f32 'u32 nib)))
+      (mul-f32 (sub-f32 q-f zp) sc)))
+
+  ;; Emits one dense sm_80 m16n8k16 BF16 MMA accumulating into 4 slots of reg-array acc.
+  (def mma-bf16-ra ((acc str) (base i64) (a0 any) (a1 any) (a2 any) (a3 any) (b0 any) (b1 any)) -> any
+    (cg/c-mma 'm16n8k16 'bf16 'bf16 'f32 'f32
+              (list a0 a1 a2 a3) (list b0 b1)
+              (list (cg/c-ra-get 'f32 acc base) (cg/c-ra-get 'f32 acc (fx+ base 1))
+                    (cg/c-ra-get 'f32 acc (fx+ base 2)) (cg/c-ra-get 'f32 acc (fx+ base 3)))
+              (list (cg/c-ra-slot acc base) (cg/c-ra-slot acc (fx+ base 1))
+                    (cg/c-ra-slot acc (fx+ base 2)) (cg/c-ra-slot acc (fx+ base 3)))))
+
+  ;; Zero-initializes f32 register array aname[i..n).
+  (def zero-ra ((aname str) (i i64) (n i64)) -> (list any)
+    (if (fx>= i n) nil
+      (cons (cg/c-ra-set aname 'f32 i (f32f 0.0)) (zero-ra aname (fx+ i 1) n)))))

@@ -1,0 +1,937 @@
+;;; ext/ml/serve/as_cuda_ffi.aln -- CUDA Driver API, POSIX I/O, Typed Alien-S leaves,
+;;; and 64B-aligned AsEngine layout FFI for Pure-Alien AlienServe (+0 C LOC, zero libcudart).
+;;;
+;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY) + freestanding Typed Alien-S
+;;; as_plan_leaves.o + as_fsm_leaves.o. Preserves exact C11 ABI from alien_serve_cuda.h.
+
+(module as_cuda_ffi
+  (export
+    AS_MAX_BATCH AS_MAX_TOKENS AS_BLOCK_SIZE AS_MAX_BLOCKS_PER_SEQ
+    AS_MAX_BLOCK_DELTAS AS_PIPELINE_SLOTS AS_SPEC_MAX_K
+    AS_QUANT_BF16 AS_QUANT_AWQ_INT4 AS_QUANT_FP8_E4M3
+    AS_TP_ABI_VERSION AS_TP_MAX_RANKS AS_TP_MAX_FUSED_ROWS
+    AS_TP_TRANSPORT_AUTO AS_TP_TRANSPORT_P2P AS_TP_TRANSPORT_HOST AS_TP_TRANSPORT_DMA
+    AS_TP_GRAPH_NONE AS_TP_GRAPH_FUSED_PER_RANK AS_TP_GRAPH_MB2_PER_RANK AS_TP_GRAPH_DMA_SINGLE_PER_RANK
+    AS_TP_SCHED_NONE AS_TP_SCHED_FUSED AS_TP_SCHED_DMA_SINGLE AS_TP_SCHED_DMA_MB2 AS_TP_SCHED_HOST_DMA
+    AS_ARCH_LLAMA3 AS_ARCH_QWEN3
+    AS_MODEL_INFO_BYTES AS_STEP_DESC_BYTES AS_STEP_RESULT_BYTES AS_TP_CONFIG_BYTES AS_TP_INFO_BYTES
+    AS_FSM_MAX_SCHEMAS AS_FSM_STATE_DEAD AS_FSM_STATE_DONE AS_FSM_INIT_START
+    AS_SLOT_IDLE AS_SLOT_IN_FLIGHT AS_SLOT_DONE AS_SLOT_ABORTED
+    AS_LAYER_REC_BYTES LYR_SZ
+    LYR_IN_LN LYR_POST_LN LYR_Q_NORM LYR_K_NORM
+    LYR_QKV LYR_O LYR_GATE_UP LYR_DOWN LYR_KV
+    ENG_BYTES ENG_SZ ENG_PARK ENG_INFO ENG_TP_INFO ENG_POISONED ENG_USE_TP ENG_EN_GRAPHS ENG_LAST_GRAPH
+    ENG_ARCH_MAJ ENG_ARCH_MIN ENG_NUM_SMS ENG_U64_OK ENG_DMA_QUAL ENG_MAX_FUSED
+    ENG_SLOT_ST0 ENG_SLOT_ST1 ENG_SLOT_BAD0 ENG_SLOT_BAD1
+    ENG_DEV_ID ENG_HAS_CTX ENG_LAST_TOKS ENG_LAST_LOGS ENG_ALLOC_TOKS ENG_ALLOC_BATCH
+    ENG_PRIM_CTX ENG_REAL_GPU_BYTES ENG_LAST_WSLOT ENG_LAST_LSLOT ENG_DLOGITS1
+    ENG_STREAM ENG_EV0 ENG_EV1 ENG_HDESC0 ENG_HDESC1 ENG_HRES0 ENG_HRES1
+    ENG_DDESC0 ENG_DDESC1 ENG_DSAMP0 ENG_DSAMP1 ENG_DSPEC0 ENG_DSPEC1
+    ENG_DBT ENG_DKV ENG_DEMBED ENG_DFINAL_NORM ENG_DLM_HEAD ENG_DINV_FREQ
+    ENG_DHID ENG_DNORM ENG_DQKV ENG_DQ ENG_DATTN ENG_DPROJ ENG_DFFN ENG_DMLP
+    ENG_DXF16 ENG_DLOG_HID ENG_DLOGITS ENG_DPART ENG_DDEC_O ENG_DDEC_M ENG_DDEC_L
+    ENG_DFSM_SID ENG_DFSM_ST ENG_DFSM_TAB ENG_DSHARED
+    ENG_DTP_STAGE ENG_DTP_FLAGS ENG_DTP_ABORT ENG_DTP_EPOCH ENG_DTP_META
+    ENG_H_LAYERS ENG_H_BT_MIRROR ENG_H_PHYS_REF ENG_H_FSM_META
+    ENG_H_FSM_USED ENG_H_FSM_START ENG_H_FSM_NSTATES ENG_H_FSM_NEXT
+    ENG_MOD_CORE ENG_MOD_PROJ ENG_MOD_ATTN ENG_MOD_HOP
+    ENG_H_FSM_BOUND ENG_MODEL_DIR ENG_FSM_TRIE ENG_SLOT_NLOG0 ENG_SLOT_NLOG1 ENG_H_VSCRATCH
+    ENG_H_INVFREQ ENG_TIE_EMBED ENG_ROPE_L3
+    ENG_TMAP_X ENG_TMAP_W ENG_KARGS ENG_KPTRS ENG_SCR ENG_SCR_GUARD ENG_SCR_MEM
+    VS_DELTA_BITS VS_TOK_BITS VS_SEEN VS_EFF VS_BYTES
+    c-calloc c-aligned-alloc64 c-free c-memcpy c-memset c-time c-now-ms c-strlen c-read-cstr
+    c-read-buf-str c-strdup
+    c-fopen-rb c-fclose c-fsize c-fread-at
+    f16-bits-to-f32-bits f32-bits-to-bf16-bits
+    leaf-val-tp leaf-val-desc leaf-plan-bufs leaf-sel-splitk leaf-sel-tp-sched
+    leaf-apply-deltas leaf-undo-deltas leaf-val-kv-pages leaf-clear-slot leaf-bf16-argmax leaf-fsm-valid-utf8 leaf-fsm-build-mask
+    leaf-fsm-u2b leaf-fsm-decode-tok leaf-fsm-prune-live leaf-fsm-compact-next
+    leaf-fsm-eps-closure leaf-fsm-step-bytes leaf-fsm-scan-num leaf-fsm-exact-int leaf-fsm-parse-str
+    cu-init cu-dev-count cu-dev-get cu-dev-attr cu-prim-retain cu-prim-release
+    cu-ctx-get cu-ctx-set cu-ctx-dev cu-mem-info cu-addr-range cu-host-alloc cu-host-free
+    c-cancel-off c-cancel-on c-mu-lock c-mu-unlock reg-mu reg-buf
+    ctx-enter ctx-leave ctx-leave-f64 narrow-i32
+    cu-alloc cu-free cu-memset-async cu-htod-async cu-dtoh-async cu-htod-sync cu-dtoh-sync
+    cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev
+    cu-ev-new cu-ev-del cu-ev-rec cu-ev-query cu-ev-sync cu-tmap-encode
+    as-drv-pin-mod as-drv-launch
+    karg-u64 karg-i32 karg-f32 karg-ptr-ref karg-slice klaunch
+    eng-i32 eng-u64 eng-set-i32 eng-set-u64 eng-set-sized! eng-sized eng-park! eng-poison! eng-quarantine! quarantined? info-i32 info-u64 info-f32
+    tp-store! tp-store-u64! tp-load tp-snapshot
+    f32-to-bf16-u16 bf16-u16-to-f32)
+
+  ;; Public C11 ABI constants matching ext/ml/serve/alien_serve_cuda.h.
+  (def AS_MAX_BATCH () -> i64 256)
+  ;; Returns C11 ABI constant AS_MAX_TOKENS.
+  (def AS_MAX_TOKENS () -> i64 4096)
+  ;; Returns C11 ABI constant AS_BLOCK_SIZE.
+  (def AS_BLOCK_SIZE () -> i64 16)
+  ;; Returns C11 ABI constant AS_MAX_BLOCKS_PER_SEQ.
+  (def AS_MAX_BLOCKS_PER_SEQ () -> i64 2560)
+  ;; Returns C11 ABI constant AS_MAX_BLOCK_DELTAS.
+  (def AS_MAX_BLOCK_DELTAS () -> i64 8192)
+  ;; Returns C11 ABI constant AS_PIPELINE_SLOTS.
+  (def AS_PIPELINE_SLOTS () -> i64 2)
+  ;; Returns C11 ABI constant AS_SPEC_MAX_K.
+  (def AS_SPEC_MAX_K () -> i64 8)
+  ;; Returns C11 ABI constant AS_QUANT_BF16.
+  (def AS_QUANT_BF16 () -> i64 0)
+  ;; Returns C11 ABI constant AS_QUANT_AWQ_INT4.
+  (def AS_QUANT_AWQ_INT4 () -> i64 1)
+  ;; Returns C11 ABI constant AS_QUANT_FP8_E4M3.
+  (def AS_QUANT_FP8_E4M3 () -> i64 2)
+  ;; Returns C11 ABI constant AS_TP_ABI_VERSION.
+  (def AS_TP_ABI_VERSION () -> i64 1)
+  ;; Returns C11 ABI constant AS_TP_MAX_RANKS.
+  (def AS_TP_MAX_RANKS () -> i64 8)
+  ;; Returns C11 ABI constant AS_TP_MAX_FUSED_ROWS.
+  (def AS_TP_MAX_FUSED_ROWS () -> i64 64)
+  ;; Returns C11 ABI constant AS_TP_TRANSPORT_AUTO.
+  (def AS_TP_TRANSPORT_AUTO () -> i64 0)
+  ;; Returns C11 ABI constant AS_TP_TRANSPORT_P2P.
+  (def AS_TP_TRANSPORT_P2P () -> i64 1)
+  ;; Returns C11 ABI constant AS_TP_TRANSPORT_HOST.
+  (def AS_TP_TRANSPORT_HOST () -> i64 2)
+  ;; Returns C11 ABI constant AS_TP_TRANSPORT_DMA.
+  (def AS_TP_TRANSPORT_DMA () -> i64 3)
+  ;; Returns C11 ABI constant AS_TP_GRAPH_NONE.
+  (def AS_TP_GRAPH_NONE () -> i64 0)
+  ;; Returns C11 ABI constant AS_TP_GRAPH_FUSED_PER_RANK.
+  (def AS_TP_GRAPH_FUSED_PER_RANK () -> i64 1)
+  ;; Returns C11 ABI constant AS_TP_GRAPH_MB2_PER_RANK.
+  (def AS_TP_GRAPH_MB2_PER_RANK () -> i64 2)
+  ;; Returns C11 ABI constant AS_TP_GRAPH_DMA_SINGLE_PER_RANK.
+  (def AS_TP_GRAPH_DMA_SINGLE_PER_RANK () -> i64 3)
+  ;; Returns C11 ABI constant AS_TP_SCHED_NONE.
+  (def AS_TP_SCHED_NONE () -> i64 0)
+  ;; Returns C11 ABI constant AS_TP_SCHED_FUSED.
+  (def AS_TP_SCHED_FUSED () -> i64 1)
+  ;; Returns C11 ABI constant AS_TP_SCHED_DMA_SINGLE.
+  (def AS_TP_SCHED_DMA_SINGLE () -> i64 2)
+  ;; Returns C11 ABI constant AS_TP_SCHED_DMA_MB2.
+  (def AS_TP_SCHED_DMA_MB2 () -> i64 3)
+  ;; Returns C11 ABI constant AS_TP_SCHED_HOST_DMA.
+  (def AS_TP_SCHED_HOST_DMA () -> i64 4)
+  ;; Returns C11 ABI constant AS_ARCH_LLAMA3.
+  (def AS_ARCH_LLAMA3 () -> i64 0)
+  ;; Returns C11 ABI constant AS_ARCH_QWEN3.
+  (def AS_ARCH_QWEN3 () -> i64 1)
+  ;; Returns C11 ABI constant AS_MODEL_INFO_BYTES.
+  (def AS_MODEL_INFO_BYTES () -> i64 120)
+  ;; Returns C11 ABI constant AS_STEP_DESC_BYTES.
+  (def AS_STEP_DESC_BYTES () -> i64 179312)
+  ;; Returns C11 ABI constant AS_STEP_RESULT_BYTES.
+  (def AS_STEP_RESULT_BYTES () -> i64 1068)
+  ;; Returns C11 ABI constant AS_TP_CONFIG_BYTES.
+  (def AS_TP_CONFIG_BYTES () -> i64 64)
+  ;; Returns C11 ABI constant AS_TP_INFO_BYTES.
+  (def AS_TP_INFO_BYTES () -> i64 56)
+  ;; Returns C11 ABI constant AS_FSM_MAX_SCHEMAS.
+  (def AS_FSM_MAX_SCHEMAS () -> i64 32)
+  ;; Returns C11 ABI constant AS_FSM_STATE_DEAD.
+  (def AS_FSM_STATE_DEAD () -> i64 -1)
+  ;; Returns C11 ABI constant AS_FSM_STATE_DONE.
+  (def AS_FSM_STATE_DONE () -> i64 -2)
+  ;; Returns C11 ABI constant AS_FSM_INIT_START.
+  (def AS_FSM_INIT_START () -> i64 -3)
+  ;; Returns C11 ABI constant AS_SLOT_IDLE.
+  (def AS_SLOT_IDLE () -> i64 0)
+  ;; Returns C11 ABI constant AS_SLOT_IN_FLIGHT.
+  (def AS_SLOT_IN_FLIGHT () -> i64 1)
+  ;; Returns C11 ABI constant AS_SLOT_DONE.
+  (def AS_SLOT_DONE () -> i64 2)
+  ;; Returns C11 ABI constant AS_SLOT_ABORTED.
+  (def AS_SLOT_ABORTED () -> i64 3)
+
+  ;; Per-layer host weight descriptor record layout (512 B per layer: the 256 B pointer record below, then the byte size of
+  ;; every device allocation behind a pointer slot at the slot offset + LYR_SZ, so a free always knows the exact size).
+  ;; Each projection slot holds 6 u64s (48 B): +0 qw/w_bf16, +8 scales, +16 zeros, +24 qw_marlin, +32 sz_col, +40 sz_row.
+  (def AS_LAYER_REC_BYTES () -> i64 512)
+  ;; Byte distance from a pointer slot of the layer record to the exact byte size of the allocation it owns.
+  (def LYR_SZ () -> i64 256)
+  ;; Returns per-layer record byte offset LYR_IN_LN.
+  (def LYR_IN_LN () -> i64 0)
+  ;; Returns per-layer record byte offset LYR_POST_LN.
+  (def LYR_POST_LN () -> i64 8)
+  ;; Returns per-layer record byte offset LYR_Q_NORM.
+  (def LYR_Q_NORM () -> i64 16)
+  ;; Returns per-layer record byte offset LYR_K_NORM.
+  (def LYR_K_NORM () -> i64 24)
+  ;; Returns per-layer record byte offset LYR_QKV.
+  (def LYR_QKV () -> i64 32)
+  ;; Returns per-layer record byte offset LYR_O.
+  (def LYR_O () -> i64 80)
+  ;; Returns per-layer record byte offset LYR_GATE_UP.
+  (def LYR_GATE_UP () -> i64 128)
+  ;; Returns per-layer record byte offset LYR_DOWN.
+  (def LYR_DOWN () -> i64 176)
+  ;; Returns per-layer record byte offset LYR_KV.
+  (def LYR_KV () -> i64 224)
+
+  ;; AsEngine internal byte layout (strictly 64B-aligned via posix_memalign, 5632 B total): the 4096 B record below, the
+  ;; exact byte size of the device allocation behind every pointer slot at [ENG_SZ + slot offset) (slots < 1408), and
+  ;; ENG_PARK: 4 x (pointer, bytes) temporaries whose stream drain failed (freed by destroy after a confirmed drain).
+  (def ENG_BYTES () -> i64 5632)
+  ;; Byte distance from an AsEngine pointer slot (offset < 1408) to the exact byte size of the allocation it owns.
+  (def ENG_SZ () -> i64 4096)
+  ;; Offset of the 4 parked (pointer, bytes) temporary slots.
+  (def ENG_PARK () -> i64 5504)
+  ;; Returns AsEngine struct byte offset ENG_INFO.
+  (def ENG_INFO () -> i64 0) ;; AsModelInfo (120 B)
+  ;; Returns AsEngine struct byte offset ENG_TP_INFO.
+  (def ENG_TP_INFO () -> i64 128) ;; AsTpInfo (56 B)
+  ;; Pipeline slot (+1; 0 = none) of the most recent WAITED step: the only step whose per-slot logits are readable.
+  (def ENG_LAST_WSLOT () -> i64 184)
+  ;; Pipeline slot (+1; 0 = none) of the most recent LAUNCHED step: owner of the shared hidden/logits-hidden buffers.
+  (def ENG_LAST_LSLOT () -> i64 188)
+  ;; Returns AsEngine struct byte offset ENG_POISONED.
+  (def ENG_POISONED () -> i64 192)
+  ;; Returns AsEngine struct byte offset ENG_USE_TP.
+  (def ENG_USE_TP () -> i64 196)
+  ;; Returns AsEngine struct byte offset ENG_EN_GRAPHS.
+  (def ENG_EN_GRAPHS () -> i64 200)
+  ;; Returns AsEngine struct byte offset ENG_LAST_GRAPH.
+  (def ENG_LAST_GRAPH () -> i64 204)
+  ;; Returns AsEngine struct byte offset ENG_ARCH_MAJ.
+  (def ENG_ARCH_MAJ () -> i64 208)
+  ;; Returns AsEngine struct byte offset ENG_ARCH_MIN.
+  (def ENG_ARCH_MIN () -> i64 212)
+  ;; Returns AsEngine struct byte offset ENG_NUM_SMS.
+  (def ENG_NUM_SMS () -> i64 216)
+  ;; Returns AsEngine struct byte offset ENG_U64_OK.
+  (def ENG_U64_OK () -> i64 220)
+  ;; Returns AsEngine struct byte offset ENG_DMA_QUAL.
+  (def ENG_DMA_QUAL () -> i64 224)
+  ;; Returns AsEngine struct byte offset ENG_MAX_FUSED.
+  (def ENG_MAX_FUSED () -> i64 228)
+  ;; Returns AsEngine struct byte offset ENG_SLOT_ST0.
+  (def ENG_SLOT_ST0 () -> i64 232)
+  ;; Returns AsEngine struct byte offset ENG_SLOT_ST1.
+  (def ENG_SLOT_ST1 () -> i64 236)
+  ;; Returns AsEngine struct byte offset ENG_SLOT_BAD0.
+  (def ENG_SLOT_BAD0 () -> i64 240)
+  ;; Returns AsEngine struct byte offset ENG_SLOT_BAD1.
+  (def ENG_SLOT_BAD1 () -> i64 244)
+  ;; Returns AsEngine struct byte offset ENG_DEV_ID.
+  (def ENG_DEV_ID () -> i64 248)
+  ;; Returns AsEngine struct byte offset ENG_HAS_CTX.
+  (def ENG_HAS_CTX () -> i64 252)
+  ;; Returns AsEngine struct byte offset ENG_LAST_TOKS.
+  (def ENG_LAST_TOKS () -> i64 256)
+  ;; Returns AsEngine struct byte offset ENG_LAST_LOGS.
+  (def ENG_LAST_LOGS () -> i64 260)
+  ;; Returns AsEngine struct byte offset ENG_ALLOC_TOKS.
+  (def ENG_ALLOC_TOKS () -> i64 264)
+  ;; Returns AsEngine struct byte offset ENG_ALLOC_BATCH.
+  (def ENG_ALLOC_BATCH () -> i64 268)
+  ;; Returns AsEngine struct byte offset ENG_PRIM_CTX.
+  (def ENG_PRIM_CTX () -> i64 272)
+  ;; Returns AsEngine struct byte offset ENG_REAL_GPU_BYTES.
+  (def ENG_REAL_GPU_BYTES () -> i64 280)
+  ;; Returns AsEngine struct byte offset ENG_STREAM.
+  (def ENG_STREAM () -> i64 288)
+  ;; Returns AsEngine struct byte offset ENG_EV0.
+  (def ENG_EV0 () -> i64 296)
+  ;; Returns AsEngine struct byte offset ENG_EV1.
+  (def ENG_EV1 () -> i64 304)
+  ;; Returns AsEngine struct byte offset ENG_HDESC0.
+  (def ENG_HDESC0 () -> i64 312)
+  ;; Returns AsEngine struct byte offset ENG_HDESC1.
+  (def ENG_HDESC1 () -> i64 320)
+  ;; Returns AsEngine struct byte offset ENG_HRES0.
+  (def ENG_HRES0 () -> i64 328)
+  ;; Returns AsEngine struct byte offset ENG_HRES1.
+  (def ENG_HRES1 () -> i64 336)
+  ;; Returns AsEngine struct byte offset ENG_DDESC0.
+  (def ENG_DDESC0 () -> i64 344)
+  ;; Returns AsEngine struct byte offset ENG_DDESC1.
+  (def ENG_DDESC1 () -> i64 352)
+  ;; Returns AsEngine struct byte offset ENG_DSAMP0.
+  (def ENG_DSAMP0 () -> i64 360)
+  ;; Returns AsEngine struct byte offset ENG_DSAMP1.
+  (def ENG_DSAMP1 () -> i64 368)
+  ;; Returns AsEngine struct byte offset ENG_DSPEC0.
+  (def ENG_DSPEC0 () -> i64 376)
+  ;; Returns AsEngine struct byte offset ENG_DSPEC1.
+  (def ENG_DSPEC1 () -> i64 384)
+  ;; Returns AsEngine struct byte offset ENG_DBT.
+  (def ENG_DBT () -> i64 392)
+  ;; Returns AsEngine struct byte offset ENG_DKV.
+  (def ENG_DKV () -> i64 400)
+  ;; Returns AsEngine struct byte offset ENG_DEMBED.
+  (def ENG_DEMBED () -> i64 408)
+  ;; Returns AsEngine struct byte offset ENG_DFINAL_NORM.
+  (def ENG_DFINAL_NORM () -> i64 416)
+  ;; Returns AsEngine struct byte offset ENG_DLM_HEAD.
+  (def ENG_DLM_HEAD () -> i64 424)
+  ;; Returns AsEngine struct byte offset ENG_DINV_FREQ.
+  (def ENG_DINV_FREQ () -> i64 432)
+  ;; Returns AsEngine struct byte offset ENG_DHID.
+  (def ENG_DHID () -> i64 440)
+  ;; Returns AsEngine struct byte offset ENG_DNORM.
+  (def ENG_DNORM () -> i64 448)
+  ;; Returns AsEngine struct byte offset ENG_DQKV.
+  (def ENG_DQKV () -> i64 456)
+  ;; Returns AsEngine struct byte offset ENG_DQ.
+  (def ENG_DQ () -> i64 464)
+  ;; Returns AsEngine struct byte offset ENG_DATTN.
+  (def ENG_DATTN () -> i64 472)
+  ;; Returns AsEngine struct byte offset ENG_DPROJ.
+  (def ENG_DPROJ () -> i64 480)
+  ;; Returns AsEngine struct byte offset ENG_DFFN.
+  (def ENG_DFFN () -> i64 488)
+  ;; Returns AsEngine struct byte offset ENG_DMLP.
+  (def ENG_DMLP () -> i64 496)
+  ;; Returns AsEngine struct byte offset ENG_DXF16.
+  (def ENG_DXF16 () -> i64 504)
+  ;; Returns AsEngine struct byte offset ENG_DLOG_HID.
+  (def ENG_DLOG_HID () -> i64 512)
+  ;; Returns AsEngine struct byte offset ENG_DLOGITS.
+  (def ENG_DLOGITS () -> i64 520)
+  ;; Returns AsEngine struct byte offset ENG_DPART.
+  (def ENG_DPART () -> i64 528)
+  ;; Returns AsEngine struct byte offset ENG_DDEC_O.
+  (def ENG_DDEC_O () -> i64 536)
+  ;; Returns AsEngine struct byte offset ENG_DDEC_M.
+  (def ENG_DDEC_M () -> i64 544)
+  ;; Returns AsEngine struct byte offset ENG_DDEC_L.
+  (def ENG_DDEC_L () -> i64 552)
+  ;; Returns AsEngine struct byte offset ENG_DFSM_SID.
+  (def ENG_DFSM_SID () -> i64 560)
+  ;; Returns AsEngine struct byte offset ENG_DFSM_ST.
+  (def ENG_DFSM_ST () -> i64 568)
+  ;; Returns AsEngine struct byte offset ENG_DFSM_TAB.
+  (def ENG_DFSM_TAB () -> i64 576)
+  ;; Returns AsEngine struct byte offset ENG_DSHARED.
+  (def ENG_DSHARED () -> i64 584)
+  ;; Returns AsEngine struct byte offset ENG_DTP_STAGE.
+  (def ENG_DTP_STAGE () -> i64 592)
+  ;; Returns AsEngine struct byte offset ENG_DTP_FLAGS.
+  (def ENG_DTP_FLAGS () -> i64 600)
+  ;; Returns AsEngine struct byte offset ENG_DTP_ABORT.
+  (def ENG_DTP_ABORT () -> i64 608)
+  ;; Returns AsEngine struct byte offset ENG_DTP_EPOCH.
+  (def ENG_DTP_EPOCH () -> i64 616)
+  ;; Returns AsEngine struct byte offset ENG_DTP_META.
+  (def ENG_DTP_META () -> i64 624)
+  ;; Returns AsEngine struct byte offset ENG_H_LAYERS.
+  (def ENG_H_LAYERS () -> i64 632)
+  ;; Returns AsEngine struct byte offset ENG_H_BT_MIRROR.
+  (def ENG_H_BT_MIRROR () -> i64 640)
+  ;; Returns AsEngine struct byte offset ENG_H_PHYS_REF.
+  (def ENG_H_PHYS_REF () -> i64 648)
+  ;; Returns AsEngine struct byte offset ENG_H_FSM_META.
+  (def ENG_H_FSM_META () -> i64 656) ;; Host FSM GPU-ptr tracker: 32*u64 d_bm (+0) + 32*u64 d_ns (+256)
+  ;; Returns AsEngine struct byte offset ENG_H_FSM_USED.
+  (def ENG_H_FSM_USED () -> i64 672) ;; 32 x i32 (128 B)
+  ;; Returns AsEngine struct byte offset ENG_H_FSM_START.
+  (def ENG_H_FSM_START () -> i64 800) ;; 32 x i32 (128 B)
+  ;; Returns AsEngine struct byte offset ENG_H_FSM_NSTATES.
+  (def ENG_H_FSM_NSTATES () -> i64 928) ;; 32 x i32 (128 B)
+  ;; Returns AsEngine struct byte offset ENG_H_FSM_NEXT.
+  (def ENG_H_FSM_NEXT () -> i64 1056) ;; 32 x u64 (256 B) -> ends at 1312
+  ;; Returns AsEngine struct byte offset ENG_MOD_CORE.
+  (def ENG_MOD_CORE () -> i64 1312)
+  ;; Returns AsEngine struct byte offset ENG_MOD_PROJ.
+  (def ENG_MOD_PROJ () -> i64 1320)
+  ;; Returns AsEngine struct byte offset ENG_MOD_ATTN.
+  (def ENG_MOD_ATTN () -> i64 1328)
+  ;; Returns AsEngine struct byte offset ENG_MOD_HOP.
+  (def ENG_MOD_HOP () -> i64 1336)
+  ;; Persistent per-seq_slot FSM binding table (256 x u8, 0 = unbound, else schema_id + 1).
+  (def ENG_H_FSM_BOUND () -> i64 1344)
+  ;; Heap copy of the model_dir C string (tokenizer.json is resolved lazily from it).
+  (def ENG_MODEL_DIR () -> i64 1352)
+  ;; Lazily built host vocab byte-trie record used by the AlienFSM compiler.
+  (def ENG_FSM_TRIE () -> i64 1360)
+  ;; Sample rows produced by the last launched step of pipeline slot 0 (prev_out_idx validation).
+  (def ENG_SLOT_NLOG0 () -> i64 1368)
+  ;; Sample rows produced by the last launched step of pipeline slot 1.
+  (def ENG_SLOT_NLOG1 () -> i64 1372)
+  ;; Host validation scratch (delta bitmap + token bitmap + undo log), VS_BYTES long.
+  (def ENG_H_VSCRATCH () -> i64 1376)
+  ;; Host FP32 RoPE inv_freq[64] table (256 B) computed at config parse time.
+  (def ENG_H_INVFREQ () -> i64 1384)
+  ;; i32 tie_word_embeddings flag parsed from config.json.
+  (def ENG_TIE_EMBED () -> i64 1392)
+  ;; i32 1 when llama3 rope_scaling is active.
+  (def ENG_ROPE_L3 () -> i64 1396)
+  ;; Device logits buffer of pipeline slot 1 (slot 0 uses ENG_DLOGITS): the two slots NEVER clobber each other.
+  (def ENG_DLOGITS1 () -> i64 1400)
+  ;; Validation scratch layout: 81920 B (seq_slot, logical_block) delta bitmap | 512 B token bitmap |
+  ;; 32 B seq-slot bitmap | 256 B effective FSM-bound table | 32 B duplicate-logits-slot bitmap.
+  (def VS_DELTA_BITS () -> i64 0)
+  ;; Returns byte offset of the 4096-bit token coverage bitmap inside the validation scratch.
+  (def VS_TOK_BITS () -> i64 81920)
+  ;; Returns byte offset of the 256-bit seq-slot uniqueness bitmap (also the duplicate-logits-row bitmap).
+  (def VS_SEEN () -> i64 82432)
+  ;; Returns byte offset of the 256 B effective FSM-bound staging table.
+  (def VS_EFF () -> i64 82464)
+  ;; Returns total byte size of the validation scratch.
+  (def VS_BYTES () -> i64 82752)
+  ;; Returns AsEngine struct byte offset ENG_TMAP_X.
+  (def ENG_TMAP_X () -> i64 1408) ;; Strictly 64B/128B aligned CUtensorMap (128 B)
+  ;; Returns AsEngine struct byte offset ENG_TMAP_W.
+  (def ENG_TMAP_W () -> i64 1536) ;; Strictly 64B/128B aligned CUtensorMap (128 B)
+  ;; Returns AsEngine struct byte offset ENG_KARGS.
+  (def ENG_KARGS () -> i64 1664) ;; 64 x 8 B kernel arg storage (512 B)
+  ;; Returns AsEngine struct byte offset ENG_KPTRS.
+  (def ENG_KPTRS () -> i64 2176) ;; 64 x 8 B void* arg table (512 B)
+  ;; Returns AsEngine struct byte offset ENG_SCR.
+  (def ENG_SCR () -> i64 2688) ;; 1408 B scratch for cu* out-params & clock_gettime
+  ;; Returns offset (relative to ENG_SCR) of the 8-byte context-guard slot.
+  (def ENG_SCR_GUARD () -> i64 1344)
+  ;; Returns offset (relative to ENG_SCR) of the 16-byte cuMemGetInfo out slot.
+  (def ENG_SCR_MEM () -> i64 1360)
+
+  ;; POSIX libc bindings.
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-pmemalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-time "time" ((t c-ptr)) -> i64)
+  (extern-c x-clk "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c x-strlen "strlen" ((s c-ptr)) -> u64)
+  (extern-c x-fopen "fopen" ((p c-str) (m c-str)) -> c-ptr)
+  (extern-c x-fclose "fclose" ((f c-ptr)) -> i32)
+  (extern-c x-fseek "fseek" ((f c-ptr) (off i64) (wh i32)) -> i32)
+  (extern-c x-ftell "ftell" ((f c-ptr)) -> i64)
+  (extern-c x-fread "fread" ((buf c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+  (extern-c x-memchr "memchr" ((s c-ptr) (c i32) (n u64)) -> c-ptr)
+
+  ;; Shared h100_cu_driver.c hidden helpers (+0 C LOC).
+  (extern-c x-pin-mod "h100_cu_pin_mod" ((mid i32) (ptx c-str) (st c-ptr)) -> i64)
+  ;; Per-DSO static registry storage of the shared shim (8 KiB zeroed buffer + its mutex): the only process-level
+  ;; mutable state of this library (the leaked-allocation quarantine of as_quar.aln), plus the cancellation mask that
+  ;; brackets every lock of it.
+  (extern-c x-reg-mu "h100_cu_reg_mu" () -> c-ptr)
+  (extern-c x-reg-buf "h100_cu_reg_buf" () -> c-ptr)
+  (extern-c x-cancel-off "h100_cu_cancel_off" () -> i32)
+  (extern-c x-cancel-on "h100_cu_cancel_on" ((old i32)) -> void)
+  (extern-c x-mu-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+  (extern-c x-mu-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c x-launch "h100_cu_launch"
+    ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
+
+  ;; Freestanding Typed Alien-S planning/validation/FSM leaves (as_plan_leaves.o + as_fsm_leaves.o).
+  (extern-c x-val-tp "as_leaf_validate_tp_cfg" ((cfg c-ptr) (n i64)) -> i64)
+  (extern-c x-val-desc "as_leaf_validate_step_desc"
+    ((d c-ptr) (dn i64) (aux c-ptr) (an i64) (wk c-ptr) (wn i64)) -> i64)
+  (extern-c x-undo-d "as_leaf_undo_block_deltas" ((bt c-ptr) (bn i64) (pr c-ptr) (pn i64) (d c-ptr) (dn i64)) -> i64)
+  (extern-c x-val-kv "as_leaf_validate_kv_pages" ((d c-ptr) (dn i64) (bt c-ptr) (bn i64) (pr c-ptr) (pn i64)) -> i64)
+  (extern-c x-plan-bufs "as_leaf_plan_buffers"
+    ((p c-ptr) (pn i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c x-sel-sk "as_leaf_select_splitk" ((m i64) (n i64) (k i64) (q i64) (sm90 i64)) -> i64)
+  (extern-c x-sel-tps "as_leaf_select_tp_sched" ((p c-ptr) (pn i64)) -> i64)
+  (extern-c x-tp-st32 "as_leaf_tp_store_u32" ((s c-ptr) (n i64) (off i64) (v i64)) -> i64)
+  (extern-c x-tp-st64 "as_leaf_tp_store_u64" ((s c-ptr) (n i64) (off i64) (v i64)) -> i64)
+  (extern-c x-tp-ld "as_leaf_tp_load" ((s c-ptr) (n i64) (off i64) (w i64)) -> i64)
+  (extern-c x-tp-snap "as_leaf_tp_snapshot" ((src c-ptr) (sn i64) (dst c-ptr) (dn i64)) -> i64)
+  (extern-c x-apply-d "as_leaf_apply_block_deltas" ((bt c-ptr) (bn i64) (pr c-ptr) (pn i64) (d c-ptr) (dn i64)) -> i64)
+  (extern-c x-clr-slot "as_leaf_clear_seq_slot" ((bt c-ptr) (bn i64) (pr c-ptr) (pn i64) (ss i64)) -> i64)
+  (extern-c x-argmax "as_leaf_bf16_argmax_finite" ((lg c-ptr) (ln i64) (v i64) (r i64)) -> i64)
+  (extern-c x-fsm-utf8 "as_fsm_valid_utf8" ((s c-ptr) (n i64)) -> i64)
+  (extern-c x-fsm-mask "as_fsm_build_tok_mask"
+    ((cn c-ptr) (nb i64) (cm c-ptr) (mb i64) (vc i64) (mw i64)) -> i64)
+  (extern-c x-fsm-u2b "as_fsm_build_u2b" ((u c-ptr) (n i64)) -> i64)
+  (extern-c x-fsm-dec "as_fsm_decode_bpe_tok"
+    ((src c-ptr) (n i64) (u2b c-ptr) (ub i64) (out c-ptr) (cap i64)) -> i64)
+  (extern-c x-fsm-prune "as_fsm_prune_tok_live"
+    ((h c-ptr) (hb i64) (w c-ptr) (wb i64) (mr c-ptr) (mb i64)) -> i64)
+  (extern-c x-fsm-compact "as_fsm_compact_tok_next" ((h c-ptr) (hb i64) (mr c-ptr) (mb i64)) -> i64)
+  (extern-c x-fsm-eps "as_fsm_eps_closure" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (m c-ptr) (mn i64)) -> i64)
+  (extern-c x-fsm-step "as_fsm_step_bytes" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c x-fsm-scan "as_fsm_scan_num" ((s c-ptr) (n i64) (strict i64)) -> i64)
+  (extern-c x-fsm-xint "as_fsm_exact_int" ((s c-ptr) (n i64) (o c-ptr) (ob i64)) -> i64)
+  (extern-c x-fsm-pstr "as_fsm_parse_str" ((s c-ptr) (n i64) (o c-ptr) (cap i64) (strict i64)) -> i64)
+
+  ;; CUDA Driver API bindings (libcuda.so.1; zero libcudart).
+  (extern-c x-cu-init "cuInit" ((f u32)) -> i32)
+  (extern-c x-cu-dev-cnt "cuDeviceGetCount" ((out c-ptr)) -> i32)
+  (extern-c x-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+  (extern-c x-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c x-cu-prim-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c x-cu-prim-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c x-cu-ctx-get "cuCtxGetCurrent" ((out c-ptr)) -> i32)
+  (extern-c x-cu-ctx-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+  (extern-c x-cu-ctx-dev "cuCtxGetDevice" ((out c-ptr)) -> i32)
+  (extern-c x-cu-meminfo "cuMemGetInfo_v2" ((free c-ptr) (total c-ptr)) -> i32)
+  (extern-c x-cu-addr-range "cuMemGetAddressRange_v2" ((base c-ptr) (size c-ptr) (p u64)) -> i32)
+  (extern-c x-cu-halloc "cuMemAllocHost_v2" ((out c-ptr) (sz u64)) -> i32)
+  (extern-c x-cu-hfree "cuMemFreeHost" ((p c-ptr)) -> i32)
+  (extern-c x-cu-alloc "cuMemAlloc_v2" ((out c-ptr) (sz u64)) -> i32)
+  (extern-c x-cu-free "cuMemFree_v2" ((p u64)) -> i32)
+  (extern-c x-cu-memset "cuMemsetD8Async" ((p u64) (v u32) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-htod "cuMemcpyHtoDAsync_v2" ((d u64) (s c-ptr) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-dtoh "cuMemcpyDtoHAsync_v2" ((d c-ptr) (s u64) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-htod-s "cuMemcpyHtoD_v2" ((d u64) (s c-ptr) (n u64)) -> i32)
+  (extern-c x-cu-dtoh-s "cuMemcpyDtoH_v2" ((d c-ptr) (s u64) (n u64)) -> i32)
+  (extern-c x-cu-st-new "cuStreamCreate" ((out c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-st-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-wait "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-ev-new "cuEventCreate" ((out c-ptr) (f u32)) -> i32)
+  (extern-c x-cu-ev-del "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-ev-qry "cuEventQuery" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-tmap "cuTensorMapEncodeTiled"
+    ((tm c-ptr) (dt i32) (rk u32) (gp c-ptr) (gd c-ptr) (gs c-ptr) (bd c-ptr) (es c-ptr) (il i32) (sw i32) (l2 i32) (oob i32)) -> i32)
+
+  ;; Process-level registry storage (zeroed, 8 KiB) and its mutex; both live as long as the DSO.
+  (def reg-mu () -> int !ffi (x-reg-mu))
+  (def reg-buf () -> int !ffi (x-reg-buf))
+  ;; Masks pthread cancellation (returns the old state) BEFORE the registry mutex is taken; c-cancel-on restores it AFTER unlock.
+  (def c-cancel-off () -> i64 !ffi (x-cancel-off))
+  (def c-cancel-on ((old i64)) -> i64 !ffi (x-cancel-on old) 0)
+  (def c-mu-lock ((mu int)) -> i64 !ffi (x-mu-lock mu))
+  (def c-mu-unlock ((mu int)) -> i64 !ffi (x-mu-unlock mu))
+
+  ;; Allocates zeroed memory via calloc.
+  (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
+
+  ;; Allocates a 64-byte-aligned zeroed buffer via posix_memalign (required for CUtensorMap).
+  (def c-aligned-alloc64 ((sz i64)) -> int !ffi
+    (let ((slot (x-calloc 1 16)))
+      (if (= slot 0) 0
+        (let ((rc (x-pmemalign slot 64 sz))
+              (p (ffi-read-u64 slot 0)))
+          (x-free slot)
+          (if (or (not (fx= rc 0)) (= p 0)) 0
+            (progn (x-memset p 0 sz) p))))))
+
+  ;; Frees heap pointer p when non-NULL.
+  (def c-free ((p int)) -> i64 !ffi (if (not (= p 0)) (x-free p) nil) 0)
+
+  ;; Copies n bytes from s to d via libc memcpy.
+  (def c-memcpy ((d int) (s int) (n i64)) -> int !ffi (x-memcpy d s n))
+
+  ;; Fills n bytes of d with byte v via libc memset.
+  (def c-memset ((d int) (v i64) (n i64)) -> int !ffi (x-memset d v n))
+
+  ;; Returns current POSIX epoch time in seconds.
+  (def c-time () -> i64 !ffi (x-time 0))
+
+  ;; Returns monotonic wall-clock milliseconds using clock_gettime(CLOCK_MONOTONIC) with scratch buf scr.
+  (def c-now-ms ((scr int)) -> f64 !ffi
+    (if (fx= (x-clk 1 scr) 0)
+      (f64+ (f64* (f64 (ffi-read-u64 scr 0)) 1000.0)
+            (f64/ (f64 (ffi-read-u64 scr 8)) 1000000.0))
+      0.0))
+
+  ;; Returns byte length of NUL-terminated C string s (0 when NULL).
+  (def c-strlen ((s int)) -> i64 !ffi (if (= s 0) 0 (x-strlen s)))
+
+  ;; Copies a NUL-terminated C string pointer s (bounded to max-n bytes) into an Alien string with ONE bulk copy.
+  (def c-read-cstr ((s int) (max-n i64)) -> str !ffi
+    (if (= s 0) ""
+      (let* ((n0 (c-strlen s))
+             (n (if (fx> n0 max-n) max-n n0)))
+        (if (fx<= n 0) "" (ffi-read-str s n)))))
+
+  ;; Copies exactly n buffer bytes into an Alien string with one bulk copy; returns nil on an embedded NUL byte.
+  (def c-read-buf-str ((buf int) (n i64)) -> any !ffi
+    (cond
+      ((or (= buf 0) (fx< n 0)) nil)
+      ((fx= n 0) "")
+      ((not (= (x-memchr buf 0 n) 0)) nil)
+      (t (ffi-read-str buf n))))
+
+  ;; Duplicates the NUL-terminated C string s (<= max-n bytes) into a calloc'd buffer (0 on failure / NULL).
+  (def c-strdup ((s int) (max-n i64)) -> int !ffi
+    (if (= s 0) 0
+      (let* ((n0 (c-strlen s))
+             (n (if (fx> n0 max-n) max-n n0))
+             (d (x-calloc 1 (fx+ n 1))))
+        (if (= d 0) 0 (progn (if (fx> n 0) (x-memcpy d s n) nil) d)))))
+
+  ;; Opens path in binary read mode via fopen.
+  (def c-fopen-rb ((path str)) -> int !ffi (x-fopen path "rb"))
+
+  ;; Closes a FILE* handle when non-NULL.
+  (def c-fclose ((fp int)) -> i64 !ffi (if (= fp 0) 0 (x-fclose fp)))
+
+  ;; Returns total byte size of open FILE* fp, or -1 on error.
+  (def c-fsize ((fp int)) -> i64 !ffi
+    (if (or (= fp 0) (not (fx= (x-fseek fp 0 2) 0))) -1
+      (let ((sz (x-ftell fp)))
+        (x-fseek fp 0 0)
+        sz)))
+
+  ;; Reads exactly n bytes from FILE* fp at byte offset off into buffer dst; returns 0 on success.
+  (def c-fread-at ((fp int) (off i64) (dst int) (n i64)) -> i64 !ffi
+    (cond
+      ((fx= n 0) 0)
+      ((or (= fp 0) (= dst 0) (fx< off 0) (not (fx= (x-fseek fp off 0) 0))) -1)
+      ((fx= (x-fread dst 1 n fp) n) 0)
+      (t -1)))
+
+  ;; Converts an IEEE f64 value to round-to-nearest-even BF16 u16 bits using scratch buf scr.
+  (def f32-to-bf16-u16 ((scr int) (v f64)) -> i64 !ffi
+    (ffi-write-f32 scr 0 v)
+    (let ((u (ffi-read-u32 scr 0)))
+      (if (fx= (fxand u 2139095040) 2139095040)
+        (if (not (fx= (fxand u 8388607) 0)) (fxor (fxshr u 16) 64) (fxshr u 16))
+        (let* ((lsb (fxand (fxshr u 16) 1))
+               (rb (fx+ 32767 lsb)))
+          (fxand (fxshr (fx+ u rb) 16) 65535)))))
+
+  ;; Converts a BF16 u16 bit pattern to exact IEEE f32 (returned as f64) using scratch buf scr.
+  (def bf16-u16-to-f32 ((scr int) (u16 i64)) -> f64 !ffi
+    (ffi-write-i32 scr 0 (fxshl (fxand u16 65535) 16))
+    (ffi-read-f32 scr 0))
+
+  ;; Returns the index of the highest set bit of m (1 <= m < 1024), tail-recursively.
+  (def- msb-pos ((m i64) (p i64)) -> i64
+    (if (fx<= m 1) p (msb-pos (fxshr m 1) (fx+ p 1))))
+
+  ;; Exact IEEE binary16 -> binary32 bit-pattern widening (zero, subnormal, normal, Inf/NaN).
+  (def f16-bits-to-f32-bits ((h i64)) -> i64
+    (let* ((sg (fxshl (fxand h 32768) 16))
+           (e (fxand (fxshr h 10) 31))
+           (m (fxand h 1023)))
+      (cond
+        ((fx= e 31) (fxor sg (fxor 2139095040 (fxshl m 13))))
+        ((fx> e 0) (fxor sg (fxor (fxshl (fx+ e 112) 23) (fxshl m 13))))
+        ((fx= m 0) sg)
+        (t (let ((p (msb-pos m 0)))
+             (fxor sg (fxor (fxshl (fx+ p 103) 23) (fxand (fxshl m (fx- 23 p)) 8388607))))))))
+
+  ;; Round-to-nearest-even binary32 bit-pattern -> BF16 u16 (NaN quieted, Inf exact).
+  (def f32-bits-to-bf16-bits ((u i64)) -> i64
+    (if (fx= (fxand u 2139095040) 2139095040)
+      (if (not (fx= (fxand u 8388607) 0)) (fxor (fxshr u 16) 64) (fxshr u 16))
+      (let ((lsb (fxand (fxshr u 16) 1)))
+        (fxand (fxshr (fx+ u (fx+ 32767 lsb)) 16) 65535))))
+
+  ;; Guard-page safe AsTpConfig validation leaf wrapper.
+  (def leaf-val-tp ((cfg int)) -> i64 !ffi (x-val-tp cfg 64))
+
+  ;; Full cross-field AsStepDesc validation leaf wrapper. aux scratch (144 B at scr) receives
+  ;; {max_kv_blocks, vocab, max_pos, prev_step_sample_rows} + a copy of the 32 x i32 fsm_used flags;
+  ;; vwork is the zeroed-by-leaf validation scratch (delta bitmap | token bitmap | seq-slot bitmap).
+  (def leaf-val-desc ((d int) (scr int) (mkb i64) (vs i64) (mpos i64) (prev-rows i64) (fsm-used int) (vwork int)) -> i64 !ffi
+    (ffi-write-i32 scr 0 mkb)
+    (ffi-write-i32 scr 4 vs)
+    (ffi-write-i32 scr 8 mpos)
+    (ffi-write-i32 scr 12 prev-rows)
+    (x-memcpy (+ scr 16) fsm-used 128)
+    (x-val-desc d 179312 scr 144 vwork 82464))
+
+  ;; TP-sharded buffer planner leaf wrapper.
+  (def leaf-plan-bufs ((h i64) (ffn i64) (nl i64) (nq i64) (nkv i64) (v i64) (q i64) (kb i64) (tp i64) (out int)) -> i64 !ffi
+    (let ((p (+ out 64)))
+      (ffi-write-i32 p 0 h) (ffi-write-i32 p 8 ffn) (ffi-write-i32 p 16 nl)
+      (ffi-write-i32 p 24 nq) (ffi-write-i32 p 32 nkv) (ffi-write-i32 p 40 v)
+      (ffi-write-i32 p 48 q) (ffi-write-i32 p 56 kb) (ffi-write-i32 p 64 tp)
+      (x-plan-bufs p 72 out 40)))
+
+  ;; Split-K selector leaf wrapper.
+  (def leaf-sel-splitk ((m i64) (n i64) (k i64) (q i64) (sm90 i64)) -> i64 !ffi (x-sel-sk m n k q sm90))
+
+  ;; TP collective schedule selector leaf wrapper.
+  (def leaf-sel-tp-sched ((scr int) (m i64) (h i64) (tp i64) (tr i64) (mb i64) (cut i64) (p2p i64)) -> i64 !ffi
+    (ffi-write-i32 scr 0 m) (ffi-write-i32 scr 4 h) (ffi-write-i32 scr 8 tp)
+    (ffi-write-i32 scr 12 tr) (ffi-write-i32 scr 16 mb) (ffi-write-i32 scr 20 cut) (ffi-write-i32 scr 24 p2p)
+    (x-sel-tps scr 28))
+
+  ;; Host block-table mirror delta application leaf wrapper (bt holds the mirror + 32 KiB undo log).
+  (def leaf-apply-deltas ((bt int) (pr int) (d int) (mkb i64)) -> i64 !ffi
+    (x-apply-d bt 2654208 pr (fx* mkb 4) d 179312))
+
+  ;; Exact rollback of a previously applied delta set via the undo log stored after the mirror.
+  (def leaf-undo-deltas ((bt int) (pr int) (d int) (mkb i64)) -> i64 !ffi
+    (x-undo-d bt 2654208 pr (fx* mkb 4) d 179312))
+
+  ;; KV page mapping + write-ownership validation (run AFTER the step's deltas were applied).
+  (def leaf-val-kv-pages ((d int) (bt int) (pr int) (mkb i64)) -> i64 !ffi
+    (x-val-kv d 179312 bt 2654208 pr (fx* mkb 4)))
+
+  ;; Host block-table seq_slot clear leaf wrapper.
+  (def leaf-clear-slot ((bt int) (pr int) (ss i64) (mkb i64)) -> i64 !ffi
+    (x-clr-slot bt 2621440 pr (fx* mkb 4) ss))
+
+  ;; Finite-only BF16 deterministic argmax leaf wrapper (returns -1 when all non-finite).
+  (def leaf-bf16-argmax ((lg int) (nb i64) (v i64) (r i64)) -> i64 !ffi (x-argmax lg nb v r))
+
+  ;; Strict RFC 3629 UTF-8 validator leaf wrapper (from as_fsm_leaves.o).
+  (def leaf-fsm-valid-utf8 ((s int) (n i64)) -> i64 !ffi (x-fsm-utf8 s n))
+
+  ;; Token bitmask builder leaf wrapper (from as_fsm_leaves.o).
+  (def leaf-fsm-build-mask ((cn int) (nb i64) (cm int) (mb i64) (vc i64) (mw i64)) -> i64 !ffi
+    (x-fsm-mask cn nb cm mb vc mw))
+
+  ;; Builds the 512-entry GPT-2 ByteLevel unicode-to-byte table (1024 B) via the Typed Alien-S leaf.
+  (def leaf-fsm-u2b ((u2b int)) -> i64 !ffi (x-fsm-u2b u2b 1024))
+
+  ;; Decodes one ByteLevel BPE token string src[0..n) into out[0..cap); returns length > 0 or <= 0 on failure.
+  (def leaf-fsm-decode-tok ((src int) (n i64) (u2b int) (out int) (cap i64)) -> i64 !ffi
+    (x-fsm-dec src n u2b 1024 out cap))
+
+  ;; Token-level backward liveness pruning leaf wrapper (returns live_S or 0).
+  (def leaf-fsm-prune-live ((h int) (hb i64) (w int) (wb i64) (mr int) (mb i64)) -> i64 !ffi
+    (x-fsm-prune h hb w wb mr mb))
+
+  ;; In-place token-table compaction leaf wrapper (returns 1 on success).
+  (def leaf-fsm-compact-next ((h int) (hb i64) (mr int) (mb i64)) -> i64 !ffi
+    (x-fsm-compact h hb mr mb))
+
+  ;; Flat CSR NFA epsilon-closure bitset leaf wrapper (from as_fsm_leaves.o): returns 1 on success, 0 on work-cap/bounds.
+  (def leaf-fsm-eps-closure ((csr int) (cn i64) (bs int) (bn i64) (mk int) (mn i64)) -> i64 !ffi
+    (x-fsm-eps csr cn bs bn mk mn))
+
+  ;; Flat CSR NFA byte-transition fanout leaf wrapper (from as_fsm_leaves.o): returns active byte count or -1.
+  (def leaf-fsm-step-bytes ((csr int) (cn i64) (bs int) (bn i64) (ob int) (on i64)) -> i64 !ffi
+    (x-fsm-step csr cn bs bn ob on))
+
+  ;; Exact JSON number lexeme scanner leaf wrapper (from as_fsm_leaves.o): src[0..n) -> (has_frac_or_exp << 32) | consumed,
+  ;; or -1 on invalid RFC 8259 syntax (strict != 0 also rejects leading zeros and lexemes longer than 64 bytes).
+  (def leaf-fsm-scan-num ((s int) (n i64) (strict i64)) -> i64 !ffi (x-fsm-scan s n strict))
+
+  ;; Exact decimal/scientific integer leaf wrapper (from as_fsm_leaves.o): 1 and the exact |v| <= 2^53 in out[0..8) when
+  ;; the number lexeme s[0..n) is an exact integer, else 0.
+  (def leaf-fsm-exact-int ((s int) (n i64) (out int)) -> i64 !ffi (x-fsm-xint s n out 8))
+
+  ;; Strict RFC 8259 string leaf wrapper (from as_fsm_leaves.o): decodes the string starting at s[0] == '"' into
+  ;; out[0..cap); returns (consumed << 32) | out_len, -2 when out is too small, or -1 on a syntax/UTF-8 error.
+  (def leaf-fsm-parse-str ((s int) (n i64) (out int) (cap i64)) -> i64 !ffi (x-fsm-pstr s n out cap 1))
+
+  ;; Narrows an already range-checked (0..2^31-1) `int` to i64 via scratch slot scr (type-checker bridge).
+  (def narrow-i32 ((scr int) (v int)) -> i64 !ffi (ffi-write-i32 scr 0 v) (ffi-read-i32 scr 0))
+
+  ;; Engine struct accessors.
+  (def eng-i32 ((e int) (off i64)) -> i64 !ffi (ffi-read-i32 e off))
+  ;; Reads or writes AsEngine field via eng-u64.
+  (def eng-u64 ((e int) (off i64)) -> int !ffi (ffi-read-u64 e off))
+  ;; Reads or writes AsEngine field via eng-set-i32.
+  (def eng-set-i32 ((e int) (off i64) (v i64)) -> i64 !ffi (ffi-write-i32 e off v) 0)
+  ;; Reads or writes AsEngine field via eng-set-u64.
+  (def eng-set-u64 ((e int) (off i64) (v int)) -> i64 !ffi (ffi-write-u64 e off v) 0)
+  ;; Stores device pointer p in AsEngine pointer slot off together with the exact byte size sz of its allocation.
+  (def eng-set-sized! ((e int) (off i64) (p int) (sz i64)) -> i64 !ffi
+    (ffi-write-u64 e off p) (ffi-write-i64 e (fx+ off (ENG_SZ)) sz) 0)
+  ;; Exact byte size recorded for the allocation behind AsEngine pointer slot off (0 when none).
+  (def eng-sized ((e int) (off i64)) -> i64 !ffi (ffi-read-i64-fx e (fx+ off (ENG_SZ))))
+  ;; First free slot of the 4 park slots from i, or -1.
+  (def- park-slot ((e int) (i i64)) -> i64 !ffi
+    (cond ((fx>= i 4) -1)
+          ((= (ffi-read-u64 e (fx+ (ENG_PARK) (fx* i 16))) 0) i)
+          (t (park-slot e (fx+ i 1)))))
+  ;; Parks the temporary device allocation (p, sz) whose stream drain FAILED (a kernel may still touch it, so it is not freed
+  ;; now): it is accounted as resident and eng-destroy frees it, through the process quarantine, after a confirmed drain.
+  ;; Returns 1 when parked (0 for a NULL pointer; a full park never happens: the failed drain poisons the engine).
+  (def eng-park! ((e int) (p int) (sz i64)) -> i64 !ffi
+    (let ((slot (park-slot e 0)))
+      (if (or (= p 0) (fx< slot 0)) 0
+        (progn
+          (ffi-write-u64 e (fx+ (ENG_PARK) (fx* slot 16)) p)
+          (ffi-write-i64 e (fx+ (fx+ (ENG_PARK) (fx* slot 16)) 8) sz)
+          (ffi-write-u64 e (ENG_REAL_GPU_BYTES) (+ (ffi-read-u64 e (ENG_REAL_GPU_BYTES)) sz))
+          1))))
+  ;; Poisons eng (AsTpInfo.poisoned = 1 + the engine flag) so every later launch/wait/diagnostic fails closed; returns err.
+  ;; A quarantine mark (ENG_POISONED == 2, see eng-quarantine!) is never downgraded to 1.
+  (def eng-poison! ((e int) (err i64)) -> i64 !ffi
+    (if (fx= (ffi-read-i32 e (ENG_POISONED)) 2) nil (ffi-write-i32 e (ENG_POISONED) 1))
+    (tp-store! e 36 1)
+    err)
+  ;; Poisons eng like eng-poison! AND marks it QUARANTINED (ENG_POISONED == 2): a legacy-stream copy whose NULL-stream
+  ;; fence failed may still be in flight against some buffer it owns, so teardown frees NOTHING it owns. Returns err.
+  (def eng-quarantine! ((e int) (err i64)) -> i64 !ffi
+    (ffi-write-i32 e (ENG_POISONED) 2)
+    (tp-store! e 36 1)
+    err)
+  ;; AsTpInfo is read lock-free (as_engine_get_tp_info / as_ffi_get_tp_info) while the owner thread runs steps, poisons the
+  ;; engine or compiles schemas: every write of a published engine's AsTpInfo field at byte offset off is a RELEASE store
+  ;; (tp-store! for the i32 fields, tp-store-u64! for total_gpu_mem_bytes at 48) and every lock-free read an ACQUIRE load
+  ;; (tp-load, w = 4 or 8; tp-snapshot copies the whole 56 B struct to out field by field). Typed Alien-S leaves.
+  (def tp-store! ((e int) (off i64) (v i64)) -> i64 !ffi (x-tp-st32 (+ e (ENG_TP_INFO)) (AS_TP_INFO_BYTES) off v))
+  ;; Release-stores the 64-bit AsTpInfo field at off of e (see tp-store!).
+  (def tp-store-u64! ((e int) (off i64) (v int)) -> i64 !ffi (x-tp-st64 (+ e (ENG_TP_INFO)) (AS_TP_INFO_BYTES) off v))
+  ;; Acquire-loads the AsTpInfo field at off of e (w = 4: i32, w = 8: i64).
+  (def tp-load ((e int) (off i64) (w i64)) -> i64 !ffi (x-tp-ld (+ e (ENG_TP_INFO)) (AS_TP_INFO_BYTES) off w))
+  ;; Lock-free acquire snapshot of e's AsTpInfo into the caller's struct out (56 B); 0 or -1.
+  (def tp-snapshot ((e int) (out int)) -> i64 !ffi
+    (x-tp-snap (+ e (ENG_TP_INFO)) (AS_TP_INFO_BYTES) out (AS_TP_INFO_BYTES)))
+  ;; True iff e carries the quarantine mark of eng-quarantine!.
+  (def quarantined? ((e int)) -> bool !ffi (fx= (ffi-read-i32 e (ENG_POISONED)) 2))
+  ;; Reads AsModelInfo field via info-i32.
+  (def info-i32 ((e int) (off i64)) -> i64 !ffi (ffi-read-i32 e (fx+ (ENG_INFO) off)))
+  ;; Reads AsModelInfo field via info-u64.
+  (def info-u64 ((e int) (off i64)) -> int !ffi (ffi-read-u64 e (fx+ (ENG_INFO) off)))
+  ;; Reads AsModelInfo field via info-f32.
+  (def info-f32 ((e int) (off i64)) -> f64 !ffi (ffi-read-f32 e (fx+ (ENG_INFO) off)))
+
+  ;; CUDA Driver API wrappers returning (rc . val) pairs or rc.
+  (def cu-init () -> i64 !ffi (x-cu-init 0))
+  ;; Thin CUDA Driver API wrapper for cu-dev-count.
+  (def cu-dev-count ((scr int)) -> (pair i64 i64) !ffi
+    (let ((rc (x-cu-dev-cnt scr))) (cons rc (ffi-read-i32 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-dev-get.
+  (def cu-dev-get ((scr int) (ord i64)) -> (pair i64 i64) !ffi
+    (let ((rc (x-cu-dev-get scr ord))) (cons rc (ffi-read-i32 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-dev-attr.
+  (def cu-dev-attr ((scr int) (attr i64) (dev i64)) -> (pair i64 i64) !ffi
+    (let ((rc (x-cu-dev-attr scr attr dev))) (cons rc (ffi-read-i32 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-prim-retain.
+  (def cu-prim-retain ((scr int) (dev i64)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((rc (x-cu-prim-ret scr dev))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-prim-release.
+  (def cu-prim-release ((dev i64)) -> i64 !ffi (x-cu-prim-rel dev))
+  ;; Thin CUDA Driver API wrapper for cu-ctx-get.
+  (def cu-ctx-get ((scr int)) -> (pair i64 int) !ffi
+    (let ((rc (x-cu-ctx-get scr))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-ctx-set.
+  (def cu-ctx-set ((ctx int)) -> i64 !ffi (x-cu-ctx-set ctx))
+  ;; Thin CUDA Driver API wrapper for cu-ctx-dev.
+  (def cu-ctx-dev ((scr int)) -> (pair i64 i64) !ffi
+    (let ((rc (x-cu-ctx-dev scr))) (cons rc (ffi-read-i32 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cuMemGetInfo_v2 returning (rc . (free . total)) via 16 B scratch scr.
+  (def cu-mem-info ((scr int)) -> (pair i64 (pair i64 i64)) !ffi
+    (ffi-write-u64 scr 0 0) (ffi-write-u64 scr 8 0)
+    (let ((rc (x-cu-meminfo scr (+ scr 8))))
+      (cons rc (cons (ffi-read-i64-fx scr 0) (ffi-read-i64-fx scr 8)))))
+  ;; Thin CUDA Driver API wrapper for cuMemGetAddressRange_v2 returning (rc . (base . allocation_bytes)) via 16 B scratch scr.
+  (def cu-addr-range ((scr int) (p int)) -> (pair i64 (pair int i64)) !ffi
+    (ffi-write-u64 scr 0 0) (ffi-write-u64 scr 8 0)
+    (let ((rc (x-cu-addr-range scr (+ scr 8) p)))
+      (cons rc (cons (ffi-read-u64 scr 0) (ffi-read-i64-fx scr 8)))))
+  ;; Thin CUDA Driver API wrapper for pinned host allocation (cuMemAllocHost_v2); returns (rc . ptr) with zeroed memory.
+  (def cu-host-alloc ((scr int) (sz i64)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((rc (x-cu-halloc scr sz)))
+      (if (and (fx= rc 0) (not (= (ffi-read-u64 scr 0) 0)))
+        (progn (x-memset (ffi-read-u64 scr 0) 0 sz) (cons 0 (ffi-read-u64 scr 0)))
+        (cons (if (fx= rc 0) -1 rc) 0))))
+  ;; Thin CUDA Driver API wrapper for cuMemFreeHost (NULL-safe).
+  (def cu-host-free ((p int)) -> i64 !ffi (if (= p 0) 0 (x-cu-hfree p)))
+
+  ;; Checked CUDA context guard: saves the caller's current context into (cdr result) and installs ctx.
+  ;; Result (rc . prev): rc 0 = entered (leave restores prev), 1 = no-op (ctx == 0), <0 = failure (nothing changed).
+  (def ctx-enter ((ctx int) (gslot int)) -> (pair i64 int) !ffi
+    (if (= ctx 0) (cons 1 0)
+      (let ((gr (x-cu-ctx-get gslot)))
+        (if (not (fx= gr 0)) (cons -22 0)
+          (let ((prev (ffi-read-u64 gslot 0)))
+            (if (not (fx= (x-cu-ctx-set ctx) 0)) (cons -22 0) (cons 0 prev)))))))
+
+  ;; f64-returning variant of ctx-leave: a failed restore of the caller's context turns a non-negative diagnostic
+  ;; value into the error value -23.0 (every f64 diagnostic reports errors as a negative number).
+  (def ctx-leave-f64 ((g (pair i64 int)) (r f64)) -> f64 !ffi
+    (cond
+      ((fx= (ctx-leave g 0) 0) r)
+      ((f64< r 0.0) r)
+      (t -23.0)))
+
+  ;; Restores the caller context saved by ctx-enter and returns r, or -23 when r >= 0 but the restore failed.
+  (def ctx-leave ((g (pair i64 int)) (r i64)) -> i64 !ffi
+    (if (fx= (car g) 0)
+      (let ((rc (x-cu-ctx-set (cdr g))))
+        (if (and (not (fx= rc 0)) (fx>= r 0)) -23 r))
+      r))
+
+  ;; Thin CUDA Driver API wrapper for cu-alloc.
+  (def cu-alloc ((scr int) (sz i64)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0)
+    (let ((rc (x-cu-alloc scr sz))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-free.
+  (def cu-free ((p int)) -> i64 !ffi (if (= p 0) 0 (x-cu-free p)))
+  ;; Thin CUDA Driver API wrapper for cu-memset-async.
+  (def cu-memset-async ((p int) (v i64) (n i64) (st int)) -> i64 !ffi (x-cu-memset p v n st))
+  ;; Thin CUDA Driver API wrapper for cu-htod-async.
+  (def cu-htod-async ((d int) (s int) (n i64) (st int)) -> i64 !ffi (x-cu-htod d s n st))
+  ;; Thin CUDA Driver API wrapper for cu-dtoh-async.
+  (def cu-dtoh-async ((d int) (s int) (n i64) (st int)) -> i64 !ffi (x-cu-dtoh d s n st))
+  ;; Ordering rule: a pageable synchronous HtoD may return once the bytes are STAGED (the DMA can still be running) and
+  ;; it runs on the legacy NULL stream, which does not order against the CU_STREAM_NON_BLOCKING engine / diagnostic
+  ;; streams. Draining the NULL stream makes the bytes visible to every later launch on ANY stream (AWQ repack, FSM
+  ;; bind, inv_freq, diagnostics), and the host source may then be released at once.
+
+  ;; Fence rule: a failed cuMemcpyHtoD_v2 launched no DMA, so its destination is safe to cuMemFree; a failed NULL-stream
+  ;; fence AFTER a successful copy leaves the legacy-stream DMA possibly PENDING, so the destination must never reach
+  ;; cuMemFree and the owner (the engine / diagnostic record that owns it) is QUARANTINED.
+
+  ;; Synchronous cuMemcpyHtoD_v2 then cuStreamSynchronize(NULL) for a destination owned by own: returns 0, the copy
+  ;; rc (> 0, nothing in flight), or -24 after quarantining own because the fence failed (see the fence rule).
+  (def cu-htod-sync ((own int) (d int) (s int) (n i64)) -> i64 !ffi
+    (let ((rc (x-cu-htod-s d s n)))
+      (cond ((not (fx= rc 0)) rc)
+            ((fx= (cu-stream-sync 0) 0) 0)
+            (t (eng-quarantine! own -24)))))
+  ;; Synchronous cuMemcpyDtoH_v2: the destination is fully written (or untouched) when this returns.
+  (def cu-dtoh-sync ((d int) (s int) (n i64)) -> i64 !ffi (x-cu-dtoh-s d s n))
+  ;; Thin CUDA Driver API wrapper for cu-stream-new.
+  (def cu-stream-new ((scr int)) -> (pair i64 int) !ffi
+    (let ((rc (x-cu-st-new scr 1))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-stream-del.
+  (def cu-stream-del ((st int)) -> i64 !ffi (if (= st 0) 0 (x-cu-st-del st)))
+  ;; Thin CUDA Driver API wrapper for cu-stream-sync.
+  (def cu-stream-sync ((st int)) -> i64 !ffi (x-cu-st-sync st))
+  ;; Thin CUDA Driver API wrapper for cu-stream-wait-ev.
+  (def cu-stream-wait-ev ((st int) (ev int)) -> i64 !ffi (x-cu-st-wait st ev 0))
+  ;; Thin CUDA Driver API wrapper for cu-ev-new.
+  (def cu-ev-new ((scr int)) -> (pair i64 int) !ffi
+    (let ((rc (x-cu-ev-new scr 2))) (cons rc (ffi-read-u64 scr 0))))
+  ;; Thin CUDA Driver API wrapper for cu-ev-del.
+  (def cu-ev-del ((ev int)) -> i64 !ffi (if (= ev 0) 0 (x-cu-ev-del ev)))
+  ;; Thin CUDA Driver API wrapper for cu-ev-rec.
+  (def cu-ev-rec ((ev int) (st int)) -> i64 !ffi (x-cu-ev-rec ev st))
+  ;; Thin CUDA Driver API wrapper for cu-ev-query.
+  (def cu-ev-query ((ev int)) -> i64 !ffi (x-cu-ev-qry ev))
+  ;; Thin CUDA Driver API wrapper for cu-ev-sync.
+  (def cu-ev-sync ((ev int)) -> i64 !ffi (x-cu-ev-sync ev))
+
+  ;; Encodes a 2D Hopper TMA tensor map into 64B-aligned tm with explicit CUDA dtype dt
+  ;; (dt=6 FLOAT16, dt=9 BFLOAT16, dt=0 UINT8; never 7 FLOAT32) and SWIZZLE_128B.
+  (def cu-tmap-encode ((tm int) (dt i64) (gp int) (d0 i64) (d1 i64) (b0 i64) (b1 i64) (scr int)) -> i64 !ffi
+    (let ((eb (if (fx= dt 0) 1 2)))
+      (ffi-write-u64 scr 0 d0) (ffi-write-u64 scr 8 d1)
+      (ffi-write-u64 scr 16 (fx* d0 eb))
+      (ffi-write-i32 scr 24 b0) (ffi-write-i32 scr 28 b1)
+      (ffi-write-i32 scr 32 1) (ffi-write-i32 scr 36 1)
+      (x-cu-tmap tm dt 2 gp scr (+ scr 16) (+ scr 24) (+ scr 32) 0 3 0 0)))
+
+  ;; Pins one PTX module via shared h100_cu_driver.c.
+  (def as-drv-pin-mod ((mid i64) (ptx str) (st int)) -> int !ffi (x-pin-mod mid ptx st))
+
+  ;; Launches one pinned PTX kernel via shared h100_cu_driver.c.
+  (def as-drv-launch ((tok int) (fn str) (gx i64) (gy i64) (gz i64)
+                      (bx i64) (by i64) (bz i64) (sm i64) (st int) (pp int)) -> i64 !ffi
+    (x-launch tok fn gx gy gz bx by bz sm st pp))
+
+  ;; Stores one u64 kernel parameter into slot idx and wires kptrs[idx] -> &kargs[idx].
+  (def karg-u64 ((eng int) (idx i64) (v int)) -> i64 !ffi
+    (let ((slot (+ eng (fx+ (ENG_KARGS) (fx* idx 8)))))
+      (ffi-write-u64 slot 0 v)
+      (ffi-write-u64 (+ eng (fx+ (ENG_KPTRS) (fx* idx 8))) 0 slot)
+      0))
+
+  ;; Stores one i32 kernel parameter into slot idx and wires kptrs[idx] -> &kargs[idx].
+  (def karg-i32 ((eng int) (idx i64) (v i64)) -> i64 !ffi
+    (let ((slot (+ eng (fx+ (ENG_KARGS) (fx* idx 8)))))
+      (ffi-write-i32 slot 0 v)
+      (ffi-write-u64 (+ eng (fx+ (ENG_KPTRS) (fx* idx 8))) 0 slot)
+      0))
+
+  ;; Stores one f32 kernel parameter into slot idx and wires kptrs[idx] -> &kargs[idx].
+  (def karg-f32 ((eng int) (idx i64) (v f64)) -> i64 !ffi
+    (let ((slot (+ eng (fx+ (ENG_KARGS) (fx* idx 8)))))
+      (ffi-write-f32 slot 0 v)
+      (ffi-write-u64 (+ eng (fx+ (ENG_KPTRS) (fx* idx 8))) 0 slot)
+      0))
+
+  ;; Wires kptrs[idx] directly to an external by-value buffer (e.g. CUtensorMap or AsTpFusedPtrs).
+  (def karg-ptr-ref ((eng int) (idx i64) (addr int)) -> i64 !ffi
+    (ffi-write-u64 (+ eng (fx+ (ENG_KPTRS) (fx* idx 8))) 0 addr)
+    0)
+
+  ;; Stores a (ptr, len) pair into slots idx and idx+1 for ml.gpu_ir slice parameters.
+  (def karg-slice ((eng int) (idx i64) (ptr int) (n i64)) -> i64 !ffi
+    (karg-u64 eng idx ptr)
+    (karg-u64 eng (fx+ idx 1) n))
+
+  ;; Launches kernel fn from module token tok using eng's wired kptrs table.
+  (def klaunch ((eng int) (tok int) (fn str) (gx i64) (gy i64) (gz i64)
+                (bx i64) (by i64) (bz i64) (sm i64) (st int)) -> i64 !ffi
+    (as-drv-launch tok fn gx gy gz bx by bz sm st (+ eng (ENG_KPTRS)))))

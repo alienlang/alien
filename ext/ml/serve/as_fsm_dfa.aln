@@ -1,0 +1,227 @@
+;;; ext/ml/serve/as_fsm_dfa.aln -- Pure-Alien NFA -> byte-level DFA subset construction for AlienFSM
+;;; (trans[S][256] int16 with -1 = dead, per-state accept flag, <= 512 states).
+;;;
+;;; The construction runs on the already-linked freestanding Typed Alien-S bitset leaves of as_fsm_leaves.o:
+;;;   as_fsm_step_bytes   one pass over the RANGE/ACCEPT members of a DFA state touching only the byte edges that
+;;;                       exist (O(K + edges + active bytes), never 256 x K), returning the next NFA set per byte;
+;;;   as_fsm_eps_closure  native-ctz epsilon closure over a flat CSR with an explicit max_work cap.
+;;; DFA states are keyed by their KERNEL bitset (closure minus SPLIT states), which is canonical by construction:
+;;; no sorting at all (the previous O(K^2) insertion sort is gone). Every leaf call is work-capped, so a hostile
+;;; schema fails closed (returns 0) instead of burning unbounded time.
+
+(module as_fsm_dfa
+  (import as_cuda_ffi :as cu)
+  (export dfa-build dfa-free dfa-states dfa-trans dfa-accept dfa-start)
+
+  ;; Maximum DFA states (matches the legacy AS_FSM_MAX_STATES budget; ids fit int16).
+  (def- MAXS () -> i64 512)
+  ;; Maximum NFA states the bitset leaves accept (AS_FSM_MAX_NFA_STATES).
+  (def- MAX_NFA () -> i64 16384)
+  ;; Total work budget handed to each bitset leaf for one whole build (shared across all of its calls).
+  (def- MAX_WORK () -> i64 134217728)
+
+  ;; DFA record: +0 trans ptr, +8 accept ptr, +16 nstates i32, +20 start i32, +24 pool ptr (kernel bitsets, MAXS x
+  ;; words x 8 B), +32 words i32.
+  ;; Returns the number of DFA states / transition table / accept flags / start state of a DFA record.
+  (def dfa-states ((d int)) -> i64 !ffi (ffi-read-i32 d 16))
+  ;; Returns the pointer to the int16 transition table [S][256].
+  (def dfa-trans ((d int)) -> int !ffi (ffi-read-u64 d 0))
+  ;; Returns the pointer to the u8 accept flags [S].
+  (def dfa-accept ((d int)) -> int !ffi (ffi-read-u64 d 8))
+  ;; Returns the start state id.
+  (def dfa-start ((d int)) -> i64 !ffi (ffi-read-i32 d 20))
+
+  ;; Frees a DFA record and all of its tables.
+  (def dfa-free ((d int)) -> i64 !ffi
+    (if (= d 0) 0
+      (progn
+        (cu/c-free (ffi-read-u64 d 0)) (cu/c-free (ffi-read-u64 d 8)) (cu/c-free (ffi-read-u64 d 24))
+        (cu/c-free d) 0)))
+
+  ;; Allocates the DFA record (trans filled with 0xFFFF = dead, bitset pool for `words` u64 words per state); 0 on OOM.
+  (def- dfa-new ((words i64)) -> int !ffi
+    (let ((d (cu/c-calloc 1 64))
+          (tr (cu/c-calloc (MAXS) 512))
+          (ac (cu/c-calloc 1 (MAXS)))
+          (pl (cu/c-calloc (MAXS) (fx* words 8))))
+      (if (or (= d 0) (= tr 0) (= ac 0) (= pl 0))
+        (progn (cu/c-free d) (cu/c-free tr) (cu/c-free ac) (cu/c-free pl) 0)
+        (progn
+          (cu/c-memset tr 255 (fx* (MAXS) 512))
+          (ffi-write-u64 d 0 tr) (ffi-write-u64 d 8 ac) (ffi-write-u64 d 24 pl) (ffi-write-i32 d 32 words)
+          d))))
+
+  ;; Build context (128 B): +0 eps CSR, +8 symbol CSR, +16 eps CSR bytes, +24 symbol CSR bytes, +32 n NFA states,
+  ;; +40 words, +48 meta_stk (closure), +56 meta_stk bytes, +64 out_buf (step), +72 out_buf bytes,
+  ;; +80 tmp bitset, +88 kernel bitset, +96 non-SPLIT mask bitset.
+  ;; Frees a build context and everything it owns (NULL-safe).
+  (def- cx-free ((cx int)) -> i64 !ffi
+    (if (= cx 0) 0
+      (progn
+        (cu/c-free (ffi-read-u64 cx 0)) (cu/c-free (ffi-read-u64 cx 8)) (cu/c-free (ffi-read-u64 cx 48))
+        (cu/c-free (ffi-read-u64 cx 64)) (cu/c-free (ffi-read-u64 cx 80)) (cu/c-free (ffi-read-u64 cx 88))
+        (cu/c-free (ffi-read-u64 cx 96)) (cu/c-free cx) 0)))
+
+  ;; Counts the epsilon edges (2 per SPLIT) and byte edges (hi - lo + 1 per RANGE) of NFA states [i..n), validating
+  ;; every state; returns (cons eps-edges byte-edges) or nil on a malformed state.
+  (def- count-edges ((arr int) (n i64) (i i64) (ne i64) (ns i64)) -> any !ffi
+    (if (fx>= i n) (cons ne ns)
+      (let* ((p (fx* i 16)) (kind (ffi-read-i32 arr p)) (a (ffi-read-i32 arr (fx+ p 4)))
+             (b (ffi-read-i32 arr (fx+ p 8))) (c (ffi-read-i32 arr (fx+ p 12))))
+        (cond
+          ((fx= kind 0) (count-edges arr n (fx+ i 1) ne ns))
+          ((fx= kind 2)
+           (if (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n)) (count-edges arr n (fx+ i 1) (fx+ ne 2) ns) nil))
+          ((fx= kind 1)
+           (if (and (fx>= a 0) (fx<= a b) (fx<= b 255) (fx>= c 0) (fx< c n))
+             (count-edges arr n (fx+ i 1) ne (fx+ ns (fx+ (fx- b a) 1))) nil))
+          (t nil)))))
+
+  ;; Writes v (0 <= v < 2^32) as a little-endian u32 at p+off (two u16 stores: valid for the full unsigned range).
+  (def- wr32! ((p int) (off i64) (v i64)) -> i64 !ffi
+    (ffi-write-u16 p off (fxand v 65535))
+    (ffi-write-u16 p (fx+ off 2) (fxand (fxshr v 16) 65535))
+    0)
+
+  ;; Writes the packed byte edges (byte << 24 | to) for bytes lo..hi of one RANGE state starting at slot sp; returns the new slot.
+  (def- fill-range! ((cs int) (base i64) (lo i64) (hi i64) (to i64) (sp i64)) -> i64 !ffi
+    (if (fx> lo hi) sp
+      (progn (wr32! cs (fx+ base (fx* sp 4)) (fx+ (fxshl lo 24) to))
+             (fill-range! cs base (fx+ lo 1) hi to (fx+ sp 1)))))
+
+  ;; Fills the epsilon CSR ce ([N, E, off[N+1], to[E]]) and the byte CSR cs ([N, E, off[N+1], eps_deg[N], packed[E]])
+  ;; for NFA states [u..n) plus the non-SPLIT mask bits; ep / sp are the running edge slots.
+  (def- fill-csr! ((arr int) (ce int) (cs int) (mask int) (n i64) (u i64) (ep i64) (sp i64)) -> i64 !ffi
+    (let ((eb (fx+ 8 (fx* (fx+ n 1) 4))))
+      (if (fx>= u n)
+        (progn (wr32! ce (fx+ 8 (fx* n 4)) ep) (wr32! cs (fx+ 8 (fx* n 4)) sp) 0)
+        (let* ((p (fx* u 16)) (kind (ffi-read-i32 arr p)) (a (ffi-read-i32 arr (fx+ p 4)))
+               (b (ffi-read-i32 arr (fx+ p 8))) (c (ffi-read-i32 arr (fx+ p 12))))
+          (wr32! ce (fx+ 8 (fx* u 4)) ep)
+          (wr32! cs (fx+ 8 (fx* u 4)) sp)
+          (if (not (fx= kind 2))
+            (ffi-write-u8 mask (fxshr u 3) (fxor (ffi-read-u8 mask (fxshr u 3)) (fxshl 1 (fxand u 7))))
+            nil)
+          (cond
+            ((fx= kind 2)
+             (wr32! ce (fx+ eb (fx* ep 4)) a)
+             (wr32! ce (fx+ eb (fx* (fx+ ep 1) 4)) b)
+             (wr32! cs (fx+ eb (fx* u 4)) 2)
+             (fill-csr! arr ce cs mask n (fx+ u 1) (fx+ ep 2) sp))
+            ((fx= kind 1)
+             (fill-csr! arr ce cs mask n (fx+ u 1) ep
+                        (fill-range! cs (fx+ eb (fx* n 4)) a b c sp)))
+            (t (fill-csr! arr ce cs mask n (fx+ u 1) ep sp)))))))
+
+  ;; Allocates the work buffers and flattens the NFA into the two CSRs in O(N + E); 0 on a malformed NFA / OOM.
+  (def- cx-new ((arr int) (n i64)) -> int !ffi
+    (let ((cnt (if (and (fx> n 0) (fx<= n (MAX_NFA))) (count-edges arr n 0 0 0) nil)))
+      (if (null cnt) 0
+        (let* ((ne (car cnt)) (ns (cdr cnt))
+               (words (fxshr (fx+ n 63) 6)) (wb (fx* words 8))
+               (ceb (fx+ (fx+ 8 (fx* (fx+ n 1) 4)) (fx* ne 4)))
+               (csb (fx+ (fx+ 8 (fx* (fx+ n 1) 4)) (fx+ (fx* n 4) (fx* ns 4))))
+               (mkb (fx+ 16 (fx* n 4))) (obb (fx+ 528 (fxshl wb 8)))
+               (cx (cu/c-calloc 1 128)) (ce (cu/c-calloc 1 ceb)) (cs (cu/c-calloc 1 csb))
+               (mk (cu/c-calloc 1 mkb)) (ob (cu/c-calloc 1 obb))
+               (tmp (cu/c-calloc 1 wb)) (kern (cu/c-calloc 1 wb)) (mask (cu/c-calloc 1 wb)))
+          (if (or (= cx 0) (= ce 0) (= cs 0) (= mk 0) (= ob 0) (= tmp 0) (= kern 0) (= mask 0))
+            (progn (cu/c-free ce) (cu/c-free cs) (cu/c-free mk) (cu/c-free ob) (cu/c-free tmp) (cu/c-free kern)
+                   (cu/c-free mask) (cu/c-free cx) 0)
+            (progn
+              (ffi-write-u64 cx 0 ce) (ffi-write-u64 cx 8 cs) (ffi-write-i32 cx 16 ceb) (ffi-write-i32 cx 24 csb)
+              (ffi-write-i32 cx 32 n) (ffi-write-i32 cx 40 words)
+              (ffi-write-u64 cx 48 mk) (ffi-write-i32 cx 56 mkb) (ffi-write-u64 cx 64 ob) (ffi-write-i32 cx 72 obb)
+              (ffi-write-u64 cx 80 tmp) (ffi-write-u64 cx 88 kern) (ffi-write-u64 cx 96 mask)
+              (ffi-write-i32 ce 0 n) (ffi-write-i32 ce 4 ne) (ffi-write-i32 cs 0 n) (ffi-write-i32 cs 4 ns)
+              (ffi-write-u64 mk 8 (MAX_WORK)) (ffi-write-u64 ob 8 (MAX_WORK))
+              (fill-csr! arr ce cs mask n 0 0 0)
+              cx))))))
+
+  ;; kern[i..wb) = tmp & mask, byte-wise (canonical kernel set: closure minus SPLIT states).
+  (def- mask-bytes! ((kern int) (tmp int) (mask int) (i i64) (wb i64)) -> i64 !ffi
+    (if (fx>= i wb) 0
+      (progn (ffi-write-u8 kern i (fxand (ffi-read-u8 tmp i) (ffi-read-u8 mask i)))
+             (mask-bytes! kern tmp mask (fx+ i 1) wb))))
+
+  ;; Epsilon-closes the seed bitset in cx.tmp via the leaf and stores its kernel in cx.kern; 1 on success, 0 on cap.
+  (def- close-kernel! ((cx int)) -> i64 !ffi
+    (let* ((wb (fx* (ffi-read-i32 cx 40) 8))
+           (ok (cu/leaf-fsm-eps-closure (ffi-read-u64 cx 0) (ffi-read-i32 cx 16) (ffi-read-u64 cx 80) wb
+                                        (ffi-read-u64 cx 48) (ffi-read-i32 cx 56))))
+      (if (fx= ok 0) 0
+        (progn (mask-bytes! (ffi-read-u64 cx 88) (ffi-read-u64 cx 80) (ffi-read-u64 cx 96) 0 wb) 1))))
+
+  ;; Interns the kernel bitset in cx.kern as a DFA state: returns (cons id km') with the existing id or a new one
+  ;; appended to the pool, or (cons -1 km) when the 512-state budget is exhausted.
+  (def- intern! ((d int) (cx int) (km any)) -> (pair i64 any) !ffi
+    (let* ((wb (fx* (ffi-read-i32 cx 40) 8))
+           (kp (ffi-read-u64 cx 88))
+           (key (ffi-read-str kp wb)))
+      (if (has km key) (cons (get km key) km)
+        (let ((id (ffi-read-i32 d 16)))
+          (if (fx>= id (MAXS)) (cons -1 km)
+            (progn
+              (cu/c-memcpy (+ (ffi-read-u64 d 24) (fx* id wb)) kp wb)
+              (ffi-write-u8 (ffi-read-u64 d 8) id (fxand (ffi-read-u8 kp 0) 1))
+              (ffi-write-i32 d 16 (fx+ id 1))
+              (cons id (put km key id))))))))
+
+  ;; Writes trans[s][b] = id.
+  (def- set-trans! ((d int) (s i64) (b i64) (id i64)) -> i64 !ffi
+    (ffi-write-u16 (ffi-read-u64 d 0) (fx* (fx+ (fx* s 256) b) 2) id) 0)
+
+  ;; Resolves active byte slot i of state s: memoized by the pre-closure target row so equal rows cost ONE closure.
+  ;; Returns (cons id km') or (cons -1 km) when over budget / over the work cap.
+  (def- resolve-byte! ((d int) (cx int) (b i64) (km any) (memo any)) -> (pair any any) !ffi
+    (let* ((wb (fx* (ffi-read-i32 cx 40) 8))
+           (row (+ (ffi-read-u64 cx 64) (fx+ 528 (fx* b wb))))
+           (rk (ffi-read-str row wb)))
+      (if (has memo rk) (cons (get memo rk) (cons km memo))
+        (progn
+          (cu/c-memcpy (ffi-read-u64 cx 80) row wb)
+          (if (fx= (close-kernel! cx) 0) (cons -1 (cons km memo))
+            (let ((r (intern! d cx km)))
+              (if (fx< (car r) 0) (cons -1 (cons km memo))
+                (cons (car r) (cons (cdr r) (put memo rk (car r)))))))))))
+
+  ;; Expands the active byte slots [i..na) of state s; returns the updated key map or 'err.
+  (def- expand-bytes! ((d int) (cx int) (s i64) (i i64) (na i64) (km any) (memo any)) -> any !ffi
+    (if (fx>= i na) km
+      (let* ((b (ffi-read-u8 (ffi-read-u64 cx 64) (fx+ 272 i)))
+             (r (resolve-byte! d cx b km memo)))
+        (if (fx< (car r) 0) 'err
+          (progn (set-trans! d s b (car r))
+                 (expand-bytes! d cx s (fx+ i 1) na (car (cdr r)) (cdr (cdr r))))))))
+
+  ;; Breadth-first expansion of every DFA state i.. (the state count grows while expanding).
+  (def- expand-all! ((d int) (cx int) (i i64) (km any)) -> any !ffi
+    (if (fx>= i (ffi-read-i32 d 16)) km
+      (let* ((wb (fx* (ffi-read-i32 cx 40) 8))
+             (na (cu/leaf-fsm-step-bytes (ffi-read-u64 cx 8) (ffi-read-i32 cx 24)
+                                         (+ (ffi-read-u64 d 24) (fx* i wb)) wb
+                                         (ffi-read-u64 cx 64) (ffi-read-i32 cx 72))))
+        (if (fx< na 0) 'err
+          (let ((r (expand-bytes! d cx i 0 na km (map))))
+            (if (eq r 'err) 'err (expand-all! d cx (fx+ i 1) r)))))))
+
+  ;; Seeds the construction: closes {entry}, interns it as DFA state 0, and expands every state; 'err when over budget.
+  (def- build-states! ((d int) (cx int) (entry i64)) -> any !ffi
+    (let ((tmp (ffi-read-u64 cx 80)))
+      (cu/c-memset tmp 0 (fx* (ffi-read-i32 cx 40) 8))
+      (ffi-write-u8 tmp (fxshr entry 3) (fxshl 1 (fxand entry 7)))
+      (if (fx= (close-kernel! cx) 0) 'err
+        (let ((r (intern! d cx (map))))
+          (if (fx< (car r) 0) 'err (expand-all! d cx 0 (cdr r)))))))
+
+  ;; Builds the byte-level DFA for the NFA state array arr (n states) from entry; returns the DFA record or 0 when
+  ;; the NFA is malformed, over the 512-state budget, over the bitset-leaf work cap, or on OOM.
+  (def dfa-build ((arr int) (n i64) (entry i64)) -> int !ffi
+    (let ((cx (if (and (fx>= entry 0) (fx< entry n)) (cx-new arr n) 0)))
+      (if (= cx 0) 0
+        (let ((d (dfa-new (ffi-read-i32 cx 40))))
+          (if (= d 0) (progn (cx-free cx) 0)
+            (let ((km (build-states! d cx entry)))
+              (ffi-write-i32 d 20 0)
+              (cx-free cx)
+              (if (eq km 'err) (progn (dfa-free d) 0) d))))))))
