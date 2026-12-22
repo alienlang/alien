@@ -1,0 +1,193 @@
+;;; ext/ml/diffusion/test_ffi_stub.aln -- Pure-Alien instrumented host C-ABI stub for diffusion FFI & CLI tests.
+;;;
+;;; Retires test_ffi_stub.c (169 C LOC) into a zero-UND `--lib --freestanding` object (no libc, no GC, no TC), so the
+;;; stub is safe to link statically next to `--acr` test executables and replaces `--unresolved-symbols=ignore-all`:
+;;; symbol typos fail at link time and the Alien-side FFI guards are exercised against deterministic sentinel
+;;; status codes and read lengths. The stub keeps no mutable state: ad_ffi_last_error reports the create-rejected text
+;;; for handle 0 and the get_model_config text for every live handle. String constants are 7-byte little-endian
+;;; packed words (fixnum-safe) because freestanding leaves carry no data section.
+
+;; C-ABI success status.
+(def- AD_OK () -> i64 0)
+;; Status: invalid argument.
+(def- AD_ERR_INVALID_ARG () -> i64 -1)
+;; Status: I/O error.
+(def- AD_ERR_IO () -> i64 -2)
+;; Status: safetensors error.
+(def- AD_ERR_SAFETENSORS () -> i64 -3)
+;; Status: CUDA error.
+(def- AD_ERR_CUDA () -> i64 -5)
+;; Status: unsupported.
+(def- AD_ERR_UNSUPPORTED () -> i64 -7)
+;; Size in bytes of the C AdModelConfig struct.
+(def- AD_MODEL_CONFIG_BYTES () -> i64 224)
+
+;; Byte i of a string packed 7 bytes per little-endian word across up to 4 words.
+(def- pk-byte ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (i i64)) -> i64
+  (let* ((k (fx/ i 7))
+         (w (cond ((fx= k 0) w0) ((fx= k 1) w1) ((fx= k 2) w2) (t w3))))
+    (fxand (fxshr w (fx* 8 (fxmod i 7))) 255)))
+
+;; Compares the first n bytes of the C string at p against a packed string and requires a NUL terminator after them.
+(def- cstr-eq-pk ((p int) (n i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> bool !ffi
+  (cstr-eq-loop p n w0 w1 w2 w3 0))
+
+;; Tail-recursive byte comparison worker for cstr-eq-pk.
+(def- cstr-eq-loop ((p int) (n i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) (fx= (ffi-read-u8 p n) 0))
+    ((fx= (ffi-read-u8 p i) (pk-byte w0 w1 w2 w3 i)) (cstr-eq-loop p n w0 w1 w2 w3 (fx+ i 1)))
+    (t nil)))
+
+;; True iff the C string at p equals "@stub-mc-fail".
+(def- is-mcfail ((p int)) -> bool !ffi (cstr-eq-pk p 13 30730673362072384 119199861452131 0 0))
+
+;; True iff the C string at p equals "stub".
+(def- is-stub ((p int)) -> bool !ffi (cstr-eq-pk p 4 1651864691 0 0 0))
+
+;; True iff the C string at p equals "ok".
+(def- is-ok ((p int)) -> bool !ffi (cstr-eq-pk p 2 27503 0 0 0))
+
+;; True iff the C string at p equals "exact".
+(def- is-exact ((p int)) -> bool !ffi (cstr-eq-pk p 5 499883538533 0 0 0))
+
+;; True iff the C string at p equals "zero".
+(def- is-zero ((p int)) -> bool !ffi (cstr-eq-pk p 4 1869768058 0 0 0))
+
+;; True iff the C string at p equals "over".
+(def- is-over ((p int)) -> bool !ffi (cstr-eq-pk p 4 1919252079 0 0 0))
+
+;; True iff the C string at p equals "neg".
+(def- is-neg ((p int)) -> bool !ffi (cstr-eq-pk p 3 6776174 0 0 0))
+
+;; True iff the C string at p equals "err".
+(def- is-err ((p int)) -> bool !ffi (cstr-eq-pk p 3 7500389 0 0 0))
+
+;; Writes min(n, cap - 1) bytes of a packed message plus a NUL into dst (snprintf "%s" semantics for cap >= 1).
+(def- emit-msg ((dst int) (cap i64) (n i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (i i64)) -> i64 !ffi
+  (if (or (fx>= i n) (fx>= i (fx- cap 1)))
+    (progn (ffi-write-u8 dst i 0) i)
+    (progn
+      (ffi-write-u8 dst i (pk-byte w0 w1 w2 w3 i))
+      (emit-msg dst cap n w0 w1 w2 w3 (fx+ i 1)))))
+
+;; ad_ffi_create: "@stub-mc-fail" yields live handle 1 with AD_OK; every other model_dir is rejected with handle 0.
+(def stub-create ((model-dir int) (arch i64) (quant i64) (load-te i64) (vram i64) (out-handle int)) -> i64 !ffi
+  (let ((ok (and (not (u64= model-dir 0)) (is-mcfail model-dir))))
+    (progn
+      (if (u64= out-handle 0) 0 (ffi-write-i64 out-handle 0 (if ok 1 0)))
+      (if ok (AD_OK) (AD_ERR_UNSUPPORTED)))))
+(export-c "ad_ffi_create" stub-create
+  ((model-dir c-ptr) (arch i32) (quant i32) (load-te i32) (vram i64) (out-handle c-ptr)) -> i32)
+
+;; ad_ffi_destroy: always AD_OK.
+(def stub-destroy ((h i64)) -> i64 (AD_OK))
+(export-c "ad_ffi_destroy" stub-destroy ((h i64)) -> i32)
+
+;; ad_ffi_get_model_config: zeroes the 224-byte AdModelConfig and fails with AD_ERR_SAFETENSORS.
+(def stub-get-model-config ((h i64) (out-cfg int)) -> i64 !ffi
+  (progn
+    (if (u64= out-cfg 0) 0 (ffi-memset out-cfg 0 (AD_MODEL_CONFIG_BYTES)))
+    (AD_ERR_SAFETENSORS)))
+(export-c "ad_ffi_get_model_config" stub-get-model-config ((h i64) (out-cfg c-ptr)) -> i32)
+
+;; ad_ffi_prepare_run: sentinel status -9.
+(def stub-prepare-run ((h i64) (run-cfg int) (sched int) (plan int)) -> i64 -9)
+(export-c "ad_ffi_prepare_run" stub-prepare-run
+  ((h i64) (run-cfg c-ptr) (sched c-ptr) (plan c-ptr)) -> i32)
+
+;; ad_ffi_encode_text: always AD_ERR_UNSUPPORTED.
+(def stub-encode-text ((h i64) (batch i64) (clip int) (clip-len i64) (t5 int) (t5-len i64)) -> i64
+  (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_encode_text" stub-encode-text
+  ((h i64) (batch i32) (clip c-ptr) (clip-len i32) (t5 c-ptr) (t5-len i32)) -> i32)
+
+;; ad_ffi_load_cond_safetensors: always AD_ERR_UNSUPPORTED.
+(def stub-load-cond ((h i64) (path int) (mask i64)) -> i64 (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_load_cond_safetensors" stub-load-cond ((h i64) (path c-ptr) (mask u32)) -> i32)
+
+;; ad_ffi_set_latents_host: always AD_ERR_UNSUPPORTED.
+(def stub-set-latents ((h i64) (z0 int) (n i64)) -> i64 (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_set_latents_host" stub-set-latents ((h i64) (z0 c-ptr) (n i64)) -> i32)
+
+;; ad_ffi_set_class_ids: always AD_ERR_UNSUPPORTED.
+(def stub-set-class-ids ((h i64) (ids int) (batch i64)) -> i64 (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_set_class_ids" stub-set-class-ids ((h i64) (ids c-ptr) (batch i32)) -> i32)
+
+;; ad_ffi_run_e2e: always AD_ERR_UNSUPPORTED.
+(def stub-run-e2e ((h i64)) -> i64 (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_run_e2e" stub-run-e2e ((h i64)) -> i32)
+
+;; ad_ffi_run_step: always AD_ERR_UNSUPPORTED.
+(def stub-run-step ((h i64) (step i64) (apply i64)) -> i64 (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_run_step" stub-run-step ((h i64) (step i32) (apply i32)) -> i32)
+
+;; ad_ffi_run_vae: always AD_ERR_UNSUPPORTED.
+(def stub-run-vae ((h i64)) -> i64 (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_run_vae" stub-run-vae ((h i64)) -> i32)
+
+;; ad_ffi_copy_tensor_out: always AD_ERR_UNSUPPORTED.
+(def stub-copy-out ((h i64) (slot i64) (dst int) (bytes i64)) -> i64 (AD_ERR_UNSUPPORTED))
+(export-c "ad_ffi_copy_tensor_out" stub-copy-out ((h i64) (slot i32) (dst c-ptr) (bytes i64)) -> i32)
+
+;; ad_ffi_get_stat_i64: writes 0 to *out_val and returns AD_OK.
+(def stub-stat-i64 ((h i64) (id i64) (out int)) -> i64 !ffi
+  (progn (if (u64= out 0) 0 (ffi-write-i64 out 0 0)) (AD_OK)))
+(export-c "ad_ffi_get_stat_i64" stub-stat-i64 ((h i64) (id i32) (out c-ptr)) -> i32)
+
+;; ad_ffi_get_stat_f64: writes 0.0 to *out_val and returns AD_OK.
+(def stub-stat-f64 ((h i64) (id i64) (out int)) -> i64 !ffi
+  (progn (if (u64= out 0) 0 (ffi-write-f64 out 0 0.0)) (AD_OK)))
+(export-c "ad_ffi_get_stat_f64" stub-stat-f64 ((h i64) (id i32) (out c-ptr)) -> i32)
+
+;; ad_ffi_last_error: copies the stub diagnostic (create-rejected for handle 0, else get_model_config) into dst.
+(def stub-last-error ((h i64) (dst int) (cap i64)) -> i64 !ffi
+  (cond
+    ((or (u64= dst 0) (fx<= cap 0)) (AD_ERR_INVALID_ARG))
+    ((fx= h 0)
+     (progn (emit-msg dst cap 20 32197138086982771 28554456114422117 110386907145578 0 0) (AD_OK)))
+    (t
+     (progn (emit-msg dst cap 28 28542361436255347 30510779525324660 29107811261571935 28259013969929760 0)
+            (AD_OK)))))
+(export-c "ad_ffi_last_error" stub-last-error ((h i64) (dst c-ptr) (cap i64)) -> i32)
+
+;; Fills n bytes of dst with byte v and returns n (n clamped to [0, cap]).
+(def- fill-n ((dst int) (v i64) (n i64) (cap i64)) -> i64 !ffi
+  (let ((m
+          (cond
+            ((fx< n 0) 0)
+            ((fx> n cap) cap)
+            (t n))))
+    (progn (ffi-memset dst v m) m)))
+
+;; Writes "hello" truncated to dst_cap and returns the written length.
+(def- write-hello ((dst int) (cap i64)) -> i64 !ffi
+  (let ((n (if (fx>= cap 5) 5 cap)))
+    (progn
+      (if (fx> n 0) (ffi-write-u8 dst 0 104) 0)
+      (if (fx> n 1) (ffi-write-u8 dst 1 101) 0)
+      (if (fx> n 2) (ffi-write-u8 dst 2 108) 0)
+      (if (fx> n 3) (ffi-write-u8 dst 3 108) 0)
+      (if (fx> n 4) (ffi-write-u8 dst 4 111) 0)
+      n)))
+
+;; Handles the instrumented "stub/<leaf>" read cases, returning the status and writing *out_len.
+(def- stub-leaf ((leaf int) (max-b i64) (dst int) (cap i64) (out-len int)) -> i64 !ffi
+  (cond
+    ((is-ok leaf) (progn (ffi-write-i64 out-len 0 (write-hello dst cap)) (AD_OK)))
+    ((is-exact leaf)
+     (progn (ffi-write-i64 out-len 0 (fill-n dst 88 (if (fx< max-b cap) max-b cap) cap)) (AD_OK)))
+    ((is-zero leaf) (progn (ffi-write-i64 out-len 0 0) (AD_OK)))
+    ((is-over leaf) (progn (fill-n dst 65 cap cap) (ffi-write-i64 out-len 0 (fx+ cap 50)) (AD_OK)))
+    ((is-neg leaf) (progn (ffi-write-i64 out-len 0 -1) (AD_OK)))
+    ((is-err leaf) (progn (ffi-write-i64 out-len 0 0) (AD_ERR_CUDA)))
+    (t (progn (ffi-write-i64 out-len 0 0) (AD_ERR_IO)))))
+
+;; ad_ffi_read_model_file: deterministic read-length sentinels for subdir "stub" (ok/exact/zero/over/neg/err), else AD_ERR_IO.
+(def stub-read-model-file ((dir int) (subdir int) (leaf int) (max-b i64) (dst int) (cap i64) (out-len int)) -> i64 !ffi
+  (cond
+    ((or (u64= out-len 0) (u64= dst 0) (fx< cap 0)) (AD_ERR_INVALID_ARG))
+    ((and (not (u64= subdir 0)) (not (u64= leaf 0)) (is-stub subdir)) (stub-leaf leaf max-b dst cap out-len))
+    (t (progn (ffi-write-i64 out-len 0 0) (AD_ERR_IO)))))
+(export-c "ad_ffi_read_model_file" stub-read-model-file
+  ((dir c-ptr) (subdir c-ptr) (leaf c-ptr) (max-b i64) (dst c-ptr) (cap i64) (out-len c-ptr)) -> i32)

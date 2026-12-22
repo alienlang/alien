@@ -2,7 +2,7 @@
 ;;; C-ABI host stub core for libalien_embed_cuda_stub.so (zero GC, zero libc, zero TC).
 ;;; Safe on any OS thread including Alien --acr clone() worker threads.
 
-;; StubEngine flat layout (416 bytes, 8-byte aligned; pinned by _Static_assert in ae_cuda_host_stub.c):
+;; StubEngine flat layout (416 bytes, 8-byte aligned; addressed by byte offset from ae_cuda_host_stub.c):
 ;;   +0:   max_tokens (u32)       +4:  max_seqs (u32)
 ;;   +8:   out_dim (u32)          +12: query_err (i32)
 ;;   +16:  item_status_val (u32)  +20: item_status_pat_len (u32)
@@ -299,3 +299,94 @@
 
 ;; C-ABI export: ae_ffi_get_hbm_stats.
 (export-c "ae_ffi_get_hbm_stats" stub-get-hbm-stats ((eng c-ptr) (out-10 c-ptr)) -> i32)
+
+;; Accumulates decimal digits at p+off into a magnitude <= lim (lim digit prefix lim/10 and last digit lim%10 are
+;; passed as lim10/limd); returns ULLONG_MAX on overflow (never a valid magnitude when lim < 2^64 - 1).
+(def- parse-mag-lim ((p int) (off i64) (acc int) (lim10 int) (limd i64)) -> int !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (cond
+      ((or (fx< c 48) (fx> c 57)) acc)
+      ((or (u64> acc lim10) (and (u64= acc lim10) (fx> (fx- c 48) limd))) (u64-not 0))
+      (t (parse-mag-lim p (fx+ off 1) (u64+ (u64* acc 10) (fx- c 48)) lim10 limd)))))
+
+;; Low 32 bits of the two's-complement u64 v as a signed i32 value.
+(def- low32-signed ((v int)) -> int
+  (let ((w (u64-and v 4294967295)))
+    (u64->i64 (if (u64>= w 2147483648) (u64- w 4294967296) w))))
+
+;; C atoi() == (int)strtol(p, NULL, 10): skips ASCII whitespace, optional '+'/'-' sign and decimal digits; the 64-bit
+;; value saturates to LONG_MAX/LONG_MIN on overflow (so (int)LONG_MAX == -1, (int)LONG_MIN == 0) and is then truncated
+;; to 32 bits; returns 0 for NULL.
+(def stub-fs-atoi ((p int)) -> int !ffi
+  (if (u64= p 0)
+    0
+    (let* ((o (skip-c-ws p 0))
+           (neg (fx= (ffi-read-u8 p o) 45))
+           (m (parse-mag-lim p (skip-c-sign p o) 0 922337203685477580 (if neg 8 7))))
+      (cond
+        ((u64= m (u64-not 0)) (if neg 0 -1))
+        (neg (low32-signed (u64- 0 m)))
+        (t (low32-signed m))))))
+
+;; C-ABI export: ae_stub_fs_atoi.
+(export-c "ae_stub_fs_atoi" stub-fs-atoi ((p c-ptr)) -> i32)
+
+;; Accumulates decimal digits at p+off into a u64 magnitude. Overflow saturates to ULLONG_MAX; otherwise the result is
+;; negated modulo 2^64 when neg is set, matching strtoull (so "-18446744073709551615" == 1 but "-18446744073709551616"
+;; == ULLONG_MAX with ERANGE).
+(def- parse-u64-sat ((p int) (off i64) (acc int) (neg bool)) -> int !ffi
+  (let ((c (ffi-read-u8 p off)))
+    (cond
+      ((or (fx< c 48) (fx> c 57)) (if neg (u64- 0 acc) acc))
+      ((or (u64> acc 1844674407370955161) (and (u64= acc 1844674407370955161) (fx> c 53))) (u64-not 0))
+      (t (parse-u64-sat p (fx+ off 1) (u64+ (u64* acc 10) (fx- c 48)) neg)))))
+
+;; C strtoull(p, NULL, 10): skips whitespace, honors '+'/'-' (negation wraps mod 2^64), saturates on overflow.
+(def- stub-strtoull ((p int)) -> int !ffi
+  (let* ((o (skip-c-ws p 0))
+         (neg (fx= (ffi-read-u8 p o) 45)))
+    (parse-u64-sat p (skip-c-sign p o) 0 neg)))
+
+;; Initializes a zeroed StubEngine: bucket sizes from max_tokens/max_seqs/profile, then the nullable AE_STUB_* env strings
+;; (QUERY_ERR, ITEM_STATUS, ITEM_STATUS_PAT, SUBMIT_DELAY_MS, EXPECT_BATCH1_MIN_SEQS, HBM_TAG) exactly like the C shim did.
+(def stub-fs-init ((eng int) (profile i64) (mt i64) (ms i64) (q int) (item int) (pat int)
+                   (delay int) (expect int) (hbm int)) -> i64 !ffi
+  (if (u64= eng 0)
+    -1
+    (progn
+      (ffi-write-i32 eng 0 (if (fx= mt 0) 1024 mt))
+      (ffi-write-i32 eng 4 (if (fx= ms 0) 64 ms))
+      (ffi-write-i32 eng 8 (if (fx= profile 4) 4096 1024))
+      (if (u64= q 0) 0 (ffi-write-i32 eng 12 (stub-fs-atoi q)))
+      (if (u64= item 0) 0 (ffi-write-i32 eng 16 (u64-and (stub-fs-atoi item) 255)))
+      (stub-fs-load-pat eng pat)
+      (if (u64= delay 0) 0 (ffi-write-i32 eng 24 (stub-fs-atoi delay)))
+      (if (u64= expect 0) 0 (ffi-write-i32 eng 32 (u64-and (stub-fs-atoi expect) 4294967295)))
+      (if (and (not (u64= hbm 0)) (not (fx= (ffi-read-u8 hbm 0) 0)))
+        (ffi-write-u64 eng 40 (stub-strtoull hbm))
+        0)
+      0)))
+
+;; C-ABI export: ae_stub_fs_init (10-arg freestanding stack C-ABI).
+(export-c "ae_stub_fs_init" stub-fs-init
+  ((eng c-ptr) (profile u32) (mt u32) (ms u32) (q c-ptr) (item c-ptr) (pat c-ptr)
+   (delay c-ptr) (expect c-ptr) (hbm c-ptr)) -> i32)
+
+;; Byte size of slot buffer k (token_ids, cu_seqlens, pos, pos3d, last_idx, rgb, AeImgDesc[24 B], out_embeds, status).
+(def stub-fs-buf-bytes ((eng int) (k i64) (mi i64)) -> int !ffi
+  (if (u64= eng 0)
+    0
+    (let ((mt (ffi-read-u32 eng 0)) (ms (ffi-read-u32 eng 4)) (od (ffi-read-u32 eng 8)))
+      (case k
+        (0 (fx* mt 4))
+        (1 (fx* (fx+ ms 1) 4))
+        (2 (fx* mt 4))
+        (3 (fx* (fx* mt 3) 4))
+        (4 (fx* ms 4))
+        (5 (if (fx= mi 0) 4096 (fx* (fx* (fx* mi 576) 576) 3)))
+        (6 (fx* (if (fx= mi 0) 16 mi) 24))
+        (7 (fx* (fx* ms od) 4))
+        (t ms)))))
+
+;; C-ABI export: ae_stub_fs_buf_bytes.
+(export-c "ae_stub_fs_buf_bytes" stub-fs-buf-bytes ((eng c-ptr) (k u32) (mi u32)) -> u64)
