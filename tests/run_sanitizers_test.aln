@@ -247,10 +247,20 @@
              "--alien" "build/alien" "--verifier" "build/alien-ir-verify")
        nil nil 300))
 
-;; The db_mobile native C11 core & POSIX conformance suite sources (linked with host_codec_native.o + leaf_s objs).
+;; Compile job for the pure-Alien db_mobile c_store_conformance_suite.o (shared across sanitizer tiers).
+(def- dbm-conf-spec ((wd str)) -> any !exec
+  (vec "db_mobile c_store_conformance_suite.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "-O2" "--lib-dir" "lib"
+             "--file" "tests/db_mobile/c_store_conformance_suite.aln"
+             "--out-obj" (sh/path-join wd "dbm_c_store_conformance.o"))
+       nil nil 300))
+
+;; The db_mobile native C11 core & POSIX conformance suite sources (linked with Pure-Alien suite + leaf_s objs).
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c"
-        "tests/db_mobile/c_store_conformance_test.c"
+        "tests/db_mobile/adm_test_posix_shim.c"
+        "tests/db_mobile/c_store_conformance_shim.c"
+        (sh/path-join wd "dbm_c_store_conformance.o")
         (sh/path-join wd "host_codec_native.o")
         (sh/path-join wd "adm_core_leaf_s.o")
         (sh/path-join wd "adm_store_leaf_s.o")))
@@ -525,6 +535,11 @@
                                  "--error-exitcode=99" (art wd trap "stage0_vm") "tests/stage0_t15_smoke.aln" "(main)")
                            nil nil 300)
                       (smoke-want "tests/stage0_t15_smoke.aln" ""))
+          (make-check (vec "Valgrind db_mobile c_store_conformance_test"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" (art wd trap "dbm_c_store_conformance"))
+                           nil nil 300)
+                      "[PASS] c_store_conformance_test")
           (make-check (vec "Valgrind ml_mobile rt_speech_e2e (diff-ops)"
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
                                  (art wd trap "ampk_rt_speech_e2e") "diff-ops" (cat wd "/mlm-speech/diff_vectors.txt"))
@@ -684,7 +699,7 @@
                                       (cons "-DADM_NO_NATIVE_ENGINE"
                                             (cons "-Iext/db_mobile/core"
                                                   (append (dbm-core-srcs wd)
-                                                          (list "-pthread" "-o" (art wd t0 "dbm_c_store_conformance"))))))
+                                                          (list "-pthread" "-lm" "-o" (art wd t0 "dbm_c_store_conformance"))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile format_harness build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-format-srcs) (list "-o" (art wd t0 "ampk_format_harness"))))))
@@ -777,6 +792,7 @@
                                (cons (dbm-host-codec-spec wd)
                                (cons (dbm-leaf-s-spec wd)
                                (cons (dbm-sleaf-s-spec wd)
+                               (cons (dbm-conf-spec wd)
                                (cons (mlm-fs-leaf-spec wd "ml_mobile open_native_fits.o build"
                                                        "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src"
                                                        "mlm_open_native_fits.o")
@@ -798,7 +814,7 @@
                                (cons (mlm-rt-speech-spec wd)
                                (cons (touch-aln-spec wd "test_wave1b_core")
                                (cons (touch-aln-spec wd "test_ui_v1_core")
-                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
