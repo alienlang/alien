@@ -238,6 +238,20 @@
       (progn (print "[SKIP] iOS mock-host suite: clang not found") 0)
       (ios-suite-with-clang dir assets clang-opt))))
 
+;; Compile lib/touch/am_ios_leaf_s.aln once per scratch dir for host target and return its .o path.
+(def- ios-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
+  (let ((o (cat dir "/am_ios_leaf_s.o")))
+    (if (sh/file-p o) o
+      (progn
+        (run "Compile iOS Typed Alien-S leaf"
+          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+                "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o))
+        o))))
+
+;; Return iOS reconciler + mock runtime + Typed Alien-S leaf object for host C11 links.
+(def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
+  (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c" (ios-leaf-obj dir)))
+
 ;; Core iOS suite body (dev + release mocks + ASan + cross) using resolved clang.
 (def- ios-suite-with-clang ((dir str) (assets str) (clang str))
   -> i64 (!io !exec !fs !fs-ro)
@@ -246,8 +260,7 @@
          (release-bin (cat dir "/ios-release"))
          (common (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                        "-Iext/touch/core" "-Iext/touch/ios"))
-         (adapter (list "ext/touch/ios/am_ios_reconciler.c"
-                        "ext/touch/ios/AMUIKitMockRuntime.c"))
+         (adapter (ios-adapter dir))
          (f1 (run "iOS full mock-host compile"
                (append common
                  (append (list "ext/touch/ios/test_ios_smoke.c")
@@ -312,10 +325,13 @@
                       "-DALIEN_TOUCH_IOS_SHIM" "-fobjc-arc" "-Wall"
                       "-Wextra" "-Werror" "-O2" "-c"
                       "ext/touch/ios/AMUIKitHost.m" "-o" host-obj)))
-         (f11 (if (= f10 0)
-                (audit-object "iOS host object format" host-obj "Mach-O 64-bit" "arm64")
-                1)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 f11)))))))))))))))
+         (f11 (if (= f10 0) (audit-object "iOS host object format" host-obj "Mach-O 64-bit" "arm64") 1))
+         (leaf-ios (cat cross-dir "/am_ios_leaf_s_ios.o"))
+         (f12 (+ (run "iOS arm64 Typed Alien-S leaf cross-compile"
+                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                         "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-ios))
+                 (if (sh/file-p leaf-ios) (audit-object "iOS leaf Mach-O format" leaf-ios "Mach-O 64-bit" "arm64") 1))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 (+ f11 f12))))))))))))))))
 
 ;; Resolve `path` through `readlink -f`; fall back to the input when readlink
 ;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
@@ -621,8 +637,10 @@
       "tests/touch/test_aot_wasm32.aln"
       "tests/touch/test_desktop_host.aln"
       "tests/touch/ui_v1_native_fixture.aln"
+      "lib/touch/am_ios_leaf_s.aln"
       "lib/touch/am_jni_leaf_s.aln"
       "lib/touch/gen_proto_ids.aln"
+      "tests/touch/test_ios_leaf_s.aln"
       "tests/touch/test_jni_leaf_s.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
@@ -734,8 +752,7 @@
   (let ((clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] R15 UBSan/Valgrind suite: clang not found") 0)
-      (let* ((adapter (list "ext/touch/ios/am_ios_reconciler.c"
-                            "ext/touch/ios/AMUIKitMockRuntime.c"))
+      (let* ((adapter (ios-adapter dir))
              (tf (cat assets "/r15_textfield.ambc"))
              (f1 (ubsan-valgrind clang-opt "Wave 1B core" (cat dir "/w1b-ubsan")
                    (cons "tests/touch/test_wave1b_core.c" (core-srcs)) (list "-pthread") nil))
@@ -871,10 +888,7 @@
                                  "tests/touch/test_ui_v1_core.c")
                            (append (core-srcs) (list "-o" rel)))))
              (f5 (if (= f4 0) (run "UI v1 core release run" (list rel)) 1))
-             (ios-srcs (append (list "tests/touch/test_ios_ui_v1.c"
-                                     "ext/touch/ios/am_ios_reconciler.c"
-                                     "ext/touch/ios/AMUIKitMockRuntime.c")
-                               (core-srcs)))
+             (ios-srcs (append (cons "tests/touch/test_ios_ui_v1.c" (ios-adapter dir)) (core-srcs)))
              (f6 (ubsan-valgrind clang-opt "UI v1 iOS host" (cat dir "/ui-v1-ios-ubsan")
                    ios-srcs (list "-lm") nil))
              (irel (cat dir "/ui-v1-ios-release"))
@@ -916,10 +930,7 @@
                                  "tests/touch/test_wave3_amev_validation.c")
                            (append (core-srcs) (list "-o" rel)))))
              (f5 (if (= f4 0) (run "Wave 3 AMEV validation release run" (list rel)) 1))
-             (ios-srcs (append (list "tests/touch/test_ios_wave3.c"
-                                     "ext/touch/ios/am_ios_reconciler.c"
-                                     "ext/touch/ios/AMUIKitMockRuntime.c")
-                               (core-srcs)))
+             (ios-srcs (append (cons "tests/touch/test_ios_wave3.c" (ios-adapter dir)) (core-srcs)))
              ;; Pass counter.ambc so the w6 bulk_update_in_progress reset
              ;; regression tests (hot_reload UAF guard + flag-reset proofs)
              ;; run against a real bytecode fixture; test_ios_wave3.c falls
@@ -943,8 +954,7 @@
   (let ((clang-opt (find-clang)))
     (if (null clang-opt)
       (progn (print "[SKIP] Differential hot-reload fuzz suite: clang not found") 0)
-      (let* ((adapter (list "ext/touch/ios/am_ios_reconciler.c"
-                            "ext/touch/ios/AMUIKitMockRuntime.c"))
+      (let* ((adapter (ios-adapter dir))
              (srcs (cons "tests/touch/test_diff_reload_fuzz.c"
                          (append (core-srcs) adapter)))
              (f1 (ubsan-valgrind clang-opt "Differential hot-reload fuzz"
@@ -1038,8 +1048,7 @@
         (run "Pure touch primitives" (primitives-alien)))
       (let* ((bin (cat dir "/test-touch-primitives"))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
-             (srcs (append (core-srcs) (list "ext/touch/ios/am_ios_reconciler.c"
-                                            "ext/touch/ios/AMUIKitMockRuntime.c" "tests/touch/test_touch_primitives.c")))
+             (srcs (append (core-srcs) (append (ios-adapter dir) (list "tests/touch/test_touch_primitives.c"))))
              (compile (run "Compile C11 touch primitives and host snapshot capture" (append cpp (append srcs (list "-o" bin))))))
         (if (= compile 0)
           (+ (primitives-compare bin)
@@ -1157,9 +1166,7 @@
              (e4 (run "Emit w13b bad-flags fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" bad-aln bad-bc)))
              (e5 (run "Emit w13b dyn-ok fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-ok-aln dyn-ok-bc)))
              (e6 (run "Emit w13b dyn-bad fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-bad-aln dyn-bad-bc)))
-             (srcs (append (core-srcs)
-                           (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
-                                 "tests/touch/test_layout_v2_e2e.c")))
+             (srcs (append (core-srcs) (append (ios-adapter dir) (list "tests/touch/test_layout_v2_e2e.c"))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
              (cmp (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
                        (append cpp (append srcs (list "-lpthread" "-o" bin)))))
@@ -1410,8 +1417,8 @@
                             (list "host_e3.o" "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3))
                       darwin-minos))
              (srcs (append (core-srcs)
-                           (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
-                                 "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
+                           (append (ios-adapter dir)
+                                   (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
                                  "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_fenv.c"
                                  "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
                                  "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_open.c"
@@ -1420,7 +1427,7 @@
                                  "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
                                  "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3
                                  aud-c lim-c bq-c dfb-c agc2-c
-                                 "examples/alienpic/studio/studio_ml_host.c")))
+                                 "examples/alienpic/studio/studio_ml_host.c"))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
              (cmp (if (= op-rc 0)
@@ -1521,11 +1528,11 @@
          (r2 (if (= c2 0) (run "Run -Os -DAM_NATIVE_OUTLINE_HELPERS AOT-only iOS host" (list b-ol)) c2))
          (c3a (run "Compile -Os caller object for mixed -O2/-Os AOT-only link"
                    (append base (list "-Os" "-c" "tests/touch/test_ambp_stream.c" "-o" obj-os))))
-         (core-no-caller (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
-                               "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                               "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
-                               "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
-                               "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
+         (core-no-caller (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
+                                       "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                                       "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
+                                       "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")
+                                 (ios-adapter dir)))
          (c3b (if (= c3a 0)
                 (run "Link mixed -O2 core + -Os caller AOT-only binary"
                      (append base (cons "-O2" (append core-no-caller (list obj-os "-o" b-mx)))))
@@ -1567,12 +1574,11 @@
                         "-Iext/touch/core" "-Iext/touch/ios"))
              ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
-             (srcs (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
-                         "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                         "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
-                         "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
-                         "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
-                         "tests/touch/test_ambp_stream.c"))
+             (srcs (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
+                                 "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                                 "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
+                                 "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c")
+                           (append (ios-adapter dir) (list "tests/touch/test_ambp_stream.c"))))
              (compile (run "Compile zero-VM AOT-only iOS reconciler + am_ambp_stream"
                            (append cpp (append srcs (list "-o" bin))))))
         (if (not (= compile 0))
@@ -1595,10 +1601,7 @@
     (if (null cc)
       (progn (print "[SKIP] Touch Wave 14C VarList+Primitives host E2E: clang/cc not found") 0)
       (let* ((bin (cat dir "/test-varlist-prim-e2e"))
-             (srcs (append (core-srcs)
-                           (list "ext/touch/ios/am_ios_reconciler.c"
-                                 "ext/touch/ios/AMUIKitMockRuntime.c"
-                                 "tests/touch/test_varlist_prim_e2e.c")))
+             (srcs (append (core-srcs) (append (ios-adapter dir) (list "tests/touch/test_varlist_prim_e2e.c"))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios"))
              (cmp (run "Compile Wave 14C VarList + Primitives host E2E"
@@ -1765,13 +1768,15 @@
          (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_size_budgets.aln")))
          (f7 (ios-suite ios assets))
+         (f7b (run "iOS Typed Alien-S reconciler leaf 5-target/ABI/sanitizer suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_ios_leaf_s.aln")))
          (f8 (android-suite android assets))
          (f8b (run "Android Typed Alien-S JNI leaf 4-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_jni_leaf_s.aln")))
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))
-    (+ f1 (+ f40 (+ f7 (+ f8 (+ f8b (+ f23 (+ f37 f42)))))))))
+    (+ f1 (+ f40 (+ f7 (+ f7b (+ f8 (+ f8b (+ f23 (+ f37 f42))))))))))
 
 ;; Shard 3 (disjoint scratch root/s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
