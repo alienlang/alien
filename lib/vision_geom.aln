@@ -97,27 +97,32 @@
          (if (f64< ax 3.0) (f64* (sinc-pi ax) (sinc-pi (f64* ax 0.3333333333333333))) 0.0))
         (t (if (f64< ax 0.5) 1.0 0.0)))))
 
-  ;; Fast zero-copy normalization inside build-table without cloning the whole weights vector per coordinate.
-  (def- fill-and-norm-row ((mode ResampleMode) (center f64) (inv-scale f64) (left i64) (cnt i64)
-                           (base i64) (k i64) (sum f64) (row !f64-vec)) -> (pair f64-vec f64)
-    (if (fx>= k cnt)
-      (cons row sum)
-      (let ((wt (eval-kernel mode (f64* (f64- (f64 (fx+ left k)) center) inv-scale))))
-        (fill-and-norm-row mode center inv-scale left cnt base (fx+ k 1) (f64+ sum wt) (f64-vec-set row k wt)))))
-
-  ;; Writes scaled row[0..cnt) into affine weights[base..base+cnt).
-  (def- scatter-norm-taps ((row f64-vec) (weights !f64-vec) (base i64) (k i64) (cnt i64) (inv-sum f64)) -> !f64-vec
+  ;; Writes unnormalized kernel weights directly into weights[base..base+cnt) with zero per-row allocation.
+  (def- fill-row-taps ((mode ResampleMode) (center f64) (inv-scale f64) (left i64) (cnt i64)
+                       (base i64) (k i64) (weights !f64-vec)) -> !f64-vec
     (if (fx>= k cnt)
       weights
-      (scatter-norm-taps row (f64-vec-set weights (fx+ base k) (f64* (f64-vec-ref row k) inv-sum))
-        base (fx+ k 1) cnt inv-sum)))
+      (let ((wt (eval-kernel mode (f64* (f64- (f64 (fx+ left k)) center) inv-scale))))
+        (fill-row-taps mode center inv-scale left cnt base (fx+ k 1) (f64-vec-set weights (fx+ base k) wt)))))
 
-  ;; Copies 14 precomputed normalized weights from row 3 into row base inside affine weights.
+  ;; @opt-hot Sums weights[base..base+cnt) in exact k=0..cnt-1 IEEE-754 order (pure ro-fn).
+  (def- sum-row-taps ((weights &f64-vec) (base i64) (k i64) (cnt i64) (acc f64)) -> f64
+    (if (fx>= k cnt) acc (sum-row-taps weights base (fx+ k 1) cnt (f64+ acc (f64-vec-ref weights (fx+ base k))))))
+
+  ;; @opt-hot Normalizes weights[base..base+cnt) in place by inv-sum.
+  (def- scale-row-taps ((weights !f64-vec) (base i64) (k i64) (cnt i64) (inv-sum f64)) -> !f64-vec
+    (if (fx>= k cnt)
+      weights
+      (let ((idx (fx+ base k)))
+        (scale-row-taps (f64-vec-set weights idx (f64* (f64-vec-ref weights idx) inv-sum))
+          base (fx+ k 1) cnt inv-sum))))
+
+  ;; @opt-hot Copies 14 precomputed normalized weights from row 3 into row base inside affine weights.
   (def- copy-wt14 ((weights !f64-vec) (base i64) (base3 i64) (k i64)) -> !f64-vec
     (if (fx>= k 14) weights
       (copy-wt14 (f64-vec-set weights (fx+ base k) (f64-vec-ref weights (fx+ base3 k))) base base3 (fx+ k 1))))
 
-  ;; O(dst-len * max-taps) linear-time ResampleTable builder (reuses row 3 weights verbatim for interior 2x Lanczos-3).
+  ;; O(dst-len * max-taps) linear-time ResampleTable builder (in-place weights, zero per-row heap allocation).
   (def- build-table-fast ((mode ResampleMode) (src-len i64) (dst-len i64) (ratio f64) (support f64)
                           (inv-scale f64) (max-taps i64) (fast2 bool) (i i64)
                           (lefts !i32-vec) (counts !i32-vec) (weights !f64-vec)) -> ResampleTable
@@ -126,25 +131,28 @@
       ((and fast2 (fx>= i 4) (fx< i (fx- dst-len 3)))
        (let* ((base (fx* i max-taps))
               (base3 (fx* 3 max-taps))
-              ((w1 !f64-vec) (copy-wt14 weights base base3 0)))
+              ((l1 !i32-vec) (i32-vec-set lefts i (fx- (fxshl i 1) 6)))
+              ((c1 !i32-vec) (i32-vec-set counts i 14)))
          (build-table-fast mode src-len dst-len ratio support inv-scale max-taps fast2 (fx+ i 1)
-           (i32-vec-set lefts i (fx- (fxshl i 1) 6)) (i32-vec-set counts i 14) w1)))
+           l1 c1 (copy-wt14 weights base base3 0))))
       (t
        (let* ((center (f64- (f64* (f64+ (f64 i) 0.5) ratio) 0.5))
               (left (c/max-i64 0 (c/safe-floor-i64 (f64- center support) 0 (fx- src-len 1))))
               (right (c/min-i64 (fx- src-len 1) (c/safe-ceil-i64 (f64+ center support) 0 (fx- src-len 1))))
               (cnt (c/min-i64 max-taps (c/max-i64 1 (fx+ (fx- right left) 1))))
               (base (fx* i max-taps))
-              (pr (fill-and-norm-row mode center inv-scale left cnt base 0 0.0 (f64-vec-make cnt 0.0)))
-              (tot (cdr pr)))
+              ((w1 !f64-vec) (fill-row-taps mode center inv-scale left cnt base 0 weights))
+              (tot (sum-row-taps w1 base 0 cnt 0.0)))
          (if (f64> (c/f64-abs tot) 1.0e-15)
-           (build-table-fast mode src-len dst-len ratio support inv-scale max-taps fast2 (fx+ i 1)
-             (i32-vec-set lefts i left) (i32-vec-set counts i cnt)
-             (scatter-norm-taps (car pr) weights base 0 cnt (f64/ 1.0 tot)))
-           (let ((nn (c/clamp-i64 (c/safe-round-i64 center 0 (fx- src-len 1)) 0 (fx- src-len 1))))
+           (let* (((l1 !i32-vec) (i32-vec-set lefts i left))
+                  ((c1 !i32-vec) (i32-vec-set counts i cnt)))
              (build-table-fast mode src-len dst-len ratio support inv-scale max-taps fast2 (fx+ i 1)
-               (i32-vec-set lefts i nn) (i32-vec-set counts i 1)
-               (f64-vec-set weights base 1.0))))))))
+               l1 c1 (scale-row-taps w1 base 0 cnt (f64/ 1.0 tot))))
+           (let* ((nn (c/clamp-i64 (c/safe-round-i64 center 0 (fx- src-len 1)) 0 (fx- src-len 1)))
+                  ((l1 !i32-vec) (i32-vec-set lefts i nn))
+                  ((c1 !i32-vec) (i32-vec-set counts i 1)))
+             (build-table-fast mode src-len dst-len ratio support inv-scale max-taps fast2 (fx+ i 1)
+               l1 c1 (f64-vec-set w1 base 1.0))))))))
 
   ;; Constructs a validated 1D ResampleTable checking Alien vector caps before allocating weight storage.
   (def- make-resample-table ((mode ResampleMode) (src-len i64) (dst-len i64)) -> (res/Result ResampleTable str)
@@ -165,7 +173,7 @@
   ;; Dual-AVX2 Separable Resampling Engine (Nearest, Bilinear, Bicubic, Mitchell, Lanczos-3)
   ;; ---------------------------------------------------------------------------
 
-  ;; Precomputes nearest-neighbor index lookup table for one axis.
+  ;; @opt-hot Precomputes nearest-neighbor index lookup table for one axis.
   (def- build-nearest-lut ((src-len i64) (dst-len i64) (ratio f64) (i i64) (lut !i32-vec)) -> i32-vec
     (if (fx>= i dst-len)
       lut
@@ -737,7 +745,7 @@
        (let* ((w (c/rgbaimg-w im)) (h (c/rgbaimg-h im)) (px (fx* w h)))
          (res/Ok (c/make-grayimg w h (bt709-loop (c/rgbaimg-data im) 0 px (u8-vec-make px 0))))))))
 
-  ;; Expands grayscale pixels Y -> (Y, Y, Y, 255).
+  ;; @opt-hot Expands grayscale pixels Y -> (Y, Y, Y, 255).
   (def- gray-to-rgba-loop ((src u8-vec) (i i64) (px i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= i px)
       dst
@@ -801,10 +809,10 @@
                (neg (not (u64= (u64-shr hb 63) 0))))
           (if (and neg (fx> r 0)) (fx- 360 r) r)))))
 
-  ;; Converts one HSV triple (H degrees, S in [0, 1], V in [0, 1]) back to 8-bit RGB.
-  (def hsv-to-rgb-px ((h f64) (s f64) (v f64)) -> (values i64 i64 i64)
+  ;; Converts one HSV triple back to packed 24-bit RGB (r<<16 | g<<8 | b) with zero heap boxing.
+  (def- hsv-to-rgb-packed ((h f64) (s f64) (v f64)) -> i64
     (if (or (not (c/f64-finite? h)) (not (c/f64-finite? s)) (not (c/f64-finite? v)))
-      (values 0 0 0)
+      0
       (let* ((sc (c/f64-clamp s 0.0 1.0))
              (vc (c/f64-clamp v 0.0 1.0))
              (h0 (if (and (f64> h -36028797018963968.0) (f64< h 36028797018963968.0))
@@ -821,9 +829,14 @@
              (rv (cond ((fx= sec 0) vc) ((fx= sec 1) q) ((fx= sec 2) p) ((fx= sec 3) p) ((fx= sec 4) t1) (t vc)))
              (gv (cond ((fx= sec 0) t1) ((fx= sec 1) vc) ((fx= sec 2) vc) ((fx= sec 3) q) ((fx= sec 4) p) (t p)))
              (bv (cond ((fx= sec 0) p) ((fx= sec 1) p) ((fx= sec 2) t1) ((fx= sec 3) vc) ((fx= sec 4) vc) (t q))))
-        (values (c/safe-round-u8 (f64* rv 255.0))
-                (c/safe-round-u8 (f64* gv 255.0))
-                (c/safe-round-u8 (f64* bv 255.0))))))
+        (fxor (fxshl (c/safe-round-u8 (f64* rv 255.0)) 16)
+              (fxor (fxshl (c/safe-round-u8 (f64* gv 255.0)) 8)
+                    (c/safe-round-u8 (f64* bv 255.0)))))))
+
+  ;; Converts one HSV triple (H degrees, S in [0, 1], V in [0, 1]) back to 8-bit RGB.
+  (def hsv-to-rgb-px ((h f64) (s f64) (v f64)) -> (values i64 i64 i64)
+    (let ((p (hsv-to-rgb-packed h s v)))
+      (values (fxshr p 16) (fxand (fxshr p 8) 255) (fxand p 255))))
 
   ;; Converts all pixels of RGBA buffer into packed 3*w*h HSV f64-vec.
   (def- rgb-to-hsv-loop ((src u8-vec) (i i64) (px i64) (dst !f64-vec)) -> f64-vec
@@ -846,16 +859,16 @@
            (res/Err "vision: hsv buffer exceeds runtime vector limit")
            (res/Ok (rgb-to-hsv-loop (c/rgbaimg-data im) 0 px (f64-vec-make n3 0.0))))))))
 
-  ;; Converts packed (3 * w * h) HSV f64-vec back to an opaque RgbaImg buffer.
+  ;; Converts packed (3 * w * h) HSV f64-vec back to an opaque RgbaImg buffer with zero per-pixel boxing.
   (def- hsv-to-rgb-loop ((hsv f64-vec) (i i64) (px i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= i px)
       dst
-      (let ((so (fx* i 3)) (doff (fxshl i 2)))
-        (bind (r g b) (hsv-to-rgb-px (f64-vec-ref hsv so) (f64-vec-ref hsv (fx+ so 1)) (f64-vec-ref hsv (fx+ so 2)))
-          (let* (((d1 !u8-vec) (u8-vec-set dst doff r))
-                 ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) g))
-                 ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) b)))
-            (hsv-to-rgb-loop hsv (fx+ i 1) px (u8-vec-set d3 (fx+ doff 3) 255)))))))
+      (let* ((so (fx* i 3)) (doff (fxshl i 2))
+             (p (hsv-to-rgb-packed (f64-vec-ref hsv so) (f64-vec-ref hsv (fx+ so 1)) (f64-vec-ref hsv (fx+ so 2))))
+             ((d1 !u8-vec) (u8-vec-set dst doff (fxshr p 16)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (fxand (fxshr p 8) 255)))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (fxand p 255))))
+        (hsv-to-rgb-loop hsv (fx+ i 1) px (u8-vec-set d3 (fx+ doff 3) 255)))))
 
   ;; Converts a packed (3 * w * h) HSV f64-vec back into an RgbaImg (alpha = 255).
   (def vision-hsv-to-rgb ((w i64) (h i64) (hsv f64-vec)) -> (res/Result RgbaImg str)
@@ -924,10 +937,10 @@
       ((f64> u 0.20689655172413793) (let ((us (f64* u sc))) (f64* us (f64* us us))))
       (t (f64* (lab-finv u) sc3))))
 
-  ;; Converts one CIE L*a*b* (D65) triple back to 8-bit sRGB.
-  (def lab-to-rgb-px ((l f64) (a f64) (b f64)) -> (values i64 i64 i64)
+  ;; Converts one CIE L*a*b* (D65) triple back to packed 24-bit sRGB (r<<16 | g<<8 | b) with zero heap boxing.
+  (def- lab-to-rgb-packed ((l f64) (a f64) (b f64)) -> i64
     (if (or (not (c/f64-finite? l)) (not (c/f64-finite? a)) (not (c/f64-finite? b)))
-      (values 0 0 0)
+      0
       (let* ((fy (f64/ (f64+ l 16.0) 116.0))
              (fx (f64+ fy (f64/ a 500.0)))
              (fz (f64- fy (f64/ b 200.0)))
@@ -940,9 +953,14 @@
              (rl (f64+ (f64+ (f64* 3.2404542 x) (f64* -1.5371385 y)) (f64* -0.4985314 z)))
              (gl (f64+ (f64+ (f64* -0.9692660 x) (f64* 1.8760108 y)) (f64* 0.0415560 z)))
              (bl (f64+ (f64+ (f64* 0.0556434 x) (f64* -0.2040259 y)) (f64* 1.0572252 z))))
-        (values (c/safe-round-u8 (f64* (lin-to-srgb rl) 255.0))
-                (c/safe-round-u8 (f64* (lin-to-srgb gl) 255.0))
-                (c/safe-round-u8 (f64* (lin-to-srgb bl) 255.0))))))
+        (fxor (fxshl (c/safe-round-u8 (f64* (lin-to-srgb rl) 255.0)) 16)
+              (fxor (fxshl (c/safe-round-u8 (f64* (lin-to-srgb gl) 255.0)) 8)
+                    (c/safe-round-u8 (f64* (lin-to-srgb bl) 255.0)))))))
+
+  ;; Converts one CIE L*a*b* (D65) triple back to 8-bit sRGB.
+  (def lab-to-rgb-px ((l f64) (a f64) (b f64)) -> (values i64 i64 i64)
+    (let ((p (lab-to-rgb-packed l a b)))
+      (values (fxshr p 16) (fxand (fxshr p 8) 255) (fxand p 255))))
 
   ;; Converts RGBA pixels to packed 3*w*h CIE L*a*b* using precomputed sRGB LUT.
   (def- rgb-to-lab-loop ((src u8-vec) (lut f64-vec) (i i64) (px i64) (dst !f64-vec)) -> f64-vec
@@ -968,16 +986,16 @@
            (let ((lut (build-srgb-lut (f64-vec-make 256 0.0) 0)))
              (res/Ok (rgb-to-lab-loop (c/rgbaimg-data im) lut 0 px (f64-vec-make n3 0.0)))))))))
 
-  ;; Converts packed (3 * w * h) CIE L*a*b* f64-vec back to an opaque RgbaImg buffer.
+  ;; Converts packed (3 * w * h) CIE L*a*b* f64-vec back to an opaque RgbaImg buffer with zero per-pixel boxing.
   (def- lab-to-rgb-loop ((lab f64-vec) (i i64) (px i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= i px)
       dst
-      (let ((so (fx* i 3)) (doff (fxshl i 2)))
-        (bind (r g b) (lab-to-rgb-px (f64-vec-ref lab so) (f64-vec-ref lab (fx+ so 1)) (f64-vec-ref lab (fx+ so 2)))
-          (let* (((d1 !u8-vec) (u8-vec-set dst doff r))
-                 ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) g))
-                 ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) b)))
-            (lab-to-rgb-loop lab (fx+ i 1) px (u8-vec-set d3 (fx+ doff 3) 255)))))))
+      (let* ((so (fx* i 3)) (doff (fxshl i 2))
+             (p (lab-to-rgb-packed (f64-vec-ref lab so) (f64-vec-ref lab (fx+ so 1)) (f64-vec-ref lab (fx+ so 2))))
+             ((d1 !u8-vec) (u8-vec-set dst doff (fxshr p 16)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) (fxand (fxshr p 8) 255)))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) (fxand p 255))))
+        (lab-to-rgb-loop lab (fx+ i 1) px (u8-vec-set d3 (fx+ doff 3) 255)))))
 
   ;; Converts a packed (3 * w * h) CIE L*a*b* (D65) f64-vec back to an RgbaImg (alpha = 255).
   (def vision-lab-to-rgb ((w i64) (h i64) (lab f64-vec)) -> (res/Result RgbaImg str)
@@ -994,14 +1012,14 @@
   ;; 256-bin Histogram, Histogram Equalization, Otsu Threshold & Binary Threshold
   ;; ---------------------------------------------------------------------------
 
-  ;; Accumulates 256-bin intensity histogram over src[0..n).
+  ;; @opt-hot Accumulates 256-bin intensity histogram over src[0..n).
   (def- hist-accum ((src u8-vec) (i i64) (n i64) (hist !i64-vec)) -> !i64-vec
     (if (fx>= i n)
       hist
       (let ((v (u8-vec-ref src i)))
         (hist-accum src (fx+ i 1) n (i64-vec-set hist v (fx+ (i64-vec-ref hist v) 1))))))
 
-  ;; Counts pixels [i, n8) (n8 - i a multiple of 8) into eight interleaved 256-bin i32 tables (zero L1d store-forward stalls!).
+  ;; @opt-hot Counts pixels [i, n8) (n8 - i a multiple of 8) into eight interleaved 256-bin i32 tables (zero L1d store-forward stalls!).
   (def- hist-accum8 ((src u8-vec) (i i64) (n8 i64) (hist !i32-vec)) -> !i32-vec
     (if (fx>= i n8)
       hist
@@ -1024,7 +1042,7 @@
              ((h7 !i32-vec) (i32-vec-set h6 c1 (fx+ (i32-vec-ref h6 c1) 1))))
         (hist-accum8 src (fx+ i 8) n8 (i32-vec-set h7 d1 (fx+ (i32-vec-ref h7 d1) 1))))))
 
-  ;; Sums the eight interleaved tables of hist-accum8 into bins [b, 256) of dst.
+  ;; @opt-hot Sums the eight interleaved tables of hist-accum8 into bins [b, 256) of dst.
   (def- hist-fold8 ((h8 i32-vec) (b i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= b 256)
       dst
@@ -1053,7 +1071,7 @@
              (nmin (if (and (fx= cdf-min 0) (fx> nacc 0)) nacc cdf-min)))
         (hist-cdf-loop hist (fx+ b 1) nacc nmin (i64-vec-set cdf b nacc)))))
 
-  ;; Builds 256-entry histogram equalization lookup table from CDF.
+  ;; @opt-hot Builds 256-entry histogram equalization lookup table from CDF.
   (def- hist-eq-lut ((cdf i64-vec) (cdf-min i64) (denom i64) (b i64) (lut !u8-vec)) -> u8-vec
     (if (fx>= b 256)
       lut
@@ -1113,7 +1131,7 @@
               (sum-all (hist-weighted-sum hist 0 0.0)))
          (res/Ok (otsu-scan hist (f64 px) sum-all 0 0.0 0.0 0 -1.0))))))
 
-  ;; 64-wide AVX-512BW u8 clamp pass mapping src[i] into [lo, hi] (lo=tc, hi=tc+1).
+  ;; @opt-hot 64-wide AVX-512BW u8 clamp pass mapping src[i] into [lo, hi] (lo=tc, hi=tc+1).
   (def- thresh-clamp-u8 ((src u8-vec) (dst !u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> !u8-vec
     (if (fx>= i end) dst
       (let* ((v (u8-vec-ref src i))
