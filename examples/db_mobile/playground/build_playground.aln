@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; examples/db_mobile/playground/build_playground.aln -- Builds the AlienDB Mobile Interactive Web Playground bundle.
-;;; Validates checkout-contained non-symlink sources, compiles profile_full.wasm, profile_seal.wasm, and
-;;; playground_core.wasm into a fresh staging directory, verifies the exact 12-file bundle, and atomically replaces
-;;; --out-dir (refusing symlinks).
+;;; Validates checkout-contained non-symlink sources, compiles profile_full.wasm, profile_seal.wasm,
+;;; playground_core.wasm, and web_codec.wasm into a fresh staging directory, verifies the exact 13-file bundle,
+;;; and atomically replaces --out-dir (refusing symlinks).
 
 (import cli :as cli)
 (import json :as json)
@@ -27,11 +27,12 @@
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "build_playground: " msg))))
 
-;; Return the exact 12 filenames expected inside every built playground bundle.
+;; Return the exact 13 filenames expected inside every built playground bundle.
 (def- expected-bundle-files () -> (list str)
   (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
         "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
-        "profile_full.wasm" "profile_seal.wasm" "playground_core.wasm" "playground_manifest.json"))
+        "profile_full.wasm" "profile_seal.wasm" "playground_core.wasm" "web_codec.wasm"
+        "playground_manifest.json"))
 
 ;; Compute lowercase hex SHA-256 digest of a byte string.
 (def- sha256-hex ((raw str)) -> str
@@ -212,12 +213,12 @@
             (cat "staged file missing or non-regular: " (car xs)))
       (verify-staged-files-loop dir (cdr xs)))))
 
-;; Verify staged directory has exact 12 regular non-symlink entries.
+;; Verify staged directory has exact 13 regular non-symlink entries.
 (def- verify-staged-dir ((dir str)) -> bool !fs-ro
   (verify-staged-files-loop dir (expected-bundle-files))
   (let ((ents (sys-readdir dir)))
     (need (not (null ents)) "unable to read staging directory")
-    (need (fx= (count-non-dots ents 0) 12) "unexpected entry count in staging directory")
+    (need (fx= (count-non-dots ents 0) 13) "unexpected entry count in staging directory")
     t))
 
 ;; Count directory entries excluding "." and "..".
@@ -269,7 +270,7 @@
 
 ;; Copy all UI and shipped Web ESM SDK assets and write playground_manifest.json into stage-dir.
 (def- emit-assets-and-manifest ((canon-root str) (stage-dir str) (m-full str) (m-seal str) (m-core str)
-                                (full-gz i64) (seal-gz i64)) -> bool (!fs !fs-ro !exec !try)
+                                (m-codec str) (full-gz i64) (seal-gz i64)) -> bool (!fs !fs-ro !exec !try)
   (let* ((pg-dir (sh/path-join canon-root "examples/db_mobile/playground"))
          (sdk-dir (sh/path-join canon-root "ext/db_mobile/web"))
          (a1 (copy-asset canon-root (sh/path-join pg-dir "index.html") stage-dir "index.html"))
@@ -283,6 +284,7 @@
          (sc-json (build-scorecard-json canon-root full-gz seal-gz))
          (manifest (cat "{\n  \"schema\": \"alien.db_mobile.playground.v1\",\n"
                         "  \"modules\": {\n    " m-full ",\n    " m-seal ",\n    " m-core "\n  },\n"
+                        "  " m-codec ",\n"
                         "  \"assets\": {\n    "
                         (join-str (list a1 a2 a3 a4 a5 a6 a7 a8) ",\n    " "") "\n  },\n"
                         "  \"scorecard\": " sc-json "\n}\n")))
@@ -313,13 +315,22 @@
                                                          gz-bin)))
                             (if (not (fx= (at r3 0) 0))
                               1
-                              (progn
-                                (emit-assets-and-manifest canon-root stage-dir (at r1 1) (at r2 1) (at r3 1)
-                                                          (at r1 2) (at r2 2))
-                                (verify-staged-dir stage-dir)
-                                (atomic-publish-dir stage-dir abs-out)
-                                (print (cat "[PASS] AlienDB Mobile Playground built into " abs-out))
-                                0)))))))))))
+                              (let ((r4 (compile-wasm-module canon-root alien-bin stage-dir
+                                                             "codec"
+                                                             "ext/db_mobile/web/web_host_wasm.aln"
+                                                             "web_codec.wasm"
+                                                             "-Os"
+                                                             "2"
+                                                             gz-bin)))
+                                (if (not (fx= (at r4 0) 0))
+                                  1
+                                  (progn
+                                    (emit-assets-and-manifest canon-root stage-dir (at r1 1) (at r2 1) (at r3 1)
+                                                              (at r4 1) (at r1 2) (at r2 2))
+                                    (verify-staged-dir stage-dir)
+                                    (atomic-publish-dir stage-dir abs-out)
+                                    (print (cat "[PASS] AlienDB Mobile Playground built into " abs-out))
+                                    0)))))))))))))
       (if (sh/exists-p stage-dir) (sh/rm-rf stage-dir) nil)
       (if (eq (at tr 0) 'ok)
         (at tr 1)

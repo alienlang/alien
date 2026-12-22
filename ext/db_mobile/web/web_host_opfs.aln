@@ -1,0 +1,128 @@
+;;; Pure-Alien Wasm32 OPFS edition inspector: decodes .destroying/.created/.stable/manifest.{0,1}
+;;; and computes both edition classification and destruction-gate resolution in one Wasm32 call.
+(module web_host_opfs
+  (export web-opfs-inspect-ed)
+  (import web_host_codec :as wc)
+  (import web_host_state :as ws)
+
+  ;; Read little-endian u16 from ffi pointer ptr at byte offset off.
+  (def- read-u16 ((ptr int) (off i64)) -> i64 !ffi
+    (fxor (ffi-read-u8 ptr off) (fxshl (ffi-read-u8 ptr (fx+ off 1)) 8)))
+
+  ;; Decode optional record kind (0=cre, 1=stb, 2=dest) at ptr+off[0..rlen) against exp[0..elen) into 32B tmp.
+  (def- try-rec ((kind i64) (ptr int) (off i64) (rlen i64) (exp int) (elen i64) (tmp int)) -> bool !ffi
+    (if (fx<= rlen 0)
+      nil
+      (fx= (wc/web-rec-decode kind (ffi-ptr-add ptr off) rlen exp elen tmp 32) 0)))
+
+  ;; Copy 2-byte (mode, cls) from src into dst at byte offset off when flag is true.
+  (def- put-mc! ((ok bool) (src int) (src-off i64) (dst int) (dst-off i64)) -> i64 !ffi
+    (if ok
+      (progn (ffi-write-u8 dst dst-off (ffi-read-u8 src src-off))
+             (ffi-write-u8 dst (fx+ dst-off 1) (ffi-read-u8 src (fx+ src-off 1))) 1)
+      0))
+
+  ;; Copy n bytes from src+soff into dst+doff using ffi-read-u8 / ffi-write-u8.
+  (def- copy-bytes! ((dst int) (doff i64) (src int) (soff i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 dst (fx+ doff i) (ffi-read-u8 src (fx+ soff i)))
+             (copy-bytes! dst doff src soff (fx+ i 1) n))))
+
+  ;; Inspect one edition from packed buffer ptr[0..in-len) using scratch[0..512); writes 32B summary to out.
+  (def web-opfs-inspect-ed ((ptr int) (in-len i64) (scratch int) (out int) (out-cap i64)) -> i64 !ffi
+    (if (or (ffi-ptr-null? ptr) (ffi-ptr-null? scratch) (ffi-ptr-null? out) (fx< in-len 32) (fx< out-cap 32))
+      -1
+      (let* ((fl (ffi-read-u32 ptr 0))
+             (a-cls (ffi-read-u8 ptr 4))
+             (s-cls (ffi-read-u8 ptr 5))
+             (ed-l (ffi-read-u8 ptr 6))
+             (nm-l (ffi-read-u8 ptr 7))
+             (l1-sz (ffi-read-u64 ptr 8))
+             (d-l (read-u16 ptr 16))
+             (c-l (read-u16 ptr 18))
+             (t-l (read-u16 ptr 20))
+             (h0 (not (fx= (ffi-read-u8 ptr 22) 0)))
+             (h1 (not (fx= (ffi-read-u8 ptr 23) 0)))
+             (hl1h (not (fx= (ffi-read-u8 ptr 30) 0)))
+             (o-ed 32)
+             (o-nm (fx+ o-ed ed-l))
+             (o-d (fx+ o-nm nm-l))
+             (o-c (fx+ o-d d-l))
+             (o-t (fx+ o-c c-l))
+             (o-s0 (fx+ o-t t-l))
+             (o-s1 (fx+ o-s0 (if h0 65536 0)))
+             (need (fx+ o-s1 (if h1 65536 0))))
+        (if (or (fx> ed-l 16) (fx> nm-l 240) (fx> need in-len))
+          -1
+          (let* ((exp scratch)
+                 (r-d (ffi-ptr-add scratch 272))
+                 (r-c (ffi-ptr-add scratch 304))
+                 (r-t (ffi-ptr-add scratch 336))
+                 (r-s0 (ffi-ptr-add scratch 368))
+                 (r-s1 (ffi-ptr-add scratch 400))
+                 (pkt (ffi-ptr-add scratch 432))
+                 (elen (fx+ 4 (fx+ ed-l nm-l))))
+            (ffi-write-u8 exp 0 (fxand ed-l 255))
+            (ffi-write-u8 exp 1 (fxshr ed-l 8))
+            (ffi-write-u8 exp 2 (fxand nm-l 255))
+            (ffi-write-u8 exp 3 (fxshr nm-l 8))
+            (copy-bytes! exp 4 ptr o-ed 0 (fx+ ed-l nm-l))
+            (let* ((d-ok (try-rec 2 ptr o-d d-l exp elen r-d))
+                   (c-ok (try-rec 0 ptr o-c c-l exp elen r-c))
+                   (t-ok (try-rec 1 ptr o-t t-l exp elen r-t))
+                   (s0-ok (and h0 (fx= (wc/web-admn-slot-header (ffi-ptr-add ptr o-s0) 65536 r-s0 24) 0)))
+                   (s1-ok (and h1 (fx= (wc/web-admn-slot-header (ffi-ptr-add ptr o-s1) 65536 r-s1 24) 0)))
+                   (any-unr (not (fx= (fxand fl 255) 0)))
+                   (st-id
+                    (cond
+                      (d-ok 0)
+                      (any-unr 1)
+                      (t
+                       (ffi-zeroize! pkt 48)
+                       (let ((cf (fxor (if c-ok 4 0)
+                                   (fxor (if t-ok 8 0)
+                                     (fxor (if s0-ok 16 0)
+                                       (fxor (if s1-ok 32 0)
+                                         (fxor (if (not (fx= (fxand fl 256) 0)) 64 0)
+                                           (fxor (if (not (fx= (fxand fl 512) 0)) 256 0) (if hl1h 512 0)))))))))
+                         (wc/write-u32-le! pkt 0 cf)
+                         (put-mc! c-ok r-c 0 pkt 4)
+                         (put-mc! t-ok r-t 0 pkt 6)
+                         (ffi-write-u64 pkt 8 (if s0-ok (ffi-read-u64 r-s0 0) 0))
+                         (ffi-write-u64 pkt 16 l1-sz)
+                         (if c-ok (ffi-write-u64 pkt 24 (ffi-read-u64 r-c 8)) 0)
+                         (if t-ok (ffi-write-u64 pkt 32 (ffi-read-u64 r-t 8)) 0)
+                         (if hl1h (copy-bytes! pkt 40 ptr 24 0 6) 0)
+                         (ws/web-classify-edition pkt (if hl1h 48 40)))))))
+              (ffi-zeroize! out 32)
+              (ffi-write-u8 out 0 st-id)
+              (cond
+                ((and (or (fx= st-id 2) (fx= st-id 3)) c-ok)
+                 (ffi-write-u8 out 1 1)
+                 (put-mc! t r-c 0 out 2)
+                 (ffi-write-u64 out 16 (ffi-read-u64 r-c 8)))
+                ((and (fx= st-id 0) d-ok)
+                 (ffi-write-u8 out 1 2)
+                 (put-mc! t r-d 0 out 2)))
+              (ffi-write-u8 out 4 (if t-ok 1 0))
+              (ffi-zeroize! pkt 16)
+              (let ((df (fxor (if (not (fx= (fxand fl 1) 0)) 1 0)
+                          (fxor (if d-ok 2 0)
+                            (fxor (if c-ok 4 0)
+                              (fxor (if t-ok 8 0)
+                                (fxor (if (not (fx= (fxand fl 8) 0)) 16 0)
+                                  (fxor (if (not (fx= (fxand fl 16) 0)) 32 0)
+                                    (fxor (if s0-ok 64 0) (if s1-ok 128 0))))))))))
+                (wc/write-u32-le! pkt 0 df)
+                (ffi-write-u8 pkt 4 a-cls)
+                (ffi-write-u8 pkt 5 s-cls)
+                (put-mc! d-ok r-d 0 pkt 6)
+                (put-mc! c-ok r-c 0 pkt 8)
+                (put-mc! t-ok r-t 0 pkt 10)
+                (put-mc! s0-ok r-s0 8 pkt 12)
+                (put-mc! s1-ok r-s1 8 pkt 14)
+                (if (fx= (ws/web-resolve-destroy-gate pkt 16 (ffi-ptr-add out 6) 3) 0)
+                  (ffi-write-u8 out 5 1)
+                  0))
+              0)))))))

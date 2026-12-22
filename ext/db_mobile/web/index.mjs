@@ -3,172 +3,199 @@
  * Thin browser API shim: feature-floor probe, `navigator.storage.persist()`, Dedicated Worker /
  * MessagePort RPC transport, `AbortSignal` cancellation forwarding, and `AsyncIterable` live queries.
  */
-
-import { AlienDBError, assertI61 } from './admp_codec.mjs';
+import * as C from './admp_codec.mjs';
 export {
-  ADMP_WASM_TOTAL_CAP, AlienDBError, DUR_CLASS_NONE, DUR_CLASS_POWER, DUR_CLASS_TERM,
-  DUR_MODE_FULL, DUR_MODE_NONE, DUR_MODE_NORMAL, I61_MAX, I61_MIN, OP,
-  PROFILE_CORE, PROFILE_FULL, PROFILE_LOCAL, PROFILE_SEARCH, STATUS, U60_MAX,
+  ADMP_WASM_TOTAL_CAP, AlienDBError, DUR_CLASS_NONE, DUR_CLASS_POWER, DUR_CLASS_TERM, DUR_MODE_FULL, DUR_MODE_NONE,
+  DUR_MODE_NORMAL, I61_MAX, I61_MIN, OP, PROFILE_CORE, PROFILE_FULL, PROFILE_LOCAL, PROFILE_SEARCH, STATUS, U60_MAX,
   assertI61, assertU60, hasWebCodec, initWebCodec,
 } from './admp_codec.mjs';
 
-// Minimal 26-byte valid WebAssembly module containing `return_call 0` (opcode 0x12).
-const WASM_TAIL_CALL_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]);
-
+const { assertI61, dbErr, toOwnedBytes } = C;
+const WASM_TAIL_CALL_PROBE = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11,
+]);
 export function checkPlatformSupport(env = globalThis, { allowInsecureTestHost = false } = {}) {
-  const secureContext = allowInsecureTestHost ? true : env.isSecureContext === true;
+  const secureContext = allowInsecureTestHost ? true : env.isSecureContext === true, nav = env.navigator;
   let wasmTailCalls = false;
-  try { wasmTailCalls = typeof env.WebAssembly?.validate === 'function' && env.WebAssembly.validate(WASM_TAIL_CALL_PROBE); } catch {}
-  const nav = env.navigator;
-  const opfs = Boolean(typeof nav?.storage?.getDirectory === 'function' &&
-    (env.FileSystemSyncAccessHandle !== undefined || typeof env.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function'));
-  const webLocks = typeof nav?.locks?.request === 'function';
-  const missing = [['secure-context', secureContext], ['wasm-tail-calls', wasmTailCalls], ['opfs-sync-access-handle', opfs], ['web-locks', webLocks]].filter(([, ok]) => !ok).map(([k]) => k);
-  return { supported: missing.length === 0, missing, details: { secureContext, wasmTailCalls, opfs, webLocks } };
+  try {
+    const wa = env.WebAssembly, validateFn = wa?.validate;
+    wasmTailCalls = typeof validateFn === 'function' && validateFn.call(wa, WASM_TAIL_CALL_PROBE) === true;
+  } catch {}
+  const opfs = Boolean(typeof nav?.storage?.getDirectory === 'function' && (env.FileSystemSyncAccessHandle !== undefined
+    || typeof env.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function'));
+  const webLocks = typeof nav?.locks?.request === 'function', missing = [];
+  for (const [k, ok] of [
+    ['secure-context', secureContext], ['wasm-tail-calls', wasmTailCalls],
+    ['opfs-sync-access-handle', opfs], ['web-locks', webLocks],
+  ]) if (!ok) missing.push(k);
+  return { supported: !missing.length, missing, details: { secureContext, wasmTailCalls, opfs, webLocks } };
 }
-
-async function requestPersistentStorage(env = globalThis) {
-  try { if (typeof env.navigator?.storage?.persist === 'function') return Boolean(await env.navigator.storage.persist()); } catch {}
-  return false;
+async function requestPersist(env = globalThis) {
+  try {
+    const st = env.navigator?.storage, fn = st?.persist;
+    return typeof fn === 'function' && (await fn.call(st)) === true;
+  } catch { return false; }
 }
-
 function takeHead(q) {
   const v = q.a[q.h++]; q.a[q.h - 1] = undefined;
   if (q.h === q.a.length) { q.a.length = 0; q.h = 0; }
   else if (q.h >= 64 && q.h * 2 >= q.a.length) { q.a = q.a.slice(q.h); q.h = 0; }
   return v;
 }
-
 class AsyncEventQueue {
-  constructor(onCancel) { this._buf = { a: [], h: 0 }; this._wait = { a: [], h: 0 }; this._ended = false; this._onCancel = onCancel; }
-  push(item) { if (!this._ended) { if (this._wait.h < this._wait.a.length) takeHead(this._wait)({ value: item, done: false }); else this._buf.a.push(item); } }
-  end(finalEvent) {
+  constructor(onCancel) {
+    this._buf = { a: [], h: 0 }; this._wait = { a: [], h: 0 }; this._ended = false; this._onCancel = onCancel;
+  }
+  push(item) {
     if (this._ended) return;
-    if (finalEvent !== undefined) this.push(finalEvent);
-    this._ended = true;
+    if (this._wait.h < this._wait.a.length) takeHead(this._wait)({ value: item, done: false });
+    else this._buf.a.push(item);
+  }
+  end(fin) {
+    if (this._ended) return;
+    if (fin !== undefined) this.push(fin); this._ended = true;
     while (this._wait.h < this._wait.a.length) takeHead(this._wait)({ value: undefined, done: true });
   }
   [Symbol.asyncIterator]() {
-    const self = this;
+    const s = this;
     return {
       next() {
-        if (self._buf.h < self._buf.a.length) return Promise.resolve({ value: takeHead(self._buf), done: false });
-        return self._ended ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => self._wait.a.push(r));
+        if (s._buf.h < s._buf.a.length) return Promise.resolve({ value: takeHead(s._buf), done: false });
+        return s._ended ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => s._wait.a.push(r));
       },
-      async return() { self.end(); if (self._onCancel) await self._onCancel(); return { value: undefined, done: true }; },
+      async return() { s.end(); if (s._onCancel) await s._onCancel(); return { value: undefined, done: true }; },
     };
   }
 }
-
-const HOST_DISPATCH = Object.assign(Object.create(null), {
-  checkCapabilities: (h) => h.checkCapabilities(), initCodec: (h, a) => h.initCodec(a), create: (h, a) => h.create(a), open: (h, a) => h.open(a), destroy: (h, a) => h.destroy(a.name),
-  setPersisted: (h, a) => { h.setPersisted(Boolean(a?.persisted)); return { persisted: h.persisted }; },
-  maintainCheckpoint: (h, a) => h.maintainCheckpoint(a.dbId, { cancelToken: a.cancelToken }),
-  syncPass: (h, a) => h.syncPass(a.dbId, a.peerId, a.passId, a.budgetRoundTrips),
-});
-for (const k of ['newId', 'flush', 'stats', 'poll', 'close']) HOST_DISPATCH[k] = (h, a) => h[k](a.dbId);
-for (const [k, f] of [['query', 'spec'], ['search', 'req'], ['vectorSearch', 'req'], ['maintain', 'args'], ['setSegFormat', 'segFormat'], ['cancelCheckpoint', 'cancelToken'], ['syncCreateGroup', 'groupId'], ['syncJoin', 'groupId'], ['syncStep', 'req'], ['syncAbort', 'peerId'], ['unsubscribe', 'subId']]) {
-  HOST_DISPATCH[k] = (h, a) => h[k](a.dbId, a[f]);
-}
-for (const [k, f1, f2] of [['write', 'ops', 'options'], ['get', 'tableId', 'pk'], ['syncSeal', 'direction', 'rawAdmc'], ['syncOpen', 'expectedDir', 'sealedEnv']]) {
-  HOST_DISPATCH[k] = (h, a) => h[k](a.dbId, a[f1], a[f2]);
-}
-
 class WorkerTransport {
   constructor({ host = null, port = null, workerUrl = null, WorkerCtor = null } = {}) {
-    Object.assign(this, { _host: host, _port: port, _worker: null, _nextRpcId: 1, _nextStreamId: 1, _pending: new Map(), _streams: new Map(), _capabilitiesChecked: false, _terminated: false });
+    const dispatch = host ? C.buildRpcDispatch(host, {
+      destroy: (a) => host.destroy(a.name, a),
+      maintainCheckpoint: (a) => host.maintainCheckpoint(a.dbId, { cancelToken: a.cancelToken }),
+    }) : null;
+    Object.assign(this, {
+      _host: host, _dispatch: dispatch, _port: port, _worker: null, _nextRpcId: 1, _nextStreamId: 1,
+      _pending: new Map(), _streams: new Map(), _capabilitiesChecked: false, _terminated: false,
+    });
     if (!host) {
       if (!port) {
         const Ctor = WorkerCtor ?? globalThis.Worker;
-        if (typeof Ctor !== 'function') throw new AlienDBError('unsupported-platform', 'Dedicated Worker constructor is unavailable');
+        if (typeof Ctor !== 'function') throw dbErr('unsupported-platform', 'Worker unavailable');
         this._port = this._worker = new Ctor(workerUrl ?? new URL('./worker.mjs', import.meta.url), { type: 'module' });
       }
       this._bindPort(this._port);
     }
   }
   get terminated() { return this._terminated; }
-
-  _failTransport(err) {
+  _fail(err) {
     if (this._terminated) return;
     this._terminated = true;
-    if (this._worker) { try { if (typeof this._worker.terminate === 'function') this._worker.terminate(); } catch {} this._worker = this._port = null; }
-    if (sharedWorkerState && sharedWorkerState.transport === this) sharedWorkerState = null;
+    if (this._worker) {
+      try { if (typeof this._worker.terminate === 'function') this._worker.terminate(); } catch {}
+      this._worker = this._port = null;
+    }
+    if (sharedWorkerState?.transport === this) sharedWorkerState = null;
     for (const p of this._pending.values()) p.reject(err); this._pending.clear();
-    for (const s of this._streams.values()) try { s.end('closed'); } catch {} this._streams.clear();
+    for (const s of this._streams.values()) { try { s.end('closed'); } catch {} } this._streams.clear();
   }
-  terminate() { this._failTransport(new AlienDBError('handle-poisoned', 'worker transport terminated')); }
-  async ensureCapabilities() { if (!this._capabilitiesChecked) { await this.call('checkCapabilities', {}); this._capabilitiesChecked = true; } }
-
+  terminate() { this._fail(dbErr('handle-poisoned', 'transport terminated')); }
+  async ensureCapabilities() {
+    if (!this._capabilitiesChecked) { await this.call('checkCapabilities', {}); this._capabilitiesChecked = true; }
+  }
   _bindPort(port) {
-    const onMessage = (ev) => {
-      const msg = ev.data ?? ev;
+    const onMsg = (ev) => {
+      const msg = ev && typeof ev === 'object' && 'data' in ev ? ev.data : ev;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'stream-event') { this._streams.get(msg.streamId)?.emit(msg.event); return; }
-      if (msg.type === 'stream-end') { const s = this._streams.get(msg.streamId); if (s) { this._streams.delete(msg.streamId); s.end(msg.reason); } return; }
-      const p = this._pending.get(msg.id);
-      if (!p) return;
+      if (msg.type === 'stream-end') {
+        const s = this._streams.get(msg.streamId); if (s) { this._streams.delete(msg.streamId); s.end(msg.reason); }
+        return;
+      }
+      const p = this._pending.get(msg.id); if (!p) return;
       this._pending.delete(msg.id);
-      if (msg.ok) p.resolve(msg.result);
-      else p.reject(new AlienDBError(msg.error?.code || 'protocol-error', msg.error?.message || 'worker error', msg.error?.status || 0));
+      if (msg.ok === true) p.resolve(msg.result);
+      else p.reject(dbErr(msg.error?.code || 'protocol-error', msg.error?.message || 'err', msg.error?.status || 0));
     };
-    const onErr = (ev) => this._failTransport(new AlienDBError('handle-poisoned', `worker transport failed: ${ev?.message || ev?.type || 'worker transport error'}`));
+    const onErr = (ev) => this._fail(dbErr('handle-poisoned', `worker: ${ev?.message || ev?.type || 'error'}`));
     if (typeof port.addEventListener === 'function') {
-      port.addEventListener('message', onMessage); port.addEventListener('error', onErr); port.addEventListener('messageerror', onErr);
-      if (typeof port.start === 'function') port.start();
-    } else { port.onmessage = onMessage; port.onerror = onErr; port.onmessageerror = onErr; }
+      port.addEventListener('message', onMsg); port.addEventListener('error', onErr);
+      port.addEventListener('messageerror', onErr); if (typeof port.start === 'function') port.start();
+    } else Object.assign(port, { onmessage: onMsg, onerror: onErr, onmessageerror: onErr });
   }
-
   async call(cmd, args) {
-    if (this._terminated) throw new AlienDBError('handle-poisoned', 'worker transport is terminated');
-    if (this._host) {
-      if (typeof cmd !== 'string' || !Object.hasOwn(HOST_DISPATCH, cmd)) throw new AlienDBError('bad-argument', `unknown host command ${cmd}`);
-      return await HOST_DISPATCH[cmd](this._host, args);
+    if (this._terminated) throw dbErr('handle-poisoned', 'transport terminated');
+    if (this._dispatch) {
+      if (typeof cmd !== 'string' || !Object.hasOwn(this._dispatch, cmd)) throw dbErr('bad-argument', `cmd ${cmd}`);
+      return await this._dispatch[cmd](args);
     }
     const id = this._nextRpcId++;
     return await new Promise((resolve, reject) => {
       this._pending.set(id, { resolve, reject });
-      try { this._port.postMessage({ id, cmd, args }); } catch (err) {
-        this._pending.delete(id); reject(new AlienDBError('handle-poisoned', `worker postMessage failed: ${err instanceof Error ? err.message : String(err)}`));
+      try { this._port.postMessage({ id, cmd, args }); } catch (e) {
+        this._pending.delete(id);
+        reject(dbErr('handle-poisoned', `postMessage: ${e instanceof Error ? e.message : String(e)}`));
       }
     });
   }
   nextToken() { return this._nextRpcId++; }
-  postCancelCheckpoint(dbId, cancelToken) { if (!this._terminated) { if (this._host) this._host.cancelCheckpoint(dbId, cancelToken); else this._port.postMessage({ type: 'cancel-checkpoint', dbId, cancelToken }); } }
-  async subscribeStream(dbId, spec, observer) {
-    if (this._host) return await this._host.subscribe(dbId, spec, observer);
-    const streamId = this._nextStreamId++; this._streams.set(streamId, observer);
-    try { return await this.call('subscribe', { dbId, spec, streamId }); } catch (err) { this._streams.delete(streamId); throw err; }
+  postCancelCheckpoint(dbId, tok) {
+    if (this._terminated) return;
+    if (this._host) this._host.cancelCheckpoint(dbId, tok);
+    else this._port.postMessage({ type: 'cancel-checkpoint', dbId, cancelToken: tok });
+  }
+  async subscribeStream(dbId, spec, obs) {
+    if (this._host) return await this._host.subscribe(dbId, spec, obs);
+    const sid = this._nextStreamId++; this._streams.set(sid, obs);
+    try { return await this.call('subscribe', { dbId, spec, streamId: sid }); }
+    catch (e) { this._streams.delete(sid); throw e; }
   }
 }
-
 let sharedWorkerState = null;
-export function disposeSharedWorker() { if (sharedWorkerState) { const st = sharedWorkerState; sharedWorkerState = null; st.transport.terminate(); } }
-
-function getTransportAndCheckSupport(options = {}) {
-  if (options.host) return { transport: new WorkerTransport({ host: options.host }), isShared: false, isTransientWorker: false };
-  if (options.port) return { transport: new WorkerTransport({ port: options.port }), isShared: false, isTransientWorker: false };
-  const env = options.env ?? globalThis, support = checkPlatformSupport(env, { allowInsecureTestHost: Boolean(options.allowInsecureTestHost) });
-  if (!support.supported) throw new AlienDBError('unsupported-platform', `missing required Web platform features: ${support.missing.join(', ')}`, 0, support);
-  const workerUrl = options.workerUrl ?? null, key = workerUrl ? String(workerUrl) : 'default', WorkerCtor = env.Worker ?? globalThis.Worker;
-  if (options.dedicatedWorker || (sharedWorkerState && sharedWorkerState.workerUrlKey !== key)) return { transport: new WorkerTransport({ workerUrl, WorkerCtor }), isShared: false, isTransientWorker: true };
-  if (sharedWorkerState && !sharedWorkerState.transport.terminated) return { transport: sharedWorkerState.transport, isShared: true, isTransientWorker: false };
-  const transport = new WorkerTransport({ workerUrl, WorkerCtor });
-  sharedWorkerState = { transport, workerUrlKey: key, activeDbs: 0 };
-  return { transport, isShared: true, isTransientWorker: false };
+export function disposeSharedWorker() {
+  if (sharedWorkerState) { const s = sharedWorkerState; sharedWorkerState = null; s.transport.terminate(); }
 }
-
+function getTransport(options = {}) {
+  const o = options ?? {};
+  if (o.host) return { transport: new WorkerTransport({ host: o.host }), isShared: false, isTransientWorker: false };
+  if (o.port) return { transport: new WorkerTransport({ port: o.port }), isShared: false, isTransientWorker: false };
+  const env = o.env ?? globalThis;
+  const sup = checkPlatformSupport(env, { allowInsecureTestHost: Boolean(o.allowInsecureTestHost) });
+  if (!sup.supported) throw dbErr('unsupported-platform', `missing: ${sup.missing.join(', ')}`, 0, sup);
+  const wUrl = o.workerUrl ?? null, key = wUrl ? String(wUrl) : 'default', Ctor = env.Worker ?? globalThis.Worker;
+  const mkT = (isS, isTr) => ({
+    transport: new WorkerTransport({ workerUrl: wUrl, WorkerCtor: Ctor }), isShared: isS, isTransientWorker: isTr,
+  });
+  if (o.dedicatedWorker || (sharedWorkerState && sharedWorkerState.workerUrlKey !== key)) return mkT(false, true);
+  if (sharedWorkerState && !sharedWorkerState.transport.terminated)
+    return { transport: sharedWorkerState.transport, isShared: true, isTransientWorker: false };
+  const info = mkT(true, false);
+  sharedWorkerState = { transport: info.transport, workerUrlKey: key, activeDbs: 0 };
+  return info;
+}
+const OPT_CLS = Object.assign(Object.create(null), {
+  host: 0, port: 0, env: 0, workerUrl: 0, dedicatedWorker: 0, allowInsecureTestHost: 0,
+  wasmUrl: 1, codecWasmUrl: 1, sealWasmUrl: 1, wasmBytes: 2, codecWasmBytes: 2, sealWasmBytes: 2, seal: 3,
+});
 function sanitizeWorkerOptions(options = {}) {
-  const clean = { ...options };
-  for (const k of ['host', 'port', 'env', 'workerUrl', 'dedicatedWorker', 'allowInsecureTestHost']) delete clean[k];
-  for (const k of ['wasmUrl', 'sealWasmUrl', 'codecWasmUrl']) if (clean[k] != null) clean[k] = String(clean[k]);
-  return clean;
+  const clean = Object.create(null), src = options ?? {};
+  try {
+    for (const k of Object.keys(src)) {
+      const cls = Object.hasOwn(OPT_CLS, k) ? OPT_CLS[k] : 4; if (cls === 0) continue;
+      const v = src[k];
+      if (cls === 1 && v != null) clean[k] = String(v);
+      else if (cls === 2 && v != null && !(v instanceof WebAssembly.Module)) clean[k] = toOwnedBytes(v);
+      else if (cls === 3) clean[k] = C.snapSealCfg(v);
+      else clean[k] = v;
+    }
+    return clean;
+  } catch (e) { C.wipeSealCfg(clean.seal); throw e; }
 }
-
 export class AlienDBMobile {
   constructor(transport, meta, { isShared = false, isTransientWorker = false } = {}) {
     Object.assign(this, {
-      _transport: transport, _isShared: isShared, _isTransientWorker: isTransientWorker, _dbId: meta.dbId, name: meta.name, profile: meta.profile,
-      readOnly: Boolean(meta.readOnly), durabilityDegraded: Boolean(meta.durabilityDegraded), persisted: Boolean(meta.persisted),
+      _transport: transport, _isShared: isShared, _isTransientWorker: isTransientWorker,
+      _dbId: meta.dbId, name: meta.name, profile: meta.profile, readOnly: Boolean(meta.readOnly),
+      durabilityDegraded: Boolean(meta.durabilityDegraded), persisted: Boolean(meta.persisted),
       manifestGeneration: meta.manifestGeneration ?? 0n, _closed: false,
     });
   }
@@ -176,77 +203,82 @@ export class AlienDBMobile {
   get dbId() { return this._dbId; }
   static checkPlatformSupport(env = globalThis, opts) { return checkPlatformSupport(env, opts); }
   static disposeSharedWorker() { disposeSharedWorker(); }
-
-  static async _prep(options, persist) {
-    const info = getTransportAndCheckSupport(options);
+  static async _withTransport(opts, persist, keepOpen, fn) {
+    const info = getTransport(opts);
     try {
       await info.transport.ensureCapabilities();
-      if (persist) await info.transport.call('setPersisted', { persisted: await requestPersistentStorage(options.env ?? globalThis) });
-      return info;
-    } catch (err) { if (info.isTransientWorker) info.transport.terminate(); throw err; }
+      if (persist) {
+        const persisted = await requestPersist(opts?.env ?? globalThis);
+        await info.transport.call('setPersisted', { persisted });
+      }
+      const res = await fn(info); if (!keepOpen && info.isTransientWorker) info.transport.terminate(); return res;
+    } catch (e) { if (info.isTransientWorker) info.transport.terminate(); throw e; }
   }
-  static async create(options) {
-    const { transport, isTransientWorker } = await AlienDBMobile._prep(options, true);
-    try { return await transport.call('create', sanitizeWorkerOptions(options)); } finally { if (isTransientWorker) transport.terminate(); }
-  }
-  static async open(options) {
-    const { transport, isShared, isTransientWorker } = await AlienDBMobile._prep(options, true);
+  static async _withClean(opts, persist, keepOpen, fn) {
+    let clean = null;
     try {
-      const meta = await transport.call('open', sanitizeWorkerOptions(options));
-      if (isShared && sharedWorkerState && sharedWorkerState.transport === transport) sharedWorkerState.activeDbs++;
-      return new AlienDBMobile(transport, meta, { isShared, isTransientWorker });
-    } catch (err) { if (isTransientWorker) transport.terminate(); throw err; }
+      clean = sanitizeWorkerOptions(opts);
+      return await AlienDBMobile._withTransport(opts, persist, keepOpen, (info) => fn(info, clean));
+    } finally { C.wipeSealCfg(clean?.seal); }
   }
-  static async destroy(name, options = {}) {
-    const { transport, isTransientWorker } = await AlienDBMobile._prep(options, false);
-    try { await transport.call('destroy', { name }); } finally { if (isTransientWorker) transport.terminate(); }
+  static create(opts) { return AlienDBMobile._withClean(opts, true, false, (i, c) => i.transport.call('create', c)); }
+  static open(opts) {
+    return AlienDBMobile._withClean(opts, true, true, async (info, c) => {
+      const m = await info.transport.call('open', c);
+      if (info.isShared && sharedWorkerState?.transport === info.transport) sharedWorkerState.activeDbs++;
+      return new AlienDBMobile(info.transport, m, info);
+    });
   }
-
-  _c(cmd, extra) { return this._transport.call(cmd, extra ? { dbId: this._dbId, ...extra } : { dbId: this._dbId }); }
-  newId() { return this._c('newId'); }
+  static destroy(name, opts = {}) {
+    return AlienDBMobile._withClean(opts, false, false, (i, c) => (c.name = name, i.transport.call('destroy', c)));
+  }
+  _c(cmd, ex) { return this._transport.call(cmd, ex ? { dbId: this._dbId, ...ex } : { dbId: this._dbId }); }
   write(ops, options = {}) { return this._c('write', { ops, options }); }
-  flush() { return this._c('flush'); }
-  async get(tableId, pk) { assertI61(tableId, 'tableId'); assertI61(pk, 'pk'); return await this._c('get', { tableId, pk }); }
-  query(spec) { return this._c('query', { spec }); }
-  search(req) { return this._c('search', { req }); }
-  vectorSearch(req) { return this._c('vectorSearch', { req }); }
-  maintain(args) { return this._c('maintain', { args }); }
-  setSegFormat(segFormat) { return this._c('setSegFormat', { segFormat }); }
-  stats() { return this._c('stats'); }
-  poll() { return this._c('poll'); }
-  async syncCreateGroup(groupId) { assertI61(groupId, 'groupId'); return await this._c('syncCreateGroup', { groupId }); }
-  async syncJoin(groupId) { assertI61(groupId, 'groupId'); return await this._c('syncJoin', { groupId }); }
-  async syncPass(peerId, passId, budgetRoundTrips = 16n) { assertI61(passId, 'passId'); assertI61(budgetRoundTrips, 'budgetRoundTrips'); return await this._c('syncPass', { peerId, passId, budgetRoundTrips }); }
-  syncStep(req) { return this._c('syncStep', { req }); }
-  syncAbort(peerId) { return this._c('syncAbort', { peerId }); }
-  syncSeal(direction, rawAdmc) { return this._c('syncSeal', { direction, rawAdmc }); }
-  syncOpen(expectedDir, sealedEnv) { return this._c('syncOpen', { expectedDir, sealedEnv }); }
-
-  async maintainCheckpoint(options = {}) {
-    const signal = options?.signal ?? null;
-    if (signal && signal.aborted) throw new AlienDBError('aborted', 'checkpoint aborted before dispatch');
-    const cancelToken = this._transport.nextToken(), onAbort = signal ? () => this._transport.postCancelCheckpoint(this._dbId, cancelToken) : null;
-    if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
-    try { return await this._c('maintainCheckpoint', { cancelToken }); } finally { if (signal && onAbort) signal.removeEventListener('abort', onAbort); }
+  async get(t, pk) { assertI61(t, 'tableId'); assertI61(pk, 'pk'); return await this._c('get', { tableId: t, pk }); }
+  async syncCreateGroup(g) { assertI61(g, 'groupId'); return await this._c('syncCreateGroup', { groupId: g }); }
+  async syncJoin(g) { assertI61(g, 'groupId'); return await this._c('syncJoin', { groupId: g }); }
+  async syncPass(peerId, passId, budgetRoundTrips = 16n) {
+    assertI61(passId, 'passId'); assertI61(budgetRoundTrips, 'budgetRoundTrips');
+    return await this._c('syncPass', { peerId, passId, budgetRoundTrips });
   }
-
+  async maintainCheckpoint(options = {}) {
+    const sig = options?.signal ?? null; if (sig?.aborted) throw dbErr('aborted', 'checkpoint aborted');
+    const tok = this._transport.nextToken();
+    const onAb = sig ? () => this._transport.postCancelCheckpoint(this._dbId, tok) : null;
+    if (sig && onAb) sig.addEventListener('abort', onAb, { once: true });
+    try { return await this._c('maintainCheckpoint', { cancelToken: tok }); }
+    finally { if (sig && onAb) sig.removeEventListener('abort', onAb); }
+  }
   subscribe(spec) {
     let subId = null, cancelled = false;
-    const queue = new AsyncEventQueue(async () => { cancelled = true; if (subId !== null) { const sid = subId; subId = null; await this._c('unsubscribe', { subId: sid }); } });
-    const obs = { emit: (ev) => queue.push(ev), end: (reason) => queue.end({ type: 'closed', reason }) };
+    const q = new AsyncEventQueue(async () => {
+      cancelled = true;
+      if (subId !== null) { const s = subId; subId = null; await this._c('unsubscribe', { subId: s }); }
+    });
+    const obs = { emit: (ev) => q.push(ev), end: (reason) => q.end({ type: 'closed', reason }) };
     this._transport.subscribeStream(this._dbId, spec, obs).then(
-      (res) => { if (cancelled) this._c('unsubscribe', { subId: res.subscriptionId }).catch(() => {}); else subId = res.subscriptionId; },
-      () => queue.end({ type: 'closed', reason: 'closed' }),
+      (r) => {
+        if (cancelled) this._c('unsubscribe', { subId: r.subscriptionId }).catch(() => {});
+        else subId = r.subscriptionId;
+      },
+      () => q.end({ type: 'closed', reason: 'closed' }),
     );
-    return queue;
+    return q;
   }
-
   async close() {
     if (this._closed) return;
     this._closed = true;
     try { await this._c('close'); } finally {
       if (this._isTransientWorker) this._transport.terminate();
-      else if (this._isShared && sharedWorkerState && sharedWorkerState.transport === this._transport) sharedWorkerState.activeDbs = Math.max(0, sharedWorkerState.activeDbs - 1);
+      else if (this._isShared && sharedWorkerState?.transport === this._transport)
+        sharedWorkerState.activeDbs = Math.max(0, sharedWorkerState.activeDbs - 1);
     }
   }
 }
+for (const k of 'newId flush stats poll'.split(' ')) AlienDBMobile.prototype[k] = function () { return this._c(k); };
+for (const [k, f] of [
+  ['query', 'spec'], ['search', 'req'], ['vectorSearch', 'req'], ['maintain', 'args'],
+  ['setSegFormat', 'segFormat'], ['syncStep', 'req'], ['syncAbort', 'peerId'],
+]) AlienDBMobile.prototype[k] = function (v) { return this._c(k, { [f]: v }); };
+for (const [k, f1, f2] of [['syncSeal', 'direction', 'rawAdmc'], ['syncOpen', 'expectedDir', 'sealedEnv']])
+  AlienDBMobile.prototype[k] = function (a, b) { return this._c(k, { [f1]: a, [f2]: b }); };
