@@ -57,6 +57,9 @@
       (list "(def f () -> i64 (break) (return 0))" d "break outside while")
       (list "(def f ((s (slice u8))) -> i64 (return (at-unchecked s 0)))" d "at-unchecked fails closed")
       (list "(def f ((s (slice u8))) -> i64 (put! s 0 1) (return 0))" d "(slice u8 mut)")
+      (list "(def f ((x i64)) -> i64 (if (slice-null? x) (return -1)) (return 0))" d "expected (slice u8)")
+      (list "(def f ((s (slice u8))) -> i64 (return (slice-null? s)))" d "slice-null? requires bool context")
+      (list "(def f ((s (slice u8))) -> i64 (if (slice-null? s s) (return -1)) (return 0))" d "slice-null? requires bool context")
       (list "(def f ((x i64)) -> i64 (let ((a i64 1) (a i64 2)) (return a)))" d "duplicate let binding")
       (list "(def f ((x i64)) -> i64 (let ((a i64 1) . 2) (return a)))" d "unsupported statement let")
       (list "(def f ((x i64)) -> i64 (let* ((a i64 1) . 2) (return a)))" d "unsupported statement let*")
@@ -219,6 +222,10 @@
                     "(def dead () -> i64 (return (sizeof Unused)))\n"
                     "(def keep () -> i64 (return (sizeof Used)))"))
          (r-sh (xal-as-translate-str rsrc (put (map) "roots" (list "keep"))))
+         (sn-ro-src "(def check_sn_ro ((s (slice u8))) -> i64 (if (slice-null? s) (return -1)) (return (len s)))")
+         (sn-mut-src "(def check_sn_mut ((w (slice u8 mut))) -> i64 (if (slice-null? w) (return -1)) (if (> (len w) 0) (put! w 0 7)) (return (len w)))")
+         (r-sn-ro (xal-as-translate-str sn-ro-src (map)))
+         (r-sn-mut (xal-as-translate-str sn-mut-src (map)))
          (mod-ok (and (xal-as-valid-lean-mod-p "Foo.Bar")
                       (not (xal-as-valid-lean-mod-p "Foo.end"))
                       (xal-as-valid-lean-seg-p "AlienSModel")
@@ -244,6 +251,14 @@
            (not (xal-str-contains-p (at (cdr r-sh) 0) "used_sizeof")))
        (cons nil "--roots dependency shaking failed"))
       ((not mod-ok) (cons nil "L7 Lean module/prelude-module keyword or dotted validation failed"))
+      ((or (null (car r-sn-ro))
+           (not (xal-str-contains-p (at (cdr r-sn-ro) 0) ".base == (sWord 0)"))
+           (xal-str-contains-p (at (cdr r-sn-ro) 0) ".len == (sWord 0)"))
+       (cons nil "slice-null? (slice u8) Lean emission must check .base == (sWord 0)"))
+      ((or (null (car r-sn-mut))
+           (not (xal-str-contains-p (at (cdr r-sn-mut) 0) ".base == (sWord 0)"))
+           (xal-str-contains-p (at (cdr r-sn-mut) 0) ".len == (sWord 0)"))
+       (cons nil "slice-null? (slice u8 mut) Lean emission must check .base == (sWord 0)"))
       ((not ax-ok) (cons nil "strict #print axioms allowlist parser failed"))
       (t (cons t "fence trace/ram/ram+isa, neutral len, provenance, --roots, L7 mod, strict axioms ok")))))
 
@@ -253,6 +268,19 @@
     "(struct-layout MyRec (a u8) (b u16) (c u32) (d u64))\n"
     "(struct-layout :packed MyPRec (a u8) (b u16))\n"
     "(def slen ((s (slice u8))) -> i64 (return (len s)))\n"
+    "(def sn_ro ((s (slice u8))) -> i64\n"
+    "  (if (slice-null? s) (return -1))\n"
+    "  (return (len s)))\n"
+    "(def sn_mut ((w (slice u8 mut))) -> i64\n"
+    "  (if (slice-null? w) (return -1))\n"
+    "  (if (> (len w) 0) (put! w 0 7))\n"
+    "  (if (slice-null? w) (return -2))\n"
+    "  (return (len w)))\n"
+    "(def sn_both ((s (slice u8)) (w (slice u8 mut))) -> i64\n"
+    "  (if (slice-null? s) (return -10))\n"
+    "  (if (slice-null? w) (return -20))\n"
+    "  (if (> (len w) 0) (put! w 0 9))\n"
+    "  (return (+ (len s) (len w))))\n"
     "(def bump ((s (slice u8 mut))) -> i64 (put! s 0 (+ (at s 0) 1)) (return (at s 0)))\n"
     "(def read0 ((s (slice u8))) -> i64 (return (at s 0)))\n"
     "(def mut_to_ro ((w (slice u8 mut))) -> i64\n"
@@ -368,7 +396,29 @@
     "        IoEvent.mmioStore 0x1000#64 4 4#64 0x142#64\n"
     "      ]\n"
     "    | _ => false) = true := rfl\n"
+    "theorem st_slice_null_ro :\n"
+    "    (match AlienSSelfTest.sn_ro (zSlice 0#64 16#64), AlienSSelfTest.sn_ro (zSlice 4096#64 0#64),\n"
+    "           AlienSSelfTest.sn_ro (zSlice 0#64 0#64), AlienSSelfTest.sn_ro (zSlice 4096#64 16#64) with\n"
+    "    | SRes.ok v1 (), SRes.ok v2 (), SRes.ok v3 (), SRes.ok v4 () =>\n"
+    "      v1 == sWord (-1) && v2 == 0#64 && v3 == sWord (-1) && v4 == 16#64\n"
+    "    | _, _, _, _ => false) = true := rfl\n"
+    "theorem st_slice_null_mut :\n"
+    "    (match AlienSSelfTest.sn_mut (zSlice 0#64 16#64), AlienSSelfTest.sn_mut (zSlice 4096#64 0#64),\n"
+    "           AlienSSelfTest.sn_mut (zSlice 0#64 0#64), AlienSSelfTest.sn_mut (zSlice 4096#64 16#64) with\n"
+    "    | SRes.ok v1 _, SRes.ok v2 _, SRes.ok v3 _, SRes.ok v4 s4 =>\n"
+    "      v1 == sWord (-1) && v2 == 0#64 && v3 == sWord (-1) && v4 == 16#64 && s4.data 0 == 7\n"
+    "    | _, _, _, _ => false) = true := rfl\n"
+    "theorem st_slice_null_both :\n"
+    "    (match AlienSSelfTest.sn_both (zSlice 0#64 16#64) (zSlice 4096#64 0#64),\n"
+    "           AlienSSelfTest.sn_both (zSlice 4096#64 0#64) (zSlice 0#64 16#64),\n"
+    "           AlienSSelfTest.sn_both (zSlice 4096#64 0#64) (zSlice 8192#64 0#64) with\n"
+    "    | SRes.ok v1 _, SRes.ok v2 _, SRes.ok v3 _ =>\n"
+    "      v1 == sWord (-10) && v2 == sWord (-20) && v3 == 0#64\n"
+    "    | _, _, _ => false) = true := rfl\n"
     "#print axioms AlienSModel.sPopcntSwar_eq_sPopcnt\n"
+    "#print axioms st_slice_null_ro\n"
+    "#print axioms st_slice_null_mut\n"
+    "#print axioms st_slice_null_both\n"
     "#print axioms st_mut_to_ro\n"
     "#print axioms st_callee_trap_wb\n"
     "#print axioms st_spin_lock_cas\n"
@@ -492,11 +542,11 @@
               (rc (nth 0 ex-t))
               (out (nth 1 ex-t))
               (err (nth 2 ex-t))
-              (ax-ok (xal-as-axioms-strict-p out err 10))
+              (ax-ok (xal-as-axioms-strict-p out err 13))
               (ok (and (car vcli) (fx= (nth 0 ex-pre) 0) (fx= rc 0) ax-ok)))
          (cons (and dk (xal-st-report "alien-s-live-lean4" ok
                          (if ok
-                           (cat "exit=0 warnings=0 axioms=strict(10) verify-lean=ok import-prelude=AlienSModel lines="
+                           (cat "exit=0 warnings=0 axioms=strict(13) verify-lean=ok import-prelude=AlienSModel lines="
                                 (str (at (at (cdr tr) 1) 4)))
                            (cat "vcli=" (if (car vcli) "ok" (cdr vcli))
                                 " rc=" (str rc) " ax=" (if ax-ok "ok" "bad") " out=" out " err=" err))))

@@ -312,7 +312,7 @@
     (t
      (let ((op (car x)))
        (cond
-         ((or (eq op 'len) (eq op 'sizeof) (eq op 'offsetof)) t)
+         ((or (eq op 'len) (eq op 'slice-null?) (eq op 'sizeof) (eq op 'offsetof)) t)
          ((or (eq op '+) (eq op '-) (eq op '*) (eq op 'umulh) (eq op 'mulh)
               (eq op 'bit-and) (eq op 'bit-or) (eq op 'bit-xor) (eq op 'shl) (eq op 'shr) (eq op 'sar)
               (eq op '=) (eq op '!=) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)
@@ -512,6 +512,8 @@
   (cond
     ((eq op 'len)
      (vec (cat (xal-as-slice-cur-var (symbol-to-string (nth 1 x)) ectx est) ".len") est steps))
+    ((eq op 'slice-null?)
+     (vec (cat "(" (xal-as-slice-cur-var (symbol-to-string (nth 1 x)) ectx est) ".base == (sWord 0))") est steps))
     ((or (eq op 'at) (eq op 'at-unchecked) (eq op 'load-u16) (eq op 'load-u32) (eq op 'load-u64))
      (let* ((w (cond ((or (eq op 'at) (eq op 'at-unchecked)) 1) ((eq op 'load-u16) 2) ((eq op 'load-u32) 4) (t 8)))
             (snm (symbol-to-string (nth 1 x)))
