@@ -1,0 +1,107 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/studio/studio_ml_abi_emit.aln -- Emits razor-thin C-ABI boundary forwarders
+;;; (zero test logic) for the Pure-Alien Studio harnesses:
+;;;   <out.c>          : 30-line opaque-struct/vtable forwarder for studio_ml_host.aln
+;;;   --db-ops <out.c> : 18-line foreign-pthread ops binder forwarding to studio_db_v10_ops_s.aln
+;;;   --a64-fp <out.c> : 11-line freestanding AArch64 wrapper over ext/audio_rt/adsp_fp_a64.h
+
+;; Return the razor-thin 30-line ML/UIKit C-ABI boundary forwarder source text (zero test logic).
+(def- studio-ml-abi-shim-src () -> str
+  (string-join
+    (list
+      "#include \"AMUIKitMockRuntime.h\""
+      "#include \"ampk_kernels.h\""
+      "#include \"ampk_validate.h\""
+      "#include <stdlib.h>"
+      "int32_t studio_uikit_create(void **out_m, void **out_h) {"
+      "  AmMockUIKit *m = (AmMockUIKit *)calloc(1, sizeof(AmMockUIKit));"
+      "  if (!m) return -1;"
+      "  am_mock_uikit_init(m);"
+      "  AMUIKitOps ops = am_mock_uikit_ops();"
+      "  AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE, &ops, m, &AM_SLAB_WIDGET);"
+      "  if (!h) { free(m); return -1; }"
+      "  *out_m = m; *out_h = h; return 0;"
+      "}"
+      "void studio_uikit_destroy(void *m, void *h) { am_ios_host_destroy((AmIosHost *)h); free(m); }"
+      "uint32_t studio_uikit_root_id(const void *m) { return ((const AmMockUIKit *)m)->root_id; }"
+      "uint32_t studio_uikit_view_child_count(const void *v) { return ((const AmMockView *)v)->child_count; }"
+      "uint32_t studio_uikit_view_child(const void *v, uint32_t i) { return ((const AmMockView *)v)->children[i]; }"
+      "const uint8_t *studio_uikit_view_text(const void *v, uint32_t *ol) { const AmMockView *mv = (const AmMockView *)v; *ol = mv->text_len; return mv->text; }"
+      "uint32_t studio_uikit_view_tap_handler(const void *v) { return ((const AmMockView *)v)->tap_handler_id; }"
+      "uint32_t studio_uikit_view_tap_epoch(const void *v) { return ((const AmMockView *)v)->tap_view_epoch; }"
+      "const ampk_tier *studio_select_best_tier(void) { return ampk_select_tier(ampk_cpu_detect()); }"
+      "int32_t studio_tier_ready(const ampk_tier *t) { return (t && t->quant_a8_32 && t->dot_q8_0 && t->dot_f32) ? 1 : 0; }"
+      "const char *studio_tier_name(const ampk_tier *t) { return t->name; }"
+      "int32_t studio_tier_quant_a8_32(const ampk_tier *t, const float *x, size_t k, uint8_t *o) { return t->quant_a8_32(x, k, o); }"
+      "float studio_tier_dot_q8_0(const ampk_tier *t, const uint8_t *w, const uint8_t *a, size_t nb) { return t->dot_q8_0(w, a, nb); }"
+      "float studio_tier_dot_f32(const ampk_tier *t, const float *x, const float *y, size_t n) { return t->dot_f32(x, y, n); }"
+      "uint64_t studio_ampk_pi_bytes(void) { return (uint64_t)sizeof(ampk_prefix_info); }"
+      "int32_t studio_ampk_pi_sec(const ampk_prefix_info *pi, int32_t k, uint64_t *o, uint64_t *s) {"
+      "  int i = (k >= 0 && k < 7) ? pi->idx[k] : -1; if (i < 0) return -1; *o = pi->sec[i].offset; *s = pi->sec[i].size; return i; }"
+      "uint32_t studio_ampk_diag_check(const ampk_diag *d) { return d->check; }"
+      "")
+    "\n"))
+
+;; Return the 25-line DB worker-thread ops binder forwarding to Typed Alien-S studio_db_v10_ops_s.aln.
+(def- studio-db-ops-shim-src () -> str
+  (string-join
+    (list
+      "#include \"adm_core.h\""
+      "#include <pthread.h>"
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "extern int64_t studio_db_ops_on_serve(uint8_t *c, int64_t n, int64_t ctx_ok, int64_t foreign);"
+      "extern int64_t studio_db_ops_on_last_error(uint8_t *c, int64_t n, int64_t foreign);"
+      "extern int64_t studio_db_ops_on_detach(uint8_t *c, int64_t n, int64_t foreign);"
+      "extern int64_t studio_db_ops_read_counter(const uint8_t *c, int64_t n, int64_t slot);"
+      "extern int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b);"
+      "extern int32_t adm_host_post_reply(void *vctx, int64_t rc);"
+      "static _Alignas(8) uint8_t g_studio_db_ops_cnt[40];"
+      "static pthread_t g_studio_db_main_tid;"
+      "static int64_t s_is_foreign(void) { return pthread_equal(pthread_self(), g_studio_db_main_tid) == 0 ? 1 : 0; }"
+      "static int64_t s_serve_loop(void *ctx) {"
+      "  int64_t rc = studio_db_ops_on_serve(g_studio_db_ops_cnt, 40, ctx != NULL ? 1 : 0, s_is_foreign());"
+      "  uint8_t cmd[24]; while (adm_host_wait_cmd(ctx, cmd) != 0) { (void)adm_host_post_reply(ctx, 0); }"
+      "  return rc;"
+      "}"
+      "static const char *s_last_error(void) { (void)studio_db_ops_on_last_error(g_studio_db_ops_cnt, 40, s_is_foreign()); return NULL; }"
+      "static int32_t s_thread_detach(void) { return (int32_t)studio_db_ops_on_detach(g_studio_db_ops_cnt, 40, s_is_foreign()); }"
+      "void studio_db_v10_bind_worker_ops(AdmEngineOps *ops) {"
+      "  memset(g_studio_db_ops_cnt, 0, sizeof(g_studio_db_ops_cnt));"
+      "  g_studio_db_main_tid = pthread_self();"
+      "  ops->thread_detach = s_thread_detach;"
+      "  ops->last_error = s_last_error;"
+      "  ops->serve_loop = s_serve_loop;"
+      "}"
+      "int64_t studio_db_v10_worker_count(int64_t slot) { return studio_db_ops_read_counter(g_studio_db_ops_cnt, 40, slot); }"
+      "")
+    "\n"))
+
+;; Return the 11-line freestanding AArch64 wrapper exposing production ext/audio_rt/adsp_fp_a64.h.
+(def- studio-a64-fp-hdr-src () -> str
+  (string-join
+    (list
+      "#include \"adsp_fp_a64.h\""
+      "uint64_t studio_a64_fpcr_clear_mask(void) { return (uint64_t)ADSP_A64_FPCR_CLEAR_MASK; }"
+      "uint64_t studio_a64_read_fpcr(void) { return adsp_a64_read_fpcr(); }"
+      "void studio_a64_write_fpcr(uint64_t v) { adsp_a64_write_fpcr(v); }"
+      "uint64_t studio_a64_read_fpsr(void) { return adsp_a64_read_fpsr(); }"
+      "void studio_a64_write_fpsr(uint64_t v) { adsp_a64_write_fpsr(v); }"
+      "uint64_t studio_a64_fp_state_bytes(void) { return (uint64_t)sizeof(struct adsp_a64_fp_state); }"
+      "void studio_a64_fp_enter(void *out_st) { *(struct adsp_a64_fp_state *)out_st = adsp_a64_fp_enter(); }"
+      "void studio_a64_fp_leave(const void *st) { adsp_a64_fp_leave(*(const struct adsp_a64_fp_state *)st); }"
+      "")
+    "\n"))
+
+;; CLI entrypoint: writes the requested C-ABI boundary forwarder to the target path.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((fx= (len args) 1) (write-file (car args) (studio-ml-abi-shim-src)) 0)
+      ((and (fx= (len args) 2) (equal (nth 0 args) "--db-ops"))
+       (write-file (nth 1 args) (studio-db-ops-shim-src))
+       0)
+      ((and (fx= (len args) 2) (equal (nth 0 args) "--a64-fp"))
+       (write-file (nth 1 args) (studio-a64-fp-hdr-src))
+       0)
+      (t (print-err "usage: studio_ml_abi_emit.aln [--db-ops|--a64-fp] <out.c>") 2))))
