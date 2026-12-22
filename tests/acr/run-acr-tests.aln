@@ -287,6 +287,8 @@
          (env1 (cond
                  (small-stack-p (cons (cons "ALIEN_ACR_STACK_KB" "64") env0))
                  ((equal name "t42_acr_sessions") (cons (cons "ALIEN_ACR_MAX_LIVE" "256") env0))
+                 ;; t76 drives the lid_seed and test_mon_fail test hooks, which fail closed without this opt-in.
+                 ((equal name "t76_acr_wave2_lifecycle") (cons (cons "ALIEN_ACR_TEST_HOOKS" "1") env0))
                  ((equal name "t_w14a_rss_scale") (append (rss-fixture-env tier rss-mode) env0))
                  (t env0)))
          (t56-p (equal name "t56_acr_io_uring_reactor"))
@@ -607,6 +609,11 @@
              ;; t75: cap-exempt lifecycle signal delivery (trapped EXIT, local DOWN, remote DOWN) under ALIEN_ACR_MAX_MBOX.
              ((equal name "t75_acr_mbox_lifecycle_signals")
               (car (run-acr-matrix-cell (car r) name "O2 GC64K" bin-o2 4 nil verbose (cdr r))))
+             ;; t76: atomic spawn-link, dead-watcher monitor cleanup, local id wrap, and two-node remote pid-alive /
+             ;; exit forwarding / per-actor overflow isolation / node incarnation epoch (Issue #7 Wave 2).
+             ((equal name "t76_acr_wave2_lifecycle")
+              (let ((g4 (run-acr-matrix-cell (car r) name "O2 GC64K" bin-o2 4 nil verbose (cdr r))))
+                (car (run-acr-matrix-cell (car g4) name "O2" bin-o2 8 nil verbose (cdr g4)))))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -1033,6 +1040,7 @@
                                  "t73_acr_scale_500k_256w"
                                  "t74_acr_uring_rtt_slab_hyst"
                                  "t75_acr_mbox_lifecycle_signals"
+                                 "t76_acr_wave2_lifecycle"
                                  "t_w11c_uring_p3_udp_sendzc"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"

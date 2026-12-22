@@ -505,7 +505,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **375** Lean 4 proof files prove **14,254 public / 20,123 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **376** Lean 4 proof files prove **14,293 public / 20,162 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 123 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -551,10 +551,10 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 71
   - **Make Target / Notes:** `make verify` (Workload 5: 0+17+8, prelude deduplicated in `AlienPrelude.lean`), `make verify-contracts` (13, via `verify-domains`), and `make verify-xaoa-checked` (28 public / 33 total Init-only Lean 4.36.0 theorems mechanically extracted from [`tools/xao_linker/xa_xao_checked.aln`](../tools/xao_linker/xa_xao_checked.aln) via [`check-xaoa-extraction.aln`](../bench/verify/check-xaoa-extraction.aln), proving 124-byte / 28-section `XAOA` header bounds (flag bits 0..9, reserved 10..31), zeroed relocation slots 11/12, non-overlapping `fspan`/`dspan` partitions (incl. the explicit `is_addr_insignificant` dedup marker), Section-27 `xis_use` framing, and strictly half-open `XREL2` records; `0 sorry`, 100% `#print axioms`-audited, 10/10 planted mutants killed). Scope: the proofs cover the 30 extracted per-record predicates only; the Alien adapter glue (record loop, overlap / ADRP-template / all-records-owned checks), the linker's symbolic winner selection, Section-27 provider matching, and encoder/decoder round trips are not extracted and are witnessed by T3 (`tests/multi_target/stdlib_xao10_xis_test.aln`) production tests and mutants instead
 - **ACR Green-Actor Runtime:**
-  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (18 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
-  - **Files:** 18
-  - **Public Theorems:** 1,735
-  - **Total Theorems:** 1,910
+  - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (19 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
+  - **Files:** 19
+  - **Public Theorems:** 1,774
+  - **Total Theorems:** 1,949
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including [`ChaseLevDequeSafety.lean`](../bench/verify/acr/ChaseLevDequeSafety.lean) with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsaProofs`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -1107,9 +1107,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-typed-pilot` (also run by `make verify`; closed `0700` open-fd regular-file snapshots via `pilot_snap.aln` rejecting symlinks, 0-drift `alien-lean --typed` extraction freshness + full-envelope raw byte-offset top-level `M` equality, single resolved real Lean `4.36.0` compiler binary past Elan shims passed via `--lean` to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots, and Lean 4.36.0 kernel `Environment` elaborated-type + transitive helper + namespace-ownership parity verifying `137/137` baseline public theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **375**
-  - **Public Theorems:** **14,254**
-  - **Total Theorems:** **20,123**
+  - **Files:** **376**
+  - **Public Theorems:** **14,293**
+  - **Total Theorems:** **20,162**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -1421,7 +1421,7 @@ SHA-256 and HMAC-SHA256 are implemented directly in runtime IR, verified against
   - **Enforcement & Behavior:** Admits quiet peers holding `<= 256 KiB`, bounding both live and orphaned (closed) connections (2,000-6,000 queueing connections plateau at `~288 MiB` RSS).
 - **Flow-control polling & stall disconnect:**
   - **Value:** **`1..50 ms`** backoff / **`30 s`** stall
-  - **Enforcement & Behavior:** Once capped, the connection reader stops reading its socket (applying TCP flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded.
+  - **Enforcement & Behavior:** Once capped, the connection reader stops reading its socket (applying TCP flow control) and polls with backoff `1 ms -> 50 ms` (which also detects dead peers). If target actors consume nothing for **30 s**, the peer is disconnected. Local `send` stays unbounded. Under `--acr` the node reader never stalls or disconnects for this: a frame that does not fit the budget (or targets a full, dead, or stale actor) is drained through a 4 KiB scratch buffer and dropped, with a fair share for shallow-queue actors under pressure (see [ACR lifecycle guarantees](acr.md)).
 - **Wire decoding & quotas:**
   - **Value:** **61-bit fixnum** / **8 MiB** symbols / **256** depth / **16 MiB** frame
   - **Enforcement & Behavior:** Rejects int tags outside 61-bit fixnum range as malformed; enforces `SO_RCVTIMEO`, AST depth `<= 256`, frames `<= 16 MiB`, and an **8 MiB** remote-symbol interning quota. Packed `f32`/`i32`/`u8-vec` use wire tags `16..18`; futures and closures are rejected on remote TCP messages on every backend.

@@ -94,8 +94,8 @@
       (progn (print "BAD_COOKIE_REJECTED") 0)
       (progn (print "BAD_COOKIE_UNEXPECTED_OK") 4))))
 
-;; Stalled-peer child mode: listens as node 4, reports its pid and port to node 1, then never reads its
-;; mailbox (it blocks on stdin until node 1 closes it), so node 1's sends back up until they time out.
+;; Non-draining child mode: listens as node 4, reports its pid and port to node 1, then never reads its mailbox (it
+;; blocks on stdin until node 1 closes it), so node 1's flood exceeds its pending-byte budget.
 (def- run-stall ((p1 i64)) (!io !net !actors !try)
   (let ((p4 (listen-any-port 4 24800 32)))
     (node-connect 1 "127.0.0.1" p1)
@@ -163,11 +163,10 @@
         'ok
         (error (cat "t20 FAIL silent listener: dial=" (str res)))))))
 
-;; A peer that stops reading makes a send fail within the 1 s send budget and drops the connection, so the
-;; very next send fails at once instead of waiting out another budget. Node 4 never reads its mailbox:
-;; its connection reader stalls on the per-connection pending-bytes cap and the socket buffers fill.
-;; Each frame is one loopback MSS (65466-byte string: 17 bytes of framing, 65483 in all), so the
-;; buffers fill at a frame boundary: the case whose timeout once left the connection in place.
+;; A peer whose actor never reads its mailbox no longer stalls the sender: node 4's connection reader admits frames
+;; without ever waiting on its pending-byte budget and drops (and counts) the frames that do not fit, so a flood of
+;; 400 one-MSS frames (65466-byte strings, about 26 MB, past the 16 MiB per-connection budget) completes without an
+;; error, and the connection stays usable: the next send goes through at once.
 (def- check-stalled-peer (pfx (cookie str) (p1 i64)) (!io !net !exec !actors !try)
   (let* ((h (proc-spawn (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
                           (append pfx (list "--stall" (str p1))))))
@@ -176,7 +175,7 @@
     (node-connect 4 "127.0.0.1" (cdr ready))
     (let* ((cpid (car ready))
            (payload (sub (dbl "x" 16) 0 65466))
-           (r1 (xa-try (lambda () (flood cpid payload 0 100000))))
+           (r1 (xa-try (lambda () (flood cpid payload 0 400))))
            (t1 (sys-time-ns))
            (r2 (xa-try (lambda () (send cpid 'after-drop))))
            (ms2 (fx/ (fx- (sys-time-ns) t1) 1000000)))
@@ -184,13 +183,12 @@
       (let* ((out (drain-proc-loop h ""))
              (rc (proc-wait h)))
         (cond
-          ((not (and (vecp r1) (eq (at r1 0) 'err) (has-sub (str r1) "node-connect again")))
-           (error (cat "t20 FAIL stalled peer: flood never failed: " (str r1))))
-          ((not (and (vecp r2) (eq (at r2 0) 'err) (has-sub (str r2) "node-connect again")))
-           (error (cat "t20 FAIL stalled peer: send after the timeout: " (str r2))))
+          ((not (and (vecp r1) (eq (at r1 0) 'ok)))
+           (error (cat "t20 FAIL non-draining peer: flood failed: " (str r1))))
+          ((not (and (vecp r2) (eq (at r2 0) 'ok)))
+           (error (cat "t20 FAIL non-draining peer: send after the flood: " (str r2))))
           ((fx>= ms2 500)
-           (error (cat "t20 FAIL stalled peer: connection kept after the send timeout (next send took "
-                       (str ms2) " ms)")))
+           (error (cat "t20 FAIL non-draining peer: next send took " (str ms2) " ms")))
           ((not (and (fx= rc 0) (has-sub out "STALL_DONE")))
            (error (cat "t20 FAIL stalled peer child: rc=" (str rc) " out=" out)))
           (t 'ok))))))

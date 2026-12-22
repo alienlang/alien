@@ -707,13 +707,13 @@
       ((fx> tries 1) (cluster-start-retry nid (fx+ port 3) (fx- tries 1)))
       (t (cons (cluster/cluster-start nid port) port)))))
 
-;; Find local actor ID of target on node nid by scanning [cur..limit]; local ids are not reused, so the registry
-;; started in phase 3D sits past every actor the earlier phases spawned.
+;; Local actor ID of target on node nid, read from its printed form #<pid:N.L>, or -1 when target is not on node nid
+;; or its id lies outside [cur..limit]. After node-listen the node field N carries the node incarnation in its upper
+;; 16 bits, so a pid is matched by its node id (low 16 bits) rather than by equality with a creation-0 make-pid.
 (def- (find-local-id m) ((nid i64) (target (pid m)) (cur i64) (limit i64)) -> i64 !net
-  (cond
-    ((fx> cur limit) -1)
-    ((equal (make-pid nid cur) target) cur)
-    (t (find-local-id nid target (fx+ cur 1) limit))))
+  (let ((nf (sup/pid-node-field target))
+        (lid (sup/pid-local-id target)))
+    (if (and (fx> nf 0) (fx= (fxand nf 65535) nid) (fx>= lid cur) (fx<= lid limit)) lid -1)))
 
 ;; Poll cluster-whereis until target-pid matches or retries exhaust.
 (def- (wait-whereis-eq m) ((c cluster/ClusterNode) (name str) (want (pid m)) (tries i64)) -> bool (!actors !dyn)
