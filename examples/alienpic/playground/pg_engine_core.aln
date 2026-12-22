@@ -5,7 +5,10 @@
 
 (module pg_engine_core
   (export validate-agent-tool-call is-readonly-aql classify-request
-          build-delta-events verify-confirm-token)
+          build-delta-events verify-confirm-token
+          engine-precheck-request engine-postcheck-response
+          engine-check-confirm-header engine-format-compile-err
+          engine-build-feed-query)
   (import sjson :as j)
   (import str :as s)
 
@@ -370,4 +373,107 @@
                     (eq-int-field rec live "uiGen"))
              (put (map) "ok" (j/json-true))
              (confirm-err "Confirmation mismatch (arguments, OS boot, or UI generation changed).")))
-          (t (confirm-err "Unknown confirmation verification mode.")))))))
+          (t (confirm-err "Unknown confirmation verification mode."))))))
+
+  ;; Build a 403 blocked network entry object.
+  (def- mk-blocked-entry ((method str) (path str) (query str) (route str) (err-msg str)
+                          (last-tx i64) (wal-b i64) (ckpt-b i64) (ms f64)) -> (map str any)
+    (let ((full-path (if (fx> (len query) 0) (cat path "?" query) path))
+          (body (j/encode (put (put (map) "ok" (j/json-false)) "error" err-msg))))
+      (put (put (put (put (put (put (put (put (put (put (put (put (map)
+        "method" method) "path" full-path) "status" 403) "route" route)
+        "contentType" "application/json") "body" body) "txId" last-tx) "lsn" 0)
+        "walBytes" wal-b) "ckptBytes" ckpt-b) "sseEvent" "") "ms" ms)))
+
+  ;; True when dom is one of the 3 allowlisted OLTP caller domains.
+  (def- valid-caller-dom-p ((dom str)) -> bool
+    (or (equal dom "workbench") (equal dom "alienpic-ui") (equal dom "alienai")))
+
+  ;; Classify request, enforce framed-RO lockout and callerDomain allowlist, and build blocked entry if denied.
+  (def engine-precheck-request ((method str) (path str) (query str) (payload str)
+                                (is-internal bool) (framed-ro bool) (caller-dom str)
+                                (has-os-gate bool) (last-tx i64) (wal-b i64) (ckpt-b i64) (ms f64)) -> (map str any)
+    (let* ((cls (classify-request method path payload is-internal))
+           (is-mut (j/jget-bool cls "isMutVerb" nil))
+           (is-ro-aql (j/jget-bool cls "isReadAql" nil))
+           (req-write (j/jget-bool cls "requiresWrite" nil)))
+      (cond
+        ((and framed-ro req-write)
+         (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-true))
+              "entry" (mk-blocked-entry method path query "framed_readonly_lockout"
+                        "Framed read-only preview: open in a new tab to mutate state." last-tx wal-b ckpt-b ms)))
+        ((and has-os-gate (not is-internal) (not (valid-caller-dom-p caller-dom)))
+         (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-true))
+              "entry" (mk-blocked-entry method path query "alienos_cap_denied"
+                        (cat "ERR_UNKNOWN_DOMAIN: unsupported callerDomain '" caller-dom "'") last-tx wal-b ckpt-b ms)))
+        (t
+         (put (put (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-false))
+                   "isMutVerb" (j/json-bool is-mut))
+              "isReadAql" (j/json-bool is-ro-aql))
+              "requiresWrite" (j/json-bool req-write))))))
+
+  ;; Validate read-only WAL mutation guard, synthesize Warehouse delta events, and build normalized network entry.
+  (def engine-postcheck-response ((method str) (path str) (query str) (status i64) (route str)
+                                  (ct str) (body str) (tx-id i64) (lsn i64) (sse-ev str)
+                                  (has-wal bool) (req-write bool) (is-internal bool) (framed-ro bool)
+                                  (now-unix i64) (next-eid i64) (wal-b i64) (ckpt-b i64) (ms f64)
+                                  (emit-delta bool)) -> (map str any)
+    (if (and has-wal (or framed-ro (and (not req-write) (not is-internal))))
+      (let ((rt (if framed-ro "framed_readonly_mutation_blocked" "readonly_mutation_blocked")))
+        (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-true))
+             "entry" (mk-blocked-entry method path query rt
+                       "Unexpected WAL mutation output rejected for read-only request." tx-id wal-b ckpt-b ms)))
+      (let* ((full-path (if (fx> (len query) 0) (cat path "?" query) path))
+             (entry (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                      "method" method) "path" full-path) "status" status) "route" route)
+                      "contentType" ct) "body" body) "txId" tx-id) "lsn" lsn)
+                      "walBytes" wal-b) "ckptBytes" ckpt-b) "sseEvent" sse-ev) "ms" ms))
+             (d-res (if (and has-wal emit-delta (not framed-ro))
+                      (build-delta-events method path status body now-unix next-eid)
+                      (put (put (map) "events" (vec)) "nextEventId" next-eid))))
+        (put (put (put (put (put (map) "ok" (j/json-true)) "blocked" (j/json-false))
+                  "entry" entry)
+             "events" (j/jget-vec d-res "events" (vec)))
+             "nextEventId" (j/jget-int d-res "nextEventId" next-eid)))))
+
+  ;; Validate confirmation token header state (framed-RO, presence, replay, cancelled/pending).
+  (def engine-check-confirm-header ((framed-ro bool) (rec any)) -> (map str any)
+    (cond
+      (framed-ro (confirm-err "Framed read-only preview blocks mutating tool confirmations."))
+      ((not (mapp rec)) (confirm-err "Confirmation token not found or expired."))
+      ((or (j/jget-bool rec "used" nil) (equal (j/jget-str rec "state" "") "CONSUMED"))
+       (confirm-err "Confirmation token already consumed (replay blocked)."))
+      ((or (j/jget-bool rec "cancelled" nil) (not (equal (j/jget-str rec "state" "") "PENDING")))
+       (confirm-err "Confirmation token was cancelled or is already executing."))
+      (t (put (map) "ok" (j/json-true)))))
+
+  ;; Format AMBC compiler JSON error payload into "[code] msg" or plain fallback string.
+  (def engine-format-compile-err ((raw str) (rc i64)) -> str
+    (if (fx= (len raw) 0)
+      (cat "compile error (rc=" (str rc) ")")
+      (let ((d (j/decode raw)))
+        (if (and (eq (car d) 'ok) (mapp (cdr d)) (has (cdr d) "code") (has (cdr d) "msg"))
+          (cat "[" (str (get (cdr d) "code")) "] " (str (get (cdr d) "msg")))
+          raw))))
+
+  ;; Percent-encode one ASCII query component byte-by-byte (RFC 3986 unreserved set).
+  (def- url-enc-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122)) (fx= c 45) (fx= c 95) (fx= c 46) (fx= c 126))
+          (url-enc-lp s (fx+ i 1) n (strbuf-push-byte! sb c))
+          (let* ((hex "0123456789ABCDEF")
+                 (hi (byte hex (fxand (fxshr c 4) 15)))
+                 (lo (byte hex (fxand c 15))))
+            (url-enc-lp s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 37) hi) lo)))))))
+
+  ;; Build /api/feed candidate query string with optional world and sort filters.
+  (def engine-build-feed-query ((world str) (sort str)) -> str
+    (let* ((q1 (if (and (fx> (len world) 0) (not (equal world "All")))
+                 (cat "candidates=1&world=" (url-enc-lp world 0 (len world) (strbuf-new (len world))))
+                 "candidates=1")))
+      (if (fx> (len sort) 0)
+        (cat q1 "&sort=" (url-enc-lp sort 0 (len sort) (strbuf-new (len sort))))
+        q1))))
