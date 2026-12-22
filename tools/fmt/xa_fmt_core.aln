@@ -596,6 +596,7 @@
       (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
+      (equal hn "unwind-protect") (equal hn "defer")
       (equal hn "map") (equal hn "->>")))
 
 ;; Check whether a node is a colon-prefixed keyword symbol (e.g., `:field`).

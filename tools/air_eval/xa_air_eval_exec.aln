@@ -2386,3 +2386,51 @@
     (let ((cfn (xaire-compile-fn (at fn 1) (at fn 2) (at fn 3) (at fn 10)
                  (at fn 5) (at fn 6) (at fn 7))))
       (values cfn (put fmap (at fn 1) cfn)))))
+
+;; Replace `tc` slot (index 12) in evaluator state `st`.
+(def- xaire-st-with-tc ((st xaae-state) (ntc xaae-mem-map)) -> xaae-state
+  (put st 12 ntc))
+
+;; Executes `rt_b_defer_new`: allocates a fresh defer-cell handle stored in `tc` under negative key `-100000 - cid`.
+(def xaire-exec-defer-new ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 0))
+    (values nil (list 'trap "arity" "rt_b_defer_new expects 0 args"))
+    (let* ((tc (xaire-st-tc st))
+           (cid (+ (get-or tc -99999 0) 1))
+           (ntc (put tc -99999 cid)))
+      (xaire-return-rvals (list (list 'xaire-dcell cid)) dsts is-tail (xaire-st-with-tc st ntc)))))
+
+;; Executes `rt_b_defer_push(cell, cln)`: prepends cleanup closure `cln` onto `cell`'s LIFO list in `tc`.
+(def xaire-exec-defer-push ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 2))
+    (values nil (list 'trap "arity" "rt_b_defer_push expects 2 args"))
+    (let ((cell (nth 0 vals)) (cln (nth 1 vals)))
+      (bind (ok1 d1) (xaire-deref cell (xaire-st-dgen st))
+        (bind (ok2 d2) (xaire-deref cln (xaire-st-dgen st))
+          (cond
+            ((null ok1) (values nil d1))
+            ((null ok2) (values nil d2))
+            ((not (xaire-tag-head-p d2 'xaire-clo)) (values nil (list 'trap "type" "Not a function")))
+            ((not (xaire-tag-head-p d1 'xaire-dcell)) (values nil (list 'trap "type" "Expected defer cell")))
+            (t
+             (let* ((tc (xaire-st-tc st))
+                    (k (- -100000 (nth 1 d1)))
+                    (ntc (put tc k (cons cln (get-or tc k nil)))))
+               (xaire-return-rvals (list nil) dsts is-tail (xaire-st-with-tc st ntc))))))))))
+
+;; Executes `rt_b_defer_pop(cell)`: pops the next cleanup closure (or `nil`) from `cell`'s LIFO list in `tc`.
+(def xaire-exec-defer-pop ((vals xaae-any-list) (dsts xaae-any-list) (is-tail bool) (st xaae-state)) (!io !try)
+  (if (not (= (xaire-list-len vals) 1))
+    (values nil (list 'trap "arity" "rt_b_defer_pop expects 1 arg"))
+    (bind (ok1 d1) (xaire-deref (nth 0 vals) (xaire-st-dgen st))
+      (cond
+        ((null ok1) (values nil d1))
+        ((not (xaire-tag-head-p d1 'xaire-dcell)) (values nil (list 'trap "type" "Expected defer cell")))
+        (t
+         (let* ((tc (xaire-st-tc st))
+                (k (- -100000 (nth 1 d1)))
+                (cur (get-or tc k nil)))
+           (if (null cur)
+             (xaire-return-rvals (list nil) dsts is-tail st)
+             (let ((ntc (if (null (cdr cur)) (del tc k) (put tc k (cdr cur)))))
+               (xaire-return-rvals (list (car cur)) dsts is-tail (xaire-st-with-tc st ntc))))))))))

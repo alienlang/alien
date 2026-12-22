@@ -584,7 +584,7 @@
               __xae_b_fx< 64 __xae_b_fx- 64 __xae_b_fx+ 64 __xae_b_>= 64 __xae_b_< 64
               __xae_b_numberp 64 fxshl 65 fxshr 65
               __xae_b_null 66 __xae_b_not 66 __xae_b_mapp 67 __xae_b_equal 68
-              __xae_b_map-get 69 __xae_b_map-has 70))
+              __xae_b_map-get 69 __xae_b_map-has 70 unwind-protect 71 defer 72))
         ((m0 (!map sym i64)) (map)))
     (xae-put-sym-codes v 0 (len v) m0)))
 

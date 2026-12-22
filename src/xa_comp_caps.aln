@@ -580,13 +580,14 @@
     (t (xa-fncap-any-in-list-p (cdr evs) target-list))))
 
 ;; Classifies higher-order builtins (`spawn`=0, `xa-try`=1, `pmap`=2, `funcall`/`apply`=3, `pmap-vec`=4,
-;; `pfold`=5, `__xa_future`=6, `__xa_par_run`=7, `otel-spawn-child`=8), stripping `__xa_b_` builtin aliases.
+;; `pfold`=5, `__xa_future`=6, `__xa_par_run`=7, `otel-spawn-child`=8, `__xa_unwind_protect`=9, `__xa_defer_push`=10), stripping `__xa_b_` builtin aliases.
 (def xa-fncap-ho-kind (hn0)
   (let ((hn (xa-bi-name hn0)))
     (if (fx< (len hn) 4)
       nil
       (case (at hn 0)
-        (95 (cond ((equal hn "__xa_future") 6) ((equal hn "__xa_par_run") 7) (t nil)))
+        (95 (cond ((equal hn "__xa_future") 6) ((equal hn "__xa_par_run") 7)
+                  ((equal hn "__xa_unwind_protect") 9) ((equal hn "__xa_defer_push") 10) (t nil)))
         (97 (if (equal hn "apply") 3 nil))
         (102 (if (equal hn "funcall") 3 nil))
         (109 (if (equal hn "map-fold") 3 nil))
@@ -658,7 +659,20 @@
     (let ((res (xa-fncap-scan-pure-arg (car elems) kind bnd funs stypes st sr)))
       (xa-fncap-scan-par-vec (cdr elems) kind bnd funs stypes (car res) (cdr res)))))
 
-;; Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
+;; Scans one inline thunk (or compiler-generated `__df_*` defer cell) for `__xa_unwind_protect` / `__xa_defer_push`.
+(def- xa-fncap-scan-up-arg (targ bnd nbd st sr)
+  (cond
+    ((xa-fncap-is-inline-lam-p targ)
+     (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
+            (_lhok (xa-chk-lam-hdr-types lh))
+            (nbnd (xa-sym-set-add-list (nth 1 lh) bnd))
+            (st1 (if (xa-uq-ps-has-uniq-p (nth 0 lh)) (xa-fncap-st-uniq st) st))
+            (st2 (xa-fncap-st-uniq-bit st1 (if (or (xa-pure-typed-binder-p (nth 0 lh)) (nth 2 lh)) 10 8))))
+       (cons st2 (xa-push-exprs-with nbnd sr (nth 4 lh)))))
+    ((and (symbolp targ) (string-eq-at (str targ) 0 "__df_")) (cons st sr))
+    (t (cons (xa-fncap-st-ind st) (cons (cons targ nbd) sr)))))
+
+;; Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`, `unwind-protect`)
 ;; for caps, indirection, and worker purity.
 (def- xa-fncap-scan-ho (kind args bnd rem funs st effctx)
   (let ((st0 (xa-fncap-st-cap st (xa-fncap-ho-req kind))) (nbd (xa-fncap-noret bnd effctx)))
@@ -667,6 +681,19 @@
        (if (equal kind 7)
          (xa-fncap-scan-loop rem funs (xa-fncap-st-pmaplam st0 bnd (list (list 'funcall nil))) effctx)
          (xa-fncap-scan-loop rem funs st0 effctx)))
+      ((equal kind 9)
+       (if (pairp (cdr args))
+         (let* ((sr0 (xa-push-exprs-with nbd rem (cdr (cdr args))))
+                (p0 (xa-fncap-scan-up-arg (car args) bnd nbd st0 sr0))
+                (p1 (xa-fncap-scan-up-arg (nth 1 args) bnd nbd (car p0) (cdr p0))))
+           (xa-fncap-scan-loop (cdr p1) funs (car p1) effctx))
+         (xa-fncap-scan-loop (xa-push-exprs-with nbd rem args) funs (xa-fncap-st-ind st0) effctx)))
+      ((equal kind 10)
+       (if (pairp (cdr args))
+         (let* ((sr0 (cons (cons (car args) nbd) (xa-push-exprs-with nbd rem (cdr (cdr args)))))
+                (p1 (xa-fncap-scan-up-arg (nth 1 args) bnd nbd st0 sr0)))
+           (xa-fncap-scan-loop (cdr p1) funs (car p1) effctx))
+         (xa-fncap-scan-loop (xa-push-exprs-with nbd rem args) funs (xa-fncap-st-ind st0) effctx)))
       ((equal kind 7)
        (let ((a0 (car args)))
          (if (and (null (cdr args)) (pairp a0) (symbolp (car a0)) (equal (str (car a0)) "__xa_par_vec"))
@@ -1011,9 +1038,11 @@
             (pairp (car (cdr (car args)))))
        (error (cat "Type error: xa-try expects a 0-argument thunk, got "
                 (cat (str (xa-list-len (car (cdr (car args))))) "-arg lambda"))))
-      ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
+      ((or (equal hn "__xa_par_run") (equal hn "__xa_future")
+           (equal hn "__xa_unwind_protect") (equal hn "__xa_defer_push"))
        (xa-fncap-scan-ho (xa-fncap-ho-kind hn) args bnd rem funs st effctx))
-      ((or (equal hn "__xa_par_vec") (equal hn "__xa_par_ref")) (xa-fncap-scan-loop s1 funs st effctx))
+      ((or (equal hn "__xa_par_vec") (equal hn "__xa_par_ref") (equal hn "__xa_defer_new"))
+       (xa-fncap-scan-loop s1 funs st effctx))
       (t
        (let ((bh (xa-avl-get hn bnd)))
          (cond

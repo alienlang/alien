@@ -484,13 +484,6 @@
 ;; (rt_sigaction_ign_pipe) to roots for Apple executables; libraries and non-Apple objects keep roots unchanged.
 (def xa-obj-a64-darwin-main-roots (apple-p lib-p roots)
   (if (and apple-p (not lib-p)) (cons "rt_sigaction_ign_pipe" roots) roots))
-;; Strip Linux-only rt_clone_thread (containing svc 0 and msr-tpidr) from xa-be-a64-tramp-core-ir on Apple targets.
-(def- xa-obj-a64-strip-clone-loop (ir acc)
-  (cond
-    ((null ir) (reverse acc))
-    ((equal (car ir) (list 'lbl "rt_clone_thread"))
-     (reverse (cons (list 'ret) (cons (list 'movn 0 0 0) (cons (list 'lbl "rt_clone_thread") acc)))))
-    (t (xa-obj-a64-strip-clone-loop (cdr ir) (cons (car ir) acc)))))
 ;; Return shaken AArch64 object trampolines omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, and sandbox paths.
 (def xa-obj-a64-rt-tramps-shaken (strip-clone-p ffi-p uses-jit-p gc-rt-p ref-m shani-p crc32c-p cpu-det-p)
   (let* ((gc-p (or uses-jit-p gc-rt-p (xa-sb-has-p "rt_gc_entry" ref-m)))
@@ -498,24 +491,22 @@
          (cvec-p (or uses-jit-p (xa-sb-has-p "rt_call_clo_vec" ref-m)))
          (clone-p (or uses-jit-p (xa-sb-has-p "rt_clone_thread" ref-m)))
          (try-p (or uses-jit-p (xa-sb-has-p "rt_b_xa_try" ref-m) (xa-sb-has-p "rt_try_catch" ref-m)))
-         (catch-p (or (xa-sb-has-p "rt_catch_barrier" ref-m) (xa-sb-has-p "rt_unwind_return" ref-m)
-                      (xa-sb-has-p "rt_bad_ret" ref-m)))
-         (sblj-p (or uses-jit-p try-p ffi-p (xa-sb-has-p "rt_sb_longjmp" ref-m)
-                     (xa-sb-has-p "rt_jit_invoke_tramp" ref-m))))
+         (up-p (or uses-jit-p (xa-sb-has-p "rt_b_unwind_protect" ref-m)))
+         (catch-p (or up-p (xa-sb-has-p "rt_catch_barrier" ref-m)
+                      (xa-sb-has-p "rt_unwind_return" ref-m) (xa-sb-has-p "rt_bad_ret" ref-m)))
+         (sblj-p (or uses-jit-p try-p up-p ffi-p (xa-sb-has-p "rt_sb_longjmp" ref-m)
+                     (xa-sb-has-p "rt_jit_invoke_tramp" ref-m)))
+         (ot-p (or (xa-sb-has-p "rt_otel_unwind_to_depth" ref-m) (xa-sb-has-p "rt_lib_abi_v1_otel_on" ref-m))))
     (xa-append-fast (xa-be-a64-tramp-core-ir-shaken gc-p tguard-p cvec-p clone-p strip-clone-p)
       (xa-append-fast
-        (cond (try-p (xa-be-a64-tramp-try-ir-opts-ext ffi-p (or (xa-sb-has-p "rt_otel_unwind_to_depth" ref-m) (xa-sb-has-p "rt_lib_abi_v1_otel_on" ref-m)))) (catch-p (xa-be-a64-tramp-catch-only-ir)) (t nil))
+        (xa-append-fast
+          (cond (try-p (xa-be-a64-tramp-try-ir-opts-ext ffi-p ot-p))
+                (catch-p (xa-be-a64-tramp-catch-only-ir))
+                (t nil))
+          (if up-p (xa-be-a64-tramp-up-ir-opts-ext ffi-p ot-p) nil))
         (if uses-jit-p
           (xa-be-a64-tramp-sb-ir-opts-cpu shani-p crc32c-p cpu-det-p)
           (xa-be-a64-tramp-sb-raw-ir sblj-p shani-p crc32c-p cpu-det-p))))))
-;; Return AArch64 runtime trampolines without Linux `_start`, with optional `--otel` try unwind.
-(def xa-obj-a64-rt-tramps-otel (strip-clone-p ffi-p otel-p)
-  (let ((core (if strip-clone-p
-                (xa-obj-a64-strip-clone-loop (xa-be-a64-tramp-core-ir) nil)
-                (xa-be-a64-tramp-core-ir))))
-    (xa-append-fast core
-      (xa-append-fast (xa-be-a64-tramp-try-ir-opts-ext ffi-p otel-p)
-        (xa-be-a64-tramp-sb-ir-opts-cpu t t t)))))
 ;; Convert frozen callback param descriptors `(name ty)` to dotted `(name . ty)` pairs for x86-64 trampolines.
 (def- xa-obj-norm-cb-params-loop (ps acc)
   (if (null ps)
@@ -950,19 +941,22 @@
          (tguard-p (or uses-jit-p (xa-sb-has-p "rt_tail_guard" ref-m) (xa-sb-has-p "rt_tail_guard_chk" ref-m)))
          (cvec-p (or uses-jit-p (xa-sb-has-p "rt_call_clo_vec" ref-m)))
          (try-p (or uses-jit-p (xa-sb-has-p "rt_b_xa_try" ref-m) (xa-sb-has-p "rt_try_catch" ref-m)))
-         (catch-p (or (xa-sb-has-p "rt_catch_barrier" ref-m) (xa-sb-has-p "rt_unwind_return" ref-m)
-                      (xa-sb-has-p "rt_bad_ret" ref-m)))
+         (up-p (or uses-jit-p (xa-sb-has-p "rt_b_unwind_protect" ref-m)))
+         (catch-p (or up-p (xa-sb-has-p "rt_catch_barrier" ref-m)
+                      (xa-sb-has-p "rt_unwind_return" ref-m) (xa-sb-has-p "rt_bad_ret" ref-m)))
          (clone-p (or uses-jit-p (xa-sb-has-p "rt_clone_thread" ref-m)))
-         (sblj-p (or uses-jit-p try-p ffi-p (xa-sb-has-p "rt_sb_longjmp" ref-m)
+         (sblj-p (or uses-jit-p try-p up-p ffi-p (xa-sb-has-p "rt_sb_longjmp" ref-m)
                      (xa-sb-has-p "rt_jit_invoke_tramp" ref-m)))
+         (ot-p (or (xa-sb-has-p "rt_otel_unwind_to_depth" ref-m) (xa-sb-has-p "rt_lib_abi_v1_otel_on" ref-m)))
          (wr-p (cond ((or uses-jit-p
                           (and (xa-sb-has-p "rt_x64_wr_slow" ref-m) (xa-sb-has-p "rt_arena_enter" ref-m))) t)
                      ((xa-sb-has-p "rt_x64_wr_slow" ref-m) 'noar)
                      (t nil)))
          (t0 (xa-air-m4b-tramp-clo-ir-shaken nil tc-r15-p gc-p tguard-p cvec-p wr-p))
-         (t1 (cond (try-p (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 tc-r15-p ffi-p (or (xa-sb-has-p "rt_otel_unwind_to_depth" ref-m) (xa-sb-has-p "rt_lib_abi_v1_otel_on" ref-m))))
-                   (catch-p (xa-air-m4b-tramp-catch-only-ir-td t0 tc-r15-p))
-                   (t t0)))
+         (t1a (cond (try-p (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 tc-r15-p ffi-p ot-p))
+                    (catch-p (xa-air-m4b-tramp-catch-only-ir-td t0 tc-r15-p))
+                    (t t0)))
+         (t1 (if up-p (xa-air-m4b-tramp-up-ir-td-ext t1a tc-r15-p ffi-p ot-p) t1a))
          (t2 (xa-air-m4b-tramp-par-sb-ir-shaken t1 tc-r15-p android-p clone-p sblj-p uses-jit-p))
          (t2b (if (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" ref-m)) (xa-rt-crc32c-hw-onto t2) t2))
          (t2c0 (if (or uses-jit-p (xa-sb-has-p "rt_x64_detect_avx2_fma" ref-m) (xa-sb-has-p "rt_x64_detect_bmi2" ref-m) (xa-sb-has-p "rt_x64_detect_avx512vl_dq" ref-m))
@@ -1832,7 +1826,7 @@
   (and (stringp cn)
        (or (equal cn "rt_b_funcall") (equal cn "rt_b_apply") (equal cn "rt_apply")
            (equal cn "rt_b_sort") (equal cn "rt_b_map_fold") (equal cn "rt_b_pvec_fold")
-           (equal cn "rt_b_xa_try") (equal cn "rt_b_pmap") (equal cn "rt_b_pmap_vec")
+           (equal cn "rt_b_xa_try") (equal cn "rt_b_unwind_protect") (equal cn "rt_b_pmap") (equal cn "rt_b_pmap_vec")
            (equal cn "rt_b_pfold") (equal cn "rt_b_par_run") (equal cn "rt_b_force"))))
 ;; Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
 (def- xa-obj-wc-scan-insts (insts i n fnm fn-set lr-p cc-p cmap cs clo-m)

@@ -1207,7 +1207,8 @@
 
 ;; Tests whether `hn` is a privileged `__xa_*` system builtin handled directly by `apply-call-val`.
 (def- xa-gtyp-apcv-sys-head-p (hn arg_vals env state dyn)
-  (or (xa-str-in hn "__xa_par_vec" "__xa_par_run" "__xa_par_ref" "__xa_future" "__xa_ffi_call_ind")
+  (or (xa-str-in hn "__xa_par_vec" "__xa_par_run" "__xa_par_ref" "__xa_future" "__xa_ffi_call_ind"
+        "__xa_unwind_protect" "__xa_defer_new" "__xa_defer_push")
       (and (equal hn "__xa_b_xa-try") (pairp arg_vals) (null (cdr arg_vals))
            (xa-gtyp-builtin-head-p hn env state) (xa-gtyp-fn-arity-pos-p (car arg_vals) dyn))))
 
@@ -1217,7 +1218,8 @@
     (cons nil (reverse acc))
     (xa-gtyp-ffi-ind-ptypes (cdr ptys) (cons (xa-gtyp-norm-base (xa-ffi-type-to-alien-norm (car ptys))) acc))))
 
-;; Types a privileged `__xa_*` system call (`par-vec`, `par-run`, `par-ref`, `future`, `ffi-call-ind`) or raises on non-thunk `xa-try`.
+;; Types a privileged `__xa_*` system call (`par-vec`, `par-run`, `par-ref`, `future`, `ffi-call-ind`, `unwind-protect`)
+;; or raises on non-thunk `xa-try`.
 (def- xa-gtyp-apply-call-val-sys (hn args_orig arg_vals state dyn)
   (cond
     ((equal hn "__xa_ffi_call_ind")
@@ -1245,6 +1247,13 @@
        (if (xa-gtyp-tag-p t0 "fn")
          (cons (list "g" "future" (list (xa-gtyp-primary-type (nth 2 t0) (car dyn)))) dyn)
          (cons "future" dyn))))
+    ((equal hn "__xa_defer_new") (cons (list "g" "vec" (list "i64")) dyn))
+    ((equal hn "__xa_defer_push") (cons "nil" dyn))
+    ((equal hn "__xa_unwind_protect")
+     (let ((t0 (if (pairp arg_vals) (xa-gtyp-deref (car arg_vals) (car dyn)) nil)))
+       (if (xa-gtyp-tag-p t0 "fn")
+         (cons (xa-gtyp-deref-raw (nth 2 t0) (car dyn)) dyn)
+         (cons nil dyn))))
     (t
      (xa-gtyp-fold-err "xa-try" state
        (xa-cat3 " expects a 0-argument thunk, got " (str (xa-list-len (nth 1 (xa-gtyp-deref (car arg_vals) (car dyn))))) "-arg function")))))
