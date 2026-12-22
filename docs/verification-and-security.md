@@ -505,7 +505,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **340** Lean 4 proof files prove **13,661 public / 18,819 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **341** Lean 4 proof files prove **13,667 public / 18,843 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 106 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -770,11 +770,11 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 47
   - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from [`lib/codec_emit.aln`](../lib/codec_emit.aln) via [`check-codec-extraction.aln`](../bench/verify/codec/check-codec-extraction.aln), Init-only Lean 4.36.0 proofs covering exact LZ4 block wire-byte round-trip (`lz4_wire_roundtrip_exact`), standalone multi-token exact size & 67,107,129-byte bound (`extracted_lz4_size_exact_and_bounded`), periodic overlapping match equivalence, extension-byte continuation non-zero lemma, 61-bit fixnum no-wrap (`aval_check_lit_span_no_wrap`), independent RFC 8878 Section 3.1.1.5 distance & atomic Zstd `ZstdSeqStep` repeat-offset and block-cap bounds (`extracted_zstd_resolve_dist_rfc8878`, `extracted_zstd_atomic_step_rfc8878`), and bad-token rejection (`extracted_bad_tokens_rejected`), 100% `#print axioms`-audited, plus Gate 8a `-O1`/`-O2 --strict-types` adversarial fuzzing, 64 KiB/1 MiB/8 MiB linear O(N) zero-copy affine `!u8-vec` literal-only & match-plan GC allocation verification, and 15/15 constructively refuted non-equivalent semantic mutant kills `M1..M15` plus runtime dual-oracle `M4` wraparound check via [`test-codec-mutants.aln`](../bench/verify/codec/test-codec-mutants.aln); inspired by the heuristic-planner vs verified-emitter architecture of `anthropics/rattle`; see [Vector Tails, Alias-Guarded Promotion & Checked Codec Emitters](designs/compiler/alien-vec-tails-alias-design.md))
 - **Translation Validation (`--verify-compile`, [`bench/verify/tv/`](../bench/verify/tv/)):**
-  - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvCompose`, `TvMutantsNeg`)
-  - **Files:** 7
-  - **Public Theorems:** 139
-  - **Total Theorems:** 355
-  - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR and AIR-L -> exact Wasm32 `ByteTree` with full linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned `alien_last_error`/`alien_exit_code`, and 12 universal whole-checker mutant impossibility proofs; `0 sorry`, `0 native_decide`, 139/139 `#print axioms` audited; see [Translation Validation](translation-validation.md) and [Translation Validation Design](designs/compiler/alien-tv-design.md))
+  - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`TvSemantics`, `TvStage1`, `TvStage2`, `TvWasmDecode`, `TvStage3Wasm`, `TvElfObj`, `TvCompose`, `TvMutantsNeg`)
+  - **Files:** 8
+  - **Public Theorems:** 145
+  - **Total Theorems:** 379
+  - **Make Target / Notes:** `make verify-tv` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 unconditional cutpoint `SymTree` soundness kernel for per-compile `--verify-compile` Translation Validation across AIR-H -> AIR-L -> x86-64/AArch64 MIR, AIR-L -> exact Wasm32 `ByteTree` with full linear-time operand-stack type validation, Section 6 global binding, verified stub/wrapper/helper bytecode including `rt_wasm_exp_init_cold` and inlined `--wasm-no-eh` leaves, mode-pinned `alien_last_error`/`alien_exit_code`, native `--lib --out-obj` ELF64 `ET_REL` C-ABI `.o` cryptographic commitment (`TvElfObj` + `MirRefinesAirH_ElfCommitted` / `source_to_mir_elf_committed_sound`) with TCB-owned x86-64/AArch64 binary binders, and 12 universal whole-checker mutant impossibility proofs; `0 sorry`, `0 native_decide`, 145/145 `#print axioms` audited; see [Translation Validation](translation-validation.md) and [Translation Validation Design](designs/compiler/alien-tv-design.md))
 - **Alien TV Stage-3 x86-64 Subset Semantics, Packed ELF64 Bridge & Rideau-Leroy / CFG Validators (`bench/verify/tv/`):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`x86/X64Syntax`, `x86/X64Decode`, `x86/X64Encode`, `x86/X64Sem`, `x86/X64Elf`, `x86/X64Mir`, `x86/X64Bridge`, `x86/X64MutantsNeg`, `TvCheckAlloc`, `TvCheckAllocNeg`, `TvCheckReshape`, `TvCheckReshapeNeg`)
   - **Files:** 12
@@ -1017,9 +1017,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-typed-pilot` (also run by `make verify`; closed `0700` open-fd regular-file snapshots via `pilot_snap.aln` rejecting symlinks, 0-drift `alien-lean --typed` extraction freshness + full-envelope raw byte-offset top-level `M` equality, single resolved real Lean `4.36.0` compiler binary past Elan shims passed via `--lean` to all 14 `--verify-acr-file` checks covering support, trusted baselines, typed extracts, and pilots, and Lean 4.36.0 kernel `Environment` elaborated-type + transitive helper + namespace-ownership parity verifying `129/129` baseline public theorems + positive + 28-case diagnostic-verified negative/infra selftest across F32 math, Zstd FSE+Huffman, and AlienDB at `3.04x` handwritten proof-LOC reduction; see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **340**
-  - **Public Theorems:** **13,661**
-  - **Total Theorems:** **18,819**
+  - **Files:** **341**
+  - **Public Theorems:** **13,667**
+  - **Total Theorems:** **18,843**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

@@ -408,7 +408,7 @@
     "const gb4=patchFn(orig,idxWrite,bd=>[0x00,0x20,0x02,0x0b]);\n"
     "if(!WebAssembly.validate(gb1)||!WebAssembly.validate(gb2)||!WebAssembly.validate(gb3)||!WebAssembly.validate(gb4))process.exit(25);\n"
     "// Verify ALL 4 mutations produce REAL observable runtime divergence vs matched positive!\n"
-    "let gb1Caught=false;try{const i1=new WebAssembly.Instance(new WebAssembly.Module(gb1));for(let k=0;k<4000;k++){try{i1.exports.checked(99n);}catch(e){}if(i1.exports.checked(1n)!==100n){gb1Caught=true;break;}}}catch(e){gb1Caught=true;}\n"
+    "let gb1Caught=false;try{const i1=new WebAssembly.Instance(new WebAssembly.Module(gb1));for(let k=0;k<50000;k++){try{i1.exports.checked(99n);}catch(e){}if(i1.exports.checked(1n)!==100n){gb1Caught=true;break;}}}catch(e){gb1Caught=true;}\n"
     "function readSavedFp(bin){const inst=new WebAssembly.Instance(new WebAssembly.Module(bin));inst.exports.checked(0n);try{inst.exports.checked(99n);}catch(e){}inst.exports.checked(0n);const dv=new DataView(inst.exports.memory.buffer);return dv.getBigInt64(1183744-8,true);}\n"
     "const posFp=readSavedFp(orig);const gb2Fp=readSavedFp(gb2);\n"
     "if(posFp!==0n){console.error('positive saved $fp expected 0n, got',posFp);process.exit(30);}\n"
@@ -477,6 +477,9 @@
          (cv-d (sh/path-join td "r7_conv"))
          (_mk2 (sh/exec-cmd (list "mkdir" "-p" cv-d) ""))
          (_cps (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_snap_conv.aln") (sh/path-join cv-d "tv_snap_conv.aln")) ""))
+         (_cps2 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_bind.aln") (sh/path-join cv-d "tv_elf_obj_bind.aln")) ""))
+         (_cps2b (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_elf_obj_arch.aln") (sh/path-join cv-d "tv_elf_obj_arch.aln")) ""))
+         (_cps3 (sh/exec-cmd (list "cp" (sh/path-join root "tools/tv/tv_native_bind.aln") (sh/path-join cv-d "tv_native_bind.aln")) ""))
          (cv-test (sh/path-join cv-d "run_r7_conv.aln"))
          (_wct (write-file cv-test
            (cat "(import tv_snap_conv :as sc)\n"
@@ -766,6 +769,9 @@
                    (error (cat "R9-PC-M1 symlink was NOT rejected: " (at rsym 1) (at rsym 2)))))
          ;; 3. R9-PB-L1: x86-64 `pop rbx` underflow at `sp-off == 0` rejected by `tv_snap_conv.aln`!
          (_cps (write-file (sh/path-join r9d "tv_snap_conv.aln") (read-file (sh/path-join root "tools/tv/tv_snap_conv.aln"))))
+         (_cps2 (write-file (sh/path-join r9d "tv_elf_obj_bind.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_bind.aln"))))
+         (_cps2b (write-file (sh/path-join r9d "tv_elf_obj_arch.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_arch.aln"))))
+         (_cps3 (write-file (sh/path-join r9d "tv_native_bind.aln") (read-file (sh/path-join root "tools/tv/tv_native_bind.aln"))))
          (pop-p (sh/path-join r9d "r9_pop_underflow.aln"))
          (_wpop (write-file pop-p
                   (cat "(import tv_snap_conv :as sc)\n"
@@ -1071,6 +1077,9 @@
          (cd (sh/path-join td "conv_snd"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" cd) ""))
          (_cps (write-file (sh/path-join cd "tv_snap_conv.aln") (read-file (sh/path-join root "tools/tv/tv_snap_conv.aln"))))
+         (_cps2 (write-file (sh/path-join cd "tv_elf_obj_bind.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_bind.aln"))))
+         (_cps2b (write-file (sh/path-join cd "tv_elf_obj_arch.aln") (read-file (sh/path-join root "tools/tv/tv_elf_obj_arch.aln"))))
+         (_cps3 (write-file (sh/path-join cd "tv_native_bind.aln") (read-file (sh/path-join root "tools/tv/tv_native_bind.aln"))))
          (cv-p (sh/path-join cd "check_conv_snd.aln"))
          (_wcv (write-file cv-p
                  (cat "(import tv_snap_conv :as sc)\n(import sh :as sh)\n(import str :as s)\n"

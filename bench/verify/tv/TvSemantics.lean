@@ -547,9 +547,36 @@ def evalPureBin (op : PureBinOp) (a b : Int64) : Int64 :=
   | .gtU => tvGtU64 a b
   | .geU => tvGeU64 a b
 
+def tvClz64Aux (u : UInt64) (i : Nat) : Nat → Nat
+  | 0 => 64
+  | fuel + 1 =>
+      if (u &&& (1 <<< UInt64.ofNat (63 - i))) != 0 then i
+      else tvClz64Aux u (i + 1) fuel
+
+def tvClz64 (a : Int64) : Int64 :=
+  Int64.ofNat (tvClz64Aux a.toUInt64 0 64)
+
+def tvCtz64Aux (u : UInt64) (i : Nat) : Nat → Nat
+  | 0 => 64
+  | fuel + 1 =>
+      if (u &&& (1 <<< UInt64.ofNat i)) != 0 then i
+      else tvCtz64Aux u (i + 1) fuel
+
+def tvCtz64 (a : Int64) : Int64 :=
+  Int64.ofNat (tvCtz64Aux a.toUInt64 0 64)
+
+def tvPopcnt64Aux (u : UInt64) (i acc : Nat) : Nat → Nat
+  | 0 => acc
+  | fuel + 1 =>
+      let b := if (u &&& (1 <<< UInt64.ofNat i)) != 0 then 1 else 0
+      tvPopcnt64Aux u (i + 1) (acc + b) fuel
+
+def tvPopcnt64 (a : Int64) : Int64 :=
+  Int64.ofNat (tvPopcnt64Aux a.toUInt64 0 0 64)
+
 /-- Pure unary operations. -/
 inductive PureUnOp where
-  | valBits | fixWord | neg | bitNot | zext8 | zext16 | zext32 | sext32
+  | valBits | fixWord | neg | bitNot | zext8 | zext16 | zext32 | sext32 | clz | ctz | popcnt
   deriving Repr, BEq, DecidableEq
 
 def evalPureUn (op : PureUnOp) (a : Int64) : Int64 :=
@@ -562,6 +589,9 @@ def evalPureUn (op : PureUnOp) (a : Int64) : Int64 :=
   | .zext16 => tvZext16 a
   | .zext32 => tvZext32 a
   | .sext32 => tvSext32 a
+  | .clz => tvClz64 a
+  | .ctz => tvCtz64 a
+  | .popcnt => tvPopcnt64 a
 
 /-- AIR instructions covering pure ops, memory, runtime helpers, trapping ops, direct calls, ownership/heap, and checks. -/
 inductive AirOp where
@@ -1436,7 +1466,7 @@ inductive SymExpr where
   | eff (stepIdx : Nat)
   deriving Repr, BEq, DecidableEq
 
-def pureUnTag : PureUnOp → Nat | .neg => 0 | .bitNot => 1 | .zext8 => 2 | .zext32 => 3 | .valBits => 4 | .fixWord => 5 | .zext16 => 6 | .sext32 => 7
+def pureUnTag : PureUnOp → Nat | .neg => 0 | .bitNot => 1 | .zext8 => 2 | .zext32 => 3 | .valBits => 4 | .fixWord => 5 | .zext16 => 6 | .sext32 => 7 | .clz => 8 | .ctz => 9 | .popcnt => 10
 def pureBinTag : PureBinOp → Nat
   | .add => 0 | .sub => 1 | .mul => 2 | .mulh => 3 | .bitAnd => 4 | .bitOr => 5 | .bitXor => 6
   | .shl => 7 | .shrU => 8 | .shrS => 9 | .eq => 10 | .ne => 11 | .ltS => 12 | .leS => 13
@@ -1483,13 +1513,17 @@ def evalSym (slots : Nat → Option Int64) (effs : Nat → Option Int64) : SymEx
       | _, _, _ => none
 
 /-- Non-recursive canonicalization for multiplying by a constant `c`. -/
+def normMulConstFlat (c : Int64) (u : SymExpr) : SymExpr :=
+  if c == 1 then u
+  else if symKey u < symKey (.const c) then .bin .mul u (.const c)
+  else .bin .mul (.const c) u
+
 def normMulConst (c : Int64) (e : SymExpr) : SymExpr :=
   match e with
   | .const ce => .const (tvMul64 c ce)
-  | _ =>
-      if c == 1 then e
-      else if symKey e < symKey (.const c) then .bin .mul e (.const c)
-      else .bin .mul (.const c) e
+  | .bin .mul (.const ce) u => normMulConstFlat (tvMul64 c ce) u
+  | .bin .mul u (.const ce) => normMulConstFlat (tvMul64 c ce) u
+  | _ => normMulConstFlat c e
 
 /-- Non-overlapping per-op symbolic normalizers (fast compilation & tiny 6-line soundness proofs). -/
 def normAddConst (c : Int64) (u : SymExpr) : SymExpr :=
@@ -1538,6 +1572,7 @@ def normSub (x y : SymExpr) : SymExpr :=
         if symKey nc < symKey x then .bin .add nc x else .bin .add x nc
   | _ =>
       match x with
+      | .const c => if c == 0 then .un .neg y else .bin .sub x y
       | .bin .mul (.const k) u =>
           if decide (u = y) then normMulConst (tvSub64 k 1) u else .bin .sub x y
       | .bin .mul u (.const k) =>
@@ -1722,19 +1757,58 @@ private theorem evalSym_bin_eq (slots effs : Nat → Option Int64) (op : PureBin
     evalSym slots effs (.bin op x y) = some (evalPureBin op vx vy) := by
   simp only [evalSym, hx, hy]
 
+private theorem normMulConstFlat_sound (slots effs : Nat → Option Int64) (c : Int64) (u : SymExpr) (vu : Int64)
+    (hu : evalSym slots effs u = some vu) :
+    evalSym slots effs (normMulConstFlat c u) = some (tvMul64 c vu) := by
+  simp only [normMulConstFlat]
+  split
+  · rename_i hc; have hc1 : c = 1 := beq_iff_eq.mp hc
+    subst hc1; rw [hu]; congr 1; exact (Int64.toBitVec_inj.mp (by simp [tvMul64])).symm
+  · split
+    · rw [evalSym_bin_eq slots effs .mul _ (.const c) vu c hu rfl]; congr 1; exact Int64.mul_comm vu c
+    · exact evalSym_bin_eq slots effs .mul (.const c) _ c vu rfl hu
+
 private theorem normMulConst_sound (slots effs : Nat → Option Int64) (c : Int64) (e : SymExpr) (ve : Int64)
     (he : evalSym slots effs e = some ve) :
     evalSym slots effs (normMulConst c e) = some (tvMul64 c ve) := by
+  have hMulA (a b v : Int64) : tvMul64 (tvMul64 a b) v = tvMul64 a (tvMul64 b v) := by
+    apply Int64.toBitVec_inj.mp; simp [tvMul64, BitVec.mul_assoc]
+  have hMulAR (a b v : Int64) : tvMul64 (tvMul64 a b) v = tvMul64 a (tvMul64 v b) := by
+    apply Int64.toBitVec_inj.mp; simp [tvMul64, BitVec.mul_comm v.toBitVec b.toBitVec, BitVec.mul_assoc]
+  have hBinMulEval : ∀ (a b : SymExpr) (v : Int64),
+      evalSym slots effs (.bin .mul a b) = some v →
+      ∃ va vb, evalSym slots effs a = some va ∧ evalSym slots effs b = some vb ∧ v = tvMul64 va vb := by
+    intro a b v h; unfold evalSym at h
+    cases ha : evalSym slots effs a with
+    | none => simp [ha] at h
+    | some va => cases hb : evalSym slots effs b with
+      | none => simp [ha, hb] at h
+      | some vb => simp only [ha, hb, Option.some.injEq] at h; exact ⟨va, vb, rfl, rfl, h.symm⟩
   cases e with
   | const ce => simp [evalSym] at he; subst he; rfl
-  | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ =>
-      simp only [normMulConst]
-      split
-      · rename_i hc; have hc1 : c = 1 := beq_iff_eq.mp hc
-        subst hc1; rw [he]; congr 1; exact (Int64.toBitVec_inj.mp (by simp [tvMul64])).symm
-      · split
-        · rw [evalSym_bin_eq slots effs .mul _ (.const c) ve c he rfl]; congr 1; exact Int64.mul_comm ve c
-        · exact evalSym_bin_eq slots effs .mul (.const c) _ c ve rfl he
+  | bin bop a b =>
+      cases bop with
+      | mul =>
+          cases a with
+          | const ce =>
+              obtain ⟨vc, vb, hce, hb, hve⟩ := hBinMulEval (.const ce) b ve he
+              cases hce; subst hve
+              simp only [normMulConst]
+              rw [normMulConstFlat_sound slots effs (tvMul64 c ce) b vb hb]
+              exact congrArg some (hMulA c ce vb)
+          | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+              cases b with
+              | const ce =>
+                  obtain ⟨va, vc, ha, hce, hve⟩ := hBinMulEval _ (.const ce) ve he
+                  cases hce; subst hve
+                  simp only [normMulConst]
+                  rw [normMulConstFlat_sound slots effs (tvMul64 c ce) _ va ha]
+                  exact congrArg some (hMulAR c ce va)
+              | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                  simp only [normMulConst]; exact normMulConstFlat_sound slots effs c _ ve he
+      | _ => simp only [normMulConst]; exact normMulConstFlat_sound slots effs c _ ve he
+  | slot _ | un _ _ | select _ _ _ | eff _ =>
+      simp only [normMulConst]; exact normMulConstFlat_sound slots effs c _ ve he
 
 private theorem tvMulAdd1_eq (k v : Int64) : tvMul64 (tvAdd64 k 1) v = tvAdd64 (tvMul64 k v) v := by
   apply Int64.toBitVec_inj.mp
@@ -1936,6 +2010,13 @@ private theorem evalSym_normBinCore (slots effs : Nat → Option Int64) (op : Pu
               congr 1; apply Int64.toBitVec_inj.mp; simp [evalPureBin, tvAdd64, tvSub64]; bv_omega
       | _ =>
           cases x with
+          | const c =>
+              simp [evalSym] at hx; subst hx; dsimp only
+              split
+              · rename_i hz; rw [beq_iff_eq.mp hz]
+                change (evalSym slots effs _).map (evalPureUn .neg) = some (evalPureBin .sub 0 vy)
+                rw [hy]; rfl
+              · exact evalSym_bin_eq slots effs .sub (.const c) _ c vy rfl hy
           | bin bop u w =>
               cases bop with
               | mul =>
@@ -2575,17 +2656,26 @@ theorem normUn_fresh (k : Nat) (op : PureUnOp) (a : SymExpr) (ha : FreshEffs k a
     FreshEffs k (normUn op a) := by
   cases a <;> simp [normUn, FreshEffs] at ha ⊢ <;> exact ha
 
+private theorem normMulConstFlat_fresh (k : Nat) (c : Int64) (u : SymExpr) (hu : FreshEffs k u) :
+    FreshEffs k (normMulConstFlat c u) := by
+  simp only [normMulConstFlat]; split; exact hu; split; exact ⟨hu, trivial⟩; exact ⟨trivial, hu⟩
+
 private theorem normMulConst_fresh (k : Nat) (c : Int64) (e : SymExpr) (he : FreshEffs k e) :
     FreshEffs k (normMulConst c e) := by
   cases e with
   | const _ => trivial
-  | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ =>
-      simp only [normMulConst]
-      split
-      · exact he
-      · split
-        · exact ⟨he, trivial⟩
-        · exact ⟨trivial, he⟩
+  | bin bop a b =>
+      cases bop with
+      | mul =>
+          cases a with
+          | const _ => simp only [normMulConst]; exact normMulConstFlat_fresh k _ b he.2
+          | _ =>
+              cases b with
+              | const _ => simp only [normMulConst]; exact normMulConstFlat_fresh k _ _ he.1
+              | _ => simp only [normMulConst]; exact normMulConstFlat_fresh k c _ he
+      | _ => simp only [normMulConst]; exact normMulConstFlat_fresh k c _ he
+  | slot _ | un _ _ | select _ _ _ | eff _ =>
+      simp only [normMulConst]; exact normMulConstFlat_fresh k c _ he
 
 private theorem normBinCore_fresh (k : Nat) (op : PureBinOp) (x y : SymExpr)
     (hx : FreshEffs k x) (hy : FreshEffs k y) :
@@ -2664,6 +2754,7 @@ private theorem normBinCore_fresh (k : Nat) (op : PureBinOp) (x y : SymExpr)
       | const _ => dsimp only; split; exact hx; split; exact ⟨trivial, hx⟩; exact ⟨hx, trivial⟩
       | _ =>
           cases x with
+          | const _ => dsimp only; split; exact hy; exact ⟨hx, hy⟩
           | bin bop u w =>
               cases bop with
               | mul =>
@@ -3715,7 +3806,8 @@ private theorem pureBinEq_eq (a b : PureBinOp) (h : pureBinEq a b = true) : a = 
 def pureUnEq (a b : PureUnOp) : Bool :=
   match a, b with
   | .valBits, .valBits | .fixWord, .fixWord | .neg, .neg | .bitNot, .bitNot
-  | .zext8, .zext8 | .zext16, .zext16 | .zext32, .zext32 | .sext32, .sext32 => true
+  | .zext8, .zext8 | .zext16, .zext16 | .zext32, .zext32 | .sext32, .sext32
+  | .clz, .clz | .ctz, .ctz | .popcnt, .popcnt => true
   | _, _ => false
 
 private theorem pureUnEq_eq (a b : PureUnOp) (h : pureUnEq a b = true) : a = b := by
@@ -3919,7 +4011,7 @@ theorem exprLow3Zero_sound (slots effEnv : Nat → Option Int64) (facts : List S
           | some va =>
               simp [ha] at hv; subst hv
               exact low3_shl va 3 (by decide)
-      | valBits | neg | bitNot | zext8 | zext16 | zext32 | sext32 =>
+      | valBits | neg | bitNot | zext8 | zext16 | zext32 | sext32 | clz | ctz | popcnt =>
           obtain ⟨w, hw1, hw2⟩ := hf _ (factListHas_mem facts _ hl)
           rw [hv] at hw1; cases hw1; exact hw2
   | bin op a b iha ihb =>
@@ -4129,14 +4221,27 @@ private theorem tvLtU_shrS_and_const (m x sh c : Int64)
   rw [hEq]
   exact tvLtU_shrU_and_const m x sh c hsh hlt
 
-/-- Sound simplifying `select` builder (eliminates trivial constant/equal diamonds). -/
+/-- Sound simplifying `select` builder (eliminates trivial constant/equal diamonds and normalizes condition polarity). -/
 def normSelect (c t f : SymExpr) : SymExpr :=
   if symExprEq t f then t
   else match c with
     | .const k => if k != 0 then t else f
+    | .bin .eq (.const k) b => if k == 0 then .select b f t else .select (.bin .eq (.const k) b) t f
+    | .bin .eq a (.const k) => if k == 0 then .select a f t else .select (.bin .eq a (.const k)) t f
+    | .bin .ne (.const k) b => if k == 0 then .select b t f else .select (normBin .eq (.const k) b) f t
+    | .bin .ne a (.const k) => if k == 0 then .select a t f else .select (normBin .eq a (.const k)) f t
+    | .bin .ne a b => .select (normBin .eq a b) f t
+    | .bin .gtS a b => .select (normBin .leS a b) f t
+    | .bin .geS a b => .select (normBin .ltS a b) f t
+    | .bin .gtU a b => .select (normBin .leU a b) f t
+    | .bin .geU a b => .select (normBin .ltU a b) f t
+    | .bin .ltS (.const k) b => .select (normBin .leS b (.const k)) f t
+    | .bin .leS (.const k) b => .select (normBin .ltS b (.const k)) f t
+    | .bin .ltU (.const k) b => .select (normBin .leU b (.const k)) f t
+    | .bin .leU (.const k) b => .select (normBin .ltU b (.const k)) f t
     | _ => .select c t f
 
-private theorem evalSym_normSelect (slots effEnv : Nat → Option Int64) (c t f : SymExpr)
+theorem evalSym_normSelect (slots effEnv : Nat → Option Int64) (c t f : SymExpr)
     (vc vt vf : Int64)
     (hc : evalSym slots effEnv c = some vc)
     (ht : evalSym slots effEnv t = some vt)
@@ -4150,10 +4255,195 @@ private theorem evalSym_normSelect (slots effEnv : Nat → Option Int64) (c t f 
     | const k =>
         simp only [evalSym, Option.some.injEq] at hc; subst hc
         by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ =>
+    | slot _ | un _ _ | select _ _ _ | eff _ =>
         rw [evalSym, hc, ht, hf]
+    | bin op a b =>
+        simp only [evalSym] at hc
+        cases ha : evalSym slots effEnv a with
+        | none => simp [ha] at hc
+        | some va =>
+            cases hb : evalSym slots effEnv b with
+            | none => simp [ha, hb] at hc
+            | some vb =>
+                simp only [ha, hb, Option.some.injEq] at hc; subst hc
+                cases op with
+                | eq =>
+                    cases a with
+                    | const k =>
+                        simp [evalSym] at ha; subst ha
+                        by_cases hk0 : k == 0
+                        · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
+                          simp only [beq_self_eq_true, ite_true]
+                          rw [evalSym, hb, hf, ht]; simp only [evalPureBin, tvEq64]
+                          by_cases hvb : vb = 0
+                          · subst hvb; rfl
+                          · have h1 : ((0 : Int64) == vb) = false := beq_false_of_ne (Ne.symm hvb)
+                            have h2 : (vb != 0) = true := bne_iff_ne.mpr hvb
+                            simp [h1, h2]
+                        · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
+                          simp only [hkf, Bool.false_eq_true, ite_false]
+                          rw [evalSym, evalSym, hb, ht, hf]; rfl
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        cases b with
+                        | const k =>
+                            simp [evalSym] at hb; subst hb
+                            by_cases hk0 : k == 0
+                            · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
+                              simp only [beq_self_eq_true, ite_true]
+                              rw [evalSym, ha, hf, ht]; simp only [evalPureBin, tvEq64]
+                              by_cases hva : va = 0
+                              · subst hva; rfl
+                              · have h1 : (va == 0) = false := beq_false_of_ne hva
+                                have h2 : (va != 0) = true := bne_iff_ne.mpr hva
+                                simp [h1, h2]
+                            · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
+                              simp only [hkf, Bool.false_eq_true, ite_false]
+                              rw [evalSym, evalSym, ha, ht, hf]; rfl
+                        | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                            rw [evalSym, evalSym, ha, hb, ht, hf]
+                | ne =>
+                    cases a with
+                    | const k =>
+                        simp [evalSym] at ha; subst ha
+                        by_cases hk0 : k == 0
+                        · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
+                          simp only [beq_self_eq_true, ite_true]
+                          rw [evalSym, hb, ht, hf]; simp only [evalPureBin, tvNe64]
+                          by_cases hvb : vb = 0
+                          · subst hvb; rfl
+                          · have h1 : ((0 : Int64) != vb) = true := bne_iff_ne.mpr (Ne.symm hvb)
+                            have h2 : (vb != 0) = true := bne_iff_ne.mpr hvb
+                            simp [h1, h2]
+                        · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
+                          simp only [hkf, Bool.false_eq_true, ite_false]
+                          rw [evalSym, evalSym_normBin slots effEnv .eq (.const k) b k vb rfl hb, hf, ht]
+                          simp only [evalPureBin, tvEq64, tvNe64]
+                          by_cases h : k = vb <;> simp [h]
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        cases b with
+                        | const k =>
+                            simp [evalSym] at hb; subst hb
+                            by_cases hk0 : k == 0
+                            · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
+                              simp only [beq_self_eq_true, ite_true]
+                              rw [evalSym, ha, ht, hf]; simp only [evalPureBin, tvNe64]
+                              by_cases hva : va = 0
+                              · subst hva; rfl
+                              · have h2 : (va != 0) = true := bne_iff_ne.mpr hva
+                                simp [h2]
+                            · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
+                              simp only [hkf, Bool.false_eq_true, ite_false]
+                              rw [evalSym, evalSym_normBin slots effEnv .eq _ (.const k) va k ha rfl, hf, ht]
+                              simp only [evalPureBin, tvEq64, tvNe64]
+                              by_cases h : va = k <;> simp [h]
+                        | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                            rw [evalSym, evalSym_normBin slots effEnv .eq _ _ va vb ha hb, hf, ht]
+                            simp only [evalPureBin, tvEq64, tvNe64]
+                            by_cases h : va = vb <;> simp [h]
+                | gtS =>
+                    rw [evalSym, evalSym_normBin slots effEnv .leS a b va vb ha hb, hf, ht]
+                    simp only [evalPureBin, tvGtS64, tvLeS64]
+                    by_cases h : va.toInt ≤ vb.toInt
+                    · have hgt : ¬(va.toInt > vb.toInt) := by omega
+                      simp [h, hgt]
+                    · have hgt : va.toInt > vb.toInt := by omega
+                      simp [h, hgt]
+                | geS =>
+                    rw [evalSym, evalSym_normBin slots effEnv .ltS a b va vb ha hb, hf, ht]
+                    simp only [evalPureBin, tvGeS64, tvLtS64]
+                    by_cases h : va.toInt < vb.toInt
+                    · have hge : ¬(va.toInt ≥ vb.toInt) := by omega
+                      simp [h, hge]
+                    · have hge : va.toInt ≥ vb.toInt := by omega
+                      simp [h, hge]
+                | gtU =>
+                    rw [evalSym, evalSym_normBin slots effEnv .leU a b va vb ha hb, hf, ht]
+                    simp only [evalPureBin, tvGtU64, tvLeU64]
+                    have hle : (va.toUInt64 ≤ vb.toUInt64) ↔ va.toUInt64.toNat ≤ vb.toUInt64.toNat := UInt64.le_iff_toNat_le
+                    have hlt : (vb.toUInt64 < va.toUInt64) ↔ vb.toUInt64.toNat < va.toUInt64.toNat := UInt64.lt_iff_toNat_lt
+                    by_cases h : va.toUInt64 ≤ vb.toUInt64
+                    · have hgt : ¬(va.toUInt64 > vb.toUInt64) := fun h1 => by
+                        have := hle.mp h; have := hlt.mp h1; omega
+                      simp [h, hgt]
+                    · have hgt : va.toUInt64 > vb.toUInt64 := hlt.mpr (by
+                        have := mt hle.mpr h; omega)
+                      simp [h, hgt]
+                | geU =>
+                    rw [evalSym, evalSym_normBin slots effEnv .ltU a b va vb ha hb, hf, ht]
+                    simp only [evalPureBin, tvGeU64, tvLtU64]
+                    have hle : (vb.toUInt64 ≤ va.toUInt64) ↔ vb.toUInt64.toNat ≤ va.toUInt64.toNat := UInt64.le_iff_toNat_le
+                    have hlt : (va.toUInt64 < vb.toUInt64) ↔ va.toUInt64.toNat < vb.toUInt64.toNat := UInt64.lt_iff_toNat_lt
+                    by_cases h : va.toUInt64 < vb.toUInt64
+                    · have hge : ¬(va.toUInt64 ≥ vb.toUInt64) := fun h1 => by
+                        have := hlt.mp h; have := hle.mp h1; omega
+                      simp [h, hge]
+                    · have hge : va.toUInt64 ≥ vb.toUInt64 := hle.mpr (by
+                        have := mt hlt.mpr h; omega)
+                      simp [h, hge]
+                | ltS =>
+                    cases a with
+                    | const k =>
+                        simp [evalSym] at ha; subst ha
+                        rw [evalSym, evalSym_normBin slots effEnv .leS b (.const k) vb k hb rfl, hf, ht]
+                        simp only [evalPureBin, tvLtS64, tvLeS64]
+                        by_cases h : vb.toInt ≤ k.toInt
+                        · have hlt : ¬(k.toInt < vb.toInt) := by omega
+                          simp [h, hlt]
+                        · have hlt : k.toInt < vb.toInt := by omega
+                          simp [h, hlt]
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        rw [evalSym, evalSym, ha, hb, ht, hf]
+                | leS =>
+                    cases a with
+                    | const k =>
+                        simp [evalSym] at ha; subst ha
+                        rw [evalSym, evalSym_normBin slots effEnv .ltS b (.const k) vb k hb rfl, hf, ht]
+                        simp only [evalPureBin, tvLeS64, tvLtS64]
+                        by_cases h : vb.toInt < k.toInt
+                        · have hle : ¬(k.toInt ≤ vb.toInt) := by omega
+                          simp [h, hle]
+                        · have hle : k.toInt ≤ vb.toInt := by omega
+                          simp [h, hle]
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        rw [evalSym, evalSym, ha, hb, ht, hf]
+                | ltU =>
+                    cases a with
+                    | const k =>
+                        simp [evalSym] at ha; subst ha
+                        rw [evalSym, evalSym_normBin slots effEnv .leU b (.const k) vb k hb rfl, hf, ht]
+                        simp only [evalPureBin, tvLtU64, tvLeU64]
+                        have hle : (vb.toUInt64 ≤ k.toUInt64) ↔ vb.toUInt64.toNat ≤ k.toUInt64.toNat := UInt64.le_iff_toNat_le
+                        have hlt : (k.toUInt64 < vb.toUInt64) ↔ k.toUInt64.toNat < vb.toUInt64.toNat := UInt64.lt_iff_toNat_lt
+                        by_cases h : vb.toUInt64 ≤ k.toUInt64
+                        · have hlt' : ¬(k.toUInt64 < vb.toUInt64) := fun h1 => by
+                            have := hle.mp h; have := hlt.mp h1; omega
+                          simp [h, hlt']
+                        · have hlt' : k.toUInt64 < vb.toUInt64 := hlt.mpr (by
+                            have := mt hle.mpr h; omega)
+                          simp [h, hlt']
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        rw [evalSym, evalSym, ha, hb, ht, hf]
+                | leU =>
+                    cases a with
+                    | const k =>
+                        simp [evalSym] at ha; subst ha
+                        rw [evalSym, evalSym_normBin slots effEnv .ltU b (.const k) vb k hb rfl, hf, ht]
+                        simp only [evalPureBin, tvLeU64, tvLtU64]
+                        have hle : (k.toUInt64 ≤ vb.toUInt64) ↔ k.toUInt64.toNat ≤ vb.toUInt64.toNat := UInt64.le_iff_toNat_le
+                        have hlt : (vb.toUInt64 < k.toUInt64) ↔ vb.toUInt64.toNat < k.toUInt64.toNat := UInt64.lt_iff_toNat_lt
+                        by_cases h : vb.toUInt64 < k.toUInt64
+                        · have hle' : ¬(k.toUInt64 ≤ vb.toUInt64) := fun h1 => by
+                            have := hlt.mp h; have := hle.mp h1; omega
+                          simp [h, hle']
+                        · have hle' : k.toUInt64 ≤ vb.toUInt64 := hle.mpr (by
+                            have := mt hlt.mpr h; omega)
+                          simp [h, hle']
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        rw [evalSym, evalSym, ha, hb, ht, hf]
+                | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS =>
+                    rw [evalSym, evalSym, ha, hb, ht, hf]
 
-private theorem normSelect_fresh (nextEff : Nat) (c t f : SymExpr)
+theorem normSelect_fresh (nextEff : Nat) (c t f : SymExpr)
     (hc : FreshEffs nextEff c) (ht : FreshEffs nextEff t) (hf : FreshEffs nextEff f) :
     FreshEffs nextEff (normSelect c t f) := by
   simp only [normSelect]
@@ -4161,69 +4451,179 @@ private theorem normSelect_fresh (nextEff : Nat) (c t f : SymExpr)
   · exact ht
   · cases c with
     | const k => by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ => exact ⟨hc, ht, hf⟩
+    | slot _ | un _ _ | select _ _ _ | eff _ => exact ⟨hc, ht, hf⟩
+    | bin op a b =>
+        cases op with
+        | eq =>
+            cases a with
+            | const k => dsimp only; split; exact ⟨hc.2, hf, ht⟩; exact ⟨hc, ht, hf⟩
+            | _ => cases b with
+              | const k => dsimp only; split; exact ⟨hc.1, hf, ht⟩; exact ⟨hc, ht, hf⟩
+              | _ => exact ⟨hc, ht, hf⟩
+        | ne =>
+            cases a with
+            | const k => dsimp only; split; exact ⟨hc.2, ht, hf⟩; exact ⟨normBin_fresh nextEff .eq (.const k) b trivial hc.2, hf, ht⟩
+            | _ => cases b with
+              | const k => dsimp only; split; exact ⟨hc.1, ht, hf⟩; exact ⟨normBin_fresh nextEff .eq _ (.const k) hc.1 trivial, hf, ht⟩
+              | _ => exact ⟨normBin_fresh nextEff .eq _ _ hc.1 hc.2, hf, ht⟩
+        | gtS => exact ⟨normBin_fresh nextEff .leS a b hc.1 hc.2, hf, ht⟩
+        | geS => exact ⟨normBin_fresh nextEff .ltS a b hc.1 hc.2, hf, ht⟩
+        | gtU => exact ⟨normBin_fresh nextEff .leU a b hc.1 hc.2, hf, ht⟩
+        | geU => exact ⟨normBin_fresh nextEff .ltU a b hc.1 hc.2, hf, ht⟩
+        | ltS => cases a with
+          | const k => exact ⟨normBin_fresh nextEff .leS b (.const k) hc.2 trivial, hf, ht⟩
+          | _ => exact ⟨hc, ht, hf⟩
+        | leS => cases a with
+          | const k => exact ⟨normBin_fresh nextEff .ltS b (.const k) hc.2 trivial, hf, ht⟩
+          | _ => exact ⟨hc, ht, hf⟩
+        | ltU => cases a with
+          | const k => exact ⟨normBin_fresh nextEff .leU b (.const k) hc.2 trivial, hf, ht⟩
+          | _ => exact ⟨hc, ht, hf⟩
+        | leU => cases a with
+          | const k => exact ⟨normBin_fresh nextEff .ltU b (.const k) hc.2 trivial, hf, ht⟩
+          | _ => exact ⟨hc, ht, hf⟩
+        | _ => exact ⟨hc, ht, hf⟩
+
+/-- True when every leaf of a nested `.select` expression is a `.const` (bounds constant distribution cleanly). -/
+private def isConstSelectTree : SymExpr → Bool
+  | .const _ => true
+  | .select _ t f => isConstSelectTree t && isConstSelectTree f
+  | _ => false
+
+/-- Push a constant binary operation `(e <bop> k)` recursively down into a constant-leaf `.select` tree. -/
+private def pushBinSelectR (bop : PureBinOp) (k : Int64) : SymExpr → SymExpr
+  | .const ct => .const (evalPureBin bop ct k)
+  | .select c t f => normSelect c (pushBinSelectR bop k t) (pushBinSelectR bop k f)
+  | e => .bin bop e (.const k)
+
+/-- Push a constant binary operation `(k <bop> e)` recursively down into a constant-leaf `.select` tree. -/
+private def pushBinSelectL (bop : PureBinOp) (k : Int64) : SymExpr → SymExpr
+  | .const ct => .const (evalPureBin bop k ct)
+  | .select c t f => normSelect c (pushBinSelectL bop k t) (pushBinSelectL bop k f)
+  | e => .bin bop (.const k) e
+
+private theorem evalSym_pushBinSelectR (slots effEnv : Nat → Option Int64) (bop : PureBinOp) (k : Int64)
+    (e : SymExpr) (ve : Int64) (he : evalSym slots effEnv e = some ve) :
+    evalSym slots effEnv (pushBinSelectR bop k e) = some (evalPureBin bop ve k) := by
+  induction e generalizing ve with
+  | const ct => simp [evalSym] at he; subst he; rfl
+  | select c t f _ ihT ihF =>
+      simp only [evalSym] at he
+      cases hc : evalSym slots effEnv c with
+      | none => simp [hc] at he
+      | some vc =>
+          cases ht : evalSym slots effEnv t with
+          | none => simp [hc, ht] at he
+          | some vt =>
+              cases hf : evalSym slots effEnv f with
+              | none => simp [hc, ht, hf] at he
+              | some vf =>
+                  simp only [hc, ht, hf, Option.some.injEq] at he; subst he
+                  simp only [pushBinSelectR]
+                  rw [evalSym_normSelect slots effEnv c _ _ vc _ _ hc (ihT vt ht) (ihF vf hf)]
+                  cases (vc != 0) <;> rfl
+  | slot _ | eff _ | un _ _ | bin _ _ _ =>
+      change evalSym slots effEnv (.bin bop _ (.const k)) = _; rw [evalSym, he]; rfl
+
+private theorem evalSym_pushBinSelectL (slots effEnv : Nat → Option Int64) (bop : PureBinOp) (k : Int64)
+    (e : SymExpr) (ve : Int64) (he : evalSym slots effEnv e = some ve) :
+    evalSym slots effEnv (pushBinSelectL bop k e) = some (evalPureBin bop k ve) := by
+  induction e generalizing ve with
+  | const ct => simp [evalSym] at he; subst he; rfl
+  | select c t f _ ihT ihF =>
+      simp only [evalSym] at he
+      cases hc : evalSym slots effEnv c with
+      | none => simp [hc] at he
+      | some vc =>
+          cases ht : evalSym slots effEnv t with
+          | none => simp [hc, ht] at he
+          | some vt =>
+              cases hf : evalSym slots effEnv f with
+              | none => simp [hc, ht, hf] at he
+              | some vf =>
+                  simp only [hc, ht, hf, Option.some.injEq] at he; subst he
+                  simp only [pushBinSelectL]
+                  rw [evalSym_normSelect slots effEnv c _ _ vc _ _ hc (ihT vt ht) (ihF vf hf)]
+                  cases (vc != 0) <;> rfl
+  | slot _ | eff _ | un _ _ | bin _ _ _ =>
+      change evalSym slots effEnv (.bin bop (.const k) _) = _; rw [evalSym, he]; rfl
+
+private theorem pushBinSelectR_fresh (n : Nat) (bop : PureBinOp) (k : Int64) (e : SymExpr) (he : FreshEffs n e) :
+    FreshEffs n (pushBinSelectR bop k e) := by
+  induction e with
+  | const _ => trivial
+  | select c t f _ ihT ihF => exact normSelect_fresh n c _ _ he.1 (ihT he.2.1) (ihF he.2.2)
+  | slot _ | eff _ | un _ _ | bin _ _ _ => exact ⟨he, trivial⟩
+
+private theorem pushBinSelectL_fresh (n : Nat) (bop : PureBinOp) (k : Int64) (e : SymExpr) (he : FreshEffs n e) :
+    FreshEffs n (pushBinSelectL bop k e) := by
+  induction e with
+  | const _ => trivial
+  | select c t f _ ihT ihF => exact normSelect_fresh n c _ _ he.1 (ihT he.2.1) (ihF he.2.2)
+  | slot _ | eff _ | un _ _ | bin _ _ _ => exact ⟨trivial, he⟩
 
 /-- Fact-backed algebraic simplification (covers `(x >>> 3) * (c <<< 3) = x * c`, `((x >> sh) & -8) * k = (x >> (sh+3)) * (k << 3)`,
-    `x & 7 = 0`, `x & -8 = x`, constant distribution over `select`, and sound bitmask-shift upper bounds `((x & m) >>> sh) <u c`!). -/
+    `x & 7 = 0`, `x & -8 = x`, constant distribution over nested constant-leaf `select` trees, and sound bitmask-shift upper bounds!). -/
 private def normSelectPush (e : SymExpr) : SymExpr :=
   match e with
-  | .bin bop (.select c (.const ct) (.const cf)) (.const k) =>
-      normSelect c (.const (evalPureBin bop ct k)) (.const (evalPureBin bop cf k))
-  | .bin bop (.const k) (.select c (.const ct) (.const cf)) =>
-      normSelect c (.const (evalPureBin bop k ct)) (.const (evalPureBin bop k cf))
+  | .bin bop (.select c t f) (.const k) =>
+      if isConstSelectTree (.select c t f) then pushBinSelectR bop k (.select c t f) else e
+  | .bin bop (.const k) (.select c t f) =>
+      if isConstSelectTree (.select c t f) then pushBinSelectL bop k (.select c t f) else e
   | _ => e
 
 private theorem evalSym_normSelectPush (slots effEnv : Nat → Option Int64) (e : SymExpr) (v : Int64)
     (he : evalSym slots effEnv e = some v) :
     evalSym slots effEnv (normSelectPush e) = some v := by
-  match e with
-  | .bin bop (.select c (.const ct) (.const cf)) (.const k) =>
-      simp only [normSelectPush]
-      simp only [evalSym] at he
-      cases hc : evalSym slots effEnv c with
-      | none => simp [hc] at he
-      | some vc =>
-          simp only [hc, Option.some.injEq] at he
-          rw [evalSym_normSelect slots effEnv c (.const (evalPureBin bop ct k)) (.const (evalPureBin bop cf k))
-              vc (evalPureBin bop ct k) (evalPureBin bop cf k) hc rfl rfl, ← he]
-          cases (vc != 0) <;> rfl
-  | .bin bop (.const k) (.select c (.const ct) (.const cf)) =>
-      simp only [normSelectPush]
-      simp only [evalSym] at he
-      cases hc : evalSym slots effEnv c with
-      | none => simp [hc] at he
-      | some vc =>
-          simp only [hc, Option.some.injEq] at he
-          rw [evalSym_normSelect slots effEnv c (.const (evalPureBin bop k ct)) (.const (evalPureBin bop k cf))
-              vc (evalPureBin bop k ct) (evalPureBin bop k cf) hc rfl rfl, ← he]
-          cases (vc != 0) <;> rfl
-  | .const _ | .slot _ | .eff _ | .un _ _ | .select _ _ _
-  | .bin _ (.const _) (.const _) | .bin _ (.const _) (.slot _) | .bin _ (.const _) (.eff _)
-  | .bin _ (.const _) (.un _ _) | .bin _ (.const _) (.bin _ _ _)
-  | .bin _ (.const _) (.select _ (.const _) (.slot _)) | .bin _ (.const _) (.select _ (.const _) (.eff _))
-  | .bin _ (.const _) (.select _ (.const _) (.un _ _)) | .bin _ (.const _) (.select _ (.const _) (.bin _ _ _))
-  | .bin _ (.const _) (.select _ (.const _) (.select _ _ _))
-  | .bin _ (.const _) (.select _ (.slot _) _) | .bin _ (.const _) (.select _ (.eff _) _)
-  | .bin _ (.const _) (.select _ (.un _ _) _) | .bin _ (.const _) (.select _ (.bin _ _ _) _)
-  | .bin _ (.const _) (.select _ (.select _ _ _) _)
-  | .bin _ (.slot _) _ | .bin _ (.eff _) _ | .bin _ (.un _ _) _ | .bin _ (.bin _ _ _) _
-  | .bin _ (.select _ (.const _) (.const _)) (.slot _) | .bin _ (.select _ (.const _) (.const _)) (.eff _)
-  | .bin _ (.select _ (.const _) (.const _)) (.un _ _) | .bin _ (.select _ (.const _) (.const _)) (.bin _ _ _)
-  | .bin _ (.select _ (.const _) (.const _)) (.select _ _ _)
-  | .bin _ (.select _ (.const _) (.slot _)) _ | .bin _ (.select _ (.const _) (.eff _)) _
-  | .bin _ (.select _ (.const _) (.un _ _)) _ | .bin _ (.select _ (.const _) (.bin _ _ _)) _
-  | .bin _ (.select _ (.const _) (.select _ _ _)) _
-  | .bin _ (.select _ (.slot _) _) _ | .bin _ (.select _ (.eff _) _) _
-  | .bin _ (.select _ (.un _ _) _) _ | .bin _ (.select _ (.bin _ _ _) _) _
-  | .bin _ (.select _ (.select _ _ _) _) _ => exact he
+  cases e with
+  | bin bop a b =>
+      cases a with
+      | select c t f =>
+          cases b with
+          | const k =>
+              simp only [normSelectPush]
+              split
+              · simp only [evalSym] at he
+                cases hs : evalSym slots effEnv (.select c t f) with
+                | none => simp [evalSym] at hs; simp [hs] at he
+                | some vs =>
+                    simp only [evalSym] at hs
+                    rw [hs] at he; simp only [Option.some.injEq] at he; subst he
+                    exact evalSym_pushBinSelectR slots effEnv bop k (.select c t f) vs (by simpa [evalSym] using hs)
+              · exact he
+          | _ => exact he
+      | const k =>
+          cases b with
+          | select c t f =>
+              simp only [normSelectPush]
+              split
+              · simp only [evalSym] at he
+                cases hs : evalSym slots effEnv (.select c t f) with
+                | none => simp [evalSym] at hs; simp [hs] at he
+                | some vs =>
+                    simp only [evalSym] at hs
+                    rw [hs] at he; simp only [Option.some.injEq] at he; subst he
+                    exact evalSym_pushBinSelectL slots effEnv bop k (.select c t f) vs (by simpa [evalSym] using hs)
+              · exact he
+          | _ => exact he
+      | _ => exact he
+  | _ => exact he
 
 private theorem normSelectPush_fresh (k : Nat) (e : SymExpr) (he : FreshEffs k e) :
     FreshEffs k (normSelectPush e) := by
-  unfold normSelectPush
-  split
-  · exact normSelect_fresh k _ (.const _) (.const _) he.1.1 trivial trivial
-  · exact normSelect_fresh k _ (.const _) (.const _) he.2.1 trivial trivial
-  · exact he
+  cases e with
+  | bin bop a b =>
+      cases a with
+      | select c t f =>
+          cases b with
+          | const _ => simp only [normSelectPush]; split; exact pushBinSelectR_fresh k _ _ _ he.1; exact he
+          | _ => exact he
+      | const _ =>
+          cases b with
+          | select c t f => simp only [normSelectPush]; split; exact pushBinSelectL_fresh k _ _ _ he.2; exact he
+          | _ => exact he
+      | _ => exact he
+  | _ => exact he
 
 private def normBinFactsCore (facts : List SymExpr) (op : PureBinOp) (a b : SymExpr) : SymExpr :=
   let e := normBin op a b
@@ -4795,6 +5195,10 @@ def normIte (cond : SymExpr) (tBr fBr : SymTree) : SymTree :=
   | .bin .geS a b => .branch (normBin .ltS a b) fBr tBr
   | .bin .gtU a b => .branch (normBin .leU a b) fBr tBr
   | .bin .geU a b => .branch (normBin .ltU a b) fBr tBr
+  | .bin .ltS (.const c) b => .branch (normBin .leS b (.const c)) fBr tBr
+  | .bin .leS (.const c) b => .branch (normBin .ltS b (.const c)) fBr tBr
+  | .bin .ltU (.const c) b => .branch (normBin .leU b (.const c)) fBr tBr
+  | .bin .leU (.const c) b => .branch (normBin .ltU b (.const c)) fBr tBr
   | _ => .branch cond tBr fBr
 
 /-- Rename cutpoint block IDs inside a `SymTree` (used when `optMod`/`mirMod`/`Wasm` loop headers have different IDs!). -/
@@ -5055,7 +5459,55 @@ theorem evalSymTree_normIte
                           · have hcf : (c == 0) = false := Bool.eq_false_iff.mpr hc0
                             simp [normIte, hcf]
                       | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ => rfl
-              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS | ltS | leS | ltU | leU => rfl
+              | ltS =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      simp only [normIte, evalSymTree, evalSym, hb, evalSym_normBin slots effEnv .leS b (.const c) vb c hb rfl,
+                        evalPureBin, tvLtS64, tvLeS64]
+                      by_cases h : vb.toInt ≤ c.toInt
+                      · have h2 : ¬(c.toInt < vb.toInt) := by omega
+                        simp [h, h2]
+                      · have h2 : c.toInt < vb.toInt := by omega
+                        simp [h, h2]
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ => rfl
+              | leS =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      simp only [normIte, evalSymTree, evalSym, hb, evalSym_normBin slots effEnv .ltS b (.const c) vb c hb rfl,
+                        evalPureBin, tvLeS64, tvLtS64]
+                      by_cases h : vb.toInt < c.toInt
+                      · have h2 : ¬(c.toInt ≤ vb.toInt) := by omega
+                        simp [h, h2]
+                      · have h2 : c.toInt ≤ vb.toInt := by omega
+                        simp [h, h2]
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ => rfl
+              | ltU =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      simp only [normIte, evalSymTree, evalSym, hb, evalSym_normBin slots effEnv .leU b (.const c) vb c hb rfl,
+                        evalPureBin, tvLtU64, tvLeU64]
+                      by_cases h : vb.toUInt64 ≤ c.toUInt64
+                      · have h2 : ¬(c.toUInt64 < vb.toUInt64) := Nat.not_lt.mpr h
+                        simp [h, h2]
+                      · have h2 : c.toUInt64 < vb.toUInt64 := Nat.lt_of_not_le h
+                        simp [h, h2]
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ => rfl
+              | leU =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      simp only [normIte, evalSymTree, evalSym, hb, evalSym_normBin slots effEnv .ltU b (.const c) vb c hb rfl,
+                        evalPureBin, tvLeU64, tvLtU64]
+                      by_cases h : vb.toUInt64 < c.toUInt64
+                      · have h2 : ¬(c.toUInt64 ≤ vb.toUInt64) := Nat.not_le.mpr h
+                        simp [h, h2]
+                      · have h2 : c.toUInt64 ≤ vb.toUInt64 := Nat.le_of_not_lt h
+                        simp [h, h2]
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ => rfl
+              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS => rfl
 
 /-- Universal fuel monotonicity for `evalSymTree` given monotonic `(onCall, onCut)`. -/
 theorem evalSymTree_mono
@@ -5752,7 +6204,55 @@ private theorem pureTreeDef_of_normIte_taken {slots effEnv : Nat → Option Int6
                             exact hItePos _ _ t f (by unfold evalSym; rw [ha]; rfl) rfl hb htaken
                       | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
                           exact hItePos _ _ t f (by unfold evalSym; rw [ha, hbv]) rfl hb htaken
-              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS | ltS | leS | ltU | leU =>
+              | ltS =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      exact hIteNeg _ _ t f (evalSym_normBin slots effEnv .leS b (.const c) vb c hbv rfl)
+                        (by simp only [evalPureBin, tvLeS64, tvLtS64]; by_cases h : vb.toInt ≤ c.toInt
+                            · have h2 : ¬(c.toInt < vb.toInt) := by omega
+                              simp [h, h2]
+                            · have h2 : c.toInt < vb.toInt := by omega
+                              simp [h, h2]) hb htaken
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                      exact hItePos _ _ t f (by unfold evalSym; rw [ha, hbv]) rfl hb htaken
+              | leS =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      exact hIteNeg _ _ t f (evalSym_normBin slots effEnv .ltS b (.const c) vb c hbv rfl)
+                        (by simp only [evalPureBin, tvLtS64, tvLeS64]; by_cases h : vb.toInt < c.toInt
+                            · have h2 : ¬(c.toInt ≤ vb.toInt) := by omega
+                              simp [h, h2]
+                            · have h2 : c.toInt ≤ vb.toInt := by omega
+                              simp [h, h2]) hb htaken
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                      exact hItePos _ _ t f (by unfold evalSym; rw [ha, hbv]) rfl hb htaken
+              | ltU =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      exact hIteNeg _ _ t f (evalSym_normBin slots effEnv .leU b (.const c) vb c hbv rfl)
+                        (by simp only [evalPureBin, tvLeU64, tvLtU64]; by_cases h : vb.toUInt64 ≤ c.toUInt64
+                            · have h2 : ¬(c.toUInt64 < vb.toUInt64) := Nat.not_lt.mpr h
+                              simp [h, h2]
+                            · have h2 : c.toUInt64 < vb.toUInt64 := Nat.lt_of_not_le h
+                              simp [h, h2]) hb htaken
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                      exact hItePos _ _ t f (by unfold evalSym; rw [ha, hbv]) rfl hb htaken
+              | leU =>
+                  cases a with
+                  | const c =>
+                      simp [evalSym] at ha; subst ha
+                      exact hIteNeg _ _ t f (evalSym_normBin slots effEnv .ltU b (.const c) vb c hbv rfl)
+                        (by simp only [evalPureBin, tvLtU64, tvLeU64]; by_cases h : vb.toUInt64 < c.toUInt64
+                            · have h2 : ¬(c.toUInt64 ≤ vb.toUInt64) := Nat.not_le.mpr h
+                              simp [h, h2]
+                            · have h2 : c.toUInt64 ≤ vb.toUInt64 := Nat.le_of_not_lt h
+                              simp [h, h2]) hb htaken
+                  | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                      exact hItePos _ _ t f (by unfold evalSym; rw [ha, hbv]) rfl hb htaken
+              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS =>
                   exact hItePos _ _ t f (by simp [evalSym, ha, hbv]) rfl hb htaken
 
 /-- Substitute `calleeTree` directly inside `symExecAirTree` on inlined `.call` (0 sorry!). -/
@@ -8796,5 +9296,7 @@ theorem evalAirCut_mono (mod : AirMod) (fn : AirFn) (cid : BlockId) (as : List I
 #print axioms varsDistinct_cons
 #print axioms buildAirBlkMap_find?
 #print axioms buildAirFnMap_find?
+#print axioms evalSym_normSelect
+#print axioms normSelect_fresh
 
 end AlienTV
