@@ -26,7 +26,7 @@ let package = Package(
             name: "AlienTouchUIKit",
             dependencies: ["AlienTouchCore", "AlienTouchIosLeafS"],
             path: "ios",
-            exclude: ["build", "build_leaf_xcframework.aln", "sdk", "test_ios_smoke.c",
+            exclude: ["build", "build_leaf_xcframework.aln", "sdk",
                       "AMUIKitMockRuntime.c", "AMUIKitMockRuntime.h"],
             sources: ["AMUIKitHost.m", "am_ios_reconciler.c"],
             publicHeadersPath: "include",
