@@ -369,7 +369,7 @@
 (def- run-suite ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((so "ext/ml/build/libalien_ml_rt.so")
          (_has-so (check "ext/ml/build/libalien_ml_rt.so missing (run make ml-runtime)" (sh/exists-p so)))
-         (hdr (sh/exec-cmd (list cc "-x" "c" "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror"
+         (hdr (sh/exec-cmd (list cc "-x" "c" "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                  "ext/ml/rt_common.h") ""))
          (_hck (check (cat "rt_common.h syntax check failed: " (at hdr 2)) (fx= (at hdr 0) 0)))
          (src (sh/path-join tmp "cr14_smem_syncio_driver.c"))

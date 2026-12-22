@@ -5,6 +5,7 @@
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
+(import ml.runtime_build :as rb)
 
 ;; Minimal typed-capture mock-CUDA ABI bridge for ext/ml/rt_ffi_jagged.h (all assertions live in Alien).
 (def- jrpc-abi-shim-src () -> str
@@ -172,13 +173,16 @@
              (test-o (sh/path-join tmp "m17_ffi_jagged_cabi_test.o"))
              (test-bin (sh/path-join tmp "m17_ffi_jagged_cabi_test"))
              (_w (write-file shim-c (jrpc-abi-shim-src)))
-             (ok-build (and ok-ptx
+             (w2r (rb/emit-ptx-overlays-into "." tmp "common"))
+             (ok-build (and ok-ptx (eq (car w2r) 'ok)
                             (ch/compile-and-link-cabi!
                               cc-cmd alien "lib" shim-c shim-o
                               "tests/ml/m17_ffi_jagged_cabi_test.aln" test-o test-bin
                               cppf cf ldf ldlibs
-                              (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml")
-                              nil (list "-pthread" "-ldl" "-lm")))))
+                              (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                    (cat "-I" ptx-dir) "-Iext/ml")
+                              (filter (lambda (x) (not (fx= (byte x 0) 45))) (cdr w2r))
+                              (list "-pthread" "-ldl" "-lm")))))
         (if (not ok-build)
           nil
           (let* ((run (sh/exec-cmd (list test-bin) ""))

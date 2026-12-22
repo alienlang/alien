@@ -26,6 +26,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1744,47 +1745,84 @@ static inline RtDispatchScratch *rt_disp_ensure_scratch(RtState *st) {
     return ds;
 }
 
-/* Shared race-free IEEE 802.3 CRC32 (polynomial 0xedb88320u) using a compile-time immutable
- * lookup table (table lives inside the static inline helper so standalone rt_common.h builds
- * stay warning-free under -Werror=unused-const-variable). */
+/* Pinned layout and constant assertions matching ext/ml/kernels/rt_common_leaves.aln. */
+_Static_assert(RT_HANDLE_SLOT_BITS == 15 && RT_MAX_EMB_HIST == 16,
+               "RT_HANDLE_SLOT_BITS and RT_MAX_EMB_HIST must match rt_common_leaves.aln");
+_Static_assert(sizeof(RtEmbHistSlot) == 32 && offsetof(RtEmbHistSlot, in_use) == 0 &&
+               offsetof(RtEmbHistSlot, hist_handle) == 8 && offsetof(RtEmbHistSlot, tstate_handle) == 16 &&
+               offsetof(RtEmbHistSlot, max_hist) == 24 && offsetof(RtEmbHistSlot, rel_steps) == 28,
+               "RtEmbHistSlot layout must match CmnEmbHistSlot");
+_Static_assert(sizeof(RtGraphUses) == 16 && offsetof(RtGraphUses, first) == 0 &&
+               offsetof(RtGraphUses, last) == 8, "RtGraphUses layout must match CmnGraphUses");
+
+#ifndef ALIEN_ML_HAVE_W2H_LEAVES
+#error "rt_common.h requires -DALIEN_ML_HAVE_W2H_LEAVES and rt_common_leaves.o"
+#endif
+extern int64_t cmn_as_dtype_size(int64_t dt);
+extern int64_t cmn_as_parse_dtype(const uint8_t *s, int64_t n);
+extern int64_t cmn_as_advance_gen(int64_t gen);
+extern int64_t cmn_as_make_handle(int64_t slot, int64_t gen);
+extern int64_t cmn_as_handle_slot(int64_t h);
+extern int64_t cmn_as_handle_gen(int64_t h);
+extern int64_t cmn_as_parse_u64(const uint8_t *s, int64_t n, uint8_t *out, int64_t out_n);
+extern int64_t cmn_as_parse_i64(const uint8_t *s, int64_t n, uint8_t *out, int64_t out_n);
+extern int64_t cmn_as_parse_hex_u64(const uint8_t *s, int64_t n, uint8_t *out, int64_t out_n);
+extern int64_t cmn_as_fmt_u64(uint8_t *dst, int64_t dst_n, int64_t v);
+extern int64_t cmn_as_parse_scalar_int(int64_t dt, const uint8_t *tok, int64_t n, uint8_t *out, int64_t out_n);
+extern int64_t cmn_as_f16_to_f32_bits(int64_t h);
+extern int64_t cmn_as_f32_to_f16_bits(int64_t u);
+extern int64_t cmn_as_f64_to_f16_bits(int64_t u);
+extern int64_t cmn_as_f32_to_bf16_bits(int64_t u);
+extern int64_t cmn_as_f64_to_bf16_bits(int64_t u);
+extern int64_t cmn_as_f32_to_lowp_buf(const uint8_t *src, int64_t slen, uint8_t *dst, int64_t dlen, int64_t n, int64_t is_bf16);
+extern int64_t cmn_as_lowp_to_f32_buf(const uint8_t *src, int64_t slen, uint8_t *dst, int64_t dlen, int64_t n, int64_t is_bf16);
+extern int64_t cmn_as_crc32_init_tab(uint8_t *tab, int64_t tab_n);
+extern int64_t cmn_as_crc32_tab(int64_t crc, const uint8_t *p, int64_t n, const uint8_t *tab, int64_t tab_n);
+extern int64_t cmn_as_crc32(int64_t crc, const uint8_t *p, int64_t n);
+extern int64_t cmn_as_png_size(int64_t w, int64_t h, uint8_t *meta, int64_t meta_n);
+extern int64_t cmn_as_png_encode(const uint8_t *rgb, int64_t rgb_n, uint8_t *png, int64_t png_n, const uint8_t *cfg, int64_t cfg_n);
+extern int64_t cmn_as_sha256_init(uint8_t *ctx, int64_t ctx_n);
+extern int64_t cmn_as_sha256_update(uint8_t *ctx, int64_t ctx_n, const uint8_t *data, int64_t n, uint8_t *w, int64_t wn);
+extern int64_t cmn_as_sha256_hex(uint8_t *ctx, int64_t ctx_n, uint8_t *out, int64_t out_n, uint8_t *w, int64_t wn);
+extern int64_t cmn_as_emb_hist_find(uint8_t *arr, int64_t arr_n, int64_t hist_h, int64_t create);
+extern int64_t cmn_as_emb_hist_reset(uint8_t *arr, int64_t arr_n, int64_t h, int64_t remove);
+extern int64_t cmn_as_has_cpu_ctrl(const uint8_t *s, int64_t n);
+extern int64_t cmn_as_cgroup_limit(int64_t quota, int64_t period, int64_t cur_n);
+extern int64_t cmn_as_spin_iters(int64_t best_ns, int64_t spin_us);
+extern int64_t cmn_as_cgraph_note_use(uint8_t *uses, int64_t uses_n, int64_t seq);
+extern int64_t cmn_as_cgroup_parse_line(const uint8_t *line, int64_t n, uint8_t *out, int64_t out_n);
+extern int64_t cmn_as_pool_gemv_workers(int64_t cap, int64_t parked_pair, int64_t ratio);
+
+/* Shared race-free 256-entry table-driven IEEE 802.3 CRC32 (polynomial 0xedb88320u). */
+RT_MAYBE_UNUSED static pthread_once_t g_rt_crc32_once = PTHREAD_ONCE_INIT;
+RT_MAYBE_UNUSED static uint32_t g_rt_crc32_tab[256];
+RT_MAYBE_UNUSED static void rt_crc32_init_once(void) { (void)cmn_as_crc32_init_tab((uint8_t *)g_rt_crc32_tab, (int64_t)sizeof(g_rt_crc32_tab)); }
+static inline const uint8_t *rt_crc32_table_bytes(void) {
+    (void)pthread_once(&g_rt_crc32_once, rt_crc32_init_once);
+    return (const uint8_t *)g_rt_crc32_tab;
+}
 static inline uint32_t rt_ieee_crc32_update(uint32_t crc, const uint8_t *p, size_t n) {
-    static const uint32_t k_tab[256] = {
-        0x00000000u, 0x77073096u, 0xee0e612cu, 0x990951bau, 0x076dc419u, 0x706af48fu, 0xe963a535u, 0x9e6495a3u,
-        0x0edb8832u, 0x79dcb8a4u, 0xe0d5e91eu, 0x97d2d988u, 0x09b64c2bu, 0x7eb17cbdu, 0xe7b82d07u, 0x90bf1d91u,
-        0x1db71064u, 0x6ab020f2u, 0xf3b97148u, 0x84be41deu, 0x1adad47du, 0x6ddde4ebu, 0xf4d4b551u, 0x83d385c7u,
-        0x136c9856u, 0x646ba8c0u, 0xfd62f97au, 0x8a65c9ecu, 0x14015c4fu, 0x63066cd9u, 0xfa0f3d63u, 0x8d080df5u,
-        0x3b6e20c8u, 0x4c69105eu, 0xd56041e4u, 0xa2677172u, 0x3c03e4d1u, 0x4b04d447u, 0xd20d85fdu, 0xa50ab56bu,
-        0x35b5a8fau, 0x42b2986cu, 0xdbbbc9d6u, 0xacbcf940u, 0x32d86ce3u, 0x45df5c75u, 0xdcd60dcfu, 0xabd13d59u,
-        0x26d930acu, 0x51de003au, 0xc8d75180u, 0xbfd06116u, 0x21b4f4b5u, 0x56b3c423u, 0xcfba9599u, 0xb8bda50fu,
-        0x2802b89eu, 0x5f058808u, 0xc60cd9b2u, 0xb10be924u, 0x2f6f7c87u, 0x58684c11u, 0xc1611dabu, 0xb6662d3du,
-        0x76dc4190u, 0x01db7106u, 0x98d220bcu, 0xefd5102au, 0x71b18589u, 0x06b6b51fu, 0x9fbfe4a5u, 0xe8b8d433u,
-        0x7807c9a2u, 0x0f00f934u, 0x9609a88eu, 0xe10e9818u, 0x7f6a0dbbu, 0x086d3d2du, 0x91646c97u, 0xe6635c01u,
-        0x6b6b51f4u, 0x1c6c6162u, 0x856530d8u, 0xf262004eu, 0x6c0695edu, 0x1b01a57bu, 0x8208f4c1u, 0xf50fc457u,
-        0x65b0d9c6u, 0x12b7e950u, 0x8bbeb8eau, 0xfcb9887cu, 0x62dd1ddfu, 0x15da2d49u, 0x8cd37cf3u, 0xfbd44c65u,
-        0x4db26158u, 0x3ab551ceu, 0xa3bc0074u, 0xd4bb30e2u, 0x4adfa541u, 0x3dd895d7u, 0xa4d1c46du, 0xd3d6f4fbu,
-        0x4369e96au, 0x346ed9fcu, 0xad678846u, 0xda60b8d0u, 0x44042d73u, 0x33031de5u, 0xaa0a4c5fu, 0xdd0d7cc9u,
-        0x5005713cu, 0x270241aau, 0xbe0b1010u, 0xc90c2086u, 0x5768b525u, 0x206f85b3u, 0xb966d409u, 0xce61e49fu,
-        0x5edef90eu, 0x29d9c998u, 0xb0d09822u, 0xc7d7a8b4u, 0x59b33d17u, 0x2eb40d81u, 0xb7bd5c3bu, 0xc0ba6cadu,
-        0xedb88320u, 0x9abfb3b6u, 0x03b6e20cu, 0x74b1d29au, 0xead54739u, 0x9dd277afu, 0x04db2615u, 0x73dc1683u,
-        0xe3630b12u, 0x94643b84u, 0x0d6d6a3eu, 0x7a6a5aa8u, 0xe40ecf0bu, 0x9309ff9du, 0x0a00ae27u, 0x7d079eb1u,
-        0xf00f9344u, 0x8708a3d2u, 0x1e01f268u, 0x6906c2feu, 0xf762575du, 0x806567cbu, 0x196c3671u, 0x6e6b06e7u,
-        0xfed41b76u, 0x89d32be0u, 0x10da7a5au, 0x67dd4accu, 0xf9b9df6fu, 0x8ebeeff9u, 0x17b7be43u, 0x60b08ed5u,
-        0xd6d6a3e8u, 0xa1d1937eu, 0x38d8c2c4u, 0x4fdff252u, 0xd1bb67f1u, 0xa6bc5767u, 0x3fb506ddu, 0x48b2364bu,
-        0xd80d2bdau, 0xaf0a1b4cu, 0x36034af6u, 0x41047a60u, 0xdf60efc3u, 0xa867df55u, 0x316e8eefu, 0x4669be79u,
-        0xcb61b38cu, 0xbc66831au, 0x256fd2a0u, 0x5268e236u, 0xcc0c7795u, 0xbb0b4703u, 0x220216b9u, 0x5505262fu,
-        0xc5ba3bbeu, 0xb2bd0b28u, 0x2bb45a92u, 0x5cb36a04u, 0xc2d7ffa7u, 0xb5d0cf31u, 0x2cd99e8bu, 0x5bdeae1du,
-        0x9b64c2b0u, 0xec63f226u, 0x756aa39cu, 0x026d930au, 0x9c0906a9u, 0xeb0e363fu, 0x72076785u, 0x05005713u,
-        0x95bf4a82u, 0xe2b87a14u, 0x7bb12baeu, 0x0cb61b38u, 0x92d28e9bu, 0xe5d5be0du, 0x7cdcefb7u, 0x0bdbdf21u,
-        0x86d3d2d4u, 0xf1d4e242u, 0x68ddb3f8u, 0x1fda836eu, 0x81be16cdu, 0xf6b9265bu, 0x6fb077e1u, 0x18b74777u,
-        0x88085ae6u, 0xff0f6a70u, 0x66063bcau, 0x11010b5cu, 0x8f659effu, 0xf862ae69u, 0x616bffd3u, 0x166ccf45u,
-        0xa00ae278u, 0xd70dd2eeu, 0x4e048354u, 0x3903b3c2u, 0xa7672661u, 0xd06016f7u, 0x4969474du, 0x3e6e77dbu,
-        0xaed16a4au, 0xd9d65adcu, 0x40df0b66u, 0x37d83bf0u, 0xa9bcae53u, 0xdebb9ec5u, 0x47b2cf7fu, 0x30b5ffe9u,
-        0xbdbdf21cu, 0xcabac28au, 0x53b39330u, 0x24b4a3a6u, 0xbad03605u, 0xcdd70693u, 0x54de5729u, 0x23d967bfu,
-        0xb3667a2eu, 0xc4614ab8u, 0x5d681b02u, 0x2a6f2b94u, 0xb40bbe37u, 0xc30c8ea1u, 0x5a05df1bu, 0x2d02ef8du
-    };
-    crc = ~crc;
-    for (size_t i = 0; i < n; ++i) crc = k_tab[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
-    return ~crc;
+    return (uint32_t)cmn_as_crc32_tab((int64_t)crc, p, (int64_t)n, rt_crc32_table_bytes(), (int64_t)sizeof(g_rt_crc32_tab));
+}
+
+/* Shared 8-bit RGB PNG encoder (zlib stored DEFLATE blocks, table-driven IEEE CRC32). */
+static inline uint8_t *rt_png_encode_rgb(const uint8_t *rgb, uint32_t w, uint32_t h, size_t *out_len) {
+    if (!rgb || !out_len || w == 0u || h == 0u) return NULL;
+    uint8_t meta[24];
+    int64_t tot = cmn_as_png_size((int64_t)w, (int64_t)h, meta, (int64_t)sizeof(meta));
+    if (tot <= 0) return NULL;
+    uint8_t *png = (uint8_t *)malloc((size_t)tot);
+    if (!png) return NULL;
+    uint8_t cfg[16 + 1024];
+    uint64_t w64 = w, h64 = h;
+    memcpy(cfg, &w64, 8);
+    memcpy(cfg + 8, &h64, 8);
+    memcpy(cfg + 16, rt_crc32_table_bytes(), 1024);
+    int64_t rgb_n = (int64_t)((uint64_t)h * (uint64_t)w * 3u);
+    int64_t written = cmn_as_png_encode(rgb, rgb_n, png, tot, cfg, (int64_t)sizeof(cfg));
+    if (written != tot) { free(png); return NULL; }
+    *out_len = (size_t)written;
+    return png;
 }
 
 /* Releases pure-host per-session scratch allocations (safe under stuck capture and post-fork). */
@@ -1825,38 +1863,13 @@ static inline void rt_session_ext_states_free_host(RtState *st) {
 /* Finds (or allocates when create=true) the lazy embedding history tracker for hist_h. */
 static inline RtEmbHistSlot *rt_emb_hist_find(RtState *st, uint64_t hist_h, bool create) {
     if (!st || !hist_h) return NULL;
-    RtEmbHistSlot *empty = NULL;
-    for (int i = 0; i < RT_MAX_EMB_HIST; ++i) {
-        RtEmbHistSlot *e = &st->emb_hist[i];
-        if (e->in_use && e->hist_handle == hist_h) return e;
-        if (!e->in_use && !empty) empty = e;
-    }
-    if (!create || !empty) return NULL;
-    empty->in_use = true;
-    empty->hist_handle = hist_h;
-    empty->tstate_handle = 0;
-    empty->max_hist = 0;
-    empty->rel_steps = 0;
-    return empty;
+    int64_t idx = cmn_as_emb_hist_find((uint8_t *)st->emb_hist, (int64_t)sizeof(st->emb_hist), (int64_t)hist_h, create ? 1 : 0);
+    return idx >= 0 ? &st->emb_hist[idx] : NULL;
 }
 
 /* Resets (or removes on handle free) any lazy embedding history tracker referencing handle h. */
 static inline void rt_emb_hist_reset_handle(RtState *st, uint64_t h, bool remove) {
-    if (!st || !h) return;
-    for (int i = 0; i < RT_MAX_EMB_HIST; ++i) {
-        RtEmbHistSlot *e = &st->emb_hist[i];
-        if (!e->in_use) continue;
-        if (e->hist_handle != h && e->tstate_handle != h) continue;
-        if (remove) {
-            e->in_use = false;
-            e->hist_handle = 0;
-            e->tstate_handle = 0;
-            e->max_hist = 0;
-            e->rel_steps = 0;
-        } else {
-            e->rel_steps = 0;
-        }
-    }
+    if (st && h) (void)cmn_as_emb_hist_reset((uint8_t *)st->emb_hist, (int64_t)sizeof(st->emb_hist), (int64_t)h, remove ? 1 : 0);
 }
 
 /* CR5-W1: how many freed device blocks cu_pool may park right now (see RT_POOL_EAGER_MAX). */
@@ -1864,44 +1877,19 @@ static inline int rt_cu_pool_limit(const RtState *st) {
     return st->plan_pool_limit > 0 ? st->plan_pool_limit : RT_POOL_EAGER_MAX;
 }
 
-static inline size_t rt_dtype_size(RtDtype dt) {
-    switch (dt) {
-        case DT_F32: case DT_I32: case DT_U32: return 4;
-        case DT_F64: case DT_I64: case DT_U64: return 8;
-        case DT_F16: case DT_BF16: return 2;
-        case DT_BOOL: case DT_U8: return 1;
-        default: return 0;
-    }
-}
+static inline size_t rt_dtype_size(RtDtype dt) { return (size_t)cmn_as_dtype_size((int64_t)dt); }
 
 static inline const char *rt_dtype_name(RtDtype dt) {
-    switch (dt) {
-        case DT_F32: return "f32";
-        case DT_F64: return "f64";
-        case DT_I32: return "i32";
-        case DT_U32: return "u32";
-        case DT_I64: return "i64";
-        case DT_U64: return "u64";
-        case DT_BOOL: return "bool";
-        case DT_F16: return "f16";
-        case DT_BF16: return "bf16";
-        case DT_U8: return "u8";
-        default: return "unknown";
-    }
+    static const char *const nm[10] = {"f32","f64","i32","u32","i64","u64","bool","f16","bf16","u8"};
+    return ((unsigned)dt < 10u) ? nm[dt] : "unknown";
 }
 
 static inline bool rt_parse_dtype(const char *s, RtDtype *out) {
-    if (strcmp(s, "f32") == 0) { *out = DT_F32; return true; }
-    if (strcmp(s, "f64") == 0) { *out = DT_F64; return true; }
-    if (strcmp(s, "i32") == 0) { *out = DT_I32; return true; }
-    if (strcmp(s, "u32") == 0) { *out = DT_U32; return true; }
-    if (strcmp(s, "i64") == 0) { *out = DT_I64; return true; }
-    if (strcmp(s, "u64") == 0) { *out = DT_U64; return true; }
-    if (strcmp(s, "bool") == 0) { *out = DT_BOOL; return true; }
-    if (strcmp(s, "f16") == 0) { *out = DT_F16; return true; }
-    if (strcmp(s, "bf16") == 0) { *out = DT_BF16; return true; }
-    if (strcmp(s, "u8") == 0) { *out = DT_U8; return true; }
-    return false;
+    if (!s) return false;
+    int64_t r = cmn_as_parse_dtype((const uint8_t *)s, (int64_t)strlen(s));
+    if (r < 0) return false;
+    *out = (RtDtype)r;
+    return true;
 }
 
 /* Hook registered by rt_nccl_p2p.h when per-PG NCCL comm streams are active; NULL in standalone
@@ -2034,11 +2022,8 @@ static inline CUresult rt_cuda_sync_quiesced(RtState *st) {
 static inline void rt_cgraph_note_use(RtState *st, RtGraphUses *u) {
     if (!st || !u || !st->cu.is_capturing) return;
     int gid = st->cu.capturing_gid;
-    if (gid <= 0 || gid >= RT_MAX_CGRAPHS) return;
-    uint64_t seq = st->cgraphs[gid].cap_seq;
-    if (!seq) return;
-    if (!u->first || seq < u->first) u->first = seq;
-    if (seq > u->last) u->last = seq;
+    if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].cap_seq) return;
+    (void)cmn_as_cgraph_note_use((uint8_t *)u, (int64_t)sizeof(*u), (int64_t)st->cgraphs[gid].cap_seq);
 }
 
 static inline bool rt_cgraph_uses_live(const RtState *st, RtGraphUses u) {
@@ -2113,40 +2098,23 @@ static inline uint64_t rt_fast_now_ns(void) {
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
-static inline uint64_t rt_advance_gen(uint64_t gen) {
-    gen = (gen + 1) & RT_HANDLE_GEN_MASK;
-    return gen == 0 ? 1 : gen;
-}
-
-static inline uint64_t rt_make_handle(int slot, uint64_t gen) {
-    return (gen << RT_HANDLE_SLOT_BITS) | (uint64_t)slot;
-}
-
-/* Reconstructs the live opaque handle for an RtSlot pointer belonging to st->slots. */
+static inline uint64_t rt_advance_gen(uint64_t gen) { return (uint64_t)cmn_as_advance_gen((int64_t)gen); }
+static inline uint64_t rt_make_handle(int slot, uint64_t gen) { return (uint64_t)cmn_as_make_handle((int64_t)slot, (int64_t)gen); }
 static inline uint64_t rt_slot_handle(const RtState *st, const RtSlot *s) {
     if (!st || !s) return 0;
     int64_t idx = (int64_t)(s - st->slots);
-    if (idx <= 0 || idx >= RT_MAX_SLOTS) return 0;
-    return rt_make_handle((int)idx, s->gen);
+    return (idx > 0 && idx < RT_MAX_SLOTS) ? rt_make_handle((int)idx, s->gen) : 0;
 }
-
-static inline int rt_handle_slot(uint64_t h) {
-    return (int)(h & (RT_MAX_SLOTS - 1));
-}
-
-static inline uint64_t rt_handle_gen(uint64_t h) {
-    return h >> RT_HANDLE_SLOT_BITS;
-}
+static inline int rt_handle_slot(uint64_t h) { return (int)cmn_as_handle_slot((int64_t)h); }
+static inline uint64_t rt_handle_gen(uint64_t h) { return (uint64_t)cmn_as_handle_gen((int64_t)h); }
 
 static inline RtSlot *rt_lookup_handle_peek(RtState *st, uint64_t h) {
     int slot = rt_handle_slot(h);
     uint64_t gen = rt_handle_gen(h);
     if (slot <= 0 || slot >= RT_MAX_SLOTS || gen == 0) return NULL;
     RtSlot *s = &st->slots[slot];
-    if (!s->in_use || s->gen != gen) return NULL;
-    return s;
+    return (s->in_use && s->gen == gen) ? s : NULL;
 }
-
 static inline RtSlot *rt_lookup_handle_raw(RtState *st, uint64_t h) {
     return rt_lookup_handle_peek(st, h);
 }
@@ -2163,433 +2131,85 @@ static inline RtSlot *rt_lookup_handle(RtState *st, uint64_t h) {
 
 /* Protocol integers are ASCII digits, without locale, separators, or a '+'. */
 static inline bool rt_parse_u64(const char *s, uint64_t *out) {
-    if (!s || *s < '0' || *s > '9') return false;
-    uint64_t v = 0;
-    do {
-        unsigned int d = (unsigned char)*s - (unsigned int)'0';
-        if (d > 9 || v > UINT64_MAX / 10u ||
-            (v == UINT64_MAX / 10u && d > UINT64_MAX % 10u)) return false;
-        v = v * 10u + d;
-    } while (*++s);
-    *out = v;
-    return true;
+    return s && *s && cmn_as_parse_u64((const uint8_t *)s, (int64_t)strlen(s), (uint8_t *)out, 8) == 1;
 }
-
-/* The negative limit admits one more magnitude; avoid negating INT64_MIN. */
 static inline bool rt_parse_i64(const char *s, int64_t *out) {
-    if (!s) return false;
-    bool neg = *s == '-';
-    uint64_t v;
-    if (!rt_parse_u64(s + neg, &v)) return false;
-    uint64_t limit = (uint64_t)INT64_MAX + (uint64_t)neg;
-    if (v > limit) return false;
-    *out = v > INT64_MAX ? INT64_MIN : (neg ? -(int64_t)v : (int64_t)v);
-    return true;
+    return s && *s && cmn_as_parse_i64((const uint8_t *)s, (int64_t)strlen(s), (uint8_t *)out, 8) == 1;
 }
-
 static inline bool rt_parse_int(const char *s, int *out) {
-    int64_t n;
+    int64_t n = 0;
     if (!rt_parse_i64(s, &n) || n < INT_MIN || n > INT_MAX) return false;
     *out = (int)n;
     return true;
 }
-
 static inline bool rt_parse_f64_str(const char *s, double *out) {
     if (!s || !s[0] || isspace((unsigned char)s[0])) return false;
-    char *end = NULL;
-    errno = 0;
+    char *end = NULL; errno = 0;
     double v = strtod(s, &end);
     if (!end || *end != '\0' || !isfinite(v)) return false;
     *out = v;
     return true;
 }
-
-/* Emits a decimal u64 without a trailing NUL; the caller provides at least 20 bytes. */
-static inline size_t rt_fmt_u64(char *dst, uint64_t v) {
-    char tmp[20];
-    size_t n = 0;
-    do {
-        tmp[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    } while (v != 0u);
-    for (size_t i = 0; i < n; ++i) dst[i] = tmp[n - 1u - i];
-    return n;
-}
-
+static inline size_t rt_fmt_u64(char *dst, uint64_t v) { return (size_t)cmn_as_fmt_u64((uint8_t *)dst, 20, (int64_t)v); }
 static inline bool rt_parse_hex_u64(const char *s, uint64_t *out) {
-    if (!s || !s[0]) return false;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
-    if (!s[0]) return false;
-    for (const char *p = s; *p; ++p) {
-        if (!isxdigit((unsigned char)*p)) return false;
-    }
-    errno = 0;
-    char *end = NULL;
-    unsigned long long v = strtoull(s, &end, 16);
-    if (errno != 0 || !end || *end != '\0') return false;
-    *out = (uint64_t)v;
-    return true;
+    return s && *s && cmn_as_parse_hex_u64((const uint8_t *)s, (int64_t)strlen(s), (uint8_t *)out, 8) == 1;
 }
 
 /* Exact IEEE-754 binary16 (FP16) and bfloat16 (BF16) bit conversions */
 static inline float rt_f16_to_f32(uint16_t h) {
-    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
-    uint32_t exp = ((uint32_t)h >> 10) & 0x1fu;
-    uint32_t mant = (uint32_t)h & 0x03ffu;
-    uint32_t u;
-    if (exp == 0x1fu) {
-        if (mant == 0u) {
-            u = sign | 0x7f800000u;
-        } else {
-            u = sign | 0x7fc00000u | (mant << 13);
-        }
-    } else if (exp == 0u) {
-        if (mant == 0u) {
-            u = sign;
-        } else {
-            uint32_t f32_exp = 113u; /* 127 - 14 */
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1;
-                f32_exp--;
-            }
-            mant &= 0x03ffu;
-            u = sign | (f32_exp << 23) | (mant << 13);
-        }
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out;
-    memcpy(&out, &u, sizeof(out));
-    return out;
+    uint32_t u = (uint32_t)cmn_as_f16_to_f32_bits((int64_t)h);
+    float out; memcpy(&out, &u, sizeof(out)); return out;
 }
-
-static inline uint16_t rt_f32_to_f16(float f) {
-    uint32_t u;
-    memcpy(&u, &f, sizeof(u));
-    uint16_t sign16 = (uint16_t)((u >> 16) & 0x8000u);
-    uint32_t exp32 = (u >> 23) & 0xffu;
-    uint32_t mant23 = u & 0x7fffffu;
-    if (exp32 == 0xffu) {
-        if (mant23 == 0u) {
-            return (uint16_t)(sign16 | 0x7c00u);
-        }
-        return (uint16_t)(sign16 | 0x7e00u | (uint16_t)(mant23 >> 13));
-    }
-    if (exp32 == 0u) {
-        return sign16;
-    }
-    int32_t e = (int32_t)exp32 - 127;
-    if (e > 15) {
-        return (uint16_t)(sign16 | 0x7c00u);
-    }
-    if (e < -25) {
-        return sign16;
-    }
-    uint32_t sig24 = 0x00800000u | mant23;
-    if (e >= -14) {
-        uint32_t q = sig24 >> 13;
-        uint32_t rem = sig24 & 0x1fffu;
-        if (rem > 0x1000u || (rem == 0x1000u && (q & 1u) != 0u)) {
-            q++;
-        }
-        if (q == 2048u) {
-            e++;
-            if (e > 15) {
-                return (uint16_t)(sign16 | 0x7c00u);
-            }
-            return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10));
-        }
-        return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10) | (uint16_t)(q & 0x03ffu));
-    } else {
-        uint32_t shift = (uint32_t)(-1 - e); /* 14..24 */
-        uint32_t q = sig24 >> shift;
-        uint32_t half = 1u << (shift - 1u);
-        uint32_t rem = sig24 & ((1u << shift) - 1u);
-        if (rem > half || (rem == half && (q & 1u) != 0u)) {
-            q++;
-        }
-        return (uint16_t)(sign16 | (uint16_t)q);
-    }
-}
-
-static inline uint16_t rt_f64_to_f16(double d) {
-    uint64_t u;
-    memcpy(&u, &d, sizeof(u));
-    uint16_t sign16 = (uint16_t)((u >> 48) & 0x8000u);
-    uint32_t exp64 = (uint32_t)((u >> 52) & 0x7ffu);
-    uint64_t mant52 = u & 0x000fffffffffffffull;
-    if (exp64 == 0x7ffu) {
-        if (mant52 == 0ull) {
-            return (uint16_t)(sign16 | 0x7c00u);
-        }
-        return (uint16_t)(sign16 | 0x7e00u | (uint16_t)(mant52 >> 42));
-    }
-    if (exp64 == 0u) {
-        return sign16;
-    }
-    int32_t e = (int32_t)exp64 - 1023;
-    if (e > 15) {
-        return (uint16_t)(sign16 | 0x7c00u);
-    }
-    if (e < -25) {
-        return sign16;
-    }
-    uint64_t sig53 = 0x0010000000000000ull | mant52;
-    if (e >= -14) {
-        uint64_t q = sig53 >> 42;
-        uint64_t half = 1ull << 41;
-        uint64_t rem = sig53 & ((1ull << 42) - 1ull);
-        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
-            q++;
-        }
-        if (q == 2048ull) {
-            e++;
-            if (e > 15) {
-                return (uint16_t)(sign16 | 0x7c00u);
-            }
-            return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10));
-        }
-        return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10) | (uint16_t)(q & 0x03ffu));
-    } else {
-        uint32_t shift = (uint32_t)(28 - e); /* 43..53 */
-        uint64_t q = sig53 >> shift;
-        uint64_t half = 1ull << (shift - 1u);
-        uint64_t rem = sig53 & ((1ull << shift) - 1ull);
-        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
-            q++;
-        }
-        return (uint16_t)(sign16 | (uint16_t)q);
-    }
-}
-
-static inline float rt_bf16_to_f32(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float out;
-    memcpy(&out, &u, sizeof(out));
-    return out;
-}
-
-static inline uint16_t rt_f32_to_bf16(float f) {
-    uint32_t u;
-    memcpy(&u, &f, sizeof(u));
-    if ((u & 0x7fffffffu) > 0x7f800000u) {
-        return (uint16_t)((u >> 16) | 0x0040u);
-    }
-    uint32_t lsb = (u >> 16) & 1u;
-    uint32_t rounding_bias = 0x7fffu + lsb;
-    return (uint16_t)((u + rounding_bias) >> 16);
-}
-
-static inline uint16_t rt_f64_to_bf16(double d) {
-    uint64_t u;
-    memcpy(&u, &d, sizeof(u));
-    uint16_t sign16 = (uint16_t)((u >> 48) & 0x8000u);
-    uint32_t exp64 = (uint32_t)((u >> 52) & 0x7ffu);
-    uint64_t mant52 = u & 0x000fffffffffffffull;
-    if (exp64 == 0x7ffu) {
-        if (mant52 == 0ull) {
-            return (uint16_t)(sign16 | 0x7f80u);
-        }
-        return (uint16_t)(sign16 | 0x7fc0u | (uint16_t)(mant52 >> 45));
-    }
-    if (exp64 == 0u) {
-        return sign16;
-    }
-    int32_t e = (int32_t)exp64 - 1023;
-    if (e > 127) {
-        return (uint16_t)(sign16 | 0x7f80u);
-    }
-    if (e < -134) {
-        return sign16;
-    }
-    uint64_t sig53 = 0x0010000000000000ull | mant52;
-    if (e >= -126) {
-        uint64_t q = sig53 >> 45;
-        uint64_t half = 1ull << 44;
-        uint64_t rem = sig53 & ((1ull << 45) - 1ull);
-        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
-            q++;
-        }
-        if (q == 256ull) {
-            e++;
-            if (e > 127) {
-                return (uint16_t)(sign16 | 0x7f80u);
-            }
-            return (uint16_t)(sign16 | ((uint16_t)(e + 127) << 7));
-        }
-        return (uint16_t)(sign16 | ((uint16_t)(e + 127) << 7) | (uint16_t)(q & 0x007fu));
-    } else {
-        uint32_t shift = (uint32_t)(-81 - e); /* 46..53 */
-        uint64_t q = sig53 >> shift;
-        uint64_t half = 1ull << (shift - 1u);
-        uint64_t rem = sig53 & ((1ull << shift) - 1ull);
-        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
-            q++;
-        }
-        return (uint16_t)(sign16 | (uint16_t)q);
-    }
-}
+static inline uint16_t rt_f32_to_f16(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)cmn_as_f32_to_f16_bits((int64_t)u); }
+static inline uint16_t rt_f64_to_f16(double d) { uint64_t u; memcpy(&u, &d, 8); return (uint16_t)cmn_as_f64_to_f16_bits((int64_t)u); }
+static inline float rt_bf16_to_f32(uint16_t b) { uint32_t u = (uint32_t)b << 16; float out; memcpy(&out, &u, 4); return out; }
+static inline uint16_t rt_f32_to_bf16(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)cmn_as_f32_to_bf16_bits((int64_t)u); }
+static inline uint16_t rt_f64_to_bf16(double d) { uint64_t u; memcpy(&u, &d, 8); return (uint16_t)cmn_as_f64_to_bf16_bits((int64_t)u); }
 
 static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *arg) {
     memset(&arg->val, 0, sizeof(arg->val));
-    arg->kind = 0;
-    arg->dtype = (int32_t)dt;
+    arg->kind = 0; arg->dtype = (int32_t)dt;
     if (!tok || tok[0] == '\0' || isspace((unsigned char)tok[0])) return false;
+    uint64_t raw = 0;
+    int64_t r = cmn_as_parse_scalar_int((int64_t)dt, (const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)&raw, 8);
+    if (r == 0) return false;
+    if (r == 1) {
+        if (dt == DT_F32) { uint32_t u = (uint32_t)raw; memcpy(&arg->val.f32, &u, 4); }
+        else if (dt == DT_F64) memcpy(&arg->val.f64, &raw, 8);
+        else if (dt == DT_F16 || dt == DT_BF16) arg->val.u16 = (uint16_t)raw;
+        else if (dt == DT_I32) arg->val.i32 = (int32_t)(int64_t)raw;
+        else if (dt == DT_U32) arg->val.u32 = (uint32_t)raw;
+        else if (dt == DT_I64) arg->val.i64 = (int64_t)raw;
+        else if (dt == DT_U64) arg->val.u64 = raw;
+        else arg->val.b = (uint8_t)raw;
+        return true;
+    }
+    char *end = NULL; errno = 0;
     if (dt == DT_F32) {
-        uint64_t bits = 0;
-        if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') &&
-            strlen(tok) == 10 && rt_parse_hex_u64(tok, &bits)) {
-            uint32_t u = (uint32_t)bits;
-            memcpy(&arg->val.f32, &u, 4);
-            return true;
-        }
-        char *end = NULL;
-        errno = 0;
         float fv = strtof(tok, &end);
         if (!end || *end != '\0' || (errno == ERANGE && (fv == 0.0f || isinf(fv))) || (errno != 0 && errno != ERANGE)) return false;
-        arg->val.f32 = fv;
-        return true;
-    } else if (dt == DT_F64) {
-        uint64_t bits = 0;
-        if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') &&
-            strlen(tok) == 18 && rt_parse_hex_u64(tok, &bits)) {
-            memcpy(&arg->val.f64, &bits, 8);
-            return true;
-        }
-        char *end = NULL;
-        errno = 0;
-        double dv = strtod(tok, &end);
-        if (!end || *end != '\0' || (errno == ERANGE && (dv == 0.0 || isinf(dv))) || (errno != 0 && errno != ERANGE)) return false;
-        arg->val.f64 = dv;
-        return true;
-    } else if (dt == DT_F16 || dt == DT_BF16) {
-        uint64_t bits = 0;
-        if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') &&
-            strlen(tok) == 6 && rt_parse_hex_u64(tok, &bits)) {
-            arg->val.u16 = (uint16_t)bits;
-            return true;
-        }
-        char *end = NULL;
-        errno = 0;
-        double dv = strtod(tok, &end);
-        if (!end || *end != '\0' || (errno == ERANGE && (dv == 0.0 || isinf(dv))) || (errno != 0 && errno != ERANGE)) return false;
-        arg->val.u16 = (dt == DT_F16) ? rt_f64_to_f16(dv) : rt_f64_to_bf16(dv);
-        return true;
-    } else if (dt == DT_I32) {
-        int64_t iv = 0;
-        if (!rt_parse_i64(tok, &iv) || iv < INT32_MIN || iv > INT32_MAX) return false;
-        arg->val.i32 = (int32_t)iv;
-        return true;
-    } else if (dt == DT_U32) {
-        uint64_t uv = 0;
-        if (!rt_parse_u64(tok, &uv) || uv > UINT32_MAX) return false;
-        arg->val.u32 = (uint32_t)uv;
-        return true;
-    } else if (dt == DT_I64) {
-        int64_t iv = 0;
-        if (!rt_parse_i64(tok, &iv)) return false;
-        arg->val.i64 = iv;
-        return true;
-    } else if (dt == DT_U64) {
-        uint64_t uv = 0;
-        if (!rt_parse_u64(tok, &uv)) return false;
-        arg->val.u64 = uv;
-        return true;
-    } else if (dt == DT_BOOL) {
-        int64_t iv = 0;
-        if (!rt_parse_i64(tok, &iv)) return false;
-        arg->val.b = (uint8_t)(iv != 0 ? 1 : 0);
-        return true;
-    } else if (dt == DT_U8) {
-        int64_t iv = 0;
-        if (!rt_parse_i64(tok, &iv) || iv < 0 || iv > 255) return false;
-        arg->val.b = (uint8_t)iv;
-        return true;
+        arg->val.f32 = fv; return true;
     }
-    return false;
+    double dv = strtod(tok, &end);
+    if (!end || *end != '\0' || (errno == ERANGE && (dv == 0.0 || isinf(dv))) || (errno != 0 && errno != ERANGE)) return false;
+    if (dt == DT_F64) arg->val.f64 = dv;
+    else arg->val.u16 = (dt == DT_F16) ? rt_f64_to_f16(dv) : rt_f64_to_bf16(dv);
+    return true;
 }
 
-/* Minimal SHA-256 for compiled kernel cache verification */
-typedef struct {
-    uint32_t h[8];
-    uint64_t len;
-    uint8_t buf[64];
-    size_t pos;
-} RtSha256;
+/* Minimal SHA-256 for compiled kernel cache verification (pinned to CmnSha256). */
+typedef struct { uint32_t h[8]; uint64_t len; uint8_t buf[64]; size_t pos; } RtSha256;
+_Static_assert(sizeof(RtSha256) == 112 && offsetof(RtSha256, h) == 0 && offsetof(RtSha256, len) == 32 &&
+               offsetof(RtSha256, buf) == 40 && offsetof(RtSha256, pos) == 104, "RtSha256 layout must match CmnSha256");
 
-static inline uint32_t rt_rotr32(uint32_t x, unsigned n) {
-    return (x >> n) | (x << (32u - n));
-}
-
-static void rt_sha256_block(RtSha256 *c, const uint8_t b[64]) {
-    static const uint32_t K[64] = {
-        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-    };
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i) {
-        w[i] = ((uint32_t)b[i*4] << 24) | ((uint32_t)b[i*4+1] << 16) |
-               ((uint32_t)b[i*4+2] << 8) | (uint32_t)b[i*4+3];
-    }
-    for (int i = 16; i < 64; ++i) {
-        uint32_t s0 = rt_rotr32(w[i-15], 7) ^ rt_rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
-        uint32_t s1 = rt_rotr32(w[i-2], 17) ^ rt_rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
-        w[i] = w[i-16] + s0 + w[i-7] + s1;
-    }
-    uint32_t a=c->h[0],bb=c->h[1],cc=c->h[2],d=c->h[3],e=c->h[4],f=c->h[5],g=c->h[6],hh=c->h[7];
-    for (int i = 0; i < 64; ++i) {
-        uint32_t S1 = rt_rotr32(e, 6) ^ rt_rotr32(e, 11) ^ rt_rotr32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = hh + S1 + ch + K[i] + w[i];
-        uint32_t S0 = rt_rotr32(a, 2) ^ rt_rotr32(a, 13) ^ rt_rotr32(a, 22);
-        uint32_t maj = (a & bb) ^ (a & cc) ^ (bb & cc);
-        uint32_t t2 = S0 + maj;
-        hh=g; g=f; f=e; e=d+t1; d=cc; cc=bb; bb=a; a=t1+t2;
-    }
-    c->h[0]+=a; c->h[1]+=bb; c->h[2]+=cc; c->h[3]+=d;
-    c->h[4]+=e; c->h[5]+=f; c->h[6]+=g; c->h[7]+=hh;
-}
-
-static inline void rt_sha256_init(RtSha256 *c) {
-    c->h[0]=0x6a09e667u; c->h[1]=0xbb67ae85u; c->h[2]=0x3c6ef372u; c->h[3]=0xa54ff53au;
-    c->h[4]=0x510e527fu; c->h[5]=0x9b05688cu; c->h[6]=0x1f83d9abu; c->h[7]=0x5be0cd19u;
-    c->len = 0; c->pos = 0;
-}
-
+static inline void rt_sha256_init(RtSha256 *c) { (void)cmn_as_sha256_init((uint8_t *)c, (int64_t)sizeof(*c)); }
 static inline void rt_sha256_update(RtSha256 *c, const void *data, size_t n) {
-    const uint8_t *p = (const uint8_t *)data;
-    c->len += (uint64_t)n;
-    while (n > 0) {
-        size_t take = 64 - c->pos;
-        if (take > n) take = n;
-        memcpy(c->buf + c->pos, p, take);
-        c->pos += take; p += take; n -= take;
-        if (c->pos == 64) { rt_sha256_block(c, c->buf); c->pos = 0; }
-    }
+    uint32_t w[64];
+    (void)cmn_as_sha256_update((uint8_t *)c, (int64_t)sizeof(*c), (const uint8_t *)data, (int64_t)n, (uint8_t *)w, 256);
 }
-
 static inline void rt_sha256_hex(RtSha256 *c, char out[65]) {
-    uint64_t bits = c->len * 8ULL;
-    uint8_t pad = 0x80;
-    rt_sha256_update(c, &pad, 1);
-    uint8_t zero = 0;
-    while (c->pos != 56) rt_sha256_update(c, &zero, 1);
-    uint8_t lenb[8];
-    for (int i = 0; i < 8; ++i) lenb[i] = (uint8_t)(bits >> (56 - 8*i));
-    rt_sha256_update(c, lenb, 8);
-    static const char HEX[] = "0123456789abcdef";
-    for (int i = 0; i < 8; ++i) {
-        for (int j = 7; j >= 0; --j) {
-            out[i*8 + (7-j)] = HEX[(c->h[i] >> (j*4)) & 0xFu];
-        }
-    }
-    out[64] = '\0';
+    uint32_t w[64];
+    (void)cmn_as_sha256_hex((uint8_t *)c, (int64_t)sizeof(*c), (uint8_t *)out, 65, (uint8_t *)w, 256);
 }
 
 /* Forward declarations for pool helpers defined later in this header. The cross-module
@@ -2646,48 +2266,34 @@ static int rt_pool_limit_cgroup(const char *root, const char *member, bool v2, i
         bool found = v2 ? rt_pool_read_quota(dir, "cpu.max", &quota, &period) :
             (rt_pool_read_quota(dir, "cpu.cfs_quota_us", &quota, NULL) &&
              rt_pool_read_quota(dir, "cpu.cfs_period_us", &period, NULL));
-        if (found && quota && period) {
-            uint64_t cpus = quota / period; /* Don't spill onto an extra full worker. */
-            if (cpus < (uint64_t)n) n = cpus ? (int)cpus : 1;
-        }
+        if (found && quota && period) n = (int)cmn_as_cgroup_limit((int64_t)quota, (int64_t)period, (int64_t)n);
         if (n <= 1 || dir[rootlen] == '\0') break;
         *strrchr(dir + rootlen, '/') = '\0';
     }
     return n;
 }
 
-static bool rt_pool_has_cpu_controller(const char *s) {
-    const char *end;
-    do {
-        end = strchr(s, ',');
-        size_t len = end ? (size_t)(end - s) : strlen(s);
-        if (len == 3 && memcmp(s, "cpu", 3) == 0) return true;
-        if (end) s = end + 1;
-    } while (end);
-    return false;
+static inline bool rt_pool_has_cpu_controller(const char *s) {
+    return s && cmn_as_has_cpu_ctrl((const uint8_t *)s, (int64_t)strlen(s)) != 0;
 }
 
 static int rt_pool_cpu_budget(RtPool *p) {
     if (p->cpu_budget) return p->cpu_budget;
     long allowed = rt_pool_affinity_count();
     int n = allowed < 1 ? 1 : (allowed > RT_POOL_MAX_THREADS ? RT_POOL_MAX_THREADS : (int)allowed);
-    /* The root also covers cgroup namespaces with a delegated mount root. */
     n = rt_pool_limit_cgroup("/sys/fs/cgroup", "", true, n);
     FILE *groups = n > 1 ? fopen("/proc/self/cgroup", "r") : NULL;
     if (groups) {
         char line[PATH_MAX + 128];
         while (n > 1 && fgets(line, sizeof(line), groups)) {
-            char *controllers = strchr(line, ':');
-            char *member = controllers ? strchr(++controllers, ':') : NULL;
-            char *nl = member ? strchr(member, '\n') : NULL;
-            if (!nl) continue;
-            *nl = '\0';
-            *member++ = '\0';
-            if (*member != '/' || strstr(member, "/../") ||
-                strcmp(strrchr(member, '/'), "/..") == 0) continue;
-            if (!*controllers) {
+            uint64_t ml[2] = {0, 0};
+            int64_t kind = cmn_as_cgroup_parse_line((const uint8_t *)line, (int64_t)strlen(line), (uint8_t *)ml, 16);
+            if (kind == 0) continue;
+            line[ml[0] + ml[1]] = '\0';
+            const char *member = line + ml[0];
+            if (kind == 1) {
                 n = rt_pool_limit_cgroup("/sys/fs/cgroup", member, true, n);
-            } else if (rt_pool_has_cpu_controller(controllers)) {
+            } else {
                 n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu", member, false, n);
                 n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpu,cpuacct", member, false, n);
                 n = rt_pool_limit_cgroup("/sys/fs/cgroup/cpuacct,cpu", member, false, n);
@@ -2755,6 +2361,7 @@ void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
 #define RT_POOL_TSAN_DEFAULT_SPIN_US 20u
 #define RT_POOL_MAX_SPIN_US 1000000u
 #define RT_POOL_MAX_SPIN_ITERS 2000000u
+_Static_assert(RT_POOL_MAX_SPIN_ITERS == 2000000u, "RT_POOL_MAX_SPIN_ITERS must match rt_common_leaves.aln");
 #define RT_POOL_MAIN_YIELD_ITERS 8
 #define RT_POOL_TAG_SHUTDOWN 0xFFu
 #define RT_POOL_GEN_MAX (UINT64_MAX >> 8)
@@ -2895,18 +2502,7 @@ static int rt_pool_calibrate_spin_iters(uint64_t spin_us) {
         if (dt > 0 && dt < best_ns) best_ns = dt;
     }
 
-    uint64_t iter_ns = 32u;
-    if (best_ns > 0 && best_ns < INT64_MAX) {
-        uint64_t measured = (uint64_t)best_ns / 128u;
-        if (measured < 2u) measured = 2u;
-        if (measured > 10000u) measured = 10000u;
-        iter_ns = measured;
-    }
-    uint64_t target_ns = spin_us * 1000u;
-    uint64_t iters = (target_ns + iter_ns - 1u) / iter_ns;
-    if (iters < 1u) iters = 1u;
-    if (iters > RT_POOL_MAX_SPIN_ITERS) iters = RT_POOL_MAX_SPIN_ITERS;
-    return (int)iters;
+    return (int)cmn_as_spin_iters(best_ns, (int64_t)spin_us);
 }
 
 static inline uint32_t rt_mxcsr_get(void) {
@@ -3063,12 +2659,10 @@ static inline uint32_t rt_pool_parked_snapshot(const RtPool *p) {
 static inline int rt_pool_gemv_workers(const RtPool *p, int cap, double work,
                                       double parked_macs_per_thread) {
     if (p->initialized && p->nthreads < cap) cap = p->nthreads;
-    if (cap <= 1 || work >= parked_macs_per_thread * cap) return cap;
-    uint32_t candidates = ((1u << (unsigned)cap) - 1u) & ~1u;
-    uint32_t parked = rt_pool_parked_snapshot(p) & candidates;
-    if (parked == 0u || ((parked | p->plan_entry_parked) & candidates) != candidates) return cap;
-    if (work < 2.0 * parked_macs_per_thread) return 1;
-    return (int)(work / parked_macs_per_thread);
+    if (cap <= 1 || !(parked_macs_per_thread > 0.0) || !(work < parked_macs_per_thread * cap)) return cap;
+    int64_t ratio = (work < 2.0 * parked_macs_per_thread) ? 1 : (int64_t)(work / parked_macs_per_thread);
+    int64_t pp = (int64_t)((uint64_t)rt_pool_parked_snapshot(p) | ((uint64_t)p->plan_entry_parked << 32));
+    return (int)cmn_as_pool_gemv_workers((int64_t)cap, pp, ratio);
 }
 
 RT_MAYBE_UNUSED static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) {

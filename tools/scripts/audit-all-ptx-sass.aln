@@ -339,7 +339,7 @@
                    "#include \"rt_cuda_topk_fast.h\"\n"
                    "#include \"rt_cuda_plan_ops.h\"\n"))
          (res (sh/exec-cmd (list cc-bin "-E" "-P" "-x" "c"
-                                 "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                 "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
                                  (cat "-I" td) (cat "-I" ext-ml-dir) "-")
                            src)))
     (if (not (fx= (at res 0) 0))
