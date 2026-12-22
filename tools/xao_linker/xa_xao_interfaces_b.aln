@@ -1171,19 +1171,17 @@
            (nms (if (fx> sl 0) (put msmap (sub nm 0 sl) (cons nm (map-get-or msmap (sub nm 0 sl) nil))) msmap)))
       (xal-xif-index-sigs (cdr sigs) idx (put smap nm (vec idx (at sg 1) (at sg 2))) nms))))
 
-;; Build the cross-module trigger, signature, and module-prefix maps across all loaded XIF1 interfaces.
-(def xal-xif-index-loop ((i i64) (n i64) (imap xal-IdxVecMap) (tmap (map str xal-IntList)) (smap xal-VecMap) (msmap (map str xal-StrList))) -> vec
-  (if (fx>= i n)
-    (vec tmap smap msmap)
-    (let* ((rec (get imap i))
-           (tm2 (xal-xif-index-trigs (at rec 0) i tmap))
-           (sm (xal-xif-index-sigs (at rec 2) i smap msmap)))
-      (xal-xif-index-loop (fx+ i 1) n imap tm2 (at sm 0) (at sm 1)))))
+;; Build the cross-module trigger, signature, and module-prefix maps across the loaded XIF1 interfaces at the ASCENDING
+;; unit indices `is` (every unit of a whole-program context, only the sparse closure of a canonical one).
+(def xal-xif-index-loop ((is xal-IntList) (imap xal-IdxVecMap) (tmap (map str xal-IntList)) (smap xal-VecMap) (msmap (map str xal-StrList))) -> vec
+  (if (null is) (vec tmap smap msmap)
+    (let* ((i (car is)) (rec (get imap i)) (tm2 (xal-xif-index-trigs (at rec 0) i tmap)) (sm (xal-xif-index-sigs (at rec 2) i smap msmap)))
+      (xal-xif-index-loop (cdr is) imap tm2 (at sm 0) (at sm 1)))))
 
 ;;; Interface context vec: 0:imap 1:trig-map 2:sig-map 3:module-prefix sig-name map 4:stdlib-override set 5:pins 6:t21-info
-(def xal-xif-context ((imap xal-IdxVecMap) (n i64) (ovr xal-StrSet)) -> vec
-  (let ((ix (xal-xif-index-loop 0 n imap (map) (map) (map))))
-    (vec imap (at ix 0) (at ix 1) (at ix 2) ovr nil (xal-t21a-build-info imap))))
+(def xal-xif-context ((imap xal-IdxVecMap) (n i64) (ovr xal-StrSet)) -> vec (xal-xif-context-idxs imap (xal-sc-range-list 0 n nil) ovr))
+(def xal-xif-context-idxs ((imap xal-IdxVecMap) (is xal-IntList) (ovr xal-StrSet)) -> vec
+  (let ((ix (xal-xif-index-loop is imap (map) (map) (map)))) (vec imap (at ix 0) (at ix 1) (at ix 2) ovr nil (xal-t21a-build-info imap))))
 
 ;; Lowercased user top-level definition names that shadow a stdlib export (`std` = gmap0 keys), so callers in
 ;; other units stop treating them as the read-only builtin borrows (`xif-ustd` items, U4).
