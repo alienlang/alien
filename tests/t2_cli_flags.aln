@@ -1547,8 +1547,8 @@
                (sh/exec-env env-base (list air-eval "--check-facts" "--file" airl "--call" "main") "")
                (vec 1 "" ""))))
     (run-emit-air-l-cases alien comp air-eval tdir env-base
-      (list "case_empty_symbol_air_roundtrip" "case_mixed_int" "opus4_r61_case_const_tag_fold"
-            "sol3_r19_arena_bigint_evac" "sol_r5_compspeed_flow" "opus4_r61_arena_gvn_car_reuse")
+      (list "lang/case_empty_symbol_air_roundtrip" "lang/case_mixed_int" "opus4/opus4_r61_case_const_tag_fold"
+            "sol/sol3_r19_arena_bigint_evac" "sol/sol_r5_compspeed_flow" "opus4/opus4_r61_arena_gvn_car_reuse")
       (chk (and (fx= (at ev 0) 0) (equal (s/rstrip-nl (at ev 1)) "(nil nil nil 1 nil (3.0 1.0))"))
            "alien-air-eval --check-facts evaluates emitted AIR-L for disjoint-kind and arena-check regress" f1))))
 
@@ -1568,7 +1568,7 @@
 ;; One `--emit-air-l` run (with `-O2` when `o2`): it must verify, and `alien-air-eval --check-facts` (every fact checked
 ;; at its definition) must print the case's expected line from the emitted AIR-L.
 (def- run-emit-air-l-case ((alien str) (comp str) (air-eval str) (tdir str) (env-base (list any)) (nm str) (src str) (want str) o2 (fail i64)) -> i64 (!io !fs !exec)
-  (let* ((airl (sh/path-join tdir (cat nm (if o2 ".o2" ".o1") ".l.air")))
+  (let* ((airl (sh/path-join tdir (cat (sh/basename nm) (if o2 ".o2" ".o1") ".l.air")))
          (argv (append (list alien "--compiler" comp) (if o2 (list "-O2") nil)
                  (list "--emit-air-l" "--file" src "--out" airl)))
          (em (sh/exec-env env-base argv ""))
