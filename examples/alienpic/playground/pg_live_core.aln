@@ -1,0 +1,281 @@
+;;; examples/alienpic/playground/pg_live_core.aln -- Pure-Alien Live Host packing,
+;;; RFC 7578 binary multipart builder, SVG analytics chart specs, and VM sync event synthesis.
+
+(module pg_live_core
+  (export pack-feed-item-event build-multipart-bytes
+          funnel-chart-spec ml-curve-spec
+          parse-effect4-cmd build-feed-sync-events)
+  (import sjson :as j)
+  (import str :as s)
+  (import pg_os_core :as osc)
+
+  ;; Clamp integer v into [lo, hi].
+  (def- clamp-i64 ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Simulate JS 32-bit signed bitwise truncation (v | 0).
+  (def- to-i32 ((v i64)) -> i64
+    (let ((u (fxand v 4294967295)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Construct UTF-8 middle dot (U+00B7 = C2 B7) from pure ASCII source.
+  (def- mdot () -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 194) 183)))
+
+  ;; Keep only [A-Za-z0-9_-] ASCII bytes for safe photo asset IDs.
+  (def- clean-photo-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 45))
+          (clean-photo-lp s (fx+ i 1) n (strbuf-push-byte! sb c))
+          (clean-photo-lp s (fx+ i 1) n sb)))))
+
+  ;; Strip quotes, backslashes, and ASCII control chars (0x00..0x1f) from author handle.
+  (def- clean-author-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (or (fx< c 32) (fx= c 34) (fx= c 92))
+          (clean-author-lp s (fx+ i 1) n sb)
+          (clean-author-lp s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+  ;; Strip NUL bytes (0x00) from caption text.
+  (def- clean-caption-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (fx= c 0)
+          (clean-caption-lp s (fx+ i 1) n sb)
+          (clean-caption-lp s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+  ;; Pack one AlienDB post into the 3-int + 1-str AM_EV_NATIVE_EVENT format expected by alienpic_live.aln.
+  (def pack-feed-item-event ((post (map str any))) -> (map str any)
+    (let* ((raw-ph (j/jget-str post "photo" "photo_0"))
+           (c-ph (osc/clamp-utf8 (clean-photo-lp raw-ph 0 (len raw-ph) (strbuf-new (len raw-ph))) 120))
+           (photo (if (fx> (len c-ph) 0) c-ph "photo_0"))
+           (raw-au (j/jget-str post "author" "@nova"))
+           (c-au (osc/clamp-utf8 (clean-author-lp raw-au 0 (len raw-au) (strbuf-new (len raw-au))) 120))
+           (author (if (fx> (len c-au) 0) c-au "@nova"))
+           (raw-cap (j/jget-str post "caption" ""))
+           (caption (osc/clamp-utf8 (clean-caption-lp raw-cap 0 (len raw-cap) (strbuf-new (len raw-cap))) 3500))
+           (plen (len photo))
+           (alen (len author))
+           (w32 (to-i32 (j/jget-int post "world_idx" 0)))
+           (w (fxmod (if (fx< w32 0) (fx- 0 w32) w32) 6))
+           (sv (let ((v (get-or post "saved" nil)))
+                 (if (or (eq v '__sjson_true) (and (integerp v) (not (= (int v) 0)))) 1 0)))
+           (cmts (clamp-i64 (to-i32 (j/jget-int post "comments" 0)) 0 63))
+           (pid (clamp-i64 (to-i32 (j/jget-int post "id" 0)) 0 2097151))
+           (a0 (fx+ 2000000 (fx+ (fx* plen 1000) alen)))
+           (a1 (fx+ (fx* pid 1024) (fx+ (fx* cmts 16) (fx+ (fx* sv 8) w))))
+           (a2 (clamp-i64 (to-i32 (j/jget-int post "likes" 0)) -2147483648 2147483647)))
+      (put (put (put (put (map) "a0" a0) "a1" a1) "a2" a2) "str" (cat photo author caption))))
+
+  ;; Pick the first candidate boundary not occurring in world, caption, or photo-bytes.
+  (def- pick-safe-boundary ((seeds (vec any)) (idx i64) (hay-txt str) (photo str) (fallback str)) -> str
+    (if (fx>= idx (len seeds))
+      fallback
+      (let ((bnd (cat "----AlienPic_" (str (at seeds idx)))))
+        (if (or (fx>= (string-find hay-txt bnd 0) 0)
+                (and (fx> (len photo) 0) (fx>= (string-find photo bnd 0) 0)))
+          (pick-safe-boundary seeds (fx+ idx 1) hay-txt photo fallback)
+          bnd))))
+
+  ;; Build exact binary RFC 7578 multipart/form-data payload; returns (cons content-type body-bytes).
+  (def build-multipart-bytes ((world str) (caption str) (photo str) (seeds (vec any)) (fallback str)) -> (pair str str)
+    (let* ((bnd (pick-safe-boundary seeds 0 (cat world "\n" caption) photo fallback))
+           (crlf "\r\n")
+           (p1 (cat "--" bnd crlf "Content-Disposition: form-data; name=\"world\"" crlf crlf world crlf))
+           (p2 (cat "--" bnd crlf "Content-Disposition: form-data; name=\"caption\"" crlf crlf caption crlf))
+           (p3 (if (fx> (len photo) 0)
+                 (cat "--" bnd crlf
+                      "Content-Disposition: form-data; name=\"photo\"; filename=\"upload.jpg\"" crlf
+                      "Content-Type: image/jpeg" crlf crlf)
+                 ""))
+           (tail (cat "--" bnd "--" crlf))
+           (cap (fx+ (len p1) (fx+ (len p2) (fx+ (len p3) (fx+ (len photo) (fx+ (len tail) 4))))))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new cap) p1) p2))
+           ((sb2 !strbuf) (if (fx> (len photo) 0)
+                            (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb p3) photo) crlf)
+                            sb))
+           (body (strbuf-to-str (strbuf-push-str! sb2 tail))))
+      (cons (cat "multipart/form-data; boundary=" bnd) body)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fixed-Decimal Formatting & Declarative SVG Chart Spec Builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Format arbitrary f64 (including negative, NaN, +/-Inf, and large magnitudes) to fixed 1..3 decimals without trapping.
+  (def- fmt-fixed ((v f64) (dp i64)) -> str
+    (if (not (f64= v v))
+      "NaN"
+      (let* ((neg (f64< v 0.0))
+             (av (if neg (f64- 0.0 v) v)))
+        (cond
+          ((not (f64= (f64- av av) 0.0)) (if neg "-Infinity" "Infinity"))
+          ((f64> av 1.0e14) (str v))
+          (t
+           (let* ((mul (cond ((fx= dp 1) 10) ((fx= dp 2) 100) (t 1000)))
+                  (sc (f64->int (f64+ (f64* av (f64 mul)) 0.5)))
+                  (whole (fx/ sc mul))
+                  (frac (fxmod sc mul))
+                  (sgn (if neg "-" ""))
+                  (fstr (cond
+                          ((fx= dp 1) (str frac))
+                          ((fx= dp 2) (if (fx< frac 10) (cat "0" (str frac)) (str frac)))
+                          (t (cond ((fx< frac 10) (cat "00" (str frac)))
+                                   ((fx< frac 100) (cat "0" (str frac)))
+                                   (t (str frac)))))))
+             (cat sgn (str whole) "." fstr)))))))
+
+  ;; Format f64 rounded to 1 decimal place safely.
+  (def- fmt-f1 ((v f64)) -> str (fmt-fixed v 1))
+
+  ;; Format f64 rounded to 2 decimal places safely.
+  (def- fmt-f2 ((v f64)) -> str (fmt-fixed v 2))
+
+  ;; Format f64 rounded to 3 decimal places safely.
+  (def- fmt-f3 ((v f64)) -> str (fmt-fixed v 3))
+
+  ;; Clamp f64 into [lo, hi], mapping NaN safely to lo.
+  (def- clamp-f64 ((v f64) (lo f64) (hi f64)) -> f64
+    (cond ((not (f64= v v)) lo) ((f64< v lo) lo) ((f64> v hi) hi) (t v)))
+
+  ;; Build one declarative SVG child element descriptor map.
+  (def- svg-el ((tag str) (attrs (map str any)) (text (? str))) -> (map str any)
+    (let ((m (put (put (map) "tag" tag) "attrs" attrs)))
+      (if (null text) m (put m "text" text))))
+
+  ;; Compute max exposures across funnel rows (minimum 1).
+  (def- max-exposures ((rows (vec any)) (i i64) (mx i64)) -> i64
+    (if (fx>= i (len rows))
+      mx
+      (let* ((r (at rows i))
+             (e (if (mapp r) (j/jget-int r "exposures" 0) 0)))
+        (max-exposures rows (fx+ i 1) (if (fx> e mx) e mx)))))
+
+  ;; Convert reversed element list to ordered JSON vector.
+  (def- rev-elems-lp ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (rev-elems-lp (cdr xs) (fx- i 1) (put v i (car xs)))))
+
+  ;; Append bar-chart SVG elements for funnel rows 0..min(6, len).
+  (def- funnel-rows-lp ((rows (vec any)) (idx i64) (lim i64) (max-exp f64) (acc (list any)) (cnt i64)) -> (vec any)
+    (if (fx>= idx lim)
+      (rev-elems-lp acc (fx- cnt 1) (vec-make cnt nil))
+      (let* ((row (at rows idx))
+             (world (j/jget-str row "world" ""))
+             (wlbl (osc/clamp-utf8 world 8))
+             (exp-n (j/jget-int row "exposures" 0))
+             (eng-n (j/jget-int row "engaged" 0))
+             (sav-n (j/jget-int row "saved" 0))
+             (y (fx+ 22 (fx* idx 21)))
+             (exp-w (let ((w (f64* (f64/ (f64 exp-n) max-exp) 190.0))) (if (f64< w 2.0) 2.0 w)))
+             (eng-w (let ((w (f64* (f64/ (f64 eng-n) max-exp) 190.0))) (if (f64< w 1.0) 1.0 w)))
+             (sav-w (let ((w (f64* (f64/ (f64 sav-n) max-exp) 190.0))) (if (f64< w 1.0) 1.0 w)))
+             (e1 (svg-el "text" (put (put (put (put (put (map) "x" 6) "y" (fx+ y 11)) "fill" "#CBD5E1") "font-size" 10) "font-family" "var(--mono)") wlbl))
+             (e2 (svg-el "rect" (put (put (put (put (put (put (map) "x" 66) "y" (fx+ y 2)) "width" (fmt-f1 exp-w)) "height" 12) "rx" 2) "fill" "#334155") nil))
+             (e3 (svg-el "rect" (put (put (put (put (put (put (map) "x" 66) "y" (fx+ y 2)) "width" (fmt-f1 eng-w)) "height" 12) "rx" 2) "fill" "#0D9488") nil))
+             (e4 (svg-el "rect" (put (put (put (put (put (put (map) "x" 66) "y" (fx+ y 2)) "width" (fmt-f1 sav-w)) "height" 12) "rx" 2) "fill" "#5EEAD4") nil))
+             (e5 (svg-el "text" (put (put (put (put (put (map) "x" 262) "y" (fx+ y 11)) "fill" "#94A3B8") "font-size" 9) "font-family" "var(--mono)")
+                   (cat (str eng-n) "/" (str exp-n)))))
+        (funnel-rows-lp rows (fx+ idx 1) lim max-exp (cons e5 (cons e4 (cons e3 (cons e2 (cons e1 acc))))) (fx+ cnt 5)))))
+
+  ;; Build declarative SVG spec for renderFunnelChartSvg.
+  (def funnel-chart-spec ((rows (vec any))) -> (map str any)
+    (if (fx= (len rows) 0)
+      (put (put (map) "empty" (j/json-true)) "emptyText" "No funnel rows yet.")
+      (let* ((max-exp (f64 (max-exposures rows 0 1)))
+             (lim (if (fx> (len rows) 6) 6 (len rows)))
+             (md (mdot))
+             (hdr (svg-el "text" (put (put (put (put (put (map) "x" 6) "y" 13) "fill" "#94A3B8") "font-size" 10) "font-family" "var(--mono)")
+                    (cat "World Funnel: Exposures (slate) " md " Engaged (teal) " md " Saved (bright)")))
+             (elems (funnel-rows-lp rows 0 lim max-exp (list hdr) 1))
+             (attrs (put (put (put (put (map) "class" "pg-svg-chart") "viewBox" "0 0 310 152")
+                              "role" "img") "aria-label" "Warehouse World Funnel")))
+        (put (put (put (map) "empty" (j/json-false)) "attrs" attrs) "elems" elems))))
+
+  ;; Build space-separated polyline point string from ML history vector.
+  (def- curve-points-lp ((hist (vec any)) (i i64) (n i64) (max-s f64) (key str) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((pt (at hist i))
+             (x (f64+ 30.0 (f64* (f64/ (f64 i) max-s) 264.0)))
+             (v (clamp-f64 (j/jget-f64 pt key 0.0) 0.0 1.0))
+             (y (f64- 132.0 (f64* v 105.0)))
+             (pair-s (cat (fmt-f1 x) "," (fmt-f1 y)))
+             ((sb1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 32))))
+        (curve-points-lp hist (fx+ i 1) n max-s key (strbuf-push-str! sb1 pair-s)))))
+
+  ;; Build declarative SVG spec for renderMlCurveSvg.
+  (def ml-curve-spec ((hist (vec any)) (base-auc f64)) -> (map str any)
+    (let* ((yb (f64- 132.0 (f64* (clamp-f64 base-auc 0.0 1.0) 105.0)))
+           (yb-lbl (let ((v (f64- yb 3.0))) (if (f64< v 24.0) 24.0 v)))
+           (md (mdot))
+           (e0 (svg-el "text" (put (put (put (put (put (map) "x" 6) "y" 13) "fill" "#94A3B8") "font-size" 10) "font-family" "var(--mono)")
+                 (cat "Loss (amber) " md " Val Eng AUC (teal) " md " Baseline (dashed)")))
+           (e1 (svg-el "line" (put (put (put (put (put (put (map) "x1" 28) "y1" 22) "x2" 28) "y2" 132) "stroke" "#334155") "stroke-width" 1) nil))
+           (e2 (svg-el "line" (put (put (put (put (put (put (map) "x1" 28) "y1" 132) "x2" 298) "y2" 132) "stroke" "#334155") "stroke-width" 1) nil))
+           (e3 (svg-el "line" (put (put (put (put (put (put (put (map) "x1" 28) "y1" (fmt-f1 yb)) "x2" 298) "y2" (fmt-f1 yb)) "stroke" "#64748B") "stroke-dasharray" "4 3") "stroke-width" 1) nil))
+           (e4 (svg-el "text" (put (put (put (put (put (map) "x" 230) "y" (fmt-f1 yb-lbl)) "fill" "#94A3B8") "font-size" 9) "font-family" "var(--mono)")
+                 (cat "base " (fmt-f2 base-auc))))
+           (base-acc (list e4 e3 e2 e1 e0))
+           (n (len hist))
+           (elems
+             (if (fx< n 1)
+               (rev-elems-lp base-acc 4 (vec-make 5 nil))
+               (let* ((max-s (f64 (if (fx> n 1) (fx- n 1) 1)))
+                      (loss-pts (curve-points-lp hist 0 n max-s "loss" (strbuf-new (fx* n 12))))
+                      (auc-pts (curve-points-lp hist 0 n max-s "auc" (strbuf-new (fx* n 12))))
+                      (last (at hist (fx- n 1)))
+                      (lx (f64+ 30.0 (f64* (f64/ (f64 (fx- n 1)) max-s) 264.0)))
+                      (la (j/jget-f64 last "auc" 0.0))
+                      (ll (j/jget-f64 last "loss" 0.0))
+                      (ly (f64- 132.0 (f64* (clamp-f64 la 0.0 1.0) 105.0)))
+                      (e5 (svg-el "polyline" (put (put (put (put (map) "fill" "none") "stroke" "#F59E0B") "stroke-width" 2) "points" loss-pts) nil))
+                      (e6 (svg-el "polyline" (put (put (put (put (map) "fill" "none") "stroke" "#2DD4BF") "stroke-width" 2.2) "points" auc-pts) nil))
+                      (e7 (svg-el "circle" (put (put (put (put (map) "cx" (fmt-f1 lx)) "cy" (fmt-f1 ly)) "r" 3.5) "fill" "#5EEAD4") nil))
+                      (e8 (svg-el "text" (put (put (put (put (put (map) "x" 34) "y" 146) "fill" "#2DD4BF") "font-size" 10) "font-family" "var(--mono)")
+                            (cat "Step " (str (j/jget-int last "step" 0)) ": loss=" (fmt-f3 ll) " " md " val_auc=" (fmt-f3 la)))))
+                 (rev-elems-lp (cons e8 (cons e7 (cons e6 (cons e5 base-acc)))) 8 (vec-make 9 nil)))))
+           (attrs (put (put (put (put (map) "class" "pg-svg-chart") "viewBox" "0 0 310 152")
+                            "role" "img") "aria-label" "Alien-ML Training Curve")))
+      (put (put (put (map) "empty" (j/json-false)) "attrs" attrs) "elems" elems)))
+
+  ;; Parse Effect 4 HTTP command string ("METHOD /path?query") into structured fields.
+  (def parse-effect4-cmd ((text str)) -> (map str any)
+    (let* ((sp (string-find text " " 0))
+           (method (if (fx> sp 0) (sub text 0 sp) "GET"))
+           (rest (if (fx> sp 0) (sub text (fx+ sp 1) (len text)) text))
+           (qp (string-find rest "?" 0))
+           (path (if (fx>= qp 0) (sub rest 0 qp) rest))
+           (query (if (fx>= qp 0) (sub rest (fx+ qp 1) (len rest)) "")))
+      (put (put (put (put (map) "ok" (j/json-true)) "method" method) "path" path) "query" query)))
+
+  ;; Build ordered VM event tuples [a0, a1, a2, str] for pushFeedToVm.
+  (def- feed-ev-loop ((posts (vec any)) (i i64) (n i64) (scores (map str any)) (has-sc bool)
+                      (acc (list any)) (cnt i64)) -> (pair (list any) i64)
+    (if (fx>= i n)
+      (cons acc cnt)
+      (let* ((p (at posts i))
+             (pk (pack-feed-item-event p))
+             (ev1 (vec (j/jget-int pk "a0" 0) (j/jget-int pk "a1" 0) (j/jget-int pk "a2" 0) (j/jget-str pk "str" "")))
+             (pid-k (str (j/jget-int p "id" 0)))
+             (acc1 (cons ev1 acc))
+             (cnt1 (fx+ cnt 1)))
+        (if (and has-sc (has scores pid-k))
+          (feed-ev-loop posts (fx+ i 1) n scores has-sc
+            (cons (vec 6000000 i (to-i32 (j/jget-int scores pid-k 0)) "") acc1)
+            (fx+ cnt1 1))
+          (feed-ev-loop posts (fx+ i 1) n scores has-sc acc1 cnt1)))))
+
+  ;; Build complete VM sync event sequence (header, packed posts, optional ML scores, footer).
+  (def build-feed-sync-events ((posts (vec any)) (total i64) (tx-id i64) (scores (map str any)) (has-sc bool)) -> (map str any)
+    (let* ((hdr (vec 1000000 (to-i32 total) (to-i32 tx-id) ""))
+           (mid (feed-ev-loop posts 0 (len posts) scores has-sc (list hdr) 1))
+           (lbl (cat (if has-sc "ML Ranked " "Synced ") (str (len posts)) " posts (tx=#" (str tx-id) ")"))
+           (ftr (vec 3000000 (len posts) (to-i32 tx-id) lbl))
+           (all (cons ftr (car mid)))
+           (cnt (fx+ (cdr mid) 1)))
+      (put (put (map) "ok" (j/json-true)) "events" (rev-elems-lp all (fx- cnt 1) (vec-make cnt nil))))))
