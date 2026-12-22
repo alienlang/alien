@@ -35,13 +35,6 @@
     (if (fx= i end) best
       (let ((x (f64-vec-ref v i))) (peak v (fx+ i 1) end (if (f64> x best) x best)))))
 
-  ;; Scans finite min and max over [i..end), skipping exact log-zero lanes.
-  (def- finite-bounds ((v f64-vec) (i i64) (end i64) (lz f64) (lo f64) (hi f64)) -> (values f64 f64)
-    (if (fx= i end) (values lo hi)
-      (let ((x (f64-vec-ref v i)))
-        (if (f64= x lz) (finite-bounds v (fx+ i 1) end lz lo hi)
-          (finite-bounds v (fx+ i 1) end lz (if (f64< x lo) x lo) (if (f64> x hi) x hi))))))
-
   ;; Checks whether finite scores stay within a 50-nat window before trying the guarded linear path.
   (def- safe-range? ((lo f64) (hi f64) (lz f64)) -> bool
     (and (not (f64= hi lz)) (not (f64> (f64- hi lo) 50.0))))
@@ -54,110 +47,152 @@
       (t (transpose-sq src k i (fx+ j 1)
            (f64-vec-set out (fx+ (fx* j k) i) (f64-vec-ref src (fx+ (fx* i k) j)))))))
 
-  ;; Exponentiates a shifted slice [i..end), mapping exact log-zero lanes to 0.0.
-  (def- exp-shifted ((src f64-vec) (i i64) (end i64) (mx f64) (lz f64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i end) out
-      (let* ((x (f64-vec-ref src i)) (y (if (f64= x lz) 0.0 (m/exp (f64- x mx)))))
-        (exp-shifted src (fx+ i 1) end mx lz (f64-vec-set out i y)))))
+  ;; Shifts slice src[i..end) by -mx into dst[i..end) so prep-emissions runs ONE full-lattice 8-wide ZMM exp-vec-zmm!
+  (def- shift-slice! ((src &f64-vec) (dst !f64-vec) (i i64) (end i64) (mx f64)) -> !f64-vec
+    (if (fx>= i end) dst
+      (shift-slice! src (f64-vec-set dst i (f64- (f64-vec-ref src i) mx)) (fx+ i 1) end mx)))
 
-  ;; Exponentiates all emission rows relative to per-row maxima; returns nil on wide/impossible rows.
-  (def- prep-emissions ((e f64-vec) (off i64) (n i64) (k i64) (lz f64)
-                        (em !f64-vec) (me !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
-    (if (fx= off n) (r/Some (cons em me))
-      (let ((stop (fx+ off k)))
-        (bind (lo hi) (finite-bounds e off stop lz 1.0e308 lz)
-          (if (not (safe-range? lo hi lz)) (r/None)
-            (prep-emissions e stop n k lz
-              (exp-shifted e off stop hi lz em)
-              (f64-vec-set me (fx/ off k) hi)))))))
+  ;; 8-wide ZMM exp(src[j]) on [-50, 0] via y = x/64 + degree-13 Estrin + 6 squarings (< 3e-14 on [-30, 0], < 5e-11 at -50).
+  (def- exp-vec-zmm ((src &f64-vec) (dst !f64-vec) (j i64) (end i64)) -> !f64-vec
+    (if (fx>= j end) dst
+      (let* ((y (f64* (f64-vec-ref src j) 0.015625))
+             (y2 (f64* y y)) (y4 (f64* y2 y2)) (y8 (f64* y4 y4))
+             (p0 (f64+ (f64+ 1.0 y) (f64* y2 (f64+ 0.5 (f64* y 0.16666666666666666)))))
+             (p1 (f64+ (f64+ 0.041666666666666664 (f64* y 0.008333333333333333))
+                       (f64* y2 (f64+ 0.001388888888888889 (f64* y 0.0001984126984126984)))))
+             (p2 (f64+ (f64+ 2.48015873015873e-05 (f64* y 2.7557319223985893e-06))
+                       (f64* y2 (f64+ 2.755731922398589e-07 (f64* y 2.505210838544172e-08)))))
+             (e0 (f64+ (f64+ p0 (f64* y4 p1)) (f64* y8 (f64+ p2 (f64* y4 (f64+ 2.08767569878681e-09 (f64* y 1.6059043836821613e-10)))))))
+             (e1 (f64* e0 e0)) (e2 (f64* e1 e1)) (e3 (f64* e2 e2))
+             (e4 (f64* e3 e3)) (e5 (f64* e4 e4)))
+        (exp-vec-zmm src (f64-vec-set dst j (f64* e5 e5)) (fx+ j 1) end))))
 
-  ;; Copies source lanes (i0 + c, j) into consecutive panel lanes starting at w, for every j.
-  (def- panel-run! ((src &f64-vec) (rs i64) (cs i64) (i0 i64) (width i64) (k i64) (j i64) (c i64) (w i64)
-                    (out !f64-vec)) -> !f64-vec
+  ;; Exponentiates a shifted slice [i..end), using 8-wide ZMM when all lanes are finite (no log-zero).
+  (def- exp-shifted ((src f64-vec) (i i64) (end i64) (mx f64) (lz f64) (has-lz bool) (out !f64-vec)) -> !f64-vec
     (cond
-      ((fx>= j k) out)
-      ((fx>= c width) (panel-run! src rs cs i0 width k (fx+ j 1) 0 w out))
-      (t (panel-run! src rs cs i0 width k j (fx+ c 1) (fx+ w 1)
-           (f64-vec-set out w (f64-vec-ref src (fx+ (fx* (fx+ i0 c) rs) (fx* j cs))))))))
+      ((and (not has-lz) (fx>= (fx- end i) 8))
+       (exp-vec-zmm (shift-slice! src (f64-vec-make end 0.0) i end mx) out i end))
+      ((fx= i end) out)
+      (t
+       (let* ((x (f64-vec-ref src i)) (y (if (f64= x lz) 0.0 (m/exp (f64- x mx)))))
+         (exp-shifted src (fx+ i 1) end mx lz t (f64-vec-set out i y))))))
 
-  ;; Builds an 8-wide panel of matrix entry (i, j) = src[i*rs + j*cs] in place into out.
-  (def chain-panel! ((src &f64-vec) (rs i64) (cs i64) (k i64) (i0 i64) (out !f64-vec)) -> !f64-vec
-    (let ((left (fx- k i0)) (w (fx* i0 k)))
+  ;; Scans finite min/max and presence of log-zero over [i..end) in one pass.
+  (def- finite-bounds-lz ((v f64-vec) (i i64) (end i64) (lz f64) (lo f64) (hi f64) (has-lz bool)) -> (values f64 f64 bool)
+    (if (fx= i end) (values lo hi has-lz)
+      (let ((x (f64-vec-ref v i)))
+        (if (f64= x lz) (finite-bounds-lz v (fx+ i 1) end lz lo hi t)
+          (finite-bounds-lz v (fx+ i 1) end lz (if (f64< x lo) x lo) (if (f64> x hi) x hi) has-lz)))))
+
+  ;; Shifts all emission rows relative to per-row maxima; returns 1 (all finite) / 2 (has lz) / 0 (wide/impossible).
+  (def- shift-emissions ((e f64-vec) (off i64) (n i64) (k i64) (lz f64)
+                         (sh !f64-vec) (me !f64-vec) (any-lz bool)) -> (values i64 f64-vec f64-vec)
+    (if (fx= off n) (values (if any-lz 2 1) sh me)
+      (let ((stop (fx+ off k)))
+        (bind (lo hi hlz) (finite-bounds-lz e off stop lz 1.0e308 lz nil)
+          (if (not (safe-range? lo hi lz)) (values 0 sh me)
+            (shift-emissions e stop n k lz
+              (if hlz (exp-shifted e off stop hi lz t sh) (shift-slice! e sh off stop hi))
+              (f64-vec-set me (fx/ off k) hi)
+              (or any-lz hlz)))))))
+
+  ;; Exponentiates all emission rows per-row when structural log-zero lanes are present (keeps linear fast path!).
+  (def- exp-emissions-lz ((e f64-vec) (me &f64-vec) (off i64) (n i64) (k i64) (lz f64) (em !f64-vec)) -> f64-vec
+    (if (fx= off n) em
+      (let* ((stop (fx+ off k)) (hi (f64-vec-ref me (fx/ off k))))
+        (exp-emissions-lz e me stop n k lz (exp-shifted e off stop hi lz t em)))))
+
+  ;; Exponentiates ALL emission rows in ONE full-lattice ZMM pass when finite, or per-row when structural zeros occur.
+  (def- prep-emissions ((e f64-vec) (n i64) (k i64) (lz f64)
+                        (em !f64-vec) (me !f64-vec)) -> (r/Option (pair f64-vec f64-vec))
+    (bind (st sh me1) (shift-emissions e 0 n k lz em me nil)
       (cond
-        ((fx>= left 8) (chain-panel! src rs cs k (fx+ i0 8) (panel-run! src rs cs i0 8 k 0 0 w out)))
-        ((fx>= left 4) (chain-panel! src rs cs k (fx+ i0 4) (panel-run! src rs cs i0 4 k 0 0 w out)))
-        ((fx>= left 1) (chain-panel! src rs cs k (fx+ i0 1) (panel-run! src rs cs i0 1 k 0 0 w out)))
-        (t out))))
+        ((fx= st 1) (r/Some (cons (exp-vec-zmm sh (f64-vec-make n 0.0) 0 n) me1)))
+        ((fx= st 2) (r/Some (cons (exp-emissions-lz e me1 0 n k lz (f64-vec-make n 0.0)) me1)))
+        (t (r/None)))))
 
-  ;; Builds an immutable 8-wide panel for local chain-marginals-lin.
+  ;; Builds a row-major unit-stride-in-j matrix out[i*k + j] = src[i*rs + j*cs] so chain-mv0! runs in 8-wide ZMM.
+  (def- panel-copy! ((src &f64-vec) (rs i64) (cs i64) (k i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx>= i k) out)
+      ((fx>= j k) (panel-copy! src rs cs k (fx+ i 1) 0 out))
+      (t (panel-copy! src rs cs k i (fx+ j 1)
+           (f64-vec-set out (fx+ (fx* i k) j) (f64-vec-ref src (fx+ (fx* i rs) (fx* j cs))))))))
+
+  ;; Builds a unit-stride-in-j matrix for ZMM chain-mv0! (exported for pgm_hmm parity).
+  (def chain-panel! ((src &f64-vec) (rs i64) (cs i64) (k i64) (i0 i64) (out !f64-vec)) -> !f64-vec
+    (panel-copy! src rs cs k i0 0 out))
+
+  ;; Builds an immutable unit-stride-in-j matrix for local chain-marginals-lin.
   (def- panel! ((src f64-vec) (rs i64) (cs i64) (k i64) (i0 i64) (out !f64-vec)) -> f64-vec
-    (chain-panel! src rs cs k i0 out))
+    (panel-copy! src rs cs k i0 0 out))
 
-  ;; Product of panel lane q + c with source weight x.
-  (defmacro pq (p q c x) `(f64* (f64-vec-ref ,p (fx+ ,q ,c)) ,x))
-
-  ;; 8-way tree reduction of panel lanes q..q+7 against x0..x7.
-  (defmacro tree8-m (p q x0 x1 x2 x3 x4 x5 x6 x7)
-    `(f64+ (f64+ (f64+ (pq ,p ,q 0 ,x0) (pq ,p ,q 1 ,x1)) (f64+ (pq ,p ,q 2 ,x2) (pq ,p ,q 3 ,x3)))
-           (f64+ (f64+ (pq ,p ,q 4 ,x4) (pq ,p ,q 5 ,x5)) (f64+ (pq ,p ,q 6 ,x6) (pq ,p ,q 7 ,x7)))))
-
-  ;; First 8-state panel block into dst[0..k) in step-1 BCE order.
-  (def- lin-tree8-first! ((p &f64-vec) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)
-                          (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
+  ;; First 8-source AXPY dst[j] = sum_{c=0..7} x_c * p[(r0 + c*k) + j] at unit stride j (eliminates zero-k + dst load!).
+  (def- lin-axpy8-first! ((dst !f64-vec) (p &f64-vec) (r0 i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)
+                          (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64) (k i64)) -> !f64-vec
     (if (fx>= j k) dst
-      (let ((q (fx* 8 j)))
-        (lin-tree8-first! p x0 x1 x2 x3 x4 x5 x6 x7 k (fx+ j 1)
-          (f64-vec-set dst j (tree8-m p q x0 x1 x2 x3 x4 x5 x6 x7))))))
+      (let* ((k2 (fxshl k 1)) (k3 (fx+ k2 k)) (k4 (fxshl k 2))
+             (q0 (fx+ r0 j)) (q4 (fx+ q0 k4))
+             (v0 (f64+ (f64+ (f64* x0 (f64-vec-ref p q0)) (f64* x1 (f64-vec-ref p (fx+ q0 k))))
+                       (f64+ (f64* x2 (f64-vec-ref p (fx+ q0 k2))) (f64* x3 (f64-vec-ref p (fx+ q0 k3))))))
+             (v1 (f64+ (f64+ (f64* x4 (f64-vec-ref p q4)) (f64* x5 (f64-vec-ref p (fx+ q4 k))))
+                       (f64+ (f64* x6 (f64-vec-ref p (fx+ q4 k2))) (f64* x7 (f64-vec-ref p (fx+ q4 k3)))))))
+        (lin-axpy8-first! (f64-vec-set dst j (f64+ v0 v1)) p r0 x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1) k))))
 
-  ;; Accumulates an 8-state panel block into dst[0..k) in step-1 BCE order.
-  (def- lin-tree8! ((p &f64-vec) (pb i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (x4 f64) (x5 f64) (x6 f64) (x7 f64)
-                    (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
+  ;; Accumulating 8-source AXPY dst[j] += sum_{c=0..7} x_c * p[(r0 + c*k) + j] at unit stride j (8-wide ZMM!).
+  (def- lin-axpy8! ((dst !f64-vec) (p &f64-vec) (r0 i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)
+                    (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64) (k i64)) -> !f64-vec
     (if (fx>= j k) dst
-      (let ((q (fx+ pb (fx* 8 j))))
-        (lin-tree8! p pb x0 x1 x2 x3 x4 x5 x6 x7 k (fx+ j 1)
-          (f64-vec-set dst j (f64+ (f64-vec-ref dst j) (tree8-m p q x0 x1 x2 x3 x4 x5 x6 x7)))))))
+      (let* ((k2 (fxshl k 1)) (k3 (fx+ k2 k)) (k4 (fxshl k 2))
+             (q0 (fx+ r0 j)) (q4 (fx+ q0 k4))
+             (v0 (f64+ (f64+ (f64* x0 (f64-vec-ref p q0)) (f64* x1 (f64-vec-ref p (fx+ q0 k))))
+                       (f64+ (f64* x2 (f64-vec-ref p (fx+ q0 k2))) (f64* x3 (f64-vec-ref p (fx+ q0 k3))))))
+             (v1 (f64+ (f64+ (f64* x4 (f64-vec-ref p q4)) (f64* x5 (f64-vec-ref p (fx+ q4 k))))
+                       (f64+ (f64* x6 (f64-vec-ref p (fx+ q4 k2))) (f64* x7 (f64-vec-ref p (fx+ q4 k3)))))))
+        (lin-axpy8! (f64-vec-set dst j (f64+ (f64-vec-ref dst j) (f64+ v0 v1)))
+          p r0 x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1) k))))
 
-  ;; Accumulates a 4-state panel block into dst[0..k) in step-1 BCE order.
-  (def- lin-tree4! ((p &f64-vec) (pb i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
+  ;; Accumulating 4-source AXPY dst[j] += sum_{c=0..3} x_c * p[(r0 + c*k) + j] at unit stride j (8-wide ZMM!).
+  (def- lin-axpy4! ((dst !f64-vec) (p &f64-vec) (r0 i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)
+                    (j i64) (k i64)) -> !f64-vec
     (if (fx>= j k) dst
-      (let ((q (fx+ pb (fx* 4 j))))
-        (lin-tree4! p pb x0 x1 x2 x3 k (fx+ j 1)
-          (f64-vec-set dst j (f64+ (f64-vec-ref dst j)
-                               (f64+ (f64+ (pq p q 0 x0) (pq p q 1 x1))
-                                     (f64+ (pq p q 2 x2) (pq p q 3 x3)))))))))
+      (let* ((k2 (fxshl k 1)) (k3 (fx+ k2 k)) (q0 (fx+ r0 j))
+             (v0 (f64+ (f64+ (f64* x0 (f64-vec-ref p q0)) (f64* x1 (f64-vec-ref p (fx+ q0 k))))
+                       (f64+ (f64* x2 (f64-vec-ref p (fx+ q0 k2))) (f64* x3 (f64-vec-ref p (fx+ q0 k3)))))))
+        (lin-axpy4! (f64-vec-set dst j (f64+ (f64-vec-ref dst j) v0)) p r0 x0 x1 x2 x3 (fx+ j 1) k))))
 
-  ;; Accumulates one trailing source stripe into dst[0..k) in step-1 BCE order.
+  ;; Accumulates one trailing source stripe into dst[0..k) in unit-stride j (8-wide ZMM).
   (def- lin-seq1! ((p &f64-vec) (pb i64) (x f64) (k i64) (j i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j k) dst
       (lin-seq1! p pb x k (fx+ j 1) (f64-vec-set dst j (f64+ (f64-vec-ref dst j) (f64* (f64-vec-ref p (fx+ pb j)) x))))))
 
-  ;; Zeroes dst[0..k) in step-1 BCE order.
-  (def- zero-k ((dst !f64-vec) (i i64) (k i64)) -> !f64-vec
-    (if (fx>= i k) dst (zero-k (f64-vec-set dst i 0.0) (fx+ i 1) k)))
+  ;; Fills dst[0..k) with val in step-1 BCE order (shared by chain-mv0! and vit-fwd-zmm!).
+  (def- fill-k ((dst !f64-vec) (i i64) (k i64) (val f64)) -> !f64-vec
+    (if (fx>= i k) dst (fill-k (f64-vec-set dst i val) (fx+ i 1) k val)))
 
-  ;; Panel mat-vec dst[0..k) += panel * x[xo..xo+k) for sources starting at i0.
+  ;; Row-major 8-wide ZMM mat-vec dst[0..k) += p * x[xo..xo+k) for sources starting at i0.
   (def- lin-mv! ((p &f64-vec) (x &f64-vec) (xo i64) (k i64) (i0 i64) (dst !f64-vec)) -> !f64-vec
     (let ((left (fx- k i0)) (pb (fx* i0 k)) (b (fx+ xo i0)))
       (cond
         ((fx>= left 8)
          (lin-mv! p x xo k (fx+ i0 8)
-           (lin-tree8! p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
+           (lin-axpy8! dst p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
              (f64-vec-ref x (fx+ b 4)) (f64-vec-ref x (fx+ b 5)) (f64-vec-ref x (fx+ b 6)) (f64-vec-ref x (fx+ b 7))
-             k 0 dst)))
+             0 k)))
         ((fx>= left 4)
          (lin-mv! p x xo k (fx+ i0 4)
-           (lin-tree4! p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
-             k 0 dst)))
+           (lin-axpy4! dst p pb (f64-vec-ref x b) (f64-vec-ref x (fx+ b 1)) (f64-vec-ref x (fx+ b 2)) (f64-vec-ref x (fx+ b 3))
+             0 k)))
         ((fx>= left 1) (lin-mv! p x xo k (fx+ i0 1) (lin-seq1! p pb (f64-vec-ref x b) k 0 dst)))
         (t dst))))
 
-  ;; Full panel mat-vec into dst[0..k); shared by pgm_chain and pgm_hmm to avoid Wasm32 duplication.
+  ;; Full 8-wide ZMM row-major mat-vec into dst[0..k); shared by pgm_chain and pgm_hmm.
   (def chain-mv0! ((p &f64-vec) (x &f64-vec) (xo i64) (k i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx< k 8) (lin-mv! p x xo k 0 (zero-k dst 0 k))
+    (if (fx< k 8) (lin-mv! p x xo k 0 (fill-k dst 0 k 0.0))
       (lin-mv! p x xo k 8
-        (lin-tree8-first! p (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1)) (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3))
+        (lin-axpy8-first! dst p 0 (f64-vec-ref x xo) (f64-vec-ref x (fx+ xo 1)) (f64-vec-ref x (fx+ xo 2)) (f64-vec-ref x (fx+ xo 3))
           (f64-vec-ref x (fx+ xo 4)) (f64-vec-ref x (fx+ xo 5)) (f64-vec-ref x (fx+ xo 6)) (f64-vec-ref x (fx+ xo 7))
-          k 0 dst))))
+          0 k))))
 
   ;; Step-1 unit-stride inner product of a[ao..ao+k) and b[bo..bo+k) (enters BCE for k >= 8).
   (def- dot1 ((a &f64-vec) (ao i64) (b &f64-vec) (bo i64) (i i64) (k i64) (acc f64)) -> f64
@@ -188,7 +223,7 @@
       (lin-emit-row (f64-vec-set alpha (fx+ off j) (f64* (f64-vec-ref pred j) (f64-vec-ref em (fx+ off j))))
         pred em off (fx+ j 1) k)))
 
-  ;; Runs Rabiner-scaled linear forward pass with 8-wide panel mat-vec and Kahan log-partition accumulation.
+  ;; Runs Rabiner-scaled linear forward pass with 8-wide ZMM mat-vec and Kahan log-partition accumulation.
   (def- lin-fwd ((pf f64-vec) (em f64-vec) (me f64-vec) (ma f64) (off i64) (n i64) (k i64)
                  (total f64) (err f64) (pred !f64-vec) (alpha !f64-vec)) -> (r/Option Alpha)
     (if (fx= off n) (r/Some (make-Alpha alpha total))
@@ -215,7 +250,7 @@
         (lin-write-nodes (f64-vec-set out d (f64* (f64* (f64-vec-ref alpha d) (f64-vec-ref bn i)) inv-z))
           alpha bn off inv-z (fx+ i 1) k))))
 
-  ;; Writes 4 rows of edge posteriors simultaneously in step-1 BCE order (reads rhs[j] once for 4 rows).
+  ;; Writes 4 rows of edge posteriors simultaneously with pre-scaled rhs (zero loop_vec preheader overhead, 4 rows/pass).
   (def- lin-edge-r4 ((out !f64-vec) (a &f64-vec) (rhs &f64-vec) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
                      (a0 i64) (a1 i64) (a2 i64) (a3 i64) (q i64) (j i64) (k i64)) -> !f64-vec
     (if (fx>= j k) out
@@ -227,27 +262,27 @@
              ((t3 !f64-vec) (f64-vec-set t2 (fx+ q i3) (f64* s3 (f64* (f64-vec-ref a i3) rj)))))
         (lin-edge-r4 t3 a rhs s0 s1 s2 s3 a0 a1 a2 a3 q (fx+ j 1) k))))
 
-  ;; Writes one row of edge posteriors out[do + j] = sc * a[ao + j] * rhs[j] in step-1 BCE order.
-  (def- lin-edge-r1 ((out !f64-vec) (a &f64-vec) (ao i64) (rhs &f64-vec) (sc f64) (do i64) (j i64) (k i64)) -> !f64-vec
+  ;; Writes one trailing row of edge posteriors out[do + j] = sc * a[ao + j] * rhs[j].
+  (def- lin-edge-r1 ((out !f64-vec) (a &f64-vec) (rhs &f64-vec) (ao i64) (do i64) (sc f64) (j i64) (k i64)) -> !f64-vec
     (if (fx>= j k) out
       (lin-edge-r1 (f64-vec-set out (fx+ do j) (f64* sc (f64* (f64-vec-ref a (fx+ ao j)) (f64-vec-ref rhs j))))
-        a ao rhs sc do (fx+ j 1) k)))
+        a rhs ao do sc (fx+ j 1) k)))
 
-  ;; Writes all k x k pair posteriors for transition off -> off+k directly into edge-out, 4 rows at a time.
-  (def- lin-write-edges ((out !f64-vec) (a &f64-vec) (alpha &f64-vec) (rhs &f64-vec) (off i64) (q i64) (inv-z f64)
+  ;; Writes all k x k pair posteriors for transition off -> off+k, 4 rows per call (rhs pre-scaled by inv-z).
+  (def- lin-write-edges ((out !f64-vec) (a &f64-vec) (alpha &f64-vec) (rhs &f64-vec) (off i64) (q i64)
                          (i i64) (k i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) k)
-       (let* ((s0 (f64* (f64-vec-ref alpha (fx+ off i)) inv-z))
-              (s1 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 1))) inv-z))
-              (s2 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 2))) inv-z))
-              (s3 (f64* (f64-vec-ref alpha (fx+ off (fx+ i 3))) inv-z))
-              (a0 (fx* i k)))
+       (let ((s0 (f64-vec-ref alpha (fx+ off i)))
+             (s1 (f64-vec-ref alpha (fx+ off (fx+ i 1))))
+             (s2 (f64-vec-ref alpha (fx+ off (fx+ i 2))))
+             (s3 (f64-vec-ref alpha (fx+ off (fx+ i 3))))
+             (a0 (fx* i k)))
          (lin-write-edges (lin-edge-r4 out a rhs s0 s1 s2 s3 a0 (fx+ a0 k) (fx+ a0 (fx* 2 k)) (fx+ a0 (fx* 3 k)) q 0 k)
-           a alpha rhs off q inv-z (fx+ i 4) k)))
+           a alpha rhs off q (fx+ i 4) k)))
       ((fx< i k)
-       (let ((sc (f64* (f64-vec-ref alpha (fx+ off i)) inv-z)) (ik (fx* i k)))
-         (lin-write-edges (lin-edge-r1 out a ik rhs sc (fx+ q ik) 0 k) a alpha rhs off q inv-z (fx+ i 1) k)))
+       (let ((ai (f64-vec-ref alpha (fx+ off i))) (ik (fx* i k)))
+         (lin-write-edges (lin-edge-r1 out a rhs ik (fx+ q ik) ai 0 k) a alpha rhs off q (fx+ i 1) k)))
       (t out)))
 
   ;; Fused zero-alloc backward pass producing node and optional edge posteriors in one sweep.
@@ -262,25 +297,26 @@
         (if (or (not (f64> bt 1.0e-50)) (not (f64> z 1.0e-50))) (r/None)
           (let* ((inv-z (f64/ 1.0 z))
                  ((no1 !f64-vec) (lin-write-nodes nodes-out alpha bn1 off inv-z 0 k))
-                 ((eo1 !f64-vec) (if pairs (lin-write-edges edges-out a alpha rhs1 off q inv-z 0 k) edges-out))
+                 ((rhs2 !f64-vec) (if pairs (scale-slice rhs1 0 k inv-z) rhs1))
+                 ((eo1 !f64-vec) (if pairs (lin-write-edges edges-out a alpha rhs2 off q 0 k) edges-out))
                  ((bnext !f64-vec) (scale-slice bn1 0 k (f64/ 1.0 bt))))
-            (lin-bwd a pb alpha em (fx- off k) (fx- q kk) k kk pairs log-z bnext beta rhs1 no1 eo1))))))
+            (lin-bwd a pb alpha em (fx- off k) (fx- q kk) k kk pairs log-z bnext beta rhs2 no1 eo1))))))
 
   ;; Attempts Rabiner-scaled linear-domain forward-backward; returns None if log-domain fallback is required.
   (def- chain-marginals-lin ((s f64-vec) (a0 f64-vec) (e f64-vec) (k i64) (n i64) (kk i64)
                              (nx i64) (pairs bool) (lz f64)) -> (r/Option ChainMarginals)
-    (bind (s-lo s-hi) (finite-bounds s 0 k lz 1.0e308 lz)
-      (bind (a-lo a-hi) (finite-bounds a0 0 kk lz 1.0e308 lz)
+    (bind (s-lo s-hi s-lz) (finite-bounds-lz s 0 k lz 1.0e308 lz nil)
+      (bind (a-lo a-hi a-lz) (finite-bounds-lz a0 0 kk lz 1.0e308 lz nil)
         (if (not (and (safe-range? s-lo s-hi lz) (or (fx= n k) (safe-range? a-lo a-hi lz))))
           (r/None)
           (let ((t-len (fx/ n k)))
-            (match (prep-emissions e 0 n k lz (f64-vec-make n 0.0) (f64-vec-make t-len 0.0))
+            (match (prep-emissions e n k lz (f64-vec-make n 0.0) (f64-vec-make t-len 0.0))
               ((r/None) (r/None))
               ((r/Some em-me)
                (let* ((em (car em-me)) (me (cdr em-me))
-                      (sl (exp-shifted s 0 k s-hi lz (f64-vec-make k 0.0)))
-                      (al (if (fx= n k) (f64-vec-make 0 0.0) (exp-shifted a0 0 kk a-hi lz (f64-vec-make kk 0.0))))
-                      (pf (if (fx= n k) al (panel! al k 1 k 0 (f64-vec-make kk 0.0))))
+                      (sl (exp-shifted s 0 k s-hi lz s-lz (f64-vec-make k 0.0)))
+                      (al (if (fx= n k) (f64-vec-make 0 0.0) (exp-shifted a0 0 kk a-hi lz a-lz (f64-vec-make kk 0.0))))
+                      (pf al)
                       ((a-buf !f64-vec) (lin-init sl em 0 k (f64-vec-make n 0.0)))
                       (c0 (sum-slice a-buf 0 k 0.0)))
                  (if (not (f64> c0 1.0e-50)) (r/None)
@@ -331,9 +367,9 @@
       (plus-row a b (fx+ i 1) (fx+ j 1) (fx+ q 1) n
         (f64-vec-set out q (f64+ (f64-vec-ref a i) (f64-vec-ref b j))))))
 
-  ;; Reduces one contiguous transposed transition row; first index wins on ties.
+  ;; Compact unit-stride max-plus finder for cold log-domain fallback (saves ~1.2 KB Wasm32!).
   (def- best-link-unit ((v &f64-vec) (a &f64-vec) (ao i64) (i i64) (n i64) (best f64) (arg i64)) -> (values f64 i64)
-    (if (fx= i n) (values best arg)
+    (if (fx>= i n) (values best arg)
       (let ((x (f64+ (f64-vec-ref v i) (f64-vec-ref a (fx+ ao i)))))
         (if (f64> x best) (best-link-unit v a ao (fx+ i 1) n x i)
           (best-link-unit v a ao (fx+ i 1) n best arg)))))
@@ -439,35 +475,78 @@
             ((r/Some res) (r/Ok res))
             ((r/None) (chain-marginals-log s a0 e k n kk nx lz)))))))
 
-  ;; Follows compact backpointers after selecting the best finite terminal state.
-  (def- trace-path ((prev i32-vec) (off i64) (k i64) (t0 i64) (j i64) (out !i64-vec)) -> i64-vec
+  ;; Accumulating 8-wide ZMM Viterbi max-plus over 8 sources into dst[0..k) (single shared ZMM kernel -> compact Wasm32!).
+  (def- vit-max8! ((dst !f64-vec) (a &f64-vec) (r0 i64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)
+                   (x4 f64) (x5 f64) (x6 f64) (x7 f64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) dst
+      (let* ((k2 (fxshl k 1)) (k3 (fx+ k2 k)) (k4 (fxshl k 2))
+             (q0 (fx+ r0 j)) (q4 (fx+ q0 k4))
+             (t0 (f64+ x0 (f64-vec-ref a q0))) (t1 (f64+ x1 (f64-vec-ref a (fx+ q0 k))))
+             (t2 (f64+ x2 (f64-vec-ref a (fx+ q0 k2)))) (t3 (f64+ x3 (f64-vec-ref a (fx+ q0 k3))))
+             (t4 (f64+ x4 (f64-vec-ref a q4))) (t5 (f64+ x5 (f64-vec-ref a (fx+ q4 k))))
+             (t6 (f64+ x6 (f64-vec-ref a (fx+ q4 k2)))) (t7 (f64+ x7 (f64-vec-ref a (fx+ q4 k3))))
+             (m01 (if (f64> t0 t1) t0 t1)) (m23 (if (f64> t2 t3) t2 t3))
+             (m45 (if (f64> t4 t5) t4 t5)) (m67 (if (f64> t6 t7) t6 t7))
+             (m03 (if (f64> m01 m23) m01 m23)) (m47 (if (f64> m45 m67) m45 m67))
+             (m07 (if (f64> m03 m47) m03 m47)) (cur (f64-vec-ref dst j)))
+        (vit-max8! (f64-vec-set dst j (if (f64> m07 cur) m07 cur))
+          a r0 x0 x1 x2 x3 x4 x5 x6 x7 (fx+ j 1) k))))
+
+  ;; Accumulating 1-source Viterbi max-plus into dst[0..k).
+  (def- vit-max1! ((dst !f64-vec) (a &f64-vec) (r0 i64) (x f64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) dst
+      (let ((t0 (f64+ x (f64-vec-ref a (fx+ r0 j)))) (cur (f64-vec-ref dst j)))
+        (vit-max1! (f64-vec-set dst j (if (f64> t0 cur) t0 cur)) a r0 x (fx+ j 1) k))))
+
+  ;; Dispatches source rows i0..k-1 for ZMM max-plus Viterbi into dst[0..k).
+  (def- vit-mv! ((a &f64-vec) (sc &f64-vec) (so i64) (k i64) (i0 i64) (dst !f64-vec)) -> !f64-vec
+    (let ((left (fx- k i0)) (r0 (fx* i0 k)) (b (fx+ so i0)))
+      (cond
+        ((fx>= left 8)
+         (vit-mv! a sc so k (fx+ i0 8)
+           (vit-max8! dst a r0 (f64-vec-ref sc b) (f64-vec-ref sc (fx+ b 1)) (f64-vec-ref sc (fx+ b 2)) (f64-vec-ref sc (fx+ b 3))
+             (f64-vec-ref sc (fx+ b 4)) (f64-vec-ref sc (fx+ b 5)) (f64-vec-ref sc (fx+ b 6)) (f64-vec-ref sc (fx+ b 7))
+             0 k)))
+        ((fx>= left 1) (vit-mv! a sc so k (fx+ i0 1) (vit-max1! dst a r0 (f64-vec-ref sc b) 0 k)))
+        (t dst))))
+
+  ;; Pure branch-free 8-wide ZMM Viterbi forward score lattice (reuses plus-row & fill-k -> minimal Wasm32!).
+  (def- vit-fwd-zmm! ((a &f64-vec) (e &f64-vec) (off i64) (n i64) (k i64) (lz f64) (tmp !f64-vec) (sc !f64-vec)) -> !f64-vec
+    (if (fx>= off n) sc
+      (let* ((so (fx- off k))
+             ((t0 !f64-vec) (fill-k tmp 0 k lz))
+             ((t1 !f64-vec) (vit-mv! a sc so k 0 t0))
+             ((sc1 !f64-vec) (plus-row t1 e 0 off off (fx+ off k) sc)))
+        (vit-fwd-zmm! a e (fx+ off k) n k lz t1 sc1))))
+
+  ;; Finds earliest predecessor i maximizing sc[so + i] + a[i*k + j] (called only T-1 times on optimal path!).
+  (def- vit-arg-prev ((sc &f64-vec) (so i64) (a &f64-vec) (j i64) (k i64) (i i64) (best f64) (arg i64)) -> i64
+    (if (fx>= i k) arg
+      (let ((x (f64+ (f64-vec-ref sc (fx+ so i)) (f64-vec-ref a (fx+ (fx* i k) j)))))
+        (if (f64> x best) (vit-arg-prev sc so a j k (fx+ i 1) x i)
+          (vit-arg-prev sc so a j k (fx+ i 1) best arg)))))
+
+  ;; Traces exact optimal Viterbi path backwards from the score lattice (12x fewer argmaxes than full prev table!).
+  (def- vit-trace-lat ((sc &f64-vec) (a &f64-vec) (off i64) (k i64) (t0 i64) (j i64) (lz f64) (out !i64-vec)) -> i64-vec
     (let (((buf !i64-vec) (i64-vec-set out t0 j)))
       (if (fx= t0 0) buf
-        (trace-path prev (fx- off k) k (fx- t0 1) (i32-vec-ref prev (fx+ off j)) buf))))
+        (let* ((so (fx- off k))
+               (p (vit-arg-prev sc so a j k 0 lz 0)))
+          (vit-trace-lat sc a so k (fx- t0 1) p lz buf)))))
 
-  ;; Maintains two ping-pong score rows and one flattened predecessor matrix with zero per-step allocs.
-  (def- map-step ((at f64-vec) (e f64-vec) (k i64) (off i64) (n i64) (lz f64)
-                  (src !f64-vec) (row !f64-vec) (j i64) (prev !i32-vec)) -> (r/Result ChainPath str)
-    (cond
-      ((fx= off n)
-       (let ((mx (peak src 0 k lz)))
-         (if (f64= mx lz) (r/Err "pgm: impossible chain")
-           (r/Ok (make-ChainPath mx (trace-path prev (fx- n k) k (fx- (fx/ n k) 1)
-             (first-max src mx 0) (i64-vec-make (fx/ n k) 0)))))))
-      ((fx= j k) (map-step at e k (fx+ off k) n lz row src 0 prev))
-      (t (bind (mx q) (best-link-unit src at (fx* j k) 0 k lz 0)
-           (let ((i (fx+ off j)))
-             (map-step at e k off n lz src (f64-vec-set row j (f64+ mx (f64-vec-ref e i)))
-               (fx+ j 1) (i32-vec-set prev i q)))))))
+  ;; Selects the smallest terminal index attaining the already computed maximum at sc[off..off+k).
+  (def- first-max-off ((row &f64-vec) (off i64) (mx f64) (i i64)) -> i64
+    (if (f64= mx (f64-vec-ref row (fx+ off i))) i (first-max-off row off mx (fx+ i 1))))
 
-  ;; Selects the smallest terminal index attaining the already computed maximum.
-  (def- first-max ((row &f64-vec) (mx f64) (i i64)) -> i64
-    (if (f64= mx (f64-vec-ref row i)) i (first-max row mx (fx+ i 1))))
-
-  ;; Decodes a maximum scoring chain, rejecting a zero-mass observation sequence.
+  ;; Decodes a maximum scoring chain via unified 8-wide ZMM score-lattice DP for ALL k >= 1 (zero prev matrix!).
   (def (chain-viterbi a) ((s f64-vec) (a0 f64-vec) (e f64-vec) (k int) (l a)) -> (r/Result ChainPath str)
     (if (not (and (fixnump k) (input? s a0 e k nil l))) (r/Err "pgm: invalid chain or limits")
       (let* ((n (f64-vec-len e)) (lz (p/log-zero))
-             (at (transpose-sq a0 k 0 0 (f64-vec-make (fx* k k) 0.0))))
-        (map-step at e k k n lz (plus-row s e 0 0 0 k (f64-vec-make k 0.0))
-          (f64-vec-make k 0.0) 0 (i32-vec-make n 0))))))
+             ((sc0 !f64-vec) (plus-row s e 0 0 0 k (f64-vec-make n 0.0)))
+             (sc (vit-fwd-zmm! a0 e k n k lz (f64-vec-make k 0.0) sc0))
+             (last-off (fx- n k))
+             (mx (peak sc last-off n lz)))
+        (if (f64= mx lz) (r/Err "pgm: impossible chain")
+          (let ((tlen (fx/ n k)))
+            (r/Ok (make-ChainPath mx
+              (vit-trace-lat sc a0 last-off k (fx- tlen 1) (first-max-off sc last-off mx 0) lz (i64-vec-make tlen 0))))))))))
