@@ -1,12 +1,8 @@
 package dev.alien.media
 
-/**
- * Android 15 Kotlin wrapper over libalien_media_jni.so (zero-pin JNI bridge).
- */
+/** Android 15 Kotlin wrapper over libalien_media_jni.so (zero-pin JNI bridge). */
 object AlienMedia {
-    init {
-        System.loadLibrary("alien_media_jni")
-    }
+    init { System.loadLibrary("alien_media_jni") }
 
     const val PIX_GRAY8: Int = 1
     const val PIX_RGB8: Int = 2
@@ -21,31 +17,16 @@ object AlienMedia {
     const val FMT_WEBP_ANIM: Int = 7
 
     data class DecodedImage(
-        val pixels: ByteArray,
-        val width: Int,
-        val height: Int,
-        val channels: Int,
-        val pixelFormat: Int,
-        val orientation: Int,
-        val orientationApplied: Boolean,
+        val pixels: ByteArray, val width: Int, val height: Int, val channels: Int,
+        val pixelFormat: Int, val orientation: Int, val orientationApplied: Boolean,
     )
 
     data class ProbeInfo(
-        val format: Int,
-        val width: Int,
-        val height: Int,
-        val channels: Int,
-        val bitDepth: Int,
-        val interlaced: Boolean,
-        val progressive: Boolean,
-        val orientation: Int,
+        val format: Int, val width: Int, val height: Int, val channels: Int,
+        val bitDepth: Int, val interlaced: Boolean, val progressive: Boolean, val orientation: Int,
     )
 
-    data class MediaMeta(
-        val icc: ByteArray?,
-        val exif: ByteArray?,
-        val xmp: ByteArray?,
-    ) {
+    data class MediaMeta(val icc: ByteArray?, val exif: ByteArray?, val xmp: ByteArray?) {
         val hasIcc: Boolean get() = icc != null && icc.isNotEmpty()
         val hasExif: Boolean get() = exif != null && exif.isNotEmpty()
         val hasXmp: Boolean get() = xmp != null && xmp.isNotEmpty()
@@ -58,30 +39,21 @@ object AlienMedia {
                 Charsets.UTF_8.newDecoder()
                     .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                     .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(java.nio.ByteBuffer.wrap(bytes))
-                    .toString()
-            } catch (_: java.nio.charset.CharacterCodingException) {
-                null
-            }
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+            } catch (_: java.nio.charset.CharacterCodingException) { null }
         }
     }
 
-    fun abiVersion(): Int = nativeAbiVersion()
+    private fun toImage(pixels: ByteArray, m: IntArray) =
+        DecodedImage(pixels, m[0], m[1], m[2], m[3], m[4], m[5] != 0)
 
+    fun abiVersion(): Int = nativeAbiVersion()
     fun exifOrientation(data: ByteArray): Int = nativeExifOrientation(data)
+    fun shutdown(): Int = nativeShutdown()
 
     fun decode(data: ByteArray, autoOrient: Boolean = true): DecodedImage {
-        val meta = IntArray(6)
-        val pixels = nativeDecode(data, autoOrient, meta)
-        return DecodedImage(
-            pixels = pixels,
-            width = meta[0],
-            height = meta[1],
-            channels = meta[2],
-            pixelFormat = meta[3],
-            orientation = meta[4],
-            orientationApplied = meta[5] != 0,
-        )
+        val m = IntArray(6)
+        return toImage(nativeDecode(data, autoOrient, m), m)
     }
 
     fun encode(
@@ -108,33 +80,14 @@ object AlienMedia {
         )
     }
 
-    fun decodeRegion(
-        data: ByteArray,
-        x: Int,
-        y: Int,
-        width: Int,
-        height: Int,
-    ): DecodedImage {
-        val meta = IntArray(6)
-        val pixels = nativeDecodeRegion(data, x, y, width, height, meta)
-        return DecodedImage(
-            pixels = pixels,
-            width = meta[0],
-            height = meta[1],
-            channels = meta[2],
-            pixelFormat = meta[3],
-            orientation = meta[4],
-            orientationApplied = meta[5] != 0,
-        )
+    fun decodeRegion(data: ByteArray, x: Int, y: Int, width: Int, height: Int): DecodedImage {
+        val m = IntArray(6)
+        return toImage(nativeDecodeRegion(data, x, y, width, height, m), m)
     }
 
     fun extractMeta(data: ByteArray): MediaMeta {
         val slots = nativeExtractMeta(data)
-        return MediaMeta(
-            icc = slots[0],
-            exif = slots[1],
-            xmp = slots[2],
-        )
+        return MediaMeta(icc = slots[0], exif = slots[1], xmp = slots[2])
     }
 
     fun decodeThumbnail(
@@ -143,55 +96,17 @@ object AlienMedia {
         maxHeight: Int,
         autoOrient: Boolean = true,
     ): DecodedImage {
-        val meta = IntArray(6)
-        val pixels = nativeDecodeThumbnail(data, maxWidth, maxHeight, autoOrient, meta)
-        return DecodedImage(
-            pixels = pixels,
-            width = meta[0],
-            height = meta[1],
-            channels = meta[2],
-            pixelFormat = meta[3],
-            orientation = meta[4],
-            orientationApplied = meta[5] != 0,
-        )
+        val m = IntArray(6)
+        return toImage(nativeDecodeThumbnail(data, maxWidth, maxHeight, autoOrient, m), m)
     }
-
-    fun shutdown(): Int = nativeShutdown()
 
     @JvmStatic private external fun nativeAbiVersion(): Int
     @JvmStatic private external fun nativeExifOrientation(data: ByteArray): Int
-    @JvmStatic private external fun nativeDecode(
-        data: ByteArray,
-        autoOrient: Boolean,
-        outMeta6: IntArray,
-    ): ByteArray
-    @JvmStatic private external fun nativeEncode(
-        pixels: ByteArray,
-        w: Int,
-        h: Int,
-        pixFmt: Int,
-        dstFmt: Int,
-        quality: Int,
-    ): ByteArray
-    @JvmStatic private external fun nativeProbe(
-        data: ByteArray,
-        outProbe8: IntArray,
-    )
-    @JvmStatic private external fun nativeDecodeRegion(
-        data: ByteArray,
-        x: Int,
-        y: Int,
-        w: Int,
-        h: Int,
-        outMeta6: IntArray,
-    ): ByteArray
+    @JvmStatic private external fun nativeDecode(data: ByteArray, autoOrient: Boolean, outMeta6: IntArray): ByteArray
+    @JvmStatic private external fun nativeEncode(pixels: ByteArray, w: Int, h: Int, pixFmt: Int, dstFmt: Int, quality: Int): ByteArray
+    @JvmStatic private external fun nativeProbe(data: ByteArray, outProbe8: IntArray)
+    @JvmStatic private external fun nativeDecodeRegion(data: ByteArray, x: Int, y: Int, w: Int, h: Int, outMeta6: IntArray): ByteArray
     @JvmStatic private external fun nativeExtractMeta(data: ByteArray): Array<ByteArray?>
-    @JvmStatic private external fun nativeDecodeThumbnail(
-        data: ByteArray,
-        maxW: Int,
-        maxH: Int,
-        autoOrient: Boolean,
-        outMeta6: IntArray,
-    ): ByteArray
+    @JvmStatic private external fun nativeDecodeThumbnail(data: ByteArray, maxW: Int, maxH: Int, autoOrient: Boolean, outMeta6: IntArray): ByteArray
     @JvmStatic private external fun nativeShutdown(): Int
 }

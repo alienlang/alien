@@ -262,7 +262,34 @@
                      "Suite 25 repaired picker failed")
                 (pass p24 "25. Repaired Web picker suppresses stale config failure on same-binding repair and binding-ID reuse")))))))))
 
-;; Entrypoint invoking tests/touch_kit/web_adapter_shim.mjs under node and verifying all 26 suites in Pure Alien.
+;; Verify Mode 2 clamp isolation: setHeaderEl does not clamp feedScrollQ4, and syncCommittedList does not clamp header state.
+(def- test-mode2-clamp-isolation ((node str) (p0 i64)) -> i64 (!io !exec)
+  (let* ((js (cat
+               "import { createMode2ScrollController } from './ext/touch_kit/web/touch_kit_scroll.mjs';\n"
+               "const mkEl = (top = 0, ch = 400) => ({ scrollTop: top, clientHeight: ch, addEventListener() {}, style: { setProperty() {}, removeProperty() {} } });\n"
+               "const mkHdr = () => ({ style: { props: {}, setProperty(k, v) { this.props[k] = v; }, removeProperty(k) { delete this.props[k]; } } });\n"
+               "let q = [];\n"
+               "const raf = (fn) => (q.push(fn), q.length), cancelRaf = () => {};\n"
+               "const flush = () => { while (q.length) { const fn = q.shift(); fn(); } };\n"
+               "const h1 = mkHdr(), h2 = mkHdr(), el1 = mkEl(20, 400);\n"
+               "const c1 = createMode2ScrollController({ el: el1, headerEl: h1, expandedHQ4: 960, collapsedHQ4: 0, headerOffsetQ4: 960, feedScrollQ4: 320, maxFeedScrollQ4: 0, raf, cancelRaf, supportsScrollEnd: true });\n"
+               "c1.setHeaderEl(h2, 1120);\n"
+               "const stA = c1.getState();\n"
+               "if (stA.feedScrollQ4 !== 320 || stA.expandedHQ4 !== 1120 || stA.headerOffsetQ4 !== 960) throw new Error('header resize clamped feed: ' + JSON.stringify(stA));\n"
+               "c1.ingest(-1); flush();\n"
+               "const stB = c1.getState();\n"
+               "if (stB.feedScrollQ4 !== 304 || stB.headerOffsetQ4 !== 960) throw new Error('upward 1px expanded chrome or lost feed scroll: ' + JSON.stringify(stB));\n"
+               "const el2 = mkEl(60, 80), h3 = mkHdr();\n"
+               "const c2 = createMode2ScrollController({ el: el2, headerEl: h3, expandedHQ4: 640, collapsedHQ4: 800, headerOffsetQ4: 320, feedScrollQ4: 960, maxFeedScrollQ4: 1600, raf, cancelRaf, supportsScrollEnd: true });\n"
+               "c2.syncCommittedList({ list: 2, contentH: 1600, restore: 160 }, 80);\n"
+               "const stC = c2.getState();\n"
+               "if (stC.feedScrollQ4 !== 320 || stC.collapsedHQ4 !== 800 || stC.headerOffsetQ4 !== 320) throw new Error('list sync clamped header: ' + JSON.stringify(stC));\n"
+               "c1.dispose(); c2.dispose();\n"))
+         (r (sh/exec-cmd (list node "--input-type=module" "-e" js) "")))
+    (chk (fx= (at r 0) 0) (cat "Suite 26 Mode 2 clamp isolation failed:\n" (at r 1) "\n" (at r 2)))
+    (pass p0 "26. Mode 2 clamp isolation: setHeaderEl preserves feedScrollQ4 & syncCommittedList preserves header state")))
+
+;; Entrypoint invoking tests/touch_kit/web_adapter_shim.mjs under node and verifying all 27 suites in Pure Alien.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((node (sh/sys-which "node")))
     (if (null node)
@@ -279,6 +306,7 @@
                (p5 (check-part1 doc c-sl c-pk))
                (p11 (check-part2 doc p5 c-sl c-pk))
                (p18 (check-part3 doc p11 c-pk))
-               (p26 (check-part4 doc p18 c-sl c-pk)))
-          (print (cat "\nALL " (str p26) " WAVE 4 WEB ADAPTER TEST SUITES PASSED!"))
+               (p26 (check-part4 doc p18 c-sl c-pk))
+               (p27 (test-mode2-clamp-isolation node p26)))
+          (print (cat "\nALL " (str p27) " WAVE 4 WEB ADAPTER TEST SUITES PASSED!"))
           0)))))

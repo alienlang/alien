@@ -125,6 +125,9 @@ AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, A
  * except AMM_ERR_INVALID_ARG for an out_orientation inside in[0..in_len), which writes nothing. */
 AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_orientation);
 
+/* Parses EXIF IFD0 orientation (1..8) from a normalized TIFF payload (P15 bounds), defaulting to 1. */
+uint8_t amm_exif_tiff_orientation(const uint8_t *tiff, size_t len);
+
 /* Encodes packed 8-bit pixels to PNG, WebP-LL, WebP-VP8, or JPEG (AMM_PROFILE=1; free via amm_buffer_free).
  * quality is 0..100 (JPEG clamps 0 to 1); limits->max_output_bytes enforces the exact output cap across all formats. */
 AmmError amm_encode(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32_t h,

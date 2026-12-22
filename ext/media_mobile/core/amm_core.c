@@ -1,6 +1,6 @@
 /* Alien Mobile Media C11 Core SDK: Thin pthread worker lifecycle, malloc/free host
  * allocators, and TLS error boundary delegating all pure validation, overlap, wire
- * packing/unpacking, and contract checks to `lib/media_core_leaf_s.aln` (Typed Alien-S). */
+ * packing/unpacking, TIFF EXIF, and state-machine logic to `lib/media_core_leaf_s.aln`. */
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -10,7 +10,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -51,46 +50,26 @@ typedef struct { uint8_t *buf[3]; size_t len[3]; } AmmMetaAllocCtx;
 typedef struct { AmmError rc; const char *msg; } AmmErrEntry;
 
 /* Compile-time ABI pinning for all structs, fields, wire buffers, and constants mirrored in lib/media_core_leaf_s.aln. */
-#define AMM_FSZ(T, f) sizeof(((const T *)0)->f)
-_Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(uint8_t *) == 8u &&
-               sizeof(AmmLimits) == 48u && offsetof(AmmLimits, struct_size) == 0u && AMM_FSZ(AmmLimits, struct_size) == 4u &&
-               offsetof(AmmLimits, max_width) == 4u && AMM_FSZ(AmmLimits, max_width) == 4u &&
-               offsetof(AmmLimits, max_height) == 8u && AMM_FSZ(AmmLimits, max_height) == 4u &&
-               offsetof(AmmLimits, max_pixels) == 16u && AMM_FSZ(AmmLimits, max_pixels) == 8u &&
-               offsetof(AmmLimits, max_bytes) == 24u && AMM_FSZ(AmmLimits, max_bytes) == 8u &&
-               offsetof(AmmLimits, max_frames) == 32u && AMM_FSZ(AmmLimits, max_frames) == 4u &&
-               offsetof(AmmLimits, max_input_bytes) == 36u && AMM_FSZ(AmmLimits, max_input_bytes) == 4u &&
-               offsetof(AmmLimits, max_output_bytes) == 40u && AMM_FSZ(AmmLimits, max_output_bytes) == 4u &&
-               offsetof(AmmLimits, auto_orient) == 44u && AMM_FSZ(AmmLimits, auto_orient) == 1u, "AmmLimits ABI drift");
-_Static_assert(sizeof(AmmImage) == 48u && offsetof(AmmImage, struct_size) == 0u && AMM_FSZ(AmmImage, struct_size) == 4u &&
-               offsetof(AmmImage, data) == 8u && AMM_FSZ(AmmImage, data) == 8u &&
-               offsetof(AmmImage, len) == 16u && AMM_FSZ(AmmImage, len) == 8u &&
-               offsetof(AmmImage, width) == 24u && AMM_FSZ(AmmImage, width) == 4u &&
-               offsetof(AmmImage, height) == 28u && AMM_FSZ(AmmImage, height) == 4u &&
-               offsetof(AmmImage, channels) == 32u && AMM_FSZ(AmmImage, channels) == 1u &&
-               offsetof(AmmImage, pixel_format) == 36u && AMM_FSZ(AmmImage, pixel_format) == 4u &&
-               offsetof(AmmImage, orientation) == 40u && AMM_FSZ(AmmImage, orientation) == 1u &&
-               offsetof(AmmImage, orientation_applied) == 41u && AMM_FSZ(AmmImage, orientation_applied) == 1u, "AmmImage ABI drift");
-_Static_assert(sizeof(AmmProbe) == 24u && offsetof(AmmProbe, struct_size) == 0u && AMM_FSZ(AmmProbe, struct_size) == 4u &&
-               offsetof(AmmProbe, format) == 4u && AMM_FSZ(AmmProbe, format) == 4u &&
-               offsetof(AmmProbe, width) == 8u && AMM_FSZ(AmmProbe, width) == 4u &&
-               offsetof(AmmProbe, height) == 12u && AMM_FSZ(AmmProbe, height) == 4u &&
-               offsetof(AmmProbe, channels) == 16u && AMM_FSZ(AmmProbe, channels) == 1u &&
-               offsetof(AmmProbe, bit_depth) == 17u && AMM_FSZ(AmmProbe, bit_depth) == 1u &&
-               offsetof(AmmProbe, interlaced) == 18u && AMM_FSZ(AmmProbe, interlaced) == 1u &&
-               offsetof(AmmProbe, progressive) == 19u && AMM_FSZ(AmmProbe, progressive) == 1u &&
-               offsetof(AmmProbe, orientation) == 20u && AMM_FSZ(AmmProbe, orientation) == 1u, "AmmProbe ABI drift");
-_Static_assert(sizeof(AmmMeta) == 56u && offsetof(AmmMeta, struct_size) == 0u && AMM_FSZ(AmmMeta, struct_size) == 4u &&
-               offsetof(AmmMeta, icc_data) == 8u && AMM_FSZ(AmmMeta, icc_data) == 8u &&
-               offsetof(AmmMeta, icc_len) == 16u && AMM_FSZ(AmmMeta, icc_len) == 8u &&
-               offsetof(AmmMeta, exif_data) == 24u && AMM_FSZ(AmmMeta, exif_data) == 8u &&
-               offsetof(AmmMeta, exif_len) == 32u && AMM_FSZ(AmmMeta, exif_len) == 8u &&
-               offsetof(AmmMeta, xmp_data) == 40u && AMM_FSZ(AmmMeta, xmp_data) == 8u &&
-               offsetof(AmmMeta, xmp_len) == 48u && AMM_FSZ(AmmMeta, xmp_len) == 8u &&
-               sizeof(AmmAllocCtx) == 16u && offsetof(AmmAllocCtx, buf) == 0u && AMM_FSZ(AmmAllocCtx, buf) == 8u &&
-               offsetof(AmmAllocCtx, len) == 8u && AMM_FSZ(AmmAllocCtx, len) == 8u &&
-               sizeof(AmmMetaAllocCtx) == 48u && offsetof(AmmMetaAllocCtx, buf) == 0u && AMM_FSZ(AmmMetaAllocCtx, buf) == 24u &&
-               offsetof(AmmMetaAllocCtx, len) == 24u && AMM_FSZ(AmmMetaAllocCtx, len) == 24u, "AmmMeta / AllocCtx ABI drift");
+#define AMM_PIN(T, f, off, sz) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (sz))
+_Static_assert(sizeof(uintptr_t) == 8u && sizeof(size_t) == 8u && sizeof(uint8_t *) == 8u && sizeof(AmmLimits) == 48u &&
+               AMM_PIN(AmmLimits, struct_size, 0u, 4u) && AMM_PIN(AmmLimits, max_width, 4u, 4u) &&
+               AMM_PIN(AmmLimits, max_height, 8u, 4u) && AMM_PIN(AmmLimits, max_pixels, 16u, 8u) &&
+               AMM_PIN(AmmLimits, max_bytes, 24u, 8u) && AMM_PIN(AmmLimits, max_frames, 32u, 4u) &&
+               AMM_PIN(AmmLimits, max_input_bytes, 36u, 4u) && AMM_PIN(AmmLimits, max_output_bytes, 40u, 4u) &&
+               AMM_PIN(AmmLimits, auto_orient, 44u, 1u), "AmmLimits ABI drift");
+_Static_assert(sizeof(AmmImage) == 48u && AMM_PIN(AmmImage, struct_size, 0u, 4u) && AMM_PIN(AmmImage, data, 8u, 8u) &&
+               AMM_PIN(AmmImage, len, 16u, 8u) && AMM_PIN(AmmImage, width, 24u, 4u) && AMM_PIN(AmmImage, height, 28u, 4u) &&
+               AMM_PIN(AmmImage, channels, 32u, 1u) && AMM_PIN(AmmImage, pixel_format, 36u, 4u) &&
+               AMM_PIN(AmmImage, orientation, 40u, 1u) && AMM_PIN(AmmImage, orientation_applied, 41u, 1u), "AmmImage ABI drift");
+_Static_assert(sizeof(AmmProbe) == 24u && AMM_PIN(AmmProbe, struct_size, 0u, 4u) && AMM_PIN(AmmProbe, format, 4u, 4u) &&
+               AMM_PIN(AmmProbe, width, 8u, 4u) && AMM_PIN(AmmProbe, height, 12u, 4u) && AMM_PIN(AmmProbe, channels, 16u, 1u) &&
+               AMM_PIN(AmmProbe, bit_depth, 17u, 1u) && AMM_PIN(AmmProbe, interlaced, 18u, 1u) &&
+               AMM_PIN(AmmProbe, progressive, 19u, 1u) && AMM_PIN(AmmProbe, orientation, 20u, 1u), "AmmProbe ABI drift");
+_Static_assert(sizeof(AmmMeta) == 56u && AMM_PIN(AmmMeta, struct_size, 0u, 4u) && AMM_PIN(AmmMeta, icc_data, 8u, 8u) &&
+               AMM_PIN(AmmMeta, icc_len, 16u, 8u) && AMM_PIN(AmmMeta, exif_data, 24u, 8u) && AMM_PIN(AmmMeta, exif_len, 32u, 8u) &&
+               AMM_PIN(AmmMeta, xmp_data, 40u, 8u) && AMM_PIN(AmmMeta, xmp_len, 48u, 8u) && sizeof(AmmAllocCtx) == 16u &&
+               AMM_PIN(AmmAllocCtx, buf, 0u, 8u) && AMM_PIN(AmmAllocCtx, len, 8u, 8u) && sizeof(AmmMetaAllocCtx) == 48u &&
+               AMM_PIN(AmmMetaAllocCtx, buf, 0u, 24u) && AMM_PIN(AmmMetaAllocCtx, len, 24u, 24u), "AmmMeta/AllocCtx ABI drift");
 _Static_assert(AMM_OK == 0 && AMM_ERR_INVALID_ARG == 1 && AMM_ERR_UNSUPPORTED_FORMAT == 2 && AMM_ERR_LIMIT_EXCEEDED == 3 &&
                AMM_ERR_CORRUPT_INPUT == 4 && AMM_ERR_OOM == 5 && AMM_ERR_ENCODE_FAILED == 6 && AMM_ERR_PROFILE_DISABLED == 7 &&
                AMM_ERR_TRAPPED == 8 && AMM_ERR_SHUTDOWN == 9 && AMM_PIX_GRAY8 == 1u && AMM_PIX_RGB8 == 2u && AMM_PIX_RGBA8 == 3u &&
@@ -113,8 +92,8 @@ typedef struct {
     bool done;
     char err_msg[512];
 } AmmRequest;
-_Static_assert(AMM_FSZ(AmmRequest, limits_wire) == 56u && AMM_FSZ(AmmRequest, meta_wire) == 24u &&
-               AMM_FSZ(AmmRequest, probe_wire) == 32u && AMM_FSZ(AmmRequest, meta_lens_wire) == 16u, "AmmRequest wire ABI drift");
+_Static_assert(sizeof(((const AmmRequest *)0)->limits_wire) == 56u && sizeof(((const AmmRequest *)0)->meta_wire) == 24u &&
+               sizeof(((const AmmRequest *)0)->probe_wire) == 32u && sizeof(((const AmmRequest *)0)->meta_lens_wire) == 16u, "AmmRequest ABI");
 
 static pthread_mutex_t g_cmd_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_cmd_cv = PTHREAD_COND_INITIALIZER, g_done_cv = PTHREAD_COND_INITIALIZER;
@@ -168,8 +147,8 @@ static AmmError amm_err(AmmError code, const char *msg) {
     return code;
 }
 static AmmError amm_val_err(const AmmErrEntry *tab, size_t n, int64_t idx) {
-    if (idx < 1 || (uint64_t)idx > (uint64_t)n) return amm_err(AMM_ERR_TRAPPED, "amm: internal validation error");
-    return amm_err(tab[idx - 1].rc, tab[idx - 1].msg);
+    return (idx >= 1 && (uint64_t)idx <= (uint64_t)n) ? amm_err(tab[idx - 1].rc, tab[idx - 1].msg)
+                                                      : amm_err(AMM_ERR_TRAPPED, "amm: internal validation error");
 }
 #define AMM_VAL_ERR(tab, idx) amm_val_err((tab), sizeof(tab) / sizeof((tab)[0]), (idx))
 
@@ -185,7 +164,15 @@ static const AmmErrEntry k_enc_errs[] = {
     { AMM_ERR_INVALID_ARG, "amm: RGBA8 is not supported by JPEG or WebP-VP8" }, { AMM_ERR_INVALID_ARG, "amm: invalid encode argument" },
     { AMM_ERR_INVALID_ARG, "amm: pixel buffer byte count mismatch or overflow" }, { AMM_ERR_LIMIT_EXCEEDED, "amm: image exceeds encode limits" },
 };
+static const AmmErrEntry k_exif_errs[] = {
+    { AMM_ERR_INVALID_ARG, "amm: overlapping exif arguments" }, { AMM_ERR_INVALID_ARG, "amm: invalid input span" },
+    { AMM_ERR_LIMIT_EXCEEDED, "amm: input exceeds 64 MiB exif_orientation limit" },
+};
 #if AMM_PROFILE >= 1
+static const AmmErrEntry k_simple_errs[] = {
+    { AMM_ERR_INVALID_ARG, "amm: overlapping arguments" }, { AMM_ERR_INVALID_ARG, "amm: invalid input span" },
+    { AMM_ERR_LIMIT_EXCEEDED, "amm: input exceeds 64 MiB limit" },
+};
 static const AmmErrEntry k_cam_errs[] = {
     { AMM_ERR_INVALID_ARG, "amm: invalid camera grade argument" }, { AMM_ERR_INVALID_ARG, "amm: invalid NV21 stride" },
     { AMM_ERR_INVALID_ARG, "amm: NV21 buffer length invalid" },    { AMM_ERR_LIMIT_EXCEEDED, "amm: out_rgba capacity too small" },
@@ -194,11 +181,6 @@ static const AmmErrEntry k_cam_errs[] = {
 #endif
 
 static void amm_zero_struct(void *p, size_t sz) { if (p != NULL) (void)amm_s_zero_struct((uint8_t *)p, (int64_t)sz); }
-static AmmError amm_check_in_span(const uint8_t *in, size_t in_len, uint64_t eff_cap, const char *cap_err) {
-    int64_t r = amm_s_check_in_span((int64_t)(uintptr_t)in, (int64_t)in_len, (int64_t)eff_cap);
-    return (r == 1) ? amm_err(AMM_ERR_INVALID_ARG, "amm: invalid input span")
-                    : ((r == 3) ? amm_err(AMM_ERR_LIMIT_EXCEEDED, cap_err) : AMM_OK);
-}
 static bool amm_image_out_valid(const AmmImage *out) {
     if (out != NULL && amm_s_image_out_valid((const uint8_t *)out, (int64_t)sizeof(*out)) != 0) return true;
     (void)amm_err(AMM_ERR_INVALID_ARG, "amm: out must be non-NULL, initialized, with out->data == NULL");
@@ -213,8 +195,8 @@ void *amm_host_alloc(void *vctx, int64_t nbytes) {
     AmmAllocCtx *ctx = (AmmAllocCtx *)vctx;
     if (ctx == NULL || amm_s_host_alloc_ok((const uint8_t *)ctx, (int64_t)sizeof(*ctx), nbytes) == 0) return NULL;
     uint8_t *p = (uint8_t *)malloc((nbytes > 0) ? (size_t)nbytes : 1u);
-    if (p == NULL) return NULL;
-    ctx->buf = p; ctx->len = (size_t)nbytes; return p;
+    if (p != NULL) { ctx->buf = p; ctx->len = (size_t)nbytes; }
+    return p;
 }
 
 #if AMM_PROFILE >= 1
@@ -226,8 +208,8 @@ void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes) {
     if (fail_slot >= 0 && slot == (int64_t)fail_slot) return NULL;
 #endif
     uint8_t *p = (uint8_t *)malloc((size_t)nbytes);
-    if (p == NULL) return NULL;
-    ctx->buf[slot] = p; ctx->len[slot] = (size_t)nbytes; return p;
+    if (p != NULL) { ctx->buf[slot] = p; ctx->len[slot] = (size_t)nbytes; }
+    return p;
 }
 #endif
 
@@ -296,8 +278,8 @@ handle_err:
     int64_t cls = amm_s_classify_raw_rc(raw_rc, 0);
     if (cls > 0) { req->rc = (AmmError)cls; req->err_msg[sizeof(req->err_msg) - 1u] = '\0'; return; }
     *out_trapped = true; req->rc = AMM_ERR_TRAPPED;
-    const char *e = amm_alien_last_error(), *s = (e != NULL && e[0] != '\0') ? e : "amm: runtime trap";
-    (void)amm_s_copy_cstr((uint8_t *)req->err_msg, (int64_t)sizeof(req->err_msg), (const uint8_t *)s);
+    const char *e = amm_alien_last_error();
+    (void)amm_s_copy_cstr((uint8_t *)req->err_msg, ecap, (const uint8_t *)((e != NULL && e[0] != '\0') ? e : "amm: runtime trap"));
 }
 
 static void *amm_worker_main(void *arg) {
@@ -315,8 +297,7 @@ static void *amm_worker_main(void *arg) {
     init_rc = amm_alien_lib_init();
 #endif
     pthread_mutex_lock(&g_cmd_mu);
-    g_init_ok = (init_rc == 0) ? 1 : 0; g_init_done = 1;
-    pthread_cond_broadcast(&g_idle_cv);
+    g_init_ok = (init_rc == 0) ? 1 : 0; g_init_done = 1; pthread_cond_broadcast(&g_idle_cv);
     if (!g_init_ok) { pthread_mutex_unlock(&g_cmd_mu); return NULL; }
     for (;;) {
         while (!g_has_cmd) pthread_cond_wait(&g_cmd_cv, &g_cmd_mu);
@@ -334,8 +315,8 @@ static void *amm_worker_main(void *arg) {
 #endif
                 if (detach_rc != 0 || shut_rc != 0) {
                     pthread_mutex_lock(&g_cmd_mu); g_trapped = g_teardown_failed = true;
-                    snprintf(g_teardown_err, sizeof(g_teardown_err),
-                             "amm: runtime teardown failed (detach=%d, shutdown=%d)", (int)detach_rc, (int)shut_rc);
+                    (void)amm_s_format_teardown_err((uint8_t *)g_teardown_err, (int64_t)sizeof(g_teardown_err),
+                                                    (int64_t)detach_rc, (int64_t)shut_rc);
                     pthread_mutex_unlock(&g_cmd_mu);
                 }
             }
@@ -431,12 +412,11 @@ static AmmError amm_run_image_op(AmmRequest *req, const AmmLimits *limits, AmmIm
 
 #if AMM_PROFILE >= 1
 static AmmError amm_submit_simple_req(AmmRequest *req, AmmCmdKind kind, const uint8_t *data, size_t len, void *out, size_t out_sz) {
-    if (amm_s_spans_overlap((int64_t)(uintptr_t)data, (int64_t)len, (int64_t)(uintptr_t)out, (int64_t)out_sz) != 0)
-        return amm_err(AMM_ERR_INVALID_ARG, "amm: overlapping arguments");
-    AmmError rc = amm_check_in_span(data, len, AMM_W12_INPUT_CAP, "amm: input exceeds 64 MiB limit");
-    if (rc != AMM_OK) return rc;
+    int64_t vr = amm_s_validate_simple_op((int64_t)(uintptr_t)data, (int64_t)len,
+                                          (int64_t)(uintptr_t)out, (int64_t)out_sz, (int64_t)AMM_W12_INPUT_CAP);
+    if (vr != 0) return AMM_VAL_ERR(k_simple_errs, vr);
     memset(req, 0, sizeof(*req)); req->kind = kind; req->in_ptr = data; req->in_len = len;
-    rc = amm_submit(req);
+    AmmError rc = amm_submit(req);
     if (rc != AMM_OK) amm_zero_struct(out, out_sz);
     return rc;
 }
@@ -451,16 +431,19 @@ const char *amm_last_error(void) { return amm_tls_err; }
 void amm_image_free(AmmImage *img) { if (img != NULL) { free(img->data); amm_image_init(img); } }
 void amm_meta_free(AmmMeta *m) { if (m != NULL) { free(m->icc_data); free(m->exif_data); free(m->xmp_data); amm_meta_init(m); } }
 AmmLimits amm_limits_default(void) { AmmLimits l; (void)amm_s_limits_default((uint8_t *)&l, (int64_t)sizeof(l)); return l; }
+uint8_t amm_exif_tiff_orientation(const uint8_t *tiff, size_t len) {
+    return (tiff == NULL || len == 0u) ? 1u : (uint8_t)amm_s_tiff_exif_orient(tiff, (len > 65536u) ? 65536 : (int64_t)len);
+}
 
 AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_orientation) {
     if (out_orientation == NULL) return amm_err(AMM_ERR_INVALID_ARG, "amm: out_orientation is NULL");
-    if (amm_s_spans_overlap((int64_t)(uintptr_t)in, (int64_t)in_len, (int64_t)(uintptr_t)out_orientation, 1) != 0)
-        return amm_err(AMM_ERR_INVALID_ARG, "amm: overlapping exif arguments");
+    int64_t vr = amm_s_validate_simple_op((int64_t)(uintptr_t)in, (int64_t)in_len,
+                                          (int64_t)(uintptr_t)out_orientation, 1, (int64_t)AMM_W12_INPUT_CAP);
+    if (vr == 1) return AMM_VAL_ERR(k_exif_errs, 1);
     *out_orientation = 1u;
-    AmmError rc = amm_check_in_span(in, in_len, AMM_W12_INPUT_CAP, "amm: input exceeds 64 MiB exif_orientation limit");
-    if (rc != AMM_OK) return rc;
+    if (vr != 0) return AMM_VAL_ERR(k_exif_errs, vr);
     AmmRequest req = { .kind = AMM_CMD_EXIF, .in_ptr = in, .in_len = in_len };
-    rc = amm_submit(&req);
+    AmmError rc = amm_submit(&req);
     if (rc == AMM_OK) *out_orientation = req.out_orient;
     return rc;
 }
@@ -517,8 +500,7 @@ AmmError amm_probe(const uint8_t *data, size_t len, AmmProbe *out) {
     if (out == NULL || amm_s_probe_out_valid((const uint8_t *)out, (int64_t)sizeof(*out)) == 0)
         return amm_err(AMM_ERR_INVALID_ARG, "amm: out must be non-NULL and initialized via amm_probe_init");
 #if AMM_PROFILE < 1
-    (void)data; (void)len;
-    return amm_err(AMM_ERR_PROFILE_DISABLED, "amm: probe disabled in AMM_PROFILE=0 (decode-only)");
+    (void)data; (void)len; return amm_err(AMM_ERR_PROFILE_DISABLED, "amm: probe disabled in AMM_PROFILE=0 (decode-only)");
 #else
     AmmRequest req;
     AmmError rc = amm_submit_simple_req(&req, AMM_CMD_PROBE, data, len, out, sizeof(*out));
@@ -557,8 +539,7 @@ AmmError amm_extract_meta(const uint8_t *data, size_t len, AmmMeta *out) {
     if (out == NULL || amm_s_meta_out_valid((const uint8_t *)out, (int64_t)sizeof(*out)) == 0)
         return amm_err(AMM_ERR_INVALID_ARG, "amm: out must be non-NULL, initialized, with all owned pointers NULL");
 #if AMM_PROFILE < 1
-    (void)data; (void)len;
-    return amm_err(AMM_ERR_PROFILE_DISABLED, "amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)");
+    (void)data; (void)len; return amm_err(AMM_ERR_PROFILE_DISABLED, "amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)");
 #else
     AmmRequest req;
     AmmError rc = amm_submit_simple_req(&req, AMM_CMD_EXTRACT_META, data, len, out, sizeof(*out));
@@ -582,13 +563,17 @@ static AmmError amm_shutdown_unlock_finish(void) {
 
 static AmmError amm_shutdown_impl(void) {
     pthread_mutex_lock(&g_cmd_mu);
-    while (g_lifecycle == AMM_LC_STARTING) pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
-    if (g_lifecycle == AMM_LC_INIT) {
-        g_lifecycle = AMM_LC_SHUTDOWN; pthread_cond_broadcast(&g_idle_cv); pthread_cond_broadcast(&g_shutdown_cv);
-        return amm_shutdown_unlock_finish();
+    for (;;) {
+        int64_t act = amm_s_shutdown_action((int64_t)g_lifecycle);
+        if (act == 1) { pthread_cond_wait(&g_idle_cv, &g_cmd_mu); continue; }
+        if (act == 2) { pthread_cond_wait(&g_shutdown_cv, &g_cmd_mu); continue; }
+        if (act == 0) {
+            g_lifecycle = AMM_LC_SHUTDOWN; pthread_cond_broadcast(&g_idle_cv); pthread_cond_broadcast(&g_shutdown_cv);
+            return amm_shutdown_unlock_finish();
+        }
+        if (act == 3) return amm_shutdown_unlock_finish();
+        break;
     }
-    if (g_lifecycle == AMM_LC_DRAINING) while (g_lifecycle != AMM_LC_SHUTDOWN) pthread_cond_wait(&g_shutdown_cv, &g_cmd_mu);
-    if (g_lifecycle == AMM_LC_SHUTDOWN) return amm_shutdown_unlock_finish();
     g_lifecycle = AMM_LC_DRAINING; pthread_cond_broadcast(&g_idle_cv);
     while (g_slot_busy) pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
     AmmRequest stop_req = { .kind = AMM_CMD_STOP };
@@ -603,16 +588,3 @@ static AmmError amm_shutdown_impl(void) {
 AmmError amm_shutdown(void) {
     int s = 0; amm_cancel_disable(&s); AmmError rc = amm_shutdown_impl(); amm_cancel_restore(s); return rc;
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-/* Bind internal-only and profile-1 amm_s_* leaves so shared-library links hide every amm_s_* symbol. */
-__attribute__((used)) static int64_t amm_s_bind_hidden_(int k) {
-    if (k == 1) return amm_s_load_pack_limits(NULL, 0, NULL, 0);
-#if AMM_PROFILE < 1
-    if (k == 2) return amm_s_host_alloc_meta_ok(NULL, 0, 0, 0) + amm_s_check_meta_contract(NULL, 0, NULL, 0);
-    if (k == 3) return amm_s_unpack_probe(NULL, 0, NULL, 0) + amm_s_unpack_meta(NULL, 0, NULL, 0, NULL, 0);
-    if (k == 4) return amm_s_check_thumb_dims(0, 0) + amm_s_validate_camera_nv21(NULL);
-#endif
-    return 0;
-}
-#endif

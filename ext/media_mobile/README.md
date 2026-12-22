@@ -39,7 +39,7 @@ Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK fo
 ## Building
 
 - **Freestanding Typed Alien-S core leaf object (required by `amm_core.c` in both profiles; targets 64-bit little-endian platforms with `sizeof(uintptr_t) == 8`, enforced via compile-time `_Static_assert`):**
-  - `build/alien --alien-s --target x86-64-linux -O2 --verify-ir --file lib/media_core_leaf_s.aln --out-obj /tmp/amm_core_leaf_s.o` (substitute the matching `--target` for AArch64 Linux, Android, iOS, or macOS).
+  - `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --file lib/media_core_leaf_s.aln --out-obj /tmp/amm_core_leaf_s.o` (substitute the matching `--target` for AArch64 Linux, Android, iOS, or macOS).
 - **Native C11 (decode-only):**
   - `build/alien --lib-dir lib --out-obj /tmp/amm_decode.o --lib --strict-types --strict-c-abi --lib-prefix amm_ --file lib/media_ffi_decode_native.aln`
   - `gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Iext/media_mobile/core ext/media_mobile/core/amm_core.c /tmp/amm_decode.o /tmp/amm_core_leaf_s.o -lpthread -lm`
