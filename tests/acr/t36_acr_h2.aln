@@ -1877,6 +1877,83 @@
       (match hp-hi ((h2/HpackErr _) t) (_ nil)))
     t))
 
+;; Anti-CVE tests proving acr_h2_hpack wired to Lean-verified http2_checked + hpack_checked rejects
+;; RFC 9113 5.1.1/6.6 odd-promised/even-parent PUSH_PROMISE, 6.5.2 out-of-range SETTINGS, and
+;; RFC 7541 4.2 unsignaled dynamic-table shrink violations fail-closed.
+(def- test-h2-checked-codec-anticve () -> bool !io
+  (let* ((pp-odd-prom (h2/acr-h2-encode-frame 5 4 1 (cat (hex-bytes "00000003") (bytes-byte 130))))
+         (pp-even-sid (h2/acr-h2-encode-frame 5 4 2 (cat (hex-bytes "00000002") (bytes-byte 130))))
+         (pp-valid (h2/acr-h2-encode-frame 5 4 1 (cat (hex-bytes "00000002") (bytes-byte 130))))
+         (st-bad-push (h2/acr-h2-encode-frame 4 0 0 (hex-bytes "000200000002")))
+         (st-bad-win (h2/acr-h2-encode-frame 4 0 0 (hex-bytes "000480000000")))
+         (st-bad-mfs (h2/acr-h2-encode-frame 4 0 0 (hex-bytes "000500003fff")))
+         (st-ok (h2/acr-h2-encode-frame 4 0 0 (hex-bytes "000200000000000500004000")))
+         (dec-shrunk (h2p/acr-h2-hpack-set-decoder-proto-max (h2p/acr-h2-hpack-new 4096) 128))
+         (dec-shrink-grow (h2p/acr-h2-hpack-set-decoder-proto-max dec-shrunk 256))
+         (upd-128 (h2p/acr-h2-hpack-int-encode 128 32 5))
+         (upd-256 (h2p/acr-h2-hpack-int-encode 256 32 5)))
+    (match (h2/acr-h2-decode-frame pp-odd-prom 16384)
+      ((h2/H2FrameErr code _) (check "http2_checked rejects PUSH_PROMISE odd promised stream ID" (fx= code 1)))
+      (_ (check "http2_checked rejects PUSH_PROMISE odd promised stream ID" nil)))
+    (match (h2/acr-h2-decode-frame pp-even-sid 16384)
+      ((h2/H2FrameErr code _) (check "http2_checked rejects PUSH_PROMISE on even parent stream ID" (fx= code 1)))
+      (_ (check "http2_checked rejects PUSH_PROMISE on even parent stream ID" nil)))
+    (match (h2/acr-h2-decode-frame pp-valid 16384)
+      ((h2/H2FrameOk _ _) (check "http2_checked accepts odd-parent even-promised PUSH_PROMISE" t))
+      (_ (check "http2_checked accepts odd-parent even-promised PUSH_PROMISE" nil)))
+    (match (h2/acr-h2-decode-frame st-bad-push 16384)
+      ((h2/H2FrameErr code _) (check "http2_checked rejects SETTINGS_ENABLE_PUSH=2 with PROTOCOL_ERROR" (fx= code 1)))
+      (_ (check "http2_checked rejects SETTINGS_ENABLE_PUSH=2" nil)))
+    (match (h2/acr-h2-decode-frame st-bad-win 16384)
+      ((h2/H2FrameErr code _) (check "http2_checked rejects SETTINGS_INITIAL_WINDOW_SIZE=2^31 with FLOW_CONTROL_ERROR" (fx= code 3)))
+      (_ (check "http2_checked rejects SETTINGS_INITIAL_WINDOW_SIZE=2^31" nil)))
+    (match (h2/acr-h2-decode-frame st-bad-mfs 16384)
+      ((h2/H2FrameErr code _) (check "http2_checked rejects SETTINGS_MAX_FRAME_SIZE=16383 with PROTOCOL_ERROR" (fx= code 1)))
+      (_ (check "http2_checked rejects SETTINGS_MAX_FRAME_SIZE=16383" nil)))
+    (match (h2/acr-h2-decode-frame st-ok 16384)
+      ((h2/H2FrameOk _ _) (check "http2_checked accepts valid SETTINGS frame" t))
+      (_ (check "http2_checked accepts valid SETTINGS frame" nil)))
+    ;; Real RFC 7541 Section 4.2 decoder ACK-to-header transition: indexed header WITHOUT wire size-update rejected
+    (match (h2p/hpack-decode-block dec-shrunk (hex-bytes "82"))
+      ((h2p/HpDecErr _) (check "hpack_checked rejects indexed header block without required wire size-update after shrink" t))
+      (_ (check "hpack_checked rejects indexed header block without required wire size-update after shrink" nil)))
+    ;; Literal header WITHOUT wire size-update after shrink is also rejected
+    (match (h2p/hpack-decode-block dec-shrunk (hex-bytes "4001610162"))
+      ((h2p/HpDecErr _) (check "hpack_checked rejects literal header block without required wire size-update after shrink" t))
+      (_ (check "hpack_checked rejects literal header block without required wire size-update after shrink" nil)))
+    ;; Wire size-update <= 128 followed by indexed header is accepted and lowers decoder max-size to 128
+    (match (h2p/hpack-decode-block dec-shrunk (cat upd-128 (hex-bytes "82")))
+      ((h2p/HpDecOk hdrs c2)
+       (check "hpack_checked accepts wire size-update + indexed header and updates max-size"
+         (and (fx= (h2p/hpackctx-max-size c2) 128) (equal (car hdrs) (cons ":method" "GET")))))
+      (_ (check "hpack_checked accepts wire size-update + indexed header" nil)))
+    ;; Empty header block WITHOUT required wire size-update while shrink is pending MUST be rejected
+    (match (h2p/hpack-decode-block dec-shrunk "")
+      ((h2p/HpDecErr _) (check "hpack_checked rejects empty header block while dynamic-table shrink is pending" t))
+      (_ (check "hpack_checked rejects empty header block while dynamic-table shrink is pending" nil)))
+    ;; Empty header block when no shrink is pending remains accepted
+    (match (h2p/hpack-decode-block (h2p/acr-h2-hpack-new 4096) "")
+      ((h2p/HpDecOk hdrs _) (check "hpack_checked accepts empty header block when no shrink is pending" (null hdrs)))
+      (_ (check "hpack_checked accepts empty header block when no shrink is pending" nil)))
+    ;; Shrink-then-grow (4096 -> 128 -> 256): skipping min size 128 rejected; out-of-order 256, 128 rejected;
+    ;; signaling 128 then 256 accepted
+    (match (h2p/hpack-decode-block dec-shrink-grow (cat upd-256 (hex-bytes "82")))
+      ((h2p/HpDecErr _) (check "hpack_checked rejects shrink-then-grow when min size update 128 is omitted" t))
+      (_ (check "hpack_checked rejects shrink-then-grow when min size update 128 is omitted" nil)))
+    (match (h2p/hpack-decode-block dec-shrink-grow (cat upd-256 upd-128 (hex-bytes "82")))
+      ((h2p/HpDecErr _) (check "hpack_checked rejects shrink-then-grow out-of-order updates 256 then 128" t))
+      (_ (check "hpack_checked rejects shrink-then-grow out-of-order updates 256 then 128" nil)))
+    (match (h2p/hpack-decode-block dec-shrink-grow (cat upd-128 upd-256 (hex-bytes "82")))
+      ((h2p/HpDecOk _ c3)
+       (check "hpack_checked accepts shrink-then-grow once min size 128 then 256 precede header"
+         (and (fx= (h2p/hpackctx-max-size c3) 256)
+              (match (h2p/hpack-decode-block c3 "") ((h2p/HpDecOk _ _) t) (_ nil)))))
+      (_ (check "hpack_checked accepts shrink-then-grow with 128 then 256" nil)))
+    (match (h2p/hpack-decode-block (h2p/acr-h2-hpack-new 256) (hex-bytes "3fe20182"))
+      ((h2p/HpDecErr _) (check "hpack_checked rejects size update > proto-max" t))
+      (_ (check "hpack_checked rejects size update > proto-max" nil)))
+    t))
+
 ;; Entry point: run HPACK, framing, and multiplexed HTTP/2 client/server tests.
 (def xa-cli-main () -> i64 (!io !actors !dyn !try)
   (test-hpack)
@@ -1889,5 +1966,6 @@
   (test-h2-self-dep-and-settings-regress)
   (test-h2-reader-cursor-linear)
   (test-h2-ping-short-pad-nul)
+  (test-h2-checked-codec-anticve)
   (print "PASS t36_acr_h2: hpack=rfc7541 framing=rfc9113 mux16=ooo flow>128KiB ping=ok rst=ok goaway=ok review=H1-H8,M9-M16")
   0)

@@ -10,11 +10,12 @@
   (export CborV CbInt CbBytes CbText CbArr CbMap CbBool CbNull
           CBOR-SUB-MAX-DEPTH CBOR-SUB-MAX-ITEMS CBOR-SUB-MAX-DOC-ITEMS CBOR-SUB-INT-MAX CBOR-SUB-MAX-BYTES
           CborStep cborstep-val cborstep-off
-          cbor-sub-decode cbor-sub-decode-prefix cbor-sub-utf8-p
+          cbor-sub-decode cbor-sub-decode-strict cbor-sub-decode-prefix cbor-sub-utf8-p
           cbor-sub-map-p cbor-sub-entries cbor-sub-get-int cbor-sub-get-text cbor-sub-int-of cbor-sub-bytes-of cbor-sub-text-of
           cbor-sub-int-keys-p cbor-sub-text-keys-p)
 
   (import result :as res)
+  (import cbor_checked :as cc)
 
   ;; One decoded item of the subset (integers of majors 0 and 1 share CbInt; map entries keep wire order).
   (data CborV
@@ -77,6 +78,24 @@
   ;; Big-endian unsigned value of k bytes at off (k <= 7, so always a fixnum).
   (def- be-loop ((s str) (off i64) (k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (be-loop s (fx+ off 1) (fx- k 1) (fxor (fxshl acc 8) (byte s off)))))
+
+  ;; Zero-allocation scalar argument reader returning (values arg next-off), where next-off = -1 encodes error
+  ;; (reserved/indefinite ai, truncated head, 8-byte high byte != 0, or non-shortest head) and arg >= 0 is the
+  ;; 56-bit argument. Used by scan-item-end so item pre-bounding performs zero heap allocations per CBOR item.
+  (def- read-arg-mv ((s str) (off i64) (end i64) (ai i64)) -> (values i64 i64)
+    (cond
+      ((fx< ai 24) (values ai off))
+      ((fx> ai 27) (values 0 -1))
+      (t
+       (let ((k (cond ((fx= ai 24) 1) ((fx= ai 25) 2) ((fx= ai 26) 4) (t 8))))
+         (if (fx> k (fx- end off)) (values 0 -1)
+           (let ((v (if (fx= k 8)
+                      (if (fx= (byte s off) 0) (be-loop s (fx+ off 1) 7 0) -1)
+                      (be-loop s off k 0)))
+                 (floor (cond ((fx= k 1) 24) ((fx= k 2) 256) ((fx= k 4) 65536) (t 4294967296))))
+             (if (or (fx< v 0) (fx< v floor))
+               (values 0 -1)
+               (values v (fx+ off k)))))))))
 
   ;; Argument of a head with additional info ai whose argument bytes start at off: (value . next-off), shortest form
   ;; enforced; an 8-byte argument must have a zero first byte (larger values exceed every subset bound).
@@ -196,20 +215,91 @@
   (def- size-ok-p ((s str) (max-bytes i64)) -> bool
     (and (fx> max-bytes 0) (fx<= max-bytes (CBOR-SUB-MAX-BYTES)) (fx<= (len s) max-bytes)))
 
-  ;; Decode exactly one item consuming all of s (trailing bytes rejected).
-  (def cbor-sub-decode ((s str) (max-bytes i64)) -> (res/Result CborV str)
-    (if (not (size-ok-p s max-bytes)) (res/Err "cbor-sub: input too large")
-      (match (decode-at s 0 (len s) 0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok st) (if (fx= (cborstep-off st) (len s)) (res/Ok (cborstep-val st)) (res/Err "cbor-sub: trailing bytes"))))))
+  ;; Copy s[off..off+n) into a fresh u8-vec without slicing an intermediate string.
+  (def- copy-slice-u8 ((s str) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i n) dst (copy-slice-u8 s off (fx+ i 1) n (u8-vec-set dst i (byte s (fx+ off i))))))
 
-  ;; Decode one item of s starting at off whose encoding spans at most max-bytes; returns the item and its end.
+  ;; Decode exactly one item consuming all of s (trailing bytes rejected), pre-validated fail-closed via
+  ;; Lean-verified cbor_checked/cbor-validate before allocating any CborV AST.
+  (def cbor-sub-decode ((s str) (max-bytes i64)) -> (res/Result CborV str)
+    (let ((n (len s)))
+      (cond
+        ((not (size-ok-p s max-bytes)) (res/Err "cbor-sub: input too large"))
+        ((fx= n 0) (res/Err "cbor-sub: truncated input"))
+        (t
+         (let* ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 s))
+                (rc (cc/cbor-validate ub 0 n (fx+ (CBOR-SUB-MAX-DEPTH) 1) (CBOR-SUB-MAX-DOC-ITEMS) nil t)))
+           (if (not (fx= rc n))
+             (res/Err "cbor-sub: rejected by checked CBOR validator")
+             (match (decode-at s 0 n 0 0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok st) (if (fx= (cborstep-off st) n) (res/Ok (cborstep-val st)) (res/Err "cbor-sub: trailing bytes"))))))))))
+
+  ;; Opt-in strict CTAP2 / RFC 8949 Core Deterministic CBOR decoder (enforces shortest encodings,
+  ;; strictly increasing bytewise map-key order, and duplicate-key rejection via Lean-verified cbor_checked).
+  (def cbor-sub-decode-strict ((s str) (max-bytes i64)) -> (res/Result CborV str)
+    (let ((n (len s)))
+      (cond
+        ((not (size-ok-p s max-bytes)) (res/Err "cbor-sub: input too large"))
+        ((fx= n 0) (res/Err "cbor-sub: truncated input"))
+        (t
+         (let* ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 s))
+                (rc (cc/cbor-validate ub 0 n (fx+ (CBOR-SUB-MAX-DEPTH) 1) (CBOR-SUB-MAX-DOC-ITEMS) t t)))
+           (if (not (fx= rc n))
+             (res/Err "cbor-sub: rejected by deterministic checked CBOR validator")
+             (match (decode-at s 0 n 0 0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok st) (if (fx= (cborstep-off st) n) (res/Ok (cborstep-val st)) (res/Err "cbor-sub: trailing bytes"))))))))))
+
+  ;; Zero-alloc loop scanning cnt consecutive child items in s[pos..end) for item-span pre-bounding.
+  (def- scan-items-loop ((s str) (pos i64) (end i64) (depth i64) (items i64) (cnt i64)) -> (values i64 i64)
+    (if (fx<= cnt 0)
+      (values pos items)
+      (bind ((np i64) (nit i64)) (scan-item-end s pos end depth items)
+        (if (fx< np 0) (values -1 0) (scan-items-loop s np end depth nit (fx- cnt 1))))))
+
+  ;; Zero-alloc pre-scan returning exact (item-end, total-items) for one subset CBOR item at s[off..end),
+  ;; or (-1, 0) if malformed/over-budget, so cbor-sub-decode-prefix copies ONLY the item bytes (never suffix).
+  (def- scan-item-end ((s str) (off i64) (end i64) (depth i64) (items i64)) -> (values i64 i64)
+    (cond
+      ((or (fx>= off end) (fx>= items (CBOR-SUB-MAX-DOC-ITEMS))) (values -1 0))
+      (t
+       (let* ((ib (byte s off)) (major (fxshr ib 5)) (ai (fxand ib 31)) (it (fx+ items 1)))
+         (cond
+           ((fx= major 6) (values -1 0))
+           ((fx= major 7) (if (and (fx>= ai 20) (fx<= ai 22)) (values (fx+ off 1) it) (values -1 0)))
+           (t
+            (bind ((v i64) (p i64)) (read-arg-mv s (fx+ off 1) end ai)
+              (cond
+                ((fx< p 0) (values -1 0))
+                ((fx<= major 1) (if (fx> v (CBOR-SUB-INT-MAX)) (values -1 0) (values p it)))
+                ((fx<= major 3) (if (fx> v (fx- end p)) (values -1 0) (values (fx+ p v) it)))
+                ((or (fx>= depth (CBOR-SUB-MAX-DEPTH)) (fx> v (CBOR-SUB-MAX-ITEMS)) (fx> v (fx- end p)))
+                 (values -1 0))
+                (t (scan-items-loop s p end (fx+ depth 1) it (if (fx= major 4) v (fx* v 2))))))))))))
+
+  ;; Decode one item of s starting at off whose encoding spans at most max-bytes; returns the item and its end,
+  ;; pre-validated fail-closed via Lean-verified cbor_checked/cbor-validate copying ONLY the exact item span.
   (def cbor-sub-decode-prefix ((s str) (off i64) (max-bytes i64)) -> (res/Result CborStep str)
     (cond
       ((or (fx< off 0) (fx> off (len s))) (res/Err "cbor-sub: offset outside input"))
       ((or (fx<= max-bytes 0) (fx> max-bytes (CBOR-SUB-MAX-BYTES))) (res/Err "cbor-sub: input too large"))
-      (t (let ((end (if (fx> (fx- (len s) off) max-bytes) (fx+ off max-bytes) (len s))))
-           (decode-at s off end 0 0)))))
+      (t
+       (let* ((avail (fx- (len s) off))
+              (span (if (fx> avail max-bytes) max-bytes avail)))
+         (if (fx<= span 0)
+           (res/Err "cbor-sub: truncated input")
+           (bind ((item-end i64) (_it i64)) (scan-item-end s off (fx+ off span) 0 0)
+             (if (fx< item-end 0)
+               (res/Err "cbor-sub: rejected by checked CBOR validator")
+               (let* ((item-len (fx- item-end off))
+                      (ub (if (and (fx= off 0) (fx= item-len (len s)))
+                            (u8-vec-copy-str (u8-vec-make item-len 0) 0 s)
+                            (copy-slice-u8 s off 0 item-len (u8-vec-make item-len 0))))
+                      (rc (cc/cbor-validate ub 0 item-len (fx+ (CBOR-SUB-MAX-DEPTH) 1) (CBOR-SUB-MAX-DOC-ITEMS) nil t)))
+                 (if (not (fx= rc item-len))
+                   (res/Err "cbor-sub: rejected by checked CBOR validator")
+                   (decode-at s off item-end 0 0))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Typed accessors

@@ -1649,6 +1649,32 @@
 (def perf-fixtures () -> str
   (string-join (case-lines (perf-cases) nil) "\n"))
 
+;; Anti-CVE regressions for Lean-verified wasm_checked wiring in wasm_bin and wasm-decode-strict.
+(def- t-wasm-checked-strict ((tl Tally)) -> Tally
+  (let ((ok-mod (bstr (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0)))
+        (bad-magic (bstr (list 0 97 115 120 1 0 0 0)))
+        (bad-ver (bstr (list 0 97 115 109 2 0 0 0)))
+        (ooo-sec (bstr (list 0 97 115 109 1 0 0 0 7 1 0 1 1 0)))
+        (overlong-leb (bstr (list 0 97 115 109 1 0 0 0 1 128 128 128 128 128 0)))
+        (bad-custom-utf8 (bstr (list 0 97 115 109 1 0 0 0 0 3 2 195 40)))
+        (trunc-sec (bstr (list 0 97 115 109 1 0 0 0 1 10 1 96))))
+    (->> tl
+      (ckb "wasm-decode-strict accepts valid minimal module"
+        (match (w/wasm-decode-strict ok-mod) ((r/Ok _) t) (_ nil)))
+      (ckb "wasm-envelope-valid? accepts valid minimal module" (wb/wasm-envelope-valid? ok-mod nil))
+      (ckb "wasm-decode-strict rejects bad magic"
+        (match (w/wasm-decode-strict bad-magic) ((r/Err _) t) (_ nil)))
+      (ckb "wasm-decode-strict rejects bad binary version"
+        (match (w/wasm-decode-strict bad-ver) ((r/Err _) t) (_ nil)))
+      (ckb "wasm-decode-strict rejects out-of-order sections"
+        (match (w/wasm-decode-strict ooo-sec) ((r/Err _) t) (_ nil)))
+      (ckb "wasm-decode-strict rejects overlong >5-byte LEB128 section length"
+        (match (w/wasm-decode-strict overlong-leb) ((r/Err _) t) (_ nil)))
+      (ckb "wasm-decode-strict rejects invalid UTF-8 custom section name"
+        (match (w/wasm-decode-strict bad-custom-utf8) ((r/Err _) t) (_ nil)))
+      (ckb "wasm-decode-strict rejects truncated section payload"
+        (match (w/wasm-decode-strict trunc-sec) ((r/Err _) t) (_ nil))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1659,7 +1685,8 @@
               (t-review)
               (t-perf)
               (t-super-regress)
-              (t-work-bounds))))
+              (t-work-bounds)
+              (t-wasm-checked-strict))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
