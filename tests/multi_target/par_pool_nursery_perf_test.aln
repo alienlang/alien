@@ -134,15 +134,31 @@
                     ", data-vaddr=" (str rw-va) " mod 64=" (str (fxand rw-va 63)) ")")))
       (list rw-va va))))
 
+;; Emits `n` tiny non-inlined helper functions (~64 B each on AArch64) so `code-end` crosses 4 KiB page boundaries
+;; and hits both `align-p = t` (`data-vaddr mod 64 == 0`) and `align-p = nil` (`data-vaddr mod 64 != 0`).
+(def- a64-pad-helpers ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (a64-pad-helpers (fx+ i 1) n
+      (cat acc "(def padh" (str i) " ((x i64)) -> i64 (fx+ (fx* x " (str (fx+ 3 (fx* i 2))) ") " (str (fx+ 1 i)) "))\n"))))
+
+;; Emits a call sum over `padh0..padh{n-1}` so all helpers remain reachable.
+(def- a64-pad-calls ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (a64-pad-calls (fx+ i 1) n (cat "(fx+ " acc " (padh" (str i) " x))"))))
+
 ;; Generates a small AArch64 parallel probe with varying code length to hit both aligned and unaligned data-vaddr mod 64.
 (def- src-a64-pad-probe ((pad i64)) -> str
-  (let ((body (cond
-                ((fx= pad 0) "x")
-                ((fx= pad 1) "(fx+ (fx* x 3) 1)")
-                ((fx= pad 2) "(fx+ (fx* (fx+ x 1) 5) (fx- x 2))")
-                ((fx= pad 3) "(fx+ (fx* (fx+ x 1) 7) (fx+ (fx* x 3) (fx- x 5)))")
-                (t "(fx+ (fx* (fx+ x 1) 9) (fx+ (fx* x 11) (fx+ (fx* x 13) (fx- x 7))))"))))
-    (cat "(def- padfn ((x i64)) -> i64 " body ")\n"
+  (let* ((nh (cond ((fx<= pad 3) 0) ((fx= pad 4) 12) ((fx= pad 5) 28) (t 48)))
+         (body (cond
+                 ((fx= pad 0) "x")
+                 ((fx= pad 1) "(fx+ (fx* x 3) 1)")
+                 ((fx= pad 2) "(fx+ (fx* (fx+ x 1) 5) (fx- x 2))")
+                 ((fx= pad 3) "(fx+ (fx* (fx+ x 1) 7) (fx+ (fx* x 3) (fx- x 5)))")
+                 (t (a64-pad-calls 0 nh "x")))))
+    (cat (a64-pad-helpers 0 nh "")
+         "(def- padfn ((x i64)) -> i64 " body ")\n"
          "(def main () -> i64 !io\n"
          "  (let ((out (pmap-vec (lambda ((k i64)) -> i64 (padfn k)) (vec 0 1 2 3))))\n"
          "    (print (str (vec-ref out 0))) 0))\n")))
@@ -152,7 +168,7 @@
   (cond
     ((and seen-al seen-un)
      (progn (print "PASS aarch64 direct static ELF64 rt_pool_l0_done mod 64 == 0 (both data-vaddr mod 64 == 0 and != 0)") 0))
-    ((fx>= pad 5)
+    ((fx>= pad 7)
      (error "check-a64-l0-done-align: failed to observe both aligned and unaligned data-vaddr mod 64"))
     (t
      (let* ((psrc (cat dir "/a64_pad_" (str pad) ".aln"))

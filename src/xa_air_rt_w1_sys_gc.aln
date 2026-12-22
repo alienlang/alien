@@ -6,15 +6,19 @@
 ;;; --------------------------------------------------------------------------
 
 ;; Shared inline Cheney copy-or-forward AST form for a moving heap pointer `op` (header `chdr`, tag `tg`) stored
-;; into `[dst-base + dst-off]`. When `maj-p` is non-nil, >= 256 KiB LOS-eligible leaves pause inside the `>= 40` arm.
+;; into `[dst-base + dst-off]`, updating `lpe` (end of last pointer-bearing promoted object) only on non-leaf copies
+;; (bitmask `577282362` = `0x2268a13a`). Mode `maj-p`: `t` enables >= 256 KiB major LOS pause + local `lpe`,
+;; `'stp` writes `lpe` directly to `(store i64 stp 8 ...)` (eliminating the `lpe` register), `nil` uses local `lpe`.
 (def xa-air-rt-w1s-gc-copy-slot (op chdr tg dst-base dst-off maj-p)
-  (let ((mp (if maj-p
+  (let ((mp (if (eq maj-p t)
               (xa-std-parse-lisp "(if (u>= ctot 262144) (if (!= (and (shr 2156005508 (shr (and $h 248) 3)) 1) 0) (ret (ptr->i64 to_p) scan)))")
-              nil)))
+              nil))
+        (lu1 (if (eq maj-p 'stp) '(store i64 stp 8 (ptr->i64 to_p)) '(set! lpe (ptr->i64 to_p))))
+        (lu2 (if (eq maj-p 'stp) '(store i64 stp 8 (+ np 24)) '(set! lpe (+ np 24)))))
     (xa-air-rt-tmpl-p
-      "(if (!= $h 6152) (if (!= (and $h 1) 0) (store i64 (i64->ptr $b) $o (or (- $h 1) $t)) (let ((ctot i64 (shr $h 8))) (if (u>= ctot 40) (progn ($@ $m) (store i64 to_p 0 $h) (let ((off i64 (- ctot 32))) (while (> off 8) (vstore (vec i8 16) to_p off (vload (vec i8 16) $p off)) (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) $p (+ off 16))) (set! off (- off 32))) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (vstore (vec i8 16) to_p 24 (vload (vec i8 16) $p 24)))) (progn (store i64 to_p 0 $h) (if (== ctot 24) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (if (== ctot 32) (progn (store i64 to_p 8 (load i64 $p 8)) (vstore (vec i8 16) to_p 16 (vload (vec i8 16) $p 16))) (if (== ctot 16) (store i64 to_p 8 (load i64 $p 8))))))) (store i64 $p 0 (or (ptr->i64 to_p) 1)) (store i64 (i64->ptr $b) $o (or (ptr->i64 to_p) $t)) (set! to_p (ptr+ to_p ctot)))) (let ((np i64 (ptr->i64 to_p))) (store i64 to_p 0 6152) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (store i64 $p 0 (or np 1)) (store i64 (i64->ptr $b) $o (or np $t)) (set! to_p (ptr+ to_p 24))))"
-      "$p $h $t $b $o $m"
-      (list op chdr tg dst-base dst-off (if (null mp) nil (xa-air-rt-tmpl-s1 mp '$h chdr))))))
+      "(if (!= $h 6152) (if (!= (and $h 1) 0) (store i64 (i64->ptr $b) $o (or (- $h 1) $t)) (let ((ctot i64 (shr $h 8))) (if (u>= ctot 40) (progn ($@ $m) (store i64 to_p 0 $h) (let ((end i64 (- ctot 32)) (off i64 8)) (while (u< off end) (vstore (vec i8 16) to_p off (vload (vec i8 16) $p off)) (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) $p (+ off 16))) (set! off (+ off 32))) (vstore (vec i8 16) to_p end (vload (vec i8 16) $p end)) (vstore (vec i8 16) to_p (+ end 16) (vload (vec i8 16) $p (+ end 16))))) (progn (store i64 to_p 0 $h) (if (== ctot 24) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (if (== ctot 32) (progn (store i64 to_p 8 (load i64 $p 8)) (vstore (vec i8 16) to_p 16 (vload (vec i8 16) $p 16))) (if (== ctot 16) (store i64 to_p 8 (load i64 $p 8))))))) (store i64 $p 0 (or (ptr->i64 to_p) 1)) (store i64 (i64->ptr $b) $o (or (ptr->i64 to_p) $t)) (set! to_p (ptr+ to_p ctot)) (if (!= (and (shr 577282362 (shr (and $h 248) 3)) 1) 0) $l))) (let ((np i64 (ptr->i64 to_p))) (store i64 to_p 0 6152) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) $p 8)) (store i64 $p 0 (or np 1)) (store i64 (i64->ptr $b) $o (or np $t)) (set! to_p (ptr+ to_p 24)) $k))"
+      "$p $h $t $b $o $m $l $k"
+      (list op chdr tg dst-base dst-off (if (null mp) nil (xa-air-rt-tmpl-s1 mp '$h chdr)) lu1 lu2))))
 
 ;; Single-slot moving-pointer copy helper for zero-spill major Cheney scans (no sbin).
 (def- xa-air-rt-w1s-gc-major-fast-slot (ov-expr dst-base dst-off)
@@ -114,9 +118,9 @@
 (def xa-air-rt-w1s-gc-wrap-major-fast (name gen-br pair-br)
   (list 'routine name '((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) '-> '(i64 i64)
     '(attrs noguard)
-    (list 'let '((scan i64 scan_s) (to_p ptr (i64->ptr to_p_in)) (tnsz i64 (and (+ nsz 7) -8))
-                 (tosz i64 (and (+ osz 7) -8)))
-      (list 'while '(u< scan (ptr->i64 to_p))
+    (list 'let '((scan i64 scan_s) (to_p ptr (i64->ptr to_p_in)) (lpe i64 to_p_in)
+                 (tnsz i64 (and (+ nsz 7) -8)) (tosz i64 (and (+ osz 7) -8)))
+      (list 'while '(u< scan lpe)
         (list 'let '((hdr i64 (load i64 (i64->ptr scan) 0))) (list 'if '(!= hdr 6152) gen-br pair-br)))
       '(ret (ptr->i64 to_p) 0))))
 
@@ -399,6 +403,23 @@
                                  (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0))) 0))
               (sys-void madvise (+ base sk) (- sz sk) (select pop 23 14)))))
         (portable (ret))))
+    ;; Demand-driven 2 MiB virgin old-gen write-populate step on main thread (returns next watermark or -1 at `oe`).
+    (routine "rt_w1s_old_pf_step" ((tp i64) (oe i64)) -> (i64)
+      (attrs noguard)
+      (impl
+        (linux-kernel
+          (impl
+            (x86-64
+              (if (!= (tc-load non-main) 0) (ret -1))
+              (let* ((p0 i64 (and (+ tp 4095) -4096))
+                     (rem i64 (if (u> oe p0) (- oe p0) 0))
+                     (chunk i64 (if (u> rem 2097152) 2097152 rem)))
+                (if (u< chunk 65536) (ret -1))
+                (call-void "rt_w1s_thp_hint" p0 chunk -1)
+                (let ((nxt i64 (+ p0 chunk)))
+                  (ret (if (u>= nxt oe) -1 nxt)))))
+            (portable (ret -1))))
+        (portable (ret -1))))
     ;; Huge-page hint (rt_w1s_thp_hint) for a GC heap region [base, base + sz) that collections fill front to back (an
     ;; old generation or a major GC to-space): a worker thread's region from 16 MiB up is hinted whole (pool scratch
     ;; heaps refill from their base on every job), any other only past its first 2 MiB, so a small promotion (a short
@@ -1640,8 +1661,8 @@
     ;; doubling cur when 4*surv + 6*stk >= cur (heap survival >= 1/4 of cur, or main stack bytes/8 >= 1/6 of cur), jumping
     ;; to nursery-size only after proven sustained multi-collection survival (no temporary lift sne, cur >= 2 MiB,
     ;; surv >= cur/4, prior old live prev_gl >= 512 KiB, and either gl >= 4 MiB or 4*gl >= gc-bytes-alloc; or surv >= 4 MiB
-    ;; and prev_gl >= 4 MiB). Long-running moderate-survival programs (16*work >= cur, gl >= cur, alloc >= 16*cur) double,
-    ;; and sub-2 MiB pool-worker nurseries jump to 2 MiB on high survival and double every 16th minor GC on churn.
+    ;; and prev_gl >= 4 MiB). Long-running moderate-survival programs double when 32*surv >= cur and either gl >= cur
+    ;; or (gl >= cur/4 and alloc >= 8*cur), and sub-2 MiB pool-worker nurseries jump to 2 MiB on high survival and double every 16th minor GC on churn.
     (parse-s "rt_w1s_nursery_next_end" ((ns i64) (ne i64) (surv i64)) (i64) (attrs noguard)
       "(routine \"rt_w1s_nursery_next_end\" ((ns i64) (ne i64) (surv i64)) -> (i64) (attrs noguard) (let*
       ((tc i64 (tc-load base)) (nm i64 (tc-load non-main)) (sb i64 (tc-load sandbox))
@@ -1661,7 +1682,8 @@
       (if (or (and (== sne 0) (u>= cur 2097152) (u>= surv (shr cur 2)) (u>= prev_gl 524288)
       (or (u>= gl 4194304) (u>= (shl gl 2) (tc-load gc-bytes-alloc))))
       (and (u>= surv 4194304) (u>= prev_gl 4194304))) nsz (if (and (!= wsub 0) (u>= surv 98304)) 2097152 (shl cur 1)))
-      (if (or (and (u>= (shl work 4) cur) (u>= gl cur) (u>= (tc-load gc-bytes-alloc) (shl cur 4)))
+      (if (or (and (u>= (shl surv 5) cur)
+      (or (u>= gl cur) (and (u>= gl (shr cur 2)) (u>= (tc-load gc-bytes-alloc) (shl cur 3)))))
       (and (!= wsub 0) (== (and (tc-load gc-minor-cnt) 15) 0))) (shl cur 1)
       (if (and (== surv 0) (u>= cur 4194304) (u>= gl 4194304) (u< work 2048)) (shr cur 1) cur)))))
       (if (u> nxt nsz) (set! nxt nsz)) (if (and (== nm 0) (u< cur s0) (u< nxt nsz))

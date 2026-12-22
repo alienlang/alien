@@ -5,32 +5,32 @@
 ;;; Factored oversized Alien-S routine forms (shared-piece pattern)
 ;;; --------------------------------------------------------------------------
 
-;; Single-slot nursery copy helper for `rt_w1s_gc_scan_minor_loop` (zero spills).
-(def- xa-air-rt-w1s-gc-minor-slot-local (ov-expr dst-base dst-off)
+;; Single-slot nursery copy helper for minor GC scanners (`mode`: `'stp` writes `lpe` to `stp[8]`, `nil` uses local `lpe`).
+(def- xa-air-rt-w1s-gc-minor-slot-local (ov-expr dst-base dst-off mode)
   (list 'let (list (list 'ov 'i64 ov-expr))
     (list 'if '(and (u< (- ov ns) tagged_span) (u< (- (and ov 7) 1) 6))
       (list 'let* '((tg i64 (and ov 7)) (op ptr (i64->ptr (and ov -8))) (chdr i64 (load i64 op 0)))
-        (xa-air-rt-w1s-gc-copy-slot 'op 'chdr 'tg dst-base dst-off nil)))))
+        (xa-air-rt-w1s-gc-copy-slot 'op 'chdr 'tg dst-base dst-off mode)))))
 
-;; Pair (hdr == 6152) branch of `rt_w1s_gc_scan_minor_loop`: zero-spill 2x-MLP across car/cdr (3 copy-slot bodies).
+;; Pair (hdr == 6152) branch of `rt_w1s_gc_scan_minor_fast_loop`: zero-spill 2x-MLP across car/cdr (3 copy-slot bodies).
 (def- xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-pair-scan ()
-  (list 'let '((ps i64 scan)
-               (ov0 i64 (load i64 (i64->ptr scan) 8))
-               (ov1 i64 (load i64 (i64->ptr scan) 16)))
-    '(set! scan (+ scan 24))
-    (list 'if '(and (u< (- ov0 ns) tagged_span) (u< (- (and ov0 7) 1) 6))
-      (list 'let* '((tg0 i64 (and ov0 7)) (op0 ptr (i64->ptr (and ov0 -8))) (chdr0 i64 (load i64 op0 0))
-                  (chdr1 i64 0))
-        '(if (and (u< (- ov1 ns) tagged_span) (u< (- (and ov1 7) 1) 6))
-           (set! chdr1 (load i64 (i64->ptr (and ov1 -8)) 0)))
-        (xa-air-rt-w1s-gc-copy-slot 'op0 'chdr0 'tg0 'ps 8 nil)
-        (list 'if '(!= chdr1 0)
-          (list 'let '((tg1 i64 (and ov1 7)) (op1 ptr (i64->ptr (and ov1 -8))))
-            '(if (== (ptr->i64 op1) (ptr->i64 op0)) (set! chdr1 (load i64 op1 0)))
-            (xa-air-rt-w1s-gc-copy-slot 'op1 'chdr1 'tg1 'ps 16 nil))))
-      (xa-air-rt-w1s-gc-minor-slot-local 'ov1 'ps 16))))
+  (list 'progn
+    (list 'let '((ov0 i64 (load i64 (i64->ptr scan) 8))
+                 (ov1 i64 (load i64 (i64->ptr scan) 16)))
+      (list 'if '(and (u< (- ov0 ns) tagged_span) (u< (- (and ov0 7) 1) 6))
+        (list 'let* '((tg0 i64 (and ov0 7)) (op0 ptr (i64->ptr (and ov0 -8))) (chdr0 i64 (load i64 op0 0))
+                    (chdr1 i64 0))
+          '(if (and (u< (- ov1 ns) tagged_span) (u< (- (and ov1 7) 1) 6))
+             (set! chdr1 (load i64 (i64->ptr (and ov1 -8)) 0)))
+          (xa-air-rt-w1s-gc-copy-slot 'op0 'chdr0 'tg0 'scan 8 'stp)
+          (list 'if '(!= chdr1 0)
+            (list 'let '((tg1 i64 (and ov1 7)) (op1 ptr (i64->ptr (and ov1 -8))))
+              '(if (== (ptr->i64 op1) (ptr->i64 op0)) (set! chdr1 (load i64 op1 0)))
+              (xa-air-rt-w1s-gc-copy-slot 'op1 'chdr1 'tg1 'scan 16 'stp))))
+        (xa-air-rt-w1s-gc-minor-slot-local 'ov1 'scan 16 'stp)))
+    '(set! scan (+ scan 24))))
 
-;; Generic (hdr != 6152) branch of `rt_w1s_gc_scan_minor_loop`: zero-spill 1-slot loop with fast paths for strings (16),
+;; Generic (hdr != 6152) branch of `rt_w1s_gc_scan_minor_fast_loop`: zero-spill 1-slot loop with fast paths for strings (16),
 ;; HAMT nodes (232), maps (168, root at +16), vectors (104), and closures (32).
 (def- xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-generic-scan ()
   (list 'let '((sub i64 (and hdr 248)) (totb i64 (shr hdr 8)) (sb i64 0) (se i64 0))
@@ -46,38 +46,77 @@
                (progn (set! sb (+ scan 32)) (set! se (+ scan totb)))
                (progn (set! sb (+ scan 8)) (set! se (+ scan 16))))))))
     '(set! scan (+ scan totb))
+    '(store i64 stp 24 scan)
     (list 'while '(u< sb se)
-      (xa-air-rt-w1s-gc-minor-slot-local '(load i64 (i64->ptr sb) 0) 'sb 0)
-      '(set! sb (+ sb 8)))))
+      '(if (u>= (ptr->i64 to_p) (load i64 stp 16))
+         (progn (store i64 stp 0 (ptr->i64 to_p))
+           (store i64 stp 32 sb) (store i64 stp 40 se) (ret 1)))
+      (xa-air-rt-w1s-gc-minor-slot-local '(load i64 (i64->ptr sb) 0) 'sb 0 'stp)
+      '(set! sb (+ sb 8)))
+    '(set! scan (load i64 stp 24))))
 
-;; Builds compact single-body minor-GC remset scanner `rt_w1s_gc_scan_remset_minor`, pausing on bit-0 entries.
+;; Builds compact single-body minor-GC remset scanner `rt_w1s_gc_scan_remset_minor`, pausing on bit-0 entries
+;; or when `to_p` reaches virgin old-gen watermark `pf_end` (driver calls `rt_w1s_old_pf_step`), while tracking
+;; `lpe` (end of last pointer-bearing promoted object) in `st_p[8]` so trailing leaf runs skip Cheney scanning.
 (def- xa-air-rt-w1s-gc-scan-remset-minor-form ()
   (list 'routine "rt_w1s_gc_scan_remset_minor"
-    '((rbuf i64) (ri_in i64) (rcnt i64) (ns i64) (nsz i64) (to_slot i64)) '-> '(i64)
+    '((rbuf i64) (ri_in i64) (rcnt i64) (ns i64) (nsz i64) (st_p i64)) '-> '(i64)
     '(attrs noguard)
-    (list 'let '((ri i64 ri_in)
-                 (tagged_span i64 (and (+ nsz 7) -8))
-                 (to_p ptr (i64->ptr (load i64 (i64->ptr to_slot) 0))))
+    (list 'let* '((ri i64 ri_in)
+                  (tagged_span i64 (and (+ nsz 7) -8))
+                  (to_slot i64 (load i64 (i64->ptr st_p) 0))
+                  (to_p ptr (i64->ptr (load i64 (i64->ptr to_slot) 0)))
+                  (lpe i64 (load i64 (i64->ptr st_p) 8))
+                  (pf_end i64 (load i64 (i64->ptr st_p) 16)))
       (list 'while '(< ri rcnt)
         (list 'let '((slot_addr i64 (loadx i64 (i64->ptr rbuf) ri 8 0)))
-          '(if (!= (and slot_addr 1) 0) (progn (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p)) (ret ri)))
-          (xa-air-rt-w1s-gc-minor-slot-local '(load i64 (i64->ptr slot_addr) 0) 'slot_addr 0)
+          '(if (or (!= (and slot_addr 1) 0) (u>= (ptr->i64 to_p) pf_end))
+             (progn (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))
+               (store i64 (i64->ptr st_p) 8 lpe) (ret ri)))
+          (xa-air-rt-w1s-gc-minor-slot-local '(load i64 (i64->ptr slot_addr) 0) 'slot_addr 0 nil)
           '(set! ri (+ ri 1))))
       '(store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))
+      '(store i64 (i64->ptr st_p) 8 lpe)
       '(ret ri))))
 
-;; Rebuilds the call-free leaf `rt_w1s_gc_scan_minor_loop` routine from zero-spill pair and generic branches.
-(def- xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-form ()
-  (list 'routine "rt_w1s_gc_scan_minor_loop" '((scan_s i64) (to_p_in i64) (ns i64) (nsz i64)) '-> '(i64)
-    '(attrs noguard)
-    (list 'let
-      '((scan i64 scan_s) (to_p ptr (i64->ptr to_p_in)) (tagged_span i64 (and (+ nsz 7) -8)))
-      (list 'while '(u< scan (ptr->i64 to_p))
-        (list 'let '((hdr i64 (load i64 (i64->ptr scan) 0)))
-          (list 'if '(!= hdr 6152)
-            (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-generic-scan)
-            (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-pair-scan))))
-      '(ret (ptr->i64 to_p)))))
+;; Rebuilds the call-free leaf `rt_w1s_gc_scan_minor_fast_loop` (keeping `lpe`/`pf_end` in L1 `stp[8]`/`stp[16]`
+;; for zero stack spills, pausing with return 1 on `to_p >= pf_end`) and its `rt_w1s_gc_scan_minor_loop` driver.
+(def- xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms ()
+  (list
+    (list 'routine "rt_w1s_gc_scan_minor_fast_loop" '((st_p i64) (ns i64) (nsz i64)) '-> '(i64)
+      '(attrs noguard)
+      (list 'let*
+        '((stp ptr (i64->ptr st_p)) (to_p ptr (i64->ptr (load i64 stp 0)))
+          (sb0 i64 (load i64 stp 32)) (tagged_span i64 (and (+ nsz 7) -8)))
+        (list 'if '(!= sb0 0)
+          (list 'let '((sb i64 sb0) (se i64 (load i64 stp 40)))
+            (list 'while '(u< sb se)
+              '(if (u>= (ptr->i64 to_p) (load i64 stp 16))
+                 (progn (store i64 stp 0 (ptr->i64 to_p))
+                   (store i64 stp 32 sb) (store i64 stp 40 se) (ret 1)))
+              (xa-air-rt-w1s-gc-minor-slot-local '(load i64 (i64->ptr sb) 0) 'sb 0 'stp)
+              '(set! sb (+ sb 8)))))
+        (list 'let '((scan i64 (load i64 stp 24)))
+          (list 'while '(u< scan (load i64 stp 8))
+            '(if (u>= (ptr->i64 to_p) (load i64 stp 16))
+               (progn (store i64 stp 0 (ptr->i64 to_p))
+                 (store i64 stp 24 scan) (store i64 stp 32 0) (ret 1)))
+            (list 'let '((hdr i64 (load i64 (i64->ptr scan) 0)))
+              (list 'if '(!= hdr 6152)
+                (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-generic-scan)
+                (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-pair-scan)))))
+        '(store i64 stp 0 (ptr->i64 to_p))
+        '(ret 0)))
+    '(routine "rt_w1s_gc_scan_minor_loop" ((scan_s i64) (to_p_in i64) (lpe_in i64) (ns i64) (nsz i64)) -> (i64)
+      (attrs noguard)
+      (let* ((oe i64 (tc-load old-end))
+             (stp ptr (alloca 48))
+             (pf0 i64 (if (and (u> oe to_p_in) (u>= (- oe to_p_in) 1048576)) (+ to_p_in 524288) -1)))
+        (store i64 stp 0 to_p_in) (store i64 stp 8 lpe_in) (store i64 stp 16 pf0)
+        (store i64 stp 24 scan_s) (store i64 stp 32 0) (store i64 stp 40 0)
+        (while (!= (call "rt_w1s_gc_scan_minor_fast_loop" (ptr->i64 stp) ns nsz) 0)
+          (store i64 stp 16 (call "rt_w1s_old_pf_step" (load i64 stp 0) oe)))
+        (ret (load i64 stp 0))))))
 
 ;; Piece 1 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form.
 (def- xa-air-rt-w1s-rt-gc-run-piece-1 () '((attrs noguard)))
@@ -285,8 +324,9 @@
        (if (u<= (+ ob used_n) lim_oe)
          (let ((to_slot i64 (+ tc 56)) (scan_s i64 ob) (nsz_cur i64 (if (u> ne ns) (- ne ns) 0)))
            (if (== ob os) (call-void "rt_w1s_thp_hint_heap" os (- oe os)))
-           (call-void "rt_w1s_gc_scan_all_roots_minor" tc ns nsz_cur to_slot)
-           (let ((new_ob i64 (call "rt_w1s_gc_scan_minor_loop" scan_s (load i64 (i64->ptr to_slot) 0) ns nsz_cur)))
+           (let* ((scan_next i64 (call "rt_w1s_gc_scan_all_roots_minor" tc ns nsz_cur to_slot))
+                  (tp0 i64 (load i64 (i64->ptr to_slot) 0))
+                  (new_ob i64 (if (u< scan_next tp0) (call "rt_w1s_gc_scan_minor_loop" scan_next tp0 tp0 ns nsz_cur) tp0)))
              (store i64 (i64->ptr to_slot) 0 new_ob) (call-void "rt_w1s_gc_sweep_syms_2gen" tc ns ne 0 0 0)
              (call-void "rt_w1s_fut_weak_sweep" tc ns ne os oe 0) (tc-store remset-count 0)
              (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1))
@@ -1016,8 +1056,8 @@
           (append (xa-air-rt-w1s-gc-arena-routines-b-part-02b)
                   (list (xa-air-rt-w1s-gc-scan-remset-minor-form)))))
 
-;; Part 3 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: oversized `rt_w1s_gc_scan_minor_loop` factored via xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-form.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-03 () (list (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-form)))
+;; Part 3 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: `rt_w1s_gc_scan_minor_fast_loop` and its `rt_w1s_gc_scan_minor_loop` driver.
+(def- xa-air-rt-w1s-gc-arena-routines-b-part-03 () (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms))
 
 ;; Part 4 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-b-part-04 ()
@@ -1059,8 +1099,9 @@
 ;; Part 5 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.
 (def- xa-air-rt-w1s-gc-arena-routines-b-part-05 ()
   '(
-    (routine "rt_w1s_gc_scan_all_roots_minor" ((tc i64) (ns i64) (nsz i64) (to_slot i64)) -> ()
+    (routine "rt_w1s_gc_scan_all_roots_minor" ((tc i64) (ns i64) (nsz i64) (to_slot i64)) -> (i64)
       (attrs noguard)
+      (let ((root_s i64 (load i64 (i64->ptr to_slot) 0)))
       ;; Walk counted GC-slot stack frames (inline pairs, delegating other copies to rt_w1s_gc_copy_nursery)
       (call-void "rt_w1s_gc_scan_frames_minor" (fp-get) ns nsz to_slot)
       ;; Walk saved FFI Alien FP-segment chain (TC[70056]) across reentrant C frames
@@ -1113,15 +1154,39 @@
               (set! hi (+ hi 1))))))
       ;; Shared-runtime registered module globals (emitted only under `shared-rt` for `--emit-lib-rt`).
       (impl (shared-rt (call-void "rt_w1s_gc_scan_mod_list_minor" tc ns nsz to_slot)) (portable (progn)))
-      ;; Remembered set entries on minor GC: leaf scan keeps to_p in register, pausing only on bit-0 whole-object entries.
+      ;; Remembered set entries on minor GC: drain non-remset roots first, then track `lpe_slot` across remset
+      ;; promotions so leaf-only remset runs skip Cheney scanning completely.
       (let ((rcnt i64 (tc-load remset-count)) (rbuf i64 (tc-load remset-buf)) (ri i64 0))
         (if (and (!= rbuf 0) (> rcnt 0))
-          (while (< ri rcnt) (set! ri (call "rt_w1s_gc_scan_remset_minor" rbuf ri rcnt ns nsz to_slot))
-            (if (< ri rcnt)
-              (let ((wob i64 (- (loadx i64 (i64->ptr rbuf) ri 8 0) 1)))
-                (if (== (and (load i64 (i64->ptr wob) 0) 1) 0)
-                  (let ((_wnx i64 (call "rt_w1s_gc_scan_obj_minor" wob ns nsz to_slot))) (set! _wnx 0)))
-                (set! ri (+ ri 1))))))))
+          (progn
+            (let ((t1 i64 (load i64 (i64->ptr to_slot) 0)))
+              (if (u< root_s t1)
+                (store i64 (i64->ptr to_slot) 0 (call "rt_w1s_gc_scan_minor_loop" root_s t1 t1 ns nsz))))
+            (let* ((scan2 i64 (load i64 (i64->ptr to_slot) 0))
+                   (oe i64 (tc-load old-end))
+                   (st_p ptr (alloca 24))
+                   (pf0 i64 (if (and (u> oe scan2) (u>= (- oe scan2) 1048576)) (+ scan2 524288) -1)))
+              (store i64 st_p 0 to_slot)
+              (store i64 st_p 8 scan2)
+              (store i64 st_p 16 pf0)
+              (while (< ri rcnt)
+                (set! ri (call "rt_w1s_gc_scan_remset_minor" rbuf ri rcnt ns nsz (ptr->i64 st_p)))
+                (if (< ri rcnt)
+                  (let ((cur_tp i64 (load i64 (i64->ptr to_slot) 0))
+                        (cur_pf i64 (load i64 st_p 16)))
+                    (if (u>= cur_tp cur_pf)
+                      (store i64 st_p 16 (call "rt_w1s_old_pf_step" cur_tp oe))
+                      (let ((wob i64 (- (loadx i64 (i64->ptr rbuf) ri 8 0) 1)))
+                        (if (== (and (load i64 (i64->ptr wob) 0) 1) 0)
+                          (let ((_wnx i64 (call "rt_w1s_gc_scan_obj_minor" wob ns nsz to_slot)))
+                            (set! _wnx 0)
+                            (store i64 st_p 8 (load i64 (i64->ptr to_slot) 0))))
+                        (set! ri (+ ri 1)))))))
+              (let ((lpe2 i64 (load i64 st_p 8)) (t2 i64 (load i64 (i64->ptr to_slot) 0)))
+                (if (u< scan2 lpe2)
+                  (store i64 (i64->ptr to_slot) 0 (call "rt_w1s_gc_scan_minor_loop" scan2 t2 lpe2 ns nsz))))
+              (ret (load i64 (i64->ptr to_slot) 0))))))
+      (ret root_s)))
     ))
 
 ;; Part 6 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 2 routines.
