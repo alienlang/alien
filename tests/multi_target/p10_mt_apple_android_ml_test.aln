@@ -324,13 +324,13 @@
       (p10-opt-skip s4 "live Vulkan GPU execution: no Vulkan 1.1 loader / ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)"))))
 
 ;; Valgrind Memcheck of the Pure-Alien P10 driver and the shared Pure-Alien SPIR-V interpreter (the -O2 Alien object's
-;; foreign-memory reads of C heap words are not ASan-instrumented); [SKIP] only when valgrind is absent.
+;; foreign-memory reads of C heap words are not ASan-instrumented); optional extra skipped only when valgrind is absent.
 (def- p10-valgrind ((st any) (exe str)) -> any (!io !fs-ro !exec)
   (let ((vg (p10-tool "valgrind"))
         (timer (let ((t1 (p10-tool "timeout"))) (if (fx> (len t1) 0) t1 (p10-tool "gtimeout"))))
         (label "Valgrind Memcheck: Pure-Alien P10 driver + shared SPIR-V interpreter, 0 errors, 0 definite / indirect leaks"))
     (if (fx= (len vg) 0)
-      (p10-record st "SKIP" "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
+      (p10-opt-skip st "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
       (let* ((r (p10-run (append (if (fx> (len timer) 0) (list timer "1800") nil)
                                  (list vg "-q" "--error-exitcode=99" "--leak-check=full"
                                        "--errors-for-leak-kinds=definite,indirect" exe))))
