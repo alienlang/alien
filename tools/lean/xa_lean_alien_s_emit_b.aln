@@ -210,6 +210,10 @@
          (cons (cat "SRes.ok (Flow.next " jv ") " ms) est)))
       (t (cons (cat "SRes.trap " ms) est)))))
 
+;; Returns true when `val` is the fresh SSA variable just bound by a leading `'div-chk` step.
+(def- xal-as-reusable-div-var-p ((val str) (steps (list vec))) -> bool
+  (and (not (null steps)) (eq (at (car steps) 0) 'div-chk) (equal (at (car steps) 1) val)))
+
 ;; Evaluates parallel `let` initializers in `outer-est`, then binds all fresh `lid`s simultaneously.
 (def- xal-as-emit-let-inits ((bs (list any)) (ectx vec) (outer-scope (map str i64)) (est vec)
                              (steps (list vec)) (inits (list (pair str str)))) -> vec
@@ -217,11 +221,14 @@
     (vec (reverse inits) est steps)
     (let* ((b (car bs))
            (nm (symbol-to-string (car b)))
-           (r (xal-as-emit-expr (nth 2 b) ectx (xal-as-replace-scope est outer-scope) steps))
-           (fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
-           (step (vec 'let-val (car fv) "Word" (at r 0))))
-      (xal-as-emit-let-inits (cdr bs) ectx outer-scope (cdr fv) (cons step (at r 2))
-        (cons (cons nm (car fv)) inits)))))
+           (r (xal-as-emit-expr (nth 2 b) ectx (xal-as-replace-scope est outer-scope) steps)))
+      (if (xal-as-reusable-div-var-p (at r 0) (at r 2))
+        (xal-as-emit-let-inits (cdr bs) ectx outer-scope (at r 1) (at r 2)
+          (cons (cons nm (at r 0)) inits))
+        (let* ((fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
+               (step (vec 'let-val (car fv) "Word" (at r 0))))
+          (xal-as-emit-let-inits (cdr bs) ectx outer-scope (cdr fv) (cons step (at r 2))
+            (cons (cons nm (car fv)) inits)))))))
 
 ;; Applies collected `(src-nm . lean-var)` pairs to `est` to create the body scope of parallel `let`.
 (def- xal-as-apply-let-binds ((inits (list (pair str str))) (est vec)) -> vec
@@ -235,11 +242,13 @@
     (cons est steps)
     (let* ((b (car bs))
            (nm (symbol-to-string (car b)))
-           (r (xal-as-emit-expr (nth 2 b) ectx est steps))
-           (fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
-           (e2 (xal-as-bind-scalar (cdr fv) nm (car fv)))
-           (step (vec 'let-val (car fv) "Word" (at r 0))))
-      (xal-as-emit-letstar-binds (cdr bs) ectx e2 (cons step (at r 2))))))
+           (r (xal-as-emit-expr (nth 2 b) ectx est steps)))
+      (if (xal-as-reusable-div-var-p (at r 0) (at r 2))
+        (xal-as-emit-letstar-binds (cdr bs) ectx (xal-as-bind-scalar (at r 1) nm (at r 0)) (at r 2))
+        (let* ((fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
+               (e2 (xal-as-bind-scalar (cdr fv) nm (car fv)))
+               (step (vec 'let-val (car fv) "Word" (at r 0))))
+          (xal-as-emit-letstar-binds (cdr bs) ectx e2 (cons step (at r 2))))))))
 
 ;; Emits a `let-mv` multi-value ISA binding step (`x64-cpuid`, `x64-rdrand`, `x64-rdseed`, `a64-rndr`, `a64-rndrrs`).
 (def- xal-as-emit-let-mv ((bs (list any)) (mve (list any)) (ectx vec) (est vec) (steps (list vec))) -> (pair vec (list vec))
@@ -526,9 +535,9 @@
     (cons match-s (cdr rr))))
 
 ;; Emits an `(if cond then [else])` statement followed by `rest`, avoiding Flow joins on single-fallthrough guards.
-(def- xal-as-emit-if-stmt ((s (list any)) (rest (list any)) (ectx vec) (est vec) (mode vec)) -> (pair str vec)
+(def- xal-as-emit-if-stmt ((s (list any)) (rest (list any)) (ectx vec) (est vec) (mode vec) (steps (list vec))) -> (pair str vec)
   (let* ((has-else (fx= (xal-proper-list-len s) 4))
-         (rc (xal-as-emit-expr (nth 1 s) ectx est nil))
+         (rc (xal-as-emit-expr (nth 1 s) ectx est steps))
          (cv (at rc 0))
          (e1 (at rc 1))
          (stc (at rc 2))
@@ -600,18 +609,19 @@
                        (xal-as-indent (car rr) "  "))))
     (cons (xal-as-wrap-steps stc match-s) (cdr rr))))
 
-;; Emits a Typed Alien-S statement sequence in `mode`, returning `(cons lean-expr-str est')`.
-(def xal-as-emit-stmts ((stmts (list any)) (ectx vec) (est vec) (mode vec)) -> (pair str vec)
+;; Emits a Typed Alien-S statement sequence in `mode`, accumulating straight-line `steps` to wrap once per block.
+(def- xal-as-emit-stmts-acc ((stmts (list any)) (ectx vec) (est vec) (mode vec) (steps (list vec))) -> (pair str vec)
   (if (null stmts)
-    (xal-as-emit-fallthrough ectx est mode)
+    (let ((fr (xal-as-emit-fallthrough ectx est mode)))
+      (cons (xal-as-wrap-steps steps (car fr)) (cdr fr)))
     (let* ((s (car stmts))
            (rest (cdr stmts))
            (op (car s)))
       (cond
         ((eq op 'xa-as-restore-scope)
-         (xal-as-emit-stmts rest ectx (xal-as-replace-scope est (nth 1 s)) mode))
+         (xal-as-emit-stmts-acc rest ectx (xal-as-replace-scope est (nth 1 s)) mode steps))
         ((eq op 'return)
-         (let* ((r (xal-as-emit-expr (nth 1 s) ectx est nil))
+         (let* ((r (xal-as-emit-expr (nth 1 s) ectx est steps))
                 (e1 (at r 1))
                 (ms (xal-as-pack-ms (at ectx 5) (at e1 4))))
            (cons (xal-as-wrap-steps (at r 2) (xal-as-emit-ret-val (at r 0) ms mode)) e1)))
@@ -619,46 +629,49 @@
          (let* ((mlids (if (eq (at mode 0) 'loop) (at mode 5) (at mode 2)))
                 (ls (xal-as-tuple-val (xal-as-lid-vars mlids (at est 3) nil)))
                 (ms (xal-as-pack-ms (at ectx 5) (at est 4))))
-           (cons (xal-as-emit-break-val ls ms mode) est)))
+           (cons (xal-as-wrap-steps steps (xal-as-emit-break-val ls ms mode)) est)))
         ((eq op 'set!)
          (let* ((nm (symbol-to-string (nth 1 s)))
                 (lid (get (at est 2) nm))
-                (r (xal-as-emit-expr (nth 2 s) ectx est nil))
-                (fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
-                (e2 (xal-as-set-val (cdr fv) lid (car fv)))
-                (rr (xal-as-emit-stmts rest ectx e2 mode))
-                (step (vec 'let-val (car fv) "Word" (at r 0))))
-           (cons (xal-as-wrap-steps (cons step (at r 2)) (car rr)) (cdr rr))))
+                (r (xal-as-emit-expr (nth 2 s) ectx est steps)))
+           (if (xal-as-reusable-div-var-p (at r 0) (at r 2))
+             (xal-as-emit-stmts-acc rest ectx (xal-as-set-val (at r 1) lid (at r 0)) mode (at r 2))
+             (let* ((fv (xal-as-fresh-var (xal-as-var-base nm) (at r 1)))
+                    (e2 (xal-as-set-val (cdr fv) lid (car fv)))
+                    (step (vec 'let-val (car fv) "Word" (at r 0))))
+               (xal-as-emit-stmts-acc rest ectx e2 mode (cons step (at r 2)))))))
         ((eq op 'progn)
-         (xal-as-emit-stmts (xal-append-fast (cdr s) rest) ectx est mode))
+         (xal-as-emit-stmts-acc (xal-append-fast (cdr s) rest) ectx est mode steps))
         ((eq op 'let)
          (let* ((saved (at est 2))
-                (ir (xal-as-emit-let-inits (nth 1 s) ectx saved est nil nil))
-                (e1 (xal-as-apply-let-binds (at ir 0) (at ir 1)))
-                (rr (xal-as-emit-stmts
-                      (xal-append-fast (cdr (cdr s)) (cons (list 'xa-as-restore-scope saved) rest))
-                      ectx e1 mode)))
-           (cons (xal-as-wrap-steps (at ir 2) (car rr)) (cdr rr))))
+                (ir (xal-as-emit-let-inits (nth 1 s) ectx saved est steps nil))
+                (e1 (xal-as-apply-let-binds (at ir 0) (at ir 1))))
+           (xal-as-emit-stmts-acc
+             (xal-append-fast (cdr (cdr s)) (cons (list 'xa-as-restore-scope saved) rest))
+             ectx e1 mode (at ir 2))))
         ((eq op 'let*)
          (let* ((saved (at est 2))
-                (br (xal-as-emit-letstar-binds (nth 1 s) ectx est nil))
-                (rr (xal-as-emit-stmts
-                      (xal-append-fast (cdr (cdr s)) (cons (list 'xa-as-restore-scope saved) rest))
-                      ectx (car br) mode)))
-           (cons (xal-as-wrap-steps (cdr br) (car rr)) (cdr rr))))
+                (br (xal-as-emit-letstar-binds (nth 1 s) ectx est steps)))
+           (xal-as-emit-stmts-acc
+             (xal-append-fast (cdr (cdr s)) (cons (list 'xa-as-restore-scope saved) rest))
+             ectx (car br) mode (cdr br))))
         ((eq op 'let-mv)
          (let* ((saved (at est 2))
-                (br (xal-as-emit-let-mv (nth 1 s) (nth 2 s) ectx est nil))
-                (rr (xal-as-emit-stmts
-                      (xal-append-fast (cdr (cdr (cdr s))) (cons (list 'xa-as-restore-scope saved) rest))
-                      ectx (car br) mode)))
-           (cons (xal-as-wrap-steps (cdr br) (car rr)) (cdr rr))))
-        ((eq op 'if) (xal-as-emit-if-stmt s rest ectx est mode))
-        ((eq op 'while) (xal-as-emit-while s rest ectx est mode))
+                (br (xal-as-emit-let-mv (nth 1 s) (nth 2 s) ectx est steps)))
+           (xal-as-emit-stmts-acc
+             (xal-append-fast (cdr (cdr (cdr s))) (cons (list 'xa-as-restore-scope saved) rest))
+             ectx (car br) mode (cdr br))))
+        ((eq op 'if) (xal-as-emit-if-stmt s rest ectx est mode steps))
+        ((eq op 'while)
+         (let ((wr (xal-as-emit-while s rest ectx est mode)))
+           (cons (xal-as-wrap-steps steps (car wr)) (cdr wr))))
         (t
-         (let* ((mr (xal-as-emit-mem-stmt s op ectx est nil))
-                (rr (xal-as-emit-stmts rest ectx (car mr) mode)))
-           (cons (xal-as-wrap-steps (cdr mr) (car rr)) (cdr rr))))))))
+         (let ((mr (xal-as-emit-mem-stmt s op ectx est steps)))
+           (xal-as-emit-stmts-acc rest ectx (car mr) mode (cdr mr))))))))
+
+;; Emits a Typed Alien-S statement sequence in `mode`, returning `(cons lean-expr-str est')`.
+(def xal-as-emit-stmts ((stmts (list any)) (ectx vec) (est vec) (mode vec)) -> (pair str vec)
+  (xal-as-emit-stmts-acc stmts ectx est mode nil))
 
 ;; Seeds initial emitter state `(scope vals live ro-slices param-decls)` from a leaf's parameter list.
 (def- xal-as-seed-leaf-params ((params (list vec)) (ms-set (map str bool)) (est vec) (ro (map str str))

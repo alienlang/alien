@@ -132,7 +132,7 @@
   (let* ((d (cat dir "/t3_runtime_leaves"))
          (out-p (cat d "/ExtractedRuntimeLeaves.lean"))
          (base (list alien "--lean" "--alien-s" "--standalone-leaves"
-                     "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-routine,xa-air-rt-w1d-eq-bytes-raw-portable"
+                     "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-portable,xa-air-rt-w1d-eq-bytes-raw-portable"
                      "--source" "src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine"
                      "--source" "src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine"
                      "--module" "ExtractedRuntimeLeaves" "--import-prelude"
@@ -364,7 +364,13 @@
     (list "break outside while" "x86-64-none" nil t
           "(def f () -> i64 (break) (return 0))" "while" "while")
     (list "non-void missing return fallthrough" "x86-64-none" nil t
-          "(def f ((x i64)) -> i64 (if (= x 0) (return 1)))" "missing ret" "missing return")))
+          "(def f ((x i64)) -> i64 (if (= x 0) (return 1)))" "missing ret" "missing return")
+    (list "div wrong arity 1-arg" "x86-64-none" nil t
+          "(def f ((x i64)) -> i64 (return (/ x)))" "unsupported expression" "requires 2 operands")
+    (list "div slice operand" "x86-64-none" nil t
+          "(def f ((s (slice u8))) -> i64 (return (/ s 2)))" "slice" "slice is not a scalar")
+    (list "mod bool context" "x86-64-none" nil t
+          "(def f ((x i64) (y i64)) -> i64 (if (mod x y) (return 1) (return 0)))" "expected bool" "expected bool")))
 
 ;; Run one shared negative case through both compiler and Lean extractor, asserting both reject.
 (def- run-one-shared-neg ((alien str) (d str) (idx i64) (c (list any))) -> bool (!io !fs !exec)
@@ -441,6 +447,75 @@
     (run-shared-neg-loop alien d 0 (conf-shared-neg-cases))
     (test-track-b-v1-exclusions alien d)))
 
+;; Builds `n` sequential `let*` bindings dividing by literal `1` (`lit-p` = t) or dynamic `(+ b k)`/`b` (`lit-p` = nil).
+(def- build-div-chain-binds ((i i64) (n i64) (mode sym) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((prev (if (fx= i 0) "a" (cat "x" (str (fx- i 1)))))
+           (op (if (and (eq mode 'dist) (fx= (fxand i 1) 1)) "mod" "/"))
+           (rhs (cond ((eq mode 'lit1) "1") ((eq mode 'dyn) "b") (t (cat "(+ b " (str (fx+ i 1)) ")"))))
+           (line (cat "    (x" (str i) " i64 (" op " " prev " " rhs "))\n")))
+      (build-div-chain-binds (fx+ i 1) n mode (cons line acc)))))
+
+;; Emits a Typed Alien-S leaf with an `n`-step chained `/` / `mod` `let*` sequence.
+(def- build-div-chain-leaf ((fnm str) (n i64) (mode sym)) -> str
+  (cat "(def " fnm (if (eq mode 'lit1) " ((a i64))" " ((a i64) (b i64))") " -> i64\n"
+       "  (let* (\n" (build-div-chain-binds 0 n mode nil) "  )\n"
+       "    (return x" (str (fx- n 1)) ")))\n"))
+
+;; Extracts one chain leaf with `--import-prelude` and returns its emitted Lean byte length.
+(def- extract-div-chain-bytes ((alien str) (d str) (tag str) (n i64) (mode sym)) -> i64 (!io !fs !exec)
+  (let ((fp (cat d "/" tag "_" (str n) ".aln"))
+        (lp (cat d "/" tag "_" (str n) ".lean")))
+    (write-file fp (build-div-chain-leaf "f" n mode))
+    (aslt-ok (cat "div linear extract " tag " N=" (str n))
+      (list alien "--lean" "--alien-s" "--file" fp "--module" "DivScale" "--import-prelude" "--out" lp))
+    (len (read-file lp))))
+
+;; Test 7: Linear O(N) Lean extraction scaling (N=32/64/128) and live `--verify-lean` on 128-step lit-1 and dynamic chains.
+(def- test-div-linear-scaling ((alien str) (lean-bin (? str)) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat dir "/t7_div_scale"))
+         (_mk (sh/mkdir-p d))
+         (l32 (extract-div-chain-bytes alien d "lit1" 32 'lit1))
+         (l64 (extract-div-chain-bytes alien d "lit1" 64 'lit1))
+         (l128 (extract-div-chain-bytes alien d "lit1" 128 'lit1))
+         (d32 (extract-div-chain-bytes alien d "dyn" 32 'dyn))
+         (d64 (extract-div-chain-bytes alien d "dyn" 64 'dyn))
+         (d128 (extract-div-chain-bytes alien d "dyn" 128 'dyn))
+         (x32 (extract-div-chain-bytes alien d "dist" 32 'dist))
+         (x64 (extract-div-chain-bytes alien d "dist" 64 'dist))
+         (x128 (extract-div-chain-bytes alien d "dist" 128 'dist)))
+    (aslt-check (cat "div linear scaling lit1 N=32/64/128 (" (str l32) "/" (str l64) "/" (str l128) " B)")
+      (and (fx< (fx* l64 10) (fx* l32 23)) (fx< (fx* l128 10) (fx* l64 23))))
+    (aslt-check (cat "div linear scaling dyn N=32/64/128 (" (str d32) "/" (str d64) "/" (str d128) " B)")
+      (and (fx< (fx* d64 10) (fx* d32 23)) (fx< (fx* d128 10) (fx* d64 23))))
+    (aslt-check (cat "div linear scaling dist N=32/64/128 (" (str x32) "/" (str x64) "/" (str x128) " B)")
+      (and (fx< (fx* x64 10) (fx* x32 23)) (fx< (fx* x128 10) (fx* x64 23))))
+    (if (null lean-bin)
+      (progn (print "[SKIP] div 128-step --verify-lean: lean not found") 1)
+      (let ((f-lit (cat d "/v_lit128.aln"))
+            (o-lit (cat d "/V_Lit128.lean"))
+            (f-dyn (cat d "/v_dyn128.aln"))
+            (o-dyn (cat d "/V_Dyn128.lean"))
+            (f-dst (cat d "/v_dist128.aln"))
+            (o-dst (cat d "/V_Dist128.lean")))
+        (write-file f-lit (build-div-chain-leaf "lit128" 128 'lit1))
+        (write-file f-dyn (build-div-chain-leaf "dyn128" 128 'dyn))
+        (write-file f-dst (build-div-chain-leaf "dist128" 128 'dist))
+        (aslt-ok "div 128-step lit-1 chain --verify-lean"
+          (aslt-with-lean
+            (list alien "--lean" "--alien-s" "--file" f-lit "--module" "VLit128" "--import-prelude" "--out" o-lit)
+            lean-bin))
+        (aslt-ok "div 128-step dynamic-divisor chain --verify-lean"
+          (aslt-with-lean
+            (list alien "--lean" "--alien-s" "--file" f-dyn "--module" "VDyn128" "--import-prelude" "--out" o-dyn)
+            lean-bin))
+        (aslt-ok "div 128-step distinct-divisor / & mod chain --verify-lean"
+          (aslt-with-lean
+            (list alien "--lean" "--alien-s" "--file" f-dst "--module" "VDist128" "--import-prelude" "--out" o-dst)
+            lean-bin))
+        0))))
+
 ;; Run the complete Alien-S Lean extraction CLI passthrough & conformance test suite.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien (aslt-bin "ALIEN_CLI" "./build/alien"))
@@ -452,7 +527,8 @@
          (_n (test-negative-cli-rejections alien dir))
          (s5 (test-conformance-positive alien lean-bin dir))
          (_c (test-conformance-negative alien dir))
-         (skips (fx+ (fx+ s1 s2) (fx+ s3 s5))))
+         (s7 (test-div-linear-scaling alien lean-bin dir))
+         (skips (fx+ (fx+ s1 s2) (fx+ (fx+ s3 s5) s7))))
     (sh/rm-rf dir)
     (if (fx> skips 0)
       (print (cat "[PASSED-WITH-SKIPS] Alien-S Lean extract CLI & conformance suite (" (str skips) " lean checks skipped)"))
