@@ -247,6 +247,59 @@
       t
       (error "x64 selftest: no-heap-regs hardening regression"))))
 
+;; AIR-L fixture: `nu_y` calls `nu_x` directly; with `leaf-p`, `nu_x` reaches the `no-tc`
+;; leaf `nu_l` through a raw `call.rt` (no-heap-regs, never module no-GC); `hp-p` makes `nu_y`
+;; read the heap pointer, so it is not no-heap-regs and sees only the module no-GC map.
+(def- xa-be-x64-nogc-union-src (leaf-p hp-p)
+  (cat "(air-module nu_st (attrs privileged)\n"
+       "  (func nu_l ((x i64)) -> (i64)\n"
+       "    (attrs (effects) noguard no-tc)\n"
+       "    (block entry ((x i64)) (= (r i64) (l.add x (i 1))) (ret r)))\n"
+       "  (func nu_x ((x i64)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div))\n"
+       "    (block entry ((x i64))\n"
+       (if leaf-p "      (= (r i64) (call.rt (sym nu_l) x) (attr nogc t))\n"
+         "      (= (r i64) (l.add x (i 1)))\n")
+       "      (ret r)))\n"
+       "  (func nu_y ((p val) (x i64)) -> (val)\n"
+       "    (attrs (effects read write alloc move hp trap div))\n"
+       "    (block entry ((p val) (x i64))\n"
+       (if hp-p "      (= (h i64) (l.hp.get)) (= (a i64) (l.add x h))\n"
+         "      (= (a i64) (l.add x (i 0)))\n")
+       "      (= (r i64) (call (sym nu_x) a))\n"
+       "      (ret p))))\n"))
+
+;; Compiled x86-64 IR of `nu_y` (third function) for one fixture variant, or nil.
+(def- xa-be-x64-nogc-union-y-ir (leaf-p hp-p)
+  (let* ((pr (xa-air-parse-str (xa-be-x64-nogc-union-src leaf-p hp-p)))
+         (c (if (car pr)
+              (xa-be-x64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t)
+              (xa-air-err "nu"))))
+    (if (xa-air-err-p c) nil (nth 2 (nth 0 (cdr c))))))
+
+;; Selftest: a no-heap-regs caller sees a no-heap-regs-only callee as no-GC through the O(1)
+;; `(nogc . nhr)` union pair (compiling like a call to a module no-GC callee), while a caller
+;; outside that set still gets a safepoint call for a callee missing from the no-GC map.
+(def xa-be-x64-nogc-union-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-be-x64-nogc-union-src t nil)))
+         (fns (if (car pr) (xa-air-mod-funcs (cdr pr)) nil))
+         (nhr (xa-be-x64-compute-nhr-fns fns))
+         (ngc (xa-be-x64-compute-nogc-fns fns))
+         (y-leaf (xa-be-x64-nogc-union-y-ir t nil))
+         (y-pure (xa-be-x64-nogc-union-y-ir nil nil))
+         (h-leaf (xa-be-x64-nogc-union-y-ir t t))
+         (h-pure (xa-be-x64-nogc-union-y-ir nil t))
+         (m (put (map) "a" t)))
+    (if (and nhr (has nhr "nu_x") (has nhr "nu_y") ngc (has ngc "nu_l") (not (has ngc "nu_x"))
+             (pairp y-leaf) (equal y-leaf y-pure)
+             (pairp h-leaf) (pairp h-pure) (not (equal h-leaf h-pure))
+             (xa-be-x64-nogc-has-p m "a") (not (xa-be-x64-nogc-has-p m "b"))
+             (xa-be-x64-nogc-has-p (cons (map) m) "a")
+             (xa-be-x64-nogc-has-p (cons m (map)) "a")
+             (not (xa-be-x64-nogc-has-p (cons m m) "b")))
+      t
+      (error "x64 selftest: no-GC / no-heap-regs callee union regression"))))
+
 ;; Shared AIR-L fixture exercising exact-width volatile load/store, hardware I/O fences, and legacy fences.
 (def xa-be-x64-mmio-selftest-src ()
   "(air-module mmio_be_st
