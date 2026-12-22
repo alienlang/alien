@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression test for -O2 AIR-L cold-block sinking across leading pinned `h.refine` prefixes:
+;; inlining a struct constructor with `int` (`fix | bigint`) refinement guards into a tail-recursive loop body
+;; must never allow `l.fix.word` or other pure ops to sink before `h.refine` in a cold arm.
+
+(defstruct Rat ((num int) (den int)))
+
+(def- rat-zero () -> Rat (make-Rat 0 1))
+(def- rat-one () -> Rat (make-Rat 1 1))
+(def- rat-from-int ((n int)) -> Rat (make-Rat n 1))
+
+(def- fill ((out (!vec Rat)) (fv &i64-vec) (i i64) (n i64)) -> (!vec Rat)
+  (if (fx>= i n)
+    out
+    (let ((v (i64-vec-ref fv i)))
+      (fill
+        (cond
+          ((fx= v 0) out)
+          ((fx= v 1) (put out i (rat-one)))
+          (t (put out i (rat-from-int v))))
+        fv (fx+ i 1) n))))
+
+(def main () -> str
+  (let* (((fv !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 1) 2 -7))
+         (rs (fill (vec-make 4 (rat-zero)) fv 0 4)))
+    (cat (str (len rs)) ","
+      (str (Rat-num (at rs 0))) ","
+      (str (Rat-num (at rs 1))) ","
+      (str (Rat-num (at rs 2))) ","
+      (str (Rat-num (at rs 3))))))

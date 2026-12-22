@@ -1675,19 +1675,61 @@
     ((and (or (stringp (car wl)) (symbolp (car wl))) (equal (str (car wl)) dn)) t)
     (t (xa-air-r1-sexp-has-var-wl (cdr wl) dn))))
 
-;; True when any leading pinned instruction in `v` references `dn` in its operands or facts.
+;; Strictly tail-recursive check whether any variable in `dset` appears in fact S-expression worklist `wl`.
+(def- xa-air-r1-sexp-has-any-wl (wl dset)
+  (cond
+    ((null wl) nil)
+    ((pairp (car wl)) (xa-air-r1-sexp-has-any-wl (cons (car (car wl)) (cons (cdr (car wl)) (cdr wl))) dset))
+    ((and (or (stringp (car wl)) (symbolp (car wl))) (has dset (str (car wl)))) t)
+    (t (xa-air-r1-sexp-has-any-wl (cdr wl) dset))))
+
+;; True when operand list `ops` references variable `dn` directly or inside an `imm-fact` payload.
+(def- xa-air-r1-ops-has-var-p (ops dn)
+  (if (null ops)
+    nil
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (cond
+        ((and (eq tg 'var) (equal (xa-air-v-op-arg1 a) dn)) t)
+        ((and (eq tg 'imm-fact) (xa-air-r1-sexp-has-var-wl (list (xa-air-v-op-arg1 a)) dn)) t)
+        (t (xa-air-r1-ops-has-var-p (cdr ops) dn))))))
+
+;; True when operand list `ops` references any variable in `dset` directly or inside an `imm-fact` payload.
+(def- xa-air-r1-ops-has-any-p (ops dset)
+  (if (null ops)
+    nil
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (cond
+        ((and (eq tg 'var) (has dset (xa-air-v-op-arg1 a))) t)
+        ((and (eq tg 'imm-fact) (xa-air-r1-sexp-has-any-wl (list (xa-air-v-op-arg1 a)) dset)) t)
+        (t (xa-air-r1-ops-has-any-p (cdr ops) dset))))))
+
+;; True when any leading pinned instruction in `v` references `dn` in its operands, `imm-fact`s, or facts.
 (def xa-air-r1-pinned-uses-var-p ((v vec) (i i64) (n i64) dn)
   (if (or (fx>= i n) (not (xa-air-r1-pinned-inst-p (vec-ref v i))))
     nil
     (let* ((ins (vec-ref v i))
-           (hit (or (xa-air-sbb-ops-uses-any-p (xa-air-inst-args ins) (put (map) dn t))
+           (hit (or (xa-air-r1-ops-has-var-p (xa-air-inst-args ins) dn)
                     (xa-air-r1-sexp-has-var-wl (xa-air-inst-facts ins) dn))))
       (if hit t (xa-air-r1-pinned-uses-var-p v (fx+ i 1) n dn)))))
+
+;; True when any leading pinned instruction in `v` references any variable in `dset` in operands, `imm-fact`s, or facts.
+(def xa-air-r1-pinned-uses-any-p ((v vec) (i i64) (n i64) dset)
+  (if (or (fx>= i n) (not (xa-air-r1-pinned-inst-p (vec-ref v i))))
+    nil
+    (let* ((ins (vec-ref v i))
+           (hit (or (xa-air-r1-ops-has-any-p (xa-air-inst-args ins) dset)
+                    (xa-air-r1-sexp-has-any-wl (xa-air-inst-facts ins) dset))))
+      (if hit t (xa-air-r1-pinned-uses-any-p v (fx+ i 1) n dset)))))
 
 ;; True when block `tid`'s leading pinned-op prefix references variable `dn`.
 (def xa-air-r1-blk-pinned-uses-p ((blocks vec) (tid i64) dn)
   (let ((insts (xa-air-blk-insts (vec-ref blocks tid))))
     (xa-air-r1-pinned-uses-var-p insts 0 (vec-len insts) dn)))
+
+;; True when block `tid`'s leading pinned-op prefix references any variable in `dset`.
+(def xa-air-r1-blk-pinned-uses-any-p ((blocks vec) (tid i64) dset)
+  (let ((insts (xa-air-blk-insts (vec-ref blocks tid))))
+    (xa-air-r1-pinned-uses-any-p insts 0 (vec-len insts) dset)))
 
 ;; Push leading pinned instructions `v[i..p)` in reverse onto `acc`, returning `(cons p acc)`.
 (def- xa-air-r1-push-pinned ((v vec) (i i64) (n i64) acc)
@@ -1695,28 +1737,17 @@
     (cons i acc)
     (xa-air-r1-push-pinned v (fx+ i 1) n (cons (vec-ref v i) acc))))
 
-;; True when any instruction in `v[i..n)` references `dn` inside its relational `facts` S-expression.
-(def- xa-air-r1-insts-facts-uses-p ((v vec) (i i64) (n i64) dn)
-  (cond
-    ((fx>= i n) nil)
-    ((xa-air-r1-sexp-has-var-wl (xa-air-inst-facts (vec-ref v i)) dn) t)
-    (t (xa-air-r1-insts-facts-uses-p v (fx+ i 1) n dn))))
-
-;; True when every target block in `ts` is a distinct cold block clean of prior sinks/substs, pinned uses, and fact refs.
-(def- xa-air-r1-cold-tgts-ok-p (ts (b i64) (blocks vec) cold-m sunk-from sink-m csub-m dn)
-  (if (null ts)
-    t
-    (let* ((t0 (car ts)) (ti (xa-air-blk-insts (vec-ref blocks t0))))
-      (if (and (not (fx= t0 b)) (has cold-m t0) (not (has sunk-from t0)) (not (has sink-m t0)) (not (has csub-m t0))
-               (not (xa-air-r1-blk-pinned-uses-p blocks t0 dn))
-               (not (xa-air-r1-insts-facts-uses-p ti 0 (vec-len ti) dn)))
-        (xa-air-r1-cold-tgts-ok-p (cdr ts) b blocks cold-m sunk-from sink-m csub-m dn)
-        nil))))
+;; True when every target block in `ts` is a distinct cold block clean of prior sinks/substs and pinned uses (`O(1)` via `cold-m`).
+(def- xa-air-r1-cold-tgts-ok-p (ts (b i64) cold-m sunk-from sink-m csub-m dn)
+  (if (null ts) t
+    (let* ((t0 (car ts)) (pm (get cold-m t0)))
+      (if (and (not (fx= t0 b)) (not (null pm)) (not (has sunk-from t0)) (not (has sink-m t0)) (not (has csub-m t0))
+               (or (eq pm t) (not (has pm dn))))
+        (xa-air-r1-cold-tgts-ok-p (cdr ts) b cold-m sunk-from sink-m csub-m dn) nil))))
 
 ;; Clone `ins` into each extra cold target block `ts` with a fresh dst name and record local `dn -> dn_k` substs.
 (def- xa-air-r1-clone-extra (ts ins dn d0 op vt taken sink-m csub-m)
-  (if (null ts)
-    (list taken sink-m csub-m)
+  (if (null ts) (list taken sink-m csub-m)
     (let* ((tk (car ts))
            (dnk (xa-air-opt-loop-fresh-blk (cat "_r1c_" dn "_") "" tk vt taken))
            (insk (xa-air-mk-inst (list (list dnk (xa-air-v-param-type d0))) op (xa-air-inst-args ins)
@@ -1725,45 +1756,49 @@
            (cs1 (put csub-m tk (put (if (has csub-m tk) (get csub-m tk) (map)) dn (xa-air-vop dnk)))))
       (xa-air-r1-clone-extra (cdr ts) ins dn d0 op vt (put taken dnk t) sm1 cs1))))
 
-(def- xa-air-r1-sink-scan-blk ((blocks vec) (insts vec) (i i64) (b i64) cold-m um vt taken sink-m csub-m sunk-from kept chg)
+(def- xa-air-r1-sink-scan-blk ((insts vec) (i i64) (b i64) cold-m um frefs vt taken sink-m csub-m sunk-from kept chg)
   (if (fx< i 0) (list (xa-air-list-to-vec kept) taken sink-m csub-m chg)
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (op (str (xa-air-inst-op ins)))
            (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
            (tgts (if (null dn) nil (get um dn)))
-           (can (and (pairp tgts) (not (eq tgts 'many)) (not (has csub-m b)) (xa-air-r1-pure-sink-op-p op)
-                     (xa-air-r1-no-val-args-p (xa-air-inst-args ins) vt))))
+           (can (and (pairp tgts) (not (eq tgts 'many)) (not (has csub-m b)) (not (has frefs dn))
+                     (xa-air-r1-pure-sink-op-p op) (xa-air-r1-no-val-args-p (xa-air-inst-args ins) vt))))
       (cond
-        ((and can (null (cdr tgts)) (not (fx= (car tgts) b)) (has cold-m (car tgts)) (not (has csub-m (car tgts)))
-              (not (xa-air-r1-blk-pinned-uses-p blocks (car tgts) dn)))
+        ((and can (null (cdr tgts)) (not (fx= (car tgts) b)) (not (has csub-m (car tgts)))
+              (let ((pm (get cold-m (car tgts)))) (and (not (null pm)) (or (eq pm t) (not (has pm dn))))))
          (let ((t0 (car tgts)))
-           (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt taken
+           (xa-air-r1-sink-scan-blk insts (fx- i 1) b cold-m um frefs vt taken
              (put sink-m t0 (cons ins (get sink-m t0))) csub-m sunk-from kept t)))
         ((and can (pairp (cdr tgts)) (or (null (cdr (cdr tgts))) (equal op "l.fix.word"))
-              (xa-air-r1-cold-tgts-ok-p tgts b blocks cold-m sunk-from sink-m csub-m dn))
+              (xa-air-r1-cold-tgts-ok-p tgts b cold-m sunk-from sink-m csub-m dn))
          (let* ((t0 (car tgts))
                 (sm1 (put sink-m t0 (cons ins (get sink-m t0))))
                 (cr (xa-air-r1-clone-extra (cdr tgts) ins dn (car ds) op vt taken sm1 csub-m)))
-           (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt (nth 0 cr) (nth 1 cr) (nth 2 cr) sunk-from kept t)))
-        (t (xa-air-r1-sink-scan-blk blocks insts (fx- i 1) b cold-m um vt taken sink-m csub-m sunk-from (cons ins kept) chg))))))
+           (xa-air-r1-sink-scan-blk insts (fx- i 1) b cold-m um frefs vt (nth 0 cr) (nth 1 cr) (nth 2 cr) sunk-from kept t)))
+        (t (xa-air-r1-sink-scan-blk insts (fx- i 1) b cold-m um frefs vt taken sink-m csub-m sunk-from (cons ins kept) chg))))))
 
+;; Map each cold block `b` to its pinned-prefix var-set (or `t` when it has no leading pinned op).
 (def- xa-air-r1-cold-set ((blocks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
-    (let ((is-c (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) "cold")))
-      (xa-air-r1-cold-set blocks (fx+ b 1) nb (if is-c (put m b t) m)))))
+    (let* ((blk (vec-ref blocks b)) (is-c (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")))
+      (xa-air-r1-cold-set blocks (fx+ b 1) nb
+        (if (not is-c) m
+          (let* ((iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
+            (put m b (if (and (fx> ni 0) (xa-air-r1-pinned-inst-p (vec-ref iv 0))) (xa-air-r1-pinned-vars iv 0 ni (map)) t))))))))
 
-(def- xa-air-r1-sink-blks ((blocks vec) rrpo cold-m um vt taken sink-m csub-m sunk-from edits chg)
+(def- xa-air-r1-sink-blks ((blocks vec) rrpo cold-m um frefs vt taken sink-m csub-m sunk-from edits chg)
   (cond
     ((null rrpo) (list edits sink-m csub-m chg))
     ((has cold-m (car rrpo))
-     (xa-air-r1-sink-blks blocks (cdr rrpo) cold-m um vt taken sink-m csub-m sunk-from edits chg))
+     (xa-air-r1-sink-blks blocks (cdr rrpo) cold-m um frefs vt taken sink-m csub-m sunk-from edits chg))
     (t
      (let* ((b (car rrpo)) (blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
-            (r (xa-air-r1-sink-scan-blk blocks insts (fx- (vec-len insts) 1) b cold-m um vt taken sink-m csub-m sunk-from nil nil))
+            (r (xa-air-r1-sink-scan-blk insts (fx- (vec-len insts) 1) b cold-m um frefs vt taken sink-m csub-m sunk-from nil nil))
             (bchg (nth 4 r))
             (ed1 (if bchg
                    (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
                    edits)))
-       (xa-air-r1-sink-blks blocks (cdr rrpo) cold-m um vt (nth 1 r) (nth 2 r) (nth 3 r)
+       (xa-air-r1-sink-blks blocks (cdr rrpo) cold-m um frefs vt (nth 1 r) (nth 2 r) (nth 3 r)
          (if bchg (put sunk-from b t) sunk-from) ed1 (or chg bchg))))))
 
 ;; Tail-recursively split leading pinned instructions of list `ys` and insert forward-ordered `xs` after them.
@@ -1810,7 +1845,8 @@
       (let* ((pri (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn))) (rpo (nth 1 pri)))
         (if (not (fx= (xa-list-len rpo) nb)) fn
           (let* ((um (xa-air-r1-uses-blks blocks 0 nb (map)))
-                 (r (xa-air-r1-sink-blks blocks (reverse rpo) cold-m um vt (map) (map) (map) (map) (map) nil)))
+                 (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
+                 (r (xa-air-r1-sink-blks blocks (reverse rpo) cold-m um frefs vt (map) (map) (map) (map) (map) nil)))
             (if (not (nth 3 r)) fn
               (xa-air-opt-rebuild-fn fn (xa-air-r1-sink-apply blocks 0 nb (nth 0 r) (nth 1 r) (nth 2 r) nil)))))))))
 
