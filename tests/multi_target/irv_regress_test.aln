@@ -10,7 +10,7 @@
 ;;;      moved back into an earlier object or re-derived from a copy the bump already retired, while properly bumped
 ;;;      objects keep their exact public slots.
 ;;;   3. AArch64 x9 liveness: a `br` through jump table T reaches only T's arms, so the -O2 jump tables of
-;;;      tests/regress/opus_r107_jtbl_index_copy.aln no longer mark a top-level function as a closure body.
+;;;      tests/regress/opus_r16-r479/opus_r107_jtbl_index_copy.aln no longer mark a top-level function as a closure body.
 ;;;   4. First-class Wave-T21 vector builtins (`vec-append`, `vec-push`, `vec-sub`, `vec-take`, `vec-drop`,
 ;;;      `vec-tail`) verify on x86-64 and AArch64, and every builtin closure of xa-air-rt-bclo-table is in the
 ;;;      verifier's h.clo.new list (a structural drift audit over the three source files).
@@ -18,7 +18,7 @@
 ;;;      (`bsf r10, rax; cmove r10, r11`) no longer marks its function as reading r10 as a closure environment ("root
 ;;;      entrypoint reads r10"), and a `vec-len` that may see a raw struct (a newtype over a vector) kept in a
 ;;;      callee-saved register across an allocating call is a provable fixnum, not an R1 violation
-;;;      (tests/regress/t24_papercuts_borrow_plain_ok.aln in lane 3).
+;;;      (tests/regress/t20-t24/t24_papercuts_borrow_plain_ok.aln in lane 3).
 ;;;   6. --ct-check Level B thread control block (x86-64 and AArch64 MIR): a secret fixnum in an extra-argument slot
 ;;;      stays secret when it is read back through a TCB pointer (gs:[0] plus an offset, x28 with an index register)
 ;;;      after a public store created the "tcb" region, and an unaligned or partial load straddling the slot joins its
@@ -1162,9 +1162,9 @@
     (progn (print "[FAIL] irv_regress_test requires build/alien-ir-verify (run make)") 1)
     (let* ((tmp (sh/mktemp-dir "irv_regress"))
            (r1 (irvr-ct-lane (irvr-all-ct-cases) tmp 0))
-           (r2 (irvr-file-lane (list "opus_r107_jtbl_index_copy" "t21c_append_ok" "t21c_push_ok" "t21c_sub_ok"
-                                     "t21c_take_drop_tail_ok" "t24_papercuts_borrow_plain_ok"
-                                     "r5ai_eb_sar_tag_guard_a64_parity")))
+           (r2 (irvr-file-lane (list "opus_r16-r479/opus_r107_jtbl_index_copy" "t21b-t21d/t21c_append_ok" "t21b-t21d/t21c_push_ok" "t21b-t21d/t21c_sub_ok"
+                                     "t21b-t21d/t21c_take_drop_tail_ok" "t20-t24/t24_papercuts_borrow_plain_ok"
+                                     "r1-r10/r5ai_eb_sar_tag_guard_a64_parity")))
            (miss (irvr-clo-missing))
            (r3 (irvr-check (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
                                 (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))
