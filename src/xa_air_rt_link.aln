@@ -84,7 +84,7 @@
       (xa-air-rt-add-tramp-flat s (fx+ sp 1) n (xa-sb-put nm (list nm nil ar) m)))))
 
 (def xa-air-rt-add-tramp-lbls (m)
-  (let ((s "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 rt_lib_run_mod_init_on_tc:2 rt_lib_restore_gs_raw:1 rt_lib_run_trim_gc_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_bmi2:0 rt_x64_detect_avx512vl_dq:0 rt_x64_u8_copy_avx512:3 rt_x64_u8_copy_fast:3 rt_x64_sys_time_ns:0 rt_x64_detect_sse41:0 rt_x64_detect_sse42:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_aes256_cbc_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:5 rt_mont_amm_ifma20_hw:6 rt_mont_amm_ifma40_hw:6 rt_mont_amm_ifma20_x2_hw:6 rt_mont_gather_zmm_hw:5 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "))
+  (let ((s "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_b_unwind_protect:2 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 rt_lib_run_mod_init_on_tc:2 rt_lib_restore_gs_raw:1 rt_lib_run_trim_gc_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_bmi2:0 rt_x64_detect_avx512vl_dq:0 rt_x64_u8_copy_avx512:3 rt_x64_u8_copy_fast:3 rt_x64_sys_time_ns:0 rt_x64_detect_sse41:0 rt_x64_detect_sse42:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_aes256_cbc_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:5 rt_mont_amm_ifma20_hw:6 rt_mont_amm_ifma40_hw:6 rt_mont_amm_ifma20_x2_hw:6 rt_mont_gather_zmm_hw:5 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 "))
     (xa-air-rt-add-tramp-flat s 0 (len s) m)))
 
 ;; True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
@@ -1061,12 +1061,12 @@
 ;; True iff `lbl` starts an independent non-root x86-64 trampoline section safe to split into its own `fspan`.
 (def- xa-xaoa-tramp-cut-p (lbl)
   (and (stringp lbl)
-       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_call_clo_vec rt_tail_guard rt_x64_wr_slow rt_catch_barrier rt_clone_thread rt_sb_longjmp rt_jit_invoke_tramp rt_crc32c_hw rt_x64_sys_time_ns rt_x64_u8_copy_avx512 rt_x64_detect_sse41 ")))
+       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_call_clo_vec rt_tail_guard rt_x64_wr_slow rt_catch_barrier rt_b_unwind_protect rt_clone_thread rt_sb_longjmp rt_jit_invoke_tramp rt_crc32c_hw rt_x64_sys_time_ns rt_x64_u8_copy_avx512 rt_x64_detect_sse41 ")))
 
 ;; True iff `lbl` starts an independent non-root AArch64 trampoline section safe to split into its own `fspan`.
 (def- xa-xaoa-tramp-cut-a64-p (lbl)
   (and (stringp lbl)
-       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_tail_guard rt_call_clo_vec rt_clone_thread rt_b_xa_try rt_jit_invoke_tramp rt_sb_longjmp rt_sha256_blocks_shani rt_crc32c_hw ")))
+       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_tail_guard rt_call_clo_vec rt_clone_thread rt_b_xa_try rt_b_unwind_protect rt_jit_invoke_tramp rt_sb_longjmp rt_sha256_blocks_shani rt_crc32c_hw ")))
 
 ;; Split x86-64 `tramp-ir` at independent top-level trampoline boundaries so unused trampolines shake out cleanly.
 (def- xa-xaoa-split-tramp-x64 (ir cur-sym cur-fl cur-acc out)
@@ -1169,6 +1169,10 @@
     ((equal key "rt_b_xa_try")
      (cons "rt_intern_buf" (cons "rt_b_vec" (cons "rt_arena_unwind_to"
        (cons "rt_err_catch_depth" (cons "rt_fatal_str" (cons "rt_call_clo" rest)))))))
+    ((equal key "rt_b_unwind_protect")
+     (cons "rt_arena_unwind_to" (cons "rt_err_catch_depth"
+       (cons "rt_fatal_str" (cons "rt_call_clo" (cons "rt_b_defer_pop"
+         (cons "rt_unwind_return" (cons "rt_catch_barrier" rest))))))))
     ((or (equal key "rt_unwind_return") (equal key "rt_bad_ret")) (cons "rt_err_catch_depth" (cons "rt_arena_unwind_to" (cons "rt_fatal_str" rest))))
     ((equal key "rt_catch_barrier") (cons "rt_err_catch_depth" (cons "rt_arena_unwind_to" (cons "rt_fatal_str" rest))))
     ((or (equal key "rt_tail_guard") (equal key "rt_tail_guard_chk"))

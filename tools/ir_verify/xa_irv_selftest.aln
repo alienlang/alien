@@ -1683,7 +1683,7 @@
     (cons "air-mir-neg-w7-abs-const-load" "xfn_w7c_47@8: unverified jmp-r target r11")
     (cons "air-mir-neg-w7-xatry-forged-thunk" "xfn_w7c_48@6: runtime routine rt_b_xa_try called with a forged closure value in rdi")
     (cons "air-mir-neg-w7-mapfold-forged-fn" "xfn_w7c_49@8: runtime routine rt_b_map_fold called with a forged closure value in rdi")
-    (cons "air-mir-neg-w7-pfold-forged-combine" "xfn_w7c_50@8: runtime routine rt_b_pfold called with a forged closure value in rsi")
+    (cons "air-mir-neg-w7-pfold-forged-combine" "xfn_w7c_50@8: runtime routine rt_b_pfold called with a forged closure value in rsi") (cons "air-mir-neg-w7-defer-push-forged-cln" "xfn_w7c_51@8: runtime routine rt_b_defer_push called with a forged closure value in rsi") (cons "air-mir-neg-w7-defer-push-static-cln" "xfn_w7c_52@8: rip-relative label address passed in rsi to rt_b_defer_push")
     (cons "air-mir-neg-w7-fuel-imm-reset" "xfn_w7c_31@1: forbidden direct gs: write to private thread-context slot gs:[328]")
     (cons "air-mir-neg-w7-fuel-const-reset" "xfn_w7c_32@2: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate")
     (cons "air-mir-neg-w7-fuel-tcb-store" "xfn_w7c_33@3: forbidden write to private thread-context slot gs:[328] through gs:[0]")

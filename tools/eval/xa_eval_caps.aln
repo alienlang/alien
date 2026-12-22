@@ -263,7 +263,8 @@
 ;; Special forms the lambda scan reads through (their operands are expressions).
 (def xae-caps-plain-form-p ((s str)) -> bool
   (or (equal s "if") (equal s "progn") (equal s "and") (equal s "or") (equal s "values") (equal s "with-arena")
-      (equal s "catch-return") (equal s "return-val") (equal s "__xa_vec_lit") (equal s "future")))
+      (equal s "catch-return") (equal s "return-val") (equal s "__xa_vec_lit") (equal s "future")
+      (equal s "unwind-protect") (equal s "defer")))
 
 ;; Worklist scan of a lambda body for `xae-caps-lam-ub` (budget 64 compound forms).
 (def xae-caps-scan (stk clenv genv (n i64) (acc i64)) -> i64

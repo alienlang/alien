@@ -576,6 +576,9 @@
          (cat fn-name "@" (str idx) ": closure dispatcher " tgt " called with an unverified closure value in "
               (if (fx= (xav-a64-clo-disp-kind tgt) 1) "x0" "argv[0]"))
          (xav-a64-rt-arg-err tgt st ctx fn-name idx)))
+      ((or (equal tgt "rt_b_unwind_protect") (equal tgt "rt_b_defer_push"))
+       (cond ((not (xav-a64-elig-reg-p 0 (at st 22))) (cat fn-name "@" (str idx) ": runtime routine " tgt " called with an unverified closure value in x0"))
+             ((not (xav-a64-elig-reg-p 1 (at st 22))) (cat fn-name "@" (str idx) ": runtime routine " tgt " called with an unverified closure value in x1")) (t (xav-a64-rt-arg-err tgt st ctx fn-name idx))))
       ((equal tgt "rt_alloc_clo")
        (let ((ae (xav-a64-rt-arg-err tgt st ctx fn-name idx)))
          (cond

@@ -451,7 +451,7 @@
     (ret)))
 
 ;; Save a list of `(tc-off . fp-off)` TC slots onto `[rbp + fp-off]` via scratch `reg`.
-(def- xa-air-m4b-tc-save-loop (reg pairs acc)
+(def xa-air-m4b-tc-save-loop (reg pairs acc)
   (if (null pairs)
     acc
     (let ((p (car pairs)))
@@ -459,7 +459,7 @@
         (xa-asm acc (mov-rgs reg (car p)) (mov-mr 5 (cdr p) reg))))))
 
 ;; Restore a list of `(tc-off . fp-off)` TC slots from `[rbp + fp-off]` via scratch `reg`.
-(def- xa-air-m4b-tc-restore-loop (reg pairs acc)
+(def xa-air-m4b-tc-restore-loop (reg pairs acc)
   (if (null pairs)
     acc
     (let ((p (car pairs)))
@@ -614,7 +614,7 @@
 ;; Patch forward numeric M4b try/unwind IR for tc-r15: push 15 (18 15) becomes push-i 7 (20 7); r15 save/reload is dropped.
 ;; The 14-instruction realigned arena-unwind call of rt_unwind_return (push rdi; push r9; ...; pop rdi) becomes a call
 ;; to rt_m4b_ur_arena_r15, an rbp-framed helper whose Win64 SEH record can describe its dynamic stack alignment.
-(def- xa-air-m4b-patch-r15-try-loop (ir acc)
+(def xa-air-m4b-patch-r15-try-loop (ir acc)
   (if (null ir)
     (reverse acc)
     (let ((ins (car ir)))
@@ -858,6 +858,7 @@
                         (fxor (if (not (fx= (fxand mask 8192) 0)) 2 0) (if (not (fx= (fxand mask 131072) 0)) 4 0))))
          (otel-p (not (fx= (fxand mask 65536) 0)))
          (qs-bg-p (not (fx= (fxand mask 262144) 0)))
+         (up-p (or full-sb-p (not (fx= (fxand mask 1048576) 0))))
          (a0 (xa-air-m4b-tramp-start-prefix-ir-opts-bg dd-p sse41-p qs-bg-p nil))
          (a1 (xa-asm a0 (jcc "e" (if cli-main-p ".Lm4b_exit0" ".Lm4b_nocli"))))
          (a2 (xa-air-m4b-tramp-start-custom-ir a1))
@@ -865,10 +866,11 @@
          (a4 (xa-air-m4b-tramp-cli-helpers-ir-opts dd-p sse41-p (xa-air-m4b-tramp-start-exit-ir a3)))
          (a5 (if cli-main-p a4 (xa-air-m4b-tramp-cli-call-ir a4)))
          (a6 (xa-air-m4b-tramp-clo-ir-shaken a5 nil gc-p tguard-p cvec-p wr-p))
-         (a7 (cond
-               (try-p (xa-air-m4b-tramp-try-unwind-ir-opts-ext a6 nil otel-p))
-               (catch-p (xa-air-m4b-tramp-catch-only-ir-td a6 nil))
-               (t a6)))
+         (a7a (cond
+                (try-p (xa-air-m4b-tramp-try-unwind-ir-opts-ext a6 nil otel-p))
+                ((or catch-p up-p) (xa-air-m4b-tramp-catch-only-ir-td a6 nil))
+                (t a6)))
+         (a7 (if up-p (xa-air-m4b-tramp-up-ir-td-ext a7a nil nil otel-p) a7a))
          (a8 (cond
                (full-sb-p (xa-air-m4b-tramp-par-sb-ir a7))
                (t (let ((b0 (if clone-p (xa-air-m4b-tramp-clone-only-ir a7) a7)))

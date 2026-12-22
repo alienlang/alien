@@ -1581,18 +1581,28 @@
 ;; Explicit-stack macro rewriter for `let`/`let*` that strips/checks binder types and tags `!T` bindings
 ;; with `__xa_uniq`.
 (def xa-mac-rw-let (hd args kstk stbl gid)
-  (let* ((bnds (car args)) (body (cdr args)))
-    (if (null bnds)
-      (xa-mac-rw-list body (cons (list 1 (list hd nil)) kstk) stbl gid)
-      (let ((b0 (car bnds)))
-        (xa-mac-rw-eval (nth 1 b0) (cons (list 2 hd nil (cdr bnds) body (xa-mac-bnd-var b0) (xa-mac-rw-bnd-type-in b0 stbl)) kstk) stbl gid)))))
+  (let* ((bnds (car args))
+         (body (cdr args)))
+    (cond
+      ((and (not (xa-mac-defer-skip-p stbl)) (xa-mac-seq-needs-defer-p body))
+       (let ((wr (xa-mac-defer-wrap-expr (cons hd args) stbl gid)))
+         (xa-mac-rw-eval (car wr) kstk stbl (cdr wr))))
+      ((null bnds)
+       (let ((sc (xa-mac-with-td-clean t stbl (cons (list 1 (list hd nil)) kstk))))
+         (xa-mac-rw-seq body (cdr sc) (car sc) gid)))
+      (t
+       (let* ((b0 (car bnds))
+              (sc (xa-mac-with-td-clean nil stbl kstk)))
+         (xa-mac-rw-eval (nth 1 b0)
+           (cons (list 2 hd nil (cdr bnds) body (xa-mac-bnd-var b0) (xa-mac-rw-bnd-type-in b0 (car sc))) (cdr sc))
+           (car sc) gid))))))
 
 ;; Explicit-stack macro rewriter expanding all test and body expressions of a `cond` form.
 (def xa-mac-rw-cond (hd args kstk stbl gid)
   (if (null args)
     (xa-mac-rw-cont (list hd) kstk stbl gid)
     (let ((k1 (cons (list 1 (list hd)) kstk)))
-      (xa-mac-rw-list (car args) (cons (list 3 nil (cdr args)) k1) stbl gid))))
+      (xa-mac-rw-cond-clause (car args) (cons (list 3 nil (cdr args)) k1) stbl gid))))
 
 ;; Parses `recv-match` clauses (patterns, `:when` guards, and final `((:after ms) ...)` timeout) with syntax checks.
 (def xa-mac-parse-recv-raw (clauses seen-after pcls after-spec)
@@ -2017,7 +2027,7 @@
     (error "par-let: expected bindings and body")
     (let* ((bnds (car args)) (body (cdr args)) (_ok (xa-mac-par-validate-bnds bnds stbl)))
       (if (null bnds)
-        (xa-mac-rw-list body (cons (list 12 nil nil) kstk) stbl gid)
+        (xa-mac-rw-seq body (cons (list 12 nil nil) kstk) stbl gid)
         (let ((b0 (car bnds)))
           (xa-mac-rw-eval (nth 1 b0) (cons (list 11 nil (cdr bnds) (list (car b0)) body) kstk) stbl gid))))))
 
@@ -2029,7 +2039,7 @@
 
 ;; Rejects special forms and macro/definition heads as `->>` pipeline steps (preserving One Reader parity).
 (def xa-mac-thread-bad-head-p (hn)
-  (xa-set-has hn " quote __xa_vec_lit if cond case match recv-match let let* par-let mv-let bind lambda progn and or def defun def- defun-local struct defstruct data module import export setq defvar while with-arena catch-return return-val values future map ->> quasiquote unquote unquote-splicing defmacro if-some when-some if-match when-match pack-dyn newtype "))
+  (xa-set-has hn " quote __xa_vec_lit if cond case match recv-match let let* par-let mv-let bind lambda progn and or def defun def- defun-local struct defstruct data module import export setq defvar while with-arena catch-return return-val values future unwind-protect defer map ->> quasiquote unquote unquote-splicing defmacro if-some when-some if-match when-match pack-dyn newtype "))
 
 ;; Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head.
 (def xa-chk-shape-thread-steps (steps)
@@ -2073,12 +2083,12 @@
                (_sbx (xa-mac-sbx-chk form stbl)))
           (xa-mac-rw-eval form kstk stbl gid1))))))
 
-;; Continuation helper for `case` (`pat-p` nil) and `match`/`recv-match` (`pat-p` t) clauses; when a pattern
-;; binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
+;; Continuation helper for `case` (`pat-p` nil), `match` (`pat-p` t), and `recv-match` (`pat-p` `'recv`) clauses; when a
+;; pattern binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
 (def xa-mac-rw-clauses-mode (cls pat-p kstk stbl gid)
   (if (null cls)
     (xa-mac-rw-cont nil kstk stbl gid)
     (let* ((cl0 (car cls))
            (k1 (cons (list 4 nil (cdr cls) (car cl0) pat-p) kstk))
            (sc (xa-mac-with-map-shad (and pat-p (xa-mac-pat-binds-map-p (car cl0))) stbl k1)))
-      (xa-mac-rw-list (cdr cl0) (cdr sc) (car sc) gid))))
+      (xa-mac-rw-clause-tail cl0 pat-p (cdr sc) (car sc) gid))))

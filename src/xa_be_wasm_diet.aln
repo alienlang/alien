@@ -1420,13 +1420,13 @@
          (c7b (xa-be-wasm-cap-or-rt c7 "has-pid" '("rt_b_spawn" "rt_b_self" "rt_b_make_pid") visited))
          (c7c (xa-be-wasm-cap-or-rt c7b "has-ext-bytes" '("rt_ext_bytes_from_str" "rt_ext_bytes_slice" "rt_ffi_ext_bytes_wrap") visited))
          (c7d (xa-be-wasm-cap-or-rt c7c "has-mut-bytes" '("rt_mut_bytes_wrap" "rt_mut_bytes_len" "rt_mut_bytes_u8_at" "rt_mut_bytes_u16_at" "rt_mut_bytes_u32_at" "rt_mut_bytes_u8_set" "rt_mut_bytes_u16_set" "rt_mut_bytes_u32_set" "rt_mut_bytes_copy_from" "rt_mut_bytes_resolve") visited))
-         (c7e (xa-be-wasm-cap-or-rt (xa-be-wasm-cap-or-rt c7d "has-vec" '("rt_b_xa_try" "rt_b_vec" "rt_b_vec_make") visited) "uses-try" '("rt_b_xa_try") visited))
+         (c7e (xa-be-wasm-cap-or-rt (xa-be-wasm-cap-or-rt (xa-be-wasm-cap-or-rt c7d "has-vec" '("rt_b_xa_try" "rt_b_vec" "rt_b_vec_make" "rt_b_defer_new" "rt_b_defer_push" "rt_b_defer_pop") visited) "uses-try" '("rt_b_xa_try" "rt_b_unwind_protect") visited) "uses-up" '("rt_b_unwind_protect") visited))
          (c8a (xa-be-wasm-cap-or-rt c7e "uses-syms" '("rt_intern_buf" "rt_intern_buf_ptr" "rt_b_string_to_symbol" "rt_str_range_to_sym" "rt_init_syms_wasm" "rt_b_xa_try") visited))
          (c8 (xa-be-wasm-cap-or-rt c8a "uses-dyn-syms" '("rt_intern_buf" "rt_intern_buf_ptr" "rt_b_string_to_symbol" "rt_str_range_to_sym" "rt_b_xa_try") visited))
-         (c9 (xa-be-wasm-cap-or-rt (xa-be-wasm-cap-or-rt (xa-be-wasm-cap-or-rt c8 "uses-arena" '("rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_w2p_wasm_arena_unwind") visited) "uses-wasmsave" '("rt_w2p_wasm_arena_save") visited) "uses-rem-mut" '("rt_fbip_vec_set" "rt_w1s_fbip_vec_set_old" "rt_w1s_fbip_vec_set_ar" "rt_b_map_keys" "rt_w1d_map_keys_raw" "rt_w1d_key_store" "rt_w1d_key_cache_visit" "rt_w1d_key_cache_reindex" "rt_b_future" "rt_b_force") visited))
-         (c10 (xa-be-wasm-cap-or-rt c9 "uses-heap" '("rt_alloc" "rt_alloc_slow" "rt_str_alloc" "rt_old_alloc" "rt_gc_run" "rt_b_cons" "rt_b_vec" "rt_b_map_from_pairs" "rt_intern_buf_ptr" "rt_b_xa_try") visited))
+         (c9 (xa-be-wasm-cap-or-rt (xa-be-wasm-cap-or-rt (xa-be-wasm-cap-or-rt c8 "uses-arena" '("rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv" "rt_w2p_wasm_arena_unwind") visited) "uses-wasmsave" '("rt_w2p_wasm_arena_save") visited) "uses-rem-mut" '("rt_fbip_vec_set" "rt_w1s_fbip_vec_set_old" "rt_w1s_fbip_vec_set_ar" "rt_b_map_keys" "rt_w1d_map_keys_raw" "rt_w1d_key_store" "rt_w1d_key_cache_visit" "rt_w1d_key_cache_reindex" "rt_b_future" "rt_b_force" "rt_b_defer_push" "rt_b_defer_pop") visited))
+         (c10 (xa-be-wasm-cap-or-rt c9 "uses-heap" '("rt_alloc" "rt_alloc_slow" "rt_str_alloc" "rt_old_alloc" "rt_gc_run" "rt_b_cons" "rt_b_vec" "rt_b_map_from_pairs" "rt_intern_buf_ptr" "rt_b_xa_try" "rt_b_unwind_protect" "rt_b_defer_new" "rt_b_defer_push") visited))
          (c11 (if (get c10 "uses-syms") (put c10 "uses-heap" t) c10))
-         (c12 (xa-be-wasm-cap-or-rt c11 "has-ptr" '("rt_b_cons" "rt_cons_slow" "rt_alloc_clo" "rt_b_vec" "rt_b_vec_make" "rt_w1d_vec_make_slow" "rt_b_map_from_pairs" "rt_b_list" "rt_b_append" "rt_b_reverse" "rt_w1s_rev_copy" "rt_b_slice" "rt_b_xa_try") visited))
+         (c12 (xa-be-wasm-cap-or-rt c11 "has-ptr" '("rt_b_cons" "rt_cons_slow" "rt_alloc_clo" "rt_b_vec" "rt_b_vec_make" "rt_w1d_vec_make_slow" "rt_b_map_from_pairs" "rt_b_list" "rt_b_append" "rt_b_reverse" "rt_w1s_rev_copy" "rt_b_slice" "rt_b_xa_try" "rt_b_unwind_protect" "rt_b_defer_new" "rt_b_defer_push" "rt_b_defer_pop") visited))
          (has-f64 (or (not (null (get c12 "has-f64"))) (not (null (get c12 "has-f64v"))) (not (null (get c12 "has-f32v")))
                       (and (or (not (null (get visited "rt_f64_box"))) (not (null (get visited "rt_w1d_f64_box"))))
                            (xa-be-wasm-raw-has-f64-prod-p (map-fold (lambda (acc k _v) (cons k acc)) nil visited) body-m td bclo-tbl)))))
@@ -1935,7 +1935,9 @@
                (xa-append-fast '("rt_arena_unwind_to_depth" "rt_w2p_wasm_arena_unwind") r3) r3))
          (r5a (if (get caps-in "uses-syms") (cons "rt_init_syms_wasm" r4) r4))
          (r5 (if (get caps-in "uses-dyn-syms") (cons "rt_intern_buf_ptr" r5a) r5a))
-         (r5b (if (get caps-in "uses-try") (xa-append-fast '("rt_str_alloc" "rt_intern_buf" "rt_b_vec" "rt_err_notfn") r5) r5))
+         (r5b0 (if (get caps-in "uses-try") (xa-append-fast '("rt_str_alloc" "rt_intern_buf" "rt_b_vec" "rt_err_notfn") r5) r5))
+         (r5b (if (xa-tgt-impl-has-p r0 "rt_b_unwind_protect")
+                (xa-append-fast '("rt_wasm_flush_try_err" "rt_wasm_rethrow_str" "rt_b_defer_pop") r5b0) r5b0))
          (r6 (if (get caps-in "has-big") (cons "rt_init_bigs_wasm" (cons "rt_cstr_to_num" r5b)) r5b))
          (own-base (xa-append-fast (xa-be-wasm-rt-sys-routines) (xa-append-fast (xa-be-wasm-rt-helper-routines) (xa-be-wasm-rt-ffi-routines))))
          (fast-try (and (null (get caps-in "uses-heap")) (null (get caps-in "uses-syms")) (null (get caps-in "uses-arena"))
@@ -2013,6 +2015,12 @@
        ((null (xa-be-wasm-fn-info "rt_err_notfn" mc)) "rt_err_notfn")
        ((null (xa-be-wasm-fn-info "rt_err_not_vec" mc)) "rt_err_not_vec")
        ((null (xa-be-wasm-fn-info "rt_prim_oob" mc)) "rt_prim_oob")
+       (t nil)))
+    ("rt_b_unwind_protect"
+     (cond
+       ((null (xa-be-wasm-fn-info "rt_b_defer_pop" mc)) "rt_b_defer_pop")
+       ((null (xa-be-wasm-fn-info "rt_wasm_rethrow_str" mc)) "rt_wasm_rethrow_str")
+       ((null (xa-be-wasm-fn-info "rt_err_notfn" mc)) "rt_err_notfn")
        (t nil)))
     ("__wasm_alloc_hdr" (if (null (xa-be-wasm-fn-info "rt_alloc_slow" mc)) "rt_alloc_slow" nil))
     (("__wasm_sdiv" "__wasm_udiv" "__wasm_srem" "__wasm_urem")
@@ -2825,12 +2833,17 @@
 
 ;; Outlined cold init + lasterr clear helper for multi-export `--wasm-compact` `export-c` wrappers.
 (def xa-be-wasm-exp-init-cold-body (mc)
-  (let ((a0 (xa-be-wasm-asm nil
-              (gget (xa-be-wasm-g-inited)) (i32 2) (op 72) (if 64) (call-fn "__wasm_rt_init" mc) (end)
-              (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
-              (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0)
-              (i32 2) (gset (xa-be-wasm-g-inited)))))
-    (if (xa-be-wasm-uses-leaf-err-p mc) (xa-be-wasm-asm a0 (i64 0) (gset (xa-be-wasm-g-leaf-err))) a0)))
+  (let* ((tne (xa-be-wasm-up-noeh-p mc))
+         (a0 (xa-be-wasm-asm nil
+               (gget (xa-be-wasm-g-inited)) (i32 2) (op 72) (if 64) (call-fn "__wasm_rt_init" mc) (end)))
+         (a1 (if tne
+               (xa-be-wasm-asm a0 (i32 (+ (xa-be-wasm-scratch mc) 60)) (mem 40 2 0) (if 64) (ret) (end))
+               a0))
+         (a2 (xa-be-wasm-asm a1
+               (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
+               (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0)
+               (i32 2) (gset (xa-be-wasm-g-inited)))))
+    (if (xa-be-wasm-uses-leaf-err-p mc) (xa-be-wasm-asm a2 (i64 0) (gset (xa-be-wasm-g-leaf-err))) a2)))
 
 ;; Forward-decode one compiled record's pre-pp instruction stream for data refs, call targets, `$memlim`/`$lim*` reads, and memory ops.
 (def- xa-be-wasm-fwd-mem-scan (xs refs calls ml-p mem-p)

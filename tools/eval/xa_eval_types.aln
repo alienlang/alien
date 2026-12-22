@@ -1890,6 +1890,8 @@
       (case (sym low)
         ((xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try xa-std-sort-keys)
          (xae-raise (cat "Reserved internal name: " (str nm))))
+        ((defer unwind-protect)
+         (xae-raise (cat "Syntax error: cannot define function named special form " (str nm))))
         (else t)))))
 
 ;; Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
@@ -2634,6 +2636,8 @@
               (env2 (xae-t15-infer-bind-env (car args) ptys env)))
          (xae-t15-infer-seq-raw-ty (cddr args) env2 ctx))
        nil))
+    ((equal h "unwind-protect") (if (pairp args) (xae-t15-infer-raw-ty (car args) env ctx) nil))
+    ((equal h "defer") nil)
     ((or (equal h "progn") (equal h "with-arena") (equal h "catch-return"))
      (xae-t15-infer-seq-raw-ty args env ctx))
     ((equal h "if")
