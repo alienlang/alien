@@ -719,13 +719,19 @@
                    (fx+ (fx* tc 60) (i64-ctz m))
                    (dense-first-nz-doc ws (fx+ tc 1) nw))))))))))
 
-  ;; Materialize all doc IDs in ascending order as a packed i32-vec.
+  ;; Materialize all doc IDs in ascending order as a packed i32-vec (max 134,217,724 elements; use posting-set-fold for larger sets).
   (def posting-set-to-i32-vec ((ps PostingSet)) -> i32-vec
     (match ps
       ((PsEmpty) (i32-vec-make 0 0))
       ((PsTiny docs) docs)
-      ((PsWp60 cs ws card) (wp60-decode-docs! cs ws 0 (i32-vec-len cs) (i32-vec-make card 0) 0))
-      ((PsDense ws card) (dense-decode-docs! ws 0 0 (i64-vec-len ws) (i32-vec-make card 0) 0))))
+      ((PsWp60 cs ws card)
+       (if (fx> card 134217724)
+         (error "posting-set-to-i32-vec: count exceeds i32-vec limit 134217724; use posting-set-fold")
+         (wp60-decode-docs! cs ws 0 (i32-vec-len cs) (i32-vec-make card 0) 0)))
+      ((PsDense ws card)
+       (if (fx> card 134217724)
+         (error "posting-set-to-i32-vec: count exceeds i32-vec limit 134217724; use posting-set-fold")
+         (dense-decode-docs! ws 0 0 (i64-vec-len ws) (i32-vec-make card 0) 0)))))
 
   ;; Fold f over sorted doc IDs in i32-vec[i..n).
   (def- (fold-i32-loop a !e) ((v i32-vec) (i i64) (n i64) (acc a) (f (fn (a i64) a !e))) -> a !e
@@ -763,26 +769,18 @@
 
   ;; Check exact equality of two WP60 sets with equal chunk counts.
   (def- wp60-eq-loop ((ca i32-vec) (wa i64-vec) (cb i32-vec) (wb i64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((or (not (fx= (i32-vec-ref ca i) (i32-vec-ref cb i)))
-           (not (fx= (i64-vec-ref wa i) (i64-vec-ref wb i))))
-       nil)
-      (t (wp60-eq-loop ca wa cb wb (fx+ i 1) n))))
+    (if (fx>= i n) t
+      (and (fx= (i32-vec-ref ca i) (i32-vec-ref cb i))
+           (fx= (i64-vec-ref wa i) (i64-vec-ref wb i))
+           (wp60-eq-loop ca wa cb wb (fx+ i 1) n))))
 
   ;; Check exact equality of two dense word arrays of equal length.
   (def- dense-eq-loop ((wa i64-vec) (wb i64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (i64-vec-ref wa i) (i64-vec-ref wb i))) nil)
-      (t (dense-eq-loop wa wb (fx+ i 1) n))))
+    (if (fx>= i n) t (and (fx= (i64-vec-ref wa i) (i64-vec-ref wb i)) (dense-eq-loop wa wb (fx+ i 1) n))))
 
   ;; Check exact equality of two i32-vecs of equal length.
   (def- i32-eq-loop ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fx= (i32-vec-ref a i) (i32-vec-ref b i))) nil)
-      (t (i32-eq-loop a b (fx+ i 1) n))))
+    (if (fx>= i n) t (and (fx= (i32-vec-ref a i) (i32-vec-ref b i)) (i32-eq-loop a b (fx+ i 1) n))))
 
   ;; True iff PostingSet contains zero bits/elements (handles non-canonical direct constructor calls safely).
   (def- ps-actually-empty? ((s PostingSet)) -> bool
@@ -792,33 +790,67 @@
       ((PsWp60 _ ws _) (fx= (words-popcnt-4x ws 0 (i64-vec-len ws) 0) 0))
       ((PsDense ws _) (fx= (words-popcnt-4x ws 0 (i64-vec-len ws) 0) 0))))
 
-  ;; Exact set equality across all PostingSet representations (handles non-canonical tiers safely).
+  ;; Zero-alloc equality of PsTiny docs against any PostingSet via lockstep first-ge cursor.
+  (def- tiny-eq-ps-loop ((docs i32-vec) (i i64) (n i64) (b PostingSet) (cur i64)) -> bool
+    (if (fx>= i n) (fx= (posting-set-first-ge b cur) -1)
+      (let ((d (i32-vec-ref docs i)))
+        (and (fx= (posting-set-first-ge b cur) d) (tiny-eq-ps-loop docs (fx+ i 1) n b (fx+ d 1))))))
+
+  ;; Zero-alloc word-by-word equality of PsWp60 against PsDense (skips zero words on either side).
+  (def- wp60-eq-dense-loop ((cs i32-vec) (ws i64-vec) (i i64) (nc i64) (wb i64-vec) (j i64) (nb i64)) -> bool
+    (cond
+      ((and (fx< i nc) (fx= (i64-vec-ref ws i) 0)) (wp60-eq-dense-loop cs ws (fx+ i 1) nc wb j nb))
+      ((and (fx< j nb) (fx= (i64-vec-ref wb j) 0)) (wp60-eq-dense-loop cs ws i nc wb (fx+ j 1) nb))
+      ((fx>= i nc) (fx>= j nb))
+      ((fx>= j nb) nil)
+      ((and (fx= (i32-vec-ref cs i) j) (fx= (i64-vec-ref ws i) (i64-vec-ref wb j)))
+       (wp60-eq-dense-loop cs ws (fx+ i 1) nc wb (fx+ j 1) nb))
+      (t nil)))
+
+  ;; Zero-alloc equality of two PsWp60 sets skipping any non-canonical zero words.
+  (def- wp60-eq-skip0 ((ca i32-vec) (wa i64-vec) (i i64) (na i64)
+                       (cb i32-vec) (wb i64-vec) (j i64) (nb i64)) -> bool
+    (cond
+      ((and (fx< i na) (fx= (i64-vec-ref wa i) 0)) (wp60-eq-skip0 ca wa (fx+ i 1) na cb wb j nb))
+      ((and (fx< j nb) (fx= (i64-vec-ref wb j) 0)) (wp60-eq-skip0 ca wa i na cb wb (fx+ j 1) nb))
+      ((fx>= i na) (fx>= j nb))
+      ((fx>= j nb) nil)
+      ((and (fx= (i32-vec-ref ca i) (i32-vec-ref cb j)) (fx= (i64-vec-ref wa i) (i64-vec-ref wb j)))
+       (wp60-eq-skip0 ca wa (fx+ i 1) na cb wb (fx+ j 1) nb))
+      (t nil)))
+
+  ;; Exact zero-alloc set equality across all PostingSet tiers (O(1) cardinality rejection first).
   (def posting-set-equal? ((a PostingSet) (b PostingSet)) -> bool
-    (match a
-      ((PsEmpty) (ps-actually-empty? b))
-      ((PsTiny da)
-       (match b
-         ((PsTiny db) (and (fx= (i32-vec-len da) (i32-vec-len db)) (i32-eq-loop da db 0 (i32-vec-len da))))
-         (_ (and (ps-actually-empty? (posting-set-andnot a b))
-                 (ps-actually-empty? (posting-set-andnot b a))))))
-      ((PsWp60 ca wa ca-card)
-       (match b
-         ((PsWp60 cb wb cb-card)
-          (if (and (fx= ca-card cb-card) (fx= (i32-vec-len ca) (i32-vec-len cb)))
-            (wp60-eq-loop ca wa cb wb 0 (i32-vec-len ca))
-            (and (ps-actually-empty? (posting-set-andnot a b))
-                 (ps-actually-empty? (posting-set-andnot b a)))))
-         (_ (and (ps-actually-empty? (posting-set-andnot a b))
-                 (ps-actually-empty? (posting-set-andnot b a))))))
-      ((PsDense wa da-card)
-       (match b
-         ((PsDense wb db-card)
-          (if (and (fx= da-card db-card) (fx= (i64-vec-len wa) (i64-vec-len wb)))
-            (dense-eq-loop wa wb 0 (i64-vec-len wa))
-            (and (ps-actually-empty? (posting-set-andnot a b))
-                 (ps-actually-empty? (posting-set-andnot b a)))))
-         (_ (and (ps-actually-empty? (posting-set-andnot a b))
-                 (ps-actually-empty? (posting-set-andnot b a))))))))
+    (let ((ca (posting-set-count a)) (cb (posting-set-count b)))
+      (cond
+        ((not (fx= ca cb)) nil)
+        ((fx= ca 0) (and (ps-actually-empty? a) (ps-actually-empty? b)))
+        (t
+         (match a
+           ((PsEmpty) (ps-actually-empty? b))
+           ((PsTiny da)
+            (match b
+              ((PsTiny db) (i32-eq-loop da db 0 (i32-vec-len da)))
+              (_ (tiny-eq-ps-loop da 0 (i32-vec-len da) b 0))))
+           ((PsWp60 csa wsa _)
+            (match b
+              ((PsTiny db) (tiny-eq-ps-loop db 0 (i32-vec-len db) a 0))
+              ((PsWp60 csb wsb _)
+               (let ((na (i32-vec-len csa)) (nb (i32-vec-len csb)))
+                 (if (fx= na nb) (wp60-eq-loop csa wsa csb wsb 0 na) (wp60-eq-skip0 csa wsa 0 na csb wsb 0 nb))))
+              ((PsDense wb _) (wp60-eq-dense-loop csa wsa 0 (i32-vec-len csa) wb 0 (i64-vec-len wb)))
+              ((PsEmpty) nil)))
+           ((PsDense wa _)
+            (match b
+              ((PsTiny db) (tiny-eq-ps-loop db 0 (i32-vec-len db) a 0))
+              ((PsWp60 csb wsb _) (wp60-eq-dense-loop csb wsb 0 (i32-vec-len csb) wa 0 (i64-vec-len wa)))
+              ((PsDense wb _)
+               (let ((na (i64-vec-len wa)) (nb (i64-vec-len wb)))
+                 (cond
+                   ((fx= na nb) (dense-eq-loop wa wb 0 na))
+                   ((fx< na nb) (and (dense-eq-loop wa wb 0 na) (fx= (words-popcnt-4x wb na nb 0) 0)))
+                   (t (and (dense-eq-loop wa wb 0 nb) (fx= (words-popcnt-4x wa nb na 0) 0))))))
+              ((PsEmpty) nil))))))))
 
   ;; Restrict posting set to doc IDs strictly inside [0, univ-docs).
   (def posting-set-clip ((ps PostingSet) (univ-docs i64)) -> PostingSet
@@ -1833,12 +1865,12 @@
                    (nv (fxand (i64-vec-ref ws ci) (fxxor (mask60-m) (i64-vec-ref slab p)))))
               (slab-andnot-rev-wp60-loop! (i64-vec-set slab p nv) off stride cs ws (fx+ ci 1) nc (fx+ tc 1)))))))))
 
-  ;; Clip the final word slab[off + stride - 1] with tail-mask.
+  ;; Clip the final word slab[off + stride - 1] with tail-mask (unboxed u64).
   (def- slab-clip-tail! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64)) -> !i64-vec
     (if (fx<= stride 0)
       slab
       (let* ((lp (fx+ off (fx- stride 1)))
-             (nv (fxand (i64-vec-ref slab lp) tail-mask)))
+             (nv (u64->i64 (u64-and (i64-vec-ref slab lp) tail-mask))))
         (i64-vec-set slab lp nv))))
 
   ;; Load PostingSet ps into slab[off .. off + stride) clipped to tail-mask.
@@ -1885,6 +1917,7 @@
          (slab-clip-tail! (slab-or-dense-loop! slab off ws 0 nw) off stride tail-mask)))))
 
   ;; Stream OR with complemented WP60 (cs, ws)[0..nc) into slab[off .. off + stride), filling gaps with MASK60.
+  ;; @opt-hot
   (def- slab-or-not-wp60-loop! ((slab !i64-vec) (off i64) (stride i64)
                                 (cs i32-vec) (ws i64-vec) (ci i64) (nc i64) (widx i64)) -> !i64-vec
     (cond
@@ -1898,18 +1931,20 @@
             (slab-or-not-wp60-loop! (slab-fill-loop! slab off widx tc) off stride cs ws ci nc tc))
            (t
             (let* ((p (fx+ off tc))
-                   (nv (fxor (i64-vec-ref slab p) (fxxor (mask60-m) (i64-vec-ref ws ci)))))
+                   (nv (u64->i64 (u64-or (i64-vec-ref slab p) (u64-xor (mask60-m) (i64-vec-ref ws ci))))))
               (slab-or-not-wp60-loop! (i64-vec-set slab p nv) off stride cs ws (fx+ ci 1) nc (fx+ tc 1)))))))))
 
   ;; Stream OR with complemented dense ws[0..n) into slab[off .. off + n) in place.
+  ;; @opt-hot
   (def- slab-or-not-dense-loop! ((slab !i64-vec) (off i64) (ws i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       slab
       (let* ((p (fx+ off i))
-             (nv (fxor (i64-vec-ref slab p) (fxxor (mask60-m) (i64-vec-ref ws i)))))
+             (nv (u64->i64 (u64-or (i64-vec-ref slab p) (u64-xor (mask60-m) (i64-vec-ref ws i))))))
         (slab-or-not-dense-loop! (i64-vec-set slab p nv) off ws (fx+ i 1) n))))
 
   ;; Stream OR of slab[off .. off + stride) with complemented leaf (~ps) in place (0 extra scratch slots).
+  ;; @opt-hot
   (def slab-or-not-ps! ((slab !i64-vec) (off i64) (stride i64) (tail-mask i64) (ps PostingSet)) -> !i64-vec
     (match ps
       ((PsEmpty) (slab-fill-all! slab off stride tail-mask))

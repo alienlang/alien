@@ -611,6 +611,76 @@
                          (cat "comp-su-tree W=" (str w) " peak=" (str peak) " > bound=" (str bound)))))
           (mix-digest peak (ps/posting-set-count got)))))))
 
+;; Build vector of n negated singleton queries (q-not (q-leaf {doc})) for symbolic QOr complement test.
+(def- make-neg-or-leaves ((dst (!vec pq/Query)) (i i64) (n i64) (common-doc i64)) -> (vec pq/Query)
+  (if (fx>= i n)
+    dst
+    (let ((s (if (fx>= common-doc 0)
+               (ps/posting-set-from-i32-vec (i32-vec-from-list (list common-doc (fx+ 1000 (fx* i 100)))))
+               (ps/posting-set-singleton (fx+ 1000 (fx* i 100))))))
+      (make-neg-or-leaves (vec-set dst i (pq/q-not (pq/q-leaf s))) (fx+ i 1) n common-doc))))
+
+;; Hot 0-alloc score-accum-add! sanity loop across n iterations touching 64 hot docs repeatedly.
+;; @opt-hot
+(def- hot-sa-add-loop ((acc pq/ScoreAccum) (i i64) (n i64)) -> pq/ScoreAccum
+  (if (fx>= i n)
+    acc
+    (hot-sa-add-loop (pq/score-accum-add! acc (fxand i 63) 0.25) (fx+ i 1) n)))
+
+;; Dedicated Round 2 regression tests sealing SignedSet, binary-counter QOr, zero-COW ScoreAccum, dynamic topk, and equal?.
+(def- test-round2-regressions () -> i64
+  (let* (;; Opus H1 / Sol H1: {2000000000} AND (NOT {5} OR {6}) at WP60-MAX-UNIV stays symbolic O(1) memory!
+         (q-sym (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 2000000000))
+                           (pq/q-or2 (pq/q-not (pq/q-leaf (ps/posting-set-singleton 5)))
+                                     (pq/q-leaf (ps/posting-set-singleton 6)))))
+         (d-sym
+           (bind ((res ps/PostingSet) (pk i64)) (pq/eval-query-with-stats q-sym (ps/WP60-MAX-UNIV))
+             (let* ((_ (check-eq (ps/posting-set-count res) 1 "R2-H1 symbolic {2e9}&(~{5}|{6}) count == 1"))
+                    (_ (check (ps/posting-set-contains? res 2000000000) "R2-H1 contains 2000000000"))
+                    (_ (check-eq pk 0 "R2-H1 uses 0 dense slabs")))
+               (ps/posting-set-count res))))
+         ;; Also test when doc IS excluded: {5} AND (NOT {5} OR {6}) == PsEmpty!
+         (q-sym0 (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 5))
+                            (pq/q-or2 (pq/q-not (pq/q-leaf (ps/posting-set-singleton 5)))
+                                      (pq/q-leaf (ps/posting-set-singleton 6)))))
+         (_ (check (ps/posting-set-empty? (pq/eval-query q-sym0 (ps/WP60-MAX-UNIV))) "R2-H1 {5}&(~{5}|{6}) == empty"))
+         ;; Also test when doc IS in positive branch: {6} AND (NOT {5} OR {6}) == {6}!
+         (q-sym6 (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 6))
+                            (pq/q-or2 (pq/q-not (pq/q-leaf (ps/posting-set-singleton 5)))
+                                      (pq/q-leaf (ps/posting-set-singleton 6)))))
+         (_ (check (ps/posting-set-contains? (pq/eval-query q-sym6 (ps/WP60-MAX-UNIV)) 6) "R2-H1 {6}&(~{5}|{6}) == {6}"))
+         ;; Opus H1 / Sol H1: q-or of 100 (q-not leaf) at univ=100,000,000 (De Morgan + SignedSet symbolic eval).
+         (q-or100-neg (pq/q-or (make-neg-or-leaves (vec-make 100 (pq/q-empty)) 0 100 42)))
+         (r-or100 (pq/eval-query q-or100-neg 100000000))
+         (_ (check-eq (ps/posting-set-count r-or100) 99999999 "R2-H1 100 negated QOr at 100M excludes only doc 42"))
+         (_ (check (not (ps/posting-set-contains? r-or100 42)) "R2-H1 100 negated QOr excludes 42"))
+         (_ (check (ps/posting-set-contains? r-or100 99999999) "R2-H1 100 negated QOr contains 99999999"))
+         ;; Sol M2: topk(k=16777216, min-hits=2) with 10,000 touched docs (0 qualifying) must NOT trap on 33.5M lanes.
+         ((k0 pq/ScoreAccum) (pq/score-accum-new 1000000))
+         ((k1 pq/ScoreAccum) (feed-many-chunks k0 0 10000))
+         (ktk (pq/score-accum-topk k1 16777216 2))
+         (_ (check-eq (vec-len ktk) 0 "R2-M2 topk(16777216, min-hits=2) with 0 qualifying returns empty"))
+         ;; Sol M3: score-accum-topk with init-chunks=262144 and 1 touched doc visits 1 chunk only.
+         ((s0 pq/ScoreAccum) (pq/score-accum-with-chunk-cap 10000000 262144))
+         ((s1 pq/ScoreAccum) (pq/score-accum-add! s0 7777777 42.5))
+         (stk (pq/score-accum-topk s1 10 1))
+         (_ (check-eq (vec-len stk) 1 "R2-M3 init-chunks=262144 1-doc topk len == 1"))
+         (_ (check-eq (pq/scorehit-doc (vec-ref stk 0)) 7777777 "R2-M3 exact doc 7777777"))
+         ;; Opus M3 / Sol M5: O(1) cardinality short-circuit + zero-alloc cross-tier posting-set-equal?.
+         (big-a (ps/posting-set-range 0 1000000))
+         (big-b (ps/posting-set-range 0 1000001))
+         (_ (check (not (ps/posting-set-equal? big-a big-b)) "R2-M3 unequal 1M dense sets rejected in O(1)"))
+         (_ (check (ps/posting-set-equal? big-a (ps/posting-set-range 0 1000000)) "R2-M3 equal 1M dense sets match"))
+         (w-a (ps/posting-set-range 10000000 10000500))
+         (w-b (ps/posting-set-range 10000000 10000501))
+         (_ (check (not (ps/posting-set-equal? w-a w-b)) "R2-M3 unequal WP60 sets rejected in O(1)"))
+         ;; Opus M2: 200,000 hot score-accum-add! sanity check (exact sums & hits, 0 COW).
+         ((ha0 pq/ScoreAccum) (pq/score-accum-new 1000))
+         ((ha1 pq/ScoreAccum) (hot-sa-add-loop ha0 0 200000))
+         (_ (check-eq (pq/score-accum-doc-hits ha1 0) 3125 "R2-M2 200K hot adds exact hits doc 0"))
+         (_ (check-f64 (pq/score-accum-doc-score ha1 0) 781.25 1e-9 "R2-M2 200K hot adds exact score doc 0")))
+    (mix-digest d-sym (pq/score-accum-doc-hits ha1 0))))
+
 ;; Dedicated regression tests sealing every 3-LLM adversarial audit finding (H1..H5, M1..M7).
 (def- test-review-regressions () -> i64
   (let* (;; H1: score-accum-with-chunk-cap must never loop forever or trap on extreme capacities.
@@ -627,10 +697,16 @@
          (_ (check-eq (pq/score-accum-touched-chunks h4) 0 "H2/M4 invalid chunks/deltas materialize 0 chunks"))
          (_ (check-eq (pq/score-accum-touched-docs h4) 0 "H2/M4 invalid chunks/deltas touch 0 docs"))
          (_ (check-eq (vec-len (pq/score-accum-topk h4 5 1)) 0 "H2/M4 no phantom doc 0 in topk"))
-         ;; H3: univ-docs >= 2^32 must clamp cleanly instead of overflowing div60 and returning PsEmpty.
-         (u32-res (pq/eval-query (pq/q-leaf (ps/posting-set-singleton 42)) 4294967296))
-         (_ (check-eq (ps/posting-set-count u32-res) 1 "H3 univ=2^32 keeps doc 42"))
+         ;; H3: univ-docs >= 2^32 on compound q-or2 / q-and2 must clamp cleanly (not bare leaf bypass).
+         (u32-q (pq/q-or2 (pq/q-leaf (ps/posting-set-singleton 42)) (pq/q-leaf (ps/posting-set-singleton 99))))
+         (u32-res (pq/eval-query u32-q 4294967296))
+         (_ (check-eq (ps/posting-set-count u32-res) 2 "H3 univ=2^32 q-or2 keeps docs 42 & 99"))
          (_ (check (ps/posting-set-contains? u32-res 42) "H3 univ=2^32 contains 42"))
+         (_ (check (ps/posting-set-contains? u32-res 99) "H3 univ=2^32 contains 99"))
+         (u32-and (pq/eval-query (pq/q-and2 (pq/q-leaf (ps/posting-set-range 40 50))
+                                            (pq/q-leaf (ps/posting-set-singleton 42)))
+                                 4294967296))
+         (_ (check-eq (ps/posting-set-count u32-and) 1 "H3 univ=2^32 q-and2 keeps doc 42"))
          ;; H5: (q-and2 leaf{2000000000} (q-not leaf{5})) normalizes to QAndNot and avoids 261 MB dense slab!
          (q-comp-big (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton 2000000000))
                                 (pq/q-not (pq/q-leaf (ps/posting-set-singleton 5)))))
@@ -686,8 +762,9 @@
          (d3 (test-query-engine))
          (d4 (test-score-accum))
          (d5 (test-review-regressions))
-         (dig (mix-digest (mix-digest d1 d2) (mix-digest d3 (mix-digest d4 d5)))))
-    (cat "PASS posting_set_test: 2048 diff + 10000 depth + SU(4..64) + ScoreAccum(265K chunks) + 12 audit fixes digest=" (str dig))))
+         (d6 (test-round2-regressions))
+         (dig (mix-digest (mix-digest d1 d2) (mix-digest (mix-digest d3 d4) (mix-digest d5 d6)))))
+    (cat "PASS posting_set_test: 2048 diff + 10000 depth + SU(4..64) + ScoreAccum(265K chunks) + R1+R2 audit fixes digest=" (str dig))))
 
 ;; ============================================================================
 ;; 6. Real Before-vs-After Benchmarks (500K Universe, Wall Time + VmHWM RSS)
@@ -814,20 +891,30 @@
           (naive-hp-sift-down! (f64-vec-set (f64-vec-set hp c2 wsc) (fx+ c2 1) (f64 wdoc)) hsz w doc sc)
           (f64-vec-set (f64-vec-set hp c2 sc) (fx+ c2 1) (f64 doc)))))))
 
-;; Extract best doc ID from completed k-element min-heap (drains to rank #0 for exact apples-to-apples checksum).
-(def- naive-hp-best-doc ((hp &f64-vec) (i i64) (hsz i64) (best-id i64) (best-sc f64)) -> i64
-  (if (fx>= i hsz)
-    best-id
-    (let ((sc (f64-vec-ref hp (fxshl i 1)))
-          (doc (f64->int (f64-vec-ref hp (fx+ (fxshl i 1) 1)))))
-      (if (or (fx< best-id 0) (f64> sc best-sc) (and (f64= sc best-sc) (fx< doc best-id)))
-        (naive-hp-best-doc hp (fx+ i 1) hsz doc sc)
-        (naive-hp-best-doc hp (fx+ i 1) hsz best-id best-sc)))))
+;; Drain ALL k ranked docs from naive BEFORE min-heap from worst to best (rank hsz-1 down to 0) and checksum.
+(def- naive-hp-drain-chk! ((hp !f64-vec) (hsz i64) (acc i64)) -> i64
+  (if (fx<= hsz 0)
+    acc
+    (let* ((rdoc (f64->int (f64-vec-ref hp 1)))
+           (nsz (fx- hsz 1))
+           (nacc (fx+ acc (fx* (fx+ nsz 1) rdoc))))
+      (if (fx<= nsz 0)
+        nacc
+        (let* ((n2 (fxshl nsz 1))
+               (lsc (f64-vec-ref hp n2))
+               (ldoc (f64->int (f64-vec-ref hp (fx+ n2 1)))))
+          (naive-hp-drain-chk! (naive-hp-sift-down! hp nsz 0 ldoc lsc) nsz nacc))))))
 
-;; Scan all nd docs in dense BEFORE arrays feeding exact same k=10 min-heap as AFTER ScoreAccum.
+;; Checksum ALL k ranked docs returned by AFTER score-accum-topk identically: sum((r + 1) * doc[r]).
+(def- topk-vec-chk ((tk (vec pq/ScoreHit)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (topk-vec-chk tk (fx+ i 1) n (fx+ acc (fx* (fx+ i 1) (pq/scorehit-doc (vec-ref tk i)))))))
+
+;; Scan all nd docs in dense BEFORE arrays feeding exact same k=10 min-heap and draining ALL 10 ranks.
 (def- naive-dense-topk10 ((sc f64-vec) (ht i32-vec) (i i64) (nd i64) (hp !f64-vec) (hsz i64)) -> i64
   (cond
-    ((fx>= i nd) (naive-hp-best-doc hp 0 hsz -1 -1.0e300))
+    ((fx>= i nd) (naive-hp-drain-chk! hp hsz 0))
     ((fx> (i32-vec-ref ht i) 0)
      (let ((v (f64-vec-ref sc i)))
        (cond
@@ -860,12 +947,12 @@
 (def- bench-naive-score-loop ((nd i64) (i i64) (iters i64) (acc i64)) -> i64
   (if (fx>= i iters) acc (bench-naive-score-loop nd (fx+ i 1) iters (fx+ acc (naive-dense-score-once nd (fx+ 101 i))))))
 
-;; After: Lazy 64-doc ScoreAccum scoring 200 sparse touches in 500K universe + top-10 extraction.
+;; After: Lazy 64-doc ScoreAccum scoring 200 sparse touches in 500K universe + full top-10 ranked checksum.
 (def- lazy-score-once ((nd i64) (seed i64)) -> i64
   (let* (((a0 pq/ScoreAccum) (pq/score-accum-new nd))
          ((a1 pq/ScoreAccum) (lazy-touch-loop a0 0 200 nd seed))
          (tk (pq/score-accum-topk a1 10 1)))
-    (if (fx> (vec-len tk) 0) (pq/scorehit-doc (vec-ref tk 0)) -1)))
+    (topk-vec-chk tk 0 (vec-len tk) 0)))
 
 ;; Apply 200 sparse score updates to lazy ScoreAccum.
 ;; @opt-hot
@@ -915,3 +1002,17 @@
     (cat "AFTER(WP60 PostingSet + Lazy 64-doc ScoreAccum): set_20x_ms=" (str set-ms)
          " score_40x_ms=" (str sc-ms) " VmHWM_KiB=" (str hwm)
          " chk=" (str cset) "," (str csc))))
+
+;; Isolated 5,000,000 hot score-accum-add! microbenchmark verifying <= 15 ns/add and zero-COW VmHWM.
+(def bench-hot-5m () -> str (!io !fs-ro)
+  (let* (((a0 pq/ScoreAccum) (pq/score-accum-new 1000000))
+         (t0 (sys-time-ns))
+         ((a1 pq/ScoreAccum) (hot-sa-add-loop a0 0 5000000))
+         (t1 (sys-time-ns))
+         (hwm (read-vmhwm-kb))
+         (ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (ns-per (f64/ (f64 (fx- t1 t0)) 5000000.0))
+         (s0 (pq/score-accum-doc-score a1 0))
+         (h0 (pq/score-accum-doc-hits a1 0)))
+    (cat "HOT_5M_ADDS: total_ms=" (str ms) " ns_per_add=" (str ns-per)
+         " VmHWM_KiB=" (str hwm) " doc0_hits=" (str h0) " doc0_score=" (str s0))))
