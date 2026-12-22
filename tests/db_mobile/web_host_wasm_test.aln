@@ -1,0 +1,193 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/web_host_wasm_test.aln -- Native -O1/-O2/GC64K parity & zero-import/zero-custom Wasm32
+;;; verification suite for ext/db_mobile/web/{web_host_codec,web_host_state,web_host_wasm}.aln.
+;;; Prints 0 on pass, 1 on fail.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate Alien checkout root containing ext/db_mobile/web/web_host_wasm.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/web/web_host_wasm.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Read unsigned LEB128 from raw binary string b at p; returns (val . next-p).
+(def- read-uleb ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
+  (if (or (fx>= p (len b)) (fx>= sh 63))
+    (error "truncated ULEB128 in web_codec.wasm")
+    (let* ((x (byte b p)) (v (fx+ acc (fxshl (fxand x 127) sh))))
+      (if (fx= (fxand x 128) 0) (cons v (fx+ p 1)) (read-uleb b (fx+ p 1) (fx+ sh 7) v)))))
+
+;; Walk Wasm32 sections verifying exact EOF, 0 host imports (id=2), and 0 custom sections (id=0).
+(def- check-wasm-sections ((b str) (p i64) (n i64)) -> bool
+  (if (fx>= p n)
+    (fx= p n)
+    (let* ((id (byte b p))
+           (sz (read-uleb b (fx+ p 1) 0 0))
+           (body (cdr sz))
+           (next (fx+ body (car sz))))
+      (cond
+        ((fx> next n) nil)
+        ((fx= id 0) nil)
+        ((and (fx= id 2) (not (fx= (car (read-uleb b body 0 0)) 0))) nil)
+        (t (check-wasm-sections b next n))))))
+
+;; Build web_codec.wasm with -Os --wasm-strip --wasm-no-eh --wasm-compact and verify 0 imports / 0 custom sections.
+(def- verify-wasm-binary ((root str) (wd str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (src (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln"))
+         (dst (sh/path-join wd "web_codec.wasm"))
+         (r (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "2"
+                               "--lib-dir" lib-dir "--file" src "--out-obj" dst) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] web_host_wasm_test wasm compile: " (cat (at r 1) (at r 2)))) 1)
+      (let ((b (read-file dst)))
+        (if (and (fx>= (len b) 8)
+                 (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+                 (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)
+                 (check-wasm-sections b 8 (len b)))
+          (progn (print (cat "[PASS] web_codec.wasm (-Os): " (str (len b)) " B, 0 imports, 0 custom sections")) 0)
+          (progn (print-err "[FAIL] web_host_wasm_test: invalid header, non-zero imports, or custom section present") 1))))))
+
+;; Emit native Alien parity driver exercising web_host_codec and web_host_state exports.
+(def- native-driver-src () -> str
+  (cat
+    "(import web_host_codec :as wc)\n"
+    "(import web_host_state :as ws)\n"
+    "(import web_host_seg :as wg)\n"
+    "(import web_host_rpc :as wr)\n"
+    "(import web_host_opfs :as wo)\n"
+    "(def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error msg)))\n"
+    "(def- test-scalars () -> i64\n"
+    "  (chk (fx= (wc/web-error-code-id 901) 1) \"err 901\")\n"
+    "  (chk (fx= (wc/web-error-code-id 914) 12) \"err 914\")\n"
+    "  (chk (fx= (wc/web-error-code-id 207) 12) \"err 207\")\n"
+    "  (chk (fx= (wc/web-abi-err-id -1) 0) \"abi -1\")\n"
+    "  (chk (fx= (wc/web-abi-err-id -9) 7) \"abi -9\")\n"
+    "  (chk (fx= (wc/web-abi-err-id -99) 8) \"abi unk\")\n"
+    "  (chk (fx= (wc/web-seal-err-id -18) 0) \"seal -18\")\n"
+    "  (chk (fx= (wc/web-seal-err-id -19) 1) \"seal -19\")\n"
+    "  (chk (fx= (wc/web-seal-err-id -20) 2) \"seal -20\")\n"
+    "  (chk (fx= (wc/web-seal-err-id -104) 3) \"seal -104\")\n"
+    "  (chk (fx= (wc/web-seal-err-id -102) 4) \"seal -102\")\n"
+    "  (chk (fx= (wc/web-seal-err-id -555) 5) \"seal unk\")\n"
+    "  (chk (fx= (wc/web-parse-opt 0 2) 2) \"opt ov\")\n"
+    "  (chk (fx= (wc/web-parse-opt 0 3) -1) \"opt ov bad\")\n"
+    "  (chk (fx= (wc/web-parse-opt 2 30) 1) \"opt act30\")\n"
+    "  (chk (fx= (wc/web-parse-opt 2 6) 0) \"opt act6\")\n"
+    "  (chk (fx= (ws/web-plan-open-policy 0 1 1 1 1 1 65536 65536) 1) \"open ok\")\n"
+    "  (chk (fx= (ws/web-plan-open-policy 3 1 1 1 0 0 0 0) -2) \"open unst quar\")\n"
+    "  (chk (fx= (ws/web-plan-open-policy 4 1 1 1 2 1 65536 65536) -1) \"open mismatch\")\n"
+    "  (chk (fx= (ws/web-check-ckpt-chunk 0 1024 2048 -1 65536 0) 0) \"ckpt ok1\")\n"
+    "  (chk (fx= (ws/web-check-ckpt-chunk 1024 1024 2048 2048 65536 1) 0) \"ckpt ok2\")\n"
+    "  (chk (fx= (ws/web-check-ckpt-chunk 0 0 2048 2048 65536 0) -3) \"ckpt zero\")\n"
+    "  (chk (fx= (ws/web-check-ckpt-chunk 1024 512 2048 2048 65536 1) -5) \"ckpt trunc\")\n"
+    "  (chk (fx= (ws/web-admission-check 4 4 0 1000 10 0) -1) \"adm slot\")\n"
+    "  (chk (fx= (ws/web-admission-check 1 4 900 1000 200 1) -2) \"adm mem\")\n"
+    "  (chk (fx= (ws/web-admission-check 1 4 900 1000 100 1) 0) \"adm ok\")\n"
+    "  (chk (fx= (ws/web-clamp-free-space 1000 200 150) 650) \"clamp 650\")\n"
+    "  (chk (fx= (ws/web-clamp-free-space 100 500 0) 0) \"clamp 0\")\n"
+    "  0)\n"
+    "(def- test-ffi-codecs () -> i64 !ffi\n"
+    "  (let* ((buf (ffi-alloc-buf 512)) (out (ffi-alloc-buf 128)) (st (ffi-alloc-buf 4608)))\n"
+    "    (ffi-write-bytes buf 9 \"123456789\")\n"
+    "    (chk (fx= (wc/web-crc32c-update 0 buf 9) 3808858755) \"crc32c\")\n"
+    "    (chk (fx> (wc/web-err-str 0 901 out 128) 0) \"err str status\")\n"
+    "    (chk (fx> (wc/web-err-str 1 5 out 128) 0) \"err str proto\")\n"
+    "    (chk (fx> (wc/web-err-str 2 -8 out 128) 0) \"err str abi\")\n"
+    "    (chk (fx> (wc/web-err-str 3 -19 out 128) 0) \"err str seal\")\n"
+    "    (ffi-write-bytes buf 11 \"log-42.adml\")\n"
+    "    (chk (fx= (wc/web-parse-log-seq buf 11) 42) \"log seq 42\")\n"
+    "    (ffi-write-bytes buf 10 \"log-0.adml\")\n"
+    "    (chk (fx= (wc/web-parse-log-seq buf 10) -1) \"log seq 0\")\n"
+    "    (ffi-write-bytes buf 12 \"genesis.adms\")\n"
+    "    (chk (fx= (wc/web-seg-kind 0 buf 12 0) 1) \"seg genesis\")\n"
+    "    (chk (fx= (wc/web-is-protected-file buf 12 0 0) 1) \"prot genesis\")\n"
+    "    (ffi-write-bytes buf 12 \"seg-1-0.adms\")\n"
+    "    (chk (fx= (wc/web-seg-kind 0 buf 12 0) 2) \"seg rows\")\n"
+    "    (chk (fx= (wc/web-is-protected-file buf 12 0 0) 0) \"unprot seg\")\n"
+    "    (wc/write-u32-le! buf 0 12) (wc/write-u32-le! buf 4 7) (ffi-write-u64 buf 8 99)\n"
+    "    (chk (fx= (wc/web-check-adml-frame buf 36 1 99 out 128) 0) \"adml ok\")\n"
+    "    (chk (fx= (ffi-read-u32 out 0) 7) \"adml op\")\n"
+    "    (chk (fx= (wc/web-check-adml-frame buf 36 1 100 out 128) -3) \"adml lsn bad\")\n"
+    "    (chk (fx= (ws/web-plan-seal-log-window 1 49 50 100 out 128) 0) \"win next\")\n"
+    "    (chk (= (ffi-read-u64 out 0) 49) \"win req\")\n"
+    "    (chk (fx= (ffi-read-u32 out 16) 1) \"win rec\")\n"
+    "    (chk (fx= (ws/web-check-sync-policy 1 0 0 -2 -2 out 128) 0) \"sync pol\")\n"
+    "    (chk (and (fx= (ffi-read-u8 out 0) 1) (fx= (ffi-read-u8 out 1) 2)) \"sync dirs\")\n"
+    "    (chk (fx= (ws/web-check-sync-policy 1 0 0 0 -2 out 128) -3) \"sync zero dir\")\n"
+    "    (chk (fx= (ws/web-check-sync-policy 1 0 0 -1 -2 out 128) -3) \"sync neg1 dir\")\n"
+    "    (chk (fx= (ws/web-check-sync-policy 1 1 0 -2 -2 out 128) -2) \"sync downgrade\")\n"
+    "    (chk (fx= (ws/web-admission-check 1 4 3000000000 5000000000 1000000000 1) 0) \"adm 64b ok\")\n"
+    "    (chk (fx= (ws/web-admission-check 1 4 3000000000 5000000000 2000000001 1) -2) \"adm 64b over\")\n"
+    "    (chk (fx= (wg/web-seg-verify-init st 164 0 2 1 0 out) 1) \"seg init\")\n"
+    "    (chk (and (fx= (ffi-read-u32 out 0) 0) (fx= (ffi-read-u32 out 4) 80)) \"seg req0\")\n"
+    "    (ffi-write-bytes buf 44 \"........................................ADME\")\n"
+    "    (ffi-write-u8 buf 44 1) (ffi-write-u8 buf 45 2)\n"
+    "    (wc/write-u32-le! buf 0 580) (ffi-write-u64 buf 8 1) (ffi-write-u64 buf 16 100)\n"
+    "    (chk (fx= (ws/web-classify-edition buf 48) 3) \"classify sealed empty unstable\")\n"
+    "    (ffi-write-bytes buf 4 \"core\")\n"
+    "    (chk (fx= (wr/web-rpc-enum 6 buf 4) 1) \"rpc profile core\")\n"
+    "    (ffi-write-bytes buf 16 \"cancelCheckpoint\")\n"
+    "    (chk (fx= (wr/web-rpc-enum 8 buf 16) -1) \"rpc reject cancelCheckpoint\")\n"
+    "    (ffi-write-bytes buf 5 \"write\")\n"
+    "    (chk (fx= (wr/web-rpc-enum 8 buf 5) 8) \"rpc allow write\")\n"
+    "    (ffi-write-u8 buf 0 5) (ffi-write-u8 buf 1 2)\n"
+    "    (chk (fx= (ws/web-plan-editions 1 buf 2) 1) \"plan ed open idx 1\")\n"
+    "    (chk (fx= (ws/web-plan-editions 0 buf 2) -2) \"plan ed create exists\")\n"
+    "    (ffi-zeroize! buf 64)\n"
+    "    (ffi-write-u8 buf 6 16) (ffi-write-u8 buf 7 5)\n"
+    "    (ffi-write-bytes (ffi-ptr-add buf 32) 21 \"0123456789abcdefappdb\")\n"
+    "    (chk (fx= (wo/web-opfs-inspect-ed buf 53 st out 32) 0) \"opfs inspect ok\")\n"
+    "    (chk (fx= (ffi-read-u8 out 0) 5) \"opfs inspect garbage\")\n"
+    "    (ffi-free-buf st 4608) (ffi-free-buf buf 512) (ffi-free-buf out 128) 0))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (test-scalars) (test-ffi-codecs) (print \"PARITY_OK\") 0)\n"))
+
+;; Compile and run the native parity driver under -O1, -O2, and -O2 + GC64K and assert identical output.
+(def- run-parity-tiers ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (drv (sh/path-join wd "driver.aln"))
+         (exe1 (sh/path-join wd "drv_o1"))
+         (exe2 (sh/path-join wd "drv_o2"))
+         (_c1 (write-file (sh/path-join wd "web_host_codec.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_codec.aln"))))
+         (_c2 (write-file (sh/path-join wd "web_host_state.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_state.aln"))))
+         (_c3 (write-file (sh/path-join wd "web_host_seg.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_seg.aln"))))
+         (_c4 (write-file (sh/path-join wd "web_host_rpc.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_rpc.aln"))))
+         (_c5 (write-file (sh/path-join wd "web_host_opfs.aln") (read-file (sh/path-join root "ext/db_mobile/web/web_host_opfs.aln"))))
+         (_d (write-file drv (native-driver-src)))
+         (b1 (sh/exec-cmd (list alien-bin "-O1" "--strict-types" "--lib-dir" lib-dir "--file" drv "--out-elf" exe1) ""))
+         (b2 (if (fx= (at b1 0) 0)
+               (sh/exec-cmd (list alien-bin "-O2" "--strict-types" "--lib-dir" lib-dir "--file" drv "--out-elf" exe2) "")
+               b1)))
+    (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0)))
+      (progn (print-err (cat "[FAIL] web_host_wasm_test native build: " (at b1 2) (at b2 2))) 1)
+      (let* ((r1 (sh/exec-cmd (list exe1) ""))
+             (r2 (sh/exec-cmd (list exe2) ""))
+             (r3 (sh/exec-env (list (cons "ALIEN_GC_THRESHOLD" "65536")) (list exe2) "")))
+        (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                 (equal (at r1 1) (at r2 1)) (equal (at r2 1) (at r3 1))
+                 (s/contains (at r1 1) "PARITY_OK"))
+          (progn (print "[PASS] web_host_codec + web_host_state native -O1 == -O2 == GC64K parity") 0)
+          (progn (print-err (cat "[FAIL] web_host_wasm_test parity mismatch: rc="
+                                 (str (at r1 0)) "/" (str (at r2 0)) "/" (str (at r3 0))
+                                 " out=" (at r1 1) " err=" (at r1 2) (at r2 2) (at r3 2))) 1))))))
+
+;; CLI entrypoint: run zero-import/zero-custom Wasm32 check and native -O1/-O2/GC64K parity check.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] web_host_wasm_test: run from Alien checkout") (print 1) 1)
+      (let* ((wd (sh/mktemp-dir "dbm-web-host-test"))
+             (rc1 (verify-wasm-binary root wd))
+             (rc2 (if (fx= rc1 0) (run-parity-tiers root wd) rc1)))
+        (sh/rm-rf wd)
+        (print rc2)
+        rc2))))

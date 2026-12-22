@@ -186,6 +186,8 @@ export interface OpenOptions {
 }
 
 export interface DestroyOptions {
+  codecWasmUrl?: string | URL;
+  codecWasmBytes?: Uint8Array | WebAssembly.Module;
   workerUrl?: string | URL;
   dedicatedWorker?: boolean;
   allowInsecureTestHost?: boolean;
@@ -384,7 +386,7 @@ export interface PlatformSupportResult {
   };
 }
 
-export function initWebCodec(wasmSource: WebAssembly.Module | Uint8Array | ArrayBuffer): boolean;
+export function initWebCodec(wasmSource: WebAssembly.Module | Uint8Array | ArrayBuffer | null): boolean;
 export function hasWebCodec(): boolean;
 export function checkPlatformSupport(
   env?: Record<string, unknown>,
