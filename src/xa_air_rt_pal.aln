@@ -73,7 +73,7 @@
          (s1a "rt_d_sym_t\tt|rt_d_pal_no_avx2\tALIEN_NO_AVX2|rt_d_pal_no_fma3\tALIEN_FORCE_NO_FMA3|rt_d_pal_no_sse42\tALIEN_NO_SSE42|rt_d_pal_no_sse41\tALIEN_NO_SSE41")
          (s1b "rt_d_pal_no_avx512\tALIEN_NO_AVX512|rt_d_pal_no_bmi2\tALIEN_NO_BMI2|rt_d_pal_no_sha_ni\tALIEN_NO_SHA_NI|rt_d_ffi_generic_err\tAlien runtime error|rt_d_ffi_null_ptr\tFFI: null pointer\n")
          (s1c "rt_d_ffi_int_ovf\tFFI: integer out of range\n|rt_d_ffi_cstr_nul\tFFI: string contains interior NUL byte\n|rt_d_ffi_cstr_term\tFFI: unterminated C string\n")
-         (s1d "rt_d_ffi_oob\tFFI: length or capacity out of bounds\n|rt_d_ffi_not_u8v_or_str\tFFI: expected u8-vec or str\n|rt_d_ffi_ptr_ovf\tFFI: pointer arithmetic overflow\n")
+         (s1d "rt_d_ffi_oob\tFFI: length or capacity out of bounds\n|rt_d_ffi_not_u8v_or_str\tFFI: expected u8-vec or str\n|rt_d_ffi_ptr_ovf\tFFI: pointer arithmetic overflow\n|rt_d_ffi_unaligned\tFFI: unaligned atomic pointer\n")
          (s1e "rt_d_ffi_state_thread\tFFI: ffi-state-get/set requires main thread\n|rt_d_ffi_handle_thread\tFFI: ffi-handle-* is not supported on ACR green actors or par-pool workers\n")
          (s1f "rt_d_mb_revoked\tmut-bytes: slice revoked after export-c return\n|rt_d_mb_wrong_thr\tmut-bytes: wrong thread\n")
          (s1g "rt_d_mb_cap\tc-mut-bytes: too many active borrowed slices (max 64)\n|rt_d_mb_ro\tc-bytes-view: read-only view cannot be mutated\n")

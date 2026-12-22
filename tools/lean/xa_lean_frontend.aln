@@ -569,6 +569,8 @@
           (equal s "ffi-read-ptr") (equal s "ffi-write-ptr")
           (equal s "ffi-read-f64") (equal s "ffi-write-f64") (equal s "ffi-read-f32") (equal s "ffi-write-f32")
           (equal s "ffi-read-u32-be") (equal s "ffi-write-u32-be") (equal s "ffi-read-u64-be") (equal s "ffi-write-u64-be")
+          (equal s "ffi-atomic-load-acq-u32") (equal s "ffi-atomic-store-rel-u32!") (equal s "ffi-atomic-cas-u32!") (equal s "ffi-atomic-xadd-u32!")
+          (equal s "ffi-atomic-load-acq-i64") (equal s "ffi-atomic-store-rel-i64!") (equal s "ffi-atomic-cas-i64!") (equal s "ffi-atomic-xadd-i64!") (equal s "ffi-atomic-fence!")
           (equal s "ffi-read-u8") (equal s "ffi-write-u8")
           (equal s "ffi-memcpy") (equal s "ffi-memmove") (equal s "ffi-memset") (equal s "ffi-find-json-special") (equal s "ffi-skip-json-ws") (equal s "ffi-span-eq") (equal s "ffi-memeq") (equal s "ffi-copy-at") (equal s "ffi-scan-copy-json-str") (equal s "ffi-parse-i64-to") (equal s "ffi-parse-f64-to") (equal s "ffi-read-leb128-to") (equal s "ffi-read-zigzag-to") (equal s "ffi-read-zigzag-array") (equal s "ffi-write-i64-dec") (equal s "ffi-write-leb128") (equal s "ffi-write-zigzag") (equal s "ffi-write-zigzag-from") (equal s "ffi-write-zigzag-array")
           (equal s "ffi-read-f64-vec") (equal s "ffi-read-f64-vec-into!")

@@ -374,6 +374,42 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
   - **Signature:** `int int int -> nil`
   - **Cap:** `!ffi`
   - **Behavior:** Null-checked and wrap-checked big-endian unsigned 64-bit store at `ptr + off` (`val` in `0..2^64-1`; traps `ptr + off == 0`). Returns `nil`.
+- **`(ffi-atomic-load-acq-u32 ptr off)`:**
+  - **Signature:** `int int -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 4-byte-aligned acquire 32-bit unsigned atomic load at `ptr + off` (aligned `mov` on x86-64 TSO, `ldar w` on AArch64, checked linear-memory load on Wasm32). Returns `0..2^32-1` (zero-GC fixnum); traps on `NULL`, pointer overflow, or `(addr & 3) != 0` (caught cleanly by `export-c :on-error` and `xa-try`).
+- **`(ffi-atomic-store-rel-u32! ptr off val)`:**
+  - **Signature:** `int int int -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 4-byte-aligned release 32-bit unsigned atomic store at `ptr + off` (aligned `mov` on x86-64 TSO, `stlr w` on AArch64, checked linear-memory store on Wasm32). Traps on `NULL`, `(addr & 3) != 0`, or `val` outside `0..2^32-1`. Returns `nil`.
+- **`(ffi-atomic-cas-u32! ptr off expected desired)`:**
+  - **Signature:** `int int int int -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 4-byte-aligned seq-cst 32-bit compare-and-swap at `ptr + off` (`lock cmpxchg` dword on x86-64, LSE `casal w` + `dmb ish` or LL/SC `ldaxr w`/`stlxr w` + `dmb ish` on AArch64, single-threaded checked RMW on Wasm32). Stores `desired` iff `*addr == expected` and returns the previous `0..2^32-1` value; traps on `NULL`, `(addr & 3) != 0`, or `expected`/`desired` outside `0..2^32-1`.
+- **`(ffi-atomic-xadd-u32! ptr off delta)`:**
+  - **Signature:** `int int int -> i64`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 4-byte-aligned seq-cst 32-bit atomic fetch-and-add at `ptr + off` (`lock xadd` dword on x86-64, LSE `ldaddal w` + `dmb ish` or LL/SC `ldaxr w`/`add`/`stlxr w` + `dmb ish` on AArch64, single-threaded checked RMW on Wasm32). Adds signed 64-bit `delta` (`[-2^63, 2^63-1]`) modulo `2^32` (signed negative deltas such as `-1` decrement cleanly) and returns the previous `0..2^32-1` value; traps on `NULL`, `(addr & 3) != 0`, or `delta` outside `[-2^63, 2^63-1]`.
+- **`(ffi-atomic-load-acq-i64 ptr off)`:**
+  - **Signature:** `int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 8-byte-aligned acquire 64-bit signed atomic load at `ptr + off` (aligned `mov` on x86-64 TSO, `ldar x` on AArch64, checked linear-memory load on Wasm32). Returns fixnum for `[-2^60, 2^60-1]` or exact `BigInt`; traps on `NULL` or `(addr & 7) != 0`.
+- **`(ffi-atomic-store-rel-i64! ptr off val)`:**
+  - **Signature:** `int int int -> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 8-byte-aligned release 64-bit signed atomic store at `ptr + off` (aligned `mov` on x86-64 TSO, `stlr x` on AArch64, checked linear-memory store on Wasm32). Traps on `NULL`, `(addr & 7) != 0`, or `val` outside `[-2^63, 2^63-1]`. Returns `nil`.
+- **`(ffi-atomic-cas-i64! ptr off expected desired)`:**
+  - **Signature:** `int int int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 8-byte-aligned seq-cst 64-bit compare-and-swap at `ptr + off` (`lock cmpxchg` qword on x86-64, LSE `casal x` + `dmb ish` or LL/SC `ldaxr x`/`stlxr x` + `dmb ish` on AArch64, single-threaded checked RMW on Wasm32). Stores `desired` iff `*addr == expected` and returns the previous signed 64-bit value (fixnum or `BigInt`); traps on `NULL`, `(addr & 7) != 0`, or out-of-range inputs.
+- **`(ffi-atomic-xadd-i64! ptr off delta)`:**
+  - **Signature:** `int int int -> int`
+  - **Cap:** `!ffi`
+  - **Behavior:** Null-checked, wrap-checked, 8-byte-aligned seq-cst 64-bit atomic fetch-and-add at `ptr + off` (`lock xadd` qword on x86-64, LSE `ldaddal x` + `dmb ish` or LL/SC `ldaxr x`/`add`/`stlxr x` + `dmb ish` on AArch64, single-threaded checked RMW on Wasm32). Adds `delta` with wrapping two's-complement 64-bit arithmetic and returns the previous signed 64-bit value; traps on `NULL`, `(addr & 7) != 0`, or out-of-range `delta`.
+- **`(ffi-atomic-fence!)`:**
+  - **Signature:** `-> nil`
+  - **Cap:** `!ffi`
+  - **Behavior:** Full sequentially consistent memory barrier (locked `xchg` fence on x86-64, `dmb ish` on AArch64, no-op on single-threaded Wasm32). Returns `nil`.
 - **`(ffi-read-f64 ptr off)`:**
   - **Signature:** `int int -> f64`
   - **Cap:** `!ffi`
