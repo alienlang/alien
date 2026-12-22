@@ -2746,7 +2746,7 @@
         (if (or (not (xa-air-kd-has-tight-seed-p b0s))
                 (and (eq fn fn0) (not (xa-air-r8-has-2f64st-p blks 0 nb 0 0)) (fx< (xa-air-r8-cnt-load3 blks 0 nb 0) 2)))
           fn
-          (let ((f1 (xa-air-opt-kd-fn-seeded-ex fn b0s t)))
+          (let ((f1 (xa-air-opt-kd-fn-seeded-ex fn b0s t nil)))
             (if (eq f1 fn) (if (fx>= nb 128) (xa-air-r8-unswitch-loop-fn fn) fn)
               (let* ((f2 (xa-air-opt-l-cfg-dce (xa-air-opt-l-dom-prop-fn f1)))
                      (f5 (if (fx>= nb 128) (xa-air-r8-unswitch-loop-fn f2) f2)))

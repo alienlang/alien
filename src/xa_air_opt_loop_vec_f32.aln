@@ -2944,17 +2944,17 @@
                  (f3 (xa-air-opt-licm-fn f2))
                  (f4 (if (eq f3 f2) f2 (xa-air-opt-l-fn-core f3))))
             (if (xa-air-opt-loop-fn-ok-p f4) (cons f4 (cdr res)) (cons fn nil))))))))
-;; Sweep `fns` inlining straight-line `lv-avx2-sl` callees (recording opt-notes callsite edges when `on-p`).
-(def- xa-lvf-inl-sweep (fns cands snap on-p acc ev)
-  (if (null fns) (xa-on-ret (reverse acc) ev on-p)
+;; Sweep `fns` inlining straight-line `lv-avx2-sl` callees preserving `eq` on zero changes (recording opt-notes callsite edges when `on-p`).
+(def- xa-lvf-inl-sweep (fns0 fns cands snap on-p acc ev chg)
+  (if (null fns) (xa-on-ret (if chg (reverse acc) fns0) ev on-p)
     (let* ((f0 (car fns)) (r (xa-lvf-inl-caller-fn f0 cands))
            (f1 (car r)) (sp (cdr r))
            (ev1 (if (or (not on-p) (null sp)) ev
                   (xa-on-emit-spliced-ks (xa-on-fn-names sp nil) (xa-air-fn-name f0) (map) snap ev))))
-      (xa-lvf-inl-sweep (cdr fns) cands snap on-p (cons f1 acc) ev1))))
-;; Module pass: inline straight-line `lv-avx2-sl` helpers (and verified `ptw-wrap` wrappers) into `-O2` callers.
+      (xa-lvf-inl-sweep fns0 (cdr fns) cands snap on-p (cons f1 acc) ev1 (or chg (not (eq f1 f0)))))))
+;; Module pass: inline straight-line `lv-avx2-sl` helpers (and verified `ptw-wrap` wrappers) into `-O2` callers (preserves `eq` on zero changes).
 (def xa-lvf-inline-sl-mod-on (fns on-p ev0)
   (let ((cands0 (xa-lvf-inl-collect fns (map))))
     (if (fx= (map-len cands0) 0) (xa-on-ret fns ev0 on-p)
       (let ((cands (xa-lvf-inl-collect-ptw fns cands0)))
-        (xa-lvf-inl-sweep fns cands 'lvsl on-p nil (if on-p (cons (xa-on-ev-snap 'lvsl) ev0) nil))))))
+        (xa-lvf-inl-sweep fns fns cands 'lvsl on-p nil (if on-p (cons (xa-on-ev-snap 'lvsl) ev0) nil) nil)))))
