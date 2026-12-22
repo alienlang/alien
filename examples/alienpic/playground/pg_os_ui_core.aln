@@ -2,10 +2,12 @@
 ;;; and 5-Tab Kernel Inspector declarative view-model builders.
 
 (module pg_os_ui_core
-  (export os-ui-health-model os-ui-term-class os-ui-inspector-model)
+  (export os-ui-health-model os-ui-term-class os-ui-inspector-model os-ui-inspector-tree
+          os-ui-health-tree os-ui-term-entry os-ui-static)
   (import sjson :as j)
   (import str :as s)
   (import pg_os_core :as osc)
+  (import pg_view_tree :as vt)
 
   ;; Construct UTF-8 middle dot (U+00B7 = C2 B7) from pure ASCII source.
   (def- mdot () -> str
@@ -347,4 +349,134 @@
                                  (vfs-rows-lp (j/jget-vec snap "vfs_files" (vec)) 0 nil 0)))))
               (t
                (vec (blk-list (audit-items-lp (j/jget-vec snap "audit" (vec)) 0 nil 0)))))))
-      (put (put (map) "ok" (j/json-true)) "blocks" blocks))))
+      (put (put (map) "ok" (j/json-true)) "blocks" blocks)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel Inspector & Health Strip View Trees (rendered by buildTree in playground_core_bridge.mjs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert one inspector table cell model (text, badge, muted, btn) into a `td` node.
+  (def- cell-tree ((c (map str any))) -> (map str any)
+    (let ((kind (j/jget-str c "kind" "text"))
+          (txt (j/jget-str c "text" ""))
+          (cls (j/jget-str c "cls" "")))
+      (cond
+        ((equal kind "badge") (vt/tnode "td" "" nil (vec (vt/tnode "span" cls txt (vec)))))
+        ((equal kind "muted") (vt/tnode "td" "" nil (vec (vt/tnode "span" "pg-os-muted" txt (vec)))))
+        ((equal kind "btn")
+         (vt/tnode "td" "" nil (vec (vt/tbtn cls txt (j/jget-str c "act" "") (j/jget-str c "arg" "")
+                                       (get-or c "disabled" (j/json-false))))))
+        (t (vt/tnode "td" cls txt (vec))))))
+
+  ;; Convert one inspector block model (title, subbar, table, list) into a view-tree node.
+  (def- block-tree ((b (map str any))) -> (map str any)
+    (let ((kind (j/jget-str b "kind" "")))
+      (cond
+        ((equal kind "title") (vt/tnode "div" (j/jget-str b "cls" "") (j/jget-str b "text" "") (vec)))
+        ((equal kind "subbar")
+         (vt/tnode "div" "pg-os-subbar" nil
+                (vec (vt/tnode "span" "pg-os-subbar-title" (j/jget-str b "title" "") (vec))
+                     (vt/tbtn "pg-btn pg-btn-sm pg-btn-primary" (j/jget-str b "btnText" "") "restore" ""
+                           (get-or b "disabled" (j/json-false))))))
+        ((equal kind "table")
+         (vt/tnode "table" "pg-os-table" nil
+                (vec (vt/tnode "thead" "" nil (vec (vt/tnode "tr" "" nil (vmap (j/jget-vec b "headers" (vec)) "th"))))
+                     (vt/tnode "tbody" "" nil (vmap (j/jget-vec b "rows" (vec)) "tr")))))
+        ((equal kind "list") (vt/tnode "ul" "pg-os-list" nil (vmap (j/jget-vec b "items" (vec)) "li")))
+        (t (vt/tnode "div" "" nil (vec))))))
+
+  ;; Convert one inspector model element x of kind (th, td, tr, li, blk) into a view-tree node.
+  (def- conv-one ((kind str) (x any)) -> (map str any)
+    (cond
+      ((equal kind "th") (vt/tnode "th" "" (if (stringp x) x (str x)) (vec)))
+      ((equal kind "td") (cell-tree x))
+      ((equal kind "tr") (vt/tnode "tr" (j/jget-str x "cls" "") nil (vmap (j/jget-vec x "cells" (vec)) "td")))
+      ((equal kind "li") (vt/tnode "li" (j/jget-str x "cls" "") (j/jget-str x "text" "") (vec)))
+      (t (block-tree x))))
+
+  ;; Fill out[i..] with conv-one of kind over xs[i..].
+  (def- vmap-lp ((xs (vec any)) (kind str) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len xs)) out (vmap-lp xs kind (fx+ i 1) (put out i (conv-one kind (at xs i))))))
+
+  ;; Map vector xs through conv-one of kind in O(N).
+  (def- vmap ((xs (vec any)) (kind str)) -> (vec any)
+    (vmap-lp xs kind 0 (vec-make (len xs) nil)))
+
+  ;; Build one health-strip pill button node (focus act) from its view-model.
+  (def- pill-tree ((p (map str any))) -> (map str any)
+    (put (put (vt/tnode "button" (j/jget-str p "cls" "") nil
+                     (vec (vt/tnode "span" "pg-os-pill-dot" (j/jget-str p "dot" "") (vec))
+                          (vt/tnode "span" "pg-os-pill-name" (j/jget-str p "short" "") (vec))
+                          (vt/tnode "span" "pg-os-pill-gen" (j/jget-str p "gen" "") (vec))))
+              "act" "focus")
+         "arg" (j/jget-str p "dom" "")))
+
+  ;; Fill out[i..] with pill-tree over pills[i..], adding each pill title attribute.
+  (def- pills-lp ((ps (vec any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len ps))
+      out
+      (let ((p (at ps i)))
+        (pills-lp ps (fx+ i 1) (put out i (put (pill-tree p) "attrs" (put (map) "title" (j/jget-str p "title" ""))))))))
+
+  ;; Build the Kernel Inspector tab view tree for the AlienOS DOM shell.
+  (def os-ui-inspector-tree ((tab str) (snap (map str any)) (focus str) (ro bool)) -> (map str any)
+    (let ((blocks (j/jget-vec (os-ui-inspector-model tab snap focus ro) "blocks" (vec))))
+      (put (put (map) "ok" (j/json-true)) "tree" (vt/tnode "div" "pg-os-tab-wrap" nil (vmap blocks "blk")))))
+
+  ;; Build health-strip pill button view trees plus tick badge text.
+  (def os-ui-health-tree ((snap (map str any)) (idle (map str any))) -> (map str any)
+    (let* ((hm (os-ui-health-model snap idle))
+           (pills (j/jget-vec hm "pills" (vec))))
+      (put (put (put (map) "ok" (j/json-true)) "pills" (pills-lp pills 0 (vec-make (len pills) nil)))
+           "badge" (j/jget-str hm "badge" ""))))
+
+  ;; Build one AlienOS terminal entry view tree (optional `alien-os> cmd` echo + classified output block).
+  (def os-ui-term-entry ((cmd str) (text str) (is-err bool)) -> (map str any)
+    (let ((out (vt/tnode "pre" (os-ui-term-class text is-err) text (vec))))
+      (put (put (map) "ok" (j/json-true))
+           "tree" (vt/tnode "div" "pg-os-term-entry" nil
+                            (if (equal cmd "") (vec out) (vec (vt/tnode "div" "pg-os-term-cmd" (cat "alien-os> " cmd) (vec)) out))))))
+
+  ;; Button view tree for one static chrome control: active state, aria flag, data-<key> attribute, and act arg.
+  (def- chrome-btn ((cls str) (label str) (key str) (arg str) (on bool) (aria str)) -> (map str any)
+    (let ((a0 (put (map) (cat "data-" key) arg)))
+      (put (vt/tbtn cls label "static" arg (j/json-false))
+           "attrs" (if (equal aria "") a0 (put a0 aria (if on "true" "false"))))))
+
+  ;; Fill out[i..] from #(arg label mutating) rows as OS shell scenario buttons (mutating ones disabled when ro).
+  (def- scen-lp ((rows (vec any)) (ro bool) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len rows))
+      out
+      (let* ((r (at rows i))
+             (mut (at r 2))
+             (b (chrome-btn "pg-btn pg-btn-sm pg-os-scenario-btn" (at r 1) "os-cmd" (at r 0) nil ""))
+             (b2 (if (and ro mut) (put (put b "disabled" (j/json-true)) "attrs" (put (get b "attrs") "title" "Disabled in framed read-only preview")) b)))
+        (scen-lp rows ro (fx+ i 1) (put out i b2)))))
+
+  ;; Fill out[i..] from #(arg label) rows as tab-like buttons (first one active) with class cls, data key, and aria flag.
+  (def- tabs-lp ((rows (vec any)) (cls str) (on-cls str) (key str) (aria str) (i i64) (out (!vec any))) -> (vec any)
+    (if (fx>= i (len rows))
+      out
+      (let ((r (at rows i)))
+        (tabs-lp rows cls on-cls key aria (fx+ i 1)
+                 (put out i (chrome-btn (if (fx= i 0) (cat cls " " on-cls) cls) (at r 1) key (at r 0) (fx= i 0) aria))))))
+
+  ;; Static AlienOS chrome controls (workspace modes, Kernel Inspector tabs, shell scenarios) as view trees.
+  (def os-ui-static ((ro bool)) -> (map str any)
+    (let ((modes (vec (vec "playground" "Playground") (vec "split" "Split") (vec "os" "AlienOS")))
+          (tabs (vec (vec "domains" "Domains") (vec "caps" "Caps & Objects") (vec "frames" "Linear Frames")
+                     (vec "vfs" "VFS") (vec "audit" "Audit")))
+          (scen (vec (vec "ps" "ps" nil) (vec "caps" "caps" nil) (vec "test-uam" "Test ERR_MOVED" t)
+                     (vec "test-ai-security" "Test AI One-Shot" t) (vec "revoke-obj o_db" "Revoke o_db" t)
+                     (vec "crash aliendw" "Crash AlienDW" t) (vec "restore-defaults" "Restore Defaults" t))))
+      (put (put (put (put (map) "ok" (j/json-true))
+                     "wsModes" (tabs-lp modes "pg-ws-mode-btn" "pg-ws-active" "ws-mode" "aria-pressed" 0 (vec-make 3 nil)))
+                "inspTabs" (map-role-tab (tabs-lp tabs "pg-tab pg-os-insp-tab" "pg-tab-active" "os-tab" "aria-selected" 0 (vec-make 5 nil)) 0))
+           "scenarios" (scen-lp scen ro 0 (vec-make (len scen) nil)))))
+
+  ;; Add role="tab" to every button node of xs[i..] (in place on a fresh vector).
+  (def- map-role-tab ((xs (vec any)) (i i64)) -> (vec any)
+    (if (fx>= i (len xs))
+      xs
+      (let ((b (at xs i)))
+        (map-role-tab (put xs i (put b "attrs" (put (get b "attrs") "role" "tab"))) (fx+ i 1))))))

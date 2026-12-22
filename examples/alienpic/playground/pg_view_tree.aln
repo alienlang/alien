@@ -1,0 +1,24 @@
+;;; examples/alienpic/playground/pg_view_tree.aln -- Pure-Alien generic DOM view-tree node builders.
+;;; Nodes {tag, cls, text, attrs, act, arg, disabled, kids} are rendered verbatim by buildTree in
+;;; web/playground_core_bridge.mjs (zero innerHTML), keeping playground view generation in Pure Alien.
+
+(module pg_view_tree
+  (export tnode tbtn vec-of-list)
+
+  ;; Build one view-tree node (text omitted when nil, kids omitted when empty).
+  (def tnode ((tag str) (cls str) (text any) (kids (vec any))) -> (map str any)
+    (let* ((m0 (put (put (map) "tag" tag) "cls" cls))
+           (m1 (if (null text) m0 (put m0 "text" text))))
+      (if (fx= (len kids) 0) m1 (put m1 "kids" kids))))
+
+  ;; Build a clickable button node whose click dispatches act/arg back to the JS shell.
+  (def tbtn ((cls str) (text str) (act str) (arg str) (disabled any)) -> (map str any)
+    (put (put (put (tnode "button" cls text (vec)) "act" act) "arg" arg) "disabled" disabled))
+
+  ;; Fill out[i..] from list xs in order.
+  (def- fill-lp ((xs (list any)) (i i64) (out (!vec any))) -> (vec any)
+    (if (null xs) out (fill-lp (cdr xs) (fx+ i 1) (put out i (car xs)))))
+
+  ;; Convert list xs into a vector in O(N).
+  (def vec-of-list ((xs (list any))) -> (vec any)
+    (fill-lp xs 0 (vec-make (len xs) nil))))

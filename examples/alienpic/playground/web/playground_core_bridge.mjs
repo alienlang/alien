@@ -29,21 +29,15 @@ function normalizeWellFormed(v) {
   return v;
 }
 
-async function loadCoreBytes() {
-  const url = new URL("./playground_core.wasm", import.meta.url);
-  if (url.protocol === "file:") {
-    const fs = await import("node:fs");
-    return fs.readFileSync(url);
-  }
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching playground_core.wasm`);
-  return new Uint8Array(await resp.arrayBuffer());
+/** Fetch (or read under Node) a same-directory Pure-Alien Wasm32 module as a fail-closed stateless caller. */
+export async function loadWasm(name, label) {
+  const url = new URL(`./${name}.wasm`, import.meta.url), resp = url.protocol === "file:" ? null : await fetch(url);
+  if (resp && !resp.ok) throw new Error(`HTTP ${resp.status} fetching ${name}.wasm`);
+  const bytes = resp ? new Uint8Array(await resp.arrayBuffer()) : (await import("node:fs")).readFileSync(url);
+  return createStatelessWasmCaller({ module: await compileWasmModule(bytes), label });
 }
 
-const coreCaller = createStatelessWasmCaller({
-  module: await compileWasmModule(await loadCoreBytes()),
-  label: "pg_core",
-});
+const coreCaller = await loadWasm("playground_core", "pg_core");
 
 export function pgCoreCall(op, params = {}, initCap = 65536) {
   const req = params && typeof params === "object" ? normalizeWellFormed(params) : Object.create(null);
@@ -88,4 +82,35 @@ export function pgBuildMultipart(meta, photoBytes) {
     contentType: TD.decode(r.bytes.subarray(4, 4 + ctLen)),
     bodyBytes: r.bytes.slice(4 + ctLen),
   };
+}
+
+const VT_HTML = "div span pre button table thead tbody tr th td ul li details summary input label select option img";
+const VT_SVG = "svg path rect line polyline circle text", VT_NS = "http://www.w3.org/2000/svg";
+const VT_TAGS = new Map([["", new Set(VT_HTML.split(" "))], [VT_NS, new Set(VT_SVG.split(" "))]]);
+const VT_ATTRS = new Map(Object.entries({
+  input: "type accept placeholder value checked disabled readonly name", label: "for", select: "name disabled",
+  option: "value selected", img: "alt width height", details: "open", th: "colspan rowspan", td: "colspan rowspan",
+  svg: "viewBox width height", path: "d fill stroke stroke-width", rect: "x y width height rx fill",
+  line: "x1 y1 x2 y2 stroke stroke-width stroke-dasharray", polyline: "points fill stroke stroke-width",
+  circle: "cx cy r fill", text: "x y fill font-size font-family",
+}).map(([t, a]) => [t, new Set(a.split(" "))]));
+const VT_PAINT = /^(none|currentColor|#[0-9a-fA-F]{3,8}|rgba?\([0-9.,%\s]+\))$/;
+const vtAttrOk = (tag, k, v) => /^(id|title|role|tabindex|aria-[a-z-]+|data-[a-z0-9-]+)$/.test(k)
+  || (VT_ATTRS.get(tag)?.has(k) === true && (k !== "type" || /^(file|text|checkbox)$/.test(v))
+    && ((k !== "fill" && k !== "stroke") || VT_PAINT.test(v)));
+
+/** Build an allowlisted Pure-Alien view tree { tag, cls, text, attrs, ns, act, disabled, ref, kids } into DOM. */
+export function buildTree(doc, n, onAct = null, refs = null) {
+  if (!VT_TAGS.get(n.ns || "")?.has(n.tag)) throw new Error(`buildTree refused <${n.tag}> (ns=${n.ns || "html"})`);
+  const attrs = Object.entries(n.attrs || {}).map(([k, v]) => [k, String(v)]);
+  for (const [k, v] of attrs) if (!vtAttrOk(n.tag, k, v)) throw new Error(`buildTree refused <${n.tag} ${k}="${v}">`);
+  const el = n.ns ? doc.createElementNS(n.ns, n.tag) : doc.createElement(n.tag);
+  if (n.cls) el.setAttribute("class", String(n.cls));
+  if (n.text !== undefined) el.textContent = String(n.text);
+  for (const [k, v] of attrs) el.setAttribute(k, v);
+  if (n.tag === "button") { el.type = "button"; el.disabled = !!n.disabled; }
+  if (n.act) el.addEventListener("click", () => onAct?.(n, el));
+  if (n.ref && refs) refs[n.ref] = el;
+  for (const k of n.kids || []) el.appendChild(buildTree(doc, k, onAct, refs));
+  return el;
 }
