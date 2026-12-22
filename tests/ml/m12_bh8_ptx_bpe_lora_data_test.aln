@@ -7,7 +7,8 @@
 ;;;   2. ptx_interp read registers in whatever s32/u32 view last wrote them, so setp/min/max/cvt/shift
 ;;;      counts saw 0xFFFFFFFF as +4294967295 under .s32 and -1 as -1 under .u32.
 ;;;   3. ptx_interp ignored the high limb of a 64-bit shared address (silent alias instead of OOB).
-;;;   4. ptx_interp over-read 8 bytes past a 4-byte bounds check for ld/st types it does not model (u16).
+;;;   4. ptx_interp over-read 8 bytes past a 4-byte bounds check for ld/st types it did
+;;;      not model. u16 is now modeled at its 2-byte width (4b, 4c); s16/b16 fail closed.
 ;;;   5. ptx_interp accepted > 1024-thread blocks and > 48 KiB static .shared (unbounded allocation),
 ;;;      faulted on valid setp.{eq,ne}.b32 / .u16 / .s16, and faulted on malformed operand shapes.
 ;;;   6. graph ml-capture merged repeated input specs into one node (an input silently dropped).
@@ -184,9 +185,12 @@
     (assert-eq "in-range 64-bit shared address still works" 7
                (run-i32-decls sm (cat "    mov.u64 %rd1, 8;\n    mov.u32 %r0, 7;\n    st.shared.u32 [%rd1], %r0;\n"
                              "    mov.u32 %r0, 0;\n    ld.shared.u32 %r0, [%rd1];\n")))
-    (assert-err-has "ld.global.u16 near the end returns err (no over-read)"
+    (assert-err-has "ld.global.s16 (sign extension not modeled) returns err"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    ld.global.s16 %r0, [%rd0];\n")
+                    "unsupported type")
+    (assert-err-has "ld.global.b16 near the end returns err (no 4-byte over-read)"
                     (launch-raw "1, 1, 1" (list 1 1 1) ""
-                                "    add.u64 %rd1, %rd0, 4;\n    ld.global.u16 %r0, [%rd1];\n")
+                                "    add.u64 %rd1, %rd0, 6;\n    ld.global.b16 %r0, [%rd1];\n")
                     "unsupported type")
     (assert-err-has "st.global.s16 returns err"
                     (launch-raw "1, 1, 1" (list 1 1 1) "" "    st.global.s16 [%rd0], 1;\n")
@@ -207,6 +211,78 @@
     (print "  [OK] 3-5. shared high-limb OOB, unsupported ld/st types, block and .shared limits")
     t))
 
+;; Returns PTX that loads the u16 at byte offset off of the out slice into %r0.
+(def- ld-u16-at ((off str)) -> str
+  (cat "    add.u64 %rd1, %rd0, " off ";\n    ld.global.u16 %r0, [%rd1];\n"))
+
+;; Returns PTX that stores the u16 immediate 1 at byte offset off of the out slice.
+(def- st-u16-at ((off str)) -> str
+  (cat "    add.u64 %rd1, %rd0, " off ";\n    st.global.u16 [%rd1], 1;\n"))
+
+;; Like run-i32 but returns both i32 cells of the out slice, so a stride change is visible.
+(def- run-i32-both ((body str)) -> (list i64)
+  (let ((r (launch-raw "1, 1, 1" (list 1 1 1) ""
+                       (cat body "    st.global.u32 [%rd0], %r0;\n"))))
+    (if (eq (car r) 'ok)
+      (let ((out (map-get (nth 1 (cdr r)) "out")))
+        (list (sim/buf-i32-ref out 0) (sim/buf-i32-ref out 1)))
+      (error (cat "PTX launch failed: " (format-sexp r))))))
+
+;; Verifies ld/st.global.u16 move exactly 2 bytes in an i32 slice: zero-extended loads, stores
+;; that keep the other half, byte loads beside them, and 2-byte alignment and bounds checks.
+(def- test-u16-global-width () -> bool !io
+  (let ((fill (cat "    mov.u32 %r0, 2147557939;\n    add.u64 %rd1, %rd0, 4;\n"
+                   "    st.global.u32 [%rd1], %r0;\n")))
+    (assert-eq "ld.global.u16 of the last 2 bytes zero-extends 0x8001, i32 stride kept"
+               (list 32769 -2147409357) (run-i32-both (cat fill (ld-u16-at "6"))))
+    (assert-eq "ld.global.u16 at offset 4 reads the low half 0x2233" 8755
+               (run-i32 (cat fill (ld-u16-at "4"))))
+    (assert-eq "ld.global.u8 of the last byte keeps its 1-byte width" 128
+               (run-i32 (cat fill "    add.u64 %rd1, %rd0, 7;\n"
+                             "    ld.global.u8 %r0, [%rd1];\n")))
+    (assert-eq "st.global.u16 masks 0x1ABCD and keeps the upper half" -2147374131
+               (run-i32 (cat fill "    st.global.u16 [%rd1], 109517;\n"
+                             "    ld.global.u32 %r0, [%rd1];\n")))
+    (assert-err-has "ld.global.u16 at an odd address faults"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" (ld-u16-at "7")) "misaligned")
+    (assert-err-has "ld.global.u16 just past the end faults (no over-read)"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" (ld-u16-at "8")) "out of bounds")
+    (assert-err-has "st.global.u16 at an odd address faults"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" (st-u16-at "3")) "misaligned")
+    (assert-err-has "st.global.u16 just past the end faults"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" (st-u16-at "8")) "out of bounds")
+    (print "  [OK] 4b. ld/st.global.u16 move exactly 2 bytes (extend, mask, align, bounds)")
+    t))
+
+;; Launches body on one thread over a packed 6-cell u16 out slice: 0x1234 0xFFFF 0x8001 0 0 0.
+(def- launch-u16-buf ((body str)) -> any
+  (let* ((c3 (pvec-push (pvec-push (pvec-push (pvec-empty) 4660) 65535) 32769))
+         (cells (pvec-push (pvec-push (pvec-push c3 0) 0) 0)))
+    (pi/ptx-launch (ptx-src "1, 1, 1" "" body "") (list 1 1 1) (list 1 1 1)
+                   (list (sim/sim-arg-slice 'u16 (sim/make-simbuf -1 'u16 cells))) 10000)))
+
+;; Returns the cells of persistent vector d from index i to its end as a list.
+(def- pvec-cells ((d any) (i i64)) -> (list any)
+  (if (fx>= i (pvec-len d)) nil (cons (pvec-ref d i) (pvec-cells d (fx+ i 1)))))
+
+;; Verifies u16 slices pack at a 2-byte stride: untouched cells round-trip, loads at offsets 0
+;; and 4 land in later cells, a masked store fills the last cell, and the next offset faults.
+(def- test-u16-slice-stride () -> bool !io
+  (let* ((body (cat "    add.u64 %rd1, %rd0, 10;\n    st.global.u16 [%rd1], 109517;\n"
+                    (ld-u16-at "4") "    add.u64 %rd1, %rd0, 8;\n"
+                    "    st.global.u16 [%rd1], %r0;\n" (ld-u16-at "0")
+                    "    add.u64 %rd1, %rd0, 6;\n    st.global.u16 [%rd1], %r0;\n"))
+         (r (launch-u16-buf body)))
+    (assert-eq "u16 slice round trip launches cleanly" (list 'ok 0)
+               (if (eq (car r) 'ok) (list (car r) (cadr r)) r))
+    (assert-eq "u16 slice cells keep a 2-byte stride, st.global.u16 masks"
+               (list 4660 65535 32769 4660 32769 43981)
+               (pvec-cells (sim/simbuf-data (map-get (nth 1 (cdr r)) "out")) 0))
+    (assert-err-has "ld.global.u16 past a 6-cell u16 slice faults"
+                    (launch-u16-buf (ld-u16-at "12")) "out of bounds")
+    (print "  [OK] 4c. u16 slices pack at a 2-byte stride (round trip, mask, bounds)")
+    t))
+
 ;; Verifies valid setp bit/16-bit types evaluate and malformed operand shapes return err (no fault).
 (def- test-setp-types-and-operand-shapes () -> bool !io
   (assert-eq "setp.eq.b32" 1
@@ -221,11 +297,16 @@
                   (launch-raw "1, 1, 1" (list 1 1 1) "" "    setp.lt.b32 %p0, %r0, 1;\n") "only eq/ne")
   (assert-err-has "setp.eq.s8 rejected" (launch-raw "1, 1, 1" (list 1 1 1) "" "    setp.eq.s8 %p0, %r0, 1;\n")
                   "unsupported setp type")
-  (assert-err-has "add.s32 missing operand" (launch-raw "1, 1, 1" (list 1 1 1) "" "    add.s32 %r0, %r0;\n")
+  (assert-err-has "add.s32 missing operand (parser arity floor)"
+                  (launch-raw "1, 1, 1" (list 1 1 1) "" "    add.s32 %r0, %r0;\n")
+                  "too few operands")
+  (assert-err-has "add.s32 extra operand"
+                  (launch-raw "1, 1, 1" (list 1 1 1) "" "    add.s32 %r0, %r0, 1, 2;\n")
                   "malformed operands")
   (assert-err-has "ld.global from immediate" (launch-raw "1, 1, 1" (list 1 1 1) "" "    ld.global.u32 %r0, 5;\n")
                   "malformed operands")
-  (assert-err-has "bra without label" (launch-raw "1, 1, 1" (list 1 1 1) "" "    bra;\n") "malformed operands")
+  (assert-err-has "bra without label" (launch-raw "1, 1, 1" (list 1 1 1) "" "    bra;\n")
+                  "too few operands")
   (assert-err-has "mov into an immediate" (launch-raw "1, 1, 1" (list 1 1 1) "" "    mov.u32 5, %r0;\n")
                   "malformed operands")
   (assert-err-has "st.global to a register" (launch-raw "1, 1, 1" (list 1 1 1) "" "    st.global.u32 %rd0, %r0;\n")
@@ -259,8 +340,21 @@
     (assert-err-has "R3 atom with a memory value operand"
                     (launch-raw "1, 1, 1" (list 1 1 1) "" "    atom.global.add.u32 %r0, [%rd0], [%rd0];\n")
                     "malformed operands")
-    (assert-err-has "R3 predicated atom with no operands"
-                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    @%p0 atom.global.add.u32;\n") "malformed operands")
+    (assert-err-has "R3 predicated atom with no operands (parser arity floor)"
+                    (launch-raw "1, 1, 1" (list 1 1 1) "" "    @%p0 atom.global.add.u32;\n")
+                    "too few operands")
+    (assert-err-has "R3 atom with an extra operand"
+                    (launch-raw "1, 1, 1" (list 1 1 1) ""
+                                "    atom.global.add.u32 %r0, [%rd0], 1, 2;\n")
+                    "malformed operands")
+    (assert-err-has "R3 atom with two operands (parser arity floor)"
+                    (launch-raw "1, 1, 1" (list 1 1 1) ""
+                                "    atom.global.add.u32 %r0, [%rd0];\n")
+                    "too few operands")
+    (assert-eq "R3 atom.global.add.u32 returns the old value and adds" 19
+               (run-i32 (cat "    mov.u32 %r0, 7;\n    st.global.u32 [%rd0], %r0;\n"
+                             "    atom.global.add.u32 %r1, [%rd0], 5;\n"
+                             "    ld.global.u32 %r0, [%rd0];\n    add.u32 %r0, %r0, %r1;\n")))
     (assert-err-has "R3 red.global with a register destination"
                     (launch-raw "1, 1, 1" (list 1 1 1) "" "    red.global.or.b32 %r0, [%rd0], 1;\n") "malformed operands")
     (assert-err-has "R3 bar.sync with three operands"
@@ -284,6 +378,12 @@
                     (launch-raw "1, 1, 1" (list 1 1 1) "" "    mov.u64 %rd1, %tid.x;\n") "register kind mismatch")
     ;; R5. 16-bit immediates are masked like 16-bit register reads.
     (assert-eq "R5 mov.u16 masks the immediate" 22136 (run-i32 "    mov.u16 %r0, 0x12345678;\n"))
+    (assert-eq "R5 mov.u16 masks a register" 22136
+               (run-i32 "    mov.u32 %r0, 305419896;\n    mov.u16 %r0, %r0;\n"))
+    (assert-eq "R5 mov.b16 masks a register" 22136
+               (run-i32 "    mov.u32 %r0, 305419896;\n    mov.b16 %r0, %r0;\n"))
+    (assert-eq "R5 mov.b16 masks the immediate" 22136
+               (run-i32 "    mov.b16 %r0, 0x12345678;\n"))
     ;; R6. ld.param type matching, mov/selp unknown suffixes, and single-dot setp reject cleanly.
     (assert-err-has "R6 ld.param.f32 on u64 pointer param"
                     (launch-raw "1, 1, 1" (list 1 1 1) "" "    ld.param.f32 %f0, [p_out_ptr];\n    add.rn.f32 %f0, %f0, %f0;\n")
@@ -539,6 +639,8 @@
   (test-cast-i64-f32-sim-parity)
   (test-register-int-view)
   (test-memory-and-launch-guards)
+  (test-u16-global-width)
+  (test-u16-slice-stride)
   (test-setp-types-and-operand-shapes)
   (test-rev-bh8-findings)
   (test-graph-duplicate-inputs)
