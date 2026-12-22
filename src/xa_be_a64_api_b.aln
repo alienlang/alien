@@ -2370,10 +2370,10 @@
              (ir-dts0 (if (or isr-p leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
                         ir-list0
                         (xa-be-a64-dedup-trap-stubs ir-list0)))
-             (ir-dts (if (or isr-p leaf-cabi-p ev-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "loop-opt"))
-                             (xa-air-dt-unsafe-p blks 0 nblks))
+             (ir-dts (if isr-p
                        ir-dts0
-                       (xa-be-a64-dedup-tail-blks ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map))))
+                       (xa-be-a64-post-diet ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
+                         (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)))))
              (ir-list (if isr-p ir-dts (xa-be-a64-peep-strip-ft-b ir-dts)))
              (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
