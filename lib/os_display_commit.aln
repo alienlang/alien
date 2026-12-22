@@ -87,7 +87,7 @@
 
   ;; Surface sid's current display copy, or nil while it has none (the TCB placeholder is drawn).
   (def os-display-frame ((d ds/UiDisplay) (sid i64)) -> (? ds/UiFrame)
-    (if (has (ds/uidisplay-frames d) sid) (get (ds/uidisplay-frames d) sid) nil))
+    (map-get-or (ds/uidisplay-frames d) sid nil))
 
   ;; Unpacked integer-pixel draw commands of a committed FMT-COMPACT UiFrame (nil for FMT-PIXEL).
   (def os-display-frame-cmds ((f ds/UiFrame)) -> (list ds/UiDrawCmd)
@@ -112,35 +112,31 @@
        (prune-rate (cdr ts) now-us (cons (car ts) acc)))
       (t (prune-rate (cdr ts) now-us acc))))
 
-  ;; Check surface liveness, acknowledged current configure and frame_seq monotonicity (before rate check, per
-  ;; Section 5.3 pipeline order). Returns [cfg-seq, ack-w, ack-h].
-  (def- bind-surface ((d ds/UiDisplay) (sid i64) (frame-seq i64) (now-us i64)) -> (res/Result (vec i64) str)
-    (let ((sr (ds/os-display-surface d sid)))
-      (if (res/err-p sr)
-        (res/Err (res/err-err sr))
-        (let* ((s (res/ok-val sr)) (ak (if (has (ds/uidisplay-acked d) sid) (get (ds/uidisplay-acked d) sid) (vec 0 0 0))))
-          (cond
-            ((not (and (ui/os-ui-valid-id-p frame-seq) (ui/os-ui-valid-ts-p now-us)))
-             (res/Err (ds/err "ERR_ARG" "frame_seq or time out of range")))
-            ((fx= (vec-ref ak 0) 0) (res/Err (ds/err "ERR_STATE" "no acknowledged configure")))
-            ((not (fx= (vec-ref ak 0) (ds/surface-configure-seq s))) (res/Err (ds/err "ERR_STATE" "configure changed")))
-            ((fx<= frame-seq (ds/surface-last-frame-seq s)) (res/Err (ds/err "ERR_ARG" "frame_seq not increasing")))
-            (t (res/Ok ak)))))))
+  ;; Validate acknowledged configure and frame_seq monotonicity for already-looked-up surface s. Returns [cfg-seq, ack-w, ack-h].
+  (def- bind-surface ((d ds/UiDisplay) (s ds/Surface) (sid i64) (frame-seq i64) (now-us i64))
+    -> (res/Result (vec i64) str)
+    (let ((ak (map-get-or (ds/uidisplay-acked d) sid nil)))
+      (cond
+        ((not (and (ui/os-ui-valid-id-p frame-seq) (ui/os-ui-valid-ts-p now-us)))
+         (res/Err (ds/err "ERR_ARG" "frame_seq or time out of range")))
+        ((or (null ak) (fx= (vec-ref ak 0) 0)) (res/Err (ds/err "ERR_STATE" "no acknowledged configure")))
+        ((not (fx= (vec-ref ak 0) (ds/surface-configure-seq s))) (res/Err (ds/err "ERR_STATE" "configure changed")))
+        ((fx<= frame-seq (ds/surface-last-frame-seq s)) (res/Err (ds/err "ERR_ARG" "frame_seq not increasing")))
+        (t (res/Ok ak)))))
 
   ;; Check rolling 1-second commit rate for surface sid at now-us; returns the updated timestamp list or ERR_LIMIT.
   (def- check-rate ((d ds/UiDisplay) (sid i64) (now-us i64)) -> (res/Result (list i64) str)
-    (let* ((old (if (has (ds/uidisplay-rates d) sid) (get (ds/uidisplay-rates d) sid) nil))
-           (kept (prune-rate old now-us nil)))
+    (let* ((old (map-get-or (ds/uidisplay-rates d) sid nil))
+           (kept (if (null old) nil (prune-rate old now-us nil))))
       (if (fx>= (len kept) (UI-MAX-COMMIT-HZ))
         (res/Err (ds/err "ERR_LIMIT" "commit rate"))
         (res/Ok (cons now-us kept)))))
 
-  ;; Publish frame f as surface sid's current display copy with updated rolling rate history.
-  (def- publish ((d ds/UiDisplay) (sid i64) (f ds/UiFrame) (rate-hist (list i64))) -> ds/UiDisplay
-    (let ((s (get (ds/uidisplay-surfaces d) sid)))
-      (with-tables d (with-seqs s (ds/surface-configure-seq s) (ds/surface-acked-seq s) (ds/uiframe-frame-seq f))
-                   (put (ds/uidisplay-frames d) sid f) (ds/uidisplay-pending-cfg d) (ds/uidisplay-acked d)
-                   (put (ds/uidisplay-rates d) sid rate-hist))))
+  ;; Publish frame f for already-looked-up surface s with updated rolling rate history.
+  (def- publish ((d ds/UiDisplay) (s ds/Surface) (sid i64) (f ds/UiFrame) (rate-hist (list i64))) -> ds/UiDisplay
+    (with-tables d (with-seqs s (ds/surface-configure-seq s) (ds/surface-acked-seq s) (ds/uiframe-frame-seq f))
+                 (put (ds/uidisplay-frames d) sid f) (ds/uidisplay-pending-cfg d) (ds/uidisplay-acked d)
+                 (put (ds/uidisplay-rates d) sid rate-hist)))
 
   ;; Typed result of decoding a validated CompactDisplayFrame before surface binding.
   (struct CompactFrame (seq i64) (w i64) (h i64) (bg i64) (cmds (list ds/UiDrawCmd)))
@@ -232,51 +228,80 @@
                        ((res/Err e) (res/Err e))
                        ((res/Ok st) (decode-cmds-loop cs (fx+ i 1) mh (car st) tu (cdr st)))))))))))))
 
-  ;; Scan non-negative 32-bit decimal digits (<= 4294967295) returning packed ((sv << 13) | next-i) or -1 (single compact exit).
-  (def- cf-u32-scan ((s str) (i i64) (n i64) (acc i64) (neg bool) (lo i64) (hi i64)) -> i64
-    (let ((b (if (fx< i n) (byte s i) -1)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57))
-         (if (fx> acc 429496729) -1 (cf-u32-scan s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) neg lo hi)))
-        ((or (fx= b 46) (fx= b 101) (fx= b 69)) -1)
-        (t (let ((sv (if neg (fx- 0 acc) acc))) (if (and (fx>= sv lo) (fx<= sv hi)) (fxor (fxshl sv 13) i) -1))))))
+  ;; Scan up to 9 unsigned digits in s[i..lim) (always <= 999,999,999, zero overflow check per digit), then handle optional 10th digit.
+  (def- cf-u32-fast ((s str) (i i64) (lim i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i lim)
+      (if (fx>= i n)
+        (fxor (fxshl acc 13) i)
+        (let ((d (fx- (byte s i) 48)))
+          (cond
+            ((or (fx= d -4) (fx= d 45)) (fxor (fxshl acc 13) i))
+            ((and (fx>= d 0) (fx<= d 9))
+             (if (fx> acc 429496729) -1
+               (let ((acc1 (fx+ (fx* acc 10) d)) (j (fx+ i 1)))
+                 (if (and (fx< j n)
+                          (let ((b2 (byte s j)))
+                            (or (and (fx>= b2 48) (fx<= b2 57)) (fx= b2 46) (fx= b2 101) (fx= b2 69))))
+                   -1
+                   (fxor (fxshl acc1 13) j)))))
+            ((or (fx= d -2) (fx= d 53) (fx= d 21)) -1)
+            (t (fxor (fxshl acc 13) i)))))
+      (let ((d (fx- (byte s i) 48)))
+        (cond
+          ((and (fx>= d 0) (fx<= d 9)) (cf-u32-fast s (fx+ i 1) lim n (fx+ (fx* acc 10) d)))
+          ((or (fx= d -4) (fx= d 45)) (fxor (fxshl acc 13) i))
+          ((or (fx= d -2) (fx= d 53) (fx= d 21)) -1)
+          (t (fxor (fxshl acc 13) i))))))
 
-  ;; Parse one strict RFC 8259 integer at s[i..n) in [lo, hi] (|val| <= 2^32-1) returning packed ((val << 13) | next-i) or -1 (non-acyclic).
-  (def- cf-int-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> i64
+  ;; Parse one strict RFC 8259 integer at s[i..n) in [lo, hi] (|val| <= 2^32-1) preceded by delimiter sep (':'=58 or ','=44).
+  ;; Compact 1..3-digit inline fast path + cf-u32-fast loop (1 single Wasm32 copy).
+  (def- cf-dint-p ((s str) (i i64) (n i64) (sep i64) (lo i64) (hi i64)) -> i64
     (cond
-      ((fx< n -1) (cf-int-p s i n lo hi))
-      ((fx>= i n) -1)
+      ((fx< n -1) (cf-dint-p s i n sep lo hi))
+      ((or (fx>= (fx+ i 1) n) (not (fx= (byte s i) sep))) -1)
       (t
-       (let* ((b0 (byte s i)) (neg (fx= b0 45)) (p (if neg (fx+ i 1) i)))
-         (if (or (and neg (fx>= lo 0)) (fx>= p n)) -1
-           (let ((d0 (byte s p)))
-             (cond
-               ((and (fx>= d0 49) (fx<= d0 57)) (cf-u32-scan s (fx+ p 1) n (fx- d0 48) neg lo hi))
-               ((fx= d0 48)
-                (let ((q (fx+ p 1)))
-                  (if (or (and (fx< q n) (let ((bn (byte s q))) (or (and (fx>= bn 48) (fx<= bn 57)) (fx= bn 46) (fx= bn 101) (fx= bn 69))))
-                          (fx< 0 lo) (fx> 0 hi))
-                    -1 q)))
-               (t -1))))))))
-
-  ;; Consume ',' then parse one packed strict integer in [lo, hi] (non-acyclic: keeps 1 Wasm32 copy).
-  (def- cf-cint-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> i64
-    (cond
-      ((fx< n -1) (cf-cint-p s i n lo hi))
-      ((and (fx< i n) (fx= (byte s i) 44)) (cf-int-p s (fx+ i 1) n lo hi))
-      (t -1)))
+       (let* ((j (fx+ i 1))
+              (b0 (byte s j)))
+         (cond
+           ((and (fx>= b0 49) (fx<= b0 57))
+            (let* ((e9 (fx+ j 9)) (lim (if (fx< e9 n) e9 n))
+                   (pk (cf-u32-fast s (fx+ j 1) lim n (fx- b0 48))))
+              (if (or (fx= pk -1) (fx> (fxshr pk 13) hi)) -1 pk)))
+           ((fx= b0 48)
+            (let ((q (fx+ j 1)))
+              (if (or (and (fx< q n) (let ((bn (byte s q))) (or (and (fx>= bn 48) (fx<= bn 57)) (fx= bn 46) (fx= bn 101) (fx= bn 69))))
+                      (fx< 0 lo) (fx> 0 hi))
+                -1 q)))
+           ((and (fx= b0 45) (fx< lo 0) (fx< (fx+ j 1) n))
+            (let* ((p (fx+ j 1))
+                   (d0 (byte s p)))
+              (cond
+                ((and (fx>= d0 49) (fx<= d0 57))
+                 (let* ((e9 (fx+ p 9)) (lim (if (fx< e9 n) e9 n))
+                        (pk (cf-u32-fast s (fx+ p 1) lim n (fx- d0 48))))
+                   (if (fx= pk -1) -1
+                     (let ((sv (fx- 0 (fxshr pk 13))))
+                       (if (fx>= sv lo) (fxor (fxshl sv 13) (fxand pk 8191)) -1)))))
+                ((and (fx= d0 48)
+                      (not (and (fx< (fx+ p 1) n)
+                                (let ((bn (byte s (fx+ p 1))))
+                                  (or (and (fx>= bn 48) (fx<= bn 57)) (fx= bn 46) (fx= bn 101) (fx= bn 69))))))
+                 (fx+ p 1))
+                (t -1))))
+           (t -1))))))
 
   ;; Scan canonical compact ASCII `"r"` fill-rect command array `[...]` directly into CompactFrame (returns nil to fall back on other tags/syntax).
+  ;; Relies on n <= 3900 < 8191 so any -1 parse result yields (fxand -1 8191) = 8191 >= n and cascades cleanly without intermediate branches.
   (def- cf-cmds-fast ((s str) (i i64) (n i64) (cnt i64) (acc (list ds/UiDrawCmd))
                       (seq i64) (w i64) (h i64) (bg i64)) -> (? CompactFrame)
-    (if (or (fx>= (fx+ i 5) n) (fx>= cnt 48) (not (string-eq-at s i "[\"r\"")))
+    (if (or (fx>= (fx+ i 5) n) (fx>= cnt 48) (not (fx= (bytes-u32-at s i) 577905243)))
       nil
-      (let* ((p1 (cf-cint-p s (fx+ i 4) n -536870912 536870911))
-             (p2 (if (fx= p1 -1) -1 (cf-cint-p s (fxand p1 8191) n -536870912 536870911)))
-             (p3 (if (fx= p2 -1) -1 (cf-cint-p s (fxand p2 8191) n 0 536870911)))
-             (p4 (if (fx= p3 -1) -1 (cf-cint-p s (fxand p3 8191) n 0 536870911)))
-             (p5 (if (fx= p4 -1) -1 (cf-cint-p s (fxand p4 8191) n 0 4294967295)))
-             (q (if (fx= p5 -1) n (fxand p5 8191))))
+      (let* ((p1 (cf-dint-p s (fx+ i 4) n 44 -536870912 536870911))
+             (p2 (cf-dint-p s (fxand p1 8191) n 44 -536870912 536870911))
+             (p3 (cf-dint-p s (fxand p2 8191) n 44 0 536870911))
+             (p4 (cf-dint-p s (fxand p3 8191) n 44 0 536870911))
+             (p5 (cf-dint-p s (fxand p4 8191) n 44 0 4294967295))
+             (q (fxand p5 8191)))
         (if (or (fx>= (fx+ q 1) n) (not (fx= (byte s q) 93)))
           nil
           (let ((acc1 (cons (ds/make-uidrawcmd (CMD-FILL-RECT) (fxshr p1 17) (fxshr p2 17) (fxshr p3 17) (fxshr p4 17) 0 (fxshr p5 13) "") acc))
@@ -287,24 +312,24 @@
                (make-compactframe seq w h bg (reverse acc1)))
               (t nil)))))))
 
-  ;; Verify key literal k at packed prev position p (low 13 bits) and parse following packed strict integer in [lo, hi] (non-acyclic).
+  ;; Verify key literal k (without trailing ':') at packed prev position p (low 13 bits) and parse following ':int' in [lo, hi] (non-acyclic).
   (def- cf-kint ((s str) (p i64) (n i64) (k str) (lo i64) (hi i64)) -> i64
     (cond
       ((fx< n -1) (cf-kint s p n k lo hi))
       ((fx= p -1) -1)
       (t
-       (let ((q (fxand p 8191))) (if (string-eq-at s q k) (cf-int-p s (fx+ q (len k)) n lo hi) -1)))))
+       (let ((q (fxand p 8191))) (if (string-eq-at s q k) (cf-dint-p s (fx+ q (len k)) n 58 lo hi) -1)))))
 
   ;; Zero-AST single-pass fast path for canonical compact ASCII frames (`{"v":1,"seq":...,"w":...,"h":...,"bg":...,"mh":...,"c":[...]}`);
   ;; returns nil on seq >= 2^32, non-canonical key order, whitespace, escapes, non-ASCII, or other tags so os_ui_json_lite handles them identically.
   (def- decode-compact-fast ((raw str) (n i64) (max-w i64) (max-h i64)) -> (? CompactFrame)
     (if (or (fx< n 42) (not (string-eq-at raw 0 "{\"v\":1,\"seq\":")))
       nil
-      (let* ((pseq (cf-int-p raw 13 n 1 4294967295))
-             (pw (cf-kint raw pseq n ",\"w\":" 1 max-w))
-             (ph (cf-kint raw pw n ",\"h\":" 1 max-h))
-             (pbg (cf-kint raw ph n ",\"bg\":" 0 4294967295))
-             (pmh (cf-kint raw pbg n ",\"mh\":" 0 47))
+      (let* ((pseq (cf-dint-p raw 12 n 58 1 4294967295))
+             (pw (cf-kint raw pseq n ",\"w\"" 1 max-w))
+             (ph (cf-kint raw pw n ",\"h\"" 1 max-h))
+             (pbg (cf-kint raw ph n ",\"bg\"" 0 4294967295))
+             (pmh (cf-kint raw pbg n ",\"mh\"" 0 47))
              (q5 (if (fx= pmh -1) -1 (fxand pmh 8191))))
         (if (or (fx< q5 0) (not (string-eq-at raw q5 ",\"c\":[")))
           nil
@@ -316,62 +341,67 @@
               (t (cf-cmds-fast raw c0 n 0 nil seq w h bg))))))))
 
   ;; Strict CompactDisplayFrame decoder + validator: zero-AST ASCII fast path with exact os_ui_json_lite fallback.
+  ;; Fast path validates every byte as non-NUL ASCII, so the NUL scan only runs on fallback frames.
   (def- decode-compact-frame ((raw str) (max-w i64) (max-h i64)) -> (res/Result CompactFrame str)
     (let ((n (len raw)))
-      (if (or (fx< n 2) (fx> n (ds/UI-COMPACT-MAX-BYTES)) (fx>= (bytes-find-byte raw 0 0) 0))
+      (if (or (fx< n 2) (fx> n (ds/UI-COMPACT-MAX-BYTES)))
         (res/Err "ERR_FRAME_TOO_LARGE: compact frame")
         (let ((fast (decode-compact-fast raw n max-w max-h)))
-          (if (not (null fast))
-            (res/Ok fast)
-            (let ((pr (json/parse-unique-capped raw 8)))
-              (if (or (not (car pr)) (not (mapp (cdr pr))))
-                (ds/e-comp)
-                (let* ((obj (cdr pr))
-                       (ver (jm-i64 obj "v" 1 1)) (seq (jm-i64 obj "seq" 1 4503599627370495))
-                       (w (jm-i64 obj "w" 1 max-w)) (h (jm-i64 obj "h" 1 max-h))
-                       (bg (jm-i64 obj "bg" 0 4294967295)) (mh (jm-i64 obj "mh" 0 47))
-                       (cs (if (has obj "c") (get obj "c") nil)))
-                  (cond
-                    ((or (null ver) (null seq) (null w) (null h) (null bg) (null mh)
-                         (not (vecp cs)) (fx> (vec-len cs) 48) (not (fx= (map-len obj) 7)))
-                     (ds/e-comp))
-                    ((fx> w (fx/ (ds/UI-MAX-VIEWPORT-PX) h)) (res/Err "ERR_LIMIT: viewport"))
-                    (t (let ((cr (decode-cmds-loop cs 0 mh 1 0 nil)))
-                         (if (res/err-p cr) (res/Err (res/err-err cr))
-                           (res/Ok (make-compactframe seq w h bg (res/ok-val cr)))))))))))))))
+          (cond
+            ((not (null fast)) (res/Ok fast))
+            ((fx>= (bytes-find-byte raw 0 0) 0)
+             (res/Err "ERR_FRAME_TOO_LARGE: compact frame"))
+            (t
+             (let ((pr (json/parse-unique-capped raw 8)))
+               (if (or (not (car pr)) (not (mapp (cdr pr))))
+                 (ds/e-comp)
+                 (let* ((obj (cdr pr))
+                        (ver (jm-i64 obj "v" 1 1)) (seq (jm-i64 obj "seq" 1 4503599627370495))
+                        (w (jm-i64 obj "w" 1 max-w)) (h (jm-i64 obj "h" 1 max-h))
+                        (bg (jm-i64 obj "bg" 0 4294967295)) (mh (jm-i64 obj "mh" 0 47))
+                        (cs (if (has obj "c") (get obj "c") nil)))
+                   (cond
+                     ((or (null ver) (null seq) (null w) (null h) (null bg) (null mh)
+                          (not (vecp cs)) (fx> (vec-len cs) 48) (not (fx= (map-len obj) 7)))
+                      (ds/e-comp))
+                     ((fx> w (fx/ (ds/UI-MAX-VIEWPORT-PX) h)) (res/Err "ERR_LIMIT: viewport"))
+                     (t (let ((cr (decode-cmds-loop cs 0 mh 1 0 nil)))
+                          (if (res/err-p cr) (res/Err (res/err-err cr))
+                            (res/Ok (make-compactframe seq w h bg (res/ok-val cr))))))))))))))))
 
   ;; Commit an inline compact frame raw (FMT-COMPACT) to surface sid for owner (dom, gen): enforces Section 5.3
   ;; pipeline precedence (binding, pre-decode byte bound, rate, single-pass strict decode/validate,
   ;; embedded sequence/size binding, publication).
   (def os-display-commit-compact ((d ds/UiDisplay) (sid i64) (dom i64) (gen i64) (frame-seq i64) (raw str)
                                   (now-us i64)) -> (res/Result ds/UiDisplay str)
-    (let ((sr (ds/os-display-surface d sid)))
-      (if (res/err-p sr)
-        (res/Err (res/err-err sr))
-        (let ((s (res/ok-val sr)))
-          (if (not (and (fx= (ds/surface-owner-dom s) dom) (fx= (ds/surface-owner-gen s) gen)))
-            (res/Err (ds/err "ERR_PERM" "surface owner or generation mismatch"))
-            (let ((br (bind-surface d sid frame-seq now-us)))
-              (if (res/err-p br)
-                (res/Err (res/err-err br))
-                (let ((b (res/ok-val br)))
-                  (if (fx> (len raw) (ds/UI-COMPACT-MAX-BYTES))
-                    (res/Err (ds/err "ERR_SIZE" "compact frame exceeds 3900 byte limit"))
-                    (let ((rr (check-rate d sid now-us)))
-                      (if (res/err-p rr)
-                        (res/Err (res/err-err rr))
-                        (let ((fr (decode-compact-frame raw (vec-ref b 1) (vec-ref b 2))))
-                          (if (res/err-p fr)
-                            (res/Err (os-display-map-decoder-error (res/err-err fr)))
-                            (let ((f (res/ok-val fr)))
-                              (if (and (fx= (compactframe-seq f) frame-seq)
-                                       (fx= (compactframe-w f) (vec-ref b 1))
-                                       (fx= (compactframe-h f) (vec-ref b 2)))
-                                (res/Ok (publish d sid
-                                                 (ds/make-uiframe (FMT-COMPACT) frame-seq (vec-ref b 1) (vec-ref b 2)
+    (let ((s (map-get-or (ds/uidisplay-surfaces d) sid nil)))
+      (cond
+        ((null s)
+         (res/Err (ds/err "ERR_REVOKED" "surface destroyed or unknown")))
+        ((not (and (fx= (ds/surface-owner-dom s) dom) (fx= (ds/surface-owner-gen s) gen)))
+         (res/Err (ds/err "ERR_PERM" "surface owner or generation mismatch")))
+        (t
+         (let ((br (bind-surface d s sid frame-seq now-us)))
+           (if (res/err-p br)
+             (res/Err (res/err-err br))
+             (let ((b (res/ok-val br)))
+               (if (fx> (len raw) (ds/UI-COMPACT-MAX-BYTES))
+                 (res/Err (ds/err "ERR_SIZE" "compact frame exceeds 3900 byte limit"))
+                 (let ((rr (check-rate d sid now-us)))
+                   (if (res/err-p rr)
+                     (res/Err (res/err-err rr))
+                     (let ((fr (decode-compact-frame raw (vec-ref b 1) (vec-ref b 2))))
+                       (if (res/err-p fr)
+                         (res/Err (os-display-map-decoder-error (res/err-err fr)))
+                         (let ((f (res/ok-val fr)))
+                           (if (and (fx= (compactframe-seq f) frame-seq)
+                                    (fx= (compactframe-w f) (vec-ref b 1))
+                                    (fx= (compactframe-h f) (vec-ref b 2)))
+                             (res/Ok (publish d s sid
+                                              (ds/make-uiframe (FMT-COMPACT) frame-seq (vec-ref b 1) (vec-ref b 2)
                                                                (vec-ref b 0) (compactframe-bg f) nil (compactframe-cmds f) "" (vec))
-                                                 (res/ok-val rr)))
-                                (res/Err (ds/err "ERR_ARG" "frame sequence or size differs from the acknowledged configure")))))))))))))))))
+                                              (res/ok-val rr)))
+                             (res/Err (ds/err "ERR_ARG" "frame sequence or size differs from the acknowledged configure"))))))))))))))))
 
   ;; True when the flattened damage rectangles ds are at most 16, each with coordinates and endpoints in 0..M.
   (def- damage-ok-p ((ds (vec i64))) -> bool
@@ -401,26 +431,29 @@
   (def os-display-commit-pixel-handle ((d ds/UiDisplay) (sid i64) (expected-handle i64) (frame-seq i64) (hdr-handle i64)
                                        (hdr-seq i64) (w i64) (h i64) (stride i64) (cfg i64) (damage (vec i64))
                                        (pixels str) (max-frame-bytes i64) (now-us i64)) -> (res/Result ds/UiDisplay str)
-    (let ((br (bind-surface d sid frame-seq now-us)))
-      (if (res/err-p br)
-        (res/Err (res/err-err br))
-        (let ((b (res/ok-val br)))
-          (cond
-            ((not (and (fx= hdr-handle expected-handle) (fx= hdr-seq frame-seq) (fx= cfg (vec-ref b 0))
-                       (fx= w (vec-ref b 1)) (fx= h (vec-ref b 2))))
-             (res/Err (ds/err "ERR_ARG" "pixel header differs from the slot handle or acknowledged configure")))
-            ((not (and (fx> w 0) (fx> h 0) (fx> max-frame-bytes 0)
-                       (fx<= w (fx/ max-frame-bytes 4)) (fx= stride (fx* 4 w))))
-             (res/Err (ds/err "ERR_ARG" "stride or dimensions invalid")))
-            ((or (fx> h (fx/ max-frame-bytes stride)) (not (fx= (len pixels) (fx* stride h))))
-             (res/Err (ds/err "ERR_SIZE" "pixel buffer length")))
-            ((not (damage-ok-p damage)) (res/Err (ds/err "ERR_ARG" "damage rectangles")))
-            (t (let ((rr (check-rate d sid now-us)))
-                 (if (res/err-p rr)
-                   (res/Err (res/err-err rr))
-                   (res/Ok (publish d sid (ds/make-uiframe (FMT-PIXEL) frame-seq w h cfg 0 nil nil pixels
-                                                        (clip-damage damage w h 0 (vec)))
-                                    (res/ok-val rr)))))))))))
+    (let ((s (map-get-or (ds/uidisplay-surfaces d) sid nil)))
+      (if (null s)
+        (res/Err (ds/err "ERR_REVOKED" "surface destroyed or unknown"))
+        (let ((br (bind-surface d s sid frame-seq now-us)))
+          (if (res/err-p br)
+            (res/Err (res/err-err br))
+            (let ((b (res/ok-val br)))
+              (cond
+                ((not (and (fx= hdr-handle expected-handle) (fx= hdr-seq frame-seq) (fx= cfg (vec-ref b 0))
+                           (fx= w (vec-ref b 1)) (fx= h (vec-ref b 2))))
+                 (res/Err (ds/err "ERR_ARG" "pixel header differs from the slot handle or acknowledged configure")))
+                ((not (and (fx> w 0) (fx> h 0) (fx> max-frame-bytes 0)
+                           (fx<= w (fx/ max-frame-bytes 4)) (fx= stride (fx* 4 w))))
+                 (res/Err (ds/err "ERR_ARG" "stride or dimensions invalid")))
+                ((or (fx> h (fx/ max-frame-bytes stride)) (not (fx= (len pixels) (fx* stride h))))
+                 (res/Err (ds/err "ERR_SIZE" "pixel buffer length")))
+                ((not (damage-ok-p damage)) (res/Err (ds/err "ERR_ARG" "damage rectangles")))
+                (t (let ((rr (check-rate d sid now-us)))
+                     (if (res/err-p rr)
+                       (res/Err (res/err-err rr))
+                       (res/Ok (publish d s sid (ds/make-uiframe (FMT-PIXEL) frame-seq w h cfg 0 nil nil pixels
+                                                                 (clip-damage damage w h 0 (vec)))
+                                        (res/ok-val rr)))))))))))))
 
   ;; Convenience wrapper over os-display-commit-pixel-handle when the test caller passes sid as handle.
   (def os-display-commit-pixel ((d ds/UiDisplay) (sid i64) (frame-seq i64) (hdr-handle i64) (hdr-seq i64) (w i64)
@@ -460,19 +493,23 @@
     (clip4 (ds/surface-x s) (ds/surface-y s) (ds/surface-w s) (ds/surface-h s)
            (vec-ref clip 0) (vec-ref clip 1) (vec-ref clip 2) (vec-ref clip 3)))
 
-  ;; The painted rectangles of visible surface s under clip, appended to acc (title bar first for a WINDOW).
-  (def- paint-rects ((s ds/Surface) (clip (vec i64)) (acc (list UiPaint))) -> (list UiPaint)
+  ;; The painted rectangles of visible surface s under clip [cx, cy, cx1, cy1), appended to acc (title bar first for a WINDOW).
+  (def- paint-rects-box ((s ds/Surface) (cx i64) (cy i64) (cx1 i64) (cy1 i64) (acc (list UiPaint))) -> (list UiPaint)
     (let* ((sid (ds/surface-surface-id s))
-           (c (child-clip s clip))
+           (sx (ds/surface-x s)) (sy (ds/surface-y s)) (sw (ds/surface-w s)) (sh (ds/surface-h s))
            (acc2 (if (fx= (ds/surface-kind s) (ui/KIND-WINDOW))
-                   (let ((tb (clip4 (ds/surface-x s) (fx- (ds/surface-y s) (ds/UI-TITLE-H)) (ds/surface-w s) (ds/UI-TITLE-H)
-                                    (vec-ref clip 0) (vec-ref clip 1) (vec-ref clip 2) (vec-ref clip 3))))
-                     (if (and (fx> (vec-ref tb 2) 0) (fx> (vec-ref tb 3) 0))
-                       (cons (make-uipaint sid (vec-ref tb 0) (vec-ref tb 1) (vec-ref tb 2) (vec-ref tb 3) t) acc)
+                   (let* ((tx0 (ds/max-i sx cx)) (ty0 (ds/max-i (fx- sy (ds/UI-TITLE-H)) cy))
+                          (tw (fx- (ds/min-i (fx+ sx sw) cx1) tx0))
+                          (th (fx- (ds/min-i sy cy1) ty0)))
+                     (if (and (fx> tw 0) (fx> th 0))
+                       (cons (make-uipaint sid tx0 ty0 tw th t) acc)
                        acc))
-                   acc)))
-      (if (and (fx> (vec-ref c 2) 0) (fx> (vec-ref c 3) 0))
-        (cons (make-uipaint sid (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) nil) acc2)
+                   acc))
+           (x0 (ds/max-i sx cx)) (y0 (ds/max-i sy cy))
+           (cw (fx- (ds/min-i (fx+ sx sw) cx1) x0))
+           (ch (fx- (ds/min-i (fx+ sy sh) cy1) y0)))
+      (if (and (fx> cw 0) (fx> ch 0))
+        (cons (make-uipaint sid x0 y0 cw ch nil) acc2)
         acc2)))
 
   ;; Collect visible ancestor surfaces root-first for visible-clip, returning (ok . ancestors) in O(1) stack.
@@ -481,9 +518,8 @@
     (cond
       ((or (not (ds/surface-mapped s)) (ds/surface-minimized s) (fx> steps 8)) (cons nil nil))
       ((fx= (ds/surface-parent-id s) 0) (cons t acc))
-      ((not (has (ds/uidisplay-surfaces d) (ds/surface-parent-id s))) (cons nil nil))
-      (t (let ((p (get (ds/uidisplay-surfaces d) (ds/surface-parent-id s))))
-           (collect-ancestors d p (fx+ steps 1) (cons p acc))))))
+      (t (let ((p (map-get-or (ds/uidisplay-surfaces d) (ds/surface-parent-id s) nil)))
+           (if (null p) (cons nil nil) (collect-ancestors d p (fx+ steps 1) (cons p acc)))))))
 
   ;; Fold child-clip downward through root-first ancestor list ancs in O(1) stack.
   (def- fold-ancestor-clip ((ancs (list ds/Surface)) (clip (vec i64))) -> (vec i64)
@@ -500,31 +536,40 @@
           (vec 0 (ds/uidisplay-strip-h d) (ds/uidisplay-screen-w d)
                (fx- (ds/uidisplay-screen-h d) (ds/uidisplay-strip-h d)))))))
 
-  ;; Painted rectangles of surfaces in ids (bottom-to-top) with geom_ep and routing/composition metadata.
-  (def- scene-loop ((d ds/UiDisplay) (surfs (map i64 ds/Surface)) (scr-clip (vec i64))
-                    (ids (list i64)) (acc (list UiPaint)) (eps (map i64 i64))
+  ;; Painted rectangles of surfaces in ss (bottom-to-top) with geom_ep and routing/composition metadata.
+  (def- scene-loop ((d ds/UiDisplay) (surfs (map i64 ds/Surface)) (sw i64) (sh i64) (sth i64)
+                    (ss (list ds/Surface)) (acc (list UiPaint)) (eps (map i64 i64))
                     (info (map i64 (vec i64)))) -> UiScene
-    (if (null ids)
-      (make-uiscene (ds/uidisplay-screen-w d) (ds/uidisplay-screen-h d) (ds/uidisplay-strip-h d) (reverse acc) eps info)
-      (let* ((id (car ids)) (s (get surfs id)) (pid (ds/surface-parent-id s))
-             (clip (cond ((or (not (ds/surface-mapped s)) (ds/surface-minimized s)) nil)
-                         ((fx= pid 0) scr-clip)
-                         (t (visible-clip d s 0)))))
-        (if (null clip)
-          (scene-loop d surfs scr-clip (cdr ids) acc eps info)
-          (scene-loop d surfs scr-clip (cdr ids) (paint-rects s clip acc) (put eps id (ds/surface-geom-ep s))
-                      (put info id
-                           (vec pid (ds/surface-owner-dom s) (ds/surface-x s) (ds/surface-y s)
-                                (ds/surface-w s) (ds/surface-h s) (ds/surface-kind s)
-                                (if (fx= pid 0) (ds/surface-owner-dom s) (ds/root-owner surfs s 0))
-                                (ds/surface-layer s))))))))
+    (if (null ss)
+      (make-uiscene sw sh sth (reverse acc) eps info)
+      (let* ((s (car ss)) (id (ds/surface-surface-id s)) (pid (ds/surface-parent-id s)))
+        (cond
+          ((or (not (ds/surface-mapped s)) (ds/surface-minimized s))
+           (scene-loop d surfs sw sh sth (cdr ss) acc eps info))
+          ((fx= pid 0)
+           (scene-loop d surfs sw sh sth (cdr ss) (paint-rects-box s 0 sth sw sh acc)
+                       (put eps id (ds/surface-geom-ep s))
+                       (put info id
+                            (vec 0 (ds/surface-owner-dom s) (ds/surface-x s) (ds/surface-y s)
+                                 (ds/surface-w s) (ds/surface-h s) (ds/surface-kind s)
+                                 (ds/surface-owner-dom s) (ds/surface-layer s)))))
+          (t
+           (let ((clip (visible-clip d s 0)))
+             (if (null clip)
+               (scene-loop d surfs sw sh sth (cdr ss) acc eps info)
+               (let ((cx (vec-ref clip 0)) (cy (vec-ref clip 1)))
+                 (scene-loop d surfs sw sh sth (cdr ss)
+                             (paint-rects-box s cx cy (fx+ cx (vec-ref clip 2)) (fx+ cy (vec-ref clip 3)) acc)
+                             (put eps id (ds/surface-geom-ep s))
+                             (put info id
+                                  (vec pid (ds/surface-owner-dom s) (ds/surface-x s) (ds/surface-y s)
+                                       (ds/surface-w s) (ds/surface-h s) (ds/surface-kind s)
+                                       (ds/root-owner surfs s 0) (ds/surface-layer s))))))))))))
 
   ;; The scene the display would present now.
   (def os-display-scene ((d ds/UiDisplay)) -> UiScene
-    (let ((sth (ds/uidisplay-strip-h d)))
-      (scene-loop d (ds/uidisplay-surfaces d)
-                  (vec 0 sth (ds/uidisplay-screen-w d) (fx- (ds/uidisplay-screen-h d) sth))
-                  (ds/os-display-stack-order d) nil (map) (map))))
+    (scene-loop d (ds/uidisplay-surfaces d) (ds/uidisplay-screen-w d) (ds/uidisplay-screen-h d)
+                (ds/uidisplay-strip-h d) (ds/os-display-stack-surfaces d) nil (map) (map)))
 
   ;; The topmost painted rectangle at pixel (x, y), or nil (strip, background, off screen).
   (def os-display-paint-at ((sc UiScene) (x i64) (y i64)) -> (? UiPaint)
@@ -536,11 +581,11 @@
   (def- paint-loop ((ps (list UiPaint)) (x i64) (y i64) (best (? UiPaint))) -> (? UiPaint)
     (if (null ps)
       best
-      (let* ((p (car ps))
-             (dx (fx- x (uipaint-x p)))
-             (dy (fx- y (uipaint-y p)))
-             (hit (and (fx>= dx 0) (fx< dx (uipaint-w p)) (fx>= dy 0) (fx< dy (uipaint-h p)))))
-        (paint-loop (cdr ps) x y (if hit p best)))))
+      (let* ((p (car ps)) (dx (fx- x (uipaint-x p))))
+        (if (and (fx>= dx 0) (fx< dx (uipaint-w p)))
+          (let ((dy (fx- y (uipaint-y p))))
+            (paint-loop (cdr ps) x y (if (and (fx>= dy 0) (fx< dy (uipaint-h p))) p best)))
+          (paint-loop (cdr ps) x y best)))))
 
   ;; The topmost painted surface at pixel (x, y), or 0 for the TCB (strip, background, off screen).
   (def os-display-owner-at ((sc UiScene) (x i64) (y i64)) -> i64

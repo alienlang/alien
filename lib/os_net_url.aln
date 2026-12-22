@@ -45,10 +45,6 @@
   (def- ascii-lower-p ((c i64)) -> bool
     (and (fx>= c 97) (fx<= c 122)))
 
-  ;; True iff byte c is uppercase ASCII alpha 'A'..'Z'.
-  (def- ascii-upper-p ((c i64)) -> bool
-    (and (fx>= c 65) (fx<= c 90)))
-
   ;; True iff byte c is lowercase hex digit '0'..'9' or 'a'..'f'.
   (def- ascii-lower-hex-p ((c i64)) -> bool
     (or (ascii-digit-p c) (and (fx>= c 97) (fx<= c 102))))
@@ -60,13 +56,6 @@
   ;; Convert nibble 0..15 to lowercase hex ASCII byte.
   (def- hex-char ((v i64)) -> i64
     (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-  ;; Return true iff s[off..off+n) equals target[0..n) byte-for-byte.
-  (def- str-eq-at-loop ((s str) (off i64) (target str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (and (fx= (byte s (fx+ off i)) (byte target i))
-           (str-eq-at-loop s off target (fx+ i 1) n))))
 
   ;; Return true iff s[start..end) equals lowercase literal target ASCII case-insensitively.
   (def- ascii-eq-lower-range ((s str) (start i64) (end i64) (target str)) -> bool
@@ -150,39 +139,47 @@
 
   ;; True iff s starts with prefix (zero allocation).
   (def- str-starts-with ((s str) (prefix str)) -> bool
-    (let ((ns (len s)) (np (len prefix)))
-      (and (fx>= ns np) (str-eq-at-loop s 0 prefix 0 np))))
+    (and (fx>= (len s) (len prefix)) (string-eq-at s 0 prefix)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. RFC 9110 token & field-value validators (sections 2.3, 6.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff byte c is an RFC 9110 tchar.
+  ;; True iff byte c is an RFC 9110 tchar via two 47-bit unboxed bitmasks (exact 0..255 parity).
   (def- tchar-p ((c i64)) -> bool
-    (or (ascii-digit-p c) (ascii-lower-p c) (ascii-upper-p c)
-        (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39)
-        (fx= c 42) (fx= c 43) (fx= c 45) (fx= c 46) (fx= c 94) (fx= c 95)
-        (fx= c 96) (fx= c 124) (fx= c 126)))
+    (cond
+      ((fx>= c 80) (and (fx<= c 126) (not (fx= (fxand (fxshr 96757023229951 (fx- c 80)) 1) 0))))
+      ((fx>= c 33) (not (fx= (fxand (fxshr 140733226923645 (fx- c 33)) 1) 0)))
+      (t nil)))
 
-  ;; Scan s verifying every byte is an RFC 9110 tchar.
+  ;; 8-byte carry-free SWAR loop validating [A-Za-z-] 8 B/iter, stepping 1 B on digits/symbols and resuming SWAR.
   (def- token-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (and (tchar-p (byte s i)) (token-loop s (fx+ i 1) n))))
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 8) n)
+            (let* ((w (bytes-u64-at s i)) (lo (u64-or w (u64-shl 72340172838076673 5)))
+                   (ds (u64-xor w (u64* 72340172838076673 45))))
+              (u64= (u64-and (u64-or w (u64-and (u64-or (u64+ lo 361700864190383365) (u64-not (u64+ lo (u64* 72340172838076673 31))))
+                                                (u64+ ds (u64* 72340172838076673 127))))
+                             (u64-shl 72340172838076673 7)) 0)))
+       (token-loop s (fx+ i 8) n))
+      ((tchar-p (byte s i)) (token-loop s (fx+ i 1) n))
+      (t nil)))
 
   ;; True iff s is a non-empty RFC 9110 HTTP token (1*tchar).
   (def os-net-http-token-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx>= n 1) (token-loop s 0 n))))
+    (let ((n (len s))) (and (fx>= n 1) (token-loop s 0 n))))
 
-  ;; Scan s verifying every byte is HTAB (9) or printable ASCII (32..126), excluding CR/LF/NUL.
+  ;; 8-byte carry-free SWAR loop validating printable ASCII (32..126) 8 B/iter, stepping 1 B on HTAB/tail.
   (def- field-value-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126)))
-          (field-value-loop s (fx+ i 1) n)
-          nil))))
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 8) n)
+            (let ((w (bytes-u64-at s i)))
+              (u64= (u64-and (u64-or (u64-or w (u64+ w 72340172838076673)) (u64-not (u64+ w (u64* 72340172838076673 96))))
+                             (u64-shl 72340172838076673 7)) 0)))
+       (field-value-loop s (fx+ i 8) n))
+      (t (let ((c (byte s i))) (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126))) (field-value-loop s (fx+ i 1) n) nil)))))
 
   ;; True iff byte c is RFC 9110 optional whitespace (SP or HTAB).
   (def- ows-byte-p ((c i64)) -> bool
@@ -537,11 +534,11 @@
   (def- under-suffix-p ((name str) (n i64) (suffix str) (ns i64)) -> bool
     (cond
       ((fx< (len suffix) 0) (under-suffix-p name n suffix ns))
-      ((fx= n ns) (str-eq-at-loop name 0 suffix 0 ns))
+      ((fx= n ns) (equal name suffix))
       ((fx> n ns)
        (let ((dot-pos (fx- (fx- n ns) 1)))
          (and (fx= (byte name dot-pos) 46)
-              (str-eq-at-loop name (fx+ dot-pos 1) suffix 0 ns))))
+              (string-eq-at name (fx+ dot-pos 1) suffix))))
       (t nil)))
 
   ;; True iff canonical DNS name is refused by the Section 5.1 finite special-use name denylist (non-acyclic).
@@ -1057,15 +1054,12 @@
     (let ((n (len raw)))
       (cond
         ((or (fx= n 0) (fx> n 8192)) (uerr "ERR_ARG: url length out of bounds"))
-        ((and (fx>= n 8) (fx= (byte raw 0) 104) (fx= (byte raw 1) 116)
-              (fx= (byte raw 2) 116) (fx= (byte raw 3) 112))
-         (cond
-           ((and (fx= (byte raw 4) 115) (fx= (byte raw 5) 58)
-                 (fx= (byte raw 6) 47) (fx= (byte raw 7) 47))
-            (url-parse-fast-http raw n "https" 1 443 8))
-           ((and (fx= (byte raw 4) 58) (fx= (byte raw 5) 47) (fx= (byte raw 6) 47))
-            (url-parse-fast-http raw n "http" 8 80 7))
-           (t (url-parse-slow raw n allow-duplex-tls))))
+        ((and (fx>= n 8)
+              (u64= (bytes-u64-at raw 0) (u64-or (u64-shl 791624307 32) 1886680168)))
+         (url-parse-fast-http raw n "https" 1 443 8))
+        ((and (fx>= n 7) (fx= (bytes-u32-at raw 0) 1886680168)
+              (fx= (bytes-u16-at raw 4) 12090) (fx= (byte raw 6) 47))
+         (url-parse-fast-http raw n "http" 8 80 7))
         (t (url-parse-slow raw n allow-duplex-tls)))))
 
   ;; Parse and canonicalize a Section 5.1 URL (v1 default: wss/alnr return ERR_NOSYS).
