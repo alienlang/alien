@@ -127,6 +127,15 @@ int64_t adm_s_seal_key_cfg_check(const int64_t *vals);
 int64_t adm_s_ed_classify_state(const int64_t *vals);
 int64_t adm_s_core_op_guard(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_verify_sealed_inner_v1(const uint8_t *pt, int64_t n, const int64_t *vals);
+int64_t adm_s_fault_check(int64_t op, int64_t *vals);
+int64_t adm_s_create_check_editions(const uint8_t *classes, int64_t clen, int64_t ed_cnt);
+int64_t adm_s_vec_heap_upsert(uint8_t *entries, int64_t elen, int64_t sid, int64_t new_b, int64_t *state);
+int64_t adm_s_seal_io_plan(int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_store_log_update(int64_t mode, uint8_t *logs, int64_t llen, int64_t idx, const int64_t *vals, int64_t *out);
+int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_ckpt_meta_plan(const uint8_t *man, const uint8_t *seg, const uint8_t *reg, const int64_t *vals, int64_t *out);
+int64_t adm_s_core_lifecycle_plan(int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_seal_lookup_seg_meta(const uint8_t *segs_base, int64_t segs_len, const uint32_t *ht, const uint8_t *name_base, int64_t name_len, int64_t *io);
 
 #ifdef __cplusplus
 }

@@ -15,6 +15,7 @@
     patch-row-vals lookup-staged-row-vcache put-overlay put-overlay-checked
     handle-query handle-subscribe handle-unsubscribe handle-sub-result
     handle-persist-failed handle-written handle-manifest-report handle-maintain-common
+    handle-persisted-with handle-flushed-with finish-ckpt-start-resp
     handle-ckpt-read-chunk step-ckpt-attach-ext handle-ckpt-attach-ext)
 
   (import result :as res)
@@ -1216,54 +1217,80 @@
       (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt pub) (pr/MvInt (en/engine-durable-frontier eng1))
                                           (sc/i64-list-to-mv (lv/live-dirty-ids reg1)))))))
 
-  ;; Local OP-PERSISTED handler.
-  (def- handle-local-persisted ((st LocalState) (body pr/Mv)) -> LocalStepOut
+  ;; Shared polymorphic OP-PERSISTED handler delegating publication completion to fin-fn.
+  (def (handle-persisted-with r m) ((st (ss/CoreState r m)) (body pr/Mv)
+                                    (fin-fn (fn ((ss/CoreState r m) en/Engine i64) (ss/StepOut (ss/CoreState r m))))
+                                    (core? bool))
+      -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ss/corestate-eng st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+          (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
-              (if (null lsn)
-                (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+              (if (null lsn) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (match (en/eng-on-append-ok eng lsn)
                   ((res/Err ee) (ss/core-eng-fail st ee))
                   ((res/Ok eng1)
                    (let ((pfl (ss/corestate-pending-flush-lsn st)))
-                     (if (and (fx> pfl 0) (fx<= pfl (en/engine-published-lsn eng1)))
+                     (if (and (fx> pfl 0) (if core? (fx>= lsn pfl) (fx<= pfl (en/engine-published-lsn eng1))))
                        (match (en/eng-on-flush-ok eng1 pfl)
                          ((res/Err ee) (ss/core-eng-fail st ee))
-                         ((res/Ok eng2) (finish-local-publish st eng2 0)))
-                       (finish-local-publish st eng1 pfl))))))))))))
+                         ((res/Ok eng2) (funcall fin-fn st eng2 0)))
+                       (funcall fin-fn st eng1 pfl))))))))))))
 
-  ;; Local OP-FLUSHED handler.
-  (def- handle-local-flushed ((st LocalState) (body pr/Mv)) -> LocalStepOut
+  ;; Shared polymorphic OP-FLUSHED handler holding early flushes before OP-PERSISTED and delegating to fin-fn.
+  (def (handle-flushed-with r m) ((st (ss/CoreState r m)) (body pr/Mv)
+                                  (fin-fn (fn ((ss/CoreState r m) en/Engine i64) (ss/StepOut (ss/CoreState r m)))))
+      -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ss/corestate-eng st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 1)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+          (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let ((lsn (sc/mv-as-int (vec-ref xs 0))))
               (if (or (null lsn) (fx< lsn 1) (fx>= lsn (en/engine-next-lsn eng)))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (match (en/eng-on-flush-ok eng lsn)
                   ((res/Ok eng1)
-                   (let* ((pfl (ss/corestate-pending-flush-lsn st))
-                          (npfl (if (fx> pfl lsn) pfl 0)))
-                     (finish-local-publish st eng1 npfl)))
+                   (let ((pfl (ss/corestate-pending-flush-lsn st)))
+                     (funcall fin-fn st eng1 (if (fx> pfl lsn) pfl 0))))
                   ((res/Err ee)
                    (if (and (fx= (en/eng-err-code ee) (en/eng-err-code (en/EngBadArg)))
-                            (fx> lsn (en/engine-published-lsn eng))
-                            (fx< lsn (en/engine-next-lsn eng)))
+                            (fx> lsn (en/engine-published-lsn eng)) (fx< lsn (en/engine-next-lsn eng)))
                      (let* ((pfl (ss/corestate-pending-flush-lsn st))
-                            (npfl (if (fx> lsn pfl) lsn pfl))
-                            (st1 (ss/core-state-with-pending-flush st npfl)))
+                            (st1 (ss/core-state-with-pending-flush st (if (fx> lsn pfl) lsn pfl))))
                        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (en/engine-published-lsn eng))
                                                            (pr/MvInt (en/engine-durable-frontier eng))
                                                            (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st)))))))
                      (ss/core-eng-fail st ee)))))))))))
+
+  ;; Shared ADMR encoder for OP-MAINTAIN action 1 (checkpoint start, 7- or 9-elem body with inline-fit check).
+  (def (finish-ckpt-start-resp r m) ((st-c (ss/CoreState r m)) (st1 (ss/CoreState r m)) (cr en/CkptStartResult)
+                                     (mb str) (rnm str) (rbs str)) -> (ss/StepOut (ss/CoreState r m))
+    (let* ((sn (en/ckptstartresult-seg-name cr)) (sb (en/ckptstartresult-seg-bytes cr))
+           (nln (en/ckptstartresult-new-log-name cr)) (nlh (en/ckptstartresult-new-log-header cr))
+           (fits (and (fx<= (len sb) 3145728) (fx<= (len rbs) 3145728)
+                      (fx<= (fx+ (fx+ (len sb) (len rbs)) (fx+ (len mb) 4096)) (pr/ADMR-MAX-BYTES))))
+           (ib (if fits sb "")) (ir (if fits rbs ""))
+           (ts (en/ckptstartresult-target-slot cr)) (mg (en/ckptstartresult-manifest-gen cr))
+           (resp-body (if (equal nln "")
+                        (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes ib) (pr/MvInt ts) (pr/MvInt mg)
+                                        (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes ir)))
+                        (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes ib) (pr/MvInt ts) (pr/MvInt mg)
+                                        (pr/MvBytes mb) (pr/MvStr rnm) (pr/MvBytes ir)
+                                        (pr/MvStr nln) (pr/MvBytes nlh))))))
+      (match (pr/admr-encode (sc/STATUS-OK) resp-body)
+        ((res/Err _) (ss/core-fail-code st-c (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+        ((res/Ok enc) (ss/core-make-out st1 enc (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))
+
+  ;; Local OP-PERSISTED handler.
+  (def- handle-local-persisted ((st LocalState) (body pr/Mv)) -> LocalStepOut
+    (handle-persisted-with st body finish-local-publish nil))
+
+  ;; Local OP-FLUSHED handler.
+  (def- handle-local-flushed ((st LocalState) (body pr/Mv)) -> LocalStepOut
+    (handle-flushed-with st body finish-local-publish))
 
   ;; Local OP-MAINTAIN handler (action 1=ckpt-start without ADRG, actions 2..7 via handle-maintain-common).
   (def- handle-local-maintain ((st LocalState) (body pr/Mv)) -> LocalStepOut
@@ -1282,8 +1309,7 @@
                    (rseq (if (fx= (vec-len xs) 6) (sc/mv-as-int (vec-ref xs 4)) 0))
                    (rsalt (if (fx= (vec-len xs) 6) (sc/mv-as-bytes (vec-ref xs 5)) "")))
                (cond
-                 ((ss/core-state-quarantined-p st)
-                  (ss/core-fail-code st (sc/STATUS-CORRUPT)))
+                 ((ss/core-state-quarantined-p st) (ss/core-fail-code st (sc/STATUS-CORRUPT)))
                  ((or (null cid) (null fb) (null fmt-ov) (null rseq) (null rsalt)
                       (and (fx= (vec-len xs) 4) (not (fx= fmt-ov 1)) (not (fx= fmt-ov 2)))
                       (and (fx= (vec-len xs) 6) (or (fx< fmt-ov 0) (fx> fmt-ov 2))))
@@ -1302,30 +1328,13 @@
                                                       (ss/corestate-active-structs st-c) nil)
                          ((res/Err e) (ss/core-fail-code st-c e))
                          ((res/Ok mb)
-                          (let* ((sn (en/ckptstartresult-seg-name cr))
-                                 (sb (en/ckptstartresult-seg-bytes cr))
-                                 (eng1 (en/ckptstartresult-engine cr))
-                                 (nln (en/ckptstartresult-new-log-name cr))
-                                 (nlh (en/ckptstartresult-new-log-header cr))
-                                 (r2b (ss/r2-start-ckpt (ss/corestate-r2 st-c) (put (map) sn sb) (en/engine-vcache eng1)))
-                                 (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st-c eng1) r2b))
-                                 (fits-inline (and (fx<= (len sb) 3145728)
-                                                   (fx<= (fx+ (fx+ (len sb) (len mb)) 4096) (pr/ADMR-MAX-BYTES))))
-                                 (inline-b (if fits-inline sb ""))
-                                 (resp-body (if (equal nln "")
-                                              (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes inline-b)
-                                                              (pr/MvInt (en/ckptstartresult-target-slot cr))
-                                                              (pr/MvInt (en/ckptstartresult-manifest-gen cr))
-                                                              (pr/MvBytes mb) (pr/MvStr "") (pr/MvBytes "")))
-                                              (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes inline-b)
-                                                              (pr/MvInt (en/ckptstartresult-target-slot cr))
-                                                              (pr/MvInt (en/ckptstartresult-manifest-gen cr))
-                                                              (pr/MvBytes mb) (pr/MvStr "") (pr/MvBytes "")
-                                                              (pr/MvStr nln) (pr/MvBytes nlh))))))
-                            (match (pr/admr-encode (sc/STATUS-OK) resp-body)
-                              ((res/Err _) (ss/core-fail-code st-c (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
-                              ((res/Ok enc)
-                               (ss/make-stepout st1 enc (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))))))))))
+                          (let* ((eng1 (en/ckptstartresult-engine cr))
+                                 (r2b (ss/r2-start-ckpt (ss/corestate-r2 st-c)
+                                                        (put (map) (en/ckptstartresult-seg-name cr)
+                                                             (en/ckptstartresult-seg-bytes cr))
+                                                        (en/engine-vcache eng1)))
+                                 (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st-c eng1) r2b)))
+                            (finish-ckpt-start-resp st-c st1 cr mb "" "")))))))))))
             (t (handle-maintain-common st eng act xs)))))))
 
   ;; No-op create hook for PROFILE-LOCAL.

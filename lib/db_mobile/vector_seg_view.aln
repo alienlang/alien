@@ -1037,137 +1037,71 @@
   (def- grow-f64-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (grow-f64-loop src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
 
-  ;; Sift up slot `i` in single-vector candidate min-heap `cand` (`dist ASC, pk ASC`, inlined `f64<` fast path).
-  (def- minheap-sift-up ((view VectorSegView) (cand !f64-vec) (i i64)) -> !f64-vec
-    (if (fx<= i 0)
-      cand
-      (let* ((p (fxshr (fx- i 1) 1))
-             (i2 (fxshl i 1)) (p2 (fxshl p 1))
-             (di (f64-vec-ref cand i2))
-             (dp (f64-vec-ref cand p2)))
-        (if (or (f64< di dp)
-                (and (f64= di dp)
-                     (fx< (read-node-pk-unchecked view (f64->int (f64-vec-ref cand (fx+ i2 1))))
-                          (read-node-pk-unchecked view (f64->int (f64-vec-ref cand (fx+ p2 1)))))))
-          (let* ((ui (f64-vec-ref cand (fx+ i2 1)))
-                 (up (f64-vec-ref cand (fx+ p2 1)))
-                 ((c1 !f64-vec) (f64-vec-set (f64-vec-set cand i2 dp) (fx+ i2 1) up))
-                 ((c2 !f64-vec) (f64-vec-set (f64-vec-set c1 p2 di) (fx+ p2 1) ui)))
-            (minheap-sift-up view c2 p))
-          cand))))
+  ;; True iff `(da, ua)` takes heap priority over `(db, ub)` (`is-max=nil` -> min-heap ASC, `t` -> max-heap DESC).
+  (def- heap-better-p ((view VectorSegView) (is-max bool) (da f64) (ua i64) (db f64) (ub i64)) -> bool
+    (if is-max
+      (or (f64> da db) (and (f64= da db) (fx> (read-node-pk-unchecked view ua) (read-node-pk-unchecked view ub))))
+      (or (f64< da db) (and (f64= da db) (fx< (read-node-pk-unchecked view ua) (read-node-pk-unchecked view ub))))))
 
-  ;; Sift down slot `i` in single-vector candidate min-heap `cand` of length `sz` (inlined `f64<` fast path).
-  (def- minheap-sift-down ((view VectorSegView) (cand !f64-vec) (i i64) (sz i64)) -> !f64-vec
+  ;; Sift up index `i` in single-vector unboxed `f64` heap `hp` (`is-max=nil` -> min-heap, `t` -> max-heap).
+  (def- heap-sift-up ((view VectorSegView) (is-max bool) (hp !f64-vec) (i i64)) -> !f64-vec
+    (if (fx<= i 0) hp
+      (let* ((p (fxshr (fx- i 1) 1)) (i2 (fxshl i 1)) (p2 (fxshl p 1))
+             (di (f64-vec-ref hp i2)) (dp (f64-vec-ref hp p2))
+             (ui (f64-vec-ref hp (fx+ i2 1))) (up (f64-vec-ref hp (fx+ p2 1))))
+        (if (heap-better-p view is-max di (f64->int ui) dp (f64->int up))
+          (let* (((c1 !f64-vec) (f64-vec-set (f64-vec-set hp i2 dp) (fx+ i2 1) up))
+                 ((c2 !f64-vec) (f64-vec-set (f64-vec-set c1 p2 di) (fx+ p2 1) ui)))
+            (heap-sift-up view is-max c2 p))
+          hp))))
+
+  ;; Sift down index `i` in single-vector unboxed `f64` heap `hp` of size `sz` (`is-max=nil` -> min-heap, `t` -> max-heap).
+  (def- heap-sift-down ((view VectorSegView) (is-max bool) (hp !f64-vec) (i i64) (sz i64)) -> !f64-vec
     (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l sz)
-        cand
-        (let* ((r (fx+ l 1))
-               (l2 (fxshl l 1))
-               (dl (f64-vec-ref cand l2))
+      (if (fx>= l sz) hp
+        (let* ((r (fx+ l 1)) (l2 (fxshl l 1)) (dl (f64-vec-ref hp l2))
                (b (if (fx< r sz)
-                    (let* ((r2 (fxshl r 1))
-                           (dr (f64-vec-ref cand r2)))
-                      (if (or (f64< dr dl)
-                              (and (f64= dr dl)
-                                   (fx< (read-node-pk-unchecked view (f64->int (f64-vec-ref cand (fx+ r2 1))))
-                                        (read-node-pk-unchecked view (f64->int (f64-vec-ref cand (fx+ l2 1)))))))
+                    (let* ((r2 (fxshl r 1)) (dr (f64-vec-ref hp r2)))
+                      (if (heap-better-p view is-max dr (f64->int (f64-vec-ref hp (fx+ r2 1)))
+                                         dl (f64->int (f64-vec-ref hp (fx+ l2 1))))
                         r l))
                     l))
                (b2 (fxshl b 1)) (i2 (fxshl i 1))
-               (db (f64-vec-ref cand b2))
-               (di (f64-vec-ref cand i2)))
-          (if (or (f64< db di)
-                  (and (f64= db di)
-                       (fx< (read-node-pk-unchecked view (f64->int (f64-vec-ref cand (fx+ b2 1))))
-                            (read-node-pk-unchecked view (f64->int (f64-vec-ref cand (fx+ i2 1)))))))
-            (let* ((ub (f64-vec-ref cand (fx+ b2 1)))
-                   (ui (f64-vec-ref cand (fx+ i2 1)))
-                   ((c1 !f64-vec) (f64-vec-set (f64-vec-set cand i2 db) (fx+ i2 1) ub))
+               (db (f64-vec-ref hp b2)) (di (f64-vec-ref hp i2))
+               (ub (f64-vec-ref hp (fx+ b2 1))) (ui (f64-vec-ref hp (fx+ i2 1))))
+          (if (heap-better-p view is-max db (f64->int ub) di (f64->int ui))
+            (let* (((c1 !f64-vec) (f64-vec-set (f64-vec-set hp i2 db) (fx+ i2 1) ub))
                    ((c2 !f64-vec) (f64-vec-set (f64-vec-set c1 b2 di) (fx+ b2 1) ui)))
-              (minheap-sift-down view c2 b sz))
-            cand)))))
+              (heap-sift-down view is-max c2 b sz))
+            hp)))))
 
   ;; Push `(dist, u)` into single-vector candidate min-heap `cand` (current count `sz`), doubling if full.
   (def- minheap-push ((view VectorSegView) (cand !f64-vec) (sz i64) (dist f64) (u i64)) -> !f64-vec
-    (let ((cap (fxshr (f64-vec-len cand) 1))
-          (s2 (fxshl sz 1)))
+    (let ((cap (fxshr (f64-vec-len cand) 1)) (s2 (fxshl sz 1)))
       (if (fx< sz cap)
-        (minheap-sift-up view (f64-vec-set (f64-vec-set cand s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) sz)
+        (heap-sift-up view nil (f64-vec-set (f64-vec-set cand s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) sz)
         (let* ((nlen (fx* (f64-vec-len cand) 2))
                ((c0 !f64-vec) (grow-f64-loop cand 0 s2 (f64-vec-make nlen 0.0))))
-          (minheap-sift-up view (f64-vec-set (f64-vec-set c0 s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) sz)))))
+          (heap-sift-up view nil (f64-vec-set (f64-vec-set c0 s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) sz)))))
 
   ;; Pop root slot from single-vector candidate min-heap `cand` of length `sz` (`sz >= 1`).
   (def- minheap-pop ((view VectorSegView) (cand !f64-vec) (sz i64)) -> !f64-vec
     (let ((nsz (fx- sz 1)))
-      (if (fx<= nsz 0)
-        cand
-        (let* ((last2 (fxshl nsz 1))
-               (dl (f64-vec-ref cand last2))
-               (ul (f64-vec-ref cand (fx+ last2 1))))
-          (minheap-sift-down view (f64-vec-set (f64-vec-set cand 0 dl) 1 ul) 0 nsz)))))
-
-  ;; Sift up slot `i` in single-vector result max-heap `rvec` (root is worst `(dist DESC, pk DESC)`, inlined `f64<`).
-  (def- maxheap-sift-up ((view VectorSegView) (rvec !f64-vec) (i i64)) -> !f64-vec
-    (if (fx<= i 0)
-      rvec
-      (let* ((p (fxshr (fx- i 1) 1))
-             (i2 (fxshl i 1)) (p2 (fxshl p 1))
-             (di (f64-vec-ref rvec i2))
-             (dp (f64-vec-ref rvec p2)))
-        (if (or (f64< dp di)
-                (and (f64= dp di)
-                     (fx< (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec (fx+ p2 1))))
-                          (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec (fx+ i2 1)))))))
-          (let* ((ui (f64-vec-ref rvec (fx+ i2 1)))
-                 (up (f64-vec-ref rvec (fx+ p2 1)))
-                 ((r1 !f64-vec) (f64-vec-set (f64-vec-set rvec i2 dp) (fx+ i2 1) up))
-                 ((r2 !f64-vec) (f64-vec-set (f64-vec-set r1 p2 di) (fx+ p2 1) ui)))
-            (maxheap-sift-up view r2 p))
-          rvec))))
-
-  ;; Sift down slot `i` in single-vector result max-heap `rvec` of length `sz` (inlined `f64<` fast path).
-  (def- maxheap-sift-down ((view VectorSegView) (rvec !f64-vec) (i i64) (sz i64)) -> !f64-vec
-    (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l sz)
-        rvec
-        (let* ((r (fx+ l 1))
-               (l2 (fxshl l 1))
-               (dl (f64-vec-ref rvec l2))
-               (w (if (fx< r sz)
-                    (let* ((r2 (fxshl r 1))
-                           (dr (f64-vec-ref rvec r2)))
-                      (if (or (f64< dl dr)
-                              (and (f64= dl dr)
-                                   (fx< (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec (fx+ l2 1))))
-                                        (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec (fx+ r2 1)))))))
-                        r l))
-                    l))
-               (w2 (fxshl w 1)) (i2 (fxshl i 1))
-               (dw (f64-vec-ref rvec w2))
-               (di (f64-vec-ref rvec i2)))
-          (if (or (f64< di dw)
-                  (and (f64= di dw)
-                       (fx< (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec (fx+ i2 1))))
-                            (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec (fx+ w2 1)))))))
-            (let* ((uw (f64-vec-ref rvec (fx+ w2 1)))
-                   (ui (f64-vec-ref rvec (fx+ i2 1)))
-                   ((r1 !f64-vec) (f64-vec-set (f64-vec-set rvec i2 dw) (fx+ i2 1) uw))
-                   ((r2 !f64-vec) (f64-vec-set (f64-vec-set r1 w2 di) (fx+ w2 1) ui)))
-              (maxheap-sift-down view r2 w sz))
-            rvec)))))
+      (if (fx<= nsz 0) cand
+        (let* ((last2 (fxshl nsz 1)) (dl (f64-vec-ref cand last2)) (ul (f64-vec-ref cand (fx+ last2 1))))
+          (heap-sift-down view nil (f64-vec-set (f64-vec-set cand 0 dl) 1 ul) 0 nsz)))))
 
   ;; Insert `(dist, u)` into bounded single-vector result max-heap `rvec` of capacity `ef` (inlined `f64<`).
   (def- maxheap-insert ((view VectorSegView) (rvec !f64-vec) (rsz i64) (ef i64) (dist f64) (u i64)) -> !f64-vec
     (cond
       ((fx< rsz ef)
        (let ((s2 (fxshl rsz 1)))
-         (maxheap-sift-up view (f64-vec-set (f64-vec-set rvec s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) rsz)))
+         (heap-sift-up view t (f64-vec-set (f64-vec-set rvec s2 dist) (fx+ s2 1) (f64 (fx+ u 0))) rsz)))
       ((let ((d0 (f64-vec-ref rvec 0)))
          (or (f64< dist d0)
              (and (f64= dist d0)
                   (fx< (read-node-pk-unchecked view u) (read-node-pk-unchecked view (f64->int (f64-vec-ref rvec 1)))))))
-       (maxheap-sift-down view (f64-vec-set (f64-vec-set rvec 0 dist) 1 (f64 (fx+ u 0))) 0 rsz))
+       (heap-sift-down view t (f64-vec-set (f64-vec-set rvec 0 dist) 1 (f64 (fx+ u 0))) 0 rsz))
       (t rvec)))
 
   ;; Extract `(pk . dist)` pairs from result max-heap `rvec[0..rsz)` into a list (tail-rec).
