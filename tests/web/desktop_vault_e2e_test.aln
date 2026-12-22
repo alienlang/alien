@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/desktop_vault_e2e_test.aln -- Pure-Alien T3-Wasm AlienKey Credential Vault & Blind Agent Auth E2E suite.
 ;;; Performs static manifest, budget, gzip9, SHA-256, 0-import Wasm binary ABI, zero-HTML-sink, and FMT-COMPACT UI
-;;; checks directly in Pure Alien, and asserts all 10 live vault/crypto/race/DOM/worker checks via desktop_vault_e2e_shim.mjs (12 total).
+;;; checks directly in Pure Alien, and asserts all 10 live vault/crypto/race/DOM/worker checks via shared desktop_e2e_shim.mjs (12 total).
 ;;; Usage:
 ;;;   ALIEN_DESKTOP_DIST=<dir> build/alien-run --lib-dir lib tests/web/desktop_vault_e2e_test.aln
 
@@ -9,6 +9,8 @@
 (import sjson :as j)
 (import sh :as sh)
 (import str :as s)
+(import web_bridge :as b)
+(import desktop_vault_e2e_ops :as vops)
 (import web_test_helpers :as h)
 
 ;; True when s is exactly 6 ASCII decimal digits.
@@ -272,8 +274,7 @@
               (_ (h/chk (eq (car mdec) 'ok) "invalid desktop_manifest.json"))
               (man (cdr mdec))
               (_ (check-test-1 dist man))
-              (res (h/run-json-shim (list node-bin (sh/path-join root "tests/web/desktop_vault_e2e_shim.mjs") dist)
-                     "[\"t2\",\"t3\",\"t4\",\"t5\",\"t7\",\"t8\",\"t9\",\"t10\",\"t11\",\"t12\"]" "desktop_vault_e2e_shim")))
+              (res (b/run-ops (list node-bin) root (vops/build-vault-init dist) (vops/build-vault-ops dist) "desktop_vault_e2e")))
          (check-tests-2-to-5 res)
          (check-test-6 root)
          (check-tests-7-and-8 dist man res)

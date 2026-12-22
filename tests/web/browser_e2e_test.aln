@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import web_test_helpers :as h)
+(import browser_e2e_ops :as ops)
 
 ;; Parsed HTTP/1.1 response: status code, lowercased headers map, raw status line, and body bytes.
 (struct HttpResp (status i64) (headers (map str str)) (status-line str) (body str))
@@ -163,13 +164,12 @@
                       ((fx> (len probe-err) 0) (error probe-err))
                       (t rc))))))))))
 
-;; Invoke tests/web/browser_e2e_shim.mjs under a mandatory 45 s timeout bound and decode result vector.
-(def- run-shim ((node-bin str) (root str) (wasm-path str) (cmds-json str)) -> (vec any) (!fs-ro !exec)
+;; Invoke tests/web/desktop_e2e_shim.mjs via browser_e2e_ops under a mandatory 45 s timeout bound.
+(def- run-shim ((node-bin str) (root str) (wasm-path str) (cmds-json str)) -> (vec any) (!io !fs-ro !exec)
   (let ((to-bin (sh/which "timeout")))
     (if (null to-bin)
-      (error "timeout utility required to bound browser_e2e_shim")
-      (h/run-json-shim (list to-bin "-k" "5" "45" node-bin (sh/path-join root "tests/web/browser_e2e_shim.mjs")
-                             (sh/path-join root "lib/web/wasm_bridge.mjs") wasm-path) cmds-json "browser_e2e_shim"))))
+      (error "timeout utility required to bound browser_e2e")
+      (ops/run-browser-cmds to-bin node-bin root wasm-path cmds-json))))
 
 ;; Check 2: SSR + XSS auto-escaping + Profile A CSP + nosniff + /board SafeHtmlBuilder.
 (def- check-ssr-xss ((port i64)) -> str !io

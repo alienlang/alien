@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/touch_wasm32_aot_test.aln -- First-class Wasm32 Direct AOT parity, validation, budget,
-;;; and error-path test suite (Pure-Alien fixture compiler & assertions + thin Node/Bun shim
-;;; tests/web/touch_wasm32_aot_shim.mjs).
+;;; and error-path test suite (Pure-Alien fixture compiler & assertions + shared thin Node bridge
+;;; tests/web/desktop_e2e_shim.mjs via tests/web/touch_wasm32_aot_ops.aln).
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/web/touch_wasm32_aot_test.aln [<artifacts_dir>]
 
@@ -11,6 +11,8 @@
 (import sh :as sh)
 (import str :as s)
 (import web_test_helpers :as h)
+(import web_bridge :as b)
+(import touch_wasm32_aot_ops :as ops)
 
 ;; Verify our local protocol constants match am_web_protocol.mjs exported values.
 (def- verify-proto-consts ((proto any)) -> bool
@@ -304,7 +306,9 @@
                                                  (cat "{\"op\":\"imports\",\"path\":" (j/encode (cat live-pfx ".aot.wasm")) "}")
                                                  (pair-cmd fz-pfx 0 2 nil "fuel_zero" nil) (pair-cmd tf-pfx 0 2 nil "tail_fuel1" t))
                                            (append (wave-cmds dir waves nil) (encode-imp-cmds art-dir std-apps nil))))))
-             (root (h/run-json-shim (list node-bin "tests/web/touch_wasm32_aot_shim.mjs" art-dir) (cat "[" (string-join cmds ",") "]") "touch_wasm32_aot_shim"))
+             (cmds-dec (j/decode (cat "[" (string-join cmds ",") "]")))
+             (_ (h/chk (eq (car cmds-dec) 'ok) "cmds JSON decode"))
+             (root (b/run-steps (list node-bin) "." (ops/build-aot-steps art-dir (cdr cmds-dec)) "touch_wasm32_aot"))
              (out-vec (j/jget-vec root "out" (vec))) (core-set (jvec-to-set (j/jget-vec root "coreExports" (vec)) 0 (map))))
         (h/chk (j/jget-bool root "coreValid" nil) "alien_touch_core.wasm must validate")
         (verify-proto-consts (j/jget-map root "proto" (map)))
