@@ -42,6 +42,7 @@
  * Bounds. Every CPU spin has the group's timeout (pg->timeout_ms, 60 s for 0). On expiry the rank aborts the group
  * and fails with ERR_DIST_TIMEOUT. */
 
+#include <stddef.h>
 #include <sys/mman.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -90,15 +91,53 @@ typedef struct {
     char shm_name[64];
     uint8_t pad[RT_HR_REC - 80];
 } RtHrRec;
-_Static_assert(sizeof(RtHrRec) == RT_HR_REC, "RtHrRec wire size");
+_Static_assert(sizeof(RtHrRec) == RT_HR_REC && offsetof(RtHrRec, magic) == 0 && offsetof(RtHrRec, rank) == 4 &&
+                   offsetof(RtHrRec, ok) == 8 && offsetof(RtHrRec, phase) == 12,
+               "RtHrRec layout must match HrRecHdr in .aln");
+_Static_assert(sizeof(DistPreflight) == 32 && offsetof(DistPreflight, pg_id) == 0 &&
+                   offsetof(DistPreflight, op_code) == 4 && offsetof(DistPreflight, seq_num) == 8 &&
+                   offsetof(DistPreflight, meta1) == 16 && offsetof(DistPreflight, meta2) == 24 &&
+                   offsetof(DistPreflight, meta3) == 28,
+               "DistPreflight layout must match HrPfRec in .aln");
+
+typedef struct {
+    int64_t min_bytes, is_nccl, w, red_op, dtype, in_cuda, out_cuda, nbytes, failed_same_gen;
+} RtHrEligIn;
+_Static_assert(sizeof(RtHrEligIn) == 72 && offsetof(RtHrEligIn, failed_same_gen) == 64, "RtHrEligIn layout");
+
+typedef struct {
+    int64_t bytes, chunk, k, g0, rank, w, esz;
+} RtHrPipeIn;
+_Static_assert(sizeof(RtHrPipeIn) == 56 && offsetof(RtHrPipeIn, esz) == 48, "RtHrPipeIn layout");
+
+typedef struct {
+    int64_t g, j, off, clen, e0, e1;
+} RtHrPipeMeta;
+_Static_assert(sizeof(RtHrPipeMeta) == 48 && offsetof(RtHrPipeMeta, e1) == 40, "RtHrPipeMeta layout");
+
+#ifndef ALIEN_ML_HAVE_W3C_LEAVES
+#error "rt_dist_hostred.h requires -DALIEN_ML_HAVE_W3C_LEAVES + rt_dist_hostred_8gpu_leaves.o"
+#endif
+extern int64_t hr_as_parse_u64_bound(const uint8_t *s, int64_t n, int64_t lo, int64_t hi, uint8_t *out, int64_t on);
+extern int64_t hr_as_parse_i64_bound(const uint8_t *s, int64_t n, int64_t lo, int64_t hi, uint8_t *out, int64_t on);
+extern int64_t hr_as_cfg_bytes(int64_t sym_ok, int64_t id, int64_t req_gen, int64_t close_gen, int64_t req_bytes,
+                               int64_t env_bytes);
+extern int64_t hr_as_chunk(int64_t bytes);
+extern int64_t hr_as_offset(int64_t kind, int64_t a, int64_t b);
+extern int64_t hr_as_eligible(const uint8_t *in, int64_t in_n);
+extern int64_t hr_as_parse_cpulist(const uint8_t *buf, int64_t bn, uint8_t *mask, int64_t mn, int64_t max_cpus);
+extern int64_t hr_as_all_ok(const uint8_t *recs, int64_t rn, int64_t w, int64_t phase);
+extern int64_t hr_as_shm_name_ok(const uint8_t *name, int64_t nn);
+extern int64_t hr_as_part(int64_t e0, int64_t e1, int64_t n_help, int64_t p, uint8_t *out, int64_t on);
+extern int64_t hr_as_pipe_chunk(const uint8_t *in, int64_t in_n, uint8_t *out, int64_t on);
+extern int64_t hr_as_pf_match(const uint8_t *a, int64_t an, const uint8_t *b, int64_t bn);
+extern int64_t hr_as_thread_want(const uint8_t *env, int64_t en, int64_t w, int64_t nproc);
 
 static RtHrChan g_hr[RT_MAX_DIST_GROUPS];
-/* Per-group threshold override (DIST_HOSTRED pg bytes|-1): valid while g_hr_req_gen[pg] == close_gen + 1. */
 static int64_t g_hr_req_bytes[RT_MAX_DIST_GROUPS];
 static uint64_t g_hr_req_gen[RT_MAX_DIST_GROUPS];
 static struct {
-    bool tried;
-    bool sym_ok;
+    bool tried, sym_ok;
     RtState *st;
     uint32_t env_bytes;
     CUresult (*wait64)(CUstream, CUdeviceptr, uint64_t, unsigned int);
@@ -111,11 +150,14 @@ static void rt_hr_resolve(RtState *st) {
     if (g_hrg.tried || !st || !st->is_cuda || !st->cu.loaded) return;
     g_hrg.tried = true;
     g_hrg.st = st;
-    rt_os_resolve(st); /* the host-registration entry points */
+    rt_os_resolve(st);
     const char *v = getenv("ALIEN_ML_DIST_HOSTRED_BYTES");
-    char *end = NULL;
-    unsigned long long b = v && *v ? strtoull(v, &end, 10) : 0ull;
-    g_hrg.env_bytes = (end && *end == 0 && b <= (1ull << 31)) ? (uint32_t)b : 0u;
+    int64_t pb = 0;
+    g_hrg.env_bytes =
+        (v && *v &&
+         hr_as_parse_u64_bound((const uint8_t *)v, (int64_t)strlen(v), 0, (int64_t)(1ull << 31), (uint8_t *)&pb, 8))
+            ? (uint32_t)pb
+            : 0u;
     if (st->cu.is_mock || !st->cu.dl_handle) { g_hrg.env_bytes = 0; return; }
     void *s = dlsym(st->cu.dl_handle, "cuStreamWaitValue64_v2");
     if (!s) s = dlsym(st->cu.dl_handle, "cuStreamWaitValue64");
@@ -131,45 +173,45 @@ static void rt_hr_resolve(RtState *st) {
 /* Effective minimum bytes for pg (per-group DIST_HOSTRED override if active, else env). */
 static uint32_t rt_hr_cfg_bytes(RtState *st, const RtDistGroup *pg) {
     rt_hr_resolve(st);
-    if (!g_hrg.sym_ok || !pg) return 0u;
+    if (!pg) return 0u;
     int id = pg->pg_id;
-    if (id >= 0 && id < RT_MAX_DIST_GROUPS && g_hr_req_gen[id] == g_dist_close_gen[id] + 1u && g_hr_req_bytes[id] >= 0) {
-        return g_hr_req_bytes[id] > (int64_t)(1u << 31) ? (1u << 31) : (uint32_t)g_hr_req_bytes[id];
-    }
-    return g_hrg.env_bytes;
+    int64_t rg = (id >= 0 && id < RT_MAX_DIST_GROUPS) ? (int64_t)g_hr_req_gen[id] : 0;
+    int64_t cg = (id >= 0 && id < RT_MAX_DIST_GROUPS) ? (int64_t)g_dist_close_gen[id] : 0;
+    int64_t rb = (id >= 0 && id < RT_MAX_DIST_GROUPS) ? g_hr_req_bytes[id] : -1;
+    return (uint32_t)hr_as_cfg_bytes(g_hrg.sym_ok ? 1 : 0, id, rg, cg, rb, (int64_t)g_hrg.env_bytes);
 }
 
 /* Chunk bytes of an S-byte message: S / 4 for <= 2 MiB (cuts DMA launch/barrier overhead on B=32/S=128),
  * S / 8 above 2 MiB, rounded up to 64 KiB and clamped to [64 KiB, 1 MiB]. */
 static size_t rt_hr_chunk(size_t bytes) {
-    size_t div = bytes <= (2u << 20) ? 4u : 8u;
-    size_t min_ch = bytes > (2u << 20) ? (128u << 10) : RT_HR_MIN_CHUNK;
-    size_t c = ((bytes / div) + RT_HR_MIN_CHUNK - 1u) & ~(size_t)(RT_HR_MIN_CHUNK - 1u);
-    if (c < min_ch) c = min_ch;
-    if (c > RT_HR_MAX_CHUNK) c = RT_HR_MAX_CHUNK;
-    return c;
+    return (size_t)hr_as_chunk((int64_t)bytes);
 }
-
 /* Counter q of rank r (0 up, 1 red, 2 dn, 3 go_up, 4 go_dn). */
-static size_t rt_hr_ctr_off(int r, int q) { return (size_t)r * 64u + (size_t)q * 8u; }
+static size_t rt_hr_ctr_off(int r, int q) {
+    return (size_t)hr_as_offset(0, r, q);
+}
 static volatile uint64_t *rt_hr_ctr(RtHrChan *c, int r, int q) { return (volatile uint64_t *)(c->map + rt_hr_ctr_off(r, q)); }
 static size_t rt_hr_slot_off(const RtHrChan *c, int r, uint64_t j) {
     (void)c;
-    return RT_HR_CTL + ((size_t)r * RT_HR_DEPTH + (size_t)j) * RT_HR_MAX_CHUNK;
+    return (size_t)hr_as_offset(1, r, (int64_t)j);
 }
 static size_t rt_hr_out_off(const RtHrChan *c, uint64_t j) {
-    return RT_HR_CTL + ((size_t)c->W * RT_HR_DEPTH + (size_t)j) * RT_HR_MAX_CHUNK;
+    return (size_t)hr_as_offset(2, c->W, (int64_t)j);
 }
 
 /* True iff an eager all-reduce of these agreed parameters takes the host-reduced path on this group. */
 static bool rt_hr_eligible(RtState *st, const RtDistGroup *pg, const RtSlot *in, const RtSlot *out, int red_op) {
-    uint32_t min_bytes = rt_hr_cfg_bytes(st, pg);
-    if (min_bytes == 0 || !pg->is_nccl || pg->world_size < 2 || pg->world_size > 8 || (red_op != 0 && red_op != 1))
-        return false;
-    if (in->dtype != DT_BF16 && in->dtype != DT_F32) return false;
-    if (!in->is_cuda || !out->is_cuda || in->nbytes < min_bytes || (in->nbytes & 15u) != 0) return false;
     const RtHrChan *c = &g_hr[pg->pg_id];
-    return !(c->state == RT_HR_FAILED && c->gen == g_dist_close_gen[pg->pg_id]);
+    RtHrEligIn q = {(int64_t)rt_hr_cfg_bytes(st, pg),
+                    pg->is_nccl ? 1 : 0,
+                    pg->world_size,
+                    red_op,
+                    (int64_t)in->dtype,
+                    in->is_cuda ? 1 : 0,
+                    out->is_cuda ? 1 : 0,
+                    (int64_t)in->nbytes,
+                    (c->state == RT_HR_FAILED && c->gen == g_dist_close_gen[pg->pg_id]) ? 1 : 0};
+    return hr_as_eligible((const uint8_t *)&q, (int64_t)sizeof(q)) != 0;
 }
 
 /* Releases a channel's mapping, registration, stream and events (its streams are idle). */
@@ -275,24 +317,14 @@ static void rt_hr_numa_place(void *p, size_t len, int node) {
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = 0;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (char *q = buf; *q;) {
-        char *end = NULL;
-        long a = strtol(q, &end, 10), b = a;
-        if (end == q || a < 0) break;
-        if (*end == '-') {
-            char *end2 = NULL;
-            b = strtol(end + 1, &end2, 10);
-            if (end2 == end + 1 || b < a) break;
-            end = end2;
+    uint8_t cmask[(CPU_SETSIZE + 7) / 8];
+    int64_t nbits = hr_as_parse_cpulist((const uint8_t *)buf, (int64_t)n, cmask, (int64_t)sizeof(cmask), CPU_SETSIZE);
+    if (nbits > 0) {
+        cpu_set_t set, cur;
+        CPU_ZERO(&set);
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if ((cmask[c >> 3] >> (c & 7)) & 1u) CPU_SET(c, &set);
         }
-        for (long c = a; c <= b && c < CPU_SETSIZE; ++c) CPU_SET((int)c, &set);
-        q = *end == ',' ? end + 1 : end;
-        if (*q == '\n') break;
-    }
-    if (CPU_COUNT(&set) > 0) {
-        cpu_set_t cur;
         CPU_ZERO(&cur);
         if (sched_getaffinity(0, sizeof(cur), &cur) == 0 && CPU_COUNT(&cur) > 0) {
             cpu_set_t inter;
@@ -326,13 +358,20 @@ static bool rt_hr_allgather(RtState *st, RtDistGroup *pg, RtHrChan *c, const RtH
 
 /* True iff every gathered record of `phase` reports ok. */
 static bool rt_hr_all_ok(const RtHrChan *c, int W, uint32_t phase) {
-    const RtHrRec *all = (const RtHrRec *)((const uint8_t *)c->stage + RT_HR_REC * (size_t)(W + 1));
-    for (int j = 0; j < W; ++j)
-        if (all[j].magic != RT_HR_MAGIC || all[j].rank != j || all[j].phase != phase || !all[j].ok) return false;
-    return true;
+    const uint8_t *all = (const uint8_t *)c->stage + RT_HR_REC * (size_t)(W + 1);
+    return hr_as_all_ok(all, (int64_t)((size_t)W * RT_HR_REC), W, (int64_t)phase) != 0;
 }
 
 static void rt_hr_pool_start(int W, long avail_cpus); /* below */
+
+/* Marks c FAILED after tearing down resources while preserving gen and owner. */
+static void rt_hr_fail_chan(RtState *st, RtHrChan *c) {
+    uint64_t gen = c->gen;
+    rt_hr_free(st, c);
+    c->state = RT_HR_FAILED;
+    c->gen = gen;
+    c->st = st;
+}
 
 /* Collective channel setup (first eligible collective, after the agreed schedule exchange). Returns false only when
  * an exchange failed (the communicator is aborted); a local failure marks the channel FAILED on every rank. */
@@ -343,21 +382,16 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     c->rank = pg->rank;
     c->gen = g_dist_close_gen[pg->pg_id];
     c->state = RT_HR_FAILED;
-    c->bytes = RT_HR_CTL + ((size_t)c->W + 1u) * RT_HR_DEPTH * RT_HR_MAX_CHUNK;
+    c->bytes = (size_t)hr_as_offset(3, c->W, 0);
     size_t W = (size_t)c->W;
     bool ok = st->cu.cuMemAlloc_v2(&c->scratch, RT_HR_REC * (W + 1)) == CUDA_SUCCESS &&
               g_osg.cuMemHostAlloc(&c->stage, 2u * RT_HR_REC * (W + 1), 0u) == CUDA_SUCCESS;
     if (!ok) {
-        /* Without the exchange buffers this rank cannot join: abort like a failed exchange (peers time out loudly). */
         rt_nccl_abort_comm(pg);
         rt_dist_abort_group(pg);
         strcpy(errcode, "ERR_OOM");
         snprintf(errbuf, errsz, "host-reduce channel setup buffers");
-        uint64_t gen = c->gen;
-        rt_hr_free(st, c);
-        c->state = RT_HR_FAILED;
-        c->gen = gen;
-        c->st = st;
+        rt_hr_fail_chan(st, c);
         return false;
     }
     RtHrRec rec;
@@ -373,10 +407,7 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
         bool ok0 = false;
         if (fd >= 0) {
             c->linked = true;
-            /* Size segment and pre-allocate the 4 KiB control page; each rank backs its own NUMA-local ranges below. */
-            if (ftruncate(fd, (off_t)c->bytes) == 0 && rt_posix_fallocate(fd, 0, (off_t)RT_HR_CTL) == 0) {
-                ok0 = true;
-            }
+            if (ftruncate(fd, (off_t)c->bytes) == 0 && rt_posix_fallocate(fd, 0, (off_t)RT_HR_CTL) == 0) ok0 = true;
             close(fd);
             if (!ok0) {
                 shm_unlink(c->shm_name);
@@ -389,16 +420,11 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
         rec.ok = 1;
     }
     if (!rt_hr_allgather(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        uint64_t gen = c->gen;
-        rt_hr_free(st, c);
-        c->state = RT_HR_FAILED;
-        c->gen = gen;
-        c->st = st;
+        rt_hr_fail_chan(st, c);
         return false;
     }
     const RtHrRec *all = (const RtHrRec *)((const uint8_t *)c->stage + RT_HR_REC * (W + 1));
-    bool ok1 = rt_hr_all_ok(c, c->W, 1);
-    bool falloc_ok = false;
+    bool ok1 = rt_hr_all_ok(c, c->W, 1), falloc_ok = false;
     int node = rt_hr_numa_node(st);
     long avail_cpus = rt_hr_capture_avail_cpus();
     if (ok1) {
@@ -408,34 +434,27 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
 #ifdef O_NOFOLLOW
         sflags |= O_NOFOLLOW;
 #endif
-        int fd = (strncmp(name, "/alien-hr-", 10) == 0 && name[10] != '\0' && strchr(name + 1, '/') == NULL)
-                     ? shm_open(name, sflags, 0600)
-                     : -1;
+        int fd = hr_as_shm_name_ok((const uint8_t *)name, (int64_t)strlen(name)) ? shm_open(name, sflags, 0600) : -1;
         if (fd >= 0) {
             struct stat sb;
             if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == geteuid() &&
                 (sb.st_mode & 0077) == 0 && sb.st_size >= 0 && (size_t)sb.st_size == c->bytes) {
-                /* Pin thread + MPOL_BIND before per-rank posix_fallocate so tmpfs pages land on this GPU's NUMA node
-                 * AND any small /dev/shm returns ENOSPC cleanly before mmap/memset (zero SIGBUS). */
                 rt_hr_numa_place(NULL, 0, node);
                 rt_hr_numa_mempolicy(node);
                 bool aok = rt_posix_fallocate(fd, (off_t)rt_hr_slot_off(c, c->rank, 0),
                                               (off_t)((size_t)RT_HR_DEPTH * RT_HR_MAX_CHUNK)) == 0;
-                size_t osh = (RT_HR_MAX_CHUNK / (size_t)c->W) & ~(size_t)4095u;
-                size_t ooff = (size_t)c->rank * osh;
-                size_t olen = (c->rank + 1 == c->W) ? (RT_HR_MAX_CHUNK - ooff) : osh;
-                for (unsigned j = 0; aok && j < RT_HR_DEPTH; ++j) {
+                size_t ooff = (size_t)hr_as_offset(5, c->W, c->rank);
+                size_t olen = (size_t)hr_as_offset(6, c->W, c->rank);
+                for (unsigned j = 0; aok && j < RT_HR_DEPTH; ++j)
                     aok = rt_posix_fallocate(fd, (off_t)(rt_hr_out_off(c, j) + ooff), (off_t)olen) == 0;
-                }
                 rt_hr_numa_mempolicy(-1);
                 if (aok) {
                     void *m = mmap(NULL, c->bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                     if (m != MAP_FAILED) {
                         c->map = (uint8_t *)m;
                         memset(c->map + rt_hr_slot_off(c, c->rank, 0), 0, (size_t)RT_HR_DEPTH * RT_HR_MAX_CHUNK);
-                        for (unsigned j = 0; j < RT_HR_DEPTH; ++j) {
+                        for (unsigned j = 0; j < RT_HR_DEPTH; ++j)
                             memset(c->map + rt_hr_out_off(c, j) + ooff, 0, olen);
-                        }
                         if (pg->rank == 0) memset(c->map, 0, RT_HR_CTL);
                         falloc_ok = true;
                     }
@@ -447,28 +466,19 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     rec.phase = 2;
     rec.ok = ok1 && falloc_ok && c->map != NULL;
     if (!rt_hr_allgather(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        uint64_t gen = c->gen;
-        rt_hr_free(st, c);
-        c->state = RT_HR_FAILED;
-        c->gen = gen;
-        c->st = st;
+        rt_hr_fail_chan(st, c);
         return false;
     }
-    bool ok2 = rt_hr_all_ok(c, c->W, 2);
-    bool lok = ok2 && g_osg.cuMemHostRegister(c->map, c->bytes, 0x1u | 0x2u) == CUDA_SUCCESS;
+    bool lok = rt_hr_all_ok(c, c->W, 2) && g_osg.cuMemHostRegister(c->map, c->bytes, 0x1u | 0x2u) == CUDA_SUCCESS;
     c->reg = lok;
     lok = lok && g_osg.cuMemHostGetDevicePointer(&c->dev, c->map, 0) == CUDA_SUCCESS &&
-          st->cu.cuStreamCreate(&c->dn, 0x1u /* NON_BLOCKING */) == CUDA_SUCCESS &&
-          st->cu.cuEventCreate(&c->ev_in, 0x2u /* DISABLE_TIMING */) == CUDA_SUCCESS &&
+          st->cu.cuStreamCreate(&c->dn, 0x1u) == CUDA_SUCCESS &&
+          st->cu.cuEventCreate(&c->ev_in, 0x2u) == CUDA_SUCCESS &&
           st->cu.cuEventCreate(&c->ev_out, 0x2u) == CUDA_SUCCESS;
     rec.phase = 3;
     rec.ok = lok;
     if (!rt_hr_allgather(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        uint64_t gen = c->gen;
-        rt_hr_free(st, c);
-        c->state = RT_HR_FAILED;
-        c->gen = gen;
-        c->st = st;
+        rt_hr_fail_chan(st, c);
         return false;
     }
     if (c->linked) {
@@ -476,18 +486,14 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
         c->linked = false;
     }
     if (!rt_hr_all_ok(c, c->W, 3)) {
-        uint64_t gen = c->gen;
-        rt_hr_free(st, c);
-        c->state = RT_HR_FAILED;
-        c->gen = gen;
-        c->st = st;
+        rt_hr_fail_chan(st, c);
         return true;
     }
     c->gseq = 0;
     c->cseq = 0;
     for (unsigned j = 0; j < RT_HR_DEPTH; ++j) c->slot_last[j] = c->pend_prev[j] = UINT64_MAX;
     c->state = RT_HR_READY;
-    rt_hr_pool_start(c->W, avail_cpus); /* after rt_hr_numa_place: the helpers inherit the GPU-local CPU mask */
+    rt_hr_pool_start(c->W, avail_cpus);
     return true;
 }
 
@@ -622,14 +628,10 @@ static struct {
 
 /* Part p of the current job's [e0, e1) split into n + 1 parts on 64-element boundaries. */
 static void rt_hr_part(int p, size_t *a, size_t *b) {
-    size_t total = g_hrp.e1 - g_hrp.e0, parts = (size_t)g_hrp.n + 1u;
-    size_t lo = total * (size_t)p / parts, hi = total * (size_t)(p + 1) / parts;
-    lo = p == 0 ? 0 : (lo + 63u) & ~(size_t)63u;
-    hi = (size_t)p + 1u == parts ? total : (hi + 63u) & ~(size_t)63u;
-    if (lo > total) lo = total;
-    if (hi > total) hi = total;
-    *a = g_hrp.e0 + lo;
-    *b = g_hrp.e0 + (hi > lo ? hi : lo);
+    uint64_t ab[2] = {g_hrp.e0, g_hrp.e0};
+    (void)hr_as_part((int64_t)g_hrp.e0, (int64_t)g_hrp.e1, g_hrp.n, p, (uint8_t *)ab, 16);
+    *a = (size_t)ab[0];
+    *b = (size_t)ab[1];
 }
 
 /* Helper thread body: one part per job generation with short idle spin window before sleeping. */
@@ -688,24 +690,8 @@ static void rt_hr_pool_start(int W, long avail_cpus) {
     atomic_store_explicit(&g_hrp.gen, 0, memory_order_relaxed);
     atomic_store_explicit(&g_hrp.done, 0, memory_order_relaxed);
     const char *v = getenv("ALIEN_ML_DIST_HOSTRED_THREADS");
-    int def_want = 7;
     long nproc = avail_cpus > 0 ? avail_cpus : sysconf(_SC_NPROCESSORS_ONLN);
-    if (nproc > 0 && W > 0) {
-        long per_rank = nproc / (long)W - 1;
-        if (per_rank < 1) per_rank = 1;
-        if (per_rank > 7) per_rank = 7;
-        def_want = (int)per_rank;
-    }
-    int want = def_want;
-    if (v && *v) {
-        char *end = NULL;
-        long pv = strtol(v, &end, 10);
-        if (end != v && *end == '\0') {
-            if (pv < 0) want = 0;
-            else if (pv > RT_HR_MAX_THREADS) want = RT_HR_MAX_THREADS;
-            else want = (int)pv;
-        }
-    }
+    int want = (int)hr_as_thread_want((const uint8_t *)(v ? v : ""), v ? (int64_t)strlen(v) : 0, W, (int64_t)nproc);
     for (int i = 0; i < want; ++i) {
         if (pthread_create(&g_hrp.tid[i], NULL, rt_hr_worker, (void *)(intptr_t)i) != 0) break;
         g_hrp.n = i + 1;
@@ -777,8 +763,9 @@ static void rt_hr_par_reduce(RtHrChan *c, uint64_t j, bool bf16, float scale, si
 /* Spins until counter q of every rank is >= v (acquire), bounded by deadline_ns. */
 static bool rt_hr_wait_all(RtHrChan *c, int q, uint64_t v, uint64_t deadline_ns) {
     for (int r = 0; r < c->W; ++r) {
+        const volatile uint64_t *ctr = rt_hr_ctr(c, r, q);
         unsigned spin = 0;
-        while (__atomic_load_n(rt_hr_ctr(c, r, q), __ATOMIC_ACQUIRE) < v) {
+        while (__atomic_load_n(ctr, __ATOMIC_ACQUIRE) < v) {
             if ((++spin & 1023u) == 0) {
                 if ((uint64_t)rt_fx_now_ns() > deadline_ns) return false;
                 if ((spin & 0xfffffu) == 0) sched_yield();
@@ -822,29 +809,36 @@ static bool rt_hr_run_pipe(RtState *st, RtHrChan *c, CUdeviceptr src, CUdevicept
                            size_t esz, size_t bytes, size_t chunk, uint64_t g0, uint64_t n, uint64_t deadline_ns,
                            char *errcode, char *errbuf, size_t errsz) {
     uint64_t init_n = n < RT_HR_DEPTH ? n : RT_HR_DEPTH;
+    RtHrPipeIn pin = {(int64_t)bytes, (int64_t)chunk, 0, (int64_t)g0, c->rank, c->W, (int64_t)esz};
+    RtHrPipeMeta pm = {0};
     for (uint64_t k = 0; k < init_n; ++k) {
-        uint64_t g = g0 + k, j = g % RT_HR_DEPTH;
-        size_t off = (size_t)k * chunk, len = bytes - off < chunk ? bytes - off : chunk;
-        c->pend_prev[j] = c->slot_last[j];
-        c->slot_last[j] = g;
-        if (!rt_hr_enqueue_up_chunk(st, c, src, off, len, g, j)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce initial D2H enqueue failed");
+        pin.k = (int64_t)k;
+        (void)hr_as_pipe_chunk((const uint8_t *)&pin, (int64_t)sizeof(pin), (uint8_t *)&pm, (int64_t)sizeof(pm));
+        c->pend_prev[pm.j] = c->slot_last[pm.j];
+        c->slot_last[pm.j] = (uint64_t)pm.g;
+        if (!rt_hr_enqueue_up_chunk(st, c, src, (size_t)pm.off, (size_t)pm.clen, (uint64_t)pm.g, (uint64_t)pm.j))
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce initial D2H enqueue failed");
     }
     for (uint64_t k = 0; k < n; ++k) {
-        uint64_t g = g0 + k, j = g % RT_HR_DEPTH, prev = c->pend_prev[j];
-        size_t off = (size_t)k * chunk, len = bytes - off < chunk ? bytes - off : chunk, units = len / 16u;
+        pin.k = (int64_t)k;
+        (void)hr_as_pipe_chunk((const uint8_t *)&pin, (int64_t)sizeof(pin), (uint8_t *)&pm, (int64_t)sizeof(pm));
+        uint64_t g = (uint64_t)pm.g, j = (uint64_t)pm.j, prev = c->pend_prev[j];
         if (!rt_hr_wait_all(c, 0, g + 1, deadline_ns)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "host-reduce D2H wait timed out on chunk %" PRIu64, k);
         if (prev != UINT64_MAX && !rt_hr_wait_all(c, 2, prev + 1, deadline_ns)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "host-reduce output-slot wait timed out on chunk %" PRIu64, k);
-        size_t u0 = units * (size_t)c->rank / (size_t)c->W, u1 = units * (size_t)(c->rank + 1) / (size_t)c->W;
-        rt_hr_par_reduce(c, j, bf16, scale, u0 * 16u / esz, u1 * 16u / esz);
+        rt_hr_par_reduce(c, j, bf16, scale, (size_t)pm.e0, (size_t)pm.e1);
         rt_hr_set(c, 1, g + 1);
         if (!rt_hr_wait_all(c, 1, g + 1, deadline_ns)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "host-reduce peer-reduce wait timed out on chunk %" PRIu64, k);
-        if (!rt_hr_enqueue_dn_chunk(st, c, dst, off, len, g, j)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce H2D enqueue failed on chunk %" PRIu64, k);
+        if (!rt_hr_enqueue_dn_chunk(st, c, dst, (size_t)pm.off, (size_t)pm.clen, g, j))
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce H2D enqueue failed on chunk %" PRIu64,
+                                k);
         if (k + RT_HR_DEPTH < n) {
-            uint64_t kn = k + RT_HR_DEPTH, gn = g0 + kn;
-            size_t noff = (size_t)kn * chunk, nlen = bytes - noff < chunk ? bytes - noff : chunk;
+            pin.k = (int64_t)(k + RT_HR_DEPTH);
+            (void)hr_as_pipe_chunk((const uint8_t *)&pin, (int64_t)sizeof(pin), (uint8_t *)&pm, (int64_t)sizeof(pm));
             c->pend_prev[j] = c->slot_last[j];
-            c->slot_last[j] = gn;
-            if (!rt_hr_enqueue_up_chunk(st, c, src, noff, nlen, gn, j)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce next D2H enqueue failed on chunk %" PRIu64, kn);
+            c->slot_last[j] = (uint64_t)pm.g;
+            if (!rt_hr_enqueue_up_chunk(st, c, src, (size_t)pm.off, (size_t)pm.clen, (uint64_t)pm.g, j))
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA",
+                                    "host-reduce next D2H enqueue failed on chunk %" PRIu64, k + RT_HR_DEPTH);
         }
     }
     if (st->cu.cuEventRecord(c->ev_out, c->dn) != CUDA_SUCCESS ||
@@ -862,7 +856,7 @@ _Static_assert(sizeof(RtHrPfSlot) == 64, "RtHrPfSlot cache-line size");
 
 /* SHM preflight slot for ring index (cseq & 3) and rank r inside the 4 KiB control page (bytes 512..2559). */
 static RtHrPfSlot *rt_hr_pf_slot(RtHrChan *c, uint64_t cseq, int r) {
-    return (RtHrPfSlot *)(c->map + 512u + ((size_t)(cseq & 3u) * 8u + (size_t)r) * 64u);
+    return (RtHrPfSlot *)(c->map + (size_t)hr_as_offset(4, (int64_t)cseq, r));
 }
 
 /* Fast lock-free SHM schedule verification once the channel is READY (< 1 us, zero GPU sync). */
@@ -886,9 +880,7 @@ static bool rt_hr_shm_preflight(RtHrChan *c, RtDistGroup *pg, const DistPrefligh
             rt_cpu_relax();
         }
         const DistPreflight *p = &ps->pf;
-        if (p->pg_id != local->pg_id || p->seq_num != local->seq_num ||
-            p->op_code != local->op_code || p->meta1 != local->meta1 ||
-            p->meta2 != local->meta2 || p->meta3 != local->meta3) {
+        if (!hr_as_pf_match((const uint8_t *)local, (int64_t)sizeof(*local), (const uint8_t *)p, (int64_t)sizeof(*p))) {
             rt_dist_abort_group(pg);
             return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "host-reduce schedule mismatch with rank %d (op=%d vs %d, seq=%" PRId64 " vs %" PRId64 ", numel=%" PRId64 " vs %" PRId64 ")", r, local->op_code, p->op_code, local->seq_num, p->seq_num, local->meta1, p->meta1);
         }
@@ -949,9 +941,10 @@ static int rt_hr_try_dispatch(RtState *st, const char *verb, char **toks, int nt
                               char *errcode, char *errbuf, size_t errsz) {
     if (strcmp(verb, "DIST_HOSTRED") != 0) return 0;
     int id = 0;
-    char *end = NULL;
-    long long v = ntoks == 5 ? strtoll(toks[4], &end, 10) : 0;
-    if (ntoks != 5 || !rt_parse_int(toks[3], &id) || !end || *end != '\0' || v < -1 || v > (long long)(1u << 31)) {
+    int64_t v = 0;
+    if (ntoks != 5 || !rt_parse_int(toks[3], &id) ||
+        !hr_as_parse_i64_bound((const uint8_t *)toks[4], (int64_t)strlen(toks[4]), -1, (int64_t)(1ull << 31),
+                               (uint8_t *)&v, 8)) {
         strcpy(errcode, "ERR_PARSE");
         snprintf(errbuf, errsz, "DIST_HOSTRED expects pg bytes|-1");
         return -1;
