@@ -5,11 +5,9 @@
 ;;; ============================================================================
 ;;; 8. Public Compilation API (compile-fn & compile-mod)
 ;;; ============================================================================
-
 ;; Return true if GPR `r` appears as destination or source in register-copy alist `al`.
 (def- xa-be-x64-peep-al-has-copy-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t) (t (xa-be-x64-peep-al-has-copy-p r (cdr al)))))
-
 ;; Tail-recursively remove GPR `r` from copy alist `al`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
 (def- xa-be-x64-peep-al-del-copy-loop (r al peer acc)
   (if (null al) acc
@@ -23,35 +21,28 @@
              ((fx= other peer) (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer acc))
              (t (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer (cons (cons other peer) acc))))))
         (t (xa-be-x64-peep-al-del-copy-loop r (cdr al) peer (cons p acc)))))))
-
 ;; Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent), preserving transitive peer links.
 (def xa-be-x64-peep-al-del-copy (r al acc)
   (if (and (null acc) (not (xa-be-x64-peep-al-has-copy-p r al))) al (xa-be-x64-peep-al-del-copy-loop r al -1 acc)))
-
 ;; Return true if GPR `r` appears as result or input in cached `and`-mask alist `al`.
 (def- xa-be-x64-peep-al-has-and-p (r al)
   (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (car (cdr (car al))) r)) t) (t (xa-be-x64-peep-al-has-and-p r (cdr al)))))
-
 ;; Tail-recursively filter cached `and`-mask facts involving GPR `r`.
 (def- xa-be-x64-peep-al-del-and-loop (r al acc)
   (if (null al) acc
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-and-loop r (cdr al) (if (or (fx= (car p) r) (fx= (car (cdr p)) r)) acc (cons p acc))))))
-
 ;; Remove all cached `and`-mask facts involving GPR `r` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-and (r al acc)
   (if (and (null acc) (not (xa-be-x64-peep-al-has-and-p r al))) al (xa-be-x64-peep-al-del-and-loop r al acc)))
-
 ;; Return true if any stack-slot cache entry currently maps to GPR `r`.
 (def- xa-be-x64-peep-al-has-slot-reg-p (r al)
   (cond ((null al) nil) ((fx= (cdr (car al)) r) t) (t (xa-be-x64-peep-al-has-slot-reg-p r (cdr al)))))
-
 ;; Tail-recursively filter stack-slot cache entries whose cached value resides in GPR `r`.
 (def- xa-be-x64-peep-al-del-slot-reg-loop (r al acc)
   (if (null al) acc
     (let ((p (car al)))
       (xa-be-x64-peep-al-del-slot-reg-loop r (cdr al) (if (fx= (cdr p) r) acc (cons p acc))))))
-
 ;; Find another live GPR aliased to `r` in copy alist `cm`, or -1.
 (def- xa-be-x64-peep-copy-peer (r cm)
   (cond
@@ -59,7 +50,6 @@
     ((fx= (car (car cm)) r) (cdr (car cm)))
     ((fx= (cdr (car cm)) r) (car (car cm)))
     (t (xa-be-x64-peep-copy-peer r (cdr cm)))))
-
 ;; Rewrite stack-slot entries cached in `r` to peer GPR `p`.
 (def- xa-be-x64-peep-al-xfer-slot-loop (r p al acc)
   (if (null al)
@@ -2242,6 +2232,7 @@
          (if (not (null m)) m (xa-be-x64-pp-try-lea-add-jcc ins r1 lt-m no-mv-ret-p))))
       ((11 12) (xa-be-x64-pp-try-add-copy-jcc ins r1 lt-m no-mv-ret-p))
       (34 (xa-be-x64-pp-try-shl-add ins r1 lt-m no-mv-ret-p))
+      (148 (xa-be-x64-try-leasib-st ins r1 lt-m no-mv-ret-p))
       (187 (if (and (pairp r1) (equal (car r1) (list 56 (nth 1 ins) (nth 1 ins)))) (cons (list (cons 247 (cdr ins))) (cdr r1)) nil))
       ((58 67 385 386) (xa-be-x64-pp-try-sh-bt-jcc ins op r1 lt-m no-mv-ret-p))
       ((23 25 26 27 31 35) (xa-be-x64-pp-try-r2-extra ins op r1 lt-m no-mv-ret-p))
@@ -2414,6 +2405,11 @@
                    (and (fx= r 0) (fx>= (len (nth 1 ins)) 4) (string-eq-at (nth 1 ins) 0 "xfn_"))))
           (if (null wl) t (xa-be-x64-pp-r2-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1))))
          ((or (fx= op 5) (fx= op 6) (fx= op 9)) nil)
+         ((or (fx= op 384) (fx= op 385) (fx= op 386) (fx= op 392))
+          (cond ((or (fx= (nth 2 ins) r) (fx= (nth 3 ins) r)) nil)
+                ((fx= (nth 1 ins) r)
+                 (if (null wl) t (xa-be-x64-pp-r2-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1))))
+                (t (xa-be-x64-pp-r2-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1)))))
          (t (let ((m (xa-be-x64-ccw-ins-gpr-mask ins)))
               (if (and (fx>= m 0) (fx= (fxand m (fxshl 1 r)) 0))
                 (xa-be-x64-pp-r2-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1)) nil))))))))
@@ -2925,8 +2921,10 @@
                         ir-hb
                         (xa-be-x64-pp-hoist-cmov-consts ir-hb no-mv-ret-p)))
                (sc-hc (if (eq ir-hc ir-hb) sc-hb nil))
-               (ir-bt (xa-be-x64-pp-hoist-bt-mask-cached ir-hc no-mv-ret-p hb-lbl-ok-p sc-hc (if (eq ir-hc ir-mid) bk-mid nil))))
-          (xa-be-x64-pp-ro-spill-r10-cached ir-bt no-mv-ret-p (if (eq ir-bt ir-mid) sc-mid nil)))))))
+               (ir-bt (xa-be-x64-pp-hoist-bt-mask-cached ir-hc no-mv-ret-p hb-lbl-ok-p sc-hc (if (eq ir-hc ir-mid) bk-mid nil)))
+               (ir-ro (xa-be-x64-pp-ro-spill-r10-cached ir-bt no-mv-ret-p (if (eq ir-bt ir-mid) sc-mid nil))))
+          (if (and (eq hb-lbl-ok-p 'o2) (not has-vol-p))
+            (xa-be-x64-csh-post-pass ir-ro) ir-ro))))))
 
 ;; Backwards-compatible wrapper for `xa-be-x64-pp-r2-pass-ex5` with `has-vol-p = nil`.
 (def xa-be-x64-pp-r2-pass-ex4 (ir no-mv-ret-p unref-ok-p hb-lbl-ok-p)
