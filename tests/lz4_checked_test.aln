@@ -1,0 +1,521 @@
+;;; tests/lz4_checked_test.aln -- Official LZ4 Frame Format v1.6.4 + Skippable Frames
+;;; + xxHash32 + Compressed/Uncompressed Block Chain Anti-CVE Checked Codec Test Suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Covers:
+;;;   - xxHash32 exact parity with `lib/lz4.aln` across empty/short/16B-stripe/large spans
+;;;   - `0..9`-slot dirty `777` `meta` clearing & 10-slot error clearing
+;;;   - EVERY error code `-1..-12` and boundary accepts
+;;;   - `0xAA`-filled (`170`) non-zero-`wp` encoder canary & multi-block (> 64 KiB) encoding
+;;;   - Real bidirectional `lib/lz4.aln` + `lib/lz4_encode.aln` interop
+;;;   - Steady-state zero-alloc reuse (`gc-probe-0` vs `gc-probe-10k`)
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import lz4 :as lz)
+(import lz4_encode :as enc)
+(import lz4_checked :as lc)
+
+;; Copy byte string `s` into `!u8-vec` starting at index `i`.
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+;; Convert byte string `s` into a `u8-vec`.
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Copy `src[soff..soff+n)` into `dst[doff..doff+n)`.
+(def- copy-bytes ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Extract `buf[off..off+n)` as a `str` for `lib/lz4.aln` interop.
+(def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
+  (if (fx<= n 0) "" (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n)))
+
+;; Compare two `u8-vec`s byte-for-byte over `[i..n)`.
+(def- u8-eq-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+;; True iff `a` and `b` have identical length and bytes.
+(def- u8-eq? ((a &u8-vec) (b &u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+;; Build deterministic `n`-byte binary pattern `(i * 37 + 13) & 255`.
+(def- mk-pattern-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (mk-pattern-loop (u8-vec-set out i (fxand (fx+ (fx* i 37) 13) 255)) (fx+ i 1) n)))
+
+(def- mk-pattern ((n i64)) -> u8-vec
+  (mk-pattern-loop (u8-vec-make n 0) 0 n))
+
+;; Build compressible repetitive pattern (`(i & 15) + 65`) of length `n`.
+(def- mk-rep-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (mk-rep-loop (u8-vec-set out i (fx+ (fxand i 15) 65)) (fx+ i 1) n)))
+
+(def- mk-rep ((n i64)) -> u8-vec
+  (mk-rep-loop (u8-vec-make n 0) 0 n))
+
+(def- get-le32 ((b &u8-vec) (p i64)) -> i64
+  (fx+ (fx+ (u8-vec-ref b p) (fxshl (u8-vec-ref b (fx+ p 1)) 8))
+       (fx+ (fxshl (u8-vec-ref b (fx+ p 2)) 16) (fxshl (u8-vec-ref b (fx+ p 3)) 24))))
+
+;; Write LE u16/u32 into `!u8-vec`.
+(def- set-le16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set out p (fxand v 255)) (fx+ p 1) (fxand (fxshr v 8) 255)))
+
+(def- set-le32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set out p (fxand v 255))
+        (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Verify every slot `i..n` of `m` equals `val`.
+(def- all-i64-eq? ((m &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref m i) val)) nil)
+    (t (all-i64-eq? m (fx+ i 1) n val))))
+
+;; Stamp xxHash32 Header Checksum over `b[4..4+hdesc)` into `hc-pos` without PWF fallback.
+(def- stamp-hc ((b &u8-vec) (hc-pos i64) (hdesc i64)) -> !u8-vec
+  (let* ((hc (fxand (fxshr (lc/lz4-xxh32 b 4 hdesc) 8) 255))
+         (n (u8-vec-len b)))
+    (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 b 0 0 n) hc-pos hc)))
+
+;; Build an official LZ4 Frame v1.6.4 wrapping one block payload `blk` (compressed or uncompressed)
+;; with configurable `flg`, `bd`, optional `csize`, optional `dictid`, optional `bcksum`, optional `ccksum`.
+(def- mk-frame-1blk ((flg i64) (bd i64) (csize i64) (dictid i64)
+                     (blk &u8-vec) (uncomp bool) (ccksum i64)) -> u8-vec
+  (let* ((has-cs (not (fx= (fxand flg 8) 0)))
+         (has-dict (not (fx= (fxand flg 1) 0)))
+         (has-bck (not (fx= (fxand flg 16) 0)))
+         (has-cck (not (fx= (fxand flg 4) 0)))
+         (blen (u8-vec-len blk))
+         (hdr-desc-len (fx+ 2 (fx+ (if has-cs 8 0) (if has-dict 4 0))))
+         (hc-pos (fx+ 4 hdr-desc-len))
+         (blk-pos (fx+ hc-pos 1))
+         (bck-pos (fx+ (fx+ blk-pos 4) blen))
+         (endm-pos (fx+ bck-pos (if has-bck 4 0)))
+         (tot (fx+ (fx+ endm-pos 4) (if has-cck 4 0)))
+         ((b0 !u8-vec) (set-le32 (u8-vec-make tot 0) 0 407708164))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set b0 4 flg) 5 bd))
+         ((b2 !u8-vec) (if has-cs (set-le32 (set-le32 b1 6 csize) 10 0) b1))
+         (dict-pos (if has-cs 14 6))
+         (b3 (if has-dict (set-le32 b2 dict-pos dictid) b2))
+         ((b4 !u8-vec) (stamp-hc b3 hc-pos hdr-desc-len))
+         (bword (if uncomp (fx+ 2147483648 blen) blen))
+         ((b5 !u8-vec) (copy-bytes (set-le32 b4 blk-pos bword) (fx+ blk-pos 4) blk 0 0 blen))
+         ((b6 !u8-vec) (if has-bck (set-le32 b5 bck-pos (lc/lz4-xxh32 blk 0 blen)) b5))
+         ((b7 !u8-vec) (set-le32 b6 endm-pos 0)))
+    (if has-cck (set-le32 b7 (fx+ endm-pos 4) ccksum) b7)))
+
+;; Build an LZ4 skippable frame with magic `magic` and `payload`.
+(def- mk-skip-frame ((magic i64) (payload &u8-vec)) -> u8-vec
+  (let* ((plen (u8-vec-len payload))
+         ((b0 !u8-vec) (set-le32 (set-le32 (u8-vec-make (fx+ 8 plen) 0) 0 magic) 4 plen)))
+    (copy-bytes b0 8 payload 0 0 plen)))
+
+;; 1. Test xxHash32 exact parity with `lib/lz4.aln` & flags / `0..9`-slot dirty `777` meta clearing.
+(def- test-xxh32-and-meta-clear () -> bool
+  (let* ((empty (u8-str ""))
+         (s1 (u8-str "a"))
+         (s9 (u8-str "123456789"))
+         (p15 (mk-pattern 15))
+         (p16 (mk-pattern 16))
+         (p17 (mk-pattern 17))
+         (p31 (mk-pattern 31))
+         (p32 (mk-pattern 32))
+         (p256 (mk-pattern 256))
+         (p1000 (mk-pattern 1000))
+         (good (mk-frame-1blk 96 64 0 0 s9 t 0))
+         ;; Test ALL 0..9-slot undersized metas pre-filled with 777
+         ((m0 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 0 777)))
+         ((m1 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 1 777)))
+         ((m2 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 2 777)))
+         ((m3 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 3 777)))
+         ((m4 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 4 777)))
+         ((m5 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 5 777)))
+         ((m6 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 6 777)))
+         ((m7 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 7 777)))
+         ((m8 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 8 777)))
+         ((m9 !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 9 777)))
+         ;; 10-slot dirty 777 meta on error (-2) clears slots 1..9 to -1
+         ((m10 !i64-vec) (lc/lz4-validate-frame-into good 0 3 0 1024 8 (i64-vec-make 10 777)))
+         ;; 12-slot dirty 777 meta leaves slots 10..11 untouched on both error and success
+         ((m12-err !i64-vec) (lc/lz4-validate-frame-into good 0 3 0 1024 8 (i64-vec-make 12 777)))
+         ((m12-ok !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 12 777))))
+    (and
+      ;; Exact xxHash32 parity with lib/lz4.aln
+      (fx= (lc/lz4-xxh32 empty 0 0) (lz/xxh32 ""))
+      (fx= (lc/lz4-xxh32 empty 0 0) 46947589)
+      (fx= (lc/lz4-xxh32 s1 0 1) (lz/xxh32 "a"))
+      (fx= (lc/lz4-xxh32 s9 0 9) (lz/xxh32 "123456789"))
+      (fx= (lc/lz4-xxh32 p15 0 15) (lz/xxh32 (u8-slice-str p15 0 15)))
+      (fx= (lc/lz4-xxh32 p16 0 16) (lz/xxh32 (u8-slice-str p16 0 16)))
+      (fx= (lc/lz4-xxh32 p17 0 17) (lz/xxh32 (u8-slice-str p17 0 17)))
+      (fx= (lc/lz4-xxh32 p31 0 31) (lz/xxh32 (u8-slice-str p31 0 31)))
+      (fx= (lc/lz4-xxh32 p32 0 32) (lz/xxh32 (u8-slice-str p32 0 32)))
+      (fx= (lc/lz4-xxh32 p256 0 256) (lz/xxh32 (u8-slice-str p256 0 256)))
+      (fx= (lc/lz4-xxh32 p1000 0 1000) (lz/xxh32 (u8-slice-str p1000 0 1000)))
+      ;; Invalid spans
+      (fx= (lc/lz4-xxh32 s9 -1 1) -1)
+      (fx= (lc/lz4-xxh32 s9 5 5) -1)
+      ;; Flags & constants
+      (fx= (lc/FLAG-ALLOW-TRAILING) 1)
+      (fx= (lc/FLAG-FORBID-DICT) 2)
+      (fx= (lc/FLAG-FORBID-SKIPPABLE) 4)
+      (lc/lz4-flags-valid? 0) (lc/lz4-flags-valid? 7)
+      (not (lc/lz4-flags-valid? -1)) (not (lc/lz4-flags-valid? 8))
+      ;; 0..9-slot dirty 777 meta clearing
+      (fx= (lc/lz4-meta-rc m0) -1)
+      (fx= (lc/lz4-meta-rc m1) -1) (all-i64-eq? m1 0 1 -1)
+      (fx= (lc/lz4-meta-rc m2) -1) (all-i64-eq? m2 0 2 -1)
+      (fx= (lc/lz4-meta-rc m3) -1) (all-i64-eq? m3 0 3 -1)
+      (fx= (lc/lz4-meta-rc m4) -1) (all-i64-eq? m4 0 4 -1)
+      (fx= (lc/lz4-meta-rc m5) -1) (all-i64-eq? m5 0 5 -1)
+      (fx= (lc/lz4-meta-rc m6) -1) (all-i64-eq? m6 0 6 -1)
+      (fx= (lc/lz4-meta-rc m7) -1) (all-i64-eq? m7 0 7 -1)
+      (fx= (lc/lz4-meta-rc m8) -1) (all-i64-eq? m8 0 8 -1)
+      (fx= (lc/lz4-meta-rc m9) -1) (all-i64-eq? m9 0 9 -1)
+      ;; 10-slot error clear & 12-slot untouched slots 10..11
+      (fx= (lc/lz4-meta-rc m10) -2) (all-i64-eq? m10 1 10 -1)
+      (fx= (lc/lz4-meta-rc m12-err) -2) (all-i64-eq? m12-err 1 10 -1) (all-i64-eq? m12-err 10 12 777)
+      (fx= (lc/lz4-meta-rc m12-ok) (u8-vec-len good)) (all-i64-eq? m12-ok 10 12 777))))
+
+;; 2. Test header & framing errors `-1..-6`, `-9`, `-11`, plus all 4 BD block max sizes `{4,5,6,7}`.
+(def- test-header-framing-and-skip-errors () -> bool
+  (let* ((pay (u8-str "hello"))
+         (ok-64k (mk-frame-1blk 96 64 0 0 pay t 0))
+         (ok-256k (mk-frame-1blk 96 80 0 0 pay t 0))
+         (ok-1m (mk-frame-1blk 96 96 0 0 pay t 0))
+         (ok-4m (mk-frame-1blk 96 112 0 0 pay t 0))
+         (n (u8-vec-len ok-64k))
+         ;; -2: bad magic & truncated header (< 7 B)
+         (bad-magic (set-le32 (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 0 407708165))
+         ;; -3: bad FLG (version != 1, reserved bit 1) & bad BD (reserved bits, block_max_id < 4)
+         (bad-ver0 (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 4 0))
+         (bad-ver2 (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 4 128))
+         (bad-flg-res (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 4 66))
+         (bad-bd-res (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 5 65))
+         (bad-bd-msb (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 5 192))
+         (bad-bd-id3 (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 5 48))
+         ;; -4: truncated optional fields, 61-bit overflow Content_Size, Content_Size > max-out, FORBID-DICT
+         (with-cs (mk-frame-1blk 104 64 5 0 pay t 0))
+         (with-dict (mk-frame-1blk 97 64 0 305419896 pay t 0))
+         (cs-ovf (set-le32 (copy-bytes (u8-vec-make (u8-vec-len with-cs) 0) 0 with-cs 0 0 (u8-vec-len with-cs)) 10 268435456))
+         ;; -5: HC mismatch
+         (bad-hc (u8-vec-set (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 6 (fxxor (u8-vec-ref ok-64k 6) 1)))
+         ;; -6: block size > BlockMaxSize, truncated payload, bad Block_Checksum, missing EndMark, truncated C.Checksum
+         (big-bsz (set-le32 (copy-bytes (u8-vec-make n 0) 0 ok-64k 0 0 n) 7 (fx+ 2147483648 65537)))
+         (with-bck (mk-frame-1blk 112 64 0 0 pay t 0))
+         (bad-bck (u8-vec-set (copy-bytes (u8-vec-make (u8-vec-len with-bck) 0) 0 with-bck 0 0 (u8-vec-len with-bck))
+                              16 (fxxor (u8-vec-ref with-bck 16) 1)))
+         (with-cck (mk-frame-1blk 100 64 0 0 pay t (lc/lz4-xxh32 pay 0 5)))
+         ;; -9: skippable frames
+         (skip0 (mk-skip-frame 407710288 (u8-str "")))
+         (skip1 (mk-skip-frame 407710303 pay))
+         ;; -11: trailing bytes
+         (trail-std (copy-bytes (u8-vec-make (fx+ n 3) 88) 0 ok-64k 0 0 n))
+         (trail-skip (copy-bytes (u8-vec-make (fx+ (u8-vec-len skip1) 2) 99) 0 skip1 0 0 (u8-vec-len skip1)))
+         ;; Check BD meta[1] for 4MB
+         ((m4m !i64-vec) (lc/lz4-validate-frame-into ok-4m 0 (u8-vec-len ok-4m) 0 1024 8 (lc/lz4-meta-new))))
+    (and
+      ;; All 4 BD block max sizes valid
+      (lc/lz4-valid? ok-64k 0 n 0 1024 8)
+      (lc/lz4-valid? ok-256k 0 (u8-vec-len ok-256k) 0 1024 8)
+      (lc/lz4-valid? ok-1m 0 (u8-vec-len ok-1m) 0 1024 8)
+      (fx= (lc/lz4-meta-rc m4m) (u8-vec-len ok-4m))
+      (fx= (i64-vec-ref m4m 1) 4194304)
+      ;; -1: bad args/bounds/flags/caps
+      (fx= (lc/lz4-validate-frame ok-64k -1 n 0 1024 8) -1)
+      (fx= (lc/lz4-validate-frame ok-64k 5 4 0 1024 8) -1)
+      (fx= (lc/lz4-validate-frame ok-64k 0 (fx+ n 1) 0 1024 8) -1)
+      (fx= (lc/lz4-validate-frame ok-64k 0 n 8 1024 8) -1)
+      (fx= (lc/lz4-validate-frame ok-64k 0 n -1 1024 8) -1)
+      (fx= (lc/lz4-validate-frame ok-64k 0 n 0 -1 8) -1)
+      (fx= (lc/lz4-validate-frame ok-64k 0 n 0 1024 -1) -1)
+      ;; -2: magic / < 7 B header
+      (fx= (lc/lz4-validate-frame ok-64k 0 3 0 1024 8) -2)
+      (fx= (lc/lz4-validate-frame ok-64k 0 6 0 1024 8) -2)
+      (fx= (lc/lz4-validate-frame bad-magic 0 n 0 1024 8) -2)
+      ;; -3: FLG / BD
+      (fx= (lc/lz4-validate-frame bad-ver0 0 n 0 1024 8) -3)
+      (fx= (lc/lz4-validate-frame bad-ver2 0 n 0 1024 8) -3)
+      (fx= (lc/lz4-validate-frame bad-flg-res 0 n 0 1024 8) -3)
+      (fx= (lc/lz4-validate-frame bad-bd-res 0 n 0 1024 8) -3)
+      (fx= (lc/lz4-validate-frame bad-bd-msb 0 n 0 1024 8) -3)
+      (fx= (lc/lz4-validate-frame bad-bd-id3 0 n 0 1024 8) -3)
+      ;; -4: optional header fields / Content_Size cap / FORBID-DICT
+      (fx= (lc/lz4-validate-frame with-cs 0 14 0 1024 8) -4)
+      (fx= (lc/lz4-validate-frame with-dict 0 10 0 1024 8) -4)
+      (fx= (lc/lz4-validate-frame cs-ovf 0 (u8-vec-len cs-ovf) 0 1024 8) -4)
+      (fx= (lc/lz4-validate-frame with-cs 0 (u8-vec-len with-cs) 0 4 8) -4)
+      (fx= (lc/lz4-validate-frame with-dict 0 (u8-vec-len with-dict) 2 1024 8) -4)
+      (lc/lz4-valid? with-dict 0 (u8-vec-len with-dict) 0 1024 8)
+      ;; -5: HC mismatch
+      (fx= (lc/lz4-validate-frame bad-hc 0 n 0 1024 8) -5)
+      ;; -6: block framing & Block_Checksum & truncated EndMark/Content_Checksum
+      (fx= (lc/lz4-validate-frame ok-64k 0 10 0 1024 8) -6)
+      (fx= (lc/lz4-validate-frame ok-64k 0 14 0 1024 8) -6)
+      (fx= (lc/lz4-validate-frame ok-64k 0 (fx- n 1) 0 1024 8) -6)
+      (fx= (lc/lz4-validate-frame big-bsz 0 n 0 100000 8) -6)
+      (lc/lz4-valid? with-bck 0 (u8-vec-len with-bck) 0 1024 8)
+      (fx= (lc/lz4-validate-frame with-bck 0 19 0 1024 8) -6)
+      (fx= (lc/lz4-validate-frame bad-bck 0 (u8-vec-len bad-bck) 0 1024 8) -6)
+      (fx= (lc/lz4-validate-frame with-cck 0 (fx- (u8-vec-len with-cck) 1) 0 1024 8) -6)
+      ;; -9: skippable frames
+      (fx= (lc/lz4-validate-frame skip0 0 7 0 1024 8) -9)
+      (fx= (lc/lz4-validate-frame skip1 0 (fx- (u8-vec-len skip1) 1) 0 1024 8) -9)
+      (fx= (lc/lz4-validate-frame skip0 0 8 4 1024 8) -9)
+      (fx= (lc/lz4-validate-frame skip0 0 8 0 1024 8) 8)
+      (fx= (lc/lz4-validate-frame skip1 0 (u8-vec-len skip1) 0 1024 8) (u8-vec-len skip1))
+      ;; -11: trailing bytes
+      (fx= (lc/lz4-validate-frame trail-std 0 (u8-vec-len trail-std) 0 1024 8) -11)
+      (fx= (lc/lz4-validate-frame trail-std 0 (u8-vec-len trail-std) 1 1024 8) n)
+      (fx= (lc/lz4-validate-frame trail-skip 0 (u8-vec-len trail-skip) 0 1024 8) -11)
+      (fx= (lc/lz4-validate-frame trail-skip 0 (u8-vec-len trail-skip) 1 1024 8) (u8-vec-len skip1)))))
+
+;; 3. Test compressed-block validator `-7`, bomb caps `-8`, dependent blocks, and `-10` content checksum.
+(def- test-comp-block-bombs-and-cksum () -> bool
+  (let* (;; Valid compressed block: 1 lit 'a' + match(off=1, mlen=14) + 5 lits "aaaaa" = 20 B
+         ;; tok=0x1A (lit=1, m_nib=10 -> mlen=14), 'a', off=0x0001, tok=0x50, "aaaaa"
+         ((c-ok !u8-vec) (u8-vec-make 10 97))
+         ((c-ok1 !u8-vec) (set-le16 (u8-vec-set c-ok 0 26) 2 1))
+         (c-valid (u8-vec-set c-ok1 4 80))
+         (f-valid (mk-frame-1blk 104 64 20 0 c-valid nil 0))
+         ;; -7a: truncated lit ext (0xF0 alone)
+         (f-tlitext (mk-frame-1blk 96 64 0 0 (u8-vec-make 1 240) nil 0))
+         ;; -7b: truncated literals (tok=0x50 + only 4 bytes)
+         (f-tlit (mk-frame-1blk 96 64 0 0 (u8-vec-set (u8-vec-make 5 65) 0 80) nil 0))
+         ;; -7c: offset == 0
+         (f-off0 (mk-frame-1blk 96 64 0 0 (set-le16 (copy-bytes (u8-vec-make 10 0) 0 c-valid 0 0 10) 2 0) nil 0))
+         ;; -7d: offset > out_pos (off=2 when out_pos=1)
+         (f-offgt (mk-frame-1blk 96 64 0 0 (set-le16 (copy-bytes (u8-vec-make 10 0) 0 c-valid 0 0 10) 2 2) nil 0))
+         ;; -7e: truncated match offset (only 1 byte after lit)
+         (f-toff (mk-frame-1blk 96 64 0 0 (u8-vec-set (u8-vec-make 3 65) 0 16) nil 0))
+         ;; -7f: truncated match-length ext (tok=0x1F, 'a', off=1, 0xFF at end)
+         (f-tmext (mk-frame-1blk 96 64 0 0
+                    (u8-vec-set (set-le16 (u8-vec-set (u8-vec-make 5 97) 0 31) 2 1) 4 255) nil 0))
+         ;; -7g: missing final literal sequence (block ends immediately after match)
+         (f-nofin (mk-frame-1blk 96 64 0 0 (set-le16 (u8-vec-set (u8-vec-make 4 97) 0 16) 2 1) nil 0))
+         ;; -7h: last-5-byte violation (final sequence after match has only 4 literals)
+         (f-lt5 (mk-frame-1blk 96 64 0 0
+                  (u8-vec-set (set-le16 (u8-vec-set (u8-vec-make 9 97) 0 26) 2 1) 4 64) nil 0))
+         ;; -7i: last-12-byte violation (match of 4 bytes + 5 literals = 9 < 12)
+         (f-lt12 (mk-frame-1blk 96 64 0 0
+                   (u8-vec-set (set-le16 (u8-vec-set (u8-vec-make 10 97) 0 16) 2 1) 4 80) nil 0))
+         ;; -7j: decoded block output > BlockMaxSize (64 KiB): 1 lit + 258 * 0xFF match ext -> > 65536
+         ((bomb-blk !u8-vec) (u8-vec-make 268 255))
+         ((bomb-blk1 !u8-vec) (u8-vec-set (set-le16 (u8-vec-set (u8-vec-set bomb-blk 0 31) 1 97) 2 1) 262 80))
+         (f-bmax (mk-frame-1blk 96 64 0 0 bomb-blk1 nil 0))
+         ;; -8: bomb caps (max-output-bytes on compressed & uncompressed, max-blocks, Content_Size mismatch)
+         (f-cs-bad (mk-frame-1blk 104 64 21 0 c-valid nil 0))
+         (f-uncomp (mk-frame-1blk 96 64 0 0 (u8-str "0123456789") t 0))
+         ;; -10: uncompressed Content_Checksum mismatch (single-block AND multi-block cross-16B-stripe)
+         (pay10 (u8-str "0123456789"))
+         (f-bad-cck (mk-frame-1blk 100 64 0 0 pay10 t (fxxor (lc/lz4-xxh32 pay10 0 10) 1)))
+         ;; Multi-block uncompressed frame: 3 blocks of 7 + 11 + 19 = 37 bytes (crosses 16B stripes!)
+         (p37 (mk-pattern 37))
+         (cc37 (lc/lz4-xxh32 p37 0 37))
+         ;; Header (7B: magic + flg=0x64 [B.Indep|C.Checksum] + bd=0x40 + HC) + 3*(4+len) + 4 EndMark + 4 cck = 64 B
+         (mb0 (u8-vec-set (u8-vec-set (set-le32 (u8-vec-make 64 0) 0 407708164) 4 100) 5 64))
+         ((mb1 !u8-vec) (stamp-hc mb0 6 2))
+         ((mb2 !u8-vec) (copy-bytes (set-le32 mb1 7 (fx+ 2147483648 7)) 11 p37 0 0 7))
+         ((mb3 !u8-vec) (copy-bytes (set-le32 mb2 18 (fx+ 2147483648 11)) 22 p37 7 0 11))
+         ((mb4 !u8-vec) (copy-bytes (set-le32 mb3 33 (fx+ 2147483648 19)) 37 p37 18 0 19))
+         (mb-ok (set-le32 (set-le32 mb4 56 0) 60 cc37))
+         (mb-bad (set-le32 (copy-bytes (u8-vec-make 64 0) 0 mb-ok 0 0 64) 60 (fxxor cc37 256)))
+         ;; Dependent-block test (`B.Indep=0`, flg=0x40): blk1=10B uncomp, blk2=comp referencing off=10 (prior block!)
+         ;; blk2: tok=0x0A (lit=0, mlen=14), off=10 (valid because prior_total=10!), tok=0x50, "abcde" -> 19B
+         ((dep-b2 !u8-vec) (u8-vec-set (set-le16 (u8-vec-set (u8-vec-make 9 98) 0 10) 1 10) 3 80))
+         (dp0 (u8-vec-set (u8-vec-set (set-le32 (u8-vec-make 38 0) 0 407708164) 4 64) 5 64))
+         ((dp1 !u8-vec) (stamp-hc dp0 6 2))
+         ((dp2 !u8-vec) (copy-bytes (set-le32 dp1 7 (fx+ 2147483648 10)) 11 pay10 0 0 10))
+         (dp-ok (set-le32 (copy-bytes (set-le32 dp2 21 9) 25 dep-b2 0 0 9) 34 0))
+         ;; Same frame with B.Indep=1 (flg=0x60) -> offset=10 > out_pos=0 MUST fail with -7!
+         (ind0 (u8-vec-set (copy-bytes (u8-vec-make 38 0) 0 dp-ok 0 0 38) 4 96))
+         (ind-bad (stamp-hc ind0 6 2))
+         ((mf !i64-vec) (lc/lz4-validate-frame-into f-valid 0 (u8-vec-len f-valid) 0 1024 8 (lc/lz4-meta-new))))
+    (and
+      ;; Valid compressed block + exact meta
+      (fx= (lc/lz4-meta-rc mf) (u8-vec-len f-valid))
+      (fx= (i64-vec-ref mf 2) 1)
+      (fx= (i64-vec-ref mf 3) 20)
+      (fx= (i64-vec-ref mf 4) 1)
+      (fx= (i64-vec-ref mf 5) 20)
+      ;; All -7 compressed-block error classes
+      (fx= (lc/lz4-validate-frame f-tlitext 0 (u8-vec-len f-tlitext) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-tlit 0 (u8-vec-len f-tlit) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-off0 0 (u8-vec-len f-off0) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-offgt 0 (u8-vec-len f-offgt) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-toff 0 (u8-vec-len f-toff) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-tmext 0 (u8-vec-len f-tmext) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-nofin 0 (u8-vec-len f-nofin) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-lt5 0 (u8-vec-len f-lt5) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-lt12 0 (u8-vec-len f-lt12) 0 1024 8) -7)
+      (fx= (lc/lz4-validate-frame f-bmax 0 (u8-vec-len f-bmax) 0 1000000 8) -7)
+      ;; -8: bomb caps & Content_Size mismatch
+      (fx= (lc/lz4-validate-frame f-valid 0 (u8-vec-len f-valid) 0 19 8) -4)
+      (fx= (lc/lz4-validate-frame (mk-frame-1blk 96 64 0 0 c-valid nil 0) 0 21 0 19 8) -8)
+      (fx= (lc/lz4-validate-frame f-uncomp 0 (u8-vec-len f-uncomp) 0 9 8) -8)
+      (fx= (lc/lz4-validate-frame f-uncomp 0 (u8-vec-len f-uncomp) 0 1024 0) -8)
+      (fx= (lc/lz4-validate-frame mb-ok 0 64 0 1024 2) -8)
+      (fx= (lc/lz4-validate-frame f-cs-bad 0 (u8-vec-len f-cs-bad) 0 1024 8) -8)
+      ;; -10: single & multi-block uncompressed Content_Checksum
+      (fx= (lc/lz4-validate-frame f-bad-cck 0 (u8-vec-len f-bad-cck) 0 1024 8) -10)
+      (fx= (lc/lz4-validate-frame mb-ok 0 64 0 1024 8) 64)
+      (fx= (lc/lz4-validate-frame mb-bad 0 64 0 1024 8) -10)
+      ;; Dependent vs independent cross-block back-reference
+      (fx= (lc/lz4-validate-frame dp-ok 0 38 0 1024 8) 38)
+      (fx= (lc/lz4-validate-frame ind-bad 0 38 0 1024 8) -7))))
+
+;; 4. Test canonical encoder, `0xAA` non-zero-`wp` canary, `-12`, and REAL bidirectional
+;; `lib/lz4.aln` + `lib/lz4_encode.aln` interop!
+(def- test-encoder-and-bidirectional-interop () -> bool
+  (let* ((empty (u8-str ""))
+         (hello (u8-str "hello"))
+         (p256 (mk-pattern 256))
+         (p70k (mk-pattern 70000))
+         ;; Forward interop A: empty (0 B) at wp=5 into 0xAA buffer -> lib/lz4.aln
+         (sz0 (lc/lz4-encode-uncomp-size 0))
+         (b0 (lc/lz4-encode-uncomp-into empty 0 0 (u8-vec-make (fx+ sz0 11) 170) 5))
+         (d0 (lz/frame-decompress (u8-slice-str b0 5 sz0)))
+         ;; Forward interop B: 256 B at wp=7 into 0xAA buffer -> lib/lz4.aln
+         (sz256 (lc/lz4-encode-uncomp-size 256))
+         (b256 (lc/lz4-encode-uncomp-into p256 0 256 (u8-vec-make (fx+ sz256 15) 170) 7))
+         (d256 (lz/frame-decompress (u8-slice-str b256 7 sz256)))
+         ;; Forward interop C: multi-block 70,000 B (> 64 KiB, 2 uncompressed blocks) at wp=3 -> lib/lz4.aln
+         (sz70k (lc/lz4-encode-uncomp-size 70000))
+         (b70k (lc/lz4-encode-uncomp-into p70k 0 70000 (u8-vec-make (fx+ sz70k 9) 170) 3))
+         (d70k (lz/frame-decompress (u8-slice-str b70k 3 sz70k)))
+         ((m70k !i64-vec) (lc/lz4-validate-frame-into b70k 3 (fx+ 3 sz70k) 0 100000 8 (lc/lz4-meta-new)))
+         ;; -12 undersized dst & -1 invalid args leave 0xAA dst completely untouched
+         (small-dst (lc/lz4-encode-uncomp-into hello 0 5 (u8-vec-make (fx- (lc/lz4-encode-uncomp-size 5) 1) 170) 0))
+         (bad-src (lc/lz4-encode-uncomp-into hello 3 5 (u8-vec-make 64 170) 0))
+         ;; Reverse interop: lib/lz4_encode.aln compressed blocks -> official LZ4 Frame -> lz4_checked & lib/lz4.aln!
+         (rep-u8 (mk-rep 1024))
+         (rep-s (u8-slice-str rep-u8 0 1024))
+         (enc-r (enc/encode rep-s))
+         (cblk-u8 (u8-str (if (res/ok-p enc-r) (res/ok-val enc-r) "")))
+         ;; Wrap with FLG = 0x7C (B.Indep|B.Checksum|C.Size|C.Checksum), BD = 0x40
+         (rev-frame (mk-frame-1blk 124 64 1024 0 cblk-u8 nil (lc/lz4-xxh32 rep-u8 0 1024)))
+         ((mrev !i64-vec) (lc/lz4-validate-frame-into rev-frame 0 (u8-vec-len rev-frame) 0 4096 8 (lc/lz4-meta-new)))
+         (rev-dec (lz/frame-decompress (u8-slice-str rev-frame 0 (u8-vec-len rev-frame))))
+         ;; Reverse interop on mixed 4096 B payload (literals + matches + length extensions)
+         (mix-u8 (mk-rep 4096))
+         (mix-s (u8-slice-str mix-u8 0 4096))
+         (mix-r (enc/encode mix-s))
+         (mix-blk (u8-str (if (res/ok-p mix-r) (res/ok-val mix-r) "")))
+         (mix-frame (mk-frame-1blk 108 64 4096 0 mix-blk nil (lc/lz4-xxh32 mix-u8 0 4096)))
+         ((mmix !i64-vec) (lc/lz4-validate-frame-into mix-frame 0 (u8-vec-len mix-frame) 0 8192 8 (lc/lz4-meta-new)))
+         (mix-dec (lz/frame-decompress (u8-slice-str mix-frame 0 (u8-vec-len mix-frame)))))
+    (and
+      ;; 0xAA prefix & suffix canaries untouched
+      (fx= (u8-vec-ref b0 0) 170) (fx= (u8-vec-ref b0 4) 170) (fx= (u8-vec-ref b0 (fx+ 5 sz0)) 170)
+      (fx= (u8-vec-ref b256 0) 170) (fx= (u8-vec-ref b256 6) 170) (fx= (u8-vec-ref b256 (fx+ 7 sz256)) 170)
+      (fx= (u8-vec-ref b70k 0) 170) (fx= (u8-vec-ref b70k 2) 170) (fx= (u8-vec-ref b70k (fx+ 3 sz70k)) 170)
+      ;; Self-validation of encoded frames (including 2-block 70,000 B frame!)
+      (lc/lz4-valid? b0 5 (fx+ 5 sz0) 0 1024 8)
+      (lc/lz4-valid? b256 7 (fx+ 7 sz256) 0 1024 8)
+      (fx= (lc/lz4-meta-rc m70k) (fx+ 3 sz70k))
+      (fx= (i64-vec-ref m70k 2) 2)
+      (fx= (i64-vec-ref m70k 3) 70000)
+      (fx= (i64-vec-ref m70k 5) 70000)
+      (fx= (i64-vec-ref m70k 6) 1)
+      ;; Forward interop: lib/lz4.aln decodes our encoded frames bit-exact!
+      (res/ok-p d0) (equal (res/ok-val d0) "")
+      (res/ok-p d256) (equal (res/ok-val d256) (u8-slice-str p256 0 256))
+      (res/ok-p d70k) (equal (res/ok-val d70k) (u8-slice-str p70k 0 70000))
+      ;; -12 & -1 encoder checks + untouched 0xAA dst
+      (fx= (lc/lz4-encode-uncomp-check 5 (fx- (lc/lz4-encode-uncomp-size 5) 1) 0) -12)
+      (fx= (lc/lz4-encode-uncomp-check -1 100 0) -1)
+      (fx= (lc/lz4-encode-uncomp-check 5 100 -1) -1)
+      (u8-eq? small-dst (u8-vec-make (fx- (lc/lz4-encode-uncomp-size 5) 1) 170))
+      (u8-eq? bad-src (u8-vec-make 64 170))
+      ;; Reverse interop: lib/lz4_encode.aln compressed frames validated by lz4_checked AND decoded by lib/lz4.aln!
+      (res/ok-p enc-r)
+      (fx< (u8-vec-len cblk-u8) 1024)
+      (fx= (lc/lz4-meta-rc mrev) (u8-vec-len rev-frame))
+      (fx= (i64-vec-ref mrev 2) 1)
+      (fx= (i64-vec-ref mrev 3) 1024)
+      (fx= (i64-vec-ref mrev 5) 1024)
+      (fx= (i64-vec-ref mrev 9) 124)
+      (res/ok-p rev-dec) (equal (res/ok-val rev-dec) rep-s)
+      (res/ok-p mix-r)
+      (fx= (lc/lz4-meta-rc mmix) (u8-vec-len mix-frame))
+      (fx= (i64-vec-ref mmix 3) 4096)
+      (res/ok-p mix-dec) (equal (res/ok-val mix-dec) mix-s))))
+
+;; 5. Exact encoder & cap boundary tests for sizes 4, 65536, 70000, and 16777216 bytes
+;; (checking exact max-output == n, rc == encoded_size, and first block header word == 0x80000000 | min(n, 65536)).
+(def- check-enc-boundary ((n i64)) -> bool
+  (let* ((sz (lc/lz4-encode-uncomp-size n))
+         (exp-blks (fx+ (fx/ (fx- n 1) 65536) 1))
+         (exp-first-blk (fx+ 2147483648 (if (fx> n 65536) 65536 n)))
+         (src (u8-vec-make n 65))
+         (enc (lc/lz4-encode-uncomp-into src 0 n (u8-vec-make sz 170) 0))
+         ((m !i64-vec) (lc/lz4-validate-frame-into enc 0 sz 0 n exp-blks (lc/lz4-meta-new))))
+    (and
+      (fx= (lc/lz4-meta-rc m) sz)
+      (fx= (i64-vec-ref m 2) exp-blks)
+      (fx= (i64-vec-ref m 3) n)
+      (fx= (i64-vec-ref m 5) n)
+      (fx= (get-le32 enc 15) exp-first-blk)
+      (fx= (lc/lz4-validate-frame enc 0 sz 0 (fx- n 1) exp-blks) -4)
+      (fx= (lc/lz4-validate-frame enc 0 sz 0 n (fx- exp-blks 1)) -8))))
+
+(def- test-encoder-and-cap-boundaries () -> bool
+  (and
+    (check-enc-boundary 4)
+    (check-enc-boundary 65536)
+    (check-enc-boundary 70000)
+    (check-enc-boundary 16777216)))
+
+;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i n)
+    meta
+    (let* ((sz (lc/lz4-encode-uncomp-size (u8-vec-len src)))
+           ((b1 !u8-vec) (lc/lz4-encode-uncomp-into src 0 (u8-vec-len src) buf 0))
+           ((m1 !i64-vec) (lc/lz4-validate-frame-into b1 0 sz 0 65536 8 meta)))
+      (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+
+;; 0-iteration baseline for `--gc-stats` exact 0 B steady-state GC delta verification.
+(def gc-probe-0 () -> i64
+  (let* ((src (mk-pattern 256))
+         (sz (lc/lz4-encode-uncomp-size 256))
+         ((buf !u8-vec) (u8-vec-make sz 170))
+         ((meta !i64-vec) (lc/lz4-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 0 src buf meta)))
+    (lc/lz4-meta-rc m1)))
+
+;; 10,000-iteration hot encode + validate reuse probe (must have exact 0 B GC delta vs `gc-probe-0`).
+(def gc-probe-10k () -> i64
+  (let* ((src (mk-pattern 256))
+         (sz (lc/lz4-encode-uncomp-size 256))
+         ((buf !u8-vec) (u8-vec-make sz 170))
+         ((meta !i64-vec) (lc/lz4-meta-new))
+         ((m1 !i64-vec) (spin-zero-alloc 0 10000 src buf meta)))
+    (lc/lz4-meta-rc m1)))
+
+;; Main test suite entry point.
+(def main () -> str
+  (cond
+    ((not (test-xxh32-and-meta-clear)) (error "lz4_checked_test: xxh32 / meta-clear failed"))
+    ((not (test-header-framing-and-skip-errors)) (error "lz4_checked_test: header / framing / skip errors failed"))
+    ((not (test-comp-block-bombs-and-cksum)) (error "lz4_checked_test: comp-block / bombs / cksum failed"))
+    ((not (test-encoder-and-bidirectional-interop)) (error "lz4_checked_test: encoder / bidirectional interop failed"))
+    ((not (test-encoder-and-cap-boundaries)) (error "lz4_checked_test: encoder / cap boundaries failed"))
+    ((not (fx= (gc-probe-10k) (lc/lz4-encode-uncomp-size 256))) (error "lz4_checked_test: zero-alloc spin failed"))
+    (t "LZ4_CHECKED_OK ALL_TESTS_PASSED")))

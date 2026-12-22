@@ -1,0 +1,614 @@
+;;; Pure, zero-alloc, bounded linear O(n) Official LZ4 Frame Format v1.6.4 + Skippable Frames
+;;; + xxHash32 Header/Block/Content Checksum + Compressed/Uncompressed Block Chain
+;;; Anti-CVE Validator and Canonical Uncompressed-Frame Encoder
+;;; (`--caps none --strict-types`, ZERO imports, Wasm32 `--wasm-no-tail-call` safe).
+;;; Complexity: linear O(n) zero-allocation (structural framing runs in one O(n) pass; when
+;;; `C.Checksum` is set on uncompressed-only frames, `xxh-uncomp-chain` verifies
+;;; `Content_Checksum` in a second O(n) streaming pass; `lz4-encode-uncomp-into` runs linear
+;;; O(n) `xxHash32` + copy).
+;;; Scope: validates full LZ4 Frame v1.6.4 header (magic, FLG/BD, Content_Size/DictID,
+;;; exact xxHash32 HC), skippable frames, every block header/payload/Block_Checksum,
+;;; exact compressed-block token/literal/offset/extension/end-of-block rules & decoded
+;;; output bounds, EndMark, trailing-byte policy, and exact xxHash32 Content_Checksum
+;;; on uncompressed-only frames (full compressed-frame content-checksum verification
+;;; remains in `lib/lz4.aln`).
+;;; Dictionary policy: parses optional 4-byte `DictID` header fields and rejects compressed
+;;; blocks whose back-references reach into an external dictionary (`offset > in-frame decoded
+;;; history`, `-7`) under default flags, while `lib/lz4.aln` rejects ANY frame with `DictID`
+;;; set; callers requiring header-level rejection of `DictID` frames (matching `lib/lz4.aln`)
+;;; should pass `FLAG-FORBID-DICT` (`-4`).
+;;; Cap domain: `max-output-bytes` and `max-blocks` are signed 61-bit Alien `i64` caps in
+;;; `0 .. 2^60 - 1` (`0 .. 1152921504606846975`).
+;;; Error codes:
+;;;   -1  bad args/bounds/flags/caps or undersized `< 10`-slot meta (all available slots `0..len-1` set to `-1`)
+;;;   -2  missing LZ4 frame/skippable magic or truncated header (< 7 B)
+;;;   -3  invalid FLG (version != 1 or reserved bit 1) or invalid BD (reserved/block_max_id)
+;;;   -4  truncated Content_Size/DictID/HC, Content_Size overflow/>max-output, or FORBID-DICT
+;;;   -5  xxHash32 Header Checksum (HC) mismatch
+;;;   -6  malformed block framing (size/payload/Block_Checksum/EndMark/Content_Checksum)
+;;;   -7  invalid compressed LZ4 block sequence (lit/offset/window/ext/last-5/last-12/>BlockMax)
+;;;   -8  bomb cap exceeded (total_decoded > max-output, blocks > max-blocks, Content_Size mismatch)
+;;;   -9  invalid/truncated skippable frame or forbidden under FLAG-FORBID-SKIPPABLE
+;;;  -10  xxHash32 Content_Checksum mismatch on uncompressed-only frames
+;;;  -11  trailing bytes after frame end unless FLAG-ALLOW-TRAILING
+;;;  -12  undersized dst in lz4-encode-uncomp-into (dst untouched on -1/-12)
+;;; Flags (0..7): 1=FLAG-ALLOW-TRAILING, 2=FLAG-FORBID-DICT, 4=FLAG-FORBID-SKIPPABLE.
+;;; Meta (10 slots): [rc, block_max_bytes, block_count, total_decoded_bytes,
+;;;   has_content_size, content_size, has_content_cksum, has_dict_id, next_pos, flags_seen].
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module lz4_checked
+  (export FLAG-ALLOW-TRAILING FLAG-FORBID-DICT FLAG-FORBID-SKIPPABLE
+          lz4-flags-valid? lz4-meta-new lz4-meta-rc lz4-xxh32
+          lz4-validate-frame-into lz4-validate-frame lz4-valid?
+          lz4-encode-uncomp-size lz4-encode-uncomp-check lz4-encode-uncomp-into)
+
+  ;; 1. Bounds, Buffer Access, Flags & 10-Slot Metadata Helpers
+  (def FLAG-ALLOW-TRAILING () -> i64 1)
+  (def FLAG-FORBID-DICT () -> i64 2)
+  (def FLAG-FORBID-SKIPPABLE () -> i64 4)
+
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  (def- div-pos ((num i64) (den i64)) -> i64 (if (<= den 0) 0 (/ num den)))
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64 (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Write little-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand v 255))
+          (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; True when `flags` only sets known bits `0..2` (`0 <= flags <= 7`).
+  (def lz4-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 7)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def lz4-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def lz4-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Tail-recursively clear every available slot `i..n` of an undersized `< 10`-slot `meta` to `-1`.
+  (def- clear-short-meta ((meta !i64-vec) (i i64) (n i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) meta)
+      ((<= rem 0) meta)
+      (t (clear-short-meta (put-i64 meta i -1) (+ i 1) n (- rem 1)))))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (let ((mlen (i64-vec-len meta)))
+      (if (< mlen 10)
+        (clear-short-meta meta 0 mlen mlen)
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64
+                    (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                    4 s4)
+                  5 s5)
+                6 s6)
+              7 s7)
+            8 s8)
+          9 s9))))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots to `-1`.
+  ;; When `len(meta) < 10`, clears all available slots `0..len(meta)-1` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Pure Zero-Alloc 61-Bit-Safe xxHash32 (Seed 0) & Multi-Block Uncompressed Streamer
+  (def- add32 ((a i64) (b i64)) -> i64 (fxand (fx+ a b) 4294967295))
+
+  (def- mul32 ((a i64) (b i64)) -> i64
+    (let ((alo (fxand a 65535))
+          (ahi (fxshr (fxand a 4294967295) 16))
+          (blo (fxand b 65535))
+          (bhi (fxshr (fxand b 4294967295) 16)))
+      (fxand (fx+ (fx* alo blo)
+                  (fx* (fxand (fx+ (fx* alo bhi) (fx* ahi blo)) 65535) 65536))
+             4294967295)))
+
+  (def- rotl32 ((x i64) (r i64)) -> i64
+    (let ((u (fxand x 4294967295)))
+      (case r
+        (1 (fxand (fxor (fxshl u 1) (fxshr u 31)) 4294967295))
+        (7 (fxand (fxor (fxshl u 7) (fxshr u 25)) 4294967295))
+        (11 (fxand (fxor (fxshl u 11) (fxshr u 21)) 4294967295))
+        (12 (fxand (fxor (fxshl u 12) (fxshr u 20)) 4294967295))
+        (13 (fxand (fxor (fxshl u 13) (fxshr u 19)) 4294967295))
+        (17 (fxand (fxor (fxshl u 17) (fxshr u 15)) 4294967295))
+        (18 (fxand (fxor (fxshl u 18) (fxshr u 14)) 4294967295))
+        (else u))))
+
+  (def- xxh-round ((acc i64) (lane i64)) -> i64 (mul32 (rotl32 (add32 acc (mul32 lane 2246822519)) 13) 2654435761))
+  (def- xxh-step4 ((h i64) (w i64)) -> i64 (mul32 (rotl32 (add32 h (mul32 w 3266489917)) 17) 668265263))
+  (def- xxh-step1 ((h i64) (b i64)) -> i64 (mul32 (rotl32 (add32 h (mul32 b 374761393)) 11) 2654435761))
+
+  (def- xxh-avalanche ((h i64)) -> i64
+    (let* ((u (fxand h 4294967295))
+           (h1 (mul32 (fxxor u (fxshr u 15)) 2246822519))
+           (h2 (mul32 (fxxor h1 (fxshr h1 13)) 3266489917)))
+      (fxxor h2 (fxshr h2 16))))
+
+  ;; Process remaining `0..15` contiguous tail bytes of `buf[i..end)` and avalanche.
+  (def- xxh-tail-loop ((buf &u8-vec) (i i64) (end i64) (h i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (xxh-avalanche h))
+      ((<= rem 0) (xxh-avalanche h))
+      ((>= (- end i) 4)
+       (xxh-tail-loop buf (+ i 4) end (xxh-step4 h (get-le32 buf i)) (- rem 1)))
+      (t
+       (xxh-tail-loop buf (+ i 1) end (xxh-step1 h (get-u8 buf i)) (- rem 1)))))
+
+  (def- xxh-stripes-finish ((buf &u8-vec) (i i64) (end i64) (clen i64)
+                            (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> i64
+    (let* ((h0 (add32 (add32 (rotl32 v1 1) (rotl32 v2 7))
+                      (add32 (rotl32 v3 12) (rotl32 v4 18))))
+           (h1 (add32 h0 (fxand clen 4294967295))))
+      (if (<= end i) (xxh-avalanche h1) (xxh-tail-loop buf i end h1 (- end i)))))
+
+  ;; Process 16-byte stripes over `buf[i..end)` (`clen >= 16`), then merge and finish tail.
+  (def- xxh-stripes-loop ((buf &u8-vec) (i i64) (end i64) (clen i64)
+                          (v1 i64) (v2 i64) (v3 i64) (v4 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((< (- end i) 16) (xxh-stripes-finish buf i end clen v1 v2 v3 v4))
+      ((<= rem 0) (xxh-stripes-finish buf i end clen v1 v2 v3 v4))
+      (t
+       (xxh-stripes-loop
+         buf (+ i 16) end clen
+         (xxh-round v1 (get-le32 buf i))
+         (xxh-round v2 (get-le32 buf (+ i 4)))
+         (xxh-round v3 (get-le32 buf (+ i 8)))
+         (xxh-round v4 (get-le32 buf (+ i 12)))
+         (- rem 1)))))
+
+  ;; Compute unsigned 32-bit seed-0 xxHash32 over `buf[pos..pos+clen)`, or `-1` on invalid span.
+  (def lz4-xxh32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos clen))
+      -1
+      (let ((end (+ pos clen)))
+        (if (< clen 16)
+          (xxh-tail-loop buf pos end (add32 374761393 clen) clen)
+          (xxh-stripes-loop buf pos end clen 606290984 2246822519 0 1640531535 clen)))))
+
+  ;; Consume `r` (`0..3`) trailing bytes from LE word `rw` and avalanche.
+  (def- xxh-tail-rem ((h i64) (rw i64) (r i64)) -> i64
+    (let* ((h1 (if (>= r 1) (xxh-step1 h (fxand rw 255)) h))
+           (h2 (if (>= r 2) (xxh-step1 h1 (fxand (fxshr rw 8) 255)) h1))
+           (h3 (if (>= r 3) (xxh-step1 h2 (fxand (fxshr rw 16) 255)) h2)))
+      (xxh-avalanche h3)))
+
+  ;; Finalize `0..15` buffered LE bytes packed in `(w0, w1, w2, w3, blen)` and avalanche.
+  (def- xxh-tail-words ((h i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (blen i64)) -> i64
+    (let* ((h1 (if (>= blen 4) (xxh-step4 h w0) h))
+           (h2 (if (>= blen 8) (xxh-step4 h1 w1) h1))
+           (h3 (if (>= blen 12) (xxh-step4 h2 w2) h2))
+           (rw (cond ((< blen 4) w0) ((< blen 8) w1) ((< blen 12) w2) (t w3))))
+      (xxh-tail-rem h3 rw (fxand blen 3))))
+
+  ;; Merge stripe lanes (when `total-len >= 16`) and finish buffered `0..15` tail bytes.
+  (def- xxh-uncomp-finish ((total-len i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)
+                           (w0 i64) (w1 i64) (w2 i64) (w3 i64) (blen i64)) -> i64
+    (let ((h0 (if (>= total-len 16)
+                (add32 (add32 (rotl32 v1 1) (rotl32 v2 7))
+                       (add32 (rotl32 v3 12) (rotl32 v4 18)))
+                374761393)))
+      (xxh-tail-words (add32 h0 (fxand total-len 4294967295)) w0 w1 w2 w3 blen)))
+
+  (def- add-lane ((w i64) (widx i64) (lane i64) (val i64)) -> i64
+    (if (= widx lane) (+ w val) w))
+
+  (def- shift-byte ((b i64) (pos i64)) -> i64
+    (case (fxand pos 3) (0 b) (1 (* b 256)) (2 (* b 65536)) (else (* b 16777216))))
+
+  ;; Stream exact seed-0 xxHash32 across a validated uncompressed-only LZ4 chain (zero-alloc O(n)).
+  (def- xxh-uncomp-chain ((buf &u8-vec) (cur i64) (blk-p i64) (blk-end i64) (end i64)
+                          (has-bck bool) (total-len i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)
+                          (w0 i64) (w1 i64) (w2 i64) (w3 i64) (blen i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (xxh-uncomp-finish total-len v1 v2 v3 v4 w0 w1 w2 w3 blen))
+      ((>= blk-p blk-end)
+       (if (< (- end cur) 4)
+         (xxh-uncomp-finish total-len v1 v2 v3 v4 w0 w1 w2 w3 blen)
+         (let ((word (get-le32 buf cur)))
+           (if (= word 0)
+             (xxh-uncomp-finish total-len v1 v2 v3 v4 w0 w1 w2 w3 blen)
+             (let* ((bsz (fxand word 2147483647))
+                    (bp (+ cur 4))
+                    (be (+ bp bsz))
+                    (ncur (+ be (if has-bck 4 0))))
+               (if (> ncur end)
+                 (xxh-uncomp-finish total-len v1 v2 v3 v4 w0 w1 w2 w3 blen)
+                 (xxh-uncomp-chain buf ncur bp be end has-bck total-len
+                                   v1 v2 v3 v4 w0 w1 w2 w3 blen (- rem 1))))))))
+      ((and (= blen 0) (>= total-len 16) (>= (- blk-end blk-p) 16))
+       (xxh-uncomp-chain buf cur (+ blk-p 16) blk-end end has-bck total-len
+                         (xxh-round v1 (get-le32 buf blk-p))
+                         (xxh-round v2 (get-le32 buf (+ blk-p 4)))
+                         (xxh-round v3 (get-le32 buf (+ blk-p 8)))
+                         (xxh-round v4 (get-le32 buf (+ blk-p 12)))
+                         0 0 0 0 0 (- rem 1)))
+      (t
+       (let* ((widx (fxshr blen 2))
+              (val (shift-byte (get-u8 buf blk-p) blen))
+              (nw0 (add-lane w0 widx 0 val))
+              (nw1 (add-lane w1 widx 1 val))
+              (nw2 (add-lane w2 widx 2 val))
+              (nw3 (add-lane w3 widx 3 val))
+              (nblen (+ blen 1)))
+         (if (and (= nblen 16) (>= total-len 16))
+           (xxh-uncomp-chain buf cur (+ blk-p 1) blk-end end has-bck total-len
+                             (xxh-round v1 nw0) (xxh-round v2 nw1)
+                             (xxh-round v3 nw2) (xxh-round v4 nw3)
+                             0 0 0 0 0 (- rem 1))
+           (xxh-uncomp-chain buf cur (+ blk-p 1) blk-end end has-bck total-len
+                             v1 v2 v3 v4 nw0 nw1 nw2 nw3 nblen (- rem 1)))))))
+
+  ;; 3. Compressed LZ4 Block Sequence Validator (Exact Token/Literal/Offset/Rule Bounds)
+  ;; Scan LZ4 length-extension bytes at `buf[p..blk-end)` starting from `acc` (`15` or `19`).
+  ;; Packs `(consumed << 24) | total_len` (`>= 0`), `-7` on truncation/`> max-blk`, or `-8` on
+  ;; `prior + total_len > max-out`.
+  (def- scan-ext-len ((buf &u8-vec) (p i64) (blk-end i64) (consumed i64) (acc i64)
+                      (max-blk i64) (prior i64) (max-out i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p blk-end) -7)
+      ((<= rem 0) -7)
+      (t
+       (let* ((b (get-u8 buf p))
+              (nacc (+ acc b))
+              (ncons (+ consumed 1)))
+         (cond
+           ((> nacc max-blk) -7)
+           ((> nacc (- max-out prior)) -8)
+           ((< b 255) (+ (* ncons 16777216) nacc))
+           (t (scan-ext-len buf (+ p 1) blk-end ncons nacc max-blk prior max-out (- rem 1))))))))
+
+  (def- pack-val ((p i64)) -> i64 (mod p 16777216))
+  (def- pack-cons ((p i64)) -> i64 (div-pos p 16777216))
+
+  (def- check-final-lit ((last-match i64) (lit-len i64) (new-out i64)) -> i64
+    (if (and (>= last-match 0) (or (< lit-len 5) (< (- new-out last-match) 12))) -7 new-out))
+
+  (def- parse-len ((buf &u8-vec) (p i64) (blk-end i64) (nib i64) (base i64)
+                   (max-blk i64) (prior i64) (max-out i64)) -> i64
+    (cond
+      ((> base max-blk) -7)
+      ((> base (- max-out prior)) -8)
+      ((< nib 15) base)
+      ((>= p blk-end) -7)
+      (t (scan-ext-len buf p blk-end 0 base max-blk prior max-out (- blk-end p)))))
+
+  ;; Validate one compressed LZ4 sequence's match offset and match length at `buf[r..blk-end)`.
+  (def- parse-match ((buf &u8-vec) (p i64) (r i64) (blk-end i64) (new-out i64)
+                     (prior-total i64) (block-max i64) (max-out i64) (indep bool)) -> i64
+    (if (< (- blk-end r) 2)
+      -7
+      (let ((offset (get-le16 buf r))
+            (win-avail (if indep new-out (+ prior-total new-out))))
+        (if (or (= offset 0) (> offset win-avail))
+          -7
+          (let* ((m-nib (fxand (get-u8 buf p) 15))
+                 (p-mext (+ r 2))
+                 (m-pack (parse-len buf p-mext blk-end m-nib (fx+ m-nib 4)
+                                    (- block-max new-out) (+ prior-total new-out) max-out)))
+            (if (< m-pack 0)
+              m-pack
+              (let ((cons (+ 2 (pack-cons m-pack))))
+                (if (>= (+ r cons) blk-end) -7 (+ (* cons 16777216) (pack-val m-pack))))))))))
+
+  ;; Parse one LZ4 sequence's token & literals at `buf[p..blk-end)`.
+  (def- parse-lit ((buf &u8-vec) (p i64) (blk-end i64) (out-pos i64)
+                   (prior-total i64) (block-max i64) (max-out i64)) -> i64
+    (let* ((lit-nib (fxshr (get-u8 buf p) 4))
+           (lp (parse-len buf (+ p 1) blk-end lit-nib lit-nib
+                          (- block-max out-pos) (+ prior-total out-pos) max-out)))
+      (if (< lp 0)
+        lp
+        (let* ((lit-len (pack-val lp))
+               (p-lit (+ (+ p 1) (pack-cons lp))))
+          (if (> lit-len (- blk-end p-lit))
+            -7
+            (+ (* (- (+ p-lit lit-len) p) 16777216) lit-len))))))
+
+  ;; Validate all sequences in one compressed LZ4 block `buf[p..blk-end)`.
+  (def- validate-comp-block ((buf &u8-vec) (p i64) (blk-end i64) (out-pos i64)
+                             (prior-total i64) (block-max i64) (max-out i64)
+                             (indep bool) (last-match i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p blk-end) -7)
+      ((<= rem 0) -7)
+      (t
+       (let ((lp (parse-lit buf p blk-end out-pos prior-total block-max max-out)))
+         (if (< lp 0)
+           lp
+           (let* ((lit-len (pack-val lp))
+                  (r (+ p (pack-cons lp)))
+                  (new-out (+ out-pos lit-len)))
+             (if (= r blk-end)
+               (check-final-lit last-match lit-len new-out)
+               (let ((mp (parse-match buf p r blk-end new-out prior-total block-max max-out indep)))
+                 (if (< mp 0)
+                   mp
+                   (validate-comp-block buf (+ r (pack-cons mp)) blk-end (+ new-out (pack-val mp))
+                                        prior-total block-max max-out indep new-out (- rem 1)))))))))))
+
+  ;; 4. LZ4 Frame v1.6.4 Block-Chain Loop & Header/Skippable Frame Validators
+  (def- bd-max-bytes ((bd i64)) -> i64
+    (if (not (= (fxand bd 143) 0))
+      0
+      (case (fxand (fxshr bd 4) 7)
+        (4 65536)
+        (5 262144)
+        (6 1048576)
+        (7 4194304)
+        (else 0))))
+
+  ;; Finalize frame at `EndMark`, checking `Content_Size`, uncompressed `Content_Checksum`, and trailing.
+  (def- finish-frame-into ((buf &u8-vec) (first-blk i64) (bp i64) (end i64) (flags i64)
+                           (flg i64) (bmax i64) (has-csize i64) (csize i64)
+                           (has-ccksum i64) (has-dict i64) (bcount i64) (total-dec i64)
+                           (all-uncomp bool) (meta !i64-vec)) -> !i64-vec
+    (let ((need-ck (if (= has-ccksum 1) 4 0)))
+      (cond
+        ((< (- end bp) need-ck) (meta-fail meta -6))
+        ((< bp first-blk) (meta-fail meta -6))
+        ((and (= has-csize 1) (not (= total-dec csize))) (meta-fail meta -8))
+        ((and (= has-ccksum 1) all-uncomp
+              (not (= (get-le32 buf bp)
+                      (xxh-uncomp-chain buf first-blk 0 0 bp (not (= (fxand flg 16) 0))
+                                        total-dec 606290984 2246822519 0 1640531535
+                                        0 0 0 0 0 (+ (- bp first-blk) 1)))))
+         (meta-fail meta -10))
+        ((and (< (+ bp need-ck) end) (not (flag-set? flags 1))) (meta-fail meta -11))
+        (t
+         (meta-write meta (+ bp need-ck) bmax bcount total-dec has-csize
+                     (if (= has-csize 1) csize -1) has-ccksum has-dict (+ bp need-ck) flg)))))
+
+  ;; Validate one non-EndMark data block (`word != 0`), returning decoded bytes or `-6`/`-7`/`-8`.
+  (def- check-one-block ((buf &u8-vec) (bp i64) (end i64) (word i64) (flg i64) (bmax i64)
+                         (max-out i64) (max-blks i64) (bcount i64) (total-dec i64)) -> i64
+    (let* ((uncomp (>= word 2147483648))
+           (bsz (fxand word 2147483647))
+           (has-bck (not (= (fxand flg 16) 0)))
+           (bck-sz (if has-bck 4 0)))
+      (cond
+        ((>= bcount max-blks) -8)
+        ((> bsz bmax) -6)
+        ((< (- end bp) (+ bsz bck-sz)) -6)
+        ((and has-bck (not (= (lz4-xxh32 buf bp bsz) (get-le32 buf (+ bp bsz))))) -6)
+        (uncomp (if (> bsz (- max-out total-dec)) -8 bsz))
+        ((<= bsz 0) -7)
+        (t
+         (validate-comp-block buf bp (+ bp bsz) 0 total-dec bmax max-out
+                              (not (= (fxand flg 32) 0)) -1 bsz)))))
+
+  ;; Walk all data blocks from `cur` through `EndMark` (`0x00000000`) and finalize `meta`.
+  (def- scan-blocks-into ((buf &u8-vec) (first-blk i64) (cur i64) (end i64) (flags i64)
+                          (flg i64) (bmax i64) (has-csize i64) (csize i64)
+                          (has-ccksum i64) (has-dict i64) (max-out i64) (max-blks i64)
+                          (bcount i64) (total-dec i64) (all-uncomp bool)
+                          (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((< (- end cur) 4) (meta-fail meta -6))
+      ((<= rem 0) (meta-fail meta -6))
+      (t
+       (let ((word (get-le32 buf cur))
+             (bp (+ cur 4)))
+         (if (= word 0)
+           (finish-frame-into buf first-blk bp end flags flg bmax has-csize csize
+                              has-ccksum has-dict bcount total-dec all-uncomp meta)
+           (let ((dec (check-one-block buf bp end word flg bmax max-out max-blks bcount total-dec)))
+             (if (< dec 0)
+               (meta-fail meta dec)
+               (let ((bsz (fxand word 2147483647))
+                     (bck-sz (if (= (fxand flg 16) 0) 0 4)))
+                 (scan-blocks-into buf first-blk (+ (+ bp bsz) bck-sz) end flags flg bmax
+                                   has-csize csize has-ccksum has-dict max-out max-blks
+                                   (+ bcount 1) (+ total-dec dec)
+                                   (and all-uncomp (>= word 2147483648)) meta (- rem 1))))))))))
+
+  ;; Validate a standard LZ4 Frame v1.6.4 starting at `buf[pos..end)` after magic check.
+  (def- validate-std-frame ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                            (max-out i64) (max-blks i64) (meta !i64-vec)) -> !i64-vec
+    (if (< (- end pos) 7)
+      (meta-fail meta -2)
+      (let* ((flg (get-u8 buf (+ pos 4)))
+             (bd (get-u8 buf (+ pos 5)))
+             (bmax (bd-max-bytes bd)))
+        (if (or (not (= (fxand flg 194) 64)) (= bmax 0))
+          (meta-fail meta -3)
+          (let* ((has-csize (if (= (fxand flg 8) 0) 0 1))
+                 (has-ccksum (if (= (fxand flg 4) 0) 0 1))
+                 (has-dict (if (= (fxand flg 1) 0) 0 1))
+                 (q (+ pos 6))
+                 (hc-pos (+ (+ q (if (= has-csize 1) 8 0)) (if (= has-dict 1) 4 0))))
+            (cond
+              ((>= hc-pos end) (meta-fail meta -4))
+              ((and (= has-dict 1) (flag-set? flags 2)) (meta-fail meta -4))
+              ((and (= has-csize 1) (>= (get-le32 buf (+ q 4)) 268435456)) (meta-fail meta -4))
+              (t
+               (let ((csize (if (= has-csize 1)
+                              (+ (get-le32 buf q) (* (get-le32 buf (+ q 4)) 4294967296))
+                              -1)))
+                 (cond
+                   ((and (= has-csize 1) (> csize max-out)) (meta-fail meta -4))
+                   ((not (= (fxand (fxshr (lz4-xxh32 buf (+ pos 4) (- hc-pos (+ pos 4))) 8) 255)
+                            (get-u8 buf hc-pos)))
+                    (meta-fail meta -5))
+                   (t
+                    (let ((first-blk (+ hc-pos 1)))
+                      (scan-blocks-into buf first-blk first-blk end flags flg bmax
+                                        has-csize csize has-ccksum has-dict max-out max-blks
+                                        0 0 t meta (- end hc-pos)))))))))))))
+
+  ;; Validate an LZ4 skippable frame (`0x184D2A50..0x184D2A5F`) at `buf[pos..end)`.
+  (def- validate-skip-frame ((buf &u8-vec) (pos i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((flag-set? flags 4) (meta-fail meta -9))
+      ((< (- end pos) 8) (meta-fail meta -9))
+      (t
+       (let ((ssz (get-le32 buf (+ pos 4)))
+             (body (+ pos 8)))
+         (if (> ssz (- end body))
+           (meta-fail meta -9)
+           (let ((next-pos (+ body ssz)))
+             (if (and (< next-pos end) (not (flag-set? flags 1)))
+               (meta-fail meta -11)
+               (meta-write meta next-pos 0 0 0 0 -1 0 0 next-pos 0))))))))
+
+  ;; Zero-alloc linear O(n) Official LZ4 Frame v1.6.4 + Skippable Frame validator populating `meta[0..9]`.
+  ;; Verifies magic, FLG/BD, optional Content_Size/DictID, exact xxHash32 HC, block framing,
+  ;; optional Block_Checksum, exact compressed block sequences (dictionary-free match history
+  ;; matching `lib/lz4.aln`: rejects external-dictionary back-references with `-7`), signed 61-bit
+  ;; `i64` bomb caps (`0 .. 2^60 - 1`), EndMark, Content_Checksum (exact xxHash32 in a second
+  ;; linear O(n) streaming pass on uncompressed-only frames; compressed frames defer content
+  ;; checksum verification to `lib/lz4.aln`), and trailing-byte policy.
+  ;; Error hygiene: when `len(meta) < 10`, all available slots `0..len(meta)-1` are set to `-1`;
+  ;; when `len(meta) >= 10`, slot `0` receives the error code `rc < 0`, slots `1..9` are set
+  ;; to `-1`, and slots `>= 10` are left untouched.
+  (def lz4-validate-frame-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                (max-output-bytes i64) (max-blocks i64)
+                                (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) (meta-fail meta -1))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (lz4-flags-valid? flags))
+           (< max-output-bytes 0) (< max-blocks 0))
+       (meta-fail meta -1))
+      ((< (- end pos) 4) (meta-fail meta -2))
+      (t
+       (let ((magic (get-le32 buf pos)))
+         (cond
+           ((= magic 407708164)
+            (validate-std-frame buf pos end flags max-output-bytes max-blocks meta))
+           ((= (fxand magic 4294967280) 407710288)
+            (validate-skip-frame buf pos end flags meta))
+           (t (meta-fail meta -2)))))))
+
+  ;; Convenience LZ4 Frame v1.6.4 validator returning `next_pos > 0` or `-1..-11`.
+  ;; Compressed frames verify full header/block/sequence bounds and defer content checksum
+  ;; verification to `lib/lz4.aln`.
+  (def lz4-validate-frame ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (max-output-bytes i64) (max-blocks i64)) -> i64
+    (lz4-meta-rc
+      (lz4-validate-frame-into buf pos end flags max-output-bytes max-blocks (lz4-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `lz4-validate-frame` returns `> 0`.
+  (def lz4-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (max-output-bytes i64) (max-blocks i64)) -> bool
+    (> (lz4-validate-frame buf pos end flags max-output-bytes max-blocks) 0))
+
+  ;; 5. Canonical Zero-Alloc Uncompressed LZ4 Frame v1.6.4 Encoder
+  ;; Copy `n` bytes from `src[so..so+n)` into `dst[do..do+n)` (tail-recursive, zero-alloc).
+  (def- copy-u8-loop ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t
+       (copy-u8-loop (put-u8 dst (+ doff i) (get-u8 src (+ soff i)))
+                     doff src soff (+ i 1) n (- rem 1)))))
+
+  ;; Exact encoded byte length of canonical uncompressed LZ4 Frame v1.6.4 (`-1` on invalid length).
+  ;; Uses 64 KiB (`65536 B`) block cap, `C.Size`, `C.Checksum`, `EndMark`, and exact `xxHash32`.
+  (def lz4-encode-uncomp-size ((src-len i64)) -> i64
+    (if (or (< src-len 0) (> src-len 67108864))
+      -1
+      (let ((nblks (if (= src-len 0) 0 (+ (div-pos (- src-len 1) 65536) 1))))
+        (+ (+ 23 src-len) (* nblks 4)))))
+
+  ;; Pre-validate uncompressed LZ4 Frame encoder arguments and `dst[wp..dst-len)` capacity.
+  ;; Returns exact encoded size on success, `-1` on invalid args/bounds, or `-12` on undersized `dst`.
+  (def lz4-encode-uncomp-check ((src-len i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (lz4-encode-uncomp-size src-len)))
+      (cond
+        ((or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+        ((< (- dst-len wp) sz) -12)
+        (t sz))))
+
+  ;; Emit 64 KiB uncompressed data blocks (`bit 31` set) for `src[soff..soff+left)` into `dst[dp..)`.
+  (def- write-uncomp-blocks ((dst !u8-vec) (dp i64) (src &u8-vec) (soff i64) (left i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= left 0) dst)
+      ((<= rem 0) dst)
+      (t
+       (let* ((chunk (if (> left 65536) 65536 left))
+              ((d0 !u8-vec) (put-le32 dst dp (+ 2147483648 chunk)))
+              ((d1 !u8-vec) (copy-u8-loop d0 (+ dp 4) src soff 0 chunk chunk)))
+         (write-uncomp-blocks d1 (+ (+ dp 4) chunk) src (+ soff chunk) (- left chunk) (- rem 1))))))
+
+  ;; Compute canonical LZ4 header checksum `HC` over 10-byte descriptor (`FLG=0x6C`, `BD=0x40`, `src-len`).
+  (def- xxh32-uncomp-hdr ((src-len i64)) -> i64
+    (let* ((w0 (+ 16492 (* (fxand src-len 65535) 65536)))
+           (w1 (fxand (fxshr src-len 16) 65535))
+           (h1 (xxh-step4 374761403 w0))
+           (h2 (xxh-step4 h1 w1))
+           (h3 (xxh-step1 (xxh-step1 h2 0) 0)))
+      (fxand (fxshr (xxh-avalanche h3) 8) 255)))
+
+  ;; Zero-alloc canonical Official LZ4 Frame v1.6.4 uncompressed encoder into caller `dst[wp..)`.
+  ;; Emits magic `0x184D2204`, `FLG=0x6C` (`B.Indep|C.Size|C.Checksum`), `BD=0x40` (64 KiB),
+  ;; 8-byte `Content_Size`, exact `xxHash32` `HC`, uncompressed block(s) with bit 31 set,
+  ;; `EndMark` (`0x00000000`), and exact `xxHash32` `Content_Checksum`.
+  ;; Leaves `dst` completely untouched on `-1` (invalid args/span) or `-12` (undersized `dst`).
+  (def lz4-encode-uncomp-into ((src &u8-vec) (src-off i64) (src-len i64)
+                               (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len src) src-off src-len))
+            (< (lz4-encode-uncomp-check src-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* ((sz (lz4-encode-uncomp-size src-len))
+             (nblks (if (= src-len 0) 0 (+ (div-pos (- src-len 1) 65536) 1)))
+             (hc (xxh32-uncomp-hdr src-len))
+             (ccksum (lz4-xxh32 src src-off src-len))
+             (endm-pos (- (+ wp sz) 8))
+             ((d0 !u8-vec) (put-le32 dst wp 407708164))
+             ((d1 !u8-vec) (put-u8 (put-u8 d0 (+ wp 4) 108) (+ wp 5) 64))
+             ((d2 !u8-vec) (put-le32 (put-le32 d1 (+ wp 6) src-len) (+ wp 10) 0))
+             ((d3 !u8-vec) (put-u8 d2 (+ wp 14) hc))
+             ((d4 !u8-vec) (write-uncomp-blocks d3 (+ wp 15) src src-off src-len nblks)))
+        (put-le32 (put-le32 d4 endm-pos 0) (+ endm-pos 4) ccksum)))))
