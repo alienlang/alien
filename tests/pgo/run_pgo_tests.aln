@@ -1850,6 +1850,102 @@
     (pt-run-fail-sent-sub s2 "R5.sol-m1d-btbl3-unmapped-nul-fails-closed-untouched-out"
       (cat conv " --bin " b3-bad " --in " pf-b3 " --out " sent) sent "malformed BTBL3 name pointer")))
 
+;; Regression test: perf format excludes synthetic non-user frames ([alien-rt], [unknown], [vdso], [kernel...], _[k])
+;; from f/c records and breaks direct caller->callee adjacency across synthetic gaps, while --profile-json and folded
+;; inputs preserve genuine quoted Alien user symbol names like [worker] and task_[k].
+(def- pt-run-synthetic-frame-filter ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((conv "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln")
+         (rt-blk (cat "app 1234 1.000000: 1 cpu-clock:\n"
+                      "\t7fff0001 do_syscall_64 ([kernel.kallsyms])\n"
+                      "\t400010 [alien-rt] (app)\n"
+                      "\t7f000010 [unknown] (/lib/libc.so)\n"
+                      "\t7fff8000 [vdso] ([vdso])\n\n"))
+         ;; Positive adjacent case: [unknown] -> foo -> bar -> [alien-rt] -> page_fault_[k]
+         (usr-blk (cat "app 1234 2.000000: 1 cpu-clock:\n"
+                       "\t7fff0002 page_fault ([kernel.kallsyms])\n"
+                       "\t400010 [alien-rt] (app)\n"
+                       "\t400200 bar+0x4 (app)\n"
+                       "\t400100 foo+0x8 (app)\n"
+                       "\t7f000010 [unknown] (/lib/libc.so)\n\n"))
+         (perf-p (cat d "/syn_dom.perf"))
+         (out-p (cat d "/syn_dom.alnpgo"))
+         (_wp (write-file perf-p (cat (pt-rep-str rt-blk 1000 nil) (pt-rep-str usr-blk 10 nil))))
+         (s0 (pt-run-eq st "T6.perf-excludes-synthetic-nonuser-frames-and-preserves-maxfn"
+               (cat conv " --in " perf-p " --out " out-p " && "
+                    conv " --validate " out-p " >/dev/null && "
+                    "! grep -qE '\\[alien-rt\\]|\\[unknown\\]|\\[vdso\\]|\\[kernel|_\\[k\\]' " out-p " && "
+                    "grep -q '^f foo 4$' " out-p " && "
+                    "grep -q '^f bar 4$' " out-p " && "
+                    "grep -q '^c foo bar 4$' " out-p " && "
+                    "ld=$(./build/alien-compiler --call xa-pgo-load-direct --args '(\"" out-p "\")') && "
+                    "printf '%s\\n' \"$ld\" | grep -q '^#(t #<map:2> #<map:1> #<map:0> #<map:0> 4 '") 0))
+         ;; Positive --bin BTBL3 adjacent case: loop_fn -> h1 -> [alien-rt]
+         (bin-p (cat d "/b_x64"))
+         (img (read-file bin-p))
+         (tab (match (prof/elf-symtab img) ((r/Ok v) v) ((r/Err _e) (vec))))
+         (va-loop (pt-find-sym-va tab 0 (vec-len tab) "loop_fn"))
+         (va-h1 (pt-find-sym-va tab 0 (vec-len tab) "h1"))
+         (bin-rt-blk (cat "b_x64 1234 1.000000: 1 cpu-clock:\n"
+                          "\t400010 [unknown] (" bin-p ")\n\n"))
+         (bin-usr-blk (cat "b_x64 1234 2.000000: 1 cpu-clock:\n"
+                           "\t400010 [unknown] (" bin-p ")\n"
+                           "\t" (pt-hex-u64-l (fx+ va-h1 1) nil) " [unknown] (" bin-p ")\n"
+                           "\t" (pt-hex-u64-l (fx+ va-loop 1) nil) " [unknown] (" bin-p ")\n\n"))
+         (bperf-p (cat d "/syn_bin.perf"))
+         (bout-p (cat d "/syn_bin.alnpgo"))
+         (_wbp (write-file bperf-p (cat (pt-rep-str bin-rt-blk 1000 nil) (pt-rep-str bin-usr-blk 10 nil))))
+         (s1 (pt-run-eq s0 "T6.perf-bin-btbl3-excludes-alien-rt-and-preserves-maxfn"
+               (cat conv " --bin " bin-p " --in " bperf-p " --out " bout-p " && "
+                    conv " --validate " bout-p " >/dev/null && "
+                    "! grep -qE '\\[alien-rt\\]|\\[unknown\\]|\\[vdso\\]|\\[kernel|_\\[k\\]' " bout-p " && "
+                    "grep -q '^f loop_fn 4$' " bout-p " && "
+                    "grep -q '^f h1 4$' " bout-p " && "
+                    "grep -q '^c loop_fn h1 4$' " bout-p " && "
+                    "ld=$(./build/alien-compiler --call xa-pgo-load-direct --args '(\"" bout-p "\")') && "
+                    "printf '%s\\n' \"$ld\" | grep -q '^#(t #<map:2> #<map:1> #<map:0> #<map:0> 4 '") 0))
+         ;; Negative bridging case: foo -> [alien-rt]|[unknown]|page_fault_[k] -> bar emits NO c foo bar edge
+         (gap-p (cat d "/syn_gap.perf"))
+         (gout-p (cat d "/syn_gap.alnpgo"))
+         (_wgp (write-file gap-p
+                 (cat "app 1234 1.000000: 1 cpu-clock:\n"
+                      "\t400200 bar+0x4 (app)\n"
+                      "\t400010 [alien-rt] (app)\n"
+                      "\t400100 foo+0x8 (app)\n\n"
+                      "app 1234 2.000000: 1 cpu-clock:\n"
+                      "\t400200 bar+0x4 (app)\n"
+                      "\t7f000010 [unknown] (/lib/libc.so)\n"
+                      "\t400100 foo+0x8 (app)\n\n"
+                      "app 1234 3.000000: 1 cpu-clock:\n"
+                      "\t400200 bar+0x4 (app)\n"
+                      "\t7fff0002 page_fault ([kernel.kallsyms])\n"
+                      "\t400100 foo+0x8 (app)\n\n")))
+         (s2 (pt-run-eq s1 "T6.perf-synthetic-gap-breaks-caller-callee-adjacency"
+               (cat conv " --in " gap-p " --out " gout-p " && "
+                    conv " --validate " gout-p " >/dev/null && "
+                    "! grep -qE '\\[alien-rt\\]|\\[unknown\\]|\\[vdso\\]|\\[kernel|_\\[k\\]' " gout-p " && "
+                    "grep -q '^f foo [1-9]' " gout-p " && "
+                    "grep -q '^f bar [1-9]' " gout-p " && "
+                    "! grep -q '^c ' " gout-p) 0))
+         ;; Quoted user-symbol preservation: --profile-json and folded keep [worker] and task_[k]
+         (jsym-p (cat d "/syn_user.json"))
+         (jout-p (cat d "/syn_user_json.alnpgo"))
+         (fsym-p (cat d "/syn_user.folded"))
+         (fout-p (cat d "/syn_user_folded.alnpgo"))
+         (_wjs (write-file jsym-p
+                 "{\"profile\":[{\"fn\":\"[worker]\",\"calls\":10,\"cycles\":100},{\"fn\":\"task_[k]\",\"calls\":10,\"cycles\":80}]}\n"))
+         (_wfs (write-file fsym-p "[worker];task_[k] 10\n"))
+         (s3 (pt-run-eq s2 "T6.profile-json-preserves-bracketed-and-k-user-symbols"
+               (cat conv " --in " jsym-p " --out " jout-p " && "
+                    conv " --validate " jout-p " >/dev/null && "
+                    "grep -q '^f \\[worker\\] [1-9]' " jout-p " && "
+                    "grep -q '^f task_\\[k\\] [1-9]' " jout-p) 0)))
+    (pt-run-eq s3 "T6.folded-preserves-bracketed-and-k-user-symbols-and-edge"
+      (cat conv " --in " fsym-p " --out " fout-p " && "
+           conv " --validate " fout-p " >/dev/null && "
+           "grep -q '^f \\[worker\\] [1-9]' " fout-p " && "
+           "grep -q '^f task_\\[k\\] [1-9]' " fout-p " && "
+           "grep -q '^c \\[worker\\] task_\\[k\\] [1-9]' " fout-p) 0)))
+
 ;; Execute all T1-T6 verification phases inside isolated temp directory `d` and exit 0 iff FAIL == 0.
 (def- pt-run-all ((d str)) -> i64 (!io !fs !exec !try)
   (let* ((_f (pt-write-fixtures d))
@@ -1874,9 +1970,10 @@
          (s12 (pt-run-r3-airh-oracles d s11))
          (s13 (pt-run-r3-wasm-a64-cli d s12))
          (s14 (pt-run-r4-regressions d s13))
-         (s15 (pt-run-r5-regressions d s14)))
-    (print (cat "=== PGO T1-T6 SUMMARY: PASS=" (str (at s15 0)) " FAIL=" (str (at s15 1)) " SKIP=" (str (at s15 2)) " ==="))
-    (if (fx= (at s15 1) 0) 0 1)))
+         (s15 (pt-run-r5-regressions d s14))
+         (s16 (pt-run-synthetic-frame-filter d s15)))
+    (print (cat "=== PGO T1-T6 SUMMARY: PASS=" (str (at s16 0)) " FAIL=" (str (at s16 1)) " SKIP=" (str (at s16 2)) " ==="))
+    (if (fx= (at s16 1) 0) 0 1)))
 
 ;; Run all T1-T6 verification phases inside an isolated sh/with-temp-dir scratch directory and exit 0 iff FAIL == 0.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
