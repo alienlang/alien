@@ -293,22 +293,18 @@
           (progn
             (if (or (!= c 0) (< bn 0) (> bn 2147483647)) (return -1))
             (if (= b 0) (return bn))
-            (if (or (< a 0) (>= a bn)) (return -1))
-            (return (at buf a))))
+            (return (if (and (>= a 0) (< a bn)) (at buf a) -1))))
         (if (= mode 1)
           (progn
             (if (or (<= b 0) (> b 536870912) (< a 0) (>= a b)) (return -1))
             (let ((off i64 (shl a 2)))
-              (if (or (< off 0) (> (+ off 4) bn)) (return -1))
-              (return (load-u32 buf off)))))
+              (return (if (<= (+ off 4) bn) (load-u32 buf off) -1)))))
         (if (= mode 2)
           (progn
             (if (or (< a 1) (> a 4096) (< b 1) (> b 4096)) (return -1))
             (let ((px i64 (* a b)))
-              (if (!= c 0)
-                (return (if (> bn 0) (* 6 px) -1))
-                (let ((need i64 (* 3 px)))
-                  (return (if (= bn need) need -1)))))))
+              (if (!= c 0) (return (if (> bn 0) (* 6 px) -1)))
+              (return (if (= bn (* 3 px)) (* 3 px) -1)))))
         (return -1)))))
 
 ;; Wave E6 host open leaf (atom-safe, 0 div, 0 OOB traps, 0 FP/SIMD).
@@ -352,7 +348,32 @@
           (put-u32! st16 12 0)
           (return 0))))))
 
+;; Wave E7 pool & open leaves: bounded spin-budget check and cgroup v2 ancestor path walk (0 OOB traps).
+(def- xa-mlm-host-e7 ()
+  '(;; Two-phase bounded spin-budget check:
+    ;; now_ns==0 -> 0 (keep spinning), 1 (expired), or 2 (sample monotonic clock and re-call with now_ns!=0).
+    ;; now_ns!=0 -> records initial *t0 when 0, returns 1 iff now_ns < *t0 or (now_ns - *t0) >= budget_ns (unsigned).
+    (def ampk_pool_e7_spin_expired ((spins i64) (fast-spins i64) (budget-ns i64) (now-ns i64)
+                                    (t0-buf (slice u8 mut))) -> i64
+      (if (< (len t0-buf) 8) (return 1))
+      (if (= now-ns 0)
+        (return (if (u< spins fast-spins) 0
+                  (if (or (= budget-ns 0) (not (u< spins 2097152))) 1
+                    (if (!= (bit-and spins 1023) 0) 0 2)))))
+      (let ((t0 i64 (load-u64 t0-buf 0)))
+        (if (= t0 0) (progn (put-u64! t0-buf 0 now-ns) (return 0)))
+        (return (if (or (u< now-ns t0) (not (u< (- now-ns t0) budget-ns))) 1 0))))
+
+    ;; Step cgroup v2 path dir[0..cur) up one parent component, stopping at mount root dlen; returns next cur or -1.
+    (def ampk_open_e7_cg_parent ((dir (slice u8)) (cur i64) (dlen i64)) -> i64
+      (let ((dn i64 (len dir)))
+        (if (or (< dlen 0) (<= cur dlen) (> cur dn) (> dn 65536)) (return -1))
+        (while (and (> cur dlen) (> cur 0) (<= cur dn))
+          (if (= (at dir (- cur 1)) 47) (break))
+          (set! cur (- cur 1)))
+        (return (if (> cur dlen) (- cur 1) cur))))))
+
 ;; Combined freestanding Typed Alien-S source compiled via build_fs_leaf_obj.aln into host_e3_native.o.
 (def xa-mlm-host-e3-src ()
   (append (xa-mlm-host-e3-ffi) (xa-mlm-host-e3-pool) (xa-mlm-host-e4-open)
-          (xa-mlm-host-e5) (xa-mlm-host-e6)))
+          (xa-mlm-host-e5) (xa-mlm-host-e6) (xa-mlm-host-e7)))
