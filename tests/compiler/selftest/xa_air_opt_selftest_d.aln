@@ -576,7 +576,9 @@
             (xa-air-opt-licm-st-check (and (null (xa-air-v-get-attr bm "bmask"))
                                            (not (null (xa-air-v-get-attr bm "pure"))))
               "ipa-drop-bmask"))
-          (append (xa-air-ipa-ret-selftest) (append (xa-air-opt-ipa-inc-parity-selftest) (xa-air-opt-vt-budget-multi-dst-selftest))))))))
+          (append (xa-air-ipa-ret-selftest)
+            (append (xa-air-opt-ipa-inc-parity-selftest)
+              (append (xa-air-opt-vt-budget-multi-dst-selftest) (xa-air-opt-r3-r5-guard-pins-selftest)))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -2134,6 +2136,24 @@
              (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
              (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
                    (xa-air-r3-ml-loop-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod m1)))))
+
+;; Map `xa-air-opt-r5-post-fn` over a list of AIR-L functions.
+(def- xa-air-r5-post-map (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-r5-post-map (cdr fns) (cons (xa-air-opt-r5-post-fn (car fns)) acc))))
+
+;; Parse AIR-L text `txt`, verify input & output via `xa-air-verify-mod`, run `xa-air-opt-r5-post-fn`, and print.
+(def xa-air-opt-r5-post-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-r5-post-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
              (e1 (xa-air-verify-mod m1))
              (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
         (xa-air-print-mod m1)))))
@@ -5036,4 +5056,64 @@
                                   (xa-append-fast (xa-air-twin-st-r2u-nest-peak-exit)
                                   (xa-append-fast (xa-air-twin-st-r3ip-light-peak) (xa-air-twin-st-af-tk-parity-all))))))))))))))))))
     (xa-air-opt-licm-st-fails rs nil)))
+
+;; Mutant-killing regression pins for R1 equivalence guards:
+;; (a) `r5` exhausted-budget check `(not (cdr inv0))`: a loop with 8 invariant header params (>6 round budget) where
+;;     `f3` stays `eq` to `fn0` MUST still run the second invariant pass and hoist all 8 invariants (leaving only 2 params).
+;; (b) `r3` join-val check `xa-air-opt-sf-has-join-val-p`: a multi-latch `i64`-only loop exiting through a two-exit
+;;     `val (fix)` join block MUST still run `uiv2` and unbox the join param + eliminate the fixnum tag check.
+(def xa-air-opt-r3-r5-guard-pins-selftest ()
+  (let* ((ir-r5 (cat "(air-module m (func r5_inv8 ((n i64) (a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val)) -> (i64)"
+                     " (attrs (effects div) loop-opt)"
+                     " (block entry ((n i64) (a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val))"
+                     "   (jump lh (i 0) (i 0) a0 a1 a2 a3 a4 a5 a6 a7))"
+                     " (block lh ((iv i64) (acc i64) (k0 val) (k1 val) (k2 val) (k3 val) (k4 val) (k5 val) (k6 val) (k7 val))"
+                     "   (attrs loop-header) (= (c b1) (l.lt iv n)) (br c body exit))"
+                     " (block body ()"
+                     "   (= (b0 i64) (l.val.bits k0)) (= (b1 i64) (l.val.bits k1)) (= (b2 i64) (l.val.bits k2)) (= (b3 i64) (l.val.bits k3))"
+                     "   (= (b4 i64) (l.val.bits k4)) (= (b5 i64) (l.val.bits k5)) (= (b6 i64) (l.val.bits k6)) (= (b7 i64) (l.val.bits k7))"
+                     "   (= (s0 i64) (l.add acc b0)) (= (s1 i64) (l.add s0 b1)) (= (s2 i64) (l.add s1 b2)) (= (s3 i64) (l.add s2 b3))"
+                     "   (= (s4 i64) (l.add s3 b4)) (= (s5 i64) (l.add s4 b5)) (= (s6 i64) (l.add s5 b6)) (= (s7 i64) (l.add s6 b7))"
+                     "   (= (iv1 i64) (l.add iv (i 1))) (jump lh iv1 s7 k0 k1 k2 k3 k4 k5 k6 k7))"
+                     " (block exit () (ret acc))))"))
+         (pr5 (xa-air-parse-str ir-r5))
+         (m5-0 (if (xa-air-err-p pr5) nil (cdr pr5)))
+         (v5-0 (and (not (null m5-0)) (car (xa-air-verify-mod m5-0))))
+         (f5-1 (if v5-0 (xa-air-opt-r5-post-fn (car (xa-air-mod-funcs m5-0))) nil))
+         (m5-1 (if (null f5-1) nil (xa-air-mk-mod (xa-air-mod-name m5-0) (xa-air-mod-data m5-0) (list f5-1) (xa-air-mod-attrs m5-0))))
+         (v5-1 (and (not (null m5-1)) (car (xa-air-verify-mod m5-1))))
+         (lh5 (if v5-1 (vec-ref (xa-air-fn-blocks f5-1) (get (xa-air-fn-blkidx f5-1) "lh")) nil))
+         (ok-r5 (and v5-1 (not (null lh5)) (fx= (xa-list-len (xa-air-blk-params lh5)) 2)))
+         (ir-r3 (cat "(air-module m (func r3_join_val ((c b1) (n i64) (a i64) (b i64)) -> (i64)"
+                     " (attrs (effects div) loop-opt)"
+                     " (block entry ((c b1) (n i64) (a i64) (b i64)) (jump lh (i 0)))"
+                     " (block lh ((i i64)) (attrs loop-header) (= (done b1) (l.ge i n)) (br done pick step))"
+                     " (block step () (= (i1 i64) (l.add i (i 1))) (= (ev i64) (l.and i (i 1))) (= (is0 b1) (l.eq ev (i 0))) (br is0 l1 l2))"
+                     " (block l1 () (jump lh i1)) (block l2 () (jump lh i1))"
+                     " (block pick () (br c ex1 ex2))"
+                     " (block ex1 () (= (as i64) (l.shl a (i 3))) (= (av val) (l.fix.word as) (attr tag0 t)) (jump jn av))"
+                     " (block ex2 () (= (bs i64) (l.shl b (i 3))) (= (bv val) (l.fix.word bs) (attr tag0 t)) (jump jn bv))"
+                     " (block jn ((jv val (fix))) (= (jb i64) (l.val.bits jv)) (= (tag i64) (l.and jb (i 7)))"
+                     "   (= (is_fix b1) (l.eq tag (i 0))) (= (res i64) (l.sar jb (i 3))) (= (out i64) (l.select is_fix res (i 0))) (ret out))))"))
+         (pr3 (xa-air-parse-str ir-r3))
+         (m3-0 (if (xa-air-err-p pr3) nil (cdr pr3)))
+         (v3-0 (and (not (null m3-0)) (car (xa-air-verify-mod m3-0))))
+         (f3-0 (if v3-0 (car (xa-air-mod-funcs m3-0)) nil))
+         (b3-0 (if (null f3-0) nil (xa-air-fn-blocks f3-0)))
+         (pre-r3 (and (not (null b3-0)) (not (xa-air-opt-sf-has-uiv-cand-p b3-0 1 (vec-len b3-0)))
+                      (xa-air-opt-sf-has-join-val-p b3-0 1 (vec-len b3-0))))
+         (f3-1 (if v3-0 (xa-air-opt-r3-ml-loop-fn f3-0) nil))
+         (m3-1 (if (null f3-1) nil (xa-air-mk-mod (xa-air-mod-name m3-0) (xa-air-mod-data m3-0) (list f3-1) (xa-air-mod-attrs m3-0))))
+         (v3-1 (and (not (null m3-1)) (car (xa-air-verify-mod m3-1))))
+         (jn3 (if v3-1 (vec-ref (xa-air-fn-blocks f3-1) (get (xa-air-fn-blkidx f3-1) "jn")) nil))
+         (jn3-ps (if (null jn3) nil (xa-air-blk-params jn3)))
+         (jn3-iv (if (null jn3) (vec) (xa-air-blk-insts jn3)))
+         (ok-r3 (and pre-r3 v3-1 (pairp jn3-ps) (null (cdr jn3-ps))
+                     (equal (str (xa-air-v-param-type (car jn3-ps))) "i64")
+                     (fx= (xa-air-opt-st-count-op-insts jn3-iv 0 (vec-len jn3-iv) "l.val.bits" 0) 0)
+                     (fx= (xa-air-opt-st-count-op-insts jn3-iv 0 (vec-len jn3-iv) "l.and" 0) 0))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check ok-r5 "r5-inv0-exhausted-hoists-remaining-invariants")
+            (xa-air-opt-licm-st-check ok-r3 "r3-join-val-uiv2-unboxes-two-exit-fix-join"))
+      nil)))
 
