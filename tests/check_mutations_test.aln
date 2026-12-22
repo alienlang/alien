@@ -707,11 +707,27 @@
                     (not (vm/diag-hits-target-error? pre-hit-timeout pf 9 12))) st)))
     st))
 
+;; Pure regressions for W2E unused-linter poison specificity:
+;; `#print axioms` on a theorem whose name contains `unused` must not false-poison a clean target kill,
+;; while explicit Lean unused-linter diagnostics (`unused variable`, `unused tactic`, `unused simp argument`) still poison.
+(def- test-w2e-unused-poison ((st (pair (list str) i64))) -> (pair (list str) i64)
+  (let* ((pf "bench/verify/multipart_checked/MultipartCheckedProof.lean")
+         (ax-ok (cat pf ":159:4: error: unsolved goals\n|- 0 = -1\n"
+                     "'MultipartCheckedProof.clear_tail_parts_clears_unused' depends on axioms: [propext, Classical.choice, Quot.sound]\n"))
+         (u-var (cat pf ":159:4: error: unused variable `h`\nNote: This linter can be disabled with `set_option linter.unusedVariables false`."))
+         (u-ref (cat pf ":159:4: error: Variable name `h` is not explicitly referenced.\nNote: This linter can be disabled with `set_option linter.unusedVariables false`."))
+         (u-simp (cat pf ":159:4: error: This simp argument is unused:\n  hfoo")))
+    (chk "W2E unused poison: allows #print axioms theorem named *_unused; poisons real Lean 4.36.0 unused-linter diagnostics"
+      (and (vm/diag-hits-target-error? ax-ok pf 145 161)
+           (not (vm/diag-hits-target-error? u-var pf 145 161))
+           (not (vm/diag-hits-target-error? u-ref pf 145 161))
+           (not (vm/diag-hits-target-error? u-simp pf 145 161))) st)))
+
 ;; Run pure unit suite returning (fails . count).
 (def- run-pure-suite () -> (pair (list str) i64)
   (->> (cons nil 0) (test-core-helpers) (test-thm-spans) (test-same-line-and-scopes)
        (test-diagnostics-and-soundness) (test-manifest-and-report) (test-round6-seal)
-       (test-w2b-diag-and-fuel-fixes) (test-w2b-hardening)))
+       (test-w2b-diag-and-fuel-fixes) (test-w2b-hardening) (test-w2e-unused-poison)))
 
 ;; Live Lean 4.36.0 soundness regressions for W2B Round 3 seal:
 ;; Fix #1 (Opus M1/Sol H1 helper maxHeartbeats timeout before target rfl -> infra_error),
