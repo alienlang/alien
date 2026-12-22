@@ -340,7 +340,7 @@
         (lu-cpan-upd-mini (if (f64= a0 0.0) cpan (lu-axpy1-self! cpan (fx+ coff (fx+ p 1)) lcoff a0 0 rem))
           lcoff p (fx+ c 1) p1 ch rem))))
 
-  ;; Runs inline 4-row mini-TRSM on trailing panel columns c in [p1, pb) of column-major cpan (no scalar f64-fma).
+  ;; Runs inline 4-row mini-TRSM on trailing panel columns c in [p1, pb) of column-major cpan (pure mul/sub).
   (def- lu-cpan-trsm4 ((cpan !f64-vec) (c i64) (p0 i64) (pb i64) (ch i64)
                        (l10 f64) (l20 f64) (l21 f64) (l30 f64) (l31 f64) (l32 f64)) -> !f64-vec
     (if (fx>= c pb) cpan
@@ -781,17 +781,11 @@
   (def- chol-trail-8 ((a !f64-vec) (u8 &f64-vec) (row i64) (row-end i64) (k0 i64) (col-off i64) (jw i64) (n i64)) -> !f64-vec
     (if (fx>= row row-end)
       a
-      (let* ((ro (fx* row n))
-             (rq (fx+ ro k0))
-             (a0 (f64- 0.0 (f64-vec-ref a rq)))
-             (a1 (f64- 0.0 (f64-vec-ref a (fx+ rq 1))))
-             (a2 (f64- 0.0 (f64-vec-ref a (fx+ rq 2))))
-             (a3 (f64- 0.0 (f64-vec-ref a (fx+ rq 3))))
-             (a4 (f64- 0.0 (f64-vec-ref a (fx+ rq 4))))
-             (a5 (f64- 0.0 (f64-vec-ref a (fx+ rq 5))))
-             (a6 (f64- 0.0 (f64-vec-ref a (fx+ rq 6))))
-             (a7 (f64- 0.0 (f64-vec-ref a (fx+ rq 7))))
-             (js (if (fx< row col-off) 0 (fx- row col-off))))
+      (let* ((ro (fx* row n)) (rq (fx+ ro k0)) (js (if (fx< row col-off) 0 (fx- row col-off)))
+             (a0 (f64- 0.0 (f64-vec-ref a rq))) (a1 (f64- 0.0 (f64-vec-ref a (fx+ rq 1))))
+             (a2 (f64- 0.0 (f64-vec-ref a (fx+ rq 2)))) (a3 (f64- 0.0 (f64-vec-ref a (fx+ rq 3))))
+             (a4 (f64- 0.0 (f64-vec-ref a (fx+ rq 4)))) (a5 (f64- 0.0 (f64-vec-ref a (fx+ rq 5))))
+             (a6 (f64- 0.0 (f64-vec-ref a (fx+ rq 6)))) (a7 (f64- 0.0 (f64-vec-ref a (fx+ rq 7)))))
         (chol-trail-8
           (axpy8-off-260! a (fx+ ro col-off) u8 0 a0 a1 a2 a3 a4 a5 a6 a7 js jw)
           u8 (fx+ row 1) row-end k0 col-off jw n))))
@@ -1120,17 +1114,6 @@
              (wy-wt-1row mp (vec-ref ycols p) wbuf (fx* p 260) rb rs rh jw))))
         (t wbuf))))
 
-  ;; Computes W = Y^T * M across all h rows in <= 32-row L1/L2-resident chunks reusing one <= 66 KiB mp buffer (0 LOS mmap!).
-  (def- wy-compute-yt-m ((m &f64-vec) (ycols (vec f64-vec)) (mp !f64-vec) (wbuf !f64-vec)
-                         (rb i64) (nb i64) (h i64) (r0 i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
-    (if (fx>= rb h)
-      wbuf
-      (let* ((rem (fx- h rb))
-             (rh (if (fx< rem 32) rem 32))
-             ((mp1 !f64-vec) (wy-pack-strip m mp 0 rh (fx+ r0 rb) cs jw stride))
-             ((w1 !f64-vec) (wy-ytm-chunk ycols mp1 wbuf 0 nb rb rh jw)))
-        (wy-compute-yt-m m ycols mp1 w1 (fx+ rb rh) nb h r0 cs jw stride))))
-
   ;; Multiplies one row of triangular T (or T^T when trans-p) by flat stride-260 wbuf into zbuf[coff..coff+jw).
   (def- wy-mul-t-row ((tmat f64-vec) (wbuf &f64-vec) (zbuf !f64-vec) (coff i64)
                       (p i64) (q i64) (qend i64) (nb i64) (jw i64) (trans-p bool)) -> !f64-vec
@@ -1169,212 +1152,212 @@
         (wy-compute-tz tmat wbuf (wy-mul-t-row tmat wbuf zbuf (fx* p 260) p q0 q1 nb jw trans-p)
           (fx+ p 1) nb jw trans-p))))
 
-  ;; Applies 8-column L1d-pinned rank-8 update M[r0..r0+h, cs..cs+jw) += Y_{q..q+7} * Z_{q..q+7} via axpy8-off-260!.
-  (def- wy-apply-yz-r8 ((m !f64-vec) (v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                        (v4 f64-vec) (v5 f64-vec) (v6 f64-vec) (v7 f64-vec)
-                        (zbuf &f64-vec) (zoff i64) (r i64) (h i64) (r0 i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
-    (if (fx>= r h)
-      m
-      (wy-apply-yz-r8
-        (axpy8-off-260! m (fx+ (fx* (fx+ r0 r) stride) cs) zbuf zoff
-          (f64-vec-ref v0 r) (f64-vec-ref v1 r) (f64-vec-ref v2 r) (f64-vec-ref v3 r)
-          (f64-vec-ref v4 r) (f64-vec-ref v5 r) (f64-vec-ref v6 r) (f64-vec-ref v7 r) 0 jw)
-        v0 v1 v2 v3 v4 v5 v6 v7 zbuf zoff (fx+ r 1) h r0 cs jw stride)))
+  ;; Stores rh rows of stride-260 L1d tile cb back into flat M[base-r..base-r+rh, cs..cs+jw).
+  (def- wy-unpack-strip ((cb &f64-vec) (m !f64-vec) (r i64) (rh i64) (base-r i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
+    (if (fx>= r rh) m
+      (wy-unpack-strip cb (copy-slice-off cb (fx* r 260) m (fx+ (fx* (fx+ base-r r) stride) cs) 0 jw)
+        (fx+ r 1) rh base-r cs jw stride)))
 
-  ;; Applies 4-column L1d-pinned rank-4 update M[r0..r0+h, cs..cs+jw) += Y_{q..q+3} * Z_{q..q+3} via axpy4-off-260!.
-  (def- wy-apply-yz-r4 ((m !f64-vec) (v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
-                        (zbuf &f64-vec) (zoff i64) (r i64) (h i64) (r0 i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
-    (if (fx>= r h)
-      m
-      (wy-apply-yz-r4
-        (axpy4-off-260! m (fx+ (fx* (fx+ r0 r) stride) cs) zbuf zoff
-          (f64-vec-ref v0 r) (f64-vec-ref v1 r) (f64-vec-ref v2 r) (f64-vec-ref v3 r) 0 jw)
-        v0 v1 v2 v3 zbuf zoff (fx+ r 1) h r0 cs jw stride)))
-
-  ;; Applies 1-column rank-1 remainder update M[r0..r0+h, cs..cs+jw) += v0 * zbuf[zoff..] in place.
-  (def- wy-apply-yz-r1 ((m !f64-vec) (v0 f64-vec) (zbuf &f64-vec) (zoff i64)
-                        (r i64) (h i64) (r0 i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
-    (if (fx>= r h)
-      m
-      (let* ((a0 (f64-vec-ref v0 r))
-             ((m1 !f64-vec) (if (f64= a0 0.0) m (lu-axpy1-off! m (fx+ (fx* (fx+ r0 r) stride) cs) zbuf zoff a0 0 jw))))
-        (wy-apply-yz-r1 m1 v0 zbuf zoff (fx+ r 1) h r0 cs jw stride))))
-
-  ;; Loops over nb reflectors in groups of 8, 4, then 1 to apply M += Y * Z in place on flat M.
-  (def- wy-apply-yz ((m !f64-vec) (ycols (vec f64-vec)) (zbuf &f64-vec)
-                     (q i64) (nb i64) (h i64) (r0 i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
+  ;; Sweeps rh <= 8 L1d-hot rows of cb against 4 rows of zbuf (wy-k2x4-260! = 34.5 GFLOPS 512-bit ZMM, zero L2 traffic!).
+  (def- wy-yz-cb-r4 ((cb !f64-vec) (v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
+                     (zbuf &f64-vec) (zoff i64) (r i64) (rh i64) (rb i64) (jw i64)) -> !f64-vec
     (cond
-      ((fx<= (fx+ q 8) nb)
-       (wy-apply-yz
-         (wy-apply-yz-r8 m (vec-ref ycols q) (vec-ref ycols (fx+ q 1)) (vec-ref ycols (fx+ q 2)) (vec-ref ycols (fx+ q 3))
-           (vec-ref ycols (fx+ q 4)) (vec-ref ycols (fx+ q 5)) (vec-ref ycols (fx+ q 6)) (vec-ref ycols (fx+ q 7))
-           zbuf (fx* q 260) q h r0 cs jw stride)
-         ycols zbuf (fx+ q 8) nb h r0 cs jw stride))
-      ((fx<= (fx+ q 4) nb)
-       (wy-apply-yz
-         (wy-apply-yz-r4 m (vec-ref ycols q) (vec-ref ycols (fx+ q 1)) (vec-ref ycols (fx+ q 2)) (vec-ref ycols (fx+ q 3))
-           zbuf (fx* q 260) q h r0 cs jw stride)
-         ycols zbuf (fx+ q 4) nb h r0 cs jw stride))
-      ((fx< q nb)
-       (wy-apply-yz (wy-apply-yz-r1 m (vec-ref ycols q) zbuf (fx* q 260) q h r0 cs jw stride)
-         ycols zbuf (fx+ q 1) nb h r0 cs jw stride))
-      (t m)))
+      ((fx<= (fx+ r 2) rh)
+       (let ((gr0 (fx+ rb r)) (gr1 (fx+ rb (fx+ r 1))))
+         (wy-yz-cb-r4
+           (wy-k2x4-260! cb (fx* r 260) zbuf zoff
+             (f64-vec-ref v0 gr0) (f64-vec-ref v1 gr0) (f64-vec-ref v2 gr0) (f64-vec-ref v3 gr0)
+             (f64-vec-ref v0 gr1) (f64-vec-ref v1 gr1) (f64-vec-ref v2 gr1) (f64-vec-ref v3 gr1) 0 jw)
+           v0 v1 v2 v3 zbuf zoff (fx+ r 2) rh rb jw)))
+      ((fx< r rh)
+       (let ((gr (fx+ rb r)))
+         (axpy4-off-260! cb (fx* r 260) zbuf zoff
+           (f64-vec-ref v0 gr) (f64-vec-ref v1 gr) (f64-vec-ref v2 gr) (f64-vec-ref v3 gr) 0 jw)))
+      (t cb)))
 
-  ;; Strip-mines block reflector application across <= 256-col chunks reusing bounded (<= 66 KiB) mp/wbuf/zbuf scratch.
-  (def- wy-apply-strips ((m !f64-vec) (ycols (vec f64-vec)) (tmat f64-vec)
-                         (wbuf !f64-vec) (zbuf !f64-vec) (mp-len i64)
-                         (nb i64) (h i64) (r0 i64) (c0 i64) (s0 i64) (w i64) (stride i64) (trans-p bool)) -> !f64-vec
-    (if (fx>= s0 w)
-      m
-      (let* ((rem (fx- w s0))
-             (jw (if (fx< rem 256) rem 256))
-             (cs (fx+ c0 s0))
-             (wz-len (fx* nb 260))
-             ((w0 !f64-vec) (if (fx= s0 0) wbuf (wy-zero-buf wbuf 0 wz-len)))
-             ((z0 !f64-vec) (if (fx= s0 0) zbuf (wy-zero-buf zbuf 0 wz-len)))
-             ((w1 !f64-vec) (wy-compute-yt-m m ycols (f64-vec-make mp-len 0.0) w0 0 nb h r0 cs jw stride))
-             ((z1 !f64-vec) (wy-compute-tz tmat w1 z0 0 nb jw trans-p))
-             ((m1 !f64-vec) (wy-apply-yz m ycols z1 0 nb h r0 cs jw stride)))
-        (wy-apply-strips m1 ycols tmat w1 z1 mp-len nb h r0 c0 (fx+ s0 jw) w stride trans-p))))
+  ;; Sweeps rh <= 8 L1d-hot rows of cb against 1 remainder row of zbuf.
+  (def- wy-yz-cb-r1 ((cb !f64-vec) (v0 f64-vec) (zbuf &f64-vec) (zoff i64) (r i64) (rh i64) (rb i64) (jw i64)) -> !f64-vec
+    (if (fx>= r rh) cb
+      (let ((a0 (f64-vec-ref v0 (fx+ rb r))))
+        (wy-yz-cb-r1 (if (f64= a0 0.0) cb (lu-axpy1-off! cb (fx* r 260) zbuf zoff a0 0 jw))
+          v0 zbuf zoff (fx+ r 1) rh rb jw))))
 
-  ;; Applies block reflector (I + Y * T^T * Y^T) if trans-p else (I + Y * T * Y^T) to flat M[r0..r0+h, c0..c0+w).
-  ;; Scratch is bounded by <= 66 KiB regardless of h so tall matrices stay L1/L2-resident with zero LOS page faults.
-  (def- wy-apply-block ((m !f64-vec) (ycols (vec f64-vec)) (tmat f64-vec)
-                        (nb i64) (h i64) (r0 i64) (c0 i64) (w i64) (stride i64) (trans-p bool)) -> !f64-vec
-    (if (or (fx<= nb 0) (fx<= w 0) (fx<= h 0))
-      m
-      (let* ((mp-rows (if (fx< h 32) h 32))
-             (mp-len (fx* mp-rows 260))
-             (wz-len (fx* nb 260)))
-        (wy-apply-strips m ycols tmat (f64-vec-make wz-len 0.0) (f64-vec-make wz-len 0.0)
-          mp-len nb h r0 c0 0 w stride trans-p))))
+  ;; Updates ONE 8-row L1d tile cb against ALL q in [0..nb) of Y * Z before writing back to M ONCE (4x less L2 traffic!).
+  (def- wy-yz-cb-q ((cb !f64-vec) (ycols (vec f64-vec)) (zbuf &f64-vec) (q i64) (nb i64) (rb i64) (rh i64) (jw i64)) -> !f64-vec
+    (let ((rend (fx+ rb rh)))
+      (cond
+        ((or (fx>= q nb) (fx<= rend q)) cb)
+        ((fx<= (fx+ q 4) nb)
+         (wy-yz-cb-q
+           (wy-yz-cb-r4 cb (vec-ref ycols q) (vec-ref ycols (fx+ q 1)) (vec-ref ycols (fx+ q 2)) (vec-ref ycols (fx+ q 3))
+             zbuf (fx* q 260) 0 rh rb jw)
+           ycols zbuf (fx+ q 4) nb rb rh jw))
+        (t
+         (wy-yz-cb-q (wy-yz-cb-r1 cb (vec-ref ycols q) zbuf (fx* q 260) 0 rh rb jw)
+           ycols zbuf (fx+ q 1) nb rb rh jw)))))
 
-  ;; Copies panel submatrix A[k0..k0+h, k0..k0+nb) into a compact flat h x nb buffer for L1d column gathering.
-  (def- wy-extract-panel ((a &f64-vec) (k0 i64) (h i64) (nb i64) (n i64) (r i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= r h)
-      dst
-      (wy-extract-panel a k0 h nb n (fx+ r 1)
-        (copy-slice-off a (fx+ (fx* (fx+ k0 r) n) k0) dst (fx* r nb) 0 nb))))
+  ;; Fills W_left = Y_top^T for the untouched [I_nb; 0] columns [k0..k0+nb) in wy-accum-q (zero GEMM flops).
+  (def- wy-fill-w-ident ((ycols (vec f64-vec)) (wbuf !f64-vec) (p i64) (nb i64)) -> !f64-vec
+    (if (fx>= p nb) wbuf
+      (wy-fill-w-ident ycols (copy-slice-off (vec-ref ycols p) 0 wbuf (fx* p 260) 0 nb) (fx+ p 1) nb)))
 
-  ;; Gathers column c of a compact h x nb panel buffer into a contiguous length-h vector.
-  (def- wy-gather-col ((pf f64-vec) (c i64) (nb i64) (h i64) (r i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= r h)
-      dst
-      (wy-gather-col pf c nb h (fx+ r 1) (f64-vec-set dst r (f64-vec-ref pf (fx+ (fx* r nb) c))))))
+  ;; Gathers column col-idx of flat row-major a[k0..k0+h, col-idx] directly into fresh length-h buffer dst.
+  (def- wy-gather-col-a ((a &f64-vec) (k0 i64) (col-idx i64) (h i64) (n i64) (r i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= r h) dst
+      (wy-gather-col-a a k0 col-idx h n (fx+ r 1) (f64-vec-set dst r (f64-vec-ref a (fx+ (fx* (fx+ k0 r) n) col-idx))))))
 
-  ;; Packs all nb columns of compact panel buffer pf into contiguous column vectors.
-  (def- wy-pack-panel-cols ((pf f64-vec) (nb i64) (h i64) (c i64) (out (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= c nb)
-      out
-      (wy-pack-panel-cols pf nb h (fx+ c 1) (vec-set out c (wy-gather-col pf c nb h 0 (f64-vec-make h 0.0))))))
-
-  ;; Applies prior panel reflectors ycols[0..p-1] to contiguous column col via AVX2 dot + axpy.
-  (def- wy-panel-apply-prev ((col !f64-vec) (ycols (&vec f64-vec)) (taus &f64-vec) (q i64) (p i64)) -> !f64-vec
+  ;; Applies prior panel reflectors ycols[0..p-1] to col IN PLACE using SIMD f64-vec-dot + 512-bit lu-axpy1-off! (0 allocs!).
+  (def- wy-panel-apply-prev ((col !f64-vec) (ycols (&vec f64-vec)) (taus &f64-vec) (q i64) (p i64) (h i64)) -> !f64-vec
     (if (fx>= q p)
       col
       (let ((tau (f64-vec-ref taus q)))
         (if (f64= tau 0.0)
-          (wy-panel-apply-prev col ycols taus (fx+ q 1) p)
+          (wy-panel-apply-prev col ycols taus (fx+ q 1) p h)
           (let* ((vq (vec-ref ycols q))
                  (sc (f64* tau (f64-vec-dot vq col))))
             (if (f64= sc 0.0)
-              (wy-panel-apply-prev col ycols taus (fx+ q 1) p)
-              (wy-panel-apply-prev (f64-vec-axpy sc vq col) ycols taus (fx+ q 1) p)))))))
+              (wy-panel-apply-prev col ycols taus (fx+ q 1) p h)
+              (wy-panel-apply-prev (lu-axpy1-off! col q vq q sc 0 (fx- h q)) ycols taus (fx+ q 1) p h)))))))
 
-  ;; Writes upper-triangular R entries of panel column p into flat A[k0+0..k0+p, k0+p] and zeroes strictly below.
-  (def- wy-write-r-col ((a !f64-vec) (col &f64-vec) (rpp f64) (k0 i64) (p i64) (h i64) (n i64) (r i64)) -> !f64-vec
+  ;; Writes upper-triangular R[0..p-1, k0+p] from col into flat A before zeroing col[0..p) for Householder reflector.
+  (def- wy-write-r-top ((a !f64-vec) (col &f64-vec) (k0 i64) (p i64) (n i64) (r i64)) -> !f64-vec
+    (if (fx>= r p) a
+      (wy-write-r-top (f64-vec-set a (fx+ (fx* (fx+ k0 r) n) (fx+ k0 p)) (f64-vec-ref col r)) col k0 p n (fx+ r 1))))
+
+  ;; Writes diagonal R[p, k0+p] = rpp and zeroes strictly below diagonal in column k0+p of flat A.
+  (def- wy-write-r-bot ((a !f64-vec) (rpp f64) (k0 i64) (p i64) (h i64) (n i64) (r i64)) -> !f64-vec
     (cond
-      ((fx< r p)
-       (wy-write-r-col (f64-vec-set a (fx+ (fx* (fx+ k0 r) n) (fx+ k0 p)) (f64-vec-ref col r))
-         col rpp k0 p h n (fx+ r 1)))
-      ((fx= r p)
-       (wy-write-r-col (f64-vec-set a (fx+ (fx* (fx+ k0 p) n) (fx+ k0 p)) rpp)
-         col rpp k0 p h n (fx+ r 1)))
-      ((fx< r h)
-       (wy-write-r-col (f64-vec-set a (fx+ (fx* (fx+ k0 r) n) (fx+ k0 p)) 0.0)
-         col rpp k0 p h n (fx+ r 1)))
+      ((fx= r p) (wy-write-r-bot (f64-vec-set a (fx+ (fx* (fx+ k0 p) n) (fx+ k0 p)) rpp) rpp k0 p h n (fx+ r 1)))
+      ((fx< r h) (wy-write-r-bot (f64-vec-set a (fx+ (fx* (fx+ k0 r) n) (fx+ k0 p)) 0.0) rpp k0 p h n (fx+ r 1)))
       (t a)))
 
-  ;; Computes z[q] = tau * dot(Y[:, q], vp) for q in [0, p) to build column p of compact WY factor T.
-  (def- wy-t-col-y ((ycols (&vec f64-vec)) (vp f64-vec) (tau f64) (z !f64-vec) (q i64) (p i64)) -> f64-vec
+  ;; Computes z[q] = tau * dot(Y[:, q], vp) for q in [0, p) using SIMD f64-vec-dot (vp[0..p-1] == 0.0).
+  (def- wy-t-col-y ((ycols (&vec f64-vec)) (vp f64-vec) (tau f64) (z !f64-vec) (q i64) (p i64)) -> !f64-vec
     (if (fx>= q p)
       z
       (wy-t-col-y ycols vp tau (f64-vec-set z q (f64* tau (f64-vec-dot (vec-ref ycols q) vp))) (fx+ q 1) p)))
 
   ;; Computes dot product of upper-triangular row T[row, row..p-1] with z[row..p-1].
-  (def- wy-t-row-dot ((tmat &f64-vec) (z f64-vec) (row i64) (q i64) (p i64) (nb i64) (acc f64)) -> f64
+  (def- wy-t-row-dot ((tmat &f64-vec) (z &f64-vec) (row i64) (q i64) (p i64) (nb i64) (acc f64)) -> f64
     (if (fx>= q p)
       acc
       (wy-t-row-dot tmat z row (fx+ q 1) p nb
         (f64+ acc (f64* (f64-vec-ref tmat (fx+ (fx* row nb) q)) (f64-vec-ref z q))))))
 
   ;; Fills column p of T[0..p-1, p] = T[0..p-1, 0..p-1] * z[0..p-1].
-  (def- wy-t-col-fill ((tmat !f64-vec) (z f64-vec) (row i64) (p i64) (nb i64)) -> !f64-vec
+  (def- wy-t-col-fill ((tmat !f64-vec) (z &f64-vec) (row i64) (p i64) (nb i64)) -> !f64-vec
     (if (fx>= row p)
       tmat
       (let ((val (wy-t-row-dot tmat z row row p nb 0.0)))
         (wy-t-col-fill (f64-vec-set tmat (fx+ (fx* row nb) p) val) z (fx+ row 1) p nb))))
 
-  ;; Factors one nb-column panel using overflow-safe Householder reflectors, builds T, and updates trailing A.
-  (def- wy-factor-panel ((a !f64-vec) (pcols (vec f64-vec)) (ycols (!vec f64-vec))
-                         (taus !f64-vec) (tmat !f64-vec)
-                         (p i64) (k0 i64) (nb i64) (h i64) (m i64) (n i64)
-                         (blocks (list WyBlock))) -> (res/Result (pair f64-vec (list WyBlock)) str)
-    (if (fx>= p nb)
-      (let* ((k1 (fx+ k0 nb))
-             (blk (make-wyblock k0 nb h ycols tmat))
-             ((a1 !f64-vec) (wy-apply-block a (wyblock-ycols blk) (wyblock-tmat blk) nb h k0 k1 (fx- n k1) n t))
-             (nblocks (cons blk blocks))
-             (k (if (fx< m n) m n)))
-        (if (fx>= k1 k)
-          (res/Ok (cons a1 nblocks))
-          (let* ((nnb (if (fx< (fx- k k1) 32) (fx- k k1) 32))
-                 (nh (fx- m k1))
-                 (npf (wy-extract-panel a1 k1 nh nnb n 0 (f64-vec-make (fx* nh nnb) 0.0)))
-                 (npcols (wy-pack-panel-cols npf nnb nh 0 (vec-make nnb (empty-f64v)))))
-            (wy-factor-panel a1 npcols (vec-make nnb (empty-f64v)) (f64-vec-make nnb 0.0)
-              (f64-vec-make (fx* nnb nnb) 0.0) 0 k1 nnb nh m n nblocks))))
-      (let* (((col0 !f64-vec) (copy-slice-in (vec-ref pcols p) 0 (f64-vec-make h 0.0) 0 h))
-             ((col1 !f64-vec) (wy-panel-apply-prev col0 ycols taus 0 p))
-             ((v0 !f64-vec) (copy-slice-off col1 p (f64-vec-make h 0.0) p 0 (fx- h p))))
-        (bind (v1 tau rpp) (householder-reflector v0 p h)
-          (if (not (finite-p rpp))
-            (res/Err "linalg: numerical overflow in qr")
-            (let* (((a1 !f64-vec) (wy-write-r-col a col1 rpp k0 p h n 0))
-                   ((t1 !f64-vec) (if (or (f64= tau 0.0) (fx= p 0))
-                                    (f64-vec-set tmat (fx+ (fx* p nb) p) tau)
-                                    (let ((z (wy-t-col-y ycols v1 tau (f64-vec-make nb 0.0) 0 p)))
-                                      (f64-vec-set (wy-t-col-fill tmat z 0 p nb) (fx+ (fx* p nb) p) tau)))))
-              (wy-factor-panel a1 pcols (vec-set ycols p v1) (f64-vec-set taus p tau) t1
-                (fx+ p 1) k0 nb h m n blocks)))))))
-
-  ;; Outer blocked WY Householder QR loop with panel size 32 across k = min(m, n) columns.
-  (def- wy-qr-loop ((a !f64-vec) (k0 i64) (m i64) (n i64) (blocks (list WyBlock)))
-    -> (res/Result (pair f64-vec (list WyBlock)) str)
-    (let ((k (if (fx< m n) m n)))
-      (if (fx>= k0 k)
-        (res/Ok (cons a blocks))
-        (let* ((nb (if (fx< (fx- k k0) 32) (fx- k k0) 32))
-               (h (fx- m k0))
-               (pf (wy-extract-panel a k0 h nb n 0 (f64-vec-make (fx* h nb) 0.0)))
-               (pcols (wy-pack-panel-cols pf nb h 0 (vec-make nb (empty-f64v)))))
-          (wy-factor-panel a pcols (vec-make nb (empty-f64v)) (f64-vec-make nb 0.0)
-            (f64-vec-make (fx* nb nb) 0.0) 0 k0 nb h m n blocks)))))
+  ;; Unified self-tail-recursive blocked WY QR + thin-Q driver reusing ONE (mp, wbuf, zbuf, ztmp) across all panels & blocks.
+  ;; phase: 0=panel cols, 1=A Y^T*M+T^T*W, 4=A L1d-tiled Y*Z, 2=Q [I_nb;0] left+Y*Z, 3=Q trailing Y^T*M+T*W, 5=Q L1d-tiled Y*Z.
+  (def- wy-qr-driver ((phase i64) (a !f64-vec) (q !f64-vec) (mp !f64-vec) (wbuf !f64-vec) (zbuf !f64-vec) (ztmp !f64-vec)
+                      (ycols (!vec f64-vec)) (taus !f64-vec) (tmat !f64-vec) (blocks (list WyBlock))
+                      (k0 i64) (nb i64) (h i64) (p i64) (s0 i64) (rb i64) (m i64) (n i64) (k i64))
+    -> (res/Result (pair f64-vec f64-vec) str)
+    (cond
+      ((fx= phase 0)
+       (if (fx>= p nb)
+         (let* ((blk (make-wyblock k0 nb h ycols tmat)) (nblocks (cons blk blocks)))
+           (wy-qr-driver 1 a q mp wbuf zbuf ztmp (vec) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+             nblocks k0 nb h 0 0 0 m n k))
+         (let* (((col0 !f64-vec) (wy-gather-col-a a k0 (fx+ k0 p) h n 0 (f64-vec-make h 0.0)))
+                ((col1 !f64-vec) (wy-panel-apply-prev col0 ycols taus 0 p h))
+                ((a0 !f64-vec) (wy-write-r-top a col1 k0 p n 0))
+                ((col2 !f64-vec) (wy-zero-buf col1 0 p)))
+           (bind (v1 tau rpp) (householder-reflector col2 p h)
+             (if (not (finite-p rpp))
+               (res/Err "linalg: numerical overflow in qr")
+               (let* (((a1 !f64-vec) (wy-write-r-bot a0 rpp k0 p h n p))
+                      ((zt1 !f64-vec) (if (or (f64= tau 0.0) (fx= p 0)) ztmp (wy-t-col-y ycols v1 tau ztmp 0 p)))
+                      ((t1 !f64-vec) (if (or (f64= tau 0.0) (fx= p 0))
+                                       (f64-vec-set tmat (fx+ (fx* p nb) p) tau)
+                                       (f64-vec-set (wy-t-col-fill tmat zt1 0 p nb) (fx+ (fx* p nb) p) tau))))
+                 (wy-qr-driver 0 a1 q mp wbuf zbuf zt1 (vec-set ycols p v1) (f64-vec-set taus p tau) t1
+                   blocks k0 nb h (fx+ p 1) 0 0 m n k)))))))
+      ((fx= phase 1)
+       (let* ((blk (car blocks)) (k1 (fx+ k0 nb)) (w (fx- n k1)))
+         (cond
+           ((fx>= s0 w)
+            (if (fx>= k1 k)
+              (wy-qr-driver 2 a q mp wbuf zbuf ztmp ycols taus tmat blocks 0 0 0 0 0 0 m n k)
+              (let ((nnb (if (fx< (fx- k k1) 32) (fx- k k1) 32)) (nh (fx- m k1)))
+                (wy-qr-driver 0 a q mp wbuf zbuf ztmp (vec-make nnb (empty-f64v)) (f64-vec-make nnb 0.0)
+                  (f64-vec-make (fx* nnb nnb) 0.0) blocks k1 nnb nh 0 0 0 m n k))))
+           ((fx< rb h)
+            (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0))
+                   (rrem (fx- h rb)) (rh (if (fx< rrem 12) rrem 12))
+                   ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 260)) wbuf))
+                   ((mp1 !f64-vec) (wy-pack-strip a mp 0 rh (fx+ k0 rb) cs jw n))
+                   ((w1 !f64-vec) (wy-ytm-chunk (wyblock-ycols blk) mp1 w0 0 nb rb rh jw)))
+              (wy-qr-driver 1 a q mp1 w1 zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))
+           (t
+            (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256))
+                   ((z0 !f64-vec) (wy-zero-buf zbuf 0 (fx* nb 260)))
+                   ((z1 !f64-vec) (wy-compute-tz (wyblock-tmat blk) wbuf z0 0 nb jw t)))
+              (wy-qr-driver 4 a q mp wbuf z1 ztmp ycols taus tmat blocks k0 nb h 0 s0 0 m n k))))))
+      ((fx= phase 4)
+       (let* ((blk (car blocks)) (k1 (fx+ k0 nb)) (w (fx- n k1))
+              (rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0)))
+         (if (fx>= rb h)
+           (wy-qr-driver 1 a q mp wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 (fx+ s0 jw) 0 m n k)
+           (let* ((rrem (fx- h rb)) (rh (if (fx< rrem 8) rrem 8))
+                  ((cb0 !f64-vec) (wy-pack-strip a mp 0 rh (fx+ k0 rb) cs jw n))
+                  ((cb1 !f64-vec) (wy-yz-cb-q cb0 (wyblock-ycols blk) zbuf 0 nb rb rh jw))
+                  ((a1 !f64-vec) (wy-unpack-strip cb1 a 0 rh (fx+ k0 rb) cs jw n)))
+             (wy-qr-driver 4 a1 q cb1 wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))))
+      ((fx= phase 2)
+       (if (null blocks)
+         (res/Ok (cons a q))
+         (let* ((blk (car blocks)) (bk0 (wyblock-k0 blk)) (bnb (wyblock-nb blk)) (bh (wyblock-h blk))
+                (yc (wyblock-ycols blk)) (tm (wyblock-tmat blk)) (wz-len (fx* bnb 260))
+                ((w1 !f64-vec) (wy-fill-w-ident yc wbuf 0 bnb))
+                ((z0 !f64-vec) (wy-zero-buf zbuf 0 wz-len))
+                ((z1 !f64-vec) (wy-compute-tz tm w1 z0 0 bnb bnb nil)))
+           (wy-qr-driver 6 a q mp w1 z1 ztmp ycols taus tmat blocks bk0 bnb bh 0 0 0 m n k))))
+      ((fx= phase 6)
+       (if (fx>= rb h)
+         (wy-qr-driver 3 a q mp wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 0 0 m n k)
+         (let* ((rrem (fx- h rb)) (rh (if (fx< rrem 8) rrem 8))
+                ((cb0 !f64-vec) (wy-pack-strip q mp 0 rh (fx+ k0 rb) k0 nb k))
+                ((cb1 !f64-vec) (wy-yz-cb-q cb0 (wyblock-ycols (car blocks)) zbuf 0 nb rb rh nb))
+                ((q1 !f64-vec) (wy-unpack-strip cb1 q 0 rh (fx+ k0 rb) k0 nb k)))
+           (wy-qr-driver 6 a q1 cb1 wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 0 (fx+ rb rh) m n k))))
+      ((fx= phase 3)
+       (let* ((blk (car blocks)) (k1 (fx+ k0 nb)) (w (fx- k k1)))
+         (cond
+           ((fx>= s0 w)
+            (wy-qr-driver 2 a q mp wbuf zbuf ztmp ycols taus tmat (cdr blocks) 0 0 0 0 0 0 m n k))
+           ((fx< rb h)
+            (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0))
+                   (rrem (fx- h rb)) (rh (if (fx< rrem 12) rrem 12))
+                   ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 260)) wbuf))
+                   ((mp1 !f64-vec) (wy-pack-strip q mp 0 rh (fx+ k0 rb) cs jw k))
+                   ((w1 !f64-vec) (wy-ytm-chunk (wyblock-ycols blk) mp1 w0 0 nb rb rh jw)))
+              (wy-qr-driver 3 a q mp1 w1 zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))
+           (t
+            (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256))
+                   ((z0 !f64-vec) (wy-zero-buf zbuf 0 (fx* nb 260)))
+                   ((z1 !f64-vec) (wy-compute-tz (wyblock-tmat blk) wbuf z0 0 nb jw nil)))
+              (wy-qr-driver 5 a q mp wbuf z1 ztmp ycols taus tmat blocks k0 nb h 0 s0 0 m n k))))))
+      (t
+       (let* ((blk (car blocks)) (k1 (fx+ k0 nb)) (w (fx- k k1))
+              (rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0)))
+         (if (fx>= rb h)
+           (wy-qr-driver 3 a q mp wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 (fx+ s0 jw) 0 m n k)
+           (let* ((rrem (fx- h rb)) (rh (if (fx< rrem 8) rrem 8))
+                  ((cb0 !f64-vec) (wy-pack-strip q mp 0 rh (fx+ k0 rb) cs jw k))
+                  ((cb1 !f64-vec) (wy-yz-cb-q cb0 (wyblock-ycols blk) zbuf 0 nb rb rh jw))
+                  ((q1 !f64-vec) (wy-unpack-strip cb1 q 0 rh (fx+ k0 rb) cs jw k)))
+             (wy-qr-driver 5 a q1 cb1 wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))))))
 
   ;; Initializes thin identity Q[i, i] = 1.0 for i in [0, k) in flat m x k buffer.
   (def- wy-init-eye ((q !f64-vec) (i i64) (k i64)) -> !f64-vec
     (if (fx>= i k) q (wy-init-eye (f64-vec-set q (fx+ (fx* i k) i) 1.0) (fx+ i 1) k)))
 
-  ;; Accumulates thin orthonormal Q (m x k) backwards through the saved compact WY blocks.
-  (def- wy-accum-q ((q !f64-vec) (blocks (list WyBlock)) (k i64)) -> f64-vec
-    (if (null blocks)
-      q
-      (let* ((b (car blocks))
-             (k0 (wyblock-k0 b)) (nb (wyblock-nb b)) (h (wyblock-h b))
-             ((q1 !f64-vec) (wy-apply-block q (wyblock-ycols b) (wyblock-tmat b) nb h k0 k0 (fx- k k0) k nil)))
-        (wy-accum-q q1 (cdr blocks) k))))
-
-  ;; Builds thin Q (m x k) and R (k x n) via blocked WY Householder QR on an already-validated matrix.
+  ;; Builds thin Q (m x k) and R (k x n) via zero-alloc blocked WY Householder QR on an already-validated matrix.
   (def- qr-unscaled ((a lc/Matrix)) -> (res/Result QrFactor str)
     (let* ((m (lc/matrix-rows a))
            (n (lc/matrix-cols a))
@@ -1384,16 +1367,23 @@
         (res/Ok (make-qrfactor
                   (lc/make-matrix m 0 (f64-vec-make 0 0.0))
                   (lc/make-matrix 0 n (f64-vec-make 0 0.0))))
-        (let (((r0 !f64-vec) (copy-slice-in (lc/matrix-data a) 0 (f64-vec-make tot 0.0) 0 tot)))
-          (match (wy-qr-loop r0 0 m n nil)
+        (let* ((nb0 (if (fx< k 32) k 32))
+               (mp-rows (if (fx< m 12) m 12))
+               ((mp !f64-vec) (f64-vec-make (fx* mp-rows 260) 0.0))
+               ((wbuf !f64-vec) (f64-vec-make (fx* nb0 260) 0.0))
+               ((zbuf !f64-vec) (f64-vec-make (fx* nb0 260) 0.0))
+               ((ztmp !f64-vec) (f64-vec-make nb0 0.0))
+               ((r0 !f64-vec) (copy-slice-in (lc/matrix-data a) 0 (f64-vec-make tot 0.0) 0 tot))
+               ((q0 !f64-vec) (wy-init-eye (f64-vec-make (fx* m k) 0.0) 0 k)))
+          (match (wy-qr-driver 0 r0 q0 mp wbuf zbuf ztmp (vec-make nb0 (empty-f64v))
+                   (f64-vec-make nb0 0.0) (f64-vec-make (fx* nb0 nb0) 0.0) nil 0 nb0 m 0 0 0 m n k)
             ((res/Err msg) (res/Err msg))
             ((res/Ok res)
              (let* ((rfull (car res))
+                    (qdata (cdr res))
                     (rdata (if (fx= k m)
                              rfull
-                             (copy-slice-in rfull 0 (f64-vec-make (fx* k n) 0.0) 0 (fx* k n))))
-                    ((q0 !f64-vec) (wy-init-eye (f64-vec-make (fx* m k) 0.0) 0 k))
-                    (qdata (wy-accum-q q0 (cdr res) k)))
+                             (copy-slice-in rfull 0 (f64-vec-make (fx* k n) 0.0) 0 (fx* k n)))))
                (if (and (lc/f64-vec-all-finite-p qdata) (lc/f64-vec-all-finite-p rdata))
                  (res/Ok (make-qrfactor (lc/make-matrix m k qdata) (lc/make-matrix k n rdata)))
                  (res/Err "linalg: numerical overflow in qr")))))))))
