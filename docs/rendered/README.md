@@ -1,6 +1,6 @@
 # Rendered Alien Example Views (`docs/rendered/`)
 
-This directory holds **auto-generated, read-only views** of a small curated set of **10 representative Alien examples** (`examples/*.aln`), rendered across all 9 human-readable target syntaxes by `build/alien-render` (`1.13 MiB` total across 90 files).
+This directory holds **auto-generated, read-only views** of **16 curated Alien examples** (10 showcase examples in `examples/*.aln` plus 6 step-by-step [Beginner Tutorial](../tutorial.md) lessons in `examples/tutorial/*.aln`), rendered across all 9 human-readable target syntaxes by `build/alien-render` (`1.30 MiB` total across 144 files).
 
 > **Do not edit files in `docs/rendered/` by hand.** Edit the canonical `.aln` sources under `examples/` and regenerate with `make render-src`.
 
@@ -357,7 +357,7 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 }
 ```
 
-## Curated Showcase Examples (10 Files)
+## Curated Showcase & Tutorial Examples (16 Files)
 
 - **`examples/hello_pure.aln`:** Pure typed functions and zero-capability entrypoints.
 - **`examples/crypto_ct_verified.aln`:** Constant-time verified cryptography (`--ct-leaf` and Lean contracts).
@@ -369,6 +369,15 @@ fun unwrapOr(opt: Option<Long>, fallback: Long): Long {
 - **`examples/tcp_actors.aln`:** Concurrent TCP server using actors.
 - **`examples/traits_demo.aln`:** Static monomorphized traits and trait bounds.
 - **`examples/traits_fs_demo.aln`:** Traits paired with explicit `!fs` capability annotations.
+
+### Beginner Tutorial Lessons (`examples/tutorial/`, 6 Files)
+
+- [`examples/tutorial/01_hello_ledger.aln`](../../examples/tutorial/01_hello_ledger.aln): Lesson 1 (first program, pure functions, `alien-run`, and `--render`)
+- [`examples/tutorial/02_data_and_match.aln`](../../examples/tutorial/02_data_and_match.aln): Lesson 2 (immutable `struct`, algebraic `data`, and exhaustive `match`)
+- [`examples/tutorial/03_types_and_result.aln`](../../examples/tutorial/03_types_and_result.aln): Lesson 3 (`--strict-types` and pure `lib/result.aln` error handling)
+- [`examples/tutorial/04_effects_and_caps.aln`](../../examples/tutorial/04_effects_and_caps.aln): Lesson 4 (explicit effects and `--caps none` capability isolation)
+- [`examples/tutorial/05_parallel_and_unique.aln`](../../examples/tutorial/05_parallel_and_unique.aln): Lesson 5 (pure `par-let` borrows and affine `!i64-vec` in-place updates)
+- [`examples/tutorial/06_prove_it.aln`](../../examples/tutorial/06_prove_it.aln): Lesson 6 (zero-install `--verify-native` formal verification)
 
 ## Supported Target Syntax Directories
 
@@ -395,7 +404,7 @@ Render a single file to stdout (or a file) in any supported language without tou
 Regenerate the curated `docs/rendered/` example views (or optionally render the full modular source tree locally into an untracked directory):
 
 ```bash
-make render-src                                            # update curated examples/*.aln (9 langs, default)
+make render-src                                            # update curated examples/*.aln and examples/tutorial/*.aln (9 langs, default)
 RENDER_LANGS="py rust go" make render-src                  # update selected languages only
 PATH="$PWD/build:$PATH" ./build/alien-run --lib-dir lib tools/scripts/render-src.aln --all --out-dir /tmp/views  # render legacy modular src/tools/lib/examples selection locally (must target an --out-dir outside docs/rendered)
 ```

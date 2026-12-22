@@ -241,7 +241,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 
 </details>
 
-**Start here:** **[Language Intro & Walkthroughs](docs/language-intro.md)** (full examples, execution/checking continuum, compiler architecture, and Quickstart).
+**Start here:** **[Beginner Tutorial](docs/tutorial.md)** (6 runnable lessons with rendered views in 9 languages) | **[Language Intro](docs/language-intro.md)** (architecture, execution/checking continuum, and Quickstart).
 
 **Alien** (verified with `build/alien --verify-native --caps none`):
 
