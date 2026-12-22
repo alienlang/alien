@@ -672,13 +672,36 @@
              (t7 (if (null zero-dst) t6 (emit-zero-into t6 ty zero-dst))))
         (emit-label t7 (car ldone)))))
 
-  ;; Emits PTX for global slice load with optional checked OOB handling.
+  ;; Emits shfl.sync.<mode>.b32 of src into a fresh ty register; 64-bit values move as two exact 32-bit halves.
+  (def- emit-shfl-halves ((st EmitState) (ty sym) (mode str) (src str) (lane str)) -> (pair sym any)
+    (let* ((wide (fx= (ir/ty-bytes ty) 8)) (bs (alloc-reg st 'rb)) (bd (alloc-reg (cdr bs) 'rb))
+           (sfx (cat ", " lane ", 31, 0xffffffff;")))
+      (if wide
+        (let* ((hs (alloc-reg (cdr bd) 'rb)) (hd (alloc-reg (cdr hs) 'rb)) (dst (alloc-ty (cdr hd) ty))
+               (s1 (emit-line (cdr dst) (cat "mov.b64 {" (car bs) ", " (car hs) "}, " src ";")))
+               (s2 (emit-line s1 (cat "shfl.sync." mode ".b32 " (car bd) ", " (car bs) sfx)))
+               (s3 (emit-line s2 (cat "shfl.sync." mode ".b32 " (car hd) ", " (car hs) sfx))))
+          (cons 'ok (cons (car dst) (emit-line s3 (cat "mov.b64 " (car dst) ", {" (car bd) ", " (car hd) "};")))))
+        (let* ((dst (alloc-ty (cdr bd) ty))
+               (s1 (emit-line (cdr dst) (cat "mov.b32 " (car bs) ", " src ";")))
+               (s2 (emit-line s1 (cat "shfl.sync." mode ".b32 " (car bd) ", " (car bs) sfx))))
+          (cons 'ok (cons (car dst) (emit-line s2 (cat "mov.b32 " (car dst) ", " (car bd) ";"))))))))
+
+  ;; Emits a global load of slice element type ety into register dst of type ty (u16 zero-extends into u32).
+  (def- emit-load-global-inst ((st EmitState) (ety sym) (ty sym) (dst str) (addr str)) -> EmitState
+    (if (and (eq ety 'u16) (eq ty 'u32))
+      (let* ((rh (alloc-reg st 'rhu)) (s1 (emit-line (cdr rh) (cat "ld.global.u16 " (car rh) ", [" addr "];"))))
+        (emit-line s1 (cat "cvt.u32.u16 " dst ", " (car rh) ";")))
+      (emit-load-inst st "global" ty dst addr)))
+
+  ;; Emits PTX for global slice load with optional checked OOB handling (u16 slices: 2-byte stride, pre-zeroed on OOB).
   (def- emit-load-global ((st EmitState) (ty sym) (sname str) (idx-reg str)) -> (pair sym any)
     (let ((sinfo (map-get-or (emitstate-slices st) sname nil)))
       (if (null sinfo) (cons 'err (cat "unknown slice in load-global: " sname))
-        (let* ((rd (alloc-ty st ty)) (dst (car rd)))
-          (cons 'ok (cons dst (emit-global-access (cdr rd) ty (nth 1 sinfo) (nth 2 sinfo) idx-reg nil dst
-                                                  (lambda (s addr) (emit-load-inst s "global" ty dst addr)))))))))
+        (let* ((rd (alloc-ty st ty)) (dst (car rd)) (ety (car sinfo)) (u16 (and (eq ety 'u16) (eq ty 'u32)))
+               (s0 (if (and u16 (emitstate-checked st)) (emit-zero-into (cdr rd) ty dst) (cdr rd))))
+          (cons 'ok (cons dst (emit-global-access s0 (if u16 ety ty) (nth 1 sinfo) (nth 2 sinfo) idx-reg nil (if u16 nil dst)
+                                                  (lambda (s addr) (emit-load-global-inst s ety ty dst addr)))))))))
 
   ;; Emits PTX for shared memory load with optional checked OOB handling.
   (def- emit-load-shared ((st EmitState) (ty sym) (aname str) (idx-reg str)) -> (pair sym any)
@@ -914,7 +937,7 @@
              (let ((sinfo (map-get-or (emitstate-slices st) (nth 2 e) nil)))
                (if (null sinfo) (cons 'err (cat "unknown slice in load-global: " (nth 2 e)))
                  (let* ((rd (alloc-ty st ty))
-                        (s1 (emit-load-inst (cdr rd) "global" ty (car rd) (nth 1 sinfo))))
+                        (s1 (emit-load-global-inst (cdr rd) (car sinfo) ty (car rd) (nth 1 sinfo))))
                    (cons 'ok (cons (car rd) s1)))))
              (with-emitted ((ri (emit-expr st idx-e)))
                (emit-load-global (cdr (cdr ri)) ty (nth 2 e) (car (cdr ri)))))))
@@ -923,8 +946,8 @@
            (emit-load-shared (cdr (cdr ri)) ty (nth 2 e) (car (cdr ri)))))
         ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
          (cond
-           ((not (or (eq ty 'f32) (eq ty 'i32) (eq ty 'u32)))
-            (cons 'err (cat "shfl requires 32-bit type (f32/i32/u32), got: " (str ty))))
+           ((not (or (fx= (ir/ty-bytes ty) 4) (eq ty 'f64) (eq ty 'i64) (eq ty 'u64)))
+            (cons 'err (cat "shfl requires f32/i32/u32/f64/i64/u64 type, got: " (str ty))))
            ((not (emitstate-warp-aligned st))
             (cons 'err "shfl requires block size (bx * by * bz) to be a positive multiple of 32"))
            (t
@@ -932,16 +955,10 @@
               (if (eq (car rv) 'err) rv
                 (let ((rd (emit-expr (cdr (cdr rv)) (nth 3 e))))
                   (if (eq (car rd) 'err) rd
-                    (let* ((st1 (cdr (cdr rd)))
-                           (bs (alloc-reg st1 'rb)) (bd (alloc-reg (cdr bs) 'rb)) (ru (alloc-reg (cdr bd) 'ru))
-                           (dst (alloc-ty (cdr ru) ty)) (mode (if (eq tag 'e-shfl-down) "down" "bfly"))
-                           (s1 (emit-line (cdr dst) (cat "mov.b32 " (car bs) ", " (car (cdr rv)) ";")))
-                           (s2 (emit-line s1 (cat "cvt.u32.s32 " (car ru) ", " (car (cdr rd)) ";")))
-                           (s3 (emit-line s2
-                                          (cat "shfl.sync." mode ".b32 " (car bd) ", "
-                                               (car bs) ", " (car ru) ", 31, 0xffffffff;")))
-                           (s4 (emit-line s3 (cat "mov.b32 " (car dst) ", " (car bd) ";"))))
-                      (cons 'ok (cons (car dst) s4))))))))))
+                    (let* ((ru (alloc-reg (cdr (cdr rd)) 'ru))
+                           (mode (if (eq tag 'e-shfl-down) "down" "bfly"))
+                           (s1 (emit-line (cdr ru) (cat "cvt.u32.s32 " (car ru) ", " (car (cdr rd)) ";"))))
+                      (emit-shfl-halves s1 ty mode (car (cdr rv)) (car ru))))))))))
         ((eq tag 'e-atomic-add)
          (with-emitted ((ri (emit-expr st (nth 3 e))) (rv (emit-expr (cdr (cdr ri)) (nth 4 e))))
            (emit-atomic-add (cdr (cdr rv)) ty (nth 2 e) (car (cdr ri)) (car (cdr rv)))))

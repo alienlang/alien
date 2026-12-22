@@ -14,7 +14,7 @@
           lowerstate-ops lowerstate-next-reg lowerstate-memo lowerstate-temp-hs
           lowerstate-is-cuda lowerstate-has-cublas lowerstate-has-cublas-gemm-ex
           lowerstate-cuda-arch lowerstate-kcache lowerstate-klist
-          lowerstate-kcache-synced lowerstate-fz lowerstate-plan-memory
+          lowerstate-kcache-synced lowerstate-fz lowerstate-plan-memory lowerstate-ln-warp-row
           emit-op memo-get memo-bind memo-has-p memo-plan-input-p
           memo-put emit-op-memo memo-put-temp kcache-put kcache-set-synced with-fz
           alloc-all memo-all numels-of map-handles seed-plan-inputs cpu-fallback-lower
@@ -36,7 +36,8 @@
     (klist any)
     (kcache-synced bool)
     (fz any) ;; CUDA use-counts, 'cpu-fused for negotiated eager CPU lowering, or nil.
-    (plan-memory any)) ;; nil = BATCH_RUN, 'plan = PLAN_CREATE (VIEW ok), t = alias-ready memory plan.
+    (plan-memory any) ;; nil = BATCH_RUN, 'plan = PLAN_CREATE (VIEW ok), t = alias-ready memory plan.
+    (ln-warp-row bool)) ;; Cached ALIEN_ML_LN_WARP_ROW=1 opt-in gate (read once per batch/plan).
   ;; Bottom-up O(N) structural CSE over unrealized lazy Tensor DAG nodes (eliminates duplicate
   ;; forward subgraphs when callers build loss and ag/grad separately). Leaves and materialized
   ;; tensors keep their own identity.
@@ -98,7 +99,8 @@
                                  (lowerstate-klist st)
                                  (lowerstate-kcache-synced st)
                                  (lowerstate-fz st)
-                                 (lowerstate-plan-memory st))))
+                                 (lowerstate-plan-memory st)
+                                 (lowerstate-ln-warp-row st))))
       (cons ref st1)))
   ;; Looks up the ref lowered for content ID (lo . hi). CUDA keys memo by the ID pair, which
   ;; cuda_fuse_lower probes with `has`; CPU keys it by lo so a probe never hashes a pair.
@@ -132,7 +134,8 @@
                      (lowerstate-klist st)
                      (lowerstate-kcache-synced st)
                      (lowerstate-fz st)
-                     (lowerstate-plan-memory st)))
+                     (lowerstate-plan-memory st)
+                     (lowerstate-ln-warp-row st)))
   ;; Emits one op line and memoizes its fresh register under key with a single state rebuild.
   (def emit-op-memo ((st LowerState) (line str) (key (pair i64 i64))) -> (pair str LowerState)
     (let* ((r (lowerstate-next-reg st))
@@ -150,7 +153,8 @@
                              (lowerstate-klist st)
                              (lowerstate-kcache-synced st)
                              (lowerstate-fz st)
-                             (lowerstate-plan-memory st)))))
+                             (lowerstate-plan-memory st)
+                             (lowerstate-ln-warp-row st)))))
   ;; Records an uploaded temporary handle's ref under key and queues the handle for cleanup.
   (def memo-put-temp ((st LowerState) (key (pair i64 i64)) (href str) (h i64)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -165,14 +169,15 @@
                      (lowerstate-klist st)
                      (lowerstate-kcache-synced st)
                      (lowerstate-fz st)
-                     (lowerstate-plan-memory st)))
+                     (lowerstate-plan-memory st)
+                     (lowerstate-ln-warp-row st)))
   ;; Replaces the fusion context on LowerState while preserving all other fields.
   (def with-fz ((st LowerState) (fz any)) -> LowerState
     (make-lowerstate (lowerstate-ops st) (lowerstate-next-reg st) (lowerstate-memo st)
                      (lowerstate-temp-hs st) (lowerstate-is-cuda st) (lowerstate-has-cublas st)
                      (lowerstate-has-cublas-gemm-ex st) (lowerstate-cuda-arch st)
                      (lowerstate-kcache st) (lowerstate-klist st) (lowerstate-kcache-synced st)
-                     fz (lowerstate-plan-memory st)))
+                     fz (lowerstate-plan-memory st) (lowerstate-ln-warp-row st)))
   ;; Records a loaded CUDA kernel id in LowerState's per-batch kernel cache.
   (def kcache-put ((st LowerState) (key str) (kid i64)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -187,7 +192,8 @@
                      (lowerstate-klist st)
                      (lowerstate-kcache-synced st)
                      (lowerstate-fz st)
-                     (lowerstate-plan-memory st)))
+                     (lowerstate-plan-memory st)
+                     (lowerstate-ln-warp-row st)))
   ;; Marks the daemon KERNEL_LIST snapshot synced for this batch and stores its signature map.
   (def kcache-set-synced ((st LowerState) (klist any)) -> LowerState
     (make-lowerstate (lowerstate-ops st)
@@ -202,7 +208,8 @@
                      klist
                      t
                      (lowerstate-fz st)
-                     (lowerstate-plan-memory st)))
+                     (lowerstate-plan-memory st)
+                     (lowerstate-ln-warp-row st)))
   ;; Per-op CPU lowering helpers
   ;; Emits a COPY_STRIDED to broadcast a contiguous matmul operand to target batch-shape if needed.
   (def- maybe-bcast-matmul-op ((ref str) (src-shape (list i64)) (batch-shape (list i64))
@@ -698,7 +705,7 @@
                                                        (list (cons sib-t (if is-val idx-ref val-ref)))))))
                  (vec ref-res (cons op2 (cons op1 ops)) (fx+ nr 2))))))))
       (let ((r (lower-op-node tn op ins in-refs attrs
-                              (make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil nil))))
+                              (make-lowerstate ops nr (map) nil nil nil nil 'sm_80 (map) (map) nil nil nil nil))))
         (if (eq (car r) 'err)
           (cons 'err (cadr r))
           (vec (cadr r) (lowerstate-ops (cddr r)) (lowerstate-next-reg (cddr r)))))))
