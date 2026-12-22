@@ -1369,7 +1369,7 @@
 
 ;; Instruction record constructor.
 (def xcl-ins ((n i64) (op i64) dsts srcs mem (tgt i64) (txt str))
-  (vec n op dsts srcs mem tgt txt nil nil 0 nil 0))
+  (vec n op dsts srcs mem tgt txt nil nil 0 nil 0 nil))
 
 ;; Forbidden / undecodable instruction of length n.
 (def xcl-bad ((n i64) (txt str)) (xcl-ins n 7 nil nil nil -1 txt))
@@ -1810,6 +1810,8 @@
           ((fx= k 7) (let ((ins (xcl-eop n 0 mr (list ek) w t nil (list 80) nil nm))) (if (and r3 (fx= w 8) (fx>= imm 0)) (vec-set ins 10 (vec ek -1 imm)) ins)))
           ((and r3 (fx= w 8) (or (fx= k 0) (fx= k 5)))
            (vec-set (xcl-ins n 11 (list ek 80) (list ek) nil -1 nm) 9 (if (fx= k 5) (fx- 0 imm) imm)))
+          ((and r3 (fx= w 8) (fx= k 4))
+           (vec-set (xcl-eop n 0 mr (list ek) w t t (list 80) nil nm) 12 imm))
           (t (xcl-eop n 0 mr (list ek) w t t (list 80) (xcl-alu-ss k nil) nm)))))))
 
 ;; Shift group 2 (C0, C1, D0..D3): E <- shift(E) (D2/D3 count in cl); flags are read because a zero count keeps them.
@@ -1832,7 +1834,9 @@
                  (ins (xcl-eop n (if (fx>= b 210) 17 0) mr (list ek) w t t (list 80) ss "shift")))
             (cond
               ((fx>= b 210) (vec-set ins 9 1))
-              ((and sh-pure (fx>= cnt 2)) (vec-set ins 9 -2))
+              ((and sh-pure (fx>= cnt 2))
+               (let ((ins1 (vec-set ins 9 -2)))
+                 (if (fx= (at mr 1) 3) (vec-set ins1 12 (vec rg w cnt)) ins1)))
               (t ins))))))))
 
 ;; Group 3 (F6, F7): test imm / not / neg / mul / imul; div and idiv are forbidden (variable latency).
@@ -1903,10 +1907,10 @@
                ins)))
           ((and (fx< b 138) (fx< w 4)) (xcl-eop n 0 mr ek w t t nil (list gk) "mov"))
           ((and (fx< b 138) (fx= w 8)) (xcl-eop n 1 mr ek w nil t nil (list gk) "mov"))
-          ((fx< b 138) (xcl-eop n 0 mr ek w nil t nil (list gk) "mov"))
+          ((fx< b 138) (vec-set (xcl-eop n 0 mr ek w nil t nil (list gk) "mov") 12 4))
           ((and (fx< b 140) (fx< w 4)) (xcl-eop n 0 mr ek w t nil (list gk) (list gk) "mov"))
           ((and (fx< b 140) (fx= w 8)) (xcl-eop n 1 mr ek w t nil (list gk) nil "mov"))
-          ((fx< b 140) (xcl-eop n 0 mr ek w t nil (list gk) nil "mov"))
+          ((fx< b 140) (vec-set (xcl-eop n 0 mr ek w t nil (list gk) nil "mov") 12 4))
           ((fx= b 141)
            (cond
              ((fx= (at mr 1) 3) (xcl-bad n "lea with a register operand"))
@@ -1934,6 +1938,10 @@
        (if (fx= (xcl-ow pf rex) 2) (xcl-bad n1 "16-bit push") (xcl-ins n1 8 nil (list (fxor (fx- b 80) bx)) nil -1 "push")))
       ((and (fx>= b 88) (fx< b 96))
        (if (fx= (xcl-ow pf rex) 2) (xcl-bad n1 "16-bit pop") (xcl-ins n1 9 (list (fxor (fx- b 88) bx)) nil nil -1 "pop")))
+      ((and (fx= b 99) (fx= pf 0) (not (fx= (fxand rex 8) 0)))
+       (let ((mr (xcl-modrm code (fx+ q 1) end rex)))
+         (if (null mr) (xcl-bad 0 "truncated")
+           (xcl-eop (fx+ n1 (at mr 0)) 0 mr (list (at mr 3)) 4 t nil (list (at mr 2)) nil "movsxd"))))
       ((fx= b 106)
        (cond
          ((fx= (xcl-ow pf rex) 2) (xcl-bad n1 "16-bit push imm8"))
@@ -1976,7 +1984,10 @@
          (cond
            ((fx> (fx+ p0 n) end) (xcl-bad 0 "truncated"))
            ((fx= isz 2) (let ((r (list (fxor (fx- b 184) bx)))) (xcl-ins n 0 r r nil -1 "mov")))
-           (t (xcl-pub n (list (fxor (fx- b 184) bx)) (if (fx= isz 4) (bytes-u32-at code (fx+ q 1)) -1) "mov")))))
+           ((fx= isz 8)
+            (vec-set (xcl-pub n (list (fxor (fx- b 184) bx)) -1 "mov")
+                     12 (vec (bytes-u32-at code (fx+ q 1)) (bytes-u32-at code (fx+ q 5)))))
+           (t (xcl-pub n (list (fxor (fx- b 184) bx)) (bytes-u32-at code (fx+ q 1)) "mov")))))
       ((or (fx= b 192) (fx= b 193) (and (fx>= b 208) (fx<= b 211))) (xcl-x86-grp2 code p0 q end pf rex b))
       ((fx= b 195) (xcl-ins n1 6 nil nil nil -1 "ret"))
       ((or (fx= b 233) (fx= b 235))
@@ -2034,7 +2045,9 @@
              (bk (list (xcl-b8 (at mr 3) rex))) (gs (if (fx= w 2) (list gk) nil)))
         (cond
           ((and (fx= b 31) (fx= (fxand gk 7) 0)) (xcl-ins n 14 nil nil nil -1 "nop"))
-          ((and (fx>= b 64) (fx< b 80)) (xcl-eop n 0 mr ek w t nil (list gk) (list gk 80) "cmov"))
+          ((and (fx>= b 64) (fx< b 80))
+           (let ((ins (xcl-eop n 0 mr ek w t nil (list gk) (list gk 80) "cmov")))
+             (if (and (fx= (at mr 1) 3) (fx= w 8)) (vec-set ins 12 (vec (fx- b 64) gk (at mr 3))) ins)))
           ((and (fx>= b 144) (fx< b 160)) (xcl-eop n 0 mr bk 1 t t nil (list 80) "setcc"))
           ((fx= b 175) (xcl-eop n 0 mr ek w t nil (list gk 80) (list gk) "imul"))
           ((or (fx= b 182) (fx= b 190)) (xcl-eop n 0 mr bk 1 t nil (list gk) gs "movzx"))
