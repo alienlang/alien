@@ -695,7 +695,7 @@
 (def- xa-air-r17cu-insts-ok-p ((iv vec) (i i64) (n i64)) -> bool
   (if (fx>= i n) t
     (let ((op (str (xa-air-inst-op (vec-ref iv i)))))
-      (if (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.ext") (equal op "call.ext.raw") (equal op "tailcall"))
+      (if (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind") (equal op "tailcall"))
         nil (xa-air-r17cu-insts-ok-p iv (fx+ i 1) n)))))
 ;; BFS interior loop body `B` from `body-b`, stopping at `hbid` (<= 24 blocks, <= 80 insts, call-free).
 (def- xa-air-r17cu-bfs (wl (blks vec) bi (hbid i64) (exit-b i64) bset (nb-in i64) (ni i64))

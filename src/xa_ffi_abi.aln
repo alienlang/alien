@@ -70,20 +70,29 @@
 (def- xa-ffi-type-tok (x)
   (let ((ty (cond ((symbolp x) (string-downcase (str x))) ((stringp x) (string-downcase x)) (t nil))))
     (if (equal ty "int") "i64" ty)))
+;; Normalize a `call-c-fn` type token to its canonical ABI spelling (`int` -> `i64`, `ptr` -> `c-ptr`).
+(def xa-ffi-call-ind-type-tok (x)
+  (let ((ty (xa-ffi-type-tok x))) (if (equal ty "ptr") "c-ptr" ty)))
 ;; Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 (def- xa-ffi-atomic-param-type-valid-p (ty)
   (xa-set-has ty " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes "))
+;; Return true when `ty` is a valid `call-c-fn` parameter type (includes narrow integer types `i8`/`u8`/`i16`/`u16`).
+(def xa-ffi-call-ind-param-type-valid-p (ty)
+  (xa-set-has ty " i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 bool c-ptr c-str "))
 ;; Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
 (def- xa-ffi-ret-type-valid-p (ty)
   (and (stringp ty)
        (or (equal ty "i64") (equal ty "u64") (equal ty "i32") (equal ty "u32") (equal ty "f64") (equal ty "f32")
            (equal ty "bool") (equal ty "c-ptr") (equal ty "void"))))
+;; Return true when `ty` is a valid `call-c-fn` return type (includes narrow integer types `i8`/`u8`/`i16`/`u16`).
+(def xa-ffi-call-ind-ret-type-valid-p (ty)
+  (xa-set-has ty " i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 bool c-ptr void "))
 ;; Return the parameter list `((name . ffi-ty) ...)` of a structured `(c-fn ...)` type AST.
 (def xa-ffi-c-fn-params (fty) (nth 1 fty))
 ;; Return the return type string of a structured `(c-fn ...)` type AST.
 (def xa-ffi-c-fn-ret (fty) (nth 2 fty))
 ;; Return true when raw S-expression `x` has head symbol `c-fn` (case-insensitive).
-(def- xa-ffi-raw-c-fn-form-p (x) (and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "c-fn")))
+(def xa-ffi-raw-c-fn-form-p (x) (and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "c-fn")))
 ;; Return true when FFI type `ty` is passed/returned in a floating-point register (`f64` or `f32`).
 (def- xa-ffi-type-is-fpr-p (ty) (and (stringp ty) (or (equal ty "f64") (equal ty "f32"))))
 ;; Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form. Only `i32`/`u32` values always
@@ -92,7 +101,7 @@
 (def xa-ffi-type-to-alien-norm (ty)
   (cond
     ((xa-ffi-c-fn-ty-p ty) 0)
-    ((or (equal ty "i32") (equal ty "u32")) 1)
+    ((xa-set-has ty " i8 u8 i16 u16 i32 u32 ") 1)
     ((or (equal ty "f64") (equal ty "f32")) "f64")
     ((equal ty "bool") "bool")
     ((or (equal ty "c-str") (equal ty "c-bytes")) "str")
@@ -183,7 +192,7 @@
 ;; `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
 ;; any call, so an extern-c binding of that name could never be called.
 (def- xa-ffi-special-form-name-p (low)
-  (xa-set-has low " quote quasiquote unquote unquote-splicing if cond case match recv-match let let* par-let mv-let bind lambda fn progn and or def def- defun defun-local defmacro struct defstruct data module import export setq defvar while with-arena catch-return return-val values future ->> extern-c export-c ffi-callback "))
+  (xa-set-has low " quote quasiquote unquote unquote-splicing if cond case match recv-match let let* par-let mv-let bind lambda fn progn and or def def- defun defun-local defmacro struct defstruct data module import export setq defvar while with-arena catch-return return-val values future ->> extern-c export-c ffi-callback call-c-fn "))
 ;; Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
 (def xa-ffi-parse-extern (form)
   (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 6)))
@@ -199,6 +208,8 @@
          (error "FFI error: extern-c alien-name must be a non-reserved symbol"))
         ((equal (string-downcase (str aname-sym)) "ffi-callback")
          (error "FFI error: extern-c alien-name ffi-callback is a reserved form"))
+        ((equal (string-downcase (str aname-sym)) "call-c-fn")
+         (error "FFI error: extern-c alien-name call-c-fn is a reserved form"))
         ((xa-ffi-special-form-name-p (string-downcase (str aname-sym)))
          (error (cat "FFI error: extern-c alien-name " (cat (str aname-sym) " is a special form or reserved keyword (the form would shadow every call)"))))
         ((let ((low (string-downcase (str aname-sym))))
@@ -607,7 +618,7 @@
                  (str ty))))
       (xa-ffi-param-types-key-loop (cdr ps) (cons ts acc)))))
 ;; Build a canonical structural signature key string for `(params -> ret)` (ignoring parameter names).
-(def- xa-ffi-sig-type-key (params rty) (cat (xa-ffi-param-types-key-loop params nil) (cat "->" (str rty))))
+(def xa-ffi-sig-type-key (params rty) (cat (xa-ffi-param-types-key-loop params nil) (cat "->" (str rty))))
 ;; Build a deterministic deduplication key for a `(ffi-callback afn params -> ret)` descriptor.
 (def xa-ffi-cb-sig-key (afn params rty) (cat afn (cat "|" (xa-ffi-sig-type-key params rty))))
 ;; Sanitize an Alien function name into a lowercase C/assembler symbol suffix for callback labels.
@@ -634,7 +645,7 @@
     ((fx= (at s i) sep) (xa-ffi-split-loop s sep (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
     (t (xa-ffi-split-loop s sep (fx+ i 1) start n acc))))
 ;; Split string `s` on byte `sep`, returning nil for the empty string.
-(def- xa-ffi-split (s sep) (if (fx= (len s) 0) nil (xa-ffi-split-loop s sep 0 0 (len s) nil)))
+(def xa-ffi-split (s sep) (if (fx= (len s) 0) nil (xa-ffi-split-loop s sep 0 0 (len s) nil)))
 ;; Zip callback parameter names and atomic type strings into `((name . ty) ...)`, failing closed on mismatch.
 (def- xa-ffi-cb-zip-loop (names tys acc)
   (cond
@@ -657,7 +668,10 @@
 ;; Push every element (including an improper dotted tail) of `xs` onto worklist `stk`.
 (def xa-ffi-push-any (xs stk)
   (cond ((null xs) stk) ((pairp xs) (xa-ffi-push-any (cdr xs) (cons (car xs) stk))) (t (cons xs stk))))
-;; Iteratively test whether any raw `(ffi-callback ...)` form occurs outside quoted data in worklist `stk`.
+;; Return true when `e` is a canonical `(__xa_ffi_call_ind "sig" ptr arg ...)` form.
+(def xa-ffi-call-ind-canon-p (e)
+  (and (xa-ffi-head-is-p e '__xa_ffi_call_ind) (fx>= (xa-ffi-list-len e) 3) (stringp (nth 1 e))))
+;; Iteratively test whether any raw `(ffi-callback ...)` or `(call-c-fn ...)` form occurs outside quoted data in `stk`.
 (def- xa-ffi-cb-has-p (stk)
   (if (null stk)
     nil
@@ -665,16 +679,20 @@
       (cond
         ((null (pairp e)) (xa-ffi-cb-has-p rem))
         ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit)) (xa-ffi-cb-has-p rem))
-        ((xa-ffi-head-is-p e 'ffi-callback) t)
+        ((or (xa-ffi-head-is-p e 'ffi-callback) (xa-ffi-head-is-p e 'call-c-fn)) t)
         (t (xa-ffi-cb-has-p (xa-ffi-push-any e rem)))))))
-;; Rewrite one expression, replacing raw `(ffi-callback ...)` forms in expression positions by canonical `__xa_ffi_cb`
-;; forms (binders, `case` keys and quoted data are never rewritten); returns `(expr . afns)`.
+;; Rewrite one expression, replacing raw `(ffi-callback ...)` / `(call-c-fn ...)` forms in expression positions
+;; (binders, `case` keys and quoted data are never rewritten); returns `(expr . afns)`.
 (def- xa-ffi-cb-rw-expr (e afns)
   (cond
     ((null (pairp e)) (cons e afns))
     ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit)) (cons e afns))
     ((xa-ffi-head-is-p e 'ffi-callback)
      (let ((cb (xa-ffi-parse-callback e))) (cons (xa-ffi-cb-encode cb) (cons (nth 1 cb) afns))))
+    ((xa-ffi-head-is-p e 'call-c-fn)
+     (let* ((p (xa-ffi-parse-call-c-fn e))
+            (rr (xa-ffi-cb-rw-list (cons (nth 2 p) (nth 3 p)) nil (cons '__xa_ffi_ind afns))))
+       (cons (cons '__xa_ffi_call_ind (cons (nth 1 p) (car rr))) (cdr rr))))
     ((and (or (xa-ffi-head-is-p e 'let) (xa-ffi-head-is-p e 'let*)) (pairp (cdr e)))
      (let* ((rb (xa-ffi-cb-rw-bnds (nth 1 e) nil afns))
             (rr (xa-ffi-cb-rw-list (cdr (cdr e)) nil (cdr rb))))
@@ -769,6 +787,10 @@
 (def- xa-ffi-cmod-cb-used-p (cmod)
   (let ((tt (xa-cmod-typtbl cmod)))
     (and (pairp tt) (pairp (cdr tt)) (not (null (xa-sb-get-val " ?ffi_cb_used" (car (cdr tt))))))))
+;; Return true when the scanner recorded at least one `call-c-fn` in `cmod` (the `" ?ffi_ind_used"` stypes marker).
+(def xa-ffi-cmod-ind-used-p (cmod)
+  (let ((tt (xa-cmod-typtbl cmod)))
+    (and (pairp tt) (pairp (cdr tt)) (not (null (xa-sb-get-val " ?ffi_ind_used" (car (cdr tt))))))))
 ;; Collect `(descs . key-to-label-map)` deterministically from a raw top-level form list (AIR forms-lowering path).
 (def xa-ffi-collect-callbacks-forms (forms) (xa-ffi-collect-cbs-loop forms (map) 0 nil))
 ;; Build a map from `(xa-ffi-cb-sig-key afn params rty)` to `"__alien_cb_<N>_<fn>"` for `cmod`.
@@ -1014,12 +1036,14 @@
         (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs tops (xa-ffi-cb-body-env tops) fitems) ext-map)))))
 ;; Return the last element of non-empty proper list `xs` (the RHS of a plain or typed `let` binding).
 (def- xa-ffi-last-elem (xs) (if (null (pairp (cdr xs))) (car xs) (xa-ffi-last-elem (cdr xs))))
-;; Reject callbacks outside object mode and check targets and call sites before dead code can be removed.
+;; Reject callbacks / call-c-fn outside object mode and check targets and call sites before dead code can be removed.
 (def xa-ffi-check-callbacks-early (mod)
   (let* ((cbs (car (xa-ffi-collect-callbacks-full mod)))
+         (has-ind (xa-ffi-cmod-ind-used-p mod))
          (ffi (xa-cmod-ffi mod))
          (exts (if (pairp ffi) (car ffi) nil)))
     (cond
+      ((and has-ind (not (xa-cmod-out-obj-p mod))) (error "FFI error: call-c-fn requires --out-obj <path.o>"))
       ((null cbs) (if (null exts) t (xa-ffi-check-callback-call-sites mod exts nil)))
       ((not (xa-cmod-out-obj-p mod)) (error "FFI error: ffi-callback requires --out-obj <path.o>"))
       (t
@@ -1041,7 +1065,8 @@
          (ffi (xa-cmod-ffi mod))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
-         (cbs (car (xa-ffi-collect-callbacks-full mod))))
+         (cbs (car (xa-ffi-collect-callbacks-full mod)))
+         (has-ind (xa-ffi-cmod-ind-used-p mod)))
     (cond
       ((null (xa-ffi-lib-prefix-valid-p lib-pfx))
        (error (cat "FFI error: invalid --lib-prefix identifier: " (str lib-pfx))))
@@ -1056,12 +1081,14 @@
        (error "FFI error: export-c requires --out-obj <path.o> (not supported in static --out-elf mode)"))
       ((and (not out-obj-p) (not (null cbs)))
        (error "FFI error: ffi-callback requires --out-obj <path.o> (not supported in static --out-elf mode)"))
+      ((and (not out-obj-p) has-ind)
+       (error "FFI error: call-c-fn requires --out-obj <path.o> (not supported in static --out-elf mode)"))
       (t
        (let* ((eff-deny (xa-caps-eff-deny-mask mod))
               (_dok (if (fx= eff-deny 0)
                       t
                       (xa-ffi-check-denied-caps-loop (xa-cmod-xcmfunord mod) (xa-cmod-fncaps mod) eff-deny)))
-              (has-ffi (or (not (null exts)) (not (null exps)) (not (null cbs)) lib-p)))
+              (has-ffi (or (not (null exts)) (not (null exps)) (not (null cbs)) has-ind lib-p)))
          (if (null has-ffi)
            mod
            (let* ((t0 (xa-ffi-seed-sym-map (list "main" "_start") sym-pfx 'reserved (map)))
@@ -1363,11 +1390,12 @@
      (let* ((d (cdr p)) (ty (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d))) (car d) d)))
        (if (symbolp ty) (str ty) ty)))
     (t (str p))))
-;; Return the natural C ABI scalar byte size for an FFI boundary type (`bool`=1, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).
+;; Return the natural C ABI scalar byte size for an FFI boundary type (`bool`/`i8`/`u8`=1, `i16`/`u16`=2, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).
 (def- xa-ffi-type-size (ty)
   (cond
     ((xa-ffi-c-fn-ty-p ty) 8)
-    ((equal ty "bool") 1)
+    ((or (equal ty "bool") (equal ty "i8") (equal ty "u8")) 1)
+    ((or (equal ty "i16") (equal ty "u16")) 2)
     ((or (equal ty "i32") (equal ty "u32") (equal ty "f32")) 4)
     (t 8)))
 ;; Round non-negative byte offset `off` up to the next multiple of power-of-two `align`.

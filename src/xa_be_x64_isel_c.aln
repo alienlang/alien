@@ -17,10 +17,13 @@
 ;; Whether any type of a list is a 256-bit vector.
 (def- xa-be-x64-wide-tys-p (ts)
   (cond ((not (pairp ts)) nil) ((xa-be-x64-wide-ty-p (car ts)) t) (t (xa-be-x64-wide-tys-p (cdr ts)))))
+;; Emit either direct `call c-name` or indirect `mov r11, [rsp+fn-off]; call r11` for `call.ext*`.
+(def xa-be-x64-emit-ext-call-site (ind-p c-name fn-off st)
+  (if ind-p (->> st (xa-be-x64-emit (list 2 11 4 fn-off)) (xa-be-x64-emit (list 59 11))) (xa-be-x64-emit (list 9 c-name) st)))
 ;; Whether an AIR-L instruction op transfers values through the call ABI (arguments in registers or gs:[512..]).
 (def- xa-be-x64-call-op-p (opstr)
   (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.rt") (equal opstr "call.clo")
-      (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "h.mv.call")))
+      (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "call.ext.ind") (equal opstr "h.mv.call")))
 ;; Zero-HAMT check for wide `imm-type` operands on a call/ret/tailcall (skips `valtbl` lookups on scalar functions).
 (def- xa-be-x64-wide-imm-ops-p (ops)
   (cond ((not (pairp ops)) nil)
@@ -1167,9 +1170,9 @@
              (xa-be-x64-mv-post-clear dsts rdsts
                (xa-be-x64-emit-call-rt-opts rdsts a1 loc-map vmap fr valtbl data-map
                  (and (not acr-mode) (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size"))) st))))))
-      ((equal opstr "call.ext")
+      ((or (equal opstr "call.ext") (equal opstr "call.ext.ind"))
        (let ((td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil)))
-         (xa-be-x64-emit-call-ext-td dsts args loc-map vmap fr valtbl data-map td st)))
+         (xa-be-x64-emit-call-ext-td dsts args loc-map vmap fr valtbl data-map td (equal opstr "call.ext.ind") st)))
       ((equal opstr "call.ext.raw")
        (let ((td (if (fx> (vec-len ctx) 13) (vec-ref ctx 13) nil)))
          (xa-be-x64-emit-call-ext-raw-td dsts args loc-map vmap fr valtbl data-map td st)))

@@ -159,3 +159,165 @@
           (or (not (null (get need (car ks)))) (not (null (get ret (car ks)))) (not (null (get succs (car ks))))))
      t)
     (t (xa-be-wasm-swp-dom-ovl-p (cdr ks) post need ret succs))))
+
+;; Map a list of decoded FFI parameter type strings to Wasm32 valtype bytes.
+(def- xa-be-wasm-ext-ind-pvts (ptys acc)
+  (if (null ptys) (reverse acc) (xa-be-wasm-ext-ind-pvts (cdr ptys) (cons (xa-be-wasm-ffi-vt (car ptys)) acc))))
+
+;; Register one `call.ext.ind` canonical signature string `sig` into `mc["types"]` and `mc["ext-ind-sigs"]`.
+(def- xa-be-wasm-ext-ind-reg-sig (sig sigm mc)
+  (if (has sigm sig)
+    (cons sigm mc)
+    (let ((dec (xa-ffi-call-ind-decode-sig sig)))
+      (if (null dec)
+        (error (cat "unsupported on wasm32: invalid call.ext.ind signature " (str sig)))
+        (let* ((pvts (xa-be-wasm-ext-ind-pvts (car dec) nil))
+               (rty (cdr dec))
+               (rvt (if (equal rty "void") nil (xa-be-wasm-ffi-vt rty)))
+               (rvl (if (null rvt) nil (list rvt)))
+               (signed-p (or (equal rty "i8") (equal rty "i16") (equal rty "i32")))
+               (tr (xa-be-wasm-type-idx pvts rvl mc)))
+          (cons (put sigm sig (list (car tr) pvts rvt signed-p)) (cdr tr)))))))
+
+;; Scan instructions `i..n-1` of one AIR-L block pre-interning every `call.ext.ind` signature.
+(def- xa-be-wasm-ext-ind-scan-insts (insts i n sigm mc)
+  (if (fx>= i n)
+    (cons sigm mc)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))))
+      (if (equal op "call.ext.ind")
+        (let* ((sig (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))))
+               (r (xa-be-wasm-ext-ind-reg-sig sig sigm mc)))
+          (xa-be-wasm-ext-ind-scan-insts insts (fx+ i 1) n (car r) (cdr r)))
+        (xa-be-wasm-ext-ind-scan-insts insts (fx+ i 1) n sigm mc)))))
+
+;; Scan blocks `bi..nb-1` of one AIR-L function pre-interning every `call.ext.ind` signature.
+(def- xa-be-wasm-ext-ind-scan-blks (blks bi nb sigm mc)
+  (if (fx>= bi nb)
+    (cons sigm mc)
+    (let* ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))
+           (r (xa-be-wasm-ext-ind-scan-insts insts 0 (xa-air-v-ninsts insts) sigm mc)))
+      (xa-be-wasm-ext-ind-scan-blks blks (fx+ bi 1) nb (car r) (cdr r)))))
+
+;; Scan all user AIR-L functions `fns`, pre-interning `call.ext.ind` Wasm types deterministically before parallel lowering.
+(def- xa-be-wasm-ext-ind-scan-fns (fns sigm mc)
+  (if (null fns)
+    (cons sigm mc)
+    (let* ((blks (xa-air-fn-blocks (car fns)))
+           (r (xa-be-wasm-ext-ind-scan-blks blks 0 (xa-air-v-nblks blks) sigm mc)))
+      (xa-be-wasm-ext-ind-scan-fns (cdr fns) (car r) (cdr r)))))
+
+;; Pre-intern all `call.ext.ind` signatures in `ufns` into `mc`, setting `"has-ext-ind"` and `"ext-ind-sigs"` when present.
+(def xa-be-wasm-preintern-ext-ind (ufns mc)
+  (let* ((r (xa-be-wasm-ext-ind-scan-fns ufns (map) mc))
+         (sigm (car r))
+         (mc1 (cdr r)))
+    (if (fx= (map-len sigm) 0)
+      mc1
+      (->> mc1 (xa-be-wasm-mput "has-ext-ind" t) (xa-be-wasm-mput "ext-ind-sigs" sigm)))))
+
+;; Lower `call.ext.ind` to Wasm32 `call_indirect <ty> 0` over exported growable `__indirect_function_table` (table 0).
+;; Rejects `fn-ptr > 0xFFFFFFFF` cleanly via `(tbr)` before pushing args, spills/reloads GC roots, and wraps host re-entry.
+(def xa-be-wasm-emit-call-ext-ind (ins bi ii fx mc acc)
+  (let* ((args (xa-air-inst-args ins))
+         (sig (str (xa-air-v-op-arg1 (nth 0 args))))
+         (sigm (get mc "ext-ind-sigs"))
+         (info (if (null sigm) nil (get sigm sig))))
+    (if (null info)
+      (error (cat "unsupported on wasm32: unregistered call.ext.ind signature " sig))
+      (let* ((ty-idx (nth 0 info))
+             (pvts (nth 1 info))
+             (rvt (nth 2 info))
+             (signed-p (nth 3 info))
+             (fn-op (nth 2 args))
+             (cargs (cdr (cdr (cdr args))))
+             (xs (xa-be-wasm-across bi ii fx))
+             (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
+             (rc (xa-be-wasm-op fn-op 126 nil fx mc a0))
+             (a0b (xa-be-wasm-oob-br (xa-obj-wasm-op 86 (xa-obj-wasm-i64-const 4294967295 (car rc)))))
+             (r (xa-be-wasm-ext-args cargs pvts fx (cdr rc) a0b))
+             (rf (xa-be-wasm-op fn-op 126 nil fx (cdr r) (car r)))
+             (a1 (->> (cons 167 (car rf))
+                   (xa-be-wasm-host-enter fx (cdr rf))
+                   (xa-obj-wasm-call-indirect ty-idx)
+                   (xa-be-wasm-host-leave fx (cdr rf))
+                   (xa-be-wasm-host-leave-tg fx (cdr rf))))
+             (dsts (xa-air-inst-dsts ins))
+             (a2 (cond
+                   ((null dsts) (if (null rvt) a1 (xa-obj-wasm-drop a1)))
+                   ((null rvt) (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx (xa-obj-wasm-i64-const 0 a1)))
+                   ((fx= rvt 127)
+                    (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx (cons (if signed-p 172 173) a1)))
+                   (t (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) rvt fx a1)))))
+        (cons (xa-be-wasm-reload-at bi ii xs fx (xa-be-wasm-try-chk fx (cdr rf) a2)) (cdr rf))))))
+
+;; Mark type indices referenced by `call_indirect` (17) and `return_call_indirect` (19) in forward Wasm body `xs`.
+(def- xa-be-wasm-icall-tuse-body (xs m)
+  (if (null xs)
+    m
+    (let ((op (car xs)))
+      (if (or (fx= op 17) (fx= op 19))
+        (let* ((r1 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+               (r2 (xa-obj-wasm-pp-uleb (cdr r1) 0 1)))
+          (xa-be-wasm-icall-tuse-body (cdr r2) (put m (car r1) t)))
+        (xa-be-wasm-icall-tuse-body (car (xa-obj-wasm-pp-copy-imm op (cdr xs) nil)) m)))))
+
+;; Mark signature and indirect-call type indices referenced across all surviving Wasm function records `fs`.
+(def- xa-be-wasm-icall-tuse-funcs (fs m)
+  (if (null fs)
+    m
+    (let ((f (car fs)))
+      (xa-be-wasm-icall-tuse-funcs (cdr fs) (xa-be-wasm-icall-tuse-body (nth 2 f) (put m (nth 0 f) t))))))
+
+;; Mark signature type indices referenced across Wasm import records `imps`.
+(def- xa-be-wasm-icall-tuse-imps (imps m)
+  (if (null imps) m (xa-be-wasm-icall-tuse-imps (cdr imps) (put m (nth 2 (car imps)) t))))
+
+;; Build compacted type list and old->new type index remap from live set `uses`.
+(def- xa-be-wasm-icall-type-plan (types uses i j m acc)
+  (cond
+    ((null types) (cons (reverse acc) m))
+    ((not (has uses i)) (xa-be-wasm-icall-type-plan (cdr types) uses (fx+ i 1) j m acc))
+    (t (xa-be-wasm-icall-type-plan (cdr types) uses (fx+ i 1) (fx+ j 1) (put m i j) (cons (car types) acc)))))
+
+;; Rewrite `call_indirect` (17) and `return_call_indirect` (19) type immediates in forward Wasm body `xs` via `tm`.
+(def- xa-be-wasm-icall-trew-body (xs tm acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((op (car xs)))
+      (if (or (fx= op 17) (fx= op 19))
+        (let* ((r1 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+               (r2 (xa-obj-wasm-pp-uleb (cdr r1) 0 1)))
+          (xa-be-wasm-icall-trew-body (cdr r2) tm
+            (xa-obj-wasm-uleb (car r2) (xa-obj-wasm-uleb (get tm (car r1)) (cons op acc)))))
+        (let ((r (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc))))
+          (xa-be-wasm-icall-trew-body (car r) tm (cdr r)))))))
+
+;; Remap import type indices through old->new map `tm`.
+(def- xa-be-wasm-icall-trew-imps (imps tm acc)
+  (if (null imps)
+    (reverse acc)
+    (let ((r (car imps)))
+      (xa-be-wasm-icall-trew-imps (cdr imps) tm (cons (list (car r) (nth 1 r) (get tm (nth 2 r))) acc)))))
+
+;; Remap function signature and indirect-call body type indices through old->new map `tm`.
+(def- xa-be-wasm-icall-trew-funcs (fs tm acc)
+  (if (null fs)
+    (reverse acc)
+    (let ((f (car fs)))
+      (xa-be-wasm-icall-trew-funcs (cdr fs) tm
+        (xa-cl3 (get tm (nth 0 f)) (nth 1 f) (xa-be-wasm-icall-trew-body (nth 2 f) tm nil) acc)))))
+
+;; Compact Wasm types after shaking for `call.ext.ind` modules, remapping every `call_indirect`/`return_call_indirect`
+;; type immediate while preserving EH tag indices `0`/`1` when `has-tags` is true (and >128-type DWARF ULEB stability).
+(def xa-be-wasm-compact-types-ext-ind (types imports funcs has-tags dbg)
+  (let ((nt (xa-obj-wasm-len types)))
+    (if (and (not (null dbg)) (fx> nt 128))
+      (list types imports funcs)
+      (let* ((seed (if has-tags (put (put (map) 0 t) 1 t) (map)))
+             (uses (xa-be-wasm-icall-tuse-imps imports (xa-be-wasm-icall-tuse-funcs funcs seed))))
+        (if (fx= (map-len uses) nt)
+          (list types imports funcs)
+          (let ((plan (xa-be-wasm-icall-type-plan types uses 0 0 (map) nil)))
+            (list (car plan)
+                  (xa-be-wasm-icall-trew-imps imports (cdr plan) nil)
+                  (xa-be-wasm-icall-trew-funcs funcs (cdr plan) nil))))))))

@@ -382,7 +382,7 @@
     ((equal nm "sys-fd-read-bytes") "io+fs-ro")
     ((equal nm "sys-fd-write-bytes") "io+fs-rw")
     ((or (equal nm "sys-fd-read-ptr") (equal nm "sys-fd-read-exact-ptr") (equal nm "sys-fd-write-ptr")) "io+ffi")
-    ((or (equal nm "secret-slot-from-ffi")
+    ((or (equal nm "secret-slot-from-ffi") (equal nm "call-c-fn")
          (and (xae-str-pfx-p nm "ffi-") (not (equal nm "ffi-null-ptr")) (not (equal nm "ffi-ptr-null?"))
               (not (equal nm "ffi-callback"))))
      "ffi")

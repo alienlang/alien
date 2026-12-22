@@ -95,7 +95,7 @@
                             (xa-be-a64-load-op-fpr-typed op "f32" 30 loc-map vmap fr data-map)
                             (xa-be-a64-emit-store-off 's 30 31 off 17))))
                        (t
-                        (let ((wk (cond ((not apple-p) 'x) ((fx= sz 1) 'b) ((fx= sz 4) 'w) (t 'x))))
+                        (let ((wk (cond ((not apple-p) 'x) ((fx= sz 1) 'b) ((fx= sz 2) 'h) ((fx= sz 4) 'w) (t 'x))))
                           (->> st
                             (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
                             (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
@@ -135,53 +135,66 @@
         (xa-be-a64-emit-parcopy-movs movs fr)
         (xa-be-a64-load-imm-call-args imm-regs loc-map vmap fr data-map)))))
 
-;; Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..64 Linux/Apple stack args and one combined 16B-aligned frame.
-;; Never touches x18; `call.ext.raw` performs zero x28/x27/x26/TC[70056] access.
-(def xa-be-a64-emit-call-ext (raw-p dsts args loc-map vmap fr valtbl data-map cmod-c tgt-desc st)
-  (let* ((c-name (xa-air-v-callee-name args))
+;; Lower `call.ext` (kind=nil, 0..64), `call.ext.raw` (kind='raw/t, 0..64), or `call.ext.ind` (kind='ind, 0..16)
+;; with Linux/Apple stack args and one combined 16B-aligned frame. Never touches x18; `call.ext.raw` skips x28/x27/x26.
+(def xa-be-a64-emit-call-ext (kind dsts args loc-map vmap fr valtbl data-map cmod-c tgt-desc st)
+  (let* ((ind-p (eq kind 'ind))
+         (raw-p (and (not ind-p) (not (null kind))))
+         (c-name (if ind-p "call.ext.ind" (xa-air-v-callee-name args)))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
-         (cargs (cddr args))
+         (fn-op (if ind-p (nth 2 args) nil))
+         (cargs (if ind-p (cdr (cddr args)) (cddr args)))
          (argc (xa-list-len cargs))
-         (_ac (if (fx> argc 64)
-                (error (cat (if raw-p "a64 call.ext.raw exceeds 64-parameter FFI limit: " "a64 call.ext exceeds 64-parameter FFI limit: ") c-name))
+         (_ac (if (fx> argc (if ind-p 16 64))
+                (error (cat (cond (ind-p "a64 call.ext.ind exceeds 16-parameter FFI limit: ") (raw-p "a64 call.ext.raw exceeds 64-parameter FFI limit: ") (t "a64 call.ext exceeds 64-parameter FFI limit: ")) c-name))
                 t))
          (apple-p (and (not (null tgt-desc)) (xa-tgt-apple-p tgt-desc)))
          (ffi (if (null cmod-c) nil (xa-cmod-ffi cmod-c)))
          (exts (if (pairp ffi) (car ffi) nil))
-         (ext-ps0 (if raw-p nil (xa-be-a64-find-extern-params c-name exts)))
+         (ind-dec (if ind-p (xa-ffi-call-ind-decode-sig (str (xa-air-v-op-arg1 (nth 0 args)))) nil))
+         (ext-ps0 (cond (ind-p (if (null ind-dec) nil (car ind-dec))) (raw-p nil) (t (xa-be-a64-find-extern-params c-name exts))))
          (ext-ps (if (and (not (null ext-ps0)) (fx= (xa-list-len ext-ps0) argc)) ext-ps0 nil))
          (arg-tys (xa-be-a64-ext-arg-tys-loop cargs ext-ps valtbl nil))
          (cls-list (xa-be-a64-classify-args arg-tys tgt-desc nfixed))
          (raw-spill (xa-be-a64-stack-arg-bytes-loop cls-list apple-p 0))
          (spill-bytes (if (fx> raw-spill 0) (xa-be-a64-align-up raw-spill 16) 0))
-         (fp-seg-bytes (if raw-p 0 16))
+         (fp-seg-bytes (cond (raw-p 0) (ind-p 32) (t 16)))
+         (fn-off (fx+ spill-bytes 16))
          (total-frame (fx+ spill-bytes fp-seg-bytes))
-         ;; 1. Allocate one combined 16-byte-aligned frame: [sp..sp+spill) args, [sp+spill..sp+total) FP-segment node.
+         ;; 1. Allocate one combined 16-byte-aligned frame: [sp..sp+spill) args, [sp+spill..+16) FP-segment, [+16..+32) fn-ptr.
          (st1 (if (fx> total-frame 0) (xa-be-a64-emit-add-off 31 31 (fx- 0 total-frame) 17 st) st))
-         ;; 2. For call.ext: write FP-segment node {prev=[x28+70056], outer_fp=x29} at [sp + spill-bytes] and flush hp/hl.
+         ;; 1b. For call.ext.ind: save fn-ptr at [sp + spill-bytes + 16] before arg setup clobbers x0..x7/x16/x17.
+         (st1b (if ind-p
+                 (->> st1
+                   (xa-be-a64-load-op-gpr fn-op 16 loc-map vmap fr nil data-map)
+                   (xa-be-a64-emit-store-off 'x 16 31 fn-off 17))
+                 st1))
+         ;; 2. For call.ext/call.ext.ind: write FP-segment node {prev=[x28+70056], outer_fp=x29} at [sp + spill-bytes] and flush hp/hl.
          ;; Share one `add x17, x28, #17, lsl #12` (`69632`) across offsets 70016 (+384), 70024 (+392), and 70056 (+424).
          (st2 (cond
-                (raw-p st1)
+                (raw-p st1b)
                 ((fx<= spill-bytes 504)
-                 (->> st1
+                 (->> st1b
                    (xa-be-a64-e4 'add-i12 17 28 17) (xa-be-a64-e4 'ldr-x 16 17 424)
                    (xa-be-a64-e5 'stp-off 16 29 31 (/ spill-bytes 8))
                    (xa-be-a64-emit-sp-addr 16 spill-bytes)
                    (xa-be-a64-e4 'str-x 16 17 424)
                    (xa-be-a64-e5 'stp-off 27 26 17 48)))
                 (t
-                 (->> st1
+                 (->> st1b
                    (xa-be-a64-emit-load-off 'x 16 28 70056 17)
                    (xa-be-a64-emit-store-off 'x 16 31 spill-bytes 17)
                    (xa-be-a64-emit-store-off 'x 29 31 (fx+ spill-bytes 8) 17)
                    (xa-be-a64-emit-sp-addr 16 spill-bytes)
                    (xa-be-a64-e4 'add-i12 17 28 17) (xa-be-a64-e4 'str-x 16 17 424)
                    (xa-be-a64-e5 'stp-off 27 26 17 48)))))
-         ;; 3. Store stack-spilled args into [sp + slot] using x16/x17/d30, then load register args and emit `bl`.
-         (st3 (->> st2
-                (xa-be-a64-emit-ext-stack-args-loop cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map)
-                (xa-be-a64-emit-ext-reg-args cls-list cargs loc-map vmap fr data-map)
-                (xa-be-a64-e2 'bl c-name)))
+         ;; 3. Store stack-spilled args into [sp + slot] using x16/x17/d30, then load register args and emit `bl`/`blr x16`.
+         (st3a (->> st2
+                 (xa-be-a64-emit-ext-stack-args-loop cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map)
+                 (xa-be-a64-emit-ext-reg-args cls-list cargs loc-map vmap fr data-map)))
+         (st3 (if ind-p
+                (->> st3a (xa-be-a64-emit-load-off 'x 16 31 fn-off 17) (xa-be-a64-e2 'blr 16))
+                (xa-be-a64-e2 'bl c-name st3a)))
          ;; 4. For call.ext: reload hp/hl and pop FP-segment node from [sp + spill-bytes] without clobbering x0/d0.
          (st4 (cond
                 (raw-p st3)

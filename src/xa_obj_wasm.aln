@@ -2760,6 +2760,8 @@
     ((null (xa-be-wasm-o mc "minimal-abi")) t)
     ((null (xa-be-wasm-o mc "no-eh")) (error "Target error: --wasm-minimal-abi requires --wasm-no-eh (or --wasm-embedded)"))
     ((pairp exts) (error "Target error: --wasm-minimal-abi does not support extern-c imports (omit --wasm-minimal-abi to retain alien_wasm_reset)"))
+    ((not (null (get mc "has-ext-ind")))
+     (error "Target error: --wasm-minimal-abi does not support call-c-fn indirect calls (omit --wasm-minimal-abi to retain alien_wasm_reset)"))
     ((and (not wasi) (not (null (get caps "uses-outbuf")))) (error "Target error: --wasm-minimal-abi does not support stdout/stderr output on wasm32-unknown-unknown (omit --wasm-minimal-abi to retain alien_out_ptr/alien_out_len/alien_out_reset)"))
     (t t)))
 ;; Seed input variable rename map `orig -> $pK` for `-Os` outlined helper materialization.

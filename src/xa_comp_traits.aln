@@ -1085,6 +1085,8 @@
       (cond
         ((null hn) (xa-tr-dm-list x tp tysym nil))
         ((xa-str-in hn "quote" "quasiquote" "__xa_vec_lit") x)
+        ((and (equal hn "call-c-fn") (pairp (cdr x)))
+         (cons (car x) (cons (nth 1 x) (xa-tr-dm-list (cdr (cdr x)) tp tysym nil))))
         ((and (xa-str-in hn "let" "let*" "par-let") (pairp (cdr x)) (pairp (nth 1 x)))
          (cons (car x)
            (cons (xa-tr-dm-bnds (nth 1 x) tp tysym nil) (xa-tr-dm-list (cdr (cdr x)) tp tysym nil))))

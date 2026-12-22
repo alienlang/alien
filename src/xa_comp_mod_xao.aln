@@ -2462,7 +2462,7 @@
 
 ;; True when `op` / `args` is an external, indirect, syscall, or non-read-only runtime call that could mutate an escaped struct.
 (def- xa-air-cwclo-opaque-mut-op-p (op args)
-  (or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ind")
+  (or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind") (equal op "call.ind")
       (equal op "syscall") (equal op "l.syscall") (equal op "h.mv.call")
       (and (equal op "call.rt")
            (let ((rtn (xa-air-v-callee-name args))) (not (and (stringp rtn) (xa-air-ptw-ro-rt-p rtn)))))))

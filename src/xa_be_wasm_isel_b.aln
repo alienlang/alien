@@ -676,7 +676,7 @@
 
 ;; Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 (def- xa-be-wasm-op-supported-p (op)
-  (or (xa-set-has op " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper ")
+  (or (xa-set-has op " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw call.ext.ind v.load v.store v.zeroupper ")
       (xa-be-wasm-simd-op-p op)
       (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")
            (not (null (xa-air-op-info op)))
@@ -719,6 +719,12 @@
                    (if (or (null imp) (not (= (xa-air-v-op-arg1 (nth 1 args)) 0))
                            (not (= (xa-list-len (cdr (cdr args))) (xa-list-len (nth 1 imp)))))
                      (cat "undeclared or mismatched host import " s)
+                     nil)))
+                ((equal op "call.ext.ind")
+                 (let* ((s (str (xa-air-v-op-arg1 (car args)))) (dec (xa-ffi-call-ind-decode-sig s)))
+                   (if (or (null dec) (not (= (xa-air-v-op-arg1 (nth 1 args)) 0))
+                           (not (= (xa-list-len (cdr (cdr (cdr args)))) (xa-list-len (car dec)))))
+                     (cat "invalid call.ext.ind signature " s)
                      nil)))
                 ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
                  (let ((nm (xa-air-v-callee-name args)))

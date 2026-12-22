@@ -2149,7 +2149,7 @@
                 (equal (nth 1 m) "rt_w1d_vec_writable") (equal (nth 1 m) "rt_w1f_u8_copy_fast"))))
       ((or (equal op "call.clo") (equal op "h.mv.call"))
        (if (eq (car m) 'blr) (not cold-p) (equal (nth 1 m) "rt_call_clo")))
-      ((or (equal op "call.ext") (equal op "call.ext.raw")) (not cold-p))
+      ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind")) (not cold-p))
       (t nil))))
 ;; MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
 (def- xa-be-a64-ev-mflags (mfn bid idx)
@@ -2471,7 +2471,7 @@
 ;; True for an AIR call opcode whose result 0 is written by the call instruction itself.
 (def xa-be-a64-ev-call-op-p (op)
   (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo") (equal op "h.mv.call")
-      (equal op "call.ext") (equal op "call.ext.raw")))
+      (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind")))
 ;; `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
 (def- xa-be-a64-ev-call-anchors (bound bid idx acc)
   (cond
