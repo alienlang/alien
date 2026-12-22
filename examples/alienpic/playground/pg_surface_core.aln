@@ -1,0 +1,146 @@
+;;; examples/alienpic/playground/pg_surface_core.aln -- Pure-Alien Alien-H (.al) editor syntax toggle model.
+;;; Decides which editor tabs render as Alien-H, rewrites live-compiler errors into the stock form the
+;;; lib/surface ALMAP1 remapper understands, and formats remapped `.al` line:col diagnostics and status lines.
+
+(module pg_surface_core
+  (export ah-tab-p ah-file ah-stock ah-fmt ah-msg)
+  (import sjson :as j)
+  (import str :as s)
+  (import pg_share_codec :as shc)
+  (import pg_view_tree :as vt)
+
+  ;; True when tab holds Alien (.aln) program source that can be shown losslessly as Alien-H (.al).
+  (def ah-tab-p ((tab str)) -> bool
+    (or (equal tab "ui") (equal tab "backend") (equal tab "ml")))
+
+  ;; Display file name of tab with extension ext (".al" or ".aln").
+  (def ah-file ((tab str) (ext str)) -> str
+    (cat (cond ((equal tab "backend") "backend") ((equal tab "ml") "model") (t "alienpic")) ext))
+
+  ;; Status-line prefix the playground uses for compile or validation errors of tab.
+  (def- err-prefix ((tab str)) -> str
+    (cond
+      ((equal tab "backend") "backend.aln error: ")
+      ((equal tab "ml") "model.aln error: ")
+      (t "UI compile error: ")))
+
+  ;; Drop a leading `[code] ` live-compiler error code from msg.
+  (def- strip-code ((msg str)) -> str
+    (let ((p (string-find msg "] " 0)))
+      (if (and (s/starts-with msg "[") (fx> p 0)) (sub msg (fx+ p 2) (len msg)) msg)))
+
+  ;; Split `name: body` into #(name body) when name is one non-empty space-free token, else nil.
+  (def- split-scope ((rest str)) -> any
+    (let ((p (string-find rest ": " 0)))
+      (if (and (fx> p 0) (fx< (string-find (sub rest 0 p) " " 0) 0))
+        (vec (sub rest 0 p) (sub rest (fx+ p 2) (len rest)))
+        nil)))
+
+  ;; Rewrite one live-compiler error body raised inside fn into the stock diagnostic form ALMAP1 remaps.
+  (def- stock-line ((fn str) (body str)) -> str
+    (cond
+      ((s/starts-with body "unbound variable: ") (cat "Unbound variable: " (sub body 18 (len body)) " in " fn))
+      ((s/starts-with body "unknown function or operator: ")
+       (cat "Unbound variable: " (sub body 30 (len body)) " in " fn))
+      (t (cat "Compile error in " fn ": " body))))
+
+  ;; Body of msg after tab's status prefix with any `[code] ` removed ("" when msg is not tab's error).
+  (def- err-body ((tab str) (msg str)) -> str
+    (let ((pre (err-prefix tab)))
+      (if (and (ah-tab-p tab) (s/starts-with msg pre)) (strip-code (sub msg (len pre) (len msg))) "")))
+
+  ;; Returns {hit, text}: hit when msg is tab's compile error naming a function; text is remapper input.
+  (def ah-stock ((tab str) (msg str)) -> (map str any)
+    (let ((sc (split-scope (err-body tab msg))))
+      (if (null sc)
+        (put (put (map) "ok" (j/json-true)) "hit" (j/json-false))
+        (put (put (put (map) "ok" (j/json-true)) "hit" (j/json-true)) "text" (stock-line (at sc 0) (at sc 1))))))
+
+  ;; Location after the first note in notes starting with prefix, or "".
+  (def- note-loc ((notes (vec any)) (prefix str) (i i64)) -> str
+    (if (fx>= i (len notes))
+      ""
+      (let ((nt (at notes i)))
+        (if (and (stringp nt) (s/starts-with nt prefix))
+          (sub nt (len prefix) (len nt))
+          (note-loc notes prefix (fx+ i 1))))))
+
+  ;; Swap the transpiler's `<playground.al>` source path for tab's display file name.
+  (def- disp-loc ((tab str) (loc str)) -> str
+    (s/replace-all loc "<playground.al>" (ah-file tab ".al")))
+
+  ;; Format `prefix file.al:L:C: body` from alien_h_map_errors json-diag output (msg unchanged when unmapped).
+  (def ah-fmt ((tab str) (msg str) (json str)) -> str
+    (let* ((dec (j/decode json))
+           (notes (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (j/jget-vec (cdr dec) "notes" (vec)) (vec)))
+           (use (note-loc notes "note: first use at " 0))
+           (decl (note-loc notes "note: declared at " 0))
+           (loc (if (equal use "") decl use))
+           (body (err-body tab msg)))
+      (if (or (equal loc "") (equal body ""))
+        msg
+        (cat (err-prefix tab) (disp-loc tab loc) ": " body
+             (if (or (equal use "") (equal decl "")) "" (cat " (fn declared at " (disp-loc tab decl) ")"))))))
+
+  ;; True when byte c is an ASCII digit.
+  (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; Status line for a failed .al -> .aln transpile (the editor buffer is always kept).
+  (def- syntax-msg ((tab str) (err0 str)) -> str
+    (let ((err (s/trim err0)))
+      (cat "Alien-H syntax error: " (ah-file tab ".al")
+           (if (and (fx> (len err) 0) (digit-p (byte err 0))) ":" ": ") err
+           " (editor buffer kept; last valid S-expr unchanged)")))
+
+  ;; Status line after switching editor syntax to syn ("al" or "aln") on tab.
+  (def- ok-msg ((tab str) (syn str)) -> str
+    (cond
+      ((not (equal syn "al")) (cat "Editor syntax: S-expr (.aln) for " (ah-file tab ".aln")))
+      ((ah-tab-p tab)
+       (cat "Editor syntax: Alien-H (.al) view of " (ah-file tab ".aln")
+            " (lossless Pure-Alien Wasm32 transpiler; Run & Share stay canonical .aln)"))
+      (t "Editor syntax: Alien-H (.al) for Alien tabs (AlienQL tabs stay S-expr)")))
+
+  ;; Little-endian u32 as 4 bytes.
+  (def- u32le ((v i64)) -> str
+    (let* (((b0 !strbuf) (strbuf-push-byte! (strbuf-new 4) (fxand v 255)))
+           ((b1 !strbuf) (strbuf-push-byte! b0 (fxand (fxshr v 8) 255)))
+           ((b2 !strbuf) (strbuf-push-byte! b1 (fxand (fxshr v 16) 255))))
+      (strbuf-to-str (strbuf-push-byte! b2 (fxand (fxshr v 24) 255)))))
+
+  ;; Pack lib/surface alien_h_map_errors json-diag input `[map][gen][src][mode=2]` u32 header + bytes, as base64url.
+  (def- pack-map-errors ((mp str) (gen str) (src str) (diag str)) -> str
+    (shc/b64u-encode (cat (u32le (len mp)) (u32le (len gen)) (u32le (len src)) (u32le 2) mp gen src diag)))
+
+  ;; Toolbar toggle button node for syntax s labeled lbl (primary + aria-pressed when s is the active syn).
+  (def- syn-btn ((s0 str) (lbl str) (syn str)) -> (map str any)
+    (let ((on (equal s0 syn)))
+      (put (vt/tbtn (if on "pg-btn pg-btn-sm pg-btn-primary" "pg-btn pg-btn-sm") lbl "syntax" s0 (j/json-false))
+           "attrs" (put (put (map) "aria-pressed" (if on "true" "false")) "data-syntax" s0))))
+
+  ;; Single JSON op for the editor: kinds tab, toggle, stock, pack, fmt, syntax, from_fail, ok, load_fail.
+  (def ah-msg ((req (map str any))) -> (map str any)
+    (let* ((kind (j/jget-str req "kind" ""))
+           (tab (j/jget-str req "tab" "ui"))
+           (msg (j/jget-str req "msg" ""))
+           (err (j/jget-str req "err" ""))
+           (base (put (map) "ok" (j/json-true))))
+      (cond
+        ((equal kind "tab") (put base "al" (j/json-bool (ah-tab-p tab))))
+        ((equal kind "toggle")
+         (let ((syn (j/jget-str req "syn" "aln")))
+           (put base "kids" (vec (syn-btn "aln" "S-expr (.aln)" syn) (syn-btn "al" "Alien-H (.al)" syn)))))
+        ((equal kind "stock") (ah-stock tab msg))
+        ((equal kind "pack")
+         (put base "b64u" (pack-map-errors (j/jget-str req "map" "") (j/jget-str req "gen" "") (j/jget-str req "src" "")
+                                           (j/jget-str req "diag" ""))))
+        ((equal kind "fmt") (put base "text" (ah-fmt tab msg (j/jget-str req "json" ""))))
+        ((equal kind "syntax") (put base "text" (syntax-msg tab err)))
+        ((equal kind "from_fail")
+         (put base "text" (cat "Cannot show " (ah-file tab ".aln") " as Alien-H (.al): " (s/trim err)
+                               "; kept S-expr (.aln) buffer")))
+        ((equal kind "ok") (put base "text" (ok-msg tab (j/jget-str req "syn" "aln"))))
+        ((equal kind "load_fail")
+         (put base "text" (cat "Alien-H transpiler (alien_h_surface.wasm) failed to load: " (s/trim err)
+                               "; staying in S-expr (.aln), click Alien-H (.al) to retry")))
+        (t (put (put (map) "ok" (j/json-false)) "error" (cat "Unknown ah_msg kind: " kind)))))))

@@ -14,9 +14,9 @@ import { createAlienOsHost } from "./playground_os_host.mjs";
 import { assignTrustedSsrSrcdoc, createTrustedWorkerUrl } from "./playground_wasm_rt.mjs";
 import { decodeShareHash, encodeShareHash } from "./playground_share.mjs";
 import { createAlienOsUi } from "./playground_os_ui.mjs";
-import { pgCoreCall } from "./playground_core_bridge.mjs";
+import { buildTree, pgCoreCall } from "./playground_core_bridge.mjs";
 import {
-  buildMultipartBody, createLiveAlienPicHost, mkEl, packFeedItemEvent,
+  buildMultipartBody, createLiveAlienPicHost, packFeedItemEvent,
   renderFunnelChartSvg, renderMlCurveSvg,
 } from "./playground_live_host.mjs";
 
@@ -51,7 +51,8 @@ function createUiRenderers(ctx) {
   const { doc, $, framed } = ctx;
   const statusDot = $("pg-status-dot"), statusText = $("pg-status-text"), statusMetrics = $("pg-status-metrics");
   const errBanner = $("pg-error-banner"), netList = $("pg-net-list"), netDetail = $("pg-net-detail"), dbCards = $("pg-db-cards");
-  const setStatus = (kind, msg, metrics = "") => {
+  const setStatus = (kind, msg0, metrics = "") => {
+    const msg = kind === "err" && ctx.editor ? ctx.editor.mapDiag(msg0, ctx.diagSnap) : msg0;
     statusDot.className = `pg-status-dot pg-dot-${kind}`; statusText.textContent = msg;
     if (metrics !== undefined) statusMetrics.textContent = metrics;
     errBanner.textContent = kind === "err" ? msg : ""; errBanner.classList.toggle("pg-hidden", kind !== "err");
@@ -60,31 +61,18 @@ function createUiRenderers(ctx) {
   const syncBtns = (sel, key, val, cls, aria = null) => {
     for (const b of doc.querySelectorAll(sel)) { const on = b.dataset[key] === val; b.classList.toggle(cls, on); if (aria) b.setAttribute(aria, on ? "true" : "false"); }
   };
-  function renderTableInto(target, parsed) {
-    target.replaceChildren();
-    if (!parsed.ok) { target.append(mkEl(doc, "div", "", `AlienQL error: ${parsed.error}`)); return; }
-    const tbl = mkEl(doc, "table", "pg-sql-table"), thead = mkEl(doc, "thead"), hr = mkEl(doc, "tr"), tbody = mkEl(doc, "tbody");
-    for (const c of parsed.cols || []) hr.append(mkEl(doc, "th", "", c));
-    thead.append(hr);
-    for (const row of parsed.rows || []) { const tr = mkEl(doc, "tr"); for (const cell of row) tr.append(mkEl(doc, "td", "", String(cell))); tbody.append(tr); }
-    tbl.append(thead, tbody); target.append(tbl);
-    if (parsed.rendered_sql) {
-      const det = mkEl(doc, "details", "pg-sql-export");
-      det.append(mkEl(doc, "summary", "", "Rendered SQL (Export Only via sql_render)"), mkEl(doc, "pre", "pg-sql-export-code", parsed.rendered_sql));
-      const mt = pgCoreCall("app_table_meta", { params: parsed.rendered_params || [], explain: parsed.explain || "" }).text;
-      if (mt) det.append(mkEl(doc, "div", "pg-sql-export-meta", mt));
-      target.append(det);
-    }
-  }
+  const renderTableInto = (target, parsed) => {
+    const { kids = [] } = pgCoreCall("app_table_tree", { parsed }, 262144);
+    target.replaceChildren(...kids.map((n) => buildTree(doc, n)));
+  };
   function renderDbCards(stats) {
     if (!stats || !ctx.engine) return;
-    const st = ctx.engine.getStorageStats(), { cards = [] } = pgCoreCall("app_db_cards", { stats, ckptBytes: st.ckptBytes, walBytes: st.walBytes });
-    dbCards.replaceChildren(...cards.map(([k, v]) => { const c = mkEl(doc, "div", "pg-db-card"); c.append(mkEl(doc, "span", "pg-db-card-k", k), mkEl(doc, "span", "pg-db-card-v", v)); return c; }));
+    const st = ctx.engine.getStorageStats(), req = { stats, ckptBytes: st.ckptBytes, walBytes: st.walBytes };
+    dbCards.replaceChildren(...(pgCoreCall("app_db_cards", req).kids || []).map((n) => buildTree(doc, n)));
   }
   function recordNet(entry) {
     const nm = pgCoreCall("app_net_row", { method: entry.method, path: entry.path, status: entry.status | 0, route: entry.route || "", txId: entry.txId | 0, ms: entry.ms });
-    const row = mkEl(doc, "div", "pg-net-row");
-    row.append(mkEl(doc, "span", nm.codeCls, String(entry.status)), mkEl(doc, "span", "", entry.method), mkEl(doc, "span", "pg-net-path", entry.path), mkEl(doc, "span", "pg-net-ms", nm.msText));
+    const row = buildTree(doc, nm.row);
     row.addEventListener("click", () => { netDetail.textContent = `${nm.detailHeader}\n\n${prettyJson(entry.body)}`; });
     netList.prepend(row); while (netList.children.length > 40) netList.lastChild.remove();
     if (entry.stats) renderDbCards(entry.stats);
@@ -293,7 +281,7 @@ function bindMlAndWhControls(ctx) {
     if (!ctx.mlReady || !ctx.mlRpc || !ctx.mlLastPackB64) return;
     const g = ctx.osHost.checkMlRead("export_alnm"); if (!g.ok) { ui.setStatus("err", `AlienOS denied ML export: ${g.error}`); return; }
     const bytes = base64ToBytes(ctx.mlLastPackB64), url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-    const a = mkEl(doc, "a"); a.href = url; a.download = "alienpic_recsys_trained.alnm"; a.click();
+    const a = doc.createElement("a"); a.href = url; a.download = "alienpic_recsys_trained.alnm"; a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000); ui.setStatus("ok", `Exported ${bytes.length} B ALNM1 model pack`);
   });
   $("pg-ml-import-input").addEventListener("change", async (ev) => {
@@ -327,7 +315,7 @@ function bindMlAndWhControls(ctx) {
 function createAiManager(ctx) {
   const { doc, $, framed, ui } = ctx, aiStatus = $("pg-ai-status"), aiLog = $("pg-ai-log"), aiInput = $("pg-ai-input");
   const aiLoadBtn = $("pg-ai-load-btn"), aiUnloadBtn = $("pg-ai-unload-btn"), aiSendBtn = $("pg-ai-send-btn"), aiStopBtn = $("pg-ai-stop-btn");
-  const appendAiMsg = (text) => aiLog.prepend(mkEl(doc, "div", "pg-ai-msg", text));
+  const appendAiMsg = (text) => aiLog.prepend(buildTree(doc, { tag: "div", cls: "pg-ai-msg", text }));
   const clearPendingConfirmCards = () => { ctx.engine?.invalidateConfirmTokens(); for (const el of aiLog.querySelectorAll(".pg-ai-confirm")) el.remove(); };
   function unloadLlm() {
     ctx.llmGenSeq++; ctx.llmGenerating = false; clearPendingConfirmCards();
@@ -368,10 +356,8 @@ function createAiManager(ctx) {
   }
   function renderConfirmCard(validated, genId) {
     const tok = ctx.engine.createPendingConfirmToken({ action: validated.action, normalizedArgs: validated.normalizedArgs, llmGenId: genId, aiGen: ctx.osHost.getDomainGen("alienai"), uiGen: ctx.osHost.getDomainGen("alienpic-ui"), osBootId: ctx.osHost.getBootId() });
-    const card = mkEl(doc, "div", "pg-ai-confirm"), btns = mkEl(doc, "div", "pg-ai-confirm-btns");
-    const okBtn = mkEl(doc, "button", "pg-btn pg-btn-sm pg-btn-primary", "Confirm"), cancelBtn = mkEl(doc, "button", "pg-btn pg-btn-sm", "Cancel");
-    okBtn.type = cancelBtn.type = "button"; btns.append(okBtn, cancelBtn);
-    card.append(mkEl(doc, "span", "", `Confirm mutating tool: ${validated.summary} (${JSON.stringify(validated.normalizedArgs)})`), btns);
+    const cc = pgCoreCall("app_confirm_card", { summary: validated.summary, args: validated.normalizedArgs });
+    const refs = {}, card = buildTree(doc, cc.tree, null, refs), { okBtn, cancelBtn } = refs;
     okBtn.addEventListener("click", async () => {
       okBtn.disabled = cancelBtn.disabled = true;
       try {
@@ -428,9 +414,10 @@ function createAiManager(ctx) {
   return { clearPendingConfirmCards, unloadLlm, bindAiControls };
 }
 
-function createEditorAndTabs(ctx) {
+export function createEditorAndTabs(ctx) {
   const { doc, win, $, framed, ui } = ctx, autoChk = $("pg-auto-reload");
-  async function applyUiSource(source) {
+  async function applyUiSource(source, mapSnap = null) {
+    ctx.diagSnap = mapSnap; // this compile request's immutable ALMAP1 snapshot (null: S-expr / unmapped)
     ui.setStatus("busy", "Compiling alienpic.aln in Wasm...");
     const prevAmbc = ctx.currentAmbc, prevSrc = ctx.lastAppliedUiSrc, prevHash = ctx.currentSchemaHash, res = ctx.engine.compileUi(source);
     const setUiMsg = (ok, kind, rc = 0, ambcLen = 0, sh = "") => { const m = pgCoreCall("app_ui_reload_err", { kind, rc, failedTurn: ctx.host?.devReplayFailedTurn ?? -1, ms: res.ms, ambcLen, schemaHash: sh }); ui.setStatus(ok ? "ok" : "err", m.label, m.metrics); return ok; };
@@ -459,15 +446,16 @@ function createEditorAndTabs(ctx) {
     ctx.currentAmbc = nextAmbc; ctx.lastAppliedUiSrc = source; ctx.currentSchemaHash = res.schemaHash; ctx.engine.setUiBase?.(source, nextAmbc, ctx.currentSchemaHash);
     await ctx.mountVm(nextAmbc); return setUiMsg(true, "remount", 0, nextAmbc.length, res.schemaHash || "");
   }
-  function applyActiveTab(source, explicitTab = null) {
+  function applyActiveTab(source, explicitTab = null, mapSnap = null) {
     const tab = explicitTab || ctx.activeTab, scheduledRev = ctx.tabRev[tab];
     const next = ctx.applyChain.then(async () => {
       if (ctx.tabRev[tab] !== scheduledRev) return;
+      ctx.diagSnap = mapSnap;
       const tm = pgCoreCall("app_tab_meta", { tab, framedReadOnly: framed });
       if (tm.roBlocked) { ui.setStatus("err", "Framed read-only preview: code edits and live reloads are disabled inside an iframe."); return; }
       ctx.files[tab] = source;
       const writeVfsStrict = () => { if (framed || !tm.vfsPath) return true; const w = ctx.osHost.vfsWrite("workbench", tm.vfsPath, source); if (!w.ok) { ui.setStatus("err", `AlienOS VFS denied ${tm.label} write: ${w.error}`); return false; } return true; };
-      if (tab === "ui") { if (writeVfsStrict()) await applyUiSource(source); }
+      if (tab === "ui") { if (writeVfsStrict()) await applyUiSource(source, mapSnap); }
       else if (tab === "backend") {
         ui.setStatus("busy", tm.busy); if (!writeVfsStrict()) return;
         const chk = ctx.engine.setBackendSrc(source); if (!chk.ok) { ui.setStatus("err", `backend.aln error: ${chk.error}`, `${chk.ms.toFixed(1)} ms`); return; }
@@ -502,14 +490,36 @@ function createEditorAndTabs(ctx) {
     });
     ctx.applyChain = next.catch(() => {}); return next;
   }
-  function switchTab(tab, { saveCurrent = true } = {}) {
+  const saveCur = () => { // canonical .aln only; an invalid Alien-H buffer stays behind as an editor-side tab draft
+    const cur = ctx.editor.tryGetValue(), t = ctx.activeTab;
+    if (cur.ok && cur.value !== ctx.files[t]) { ctx.tabRev[t]++; ctx.files[t] = cur.value; }
+  };
+  const enqueueRun = (v, ms, t = ctx.activeTab) => { // save + bump: newest explicit run wins, tab switches keep it
+    if (!framed) { ctx.files[t] = v; ctx.tabRev[t]++; }
+    return applyActiveTab(v, t, ms);
+  };
+  const runActive = () => { // Run / Ctrl+Enter: drop any stale debounce, then compile the current input
     ctx.editor.cancelPending();
-    if (saveCurrent) { const cur = ctx.editor.getValue(); if (cur !== ctx.files[ctx.activeTab]) { ctx.tabRev[ctx.activeTab]++; ctx.files[ctx.activeTab] = cur; } }
+    const v = ctx.editor.getCompileInput();
+    if (v.ok) enqueueRun(v.value, v.mapSnap);
+  };
+  function openVfsFile(vfsPath) {
+    const r = ctx.osHost.vfsRead("workbench", vfsPath);
+    if (!r.ok) { ui.setStatus("err", `VFS read failed: ${r.error}`); return; }
+    const t = pgCoreCall("app_vfs_tab", { path: vfsPath }).tab;
+    if (t && t !== ctx.activeTab) { saveCur(); ctx.editor.saveDraft(); } // keep departing edit/draft
+    if (t) { ctx.tabRev[t]++; ctx.files[t] = r.content; switchTab(t, { saveCurrent: false }); }
+    ui.setStatus("ok", `Opened ${vfsPath} from AlienOS canonical VFS`);
+  }
+  function switchTab(tab, { saveCurrent = true } = {}) {
+    if (saveCurrent && tab === ctx.activeTab) return; // reselecting never replaces (or discards) the buffer
+    ctx.editor.cancelPending();
+    if (saveCurrent) saveCur();
     ctx.activeTab = tab; ctx.activeStack = pgCoreCall("app_tab_stack", { tab }).stack;
     for (const [id, st] of [["pg-web-subtabs", "web"], ["pg-db-subtabs", "db"], ["pg-wh-subtabs", "warehouse"], ["pg-ml-subtabs", "ml"]]) $(id).classList.toggle("pg-hidden", ctx.activeStack !== st);
     ui.syncBtns(".pg-stack-tabs .pg-tab", "stack", ctx.activeStack, "pg-tab-active", "aria-selected");
     ui.syncBtns("#pg-web-subtabs .pg-subtab", "tab", ctx.activeTab, "pg-subtab-active");
-    ctx.editor.setValue(ctx.files[tab], "aln");
+    ctx.editor.setValue(ctx.files[tab], "aln", { nav: saveCurrent });
   }
   function switchInsp(name) {
     ui.syncBtns(".pg-insp-tabs .pg-tab", "insp", name, "pg-tab-active");
@@ -517,28 +527,35 @@ function createEditorAndTabs(ctx) {
   }
   ctx.editor = createCodeEditor({
     doc, textarea: $("pg-textarea"), highlightEl: $("pg-highlight"), highlightCodeEl: $("pg-highlight-code"), gutterEl: $("pg-gutter"),
-    readOnly: framed, getContext: () => ctx.activeTab,
+    readOnly: framed, getContext: () => ctx.activeTab, onStatus: ui.setStatus,
     onInput: (v, t) => { const tt = t || ctx.activeTab; if (!framed && tt === ctx.activeTab) { ctx.tabRev[tt]++; ctx.files[tt] = v; } },
-    onRun: (v) => applyActiveTab(v, ctx.activeTab),
-    onChange: (v, t) => { const tt = t || ctx.activeTab; if (!framed && tt === ctx.activeTab) { ctx.files[tt] = v; if (autoChk.checked && (tt === "ui" || tt === "backend" || tt === "ml")) applyActiveTab(v, tt); } },
+    onRun: (v, ms) => enqueueRun(v, ms),
+    onChange: (v, t, ms = null) => {
+      const tt = t || ctx.activeTab, live = autoChk.checked && (tt === "ui" || tt === "backend" || tt === "ml");
+      if (!framed && tt === ctx.activeTab) { ctx.files[tt] = v; if (live) applyActiveTab(v, tt, ms); }
+    },
   });
   for (const b of doc.querySelectorAll(".pg-stack-tabs .pg-tab")) b.addEventListener("click", () => {
     const s = b.dataset.stack, m = { db: ["aql", "db"], warehouse: ["wh", "wh"], ml: ["ml", "ml"] }[s];
     if (m) { switchTab(m[0]); switchInsp(m[1]); } else switchTab(ctx.activeTab === "backend" ? "backend" : "ui");
   });
-  for (const b of doc.querySelectorAll("#pg-web-subtabs .pg-subtab")) b.addEventListener("click", () => switchTab(b.dataset.tab));
-  for (const b of doc.querySelectorAll(".pg-insp-tabs .pg-tab")) b.addEventListener("click", () => switchInsp(b.dataset.insp));
-  for (const b of doc.querySelectorAll("[data-db-preset]")) b.addEventListener("click", () => { const a = DB_PRESETS[b.dataset.dbPreset]; if (a) { switchTab("aql"); ctx.editor.setValue(a, "aln"); applyActiveTab(a); } });
-  for (const b of doc.querySelectorAll("[data-wh-preset]")) b.addEventListener("click", () => { const a = WAREHOUSE_PRESETS[b.dataset.whPreset]; if (a) { switchTab("wh"); ctx.editor.setValue(a, "aln"); applyActiveTab(a); } });
-  $("pg-run-btn").addEventListener("click", () => applyActiveTab(ctx.editor.getValue()));
+  const loadQuery = (t, q) => { if (q) { switchTab(t); ctx.editor.setValue(q, "aln"); enqueueRun(q, null); } };
+  const acts = { insp: (n) => switchInsp(n.arg), tab: (n) => switchTab(n.arg), os: (n) => ctx.setPlatform?.(n.arg),
+    db: (n) => loadQuery("aql", DB_PRESETS[n.arg]), wh: (n) => loadQuery("wh", WAREHOUSE_PRESETS[n.arg]) };
+  for (const m of pgCoreCall("app_static_ui").mounts || []) { // Pure-Alien mount plan
+    $(m.host)[m.at === "prepend" ? "prepend" : "append"](...m.kids.map((n) => buildTree(doc, n, acts[m.act])));
+  }
+  $("pg-run-btn").addEventListener("click", runActive);
   $("pg-revert-tab-btn").addEventListener("click", () => { if (!ui.denyFramed("Revert")) { ctx.tabRev[ctx.activeTab]++; ctx.files[ctx.activeTab] = ctx.presets.default[ctx.activeTab]; ctx.editor.setValue(ctx.files[ctx.activeTab], "aln"); applyActiveTab(ctx.files[ctx.activeTab], ctx.activeTab); } });
   $("pg-preset").addEventListener("change", async (ev) => {
     if (ui.denyFramed("Presets")) return;
     const p = ctx.presets[ev.target.value]; if (!p) return;
-    ctx.editor.cancelPending(); for (const k of ["ui", "backend", "aql", "wh", "ml"]) { ctx.tabRev[k]++; ctx.files[k] = p[k]; }
+    ctx.editor.clearDrafts(); for (const k of Object.keys(ctx.files)) { ctx.tabRev[k]++; ctx.files[k] = p[k]; }
+    switchTab(p.tab, { saveCurrent: false }); // replace the editor before any await so no stale draft can be re-saved
+    const pSrc = ctx.files[p.tab], pRev = ctx.tabRev[p.tab];
     ctx.engine.setBackendSrc(ctx.files.backend); if (p.mlMode) { ctx.mlRankMode = p.mlMode; ctx.ml.updateMlPill(); }
-    if (ctx.files.ui !== ctx.lastAppliedUiSrc) { const nextUi = ctx.files.ui; ctx.applyChain = ctx.applyChain.then(() => applyUiSource(nextUi)); await ctx.applyChain; }
-    switchTab(p.tab, { saveCurrent: false }); await applyActiveTab(ctx.files[p.tab], p.tab);
+    if (p.tab !== "ui" && ctx.files.ui !== ctx.lastAppliedUiSrc) await applyActiveTab(ctx.files.ui, "ui"); // rev-gated
+    if (ctx.tabRev[p.tab] === pRev) await applyActiveTab(pSrc, p.tab);
     if (p.tab === "ui" || p.mlMode) await ctx.host?.pushFeedToVm?.(); else if (p.testPath) { $("pg-test-path").value = p.testPath; $("pg-test-route-btn").click(); }
   });
   win.__alienTouchDev = {
@@ -546,7 +563,7 @@ function createEditorAndTabs(ctx) {
     gestureTapeCount: () => (ctx.host ? gestureTapeCount(ctx.host) : 0),
     replayTape: () => (ctx.host && ctx.currentAmbc ? hotReloadReplayTape(ctx.host, ctx.currentAmbc, RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE) : -1),
   };
-  return { applyUiSource, applyActiveTab, switchTab, switchInsp };
+  return { applyUiSource, applyActiveTab, switchTab, switchInsp, runActive, openVfsFile };
 }
 
 function createDomainCrashHandler(ctx) {
@@ -590,7 +607,7 @@ function createDomainCrashHandler(ctx) {
   };
 }
 
-function bindShellControlsAndShare(ctx) {
+export function bindShellControlsAndShare(ctx) {
   const { doc, win, $, framed, ui } = ctx, themeBtn = $("pg-theme-btn");
   function setTheme(theme) {
     const isLight = theme === "light"; doc.documentElement.dataset.theme = isLight ? "light" : "dark";
@@ -605,7 +622,7 @@ function bindShellControlsAndShare(ctx) {
     if ($("app")) $("app").dataset.amPlatform = mode;
     ui.syncBtns(".pg-os-btn", "os", mode, "pg-os-active", "aria-pressed"); ctx.host?.viewport();
   }
-  for (const b of doc.querySelectorAll(".pg-os-btn")) b.addEventListener("click", () => setPlatform(b.dataset.os));
+  ctx.setPlatform = setPlatform;
   $("pg-viewport-btn").addEventListener("click", (ev) => { ev.target.textContent = $("pg-phone-shell").classList.toggle("pg-shell-full") ? "Phone Frame" : "Full Width"; ctx.host?.viewport(); });
   $("pg-ssr-refresh-btn").addEventListener("click", () => ctx.refreshSsr(ctx.lastSsrPostId));
   $("pg-test-route-btn").addEventListener("click", async () => {
@@ -621,14 +638,18 @@ function bindShellControlsAndShare(ctx) {
   });
   async function createSharePermalink() {
     ctx.files[ctx.activeTab] = ctx.editor.getValue();
-    const { snap } = pgCoreCall("app_share_diff", { tab: ctx.activeTab, ws: $("pg-root")?.dataset?.osMode || "playground", cur: ctx.files[ctx.activeTab], def: ctx.presets.default[ctx.activeTab] });
+    const t = ctx.activeTab, ws = $("pg-root")?.dataset?.osMode || "playground", syn = ctx.editor.getSyntax();
+    const { snap } = pgCoreCall("app_share_diff", { tab: t, ws, cur: ctx.files[t], def: ctx.presets.default[t], syn });
     const hash = await encodeShareHash(snap), fullUrl = `${win.location ? `${win.location.origin}${win.location.pathname}${win.location.search}` : ""}${hash}`;
     if (!framed && win.history?.replaceState) try { win.history.replaceState(null, "", hash); } catch {}
     let copied = false; try { if (win.navigator?.clipboard?.writeText) { await win.navigator.clipboard.writeText(fullUrl); copied = true; } } catch {}
     ui.setStatus("ok", pgCoreCall("app_share_status", { hashLen: hash.length, copied, framed }).text); return fullUrl;
   }
   $("pg-share-btn")?.addEventListener("click", () => { createSharePermalink().catch((e) => ui.setStatus("err", `Share link failed: ${e?.message || e}`)); });
-  doc.addEventListener("keydown", (ev) => { if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && !["pg-ai-input", "pg-os-term-input", "pg-textarea"].includes(ev.target?.id)) { ev.preventDefault(); ctx.tabs.applyActiveTab(ctx.editor.getValue()); } });
+  doc.addEventListener("keydown", (ev) => {
+    const skip = ["pg-ai-input", "pg-os-term-input", "pg-textarea"].includes(ev.target?.id);
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && !skip) { ev.preventDefault(); ctx.tabs.runActive(); }
+  });
   return { setTheme, setPlatform, createSharePermalink };
 }
 
@@ -736,12 +757,7 @@ export async function bootPlayground() {
 
   ctx.osUi = createAlienOsUi({
     doc, osHost: ctx.osHost, framedReadOnly: framed, onWorkspaceMode: () => ctx.host?.viewport(),
-    onOpenVfsFile: (vfsPath) => {
-      const r = ctx.osHost.vfsRead("workbench", vfsPath); if (!r.ok) { ctx.ui.setStatus("err", `VFS read failed: ${r.error}`); return; }
-      const targetTab = pgCoreCall("app_vfs_tab", { path: vfsPath }).tab;
-      if (targetTab) { if (targetTab !== ctx.activeTab) { const cur = ctx.editor.getValue(); if (cur !== ctx.files[ctx.activeTab]) { ctx.tabRev[ctx.activeTab]++; ctx.files[ctx.activeTab] = cur; } } ctx.tabRev[targetTab]++; ctx.files[targetTab] = r.content; ctx.tabs.switchTab(targetTab, { saveCurrent: false }); }
-      ctx.ui.setStatus("ok", `Opened ${vfsPath} from AlienOS canonical VFS`);
-    },
+    onOpenVfsFile: ctx.tabs.openVfsFile,
     onCrashDomain: handleCrashDomain, onRevokeObj: (oid) => ctx.osHost.revokeObj(oid), onRevokeSlot: (cid) => ctx.osHost.revokeSlot(cid),
     onRestoreDefaults: () => ctx.osHost.restoreDefaults(), onRebootOs: () => ctx.osHost.rebootOs(), onShellCommand: (cmd) => ctx.osHost.execShellCommand(cmd),
   });
@@ -770,11 +786,12 @@ export async function bootPlayground() {
       const shared = await decodeShareHash(win.location.hash);
       if (shared) {
         for (const k of ["ui", "backend", "aql", "wh", "ml"]) if (typeof shared[k] === "string") ctx.files[k] = shared[k];
-        ctx.editor.setValue(ctx.files[ctx.activeTab], "aln");
+        ctx.editor.clearDrafts(); ctx.editor.setValue(ctx.files[ctx.activeTab], "aln");
         const rp = pgCoreCall("app_share_restore", { shared });
         if (rp.ws) { if ($("pg-root")) $("pg-root").dataset.osMode = rp.ws; ctx.ui.syncBtns(".pg-ws-mode-btn", "wsMode", rp.ws, "pg-ws-active", "aria-pressed"); ctx.host?.viewport(); }
         if (rp.tab) { ctx.tabs.switchTab(rp.tab); if (rp.insp) ctx.tabs.switchInsp(rp.insp); }
-        ctx.ui.setStatus("ok", "Loaded shared workspace link (review code and click Run)");
+        const synOk = rp.syn !== "al" || await ctx.editor.setSyntax("al", true).catch(() => false);
+        if (synOk) ctx.ui.setStatus("ok", "Loaded shared workspace link (review code and click Run)");
       }
     } catch (e) { ctx.ui.setStatus("err", `Ignored invalid shared link: ${e?.message || e}`); }
   }

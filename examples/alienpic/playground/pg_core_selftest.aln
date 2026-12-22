@@ -1,7 +1,7 @@
 ;;; examples/alienpic/playground/pg_core_selftest.aln -- Pure-Alien (--caps none) unit and
-;;; deterministic parity self-test covering all 7 playground_core.wasm modules:
-;;; pg_share_codec, pg_editor_core, pg_engine_core, pg_live_core, pg_os_core, pg_os_ui_core,
-;;; and pg_wh_app_core. Returns 42 on pass; raises descriptive error on any mismatch.
+;;; deterministic parity self-test covering all 10 playground_core.wasm modules: pg_share_codec,
+;;; pg_editor_core, pg_surface_core, pg_view_tree, pg_engine_core, pg_live_core, pg_os_core, pg_os_ui_core,
+;;; pg_packs_core, and pg_wh_app_core. Returns 42 on pass; raises descriptive error on any mismatch.
 
 (import sjson :as j)
 (import str :as s)
@@ -13,6 +13,7 @@
 (import pg_os_ui_core :as osu)
 (import pg_wh_app_core :as wac)
 (import pg_packs_core :as pkc)
+(import pg_surface_core :as suc)
 
 ;; Assert predicate ok or fail with message msg.
 (def- ok ((cond-v bool) (msg str)) -> bool
@@ -283,7 +284,93 @@
          (_ (ok (and (s/contains (j/jget-str re "label" "") "turn 3") (s/contains (j/jget-str re "metrics" "") "1.25 ms")) "ui reload err")))
     t))
 
-;; Pure entrypoint returning 42 when all 8 Pure-Alien Playground core module suites pass.
+;; Test pg_surface_core Alien-H toggle model, Alien-H tokenizer, gutter, and canonical syn share field.
+(def- test-surface () -> bool
+  (let* ((tk (edc/tokenize-src "pub fn ix() -> i64 { `w-name`(1) } // c\n" "al"))
+         (ts (j/jget-vec tk "tokens" (vec)))
+         (cls (lambda ((i i64)) -> str (str (at (at ts i) 0))))
+         (_ (ok (and (equal (cls 0) "tok-kw") (equal (cls 2) "tok-kw") (equal (cls 4) "tok-fn")) "al kw/fn tokens"))
+         (_ (ok (equal (j/jget-str tk "gutter" "") "1\n2\n") "al gutter"))
+         (_ (ok (equal (j/jget-str (edc/tokenize-src "(a)\n(b)" "aln") "gutter" "") "1\n2\n") "aln gutter"))
+         (_ (ok (and (suc/ah-tab-p "ml") (not (suc/ah-tab-p "aql"))) "ah tab"))
+         (s1 (suc/ah-stock "ui" "UI compile error: [-1] ix: unbound variable: zzz"))
+         (_ (ok (equal (j/jget-str s1 "text" "") "Unbound variable: zzz in ix") "ah stock unbound"))
+         (s2 (suc/ah-stock "backend" "backend.aln error: [-1] f: call arity mismatch: g"))
+         (_ (ok (equal (j/jget-str s2 "text" "") "Compile error in f: call arity mismatch: g") "ah stock generic"))
+         (_ (ok (not (j/jget-bool (suc/ah-stock "ui" "UI compile error: [-1] unknown type: q64") "hit" t)) "ah stock no fn"))
+         (_ (ok (not (j/jget-bool (suc/ah-stock "aql" "UI compile error: [-1] ix: x") "hit" t)) "ah stock aql tab"))
+         (js "{\"notes\":[\"note: declared at <playground.al>:13:1\",\"note: first use at <playground.al>:13:27\"]}")
+         (f1 (suc/ah-fmt "ui" "UI compile error: [-1] ix: unbound variable: zzz" js))
+         (_ (ok (equal f1 "UI compile error: alienpic.al:13:27: ix: unbound variable: zzz (fn declared at alienpic.al:13:1)") f1))
+         (_ (ok (equal (suc/ah-fmt "ui" "UI compile error: x" "{}") "UI compile error: x") "ah fmt passthrough"))
+         (m1 (suc/ah-msg (put (put (put (map) "kind" "syntax") "tab" "ml") "err" "2:5: expected expression\n")))
+         (_ (ok (s/starts-with (j/jget-str m1 "text" "") "Alien-H syntax error: model.al:2:5: expected expression (") "ah syntax msg"))
+         (sv (shc/share-validate-snapshot (put (put (map) "v" 1) "syn" "al")))
+         (_ (ok (equal (j/jget-str (j/jget-map sv "clean" (map)) "syn" "") "al") "share syn al"))
+         (_ (ok (not (j/jget-bool (shc/share-validate-snapshot (put (put (map) "v" 1) "syn" "py")) "ok" t)) "share syn bad"))
+         (sd (wac/app-share-diff "ui" "playground" "a" "b" "al"))
+         (_ (ok (and (equal (j/jget-str sd "syn" "") "al") (equal (j/jget-str sd "ui" "") "a")) "share diff syn"))
+         (_ (ok (not (has (wac/app-share-diff "ui" "playground" "a" "a" "aln") "syn")) "share diff aln canonical"))
+         (rp (wac/app-share-restore-plan (put (put (map) "tab" "ml") "syn" "al"))))
+    (ok (equal (j/jget-str rp "syn" "") "al") "share restore syn")))
+
+;; Test Pure-Alien DOM view trees (inspector, health pills, terminal, AlienQL table, DB cards, net row, icon, nebula ops).
+(def- test-view-trees () -> bool
+  (let* ((it (j/jget-map (osu/os-ui-inspector-tree "caps" (put (put (put (map) "objects" (map)) "caps" (map)) "domains" (map)) "" t) "tree" (map)))
+         (sub (at (j/jget-vec it "kids" (vec)) 0))
+         (rb (at (j/jget-vec sub "kids" (vec)) 1))
+         (_ (ok (and (equal (j/jget-str it "cls" "") "pg-os-tab-wrap") (equal (j/jget-str rb "act" "") "restore")
+                     (j/jget-bool rb "disabled" nil)) "inspector tree restore btn"))
+         (hp (j/jget-vec (osu/os-ui-health-tree (map) (map)) "pills" (vec)))
+         (_ (ok (and (fx= (len hp) 5) (equal (j/jget-str (at hp 0) "arg" "") "aliendb")
+                     (equal (j/jget-str (j/jget-map (at hp 0) "attrs" (map)) "title" "") "AlienDB OLTP (dom:aliendb, status=running, gen=1, restarts=0)"))
+                "health pill trees"))
+         (te (j/jget-map (osu/os-ui-term-entry "" "OK: booted" nil) "tree" (map)))
+         (_ (ok (and (fx= (len (j/jget-vec te "kids" (vec))) 1)
+                     (equal (j/jget-str (at (j/jget-vec te "kids" (vec)) 0) "cls" "") "pg-os-term-ok")) "term entry tree"))
+         (tt (j/jget-vec (wac/app-table-tree (put (put (put (map) "ok" (j/json-true)) "cols" (vec "a")) "rows" (vec (vec 1 "x")))) "kids" (vec)))
+         (tbody (at (j/jget-vec (at tt 0) "kids" (vec)) 1))
+         (_ (ok (and (fx= (len tt) 1) (fx= (len (j/jget-vec (at (j/jget-vec tbody "kids" (vec)) 0) "kids" (vec))) 2)) "aql table tree"))
+         (te2 (j/jget-vec (wac/app-table-tree (put (put (map) "ok" (j/json-false)) "error" "bad")) "kids" (vec)))
+         (_ (ok (equal (j/jget-str (at te2 0) "text" "") "AlienQL error: bad") "aql table error tree"))
+         (_ (ok (fx= (len (wac/app-db-card-trees (map) 1 2)) 8) "db card trees"))
+         (nr (j/jget-map (wac/app-net-row-model "GET" "/x" 503 "r" 1 2.0) "row" (map)))
+         (_ (ok (equal (j/jget-str (at (j/jget-vec nr "kids" (vec)) 0) "cls" "") "pg-net-code pg-code-5xx") "net row tree"))
+         (ic (lvc/live-icon-tree "heart"))
+         (_ (ok (or (equal (j/jget-str ic "d" "") "") (equal (j/jget-str (j/jget-map ic "tree" (map)) "tag" "") "svg")) "icon tree"))
+         (bc (j/jget-vec (edc/tokenize-src "/* a /* b */ c */ x // d" "al") "tokens" (vec)))
+         (_ (ok (and (equal (str (at (at bc 0) 0)) "tok-cmt") (equal (str (at (at bc 0) 1)) "/* a /* b */ c */")) "al nested block comment"))
+         (wc (j/jget-map (lvc/live-view-tree "world_card" nil) "tree" (map)))
+         (_ (ok (equal (j/jget-str wc "cls" "") "ap-wc") "world card view tree"))
+         (up (j/jget-map (lvc/live-view-tree "upload" t) "tree" (map)))
+         (sub-btn (at (j/jget-vec (at (j/jget-vec up "kids" (vec)) 4) "kids" (vec)) 1))
+         (_ (ok (and (equal (j/jget-str sub-btn "ref" "") "submitBtn") (j/jget-bool sub-btn "disabled" nil)) "upload view ro"))
+         (cm (j/jget-vec (lvc/live-comment-trees (vec)) "kids" (vec)))
+         (_ (ok (equal (j/jget-str (at cm 0) "text" "") "No comments yet. Write one below!") "empty comments tree"))
+         (cc (j/jget-map (wac/app-confirm-card "like #5" "{\"post_id\":5}") "tree" (map)))
+         (_ (ok (equal (j/jget-str (at (j/jget-vec cc "kids" (vec)) 0) "text" "") "Confirm mutating tool: like #5 ({\"post_id\":5})") "confirm card"))
+         (tt (edc/tokenize-tree "fn f() {}" "al"))
+         (tk (j/jget-vec (j/jget-map tt "tree" (map)) "kids" (vec)))
+         (_ (ok (and (equal (j/jget-str (at tk 0) "cls" "") "tok-kw") (equal (j/jget-str (at tk 0) "text" "") "fn")
+                     (equal (j/jget-str tt "gutter" "") "1\n")) "tokenize tree"))
+         (fs (lvc/svg-spec-tree (lvc/funnel-chart-spec (vec))))
+         (_ (ok (equal (j/jget-str (j/jget-map fs "tree" (map)) "text" "") "No funnel rows yet.") "empty chart tree"))
+         (ms (j/jget-map (lvc/svg-spec-tree (lvc/ml-curve-spec (vec) 0.58)) "tree" (map)))
+         (_ (ok (and (equal (j/jget-str ms "tag" "") "svg") (equal (j/jget-str ms "ns" "") "http://www.w3.org/2000/svg")
+                     (fx> (len (j/jget-vec ms "kids" (vec))) 0)) "ml curve svg tree"))
+         (su (wac/app-static-ui))
+         (_ (ok (and (fx= (len (j/jget-vec su "presetOpts" (vec))) 8) (fx= (len (j/jget-vec su "whBtns" (vec))) 6) (fx= (len (j/jget-vec su "osBtns" (vec))) 2) (fx= (len (j/jget-vec su "mounts" (vec))) 10)
+                     (equal (j/jget-str (at (j/jget-vec su "inspTabs" (vec)) 0) "cls" "") "pg-tab pg-tab-active")) "static workbench ui"))
+         (osu-s (osu/os-ui-static t))
+         (sc (j/jget-vec osu-s "scenarios" (vec)))
+         (_ (ok (and (fx= (len sc) 7) (not (j/jget-bool (at sc 0) "disabled" t)) (j/jget-bool (at sc 2) "disabled" nil)
+                     (equal (j/jget-str (j/jget-map (at (j/jget-vec osu-s "inspTabs" (vec)) 0) "attrs" (map)) "role" "") "tab"))
+                "static os chrome"))
+         (ops (j/jget-vec (lvc/live-nebula-spec "Mars") "ops" (vec))))
+    (ok (and (fx= (len ops) (fx+ 15 (fx* 3 45))) (equal (str (at (at ops 0) 0)) "gradient")
+             (equal (str (at (at ops (fx- (len ops) 1)) 1)) "Mars Live Capture")) "nebula canvas ops")))
+
+;; Pure entrypoint returning 42 when all 10 Pure-Alien Playground core module suites pass.
 (def main () -> i64
   (test-share)
   (test-editor)
@@ -291,4 +378,6 @@
   (test-live)
   (test-os-and-wh)
   (test-round2)
+  (test-surface)
+  (test-view-trees)
   42)

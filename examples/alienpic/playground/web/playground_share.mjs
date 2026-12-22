@@ -6,9 +6,7 @@ import { pgB64uDecode, pgB64uEncode, pgCoreCall } from "./playground_core_bridge
 const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-export const SHARE_MAX_HASH_CHARS = 24576;
 export const SHARE_MAX_DECODED_BYTES = 32768;
-export const SHARE_MAX_FIELD_BYTES = Object.freeze({ ui: 28672, backend: 8192, aql: 4096, wh: 4096, ml: 4096 });
 
 async function transformStreamBounded(Ctor, bytes, maxOutBytes, throwOnCap) {
   let writer, reader;
