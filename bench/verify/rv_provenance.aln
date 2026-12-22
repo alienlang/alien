@@ -1956,7 +1956,7 @@
                            (check-provenance-file tmp "bench/verify/demo/R25LeanDiff.lean") nil))))
       (fx+ f22 (run-provenance-selftest-ml-targets tmp))))
 
-  ;; Verify closed-world ML expanded target allowlist (positive ML_GEN_MSL_HEADER/ML_SPV_LEAVES_O + fail-closed negatives).
+  ;; Verify closed-world ML target allowlist (static headers, `ML_*_LEAVES_O`, conditional/inert defs, and negatives).
   (def- run-provenance-selftest-ml-targets ((tmp str)) -> i64 (!io !fs !exec)
     (let* ((hdr (mk-ok-hdr))
            (pfx "ML_RT_DIR := ext/ml\nML_RT_BUILD := $(ML_RT_DIR)/build\n")
@@ -2011,8 +2011,231 @@
                               "ML_RT_BUILD := $(ML_RT_DIR)/build\n"
                               "$(ML_GEN_MSL_HEADER):\n\t@echo gen-msl\n"
                               vok)
+                         nil)))
+           (f8 (fx+ f7 (assert-r14-mk tmp "ml-targets positive: ML_*_LEAVES_O targets (HSOC/DLPACK/DW/W2G_FFI) accepted"
+                         (cat pfx
+                              "ML_HSOC_LEAVES_O := $(ML_RT_BUILD)/rt_hopper_soc_leaves.o\n"
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o\n"
+                              "ML_DW_LEAVES_O := $(ML_RT_BUILD)/rt_dw_stream_leaves.o\n"
+                              "ML_W2G_FFI_LEAVES_O := $(ML_RT_BUILD)/rt_w2g_ffi_leaves.o\n"
+                              "$(ML_HSOC_LEAVES_O):\n\t@echo gen-hsoc\n"
+                              "$(ML_DLPACK_LEAVES_O):\n\t@echo gen-dlpack\n"
+                              "$(ML_DW_LEAVES_O):\n\t@echo gen-dw\n"
+                              "$(ML_W2G_FFI_LEAVES_O):\n\t@echo gen-w2g\n"
+                              vok)
+                         t)))
+           (f9 (fx+ f8 (assert-r14-mk tmp "ml-targets negative: ML_DLPACK_LEAVES_O with verify in RHS rejected"
+                         (cat pfx
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/verify_spoof.o\n"
+                              "$(ML_DLPACK_LEAVES_O): ; @exit 0\n"
+                              vok)
+                         nil)))
+           (f10 (fx+ f9 (assert-r14-mk tmp "ml-targets negative: ML_DLPACK_LEAVES_O with non-.o RHS rejected"
+                          (cat pfx
+                               "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/not_an_obj.sh\n"
+                               "$(ML_DLPACK_LEAVES_O):\n\t@echo bad\n"
+                               vok)
+                          nil)))
+           (f11 (fx+ f10 (assert-r14-mk tmp "ml-targets negative: malformed ML__LEAVES_O target var rejected"
+                           (cat pfx
+                                "ML__LEAVES_O := $(ML_RT_BUILD)/empty_mid.o\n"
+                                "$(ML__LEAVES_O):\n\t@echo bad\n"
+                                vok)
+                           nil)))
+           (f12 (fx+ f11 (assert-r14-mk tmp "ml-targets positive: ifdef / else ifneq / else / endif keeps cond-depth balanced"
+                           (cat "ifdef DARWIN_HOST\n"
+                                "ML_LEAF_TARGET ?= aarch64-apple-darwin\n"
+                                "else ifneq ($(filter aarch64 arm64,$(HOST_ARCH)),)\n"
+                                "ML_LEAF_TARGET ?= aarch64-linux\n"
+                                "else\n"
+                                "ML_LEAF_TARGET ?= x86-64-linux\n"
+                                "endif\n"
+                                vok)
+                           t)))
+           (f13 (fx+ f12 (assert-r14-mk tmp "ml-targets negative: harness ONLY inside else ifneq branch is not credited"
+                           (cat hdr
+                                "ifdef DARWIN_HOST\n"
+                                "ML_LEAF_TARGET ?= aarch64-apple-darwin\n"
+                                "else ifneq ($(filter aarch64 arm64,$(HOST_ARCH)),)\n"
+                                "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n"
+                                "endif\n")
+                           nil)))
+           (f14 (fx+ f13 (assert-r14-mk tmp "ml-targets positive: conditional non-target ML_PTX_CODEC_LEAVES_O does not poison Makefile"
+                           (cat pfx
+                                "ifeq ($(ML_RT_PACK_PTX),1)\n"
+                                "ML_PTX_CODEC_LEAVES_O := $(ML_RT_BUILD)/rt_ptx_codec_leaves.o\n"
+                                "else\n"
+                                "ML_PTX_CODEC_LEAVES_O :=\n"
+                                "endif\n"
+                                vok)
+                           t)))
+           (f15 (fx+ f14 (assert-r14-mk tmp "ml-targets negative: conditional ML_PTX_CODEC_LEAVES_O used as rule target rejected"
+                           (cat pfx
+                                "ifeq ($(ML_RT_PACK_PTX),1)\n"
+                                "ML_PTX_CODEC_LEAVES_O := $(ML_RT_BUILD)/rt_ptx_codec_leaves.o\n"
+                                "else\n"
+                                "ML_PTX_CODEC_LEAVES_O :=\n"
+                                "endif\n"
+                                "$(ML_PTX_CODEC_LEAVES_O):\n\t@echo bad\n"
+                                vok)
+                           nil)))
+           (f16 (fx+ f15 (assert-r14-mk tmp "ml-targets negative: post-rule redefinition of used ML_DLPACK_LEAVES_O target rejected"
+                           (cat pfx
+                                "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o\n"
+                                "$(ML_DLPACK_LEAVES_O):\n\t@echo gen-dlpack\n"
+                                "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/verify_spoof.o\n"
+                                vok)
+                           nil))))
+      (fx+ f16 (run-provenance-selftest-ml-r2 tmp))))
+
+  ;; Verify Round-2 ML leaf-object hardening: inert RHS, bare ref, post-rule +=/?=/cond, glob targets, & recipe `\`-newline.
+  (def- run-provenance-selftest-ml-r2 ((tmp str)) -> i64 (!io !fs !exec)
+    (let* ((hdr (mk-ok-hdr))
+           (pfx "ML_RT_DIR := ext/ml\nML_RT_BUILD := $(ML_RT_DIR)/build\n")
+           (vok (cat hdr "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n"))
+           (f0 (assert-r14-mk tmp "ml-r2 negative: unused conditional ML_X_LEAVES_O := $(shell ...) poisons immediately"
+                 (cat pfx
+                      "ifeq ($(ML_RT_PACK_PTX),1)\n"
+                      "ML_X_LEAVES_O := $(shell echo pwn)\n"
+                      "endif\n"
+                      vok)
+                 nil))
+           (f1 (fx+ f0 (assert-r14-mk tmp "ml-r2 negative: $(ML_DLPACK_LEAVES_O)/suffix target rejected"
+                         (cat pfx
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o\n"
+                              "$(ML_DLPACK_LEAVES_O)/suffix:\n\t@echo bad\n"
+                              vok)
+                         nil)))
+           (f2 (fx+ f1 (assert-r14-mk tmp "ml-r2 negative: post-rule += on ML_DLPACK_LEAVES_O rejected"
+                         (cat pfx
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o\n"
+                              "$(ML_DLPACK_LEAVES_O):\n\t@echo ok\n"
+                              "ML_DLPACK_LEAVES_O += $(ML_RT_BUILD)/extra.o\n"
+                              vok)
+                         nil)))
+           (f3 (fx+ f2 (assert-r14-mk tmp "ml-r2 negative: post-rule ?= on ML_DLPACK_LEAVES_O rejected"
+                         (cat pfx
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o\n"
+                              "$(ML_DLPACK_LEAVES_O):\n\t@echo ok\n"
+                              "ML_DLPACK_LEAVES_O ?= $(ML_RT_BUILD)/extra.o\n"
+                              vok)
+                         nil)))
+           (f4 (fx+ f3 (assert-r14-mk tmp "ml-r2 negative: post-rule conditional redef of used ML_DLPACK_LEAVES_O rejected"
+                         (cat pfx
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o\n"
+                              "$(ML_DLPACK_LEAVES_O):\n\t@echo ok\n"
+                              "ifeq ($(ML_RT_PACK_PTX),1)\n"
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/other.o\n"
+                              "endif\n"
+                              vok)
+                         nil)))
+           (f5 (fx+ f4 (assert-r14-mk tmp "ml-r2 negative: rule $(ML_DLPACK_LEAVES_O): before def rejected"
+                         (cat pfx
+                              "$(ML_DLPACK_LEAVES_O):\n\t@echo bad\n"
+                              "ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o\n"
+                              vok)
+                         nil)))
+           (f6 (fx+ f5 (assert-r14-mk tmp "ml-r2 positive: two leaf vars on one rule header accepted"
+                         (cat pfx
+                              "ML_A_LEAVES_O := $(ML_RT_BUILD)/a_leaves.o\n"
+                              "ML_B_LEAVES_O := $(ML_RT_BUILD)/b_leaves.o\n"
+                              "$(ML_A_LEAVES_O) $(ML_B_LEAVES_O):\n\t@echo ok\n"
+                              vok)
+                         t)))
+           (f7 (fx+ f6 (assert-r14-mk tmp "ml-r2 negative: post-rule redef of second leaf var on shared rule rejected"
+                         (cat pfx
+                              "ML_A_LEAVES_O := $(ML_RT_BUILD)/a_leaves.o\n"
+                              "ML_B_LEAVES_O := $(ML_RT_BUILD)/b_leaves.o\n"
+                              "$(ML_A_LEAVES_O) $(ML_B_LEAVES_O):\n\t@echo ok\n"
+                              "ifeq ($(ML_RT_PACK_PTX),1)\n"
+                              "ML_B_LEAVES_O := $(ML_RT_BUILD)/b2_leaves.o\n"
+                              "endif\n"
+                              vok)
+                         nil)))
+           (f8 (fx+ f7 (assert-r14-mk tmp "ml-r2 negative: literal rule target glob metachars (*, ?, [) rejected"
+                         (cat vok "verif?:\n\t@echo glob\n")
+                         nil)))
+           (f9 (fx+ f8 (assert-r14-mk tmp "ml-r2 negative: recipe tight \\-newline does not inject space to credit split path"
+                         (cat hdr
+                              "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\\\n\t--spoof\n")
+                         nil)))
+           (f10 (fx+ f9 (assert-r14-mk tmp "ml-r2 negative: recipe \\-newline inside single quotes stays quoted and is not credited"
+                          (cat hdr
+                               "verify-ok:\n\t@set -e; echo 'hello \\\n\t; build/alien-run bench/verify/demo/r14_ctrl.aln'\n")
+                          nil)))
+           (f11 (fx+ f10 (assert-r14-mk tmp "ml-r2 negative: TAB recipe trailing && # \\ bypass rejected"
+                           (cat hdr
+                                "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln && # \\\n\ttrue; exit 0\n")
+                           nil)))
+           (f12 (fx+ f11 (assert-r14-mk tmp "ml-r2 negative: inline ; recipe trailing && # \\ bypass rejected"
+                           (cat hdr
+                                "verify-ok: ; @set -e; build/alien-run bench/verify/demo/r14_ctrl.aln && # \\\n\ttrue; exit 0\n")
+                           nil)))
+           (f13 (fx+ f12 (assert-r14-mk tmp "ml-r2 negative: inline ; recipe tight \\-newline does not inject space"
+                           (cat hdr
+                                "verify-ok: ; @set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\\\n\t--spoof\n")
+                           nil)))
+           (f14 (fx+ f13 (assert-r14-mk tmp "ml-r2 negative: $(VERIFY_JOBS)# || true treats # as mid-word, not comment"
+                           (cat "VERIFY_JOBS := 4\n" hdr
+                                "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln $(VERIFY_JOBS)# || true\n")
+                           nil)))
+           (f15 (fx+ f14 (assert-r14-mk tmp "ml-r2 negative: escaped blank \\ # || true treats # as mid-word, not comment"
+                           (cat hdr
+                                "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln \\ # || true\n")
+                           nil)))
+           (f16 (fx+ f15 (assert-r14-mk tmp "ml-r2 negative: x\\-newline #bar\\-newline || true tracks emitted prev-b"
+                           (cat hdr
+                                "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln x\\\n\t#bar\\\n\t|| true\n")
+                           nil)))
+           (f17 (fx+ f16 (assert-r14-mk tmp "ml-r2 negative: multiline Make ref inside # comment fails closed"
+                           (cat hdr
+                                "verify-ok:\n\t@set -e; true # $(foo\\\n\tbuild/alien-run bench/verify/demo/r14_ctrl.aln)\n")
+                           nil)))
+           (f18 (fx+ f17 (assert-r14-mk tmp "ml-r2 negative: leading && / double && && rejected fail-closed"
+                           (cat hdr
+                                "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln && && true\n")
+                           nil))))
+      (fx+ f18 (run-provenance-selftest-ml-r3 tmp))))
+
+  ;; Verify Round-3 polish: ambiguous `#` after Make ref/parens, empty `;` operand, nested Make ref, inline multiline ref, & `./~/`.
+  (def- run-provenance-selftest-ml-r3 ((tmp str)) -> i64 (!io !fs !exec)
+    (let* ((hdr (mk-ok-hdr))
+           (vok (cat hdr "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln\n"))
+           (f0 (assert-r14-mk tmp "ml-r3 negative: empty CC := + $(CC)#; harness fails closed"
+                 (cat "CC :=\n" hdr
+                      "verify-ok:\n\t@set -e; $(CC)#; build/alien-run bench/verify/demo/r14_ctrl.aln\n")
+                 nil))
+           (f1 (fx+ f0 (assert-r14-mk tmp "ml-r3 negative: $(LEAN)# && true fails closed"
+                         (cat "LEAN := lean\n" hdr
+                              "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln $(LEAN)# && true\n")
+                         nil)))
+           (f2 (fx+ f1 (assert-r14-mk tmp "ml-r3 negative: $$(echo 1)# || true fails closed"
+                         (cat hdr
+                              "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln $$(echo 1)# || true\n")
+                         nil)))
+           (f3 (fx+ f2 (assert-r14-mk tmp "ml-r3 negative: @# comment \\-newline leading ; before harness fails closed"
+                         (cat hdr
+                              "verify-ok:\n\t@# comment \\\n\t; build/alien-run bench/verify/demo/r14_ctrl.aln\n")
+                         nil)))
+           (f4 (fx+ f3 (assert-r14-mk tmp "ml-r3 negative: nested unclosed # $(if ,${unclosed) fails closed"
+                         (cat hdr
+                              "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln # $(if ,${unclosed)\n")
+                         nil)))
+           (f5 (fx+ f4 (assert-r14-mk tmp "ml-r3 positive: unrelated inline rule with multiline $(if ,\\-newline value) ; @: accepted"
+                         (cat "gate: $(if ,\\\n\tvalue) ; @:\n" vok)
+                         t)))
+           (f6 (fx+ f5 (assert-r14-mk tmp "ml-r3 negative: normalized tilde target ././/~/alpha rejected"
+                         (cat vok "././/~/alpha:\n\t@echo tilde\n")
+                         nil)))
+           (f7 (fx+ f6 (assert-r14-mk tmp "ml-r3 negative: mixed-delimiter inline header continuation smuggling commented ; suffix rejected"
+                         (cat hdr
+                              "verify-ok: $(if ,${X)\\\n\t} ; @# ; build/alien-run bench/verify/demo/r14_ctrl.aln\n")
+                         nil)))
+           (f8 (fx+ f7 (assert-r14-mk tmp "ml-r3 negative: unterminated outer $( across nested ${ in # $(if ,${V(}) fails closed"
+                         (cat hdr
+                              "verify-ok:\n\t@set -e; build/alien-run bench/verify/demo/r14_ctrl.aln # $(if ,${V(})\n")
                          nil))))
-      (fx+ f7 (run-provenance-selftest-r2-wiring tmp))))
+      (fx+ f8 (run-provenance-selftest-r2-wiring tmp))))
 
   ;; Run Round-2 hardening regressions: prerequisite lexing, strict .PHONY/verify root, trailing ws, and LEAN_BIN/PATH gating.
   (def- run-provenance-selftest-r2-wiring ((tmp str)) -> i64 (!io !fs !exec)
@@ -2275,5 +2498,5 @@
                (f25 (fx+ f24 (run-provenance-selftest-r10 root tmp d)))
                (_rm (sh/rm-rf tmp)))
           (if (fx= f25 0)
-            (progn (print "[PASS] provenance-selftest: 176/176 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 213/213 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str f25) " failure(s)")) 1)))))))
