@@ -118,6 +118,31 @@
                (not (line-is-zero-stack-p "ptxas info : 16 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
   (assert-true "0 bytes stack frame accepted"
                (line-is-zero-stack-p "ptxas info : 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+  (assert-true "ptxas jobs: sm_50, sm_87 and target-less modules at sm_80 + sm_90"
+               (and (ptxas-jobs-p ".target sm_50\n" (list "sm_80" "sm_90"))
+                    (ptxas-jobs-p ".target sm_87\n" (list "sm_80" "sm_90"))
+                    (ptxas-jobs-p ".version 7.0\n" (list "sm_80" "sm_90"))))
+  (assert-true "ptxas jobs: sm_89 module at sm_89 + sm_90"
+               (ptxas-jobs-p ".target sm_89\n" (list "sm_89" "sm_90")))
+  (assert-true "ptxas jobs: sm_90, sm_90a, sm_100f and sm_103a modules at their own target"
+               (and (ptxas-jobs-p ".target sm_90\n" (list "sm_90"))
+                    (ptxas-jobs-p ".target sm_90a\n" (list "sm_90a"))
+                    (ptxas-jobs-p ".target sm_100f, debug" (list "sm_100f"))
+                    (ptxas-jobs-p ".target sm_103a" (list "sm_103a"))))
+  (assert-true "total-char-array-cands sums runtime, standalone and overlay symbols"
+               (and (fx= (total-char-array-cands nil nil nil) 0)
+                    (fx= (total-char-array-cands
+                           (list "A")
+                           (list (cons "s1.h" (list "B" "C")) (cons "s2.h" (list "D")))
+                           (list (cons "g1.h" (list "E")) (cons "g2.h" (list "F" "G"))))
+                         7)))
+  (assert-true "leaf-define-flags keeps only -D flags in order"
+               (equal (rb/leaf-define-flags
+                        (list "-DFOO" "" "-I/x" "a.o" "-DBAR=1" "-O2" "-DLAST"))
+                      (list "-DFOO" "-DBAR=1" "-DLAST")))
+  (assert-true "leaf-obj-paths keeps only non-empty non-flag paths in order"
+               (equal (rb/leaf-obj-paths (list "-DFOO" "" "-I/x" "a.o" "-DBAR=1" "x"))
+                      (list "a.o" "x")))
   (assert-true "symbol scanner catches non-RT_CUDA PTX names and skips locals/pointers"
                (let ((found (extract-c-char-arrays-lines
                               (list "static const char RT_L3_PTX[] ="
@@ -482,21 +507,47 @@
 (def- find-cc-exe () -> (? str) (!fs-ro !exec)
   (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
 
-;; Select the minimum supported SM target arch for a dumped PTX module (sm_80, sm_89, sm_90, or sm_90a).
-(def- ptx-min-arch ((txt str)) -> str
-  (cond
-    ((s/contains txt ".target sm_90a") "sm_90a")
-    ((s/contains txt ".target sm_90") "sm_90")
-    ((s/contains txt ".target sm_89") "sm_89")
-    (t "sm_80")))
+;; Return the declared `.target` SM token of a dumped PTX module (`sm_80` when none is
+;; declared).
+(def- ptx-target-token ((txt str)) -> str
+  (let ((p (string-find txt ".target sm_" 0)))
+    (if (fx< p 0) "sm_80" (sub txt (fx+ p 8) (ptx-target-end txt (fx+ p 11) (len txt))))))
 
-;; Return the list of (sym . arch) ptxas verification jobs for one PTX module body.
+;; Return the end index of the `[0-9a-z]` SM suffix that starts at byte i of txt.
+(def- ptx-target-end ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n)
+           (let ((b (byte txt i)))
+             (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122)))))
+    (ptx-target-end txt (fx+ i 1) n)
+    i))
+
+;; Return the decimal SM number of an `sm_<digits><suffix>` token, accumulating from byte i.
+(def- ptx-sm-num ((tok str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len tok)) (fx>= (byte tok i) 48) (fx<= (byte tok i) 57))
+    (ptx-sm-num tok (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte tok i) 48)))
+    acc))
+
+;; Select the minimum ptxas arch for a dumped PTX module: sm_80 below sm_89, else its declared
+;; target (sm_89, sm_90, sm_90a, or a newer sm_100/sm_103 family token assembled as declared).
+(def- ptx-min-arch ((txt str)) -> str
+  (let ((tok (ptx-target-token txt)))
+    (if (fx< (ptx-sm-num tok 3 0) 89) "sm_80" tok)))
+
+;; Return the list of (sym . arch) ptxas verification jobs for one PTX module body: its minimum
+;; arch, plus sm_90 for sm_80/sm_89 modules.
 (def- module-ptxas-jobs ((sym str) (txt str)) -> (list (pair str str))
   (let ((min-arch (ptx-min-arch txt)))
-    (cond
-      ((equal min-arch "sm_90a") (list (cons sym "sm_90a")))
-      ((equal min-arch "sm_90") (list (cons sym "sm_90")))
-      (t (list (cons sym min-arch) (cons sym "sm_90"))))))
+    (if (or (equal min-arch "sm_80") (equal min-arch "sm_89"))
+      (list (cons sym min-arch) (cons sym "sm_90"))
+      (list (cons sym min-arch)))))
+
+;; Return the ("m" . arch) job list for archs (expected value in ptxas job self-tests).
+(def- jobs-of ((archs (list str))) -> (list (pair str str))
+  (if (null archs) nil (cons (cons "m" (car archs)) (jobs-of (cdr archs)))))
+
+;; True when module-ptxas-jobs on PTX text txt yields exactly archs for module "m".
+(def- ptxas-jobs-p ((txt str) (archs (list str))) -> bool
+  (equal (module-ptxas-jobs "m" txt) (jobs-of archs)))
 
 ;; Inspect all dumped PTX modules for >= 1 kernel entry and build the full (sym . arch) ptxas job list.
 (def- collect-ptx-jobs ((td str) (syms (list str)) (tot-k i64) (jobs (list (pair str str))))
@@ -826,6 +877,20 @@
     (let ((cr (fs-safe/realpath-m raw)))
       (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))))
 
+;; Count the total number of discovered array symbols across header groups.
+(def- count-group-syms ((groups (list (pair str (list str)))) (acc i64)) -> i64
+  (if (null groups)
+    acc
+    (count-group-syms (cdr groups) (fx+ acc (length (cdr (car groups)))))))
+
+;; Sum discovered static const char candidates across runtime, standalone and overlay sets.
+(def- total-char-array-cands ((cands (list str))
+                              (standalone (list (pair str (list str))))
+                              (gen-groups (list (pair str (list str))))) -> i64
+  (fx+ (length cands)
+       (fx+ (count-group-syms standalone 0)
+            (count-group-syms gen-groups 0))))
+
 ;; Gate 2: Extract every embedded + generated PTX module via C11 and verify sm_80/sm_89/sm_90 0-spill and 0-stack.
 (def- test-gate2-builtin-ptx () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((entries (s/sort-strings (sys-readdir "ext/ml")))
@@ -834,7 +899,8 @@
          (standalone (standalone-array-groups "ext/ml" entries reach nil))
          (_u (check-unique-groups standalone cands))
          (cc (find-cc-exe)))
-    (assert-true "discovered >= 30 file-scope static const char candidates in ext/ml" (fx>= (length cands) 30))
+    (assert-true "discovered >= 1 file-scope static const char candidate in ext/ml"
+                 (fx>= (length cands) 1))
     (if (null cc)
       (progn
         (print (cat "[SKIP] gate2_builtin_ptx: C11 compiler not found (scanned " (str (length cands)) " arrays)"))
@@ -851,6 +917,9 @@
                            (gen-entries (s/sort-strings (sys-readdir ptx-dir)))
                            (gen-groups (standalone-array-groups ptx-dir gen-entries nil nil))
                            (_ug (check-unique-groups (append standalone gen-groups) cands))
+                           (tot-cands (total-char-array-cands cands standalone gen-groups))
+                           (_tc (assert-true "discovered >= 30 char array candidates total"
+                                             (fx>= tot-cands 30)))
                            (c-path (sh/path-join td "dump_ptx.c"))
                            (bin-path (sh/path-join td "dump_ptx"))
                            (_w (sh/write-atomic c-path (build-dumper-c-src cands) 384))

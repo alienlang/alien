@@ -414,7 +414,7 @@
       "uint32_t w32b_lk_watch_seen_bits(void) { uint32_t b = 0u; memcpy(&b, &g_w32b_watch_v, 4u); return b; }"
       "int32_t w32b_slot_dev_range(void *vp, uint64_t h, uint64_t *out_ptr, uint64_t *out_nb) {"
       "  RtState *st = (RtState *)vp; int32_t ok = 0; ffi_lock();"
-      "  const RtSlot *ss = rt_lookup_handle(st, h);"
+      "  const RtSlot *ss = rt_lookup_handle_peek(st, h);"
       "  if (ss && ss->is_cuda && ss->dev_ptr != 0u) { *out_ptr = (uint64_t)ss->dev_ptr; *out_nb = (uint64_t)ss->nbytes; ok = 1; }"
       "  ffi_unlock(); return ok;"
       "}"
@@ -685,18 +685,10 @@
                                   cc-cmd alien "lib" shim-c shim-o
                                   "tests/ml/m19_w32b_bigo_cabi_test.aln" test-o test-bin
                                   cppf eff-cf ldf ldlibs
-                                  (list "-DALIEN_ML_HAVE_GENERATED_PTX=1" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
-                                        "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
-                                        "-DALIEN_ML_HAVE_W2D_LEAVES"
-                                        "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
-                                        "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
-                                        "-DALIEN_ML_HAVE_W5A_LEAVES"
-                                        "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
-                                        "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
-                                        "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES"
-                                        "-DALIEN_ML_HAVE_W4C_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
-                                        "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" (cat "-I" ptx-dir) "-Iext/ml")
-                                  (append (list dlp-o dw-o hsoc-o) (filter (lambda (x) (not (s/starts-with x "-D"))) w2f))
+                                  (append (list "-DALIEN_ML_HAVE_GENERATED_PTX=1"
+                                                (cat "-I" ptx-dir) "-Iext/ml")
+                                          (rb/leaf-define-flags w2f))
+                                  (append (list dlp-o dw-o hsoc-o) (rb/leaf-obj-paths w2f))
                                   (list "-pthread" "-ldl" "-lm")))))
             (if (not ok-build) nil (run-test-bin! test-bin mock-so vg tmo))))))))
 
