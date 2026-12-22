@@ -2126,6 +2126,61 @@
            (xal-check-laws-collisions (cdr laws) (cdr r0) seen-sibs)))
         (t (xal-check-laws-collisions (cdr laws) (cdr r0) seen-sibs))))))
 
+;; Return an error string when Lean identifier `nm` appears in the `--typed` reserved set.
+(def- xal-typed-check-set (nm what reserved)
+  (if (has reserved nm) (cat what " conflicts with reserved --typed name '" nm "'") nil))
+
+;; Register generated `<T>_valid` and `aOf_<T>` sibling identifiers for every struct declaration.
+(def- xal-typed-reg-siblings-tdecls (tdecls m)
+  (if (null tdecls) m
+    (let* ((td (car tdecls)) (rec (cdr td)) (nm (at rec 0)))
+      (if (eq (car td) 'struct)
+        (let ((ln (xal-lean-type-ident nm)))
+          (xal-typed-reg-siblings-tdecls (cdr tdecls)
+            (put (put m (cat ln "_valid") t) (cat "aOf_" ln) t)))
+        (xal-typed-reg-siblings-tdecls (cdr tdecls) m)))))
+
+;; Register generated `<fn>_aval_bridge` sibling identifiers for every defun.
+(def- xal-typed-reg-siblings-defuns (defuns m)
+  (if (null defuns) m
+    (let ((ln (xal-lean-ident (at (car defuns) 0))))
+      (xal-typed-reg-siblings-defuns (cdr defuns) (put m (cat ln "_aval_bridge") t)))))
+
+;; Check every type declaration against the reserved `--typed` identifier set.
+(def- xal-typed-hit-tdecls (tdecls reserved)
+  (if (null tdecls) nil
+    (let* ((rec (cdr (car tdecls))) (nm (at rec 0))
+           (h (or (xal-typed-check-set (xal-lean-type-ident nm) (cat "type declaration '" (str nm) "'") reserved)
+                  (xal-typed-check-set (xal-lean-ident nm) (cat "type declaration '" (str nm) "'") reserved))))
+      (if (not (null h)) h (xal-typed-hit-tdecls (cdr tdecls) reserved)))))
+
+;; Check every defun against the reserved `--typed` identifier set.
+(def- xal-typed-hit-defuns (defuns reserved)
+  (if (null defuns) nil
+    (let* ((nm (at (car defuns) 0))
+           (h (or (xal-typed-check-set (xal-lean-ident nm) (cat "defun '" (str nm) "'") reserved)
+                  (xal-typed-check-set (xal-lean-type-ident nm) (cat "defun '" (str nm) "'") reserved))))
+      (if (not (null h)) h (xal-typed-hit-defuns (cdr defuns) reserved)))))
+
+;; Check every law form against the reserved `AlienNative` namespace and generated sibling names.
+(def- xal-typed-hit-laws (laws reserved)
+  (if (null laws) nil
+    (let* ((nm (if (and (pairp (car laws)) (pairp (cdr (car laws)))) (nth 1 (car laws)) nil))
+           (h (if (symbolp nm)
+                (or (xal-typed-check-set (xal-lean-ident nm) (cat "law '" (str nm) "'") reserved)
+                    (xal-typed-check-set (xal-lean-type-ident nm) (cat "law '" (str nm) "'") reserved)
+                    (xal-typed-check-set (cat "law_" (xal-lean-ident nm)) (cat "law '" (str nm) "'") reserved))
+                nil)))
+      (if (not (null h)) h (xal-typed-hit-laws (cdr laws) reserved)))))
+
+;; Fail closed when any type, defun, or law collides with `AlienNative` or generated `--typed` siblings.
+(def xal-check-typed-collisions (tdecls defuns laws)
+  (let* ((r0 (put (map) "AlienNative" t))
+         (r1 (xal-typed-reg-siblings-tdecls tdecls r0))
+         (r2 (xal-typed-reg-siblings-defuns defuns r1))
+         (h (or (xal-typed-hit-tdecls tdecls r2) (xal-typed-hit-defuns defuns r2) (xal-typed-hit-laws laws r2))))
+    (if (null h) (cons t nil) (cons nil (cat "Lean identifier collision: " h)))))
+
 ;; The extractor has a first-order model. Resolve lexical call heads before
 ;; recognizing operators so an indirect call cannot be modeled as a builtin.
 ;; Pushes a list of expressions paired with the active lexical variable list onto the first-order scope worklist.
