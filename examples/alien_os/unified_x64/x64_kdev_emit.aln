@@ -340,27 +340,48 @@
       (a/x-call-sym (fx+ eb 35))
       (a/lbl "_end")))
 
-  ;; Emit x64_kdev_fsm.o exporting kdev_exec (0 SIMD/x87, 0 red-zone).
+  ;; Encode one 24-byte struct irqline initializer: {pin, vec, owner=-1, masked, pending=0}.
+  (def- enc-irqline ((pin i64) (vec-n i64) (masked i64)) -> str
+    (bytes-concat (list (a/u32le pin) (a/u32le vec-n) (a/u32le -1) (a/u32le masked) (a/u64le 0))))
+
+  ;; Build initialized 1464-byte kdev_kd (.data) matching kdev_priv layout
+  ;; (inp_waiter_slot=-1 @ +160, lines[4] @ +280, inp_st @ +376, inp_ring[32] @ +440).
+  (def- kdev-kd-data () -> str
+    (bytes-concat
+      (list (a/zero-bytes 160) (a/u64le -1) (a/zero-bytes 112)
+            (enc-irqline 16 80 0) (enc-irqline 17 81 1)
+            (enc-irqline 18 82 0) (enc-irqline 19 83 0)
+            (a/zero-bytes 1088))))
+
+  ;; Emit x64_kdev_fsm.o exporting kdev_exec, kdev_kd (.data), and kdev_*_lock (.bss)
+  ;; (0 SIMD/x87, 0 red-zone).
   (def emit-kdev-obj ((out-path str)) -> bool !fs
-    (let* ((eb 5)
-           (ro (bytes-concat (list "gpuinput result=fail reason=devices-down\n" (bytes-byte 0)
-                                   "ioapic_route" (bytes-byte 0)
-                                   "block request never completed" (bytes-byte 0))))
-           (insns (append (kdev-bp-fn)
-                          (append (kdev-prologue eb)
-                                  (append (kdev-act123 eb)
-                                          (append (kdev-act45 eb) (kdev-act6 eb))))))
-           (lk (a/asm-link insns))
-           (text (str (at lk 0)))
-           (r-tx (str (at lk 1)))
-           (lbls (at lk 2))
-           (bp-off (get lbls "kd_bp"))
-           (fn-off (get lbls "kdev_exec"))
-           (end-off (get lbls "_end"))
-           (syms (append (list (vec "" 0 0 0 0 0)
-                               (vec "" 0 3 2 0 0)
-                               (vec "" 0 3 3 0 0)
-                               (vec "kd_bp" 0 2 1 bp-off (fx- fn-off bp-off))
-                               (vec "kdev_exec" 1 2 1 fn-off (fx- end-off fn-off)))
-                         (a/build-ext-syms (kdev-exts) nil))))
-      (a/write-elf-obj out-path text ro 1024 r-tx syms 4))))
+    (let* ((kd (kdev-kd-data)))
+      (if (not (fx= (len kd) 1464)) nil
+        (let* ((eb 5)
+               (defs (put (put (put (put (map)
+                       "kdev_kd" (vec 4 0 1464))
+                       "kdev_dev_lock" (vec 3 1024 4))
+                       "kdev_io_lock" (vec 3 1028 4))
+                       "kdev_inp_lock" (vec 3 1032 4)))
+               (ro (bytes-concat (list "gpuinput result=fail reason=devices-down\n" (bytes-byte 0)
+                                       "ioapic_route" (bytes-byte 0)
+                                       "block request never completed" (bytes-byte 0))))
+               (insns (append (kdev-bp-fn)
+                              (append (kdev-prologue eb)
+                                      (append (kdev-act123 eb)
+                                              (append (kdev-act45 eb) (kdev-act6 eb))))))
+               (lk (a/asm-link insns))
+               (text (str (at lk 0)))
+               (r-tx (str (at lk 1)))
+               (lbls (at lk 2))
+               (bp-off (get lbls "kd_bp"))
+               (fn-off (get lbls "kdev_exec"))
+               (end-off (get lbls "_end"))
+               (syms (append (list (vec "" 0 0 0 0 0)
+                                   (vec "" 0 3 2 0 0)
+                                   (vec "" 0 3 3 0 0)
+                                   (vec "kd_bp" 0 2 1 bp-off (fx- fn-off bp-off))
+                                   (vec "kdev_exec" 1 2 1 fn-off (fx- end-off fn-off)))
+                             (a/build-ext-or-def-syms (kdev-exts) defs nil))))
+          (a/write-elf-obj-data out-path text ro 1040 kd r-tx syms 4))))))

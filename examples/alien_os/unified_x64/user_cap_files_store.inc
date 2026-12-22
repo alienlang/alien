@@ -127,27 +127,27 @@ struct afs_heap {
     u8 pad[AFS_FRAME_MAX];
 };
 
-static struct afs_core *S, *B;
-static u8 *G_CKPT, *G_FRAME, *G_PAD;
-static u64 g_sb_seq, g_durable_seq, g_ckpt_seq, g_log_start, g_ring_cap, g_ring_head, g_ring_tail;
-static u32 g_sb_flags, g_erase_blk, g_key_epoch, g_max_rec_payload, g_prog_unit;
-static u8 g_store_uuid[16];
-static u32 g_sb_next[2];
-static int g_store_halted = 0; /* redundant guest guard; the kernel store fence is the authority */
-static u64 g_blk_gen;          /* blk_drv generation pinned at start (SYS_DOM_IDENT dependency) */
-static u64 g_sp3_keys[64];
-static i64 g_sp3_nkeys;
-static u8 g_blk_buf[4096], g_blk_rb[4096];
-static u32 g_cache_blk = 0xffffffffu;
+struct afs_core *S, *B;
+u8 *G_CKPT, *G_FRAME, *G_PAD;
+u64 g_sb_seq, g_durable_seq, g_ckpt_seq, g_log_start, g_ring_cap, g_ring_head, g_ring_tail;
+u32 g_sb_flags, g_erase_blk, g_key_epoch, g_max_rec_payload, g_prog_unit;
+u8 g_store_uuid[16];
+u32 g_sb_next[2];
+int g_store_halted = 0; /* redundant guest guard; the kernel store fence is the authority */
+u64 g_blk_gen;          /* blk_drv generation pinned at start (SYS_DOM_IDENT dependency) */
+u64 g_sp3_keys[64];
+i64 g_sp3_nkeys;
+u8 g_blk_buf[4096], g_blk_rb[4096];
+u32 g_cache_blk = 0xffffffffu;
 static u8 g_cache_buf[4096];
 static u8 g_sha_scratch[512];
 
 /* ---- Hashing through the verified leaves ---- */
-static void fs_sha256(const u8 *msg, size_t len, u8 out[32]) {
+void fs_sha256(const u8 *msg, size_t len, u8 out[32]) {
     (void)cap_sha256(msg, (i64)len, out, 32, g_sha_scratch, sizeof g_sha_scratch);
 }
 
-static void aosb1_leaf_cid(const u8 *data, size_t len, u8 out[32]) {
+void aosb1_leaf_cid(const u8 *data, size_t len, u8 out[32]) {
     (void)cap_aosb1_leaf(data, (i64)len, out, 32, g_sha_scratch, sizeof g_sha_scratch);
 }
 
@@ -158,7 +158,7 @@ static void empty_trie_cid(u8 out[32]) {
     fs_sha256(p, 6, out);
 }
 
-static void space_root_cid(u64 sid, u64 sgen, const u8 prev[32], const u8 ents[32], u8 out[32]) {
+void space_root_cid(u64 sid, u64 sgen, const u8 prev[32], const u8 ents[32], u8 out[32]) {
     u8 b[118], fences[32];
     empty_trie_cid(fences);
     u_memcpy(b, "AOSR1", 5);
@@ -185,12 +185,12 @@ struct pend_msg {
     u64 rdx, pva, sgen, rtok;
 };
 #define PEND_CAP 8u
-static struct pend_msg g_pend[PEND_CAP];
-static u32 g_pend_head, g_pend_n;
+struct pend_msg g_pend[PEND_CAP];
+u32 g_pend_head, g_pend_n;
 
-static i64 send_env_reply(u64 rtok, u16 op, u16 err, u64 outcome, u64 op_id, u16 plen, const u8 *pl, u64 diag,
+extern i64 send_env_reply(u64 rtok, u16 op, u16 err, u64 outcome, u64 op_id, u16 plen, const u8 *pl, u64 diag,
                           u64 desc);
-static void store_halt(void);
+void store_halt(void);
 
 #define BLK_OK 1
 #define BLK_FAIL 0     /* submitted (or answered) without positive evidence: never proves non-issue */
@@ -262,7 +262,7 @@ static int blk_wait_reply(u64 tok, u16 op, u64 *out_pva) {
     }
 }
 
-static int blk_read_4k(u32 rel_blk, u8 out[4096]) {
+int blk_read_4k(u32 rel_blk, u8 out[4096]) {
     if (rel_blk >= R3_BLOCKS) return 0;
     u64 tok = 0;
     if (cap_sys_send(CAP_EP_BLK_DRV, cap_msg_blk_raw_req(OP_BLK_READ_4K, R3_BASE_LBA + rel_blk), 0, 0, &tok) != 0)
@@ -295,7 +295,7 @@ static int blk_flush(void) {
 
 /* Recovery flush before any media inspection: the kernel admits it only after the previous generation's issued
  * device work has drained (AOS_EAGAIN until then) and settles the frontier on this exact verified completion. */
-static int blk_flush_recovery(void) {
+int blk_flush_recovery(void) {
     u64 t0 = (u64)sys0(SYS_CLOCK_NS);
     for (;;) {
         u64 tok = 0;
@@ -308,7 +308,7 @@ static int blk_flush_recovery(void) {
 
 /* Deviation D1 order: full 4 KiB 0x00 -> flush -> full 0xFF -> flush -> target image -> flush -> exact readback.
  * At most one submitted 4 KiB write sits on the device frontier before its own completed flush. */
-static int blk_twophase_write_verify(u32 rel_blk, const u8 data[4096]) {
+int blk_twophase_write_verify(u32 rel_blk, const u8 data[4096]) {
     u_memset(g_blk_rb, 0x00, 4096);
     int w = blk_write_4k(rel_blk, g_blk_rb);
     if (w != BLK_OK) return w; /* BLK_REFUSED: nothing of this block reached the driver */
@@ -320,7 +320,7 @@ static int blk_twophase_write_verify(u32 rel_blk, const u8 data[4096]) {
     return u_memeq(data, g_blk_rb, 4096) ? BLK_OK : BLK_FAIL;
 }
 
-static int log_read_bytes(u64 off, u8 *dst, size_t n) {
+int log_read_bytes(u64 off, u8 *dst, size_t n) {
     size_t got = 0;
     if (off > R3_TOTAL_BYTES || n > R3_TOTAL_BYTES - off) return 0;
     while (got < n) {
@@ -447,13 +447,13 @@ static u32 snap_count(void) {
     return n;
 }
 
-static struct afs_blob *blob_find(const u8 cid[32]) {
+struct afs_blob *blob_find(const u8 cid[32]) {
     for (u32 i = 0; i < S->blob_n; ++i)
         if (S->blobs[i].used && u_memeq(S->blobs[i].cid, cid, 32)) return &S->blobs[i];
     return 0;
 }
 
-static int blob_index(const u8 cid[32], u64 off, u32 len) {
+int blob_index(const u8 cid[32], u64 off, u32 len) {
     struct afs_blob *b = blob_find(cid);
     if (!b) {
         if (S->blob_n >= AFS_MAX_BLOBS) return 0;
@@ -516,7 +516,7 @@ static void radix16(u32 lo, u32 cnt, int depth, u8 out[32]) {
 
 /* Computes the entries root of Space sid with candidate `cand` (replacing or adding cand's obj_id) and without
  * `del_oid` (0 = none). Entries are sorted ascending by obj_id before hashing. */
-static void entries_root(u64 sid, const u8 *cand, u16 cand_len, u64 del_oid, u8 out[32]) {
+void entries_root(u64 sid, const u8 *cand, u16 cand_len, u64 del_oid, u8 out[32]) {
     u32 n = 0;
     u64 cand_oid = cand ? u_g64(cand, OM_OID) : 0;
     for (u32 i = 0; i < AFS_MAX_OBJS; ++i) {
@@ -628,7 +628,7 @@ static u64 space_used_bytes(u64 sid) {
 
 /* os-fs-snap-delta-bytes: snapshot record bytes plus payload of snapshot entries whose CID differs from the live
  * entry at the same obj_id, deduplicated by CID across snapshots. */
-static u64 space_snap_bytes(u64 sid) {
+u64 space_snap_bytes(u64 sid) {
     static u8 seen[AFS_MAX_SNAPS * AFS_SNAP_ENTS][32];
     u32 nseen = 0;
     u64 acc = 0;
@@ -735,12 +735,12 @@ static size_t enc_space_ckpt(u64 sid, u8 *o, size_t cap) {
 }
 
 /* os-fs-space-ordinary-bytes for the current Space state (no security fences, no AEAD overhead). */
-static u64 space_ordinary_bytes(u64 sid) {
+u64 space_ordinary_bytes(u64 sid) {
     size_t n = enc_space_ckpt(sid, G_CKPT, AFS_CKPT_MAX);
     return n ? (u64)n : ~0ull;
 }
 
-static size_t enc_checkpoint(u8 *o, size_t cap) {
+size_t enc_checkpoint(u8 *o, size_t cap) {
     size_t p = 0;
     if (cap < 16) return 0;
     u_p64(o, 0, 4ull); /* next_space_id */

@@ -140,10 +140,12 @@
   (def- sub-rsp ((n i64)) -> str (cat (bs (list 72 129 236)) (u32le n)))
   (def- add-rsp ((n i64)) -> str (cat (bs (list 72 129 196)) (u32le n)))
 
-  ;; BSS offsets in desktop_hw_r0_core.o (.bss aligned 4096, total 185728 B):
+  ;; BSS offsets in desktop_hw_r0_core.o (.bss aligned 4096, total 199928 B):
   ;; 0:k_pts(94208) 94208:u_pts(65536) 159744:g_r0_trap_stack(16384) 176128:g_idt(4096)
   ;; 180224:g_orch_st(2560) 182784:g_orch_scr(1552) 184336:g_vm(1024)
-  ;; 185360:g_r3_ctx(184) 185552:g_gdt(56) 185616:g_tss(104).
+  ;; 185360:g_r3_ctx(184) 185552:g_gdt(56) 185616:g_tss(104)
+  ;; 185728:g_dhw_font_bits(760) 186488:g_tcb_strip_state(5632)
+  ;; 192120:g_canon_strip_state(5632) 197752:g_draw_ops(2048) 199800:g_draw_dc(128).
   (def- r0-ext-names () -> (list str)
     (list "dhw_hal_memset" "dhw_hal_memcpy" "dhw_aln_fmt_msg" "dhw_isa_com1_write"
           "dhw_hal_record_fault" "dhw_isa_shutdown" "dhw_return_to_ring0"
@@ -160,8 +162,7 @@
           "dhw_aln_init_font" "ring3_exit_trampoline" "ring3_app_entry"
           "isr_unhandled_stub" "isr_unhandled_err_stub" "isr_ss_stub" "isr_gp_stub"
           "isr_pf_stub" "isr_timer_stub" "isr_spurious_stub" "isr_syscall_stub"
-          "__user_text_start" "__user_text_end" "g_dhw_font_bits" "g_tcb_strip_state"
-          "g_canon_strip_state" "g_draw_ops" "g_draw_dc"))
+          "__user_text_start" "__user_text_end"))
 
   ;; Emit memset, memcpy, serial_emit_fmt, and ring0_fault_handler.
   (def- r0-core-part1 ((sm (map str i64))) -> (list any)
@@ -366,25 +367,25 @@
       (lbl "dhw_dispatch_draw_eff")
       (bs (list 83 65 84))
       (sub-rsp 8)
-      (x-lea-rip 3 (get sm "g_draw_dc") 0)
+      (lea-bss 3 199800)
       (bs (list 72 137 59 72 137 115 8 49 192 72 137 67 16 72 137 67 24 72 137 67 88))
-      (x-lea-rip 0 (get sm "g_tcb_strip_state") 0)
+      (lea-bss 0 186488)
       (bs (list 72 137 67 48))
-      (x-lea-rip 0 (get sm "g_dhw_font_bits") 0)
+      (lea-bss 0 185728)
       (bs (list 72 137 67 56))
-      (x-lea-rip 0 (get sm "g_draw_ops") 0)
+      (lea-bss 0 197752)
       (bs (list 72 137 67 64))
       (lbl "dde_loop")
-      (x-lea-rip 12 (get sm "g_tcb_strip_state") 0)
+      (lea-bss 12 186488)
       (bs (list 72 131 123 88 0))
       (x-jcc 132 "dde_st")
-      (x-lea-rip 12 (get sm "g_canon_strip_state") 0)
+      (lea-bss 12 192120)
       (lbl "dde_st")
       (bs (list 72 137 223))
       (mov-i32 6 128)
       (bs (list 76 137 226))
       (mov-i32 1 5632)
-      (x-lea-rip 8 (get sm "g_draw_ops") 0)
+      (lea-bss 8 197752)
       (mov-i32 9 2048)
       (x-call-sym (get sm "dhw_aln_draw_step"))
       (bs (list 72 133 192))
@@ -446,7 +447,7 @@
       (lbl "dde_not9")
       (bs (list 72 131 248 12))
       (x-jcc 133 "dde_loop")
-      (x-lea-rip 7 (get sm "g_dhw_font_bits") 0)
+      (lea-bss 7 185728)
       (mov-i32 6 760)
       (x-call-sym (get sm "dhw_aln_init_font"))
       (bs (list 72 137 67 24))
@@ -620,8 +621,10 @@
            (defs (list "memset" "memcpy" "serial_emit_fmt" "ring0_fault_handler"
                        "ring0_syscall_dispatch" "dhw_run_r3_dom6_commit"
                        "dhw_dispatch_draw_eff" "guest_main"))
-           (all-names (append (list "g_r3_ctx") defs exts))
-           (sm-idx (build-sym-map exts (fx+ 2 (fx+ 1 (len defs))) (map)))
+           (bss-defs (list "g_r3_ctx" "g_dhw_font_bits" "g_tcb_strip_state"
+                           "g_canon_strip_state" "g_draw_ops" "g_draw_dc"))
+           (all-names (append bss-defs defs exts))
+           (sm-idx (build-sym-map exts (fx+ 2 (fx+ (len bss-defs) (len defs))) (map)))
            (insns (append (r0-core-part1 sm-idx) (r0-core-part2 sm-idx)
                           (r0-draw-insns sm-idx) (r0-gmain-init sm-idx) (r0-gmain-loop sm-idx)))
            (lbls (asm-pass1 insns 0 (map)))
@@ -631,11 +634,16 @@
            (sp (build-strtab all-names))
            (strtab (car sp))
            (stmap (cdr sp))
-           ;; Symtab: 0=null, 1=LOCAL SECTION .bss (shndx=2), 2=GLOBAL g_r3_ctx, 3..10=defs, 11..=exts.
+           ;; Symtab: 0=null, 1=LOCAL SECTION .bss (shndx=2), 2..7=bss-defs, 8..15=defs, 16..=exts.
            (symtab (bytes-concat
                      (list (enc-sym 0 0 0 0 0 0)
                            (enc-sym 0 0 3 2 0 0)
                            (enc-sym (get stmap "g_r3_ctx") 1 1 2 185360 184)
+                           (enc-sym (get stmap "g_dhw_font_bits") 1 1 2 185728 760)
+                           (enc-sym (get stmap "g_tcb_strip_state") 1 1 2 186488 5632)
+                           (enc-sym (get stmap "g_canon_strip_state") 1 1 2 192120 5632)
+                           (enc-sym (get stmap "g_draw_ops") 1 1 2 197752 2048)
+                           (enc-sym (get stmap "g_draw_dc") 1 1 2 199800 128)
                            (enc-def-fn-syms defs stmap lbls nil)
                            (enc-undef-syms exts stmap nil))))
            (shp (build-strtab (list ".text" ".bss" ".rela.text" ".note.GNU-stack"
@@ -657,7 +665,7 @@
                          shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
                          (enc-shdr 0 0 0 0 0 0 0 0 0)
                          (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 16 0)
-                         (enc-shdr (get shm ".bss") 8 3 o-rt 185728 0 0 4096 0)
+                         (enc-shdr (get shm ".bss") 8 3 o-rt 199928 0 0 4096 0)
                          (enc-shdr (get shm ".rela.text") 4 64 o-rt (len rela) 5 1 8 24)
                          (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
                          (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 6 2 8 24)

@@ -6,10 +6,13 @@
   ((v c-ptr) (dma c-ptr) (base u64) (sz u64) (fd i32) (poll i32)) -> void)
 (extern-c c-vnet-init-net "vnet_init_net_region"
   ((v c-ptr) (net c-ptr) (gpa u64) (fd i32) (poll i32)) -> void)
-(extern-c c-vnet-mmio "vnet_mmio" ((v c-ptr) (off u64) (is-wr i32) (data c-ptr) (len u32)) -> i32)
+(extern-c c-vnet-write-reg "vnet_write_reg" ((v c-ptr) (off u64) (val u32)) -> i32)
+(extern-c c-vnet-rd "vnet_abi_rd" ((v c-ptr) (off u64)) -> u32)
 (extern-c c-tx-drain "vnet_abi_tx_drain" ((v c-ptr)) -> i32)
 (extern-c c-rx-deliver "vnet_rx_deliver" ((v c-ptr) (frame c-ptr) (n u64)) -> i32)
 (extern-c c-gpa "vnet_gpa" ((v c-ptr) (a u64) (n u64)) -> u64)
+(extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+(extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
 (extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
 (extern-c c-raw-sockpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
 (extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len u32)) -> i32)
@@ -39,22 +42,23 @@
   (c-mutex-destroy v)
   t)
 
-;; Issue one 4-byte MMIO write to Vnet register off.
+;; Issue one 4-byte MMIO write to Vnet register off (locked, alignment/range-checked).
 (def- c-wr ((v int) (off i64) (val i64)) -> i64 !ffi
-  (let ((d (ffi-alloc-buf 4)))
-    (ffi-write-i32 d 0 val)
-    (let ((rc (as-fx (c-vnet-mmio v off 1 d 4))))
-      (ffi-free-buf d 4)
-      rc)))
+  (if (or (not (fx= (fxand off 3) 0)) (fx< off 0) (fx>= off 512)) -1
+    (progn
+      (c-mutex-lock v)
+      (let ((rc (as-fx (c-vnet-write-reg v off val))))
+        (c-mutex-unlock v)
+        rc))))
 
-;; Issue one 4-byte MMIO read from Vnet register off.
+;; Issue one 4-byte MMIO read from Vnet register off (locked, alignment/range-checked).
 (def- c-rd ((v int) (off i64)) -> i64 !ffi
-  (let ((d (ffi-alloc-buf 4)))
-    (ffi-write-i32 d 0 0)
-    (c-vnet-mmio v off 0 d 4)
-    (let ((val (ffi-read-u32 d 0)))
-      (ffi-free-buf d 4)
-      val)))
+  (if (or (not (fx= (fxand off 3) 0)) (fx< off 0) (fx>= off 512)) 0
+    (progn
+      (c-mutex-lock v)
+      (let ((val (as-fx (c-vnet-rd v off))))
+        (c-mutex-unlock v)
+        val))))
 
 ;; Read Vnet test-inspected fields matching Vnet struct offsets (sizeof=400).
 (def- c-field ((v int) (which i64)) -> int !ffi

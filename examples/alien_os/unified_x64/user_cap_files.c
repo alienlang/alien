@@ -1,8 +1,9 @@
 /* AlienOS Capstone Ring-3 AlienFS Service (dom_id = 3), unified across V1 and V2.1 storage modes.
- * Ring-3 syscall/byte/FSM-sys helpers, files_fsm, and service wrappers live in Pure-Alien
- * x64_el0_emit.aln (x64_uapp_rt.o), x64_ufiles_emit.aln (x64_ufiles.o), and Batch-1 freestanding
- * C-ABI (capstone_fs_cabi.aln); mount/replay/quota/index/policy/visibility/reply/dispatch FSMs
- * live in MIR-verified Typed Alien-S leaves. */
+ * Ring-3 syscall/byte/FSM-sys helpers, policy view, files_fsm, and service wrappers live in
+ * Pure-Alien x64_el0_emit.aln (x64_uapp_rt.o), x64_fspol_emit.aln (x64_fspol.o),
+ * x64_ufiles_emit.aln (x64_ufiles.o), and Batch-1 freestanding C-ABI (capstone_fs_cabi.aln);
+ * mount/replay/quota/index/policy/visibility/reply/dispatch FSMs live in MIR-verified Typed
+ * Alien-S leaves. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,27 +22,28 @@ typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
 
-extern i64 sys6(i64, u64, u64, u64, u64, u64), cap_sys_send(u64, u64, u64, u64, u64 *),
-    cap_sys_keystore(u64, u64, u64, u64, u64 *), cap_sys_recv(int, u64 *, u64 *, u64 *, u64 *),
-    uapp3_op(u8 *, i64, u8 *, i64, u8 *, i64), uapp3_files_step(u8 *, i64, u8 *, i64, u8 *, i64),
-    fs_unpack_sb(const void *, const void *, const void *, void *),
-    fs_files_init_heap(void *, void *),
-    fs_files_prep_pol(void *, u64, const void *, const void *, void *, u64, const void *, i64,
-                      const void *, i64);
-extern void u_memset(void *, u8, size_t), u_memcpy(void *, const void *, size_t),
-    u_p16(u8 *, size_t, u16), u_p32(u8 *, size_t, u32), u_p64(u8 *, size_t, u64),
-    uapp_files_sys(i64, u64 *, const u8 *);
+extern i64 sys6(i64, u64, u64, u64, u64, u64);
+extern i64 cap_sys_send(u64, u64, u64, u64, u64 *);
+extern i64 cap_sys_keystore(u64, u64, u64, u64, u64 *);
+extern i64 cap_sys_recv(int, u64 *, u64 *, u64 *, u64 *);
+extern void u_memset(void *, u8, size_t);
+extern void u_memcpy(void *, const void *, size_t);
+extern void u_p16(u8 *, size_t, u16);
+extern void u_p32(u8 *, size_t, u32);
+extern void u_p64(u8 *, size_t, u64);
 extern int u_memeq(const void *, const void *, size_t);
 extern u16 u_g16(const u8 *, size_t);
 extern u32 u_g32(const u8 *, size_t);
 extern u64 u_g64(const u8 *, size_t);
+
+const void *const g_fspol_cfg[11] = CAP_FSPOL_CFG_INIT;
 
 #define sys0(n) sys6((n), 0, 0, 0, 0, 0)
 #define sys1(n, a) sys6((n), (a), 0, 0, 0, 0)
 #define sys2(n, a, b) sys6((n), (a), (b), 0, 0, 0)
 #define sys3(n, a, b, c) sys6((n), (a), (b), (c), 0, 0)
 
-static int g_v1_saw_aosk, g_v21_mode;
+int g_v1_saw_aosk, g_v21_mode;
 static int v21_blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap);
 
 /* clang-format off */
@@ -58,7 +60,8 @@ enum {
   OPM_SNAPSHOT = 16u,
   OPM_QUERY = 32u
 };
-static u8 g_req[4096], g_rep[4096], *g_commit_pl;
+static u8 g_req[4096], g_rep[4096];
+u8 *g_commit_pl;
 struct req {
   u16 op, plen;
   u32 src;
@@ -109,11 +112,10 @@ _Static_assert(
         DOM_BLK_DRV == 40u && DOM_NIC_DRV == 46u,
     "Ring-3 / AlienFS ABI mismatch with x64_el0_emit.aln, x64_ufiles_emit.aln & uapp leaves");
 
-extern i64 files_eval(const void *, i64, void *, i64),
-    files_fsm(u64, const struct req *, struct pubop *, const u8 *, u32, const u8 *, u16, const u8 *,
-              u32, u64 *),
+extern i64 files_fsm(u64, const struct req *, struct pubop *, const u8 *, u32, const u8 *, u16,
+                     const u8 *, u32, u64 *),
     files_reply(u64, u16, u16, u64, u64, u16, const u8 *, u64, u64, u64);
-extern int rebuild_sp3_index(void), sp3_quota_check(i64), verify_policy_view(void),
+extern int rebuild_sp3_index(void), verify_policy_view(void),
     obj_check(u32, const struct cap_fs_grant_row *, u64, const u8 *, u64, u64),
     mutate_ok(const struct req *, const struct cap_fs_grant_row *, u64, u64, u64, u64, u64, u64,
               u64, u64, u64, u64, u64);
@@ -121,10 +123,6 @@ extern void eff_policy(u64, const u8 *, u64 *, u64 *, u64 *, u64 *),
     fold_add(struct fold *, u64, const u8 *), sp3_advance_root(void);
 extern u32 count_visible(u32, u64, u64, struct fold *), enc_commit(const u8 *, u16, u64);
 
-static i64 send_env_reply(u64 rt, u16 op, u16 err, u64 out, u64 oid, u16 pln, const u8 *pl, u64 dg,
-                          u64 dc) {
-  return files_reply(rt, op, err, out, oid, pln, pl, dg, dc, 0);
-}
 #define reply_err(r, err, out)                                                                     \
   ((void)files_reply((r)->rtok, (r)->op, (err), (out), (r)->op_id, 0, 0, 0, 0, 0))
 #define reply_ok(r, out, pln, pl, dg, dc)                                                          \
@@ -145,76 +143,6 @@ static i64 send_env_reply(u64 rt, u16 op, u16 err, u64 out, u64 oid, u16 pln, co
 #include "user_cap_files_rpc.inc"
 /* clang-format on */
 
-const void *const g_ufiles_env[73] = {&S,
-                                      &B,
-                                      &G_CKPT,
-                                      &G_FRAME,
-                                      &G_PAD,
-                                      &g_commit_pl,
-                                      &g_v1_saw_aosk,
-                                      &g_v21_mode,
-                                      &g_store_halted,
-                                      &g_blk_gen,
-                                      g_sp3_keys,
-                                      &g_sp3_nkeys,
-                                      g_blk_buf,
-                                      g_pend,
-                                      &g_pend_head,
-                                      &g_pend_n,
-                                      &g_sb_seq,
-                                      &g_durable_seq,
-                                      &g_ckpt_seq,
-                                      &g_log_start,
-                                      &g_ring_cap,
-                                      &g_ring_head,
-                                      &g_ring_tail,
-                                      &g_sb_flags,
-                                      &g_erase_blk,
-                                      &g_key_epoch,
-                                      &g_max_rec_payload,
-                                      &g_prog_unit,
-                                      &g_cache_blk,
-                                      g_sb_next,
-                                      g_store_uuid,
-                                      (const void *)enc_checkpoint,
-                                      (const void *)space_snap_bytes,
-                                      (const void *)space_ordinary_bytes,
-                                      (const void *)fs_sha256,
-                                      (const void *)cap_fs_aosp1_view_ok,
-                                      (const void *)cap_fs_aosbs1_view_ok,
-                                      (const void *)cap_fs_grant,
-                                      (const void *)entries_root,
-                                      (const void *)space_root_cid,
-                                      (const void *)blob_find,
-                                      (const void *)blob_index,
-                                      (const void *)maybe_compact,
-                                      (const void *)v21_publish_state,
-                                      (const void *)publish_op,
-                                      (const void *)v21_wait_attach_keystore,
-                                      (const void *)blk_flush_recovery,
-                                      (const void *)v21_mount_region3,
-                                      (const void *)blk_read_4k,
-                                      (const void *)log_read_bytes,
-                                      (const void *)scan_superblocks,
-                                      (const void *)aosb1_leaf_cid,
-                                      (const void *)apply_checkpoint,
-                                      (const void *)apply_space_create,
-                                      (const void *)apply_commit,
-                                      (const void *)apply_snap_op,
-                                      (const void *)scan_block,
-                                      (const void *)blk_twophase_write_verify,
-                                      (const void *)write_mirror,
-                                      (const void *)store_halt,
-                                      (const void *)handle_request,
-                                      CAP_DIGEST_AOSP1,
-                                      CAP_DIGEST_AOSBS1,
-                                      CAP_FS_SPACES,
-                                      CAP_FS_SEALED,
-                                      CAP_AOSP1_BYTES,
-                                      CAP_AOSBS1_BYTES,
-                                      (const void *)(uintptr_t)CAP_FS_GRANTS_LEN,
-                                      (const void *)(uintptr_t)CAP_FS_SPACES_LEN,
-                                      (const void *)(uintptr_t)sizeof CAP_FS_SPACES,
-                                      (const void *)(uintptr_t)sizeof CAP_FS_SEALED,
-                                      (const void *)(uintptr_t)sizeof CAP_AOSP1_BYTES,
-                                      (const void *)(uintptr_t)sizeof CAP_AOSBS1_BYTES};
+const void *const g_ufiles_pol[4] = {CAP_DIGEST_AOSP1, CAP_DIGEST_AOSBS1,
+                                     (const void *)(uintptr_t)CAP_FS_GRANTS_LEN,
+                                     (const void *)(uintptr_t)CAP_FS_SPACES_LEN};

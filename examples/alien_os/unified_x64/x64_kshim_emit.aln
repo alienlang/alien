@@ -390,12 +390,15 @@
         (lbl "t_a5")
         (x-mov-imm32 184 -805285887) (bs (list 139 0)) (x-jmp "t_loop"))))
 
-  ;; Build external undefined ELF64 symbol tuples from symbol names.
-  (def- build-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
+  ;; Build ELF64 symbol tuples, defining g_tpm_io in .bss (shndx=2) at io-off.
+  (def- build-ext-syms ((names (list str)) (io-off i64) (acc (list (vec any)))) -> (list (vec any))
     (if (null names) (reverse acc)
       (let ((nm (car names)))
-        (build-ext-syms (cdr names)
-          (cons (vec nm 1 (if (equal nm "g_tpm_io") 1 2) 0 0 0) acc)))))
+        (build-ext-syms (cdr names) io-off
+          (cons (if (equal nm "g_tpm_io")
+                  (vec nm 1 1 2 io-off 8160)
+                  (vec nm 1 2 0 0 0))
+                acc)))))
 
   ;; Emit x64_ktpm.o (is-test=nil) or x64_ktpm[_pq]_test.o (is-test=t, pq-flag=1 or 2).
   (def emit-ktpm-obj ((out-path str) (is-test bool) (pq-flag i64)) -> bool !fs
@@ -431,6 +434,7 @@
                                    (vec "ktpm_hkdf_sha256_pub" 1 2 1 o-hk (fx- o-op o-hk))
                                    (vec "ktpm_op" 1 2 1 o-op (fx- o-ts o-op)))
                              (if is-test (list (vec "ktpm_run_w1_test" 1 2 1 o-ts (fx- o-end o-ts))) nil)))
-           (ext-syms (build-ext-syms ext-names nil))
+           (io-off (if is-test 6144 4096))
+           (ext-syms (build-ext-syms ext-names io-off nil))
            (symtab (encode-syms (append loc-syms (append exp-syms ext-syms)) (cdr st-pr) nil)))
-      (write-rel-obj out-path text (if is-test 6144 4096) r-tx symtab (if is-test 5 4) (car st-pr)))))
+      (write-rel-obj out-path text (fx+ io-off 8160) r-tx symtab (if is-test 5 4) (car st-pr)))))

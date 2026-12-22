@@ -5,8 +5,8 @@
 (module x64_asm_lib
   (export RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15
           u16le u32le u64le bs zero-bytes align8
-          lbl rel32 sym-rel asm-link fn-syms-from-lbls build-ext-syms pair-names
-          write-elf-obj
+          lbl rel32 sym-rel asm-link fn-syms-from-lbls build-ext-syms build-ext-or-def-syms
+          pair-names write-elf-obj write-elf-obj-data
           x-push x-pop x-ret x-nop x-cli x-sti x-hlt x-pause x-lfence x-rdtsc
           x-pushfq x-popfq x-rep-movsb x-rep-stosb x-rep-stosq x-cpuid x-xgetbv x-xsetbv
           x-outw x-int x-invlpg x-mov-from-cr x-mov-to-cr x-ld64-gs x-ld32-gs
@@ -377,11 +377,22 @@
              (sz (fx- (get lbls nx) off)))
         (fn-syms-from-lbls (cdr names) lbls (cons (vec nm 1 2 1 off sz) acc)))))
 
+  ;; Build external or locally defined ELF64 symbol tuples from (name . is-obj) pairs and a map
+  ;; name -> #(shndx off sz) of defined data/BSS symbols (preserving exact symbol indices).
+  (def build-ext-or-def-syms ((ps (list (pair str bool))) (defs (map str (vec i64)))
+                              (acc (list (vec any)))) -> (list (vec any))
+    (if (null ps) (reverse acc)
+      (let* ((p (car ps))
+             (nm (car p))
+             (sym (if (has defs nm)
+                    (let ((d (get defs nm)))
+                      (vec nm 1 1 (at d 0) (at d 1) (at d 2)))
+                    (vec nm 1 (if (cdr p) 1 2) 0 0 0))))
+        (build-ext-or-def-syms (cdr ps) defs (cons sym acc)))))
+
   ;; Build external undefined ELF64 symbol tuples from (name . is-obj) pairs.
   (def build-ext-syms ((ps (list (pair str bool))) (acc (list (vec any)))) -> (list (vec any))
-    (if (null ps) (reverse acc)
-      (let ((p (car ps)))
-        (build-ext-syms (cdr ps) (cons (vec (car p) 1 (if (cdr p) 1 2) 0 0 0) acc)))))
+    (build-ext-or-def-syms ps (map) acc))
 
   ;; Extract symbol name list from (name . is-obj) pairs.
   (def pair-names ((ps (list (pair str bool))) (acc (list str))) -> (list str)
@@ -463,10 +474,53 @@
                          (enc-shdr 0 0 0 0 0 0 0 0 0)
                          (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 16 0)
                          (enc-shdr (get shm ".rodata") 1 2 o-ro (len rodata) 0 0 8 0)
-                         (enc-shdr (get shm ".bss") 8 3 o-rt bss-sz 0 0 (if (fx>= bss-sz 4096) 4096 16) 0)
+                         (enc-shdr (get shm ".bss") 8 3 o-rt bss-sz 0 0 (if (fx>= bss-sz 4096) 4096 64) 0)
                          (enc-shdr (get shm ".rela.text") 4 64 o-rt (len r-tx) 6 1 8 24)
                          (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
                          (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 7 first-globl 8 24)
+                         (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
+                         (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0)))))
+      (write-file out-path body)
+      t))
+
+  ;; Write a 10-section EM_X86_64 ET_REL object with .data (shndx=4):
+  ;; 0:null 1:.text 2:.rodata 3:.bss 4:.data 5:.rela.text 6:.note.GNU-stack 7:.symtab 8:.strtab 9:.shstrtab.
+  (def write-elf-obj-data ((out-path str) (text str) (rodata str) (bss-sz i64) (data str)
+                           (r-tx str) (syms (list (vec any))) (first-globl i64)) -> bool !fs
+    (let* ((sh-pr (build-strtab-loop
+                    (list ".text" ".rodata" ".bss" ".data" ".rela.text" ".note.GNU-stack"
+                          ".symtab" ".strtab" ".shstrtab")
+                    1 (list (bytes-byte 0)) (map)))
+           (shstr (car sh-pr))
+           (shm (cdr sh-pr))
+           (st-pr (build-strtab-loop (sym-names-loop syms nil) 1 (list (bytes-byte 0)) (map)))
+           (strtab (car st-pr))
+           (symtab (encode-syms syms (cdr st-pr) nil))
+           (o-tx 64)
+           (o-ro (align8 (fx+ o-tx (len text))))
+           (o-da (align8 (fx+ o-ro (len rodata))))
+           (o-rt (align8 (fx+ o-da (len data))))
+           (o-sym (align8 (fx+ o-rt (len r-tx))))
+           (o-str (align8 (fx+ o-sym (len symtab))))
+           (o-shs (align8 (fx+ o-str (len strtab))))
+           (shoff (align8 (fx+ o-shs (len shstr))))
+           (body (bytes-concat
+                   (list (enc-ehdr shoff 10 9)
+                         text (zero-bytes (fx- o-ro (fx+ o-tx (len text))))
+                         rodata (zero-bytes (fx- o-da (fx+ o-ro (len rodata))))
+                         data (zero-bytes (fx- o-rt (fx+ o-da (len data))))
+                         r-tx (zero-bytes (fx- o-sym (fx+ o-rt (len r-tx))))
+                         symtab (zero-bytes (fx- o-str (fx+ o-sym (len symtab))))
+                         strtab (zero-bytes (fx- o-shs (fx+ o-str (len strtab))))
+                         shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
+                         (enc-shdr 0 0 0 0 0 0 0 0 0)
+                         (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 16 0)
+                         (enc-shdr (get shm ".rodata") 1 2 o-ro (len rodata) 0 0 8 0)
+                         (enc-shdr (get shm ".bss") 8 3 o-rt bss-sz 0 0 (if (fx>= bss-sz 4096) 4096 64) 0)
+                         (enc-shdr (get shm ".data") 1 3 o-da (len data) 0 0 8 0)
+                         (enc-shdr (get shm ".rela.text") 4 64 o-rt (len r-tx) 7 1 8 24)
+                         (enc-shdr (get shm ".note.GNU-stack") 1 0 o-rt 0 0 0 1 0)
+                         (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 8 first-globl 8 24)
                          (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
                          (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0)))))
       (write-file out-path body)

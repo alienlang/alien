@@ -232,7 +232,37 @@
           (return 0)))
       (if (= op 1) (return (call-leaf vnet_aln_push_used v dma (bit-or (shl 1 32) (bit-and a0 65535)) 0)))
       (if (= op 2) (return (call-leaf vnet_aln_push_used v dma (shr a0 32) (bit-and a0 4294967295))))
-      (return -1))))
+      (return -1))
+
+    ;; Bounds-check TX descriptor index idx against q[1].num and mark vis[idx] (returns -1 on OOB/cycle).
+    (def vnet_aln_tx_visit ((v (slice u8 mut)) (vis (slice u8 mut)) (idx i64)) -> i64
+      (if (or (< (len v) 400) (< (len vis) 32)) (return -1))
+      (let* ((qnum i64 (load-u32 v 144)))
+        (if (or (u>= idx qnum) (u>= idx 256)) (return -1))
+        (let* ((w i64 (shl (shr idx 6) 3))
+               (bit i64 (shl 1 (bit-and idx 63)))
+               (cur i64 (load-u64 vis w)))
+          (if (!= (bit-and cur bit) 0) (return -1))
+          (put-u64! vis w (bit-or cur bit))
+          (return 0))))
+
+    ;; Validate TX descriptor length, flags (NEXT only), remaining buffer room, and ring disjointness.
+    (def vnet_aln_tx_chk ((v (slice u8 mut)) (addr i64) (dlen i64) (flags_rem i64)) -> i64
+      (if (< (len v) 400) (return -1))
+      (let* ((flags i64 (bit-and (shr flags_rem 32) 65535))
+             (rem i64 (bit-and flags_rem 4294967295)))
+        (if (or (= dlen 0) (!= (bit-and flags (bit-not 1)) 0) (u> dlen rem)) (return -1))
+        (if (!= (call-leaf vnet_aln_overlaps_rings v addr dlen) 0) (return -1))
+        (return 0)))
+
+    ;; Validate RX descriptor flags (WRITE only), minimum length, and ring disjointness.
+    (def vnet_aln_rx_chk ((v (slice u8 mut)) (addr i64) (dlen i64) (flags_need i64)) -> i64
+      (if (< (len v) 400) (return -1))
+      (let* ((flags i64 (bit-and (shr flags_need 32) 65535))
+             (need i64 (bit-and flags_need 4294967295)))
+        (if (or (!= flags 2) (u< dlen need)) (return -1))
+        (if (!= (call-leaf vnet_aln_overlaps_rings v addr dlen) 0) (return -1))
+        (return 0)))))
 
 ;; Freestanding Typed Alien-S Vnet init, TX header validation, and Ethernet/ARP/UDP frame leaves.
 (def xa-vnet-wire-src ()
@@ -340,7 +370,7 @@
       (put-u8! f 40 (load-u8 tip 2)) (put-u8! f 41 (load-u8 tip 3))
       (return 42))))
 
-;; Combined freestanding VirtIO-MMIO v2 + wire-frame leaf source list (19 leaves).
+;; Combined freestanding VirtIO-MMIO v2 + wire-frame leaf source list (22 leaves).
 (def xa-vnet-leaves-src ()
   (append (xa-vnet-ring-src)
           (append (xa-vnet-mmio-src)
@@ -349,7 +379,8 @@
 ;; Public exported ABI symbols of vmm-vnet-leaves.o.
 (def xa-vnet-exports ()
   '("vnet_aln_reg_op" "vnet_aln_ring_op" "vnet_aln_init_dev"
-    "vnet_aln_tx_hdr_ok" "wf_udp_frame_s" "wf_arp_frame_s"))
+    "vnet_aln_tx_hdr_ok" "vnet_aln_tx_visit" "vnet_aln_tx_chk" "vnet_aln_rx_chk"
+    "wf_udp_frame_s" "wf_arp_frame_s"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits vmm-vnet-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-vnet (raw wrapper dump) !fs-rw

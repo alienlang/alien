@@ -25,8 +25,6 @@ _Static_assert(
         OUTCOME_SPENT_INDETERMINATE == 2u,
     "NetBroker struct/constant ABI mismatch with capstone_nb{,2,3,4,5,_test}_leaves.aln");
 
-volatile u32 net_slot_lock;
-u8 g_nb[22264] __attribute__((aligned(8)));
 const void *const g_nb_net_grants = CAP_NET_GRANTS;
 const void *const g_nb_peer_mac = CAP_PEER_MAC;
 

@@ -1,0 +1,117 @@
+;;; examples/alien_os/unified_x64/x64_fspol_emit.aln -- Shared Pure-Alien EM_X86_64 object emitter
+;;; for x64_fspol.o (cap_fs_aosp1_view_ok, cap_fs_aosbs1_view_ok, cap_fs_grant, and shared wire
+;;; bit-packing helpers afs_desc / cap_msg_*), linked into both Ring-0 k_kdomain.o and Ring-3
+;;; cap_files.elf. 0 SIMD/x87, 0 red-zone.
+
+(module x64_fspol_emit
+  (import x64_asm_lib :as a)
+  (export emit-fspol-obj)
+
+  ;; External symbols for x64_fspol.o (eb = 9: 0=null, 1..8=8 global functions).
+  ;; +0=g_fspol_cfg +1=fspol_leaf_aosp1_ok +2=fspol_leaf_aosbs1_step +3=fspol_leaf_grant_idx
+  (def- fspol-exts () -> (list (pair str bool))
+    (list (cons "g_fspol_cfg" t) (cons "fspol_leaf_aosp1_ok" nil)
+          (cons "fspol_leaf_aosbs1_step" nil) (cons "fspol_leaf_grant_idx" nil)))
+
+  ;; Emit cap_fs_aosp1_view_ok, cap_fs_aosbs1_view_ok, cap_fs_grant, and wire bit-packers.
+  (def- fspol-fns ((eb i64)) -> (list any)
+    (list
+      ;; cap_fs_aosp1_view_ok() -> int
+      (a/lbl "cap_fs_aosp1_view_ok")
+      (a/x-sub-ri (a/RSP) 8)
+      (a/x-ld64-rip (a/RDI) eb 0) (a/x-ld64-rip (a/RSI) eb 8)
+      (a/x-ld64-rip (a/RDX) eb 32) (a/x-ld64-rip (a/RCX) eb 40)
+      (a/x-ld64-rip (a/R8) eb 48) (a/x-ld64-rip (a/R9) eb 56)
+      (a/x-call-sym (fx+ eb 1))
+      (a/x-cmp-ri (a/RAX) 1) (a/x-sete (a/RAX))
+      (a/x-add-ri (a/RSP) 8) (a/x-ret)
+
+      ;; cap_fs_aosbs1_view_ok() -> int
+      (a/lbl "cap_fs_aosbs1_view_ok")
+      (a/x-push (a/RBX)) (a/x-push (a/R12)) (a/x-push (a/R13)) (a/x-push (a/R14)) (a/x-push (a/R15))
+      (a/x-ld64-rip (a/R14) eb 16) (a/x-ld64-rip (a/R15) eb 24) (a/x-ld64-rip (a/R13) eb 80)
+      (a/x-mov-rr (a/RDI) (a/R14)) (a/x-mov-rr (a/RSI) (a/R15))
+      (a/x-zero (a/RDX)) (a/x-zero (a/RCX)) (a/x-zero (a/R8)) (a/x-mov-rr (a/R9) (a/R13))
+      (a/x-call-sym (fx+ eb 2))
+      (a/x-mov-rr (a/RBX) (a/RAX)) (a/x-zero (a/R12))
+      (a/lbl "fsb_l")
+      (a/x-cmp-ri (a/RBX) 0) (a/x-jle "fsb_d")
+      (a/x-cmp-rr (a/R12) (a/R13)) (a/x-jae "fsb_d")
+      (a/x-imul-rri (a/RDX) (a/R12) 72) (a/x-ld64-rip (a/RAX) eb 64) (a/x-add-rr (a/RDX) (a/RAX))
+      (a/x-ld64 (a/R8) (a/RDX) 32) (a/x-test-rr (a/R8) (a/R8)) (a/x-je "fsb_0")
+      (a/x-lea-idx (a/RDI) (a/R14) (a/RBX) 1 0)
+      (a/x-mov-rr (a/RSI) (a/R15)) (a/x-sub-rr (a/RSI) (a/RBX))
+      (a/x-mov-imm (a/RCX) 72) (a/x-ld32 (a/R9) (a/RDX) 24)
+      (a/x-call-sym (fx+ eb 2))
+      (a/x-cmp-ri (a/RAX) 0) (a/x-jle "fsb_m1")
+      (a/x-add-rr (a/RBX) (a/RAX)) (a/x-add-ri (a/R12) 1) (a/x-jmp "fsb_l")
+      (a/lbl "fsb_m1") (a/x-mov-imm (a/RBX) -1) (a/x-add-ri (a/R12) 1) (a/x-jmp "fsb_l")
+      (a/lbl "fsb_d")
+      (a/x-cmp-rr (a/RBX) (a/R15)) (a/x-sete (a/RAX)) (a/x-jmp "fsb_ret")
+      (a/lbl "fsb_0") (a/x-zero (a/RAX))
+      (a/lbl "fsb_ret")
+      (a/x-pop (a/R15)) (a/x-pop (a/R14)) (a/x-pop (a/R13)) (a/x-pop (a/R12)) (a/x-pop (a/RBX)) (a/x-ret)
+
+      ;; cap_fs_grant(edi=dom, rsi=sid) -> const struct cap_fs_grant_row *
+      (a/lbl "cap_fs_grant")
+      (a/x-sub-ri (a/RSP) 8)
+      (a/x-mov32-rr (a/RDX) (a/RDI)) (a/x-mov-rr (a/RCX) (a/RSI))
+      (a/x-ld64-rip (a/RDI) eb 48) (a/x-ld64-rip (a/RSI) eb 56)
+      (a/x-call-sym (fx+ eb 3))
+      (a/x-cmp-ri (a/RAX) 0) (a/x-jl "fsg_0")
+      (a/x-shl-ri (a/RAX) 4) (a/x-ld64-rip (a/RCX) eb 48) (a/x-add-rr (a/RAX) (a/RCX))
+      (a/x-add-ri (a/RSP) 8) (a/x-ret)
+      (a/lbl "fsg_0") (a/x-zero (a/RAX)) (a/x-add-ri (a/RSP) 8) (a/x-ret)
+
+      ;; afs_desc(edi=op, esi=cls, edx=foreign, ecx=sinks) -> u64
+      (a/lbl "afs_desc")
+      (a/x-mov-imm (a/RAX) 1) (a/x-shl-ri (a/RAX) 63)
+      (a/x-and-ri (a/RDI) 65535) (a/x-shl-ri (a/RDI) 32) (a/x-or-rr (a/RAX) (a/RDI))
+      (a/x-and-ri (a/RCX) 63) (a/x-shl-ri (a/RCX) 8) (a/x-or-rr (a/RAX) (a/RCX))
+      (a/x-and-ri (a/RDX) 1) (a/x-shl-ri (a/RDX) 2) (a/x-or-rr (a/RAX) (a/RDX))
+      (a/x-and-ri (a/RSI) 3) (a/x-or-rr (a/RAX) (a/RSI)) (a/x-ret)
+
+      ;; cap_msg_req_env(edi=op, esi=plen, edx=tag) -> u64
+      (a/lbl "cap_msg_req_env")
+      (a/x-mov32-rr (a/RAX) (a/RDI)) (a/x-and-ri (a/RAX) 65535)
+      (a/x-mov32-rr (a/RSI) (a/RSI)) (a/x-and-ri (a/RSI) 65535) (a/x-shl-ri (a/RSI) 32) (a/x-or-rr (a/RAX) (a/RSI))
+      (a/x-mov32-rr (a/RDX) (a/RDX)) (a/x-and-ri (a/RDX) 16383) (a/x-shl-ri (a/RDX) 48) (a/x-or-rr (a/RAX) (a/RDX))
+      (a/x-ret)
+
+      ;; cap_msg_rep_env(edi=op, esi=err, edx=plen, ecx=tag) -> u64
+      (a/lbl "cap_msg_rep_env")
+      (a/x-mov-imm (a/RAX) 1) (a/x-shl-ri (a/RAX) 62)
+      (a/x-and-ri (a/RDI) 65535) (a/x-or-rr (a/RAX) (a/RDI))
+      (a/x-and-ri (a/RSI) 65535) (a/x-shl-ri (a/RSI) 16) (a/x-or-rr (a/RAX) (a/RSI))
+      (a/x-and-ri (a/RDX) 65535) (a/x-shl-ri (a/RDX) 32) (a/x-or-rr (a/RAX) (a/RDX))
+      (a/x-and-ri (a/RCX) 16383) (a/x-shl-ri (a/RCX) 48) (a/x-or-rr (a/RAX) (a/RCX))
+      (a/x-ret)
+
+      ;; cap_msg_blk_raw_req(edi=op, esi=lba30) -> u64
+      (a/lbl "cap_msg_blk_raw_req")
+      (a/x-mov32-rr (a/RAX) (a/RDI)) (a/x-and-ri (a/RAX) 65535) (a/x-or-ri (a/RAX) 65536)
+      (a/x-mov32-rr (a/RSI) (a/RSI)) (a/x-and-ri (a/RSI) 1073741823) (a/x-shl-ri (a/RSI) 32)
+      (a/x-or-rr (a/RAX) (a/RSI)) (a/x-ret)
+
+      ;; cap_msg_blk_rep(edi=op, esi=err, edx=raw, ecx=out) -> u64
+      (a/lbl "cap_msg_blk_rep")
+      (a/x-mov-imm (a/RAX) 1) (a/x-shl-ri (a/RAX) 62)
+      (a/x-and-ri (a/RDI) 65535) (a/x-or-rr (a/RAX) (a/RDI))
+      (a/x-and-ri (a/RSI) 65535) (a/x-shl-ri (a/RSI) 16) (a/x-or-rr (a/RAX) (a/RSI))
+      (a/x-and-ri (a/RDX) 1) (a/x-shl-ri (a/RDX) 32) (a/x-or-rr (a/RAX) (a/RDX))
+      (a/x-and-ri (a/RCX) 15) (a/x-shl-ri (a/RCX) 33) (a/x-or-rr (a/RAX) (a/RCX))
+      (a/x-ret)
+      (a/lbl "_end")))
+
+  ;; Emit x64_fspol.o exporting policy view helpers and wire bit-packing helpers.
+  (def emit-fspol-obj ((out-path str)) -> bool !fs
+    (let* ((eb 9)
+           (lk (a/asm-link (fspol-fns eb)))
+           (lbls (at lk 2))
+           (fnames (list "cap_fs_aosp1_view_ok" "cap_fs_aosbs1_view_ok" "cap_fs_grant"
+                         "afs_desc" "cap_msg_req_env" "cap_msg_rep_env"
+                         "cap_msg_blk_raw_req" "cap_msg_blk_rep" "_end"))
+           (syms (append (list (vec "" 0 0 0 0 0))
+                         (a/fn-syms-from-lbls fnames lbls nil)
+                         (a/build-ext-syms (fspol-exts) nil))))
+      (a/write-elf-obj out-path (str (at lk 0)) "" 0 (str (at lk 1)) syms 1))))
