@@ -6,7 +6,7 @@ This hands-on tutorial builds one small, real program (an expense ledger analyze
 
 ## Prerequisites
 
-- **Build the toolchain once** from the repository root (`make`), or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/).
+- **Build the toolchain once** from the repository root (`make`), or try Alien with zero install in the [Live Browser Playground](https://alienlang.github.io/alien/playground/) (includes a live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle powered by Pure-Alien Wasm32).
 - **Run every lesson automatically:** `make test-tutorial` (executes [`tests/tutorial_examples_test.aln`](../tests/tutorial_examples_test.aln), also wired into `make examples`).
 - **Optional writeable braces syntax (Alien-H, `.al`):** Prefer curly braces and infix operators over S-expressions? Build the Pure-Alien bidirectional transpiler once (`make build/alien-surface`), convert any lesson losslessly (`build/alien-surface from-aln examples/tutorial/01_hello_ledger.aln --verify --out /tmp/01.al`), convert back with `ALMAP1` source maps (`build/alien-surface to-aln /tmp/01.al --out /tmp/01.aln --sourcemap /tmp/01.al.map`), or compile/run `.al` directly on Linux via `build/alien --file /tmp/01.al --run xa-cli-main` (zero extra syscalls or heap allocations on `.aln` compile paths). See [Alien-H in the Language Guide](language-guide.md#optional-surface-syntax-alien-h-al-and-aln), the [Alien-H Design Spec](designs/compiler/alien-surface-syntax-design.md), and the Wasm32 browser bridge [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln).
 - **Read-only rendered views in 9 familiar languages:** run `build/alien-render --lang <py|js|ts|rust|go|erlang|cpp|swift|kotlin> <file.aln>` at any time.

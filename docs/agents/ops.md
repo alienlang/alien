@@ -46,5 +46,7 @@ Each recurring job below lists its target cadence, reproducible repository comma
 
 7. **Runner & Fleet Operations Supervisor**
    - **Cadence & SLA:** Every `15m` (stale if `> 30m`).
-   - **Commands & Scope:** Verify every scheduled job above has executed within its SLA window against git history and artifact timestamps, confirm dedicated build hosts stay healthy (CPU load, free memory, disk space, stale `/tmp` pruning, zero hung child helpers), verify zero jobs fell back to ephemeral offline containers, detect stalled long-running workers, and route newly filed operational issues to the owning role.
-   - **Verification Gates:** All 6 scheduled jobs green within SLA, host disk/RAM within safe headroom, and clean `/tmp` scratch hygiene.
+   - **Commands & Scope:**
+     - Verify every scheduled job above has executed within its SLA window against git history and artifact timestamps, confirm dedicated build hosts stay healthy (CPU load, free memory, disk space, stale `/tmp` pruning, zero hung child helpers), verify zero jobs fell back to ephemeral offline containers, detect stalled long-running workers, and route newly filed operational issues to the owning role.
+     - Run an independent `15m` GitHub Issues & PRs unanswered-SLA audit (with 3x HTTP `5xx` backoff, independent of the primary GitHub triage watcher) verifying zero unanswered external GitHub issues or PR comments (`WARN >= 30m`, `CRITICAL >= 60m`, or `2` consecutive GitHub API check failures), immediately nudging the GitHub triage watcher and escalating to the fleet supervisor on any `WARN`, `CRITICAL`, or new unanswered external thread.
+   - **Verification Gates:** All 6 scheduled jobs green within SLA, zero unanswered external GitHub issues/PR comments past SLA, host disk/RAM within safe headroom, and clean `/tmp` scratch hygiene.
