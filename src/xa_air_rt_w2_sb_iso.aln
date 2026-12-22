@@ -38,7 +38,8 @@
   + tc 432)0 0)($x45(+ tc 440)0 0)($x45(+ tc 448)0 0)($x45(+ tc 456)0 0)($x45(+ tc 464)0 0)($x45(+ tc 472)0
   0)($x45(+ tc 496)0 0)($x45(+ tc 504)0 0)($x45(+ tc 63400)0 0)($x45(+ tc 65528)0 0)($x9(jht($x6(+ tc 69728)
   0)jhsz($x6(+ tc 69736)0))($x45(+ tc 69728)0 0)($x45(+ tc 69736)0 0)($x50(+ tc 69744)0(nil))($x12 jht(
-  sys-void munmap jht jhsz)))(tc-store is-major(if(and(!=(tc-load is-major)0)(==(tc-load remset-buf)0))1 0))(tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
+  sys-void munmap jht jhsz)))(tc-store is-major(if(<(tc-load remset-cap)0)1 0))
+  (tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
   store val mv 0(nil))(store val mv 8(nil))(store val mv 16(nil))(store val mv 24(nil)))(if(==(tc-load
   sandbox)3)($x9(stop_node($x6(+ tc 63408)0))(while(== 1 1)(let((node i64($x6(+ tc 400)0)))(if(or(== node 0)
   (== node stop_node))(break))(if(!=($x6(+ node 33554352)0)1)(break))($x45(+ tc 280)0($x6(+ node 33554360)0)
@@ -60,8 +61,7 @@
 
 ;; Compact Wave 2 sandbox guard routines (part 2).
 (def- xa-air-rt-w2s-guard-g-2 ()
-  '(
-    (parse-s "rt_w2s_unwind_try_jit" ((msg_in val)) (val) (attrs noguard)
+  '((parse-s "rt_w2s_unwind_try_jit" ((msg_in val)) (val) (attrs noguard)
       "(routine\"rt_w2s_unwind_try_jit\"((msg_in val))val(call-void\"rt_w2s_jev_memo_end\")(let(($x2 tc(
   tc-load base)stop_node(if(==(tc-load sandbox)3)($x6(+(tc-load base)63408)0)0))(msg val msg_in))(while(== 1
   1)(let((node i64($x6(+ tc 400)0)))(if(or(== node 0)(== node stop_node))(break))(if(!=($x6(+ node 33554352)
@@ -449,8 +449,7 @@
 
 ;; Compact Wave 2 sandbox core routines (part 2).
 (def- xa-air-rt-w2s-sb-g-2 ()
-  '(
-    (parse-s "rt_sb_unlock_locks_nopar" ((msg val)) nil (attrs noguard)
+  '((parse-s "rt_sb_unlock_locks_nopar" ((msg val)) nil (attrs noguard)
       "(routine\"rt_sb_unlock_locks_nopar\"((msg val))->()(attrs noguard)($x8(tc(tc-load base)locks($x6(+ tc
   432)0))($x12 locks(progn($x12(and locks 1)($x48(sym-addr\"rt_perm_lock\")0 0))($x12(and locks 2)($x48(
   sym-addr\"rt_sym_lock\")0 0))($x12(and locks 4)($x48(sym-addr\"rt_pool_l0_lock\")0 0))($x12(and locks 8)(
@@ -459,7 +458,8 @@
   ($x45(+ tc 432)0 0)($x45(+ tc 440)0 0)($x45(+ tc 448)0 0)($x45(+ tc 456)0 0)($x45(+ tc 464)0 0)($x45(+ tc
   472)0 0)($x45(+ tc 496)0 0)($x45(+ tc 504)0 0)($x45(+ tc 63400)0 0)($x45(+ tc 65528)0 0)($x9(jht($x6(+ tc
   69728)0)jhsz($x6(+ tc 69736)0))($x45(+ tc 69728)0 0)($x45(+ tc 69736)0 0)($x50(+ tc 69744)0(nil))($x12 jht
-  (sys-void munmap jht jhsz)))(tc-store is-major(if(and(!=(tc-load is-major)0)(==(tc-load remset-buf)0))1 0))(tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
+  (sys-void munmap jht jhsz)))(tc-store is-major(if(<(tc-load remset-cap)0)1 0))
+  (tc-store mv-count 0)(let((mv ptr(i64->ptr(+ tc 232))))(
   store val mv 0(nil))(store val mv 8(nil))(store val mv 16(nil))(store val mv 24(nil)))($x9(maddr($x6(+ tc
   88)0)msz($x6(+ tc 312)0))($x12 maddr(progn($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)(sys-void munmap maddr msz)
   )))($x9(ebuf($x6(+ tc 65504)0)esz($x6(+ tc 65512)0))($x45(+ tc 65504)0 0)($x45(+ tc 65512)0 0)($x12 ebuf(
