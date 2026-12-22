@@ -1427,7 +1427,24 @@ ML_W2_TAMPERED_OBJS := $(strip $(shell for o in $(ML_W2_LEAVES_OBJS); do \
 	[ -n "$$want" ] && [ "$$want" = "$$got" ] || printf '%s ' "$$o"; \
 done))
 ifneq ($(ML_W2_TAMPERED_OBJS),)
-$(ML_W2_TAMPERED_OBJS): ml-w2-force
+$(ML_CK_LEAVES_O): $(if $(filter $(ML_CK_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_XF_LEAVES_O): $(if $(filter $(ML_XF_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_W2G_FFI_LEAVES_O): $(if $(filter $(ML_W2G_FFI_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_W2G_MOE_LEAVES_O): $(if $(filter $(ML_W2G_MOE_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_W2G_PT_LEAVES_O): $(if $(filter $(ML_W2G_PT_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_W2G_AWQ_LEAVES_O): $(if $(filter $(ML_W2G_AWQ_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_VD_LEAVES_O): $(if $(filter $(ML_VD_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_JAG_LEAVES_O): $(if $(filter $(ML_JAG_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_DN_LEAVES_O): $(if $(filter $(ML_DN_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_NV_LEAVES_O): $(if $(filter $(ML_NV_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_TTS_LEAVES_O): $(if $(filter $(ML_TTS_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_FLX_LEAVES_O): $(if $(filter $(ML_FLX_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_VIT_LEAVES_O): $(if $(filter $(ML_VIT_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_QS_LEAVES_O): $(if $(filter $(ML_QS_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_CMN_LEAVES_O): $(if $(filter $(ML_CMN_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_DIST_LEAVES_O): $(if $(filter $(ML_DIST_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_DMA_LEAVES_O): $(if $(filter $(ML_DMA_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
+$(ML_DG_LEAVES_O): $(if $(filter $(ML_DG_LEAVES_O),$(ML_W2_TAMPERED_OBJS)),ml-w2-force)
 endif
 
 ML_SPACE := $(empty) $(empty)
