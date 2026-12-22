@@ -2535,11 +2535,11 @@
     ((null fns) (xa-on-ret (reverse acc) ev on-p))
     (t (let ((r (xa-air-opt-l-fn-post-ro-on (car fns) ro-fns on-p)))
          (xa-air-ptw-post-fns-ro-core (cdr fns) ro-fns (cons (xa-on-v r on-p) acc) (xa-on-cat ev (xa-on-e r on-p)) on-p)))))
-;; Post-PTW module optimization driver with optional opt-notes (`on-p`) and AIR-L inlining suppression (`no-l-inl-p`).
-(def xa-air-ptw-post-fns-data-opts (fns mod-data on-p no-l-inl-p)
+;; Post-PTW module optimization driver with optional opt-notes (`on-p`), AIR-L inline suppression (`no-l-inl-p`), and `no-ipa-p`.
+(def xa-air-ptw-post-fns-data-opts-ipa (fns mod-data on-p no-l-inl-p no-ipa-p)
   (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil)) (lo-p (xa-air-opt-par-any-loop-opt-p fns0))
          (o2-p (xa-air-any-o2-non-size-p fns0))
-         (r1 (xa-air-opt-l-inline-ro-loop-fns-on (xa-air-ipa-len-range-l-mod fns0 mod-data) on-p))
+         (r1 (xa-air-opt-l-inline-ro-loop-fns-on (if no-ipa-p fns0 (xa-air-ipa-len-range-l-mod fns0 mod-data)) on-p))
          (fns1 (if o2-p (xa-air-opt-l-inline-vsdot-fast-fns (xa-on-v r1 on-p)) (xa-on-v r1 on-p))) (ev1 (xa-on-e r1 on-p))
          (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
          (rp (xa-air-ptw-post-fns-ro-core fns2 (xa-air-pwf-ro-fns fns2 (map)) nil nil on-p))
