@@ -1293,8 +1293,62 @@
        "    if(adm_store_handle_read_small_ro(&sh,\"log-2.adml\",1024u,h1,0u,&osz,&ord)!=ADM_OK || osz!=0u || ord!=0u || h1[0]!=0xA5u){free(h1);close(dfd);return 248;}\n"
        "    free(h1); unlinkat(dfd,\"log-1.adml\",0); unlinkat(dfd,\"log-2.adml\",0); close(dfd); }\n"
        "  return 0;\n"
-       "}\n"
-       "static int chk_w4a(void){\n"
+       "}\n"))
+
+;; Pin unsigned open-flow limits and count only used cache slots with open descriptors.
+(def- leaf-s-unit-src-store-bounds () -> str
+  (cat "static int chk_store_bounds(void){\n"
+       "  { int64_t sbw[4]={100,0,1,-16LL}, nbb=0;\n"
+       "    if(adm_s_open_flow_plan(1,NULL,0,sbw,&nbb)!=-1) return 249;\n"
+       "    sbw[3]=16776193;\n"
+       "    if(adm_s_open_flow_plan(1,NULL,0,sbw,&nbb)!=0) return 250;\n"
+       "    sbw[2]=0; sbw[3]=-133LL;\n"
+       "    if(adm_s_open_flow_plan(1,NULL,0,sbw,&nbb)!=1 || nbb!=-1LL) return 254;\n"
+       "    if(adm_s_open_flow_plan(1,NULL,0,sbw,NULL)!=-1) return 256;\n"
+       "    sbw[3]=-132LL;\n"
+       "    if(adm_s_open_flow_plan(1,NULL,0,sbw,&nbb)!=-1) return 255;\n"
+       "    int64_t irw[4]={-1LL,10,5,10}, iro[2]={0};\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=-1) return 251;\n"
+       "    irw[0]=0; irw[2]=-2LL; irw[3]=-1LL;\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=-1) return 252;\n"
+       "    irw[0]=0; irw[1]=10; irw[2]=5; irw[3]=10;\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,NULL)!=-1) return 257;\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=1 || iro[0]!=10 || iro[1]!=5)\n"
+       "      return 263;\n"
+       "    irw[0]=9; if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=-1) return 263;\n"
+       "    irw[0]=0; irw[2]=10;\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=-1) return 263;\n"
+       "    irw[0]=0; irw[1]=10; irw[2]=-3LL; irw[3]=-1LL;\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=1 || iro[0]!=-1LL || iro[1]!=32)\n"
+       "      return 258;\n"
+       "    irw[0]=1; irw[1]=10; irw[2]=-2LL; irw[3]=-1LL;\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=1 || iro[0]!=10 || iro[1]!=32)\n"
+       "      return 259;\n"
+       "    irw[0]=INT64_MIN; irw[1]=-1LL; irw[2]=5; irw[3]=10;\n"
+       "    if(adm_s_open_flow_plan(2,NULL,0,irw,iro)!=1 || iro[0]!=-1LL || iro[1]!=5)\n"
+       "      return 260;\n"
+       "    AdmCacheSlot cs[16]; memset(cs,0,sizeof(cs));\n"
+       "    cs[0].used=true; cs[0].fd=-1; cs[1].used=true; cs[1].fd=7;\n"
+       "    int64_t fds[6]={-1,-1,-1,-1,-1,-1};\n"
+       "    if(adm_s_store_handle_guard(0,(const uint8_t*)cs,\n"
+       "       sizeof(cs),NULL,0,fds)!=1) return 253;\n"
+       "    cs[2].used=true; cs[2].fd=0; cs[3].used=true; cs[3].fd=INT32_MIN;\n"
+       "    cs[4].used=false; cs[4].fd=5; cs[15].used=true; cs[15].fd=9;\n"
+       "    fds[0]=3;\n"
+       "    if(adm_s_store_handle_guard(0,(const uint8_t*)cs,\n"
+       "       sizeof(cs),NULL,0,fds)!=4) return 261;\n"
+       "    cs[6].used=true; cs[6].fd=0x40000000;\n"
+       "    if(adm_s_store_handle_guard(0,(const uint8_t*)cs,\n"
+       "       sizeof(cs),NULL,0,fds)!=5) return 262;\n"
+       "    cs[7].used=true; cs[7].fd=INT32_MAX;\n"
+       "    if(adm_s_store_handle_guard(0,(const uint8_t*)cs,\n"
+       "       sizeof(cs),NULL,0,fds)!=6) return 264; }\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Preserve C parity checks for the store leaves that replaced native POSIX helpers.
+(def- leaf-s-unit-src-store-retirement () -> str
+  (cat "static int chk_w4a(void){\n"
        "  { uint8_t b[96]={0}; b[0]=7; b[1]=7;\n"
        "    b[5]=3; wr64(b+6,2); b[14]=5; b[15]=7; memcpy(b+19,\"s1.adms\",7);\n"
        "    b[26]=3; wr64(b+27,128); b[35]=0; b[36]=0; b[37]=0; b[38]=0;\n"
@@ -1392,6 +1446,8 @@
        "  r=chk_w2b_store(); if(r){fprintf(stderr,\"w2b_store fail %d\\n\",r); return r;}\n"
        "  r=chk_w2c(); if(r){fprintf(stderr,\"w2c fail %d\\n\",r); return r;}\n"
        "  r=chk_w3b(argv[1]); if(r){fprintf(stderr,\"w3b fail %d\\n\",r); return r;}\n"
+       "  r=chk_store_bounds();\n"
+       "  if(r){fprintf(stderr,\"store bounds fail %d\\n\",r); return r;}\n"
        "  r=chk_w4a(); if(r){fprintf(stderr,\"w4a fail %d\\n\",r); return r;}\n"
        "  printf(\"[PASS] adm_{core,store}_leaf_s unit+edge+ABI parity (240 checks)\\n\"); return 0;\n"
        "}\n"))
@@ -1405,8 +1461,11 @@
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (drv-c (sh/path-join wd "leaf_s_unit_drv.c"))
          (drv-exe (sh/path-join wd "leaf_s_unit_drv"))
-         (_ (write-file drv-c (cat (cat (leaf-s-unit-src-a hdr shdr) (leaf-s-unit-src-b))
-                                   (cat (leaf-s-unit-src-c) (cat (leaf-s-unit-src-d) (cat (leaf-s-unit-src-e) (leaf-s-unit-src-f)))))))
+         (_ (write-file drv-c (cat (leaf-s-unit-src-a hdr shdr) (leaf-s-unit-src-b)
+                                   (leaf-s-unit-src-c) (leaf-s-unit-src-d)
+                                   (leaf-s-unit-src-e) (leaf-s-unit-src-f)
+                                   (leaf-s-unit-src-store-bounds)
+                                   (leaf-s-unit-src-store-retirement))))
          (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" core-dir) drv-c store-c leaf-obj sleaf-obj hc-obj "-lpthread" "-o" drv-exe) "")))
     (if (not (fx= (at rc 0) 0))
