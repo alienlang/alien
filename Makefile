@@ -2643,10 +2643,10 @@ verify-pem-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pem_checked/PemCheckedProof.lean; \
 	./bench/verify/pem_checked/test-pem-mutants.aln --lean "$$LEAN_BIN" --jobs $(PEM_MUTANT_JOBS)
 
-# Checked RFC 5280 X.509 v3 DER certificate anti-CVE codec Lean 4.36.0 files (125-root mechanical alien-lean extraction + X.509 proofs; referenced by verify-x509-checked).
+# Checked RFC 5280 X.509 v3 DER certificate anti-CVE codec Lean 4.36.0 files (128-root mechanical alien-lean extraction + X.509 proofs; referenced by verify-x509-checked).
 X509_CHECKED_LEAN_FILES := bench/verify/x509_checked/X509CheckedExtracted.lean bench/verify/x509_checked/X509CheckedProof.lean
 
-# Verify lib/x509_checked Lean 4.36.0 proofs (zero-drift 125-root extraction + universal DER non-malleability/no-constructed-primitives/reserved-0x0F/schema-less-DER-primitives-T61-diacritic-BMP-Universal-ENUMERATED-REL-OID-Numeric/alg-substitution/strict-Name-RDN-SET-order-UTF8/version-gating/serial-20B/validity-calendar/canonical-KeyUsage-bits-0..8/pathLen-keyCertSign/4-validated-critical-exts/deep-DER-SAN-CVE-2009-2408/61-bit theorems + concrete witnesses + 102 real-production mutants).
+# Verify lib/x509_checked Lean 4.36.0 proofs (zero-drift 128-root extraction + universal DER non-malleability/no-constructed-primitives/reserved-0x0F/schema-less-DER-primitives-T61-diacritic-BMP-Universal-ENUMERATED-REL-OID-Numeric/alg-substitution/strict-Name-RDN-SET-order-UTF8/version-gating/serial-20B/validity-calendar/canonical-KeyUsage-bits-0..8/pathLen-keyCertSign/4-validated-critical-exts/deep-DER-SAN-CVE-2009-2408/61-bit theorems + concrete witnesses + 127 real-production mutants).
 X509_MUTANT_JOBS ?= 16
 verify-x509-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
